@@ -539,15 +539,14 @@ pub fn timestamp(self: DateTime) Error!u64 {
     return shift_timestamp(result, self.timezone.offset(.UTC) - epoch_from_calendar_start) orelse error.InvalidYear;
 }
 
-/// Offset the DateTime by a number of milliseconds
+/// Shift the instant by a number of milliseconds and keep its timezone.
+/// Returns InvalidOffset if the result precedes the UTC epoch or exceeds the local calendar range.
 pub fn offset(self: DateTime, offset_ms: i64) Error!DateTime {
     if (offset_ms == 0) return self;
 
-    var t = try self.timestamp();
-    if (-offset_ms > t) return error.InvalidOffset;
-    t += @intCast(offset_ms);
-
-    return DateTime.from_timestamp(t);
+    const t = try self.timestamp();
+    const shifted = shift_timestamp(t, offset_ms) orelse return error.InvalidOffset;
+    return from_timestamp_in_timezone(shifted, self.timezone) orelse error.InvalidOffset;
 }
 
 /// Represent the same instant in another timezone.
@@ -984,6 +983,15 @@ test "from_timestamp handles the full year range" {
     try std.testing.expectEqual(last, DateTime.from_timestamp(std.math.maxInt(u64)));
 }
 
+test "offset checks negative offsets and both calendar bounds" {
+    const dt = DateTime.from_timestamp(1000);
+    try std.testing.expectEqual(DateTime.from_timestamp(1), try dt.offset(-999));
+    try std.testing.expectEqual(DateTime.from_timestamp(0), try dt.offset(-1000));
+    try std.testing.expectError(error.InvalidOffset, dt.offset(-1001));
+    try std.testing.expectError(error.InvalidOffset, dt.offset(std.math.minInt(i64)));
+    try std.testing.expectError(error.InvalidOffset, dt.offset(std.math.maxInt(i64)));
+}
+
 test "timezone conversion preserves the instant and HTTP date" {
     const utc = DateTime.from_timestamp(1_704_715_200_000); // 2024-01-08 12:00 UTC
     const east = try Timezone.from_string("+02:00");
@@ -1001,6 +1009,17 @@ test "timezone conversion preserves the instant and HTTP date" {
     var buffer: [29]u8 = undefined;
     const len = try local.to_rfc_7231(&buffer);
     try std.testing.expectEqualStrings("Mon, 08 Jan 2024 12:00:00 GMT", buffer[0..len]);
+}
+
+test "negative offsets preserve the source timezone" {
+    const ts = 1_704_715_200_000;
+    const east = try Timezone.from_string("+02:00");
+    const local = try DateTime.from_timestamp(ts).to_timezone(east);
+    const shifted = try local.offset(-3 * 60 * 60 * 1000);
+
+    try std.testing.expectEqual(east, shifted.timezone);
+    try std.testing.expectEqual(11, shifted.hour);
+    try std.testing.expectEqual(ts - 3 * 60 * 60 * 1000, try shifted.timestamp());
 }
 
 test "timezone conversion crosses the local epoch boundary" {

@@ -40,6 +40,11 @@ the bus from selection through deselection. Check the adapter's timeout scope an
   After successful source conversion it applies the destination offset, preserving the
   instant, or returns `InvalidOffset` if the destination calendar cannot represent it.
   A westward timezone can display a local date in 1969 for an instant at or after the UTC epoch.
+  `offset` returns the source as-is for a zero shift, without calling `timestamp`.
+  For a nonzero shift it propagates source timestamp errors, including `InvalidYear`
+  for a pre-epoch source. After successful conversion it shifts by signed milliseconds,
+  keeps the source timezone and returns `InvalidOffset` if the shifted instant precedes
+  the UTC epoch or falls outside the source timezone's representable calendar.
 - `drivers/src/base/DatagramDevice.zig:VTable` has optional connect and disconnect hooks.
   They default to no-ops. Pair a successful connect with disconnect when using device
   selection. Absent slots return `Unsupported`. Read returns a count and on `BufferOverrun`
@@ -149,6 +154,8 @@ count fits `CNTR.NDT` in the port's register definitions.
   and "from_timestamp handles the full year range".
   Local-to-local conversion and the epoch boundary use "timezone conversion preserves the instant and HTTP date"
   and "timezone conversion crosses the local epoch boundary".
+  Signed shifts use "offset checks negative offsets and both calendar bounds" and
+  "negative offsets preserve the source timezone".
 - Direction and levels use "TestDevice" in `drivers/src/base/Digital_IO.zig`. Input consumers use
   "DebouncedButton" in `drivers/src/input/debounced_button.zig`, "RotaryEncoder" in
   `drivers/src/input/rotary_encoder.zig` and "KeyboardMatrix" in `drivers/src/input/keyboard_matrix.zig`.
@@ -170,7 +177,6 @@ count fits `CNTR.NDT` in the port's register definitions.
 - `port/microchip/atmega/src/hals/atmega328p/drivers.zig:SPI_DatagramDevice` waits without a timeout.
 - `port/wch/ch32v/src/hals/time.zig:get_time_since_boot` can read a torn `u64` on RV32 when the TIM2 interrupt increments it across a low-word rollover. ([#78](https://github.com/valthon/microzig/issues/78))
 - `port/stmicro/stm32/src/hals/common/systick.zig:get_time_since_boot` can go backwards when it reads a reloaded counter before the pending SysTick interrupt advances the wrap count. ([#77](https://github.com/valthon/microzig/issues/77))
-- `drivers/src/base/DateTime.zig:offset` casts a negative offset to an unsigned addend even when it passes the underflow check. ([#75](https://github.com/valthon/microzig/issues/75))
 - `drivers/src/base/DatagramDevice.zig:TestDevice.writev_then_readv` discards a short read count and can report success with unfilled RX bytes. ([#75](https://github.com/valthon/microzig/issues/75))
 - `drivers/src/base/I2C_Device.zig:TestDevice.writev_then_readv` discards a short read count and can report success with unfilled RX bytes. ([#75](https://github.com/valthon/microzig/issues/75))
 - `port/raspberrypi/rp2xxx/src/hal/drivers.zig:I2C_DatagramDevice.writev_then_readv_fn` maps `NoData` on an empty write phase to success without filling a nonempty RX buffer. ([#79](https://github.com/valthon/microzig/issues/79))
