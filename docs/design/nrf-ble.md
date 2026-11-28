@@ -1,6 +1,6 @@
 # nRF52840 Bluetooth LE over the SoftDevice Controller
 
-Covers: port/nordic/nrf5x/build.zig, port/nordic/nrf5x/build.zig.zon, port/nordic/nrf5x/src/hal.zig, port/nordic/nrf5x/src/hal/time.zig, port/nordic/nrf5x/src/hal/clocks.zig, port/nordic/nrf5x/src/hal/timer.zig, port/nordic/nrf5x/src/hal/rtc.zig, port/nordic/nrf5x/src/hal/ppi.zig, port/nordic/nrf5x/src/hal/temp.zig, port/nordic/nrf5x/src/hal/nvmc.zig, port/nordic/nrf5x/src/hal/usbd.zig, port/nordic/nrf5x/src/hal/radio/ble/, drivers/src/base/HCI_Transport.zig, drivers/src/base/SMP_Crypto.zig, drivers/src/ble/, drivers/src/root.zig, port/espressif/esp/src/hal/radio/bluetooth.zig, port/espressif/esp/src/hal/radio/ble/, examples/nordic/nrf5x/src/selftest/p256.zig
+Covers: port/nordic/nrf5x/build.zig, port/nordic/nrf5x/build.zig.zon, port/nordic/nrf5x/src/hal.zig, port/nordic/nrf5x/src/hal/time.zig, port/nordic/nrf5x/src/hal/clocks.zig, port/nordic/nrf5x/src/hal/timer.zig, port/nordic/nrf5x/src/hal/rtc.zig, port/nordic/nrf5x/src/hal/ppi.zig, port/nordic/nrf5x/src/hal/temp.zig, port/nordic/nrf5x/src/hal/nvmc.zig, port/nordic/nrf5x/src/hal/usbd.zig, port/nordic/nrf5x/src/hal/rng.zig, port/nordic/nrf5x/src/hal/radio/ieee802154.zig, port/nordic/nrf5x/src/hal/radio/ble.zig, port/nordic/nrf5x/src/hal/radio/ble/, drivers/src/base/HCI_Transport.zig, drivers/src/base/SMP_Crypto.zig, drivers/src/ble/, drivers/src/root.zig, port/espressif/esp/src/hal/radio/bluetooth.zig, port/espressif/esp/src/hal/radio/ble/, scripts/image_compare.sh, examples/nordic/nrf5x/build.zig, examples/nordic/nrf5x/src/selftest/p256.zig, examples/nordic/nrf5x/src/selftest/ble.zig, examples/nordic/nrf5x/src/selftest/ble_gate.zig, examples/espressif/esp/build.zig, examples/espressif/esp/src/selftest_ble_gate_peer.zig, examples/espressif/esp/src/selftest_ble_smp.zig, examples/espressif/esp/src/selftest_coex_ble_peer.zig, examples/espressif/esp/src/ble_bench.zig
 
 ## Purpose
 
@@ -33,15 +33,21 @@ Planned layout; names bind the implementation unless a review changes this doc.
 | --- | --- |
 | `drivers/src/base/HCI_Transport.zig` | Port-agnostic HCI transport (pointer + vtable): send command, send ACL, receive one packet with a timeout, clock. Replaces `wire.Transport` in the host. |
 | `drivers/src/base/SMP_Crypto.zig` | Port-agnostic SMP crypto provider (pointer + vtable): random bytes, P-256 key pair, DH. Lifted from `smp.Crypto` so ports implement it without depending on the host; its contract is traced below. |
-| `drivers/src/ble/` | The host, moved from `port/espressif/esp/src/hal/radio/ble/` (`host.zig`, `protocol.zig`, `gatt.zig`, `smp.zig`, `smp_bond.zig`, `smp_crypto.zig`, tests), exported as `microzig.drivers.ble`. Imports only `std` and `drivers.base`. Host changes, each specified below: the identity setting; the drain before `CommandFailed` (Reply slot); the key slot `Host.next_keys` with `Host.prepare_keys` and the matching `smp.Session.init` argument (Key pair); a `ConnectionParameters` argument on `connect_address` and `connect_named`; and `update_connection` (LE Connection Update, 0x2013) for a central. |
-| `port/espressif/esp/src/hal/radio/bluetooth.zig` | Keeps `Controller`; `transport()` returns an `HCI_Transport`. `host` stays as a re-export of `microzig.drivers.ble.host`, so ESP build files do not change. The ESP examples that call `connect_address` or `connect_named` pass `ConnectionParameters.default`, which is today's parameter set, so their behavior does not change. `smp_hardware.zig` implements `SMP_Crypto` on the C6 ECC block. |
-| `port/nordic/nrf5x/src/hal/radio/ble.zig` | `Ble`: the caller-owned handle (state, SDC pool, reply slot), `init` (MPSL), `enable` (SDC), `service`, `transport()`, HFCLK and temperature. One routing pointer `owner: ?*Ble`. |
+| `drivers/src/ble/` | The host, moved from `port/espressif/esp/src/hal/radio/ble/` (`host.zig`, `protocol.zig`, `gatt.zig`, `smp.zig`, `smp_bond.zig`, `smp_crypto.zig`, tests), exported as `microzig.drivers.ble`. Imports only `std` and `drivers.base`. Host changes, each specified below: the identity setting; the drain before `CommandFailed` (Reply slot); the key slot `Host.next_keys` with `Host.prepare_keys` and the matching `smp.Session.init` argument (Key pair); a `ConnectionParameters` argument on `connect_address` and `connect_named`; `update_connection` (LE Connection Update, 0x2013) for a central (Connection parameters); and `start_security`, the non-blocking first half of `secure` (Gate). |
+| `port/espressif/esp/src/hal/radio/bluetooth.zig` | Keeps `Controller`; `transport()` returns an `HCI_Transport`. `host` stays as a re-export of `microzig.drivers.ble.host`, so the ESP port's build files do not change. `smp_hardware.zig` implements `SMP_Crypto` on the C6 ECC block. |
+| `examples/espressif/esp/src/selftest_ble_smp.zig`, `selftest_coex_ble_peer.zig`, `ble_bench.zig` | The ESP examples that call `connect_address` or `connect_named`. They pass `ConnectionParameters.default`, which is today's parameter set, so their behavior does not change. |
+| `port/nordic/nrf5x/src/hal/radio/ble.zig` | `Ble`: the caller-owned handle (state, SDC pool, reply slot, entropy ring), `init` (MPSL), `enable` (SDC), `service`, `transport()`, HFCLK and temperature. One routing pointer `owner: ?*Ble`. |
 | `port/nordic/nrf5x/src/hal/radio/ble/hci_command.zig` | Pure: validate an HCI command packet, call the matching `sdc_hci_cmd_*` through a function table, encode Command Complete or Command Status. |
 | `port/nordic/nrf5x/src/hal/radio/ble/memory.zig` | Pure: comptime pool bound for the role configuration. |
-| `port/nordic/nrf5x/src/hal/radio/ble/entropy.zig` | RNG pool filled by the RNG interrupt; serves `rand_poll` and the SMP provider. |
+| `port/nordic/nrf5x/src/hal/radio/ble/entropy.zig` | The entropy pool (Entropy pool): `start`, the RNG interrupt handler that fills the ring, and the foreground `take` with its deadline, which serves `rand_poll` and the SMP provider. The ring arithmetic is a pure function with host tests. |
 | `port/nordic/nrf5x/src/hal/radio/ble/crypto.zig` | `SMP_Crypto` for the nRF: randomness from the pool, `std.crypto` P-256 in software. |
 | `port/nordic/nrf5x/src/hal/time.zig:time_ready` | Pure: whether a `hal.time` call may proceed, from the BLE option and whether the RTC has started; the panic below is its false branch. |
+| `port/nordic/nrf5x/src/hal/rng.zig` | `fill` is a compile error in a BLE image: the RNG belongs to `entropy.zig` (Resource ownership). |
+| `port/nordic/nrf5x/src/hal/radio/ieee802154.zig` | A compile error when `hal.ble` is also set, until coexistence lands (Resource ownership). |
 | `port/nordic/nrf5x/build.zig:with_ble` | Build-time opt-in: derives a target whose HAL imports the translated SDC/MPSL headers and links the libraries. |
+| `scripts/image_compare.sh` | Builds every non-radio nRF and ESP example at two commits and compares image hashes (Off means unchanged). |
+| `examples/nordic/nrf5x/src/selftest/ble.zig` | The nRF BLE self-test for the XIAO nRF52840 Sense: advertises and accepts a connection, scans for and connects to a peer, and reports the measurements listed under Evidence. Its link is the undefined-symbol gate. Built from `examples/nordic/nrf5x/build.zig` on a `with_ble` target. |
+| `examples/nordic/nrf5x/src/selftest/ble_gate.zig`, `examples/espressif/esp/src/selftest_ble_gate_peer.zig` | The pairing gate's two images (Gate): the nRF side, and the ESP32-C6 peer that drives each run's traffic and connection update. The peer builds from `examples/espressif/esp/build.zig`. |
 
 ## Invariants
 
@@ -100,17 +106,31 @@ Planned layout; names bind the implementation unless a review changes this doc.
      SWI5 itself (`mpsl.rst`, Interrupt configuration), so the glue enables none of them.
   5. `mpsl_clock_hfclk_latency_set`.
   6. `hal.time` on RTC1.
+  7. Start the entropy pool (`entropy.zig:start`, Entropy pool): set bias correction
+     (`CONFIG.DERCEN`), clear `EVENTS_VALRDY`, clear the RNG line's pending bit, enable the VALRDY
+     interrupt and the RNG line, then trigger `TASKS_START`. Zephyr's nRF entropy driver uses the
+     same order (`entropy_nrf5.c:entropy_nrf5_init`).
+  8. `phase = mpsl_only`.
 
   nrf-mpsl sets the low-priority line's priority and unpends it before `mpsl_init`
   (`nrf-mpsl/src/mpsl.rs:new`).
-- **Init failure.** `Ble.init` returns `AlreadyInitialized` (another owner), `MpslInit` (`mpsl_init`
-  returned `-NRF_EPERM` or `-NRF_EINVAL`, `mpsl.h`) or `ClockConfig` (the latency call failed; the
-  glue then calls `mpsl_uninit`). On either MPSL error MPSL is not running: the glue disables and
-  unpends the five MPSL lines and SWI5, leaves VTOR pointing at the image's table (harmless), and
-  sets `phase = init_failed`. `hal.time` never started (step 6 was not reached). `owner` stays set
-  so the handle cannot be reused. These are configuration errors (bad LF config), so the handle is
-  terminal until reset. `init_failed` is a phase of its own because nothing in it may call MPSL;
-  `failed` (an `enable` error) keeps MPSL running.
+- **Init failure.** `Ble.init` returns `AlreadyInitialized` (another owner; nothing is touched),
+  `MpslInit` (`mpsl_init` returned `-NRF_EINVAL`, invalid parameters, `mpsl.h`) or `ClockConfig`
+  (the latency call returned non-zero; the glue then calls `mpsl_uninit`). `mpsl_clock.h`
+  documents only a zero return for the latency call, so that check is defensive. After either
+  error MPSL is not running: the glue disables and unpends the five MPSL lines and SWI5, leaves
+  VTOR pointing at the image's table (harmless), and sets `phase = init_failed`. Steps 6 and 7 were
+  not reached, so `hal.time` never started and the RNG line and its interrupt were never enabled;
+  the priority step 2 gave the RNG line is left as it is (harmless with the line disabled).
+  `owner` stays set so the handle cannot be reused. These are configuration errors (bad LF
+  config), so the handle is terminal until reset. `init_failed` is a phase of its own because
+  nothing in it may call MPSL; `failed` (an `enable` error) keeps MPSL running.
+
+  `mpsl_init` also returns `-NRF_EPERM`, "MPSL is already initialized" (`mpsl.h`). `Ble.init`'s
+  owner check guards the only `mpsl_init` call in the image (the `nrf_sdc` import belongs to the
+  HAL), so that return cannot happen. If it does, MPSL is running under someone else, and
+  disabling its lines would cut it, so the glue changes no line and resets (Failures reset):
+  `unreachable` would be undefined behavior in ReleaseSmall.
 - **VTOR.** On boards linked behind a bootloader (XIAO nRF52840 Sense at 0x27000), interrupts reach
   the app through the MBR and the disabled SoftDevice's forwarding. `Ble.init` writes VTOR to the
   table startup uses, chosen by the same comptime switch as `core/src/cpus/cortex_m.zig:_start`:
@@ -140,7 +160,9 @@ Planned layout; names bind the implementation unless a review changes this doc.
   in `hal.time` and is out of scope. A host blocked in `poll`, `connect` or a GATT procedure
   therefore keeps MPSL serviced. An app doing other work calls `hal.ble.service()`. Interrupt
   handlers never call MPSL, the SDC or `service`; with one foreground context, that is the whole
-  synchronization rule.
+  synchronization rule for the libraries. The glue's own state that an interrupt shares with the
+  foreground is the SWI5 flag, the entropy pool and `hal.time`'s period count, each with the guard
+  in the Ownership table.
 - **One context, so a long call stalls every poller.** While a foreground call runs, nothing else
   in the foreground does: not `service`, not the USB stack's `poll`
   ([usb-device.md](usb-device.md): "Poll regularly in foreground"), not the app's own loop. Every
@@ -149,31 +171,41 @@ Planned layout; names bind the implementation unless a review changes this doc.
 - **Latency target and P-256.** The two sources disagree: "as soon as possible (at least within a
   couple of ms)" (`mpsl.rst`) and "within reasonable time (a at least a few 100 ms)"
   (`mpsl.h:mpsl_low_priority_process`). The design takes 2 ms as the steady-state target and the
-  header's few hundred ms as the hard limit. Measured on the XIAO nRF52840 Sense in ReleaseSmall by
-  the first version of the `selftest_p256` self-test, `std.crypto` P-256 took about 233 ms for a key
-  pair and 241 ms for a DH. That run timed the multiplications alone, with MPSL not running; the
-  provider also decodes, validates and encodes points, and under BLE MPSL's priority-0 handlers
-  pre-empt the arithmetic, so the blocks on a live link are longer than these figures. Neither fits
-  the target, and every generation and every DH is a block of `service`, listed in the timing table
-  with the gate that covers it:
+  header's few hundred ms as the hard limit. The `selftest_p256` self-test, on the XIAO nRF52840
+  Sense in ReleaseSmall, measured `std.crypto` P-256 at about 242 ms for a key pair and 250 ms for a
+  DH, the worst of its rounds. Inside the key-pair timing: taking 32 bytes from an entropy pool,
+  the debug-key and canonical-scalar checks, the base-point multiplication and the encoding of the
+  public key. Inside the DH timing: decoding and validating the peer's point, the multiplication
+  and the encoding of the shared X. Outside both: filling the pool from the RNG, which is done
+  before each timed call, so the figures exclude the entropy wait that the `rand_poll` and pool
+  rows budget. The image does not run MPSL. Times come from `hal.time` (RTC ticks of about 30.5 µs).
+  Under BLE MPSL's priority-0 handlers pre-empt the arithmetic, so the blocks on a live link are
+  longer than these figures. Neither fits the target, and every generation and every DH is a block
+  of `service`, listed in the timing table with the gate that covers it:
   - **Key pair: prepared by the app, held by the `Host`.** Core v6.2 Vol 3 Part H §2.3.6: "A device
     shall generate a new public/private key-pair after every pairing (successful or failed)." The
     host keeps one slot, `Host.next_keys: ?KeyPair`. Only `Host.prepare_keys()` fills it, and only
     the app calls that, between connections: it returns `Busy` while a connection exists,
     `Unsupported` before `configure_security`, returns at once when the slot is full, and otherwise
-    calls the provider's `key_pair_fn`, blocking for one key generation. The app calls it after
+    calls the provider's `key_pair_fn`, blocking for one key generation, and returns its result:
+    success fills the slot, `CryptoFailed` (including the entropy deadline) leaves it empty. It
+    sends nothing and waits on no event, so those are all its ends. The app calls it after
     `configure_security` and after each disconnection; the host never generates a key outside a
     pairing on its own.
     `smp.Session` lives only for one connection (created at LE Connection Complete,
     `host.zig`), and `Host` is returned by value, so a Session cannot point at the slot. The key
-    moves by value instead: at LE Connection Complete the host passes the slot's contents to
-    `smp.Session.init` (a new `prepared: ?KeyPair` argument) and zeroes the slot; at Disconnection
-    Complete a key the Session did not take moves back. Exactly one copy exists at any time.
-    `negotiate` takes the Session's key as its first step, before any check, and zeroes the field;
-    when there is none it calls `key_pair_fn` in place, as every pairing does today. A taken key
-    serves that one pairing attempt and is never returned, whether the attempt succeeds, fails,
-    times out or loses its link. A second pairing on the same connection therefore always generates
-    in place.
+    moves by value instead, and only when a Session is created: at LE Connection Complete the host
+    passes the slot's contents to `smp.Session.init` (a new `prepared: ?KeyPair` argument) and
+    zeroes the slot; at Disconnection Complete a key the Session did not take moves back. When LE
+    Connection Complete creates no Session (the host refuses a resolvable peer address, types 2 and
+    3, with `Unsupported` before `Session.init`, `host.zig`), the key stays in the slot. Exactly one
+    copy exists at any time. `negotiate` takes the Session's key as its first step, before any
+    check, and zeroes the field; when there is none it calls `key_pair_fn` in place, as every
+    pairing does today. A taken key serves that one pairing attempt and is never returned, whether
+    the attempt succeeds, fails, times out or loses its link. The host runs at most one pairing per
+    connection (`smp.zig`: a Pairing Request is accepted only before the feature exchange, and
+    nothing returns a Session to `idle`; Core v6.2 Vol 3 Part H §3.4 allows a new pairing only on a
+    new physical link), so a taken key is never needed twice in one Session.
     trouble, embassy's BLE host, generates one key pair when its security manager is created and
     keeps it (`host/src/security_manager/mod.rs`, `SecurityManager::new`); this design does not
     follow it there, because of §2.3.6.
@@ -195,24 +227,47 @@ Planned layout; names bind the implementation unless a review changes this doc.
       6 connection events" before the instant (§5.5), about 45 ms at 7.5 ms, and a peripheral that
       sees an LL_CONNECTION_UPDATE_IND instant in the past "shall consider the connection to be
       lost" (§5.5.1);
-    - ACL traffic from the peer through the whole block, so receive buffers fill and on-air flow
-      control engages.
+    - ACL traffic from the peer through the block (paused only while the peer's
+      `update_connection` waits for the instant), so receive buffers fill and on-air flow control
+      engages.
 
     The interval is 7.5 ms, the shortest baseline (BCV) value (Core v6.2 Vol 6 Part B §4.5.1);
     shorter values belong to the Shorter Connection Intervals feature (§4.6.50,
     `SDC_MEM_SHORTER_CONNECTION_INTERVALS` in `sdc.h`), which is not enabled.
-  - **Gate.** On hardware, each run ten times; any disconnect, MPSL assert or SDC fault fails it, and
-    each run records the longest SWI5-to-`service` gap:
-    1. nRF central to an ESP32 peer: `connect_address` with interval 7.5 ms (minimum and maximum),
-       latency 0, supervision timeout 100 ms; the peer notifies continuously from connection until
-       encryption is on.
-    2. nRF peripheral to an ESP32 central with the same parameters; the central sends Write
-       Commands continuously, and sends LE Connection Update (`update_connection`, same interval)
-       right after its Pairing Public Key, so the instant lands inside the nRF's DH.
-    3. Runs 1 and 2 with no prepared key. In run 2's form the central sends the update right after
-       its Pairing Request, so the instant lands inside the nRF's in-place key generation.
-    4. nRF advertising connectably while `prepare_keys` runs; the ESP32 central connects during the
-       generation with the parameters above and sends Write Commands.
+  - **Gate.** On hardware, between the XIAO nRF52840 Sense (`selftest/ble_gate.zig`) and an
+    ESP32-C6 peer (`selftest_ble_gate_peer.zig`), each run ten times; any disconnect, MPSL assert or
+    SDC fault fails it, and each run records the longest SWI5-to-`service` gap. Both sides run this
+    host, so the peer's traffic and its update are driven through the host API:
+    - `Host.start_security()` is the first half of `secure`: the same checks and results, then the
+      Session's `start` and one pass of the SMP queue, returning at once without waiting for
+      encryption. `secure` becomes `start_security` followed by its existing wait loop. The peer
+      then loops on `poll(0)` and its traffic call, reads its own Session's state
+      (`host.security.?.state`), and calls `update_connection` at the run's trigger state.
+    - Each update alternates the interval between 7.5 ms and 8.75 ms (minimum equal to maximum),
+      so it changes the interval. An update that changes no parameter is "an anchor point move",
+      and the nRF's host "would not be notified" (Core v6.2 Vol 6 Part B §5.1.1), so the run could
+      not show that the nRF passed the instant. A run with an update also fails unless the nRF's
+      host receives LE Connection Update Complete with status 0 and the new interval. The 100 ms
+      timeout exceeds (1 + 0) × interval × 2 at both values (§4.5.2).
+    - `update_connection` blocks the peer until LE Connection Update Complete, so the peer's
+      traffic pauses from the update until the instant. The rest of the nRF block carries it.
+
+    1. nRF central to the ESP32-C6 peripheral: `connect_address` with interval 7.5 ms (minimum and
+       maximum), latency 0, supervision timeout 100 ms. The nRF discovers the peer and subscribes,
+       and the peer notifies continuously from the subscription until encryption is on; the nRF
+       then calls `secure`.
+    2. nRF peripheral to the ESP32-C6 central with the same parameters. The central discovers the
+       nRF, calls `start_security`, and sends Write Commands (`write(…, true)`) continuously. When
+       its Session reaches `public_key` (its Pairing Public Key is then queued to the controller)
+       it calls `update_connection`, so the instant lands inside the nRF's DH, which the nRF runs
+       on receiving that key.
+    3. Runs 1 and 2 with no prepared key. In run 2's form the central calls `update_connection`
+       right after `start_security` returns (its Pairing Request is then queued), so the instant
+       lands inside the nRF's in-place key generation, which runs on receiving the request.
+    4. nRF advertising connectably while `prepare_keys` runs; the ESP32-C6 central connects during
+       the generation with the parameters above and sends Write Commands to the host's fixed value
+       handle (`gatt.zig:value_handle`) without discovery, which the nRF cannot answer while it
+       generates.
 
     If any run fails, the fallback is a resumable scalar multiplication that calls `service`
     between steps, which gets its own review.
@@ -234,11 +289,53 @@ Planned layout; names bind the implementation unless a review changes this doc.
   - RADIO, RTC0 and TIMER0 → `MPSL_IRQ_*_Handler`;
   - POWER_CLOCK → `MPSL_IRQ_CLOCK_Handler` (MPSL ignores events it does not own, `mpsl.rst`);
   - SWI5_EGU5 → the signal handler;
+  - RNG → the entropy handler (`entropy.zig`, priority 2, Entropy pool), which reaches the pool
+    through `owner` like the SWI5 handler;
   - ECB → `NVIC_SystemReset`. No owner of an ECB event is documented, so one is unexpected. The
     HAL's default vector (`core/src/interrupt.zig:unhandled`) panics and hangs, which would leave
     MPSL's timing undefined (Failures reset).
 
-  `hal.time`'s RTC0 entry moves to RTC1.
+  `hal.time`'s RTC0 entry moves to RTC1. Every line the glue or `hal.time` enables in a BLE image
+  (RTC1, RNG) and every line `mpsl_init` enables (Init order step 4) has an entry here, so none
+  reaches the default vector.
+- **Entropy pool.** The RNG interrupt and the foreground share the pool, so it is a small state
+  machine of its own (Ownership, Events × phases):
+  - **Ring.** `entropy.zig` keeps `bytes: [pool_size]u8` and two free-running `u32` counters in
+    `Ble`: `head`, written only by the RNG handler, and `tail`, written only by the foreground. The
+    fill level is `head -% tail`; no field has two writers.
+  - **Handler.** On VALRDY it reads `VALUE` and writes 0 to `EVENTS_VALRDY` before returning, so
+    the next byte latches a new event. It loads `tail` (acquire); with room it stores the byte at
+    `head % pool_size` and stores `head + 1` (release); at full it drops the byte and triggers
+    `TASKS_STOP`.
+  - **Take.** One foreground function serves `rand_poll` and the provider's `random_fn`: it loads
+    `head` (acquire), copies what is there up to the request, stores the new `tail` (release), and
+    then triggers `TASKS_START`, whether or not the RNG is stopped.
+  - **Stop against restart.** The handler runs above the foreground and the foreground never
+    pre-empts it. If it runs before the take's `tail` store, it may stop the RNG, and the take's
+    `TASKS_START`, which follows the store, restarts it. If it runs after the store, it sees the
+    room. So the start after every take covers every interleaving, and no running flag is
+    needed. Zephyr likewise starts the RNG after a take without checking whether it runs
+    (`entropy_nrf5.c:rng_pool_get`); that a start on a running RNG is harmless is otherwise
+    unverified here, as the product specification is not among the reviewed sources.
+  - **Late event.** The RNG has no STOP-complete event (`hal/radio/ieee802154.zig`, citing PS
+    v1.11 §6.21), so a VALRDY can latch after `TASKS_STOP`. The handler treats it as any other
+    byte: stored if there is room, otherwise dropped with another stop.
+  - **Wait.** The take repeats until the request is filled, polling `head` against a `hal.time`
+    deadline: 16 × (128 µs + 120 µs per byte still missing at the start of the wait), the same
+    16× margin over the typical figures that `hal/radio/ieee802154.zig` allows for an RNG restart
+    (timing table). Neither waiter calls `service`: `rand_poll` already runs inside it, and the
+    provider's wait is part of the provider's block. So takes never nest, and the ring has one
+    consumer at a time. Past the deadline `rand_poll` resets (it has no error return and "must
+    block until length bytes" are written, `sdc_soc.h`), and `random_fn` returns `CryptoFailed`.
+  - **Size.** `pool_size` is a power of two no smaller than both the largest `rand_poll` request
+    and the provider's largest back-to-back draw. In `negotiate` the provider draws 4 bytes per
+    passkey sample, then 32 per key-pair attempt: usually 36 bytes back to back, more only after a
+    rejected sample (up to 16 passkey samples, `smp.zig`; up to 2 key-pair attempts, as
+    `selftest_p256` draws them). It also draws 16 bytes per nonce: one nonce per pairing for Just
+    Works and Numeric Comparison, and one per round for Passkey Entry's 20 rounds (Core v6.2 Vol 3
+    Part H §2.3.5.6.3), each round separated by a Confirm and Random exchange on air. The self-test
+    logs every `rand_poll` request size and every provider draw with the fill level it found, and
+    the size is fixed from that log.
 - **Critical sections.** MicroZig's critical section sets PRIMASK, which also masks MPSL. Zephyr's
   default (`ZERO_LATENCY_IRQS` off) masks MPSL in `irq_lock` too, so NCS relies on short sections.
   nrf-mpsl leaves RADIO, RTC0 and TIMER0 unmasked instead (`critical_section_impl.rs`) and warns that
@@ -248,9 +345,10 @@ Planned layout; names bind the implementation unless a review changes this doc.
   spares priority 0 is the fallback if a measurement fails.
 - **Failures reset.** The MPSL assert and SDC fault handlers return at once. Both libraries disable
   interrupts before calling them and reset the chip on return (`mpsl.h`, `sdc.h`). A refused
-  resource (below), an unexpected ECB interrupt and an RNG timeout inside `rand_poll` call
-  `NVIC_SystemReset` for the same reason. The default `@panic` ends in `hang()`
-  (`core/src/microzig.zig`), and a hung image keeps MPSL's radio timing undefined.
+  resource (below), an unexpected ECB interrupt, an entropy deadline inside `rand_poll` and an
+  `mpsl_init` that reports MPSL already initialized call `NVIC_SystemReset` for the same reason.
+  The default `@panic` ends in `hang()` (`core/src/microzig.zig`), and a hung image keeps MPSL's
+  radio timing undefined.
 
 ### Resource ownership
 
@@ -281,7 +379,7 @@ This is the Zig form of nrf-mpsl's `Peripherals` ownership struct.
 | NVMC | SDC | `hal.nvmc` write and erase are compile errors (nrf-mpsl routes flash through timeslots, `flash.rs`). |
 | PPI 17–31 | SDC (19, 30 and 31 also MPSL) | `ppi.Channel` operations refuse 17–31. `ppi.Group.set_channels` refuses masks with bits 17–31. |
 | SWI5/EGU5 | MPSL low-priority signal | Not exposed by the HAL; the vector is taken. |
-| RNG | `entropy.zig` | `hal.rng` is a compile error. The RNG interrupt (priority 2) keeps the RNG running and fills a pool with bias-corrected bytes, stopping at full; `rand_poll` and the SMP provider take from it and wait only for bytes the pool lacks. The pool is sized to the largest request the self-test observes (timing table). Zephyr's nRF entropy driver works the same way (`drivers/entropy/entropy_nrf5.c`, ISR-filled pools). |
+| RNG | `entropy.zig` | `hal.rng` is a compile error. The RNG interrupt (priority 2) fills a pool with bias-corrected bytes and stops the RNG at full; `rand_poll` and the SMP provider take from it, restart it, and wait up to a deadline for bytes the pool lacks (Entropy pool). Zephyr's nRF entropy driver works the same way (`drivers/entropy/entropy_nrf5.c`, ISR-filled pools). |
 
 ### Controller and HCI
 
@@ -330,12 +428,33 @@ This is the Zig form of nrf-mpsl's `Peripherals` ownership struct.
   `connect_named(name, timeout_ms, parameters)` take a `ConnectionParameters` (interval minimum and
   maximum in 1.25 ms units, latency in events, supervision timeout in 10 ms units) and put it in LE
   Create Connection; `update_connection(parameters)`, central only, sends it in LE Connection Update
-  (Core v6.2 Vol 4 Part E §7.8.18) and returns when LE Connection Update Complete (§7.7.65.3)
-  arrives. `ConnectionParameters.default` is today's hard-coded set (30–50 ms interval, latency 0,
-  2.56 s supervision, from IDF NimBLE's defaults). The host refuses, with `InvalidParameters` and
-  without sending, a set outside the ranges of §7.8.12 (interval 7.5 ms to 4 s, latency 0 to 499,
-  timeout 100 ms to 32 s, minimum not above maximum) or whose timeout is not larger than
-  (1 + latency) × interval maximum × 2 (Vol 6 Part B §4.5.2). A peripheral does not choose its
+  (Core v6.2 Vol 4 Part E §7.8.18) and blocks until one of these ends:
+  - no connection: `NoConnection`, unsent; the local role is peripheral (the host records the
+    role from LE Connection Complete): `Unsupported`, unsent;
+  - a non-zero Command Status: `CommandFailed` after the drain (Reply slot), `last_hci_status`
+    holding the status;
+  - LE Connection Update Complete (§7.7.65.3) for the connection with status 0: success, and the
+    host takes the new supervision timeout from it as today;
+  - the same event with a non-zero status: `CommandFailed`, `last_hci_status` holding the status;
+  - Disconnection Complete for the connection: `Disconnected`. A peripheral that sees the instant
+    in the past drops the link and reports Instant Passed (0x28, Vol 6 Part B §5.5.1), so on the
+    central that failure arrives as a disconnection, not as an update status;
+  - none of these by the deadline: `Timeout`. The Connection Update procedure has no Link Layer
+    timeout (Vol 6 Part B §5.2), and the central's controller chooses how far ahead the instant
+    is (§5.5 asks only for at least 6 events), so a deadline of the supervision timeout plus
+    `procedure_timeout_ms`, as `disconnect` uses, could expire before a valid instant at long
+    intervals. When both controllers support the Connection Parameters Request procedure they use
+    it first (§5.1.1), and its 40 s procedure response timeout ends in a lost link (§5.2). The
+    deadline is therefore 40 s plus the larger of the old and new supervision timeouts plus
+    `procedure_timeout_ms`: a backstop, since a working controller ends the call with one of the
+    events above. After a `Timeout` a late LE Connection Update Complete is handled by the event
+    path as today.
+
+  Each end has a host test. `ConnectionParameters.default` is today's hard-coded set (30–50 ms
+  interval, latency 0, 2.56 s supervision, from IDF NimBLE's defaults). The host refuses, with
+  `InvalidParameters` and without sending, a set outside the ranges of §7.8.12 (interval 7.5 ms
+  to 4 s, latency 0 to 499, timeout 100 ms to 32 s, minimum not above maximum) or whose timeout is
+  not larger than (1 + latency) × interval maximum × 2 (Vol 6 Part B §4.5.2). A peripheral does not choose its
   parameters; the host already takes the supervision timeout from LE Connection Complete and LE
   Connection Update Complete.
 - **Reply slot and ordering.** `send_command` dispatches synchronously and stores the encoded reply
@@ -349,7 +468,11 @@ This is the Zig form of nrf-mpsl's `Peripherals` ownership struct.
   (after the link dropped), and Set Advertising Enable (after a connection made advertising stop).
   The rule, in `host.zig:command`: on a non-zero status, the host first drains every packet the
   transport has ready (receive with a zero timeout until `Timeout`), dispatching each as usual, and
-  only then returns `CommandFailed` to the caller, which re-reads connection state. With the drain:
+  only then returns `CommandFailed` to the caller, which re-reads connection state. The drain also
+  ends at `procedure_timeout_ms` from its start, so a controller that keeps producing packets
+  (advertising reports while scanning) cannot hold it; the explaining event was queued before the
+  reply, so it is among the first packets drained, and packets left over stay in the controller
+  for the next `poll`. With the drain:
   - `disconnect` returns success when the drained events show the link is down (the caller's goal);
   - the connect cancel then sees the queued LE Connection Complete and reports the connection;
   - LE Connection Update, LE Enable Encryption, the LTK replies and advertising enable see the
@@ -377,9 +500,10 @@ This is the Zig form of nrf-mpsl's `Peripherals` ownership struct.
     Part H §2.2).
 
   The nRF port supplies the FICR address with the two top bits forced to `11` (Core v6.2 Vol 6
-  Part B §1.3.2.1). The SDC's vendor command Zephyr Read Static Addresses (`sdc_hci_vs.h`) returns
-  the same FICR-derived address for Zephyr hosts; reading FICR directly keeps the host free of
-  vendor commands.
+  Part B §1.3.2.1). The SDC's vendor command Zephyr Read Static Addresses returns "the static
+  addresses programmed by the vendor at manufacturing time" (`sdc_hci_vs.h`); whether that is the
+  FICR address is unverified, as the header does not say. Reading FICR directly keeps the host free
+  of vendor commands.
 
 ## Design tables
 
@@ -387,29 +511,37 @@ This is the Zig form of nrf-mpsl's `Peripherals` ownership struct.
 
 | Phase | Libraries | Entered by | Left by | Owner |
 | --- | --- | --- | --- | --- |
-| `uninitialized` | nothing; `owner` null | boot | `Ble.init` | foreground |
-| `mpsl_only` | MPSL running, SDC not initialized | `Ble.init` | `Ble.enable` | foreground |
-| `enabled` | SDC scheduling; HCI flows | `Ble.enable` success | fault only | foreground |
-| `init_failed` | nothing: MPSL refused or was uninitialized; MPSL lines and SWI5 disabled; `hal.time` not started | `Ble.init` error after `owner` is set | reset only | foreground |
-| `failed` | MPSL running; the SDC refused its sequence | `Ble.enable` error | reset only | foreground |
-| `faulted` | interrupts off, chip resetting | MPSL assert, SDC fault, refused resource, unexpected ECB interrupt, RNG timeout | reset | library or glue |
+| `uninitialized` | nothing; `owner` null; RNG line disabled | boot | `Ble.init` | foreground |
+| `mpsl_only` | MPSL running, SDC not initialized; entropy pool filling | `Ble.init` | `Ble.enable` | foreground |
+| `enabled` | SDC scheduling; HCI flows; entropy pool filling | `Ble.enable` success | fault only | foreground |
+| `init_failed` | nothing: MPSL refused or was uninitialized; MPSL lines and SWI5 disabled; `hal.time` not started; RNG line never enabled | `Ble.init` error after `owner` is set | reset only | foreground |
+| `failed` | MPSL running; the SDC refused its sequence; entropy pool filling | `Ble.enable` error | reset only | foreground |
+| `faulted` | interrupts off, chip resetting | MPSL assert, SDC fault, refused resource, unexpected ECB interrupt, entropy deadline in `rand_poll`, `mpsl_init` reporting MPSL already initialized | reset | library or glue |
 
 ### 2. Ownership
 
-All fields are in `Ble` except `owner`, and except the host's key slot in the last row.
+All fields are in `Ble` except `owner` and `period` (module variables) and the host's key slot in
+the last row.
 
 | Field | Written by | Read by | Guard |
 | --- | --- | --- | --- |
-| `owner` (module) | `Ble.init` once | SWI5 handler, callbacks | critical section on write; never cleared |
+| `owner` (module) | `Ble.init` once | SWI5 and RNG handlers, callbacks | critical section on write; never cleared; set before either line is enabled |
 | `low_priority_pending` | SWI5 handler (set), `service` (clear) | `service` | atomic; cleared before the process call |
+| `entropy.bytes` (ring) | RNG handler, the slot at `head` only | take (`rand_poll`, `random_fn`), slots from `tail` to `head` only | the counters below: a slot is written only while outside `tail`..`head`, and read only inside it |
+| `entropy.head` | RNG handler | RNG handler; take | single writer; atomic store with release after the byte, load with acquire in the take |
+| `entropy.tail` | take | take; RNG handler (room check) | single writer; atomic store with release after the copy, load with acquire in the handler |
+| RNG task state (hardware) | RNG handler (`TASKS_STOP` at full); take (`TASKS_START` after every `tail` store) | none: nothing branches on it | ordering: the start follows the `tail` store, so a stop by the handler before the store is undone, and a handler after the store sees the room (Entropy pool) |
+| `period` (`hal.time`, module) | RTC1 handler | every `hal.time` call | atomic, as today (`time.zig`); only its RTC moves |
 | `phase` | foreground | foreground | foreground only |
 | `calibration_due_us` | `service` | `service` | foreground only |
 | `reply` (one encoded event) | `send_command` | `receive` | foreground only |
 | `hfclk_requests` (count) | `hfclk_request` and `hfclk_release` | same | foreground only; the first request calls `_src_request`, the last release calls `_src_release` |
 | `pool` | SDC after `sdc_enable` | SDC | owned by the SDC for the boot |
-| `Host.next_keys`, then `Session.prepared` (host) | `prepare_keys` (fill, no connection); LE Connection Complete (move into the Session); Disconnection Complete (move an untaken key back); `negotiate` (take) | `negotiate` | foreground only; one copy, zeroed at its source on every move |
+| `Host.next_keys`, then `Session.prepared` (host) | `prepare_keys` (fill, no connection); LE Connection Complete that creates a Session (move into it; with no Session the key stays); Disconnection Complete (move an untaken key back); `negotiate` (take) | `negotiate` | foreground only; one copy, zeroed at its source on every move |
 
-`low_priority_pending` is the only field the foreground shares with an interrupt.
+The fields an interrupt shares with the foreground are `owner` (read only by handlers),
+`low_priority_pending`, the entropy ring with its two counters and the RNG task state, and
+`hal.time`'s `period`. Each has its guard above. The MPSL handlers' state is the library's own.
 
 ### 3. Events × phases
 
@@ -418,8 +550,12 @@ All fields are in `Ble` except `owner`, and except the host's key slot in the la
 | SWI5 (low-priority work) | impossible (line disabled and unpended until `mpsl_init`) | set flag | same | impossible (line disabled and unpended) | set flag | impossible | NVIC on entry; the flag by `service` |
 | SWI5 during the process call | n/a | flag set again; the next `service` runs the process again | same | n/a | same as `mpsl_only` | n/a | same |
 | SDC host callback | impossible | impossible | inside `service`: no action (the transport polls `sdc_hci_get`) | impossible | impossible | n/a | n/a |
-| SDC `rand_poll` | impossible | impossible | inside `service`: copy from the pool, wait for missing bytes up to the deadline, reset past it | impossible | impossible | n/a | n/a |
+| SDC `rand_poll` | impossible | impossible | inside `service`: take from the pool, wait for missing bytes up to the deadline without calling `service`, reset past it | impossible | impossible | n/a | n/a |
 | HFCLK callback | impossible | inside `service`: no action (the requester polls `_src_is_running`) | same | impossible | same as `mpsl_only` | n/a | n/a |
+| RNG VALRDY | impossible (line disabled until step 7) | store the byte, or at full drop it and stop the RNG | same | impossible (step 7 not reached) | same as `mpsl_only` | n/a | `EVENTS_VALRDY` by the handler after reading `VALUE`, before returning; at start, before the interrupt is enabled and `TASKS_START` triggered |
+| RNG VALRDY while the foreground takes (between its `head` load and its `TASKS_START`) | n/a | the handler sees the `tail` stored so far: before the store it may stop the RNG at full, and the take's `TASKS_START` restarts it; after the store it stores the byte | same | n/a | same as `mpsl_only` | n/a | same |
+| RNG VALRDY latched after `TASKS_STOP` | n/a | handled as any byte: stored if there is room, otherwise dropped with another stop | same | n/a | same as `mpsl_only` | n/a | same |
+| RTC1 compare and overflow (`hal.time`) | impossible (not started) | `period` increment, as today | same | impossible (step 6 not reached) | same as `mpsl_only` | n/a | by the handler, as today (`time.zig`) |
 | RADIO, RTC0, TIMER0, POWER_CLOCK | impossible (lines disabled) | MPSL handlers | same | impossible (lines disabled) | MPSL handlers | n/a | MPSL |
 | ECB | impossible (line disabled) | reset | reset | impossible (line disabled) | reset | n/a | n/a |
 | MPSL assert, SDC fault | impossible | reset | reset | impossible (MPSL not running) | reset | n/a | n/a |
@@ -430,6 +566,8 @@ All fields are in `Ble` except `owner`, and except the host's key slot in the la
 | --- | --- | --- | --- | --- | --- | --- |
 | `Ble.init` | run | `AlreadyInitialized` (second owner) | same | same | same | unreachable |
 | `Ble.enable` | `NotInitialized` | run | `AlreadyEnabled` | `Failed` | `Failed` | unreachable |
+| `transport()` | run: returns the interface; each call below checks the phase | same | same | same | same | unreachable |
+| `transport.now` (the clock, `hal.time`) | panic (precondition, as `hal.time`) | run | run | panic (the RTC never started) | run | unreachable |
 | `transport.send_command` | `NotEnabled` | `NotEnabled` | run; `Busy` if `reply` is full | `NotEnabled` | `NotEnabled` | unreachable |
 | `transport.send_acl` | `NotEnabled` | `NotEnabled` | run | `NotEnabled` | `NotEnabled` | unreachable |
 | `transport.receive` | `NotEnabled` | `NotEnabled` | run (services MPSL while waiting) | `NotEnabled` | `NotEnabled` | unreachable |
@@ -437,11 +575,15 @@ All fields are in `Ble` except `owner`, and except the host's key slot in the la
 | `hfclk_request`, `hfclk_release` | `NotInitialized` | run | run | `NotInitialized` | run | unreachable |
 | `hal.time` (any call) | panic (precondition) | run | run | panic (the RTC never started) | run | unreachable |
 | `temperature` | `NotInitialized` | run | run | `NotInitialized` | run | unreachable |
+| provider `random_fn`, `key_pair_fn` | `CryptoFailed` (no entropy pool) | run; `CryptoFailed` past the entropy deadline | same | `CryptoFailed` (no entropy pool) | same as `mpsl_only` | unreachable |
+| provider `dh_fn` | run (needs no entropy) | run | run | run | run | unreachable |
 | any of these from an interrupt handler | contract violation; unchecked | same | same | same | same | same |
 
 The `uninitialized` and `init_failed` columns have host tests that call every entry point in that
-phase. The `hal.time` cells are tested through `time_ready`, whose false result is the panic; a
-host test cannot catch a `@panic`, so the panic call itself is not host-tested.
+phase. The `hal.time` and `transport.now` cells are tested through `time_ready`, whose false result
+is the panic; a host test cannot catch a `@panic`, so the panic call itself is not host-tested. A
+host created on the nRF transport before `Ble.init` therefore panics on its first timed call; the
+app calls `Ble.init` first.
 
 The host's key-slot entry points, by connection state:
 
@@ -455,20 +597,22 @@ The host's key-slot entry points, by connection state:
 
 ### 5. Timing budget
 
-Every P-256 row and the `rand_poll` row are blocks of `service` and of every other foreground
+Every P-256 row and both entropy wait rows are blocks of `service` and of every other foreground
 poller.
 
 | Quantity | Value | Source | Used in |
 | --- | --- | --- | --- |
 | `service` latency after SWI5 | target 2 ms; hard limit "a few 100 ms" | `mpsl.rst`; `mpsl.h` | the transport loop; measured by the self-test and the pairing gate |
-| P-256 multiplication, key pair / DH | 233 ms / 241 ms worst of three, multiplication alone, MPSL not running | first version of `selftest_p256`, XIAO nRF52840 Sense, ReleaseSmall | the three rows below; the current self-test times the provider's whole functions |
+| P-256 key pair / DH | about 242 ms / 250 ms, worst of the self-test's rounds; key generation and DH as the provider runs them, excluding the entropy wait (the pool is filled before each timed call), with MPSL not running | `selftest_p256`, XIAO nRF52840 Sense, ReleaseSmall, timed with `hal.time` | the three rows below |
 | Key generation in `prepare_keys` | one key pair; no connection exists, but a connectable advertiser can accept one during it | key pair figure above | gate run 4 |
-| Key generation in place, inside pairing | one key pair on a live link; only when no key was prepared, or on a second pairing in one connection | key pair figure above | gate run 3 |
+| Key generation in place, inside pairing | one key pair on a live link; only when no key was prepared | key pair figure above | gate run 3 |
 | DH inside pairing | one DH on a live link, every pairing | DH figure above | gate runs 1–3 |
 | SMP timer | 30 s per procedure | Core v6.2 Vol 3 Part H §3.4 | holds at most one in-place key pair and one DH |
 | Gate connection interval | 7.5 ms, the shortest baseline (BCV) value; Shorter Connection Intervals not enabled | Core v6.2 Vol 6 Part B §4.5.1, §4.6.50; `sdc.h` | pairing gate |
 | Gate supervision timeout | 100 ms, the minimum; must exceed (1 + latency) × interval × 2 | Core v6.2 Vol 6 Part B §4.5.2 | pairing gate; `ConnectionParameters` check |
-| Events before an instant | at least 6 (about 45 ms at 7.5 ms) | Core v6.2 Vol 6 Part B §5.5 | gate runs 2 and 3 |
+| Events before an instant | at least 6 (about 45 ms at 7.5 ms); no upper bound | Core v6.2 Vol 6 Part B §5.5 | gate runs 2 and 3 |
+| `update_connection` backstop | 40 s + the larger supervision timeout + `procedure_timeout_ms` (2 s); a working controller ends the call earlier with an event | Core v6.2 Vol 6 Part B §5.2 (40 s procedure response timeout; none for Connection Update); `host.zig` | `update_connection` |
+| Drain before `CommandFailed` | until `Timeout`, at most `procedure_timeout_ms` | `host.zig` | Reply slot |
 | Priority of RADIO, RTC0, TIMER0 | 0, unshared | `mpsl.h`, `mpsl.rst` | `Ble.init` |
 | Priority of ECB | 0; vector resets | `mpsl.rst` (reserved list) | `Ble.init` |
 | Priority of POWER_CLOCK and SWI5 | 6 (must be below 0) | `mpsl.rst` | `Ble.init` |
@@ -478,9 +622,11 @@ poller.
 | RC boards | `rc_ctiv = 16`, `rc_temp_ctiv = 2`, `accuracy_ppm = 500`; `mpsl_calibration_timer_handle` every 4000 ms from `service` | `mpsl_clock.h` (`MPSL_RECOMMENDED_RC_CTIV`, `_TEMP_CTIV`, and its note: a 4 s interval, at least every 8 s for ±500 ppm) | board config |
 | LFCLK running when `mpsl_init` returns | `skip_wait_lfclk_started = false` (default) | `mpsl_clock.h` | `hal.time` on RTC1 |
 | HFXO ramp-up passed to MPSL | 1400 µs | `MPSL_CLOCK_HF_LATENCY_WORST_CASE` (`mpsl_clock.h`); NCS's `MPSL_HFCLK_LATENCY` default is the same | `mpsl_clock_hfclk_latency_set` |
-| RNG rate | typical 120 µs per bias-corrected byte while running (t_RNG,BC), plus 128 µs once per start (t_RNG,START); no maximum published | nRF52840 PS v1.11 §6.21, as cited in `hal/radio/ieee802154.zig`; unverified here, as the product specification is not among the reviewed sources | pool refill rate |
+| RNG rate | typical 120 µs per bias-corrected byte while running (t_RNG,BC), plus 128 µs once per start (t_RNG,START); no maximum published | nRF52840 PS v1.11 §6.21, as cited in `hal/radio/ieee802154.zig`; unverified here, as the product specification is not among the reviewed sources | pool refill rate; both entropy deadlines |
 | Largest `rand_poll` request | 255 bytes (`uint8_t length`) | `sdc_soc.h` | sizes the worst case below |
-| `rand_poll` wait | none when the pool holds the request; otherwise typical 128 µs + 120 µs per missing byte, about 31 ms for 255 bytes from an empty pool. The deadline is 16 × that typical figure for the missing bytes; past it the glue resets. At the 255-byte maximum that deadline is about 0.49 s, beyond the hard limit, so the pool is sized to the largest request the SDC makes in practice: the self-test logs every request size, and the pool size is fixed from that log | `sdc_soc.h`; the RNG row | entropy pool size; the self-test report |
+| `rand_poll` wait | none when the pool holds the request; otherwise typical 128 µs + 120 µs per missing byte, about 31 ms for 255 bytes from an empty pool. The deadline is 16 × that typical figure for the missing bytes; past it the glue resets. At the 255-byte maximum that deadline is about 0.49 s, beyond the hard limit, so the pool is sized to cover the largest request the SDC makes in practice (Entropy pool, Size) | `sdc_soc.h`; the RNG row | entropy pool size; the self-test report |
+| Provider draws | 4 bytes per passkey sample and 32 per key-pair attempt, back to back in `negotiate` (36 bytes, more only after a rejected sample); 16 per nonce, one per pairing, or one per round over Passkey Entry's 20 rounds, each round at least a Confirm and Random exchange on air | `smp.zig`; Core v6.2 Vol 3 Part H §2.3.5.6.3 | entropy pool size |
+| Provider `random_fn` wait | none when the pool holds the draw; otherwise as the `rand_poll` row, about 4 ms for 32 bytes from an empty pool, deadline 16 × that typical figure; past it `CryptoFailed`. Part of the provider's block of `service` | the RNG row | `random_fn`; `prepare_keys` and pairing errors |
 | `mpsl_temperature_get` | about 50 µs | `mpsl_temp.h` | `temperature` |
 | Longest PRIMASK section | unmeasured | open question | self-test report |
 
@@ -497,9 +643,11 @@ The synthesized LF source is not offered.
 | Vol 4 Part E §7.7.15 | Unknown opcode: Command Status 0x01 | `hci_command: unknown opcode` |
 | Vol 4 Part E §4.1.1 | No ACL data beyond the controller's buffer count | existing host credit tests, moved with the host |
 | Vol 4 Part E §7.8.12, §7.8.18; Vol 6 Part B §4.5.2 | Connection parameters in range, minimum not above maximum, timeout larger than (1 + latency) × interval maximum × 2; otherwise refused unsent | `host: connection parameters outside the spec are refused`, `host: default connection parameters are unchanged` |
+| Vol 4 Part E §7.8.18, §7.7.65.3; Vol 6 Part B §5.2, §5.5.1 | A central's connection update ends on LE Connection Update Complete (status 0 or not), a failed Command Status, Disconnection Complete, or the backstop deadline | `host: update_connection succeeds on complete`, `host: update_connection fails on a non-zero command status`, `host: update_connection fails on a non-zero complete status`, `host: update_connection reports a disconnection`, `host: update_connection times out at the backstop`, `host: update_connection is refused unsent without a connection or as peripheral` |
 | Vol 6 Part B §1.3.2.1 | Static random address: top two bits 11; the rest not all 0 or all 1 | `identity: FICR address becomes a valid static address` |
 | Vol 3 Part H §2.2 | SMP address inputs carry the address type used on air | `identity: random-static identity changes own-address fields and SMP inputs` |
-| Vol 3 Part H §2.3.6 | A key pair serves one pairing attempt, successful or failed; never a second | `smp: a prepared key is taken by one pairing and never reused, for success, failure, timeout and disconnect`, `host: an untaken key survives disconnection`, `host: second pairing on one connection generates in place` |
+| Vol 3 Part H §2.3.6 | A key pair serves one pairing attempt, successful or failed; never a second | `smp: a prepared key is taken by one pairing and never reused, for success, failure, timeout and disconnect`, `host: an untaken key survives disconnection`, `host: a type-2 peer leaves the key slot full` |
+| Vol 3 Part H §3.4 | One pairing per physical link | `smp: a second Pairing Request on one connection is refused and generates no key` |
 
 ### 7. Interface consumer traces
 
@@ -508,6 +656,14 @@ The synthesized LF source is not offered.
 Consumers: the host in `drivers/src/ble/` on both ports. A later HCI bridge to a PC host would use the
 same interface but needs more dispatcher entries (a PC host sends Read Local Supported Commands and
 Features, which NCS synthesizes, `hci_internal.c`); that is its own issue.
+
+| Consumer call | Interface call | When |
+| --- | --- | --- |
+| `Host.command` (every HCI command) | `send_command` | one at a time, after the previous reply |
+| `Host.poll`, and `Host.wait` through it | `receive(timeout)` | every blocking host call's wait |
+| the drain before `CommandFailed` (Reply slot) | `receive(0)` until `Timeout` or its deadline | after a non-zero command status |
+| `Host.send_frame` (ATT and SMP frames) | `send_acl` | with an ACL credit in hand |
+| `Host.now` (every deadline) | the clock | before and after each wait |
 
 - **Correlation:** one command in flight; the reply is matched by opcode.
 - **Buffer lifetime:** `send_*` copies before returning; `receive` returns the packet by value.
@@ -519,8 +675,11 @@ Features, which NCS synthesizes, `hci_internal.c`); that is its own issue.
   do received packets. `receive` with a zero timeout returns a ready packet or `Timeout` without
   waiting, which the drain rule relies on. The nRF glue validates command lengths itself
   (`hci_command.zig`); ESP passes the packet to its controller unchecked.
-- **Unavailable:** before enable, `NotEnabled`; the clock still advances, so a blocking caller times
-  out rather than spinning.
+- **Unavailable:** on the nRF, `send_command`, `send_acl` and `receive` return `NotEnabled` in
+  every phase but `enabled`. The clock is `hal.time`, which runs from `mpsl_only` onward, so in
+  `mpsl_only` and `failed` a blocking caller times out rather than spinning. In `uninitialized`
+  and `init_failed` the clock panics (Entry points), so a host must not run before `Ble.init`
+  succeeds.
 - **Same meaning across ports:** packets exclude the H4 type byte; `Packet.kind` carries the type.
 
 #### `SMP_Crypto`
@@ -549,10 +708,13 @@ nRF, and the host tests' deterministic provider.
   Each key pair the consumer receives is used for one pairing attempt (§2.3.6); the provider holds
   no key state.
 - **Blocking:** every call blocks its caller until done. The nRF provider's `key_pair_fn` and
-  `dh_fn` take the P-256 times in the timing table; `random_fn` waits only for bytes the entropy
-  pool lacks. The C6 provider's ECC times are unmeasured.
-- **Unavailable:** the nRF provider before `Ble.init` has started the entropy pool returns
-  `CryptoFailed` rather than waiting on an RNG that is not running.
+  `dh_fn` take the P-256 times in the timing table, plus, for `key_pair_fn`, any entropy wait;
+  `random_fn` waits only for bytes the entropy pool lacks, up to the entropy deadline, and returns
+  `CryptoFailed` past it (Entropy pool). The C6 provider's ECC times are unmeasured.
+- **Unavailable:** the nRF provider's `random_fn` and `key_pair_fn` return `CryptoFailed` in
+  `uninitialized` and `init_failed`, where the entropy pool was never started (Init order step 7),
+  rather than waiting on an RNG that is not running; `dh_fn` needs no entropy and runs in every
+  phase.
 - **Same meaning across ports:** coordinates, scalars and the shared X are big-endian on both
   providers; `CryptoFailed` means the same refusal.
 
@@ -587,8 +749,8 @@ is not prior art we can read. The public timeslot API is.
 
 - ESP BLE host, `port/espressif/esp/src/hal/radio/ble/`: the host this design moves. Its transport
   becomes `HCI_Transport` and its crypto provider `SMP_Crypto`, and it gains the identity setting,
-  the drain before `CommandFailed`, the key slot, connection parameters and `update_connection`
-  (Code map). ESP's controller takes raw HCI packets, so it needs no dispatcher.
+  the drain before `CommandFailed`, the key slot, connection parameters, `update_connection` and
+  `start_security` (Code map). ESP's controller takes raw HCI packets, so it needs no dispatcher.
 - ESP `Controller` and `active`, `port/espressif/esp/src/hal/radio/bluetooth.zig`: one controller per
   boot behind a routing pointer, reused. ESP's callbacks push to an RTOS queue; the SDC is pulled
   from the foreground, so the nRF needs no queue.
@@ -604,6 +766,10 @@ is not prior art we can read. The public timeslot API is.
   host task, compile-time peripheral ownership, polled HFCLK, and timeslot flash. Its MPSL-preserving
   critical section is kept as our fallback. Not reused: trouble's single key pair for the host's
   lifetime (Key pair).
+- Zephyr's nRF entropy driver, `drivers/entropy/entropy_nrf5.c`: an RNG interrupt filling a ring
+  that foreground code drains, stopping the RNG at full and starting it after a take. Reused; it
+  differs in having two pools and an index pair for nested readers, which one foreground consumer
+  does not need (Entropy pool).
 - NimBLE: no public integration with the SDC was found; NimBLE ships its own controller for nRF5
   parts. Its host/transport split is the split `HCI_Transport` makes.
 
@@ -627,7 +793,7 @@ is not prior art we can read. The public timeslot API is.
   lives in `drivers/` rather than `modules/` (Host location).
 - [interrupts.md](interrupts.md): an nRF BLE row in the singleton routing table (`owner: ?*Ble`,
   `AlreadyInitialized`, none: held for the boot) and in the interrupt-to-foreground table (SWI5 as
-  a wakeup flag, work in `service`).
+  a wakeup flag, work in `service`; RNG filling the entropy ring that the foreground drains).
 - [usb-device.md](usb-device.md): the HFCLK rule (Resource ownership) and the rule that a P-256
   operation stops USB polling for its duration (Execution context).
 - [base-interfaces.md](base-interfaces.md): the `HCI_Transport` and `SMP_Crypto` contracts.
@@ -646,23 +812,27 @@ Planned; each item names the test the implementation adds.
   RTC state.
 - Ownership: host tests that PPI channels 17–31 and group masks touching them are refused, and a
   compile-time test that a BLE image's `Timer` and `Rtc` lack `.timer0` and `.rtc1`.
-- Entropy pool: host test with a fake RNG for refill, drain, a request larger than the pool, and
-  the deadline.
-- Init failure: host tests for each `Ble.init` error and the line state it leaves.
+- Entropy pool: host tests with a fake RNG for refill, drain, a request larger than the pool, both
+  deadlines (`rand_poll` resets, `random_fn` returns `CryptoFailed`), the handler stopping at full
+  before and after the take's `tail` store (the RNG is running after the take in both), and a byte
+  latched after a stop.
+- `update_connection`: a host test for each end (Connection parameters).
+- Init failure: host tests for each `Ble.init` error and the line state it leaves (the RNG line
+  never enabled), and that `-NRF_EPERM` from `mpsl_init` resets without touching a line.
 - Identity, connection parameters, the key slot, and every member of the reply-reorder class in
   both arrival orders: host tests in `drivers/src/ble/`.
 - Moved host: its existing tests run from `drivers/src/ble/`; the ESP BLE examples still build, and
   their behavior is unchanged.
 - Off means unchanged: `scripts/image_compare.sh` in the PR.
 - On hardware (XIAO nRF52840 Sense):
-  - P-256 timing: `selftest_p256`. Its first version gave the multiplication figures in the timing
-    table. The current version times the provider's whole key pair and DH; its figures replace the
-    table's once it has run, and it calls `crypto.zig` once that exists.
+  - P-256 timing: `selftest_p256` gave the timing table's figures. It times key generation and DH
+    as the provider runs them, excluding the entropy wait, which the `rand_poll` and pool rows
+    budget. It calls `crypto.zig` once that exists.
   - Advertise and accept a connection from a PC.
-  - Scan for and connect to an ESP32 peer running the existing ESP BLE self-test.
+  - Scan for and connect to an ESP32-C6 running the existing `ble_peripheral` example.
   - The pairing gate, all four runs (Latency target and P-256).
-  - Report the LFCLK source, longest masked interval, longest SWI5-to-`service` gap, and every
-    `rand_poll` request size.
+  - Report the LFCLK source, longest masked interval, longest SWI5-to-`service` gap, every
+    `rand_poll` request size, and every provider draw with the pool's fill level at the draw.
 
 ## Open questions
 
@@ -673,5 +843,5 @@ Planned; each item names the test the implementation adds.
 - Keeping a fault site across the reset needs a no-init RAM region, which the linker does not have
   yet.
 - Low-power waiting needs a deadline wake in `hal.time`; the transport polls until then.
-- The entropy pool size waits on the self-test's log of `rand_poll` request sizes.
+- The entropy pool size waits on the self-test's log of `rand_poll` requests and provider draws.
 - 802.15.4 coexistence, as above, needs its own reviewed table changes.
