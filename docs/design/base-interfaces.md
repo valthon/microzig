@@ -35,6 +35,11 @@ the bus from selection through deselection. Check the adapter's timeout scope an
 - `drivers/src/base/DateTime.zig:from_timestamp` converts Unix epoch milliseconds to UTC
   from `1970-01-01T00:00:00.000Z` through `65535-12-31T23:59:59.999Z`, saturating at the
   upper bound. Formatting uses caller storage.
+  `to_timezone` returns the source as-is when the requested timezone matches. Otherwise it
+  propagates source `timestamp` errors, including `InvalidYear` for a pre-epoch source.
+  After successful source conversion it applies the destination offset, preserving the
+  instant, or returns `InvalidOffset` if the destination calendar cannot represent it.
+  A westward timezone can display a local date in 1969 for an instant at or after the UTC epoch.
 - `drivers/src/base/DatagramDevice.zig:VTable` has optional connect and disconnect hooks.
   They default to no-ops. Pair a successful connect with disconnect when using device
   selection. Absent slots return `Unsupported`. Read returns a count and on `BufferOverrun`
@@ -142,6 +147,8 @@ count fits `CNTR.NDT` in the port's register definitions.
   and "Boundary Conditions - Feb/Mar - Leap Year" in `drivers/src/base/DateTime.zig`.
   The final day of a leap year and upper-bound saturation use "from_timestamp handles the last day of a leap year"
   and "from_timestamp handles the full year range".
+  Local-to-local conversion and the epoch boundary use "timezone conversion preserves the instant and HTTP date"
+  and "timezone conversion crosses the local epoch boundary".
 - Direction and levels use "TestDevice" in `drivers/src/base/Digital_IO.zig`. Input consumers use
   "DebouncedButton" in `drivers/src/input/debounced_button.zig`, "RotaryEncoder" in
   `drivers/src/input/rotary_encoder.zig` and "KeyboardMatrix" in `drivers/src/input/keyboard_matrix.zig`.

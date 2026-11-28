@@ -476,22 +476,21 @@ fn from_timestamp_in_timezone(in_time: u64, timezone: Timezone) ?DateTime {
 }
 
 /// Convert a DateTime to a timestamp in milliseconds since the epoch
-/// 1970-01-01 00:00:00
+/// 1970-01-01 00:00:00 UTC.
 ///
-/// Trying to convert a date prior to 1970-01-01 will return an error.
-///
+/// Returns InvalidYear if the represented instant precedes the UTC epoch.
 pub fn timestamp(self: DateTime) Error!u64 {
     try self.is_valid();
 
-    if (self.year < 1970) return error.InvalidYear;
+    if (self.year < calendar_start_year) return error.InvalidYear;
 
     const leap_year = is_leap_year(self.year);
 
-    // First computer number of days since 1970-01-01
-    var result: u64 = @as(u64, self.year - 1970) * 365;
+    // Count the days since the start of the local calendar.
+    var result: u64 = @as(u64, self.year - calendar_start_year) * 365;
 
     // Add leap years
-    for (1970..self.year) |y| {
+    for (calendar_start_year..self.year) |y| {
         if (is_leap_year(@intCast(y))) {
             result += 1;
         }
@@ -537,18 +536,7 @@ pub fn timestamp(self: DateTime) Error!u64 {
     result *= 1_000;
     result += @as(u64, self.millisecond);
 
-    // Subtract the timezone offset checking for underflow.
-
-    const tz_offset = self.timezone.offset(.UTC);
-
-    if (tz_offset > 0) {
-        if (result < @abs(tz_offset)) return error.InvalidYear;
-        result -= @abs(tz_offset);
-    } else {
-        result += @abs(tz_offset);
-    }
-
-    return result;
+    return shift_timestamp(result, self.timezone.offset(.UTC) - epoch_from_calendar_start) orelse error.InvalidYear;
 }
 
 /// Offset the DateTime by a number of milliseconds
@@ -562,14 +550,10 @@ pub fn offset(self: DateTime, offset_ms: i64) Error!DateTime {
     return DateTime.from_timestamp(t);
 }
 
-/// Convert a DateTime to a different timezone
+/// Represent the same instant in another timezone.
 pub fn to_timezone(self: DateTime, tz: Timezone) Error!DateTime {
-    const delta = tz.offset(self.timezone);
-    var result = try self.offset(-delta);
-
-    result.timezone = tz;
-
-    return result;
+    if (self.timezone == tz) return self;
+    return from_timestamp_in_timezone(try self.timestamp(), tz) orelse error.InvalidOffset;
 }
 
 /// Compute the day of the week for a given date
@@ -998,4 +982,37 @@ test "from_timestamp handles the full year range" {
     try std.testing.expectEqual(last, DateTime.from_timestamp(ts));
     try std.testing.expectEqual(last, DateTime.from_timestamp(ts + 1));
     try std.testing.expectEqual(last, DateTime.from_timestamp(std.math.maxInt(u64)));
+}
+
+test "timezone conversion preserves the instant and HTTP date" {
+    const utc = DateTime.from_timestamp(1_704_715_200_000); // 2024-01-08 12:00 UTC
+    const east = try Timezone.from_string("+02:00");
+    const west = try Timezone.from_string("-05:30");
+
+    const local = try utc.to_timezone(east);
+    try std.testing.expectEqual(14, local.hour);
+    try std.testing.expectEqual(utc, try local.to_timezone(.UTC));
+    try std.testing.expectEqual(try utc.timestamp(), try local.timestamp());
+    const other = try local.to_timezone(west);
+    try std.testing.expectEqual(6, other.hour);
+    try std.testing.expectEqual(30, other.minute);
+    try std.testing.expectEqual(try utc.timestamp(), try other.timestamp());
+
+    var buffer: [29]u8 = undefined;
+    const len = try local.to_rfc_7231(&buffer);
+    try std.testing.expectEqualStrings("Mon, 08 Jan 2024 12:00:00 GMT", buffer[0..len]);
+}
+
+test "timezone conversion crosses the local epoch boundary" {
+    const west = try Timezone.from_string("-05:30");
+    const epoch = DateTime.from_timestamp(0);
+    const local = try epoch.to_timezone(west);
+    try std.testing.expectEqual(1969, local.year);
+    try std.testing.expectEqual(12, local.month);
+    try std.testing.expectEqual(31, local.day);
+    try std.testing.expectEqual(18, local.hour);
+    try std.testing.expectEqual(30, local.minute);
+    try std.testing.expectEqual(0, try local.timestamp());
+    try std.testing.expectEqual(epoch, try local.to_timezone(.UTC));
+    try std.testing.expectError(error.InvalidOffset, local.offset(-1));
 }
