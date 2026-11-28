@@ -92,7 +92,7 @@ pub const TestDevice = struct {
     }
     pub fn read(ctx: *anyopaque, offset: u32, data: []u8) ReadError!usize {
         const td: *TestDevice = @ptrCast(@alignCast(ctx));
-        if (td.write_enabled) {
+        if (td.read_enabled) {
             std.debug.print("Reading offset: {}\n", .{offset});
             const length = data.len;
             for (0..length) |i| {
@@ -171,4 +171,21 @@ test "write without a write slot does not erase" {
     var data = [_]u8{0x80};
     try std.testing.expectError(error.Unsupported, mem.write(0, &data));
     try std.testing.expectEqual(0x42, contents);
+}
+
+test "TestDevice gates reads independently of writes" {
+    var td: TestDevice = .{
+        .arena = std.heap.ArenaAllocator.init(std.testing.allocator),
+        .read_enabled = true,
+        .write_enabled = false,
+    };
+    defer td.arena.deinit();
+
+    const mem = td.block_memory();
+    var buffer: [1]u8 = undefined;
+    try std.testing.expectEqual(1, try mem.read(0, &buffer));
+
+    td.read_enabled = false;
+    td.write_enabled = true;
+    try std.testing.expectError(error.ReadDisabled, mem.read(0, &buffer));
 }

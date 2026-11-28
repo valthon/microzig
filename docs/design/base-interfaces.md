@@ -124,6 +124,8 @@ count fits `CNTR.NDT` in the port's register definitions.
 - Block size and enable gates use "TestDevice" in `drivers/src/base/BlockMemory.zig`.
 - A missing write slot leaves the sector unerased, as checked by "write without a write slot does not erase"
   in `drivers/src/base/BlockMemory.zig`.
+- Independent read and write permissions use "TestDevice gates reads independently of writes"
+  in `drivers/src/base/BlockMemory.zig`.
 - Deadline checks and widened ms conversion use "TestDevice" and "sleep_ms" in `drivers/src/base/ClockDevice.zig`.
 - Selection, short buffer prefix and vectored writes use "TestDevice" in `drivers/src/base/DatagramDevice.zig`.
   Full-duplex lengths and slot absence use "transceive", "transceive fails if the reply doesn't fill the buffer"
@@ -152,7 +154,6 @@ count fits `CNTR.NDT` in the port's register definitions.
 
 ## Open questions
 
-- `drivers/src/base/BlockMemory.zig:TestDevice.read` checks the write-enable flag despite having a separate read flag. ([#75](https://github.com/valthon/microzig/issues/75))
 - `port/microchip/atmega/src/hals/atmega328p/drivers.zig:SPI_DatagramDevice` waits without a timeout.
 - `drivers/src/base/ClockDevice.zig:Timeout.diff` can underflow if called after the deadline. ([#75](https://github.com/valthon/microzig/issues/75))
 - `port/wch/ch32v/src/hals/time.zig:get_time_since_boot` can read a torn `u64` on RV32 when the TIM2 interrupt increments it across a low-word rollover. ([#78](https://github.com/valthon/microzig/issues/78))
