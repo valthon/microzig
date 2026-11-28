@@ -377,6 +377,9 @@ pub const tcp = struct {
         on_recv: ?OnRecv = null,
         on_sent: ?OnSent = null,
         on_connect: ?OnConnect = null,
+        /// Set while `on_recv` runs: `close` marks the receive loop's
+        /// stack flag, so the loop stops without touching the wrapper again.
+        receive_closed: ?*bool = null,
 
         fn open(self: *Self, pcb: *lwip.tcp_pcb) void {
             assert(self.nic != null);
@@ -446,12 +449,18 @@ pub const tcp = struct {
                 return lwip.ERR_OK;
             }
 
+            var closed = false;
+            self.receive_closed = &closed;
             var pbuf: *lwip.pbuf = c_pbuf;
             while (true) {
                 if (self.on_recv) |cb| cb(self, payload_bytes(pbuf));
+                // Once on_recv has closed this connection the wrapper may
+                // already be freed or reused, so it is not touched again.
+                if (closed) return lwip.ERR_OK;
                 if (pbuf.next == null) break;
                 pbuf = pbuf.next;
             }
+            self.receive_closed = null;
             if (self.pcb) |pcb| {
                 lwip.tcp_recved(pcb, c_pbuf.*.tot_len);
             }
@@ -470,10 +479,21 @@ pub const tcp = struct {
             try c_err(lwip.tcp_output(pcb));
         }
 
+        /// The wrapper gets no further callbacks for this connection and can
+        /// be reused once `close` returns, although lwIP keeps the PCB until
+        /// the FIN exchange ends.
         pub fn close(self: *Self) !void {
             const pcb = self.pcb orelse return Error.NotConnected;
+            // A closing PCB can still report acknowledged data or a reset.
+            lwip.tcp_arg(pcb, null);
+            lwip.tcp_recv(pcb, null);
+            lwip.tcp_sent(pcb, null);
+            lwip.tcp_err(pcb, null);
             self.pcb = null;
             self.state = .closed;
+            const receiving = self.receive_closed;
+            self.receive_closed = null;
+            if (receiving) |flag| flag.* = true;
             c_err(lwip.tcp_close(pcb)) catch |err| {
                 lwip.tcp_abort(pcb);
                 return err;
