@@ -61,20 +61,100 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 export TMPDIR=$scratch
 
+# Use Zig's syntax tree so comments and line breaks cannot change the
+# inventory. Require a literal array and a literal name in every entry.
+cat > "$scratch/selectors.zig" <<'ZIG'
+const std = @import("std");
+const Ast = std.zig.Ast;
+
+pub fn main(init: std.process.Init) !void {
+    const allocator = init.arena.allocator();
+    const args = try init.minimal.args.toSlice(allocator);
+    const path = args[1];
+    const source = try std.Io.Dir.cwd().readFileAllocOptions(
+        init.io,
+        path,
+        allocator,
+        .limited(1024 * 1024),
+        .of(u8),
+        0,
+    );
+    const tree = try Ast.parse(allocator, source, .{ .mode = .zig });
+    if (tree.errors.len != 0) std.process.fatal("cannot parse {s}", .{path});
+
+    const body = for (tree.rootDecls()) |decl| {
+        if (tree.nodeTag(decl) != .fn_decl) continue;
+        var buffer: [1]Ast.Node.Index = undefined;
+        const proto = tree.fullFnProto(&buffer, decl).?;
+        const name = tree.tokenSlice(proto.name_token orelse continue);
+        if (std.mem.eql(u8, name, "build")) break tree.nodeData(decl).node_and_node[1];
+    } else std.process.fatal("{s} has no build function", .{path});
+    var body_buffer: [2]Ast.Node.Index = undefined;
+    const statements = tree.blockStatements(&body_buffer, body).?;
+
+    var out = std.Io.File.stdout().writer(init.io, &.{});
+    for (args[2..]) |table| {
+        var node = for (statements) |statement| {
+            const decl = tree.fullVarDecl(statement) orelse continue;
+            const name = tree.tokenSlice(decl.ast.mut_token + 1);
+            if (std.mem.eql(u8, name, table)) break decl.ast.init_node.unwrap() orelse
+                std.process.fatal("{s}: {s} has no initializer", .{ path, table });
+        } else std.process.fatal("{s}: missing example table {s}", .{ path, table });
+        if (tree.nodeTag(node) == .address_of) node = tree.nodeData(node).node;
+        var array_buffer: [2]Ast.Node.Index = undefined;
+        const array = tree.fullArrayInit(&array_buffer, node) orelse {
+            // The parser treats an empty .{} as a struct literal.
+            if (tree.fullStructInit(&array_buffer, node)) |empty| {
+                if (empty.ast.fields.len == 0) continue;
+            }
+            std.process.fatal("{s}: {s} must be an array literal", .{ path, table });
+        };
+        for (array.ast.elements, 1..) |entry, index| {
+            const name = try selector(tree, allocator, entry) orelse
+                std.process.fatal("{s}: cannot classify {s} entry {d}", .{ path, table, index });
+            try out.interface.print("{s}\n", .{name});
+        }
+    }
+}
+
+fn selector(tree: Ast, allocator: std.mem.Allocator, entry: Ast.Node.Index) !?[]const u8 {
+    var buffer: [2]Ast.Node.Index = undefined;
+    const fields = tree.fullStructInit(&buffer, entry) orelse return null;
+    for (fields.ast.fields) |value| {
+        // A struct field value is preceded by its identifier and equals sign.
+        const token = tree.firstToken(value) - 2;
+        const field = tree.tokenSlice(token);
+        const key = if (std.mem.startsWith(u8, field, "@\""))
+            try std.zig.string_literal.parseAlloc(allocator, field[1..])
+        else
+            field;
+        if (!std.mem.eql(u8, key, "name")) continue;
+        if (tree.nodeTag(value) != .string_literal) return null;
+        const name = try std.zig.string_literal.parseAlloc(allocator, tree.tokenSlice(tree.nodeMainToken(value)));
+        if (name.len == 0) return null;
+        for (name) |byte| {
+            if (!std.ascii.isAlphanumeric(byte) and byte != '_' and byte != '-') return null;
+        }
+        return name;
+    }
+    return null;
+}
+ZIG
+
 build_suite() {
-    local side=$1 suite=$2 prefix=$scratch/$1/$2
-    local selectors name radio_name file stem digest found
-    local -a files
-    local -A images=()
+    local side=$1 suite=$2 prefix=$scratch/install
+    local selectors name radio_name file image stem digest found
+    local -a tables formats
+    local -A hashes=()
 
     cd -- "$checkout/examples/$suite"
-    # Only read names from the example tables. ESP also installs its LP
-    # images on every invocation, independent of -Dexample.
-    selectors=$(sed -nE '
-        /^    const (available_examples|examples|board_examples)[ :]/,/^    \};/ {
-            s/.*\.name[[:space:]]*=[[:space:]]*"([[:alnum:]_-]+)".*/\1/p
-        }
-    ' build.zig | sort -u)
+    if [[ "$suite" == nordic/nrf5x ]]; then
+        tables=(available_examples)
+    else
+        tables=(examples board_examples)
+    fi
+    selectors=$("$zig" run "$scratch/selectors.zig" -- "$PWD/build.zig" "${tables[@]}" | sort -u) ||
+        fail "$side could not enumerate examples for $suite"
     for name in $selectors; do
         if [[ -v 'excluded[$name]' ]]; then
             printf 'SKIP %s %s/%s (%s)\n' "$side" "$suite" "$name" "${excluded[$name]}"
@@ -94,29 +174,36 @@ build_suite() {
         for file in "$prefix"/firmware/*; do
             stem=${file##*/}
             stem=${stem%.*}
-            if [[ "$stem" == "$name" || "$stem" == *_"$name" ]]; then
+            if [[ "$suite" == nordic/nrf5x && "$stem" == "$name" ]] ||
+                [[ "$suite" == espressif/esp && "$stem" =~ ^(esp32_c[36](_direct_boot|_flashless)?|xiao_esp32_c6)_${name}$ ]]; then
                 found=true
                 break
             fi
         done
         "$found" || fail "$side built no image for $suite/$name"
+
+        # Substring matches and ESP's unconditional LP builds can produce the
+        # same image in multiple invocations. Require each copy to agree.
+        for file in "$prefix"/firmware/*; do
+            # Leave out the debug ELF when a board-format image exists.
+            formats=("${file%.*}".*)
+            if [[ "$file" == *.elf ]] && (( ${#formats[@]} > 1 )); then
+                continue
+            fi
+            image=${file##*/}
+            digest=$(sha256sum < "$file")
+            digest=${digest%% *}
+            if [[ "${hashes[$image]:-$digest}" != "$digest" ]]; then
+                fail "$side produced inconsistent builds of $suite/$image"
+            fi
+            hashes[$image]=$digest
+        done
+        rm -rf -- "$prefix"
     done
 
-    files=("$prefix"/firmware/*)
-    (( ${#files[@]} > 0 )) || fail "$side installed no images for $suite"
-    # The build installs an ELF for debugging. When a target also installs a
-    # board-format image, compare that image. ELF-only targets use their ELF.
-    for file in "${files[@]}"; do
-        if [[ "$file" != *.elf ]]; then
-            images[${file%.*}]=1
-        fi
-    done
-    for file in "${files[@]}"; do
-        if [[ "$file" == *.elf && -v 'images[${file%.*}]' ]]; then
-            continue
-        fi
-        digest=$(sha256sum < "$file")
-        printf '%s/%s %s\n' "$suite" "${file##*/}" "${digest%% *}"
+    (( ${#hashes[@]} > 0 )) || fail "$side installed no images for $suite"
+    for image in "${!hashes[@]}"; do
+        printf '%s/%s %s\n' "$suite" "$image" "${hashes[$image]}"
     done >> "$scratch/$side.hashes"
 }
 
