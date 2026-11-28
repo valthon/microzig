@@ -78,7 +78,12 @@ fn valid_candidate(candidate: Scalar) bool {
     const zero = std.crypto.timing_safe.eql(Scalar, candidate, zero_scalar);
     const debug = std.crypto.timing_safe.eql(Scalar, candidate, debug_private_key);
     const canonical = if (P256.scalar.rejectNonCanonical(candidate, .big)) |_| true else |_| false;
-    return (@intFromBool(zero) | @intFromBool(debug) | @intFromBool(!canonical)) == 0;
+    var rejected: u32 = @intFromBool(zero) | @intFromBool(debug) | @intFromBool(!canonical);
+    // Keep the optimizer from splitting the public discard decision into a branch per check.
+    asm volatile (""
+        : [mask] "+r" (rejected),
+    );
+    return rejected == 0;
 }
 
 pub const Job = struct {
