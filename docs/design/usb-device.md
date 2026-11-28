@@ -109,7 +109,8 @@ cited at `port/raspberrypi/rp2xxx/src/hal/usb.zig:Polled.poll`).
 | Boot keyboard `send_report` | Pass the current report on each foreground poll. GET_REPORT reads this input even if it could not be queued. | Return false while IN is busy or an unchanged report is inhibited. A zero idle duration permits only changes after the first report. |
 | HID `receive_report` / `receive_report_bytes` | Call from the foreground after polling. | Consume the latest unread valid report from either pipe. The typed call requires a matching wire length and leaves reports of other lengths pending for the byte-reading call. |
 | STM32F103 `EpControl` | Match each `Config.endpoints` entry's `endpoint` and `ep_control` numbers so I/O uses the PMA entry assigned during init. | Wait for TX completion before reusing armed PMA because `write_buffer`, `USB_send` and `ZLP` lack busy checks. |
-| STM32F103 `USB_read` | Keep the caller-provided `Config.RX_buffer` alive while USB uses it. | The call rearms RX, so consume or copy the borrowed bytes before the next read replaces them. |
+| STM32F103 endpoint buffers | Pass known descriptor maxima in `rx_max_packet_size` and `tx_max_packet_size`. Each active interrupt direction requires a positive declaration. With no declaration, control uses the largest legal maximum that fits both allocations, and bulk uses the largest legal maximum that fits each direction. The PMA layout supports single-buffered endpoints. | Init and runtime I/O require a packet buffer before enabling RX or TX. A zero allocation can represent an unused direction on a non-control endpoint. |
+| STM32F103 `USB_read` | Keep the caller-provided `Config.RX_buffer` alive while USB uses it. | The call rearms RX after a successful read or after discarding an oversized packet and returning `RecvBufferOVF`. Consume or copy borrowed bytes before the next read replaces them. |
 
 ### Timing budget
 
@@ -128,6 +129,9 @@ cited at `port/raspberrypi/rp2xxx/src/hal/usb.zig:Polled.poll`).
 | Clause and code citation | Rule |
 | --- | --- |
 | USB 2.0 §5.5.5 in `core/src/core/usb.zig:DeviceController.on_setup_req` | A new SETUP ends the old transfer. |
+| RM0008 Rev 21 §§23.4.2 and 23.5.2 in STM32F103 `usb_ll.usb_handler` | Discard a co-latched old EP0 IN completion before dispatching SETUP. |
+| [RM0008 Rev 21 §23.5.3, Table 177](https://www.st.com/resource/en/reference_manual/rm0008-stm32f101xx-stm32f102xx-stm32f103xx-stm32f105xx-and-stm32f107xx-advanced-armbased-32bit-mcus-stmicroelectronics.pdf) | Program the RX count to match the PMA allocation. A 64-byte allocation uses `BL_SIZE=1` and `NUM_BLOCK=1`. |
+| USB 2.0 §§5.5.3, 5.7.3, 5.8.3 and 9.3 in STM32F103 `usb_ll` | Check declared full-speed packet sizes and allocated capacity before arming an endpoint. Control RX must accommodate an eight-byte SETUP. |
 | USB 2.0 §5.5.3 and §8.5.3 in `core/src/core/usb.zig:DeviceController` | End data on a short packet or at the requested length. |
 | USB 2.0 §9.2.7 and §8.5.3.4 in the header of `core/src/core/usb/ControlRequest.zig` | Stall an unsupported control request. |
 | USB 2.0 §9.4.6 in `core/src/core/usb.zig:DeviceController` | Software SET_ADDRESS requires an OUT request with zero index, zero length, and a seven-bit address. Apply the address on status IN completion. |
@@ -421,8 +425,4 @@ Run `zig build test` in each package. `core/build.zig:build` reaches USB via `co
 - `examples/stmicro/stm32/src/stm32f1xx/usb_hid.zig:USB_conf` relies on the default reset handler, which leaves `config`, `device_addr` and `to_report` unchanged, so the app can send before reconfiguration, wait for a discarded report completion or apply a stale address. ([#73](https://github.com/valthon/microzig/issues/73))
 - `examples/stmicro/stm32/src/stm32f1xx/usb_cdc.zig:ep0_setup` leaves `device_addr`, `remain_pkg` and `CDC_coding` pending, so later callbacks can apply an abandoned address or use stale control data. ([#73](https://github.com/valthon/microzig/issues/73))
 - `examples/stmicro/stm32/src/stm32f1xx/usb_hid.zig:ep0_setup` leaves `device_addr` pending, and `examples/stmicro/stm32/src/stm32f1xx/usb_hid.zig:ep0_tx` can reapply it because it never clears it. ([#73](https://github.com/valthon/microzig/issues/73))
-- `port/stmicro/stm32/src/hals/STM32F103/usb_internals/usb_ll.zig:usb_handler` dispatches the previous transfer's TX completion after the new SETUP callback when both are pending in one snapshot, so it can apply a newly pending address before its status packet completes even if the application clears old state at SETUP. ([#73](https://github.com/valthon/microzig/issues/73))
-- `port/stmicro/stm32/src/hals/STM32F103/usb_internals/usb_ll.zig:usb_check` accepts mismatched endpoint and controller slot numbers, so endpoint I/O can use the wrong PMA entry. ([#73](https://github.com/valthon/microzig/issues/73))
 - `port/stmicro/stm32/src/hals/STM32F103/usb_internals/usb_ll.zig:inner_init` waits for RESET without a deadline.
-- `port/stmicro/stm32/src/hals/STM32F103/usb_internals/usb_ll.zig:get_epc_from_ep` reads the nonexistent `Endpoint.EpControl` field. ([#59](https://github.com/valthon/microzig/issues/59))
-- `port/stmicro/stm32/src/hals/STM32F103/usb_internals/usb_ll.zig:usb_runtime_init` instantiates `usb_check` at runtime, where calls to `comptime_or_runtime_err` leave error unions unhandled. ([#73](https://github.com/valthon/microzig/issues/73))

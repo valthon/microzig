@@ -26,6 +26,9 @@ comptime {
     _ = microzig.export_startup();
 }
 
+const ep0_max_packet_size = 64;
+const report_max_packet_size = 8;
+
 // ============== HID Descriptor ================
 const DeviceDescriptor = [18]u8{
     0x12, // bLength
@@ -34,7 +37,7 @@ const DeviceDescriptor = [18]u8{
     0x00, // bDeviceClass (Defined at Interface)
     0x00, // bDeviceSubClass
     0x00, // bDeviceProtocol
-    0x40, // bMaxPacketSize0 (64 bytes)
+    ep0_max_packet_size, // bMaxPacketSize0
     0x55, 0xF0, // idVendor FOSS
     0x01, 0x98, // idProduct (0x9801) HID
     0x00, 0x01, // bcdDevice (1.00)
@@ -85,7 +88,7 @@ const ConfigurationDescriptor = [34]u8{
     0x05, // bDescriptorType (Endpoint)
     0x81, // bEndpointAddress (EP1 IN)
     0x03, // bmAttributes (Interrupt)
-    0x08, 0x00, // wMaxPacketSize (8 bytes)
+    report_max_packet_size, 0x00, // wMaxPacketSize
     0x0A, // bInterval (10 ms)
 };
 
@@ -223,8 +226,9 @@ const endpoint0 = usb_ll.Endpoint{
     .ep_kind = false,
     .rx_reset_state = .Valid,
     .tx_reset_state = .Nak,
-    .rx_buffer_size = .{ .block_qtd = 2, .block_size = .@"32bytes" },
-    .tx_buffer_size = 64,
+    .rx_buffer_size = .from_bytes(ep0_max_packet_size),
+    .tx_buffer_size = ep0_max_packet_size,
+    .tx_max_packet_size = ep0_max_packet_size,
     .rx_callback = ep0_rx,
     .tx_callback = ep0_tx,
     .setup_callback = ep0_setup,
@@ -235,10 +239,10 @@ const endpoint1 = usb_ll.Endpoint{
     .endpoint = 1,
     .ep_type = .Interrupt,
     .ep_kind = false,
-    .rx_reset_state = .Nak,
     .tx_reset_state = .Nak,
-    .rx_buffer_size = .{ .block_qtd = 1, .block_size = .@"2bytes" },
+    .rx_buffer_size = .from_bytes(0),
     .tx_buffer_size = 16,
+    .tx_max_packet_size = report_max_packet_size,
     .tx_callback = ep1_tx,
 };
 

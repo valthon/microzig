@@ -24,6 +24,10 @@ comptime {
     _ = microzig.export_startup();
 }
 
+const ep0_max_packet_size = 64;
+const notification_max_packet_size = 64;
+const bulk_max_packet_size = 64;
+
 // ============== HID Descriptor ================
 const DeviceDescriptor = [_]u8{
     0x12, // bLength
@@ -32,7 +36,7 @@ const DeviceDescriptor = [_]u8{
     0xEF, // bDeviceClass (misc class)
     0x02, // bDeviceSubClass (Common)
     0x01, // bDeviceProtocol (IAD)
-    0x40, // bMaxPacketSize0
+    ep0_max_packet_size, // bMaxPacketSize0
     0x55, 0xF0, // idVendor FOSS
     0x00, 0x98, // idProduct (0x9800) CDC
     0x00, 0x01, // bcdDevice 1.00
@@ -93,7 +97,7 @@ const ConfigDescriptor = [_]u8{
     0x07, 0x05, // bLength, bDescriptorType
     0x81, // bEndpointAddress: IN, EP1
     0x03, // bmAttributes: Interrupt
-    0x40, 0x00, // wMaxPacketSize: 64
+    notification_max_packet_size, 0x00, // wMaxPacketSize
     0x01, // bInterval: 1
 
     // Interface Descriptor (Data Interface)
@@ -110,14 +114,14 @@ const ConfigDescriptor = [_]u8{
     0x07, 0x05, // bLength, bDescriptorType
     0x82, // bEndpointAddress: IN, EP2
     0x02, // bmAttributes: Bulk
-    0x40, 0x00, // wMaxPacketSize: 64
+    bulk_max_packet_size, 0x00, // wMaxPacketSize
     0x00,
 
     // Endpoint Descriptor (Bulk OUT)
     0x07, 0x05, // bLength, bDescriptorType
     0x03, // bEndpointAddress: OUT, EP3
     0x02, // bmAttributes: Bulk
-    0x40, 0x00, // wMaxPacketSize: 64
+    bulk_max_packet_size, 0x00, // wMaxPacketSize
     0x00, // bInterval
 };
 
@@ -128,7 +132,7 @@ const DeviceQualifierDescriptor = [_]u8{
     0x02, // bDeviceClass (idem ao Device Descriptor)
     0x00, // bDeviceSubClass
     0x00, // bDeviceProtocol
-    0x40, // bMaxPacketSize0 = 64 bytes
+    ep0_max_packet_size, // bMaxPacketSize0
     0x01, // bNumConfigurations = 1
     0x00, // bReserved (sempre 0)
 };
@@ -334,8 +338,9 @@ const endpoint0 = usb_ll.Endpoint{
     .ep_kind = false,
     .rx_reset_state = .Valid,
     .tx_reset_state = .Nak,
-    .rx_buffer_size = .{ .block_qtd = 2, .block_size = .@"32bytes" },
-    .tx_buffer_size = 64,
+    .rx_buffer_size = .from_bytes(ep0_max_packet_size),
+    .tx_buffer_size = ep0_max_packet_size,
+    .tx_max_packet_size = ep0_max_packet_size,
     .rx_callback = ep0_rx,
     .tx_callback = ep0_tx,
     .setup_callback = ep0_setup,
@@ -349,7 +354,8 @@ const endpoint1 = usb_ll.Endpoint{
     .rx_reset_state = .Nak,
     .tx_reset_state = .Nak,
     .rx_buffer_size = .{ .block_qtd = 0 }, //no RX buffer for IN endpoint
-    .tx_buffer_size = 64,
+    .tx_buffer_size = notification_max_packet_size,
+    .tx_max_packet_size = notification_max_packet_size,
     .tx_callback = ep1_tx,
 };
 
@@ -362,7 +368,8 @@ const endpoint2 = usb_ll.Endpoint{
     .rx_reset_state = .Nak,
     .tx_reset_state = .Nak,
     .rx_buffer_size = .{ .block_qtd = 0 }, //no RX buffer for IN endpoint
-    .tx_buffer_size = 64,
+    .tx_buffer_size = bulk_max_packet_size,
+    .tx_max_packet_size = bulk_max_packet_size,
     .tx_callback = ep2_tx,
 };
 
@@ -375,7 +382,8 @@ const endpoint3 = usb_ll.Endpoint{
     .ep_kind = false,
     .rx_reset_state = .Valid,
     .tx_reset_state = .Nak,
-    .rx_buffer_size = .{ .block_qtd = 2, .block_size = .@"32bytes" },
+    .rx_buffer_size = .from_bytes(bulk_max_packet_size),
+    .rx_max_packet_size = bulk_max_packet_size,
     .tx_buffer_size = 0, //no TX buffer for OUT endpoint
     .rx_callback = ep3_rx,
 };
