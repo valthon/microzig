@@ -149,6 +149,7 @@ count fits `CNTR.NDT` in the port's register definitions.
 - Selection, short buffer prefix and vectored writes use "TestDevice" in `drivers/src/base/DatagramDevice.zig`.
   Full-duplex lengths and slot absence use "transceive", "transceive fails if the reply doesn't fill the buffer"
   and "transceive is unsupported without transceivev_fn" in that file.
+  Combined transfers with incomplete replies use "writev_then_readv rejects a short reply" in the same file.
 - nRF24L01 command/read, CE and send polling use "read_register sends R_REGISTER and reads one byte",
   "send loads the payload, pulses CE and waits for TX_DS" and "send flushes the payload and fails on timeout"
   in `drivers/src/wireless/nrf24l01.zig`.
@@ -185,7 +186,6 @@ count fits `CNTR.NDT` in the port's register definitions.
 - `port/microchip/atmega/src/hals/atmega328p/drivers.zig:SPI_DatagramDevice` waits without a timeout.
 - `port/wch/ch32v/src/hals/time.zig:get_time_since_boot` can read a torn `u64` on RV32 when the TIM2 interrupt increments it across a low-word rollover. ([#78](https://github.com/valthon/microzig/issues/78))
 - `port/stmicro/stm32/src/hals/common/systick.zig:get_time_since_boot` can go backwards when it reads a reloaded counter before the pending SysTick interrupt advances the wrap count. ([#77](https://github.com/valthon/microzig/issues/77))
-- `drivers/src/base/DatagramDevice.zig:TestDevice.writev_then_readv` discards a short read count and can report success with unfilled RX bytes. ([#75](https://github.com/valthon/microzig/issues/75))
 - `drivers/src/base/I2C_Device.zig:TestDevice.writev_then_readv` discards a short read count and can report success with unfilled RX bytes. ([#75](https://github.com/valthon/microzig/issues/75))
 - `port/raspberrypi/rp2xxx/src/hal/drivers.zig:I2C_DatagramDevice.writev_then_readv_fn` maps `NoData` on an empty write phase to success without filling a nonempty RX buffer. ([#79](https://github.com/valthon/microzig/issues/79))
 - `port/nordic/nrf5x/src/hal/drivers.zig:I2C_DatagramDevice.writev_then_readv_fn` maps `NoData` on an empty write phase to success without filling a nonempty RX buffer. ([#76](https://github.com/valthon/microzig/issues/76))
