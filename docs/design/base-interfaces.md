@@ -118,6 +118,8 @@ count fits `CNTR.NDT` in the port's register definitions.
 
 `zig build test` in `drivers/` runs the following host tests through `drivers/src/root.zig`.
 
+- CYW43439 ioctl response alignment uses "parse response from unaligned bytes" in
+  `drivers/src/wireless/cyw43439/ioctl.zig`.
 - Block size and enable gates use "TestDevice" in `drivers/src/base/BlockMemory.zig`.
 - Deadline checks and widened ms conversion use "TestDevice" and "sleep_ms" in `drivers/src/base/ClockDevice.zig`.
 - Selection, short buffer prefix and vectored writes use "TestDevice" in `drivers/src/base/DatagramDevice.zig`.

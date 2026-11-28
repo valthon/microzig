@@ -378,10 +378,11 @@ comptime {
 test "request" {
     {
         var buf: [64]u8 = undefined;
-        const req = request(&buf, .get_var, "cur_etheraddr", &.{}, 3, 3);
+        var writer: std.Io.Writer = .fixed(&buf);
+        try request(&writer, .get_var, "cur_etheraddr", &.{}, 3, 3);
 
         const expected = &hex_to_bytes("2C00D3FF0300000C00000000060100001000000000000300000000006375725F657468657261646472000000");
-        try std.testing.expectEqualSlices(u8, expected, req);
+        try std.testing.expectEqualSlices(u8, expected, writer.buffered());
     }
     {
         const expected = &hex_to_bytes("2C00D3FF0700000C00000000070100001000000002000700000000006770696F6F7574000100000001000000");
@@ -389,16 +390,19 @@ test "request" {
         data[0] = 1;
         data[4] = 1;
         var buf: [64]u8 = undefined;
-        const req = request(&buf, .set_var, "gpioout", &data, 7, 7);
-        try std.testing.expectEqualSlices(u8, expected, req);
+        var writer: std.Io.Writer = .fixed(&buf);
+        try request(&writer, .set_var, "gpioout", &data, 7, 7);
+        try std.testing.expectEqualSlices(u8, expected, writer.buffered());
     }
 }
 
-test "parse response" {
+test "parse response from unaligned bytes" {
     const expected = &hex_to_bytes("2CCF67F3B7EA");
     const rsp_bytes = &hex_to_bytes("0001FFFE040000DC0014000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000060100001400000000000300000000002CCF67F3B7EA6865726164647200000000000000");
     try testing.expectEqual(256, rsp_bytes.len);
-    const rsp = try Response.init(rsp_bytes);
+    var buf: [rsp_bytes.len + 1]u8 align(@alignOf(u32)) = undefined;
+    @memcpy(buf[1..], rsp_bytes);
+    var rsp = try Response.init(buf[1..]);
 
     try testing.expectEqual(256, rsp.sdp.len);
     try testing.expectEqual(0xffff, rsp.sdp.len ^ rsp.sdp.not_len);
@@ -779,29 +783,15 @@ test bytes_to_words {
     }
 }
 
-test "unaligned" {
-    const hex = hex_to_bytes("aabbccddeeff1122334455");
-    const bytes = hex[0..5];
-
-    // var bytes2: []u8 = undefined;
-    // bytes2.ptr = @constCast(bytes.ptr);
-    // bytes2.len = 8;
-    // const words: []u32 = @alignCast(mem.bytesAsSlice(u32, @constCast(bytes2)));
-
-    var words: []u32 = undefined;
-    words.ptr = @ptrCast(@alignCast(@constCast(bytes.ptr)));
-    words.len = 2;
-
-    try testing.expectEqualSlices(u32, &.{ 0xddccbbaa, 0x2211ffee }, words);
-}
-
 test "small data is padded in request to 4 bytes" {
     var buf: [1024]u8 = undefined;
 
-    const r1 = request(&buf, .set_var, "ampdu_ba_wsize", &.{ 0x08, 0, 0, 0 }, 1, 2);
-    const r2 = request(buf[512..], .set_var, "ampdu_ba_wsize", &.{0x08}, 1, 2);
+    var r1: std.Io.Writer = .fixed(buf[0..512]);
+    var r2: std.Io.Writer = .fixed(buf[512..]);
+    try request(&r1, .set_var, "ampdu_ba_wsize", &.{ 0x08, 0, 0, 0 }, 1, 2);
+    try request(&r2, .set_var, "ampdu_ba_wsize", &.{0x08}, 1, 2);
 
-    try testing.expectEqualSlices(u8, r1, r2);
+    try testing.expectEqualSlices(u8, r1.buffered(), r2.buffered());
 }
 
 test "events mask" {
