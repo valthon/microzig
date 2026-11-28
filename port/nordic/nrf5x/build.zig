@@ -50,7 +50,7 @@ pub fn init(dep: *std.Build.Dependency) ?Self {
             .name = "nrf51",
             .url = "https://www.nordicsemi.com/products/nrf51822",
             .register_definition = .{
-                .svd = nrfx.path("mdk/nrf51.svd"),
+                .svd = nrfx.path("bsp/stable/mdk/nrf51/nrf51.svd"),
             },
             .memory_regions = &.{
                 .{ .tag = .flash, .offset = 0x00000000, .length = 128 * 1024, .access = .rx },
@@ -76,7 +76,7 @@ pub fn init(dep: *std.Build.Dependency) ?Self {
             .name = "nrf52",
             .url = "https://www.nordicsemi.com/products/nrf52832",
             .register_definition = .{
-                .svd = nrfx.path("mdk/nrf52.svd"),
+                .svd = nrfx.path("bsp/stable/mdk/nrf52/nrf52832/nrf52.svd"),
             },
             .memory_regions = &.{
                 .{ .tag = .flash, .offset = 0x00000000, .length = 0x80000, .access = .rx },
@@ -102,7 +102,7 @@ pub fn init(dep: *std.Build.Dependency) ?Self {
             .name = "nrf52833",
             .url = "https://www.nordicsemi.com/products/nrf52833",
             .register_definition = .{
-                .svd = nrfx.path("mdk/nrf52833.svd"),
+                .svd = nrfx.path("bsp/stable/mdk/nrf52/nrf52833/nrf52833.svd"),
             },
             .memory_regions = &.{
                 .{ .tag = .flash, .offset = 0x00000000, .length = 512 * 1024, .access = .rx },
@@ -132,7 +132,7 @@ pub fn init(dep: *std.Build.Dependency) ?Self {
             .name = "nrf52840",
             .url = "https://www.nordicsemi.com/products/nrf52840",
             .register_definition = .{
-                .svd = nrfx.path("mdk/nrf52840.svd"),
+                .svd = nrfx.path("bsp/stable/mdk/nrf52/nrf52840/nrf52840.svd"),
             },
             .memory_regions = &.{
                 .{ .tag = .flash, .offset = 0x00000000, .length = 0x100000, .access = .rx },
@@ -206,7 +206,7 @@ pub fn init(dep: *std.Build.Dependency) ?Self {
                         .name = "nrf52840",
                         .url = "https://www.nordicsemi.com/products/nrf52840",
                         .register_definition = .{
-                            .svd = nrfx.path("mdk/nrf52840.svd"),
+                            .svd = nrfx.path("bsp/stable/mdk/nrf52/nrf52840/nrf52840.svd"),
                         },
                         .memory_regions = &.{
                             .{ .tag = .flash, .offset = 0x00026000, .length = 0x100000 - 0x26000, .access = .rx },
@@ -236,7 +236,7 @@ pub fn init(dep: *std.Build.Dependency) ?Self {
                         .name = "nrf52840",
                         .url = "https://www.nordicsemi.com/products/nrf52840",
                         .register_definition = .{
-                            .svd = nrfx.path("mdk/nrf52840.svd"),
+                            .svd = nrfx.path("bsp/stable/mdk/nrf52/nrf52840/nrf52840.svd"),
                         },
                         .memory_regions = &.{
                             .{ .tag = .flash, .offset = 0x00027000, .length = 0xED000 - 0x27000, .access = .rx },
@@ -293,7 +293,7 @@ fn add_radio_tests(b: *std.Build, test_step: *std.Build.Step, optimize: std.buil
         generate.addArg("--patch_path");
         generate.addFileArg2(b.path(patch), .{});
     }
-    generate.addFileArg2(nrfx.path("mdk/nrf52840.svd"), .{});
+    generate.addFileArg2(nrfx.path("bsp/stable/mdk/nrf52/nrf52840/nrf52840.svd"), .{});
 
     const registers = b.createModule(.{
         .root_source_file = chips.path(b, "nrf52840.zig"),
