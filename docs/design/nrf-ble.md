@@ -1,6 +1,6 @@
 # nRF52840 Bluetooth LE over the SoftDevice Controller
 
-Covers: port/nordic/nrf5x/build.zig, port/nordic/nrf5x/build.zig.zon, port/nordic/nrf5x/src/hal.zig, port/nordic/nrf5x/src/hal/time.zig, port/nordic/nrf5x/src/hal/clocks.zig, port/nordic/nrf5x/src/hal/timer.zig, port/nordic/nrf5x/src/hal/rtc.zig, port/nordic/nrf5x/src/hal/ppi.zig, port/nordic/nrf5x/src/hal/temp.zig, port/nordic/nrf5x/src/hal/nvmc.zig, port/nordic/nrf5x/src/hal/usbd.zig, port/nordic/nrf5x/src/hal/radio/ble/, drivers/src/base/HCI_Transport.zig, modules/ble/, port/espressif/esp/src/hal/radio/bluetooth.zig, port/espressif/esp/src/hal/radio/ble/
+Covers: port/nordic/nrf5x/build.zig, port/nordic/nrf5x/build.zig.zon, port/nordic/nrf5x/src/hal.zig, port/nordic/nrf5x/src/hal/time.zig, port/nordic/nrf5x/src/hal/clocks.zig, port/nordic/nrf5x/src/hal/timer.zig, port/nordic/nrf5x/src/hal/rtc.zig, port/nordic/nrf5x/src/hal/ppi.zig, port/nordic/nrf5x/src/hal/temp.zig, port/nordic/nrf5x/src/hal/nvmc.zig, port/nordic/nrf5x/src/hal/usbd.zig, port/nordic/nrf5x/src/hal/radio/ble/, drivers/src/base/HCI_Transport.zig, drivers/src/ble/, drivers/src/root.zig, port/espressif/esp/src/hal/radio/bluetooth.zig, port/espressif/esp/src/hal/radio/ble/
 
 ## Purpose
 
@@ -18,7 +18,10 @@ driver in one image; the coexistence design is under its own heading below.
 The SDC and MPSL are `LicenseRef-Nordic-5-Clause`: Nordic ICs only, no reverse engineering. The glue
 is written from the public headers and integration notes of `sdk-nrfxlib` v3.4.2 (`mpsl/doc/mpsl.rst`,
 `mpsl/doc/timeslot.rst`, `softdevice_controller/doc/softdevice_controller.rst`), never from the
-binaries. Libraries and headers are a lazy build dependency, never committed. Nordic's glue in
+binaries. Libraries and headers are a lazy build dependency, never committed. v3.4.2 is the newest
+stable release (only `v3.4.3-rc1` is newer); headers are translated against nrfx v4.7.1, the newest
+nrfx, not the port's older pin (upgrading the port's nrfx is separate work). Spec citations are
+to Bluetooth Core v6.2, checked against its published HTML. Nordic's glue in
 `sdk-nrf` has the same licence, so it is read for behavior and cited, never copied.
 
 ## Code map
@@ -28,28 +31,36 @@ Planned layout; names bind the implementation unless a review changes this doc.
 | Path | Role |
 | --- | --- |
 | `drivers/src/base/HCI_Transport.zig` | Port-agnostic HCI transport (pointer + vtable): send command, send ACL, receive one packet with a timeout, clock. Replaces `wire.Transport` in the host. Also `SMP_Crypto` (random, P-256 key pair, DH), lifted from `smp.Crypto` so ports implement it without depending on the host. |
-| `modules/ble/` | The host, moved from `port/espressif/esp/src/hal/radio/ble/` (`host.zig`, `protocol.zig`, `gatt.zig`, `smp.zig`, `smp_bond.zig`, `smp_crypto.zig`, tests). Imports only `std` and `drivers`. |
-| `port/espressif/esp/src/hal/radio/bluetooth.zig` | Keeps `Controller`; `transport()` returns an `HCI_Transport`. `smp_hardware.zig` implements `SMP_Crypto` on the C6 ECC block. |
+| `drivers/src/ble/` | The host, moved from `port/espressif/esp/src/hal/radio/ble/` (`host.zig`, `protocol.zig`, `gatt.zig`, `smp.zig`, `smp_bond.zig`, `smp_crypto.zig`, tests), exported as `microzig.drivers.ble`. Imports only `std` and `drivers.base`. |
+| `port/espressif/esp/src/hal/radio/bluetooth.zig` | Keeps `Controller`; `transport()` returns an `HCI_Transport`. `host` stays as a re-export of `microzig.drivers.ble.host`, so ESP examples and their build files do not change. `smp_hardware.zig` implements `SMP_Crypto` on the C6 ECC block. |
 | `port/nordic/nrf5x/src/hal/radio/ble.zig` | `Ble`: the caller-owned handle (state, SDC pool, reply slot), `init` (MPSL), `enable` (SDC), `service`, `transport()`, HFCLK and temperature. One routing pointer `owner: ?*Ble`. |
 | `port/nordic/nrf5x/src/hal/radio/ble/hci_command.zig` | Pure: validate an HCI command packet, call the matching `sdc_hci_cmd_*` through a function table, encode Command Complete or Command Status. |
 | `port/nordic/nrf5x/src/hal/radio/ble/memory.zig` | Pure: comptime pool bound for the role configuration. |
-| `port/nordic/nrf5x/src/hal/radio/ble/crypto.zig` | `SMP_Crypto` for the nRF: RNG with bias correction, `std.crypto` P-256 in software. |
+| `port/nordic/nrf5x/src/hal/radio/ble/entropy.zig` | RNG pool filled by the RNG interrupt; serves `rand_poll` and the SMP provider. |
+| `port/nordic/nrf5x/src/hal/radio/ble/crypto.zig` | `SMP_Crypto` for the nRF: randomness from the pool, `std.crypto` P-256 in software. |
 | `port/nordic/nrf5x/build.zig:with_ble` | Build-time opt-in: derives a target whose HAL imports the translated SDC/MPSL headers and links the libraries. |
 
 ## Invariants
 
 ### Opt-in
 
-- **Two switches, both required.** A BLE image uses a target from `with_ble(target)`. It resolves
-  the lazy `sdk-nrfxlib` dependency and translates the SDC/MPSL headers. The include paths come from
-  the port's existing `nrfx` dependency (for `nrfx.h` and `hal/nrf_clock.h`), plus a config shim of
-  ours with only the macros `nrfx.h` requires. It adds the result as a HAL import and links
+- **Host location.** The host goes to `drivers/src/ble/`, not `modules/`: `ARCHITECTURE.md`
+  reserves `modules/` for packages MicroZig does not depend on, and both HALs depend on host types
+  (the ESP re-export, the crypto providers). `drivers/` is already imported by every port, and Zig
+  compiles only referenced declarations, so a non-BLE image gains nothing.
+- **Two switches.** A BLE image uses a target from `with_ble(target)`. It resolves the lazy
+  `sdk-nrfxlib` and `nrfx` v4.7.1 dependencies and translates the SDC/MPSL headers, with a config
+  shim of ours holding only the macros `nrfx.h` requires. It adds the result as a HAL import and links
   `libmpsl.a` and `libsoftdevice_controller_multirole.a`, from the soft-float directory the port's
   `eabi` target selects (nrfxlib `mpsl/Kconfig`); the build fails if the file is missing. Multirole
   is the only variant with both advertiser and central; the smaller variants are a later size
-  option. The app also sets `microzig_options.hal.ble = true`, a new `HAL_Options` field. `hal.zig`
-  checks both directions at compile time: the option without the import names `with_ble`, and the
-  import without the option names `hal.ble`.
+  option. The translated module is a HAL import named `nrf_sdc`. The app also sets
+  `microzig_options.hal.ble = true`, a new `HAL_Options` field (default false). `hal.zig` imports
+  `nrf_sdc` only inside `if (microzig.options.hal.ble)`, so the option without `with_ble` fails to
+  compile on the missing module, and the doc comment on the option says to use `with_ble`. The
+  reverse (a `with_ble` target without the option) cannot be detected, since Zig has no
+  `@hasImport`, and needs no check: the unreferenced module adds nothing, and archive members are
+  linked only when referenced.
 - **Off means unchanged.** With `hal.ble` false, `default_interrupts`, `hal.init`, `hal.time` and
   every API refused below compile as today, and targets not derived through `with_ble` carry no new
   import. The PR adds `scripts/image_compare.sh`: it builds every non-radio nRF and ESP example at
@@ -64,14 +75,17 @@ Planned layout; names bind the implementation unless a review changes this doc.
   SWI5 handler and the MPSL and SDC callbacks, which have no context argument, reach it through
   `owner: ?*Ble`. `Ble.init` sets `owner` under a critical section, and a second owner is rejected.
   Nothing is torn down (the handle is held for the boot, as ESP BLE is), so the pointer never
-  clears. This is the singleton routing exception in `ARCHITECTURE.md`, as used by ESP BLE's
-  `active` ([interrupts.md](interrupts.md)).
+  clears. This is the singleton routing exception in `ARCHITECTURE.md`, in the form ESP Wi-Fi and
+  ESP-NOW use (`owner`, second owner rejected; [interrupts.md](interrupts.md)). Every routed
+  handler checks `owner` and `phase` before touching the handle.
 - **MPSL starts in `Ble.init`, not `hal.init`.** In a BLE image `hal.init` leaves CLOCK, RTC0 and
   `hal.time` alone. `Ble.init` does the whole bring-up, so it does not matter whether the app
   overrides `init` (`core/src/microzig.zig:microzig_main` runs `root.init` instead of `hal.init`
-  when the app has one). Until `Ble.init` returns, `hal.time` is not running and returns 0. The
-  order is:
-  1. Write VTOR.
+  when the app has one). In a BLE image, a `hal.time` call before `Ble.init` has started the RTC
+  panics with "hal.time before hal.ble init", because `sleep_us` and every deadline spin on a clock
+  that would never advance (`time.zig:sleep_us`). MPSL is not running yet, so a hang there leaves no
+  radio timing undefined. The order is:
+  1. VTOR (below).
   2. Set all priorities (below).
   3. Clear pending on SWI5.
   4. `mpsl_init(&lfclk, SWI5_EGU5, assert_handler)`. It enables the reserved lines, POWER_CLOCK and
@@ -81,9 +95,18 @@ Planned layout; names bind the implementation unless a review changes this doc.
 
   nrf-mpsl sets the low-priority line's priority and unpends it before `mpsl_init`
   (`nrf-mpsl/src/mpsl.rs:new`).
+- **Init failure.** `Ble.init` returns `AlreadyInitialized` (another owner), `MpslInit` (`mpsl_init`
+  returned `-NRF_EPERM` or `-NRF_EINVAL`, `mpsl.h`) or `ClockConfig` (the latency call failed; the
+  glue then calls `mpsl_uninit`). On either MPSL error it disables and unpends the five MPSL lines
+  and SWI5, leaves VTOR pointing at the image's table (harmless), and sets `phase = failed`; `owner`
+  stays set so the handle cannot be reused. These are configuration errors (bad LF config), so the
+  handle is terminal until reset, like `enable` failures.
 - **VTOR.** On boards linked behind a bootloader (XIAO nRF52840 Sense at 0x27000), interrupts reach
-  the app through the MBR and the disabled SoftDevice's forwarding. `Ble.init` points VTOR at the
-  image's own table, as Zephyr does for every image (`arch/arm/core/cortex_m/prep_c.c:relocate_vector_table`).
+  the app through the MBR and the disabled SoftDevice's forwarding. `Ble.init` writes VTOR to the
+  table startup uses, chosen by the same comptime switch as `core/src/cpus/cortex_m.zig:_start`:
+  `ram_vector_table` when `using_ram_vector_table` (which `_start` has already installed, so the
+  write is a no-op assertion), otherwise the flash `_vector_table`. It ends with DSB and ISB, as
+  Zephyr does (`arch/arm/core/cortex_m/prep_c.c:relocate_vector_table`).
 
 ### Execution context
 
@@ -99,20 +122,33 @@ Planned layout; names bind the implementation unless a review changes this doc.
   `mpsl_low_priority_process`" (`mpsl_clock.h`, `sdc.h`, `sdc_soc.h`); with one foreground context,
   that is the foreground.
 - **Who calls `service`.** The nRF transport calls it before every `sdc_hci_get` and on every pass of
-  its receive wait, and waits with `WFE` between passes (woken by SWI5's `SEV` or the clock). A host
-  blocked in `poll`, `connect` or a GATT procedure therefore keeps MPSL serviced. An app doing other
+  its receive wait. The wait polls (service, `sdc_hci_get`, clock) without `WFE`: `hal.time` arms no
+  compare at a caller's deadline (its RTC interrupt fires only at the 23-bit midpoint and overflow,
+  `time.zig:init`), so a `WFE` could sleep past the deadline. Low-power waiting needs a deadline wake
+  in `hal.time` and is out of scope. A host blocked in `poll`, `connect` or a GATT procedure
+  therefore keeps MPSL serviced. An app doing other
   work calls `hal.ble.service()`. Interrupt handlers never call MPSL, the SDC or `service`; with one
   foreground context, that is the whole synchronization rule.
-- **Latency target and the P-256 exception.** The two sources disagree: "as soon as possible (at
-  least within a couple of ms)" (`mpsl.rst`) and "within reasonable time (a at least a few 100 ms)"
+- **Latency target and P-256.** The two sources disagree: "as soon as possible (at least within a
+  couple of ms)" (`mpsl.rst`) and "within reasonable time (a at least a few 100 ms)"
   (`mpsl.h:mpsl_low_priority_process`). The design takes 2 ms as the steady-state target and the
-  header's few hundred ms as the hard limit. Software P-256 during pairing blocks `service` for its
-  whole duration. trouble, embassy's BLE host, does the same over the SDC: its `security` feature
-  runs RustCrypto P-256 in the host task, on the same thread-mode executor as `mpsl_task`
-  (`trouble/host/src/security_manager/crypto.rs`, `examples/nrf52/src/bin/ble_bas_central_sec.rs`).
-  **Gate before implementation:** the first task benchmarks `std.crypto` P-256 key generation and DH
-  on the nRF52840 in ReleaseSmall. If either exceeds 100 ms, this design returns to review before
-  host work starts.
+  header's few hundred ms as the hard limit. Measured on the XIAO nRF52840 Sense in ReleaseSmall by
+  the `selftest_p256` self-test, `std.crypto` P-256 takes about 233 ms for a key pair and 241 ms for
+  a DH, so neither fits the target:
+  - **Key pair: off the critical path.** Core v6.2 Vol 3 Part H §2.3.6 requires "a new
+    public/private key-pair after every pairing (successful or failed)". The host generates the next
+    key pair when a pairing ends and at `configure_security`, while no SMP procedure is running, and
+    the app chooses when (`smp.Session.prepare_key`, called from the app loop). A pairing that finds
+    no prepared key generates one in place, which counts against the DH budget below.
+  - **DH: accepted inside pairing, gated on hardware.** The DH needs the peer's key, so it runs
+    during pairing and blocks `service` for about 241 ms, within the header's hard limit. trouble,
+    embassy's BLE host, does the same over the SDC: its `security` feature runs software P-256
+    (`embassy-crypto` with the RustCrypto backend, `examples/nrf52/Cargo.toml`) in the host task, on
+    the same thread-mode executor as `mpsl_task` (`examples/nrf52/src/bin/ble_bas_central_sec.rs`).
+    **Gate:** the hardware pairing test runs LE Secure Connections over a 7.5 ms connection interval
+    (the shortest legal one) with traffic before and after, ten times; any disconnect or MPSL assert
+    fails it. If it fails, the fallback is a resumable scalar multiplication that calls `service`
+    between steps, which gets its own review.
 
 ### Interrupts
 
@@ -122,10 +158,10 @@ Planned layout; names bind the implementation unless a review changes this doc.
   handlers leads to undefined behavior" (`mpsl.rst`). `Ble.init` sets every other line to 2. Zephyr
   likewise offsets every application IRQ below its reserved levels
   (`include/zephyr/arch/arm/cortex_m/exception.h`, `_IRQ_PRIO_OFFSET`). POWER_CLOCK and SWI5 go to 6:
-  `mpsl.rst` requires both below 0, and neither does real-time work. ECB is also listed by `mpsl.rst`
-  among the instances with interrupts, but neither NCS (`mpsl_init.c` connects TIMER, RTC and RADIO
-  only) nor nrf-mpsl connects an ECB handler, so the glue leaves its vector default and its line
-  disabled. An app that sets any line to 0 later breaks the contract; the doc comment on `hal.ble`
+  `mpsl.rst` requires both below 0, and neither does real-time work. ECB is in `mpsl.rst`'s list of
+  instances MPSL enables interrupts for, at priority 0. MPSL exports no ECB handler (`mpsl.h`), and
+  neither NCS (`mpsl_init.c` connects TIMER, RTC and RADIO) nor nrf-mpsl connects one, so the glue
+  sets ECB to priority 0 as the list says and leaves its vector at the HAL default. An app that sets any line to 0 later breaks the contract; the doc comment on `hal.ble`
   says so.
 - **Vectors.** Only when `hal.ble` is set, `default_interrupts` gains:
   - RADIO, RTC0 and TIMER0 → `MPSL_IRQ_*_Handler`;
@@ -154,25 +190,28 @@ image, using two mechanisms:
 
 - **Compile error:** a branch on `options.hal.ble` inside the function body, so it fires only if the
   app references the function.
-- **Refused:** a check on a runtime argument. `Timer`, `Rtc`, `ppi.Channel` and group masks are
-  runtime values, so the check fails at run time and resets as above.
+- **Removed:** `hal.timer.Timer` and `hal.rtc.Rtc` are exhaustive enums; in a BLE image they are
+  declared without `.timer0` and `.rtc1`, so naming them is a compile error. Without BLE the enums
+  are unchanged.
+- **Refused:** `ppi.Channel` is a non-exhaustive `enum(u5)` and group masks are `u32`, so channels
+  17–31 can only be rejected at run time; the check resets as above.
 
 This is the Zig form of nrf-mpsl's `Peripherals` ownership struct.
 
 | Resource | Owner | BLE-image HAL behavior |
 | --- | --- | --- |
 | RTC0 | MPSL | `hal.time` moves to RTC1 and stops configuring LFCLK. |
-| RTC1 | `hal.time` | `hal.rtc` refuses `.rtc1`. |
-| TIMER0 | MPSL | `hal.timer` refuses `.timer0`. |
+| RTC1 | `hal.time` | `hal.rtc.Rtc` has no `.rtc1`. |
+| TIMER0 | MPSL | `hal.timer.Timer` has no `.timer0`. |
 | RADIO | MPSL, or a timeslot owner | `hal.ieee802154` together with `hal.ble` is a compile error until coexistence lands. |
-| CLOCK, POWER_CLOCK | MPSL | `clocks.hfxo.*` and `clocks.lfclk.*` are compile errors. `usbd` requests the crystal with `hal.ble.hfclk_request()`, which calls `mpsl_clock_hfclk_src_request` (the non-deprecated form, `mpsl_clock.h`), and waits by polling `mpsl_clock_hfclk_src_is_running` with `service` in the loop, as nrf-mpsl does (`hfclk.rs`). [usb-device.md](usb-device.md) gains this rule in the same PR; without BLE its "start HFXO before polling" rule is unchanged. |
+| CLOCK, POWER_CLOCK | MPSL | `clocks.hfxo.*` and `clocks.lfclk.*` are compile errors. `usbd` requests the crystal with `hal.ble.hfclk_request()`, which calls `mpsl_clock_hfclk_src_request` (the non-deprecated form, `mpsl_clock.h`), and waits by polling `mpsl_clock_hfclk_src_is_running` with `service` in the loop, as nrf-mpsl does (`hfclk.rs`), for at most 14 ms (ten times the 1400 µs worst-case ramp, `mpsl_clock.h`); a negative return from the request or the deadline is `error.HfclkUnavailable` to `usbd`. [usb-device.md](usb-device.md) gains this rule in the same PR; without BLE its "start HFXO before polling" rule is unchanged. |
 | TEMP | MPSL | `hal.temp` is a compile error. `hal.ble.temperature()` calls `mpsl_temperature_get`, which takes about 50 µs (`mpsl_temp.h`). |
 | ECB | MPSL | The host uses software AES (`std.crypto`). |
 | CCM, AAR | SDC | Not exposed by the HAL; stays that way. |
 | NVMC | SDC | `hal.nvmc` write and erase are compile errors (nrf-mpsl routes flash through timeslots, `flash.rs`). |
 | PPI 17–31 | SDC (19, 30 and 31 also MPSL) | `ppi.Channel` operations refuse 17–31. `ppi.Group.set_channels` refuses masks with bits 17–31. |
 | SWI5/EGU5 | MPSL low-priority signal | Not exposed by the HAL; the vector is taken. |
-| RNG | shared, foreground only | `rand_poll` and the SMP provider use it from the foreground. Interrupt handlers must not use `hal.rng`. |
+| RNG | `entropy.zig` | `hal.rng` is a compile error. The RNG interrupt (priority 2) fills a 64-byte pool with bias-corrected bytes and stops at full; `rand_poll` and the SMP provider take from it and spin only when it is empty. Zephyr's nRF entropy driver works the same way (`drivers/entropy/entropy_nrf5.c`, ISR-filled pools). |
 
 ### Controller and HCI
 
@@ -202,9 +241,9 @@ This is the Zig form of nrf-mpsl's `Peripherals` ownership struct.
   pool is a field of `Ble`, 8-byte aligned (`sdc_enable`).
 - **The SDC never sees a raw command packet.** This SDC exports one function per command and no
   packet entry point, so `hci_command.zig` handles each packet:
-  1. Check the header length against the packet (Core v5.4 Vol 4 Part E §5.4.1).
+  1. Check the header length against the packet (Core v6.2 Vol 4 Part E §5.4.1).
   2. Check the parameter length against the opcode's fixed size. A mismatch returns status 0x12,
-     Invalid HCI Command Parameters, without calling the SDC.
+     Invalid HCI Command Parameters (Vol 1 Part F §2.18), without calling the SDC.
   3. Call the function and build the reply:
      - Command Complete (§7.7.14) with `Num_HCI_Command_Packets = 1`.
      - Command Status (§7.7.15) for commands completed by a later event. Of those the host sends,
@@ -212,25 +251,29 @@ This is the Zig form of nrf-mpsl's `Peripherals` ownership struct.
        `hci_internal.c:command_generates_command_complete_event`.
      - Command Status 0x01 for an unknown opcode, including Read Buffer Size (0x1005, not exported).
        The host uses 0x1005 only when LE Read Buffer Size reports zero buffers, and the example
-       checks that it reports more.
+       checks that it reports more. The host sends no data-length or PHY commands, so the glue
+       calls no `sdc_support_dle_*` or `sdc_support_le_2m_phy`.
 
   One comptime table lists the host's opcodes, so a new host command fails a host test until it is
   added.
 - **Reply slot and ordering.** `send_command` dispatches synchronously and stores the encoded reply
   in the handle's one reply slot. `receive` returns the slot before calling `sdc_hci_get`, as NCS
   does (`hci_internal.c:hci_internal_msg_get`). So **a command's reply comes ahead of events the
-  controller queued before it; all other packets keep controller order**. Two host races depend
-  on this, and the host mishandles both today on either port, whichever order the replies arrive in:
-  - `disconnect` after the peer already disconnected: the controller answers Disconnect with
-    Unknown Connection Identifier (0x02), and `command` returns `CommandFailed` while the
-    Disconnection Complete is still queued (`host.zig:disconnect`).
-  - The connect-timeout cancel after the connection already completed: Create Connection Cancel
-    fails with Command Disallowed (0x0C), and the `try` returns `CommandFailed` while an LE
-    Connection Complete is queued, leaving a connection the caller does not know about
-    (`host.zig:connect_address`).
+  controller queued before it; all other packets keep controller order**. That makes a class: *a
+  command whose failure status is explained by an event already queued*. On ESP the explaining
+  event can arrive first; on the nRF the status always does. Members, from the host's commands:
+  Disconnect (0x02 after the peer disconnected), Create Connection Cancel (0x0C after the
+  connection completed), LE Enable Encryption and LTK Request (Negative) Reply (after the link
+  dropped), and Set Advertising Enable (after a connection made advertising stop). The rule, in
+  `host.zig:command`: on a non-zero status, the host first drains every packet the transport has
+  ready (receive with a zero timeout until `Timeout`), dispatching each as usual, and only then
+  returns `CommandFailed` to the caller, which re-reads connection state. With the drain:
+  - `disconnect` returns success when the drained events show the link is down (the caller's goal);
+  - the connect cancel then sees the queued LE Connection Complete and reports the connection;
+  - LE Enable Encryption, the LTK replies and advertising enable see the disconnection or the new
+    connection before deciding.
 
-  The move fixes both: on those two statuses the host keeps waiting for the queued event under the
-  existing deadline. It adds a test for each race in both arrival orders.
+  Each member gets a host test in both arrival orders.
 
   The single command credit means the slot is free whenever the host may send; a send while it is
   full returns `Busy`.
@@ -238,7 +281,8 @@ This is the Zig form of nrf-mpsl's `Peripherals` ownership struct.
   host has not asked for stay in the controller and the glue drops nothing. NCS has a buffer pool in
   between and drops advertising reports when it is empty (`hci_driver.c:event_packet_process`).
   ACL out goes through `sdc_hci_data_put`, which returns only 0 or `-NRF_EINVAL` (`sdc_hci.h`);
-  `-NRF_EINVAL` maps to `InvalidPacket`. Flow control is the host's existing credit accounting
+  `-NRF_EINVAL` maps to `InvalidPacket`. `sdc_hci_get` returns `-NRF_EAGAIN` (nothing ready, the
+  normal idle result) or `-NRF_EINVAL` (`sdc_hci.h`), which maps to `TransportFailed`. Flow control is the host's existing credit accounting
   (LE Read Buffer Size, Number Of Completed Packets).
 - **Identity.** The nRF52840 has no public address. `Read BD_ADDR` returns zeros
   (`sdc_hci_cmd_info_params.h`), and FICR `DEVICEADDR` with `DEVICEADDRTYPE = Random` is meant as a
@@ -263,7 +307,7 @@ This is the Zig form of nrf-mpsl's `Peripherals` ownership struct.
 | `uninitialized` | nothing; `owner` null | boot | `Ble.init` | foreground |
 | `mpsl_only` | MPSL running, SDC not initialized | `Ble.init` | `Ble.enable` | foreground |
 | `enabled` | SDC scheduling; HCI flows | `Ble.enable` success | fault only | foreground |
-| `failed` | SDC refused its sequence; MPSL running | `Ble.enable` error | reset only | foreground |
+| `failed` | MPSL or SDC refused its sequence | `Ble.init` or `Ble.enable` error | reset only | foreground |
 | `faulted` | interrupts off, chip resetting | MPSL assert, SDC fault, refused resource, RNG timeout | reset | library or glue |
 
 ### 2. Ownership
@@ -303,7 +347,8 @@ All fields are in `Ble` except `owner`.
 | `transport.send_acl` | `NotEnabled` | `NotEnabled` | run | `NotEnabled` | unreachable |
 | `transport.receive` | `NotEnabled` | `NotEnabled` | run (services MPSL while waiting) | `NotEnabled` | unreachable |
 | `service` | no-op | run | run | run | unreachable |
-| `hfclk_request`, `hfclk_release` | `NotInitialized` | run | run | run | unreachable |
+| `hfclk_request`, `hfclk_release` | `NotInitialized` | run | run | run (`NotInitialized` after an init failure) | unreachable |
+| `hal.time` (any call) | panic (precondition) | run | run | run (panic if init failed before the RTC started) | unreachable |
 | `temperature` | `NotInitialized` | run | run | run | unreachable |
 | any of these from an interrupt handler | contract violation; unchecked | same | same | same | same |
 
@@ -314,17 +359,17 @@ The `uninitialized` column has a host test that calls every entry point before `
 | Quantity | Value | Source | Used in |
 | --- | --- | --- | --- |
 | `service` latency after SWI5 | target 2 ms; hard limit "a few 100 ms" | `mpsl.rst`; `mpsl.h` | the transport loop; measured by the self-test |
-| P-256 key pair and DH | unmeasured; gate at 100 ms each | trouble prior art (above) | benchmark before host work |
+| P-256 key pair / DH | 233 ms / 241 ms worst of three | `selftest_p256` on the XIAO nRF52840 Sense | key pair moved out of pairing; DH gated by the pairing test |
 | Priority of RADIO, RTC0, TIMER0 | 0, unshared | `mpsl.h`, `mpsl.rst` | `Ble.init` |
 | Priority of POWER_CLOCK and SWI5 | 6 (must be below 0) | `mpsl.rst` | `Ble.init` |
 | Priority of all other lines | 2 | design choice; Zephyr's offset is the prior art | `Ble.init` |
 | LFCLK accuracy limit | 500 ppm or better, or `sdc_init` fails | `sdc.h:sdc_init` | config check |
-| XIAO LF source and accuracy | crystal; `accuracy_ppm = 250` | Zephyr `xiao_ble` keeps the nRF default `K32SRC_XTAL`; 250 is `MPSL_DEFAULT_CLOCK_ACCURACY_PPM` (`mpsl_clock.h`) | board config; the first bench run checks `LFCLKSTAT` |
+| XIAO LF source and accuracy | crystal; `accuracy_ppm = 250` | Zephyr's `xiao_ble` defconfigs set no source, so the default `CLOCK_CONTROL_NRF_K32SRC_XTAL` applies (`drivers/clock_control/Kconfig.nrf`); 250 is `MPSL_DEFAULT_CLOCK_ACCURACY_PPM` (`mpsl_clock.h`) | board config; the first bench run checks `LFCLKSTAT` |
 | RC boards | `rc_ctiv = 16`, `rc_temp_ctiv = 2`, `accuracy_ppm = 500`; `mpsl_calibration_timer_handle` every 4000 ms from `service` | `mpsl_clock.h` (`MPSL_RECOMMENDED_RC_CTIV`, `_TEMP_CTIV`, and its note: a 4 s interval, at least every 8 s for ±500 ppm) | board config |
 | LFCLK running when `mpsl_init` returns | `skip_wait_lfclk_started = false` (default) | `mpsl_clock.h` | `hal.time` on RTC1 |
 | HFXO ramp-up passed to MPSL | 1400 µs | `MPSL_CLOCK_HF_LATENCY_WORST_CASE` (`mpsl_clock.h`); NCS's `MPSL_HFCLK_LATENCY` default is the same | `mpsl_clock_hfclk_latency_set` |
-| `rand_poll` per byte | typical 248 µs (t_RNG,START 128 µs plus t_RNG,BC 120 µs); no maximum published | nRF52840 PS v1.11 §6.21, as cited in `hal/radio/ieee802154.zig` | deadline 16 × typical per byte, as the 802.15.4 driver's seed; past it, reset |
-| Bytes per `rand_poll` call | not documented | open question | logged by the self-test |
+| RNG per byte | typical 248 µs (t_RNG,START 128 µs plus t_RNG,BC 120 µs); no maximum published | nRF52840 PS v1.11 §6.21, as cited in `hal/radio/ieee802154.zig` | pool refill rate |
+| Largest `rand_poll` request | 255 bytes (`uint8_t length`) | `sdc_soc.h` | from an empty pool about 63 ms typical; the deadline is 16 × typical per byte, as the 802.15.4 driver's seed, and past it the glue resets |
 | `mpsl_temperature_get` | about 50 µs | `mpsl_temp.h` | `temperature` |
 | Longest PRIMASK section | unmeasured | open question | self-test report |
 
@@ -334,18 +379,18 @@ The synthesized LF source is not offered.
 
 | Clause | Rule | Host test |
 | --- | --- | --- |
-| Core v5.4 Vol 4 Part E §5.4.1 | Command packet: opcode (2), length (1), parameters; length matches the packet | `hci_command: header length disagrees with the packet` |
+| Core v6.2 Vol 4 Part E §5.4.1 | Command packet: opcode (2), length (1), parameters; length matches the packet | `hci_command: header length disagrees with the packet` |
 | Vol 4 Part E §7 (per-command sections) | Fixed parameter size per command; a mismatch returns 0x12 without calling the SDC | `hci_command: wrong parameter length for every table opcode` |
 | Vol 4 Part E §7.7.14 | Command Complete: credits, opcode, then status and return parameters | `hci_command: command complete layout per opcode` |
 | Vol 4 Part E §7.7.15 | Commands completed by a later event get Command Status, never Command Complete | `hci_command: disconnect, create connection and enable encryption get command status` |
 | Vol 4 Part E §7.7.15 | Unknown opcode: Command Status 0x01 | `hci_command: unknown opcode` |
-| Vol 4 Part E §4.1 | No ACL data beyond the controller's buffer count | existing host credit tests, moved with the host |
+| Vol 4 Part E §4.1.1 | No ACL data beyond the controller's buffer count | existing host credit tests, moved with the host |
 | Vol 6 Part B §1.3.2.1 | Static random address: top two bits 11; the rest not all 0 or all 1 | `identity: FICR address becomes a valid static address` |
 | Vol 3 Part H §2.2 | SMP address inputs carry the address type used on air | `identity: random-static identity changes own-address fields and SMP inputs` |
 
 ### 7. Interface consumer trace (`HCI_Transport`)
 
-Consumers: the host in `modules/ble/` on both ports. A later HCI bridge to a PC host would use the
+Consumers: the host in `drivers/src/ble/` on both ports. A later HCI bridge to a PC host would use the
 same interface but needs more dispatcher entries (a PC host sends Read Local Supported Commands and
 Features, which NCS synthesizes, `hci_internal.c`); that is its own issue.
 
@@ -427,17 +472,22 @@ Planned; each item names the test the implementation adds.
 - Pool bound: `memory` host test against the translated header macros.
 - Phases, enable order, flag handling, reply slot and the `uninitialized` column: `ble` host tests
   with a fake MPSL and SDC that records call order and pends SWI5 during the process call.
-- Refusals: host tests for `.timer0`, `.rtc1`, PPI channels 17–31 and group masks.
-- Identity and the two reorder cases: host tests in `modules/ble/`.
-- Moved host: its existing tests run from `modules/ble/`; the ESP BLE examples still build.
+- Ownership: host tests that PPI channels 17–31 and group masks touching them are refused, and a
+  compile-time test that a BLE image's `Timer` and `Rtc` lack `.timer0` and `.rtc1`.
+- Entropy pool: host test with a fake RNG for refill, drain, empty-pool spin and the deadline.
+- Init failure: host tests for each `Ble.init` error and the line state it leaves.
+- Identity, and every member of the reply-reorder class in both arrival orders: host tests in
+  `drivers/src/ble/`.
+- Moved host: its existing tests run from `drivers/src/ble/`; the ESP BLE examples still build
+  unchanged.
 - Off means unchanged: `scripts/image_compare.sh` in the PR.
 - On hardware (XIAO nRF52840 Sense):
-  - P-256 benchmark (the gate).
+  - P-256 timing: done (`selftest_p256`, figures in the timing table).
   - Advertise and accept a connection from a PC.
   - Scan for and connect to an ESP32 peer running the existing ESP BLE self-test.
-  - LE Secure Connections pairing.
-  - Report the LFCLK source, longest masked interval, longest SWI5-to-`service` gap and `rand_poll`
-    lengths.
+  - The pairing gate: LE Secure Connections ten times over a 7.5 ms interval with traffic, no
+    disconnect or assert.
+  - Report the LFCLK source, longest masked interval and longest SWI5-to-`service` gap.
 
 ## Open questions
 
@@ -447,5 +497,5 @@ Planned; each item names the test the implementation adds.
   the fallback.
 - Keeping a fault site across the reset needs a no-init RAM region, which the linker does not have
   yet.
-- The largest `rand_poll` request is undocumented.
+- Low-power waiting needs a deadline wake in `hal.time`; the transport polls until then.
 - 802.15.4 coexistence, as above, needs its own reviewed table changes.
