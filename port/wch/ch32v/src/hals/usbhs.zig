@@ -51,19 +51,36 @@ const TestStatus = packed struct(u8) {
     reserved: u2 = 0,
 };
 var test_poll_regs: struct {
+    ep0_dma: Reg_U32 = .{ .raw = 0 },
     USB_INT_FG: struct {
         pending: TestFlags = .{ .RB_UIF_SETUP_ACT = 0 },
         reads_until_setup: u2 = 0,
+        setup_on_read: ?struct { dma: *[8]u8, bytes: [8]u8 } = null,
+        setup_on_transfer_clear: ?struct { dma: *[8]u8, bytes: [8]u8 } = null,
+        rx_response_at_transfer_release: ?u2 = null,
 
         fn read(self: *@This()) TestFlags {
             if (self.reads_until_setup != 0) {
                 self.reads_until_setup -= 1;
                 if (self.reads_until_setup == 0) self.pending.RB_UIF_SETUP_ACT = 1;
+                if (self.reads_until_setup == 0) {
+                    if (self.setup_on_read) |setup| setup.dma.* = setup.bytes;
+                    self.setup_on_read = null;
+                }
             }
             return self.pending;
         }
 
         fn write(self: *@This(), clear: TestFlags) void {
+            if (clear.RB_UIF_TRANSFER != 0) {
+                if (self.setup_on_transfer_clear) |setup| {
+                    setup.dma.* = setup.bytes;
+                    self.pending.RB_UIF_SETUP_ACT = 1;
+                    self.setup_on_transfer_clear = null;
+                }
+            }
+            if (clear.RB_UIF_TRANSFER != 0)
+                self.rx_response_at_transfer_release = EP_Regs[0].UEP_RX_CTRL.read().RES;
             self.pending = @bitCast(@as(u8, @bitCast(self.pending)) & ~@as(u8, @bitCast(clear)));
         }
     } = .{},
@@ -133,7 +150,7 @@ pub const RegCtrl = microzig.mmio.Mmio(packed struct(u8) {
 
 // RX DMA: 0x20 + (ep-1)*4  (EP1..EP15)
 // EP0 has its own dedicated DMA reg.
-const EP0_DMA: *Reg_U32 = @ptrFromInt(0x4002341c);
+const EP0_DMA: *Reg_U32 = if (@import("builtin").is_test) &test_poll_regs.ep0_dma else @ptrFromInt(0x4002341c);
 const UEP_RX_DMA: *volatile [15]Reg_U32 = if (@import("builtin").is_test) &test_poll_regs.rx_dma else @ptrFromInt(0x40023420);
 const UEP_TX_DMA: *volatile [15]Reg_U32 = if (@import("builtin").is_test) &test_poll_regs.tx_dma else @ptrFromInt(0x4002345c);
 // CH32FV2x_V3x RM Table 22-2 and §22.2.2.4: 16-bit receive limits, spaced
@@ -176,6 +193,38 @@ fn current_tx_tog(ep: u4) u2 {
     return tx_ctrl.read().TOG;
 }
 
+fn nak_ep0_out_if_setup_pending() bool {
+    if (PollRegs.USB_INT_FG.read().RB_UIF_SETUP_ACT == 0) return false;
+    set_rx_ctrl(0, RES_NAK, current_rx_tog(0), false);
+    return true;
+}
+
+fn publish_ep0_out_ack(tog: u2) bool {
+    // The caller has just checked SETUP_ACT. Recheck after publishing ACK
+    // because the SIE can accept SETUP between the flag read and RX write.
+    set_rx_ctrl(0, RES_ACK, tog, false);
+    return !nak_ep0_out_if_setup_pending();
+}
+
+fn arm_ep0_out(tog: u2) void {
+    if (!nak_ep0_out_if_setup_pending()) _ = publish_ep0_out_ack(tog);
+}
+
+fn pause_ep0_out() @TypeOf(EP_Regs[0].UEP_RX_CTRL.read()) {
+    const rx = EP_Regs[0].UEP_RX_CTRL.read();
+    set_rx_ctrl(0, RES_NAK, rx.TOG, false);
+    return rx;
+}
+
+fn resume_ep0_out(rx: @TypeOf(EP_Regs[0].UEP_RX_CTRL.read())) void {
+    if (rx.RES == RES_NAK or nak_ep0_out_if_setup_pending()) return;
+    if (rx.RES == RES_ACK) {
+        _ = publish_ep0_out_ack(rx.TOG);
+    } else {
+        set_rx_ctrl(0, rx.RES, rx.TOG, rx.AUTO);
+    }
+}
+
 /// Polled USBHS device backend for the MicroZig core USB controller.
 pub fn Polled(comptime _: Setup, comptime cfg: Config) type {
     comptime {
@@ -214,6 +263,7 @@ pub fn Polled(comptime _: Setup, comptime cfg: Config) type {
 
         endpoints: PerEndpointArray(cfg.max_endpoints_count),
         control: usb.ControlRequest = .{},
+        discard_ep0_setup: bool = false,
         setup_data_transfer: enum { inactive, watching, retire } = .inactive,
         // USB DMA addresses must be 4-byte aligned.
         pool: [cfg.buffer_bytes]u8 align(4) = undefined,
@@ -226,6 +276,7 @@ pub fn Polled(comptime _: Setup, comptime cfg: Config) type {
             log.info("USBHS init starting", .{});
             self.interface = .{ .vtable = &vtable };
             self.endpoints = @splat(@splat(.{}));
+            self.discard_ep0_setup = false;
             self.setup_data_transfer = .inactive;
             @memset(self.pool[0..64], 0x7e);
             @memset(self.pool[64..], 0);
@@ -248,10 +299,6 @@ pub fn Polled(comptime _: Setup, comptime cfg: Config) type {
                 .interval = 0,
             });
 
-            // EP0 OUT should always be able to accept status-stage OUT ZLP.
-            // So keep EP0 RX in ACK state permanently.
-            self.arm_ep0_out_always();
-
             // Connect pull-up to signal device ready
             Regs.USB_CTRL.modify(.{ .RB_UC_DEV_PU_EN = 1 });
 
@@ -272,16 +319,9 @@ pub fn Polled(comptime _: Setup, comptime cfg: Config) type {
             return &self.endpoints[@backingInt(ep_num)][@backingInt(dir)];
         }
 
-        fn arm_ep0_out_always(self: *Self) void {
-            _ = self;
-            // EP0 OUT is always ACK.
-            set_rx_ctrl(0, RES_ACK, TOG_DATA0, false);
-            // EP0 IN remains NAK until data is queued.
-            // set_tx_ctrl(0, RES_NAK, TOG_DATA0, false);
-        }
-
         fn on_bus_reset_local(self: *Self) void {
             self.control = .{};
+            self.discard_ep0_setup = false;
             // Clear state
             inline for (0..cfg.max_endpoints_count) |i| {
                 self.endpoints[i][@backingInt(types.Dir.out)].rx_armed = false;
@@ -297,7 +337,7 @@ pub fn Polled(comptime _: Setup, comptime cfg: Config) type {
             }
 
             set_tx_ctrl(0, RES_NAK, TOG_DATA0, false);
-            self.arm_ep0_out_always();
+            arm_ep0_out(TOG_DATA0);
         }
 
         fn read_setup_from_ep0(self: *Self) types.SetupPacket {
@@ -372,6 +412,7 @@ pub fn Polled(comptime _: Setup, comptime cfg: Config) type {
                     });
                     self.on_bus_reset_local();
                     set_address(&self.interface, 0);
+                    const paused_rx = if (flags.RB_UIF_TRANSFER != 0) pause_ep0_out() else null;
                     if (flags.RB_UIF_TRANSFER != 0) {
                         PollRegs.USB_INT_FG.write(.{
                             .RB_UIF_TRANSFER = 1,
@@ -380,10 +421,12 @@ pub fn Polled(comptime _: Setup, comptime cfg: Config) type {
                     }
                     log.debug("bus reset", .{});
                     controller.on_bus_reset(&self.interface);
+                    if (paused_rx) |rx| resume_ep0_out(rx);
                     continue;
                 }
 
                 if (flags.RB_UIF_SETUP_ACT != 0) {
+                    set_rx_ctrl(0, RES_NAK, current_rx_tog(0), false);
                     // SETUP supersedes EP0 transactions. A data endpoint's
                     // completion stays pending for the normal transfer path.
                     // CH32FV2x_V3x RM v2.5, §22.2.1.8–9 (USB_INT_FG/USB_INT_ST).
@@ -391,6 +434,17 @@ pub fn Polled(comptime _: Setup, comptime cfg: Config) type {
                         const status = PollRegs.USB_INT_ST.read();
                         break :blk status.MASK_UIS_H_RES__MASK_UIS_ENDP == 0 and status.MASK_UIS_TOKEN != TOKEN_SOF;
                     };
+                    if (self.discard_ep0_setup) {
+                        self.discard_ep0_setup = false;
+                        self.control = .{};
+                        PollRegs.USB_INT_FG.write(.{ .RB_UIF_SETUP_ACT = 1 });
+                        if (retire_ep0_transfer) {
+                            // EP0 OUT is already NAK. Clear only TRANSFER so a
+                            // fresh SETUP latched on release remains pending.
+                            PollRegs.USB_INT_FG.write(.{ .RB_UIF_TRANSFER = 1, .RB_UIF_SETUP_ACT = 0 });
+                        }
+                        continue;
+                    }
                     const setup = self.read_setup_from_ep0();
                     // SETUP_ACT can latch without TRANSFER holding the SIE
                     // busy. Acknowledge the copied SETUP before dispatch.
@@ -403,10 +457,12 @@ pub fn Polled(comptime _: Setup, comptime cfg: Config) type {
                     const retire_transfer = retire_ep0_transfer or self.setup_data_transfer == .retire;
                     self.setup_data_transfer = .inactive;
                     if (retire_transfer) {
+                        const rx = pause_ep0_out();
                         PollRegs.USB_INT_FG.write(.{
                             .RB_UIF_SETUP_ACT = 0,
                             .RB_UIF_TRANSFER = 1,
                         });
+                        resume_ep0_out(rx);
                     }
                     continue;
                 }
@@ -417,10 +473,14 @@ pub fn Polled(comptime _: Setup, comptime cfg: Config) type {
                     const token: u2 = @as(u2, stv.MASK_UIS_TOKEN);
                     // INT_BUSY holds the transaction and DMA buffer until W1C.
                     self.handle_transfer(ep, token, controller);
+                    // Keep the old arm off across W1C. Even SETUP arriving
+                    // on the release write must be dispatched before OUT.
+                    const rx = pause_ep0_out();
                     PollRegs.USB_INT_FG.write(.{
                         .RB_UIF_TRANSFER = 1,
                         .RB_UIF_SETUP_ACT = 0,
                     });
+                    resume_ep0_out(rx);
                 }
             }
         }
@@ -700,9 +760,8 @@ pub fn Polled(comptime _: Setup, comptime cfg: Config) type {
                 PollRegs.UEP_TYPE.raw = type_raw;
             }
 
-            // EP0 OUT always ACK
             if (e.num == .ep0 and e.dir == .out) {
-                self.arm_ep0_out_always();
+                arm_ep0_out(TOG_DATA0);
             }
 
             log.debug("ep_open completed for ep{}", .{ep_i});
@@ -717,8 +776,7 @@ pub fn Polled(comptime _: Setup, comptime cfg: Config) type {
                 const st0 = self.st(.ep0, .out);
                 st0.rx_limit = @as(u16, @intCast(len));
                 self.control.listen();
-                set_rx_ctrl(0, RES_ACK, current_rx_tog(0), false);
-                // set_rx_ctrl(0, RES_ACK, TOG_DATA0, true);
+                arm_ep0_out(current_rx_tog(0));
                 return;
             }
 
@@ -792,8 +850,8 @@ pub fn Polled(comptime _: Setup, comptime cfg: Config) type {
 
             if (ep_num == .ep0) {
                 self.control.reply();
-                if (self.control.direction == .in)
-                    set_rx_ctrl(0, RES_ACK, current_rx_tog(0), false);
+                // Preserve an intact SETUP and its latch for the next poll.
+                if (nak_ep0_out_if_setup_pending()) return 0;
             }
 
             // Copy vector into DMA buffer (up to MPS/buffer size)
@@ -803,6 +861,23 @@ pub fn Polled(comptime _: Setup, comptime cfg: Config) type {
                 const n = @min(chunk.len, st_in.buf.len - w);
                 @memcpy(st_in.buf[w .. w + n], chunk[0..n]);
                 w += n;
+            }
+
+            if (ep_num == .ep0) {
+                // USBHS uses one EP0 DMA address for both directions
+                // (CH32FV2x_V3x RM v2.5, §22.2.2). SETUP_ACT can latch
+                // independently of the TRANSFER interlock (§22.2.1.1, §22.2.1.8).
+                // A SETUP accepted during this copy may no longer
+                // contain a valid request. Drop the reply and let the host retry.
+                // A new SETUP can still latch between this final check and
+                // the TX arm because the register operations are separate.
+                const rx_toggle = current_rx_tog(0);
+                if (nak_ep0_out_if_setup_pending()) {
+                    if (w != 0) self.discard_ep0_setup = true;
+                    set_tx_ctrl(0, RES_NAK, TOG_DATA0, false);
+                    return 0;
+                }
+                if (self.control.direction == .in and !publish_ep0_out_ack(rx_toggle)) return 0;
             }
 
             const tx_len: *volatile Reg_U16 = &EP_Regs[ep_i].UEP_T_LEN;
@@ -896,6 +971,7 @@ test "USBHS bus reset discards pending SETUP" {
     };
     var dev: Device = undefined;
     dev.endpoints = @splat(@splat(.{}));
+    dev.discard_ep0_setup = false;
     var setup: [8]u8 align(4) = .{ 0, 9, 1, 0, 0, 0, 0, 0 }; // SET_CONFIGURATION(1)
     dev.st(.ep0, .out).buf = &setup;
     var ctl: Controller = .{};
@@ -938,6 +1014,314 @@ test "USBHS bus reset discards pending SETUP" {
     try std.testing.expectEqual(setups, ctl.setups);
 }
 
+fn expect_setup_during_callback(comptime reset: bool, comptime reply: enum { none, pending_setup, racing_setup, racing_status_in }) !void {
+    const Device = Polled(.{}, .{});
+    const get_descriptor = [8]u8{ 0x80, 6, 0, 1, 0, 0, 18, 0 };
+    const set_address_request = [8]u8{ 0, 5, 2, 0, 0, 0, 0, 0 };
+    const set_line_coding = [8]u8{ 0x21, 0x20, 0, 0, 0, 0, 7, 0 };
+    const racing = reply == .racing_setup or reply == .racing_status_in;
+    const original = if (reply == .racing_status_in) [8]u8{ 0, 9, 0, 0, 0, 0, 0, 0 } else get_descriptor;
+    const replacement = if (racing) set_line_coding else set_address_request;
+    const Controller = struct {
+        requests: [3][8]u8 = undefined,
+        count: usize = 0,
+        collision_rx_response: ?u2 = null,
+
+        pub fn on_bus_reset(_: *@This(), itf: *usb.DeviceInterface) void {
+            latch_setup(itf);
+        }
+
+        pub fn on_setup_req(self: *@This(), itf: *usb.DeviceInterface, packet: *const types.SetupPacket) void {
+            const raw: [8]u8 = @bitCast(packet.*);
+            if (std.mem.eql(u8, &raw, &original)) {
+                if (racing) {
+                    const dev: *Device = @fieldParentPtr("interface", itf);
+                    dev.st(.ep0, .out).buf[0..8].* = replacement;
+                    // Surface the event on the post-copy read.
+                    test_poll_regs.USB_INT_FG.reads_until_setup = 2;
+                } else {
+                    latch_setup(itf);
+                }
+                if (reply != .none) {
+                    const dev: *Device = @fieldParentPtr("interface", itf);
+                    const payload = if (reply == .racing_status_in) "" else "\x12\x01\x00\x02\x00\x00\x00\x40";
+                    const written = Device.ep_writev(itf, .ep0, &.{payload});
+                    assert(written == 0);
+                    assert(test_poll_regs.USB_INT_FG.pending.RB_UIF_SETUP_ACT == 1);
+                    assert(!dev.st(.ep0, .in).tx_busy);
+                    self.collision_rx_response = EP_Regs[0].UEP_RX_CTRL.read().RES;
+                }
+            }
+            if (racing and std.mem.eql(u8, &raw, &replacement)) {
+                assert(EP_Regs[0].UEP_RX_CTRL.read().RES == RES_NAK);
+                Device.ep_listen(itf, .ep0, 7);
+            }
+            self.requests[self.count] = @bitCast(packet.*);
+            self.count += 1;
+        }
+
+        fn latch_setup(itf: *usb.DeviceInterface) void {
+            const dev: *Device = @fieldParentPtr("interface", itf);
+            dev.st(.ep0, .out).buf[0..8].* = replacement;
+            test_poll_regs.USB_INT_FG.pending.RB_UIF_SETUP_ACT = 1;
+        }
+
+        pub fn on_buffer(_: *@This(), _: *usb.DeviceInterface, comptime _: types.Endpoint) void {
+            unreachable;
+        }
+    };
+    var dev: Device = undefined;
+    dev.endpoints = @splat(@splat(.{}));
+    dev.discard_ep0_setup = false;
+    var dma: [64]u8 align(4) = undefined;
+    dma[0..8].* = original;
+    dev.st(.ep0, .out).buf = &dma;
+    dev.st(.ep0, .in).buf = &dma;
+
+    var ctl: Controller = .{};
+    test_poll_regs.USB_INT_FG.pending = .{ .RB_UIF_BUS_RST__RB_UIF_DETECT = @intFromBool(reset), .RB_UIF_SETUP_ACT = 1 };
+    dev.poll(false, &ctl);
+    const expected: []const [8]u8 = if (reset) &.{replacement} else if (reply == .racing_setup) &.{original} else &.{ original, replacement };
+    try std.testing.expectEqualSlices([8]u8, expected, ctl.requests[0..ctl.count]);
+    if (racing) {
+        try std.testing.expectEqual(@as(?u2, RES_NAK), ctl.collision_rx_response);
+        try std.testing.expectEqual(0, test_poll_regs.USB_INT_FG.pending.RB_UIF_SETUP_ACT);
+        try std.testing.expectEqual(RES_NAK, EP_Regs[0].UEP_TX_CTRL.read().RES);
+        try std.testing.expect(!dev.st(.ep0, .in).tx_busy);
+    }
+    if (reply == .racing_setup) {
+        try std.testing.expectEqual(RES_NAK, EP_Regs[0].UEP_RX_CTRL.read().RES);
+
+        Controller.latch_setup(&dev.interface);
+        dev.poll(false, &ctl);
+        try std.testing.expectEqualSlices([8]u8, &.{ original, replacement }, ctl.requests[0..ctl.count]);
+    }
+    if (racing) {
+        const rx = EP_Regs[0].UEP_RX_CTRL.read();
+        try std.testing.expectEqual(RES_ACK, rx.RES);
+        try std.testing.expectEqual(TOG_DATA1, rx.TOG);
+    }
+}
+
+test "USBHS preserves a SETUP accepted during a reset callback" {
+    try expect_setup_during_callback(true, .none);
+}
+
+test "USBHS preserves a SETUP accepted during a SETUP callback" {
+    try expect_setup_during_callback(false, .none);
+}
+
+test "USBHS preserves a pending SETUP when the previous reply starts" {
+    try expect_setup_during_callback(false, .pending_setup);
+}
+
+test "USBHS drops SETUP bytes overwritten by a control reply and accepts the retry" {
+    try expect_setup_during_callback(false, .racing_setup);
+}
+
+test "USBHS leaves a control write unarmed when it replaces a status IN" {
+    try expect_setup_during_callback(false, .racing_status_in);
+}
+
+fn expect_ep0_replacement(comptime arm: enum { read, listen }, comptime timing: enum { pending, publishing, releasing }) !void {
+    const Device = Polled(.{}, .{});
+    const old_write = [8]u8{ 0x21, 0x20, 0, 0, 0, 0, 7, 0 };
+    const replacement = [8]u8{ 0x21, 0x20, 0, 0, 1, 0, 7, 0 };
+    const Controller = struct {
+        rx_response: ?u2 = null,
+        replacements: usize = 0,
+        written: ?types.PacketLength = null,
+
+        fn stage_replacement(itf: *usb.DeviceInterface, reads: u2) void {
+            const dev: *Device = @fieldParentPtr("interface", itf);
+            const dma = dev.st(.ep0, .out).buf[0..8];
+            if (reads == 0) {
+                dma.* = replacement;
+                test_poll_regs.USB_INT_FG.pending.RB_UIF_SETUP_ACT = 1;
+            } else {
+                test_poll_regs.USB_INT_FG.setup_on_read = .{ .dma = dma, .bytes = replacement };
+                test_poll_regs.USB_INT_FG.reads_until_setup = reads;
+            }
+        }
+
+        pub fn on_buffer(self: *@This(), itf: *usb.DeviceInterface, comptime ep: types.Endpoint) void {
+            if (ep.num != .ep0 or ep.dir != .in) unreachable;
+            assert(EP_Regs[0].UEP_RX_CTRL.read().RES == RES_ACK);
+            if (timing != .releasing) stage_replacement(itf, if (timing == .pending) 0 else 3);
+            self.written = Device.ep_writev(itf, .ep0, &.{"chunk"});
+            if (timing == .releasing) stage_replacement(itf, 1);
+            self.rx_response = EP_Regs[0].UEP_RX_CTRL.read().RES;
+        }
+
+        pub fn on_setup_req(self: *@This(), itf: *usb.DeviceInterface, packet: *const types.SetupPacket) void {
+            const raw: [8]u8 = @bitCast(packet.*);
+            if (std.mem.eql(u8, &raw, &old_write)) {
+                stage_replacement(itf, if (timing == .pending) 0 else 2);
+                Device.ep_listen(itf, .ep0, 7);
+                self.rx_response = EP_Regs[0].UEP_RX_CTRL.read().RES;
+            } else {
+                assert(std.mem.eql(u8, &raw, &replacement));
+                self.replacements += 1;
+                Device.ep_listen(itf, .ep0, 7);
+            }
+        }
+
+        pub fn on_bus_reset(_: *@This(), _: *usb.DeviceInterface) void {
+            unreachable;
+        }
+    };
+    var dev: Device = undefined;
+    dev.endpoints = @splat(@splat(.{}));
+    dev.discard_ep0_setup = false;
+    dev.control = .{ .direction = .in, .answered = true };
+    var dma: [64]u8 align(4) = undefined;
+    dma[0..8].* = old_write;
+    dev.st(.ep0, .out).buf = &dma;
+    dev.st(.ep0, .in).buf = &dma;
+    var ctl: Controller = .{};
+    test_poll_regs.USB_INT_FG.rx_response_at_transfer_release = null;
+    if (arm == .read) {
+        dev.st(.ep0, .in).tx_busy = true;
+        set_rx_ctrl(0, RES_ACK, TOG_DATA1, false);
+        set_tx_ctrl(0, RES_ACK, TOG_DATA1, false);
+        test_poll_regs.USB_INT_ST.write(.{ .MASK_UIS_TOKEN = TOKEN_IN });
+        test_poll_regs.USB_INT_FG.pending = .{ .RB_UIF_SETUP_ACT = 0, .RB_UIF_TRANSFER = 1 };
+    } else {
+        test_poll_regs.USB_INT_FG.pending = .{ .RB_UIF_SETUP_ACT = 1 };
+    }
+    dev.poll(false, &ctl);
+
+    if (arm == .read) {
+        try std.testing.expectEqual(@as(?types.PacketLength, if (timing == .releasing) 5 else 0), ctl.written);
+        try std.testing.expectEqual(@as(?u2, RES_NAK), test_poll_regs.USB_INT_FG.rx_response_at_transfer_release);
+    }
+    try std.testing.expectEqual(@as(?u2, if (timing == .releasing) RES_ACK else RES_NAK), ctl.rx_response);
+    try std.testing.expectEqual(1, ctl.replacements);
+    const rx = EP_Regs[0].UEP_RX_CTRL.read();
+    try std.testing.expectEqual(RES_ACK, rx.RES);
+    try std.testing.expectEqual(TOG_DATA1, rx.TOG);
+}
+
+test "USBHS mutes an armed control read when SETUP is pending or races the ACK write" {
+    try expect_ep0_replacement(.read, .pending);
+    try expect_ep0_replacement(.read, .publishing);
+    try expect_ep0_replacement(.read, .releasing);
+}
+
+test "USBHS refuses an old EP0 listen when SETUP is pending or races the ACK write" {
+    try expect_ep0_replacement(.listen, .pending);
+    try expect_ep0_replacement(.listen, .publishing);
+}
+
+fn expect_setup_on_transfer_clear(comptime event: enum { completion, setup, reset, discard, no_replacement }) !void {
+    const Device = Polled(.{}, .{});
+    const old_setup = [8]u8{ 0x21, 0x20, 0, 0, 0, 0, 7, 0 };
+    const replacement = [8]u8{ 0x21, 0x20, 0, 0, 1, 0, 7, 0 };
+    const Controller = struct {
+        replacements: usize = 0,
+        rx_at_reset: ?u2 = null,
+
+        pub fn on_buffer(_: *@This(), itf: *usb.DeviceInterface, comptime ep: types.Endpoint) void {
+            assert(ep.num == .ep0 and ep.dir == .in);
+            Device.ep_listen(itf, .ep0, 7);
+        }
+
+        pub fn on_setup_req(self: *@This(), itf: *usb.DeviceInterface, packet: *const types.SetupPacket) void {
+            const raw: [8]u8 = @bitCast(packet.*);
+            if (std.mem.eql(u8, &raw, &replacement)) {
+                self.replacements += 1;
+                assert(EP_Regs[0].UEP_RX_CTRL.read().RES == RES_NAK);
+            } else {
+                assert(event == .setup and std.mem.eql(u8, &raw, &old_setup));
+            }
+            Device.ep_listen(itf, .ep0, 7);
+        }
+
+        pub fn on_bus_reset(self: *@This(), _: *usb.DeviceInterface) void {
+            self.rx_at_reset = EP_Regs[0].UEP_RX_CTRL.read().RES;
+        }
+    };
+    var dev: Device = undefined;
+    dev.endpoints = @splat(@splat(.{}));
+    dev.discard_ep0_setup = event == .discard;
+    dev.control = .{ .out_data = true };
+    var dma: [64]u8 align(4) = undefined;
+    dma[0..8].* = old_setup;
+    dev.st(.ep0, .out).buf = &dma;
+    dev.st(.ep0, .in).buf = &dma;
+    dev.st(.ep0, .in).tx_busy = true;
+    set_rx_ctrl(0, RES_ACK, TOG_DATA1, false);
+    test_poll_regs.USB_INT_ST.write(.{ .MASK_UIS_TOKEN = TOKEN_IN });
+    test_poll_regs.USB_INT_FG.pending = .{
+        .RB_UIF_SETUP_ACT = @intFromBool(event == .setup or event == .discard),
+        .RB_UIF_BUS_RST__RB_UIF_DETECT = @intFromBool(event == .reset),
+        .RB_UIF_TRANSFER = 1,
+    };
+    test_poll_regs.USB_INT_FG.rx_response_at_transfer_release = null;
+    if (event != .no_replacement)
+        test_poll_regs.USB_INT_FG.setup_on_transfer_clear = .{ .dma = dma[0..8], .bytes = replacement };
+    var ctl: Controller = .{};
+    dev.poll(false, &ctl);
+
+    if (event != .no_replacement)
+        try std.testing.expectEqual(@as(?u2, RES_NAK), test_poll_regs.USB_INT_FG.rx_response_at_transfer_release);
+    if (event == .reset) try std.testing.expectEqual(@as(?u2, RES_NAK), ctl.rx_at_reset);
+    try std.testing.expectEqual(@intFromBool(event != .no_replacement), ctl.replacements);
+    const rx = EP_Regs[0].UEP_RX_CTRL.read();
+    try std.testing.expectEqual(RES_ACK, rx.RES);
+    try std.testing.expectEqual(TOG_DATA1, rx.TOG);
+}
+
+test "USBHS holds EP0 OUT at NAK when replacement SETUP latches on completion clear" {
+    try expect_setup_on_transfer_clear(.completion);
+}
+
+test "USBHS holds EP0 OUT at NAK when replacement SETUP latches on co-latched transfer clear" {
+    try expect_setup_on_transfer_clear(.setup);
+}
+
+test "USBHS holds EP0 OUT at NAK through the reset callback when SETUP latches on transfer clear" {
+    try expect_setup_on_transfer_clear(.reset);
+}
+
+test "USBHS preserves a fresh SETUP latched as a discarded SETUP's transfer is cleared" {
+    try expect_setup_on_transfer_clear(.discard);
+}
+
+test "USBHS restores the OUT arm after transfer clear without a replacement SETUP" {
+    try expect_setup_on_transfer_clear(.no_replacement);
+}
+
+test "USBHS EP0 open and reset withhold OUT ACK for a replacement SETUP" {
+    const Device = Polled(.{}, .{});
+    var dev: Device = undefined;
+    dev.endpoints = @splat(@splat(.{}));
+    var dma: [64]u8 align(4) = undefined;
+    dev.st(.ep0, .out).buf = &dma;
+    dev.st(.ep0, .in).buf = &dma;
+    test_poll_regs.ep0_dma.raw = 0x20000000;
+    const endpoint: descriptor.Endpoint = .{
+        .endpoint = .out(.ep0),
+        .max_packet_size = .from(64),
+        .attributes = .{ .transfer_type = .Control, .usage = .data },
+        .interval = 0,
+    };
+    for ([_]u2{ 1, 2 }) |reads| {
+        test_poll_regs.USB_INT_FG.pending = .{ .RB_UIF_SETUP_ACT = 0 };
+        test_poll_regs.USB_INT_FG.reads_until_setup = reads;
+        Device.ep_open(&dev.interface, &endpoint);
+        try std.testing.expectEqual(RES_NAK, EP_Regs[0].UEP_RX_CTRL.read().RES);
+        try std.testing.expectEqual(1, test_poll_regs.USB_INT_FG.pending.RB_UIF_SETUP_ACT);
+
+        test_poll_regs.USB_INT_FG.pending = .{ .RB_UIF_SETUP_ACT = 0 };
+        test_poll_regs.USB_INT_FG.reads_until_setup = reads;
+        dev.on_bus_reset_local();
+        try std.testing.expectEqual(RES_NAK, EP_Regs[0].UEP_RX_CTRL.read().RES);
+        try std.testing.expectEqual(1, test_poll_regs.USB_INT_FG.pending.RB_UIF_SETUP_ACT);
+    }
+    test_poll_regs.USB_INT_FG.pending = .{ .RB_UIF_SETUP_ACT = 0 };
+}
+
 fn expect_transfer_co_latched_with_setup(discard: bool) !void {
     const Device = Polled(.{}, .{});
     const Controller = struct {
@@ -965,6 +1349,7 @@ fn expect_transfer_co_latched_with_setup(discard: bool) !void {
         var dev: Device = undefined;
         dev.endpoints = @splat(@splat(.{}));
         dev.control = .{};
+        dev.discard_ep0_setup = discard;
         dev.st(.ep0, .out).buf = &setup;
         const data_in = status.MASK_UIS_TOKEN == TOKEN_IN;
         dev.st(.ep1, .in).tx_busy = data_in;
@@ -1076,6 +1461,10 @@ test "USBHS preserves a data IN completion alongside SETUP" {
     try expect_transfer_co_latched_with_setup(false);
 }
 
+test "USBHS preserves a data IN completion when discarding SETUP" {
+    try expect_transfer_co_latched_with_setup(true);
+}
+
 fn expect_reopened_endpoint_drops_old_completion(comptime dir: types.Dir) !void {
     const Device = Polled(.{}, .{});
     const Controller = struct {
@@ -1111,6 +1500,7 @@ fn expect_reopened_endpoint_drops_old_completion(comptime dir: types.Dir) !void 
         var dev: Device = undefined;
         dev.interface = .{ .vtable = &Device.vtable };
         dev.endpoints = @splat(@splat(.{}));
+        dev.discard_ep0_setup = false;
         dev.st(.ep0, .out).buf = &setup;
         const ep = dev.st(.ep1, dir);
         ep.buf = &data;

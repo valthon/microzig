@@ -163,6 +163,23 @@ A reset latched during the callback takes priority in the next snapshot.
 | `port/wch/ch32v/src/hals/usbhs.zig:Polled.poll` | Keep the CPU IRQ disabled and call `poll(false, controller)`. | Copy the SETUP packet out of DMA before calling core. Acknowledge SETUP_ACT before the callback and keep any co-latched TRANSFER busy through reply publication. |
 | `port/stmicro/stm32/src/hals/STM32F103/usb_internals/usb_ll.zig:usb_handler` | Install this handler on `USB_LP_CAN1_RX0` before USB init and serialize foreground calls with its callbacks. | With `port/stmicro/stm32/src/hals/STM32F103/usb.zig:usb_ll`, the app owns EP0 sequencing and address timing and must discard the old transfer's state at each SETUP. On reset, clear application configuration and pending control state and release transfer waiters. A custom `Config.reset_callback` must also restore address zero and reset endpoints or call `port/stmicro/stm32/src/hals/STM32F103/usb_internals/usb_ll.zig:default_reset_handler`. |
 
+USBHS shares one EP0 DMA buffer between RX and TX. SETUP_ACT can latch without the TRANSFER busy
+interlock (CH32FV2x_V3x RM v2.5 §22.2.1.1 and §22.2.1.8–9). The HAL holds ordinary EP0 OUT at NAK
+across the TRANSFER clear write, including through the reset callback when retiring a reset
+snapshot. It restores the previous RX response only if SETUP_ACT is clear. A pending SETUP keeps
+ordinary OUT at NAK until the request is dispatched and the controller listens for its data.
+
+SETUP_ACT and the EP0 RX response are separate registers (CH32FV2x_V3x RM v2.5 §22.2.1.8 and
+§22.2.2.10). Without a held TRANSFER, a SETUP can latch after the pre-arm flag read and before
+the RX ACK write. The ACK can be visible to the SIE until the post-write check detects the SETUP
+and restores NAK. In that interval an OUT for the replacement request can be accepted before
+dispatch and overwrite the shared SETUP buffer.
+
+A replacement SETUP detected during reply preparation leaves the old reply unarmed.
+A nonempty reply copy can corrupt the replacement SETUP bytes, so the HAL discards them and the host
+can send a fresh SETUP. A zero-length reply leaves the replacement SETUP intact. A new SETUP can still
+latch between the final SETUP_ACT check and the separate TX arm write.
+
 When polling SETUP_ACT, USBHS retires a co-latched EP0 transaction and leaves data endpoint
 completions pending
 for normal TRANSFER handling while their endpoint ownership persists. If the SETUP callback closes
