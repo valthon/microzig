@@ -1,9 +1,11 @@
 //! Times software P-256 on the nRF52840 the way the BLE host's nRF crypto
 //! provider runs it (docs/design/nrf-ble.md, "P-256 is sliced").
 //!
-//! The provider runs each scalar multiplication as a sliced job: a fixed
-//! sequence of units, one per `step` call, so the foreground returns to
-//! `service` between units. This test runs the same sequence with a local
+//! The provider runs each scalar multiplication as a sliced job: a sequence
+//! of units, one per `step` call, so the foreground returns to `service`
+//! between units. Apart from the draw steps, whose number depends only on
+//! public outcomes (a rejected candidate, discarded, or a short pool), the
+//! unit sequence depends only on whether the point is the base point. This test runs the same sequence with a local
 //! copy of the job (it calls `crypto.zig` once that exists), checks that the
 //! result equals `std.crypto`'s one-shot multiplication, and reports the
 //! worst time of each unit kind. The times are `hal.time` readings, which can
