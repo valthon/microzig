@@ -449,6 +449,83 @@ const Peer = struct {
     }
 };
 
+test "a reply queued before close in on_recv reaches the peer" {
+    var loop: Loopback = .{};
+    try loop.start(9100);
+    defer loop.stop();
+
+    var server: Peer = .{ .reply = "pong" };
+    var client: Peer = .{};
+    next_accept = &server.conn;
+    try loop.connect(&client, 9100);
+    try loop.pump();
+    try testing.expectEqual(.open, client.conn.state);
+    try testing.expectEqual(.open, server.conn.state);
+
+    try client.conn.send("ping");
+    try loop.pump();
+    try testing.expectEqualStrings("ping", server.data());
+    try testing.expectEqualStrings("pong", client.data());
+    try testing.expectEqualSlices(net.Error, &.{error.EndOfStream}, client.close_errors[0..client.close_count]);
+}
+
+test "a reply queued before close in on_recv survives data that carries FIN" {
+    var loop: Loopback = .{};
+    try loop.start(9110);
+    defer loop.stop();
+
+    var server: Peer = .{ .reply = "pong" };
+    var client: Peer = .{};
+    next_accept = &server.conn;
+    try loop.connect(&client, 9110);
+    try loop.pump();
+    try testing.expectEqual(.open, server.conn.state);
+
+    // tcp_write leaves the data unsent, so the FIN joins its segment.
+    const pcb = client.conn.pcb.?;
+    try testing.expectEqual(lwip.ERR_OK, lwip.tcp_write(pcb, "ping", 4, lwip.TCP_WRITE_FLAG_COPY));
+    try testing.expectEqual(lwip.ERR_OK, lwip.tcp_shutdown(pcb, 0, 1));
+    try testing.expectEqual(1, loop.test_link.count);
+    try loop.pump();
+    try testing.expectEqualStrings("ping", server.data());
+    try testing.expectEqualStrings("pong", client.data());
+    try testing.expectEqualSlices(net.Error, &.{error.EndOfStream}, client.close_errors[0..client.close_count]);
+}
+
+/// Closes from on_recv and then frees its connection. The page allocator
+/// unmaps the page, so any later access to the wrapper faults.
+const Releaser = struct {
+    conn: net.tcp.Connection = .{ .on_recv = on_recv },
+    released: *bool,
+
+    fn on_recv(conn: *net.tcp.Connection, _: []u8) void {
+        const self: *Releaser = @fieldParentPtr("conn", conn);
+        conn.close() catch @panic("close failed");
+        self.released.* = true;
+        std.heap.page_allocator.destroy(self);
+    }
+};
+
+test "on_recv may release its connection after close" {
+    var loop: Loopback = .{};
+    try loop.start(9120);
+    defer loop.stop();
+
+    var released = false;
+    const server = try std.heap.page_allocator.create(Releaser);
+    errdefer if (!released) std.heap.page_allocator.destroy(server);
+    server.* = .{ .released = &released };
+    var client: Peer = .{};
+    next_accept = &server.conn;
+    try loop.connect(&client, 9120);
+    try loop.pump();
+    try testing.expectEqual(.open, server.conn.state);
+
+    try client.conn.send("x");
+    try loop.pump();
+    try testing.expect(released);
+}
+
 test "close stops callbacks from the closing PCB" {
     var loop: Loopback = .{};
     try loop.start(9200);

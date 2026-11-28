@@ -379,6 +379,7 @@ pub const tcp = struct {
         on_connect: ?OnConnect = null,
         /// Set while `on_recv` runs: `close` marks the receive loop's
         /// stack flag, so the loop stops without touching the wrapper again.
+        /// `close` also uses it to tell whether lwIP has yet to credit a FIN.
         receive_closed: ?*bool = null,
 
         fn open(self: *Self, pcb: *lwip.tcp_pcb) void {
@@ -449,6 +450,11 @@ pub const tcp = struct {
                 return lwip.ERR_OK;
             }
 
+            // Credit the window before on_recv runs: tcp_close resets the
+            // connection and drops queued output if received data is still
+            // uncredited, and on_recv may close.
+            const pcb = self.pcb orelse return lwip.ERR_OK;
+            lwip.tcp_recved(pcb, c_pbuf.*.tot_len);
             var closed = false;
             self.receive_closed = &closed;
             var pbuf: *lwip.pbuf = c_pbuf;
@@ -461,8 +467,30 @@ pub const tcp = struct {
                 pbuf = pbuf.next;
             }
             self.receive_closed = null;
-            if (self.pcb) |pcb| {
+            return lwip.ERR_OK;
+        }
+
+        /// Receive callback of a PCB that `close` detached while lwIP had
+        /// yet to credit a FIN: closes the PCB once the FIN arrives.
+        fn c_close_on_fin(
+            _: ?*anyopaque,
+            c_pcb: [*c]lwip.tcp_pcb,
+            c_pbuf: [*c]lwip.pbuf,
+            _: lwip.err_t,
+        ) callconv(.c) lwip.err_t {
+            const pcb: *lwip.tcp_pcb = c_pcb;
+            if (c_pbuf != null) {
+                // No data follows a FIN, but credit and drop any like lwIP's
+                // default receive callback does.
                 lwip.tcp_recved(pcb, c_pbuf.*.tot_len);
+                _ = lwip.pbuf_free(c_pbuf);
+                return lwip.ERR_OK;
+            }
+            lwip.tcp_recv(pcb, null);
+            if (to_error(lwip.tcp_close(pcb))) |err| {
+                log.err("deferred tcp close failed {}", .{err});
+                lwip.tcp_abort(pcb);
+                return lwip.ERR_ABRT;
             }
             return lwip.ERR_OK;
         }
@@ -494,6 +522,15 @@ pub const tcp = struct {
             const receiving = self.receive_closed;
             self.receive_closed = null;
             if (receiving) |flag| flag.* = true;
+            if (receiving != null and pcb.state == lwip.CLOSE_WAIT) {
+                // lwIP enters CLOSE_WAIT before handing over data that came
+                // with a FIN, and credits the FIN to the window only after
+                // on_recv returns (src/core/tcp_in.c:529-541), so tcp_close
+                // would still reset the connection. lwIP reports the FIN to
+                // the receive callback right after crediting it.
+                lwip.tcp_recv(pcb, c_close_on_fin);
+                return;
+            }
             c_err(lwip.tcp_close(pcb)) catch |err| {
                 lwip.tcp_abort(pcb);
                 return err;
