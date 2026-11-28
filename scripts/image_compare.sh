@@ -45,7 +45,6 @@ declare -Ar excluded=(
     [selftest_ieee802154]='IEEE 802.15.4 radio self-test'
     [selftest_coex_wifi_ble]='Wi-Fi and BLE coexistence self-test'
     [selftest_coex_ble_peer]='BLE peer for the coexistence self-test'
-    [coex-compile-test]='coexistence compile probe with no installed image'
 )
 
 mkdir -p -- "$repo/.zig-cache"
@@ -69,9 +68,13 @@ build_suite() {
     local -A images=()
 
     cd -- "$checkout/examples/$suite"
-    # Literal .name fields enumerate the examples. ESP also installs its LP
+    # Only read names from the example tables. ESP also installs its LP
     # images on every invocation, independent of -Dexample.
-    selectors=$(sed -nE 's/.*\.name[[:space:]]*=[[:space:]]*"([[:alnum:]_-]+)".*/\1/p' build.zig | sort -u)
+    selectors=$(sed -nE '
+        /^    const (available_examples|examples|board_examples)[ :]/,/^    \};/ {
+            s/.*\.name[[:space:]]*=[[:space:]]*"([[:alnum:]_-]+)".*/\1/p
+        }
+    ' build.zig | sort -u)
     for name in $selectors; do
         if [[ -v 'excluded[$name]' ]]; then
             printf 'SKIP %s %s/%s (%s)\n' "$side" "$suite" "$name" "${excluded[$name]}"
