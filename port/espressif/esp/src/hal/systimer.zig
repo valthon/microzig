@@ -1,10 +1,12 @@
 const std = @import("std");
 const microzig = @import("microzig");
 const SYSTIMER = microzig.chip.peripherals.SYSTIMER;
+const is_h2 = @import("compatibility.zig").chip == .esp32_h2;
 
 const system = @import("system.zig");
 
 pub fn ticks_per_us() u52 {
+    // ESP-IDF v6.1.1 esp_hw_support/port/esp32h2/systimer.c: 32 MHz XTAL / 2.
     return 16;
 }
 
@@ -33,12 +35,19 @@ pub const Unit = enum(u1) {
             .systimer = true,
         });
 
-        if (@import("compatibility.zig").chip == .esp32_c6) {
-            // C6 TRM v1.2 §13.3: XTAL / 2.5 gives 16 MHz.
+        if (@import("compatibility.zig").chip != .esp32_c3) {
+            // C6 TRM v1.2 §13.3 and ESP-IDF v6.1.1
+            // esp_hal_systimer/esp32h2/include/hal/systimer_ll.h select XTAL with 0.
             microzig.chip.peripherals.PCR.SYSTIMER_FUNC_CLK_CONF.modify(.{
                 .SYSTIMER_FUNC_CLK_SEL = 0,
                 .SYSTIMER_FUNC_CLK_EN = 1,
             });
+        }
+
+        if (is_h2) {
+            // ESP-IDF v6.1.1 esp_hal_systimer/systimer_hal.c and the H2 systimer_ll.h
+            // force the internal clock on before the counter is used.
+            SYSTIMER.CONF.modify(.{ .SYSTIMER_CLK_FO = 1 });
         }
 
         switch (config) {
@@ -119,7 +128,12 @@ pub const Unit = enum(u1) {
         // unit active, this is a hardware handshake, not a wait for the count
         // to advance or an external event. Neither TRM specifies a cycle limit;
         // disabling its clocks/resetting it during read violates the precondition.
-        OP.modify(.{ .TIMER_UNIT0_UPDATE = 1 });
+        if (is_h2) {
+            // ESP32-H2 TRM v1.2 §12.7 lists UPDATE as a write trigger.
+            OP.write(.{ .TIMER_UNIT0_UPDATE = 1 });
+        } else {
+            OP.modify(.{ .TIMER_UNIT0_UPDATE = 1 });
+        }
         while (OP.read().TIMER_UNIT0_VALUE_VALID != 1) {}
 
         // Read LO, HI, then LO again, check that LO returns the same value. This accounts for the case
@@ -216,6 +230,12 @@ pub const Alarm = enum(u2) {
     }
 
     pub fn clear_interrupt(self: Alarm) void {
+        if (is_h2) {
+            // ESP32-H2 TRM v1.2 §12.7, SYSTIMER_INT_CLR_REG uses bits 0–2
+            // as write-one clear strobes for targets 0–2.
+            SYSTIMER.INT_CLR.write_raw(@as(u32, 1) << @backingInt(self));
+            return;
+        }
         switch (self) {
             .alarm0 => SYSTIMER.INT_CLR.modify(.{ .TARGET0_INT_CLR = 1 }),
             .alarm1 => SYSTIMER.INT_CLR.modify(.{ .TARGET1_INT_CLR = 1 }),

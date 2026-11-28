@@ -14,11 +14,15 @@ pub const FlashChip = extern struct {
 pub fn delay_us(us: u32) void {
     switch (compatibility.chip) {
         .esp32_c3 => functions.ets_delay_us(us),
-        .esp32_c6 => functions.ets_delay_us(us),
+        .esp32_c6, .esp32_h2 => functions.ets_delay_us(us),
     }
 }
 
 pub const functions = switch (compatibility.chip) {
+    .esp32_h2 => struct {
+        pub extern fn ets_delay_us(us: u32) callconv(.c) void;
+        pub extern fn ets_update_cpu_frequency(ticks_per_us: u32) callconv(.c) void;
+    },
     .esp32_c3 => struct {
         pub extern fn ets_delay_us(us: u32) callconv(.c) void;
         pub extern fn ets_update_cpu_frequency(ticks_per_us: u32) callconv(.c) void;

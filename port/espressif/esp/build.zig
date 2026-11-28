@@ -9,6 +9,7 @@ chips: struct {
     esp32_c3_direct_boot: *const microzig.Target,
     esp32_c3_flashless: *const microzig.Target,
     esp32_c6: *const microzig.Target,
+    esp32_h2: *const microzig.Target,
     esp32_c6_lp: *const microzig.Target,
     esp32_c6_direct_boot: *const microzig.Target,
     esp32_c6_flashless: *const microzig.Target,
@@ -40,9 +41,8 @@ pub fn init(dep: *std.Build.Dependency) ?Self {
         .root_source_file = b.path("src/hal/interrupt_encoding.zig"),
     });
 
-    // The esp32c6 high performance core is rv32imac, it has the atomics extension the esp32c3
-    // core lacks.
-    const esp32_c6_zig_target: std.Target.Query = .{
+    // The C6 HP core and the H2 core share RV32IMAC (ESP32-H2 TRM v1.2 §1.2).
+    const esp_rv32imac_target: std.Target.Query = .{
         .cpu_arch = .riscv32,
         .cpu_model = .{ .explicit = &std.Target.riscv.cpu.generic_rv32 },
         .cpu_features_add = std.Target.riscv.featureSet(&.{
@@ -65,7 +65,7 @@ pub fn init(dep: *std.Build.Dependency) ?Self {
     const esp_wifi_sys_dep = b.lazyDependency("esp-wifi-sys", .{}) orelse return null;
     const esp_wifi_driver_mod = make_esp_wifi_driver_module(b, esp_wifi_sys_dep, "esp32c3", esp32_c3_zig_target);
 
-    const esp32_c6_wifi_driver_mod = make_esp_wifi_driver_module(b, esp_wifi_sys_dep, "esp32c6", esp32_c6_zig_target);
+    const esp32_c6_wifi_driver_mod = make_esp_wifi_driver_module(b, esp_wifi_sys_dep, "esp32c6", esp_rv32imac_target);
 
     const chip_esp32_c3: microzig.Target = .{
         .dep = dep,
@@ -143,7 +143,7 @@ pub fn init(dep: *std.Build.Dependency) ?Self {
             .flash_size = .@"4mb",
             .flash_freq = .@"40m",
         } },
-        .zig_target = esp32_c6_zig_target,
+        .zig_target = esp_rv32imac_target,
         .cpu = .{
             .name = "esp_riscv",
             .root_source_file = b.path("src/cpus/esp_riscv.zig"),
@@ -204,6 +204,85 @@ pub fn init(dep: *std.Build.Dependency) ?Self {
                     b.path("ld/esp32_c6/esp32c6.rom.libc.ld"),
                     b.path("ld/esp32_c6/esp32c6.rom.libc-suboptimal_for_misaligned_mem.ld"),
                     b.path("ld/esp32_c6/radio_rom_functions.ld"),
+                },
+            ),
+        },
+    };
+
+    // Attach the archives independently of the HAL's ABI declarations and callbacks.
+    const h2_blobs = b.createModule(.{
+        .root_source_file = b.addWriteFiles().add("h2_radio_archives.zig", ""),
+        .target = b.resolveTargetQuery(esp_rv32imac_target),
+    });
+    h2_blobs.addObjectFile(esp_wifi_sys_dep.path("esp-wifi-sys-esp32h2/libs/libphy.a"));
+    h2_blobs.addObjectFile(esp_wifi_sys_dep.path("esp-wifi-sys-esp32h2/libs/libcoexist.a"));
+    // The PHY archive's diagnostics use sprintf from this companion archive.
+    h2_blobs.addObjectFile(esp_wifi_sys_dep.path("esp-wifi-sys-esp32h2/libs/libprintf.a"));
+
+    const chip_esp32_h2: microzig.Target = .{
+        .dep = dep,
+        .preferred_binary_format = .{
+            .esp = .{
+                .chip_id = .esp32_h2,
+                .flash_mode = .dio,
+                .flash_size = .@"2mb",
+                // ESP-IDF v6.1.1 bootloader_support/include/esp_app_format.h:
+                // code 0 divides the H2 flash clock source by two.
+                .flash_freq = .@"32m",
+            },
+        },
+        .zig_target = esp_rv32imac_target,
+        .cpu = .{
+            .name = "esp_riscv",
+            .root_source_file = b.path("src/cpus/esp_riscv.zig"),
+            .imports = b.allocator.dupe(Import, &.{
+                .{
+                    .name = "cpu-config",
+                    .module = get_cpu_config(b, .esp32_h2, .image),
+                },
+                .{
+                    .name = "riscv32-common",
+                    .module = riscv32_common_mod,
+                },
+                .{ .name = "interrupt-encoding", .module = interrupt_encoding },
+            }) catch @panic("OOM"),
+        },
+        .chip = .{
+            .name = "ESP32-H2",
+            .url = "https://www.espressif.com/en/products/socs/esp32-h2",
+            .register_definition = .{ .svd = b.path("src/chips/ESP32-H2.svd") },
+            .patch_files = &.{b.path("patches/esp32_h2.zon")},
+            .memory_regions = &.{
+                // ESP-IDF v6.1.1 components/esp_system/ld/esp32h2/memory.ld.in.
+                // Keep the second-stage bootloader's loader region above SRAM_SEG_END.
+                .{ .name = "IROM", .offset = 0x4200_0000, .length = 0x0100_0000, .access = .rx },
+                .{ .name = "IRAM", .tag = .ram, .offset = 0x4080_0000, .length = 0x4083_EFD0 - 0x4080_0000, .access = .rwx },
+            },
+        },
+        .hal = .{
+            .root_source_file = b.path("src/hal.zig"),
+            .imports = b.allocator.dupe(std.Build.Module.Import, &.{
+                .{
+                    .name = "interrupt-encoding",
+                    .module = interrupt_encoding,
+                },
+                .{
+                    .name = "esp_image",
+                    .module = esp_image_mod,
+                },
+                .{ .name = "esp-h2-radio-blobs", .module = h2_blobs },
+            }) catch @panic("OOM"),
+        },
+        .linker_script = .{
+            .generate = .memory_regions,
+            .file = generate_linker_script(
+                dep,
+                "final.ld",
+                &.{
+                    // IDF v6.1.1 esp_system/ld/esp32h2/memory.ld.in uses
+                    // the same unified IROM/DROM and IRAM/DRAM layout as C6.
+                    b.path("ld/esp32_c6/image_boot_sections.ld"),
+                    b.path("ld/esp32_h2/rom_functions.ld"),
                 },
             ),
         },
@@ -275,6 +354,7 @@ pub fn init(dep: *std.Build.Dependency) ?Self {
                 .linker_script = .{ .generate = .none, .file = b.path("ld/esp32_c6/lp_sections.ld") },
             }),
             .esp32_c6 = chip_esp32_c6.derive(.{}),
+            .esp32_h2 = chip_esp32_h2.derive(.{}),
             .esp32_c6_direct_boot = chip_esp32_c6.derive(.{
                 .preferred_binary_format = .binary,
                 .cpu = .{
@@ -607,6 +687,7 @@ pub fn build(b: *std.Build) void {
 const Chip = enum {
     esp32_c3,
     esp32_c6,
+    esp32_h2,
 };
 
 const BootMode = enum {

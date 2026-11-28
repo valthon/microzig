@@ -9,6 +9,7 @@ const riscv32_common = @import("riscv32-common");
 const chip_specific = switch (cpu_config.chip) {
     .esp32_c3 => @import("esp_riscv/esp32_c3.zig"),
     .esp32_c6 => @import("esp_riscv/esp32_c6.zig"),
+    .esp32_h2 => @import("esp_riscv/esp32_h2.zig"),
 };
 
 const interrupt_stack_options = microzig.options.cpu.interrupt_stack;
@@ -153,14 +154,19 @@ pub const interrupt = struct {
     }
 
     fn require_peripheral_interrupt(int: Interrupt) void {
-        if (cpu_config.chip == .esp32_c6) {
-            if (!chip_specific.is_peripheral_interrupt(@backingInt(int)))
-                @panic("ESP32-C6 CPU interrupt IDs 3, 4 and 7 are CLINT interrupts, not peripheral interrupts");
+        switch (cpu_config.chip) {
+            .esp32_c3 => {},
+            .esp32_c6 => if (!chip_specific.is_peripheral_interrupt(@backingInt(int)))
+                @panic("ESP32-C6 CPU interrupt IDs 3, 4 and 7 are CLINT interrupts, not peripheral interrupts"),
+            .esp32_h2 => if (!chip_specific.is_peripheral_interrupt(@backingInt(int)))
+                @panic("ESP32-H2 CPU interrupt IDs 3, 4, 6 and 7 are reserved"),
         }
     }
 
     pub fn get_mapped_interrupt(source: Source) ?Interrupt {
-        return @import("interrupt-encoding").interrupt_from_map_bits(chip_specific.source_map(source).*);
+        const bits = chip_specific.source_map(source).*;
+        if (cpu_config.chip == .esp32_h2 and @as(u5, @truncate(bits)) == chip_specific.sdk_disabled_interrupt) return null;
+        return @import("interrupt-encoding").interrupt_from_map_bits(bits);
     }
 
     pub const Status = struct {
@@ -265,7 +271,7 @@ pub fn export_startup_logic() void {
 
 /// Gets interrupts into a known state after the bootloader.
 fn init_interrupts() void {
-    if (cpu_config.chip == .esp32_c6) {
+    if (cpu_config.chip != .esp32_c3) {
         chip_specific.init_interrupt_matrix();
         fence();
     }
@@ -288,9 +294,10 @@ fn init_interrupts() void {
         .base = @intCast(@intFromPtr(&_vector_table) >> 2),
     });
 
-    if (cpu_config.chip == .esp32_c6) {
+    if (cpu_config.chip != .esp32_c3) {
         // C6 TRM v1.2 §1.5.2, §1.6.2: route external interrupts to M mode
-        // and unmask them at the core. Keep local CLINT IDs 0, 3, 4, 7 masked.
+        // and unmask them at the core. H2 TRM v1.2 §§1.5.2, 1.7 likewise
+        // leaves local CLINT IDs 0, 3, 4 and 7 outside the matrix.
         csr.Csr(0x303, u32).write_raw(0); // mideleg
         csr.Csr(0x304, u32).write_raw(chip_specific.peripheral_interrupt_mask); // mie
     }

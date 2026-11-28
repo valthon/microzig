@@ -35,5 +35,5 @@ pub const CPU_Interrupt = chip_specific.CPU_Interrupt;
 
 const chip_specific = switch (compatibility.chip) {
     .esp32_c3 => @import("system/esp32_c3.zig"),
-    .esp32_c6 => @import("system/esp32_c6.zig"),
+    .esp32_c6, .esp32_h2 => @import("system/esp32_c6.zig"),
 };

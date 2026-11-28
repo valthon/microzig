@@ -6,6 +6,9 @@ const rom = @import("rom.zig");
 
 pub fn init() void {
     switch (compatibility.chip) {
+        // ESP-IDF v6.1.1 bootloader_support/src/bootloader_utility.c maps the image
+        // and enables the cache before entering an H2 app.
+        .esp32_h2 => {},
         .esp32_c3 => {
             const CACHE_LL_L1_ICACHE_AUTOLOAD = 1 << 2;
 

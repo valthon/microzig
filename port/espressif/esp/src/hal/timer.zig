@@ -3,6 +3,7 @@
 //! The caller owns the group; serialize access with any interrupt handler.
 
 const chip_specific = switch (@import("compatibility.zig").chip) {
+    .esp32_h2 => @compileError("timer is not ported to ESP32-H2"),
     .esp32_c3 => @import("timer/esp32_c3.zig"),
     .esp32_c6 => @import("timer/esp32_c6.zig"),
 };
@@ -32,6 +33,7 @@ pub const Group = enum(u1) {
         const cs = microzig.interrupt.enter_critical_section();
         defer cs.leave();
         const was_reset = switch (@import("compatibility.zig").chip) {
+            .esp32_h2 => @compileError("timer is not ported to ESP32-H2"),
             .esp32_c3 => switch (self) {
                 .timg0 => peripherals.SYSTEM.PERIP_RST_EN0.read().TIMERGROUP_RST != 0,
                 .timg1 => peripherals.SYSTEM.PERIP_RST_EN0.read().TIMERGROUP1_RST != 0,

@@ -1,6 +1,7 @@
 //! External UART echo, baud timing and parity test with automatic route probing.
 //! Pico 2 W: ESP C6 TX GPIO1 -> GP9 RX, RX GPIO0 <- GP8 TX;
 //! ESP C3 TX GPIO1 -> GP1 RX, RX GPIO0 <- GP0 TX; connect common GND.
+//! ESP32-H2 uses the C3 peer wiring/mode, with pads GPIO0/1 from H2 datasheet v1.3 §2.3.1.
 //! Load pico2_w_ram_esp_peer, then send `mode uart c6` or `mode uart c3`
 //! on its USB CDC console before starting the ESP self-test.
 //! XIAO ESP32-C6 alternative: TX D6/GPIO16 -> RP2040-GEEK GP5 RX,

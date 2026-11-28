@@ -83,6 +83,7 @@ pub fn init(session_allocator: Allocator) InitError!void {
         // C6 TRM v1.2 §8.2.4.4: Wi-Fi requires the PLL CPU clock source.
         // Read hardware so custom hal.init_sequence clock configurations are checked too.
         const source = if (callbacks.host_test) microzig.radio_test.clock_source else switch (compatibility.chip) {
+            .esp32_h2 => @compileError("radio is not ported to ESP32-H2"),
             .esp32_c3 => peripherals.SYSTEM.SYSCLK_CONF.read().SOC_CLK_SEL,
             .esp32_c6 => peripherals.PCR.SYSCLK_CONF.read().SOC_CLK_SEL,
         };
@@ -192,6 +193,7 @@ pub fn read_mac(iface: enum {
 
 fn enable_wifi_power_domain_and_init_clocks() void {
     switch (compatibility.chip) {
+        .esp32_h2 => @compileError("radio is not ported to ESP32-H2"),
         .esp32_c3 => enable_wifi_power_domain_and_init_clocks_c3(),
         .esp32_c6 => clocks_c6.radio_init(),
     }

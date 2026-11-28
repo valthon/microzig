@@ -85,6 +85,68 @@ pub fn build(b: *std.Build) void {
     const mz_dep = b.dependency("microzig", .{});
     const mb = MicroBuild.init(b, mz_dep) orelse return;
 
+    // Link real H2 archive symbols and compile the shared PHY clock path.
+    // This probe is a build dependency only and is never run or installed.
+    const h2_blobs_probe = mb.add_firmware(.{
+        .name = "h2-blobs-link-test",
+        .target = mb.ports.esp.chips.esp32_h2,
+        .optimize = .ReleaseSmall,
+        .root_source_file = b.path("src/h2_blobs_link_test.zig"),
+    });
+    h2_blobs_probe.exe.getEmittedBin().addStepDependencies(test_step);
+
+    const h2_negative_sources = b.addWriteFiles();
+    for ([_][]const u8{
+        "i2c",
+        "radio.wifi",
+        "radio.espnow",
+        "radio.bluetooth",
+        "radio.ieee802154",
+        "radio.Radios",
+        "radio.coex_enabled",
+        "radio.InitError",
+        "radio.SharedHeap",
+        "radio.AttachError",
+        "radio.attach_shared_heap",
+        "radio.init",
+        "radio.deinit",
+        "radio.coex_semaphore_stats",
+        "radio.read_mac",
+        "radio.interrupt_handler",
+    }) |api| {
+        const h2_unsupported = mb.add_firmware(.{
+            .name = b.fmt("h2-unsupported-{s}", .{api}),
+            .target = mb.ports.esp.chips.esp32_h2,
+            .optimize = .ReleaseSmall,
+            .root_source_file = h2_negative_sources.add(b.fmt("{s}.zig", .{api}), b.fmt(
+                \\comptime {{ _ = @import("microzig").hal.{s}; }}
+            , .{api})),
+        });
+        h2_unsupported.exe.expect_errors = .{ .contains = b.fmt("hal.{s} is not ported to ESP32-H2", .{api}) };
+        test_step.dependOn(&h2_unsupported.exe.step);
+    }
+
+    const shared_api_probe_source = b.addWriteFiles().add("shared_api_probe.zig",
+        \\const microzig = @import("microzig");
+        \\pub const panic = microzig.panic;
+        \\pub const std_options = microzig.std_options(.{});
+        \\comptime {
+        \\    if (@hasDecl(microzig.hal.clocks, "read_frequencies"))
+        \\        @compileError("clock readback is only exposed on ESP32-H2");
+        \\    microzig.export_startup();
+        \\}
+        \\pub fn main() void {}
+    );
+    inline for (.{ mb.ports.esp.chips.esp32_c3, mb.ports.esp.chips.esp32_c6 }, .{ "esp32-c3", "esp32-c6" }) |target, name| {
+        const shared_api_probe = mb.add_firmware(.{
+            .name = b.fmt("{s}-shared-api-test", .{name}),
+            .target = target,
+            .optimize = .ReleaseSmall,
+            .root_source_file = shared_api_probe_source,
+        });
+        shared_api_probe.exe.getEmittedBin().addStepDependencies(test_step);
+    }
+
     // Compile the coex callbacks with the C6 register map and blob declarations.
     // A test object can instantiate all paths without installing a multi-radio image.
     const probe_path = b.path("src/coex_compile_test.zig");
@@ -164,8 +226,9 @@ pub fn build(b: *std.Build) void {
         .{ .name = "selftest_sleep_s6", .file = "src/selftest_sleep.zig", .sleep_stage = 6, .chips = &.{.esp32_c3} },
         .{ .name = "selftest_sleep", .file = "src/selftest_sleep.zig", .sleep_stage = 4, .chips = &.{.esp32_c3} },
         .{ .name = "selftest_c6_ledc", .file = "src/selftest_c6_ledc.zig", .chips = &.{.esp32_c6} },
+        .{ .name = "selftest_h2", .file = "src/selftest_h2.zig", .chips = &.{.esp32_h2} },
         .{ .name = "selftest_c6_core", .file = "src/selftest_c6_core.zig", .chips = &.{.esp32_c6}, .mac_option = true },
-        .{ .name = "blinky", .file = "src/blinky.zig", .chips = &.{ .esp32_c3, .esp32_c6 } },
+        .{ .name = "blinky", .file = "src/blinky.zig", .chips = &.{ .esp32_c3, .esp32_c6, .esp32_h2 } },
         .{ .name = "custom_clock_config", .file = "src/custom_clock_config.zig", .chips = &.{ .esp32_c3, .esp32_c6 } },
         .{ .name = "gpio_input", .file = "src/gpio_input.zig", .chips = &.{ .esp32_c3, .esp32_c6 } },
         .{ .name = "i2c_accel", .file = "src/i2c_accel.zig" },
@@ -177,12 +240,12 @@ pub fn build(b: *std.Build) void {
         .{ .name = "ledc_pwm_servo", .file = "src/ledc_pwm_servo.zig" },
         .{ .name = "stepper_driver", .file = "src/stepper_driver.zig" },
         .{ .name = "stepper_driver_dumb", .file = "src/stepper_driver_dumb.zig" },
-        .{ .chips = &.{ .esp32_c3, .esp32_c6 }, .name = "selftest_uart", .file = "src/selftest_uart.zig" },
+        .{ .chips = &.{ .esp32_c3, .esp32_c6, .esp32_h2 }, .name = "selftest_uart", .file = "src/selftest_uart.zig" },
         .{ .chips = &.{ .esp32_c3, .esp32_c6 }, .name = "selftest_rmt", .file = "src/selftest_rmt.zig" },
         .{ .chips = &.{ .esp32_c3, .esp32_c6 }, .name = "selftest_timers", .file = "src/selftest_timers.zig" },
         .{ .chips = &.{ .esp32_c3, .esp32_c6 }, .name = "selftest_rwdt", .file = "src/selftest_rwdt.zig", .features = .{ .flashless = false } },
-        .{ .name = "selftest_usj_log", .file = "src/selftest_usj_log.zig", .chips = &.{ .esp32_c3, .esp32_c6 } },
-        .{ .chips = &.{ .esp32_c3, .esp32_c6 }, .name = "selftest_usj", .file = "src/selftest_usj.zig" },
+        .{ .name = "selftest_usj_log", .file = "src/selftest_usj_log.zig", .chips = &.{ .esp32_c3, .esp32_c6, .esp32_h2 } },
+        .{ .chips = &.{ .esp32_c3, .esp32_c6, .esp32_h2 }, .name = "selftest_usj", .file = "src/selftest_usj.zig" },
         .{ .chips = &.{ .esp32_c3, .esp32_c6 }, .name = "selftest_usj_reenumerate", .file = "src/selftest_usj_reenumerate.zig" },
         .{ .name = "systimer", .file = "src/systimer.zig", .chips = &.{ .esp32_c3, .esp32_c6 } },
         .{ .chips = &.{ .esp32_c3, .esp32_c6 }, .name = "selftest_twai", .file = "src/selftest_twai.zig" },
@@ -418,16 +481,21 @@ const TargetEnum = enum {
     esp32_c6_direct_boot,
     esp32_c6_flashless,
     xiao_esp32_c6,
+    esp32_h2,
 
     fn is_image_boot(target_enum: TargetEnum) bool {
         return switch (target_enum) {
-            .esp32_c3, .esp32_c6, .xiao_esp32_c6 => true,
+            .esp32_c3, .esp32_c6, .xiao_esp32_c6, .esp32_h2 => true,
             else => false,
         };
     }
 
     fn get_target_desc(target_enum: TargetEnum, mb: *MicroBuild) TargetDescription {
         return switch (target_enum) {
+            .esp32_h2 => .{
+                .prefix = "esp32_h2",
+                .target = mb.ports.esp.chips.esp32_h2,
+            },
             .esp32_c3 => .{
                 .prefix = "esp32_c3",
                 .target = mb.ports.esp.chips.esp32_c3,
@@ -461,6 +529,7 @@ const TargetEnum = enum {
 
     fn chip(target_enum: TargetEnum) Chip {
         return switch (target_enum) {
+            .esp32_h2 => .esp32_h2,
             .esp32_c3, .esp32_c3_direct_boot, .esp32_c3_flashless => .esp32_c3,
             .esp32_c6, .esp32_c6_direct_boot, .esp32_c6_flashless, .xiao_esp32_c6 => .esp32_c6,
         };
@@ -470,6 +539,7 @@ const TargetEnum = enum {
 const Chip = enum {
     esp32_c3,
     esp32_c6,
+    esp32_h2,
 };
 
 const TargetDescription = struct {
