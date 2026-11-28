@@ -31,6 +31,7 @@ the bus from selection through deselection. Check the adapter's timeout scope an
 - `drivers/src/base/ClockDevice.zig:VTable` requires a monotonic microsecond clock since
   boot. `sleep_us` uses the blocking hook or polls a deadline, so keep the clock
   advancing in the caller's context. A saved `Timeout` borrows the clock through its handle.
+  `Timeout.diff` samples the clock once and returns zero at or after the deadline.
 - `drivers/src/base/DateTime.zig:from_timestamp` converts epoch milliseconds to a calendar value formatted in caller storage.
 - `drivers/src/base/DatagramDevice.zig:VTable` has optional connect and disconnect hooks.
   They default to no-ops. Pair a successful connect with disconnect when using device
@@ -127,6 +128,7 @@ count fits `CNTR.NDT` in the port's register definitions.
 - Independent read and write permissions use "TestDevice gates reads independently of writes"
   in `drivers/src/base/BlockMemory.zig`.
 - Deadline checks and widened ms conversion use "TestDevice" and "sleep_ms" in `drivers/src/base/ClockDevice.zig`.
+  Expiration uses "timeout diff returns zero after the deadline" in the same file.
 - Selection, short buffer prefix and vectored writes use "TestDevice" in `drivers/src/base/DatagramDevice.zig`.
   Full-duplex lengths and slot absence use "transceive", "transceive fails if the reply doesn't fill the buffer"
   and "transceive is unsupported without transceivev_fn" in that file.
@@ -155,7 +157,6 @@ count fits `CNTR.NDT` in the port's register definitions.
 ## Open questions
 
 - `port/microchip/atmega/src/hals/atmega328p/drivers.zig:SPI_DatagramDevice` waits without a timeout.
-- `drivers/src/base/ClockDevice.zig:Timeout.diff` can underflow if called after the deadline. ([#75](https://github.com/valthon/microzig/issues/75))
 - `port/wch/ch32v/src/hals/time.zig:get_time_since_boot` can read a torn `u64` on RV32 when the TIM2 interrupt increments it across a low-word rollover. ([#78](https://github.com/valthon/microzig/issues/78))
 - `port/stmicro/stm32/src/hals/common/systick.zig:get_time_since_boot` can go backwards when it reads a reloaded counter before the pending SysTick interrupt advances the wrap count. ([#77](https://github.com/valthon/microzig/issues/77))
 - `drivers/src/base/DateTime.zig:from_timestamp` can underflow on the final day of a leap year and overflow its 12-bit year counter on large timestamps. ([#75](https://github.com/valthon/microzig/issues/75))

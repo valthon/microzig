@@ -28,8 +28,10 @@ pub const Timeout = struct {
         return self.clock.is_reached(self.time);
     }
 
+    /// Returns the remaining time, or zero once the deadline has passed.
     pub fn diff(self: @This()) mdf.time.Duration {
-        return self.time.diff(self.clock.get_time_since_boot());
+        const now = self.clock.get_time_since_boot();
+        return .from_us(self.time.to_us() -| now.to_us());
     }
 };
 
@@ -155,4 +157,18 @@ test sleep_ms {
         td.sleep_ms(time_ms);
         try std.testing.expectEqual(@as(u64, time_ms) * 1000, ttd.get_total_sleep_time());
     }
+}
+
+test "timeout diff returns zero after the deadline" {
+    var dev = TestDevice.init();
+    const timeout = dev.clock_device().make_timeout(.from_us(10));
+
+    dev.elapse_time(9);
+    try std.testing.expect(!timeout.is_reached());
+    try std.testing.expectEqual(1, timeout.diff().to_us());
+
+    dev.elapse_time(1);
+    try std.testing.expectEqual(0, timeout.diff().to_us());
+    dev.elapse_time(1);
+    try std.testing.expectEqual(0, timeout.diff().to_us());
 }
