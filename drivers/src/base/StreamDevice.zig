@@ -92,28 +92,28 @@ pub const Writer = struct {
 
     fn drain(w: *std.Io.Writer, data: []const []const u8, splat: usize) std.Io.Writer.Error!usize {
         const wt: *Writer = @alignCast(@fieldParentPtr("interface", w));
-        const total_size = byte_sum(data);
-        var ret: usize = 0;
-
-        const n = wt.dev.write(w.buffered()) catch |err| {
-            wt.err = err;
-            return error.WriteFailed;
-        };
-        _ = w.consume(n);
-
-        ret = wt.dev.writev(data) catch |err| {
-            wt.err = err;
-            return error.WriteFailed;
-        };
-
-        // NOTE: maybe check if ret is 0 across multiple calls to detect broken stream?
-        // check if we wrote everything we wanted before splatting
-        if (ret != total_size) {
-            return ret;
+        if (w.end != 0) {
+            const n = wt.dev.write(w.buffered()) catch |err| {
+                wt.err = err;
+                return error.WriteFailed;
+            };
+            _ = w.consume(n);
+            if (w.end != 0) return 0;
         }
 
+        const first = if (splat == 0) data[0 .. data.len - 1] else data;
+        const total_size = byte_sum(first);
+        if (total_size == 0) return 0;
+        var ret = wt.dev.writev(first) catch |err| {
+            wt.err = err;
+            return error.WriteFailed;
+        };
+
+        if (ret != total_size) return ret;
+
         const pattern = data[data.len - 1];
-        for (0..splat) |_| {
+        if (pattern.len == 0) return ret;
+        for (0..splat -| 1) |_| {
             const s_len = wt.dev.write(pattern) catch |err| {
                 wt.err = err;
                 return error.WriteFailed;
@@ -385,4 +385,55 @@ test TestDevice {
     }
 
     try td.expect_sent(output_text);
+}
+
+test "writer drains buffered bytes before new data after a short write" {
+    const Sink = struct {
+        output: [4]u8 = undefined,
+        len: usize = 0,
+
+        fn writev(ctx: *anyopaque, chunks: []const []const u8) WriteError!usize {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            for (chunks) |chunk| {
+                if (chunk.len == 0) continue;
+                if (self.len == self.output.len) return error.IoError;
+                self.output[self.len] = chunk[0];
+                self.len += 1;
+                return 1;
+            }
+            return 0;
+        }
+    };
+    var sink: Sink = .{};
+    const dev: StreamDevice = .{
+        .ptr = &sink,
+        .vtable = &.{
+            .connect_fn = null,
+            .disconnect_fn = null,
+            .writev_fn = Sink.writev,
+            .readv_fn = null,
+        },
+    };
+    var buffer: [2]u8 = undefined;
+    var adapter = dev.writer(&buffer);
+    try adapter.interface.writeAll("ab");
+    try std.testing.expectEqual(0, try adapter.interface.write("cd"));
+    try std.testing.expectEqualStrings("a", sink.output[0..sink.len]);
+    try std.testing.expectEqualStrings("b", adapter.interface.buffered());
+    try adapter.interface.writeAll("cd");
+    try adapter.interface.flush();
+    try std.testing.expectEqualStrings("abcd", sink.output[0..sink.len]);
+}
+
+test "writer repeats the final chunk exactly splat times" {
+    var td = TestDevice.init(null, true);
+    defer td.deinit();
+    const dev = td.stream_device();
+    try dev.connect();
+    defer dev.disconnect();
+
+    var adapter = dev.writer(&.{});
+    try std.testing.expectEqual(7, try adapter.interface.writeSplat(&.{ "a", "bc" }, 3));
+    try std.testing.expectEqual(1, try adapter.interface.writeSplat(&.{ "d", "unused" }, 0));
+    try td.expect_sent("abcbcbcd");
 }

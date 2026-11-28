@@ -70,6 +70,10 @@ the bus from selection through deselection. Check the adapter's timeout scope an
   adapters retain caller-provided buffers and cache the underlying error. Keep
   the enclosing adapter stationary while its embedded interface is borrowed.
   The reader treats a zero-byte read as end of stream.
+  The writer sends new data only after it drains buffered bytes. The splat count
+  specifies how many copies of the final chunk to request. Check the returned count
+  for new data consumed. It can be zero if buffered bytes remain, or short if the
+  underlying device writes fewer bytes than requested.
 
 ## Design tables
 
@@ -178,13 +182,15 @@ count fits `CNTR.NDT` in the port's register definitions.
 - PCF8574 pin decoding and empty reads use "read masks the received port byte" in
   `drivers/src/io_expander/pcf8574.zig`.
 - Stream selection, short reads and vectored writes use "TestDevice" in `drivers/src/base/StreamDevice.zig`.
+  The std.Io writer ordering and splat handling use "writer drains buffered bytes before new data after a short write"
+  and "writer repeats the final chunk exactly splat times" in the same file.
 - The HAL check "repeated_start" in `examples/espressif/esp/src/selftest_i2c.zig` ran on Super Mini ESP32-C6 with
   a Pico 2 W peer. Build with `-Dexample=selftest_i2c`. [I²C peer self-test](../../port/espressif/esp/README.md#i2c-master-peer-self-test)
 - The direct HAL checks "timing_115200" and "timing_1000000" in `examples/espressif/esp/src/selftest_uart.zig`
   ran on ESP32-C3, Super Mini ESP32-C6 and XIAO ESP32-C6. Build with `-Dexample=selftest_uart`.
   [Driver evidence](../../port/espressif/esp/README.md#drivers)
 - No host test verifies hardware framing or timing, adapter and DMA lifetimes, on-device erase
-  side effects, the clock polling fallback, port GPIO bias or std.Io edge cases.
+  side effects, the clock polling fallback or port GPIO bias.
 
 ## Open questions
 
@@ -217,4 +223,3 @@ count fits `CNTR.NDT` in the port's register definitions.
 - `port/stmicro/stm32/src/hals/common/i2c_v2.zig:I2C_Device.writev_then_readv_fn` pairs chunks by index, so a shorter RX vector can be indexed past its end and extra RX chunks are left untouched. ([#77](https://github.com/valthon/microzig/issues/77))
 - `port/stmicro/stm32/src/hals/common/i2c_v2.zig:I2C.read_blocking` and `I2C.write_blocking_intern` poll flags without a software deadline. ([#77](https://github.com/valthon/microzig/issues/77))
 - `port/stmicro/stm32/src/hals/common/i2c_v2.zig:I2C_Device.writev_fn` rejects reserved addresses including TLV493D's general call.
-- `drivers/src/base/StreamDevice.zig:Writer.drain` can write new chunks while earlier buffered bytes remain after a short write. ([#75](https://github.com/valthon/microzig/issues/75))
