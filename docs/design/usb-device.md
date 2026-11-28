@@ -104,6 +104,9 @@ cited at `port/raspberrypi/rp2xxx/src/hal/usb.zig:Polled.poll`).
 | Boot keyboard IN completion | Data-endpoint callbacks are dropped. | EP0 continues independently. | A complete input report starts a new idle interval and applies a late SET_IDLE. A partial submission only releases IN. |
 | HID output report | No class receives it. | A HAL with `control_out_data` hands a valid SET_REPORT(Output) payload to the class, which publishes the report before status. An abandoned or short data stage publishes nothing. With the flag clear, core requests status at SETUP and the payload is discarded without updating the report. | Interrupt OUT reads and rearms in its callback on either HAL. A short packet or the descriptor-derived length ends the report. Only a complete report replaces any unread output from either pipe. |
 
+USBFS acknowledges reset and discards co-latched packet events before the controller callback.
+A reset latched during the callback takes priority in the next snapshot.
+
 ### Entry points × phases
 
 | Call | Before an operation | During or after an operation |
@@ -438,6 +441,7 @@ Run `zig build test` in each package. `core/build.zig:build` reaches USB via `co
 - **`port/nordic/nrf5x/`** checks EP0 OUT listen and termination in `port/nordic/nrf5x/src/hal/usbd/ep0.zig` with "a control write the controller listens for runs packet by packet" and "a control write's data stage runs until wLength or a short packet".
 - **`port/raspberrypi/rp2xxx/`** models OUT clear and rearm in `port/raspberrypi/rp2xxx/src/hal/usb.zig` and checks that rejected configuration requests preserve the active generation and halt, while reselection retires both. Run `zig build test` from the port directory to load the MMIO fixture and USB core.
 - **`port/wch/ch32v/`** checks wrong-toggle OUT in `port/wch/ch32v/src/usb_tests.zig` with "USBFS EP0 discards retransmitted OUT without advancing state" and "USBHS EP0 discards retransmitted OUT without advancing state".
+- **`port/wch/ch32v/`** checks USBFS reset priority in `port/wch/ch32v/src/hals/usbfs.zig`.
 - **`port/stmicro/stm32/`** checks endpoint lookup and validation, PMA layout and RX count, co-latched SETUP and TX completion, and CDC/HID reset dispatch in the host suites registered when the checkout includes core, drivers and both examples.
 - Dedicated tests are absent for stationary handles, descriptor and handler rules, synchronous callbacks,
   packet and read capacities, clock and IRQ setup, Nordic attach/detach, physical toggles, RP2xxx and
@@ -447,7 +451,6 @@ Run `zig build test` in each package. `core/build.zig:build` reaches USB via `co
 
 - `core/src/core/usb/descriptor.zig:BOS` has an empty capability type and `core/src/core/usb.zig:DeviceController.get_descriptor` has no BOS dispatch.
 - `core/src/core/usb/configuration.zig:Configuration.deinit` has no class cleanup hook.
-- `port/wch/ch32v/src/hals/usbfs.zig:Polled.poll` uses the saved transfer flag after reset and can dispatch a SETUP from before the reset. ([#72](https://github.com/valthon/microzig/issues/72))
 - `port/wch/ch32v/src/hals/usbhs.zig:Polled.poll` can use saved SETUP_ACT or a SETUP token via TRANSFER after reset, so a stale SET_CONFIGURATION can recreate the runtime. ([#72](https://github.com/valthon/microzig/issues/72))
 - `port/wch/ch32v/src/hals/usbfs.zig:Polled.handle_in` rearms OUT at DATA0 after each EP0 IN completion, overwriting the OUT toggle set for the control read's status stage. ([#72](https://github.com/valthon/microzig/issues/72))
 - On RP2040 B2 and RP2350 if hardware test H8 fails, `port/raspberrypi/rp2xxx/src/hal/usb.zig:Polled.ep_set_stall` sets STALL by a read-modify-write without EP_ABORT. A STATUS-phase rewrite landing between the read and the write would be undone, leaving the already-sent buffer AVAILABLE and STALL set until the clear.
