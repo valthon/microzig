@@ -59,19 +59,26 @@ const Pool = struct {
     }
 };
 
-/// The units of a sliced multiplication, in the order a job runs them.
-const Unit = enum { table, add, dbl, invert, encode };
+/// The units of a sliced job, in the order a job runs them. Only a key-pair
+/// job draws, and only a job on a point other than the base point builds a
+/// table.
+const Unit = enum { draw, table, add, dbl, invert, encode };
 
 /// One scalar multiplication as a resumable job, built only on public
-/// `std.crypto.ecc.P256` and `P256.Fe` operations. Its unit sequence is
-/// `std`'s `P256.mul` (a 16-entry table, then 64 four-bit windows, each a
-/// constant-time table select and a complete addition, with four doublings
-/// between windows), followed by a Fermat inversion and the encoding. The
-/// sequence depends only on whether the point is the base point, never on
-/// the scalar: no branch and no memory index depends on a secret.
+/// `std.crypto.ecc.P256` and `P256.Fe` operations. A key-pair job first
+/// draws its scalar, one candidate per `draw` unit. The multiplication's unit
+/// sequence is `std`'s `P256.mul` (a 16-entry table, then 64 four-bit
+/// windows, each a constant-time table select and a complete addition, with
+/// four doublings between windows), followed by a Fermat inversion and the
+/// encoding. The sequence depends only on whether the point is the base point
+/// and on how many candidates the draw rejected, never on the scalar used: no
+/// branch and no memory index depends on a secret.
 const Job = struct {
     table: [16]P256,
     scalar: [32]u8, // little-endian, as `P256.mul` uses it internally
+    /// Set only for a key-pair job that still has to draw its scalar.
+    pool: ?*Pool = null,
+    candidates: u2 = 0,
     q: P256 = P256.identityElement,
     built: u8 = 2,
     pos: u16 = 252,
@@ -81,7 +88,7 @@ const Job = struct {
     r: Fe = Fe.one,
     bit: i16 = 0,
     mul_next: bool = false,
-    phase: enum { ladder, invert, encode } = .ladder,
+    phase: enum { draw, ladder, invert, encode } = .ladder,
 
     /// Field operations per inversion unit: no more than a doubling's
     /// 10 multiplications and 3 squarings.
@@ -98,6 +105,16 @@ const Job = struct {
 
     fn init_base(scalar_be: [32]u8) Job {
         return .{ .table = base_table, .built = 16, .scalar = Fe.orderSwap(scalar_be) };
+    }
+
+    /// A key-pair job: draws its scalar from `pool` in its first unit.
+    fn init_draw(pool: *Pool) Job {
+        return .{ .table = base_table, .built = 16, .scalar = undefined, .pool = pool, .phase = .draw };
+    }
+
+    /// The scalar the job multiplies by, big-endian.
+    fn private(self: *const Job) [32]u8 {
+        return Fe.orderSwap(self.scalar);
     }
 
     fn init_point(point: P256, scalar_be: [32]u8) Job {
@@ -129,6 +146,19 @@ const Job = struct {
             return .table;
         }
         switch (self.phase) {
+            .draw => {
+                const candidate = try draw(self.pool.?);
+                if (candidate) |scalar_be| {
+                    self.scalar = Fe.orderSwap(scalar_be);
+                    self.phase = .ladder;
+                } else {
+                    // A rejected candidate is discarded; the next unit draws
+                    // again, at most two candidates in all.
+                    self.candidates += 1;
+                    if (self.candidates == 2) return error.CryptoFailed;
+                }
+                return .draw;
+            },
             .ladder => {
                 if (self.doublings == 0) {
                     const window: u4 = @truncate(self.scalar[self.pos >> 3] >> @as(u3, @truncate(self.pos)));
@@ -177,21 +207,27 @@ const Job = struct {
     }
 };
 
+const unit_kinds = @as(usize, @backingInt(Unit.encode)) + 1;
+
 const UnitTimes = struct {
-    worst_us: [5]u64 = @splat(0),
-    count: [5]u32 = @splat(0),
+    worst_us: [unit_kinds]u64 = @splat(0),
+    count: [unit_kinds]u32 = @splat(0),
+    /// Wall time from each job's first unit to its last, summed over jobs;
+    /// it includes the two `hal.time` reads per unit.
     total_us: u64 = 0,
 
     fn report(self: *const UnitTimes, name: []const u8, ok: bool) void {
-        harness.check(suite, name, ok, "table_worst_us={d} n={d} add_worst_us={d} n={d} dbl_worst_us={d} n={d} invert_worst_us={d} n={d} encode_worst_us={d} n={d} total_us={d}", .{
+        harness.check(suite, name, ok, "draw_worst_us={d} n={d} table_worst_us={d} n={d} add_worst_us={d} n={d} dbl_worst_us={d} n={d} invert_worst_us={d} n={d} encode_worst_us={d} n={d} total_us={d}", .{
             self.worst_us[0], self.count[0], self.worst_us[1], self.count[1], self.worst_us[2], self.count[2],
-            self.worst_us[3], self.count[3], self.worst_us[4], self.count[4], self.total_us,
+            self.worst_us[3], self.count[3], self.worst_us[4], self.count[4], self.worst_us[5], self.count[5],
+            self.total_us,
         });
     }
 };
 
-/// Runs a job to the end, timing each unit, and returns the encoding.
-fn run_job(job: *Job, times: *UnitTimes) Error![65]u8 {
+/// Runs a job to the end, timing each unit, and returns the encoding. When
+/// `private` is given, it receives the job's scalar before the job is wiped.
+fn run_job(job: *Job, times: *UnitTimes, private: ?*[32]u8) Error![65]u8 {
     defer job.wipe();
     var out: ?[65]u8 = null;
     const start = now_us();
@@ -203,6 +239,7 @@ fn run_job(job: *Job, times: *UnitTimes) Error![65]u8 {
         times.count[index] += 1;
     }
     times.total_us += now_us() - start;
+    if (private) |p| p.* = job.private();
     return out.?;
 }
 
@@ -221,10 +258,16 @@ pub fn main() void {
         const start = now_us();
         const local = key_pair(&pool) catch break "key_pair";
         worst_key_us = @max(worst_key_us, now_us() - start);
-        var key_job = Job.init_base(local.private);
-        const sliced_public = run_job(&key_job, &key_units) catch break "sliced_key_pair";
-        sliced_equal = sliced_equal and std.mem.eql(u8, sliced_public[1..33], &local.public.x) and
-            std.mem.eql(u8, sliced_public[33..65], &local.public.y);
+        // The sliced key-pair job draws its own scalar from a refilled pool;
+        // `std` then multiplies the same scalar, untimed.
+        pool.refill() catch break "rng";
+        var key_job = Job.init_draw(&pool);
+        var sliced_private: [32]u8 = undefined;
+        const sliced_public = run_job(&key_job, &key_units, &sliced_private) catch break "sliced_key_pair";
+        const expected = key_pair_from(sliced_private) catch break "sliced_key_pair";
+        std.crypto.secureZero(u8, &sliced_private);
+        sliced_equal = sliced_equal and std.mem.eql(u8, sliced_public[1..33], &expected.public.x) and
+            std.mem.eql(u8, sliced_public[33..65], &expected.public.y);
 
         pool.refill() catch break "rng";
         const peer = key_pair(&pool) catch break "key_pair";
@@ -235,7 +278,7 @@ pub fn main() void {
         if (!std.mem.eql(u8, &shared, &mirror)) break "dh_mismatch";
         const peer_point = P256.fromSerializedAffineCoordinates(peer.public.x, peer.public.y, .big) catch break "dh";
         var dh_job = Job.init_point(peer_point, local.private);
-        const sliced_shared = run_job(&dh_job, &dh_units) catch break "sliced_dh";
+        const sliced_shared = run_job(&dh_job, &dh_units, null) catch break "sliced_dh";
         sliced_equal = sliced_equal and std.mem.eql(u8, sliced_shared[1..33], &shared);
     } else null;
     const ok = failed == null;
@@ -257,7 +300,7 @@ fn debug_vector() Error!bool {
     const reverse = try dh(other_private, debug_pair.public);
     var job = Job.init_base(debug_private);
     var times: UnitTimes = .{};
-    const sliced = try run_job(&job, &times);
+    const sliced = try run_job(&job, &times, null);
     return std.mem.eql(u8, &debug_pair.public.x, &debug_public_x) and
         std.mem.eql(u8, &debug_pair.public.y, &debug_public_y) and
         std.mem.eql(u8, sliced[1..33], &debug_public_x) and
@@ -265,20 +308,28 @@ fn debug_vector() Error!bool {
         std.mem.eql(u8, &forward, &reverse);
 }
 
-/// The provider's key pair: a scalar from the pool, drawn again when it is
-/// zero, the debug private key (with it an observer can derive the LTK, Core
-/// v6.2 Vol 3 Part H §2.3.5.6.1) or not below the group order. The tests are
-/// constant-time up to their outcome, and a rejected candidate is discarded.
+/// The provider's key pair as one call: a scalar from the pool, drawn again
+/// when the draw rejects it, at most two candidates.
 fn key_pair(pool: *Pool) Error!KeyPair {
-    const zero: [32]u8 = @splat(0);
     for (0..2) |_| {
-        var private: [32]u8 = undefined;
-        try pool.take(&private);
-        if (std.crypto.timing_safe.eql([32]u8, private, zero) or
-            std.crypto.timing_safe.eql([32]u8, private, debug_private)) continue;
+        const private = try draw(pool) orelse continue;
         return key_pair_from(private) catch continue;
     }
     return error.CryptoFailed;
+}
+
+/// One candidate scalar from the pool, or null when it is zero, the debug
+/// private key (with it an observer can derive the LTK, Core v6.2 Vol 3
+/// Part H §2.3.5.6.1) or not below the group order. The tests are
+/// constant-time up to their outcome, and a rejected candidate is discarded.
+fn draw(pool: *Pool) Error!?[32]u8 {
+    const zero: [32]u8 = @splat(0);
+    var candidate: [32]u8 = undefined;
+    try pool.take(&candidate);
+    if (std.crypto.timing_safe.eql([32]u8, candidate, zero) or
+        std.crypto.timing_safe.eql([32]u8, candidate, debug_private)) return null;
+    P256.scalar.rejectNonCanonical(candidate, .big) catch return null;
+    return candidate;
 }
 
 fn key_pair_from(private: [32]u8) Error!KeyPair {
