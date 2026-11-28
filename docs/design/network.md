@@ -85,6 +85,8 @@ The TCP/IP task services lwIP timeouts using a wrapping millisecond clock. The
 sys_arch mailbox and semaphore waits take milliseconds. Zero waits indefinitely,
 and expiry returns `SYS_ARCH_TIMEOUT`. The port uses a separate task mutex for
 lightweight protection (`examples/espressif/esp/src/lwip/exports.zig:core_mutex`).
+`sys_mbox_trypost_fromisr` uses the ISR queue API and requests a deferred reschedule
+when a higher-priority waiter wakes.
 
 `tcpip_input`, netifapi and netconn API-message calls such as `netconn_bind`,
 `netconn_listen` and `netconn_write_partly` acquire the non-recursive core mutex
@@ -92,6 +94,9 @@ lightweight protection (`examples/espressif/esp/src/lwip/exports.zig:core_mutex`
 Raw callbacks hold the lock, so defer netifapi and netconn API-message calls to an
 application task that calls them with the lock released. For raw calls from application
 tasks, take `LOCK_TCPIP_CORE` as in `examples/espressif/esp/src/softap.zig:start_dhcp`.
+`lwip_assert_core_locked` rejects ISR calls and checks that the calling task owns the
+TCP/IP core mutex once lwIP has created it. Task calls during early lwIP initialization
+are allowed before the mutex exists.
 
 Vendor RX runs inline on the vendor task. Locked input can call `linkoutput` there
 before RX returns, and TX can also run on the TCP/IP task or a caller holding the lock.
@@ -175,6 +180,8 @@ For RX, the wrapper checks that `head` and `len` describe a frame within the sup
   for checking RX capacity before the bus read. No build test step includes these tests.
 - `zig build test` in `examples/espressif/esp/` runs "DHCP allocation, renewal, collision, release, exhaustion and expiry"
   in `examples/espressif/esp/src/softap_dhcp.zig`, covering the AP's lease logic.
+- The ESP example host tests exercise the C exports for ISR mailbox posting and TCP/IP
+  core lock ownership.
 - The ESP port README records station DHCP and TCP echo between an ESP32-C3 and a XIAO ESP32-C6
   in both roles. Build the images in `examples/espressif/esp/` with `-Dexample=selftest_wifi_softap_echo` and `-Dexample=softap`.
   [ESP Wi-Fi self-tests](../../port/espressif/esp/README.md#wi-fi-station-and-rtos)
@@ -189,12 +196,10 @@ For RX, the wrapper checks that `head` and `len` describe a frame within the sup
   closed wrapper gets no callbacks from its closing PCB and can reconnect at once. A send
   whose immediate output fails reaches the peer once, after lwIP's slow timer runs.
 - No host test checks ESP adapter pbuf failure ownership, TX
-  scratch lifetime, core-lock use, netif flags and link handoff,
+  scratch lifetime, netif flags and link handoff,
   allocator lifetime and concurrency, timers, sys_arch waits or Pico ISR handoff and re-arm.
 
 ## Open questions
 
 - `examples/espressif/esp/src/tcp_server.zig:run_server` can deinitialize Wi-Fi after a server error with the netif still up and registered, allowing TX to overlap teardown. ([#81](https://github.com/valthon/microzig/issues/81))
-- `examples/espressif/esp/src/lwip/exports.zig:sys_mbox_trypost` exports a from-ISR alias that uses the task queue API. ([#81](https://github.com/valthon/microzig/issues/81))
-- `examples/espressif/esp/src/lwip/exports.zig:lwip_assert_core_locked` checks for a lock holder without checking that it is the calling task. ([#81](https://github.com/valthon/microzig/issues/81))
 - `examples/espressif/esp/src/selftest_coex_wifi_ble.zig:cycle_wifi` clears the TX gate without synchronizing with a `linkoutput` already inside that gate before deinit. ([#81](https://github.com/valthon/microzig/issues/81))
