@@ -167,7 +167,13 @@ and logs a warning if recovery is still pending. [nRF52840 Product Specification
 
 CH32V SPI creates deadlines per phase and DMA chunk. With DMA configured, CH32V I²C uses a transaction and timeout
 per chunk even when polling. Limit CH32V SPI and I²C DMA chunks to 65,535 bytes so the
-count fits `CNTR.NDT` in the port's register definitions.
+count fits `CNTR.NDT` in the port's register definitions. If CH32V I²C recovery
+expires while this controller still owns the bus, the failed transfer returns its
+original error and leaves the controller disabled. If START is still queued behind
+another controller, recovery cancels the request and leaves the controller enabled
+for an ordinary retry. The adapter maps later `RecoveryRequired` errors to `UnknownAbort`.
+If recovery left the controller disabled, wait for an idle bus and reapply the
+original configuration and pin remap with `i2c.Setup.apply` before retrying.
 
 STM32 I²C v2 clears BERR during controller transfers on the parts covered by ES0246 §2.5.7,
 ES0204 §2.5.7, ES0261 §2.6.6, and ES0250 §2.20.4, then continues polling for progress or a

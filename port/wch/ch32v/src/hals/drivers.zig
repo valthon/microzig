@@ -17,10 +17,14 @@ const Digital_IO = drivers.Digital_IO;
 const I2CError = drivers.I2C_Device.Error;
 const I2CAddress = drivers.I2C_Device.Address;
 
+/// Adapts the configured I²C controller to `I2C_Device`.
 ///
-/// A Implementation of the I2C_Device interface
-/// Generic over I2C configuration to enable compile-time DMA optimization
-///
+/// If recovery expires while this controller still owns the bus, the failed
+/// transfer returns its original error and leaves the controller disabled.
+/// Subsequent transfers map `RecoveryRequired` to `UnknownAbort`. In that case,
+/// wait for an idle bus and reapply the original configuration and pin remap
+/// with `i2c.Setup.apply` before retrying. Recovery that cancels a queued START
+/// or otherwise leaves the controller enabled permits an ordinary retry.
 pub fn I2C_Device(comptime config: i2c.Config) type {
     return struct {
         const Self = @This();
@@ -46,43 +50,25 @@ pub fn I2C_Device(comptime config: i2c.Config) type {
         }
 
         pub fn write(dev: Self, address: I2CAddress, buf: []const u8) I2CError!void {
-            return dev.bus.write_auto(config, address, buf, dev.timeout) catch |err| switch (err) {
-                error.ArbitrationLost, error.BusError, error.Overrun => I2CError.UnknownAbort,
-                else => |e| e,
-            };
+            return dev.bus.write_auto(config, address, buf, dev.timeout) catch |err| map_i2c_error(err);
         }
 
         pub fn writev(dev: Self, address: I2CAddress, chunks: []const []const u8) I2CError!void {
-            return dev.bus.writev_auto(config, address, chunks, dev.timeout) catch |err| switch (err) {
-                error.ArbitrationLost, error.BusError, error.Overrun => I2CError.UnknownAbort,
-                else => |e| e,
-            };
+            return dev.bus.writev_auto(config, address, chunks, dev.timeout) catch |err| map_i2c_error(err);
         }
 
         pub fn read(dev: Self, address: I2CAddress, buf: []u8) I2CError!usize {
-            dev.bus.read_auto(config, address, buf, dev.timeout) catch |err| return switch (err) {
-                error.ArbitrationLost, error.BusError, error.Overrun => I2CError.UnknownAbort,
-                else => |e| e,
-            };
+            dev.bus.read_auto(config, address, buf, dev.timeout) catch |err| return map_i2c_error(err);
             return buf.len;
         }
 
         pub fn readv(dev: Self, address: I2CAddress, chunks: []const []u8) I2CError!usize {
-            dev.bus.readv_auto(config, address, chunks, dev.timeout) catch |err| return switch (err) {
-                error.ArbitrationLost, error.BusError, error.Overrun => I2CError.UnknownAbort,
-                else => |e| e,
-            };
+            dev.bus.readv_auto(config, address, chunks, dev.timeout) catch |err| return map_i2c_error(err);
             return microzig.utilities.SliceVector([]u8).init(chunks).size();
         }
 
         pub fn write_then_read(dev: Self, address: I2CAddress, src: []const u8, dst: []u8) I2CError!void {
-            const write_chunks: []const []const u8 = &.{src};
-            const read_chunks: []const []u8 = &.{dst};
-            dev.bus.writev_then_readv_auto(config, address, write_chunks, read_chunks, dev.timeout) catch |err|
-                return switch (err) {
-                    error.ArbitrationLost, error.BusError, error.Overrun => I2CError.UnknownAbort,
-                    else => |e| e,
-                };
+            return dev.writev_then_readv(address, &.{src}, &.{dst});
         }
 
         pub fn writev_then_readv(
@@ -92,10 +78,7 @@ pub fn I2C_Device(comptime config: i2c.Config) type {
             read_chunks: []const []u8,
         ) I2CError!void {
             return dev.bus.writev_then_readv_auto(config, address, write_chunks, read_chunks, dev.timeout) catch |err|
-                switch (err) {
-                    error.ArbitrationLost, error.BusError, error.Overrun => I2CError.UnknownAbort,
-                    else => |e| e,
-                };
+                map_i2c_error(err);
         }
 
         const i2c_vtable = drivers.I2C_Device.VTable{
@@ -124,6 +107,19 @@ pub fn I2C_Device(comptime config: i2c.Config) type {
             return dev.writev_then_readv(address, write_chunks, read_chunks);
         }
     };
+}
+
+fn map_i2c_error(err: i2c.Error) I2CError {
+    return switch (err) {
+        error.ArbitrationLost, error.BusError, error.Overrun, error.TransferTooLong, error.DmaTransferFailed, error.RecoveryRequired => error.UnknownAbort,
+        else => |protocol_error| protocol_error,
+    };
+}
+
+test "I2C adapter maps required recovery and preserves the original timeout" {
+    const testing = @import("std").testing;
+    try testing.expectEqual(error.UnknownAbort, map_i2c_error(error.RecoveryRequired));
+    try testing.expectEqual(error.Timeout, map_i2c_error(error.Timeout));
 }
 
 ///

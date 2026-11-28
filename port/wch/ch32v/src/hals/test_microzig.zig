@@ -5,6 +5,7 @@ pub const drivers = @import("drivers");
 
 pub const chip = struct {
     pub const peripherals = struct {
+        pub const DMA1 = &dma1;
         pub const TIM2 = &tim2;
         pub const PFIC = &pfic;
         pub const RCC = &rcc;
@@ -12,6 +13,12 @@ pub const chip = struct {
         pub const GPIOB = &gpio_ports[1];
         pub const GPIOC = &gpio_ports[2];
         pub const GPIOD = &gpio_ports[3];
+    };
+
+    pub const types = struct {
+        pub const peripherals = struct {
+            pub const DMA1 = DmaRegisters;
+        };
     };
 };
 
@@ -51,6 +58,38 @@ pub const interrupt = struct {
 };
 
 const Word = Mmio(u32);
+
+const DmaConfig = Mmio(packed struct(u32) {
+    EN: u1 = 0,
+    reserved_1: u4 = 0,
+    CIRC: u1 = 0,
+    reserved_6: u26 = 0,
+});
+const DmaRegisters = struct {
+    // WCH CH32F/V20x_V30x_V31x RM §11.3.1–2, DMAx_INTFR and DMAx_INTFCR.
+    // Tests inject hardware status directly into INTFR.
+    INTFR: Mmio(packed struct(u32) {
+        GIF1: u1 = 0,
+        TCIF1: u1 = 0,
+        padding_2: u22 = 0,
+        GIF7: u1 = 0,
+        TCIF7: u1 = 0,
+        HTIF7: u1 = 0,
+        TEIF7: u1 = 0,
+        padding_28: u4 = 0,
+    }) = .{ .raw = 0 },
+    INTFCR: Word = .{ .raw = 0 },
+    CFGR1: DmaConfig = .{ .raw = 0 },
+    CNTR1: Word = .{ .raw = 0 },
+    PADDR1: Word = .{ .raw = 0 },
+    MADDR1: Word = .{ .raw = 0 },
+    CFGR7: DmaConfig = .{ .raw = 0 },
+    CNTR7: Word = .{ .raw = 0 },
+    PADDR7: Word = .{ .raw = 0 },
+    MADDR7: Word = .{ .raw = 0 },
+};
+var dma1: DmaRegisters = .{};
+
 const ConfigRegister = struct {
     raw: u32 = 0,
     writes: usize = 0,
