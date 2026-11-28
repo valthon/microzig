@@ -27,3 +27,7 @@ LLM-assisted contributions. The quality bar is the same for everyone.
    budget, spec rules; for an interface, a trace of every consumer) and the prior art in this
    tree. A PR that changes a documented behavior or contract updates its doc in
    [`docs/design/`](docs/design/README.md) in the same PR.
+9. **Latest first:** new work starts from the latest release of the firmware, drivers, specs,
+   libraries and tools it uses (vendor blobs and SDKs, datasheets and errata, dependencies),
+   not from whatever version the tree already pins. Check what is newest before you start. Where an
+   older version is kept, the PR says which one and why.
