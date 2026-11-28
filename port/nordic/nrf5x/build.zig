@@ -281,6 +281,16 @@ pub fn build(b: *std.Build) void {
     const test_step = b.step("test", "Run platform agnostic unit tests");
     test_step.dependOn(&unit_tests_run.step);
     add_radio_tests(b, test_step, optimize);
+
+    const p256_job_tests = b.addTest(.{ .name = "p256_job", .root_module = b.createModule(.{
+        .root_source_file = b.path("src/hal/radio/ble/p256_job.zig"),
+        .target = b.graph.host,
+        .optimize = optimize,
+    }) });
+    const p256_job_tests_run = b.addRunArtifact(p256_job_tests);
+    // Use the standalone runner so the gate reports each P-256 test by name.
+    p256_job_tests_run.stdio = .inherit;
+    test_step.dependOn(&p256_job_tests_run.step);
 }
 
 fn add_radio_tests(b: *std.Build, test_step: *std.Build.Step, optimize: std.builtin.OptimizeMode) void {
