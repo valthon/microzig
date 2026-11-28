@@ -25,8 +25,9 @@ the bus from selection through deselection. Check the adapter's timeout scope an
 
 - `drivers/src/base/BlockMemory.zig:VTable` has optional write enable and disable hooks
   that default to no-ops. Absent data or sector-size slots return `Unsupported`.
-  `write` checks capacity, erases the indexed sector, then writes. Failed writes can
-  leave a sector erased. Read by byte offset and use the count to bound valid data.
+  `write` checks capacity and write support before erasing the indexed sector.
+  A failure in the write callback can leave the sector erased. Read by byte offset
+  and use the count to bound valid data.
 - `drivers/src/base/ClockDevice.zig:VTable` requires a monotonic microsecond clock since
   boot. `sleep_us` uses the blocking hook or polls a deadline, so keep the clock
   advancing in the caller's context. A saved `Timeout` borrows the clock through its handle.
@@ -121,6 +122,8 @@ count fits `CNTR.NDT` in the port's register definitions.
 - CYW43439 ioctl response alignment uses "parse response from unaligned bytes" in
   `drivers/src/wireless/cyw43439/ioctl.zig`.
 - Block size and enable gates use "TestDevice" in `drivers/src/base/BlockMemory.zig`.
+- A missing write slot leaves the sector unerased, as checked by "write without a write slot does not erase"
+  in `drivers/src/base/BlockMemory.zig`.
 - Deadline checks and widened ms conversion use "TestDevice" and "sleep_ms" in `drivers/src/base/ClockDevice.zig`.
 - Selection, short buffer prefix and vectored writes use "TestDevice" in `drivers/src/base/DatagramDevice.zig`.
   Full-duplex lengths and slot absence use "transceive", "transceive fails if the reply doesn't fill the buffer"
@@ -144,12 +147,11 @@ count fits `CNTR.NDT` in the port's register definitions.
 - The direct HAL checks "timing_115200" and "timing_1000000" in `examples/espressif/esp/src/selftest_uart.zig`
   ran on ESP32-C3, Super Mini ESP32-C6 and XIAO ESP32-C6. Build with `-Dexample=selftest_uart`.
   [Driver evidence](../../port/espressif/esp/README.md#drivers)
-- No host test verifies hardware framing or timing, adapter and DMA lifetimes, erase
+- No host test verifies hardware framing or timing, adapter and DMA lifetimes, on-device erase
   side effects, the clock polling fallback, port GPIO bias or std.Io edge cases.
 
 ## Open questions
 
-- `drivers/src/base/BlockMemory.zig:write` can erase a sector before discovering the write slot is absent. ([#75](https://github.com/valthon/microzig/issues/75))
 - `drivers/src/base/BlockMemory.zig:TestDevice.read` checks the write-enable flag despite having a separate read flag. ([#75](https://github.com/valthon/microzig/issues/75))
 - `port/microchip/atmega/src/hals/atmega328p/drivers.zig:SPI_DatagramDevice` waits without a timeout.
 - `drivers/src/base/ClockDevice.zig:Timeout.diff` can underflow if called after the deadline. ([#75](https://github.com/valthon/microzig/issues/75))
