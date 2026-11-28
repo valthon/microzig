@@ -45,6 +45,11 @@ the bus from selection through deselection. Check the adapter's timeout scope an
   for a pre-epoch source. After successful conversion it shifts by signed milliseconds,
   keeps the source timezone and returns `InvalidOffset` if the shifted instant precedes
   the UTC epoch or falls outside the source timezone's representable calendar.
+  For `%Y`, `to_string` checks the remaining buffer space before rejecting a local year
+  above 9999. A five-digit year returns `NotEnoughSpace` with fewer than five bytes
+  remaining and `InvalidYear` with enough space. `to_iso_8601` checks the local year
+  limit before checking buffer space and returns `InvalidYear` above 9999.
+  `to_rfc_7231` checks the year limit in UTC.
 - `drivers/src/base/DatagramDevice.zig:VTable` has optional connect and disconnect hooks.
   They default to no-ops. Pair a successful connect with disconnect when using device
   selection. Absent slots return `Unsupported`. Read returns a count and on `BufferOverrun`
@@ -157,6 +162,8 @@ count fits `CNTR.NDT` in the port's register definitions.
   Signed shifts use "offset checks negative offsets and both calendar bounds" and
   "negative offsets preserve the source timezone".
   Saturday weekday calculation and HTTP-date formatting use "day of week and HTTP date handle Saturday".
+  Year formatting limits use "strftime rejects years wider than four digits",
+  "HTTP date rejects wide years in UTC" and "ISO 8601 rejects wide local years".
 - Direction and levels use "TestDevice" in `drivers/src/base/Digital_IO.zig`. Input consumers use
   "DebouncedButton" in `drivers/src/input/debounced_button.zig`, "RotaryEncoder" in
   `drivers/src/input/rotary_encoder.zig` and "KeyboardMatrix" in `drivers/src/input/keyboard_matrix.zig`.

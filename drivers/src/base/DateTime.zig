@@ -574,8 +574,14 @@ pub fn day_of_week(self: DateTime) DayOfWeek {
     return @fromBackingInt(@intCast(@mod(dow - 1, 7)));
 }
 
-/// Convert the DateTime to an ISO 8601 string.
+const max_four_digit_year = 9999;
+const first_five_digit_utc_timestamp = 253_402_300_800_000; // 10000-01-01 00:00:00 UTC
+
+/// Convert the DateTime to an ISO 8601 string with a four-digit local year.
+/// Returns InvalidYear when the local year exceeds 9999.
 pub fn to_iso_8601(self: DateTime, out_string: []u8) !usize {
+    if (self.year > max_four_digit_year) return error.InvalidYear;
+
     if (self.timezone != .UTC) {
         if (self.millisecond == 0) {
             return try self.to_string(out_string, "%Y-%m-%dT%H:%M:%S%z", null);
@@ -592,17 +598,25 @@ pub fn to_iso_8601(self: DateTime, out_string: []u8) !usize {
 }
 
 /// Convert the DateTime to an RFC 7231 string in the format
-/// ddd, DD MMM YYYY HH:MM:SS GMT
+/// ddd, DD MMM YYYY HH:MM:SS GMT.
+/// Returns InvalidYear when the UTC year exceeds 9999.
 pub fn to_rfc_7231(self: DateTime, out_string: []u8) !usize {
-    const the_date = if (self.timezone != .UTC)
-        try self.to_timezone(.UTC)
-    else
-        self;
+    var utc_date = self;
+    if (self.timezone != .UTC) {
+        const utc_timestamp = try self.timestamp();
+        if (utc_timestamp >= first_five_digit_utc_timestamp) return error.InvalidYear;
+        utc_date = from_timestamp(utc_timestamp);
+    } else if (self.year > max_four_digit_year) {
+        return error.InvalidYear;
+    }
 
-    return try the_date.to_string(out_string, "%a, %d %b %Y %H:%M:%S GMT", null);
+    return try utc_date.to_string(out_string, "%a, %d %b %Y %H:%M:%S GMT", null);
 }
 
 /// Format date time to string:
+///
+/// For %Y, returns NotEnoughSpace if the remaining buffer cannot hold the year
+/// padded to at least four digits, or InvalidYear if the year exceeds 9999.
 ///
 /// Format characters:
 ///
@@ -620,7 +634,7 @@ pub fn to_rfc_7231(self: DateTime, out_string: []u8) !usize {
 ///
 /// %y    Year without century as a zero-padded decimal number.      00, 01, ..., 99
 /// %-y   Year without century as a decimal number.                  0, 1, ..., 99
-/// %Y    Year with century as a decimal number.                     2013, 2019 etc.
+/// %Y    Four-digit year as a zero-padded decimal number.          0000, ..., 9999
 ///
 /// %H    Hour (24-hour clock) as a zero-padded decimal number.      00, 01, ..., 23
 /// %-H   Hour (24-hour clock) as a decimal number.                  0, 1, ..., 23
@@ -692,7 +706,9 @@ pub fn to_string(self: DateTime, out_string: []u8, format: []const u8, localizat
                     i += int_to_string_padded(out_string[i..], self.year % 100, 2);
                 },
                 'Y' => {
-                    if (i + 4 > out_string.len) return error.NotEnoughSpace;
+                    const digits: usize = if (self.year > max_four_digit_year) 5 else 4;
+                    if (out_string.len - i < digits) return error.NotEnoughSpace;
+                    if (digits > 4) return error.InvalidYear;
                     i += int_to_string_padded(out_string[i..], self.year, 4);
                 },
                 'H' => {
@@ -1043,4 +1059,58 @@ test "day of week and HTTP date handle Saturday" {
     var buffer: [29]u8 = undefined;
     const len = try utc.to_rfc_7231(&buffer);
     try std.testing.expectEqualStrings("Sat, 06 Jan 2024 12:00:00 GMT", buffer[0..len]);
+}
+
+test "strftime rejects years wider than four digits" {
+    const year_10000 = DateTime.from_timestamp(253_402_300_800_000);
+    try std.testing.expectEqual(10000, year_10000.year);
+
+    var buffer: [5]u8 = undefined;
+    try std.testing.expectError(error.NotEnoughSpace, year_10000.to_string(buffer[0..4], "%Y", null));
+    try std.testing.expectError(error.InvalidYear, year_10000.to_string(&buffer, "%Y", null));
+
+    const year_9999 = DateTime.from_timestamp(253_402_300_799_999);
+    const len = try year_9999.to_string(buffer[0..4], "%Y", null);
+    try std.testing.expectEqualStrings("9999", buffer[0..len]);
+}
+
+test "HTTP date rejects wide years in UTC" {
+    const year_10000 = DateTime.from_timestamp(253_402_300_800_000);
+    const west = try Timezone.from_string("-02:00");
+    const east = try Timezone.from_string("+02:00");
+    var buffer: [40]u8 = undefined;
+    try std.testing.expectError(error.InvalidYear, year_10000.to_rfc_7231(&buffer));
+    const local_9999 = try year_10000.to_timezone(west);
+    try std.testing.expectEqual(9999, local_9999.year);
+    try std.testing.expectError(error.InvalidYear, local_9999.to_rfc_7231(&buffer));
+
+    const local_65535: DateTime = .{
+        .year = 65535,
+        .month = 12,
+        .day = 31,
+        .hour = 23,
+        .minute = 0,
+        .second = 0,
+        .millisecond = 0,
+        .timezone = west,
+    };
+    try std.testing.expectError(error.InvalidYear, local_65535.to_rfc_7231(&buffer));
+
+    const year_9999 = DateTime.from_timestamp(253_402_300_799_999);
+    const local_10000 = try year_9999.to_timezone(east);
+    try std.testing.expectEqual(10000, local_10000.year);
+    const len = try local_10000.to_rfc_7231(&buffer);
+    try std.testing.expectEqualStrings("Fri, 31 Dec 9999 23:59:59 GMT", buffer[0..len]);
+}
+
+test "ISO 8601 rejects wide local years" {
+    const year_10000 = DateTime.from_timestamp(253_402_300_800_000);
+    var buffer: [40]u8 = undefined;
+    try std.testing.expectError(error.InvalidYear, year_10000.to_iso_8601(&buffer));
+
+    const year_9999 = DateTime.from_timestamp(253_402_300_799_999);
+    const local_10000 = try year_9999.to_timezone(try Timezone.from_string("+02:00"));
+    try std.testing.expectError(error.InvalidYear, local_10000.to_iso_8601(&buffer));
+    const len = try year_9999.to_iso_8601(&buffer);
+    try std.testing.expectEqualStrings("9999-12-31T23:59:59.999Z", buffer[0..len]);
 }
