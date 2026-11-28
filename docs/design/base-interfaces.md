@@ -172,6 +172,7 @@ count fits `CNTR.NDT` in the port's register definitions.
   and "TestDevice" in `drivers/src/base/I2C_Device.zig`. Combined register reads use
   "LSM6DS3TR-C register commands and signed axis order" in `drivers/src/sensor/LSM6DS3TR_C.zig`
   and "read_byte" in `drivers/src/sensor/ICM_20948.zig`.
+  Incomplete combined replies use "writev_then_readv rejects a short reply" in `drivers/src/base/I2C_Device.zig`.
 - Stream selection, short reads and vectored writes use "TestDevice" in `drivers/src/base/StreamDevice.zig`.
 - The HAL check "repeated_start" in `examples/espressif/esp/src/selftest_i2c.zig` ran on Super Mini ESP32-C6 with
   a Pico 2 W peer. Build with `-Dexample=selftest_i2c`. [I²C peer self-test](../../port/espressif/esp/README.md#i2c-master-peer-self-test)
@@ -186,7 +187,6 @@ count fits `CNTR.NDT` in the port's register definitions.
 - `port/microchip/atmega/src/hals/atmega328p/drivers.zig:SPI_DatagramDevice` waits without a timeout.
 - `port/wch/ch32v/src/hals/time.zig:get_time_since_boot` can read a torn `u64` on RV32 when the TIM2 interrupt increments it across a low-word rollover. ([#78](https://github.com/valthon/microzig/issues/78))
 - `port/stmicro/stm32/src/hals/common/systick.zig:get_time_since_boot` can go backwards when it reads a reloaded counter before the pending SysTick interrupt advances the wrap count. ([#77](https://github.com/valthon/microzig/issues/77))
-- `drivers/src/base/I2C_Device.zig:TestDevice.writev_then_readv` discards a short read count and can report success with unfilled RX bytes. ([#75](https://github.com/valthon/microzig/issues/75))
 - `port/raspberrypi/rp2xxx/src/hal/drivers.zig:I2C_DatagramDevice.writev_then_readv_fn` maps `NoData` on an empty write phase to success without filling a nonempty RX buffer. ([#79](https://github.com/valthon/microzig/issues/79))
 - `port/nordic/nrf5x/src/hal/drivers.zig:I2C_DatagramDevice.writev_then_readv_fn` maps `NoData` on an empty write phase to success without filling a nonempty RX buffer. ([#76](https://github.com/valthon/microzig/issues/76))
 - `drivers/src/io_expander/pca9685.zig:PCA9685.read_register` ignores the byte count and can return an unfilled byte. ([#75](https://github.com/valthon/microzig/issues/75))
