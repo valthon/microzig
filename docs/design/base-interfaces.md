@@ -156,6 +156,7 @@ count fits `CNTR.NDT` in the port's register definitions.
   and "timezone conversion crosses the local epoch boundary".
   Signed shifts use "offset checks negative offsets and both calendar bounds" and
   "negative offsets preserve the source timezone".
+  Saturday weekday calculation and HTTP-date formatting use "day of week and HTTP date handle Saturday".
 - Direction and levels use "TestDevice" in `drivers/src/base/Digital_IO.zig`. Input consumers use
   "DebouncedButton" in `drivers/src/input/debounced_button.zig`, "RotaryEncoder" in
   `drivers/src/input/rotary_encoder.zig` and "KeyboardMatrix" in `drivers/src/input/keyboard_matrix.zig`.

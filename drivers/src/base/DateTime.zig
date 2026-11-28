@@ -571,7 +571,7 @@ pub fn day_of_week(self: DateTime) DayOfWeek {
     var dow: i32 = (13 * (m + 1) / 5) + y + (y / 4) + (c / 4) + self.day;
     dow -= 2 * c;
 
-    return @fromBackingInt(@intCast(@mod(dow, 7) - 1));
+    return @fromBackingInt(@intCast(@mod(dow - 1, 7)));
 }
 
 /// Convert the DateTime to an ISO 8601 string.
@@ -1034,4 +1034,13 @@ test "timezone conversion crosses the local epoch boundary" {
     try std.testing.expectEqual(0, try local.timestamp());
     try std.testing.expectEqual(epoch, try local.to_timezone(.UTC));
     try std.testing.expectError(error.InvalidOffset, local.offset(-1));
+}
+
+test "day of week and HTTP date handle Saturday" {
+    const utc = DateTime.from_timestamp(1_704_542_400_000); // 2024-01-06 12:00 UTC
+    try std.testing.expectEqual(.Saturday, utc.day_of_week());
+
+    var buffer: [29]u8 = undefined;
+    const len = try utc.to_rfc_7231(&buffer);
+    try std.testing.expectEqualStrings("Sat, 06 Jan 2024 12:00:00 GMT", buffer[0..len]);
 }
