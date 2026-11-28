@@ -1,13 +1,16 @@
 //! Times software P-256 on the nRF52840 the way the BLE host's nRF crypto
-//! provider runs it (docs/design/nrf-ble.md, "Latency target and P-256").
+//! provider runs it (docs/design/nrf-ble.md, "P-256 is sliced").
 //!
 //! The provider runs each scalar multiplication as a sliced job: a fixed
 //! sequence of units, one per `step` call, so the foreground returns to
 //! `service` between units. This test runs the same sequence with a local
 //! copy of the job (it calls `crypto.zig` once that exists), checks that the
 //! result equals `std.crypto`'s one-shot multiplication, and reports the
-//! worst time of each unit kind: the slice budget is met when the worst unit
-//! is within it. It also reports the one-shot key pair and DH times. It fails
+//! worst time of each unit kind. The times are `hal.time` readings, which can
+//! fall short of the true time by one RTC tick plus 1 µs, so the design checks
+//! them against its slice budget less 32 µs; MPSL is off here, so they are a
+//! lower bound on the pairing gate's. It also reports the one-shot key pair
+//! and DH times. It fails
 //! only when the arithmetic gives a wrong result or none.
 const std = @import("std");
 const microzig = @import("microzig");
@@ -262,14 +265,17 @@ fn debug_vector() Error!bool {
         std.mem.eql(u8, &forward, &reverse);
 }
 
-/// The provider's key pair: a scalar from the pool, drawn again when it is the
-/// debug private key (with it an observer can derive the LTK, Core v6.2 Vol 3
-/// Part H §2.3.5.6.1) or not below the group order.
+/// The provider's key pair: a scalar from the pool, drawn again when it is
+/// zero, the debug private key (with it an observer can derive the LTK, Core
+/// v6.2 Vol 3 Part H §2.3.5.6.1) or not below the group order. The tests are
+/// constant-time up to their outcome, and a rejected candidate is discarded.
 fn key_pair(pool: *Pool) Error!KeyPair {
+    const zero: [32]u8 = @splat(0);
     for (0..2) |_| {
         var private: [32]u8 = undefined;
         try pool.take(&private);
-        if (std.mem.eql(u8, &private, &debug_private)) continue;
+        if (std.crypto.timing_safe.eql([32]u8, private, zero) or
+            std.crypto.timing_safe.eql([32]u8, private, debug_private)) continue;
         return key_pair_from(private) catch continue;
     }
     return error.CryptoFailed;

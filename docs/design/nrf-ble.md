@@ -34,14 +34,14 @@ Planned layout; names bind the implementation unless a review changes this doc.
 | `drivers/src/base/HCI_Transport.zig` | Port-agnostic HCI transport (pointer + vtable): send command, send ACL, receive one packet with a timeout, clock. Replaces `wire.Transport` in the host. |
 | `drivers/src/base/SMP_Crypto.zig` | Port-agnostic SMP crypto provider (pointer + vtable): random bytes, and P-256 key-pair and DH jobs that the caller starts, steps and cancels. Lifted from `smp.Crypto` so ports implement it without depending on the host; its contract is traced below. |
 | `drivers/src/ble/` | The host, moved from `port/espressif/esp/src/hal/radio/ble/` (`host.zig`, `protocol.zig`, `gatt.zig`, `smp.zig`, `smp_bond.zig`, `smp_crypto.zig` and their in-file tests), exported as `microzig.drivers.ble`. Imports only `std` and `drivers.base`. Host changes, each specified below: the identity setting; the drain before `CommandFailed` (Reply slot); the Session's `key_pair` and `dhkey` states with their one-PDU hold, and one job step at the top of `Host.poll` (P-256 is sliced); a `ConnectionParameters` argument on `connect_address` and `connect_named` (Connection parameters); and `start_security`, the non-blocking first half of `secure` (Gate). |
-| `port/espressif/esp/src/hal/radio/bluetooth.zig` | Keeps `Controller`; `transport()` returns an `HCI_Transport`. `host` stays as a re-export of `microzig.drivers.ble.host`. `smp_hardware.zig` implements `SMP_Crypto` on the C6 ECC block, finishing each job in its first step. |
+| `port/espressif/esp/src/hal/radio/bluetooth.zig` | Keeps `Controller`; `transport()` returns an `HCI_Transport`. `host` stays as a re-export of `microzig.drivers.ble.host`. `smp_hardware.zig` implements `SMP_Crypto` on the C6 ECC block, finishing each job in its first step. Today's provider is a `const smp.Crypto` with a null context (`bluetooth.zig:security_crypto`), which has nowhere to keep a job between `start_fn` and `step_fn`; it becomes a caller-owned `Provider` struct that holds one job, and `security_crypto` becomes that type. Its `start_fn(.dh)` checks the peer's point with `ecc.verify` (`hal/ecc.zig`: canonical coordinates, then the hardware's point-verification mode) and refuses an off-curve point there, as the contract requires; today the check happens only inside `ecc.multiply`. The controller ABI hooks `controller_key` and `controller_dh` keep calling the one-shot functions, which need no job. |
 | `port/espressif/esp/build.zig`, `port/espressif/esp/src/hal/radio/ble/smp_bond_test.zig` | `build.zig` drops its `ble_host_tests` artifact: the host's tests run from `drivers/`. `smp_bond_test.zig` stays in the ESP port: it is an NVS-backed integration test that imports the HAL's `nvs` module, so moving it would break the rule that `drivers/src/ble/` imports only `std` and `drivers.base`. It reaches the moved `smp_bond.zig` and `smp_crypto.zig` through a `drivers` module import, the form `build.zig` already uses for its host tests. |
-| `examples/espressif/esp/src/selftest_ble_smp.zig`, `selftest_coex_ble_peer.zig`, `ble_bench.zig` | The ESP examples that call `connect_address` or `connect_named`. They pass `ConnectionParameters.default`, which is today's parameter set, so their behavior does not change. |
+| `examples/espressif/esp/src/selftest_ble_smp.zig`, `selftest_coex_ble_peer.zig`, `ble_bench.zig` | The ESP examples that call `connect_address` or `connect_named`. They pass `ConnectionParameters.default`, which is today's parameter set, so their behavior does not change. `selftest_ble_smp.zig` also passes `ble.security_crypto` to `configure_security` and calls its `random_fn` with a null context; it gains a `Provider` variable and passes that provider's interface instead. |
 | `port/nordic/nrf5x/src/hal/radio/ble.zig` | `Ble`: the caller-owned handle (state, SDC pool, reply slot, entropy ring), `init` (MPSL), `enable` (SDC), `service`, `low_priority_stats`, `transport()`, HFCLK and temperature. One routing pointer `owner: ?*Ble`. |
 | `port/nordic/nrf5x/src/hal/radio/ble/hci_command.zig` | Pure: validate an HCI command packet, call the matching `sdc_hci_cmd_*` through a function table, encode Command Complete or Command Status. |
 | `port/nordic/nrf5x/src/hal/radio/ble/memory.zig` | Pure: comptime pool bound for the role configuration. |
 | `port/nordic/nrf5x/src/hal/radio/ble/entropy.zig` | The entropy pool (Entropy pool): `start`, the RNG interrupt handler that fills the ring, the foreground `take` with its deadline, which serves `rand_poll` and the provider's `random_fn`, and the non-blocking whole-draw take the key-pair job uses. The ring arithmetic is a pure function with host tests. |
-| `port/nordic/nrf5x/src/hal/radio/ble/crypto.zig` | `SMP_Crypto` for the nRF: randomness from the pool; the key-pair job's draw (non-blocking, with its own entropy deadline) and the DH job's point validation; one `p256_job.zig` unit per `step_fn`. Holds one job at a time in the caller-owned provider. |
+| `port/nordic/nrf5x/src/hal/radio/ble/crypto.zig` | `SMP_Crypto` for the nRF: randomness from the pool; the key-pair job's draw (non-blocking, with its own entropy deadline) and the DH job's point validation; one `p256_job.zig` unit per `step_fn`. Holds one job at a time in the caller-owned provider. `last_unit` (port-side, not part of `SMP_Crypto`) names the kind of unit the last `step_fn` ran, or a draw that found too few bytes, for the gate's wrapper. |
 | `port/nordic/nrf5x/src/hal/radio/ble/p256_job.zig` | Pure: the sliced, constant-time P-256 scalar multiplication built on `std.crypto.ecc.P256`'s public declarations, with host tests against `P256.mul` (P-256 is sliced). |
 | `port/nordic/nrf5x/src/hal/time.zig:time_ready`, `read_unchecked` | `time_ready` is pure: whether a `hal.time` call may proceed, from the BLE option and whether the RTC has started; the panic below is its false branch. `get_time_since_boot`, through which every public `hal.time` call reads the clock, checks it and then calls `read_unchecked`, the HAL-internal reader without the check, which the SWI5 handler uses (Execution context). |
 | `port/nordic/nrf5x/src/hal/rng.zig` | `fill` is a compile error in a BLE image: the RNG belongs to `entropy.zig` (Resource ownership). |
@@ -49,7 +49,7 @@ Planned layout; names bind the implementation unless a review changes this doc.
 | `port/nordic/nrf5x/build.zig:with_ble` | Build-time opt-in: derives a target whose HAL imports the translated SDC/MPSL headers and links the libraries. |
 | `scripts/image_compare.sh` | Builds every non-radio nRF and ESP example at two commits and compares image hashes (Off means unchanged). |
 | `examples/nordic/nrf5x/src/selftest/ble.zig` | The nRF BLE self-test for the XIAO nRF52840 Sense: advertises and accepts a connection, scans for and connects to a peer, and reports the measurements listed under Evidence. Its link is the undefined-symbol gate. Built from `examples/nordic/nrf5x/build.zig` on a `with_ble` target. |
-| `examples/nordic/nrf5x/src/selftest/ble_gate.zig`, `examples/espressif/esp/src/selftest_ble_gate_peer.zig` | The pairing gate's two images (Gate): the nRF side, and the ESP32-C6 peer that drives each run's traffic. The peer builds from `examples/espressif/esp/build.zig`. The nRF side wraps the crypto provider to time each `step_fn` call and to read `Ble.low_priority_stats()` at each job's start and end; for the control repetition the wrapper runs a whole job in one `step_fn` call. |
+| `examples/nordic/nrf5x/src/selftest/ble_gate.zig`, `examples/espressif/esp/src/selftest_ble_gate_peer.zig` | The pairing gate's two images (Gate): the nRF side, and the ESP32-C6 peer that drives each run's traffic. The peer builds from `examples/espressif/esp/build.zig`. The nRF side wraps the crypto provider, to time each `step_fn` call with its unit kind and to read `Ble.low_priority_stats()` when a job starts, and wraps the transport, to make each job's closing read after the first `receive` that follows the job's last step (Gate); for the control repetition the provider wrapper runs a whole job in one `step_fn` call. |
 | `examples/nordic/nrf5x/src/selftest/p256.zig` | `selftest_p256`: the one-shot P-256 times, and the sliced job's result against `std` and the worst time of each unit kind (P-256 is sliced). |
 
 ## Invariants
@@ -133,7 +133,10 @@ Planned layout; names bind the implementation unless a review changes this doc.
      interrupt and the RNG line, then trigger `TASKS_START`. Zephyr does the same steps, but
      enables the NVIC line after `TASKS_START` and does not clear its pending bit
      (`entropy_nrf5.c:entropy_nrf5_init`).
-  8. `phase = mpsl_only`.
+  8. If `low_priority_pending` is set, store a fresh RTC1 reading in `low_priority_pended_at`: the
+     handler's reading may predate step 6, when it means nothing, and the gap of this pend lies
+     inside `Ble.init`, outside every window the self-test and the gate measure. The handler writes the field only when it finds the flag clear, so while the flag is
+     set the foreground is its only writer. Then `phase = mpsl_only`.
 
   The phase changes only at step 8, so lines fire while it is still `uninitialized`: from step 4
   MPSL's handlers (RADIO's once its line is enabled), SWI5 and ECB (and an MPSL assert), from step 6
@@ -189,13 +192,18 @@ Planned layout; names bind the implementation unless a review changes this doc.
   `owner.low_priority_pended_at`. It reads the time through `time.zig:read_unchecked`, which takes
   no lock and skips the `time_ready` check that `get_time_since_boot`, and so every public
   `hal.time` call, makes; so a pend from step 4 of `Ble.init`, before step 6 starts RTC1, cannot
-  panic in the handler. That reading is meaningless,
-  so `service` does not count the gap of the first pend it handles. The handler then sets
+  panic in the handler. That reading is meaningless; Init order step 8 replaces it once RTC1
+  runs, so every gap counted below is a real one. The handler then sets
   `owner.low_priority_pending` (atomic, release) and returns. `Ble.service()` clears the flag
   before calling `mpsl_low_priority_process`, so a pend during the call is kept; when the flag was
   set it takes the SWI5-to-`service` gap from `low_priority_pended_at`, keeping the longest and a
-  count of the pends it handled, which `Ble.low_priority_stats()` returns and resets (the
-  self-test and the gate read them); and it makes the RC calibration call when due. Callbacks run "in the same
+  count of the pends it handled; and it makes the RC calibration call when due.
+  `Ble.low_priority_stats()` returns the longest gap and the count since its last call and resets
+  both (the self-test and the gate read them). A pend still outstanding when it is called (the
+  flag set) counts in both, with its age so far (now − `low_priority_pended_at`) as its gap, and
+  `service` counts it again, with its whole gap, in the next call's figures. So a pend counts in
+  every window it overlaps, and a window that ends between a pend and its `service` does not lose
+  it. Callbacks run "in the same
   execution priority as `mpsl_low_priority_process`" (`mpsl_clock.h`, `sdc.h`, `sdc_soc.h`); with
   one foreground context, that is the foreground. The headers do not say the callbacks run only
   from `mpsl_low_priority_process`, so the design also allows them synchronously inside an MPSL or
@@ -225,8 +233,8 @@ Planned layout; names bind the implementation unless a review changes this doc.
   (`mpsl.h:mpsl_low_priority_process`). The design takes 2 ms as the steady-state target and the
   header's few hundred ms as the hard limit.
 - **P-256 is sliced.** The `selftest_p256` self-test, on the XIAO nRF52840 Sense in ReleaseSmall,
-  measured `std.crypto` P-256 at about 242 ms for a key pair and 250 ms for a DH, the worst of its
-  rounds. Inside the key-pair timing: taking 32 bytes from an entropy pool, the debug-key and
+  measured `std.crypto` P-256 at about 239 ms for a key pair and 247 ms for a DH, the worst over
+  all its repeats. Inside the key-pair timing: taking 32 bytes from an entropy pool, the debug-key and
   canonical-scalar checks, the base-point multiplication and the encoding of the public key.
   Inside the DH timing: decoding and validating the peer's point, the multiplication and the
   encoding of the shared X. Outside both: filling the pool from the RNG, which is done before each
@@ -246,8 +254,8 @@ Planned layout; names bind the implementation unless a review changes this doc.
     base-point table private, so the job rebuilds them from public declarations only: `P256.add`
     and `P256.dbl` (the complete formulas of Renes, Costello and Batina 2015, Algorithms 4 and 6,
     as cited in the source), `P256.identityElement`, `P256.basePoint`, `P256.rejectIdentity`, the
-    public coordinate fields `x`, `y` and `z`, and from `P256.Fe` (`lib/std/crypto/pcurves/common.zig`)
-    `cMov`, `mul`, `sq`, `toBytes`, `orderSwap` and `one`. The base-point table is computed at
+    public coordinate fields `x`, `y` and `z`, and from `P256.Fe` (declared in
+    `lib/std/crypto/pcurves/p256/field.zig` as an instance of `common.zig`'s `Field`) `cMov`, `mul`, `sq`, `toBytes`, `orderSwap` and `one`. The base-point table is computed at
     compile time, as `std` computes its own. `Fe.invert` is public but one indivisible call, so
     the conversion to affine coordinates uses Fermat's little theorem instead: z^(p−2), left to
     right over the bits of p − 2, which has 128 one bits, so 255 squarings and 127
@@ -265,8 +273,9 @@ Planned layout; names bind the implementation unless a review changes this doc.
     The DH job decodes and validates the peer's point (`P256.fromSerializedAffineCoordinates`, a
     curve-equation check) when it starts, before its first unit. Before the inversion the job calls
     `rejectIdentity` on the result, as `std`'s `mul` does; that outcome is public.
-  - **Constant time.** No branch and no memory index depends on the scalar or on a secret
-    intermediate. The unit sequence depends only on whether the point is the base point, so the
+  - **Constant time.** Once the scalar is drawn, no branch and no memory index depends on it or
+    on a secret intermediate; the draw, below, branches only to discard a candidate. The unit
+    sequence depends only on whether the point is the base point, so the
     number of steps and the work in each are the same for every scalar. A window is read at a
     position the unit counter fixes. The select reads all fifteen non-identity entries and keeps
     one with `Fe.cMov` under a mask computed without a branch, the expression `std`'s `pcSelect`
@@ -276,8 +285,13 @@ Planned layout; names bind the implementation unless a review changes this doc.
     the compiler emits no secret-dependent branch for this source in ReleaseSmall on the Cortex-M4
     is assumed exactly as it is for `std`'s `mul`, and is not checked here (unverified). The
     key-pair job's draw rejects zero, the debug private key and scalars not below the group order
-    by drawing again (at most two candidates, as `selftest_p256` draws them); a rejected candidate
-    is discarded, so the branch reveals nothing about the key that is used.
+    by drawing again (at most two candidates, as `selftest_p256` draws them). Each test is
+    constant-time up to its one-bit outcome: zero and the debug key are compared with
+    `std.crypto.timing_safe.eql`, which OR-accumulates the byte differences before one final
+    comparison, and the order with `P256.scalar.rejectNonCanonical`, which uses
+    `std.crypto.timing_safe.compare` (Zig 0.17.1 `lib/std/crypto/timing_safe.zig`,
+    `pcurves/common.zig`). A rejected candidate is discarded, so the branch on the outcome reveals
+    nothing about the key that is used.
   - **Same result as `std`.** Host tests compare the job's encoded result with
     `P256.mul(...).toUncompressedSec1()` for random scalars and for the edge scalars 1, 2,
     n − 1, n and 0 (the last two: the identity error on both sides) and all-ones, each on the base
@@ -290,29 +304,46 @@ Planned layout; names bind the implementation unless a review changes this doc.
     packet, sending queued PDUs) and `service` itself. Both figures sit well inside the 7.5 ms
     interval, so low-priority work MPSL asks for during one connection event is processed before
     the next; whether the SDC needs that is unpublished (unverified). The units are sized to one
-    point operation or less: no unit makes more than 14 field multiplications. Dividing the
-    measured one-shot DH by its unit count gives about 0.69 ms per unit, an estimate only: unit
-    kinds cost different amounts, and the one-shot DH used `std`'s single-call inversion, not the
-    sliced one. `selftest_p256` reports the worst time of each unit kind as the provider runs them
-    (built; not yet run on hardware). A unit kind whose worst time exceeds 1 ms is split, by writing
-    its formula as public `Fe` operations over two steps; that changes this unit table, not the
-    interface.
+    point operation or less: no unit makes more than 14 field multiplications. `selftest_p256`
+    measured the worst time of each unit kind as the provider runs them (XIAO nRF52840 Sense,
+    ReleaseSmall, MPSL not running, worst over all repeats): `add` 824 µs in the key-pair job and
+    794 µs in the DH job, `table` 733 µs, `dbl` 641 µs, `invert` 489 µs, `encode` 153 µs. A job's
+    units add up to about 224 ms (key pair) and 234 ms (DH), close to the one-shot times, so
+    slicing costs little arithmetic; a job's wall time adds the poll passes between units.
+    These readings come from `hal.time` and can fall short of the true time by up to one reading
+    quantum, 32 µs (Timing budget), so the worst unit took at most 856 µs: 144 µs inside the
+    budget with MPSL off.
+
+    The gate, not the self-test, decides whether that margin holds with MPSL running. A step's
+    `hal.time` wall time includes every interrupt handler that preempts it, MPSL's priority-0
+    handlers among them, whose time per connection event is unpublished (unverified). So the
+    gate's wrapper reports the worst step of each unit kind (from `crypto.zig:last_unit`) with
+    MPSL running and link traffic, and the split rule applies to those figures: a unit kind whose
+    worst gate step reads above 1 ms − 32 µs is split, by writing its formula as public `Fe`
+    operations over two steps; that changes this unit table, not the interface. The self-test's
+    figures are a lower bound on the gate's.
   - **Driving it from the host.** `SMP_Crypto` gains `start_fn`, `step_fn` and `cancel_fn` in
     place of `key_pair_fn` and `dh_fn` (consumer trace below). The Session gains two states,
     `key_pair` and `dhkey`, in which its job runs, and a one-PDU hold (Design tables, Session
     jobs). `negotiate` starts the key-pair job where it called `key_pair_fn`, and the Session
     enters `key_pair`; a responder still sends its Pairing Response at once, since that PDU carries
-    no key. The Pairing Public Key in `public_key` starts the DH job where `dh_fn` was called, and
-    the Session enters `dhkey`. When a job ends, the Session continues exactly where the
-    synchronous call used to return: after the key pair, `public_key` (an initiator sends its
-    Pairing Public Key); after the DHKey, the nonce, `confirm` and the PDUs that follow. While a
-    job runs the peer may already have sent one PDU: the initiator's Pairing Public Key reaches a
-    responder still generating its key, and a responder's Pairing Confirm (Just Works and Numeric
-    Comparison) reaches an initiator still computing its DHKey. The Session holds that one PDU and
-    replays it through `receive` when the job ends. No exchange sends two, so a second aborts with
-    Unspecified. Pairing Failed and every other end of the procedure (abort, SMP timeout,
-    disconnection, failed encryption) go through `erase_secrets`, which now also cancels the job
-    and wipes the hold.
+    no key. The peer's Pairing Public Key, received in the Session state `.public_key`, starts the
+    DH job where `dh_fn` was called, and the Session enters `dhkey`. When a job ends, the Session
+    continues exactly where the synchronous call used to return: after the key pair, an initiator
+    calls `Session.public_key()`, the function that queues its Pairing Public Key, and enters
+    `.public_key`; after the DHKey, the nonce, a responder's `Session.public_key()`, `confirm` and
+    the PDUs that follow. While a job runs the peer may already have sent one PDU: the initiator's
+    Pairing Public Key reaches a responder still generating its key, and a responder's Pairing
+    Confirm (Just Works and Numeric Comparison) reaches an initiator still computing its DHKey.
+    The Session holds the first well-formed PDU other than Pairing Failed (and, at the central,
+    Security Request, which is ignored as in any active state) and replays it through `receive`
+    when the job ends. No exchange sends two, so a second aborts with Unspecified. A PDU that fails
+    `receive_pdu`'s length or opcode check is never held: it aborts with Invalid Parameters or
+    Command Not Supported, as in any active state (`smp.zig:receive_pdu`). Pairing Failed and every
+    other end of the procedure (abort, SMP timeout, disconnection, failed encryption) go through
+    `erase_secrets`, which now also wipes the hold and, only while the Session is in `key_pair` or
+    `dhkey`, calls `cancel_fn`; `erase_secrets` also runs from the other states (`abort`,
+    `disconnected`, `tick`, a Security Request restart), where the Session has no job.
 
     `Host.poll` begins with one `Session.step` when the Session has a job, before
     `service_security`, so PDUs a finished job queues go out in the same pass, and it then calls
@@ -323,18 +354,37 @@ Planned layout; names bind the implementation unless a review changes this doc.
     never runs in the middle of a Session or command update. `secure`'s wait polls back to back,
     so a host blocked in `secure` advances a unit per pass; an app that drives `poll` itself
     advances one unit per call.
-  - **The SMP timer.** The Security Manager Timer fails a procedure 30 s after the last SMP command
-    queued or received (Core v6.2 Vol 3 Part H §3.4), and it keeps running while a job runs. The
-    longest stretch with no SMP command from this side is a responder's key-pair job followed by
-    its DH job, 712 units, between its Pairing Response and its Pairing Public Key; the peer's timer
-    sees the same stretch. At one unit per `poll`, an app that polls at least every 20 ms during
-    pairing finishes those units in under 15 s, half the timer. The doc comments on `poll` and
-    `configure_security` say so. A procedure that times out cancels its job.
+  - **The SMP timer.** Core v6.2 Vol 3 Part H §3.4: "The Security Manager Timer shall be reset
+    when an L2CAP SMP command is queued for transmission"; on reception it is reset only for a
+    Security Request or a Pairing Request, and "should be reset upon reception of a Keypress
+    Notification". At 30 s the procedure fails. The timer keeps running while a job runs, so what
+    counts is the longest stretch in which a side queues no SMP command, counting both sides'
+    jobs. With both sides on this host:
+    - a responder queues its Pairing Response, then nothing until its Pairing Public Key, which
+      follows its key-pair job (349 units) and its DH job (363), and the DH job waits for the
+      initiator's Pairing Public Key: at most 712 of its own units, plus any wait for a slower
+      initiator's key pair;
+    - an initiator queues its Pairing Public Key, then nothing until its next command (Pairing
+      Random for Just Works and Numeric Comparison, Pairing Confirm for Passkey Entry), which
+      follows the responder's key-pair and DH jobs (the responder's key-pair job can still be
+      running when the initiator's Public Key arrives) and then its own DH job: at most
+      349 + 363 + 363 = 1075 units.
+
+    At one unit per `poll` pass, an app whose passes are at most 13 ms apart during pairing, on
+    both sides, finishes 1075 units in under 14 s, under half the timer; at 20 ms the same stretch
+    is 21.5 s. The worst unit is under 1 ms (Slice budget), so the bound is set by the app's poll
+    interval, not by the units. A host blocked in `secure` polls back to back, and then the
+    stretch is the jobs' unit time, about 224 + 234 + 234 ms, under 0.7 s, plus the passes between
+    units. Against a peer on another stack, its own key generation replaces its share of the
+    units. The doc comments on `poll` and `configure_security` give the 13 ms figure. A procedure
+    that times out cancels its job. The moved host also restarts its own timer on every PDU it
+    accepts (`smp.zig:receive_pdu`, the deadline update at its end), more often than §3.4 requires
+    on reception; the bound above uses §3.4's rule, which is the one a peer follows.
   - **Key pair: one per pairing, generated in place.** Core v6.2 Vol 3 Part H §2.3.6: "A device
     shall generate a new public/private key-pair after every pairing (successful or failed)." Every
     `negotiate` starts a new key-pair job, and the key lives in the Session, which lives only for
     one connection. The earlier design kept a prepared-key slot in the `Host`, filled between
-    connections, only to move a 242 ms block off a live link. A sliced job does not block, so the
+    connections, only to move a 239 ms block off a live link. A sliced job does not block, so the
     slot would save only the key pair's wall time from each pairing, at the cost of an API, a
     move-by-value invariant with its tests, and a gate run; it is dropped. trouble generates one
     key pair for the life of its security manager (`host/src/security_manager/mod.rs`,
@@ -356,34 +406,67 @@ Planned layout; names bind the implementation unless a review changes this doc.
 
     1. nRF central to the ESP32-C6 peripheral: `connect_address` with interval 7.5 ms (minimum and
        maximum), latency 0, supervision timeout 100 ms. The nRF discovers the peer and subscribes,
-       and the peer notifies continuously from the subscription until encryption is on; the nRF
-       then calls `secure`.
-    2. nRF peripheral to the ESP32-C6 central, with the same parameters. The central discovers the
-       nRF, calls `start_security`, and sends Write Commands (`write(…, true)`) continuously, looping
-       on `poll(0)` and its write, until encryption is on.
+       and the peer notifies continuously from the subscription until the link ends; the nRF then
+       calls `secure`.
+    2. nRF peripheral to the ESP32-C6 central, with the same parameters. The nRF calls
+       `advertise`, then loops on `poll(10)`: the connection, the central's Pairing Request and the
+       rest of the pairing reach its Session through `poll`, which runs one job unit per pass, and
+       10 ms keeps its passes inside the SMP timer's 13 ms (and `poll` waits zero while a job
+       runs). The central discovers the nRF, calls `start_security`, and sends Write Commands
+       (`write(…, true)`) continuously, looping on `poll(0)` and its write, until the link ends.
 
-    Each run has ten repetitions, each from a new connection. The nRF image wraps the provider: it
-    times every `step_fn` call with `hal.time`, and at each job's start and end reads
-    `Ble.low_priority_stats()`, which returns the longest SWI5-to-`service` gap and the number of
-    pends `service` handled since the last read, and resets both. A repetition passes when the
-    pairing completes and no Disconnection Complete arrives before the app's own Disconnect. The
-    gate passes when every repetition passes, no MPSL assert, SDC fault or glue reset occurs, and
-    over every job: `service` handled at least one pend during the job (otherwise its gap says
-    nothing, and the gate fails naming the job), the longest gap during the job is at most 2 ms,
-    and the longest `step_fn` call is at most 1 ms. The report gives, per job, its unit count,
-    longest step, longest gap, pends handled and wall time, and the longest gap over the whole run.
+    In both runs the peer keeps its traffic up after encryption is on, and the nRF app waits
+    200 ms, two supervision timeouts, still polling, before its own `disconnect`, so a link lost
+    to a stall in the pairing's last passes shows before the app ends the link.
+
+    Each run has ten repetitions, each from a new connection, then one control repetition (below).
+    Each boot logs `RESETREAS`, and a run counts only if one boot produced it and its final
+    report, so a reset at any point fails it. The nRF image wraps the provider and the transport:
+    - it times every `step_fn` call with `hal.time` and records its unit kind
+      (`crypto.zig:last_unit`);
+    - it reads `Ble.low_priority_stats()` when a job starts (in `start_fn`) and closes the job's
+      window with a second read after the first transport `receive` that returns after the job's
+      last step. `receive` calls `service` before `sdc_hci_get`, so a pend outstanding when the
+      last unit returns, or raised during the rest of that pass (the Session's work after the job,
+      `service_security`), is handled and counted inside the window; one still outstanding at the
+      closing read counts with its age so far (Execution context);
+    - it reads the stats at every other boundary too (between jobs, between repetitions), and the
+      run's longest gap is the largest over all reads, so it covers the whole run and not only
+      the jobs.
+
+    A repetition passes when the pairing completes and the only Disconnection Complete has reason
+    0x16, Connection Terminated by Local Host (Core v6.2 Vol 1 Part F §2.22), from the app's own
+    `disconnect`. Over every job of the ten repetitions: the window saw at least one pend
+    (otherwise its gap says nothing, and the gate fails naming the job), the longest gap reads at
+    most 2 ms − 32 µs, and the longest `step_fn` call reads at most 1 ms − 32 µs; both are
+    `hal.time` readings, which can fall short of the true time by one reading quantum (Timing
+    budget). The gate passes when every one of those repetitions and jobs passes, the control
+    passes, and no MPSL assert, SDC fault or glue reset occurs. The report gives, per job, its unit
+    count, worst step per unit kind, longest gap, pends seen and wall time, and the longest gap
+    over the whole run.
+
+    Expecting a pend in every job is an inference, not a documented guarantee. The SDC's host
+    callback "will be executed when HCI data or and HCI event is available" and "in the same
+    context as `mpsl_low_priority_process`" (`sdc.h:sdc_enable`), and the peer sends ACL data in
+    every connection event, so the inference is that each 7.5 ms connection event makes HCI data
+    available and MPSL pends SWI5 to deliver it. Neither header says that MPSL pends SWI5 for
+    that (unverified); the pend count per job checks the inference on every job.
 
     The gap is the difference of two RTC1 readings, the SWI5 handler's `low_priority_pended_at` and
-    `service`'s own, so it resolves about 30.5 µs. It leaves out the SWI5 handler's entry latency,
+    `service`'s own. It leaves out the SWI5 handler's entry latency,
     which is interrupt-level delay (MPSL's priority-0 handlers, the priority-2 lines, PRIMASK
     sections) that slicing does not change; the PRIMASK report (Critical sections) covers the part
     that is the glue's.
 
     A check that cannot fail proves nothing, so each run ends with one control repetition, in which
     the wrapper's `step_fn` runs the provider's units back to back until the job ends: the one-shot
-    behavior. The control passes when the longest gap during its DH job is above 100 ms; whether its
-    link survives is reported, not required. A control without such a gap fails the gate: the
-    measurement would then miss a block the size of the one-shot DH.
+    behavior. The control is outside the ten repetitions' checks: its steps exceed the budget by
+    design, and its key-pair block alone, about 224 ms, is longer than the 100 ms supervision
+    timeout, so its link may drop before a DH job starts. Its condition is on its first job, the
+    key pair, which every control runs: the job's window saw a pend and its longest gap reads at
+    least 100 ms + 32 µs. Whether the link survives and a DH job runs is reported, not required. A
+    control without such a gap fails the gate: the measurement would then miss a block the size of
+    the one-shot key pair.
 
 ### Interrupts
 
@@ -453,7 +536,9 @@ Planned layout; names bind the implementation unless a review changes this doc.
     copy, store `tail`, barrier, `TASKS_START`), so a start lost to any interleaving is issued again
     on the next pass. The loop runs against a `hal.time` deadline: 16 × (128 µs + 120 µs per byte
     still missing at the start of the wait), the same 16× margin over the typical figures that
-    `hal/radio/ieee802154.zig` allows for an RNG restart (timing table). Neither waiter calls
+    `hal/radio/ieee802154.zig` allows for an RNG restart (timing table). A `hal.time` deadline
+    can expire up to one reading quantum, 32 µs, early (Timing budget); the shortest deadline, for
+    one missing byte, is about 4 ms, so the margin absorbs it. Neither waiter calls
     `service`: `rand_poll` already runs in the foreground (from `service` or an SDC call, Execution
     context), and `random_fn`'s wait is part of the host call that draws. So takes never nest, and
     the ring has one consumer at a time. Past the deadline `rand_poll` resets (it has no error return
@@ -463,9 +548,11 @@ Planned layout; names bind the implementation unless a review changes this doc.
     bytes, runs from the job's first step; a step past it ends the job with `CryptoFailed`.
   - **Size.** `pool_size` is a power of two no smaller than both the largest `rand_poll` request the
     self-test logs and the provider's largest back-to-back draw. In `negotiate` the provider draws 4
-    bytes per passkey sample, then, at the key-pair job's first step in the next poll pass, 32 per
-    key-pair candidate: usually 36 bytes back to back, more only after a rejected sample (up to 16
-    passkey samples, `smp.zig`; up to 2 key-pair candidates, as `selftest_p256` draws them). It also draws 16 bytes per nonce: one nonce per pairing for Just
+    bytes per passkey sample, back to back: usually one sample, up to 16 after rejections
+    (`smp.zig`), so 4 to 64 bytes. The key-pair job's draw is separate: its first step, in a later
+    poll pass with at least one `service` and `receive` between, takes 32 bytes for one candidate,
+    and a second candidate, only after a rejected one (as `selftest_p256` draws them), is taken by a
+    later step. It also draws 16 bytes per nonce: one nonce per pairing for Just
     Works and Numeric Comparison, and one per round for Passkey Entry's 20 rounds (Core v6.2 Vol 3
     Part H §2.3.5.6.3), each round separated by a Confirm and Random exchange on air. The self-test
     logs every `rand_poll` request size and every provider draw with the fill level it found, and
@@ -480,7 +567,9 @@ Planned layout; names bind the implementation unless a review changes this doc.
   reports the longest masked interval, measured with the DWT cycle counter around every critical
   section in the image, over the self-test and the gate runs. It reports each call site with the
   number of sections it entered and its longest; a site with none is reported as unmeasured, not
-  as short, so a path the runs never reached cannot pass for a short one. A BASEPRI section
+  as short, so a path the runs never reached cannot pass for a short one. The cycle counter is
+  enabled before the first critical section the image enters, at the start of `init`, so no
+  section is timed against a counter that was not yet running. A BASEPRI section
   that spares priority 0 is the fallback if a measurement fails.
 - **Failures reset.** The MPSL assert and SDC fault handlers return at once. Both libraries disable
   interrupts before calling them and reset the chip on return (`mpsl.h`, `sdc.h`). The glue's own
@@ -645,8 +734,8 @@ the Session's hold in the last two rows.
 | Field | Written by | Read by | Guard |
 | --- | --- | --- | --- |
 | `owner` (module) | `Ble.init` once, at step 0 | SWI5 and RNG handlers, MPSL and SDC callbacks: the only glue field they check | critical section on write; never cleared; set before any line is enabled |
-| `low_priority_pending` | SWI5 handler (set), `service` (clear) | SWI5 handler (was it clear?); `service` | atomic; cleared before the process call |
-| `low_priority_pended_at` | SWI5 handler, only when it finds the flag clear, with an RTC1 reading through `time.zig:read_unchecked` (no `time_ready` check) | `service`, after clearing a set flag | written before the flag is set (release) and read after it is cleared (acquire); the handler runs to completion above the foreground |
+| `low_priority_pending` | SWI5 handler (set), `service` (clear) | SWI5 handler (was it clear?); `service`; `low_priority_stats` and `Ble.init` step 8 (is a pend outstanding?) | atomic; cleared before the process call |
+| `low_priority_pended_at` | SWI5 handler, only when it finds the flag clear, with an RTC1 reading through `time.zig:read_unchecked` (no `time_ready` check); `Ble.init` step 8, only when it finds the flag set, with a fresh reading | `service`, after clearing a set flag; `low_priority_stats`, when it finds the flag set | the flag: the handler writes only while it is clear, the foreground only while it is set; the handler writes before setting it (release), and the foreground reads after loading it (acquire); the handler runs to completion above the foreground |
 | `entropy.bytes` (ring) | RNG handler, the slot at `head` only | take (`rand_poll`, `random_fn`, the key-pair job's draw), slots from `tail` to `head` only | the counters below: a slot is written only while outside `tail`..`head`, and read only inside it |
 | `entropy.head` | RNG handler | RNG handler; take | single writer; atomic store with release after the byte, load with acquire in the take |
 | `entropy.tail` | take | take; RNG handler (room check) | single writer; atomic store with release after the copy, load with acquire in the handler |
@@ -658,7 +747,7 @@ the Session's hold in the last two rows.
 | `reply` (one encoded event) | `send_command` | `receive` | foreground only |
 | `hfclk_requests` (count) | `hfclk_request` and `hfclk_release` | same | foreground only; the first request calls `_src_request`, the last release calls `_src_release` |
 | `pool` | SDC after `sdc_enable` | SDC | owned by the SDC for the boot |
-| provider job (`crypto.zig`: kind, `p256_job.zig` state, scalar, draw deadline) | `start_fn`, `step_fn`, `cancel_fn` | `step_fn` | foreground only; one job at a time; wiped when it ends, fails or is cancelled |
+| provider job (`crypto.zig`: kind, `p256_job.zig` state, scalar, draw deadline, last unit kind; on the C6, `smp_hardware.zig`'s `Provider`: kind, private key, peer point) | `start_fn`, `step_fn`, `cancel_fn` | `step_fn`; `last_unit` (nRF) | foreground only; one job at a time, in the caller-owned provider on both ports; wiped when it ends, fails or is cancelled |
 | `Session.held` (host, one PDU) | `receive` while the Session is in `key_pair` or `dhkey` (hold); the job's end (replay and clear); `erase_secrets` (wipe) | the replay | foreground only; at most one PDU |
 
 The fields an interrupt shares with the foreground are `owner` (read only by handlers),
@@ -704,6 +793,7 @@ in the same column.
 | `transport.send_acl` | `NotEnabled` | `NotEnabled` | run | `NotEnabled` | `NotEnabled` | unreachable |
 | `transport.receive` | `NotEnabled` | `NotEnabled` | run (services MPSL while waiting) | `NotEnabled` | `NotEnabled` | unreachable |
 | `service` | no-op | run | run | no-op | run | unreachable |
+| `low_priority_stats` | zeros, without reading the clock | run (counts an outstanding pend with its age so far) | same | zeros, without reading the clock (the RTC never started) | same as `mpsl_only` | unreachable |
 | `hfclk_request`, `hfclk_release` | `NotInitialized` | run | run | `NotInitialized` | run | unreachable |
 | `hal.time` (any call) | panic (precondition) | run | run | panic (the RTC never started) | run | unreachable |
 | `temperature` | `NotInitialized` | run | run | `NotInitialized` | run | unreachable |
@@ -728,9 +818,10 @@ providers. The C6 provider's jobs end in their first step, so on the C6 a job st
 
 | Input | `key_pair` | `dhkey` |
 | --- | --- | --- |
-| `Host.poll` step | `step_fn`: one unit; on the result, `public_key` (an initiator sends its Pairing Public Key; a responder replays the held Public Key) | `step_fn`: one unit; on the result, the nonce, `confirm` and what follows, then the held PDU's replay |
-| `step_fn` error | abort: Pairing Failed, Unspecified Reason; the pairing ends with `CryptoFailed` | abort: Pairing Failed, Invalid Parameters (an identity result) |
-| an SMP PDU other than Pairing Failed | the first is held; a second aborts with Unspecified Reason | same |
+| `Host.poll` step | `step_fn`: one unit; on the result, the state `.public_key` (an initiator first calls `Session.public_key()`, queueing its Pairing Public Key; a responder replays the held Public Key, if any) | `step_fn`: one unit; on the result, the nonce, a responder's `Session.public_key()`, `confirm` and what follows, then the held PDU's replay |
+| `step_fn` error | abort: Pairing Failed, Unspecified Reason; the pairing ends with `CryptoFailed`. The provider has already dropped the job, so `abort`'s `erase_secrets` calls `cancel_fn` on no job, a no-op | abort: Pairing Failed, Invalid Parameters (an identity result); `cancel_fn` as in `key_pair` |
+| a well-formed SMP PDU other than Pairing Failed and, at the central, Security Request | the first is held; a second aborts with Unspecified Reason | same |
+| a PDU that fails `receive_pdu`'s length or opcode check | not held: abort with Invalid Parameters (wrong length) or Command Not Supported (unknown opcode), as in any active state (`smp.zig:receive_pdu`) | same |
 | Pairing Failed from the peer | `failed`; `erase_secrets` cancels the job | same |
 | Security Request at the central | ignored, as in any state after `start` | same |
 | SMP timeout | `timed_out`; `erase_secrets` cancels the job | same |
@@ -746,15 +837,20 @@ poller; a whole P-256 job is not.
 | Quantity | Value | Source | Used in |
 | --- | --- | --- | --- |
 | `service` latency after SWI5 | target 2 ms; hard limit "a few 100 ms" | `mpsl.rst`; `mpsl.h` | slice budget; the pairing gate's longest-gap check |
-| P-256 key pair / DH as one call | about 242 ms / 250 ms, worst of the self-test's rounds; key generation and DH as `std` runs them in one call, excluding the entropy wait (the pool is filled before each timed call), with MPSL not running | `selftest_p256`, XIAO nRF52840 Sense, ReleaseSmall, timed with `hal.time` | why P-256 is sliced; the unit estimate below; the gate's control repetition |
-| Slice budget | 1 ms per `step_fn` call (one unit): half the 2 ms target | design choice from the `service` row | unit sizes; the gate's longest-step check |
+| `hal.time` reading quantum | 32 µs: one RTC1 tick (1/32768 s, about 30.5 µs) plus the 1 µs floor of the tick-to-µs conversion (`time.zig:get_time_since_boot`). A difference of two readings can fall short of the true interval by up to this much, and a deadline can expire this much early | `time.zig`; [`DRIVER_DESIGN.md`](../../DRIVER_DESIGN.md) §5 | every check below that compares a reading with a limit: an upper limit L is checked as a reading of at most L − 32 µs, a lower limit as at least L + 32 µs; deadlines carry a margin far above it |
+| P-256 key pair / DH as one call | about 239 ms / 247 ms, worst over all of the self-test's repeats; key generation and DH as `std` runs them in one call, excluding the entropy wait (the pool is filled before each timed call), with MPSL not running | `selftest_p256`, XIAO nRF52840 Sense, ReleaseSmall, timed with `hal.time` | why P-256 is sliced |
+| Slice budget | 1 ms per `step_fn` call (one unit): half the 2 ms target; checked as a reading of at most 1 ms − 32 µs | design choice from the `service` row | unit sizes; the gate's longest-step check |
 | Units per job | key pair 349, DH 363 (unit table) | `p256_job.zig`; the scalar has 64 four-bit windows | the SMP timer row |
-| Time per unit | estimate about 0.69 ms (one-shot DH ÷ 363); worst per unit kind unmeasured, reported by `selftest_p256` | the one-shot row; open question | slice budget; a unit over 1 ms is split |
-| Job wall time | unmeasured: the units plus the poll passes between them; the gate reports it | gate report | none (no deadline depends on it beyond the SMP timer) |
-| SMP timer | 30 s per procedure, restarted by each SMP command queued or received; the longest stretch with no command from one side is 712 units (a responder's key pair and DH) | Core v6.2 Vol 3 Part H §3.4 | the app polls at least every 20 ms while pairing: 712 units in under 15 s |
+| Worst time per unit kind, MPSL off | key-pair job: `add` 824 µs, `dbl` 641, `invert` 489, `encode` 153; DH job: `table` 733 µs, `add` 794, `dbl` 641, `invert` 489, `encode` 153. Readings; the worst unit's true time is at most 856 µs, 144 µs inside the budget | `selftest_p256`, same board and build, worst over all repeats | slice budget; a lower bound on the gate's figures |
+| Worst time per unit kind, in the gate | reported per unit kind by the gate's wrapper; includes MPSL's preempting handlers, whose time per connection event is unpublished (unverified) | gate report | the split rule: a kind whose worst gate step reads above 1 ms − 32 µs is split |
+| Unit time per job, MPSL off | key pair about 224 ms, DH about 234 ms: the sum of a job's unit times, averaged over the self-test's jobs | `selftest_p256` | SMP timer row (back-to-back polling) |
+| Job wall time | the unit time plus the poll passes between units; the passes are unmeasured, and the gate reports each job's wall time | gate report | none (no deadline depends on it beyond the SMP timer) |
+| SMP timer | 30 s per procedure; reset when a side queues an SMP command, and on reception only for Security Request and Pairing Request (and, should, Keypress Notification). With both sides on this host, the longest stretch in which a side queues nothing is the initiator's, 1075 units (the responder's key pair and DH, then its own DH); the responder's is 712 of its own units | Core v6.2 Vol 3 Part H §3.4 | the app's `poll` passes at most 13 ms apart while pairing: 1075 units in under 14 s, half the timer |
+| Gate thresholds | gap: reading at most 2 ms − 32 µs; step: at most 1 ms − 32 µs; control's key-pair gap: at least 100 ms + 32 µs | the quantum row | pairing gate |
 | Gate connection interval | 7.5 ms, the shortest baseline (BCV) value; Shorter Connection Intervals not enabled | Core v6.2 Vol 6 Part B §4.5.1, §4.6.50; `sdc.h` | pairing gate |
 | Gate supervision timeout | 100 ms, the minimum; must exceed (1 + latency) × interval × 2 | Core v6.2 Vol 6 Part B §4.5.2 | pairing gate; `ConnectionParameters` check |
-| Gate repetitions | ten pairings per run, plus one control repetition (the whole job in one `step_fn`) | design choice | pairing gate |
+| Gate repetitions | ten pairings per run, plus one control repetition (the whole job in one `step_fn`), outside the ten's checks | design choice | pairing gate |
+| Gate hold before `disconnect` | 200 ms after encryption, two supervision timeouts, still polling | design choice from the supervision timeout row | pairing gate: a link lost late in the pairing shows before the app's own Disconnect |
 | Drain before `CommandFailed` | until `Timeout`, at most `procedure_timeout_ms` | `host.zig` | Reply slot |
 | Priority of RADIO, RTC0, TIMER0 | 0, unshared | `mpsl.h`, `mpsl.rst` | `Ble.init` |
 | Priority of ECB | 0; vector resets | `mpsl.rst` (reserved list) | `Ble.init` |
@@ -768,7 +864,7 @@ poller; a whole P-256 job is not.
 | RNG rate | typical 120 µs per bias-corrected byte while running (t_RNG,BC), plus 128 µs once per start (t_RNG,START); no maximum published | nRF52840 PS v1.11 §6.21, as cited in `hal/radio/ieee802154.zig`; unverified here, as the product specification is not among the reviewed sources | pool refill rate; both entropy deadlines |
 | Largest `rand_poll` request | 255 bytes (`uint8_t length`) | `sdc_soc.h` | sizes the worst case below |
 | `rand_poll` wait | none when the pool holds the request; otherwise typical 128 µs + 120 µs per missing byte, about 31 ms for 255 bytes from an empty pool. The deadline is 16 × that typical figure for the missing bytes; past it the glue resets. At the 255-byte maximum that deadline is about 0.49 s, beyond the hard limit, so the pool is sized to cover the largest `rand_poll` request the self-test logs (Entropy pool, Size) | `sdc_soc.h`; the RNG row | entropy pool size; the self-test report |
-| Provider draws | 4 bytes per passkey sample from `random_fn`, more only after a rejected sample; 32 per key-pair candidate, taken by the key-pair job's first step (a second candidate only after a rejected one); 16 per nonce from `random_fn`, one per pairing, or one per round over Passkey Entry's 20 rounds, each round at least a Confirm and Random exchange on air | `smp.zig`; Core v6.2 Vol 3 Part H §2.3.5.6.3 | entropy pool size |
+| Provider draws | 4 bytes per passkey sample from `random_fn`, more only after a rejected sample; 32 per key-pair candidate, taken by the key-pair job's first step (a second candidate only after a rejected one, by a later step); 16 per nonce from `random_fn`, one per pairing, or one per round over Passkey Entry's 20 rounds, each round at least a Confirm and Random exchange on air | `smp.zig`; Core v6.2 Vol 3 Part H §2.3.5.6.3 | entropy pool size |
 | Provider `random_fn` wait | none when the pool holds the draw; otherwise as the `rand_poll` row, about 2 ms for 16 bytes from an empty pool, deadline 16 × that typical figure; past it `CryptoFailed`. A block of `service` | the RNG row | `random_fn`; pairing errors |
 | Key-pair job draw | no wait: a step that finds too few bytes in the pool returns at once and the job tries again on its next step; the deadline, 16 × (128 µs + 32 × 120 µs), about 63.5 ms, runs from the job's first step; past it `CryptoFailed` | the RNG row | the key-pair job; pairing errors |
 | `mpsl_temperature_get` | about 50 µs | `mpsl_temp.h` | `temperature` |
@@ -842,7 +938,7 @@ block, `crypto.zig` on the nRF, and the host tests' deterministic provider.
 | `Session.negotiate`, Passkey display | `random_fn` (4 bytes, rejection-sampled) | pairing feature exchange |
 | `Session.public_key`, on the peer's Pairing Public Key | `start_fn(.dh)` with the Session's private key and the peer's coordinates | phase 2 |
 | `Host.poll`, through `Session.step` | `step_fn`: null while the job runs, else the key pair or the shared X | once per `poll` pass while a job runs |
-| `Session.erase_secrets` | `cancel_fn` | every end of the procedure while a job runs |
+| `Session.erase_secrets` | `cancel_fn` | every end of the procedure while the Session is in `key_pair` or `dhkey`; never from its other states |
 | nonce for each confirm round | `random_fn` (16 bytes) | pairing |
 
 - **Correlation:** a provider holds at most one job, and a Session starts a job only in a state
@@ -855,20 +951,24 @@ block, `crypto.zig` on the nRF, and the host tests' deterministic provider.
   is cancelled; the consumer zeroes private keys and shared secrets when done.
 - **Event completeness:** a started job ends in exactly one of: a result from `step_fn`,
   `CryptoFailed` from `step_fn` (the job is then gone), or `cancel_fn`. `start_fn(.dh)` refuses a
-  peer key off the curve at once, and the Session aborts with Pairing Failed (Invalid Parameters);
+  peer key off the curve at once, on both providers (the nRF's decodes it with
+  `P256.fromSerializedAffineCoordinates`, the C6's checks it with `ecc.verify`), and the Session
+  aborts with Pairing Failed (Invalid Parameters);
   a DH whose result is the identity fails in `step_fn` the same way. A failed key-pair start or step
   and a failed `random_fn` end the pairing with the error returned to its caller.
 - **Notification:** none; the consumer steps the job.
 - **Argument rules:** `start_fn(.dh)` receives the peer's coordinates untrusted. The key-pair job
   never returns the Core v6.2 Vol 3 Part H §2.3.5.6.1 debug private key. Each key pair the consumer
-  receives is used for one pairing attempt (§2.3.6). `step_fn` and `cancel_fn` without a job are
-  contract violations (asserted); `cancel_fn` on a finished job is a no-op.
+  receives is used for one pairing attempt (§2.3.6). `step_fn` without a job is a contract
+  violation (asserted). `cancel_fn` without a job (none started, or the last one ended, failed or
+  was cancelled) is a no-op, so a Session that aborts after a failed step need not know whether
+  the provider still holds the job; the Session still calls it only from `key_pair` and `dhkey`.
 - **Blocking:** no call blocks for a whole multiplication. On the nRF, `start_fn` does no unit,
   `step_fn` runs one unit (P-256 is sliced; time per unit in the timing table), and the key-pair
   job's draw does not wait for entropy; `random_fn` waits only for bytes the entropy pool lacks, up
-  to the entropy deadline, and returns `CryptoFailed` past it (Entropy pool). The C6 provider runs
-  the ECC block's whole operation in its first `step_fn`, as its one-shot calls do today; its ECC
-  times are unmeasured.
+  to the entropy deadline, and returns `CryptoFailed` past it (Entropy pool). The C6 provider keeps
+  its job in the caller-owned `Provider` (Code map) and runs the ECC block's whole operation in
+  its first `step_fn`, as its one-shot calls do today; its ECC times are unmeasured.
 - **Unavailable:** the nRF provider's `random_fn` and `start_fn(.key_pair)` return `CryptoFailed`
   in `uninitialized` and `init_failed`, where the entropy pool was never started (Init order step
   7), rather than waiting on an RNG that is not running; the DH job needs no entropy and runs in
@@ -976,7 +1076,17 @@ injections), so a test cannot pass with its interleaving skipped.
   RTC state; and `ble: SWI5 before RTC1 starts stores a reading without the time_ready check`, in
   which the fake fires SWI5 after step 4 and before step 6, with `time_ready` false, and the
   handler stores `low_priority_pended_at` and sets the flag (it reads through `read_unchecked`; a
-  read through `get_time_since_boot` would take the panic branch).
+  read through `get_time_since_boot` would take the panic branch), and step 8 replaces that
+  reading with one taken after RTC1 started.
+- Low-priority statistics: `ble: a pend outstanding at a stats read counts in that read and again
+  in the next`, in which the fake pends SWI5 and the test reads `low_priority_stats` before
+  `service` runs (the pend counts with its age so far), then after (it counts with its whole
+  gap); `low_priority_stats` returns zeros in `uninitialized` and `init_failed` without reading
+  the clock; and, for the gate's wrapper, `ble_gate: a pend during a job's last step counts in
+  that job`, in which the fake pends SWI5 during the job's final `step_fn` and the job's window,
+  closed after the next `receive`, shows it, with the control's whole-job step showing its gap
+  the same way. The window logic sits in the gate image, but the test runs on the host against
+  the fake MPSL and a fake provider whose step pends SWI5.
 - Ownership: host tests that PPI channels 17–31 and group masks touching them are refused, and a
   compile-time test that a BLE image's `Timer` and `Rtc` lack `.timer0` and `.rtc1`.
 - Entropy pool: host tests with a fake RNG for refill, drain, a request larger than the pool, both
@@ -989,10 +1099,16 @@ injections), so a test cannot pass with its interleaving skipped.
   scalar, and the debug key vector (Spec rules).
 - Provider jobs: `crypto` host tests with a fake pool: the key-pair draw returning without a unit
   while bytes are short and failing past its deadline, the debug private key and zero drawn again,
-  an off-curve peer key refused at the DH start, and the job wiped on its end, failure and cancel.
+  an off-curve peer key refused at the DH start, the job wiped on its end, failure and cancel,
+  `cancel_fn` without a job a no-op, and `last_unit` naming each unit kind in sequence.
+- C6 provider: `selftest_ble_smp` on the ESP32-C6 checks that `start_fn(.dh)` refuses an
+  off-curve point before any step, and that two pairings in a row each run their jobs in the
+  caller-owned `Provider`.
 - Session jobs: `smp` host tests for every cell of the Session jobs table, with the deterministic
   provider set to finish after a chosen number of steps: one held PDU replayed in order, a second
-  aborting, Pairing Failed, timeout and disconnection cancelling, and `secure` refused while a job
+  aborting, a malformed or unknown PDU aborting without being held, a central's Security Request
+  ignored and not held, Pairing Failed, timeout and disconnection cancelling, a failed step
+  aborting, `cancel_fn` called only from `key_pair` and `dhkey`, and `secure` refused while a job
   runs; and `host: poll runs one job step per pass and none in a nested poll`.
 - `start_security`: `host: start_security returns after one SMP pass, and secure equals
   start_security plus its wait` (the same results for every refusal, the Session started, one
@@ -1009,9 +1125,9 @@ injections), so a test cannot pass with its interleaving skipped.
 - Off means unchanged: `scripts/image_compare.sh` in the PR.
 - On hardware (XIAO nRF52840 Sense):
   - P-256 timing: `selftest_p256` gave the timing table's one-shot figures, excluding the entropy
-    wait, which the `rand_poll` and pool rows budget. It also checks the sliced job against `std`
-    and the debug vector and reports the worst time of each unit kind (built, not yet run). It
-    calls `crypto.zig` once that exists.
+    wait, which the `rand_poll` and pool rows budget, and its worst time per unit kind and unit
+    time per job; its sliced results equal `std`'s and the debug vector holds (ran on hardware).
+    It calls `crypto.zig` once that exists.
   - Advertise and accept a connection from a PC.
   - Scan for and connect to an ESP32-C6 running the existing `ble_peripheral` example.
   - The pairing gate, both runs and their control repetitions, with the per-job figures the Gate
@@ -1029,6 +1145,7 @@ injections), so a test cannot pass with its interleaving skipped.
   yet.
 - Low-power waiting needs a deadline wake in `hal.time`; the transport polls until then.
 - The entropy pool size waits on the self-test's log of `rand_poll` requests and provider draws.
-- The worst time of each P-256 unit kind on the nRF52840 is not yet measured; a kind over the
-  1 ms slice budget is split (P-256 is sliced).
+- How much of a P-256 step's 1 ms budget MPSL's priority-0 handlers take with a link running is
+  unpublished. With MPSL off the worst unit leaves 144 µs; the gate measures each unit kind with
+  MPSL running, and a kind over the budget there is split (Slice budget).
 - 802.15.4 coexistence, as above, needs its own reviewed table changes.
