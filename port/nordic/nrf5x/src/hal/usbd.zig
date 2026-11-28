@@ -10,7 +10,9 @@ const log = std.log.scoped(.usb_dev);
 const microzig = @import("microzig");
 const cpu = microzig.cpu;
 const peripherals = microzig.chip.peripherals;
+const power_regs = peripherals.POWER;
 const usb = microzig.core.usb;
+const time = microzig.hal.time;
 
 const errata = @import("./usbd/errata.zig");
 const ep0 = @import("./usbd/ep0.zig");
@@ -53,6 +55,7 @@ const WAKE_WAIT_TURNS: u32 = 1 << 20;
 const CAUSE_SUSPEND: u32 = 1 << 8;
 const CAUSE_RESUME: u32 = 1 << 9;
 const CAUSE_USBWUALLOWED: u32 = 1 << 10;
+const CAUSE_READY: u32 = 1 << 11;
 
 // CLOCK's HFCLKSTAT (nRF52840 PS v1.1, 5.4.3.17): SRC = Xtal in bit 0, STATE = Running in
 // bit 16.
@@ -63,6 +66,17 @@ const PowerState = union(enum) {
     enabling,
     waiting_pwrrdy,
     connected,
+};
+
+// USB 2.0 §7.1.7.3 and Table 7-13 give 2.5 us as the maximum TDDIS. Two
+// HAL RTC ticks guarantee a full 32.768 kHz period even if the first read
+// lands just before a tick (nRF52840 PS v1.8, RTC, "Prescaler").
+const DETACH_HOLD_TICKS = 2;
+
+const DetachHold = union(enum) {
+    none,
+    waiting_for_disable,
+    off_since: u24,
 };
 
 const EP_Config = struct {
@@ -77,10 +91,13 @@ const EP_Config = struct {
 /// any other time". This HAL neither starts nor stops it (nrfx_usbd.c of nrfx v3.9.0 does
 /// not touch the oscillator either); it logs a warning if the oscillator is not running
 /// when it connects the pull-up.
+/// Keep RTC0 running for the disconnect interval. The default HAL initialization starts it.
+/// Poll waits for RTC0 to advance before the first enable as well as after VBUS loss.
 pub const USBD = struct {
     const Self = @This();
 
     power: PowerState = .detached,
+    detach_hold: DetachHold = .waiting_for_disable,
     configuration_generation: u32 = 0,
     /// A timed-out DMA still owns its buffer and anomaly 199 workaround. Only a system
     /// reset may recover this instance; no further peripheral tasks or buffer reuse.
@@ -203,48 +220,69 @@ pub const USBD = struct {
     /// Calls from an ISR leave all events pending and do no work. If using the USBD IRQ
     /// to notify foreground, its handler must mask the IRQ and signal the main loop;
     /// foreground calls poll before re-enabling the IRQ. Poll regularly for power changes.
+    /// Leave POWER.EVENTS_USBREMOVED pending for this poll to consume.
     pub fn poll(self: *Self, controller: anytype) void {
         comptime usb.validate_controller(@TypeOf(controller));
         if (cpu.executing_isr()) return;
-        if (self.dma.faulted) return;
 
-        if (self.power != .detached and peripherals.POWER.USBREGSTATUS.read().VBUSDETECT == .NoVbus) {
-            self.teardown();
-            self.power = .detached;
-            self.configuration_generation +%= 1;
+        const vbus_lost = self.reconcile_vbus_loss(controller);
+        if (self.dma.faulted) {
+            // Retire startup ownership without disabling a peripheral that may still own DMA.
+            if (self.power == .enabling) self.transition_power(.detached);
             return;
         }
 
         switch (self.power) {
             .detached => {
-                if (peripherals.POWER.USBREGSTATUS.read().VBUSDETECT == .VbusPresent) {
-                    errata.pre_enable();
-                    peripherals.USBD.ENABLE.write_raw(1);
-                    self.power = .enabling;
+                switch (self.detach_hold) {
+                    .none => {},
+                    .waiting_for_disable => {
+                        if (peripherals.USBD.ENABLE.raw != 0) return;
+                        self.detach_hold = .{ .off_since = time.get_rtc_ticks() };
+                        return;
+                    },
+                    .off_since => |start| {
+                        if (time.get_rtc_ticks() -% start < DETACH_HOLD_TICKS) return;
+                        self.detach_hold = .none;
+                    },
                 }
+                // ENABLE reads back as enabled until teardown completes (§6.35.13.41).
+                if (vbus_lost or peripherals.USBD.ENABLE.raw != 0) return;
+                peripherals.USBD.EVENTCAUSE.write_raw(CAUSE_READY); // W1C
+                // The host mock has no silicon-specific errata registers.
+                if (!builtin.is_test) errata.pre_enable();
+                if (builtin.is_test) testing.after_register_access(.enable_prepared);
+                if (self.reconcile_vbus_loss(controller)) {
+                    // No enable was issued, so undo the pre-enable writes.
+                    complete_enable_workaround();
+                    return;
+                }
+                peripherals.USBD.ENABLE.write_raw(1);
+                self.transition_power(.enabling);
             },
             .enabling => {
-                if (peripherals.USBD.EVENTCAUSE.read().READY == .Ready) {
-                    peripherals.USBD.EVENTCAUSE.write(.{ .READY = .Ready }); // W1C
+                if (peripherals.USBD.EVENTCAUSE.raw & CAUSE_READY != 0) {
+                    peripherals.USBD.EVENTCAUSE.write_raw(CAUSE_READY); // W1C
                     peripherals.USBD.EVENTS_USBEVENT.write_raw(0);
-                    errata.post_enable();
+                    self.transition_power(.waiting_pwrrdy);
                     // Enabled and ready: from here on the registers of 6.35.12 can be
                     // accessed. The pull-up stays off until the regulator is ready, and
                     // only endpoint 0 is enabled, whatever was left in the registers by
                     // an earlier connection or by the program that ran before this one.
                     peripherals.USBD.USBPULLUP.write_raw(0);
-                    peripherals.USBD.EPINEN.write_raw(0x01); // only EP0 IN
-                    peripherals.USBD.EPOUTEN.write_raw(0x01); // only EP0 OUT
-                    self.power = .waiting_pwrrdy;
+                    peripherals.USBD.EVENTS_USBRESET.write_raw(0);
+                    self.reset();
                 }
             },
             .waiting_pwrrdy => {
-                if (peripherals.POWER.USBREGSTATUS.read().OUTPUTRDY == .Ready) {
+                if (power_regs.USBREGSTATUS.read().OUTPUTRDY == .Ready) {
+                    if (builtin.is_test) testing.after_register_access(.regulator_ready_read);
                     // The host is about to talk to a device that cannot answer.
                     if (peripherals.CLOCK.HFCLKSTAT.raw & HFCLK_XTAL_RUNNING != HFCLK_XTAL_RUNNING)
                         log.warn("the crystal oscillator (HFXO) is not running: start it before USB", .{});
+                    if (self.reconcile_vbus_loss(controller)) return;
                     peripherals.USBD.USBPULLUP.write_raw(1);
-                    self.power = .connected;
+                    self.transition_power(.connected);
                 }
             },
             .connected => {
@@ -495,17 +533,55 @@ pub const USBD = struct {
         }
     }
 
+    /// USBREMOVED records a voltage drop even when VBUS is already back
+    /// (nRF52840 PS v1.8, §§5.3.2 and 6.35.4). Retire the old attachment
+    /// before advancing power-up on a subsequent poll.
+    fn reconcile_vbus_loss(self: *Self, controller: anytype) bool {
+        const vbus_present = power_regs.USBREGSTATUS.read().VBUSDETECT == .VbusPresent;
+        const removed = power_regs.EVENTS_USBREMOVED.raw != 0;
+        if (removed) power_regs.EVENTS_USBREMOVED.write_raw(0);
+        if (!removed and vbus_present) return false;
+        if (self.power != .detached) {
+            // A timed-out DMA still owns its buffers and the peripheral.
+            if (!self.dma.faulted) {
+                self.teardown();
+                self.detach_hold = .waiting_for_disable;
+            }
+            self.transition_power(.detached);
+            self.reset_endpoint_state();
+            self.interface.halted = .{};
+            self.interface.opened = .{};
+            self.interface.isochronous = .{};
+            self.configuration_generation +%= 1;
+            // DeviceInterface calls from this notification are inert while detached
+            // (nRF52840 PS v1.8, §6.35.12).
+            controller.on_bus_reset(&self.interface);
+        }
+        return true;
+    }
+
+    fn complete_enable_workaround() void {
+        if (builtin.is_test) {
+            testing.after_register_access(.enable_workaround_completed);
+        } else {
+            errata.post_enable();
+        }
+    }
+
+    fn transition_power(self: *Self, next: PowerState) void {
+        // State .enabling owns the startup workaround until READY or abort.
+        if (self.power == .enabling) complete_enable_workaround();
+        self.power = next;
+    }
+
+    fn endpoints_ready(self: *const Self) bool {
+        return switch (self.power) {
+            .detached, .enabling => false,
+            .waiting_pwrrdy, .connected => true,
+        };
+    }
+
     fn teardown(self: *Self) void {
-        self.interface.halted = .{};
-        self.interface.opened = .{};
-        self.interface.isochronous = .{};
-
-        // Upon VBUS removal detection, it is recommended to
-        // let on-going EasyDMA transfers finish before disabling USBD
-        //
-        // But in this case it won't happen because
-        // we busywait for ENDEP* with interrupts disabled
-
         if (self.low_power) {
             // USBPULLUP cannot be accessed in low power mode either (6.35.12), so it is
             // left alone and disabling the peripheral has to take the pull-up off the bus.
@@ -514,16 +590,12 @@ pub const USBD = struct {
             // the next connection would be out of reach.
             peripherals.USBD.LOWPOWER.write_raw(0);
             self.low_power = false;
-            peripherals.USBD.ENABLE.write_raw(0);
-            return;
-        }
-
-        // USBPULLUP cannot be accessed before READY (nRF52840 PS v1.1, 6.35.12), and until
-        // then nothing has turned the pull-up on: `poll` writes 0 at READY and 1 when the
-        // regulator is ready.
-        switch (self.power) {
-            .detached, .enabling => {},
-            .waiting_pwrrdy, .connected => peripherals.USBD.USBPULLUP.write_raw(0),
+        } else {
+            // USBPULLUP cannot be accessed before READY (nRF52840 PS v1.1, 6.35.12).
+            switch (self.power) {
+                .detached, .enabling => {},
+                .waiting_pwrrdy, .connected => peripherals.USBD.USBPULLUP.write_raw(0),
+            }
         }
         peripherals.USBD.ENABLE.write_raw(0);
     }
@@ -627,9 +699,15 @@ pub const USBD = struct {
             peripherals.USBD.SIZE.EPOUT[i].write_raw(0);
         }
 
+        self.reset_endpoint_state();
+    }
+
+    fn reset_endpoint_state(self: *Self) void {
         self.eps_in = @splat(.{});
         self.eps_out = @splat(.{});
         self.control = .{};
+        self.control_out_len = 0;
+        self.out_len = @splat(0);
         self.in_busy = @splat(false);
         self.in_pending = @splat(null);
         self.opened_in = 0;
@@ -813,6 +891,7 @@ pub const USBD = struct {
         data: []const []const u8,
     ) usb.types.PacketLength {
         const self: *Self = @fieldParentPtr("interface", itf);
+        if (!self.endpoints_ready()) return 0;
         const was_enabled = cpu.interrupt.is_enabled(.USBD);
         defer if (was_enabled and !self.dma.faulted) cpu.interrupt.enable(.USBD);
         usbd_interrupt_off();
@@ -938,11 +1017,13 @@ pub const USBD = struct {
         ep_num: usb.types.Endpoint.Num,
         data: []const []u8,
     ) usb.types.PacketLength {
+        const self: *Self = @fieldParentPtr("interface", itf);
+        if (!self.endpoints_ready()) return 0;
+
         var total_len: usize = data[0].len;
         for (data[1..]) |d| total_len += d.len;
         log.debug("ep_readv {t}: ({} bytes)", .{ ep_num, total_len });
 
-        const self: *Self = @fieldParentPtr("interface", itf);
         const was_enabled = cpu.interrupt.is_enabled(.USBD);
         defer if (was_enabled and !self.dma.faulted) cpu.interrupt.enable(.USBD);
         usbd_interrupt_off();
@@ -977,6 +1058,7 @@ pub const USBD = struct {
         len: usb.types.PacketLength,
     ) void {
         const self: *Self = @fieldParentPtr("interface", itf);
+        if (!self.endpoints_ready()) return;
         const was_enabled = cpu.interrupt.is_enabled(.USBD);
         defer if (was_enabled and !self.dma.faulted) cpu.interrupt.enable(.USBD);
         usbd_interrupt_off();
@@ -1027,6 +1109,7 @@ pub const USBD = struct {
 
     fn ep_set_stall(itf: *usb.DeviceInterface, ep: usb.types.Endpoint, action: usb.DeviceInterface.StallAction) usb.DeviceInterface.StallError!void {
         const self: *Self = @fieldParentPtr("interface", itf);
+        if (!self.endpoints_ready()) return error.Unavailable;
         const was_enabled = cpu.interrupt.is_enabled(.USBD);
         defer if (was_enabled and !self.dma.faulted) cpu.interrupt.enable(.USBD);
         usbd_interrupt_off();
@@ -1102,6 +1185,12 @@ pub const USBD = struct {
 
     fn ep_open(itf: *usb.DeviceInterface, desc: *const usb.descriptor.Endpoint) void {
         const self: *Self = @fieldParentPtr("interface", itf);
+        if (!self.endpoints_ready()) {
+            // The core wrapper records the endpoint before calling the port.
+            itf.opened.set(desc.endpoint, false);
+            itf.isochronous.set(desc.endpoint, false);
+            return;
+        }
         // Configuration init opens endpoints after poll has left low power for SETUP or reset.
         std.debug.assert(!self.low_power);
         const was_enabled = cpu.interrupt.is_enabled(.USBD);
@@ -1156,6 +1245,10 @@ pub const USBD = struct {
 
     fn ep_close_all(itf: *usb.DeviceInterface) void {
         const self: *Self = @fieldParentPtr("interface", itf);
+        // VBUS loss already retired the endpoints and recorded the generation.
+        // Core calls back here while dropping the runtime after teardown, when
+        // endpoint registers are inaccessible (nRF52840 PS v1.8, §6.35.12).
+        if (!self.endpoints_ready()) return;
         // The controller is discarding its active runtime, even if EP0 did
         // not recognize the request or the hardware can no longer be used.
         self.configuration_generation +%= 1;
@@ -1204,6 +1297,9 @@ pub const testing = if (builtin.is_test) struct {
         setup_snapshot,
         ep0_task_write,
         out_irq_restored,
+        enable_prepared,
+        enable_workaround_completed,
+        regulator_ready_read,
     };
     var on_register_access: ?*const fn (RegisterAccess) void = null;
 
@@ -1319,6 +1415,7 @@ pub const testing = if (builtin.is_test) struct {
         try std.testing.expect(!io.irq_enabled);
         try std.testing.expect(!io.irq_pending);
 
+        dev.power = .connected;
         dev.out.arrived(1);
         USBD.ep_listen(&dev.interface, .ep1, 64);
         try std.testing.expect(!io.irq_pending);
@@ -1328,7 +1425,7 @@ pub const testing = if (builtin.is_test) struct {
     pub fn late_listen() !void {
         const io = microzig.testing_io;
         io.reset();
-        var dev: USBD = .{ .interface = .{ .vtable = &USBD.vtable } };
+        var dev: USBD = .{ .interface = .{ .vtable = &USBD.vtable }, .power = .connected };
         dev.out.arrived(1);
         io.irq_enabled = true;
         USBD.ep_listen(&dev.interface, .ep1, 64);
@@ -1347,7 +1444,7 @@ pub const testing = if (builtin.is_test) struct {
         const log_level = quiet_wake_timeout_warnings();
         defer std.testing.log_level = log_level;
         io.reset();
-        var dev: USBD = .{ .interface = .{ .vtable = &USBD.vtable }, .low_power = true };
+        var dev: USBD = .{ .interface = .{ .vtable = &USBD.vtable }, .power = .connected, .low_power = true };
         // A stale readiness bit must not authorize this wake.
         peripherals.USBD.EVENTCAUSE.raw = CAUSE_USBWUALLOWED;
         try std.testing.expectEqual(null, dev.easydma_out(1));
@@ -1553,25 +1650,32 @@ pub const testing = if (builtin.is_test) struct {
         try std.testing.expectEqual(0, regs.HALTED.EPOUT[2].raw);
 
         dev.interface.halted.set(ep, true);
+        dev.interface.opened.set(ep, true);
+        dev.interface.isochronous.set(.in(.ep2), true);
         dev.low_power = true;
-        dev.teardown();
+        power_regs.EVENTS_USBREMOVED.raw = 1;
+        dev.poll(&ctl);
+        try std.testing.expectEqual(.detached, dev.power);
         try std.testing.expectError(error.NotOpen, dev.interface.ep_halt(ep));
         try std.testing.expect(!dev.interface.opened.contains(ep));
         try std.testing.expect(!dev.interface.halted.contains(ep));
+        try std.testing.expect(!dev.interface.isochronous.contains(.in(.ep2)));
     }
+
+    const ConfigurationController = usb.DeviceController(.{
+        .device_triple = .unspecified,
+        .bcd_device = .v1_00,
+        .serial = "test",
+        .device_capabilities = USBD.device_capabilities,
+    }, &.{usb.Configuration(
+        .{ .attributes = .{ .self_powered = false }, .max_current_ma = 50 },
+        .{ .serial = usb.drivers.CDC{} },
+    )});
 
     pub fn configuration_reselection() !void {
         microzig.testing_io.reset();
         var dev: USBD = .{ .interface = .{ .vtable = &USBD.vtable }, .power = .connected };
-        var ctl: usb.DeviceController(.{
-            .device_triple = .unspecified,
-            .bcd_device = .v1_00,
-            .serial = "test",
-            .device_capabilities = USBD.device_capabilities,
-        }, &.{usb.Configuration(
-            .{ .attributes = .{ .self_powered = false }, .max_current_ma = 50 },
-            .{ .serial = usb.drivers.CDC{} },
-        )}) = .init;
+        var ctl: ConfigurationController = .init;
 
         const regs = peripherals.USBD;
         regs.BREQUEST.raw = @backingInt(usb.types.SetupRequest.set_configuration);
@@ -1876,6 +1980,345 @@ test "Nordic HID OUT clear retires a packet pending when SETUP is dispatched" {
         const hid = &ctl.drivers().?.hid;
         try std.testing.expectEqualSlices(u8, &fresh, hid.receive_report_bytes() orelse return error.MissingReport);
         try std.testing.expect(hid.receive_report_bytes() == null);
+    }
+}
+
+test "poll waits for RTC0 to advance before first enabling USBD" {
+    const regs = peripherals.USBD;
+    const io = microzig.testing_io;
+    io.reset();
+    io.rtc_ticks = 42; // A stopped RTC may have a nonzero count.
+    var dev = USBD.init();
+    var ctl: testing.Ep0Recorder = .{};
+
+    dev.poll(&ctl);
+    dev.poll(&ctl);
+    try std.testing.expectEqual(.detached, dev.power);
+    try std.testing.expectEqual(0, regs.ENABLE.raw);
+    try std.testing.expectEqual(0, regs.USBPULLUP.raw);
+
+    io.rtc_ticks += 2;
+    dev.poll(&ctl);
+    try std.testing.expectEqual(.enabling, dev.power);
+    try std.testing.expectEqual(1, regs.ENABLE.raw);
+}
+
+test "device interface refuses endpoint operations before poll processes READY" {
+    const regs = peripherals.USBD;
+    const io = microzig.testing_io;
+    io.reset();
+    var dev = USBD.init();
+    var ctl: testing.Ep0Recorder = .{};
+    dev.poll(&ctl);
+    io.rtc_ticks = 2;
+    dev.poll(&ctl);
+    try std.testing.expectEqual(.enabling, dev.power);
+    regs.EVENTCAUSE.raw = CAUSE_READY;
+
+    dev.interface.ep_ack(.ep0);
+    dev.control.setup(.{ .request_type = 0x21, .request = 9, .length = 1 });
+    dev.interface.ep_listen(.ep0, 1);
+    try std.testing.expectEqual(0, dev.interface.ep_writev(.ep0, &.{"packet"}));
+    var packet: [1]u8 = undefined;
+    try std.testing.expectEqual(0, dev.interface.ep_readv(.ep0, &.{&packet}));
+    const ep = testing.cdc_desc.ep_out.endpoint;
+    dev.interface.ep_open(&testing.cdc_desc.ep_out);
+    try std.testing.expect(!dev.interface.opened.contains(ep));
+    try std.testing.expectError(error.Unavailable, USBD.ep_set_stall(&dev.interface, ep, .set));
+    USBD.ep_close_all(&dev.interface);
+
+    try std.testing.expectEqual(0, regs.TASKS_EP0STATUS.raw);
+    try std.testing.expectEqual(0, regs.TASKS_EP0RCVOUT.raw);
+    try std.testing.expectEqual(0, regs.TASKS_STARTEPIN[0].raw);
+    try std.testing.expectEqual(0, regs.EPIN[0].PTR.raw);
+    try std.testing.expectEqual(0, regs.EPOUTEN.raw);
+    try std.testing.expectEqual(0, io.stall_writes);
+    try std.testing.expect(!dev.dma.faulted);
+
+    dev.poll(&ctl);
+    try std.testing.expectEqual(.waiting_pwrrdy, dev.power);
+    try std.testing.expectEqual(1, regs.EPOUTEN.raw);
+}
+
+test "poll retires the attachment after VBUS loss even if VBUS is already back" {
+    const regs = peripherals.USBD;
+    peripherals.CLOCK.HFCLKSTAT.raw = HFCLK_XTAL_RUNNING;
+    defer peripherals.CLOCK.HFCLKSTAT.raw = 0;
+    defer power_regs.* = .{};
+    for ([_]bool{ true, false }) |vbus_returned| {
+        microzig.testing_io.reset();
+        var dev = USBD.init();
+        var ctl: testing.ConfigurationController = .init;
+        dev.poll(&ctl);
+        microzig.testing_io.rtc_ticks = 2;
+        dev.poll(&ctl);
+        regs.EVENTCAUSE.raw = CAUSE_READY;
+        dev.poll(&ctl);
+        dev.poll(&ctl);
+        try std.testing.expect(dev.is_connected());
+        regs.BREQUEST.raw = @backingInt(usb.types.SetupRequest.set_configuration);
+        regs.WVALUEL.raw = 1;
+        regs.EVENTS_EP0SETUP.raw = 1;
+        dev.poll(&ctl);
+        try std.testing.expect(ctl.drivers() != null);
+        const generation = dev.get_configuration_generation();
+
+        // Leave stale endpoint ownership and a SET_CONFIGURATION in the old attachment.
+        dev.in_pending[1] = 4;
+        dev.in_busy[1] = true;
+        dev.out.arrived(1);
+        regs.EPINEN.raw = 0x03;
+        regs.EPOUTEN.raw = 0x03;
+        regs.EPIN[1].MAXCNT.raw = 4;
+        regs.EVENTS_EP0SETUP.raw = 1;
+        regs.EVENTS_EP0DATADONE.raw = 1;
+        regs.EVENTS_EPDATA.raw = 1;
+        power_regs.EVENTS_USBREMOVED.raw = @intFromBool(vbus_returned);
+        power_regs.USBREGSTATUS.VBUSDETECT = if (vbus_returned) .VbusPresent else .NoVbus;
+        power_regs.USBREGSTATUS.OUTPUTRDY = .NotReady;
+        dev.poll(&ctl);
+        try std.testing.expectEqual(.detached, dev.power);
+        try std.testing.expect(ctl.drivers() == null);
+        try std.testing.expectEqual(0, power_regs.EVENTS_USBREMOVED.raw);
+        try std.testing.expectEqual(0, regs.USBPULLUP.raw);
+        try std.testing.expectEqual(0, regs.ENABLE.raw);
+        // The core reset callback must not touch endpoint MMIO after disable.
+        try std.testing.expectEqual(0x03, regs.EPINEN.raw);
+        try std.testing.expectEqual(generation +% 1, dev.get_configuration_generation());
+        try std.testing.expectEqual(null, dev.in_pending[1]);
+        try std.testing.expect(!dev.in_busy[1]);
+        try std.testing.expect(!dev.out.waiting[1]);
+
+        power_regs.USBREGSTATUS.VBUSDETECT = .VbusPresent;
+        microzig.testing_io.rtc_ticks +%= 2;
+        dev.poll(&ctl);
+        try std.testing.expectEqual(.enabling, dev.power);
+        dev.poll(&ctl);
+        try std.testing.expectEqual(.enabling, dev.power);
+        try std.testing.expectEqual(0, regs.USBPULLUP.raw);
+
+        regs.EVENTCAUSE.raw = CAUSE_READY;
+        dev.poll(&ctl);
+        try std.testing.expectEqual(.waiting_pwrrdy, dev.power);
+        try std.testing.expectEqual(1, regs.EPINEN.raw);
+        try std.testing.expectEqual(1, regs.EPOUTEN.raw);
+        try std.testing.expectEqual(0, regs.EPIN[1].MAXCNT.raw);
+        try std.testing.expectEqual(0, regs.EVENTS_EP0SETUP.raw);
+        try std.testing.expectEqual(0, regs.EVENTS_EP0DATADONE.raw);
+        try std.testing.expectEqual(0, regs.EVENTS_EPDATA.raw);
+        dev.poll(&ctl);
+        try std.testing.expect(!dev.is_connected());
+        try std.testing.expectEqual(0, regs.USBPULLUP.raw);
+
+        power_regs.USBREGSTATUS.OUTPUTRDY = .Ready;
+        dev.poll(&ctl);
+        try std.testing.expect(dev.is_connected());
+        try std.testing.expectEqual(1, regs.USBPULLUP.raw);
+        dev.poll(&ctl);
+        try std.testing.expect(ctl.drivers() == null);
+        try std.testing.expectEqual(generation +% 1, dev.get_configuration_generation());
+        try std.testing.expectEqual(0, regs.TASKS_STARTEPIN[1].raw);
+    }
+}
+
+test "poll holds the pull-up off for two RTC ticks after disable completes" {
+    const regs = peripherals.USBD;
+    const io = microzig.testing_io;
+    io.reset();
+    defer power_regs.* = .{};
+    peripherals.CLOCK.HFCLKSTAT.raw = HFCLK_XTAL_RUNNING;
+    defer peripherals.CLOCK.HFCLKSTAT.raw = 0;
+    var dev = USBD.init();
+    var ctl: testing.ConfigurationController = .init;
+
+    dev.poll(&ctl);
+    io.rtc_ticks = 2;
+    dev.poll(&ctl);
+    regs.EVENTCAUSE.raw = CAUSE_READY;
+    dev.poll(&ctl);
+    dev.poll(&ctl);
+    try std.testing.expect(dev.is_connected());
+
+    // VBUS and the regulator are already ready again when poll sees the removal.
+    io.defer_usbd_disable = true;
+    power_regs.EVENTS_USBREMOVED.raw = 1;
+    dev.poll(&ctl);
+    try std.testing.expectEqual(0, regs.USBPULLUP.raw);
+
+    // Model ENABLE reading back as enabled while hardware finishes disabling.
+    try std.testing.expectEqual(1, regs.ENABLE.raw);
+    io.rtc_ticks = 3;
+    dev.poll(&ctl);
+    try std.testing.expectEqual(0, regs.USBPULLUP.raw);
+
+    io.defer_usbd_disable = false;
+    regs.ENABLE.raw = 0;
+    io.rtc_ticks = std.math.maxInt(u24);
+    dev.poll(&ctl);
+    regs.EVENTCAUSE.raw = CAUSE_READY;
+    dev.poll(&ctl);
+    dev.poll(&ctl);
+    try std.testing.expect(!dev.is_connected());
+    try std.testing.expectEqual(0, regs.USBPULLUP.raw);
+
+    io.rtc_ticks = 0;
+    dev.poll(&ctl);
+    try std.testing.expectEqual(0, regs.ENABLE.raw);
+    try std.testing.expectEqual(0, regs.USBPULLUP.raw);
+
+    io.rtc_ticks = 1;
+    dev.poll(&ctl);
+    try std.testing.expectEqual(1, regs.ENABLE.raw);
+    try std.testing.expectEqual(0, regs.USBPULLUP.raw);
+    regs.EVENTCAUSE.raw = CAUSE_READY;
+    dev.poll(&ctl);
+    dev.poll(&ctl);
+    try std.testing.expect(dev.is_connected());
+    try std.testing.expectEqual(1, regs.USBPULLUP.raw);
+}
+
+test "device interface ignores endpoint operations from the detach callback" {
+    const regs = peripherals.USBD;
+    const io = microzig.testing_io;
+    const Controller = struct {
+        resets: usize = 0,
+        written: usb.types.PacketLength = 0,
+        unavailable_stall_actions: usize = 0,
+
+        pub fn on_bus_reset(self: *@This(), itf: *usb.DeviceInterface) void {
+            self.resets += 1;
+            itf.ep_open(&testing.cdc_desc.ep_out);
+            const out_ep = testing.cdc_desc.ep_out.endpoint.num;
+            for ([_]usb.DeviceInterface.StallAction{ .set, .clear, .clear_and_retire_out }) |action| {
+                USBD.ep_set_stall(itf, .out(out_ep), action) catch |err| switch (err) {
+                    error.Unavailable => self.unavailable_stall_actions += 1,
+                    else => {},
+                };
+            }
+            itf.ep_ack(.ep0);
+            self.written = itf.ep_writev(.ep0, &.{"packet"});
+            itf.ep_listen(out_ep, 64);
+        }
+
+        pub fn on_setup_req(_: *@This(), _: *usb.DeviceInterface, _: *const usb.types.SetupPacket) void {}
+        pub fn on_buffer(_: *@This(), _: *usb.DeviceInterface, comptime _: usb.types.Endpoint) void {}
+    };
+
+    io.reset();
+    io.dma_ready = true;
+    defer power_regs.* = .{};
+    power_regs.USBREGSTATUS.VBUSDETECT = .NoVbus;
+    var dev: USBD = .{ .interface = .{ .vtable = &USBD.vtable }, .power = .connected };
+    var ctl: Controller = .{};
+    regs.ENABLE.raw = 1;
+    regs.USBPULLUP.raw = 1;
+    regs.EPOUTEN.raw = 1;
+    dev.poll(&ctl);
+
+    try std.testing.expectEqual(1, ctl.resets);
+    try std.testing.expectEqual(.detached, dev.power);
+    try std.testing.expectEqual(0, regs.ENABLE.raw);
+    try std.testing.expectEqual(1, regs.EPOUTEN.raw);
+    try std.testing.expectEqual(0, regs.TASKS_EP0STATUS.raw);
+    try std.testing.expectEqual(0, regs.TASKS_STARTEPIN[0].raw);
+    try std.testing.expectEqual(0, ctl.written);
+    try std.testing.expectEqual(3, ctl.unavailable_stall_actions);
+    try std.testing.expectEqual(0, io.stall_writes);
+    try std.testing.expect(!dev.interface.opened.contains(testing.cdc_desc.ep_out.endpoint));
+    try std.testing.expectEqual(out_flow.Flow{}, dev.out);
+}
+
+test "poll reconciles removal before enabling USBD or the pull-up" {
+    const regs = peripherals.USBD;
+    peripherals.CLOCK.HFCLKSTAT.raw = HFCLK_XTAL_RUNNING;
+    defer peripherals.CLOCK.HFCLKSTAT.raw = 0;
+    defer power_regs.* = .{};
+
+    inline for (.{ testing.RegisterAccess.enable_prepared, .regulator_ready_read }) |boundary| {
+        const Inject = struct {
+            fn remove(access: testing.RegisterAccess) void {
+                if (access == boundary) power_regs.EVENTS_USBREMOVED.raw = 1;
+            }
+        };
+        microzig.testing_io.reset();
+        var dev = USBD.init();
+        var ctl: testing.ConfigurationController = .init;
+
+        dev.poll(&ctl);
+        microzig.testing_io.rtc_ticks = 2;
+        if (boundary == .regulator_ready_read) {
+            dev.poll(&ctl);
+            regs.EVENTCAUSE.raw = CAUSE_READY;
+            dev.poll(&ctl);
+            try std.testing.expectEqual(.waiting_pwrrdy, dev.power);
+        }
+        {
+            testing.on_register_access = Inject.remove;
+            defer testing.on_register_access = null;
+            dev.poll(&ctl);
+        }
+        try std.testing.expectEqual(0, power_regs.EVENTS_USBREMOVED.raw);
+        try std.testing.expectEqual(.detached, dev.power);
+        try std.testing.expect(!dev.is_connected());
+        try std.testing.expectEqual(0, regs.ENABLE.raw);
+        try std.testing.expectEqual(0, regs.USBPULLUP.raw);
+        try std.testing.expectEqual(null, ctl.drivers());
+
+        if (boundary == .regulator_ready_read) {
+            dev.poll(&ctl); // Observe disable completion and start the hold.
+            microzig.testing_io.rtc_ticks +%= 2;
+        }
+        dev.poll(&ctl);
+        try std.testing.expectEqual(.enabling, dev.power);
+        try std.testing.expectEqual(0, regs.USBPULLUP.raw);
+    }
+}
+
+test "poll completes the enable workaround when removal or a DMA fault aborts startup" {
+    const regs = peripherals.USBD;
+    const Inject = struct {
+        var completions: usize = 0;
+
+        fn record(access: testing.RegisterAccess) void {
+            if (access == .enable_workaround_completed) completions += 1;
+        }
+    };
+    testing.on_register_access = Inject.record;
+    defer testing.on_register_access = null;
+
+    const cases = [_]struct { removed: bool, faulted: bool, ready_latched: bool }{
+        .{ .removed = true, .faulted = false, .ready_latched = false },
+        .{ .removed = true, .faulted = false, .ready_latched = true },
+        .{ .removed = true, .faulted = true, .ready_latched = true },
+        .{ .removed = false, .faulted = true, .ready_latched = false },
+    };
+    for (cases) |case| {
+        microzig.testing_io.reset();
+        Inject.completions = 0;
+        var dev = USBD.init();
+        var ctl: testing.Ep0Recorder = .{};
+
+        dev.poll(&ctl);
+        microzig.testing_io.rtc_ticks = 2;
+        dev.poll(&ctl);
+        try std.testing.expectEqual(.enabling, dev.power);
+        try std.testing.expectEqual(1, regs.ENABLE.raw);
+        try std.testing.expectEqual(0, Inject.completions);
+
+        // VBUS has already returned, and READY may have latched before removal.
+        if (case.ready_latched) regs.EVENTCAUSE.raw = CAUSE_READY;
+        power_regs.EVENTS_USBREMOVED.raw = @intFromBool(case.removed);
+        dev.dma.faulted = case.faulted;
+        dev.poll(&ctl);
+
+        try std.testing.expectEqual(.detached, dev.power);
+        try std.testing.expectEqual(@as(u32, @intFromBool(case.faulted)), regs.ENABLE.raw);
+        try std.testing.expectEqual(0, regs.USBPULLUP.raw);
+        try std.testing.expectEqual(0, power_regs.EVENTS_USBREMOVED.raw);
+        try std.testing.expectEqual(@as(usize, @intFromBool(case.removed)), ctl.resets);
+        try std.testing.expectEqual(case.faulted, dev.dma.faulted);
+        dev.poll(&ctl);
+        try std.testing.expectEqual(1, Inject.completions);
     }
 }
 
