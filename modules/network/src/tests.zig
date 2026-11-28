@@ -241,3 +241,99 @@ test "RX rejects ranges that extend past the pbuf" {
     try testing.expectError(error.InvalidPbufHead, nic.poll());
     try testing.expectEqual(used, pool.*.used);
 }
+
+fn fill_pattern(pbuf: *lwip.pbuf, start: u8) void {
+    const bytes = @as([*]u8, @ptrCast(pbuf.payload.?))[0..pbuf.len];
+    for (bytes, 0..) |*b, i| b.* = start +% @as(u8, @truncate(i));
+}
+
+fn expect_sent_frame(test_link: *const TestLink, frame: *lwip.pbuf, in_place: bool) !void {
+    var expected: [lwip.PBUF_POOL_BUFSIZE]u8 = undefined;
+    const len = lwip.pbuf_copy_partial(frame, &expected, frame.tot_len, 0);
+    try testing.expectEqual(@as(usize, headroom) + len, test_link.last_len);
+    try testing.expectEqualSlices(u8, expected[0..len], test_link.last[headroom..test_link.last_len]);
+    const exposed = @intFromPtr(frame.payload) - headroom;
+    try testing.expectEqual(in_place, test_link.last_ptr == exposed);
+    // The CYW43439 driver casts the buffer to words.
+    try testing.expect(std.mem.isAligned(test_link.last_ptr, 4));
+}
+
+const PbufView = struct { payload: ?*anyopaque, len: u16, tot_len: u16 };
+
+fn view(pbuf: *const lwip.pbuf) PbufView {
+    return .{ .payload = pbuf.payload, .len = pbuf.len, .tot_len = pbuf.tot_len };
+}
+
+test "TX returns the caller's pbuf unchanged" {
+    try init_stack();
+    var test_link: TestLink = .{};
+    var nic: net.Interface = .{ .link = test_link.link() };
+    try nic.init(test_mac, no_ipv4);
+    defer lwip.netif_remove(&nic.netif);
+    const linkoutput = nic.netif.linkoutput.?;
+    const pool = lwip.lwip_stats.memp[lwip.MEMP_PBUF_POOL];
+    const used = pool.*.used;
+
+    // A single pbuf whose headroom starts word-aligned is sent in place.
+    const roomy: *lwip.pbuf = lwip.pbuf_alloc(lwip.PBUF_RAW, headroom + 60, lwip.PBUF_RAM) orelse return error.OutOfMemory;
+    defer _ = lwip.pbuf_free(roomy);
+    try testing.expectEqual(0, lwip.pbuf_remove_header(roomy, headroom));
+    fill_pattern(roomy, 1);
+    const roomy_before = view(roomy);
+    try testing.expectEqual(lwip.ERR_OK, linkoutput(&nic.netif, roomy));
+    try testing.expectEqual(roomy_before, view(roomy));
+    try expect_sent_frame(&test_link, roomy, true);
+
+    // lwIP aligns a PBUF_RAW_TX payload, so exposing the 22-byte headroom
+    // leaves the frame misaligned and it is copied.
+    const raw_tx: *lwip.pbuf = lwip.pbuf_alloc(lwip.PBUF_RAW_TX, 60, lwip.PBUF_RAM) orelse return error.OutOfMemory;
+    defer _ = lwip.pbuf_free(raw_tx);
+    try testing.expect(!std.mem.isAligned(@intFromPtr(raw_tx.payload) - headroom, 4));
+    fill_pattern(raw_tx, 5);
+    const raw_tx_before = view(raw_tx);
+    try testing.expectEqual(lwip.ERR_OK, linkoutput(&nic.netif, raw_tx));
+    try testing.expectEqual(raw_tx_before, view(raw_tx));
+    try expect_sent_frame(&test_link, raw_tx, false);
+    try testing.expectEqual(used, pool.*.used);
+
+    // A pbuf without headroom is copied.
+    const tight: *lwip.pbuf = lwip.pbuf_alloc(lwip.PBUF_RAW, 60, lwip.PBUF_RAM) orelse return error.OutOfMemory;
+    defer _ = lwip.pbuf_free(tight);
+    fill_pattern(tight, 2);
+    const tight_before = view(tight);
+    try testing.expectEqual(lwip.ERR_OK, linkoutput(&nic.netif, tight));
+    try testing.expectEqual(tight_before, view(tight));
+    try expect_sent_frame(&test_link, tight, false);
+    try testing.expectEqual(used, pool.*.used);
+
+    // A chain is copied, and neither segment changes.
+    const head: *lwip.pbuf = lwip.pbuf_alloc(lwip.PBUF_RAW_TX, 20, lwip.PBUF_RAM) orelse return error.OutOfMemory;
+    const tail: *lwip.pbuf = lwip.pbuf_alloc(lwip.PBUF_RAW, 40, lwip.PBUF_RAM) orelse {
+        _ = lwip.pbuf_free(head);
+        return error.OutOfMemory;
+    };
+    lwip.pbuf_cat(head, tail);
+    defer _ = lwip.pbuf_free(head);
+    fill_pattern(head, 3);
+    fill_pattern(tail, 4);
+    const head_before = view(head);
+    const tail_before = view(tail);
+    try testing.expectEqual(lwip.ERR_OK, linkoutput(&nic.netif, head));
+    try testing.expectEqual(head_before, view(head));
+    try testing.expectEqual(tail_before, view(tail));
+    try expect_sent_frame(&test_link, head, false);
+    try testing.expectEqual(used, pool.*.used);
+
+    // Copy allocation failure also leaves the chain unchanged.
+    var held: [lwip.PBUF_POOL_SIZE]*lwip.pbuf = undefined;
+    var count: usize = 0;
+    defer for (held[0..count]) |pbuf| {
+        _ = lwip.pbuf_free(pbuf);
+    };
+    while (count < held.len) : (count += 1) {
+        held[count] = lwip.pbuf_alloc(lwip.PBUF_RAW, 1, lwip.PBUF_POOL) orelse break;
+    }
+    try testing.expectEqual(lwip.ERR_MEM, linkoutput(&nic.netif, head));
+    try testing.expectEqual(head_before, view(head));
+    try testing.expectEqual(tail_before, view(tail));
+}
