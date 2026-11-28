@@ -401,12 +401,36 @@ pub fn is_valid(self: DateTime) Error!void {
     return;
 }
 
-/// Create a DateTime from a timestamp in milliseconds since the epoch
-/// 1970-01-01 00:00:00 UTC
-pub fn from_timestamp(in_time: u64) DateTime {
-    // Hours minutes and seconds are easy
+const last_representable: DateTime = .{
+    .year = std.math.maxInt(u16),
+    .month = 12,
+    .day = 31,
+    .hour = 23,
+    .minute = 59,
+    .second = 59,
+    .millisecond = 999,
+};
 
-    var input = in_time;
+// A westward timezone can display a date in 1969 for an instant after the Unix epoch.
+// Even the largest offset representable by Timezone is less than a year.
+const calendar_start_year = 1969;
+const epoch_from_calendar_start = 365 * 24 * 60 * 60 * 1000;
+
+/// Create a DateTime from milliseconds since 1970-01-01 00:00:00 UTC.
+/// Timestamps past the end of year 65535 saturate to the last representable date and time.
+pub fn from_timestamp(in_time: u64) DateTime {
+    return from_timestamp_in_timezone(in_time, .UTC) orelse last_representable;
+}
+
+fn shift_timestamp(value: u64, delta: i64) ?u64 {
+    return if (delta < 0)
+        std.math.sub(u64, value, @abs(delta)) catch null
+    else
+        std.math.add(u64, value, @intCast(delta)) catch null;
+}
+
+fn from_timestamp_in_timezone(in_time: u64, timezone: Timezone) ?DateTime {
+    var input = shift_timestamp(in_time, epoch_from_calendar_start + Timezone.UTC.offset(timezone)) orelse return null;
 
     const millisecond = input % 1_000;
     input /= 1_000;
@@ -420,35 +444,23 @@ pub fn from_timestamp(in_time: u64) DateTime {
     // The rest are a bit trickier
 
     var day = input;
-    var year: u12 = 1970;
+    var year: u16 = calendar_start_year;
 
-    while (day >= 365) {
-        day -= 365;
-        if (is_leap_year(year)) {
-            day -= 1;
-        }
-        year += 1;
+    while (true) {
+        const days_in_year: u16 = if (is_leap_year(year)) 366 else 365;
+        if (day < days_in_year) break;
+        day -= days_in_year;
+        year = std.math.add(u16, year, 1) catch return null;
     }
 
     // Now we need to find the month
     var month: u4 = 1;
 
     while (true) {
-        switch (month) {
-            1, 3, 5, 7, 8, 10, 12 => if (day >= 31) {
-                day -= 31;
-                month += 1;
-            } else break,
-            4, 6, 9, 11 => if (day >= 30) {
-                day -= 30;
-                month += 1;
-            } else break,
-            2 => if (day >= if (is_leap_year(year)) @as(u5, 29) else @as(u5, 28)) {
-                day -= if (is_leap_year(year)) 29 else 28;
-                month += 1;
-            } else break,
-            else => unreachable,
-        }
+        const days = days_in_month(year, month);
+        if (day < days) break;
+        day -= days;
+        month += 1;
     }
 
     return .{
@@ -459,6 +471,7 @@ pub fn from_timestamp(in_time: u64) DateTime {
         .minute = @intCast(minute),
         .second = @intCast(second),
         .millisecond = @intCast(millisecond),
+        .timezone = timezone,
     };
 }
 
@@ -940,4 +953,49 @@ test "Boundary Conditions - Feb/Mar - Leap Year" {
     try std.testing.expect(dt.millisecond == 0);
 
     try std.testing.expect(try dt.timestamp() == ts + 1 + 24 * 60 * 60 * 1000);
+}
+
+test "from_timestamp handles the last day of a leap year" {
+    const last_day: DateTime = .{
+        .year = 2024,
+        .month = 12,
+        .day = 31,
+        .hour = 23,
+        .minute = 59,
+        .second = 59,
+        .millisecond = 999,
+    };
+    const ts = try last_day.timestamp();
+    try std.testing.expectEqual(last_day, DateTime.from_timestamp(ts));
+    const next = DateTime.from_timestamp(ts + 1);
+    try std.testing.expectEqual(2025, next.year);
+    try std.testing.expectEqual(1, next.month);
+    try std.testing.expectEqual(1, next.day);
+}
+
+test "from_timestamp handles the full year range" {
+    const year_4096: DateTime = .{
+        .year = 4096,
+        .month = 1,
+        .day = 1,
+        .hour = 0,
+        .minute = 0,
+        .second = 0,
+        .millisecond = 0,
+    };
+    try std.testing.expectEqual(year_4096, DateTime.from_timestamp(try year_4096.timestamp()));
+
+    const last: DateTime = .{
+        .year = std.math.maxInt(u16),
+        .month = 12,
+        .day = 31,
+        .hour = 23,
+        .minute = 59,
+        .second = 59,
+        .millisecond = 999,
+    };
+    const ts = try last.timestamp();
+    try std.testing.expectEqual(last, DateTime.from_timestamp(ts));
+    try std.testing.expectEqual(last, DateTime.from_timestamp(ts + 1));
+    try std.testing.expectEqual(last, DateTime.from_timestamp(std.math.maxInt(u64)));
 }

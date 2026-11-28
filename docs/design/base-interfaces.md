@@ -32,7 +32,9 @@ the bus from selection through deselection. Check the adapter's timeout scope an
   boot. `sleep_us` uses the blocking hook or polls a deadline, so keep the clock
   advancing in the caller's context. A saved `Timeout` borrows the clock through its handle.
   `Timeout.diff` samples the clock once and returns zero at or after the deadline.
-- `drivers/src/base/DateTime.zig:from_timestamp` converts epoch milliseconds to a calendar value formatted in caller storage.
+- `drivers/src/base/DateTime.zig:from_timestamp` converts Unix epoch milliseconds to UTC
+  from `1970-01-01T00:00:00.000Z` through `65535-12-31T23:59:59.999Z`, saturating at the
+  upper bound. Formatting uses caller storage.
 - `drivers/src/base/DatagramDevice.zig:VTable` has optional connect and disconnect hooks.
   They default to no-ops. Pair a successful connect with disconnect when using device
   selection. Absent slots return `Unsupported`. Read returns a count and on `BufferOverrun`
@@ -138,6 +140,8 @@ count fits `CNTR.NDT` in the port's register definitions.
 - Epoch and timezone conversion, formatting and boundaries use "DateTime-Conversion", "TimeZone-Compare",
   "DateTime to string", "Boundary Conditions - Year", "Boundary Conditions - Feb/Mar - Non-Leap Year"
   and "Boundary Conditions - Feb/Mar - Leap Year" in `drivers/src/base/DateTime.zig`.
+  The final day of a leap year and upper-bound saturation use "from_timestamp handles the last day of a leap year"
+  and "from_timestamp handles the full year range".
 - Direction and levels use "TestDevice" in `drivers/src/base/Digital_IO.zig`. Input consumers use
   "DebouncedButton" in `drivers/src/input/debounced_button.zig`, "RotaryEncoder" in
   `drivers/src/input/rotary_encoder.zig` and "KeyboardMatrix" in `drivers/src/input/keyboard_matrix.zig`.
@@ -159,7 +163,6 @@ count fits `CNTR.NDT` in the port's register definitions.
 - `port/microchip/atmega/src/hals/atmega328p/drivers.zig:SPI_DatagramDevice` waits without a timeout.
 - `port/wch/ch32v/src/hals/time.zig:get_time_since_boot` can read a torn `u64` on RV32 when the TIM2 interrupt increments it across a low-word rollover. ([#78](https://github.com/valthon/microzig/issues/78))
 - `port/stmicro/stm32/src/hals/common/systick.zig:get_time_since_boot` can go backwards when it reads a reloaded counter before the pending SysTick interrupt advances the wrap count. ([#77](https://github.com/valthon/microzig/issues/77))
-- `drivers/src/base/DateTime.zig:from_timestamp` can underflow on the final day of a leap year and overflow its 12-bit year counter on large timestamps. ([#75](https://github.com/valthon/microzig/issues/75))
 - `drivers/src/base/DateTime.zig:offset` casts a negative offset to an unsigned addend even when it passes the underflow check. ([#75](https://github.com/valthon/microzig/issues/75))
 - `drivers/src/base/DatagramDevice.zig:TestDevice.writev_then_readv` discards a short read count and can report success with unfilled RX bytes. ([#75](https://github.com/valthon/microzig/issues/75))
 - `drivers/src/base/I2C_Device.zig:TestDevice.writev_then_readv` discards a short read count and can report success with unfilled RX bytes. ([#75](https://github.com/valthon/microzig/issues/75))
