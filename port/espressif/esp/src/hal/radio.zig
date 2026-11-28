@@ -282,6 +282,7 @@ test {
     _ = osi;
     _ = phy_i2c;
     _ = @import("radio/ble/npl.zig");
+    _ = @import("radio/ble/os_mempool.zig");
     _ = @import("radio/coex.zig");
     _ = @import("radio/coex_abi.zig");
     _ = @import("radio/coex_timer_wait.zig");

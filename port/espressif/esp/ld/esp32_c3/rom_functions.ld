@@ -1,3 +1,7 @@
+/* Wi-Fi, coexistence and PHY bindings follow ESP-IDF v6.1 components/esp_rom/esp32c3/ld
+   (esp32c3.rom.ld, esp32c3.rom.eco3.ld): ROM functions the radio libraries replace stay
+   commented out, so the library versions link. */
+
 /**
  * ROM APIs
  */
@@ -1702,7 +1706,7 @@ hal_mac_tx_get_blockack = 0x400015d0;
 /* hal_mac_tx_set_ppdu = 0x400015d4;*/
 ic_get_trc = 0x400015d8;
 /* ic_mac_deinit = 0x400015dc; */
-ic_mac_init = 0x400015e0;
+/* ic_mac_init = 0x400015e0; */
 ic_interface_enabled = 0x400015e4;
 is_lmac_idle = 0x400015e8;
 /*lmacAdjustTimestamp = 0x400015ec;*/
@@ -1733,13 +1737,13 @@ pm_disable_sleep_delay_timer = 0x40001650;
 /*pm_dream = 0x40001654;*/
 pm_mac_wakeup = 0x40001658;
 pm_mac_sleep = 0x4000165c;
-pm_enable_active_timer = 0x40001660;
+//pm_enable_active_timer = 0x40001660;
 pm_enable_sleep_delay_timer = 0x40001664;
 pm_local_tsf_process = 0x40001668;
-pm_set_beacon_filter = 0x4000166c;
-pm_is_in_wifi_slice_threshold = 0x40001670;
+//pm_set_beacon_filter = 0x4000166c;
+/*pm_is_in_wifi_slice_threshold = 0x40001670;*/
 pm_is_waked = 0x40001674;
-pm_keep_alive = 0x40001678;
+/*pm_keep_alive = 0x40001678;*/
 /* pm_on_beacon_rx = 0x4000167c; */
 pm_on_data_rx = 0x40001680;
 pm_on_tbtt = 0x40001684;
@@ -1764,7 +1768,7 @@ ppEnqueueTxDone = 0x400016cc;
 ppGetTxQFirstAvail_Locked = 0x400016d0;
 ppGetTxframe = 0x400016d4;
 ppProcessRxPktHdr = 0x400016e0;
-ppProcessTxQ = 0x400016e4;
+/*ppProcessTxQ = 0x400016e4;*/
 ppRecordBarRRC = 0x400016e8;
 lmacRequestTxopQueue = 0x400016ec;
 lmacReleaseTxopQueue = 0x400016f0;
@@ -1774,18 +1778,18 @@ ppResortTxAMPDU = 0x400016fc;
 ppResumeTxAMPDU = 0x40001700;
 /* ppRxFragmentProc = 0x40001704; */
 /* ppRxPkt = 0x40001708; */
-ppRxProtoProc = 0x4000170c;
+/* ppRxProtoProc = 0x4000170c; */
 ppSearchTxQueue = 0x40001710;
 ppSearchTxframe = 0x40001714;
 ppSelectNextQueue = 0x40001718;
 ppSubFromAMPDU = 0x4000171c;
 ppTask = 0x40001720;
-ppTxPkt = 0x40001724;
+//ppTxPkt = 0x40001724;
 ppTxProtoProc = 0x40001728;
 ppTxqUpdateBitmap = 0x4000172c;
 /*pp_coex_tx_request = 0x40001730;*/
 pp_hdrsize = 0x40001734;
-pp_post = 0x40001738;
+//pp_post = 0x40001738;
 pp_process_hmac_waiting_txq = 0x4000173c;
 rcGetAmpduSched = 0x40001740;
 rcUpdateRxDone = 0x40001744;
@@ -1802,7 +1806,7 @@ rcSetTxAmpduLimit = 0x4000176c;
 rcUpdateAckSnr = 0x40001774;
 /*rcUpdateRate = 0x40001778;*/
 /* rcUpdateTxDone = 0x4000177c; */
-rcUpdateTxDoneAmpdu2 = 0x40001780;
+/* rcUpdateTxDoneAmpdu2 = 0x40001780;*/
 rcUpSched = 0x40001784;
 rssi_margin = 0x40001788;
 rx11NRate2AMPDULimit = 0x4000178c;
@@ -1903,8 +1907,8 @@ ampdu_dispatch_as_many_as_possible = 0x4000182c;
 ampdu_dispatch_movement = 0x40001830;
 ampdu_dispatch_upto = 0x40001834;
 chm_is_at_home_channel = 0x40001838;
-cnx_node_is_existing = 0x4000183c;
-cnx_node_search = 0x40001840;
+/*cnx_node_is_existing = 0x4000183c;*/
+/*cnx_node_search = 0x40001840;*/
 ic_ebuf_recycle_rx = 0x40001844;
 ic_ebuf_recycle_tx = 0x40001848;
 ic_reset_rx_ba = 0x4000184c;
@@ -1965,7 +1969,7 @@ coex_hw_timer_set = 0x400018e0;
 coex_schm_interval_set = 0x400018e4;
 coex_schm_lock = 0x400018e8;
 coex_schm_unlock = 0x400018ec;
-coex_status_get = 0x400018f0;
+/*coex_status_get = 0x400018f0;*/
 coex_wifi_release = 0x400018f4;
 esp_coex_ble_conn_dynamic_prio_get = 0x400018f8;
 /* Data (.data, .bss, .rodata) */

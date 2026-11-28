@@ -214,9 +214,10 @@ pub const Wifi = struct {
     /// it after the blob call is soon enough, and it covers a `connect` issued before an earlier
     /// attempt's event, such as a retry that does not wait for it, and accepted after that event.
     /// It errs towards set: when the Wi-Fi task posts the accepted attempt's own event before the
-    /// blob call returns, the flag stays set until the next station event, as it does after a
-    /// `disconnect` while the station still scans, which posts none of these. A stop while it is
-    /// set without a connect pending calls `disconnect` for nothing and waits the 100 ms for a
+    /// blob call returns, the flag stays set until the next station event. (A `disconnect` while
+    /// the station still scans posts a StaDisconnected with reason 36 and RSSI -128 in the
+    /// ESP-IDF v6.1 libraries, `_do_wifi_disconnect+0x6e..0xd6`, which clears it.) A stop while it
+    /// is set without a connect pending calls `disconnect` for nothing and waits the 100 ms for a
     /// StaDisconnected that does not come. A `connect` that a stop gave up waiting for does not set
     /// it (see `wait_for_connects`).
     sta_connecting: std.atomic.Value(bool) = .init(false),
@@ -480,6 +481,18 @@ pub const Wifi = struct {
                 .required = false,
             },
             .sae_pwe_h2e = 3,
+            // ESP-IDF v6.1 lets a station join an RSN-override AP with SAE by default; this
+            // port's supplicant has no SAE (see `wifi_feature_caps`), so fall back to WPA2.
+            .packed1 = .{
+                .rm_enabled = false,
+                .btm_enabled = false,
+                .mbo_enabled = false,
+                .ft_enabled = false,
+                .owe_enabled = false,
+                .transition_disable = false,
+                .disable_wpa3_compatible_mode = true,
+                .reserved = 0,
+            },
             .failure_retry_cnt = config.failure_retry_cnt,
         };
 
@@ -545,9 +558,9 @@ pub const Wifi = struct {
     /// (reason 8, `WIFI_REASON_ASSOC_LEAVE`; at most 1 s when connected, 100 ms when connecting),
     /// waits 100 ms more, then calls `esp_wifi_stop`, which posts `StaStop`. A station is connecting
     /// from the `connect` that the blob accepts until the `StaConnected`, `StaDisconnected` or
-    /// `StaStop` that follows; a `disconnect` before the station has left scanning posts none of
-    /// them, and the next stop then calls `disconnect` again and waits the 100 ms for nothing, as
-    /// it can after an attempt whose event came before its `connect` returned (see
+    /// `StaStop` that follows; a `disconnect` before the station has left scanning posts a
+    /// `StaDisconnected` with reason 36. A stop can still call `disconnect` and wait the 100 ms
+    /// for nothing after an attempt whose event came before its `connect` returned (see
     /// `sta_connecting`). From the start of a stop until it returns, `connect` returns
     /// `error.WifiStopping`, so an application that connects again on `StaDisconnected` gets that
     /// error instead of a connect the stop cancels; a stop first waits for connects that began
@@ -827,8 +840,9 @@ pub const Wifi = struct {
 
     /// `seen` is the StaDisconnected count read before the state, so a StaDisconnected that lands
     /// after that read ends the wait even if this `disconnect` posts none. A station still scanning
-    /// when it is stopped has sent nothing to leave, and its `disconnect` posts no
-    /// `StaDisconnected`, so a connecting station waits for one at most 100 ms and without a warning.
+    /// when it is stopped has sent nothing to leave; its `disconnect` posts a `StaDisconnected`
+    /// with reason 36 at once, and a connecting station waits for one at most 100 ms and without a
+    /// warning.
     fn leave_ap(self: *Wifi, from: enum { connected, connecting }, seen: u32) void {
         self.disconnect() catch |err| {
             log.warn("stop: disconnect failed ({t}), stopping without it", .{err});
@@ -904,13 +918,14 @@ fn run_init_step(backend: anytype, comptime step: InitStep) InitError!void {
 extern var wpa_cb: ?*anyopaque;
 extern fn eloop_destroy() void;
 
-// C3/C6 libwpa_supplicant.a esp_supplicant_init+0x22 allocates wpa_cb.
-// On management-frame registration failure, +0x124 skips the transfer at +0x12a.
-// eloop_destroy+0x10 checks the active flag, so a later supplicant deinit can call it again.
-// esp_supplicant_common_init has already undone its own registration there.
+// ESP-IDF v6.1 esp_wpa_main.c esp_supplicant_init allocates wpa_cb. When
+// esp_supplicant_common_init fails it frees wpa_cb itself, clears the slot, and leaves the
+// running eloop to esp_supplicant_deinit, which never runs for a failed init here. eloop_destroy
+// returns at once when the loop is stopped or was never created, so it is always safe to call.
+// A table still in the slot was never handed to the driver.
 fn discard_unregistered_wpa(slot: *?*anyopaque, destroy_eloop: anytype) void {
-    const table = slot.* orelse return;
     destroy_eloop();
+    const table = slot.* orelse return;
     slot.* = null;
     osi.free(table);
 }
@@ -931,13 +946,13 @@ const InitBackend = struct {
             },
             .mode => try c_err(c.esp_wifi_set_mode(c.WIFI_MODE_NULL)),
             .supplicant => {
-                if (radio.coex_enabled) try osi.eloop_reservation.reserve(rtos.get_current_task());
-                defer if (radio.coex_enabled) osi.eloop_reservation.finish();
+                try osi.eloop_reservation.reserve(rtos.get_current_task());
+                defer osi.eloop_reservation.finish();
                 try c_err(c.esp_supplicant_init());
             },
             .tx => try c_err(c.esp_wifi_set_tx_done_cb(tx_done_cb)),
-            .rx_ap => try c_err(c.esp_wifi_internal_reg_rxcb(c.ESP_IF_WIFI_AP, recv_cb_ap)),
-            .rx_sta => try c_err(c.esp_wifi_internal_reg_rxcb(c.ESP_IF_WIFI_STA, recv_cb_sta)),
+            .rx_ap => try c_err(c.esp_wifi_internal_reg_rxcb(c.WIFI_IF_AP, recv_cb_ap)),
+            .rx_sta => try c_err(c.esp_wifi_internal_reg_rxcb(c.WIFI_IF_STA, recv_cb_sta)),
             .country => {
                 const country = config.country_info.get_wifi_country_t(config.max_tx_power);
                 try c_err(c.esp_wifi_set_country(&country));
@@ -1170,7 +1185,9 @@ fn apply_access_point_config(config: Config.AccessPoint) ConfigError!void {
     @memcpy(ap_cfg.ssid[0..config.ssid.len], config.ssid);
     @memcpy(ap_cfg.password[0..config.password.len], config.password);
 
-    var tmp: c_patched.wifi_config_t = .{ .ap = ap_cfg };
+    // The union is as large as the station member; zero the rest instead of leaving it undefined.
+    var tmp = std.mem.zeroes(c_patched.wifi_config_t);
+    tmp.ap = ap_cfg;
     try c_err(set_config(c.WIFI_IF_AP, &tmp));
 }
 
@@ -1335,6 +1352,53 @@ pub const EventType = enum(i32) {
 
     /// Received Neighbor Report response.
     StaNeighborRep,
+    /// A station tried to join the SoftAP with a wrong password.
+    ApWrongPassword,
+    /// Station sampled an unstable beacon offset.
+    StaBeaconOffsetUnstable,
+    /// DPP URI ready through bootstrapping.
+    DppUriReady,
+    /// DPP configuration response.
+    DppCfgRecvd,
+    /// DPP failed.
+    DppFailed,
+    /// NAN pairing indication (reserved).
+    NanPairingIndication,
+    /// NAN pairing completed.
+    NanPairingConfirm,
+    /// Joined, started or merged into a NAN cluster.
+    NanClusterJoin,
+
+    comptime {
+        // One tag per wifi_event_t value up to WIFI_EVENT_MAX (ESP-IDF v6.1).
+        assert(std.enums.values(EventType).len == c.WIFI_EVENT_MAX);
+        assert(@backingInt(EventType.ApWrongPassword) == c.WIFI_EVENT_AP_WRONG_PASSWORD);
+        assert(@backingInt(EventType.NanClusterJoin) == c.WIFI_EVENT_MAX - 1);
+    }
+};
+
+/// The Neighbor Report elements the AP returned (`wifi_event_neighbor_report_t`, ESP-IDF v6.1:
+/// `uint16_t report_len` followed by `report_len` bytes, posted with exactly that size; a
+/// response without a report is posted with no data, esp_common.c `neighbor_report_recvd_cb`).
+/// `report` borrows the driver's event buffer and is valid only for the duration of the
+/// `on_event` callback; copy it to keep it. An empty slice means the response carried no report.
+pub const NeighborReport = struct {
+    report: []const u8,
+
+    const header_size = @offsetOf(c.wifi_event_neighbor_report_t, "_n_report");
+
+    /// Null when the event's size disagrees with its `report_len`.
+    fn decode(data: ?*anyopaque, data_size: usize) ?NeighborReport {
+        const bytes: [*]const u8 = @ptrCast(data orelse return if (data_size == 0) .{ .report = &.{} } else null);
+        if (data_size < header_size) return null;
+        const len = std.mem.readInt(u16, bytes[0..2], .little); // RISC-V (and the host tests)
+        if (data_size != header_size + len) return null;
+        return .{ .report = bytes[header_size..][0..len] };
+    }
+
+    comptime {
+        assert(header_size == 2 and @offsetOf(c.wifi_event_neighbor_report_t, "report_len") == 0);
+    }
 };
 
 pub const Event = union(EventType) {
@@ -1443,7 +1507,28 @@ pub const Event = union(EventType) {
     HomeChannelChange: c.wifi_event_home_channel_change_t,
 
     /// Received Neighbor Report response.
-    StaNeighborRep: c.wifi_event_neighbor_report_t,
+    StaNeighborRep: NeighborReport,
+    /// A station tried to join the SoftAP with a wrong password (posted by the supplicant).
+    ApWrongPassword: c.wifi_event_ap_wrong_password_t,
+    /// Station sampled an unstable beacon offset.
+    StaBeaconOffsetUnstable: c.wifi_event_sta_beacon_offset_unstable_t,
+    /// DPP URI ready through bootstrapping.
+    // TODO: c.wifi_event_dpp_uri_ready_t ends in a flexible array.
+    DppUriReady,
+    /// DPP configuration response.
+    // TODO: c.wifi_event_dpp_config_received_t (variable length).
+    DppCfgRecvd,
+    /// DPP failed.
+    // TODO: c.wifi_event_dpp_failed_t
+    DppFailed,
+    /// NAN pairing indication (reserved).
+    NanPairingIndication,
+    /// NAN pairing completed.
+    // TODO: c.wifi_event_nan_pairing_complete_t
+    NanPairingConfirm,
+    /// Joined, started or merged into a NAN cluster.
+    // TODO: c.wifi_event_nan_cluster_join_t
+    NanClusterJoin,
 };
 
 /// Internal function. Called by osi layer.
@@ -1452,7 +1537,11 @@ pub fn on_event_post(id: i32, data: ?*anyopaque, data_size: usize) void {
         const cs = microzig.interrupt.enter_critical_section();
         defer cs.leave();
         const wifi = owner orelse break :blk null;
-        const event_type: EventType = @fromBackingInt(id);
+        // An ID past the ones this port knows (a newer library) is dropped, not trapped.
+        const event_type = std.enums.fromInt(EventType, id) orelse {
+            log.debug("dropping unknown Wi-Fi event {}", .{id});
+            break :blk null;
+        };
         wifi.update_sta_state(event_type);
         wifi.update_ap_state(event_type);
         break :blk event_type;
@@ -1464,6 +1553,10 @@ pub fn on_event_post(id: i32, data: ?*anyopaque, data_size: usize) void {
     log.debug("event received: {t}", .{event_type});
 
     const event = switch (event_type) {
+        .StaNeighborRep => Event{ .StaNeighborRep = NeighborReport.decode(data, data_size) orelse {
+            log.warn("dropping a neighbor report whose length disagrees with its size ({} bytes)", .{data_size});
+            return;
+        } },
         inline else => |tag| blk: {
             const PayloadType = @FieldType(Event, @tagName(tag));
             if (PayloadType == void) break :blk @unionInit(Event, @tagName(tag), {});
@@ -1471,9 +1564,14 @@ pub fn on_event_post(id: i32, data: ?*anyopaque, data_size: usize) void {
             // Purposely skipping the assert if the type is void. There are
             // some todos where we use void for the payload instead of the
             // actual payload type.
+            // Some events carry no data in some cases: the supplicant posts StaWpsErSuccess with
+            // (null, 0) for a single credential, which it has already installed itself
+            // (wifi_station_wps_success; ESP-IDF's WPS example). That arrives as a zero count.
+            const ptr: *const PayloadType = @ptrCast(@alignCast(data orelse
+                break :blk @unionInit(Event, @tagName(tag), std.mem.zeroes(PayloadType))));
             assert(data_size == @sizeOf(PayloadType));
 
-            break :blk @unionInit(Event, @tagName(tag), @as(*PayloadType, @ptrCast(@alignCast(data))).*);
+            break :blk @unionInit(Event, @tagName(tag), ptr.*);
         },
     };
 
@@ -1721,6 +1819,8 @@ fn make_init_config(
         .espnow_max_encrypt_num = c.CONFIG_ESP_WIFI_ESPNOW_MAX_ENCRYPT_NUM,
         .tx_hetb_queue_num = 3,
         .dump_hesigb_enable = false,
+        .privacy_enhancements = false,
+        .rmac_auto_reset_int = 0,
         .magic = c.WIFI_INIT_CONFIG_MAGIC,
     };
 }
@@ -1772,7 +1872,7 @@ var g_wifi_osi_funcs: c.wifi_osi_funcs_t = osi_funcs: {
         ._semphr_give = if (radio.coex_enabled) @import("coex.zig").SemaphoreSlots.give else osi.semphr_give,
         ._wifi_thread_semphr_get = osi.wifi_thread_semphr_get,
         ._mutex_create = osi.mutex_create,
-        ._recursive_mutex_create = if (radio.coex_enabled) osi.wifi_recursive_mutex_create else osi.recursive_mutex_create,
+        ._recursive_mutex_create = osi.wifi_recursive_mutex_create,
         ._mutex_delete = osi.mutex_delete,
         ._mutex_lock = osi.mutex_lock,
         ._mutex_unlock = osi.mutex_unlock,
@@ -1803,8 +1903,8 @@ var g_wifi_osi_funcs: c.wifi_osi_funcs_t = osi_funcs: {
         ._rand = osi.rand,
         ._dport_access_stall_other_cpu_start_wrap = osi.dport_access_stall_other_cpu_start_wrap,
         ._dport_access_stall_other_cpu_end_wrap = osi.dport_access_stall_other_cpu_end_wrap,
-        ._wifi_apb80m_request = osi.wifi_apb80m_request,
-        ._wifi_apb80m_release = osi.wifi_apb80m_release,
+        ._wifi_pm_sleep_lock_acquire = osi.wifi_pm_sleep_lock_acquire,
+        ._wifi_pm_sleep_lock_release = osi.wifi_pm_sleep_lock_release,
         ._phy_disable = osi.phy_disable,
         ._phy_enable = osi.phy_enable,
         ._phy_update_country_info = osi.phy_update_country_info,
@@ -1812,7 +1912,7 @@ var g_wifi_osi_funcs: c.wifi_osi_funcs_t = osi_funcs: {
         ._timer_arm = osi.timer_arm,
         ._timer_disarm = osi.timer_disarm,
         ._timer_done = osi.timer_done,
-        ._timer_setfn = if (radio.coex_enabled) osi.wifi_timer_setfn else osi.timer_setfn,
+        ._timer_setfn = osi.wifi_timer_setfn,
         ._timer_arm_us = osi.timer_arm_us,
         ._wifi_reset_mac = osi.wifi_reset_mac,
         ._wifi_clock_enable = osi.wifi_clock_enable,
@@ -1879,7 +1979,13 @@ var g_wifi_osi_funcs: c.wifi_osi_funcs_t = osi_funcs: {
     if (@hasField(c.wifi_osi_funcs_t, "_regdma_link_set_write_wait_content")) {
         f._regdma_link_set_write_wait_content = osi.regdma_link_set_write_wait_content;
         f._sleep_retention_find_link_by_id = osi.sleep_retention_find_link_by_id;
+        f._wifi_bb_sleep_retention_attach = osi.wifi_sleep_retention_unsupported;
+        f._wifi_bb_sleep_retention_detach = osi.wifi_sleep_retention_unsupported;
+        f._wifi_mac_sleep_retention_attach = osi.wifi_sleep_retention_unsupported;
+        f._wifi_mac_sleep_retention_detach = osi.wifi_sleep_retention_unsupported;
     }
+    // ESP32-C6 (CONFIG_SOC_WIFI_HE_SUPPORT).
+    if (@hasField(c.wifi_osi_funcs_t, "_wifi_disable_ac_ax")) f._wifi_disable_ac_ax = osi.wifi_disable_ac_ax;
     break :osi_funcs f;
 };
 
@@ -1922,6 +2028,17 @@ pub const c_patched = struct {
         ftm_responder: bool = std.mem.zeroes(bool),
         pmf_cfg: c.wifi_pmf_config_t = std.mem.zeroes(c.wifi_pmf_config_t),
         sae_pwe_h2e: c.wifi_sae_pwe_method_t = std.mem.zeroes(c.wifi_sae_pwe_method_t),
+        packed1: Packed1 = std.mem.zeroes(Packed1),
+        bss_max_idle_cfg: c.wifi_bss_max_idle_config_t = std.mem.zeroes(c.wifi_bss_max_idle_config_t),
+        gtk_rekey_interval: u16 = 0,
+
+        pub const Packed1 = packed struct(u8) {
+            transition_disable: bool,
+            sae_ext: bool,
+            /// Makes the AP override `authmode` and offer WPA3-SAE to compatible stations.
+            wpa3_compatible_mode: bool,
+            reserved: u5,
+        };
     };
 
     pub const wifi_sta_config_t = extern struct {
@@ -1939,7 +2056,11 @@ pub const c_patched = struct {
         sae_pwe_h2e: c.wifi_sae_pwe_method_t = std.mem.zeroes(c.wifi_sae_pwe_method_t),
         sae_pk_mode: c.wifi_sae_pk_mode_t = std.mem.zeroes(c.wifi_sae_pk_mode_t),
         failure_retry_cnt: u8 = std.mem.zeroes(u8),
-        packed2: Packed2 = std.mem.zeroes(Packed2),
+        /// GCC packs the following `uint32_t` bitfields into the unit that holds
+        /// `failure_retry_cnt`: he_dcm_set through max_bandwidth_negotiation_enabled_5g (15 bits)
+        /// fill bits 8-22, and `reserved2:17` starts the next unit. None are set here.
+        he_vht_bits: [3]u8 = @splat(0),
+        reserved2: [3]u8 = @splat(0),
         sae_h2e_identifier: [32]u8 = std.mem.zeroes([32]u8),
 
         // NOTE: maybe a little more imagination
@@ -1950,34 +2071,39 @@ pub const c_patched = struct {
             ft_enabled: bool,
             owe_enabled: bool,
             transition_disable: bool,
-            reserved: u26,
+            /// Clear: the station may join a WPA3 RSN-override (compatibility mode) AP with SAE.
+            disable_wpa3_compatible_mode: bool,
+            reserved: u25,
         };
-
-        pub const Packed2 = packed struct(u32) {
-            he_dcm_set: u1,
-            he_dcm_max_constellation_tx: u2,
-            he_dcm_max_constellation_rx: u2,
-            he_mcs9_enabled: u1,
-            he_su_beamformee_disabled: u1,
-            he_trig_su_bmforming_feedback_disabled: u1,
-            he_trig_mu_bmforming_partial_feedback_disabled: u1,
-            he_trig_cqi_feedback_disable: u1,
-            he_reserved: u22,
-        };
-    };
-
-    pub const wifi_nan_config_t = extern struct {
-        op_channel: u8 = std.mem.zeroes(u8),
-        master_pref: u8 = std.mem.zeroes(u8),
-        scan_time: u8 = std.mem.zeroes(u8),
-        warm_up_sec: u16 = std.mem.zeroes(u16),
     };
 
     pub const wifi_config_t = extern union {
         ap: wifi_ap_config_t,
         sta: wifi_sta_config_t,
-        nan: wifi_nan_config_t,
+        nan: c.wifi_nan_sync_config_t,
     };
+
+    // ESP-IDF v6.1 esp_wifi_types_generic.h, measured with riscv32-esp-elf-gcc for the C3 and C6.
+    comptime {
+        const check = struct {
+            fn check(actual: comptime_int, expected: comptime_int) void {
+                if (actual != expected) @compileError(std.fmt.comptimePrint("C layout: got {d}, want {d}", .{ actual, expected }));
+            }
+        }.check;
+        check(@sizeOf(wifi_ap_config_t), 132);
+        check(@offsetOf(wifi_ap_config_t, "sae_pwe_h2e"), 120);
+        check(@offsetOf(wifi_ap_config_t, "bss_max_idle_cfg"), 126);
+        check(@offsetOf(wifi_ap_config_t, "gtk_rekey_interval"), 130);
+        check(@sizeOf(wifi_sta_config_t), 184);
+        check(@offsetOf(wifi_sta_config_t, "sae_pwe_h2e"), 136);
+        check(@offsetOf(wifi_sta_config_t, "failure_retry_cnt"), 144);
+        check(@offsetOf(wifi_sta_config_t, "sae_h2e_identifier"), 151);
+        check(@sizeOf(wifi_config_t), 184);
+        check(@sizeOf(wifi_ap_record_t), 92);
+        check(@offsetOf(wifi_ap_record_t, "country"), 68);
+        check(@offsetOf(wifi_ap_record_t, "he_ap"), 80);
+        check(@offsetOf(wifi_ap_record_t, "bandwidth"), 84);
+    }
 
     pub extern fn esp_wifi_set_config(interface: c.wifi_interface_t, conf: ?*wifi_config_t) c.esp_err_t;
 
@@ -2009,7 +2135,8 @@ pub const c_patched = struct {
             wps: u1,
             ftm_responder: u1,
             ftm_initiator: u1,
-            reserved: u22,
+            akm_dpp: u1,
+            reserved: u21,
         };
     };
 
@@ -2075,13 +2202,14 @@ test "coex Wi-Fi init releases each acquired stage and only the owner retries ro
                 }
             }
             if (step == .supplicant) {
-                assert(unregistered == null and eloop_lock == null);
+                assert(unregistered == null and eloop_timer == null);
                 var reservation: osi.EloopReservation = .{};
                 try reservation.reserve(&self.caller);
                 defer reservation.finish();
                 unregistered = osi.calloc(1, 0x6c) orelse return error.OutOfMemory;
                 eloop_timer = reservation.take_timer(&self.caller).?;
-                eloop_lock = reservation.take_mutex(&self.caller).?;
+                // The blob takes the static lock on the first init and keeps it for the boot.
+                eloop_lock = reservation.take_mutex(&self.caller) orelse eloop_lock;
             }
             if (self.fail_step == step) return error.WifiOther;
             switch (step) {
@@ -2120,10 +2248,10 @@ test "coex Wi-Fi init releases each acquired stage and only the owner retries ro
             pp_handle.?.state = .exited;
         }
         fn destroy_eloop() void {
-            osi.callback_allocator().destroy(eloop_timer.?);
+            // Stopped or never started: the blob returns at once.
+            const node = eloop_timer orelse return;
+            osi.callback_allocator().destroy(node);
             eloop_timer = null;
-            osi.mutex_delete(eloop_lock);
-            eloop_lock = null;
         }
         fn discard_unregistered(_: *@This()) void {
             discard_unregistered_wpa(&unregistered, destroy_eloop);
@@ -2174,7 +2302,7 @@ test "coex Wi-Fi init releases each acquired stage and only the owner retries ro
             try std.testing.expectEqual(@backingInt(step) + 1, host.next_step);
             try std.testing.expectEqual(@intFromBool(@backingInt(step) >= @backingInt(InitStep.driver)), host.joins);
             try std.testing.expect(host.state.stage == .off and !host.radio_ref);
-            try std.testing.expect(Host.eloop_lock == null and Host.unregistered == null);
+            try std.testing.expect(Host.eloop_timer == null and Host.unregistered == null);
             try std.testing.expectEqual(accounting.allocated_bytes, accounting.freed_bytes);
         }
     }
@@ -2198,8 +2326,8 @@ test "coex Wi-Fi init releases each acquired stage and only the owner retries ro
         try std.testing.expect(host.joins == 1 and host.locks.api.owning_task == null);
     }
 
-    // Worker, reserved eloop timer, reserved mutex, and the blob's wpa_cb.
-    for (0..4) |fail_index| {
+    // Worker, reserved eloop timer, and the blob's wpa_cb.
+    for (0..3) |fail_index| {
         var accounting = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = fail_index });
         route.reroute(accounting.allocator());
         host = .{};
@@ -2214,7 +2342,7 @@ test "coex Wi-Fi init releases each acquired stage and only the owner retries ro
         host = .{ .fail_step = if (fail_registration) .supplicant else null, .reject_deinit_post = fail_registration };
         if (fail_registration) {
             try std.testing.expectError(error.WifiRollbackPending, start_session(&host.state, &host));
-            try std.testing.expect(host.state.stage == .driver and Host.eloop_lock == null and Host.unregistered == null);
+            try std.testing.expect(host.state.stage == .driver and Host.eloop_timer == null and Host.unregistered == null);
         } else try start_session(&host.state, &host);
         const steps = host.next_step;
         try std.testing.expectError(error.WifiSessionBusy, start_session(&host.state, &host));
@@ -2288,7 +2416,11 @@ const HostWifi = struct {
     // _do_wifi_stop: each stop posts only for an interface that is running
     // (wifi_station_stop+0x14..0x1c, wifi_softap_stop+0x20..0x2a).
     fn stop_interfaces(m: c.wifi_mode_t) void {
-        if (has_sta(m)) post(.StaStop);
+        // wifi_station_stop clears the pending connect before it disconnects.
+        if (has_sta(m)) {
+            connect_pending = false;
+            post(.StaStop);
+        }
         if (has_ap(m)) post(.ApStop);
     }
 
@@ -2358,7 +2490,10 @@ const HostWifi = struct {
         if (started and old != new) {
             // wifi_set_mode_process+0x50: wifi_stop_old_mode, then
             // _do_wifi_start for each interface the new mode adds (+0x11c, +0xd8).
-            if (has_sta(old) and !has_sta(new)) post(.StaStop);
+            if (has_sta(old) and !has_sta(new)) {
+                connect_pending = false;
+                post(.StaStop);
+            }
             if (has_ap(old) and !has_ap(new)) post(.ApStop);
             if (has_sta(new) and !has_sta(old)) post(.StaStart);
             if (has_ap(new) and !has_ap(old)) post(.ApStart);
@@ -2375,12 +2510,15 @@ const HostWifi = struct {
 
     var connect_calls: usize = 0;
     var disconnect_calls: usize = 0;
+    // An accepted connect leaves the station scanning: no simulated AP ever answers.
+    var connect_pending = false;
 
     fn esp_wifi_connect_internal() i32 {
         connect_calls += 1;
         if (!initialized) return not_init; // +0xc
         if (!started) return not_started; // +0x18
         if (!has_sta(mode)) return mode_error; // wifi_connect_process+0x16, +0x5c
+        connect_pending = true;
         return 0;
     }
 
@@ -2389,7 +2527,24 @@ const HostWifi = struct {
         if (!initialized) return not_init; // +0xc
         if (!started) return not_started; // +0x18
         if (!has_sta(mode)) return fail; // wifi_disconnect_process+0x24, +0x3e
+        // ESP-IDF v6.1 _do_wifi_disconnect+0x6e..0xd6: a pending, unassociated connect posts
+        // StaDisconnected with reason 36 and RSSI -128.
+        if (connect_pending) {
+            connect_pending = false;
+            post_pending_disconnect();
+        }
         return 0;
+    }
+
+    fn post_pending_disconnect() void {
+        var packet_task: rtos.Task = .{ .context = undefined, .stack = &.{}, .priority = .lowest };
+        const previous_task = callbacks.host_current;
+        callbacks.host_current = &packet_task;
+        defer callbacks.host_current = previous_task;
+        var payload = std.mem.zeroes(c.wifi_event_sta_disconnected_t);
+        payload.reason = 36;
+        payload.rssi = -128;
+        assert(osi.esp_event_post("WIFI_EVENT", @backingInt(EventType.StaDisconnected), &payload, @sizeOf(c.wifi_event_sta_disconnected_t), 0) == 0);
     }
 
     fn api_depth(_: *@This()) u32 {
@@ -2451,6 +2606,51 @@ test "public Wi-Fi init validates options before acquiring a session" {
         try wifi.deinit();
     }
     try std.testing.expect(osi.wifi_shutdown.stage == .off and !wifi.lifecycle_active.load(.acquire));
+}
+
+test "unknown event IDs are dropped; events with no data or new IDs are delivered" {
+    var wifi: Wifi = .{};
+    if (radio.coex_enabled) @import("host_test_heap.zig").attach();
+    try wifi.init(host_session_allocator, .{});
+    errdefer EventLog.end_failed_session(&wifi);
+    var event_id: i32 = -1;
+    const previous_observer = microzig.observed_wifi_event;
+    microzig.observed_wifi_event = &event_id;
+    defer microzig.observed_wifi_event = previous_observer;
+    on_event_post(c.WIFI_EVENT_MAX, null, 0);
+    try std.testing.expectEqual(-1, event_id);
+    // SmartConfig's SC_EVENT 1 must not read as WIFI_EVENT 1 (ScanDone).
+    try std.testing.expectEqual(0, osi.esp_event_post("SC_EVENT", 1, null, 0, 0));
+    try std.testing.expectEqual(-1, event_id);
+    on_event_post(c.WIFI_EVENT_STA_WPS_ER_SUCCESS, null, 0);
+    try std.testing.expectEqual(c.WIFI_EVENT_STA_WPS_ER_SUCCESS, event_id);
+    var payload: c.wifi_event_ap_wrong_password_t = .{ .mac = .{ 1, 2, 3, 4, 5, 6 } };
+    on_event_post(c.WIFI_EVENT_AP_WRONG_PASSWORD, &payload, @sizeOf(c.wifi_event_ap_wrong_password_t));
+    try std.testing.expectEqual(c.WIFI_EVENT_AP_WRONG_PASSWORD, event_id);
+    try wifi.deinit();
+}
+
+test "a neighbor report reaches the listener as length-checked bytes" {
+    var raw: [6]u8 align(2) = .{ 4, 0, 0x34, 0x0d, 0xaa, 0xbb };
+    try std.testing.expectEqualSlices(u8, &.{ 0x34, 0x0d, 0xaa, 0xbb }, NeighborReport.decode(&raw, raw.len).?.report);
+    try std.testing.expectEqual(0, NeighborReport.decode(null, 0).?.report.len);
+    try std.testing.expectEqual(null, NeighborReport.decode(&raw, raw.len - 1));
+    try std.testing.expectEqual(null, NeighborReport.decode(&raw, 1));
+    try std.testing.expectEqual(null, NeighborReport.decode(null, 2));
+
+    var wifi: Wifi = .{};
+    if (radio.coex_enabled) @import("host_test_heap.zig").attach();
+    try wifi.init(host_session_allocator, .{});
+    errdefer EventLog.end_failed_session(&wifi);
+    var event_id: i32 = -1;
+    const previous_observer = microzig.observed_wifi_event;
+    microzig.observed_wifi_event = &event_id;
+    defer microzig.observed_wifi_event = previous_observer;
+    on_event_post(c.WIFI_EVENT_STA_NEIGHBOR_REP, &raw, raw.len - 1);
+    try std.testing.expectEqual(-1, event_id);
+    on_event_post(c.WIFI_EVENT_STA_NEIGHBOR_REP, &raw, raw.len);
+    try std.testing.expectEqual(c.WIFI_EVENT_STA_NEIGHBOR_REP, event_id);
+    try wifi.deinit();
 }
 
 test "ordinary StaStart reaches the configured Wi-Fi listener" {
@@ -3059,7 +3259,8 @@ test "public Wi-Fi station start and stop post one event per transition" {
     try wifi.disconnect();
     try wifi.stop();
     try wifi.stop();
-    try std.testing.expectEqualSlices(EventType, &.{ .StaStart, .StaStop }, EventLog.take());
+    // The disconnect cancels the scan for the pending connect with StaDisconnected (v6.1).
+    try std.testing.expectEqualSlices(EventType, &.{ .StaStart, .StaDisconnected, .StaStop }, EventLog.take());
     try wifi.start();
     try wifi.deinit();
     try std.testing.expectEqualSlices(EventType, &.{ .StaStart, .StaStop }, EventLog.take());
@@ -3301,7 +3502,7 @@ test "public Wi-Fi calls wait for a pending teardown or another lifecycle owner"
     try std.testing.expectError(error.AlreadyInitialized, second.init(host_session_allocator, .{}));
     try std.testing.expectError(error.WifiNotInitialized, second.deinit());
     try std.testing.expect(osi.wifi_shutdown.stage == .driver and !wifi.lifecycle_active.load(.acquire));
-    try std.testing.expectEqualSlices(EventType, &.{.StaStop}, EventLog.take());
+    try std.testing.expectEqualSlices(EventType, &.{ .StaDisconnected, .StaStop }, EventLog.take());
     try std.testing.expectError(error.WifiSessionBusy, wifi.init(host_session_allocator, .{ .power_save_mode = .min }));
     try std.testing.expectError(error.WouldBlock, wifi.start());
     try std.testing.expectError(error.WouldBlock, wifi.stop());

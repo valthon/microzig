@@ -31,28 +31,17 @@ pub extern fn coex_init() c_int;
 const std = @import("std");
 const log = std.log.scoped(.esp_radio);
 
-// The vendor PHY and coexistence archives use the same printf callback ABI
-// (ESP-IDF v6.1.1 esp_phy/src/lib_printf.c and esp_coex/src/lib_printf.c).
+// The PHY and coexistence archives log through phy_printf and coexist_printf. The bundled
+// libprintf (esp-wireless-drivers-3rdparty helper_project/main/printf/printf.c) defines both:
+// they format into an 80-byte buffer, strip trailing whitespace and call __esp_radio_printf.
 comptime {
     @import("phy_i2c.zig").export_symbols();
-    @export(&blob_printf, .{ .name = "phy_printf", .linkage = .weak });
-    @export(&blob_printf, .{ .name = "coexist_printf", .linkage = .weak });
+    @export(&blob_output, .{ .name = "__esp_radio_printf" });
     @export(&blob_puts, .{ .name = "puts", .linkage = .weak });
 }
 
-extern fn vsnprintf([*]u8, usize, [*:0]const u8, std.lang.VaList) c_int;
-
-fn blob_printf(format: [*:0]const u8, ...) callconv(.c) c_int {
-    var args = @cVaStart();
-    defer @cVaEnd(&args);
-
-    var buffer: [256]u8 = undefined;
-    const len = vsnprintf(&buffer, buffer.len, format, args);
-    if (len > 0) {
-        const message = buffer[0..@min(@as(usize, @intCast(len)), buffer.len - 1)];
-        log.debug("{s}", .{std.mem.trimEnd(u8, message, "\r\n")});
-    }
-    return len;
+fn blob_output(tag: [*:0]const u8, message: [*:0]const u8) callconv(.c) void {
+    log.debug("{s}: {s}", .{ tag, message });
 }
 
 fn blob_puts(message: [*:0]const u8) callconv(.c) c_int {

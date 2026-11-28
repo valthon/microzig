@@ -1,4 +1,4 @@
-//! ESP32-C6 BLE controller/HCI, paired with the pinned ESP-IDF v5.5.1 blobs.
+//! ESP32-C6 BLE controller/HCI, paired with the pinned ESP-IDF v6.1 libraries.
 //! One controller per boot; storage and allocator must outlive it. No modem
 //! sleep. Wi-Fi may run concurrently only in a Wi-Fi + BLE coexistence
 //! image. See the port README for evidence.
@@ -22,7 +22,7 @@ const wire = @import("ble/protocol.zig");
 pub const Error = radio.InitError || error{ AlreadyStarted, InvalidCpuClock, ControllerFailed, NotEnabled, InvalidPacket, NoBuffer, TransportFailed, ReceiveOverflow, Timeout };
 pub const PacketKind = wire.PacketKind;
 pub const Packet = wire.Packet;
-const Isr = struct {
+const ISR = struct {
     source: microzig.cpu.interrupt.Source,
     callback: *const fn (?*anyopaque) callconv(.c) void,
     arg: ?*anyopaque,
@@ -36,7 +36,7 @@ pub const Controller = struct {
     storage: [16]Packet = undefined,
     overflow: bool = false,
     enabled: bool = false,
-    isrs: [8]?Isr = @splat(null),
+    isrs: [8]?ISR = @splat(null),
 
     /// Adapt this controller to the allocation-free Zig host.
     pub fn transport(self: *Controller) wire.Transport {
@@ -48,6 +48,7 @@ pub const Controller = struct {
     pub fn start(self: *Controller, allocator: std.mem.Allocator) Error!void {
         comptime {
             @export(&blob_putchar, .{ .name = "_putchar" });
+            @import("ble/os_mempool.zig").export_symbols();
             if (@import("../compatibility.zig").chip != .esp32_c6)
                 @compileError("BLE controller is supported only on ESP32-C6");
             if (!microzig.options.hal.radio.radios.ble)
@@ -82,13 +83,14 @@ pub const Controller = struct {
         if (radio.coex_enabled) try checked(c.coex_init());
         try checked(abi.esp_ble_register_bb_funcs());
         try checked(abi.r_ble_controller_init(&cfg));
-        // IDF v5.5.1 ble.c: the feature stack environments are separate from
-        // r_ble_controller_init, even in controller-only mode.
+        // IDF v6.1 ble.c ble_stack_initEnv: the feature stack environments are separate
+        // from r_ble_controller_init, even in controller-only mode.
         try checked(abi.base_stack_initEnv());
-        try checked(abi.conn_stack_initEnv());
         try checked(abi.adv_stack_initEnv());
         try checked(abi.extAdv_stack_initEnv());
+        try checked(abi.scan_stack_initEnv());
         try checked(abi.sync_stack_initEnv());
+        try checked(abi.conn_stack_initEnv());
         abi.r_filter_duplicate_mode_disable(0xffffffff);
         abi.r_filter_duplicate_mode_enable(5); // address + PDU type, bt.c
         abi.r_filter_duplicate_set_ring_list_max_num(100);
@@ -110,9 +112,11 @@ pub const Controller = struct {
             try phy_enable();
             abi.bt_bb_v2_init_cmplx(1);
         }
+        // IDF v6.1 ble.c ble_stack_enable.
         try checked(abi.base_stack_enable());
         try checked(abi.adv_stack_enable());
         try checked(abi.extAdv_stack_enable());
+        try checked(abi.scan_stack_enable());
         try checked(abi.sync_stack_enable());
         try checked(abi.conn_stack_enable());
         try checked(abi.r_ble_controller_enable(1)); // ESP_BT_MODE_BLE
@@ -280,7 +284,7 @@ fn intr_alloc(source: c_int, _: c_int, callback: *const fn (?*anyopaque) callcon
     return -1;
 }
 fn intr_free(handle: *?*anyopaque) callconv(.c) c_int {
-    const slot: *?Isr = @ptrCast(@alignCast(handle.* orelse return -1));
+    const slot: *?ISR = @ptrCast(@alignCast(handle.* orelse return -1));
     const cs = cs_enter();
     defer cs.leave();
     if (slot.*) |isr| microzig.cpu.interrupt.map(isr.source, null);
@@ -449,7 +453,8 @@ fn track_phy() void {
 }
 fn config() abi.Config {
     var cfg = std.mem.zeroes(abi.Config);
-    cfg.config_version = 0x20250606;
+    // IDF v6.1 esp32c6/esp_bt.h CONFIG_VERSION.
+    cfg.config_version = 0x20260123;
     cfg.config_magic = 0x5a5aa5a5;
     cfg.ble_ll_resolv_list_size = 4;
     cfg.ble_hci_evt_hi_buf_count = 16;
@@ -494,6 +499,10 @@ fn config() abi.Config {
     cfg.fast_conn_data_tx_en = 1;
     cfg.adv_rsv_cnt = 1;
     cfg.conn_rsv_cnt = 1;
+    // BT_LL_CTRL_PRIO_LVL_CFG with the Kconfig defaults: sync and periodic advertising at
+    // medium (1), advertising at low (0) (esp_bt_cfg.h, esp32c6/Kconfig.in). The other fields
+    // added in v6.1 stay 0, their Kconfig defaults.
+    cfg.priority_level_cfg = 1 << 4 | 1 << 2;
     return cfg;
 }
 
