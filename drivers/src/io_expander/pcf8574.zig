@@ -44,9 +44,9 @@ pub fn PCF8574(comptime config: Config) type {
         ///every read requires pullup enabled, otherwise it always returns 0 regardless of the signal on the pin
         pub fn read(self: *Self, pin: u3) !State {
             const mask: u8 = @as(u8, 1) << pin;
-            var pkg: [1]u8 = .{mask | self.pins};
-            const read_value = try self.interface.read(self.address, &pkg); //keep pullup enable until next call
-            return if (read_value & mask != 0) State.high else State.low;
+            var pkg: [1]u8 = undefined;
+            if (try self.interface.read(self.address, &pkg) != pkg.len) return error.NoData;
+            return if (pkg[0] & mask != 0) State.high else State.low;
         }
 
         pub fn init(datagram: config.I2C_Device, address: I2C_Address) Self {
@@ -96,4 +96,15 @@ pub fn PCF8574(comptime config: Config) type {
             };
         }
     };
+}
+
+test "read masks the received port byte" {
+    const testing = @import("std").testing;
+    var bus = mdf.base.I2C_Device.TestDevice.init_sender_only(&.{ "\x20", "\x20", "" });
+    defer bus.deinit();
+    var expander = PCF8574(.{}).init(bus.i2c_device(), @fromBackingInt(0x20));
+
+    try testing.expectEqual(State.high, try expander.read(5));
+    try testing.expectEqual(State.low, try expander.read(0));
+    try testing.expectError(error.NoData, expander.read(0));
 }
