@@ -1,5 +1,6 @@
 //! Deterministic FIFO/host seam; only selected by host unit tests.
 var bytes: [16384]u8 = undefined;
+var lengths: [16384]u8 = undefined;
 var len: usize = 0;
 var packet_len: usize = 0;
 var ready_at: u64 = 0;
@@ -50,6 +51,9 @@ pub fn reset_controller() void {
 pub fn output() []const u8 {
     return bytes[0..len];
 }
+pub fn packet_lengths() []const u8 {
+    return lengths[0..packets_read];
+}
 pub fn get_time_since_boot() @import("microzig").drivers.time.Absolute {
     // A preemption at the sampling boundary can delay returning the sample.
     const sampled = now + 10;
@@ -89,6 +93,7 @@ fn consume() void {
     if (!committed or commit_stuck or !reading or now < ready_at) return;
     @memcpy(bytes[len..][0..packet_len], packet[0..packet_len]);
     len += packet_len;
+    lengths[packets_read] = @intCast(packet_len);
     packet_len = 0;
     committed = false;
     packets_read += 1;
