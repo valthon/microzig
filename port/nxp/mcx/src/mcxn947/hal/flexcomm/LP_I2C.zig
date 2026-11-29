@@ -1,6 +1,7 @@
 const std = @import("std");
+const use_fake_registers = @import("i2c-test-options").use_fake_registers;
 const microzig = @import("microzig");
-const FlexComm = @import("../flexcomm.zig").FlexComm;
+const FlexComm = microzig.hal.FlexComm;
 const SliceVector = microzig.utilities.SliceVector;
 
 const I2C_Device = microzig.drivers.base.I2C_Device;
@@ -126,28 +127,26 @@ pub const LP_I2C = enum(u4) {
 
     /// Returns an error if any is indicated by the status register.
     pub fn check_flags(i2c: LP_I2C) Error!void {
-        const MSR = i2c.get_regs().MSR.read();
-        const NDF: bool = MSR.NDF == .INT_YES;
-        const ALF: bool = MSR.ALF == .INT_YES;
-        const FEF: bool = MSR.FEF == .INT_YES;
-        const PLTF: bool = MSR.PLTF == .INT_YES;
-        if (NDF or ALF or FEF or PLTF) {
-            // note: this may not clear FLTF flag (see reference manual)
-            i2c.clear_flags();
+        return i2c.check_status(i2c.get_regs().MSR.read());
+    }
 
-            // The sdk resets the fifos for some reason
-            // i2c.reset_fifos();
+    fn check_status(i2c: LP_I2C, MSR: @FieldType(chip.types.peripherals.LPI2C0, "MSR").underlying_type) Error!void {
+        // MCXN947_cm33_core0.xml, LPI2C0.MSR: NDF through PLTF are bits 10–13.
+        // Acknowledge only sampled errors. STOP and newly latched errors stay pending.
+        const errors = @as(u32, @bitCast(MSR)) & controller_error_flags;
+        if (errors == 0) return;
+        i2c.get_regs().MSR.write_raw(errors);
 
-            if (NDF) return error.UnexpectedNack;
-            if (ALF) return error.ArbitrationLost;
-            if (FEF) return error.FifoError;
-            if (PLTF) return error.PinLowTimeout;
-        }
-        return;
+        if (MSR.NDF == .INT_YES) return error.UnexpectedNack;
+        if (MSR.ALF == .INT_YES) return error.ArbitrationLost;
+        if (MSR.FEF == .INT_YES) return error.FifoError;
+        return error.PinLowTimeout;
     }
 
     pub fn clear_flags(i2c: LP_I2C) void {
-        i2c.get_regs().MSR.write_raw(0);
+        // MCXN947_cm33_core0.xml, LPI2C0.MSR: EPF through STF (bits 8–15)
+        // are oneToClear. Write only those bits without reading back MSR.
+        i2c.get_regs().MSR.write_raw(0xff00);
     }
 
     fn reset_fifos(i2c: LP_I2C) void {
@@ -158,7 +157,8 @@ pub const LP_I2C = enum(u4) {
         return @backingInt(i2c);
     }
 
-    pub fn get_regs(i2c: LP_I2C) RegTy {
+    pub fn get_regs(i2c: LP_I2C) if (use_fake_registers) *TestRegisters else RegTy {
+        if (use_fake_registers) return &test_registers[i2c.get_n()];
         return LP_I2C.Registers[i2c.get_n()];
     }
 
@@ -493,6 +493,11 @@ pub const LP_I2C = enum(u4) {
     }
 };
 
+const controller_error_flags = 0x3c00;
+const controller_config_registers = .{
+    "MCFGR0", "MCFGR1", "MCFGR2", "MCFGR3", "MDMR", "MCCR0", "MCCR1", "MFCR", "MDER", "MIER",
+};
+
 // TODO: check for reserved addresses
 fn writev(d: *anyopaque, addr: I2C_Device.Address, datagrams: []const []const u8) I2C_Device.Error!void {
     const dev = LP_I2C.decode_context(d);
@@ -537,3 +542,202 @@ fn writev_then_readv(
 }
 
 // TODO: use the register VERID to check the presence of controller mode
+
+var test_registers: [10]TestRegisters = @splat(.{});
+
+const TestRegisters = struct {
+    const Registers = chip.types.peripherals.LPI2C0;
+    const Control = @FieldType(Registers, "MCR").underlying_type;
+    const Status = @FieldType(Registers, "MSR").underlying_type;
+    const Command = @FieldType(Registers, "MTDR").underlying_type;
+    const Receive = @FieldType(Registers, "MRDR").underlying_type;
+
+    MCR: struct {
+        value: Control = .{ .MEN = .ENABLED },
+        tx_resets: usize = 0,
+        controller_resets: usize = 0,
+
+        fn read(control: *@This()) Control {
+            return control.value;
+        }
+
+        fn write(control: *@This(), value: Control) void {
+            const regs: *TestRegisters = @fieldParentPtr("MCR", control);
+            control.value = value;
+            if (value.RST != .RESET) return;
+            control.controller_resets += 1;
+            regs.MSR.bus_active = false;
+            regs.MSR.stop_pending = false;
+            regs.MSR.flags = .{};
+            regs.MRDR.remaining = 0;
+            regs.MFSR.raw = 0;
+            inline for (controller_config_registers) |name| @field(regs, name).write_raw(0);
+        }
+
+        fn modify_one(control: *@This(), comptime name: []const u8, value: @FieldType(Control, name)) void {
+            @field(control.value, name) = value;
+        }
+
+        fn modify(control: *@This(), changes: anytype) void {
+            const regs: *TestRegisters = @fieldParentPtr("MCR", control);
+            if (@hasField(@TypeOf(changes), "RTF")) {
+                control.tx_resets += 1;
+                regs.MFSR.modify_one("TXCOUNT", 0);
+                if (regs.MSR.nack_on_tx_reset) regs.MSR.flags.NDF = .INT_YES;
+            }
+            regs.MFSR.modify_one("RXCOUNT", 0);
+        }
+    } = .{},
+    MCFGR0: @FieldType(Registers, "MCFGR0") = .{ .raw = 0 },
+    MCFGR1: @FieldType(Registers, "MCFGR1") = .{ .raw = 0 },
+    MCFGR2: @FieldType(Registers, "MCFGR2") = .{ .raw = 0 },
+    MCFGR3: @FieldType(Registers, "MCFGR3") = .{ .raw = 0 },
+    MDMR: @FieldType(Registers, "MDMR") = .{ .raw = 0 },
+    MCCR0: @FieldType(Registers, "MCCR0") = .{ .raw = 0 },
+    MCCR1: @FieldType(Registers, "MCCR1") = .{ .raw = 0 },
+    MFCR: @FieldType(Registers, "MFCR") = .{ .raw = 0 },
+    MDER: @FieldType(Registers, "MDER") = .{ .raw = 0 },
+    MIER: @FieldType(Registers, "MIER") = .{ .raw = 0 },
+    MFSR: @FieldType(Registers, "MFSR") = .{ .raw = 0 },
+    MSR: struct {
+        flags: Status = .{},
+        latch_before_clear: u32 = 0,
+        bus_active: bool = false,
+        stop_pending: bool = false,
+        stop_reads: usize = 0,
+        detect_stop: bool = true,
+        stop_at: usize = 3,
+        nack_at_stop: bool = false,
+        nack_on_tx_reset: bool = false,
+
+        fn read(status: *@This()) Status {
+            const regs: *TestRegisters = @fieldParentPtr("MSR", status);
+            if (status.stop_pending) {
+                status.stop_reads += 1;
+                if (regs.hold_start and status.stop_reads == 1) status.flags.SDF = .INT_YES;
+                const can_stop = !regs.hold_start and regs.MRDR.progress_before_stop(regs, status.stop_reads);
+                if (status.detect_stop and status.stop_reads >= status.stop_at and can_stop) {
+                    status.stop_pending = false;
+                    status.flags.SDF = .INT_YES;
+                    if (status.nack_at_stop) status.flags.NDF = .INT_YES;
+                    status.bus_active = false;
+                }
+            }
+            var sample = status.flags;
+            if (status.bus_active) {
+                sample.BBF = .BUSY;
+                sample.MBF = .BUSY;
+            }
+            if (regs.hold_start and regs.MFSR.read().TXCOUNT != 0) sample.BBF = .BUSY;
+            return sample;
+        }
+
+        fn write_raw(status: *@This(), mask: u32) void {
+            const pending = @as(u32, @bitCast(status.flags)) | status.latch_before_clear;
+            status.latch_before_clear = 0;
+            status.flags = @bitCast(pending & ~(mask & 0xff00));
+        }
+    } = .{},
+    MTDR: extern struct {
+        // The driver's byte stores target the DATA byte at the start of MTDR.
+        data: u8 = 0,
+        last_command: Command = .{},
+        address_byte: u8 = 0,
+        status_at_start: Status = .{},
+        stop_writes: u32 = 0,
+
+        fn write(tx: *@This(), command: Command) void {
+            tx.last_command = command;
+            const regs: *TestRegisters = @alignCast(@fieldParentPtr("MTDR", tx));
+            if (regs.hold_start) regs.MFSR.modify_one("TXCOUNT", regs.MFSR.read().TXCOUNT + 1);
+            if (command.CMD == .GENERATE_START_AND_TRANSMIT_ADDRESS_IN_DATA_7_THROUGH_0) {
+                tx.address_byte = command.DATA;
+                tx.status_at_start = regs.MSR.flags;
+                regs.MSR.bus_active = !regs.hold_start;
+                if (regs.stall_tx_after_start) regs.MFSR.modify_one("TXCOUNT", 8);
+            } else if (command.CMD == .GENERATE_STOP_CONDITION) {
+                tx.stop_writes += 1;
+                regs.MSR.stop_reads = 0;
+                regs.MSR.stop_pending = true;
+            } else if (command.CMD == .RECEIVE_DATA_7_THROUGH_0_PLUS_ONE) {
+                regs.MRDR.remaining += @as(usize, command.DATA) + 1;
+            }
+        }
+    } = .{},
+    MRDR: struct {
+        next_byte: u8 = 0x51,
+        stall: bool = false,
+        remaining: usize = 0,
+        resume_at: ?usize = null,
+        peak_rx: u8 = 0,
+        discarded: usize = 0,
+
+        fn progress_before_stop(rx: *@This(), regs: *TestRegisters, poll: usize) bool {
+            const resume_at = rx.resume_at orelse return true;
+            if (poll < resume_at) return false;
+
+            // The running command survives FIFO reset and a queued STOP.
+            const available = regs.MFSR.read().RXCOUNT;
+            const incoming: @TypeOf(available) = @intCast(@min(8 - available, rx.remaining));
+            rx.remaining -= incoming;
+            const filled = available + incoming;
+            regs.MFSR.modify_one("RXCOUNT", filled);
+            rx.peak_rx = @max(rx.peak_rx, filled);
+            return rx.remaining == 0;
+        }
+
+        fn read(rx: *@This()) Receive {
+            const regs: *TestRegisters = @alignCast(@fieldParentPtr("MRDR", rx));
+            if (rx.resume_at != null) {
+                const available = regs.MFSR.read().RXCOUNT;
+                if (available == 0) return .{};
+                regs.MFSR.modify_one("RXCOUNT", available - 1);
+                rx.discarded += 1;
+            } else {
+                if (rx.stall or rx.remaining == 0) return .{};
+                rx.remaining -= 1;
+            }
+            defer rx.next_byte +%= 1;
+            return .{ .DATA = rx.next_byte, .RXEMPTY = .NOT_EMPTY };
+        }
+    } = .{},
+    hold_start: bool = false,
+    stall_tx_after_start: bool = false,
+};
+
+test "I2C error acknowledgement retains STOP and unsampled errors" {
+    if (!use_fake_registers) return error.SkipZigTest;
+    const i2c: LP_I2C = @fromBackingInt(0);
+    const regs = i2c.get_regs();
+    regs.* = .{};
+    regs.MSR.flags = .{ .NDF = .INT_YES, .FEF = .INT_YES, .EPF = .INT_YES };
+    regs.MSR.latch_before_clear = @bitCast(TestRegisters.Status{ .SDF = .INT_YES, .ALF = .INT_YES });
+
+    try std.testing.expectError(error.UnexpectedNack, i2c.check_flags());
+    try std.testing.expectEqual(TestRegisters.Status{ .EPF = .INT_YES, .SDF = .INT_YES, .ALF = .INT_YES }, regs.MSR.flags);
+    try std.testing.expectError(error.ArbitrationLost, i2c.check_flags());
+    try std.testing.expectEqual(TestRegisters.Status{ .EPF = .INT_YES, .SDF = .INT_YES }, regs.MSR.flags);
+}
+
+test "I2C transfer clears stale W1C flags before checking for a new error" {
+    if (!use_fake_registers) return error.SkipZigTest;
+    const i2c: LP_I2C = @fromBackingInt(0);
+    const regs = i2c.get_regs();
+    regs.* = .{};
+    regs.MSR.flags = .{
+        .EPF = .INT_YES,
+        .SDF = .INT_YES,
+        .NDF = .INT_YES,
+        .ALF = .INT_YES,
+        .FEF = .INT_YES,
+        .PLTF = .INT_YES,
+        .DMF = .INT_YES,
+        .STF = .INT_YES,
+    };
+
+    const message: LP_I2C.I2C_Msg = .{ .address = 0x42, .flags = .{ .direction = .write }, .chunks = .{ .write = &.{&.{0x12}} } };
+    try i2c.transfer_blocking(&.{message});
+    try std.testing.expectEqual(@as(u8, 0x84), regs.MTDR.address_byte);
+    try std.testing.expectEqual(TestRegisters.Status{}, regs.MTDR.status_at_start);
+    try std.testing.expectEqual(TestRegisters.Status{}, regs.MSR.flags);
+}
