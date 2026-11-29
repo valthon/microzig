@@ -92,7 +92,7 @@ Each dispatched interface has a local `TestDevice`. Port names refer to the `dri
 | Digital_IO | `GPIO_Device` on ESP, RP2xxx, CH32V and ATmega328P, plus `port/stmicro/stm32/src/hals/common/pins_v2.zig:Digital_IO_Pin` | These adapt concrete GPIO pins. |
 | Digital_IO | `drivers/src/io_expander/pcf8574.zig:PCF8574.digital_IO` | Pins support read and write but return `Unsupported` for direction and bias. |
 | I2C_Device | ESP and nRF5x `I2C_Device` | The combined slot uses a repeated START under one deadline. ESP starts with a write address even for an empty write, and nRF5x rejects either empty phase. |
-| I2C_Device | RP2xxx `I2C_Device` | The combined slot shares a deadline and requires `port/raspberrypi/rp2xxx/src/hal/i2c.zig:Config`'s `repeated_start` for a restart, which enables `IC_RESTART_EN` by default. |
+| I2C_Device | RP2xxx `I2C_Device` | The combined slot shares a deadline and uses a repeated START by default. Set `Config.repeated_start` to false for STOP followed by START. The read starts only if time remains after the intermediate STOP. An empty direction leaves a standalone transfer in the other direction. General Call is accepted for write-only transfers. Standalone and combined transfers wait for STOP and local controller completion. If completion is first observed at or after the deadline, the transfer returns `Timeout`. |
 | I2C_Device | CH32V `I2C_Device` | The combined slot uses separate write and read transactions with a fresh timeout for each. |
 | I2C_Device | STM32F103 `I2C_Device` | Each transaction uses the configured timeout or defaults to 100 ms when it is null. Combined calls use separate write and read transactions with a fresh budget for each. An empty read still sends the read address and discards one byte if the target acknowledges. A finite poll limit applies if the clock is unavailable or stalled. Receive recovery preserves the original error, discards buffered bytes, and resets the peripheral if its STOP fails to clear. |
 | I2C_Device | `port/stmicro/stm32/src/hals/common/i2c_v2.zig:I2C_Device` | Each standalone chunk gets a fixed 100 ms budget. Combined calls validate matching vector counts and `u8` chunk lengths before starting, then give the write and read phases of each pair their own 100 ms budgets. A finite poll limit applies if the clock is unavailable or stalled. |
@@ -109,6 +109,16 @@ count fits `CNTR.NDT` in the port's register definitions.
 STM32 I²C v2 clears BERR during controller transfers on the parts covered by ES0246 §2.5.7,
 ES0204 §2.5.7, ES0261 §2.6.6, and ES0250 §2.20.4, then continues polling for progress or a
 terminal flag.
+
+After an RP2xxx error with a transaction still open, the controller issues an
+abort and waits under a separate recovery deadline. If the abort stalls, the HAL
+resets the local controller and restores its configuration when it sees
+`RESET_DONE`. Both recovery waits sample completion again when their deadlines
+expire and honor completion observed in that final sample. Recovery preserves
+the original error and clears the abort latch. A target can still hold the bus.
+The command deadline is checked immediately before submission. An interrupt
+between that check and the FIFO write can delay submission past the deadline.
+A hardware abort ends a STOP wait even if no STOP was observed.
 
 ### Consumer calls
 
@@ -205,7 +215,6 @@ terminal flag.
 
 - `port/microchip/atmega/src/hals/atmega328p/drivers.zig:SPI_DatagramDevice` waits without a timeout.
 - `port/wch/ch32v/src/hals/time.zig:get_time_since_boot` can read a torn `u64` on RV32 when the TIM2 interrupt increments it across a low-word rollover. ([#78](https://github.com/valthon/microzig/issues/78))
-- `port/raspberrypi/rp2xxx/src/hal/drivers.zig:I2C_DatagramDevice.writev_then_readv_fn` maps `NoData` on an empty write phase to success without filling a nonempty RX buffer. ([#79](https://github.com/valthon/microzig/issues/79))
 - `port/nordic/nrf5x/src/hal/drivers.zig:I2C_DatagramDevice.writev_then_readv_fn` maps `NoData` on an empty write phase to success without filling a nonempty RX buffer. ([#76](https://github.com/valthon/microzig/issues/76))
 - `port/wch/ch32v/src/hals/gpio.zig:Pin.set_pull` can put an output into floating input when bias is disabled. ([#78](https://github.com/valthon/microzig/issues/78))
 - `port/nordic/nrf5x/src/hal/drivers.zig:I2C_DatagramDevice.writev_then_readv` discards the configured timeout. ([#76](https://github.com/valthon/microzig/issues/76))
