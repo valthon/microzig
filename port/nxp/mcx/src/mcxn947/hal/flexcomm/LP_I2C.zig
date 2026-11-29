@@ -60,6 +60,7 @@ pub const LP_I2C = enum(u4) {
         PinLowTimeout,
         BusBusy,
         Timeout,
+        BufferOverrun,
     };
 
     pub const ConfigError = error{UnsupportedBaudRate};
@@ -474,6 +475,10 @@ pub const LP_I2C = enum(u4) {
         address: u16,
         chunks: union { read: []const []u8, write: []const []const u8 },
 
+        fn for_read(address: u16, chunks: []const []u8) I2C_Msg {
+            return .{ .address = address, .flags = .{ .direction = .read }, .chunks = .{ .read = chunks } };
+        }
+
         fn has_data(message: I2C_Msg) bool {
             const chunks: []const []const u8 = switch (message.flags.direction) {
                 .read => message.chunks.read,
@@ -487,6 +492,10 @@ pub const LP_I2C = enum(u4) {
     };
 
     pub fn transfer_blocking(i2c: LP_I2C, messages: []const I2C_Msg) Error!void {
+        for (messages) |message| {
+            if (message.flags.direction == .read) try i2c.check_read_size(message.chunks.read);
+        }
+
         // TODO: retries
         if (i2c.is_bus_busy()) return error.BusBusy;
         i2c.clear_flags();
@@ -539,7 +548,11 @@ pub const LP_I2C = enum(u4) {
     /// attempts bounded recovery. If START could not be queued, the caller
     /// must close any previously opened transfer with `send_stop_blocking`.
     /// Does not check if the bus is busy and does not clear flags beforehand.
+    ///
+    /// Returns BufferOverrun if the receive vectors exceed the receive command capacity.
     pub fn readv_blocking(i2c: LP_I2C, msg: I2C_Msg) Error!void {
+        assert(msg.flags.direction == .read);
+        try i2c.check_read_size(msg.chunks.read);
         var phase: TransferPhase = .idle;
         i2c.read_message(msg, &phase) catch |err| return i2c.recover_timeout(err, phase);
     }
@@ -550,7 +563,6 @@ pub const LP_I2C = enum(u4) {
         const read_vec = SliceVector([]u8).init(msg.chunks.read);
         var len = read_vec.size();
         if (len == 0) return; // other impls return error.NoData
-        assert(len <= i2c.get_fifo_sizes().tx * 256); // see comments above the loop below
 
         // TODO: 10 bit addresses support
         try i2c.send_start_blocking(@truncate(msg.address), .read);
@@ -573,6 +585,14 @@ pub const LP_I2C = enum(u4) {
         var iter = read_vec.iterator();
         while (iter.next_element_ptr()) |element| {
             element.value_ptr.* = try wait_until(i2c, .rx_byte, poll_limit);
+        }
+    }
+
+    fn check_read_size(i2c: LP_I2C, chunks: []const []u8) Error!void {
+        var remaining = @as(usize, i2c.get_fifo_sizes().tx) * 256;
+        for (chunks) |chunk| {
+            if (chunk.len > remaining) return error.BufferOverrun;
+            remaining -= chunk.len;
         }
     }
 
@@ -634,17 +654,19 @@ fn writev(d: *anyopaque, addr: I2C_Device.Address, datagrams: []const []const u8
             return I2C_Device.Error.UnknownAbort;
         },
         LP_I2C.Error.PinLowTimeout, LP_I2C.Error.Timeout => return I2C_Device.Error.Timeout,
+        error.BufferOverrun => return error.BufferOverrun,
     };
 }
 fn readv(d: *anyopaque, addr: I2C_Device.Address, datagrams: []const []u8) I2C_Device.Error!usize {
     const dev = LP_I2C.decode_context(d);
-    const message: LP_I2C.I2C_Msg = .{ .address = @backingInt(addr), .flags = .{ .direction = .write }, .chunks = .{ .write = datagrams } };
+    const message = LP_I2C.I2C_Msg.for_read(@backingInt(addr), datagrams);
     dev.transfer_blocking(&.{message}) catch |err| switch (err) {
         LP_I2C.Error.UnexpectedNack, LP_I2C.Error.FifoError, LP_I2C.Error.BusBusy, LP_I2C.Error.ArbitrationLost => {
             std.log.debug("er: {}\n", .{err});
             return I2C_Device.Error.UnknownAbort;
         },
         LP_I2C.Error.PinLowTimeout, LP_I2C.Error.Timeout => return I2C_Device.Error.Timeout,
+        error.BufferOverrun => return error.BufferOverrun,
     };
 
     return SliceVector([]u8).init(datagrams).size();
@@ -657,13 +679,14 @@ fn writev_then_readv(
     read_chunks: []const []u8,
 ) I2C_Device.Error!void {
     const dev = LP_I2C.decode_context(d);
-    const messages: []const LP_I2C.I2C_Msg = &.{ .{ .address = @backingInt(addr), .flags = .{ .direction = .write }, .chunks = .{ .write = write_chunks } }, .{ .address = @backingInt(addr), .flags = .{ .direction = .read }, .chunks = .{ .read = read_chunks } } };
+    const messages: []const LP_I2C.I2C_Msg = &.{ .{ .address = @backingInt(addr), .flags = .{ .direction = .write }, .chunks = .{ .write = write_chunks } }, LP_I2C.I2C_Msg.for_read(@backingInt(addr), read_chunks) };
     dev.transfer_blocking(messages) catch |err| switch (err) {
         LP_I2C.Error.UnexpectedNack, LP_I2C.Error.FifoError, LP_I2C.Error.BusBusy, LP_I2C.Error.ArbitrationLost => {
             std.log.debug("erw: {}\n", .{err});
             return I2C_Device.Error.UnknownAbort;
         },
         LP_I2C.Error.PinLowTimeout, LP_I2C.Error.Timeout => return I2C_Device.Error.Timeout,
+        error.BufferOverrun => return error.BufferOverrun,
     };
 }
 
@@ -830,6 +853,81 @@ const TestRegisters = struct {
     hold_start: bool = false,
     stall_tx_after_start: bool = false,
 };
+
+test "I2C adapter reads into each vector on instance zero and waits for STOP" {
+    if (!use_fake_registers) return error.SkipZigTest;
+    const regs = &test_registers[0];
+    regs.* = .{};
+    const i2c: LP_I2C = @fromBackingInt(0);
+    const dev = i2c.i2c_device();
+    var first: [1]u8 = .{0};
+    var second: [1]u8 = .{0};
+
+    try std.testing.expectEqual(@as(usize, 2), try dev.readv(@fromBackingInt(0x42), &.{ &first, &.{}, &second }));
+    try std.testing.expectEqual(@as(u8, 0x85), regs.MTDR.address_byte);
+    try std.testing.expectEqualSlices(u8, &.{0x51}, &first);
+    try std.testing.expectEqualSlices(u8, &.{0x52}, &second);
+    try std.testing.expectEqual(.GENERATE_STOP_CONDITION, regs.MTDR.last_command.CMD);
+    try std.testing.expect(regs.MSR.stop_reads >= 3);
+    try std.testing.expectEqual(.INT_NO, regs.MSR.flags.SDF);
+}
+
+test "I2C adapter returns Timeout if a queued STOP never arrives" {
+    if (!use_fake_registers) return error.SkipZigTest;
+    const regs = &test_registers[0];
+    regs.* = .{};
+    regs.MSR.detect_stop = false;
+    const i2c: LP_I2C = @fromBackingInt(0);
+    const dev = i2c.i2c_device();
+    var byte: [1]u8 = .{0};
+
+    try std.testing.expectError(error.Timeout, dev.readv(@fromBackingInt(0x42), &.{&byte}));
+    try std.testing.expectEqual(@as(u8, 0x51), byte[0]);
+    try std.testing.expectEqual(.GENERATE_STOP_CONDITION, regs.MTDR.last_command.CMD);
+    try std.testing.expectEqual(@as(u32, 1), regs.MTDR.stop_writes);
+    try std.testing.expectEqual(@as(usize, 2 * poll_limit), regs.MSR.stop_reads);
+}
+
+test "I2C erased read can retry when RX resumes too late for STOP recovery" {
+    if (!use_fake_registers) return error.SkipZigTest;
+    const i2c: LP_I2C = @fromBackingInt(0);
+    const regs = i2c.get_regs();
+    regs.* = .{};
+    regs.MRDR.resume_at = poll_limit + 1;
+    const dev = i2c.i2c_device();
+    const address: I2C_Device.Address = @fromBackingInt(0x42);
+    var dest: [16]u8 = undefined;
+
+    try std.testing.expectError(error.Timeout, dev.readv(address, &.{&dest}));
+    try std.testing.expectEqual(@as(u32, 1), regs.MTDR.stop_writes);
+    try std.testing.expectEqual(@as(usize, 1), regs.MCR.controller_resets);
+    try std.testing.expect(!i2c.is_bus_busy());
+
+    regs.MRDR.resume_at = null;
+    try std.testing.expectEqual(@as(usize, 1), try dev.read(address, dest[0..1]));
+    try std.testing.expectEqual(@as(u8, 0x51), dest[0]);
+}
+
+test "I2C read size is checked before either direction can start" {
+    if (!use_fake_registers) return error.SkipZigTest;
+    const i2c: LP_I2C = @fromBackingInt(0);
+    const regs = i2c.get_regs();
+    regs.* = .{};
+    const dev = i2c.i2c_device();
+    const address: I2C_Device.Address = @fromBackingInt(0x42);
+    var dest: [2049]u8 = undefined;
+    const chunks: []const []u8 = &.{ dest[0..1024], &.{}, dest[1024..] };
+
+    try std.testing.expectError(error.BufferOverrun, dev.read(address, &dest));
+    try std.testing.expectError(error.BufferOverrun, dev.readv(address, chunks));
+    try std.testing.expectError(error.BufferOverrun, dev.write_then_read(address, &.{0x12}, &dest));
+    try std.testing.expectError(error.BufferOverrun, dev.writev_then_readv(address, &.{&.{0x12}}, chunks));
+    try std.testing.expectError(error.BufferOverrun, i2c.readv_blocking(LP_I2C.I2C_Msg.for_read(0x42, chunks)));
+    try std.testing.expectEqual(@as(u8, 0), regs.MTDR.address_byte);
+    try std.testing.expect(!i2c.is_bus_busy());
+
+    try std.testing.expectEqual(@as(usize, 2048), try dev.readv(address, &.{ dest[0..1024], dest[1024..2048] }));
+}
 
 test "I2C error acknowledgement retains STOP and unsampled errors" {
     if (!use_fake_registers) return error.SkipZigTest;
