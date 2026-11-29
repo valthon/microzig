@@ -11,7 +11,7 @@ const std = @import("std");
 const microzig = @import("microzig");
 const hal = microzig.hal;
 const systimer = hal.systimer;
-const usb_serial_jtag = hal.usb_serial_jtag;
+const usb_report = @import("systimer_usb_report.zig");
 
 pub const panic = microzig.panic;
 
@@ -23,41 +23,13 @@ comptime {
     if (!@import("builtin").is_test) _ = microzig.export_startup();
 }
 
-// This demo owns USB TX and its ISR never logs. The normal logger timestamps
-// lines and waits with hal.time, which is the clock being tested. Instead use
-// only the FIFO helpers (C3 TRM v1.4 §30.3.2; C6 TRM v1.2 §32.3.2), with one
-// finite poll budget for the entire line, including all host-consumption waits.
-// A stalled host can lose a line; main repeats saved results after it resumes.
 fn report(
     comptime _: std.log.Level,
     comptime _: @TypeOf(.EnumLiteral),
     comptime format: []const u8,
     args: anytype,
 ) void {
-    var buffer: [256]u8 = undefined;
-    // Start on a fresh line even if the previous attempt delivered a fragment.
-    const line = std.mem.print(&buffer, "\r\n" ++ format ++ "\r\n", args) catch
-        "\r\nSELFTEST systimer report: FAIL formatting overflow\r\n";
-    var polls_left: usize = 1_000_000;
-    var offset: usize = 0;
-    while (true) {
-        while (usb_serial_jtag.tx_fifo_full()) {
-            if (polls_left == 0) {
-                // Same stuck-IN-buffer recovery as the port logger, without
-                // consulting systimer. No bytes are retained in software.
-                usb_serial_jtag.tx_fifo_flush();
-                return;
-            }
-            polls_left -= 1;
-        }
-        // Wait for the final packet too, using the same remaining budget.
-        if (offset == line.len) return;
-        const packet = line[offset..][0..@min(64, line.len - offset)];
-        for (packet) |byte| usb_serial_jtag.tx_fifo_write(byte);
-        // A full 64-byte packet is committed automatically.
-        if (packet.len < 64) usb_serial_jtag.tx_fifo_flush();
-        offset += packet.len;
-    }
+    usb_report.log("systimer", format, args);
 }
 
 pub const microzig_options: microzig.Options = .{
@@ -196,4 +168,8 @@ test "interval limits and failed observations" {
     try expect(!interval_passed(true, 0, 1_000_000));
     try expect(!interval_passed(true, 1_000_000, 0));
     try expect(!interval_passed(true, 2_000_000, 1_000_000));
+}
+
+test {
+    _ = usb_report;
 }
