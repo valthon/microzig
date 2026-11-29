@@ -1,6 +1,7 @@
 //! Minimal single-link BLE host. Bluetooth Core Vol 4 Part E (HCI),
 //! Vol 3 Parts A/F/G/H (L2CAP/ATT/GATT/SMP). No allocation.
 const std = @import("std");
+const SMP_Crypto = @import("../base/SMP_Crypto.zig");
 const HCI_Transport = @import("../base/HCI_Transport.zig");
 pub const wire = @import("protocol.zig");
 pub const gatt = @import("gatt.zig");
@@ -63,6 +64,7 @@ pub const Host = struct {
     command_credits: u8 = 1,
     acl_capacity: u16 = 0,
     acl_credits: u16 = 0,
+    commanding: bool = false,
     command_pending: ?u16 = null,
     command_reply: ?Response = null,
     att_pending: ?u8 = null,
@@ -81,6 +83,7 @@ pub const Host = struct {
     local_address: smp.crypto.Address = @splat(0),
     ltk_request: ?struct { handle: u16, valid: bool } = null,
     servicing_security: bool = false,
+    polling: bool = false,
     tx: [8]Tx = undefined,
     tx_count: u4 = 0,
     transmitting: bool = false,
@@ -132,6 +135,8 @@ pub const Host = struct {
     }
 
     /// Configure before connecting. Store, crypto and IO contexts outlive Host.
+    /// During pairing, poll at intervals of at most 13 ms. With sliced P-256
+    /// on both peers, this leaves about 16 s of the SMP timer for user input.
     pub fn configure_security(self: *Host, config: smp.Config) Error!void {
         if (self.connection != null) return error.Busy;
         self.security_config = config;
@@ -176,7 +181,7 @@ pub const Host = struct {
         }
     }
     fn service_security(self: *Host) Error!void {
-        if (self.servicing_security or self.command_pending != null) return;
+        if (self.servicing_security or self.commanding) return;
         self.servicing_security = true;
         defer self.servicing_security = false;
         // One slot: the controller raises LE LTK Request from the peer's
@@ -244,7 +249,9 @@ pub const Host = struct {
         }
     }
     fn command(self: *Host, opcode: u16, parameters: []const u8) Error!Response {
-        if (self.command_pending != null or parameters.len > 255) return error.Busy;
+        if (self.commanding or parameters.len > 255) return error.Busy;
+        self.commanding = true;
+        defer self.commanding = false;
         const deadline = self.now() + procedure_timeout_ms;
         while (self.command_credits == 0) try self.wait(deadline);
         var buf: [258]u8 = undefined;
@@ -376,10 +383,30 @@ pub const Host = struct {
     }
 
     /// Process one transport packet. Timeout is a normal idle result.
+    /// During pairing, keep passes at most 13 ms apart. With sliced P-256 on
+    /// both peers, this leaves about 16 s of the SMP timer for user input.
     pub fn poll(self: *Host, timeout_ms: u32) Error!void {
+        const was_polling = self.polling;
+        const nested = was_polling or self.commanding or self.servicing_security or self.transmitting;
+        self.polling = true;
+        defer self.polling = was_polling;
+
+        var step_error: ?smp.Error = null;
+        if (!nested) {
+            if (self.security) |*s| {
+                if (s.has_job()) s.step(self.now()) catch |err| {
+                    step_error = err;
+                };
+            }
+        }
+        // A failed step can still queue Pairing Failed.
         try self.service_security();
-        const awaiting_io = if (self.security) |*s| s.awaiting_io() else false;
-        const receive_ms = if (awaiting_io) @min(timeout_ms, io_poll_ms) else timeout_ms;
+        if (step_error) |err| return err;
+        const receive_ms = if (self.security) |*s| blk: {
+            if (s.has_job()) break :blk 0;
+            if (s.awaiting_io()) break :blk @min(timeout_ms, io_poll_ms);
+            break :blk timeout_ms;
+        } else timeout_ms;
         var packet = self.transport.receive(receive_ms) catch |err| {
             if (self.security) |*s| s.tick(self.now());
             return err;
@@ -1353,16 +1380,25 @@ test "ATT timeout forbids bearer reuse and late responses but allows disconnect"
 }
 
 const UnusedCrypto = struct {
-    fn random(_: ?*anyopaque, _: []u8) smp.Error!void {
+    var context: u8 = 0;
+    fn random(_: *anyopaque, _: []u8) SMP_Crypto.Error!void {
         return error.CryptoFailed;
     }
-    fn pair(_: ?*anyopaque) smp.Error!smp.KeyPair {
+    fn start(_: *anyopaque, _: SMP_Crypto.Job) SMP_Crypto.Error!void {
         return error.CryptoFailed;
     }
-    fn dh(_: ?*anyopaque, _: [32]u8, _: smp.Point) smp.Error![32]u8 {
-        return error.CryptoFailed;
+    fn step(_: *anyopaque) SMP_Crypto.Error!?SMP_Crypto.Result {
+        unreachable;
     }
-    const config: smp.Config = .{ .crypto = .{ .random_fn = random, .key_pair_fn = pair, .dh_fn = dh } };
+    fn cancel(_: *anyopaque) void {
+        unreachable;
+    }
+    const config: smp.Config = .{ .crypto = .{ .ptr = &context, .vtable = &.{
+        .random_fn = random,
+        .start_fn = start,
+        .step_fn = step,
+        .cancel_fn = cancel,
+    } } };
 };
 const test_bond: smp.bonds.Bond = .{
     .peer = .{ 0, 6, 5, 4, 3, 2, 1 },
@@ -1746,4 +1782,56 @@ test "security lost during an ACL credit wait drops a protected notification unr
     try std.testing.expectEqual(@as(u16, 1), host.acl_credits);
     // A protected frame longer than one fragment is refused when queued.
     try std.testing.expectError(error.Unsupported, host.send_frame(6, &([1]u8{0x0c} ++ @as([64]u8, @splat(0))), .{ .permission = .encrypted }));
+}
+
+test "host: poll runs one job step per pass and none in a nested poll" {
+    var fixture: Fixture = .{ .capture_only = true };
+    var provider: smp.TestCrypto = .{ .counter = 1, .steps_per_job = 3 };
+    var host = Host.init(fixture.transport());
+    host.connection = 7;
+    host.acl_capacity = 1;
+    host.acl_credits = 0;
+    host.security = smp.Session.init(provider.config(), false, @splat(0), @splat(1));
+    try host.security.?.receive(&.{ 1, 3, 0, 8, 16, 0, 0 }, fixture.clock_ms);
+
+    // A standalone command needs both a credit and its own reply.
+    host.command_credits = 0;
+    try fixture.enqueue(.event, &.{ 0x0e, 3, 1, 0, 0 });
+    _ = try host.command(0x1009, &.{});
+    try std.testing.expectEqual(@as(usize, 1), fixture.commands);
+    try std.testing.expectEqual(@as(usize, 0), provider.steps);
+
+    // The first pass needs an ACL credit to send the queued Pairing Response.
+    try fixture.enqueue(.event, &.{ 0x13, 5, 1, 7, 0, 1, 0 });
+    try host.poll(10);
+    try std.testing.expectEqual(@as(usize, 1), fixture.fragment_count);
+    try std.testing.expectEqual(@as(u8, 2), fixture.captured[8]);
+    try std.testing.expectEqual(@as(usize, 1), provider.steps);
+    try std.testing.expectEqual(@as(u64, 1000), fixture.clock_ms);
+    try std.testing.expectError(error.Timeout, host.poll(10));
+    try std.testing.expectEqual(@as(usize, 2), provider.steps);
+    try std.testing.expectEqual(@as(u64, 1000), fixture.clock_ms);
+    try std.testing.expectError(error.Timeout, host.poll(10));
+    try std.testing.expectEqual(@as(usize, 3), provider.steps);
+    try std.testing.expectEqual(smp.State.public_key, host.security.?.state);
+    try std.testing.expectEqual(@as(u64, 1010), fixture.clock_ms);
+}
+
+test "smp: secure and configure_security are Busy while a job runs" {
+    var fixture: Fixture = .{};
+    var provider: smp.TestCrypto = .{ .counter = 1 };
+    var host = Host.init(fixture.transport());
+    host.connection = 7;
+    host.security = smp.Session.init(provider.config(), false, @splat(0), @splat(1));
+    try host.security.?.receive(&.{ 1, 3, 0, 8, 16, 0, 0 }, fixture.clock_ms);
+    try std.testing.expectEqual(smp.State.key_pair, host.security.?.state);
+    try std.testing.expectError(error.Busy, host.secure());
+    try std.testing.expectError(error.Busy, host.configure_security(provider.config()));
+    try host.security.?.step(fixture.clock_ms);
+    const point = (try std.crypto.ecc.P256.basePoint.mul(@as([31]u8, @splat(0)) ++ [1]u8{2}, .big)).toUncompressedSec1();
+    try host.security.?.receive(&([1]u8{0x0c} ++ smp.crypto.reverse(32, point[1..33].*) ++ smp.crypto.reverse(32, point[33..65].*)), fixture.clock_ms);
+    try std.testing.expectEqual(smp.State.dhkey, host.security.?.state);
+    try std.testing.expectError(error.Busy, host.secure());
+    try std.testing.expectError(error.Busy, host.configure_security(provider.config()));
+    try std.testing.expectEqual(@as(usize, 1), provider.steps);
 }

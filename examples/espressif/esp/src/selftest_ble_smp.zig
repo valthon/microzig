@@ -43,6 +43,7 @@ var selecting_ready = false;
 const connection_policy = @import("selftest_ble_smp_connection.zig");
 var connection_attempt: u8 = 0;
 var controller: ble.Controller = .{};
+var provider: ble.SecurityProvider = .{};
 var host: Host = undefined;
 var storage: Store = undefined;
 var adapter: smp.bonds.Nvs(Store.Handle) = undefined;
@@ -178,7 +179,7 @@ fn advert(_: ?*anyopaque, ad: *const ble.host.Advertisement) void {
     peer = ad.*;
 }
 fn pump() !void {
-    host.poll(50) catch |err| switch (err) {
+    host.poll(13) catch |err| switch (err) {
         error.Timeout => {},
         else => return err,
     };
@@ -235,17 +236,19 @@ fn run(allocator: std.mem.Allocator) !void {
     adapter = .{ .handle = try storage.open("smp_bonds", .read_write_purge) };
     try controller.start(allocator);
     try host.initialize();
+    const security_crypto = provider.interface();
+    if (phase == 0) try check_provider(security_crypto);
     var irk: [16]u8 = undefined;
     const saved_irk = control.get_blob("irk", &irk) catch |err| switch (err) {
         error.NotFound => blk: {
-            try ble.security_crypto.random_fn(null, &irk);
+            try security_crypto.random(&irk);
             try control.set_blob("irk", &irk);
             break :blk &irk;
         },
         else => return err,
     };
     try require(saved_irk.len == 16);
-    try ble.security_crypto.random_fn(null, &boot_nonce);
+    try security_crypto.random(&boot_nonce);
     const central = if (role == .auto) blk: {
         const data = connection_policy.advertising_data(suite_name, boot_nonce, false);
         try host.advertise_nonconnectable(data[1 .. data[0] + 1]);
@@ -265,7 +268,7 @@ fn run(allocator: std.mem.Allocator) !void {
         break :blk elected;
     } else try connection_policy.is_central(role, host.local_address[1..7].*, null);
     try host.configure_security(.{
-        .crypto = ble.security_crypto,
+        .crypto = security_crypto,
         .store = adapter.interface(),
         .irk = irk,
         .io = switch (connection_policy.capability(method, central)) {
@@ -291,6 +294,44 @@ fn run(allocator: std.mem.Allocator) !void {
         while (host.connection == null) try pump();
         try peripheral_run();
     }
+}
+fn check_provider(interface: microzig.drivers.base.SMP_Crypto) !void {
+    set_step("off_curve_dh_start");
+    if (interface.start(.{ .dh = .{ .private = @splat(1), .peer = .{ .x = @splat(0), .y = @splat(0) } } })) |_| {
+        interface.cancel();
+        return error.UnexpectedPointAccepted;
+    } else |err| try require(err == error.CryptoFailed);
+    try pass(step);
+
+    set_step("provider_reused");
+    var peer_provider: ble.SecurityProvider = .{};
+    const a_addr = smp.crypto.hex("00010203040506");
+    const b_addr = smp.crypto.hex("000708090a0b0c");
+    var previous_public: ?[32]u8 = null;
+    // Drive two complete local SMP exchanges through the same providers.
+    for (0..2) |_| {
+        var a = smp.Session.init(.{ .crypto = interface }, true, a_addr, b_addr);
+        var b = smp.Session.init(.{ .crypto = peer_provider.interface() }, false, b_addr, a_addr);
+        defer a.disconnected();
+        defer b.disconnected();
+        try a.start(now());
+        for (0..12) |_| {
+            try a.step(now());
+            try b.step(now());
+            while (a.pop()) |pdu| try b.receive(pdu.data(), now());
+            while (b.pop()) |pdu| try a.receive(pdu.data(), now());
+            if (a.state == .encryption and b.state == .encryption) break;
+        }
+        try require(a.state == .encryption and b.state == .encryption);
+        try require(a.pairing_count == 1 and b.pairing_count == 1);
+        try require(smp.crypto.equal(a.derived.ltk, b.derived.ltk));
+        if (previous_public) |key| try require(!std.mem.eql(u8, &a.keys.public.x, &key));
+        previous_public = a.keys.public.x;
+        try a.encryption_changed(true, now());
+        try b.encryption_changed(true, now());
+        try require(a.state == .complete and b.state == .complete);
+    }
+    try pass(step);
 }
 fn log_local(context: []const u8) void {
     const a = host.local_address;
