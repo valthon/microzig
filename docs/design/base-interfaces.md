@@ -196,7 +196,6 @@ count fits `CNTR.NDT` in the port's register definitions.
 
 - `port/microchip/atmega/src/hals/atmega328p/drivers.zig:SPI_DatagramDevice` waits without a timeout.
 - `port/wch/ch32v/src/hals/time.zig:get_time_since_boot` can read a torn `u64` on RV32 when the TIM2 interrupt increments it across a low-word rollover. ([#78](https://github.com/valthon/microzig/issues/78))
-- `port/stmicro/stm32/src/hals/common/systick.zig:get_time_since_boot` can go backwards when it reads a reloaded counter before the pending SysTick interrupt advances the wrap count. ([#77](https://github.com/valthon/microzig/issues/77))
 - `port/raspberrypi/rp2xxx/src/hal/drivers.zig:I2C_DatagramDevice.writev_then_readv_fn` maps `NoData` on an empty write phase to success without filling a nonempty RX buffer. ([#79](https://github.com/valthon/microzig/issues/79))
 - `port/nordic/nrf5x/src/hal/drivers.zig:I2C_DatagramDevice.writev_then_readv_fn` maps `NoData` on an empty write phase to success without filling a nonempty RX buffer. ([#76](https://github.com/valthon/microzig/issues/76))
 - `port/wch/ch32v/src/hals/gpio.zig:Pin.set_pull` can put an output into floating input when bias is disabled. ([#78](https://github.com/valthon/microzig/issues/78))
