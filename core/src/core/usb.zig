@@ -1404,6 +1404,21 @@ test "SET_REPORT without class_data keeps immediate status on a legacy HAL" {
     try std.testing.expectEqual(listened, dev.listened);
 }
 
+test "SET_LINE_CODING stalls an invalid declared length at SETUP" {
+    const Controller = DeviceController(test_options(), &.{test_configuration(.{ .serial = drivers.CDC{} })});
+    for ([_]*const DeviceInterface.VTable{ &TestDevice.vtable, &TestDevice.vtable_control_out }) |vtable| {
+        var dev: TestDevice = .{ .interface = .{ .vtable = vtable } };
+        var ctl: Controller = .init;
+        ctl.on_setup_req(&dev.interface, &test_set_configuration(1));
+        for ([_]u16{ 0, 6, 8 }) |length| {
+            const setup = test_data_request(@backingInt(drivers.CDC.ManagementRequestType.SetLineCoding), length);
+            dev.control.setup(&setup);
+            ctl.on_setup_req(&dev.interface, &setup);
+            try std.testing.expect(dev.control.needs_stall());
+        }
+    }
+}
+
 test "SET_LINE_CODING reaches the CDC driver on a device that hands over the data stage" {
     const Controller = DeviceController(
         test_options(),
