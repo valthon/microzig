@@ -391,22 +391,23 @@ pub const Host = struct {
         self.polling = true;
         defer self.polling = was_polling;
 
+        const advance_job = !nested and if (self.security) |*s| s.has_job() else false;
         var step_error: ?smp.Error = null;
-        if (!nested) {
-            if (self.security) |*s| {
-                if (s.has_job()) s.step(self.now()) catch |err| {
-                    step_error = err;
-                };
-            }
-        }
+        if (advance_job) self.security.?.step(self.now()) catch |err| {
+            step_error = err;
+        };
         // A failed step can still queue Pairing Failed.
         try self.service_security();
         if (step_error) |err| return err;
-        const receive_ms = if (self.security) |*s| blk: {
-            if (s.has_job()) break :blk 0;
+        const receive_ms = blk: {
+            // A nested wait cannot advance the job. Let the transport yield
+            // until its event arrives or the wait's remaining time expires.
+            if (nested) break :blk timeout_ms;
+            const s = if (self.security) |*s| s else break :blk timeout_ms;
+            if (advance_job and s.has_job()) break :blk 0;
             if (s.awaiting_io()) break :blk @min(timeout_ms, io_poll_ms);
             break :blk timeout_ms;
-        } else timeout_ms;
+        };
         var packet = self.transport.receive(receive_ms) catch |err| {
             if (self.security) |*s| s.tick(self.now());
             return err;
@@ -934,7 +935,12 @@ test {
 // Scripted controller responses with non-default peer handles. These fixtures
 // exercise command/event interleaving, ACL credits and L2CAP fragmentation.
 const Fixture = struct {
-    queue: [8]wire.Packet = undefined,
+    const QueuedPacket = struct {
+        packet: wire.Packet,
+        needs_yield: bool,
+    };
+
+    queue: [8]QueuedPacket = undefined,
     head: usize = 0,
     len: usize = 0,
     commands: usize = 0,
@@ -959,6 +965,9 @@ const Fixture = struct {
     fragment_lengths: [4]usize = @splat(0),
     fragment_count: usize = 0,
     clock_ms: u64 = 1000,
+    defer_address_reply: bool = false,
+    yielding_receives: usize = 0,
+    last_yield_timeout: u32 = 0,
 
     fn transport(self: *Fixture) HCI_Transport {
         return .{ .ptr = self, .vtable = &.{
@@ -973,10 +982,16 @@ const Fixture = struct {
         return self.clock_ms;
     }
     fn enqueue(self: *Fixture, kind: wire.PacketKind, data: []const u8) HCI_Transport.Error!void {
+        return self.enqueue_packet(kind, data, false);
+    }
+    fn enqueue_packet(self: *Fixture, kind: wire.PacketKind, data: []const u8, needs_yield: bool) HCI_Transport.Error!void {
         if (self.len == self.queue.len or data.len > 260) return error.ReceiveOverflow;
         const dest = &self.queue[(self.head + self.len) % self.queue.len];
-        dest.* = .{ .kind = kind, .len = @intCast(data.len), .bytes = undefined };
-        @memcpy(dest.bytes[0..data.len], data);
+        dest.* = .{
+            .packet = .{ .kind = kind, .len = @intCast(data.len), .bytes = undefined },
+            .needs_yield = needs_yield,
+        };
+        @memcpy(dest.packet.bytes[0..data.len], data);
         self.len += 1;
     }
     fn receive(context: *anyopaque, timeout_ms: u32) HCI_Transport.Error!wire.Packet {
@@ -995,10 +1010,17 @@ const Fixture = struct {
             self.clock_ms += timeout_ms;
             return error.Timeout;
         }
-        const packet = self.queue[self.head];
+        const item = &self.queue[self.head];
+        if (item.needs_yield) {
+            // Time advances even if a busy receiver starves the event producer.
+            self.clock_ms += 1;
+            if (timeout_ms == 0) return error.Timeout;
+            self.yielding_receives += 1;
+            self.last_yield_timeout = timeout_ms;
+        }
         self.head = (self.head + 1) % self.queue.len;
         self.len -= 1;
-        return packet;
+        return item.packet;
     }
     fn send_command(context: *anyopaque, data: []const u8) HCI_Transport.Error!void {
         const self: *Fixture = @ptrCast(@alignCast(context));
@@ -1012,7 +1034,7 @@ const Fixture = struct {
             try self.enqueue(.event, &.{ 0x0e, 3, 1, 0, 0 });
         }
         if (opcode == 0x1009) {
-            try self.enqueue(.event, &.{ 0x0e, 10, 1, 9, 0x10, 0, 1, 2, 3, 4, 5, 6 });
+            try self.enqueue_packet(.event, &.{ 0x0e, 10, 1, 9, 0x10, 0, 1, 2, 3, 4, 5, 6 }, self.defer_address_reply);
             return;
         }
         if (opcode == 0x2019) {
@@ -1794,13 +1816,6 @@ test "host: poll runs one job step per pass and none in a nested poll" {
     host.security = smp.Session.init(provider.config(), false, @splat(0), @splat(1));
     try host.security.?.receive(&.{ 1, 3, 0, 8, 16, 0, 0 }, fixture.clock_ms);
 
-    // A standalone command needs both a credit and its own reply.
-    host.command_credits = 0;
-    try fixture.enqueue(.event, &.{ 0x0e, 3, 1, 0, 0 });
-    _ = try host.command(0x1009, &.{});
-    try std.testing.expectEqual(@as(usize, 1), fixture.commands);
-    try std.testing.expectEqual(@as(usize, 0), provider.steps);
-
     // The first pass needs an ACL credit to send the queued Pairing Response.
     try fixture.enqueue(.event, &.{ 0x13, 5, 1, 7, 0, 1, 0 });
     try host.poll(10);
@@ -1815,6 +1830,47 @@ test "host: poll runs one job step per pass and none in a nested poll" {
     try std.testing.expectEqual(@as(usize, 3), provider.steps);
     try std.testing.expectEqual(smp.State.public_key, host.security.?.state);
     try std.testing.expectEqual(@as(u64, 1010), fixture.clock_ms);
+}
+
+test "host: nested command credit and reply waits yield during an SMP job" {
+    var fixture: Fixture = .{ .defer_address_reply = true };
+    var provider: smp.TestCrypto = .{ .counter = 1 };
+    var host = Host.init(fixture.transport());
+    host.connection = 7;
+    host.security = smp.Session.init(provider.config(), true, @splat(0), @splat(1));
+    try host.security.?.start(fixture.clock_ms);
+    _ = host.security.?.pop().?;
+    try host.security.?.receive(&.{ 2, 3, 0, 8, 16, 0, 0 }, fixture.clock_ms);
+    try std.testing.expectEqual(smp.State.key_pair, host.security.?.state);
+
+    host.command_credits = 0;
+    try fixture.enqueue_packet(.event, &.{ 0x0e, 3, 1, 0, 0 }, true);
+    const response = try host.command(0x1009, &.{});
+    try std.testing.expectEqualSlices(u8, &.{ 0, 1, 2, 3, 4, 5, 6 }, response.bytes[0..response.len]);
+    try std.testing.expectEqual(@as(usize, 1), fixture.commands);
+    try std.testing.expectEqual(@as(usize, 2), fixture.yielding_receives);
+    try std.testing.expectEqual(@as(u32, procedure_timeout_ms - 1), fixture.last_yield_timeout);
+    try std.testing.expectEqual(@as(usize, 0), provider.steps);
+}
+
+test "host: Pairing Response waits for ACL credit in the pass that starts its job" {
+    var fixture: Fixture = .{ .capture_only = true };
+    var provider: smp.TestCrypto = .{ .counter = 1 };
+    var host = Host.init(fixture.transport());
+    host.connection = 7;
+    host.acl_capacity = 1;
+    host.acl_credits = 0;
+    host.security = smp.Session.init(provider.config(), false, @splat(0), @splat(1));
+    try fixture.enqueue(.acl, &.{ 7, 0x20, 11, 0, 7, 0, 6, 0, 1, 3, 0, 8, 16, 0, 0 });
+    try fixture.enqueue_packet(.event, &.{ 0x13, 5, 1, 7, 0, 1, 0 }, true);
+
+    try host.poll(13);
+    try std.testing.expectEqual(@as(usize, 1), fixture.yielding_receives);
+    try std.testing.expectEqual(@as(u32, procedure_timeout_ms), fixture.last_yield_timeout);
+    try std.testing.expectEqual(@as(usize, 1), fixture.fragment_count);
+    try std.testing.expectEqualSlices(u8, &.{ 2, 3, 0, 8, 16, 0, 0 }, fixture.captured[8..fixture.captured_len]);
+    try std.testing.expectEqual(smp.State.key_pair, host.security.?.state);
+    try std.testing.expectEqual(@as(usize, 0), provider.steps);
 }
 
 test "smp: secure and configure_security are Busy while a job runs" {
