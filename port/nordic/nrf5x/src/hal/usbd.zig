@@ -1112,6 +1112,15 @@ pub const USBD = struct {
 };
 
 pub const testing = if (@import("builtin").is_test) struct {
+    /// For a test whose subject is a failed wake: `leave_low_power`'s timeout warning is
+    /// the expected path, so print only errors until the caller restores the returned level.
+    /// The build runner's test server does not reset the level between tests. Error logs
+    /// still fail the test.
+    fn quiet_wake_timeout_warnings() std.log.Level {
+        const level = std.testing.log_level;
+        std.testing.log_level = .err;
+        return level;
+    }
     const cdc_desc = blk: {
         var alloc: usb.DescriptorAllocator = .init(false, &.{});
         break :blk (usb.drivers.CDC{}).driver_info(.{ .max_packet_size0 = 64, .max_packet_size = 64 }, &alloc).descriptor;
@@ -1155,6 +1164,8 @@ pub const testing = if (@import("builtin").is_test) struct {
     }
     pub fn cdc_in_wake_timeout() !void {
         const io = microzig.testing_io;
+        const log_level = quiet_wake_timeout_warnings();
+        defer std.testing.log_level = log_level;
         // A short and a full packet: either is sent whole once the wake succeeds. (The
         // later write of "x" cancels the full packet's ZLP, so no ZLP is checked here.)
         for ([_]usize{ 11, 64 }) |len| {
@@ -1222,6 +1233,8 @@ pub const testing = if (@import("builtin").is_test) struct {
     }
     pub fn wake_timeout() !void {
         const io = microzig.testing_io;
+        const log_level = quiet_wake_timeout_warnings();
+        defer std.testing.log_level = log_level;
         io.reset();
         var dev: USBD = .{ .interface = .{ .vtable = &USBD.vtable }, .low_power = true };
         // A stale readiness bit must not authorize this wake.
@@ -1358,6 +1371,8 @@ pub const testing = if (@import("builtin").is_test) struct {
 
     pub fn halt_wake_timeout() !void {
         const io = microzig.testing_io;
+        const log_level = quiet_wake_timeout_warnings();
+        defer std.testing.log_level = log_level;
         io.reset();
         const ep: usb.types.Endpoint = .in(.ep1);
         var dev: USBD = .{ .interface = .{ .vtable = &USBD.vtable }, .power = .connected, .low_power = true };
