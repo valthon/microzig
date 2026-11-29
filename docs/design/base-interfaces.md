@@ -96,9 +96,21 @@ Each dispatched interface has a local `TestDevice`. Port names refer to the `dri
 | I2C_Device | CH32V `I2C_Device` | The combined slot uses separate write and read transactions with a fresh timeout for each. |
 | I2C_Device | STM32F103 `I2C_Device` | Each transaction uses the configured timeout or defaults to 100 ms when it is null. Combined calls use separate write and read transactions with a fresh budget for each. An empty read still sends the read address and discards one byte if the target acknowledges. A finite poll limit applies if the clock is unavailable or stalled. Receive recovery preserves the original error, discards buffered bytes, and resets the peripheral if its STOP fails to clear. |
 | I2C_Device | `port/stmicro/stm32/src/hals/common/i2c_v2.zig:I2C_Device` | Each standalone chunk gets a fixed 100 ms budget. Combined calls validate matching vector counts and `u8` chunk lengths before starting, then give the write and read phases of each pair their own 100 ms budgets. A finite poll limit applies if the clock is unavailable or stalled. |
-| I2C_Device | `port/nxp/mcx/src/mcxn947/hal/flexcomm/LP_I2C.zig:LP_I2C.i2c_device` | It submits the combined write and read in one transfer. Limit the total across all RX chunks to `get_fifo_sizes().tx * 256` bytes. |
+| I2C_Device | `port/nxp/mcx/src/mcxn947/hal/flexcomm/LP_I2C.zig:LP_I2C.i2c_device` | It submits the combined write and read in one transfer. It bounds each wait for TX space and RX data with a software poll budget. Limit the total across all RX chunks to `get_fifo_sizes().tx * 256` bytes. |
 | I2C_Device | `examples/nordic/nrf5x/src/selftest/sense.zig:ImuBus` | It stages one chunk per direction in DMA storage and has no standalone read slot. |
 | StreamDevice | `port/espressif/esp/src/hal/uart.zig:Stream` | UART uses an optional per-call deadline, and a successful write enqueues bytes whose final stop bit can be awaited with `port/espressif/esp/src/hal/uart.zig:UART.flush_blocking`. |
+
+MCX LPI2C bounds STOP polling and checks controller errors in the same status sample
+as STOP detection. After a software timeout on an active transfer, it uses a fresh
+poll budget to wait for a queued STOP or to send and wait for STOP after discarding
+queued commands. It discards incoming RX bytes until the local controller is idle
+and the TX FIFO is empty. Before returning from recovery without a controller
+reset, it acknowledges the error flags in a fresh status sample. If the budget
+expires first, it resets the local controller and restores its configuration.
+The target can still hold the bus.
+Direct STOP calls use the same recovery. Low-level vectored reads and writes
+also use it on Timeout after they queue START. If an attempt to queue a repeated
+START times out, the caller must close the open transfer with `send_stop_blocking`.
 
 Only the datagram test double supplies full duplex. Use DMA-accessible RAM for nRF5x SPI
 slices, which the blocking slots pass directly to EasyDMA. CH32V SPI creates deadlines
@@ -229,8 +241,6 @@ A hardware abort ends a STOP wait even if no STOP was observed.
 - `port/wch/ch32v/src/hals/spi.zig:SPI.read_dma` waits for DMA without a deadline and uses an incrementing TX slice over a one-byte dummy, which can transmit adjacent stack bytes. ([#78](https://github.com/valthon/microzig/issues/78))
 - `port/wch/ch32v/src/hals/i2c.zig:I2C.write_dma` and `I2C.read_dma` also wait for DMA completion without a deadline. ([#78](https://github.com/valthon/microzig/issues/78))
 - `port/wch/ch32v/src/hals/dma.zig:Channel.setup_transfer` writes the count without checking that it fits `CNTR.NDT`, so an oversized DMA slice can be only partly transferred. ([#78](https://github.com/valthon/microzig/issues/78))
-- MCX has no software deadline for TX space, STOP polling or RX data in `port/nxp/mcx/src/mcxn947/hal/flexcomm/LP_I2C.zig:LP_I2C.wait_for_tx_space`, `LP_I2C.send_stop_blocking` and `LP_I2C.readv_blocking`.
-- `port/nxp/mcx/src/mcxn947/hal/flexcomm/LP_I2C.zig:LP_I2C.send_stop_blocking` can return on `TDF` before `SDF` is set, so both `send_blocking` and `transfer_blocking` can succeed with the bus still occupied. ([#79](https://github.com/valthon/microzig/issues/79))
 - `port/nxp/mcx/src/mcxn947/hal/flexcomm/LP_I2C.zig:readv` builds a write message and returns the requested size. ([#79](https://github.com/valthon/microzig/issues/79))
 - `port/nordic/nrf5x/src/hal/drivers.zig:I2C_Device.write_then_read` calls a missing non-DMA HAL method on the concrete scalar path. ([#76](https://github.com/valthon/microzig/issues/76))
 - `port/stmicro/stm32/src/hals/common/i2c_v2.zig:I2C_Device.writev_fn` rejects reserved addresses including TLV493D's general call.
