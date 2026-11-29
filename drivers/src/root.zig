@@ -258,6 +258,7 @@ test {
     _ = stepper.ULN2003;
 
     _ = io_expander.pcf8574;
+    _ = io_expander.pca9685;
 
     _ = time;
     _ = DateTime;
@@ -273,4 +274,5 @@ test {
     _ = wireless.nrf24l01;
     _ = @import("wireless/cyw43/sdpcm.zig");
     _ = @import("wireless/cyw43/wifi.zig");
+    _ = @import("wireless/cyw43439/wifi.zig");
 }

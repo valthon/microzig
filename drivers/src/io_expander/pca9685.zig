@@ -132,8 +132,54 @@ pub fn PCA9685(comptime config: PCA9685_Config) type {
         pub fn read_register(self: Self, register: Register) !u8 {
             try self.dd.write(&.{@backingInt(register)});
             var value: [1]u8 = undefined;
-            _ = try self.dd.read(&value);
+            const received = try self.dd.read(&value);
+            // A void-returning adapter guarantees a full buffer on success.
+            if (@TypeOf(received) != void) {
+                if (received != value.len) return error.IoError;
+            }
             return value[0];
         }
     };
+}
+
+test "read_register requires a returned byte" {
+    var bus = mdf.base.DatagramDevice.TestDevice.init(&.{ "", "\xa5" }, true);
+    defer bus.deinit();
+    const dev = bus.datagram_device();
+    try dev.connect();
+    defer dev.disconnect();
+
+    const expander: PCA9685(.{}) = .{ .dd = dev };
+    try std.testing.expectError(error.IoError, expander.read_register(.Mode1));
+    try std.testing.expectEqual(0xa5, try expander.read_register(.Mode1));
+    try bus.expect_sent(&.{ &.{0x00}, &.{0x00} });
+}
+
+test "PCA9685 accepts full-buffer reads returning void" {
+    const FullReadAdapter = struct {
+        dev: mdf.base.DatagramDevice,
+
+        fn write(self: @This(), bytes: []const u8) !void {
+            try self.dev.write(bytes);
+        }
+
+        fn read(self: @This(), bytes: []u8) !void {
+            if (try self.dev.read(bytes) != bytes.len) return error.IoError;
+        }
+    };
+
+    var bus = mdf.base.DatagramDevice.TestDevice.init(&.{ "\x00", "\x10", "\x00", "\xa5" }, true);
+    defer bus.deinit();
+    const dev = bus.datagram_device();
+    try dev.connect();
+    defer dev.disconnect();
+
+    const expander = try init(FullReadAdapter{ .dev = dev }, 50);
+    try std.testing.expectEqual(0xa5, try expander.read_register(.Mode1));
+    try std.testing.expectError(error.IoError, expander.read_register(.Mode1));
+    try bus.expect_sent(&.{
+        &.{ 0x00, 0x00 }, &.{0x00},         &.{ 0x00, 0x10 }, &.{ 0xfe, 122 },
+        &.{0x00},         &.{ 0x00, 0x00 }, &.{0x00},         &.{ 0x00, 0xa1 },
+        &.{0x00},         &.{0x00},
+    });
 }

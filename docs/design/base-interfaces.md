@@ -25,12 +25,31 @@ the bus from selection through deselection. Check the adapter's timeout scope an
 
 - `drivers/src/base/BlockMemory.zig:VTable` has optional write enable and disable hooks
   that default to no-ops. Absent data or sector-size slots return `Unsupported`.
-  `write` checks capacity, erases the indexed sector, then writes. Failed writes can
-  leave a sector erased. Read by byte offset and use the count to bound valid data.
+  `write` checks capacity and write support before erasing the indexed sector.
+  A failure in the write callback can leave the sector erased. Read by byte offset
+  and use the count to bound valid data.
 - `drivers/src/base/ClockDevice.zig:VTable` requires a monotonic microsecond clock since
   boot. `sleep_us` uses the blocking hook or polls a deadline, so keep the clock
   advancing in the caller's context. A saved `Timeout` borrows the clock through its handle.
-- `drivers/src/base/DateTime.zig:from_timestamp` converts epoch milliseconds to a calendar value formatted in caller storage.
+  `Timeout.diff` samples the clock once and returns zero at or after the deadline.
+- `drivers/src/base/DateTime.zig:from_timestamp` converts Unix epoch milliseconds to UTC
+  from `1970-01-01T00:00:00.000Z` through `65535-12-31T23:59:59.999Z`, saturating at the
+  upper bound. Formatting uses caller storage.
+  `to_timezone` returns the source as-is when the requested timezone matches. Otherwise it
+  propagates source `timestamp` errors, including `InvalidYear` for a pre-epoch source.
+  After successful source conversion it applies the destination offset, preserving the
+  instant, or returns `InvalidOffset` if the destination calendar cannot represent it.
+  A westward timezone can display a local date in 1969 for an instant at or after the UTC epoch.
+  `offset` returns the source as-is for a zero shift, without calling `timestamp`.
+  For a nonzero shift it propagates source timestamp errors, including `InvalidYear`
+  for a pre-epoch source. After successful conversion it shifts by signed milliseconds,
+  keeps the source timezone and returns `InvalidOffset` if the shifted instant precedes
+  the UTC epoch or falls outside the source timezone's representable calendar.
+  For `%Y`, `to_string` checks the remaining buffer space before rejecting a local year
+  above 9999. A five-digit year returns `NotEnoughSpace` with fewer than five bytes
+  remaining and `InvalidYear` with enough space. `to_iso_8601` checks the local year
+  limit before checking buffer space and returns `InvalidYear` above 9999.
+  `to_rfc_7231` checks the year limit in UTC.
 - `drivers/src/base/DatagramDevice.zig:VTable` has optional connect and disconnect hooks.
   They default to no-ops. Pair a successful connect with disconnect when using device
   selection. Absent slots return `Unsupported`. Read returns a count and on `BufferOverrun`
@@ -51,6 +70,10 @@ the bus from selection through deselection. Check the adapter's timeout scope an
   adapters retain caller-provided buffers and cache the underlying error. Keep
   the enclosing adapter stationary while its embedded interface is borrowed.
   The reader treats a zero-byte read as end of stream.
+  The writer sends new data only after it drains buffered bytes. The splat count
+  specifies how many copies of the final chunk to request. Check the returned count
+  for new data consumed. It can be zero if buffered bytes remain, or short if the
+  underlying device writes fewer bytes than requested.
 
 ## Design tables
 
@@ -118,17 +141,34 @@ count fits `CNTR.NDT` in the port's register definitions.
 
 `zig build test` in `drivers/` runs the following host tests through `drivers/src/root.zig`.
 
+- CYW43439 ioctl response alignment uses "parse response from unaligned bytes" in
+  `drivers/src/wireless/cyw43439/ioctl.zig`.
 - Block size and enable gates use "TestDevice" in `drivers/src/base/BlockMemory.zig`.
+- A missing write slot leaves the sector unerased, as checked by "write without a write slot does not erase"
+  in `drivers/src/base/BlockMemory.zig`.
+- Independent read and write permissions use "TestDevice gates reads independently of writes"
+  in `drivers/src/base/BlockMemory.zig`.
 - Deadline checks and widened ms conversion use "TestDevice" and "sleep_ms" in `drivers/src/base/ClockDevice.zig`.
+  Expiration uses "timeout diff returns zero after the deadline" in the same file.
 - Selection, short buffer prefix and vectored writes use "TestDevice" in `drivers/src/base/DatagramDevice.zig`.
   Full-duplex lengths and slot absence use "transceive", "transceive fails if the reply doesn't fill the buffer"
   and "transceive is unsupported without transceivev_fn" in that file.
+  Combined transfers with incomplete replies use "writev_then_readv rejects a short reply" in the same file.
 - nRF24L01 command/read, CE and send polling use "read_register sends R_REGISTER and reads one byte",
   "send loads the payload, pulses CE and waits for TX_DS" and "send flushes the payload and fails on timeout"
   in `drivers/src/wireless/nrf24l01.zig`.
 - Epoch and timezone conversion, formatting and boundaries use "DateTime-Conversion", "TimeZone-Compare",
   "DateTime to string", "Boundary Conditions - Year", "Boundary Conditions - Feb/Mar - Non-Leap Year"
   and "Boundary Conditions - Feb/Mar - Leap Year" in `drivers/src/base/DateTime.zig`.
+  The final day of a leap year and upper-bound saturation use "from_timestamp handles the last day of a leap year"
+  and "from_timestamp handles the full year range".
+  Local-to-local conversion and the epoch boundary use "timezone conversion preserves the instant and HTTP date"
+  and "timezone conversion crosses the local epoch boundary".
+  Signed shifts use "offset checks negative offsets and both calendar bounds" and
+  "negative offsets preserve the source timezone".
+  Saturday weekday calculation and HTTP-date formatting use "day of week and HTTP date handle Saturday".
+  Year formatting limits use "strftime rejects years wider than four digits",
+  "HTTP date rejects wide years in UTC" and "ISO 8601 rejects wide local years".
 - Direction and levels use "TestDevice" in `drivers/src/base/Digital_IO.zig`. Input consumers use
   "DebouncedButton" in `drivers/src/input/debounced_button.zig`, "RotaryEncoder" in
   `drivers/src/input/rotary_encoder.zig` and "KeyboardMatrix" in `drivers/src/input/keyboard_matrix.zig`.
@@ -136,32 +176,30 @@ count fits `CNTR.NDT` in the port's register definitions.
   and "TestDevice" in `drivers/src/base/I2C_Device.zig`. Combined register reads use
   "LSM6DS3TR-C register commands and signed axis order" in `drivers/src/sensor/LSM6DS3TR_C.zig`
   and "read_byte" in `drivers/src/sensor/ICM_20948.zig`.
+  Incomplete combined replies use "writev_then_readv rejects a short reply" in `drivers/src/base/I2C_Device.zig`.
+- PCA9685 register reads use "read_register requires a returned byte" and
+  "PCA9685 accepts full-buffer reads returning void" in `drivers/src/io_expander/pca9685.zig`.
+- PCF8574 pin decoding and empty reads use "read masks the received port byte" in
+  `drivers/src/io_expander/pcf8574.zig`.
 - Stream selection, short reads and vectored writes use "TestDevice" in `drivers/src/base/StreamDevice.zig`.
+  The std.Io writer ordering and splat handling use "writer drains buffered bytes before new data after a short write"
+  and "writer repeats the final chunk exactly splat times" in the same file.
 - The HAL check "repeated_start" in `examples/espressif/esp/src/selftest_i2c.zig` ran on Super Mini ESP32-C6 with
   a Pico 2 W peer. Build with `-Dexample=selftest_i2c`. [I²C peer self-test](../../port/espressif/esp/README.md#i2c-master-peer-self-test)
 - The direct HAL checks "timing_115200" and "timing_1000000" in `examples/espressif/esp/src/selftest_uart.zig`
   ran on ESP32-C3, Super Mini ESP32-C6 and XIAO ESP32-C6. Build with `-Dexample=selftest_uart`.
   [Driver evidence](../../port/espressif/esp/README.md#drivers)
-- No host test verifies hardware framing or timing, adapter and DMA lifetimes, erase
-  side effects, the clock polling fallback, port GPIO bias or std.Io edge cases.
+- No host test verifies hardware framing or timing, adapter and DMA lifetimes, on-device erase
+  side effects, the clock polling fallback or port GPIO bias.
 
 ## Open questions
 
-- `drivers/src/base/BlockMemory.zig:write` can erase a sector before discovering the write slot is absent. ([#75](https://github.com/valthon/microzig/issues/75))
-- `drivers/src/base/BlockMemory.zig:TestDevice.read` checks the write-enable flag despite having a separate read flag. ([#75](https://github.com/valthon/microzig/issues/75))
 - `port/microchip/atmega/src/hals/atmega328p/drivers.zig:SPI_DatagramDevice` waits without a timeout.
-- `drivers/src/base/ClockDevice.zig:Timeout.diff` can underflow if called after the deadline. ([#75](https://github.com/valthon/microzig/issues/75))
 - `port/wch/ch32v/src/hals/time.zig:get_time_since_boot` can read a torn `u64` on RV32 when the TIM2 interrupt increments it across a low-word rollover. ([#78](https://github.com/valthon/microzig/issues/78))
 - `port/stmicro/stm32/src/hals/common/systick.zig:get_time_since_boot` can go backwards when it reads a reloaded counter before the pending SysTick interrupt advances the wrap count. ([#77](https://github.com/valthon/microzig/issues/77))
-- `drivers/src/base/DateTime.zig:from_timestamp` can underflow on the final day of a leap year and overflow its 12-bit year counter on large timestamps. ([#75](https://github.com/valthon/microzig/issues/75))
-- `drivers/src/base/DateTime.zig:offset` casts a negative offset to an unsigned addend even when it passes the underflow check. ([#75](https://github.com/valthon/microzig/issues/75))
-- `drivers/src/base/DatagramDevice.zig:TestDevice.writev_then_readv` discards a short read count and can report success with unfilled RX bytes. ([#75](https://github.com/valthon/microzig/issues/75))
-- `drivers/src/base/I2C_Device.zig:TestDevice.writev_then_readv` discards a short read count and can report success with unfilled RX bytes. ([#75](https://github.com/valthon/microzig/issues/75))
 - `port/raspberrypi/rp2xxx/src/hal/drivers.zig:I2C_DatagramDevice.writev_then_readv_fn` maps `NoData` on an empty write phase to success without filling a nonempty RX buffer. ([#79](https://github.com/valthon/microzig/issues/79))
 - `port/nordic/nrf5x/src/hal/drivers.zig:I2C_DatagramDevice.writev_then_readv_fn` maps `NoData` on an empty write phase to success without filling a nonempty RX buffer. ([#76](https://github.com/valthon/microzig/issues/76))
-- `drivers/src/io_expander/pca9685.zig:PCA9685.read_register` ignores the byte count and can return an unfilled byte. ([#75](https://github.com/valthon/microzig/issues/75))
 - `port/wch/ch32v/src/hals/gpio.zig:Pin.set_pull` can put an output into floating input when bias is disabled. ([#78](https://github.com/valthon/microzig/issues/78))
-- `drivers/src/io_expander/pcf8574.zig:PCF8574.read` tests the I²C byte count against its pin mask instead of the received byte. ([#75](https://github.com/valthon/microzig/issues/75))
 - `port/nordic/nrf5x/src/hal/drivers.zig:I2C_DatagramDevice.writev_then_readv` discards the configured timeout. ([#76](https://github.com/valthon/microzig/issues/76))
 - `port/espressif/esp/src/hal/spi.zig:SPI.wait_for_transfer_blocking` has no software deadline.
 - `port/raspberrypi/rp2xxx/src/hal/spi.zig:SPI.writev_blocking` and `SPI.readv_blocking` wait without software deadlines.
@@ -185,4 +223,3 @@ count fits `CNTR.NDT` in the port's register definitions.
 - `port/stmicro/stm32/src/hals/common/i2c_v2.zig:I2C_Device.writev_then_readv_fn` pairs chunks by index, so a shorter RX vector can be indexed past its end and extra RX chunks are left untouched. ([#77](https://github.com/valthon/microzig/issues/77))
 - `port/stmicro/stm32/src/hals/common/i2c_v2.zig:I2C.read_blocking` and `I2C.write_blocking_intern` poll flags without a software deadline. ([#77](https://github.com/valthon/microzig/issues/77))
 - `port/stmicro/stm32/src/hals/common/i2c_v2.zig:I2C_Device.writev_fn` rejects reserved addresses including TLV493D's general call.
-- `drivers/src/base/StreamDevice.zig:Writer.drain` can write new chunks while earlier buffered bytes remain after a short write. ([#75](https://github.com/valthon/microzig/issues/75))
