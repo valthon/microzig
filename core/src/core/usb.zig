@@ -77,6 +77,8 @@ pub const DeviceCapabilities = struct {
     max_packet_size: types.PacketLength,
     default_vendor: ?Options.IdStringPair = null,
     default_product: ?Options.IdStringPair = null,
+    /// Ports that enable this must supply the signal_resume vtable entry.
+    supports_remote_wakeup: bool = false,
 };
 
 /// Wraps a Descriptor type. Returned by the `create` method of the Descriptor.
@@ -92,6 +94,14 @@ pub fn DriverInfo(Descriptor: type) type {
         descriptor: Descriptor,
     };
 }
+
+pub const RemoteWakeupError = error{
+    NotSupported,
+    NotConfigured,
+    NotEnabledByHost,
+    NotSuspended,
+    Timeout,
+};
 
 /// USB Device interface
 /// Any device implementation used with DeviceController must implement these functions
@@ -129,6 +139,7 @@ pub const DeviceInterface = struct {
         /// On error, leave the endpoint stall state unchanged.
         ep_set_stall: ?*const fn (*DeviceInterface, types.Endpoint, StallAction) StallError!void = null,
         set_address: *const fn (*DeviceInterface, u7) void,
+        signal_resume: ?*const fn (*DeviceInterface) RemoteWakeupError!void = null,
         /// The device hands the data stage of a control write to the controller, packet by
         /// packet, and leaves the answer to the request until the controller has seen the
         /// data. A device that sets this keeps to the following on endpoint 0:
@@ -231,6 +242,12 @@ pub const DeviceInterface = struct {
     pub fn set_address(self: *@This(), addr: u7) void {
         return self.vtable.set_address(self, addr);
     }
+
+    /// Ask the port to drive resume signalling to wake the host.
+    pub fn signal_resume(self: *@This()) RemoteWakeupError!void {
+        const signal = self.vtable.signal_resume orelse return error.NotSupported;
+        return signal(self);
+    }
 };
 
 pub fn EndpointHandler(Driver: type) type {
@@ -271,6 +288,10 @@ pub const Options = struct {
     serial: []const u8,
     /// Largest packet length the hardware supports. Must be a power of 2 and at least 8.
     device_capabilities: DeviceCapabilities,
+    /// Called from foreground poll when the bus enters suspend. Do not reenter the controller.
+    on_suspend: ?*const fn () void = null,
+    /// Called from foreground poll when the bus resumes. Do not reenter the controller.
+    on_resume: ?*const fn () void = null,
 };
 
 pub fn validate_controller(T: type) void {
@@ -317,7 +338,7 @@ pub fn DeviceController(options: Options, Configurations: []const type) type {
     // Currently only a single configuration is supported.
     std.debug.assert(Configurations.len == 1);
 
-    return struct {
+    const Controller = struct {
         /// This parses the drivers' descriptors and creates:
         /// * the configuration descriptor
         /// * table of handlers for endpoints
@@ -376,6 +397,8 @@ pub fn DeviceController(options: Options, Configurations: []const type) type {
         const config_descriptor = configurations[0].Descriptor{};
         const endpoint2handler = configurations[0].EndpointHandlers{};
 
+        const SuspendPhase = enum { awake, suspended, waking };
+
         /// The longest data stage of a control write that any driver takes: the largest
         /// `class_data_len` among the drivers that declare `class_data`, 0 without one.
         const control_out_max = blk: {
@@ -396,6 +419,8 @@ pub fn DeviceController(options: Options, Configurations: []const type) type {
         /// 0 - no config set
         cfg_num: u16,
         remote_wakeup_enabled: bool = false,
+        suspend_phase: SuspendPhase = .awake,
+        in_suspend_callback: bool = false,
         /// Ep0 data waiting to be sent
         tx_slice: ?[]const u8,
         /// A full final packet short of wLength needs a terminating zero-length packet.
@@ -429,11 +454,14 @@ pub fn DeviceController(options: Options, Configurations: []const type) type {
         /// Returns a pointer to the drivers
         /// or null in case host has not yet configured the device.
         pub fn drivers(self: *@This()) ?*configurations[0].RuntimeData {
+            assert(!self.in_suspend_callback);
             return if (self.driver_data) |*ret| ret else null;
         }
 
         /// Called by the device implementation when a setup request has been received.
         pub fn on_setup_req(self: *@This(), device_itf: *DeviceInterface, setup: *const types.SetupPacket) void {
+            assert(!self.in_suspend_callback);
+            self.on_resume(device_itf);
             log.debug("on_setup_req", .{});
 
             // A setup request starts a new control transfer and ends the one before it,
@@ -479,6 +507,7 @@ pub fn DeviceController(options: Options, Configurations: []const type) type {
         /// Called by the device implementation when a packet has been sent or received.
         /// A completion that arrives while no configuration is selected is dropped.
         pub fn on_buffer(self: *@This(), device_itf: *DeviceInterface, comptime ep: types.Endpoint) void {
+            assert(!self.in_suspend_callback);
             log.debug("on_buffer {t} {t}", .{ ep.num, ep.dir });
 
             const driver = comptime configurations[0].endpoint2driver[@backingInt(ep.dir)][@backingInt(ep.num)];
@@ -531,12 +560,53 @@ pub fn DeviceController(options: Options, Configurations: []const type) type {
 
         /// Called by the device implementation on bus reset.
         pub fn on_bus_reset(self: *@This(), device_itf: *DeviceInterface) void {
+            assert(!self.in_suspend_callback);
+            self.on_resume(device_itf);
             log.debug("on_bus_reset", .{});
 
             self.process_set_config(device_itf, 0);
 
             // Reset our state.
             self.* = .init;
+        }
+
+        /// Called by the port when the bus enters suspend.
+        pub fn on_suspend(self: *@This(), _: *DeviceInterface) void {
+            assert(!self.in_suspend_callback);
+            if (self.suspend_phase != .awake) return;
+            self.suspend_phase = .suspended;
+            if (options.on_suspend) |callback| self.run_suspend_callback(callback);
+        }
+
+        /// Called by the port when the bus resumes.
+        pub fn on_resume(self: *@This(), _: *DeviceInterface) void {
+            assert(!self.in_suspend_callback);
+            if (self.suspend_phase == .awake) return;
+            self.suspend_phase = .awake;
+            if (options.on_resume) |callback| self.run_suspend_callback(callback);
+        }
+
+        fn run_suspend_callback(self: *@This(), callback: *const fn () void) void {
+            self.in_suspend_callback = true;
+            defer self.in_suspend_callback = false;
+            callback();
+        }
+
+        /// True until the bus resumes, including while a remote wakeup is in progress.
+        pub fn suspended(self: *const @This()) bool {
+            assert(!self.in_suspend_callback);
+            return self.suspend_phase != .awake;
+        }
+
+        /// Start a device-initiated remote wakeup. Serialize this call with foreground poll.
+        pub fn remote_wakeup(self: *@This(), device_itf: *DeviceInterface) RemoteWakeupError!void {
+            assert(!self.in_suspend_callback);
+            if (self.suspend_phase == .awake) return error.NotSuspended;
+            if (device_itf.vtable.signal_resume == null) return error.NotSupported;
+            if (self.cfg_num == 0) return error.NotConfigured;
+            if (!self.remote_wakeup_enabled) return error.NotEnabledByHost;
+            try device_itf.signal_resume();
+            self.suspend_phase = .waking;
         }
 
         // Utility functions
@@ -772,6 +842,12 @@ pub fn DeviceController(options: Options, Configurations: []const type) type {
             }
         }
     };
+
+    if (Controller.config_descriptor.first.attributes.can_remote_wakeup and
+        !options.device_capabilities.supports_remote_wakeup)
+        @compileError("USB configuration advertises remote wakeup on an unsupported device");
+
+    return Controller;
 }
 
 fn dedup_string(
@@ -798,6 +874,8 @@ const TestDevice = struct {
     data_armed: bool = false,
     stalled: DeviceInterface.EndpointSet = .{},
     stall_calls: usize = 0,
+    resume_calls: usize = 0,
+    signal_error: ?RemoteWakeupError = null,
     stall_error: ?DeviceInterface.StallError = null,
     last_stall_ep: ?types.Endpoint = null,
     record_endpoint_calls: bool = false,
@@ -856,6 +934,18 @@ const TestDevice = struct {
     fn read_time_us(itf: *const DeviceInterface) u64 {
         const dev: *const TestDevice = @fieldParentPtr("interface", itf);
         return dev.now_us;
+    }
+
+    const vtable_wakeup: DeviceInterface.VTable = blk: {
+        var table = vtable_control_out;
+        table.signal_resume = signal_resume;
+        break :blk table;
+    };
+
+    fn signal_resume(itf: *DeviceInterface) RemoteWakeupError!void {
+        const dev = from(itf);
+        dev.resume_calls += 1;
+        if (dev.signal_error) |err| return err;
     }
 
     fn from(itf: *DeviceInterface) *TestDevice {
@@ -2597,14 +2687,18 @@ test "software EP0 stalls unhandled requests and clears the decision at SETUP" {
     }
 }
 
-fn halt_test_controller(comptime remote_wakeup: bool) type {
-    return DeviceController(test_options(), &.{Configuration(.{
+fn suspend_test_controller(comptime remote_wakeup: bool) type {
+    var options = test_options();
+    options.device_capabilities.supports_remote_wakeup = remote_wakeup;
+    options.on_suspend = SuspendTestEvents.on_suspend;
+    options.on_resume = SuspendTestEvents.on_resume;
+    return DeviceController(options, &.{Configuration(.{
         .attributes = .{ .self_powered = false, .can_remote_wakeup = remote_wakeup },
         .max_current_ma = 50,
     }, .{ .serial = drivers.CDC{} })});
 }
 
-const HaltTestController = halt_test_controller(false);
+const HaltTestController = DeviceController(test_options(), &.{test_configuration(.{ .serial = drivers.CDC{} })});
 const halt_test_cdc = HaltTestController.config_descriptor.drv.serial;
 
 fn test_standard_request(recipient: types.RequestType.Recipient, request: types.SetupRequest, index: u16, value: u16) types.SetupPacket {
@@ -2809,7 +2903,7 @@ test "reopening a halted endpoint in the active configuration clears its halt" {
 test "device feature requests use all of wValue and report the remote wakeup enable bit" {
     const get = test_standard_request(.device, .get_status, 0, 0);
     var disabled: HaltTestController = .init;
-    var enabled: halt_test_controller(true) = .init;
+    var enabled: suspend_test_controller(true) = .init;
     var dev: TestDevice = .{};
     for ([_]types.SetupRequest{ .set_feature, .clear_feature }) |request| {
         try expect_setup_reply(&disabled, &dev, test_standard_request(.device, request, 0, 1), nak);
@@ -2847,6 +2941,140 @@ test "clearing an unhalted CDC OUT endpoint preserves its pending packet" {
     try std.testing.expectEqual(0, serial.read(&received)); // Stage the completed packet from the HAL.
     try std.testing.expectEqualStrings("abc", received[0..serial.read(&received)]);
     try std.testing.expectEqual(0, serial.read(&received));
+}
+
+const SuspendTestEvents = struct {
+    var events: [8]u8 = undefined;
+    var len: usize = 0;
+
+    fn on_suspend() void {
+        events[len] = 's';
+        len += 1;
+    }
+
+    fn on_resume() void {
+        events[len] = 'r';
+        len += 1;
+    }
+
+    fn expect(expected: []const u8) !void {
+        try std.testing.expectEqualStrings(expected, events[0..len]);
+    }
+};
+
+fn test_remote_wakeup_feature(request: types.SetupRequest) types.SetupPacket {
+    return test_standard_request(.device, request, 0, @backingInt(types.FeatureSelector.DeviceRemoteWakeup));
+}
+
+test "remote wakeup feature requests require an advertised capability" {
+    inline for ([_]bool{ false, true }) |advertised| {
+        SuspendTestEvents.len = 0;
+        var ctl: suspend_test_controller(advertised) = .init;
+        var dev: TestDevice = .{};
+        for ([_]types.SetupRequest{ .set_feature, .clear_feature }) |request| {
+            ctl.on_suspend(&dev.interface);
+            try expect_setup_reply(&ctl, &dev, test_remote_wakeup_feature(request), if (advertised) ack else nak);
+            try std.testing.expect(!ctl.suspended());
+        }
+        try SuspendTestEvents.expect("srsr");
+    }
+}
+
+test "remote wakeup status survives configuration selection and clears on reset" {
+    SuspendTestEvents.len = 0;
+    var ctl: suspend_test_controller(true) = .init;
+    var dev: TestDevice = .{};
+    const get = test_standard_request(.device, .get_status, 0, 0);
+    try expect_setup_reply(&ctl, &dev, test_remote_wakeup_feature(.set_feature), ack);
+    for ([_]u16{ 1, 1, 0 }) |value| {
+        ctl.on_suspend(&dev.interface);
+        try expect_setup_reply(&ctl, &dev, test_set_configuration(value), ack);
+        try std.testing.expect(!ctl.suspended());
+        try expect_setup_reply(&ctl, &dev, get, &.{ 2, 0 });
+    }
+    ctl.on_suspend(&dev.interface);
+    ctl.on_bus_reset(&dev.interface);
+    try expect_setup_reply(&ctl, &dev, get, &.{ 0, 0 });
+    try SuspendTestEvents.expect("srsrsrsr");
+}
+
+test "bus reset reports resume from suspend and from a wakeup in progress" {
+    for ([_]bool{ false, true }) |waking| {
+        SuspendTestEvents.len = 0;
+        var ctl: suspend_test_controller(true) = .init;
+        var dev: TestDevice = .{ .interface = .{ .vtable = &TestDevice.vtable_wakeup } };
+        ctl.on_setup_req(&dev.interface, &test_set_configuration(1));
+        try expect_setup_reply(&ctl, &dev, test_remote_wakeup_feature(.set_feature), ack);
+        ctl.on_suspend(&dev.interface);
+        if (waking) try ctl.remote_wakeup(&dev.interface);
+        ctl.on_bus_reset(&dev.interface);
+        try std.testing.expect(!ctl.suspended());
+        try std.testing.expect(ctl.drivers() == null);
+        ctl.on_resume(&dev.interface);
+        try SuspendTestEvents.expect("sr");
+    }
+}
+
+test "remote wakeup checks phase, support, configuration and host permission in order" {
+    SuspendTestEvents.len = 0;
+    var ctl: suspend_test_controller(true) = .init;
+    var dev: TestDevice = .{};
+    try std.testing.expectError(error.NotSuspended, ctl.remote_wakeup(&dev.interface));
+    ctl.on_suspend(&dev.interface);
+    try std.testing.expectError(error.NotSupported, ctl.remote_wakeup(&dev.interface));
+    dev.interface.vtable = &TestDevice.vtable_wakeup;
+    try std.testing.expectError(error.NotConfigured, ctl.remote_wakeup(&dev.interface));
+    ctl.on_setup_req(&dev.interface, &test_set_configuration(1));
+    ctl.on_suspend(&dev.interface);
+    try std.testing.expectError(error.NotEnabledByHost, ctl.remote_wakeup(&dev.interface));
+    try std.testing.expectEqual(0, dev.resume_calls);
+
+    try expect_setup_reply(&ctl, &dev, test_remote_wakeup_feature(.set_feature), ack);
+    ctl.on_suspend(&dev.interface);
+    for ([_]RemoteWakeupError{ error.Timeout, error.NotSuspended }) |err| {
+        dev.signal_error = err;
+        try std.testing.expectError(err, ctl.remote_wakeup(&dev.interface));
+        try std.testing.expect(ctl.suspended());
+    }
+    dev.signal_error = null;
+    try ctl.remote_wakeup(&dev.interface);
+    try std.testing.expect(ctl.suspended());
+    dev.signal_error = error.NotSuspended;
+    try std.testing.expectError(error.NotSuspended, ctl.remote_wakeup(&dev.interface));
+    try std.testing.expectEqual(4, dev.resume_calls);
+    dev.signal_error = null;
+    try ctl.remote_wakeup(&dev.interface);
+    try std.testing.expect(ctl.suspended());
+    try std.testing.expectEqual(5, dev.resume_calls);
+}
+
+test "a remote wakeup and repeated events preserve one resume per suspend" {
+    SuspendTestEvents.len = 0;
+    var ctl: suspend_test_controller(true) = .init;
+    var dev: TestDevice = .{ .interface = .{ .vtable = &TestDevice.vtable_wakeup } };
+    ctl.on_setup_req(&dev.interface, &test_set_configuration(1));
+    try expect_setup_reply(&ctl, &dev, test_remote_wakeup_feature(.set_feature), ack);
+    const serial = &ctl.drivers().?.serial;
+    try std.testing.expectEqual(1, serial.write("x"));
+    try std.testing.expect(serial.flush());
+    ctl.on_resume(&dev.interface);
+    ctl.on_suspend(&dev.interface);
+    ctl.on_suspend(&dev.interface);
+    try ctl.remote_wakeup(&dev.interface);
+    ctl.on_buffer(&dev.interface, suspend_test_controller(true).config_descriptor.drv.serial.ep_in.endpoint);
+    try std.testing.expect(ctl.suspended());
+    try SuspendTestEvents.expect("s");
+    ctl.on_suspend(&dev.interface);
+    try ctl.remote_wakeup(&dev.interface);
+    try SuspendTestEvents.expect("s");
+
+    try expect_setup_reply(&ctl, &dev, test_standard_request(.device, .get_status, 0, 0), &.{ 2, 0 });
+    try std.testing.expect(!ctl.suspended());
+    ctl.on_resume(&dev.interface);
+    try SuspendTestEvents.expect("sr");
+    ctl.on_suspend(&dev.interface);
+    ctl.on_resume(&dev.interface);
+    try SuspendTestEvents.expect("srsr");
 }
 
 test "a class halt calls only ep_set_stall and leaves CDC awaiting completion" {
