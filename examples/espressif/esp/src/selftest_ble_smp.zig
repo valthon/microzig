@@ -308,6 +308,8 @@ fn check_provider(interface: microzig.drivers.base.SMP_Crypto) !void {
     const a_addr = smp.crypto.hex("00010203040506");
     const b_addr = smp.crypto.hex("000708090a0b0c");
     var previous_public: ?[32]u8 = null;
+    const transport = controller.transport();
+    const clock: smp.Clock = .{ .ptr = transport.ptr, .now_ms_fn = transport.vtable.now_ms_fn };
     // Drive two complete local SMP exchanges through the same providers.
     for (0..2) |_| {
         var a = smp.Session.init(.{ .crypto = interface }, true, a_addr, b_addr);
@@ -316,8 +318,8 @@ fn check_provider(interface: microzig.drivers.base.SMP_Crypto) !void {
         defer b.disconnected();
         try a.start(now());
         for (0..12) |_| {
-            try a.step(now());
-            try b.step(now());
+            try a.step(clock);
+            try b.step(clock);
             while (a.pop()) |pdu| try b.receive(pdu.data(), now());
             while (b.pop()) |pdu| try a.receive(pdu.data(), now());
             if (a.state == .encryption and b.state == .encryption) break;

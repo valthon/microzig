@@ -99,6 +99,9 @@ pub const Host = struct {
     fn now(self: *const Host) u64 {
         return self.transport.now_ms();
     }
+    fn smp_clock(self: *const Host) smp.Clock {
+        return .{ .ptr = self.transport.ptr, .now_ms_fn = self.transport.vtable.now_ms_fn };
+    }
     fn wait(self: *Host, deadline: u64) Error!void {
         const current = self.now();
         if (current >= deadline) return error.Timeout;
@@ -156,14 +159,16 @@ pub const Host = struct {
         const deadline = self.now() + 30_000;
         while (true) {
             if (self.connection == null) return error.Disconnected;
+            const current = self.now();
+            security.tick(current);
             if (security.encrypted and security.state == .complete) break;
             if (security.state == .failed) return error.SecurityFailed;
             if (security.state == .timed_out) return error.Timeout;
             const smp_deadline = if (security.state == .complete) deadline else security.deadline;
-            self.wait(smp_deadline) catch |err| {
-                if (err == error.Timeout) security.tick(self.now());
-                return err;
-            };
+            if (current >= smp_deadline) return error.Timeout;
+            // Polling can send a PDU and extend the timer. After an idle
+            // receive, read the live state and deadline on the next iteration.
+            _ = try self.poll_once(@intCast(@min(smp_deadline - current, procedure_timeout_ms)));
         }
         try self.service_security();
     }
@@ -184,6 +189,7 @@ pub const Host = struct {
         if (self.servicing_security or self.commanding) return;
         self.servicing_security = true;
         defer self.servicing_security = false;
+        defer if (self.security) |*s| s.tick(self.now());
         // One slot: the controller raises LE LTK Request from the peer's
         // LL_ENC_REQ in the encryption start procedure (Core v5.4 Vol 6 Part B
         // §5.1.3.1), which waits for this reply before the link encrypts, so a
@@ -208,6 +214,7 @@ pub const Host = struct {
         const security = if (self.security) |*s| s else return;
         security.tick(self.now());
         try security.poll_io();
+        security.tick(self.now());
         while (security.pop()) |popped| {
             var pdu = popped;
             defer std.crypto.secureZero(u8, &pdu.bytes);
@@ -386,30 +393,40 @@ pub const Host = struct {
     /// During pairing, keep passes at most 13 ms apart. With sliced P-256 on
     /// both peers, this leaves about 16 s of the SMP timer for user input.
     pub fn poll(self: *Host, timeout_ms: u32) Error!void {
+        if (!try self.poll_once(timeout_ms)) return error.Timeout;
+    }
+    /// False on an idle receive or if SMP expired during this outer pass.
+    fn poll_once(self: *Host, timeout_ms: u32) Error!bool {
         const was_polling = self.polling;
         const nested = was_polling or self.commanding or self.servicing_security or self.transmitting;
         self.polling = true;
         defer self.polling = was_polling;
 
-        const advance_job = !nested and if (self.security) |*s| s.has_job() else false;
+        const was_timed_out = if (self.security) |*s| s.state == .timed_out else false;
         var step_error: ?smp.Error = null;
-        if (advance_job) self.security.?.step(self.now()) catch |err| {
-            step_error = err;
-        };
+        if (!nested) {
+            if (self.security) |*s| {
+                if (s.has_job()) s.step(self.smp_clock()) catch |err| {
+                    step_error = err;
+                };
+            }
+        }
         // A failed step can still queue Pairing Failed.
         try self.service_security();
         if (step_error) |err| return err;
         const receive_ms = blk: {
-            // A nested wait cannot advance the job. Let the transport yield
-            // until its event arrives or the wait's remaining time expires.
-            if (nested) break :blk timeout_ms;
             const s = if (self.security) |*s| s else break :blk timeout_ms;
-            if (advance_job and s.has_job()) break :blk 0;
+            s.tick(self.now());
+            // Nested waits must yield even if an SMP job is pending.
+            if (nested) break :blk timeout_ms;
+            if (s.state == .timed_out and !was_timed_out) return false;
+            if (s.has_job()) break :blk 0;
             if (s.awaiting_io()) break :blk @min(timeout_ms, io_poll_ms);
             break :blk timeout_ms;
         };
         var packet = self.transport.receive(receive_ms) catch |err| {
             if (self.security) |*s| s.tick(self.now());
+            if (err == error.Timeout) return false;
             return err;
         };
         defer std.crypto.secureZero(u8, &packet.bytes);
@@ -421,11 +438,13 @@ pub const Host = struct {
         @memcpy(header[0..header_len], packet.bytes[0..header_len]);
         self.last_packet = .{ .kind = packet.kind, .len = packet.len, .header = header };
         if (packet.len > packet.bytes.len) return error.InvalidPacket;
+        if (self.security) |*s| s.tick(self.now());
         switch (packet.kind) {
             .event => try self.event(packet.data()),
             .acl => try self.acl(packet.data()),
         }
         try self.service_security();
+        return true;
     }
     /// Call regularly in the peripheral loop, even while traffic is arriving.
     pub fn tick(self: *Host) Error!void {
@@ -715,6 +734,14 @@ pub const Host = struct {
                     try self.wait(deadline);
                 }
                 const handle = self.connection orelse return error.Disconnected;
+                // A credit wait can exhaust the SMP timer. Drop an expired
+                // frame before its first fragment reaches the controller.
+                if (offset == 0 and frame_cid == 6) {
+                    if (self.security) |*s| {
+                        s.tick(self.now());
+                        if (s.state == .timed_out) break;
+                    }
+                }
                 // A credit wait can process an encryption loss. A protected
                 // frame is one fragment (checked when queued), so none of it
                 // has been sent yet. An ATT response is still owed to its
@@ -949,11 +976,13 @@ const Fixture = struct {
     // Send a credits-only NOP completion ahead of the next command's reply.
     nop_first: bool = false,
     capture_only: bool = false,
+    capture_ack: bool = true,
     att_server: ?gatt.Server = null,
     scanning: bool = false,
     advertising: bool = false,
     advertising_type: ?u8 = null,
     delayed_response_ms: u32 = 0,
+    delayed_smp_failure: bool = false,
     captured: [31]u8 = undefined,
     captured_len: usize = 0,
     last_command: [258]u8 = undefined,
@@ -968,6 +997,7 @@ const Fixture = struct {
     defer_address_reply: bool = false,
     yielding_receives: usize = 0,
     last_yield_timeout: u32 = 0,
+    last_receive_timeout: u32 = 0,
 
     fn transport(self: *Fixture) HCI_Transport {
         return .{ .ptr = self, .vtable = &.{
@@ -996,13 +1026,16 @@ const Fixture = struct {
     }
     fn receive(context: *anyopaque, timeout_ms: u32) HCI_Transport.Error!wire.Packet {
         const self: *Fixture = @ptrCast(@alignCast(context));
+        self.last_receive_timeout = timeout_ms;
         if (self.len == 0) {
             if (self.delayed_response_ms != 0) {
                 const delay = @min(timeout_ms, self.delayed_response_ms);
                 self.clock_ms += delay;
                 self.delayed_response_ms -= delay;
                 if (self.delayed_response_ms == 0) {
-                    try self.acl_response(&.{0x13}, false);
+                    if (self.delayed_smp_failure) {
+                        try self.enqueue(.acl, &.{ 7, 0x20, 6, 0, 2, 0, 6, 0, 5, 8 });
+                    } else try self.acl_response(&.{0x13}, false);
                     return receive(context, 0);
                 }
                 return error.Timeout;
@@ -1098,7 +1131,7 @@ const Fixture = struct {
                 self.fragment_lengths[self.fragment_count] = data.len;
                 self.fragment_count += 1;
             }
-            try self.enqueue(.event, &.{ 0x13, 5, 1, 7, 0, 1, 0 });
+            if (self.capture_ack) try self.enqueue(.event, &.{ 0x13, 5, 1, 7, 0, 1, 0 });
             if (self.bond_security_request and data.len == 10 and read16(data[6..8]) == 6 and data[8] == 0x0b)
                 try self.enqueue(.event, &.{ 0x3e, 13, 5, 7, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 });
             return;
@@ -1883,11 +1916,84 @@ test "smp: secure and configure_security are Busy while a job runs" {
     try std.testing.expectEqual(smp.State.key_pair, host.security.?.state);
     try std.testing.expectError(error.Busy, host.secure());
     try std.testing.expectError(error.Busy, host.configure_security(provider.config()));
-    try host.security.?.step(fixture.clock_ms);
+    try host.security.?.step(host.smp_clock());
     const point = (try std.crypto.ecc.P256.basePoint.mul(@as([31]u8, @splat(0)) ++ [1]u8{2}, .big)).toUncompressedSec1();
     try host.security.?.receive(&([1]u8{0x0c} ++ smp.crypto.reverse(32, point[1..33].*) ++ smp.crypto.reverse(32, point[33..65].*)), fixture.clock_ms);
     try std.testing.expectEqual(smp.State.dhkey, host.security.?.state);
     try std.testing.expectError(error.Busy, host.secure());
     try std.testing.expectError(error.Busy, host.configure_security(provider.config()));
     try std.testing.expectEqual(@as(usize, 1), provider.steps);
+}
+
+test "host: an outer poll rechecks for a job started inside service_security" {
+    var fixture: Fixture = .{ .capture_only = true };
+    var provider: smp.TestCrypto = .{ .counter = 1 };
+    var host = Host.init(fixture.transport());
+    host.connection = 7;
+    host.command_credits = 1;
+    host.acl_capacity = 1;
+    host.acl_credits = 1;
+    host.security = smp.Session.init(provider.config(), false, @splat(0), @splat(1));
+    host.ltk_request = .{ .handle = 7, .valid = false };
+    // The LTK Negative Reply's command wait handles the request before its
+    // own reply arrives. The outer receive then sees the response's ACL ack.
+    try fixture.enqueue(.acl, &.{ 7, 0x20, 11, 0, 7, 0, 6, 0, 1, 3, 0, 8, 16, 0, 0 });
+    try host.poll(150);
+    try std.testing.expectEqual(@as(u32, 1), host.negative_ltk_replies);
+    try std.testing.expectEqual(@as(usize, 1), fixture.fragment_count);
+    try std.testing.expectEqual(smp.State.key_pair, host.security.?.state);
+    try std.testing.expectEqual(@as(usize, 0), provider.steps);
+    try std.testing.expectEqual(@as(u32, 0), fixture.last_receive_timeout);
+    try std.testing.expectError(error.Timeout, host.poll(150));
+    try std.testing.expectEqual(@as(usize, 1), provider.steps);
+}
+
+test "host: secure keeps waiting after a job reply renews the SMP deadline" {
+    var fixture: Fixture = .{
+        .capture_only = true,
+        .capture_ack = false,
+        .delayed_response_ms = 2,
+        .delayed_smp_failure = true,
+    };
+    var provider: smp.TestCrypto = .{
+        .counter = 1,
+        .steps_per_job = 2,
+        .step_delay = .{ .clock = &fixture.clock_ms, .ms = 29_999 },
+    };
+    var host = Host.init(fixture.transport());
+    host.connection = 7;
+    host.acl_capacity = 4;
+    host.acl_credits = 4;
+    host.security = smp.Session.init(provider.config(), true, @splat(0), @splat(1));
+    try fixture.enqueue(.acl, &.{ 7, 0x20, 11, 0, 7, 0, 6, 0, 2, 3, 0, 8, 16, 0, 0 });
+
+    // The first step leaves 1 ms on the old deadline. The second queues
+    // Public Key, extending it. Pairing Failed arrives just beyond the old
+    // deadline, after the host has sent all three Public Key fragments.
+    try std.testing.expectError(error.SecurityFailed, host.secure());
+    try std.testing.expectEqual(@as(usize, 2), provider.steps);
+    try std.testing.expectEqual(@as(usize, 4), fixture.fragment_count);
+    try std.testing.expectEqual(@as(u8, 0x0c), fixture.fragments[1][8]);
+    try std.testing.expectEqual(@as(u64, 31_001), fixture.clock_ms);
+    try std.testing.expectEqual(smp.State.failed, host.security.?.state);
+}
+
+test "host: ACL credit at the SMP deadline cannot send or renew an expired response" {
+    var fixture: Fixture = .{ .capture_only = true };
+    var provider: smp.TestCrypto = .{ .counter = 1, .steps_per_job = 2 };
+    var host = Host.init(fixture.transport());
+    host.connection = 7;
+    host.acl_capacity = 1;
+    host.security = smp.Session.init(provider.config(), false, @splat(0), @splat(1));
+    try host.security.?.receive(&.{ 1, 3, 0, 8, 16, 0, 0 }, fixture.clock_ms);
+    const deadline = host.security.?.deadline;
+    fixture.clock_ms = deadline - 1;
+    try fixture.enqueue_packet(.event, &.{ 0x13, 5, 1, 7, 0, 1, 0 }, true);
+
+    try std.testing.expectError(error.Timeout, host.poll(13));
+    try std.testing.expectEqual(@as(usize, 1), fixture.yielding_receives);
+    try std.testing.expectEqual(@as(usize, 0), fixture.fragment_count);
+    try std.testing.expectEqual(smp.State.timed_out, host.security.?.state);
+    try std.testing.expectEqual(deadline, host.security.?.deadline);
+    try std.testing.expectEqual(@as(usize, 1), provider.cancels);
 }
