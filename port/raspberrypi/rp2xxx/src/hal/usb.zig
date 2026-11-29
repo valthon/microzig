@@ -215,6 +215,131 @@ test "RP2xxx OUT halt clear preserves a completion or retires it and rearms DATA
 // Code
 // +++++++++++++++++++++++++++++++++++++++++++++++++
 
+const Bus = struct {
+    const State = enum { awake, suspended, waking };
+
+    bus_state: State = .awake,
+    last_frame: u11 = 0,
+    suspended_at: ?u64 = null,
+    wake_started: u64 = 0,
+    wake_frame: u11 = 0,
+    wake_idle_seen_at: ?u64 = null,
+
+    const Sample = struct {
+        suspended: bool,
+        cause: bool,
+        frame: u11,
+        frame_changed: bool,
+    };
+
+    fn sample(self: *Bus, ints: @TypeOf(peripherals.USB.INTS.read())) Sample {
+        const regs = peripherals.USB;
+        // Sample the live level before acknowledging only the saved causes.
+        // RP2040 datasheet §4.1.4 and RP2350 datasheet §12.7.5, INTR and SIE_STATUS.
+        const suspended = regs.SIE_STATUS.read().SUSPENDED != 0;
+        regs.SIE_STATUS.write(.{ .SUSPENDED = ints.DEV_SUSPEND, .RESUME = ints.DEV_RESUME_FROM_HOST });
+        const frame = regs.SOF_RD.read().COUNT;
+        const frame_changed = frame != self.last_frame;
+        self.last_frame = frame;
+        return .{
+            .suspended = suspended,
+            .cause = ints.DEV_SUSPEND != 0 or ints.DEV_RESUME_FROM_HOST != 0,
+            .frame = frame,
+            .frame_changed = frame_changed,
+        };
+    }
+
+    fn reconcile(self: *Bus, controller: anytype, interface: anytype, target: State, suspend_evidence_at: ?u64) void {
+        const previous = self.bus_state;
+        self.bus_state = target;
+        if (target == .suspended) {
+            if (suspend_evidence_at) |at| self.suspended_at = at;
+            if (previous == .awake and @hasDecl(@TypeOf(controller.*), "on_suspend"))
+                controller.on_suspend(interface);
+        } else {
+            self.suspended_at = null;
+            if (target == .awake and previous != .awake and @hasDecl(@TypeOf(controller.*), "on_resume"))
+                controller.on_resume(interface);
+        }
+    }
+
+    fn before_packet(self: *Bus, controller: anytype, interface: anytype, packet: *bool) void {
+        if (packet.*) return;
+        packet.* = true;
+        if (self.bus_state != .awake) self.reconcile(controller, interface, .awake, null);
+    }
+
+    fn finish_poll(self: *Bus, controller: anytype, interface: anytype, observed: Sample, packet: bool, now: u64) void {
+        const target: State = switch (self.bus_state) {
+            .awake => if (observed.suspended) .suspended else .awake,
+            .suspended => if (!observed.suspended or observed.frame_changed) .awake else .suspended,
+            .waking => self.waking_target(observed, now),
+        };
+        if (self.bus_state == .waking and target == .suspended) {
+            // An ignored drive preserves the published suspend.
+            self.bus_state = .suspended;
+            self.suspended_at = now;
+        }
+        const fresh_suspend = target == .suspended and (self.bus_state != target or observed.cause or packet);
+        self.reconcile(controller, interface, target, if (fresh_suspend) now else null);
+    }
+
+    fn waking_target(self: *Bus, observed: Sample, now: u64) State {
+        if (observed.frame != self.wake_frame) {
+            self.wake_idle_seen_at = null;
+            return .awake;
+        }
+        // USB 2.0 §7.1.7.6 and Table 7-14: allow up to 15 ms for our drive plus
+        // 3 ms for idle detection, then require idle across two samples 3 ms apart.
+        if (!observed.suspended or now -% self.wake_started < 18_000) {
+            self.wake_idle_seen_at = null;
+            return .waking;
+        }
+        if (self.wake_idle_seen_at) |since| {
+            if (now -% since >= 3_000) return .suspended;
+        } else self.wake_idle_seen_at = now;
+        return .waking;
+    }
+
+    fn signal_resume(self: *Bus) error{NotSuspended}!void {
+        const regs = peripherals.USB;
+        if (self.bus_state != .suspended) return error.NotSuspended;
+        // DEV_SUSPEND can latch after the level the poll published suspend from,
+        // before or during the wait below. With no other cause, the frame unchanged
+        // and the level still 1, it is the same suspend: acknowledge it as the poll
+        // would, count the guard again from it, and check once more. Another
+        // DEV_SUSPEND means the state changed inside the restarted guard: refuse and
+        // leave it for the poll, so one call waits out at most two guards.
+        var acknowledged = false;
+        const frame = while (true) {
+            const suspended_at = self.suspended_at.?;
+            // Count all of T_WTRSM from the latest suspend evidence (USB 2.0 Table 7-14).
+            while (time.get_time_since_boot().to_us() -% suspended_at < 5_000) {}
+
+            const ints = regs.INTS.read();
+            if (ints.DEV_RESUME_FROM_HOST != 0 or ints.SETUP_REQ != 0 or ints.BUS_RESET != 0)
+                return error.NotSuspended;
+            const frame = regs.SOF_RD.read().COUNT;
+            if (frame != self.last_frame or regs.SIE_STATUS.read().SUSPENDED == 0) return error.NotSuspended;
+            if (ints.DEV_SUSPEND == 0) break frame;
+            if (acknowledged) return error.NotSuspended;
+            // Acknowledge this cause alone (RP2040 datasheet §4.1.4, RP2350 §12.7.5, SIE_STATUS).
+            regs.SIE_STATUS.write(.{ .SUSPENDED = 1 });
+            self.suspended_at = time.get_time_since_boot().to_us();
+            acknowledged = true;
+        };
+
+        self.wake_frame = frame;
+        self.wake_started = time.get_time_since_boot().to_us();
+        self.wake_idle_seen_at = null;
+        self.bus_state = .waking;
+        self.suspended_at = null;
+        // SIE_CTRL.RESUME starts the timed device drive (RP2040 datasheet §4.1.4,
+        // SIE_CTRL, and RP2350 datasheet §12.7.3.8.4).
+        regs.SIE_CTRL.modify(.{ .RESUME = 1 });
+    }
+};
+
 /// A set of functions required by the abstract USB impl to
 /// create a concrete one.
 pub fn Polled(config: Config) type {
@@ -232,6 +357,7 @@ fn polled_for_chip(config: Config, comptime controller_chip: @TypeOf(chip)) type
             .max_supported_bcd_usb = .v1_10,
             .max_packet_size0 = 64,
             .max_packet_size = 64,
+            .supports_remote_wakeup = true,
             .default_vendor = .{ .id = 0x2E8A, .str = "Raspberry Pi" },
             .default_product = switch (controller_chip) {
                 .RP2040 => .{ .id = 0x000A, .str = "Pico test device" },
@@ -252,6 +378,7 @@ fn polled_for_chip(config: Config, comptime controller_chip: @TypeOf(chip)) type
             .ep_set_stall = ep_set_stall,
             .control_out_data = true,
             .set_address = set_address,
+            .signal_resume = signal_resume,
         };
 
         endpoints: [config.max_endpoints_count][2]HardwareEndpointData,
@@ -259,6 +386,7 @@ fn polled_for_chip(config: Config, comptime controller_chip: @TypeOf(chip)) type
         control: usb.ControlRequest = .{},
         flash_reset_status: FlashResetStatus = .idle,
         owner_generation: u32,
+        bus: Bus = .{},
         data_buffer: []align(64) u8,
         interface: usb.DeviceInterface,
 
@@ -275,6 +403,8 @@ fn polled_for_chip(config: Config, comptime controller_chip: @TypeOf(chip)) type
 
             // Check which interrupt flags are set.
             const ints = peripherals.USB.INTS.read();
+            const observed = self.bus.sample(ints);
+            var packet = false;
 
             // Co-latched SETUP or reset makes EP0 completion ownership ambiguous.
             if (self.finish_latched_flash_reset()) return;
@@ -313,6 +443,7 @@ fn polled_for_chip(config: Config, comptime controller_chip: @TypeOf(chip)) type
                 defer if (flash_reset) |*reset| {
                     reset.target = null;
                 };
+                self.bus.before_packet(controller, &self.interface, &packet);
                 controller.on_setup_req(&self.interface, &setup);
                 if (self.flash_reset_status == .requested) self.flash_reset_status = .idle;
                 if (self.control.needs_stall() and !ep0_superseded()) self.stall_control();
@@ -349,9 +480,8 @@ fn polled_for_chip(config: Config, comptime controller_chip: @TypeOf(chip)) type
                         var state = ctrl.read();
                         if (state.AVAILABLE_0 == 0) {
                             // STATUS clears STALL (RP2040 datasheet 4.1.2.8.2–3,
-                            // RP2350 datasheet 12.7.3.8.2–3). For the H8 suspend fallback
-                            // in docs/design/usb-device.md, restore STALL before the callback
-                            // can arm another packet on a halted endpoint.
+                            // RP2350 datasheet 12.7.3.8.2–3). Restore STALL before the
+                            // callback can arm another packet on a halted endpoint.
                             if (self.interface.halted.contains(ep)) {
                                 state.STALL = 1;
                                 ctrl.write(state);
@@ -367,12 +497,12 @@ fn polled_for_chip(config: Config, comptime controller_chip: @TypeOf(chip)) type
                             peripherals.USB.BUFF_STATUS.write_raw(bit);
 
                             log.debug("buffer ep{} {t}", .{ ep_num, ep.dir });
-                            if (ep.num == .ep0 and ep.dir == .out) {
-                                if (self.control.out_packet()) {
-                                    controller.on_buffer(&self.interface, ep);
-                                    if (self.control.needs_stall()) self.stall_control();
-                                }
-                            } else controller.on_buffer(&self.interface, ep);
+                            const control_out = ep == usb.types.Endpoint.out(.ep0);
+                            if (!control_out or self.control.out_packet()) {
+                                self.bus.before_packet(controller, &self.interface, &packet);
+                                controller.on_buffer(&self.interface, ep);
+                                if (control_out and self.control.needs_stall()) self.stall_control();
+                            }
                         }
                     }
                 }
@@ -396,8 +526,21 @@ fn polled_for_chip(config: Config, comptime controller_chip: @TypeOf(chip)) type
                 self.interface.set_address(0);
                 self.control = .{};
                 self.flash_reset_status = .idle;
+                self.bus.before_packet(controller, &self.interface, &packet);
                 controller.on_bus_reset(&self.interface);
             }
+            self.bus.finish_poll(controller, &self.interface, observed, packet, time.get_time_since_boot().to_us());
+        }
+
+        fn from_interface(itf: *usb.DeviceInterface) *@This() {
+            return @alignCast(@fieldParentPtr("interface", itf));
+        }
+
+        fn signal_resume(itf: *usb.DeviceInterface) usb.RemoteWakeupError!void {
+            const self = from_interface(itf);
+            // A retired handle's bus state is not the bus that the next owner drives.
+            if (!self.owns_usbctrl()) return error.NotSuspended;
+            return self.bus.signal_resume();
         }
 
         /// Acquire USBCTRL from foreground. Call deinit before initializing it again.
@@ -483,6 +626,8 @@ fn polled_for_chip(config: Config, comptime controller_chip: @TypeOf(chip)) type
                 .BUS_RESET = 1,
                 // We've gotten a setup request on EP0
                 .SETUP_REQ = 1,
+                .DEV_SUSPEND = 1,
+                .DEV_RESUME_FROM_HOST = 1,
             });
 
             var self: @This() = .{
@@ -549,7 +694,7 @@ fn polled_for_chip(config: Config, comptime controller_chip: @TypeOf(chip)) type
         ) error{BufferBusy}!usb.types.PacketLength {
             log.debug("writev {t} {}: {any}", .{ ep_num, data[0].len, data[0] });
 
-            const self: *@This() = @fieldParentPtr("interface", itf);
+            const self = from_interface(itf);
             const bufctrl_ptr = &buffer_control[@backingInt(ep_num)].in;
             var bufctrl = bufctrl_ptr.read();
             // RP2040 datasheet §4.1.4 and RP2350 datasheet §12.7.5: AVAILABLE hands
@@ -624,7 +769,7 @@ fn polled_for_chip(config: Config, comptime controller_chip: @TypeOf(chip)) type
             for (data[1..]) |d| total_len += d.len;
             log.debug("readv {t} {}", .{ ep_num, total_len });
 
-            const self: *@This() = @fieldParentPtr("interface", itf);
+            const self = from_interface(itf);
             assert(data.len > 0);
 
             const bufctrl = buffer_control[@backingInt(ep_num)].out.read();
@@ -649,7 +794,7 @@ fn polled_for_chip(config: Config, comptime controller_chip: @TypeOf(chip)) type
         ) void {
             log.debug("listen {t} {}", .{ ep_num, len });
 
-            const self: *@This() = @fieldParentPtr("interface", itf);
+            const self = from_interface(itf);
             if (ep_num == .ep0) self.control.listen();
             const bufctrl_ptr = &buffer_control[@backingInt(ep_num)].out;
 
@@ -773,7 +918,7 @@ fn polled_for_chip(config: Config, comptime controller_chip: @TypeOf(chip)) type
                 state.STALL = 1;
                 ctrl.write(state);
             } else {
-                const self: *@This() = @fieldParentPtr("interface", itf);
+                const self = from_interface(itf);
                 assert(action != .clear_and_retire_out or ep.dir == .out);
                 const retire_out_capacity = if (action == .clear_and_retire_out)
                     self.out_listen_lengths[@backingInt(ep.num)]
@@ -808,7 +953,7 @@ fn polled_for_chip(config: Config, comptime controller_chip: @TypeOf(chip)) type
                 .{ ep.num, ep.dir, attr.transfer_type, attr.synchronisation, attr.usage, desc.max_packet_size.native() },
             );
 
-            const self: *@This() = @fieldParentPtr("interface", itf);
+            const self = from_interface(itf);
 
             assert(@backingInt(desc.endpoint.num) < config.max_endpoints_count);
 
@@ -1500,6 +1645,9 @@ test "a replacement SETUP or bus reset at the flash status arm cancels reboot" {
         var event: FlashStatusRace = undefined;
 
         fn latch_at_arm() void {
+            // Poll samples SIE_STATUS for suspend before it acknowledges the SETUP;
+            // the arm comes after that acknowledgment.
+            if (peripherals.USB.SIE_STATUS.bits.SETUP_REC != 0) return;
             const available = buffer_control[0].in.read().AVAILABLE_0 != 0;
             if (available != after_arm) return;
             peripherals.USB.SIE_STATUS.on_read = null;
@@ -1703,4 +1851,439 @@ test "the BOOTSEL reset request accepts GPIOs 32 through 47 only on the larger p
     try std.testing.expectEqual(1, ep0_in.read().AVAILABLE_0);
     try std.testing.expect(!rom.bootsel.active_low);
     try std.testing.expectEqual(@as(?u6, 0), rom.bootsel.gpio);
+}
+
+const test_regs = peripherals.USB;
+const TestInterrupts = @TypeOf(test_regs.INTS.read());
+
+const CountingController = struct {
+    events: [16]u8 = undefined,
+    len: usize = 0,
+
+    fn record(self: *CountingController, event: u8) void {
+        self.events[self.len] = event;
+        self.len += 1;
+    }
+
+    fn expect(self: *const CountingController, expected: []const u8) !void {
+        try std.testing.expectEqualStrings(expected, self.events[0..self.len]);
+    }
+
+    pub fn on_suspend(self: *CountingController, _: *usb.DeviceInterface) void {
+        self.record('s');
+    }
+
+    pub fn on_resume(self: *CountingController, _: *usb.DeviceInterface) void {
+        self.record('r');
+    }
+
+    pub fn on_setup_req(self: *CountingController, _: *usb.DeviceInterface, _: *const usb.types.SetupPacket) void {
+        self.record('p');
+    }
+
+    pub fn on_buffer(self: *CountingController, _: *usb.DeviceInterface, comptime _: usb.types.Endpoint) void {
+        self.record('c');
+    }
+
+    pub fn on_bus_reset(self: *CountingController, _: *usb.DeviceInterface) void {
+        self.record('b');
+    }
+};
+
+fn init_suspend_test_device() TestDevice {
+    time.now_us = 0;
+    time.on_clock = null;
+    return TestDevice.init();
+}
+
+fn suspend_test_device(dev: *TestDevice, ctl: *CountingController) !void {
+    test_regs.SIE_STATUS.level = 1;
+    time.now_us = 3_000;
+    dev.poll(ctl);
+    try std.testing.expectEqual(.suspended, dev.bus.bus_state);
+    try std.testing.expectEqual(3_000, dev.bus.suspended_at.?);
+}
+
+/// Latch host events the way the controller does: SETUP and reset in SIE_STATUS as well.
+fn latch_interrupts(flags: TestInterrupts) void {
+    test_regs.INTS.write(flags);
+    test_regs.SIE_STATUS.latch(.{ .SETUP_REC = flags.SETUP_REQ, .BUS_RESET = flags.BUS_RESET });
+}
+
+test "rp2xxx init enables the suspend and resume causes" {
+    if (!test_usb_core_available) return error.SkipZigTest;
+
+    var dev = init_suspend_test_device();
+    var ctl: CountingController = .{};
+    defer dev.deinit(&ctl);
+    const enabled = test_regs.INTE.read();
+    try std.testing.expectEqual(1, enabled.DEV_SUSPEND);
+    try std.testing.expectEqual(1, enabled.DEV_RESUME_FROM_HOST);
+}
+
+test "rp2xxx takes a SETUP after its interrupt snapshot on the next poll" {
+    if (!test_usb_core_available) return error.SkipZigTest;
+
+    const Late = struct {
+        fn latch() void {
+            test_regs.SIE_STATUS.on_read = null;
+            test_regs.SIE_STATUS.latch(.{ .SETUP_REC = 1 });
+            test_regs.INTS.modify(.{ .DEV_SUSPEND = 1 });
+            test_regs.SIE_STATUS.level = 1;
+        }
+    };
+    var dev = init_suspend_test_device();
+    var ctl: CountingController = .{};
+    defer dev.deinit(&ctl);
+    time.now_us = 3_000;
+    test_regs.SIE_STATUS.on_read = Late.latch;
+    dev.poll(&ctl);
+    try ctl.expect("s");
+    try std.testing.expectEqual(1, test_regs.INTS.read().SETUP_REQ);
+
+    dev.poll(&ctl);
+    try ctl.expect("srps");
+    try std.testing.expectEqual(.suspended, dev.bus.bus_state);
+    try std.testing.expectEqual(0, test_regs.INTS.read().SETUP_REQ);
+}
+
+test "rp2xxx reconciles a dispatched completion before the sampled suspend" {
+    if (!test_usb_core_available) return error.SkipZigTest;
+
+    const Late = struct {
+        fn complete() void {
+            test_regs.SIE_STATUS.after_read = null;
+            test_regs.BUFF_STATUS.raw |= 1 << 2;
+            test_regs.SIE_STATUS.level = 0;
+        }
+    };
+    var dev = init_suspend_test_device();
+    var ctl: CountingController = .{};
+    defer dev.deinit(&ctl);
+    try suspend_test_device(&dev, &ctl);
+
+    // An older deferred OUT bit makes INTS.BUFF_STATUS visible. A distinct IN
+    // completion arrives after SIE_STATUS has been sampled, before dispatch.
+    const deferred = 1 << 3;
+    buffer_control[1].out.write(.{ .AVAILABLE_0 = 1 });
+    test_regs.BUFF_STATUS.raw = deferred;
+    test_regs.INTS.modify(.{ .BUFF_STATUS = 1 });
+    test_regs.SIE_STATUS.after_read = Late.complete;
+    dev.poll(&ctl);
+    try ctl.expect("srcs");
+    try std.testing.expectEqual(.suspended, dev.bus.bus_state);
+    try std.testing.expectEqual(deferred, test_regs.BUFF_STATUS.raw);
+    dev.poll(&ctl);
+    try ctl.expect("srcsr");
+}
+
+test "rp2xxx reconciles level changes during acknowledgment in both directions" {
+    if (!test_usb_core_available) return error.SkipZigTest;
+
+    var dev = init_suspend_test_device();
+    var ctl: CountingController = .{};
+    defer dev.deinit(&ctl);
+    test_regs.INTS.modify(.{ .DEV_SUSPEND = 1 });
+    test_regs.SIE_STATUS.level_at_ack = 1;
+    dev.poll(&ctl);
+    try ctl.expect("");
+    try std.testing.expectEqual(1, test_regs.SIE_STATUS.ack.SUSPENDED);
+    try std.testing.expectEqual(0, test_regs.SIE_STATUS.ack.RESUME);
+    try std.testing.expectEqual(0, test_regs.INTS.read().DEV_SUSPEND);
+
+    test_regs.INTS.modify(.{ .DEV_RESUME_FROM_HOST = 1 });
+    test_regs.SIE_STATUS.level_at_ack = 0;
+    dev.poll(&ctl);
+    try ctl.expect("s");
+    try std.testing.expectEqual(0, test_regs.SIE_STATUS.ack.SUSPENDED);
+    try std.testing.expectEqual(1, test_regs.SIE_STATUS.ack.RESUME);
+    try std.testing.expectEqual(0, test_regs.INTS.read().DEV_RESUME_FROM_HOST);
+
+    dev.poll(&ctl);
+    try ctl.expect("sr");
+}
+
+test "rp2xxx SOF-only resume and re-suspend refreshes the wakeup guard" {
+    if (!test_usb_core_available) return error.SkipZigTest;
+
+    var dev = init_suspend_test_device();
+    var ctl: CountingController = .{};
+    defer dev.deinit(&ctl);
+    try suspend_test_device(&dev, &ctl);
+    test_regs.SOF_RD.write(.{ .COUNT = 1 });
+    time.now_us = 9_000;
+    dev.poll(&ctl);
+    try ctl.expect("sr");
+    dev.poll(&ctl);
+    try ctl.expect("srs");
+    try std.testing.expectEqual(9_001, dev.bus.suspended_at.?);
+
+    // INTS sees a completion, but it is still owned by the controller.
+    test_regs.BUFF_STATUS.raw = 1 << 3;
+    test_regs.INTS.modify(.{ .BUFF_STATUS = 1 });
+    buffer_control[1].out.write(.{ .AVAILABLE_0 = 1 });
+    dev.poll(&ctl);
+    try ctl.expect("srs");
+    try std.testing.expectEqual(1 << 3, test_regs.BUFF_STATUS.raw);
+    try dev.interface.signal_resume();
+    try std.testing.expect(dev.bus.wake_started >= 14_001);
+    try std.testing.expectEqual(1, test_regs.SIE_CTRL.read().RESUME);
+}
+
+test "rp2xxx wakeup pre-checks preserve pending host activity" {
+    if (!test_usb_core_available) return error.SkipZigTest;
+
+    // A DEV_SUSPEND beside host activity is not acknowledged: the poll takes both.
+    for ([_]TestInterrupts{
+        .{ .DEV_RESUME_FROM_HOST = 1 },
+        .{ .SETUP_REQ = 1 },
+        .{ .BUS_RESET = 1 },
+    }) |activity| for ([_]u1{ 0, 1 }) |dev_suspend| {
+        var flags = activity;
+        flags.DEV_SUSPEND = dev_suspend;
+        var dev = init_suspend_test_device();
+        var ctl: CountingController = .{};
+        defer dev.deinit(&ctl);
+        try suspend_test_device(&dev, &ctl);
+        latch_interrupts(flags);
+        try std.testing.expectError(error.NotSuspended, dev.interface.signal_resume());
+        try std.testing.expectEqual(flags, test_regs.INTS.read());
+        try std.testing.expectEqual(0, test_regs.SIE_CTRL.read().RESUME);
+        dev.poll(&ctl);
+        try std.testing.expectEqual(TestInterrupts{}, test_regs.INTS.read());
+    };
+    for ([_]u1{ 0, 1 }) |level| for ([_]u1{ 0, 1 }) |dev_suspend| {
+        var dev = init_suspend_test_device();
+        var ctl: CountingController = .{};
+        defer dev.deinit(&ctl);
+        try suspend_test_device(&dev, &ctl);
+        test_regs.SIE_STATUS.level = level;
+        test_regs.SOF_RD.write(.{ .COUNT = level });
+        test_regs.INTS.modify(.{ .DEV_SUSPEND = dev_suspend });
+        try std.testing.expectError(error.NotSuspended, dev.interface.signal_resume());
+        try std.testing.expectEqual(0, test_regs.SIE_CTRL.read().RESUME);
+        try std.testing.expectEqual(dev_suspend, test_regs.INTS.read().DEV_SUSPEND);
+        dev.poll(&ctl);
+        try ctl.expect("sr");
+    };
+}
+
+test "rp2xxx wakeup acknowledges a DEV_SUSPEND that latched after the published suspend" {
+    if (!test_usb_core_available) return error.SkipZigTest;
+
+    const Late = struct {
+        var at: u64 = 0;
+        fn latch(now: u64) void {
+            if (now < at) return;
+            time.on_clock = null;
+            test_regs.INTS.modify(.{ .DEV_SUSPEND = 1 });
+        }
+    };
+    // Latched before the call (the bench case), and inside the guard wait.
+    for ([_]?u64{ null, 6_000 }) |during_wait| {
+        var dev = init_suspend_test_device();
+        var ctl: CountingController = .{};
+        defer dev.deinit(&ctl);
+        defer time.on_clock = null;
+        try suspend_test_device(&dev, &ctl);
+        if (during_wait) |at| {
+            Late.at = at;
+            time.on_clock = Late.latch;
+        } else test_regs.INTS.modify(.{ .DEV_SUSPEND = 1 });
+
+        try dev.interface.signal_resume();
+        // Only the suspend cause was acknowledged, after the first guard ended at
+        // 8 ms, and the drive waited a full guard from that acknowledgment.
+        try std.testing.expectEqual(@TypeOf(test_regs.SIE_STATUS.ack){ .SUSPENDED = 1 }, test_regs.SIE_STATUS.ack);
+        try std.testing.expectEqual(TestInterrupts{}, test_regs.INTS.read());
+        try std.testing.expect(dev.bus.wake_started >= 13_000);
+        try std.testing.expectEqual(1, test_regs.SIE_CTRL.read().RESUME);
+        try std.testing.expectEqual(.waking, dev.bus.bus_state);
+
+        dev.poll(&ctl);
+        try ctl.expect("s");
+        test_regs.SOF_RD.write(.{ .COUNT = 1 });
+        dev.poll(&ctl);
+        try ctl.expect("sr");
+    }
+}
+
+test "rp2xxx wakeup refuses a second DEV_SUSPEND inside the restarted guard" {
+    if (!test_usb_core_available) return error.SkipZigTest;
+
+    const Again = struct {
+        fn latch(now: u64) void {
+            if (now < 10_000) return;
+            time.on_clock = null;
+            test_regs.INTS.modify(.{ .DEV_SUSPEND = 1 });
+        }
+    };
+    var dev = init_suspend_test_device();
+    var ctl: CountingController = .{};
+    defer dev.deinit(&ctl);
+    defer time.on_clock = null;
+    try suspend_test_device(&dev, &ctl);
+    test_regs.INTS.modify(.{ .DEV_SUSPEND = 1 });
+    time.on_clock = Again.latch;
+
+    try std.testing.expectError(error.NotSuspended, dev.interface.signal_resume());
+    try std.testing.expectEqual(1, test_regs.INTS.read().DEV_SUSPEND);
+    try std.testing.expectEqual(0, test_regs.SIE_CTRL.read().RESUME);
+    try std.testing.expectEqual(.suspended, dev.bus.bus_state);
+    const acknowledged_at = dev.bus.suspended_at.?;
+    try std.testing.expect(acknowledged_at >= 8_000 and acknowledged_at < 10_000);
+
+    // The poll takes the second cause as fresh evidence, with no second on_suspend.
+    time.now_us = 20_000;
+    dev.poll(&ctl);
+    try ctl.expect("s");
+    try std.testing.expectEqual(TestInterrupts{}, test_regs.INTS.read());
+    try std.testing.expectEqual(20_000, dev.bus.suspended_at.?);
+    try dev.interface.signal_resume();
+    try std.testing.expect(dev.bus.wake_started >= 25_000);
+    try std.testing.expectEqual(1, test_regs.SIE_CTRL.read().RESUME);
+}
+
+test "rp2xxx remote wakeup waits T_WTRSM and reports resume only on host activity" {
+    if (!test_usb_core_available) return error.SkipZigTest;
+
+    var dev = init_suspend_test_device();
+    var ctl: CountingController = .{};
+    defer dev.deinit(&ctl);
+    try suspend_test_device(&dev, &ctl);
+    try dev.interface.signal_resume();
+    try std.testing.expect(dev.bus.wake_started >= 8_000);
+    try std.testing.expectEqual(1, test_regs.SIE_CTRL.read().RESUME);
+
+    test_regs.INTS.modify(.{ .DEV_RESUME_FROM_HOST = 1 });
+    test_regs.SIE_STATUS.level = 0;
+    time.now_us = 9_000;
+    dev.poll(&ctl);
+    time.now_us = 108_000;
+    dev.poll(&ctl);
+    try ctl.expect("s");
+    try std.testing.expectEqual(.waking, dev.bus.bus_state);
+
+    test_regs.SOF_RD.write(.{ .COUNT = 1 });
+    dev.poll(&ctl);
+    try ctl.expect("sr");
+    try std.testing.expectEqual(.awake, dev.bus.bus_state);
+}
+
+test "rp2xxx two idle samples end an ignored wakeup silently" {
+    if (!test_usb_core_available) return error.SkipZigTest;
+
+    var dev = init_suspend_test_device();
+    var ctl: CountingController = .{};
+    defer dev.deinit(&ctl);
+    try suspend_test_device(&dev, &ctl);
+    try dev.interface.signal_resume();
+    const started = dev.bus.wake_started;
+
+    time.now_us = started + 17_999;
+    dev.poll(&ctl);
+    try std.testing.expectEqual(null, dev.bus.wake_idle_seen_at);
+    time.now_us = started + 18_000;
+    dev.poll(&ctl);
+    try std.testing.expectEqual(started + 18_000, dev.bus.wake_idle_seen_at.?);
+    time.now_us = started + 20_999;
+    dev.poll(&ctl);
+    try std.testing.expectEqual(.waking, dev.bus.bus_state);
+    time.now_us = started + 21_000;
+    dev.poll(&ctl);
+    try std.testing.expectEqual(.suspended, dev.bus.bus_state);
+    try ctl.expect("s");
+
+    test_regs.SIE_CTRL.modify(.{ .RESUME = 0 });
+    try dev.interface.signal_resume();
+    try std.testing.expectEqual(1, test_regs.SIE_CTRL.read().RESUME);
+    try ctl.expect("s");
+}
+
+test "rp2xxx bus reset reports resume from suspend and from a wakeup in progress" {
+    if (!test_usb_core_available) return error.SkipZigTest;
+
+    for ([_]bool{ false, true }) |waking| {
+        var dev = init_suspend_test_device();
+        var ctl: CountingController = .{};
+        defer dev.deinit(&ctl);
+        try suspend_test_device(&dev, &ctl);
+        if (waking) try dev.interface.signal_resume();
+        test_regs.SIE_STATUS.level = 0;
+        latch_interrupts(.{ .BUS_RESET = 1 });
+        dev.poll(&ctl);
+        try ctl.expect("srb");
+        try std.testing.expectEqual(.awake, dev.bus.bus_state);
+        try std.testing.expectEqual(0, test_regs.INTS.read().BUS_RESET);
+    }
+}
+
+test "rp2xxx bus reset from awake with level zero reports only reset" {
+    if (!test_usb_core_available) return error.SkipZigTest;
+
+    var dev = init_suspend_test_device();
+    var ctl: CountingController = .{};
+    defer dev.deinit(&ctl);
+    latch_interrupts(.{ .BUS_RESET = 1 });
+    dev.poll(&ctl);
+    try ctl.expect("b");
+    try std.testing.expectEqual(.awake, dev.bus.bus_state);
+}
+
+test "rp2xxx a counting controller sees suspend and resume alternate" {
+    if (!test_usb_core_available) return error.SkipZigTest;
+
+    var dev = init_suspend_test_device();
+    var ctl: CountingController = .{};
+    defer dev.deinit(&ctl);
+    try suspend_test_device(&dev, &ctl);
+    try dev.interface.signal_resume();
+    test_regs.SIE_STATUS.level = 0;
+    latch_interrupts(.{ .SETUP_REQ = 1 });
+    dev.poll(&ctl);
+    try ctl.expect("srp");
+
+    test_regs.SIE_STATUS.level = 1;
+    dev.poll(&ctl);
+    dev.poll(&ctl);
+    test_regs.SIE_STATUS.level = 0;
+    latch_interrupts(.{ .BUS_RESET = 1 });
+    dev.poll(&ctl);
+    dev.poll(&ctl);
+    try ctl.expect("srpsrb");
+}
+
+test "rp2xxx suspend and resume work without optional controller callbacks" {
+    if (!test_usb_core_available) return error.SkipZigTest;
+
+    const Controller = struct {
+        pub fn on_setup_req(_: *@This(), _: *usb.DeviceInterface, _: *const usb.types.SetupPacket) void {}
+        pub fn on_buffer(_: *@This(), _: *usb.DeviceInterface, comptime _: usb.types.Endpoint) void {}
+        pub fn on_bus_reset(_: *@This(), _: *usb.DeviceInterface) void {}
+    };
+    var dev = init_suspend_test_device();
+    var ctl: Controller = .{};
+    defer dev.deinit(&ctl);
+    test_regs.SIE_STATUS.level = 1;
+    dev.poll(&ctl);
+    try std.testing.expectEqual(.suspended, dev.bus.bus_state);
+    test_regs.SIE_STATUS.level = 0;
+    dev.poll(&ctl);
+    try std.testing.expectEqual(.awake, dev.bus.bus_state);
+}
+
+test "rp2xxx a retired handle cannot drive resume on the next USBCTRL owner" {
+    if (!test_usb_core_available) return error.SkipZigTest;
+
+    var retired = init_suspend_test_device();
+    var old_ctl: CountingController = .{};
+    try suspend_test_device(&retired, &old_ctl);
+    retired.deinit(&old_ctl);
+
+    var active = TestDevice.init();
+    var ctl: CountingController = .{};
+    defer active.deinit(&ctl);
+    test_regs.SIE_STATUS.level = 1;
+    try std.testing.expectError(error.NotSuspended, retired.interface.signal_resume());
+    try std.testing.expectEqual(0, test_regs.SIE_CTRL.read().RESUME);
 }

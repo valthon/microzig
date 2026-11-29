@@ -119,6 +119,7 @@ pub fn build(b: *std.Build) !void {
         .{ .target = pico2_w_ram_riscv, .name = "pico2_w_ram_riscv_rtt-log", .file = "src/rtt_log.zig" },
         .{ .target = pico2_w_ram_riscv, .name = "pico2_w_ram_riscv_hazard3-irq-priority", .file = "src/rp2350_only/hazard3_irq_priority.zig" },
         .{ .target = pico2_w_ram, .name = "pico2_w_ram_net-access_point", .file = "src/net/access_point.zig" },
+        .{ .target = pico2_w_ram, .name = "pico2_w_ram_usb-suspend", .file = "src/usb_suspend.zig" },
         // RaspberryPi Boards:
         .{ .target = raspberrypi.pico, .name = "pico_board_blinky", .file = "src/board_blinky.zig" },
         .{ .target = raspberrypi.pico, .name = "pico_random", .file = "src/rp2040_only/random.zig" },
@@ -217,6 +218,7 @@ pub fn build(b: *std.Build) !void {
         .{ .name = "usb-hid", .file = "src/usb_hid.zig" },
         .{ .name = "usb-cdc", .file = "src/usb_cdc.zig" },
         .{ .name = "usb-raw-echo", .file = "src/usb_raw_echo.zig" },
+        .{ .name = "usb-suspend", .file = "src/usb_suspend.zig" },
         .{ .name = "dma", .file = "src/dma.zig" },
         .{ .name = "cyw43", .file = "src/cyw43.zig" },
         .{ .name = "cyw43-blinky", .file = "src/cyw43/blinky.zig" },
