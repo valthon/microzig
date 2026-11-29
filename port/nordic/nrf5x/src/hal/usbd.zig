@@ -7,6 +7,9 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const log = std.log.scoped(.usb_dev);
+// The default Zig test runner fails any test that emits an error log. The host
+// deliberately injects DMA timeouts and checks the same quarantine and callbacks.
+const log_dma_fault = if (builtin.is_test) log.warn else log.err;
 const microzig = @import("microzig");
 const cpu = microzig.cpu;
 const ble_enabled = microzig.options.hal.ble;
@@ -21,10 +24,52 @@ const DMA = @import("./usbd/dma.zig");
 const out_flow = @import("./usbd/out_flow.zig");
 
 test {
+    _ = errata;
     _ = ep0;
     _ = DMA;
     _ = out_flow;
 }
+
+const suspend_io = if (builtin.is_test) @import("usbd/suspend_test_io.zig") else struct {
+    fn read_power() @TypeOf(peripherals.POWER.USBREGSTATUS.read()) {
+        return peripherals.POWER.USBREGSTATUS.read();
+    }
+
+    fn read_sof() bool {
+        return peripherals.USBD.EVENTS_SOF.raw != 0;
+    }
+
+    fn clear_sof() void {
+        peripherals.USBD.EVENTS_SOF.write_raw(0);
+    }
+
+    fn enable_sof(enabled: bool) void {
+        if (enabled)
+            peripherals.USBD.INTENSET.write(.{ .SOF = .Enabled })
+        else
+            peripherals.USBD.INTENCLR.write(.{ .SOF = .Enabled });
+    }
+
+    fn drive_resume() void {
+        // nRF52840 PS v1.1 §6.35.7.3, Remote wakeup.
+        peripherals.USBD.DPDMVALUE.write(.{ .STATE = .Resume });
+        peripherals.USBD.TASKS_DPDMDRIVE.write(.{ .TASKS_DPDMDRIVE = .Trigger });
+    }
+
+    fn read_notification_causes() u32 {
+        return peripherals.USBD.EVENTCAUSE.raw;
+    }
+
+    fn start_dma(dir: usb.types.Dir, i: u4) void {
+        switch (dir) {
+            .in => peripherals.USBD.TASKS_STARTEPIN[i].write_raw(1),
+            .out => peripherals.USBD.TASKS_STARTEPOUT[i].write_raw(1),
+        }
+    }
+
+    const enable_counter = cpu.dwt_cycle_counter.enable;
+    const cycles = cpu.dwt_cycle_counter.read;
+};
 
 // +++++++++++++++++++++++++++++++++++++++++++++++++
 // Code
@@ -57,6 +102,8 @@ const CAUSE_SUSPEND: u32 = 1 << 8;
 const CAUSE_RESUME: u32 = 1 << 9;
 const CAUSE_USBWUALLOWED: u32 = 1 << 10;
 const CAUSE_READY: u32 = 1 << 11;
+const suspend_causes = CAUSE_SUSPEND | CAUSE_RESUME;
+const BusState = enum { awake, suspended, waking };
 
 // CLOCK's HFCLKSTAT (nRF52840 PS v1.1, 5.4.3.17): SRC = Xtal in bit 0, STATE = Running in
 // bit 16.
@@ -124,6 +171,7 @@ pub const USBD = struct {
     /// `enter_low_power`). Tasks and the registers of 6.35.12 are then out of reach. `poll`
     /// clears it when it sees the host on the bus again.
     low_power: bool = false,
+    bus_state: BusState = .awake,
     /// The data endpoints `ep_open` was called for since the last SETUP packet, bit n for
     /// endpoint n. After a SET_CONFIGURATION these are the endpoints of the configuration
     /// the host selected, and all others are disabled (see `poll`).
@@ -138,6 +186,7 @@ pub const USBD = struct {
         .max_supported_bcd_usb = .v1_10,
         .max_packet_size0 = MAX_PACKET_SIZE,
         .max_packet_size = MAX_PACKET_SIZE,
+        .supports_remote_wakeup = true,
         .default_vendor = .{ .id = 0x1209, .str = "pid.codes" },
         .default_product = .{ .id = 0x0001, .str = "nRF5x test device" },
     };
@@ -154,6 +203,7 @@ pub const USBD = struct {
         .ep_close_all = ep_close_all,
         .ep_set_stall = ep_set_stall,
         .set_address = set_address,
+        .signal_resume = signal_resume,
         // The data stage of a control write goes to the controller (see `poll`).
         .control_out_data = true,
     };
@@ -233,6 +283,8 @@ pub const USBD = struct {
         if (self.dma.faulted) {
             // Retire startup ownership without disabling a peripheral that may still own DMA.
             if (self.power == .enabling) self.transition_power(.detached);
+            // After a detach `bus_state` is already awake, and this reads nothing.
+            self.reconcile(controller, self.quarantine_target());
             return;
         }
 
@@ -266,7 +318,8 @@ pub const USBD = struct {
             },
             .enabling => {
                 if (peripherals.USBD.EVENTCAUSE.raw & CAUSE_READY != 0) {
-                    peripherals.USBD.EVENTCAUSE.write_raw(CAUSE_READY); // W1C
+                    // Drop a SUSPEND or RESUME latched by the previous attachment too.
+                    peripherals.USBD.EVENTCAUSE.write_raw(CAUSE_READY | suspend_causes); // W1C
                     peripherals.USBD.EVENTS_USBEVENT.write_raw(0);
                     self.transition_power(.waiting_pwrrdy);
                     // Enabled and ready: from here on the registers of 6.35.12 can be
@@ -290,6 +343,10 @@ pub const USBD = struct {
                 }
             },
             .connected => {
+                var early_resume = false;
+                var reset_dispatched = false;
+                defer self.finish_poll(controller, early_resume, reset_dispatched);
+
                 // In low power mode nothing below may be done: the SETUP registers, tasks
                 // and the endpoint registers cannot be accessed "when USBD is in low power
                 // mode while the USB bus is suspended" (nRF52840 PS v1.1, 6.35.12). The
@@ -335,6 +392,8 @@ pub const USBD = struct {
                     peripherals.USBD.EVENTS_USBEVENT.write_raw(0);
                     if (!bus_active()) return;
                     self.low_power = false;
+                    early_resume = true;
+                    self.reconcile(controller, .awake);
                 }
 
                 // Bus reset
@@ -343,12 +402,22 @@ pub const USBD = struct {
 
                     self.reset();
                     self.configuration_generation +%= 1;
+                    peripherals.USBD.EVENTS_USBEVENT.write_raw(0);
+                    peripherals.USBD.EVENTCAUSE.write_raw(suspend_causes); // W1C
+                    reset_dispatched = true;
+                    self.reconcile(controller, .awake);
                     controller.on_bus_reset(&self.interface);
                     return;
                 }
 
                 // SETUP packet captured by hardware
                 if (peripherals.USBD.EVENTS_EP0SETUP.raw != 0) {
+                    // The host is active even if a newer SETUP or a reset supersedes this
+                    // one below, so report the resume before reading the snapshot.
+                    if (self.bus_state != .awake) {
+                        early_resume = true;
+                        self.reconcile(controller, .awake);
+                    }
                     peripherals.USBD.EVENTS_EP0SETUP.write_raw(0);
                     // Aborted control transfer: drop stale DATADONE so it can't
                     // trigger on_buffer for the next transfer.
@@ -398,6 +467,18 @@ pub const USBD = struct {
                     }
                 }
 
+                // Publish any resume already visible before dispatching completions.
+                // A deferred completion by itself is not evidence of host activity.
+                if (self.bus_state != .awake) {
+                    const saw_sof = suspend_io.read_sof();
+                    if (saw_sof) suspend_io.clear_sof();
+                    if (saw_sof or (self.bus_state == .suspended and
+                        peripherals.USBD.EVENTCAUSE.raw & CAUSE_RESUME != 0))
+                    {
+                        early_resume = true;
+                        self.reconcile(controller, .awake);
+                    }
+                }
                 // A wake timeout left these packets in HAL RAM. Host activity above has
                 // restored register access; load them before reporting any completions.
                 for (1..NUM_EP) |i| {
@@ -447,6 +528,7 @@ pub const USBD = struct {
                                     self.control_out_len = size;
                                     self.control.out_arrived();
                                     controller.on_buffer(&self.interface, .out(.ep0));
+                                    if (self.dma.faulted) return;
                                     self.ep0_trigger(self.control.out_handled());
                                 } else {
                                     // The controller accepted the request unseen and is
@@ -455,7 +537,7 @@ pub const USBD = struct {
                                 }
                             } else {
                                 if (self.dma.faulted) {
-                                    log.err("EP0: EasyDMA timeout, system reset required", .{});
+                                    log_dma_fault("EP0: EasyDMA timeout, system reset required", .{});
                                     self.ep0_trigger(self.control.out_failed());
                                 }
                                 return;
@@ -504,48 +586,148 @@ pub const USBD = struct {
                         if (self.dma.faulted) return;
                     }
                 }
-
-                // Suspend and resume
-                const cause = peripherals.USBD.EVENTCAUSE.raw &
-                    (CAUSE_SUSPEND | CAUSE_RESUME | CAUSE_USBWUALLOWED);
-                if (cause != 0) {
-                    peripherals.USBD.EVENTCAUSE.write_raw(cause); // W1C
-                    peripherals.USBD.EVENTS_USBEVENT.write_raw(0);
-                    // USBWUALLOWED answers a ForceNormal (6.35.7.3). Nothing here waits for
-                    // it, so it is only cleared: nrfx's handler acts on it for a remote
-                    // wake-up alone (`ev_usbevent_handler`, 1262-1278), which this HAL
-                    // does not request.
-                    //
-                    // With both bits set the bus went idle and came back between two calls
-                    // of `poll`, or the other way round, which cannot be told apart. The
-                    // peripheral is put in normal mode: it then answers the host in either
-                    // case, at the price of the suspend current in the second.
-                    //
-                    // Put there, by a write: in the second case it may have been in low
-                    // power mode until this call, which saw the RESUME, took the host
-                    // to be back and wrote nothing. Left like that, with the bus suspended
-                    // and `low_power` false, a driver's write would trigger a task the
-                    // peripheral cannot take. Nothing is waited for, so a write that
-                    // follows at once may still be too early for it.
-                    if (cause & CAUSE_SUSPEND != 0) {
-                        if (cause & CAUSE_RESUME == 0) self.enter_low_power() else force_normal();
-                    }
-                }
-
-                // TODO: ISO endpoints
+                return;
             },
         }
+        self.reconcile(controller, .awake);
+    }
+
+    fn reconcile(self: *Self, controller: anytype, target: BusState) void {
+        const previous = self.bus_state;
+        self.bus_state = target;
+        if (previous == target) return;
+        switch (target) {
+            .awake => {
+                suspend_io.enable_sof(false);
+                if (@hasDecl(@TypeOf(controller.*), "on_resume")) controller.on_resume(&self.interface);
+            },
+            .suspended => {
+                suspend_io.clear_sof();
+                self.enter_low_power();
+                if (@hasDecl(@TypeOf(controller.*), "on_suspend")) controller.on_suspend(&self.interface);
+            },
+            .waking => unreachable,
+        }
+    }
+
+    fn quarantine_target(self: *const Self) BusState {
+        if (self.bus_state == .awake) return .awake;
+        const host = peripherals.USBD.EVENTS_USBRESET.raw != 0 or
+            peripherals.USBD.EVENTS_EP0SETUP.raw != 0 or
+            (!self.low_power and suspend_io.read_sof());
+        if (host or (self.bus_state == .suspended and
+            peripherals.USBD.EVENTCAUSE.raw & CAUSE_RESUME != 0)) return .awake;
+        return self.bus_state;
+    }
+
+    fn finish_poll(self: *Self, controller: anytype, early_resume: bool, reset_dispatched: bool) void {
+        if (self.dma.faulted) {
+            self.reconcile(controller, self.quarantine_target());
+            return;
+        }
+        // A reset that latched after its check (the SETUP branch returns for it) is
+        // handled by the next poll's reset branch, which drops the suspend causes with it.
+        if (reset_dispatched or self.low_power or peripherals.USBD.EVENTS_USBRESET.raw != 0) {
+            self.reconcile(controller, self.bus_state);
+            return;
+        }
+
+        // Clear the IRQ latch first so a cause arriving after the sample raises it again.
+        peripherals.USBD.EVENTS_USBEVENT.write_raw(0);
+        const causes = peripherals.USBD.EVENTCAUSE.raw;
+        if (causes != 0) peripherals.USBD.EVENTCAUSE.write_raw(causes); // W1C
+        const saw_suspend = causes & CAUSE_SUSPEND != 0;
+        const saw_resume = causes & CAUSE_RESUME != 0;
+        const saw_sof = self.bus_state != .awake and suspend_io.read_sof();
+        if (saw_sof) suspend_io.clear_sof();
+
+        const target: BusState = switch (self.bus_state) {
+            .awake => if (saw_suspend and !(saw_resume or early_resume)) .suspended else .awake,
+            .suspended => if (saw_resume or saw_sof) .awake else .suspended,
+            .waking => if (saw_sof) .awake else if (saw_suspend and !saw_resume) .suspended else .waking,
+        };
+
+        if (saw_suspend and target == .awake) force_normal();
+        if (target == .suspended) {
+            switch (self.bus_state) {
+                .awake => {},
+                .suspended => if (saw_suspend) self.enter_low_power(),
+                .waking => {
+                    self.bus_state = .suspended;
+                    self.enter_low_power();
+                },
+            }
+        }
+        self.reconcile(controller, target);
+    }
+
+    fn signal_resume(itf: *usb.DeviceInterface) usb.RemoteWakeupError!void {
+        const self: *Self = @fieldParentPtr("interface", itf);
+        if (self.dma.faulted) return error.Timeout;
+        if (self.bus_state != .suspended or suspend_io.read_power().VBUSDETECT == .NoVbus)
+            return error.NotSuspended;
+
+        suspend_io.enable_counter() catch return error.Timeout;
+        try wait_cycles(1);
+
+        defer notify_pending_causes();
+        if (self.low_power and !self.leave_low_power()) {
+            if (suspend_io.read_power().VBUSDETECT == .NoVbus or bus_active())
+                return error.NotSuspended;
+            return error.Timeout;
+        }
+
+        // Drop a latch from an earlier episode. Live SOFs re-latch during the guard.
+        suspend_io.clear_sof();
+        suspend_io.enable_sof(true);
+        // USB 2.0 Table 7-14 (T_WTRSM). Design assumes 64 MHz with a 10% fast-clock
+        // allowance for both waits. H6 in docs/design/usb-device.md checks the timing.
+        try wait_cycles(352_000); // 5.5 ms at 64 MHz
+        if (resume_refused()) return error.NotSuspended;
+
+        self.bus_state = .waking;
+        peripherals.USBD.EVENTCAUSE.write_raw(CAUSE_SUSPEND); // W1C
+        suspend_io.drive_resume();
+        // nRF52840 PS v1.1 §6.35.7.3 and mdk/nrf52840_bitfields.h (DPDMVALUE).
+        const drive_wait = wait_cycles(384_000); // 6 ms for the preset drive, with clock margin
+        // Even on timeout the read bound has consumed at least 384,000 core cycles.
+        peripherals.USBD.EVENTCAUSE.write_raw(CAUSE_RESUME); // W1C
+        return drive_wait;
+    }
+
+    fn resume_refused() bool {
+        return suspend_io.read_power().VBUSDETECT == .NoVbus or bus_active() or suspend_io.read_sof();
+    }
+
+    fn wait_cycles(count: u32) error{Timeout}!void {
+        const start = suspend_io.cycles();
+        // A live counter advances by at least one cycle per read.
+        for (0..count) |_| {
+            if (suspend_io.cycles() -% start >= count) return;
+        }
+        return error.Timeout;
+    }
+
+    fn notify_pending_causes() void {
+        peripherals.USBD.EVENTS_USBEVENT.write_raw(0);
+        const causes = suspend_io.read_notification_causes();
+        if (causes & (suspend_causes | CAUSE_USBWUALLOWED) != 0)
+            cpu.interrupt.set_pending(.USBD);
     }
 
     /// USBREMOVED records a voltage drop even when VBUS is already back
     /// (nRF52840 PS v1.8, §§5.3.2 and 6.35.4). Retire the old attachment
     /// before advancing power-up on a subsequent poll.
     fn reconcile_vbus_loss(self: *Self, controller: anytype) bool {
-        const vbus_present = power_regs.USBREGSTATUS.read().VBUSDETECT == .VbusPresent;
+        const vbus_present = suspend_io.read_power().VBUSDETECT == .VbusPresent;
         const removed = power_regs.EVENTS_USBREMOVED.raw != 0;
         if (removed) power_regs.EVENTS_USBREMOVED.write_raw(0);
         if (!removed and vbus_present) return false;
         if (self.power != .detached) {
+            // Detach is not a resume: publish awake silently, before `on_bus_reset`
+            // (and core's resume through it) can call back into this port.
+            suspend_io.enable_sof(false);
+            self.bus_state = .awake;
             // A timed-out DMA still owns its buffers and the peripheral.
             if (!self.dma.faulted) {
                 self.teardown();
@@ -647,6 +829,7 @@ pub const USBD = struct {
             force_normal();
             return;
         }
+        suspend_io.enable_sof(false);
         self.low_power = true;
     }
 
@@ -779,10 +962,7 @@ pub const USBD = struct {
                 };
                 return;
             }
-            switch (io.dir) {
-                .in => peripherals.USBD.TASKS_STARTEPIN[io.i].write_raw(1),
-                .out => peripherals.USBD.TASKS_STARTEPOUT[io.i].write_raw(1),
-            }
+            suspend_io.start_dma(io.dir, io.i);
         }
         pub fn wait(io: *@This()) bool {
             // With no task issued there is no END to wait for. The workaround
@@ -1009,7 +1189,7 @@ pub const USBD = struct {
         // `poll` will clear it when it observes the host's completion.
         if (i != 0) self.in_busy[i] = true;
         if (!self.run_easydma(.in, i)) {
-            if (self.dma.faulted) log.err("USBD EasyDMA timeout: system reset required", .{});
+            if (self.dma.faulted) log_dma_fault("USBD EasyDMA timeout: system reset required", .{});
             return false;
         }
 
@@ -1283,17 +1463,17 @@ pub const USBD = struct {
 };
 
 pub const testing = if (builtin.is_test) struct {
-    /// For a test whose subject is a failed wake: `leave_low_power`'s timeout warning is
-    /// the expected path, so print only errors until the caller restores the returned level.
-    /// The build runner's test server does not reset the level between tests. Error logs
-    /// still fail the test.
-    fn quiet_wake_timeout_warnings() std.log.Level {
+    /// For a test whose subject is a failed wake, a DMA fault or an attach without HFXO:
+    /// the HAL's warning is the expected path, so print only errors until the caller
+    /// restores the returned level. The build runner's test server does not reset the
+    /// level between tests. Error logs still fail the test.
+    pub fn quiet_expected_warnings() std.log.Level {
         const level = std.testing.log_level;
         std.testing.log_level = .err;
         return level;
     }
 
-    const RegisterAccess = enum {
+    pub const RegisterAccess = enum {
         reset_read,
         setup_read,
         dma_begin,
@@ -1305,7 +1485,7 @@ pub const testing = if (builtin.is_test) struct {
         enable_workaround_completed,
         regulator_ready_read,
     };
-    var on_register_access: ?*const fn (RegisterAccess) void = null;
+    pub var on_register_access: ?*const fn (RegisterAccess) void = null;
 
     fn after_register_access(access: RegisterAccess) void {
         if (on_register_access) |notify| notify(access);
@@ -1375,7 +1555,7 @@ pub const testing = if (builtin.is_test) struct {
     }
     pub fn cdc_in_wake_timeout() !void {
         const io = microzig.testing_io;
-        const log_level = quiet_wake_timeout_warnings();
+        const log_level = quiet_expected_warnings();
         defer std.testing.log_level = log_level;
         // A short and a full packet: either is sent whole once the wake succeeds. (The
         // later write of "x" cancels the full packet's ZLP, so no ZLP is checked here.)
@@ -1445,7 +1625,7 @@ pub const testing = if (builtin.is_test) struct {
     }
     pub fn wake_timeout() !void {
         const io = microzig.testing_io;
-        const log_level = quiet_wake_timeout_warnings();
+        const log_level = quiet_expected_warnings();
         defer std.testing.log_level = log_level;
         io.reset();
         var dev: USBD = .{ .interface = .{ .vtable = &USBD.vtable }, .power = .connected, .low_power = true };
@@ -1592,7 +1772,7 @@ pub const testing = if (builtin.is_test) struct {
 
     pub fn halt_wake_timeout() !void {
         const io = microzig.testing_io;
-        const log_level = quiet_wake_timeout_warnings();
+        const log_level = quiet_expected_warnings();
         defer std.testing.log_level = log_level;
         io.reset();
         const ep: usb.types.Endpoint = .in(.ep1);
