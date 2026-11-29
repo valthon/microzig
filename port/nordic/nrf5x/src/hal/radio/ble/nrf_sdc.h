@@ -10,3 +10,9 @@
 #include <sdc_hci_cmd_status_params.h>
 #include <sdc_hci_evt.h>
 #include <sdc_soc.h>
+
+// Zig 0.17.1 generates an `addresses` method alias for the HCI command.
+// Rename the flexible array member during translation to avoid that collision.
+#define addresses static_addresses
+#include <sdc_hci_vs.h>
+#undef addresses

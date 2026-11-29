@@ -392,6 +392,14 @@ fn add_ble_bindings_test(b: *std.Build, test_step: *std.Build.Step) void {
         \\        _ = @TypeOf(nrf_sdc.mpsl_temperature_get);
         \\    }
         \\}
+        \\test "nrf_sdc: vendor HCI static-address command and return type" {
+        \\    comptime {
+        \\        const Return = nrf_sdc.sdc_hci_cmd_vs_zephyr_read_static_addresses_return_t;
+        \\        const read_addresses: fn ([*c]Return) callconv(.c) u8 = nrf_sdc.sdc_hci_cmd_vs_zephyr_read_static_addresses;
+        \\        _ = read_addresses;
+        \\        std.debug.assert(@sizeOf(Return) == 1 and @alignOf(Return) == 1);
+        \\    }
+        \\}
     );
     const tests = b.addTest(.{
         .name = "nrf-sdc-bindings",
