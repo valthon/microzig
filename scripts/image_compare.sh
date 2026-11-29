@@ -17,7 +17,8 @@ base=$(git -C "$repo" rev-parse --verify --end-of-options "$1^{commit}")
 head=$(git -C "$repo" rev-parse --verify --end-of-options "$2^{commit}")
 [[ "$base" != "$head" ]] || fail "BASE and HEAD resolve to the same commit ($base)"
 zig=$(command -v "${ZIG:-zig}") || fail "Zig executable not found"
-zig=$(realpath -- "$zig")
+# Keep the name of a shim symlink while making relative paths usable after cd.
+[[ "$zig" == /* ]] || zig=$PWD/$zig
 
 # Patterns match installed image stems. ESP names carry a chip or board prefix.
 declare -Ar excluded=(
