@@ -140,7 +140,7 @@ Hardware handles SET_ADDRESS and its status (nRF52840 PS v1.1 §6.35.9, as cited
 | --- | --- | --- |
 | `core/src/core/usb/drivers/CDC.zig:Runtime` | Init listens and starts IN ready. A terminating ZLP holds IN busy until completion. | SET_LINE_CODING validates the delivered payload in `class_data`. |
 | `core/src/core/usb/drivers/HID.zig:Runtime` | Init listens and starts IN ready, and each IN completion restores readiness. | Serves HID and report descriptors and accepts writes without a data hook. |
-| `core/src/core/usb/drivers/EchoExample.zig:Runtime` | The OUT handler reads and rearms, and echoes only after IN readiness is signalled. | Accepts interface requests without a data hook. |
+| `core/src/core/usb/drivers/EchoExample.zig:Runtime` | Init listens and starts IN ready. The OUT handler reads into the allocated packet buffer and rearms at the advertised packet size. It echoes when IN is ready. | Accepts interface requests without a data hook. |
 | `port/raspberrypi/rp2xxx/src/hal/usb.zig:ResetDriver` | Interface only. | Handles RP2xxx vendor reset requests. |
 
 ## Endpoint halt
@@ -337,7 +337,7 @@ Run `zig build test` in each package. `core/build.zig:build` reaches USB via `co
 - **`core/`** checks direct reopen in `core/src/core/usb.zig` with "reopening a halted endpoint in the active configuration clears its halt" and checks port failures with "endpoint halt requests report a port failure as a request error".
 - **`core/`** checks EP0 writes in `core/src/core/usb.zig` with "software EP0 delivers a control write before acknowledging it", "the data stage of a control write is collected over its packets", "SET_REPORT without class_data drains multiple packets before status", "SET_REPORT without class_data keeps immediate status on a legacy HAL" and "SET_LINE_CODING reaches the CDC driver on a device that hands over the data stage".
 - **`core/`** checks the abort handshake path in `core/src/core/usb/endpoint_buffer.zig` with "abort timeout retains buffer ownership and pending completion" and "successful abort withdraws the buffer before dropping its completion".
-- **`core/`** checks Echo's initial listen and rearm after OUT notification in `core/src/core/usb.zig` with "the controller configures the echo example driver".
+- **`core/`** checks Echo's initial listen, first echo and rearm at full-speed and high-speed packet capacities in `core/src/core/usb.zig` with "the controller configures the echo example driver".
 - **`core/`** checks CDC readiness in `core/src/core/usb/drivers/CDC.zig` with "full CDC packets terminate with a ZLP before making the endpoint writable", "CDC queued data continues a transfer and terminates its final full packet" and "CDC short final packets end transfers without an extra ZLP".
 - **`port/nordic/nrf5x/`** checks IRQ startup and wakeup in `port/nordic/nrf5x/src/usb_tests.zig` with "init masks and clears a bootloader's USBD interrupt before late OUT listen" and "late OUT listen pends the previously enabled USBD interrupt".
 - **`port/nordic/nrf5x/`** checks foreground dispatch, suspend and reselection in `port/nordic/nrf5x/src/usb_tests.zig` with "ISR poll leaves control OUT DMA for foreground", "CDC reads notified OUT across suspend without a successful wake", "CDC IN survives wake timeout and completes after host resume", "reselecting the active USB configuration invalidates the previous CDC lifetime" and "failed wake prevents OUT and IN DMA without quarantine".
@@ -350,7 +350,7 @@ Run `zig build test` in each package. `core/build.zig:build` reaches USB via `co
 - Dedicated tests are absent for stationary handles, descriptor and handler rules, synchronous callbacks,
   packet and read capacities, clock and IRQ setup, Nordic attach/detach, physical toggles, RP2xxx and
   WCH USBD register paths, STM32F103 startup and PMA mapping, reset ordering and callbacks, HID I/O,
-  Echo's first IN readiness and ROM reset effects.
+  and ROM reset effects.
 
 ## Open questions
 
@@ -360,7 +360,6 @@ Run `zig build test` in each package. `core/build.zig:build` reaches USB via `co
 - `core/src/core/usb/drivers/CDC.zig:Runtime.class_request` accepts zero-length SET_LINE_CODING, so core ACKs it without calling `class_data`. ([#70](https://github.com/valthon/microzig/issues/70))
 - `core/src/core/usb/drivers/HID.zig:Runtime.send_report` reports success on a short write, and `core/src/core/usb/drivers/HID.zig:Runtime.class_request` accepts SetIdle, SetProtocol and SetReport without implementing their effects. ([#70](https://github.com/valthon/microzig/issues/70))
 - `core/src/core/usb/drivers/HID.zig:Runtime.receive_report` logs the byte count but returns a partially undefined report after a short read, with no length or error for the caller. ([#70](https://github.com/valthon/microzig/issues/70))
-- `core/src/core/usb/drivers/EchoExample.zig:Runtime.on_tx_ready` is never called on IN open by Nordic, RP2xxx, WCH USBD, USBFS or USBHS, so Echo starts busy and cannot send its first packet. ([#68](https://github.com/valthon/microzig/issues/68))
 - `port/wch/ch32v/src/hals/usbfs.zig:Polled.poll` uses the saved transfer flag after reset and can dispatch a SETUP from before the reset. ([#72](https://github.com/valthon/microzig/issues/72))
 - `port/wch/ch32v/src/hals/usbhs.zig:Polled.poll` can use saved SETUP_ACT or a SETUP token via TRANSFER after reset, so a stale SET_CONFIGURATION can recreate the runtime. ([#72](https://github.com/valthon/microzig/issues/72))
 - `port/wch/ch32v/src/hals/usbfs.zig:Polled.handle_in` rearms OUT at DATA0 after each EP0 IN completion, overwriting the OUT toggle set for the control read's status stage. ([#72](https://github.com/valthon/microzig/issues/72))

@@ -773,12 +773,13 @@ const TestDevice = struct {
     control: ControlRequest = .{},
     listened: usize = 0,
     read_calls: usize = 0,
+    last_listened_len: types.PacketLength = 0,
     written: usize = 0,
     /// The most an endpoint takes in one write, and what the last write was given credit for.
     packet_size: types.PacketLength = 64,
     last_written_len: types.PacketLength = 0,
     /// The bytes of the last write, as far as it was given credit for them.
-    last_written_data: [64]u8 = @splat(0),
+    last_written_data: [512]u8 = @splat(0),
     /// The address of the last `set_address`, if there was one.
     address: ?u7 = null,
     /// What the next `ep_readv` returns: the packet the host sent.
@@ -848,13 +849,14 @@ const TestDevice = struct {
         return @intCast(dev.rx_packet.len - rest.len);
     }
 
-    fn ep_listen(itf: *DeviceInterface, ep_num: types.Endpoint.Num, _: types.PacketLength) void {
+    fn ep_listen(itf: *DeviceInterface, ep_num: types.Endpoint.Num, len: types.PacketLength) void {
         if (ep_num == .ep0) from(itf).control.listen();
         if (ep_num != .ep0) {
             from(itf).record('l');
             from(itf).data_armed = true;
         }
         from(itf).listened += 1;
+        from(itf).last_listened_len = len;
     }
 
     fn ep_open(itf: *DeviceInterface, desc: *const descriptor.Endpoint) void {
@@ -915,23 +917,34 @@ fn test_set_configuration(value: u16) types.SetupPacket {
 }
 
 test "the controller configures the echo example driver" {
-    const Controller = DeviceController(
-        test_options(),
-        &.{test_configuration(.{ .echo = drivers.EchoExample{ .itf_string = "echo" } })},
-    );
-    var dev: TestDevice = .{};
-    var ctl: Controller = .init;
+    inline for (.{ 64, 512 }) |max_packet_size| {
+        const options = comptime blk: {
+            var opts = test_options();
+            opts.device_capabilities.max_packet_size = max_packet_size;
+            break :blk opts;
+        };
+        const Controller = DeviceController(options, &.{test_configuration(.{ .echo = drivers.EchoExample{} })});
+        var dev: TestDevice = .{ .packet_size = max_packet_size };
+        var ctl: Controller = .init;
 
-    ctl.on_setup_req(&dev.interface, &test_set_configuration(1));
-    try std.testing.expect(ctl.drivers() != null);
-    // One OUT and one IN endpoint; the driver listens on the OUT endpoint when it starts.
-    try std.testing.expectEqual(2, dev.opened);
-    try std.testing.expectEqual(1, dev.listened);
+        ctl.on_setup_req(&dev.interface, &test_set_configuration(1));
+        try std.testing.expect(ctl.drivers() != null);
+        try std.testing.expectEqual(2, dev.opened);
+        try std.testing.expectEqual(1, dev.listened);
+        try std.testing.expectEqual(max_packet_size, dev.last_listened_len);
 
-    // A received packet is read and the driver listens again.
-    const echo = Controller.config_descriptor.drv.echo;
-    ctl.on_buffer(&dev.interface, comptime echo.ep_out.endpoint);
-    try std.testing.expectEqual(2, dev.listened);
+        // Echo the entire first packet, before any IN completion has happened.
+        var packet: [max_packet_size]u8 = undefined;
+        for (&packet, 0..) |*byte, i| byte.* = @truncate(i);
+        dev.rx_packet = &packet;
+        const echo = Controller.config_descriptor.drv.echo;
+        const before_echo = dev.written;
+        ctl.on_buffer(&dev.interface, comptime echo.ep_out.endpoint);
+        try std.testing.expectEqual(before_echo + 1, dev.written);
+        try std.testing.expectEqualSlices(u8, &packet, dev.last_written_data[0..dev.last_written_len]);
+        try std.testing.expectEqual(2, dev.listened);
+        try std.testing.expectEqual(max_packet_size, dev.last_listened_len);
+    }
 }
 
 test "completions and interface requests without a configuration reach no driver" {
