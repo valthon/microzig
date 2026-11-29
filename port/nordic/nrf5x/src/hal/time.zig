@@ -118,8 +118,10 @@ fn time_ready(ble: bool, started: bool) bool {
 }
 
 pub fn get_time_since_boot() time.Absolute {
-    if (!time_ready(ble_enabled, if (ble_enabled) @atomicLoad(bool, &rtc_started, .acquire) else false))
-        @panic("hal.time before hal.ble init");
+    if (ble_enabled) {
+        if (!time_ready(ble_enabled, @atomicLoad(bool, &rtc_started, .acquire)))
+            @panic("hal.time before hal.ble init");
+    }
     return read_unchecked();
 }
 
