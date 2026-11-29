@@ -194,6 +194,10 @@ terminal flag.
 - The direct HAL checks "timing_115200" and "timing_1000000" in `examples/espressif/esp/src/selftest_uart.zig`
   ran on ESP32-C3, Super Mini ESP32-C6 and XIAO ESP32-C6. Build with `-Dexample=selftest_uart`.
   [Driver evidence](../../port/espressif/esp/README.md#drivers)
+- The STM32 HAL host tests check pending SysTick rollover, F103 I²C receive register ordering,
+  transaction deadlines for both I²C versions, I²C v2 vector validation and polling errors, and SPI
+  GPIO writes in both NSS modes. The F103 scalar `write_then_read` test forces compilation of the
+  method body by taking its address.
 - No host test verifies hardware framing or timing, adapter and DMA lifetimes, on-device erase
   side effects, the clock polling fallback or port GPIO bias.
 
