@@ -64,7 +64,7 @@ pub fn init(self: *Self, opt: InitOptions) !void {
         bus.write_int(u32, .backplane, chip.socsram_base_address + 0x10, 3);
         bus.write_int(u32, .backplane, chip.socsram_base_address + 0x44, 0);
 
-        const firmware = @embedFile("../cyw43/firmware/43439A0_7_95_61.bin");
+        const firmware = @embedFile("../cyw43/firmware/43439A0_7_95_88.bin");
         bus.backplane_write(chip.atcm_ram_base_address, firmware);
     }
 
