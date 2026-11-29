@@ -342,9 +342,21 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&unit_tests_run.step);
     add_radio_tests(b, test_step, optimize);
 
-    // The port's standalone tests exercise the BLE bindings. Importing the port
-    // as a dependency leaves them lazy until a consumer calls with_ble.
-    if (b.pkg_hash.len == 0) add_ble_bindings_test(b, test_step);
+    if (b.pkg_hash.len == 0) {
+        const bindings_test = b.step("test-ble-bindings", "Check the translated nRF52840 BLE bindings");
+        const configure_bindings = b.option(bool, "configure-ble-bindings-test", "Configure the BLE bindings test for test-ble-bindings") orelse false;
+        if (configure_bindings) {
+            add_ble_bindings_test(b, bindings_test);
+        } else {
+            // Zig selects steps after configuration. Resolve the lazy packages
+            // in a separate configuration started by this step alone.
+            const run_bindings_test = b.addSystemCommand(&.{
+                b.graph.zig_exe, "build", "test-ble-bindings", "-Dconfigure-ble-bindings-test=true",
+            });
+            run_bindings_test.setCwd(b.path(""));
+            bindings_test.dependOn(&run_bindings_test.step);
+        }
+    }
 
     const p256_job_tests = b.addTest(.{ .name = "p256_job", .root_module = b.createModule(.{
         .root_source_file = b.path("src/hal/radio/ble/p256_job.zig"),
