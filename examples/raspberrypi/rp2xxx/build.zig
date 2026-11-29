@@ -32,6 +32,13 @@ pub fn build(b: *std.Build) !void {
                 .optimize = optimize,
             }),
         });
+        if (std.mem.eql(u8, source, "../../wch/ch32v/src/usb_cdc.zig")) {
+            tests.root_module.addImport("usb-test-core", b.createModule(.{
+                .root_source_file = b.path("../../../core/src/microzig.zig"),
+                .target = b.graph.host,
+                .optimize = optimize,
+            }));
+        }
         test_step.dependOn(&b.addRunArtifact(tests).step);
     }
     const maybe_example = b.option([]const u8, "example", "only build matching examples");
