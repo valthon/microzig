@@ -7,6 +7,8 @@ const time = microzig.hal.time;
 /// Load the factory linearization coefficients while TEMP is idle after reset.
 /// This implements nRF52840 anomaly 66 (including revision 3).
 pub fn init() void {
+    if (!@import("builtin").is_test and microzig.options.hal.ble)
+        @compileError("hal.temp is unavailable with hal.ble");
     temp.A0.write(.{ .A0 = factory.A0.read().A });
     temp.A1.write(.{ .A1 = factory.A1.read().A });
     temp.A2.write(.{ .A2 = factory.A2.read().A });
@@ -29,6 +31,8 @@ pub fn init() void {
 /// Return signed quarter-degrees Celsius. Run HFCLK from the crystal for the
 /// specified measurement accuracy (nRF52840 PS v1.11 §6.28).
 pub fn read(deadline: microzig.drivers.time.Absolute) error{Timeout}!i32 {
+    if (!@import("builtin").is_test and microzig.options.hal.ble)
+        @compileError("hal.temp is unavailable with hal.ble");
     temp.EVENTS_DATARDY.write_raw(0);
     temp.TASKS_START.write_raw(1);
     defer temp.TASKS_STOP.write_raw(1);

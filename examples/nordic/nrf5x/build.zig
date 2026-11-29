@@ -46,6 +46,8 @@ pub fn build(b: *std.Build) void {
         test_step.dependOn(&invalid.exe.step);
     }
 
+    add_ble_ownership_tests(b, mb, test_step, xiao_nrf52840_sense, optimize);
+
     const available_examples = [_]Example{
         .{ .target = nrf52840_dongle, .name = "nrf52840_dongle_blinky", .file = "src/blinky.zig" },
 
@@ -128,3 +130,62 @@ const Example = struct {
     name: []const u8,
     file: []const u8,
 };
+
+const OwnershipCase = enum {
+    available,
+    rng_fill,
+    temp_init,
+    temp_read,
+    nvmc_write,
+    nvmc_erase,
+    hfxo_start,
+    hfxo_stop,
+    lfclk_start,
+    lfclk_stop,
+    lfclk_calibrate,
+    lfclk_set_source,
+    lfclk_get_source,
+    ieee802154,
+};
+
+fn add_ble_ownership_tests(
+    b: *std.Build,
+    mb: *MicroBuild,
+    test_step: *std.Build.Step,
+    target: *const microzig.Target,
+    optimize: std.builtin.OptimizeMode,
+) void {
+    // These firmware checks exercise HAL ownership without pulling vendor
+    // archives into the example build. The dedicated bindings test checks that module.
+    const bindings = b.createModule(.{
+        .root_source_file = b.addWriteFiles().add("nrf_sdc.zig", ""),
+    });
+    var hal = target.hal.?;
+    hal.imports = b.allocator.dupe(std.Build.Module.Import, &.{
+        .{ .name = "nrf_sdc", .module = bindings },
+    }) catch @panic("out of memory");
+    const ble_target = target.derive(.{ .hal = hal });
+
+    for (std.enums.values(OwnershipCase)) |case| {
+        const fw = mb.add_firmware(.{
+            .name = b.fmt("ble_ownership_{s}", .{@tagName(case)}),
+            .target = ble_target,
+            .optimize = optimize,
+            .root_source_file = b.path("src/compile_error/ble_ownership.zig"),
+        });
+        const options = b.addOptions();
+        options.addOption(OwnershipCase, "case", case);
+        fw.exe.root_module.addOptions("ownership_test", options);
+        const expected: ?[]const u8 = switch (case) {
+            .available => null,
+            .rng_fill => "hal.rng.fill is unavailable with hal.ble",
+            .temp_init, .temp_read => "hal.temp is unavailable with hal.ble",
+            .nvmc_write => "hal.nvmc.Region.write_word is unavailable with hal.ble",
+            .nvmc_erase => "hal.nvmc.Region.erase_page is unavailable with hal.ble",
+            .hfxo_start, .hfxo_stop, .lfclk_start, .lfclk_stop, .lfclk_calibrate, .lfclk_set_source, .lfclk_get_source => "CLOCK is owned by MPSL with hal.ble",
+            .ieee802154 => "hal.ieee802154 is unavailable with hal.ble",
+        };
+        if (expected) |message| fw.exe.expect_errors = .{ .contains = message };
+        test_step.dependOn(&fw.exe.step);
+    }
+}

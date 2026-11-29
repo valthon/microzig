@@ -1,7 +1,7 @@
 ///
 /// Basic timekeeping for the nRF5x series MCUs.
 ///
-/// This module uses RTC0 and hogs CC[2]
+/// This module uses CC[2] on RTC0, or RTC1 in a BLE image.
 /// It also sets up an interrupt to fire at certain values so that we are able to count them and
 /// keep time for centuries.
 const std = @import("std");
@@ -19,13 +19,17 @@ const version: enum {
     else => compatibility.unsupported_chip("time"),
 };
 
-const rtc = microzig.chip.peripherals.RTC0;
+const ble_enabled = if (@import("builtin").is_test) false else microzig.options.hal.ble;
+const rtc = if (ble_enabled) microzig.chip.peripherals.RTC1 else microzig.chip.peripherals.RTC0;
 const COMPARE_INDEX = 2;
 const TIMER_BITS = 23;
 
 /// Stored the high bits of the current time, giving us 55 (23+32) instead of just 24 bits
 /// Must use atomic operations to load/store
 var period: u32 = 0;
+
+// Published once the BLE bring-up has started RTC1. The RTC ISR does not read it.
+var rtc_started: bool = false;
 
 pub fn init() void {
     // We only use 23 of 24 bits of the RTC to avoid a race condition where time_since_boot() is
@@ -34,13 +38,13 @@ pub fn init() void {
     // 'period' on two different events:
     // First, when it hits the halfway point, and again on overflow.
 
-    // Set clock source and start clock
-    clocks.lfclk.set_source(.RC);
-    clocks.lfclk.start();
-    clocks.lfclk.calibrate();
+    if (!ble_enabled) {
+        clocks.lfclk.set_source(.RC);
+        clocks.lfclk.start();
+        clocks.lfclk.calibrate();
+    }
 
-    // Enable RTC0 interrupt
-    microzig.cpu.interrupt.enable(.RTC0);
+    microzig.cpu.interrupt.enable(if (ble_enabled) .RTC1 else .RTC0);
 
     // Enable interrupt firing on compare AND on overflow
     rtc.INTENSET.modify(.{
@@ -62,8 +66,12 @@ pub fn init() void {
         },
     }
 
-    // Wait for clear
-    while (rtc.COUNTER.read().COUNTER != 0) {}
+    if (ble_enabled) {
+        @atomicStore(bool, &rtc_started, true, .release);
+    } else {
+        // Wait for clear
+        while (rtc.COUNTER.read().COUNTER != 0) {}
+    }
 }
 
 /// Handle both overflow and compare interrupts. Update the period which acts as the high bits of
@@ -105,7 +113,18 @@ fn calc_ticks(p: u32, counter: u24) u64 {
     return (@as(u64, p) << TIMER_BITS) + @as(u64, counter ^ ((p & 1) << TIMER_BITS));
 }
 
+fn time_ready(ble: bool, started: bool) bool {
+    return !ble or started;
+}
+
 pub fn get_time_since_boot() time.Absolute {
+    if (!time_ready(ble_enabled, if (ble_enabled) @atomicLoad(bool, &rtc_started, .acquire) else false))
+        @panic("hal.time before hal.ble init");
+    return read_unchecked();
+}
+
+/// HAL-internal reading for SWI5, including signals before RTC1 has started.
+pub inline fn read_unchecked() time.Absolute {
     const p = microzig.cpu.atomic.load(u32, &period, .acquire);
     const counter = rtc.COUNTER.read().COUNTER;
     const ticks = calc_ticks(p, counter);
@@ -134,4 +153,11 @@ test "tick calculations" {
     try std.testing.expectEqual(calc_ticks(2, 0xFFFFFF), 0x1_FFFFFF);
     try std.testing.expectEqual(calc_ticks(1, 0x000000), 0x1_000000);
     try std.testing.expectEqual(calc_ticks(2, 0x000000), 0x1_000000);
+}
+
+test "time: time_ready for every combination of the BLE option and RTC state" {
+    try std.testing.expect(time_ready(false, false));
+    try std.testing.expect(time_ready(false, true));
+    try std.testing.expect(!time_ready(true, false));
+    try std.testing.expect(time_ready(true, true));
 }

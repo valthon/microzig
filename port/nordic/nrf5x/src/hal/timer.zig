@@ -16,15 +16,53 @@ pub const Shortcuts = struct {
     stop: bool = false,
 };
 
-pub const Timer = enum {
+const ble_enabled = !@import("builtin").is_test and microzig.options.hal.ble;
+
+pub const Timer = if (ble_enabled) enum(u3) {
+    timer1 = 1,
+    timer2 = 2,
+    timer3 = 3,
+    timer4 = 4,
+
+    pub const interrupt = Operations.interrupt;
+    pub const apply = Operations.apply;
+    pub const start = Operations.start;
+    pub const stop = Operations.stop;
+    pub const clear = Operations.clear;
+    pub const count = Operations.count;
+    pub const capture = Operations.capture;
+    pub const set_compare = Operations.set_compare;
+    pub const compare_endpoint = Operations.compare_endpoint;
+    pub const compare_pending = Operations.compare_pending;
+    pub const clear_compare = Operations.clear_compare;
+    pub const set_compare_interrupt = Operations.set_compare_interrupt;
+    pub const set_shortcuts = Operations.set_shortcuts;
+} else enum {
     timer0,
     timer1,
     timer2,
     timer3,
     timer4,
 
+    pub const interrupt = Operations.interrupt;
+    pub const apply = Operations.apply;
+    pub const start = Operations.start;
+    pub const stop = Operations.stop;
+    pub const clear = Operations.clear;
+    pub const count = Operations.count;
+    pub const capture = Operations.capture;
+    pub const set_compare = Operations.set_compare;
+    pub const compare_endpoint = Operations.compare_endpoint;
+    pub const compare_pending = Operations.compare_pending;
+    pub const clear_compare = Operations.clear_compare;
+    pub const set_compare_interrupt = Operations.set_compare_interrupt;
+    pub const set_shortcuts = Operations.set_shortcuts;
+};
+
+const Operations = struct {
     fn regs(timer: Timer) *volatile Regs {
         if (compatibility.chip != .nrf52840) compatibility.unsupported_chip("TIMER");
+        if (ble_enabled) return ([_]*volatile Regs{ peripherals.TIMER1, peripherals.TIMER2, peripherals.TIMER3, peripherals.TIMER4 })[@backingInt(timer) - 1];
         return switch (timer) {
             .timer0 => peripherals.TIMER0,
             .timer1 => peripherals.TIMER1,
@@ -34,7 +72,8 @@ pub const Timer = enum {
         };
     }
 
-    pub fn interrupt(comptime timer: Timer) microzig.cpu.Interrupt {
+    fn interrupt(comptime timer: Timer) microzig.cpu.Interrupt {
+        if (ble_enabled) return ([_]microzig.cpu.Interrupt{ .TIMER1, .TIMER2, .TIMER3, .TIMER4 })[@backingInt(timer) - 1];
         return switch (timer) {
             .timer0 => .TIMER0,
             .timer1 => .TIMER1,
@@ -46,17 +85,17 @@ pub const Timer = enum {
 
     fn channel_index(comptime timer: Timer, comptime channel: u3) usize {
         const count_limit = switch (timer) {
-            .timer0, .timer1, .timer2 => 4,
             .timer3, .timer4 => 6,
+            else => 4,
         };
         if (channel >= count_limit) @compileError("invalid TIMER capture/compare channel");
         return channel;
     }
 
     /// Configure a stopped timer. The tick rate in timer mode is 16 MHz / 2^prescaler.
-    pub fn apply(timer: Timer, config: Config) error{InvalidPrescaler}!void {
+    fn apply(timer: Timer, config: Config) error{InvalidPrescaler}!void {
         if (config.prescaler > 9) return error.InvalidPrescaler;
-        const r = timer.regs();
+        const r = regs(timer);
         r.MODE.write(.{ .MODE = switch (config.mode) {
             .timer => .Timer,
             .counter => .LowPowerCounter,
@@ -70,55 +109,55 @@ pub const Timer = enum {
         r.PRESCALER.write(.{ .PRESCALER = config.prescaler });
     }
 
-    pub fn start(timer: Timer) void {
-        timer.regs().TASKS_START.write_raw(1);
+    fn start(timer: Timer) void {
+        regs(timer).TASKS_START.write_raw(1);
     }
 
     /// On affected nRF52840 silicon (anomaly 78), STOP alone leaves excess
     /// current. For low-power shutdown, trigger the TIMER's TASKS_SHUTDOWN.
-    pub fn stop(timer: Timer) void {
-        timer.regs().TASKS_STOP.write_raw(1);
+    fn stop(timer: Timer) void {
+        regs(timer).TASKS_STOP.write_raw(1);
     }
 
-    pub fn clear(timer: Timer) void {
-        timer.regs().TASKS_CLEAR.write_raw(1);
+    fn clear(timer: Timer) void {
+        regs(timer).TASKS_CLEAR.write_raw(1);
     }
 
-    pub fn count(timer: Timer) void {
-        timer.regs().TASKS_COUNT.write_raw(1);
+    fn count(timer: Timer) void {
+        regs(timer).TASKS_COUNT.write_raw(1);
     }
 
     /// Capture overwrites the channel's compare value.
-    pub fn capture(comptime timer: Timer, comptime channel: u3) u32 {
-        const i = comptime timer.channel_index(channel);
-        const r = timer.regs();
+    fn capture(comptime timer: Timer, comptime channel: u3) u32 {
+        const i = comptime channel_index(timer, channel);
+        const r = regs(timer);
         r.TASKS_CAPTURE[i].write_raw(1);
         return r.CC[i].read().CC;
     }
 
     /// Hardware uses the low bits selected by BITMODE.
-    pub fn set_compare(comptime timer: Timer, comptime channel: u3, value: u32) void {
-        timer.regs().CC[comptime timer.channel_index(channel)].write(.{ .CC = value });
+    fn set_compare(comptime timer: Timer, comptime channel: u3, value: u32) void {
+        regs(timer).CC[comptime channel_index(timer, channel)].write(.{ .CC = value });
     }
 
-    pub fn compare_endpoint(comptime timer: Timer, comptime channel: u3) *volatile @typeInfo(@FieldType(Regs, "EVENTS_COMPARE")).array.child {
-        return &timer.regs().EVENTS_COMPARE[comptime timer.channel_index(channel)];
+    fn compare_endpoint(comptime timer: Timer, comptime channel: u3) *volatile @typeInfo(@FieldType(Regs, "EVENTS_COMPARE")).array.child {
+        return &regs(timer).EVENTS_COMPARE[comptime channel_index(timer, channel)];
     }
 
-    pub fn compare_pending(comptime timer: Timer, comptime channel: u3) bool {
-        return timer.compare_endpoint(channel).raw != 0;
+    fn compare_pending(comptime timer: Timer, comptime channel: u3) bool {
+        return compare_endpoint(timer, channel).raw != 0;
     }
 
-    pub fn clear_compare(comptime timer: Timer, comptime channel: u3) void {
-        const event = timer.compare_endpoint(channel);
+    fn clear_compare(comptime timer: Timer, comptime channel: u3) void {
+        const event = compare_endpoint(timer, channel);
         event.write_raw(0);
         // PS v1.11 §6.1, Interrupt clearing.
         _ = event.raw;
     }
 
-    pub fn set_compare_interrupt(comptime timer: Timer, comptime channel: u3, enabled: bool) void {
-        const field = comptime std.fmt.comptimePrint("COMPARE{d}", .{timer.channel_index(channel)});
-        const r = timer.regs();
+    fn set_compare_interrupt(comptime timer: Timer, comptime channel: u3, enabled: bool) void {
+        const field = comptime std.fmt.comptimePrint("COMPARE{d}", .{channel_index(timer, channel)});
+        const r = regs(timer);
         const mask = 1 << @bitOffsetOf(@TypeOf(r.INTENSET).underlying_type, field);
         if (enabled) {
             r.INTENSET.write_raw(mask);
@@ -130,14 +169,14 @@ pub const Timer = enum {
 
     /// With the STOP shortcut, also trigger TASKS_SHUTDOWN after the timer
     /// has stopped if low current is required (nRF52840 anomaly 78).
-    pub fn set_shortcuts(comptime timer: Timer, comptime channel: u3, shortcuts: Shortcuts) void {
-        const i = comptime timer.channel_index(channel);
+    fn set_shortcuts(comptime timer: Timer, comptime channel: u3, shortcuts: Shortcuts) void {
+        const i = comptime channel_index(timer, channel);
         const clear_field = comptime std.fmt.comptimePrint("COMPARE{d}_CLEAR", .{i});
         const stop_field = comptime std.fmt.comptimePrint("COMPARE{d}_STOP", .{i});
         const cs = microzig.interrupt.enter_critical_section();
         defer cs.leave();
 
-        const r = timer.regs();
+        const r = regs(timer);
         var value = r.SHORTS.read();
         @field(value, clear_field) = if (shortcuts.clear) .Enabled else .Disabled;
         @field(value, stop_field) = if (shortcuts.stop) .Enabled else .Disabled;

@@ -14,6 +14,8 @@ const version: enum {
 
 pub const hfxo = struct {
     pub fn start() void {
+        if (microzig.options.hal.ble)
+            @compileError("CLOCK is owned by MPSL with hal.ble");
         switch (version) {
             .nrf51 => {
                 CLOCK.TASKS_HFCLKSTART = 1;
@@ -27,6 +29,8 @@ pub const hfxo = struct {
     }
 
     pub fn stop() void {
+        if (microzig.options.hal.ble)
+            @compileError("CLOCK is owned by MPSL with hal.ble");
         switch (version) {
             .nrf51 => {
                 CLOCK.TASKS_HFCLKSTOP = 1;
@@ -61,6 +65,8 @@ pub const lfclk = struct {
     };
 
     pub fn calibrate() void {
+        if (microzig.options.hal.ble)
+            @compileError("CLOCK is owned by MPSL with hal.ble");
         switch (version) {
             .nrf51 => {
                 CLOCK.TASKS_CAL = 1;
@@ -74,6 +80,8 @@ pub const lfclk = struct {
     }
 
     pub fn set_source(comptime source: Source) void {
+        if (microzig.options.hal.ble)
+            @compileError("CLOCK is owned by MPSL with hal.ble");
         switch (version) {
             .nrf51 => {
                 CLOCK.LFCLKSRC.write(.{
@@ -104,6 +112,8 @@ pub const lfclk = struct {
     }
 
     pub fn get_source() Source {
+        if (microzig.options.hal.ble)
+            @compileError("CLOCK is owned by MPSL with hal.ble");
         const source = CLOCK.LFCLKSRC.read();
         switch (version) {
             .nrf51 => {
@@ -129,6 +139,8 @@ pub const lfclk = struct {
     }
 
     pub fn start() void {
+        if (microzig.options.hal.ble)
+            @compileError("CLOCK is owned by MPSL with hal.ble");
         switch (version) {
             .nrf51 => {
                 CLOCK.TASKS_LFCLKSTART = 1;
@@ -142,6 +154,8 @@ pub const lfclk = struct {
     }
 
     pub fn stop() void {
+        if (microzig.options.hal.ble)
+            @compileError("CLOCK is owned by MPSL with hal.ble");
         switch (version) {
             .nrf51 => {
                 CLOCK.TASKS_LFCLKSTOP = 1;
