@@ -16,6 +16,7 @@ jobs:
       esp_image: ${{ steps.paths.outputs.esp_image }}
       printer: ${{ steps.paths.outputs.printer }}
       stm32: ${{ steps.paths.outputs.stm32 }}
+      network: ${{ steps.paths.outputs.network }}
       build: ${{ steps.paths.outputs.build }}
     steps:
       - name: Checkout
@@ -50,6 +51,7 @@ jobs:
           esp_image=$all
           printer=$all
           stm32=$all
+          network=$all
           build=$all
           if [[ "$all" == false ]]; then
             while IFS= read -r -d '' path; do
@@ -61,6 +63,7 @@ jobs:
                   esp_image=true
                   printer=true
                   stm32=true
+                  network=true
                   build=true
                   ;;
               esac
@@ -81,6 +84,9 @@ jobs:
                 port/stmicro/stm32/*|tools/regz/*|tools/flags/*) stm32=true ;;
               esac
               case "$path" in
+                modules/network/*|modules/lwip/*|modules/foundation-libc/*) network=true ;;
+              esac
+              case "$path" in
                 tools/*) build=true ;;
               esac
             done < "$RUNNER_TEMP/changed-paths"
@@ -91,6 +97,7 @@ jobs:
             echo "esp_image=$esp_image"
             echo "printer=$printer"
             echo "stm32=$stm32"
+            echo "network=$network"
             echo "build=$build"
           } >> "$GITHUB_OUTPUT"
 
@@ -104,6 +111,20 @@ jobs:
         uses: mlugg/setup-zig@v2
       - name: Run zig fmt
         run: zig fmt --check .
+
+  unit-test-network:
+    needs: changes
+    if: needs.changes.outputs.network == 'true'
+    name: Unit Test Network
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+      - name: Setup Zig
+        uses: mlugg/setup-zig@v2
+      - name: Unit Test Network
+        run: zig build test
+        working-directory: modules/network
 
   unit-test-regz:
     needs: changes
