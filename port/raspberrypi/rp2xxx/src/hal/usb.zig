@@ -241,7 +241,7 @@ fn polled_for_chip(config: Config, comptime controller_chip: @TypeOf(chip)) type
         }
 
         const vtable: usb.DeviceInterface.VTable = .{
-            .ep_writev = ep_writev,
+            .ep_writev = writev_or_panic,
             .ep_readv = ep_readv,
             .ep_listen = ep_listen,
             .ep_open = ep_open,
@@ -526,6 +526,14 @@ fn polled_for_chip(config: Config, comptime controller_chip: @TypeOf(chip)) type
             if (was_attached) time.sleep_ms(detach_interval_ms);
         }
 
+        fn writev_or_panic(
+            itf: *usb.DeviceInterface,
+            ep_num: usb.types.Endpoint.Num,
+            data: []const []const u8,
+        ) usb.types.PacketLength {
+            return ep_writev(itf, ep_num, data) catch @panic("USB IN buffer is still available to the controller");
+        }
+
         /// Configures a given IN endpoint to send data when the host next asks for it.
         ///
         /// The contents of `buffer` will be _copied_ into USB SRAM, so you can
@@ -535,10 +543,24 @@ fn polled_for_chip(config: Config, comptime controller_chip: @TypeOf(chip)) type
             itf: *usb.DeviceInterface,
             ep_num: usb.types.Endpoint.Num,
             data: []const []const u8,
-        ) usb.types.PacketLength {
+        ) error{BufferBusy}!usb.types.PacketLength {
             log.debug("writev {t} {}: {any}", .{ ep_num, data[0].len, data[0] });
 
             const self: *@This() = @fieldParentPtr("interface", itf);
+            const bufctrl_ptr = &buffer_control[@backingInt(ep_num)].in;
+            var bufctrl = bufctrl_ptr.read();
+            // RP2040 datasheet §4.1.4 and RP2350 datasheet §12.7.5: AVAILABLE hands
+            // the buffer to the controller until it clears the bit.
+            if (bufctrl.AVAILABLE_0 != 0) return error.BufferBusy;
+
+            const ep = self.hardware_endpoint_get_by_address(.in(ep_num));
+            var remaining: []u8 = ep.data_buffer;
+            for (data) |src| {
+                const len = @min(src.len, remaining.len);
+                dpram_memcpy(remaining[0..len], src[0..len]);
+                remaining = remaining[len..];
+            }
+            const len: usb.types.PacketLength = @intCast(ep.data_buffer.len - remaining.len);
 
             if (ep_num == .ep0) {
                 // A control read's status OUT can arrive after its final IN packet.
@@ -547,20 +569,6 @@ fn polled_for_chip(config: Config, comptime controller_chip: @TypeOf(chip)) type
                     ep_listen(itf, .ep0, device_capabilities.max_packet_size0);
             }
 
-            const bufctrl_ptr = &buffer_control[@backingInt(ep_num)].in;
-            const ep = self.hardware_endpoint_get_by_address(.in(ep_num));
-            var hw_buf: []align(1) u8 = ep.data_buffer;
-
-            for (data) |src| {
-                const len = @min(src.len, hw_buf.len);
-                dpram_memcpy(hw_buf[0..len], src[0..len]);
-                hw_buf = hw_buf[len..];
-            }
-
-            const len: usb.types.PacketLength = @intCast(ep.data_buffer.len - hw_buf.len);
-
-            var bufctrl = bufctrl_ptr.read();
-            assert(bufctrl.AVAILABLE_0 == 0);
             // Write the buffer information to the buffer control register
             bufctrl.PID_0 ^= 1; // flip DATA0/1
             bufctrl.FULL_0 = 1; // We have put data in

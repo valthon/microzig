@@ -366,6 +366,19 @@ pub fn build(b: *std.Build) !void {
             .imports = &.{.{ .name = "usb-core", .module = usb_core }},
         });
         usb_tests.root_module.addImport("microzig", usb_test_microzig);
+
+        for ([_]std.builtin.OptimizeMode{ .Debug, .ReleaseSafe, .ReleaseFast, .ReleaseSmall }) |write_optimize| {
+            const write_test = b.addExecutable(.{
+                .name = b.fmt("rp2xxx-usb-busy-in-{t}", .{write_optimize}),
+                .root_module = b.createModule(.{
+                    .root_source_file = b.path("src/hal/test_usb_write.zig"),
+                    .target = target,
+                    .optimize = write_optimize,
+                    .imports = &.{.{ .name = "microzig", .module = usb_test_microzig }},
+                }),
+            });
+            test_step.dependOn(&b.addRunArtifact(write_test).step);
+        }
     }
     unit_tests.root_module.addIncludePath(b.path("src/hal/pio/assembler"));
     const use_fake_registers = target.query.isNative() and try add_i2c_host_imports(b, unit_tests.root_module);
