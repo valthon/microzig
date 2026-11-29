@@ -1,4 +1,5 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const microzig = @import("microzig");
 
 const hal = microzig.hal;
@@ -9,7 +10,7 @@ const USB_Serial = usb.drivers.CDC;
 
 const uart = board.uart_setup;
 
-pub const std_options = microzig.std_options(.{
+pub const std_options: std.Options = if (builtin.is_test) .{} else microzig.std_options(.{
     .logFn = hal.usart.log,
     .log_level = .debug,
     .log_scope_levels = &.{
@@ -20,7 +21,7 @@ pub const std_options = microzig.std_options(.{
 });
 
 comptime {
-    _ = microzig.export_startup();
+    if (!builtin.is_test) _ = microzig.export_startup();
 }
 
 const USB_Device = hal.usb.Polled(board.usb_setup, .{});

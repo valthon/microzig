@@ -24,6 +24,7 @@
 //! and a board whose USB is not configured 10 s after boot reboots into BOOTSEL.
 const std = @import("std");
 const microzig = @import("microzig");
+const cdc_write = @import("cdc_write.zig");
 
 const hal = microzig.hal;
 const chip = hal.compatibility.chip;
@@ -274,14 +275,9 @@ var line_buf: [256]u8 = undefined;
 /// Write one CRLF-terminated line; gives up after 500 ms so a host that stops
 /// reading cannot wedge the test (the watchdog would otherwise end it).
 fn emit(comptime fmt: []const u8, args: anytype) void {
-    const s = serial() orelse return;
-    var tx = std.mem.print(&line_buf, fmt ++ "\r\n", args) catch line_buf[0..0];
-    const start = now_us();
-    while (tx.len > 0 and now_us() - start < 500_000) {
-        tx = tx[s.write(tx)..];
-        usb_device.poll(&usb_controller);
-    }
-    while (!s.flush() and now_us() - start < 500_000) usb_device.poll(&usb_controller);
+    if (serial() == null) return;
+    const tx = std.mem.print(&line_buf, fmt ++ "\r\n", args) catch return;
+    cdc_write.write(&usb_device, &usb_controller, tx, now_us, now_us() + 500_000);
     feed();
 }
 

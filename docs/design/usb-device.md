@@ -25,6 +25,7 @@ The logger built on it is described in [usb_serial_jtag_logger.md](usb_serial_jt
   core opens OUT, initializes the runtime, then opens IN. Data endpoints open at DATA0.
 - **Class lifetime.** Keep the port and controller at fixed addresses while classes borrow their storage.
   After poll, reacquire runtimes through `drivers()` and discard old state even if addresses match.
+  The RP2xxx PIO self-test stops in-progress writes when polling retires the configuration.
 - **Nordic lifetime.** Invalidate the runtime on detach and wait for a fresh configuration before
   resuming I/O. `examples/nordic/nrf5x/src/cdc_console.zig:poll` clears the controller when
   `is_connected()` is false. Detect replacement across polls with `get_configuration_generation()`.
@@ -169,6 +170,10 @@ is still accessible. It resets USBCTRL after the software configuration is retir
 `deinit` holds the pull-up off for 2 ms before returning so an immediate reinit still exposes the
 detach (USB 2.0 §7.1.7.3). Initialize, poll, and deinitialize USBCTRL from the same foreground
 context. The class accepts a flash reset only during SETUP dispatch by the registered controller.
+
+RP2xxx's `get_configuration_generation()` advances when an active configuration is retired,
+including on reselection, bus reset, or teardown. Its value persists across USBCTRL reinit so a
+borrow from the old configuration stays invalid after reconnect.
 
 The Pico SDK reset interface uses a watchdog delay to leave time for EP0 status. MicroZig checks
 `SIE_STATUS.SETUP_REC` and `BUS_RESET` immediately before and after making the status buffer
@@ -422,7 +427,7 @@ Run `zig build test` in each package. `core/build.zig:build` reaches USB via `co
 - **`port/nordic/nrf5x/`** checks DMA release and timeout in `port/nordic/nrf5x/src/hal/usbd/dma.zig` with "completed EasyDMA releases the workaround and allows the next transfer" and "EasyDMA timeout retains workaround and quarantines subsequent transfers".
 - **`port/nordic/nrf5x/`** checks EP0 in `port/nordic/nrf5x/src/hal/usbd/ep0.zig` with "a control read gets its status stage when the host has taken the last packet", "a control write whose data the controller refuses is stalled" and "SET_ADDRESS gets neither a status stage nor a stall".
 - **`port/nordic/nrf5x/`** checks EP0 OUT listen and termination in `port/nordic/nrf5x/src/hal/usbd/ep0.zig` with "a control write the controller listens for runs packet by packet" and "a control write's data stage runs until wLength or a short packet".
-- **`port/raspberrypi/rp2xxx/`** models OUT clear and rearm in `port/raspberrypi/rp2xxx/src/hal/usb.zig`. Run `zig build test` from the port directory.
+- **`port/raspberrypi/rp2xxx/`** models OUT clear and rearm in `port/raspberrypi/rp2xxx/src/hal/usb.zig` and checks that rejected configuration requests preserve the active generation and halt, while reselection retires both. Run `zig build test` from the port directory to load the MMIO fixture and USB core.
 - **`port/wch/ch32v/`** checks wrong-toggle OUT in `port/wch/ch32v/src/usb_tests.zig` with "USBFS EP0 discards retransmitted OUT without advancing state" and "USBHS EP0 discards retransmitted OUT without advancing state".
 - Dedicated tests are absent for stationary handles, descriptor and handler rules, synchronous callbacks,
   packet and read capacities, clock and IRQ setup, Nordic attach/detach, physical toggles, RP2xxx and
@@ -442,7 +447,6 @@ Run `zig build test` in each package. `core/build.zig:build` reaches USB via `co
 - `port/raspberrypi/rp2xxx/src/hal/usb.zig:Polled.poll` orders co-latched events using a reset interval cited to TinyUSB without a datasheet section. Its reset branch leaves EP0 buffer retirement to the next SETUP.
 - `port/nordic/nrf5x/src/hal/usbd.zig:USBD.poll` leaves the core runtime intact on VBUS loss and marks the next connection live at pull-up enable, before the next bus reset. ([#71](https://github.com/valthon/microzig/issues/71))
 - `examples/raspberrypi/rp2xxx/src/usb_cdc.zig:usb_cdc_write` and `examples/wch/ch32v/src/usb_cdc.zig:usb_cdc_write` retain a class pointer across polls that can retire it or replace its runtime mid-write. ([#74](https://github.com/valthon/microzig/issues/74))
-- `examples/raspberrypi/rp2xxx/src/pio_selftest/selftest.zig:emit` retains its CDC borrow across polls in both its write and flush loops, so reset or reselection can invalidate it. ([#74](https://github.com/valthon/microzig/issues/74))
 - `examples/nordic/nrf5x/src/usb_hid.zig:main` checks only `drivers()`, so it can use the retained HID runtime during detach or after reattachment before a new configuration. ([#74](https://github.com/valthon/microzig/issues/74))
 - `port/nordic/nrf5x/src/hal/usbd.zig:USBD.ep0_trigger` can issue an old transfer's task if a new SETUP arrives after the guard. ([#71](https://github.com/valthon/microzig/issues/71))
 - `port/nordic/nrf5x/src/hal/usbd.zig:USBD.load_in` can arm old EP0 IN data if SETUP arrives between its check and `TASKS_STARTEPIN`. ([#71](https://github.com/valthon/microzig/issues/71))

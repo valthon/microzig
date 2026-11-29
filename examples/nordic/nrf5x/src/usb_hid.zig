@@ -2,6 +2,7 @@
 //! examples/raspberrypi/rp2xxx/src/usb_cdc.zig
 
 const std = @import("std");
+const builtin = @import("builtin");
 const microzig = @import("microzig");
 const nrf = microzig.hal;
 const board = microzig.board;
@@ -11,9 +12,9 @@ const USBD = nrf.usbd.USBD;
 const clocks = nrf.clocks;
 const uart = nrf.uart.num(0);
 
-pub const panic = microzig.panic;
+pub const panic = if (builtin.is_test) std.debug.FullPanic(std.debug.defaultPanic) else microzig.panic;
 
-pub const std_options = microzig.std_options(.{
+pub const std_options: std.Options = if (builtin.is_test) .{} else microzig.std_options(.{
     .log_level = .debug,
     .log_scope_levels = &.{
         .{ .scope = .usb_dev, .level = .warn },
@@ -24,7 +25,7 @@ pub const std_options = microzig.std_options(.{
 });
 
 comptime {
-    _ = microzig.export_startup();
+    if (!builtin.is_test) _ = microzig.export_startup();
 }
 
 const hid_driver_options: usb.drivers.HID_Interrupt = .{

@@ -28,6 +28,9 @@ var flash_reset: ?struct {
     } = null,
 } = null;
 
+// The generation follows the foreground-owned USBCTRL across device lifetimes.
+var configuration_generation: u32 = 0;
+
 pub const RP2XXX_MAX_ENDPOINTS_COUNT = 16;
 
 // Keep the pull-up off beyond a full-speed packet so the host sees the
@@ -780,8 +783,14 @@ fn polled_for_chip(config: Config, comptime controller_chip: @TypeOf(chip)) type
             }
         }
 
-        fn ep_close_all(itf: *usb.DeviceInterface) void {
-            _ = itf;
+        /// Identifies the active configuration across polls and USBCTRL lifetimes.
+        /// Advances when an active configuration is retired, including by deinit.
+        pub fn get_configuration_generation(_: *const @This()) u32 {
+            return configuration_generation;
+        }
+
+        fn ep_close_all(_: *usb.DeviceInterface) void {
+            configuration_generation +%= 1;
             for (1..config.max_endpoints_count) |i| {
                 const num: usb.types.Endpoint.Num = @fromBackingInt(@as(u4, @intCast(i)));
                 withdraw_buffer(.in(num), 1);
@@ -1047,6 +1056,7 @@ test "USBCTRL teardown retires a configured runtime and holds the pull-up off be
     dev.interface.vtable = &vtable;
     test_setup(&dev, &controller, test_configuration_setup(1));
     const was_configured = controller.drivers() != null;
+    const generation = dev.get_configuration_generation();
     const initial_pullup = peripherals.USB.SIE_CTRL.read().PULLUP_EN;
     time.detached_ms = 0;
     dev.deinit(&controller);
@@ -1056,6 +1066,7 @@ test "USBCTRL teardown retires a configured runtime and holds the pull-up off be
     try std.testing.expect(Wrapper.closed_while_enabled);
     try std.testing.expect(was_configured);
     try std.testing.expect(controller.drivers() == null);
+    try std.testing.expectEqual(generation +% 1, reopened.get_configuration_generation());
     try std.testing.expectEqual(1, initial_pullup);
     try std.testing.expectEqual(2, time.detached_ms);
     try std.testing.expectEqual(1, peripherals.USB.SIE_CTRL.read().PULLUP_EN);
@@ -1373,6 +1384,59 @@ test "the default RP2xxx device accepts reset requests through copied and wrappe
         dev.poll(&controller);
         try std.testing.expectEqual(1, rom.flash_resets);
     }
+}
+
+test "reselection withdraws old RP2xxx buffers and advances the configuration generation" {
+    if (!test_usb_core_available) return error.SkipZigTest;
+
+    var dev = Polled(.{ .sync_noops = 0 }).init();
+    const Controller = test_controller(.{ .echo = usb.drivers.EchoExample{} });
+    var controller: Controller = .init;
+    defer dev.deinit(&controller);
+
+    test_setup(&dev, &controller, test_configuration_setup(1));
+    try std.testing.expect(controller.drivers() != null);
+    const generation = dev.get_configuration_generation();
+
+    // Put traffic on endpoints that the new configuration will not open.
+    // This way ep_open cannot withdraw these buffers on behalf of ep_close_all.
+    const echo = &controller.drivers().?.echo;
+    var in_desc = echo.descriptor.ep_in;
+    var out_desc = echo.descriptor.ep_out;
+    const retired_ep: usb.types.Endpoint.Num = .ep15;
+    const retired_num = @backingInt(retired_ep);
+    in_desc.endpoint = .in(retired_ep);
+    out_desc.endpoint = .out(retired_ep);
+    dev.interface.ep_open(&in_desc);
+    dev.interface.ep_open(&out_desc);
+    try std.testing.expectEqual(3, dev.interface.ep_writev(retired_ep, &.{"old"}));
+    dev.interface.ep_listen(retired_ep, 8);
+    const in_control = &buffer_control[retired_num].in;
+    const out_control = &buffer_control[retired_num].out;
+    out_control.modify(.{ .AVAILABLE_0 = 0, .FULL_0 = 1, .LENGTH_0 = 3 });
+    const pending = buffer_status_bit(retired_num, true);
+    peripherals.USB.BUFF_STATUS.raw |= pending;
+    try dev.interface.ep_halt(out_desc.endpoint);
+
+    test_setup(&dev, &controller, test_configuration_setup(2));
+    try std.testing.expect(controller.drivers() != null);
+    try std.testing.expectEqual(generation, dev.get_configuration_generation());
+    try std.testing.expectEqual(1, in_control.read().AVAILABLE_0);
+    try std.testing.expectEqual(1, out_control.read().FULL_0);
+    try std.testing.expectEqual(pending, peripherals.USB.BUFF_STATUS.raw & pending);
+    try std.testing.expect(dev.interface.halted.contains(out_desc.endpoint));
+    try std.testing.expectEqual(1, out_control.read().STALL);
+
+    test_setup(&dev, &controller, test_configuration_setup(1));
+    try std.testing.expect(controller.drivers() != null);
+    try std.testing.expectEqual(generation +% 1, dev.get_configuration_generation());
+    try std.testing.expectEqual(0, in_control.read().AVAILABLE_0);
+    try std.testing.expectEqual(0, out_control.read().FULL_0);
+    try std.testing.expectEqual(0, peripherals.USB.BUFF_STATUS.raw & pending);
+    try std.testing.expect(!dev.interface.halted.contains(out_desc.endpoint));
+    try std.testing.expectEqual(0, out_control.read().STALL);
+    try std.testing.expectEqual(0, endpoint_control[retired_num - 1].in.read().ENABLE);
+    try std.testing.expectEqual(0, endpoint_control[retired_num - 1].out.read().ENABLE);
 }
 
 test "flash reboot waits for EP0 status IN completion" {
