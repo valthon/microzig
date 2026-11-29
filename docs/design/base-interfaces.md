@@ -285,5 +285,4 @@ A hardware abort ends a STOP wait even if no STOP was observed.
 - `port/wch/ch32v/src/hals/spi.zig:SPI.read_dma` waits for DMA without a deadline and uses an incrementing TX slice over a one-byte dummy, which can transmit adjacent stack bytes. ([#78](https://github.com/valthon/microzig/issues/78))
 - `port/wch/ch32v/src/hals/i2c.zig:I2C.write_dma` and `I2C.read_dma` also wait for DMA completion without a deadline. ([#78](https://github.com/valthon/microzig/issues/78))
 - `port/wch/ch32v/src/hals/dma.zig:Channel.setup_transfer` writes the count without checking that it fits `CNTR.NDT`, so an oversized DMA slice can be only partly transferred. ([#78](https://github.com/valthon/microzig/issues/78))
-- `port/nordic/nrf5x/src/hal/drivers.zig:I2C_Device.write_then_read` calls a missing non-DMA HAL method on the concrete scalar path. ([#76](https://github.com/valthon/microzig/issues/76))
 - `port/stmicro/stm32/src/hals/common/i2c_v2.zig:I2C_Device.writev_fn` rejects reserved addresses including TLV493D's general call.

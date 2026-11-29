@@ -41,6 +41,7 @@ comptime {
         _ = &drivers.SPI_Device.read;
         _ = &drivers.SPI_Device.readv;
         _ = &drivers.SPI_Device.datagram_device;
+        _ = &drivers.I2C_Device.write_then_read;
         _ = &drivers.I2C_DatagramDevice.datagram_device;
         _ = &i2cdma.I2C.read_blocking;
         _ = &i2cdma.I2C.writev_blocking;
@@ -606,6 +607,34 @@ test "TWI byte errors stop the combined transfer before release or retry" {
             try bus.deinit();
         }
     }
+}
+
+test "concrete addressed I2C adapter uses the vectored non-DMA transaction" {
+    const fake = serial_test;
+    fake.reset(.twi);
+    fake.bus.twi_tx_at = 50;
+    fake.bus.twi_rx_at = 100;
+    fake.bus.twi_stop_delay_us = 3 * fake.tick_us;
+    const adapter = drivers.I2C_Device.init(i2c.num(0), .from_us(500));
+    var dst: [1]u8 = .{0};
+    try adapter.write_then_read(@fromBackingInt(0x42), "w", &dst);
+    try std.testing.expectEqual(@as(u7, 0x42), fake.twi.ADDRESS.read().ADDRESS);
+    try std.testing.expectEqual(@as(u8, 0xA5), dst[0]);
+    try std.testing.expectEqual(@as(u32, 1), fake.twi.EVENTS_STOPPED.raw);
+
+    fake.reset(.twi);
+    fake.bus.twi_tx_at = 50;
+    fake.bus.twi_rx_at = 100;
+    fake.bus.twi_rx_overrun = true;
+    fake.bus.twi_stops = false;
+    dst[0] = 0;
+    try std.testing.expectError(error.UnknownAbort, adapter.write_then_read(@fromBackingInt(0x42), "w", &dst));
+    try std.testing.expect(fake.bus.twi_stop_at != null);
+    try std.testing.expectEqual(@as(u8, 0), dst[0]);
+    try std.testing.expectError(error.UnknownAbort, adapter.write_then_read(@fromBackingInt(0x43), "w", &dst));
+    try std.testing.expectEqual(@as(u7, 0x42), fake.twi.ADDRESS.read().ADDRESS);
+    fake.twi.EVENTS_STOPPED.raw = 1;
+    try i2c.num(0).deinit();
 }
 
 test "concrete SPI adapter keeps its timeout across scalar, vectored and erased calls" {
