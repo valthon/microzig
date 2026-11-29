@@ -30,8 +30,9 @@ The logger built on it is described in [usb_serial_jtag_logger.md](usb_serial_jt
   WCH watches `ep_close_all` during the write. A SET_CONFIGURATION request that core rejects
   leaves the write running.
 - **Nordic lifetime.** Invalidate the runtime on detach and wait for a fresh configuration before
-  resuming I/O. `examples/nordic/nrf5x/src/cdc_console.zig:poll` clears the controller when
-  `is_connected()` is false. Detect replacement across polls with `get_configuration_generation()`.
+  resuming I/O. The Nordic HID example and `examples/nordic/nrf5x/src/cdc_console.zig:poll`
+  clear the controller when `is_connected()` is false. Detect replacement across polls with
+  `get_configuration_generation()`.
 - **Packet lifetime.** An open, healthy, idle IN endpoint must copy and accept the whole submission
   before returning when it fits within the endpoint's maximum packet size; it never takes only a
   prefix. Class drivers rely on this (`core/src/core/usb.zig:DeviceInterface`). Publish busy before submission. Use nonempty vectors with payload in the first write
@@ -449,7 +450,6 @@ Run `zig build test` in each package. `core/build.zig:build` reaches USB via `co
 - `port/raspberrypi/rp2xxx/src/hal/usb.zig:Polled.ep_writev`, `port/wch/ch32v/src/hals/usbfs.zig:Polled.ep_writev` and `port/wch/ch32v/src/hals/usbhs.zig:Polled.ep_writev` cap writes by buffer capacity, which can exceed the advertised packet size. ([#65](https://github.com/valthon/microzig/issues/65))
 - `port/raspberrypi/rp2xxx/src/hal/usb.zig:Polled.poll` orders co-latched events using a reset interval cited to TinyUSB without a datasheet section. Its reset branch leaves EP0 buffer retirement to the next SETUP.
 - `port/nordic/nrf5x/src/hal/usbd.zig:USBD.poll` leaves the core runtime intact on VBUS loss and marks the next connection live at pull-up enable, before the next bus reset. ([#71](https://github.com/valthon/microzig/issues/71))
-- `examples/nordic/nrf5x/src/usb_hid.zig:main` checks only `drivers()`, so it can use the retained HID runtime during detach or after reattachment before a new configuration. ([#74](https://github.com/valthon/microzig/issues/74))
 - `port/nordic/nrf5x/src/hal/usbd.zig:USBD.ep0_trigger` can issue an old transfer's task if a new SETUP arrives after the guard. ([#71](https://github.com/valthon/microzig/issues/71))
 - `port/nordic/nrf5x/src/hal/usbd.zig:USBD.load_in` can arm old EP0 IN data if SETUP arrives between its check and `TASKS_STARTEPIN`. ([#71](https://github.com/valthon/microzig/issues/71))
 - `examples/stmicro/stm32/src/stm32f1xx/usb_cdc.zig:USB_conf` relies on the default reset handler, which leaves `config`, `device_addr`, `remain_pkg`, `CDC_coding` and a pending `CDC_send` unchanged, so the app can use stale control state or wait for a discarded TX completion. ([#73](https://github.com/valthon/microzig/issues/73))
