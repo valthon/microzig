@@ -41,6 +41,7 @@ comptime {
         _ = &drivers.SPI_Device.read;
         _ = &drivers.SPI_Device.readv;
         _ = &drivers.SPI_Device.datagram_device;
+        _ = &drivers.I2C_DatagramDevice.datagram_device;
         _ = &i2cdma.I2C.read_blocking;
         _ = &i2cdma.I2C.writev_blocking;
         _ = &i2cdma.I2C.write_then_read_blocking;
@@ -442,6 +443,56 @@ pub const serial_test = if (serial_fixture) struct {
         }
     }
 } else struct {};
+
+test "concrete and erased I2C datagrams apply deadlines and handle empty phases" {
+    const fake = serial_test;
+    const address: i2c.Address = @fromBackingInt(0x42);
+    var adapter = drivers.I2C_DatagramDevice.init(i2c.num(0), address, .from_us(100));
+    const erased = adapter.datagram_device();
+    var dst: [2]u8 = undefined;
+
+    fake.reset(.twi);
+    try std.testing.expectError(error.Unsupported, erased.writev_then_readv(&.{""}, &.{ &.{}, &dst }));
+    try std.testing.expectError(error.Unsupported, erased.writev_then_readv(&.{"w"}, &.{&.{}}));
+    try erased.writev_then_readv(&.{""}, &.{&.{}});
+    try std.testing.expectEqual(@as(u32, 0), fake.twi.TASKS_STARTTX.raw);
+
+    try std.testing.expectError(error.Timeout, adapter.writev_then_readv(&.{"w"}, &.{dst[0..1]}));
+    try std.testing.expect(fake.bus.twi_stop_at != null);
+    try std.testing.expectEqual(@as(u32, 1), fake.twi.EVENTS_STOPPED.raw);
+
+    fake.reset(.twi);
+    fake.bus.twi_tx_at = 50;
+    fake.bus.twi_rx_at = std.math.maxInt(u64);
+    adapter.timeout = .from_us(150);
+    try std.testing.expectError(error.Timeout, erased.writev_then_readv(&.{"w"}, &.{&dst}));
+    try std.testing.expect(fake.twi.TASKS_STARTRX.raw != 0);
+    try std.testing.expect(fake.bus.twi_resumed_with_shorts_cleared);
+    try std.testing.expectEqual(@as(u32, 1), fake.twi.EVENTS_STOPPED.raw);
+    try std.testing.expectEqual(.Enabled, fake.twi.ENABLE.read().ENABLE);
+}
+
+test "erased combined TWI rejects TX and RX events that arrive after the deadline" {
+    const fake = serial_test;
+    var adapter = drivers.I2C_DatagramDevice.init(i2c.num(0), @fromBackingInt(0x42), .from_us(200));
+    for ([_]bool{ true, false }) |late_tx| {
+        fake.reset(.twi);
+        fake.bus.twi_tx_at = if (late_tx) 250 else 50;
+        fake.bus.twi_rx_at = if (late_tx) 500 else 250;
+        fake.bus.twi_preemption = .{ .sample_at = if (late_tx) 50 else 150, .resume_at = 250 };
+        var dst: [1]u8 = .{0};
+
+        try std.testing.expectError(error.Timeout, adapter.datagram_device().write_then_read("w", &dst));
+        try std.testing.expectEqual(@as(u8, 0), dst[0]);
+        if (late_tx) {
+            try std.testing.expectEqual(@as(u32, 1), fake.twi.EVENTS_TXDSENT.raw);
+            try std.testing.expectEqual(@as(u32, 0), fake.twi.TASKS_STARTRX.raw);
+        } else {
+            try std.testing.expectEqual(@as(u32, 1), fake.twi.EVENTS_RXDREADY.raw);
+        }
+        try std.testing.expectEqual(@as(u32, 1), fake.twi.EVENTS_STOPPED.raw);
+    }
+}
 
 test "TWI holds the shared instance until a late STOPPED completes recovery" {
     const fake = serial_test;
