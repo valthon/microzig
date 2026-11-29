@@ -231,7 +231,6 @@ A hardware abort ends a STOP wait even if no STOP was observed.
 - `port/wch/ch32v/src/hals/dma.zig:Channel.setup_transfer` writes the count without checking that it fits `CNTR.NDT`, so an oversized DMA slice can be only partly transferred. ([#78](https://github.com/valthon/microzig/issues/78))
 - MCX has no software deadline for TX space, STOP polling or RX data in `port/nxp/mcx/src/mcxn947/hal/flexcomm/LP_I2C.zig:LP_I2C.wait_for_tx_space`, `LP_I2C.send_stop_blocking` and `LP_I2C.readv_blocking`.
 - `port/nxp/mcx/src/mcxn947/hal/flexcomm/LP_I2C.zig:LP_I2C.send_stop_blocking` can return on `TDF` before `SDF` is set, so both `send_blocking` and `transfer_blocking` can succeed with the bus still occupied. ([#79](https://github.com/valthon/microzig/issues/79))
-- `port/nxp/mcx/src/mcxn947/hal/flexcomm/LP_I2C.zig:LP_I2C.i2c_device` converts the instance index to a non-null pointer, so instance zero violates the pointer type's invariant. ([#79](https://github.com/valthon/microzig/issues/79))
 - `port/nxp/mcx/src/mcxn947/hal/flexcomm/LP_I2C.zig:readv` builds a write message and returns the requested size. ([#79](https://github.com/valthon/microzig/issues/79))
 - `port/nordic/nrf5x/src/hal/drivers.zig:I2C_Device.write_then_read` calls a missing non-DMA HAL method on the concrete scalar path. ([#76](https://github.com/valthon/microzig/issues/76))
 - `port/stmicro/stm32/src/hals/common/i2c_v2.zig:I2C_Device.writev_fn` rejects reserved addresses including TLV493D's general call.

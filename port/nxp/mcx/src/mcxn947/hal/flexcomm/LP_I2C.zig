@@ -481,13 +481,21 @@ pub const LP_I2C = enum(u4) {
     }
 
     pub fn i2c_device(i2c: LP_I2C) I2C_Device {
-        return .{ .ptr = @ptrFromInt(@backingInt(i2c)), .vtable = &.{ .readv_fn = readv, .writev_fn = writev, .writev_then_readv_fn = writev_then_readv } };
+        return .{ .ptr = i2c.encode_context(), .vtable = &.{ .readv_fn = readv, .writev_fn = writev, .writev_then_readv_fn = writev_then_readv } };
+    }
+    fn encode_context(i2c: LP_I2C) *anyopaque {
+        // The opaque value carries an instance number and is never dereferenced.
+        return @ptrFromInt(@as(usize, i2c.get_n()) + 1);
+    }
+
+    fn decode_context(context: *anyopaque) LP_I2C {
+        return @fromBackingInt(@intCast(@intFromPtr(context) - 1));
     }
 };
 
 // TODO: check for reserved addresses
 fn writev(d: *anyopaque, addr: I2C_Device.Address, datagrams: []const []const u8) I2C_Device.Error!void {
-    const dev: LP_I2C = @fromBackingInt(@intCast(@intFromPtr(d)));
+    const dev = LP_I2C.decode_context(d);
     const message: LP_I2C.I2C_Msg = .{ .address = @backingInt(addr), .flags = .{ .direction = .write }, .chunks = .{ .write = datagrams } };
     dev.transfer_blocking(&.{message}) catch |err| switch (err) {
         LP_I2C.Error.UnexpectedNack, LP_I2C.Error.FifoError, LP_I2C.Error.BusBusy, LP_I2C.Error.ArbitrationLost => {
@@ -498,7 +506,7 @@ fn writev(d: *anyopaque, addr: I2C_Device.Address, datagrams: []const []const u8
     };
 }
 fn readv(d: *anyopaque, addr: I2C_Device.Address, datagrams: []const []u8) I2C_Device.Error!usize {
-    const dev: LP_I2C = @fromBackingInt(@intCast(@intFromPtr(d)));
+    const dev = LP_I2C.decode_context(d);
     const message: LP_I2C.I2C_Msg = .{ .address = @backingInt(addr), .flags = .{ .direction = .write }, .chunks = .{ .write = datagrams } };
     dev.transfer_blocking(&.{message}) catch |err| switch (err) {
         LP_I2C.Error.UnexpectedNack, LP_I2C.Error.FifoError, LP_I2C.Error.BusBusy, LP_I2C.Error.ArbitrationLost => {
@@ -517,7 +525,7 @@ fn writev_then_readv(
     write_chunks: []const []const u8,
     read_chunks: []const []u8,
 ) I2C_Device.Error!void {
-    const dev: LP_I2C = @fromBackingInt(@intCast(@intFromPtr(d)));
+    const dev = LP_I2C.decode_context(d);
     const messages: []const LP_I2C.I2C_Msg = &.{ .{ .address = @backingInt(addr), .flags = .{ .direction = .write }, .chunks = .{ .write = write_chunks } }, .{ .address = @backingInt(addr), .flags = .{ .direction = .read }, .chunks = .{ .read = read_chunks } } };
     dev.transfer_blocking(messages) catch |err| switch (err) {
         LP_I2C.Error.UnexpectedNack, LP_I2C.Error.FifoError, LP_I2C.Error.BusBusy, LP_I2C.Error.ArbitrationLost => {
