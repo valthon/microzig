@@ -1,4 +1,8 @@
+const std = @import("std");
 const microzig = @import("microzig");
+
+pub const serial_fixture = @import("nrf5x_build_options").serial_fixture;
+const Absolute = (if (serial_fixture) serial_test else microzig).drivers.time.Absolute;
 
 pub const clocks = @import("hal/clocks.zig");
 pub const compatibility = @import("hal/compatibility.zig");
@@ -29,6 +33,13 @@ pub const wdt = @import("hal/wdt.zig");
 pub const drivers = @import("hal/drivers.zig");
 // TODO: interrupts, wifi, nfc, bt, zigbee
 
+comptime {
+    // Firmware builds also instantiate the methods against target register definitions.
+    if (@hasDecl(microzig, "drivers") and compatibility.chip != .nrf51) {
+        _ = &drivers.SPI_Device.datagram_device;
+    }
+}
+
 pub const HAL_Options = struct {
     /// Reserve the nRF52840 RADIO and TIMER3 interrupt vectors for the radio driver.
     ieee802154: bool = false,
@@ -49,6 +60,700 @@ pub const default_interrupts: microzig.cpu.InterruptOptions = interrupts: {
 
 pub fn init() void {
     time.init();
+}
+
+pub const DmaMode = enum { spim, twim, twi };
+
+pub const DmaStop = struct {
+    mode: DmaMode,
+    // Staged SPIM calls lend this stationary buffer to the pending STOP.
+    staging: ?[*]const u8 = null,
+};
+
+// The enum handles alias the same two physical instances. Callers serialize
+// each instance, including across modes. Interrupt handlers do not access this.
+var pending_dma_stop: [2]?DmaStop = @splat(null);
+
+/// Waits for a STOP that a previous call could not finish on this instance.
+pub fn wait_for_shared_dma(instance: u1) error{BusStuck}!void {
+    if (pending_dma_stop[instance]) |stop| _ = try finish_dma_stop(instance, stop);
+}
+
+pub fn pending_dma_owns_staging(instance: u1, staging: [*]const u8) bool {
+    const stop = pending_dma_stop[instance] orelse return false;
+    return stop.staging == staging;
+}
+
+/// Returns the STOP observation time, recording the operation if release is unconfirmed.
+pub fn finish_dma_stop(instance: u1, stop: DmaStop) error{BusStuck}!Absolute {
+    errdefer pending_dma_stop[instance] = stop;
+    const observed_at = try switch (stop.mode) {
+        .spim => spim.num(instance).finish_dma_stop(),
+        .twim => i2cdma.num(instance).finish_dma_stop(),
+        .twi => i2c.num(instance).finish_stop(),
+    };
+    pending_dma_stop[instance] = null;
+    return observed_at;
+}
+
+/// Clears the shared DMA configuration after recovery and with ENABLE disabled.
+pub fn clear_shared_dma_registers(instance: u1) void {
+    // nRF52840 PS v1.2 §§6.1.2, 6.25.6 and 6.31.7: SPIM and TWIM
+    // share the register offsets for both DMA pointers and counts.
+    const regs = spim.num(instance).get_regs();
+    regs.RXD.PTR.write_raw(0);
+    regs.TXD.PTR.write_raw(0);
+    regs.RXD.MAXCNT.write(.{ .MAXCNT = 0 });
+    regs.TXD.MAXCNT.write(.{ .MAXCNT = 0 });
+}
+
+pub fn stop_budget_us(frequency: u32, bits_per_byte: u32) u32 {
+    // Allow 16 byte times and round up. Add one RTC0 tick (32,768 Hz,
+    // nRF52840 Product Specification, RTC) to cover timestamp quantization.
+    return @max(1_000, (16 * bits_per_byte * 1_000_000 + frequency - 1) / frequency) + 31;
+}
+
+/// Waits for release after a STOP. The cleanup deadline bounds polling for
+/// missing events. Once release is observed, return its clock sample even
+/// if the cleanup budget expired.
+pub fn wait_for_stop(regs: anytype, deadline: anytype, now: anytype, comptime wait_for_end: bool) error{BusStuck}!Absolute {
+    while (true) {
+        const stopped = transfer_has_stopped(regs, wait_for_end);
+        const observed_at = now();
+        if (stopped) return observed_at;
+        if (deadline.is_reached_by(observed_at)) break;
+    }
+    // The final latch can arrive between the register read and the clock sample.
+    if (transfer_has_stopped(regs, wait_for_end)) return now();
+    return error.BusStuck;
+}
+
+fn transfer_has_stopped(regs: anytype, comptime wait_for_end: bool) bool {
+    return regs.EVENTS_STOPPED.read().EVENTS_STOPPED == .Generated and
+        (!wait_for_end or regs.EVENTS_END.read().EVENTS_END == .Generated);
+}
+
+test "nRF EasyDMA STOP budget covers slow byte times and the 1 ms minimum" {
+    try std.testing.expectEqual(@as(u32, 1_471), stop_budget_us(100_000, 9));
+    try std.testing.expectEqual(@as(u32, 1_055), stop_budget_us(125_000, 8));
+    try std.testing.expectEqual(@as(u32, 1_031), stop_budget_us(8_000_000, 8));
+}
+
+test "SPIM cleanup rechecks END after the deadline sample and timestamps that observation" {
+    const fake = serial_test;
+    fake.reset(.spim);
+    fake.spi.EVENTS_STOPPED.raw = 1;
+    fake.spi.TASKS_STOP.write(.{ .TASKS_STOP = .Trigger });
+    // The fixture latches END while sampling the clock at the deadline.
+    const deadline: fake.drivers.time.Deadline = .init_relative(.from_us(0), .from_us(fake.tick_us));
+    const observed_at = try wait_for_stop(fake.spi, deadline, fake.get_time_since_boot, true);
+    try std.testing.expectEqual(Absolute.from_us(2 * fake.tick_us), observed_at);
+}
+
+test "TWI and TWIM cleanup recheck STOPPED after the deadline sample and timestamp that observation" {
+    const fake = serial_test;
+    const deadline: fake.drivers.time.Deadline = .init_relative(.from_us(0), .from_us(fake.tick_us));
+    inline for ([_]fake.Mode{ .twi, .twim }) |mode| {
+        fake.reset(mode);
+        const regs = if (mode == .twi) fake.twi else fake.twim;
+        // STOPPED is the only release latch and arrives during the deadline sample.
+        regs.TASKS_STOP.write(.{ .TASKS_STOP = .Trigger });
+        const observed_at = try wait_for_stop(regs, deadline, fake.get_time_since_boot, false);
+        try std.testing.expectEqual(Absolute.from_us(2 * fake.tick_us), observed_at);
+    }
+}
+
+test "SPIM cleanup accepts STOPPED and END when the observation reaches the cleanup deadline" {
+    const fake = serial_test;
+    fake.reset(.spim);
+    fake.bus.spim_complete_at = 300;
+    // Release latches one poll before the clock sample crosses the cleanup deadline.
+    fake.bus.spim_stop_delay_us = 1_000;
+    const spi = spim.num(0);
+    var staging: [2]u8 = undefined;
+    try std.testing.expectError(error.Timeout, spi.staged_transfer_blocking([]const u8, &.{"w"}, &staging, .from_us(100)));
+    try std.testing.expect(transfer_has_stopped(fake.spi, true));
+    try std.testing.expectEqual(@as(u32, 0), fake.spi.TXD.MAXCNT.raw);
+    try std.testing.expect(!spi.owns_staging(&staging));
+}
+
+// Host tests use the generated register layouts in RAM. The fake clock
+// advances between polls. Task order is observed at the register writes.
+pub const serial_test = if (serial_fixture) struct {
+    const mmio = @import("serial_test_mmio");
+
+    pub const drivers = @import("serial_drivers");
+    pub const utilities = @import("serial_core").utilities;
+    pub const chip = struct {
+        pub const types = @import("serial_chip").types;
+        pub const peripherals = struct {
+            pub const SPIM0 = &serial_registers[0].spim;
+            pub const SPIM1 = &serial_registers[1].spim;
+            pub const TWIM0 = &serial_registers[0].twim;
+            pub const TWIM1 = &serial_registers[1].twim;
+            pub const TWI0 = &serial_registers[0].twi;
+            pub const TWI1 = &serial_registers[1].twi;
+            pub const P0 = &gpio_registers[0];
+            pub const P1 = &gpio_registers[1];
+        };
+    };
+    pub const gpio = struct {
+        pub const Pin = enum {
+            chip_select,
+            pub fn set_direction(_: Pin, _: enum { out }) void {}
+            pub fn put(_: Pin, level: u1) void {
+                bus.chip_select = level;
+            }
+        };
+    };
+
+    const regs = chip.types.peripherals;
+    const SerialRegisters = extern union {
+        spim: regs.SPIM0,
+        twim: regs.TWIM0,
+        twi: regs.TWI0,
+    };
+    const Mode = enum { spim, twim, twi };
+    var serial_registers: [2]SerialRegisters = undefined;
+    var gpio_registers: [2]regs.P0 = undefined;
+    var spi: *regs.SPIM0 = undefined;
+    var twim: *regs.TWIM0 = undefined;
+    var twi: *regs.TWI0 = undefined;
+    const tick_us = 50;
+
+    const Simulation = struct {
+        now: u64 = 0,
+        spim_chip: @TypeOf(compatibility.chip) = .nrf52840,
+        spim_factory_revision: u32 = 1,
+        spim_complete_at: u64 = 0,
+        spim_stall_after: usize = std.math.maxInt(usize),
+        spim_rx_staging: ?[]u8 = null,
+        spim_stops: bool = true,
+        spim_chunks: [4]struct { tx: u16, rx: u16 } = undefined,
+        spim_starts: usize = 0,
+        spim_stop_at: ?u64 = null,
+        spim_stop_delay_us: u64 = tick_us,
+        spim_pin_writes: usize = 0,
+        spim_pin_writes_enabled: usize = 0,
+        chip_select: u1 = 1,
+        twim_completion: enum { stalled, stopped, suspend_then_stop, suspend_with_error } = .stalled,
+        twim_stop_after_read: ?struct { at: u64, amount: u16 } = null,
+        twim_starts: usize = 0,
+        twim_stop_at: ?u64 = null,
+        twim_stop_delay_us: u64 = tick_us,
+        twim_release_delay_us: u64 = 0,
+        twim_stops: bool = true,
+        twim_suspended: bool = false,
+        twi_tx_at: u64 = 300,
+        twi_rx_at: u64 = 300,
+        twi_tx_nack: bool = false,
+        twi_rx_overrun: bool = false,
+        twi_preemption: ?struct { sample_at: u64, resume_at: u64 } = null,
+        twi_stop_at: ?u64 = null,
+        twi_stops: bool = true,
+        twi_stop_delay_us: u64 = tick_us,
+        twi_suspended: bool = false,
+        twi_resumed_with_shorts_cleared: bool = false,
+    };
+
+    var bus: Simulation = undefined;
+
+    pub fn spim_chip() @TypeOf(compatibility.chip) {
+        return bus.spim_chip;
+    }
+
+    pub fn spim_factory_revision() u32 {
+        return bus.spim_factory_revision;
+    }
+
+    fn reset(mode: Mode) void {
+        reset_instance(0, mode);
+    }
+
+    fn reset_instance(instance: u1, mode: Mode) void {
+        mmio.after_read = observe_read;
+        mmio.on_write = observe_write;
+        pending_dma_stop = @splat(null);
+        bus = .{};
+        serial_registers = std.mem.zeroes(@TypeOf(serial_registers));
+        gpio_registers = std.mem.zeroes(@TypeOf(gpio_registers));
+        spi = &serial_registers[instance].spim;
+        twim = &serial_registers[instance].twim;
+        twi = &serial_registers[instance].twi;
+        switch (mode) {
+            .spim => spi.ENABLE.write(.{ .ENABLE = .Enabled }),
+            .twim => twim.ENABLE.write(.{ .ENABLE = .Enabled }),
+            .twi => twi.ENABLE.write(.{ .ENABLE = .Enabled }),
+        }
+    }
+
+    fn observe_read(addr: *volatile u32) void {
+        if (addr != &twim.EVENTS_STOPPED.raw) return;
+        const stop = bus.twim_stop_after_read orelse return;
+        if (bus.now < stop.at) return;
+        bus.twim_stop_after_read = null;
+        twim.RXD.AMOUNT.write(.{ .AMOUNT = stop.amount });
+        twim.EVENTS_STOPPED.raw = 1;
+    }
+
+    fn observe_write(addr: *volatile u32, value: u32) void {
+        if (addr == &spi.PSEL.SCK.raw or addr == &spi.PSEL.MOSI.raw or addr == &spi.PSEL.MISO.raw) {
+            bus.spim_pin_writes += 1;
+            if (spi.ENABLE.read().ENABLE == .Enabled) bus.spim_pin_writes_enabled += 1;
+        }
+        if (twim.ENABLE.read().ENABLE != .Enabled) return;
+        if (addr == &twim.RXD.PTR.raw and value == 0 and twim.EVENTS_STOPPED.raw != 0) {
+            // Allow the clock to advance while software clears the DMA pointers.
+            bus.now += bus.twim_release_delay_us;
+        }
+        if (value != 1) return;
+        if (addr == &twim.TASKS_RESUME.raw) {
+            twim.TASKS_RESUME.raw = 0;
+            bus.twim_suspended = false;
+        } else if (addr == &twim.TASKS_STOP.raw) {
+            twim.TASKS_STOP.raw = 0;
+            if (!bus.twim_suspended) bus.twim_stop_at = bus.now;
+        }
+    }
+
+    pub fn get_time_since_boot() @This().drivers.time.Absolute {
+        const now = bus.now;
+        bus.now += tick_us;
+        std.debug.assert(bus.now <= 10_000);
+        if (spi.ENABLE.read().ENABLE == .Enabled) {
+            poll_spim(now);
+        } else if (twim.ENABLE.read().ENABLE == .Enabled) {
+            poll_twim(now);
+        } else if (twi.ENABLE.read().ENABLE == .Enabled) {
+            poll_twi(now);
+            // The byte arrives while firmware is preempted after sampling the clock.
+            if (bus.twi_preemption) |preemption| {
+                if (preemption.sample_at == now) {
+                    bus.now = preemption.resume_at;
+                    poll_twi(bus.now);
+                }
+            }
+        }
+        return .from_us(now);
+    }
+
+    fn poll_spim(now: u64) void {
+        if (spi.TASKS_START.raw != 0) {
+            spi.TASKS_START.raw = 0;
+            bus.spim_chunks[bus.spim_starts] = .{
+                .tx = spi.TXD.MAXCNT.read().MAXCNT,
+                .rx = spi.RXD.MAXCNT.read().MAXCNT,
+            };
+            bus.spim_starts += 1;
+        }
+        if (spi.TASKS_STOP.raw != 0) {
+            spi.TASKS_STOP.raw = 0;
+            bus.spim_stop_at = now;
+        }
+        if (bus.spim_stop_at) |stop_at| {
+            if (bus.spim_stops and now >= stop_at + bus.spim_stop_delay_us) {
+                spi.EVENTS_STOPPED.raw = 1;
+                spi.EVENTS_END.raw = 1;
+            }
+        } else if (bus.spim_starts != 0 and bus.spim_starts <= bus.spim_stall_after and now >= bus.spim_complete_at) {
+            if (bus.spim_rx_staging) |staging| {
+                std.debug.assert(spi.RXD.PTR.raw == @as(u32, @truncate(@intFromPtr(staging.ptr))));
+                @memset(staging[0..spi.RXD.MAXCNT.read().MAXCNT], @intCast(bus.spim_starts));
+            }
+            spi.EVENTS_END.raw = 1;
+        }
+    }
+
+    fn poll_twim(now: u64) void {
+        // Consume the driver's write-one-to-clear before injecting new errors.
+        if (twim.ERRORSRC.raw == 0xFFFFFFFF) twim.ERRORSRC.raw = 0;
+        if (!bus.twim_suspended and (twim.TASKS_STARTTX.raw != 0 or twim.TASKS_STARTRX.raw != 0)) {
+            twim.TASKS_STARTTX.raw = 0;
+            twim.TASKS_STARTRX.raw = 0;
+            bus.twim_starts += 1;
+            switch (bus.twim_completion) {
+                .stalled => {},
+                .suspend_then_stop, .suspend_with_error => {
+                    twim.TXD.AMOUNT.write(.{ .AMOUNT = twim.TXD.MAXCNT.read().MAXCNT });
+                    if (twim.SHORTS.read().LASTTX_SUSPEND == .Enabled) {
+                        bus.twim_suspended = true;
+                        twim.EVENTS_SUSPENDED.raw = 1;
+                        if (bus.twim_completion == .suspend_with_error) {
+                            twim.ERRORSRC.modify(.{ .DNACK = .Received });
+                            twim.EVENTS_ERROR.raw = 1;
+                        }
+                    } else {
+                        twim.EVENTS_STOPPED.raw = 1;
+                    }
+                },
+                .stopped => {
+                    twim.RXD.AMOUNT.write(.{ .AMOUNT = twim.RXD.MAXCNT.read().MAXCNT });
+                    twim.EVENTS_STOPPED.raw = 1;
+                },
+            }
+        }
+        if (bus.twim_stop_at) |stop_at| {
+            if (bus.twim_stops and now == stop_at + bus.twim_stop_delay_us) twim.EVENTS_STOPPED.raw = 1;
+        }
+    }
+
+    fn poll_twi(now: u64) void {
+        // Consume write-one-to-clear before injecting a new byte error.
+        if (twi.ERRORSRC.raw == 0xFFFFFFFF) twi.ERRORSRC.raw = 0;
+        if (twi.TASKS_STARTTX.raw != 0 and now >= bus.twi_tx_at) {
+            twi.TASKS_STARTTX.raw = 0;
+            if (bus.twi_tx_nack) {
+                twi.ERRORSRC.modify(.{ .DNACK = .Present });
+                twi.EVENTS_ERROR.raw = 1;
+            } else {
+                twi.EVENTS_TXDSENT.raw = 1;
+            }
+        }
+        const start_rx = twi.TASKS_STARTRX.raw != 0 and now >= bus.twi_rx_at;
+        const resume_rx = bus.twi_suspended and twi.TASKS_RESUME.raw != 0 and twi.TASKS_STOP.raw == 0;
+        if (start_rx or resume_rx) {
+            twi.TASKS_STARTRX.raw = 0;
+            twi.RXD.raw = 0xA5;
+            twi.EVENTS_RXDREADY.raw = 1;
+            const shorts = twi.SHORTS.read();
+            bus.twi_suspended = shorts.BB_SUSPEND == .Enabled;
+            if (!bus.twi_suspended and shorts.BB_STOP == .Enabled) bus.twi_stop_at = now;
+            if (bus.twi_rx_overrun) {
+                twi.ERRORSRC.modify(.{ .OVERRUN = .Present });
+                twi.EVENTS_ERROR.raw = 1;
+            }
+        }
+        if (twi.TASKS_STOP.raw != 0) {
+            twi.TASKS_STOP.raw = 0;
+            bus.twi_stop_at = now;
+            bus.twi_suspended = false;
+            bus.twi_resumed_with_shorts_cleared = twi.TASKS_RESUME.raw != 0 and twi.SHORTS.raw == 0;
+        }
+        twi.TASKS_RESUME.raw = 0;
+        if (bus.twi_stop_at) |stop_at| {
+            if (bus.twi_stops and now == stop_at + bus.twi_stop_delay_us) twi.EVENTS_STOPPED.raw = 1;
+        }
+    }
+} else struct {};
+
+test "SPIM decides transfer timeout using the END observation sample" {
+    const fake = serial_test;
+    fake.reset(.spim);
+    fake.bus.spim_complete_at = 100;
+    try std.testing.expectError(error.Timeout, spim.num(0).write_blocking("w", .from_us(125)));
+    try std.testing.expectEqual(null, fake.bus.spim_stop_at);
+    try std.testing.expectEqual(@as(u32, 0), fake.spi.TXD.MAXCNT.raw);
+
+    fake.reset(.spim);
+    fake.bus.spim_complete_at = 100;
+    try spim.num(0).write_blocking("w", .from_us(200));
+    try std.testing.expectEqual(@as(u64, 200), fake.bus.now);
+    try std.testing.expectEqual(@as(u32, 0), fake.spi.TXD.MAXCNT.raw);
+}
+
+test "SPIM keeps the instance and DMA buffers outstanding until STOPPED and END" {
+    const fake = serial_test;
+    const spi = spim.num(0);
+    var adapter = drivers.SPI_Device.init(spi, null);
+    adapter.timeout = .from_us(100);
+    fake.reset(.spim);
+    fake.bus.spim_complete_at = 300;
+    fake.bus.spim_stops = false;
+    try std.testing.expectError(error.BusStuck, spi.write_blocking("w", .from_us(100)));
+    const stop_at = fake.bus.spim_stop_at;
+    try std.testing.expect(stop_at != null);
+    try std.testing.expectEqual(.Enabled, fake.spi.ENABLE.read().ENABLE);
+    const tx_ptr = fake.spi.TXD.PTR.raw;
+
+    fake.spi.EVENTS_END.raw = 1;
+    try std.testing.expectError(error.IoError, adapter.datagram_device().write("new"));
+    try std.testing.expectEqual(@as(usize, 1), fake.bus.spim_starts);
+    try std.testing.expectEqual(tx_ptr, fake.spi.TXD.PTR.raw);
+    try std.testing.expectEqual(stop_at, fake.bus.spim_stop_at);
+
+    fake.spi.EVENTS_END.raw = 0;
+    fake.spi.EVENTS_STOPPED.raw = 1;
+    try std.testing.expectError(error.BusStuck, spi.deinit());
+    try std.testing.expectEqual(.Enabled, fake.spi.ENABLE.read().ENABLE);
+    fake.spi.EVENTS_END.raw = 1;
+    try spi.deinit();
+    try std.testing.expectEqual(.Disabled, fake.spi.ENABLE.read().ENABLE);
+}
+
+test "SPI connect guards chip select until the shared SPIM STOP releases DMA" {
+    const fake = serial_test;
+    const spi = spim.num(0);
+    for ([_]bool{ false, true }) |erased| {
+        fake.reset(.spim);
+        var adapter = drivers.SPI_Device.init(spi, .{ .pin = .chip_select });
+        fake.bus.spim_complete_at = 300;
+        fake.bus.spim_stops = false;
+        try std.testing.expectError(error.BusStuck, spi.write_blocking("w", .from_us(100)));
+
+        const blocked = if (erased) adapter.datagram_device().connect() else adapter.connect();
+        try std.testing.expectError(error.IoError, blocked);
+        try std.testing.expectEqual(@as(u1, 1), fake.bus.chip_select);
+
+        fake.spi.EVENTS_STOPPED.raw = 1;
+        fake.spi.EVENTS_END.raw = 1;
+        if (erased) try adapter.datagram_device().connect() else try adapter.connect();
+        try std.testing.expectEqual(@as(u32, 0), fake.spi.TXD.MAXCNT.raw);
+        try std.testing.expectEqual(@as(u1, 0), fake.bus.chip_select);
+    }
+}
+
+test "erased SPIM retains staged writes through BusStuck and recovers before reusing staging" {
+    const fake = serial_test;
+    var adapter = drivers.SPI_Device.init(spim.num(0), null);
+    adapter.timeout = .from_us(300);
+    const device = adapter.datagram_device();
+    fake.reset(.spim);
+    fake.bus.spim_stall_after = 1;
+    fake.bus.spim_stops = false;
+    const staging = &adapter._dma.bytes;
+    var caller: [staging.len + 1]u8 = @splat(0x34);
+    caller[caller.len - 1] = 0x56;
+    try std.testing.expectError(error.IoError, device.write(&caller));
+    const staging_ptr: u32 = @truncate(@intFromPtr(staging));
+    try std.testing.expectEqual(staging_ptr, fake.spi.TXD.PTR.raw);
+    try std.testing.expectEqual(staging_ptr, fake.spi.RXD.PTR.raw);
+    try std.testing.expectEqual(@as(usize, 2), fake.bus.spim_starts);
+    try std.testing.expectEqual(@as(u16, staging.len), fake.bus.spim_chunks[0].tx);
+    try std.testing.expectEqual(@as(u16, 1), fake.bus.spim_chunks[1].tx);
+    @memset(&caller, 0);
+    try std.testing.expectError(error.IoError, device.write("new"));
+    try std.testing.expectEqual(@as(u8, 0x56), staging[0]);
+    try std.testing.expectEqual(@as(usize, 2), fake.bus.spim_starts);
+
+    fake.spi.EVENTS_STOPPED.raw = 1;
+    fake.spi.EVENTS_END.raw = 1;
+    fake.bus.spim_stop_at = null;
+    fake.bus.spim_stall_after = 3;
+    try device.write("new");
+    try std.testing.expectEqualSlices(u8, "new", staging[0..3]);
+}
+
+test "erased SPIM copies only completed read chunks under one deadline" {
+    const fake = serial_test;
+    var adapter = drivers.SPI_Device.init(spim.num(0), null);
+    adapter.timeout = .from_us(450);
+    const device = adapter.datagram_device();
+    fake.reset(.spim);
+    const staging = &adapter._dma.bytes;
+    fake.bus.spim_rx_staging = staging;
+    fake.bus.spim_stall_after = 2;
+    fake.bus.spim_stops = false;
+    var first: [staging.len + 1]u8 = @splat(0);
+    var last: [1]u8 = @splat(0);
+    try std.testing.expectError(error.IoError, device.readv(&.{ &first, &last }));
+    const staging_ptr: u32 = @truncate(@intFromPtr(staging));
+    try std.testing.expectEqual(staging_ptr, fake.spi.RXD.PTR.raw);
+    try std.testing.expectEqual(staging_ptr, fake.spi.TXD.PTR.raw);
+    try std.testing.expectEqual(@as(usize, 3), fake.bus.spim_starts);
+    try std.testing.expectEqual(@as(?u64, 500), fake.bus.spim_stop_at);
+    try std.testing.expectEqual(@as(u16, staging.len - 1), fake.bus.spim_chunks[0].rx);
+    try std.testing.expectEqual(@as(u16, 2), fake.bus.spim_chunks[1].rx);
+    try std.testing.expectEqual(@as(u16, 1), fake.bus.spim_chunks[2].rx);
+    for (first[0 .. first.len - 2]) |byte| try std.testing.expectEqual(@as(u8, 1), byte);
+    try std.testing.expectEqualSlices(u8, &.{ 2, 2 }, first[first.len - 2 ..]);
+    try std.testing.expectEqual(@as(u8, 0), last[0]);
+}
+
+test "erased SPIM rebind keeps staging reserved for the original bus" {
+    const fake = serial_test;
+    const original = spim.num(0);
+    const next = spim.num(1);
+    var adapter = drivers.SPI_Device.init(original, .{ .pin = .chip_select });
+    adapter.timeout = .from_us(100);
+    const device = adapter.datagram_device();
+    fake.reset(.spim);
+    fake.bus.spim_stall_after = 0;
+    fake.bus.spim_stops = false;
+    try std.testing.expectError(error.IoError, device.write("old"));
+
+    adapter.bus = next;
+    const next_regs = next.get_regs();
+    next_regs.ENABLE.write(.{ .ENABLE = .Enabled });
+    try std.testing.expectError(error.IoError, adapter.connect());
+    try std.testing.expectError(error.IoError, device.connect());
+    try std.testing.expectEqual(@as(u1, 1), fake.bus.chip_select);
+    var rx: [1]u8 = @splat(0xA5);
+    try std.testing.expectError(error.IoError, device.write("new"));
+    try std.testing.expectError(error.IoError, device.read(&rx));
+    try std.testing.expectEqual(@as(u8, 0xA5), rx[0]);
+    try std.testing.expectEqualSlices(u8, "old", adapter._dma.bytes[0..3]);
+    try std.testing.expectEqual(@as(u32, 0), next_regs.TASKS_START.raw);
+    try std.testing.expectEqual(@as(u32, 3), original.get_regs().TXD.MAXCNT.raw);
+
+    original.get_regs().EVENTS_STOPPED.raw = 1;
+    original.get_regs().EVENTS_END.raw = 1;
+    try device.connect();
+    try std.testing.expectEqual(@as(u1, 0), fake.bus.chip_select);
+    device.disconnect();
+    try adapter.connect();
+    try std.testing.expectEqual(@as(u1, 0), fake.bus.chip_select);
+    adapter.disconnect();
+    fake.spi = fake.chip.peripherals.SPIM1;
+    fake.bus.spim_stop_at = null;
+    fake.bus.spim_stall_after = 2;
+    adapter.timeout = .from_us(200);
+    try device.write("new");
+    try std.testing.expectEqual(@as(u32, 0), original.get_regs().TXD.MAXCNT.raw);
+    try std.testing.expectEqual(@as(usize, 2), fake.bus.spim_starts);
+    try std.testing.expectEqualSlices(u8, "new", adapter._dma.bytes[0..3]);
+}
+
+test "erased SPIM staging is reusable on rebind despite a foreign STOP" {
+    const fake = serial_test;
+    const original = spim.num(0);
+    const next = spim.num(1);
+    for ([_]bool{ false, true }) |previously_owned| {
+        var adapter = drivers.SPI_Device.init(original, null);
+        adapter.timeout = .from_us(100);
+        const device = adapter.datagram_device();
+        fake.reset(.spim);
+        fake.bus.spim_stall_after = 0;
+        fake.bus.spim_stops = false;
+
+        if (previously_owned) {
+            try std.testing.expectError(error.IoError, device.write("old"));
+            fake.spi.EVENTS_STOPPED.raw = 1;
+            fake.spi.EVENTS_END.raw = 1;
+            try original.wait_for_dma();
+            fake.bus.spim_stop_at = null;
+        }
+
+        var foreign = drivers.SPI_Device.init(original, null);
+        foreign.timeout = .from_us(100);
+        try std.testing.expectError(error.IoError, foreign.datagram_device().write("foreign"));
+        if (!previously_owned) {
+            // Neither entry guard lends this adapter's staging to the STOP.
+            var rx: [1]u8 = @splat(0xA5);
+            try std.testing.expectError(error.IoError, device.read(&rx));
+            try std.testing.expectError(error.IoError, device.write("blocked"));
+            try std.testing.expectEqual(@as(u8, 0xA5), rx[0]);
+        }
+
+        adapter.bus = next;
+        fake.spi = fake.chip.peripherals.SPIM1;
+        fake.spi.ENABLE.write(.{ .ENABLE = .Enabled });
+        fake.bus.spim_stop_at = null;
+        const starts = fake.bus.spim_starts;
+        fake.bus.spim_stall_after = starts + 1;
+        adapter.timeout = .from_us(200);
+        try device.write("new");
+        try std.testing.expectEqual(starts + 1, fake.bus.spim_starts);
+        try std.testing.expectEqual(@as(u32, "foreign".len), original.get_regs().TXD.MAXCNT.raw);
+        try std.testing.expectEqualSlices(u8, "foreign", foreign._dma.bytes[0.."foreign".len]);
+
+        original.get_regs().EVENTS_STOPPED.raw = 1;
+        original.get_regs().EVENTS_END.raw = 1;
+        try original.wait_for_dma();
+    }
+}
+
+test "erased SPIM rejects overlapping write and read chunks before starting DMA" {
+    const fake = serial_test;
+    const spi = spim.num(0);
+    var adapter = drivers.SPI_Device.init(spi, null);
+    const device = adapter.datagram_device();
+    fake.reset(.spim);
+    const staging = &adapter._dma.bytes;
+    @memset(staging, 0x5A);
+    var rx: [1]u8 = @splat(0xA5);
+    try std.testing.expectError(error.Unsupported, device.writev(&.{ "ok", staging[1..3] }));
+    try std.testing.expectError(error.Unsupported, device.readv(&.{ &rx, staging[2..4] }));
+    try std.testing.expectEqual(@as(u8, 0xA5), rx[0]);
+    for (staging) |byte| try std.testing.expectEqual(@as(u8, 0x5A), byte);
+
+    var writes = [1][]const u8{"w"};
+    try std.testing.expectError(error.InvalidStaging, spi.staged_transfer_blocking(
+        []const u8,
+        &writes,
+        std.mem.asBytes(&writes),
+        null,
+    ));
+    try std.testing.expectEqual(@as(usize, 0), fake.bus.spim_starts);
+    try std.testing.expectEqual(@as(u32, 0), fake.spi.TASKS_START.raw);
+}
+
+test "SPIM rejects empty staging for reads and writes with an indefinite timeout" {
+    const fake = serial_test;
+    const spi = spim.num(0);
+    fake.reset(.spim);
+    var rx: [1]u8 = @splat(0xA5);
+    try std.testing.expectError(error.InvalidStaging, spi.staged_transfer_blocking([]const u8, &.{"w"}, &.{}, null));
+    try std.testing.expectError(error.InvalidStaging, spi.staged_transfer_blocking([]u8, &.{&rx}, &.{}, null));
+    try std.testing.expectEqual(@as(u8, 0xA5), rx[0]);
+    try std.testing.expectEqual(@as(u64, 0), fake.bus.now);
+    try std.testing.expectEqual(@as(u32, 0), fake.spi.TASKS_START.raw);
+}
+
+test "SPIM staged retries finish pending recovery before rejecting invalid staging" {
+    const fake = serial_test;
+    const spi = spim.num(0);
+    fake.reset(.spim);
+    fake.bus.spim_complete_at = 300;
+    fake.bus.spim_stops = false;
+    var previous: [3]u8 = @splat(0x5A);
+    try std.testing.expectError(error.BusStuck, spi.write_blocking(&previous, .from_us(100)));
+
+    try std.testing.expectError(error.BusStuck, spi.staged_transfer_blocking([]const u8, &.{"w"}, &.{}, null));
+    try std.testing.expectError(error.BusStuck, spi.staged_transfer_blocking([]u8, &.{&previous}, &previous, null));
+    try std.testing.expectEqual(@as(u32, previous.len), fake.spi.TXD.MAXCNT.raw);
+    try std.testing.expectEqual(@as(usize, 1), fake.bus.spim_starts);
+
+    fake.spi.EVENTS_STOPPED.raw = 1;
+    fake.spi.EVENTS_END.raw = 1;
+    try std.testing.expectError(error.InvalidStaging, spi.staged_transfer_blocking([]u8, &.{&previous}, &previous, null));
+    try std.testing.expectError(error.InvalidStaging, spi.staged_transfer_blocking([]const u8, &.{"w"}, &.{}, null));
+    try std.testing.expectEqual(@as(u32, 0), fake.spi.TXD.MAXCNT.raw);
+    try std.testing.expectEqual(@as(usize, 1), fake.bus.spim_starts);
+}
+
+test "SPIM rejects anomaly 58 reads on affected silicon before starting any DMA" {
+    const fake = serial_test;
+    const spi = spim.num(0);
+    var adapter: drivers.SPI_Device = .{ .bus = spi };
+    const erased = adapter.datagram_device();
+    var rx: [3]u8 = @splat(0xAA);
+
+    for ([_]@TypeOf(compatibility.chip){ .nrf52, .nrf52840 }) |chip| {
+        fake.reset(.spim);
+        fake.bus.spim_chip = chip;
+        fake.bus.spim_factory_revision = 0; // nRF52840 Engineering A
+        fake.bus.spim_rx_staging = &adapter._dma.bytes;
+        try std.testing.expectError(error.Unsupported, erased.read(rx[0..1]));
+        try std.testing.expectError(error.Unsupported, erased.readv(&.{ rx[0..2], rx[2..] }));
+        try std.testing.expectError(error.Unsupported, spi.read_blocking(rx[0..1], null));
+        try std.testing.expectError(error.Unsupported, spi.readv_blocking(&.{ rx[0..2], rx[2..] }, null));
+        try std.testing.expectError(error.Unsupported, spi.transceive_blocking("x", rx[0..1], null));
+        try std.testing.expectEqual(@as(usize, 0), fake.bus.spim_starts);
+        try std.testing.expectEqual(@as(u32, 0), fake.spi.TASKS_START.raw);
+        try std.testing.expectEqualSlices(u8, &.{ 0xAA, 0xAA, 0xAA }, &rx);
+    }
+
+    fake.reset(.spim);
+    fake.bus.spim_rx_staging = &adapter._dma.bytes;
+    try std.testing.expectEqual(@as(usize, 1), try erased.read(rx[0..1]));
+    try std.testing.expectEqual(@as(usize, 1), fake.bus.spim_starts);
+    try std.testing.expectEqual(@as(u8, 1), rx[0]);
+}
+
+test "SPIM staged reads reject splits that require an extra single-byte chunk" {
+    const fake = serial_test;
+    const spi = spim.num(0);
+    fake.reset(.spim);
+    var rx: [4]u8 = @splat(0);
+    var staging: [2]u8 = undefined;
+    try std.testing.expectError(error.InvalidStaging, spi.staged_transfer_blocking([]u8, &.{rx[0..2]}, staging[0..1], null));
+    try std.testing.expectError(error.InvalidStaging, spi.staged_transfer_blocking([]u8, &.{rx[0..3]}, &staging, null));
+    try std.testing.expectEqual(@as(usize, 0), fake.bus.spim_starts);
+
+    fake.bus.spim_rx_staging = &staging;
+    try spi.staged_transfer_blocking([]u8, &.{&rx}, &staging, null);
+    try std.testing.expectEqual(@as(usize, 2), fake.bus.spim_starts);
+    try std.testing.expectEqualSlices(u8, &.{ 1, 1, 2, 2 }, &rx);
 }
 
 test "hal tests" {

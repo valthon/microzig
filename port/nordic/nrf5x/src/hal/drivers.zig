@@ -2,8 +2,9 @@
 //! This file implements driver abstractions based on HAL devices.
 //!
 
-const microzig = @import("microzig");
 const hal = @import("../hal.zig");
+const microzig = if (hal.serial_fixture) hal.serial_test else @import("microzig");
+const gpio = if (hal.serial_fixture) hal.serial_test.gpio else hal.gpio;
 const mdf = microzig.drivers;
 
 const drivers = microzig.drivers.base;
@@ -96,6 +97,7 @@ pub const I2C_DatagramDevice = struct {
             => error.Unsupported,
 
             error.BufferOverrun,
+            error.BusStuck,
             error.DeviceNotPresent,
             error.NoAcknowledge,
             error.UnknownAbort,
@@ -115,6 +117,7 @@ pub const I2C_DatagramDevice = struct {
             => error.Unsupported,
 
             error.BufferOverrun,
+            error.BusStuck,
             error.DeviceNotPresent,
             error.NoAcknowledge,
             error.UnknownAbort,
@@ -138,6 +141,7 @@ pub const I2C_DatagramDevice = struct {
             => error.Unsupported,
 
             error.BufferOverrun,
+            error.BusStuck,
             error.DeviceNotPresent,
             error.NoAcknowledge,
             error.UnknownAbort,
@@ -176,21 +180,21 @@ pub const I2C_Device = struct {
 
     pub fn write(dev: I2C_Device, address: I2CAddress, buf: []const u8) I2CError!void {
         return dev.bus.write_blocking(address, buf, dev.timeout) catch |err| switch (err) {
-            error.Overrun => I2CError.UnknownAbort,
+            error.BusStuck, error.Overrun => I2CError.UnknownAbort,
             else => |e| e,
         };
     }
 
     pub fn writev(dev: I2C_Device, address: I2CAddress, chunks: []const []const u8) I2CError!void {
         return dev.bus.writev_blocking(address, chunks, dev.timeout) catch |err| switch (err) {
-            error.Overrun => I2CError.UnknownAbort,
+            error.BusStuck, error.Overrun => I2CError.UnknownAbort,
             else => |e| e,
         };
     }
 
     pub fn read(dev: I2C_Device, address: I2CAddress, buf: []u8) I2CError!usize {
         dev.bus.read_blocking(address, buf, dev.timeout) catch |err| return switch (err) {
-            error.Overrun => I2CError.UnknownAbort,
+            error.BusStuck, error.Overrun => I2CError.UnknownAbort,
             else => |e| e,
         };
         return buf.len;
@@ -198,7 +202,7 @@ pub const I2C_Device = struct {
 
     pub fn readv(dev: I2C_Device, address: I2CAddress, chunks: []const []u8) I2CError!usize {
         dev.bus.readv_blocking(address, chunks, dev.timeout) catch |err| return switch (err) {
-            error.Overrun => I2CError.UnknownAbort,
+            error.BusStuck, error.Overrun => I2CError.UnknownAbort,
             else => |e| e,
         };
         return microzig.utilities.SliceVector([]u8).init(chunks).size();
@@ -215,7 +219,7 @@ pub const I2C_Device = struct {
         read_chunks: []const []u8,
     ) I2CError!void {
         return dev.bus.writev_then_readv_blocking(address, write_chunks, read_chunks, dev.timeout) catch |err| switch (err) {
-            error.Overrun => I2CError.UnknownAbort,
+            error.BusStuck, error.Overrun => I2CError.UnknownAbort,
             else => |e| e,
         };
     }
@@ -271,18 +275,29 @@ pub const ClockDevice = struct {
 
 ///
 /// A datagram device attached to an SPI bus.
+/// Concrete transfers borrow DMA buffers through recovery after BusStuck.
+/// Erased transfers use this adapter's staging in DMA-accessible RAM.
 ///
 pub const SPI_Device = struct {
     pub const ConnectError = DatagramDevice.ConnectError;
     pub const WriteError = DatagramDevice.WriteError;
     pub const ReadError = DatagramDevice.ReadError;
     pub const ChipSelect = struct {
-        pin: hal.gpio.Pin,
+        pin: gpio.Pin,
         active_level: Digital_IO.State = .low,
+    };
+
+    const DmaState = struct {
+        bytes: [64]u8 align(4) = undefined,
+        pending_bus: ?hal.spim.SPIM = null,
     };
 
     bus: hal.spim.SPIM,
     maybe_chip_select: ?ChipSelect = null,
+    /// Default transfer timeout. Null waits indefinitely.
+    timeout: ?time.Duration = null,
+    // Internal to the erased slots. EasyDMA can retain bytes after a call.
+    _dma: DmaState = .{},
 
     pub fn init(bus: hal.spim.SPIM, maybe_chip_select: ?ChipSelect) SPI_Device {
         if (maybe_chip_select) |cs|
@@ -297,6 +312,10 @@ pub const SPI_Device = struct {
         return dev;
     }
 
+    /// Keep dev stationary in RAM while borrowed and until the original bus
+    /// confirms DMA release after IoError. Caller buffers can be reused on
+    /// every return and must be disjoint from the adapter's DMA staging.
+    /// Writable RX buffers must also be disjoint from the vector descriptors.
     pub fn datagram_device(dev: *SPI_Device) DatagramDevice {
         return .{
             .ptr = dev,
@@ -304,7 +323,9 @@ pub const SPI_Device = struct {
         };
     }
 
-    pub fn connect(dev: SPI_Device) void {
+    pub fn connect(dev: *const SPI_Device) ConnectError!void {
+        dev.wait_for_staging() catch return error.IoError;
+        dev.bus.wait_for_dma() catch return error.IoError;
         if (dev.maybe_chip_select) |cs|
             cs.pin.put(switch (cs.active_level) {
                 .low => 0,
@@ -356,9 +377,26 @@ pub const SPI_Device = struct {
         return dev.disconnect();
     }
 
+    fn wait_for_staging(dev: *const SPI_Device) error{BusStuck}!void {
+        const owner = dev._dma.pending_bus orelse return;
+        if (owner.owns_staging(&dev._dma.bytes)) try owner.wait_for_dma();
+    }
+
+    fn staged_transfer(dev: *SPI_Device, comptime Slice: type, chunks: []const Slice) (hal.spim.TransactionError || error{InvalidStaging})!void {
+        try dev.wait_for_staging();
+        dev._dma.pending_bus = null;
+        const staging: []u8 = &dev._dma.bytes;
+        const bus = dev.bus;
+        bus.staged_transfer_blocking(Slice, chunks, staging, dev.timeout) catch |err| {
+            if (err == error.BusStuck and bus.owns_staging(staging.ptr)) dev._dma.pending_bus = bus;
+            return err;
+        };
+    }
+
     fn writev_fn(dd: *anyopaque, chunks: []const []const u8) WriteError!void {
         const dev: *SPI_Device = @ptrCast(@alignCast(dd));
-        return dev.bus.writev_blocking(chunks, null) catch |err| switch (err) {
+        return dev.staged_transfer([]const u8, chunks) catch |err| switch (err) {
+            error.BusStuck => WriteError.IoError,
             error.Timeout => WriteError.Timeout,
             else => WriteError.Unsupported,
         };
@@ -366,9 +404,10 @@ pub const SPI_Device = struct {
 
     fn readv_fn(dd: *anyopaque, chunks: []const []u8) ReadError!usize {
         const dev: *SPI_Device = @ptrCast(@alignCast(dd));
-        dev.bus.readv_blocking(chunks, null) catch |err| switch (err) {
-            error.Timeout => return ReadError.Timeout,
-            else => return ReadError.Unsupported,
+        dev.staged_transfer([]u8, chunks) catch |err| return switch (err) {
+            error.BusStuck => ReadError.IoError,
+            error.Timeout => ReadError.Timeout,
+            else => ReadError.Unsupported,
         };
         return microzig.utilities.SliceVector([]u8).init(chunks).size();
     }

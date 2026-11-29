@@ -1,13 +1,14 @@
 const std = @import("std");
 
-const microzig = @import("microzig");
+const hal = @import("../hal.zig");
+const microzig = if (hal.serial_fixture) hal.serial_test else @import("microzig");
 const mdf = microzig.drivers;
 const peripherals = microzig.chip.peripherals;
 const compatibility = @import("compatibility.zig");
 const drivers = mdf.base;
 
 const gpio = @import("gpio.zig");
-const time = @import("time.zig");
+const time = if (hal.serial_fixture) hal.serial_test else @import("time.zig");
 
 const version: enum {
     nrf5283x,
@@ -35,7 +36,7 @@ const Config = struct {
 
 pub const Address = drivers.I2C_Device.Address;
 pub const AddressError = drivers.I2C_Device.Address.Error;
-pub const Error = drivers.I2C_Device.Error || error{Overrun};
+pub const Error = drivers.I2C_Device.Error || error{ BusStuck, Overrun };
 
 pub fn num(n: u1) I2C {
     return @fromBackingInt(n);
@@ -63,8 +64,11 @@ pub const I2C = enum(u1) {
         });
     }
 
+    /// Returns BusStuck while the shared instance has an unfinished STOP.
     pub fn apply(i2c: I2C, config: Config) !void {
+        try hal.wait_for_shared_dma(@backingInt(i2c));
         i2c.disable();
+        hal.clear_shared_dma_registers(@backingInt(i2c));
         defer i2c.enable();
 
         const regs = i2c.get_regs();
@@ -101,9 +105,18 @@ pub const I2C = enum(u1) {
         });
     }
 
-    /// Disables I2C, returns peripheral registers to reset state.
+    /// Resets the peripheral when possible. Use deinit to report a stuck bus.
     pub fn reset(i2c: I2C) void {
+        i2c.deinit() catch {
+            std.log.warn("TWI reset deferred while STOP recovery is pending", .{});
+        };
+    }
+
+    /// Disables I2C and resets its registers once the shared instance is free.
+    pub fn deinit(i2c: I2C) error{BusStuck}!void {
+        try hal.wait_for_shared_dma(@backingInt(i2c));
         i2c.disable();
+        hal.clear_shared_dma_registers(@backingInt(i2c));
         const regs = i2c.get_regs();
         regs.SHORTS.raw = 0x00000000;
         regs.INTENSET.raw = 0x00000000;
@@ -160,6 +173,18 @@ pub const I2C = enum(u1) {
         regs.SHORTS.raw = 0x00000000;
     }
 
+    /// Completes an already-requested TWI STOP for the shared recovery guard.
+    pub fn finish_stop(i2c: I2C) error{BusStuck}!mdf.time.Absolute {
+        const regs = i2c.get_regs();
+        const frequency: u32 = switch (regs.FREQUENCY.read().FREQUENCY) {
+            .K250 => 250_000,
+            .K400 => 400_000,
+            else => 100_000,
+        };
+        const cleanup = mdf.time.Deadline.init_relative(time.get_time_since_boot(), .from_us(hal.stop_budget_us(frequency, 9)));
+        return hal.wait_for_stop(regs, cleanup, time.get_time_since_boot, false);
+    }
+
     fn clear_events(i2c: I2C) void {
         const regs = i2c.get_regs();
         regs.EVENTS_SUSPENDED.raw = 0;
@@ -185,13 +210,16 @@ pub const I2C = enum(u1) {
     // TODO: Could move the check into read/write and remove this struct
     pub const Allow_Reserved = enum { allow_general, allow_reserved, dont_allow_reserved };
     fn set_address(i2c: I2C, addr: Address, allow_reserved: Allow_Reserved) Error!void {
+        try hal.wait_for_shared_dma(@backingInt(i2c));
         if (allow_reserved == .dont_allow_reserved)
             addr.check_reserved() catch return Error.IllegalAddress
         else if (allow_reserved == .allow_general)
             addr.check_reserved() catch |err| if (err != AddressError.GeneralCall)
                 return Error.IllegalAddress;
 
+        const was_enabled = i2c.get_regs().ENABLE.read().ENABLE == .Enabled;
         i2c.disable();
+        if (!was_enabled) hal.clear_shared_dma_registers(@backingInt(i2c));
         defer i2c.enable();
         i2c.get_regs().ADDRESS.write(.{
             .ADDRESS = @backingInt(addr),

@@ -1,13 +1,14 @@
 const std = @import("std");
 
-const microzig = @import("microzig");
+const hal = @import("../hal.zig");
+const microzig = if (hal.serial_fixture) hal.serial_test else @import("microzig");
 const mdf = microzig.drivers;
 const drivers = mdf.base;
 const peripherals = microzig.chip.peripherals;
 const compatibility = @import("compatibility.zig");
 
 const gpio = @import("gpio.zig");
-const time = @import("time.zig");
+const time = if (hal.serial_fixture) hal.serial_test else @import("time.zig");
 
 const version: enum {
     nrf5283x,
@@ -244,6 +245,31 @@ pub const I2C = enum(u1) {
         const bytes_written = regs.TXD.AMOUNT.read().AMOUNT;
         if (bytes_written != len)
             return Error.Transmit;
+    }
+
+    fn release_dma(regs: *volatile I2cRegs) void {
+        regs.TXD.PTR.write(.{ .PTR = 0 });
+        regs.RXD.PTR.write(.{ .PTR = 0 });
+    }
+
+    /// Waits for an outstanding STOP before the caller reuses its DMA buffers.
+    pub fn wait_for_dma(i2c: I2C) error{BusStuck}!void {
+        return hal.wait_for_shared_dma(@backingInt(i2c));
+    }
+
+    /// Completes an already-requested TWIM STOP for the shared recovery guard.
+    pub fn finish_dma_stop(i2c: I2C) error{BusStuck}!mdf.time.Absolute {
+        const regs = i2c.get_regs();
+        const frequency: u32 = switch (regs.FREQUENCY.read().FREQUENCY) {
+            .K250 => 250_000,
+            .K400 => 400_000,
+            else => 100_000,
+        };
+        // A TWI byte includes an ACK/NACK clock in addition to its eight bits.
+        const cleanup = mdf.time.Deadline.init_relative(time.get_time_since_boot(), .from_us(hal.stop_budget_us(frequency, 9)));
+        const observed_at = try hal.wait_for_stop(regs, cleanup, time.get_time_since_boot, false);
+        release_dma(regs);
+        return observed_at;
     }
 
     /// Wait until the I2C task completes, is suspended, encounters an error, or times out.
