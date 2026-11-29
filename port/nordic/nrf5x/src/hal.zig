@@ -443,6 +443,120 @@ pub const serial_test = if (serial_fixture) struct {
     }
 } else struct {};
 
+test "TWI holds the shared instance until a late STOPPED completes recovery" {
+    const fake = serial_test;
+    const bus = i2c.num(0);
+    const addr: i2c.Address = @fromBackingInt(0x42);
+    const next_addr: i2c.Address = @fromBackingInt(0x43);
+    fake.reset(.twi);
+    fake.bus.twi_stops = false;
+    try std.testing.expectError(error.BusStuck, bus.write_blocking(addr, "w", .from_us(100)));
+    try std.testing.expect(fake.bus.twi_stop_at != null);
+    try std.testing.expectError(error.BusStuck, bus.write_blocking(next_addr, "x", .from_us(100)));
+    try std.testing.expectError(error.BusStuck, bus.deinit());
+    try std.testing.expectError(error.BusStuck, i2cdma.num(0).deinit());
+    try std.testing.expectError(error.BusStuck, spim.num(0).deinit());
+    try spim.num(1).deinit();
+    try std.testing.expectEqual(.Enabled, fake.twi.ENABLE.read().ENABLE);
+    try std.testing.expectEqual(@as(u7, 0x42), fake.twi.ADDRESS.read().ADDRESS);
+
+    fake.twi.EVENTS_STOPPED.raw = 1;
+    fake.bus.twi_stops = true;
+    fake.bus.twi_tx_at = fake.bus.now + fake.tick_us;
+    try bus.write_blocking(next_addr, "x", .from_us(500));
+    try std.testing.expectEqual(.Enabled, fake.twi.ENABLE.read().ENABLE);
+    try std.testing.expectEqual(@as(u7, 0x43), fake.twi.ADDRESS.read().ADDRESS);
+}
+
+test "TWI write, read and combined transfers wait for STOPPED before success" {
+    const fake = serial_test;
+    const bus = i2c.num(0);
+    const addr: i2c.Address = @fromBackingInt(0x42);
+    const next_addr: i2c.Address = @fromBackingInt(0x43);
+    const Operation = enum { write, read, combined };
+    const Stop = enum { before_deadline, at_deadline, at_cleanup_limit, missing };
+
+    for (std.enums.values(Operation)) |operation| {
+        for (std.enums.values(Stop)) |stop| {
+            fake.reset(.twi);
+            fake.bus.twi_tx_at = 50;
+            fake.bus.twi_rx_at = 150;
+            fake.bus.twi_stop_delay_us = if (stop == .at_cleanup_limit)
+                // Reads take two more polls between arming STOP and starting cleanup.
+                1_450 + @as(u64, if (operation == .write) 0 else 2 * fake.tick_us)
+            else
+                400;
+            fake.bus.twi_stops = stop != .missing;
+            // The first STOPPED observation samples at 600 us for write and
+            // 700 us for read or combined. A second clock read advances a tick.
+            const stop_sample_us: u64 = if (operation == .write) 600 else 700;
+            const timeout = fake.drivers.time.Duration.from_us(switch (stop) {
+                .before_deadline => stop_sample_us + fake.tick_us,
+                .at_deadline => stop_sample_us,
+                .at_cleanup_limit, .missing => 1_000,
+            });
+            var dst: [2]u8 = .{ 0, 0 };
+            const result = switch (operation) {
+                .write => bus.write_blocking(addr, "w", timeout),
+                .read => bus.read_blocking(addr, &dst, timeout),
+                .combined => bus.writev_then_readv_blocking(addr, &.{"w"}, &.{&dst}, timeout),
+            };
+            switch (stop) {
+                .before_deadline => try result,
+                .at_deadline, .at_cleanup_limit => try std.testing.expectError(error.Timeout, result),
+                .missing => try std.testing.expectError(error.BusStuck, result),
+            }
+            if (operation != .write) try std.testing.expectEqualSlices(u8, &.{ 0xA5, 0xA5 }, &dst);
+            try std.testing.expect(fake.bus.twi_stop_at != null);
+            try std.testing.expectEqual(@as(u32, @intFromBool(stop != .missing)), fake.twi.EVENTS_STOPPED.raw);
+            if (stop == .missing) {
+                try std.testing.expectError(error.BusStuck, bus.write_blocking(next_addr, "x", timeout));
+                try std.testing.expectError(error.BusStuck, spim.num(0).deinit());
+                try std.testing.expectEqual(@as(u7, 0x42), fake.twi.ADDRESS.read().ADDRESS);
+                try std.testing.expectEqual(.Enabled, fake.twi.ENABLE.read().ENABLE);
+                fake.twi.EVENTS_STOPPED.raw = 1;
+            } else {
+                try std.testing.expectEqual(null, pending_dma_stop[0]);
+            }
+            try bus.deinit();
+        }
+    }
+}
+
+test "TWI byte errors stop the combined transfer before release or retry" {
+    const fake = serial_test;
+    const bus = i2c.num(0);
+    const addr: i2c.Address = @fromBackingInt(0x42);
+    const next_addr: i2c.Address = @fromBackingInt(0x43);
+
+    for ([_]bool{ false, true }) |fail_rx| {
+        for ([_]bool{ false, true }) |stops| {
+            fake.reset(.twi);
+            fake.bus.twi_tx_at = 50;
+            fake.bus.twi_rx_at = 150;
+            fake.bus.twi_tx_nack = !fail_rx;
+            fake.bus.twi_rx_overrun = fail_rx;
+            fake.bus.twi_stops = stops;
+            var dst: [2]u8 = .{ 0, 0 };
+
+            const expected: i2c.Error = if (!stops) error.BusStuck else if (fail_rx) error.Overrun else error.NoAcknowledge;
+            try std.testing.expectError(expected, bus.writev_then_readv_blocking(addr, &.{"w"}, &.{&dst}, .from_us(300)));
+            try std.testing.expectEqualSlices(u8, &.{ 0, 0 }, &dst);
+            try std.testing.expect(fake.bus.twi_stop_at != null);
+            try std.testing.expect(fake.bus.twi_resumed_with_shorts_cleared);
+            try std.testing.expectEqual(@as(u32, @intFromBool(stops)), fake.twi.EVENTS_STOPPED.raw);
+
+            if (!stops) {
+                try std.testing.expectError(error.BusStuck, bus.write_blocking(next_addr, "x", .from_us(200)));
+                try std.testing.expectEqual(@as(u7, 0x42), fake.twi.ADDRESS.read().ADDRESS);
+                try std.testing.expectEqual(.Enabled, fake.twi.ENABLE.read().ENABLE);
+                fake.twi.EVENTS_STOPPED.raw = 1;
+            }
+            try bus.deinit();
+        }
+    }
+}
+
 test "concrete SPI adapter keeps its timeout across scalar, vectored and erased calls" {
     const fake = serial_test;
     var adapter = drivers.SPI_Device.init(spim.num(0), null);

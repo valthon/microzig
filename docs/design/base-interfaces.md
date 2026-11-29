@@ -149,6 +149,18 @@ across modes. The guard checks the record until the required completion events a
 After recovery, mode changes clear the shared DMA pointers and counts while the
 instance is disabled.
 Both I²C HALs also check before validating the target address or cycling ENABLE.
+Legacy TWI accepts TXDSENT or RXDREADY only after observing the event and
+sampling the clock before the transfer deadline.
+Legacy TWI confirms STOPPED before reporting success for write, read and
+combined transfers. It checks the transfer deadline using the clock sample
+taken when it observes STOPPED. The bounded STOP wait can outlast the
+transfer deadline.
+Legacy TWI requests STOP after a byte error or timeout and preserves the
+original error when it observes STOPPED, even at the cleanup deadline.
+If STOPPED is still missing when the budget expires, it returns `BusStuck`
+and holds the shared instance until STOPPED arrives. A target holding a bus
+line low may require board-level bus recovery.
+[I²C-bus specification and user manual, §3.1.16](https://www.nxp.com/docs/en/user-guide/UM10204.pdf)
 The legacy TWI adapters map that error to `IoError` for datagrams and to
 `UnknownAbort` for addressed I²C. Legacy TWI `reset` leaves the instance intact
 and logs a warning if recovery is still pending. [nRF52840 Product Specification v1.2, §§6.1.2, 6.25.4–5 and 6.31.1, 6.31.3, 6.31.5](https://docs-be.nordicsemi.com/bundle/nRF52840_PS_v1.2/raw/resource/enus/nRF52840_PS_v1.2.pdf?save_local=true)

@@ -135,42 +135,66 @@ pub const I2C = enum(u1) {
         regs.ADDRESS.raw = 0x00000000;
     }
 
-    fn tx_sent(i2c: I2C) bool {
-        return i2c.get_regs().EVENTS_TXDSENT.read().EVENTS_TXDSENT == .Generated;
-    }
-
-    fn rx_ready(i2c: I2C) bool {
-        return i2c.get_regs().EVENTS_RXDREADY.read().EVENTS_RXDREADY == .Generated;
-    }
-
     fn write_byte(i2c: I2C, byte: u8, deadline: mdf.time.Deadline) Error!void {
         const regs = i2c.get_regs();
         regs.TXD.write(.{ .TXD = byte });
-        while (!i2c.tx_sent()) {
-            if (deadline.is_reached_by(time.get_time_since_boot()))
-                return Error.Timeout;
-            try i2c.check_and_clear_error();
-            std.mem.doNotOptimizeAway(0);
-        }
+        try i2c.wait_for_byte(.tx, deadline);
         regs.EVENTS_TXDSENT.raw = 0;
     }
 
     fn read_byte(i2c: I2C, deadline: mdf.time.Deadline) Error!u8 {
         const regs = i2c.get_regs();
-        while (!i2c.rx_ready()) {
-            if (deadline.is_reached_by(time.get_time_since_boot()))
-                return Error.Timeout;
-            try i2c.check_and_clear_error();
-            std.mem.doNotOptimizeAway(0);
-        }
+        try i2c.wait_for_byte(.rx, deadline);
         const v = regs.RXD.read().RXD;
         regs.EVENTS_RXDREADY.raw = 0;
         return v;
     }
 
+    fn wait_for_byte(i2c: I2C, comptime direction: enum { tx, rx }, deadline: mdf.time.Deadline) Error!void {
+        const regs = i2c.get_regs();
+        while (true) {
+            const ready = switch (direction) {
+                .tx => regs.EVENTS_TXDSENT.read().EVENTS_TXDSENT == .Generated,
+                .rx => regs.EVENTS_RXDREADY.read().EVENTS_RXDREADY == .Generated,
+            };
+            const byte_error = i2c.check_and_clear_error();
+            // The byte events have no timestamps. Check the clock after observing
+            // the event and before accepting it.
+            if (deadline.is_reached_by(time.get_time_since_boot())) {
+                try i2c.stop_transaction();
+                return error.Timeout;
+            }
+            byte_error catch |err| {
+                try i2c.stop_transaction();
+                return err;
+            };
+            if (ready) return;
+        }
+    }
+
     fn clear_shorts(i2c: I2C) void {
         const regs = i2c.get_regs();
         regs.SHORTS.raw = 0x00000000;
+    }
+
+    fn stop_transaction(i2c: I2C) error{BusStuck}!void {
+        const regs = i2c.get_regs();
+        if (regs.EVENTS_STOPPED.read().EVENTS_STOPPED == .Generated) return;
+
+        // nRF52840 Product Specification v1.2, TWI, "Master read sequence"
+        // and "Low power": leave TWI enabled until STOPPED. Clear the byte
+        // boundary suspend shortcut before resuming to stop.
+        i2c.clear_shorts();
+        regs.TASKS_RESUME.write(.{ .TASKS_RESUME = .Trigger });
+        regs.TASKS_STOP.write(.{ .TASKS_STOP = .Trigger });
+        _ = try hal.finish_dma_stop(@backingInt(i2c), .{ .mode = .twi });
+    }
+
+    fn wait_for_transaction_stop(i2c: I2C, deadline: mdf.time.Deadline) Error!void {
+        // The STOP task or byte-boundary shortcut is already armed. Give it a
+        // bounded cleanup window even if the transfer deadline expires first.
+        const observed_at = try hal.finish_dma_stop(@backingInt(i2c), .{ .mode = .twi });
+        if (deadline.is_reached_by(observed_at)) return error.Timeout;
     }
 
     /// Completes an already-requested TWI STOP for the shared recovery guard.
@@ -190,6 +214,8 @@ pub const I2C = enum(u1) {
         regs.EVENTS_SUSPENDED.raw = 0;
         regs.EVENTS_STOPPED.raw = 0;
         regs.EVENTS_ERROR.raw = 0;
+        regs.EVENTS_TXDSENT.raw = 0;
+        regs.EVENTS_RXDREADY.raw = 0;
     }
 
     fn clear_errors(i2c: I2C) void {
@@ -300,6 +326,7 @@ pub const I2C = enum(u1) {
             try i2c.write_byte(element.value, deadline);
 
         regs.TASKS_STOP.write(.{ .TASKS_STOP = .Trigger });
+        try i2c.wait_for_transaction_stop(deadline);
     }
 
     /// Attempts to read number of bytes in provided slice from target device and blocks until one
@@ -358,7 +385,7 @@ pub const I2C = enum(u1) {
             // Handle last byte specially
             if (count == total_len - 1) {
                 // Stop after last byte
-                regs.SHORTS.modify(.{ .BB_STOP = .Enabled });
+                regs.SHORTS.modify(.{ .BB_SUSPEND = .Disabled, .BB_STOP = .Enabled });
                 regs.TASKS_RESUME.write(.{ .TASKS_RESUME = .Trigger });
                 element.value_ptr.* = try i2c.read_byte(deadline);
                 break;
@@ -368,6 +395,7 @@ pub const I2C = enum(u1) {
             element.value_ptr.* = try i2c.read_byte(deadline);
             count += 1;
         }
+        try i2c.wait_for_transaction_stop(deadline);
     }
 
     /// Attempts to write number of bytes provided to target device and then immediately read bytes
@@ -432,7 +460,7 @@ pub const I2C = enum(u1) {
             // Handle last byte specially
             if (count == total_len - 1) {
                 // Stop after last byte
-                regs.SHORTS.modify(.{ .BB_STOP = .Enabled });
+                regs.SHORTS.modify(.{ .BB_SUSPEND = .Disabled, .BB_STOP = .Enabled });
                 regs.TASKS_RESUME.write(.{ .TASKS_RESUME = .Trigger });
                 element.value_ptr.* = try i2c.read_byte(deadline);
                 break;
@@ -442,5 +470,6 @@ pub const I2C = enum(u1) {
             element.value_ptr.* = try i2c.read_byte(deadline);
             count += 1;
         }
+        try i2c.wait_for_transaction_stop(deadline);
     }
 };
