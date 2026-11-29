@@ -97,11 +97,6 @@ pub const wireless = struct {
     pub const NRF24L01 = nrf24l01.NRF24L01;
 };
 
-pub const ble = struct {
-    pub const host = @import("ble/host.zig");
-    pub const smp = @import("ble/smp.zig");
-};
-
 pub const time = struct {
     ///
     /// An absolute point in time since the startup of the device.
@@ -234,8 +229,8 @@ pub const base = struct {
     pub const ClockDevice = @import("base/ClockDevice.zig");
     pub const BlockMemory = @import("base/BlockMemory.zig");
     pub const IEEE802154_Radio = @import("base/IEEE802154_Radio.zig");
-    pub const HCI_Transport = @import("base/HCI_Transport.zig");
     pub const I2C_Device = @import("base/I2C_Device.zig");
+    pub const HCI_Transport = @import("base/HCI_Transport.zig");
 };
 
 test {
@@ -283,3 +278,8 @@ test {
     _ = ble.host;
     _ = ble.smp;
 }
+
+pub const ble = struct {
+    pub const host = @import("ble/host.zig");
+    pub const smp = @import("ble/smp.zig");
+};
