@@ -19,8 +19,9 @@ const version: enum {
     else => compatibility.unsupported_chip("time"),
 };
 
-const ble_enabled = if (@import("builtin").is_test) false else microzig.options.hal.ble;
-const rtc = if (ble_enabled) microzig.chip.peripherals.RTC1 else microzig.chip.peripherals.RTC0;
+const ble_enabled = microzig.options.hal.ble;
+pub const rtc_interrupt_line: microzig.cpu.Interrupt = if (ble_enabled) .RTC1 else .RTC0;
+const rtc = @field(microzig.chip.peripherals, @tagName(rtc_interrupt_line));
 const COMPARE_INDEX = 2;
 const TIMER_BITS = 23;
 
@@ -32,19 +33,37 @@ var period: u32 = 0;
 var rtc_started: bool = false;
 
 pub fn init() void {
+    if (ble_enabled) @compileError("hal.time.init is unavailable with hal.ble");
+    clocks.lfclk.set_source(.RC);
+    clocks.lfclk.start();
+    clocks.lfclk.calibrate();
+    start_rtc();
+
+    // Preserve the RTC0 startup sequence.
+    while (rtc.COUNTER.read().COUNTER != 0) {}
+}
+
+/// HAL-internal, for Ble.init step 6 after successful MPSL initialization.
+/// MPSL has waited for LFCLK (mpsl_clock.h, skip_wait_lfclk_started).
+pub fn start_ble() error{ AlreadyStarted, LfclkStopped }!void {
+    if (!ble_enabled) @compileError("RTC1 timekeeping requires hal.ble");
+    if (@atomicLoad(bool, &rtc_started, .acquire)) return error.AlreadyStarted;
+    // nRF52840 PS v1.11, CLOCK, LFCLKSTAT. Check status without configuring MPSL's clock.
+    if (microzig.chip.peripherals.CLOCK.LFCLKSTAT.read().STATE != .Running)
+        return error.LfclkStopped;
+
+    start_rtc();
+    @atomicStore(bool, &rtc_started, true, .release);
+}
+
+inline fn start_rtc() void {
     // We only use 23 of 24 bits of the RTC to avoid a race condition where time_since_boot() is
     // called during an overflow, where we read the high bits, then an overflow occurs, then we read
     // the low bits, which overflowed and would be near 0. This means that we have to increment the
     // 'period' on two different events:
     // First, when it hits the halfway point, and again on overflow.
 
-    if (!ble_enabled) {
-        clocks.lfclk.set_source(.RC);
-        clocks.lfclk.start();
-        clocks.lfclk.calibrate();
-    }
-
-    microzig.cpu.interrupt.enable(if (ble_enabled) .RTC1 else .RTC0);
+    microzig.cpu.interrupt.enable(rtc_interrupt_line);
 
     // Enable interrupt firing on compare AND on overflow
     rtc.INTENSET.modify(.{
@@ -64,13 +83,6 @@ pub fn init() void {
             rtc.TASKS_CLEAR.write_raw(1);
             rtc.TASKS_START.write_raw(1);
         },
-    }
-
-    if (ble_enabled) {
-        @atomicStore(bool, &rtc_started, true, .release);
-    } else {
-        // Wait for clear
-        while (rtc.COUNTER.read().COUNTER != 0) {}
     }
 }
 
@@ -135,7 +147,7 @@ pub inline fn read_unchecked() time.Absolute {
 }
 
 pub fn sleep_ms(time_ms: u32) void {
-    sleep_us(time_ms * 1000);
+    sleep_us(if (ble_enabled) @as(u64, time_ms) * 1000 else time_ms * 1000);
 }
 
 pub fn sleep_us(time_us: u64) void {

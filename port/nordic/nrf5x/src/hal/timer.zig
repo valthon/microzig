@@ -16,7 +16,7 @@ pub const Shortcuts = struct {
     stop: bool = false,
 };
 
-const ble_enabled = !@import("builtin").is_test and microzig.options.hal.ble;
+const ble_enabled = microzig.options.hal.ble;
 
 pub const Timer = if (ble_enabled) enum(u3) {
     timer1 = 1,

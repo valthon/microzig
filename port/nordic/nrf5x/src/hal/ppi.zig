@@ -2,7 +2,7 @@
 const std = @import("std");
 const microzig = @import("microzig");
 const compatibility = @import("compatibility.zig");
-const ble_enabled = !@import("builtin").is_test and microzig.options.hal.ble;
+const ble_enabled = microzig.options.hal.ble;
 const reset = @import("radio/ble.zig").reset;
 // nrfxlib v3.4.2, sdc_soc.h, SDC_PPI_CHANNELS_USED_MASK for nRF52.
 const reserved_channels: u32 = 0xfffe_0000;

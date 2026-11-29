@@ -18,7 +18,7 @@ pub const Event = enum(u5) {
     }
 };
 
-const ble_enabled = !@import("builtin").is_test and microzig.options.hal.ble;
+const ble_enabled = microzig.options.hal.ble;
 
 pub const Rtc = if (ble_enabled) enum(u1) {
     rtc2 = 1,
