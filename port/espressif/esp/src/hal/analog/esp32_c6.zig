@@ -2,6 +2,7 @@
 //! sensors; the internal I2C protocol is specified by ESP-IDF v5.4
 //! esp_rom/patches/esp_rom_hp_regi2c_esp32c6.c (Apache-2.0), not the TRM.
 //! Do not use concurrently with radio/PHY analog configuration or LP firmware.
+const shared = @import("shared-registers");
 const microzig = @import("microzig");
 const peripherals = microzig.chip.peripherals;
 const master = peripherals.I2C_ANA_MST;
@@ -13,25 +14,25 @@ pub fn enable() void {
     // system.init disables/resets MODEM_APB. Restore register access before
     // touching MODEM_LPCON, MODEM_SYSCON or the HP analog master.
     // C6 TRM v1.2 §8.5, register 8.61 (PCR_MODEM_APB_CONF).
-    peripherals.PCR.MODEM_APB_CONF.modify(.{ .MODEM_APB_CLK_EN = 1, .MODEM_RST_EN = 0 });
+    shared.modify(&peripherals.PCR.MODEM_APB_CONF, .{ .MODEM_APB_CLK_EN = 1, .MODEM_RST_EN = 0 });
     // IDF modem_clock.c initial_gating_mode opens these domains as well as
     // FE. Use the actual PMU code for RAM boot; this HAL does not sleep.
     const state = peripherals.PMU.CLK_STATE0.read().ICG_MODEM_CODE_STATE;
     const state_mask = @as(u4, 1) << state;
     const syscon = peripherals.MODEM_SYSCON;
-    syscon.CLK_CONF_POWER_ST.modify(.{
+    shared.modify(&syscon.CLK_CONF_POWER_ST, .{
         .CLK_MODEM_APB_ST_MAP = syscon.CLK_CONF_POWER_ST.read().CLK_MODEM_APB_ST_MAP | state_mask,
     });
     const lpcon = peripherals.MODEM_LPCON;
     const maps = lpcon.CLK_CONF_POWER_ST.read();
-    lpcon.CLK_CONF_POWER_ST.modify(.{
+    shared.modify(&lpcon.CLK_CONF_POWER_ST, .{
         .CLK_LP_APB_ST_MAP = maps.CLK_LP_APB_ST_MAP | state_mask,
         .CLK_I2C_MST_ST_MAP = maps.CLK_I2C_MST_ST_MAP | state_mask,
     });
     // Analog helpers have no disable operation: retain their root-clock ownership
     // for the rest of this boot, independently of PHY references.
     analog_clock_owned = true;
-    peripherals.MODEM_LPCON.CLK_CONF.modify(.{ .CLK_I2C_MST_EN = 1 });
+    shared.modify(&peripherals.MODEM_LPCON.CLK_CONF, .{ .CLK_I2C_MST_EN = 1 });
     // C6 TRM v1.2 §12.4.2.3 covers PMU analog power control, but not
     // this internal bus sequence. Local ESP-IDF
     // components/hal/esp32c6/include/hal/regi2c_ctrl_ll.h,
@@ -49,7 +50,7 @@ pub fn write_mask(reg: u8, comptime msb: u3, comptime lsb: u3, value: u8) Error!
     // Restore the mask so unrelated analog clients keep their configuration.
     const saved = master.ANA_CONF1.read();
     defer master.ANA_CONF1.write(saved);
-    master.ANA_CONF1.modify(.{ .READ_MASK = 0xfffdff });
+    shared.modify(&master.ANA_CONF1, .{ .READ_MASK = 0xfffdff });
     if (master.ANA_CONF2.read().SAR_MST_SEL != 0) {
         try update("I2C0_CTRL", reg, msb, lsb, value);
     } else {
@@ -105,7 +106,7 @@ pub fn radio_init() void {
     const cs = microzig.interrupt.enter_critical_section();
     defer cs.leave();
     // C6 TRM v1.2 §8.5, PCR_MODEM_APB_CONF: system.init reset this domain.
-    peripherals.PCR.MODEM_APB_CONF.modify(.{ .MODEM_APB_CLK_EN = 1, .MODEM_RST_EN = 0 });
+    shared.modify(&peripherals.PCR.MODEM_APB_CONF, .{ .MODEM_APB_CLK_EN = 1, .MODEM_RST_EN = 0 });
     // Let the PMU state machine control the Wi-Fi power domain (no forced power down / isolation).
     PMU.POWER_PD_HPWIFI_CNTL.modify(.{
         .FORCE_HP_WIFI_RESET = 0,
@@ -119,7 +120,7 @@ pub fn radio_init() void {
     // ESP-IDF v6.0.2 modem_clock.c initial_gating_mode:
     // modem_clock_domain_power_state_icg_map_init: bit 0/1/2 of each map = SLEEP/MODEM/ACTIVE
     // states in which the clock domain is not gated.
-    MODEM_SYSCON.CLK_CONF_POWER_ST.modify(.{
+    shared.modify(&MODEM_SYSCON.CLK_CONF_POWER_ST, .{
         .CLK_MODEM_APB_ST_MAP = icg_nogating_active_modem,
         .CLK_MODEM_PERI_ST_MAP = icg_nogating_active,
         .CLK_WIFI_ST_MAP = icg_nogating_active_modem,
@@ -127,7 +128,7 @@ pub fn radio_init() void {
         .CLK_FE_ST_MAP = icg_nogating_active_modem,
         .CLK_ZB_ST_MAP = icg_nogating_active,
     });
-    MODEM_LPCON.CLK_CONF_POWER_ST.modify(.{
+    shared.modify(&MODEM_LPCON.CLK_CONF_POWER_ST, .{
         .CLK_LP_APB_ST_MAP = icg_nogating_active_modem,
         .CLK_I2C_MST_ST_MAP = icg_nogating_active_modem,
         .CLK_COEX_ST_MAP = icg_nogating_active_modem,
@@ -135,14 +136,14 @@ pub fn radio_init() void {
     });
 
     // Wi-Fi low-power clock follows the system slow clock: RC_SLOW, no divider.
-    MODEM_LPCON.WIFI_LP_CLK_CONF.modify(.{
+    shared.modify(&MODEM_LPCON.WIFI_LP_CLK_CONF, .{
         .CLK_WIFIPWR_LP_SEL_OSC_SLOW = 1,
         .CLK_WIFIPWR_LP_SEL_OSC_FAST = 0,
         .CLK_WIFIPWR_LP_SEL_XTAL = 0,
         .CLK_WIFIPWR_LP_SEL_XTAL32K = 0,
         .CLK_WIFIPWR_LP_DIV_NUM = 0,
     });
-    MODEM_LPCON.CLK_CONF.modify(.{ .CLK_WIFIPWR_EN = 1 });
+    shared.modify(&MODEM_LPCON.CLK_CONF, .{ .CLK_WIFIPWR_EN = 1 });
 
     // modem_clk_domain_active_state_icg_map_preinit
     PMU.HP_ACTIVE_ICG_MODEM.modify(.{ .HP_ACTIVE_DIG_ICG_MODEM_CODE = icg_modem_code_active });
@@ -160,6 +161,7 @@ var wifi_clock_refs: u32 = 0;
 var bb_clock_refs: u32 = 0;
 var phy_clock_refs: u32 = 0;
 var analog_clock_owned = false;
+var radio_calibrating = false;
 var slowclk_period: u32 = 0;
 var ieee802154_clocks_owned = false;
 const coex_enabled = @import("../radio.zig").coex_enabled;
@@ -169,9 +171,9 @@ var clock_users: ClockUsers = .{};
 // Caller holds the same critical section as the private gate updates.
 pub fn shared_clocks_set_enabled(comptime owner: ClockUsers.Owner, enabled: bool) void {
     clock_users.update(owner, enabled);
-    MODEM_SYSCON.CLK_CONF1.modify(.{ .CLK_BT_APB_EN = clock_users.bt(), .CLK_BT_EN = clock_users.bt() });
-    MODEM_LPCON.CLK_CONF.modify(.{ .CLK_COEX_EN = clock_users.coex() });
-    MODEM_SYSCON.CLK_CONF.modify(.{ .CLK_ETM_EN = clock_users.etm() });
+    shared.modify(&MODEM_SYSCON.CLK_CONF1, .{ .CLK_BT_APB_EN = clock_users.bt(), .CLK_BT_EN = clock_users.bt() });
+    shared.modify(&MODEM_LPCON.CLK_CONF, .{ .CLK_COEX_EN = clock_users.coex() });
+    shared.modify(&MODEM_SYSCON.CLK_CONF, .{ .CLK_ETM_EN = clock_users.etm() });
 }
 
 /// ESP-IDF v5.5.1 modem_clock.c IEEE802154_CLOCK_DEPS: MAC/APB, shared
@@ -183,22 +185,22 @@ pub fn ieee802154_clocks_set_enabled(enabled: bool) void {
     if (coex_enabled) {
         shared_clocks_set_enabled(.ieee802154, enabled);
         const en = @intFromBool(clock_users.ieee802154 != 0);
-        MODEM_SYSCON.CLK_CONF.modify(.{ .CLK_ZB_APB_EN = en, .CLK_ZB_MAC_EN = en });
+        shared.modify(&MODEM_SYSCON.CLK_CONF, .{ .CLK_ZB_APB_EN = en, .CLK_ZB_MAC_EN = en });
         return;
     }
     ieee802154_clocks_owned = enabled;
     const en = @intFromBool(enabled);
-    MODEM_SYSCON.CLK_CONF.modify(.{ .CLK_ZB_APB_EN = en, .CLK_ZB_MAC_EN = en, .CLK_ETM_EN = en });
-    MODEM_SYSCON.CLK_CONF1.modify(.{ .CLK_BT_APB_EN = en, .CLK_BT_EN = en });
-    MODEM_LPCON.CLK_CONF.modify(.{ .CLK_COEX_EN = en });
+    shared.modify(&MODEM_SYSCON.CLK_CONF, .{ .CLK_ZB_APB_EN = en, .CLK_ZB_MAC_EN = en, .CLK_ETM_EN = en });
+    shared.modify(&MODEM_SYSCON.CLK_CONF1, .{ .CLK_BT_APB_EN = en, .CLK_BT_EN = en });
+    shared.modify(&MODEM_LPCON.CLK_CONF, .{ .CLK_COEX_EN = en });
 }
 
 /// IDF modem_clock_module_mac_reset(PERIPH_IEEE802154_MODULE).
 pub fn ieee802154_mac_reset() void {
     const cs = microzig.interrupt.enter_critical_section();
     defer cs.leave();
-    MODEM_SYSCON.MODEM_RST_CONF.modify(.{ .RST_ZBMAC = 1 });
-    MODEM_SYSCON.MODEM_RST_CONF.modify(.{ .RST_ZBMAC = 0 });
+    shared.modify(&MODEM_SYSCON.MODEM_RST_CONF, .{ .RST_ZBMAC = 1 });
+    shared.modify(&MODEM_SYSCON.MODEM_RST_CONF, .{ .RST_ZBMAC = 0 });
 }
 
 /// Conservative sleep guard: even a stopped but initialized Wi-Fi stack owns
@@ -208,7 +210,13 @@ pub fn sleep_blocked() bool {
     const cs = microzig.interrupt.enter_critical_section();
     defer cs.leave();
     if (coex_enabled and clock_users.coex() != 0) return true;
-    return wifi_inited or ieee802154_clocks_owned or wifi_clock_refs != 0 or bb_clock_refs != 0 or phy_clock_refs != 0;
+    return radio_calibrating or wifi_inited or ieee802154_clocks_owned or wifi_clock_refs != 0 or bb_clock_refs != 0 or phy_clock_refs != 0;
+}
+
+pub fn set_radio_calibrating(calibrating: bool) void {
+    const cs = microzig.interrupt.enter_critical_section();
+    defer cs.leave();
+    radio_calibrating = calibrating;
 }
 
 pub fn wifi_set_inited(inited: bool) void {
@@ -226,15 +234,15 @@ pub fn wifi_clocks_set_enabled(enabled: bool) void {
     if (enabled) {
         wifi_clock_refs += 1;
         if (wifi_clock_refs == 1) {
-            MODEM_SYSCON.CLK_CONF1.modify(.{ .CLK_WIFIMAC_EN = 1 });
-            if (!coex_enabled) MODEM_LPCON.CLK_CONF.modify(.{ .CLK_COEX_EN = 1 });
+            shared.modify(&MODEM_SYSCON.CLK_CONF1, .{ .CLK_WIFIMAC_EN = 1 });
+            if (!coex_enabled) shared.modify(&MODEM_LPCON.CLK_CONF, .{ .CLK_COEX_EN = 1 });
         }
     } else {
         if (wifi_clock_refs == 0) return;
         wifi_clock_refs -= 1;
         if (wifi_clock_refs == 0) {
-            if (!wifi_inited) MODEM_SYSCON.CLK_CONF1.modify(.{ .CLK_WIFIMAC_EN = 0 });
-            if (!coex_enabled) MODEM_LPCON.CLK_CONF.modify(.{ .CLK_COEX_EN = 0 });
+            if (!wifi_inited) shared.modify(&MODEM_SYSCON.CLK_CONF1, .{ .CLK_WIFIMAC_EN = 0 });
+            if (!coex_enabled) shared.modify(&MODEM_LPCON.CLK_CONF, .{ .CLK_COEX_EN = 0 });
         }
     }
     bb_clocks_set_enabled(enabled);
@@ -251,7 +259,7 @@ pub fn calibration_clocks_set_enabled(enabled: bool) void {
     // IDF PHY_CALIBRATION_BT_I154_CLOCK_DEPS also opens the shared BT BB.
     // Retain the shared BB when an 802.15.4 owner survives calibration.
     const en = @intFromBool(enabled or ieee802154_clocks_owned);
-    MODEM_SYSCON.CLK_CONF1.modify(.{ .CLK_BT_APB_EN = en, .CLK_BT_EN = en });
+    shared.modify(&MODEM_SYSCON.CLK_CONF1, .{ .CLK_BT_APB_EN = en, .CLK_BT_EN = en });
 }
 
 fn bb_clocks_set_enabled(enabled: bool) void {
@@ -265,7 +273,7 @@ fn bb_clocks_set_enabled(enabled: bool) void {
     }
     const en = @intFromBool(enabled);
     // IDF modem_syscon_ll_clk_wifibb_configure mask 0x1ff plus WIFI_APB.
-    MODEM_SYSCON.CLK_CONF1.modify(.{
+    shared.modify(&MODEM_SYSCON.CLK_CONF1, .{
         .CLK_WIFI_APB_EN = en,
         .CLK_WIFIBB_160X1_EN = en,
         .CLK_WIFIBB_80X1_EN = en,
@@ -288,19 +296,19 @@ pub fn phy_clocks_set_enabled(enabled: bool) void {
     if (enabled) {
         phy_clock_refs += 1;
         if (phy_clock_refs != 1) return;
-        MODEM_SYSCON.CLK_CONF1.modify(.{
+        shared.modify(&MODEM_SYSCON.CLK_CONF1, .{
             .CLK_FE_APB_EN = 1,
             .CLK_FE_CAL_160M_EN = 1,
             .CLK_FE_160M_EN = 1,
             .CLK_FE_80M_EN = 1,
         });
-        MODEM_LPCON.I2C_MST_CLK_CONF.modify(.{ .CLK_I2C_MST_SEL_160M = 1 });
-        MODEM_LPCON.CLK_CONF.modify(.{ .CLK_I2C_MST_EN = 1 });
+        shared.modify(&MODEM_LPCON.I2C_MST_CLK_CONF, .{ .CLK_I2C_MST_SEL_160M = 1 });
+        shared.modify(&MODEM_LPCON.CLK_CONF, .{ .CLK_I2C_MST_EN = 1 });
     } else {
         if (phy_clock_refs == 0) return;
         phy_clock_refs -= 1;
         if (phy_clock_refs == 0 and !analog_clock_owned)
-            MODEM_LPCON.CLK_CONF.modify(.{ .CLK_I2C_MST_EN = 0 });
+            shared.modify(&MODEM_LPCON.CLK_CONF, .{ .CLK_I2C_MST_EN = 0 });
     }
 }
 

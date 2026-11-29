@@ -43,9 +43,20 @@ pub const options = .{ .hal = .{
 } };
 
 pub const interrupt = struct {
-    pub fn enter_critical_section() @This() {
-        return .{};
+    threadlocal var enabled: bool = true;
+    enable_on_leave: bool,
+
+    pub fn globally_enabled() bool {
+        return enabled;
     }
 
-    pub fn leave(_: @This()) void {}
+    pub fn enter_critical_section() @This() {
+        const previous = enabled;
+        enabled = false;
+        return .{ .enable_on_leave = previous };
+    }
+
+    pub fn leave(self: @This()) void {
+        if (self.enable_on_leave) enabled = true;
+    }
 };

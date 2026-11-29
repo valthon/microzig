@@ -1,6 +1,7 @@
 //! C6 PARL_IO, 1/2/4/8 data lines, XTAL-clocked master TX and external-clock RX.
 //! C6 TRM §38.5.1–38.5.4, §38.6. Caller exclusively owns PARL_IO, pins and
 //! the selected GDMA pair. No interrupts or allocation; initialize gdma first.
+const shared = @import("shared-registers");
 const microzig = @import("microzig");
 const compatibility = @import("compatibility.zig");
 const gpio = @import("gpio.zig");
@@ -83,8 +84,12 @@ pub fn Port(comptime channel: u2) type {
             const lists = try gdma.prepare_transfer(buffers);
             const deadline = microzig.drivers.time.make_timeout_us(time.get_time_since_boot(), timeout_us);
             // §38.5.2: reset APB, async FIFOs with a free-running clock, then cores.
-            pcr.PARL_IO_CONF.modify(.{ .PARL_CLK_EN = 1, .PARL_RST_EN = 1 });
-            pcr.PARL_IO_CONF.modify(.{ .PARL_RST_EN = 0 });
+            {
+                const cs = microzig.interrupt.enter_critical_section();
+                defer cs.leave();
+                shared.modify(&pcr.PARL_IO_CONF, .{ .PARL_CLK_EN = 1, .PARL_RST_EN = 1 });
+                shared.modify(&pcr.PARL_IO_CONF, .{ .PARL_RST_EN = 0 });
+            }
             dma.reset();
             defer stop();
             pcr.PARL_CLK_TX_CONF.modify(.{ .PARL_CLK_TX_SEL = 0, .PARL_CLK_TX_DIV_NUM = config.clock_divider - 1, .PARL_CLK_TX_EN = 1 });
@@ -191,7 +196,7 @@ pub fn Port(comptime channel: u2) type {
             pcr.PARL_CLK_RX_CONF.modify(.{ .PARL_CLK_RX_EN = 0 });
             hw.TX_CFG0.modify(.{ .TX_START = 0 });
             hw.RX_CFG0.modify(.{ .RX_START = 0 });
-            pcr.PARL_IO_CONF.modify(.{ .PARL_RST_EN = 1 });
+            shared.guarded_modify(microzig.interrupt, &pcr.PARL_IO_CONF, .{ .PARL_RST_EN = 1 });
             dma.reset();
         }
     };

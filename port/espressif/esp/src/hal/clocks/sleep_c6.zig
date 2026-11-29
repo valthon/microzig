@@ -1,5 +1,7 @@
 //! Sleep-only C6 clock transaction. ESP-IDF v5.5.1 rtc_clk.c:174–180,
 //! 252–270,335–345; rtc_time.c:35–246. TRM v1.2 §§8.2.4.1,14.3.6.
+const std = @import("std");
+const shared = @import("shared-registers");
 const microzig = @import("microzig");
 const p = microzig.chip.peripherals;
 const clocks = @import("esp32_c6.zig");
@@ -31,9 +33,9 @@ pub const Saved = struct {
         if (self.sys.SOC_CLK_SEL == 1) {
             // IDF recalibrates even though HP_ACTIVE has powered PLL back up.
             diag.milestone(0x22, @intFromPtr(&p.PMU.IMM_HP_CK_POWER));
-            p.PMU.IMM_HP_CK_POWER.modify(.{ .TIE_HIGH_XPD_BB_I2C = 1, .TIE_HIGH_XPD_BBPLL = 1, .TIE_HIGH_XPD_BBPLL_I2C = 1 });
+            p.PMU.IMM_HP_CK_POWER.write(.{ .TIE_HIGH_XPD_BB_I2C = 1, .TIE_HIGH_XPD_BBPLL = 1, .TIE_HIGH_XPD_BBPLL_I2C = 1 });
             diag.milestone(0x29, @intFromPtr(&p.PMU.IMM_HP_CK_POWER));
-            p.PMU.IMM_HP_CK_POWER.modify(.{ .TIE_HIGH_GLOBAL_BBPLL_ICG = 1 });
+            p.PMU.IMM_HP_CK_POWER.write(.{ .TIE_HIGH_GLOBAL_BBPLL_ICG = 1 });
             calibration = analog.calibrate_pll();
         }
         diag.milestone(0x23, @intFromPtr(&p.PCR.AHB_FREQ_CONF));
@@ -71,11 +73,12 @@ pub const Periods = struct {
 };
 
 /// Own TIMG0 RTC calibration during this operation. It does not alter either
-/// selected LP clock. Calibration failures return before USB detachment.
+/// selected LP clock. The caller keeps interrupts masked through calibration.
 pub fn calibrate() error{Timeout}!Periods {
+    std.debug.assert(!microzig.interrupt.globally_enabled());
     const clock = p.PCR.TIMERGROUP0_CONF.read();
     diag.milestone(0x24, @intFromPtr(&p.PCR.TIMERGROUP0_CONF));
-    p.PCR.TIMERGROUP0_CONF.modify(.{ .TG0_CLK_EN = 1, .TG0_RST_EN = 0 });
+    shared.modify(&p.PCR.TIMERGROUP0_CONF, .{ .TG0_CLK_EN = 1, .TG0_RST_EN = 0 });
     defer p.PCR.TIMERGROUP0_CONF.write(clock);
     const source = p.LP_CLKRST.LP_CLK_CONF.read().SLOW_CLK_SEL;
     const to_hp = p.LP_CLKRST.CLK_TO_HP.read();

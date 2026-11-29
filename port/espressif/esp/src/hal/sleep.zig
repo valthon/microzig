@@ -258,20 +258,20 @@ pub fn enter_light_sleep(config: Config) Error!WakeCause {
     // ESP-IDF esp32c3 rtc_sleep_get_default_config(!RTC_SLEEP_PD_XTAL),
     // rtc_sleep_init and soc/regi2c_dig_reg.h define these as 1.10 V (code 23).
     config.mark(.bias);
-    const rtc_sleep_bias = rom.functions.esp_rom_regi2c_read_mask(0x6d, 0, 5, 4, 0);
+    const rtc_sleep_bias = rom.regi2c_read_mask(0x6d, 0, 5, 4, 0);
     config.mark(.read_dig_bias);
-    const dig_sleep_bias = rom.functions.esp_rom_regi2c_read_mask(0x6d, 0, 7, 4, 0);
+    const dig_sleep_bias = rom.regi2c_read_mask(0x6d, 0, 7, 4, 0);
     config.mark(.write_rtc_bias);
-    rom.functions.esp_rom_regi2c_write_mask(0x6d, 0, 5, 4, 0, 23);
+    rom.regi2c_write_mask(0x6d, 0, 5, 4, 0, 23);
     config.mark(.write_dig_bias);
-    rom.functions.esp_rom_regi2c_write_mask(0x6d, 0, 7, 4, 0, 23);
+    rom.regi2c_write_mask(0x6d, 0, 7, 4, 0, 23);
     defer {
         config.mark(.restore_rtc_bias);
-        rom.functions.esp_rom_regi2c_write_mask(0x6d, 0, 5, 4, 0, rtc_sleep_bias);
+        rom.regi2c_write_mask(0x6d, 0, 5, 4, 0, rtc_sleep_bias);
     }
     defer {
         config.mark(.restore_dig_bias);
-        rom.functions.esp_rom_regi2c_write_mask(0x6d, 0, 7, 4, 0, dig_sleep_bias);
+        rom.regi2c_write_mask(0x6d, 0, 7, 4, 0, dig_sleep_bias);
     }
     RTC.BIAS_CONF.modify(.{
         .DBG_ATTEN_DEEP_SLP = 0,

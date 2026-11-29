@@ -1,11 +1,13 @@
+const shared = @import("shared-registers");
 pub const ClockSource = enum(u2) { pll_f80m = 1, rc_fast = 2, xtal = 3 };
-const peripherals = @import("microzig").chip.peripherals;
+const microzig = @import("microzig");
+const peripherals = microzig.chip.peripherals;
 const ClockConfig = @import("../rmt.zig").ClockConfig;
 
 // C6 TRM v1.2 §§8.5.1 (PCR_RMT_SCLK_CONF), 37.3.3, 37.5:
 // source/divider live in PCR; SYS_CONF only controls memory/register clocks.
 pub fn configure_clock(config: ClockConfig) void {
-    peripherals.PCR.RMT_SCLK_CONF.modify(.{
+    shared.guarded_modify(microzig.interrupt, &peripherals.PCR.RMT_SCLK_CONF, .{
         .RMT_SCLK_DIV_NUM = config.integer,
         .RMT_SCLK_DIV_A = config.denominator,
         .RMT_SCLK_DIV_B = config.numerator,
@@ -14,7 +16,7 @@ pub fn configure_clock(config: ClockConfig) void {
     });
     // The SVD also lists obsolete source/divider fields in SYS_CONF.
     // Preserve those reserved bits; only PCR controls the C6 source/divider.
-    peripherals.RMT.SYS_CONF.modify(.{
+    shared.guarded_modify(microzig.interrupt, &peripherals.RMT.SYS_CONF, .{
         .APB_FIFO_MASK = 1,
         .MEM_CLK_FORCE_ON = 1,
         .RMT_MEM_FORCE_PU = 1,

@@ -1,3 +1,4 @@
+const shared = @import("shared-registers");
 const microzig = @import("microzig");
 
 const SYSTEM = microzig.chip.peripherals.SYSTEM;
@@ -83,46 +84,36 @@ pub fn init() void {
 
 /// Sets the bits in the mask of the PERIP_CLK_ENx registers.
 pub fn clocks_enable_set(mask: PeripheralMask) void {
-    var current_mask: u64 = @bitCast(@as(u64, SYSTEM.PERIP_CLK_EN0.raw) | ((@as(u64, SYSTEM.PERIP_CLK_EN1.raw) << 32)));
-    current_mask |= @as(u43, @bitCast(mask));
-    SYSTEM.PERIP_CLK_EN0.write_raw(@intCast(current_mask & 0xffff_ffff));
-    SYSTEM.PERIP_CLK_EN1.write_raw(@intCast(current_mask >> 32));
+    shared.guarded_update(microzig.interrupt, shared.pair(&SYSTEM.PERIP_CLK_EN0, &SYSTEM.PERIP_CLK_EN1), 0, @as(u43, @bitCast(mask)));
 }
 
 /// Clears the bits in the mask of the PERIP_CLK_ENx registers.
 pub fn clocks_enable_clear(mask: PeripheralMask) void {
-    var current_mask: u64 = @bitCast(@as(u64, SYSTEM.PERIP_CLK_EN0.raw) | ((@as(u64, SYSTEM.PERIP_CLK_EN1.raw) << 32)));
-    current_mask &= ~@as(u43, @bitCast(mask));
-    SYSTEM.PERIP_CLK_EN0.write_raw(@intCast(current_mask & 0xffff_ffff));
-    SYSTEM.PERIP_CLK_EN1.write_raw(@intCast(current_mask >> 32));
+    shared.guarded_update(microzig.interrupt, shared.pair(&SYSTEM.PERIP_CLK_EN0, &SYSTEM.PERIP_CLK_EN1), @as(u43, @bitCast(mask)), 0);
 }
 
 /// Sets and clears the bits in the mask of the PERIP_RST_ENx registers. Resets the peripherals.
 pub fn peripheral_reset(mask: PeripheralMask) void {
-    peripheral_reset_set(mask);
-    peripheral_reset_clear(mask);
+    shared.reset_pulse(microzig.interrupt, shared.pair(&SYSTEM.PERIP_RST_EN0, &SYSTEM.PERIP_RST_EN1), @as(u43, @bitCast(mask)));
 }
 
 /// Sets the bits in the mask of the PERIP_RST_ENx registers.
 pub fn peripheral_reset_set(mask: PeripheralMask) void {
-    var current_mask: u64 = @bitCast(@as(u64, SYSTEM.PERIP_RST_EN0.raw) | ((@as(u64, SYSTEM.PERIP_RST_EN1.raw) << 32)));
-    current_mask |= @as(u43, @bitCast(mask));
-    SYSTEM.PERIP_RST_EN0.write_raw(@intCast(current_mask & 0xffff_ffff));
-    SYSTEM.PERIP_RST_EN1.write_raw(@intCast(current_mask >> 32));
+    shared.guarded_update(microzig.interrupt, shared.pair(&SYSTEM.PERIP_RST_EN0, &SYSTEM.PERIP_RST_EN1), 0, @as(u43, @bitCast(mask)));
 }
 
 /// Clears the bits in the mask of the PERIP_RST_ENx registers.
 pub fn peripheral_reset_clear(mask: PeripheralMask) void {
-    var current_mask: u64 = @bitCast(@as(u64, SYSTEM.PERIP_RST_EN0.raw) | ((@as(u64, SYSTEM.PERIP_RST_EN1.raw) << 32)));
-    current_mask &= ~@as(u43, @bitCast(mask));
-    SYSTEM.PERIP_RST_EN0.write_raw(@intCast(current_mask & 0xffff_ffff));
-    SYSTEM.PERIP_RST_EN1.write_raw(@intCast(current_mask >> 32));
+    shared.guarded_update(microzig.interrupt, shared.pair(&SYSTEM.PERIP_RST_EN0, &SYSTEM.PERIP_RST_EN1), @as(u43, @bitCast(mask)), 0);
 }
 
 /// Enable clocks and release peripherals from reset.
 pub fn enable_clocks_and_release_reset(mask: PeripheralMask) void {
-    clocks_enable_set(mask);
-    peripheral_reset_clear(mask);
+    const cs = microzig.interrupt.enter_critical_section();
+    defer cs.leave();
+    const bits = @as(u43, @bitCast(mask));
+    shared.update(shared.pair(&SYSTEM.PERIP_CLK_EN0, &SYSTEM.PERIP_CLK_EN1), 0, bits);
+    shared.update(shared.pair(&SYSTEM.PERIP_RST_EN0, &SYSTEM.PERIP_RST_EN1), bits, 0);
 }
 
 pub const CPU_Interrupt = enum {

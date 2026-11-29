@@ -1,3 +1,4 @@
+const shared = @import("shared-registers");
 const std = @import("std");
 const microzig = @import("microzig");
 
@@ -173,6 +174,12 @@ const Bit = enum {
 };
 
 fn write_bit(mask: PeripheralMask, comptime bit: Bit, value: u1) void {
+    const cs = microzig.interrupt.enter_critical_section();
+    defer cs.leave();
+    write_bit_locked(mask, bit, value);
+}
+
+fn write_bit_locked(mask: PeripheralMask, comptime bit: Bit, value: u1) void {
     inline for (mappings) |mapping| {
         if (@hasField(PeripheralMask, mapping.field) and @field(mask, mapping.field)) {
             const register = &@field(PCR, mapping.register);
@@ -184,9 +191,10 @@ fn write_bit(mask: PeripheralMask, comptime bit: Bit, value: u1) void {
                 break :blk mapping.prefix ++ bit.suffix();
             };
 
-            var current = register.read();
-            @field(current, name) = value;
-            register.write(current);
+            const Fields = @Struct(.auto, null, &.{name}, &.{u1}, &.{.{}});
+            var fields: Fields = undefined;
+            @field(fields, name) = value;
+            shared.modify(register, fields);
         }
     }
 }
@@ -234,8 +242,10 @@ pub fn clocks_enable_clear(mask: PeripheralMask) void {
 
 /// Sets and clears the reset bits of the peripherals in the mask. Resets the peripherals.
 pub fn peripheral_reset(mask: PeripheralMask) void {
-    peripheral_reset_set(mask);
-    peripheral_reset_clear(mask);
+    const cs = microzig.interrupt.enter_critical_section();
+    defer cs.leave();
+    write_bit_locked(mask, .reset, 1);
+    write_bit_locked(mask, .reset, 0);
 }
 
 /// Sets the reset bits of the peripherals in the mask.

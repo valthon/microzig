@@ -1,3 +1,4 @@
+const shared = @import("shared-registers");
 const std = @import("std");
 const microzig = @import("microzig");
 // ESP-IDF v6.1.1 soc/esp32h2/register/soc/usb_serial_jtag_reg.h
@@ -36,9 +37,9 @@ pub const Reenumeration = struct {
         // §16.3.5/§16.4, PERIP_CLK_EN0/PERIP_RST_EN0: USB_DEVICE reset;
         // §30.6 EP state registers expose status, not endpoint reset controls.
         // Same reset pulse as local ESP-IDF usb_serial_jtag_ll_reset_register.
-        system.PERIP_CLK_EN0.modify(.{ .USB_DEVICE_CLK_EN = 1 });
-        system.PERIP_RST_EN0.modify(.{ .USB_DEVICE_RST = 1 });
-        system.PERIP_RST_EN0.modify(.{ .USB_DEVICE_RST = 0 });
+        shared.modify(&system.PERIP_CLK_EN0, .{ .USB_DEVICE_CLK_EN = 1 });
+        shared.modify(&system.PERIP_RST_EN0, .{ .USB_DEVICE_RST = 1 });
+        shared.modify(&system.PERIP_RST_EN0, .{ .USB_DEVICE_RST = 0 });
         var detached = saved;
         detached.USB_PAD_ENABLE = 0;
         detached.PAD_PULL_OVERRIDE = 1;
@@ -198,7 +199,9 @@ pub const Disconnect = struct {
     /// sampling is skipped when one of the first two already holds. A host
     /// that suspended the bus counts as absent unless the history holds, and
     /// a host still in its attach debounce counts as absent (see Attachment).
+    /// The caller must keep interrupts masked through finish().
     pub fn begin(options: ReattachOptions) Disconnect {
+        std.debug.assert(!microzig.interrupt.globally_enabled());
         const cs = microzig.interrupt.enter_critical_section();
         defer cs.leave();
         var saved: Disconnect = .{
@@ -226,7 +229,7 @@ pub const Disconnect = struct {
         // pad enable=14. Pad disable alone leaves D+ pulled up.
         // esp-hal PR #6808 uses the same pull override for sleep:
         // https://github.com/esp-rs/esp-hal/pull/6808
-        USB_SERIAL_JTAG.CONF0.modify(.{
+        shared.modify(&USB_SERIAL_JTAG.CONF0, .{
             .PAD_PULL_OVERRIDE = 1,
             .DP_PULLUP = 0,
             .DM_PULLUP = 0,
@@ -247,6 +250,7 @@ pub const Disconnect = struct {
     /// CONF0 and interrupt enables even on timeout. If the pads were restored,
     /// the logger hold starts after any bus-reset wait. Call once.
     pub fn finish(self: Disconnect) ?bool {
+        if (!host_test) std.debug.assert(!microzig.interrupt.globally_enabled());
         if (self.conf0.USB_PAD_ENABLE == 0) return null;
         const cs = log_interrupt.enter_critical_section();
         defer cs.leave();
@@ -384,20 +388,34 @@ pub fn read_blocking(buffer: []u8, deadline: Deadline) error{Timeout}!usize {
     }
 }
 
+const TxDeadline = union(enum) {
+    absolute: Deadline,
+    // hal.time converts the 52-bit SYSTIMER count at 16 ticks/us to
+    // microseconds (C3 TRM v1.4 §10.3; C6 TRM v1.2 §13.3).
+    panic_start_us: u48,
+
+    fn reached(self: TxDeadline) bool {
+        return switch (self) {
+            .absolute => |deadline| deadline.is_reached_by(tx_clock.get_time_since_boot()),
+            .panic_start_us => |start| @as(u48, @truncate(tx_clock.get_time_since_boot_for_panic().to_us())) -% start >= packet_timeout.to_us(),
+        };
+    }
+};
+
 const TxWait = struct {
-    deadline: Deadline,
+    deadline: TxDeadline,
     pub fn full(_: *TxWait) bool {
         return tx_fifo_full();
     }
     pub fn expired(self: *TxWait) bool {
-        return self.deadline.is_reached_by(tx_clock.get_time_since_boot());
+        return self.deadline.reached();
     }
     pub fn release_stuck(_: *TxWait) void {
         release_stuck_tx();
     }
 };
 
-fn wait_for_tx(deadline: Deadline) error{Timeout}!void {
+fn wait_for_tx(deadline: TxDeadline) error{Timeout}!void {
     var wait: TxWait = .{ .deadline = deadline };
     try log_state.wait_for_tx(&wait);
 }
@@ -438,12 +456,12 @@ fn release_stuck_tx_at_boot() void {
 /// quiesce logging before using this API. The deadline covers the whole write.
 pub fn write_blocking(data: []const u8, deadline: Deadline) error{Timeout}!usize {
     if (data.len == 0) return 0;
-    try write_data(data, deadline);
-    if (data.len % 64 == 0) try send_zlp(deadline);
+    try write_data(data, .{ .absolute = deadline });
+    if (data.len % 64 == 0) try send_zlp(.{ .absolute = deadline });
     return data.len;
 }
 
-fn write_data(data: []const u8, deadline: Deadline) error{Timeout}!void {
+fn write_data(data: []const u8, deadline: TxDeadline) error{Timeout}!void {
     release_stuck_tx_at_boot();
     try wait_for_tx(deadline);
     var offset: usize = 0;
@@ -457,7 +475,7 @@ fn write_data(data: []const u8, deadline: Deadline) error{Timeout}!void {
 
 /// Call after the final full packet drains. ESP-IDF v6.1.1's
 /// usb_serial_jtag_isr_handler_default flushes the empty FIFO to end the IN transfer.
-fn send_zlp(deadline: Deadline) error{Timeout}!void {
+fn send_zlp(deadline: TxDeadline) error{Timeout}!void {
     tx_fifo_flush();
     try wait_for_tx(deadline);
 }
@@ -483,8 +501,9 @@ pub const Writer = struct {
     timeout: microzig.drivers.time.Duration = .from_ms(100),
     /// When set, every drain uses this deadline instead of `timeout`.
     deadline: ?Deadline = null,
+    panic_start_us: ?u48 = null,
     err: ?error{Timeout} = null,
-    zlp_deadline: ?Deadline = null,
+    zlp_deadline: ?TxDeadline = null,
 
     pub fn init(buffer: []u8) Writer {
         return .{
@@ -511,7 +530,10 @@ pub const Writer = struct {
     }
 
     fn send_packet(self: *Writer, bytes: []const u8) std.Io.Writer.Error!usize {
-        const deadline = self.deadline orelse Deadline.init_relative(tx_clock.get_time_since_boot(), self.timeout);
+        const deadline: TxDeadline = if (self.panic_start_us) |start|
+            .{ .panic_start_us = start }
+        else
+            .{ .absolute = self.deadline orelse Deadline.init_relative(tx_clock.get_time_since_boot(), self.timeout) };
         self.err = null;
         const packet = bytes[0..@min(64, bytes.len)];
         write_data(packet, deadline) catch |err| return self.fail(err);
@@ -653,7 +675,6 @@ fn Logger(comptime hold_size: usize) type {
             phase: HoldPhase = .{ .probe = null },
             len: usize = 0,
             lines: usize = 0,
-            panic_mode: bool = false,
         } = .{};
 
         var buffer: [64]u8 = undefined;
@@ -661,6 +682,7 @@ fn Logger(comptime hold_size: usize) type {
         // All state accesses are guarded by critical sections, or owned by the
         // context that claimed the writer (host_stalled).
         var state: log_state.State = .{};
+        var panic_mode = false;
 
         // Reattach callers hold a critical section and have quiesced logging.
         // Preserve any lines still queued from an earlier hold.
@@ -680,13 +702,19 @@ fn Logger(comptime hold_size: usize) type {
             }
             state.takeover(&writer.interface.end);
             writer.abandon_transfer();
+            panic_mode = true;
             if (hold_enabled) {
                 hold.phase = .inactive;
-                hold.panic_mode = true;
                 state.dropped_lines +|= hold.lines;
                 hold.len = 0;
                 hold.lines = 0;
             }
+        }
+
+        /// True after fatal takeover. Log wrappers can skip work that depends
+        /// on peripherals other than the panic logger.
+        pub fn is_panicking() bool {
+            return panic_mode;
         }
 
         fn count_dropped() void {
@@ -703,7 +731,10 @@ fn Logger(comptime hold_size: usize) type {
         }
 
         fn print_line(w: *std.Io.Writer, comptime format: []const u8, args: anytype) std.Io.Writer.Error!void {
-            const current_time = tx_clock.get_time_since_boot().to_us();
+            const current_time = (if (panic_mode)
+                tx_clock.get_time_since_boot_for_panic()
+            else
+                tx_clock.get_time_since_boot()).to_us();
             try w.print(format ++ "\r\n", .{ current_time / std.time.us_per_s, current_time % std.time.us_per_s } ++ args);
         }
 
@@ -781,11 +812,11 @@ fn Logger(comptime hold_size: usize) type {
                 while (sent < line.len) {
                     const packet = line[sent..][0..@min(64, line.len - sent)];
                     const deadline = writer.deadline orelse Deadline.init_relative(tx_clock.get_time_since_boot(), writer.timeout);
-                    try wait_for_tx(deadline);
+                    try wait_for_tx(.{ .absolute = deadline });
                     commit_packet(packet);
                     sent += packet.len;
-                    try wait_for_tx(deadline);
-                    if (sent == line.len and packet.len == 64) try send_zlp(deadline);
+                    try wait_for_tx(.{ .absolute = deadline });
+                    if (sent == line.len and packet.len == 64) try send_zlp(.{ .absolute = deadline });
                 }
             }
         }
@@ -905,7 +936,10 @@ fn Logger(comptime hold_size: usize) type {
             // Allow for USB frame scheduling. Shorter waits dropped lines
             // even with a reading host on the C3 and C6 under Windows.
             writer.timeout = packet_timeout;
-            writer.deadline = if (masked_by_caller)
+            // Panic output bypasses the hold path. Every packet shares one
+            // elapsed-time budget, even if the synthetic SYSTIMER wraps.
+            writer.panic_start_us = if (panic_mode) @truncate(tx_clock.get_time_since_boot_for_panic().to_us()) else null;
+            writer.deadline = if (masked_by_caller and !panic_mode)
                 Deadline.init_relative(tx_clock.get_time_since_boot(), writer.timeout)
             else
                 null;
@@ -917,8 +951,8 @@ fn Logger(comptime hold_size: usize) type {
                 drop_line();
                 return;
             }
-            const can_rehold = hold_enabled and !hold.panic_mode;
-            if (claimed.unreported != 0 and !(hold_enabled and hold.panic_mode)) {
+            const can_rehold = hold_enabled and !panic_mode;
+            if (claimed.unreported != 0 and !(hold_enabled and panic_mode)) {
                 send_loss_report(claimed.unreported) catch {
                     if (can_rehold) {
                         rehold();
@@ -973,6 +1007,7 @@ test "logger strings crossing the line buffer keep their fields" {
 fn reset_test_logger() void {
     test_host.reset();
     logger.state = .{};
+    logger.panic_mode = false;
     logger.writer.abandon_transfer();
 }
 
@@ -982,6 +1017,7 @@ fn reset_held_test_logger() void {
     test_host.reset();
     HeldTestLogger.state = .{};
     HeldTestLogger.hold = .{};
+    HeldTestLogger.panic_mode = false;
     HeldTestLogger.writer.abandon_transfer();
     boot_tx_checked = false;
 }
@@ -1714,6 +1750,64 @@ test "a panic write times out within its packet budget when the probe is pending
     HeldTestLogger.log(.err, .default, "PANIC DETAIL", .{});
     try expect_log_order(&.{"PANIC DETAIL\r\n"});
     try std.testing.expectEqual(0, std.mem.count(u8, test_host.output(), "lost at most"));
+}
+
+test "logger emits the full panic message when SYSTIMER has never latched" {
+    if (!host_test) return error.SkipZigTest;
+    reset_test_logger();
+    defer reset_test_logger();
+    test_host.never_latches = true;
+    test_host.latency_us = 20;
+    const message = "Original panic: uninitialized clock before setup. " ++
+        "The complete diagnostic must survive this failure and span more than one USB packet.";
+    try std.testing.expect(!logger.is_panicking());
+    logger.prepare_panic();
+    try std.testing.expect(logger.is_panicking());
+    logger.log(.err, .default, "{s}", .{message});
+    test_host.advance(20);
+    try expect_log_order(&.{message ++ "\r\n"});
+    try std.testing.expectEqual(@import("systimer_read.zig").reissue_limit, test_host.latch_requests);
+    try std.testing.expect(logger.writer.err == null);
+}
+
+test "a stalled panic write times out across the SYSTIMER wrap" {
+    if (!host_test) return error.SkipZigTest;
+    reset_test_logger();
+    defer reset_test_logger();
+    test_host.advance(std.math.maxInt(u48) - 500);
+    test_host.set_reading(false);
+    test_host.time_reads_left = 512;
+
+    logger.prepare_panic();
+    const start = test_host.clock_us();
+    logger.log(.err, .default, "PANIC TEXT", .{});
+    try std.testing.expectEqual(error.Timeout, logger.writer.err.?);
+    const elapsed = test_host.clock_us() - start;
+    try std.testing.expect(elapsed >= 2000 and elapsed <= 2030);
+    try std.testing.expectEqual(1, test_host.packet_count);
+}
+
+test "a stalled panic ZLP after a full packet times out across the SYSTIMER wrap" {
+    if (!host_test) return error.SkipZigTest;
+    reset_test_logger();
+    defer reset_test_logger();
+    // The timestamped prefix goes out as its own short packet; the payload
+    // and CRLF fill the next one exactly.
+    const payload: [62]u8 = @splat('x');
+    test_host.advance(std.math.maxInt(u48) - 500);
+    test_host.latency_us = 500;
+    test_host.stall_packet = 3; // The ZLP.
+    test_host.time_reads_left = 4096;
+
+    logger.prepare_panic();
+    const start = test_host.clock_us();
+    logger.log(.err, .default, "{s}", .{&payload});
+    try std.testing.expectEqual(error.Timeout, logger.writer.err.?);
+    const elapsed = test_host.clock_us() - start;
+    try std.testing.expect(elapsed >= 2000 and elapsed <= 2030);
+    // Both data packets drained; the ZLP was committed but never read.
+    try std.testing.expectEqualSlices(u8, &.{ 26, 64 }, test_host.packet_lengths());
+    try std.testing.expectEqual(3, test_host.packet_count);
 }
 
 test "zero hold size writes immediately at boot and after reattach" {

@@ -6,6 +6,7 @@
 //! CPU switches to XTAL; PMU powers down PLL, then software recalibrates it.
 //! Deep sleep drops HP digital domains and returns through ROM.
 //! SYSTIMER time is not compensated. Quiesce DMA and peripherals first.
+const shared = @import("shared-registers");
 const microzig = @import("microzig");
 const p = microzig.chip.peripherals;
 const pmu = p.PMU;
@@ -276,12 +277,12 @@ fn enter(config: Config, deep: bool) Error!WakeCause {
     // No retention/ADC monitor profile: remove PWDET power ownership while
     // asleep, as sar_periph_ctrl_power_disable does (TRM §39.3 CTRL bit 29).
     const sar_clock = p.PCR.SARADC_CONF.read();
-    p.PCR.SARADC_CONF.modify(.{ .SARADC_REG_CLK_EN = 1, .SARADC_REG_RST_EN = 0 });
+    shared.modify(&p.PCR.SARADC_CONF, .{ .SARADC_REG_CLK_EN = 1, .SARADC_REG_RST_EN = 0 });
     const pwdet = p.APB_SARADC.CTRL.read().SARADC2_PWDET_DRV;
     p.APB_SARADC.CTRL.modify(.{ .SARADC2_PWDET_DRV = 0 });
     defer {
         p.APB_SARADC.CTRL.modify(.{ .SARADC2_PWDET_DRV = pwdet });
-        p.PCR.SARADC_CONF.modify(.{ .SARADC_REG_CLK_EN = sar_clock.SARADC_REG_CLK_EN, .SARADC_REG_RST_EN = sar_clock.SARADC_REG_RST_EN });
+        shared.modify(&p.PCR.SARADC_CONF, .{ .SARADC_REG_CLK_EN = sar_clock.SARADC_REG_CLK_EN, .SARADC_REG_RST_EN = sar_clock.SARADC_REG_RST_EN });
     }
     // sleep_modes.c:1011–1014: save, then switch CPU to XTAL before setup.
     config.mark(.cpu_clock);
@@ -597,10 +598,10 @@ pub fn probe_registers(visitor: *const fn (RegisterProbe) void) Error!void {
     clock.modify(p.PCR, "SYSCLK_CONF", .{ .SOC_CLK_SEL = p.PCR.SYSCLK_CONF.read().SOC_CLK_SEL }, p.PCR.SYSCLK_CONF.raw & 0x00030000);
     clock.modify(aon, "EXT_WAKEUP_CNTL", .{ .EXT_WAKEUP_STATUS = @as(u8, 0), .EXT_WAKEUP_STATUS_CLR = @as(u1, 0), .EXT_WAKEUP_SEL = aon.EXT_WAKEUP_CNTL.read().EXT_WAKEUP_SEL, .EXT_WAKEUP_LV = aon.EXT_WAKEUP_CNTL.read().EXT_WAKEUP_LV, .EXT_WAKEUP_FILTER = aon.EXT_WAKEUP_CNTL.read().EXT_WAKEUP_FILTER }, aon.EXT_WAKEUP_CNTL.raw & 0xffff8000);
     clock.modify(p.LP_CLKRST, "CLK_TO_HP", .{ .ICG_HP_FOSC = @as(u1, 1), .ICG_HP_XTAL32K = @as(u1, 1), .ICG_HP_OSC32K = @as(u1, 1) }, 0xd0000000);
-    clock.add(setup.row(pmu, "IMM_HP_CK_POWER", .{ .TIE_LOW_GLOBAL_BBPLL_ICG = 1 }, 1, false));
-    clock.add(setup.row(pmu, "IMM_HP_CK_POWER", .{ .TIE_LOW_XPD_BBPLL = 1, .TIE_LOW_XPD_BBPLL_I2C = 1 }, 0x30, false));
-    clock.add(setup.row(pmu, "IMM_HP_CK_POWER", .{ .TIE_HIGH_XPD_BB_I2C = 1, .TIE_HIGH_XPD_BBPLL = 1, .TIE_HIGH_XPD_BBPLL_I2C = 1 }, 0x70000000, false));
-    clock.add(setup.row(pmu, "IMM_HP_CK_POWER", .{ .TIE_HIGH_GLOBAL_BBPLL_ICG = 1 }, 0x02000000, false));
+    clock.add(setup.row(pmu, "IMM_HP_CK_POWER", .{ .TIE_LOW_GLOBAL_BBPLL_ICG = 1 }, 1, true));
+    clock.add(setup.row(pmu, "IMM_HP_CK_POWER", .{ .TIE_LOW_XPD_BBPLL = 1, .TIE_LOW_XPD_BBPLL_I2C = 1 }, 0x30, true));
+    clock.add(setup.row(pmu, "IMM_HP_CK_POWER", .{ .TIE_HIGH_XPD_BB_I2C = 1, .TIE_HIGH_XPD_BBPLL = 1, .TIE_HIGH_XPD_BBPLL_I2C = 1 }, 0x70000000, true));
+    clock.add(setup.row(pmu, "IMM_HP_CK_POWER", .{ .TIE_HIGH_GLOBAL_BBPLL_ICG = 1 }, 0x02000000, true));
     clock.modify(p.LP_CLKRST, "CLK_TO_HP", p.LP_CLKRST.CLK_TO_HP.read(), p.LP_CLKRST.CLK_TO_HP.raw);
     report_plan("clock", &clock, &base, visitor);
     // Safe analog reads through the same bounded bus; never write an ENIF/XPD

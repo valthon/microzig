@@ -133,54 +133,50 @@ pub fn init_sequence(clock_cfg: clocks.Config) void {
 
 fn disable_watchdogs() void {
     switch (compatibility.chip) {
-        .esp32_c3 => wdt.disable_at_boot(),
-        // `hal.wdt` drives the esp32c3 register layout only. The esp32c6 moved the rtc watchdogs
-        // into the low power domain and has a second timer group whose watchdog the rom
-        // bootloader may have armed as well.
-        .esp32_c6, .esp32_h2 => {
+        .esp32_c3, .esp32_c6 => wdt.disable_at_boot(),
+        // `hal.wdt` is not ported to the H2. Each unlock, change and relock
+        // runs in one critical section (docs/design/esp-shared-registers.md
+        // rule 2): `init_sequence` is public and can run with interrupts live.
+        .esp32_h2 => {
             const peripherals = microzig.chip.peripherals;
-            const TIMG0 = peripherals.TIMG0;
-            const TIMG1 = peripherals.TIMG1;
             const LP_WDT = peripherals.LP_WDT;
 
             // ESP-IDF v6.1.1 esp_hal_wdt/esp32h2/include/hal/{mwdt,lpwdt}_ll.h
             // uses the same write-protect key and MWDT update latch on H2.
             const dogfood = 0x50D83AA1;
 
-            inline for (.{ TIMG0, TIMG1 }) |timg| {
+            inline for (.{ peripherals.TIMG0, peripherals.TIMG1 }) |timg| {
+                const cs = microzig.interrupt.enter_critical_section();
+                defer cs.leave();
                 timg.WDTWPROTECT.raw = dogfood;
                 timg.WDTCONFIG0.raw = 0;
                 // TIMG_WDTCONFIG0_REG latches the change on the update strobe
-                // (C6 TRM v1.2 §14.6, H2 TRM v1.2 §13.6).
-                if (compatibility.chip == .esp32_h2) {
-                    var disabled: @TypeOf(timg.WDTCONFIG0.read()) = @bitCast(@as(u32, 0));
-                    disabled.WDT_CONF_UPDATE_EN = 1;
-                    timg.WDTCONFIG0.write(disabled);
-                } else {
-                    timg.WDTCONFIG0.modify(.{ .WDT_CONF_UPDATE_EN = 1 });
-                }
+                // (H2 TRM v1.2 §13.6).
+                var disabled: @TypeOf(timg.WDTCONFIG0.read()) = @bitCast(@as(u32, 0));
+                disabled.WDT_CONF_UPDATE_EN = 1;
+                timg.WDTCONFIG0.write(disabled);
                 timg.WDTWPROTECT.raw = 0;
             }
 
-            LP_WDT.WPROTECT.raw = dogfood;
-            LP_WDT.CONFIG0.raw = 0;
-            LP_WDT.WPROTECT.raw = 0;
-
-            // C6 TRM v1.2 §15.6, register 15.9: unlike C3, SWD uses
-            // the same unlock key as the other watchdogs.
-            LP_WDT.SWD_WPROTECT.raw = dogfood;
-            if (compatibility.chip == .esp32_h2) {
-                // ESP32-H2 TRM v1.2 §14.6, RTC_WDT_SWD_CONFIG_REG mixes
-                // persistent configuration, status, and write triggers.
-                const config = LP_WDT.SWD_CONFIG.read();
-                LP_WDT.SWD_CONFIG.write(.{
-                    .SWD_AUTO_FEED_EN = config.SWD_AUTO_FEED_EN,
-                    .SWD_SIGNAL_WIDTH = config.SWD_SIGNAL_WIDTH,
-                    .SWD_DISABLE = 1,
-                });
-            } else {
-                LP_WDT.SWD_CONFIG.modify(.{ .SWD_DISABLE = 1 });
+            {
+                const cs = microzig.interrupt.enter_critical_section();
+                defer cs.leave();
+                LP_WDT.WPROTECT.raw = dogfood;
+                LP_WDT.CONFIG0.raw = 0;
+                LP_WDT.WPROTECT.raw = 0;
             }
+
+            const cs = microzig.interrupt.enter_critical_section();
+            defer cs.leave();
+            LP_WDT.SWD_WPROTECT.raw = dogfood;
+            // ESP32-H2 TRM v1.2 §14.6, RTC_WDT_SWD_CONFIG_REG mixes
+            // persistent configuration, status, and write triggers.
+            const config = LP_WDT.SWD_CONFIG.read();
+            LP_WDT.SWD_CONFIG.write(.{
+                .SWD_AUTO_FEED_EN = config.SWD_AUTO_FEED_EN,
+                .SWD_SIGNAL_WIDTH = config.SWD_SIGNAL_WIDTH,
+                .SWD_DISABLE = 1,
+            });
             LP_WDT.SWD_WPROTECT.raw = 0;
         },
     }

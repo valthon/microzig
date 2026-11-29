@@ -1,3 +1,4 @@
+const shared = @import("shared-registers");
 const std = @import("std");
 const assert = std.debug.assert;
 const builtin = @import("builtin");
@@ -1348,13 +1349,7 @@ fn clocks_phy_set_enabled_c3(enable: bool) void {
     const APB_CTRL = peripherals.APB_CTRL;
     const system_wifi_clk_wifi_bt_common_m: u32 = 0x78078F;
 
-    var wifi_clk_en = APB_CTRL.WIFI_CLK_EN.read().WIFI_CLK_EN;
-    if (enable) {
-        wifi_clk_en |= system_wifi_clk_wifi_bt_common_m;
-    } else {
-        wifi_clk_en &= ~system_wifi_clk_wifi_bt_common_m;
-    }
-    APB_CTRL.WIFI_CLK_EN.write(.{ .WIFI_CLK_EN = wifi_clk_en });
+    shared.guarded_update(microzig.interrupt, shared.VolatileWord{ .ptr = &APB_CTRL.WIFI_CLK_EN.raw }, system_wifi_clk_wifi_bt_common_m, if (enable) system_wifi_clk_wifi_bt_common_m else 0);
 }
 
 // ESP-IDF phy_init.c / phy_common.c lifecycle. The selected protocol is
@@ -1572,8 +1567,7 @@ pub fn wifi_reset_mac() callconv(.c) void {
         .esp32_h2 => @compileError("osi is not ported to ESP32-H2"),
         .esp32_c3 => {
             const APB_CTRL = peripherals.APB_CTRL;
-            APB_CTRL.WIFI_RST_EN.write(.{ .WIFI_RST = APB_CTRL.WIFI_RST_EN.read().WIFI_RST | (1 << 2) });
-            APB_CTRL.WIFI_RST_EN.write(.{ .WIFI_RST = APB_CTRL.WIFI_RST_EN.read().WIFI_RST & ~@as(u32, 1 << 2) });
+            shared.reset_pulse(microzig.interrupt, shared.VolatileWord{ .ptr = &APB_CTRL.WIFI_RST_EN.raw }, 1 << 2);
         },
         // Same as esp-radio: no MAC reset on the C6. ESP-IDF v6.0.2 pulses MODEM_SYSCON
         // RST_WIFIMAC here; association works without it.
