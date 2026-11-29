@@ -29,12 +29,20 @@ pub const wdt = @import("hal/wdt.zig");
 pub const drivers = @import("hal/drivers.zig");
 // TODO: interrupts, wifi, nfc, bt, zigbee
 
+pub const nrf_sdc = if (microzig.options.hal.ble) @import("nrf_sdc") else struct {};
+
 pub const HAL_Options = struct {
     /// Reserve the nRF52840 RADIO and TIMER3 interrupt vectors for the radio driver.
     ieee802154: bool = false,
+    /// Enable BLE on a target derived with `with_ble`.
+    /// The application must never set an interrupt line to priority 0.
+    ble: bool = false,
 };
 
 pub const default_interrupts: microzig.cpu.InterruptOptions = interrupts: {
+    // Check the target's BLE import at startup even without an explicit HAL API call.
+    if (microzig.options.hal.ble) _ = nrf_sdc;
+
     var handlers: microzig.cpu.InterruptOptions = .{
         // Required for timekeeping longer than 512 seconds.
         .RTC0 = .{ .c = time.rtc_interrupt },

@@ -18,7 +18,8 @@ pub fn build(b: *std.Build) void {
         .target = b.graph.host,
         .imports = &.{.{ .name = "radio_interface", .module = radio_interface }},
     }) });
-    b.step("test", "Run host tests for the IEEE 802.15.4 self-test").dependOn(&b.addRunArtifact(selftest).step);
+    const test_step = b.step("test", "Run host tests and firmware compile-error checks");
+    test_step.dependOn(&b.addRunArtifact(selftest).step);
 
     const mz_dep = b.dependency("microzig", .{});
     const mb = MicroBuild.init(b, mz_dep) orelse return;
@@ -30,6 +31,15 @@ pub fn build(b: *std.Build) void {
     const microbit_v2 = mb.ports.nrf5x.boards.bbc.microbit_v2;
     const nice_nano = mb.ports.nrf5x.boards.nicekeyboards.nice_nano;
     const xiao_nrf52840_sense = mb.ports.nrf5x.boards.seeed.xiao_nrf52840_sense;
+
+    const ble_without_target = mb.add_firmware(.{
+        .name = "ble-without-target",
+        .target = xiao_nrf52840_sense,
+        .optimize = optimize,
+        .root_source_file = b.path("src/compile_error/ble_without_target.zig"),
+    });
+    ble_without_target.exe.expect_errors = .{ .contains = "no module named 'nrf_sdc' available within module 'hal'" };
+    test_step.dependOn(&ble_without_target.exe.step);
 
     const available_examples = [_]Example{
         .{ .target = nrf52840_dongle, .name = "nrf52840_dongle_blinky", .file = "src/blinky.zig" },
