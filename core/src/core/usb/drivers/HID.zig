@@ -1,4 +1,6 @@
 const std = @import("std");
+const builtin = @import("builtin");
+const microzig = @import("../../../microzig.zig");
 const usb = @import("../../usb.zig");
 const assert = std.debug.assert;
 const log = std.log.scoped(.usb_hid_int_driver);
@@ -13,6 +15,23 @@ itf_string: []const u8 = "",
 poll_interval: u8,
 country_code: usb.descriptor.HID.CountryCode = .NotSupported,
 report: usb.HID_report.Finalized,
+/// Monotonic time for the keyboard's idle rate. Defaults to the HAL clock when available.
+clock_us: ?Clock = default_clock(),
+
+const Clock = *const fn (*const usb.DeviceInterface) u64;
+
+fn default_clock() ?Clock {
+    if (builtin.os.tag != .freestanding) return null;
+    const hal = microzig.hal;
+    if (hal != void and @hasDecl(hal, "time") and @hasDecl(hal.time, "get_time_since_boot"))
+        return hal_time_us;
+    return null;
+}
+
+fn hal_time_us(_: *const usb.DeviceInterface) u64 {
+    return microzig.hal.time.get_time_since_boot().to_us();
+}
+
 pub const Descriptor = extern struct {
     const desc = usb.descriptor;
 
@@ -26,6 +45,16 @@ fn has_boot_keyboard_layout(report: usb.HID_report.Finalized) bool {
     const boot_report = usb.HID_report.Finalized.boot_keyboard;
     return @sizeOf(report.in) == @sizeOf(boot_report.in) and @sizeOf(report.out) == @sizeOf(boot_report.out) and
         std.mem.eql(u8, report.descriptor, boot_report.descriptor);
+}
+
+fn validate_boot_options(comptime self: Driver, comptime runtime_report: usb.HID_report.Finalized) void {
+    if (self.subclass != .Boot) return;
+    if (self.protocol != .Boot)
+        @compileError("HID Boot subclass requires the keyboard interface protocol");
+    if (!has_boot_keyboard_layout(self.report) or !has_boot_keyboard_layout(runtime_report))
+        @compileError("HID Boot subclass requires the built-in boot keyboard report layout");
+    if (self.clock_us == null)
+        @compileError("HID Boot subclass requires a monotonic clock for SET_IDLE");
 }
 
 /// HID driver with an IN and OUT endpoint.
@@ -51,6 +80,41 @@ pub fn Runtime(report: usb.HID_report.Finalized) type {
             .ep_out = on_rx,
         };
 
+        const BootKeyboard = struct {
+            // The built-in keyboard uses the same bytes in both protocols (Appendix B.1).
+            protocol: enum(u8) { boot = 0, report = 1 } = .report,
+            clock_us: Clock,
+            idle_rate: u8,
+            next_idle_rate: ?u8 = null,
+            last_sent_us: ?u64 = null,
+            current_input: [@sizeOf(ReportIn)]u8 = @splat(0),
+            last_queued_input: [@sizeOf(ReportIn)]u8 = @splat(0),
+            has_input: bool = false,
+            input_in_flight: bool = false,
+
+            // HID 1.11 §7.2.4 expresses idle durations and the update window in 4 ms units.
+            const idle_unit_us = 4_000;
+
+            fn set_idle(self: *BootKeyboard, device: *const usb.DeviceInterface, rate: u8) void {
+                if (self.last_sent_us) |last| {
+                    const remaining = @as(u64, self.idle_rate) * idle_unit_us -| (self.clock_us(device) -| last);
+                    if (remaining > 0 and remaining < idle_unit_us) {
+                        self.next_idle_rate = rate;
+                        return;
+                    }
+                }
+                self.idle_rate = rate;
+                self.next_idle_rate = null;
+            }
+
+            fn input_due(self: *const BootKeyboard, device: *const usb.DeviceInterface) bool {
+                if (!self.has_input or !std.mem.eql(u8, &self.last_queued_input, &self.current_input)) return true;
+                if (self.idle_rate == 0) return false;
+                const last = self.last_sent_us orelse return true;
+                return self.clock_us(device) -| last >= @as(u64, self.idle_rate) * idle_unit_us;
+            }
+        };
+
         pub const class_data_len = output_reports.max_wire_len;
 
         device: *usb.DeviceInterface,
@@ -63,6 +127,7 @@ pub fn Runtime(report: usb.HID_report.Finalized) type {
         // Keep assembly separate from the last published report, which either pipe can update.
         out_partial: [class_data_len]u8,
         out_partial_len: u16,
+        boot: if (boot_layout) ?BootKeyboard else void,
 
         pub fn init(
             self: *@This(),
@@ -80,11 +145,12 @@ pub fn Runtime(report: usb.HID_report.Finalized) type {
 
         fn init_runtime(
             self: *@This(),
-            _: Driver,
+            comptime options: Driver,
             descriptor: *const Descriptor,
             device: *usb.DeviceInterface,
             packet_buffer: ?[]u8,
         ) void {
+            comptime options.validate_boot_options(report);
             log.debug("init", .{});
             self.* = .{
                 .device = device,
@@ -96,6 +162,11 @@ pub fn Runtime(report: usb.HID_report.Finalized) type {
                 .output_len = 0,
                 .out_partial = undefined,
                 .out_partial_len = 0,
+                .boot = if (!boot_layout) {} else if (options.subclass == .Boot) .{
+                    .clock_us = options.clock_us.?,
+                    // HID 1.11 §7.2.4 recommends 500 ms for keyboards.
+                    .idle_rate = 125,
+                } else null,
             };
             device.ep_listen(
                 descriptor.ep_out.endpoint.num,
@@ -105,38 +176,6 @@ pub fn Runtime(report: usb.HID_report.Finalized) type {
 
         pub fn class_request(self: *@This(), setup: *const usb.types.SetupPacket) ?[]const u8 {
             log.debug("class_request {any}", .{setup});
-            switch (setup.request_type.type) {
-                .class => {
-                    const hid_request_type: RequestType = @fromBackingInt(setup.request);
-                    switch (hid_request_type) {
-                        .SetIdle => {
-                            // TODO: https://github.com/ZigEmbeddedGroup/microzig/issues/454
-                            // The host is attempting to limit bandwidth by requesting that
-                            // the device only return report data when its values actually change,
-                            // or when the specified duration elapses. In practice, the device can
-                            // still send reports as often as it wants, but for completeness this
-                            // should be implemented eventually.
-                            //
-                            return usb.ack;
-                        },
-                        .SetProtocol => {
-                            // TODO: https://github.com/ZigEmbeddedGroup/microzig/issues/454
-                            // The device should switch the format of its reports from the boot
-                            // keyboard/mouse protocol to the format described in its report descriptor,
-                            // or vice versa.
-                            //
-                            // For now, this request is ACKed without doing anything; in practice,
-                            // the OS will request the report protocol anyway, so usually only one format is needed.
-                            // Unless the report format matches the boot protocol exactly (see ReportDescriptorKeyboard),
-                            // our device might not work in a limited BIOS environment.
-                            //
-                            return usb.ack;
-                        },
-                        else => {},
-                    }
-                },
-                else => {},
-            }
             if (setup.request_type.type == .standard and setup.request == @backingInt(usb.types.SetupRequest.get_descriptor)) {
                 const hid_desc_type: usb.descriptor.HID.CsType = @fromBackingInt(@intCast(setup.value.native() >> 8));
                 if (hid_desc_type == .HID)
@@ -159,7 +198,37 @@ pub fn Runtime(report: usb.HID_report.Finalized) type {
                 return usb.ack;
             }
 
-            return usb.nak;
+            const boot = self.boot_keyboard() orelse return usb.nak;
+            switch (request) {
+                .GetProtocol => {
+                    if (direction != .in or value != 0 or len != 1) return usb.nak;
+                    return if (boot.protocol == .boot) &.{0} else &.{1};
+                },
+                .SetProtocol => {
+                    if (direction != .out or value > 1 or len != 0) return usb.nak;
+                    boot.protocol = if (value == 0) .boot else .report;
+                    return usb.ack;
+                },
+                .GetIdle => {
+                    if (direction != .in or value != 0 or len != 1) return usb.nak;
+                    return std.mem.asBytes(&boot.idle_rate);
+                },
+                .SetIdle => {
+                    if (direction != .out or @as(u8, @truncate(value)) != 0 or len != 0) return usb.nak;
+                    const rate: u8 = @intCast(value >> 8);
+                    boot.set_idle(self.device, rate);
+                    return usb.ack;
+                },
+                .GetReport => {
+                    if (direction != .in or len == 0) return usb.nak;
+                    return switch (value) {
+                        0x0100 => &boot.current_input,
+                        0x0200 => &self.output,
+                        else => usb.nak,
+                    };
+                },
+                else => return usb.nak,
+            }
         }
 
         pub fn class_data(self: *@This(), setup: *const usb.types.SetupPacket, data: []const u8) bool {
@@ -181,8 +250,23 @@ pub fn Runtime(report: usb.HID_report.Finalized) type {
             return if (output_reports.numbered) first_byte else 0;
         }
 
+        fn boot_keyboard(self: *@This()) ?*BootKeyboard {
+            if (comptime !boot_layout) return null;
+            return if (self.boot) |*boot| boot else null;
+        }
+
         pub fn on_tx_ready(self: *@This(), ep: usb.types.Endpoint.Num) void {
             log.debug("tx ready ({t})", .{ep});
+            if (self.boot_keyboard()) |boot| {
+                if (boot.input_in_flight) {
+                    boot.input_in_flight = false;
+                    boot.last_sent_us = boot.clock_us(self.device);
+                    if (boot.next_idle_rate) |rate| {
+                        boot.idle_rate = rate;
+                        boot.next_idle_rate = null;
+                    }
+                }
+            }
             self.tx_ready.store(true, .seq_cst);
         }
 
@@ -238,10 +322,17 @@ pub fn Runtime(report: usb.HID_report.Finalized) type {
         }
 
         /// Returns true when the whole input report is queued.
+        /// For the boot keyboard, every call updates the current input for GET_REPORT.
+        /// Call each poll to service the idle rate, measured from interrupt IN completion dispatch.
         pub fn send_report(self: *@This(), rep: *const ReportIn) bool {
             const bytes = std.mem.asBytes(rep);
             if (bytes.len == 0) return false;
+            const boot = self.boot_keyboard();
+            if (boot) |keyboard| @memcpy(&keyboard.current_input, bytes);
             if (!self.tx_ready.load(.seq_cst)) return false;
+            if (boot) |keyboard| {
+                if (!keyboard.input_due(self.device)) return false;
+            }
 
             self.tx_ready.store(false, .seq_cst);
 
@@ -255,6 +346,11 @@ pub fn Runtime(report: usb.HID_report.Finalized) type {
             if (len == 0) self.tx_ready.store(true, .seq_cst);
             log.debug("queued {} of {} report bytes", .{ len, bytes.len });
             if (len != bytes.len) return false;
+            if (boot) |keyboard| {
+                @memcpy(&keyboard.last_queued_input, bytes);
+                keyboard.has_input = true;
+                keyboard.input_in_flight = true;
+            }
             return true;
         }
 
@@ -290,6 +386,7 @@ pub fn driver_info(
     comptime device_capabilities: usb.DeviceCapabilities,
     alloc: *usb.DescriptorAllocator,
 ) usb.DriverInfo(Descriptor) {
+    comptime self.validate_boot_options(self.report);
     const HidRuntime = Runtime(self.report);
     const out_packet_size = @min(
         @max(@sizeOf(self.report.out), HidRuntime.class_data_len),

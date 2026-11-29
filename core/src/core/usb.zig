@@ -808,6 +808,7 @@ const TestDevice = struct {
     listened: usize = 0,
     read_calls: usize = 0,
     last_listened_len: types.PacketLength = 0,
+    now_us: u64 = 0,
     written: usize = 0,
     /// The most an endpoint takes in one write, and what the last write was given credit for.
     packet_size: types.PacketLength = 64,
@@ -851,6 +852,11 @@ const TestDevice = struct {
         table.ep_set_stall = ep_set_stall;
         break :blk table;
     };
+
+    fn read_time_us(itf: *const DeviceInterface) u64 {
+        const dev: *const TestDevice = @fieldParentPtr("interface", itf);
+        return dev.now_us;
+    }
 
     fn from(itf: *DeviceInterface) *TestDevice {
         return @fieldParentPtr("interface", itf);
@@ -1309,6 +1315,7 @@ const TestHidController = DeviceController(test_options(), &.{test_configuration
         .protocol = .Boot,
         .poll_interval = 1,
         .report = HID_report.Finalized.boot_keyboard,
+        .clock_us = TestDevice.read_time_us,
     },
 })});
 
@@ -1326,6 +1333,230 @@ test "the controller's HID runtime can be passed to a helper using the public ty
     var ctl: TestHidController = .init;
     ctl.on_setup_req(&dev.interface, &test_set_configuration(1));
     try std.testing.expect(helpers.send_key(&ctl.drivers().?.hid));
+}
+
+fn test_hid_request(
+    dev: *TestDevice,
+    ctl: *TestHidController,
+    request: u8,
+    direction: types.Dir,
+    value: u16,
+    length: u16,
+) void {
+    var setup = test_data_request(request, length);
+    setup.request_type.direction = direction;
+    setup.value = .from(value);
+    dev.control.setup(&setup);
+    ctl.on_setup_req(&dev.interface, &setup);
+}
+
+test "boot keyboard selects and reports the protocol and accepts a control LED report" {
+    var dev: TestDevice = .{ .interface = .{ .vtable = &TestDevice.vtable_control_out } };
+    var ctl: TestHidController = .init;
+    ctl.on_setup_req(&dev.interface, &test_set_configuration(1));
+    const hid = &ctl.drivers().?.hid;
+
+    test_hid_request(&dev, &ctl, 0x03, .in, 0, 1); // GET_PROTOCOL
+    try std.testing.expect(!dev.control.needs_stall());
+    try std.testing.expectEqualSlices(u8, &.{1}, dev.last_written_data[0..dev.last_written_len]);
+    test_hid_request(&dev, &ctl, 0x0b, .out, 0, 0); // SET_PROTOCOL boot
+    try std.testing.expect(!dev.control.needs_stall());
+    test_hid_request(&dev, &ctl, 0x03, .in, 0, 1);
+    try std.testing.expectEqualSlices(u8, &.{0}, dev.last_written_data[0..dev.last_written_len]);
+    var input = std.mem.zeroes(@TypeOf(hid.*).ReportIn);
+    input.keys[0] = .a;
+    try std.testing.expect(hid.send_report(&input));
+    try std.testing.expectEqualSlices(u8, &.{ 0, 0, 4, 0, 0, 0, 0, 0 }, dev.last_written_data[0..dev.last_written_len]);
+    ctl.on_buffer(&dev.interface, comptime TestHidController.config_descriptor.drv.hid.ep_in.endpoint);
+
+    const before_report = dev.written;
+    test_hid_request(&dev, &ctl, 0x09, .out, 0x0200, 1); // SET_REPORT(Output)
+    try std.testing.expect(!dev.control.needs_stall());
+    try std.testing.expectEqual(before_report, dev.written);
+    try std.testing.expect(hid.receive_report() == null);
+    try std.testing.expect(dev.control.out_packet());
+    dev.rx_packet = "";
+    ctl.on_buffer(&dev.interface, .out(.ep0));
+    try std.testing.expect(dev.control.needs_stall());
+    try std.testing.expect(hid.receive_report() == null);
+
+    test_hid_request(&dev, &ctl, 0x09, .out, 0x0200, 1);
+    try std.testing.expect(dev.control.out_packet());
+    try std.testing.expectEqual(before_report, dev.written);
+    dev.rx_packet = &.{0x02}; // Caps Lock
+    ctl.on_buffer(&dev.interface, .out(.ep0));
+    try std.testing.expect(!dev.control.needs_stall());
+    try std.testing.expectEqual(before_report + 1, dev.written);
+    try std.testing.expectEqual(0, dev.last_written_len);
+    const output = hid.receive_report() orelse return error.MissingReport;
+    try std.testing.expect(output.led.caps_lock);
+    try std.testing.expect(!output.led.num_lock);
+    try std.testing.expect(hid.receive_report() == null);
+    test_hid_request(&dev, &ctl, 0x01, .in, 0x0200, 1); // GET_REPORT(Output)
+    try std.testing.expect(!dev.control.needs_stall());
+    try std.testing.expectEqualSlices(u8, &.{0x02}, dev.last_written_data[0..dev.last_written_len]);
+
+    dev.rx_packet = &.{0x01}; // Num Lock through interrupt OUT
+    ctl.on_buffer(&dev.interface, comptime TestHidController.config_descriptor.drv.hid.ep_out.endpoint);
+    const interrupt_output = hid.receive_report() orelse return error.MissingReport;
+    try std.testing.expect(interrupt_output.led.num_lock);
+    try std.testing.expect(!interrupt_output.led.caps_lock);
+
+    test_hid_request(&dev, &ctl, 0x0b, .out, 1, 0);
+    try std.testing.expect(!dev.control.needs_stall());
+    test_hid_request(&dev, &ctl, 0x03, .in, 0, 1);
+    try std.testing.expectEqualSlices(u8, &.{1}, dev.last_written_data[0..dev.last_written_len]);
+
+    test_hid_request(&dev, &ctl, 0x09, .out, 0x0200, 1); // SET_REPORT in report protocol
+    try std.testing.expect(dev.control.out_packet());
+    dev.rx_packet = &.{0x02};
+    ctl.on_buffer(&dev.interface, .out(.ep0));
+    try std.testing.expect(!dev.control.needs_stall());
+    const report_output = hid.receive_report() orelse return error.MissingReport;
+    try std.testing.expect(report_output.led.caps_lock);
+
+    test_hid_request(&dev, &ctl, 0x0b, .out, 0, 0);
+    ctl.on_bus_reset(&dev.interface);
+    ctl.on_setup_req(&dev.interface, &test_set_configuration(1));
+    test_hid_request(&dev, &ctl, 0x03, .in, 0, 1);
+    try std.testing.expectEqualSlices(u8, &.{1}, dev.last_written_data[0..dev.last_written_len]);
+    try std.testing.expect(ctl.drivers().?.hid.receive_report() == null);
+}
+
+test "boot keyboard preserves its LED report after malformed interrupt OUT packets" {
+    var dev: TestDevice = .{};
+    var ctl: TestHidController = .init;
+    ctl.on_setup_req(&dev.interface, &test_set_configuration(1));
+    const hid = &ctl.drivers().?.hid;
+    const out_ep = comptime TestHidController.config_descriptor.drv.hid.ep_out.endpoint;
+
+    dev.rx_packet = &.{0x02}; // A valid Caps Lock report is waiting for the application.
+    ctl.on_buffer(&dev.interface, out_ep);
+    const listened = dev.listened;
+    for ([_][]const u8{ &.{ 0x01, 0x00 }, "" }, 1..) |packet, i| {
+        dev.rx_packet = packet;
+        ctl.on_buffer(&dev.interface, out_ep);
+        try std.testing.expectEqual(listened + i, dev.listened);
+        test_hid_request(&dev, &ctl, 0x01, .in, 0x0200, 1); // GET_REPORT(Output)
+        try std.testing.expect(!dev.control.needs_stall());
+        try std.testing.expectEqualSlices(u8, &.{0x02}, dev.last_written_data[0..dev.last_written_len]);
+    }
+    const output = hid.receive_report() orelse return error.MissingReport;
+    try std.testing.expect(output.led.caps_lock);
+    try std.testing.expect(!output.led.num_lock);
+    try std.testing.expect(hid.receive_report() == null);
+}
+
+test "boot keyboard applies the requested idle duration to unchanged input" {
+    var dev: TestDevice = .{};
+    var ctl: TestHidController = .init;
+    ctl.on_setup_req(&dev.interface, &test_set_configuration(1));
+    const hid = &ctl.drivers().?.hid;
+    const in_ep = comptime TestHidController.config_descriptor.drv.hid.ep_in.endpoint;
+    var input = std.mem.zeroes(@TypeOf(hid.*).ReportIn);
+
+    test_hid_request(&dev, &ctl, 0x02, .in, 0, 1); // GET_IDLE
+    try std.testing.expect(!dev.control.needs_stall());
+    try std.testing.expectEqualSlices(u8, &.{125}, dev.last_written_data[0..dev.last_written_len]);
+    test_hid_request(&dev, &ctl, 0x0a, .out, 0x0200, 0); // SET_IDLE(8 ms)
+    try std.testing.expect(!dev.control.needs_stall());
+    test_hid_request(&dev, &ctl, 0x02, .in, 0, 1);
+    try std.testing.expectEqualSlices(u8, &.{2}, dev.last_written_data[0..dev.last_written_len]);
+
+    try std.testing.expect(hid.send_report(&input));
+    dev.now_us = 1_000;
+    ctl.on_buffer(&dev.interface, in_ep);
+    const writes = dev.written;
+    dev.now_us = 8_999;
+    try std.testing.expect(!hid.send_report(&input));
+    try std.testing.expectEqual(writes, dev.written);
+    test_hid_request(&dev, &ctl, 0x0a, .out, 0, 0); // Late SET_IDLE(0) takes effect after the repeat.
+    try std.testing.expect(!dev.control.needs_stall());
+    dev.now_us = 9_000;
+    try std.testing.expect(hid.send_report(&input));
+    ctl.on_buffer(&dev.interface, in_ep);
+    test_hid_request(&dev, &ctl, 0x02, .in, 0, 1);
+    try std.testing.expectEqualSlices(u8, &.{0}, dev.last_written_data[0..dev.last_written_len]);
+    dev.now_us += 1_000_000;
+    try std.testing.expect(!hid.send_report(&input));
+    input.keys[0] = .a;
+    try std.testing.expect(hid.send_report(&input));
+    try std.testing.expectEqualSlices(u8, &.{ 0, 0, 4, 0, 0, 0, 0, 0 }, dev.last_written_data[0..dev.last_written_len]);
+    test_hid_request(&dev, &ctl, 0x01, .in, 0x0100, 8); // GET_REPORT(Input)
+    try std.testing.expect(!dev.control.needs_stall());
+    try std.testing.expectEqualSlices(u8, &.{ 0, 0, 4, 0, 0, 0, 0, 0 }, dev.last_written_data[0..dev.last_written_len]);
+}
+
+test "boot keyboard GET_REPORT sees a key release while interrupt IN is busy" {
+    var dev: TestDevice = .{};
+    var ctl: TestHidController = .init;
+    ctl.on_setup_req(&dev.interface, &test_set_configuration(1));
+    const hid = &ctl.drivers().?.hid;
+    const in_ep = comptime TestHidController.config_descriptor.drv.hid.ep_in.endpoint;
+    var input = std.mem.zeroes(@TypeOf(hid.*).ReportIn);
+    input.keys[0] = .a;
+    try std.testing.expect(hid.send_report(&input));
+    const writes = dev.written;
+
+    input.keys[0] = .reserved;
+    try std.testing.expect(!hid.send_report(&input));
+    try std.testing.expectEqual(writes, dev.written);
+    test_hid_request(&dev, &ctl, 0x01, .in, 0x0100, 8); // GET_REPORT(Input)
+    try std.testing.expect(!dev.control.needs_stall());
+    try std.testing.expectEqualSlices(u8, std.mem.asBytes(&input), dev.last_written_data[0..dev.last_written_len]);
+
+    // The release still counts as a change against the key-down packet on interrupt IN.
+    ctl.on_buffer(&dev.interface, in_ep);
+    try std.testing.expect(hid.send_report(&input));
+    try std.testing.expectEqualSlices(u8, std.mem.asBytes(&input), dev.last_written_data[0..dev.last_written_len]);
+    ctl.on_buffer(&dev.interface, in_ep);
+    try std.testing.expect(!hid.send_report(&input));
+}
+
+test "boot keyboard stalls invalid class requests at SETUP" {
+    var dev: TestDevice = .{ .interface = .{ .vtable = &TestDevice.vtable_control_out } };
+    var ctl: TestHidController = .init;
+    ctl.on_setup_req(&dev.interface, &test_set_configuration(1));
+    const cases: []const struct { request: u8, direction: types.Dir, value: u16, length: u16 } = &.{
+        .{ .request = 0x0b, .direction = .out, .value = 2, .length = 0 },
+        .{ .request = 0x03, .direction = .out, .value = 0, .length = 1 },
+        .{ .request = 0x0a, .direction = .out, .value = 0x0401, .length = 0 },
+        .{ .request = 0x02, .direction = .in, .value = 1, .length = 1 },
+        .{ .request = 0x09, .direction = .out, .value = 0x0300, .length = 1 },
+        .{ .request = 0x09, .direction = .out, .value = 0x0200, .length = 0 },
+    };
+    for (cases) |case| {
+        test_hid_request(&dev, &ctl, case.request, case.direction, case.value, case.length);
+        try std.testing.expect(dev.control.needs_stall());
+    }
+}
+
+test "boot keyboard on a legacy HAL acknowledges SET_REPORT and accepts LEDs on interrupt OUT" {
+    var dev: TestDevice = .{};
+    var ctl: TestHidController = .init;
+    ctl.on_setup_req(&dev.interface, &test_set_configuration(1));
+    const hid = &ctl.drivers().?.hid;
+    const written = dev.written;
+    const listened = dev.listened;
+
+    test_hid_request(&dev, &ctl, 0x09, .out, 0x0200, 1);
+    try std.testing.expect(!dev.control.needs_stall());
+    try std.testing.expectEqual(written + 1, dev.written);
+    try std.testing.expectEqual(0, dev.last_written_len);
+    try std.testing.expectEqual(listened, dev.listened);
+    try std.testing.expect(!dev.control.out_packet());
+    try std.testing.expect(hid.receive_report() == null);
+
+    dev.rx_packet = &.{0x02}; // Caps Lock
+    ctl.on_buffer(&dev.interface, comptime TestHidController.config_descriptor.drv.hid.ep_out.endpoint);
+    try std.testing.expectEqual(listened + 1, dev.listened);
+    const output = hid.receive_report() orelse return error.MissingReport;
+    try std.testing.expect(output.led.caps_lock);
+    try std.testing.expect(hid.receive_report() == null);
+
+    test_hid_request(&dev, &ctl, 0x01, .in, 0x0200, 1); // GET_REPORT(Output)
+    try std.testing.expect(!dev.control.needs_stall());
+    try std.testing.expectEqualSlices(u8, &.{0x02}, dev.last_written_data[0..dev.last_written_len]);
 }
 
 test "HID send reports a refused or partial write and waits only for queued bytes" {
@@ -1517,6 +1748,11 @@ test "HID receive drops a short report and rearms for the next one" {
     ctl.on_setup_req(&dev.interface, &test_set_configuration(1));
     const hid = &ctl.drivers().?.hid;
 
+    const unsupported = test_data_request(0x0b, 0);
+    dev.control.setup(&unsupported);
+    ctl.on_setup_req(&dev.interface, &unsupported);
+    try std.testing.expect(dev.control.needs_stall());
+
     dev.rx_packet = &.{1};
     ctl.on_buffer(&dev.interface, ep_out);
     try std.testing.expect(hid.receive_report() == null);
@@ -1612,6 +1848,35 @@ test "HID controller accepts a descriptor with all 255 report IDs" {
     direct.on_rx(ep_out.num);
     const interrupt: WireReport = direct.receive_report() orelse return error.MissingReport;
     try std.testing.expectEqual(WireReport{ .id = 255, .value = 44 }, interrupt);
+}
+
+test "boot keyboard accepts byte arrays with the built-in descriptor" {
+    const options: drivers.HID_Interrupt = .{
+        .subclass = .Boot,
+        .protocol = .Boot,
+        .poll_interval = 1,
+        .report = .{
+            .descriptor = HID_report.Finalized.boot_keyboard.descriptor,
+            .in = [8]u8,
+            .out = [1]u8,
+        },
+        .clock_us = TestDevice.read_time_us,
+    };
+    const Controller = DeviceController(test_options(), &.{test_configuration(.{ .hid = options })});
+    const ep_out = comptime Controller.config_descriptor.drv.hid.ep_out.endpoint;
+    var dev: TestDevice = .{};
+    var ctl: Controller = .init;
+    ctl.on_setup_req(&dev.interface, &test_set_configuration(1));
+    const hid = &ctl.drivers().?.hid;
+
+    const input = [8]u8{ 0, 0, 4, 0, 0, 0, 0, 0 };
+    try std.testing.expect(hid.send_report(&input));
+    try std.testing.expectEqualSlices(u8, &input, dev.last_written_data[0..dev.last_written_len]);
+
+    const leds = [1]u8{2};
+    dev.rx_packet = &leds;
+    ctl.on_buffer(&dev.interface, ep_out);
+    try std.testing.expectEqual(leds, hid.receive_report() orelse return error.MissingReport);
 }
 
 const test_large_hid_options: drivers.HID_Interrupt = blk: {

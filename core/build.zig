@@ -38,4 +38,59 @@ pub fn build(b: *std.Build) !void {
         }),
     });
     test_step.dependOn(&b.addRunArtifact(mpu_tests).step);
+
+    const hid_configs = b.addWriteFiles();
+    const invalid_options = [_]struct { change: []const u8, diagnostic: []const u8 }{
+        .{ .change = "opts.report.in = [7]u8;", .diagnostic = "HID Boot subclass requires the built-in boot keyboard report layout" },
+        .{ .change = "opts.clock_us = null;", .diagnostic = "HID Boot subclass requires a monotonic clock for SET_IDLE" },
+        .{ .change = "opts.protocol = .NoneRequired;", .diagnostic = "HID Boot subclass requires the keyboard interface protocol" },
+    };
+    const entry_points = [_]struct { name: []const u8, code: []const u8 }{
+        .{ .name = "driver-info", .code =
+        \\comptime {
+        \\    var alloc: usb.DescriptorAllocator = .init(true, &.{});
+        \\    _ = options.driver_info(.{ .max_packet_size0 = 64, .max_packet_size = 64 }, &alloc);
+        \\}
+        },
+        .{ .name = "init", .code =
+        \\var runtime: usb.drivers.HID_Interrupt.Runtime(options.report) = undefined;
+        \\runtime.init(options, undefined, undefined);
+        },
+        .{ .name = "init-with-alloc", .code =
+        \\var runtime: usb.drivers.HID_Interrupt.Runtime(options.report) = undefined;
+        \\runtime.init_with_alloc(options, undefined, undefined, null);
+        },
+    };
+    for (entry_points) |entry| {
+        for (invalid_options, 0..) |invalid_option, index| {
+            const name = b.fmt("invalid-usb-hid-boot-{s}-{d}", .{ entry.name, index });
+            const invalid = b.addObject(.{
+                .name = name,
+                .root_module = b.createModule(.{
+                    .root_source_file = hid_configs.add(b.fmt("{s}.zig", .{name}), b.fmt(
+                        \\const usb = @import("microzig").core.usb;
+                        \\fn clock(_: *const usb.DeviceInterface) u64 {{ return 0; }}
+                        \\export fn validate() void {{
+                        \\    const options = comptime blk: {{
+                        \\        var opts: usb.drivers.HID_Interrupt = .{{
+                        \\            .subclass = .Boot,
+                        \\            .protocol = .Boot,
+                        \\            .poll_interval = 1,
+                        \\            .report = .boot_keyboard,
+                        \\            .clock_us = clock,
+                        \\        }};
+                        \\        {s}
+                        \\        break :blk opts;
+                        \\    }};
+                        \\    {s}
+                        \\}}
+                    , .{ invalid_option.change, entry.code })),
+                    .target = b.graph.host,
+                    .imports = &.{.{ .name = "microzig", .module = unit_tests.root_module }},
+                }),
+            });
+            invalid.expect_errors = .{ .contains = invalid_option.diagnostic };
+            test_step.dependOn(&invalid.step);
+        }
+    }
 }
