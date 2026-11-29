@@ -5,6 +5,7 @@
     .dependencies = .{
         .@"microzig/build-internals" = .{ .path = "../../../build-internals" },
         .regz = .{ .path = "../../../tools/regz", .lazy = true },
+        .foundationlibc = .{ .path = "../../../modules/foundation-libc", .lazy = true },
         .nrfx = .{
             .url = "https://github.com/NordicSemiconductor/nrfx/archive/refs/tags/v3.11.0.tar.gz",
             .hash = "N-V-__8AABC-kgxbmC3Prd8fgisfbLs1giU34ofX1vz9bwaA",

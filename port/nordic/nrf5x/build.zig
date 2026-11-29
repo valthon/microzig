@@ -275,6 +275,7 @@ fn ble_bindings(b: *std.Build, target: std.Build.ResolvedTarget) error{LazyDepen
     const sdk = b.dependencyLazy("sdk-nrfxlib", .{}) catch null;
     const nrfx = b.dependencyLazy("nrfx-ble", .{}) catch null;
     const cmsis = b.dependencyLazy("cmsis", .{}) catch null;
+    const libc = b.lazyDependency("foundationlibc", .{}) orelse return error.LazyDependencyNeeded;
 
     const nrfxlib = sdk orelse return error.LazyDependencyNeeded;
     const mdk = nrfx orelse return error.LazyDependencyNeeded;
@@ -288,7 +289,7 @@ fn ble_bindings(b: *std.Build, target: std.Build.ResolvedTarget) error{LazyDepen
         .link_libc = false,
     });
     translate.addIncludePath(headers);
-    translate.addIncludePath(b.path("../../../modules/foundation-libc/include"));
+    translate.addIncludePath(libc.path("include"));
     translate.addIncludePath(cmsis_core.path("CMSIS/Core/Include"));
     translate.addIncludePath(mdk.path(""));
     translate.addIncludePath(mdk.path("templates"));
