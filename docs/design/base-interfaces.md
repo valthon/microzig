@@ -123,6 +123,8 @@ DMA for a one-byte RX operation with zero or one TX byte. Read vectors are
 validated before any chunk starts. Nordic's anomaly 58 workaround requires
 an unused PPI channel and an unused GPIOTE channel, which this adapter
 does not reserve. [nRF52832 Revision 3 Errata, anomaly 58](https://docs.nordicsemi.com/r/bundle/errata_nrf52832_rev3/page/err/nrf52832/rev3/latest/err_832.html?contentId=biq9IinNiCDwkuI15k6nMw)
+Concrete SPIM transfers also balance a one-byte DMA tail, including when
+one direction runs out of bytes before the other.
 They reject caller vectors and chunks that overlap staging. Keep writable chunks
 disjoint from their vector descriptors. A pending STOP reserves the staging used by
 that transfer until release on the original bus, even if the adapter's binding changes.
@@ -270,7 +272,6 @@ A hardware abort ends a STOP wait even if no STOP was observed.
 - `port/espressif/esp/src/hal/spi.zig:SPI.wait_for_transfer_blocking` has no software deadline.
 - `port/raspberrypi/rp2xxx/src/hal/spi.zig:SPI.writev_blocking` and `SPI.readv_blocking` wait without software deadlines.
 - `port/nordic/nrf5x/src/hal/drivers.zig:SPI_Device` uses incompatible HAL signatures in its concrete read/write helpers. ([#76](https://github.com/valthon/microzig/issues/76))
-- `port/nordic/nrf5x/src/hal/spim.zig:SPIM.inner_tx_rx` can slice past an exhausted direction on a later DMA chunk, including when a one-way transfer spans multiple chunks. ([#76](https://github.com/valthon/microzig/issues/76))
 - `port/wch/ch32v/src/hals/spi.zig:SPI.write_dma` waits for DMA without a deadline and uses an incrementing RX slice over a one-byte dummy, which can overwrite adjacent stack bytes. ([#78](https://github.com/valthon/microzig/issues/78))
 - `port/wch/ch32v/src/hals/spi.zig:SPI.read_dma` waits for DMA without a deadline and uses an incrementing TX slice over a one-byte dummy, which can transmit adjacent stack bytes. ([#78](https://github.com/valthon/microzig/issues/78))
 - `port/wch/ch32v/src/hals/i2c.zig:I2C.write_dma` and `I2C.read_dma` also wait for DMA completion without a deadline. ([#78](https://github.com/valthon/microzig/issues/78))

@@ -323,15 +323,16 @@ pub const SPIM = enum(u1) {
         // Chunkify into slices that fit in the max length for a DMA transfer
         const xfer_len = @max(write_data.len, read_data.len);
         var offset: usize = 0;
-        while (offset < xfer_len) : (offset += EASY_DMA_SIZE) {
-            const rx_chunk_start = offset;
-            const rx_chunk_end = @min(offset + EASY_DMA_SIZE, read_data.len);
-            const rx_chunk = read_data[rx_chunk_start..rx_chunk_end];
-
-            const tx_chunk_start = offset;
-            const tx_chunk_end = @min(offset + EASY_DMA_SIZE, write_data.len);
-            const tx_chunk = write_data[tx_chunk_start..tx_chunk_end];
+        while (offset < xfer_len) {
+            const remaining = xfer_len - offset;
+            var count: usize = @min(remaining, EASY_DMA_SIZE);
+            // Nordic anomaly 58: avoid a one-byte RX remainder, including
+            // when TX continues beyond RX. Balance a one-byte bus tail too.
+            if (remaining - count == 1 or read_data.len -| offset == count + 1) count -= 1;
+            const rx_chunk = dma_chunk(read_data, offset, count);
+            const tx_chunk = dma_chunk(write_data, offset, count);
             try spi.inner_tx_rx_chunk(tx_chunk, rx_chunk, deadline, null);
+            offset += count;
         }
     }
 
@@ -390,4 +391,9 @@ fn dma_ranges_overlap(a: []const u8, b: []const u8) bool {
     const a_start = @intFromPtr(a.ptr);
     const b_start = @intFromPtr(b.ptr);
     return if (a_start <= b_start) b_start - a_start < a.len else a_start - b_start < b.len;
+}
+
+fn dma_chunk(data: anytype, offset: usize, limit: usize) @TypeOf(data) {
+    const start = @min(offset, data.len);
+    return data[start..][0..@min(limit, data.len - start)];
 }

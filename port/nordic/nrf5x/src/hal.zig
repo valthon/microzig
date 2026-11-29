@@ -439,6 +439,40 @@ pub const serial_test = if (serial_fixture) struct {
     }
 } else struct {};
 
+test "SPIM balances concrete DMA tails for reads, writes and asymmetric transfers" {
+    const fake = serial_test;
+    const spi = spim.num(0);
+    var rx: [65_536]u8 = undefined;
+    var tx: [65_537]u8 = undefined;
+
+    const Method = enum { read, readv, tx_exhausted, tx_continues, write };
+    inline for (std.enums.values(Method)) |method| {
+        fake.reset(.spim);
+        switch (method) {
+            .read => try spi.read_blocking(&rx, null),
+            .readv => try spi.readv_blocking(&.{&rx}, null),
+            .tx_exhausted => try spi.transceive_blocking("w", &rx, null),
+            .tx_continues => try spi.transceive_blocking(&tx, &rx, null),
+            .write => try spi.write_blocking(tx[0..rx.len], null),
+        }
+        try std.testing.expectEqual(@as(usize, 2), fake.bus.spim_starts);
+        const first = fake.bus.spim_chunks[0];
+        const last = fake.bus.spim_chunks[1];
+        try std.testing.expectEqual(@as(u16, switch (method) {
+            .read, .readv => 0,
+            .tx_exhausted => 1,
+            .tx_continues, .write => 65_534,
+        }), first.tx);
+        try std.testing.expectEqual(@as(u16, switch (method) {
+            .tx_continues => 3,
+            .write => 2,
+            else => 0,
+        }), last.tx);
+        try std.testing.expectEqual(@as(u16, if (method == .write) 0 else 65_534), first.rx);
+        try std.testing.expectEqual(@as(u16, if (method == .write) 0 else 2), last.rx);
+    }
+}
+
 test "SPIM decides transfer timeout using the END observation sample" {
     const fake = serial_test;
     fake.reset(.spim);
