@@ -271,7 +271,6 @@ A hardware abort ends a STOP wait even if no STOP was observed.
 - `port/nordic/nrf5x/src/hal/drivers.zig:I2C_DatagramDevice.writev_then_readv` discards the configured timeout. ([#76](https://github.com/valthon/microzig/issues/76))
 - `port/espressif/esp/src/hal/spi.zig:SPI.wait_for_transfer_blocking` has no software deadline.
 - `port/raspberrypi/rp2xxx/src/hal/spi.zig:SPI.writev_blocking` and `SPI.readv_blocking` wait without software deadlines.
-- `port/nordic/nrf5x/src/hal/drivers.zig:SPI_Device` uses incompatible HAL signatures in its concrete read/write helpers. ([#76](https://github.com/valthon/microzig/issues/76))
 - `port/wch/ch32v/src/hals/spi.zig:SPI.write_dma` waits for DMA without a deadline and uses an incrementing RX slice over a one-byte dummy, which can overwrite adjacent stack bytes. ([#78](https://github.com/valthon/microzig/issues/78))
 - `port/wch/ch32v/src/hals/spi.zig:SPI.read_dma` waits for DMA without a deadline and uses an incrementing TX slice over a one-byte dummy, which can transmit adjacent stack bytes. ([#78](https://github.com/valthon/microzig/issues/78))
 - `port/wch/ch32v/src/hals/i2c.zig:I2C.write_dma` and `I2C.read_dma` also wait for DMA completion without a deadline. ([#78](https://github.com/valthon/microzig/issues/78))

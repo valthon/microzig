@@ -36,6 +36,10 @@ pub const drivers = @import("hal/drivers.zig");
 comptime {
     // Firmware builds also instantiate the methods against target register definitions.
     if (@hasDecl(microzig, "drivers") and compatibility.chip != .nrf51) {
+        _ = &drivers.SPI_Device.write;
+        _ = &drivers.SPI_Device.writev;
+        _ = &drivers.SPI_Device.read;
+        _ = &drivers.SPI_Device.readv;
         _ = &drivers.SPI_Device.datagram_device;
         _ = &i2cdma.I2C.read_blocking;
         _ = &i2cdma.I2C.writev_blocking;
@@ -438,6 +442,32 @@ pub const serial_test = if (serial_fixture) struct {
         }
     }
 } else struct {};
+
+test "concrete SPI adapter keeps its timeout across scalar, vectored and erased calls" {
+    const fake = serial_test;
+    var adapter = drivers.SPI_Device.init(spim.num(0), null);
+    adapter.timeout = .from_us(100);
+    var rx: [1]u8 = undefined;
+    const Method = enum { write, writev, read, readv, erased_write, erased_read };
+    inline for (std.enums.values(Method)) |method| {
+        fake.reset(.spim);
+        fake.bus.spim_complete_at = 300;
+        const result = switch (method) {
+            .write => adapter.write("w"),
+            .writev => adapter.writev(&.{"w"}),
+            .read => adapter.read(&rx),
+            .readv => adapter.readv(&.{&rx}),
+            .erased_write => adapter.datagram_device().write("w"),
+            .erased_read => adapter.datagram_device().read(&rx),
+        };
+        try std.testing.expectError(error.Timeout, result);
+        try std.testing.expectEqual(@as(usize, 1), fake.bus.spim_starts);
+        try std.testing.expect(fake.bus.spim_stop_at != null);
+        try std.testing.expectEqual(@as(u32, 1), fake.spi.EVENTS_STOPPED.raw);
+        try std.testing.expectEqual(@as(u32, 1), fake.spi.EVENTS_END.raw);
+        try std.testing.expectEqual(.Enabled, fake.spi.ENABLE.read().ENABLE);
+    }
+}
 
 test "SPIM balances concrete DMA tails for reads, writes and asymmetric transfers" {
     const fake = serial_test;

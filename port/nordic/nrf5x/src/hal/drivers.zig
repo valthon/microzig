@@ -342,20 +342,20 @@ pub const SPI_Device = struct {
     }
 
     pub fn write(dev: SPI_Device, tx: []const u8) !void {
-        return dev.bus.write_blocking(u8, tx);
+        return dev.bus.write_blocking(tx, dev.timeout);
     }
 
     pub fn writev(dev: SPI_Device, datagrams: []const []const u8) !void {
-        return dev.bus.writev_blocking(u8, datagrams);
+        return dev.bus.writev_blocking(datagrams, dev.timeout);
     }
 
     pub fn read(dev: SPI_Device, rx: []u8) !usize {
-        dev.bus.read_blocking(u8, rx);
+        try dev.bus.read_blocking(rx, dev.timeout);
         return rx.len;
     }
 
-    pub fn readv(dev: SPI_Device, datagrams: []const []const u8) !usize {
-        dev.bus.readv_blocking(u8, datagrams);
+    pub fn readv(dev: SPI_Device, datagrams: []const []u8) !usize {
+        try dev.bus.readv_blocking(datagrams, dev.timeout);
         return microzig.utilities.SliceVector([]u8).init(datagrams).size();
     }
 
