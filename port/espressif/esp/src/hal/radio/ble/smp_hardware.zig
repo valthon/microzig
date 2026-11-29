@@ -3,7 +3,7 @@
 const std = @import("std");
 const ecc = @import("../../ecc.zig");
 const osi = @import("../osi.zig");
-const smp = @import("smp.zig");
+const smp = @import("microzig").drivers.ble.smp;
 const c = smp.crypto;
 pub const crypto: smp.Crypto = .{ .random_fn = random, .key_pair_fn = key_pair, .dh_fn = dh };
 fn random(_: ?*anyopaque, out: []u8) smp.Error!void {

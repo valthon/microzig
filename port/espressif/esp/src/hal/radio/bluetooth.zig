@@ -15,12 +15,12 @@ const osi = @import("osi.zig");
 const analog = @import("../analog/esp32_c6.zig");
 const p = microzig.chip.peripherals;
 const cs_enter = microzig.interrupt.enter_critical_section;
-pub const host = @import("ble/host.zig");
-const wire = @import("ble/protocol.zig");
+pub const host = microzig.drivers.ble.host;
+const HCI_Transport = microzig.drivers.base.HCI_Transport;
 
 pub const Error = radio.InitError || error{ AlreadyStarted, InvalidCpuClock, ControllerFailed, NotEnabled, InvalidPacket, NoBuffer, TransportFailed, ReceiveOverflow, Timeout };
-pub const PacketKind = wire.PacketKind;
-pub const Packet = wire.Packet;
+pub const PacketKind = HCI_Transport.PacketKind;
+pub const Packet = HCI_Transport.Packet;
 const Isr = struct {
     source: microzig.cpu.interrupt.Source,
     callback: *const fn (?*anyopaque) callconv(.c) void,
@@ -38,8 +38,13 @@ pub const Controller = struct {
     isrs: [8]?Isr = @splat(null),
 
     /// Adapt this controller to the allocation-free Zig host.
-    pub fn transport(self: *Controller) wire.Transport {
-        return .{ .context = self, .send_command_fn = host_command, .send_acl_fn = host_acl, .receive_fn = host_receive, .now_ms_fn = host_now };
+    pub fn transport(self: *Controller) HCI_Transport {
+        return .{ .ptr = self, .vtable = &.{
+            .send_command_fn = host_command,
+            .send_acl_fn = host_acl,
+            .receive_fn = host_receive,
+            .now_ms_fn = host_now,
+        } };
     }
 
     /// Start from task context. A failed start requires reboot: the closed
@@ -166,22 +171,22 @@ pub const Controller = struct {
     }
 };
 
-fn host_command(context: *anyopaque, data: []const u8) wire.Error!void {
+fn host_command(context: *anyopaque, data: []const u8) HCI_Transport.Error!void {
     const self: *Controller = @ptrCast(@alignCast(context));
     self.send_command(data) catch |err| return transport_error(err);
 }
-fn host_acl(context: *anyopaque, data: []const u8) wire.Error!void {
+fn host_acl(context: *anyopaque, data: []const u8) HCI_Transport.Error!void {
     const self: *Controller = @ptrCast(@alignCast(context));
     self.send_acl(data) catch |err| return transport_error(err);
 }
-fn host_receive(context: *anyopaque, timeout_ms: u32) wire.Error!Packet {
+fn host_receive(context: *anyopaque, timeout_ms: u32) HCI_Transport.Error!Packet {
     const self: *Controller = @ptrCast(@alignCast(context));
     return self.receive(timeout_ms) catch |err| return transport_error(err);
 }
 fn host_now(_: *anyopaque) u64 {
     return @import("../time.zig").get_time_since_boot().to_us() / 1000;
 }
-fn transport_error(err: Error) wire.Error {
+fn transport_error(err: Error) HCI_Transport.Error {
     return switch (err) {
         error.Timeout => error.Timeout,
         error.ReceiveOverflow => error.ReceiveOverflow,

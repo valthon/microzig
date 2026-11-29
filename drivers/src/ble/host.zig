@@ -1,6 +1,7 @@
 //! Minimal single-link BLE host. Bluetooth Core Vol 4 Part E (HCI),
 //! Vol 3 Parts A/F/G/H (L2CAP/ATT/GATT/SMP). No allocation.
 const std = @import("std");
+const HCI_Transport = @import("../base/HCI_Transport.zig");
 pub const wire = @import("protocol.zig");
 pub const gatt = @import("gatt.zig");
 pub const smp = @import("smp.zig");
@@ -37,7 +38,7 @@ pub const Peer = struct {
 /// All methods and callbacks run on one host task. Callbacks must not call back
 /// into the host. Controller callbacks only copy packets into the transport.
 pub const Host = struct {
-    transport: wire.Transport,
+    transport: HCI_Transport,
     on_advertisement: ?*const fn (?*anyopaque, *const Advertisement) void = null,
     advertisement_context: ?*anyopaque = null,
     connection: ?u16 = null,
@@ -89,11 +90,11 @@ pub const Host = struct {
     /// by an Error Response.
     withheld_protected: u32 = 0,
 
-    pub fn init(transport: wire.Transport) Host {
+    pub fn init(transport: HCI_Transport) Host {
         return .{ .transport = transport };
     }
     fn now(self: *const Host) u64 {
-        return self.transport.now_ms_fn(self.transport.context);
+        return self.transport.now_ms();
     }
     fn wait(self: *Host, deadline: u64) Error!void {
         const current = self.now();
@@ -256,7 +257,7 @@ pub const Host = struct {
         defer self.command_pending = null;
         self.command_reply = null;
         self.command_credits -= 1;
-        self.transport.send_command_fn(self.transport.context, buf[0 .. parameters.len + 3]) catch |err| {
+        self.transport.send_command(buf[0 .. parameters.len + 3]) catch |err| {
             self.command_credits += 1;
             return err;
         };
@@ -379,7 +380,7 @@ pub const Host = struct {
         try self.service_security();
         const awaiting_io = if (self.security) |*s| s.awaiting_io() else false;
         const receive_ms = if (awaiting_io) @min(timeout_ms, io_poll_ms) else timeout_ms;
-        var packet = self.transport.receive_fn(self.transport.context, receive_ms) catch |err| {
+        var packet = self.transport.receive(receive_ms) catch |err| {
             if (self.security) |*s| s.tick(self.now());
             return err;
         };
@@ -708,7 +709,7 @@ pub const Host = struct {
                 write16(data[2..], @intCast(count));
                 @memcpy(data[4..][0..count], frame.bytes[offset..][0..count]);
                 self.acl_credits -= 1;
-                self.transport.send_acl_fn(self.transport.context, data[0 .. count + 4]) catch |err| {
+                self.transport.send_acl(data[0 .. count + 4]) catch |err| {
                     self.acl_credits += 1;
                     return err;
                 };
@@ -932,21 +933,26 @@ const Fixture = struct {
     fragment_count: usize = 0,
     clock_ms: u64 = 1000,
 
-    fn transport(self: *Fixture) wire.Transport {
-        return .{ .context = self, .send_command_fn = send_command, .send_acl_fn = send_acl, .receive_fn = receive, .now_ms_fn = now_ms };
+    fn transport(self: *Fixture) HCI_Transport {
+        return .{ .ptr = self, .vtable = &.{
+            .send_command_fn = send_command,
+            .send_acl_fn = send_acl,
+            .receive_fn = receive,
+            .now_ms_fn = now_ms,
+        } };
     }
     fn now_ms(context: *anyopaque) u64 {
         const self: *Fixture = @ptrCast(@alignCast(context));
         return self.clock_ms;
     }
-    fn enqueue(self: *Fixture, kind: wire.PacketKind, data: []const u8) Error!void {
+    fn enqueue(self: *Fixture, kind: wire.PacketKind, data: []const u8) HCI_Transport.Error!void {
         if (self.len == self.queue.len or data.len > 260) return error.ReceiveOverflow;
         const dest = &self.queue[(self.head + self.len) % self.queue.len];
         dest.* = .{ .kind = kind, .len = @intCast(data.len), .bytes = undefined };
         @memcpy(dest.bytes[0..data.len], data);
         self.len += 1;
     }
-    fn receive(context: *anyopaque, timeout_ms: u32) Error!wire.Packet {
+    fn receive(context: *anyopaque, timeout_ms: u32) HCI_Transport.Error!wire.Packet {
         const self: *Fixture = @ptrCast(@alignCast(context));
         if (self.len == 0) {
             if (self.delayed_response_ms != 0) {
@@ -967,7 +973,7 @@ const Fixture = struct {
         self.len -= 1;
         return packet;
     }
-    fn send_command(context: *anyopaque, data: []const u8) Error!void {
+    fn send_command(context: *anyopaque, data: []const u8) HCI_Transport.Error!void {
         const self: *Fixture = @ptrCast(@alignCast(context));
         if (data.len < 3 or data.len != 3 + @as(usize, data[2])) return error.InvalidPacket;
         self.commands += 1;
@@ -1015,7 +1021,7 @@ const Fixture = struct {
             }
         }
     }
-    fn acl_response(self: *Fixture, pdu: []const u8, fragmented: bool) Error!void {
+    fn acl_response(self: *Fixture, pdu: []const u8, fragmented: bool) HCI_Transport.Error!void {
         var first: [31]u8 = undefined;
         first[0..4].* = .{ 7, 0x20, 0, 0 };
         write16(first[4..], @intCast(pdu.len));
@@ -1032,7 +1038,7 @@ const Fixture = struct {
             try self.enqueue(.acl, second[0 .. 4 + pdu.len - take]);
         }
     }
-    fn send_acl(context: *anyopaque, data: []const u8) Error!void {
+    fn send_acl(context: *anyopaque, data: []const u8) HCI_Transport.Error!void {
         const self: *Fixture = @ptrCast(@alignCast(context));
         if (self.capture_only) {
             if (data.len > self.captured.len) return error.InvalidPacket;

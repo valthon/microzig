@@ -1,6 +1,7 @@
 const std = @import("std");
 const nvs = @import("nvs");
-const bonds = @import("smp_bond.zig");
+const smp = @import("drivers").ble.smp;
+const bonds = smp.bonds;
 const Flash = struct {
     pub const Error = error{WriteFailed};
     bytes: [4 * nvs.page_size]u8 = @splat(0xff),
@@ -29,7 +30,7 @@ test "bond load/store/remove survive flash reopen, purge secrets, and surface wr
     try store.save(bond);
     try storage.init(&flash, flash.bytes.len);
     try std.testing.expectEqualDeep(bond, (try store.load(bond.peer)).?);
-    const c = @import("smp_crypto.zig");
+    const c = smp.crypto;
     const prand = c.hex("708194");
     const rpa = [1]u8{1} ++ prand ++ c.ah(bond.irk, prand);
     try std.testing.expectEqualDeep(bond, (try store.load(rpa)).?);

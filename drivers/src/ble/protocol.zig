@@ -1,10 +1,8 @@
 //! Bluetooth Core HCI / L2CAP / ATT byte encoding. No allocation or hardware.
 const std = @import("std");
-pub const Error = error{
-    Timeout,
-    TransportFailed,
-    ReceiveOverflow,
-    InvalidPacket,
+const HCI_Transport = @import("../base/HCI_Transport.zig");
+
+pub const Error = HCI_Transport.Error || error{
     CommandFailed,
     HardwareError,
     NoConnection,
@@ -15,27 +13,13 @@ pub const Error = error{
     NotFound,
     InvalidName,
     Busy,
-    NoBuffer,
     CryptoFailed,
     SecurityFailed,
     StorageFailed,
 };
-pub const PacketKind = enum { event, acl };
-pub const Packet = struct {
-    kind: PacketKind,
-    len: u16,
-    bytes: [260]u8,
-    pub fn data(self: *const Packet) []const u8 {
-        return self.bytes[0..self.len];
-    }
-};
-pub const Transport = struct {
-    context: *anyopaque,
-    send_command_fn: *const fn (*anyopaque, []const u8) Error!void,
-    send_acl_fn: *const fn (*anyopaque, []const u8) Error!void,
-    receive_fn: *const fn (*anyopaque, u32) Error!Packet,
-    now_ms_fn: *const fn (*anyopaque) u64,
-};
+pub const PacketKind = HCI_Transport.PacketKind;
+pub const Packet = HCI_Transport.Packet;
+
 pub fn read16(data: []const u8) u16 {
     return std.mem.readInt(u16, data[0..2], .little);
 }
