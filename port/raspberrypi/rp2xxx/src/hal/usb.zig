@@ -14,7 +14,25 @@ const usb = microzig.core.usb;
 const resets = microzig.hal.resets;
 const time = microzig.hal.time;
 
+const FlashResetStatus = enum { idle, requested, armed };
+
+// USBCTRL has one foreground owner. A generation identifies each acquisition
+// because init returns by value. Only SETUP dispatch lends the class a target.
+var usbctrl_generation: u32 = 0;
+var flash_reset: ?struct {
+    owner_generation: u32,
+    reboot: *const fn () void,
+    target: ?struct {
+        interface: *usb.DeviceInterface,
+        status: *FlashResetStatus,
+    } = null,
+} = null;
+
 pub const RP2XXX_MAX_ENDPOINTS_COUNT = 16;
+
+// Keep the pull-up off beyond a full-speed packet so the host sees the
+// undriven SE0 needed for detach (USB 2.0 §7.1.7.3).
+const detach_interval_ms = 2;
 
 pub const Config = struct {
     // Comptime defined supported max endpoints number, can be reduced to save RAM space
@@ -31,19 +49,18 @@ const rp2xxx_buffers = struct {
     // Address 0x100-0xfff (3840 bytes) can be used for data buffers.
     // The first 0x100 bytes are registers (last one at offset 0xfc), the rest is available for
     // endpoint data buffers.
-    const USB_DPRAM_DATA_BUFFER_BASE = @intFromPtr(peripherals.USB_DPRAM) + 0x100;
-
+    const data_start = 0x100;
     const CTRL_EP_BUFFER_SIZE = 64;
+    const data_endpoint_start = data_start + 2 * CTRL_EP_BUFFER_SIZE;
+    const USB_DATA_BUFFER_SIZE = 0x1000 - data_endpoint_start;
 
-    const USB_EP0_BUFFER0 = USB_DPRAM_DATA_BUFFER_BASE;
-    const USB_EP0_BUFFER1 = USB_DPRAM_DATA_BUFFER_BASE + CTRL_EP_BUFFER_SIZE;
+    inline fn ep0_buffer0() *align(64) [CTRL_EP_BUFFER_SIZE]u8 {
+        return @ptrFromInt(@intFromPtr(peripherals.USB_DPRAM) + data_start);
+    }
 
-    const USB_DATA_BUFFER = USB_DPRAM_DATA_BUFFER_BASE + (2 * CTRL_EP_BUFFER_SIZE);
-    const USB_DATA_BUFFER_SIZE = 3840 - (2 * CTRL_EP_BUFFER_SIZE);
-
-    const ep0_buffer0: *align(64) [CTRL_EP_BUFFER_SIZE]u8 = @ptrFromInt(USB_EP0_BUFFER0);
-    const ep0_buffer1: *align(64) [CTRL_EP_BUFFER_SIZE]u8 = @ptrFromInt(USB_EP0_BUFFER1);
-    const data_buffer: *align(64) [USB_DATA_BUFFER_SIZE]u8 = @ptrFromInt(USB_DATA_BUFFER);
+    inline fn data_buffer() *align(64) [USB_DATA_BUFFER_SIZE]u8 {
+        return @ptrFromInt(@intFromPtr(peripherals.USB_DPRAM) + data_endpoint_start);
+    }
 
     fn data_offset(ep_data_buffer: []u8) u16 {
         const buf_base = @intFromPtr(&ep_data_buffer[0]);
@@ -184,6 +201,11 @@ test "RP2xxx OUT halt clear preserves a completion or retires it and rearms DATA
     try std.testing.expect(regs.receive_data0("def"));
     try std.testing.expectEqualStrings("def", regs.take_packet() orelse return error.MissingPacket);
     try std.testing.expectEqual(other, regs.status);
+
+    if (test_usb_core_available) {
+        try test_hid_out_retirement();
+        try test_cdc_out_preservation();
+    }
 }
 
 // +++++++++++++++++++++++++++++++++++++++++++++++++
@@ -193,6 +215,10 @@ test "RP2xxx OUT halt clear preserves a completion or retires it and rearms DATA
 /// A set of functions required by the abstract USB impl to
 /// create a concrete one.
 pub fn Polled(config: Config) type {
+    return polled_for_chip(config, chip);
+}
+
+fn polled_for_chip(config: Config, comptime controller_chip: @TypeOf(chip)) type {
     comptime {
         if (config.max_endpoints_count > RP2XXX_MAX_ENDPOINTS_COUNT)
             @compileError("RP2XXX USB endpoints number can't be grater than RP2XXX_MAX_ENDPOINTS_COUNT");
@@ -204,7 +230,7 @@ pub fn Polled(config: Config) type {
             .max_packet_size0 = 64,
             .max_packet_size = 64,
             .default_vendor = .{ .id = 0x2E8A, .str = "Raspberry Pi" },
-            .default_product = switch (chip) {
+            .default_product = switch (controller_chip) {
                 .RP2040 => .{ .id = 0x000A, .str = "Pico test device" },
                 .RP2350 => .{ .id = 0x000F, .str = "Pico 2 test device" },
             },
@@ -228,6 +254,8 @@ pub fn Polled(config: Config) type {
         endpoints: [config.max_endpoints_count][2]HardwareEndpointData,
         out_listen_lengths: [config.max_endpoints_count]u10 = @splat(0),
         control: usb.ControlRequest = .{},
+        flash_reset_status: FlashResetStatus = .idle,
+        owner_generation: u32,
         data_buffer: []align(64) u8,
         interface: usb.DeviceInterface,
 
@@ -240,13 +268,18 @@ pub fn Polled(config: Config) type {
         /// would be entered again at once.
         pub fn poll(self: *@This(), controller: anytype) void {
             comptime usb.validate_controller(@TypeOf(controller));
+            if (!self.owns_usbctrl()) return;
 
             // Check which interrupt flags are set.
             const ints = peripherals.USB.INTS.read();
 
+            // Co-latched SETUP or reset makes EP0 completion ownership ambiguous.
+            if (self.finish_latched_flash_reset()) return;
+
             // Setup request received?
             if (ints.SETUP_REQ != 0) {
                 log.debug("-- setup request --", .{});
+                self.flash_reset_status = .idle;
 
                 // Withdraw data, stale completions and STALL from the old transfer.
                 // USB 2.0, 5.5.5; RP2040 datasheet 4.1.4, EP_STALL_ARM;
@@ -267,8 +300,19 @@ pub fn Polled(config: Config) type {
 
                 log.debug("setup {any}", .{setup});
                 self.control.setup(&setup);
+                if (flash_reset) |*reset| {
+                    // RP2040-E2 prevents safe flash-status ownership on B0/B1.
+                    if (ep_abort_usable()) reset.target = .{
+                        .interface = &self.interface,
+                        .status = &self.flash_reset_status,
+                    };
+                }
+                defer if (flash_reset) |*reset| {
+                    reset.target = null;
+                };
                 controller.on_setup_req(&self.interface, &setup);
-                if (self.control.needs_stall()) self.stall_control();
+                if (self.flash_reset_status == .requested) self.flash_reset_status = .idle;
+                if (self.control.needs_stall() and !ep0_superseded()) self.stall_control();
             }
 
             // Events on one or more buffers?
@@ -309,6 +353,11 @@ pub fn Polled(config: Config) type {
                                 state.STALL = 1;
                                 ctrl.write(state);
                             }
+                            // Status may have completed during SETUP dispatch. Recheck
+                            // its ownership before acknowledging the latch.
+                            if (ep.num == .ep0 and ep.dir == .in and self.finish_latched_flash_reset())
+                                return;
+
                             // Acknowledge this one completion (write-one-to-clear) before
                             // its handler runs. The handler may arm the endpoint again, and
                             // the bit set when that buffer completes must survive this poll.
@@ -341,13 +390,19 @@ pub fn Polled(config: Config) type {
                 log.debug("-- bus reset --", .{});
 
                 peripherals.USB.SIE_STATUS.write(.{ .BUS_RESET = 1 });
-                set_address(&self.interface, 0);
+                self.interface.set_address(0);
                 self.control = .{};
+                self.flash_reset_status = .idle;
                 controller.on_bus_reset(&self.interface);
             }
         }
 
+        /// Acquire USBCTRL from foreground. Call deinit before initializing it again.
         pub fn init() @This() {
+            if (flash_reset != null) @panic("USBCTRL already initialized");
+            usbctrl_generation = std.math.add(u32, usbctrl_generation, 1) catch
+                @panic("USBCTRL acquisition generation exhausted");
+
             // A warm restart (SWD flash, debugger reset) keeps the previous
             // image's pull-up: sample it before the block reset below
             const was_attached =
@@ -360,10 +415,7 @@ pub fn Polled(config: Config) type {
             resets.unreset_block_wait(.only(.usbctrl));
 
             if (was_attached) {
-                // hold the pull-up off 2 ms so the host sees a detach even
-                // behind a max-size full-speed packet (USB 2.0 7.1.7.3 needs
-                // undriven SE0)
-                time.sleep_ms(2);
+                time.sleep_ms(detach_interval_ms);
             }
 
             // Clear the control portion of DPRAM. This may not be necessary -- the
@@ -400,7 +452,7 @@ pub fn Polled(config: Config) type {
             });
 
             // Enable the controller in device mode.
-            switch (chip) {
+            switch (controller_chip) {
                 .RP2040 => peripherals.USB.MAIN_CTRL.write(.{
                     .CONTROLLER_EN = 1,
                     .HOST_NDEVICE = 0,
@@ -431,8 +483,9 @@ pub fn Polled(config: Config) type {
             });
 
             var self: @This() = .{
+                .owner_generation = usbctrl_generation,
                 .endpoints = undefined,
-                .data_buffer = rp2xxx_buffers.data_buffer,
+                .data_buffer = rp2xxx_buffers.data_buffer(),
                 .interface = .{ .vtable = &vtable },
             };
 
@@ -449,7 +502,28 @@ pub fn Polled(config: Config) type {
             // Listen for ACKs
             self.interface.ep_listen(.ep0, device_capabilities.max_packet_size);
 
+            flash_reset = .{ .owner_generation = self.owner_generation, .reboot = reboot_to_flash };
             return self;
+        }
+
+        fn owns_usbctrl(self: *const @This()) bool {
+            const reset = flash_reset orelse return false;
+            return reset.owner_generation == self.owner_generation;
+        }
+
+        /// Release USBCTRL from foreground after polling has stopped.
+        /// Pass the same controller used for poll so its configuration is retired.
+        /// If attached, wait for the host-visible detach before returning.
+        pub fn deinit(self: *@This(), controller: anytype) void {
+            comptime usb.validate_controller(@TypeOf(controller));
+            if (!self.owns_usbctrl()) return;
+            _ = self.finish_latched_flash_reset();
+            const was_attached = peripherals.USB.SIE_CTRL.read().PULLUP_EN != 0;
+            self.flash_reset_status = .idle;
+            flash_reset = null;
+            controller.on_bus_reset(&self.interface);
+            resets.reset_block(.only(.usbctrl));
+            if (was_attached) time.sleep_ms(detach_interval_ms);
         }
 
         /// Configures a given IN endpoint to send data when the host next asks for it.
@@ -467,7 +541,6 @@ pub fn Polled(config: Config) type {
             const self: *@This() = @fieldParentPtr("interface", itf);
 
             if (ep_num == .ep0) {
-                self.control.reply();
                 // A control read's status OUT can arrive after its final IN packet.
                 // USB 2.0, 8.5.3.3 (Control Read).
                 if (self.control.direction == .in and buffer_control[0].out.read().AVAILABLE_0 == 0)
@@ -502,9 +575,29 @@ pub fn Polled(config: Config) type {
                 inline for (0..config.sync_noops) |_|
                     asm volatile ("nop");
             }
-            // Set available bit
+            const flash_status = ep_num == .ep0 and self.flash_reset_status == .requested;
+            // A completion already latched before AVAILABLE cannot belong to
+            // this status packet. Sample SETUP and reset around the handoff.
+            if (flash_status) {
+                const stale_completion = peripherals.USB.BUFF_STATUS.raw & 1 != 0;
+                if (ep0_superseded() or stale_completion) {
+                    self.flash_reset_status = .idle;
+                    if (stale_completion) peripherals.USB.BUFF_STATUS.write_raw(1);
+                    // Leave EP0 unanswered so SETUP dispatch stalls a still-current request.
+                    return 0;
+                }
+            }
+
             bufctrl.AVAILABLE_0 = 1;
             bufctrl_ptr.write(bufctrl);
+            if (flash_status) {
+                if (ep0_superseded()) {
+                    self.cancel_flash_status();
+                    return 0;
+                }
+                self.flash_reset_status = .armed;
+            }
+            if (ep_num == .ep0) self.control.reply();
 
             return len;
         }
@@ -574,14 +667,13 @@ pub fn Polled(config: Config) type {
 
         fn set_address(_: *usb.DeviceInterface, addr: u7) void {
             log.debug("set addr {}", .{addr});
-
             peripherals.USB.ADDR_ENDP.write(.{ .ADDRESS = addr });
         }
 
         /// On the RP2350 @memcpy uses unaligned accesses,
         /// which only work on SRAM and fault on peripheral memory.
         fn dpram_memcpy(dst: []u8, src: []const u8) void {
-            switch (chip) {
+            switch (controller_chip) {
                 .RP2040 => @memcpy(dst, src),
                 .RP2350 => {
                     assert(dst.len == src.len);
@@ -600,10 +692,48 @@ pub fn Polled(config: Config) type {
             return &self.endpoints[@backingInt(ep.num)][@backingInt(ep.dir)];
         }
 
+        fn ep0_superseded() bool {
+            // Raw W1C latches remain set until poll handles them.
+            // RP2040 datasheet §4.1.4 and RP2350 datasheet §12.7.5, SIE_STATUS.
+            const status = peripherals.USB.SIE_STATUS.read();
+            return status.SETUP_REC != 0 or status.BUS_RESET != 0;
+        }
+
+        fn finish_latched_flash_reset(self: *@This()) bool {
+            if (self.flash_reset_status != .armed) return false;
+
+            // BUFF_STATUS bit 0 is EP0 IN. The latch can precede the hardware
+            // clearing AVAILABLE. Check both, then look for competing events.
+            const complete = peripherals.USB.BUFF_STATUS.raw & 1 != 0 and
+                buffer_control[0].in.read().AVAILABLE_0 == 0;
+            if (ep0_superseded()) {
+                self.cancel_flash_status();
+                return false;
+            }
+            if (!complete) return false;
+
+            peripherals.USB.BUFF_STATUS.write_raw(1);
+            self.flash_reset_status = .idle;
+            const reset = flash_reset orelse return false;
+            log.debug("Resetting to flash after EP0 status IN", .{});
+            reset.reboot();
+            return true;
+        }
+
+        fn cancel_flash_status(self: *@This()) void {
+            withdraw_buffer(.in(.ep0), 0);
+            self.flash_reset_status = .idle;
+        }
+
+        fn reboot_to_flash() void {
+            microzig.hal.rom.reset_to_flash();
+        }
+
         fn stall_control(self: *@This()) void {
             // USB 2.0, 9.2.7 / 8.5.3.4; RP2040 datasheet 4.1.4 and RP2350
             // datasheet 12.7.5, EP_STALL_ARM / buffer control STALL.
             self.control = .{};
+            self.flash_reset_status = .idle;
             peripherals.USB.EP_STALL_ARM.write_raw(3);
             buffer_control[0].in.modify(.{ .STALL = 1 });
             buffer_control[0].out.modify(.{ .STALL = 1 });
@@ -678,7 +808,7 @@ pub fn Polled(config: Config) type {
 
             if (ep.num == .ep0) {
                 // ep0 has fixed data buffer
-                ep_hard.data_buffer = rp2xxx_buffers.ep0_buffer0;
+                ep_hard.data_buffer = rp2xxx_buffers.ep0_buffer0();
             } else {
                 // An endpoint keeps its buffer for as long as the device runs. It is opened
                 // again every time the host selects the configuration, and nothing ever
@@ -773,7 +903,7 @@ pub fn Polled(config: Config) type {
         /// 12.7.2.1: "RP2350 fixes all RP2040 USB errata"). CHIP_ID.REVISION is 1 for B0
         /// and B1 and 2 for B2 (pico-sdk, `rp2040_chip_version`).
         fn ep_abort_usable() bool {
-            return switch (chip) {
+            return switch (controller_chip) {
                 .RP2040 => peripherals.SYSINFO.CHIP_ID.read().REVISION >= 2,
                 .RP2350 => true,
             };
@@ -798,36 +928,40 @@ pub fn Polled(config: Config) type {
     };
 }
 
-pub fn ResetDriver(bootsel_activity_led: ?u5, interface_disable_mask: u32) type {
-    const log_drv = std.log.scoped(.pico_reset);
-
+/// Vendor reset interface for any RP2xxx Polled configuration.
+pub fn ResetDriver(bootsel_activity_led: ?u6, interface_disable_mask: u32) type {
     const Descriptor = extern struct {
         reset_interface: usb.descriptor.Interface,
     };
 
     const Runtime = struct {
-        pub fn init(_: *@This(), _: anytype, _: *const Descriptor, _: *usb.DeviceInterface) void {}
+        interface: *usb.DeviceInterface,
 
-        pub fn class_request(_: *@This(), setup: *const usb.types.SetupPacket) ?[]const u8 {
+        pub fn init(self: *@This(), _: anytype, _: *const Descriptor, interface: *usb.DeviceInterface) void {
+            self.interface = interface;
+        }
+
+        pub fn class_request(self: *@This(), setup: *const usb.types.SetupPacket) ?[]const u8 {
             switch (setup.request) {
-                0x01 => {
-                    const value = setup.value.native();
-                    const mask = @as(u32, 1) << if (value & 0x100 != 0)
-                        @intCast(value >> 9)
-                    else
-                        bootsel_activity_led orelse 0;
-                    const itf_disable = (value & 0x7F) | interface_disable_mask;
-                    log_drv.debug("Resetting to bootsel. Mask: {} Itf disable: {}", .{ mask, itf_disable });
-                    microzig.hal.rom.reset_to_usb_boot();
-                },
+                0x01 => return if (handle_bootsel_request(
+                    setup.value.native(),
+                    bootsel_activity_led,
+                    interface_disable_mask,
+                )) usb.ack else usb.nak,
                 0x02 => {
-                    log_drv.debug("Resetting to flash", .{});
-                    // Not implemented yet
-                    microzig.hal.rom.reset_to_usb_boot();
+                    // Picotool uses a class/interface control request. The
+                    // interface also historically accepted vendor requests.
+                    const kind = setup.request_type.type;
+                    if ((kind != .class and kind != .vendor) or setup.request_type.direction != .out or setup.length.native() != 0)
+                        return usb.nak;
+                    const reset = flash_reset orelse return usb.nak;
+                    const target = reset.target orelse return usb.nak;
+                    if (target.interface != self.interface) return usb.nak;
+                    target.status.* = .requested;
+                    return usb.ack;
                 },
                 else => return usb.nak,
             }
-            return usb.ack;
         }
     };
 
@@ -855,4 +989,646 @@ pub fn ResetDriver(bootsel_activity_led: ?u5, interface_disable_mask: u32) type 
             };
         }
     };
+}
+
+fn handle_bootsel_request(value: u16, default_led: ?u6, interface_disable_mask: u32) bool {
+    const led = if (value & 0x100 != 0)
+        std.math.cast(u6, value >> 9) orelse return false
+    else
+        default_led;
+    if (led) |pin| {
+        if (pin >= @import("rom.zig").bootsel_gpio_count()) return false;
+    }
+    const itf_disable = (value & 0x7F) | interface_disable_mask;
+    log.debug("Resetting to BOOTSEL. GPIO: {?d}, interface disable mask: {}", .{ led, itf_disable });
+    // Pico SDK 2.3.0, pico_usb_reset/usb_reset.c: bit 7 is the
+    // polarity of the GPIO override selected by bit 8.
+    const active_low = value & 0x180 == 0x180;
+    microzig.hal.rom.reset_to_usb_boot_with_gpio(led, itf_disable, active_low);
+    return true;
+}
+
+const test_usb_core_available = @import("usb-test-options").has_usb_core;
+
+const TestDevice = Polled(.{ .max_endpoints_count = 2, .sync_noops = 0 });
+
+fn test_device(buffer: []align(64) u8) TestDevice {
+    var dev = TestDevice.init();
+    dev.endpoints[0][@backingInt(usb.types.Dir.in)].data_buffer = buffer;
+    return dev;
+}
+
+test "USBCTRL teardown retires a configured runtime and holds the pull-up off before immediate reinit" {
+    if (!test_usb_core_available) return error.SkipZigTest;
+
+    const Device = Polled(.{});
+    const Controller = test_controller(.{ .echo = usb.drivers.EchoExample{} });
+    const Wrapper = struct {
+        var closed_while_enabled: bool = false;
+
+        fn close_all(itf: *usb.DeviceInterface) void {
+            closed_while_enabled = resets.reset_done(.only(.usbctrl)) and
+                peripherals.USB.MAIN_CTRL.read().CONTROLLER_EN != 0;
+            Device.vtable.ep_close_all.?(itf);
+        }
+    };
+    var controller: Controller = .init;
+    var dev = Device.init();
+    var vtable = dev.interface.vtable.*;
+    vtable.ep_close_all = Wrapper.close_all;
+    dev.interface.vtable = &vtable;
+    test_setup(&dev, &controller, test_configuration_setup(1));
+    const was_configured = controller.drivers() != null;
+    const initial_pullup = peripherals.USB.SIE_CTRL.read().PULLUP_EN;
+    time.detached_ms = 0;
+    dev.deinit(&controller);
+
+    var reopened = Device.init();
+    defer reopened.deinit(&controller);
+    try std.testing.expect(Wrapper.closed_while_enabled);
+    try std.testing.expect(was_configured);
+    try std.testing.expect(controller.drivers() == null);
+    try std.testing.expectEqual(1, initial_pullup);
+    try std.testing.expectEqual(2, time.detached_ms);
+    try std.testing.expectEqual(1, peripherals.USB.SIE_CTRL.read().PULLUP_EN);
+    test_setup(&reopened, &controller, test_configuration_setup(1));
+    try std.testing.expect(controller.drivers() != null);
+}
+
+fn test_controller(comptime classes: anytype) type {
+    return usb.DeviceController(.{
+        .bcd_usb = .v2_00,
+        .device_triple = .unspecified,
+        .vendor = .{ .id = 0x1209, .str = "MicroZig" },
+        .product = .{ .id = 1, .str = "test" },
+        .bcd_device = .v1_00,
+        .serial = "0",
+        .device_capabilities = TestDevice.device_capabilities,
+    }, &.{usb.Configuration(.{
+        .attributes = .{ .self_powered = false },
+        .max_current_ma = 50,
+    }, classes)});
+}
+
+const TestController = test_controller(.{ .reset = ResetDriver(null, 0){} });
+
+test "a retired handle cannot poll or deinitialize the next USBCTRL owner" {
+    if (!test_usb_core_available) return error.SkipZigTest;
+
+    var retired = TestDevice.init();
+    var old_controller: TestController = .init;
+    retired.deinit(&old_controller);
+
+    var active = TestDevice.init();
+    var controller: TestController = .init;
+    defer active.deinit(&controller);
+
+    latch_setup(test_configuration_setup(1));
+    retired.poll(&old_controller);
+    try std.testing.expect(old_controller.drivers() == null);
+    retired.deinit(&old_controller);
+    try std.testing.expectEqual(1, peripherals.USB.SIE_STATUS.read().SETUP_REC);
+    try std.testing.expectEqual(1, peripherals.USB.SIE_CTRL.read().PULLUP_EN);
+
+    active.poll(&controller);
+    try std.testing.expect(controller.drivers() != null);
+    test_setup(&active, &controller, test_flash_setup(.class));
+    try std.testing.expectEqual(.armed, active.flash_reset_status);
+}
+
+test "the RP2xxx reset class refuses flash reset without a registered Polled device" {
+    if (!test_usb_core_available) return error.SkipZigTest;
+
+    const Foreign = struct {
+        writes: usize = 0,
+        interface: usb.DeviceInterface = .{ .vtable = &vtable },
+
+        const vtable: usb.DeviceInterface.VTable = .{
+            .ep_writev = writev,
+            .ep_readv = readv,
+            .ep_listen = listen,
+            .ep_open = open,
+            .set_address = set_address,
+        };
+
+        fn writev(itf: *usb.DeviceInterface, _: usb.types.Endpoint.Num, _: []const []const u8) usb.types.PacketLength {
+            const self: *@This() = @fieldParentPtr("interface", itf);
+            self.writes += 1;
+            return 0;
+        }
+
+        fn readv(_: *usb.DeviceInterface, _: usb.types.Endpoint.Num, _: []const []u8) usb.types.PacketLength {
+            unreachable;
+        }
+
+        fn listen(_: *usb.DeviceInterface, _: usb.types.Endpoint.Num, _: usb.types.PacketLength) void {
+            unreachable;
+        }
+
+        fn open(_: *usb.DeviceInterface, _: *const usb.descriptor.Endpoint) void {
+            unreachable;
+        }
+
+        fn set_address(_: *usb.DeviceInterface, _: u7) void {
+            unreachable;
+        }
+    };
+
+    var controller: TestController = .init;
+    var dev = TestDevice.init();
+    dev.deinit(&controller);
+    var foreign: Foreign = .{};
+    controller.on_setup_req(&foreign.interface, &test_configuration_setup(1));
+    try std.testing.expect(controller.drivers() != null);
+    try std.testing.expectEqual(1, foreign.writes);
+
+    for ([_]usb.types.RequestType.Type{ .class, .vendor }) |kind| {
+        controller.on_setup_req(&foreign.interface, &test_flash_setup(kind));
+        try std.testing.expectEqual(1, foreign.writes);
+    }
+}
+
+fn test_configuration_setup(value: u16) usb.types.SetupPacket {
+    return .{
+        .request_type = .{ .recipient = .device, .type = .standard, .direction = .out },
+        .request = @backingInt(usb.types.SetupRequest.set_configuration),
+        .value = .from(value),
+        .index = .from(0),
+        .length = .from(0),
+    };
+}
+
+fn test_flash_setup(kind: usb.types.RequestType.Type) usb.types.SetupPacket {
+    return .{
+        .request_type = .{ .recipient = .interface, .type = kind, .direction = .out },
+        .request = 0x02,
+        .value = .from(0),
+        .index = .from(0),
+        .length = .from(0),
+    };
+}
+
+fn test_setup(dev: anytype, controller: anytype, setup: usb.types.SetupPacket) void {
+    latch_setup(setup);
+    dev.poll(controller);
+}
+
+fn latch_setup(setup: usb.types.SetupPacket) void {
+    const words: [2]u32 = @bitCast(setup);
+    peripherals.USB_DPRAM.SETUP_PACKET_LOW.write_raw(words[0]);
+    peripherals.USB_DPRAM.SETUP_PACKET_HIGH.write_raw(words[1]);
+    peripherals.USB.INTS.write(.{});
+    peripherals.USB.SIE_STATUS.latch(.{ .SETUP_REC = 1 });
+}
+
+fn complete_status_in() void {
+    buffer_control[0].in.modify(.{ .AVAILABLE_0 = 0 });
+    peripherals.USB.BUFF_STATUS.raw |= 1;
+    peripherals.USB.INTS.modify(.{ .BUFF_STATUS = 1 });
+}
+
+fn test_clear_halt_with_pending(dev: anytype, controller: anytype, ep: usb.types.Endpoint) !void {
+    try dev.interface.ep_halt(ep);
+    latch_setup(.{
+        .request_type = .{ .recipient = .endpoint, .type = .standard, .direction = .out },
+        .request = @backingInt(usb.types.SetupRequest.clear_feature),
+        .value = .from(@backingInt(usb.types.FeatureSelector.EndpointHalt)),
+        .index = .from(@as(u8, @bitCast(ep))),
+        .length = .from(0),
+    });
+    peripherals.USB.INTS.modify(.{ .BUFF_STATUS = 1 });
+    dev.poll(controller);
+}
+
+fn test_hid_out_retirement() !void {
+    const Controller = test_controller(.{ .hid = usb.drivers.HID_Interrupt{
+        .subclass = .Unspecified,
+        .protocol = .NoneRequired,
+        .poll_interval = 1,
+        .report = comptime blk: {
+            var builder: usb.HID_report = .generic_desktop;
+            builder.add_raw(.local_usage_enum(.{ .generic_desktop = .keyboard }));
+            builder.add_raw(.{ .main_collection = .Application });
+            builder.add_raw(.{ .global_report_id = 1 });
+            builder.add_data_dynamic("modifiers", u8, .keyboard, .lctrl, 8, .in);
+            builder.add_data_static(8, .out);
+            builder.add_raw(.{ .global_report_id = 2 });
+            builder.add_data_static(32, .out);
+            break :blk builder.finalize();
+        },
+    } });
+    var dev = Polled(.{ .sync_noops = 0 }).init();
+    var controller: Controller = .init;
+    defer dev.deinit(&controller);
+    test_setup(&dev, &controller, test_configuration_setup(1));
+    const hid = &controller.drivers().?.hid;
+    const ep = hid.descriptor.ep_out.endpoint;
+    const ep_num = @backingInt(ep.num);
+    const ctrl = &buffer_control[ep_num].out;
+    const pending = buffer_status_bit(ep_num, true);
+    const buffer = dev.hardware_endpoint_get_by_address(ep).data_buffer;
+    const stale = [_]u8{ 1, 0x34 };
+    const fresh = [_]u8{ 2, 0x12, 0x56, 0x78, 0x9a };
+    try std.testing.expectEqual(fresh.len, ctrl.read().LENGTH_0);
+    try std.testing.expectEqual(1, ctrl.read().AVAILABLE_0);
+
+    // A valid short report replaces the armed length before software sees OUT.
+    @memcpy(buffer[0..stale.len], &stale);
+    ctrl.modify(.{ .AVAILABLE_0 = 0, .FULL_0 = 1, .LENGTH_0 = stale.len });
+    peripherals.USB.BUFF_STATUS.raw |= pending;
+    try test_clear_halt_with_pending(&dev, &controller, ep);
+
+    const rearmed = ctrl.read();
+    try std.testing.expectEqual(0, peripherals.USB.BUFF_STATUS.raw & pending);
+    try std.testing.expectEqual(0, rearmed.STALL);
+    try std.testing.expectEqual(0, rearmed.PID_0);
+    try std.testing.expectEqual(0, rearmed.FULL_0);
+    try std.testing.expectEqual(fresh.len, rearmed.LENGTH_0);
+    try std.testing.expectEqual(1, rearmed.AVAILABLE_0);
+    try std.testing.expect(hid.receive_report_bytes() == null);
+
+    @memcpy(buffer[0..fresh.len], &fresh);
+    ctrl.modify(.{ .AVAILABLE_0 = 0, .FULL_0 = 1, .LENGTH_0 = fresh.len });
+    peripherals.USB.BUFF_STATUS.raw |= pending;
+    dev.poll(&controller);
+    try std.testing.expectEqualSlices(u8, &fresh, hid.receive_report_bytes() orelse return error.MissingReport);
+}
+
+fn test_cdc_out_preservation() !void {
+    const Controller = test_controller(.{ .serial = usb.drivers.CDC{} });
+    var dev = Polled(.{ .sync_noops = 0 }).init();
+    var controller: Controller = .init;
+    defer dev.deinit(&controller);
+    test_setup(&dev, &controller, test_configuration_setup(1));
+    const serial = &controller.drivers().?.serial;
+    const ep = serial.descriptor.ep_out.endpoint;
+    const ep_num = @backingInt(ep.num);
+    const ctrl = &buffer_control[ep_num].out;
+    const buffer = dev.hardware_endpoint_get_by_address(ep).data_buffer;
+    const packet = "pending";
+    try std.testing.expectEqual(1, ctrl.read().AVAILABLE_0);
+    @memcpy(buffer[0..packet.len], packet);
+    ctrl.modify(.{ .AVAILABLE_0 = 0, .FULL_0 = 1, .LENGTH_0 = packet.len });
+    peripherals.USB.BUFF_STATUS.raw |= buffer_status_bit(ep_num, true);
+
+    try test_clear_halt_with_pending(&dev, &controller, ep);
+    var received: [packet.len]u8 = undefined;
+    _ = serial.read(&received); // Pull the completed packet into CDC's read buffer.
+    const len = serial.read(&received);
+    try std.testing.expectEqualStrings(packet, received[0..len]);
+    try std.testing.expectEqual(0, ctrl.read().STALL);
+    try std.testing.expectEqual(1, ctrl.read().AVAILABLE_0);
+}
+
+test "USBCTRL teardown reconciles flash status before cancelling a pending reboot" {
+    if (!test_usb_core_available) return error.SkipZigTest;
+
+    const Status = enum { armed, stale_latch, complete };
+    for ([_]Status{ .armed, .stale_latch, .complete }) |status| {
+        var controller: TestController = .init;
+        var dev = TestDevice.init();
+        const rom = microzig.hal.rom;
+        rom.flash_resets = 0;
+        test_setup(&dev, &controller, test_configuration_setup(1));
+        test_setup(&dev, &controller, test_flash_setup(.class));
+        const was_pending = dev.flash_reset_status == .armed;
+
+        switch (status) {
+            .armed => {},
+            .stale_latch => peripherals.USB.BUFF_STATUS.raw |= 1,
+            .complete => complete_status_in(),
+        }
+        dev.deinit(&controller);
+
+        try std.testing.expect(was_pending);
+        try std.testing.expect(dev.flash_reset_status == .idle);
+        try std.testing.expectEqual(@intFromBool(status == .complete), rom.flash_resets);
+        try std.testing.expect(controller.drivers() == null);
+    }
+}
+
+test "the public reset class accepts BOOTSEL on a non-default RP2xxx configuration" {
+    if (!test_usb_core_available) return error.SkipZigTest;
+
+    var buffer: [64]u8 align(64) = undefined;
+    var dev = test_device(&buffer);
+    var controller: TestController = .init;
+    defer dev.deinit(&controller);
+    test_setup(&dev, &controller, test_configuration_setup(1));
+
+    const rom = microzig.hal.rom;
+    rom.bootsel = .{ .gpio = null, .interfaces = 0 };
+    peripherals.SYSINFO.PACKAGE_SEL.write(.{ .PACKAGE_SEL = 1 });
+    var setup = test_flash_setup(.vendor);
+    setup.request = 0x01;
+    setup.value = .from((4 << 9) | 0x180 | 2);
+    test_setup(&dev, &controller, setup);
+    try std.testing.expectEqual(@as(?u6, 4), rom.bootsel.gpio);
+    try std.testing.expect(rom.bootsel.active_low);
+    try std.testing.expectEqual(2, rom.bootsel.interfaces);
+}
+
+test "the default RP2xxx device accepts reset requests through copied and wrapped vtables" {
+    if (!test_usb_core_available) return error.SkipZigTest;
+
+    const Device = Polled(.{});
+    const Wrapper = struct {
+        fn set_address(itf: *usb.DeviceInterface, address: u7) void {
+            Device.vtable.set_address(itf, address);
+        }
+    };
+    const Variant = enum { original, copied, wrapped };
+    for ([_]Variant{ .original, .copied, .wrapped }) |variant| {
+        var dev = Device.init();
+        var vtable = dev.interface.vtable.*;
+        if (variant == .wrapped) vtable.set_address = Wrapper.set_address;
+        if (variant != .original) dev.interface.vtable = &vtable;
+
+        var controller: TestController = .init;
+        defer dev.deinit(&controller);
+        const rom = microzig.hal.rom;
+        rom.bootsel = .{ .gpio = null, .interfaces = 0 };
+        rom.flash_resets = 0;
+        test_setup(&dev, &controller, test_configuration_setup(1));
+        var bootsel = test_flash_setup(.vendor);
+        bootsel.request = 0x01;
+        bootsel.value = .from(2);
+        test_setup(&dev, &controller, bootsel);
+        try std.testing.expectEqual(2, rom.bootsel.interfaces);
+        try std.testing.expectEqual(null, rom.bootsel.gpio);
+
+        test_setup(&dev, &controller, test_flash_setup(.class));
+        try std.testing.expectEqual(1, buffer_control[0].in.read().AVAILABLE_0);
+        try std.testing.expectEqual(0, rom.flash_resets);
+        peripherals.USB.INTS.write(.{});
+        complete_status_in();
+        dev.poll(&controller);
+        try std.testing.expectEqual(1, rom.flash_resets);
+    }
+}
+
+test "flash reboot waits for EP0 status IN completion" {
+    if (!test_usb_core_available) return error.SkipZigTest;
+
+    for ([_]usb.types.RequestType.Type{ .class, .vendor }) |kind| {
+        var buffer: [64]u8 align(64) = undefined;
+        var dev = test_device(&buffer);
+        var controller: TestController = .init;
+        defer dev.deinit(&controller);
+        const rom = microzig.hal.rom;
+        rom.flash_resets = 0;
+        test_setup(&dev, &controller, test_configuration_setup(1));
+        test_setup(&dev, &controller, test_flash_setup(kind));
+
+        const status = buffer_control[0].in.read();
+        try std.testing.expectEqual(1, status.AVAILABLE_0);
+        try std.testing.expectEqual(1, status.FULL_0);
+        try std.testing.expectEqual(0, status.LENGTH_0);
+        try std.testing.expectEqual(0, rom.flash_resets);
+
+        // An unconfirmed EP0 status latch leaves the application running
+        // while the data endpoint completion restores STALL.
+        dev.interface.halted.set(.in(.ep1), true);
+        peripherals.USB.BUFF_STATUS.raw = 0b0101;
+        peripherals.USB.INTS.write(.{ .BUFF_STATUS = 1 });
+        dev.poll(&controller);
+        try std.testing.expectEqual(0, rom.flash_resets);
+        try std.testing.expectEqual(1, peripherals.USB.BUFF_STATUS.raw);
+        try std.testing.expectEqual(1, buffer_control[1].in.read().STALL);
+
+        // Hardware releases the status buffer after the host takes it.
+        complete_status_in();
+        dev.poll(&controller);
+        try std.testing.expectEqual(1, rom.flash_resets);
+        try std.testing.expectEqual(0, peripherals.USB.BUFF_STATUS.raw);
+        try std.testing.expect(controller.drivers() != null);
+        peripherals.USB.INTS.write(.{});
+        dev.poll(&controller);
+        try std.testing.expectEqual(1, rom.flash_resets);
+    }
+}
+
+const FlashStatusRace = enum {
+    setup,
+    bus_reset,
+
+    fn latch(event: FlashStatusRace) void {
+        switch (event) {
+            .setup => latch_setup(test_configuration_setup(1)),
+            .bus_reset => peripherals.USB.SIE_STATUS.latch(.{ .BUS_RESET = 1 }),
+        }
+    }
+};
+
+test "a replacement SETUP or bus reset at the flash status arm cancels reboot" {
+    if (!test_usb_core_available) return error.SkipZigTest;
+
+    const Interrupt = struct {
+        var after_arm: bool = undefined;
+        var event: FlashStatusRace = undefined;
+
+        fn latch_at_arm() void {
+            const available = buffer_control[0].in.read().AVAILABLE_0 != 0;
+            if (available != after_arm) return;
+            peripherals.USB.SIE_STATUS.on_read = null;
+            event.latch();
+        }
+    };
+
+    for ([_]FlashStatusRace{ .setup, .bus_reset }) |event| {
+        for ([_]bool{ false, true }) |after_arm| {
+            var dev = TestDevice.init();
+            var controller: TestController = .init;
+            defer dev.deinit(&controller);
+            microzig.hal.rom.flash_resets = 0;
+            test_setup(&dev, &controller, test_configuration_setup(1));
+
+            Interrupt.event = event;
+            Interrupt.after_arm = after_arm;
+            peripherals.USB.SIE_STATUS.on_read = Interrupt.latch_at_arm;
+            test_setup(&dev, &controller, test_flash_setup(.class));
+            try std.testing.expect(peripherals.USB.SIE_STATUS.on_read == null);
+            try std.testing.expectEqual(.idle, dev.flash_reset_status);
+            try std.testing.expectEqual(0, buffer_control[0].in.read().AVAILABLE_0);
+            try std.testing.expectEqual(0, buffer_control[0].in.read().STALL);
+            try std.testing.expectEqual(0, peripherals.USB.BUFF_STATUS.raw & 1);
+            dev.poll(&controller);
+            try std.testing.expectEqual(0, microzig.hal.rom.flash_resets);
+        }
+    }
+}
+
+test "RP2040 B0/B1 stalls class and vendor flash requests without arming status" {
+    if (!test_usb_core_available) return error.SkipZigTest;
+
+    const Device = polled_for_chip(.{ .max_endpoints_count = 2, .sync_noops = 0 }, .RP2040);
+    peripherals.SYSINFO.CHIP_ID.write(.{ .REVISION = 1 });
+    defer peripherals.SYSINFO.CHIP_ID.write(.{ .REVISION = 2 });
+    var dev = Device.init();
+    var controller: TestController = .init;
+    defer dev.deinit(&controller);
+    microzig.hal.rom.flash_resets = 0;
+    test_setup(&dev, &controller, test_configuration_setup(1));
+    try std.testing.expect(controller.drivers() != null);
+
+    for ([_]usb.types.RequestType.Type{ .class, .vendor }) |kind| {
+        test_setup(&dev, &controller, test_flash_setup(kind));
+        try std.testing.expectEqual(.idle, dev.flash_reset_status);
+        try std.testing.expectEqual(1, buffer_control[0].in.read().STALL);
+        try std.testing.expectEqual(0, buffer_control[0].in.read().AVAILABLE_0);
+        try std.testing.expectEqual(0, microzig.hal.rom.flash_resets);
+    }
+}
+
+test "a stale EP0 IN latch at flash status arm stalls the current request" {
+    if (!test_usb_core_available) return error.SkipZigTest;
+
+    const InjectStaleCompletion = struct {
+        fn write(itf: *usb.DeviceInterface, ep: usb.types.Endpoint.Num, data: []const []const u8) usb.types.PacketLength {
+            peripherals.USB.BUFF_STATUS.raw |= 1;
+            peripherals.USB.INTS.modify(.{ .BUFF_STATUS = 1 });
+            return TestDevice.vtable.ep_writev(itf, ep, data);
+        }
+    };
+    var vtable = TestDevice.vtable;
+    vtable.ep_writev = InjectStaleCompletion.write;
+    var dev = TestDevice.init();
+    var controller: TestController = .init;
+    defer dev.deinit(&controller);
+    microzig.hal.rom.flash_resets = 0;
+    test_setup(&dev, &controller, test_configuration_setup(1));
+
+    dev.interface.vtable = &vtable;
+    test_setup(&dev, &controller, test_flash_setup(.class));
+    dev.interface.vtable = &TestDevice.vtable;
+
+    try std.testing.expectEqual(.idle, dev.flash_reset_status);
+    try std.testing.expectEqual(0, buffer_control[0].in.read().AVAILABLE_0);
+    try std.testing.expectEqual(1, buffer_control[0].in.read().STALL);
+    try std.testing.expectEqual(1, buffer_control[0].out.read().STALL);
+    try std.testing.expectEqual(0, peripherals.USB.BUFF_STATUS.raw & 1);
+    try std.testing.expectEqual(0, microzig.hal.rom.flash_resets);
+
+    // The next SETUP can clear STALL and finish normally.
+    test_setup(&dev, &controller, test_flash_setup(.class));
+    try std.testing.expectEqual(0, buffer_control[0].in.read().STALL);
+    complete_status_in();
+    dev.poll(&controller);
+    try std.testing.expectEqual(1, microzig.hal.rom.flash_resets);
+}
+
+test "co-latched EP0 IN completion and SETUP or reset cannot commit flash reboot" {
+    if (!test_usb_core_available) return error.SkipZigTest;
+
+    for ([_]FlashStatusRace{ .setup, .bus_reset }) |event| {
+        var dev = TestDevice.init();
+        var controller: TestController = .init;
+        defer dev.deinit(&controller);
+        microzig.hal.rom.flash_resets = 0;
+        test_setup(&dev, &controller, test_configuration_setup(1));
+        test_setup(&dev, &controller, test_flash_setup(.class));
+        try std.testing.expectEqual(.armed, dev.flash_reset_status);
+
+        event.latch();
+        complete_status_in();
+        dev.poll(&controller);
+        try std.testing.expectEqual(.idle, dev.flash_reset_status);
+        try std.testing.expectEqual(0, microzig.hal.rom.flash_resets);
+        try std.testing.expectEqual(event == .setup, controller.drivers() != null);
+    }
+}
+
+test "replacement SETUP cancels a flash reset with a stale status latch" {
+    if (!test_usb_core_available) return error.SkipZigTest;
+
+    var buffer: [64]u8 align(64) = undefined;
+    var dev = test_device(&buffer);
+    var controller: TestController = .init;
+    defer dev.deinit(&controller);
+    const rom = microzig.hal.rom;
+    rom.flash_resets = 0;
+
+    test_setup(&dev, &controller, test_configuration_setup(1));
+    test_setup(&dev, &controller, test_flash_setup(.class));
+    try std.testing.expectEqual(1, buffer_control[0].in.read().AVAILABLE_0);
+    peripherals.USB.BUFF_STATUS.raw = 1;
+    latch_setup(test_configuration_setup(1));
+    peripherals.USB.INTS.modify(.{ .BUFF_STATUS = 1 });
+    dev.poll(&controller);
+
+    try std.testing.expect(dev.flash_reset_status == .idle);
+    try std.testing.expectEqual(0, peripherals.USB.BUFF_STATUS.raw);
+    try std.testing.expect(controller.drivers() != null);
+    peripherals.USB.INTS.write(.{});
+    complete_status_in();
+    dev.poll(&controller);
+    try std.testing.expectEqual(0, rom.flash_resets);
+}
+
+test "bus reset cancels a flash reset with a stale status latch" {
+    if (!test_usb_core_available) return error.SkipZigTest;
+
+    var buffer: [64]u8 align(64) = undefined;
+    var dev = test_device(&buffer);
+    var controller: TestController = .init;
+    defer dev.deinit(&controller);
+    const rom = microzig.hal.rom;
+    rom.flash_resets = 0;
+
+    test_setup(&dev, &controller, test_configuration_setup(1));
+    test_setup(&dev, &controller, test_flash_setup(.class));
+    try std.testing.expectEqual(1, buffer_control[0].in.read().AVAILABLE_0);
+    peripherals.USB.BUFF_STATUS.raw = 1;
+    peripherals.USB.INTS.write(.{ .BUFF_STATUS = 1 });
+    peripherals.USB.SIE_STATUS.latch(.{ .BUS_RESET = 1 });
+    dev.poll(&controller);
+
+    try std.testing.expect(dev.flash_reset_status == .idle);
+    try std.testing.expect(controller.drivers() == null);
+    try std.testing.expectEqual(0, buffer_control[0].in.read().AVAILABLE_0);
+    test_setup(&dev, &controller, test_configuration_setup(1));
+    peripherals.USB.INTS.write(.{});
+    complete_status_in();
+    dev.poll(&controller);
+    try std.testing.expectEqual(0, rom.flash_resets);
+}
+
+test "the BOOTSEL reset request accepts GPIOs 32 through 47 only on the larger package" {
+    if (!test_usb_core_available) return error.SkipZigTest;
+
+    const Controller = test_controller(.{ .reset = ResetDriver(0, 2){} });
+    var dev = TestDevice.init();
+    var controller: Controller = .init;
+    defer dev.deinit(&controller);
+    test_setup(&dev, &controller, test_configuration_setup(1));
+
+    const rom = microzig.hal.rom;
+    const ep0_in = &buffer_control[0].in;
+    var setup = test_flash_setup(.vendor);
+    setup.request = 0x01;
+    peripherals.SYSINFO.PACKAGE_SEL.write(.{ .PACKAGE_SEL = 0 });
+    for (32..48) |pin| {
+        setup.value = .from((@as(u16, @intCast(pin)) << 9) | 0x101);
+        test_setup(&dev, &controller, setup);
+        try std.testing.expectEqual(1, ep0_in.read().AVAILABLE_0);
+        try std.testing.expectEqual(pin, rom.bootsel.gpio.?);
+        try std.testing.expect(!rom.bootsel.active_low);
+        try std.testing.expectEqual(3, rom.bootsel.interfaces);
+    }
+    setup.value = .from((48 << 9) | 0x100);
+    test_setup(&dev, &controller, setup);
+    try std.testing.expectEqual(1, ep0_in.read().STALL);
+    try std.testing.expectEqual(@as(?u6, 47), rom.bootsel.gpio);
+
+    peripherals.SYSINFO.PACKAGE_SEL.write(.{ .PACKAGE_SEL = 1 });
+    setup.value = .from((32 << 9) | 0x100);
+    test_setup(&dev, &controller, setup);
+    try std.testing.expectEqual(1, ep0_in.read().STALL);
+    try std.testing.expectEqual(@as(?u6, 47), rom.bootsel.gpio);
+
+    setup.value = .from(0x80);
+    test_setup(&dev, &controller, setup);
+    try std.testing.expectEqual(1, ep0_in.read().AVAILABLE_0);
+    try std.testing.expect(!rom.bootsel.active_low);
+    try std.testing.expectEqual(@as(?u6, 0), rom.bootsel.gpio);
 }

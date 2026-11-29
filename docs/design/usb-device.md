@@ -156,7 +156,38 @@ Hardware handles SET_ADDRESS and its status (nRF52840 PS v1.1 §6.35.9, as cited
 | `core/src/core/usb/drivers/HID.zig:Runtime` | Init listens and starts IN ready. The driver reads at device packet capacity, rearms OUT after each read and publishes only complete reports of the advertised wire length. | Serves HID and report descriptors and accepts SET_REPORT(Output). Control output reaches `receive_report` on HALs with `control_out_data`. |
 | `core/src/core/usb/drivers/HID.zig:Runtime.send_report` | A refused nonempty write leaves IN ready. An accepted packet holds IN busy through completion, and `send_report` succeeds only when all report bytes were queued. | |
 | `core/src/core/usb/drivers/EchoExample.zig:Runtime` | Init listens and starts IN ready. The OUT handler reads into the allocated packet buffer and rearms at the advertised packet size. It echoes when IN is ready. | Accepts interface requests without a data hook. |
-| `port/raspberrypi/rp2xxx/src/hal/usb.zig:ResetDriver` | Interface only. | Handles RP2xxx vendor reset requests. |
+| `port/raspberrypi/rp2xxx/src/hal/usb.zig:ResetDriver` | Interface only. | Request 0x01 enters BOOTSEL with the selected activity GPIO and interface disable mask (RP2040 datasheet §2.8.3.1.5, RP2350 datasheet §5.4.8.24). A class/interface OUT request 0x02 with no data arms an EP0 IN status packet. The vendor/interface form is also accepted for compatibility. Completing the status packet triggers the normal flash boot path (RP2040 datasheet §2.8.1.1–2.8.1.2 and §4.7 WATCHDOG CTRL, RP2350 datasheet §5.4.8.24). |
+
+The top-level reset class works with every RP2xxx `Polled(config)` configuration, including
+wrapped device interfaces. `Polled.init` registers the single USBCTRL flash-reset hook. Pass
+the controller used for polling to `deinit(controller)`. Polling and teardown ignore handles
+from retired USBCTRL acquisitions. Teardown first checks for a completed
+flash-reset status packet and commits the reboot if completion ownership is clear. Otherwise it cancels any
+pending flash reset, clears the hook, and calls the controller's bus-reset path while USBCTRL
+is still accessible. It resets USBCTRL after the software configuration is retired. After reinit,
+`drivers()` returns null until the host selects a configuration again. After an attached session,
+`deinit` holds the pull-up off for 2 ms before returning so an immediate reinit still exposes the
+detach (USB 2.0 §7.1.7.3). Initialize, poll, and deinitialize USBCTRL from the same foreground
+context. The class accepts a flash reset only during SETUP dispatch by the registered controller.
+
+The Pico SDK reset interface uses a watchdog delay to leave time for EP0 status. MicroZig checks
+`SIE_STATUS.SETUP_REC` and `BUS_RESET` immediately before and after making the status buffer
+AVAILABLE. It commits only when the controller reports EP0 IN completion, releases the buffer,
+and neither event is latched. A replacement SETUP or reset before completion is confirmed
+cancels the reboot and withdraws any armed flash status packet. When a stale completion
+prevents arming and the request is still current, EP0 returns STALL. On RP2040 B0/B1, EP0 stalls
+both flash request forms before arming status because the port cannot use EP_ABORT to establish
+completion ownership (RP2040 datasheet §4.1.4 and erratum RP2040-E2). The application owns
+the watchdog until completion is confirmed. [Pico SDK flash reset](https://github.com/raspberrypi/pico-sdk/blob/2.3.0/src/rp2_common/pico_usb_reset/usb_reset.c#L110-L114)
+
+BOOTSEL interprets `wValue` bit 7 as the polarity of the GPIO override selected by bit 8.
+On RP2350 this sets `GPIO_PIN_ACTIVE_LOW` in the ROM BOOTSEL parameter
+(RP2350 datasheet §5.4.8.24). [Pico SDK BOOTSEL reset](https://github.com/raspberrypi/pico-sdk/blob/2.3.0/src/rp2_common/pico_usb_reset/usb_reset.c#L95-L106)
+RP2350A accepts GPIOs 0–29 and RP2350B accepts GPIOs 0–47 for the activity LED (RP2350 datasheet §3.1.3).
+When Arm firmware requests a BOOTSEL activity LED on RP2350A A2, the ROM helper prefers RISC-V
+BOOTSEL for the Pico SDK workaround to RP2350-E3. If the OTP critical flags disable RISC-V or
+the ROM rejects the switch with `BOOTROM_ERROR_INVALID_STATE`, enter Arm BOOTSEL with no activity
+GPIO override and keep the requested interface mask (RP2350 datasheet §§3.9, 5.4.8.17, 5.4.8.24).
 
 The Nordic and RP2xxx `usb_hid.zig` examples both service input from their foreground poll loop
 using the HAL clock and consume the LED byte through `receive_report`. Interrupt and control output
@@ -391,7 +422,7 @@ Run `zig build test` in each package. `core/build.zig:build` reaches USB via `co
 - **`port/nordic/nrf5x/`** checks DMA release and timeout in `port/nordic/nrf5x/src/hal/usbd/dma.zig` with "completed EasyDMA releases the workaround and allows the next transfer" and "EasyDMA timeout retains workaround and quarantines subsequent transfers".
 - **`port/nordic/nrf5x/`** checks EP0 in `port/nordic/nrf5x/src/hal/usbd/ep0.zig` with "a control read gets its status stage when the host has taken the last packet", "a control write whose data the controller refuses is stalled" and "SET_ADDRESS gets neither a status stage nor a stall".
 - **`port/nordic/nrf5x/`** checks EP0 OUT listen and termination in `port/nordic/nrf5x/src/hal/usbd/ep0.zig` with "a control write the controller listens for runs packet by packet" and "a control write's data stage runs until wLength or a short packet".
-- **`port/raspberrypi/rp2xxx/`** models OUT clear and rearm in `port/raspberrypi/rp2xxx/src/hal/usb.zig`. From the repo root, run `zig test port/raspberrypi/rp2xxx/src/hal/usb.zig`.
+- **`port/raspberrypi/rp2xxx/`** models OUT clear and rearm in `port/raspberrypi/rp2xxx/src/hal/usb.zig`. Run `zig build test` from the port directory.
 - **`port/wch/ch32v/`** checks wrong-toggle OUT in `port/wch/ch32v/src/usb_tests.zig` with "USBFS EP0 discards retransmitted OUT without advancing state" and "USBHS EP0 discards retransmitted OUT without advancing state".
 - Dedicated tests are absent for stationary handles, descriptor and handler rules, synchronous callbacks,
   packet and read capacities, clock and IRQ setup, Nordic attach/detach, physical toggles, RP2xxx and
@@ -405,7 +436,6 @@ Run `zig build test` in each package. `core/build.zig:build` reaches USB via `co
 - `port/wch/ch32v/src/hals/usbfs.zig:Polled.poll` uses the saved transfer flag after reset and can dispatch a SETUP from before the reset. ([#72](https://github.com/valthon/microzig/issues/72))
 - `port/wch/ch32v/src/hals/usbhs.zig:Polled.poll` can use saved SETUP_ACT or a SETUP token via TRANSFER after reset, so a stale SET_CONFIGURATION can recreate the runtime. ([#72](https://github.com/valthon/microzig/issues/72))
 - `port/wch/ch32v/src/hals/usbfs.zig:Polled.handle_in` rearms OUT at DATA0 after each EP0 IN completion, overwriting the OUT toggle set for the control read's status stage. ([#72](https://github.com/valthon/microzig/issues/72))
-- `port/raspberrypi/rp2xxx/src/hal/usb.zig:ResetDriver` calls USB boot reset in the flash-reset branch and logs the BOOTSEL LED and interface masks without passing them to the reset helper. ([#66](https://github.com/valthon/microzig/issues/66))
 - On RP2040 B2 and RP2350 if hardware test H8 fails, `port/raspberrypi/rp2xxx/src/hal/usb.zig:Polled.ep_set_stall` sets STALL by a read-modify-write without EP_ABORT. A STATUS-phase rewrite landing between the read and the write would be undone, leaving the already-sent buffer AVAILABLE and STALL set until the clear.
 - `port/raspberrypi/rp2xxx/src/hal/usb.zig:Polled.BufferWithdrawal.begin_abort` skips the abort handshake on RP2040 B0/B1 even with AVAILABLE set, so `core/src/core/usb/endpoint_buffer.zig:withdraw` rewrites buffer control and clears completion without hardware confirmation of ownership.
 - `port/raspberrypi/rp2xxx/src/hal/usb.zig:Polled.ep_writev`, `port/wch/ch32v/src/hals/usbfs.zig:Polled.ep_writev` and `port/wch/ch32v/src/hals/usbhs.zig:Polled.ep_writev` cap writes by buffer capacity, which can exceed the advertised packet size. ([#65](https://github.com/valthon/microzig/issues/65))

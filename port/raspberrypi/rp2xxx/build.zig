@@ -319,6 +319,19 @@ pub fn build(b: *std.Build) !void {
     translate_c.defineCMacro("PICO_NO_HARDWARE", "1");
     translate_c.addIncludePath(b.path("src/hal/pio/assembler"));
 
+    const usb_core_path = "../../../core/src/microzig.zig";
+    // The standalone port archive has no core dependency. Enable the cross-package
+    // USB tests only in a checkout that contains the core source.
+    const usb_core_source = try b.root.joinString(b.allocator, usb_core_path);
+    const has_usb_core = if (std.Io.Dir.cwd().access(b.graph.io, usb_core_source, .{}))
+        true
+    else |err| switch (err) {
+        error.FileNotFound => false,
+        else => return err,
+    };
+    const usb_test_options = b.addOptions();
+    usb_test_options.addOption(bool, "has_usb_core", has_usb_core);
+
     const unit_tests = b.addTest(.{
         .root_module = b.createModule(.{
             .root_source_file = b.path("src/hal.zig"),
@@ -330,13 +343,68 @@ pub fn build(b: *std.Build) !void {
             },
         }),
     });
+    const test_step = b.step("test", "Run platform agnostic unit tests");
+    // I2C tests use generated RP2040 registers through the core module.
+    // USB tests need their own MicroZig import backed by simulated MMIO.
+    const usb_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/hal/usb.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{.{ .name = "usb-test-options", .module = usb_test_options.createModule() }},
+        }),
+    });
+    test_step.dependOn(&b.addRunArtifact(usb_tests).step);
+    if (has_usb_core) {
+        const usb_core = b.createModule(.{
+            .root_source_file = b.path(usb_core_path),
+            .target = target,
+            .optimize = optimize,
+        });
+        const usb_test_microzig = b.createModule(.{
+            .root_source_file = b.path("src/hal/rom/test_microzig.zig"),
+            .imports = &.{.{ .name = "usb-core", .module = usb_core }},
+        });
+        usb_tests.root_module.addImport("microzig", usb_test_microzig);
+    }
     unit_tests.root_module.addIncludePath(b.path("src/hal/pio/assembler"));
     const use_fake_registers = target.query.isNative() and try add_i2c_host_imports(b, unit_tests.root_module);
     unit_tests.root_module.addImport("i2c-test-options", i2c_test_options(b, use_fake_registers));
 
     const unit_tests_run = b.addRunArtifact(unit_tests);
-    const test_step = b.step("test", "Run platform agnostic unit tests");
     test_step.dependOn(&unit_tests_run.step);
+
+    const RomTarget = struct { chip: []const u8, cpu: []const u8, modes: []const []const u8 };
+    for ([_]RomTarget{
+        .{ .chip = "RP2040", .cpu = "cortex_m0plus", .modes = &.{ "flash", "bootsel", "bootsel_mask" } },
+        .{ .chip = "RP2350", .cpu = "cortex_m33", .modes = &.{
+            "flash",               "bootsel",        "bootsel_mask", "gpio_zero", "no_gpio",  "qfn60", "qfn60_fallback",
+            "qfn60_no_otp_lookup", "qfn60_disabled", "qfn60_secure", "qfn60_a3",  "qfn60_a4",
+        } },
+        .{ .chip = "RP2350", .cpu = "hazard3", .modes = &.{"qfn60_riscv"} },
+    }) |rom_target| {
+        const options = b.addOptions();
+        options.addOption([]const u8, "chip_name", rom_target.chip);
+        options.addOption([]const u8, "cpu_name", rom_target.cpu);
+        const rom_microzig = b.createModule(.{
+            .root_source_file = b.path("src/hal/rom/test_reboot_microzig.zig"),
+            .imports = &.{.{ .name = "rom-test-config", .module = options.createModule() }},
+        });
+        const reboot_test = b.addExecutable(.{
+            .name = b.fmt("{s}-rom-reboot-test", .{rom_target.cpu}),
+            .root_module = b.createModule(.{
+                .root_source_file = b.path("src/hal/test_rom_reboot.zig"),
+                .target = target,
+                .optimize = optimize,
+                .imports = &.{.{ .name = "microzig", .module = rom_microzig }},
+            }),
+        });
+        for (rom_target.modes) |mode| {
+            const run = b.addRunArtifact(reboot_test);
+            run.addArg(mode);
+            test_step.dependOn(&run.step);
+        }
+    }
 
     // The PIO self-test runner's own unit tests need a Python 3 on PATH as
     // `python3`, so they are a separate step rather than part of `test`.
