@@ -113,6 +113,7 @@ pub const DeviceInterface = struct {
     };
 
     pub const StallError = error{ NotSupported, Timeout, Unavailable };
+    pub const StallAction = enum { set, clear, clear_and_retire_out };
 
     pub const VTable = struct {
         ep_writev: *const fn (*DeviceInterface, types.Endpoint.Num, []const []const u8) types.PacketLength,
@@ -122,9 +123,11 @@ pub const DeviceInterface = struct {
         /// Disable and disarm all non-control endpoints, discarding old completions.
         /// Called before replacing or deselecting an active configuration.
         ep_close_all: ?*const fn (*DeviceInterface) void = null,
-        /// Preserve armed packets and pending completions. A successful clear resets DATA0.
+        /// Set and clear preserve armed packets and pending completions. Both clear actions
+        /// reset DATA0. clear_and_retire_out discards undelivered completions on the
+        /// addressed OUT endpoint and keeps its outstanding listen armed.
         /// On error, leave the endpoint stall state unchanged.
-        ep_set_stall: ?*const fn (*DeviceInterface, types.Endpoint, bool) StallError!void = null,
+        ep_set_stall: ?*const fn (*DeviceInterface, types.Endpoint, StallAction) StallError!void = null,
         set_address: *const fn (*DeviceInterface, u7) void,
         /// The device hands the data stage of a control write to the controller, packet by
         /// packet, and leaves the answer to the request until the controller has seen the
@@ -212,14 +215,15 @@ pub const DeviceInterface = struct {
     pub fn ep_halt(self: *@This(), ep: types.Endpoint) (StallError || error{NotOpen})!void {
         if (self.configuring or ep.num == .ep0 or !self.opened.contains(ep))
             return error.NotOpen;
-        return self.set_halt(ep, true);
+        return self.set_halt(ep, .set);
     }
 
-    fn set_halt(self: *@This(), ep: types.Endpoint, stalled: bool) StallError!void {
+    fn set_halt(self: *@This(), ep: types.Endpoint, action: StallAction) StallError!void {
         if (self.isochronous.contains(ep)) return error.NotSupported;
         const set_stall = self.vtable.ep_set_stall orelse return error.NotSupported;
+        const stalled = action == .set;
         if (stalled and self.halted.contains(ep)) return;
-        try set_stall(self, ep, stalled);
+        try set_stall(self, ep, action);
         self.halted.set(ep, stalled);
     }
 
@@ -606,11 +610,34 @@ pub fn DeviceController(options: Options, Configurations: []const type) type {
                         setup.value.native() != @backingInt(types.FeatureSelector.EndpointHalt)) return nak;
                     const stalled = request == .set_feature;
                     if (ep.num == .ep0) return if (stalled) nak else ack;
-                    device_itf.set_halt(ep, stalled) catch return nak;
+                    if (!stalled and ep.dir == .out) {
+                        self.clear_out_halt(device_itf, ep) catch return nak;
+                    } else {
+                        device_itf.set_halt(ep, if (stalled) .set else .clear) catch return nak;
+                    }
                     return ack;
                 },
                 else => return nak,
             }
+        }
+
+        fn clear_out_halt(self: *@This(), device_itf: *DeviceInterface, ep: types.Endpoint) DeviceInterface.StallError!void {
+            if (self.driver_data) |*data| {
+                switch (ep.num) {
+                    inline else => |num| {
+                        const drv = comptime configurations[0].endpoint2driver[@backingInt(types.Dir.out)][@backingInt(num)];
+                        if (comptime drv.len != 0) {
+                            const Driver = @FieldType(configurations[0].RuntimeData, drv);
+                            if (comptime @hasDecl(Driver, "on_out_endpoint_reset")) {
+                                try device_itf.set_halt(ep, .clear_and_retire_out);
+                                @field(data, drv).on_out_endpoint_reset(num);
+                                return;
+                            }
+                        }
+                    },
+                }
+            }
+            try device_itf.set_halt(ep, .clear);
         }
 
         fn process_interface_setup(self: *@This(), device_itf: *DeviceInterface, setup: *const types.SetupPacket) ?[]const u8 {
@@ -791,6 +818,7 @@ const TestDevice = struct {
     address: ?u7 = null,
     /// What the next `ep_readv` returns: the packet the host sent.
     rx_packet: []const u8 = "",
+    pending_out: ?types.Endpoint = null,
 
     fn record(dev: *TestDevice, event: u8) void {
         if (!dev.record_endpoint_calls) return;
@@ -880,13 +908,14 @@ const TestDevice = struct {
         from(itf).stalled = .{};
     }
 
-    fn ep_set_stall(itf: *DeviceInterface, ep: types.Endpoint, stalled: bool) DeviceInterface.StallError!void {
+    fn ep_set_stall(itf: *DeviceInterface, ep: types.Endpoint, action: DeviceInterface.StallAction) DeviceInterface.StallError!void {
         const dev = from(itf);
         dev.record('s');
         dev.stall_calls += 1;
         dev.last_stall_ep = ep;
         if (dev.stall_error) |err| return err;
-        dev.stalled.set(ep, stalled);
+        if (action == .clear_and_retire_out and dev.pending_out == ep) dev.pending_out = null;
+        dev.stalled.set(ep, action == .set);
     }
 
     fn set_address(itf: *DeviceInterface, address: u7) void {
@@ -1634,6 +1663,69 @@ test "HID reassembles a 66-byte interrupt OUT report on a 64-byte endpoint" {
     try std.testing.expectEqual(0, dev.last_written_len);
     const control = hid.receive_report_bytes() orelse return error.MissingReport;
     try std.testing.expectEqualSlices(u8, &long_report, control);
+}
+
+test "HID starts a fresh OUT report after endpoint clear and reconfiguration" {
+    const Controller = DeviceController(test_options(), &.{test_configuration(.{ .hid = test_large_hid_options })});
+    const endpoints = Controller.config_descriptor.drv.hid;
+    const out = comptime endpoints.ep_out.endpoint;
+    const in = comptime endpoints.ep_in.endpoint;
+    var dev: TestDevice = .{ .interface = .{ .vtable = &TestDevice.vtable_halt } };
+    var ctl: Controller = .init;
+    try expect_setup_reply(&ctl, &dev, test_set_configuration(1), ack);
+
+    const first_packet = [_]u8{2} ++ @as([63]u8, @splat(0x5a));
+    const short_report = &[_]u8{ 1, 0x12 };
+    for ([_]enum { in_clear, failed_out_clear, out_clear, reconfigure }{ .in_clear, .failed_out_clear, .out_clear, .reconfigure }) |recovery| {
+        dev.rx_packet = &first_packet;
+        ctl.on_buffer(&dev.interface, out);
+        try std.testing.expect(ctl.drivers().?.hid.receive_report_bytes() == null);
+
+        switch (recovery) {
+            .in_clear => try expect_setup_reply(&ctl, &dev, test_endpoint_request(.clear_feature, in), ack),
+            .failed_out_clear => {
+                dev.stall_error = error.Unavailable;
+                try expect_setup_reply(&ctl, &dev, test_endpoint_request(.clear_feature, out), nak);
+                dev.stall_error = null;
+            },
+            .out_clear => {
+                try expect_setup_reply(&ctl, &dev, test_endpoint_request(.set_feature, out), ack);
+                try expect_setup_reply(&ctl, &dev, test_endpoint_request(.clear_feature, out), ack);
+            },
+            .reconfigure => try expect_setup_reply(&ctl, &dev, test_set_configuration(1), ack),
+        }
+
+        dev.rx_packet = short_report;
+        ctl.on_buffer(&dev.interface, out);
+        const report = ctl.drivers().?.hid.receive_report_bytes();
+        switch (recovery) {
+            .in_clear, .failed_out_clear => try std.testing.expectEqualSlices(u8, &(first_packet ++ short_report.*), report orelse return error.MissingReport),
+            .out_clear, .reconfigure => try std.testing.expectEqualSlices(u8, short_report, report orelse return error.MissingReport),
+        }
+    }
+}
+
+test "HID OUT halt clear does not splice a latched packet into the next report" {
+    const Controller = DeviceController(test_options(), &.{test_configuration(.{ .hid = test_large_hid_options })});
+    const out = comptime Controller.config_descriptor.drv.hid.ep_out.endpoint;
+    var dev: TestDevice = .{ .interface = .{ .vtable = &TestDevice.vtable_halt } };
+    var ctl: Controller = .init;
+    try expect_setup_reply(&ctl, &dev, test_set_configuration(1), ack);
+
+    const stale = [_]u8{2} ++ @as([63]u8, @splat(0x5a));
+    dev.rx_packet = &stale;
+    dev.pending_out = out;
+    try expect_setup_reply(&ctl, &dev, test_endpoint_request(.set_feature, out), ack);
+    try expect_setup_reply(&ctl, &dev, test_endpoint_request(.clear_feature, out), ack);
+    // HALs that service SETUP first dispatch any completion still pending here.
+    if (dev.pending_out != null) ctl.on_buffer(&dev.interface, out);
+
+    const fresh = [_]u8{ 1, 0x12 };
+    dev.rx_packet = &fresh;
+    ctl.on_buffer(&dev.interface, out);
+    const hid = &ctl.drivers().?.hid;
+    try std.testing.expectEqualSlices(u8, &fresh, hid.receive_report_bytes() orelse return error.MissingReport);
+    try std.testing.expect(hid.receive_report_bytes() == null);
 }
 
 test "HID sizes interrupt OUT descriptors and arms from HAL packet capabilities" {
@@ -2444,6 +2536,24 @@ test "device feature requests use all of wValue and report the remote wakeup ena
     try expect_setup_reply(&enabled, &dev, set, ack);
     enabled.on_bus_reset(&dev.interface);
     try expect_setup_reply(&enabled, &dev, get, &.{ 0, 0 });
+}
+
+test "clearing an unhalted CDC OUT endpoint preserves its pending packet" {
+    const out = halt_test_cdc.ep_out.endpoint;
+    var ctl: HaltTestController = .init;
+    var dev: TestDevice = .{ .interface = .{ .vtable = &TestDevice.vtable_halt } };
+    try expect_setup_reply(&ctl, &dev, test_set_configuration(1), ack);
+    const serial = &ctl.drivers().?.serial;
+
+    dev.rx_packet = "abc";
+    dev.pending_out = out;
+    try expect_setup_reply(&ctl, &dev, test_endpoint_request(.clear_feature, out), ack);
+    if (dev.pending_out != null) ctl.on_buffer(&dev.interface, out);
+
+    var received: [3]u8 = undefined;
+    try std.testing.expectEqual(0, serial.read(&received)); // Stage the completed packet from the HAL.
+    try std.testing.expectEqualStrings("abc", received[0..serial.read(&received)]);
+    try std.testing.expectEqual(0, serial.read(&received));
 }
 
 test "a class halt calls only ep_set_stall and leaves CDC awaiting completion" {

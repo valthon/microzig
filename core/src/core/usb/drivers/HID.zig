@@ -186,6 +186,11 @@ pub fn Runtime(report: usb.HID_report.Finalized) type {
             self.tx_ready.store(true, .seq_cst);
         }
 
+        /// Opt in to retiring pending OUT completions on halt clear, then reset report framing.
+        pub fn on_out_endpoint_reset(self: *@This(), ep: usb.types.Endpoint.Num) void {
+            if (ep == self.descriptor.ep_out.endpoint.num) self.out_partial_len = 0;
+        }
+
         pub fn on_rx(self: *@This(), ep: usb.types.Endpoint.Num) void {
             log.debug("rx ({t})", .{ep});
             if (self.packet_buffer) |packet| {
