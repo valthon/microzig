@@ -19,6 +19,7 @@ head=$(git -C "$repo" rev-parse --verify --end-of-options "$2^{commit}")
 zig=$(command -v "${ZIG:-zig}") || fail "Zig executable not found"
 # Keep the name of a shim symlink while making relative paths usable after cd.
 [[ "$zig" == /* ]] || zig=$PWD/$zig
+objcopy=$(command -v "${LLVM_OBJCOPY:-llvm-objcopy}") || fail "llvm-objcopy not found (set LLVM_OBJCOPY)"
 
 # Patterns match installed image stems. ESP names carry a chip or board prefix.
 declare -Ar excluded=(
@@ -76,7 +77,17 @@ build_suite() {
         image=$suite/${file#"$firmware"/}
         stem=${file##*/}
         stem=${stem%.*}
-        digest=$(sha256sum < "$file")
+        if [[ "$file" == *.elf ]]; then
+            # An ELF is compared without its symbol table and debug sections: a new
+            # declaration moves DWARF and symbols without changing what is flashed.
+            # The flashed images (.uf2, .hex, .bin) are compared whole; ESP images
+            # embed the ELF's hash, so a debug-only change still shows there.
+            "$objcopy" --strip-all -- "$file" "$scratch/stripped.elf" ||
+                fail "$side could not strip $image"
+            digest=$(sha256sum < "$scratch/stripped.elf")
+        else
+            digest=$(sha256sum < "$file")
+        fi
         for pattern in "${!excluded[@]}"; do
             if [[ "$stem" =~ $pattern ]]; then
                 printf 'SKIP %s %q (%s)\n' "$side" "$image" "${excluded[$pattern]}"
