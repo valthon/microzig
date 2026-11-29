@@ -82,8 +82,9 @@ pub const DeviceCapabilities = struct {
 /// Wraps a Descriptor type. Returned by the `create` method of the Descriptor.
 pub fn DriverInfo(Descriptor: type) type {
     return struct {
-        /// If not void, a pointer to a value of this type
-        /// will be passed to driver's init function.
+        /// For non-void Alloc, Configuration passes a pointer to this storage to
+        /// Runtime.init_with_alloc when declared, or to Runtime.init otherwise.
+        /// For void Alloc, Configuration calls Runtime.init without that pointer.
         Alloc: type = void,
         /// Field attributes of `Alloc`
         alloc_attrs: std.lang.Type.Struct.FieldAttributes = .{},
@@ -1273,23 +1274,468 @@ fn test_data_request(request: u8, length: u16) types.SetupPacket {
     };
 }
 
-const TestDiscardController = DeviceController(test_options(), &.{test_configuration(.{
+const TestHidController = DeviceController(test_options(), &.{test_configuration(.{
     .hid = drivers.HID_Interrupt{
         .subclass = .Boot,
-        .protocol = .NoneRequired,
-        .poll_interval = 10,
+        .protocol = .Boot,
+        .poll_interval = 1,
         .report = HID_report.Finalized.boot_keyboard,
     },
 })});
 
-test "SET_REPORT without class_data drains one packet before status" {
+test "the controller's HID runtime can be passed to a helper using the public type" {
+    const Keyboard = drivers.HID_Interrupt.Runtime(HID_report.Finalized.boot_keyboard);
+    const helpers = struct {
+        fn send_key(hid: *Keyboard) bool {
+            var input = std.mem.zeroes(Keyboard.ReportIn);
+            input.keys[0] = .a;
+            return hid.send_report(&input);
+        }
+    };
+
+    var dev: TestDevice = .{};
+    var ctl: TestHidController = .init;
+    ctl.on_setup_req(&dev.interface, &test_set_configuration(1));
+    try std.testing.expect(helpers.send_key(&ctl.drivers().?.hid));
+}
+
+const TestReportHidController = blk: {
+    var builder: HID_report = .generic_desktop;
+    builder.add_raw(.local_usage_enum(.{ .generic_desktop = .keyboard }));
+    builder.add_raw(.{ .main_collection = .Application });
+    builder.add_data_dynamic("modifiers", u8, .keyboard, .lctrl, 8, .in);
+    builder.add_data_dynamic("led", u8, .led, .num_lock, 5, .out);
+    builder.add_data_static(8, .out);
+    break :blk DeviceController(test_options(), &.{test_configuration(.{
+        .hid = drivers.HID_Interrupt{
+            .subclass = .Unspecified,
+            .protocol = .NoneRequired,
+            .poll_interval = 10,
+            .report = builder.finalize(),
+        },
+    })});
+};
+
+fn test_hid_control_output(dev: *TestDevice, ctl: *TestReportHidController, packet: []const u8) !void {
+    const written = dev.written;
+    var setup = test_data_request(0x09, 2); // SET_REPORT(Output)
+    setup.value = .from(0x0200);
+    dev.control.setup(&setup);
+    ctl.on_setup_req(&dev.interface, &setup);
+    try std.testing.expect(!dev.control.needs_stall());
+    try std.testing.expectEqual(written, dev.written);
+
+    try std.testing.expect(dev.control.out_packet());
+    dev.rx_packet = packet;
+    ctl.on_buffer(&dev.interface, .out(.ep0));
+    try std.testing.expect(!dev.control.needs_stall());
+    try std.testing.expectEqual(written + 1, dev.written);
+    try std.testing.expectEqual(0, dev.last_written_len);
+}
+
+test "HID output keeps only the latest valid report in either callback order" {
+    const ep_out = comptime TestReportHidController.config_descriptor.drv.hid.ep_out.endpoint;
+    const interrupt: []const u8 = &.{ 0x01, 0x00 };
+    const control: []const u8 = &.{ 0x02, 0x00 };
+    for ([_]bool{ true, false }) |interrupt_first| {
+        var dev: TestDevice = .{ .interface = .{ .vtable = &TestDevice.vtable_control_out } };
+        var ctl: TestReportHidController = .init;
+        ctl.on_setup_req(&dev.interface, &test_set_configuration(1));
+        const hid = &ctl.drivers().?.hid;
+        if (!interrupt_first) try test_hid_control_output(&dev, &ctl, control);
+        dev.rx_packet = interrupt;
+        ctl.on_buffer(&dev.interface, ep_out);
+        if (interrupt_first) try test_hid_control_output(&dev, &ctl, control);
+
+        const output = hid.receive_report() orelse return error.MissingReport;
+        try std.testing.expectEqualSlices(u8, if (interrupt_first) control else interrupt, std.mem.asBytes(&output));
+        try std.testing.expect(hid.receive_report() == null);
+    }
+}
+
+test "HID accepts numbered SET_REPORT on both HAL paths" {
+    const WireReport = extern struct { id: u8, payload: [3]u8 };
+    const Controller = comptime blk: {
+        var builder: HID_report = .generic_desktop;
+        builder.add_raw(.local_usage_enum(.{ .generic_desktop = .keyboard }));
+        builder.add_raw(.{ .main_collection = .Application });
+        builder.add_raw(.{ .global_report_id = 1 });
+        builder.add_data_dynamic("modifiers", u8, .keyboard, .lctrl, 8, .in);
+        builder.add_data_static(8, .out);
+        builder.add_raw(.{ .global_push = null });
+        builder.add_raw(.{ .global_report_id = 200 });
+        builder.add_data_static(16, .out);
+        builder.add_data_static(8, .out);
+        builder.add_raw(.{ .global_pop = null });
+        builder.add_data_static(8, .out);
+        var report = builder.finalize();
+        report.out = WireReport;
+        break :blk DeviceController(test_options(), &.{test_configuration(.{
+            .hid = drivers.HID_Interrupt{
+                .subclass = .Unspecified,
+                .protocol = .NoneRequired,
+                .poll_interval = 10,
+                .report = report,
+            },
+        })});
+    };
+
+    for ([_]*const DeviceInterface.VTable{ &TestDevice.vtable_control_out, &TestDevice.vtable }) |vtable| {
+        var dev: TestDevice = .{ .interface = .{ .vtable = vtable } };
+        var ctl: Controller = .init;
+        ctl.on_setup_req(&dev.interface, &test_set_configuration(1));
+        const hid = &ctl.drivers().?.hid;
+        try std.testing.expectEqual(4, dev.last_listened_len);
+        for ([_]u16{ 0x0201, 0x0202 }) |value| {
+            // ID 1 needs three bytes, and ID 2 is not advertised.
+            var invalid = test_data_request(0x09, 4);
+            invalid.value = .from(value);
+            const listened = dev.listened;
+            const written = dev.written;
+            dev.control.setup(&invalid);
+            ctl.on_setup_req(&dev.interface, &invalid);
+            try std.testing.expect(dev.control.needs_stall());
+            try std.testing.expectEqual(listened, dev.listened);
+            try std.testing.expectEqual(written, dev.written);
+        }
+        for ([_][]const u8{ &.{ 1, 0x12, 0x34 }, &.{ 200, 0x56, 0x78, 0x9a } }) |packet| {
+            var setup = test_data_request(0x09, @intCast(packet.len));
+            setup.value = .from(0x0200 | @as(u16, packet[0]));
+            const listened = dev.listened;
+            const written = dev.written;
+            dev.control.setup(&setup);
+            ctl.on_setup_req(&dev.interface, &setup);
+            try std.testing.expect(!dev.control.needs_stall());
+            try std.testing.expect(hid.receive_report() == null);
+            if (vtable.control_out_data) {
+                try std.testing.expectEqual(listened + 1, dev.listened);
+                try std.testing.expectEqual(written, dev.written);
+                try std.testing.expect(dev.control.out_packet());
+                dev.rx_packet = packet;
+                ctl.on_buffer(&dev.interface, .out(.ep0));
+                if (packet.len == @sizeOf(WireReport)) {
+                    const output: WireReport = hid.receive_report() orelse return error.MissingReport;
+                    try std.testing.expectEqual(packet[0], output.id);
+                    try std.testing.expectEqualSlices(u8, packet[1..], &output.payload);
+                } else {
+                    try std.testing.expect(hid.receive_report() == null);
+                    const output = hid.receive_report_bytes() orelse return error.MissingReport;
+                    try std.testing.expectEqualSlices(u8, packet, output);
+                }
+                try std.testing.expect(hid.receive_report_bytes() == null);
+            } else {
+                try std.testing.expectEqual(listened, dev.listened);
+                try std.testing.expect(!dev.control.out_packet());
+                try std.testing.expect(hid.receive_report() == null);
+            }
+            try std.testing.expect(!dev.control.needs_stall());
+            try std.testing.expectEqual(written + 1, dev.written);
+            try std.testing.expectEqual(0, dev.last_written_len);
+        }
+
+        const ep_out = comptime Controller.config_descriptor.drv.hid.ep_out.endpoint;
+        const interrupt: []const u8 = &.{ 1, 0x33, 0x44 };
+        dev.rx_packet = interrupt;
+        ctl.on_buffer(&dev.interface, ep_out);
+        if (vtable.control_out_data) {
+            var mismatched = test_data_request(0x09, 4);
+            mismatched.value = .from(0x02c8);
+            dev.control.setup(&mismatched);
+            ctl.on_setup_req(&dev.interface, &mismatched);
+            try std.testing.expect(dev.control.out_packet());
+            dev.rx_packet = &.{ 1, 0x55, 0x66 }; // A complete ID 1 report, delivered in place of ID 200.
+            ctl.on_buffer(&dev.interface, .out(.ep0));
+            try std.testing.expect(dev.control.needs_stall());
+        }
+        const output = hid.receive_report_bytes() orelse return error.MissingReport;
+        try std.testing.expectEqualSlices(u8, interrupt, output);
+        try std.testing.expect(hid.receive_report_bytes() == null);
+    }
+}
+
+test "HID receive drops a short report and rearms for the next one" {
+    const ep_out = comptime TestReportHidController.config_descriptor.drv.hid.ep_out.endpoint;
+    var dev: TestDevice = .{};
+    var ctl: TestReportHidController = .init;
+    ctl.on_setup_req(&dev.interface, &test_set_configuration(1));
+    const hid = &ctl.drivers().?.hid;
+
+    dev.rx_packet = &.{1};
+    ctl.on_buffer(&dev.interface, ep_out);
+    try std.testing.expect(hid.receive_report() == null);
+    try std.testing.expectEqual(2, dev.listened);
+
+    dev.rx_packet = &.{ 2, 0 };
+    ctl.on_buffer(&dev.interface, ep_out);
+    const received = hid.receive_report() orelse return error.MissingReport;
+    try std.testing.expectEqualSlices(u8, dev.rx_packet, std.mem.asBytes(&received));
+    try std.testing.expectEqual(3, dev.listened);
+    try std.testing.expect(hid.receive_report() == null);
+}
+
+test "numbered HID interrupt OUT fits the wire report at open and rearm" {
+    const options: drivers.HID_Interrupt = comptime blk: {
+        var builder: HID_report = .generic_desktop;
+        builder.add_raw(.local_usage_enum(.{ .generic_desktop = .keyboard }));
+        builder.add_raw(.{ .main_collection = .Application });
+        builder.add_raw(.{ .global_report_id = 1 });
+        builder.add_data_dynamic("modifiers", u8, .keyboard, .lctrl, 8, .in);
+        builder.add_data_static(8, .out);
+        break :blk .{
+            .subclass = .Unspecified,
+            .protocol = .NoneRequired,
+            .poll_interval = 1,
+            .report = builder.finalize(),
+        };
+    };
+    const Controller = DeviceController(test_options(), &.{test_configuration(.{ .hid = options })});
+    const ep_out = comptime Controller.config_descriptor.drv.hid.ep_out;
+    var dev: TestDevice = .{};
+    var ctl: Controller = .init;
+    ctl.on_setup_req(&dev.interface, &test_set_configuration(1));
+    const hid = &ctl.drivers().?.hid;
+    try std.testing.expectEqual(2, ep_out.max_packet_size.native());
+    for ([_][2]u8{ .{ 1, 0x12 }, .{ 1, 0x34 } }) |packet| {
+        // Model a HAL that can only hand over the bytes opened and armed for OUT.
+        dev.rx_packet = packet[0..@min(packet.len, ep_out.max_packet_size.native(), dev.last_listened_len)];
+        ctl.on_buffer(&dev.interface, ep_out.endpoint);
+        const output = hid.receive_report_bytes() orelse return error.MissingReport;
+        try std.testing.expectEqualSlices(u8, &packet, output);
+        try std.testing.expectEqual(2, dev.last_listened_len);
+    }
+}
+
+test "HID controller accepts a descriptor with all 255 report IDs" {
+    const WireReport = extern struct { id: u8, value: u8 };
+    const options: drivers.HID_Interrupt = comptime blk: {
+        const header = [_]u8{
+            0x06, 0x00, 0xff, // Vendor usage page
+            0x09, 0x01, 0xa1, 0x01, // Application collection
+            0x15, 0x00, 0x26, 0xff, 0x00, // Logical range 0 to 255
+            0x75, 0x08, 0x95, 0x01, // One eight-bit field per main item
+        };
+        var outputs: [255 * 6]u8 = undefined;
+        for (1..256) |id| {
+            const offset = (id - 1) * 6;
+            outputs[offset..][0..6].* = .{ 0x85, @intCast(id), 0x09, 0x01, 0x91, 0x02 };
+        }
+        const input_and_end = [_]u8{ 0x09, 0x02, 0x81, 0x02, 0xc0 };
+        break :blk .{
+            .subclass = .Unspecified,
+            .protocol = .NoneRequired,
+            .poll_interval = 1,
+            .report = .{ .descriptor = &(header ++ outputs ++ input_and_end), .in = WireReport, .out = WireReport },
+        };
+    };
+    const Controller = DeviceController(test_options(), &.{test_configuration(.{ .hid = options })});
+    var dev: TestDevice = .{ .interface = .{ .vtable = &TestDevice.vtable_control_out } };
+    var ctl: Controller = .init;
+    ctl.on_setup_req(&dev.interface, &test_set_configuration(1));
+    var setup = test_data_request(0x09, 2);
+    setup.value = .from(0x02ff);
+    dev.control.setup(&setup);
+    ctl.on_setup_req(&dev.interface, &setup);
+    try std.testing.expect(dev.control.out_packet());
+    dev.rx_packet = &.{ 255, 42 };
+    ctl.on_buffer(&dev.interface, .out(.ep0));
+    try std.testing.expect(!dev.control.needs_stall());
+    const output: WireReport = ctl.drivers().?.hid.receive_report() orelse return error.MissingReport;
+    try std.testing.expectEqual(WireReport{ .id = 255, .value = 42 }, output);
+
+    // Direct users can still initialize the public type and reject overlength packets
+    // even when the HAL reports the number of bytes copied.
+    const ep_out = comptime Controller.config_descriptor.drv.hid.ep_out.endpoint;
+    const desc = comptime Controller.config_descriptor.drv.hid;
+    var direct: drivers.HID_Interrupt.Runtime(options.report) = undefined;
+    direct.init(options, &desc, &dev.interface);
+    dev.rx_packet = &.{ 255, 43, 0 };
+    direct.on_rx(ep_out.num);
+    try std.testing.expect(direct.receive_report() == null);
+    dev.rx_packet = &.{ 255, 44 };
+    direct.on_rx(ep_out.num);
+    const interrupt: WireReport = direct.receive_report() orelse return error.MissingReport;
+    try std.testing.expectEqual(WireReport{ .id = 255, .value = 44 }, interrupt);
+}
+
+const test_large_hid_options: drivers.HID_Interrupt = blk: {
+    var builder: HID_report = .generic_desktop;
+    builder.add_raw(.local_usage_enum(.{ .generic_desktop = .keyboard }));
+    builder.add_raw(.{ .main_collection = .Application });
+    builder.add_raw(.{ .global_report_id = 1 });
+    builder.add_data_dynamic("modifiers", u8, .keyboard, .lctrl, 8, .in);
+    builder.add_data_static(8, .out);
+    builder.add_raw(.{ .global_report_id = 2 });
+    builder.add_data_selector("keys", .keyboard, 65, .out);
+    var report = builder.finalize();
+    report.out = [64]u8;
+    break :blk .{
+        .subclass = .Unspecified,
+        .protocol = .NoneRequired,
+        .poll_interval = 1,
+        .report = report,
+    };
+};
+
+test "HID reassembles a 66-byte interrupt OUT report on a 64-byte endpoint" {
+    const Controller = DeviceController(test_options(), &.{test_configuration(.{ .hid = test_large_hid_options })});
+    const ep_out = comptime Controller.config_descriptor.drv.hid.ep_out;
+    var dev: TestDevice = .{ .interface = .{ .vtable = &TestDevice.vtable_control_out } };
+    var ctl: Controller = .init;
+    ctl.on_setup_req(&dev.interface, &test_set_configuration(1));
+    const hid = &ctl.drivers().?.hid;
+    try std.testing.expectEqual(64, ep_out.max_packet_size.native());
+    try std.testing.expectEqual(64, dev.last_listened_len);
+
+    const short_report: []const u8 = &.{ 1, 0x12 };
+    // The two-byte tail would look like another ID 1 report if parsed on its own.
+    const long_report = [_]u8{2} ++ @as([63]u8, @splat(0x5a)) ++ [_]u8{ 1, 0x34 };
+    dev.rx_packet = short_report;
+    ctl.on_buffer(&dev.interface, ep_out.endpoint);
+    dev.rx_packet = long_report[0..64];
+    ctl.on_buffer(&dev.interface, ep_out.endpoint);
+    try std.testing.expectEqual(64, dev.last_listened_len);
+    const previous = hid.receive_report_bytes() orelse return error.MissingReport;
+    try std.testing.expectEqualSlices(u8, short_report, previous);
+    try std.testing.expect(hid.receive_report_bytes() == null);
+
+    dev.rx_packet = long_report[64..];
+    ctl.on_buffer(&dev.interface, ep_out.endpoint);
+    try std.testing.expectEqual(64, dev.last_listened_len);
+    const interrupt = hid.receive_report_bytes() orelse return error.MissingReport;
+    try std.testing.expectEqualSlices(u8, &long_report, interrupt);
+    try std.testing.expect(hid.receive_report_bytes() == null);
+
+    // A short continuation ends an incomplete report without publishing it.
+    dev.rx_packet = long_report[0..64];
+    ctl.on_buffer(&dev.interface, ep_out.endpoint);
+    dev.rx_packet = long_report[64..65];
+    ctl.on_buffer(&dev.interface, ep_out.endpoint);
+    try std.testing.expect(hid.receive_report_bytes() == null);
+    dev.rx_packet = short_report;
+    ctl.on_buffer(&dev.interface, ep_out.endpoint);
+    const next_interrupt = hid.receive_report_bytes() orelse return error.MissingReport;
+    try std.testing.expectEqualSlices(u8, short_report, next_interrupt);
+
+    const written = dev.written;
+    var setup = test_data_request(0x09, long_report.len);
+    setup.value = .from(0x0202);
+    dev.control.setup(&setup);
+    ctl.on_setup_req(&dev.interface, &setup);
+    try std.testing.expect(dev.control.out_packet());
+    dev.rx_packet = long_report[0..64];
+    ctl.on_buffer(&dev.interface, .out(.ep0));
+    try std.testing.expectEqual(written, dev.written);
+    try std.testing.expect(hid.receive_report_bytes() == null);
+    try std.testing.expect(dev.control.out_packet());
+    dev.rx_packet = long_report[64..];
+    ctl.on_buffer(&dev.interface, .out(.ep0));
+    try std.testing.expect(!dev.control.needs_stall());
+    try std.testing.expectEqual(written + 1, dev.written);
+    try std.testing.expectEqual(0, dev.last_written_len);
+    const control = hid.receive_report_bytes() orelse return error.MissingReport;
+    try std.testing.expectEqualSlices(u8, &long_report, control);
+}
+
+test "HID sizes interrupt OUT descriptors and arms from HAL packet capabilities" {
+    inline for ([_]types.PacketLength{ 64, 512 }, [_]u16{ 64, 66 }) |capacity, out_size| {
+        const options = comptime blk: {
+            var opts = test_options();
+            opts.device_capabilities.max_packet_size = capacity;
+            break :blk opts;
+        };
+        const Controller = DeviceController(options, &.{test_configuration(.{ .hid = test_large_hid_options })});
+        const ep_out = comptime Controller.config_descriptor.drv.hid.ep_out;
+        try std.testing.expectEqual(out_size, ep_out.max_packet_size.native());
+
+        var dev: TestDevice = .{};
+        var ctl: Controller = .init;
+        ctl.on_setup_req(&dev.interface, &test_set_configuration(1));
+        try std.testing.expectEqual(out_size, dev.last_listened_len);
+        dev.rx_packet = if (capacity == 512) &([_]u8{2} ++ @as([65]u8, @splat(0x5a))) else &.{ 1, 0x12 };
+        ctl.on_buffer(&dev.interface, ep_out.endpoint);
+        try std.testing.expectEqual(out_size, dev.last_listened_len);
+        const report = ctl.drivers().?.hid.receive_report_bytes() orelse return error.MissingReport;
+        try std.testing.expectEqualSlices(u8, dev.rx_packet, report);
+    }
+}
+
+test "HID advertises and sends a 65-byte input report on a 512-byte HAL" {
+    const WireInput = extern struct { id: u8, keys: [64]u8 };
+    const hid_options: drivers.HID_Interrupt = comptime blk: {
+        var builder: HID_report = .generic_desktop;
+        builder.add_raw(.local_usage_enum(.{ .generic_desktop = .keyboard }));
+        builder.add_raw(.{ .main_collection = .Application });
+        builder.add_raw(.{ .global_report_id = 1 });
+        builder.add_data_selector("keys", .keyboard, 64, .in);
+        var report = builder.finalize();
+        report.in = WireInput;
+        report.out = [1]u8;
+        break :blk .{
+            .subclass = .Unspecified,
+            .protocol = .NoneRequired,
+            .poll_interval = 1,
+            .report = report,
+        };
+    };
+    const options = comptime blk: {
+        var opts = test_options();
+        opts.device_capabilities.max_packet_size = 512;
+        break :blk opts;
+    };
+    const Controller = DeviceController(options, &.{test_configuration(.{ .hid = hid_options })});
+    const desc = comptime Controller.config_descriptor.drv.hid;
+    try std.testing.expectEqual(65, desc.ep_in.max_packet_size.native());
+
+    var dev: TestDevice = .{ .packet_size = 512 };
+    var ctl: Controller = .init;
+    ctl.on_setup_req(&dev.interface, &test_set_configuration(1));
+    const report: WireInput = .{ .id = 1, .keys = @splat(4) };
+    const written = dev.written;
+    try std.testing.expect(ctl.drivers().?.hid.send_report(&report));
+    try std.testing.expectEqual(written + 1, dev.written);
+    try std.testing.expectEqualSlices(u8, std.mem.asBytes(&report), dev.last_written_data[0..dev.last_written_len]);
+
+    var direct: drivers.HID_Interrupt.Runtime(hid_options.report) = undefined;
+    direct.init(hid_options, &desc, &dev.interface);
+    try std.testing.expect(direct.send_report(&report));
+    try std.testing.expectEqual(written + 2, dev.written);
+    try std.testing.expectEqualSlices(u8, std.mem.asBytes(&report), dev.last_written_data[0..dev.last_written_len]);
+}
+
+test "input-only HID keeps the reserved OUT endpoint size from its supplied type" {
+    const options: drivers.HID_Interrupt = comptime blk: {
+        var builder: HID_report = .generic_desktop;
+        builder.add_raw(.local_usage_enum(.{ .generic_desktop = .keyboard }));
+        builder.add_raw(.{ .main_collection = .Application });
+        builder.add_data_dynamic("modifiers", u8, .keyboard, .lctrl, 8, .in);
+        var report = builder.finalize();
+        report.out = [2]u8;
+        break :blk .{
+            .subclass = .Unspecified,
+            .protocol = .NoneRequired,
+            .poll_interval = 1,
+            .report = report,
+        };
+    };
+    const Controller = DeviceController(test_options(), &.{test_configuration(.{ .hid = options })});
+    var dev: TestDevice = .{};
+    var ctl: Controller = .init;
+    ctl.on_setup_req(&dev.interface, &test_set_configuration(1));
+    try std.testing.expectEqual(2, dev.last_listened_len);
+}
+
+const TestDiscardController = DeviceController(test_options(), &.{test_configuration(.{
+    .echo = drivers.EchoExample{},
+})});
+
+test "control write without class_data drains one packet before status" {
     var dev: TestDevice = .{ .interface = .{ .vtable = &TestDevice.vtable_control_out } };
     var ctl: TestDiscardController = .init;
     ctl.on_setup_req(&dev.interface, &test_set_configuration(1));
     const written = dev.written;
     const listened = dev.listened;
 
-    ctl.on_setup_req(&dev.interface, &test_data_request(0x09, 8));
+    ctl.on_setup_req(&dev.interface, &test_data_request(0x30, 8));
     try std.testing.expectEqual(written, dev.written);
     try std.testing.expectEqual(listened + 1, dev.listened);
     dev.rx_packet = &@as([8]u8, @splat(0x42));
@@ -1299,14 +1745,9 @@ test "SET_REPORT without class_data drains one packet before status" {
     try std.testing.expectEqual(listened + 1, dev.listened);
 }
 
-test "discarding SET_REPORT does not discard another interface's class_data" {
+test "discarding a control write does not discard another interface's class_data" {
     const Controller = DeviceController(test_options(), &.{test_configuration(.{
-        .hid = drivers.HID_Interrupt{
-            .subclass = .Boot,
-            .protocol = .NoneRequired,
-            .poll_interval = 10,
-            .report = HID_report.Finalized.boot_keyboard,
-        },
+        .echo = drivers.EchoExample{},
         .data = TestDataDriver{},
     })});
     var dev: TestDevice = .{ .interface = .{ .vtable = &TestDevice.vtable_control_out } };
@@ -1316,9 +1757,9 @@ test "discarding SET_REPORT does not discard another interface's class_data" {
     const written = dev.written;
     const listened = dev.listened;
 
-    var report = test_data_request(0x09, 8);
-    report.index = .from(Controller.config_descriptor.drv.hid.interface.interface_number);
-    ctl.on_setup_req(&dev.interface, &report);
+    var ignored = test_data_request(0x30, 8);
+    ignored.index = .from(Controller.config_descriptor.drv.echo.itf.interface_number);
+    ctl.on_setup_req(&dev.interface, &ignored);
     try std.testing.expectEqual(written, dev.written);
     try std.testing.expectEqual(listened + 1, dev.listened);
     dev.rx_packet = &@as([8]u8, @splat(0x42));
@@ -1342,14 +1783,14 @@ test "discarding SET_REPORT does not discard another interface's class_data" {
     try std.testing.expectEqualSlices(u8, &bytes, driver.data[0..driver.data_len.?]);
 }
 
-test "SET_REPORT without class_data drains multiple packets before status" {
+test "control write without class_data drains multiple packets before status" {
     var dev: TestDevice = .{ .interface = .{ .vtable = &TestDevice.vtable_control_out } };
     var ctl: TestDiscardController = .init;
     ctl.on_setup_req(&dev.interface, &test_set_configuration(1));
     const written = dev.written;
     const listened = dev.listened;
 
-    ctl.on_setup_req(&dev.interface, &test_data_request(0x09, 130));
+    ctl.on_setup_req(&dev.interface, &test_data_request(0x30, 130));
     try std.testing.expectEqual(written, dev.written);
     try std.testing.expectEqual(listened + 1, dev.listened);
     for (0..2) |i| {
@@ -1365,12 +1806,12 @@ test "SET_REPORT without class_data drains multiple packets before status" {
     try std.testing.expectEqual(listened + 3, dev.listened);
 }
 
-test "a new SETUP abandons a partially discarded SET_REPORT" {
+test "a new SETUP abandons a partially discarded control write" {
     var dev: TestDevice = .{ .interface = .{ .vtable = &TestDevice.vtable_control_out } };
     var ctl: TestDiscardController = .init;
     ctl.on_setup_req(&dev.interface, &test_set_configuration(1));
     const before = dev.written;
-    ctl.on_setup_req(&dev.interface, &test_data_request(0x09, 130));
+    ctl.on_setup_req(&dev.interface, &test_data_request(0x30, 130));
     dev.rx_packet = &@as([64]u8, @splat(0x42));
     ctl.on_buffer(&dev.interface, .out(.ep0));
     try std.testing.expectEqual(before, dev.written);
@@ -1383,7 +1824,7 @@ test "a new SETUP abandons a partially discarded SET_REPORT" {
     try std.testing.expectEqual(listened, dev.listened);
 
     // A subsequent write counts from zero, rather than resuming the abandoned one.
-    ctl.on_setup_req(&dev.interface, &test_data_request(0x09, 8));
+    ctl.on_setup_req(&dev.interface, &test_data_request(0x30, 8));
     try std.testing.expectEqual(written, dev.written);
     try std.testing.expectEqual(listened + 1, dev.listened);
     dev.rx_packet = &@as([8]u8, @splat(0x24));
@@ -1392,13 +1833,13 @@ test "a new SETUP abandons a partially discarded SET_REPORT" {
     try std.testing.expectEqual(0, dev.last_written_len);
 }
 
-test "SET_REPORT without class_data keeps immediate status on a legacy HAL" {
+test "control write without class_data keeps immediate status on a legacy HAL" {
     var dev: TestDevice = .{};
     var ctl: TestDiscardController = .init;
     ctl.on_setup_req(&dev.interface, &test_set_configuration(1));
     const written = dev.written;
     const listened = dev.listened;
-    ctl.on_setup_req(&dev.interface, &test_data_request(0x09, 130));
+    ctl.on_setup_req(&dev.interface, &test_data_request(0x30, 130));
     try std.testing.expectEqual(written + 1, dev.written);
     try std.testing.expectEqual(0, dev.last_written_len);
     try std.testing.expectEqual(listened, dev.listened);
