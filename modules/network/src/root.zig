@@ -436,7 +436,7 @@ pub const tcp = struct {
                 var ret: lwip.err_t = lwip.ERR_OK;
                 if (self.pcb != null) {
                     self.close() catch |err| {
-                        log.err("c_on_recv close unexpected {}", .{err});
+                        log.warn("c_on_recv close unexpected {}", .{err});
                         ret = lwip.ERR_ABRT;
                     };
                     if (self.on_close) |cb| cb(self, Error.EndOfStream);
@@ -591,7 +591,7 @@ pub const tcp = struct {
         ) callconv(.c) lwip.err_t {
             const self: *Self = @ptrCast(@alignCast(ptr.?));
             if (to_error(ce)) |err| {
-                log.err("c_on_accept {}", .{err});
+                log.warn("c_on_accept {}", .{err});
                 return lwip.ERR_OK;
             }
             var conn = self.on_accept() orelse {

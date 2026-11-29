@@ -1,6 +1,6 @@
 # DHCPv4 server
 
-Covers: modules/dhcp-server/, examples/espressif/esp/src/softap.zig
+Covers: modules/dhcp-server/, examples/espressif/esp/src/softap.zig, examples/raspberrypi/rp2xxx/src/net/access_point.zig
 
 ## Purpose
 
@@ -38,6 +38,7 @@ earlier lease can be offered to another client until the first one renews or reb
   address just acknowledged (for logging) and the client MAC.
 - `examples/espressif/esp/src/softap.zig:dhcp_receive`: lwIP raw UDP callback on ESP;
   `max_stations` and `Dhcp` size the pool against the access point's station limit.
+- `examples/raspberrypi/rp2xxx/src/net/access_point.zig`: `net.Udp` callback on the Pico W.
 
 ## Invariants
 
@@ -115,6 +116,7 @@ Consumer trace: every caller of `modules/dhcp-server`.
 | Consumer | Receive path | Clock | Send path | Pool | Serialization |
 | --- | --- | --- | --- | --- | --- |
 | `examples/espressif/esp/src/softap.zig` | `udp_recv` callback on a PCB bound to port 67 and the AP netif; drops a source port other than 68; copies the pbuf chain into a 1500-byte stack buffer | `hal.time.get_time_since_boot`, truncated to ms | `pbuf_alloc` and `udp_sendto_if` on the AP netif to `Reply.destination`, port 68 | `lease_count` is twice `max_stations`, the access point's `max_connections`; one-hour leases | lwIP core lock: `tcpip_input` with locked input runs the receive callback in the Wi-Fi receive task holding it; nothing else calls the server |
+| `examples/raspberrypi/rp2xxx/src/net/access_point.zig` | `net.Udp.bind(67, on_recv)`; drops a source port other than 68; reassembles the segments up to `last_fragment` into a static buffer | `time.get_time_since_boot`, truncated to ms | `net.Udp.send` to `Reply.destination`, port 68 | sixteen entries, one-hour leases; the CYW43439 driver has no station limit to size against | single foreground loop around `Interface.poll` |
 
 ### Pool sizing
 
@@ -132,6 +134,10 @@ entry (see Open questions), so the bound does not hold for it. When those entrie
 time later. A shorter `lease_ms` lets the pool absorb more departures per hour, at the cost of
 more frequent renewals. `max_stations` is checked at comptime against the station list the blob
 can report (`radio.wifi.max_ap_stations`), and `Wifi.apply` rejects a larger `max_connections`.
+
+The CYW43439 driver sets no station limit and reports no station events, so the Pico W example
+cannot tie the pool to a cap; it uses a pool larger than the stations it expects, and past that a
+new client waits for a lease to expire as above.
 
 ## Prior art
 
@@ -213,5 +219,7 @@ in `examples/espressif/esp/`:
 
 ## Open questions
 
+- No station limit in the CYW43439 driver, so a Pico W access point cannot cap stations below
+  its pool size.
 - Leases are keyed on `chaddr` only; a client that changes its MAC (randomization per connection)
   takes a new address each time until the old one expires, and uses up the pool's margin.

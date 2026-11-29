@@ -158,6 +158,21 @@ For RX, the wrapper checks that `head` and `len` describe a frame within the sup
   bus status word. Preserve the four-byte alignment and accessible tail padding
   for the TX adapter's word-rounded transfer. The driver reports association as
   link state and checks firmware credit before writing TX.
+- `drivers/src/wireless/cyw43439/wifi.zig:start_ap` makes the same link an access point:
+  it marks the station join events done, so link state follows the chip's link event. In the
+  access point role, ioctls wait longer while the AP starts, and link state follows only the
+  link event: `deauth_ind` (one per departing station) and the station `auth`, `psk_sup` and
+  `set_ssid` events are ignored, and a link drop sets no `err`. Station mode keeps the short
+  wait and still fails authentication on `deauth_ind`. After a finished AP teardown, the driver
+  returns to `.none` and ignores join events. A join in progress stays
+  `.joining` until an essential event (`auth`, `link`, `psk_sup`, `set_ssid`, or a station's
+  `deauth_ind`) decides it, and scan results never change join state. `join` and `start_ap`
+  check the SSID and passphrase lengths against what their fixed buffers hold, and return
+  `error.InvalidSsid` or `error.InvalidPassphrase` before they talk to the chip. The phases of a
+  join and an access point, including a failed AP start or stop, are in
+  [CYW43439 Wi-Fi lifecycle](cyw43439-wifi.md).
+  `examples/raspberrypi/rp2xxx/src/net/access_point.zig:main` serves DHCP from
+  [DHCPv4 server](dhcp-server.md) and a TCP echo.
 - In `examples/raspberrypi/rp2xxx/src/net/irq.zig:main`, GPIO masks the source and posts a wake,
   and the foreground reads and clears the wake flags in one critical section
   (`examples/raspberrypi/rp2xxx/src/net/irq.zig:take_wakeup_source`).
@@ -176,12 +191,20 @@ For RX, the wrapper checks that `head` and `len` describe a frame within the sup
 - [Interrupt handling and ISR routing](interrupts.md) covers the ISR-to-foreground handoff.
 - [Base driver interfaces](base-interfaces.md) describes device vtables for portable drivers.
 - [ESP Wi-Fi handle](esp-wifi-handle.md) covers Wi-Fi ownership and lifecycle.
+- [CYW43439 Wi-Fi lifecycle](cyw43439-wifi.md) covers the Pico W station and access point phases.
 
 ## Evidence
 
 - `drivers/src/wireless/cyw43439/wifi.zig` defines "events to join_state" for association
-  state and "receive capacity rejects oversized packets and polls full Ethernet frames"
-  for checking RX capacity before the bus read. No build test step includes these tests.
+  state, "deauth_ind ends a station association but not an access point", "an access point
+  link drop sets no error and recovers" and "an access point follows only its link, not station
+  join events" for the role split, "join events during pending AP teardown are ignored",
+  "a finished AP teardown leaves no join state behind",
+  "a driver with no join or access point ignores join events but takes scan results",
+  "a station join survives scan and association events before any essential event",
+  "join and start_ap reject credentials their buffers cannot hold" for the length checks,
+  and "receive capacity rejects oversized packets and polls full Ethernet frames"
+  for checking RX capacity before the bus read. Run them with `zig build test` in `drivers/`.
 - The AP's DHCP server and its tests are in [DHCPv4 server](dhcp-server.md).
 - The ESP example host tests exercise the C exports for ISR mailbox posting and TCP/IP
   core lock ownership. They also exercise the TCP server bind failure and coexistence

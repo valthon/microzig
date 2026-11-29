@@ -56,6 +56,7 @@ pub fn init(config: Config) !Self {
     const pins = config.pins;
     const pio = config.pio;
     const sm = try pio.claim_unused_state_machine();
+    errdefer pio.unclaim(sm);
 
     // Chip select pin setup
     pins.cs.set_function(.sio);
@@ -97,25 +98,35 @@ pub fn init(config: Config) !Self {
         },
     });
 
+    errdefer {
+        pio.sm_set_enabled(sm, false);
+        pio.remove_program(cyw43spi_program, offset) catch @panic("gSPI program reservation lost");
+    }
+
+    var spi: Self = .{ .pio = pio, .sm = sm, .offset = offset, .pins = pins };
+    try spi.power_cycle();
+    return spi;
+}
+
+/// Restore the gSPI pins and cycle WL_ON using the existing PIO allocation.
+pub fn power_cycle(self: *Self) !void {
+    const pio = self.pio;
+    const sm = self.sm;
+    const pins = self.pins;
+
+    pio.sm_set_enabled(sm, false);
     try pio.sm_set_pindir(sm, pins.clk, 1, .out);
     try pio.sm_set_pindir(sm, pins.io, 1, .out);
     try pio.sm_set_pin(sm, pins.clk, 1, 0);
     try pio.sm_set_pin(sm, pins.io, 1, 0);
+    pins.cs.put(1);
 
-    // Power init sequence
     pins.pwr.set_function(.sio);
     pins.pwr.set_direction(.out);
     pins.pwr.put(0);
     hal.time.sleep_ms(50);
     pins.pwr.put(1);
     hal.time.sleep_ms(250);
-
-    return .{
-        .pio = pio,
-        .sm = sm,
-        .offset = offset,
-        .pins = pins,
-    };
 }
 
 pub fn read(self: *Self, words: []u32) void {

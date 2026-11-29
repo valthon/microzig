@@ -81,8 +81,11 @@ pub fn main() !void {
         const src = take_wakeup_source();
 
         if (src.wifi) {
-            // Interrupt will be enabled after last packet is read
-            try nic.poll();
+            // The driver re-arms WL_HOST_WAKE on drain or F2 recovery exhaustion.
+            nic.poll() catch |err| switch (err) {
+                error.Cyw43F2RecoveryExhausted => log.warn("F2 recovery will resume on the next wake", .{}),
+                else => return err,
+            };
             log.debug("{}", .{nic.stat});
         }
         if (src.tick) {

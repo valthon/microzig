@@ -518,11 +518,12 @@ pub const WiFi = struct {
         country: Chip.InitOptions.Country = .{},
     };
 
-    spi: Spi = undefined,
+    spi: ?Spi = null,
     chip: Chip = .{}, // cyw43 chip interface
     handle_irq: bool = false,
 
     pub fn init(self: *Self, opt: Options) !*Chip {
+        if (self.spi != null) return error.WiFiAlreadyInitialized;
         self.spi = try Spi.init(.{});
         self.handle_irq = opt.handle_irq;
         try self.chip.init(
@@ -543,6 +544,27 @@ pub const WiFi = struct {
         return &self.chip;
     }
 
+    /// Recover the chip using the PIO state machine and program claimed by init.
+    pub fn restart(self: *Self, opt: Options) !*Chip {
+        if (self.spi == null) return error.WiFiNotInitialized;
+        var cycle: RestartCycle = .{ .wifi = self, .handle_irq = opt.handle_irq };
+        try self.chip.restart(.{ .country = opt.country }, &cycle, RestartCycle.run);
+        if (opt.handle_irq) self.set_irq_enabled(true);
+        return &self.chip;
+    }
+
+    const RestartCycle = struct {
+        wifi: *Self,
+        handle_irq: bool,
+
+        fn run(ptr: *anyopaque) !void {
+            const cycle: *RestartCycle = @ptrCast(@alignCast(ptr));
+            cycle.wifi.disable_irq();
+            try cycle.wifi.spi.?.power_cycle();
+            cycle.wifi.handle_irq = cycle.handle_irq;
+        }
+    };
+
     fn write(ptr: *anyopaque, words: []u32) void {
         const self: *Self = @ptrCast(@alignCast(ptr));
 
@@ -551,7 +573,7 @@ pub const WiFi = struct {
         if (enabled) self.set_irq_enabled(false);
         defer if (enabled) self.set_irq_enabled(true);
 
-        self.spi.write(words);
+        self.spi.?.write(words);
     }
 
     fn read(ptr: *anyopaque, words: []u32) void {
@@ -562,7 +584,7 @@ pub const WiFi = struct {
         if (enabled) self.set_irq_enabled(false);
         defer if (enabled) self.set_irq_enabled(true);
 
-        self.spi.read(words);
+        self.spi.?.read(words);
     }
 
     fn irq_cleared(ptr: *anyopaque) void {
@@ -572,12 +594,13 @@ pub const WiFi = struct {
     }
 
     fn set_irq_enabled(self: *Self, enable: bool) void {
-        self.spi.pins.io.set_irq_enabled(.{ .high = 1 }, enable);
+        if (self.spi) |*spi| spi.pins.io.set_irq_enabled(.{ .high = 1 }, enable);
     }
 
     // Returns true if this is source of interrupt
     pub fn disable_irq_if(self: *Self, trg: hal.gpio.IrqTrigger) bool {
-        if (trg.pin == self.spi.pins.io and trg.events.high == 1) {
+        const spi = self.spi orelse return false;
+        if (trg.pin == spi.pins.io and trg.events.high == 1) {
             self.set_irq_enabled(false);
             return true;
         }
@@ -590,7 +613,8 @@ pub const WiFi = struct {
 
     fn is_irq_enabled(self: *Self) bool {
         if (!self.handle_irq) return false;
-        const events = irq_enabled_events(self.spi.pins.io);
+        const spi = self.spi orelse return false;
+        const events = irq_enabled_events(spi.pins.io);
         return events.high == 1;
     }
 
