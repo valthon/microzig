@@ -133,6 +133,12 @@ original bus that still owns staging before asserting chip select.
 After `BusStuck` from a concrete SPIM transfer, keep its DMA buffers alive and
 untouched until a later transfer, apply, or deinit confirms DMA release.
 SPIM `apply` and `deinit` leave the configuration intact on `BusStuck`.
+The Sense TWIM adapter stages both phases of a combined transaction, copies the
+reply after success, and releases caller buffers on every return. Keep its staging
+stationary in DMA-accessible RAM until recovery completes.
+After `BusStuck` from a concrete TWIM transfer, keep its DMA buffers alive and
+untouched until a later transfer, apply, or deinit confirms DMA release.
+TWIM `apply` and `deinit` leave the configuration intact on `BusStuck`.
 Recovery leaves the controller enabled and waits for STOPPED before a new transfer or
 teardown. SPIM also checks END for DMA release. The HAL records which mode has an
 unfinished STOP when the final latch read at the cleanup deadline still cannot
@@ -140,6 +146,7 @@ confirm release. Serialize calls on each shared instance
 across modes. The guard checks the record until the required completion events arrive.
 After recovery, mode changes clear the shared DMA pointers and counts while the
 instance is disabled.
+Both I²C HALs also check before validating the target address or cycling ENABLE.
 The legacy TWI adapters map that error to `IoError` for datagrams and to
 `UnknownAbort` for addressed I²C. Legacy TWI `reset` leaves the instance intact
 and logs a warning if recovery is still pending. [nRF52840 Product Specification v1.2, §§6.1.2, 6.25.4–5 and 6.31.1, 6.31.3, 6.31.5](https://docs-be.nordicsemi.com/bundle/nRF52840_PS_v1.2/raw/resource/enus/nRF52840_PS_v1.2.pdf?save_local=true)
@@ -264,7 +271,6 @@ A hardware abort ends a STOP wait even if no STOP was observed.
 - `port/raspberrypi/rp2xxx/src/hal/spi.zig:SPI.writev_blocking` and `SPI.readv_blocking` wait without software deadlines.
 - `port/nordic/nrf5x/src/hal/drivers.zig:SPI_Device` uses incompatible HAL signatures in its concrete read/write helpers. ([#76](https://github.com/valthon/microzig/issues/76))
 - `port/nordic/nrf5x/src/hal/spim.zig:SPIM.inner_tx_rx` can slice past an exhausted direction on a later DMA chunk, including when a one-way transfer spans multiple chunks. ([#76](https://github.com/valthon/microzig/issues/76))
-- `port/nordic/nrf5x/src/hal/i2cdma.zig:I2C.wait` requests STOP on timeout and returns before waiting for STOPPED, so the DMA buffers may still be in use. ([#76](https://github.com/valthon/microzig/issues/76))
 - `port/wch/ch32v/src/hals/spi.zig:SPI.write_dma` waits for DMA without a deadline and uses an incrementing RX slice over a one-byte dummy, which can overwrite adjacent stack bytes. ([#78](https://github.com/valthon/microzig/issues/78))
 - `port/wch/ch32v/src/hals/spi.zig:SPI.read_dma` waits for DMA without a deadline and uses an incrementing TX slice over a one-byte dummy, which can transmit adjacent stack bytes. ([#78](https://github.com/valthon/microzig/issues/78))
 - `port/wch/ch32v/src/hals/i2c.zig:I2C.write_dma` and `I2C.read_dma` also wait for DMA completion without a deadline. ([#78](https://github.com/valthon/microzig/issues/78))
