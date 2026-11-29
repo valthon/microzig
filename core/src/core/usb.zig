@@ -554,10 +554,13 @@ pub fn DeviceController(options: Options, Configurations: []const type) type {
                                 setup.length.native() != 0) return nak;
                             self.new_address = std.math.cast(u7, setup.value.native()) orelse return nak;
                         },
-                        .set_configuration => self.process_set_config(device_itf, setup.value.native()),
+                        .set_configuration => {
+                            const value = setup.value.native();
+                            if (value != 0 and value != config_descriptor.first.configuration_value) return nak;
+                            self.process_set_config(device_itf, value);
+                        },
                         // One byte: bConfigurationValue of the selected configuration, or 0
-                        // while there is none (USB 2.0, 9.4.2). There is only one configuration,
-                        // which any SET_CONFIGURATION value other than 0 selects.
+                        // while there is none (USB 2.0, 9.4.2).
                         .get_configuration => return if (self.cfg_num == 0)
                             &.{0}
                         else
@@ -2040,6 +2043,26 @@ test "SET_CONFIGURATION with the current value opens the endpoints again" {
     ctl.on_setup_req(&dev.interface, &test_set_configuration(0));
     try std.testing.expect(ctl.drivers() == null);
     try std.testing.expectEqual(6, dev.opened);
+}
+
+test "SET_CONFIGURATION stalls unadvertised values without touching endpoints" {
+    const advertised = HaltTestController.config_descriptor.first.configuration_value;
+    const ep = halt_test_cdc.ep_in.endpoint;
+    var dev: TestDevice = .{ .interface = .{ .vtable = &TestDevice.vtable_halt } };
+    var ctl: HaltTestController = .init;
+    for ([_]u16{ 0, advertised }) |selected| {
+        try expect_setup_reply(&ctl, &dev, test_set_configuration(selected), ack);
+        if (selected != 0) try expect_setup_reply(&ctl, &dev, test_endpoint_request(.set_feature, ep), ack);
+        const opened = dev.opened;
+        const closed = dev.closed;
+        for ([_]u16{ 2, 0x0101 }) |invalid| {
+            try expect_setup_reply(&ctl, &dev, test_set_configuration(invalid), nak);
+            try std.testing.expectEqual(opened, dev.opened);
+            try std.testing.expectEqual(closed, dev.closed);
+            try std.testing.expectEqual(selected != 0, ctl.drivers() != null);
+            try expect_setup_reply(&ctl, &dev, test_endpoint_request(.get_status, ep), if (selected != 0) &.{ 1, 0 } else nak);
+        }
+    }
 }
 
 test "reconfiguration and deconfiguration close the old endpoints before reuse" {
