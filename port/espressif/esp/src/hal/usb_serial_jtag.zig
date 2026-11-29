@@ -409,9 +409,9 @@ fn wait_for_tx(deadline: Deadline) error{Timeout}!void {
 /// the cause and this remedy are empirical (C6 bench observations, see the
 /// port README). Callers write it only after reading DATA_FREE as 0. If the
 /// host reads the buffer between that read and this write, WR_DONE commits
-/// an empty buffer and a zero-length packet goes out, which CDC ACM hosts
-/// ignore. Our writers flush every packet they write, so it never commits a
-/// partial packet of ours.
+/// an empty buffer, sending a zero-length packet that can end an IN transfer.
+/// Our writers commit every packet before waiting for it to drain, so this
+/// recovery write never commits a partial packet of ours.
 fn release_stuck_tx() void {
     tx_fifo_flush();
 }
@@ -428,7 +428,8 @@ fn release_stuck_tx_at_boot() void {
     if (tx_fifo_full()) release_stuck_tx();
 }
 
-/// Success means the host consumed every flushed packet, including the final one.
+/// Success means the host consumed every packet, including the zero-length
+/// terminator when the final data packet fills EP1.
 /// A host can consume packets before an application opens the port.
 /// Timeout means the host did not consume a packet before the deadline.
 /// A timeout can follow partial delivery; retrying the whole slice may duplicate data.
@@ -437,6 +438,12 @@ fn release_stuck_tx_at_boot() void {
 /// quiesce logging before using this API. The deadline covers the whole write.
 pub fn write_blocking(data: []const u8, deadline: Deadline) error{Timeout}!usize {
     if (data.len == 0) return 0;
+    try write_data(data, deadline);
+    if (data.len % 64 == 0) try send_zlp(deadline);
+    return data.len;
+}
+
+fn write_data(data: []const u8, deadline: Deadline) error{Timeout}!void {
     release_stuck_tx_at_boot();
     try wait_for_tx(deadline);
     var offset: usize = 0;
@@ -446,7 +453,13 @@ pub fn write_blocking(data: []const u8, deadline: Deadline) error{Timeout}!usize
         try wait_for_tx(deadline);
         offset += packet.len;
     }
-    return data.len;
+}
+
+/// Call after the final full packet drains. ESP-IDF v6.1.1's
+/// usb_serial_jtag_isr_handler_default flushes the empty FIFO to end the IN transfer.
+fn send_zlp(deadline: Deadline) error{Timeout}!void {
+    tx_fifo_flush();
+    try wait_for_tx(deadline);
 }
 
 fn commit_packet(packet: []const u8) void {
@@ -460,8 +473,10 @@ fn commit_packet(packet: []const u8) void {
 /// shared `deadline` when set. A reservation that needs room sends packets the
 /// same way until the moved bytes fit in the sent prefix. No failed bytes are
 /// retained for a later message. Only the logger holds lines for a port open.
+/// Flush to finish the transfer, including any required zero-length packet.
+/// Serialize other TX users through the flush.
 pub const Writer = struct {
-    const tx_vtable: std.Io.Writer.VTable = .{ .drain = drain, .rebase = rebase };
+    const tx_vtable: std.Io.Writer.VTable = .{ .drain = drain, .rebase = rebase, .flush = flush };
 
     interface: std.Io.Writer,
     storage: []u8,
@@ -469,6 +484,7 @@ pub const Writer = struct {
     /// When set, every drain uses this deadline instead of `timeout`.
     deadline: ?Deadline = null,
     err: ?error{Timeout} = null,
+    zlp_deadline: ?Deadline = null,
 
     pub fn init(buffer: []u8) Writer {
         return .{
@@ -478,18 +494,37 @@ pub const Writer = struct {
     }
 
     /// Discards buffered bytes and restores the full buffer that drains shorten.
+    /// A terminator owed for data already sent remains pending until flush.
     pub fn discard(self: *Writer) void {
         self.interface = .{ .buffer = self.storage, .vtable = &tx_vtable };
+    }
+
+    fn abandon_transfer(self: *Writer) void {
+        self.discard();
+        self.zlp_deadline = null;
+    }
+
+    fn fail(self: *Writer, err: error{Timeout}) std.Io.Writer.Error {
+        self.abandon_transfer();
+        self.err = err;
+        return error.WriteFailed;
     }
 
     fn send_packet(self: *Writer, bytes: []const u8) std.Io.Writer.Error!usize {
         const deadline = self.deadline orelse Deadline.init_relative(tx_clock.get_time_since_boot(), self.timeout);
         self.err = null;
-        return write_blocking(bytes[0..@min(64, bytes.len)], deadline) catch |err| {
-            self.discard();
-            self.err = err;
-            return error.WriteFailed;
-        };
+        const packet = bytes[0..@min(64, bytes.len)];
+        write_data(packet, deadline) catch |err| return self.fail(err);
+        self.zlp_deadline = if (packet.len == 64) deadline else null;
+        return packet.len;
+    }
+
+    fn flush(w: *std.Io.Writer) std.Io.Writer.Error!void {
+        const self: *Writer = @alignCast(@fieldParentPtr("interface", w));
+        try w.defaultFlush();
+        const deadline = self.zlp_deadline orelse return;
+        send_zlp(deadline) catch |err| return self.fail(err);
+        self.zlp_deadline = null;
     }
 
     fn rebase(w: *std.Io.Writer, preserve: usize, capacity: usize) std.Io.Writer.Error!void {
@@ -644,7 +679,7 @@ fn Logger(comptime hold_size: usize) type {
                 microzig.cpu.interrupt.disable_interrupts();
             }
             state.takeover(&writer.interface.end);
-            writer.discard();
+            writer.abandon_transfer();
             if (hold_enabled) {
                 hold.phase = .inactive;
                 hold.panic_mode = true;
@@ -662,7 +697,7 @@ fn Logger(comptime hold_size: usize) type {
 
         /// Owner only: drops the current call's line. Replay accounts for its own line.
         fn drop_line() void {
-            writer.discard();
+            writer.abandon_transfer();
             state.host_stalled = true;
             count_dropped();
         }
@@ -702,7 +737,7 @@ fn Logger(comptime hold_size: usize) type {
             if (hold_size > length_size) {
                 writer.interface = .{ .buffer = hold_bytes[length_size..], .vtable = &staging_vtable };
             }
-            defer writer.discard();
+            defer writer.abandon_transfer();
             try print_line(&writer.interface, format, args);
             if (writer.interface.vtable == &staging_vtable) {
                 append_line(&hold_bytes, writer.interface.end);
@@ -750,6 +785,7 @@ fn Logger(comptime hold_size: usize) type {
                     commit_packet(packet);
                     sent += packet.len;
                     try wait_for_tx(deadline);
+                    if (sent == line.len and packet.len == 64) try send_zlp(deadline);
                 }
             }
         }
@@ -926,7 +962,7 @@ test "logger strings crossing the line buffer keep their fields" {
         test_host.reset();
         test_host.latency_us = 1100;
         logger.state = .{};
-        logger.writer.discard();
+        logger.writer.abandon_transfer();
         const field: [len]u8 = @splat('h');
         logger.log(.info, .default, "FIELD {s} END", .{&field});
         try std.testing.expect(std.mem.indexOf(u8, test_host.output(), comptime std.fmt.comptimePrint("FIELD {s} END\r\n", .{field})) != null);
@@ -937,7 +973,7 @@ test "logger strings crossing the line buffer keep their fields" {
 fn reset_test_logger() void {
     test_host.reset();
     logger.state = .{};
-    logger.writer.discard();
+    logger.writer.abandon_transfer();
 }
 
 const HeldTestLogger = Logger(256);
@@ -946,7 +982,7 @@ fn reset_held_test_logger() void {
     test_host.reset();
     HeldTestLogger.state = .{};
     HeldTestLogger.hold = .{};
-    HeldTestLogger.writer.discard();
+    HeldTestLogger.writer.abandon_transfer();
     boot_tx_checked = false;
 }
 
@@ -1787,6 +1823,90 @@ test "write_blocking accepts driver deadlines on the host" {
     try std.testing.expectEqual(0, try write_blocking("", .no_deadline));
     const deadline: microzig.drivers.time.Deadline = .init_absolute(.from_us(1000));
     try std.testing.expectEqual(1, try write_blocking("x", deadline));
+}
+
+test "writes terminate with a ZLP only after a final full packet" {
+    if (!host_test) return error.SkipZigTest;
+    const cases = .{
+        .{ 63, &.{63} },
+        .{ 64, &.{ 64, 0 } },
+        .{ 65, &.{ 64, 1 } },
+        .{ 128, &.{ 64, 64, 0 } },
+    };
+    inline for (cases) |case| {
+        const payload: [case[0]]u8 = @splat('x');
+        test_host.reset();
+        test_host.latency_us = 500;
+        try std.testing.expectEqual(payload.len, try write_blocking(&payload, .init_absolute(.from_us(3000))));
+        try std.testing.expectEqualSlices(u8, case[1], test_host.packet_lengths());
+        try std.testing.expectEqualStrings(&payload, test_host.output());
+
+        // A full packet can drain either while writing or during flush.
+        inline for (.{ 0, 64, 128 }) |capacity| {
+            test_host.reset();
+            test_host.latency_us = 500;
+            var buffer: [capacity]u8 = undefined;
+            var writer = Writer.init(&buffer);
+            try writer.interface.writeAll(&payload);
+            try writer.interface.flush();
+            try writer.interface.flush();
+            try std.testing.expectEqualSlices(u8, case[1], test_host.packet_lengths());
+            try std.testing.expectEqualStrings(&payload, test_host.output());
+        }
+    }
+}
+
+test "direct and replayed 64-byte log lines terminate with a ZLP" {
+    if (!host_test) return error.SkipZigTest;
+    const payload: [45]u8 = @splat('x');
+    reset_test_logger();
+    test_host.latency_us = 500;
+    logger.log(.info, .default, "{s}", .{&payload});
+    try std.testing.expectEqualSlices(u8, &.{ 64, 0 }, test_host.packet_lengths());
+    try std.testing.expectEqual(@as(usize, 0), logger.state.dropped_lines);
+
+    reset_held_test_logger();
+    test_host.latency_us = 500;
+    test_host.masked = true;
+    HeldTestLogger.log(.info, .default, "{s}", .{&payload});
+    test_host.masked = false;
+    HeldTestLogger.log(.info, .default, "{s}", .{&payload});
+    // The initial empty probe precedes both replayed lines.
+    try std.testing.expectEqualSlices(u8, &.{ 0, 64, 0, 64, 0 }, test_host.packet_lengths());
+    try std.testing.expectEqual(@as(usize, 0), HeldTestLogger.state.dropped_lines);
+}
+
+test "Writer discard preserves the terminator for bytes already sent" {
+    if (!host_test) return error.SkipZigTest;
+    test_host.reset();
+    var writer = Writer.init(&.{});
+    const payload: [64]u8 = @splat('x');
+    try writer.interface.writeAll(&payload);
+    try std.testing.expectEqualSlices(u8, &.{64}, test_host.packet_lengths());
+
+    writer.discard();
+    try writer.interface.flush();
+    try std.testing.expectEqualSlices(u8, &.{ 64, 0 }, test_host.packet_lengths());
+}
+
+test "the ZLP uses the final data packet deadline" {
+    if (!host_test) return error.SkipZigTest;
+    const payload: [64]u8 = @splat('x');
+    test_host.reset();
+    test_host.latency_us = 1100;
+    try std.testing.expectError(error.Timeout, write_blocking(&payload, .init_absolute(.from_us(2000))));
+    try std.testing.expectEqualSlices(u8, &.{64}, test_host.packet_lengths());
+    try std.testing.expectEqual(@as(usize, 2), test_host.packet_count);
+
+    test_host.reset();
+    test_host.latency_us = 1100;
+    var writer = Writer.init(&.{});
+    writer.timeout = .from_ms(2);
+    try writer.interface.writeAll(&payload);
+    try std.testing.expectError(error.WriteFailed, writer.interface.flush());
+    try std.testing.expectEqual(error.Timeout, writer.err.?);
+    try std.testing.expectEqualSlices(u8, &.{64}, test_host.packet_lengths());
+    try std.testing.expectEqual(@as(usize, 2), test_host.packet_count);
 }
 
 test "draining a large buffer bounds bytes relocated" {
