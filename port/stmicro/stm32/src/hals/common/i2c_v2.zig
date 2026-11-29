@@ -256,9 +256,14 @@ pub const I2C_Device = struct {
         addr.check_reserved() catch {
             return InterfaceError.TargetAddressReserved;
         };
-        for (write_chunks, 0..) |chunk, index| {
-            try i2c.i2c.write_blocking_restart(addr, chunk);
-            try i2c.i2c.read_blocking(addr, read_chunks[index]);
+        if (write_chunks.len != read_chunks.len) return error.Unsupported;
+        // Validate every pair before starting a write that leaves the bus at TC.
+        for (write_chunks, read_chunks) |tx, rx| {
+            if (tx.len > std.math.maxInt(u8) or rx.len > std.math.maxInt(u8)) return error.BufferOverrun;
+        }
+        for (write_chunks, read_chunks) |tx, rx| {
+            try i2c.i2c.write_blocking_restart(addr, tx);
+            try i2c.i2c.read_blocking(addr, rx);
         }
     }
 
@@ -274,3 +279,16 @@ pub const I2C_Device = struct {
         return .{ .ptr = i2c, .vtable = &device_vtable };
     }
 };
+
+test "I2C v2 rejects mismatched vectors before starting a write" {
+    var regs = std.mem.zeroes(I2C_Peripherals);
+    var adapter: I2C_Device = .{ .i2c = .{ .regs = &regs, .timingr = undefined } };
+    const dev = adapter.i2c_device();
+    const addr: Address = @fromBackingInt(0x40);
+    var byte: [1]u8 = undefined;
+    try std.testing.expectError(error.Unsupported, dev.writev_then_readv(addr, &.{}, &.{&byte}));
+    try std.testing.expectError(error.Unsupported, dev.writev_then_readv(addr, &.{"x"}, &.{}));
+    var oversize: [256]u8 = undefined;
+    try std.testing.expectError(error.BufferOverrun, dev.writev_then_readv(addr, &.{"x"}, &.{&oversize}));
+    try std.testing.expectEqual(@as(u32, 0), regs.CR2.raw);
+}
