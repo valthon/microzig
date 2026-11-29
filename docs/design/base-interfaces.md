@@ -216,7 +216,6 @@ terminal flag.
 - `port/nordic/nrf5x/src/hal/spim.zig:SPIM.inner_tx_rx` can slice past an exhausted direction on a later DMA chunk, including when a one-way transfer spans multiple chunks. ([#76](https://github.com/valthon/microzig/issues/76))
 - `port/nordic/nrf5x/src/hal/spim.zig:SPIM.inner_tx_rx_chunk` can return `Timeout` after starting DMA without stopping it or confirming completion, so the buffers can still be in use. ([#76](https://github.com/valthon/microzig/issues/76))
 - `port/nordic/nrf5x/src/hal/i2cdma.zig:I2C.wait` requests STOP on timeout and returns before waiting for STOPPED, so the DMA buffers may still be in use. ([#76](https://github.com/valthon/microzig/issues/76))
-- `port/raspberrypi/rp2xxx/src/hal/drivers.zig:SPI_Device.readv` takes read-only chunks where the HAL needs writable chunks. ([#79](https://github.com/valthon/microzig/issues/79))
 - `port/wch/ch32v/src/hals/spi.zig:SPI.write_dma` waits for DMA without a deadline and uses an incrementing RX slice over a one-byte dummy, which can overwrite adjacent stack bytes. ([#78](https://github.com/valthon/microzig/issues/78))
 - `port/wch/ch32v/src/hals/spi.zig:SPI.read_dma` waits for DMA without a deadline and uses an incrementing TX slice over a one-byte dummy, which can transmit adjacent stack bytes. ([#78](https://github.com/valthon/microzig/issues/78))
 - `port/wch/ch32v/src/hals/i2c.zig:I2C.write_dma` and `I2C.read_dma` also wait for DMA completion without a deadline. ([#78](https://github.com/valthon/microzig/issues/78))

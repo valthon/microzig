@@ -333,7 +333,7 @@ pub const SPI_Device = struct {
         dev.bus.read_blocking(u8, dev.rx_dummy_data, datagrams);
     }
 
-    pub fn readv(dev: SPI_Device, datagrams: []const []const u8) !usize {
+    pub fn readv(dev: SPI_Device, datagrams: []const []u8) !usize {
         dev.bus.readv_blocking(u8, dev.rx_dummy_data, datagrams);
         return microzig.utilities.SliceVector([]u8).init(datagrams).size();
     }
@@ -362,8 +362,7 @@ pub const SPI_Device = struct {
 
     fn readv_fn(dd: *anyopaque, chunks: []const []u8) ReadError!usize {
         const dev: *SPI_Device = @ptrCast(@alignCast(dd));
-        dev.bus.readv_blocking(u8, dev.rx_dummy_data, chunks);
-        return microzig.utilities.SliceVector([]u8).init(chunks).size();
+        return dev.readv(chunks);
     }
 };
 
