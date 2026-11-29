@@ -28,6 +28,28 @@ pub const FlashFreq = enum(u4) {
     @"26m" = 1,
     @"20m" = 2,
     @"80m" = 3,
+    @"16m",
+    @"32m",
+    @"64m",
+
+    pub fn header_code(freq: FlashFreq, chip: ChipId) ?u4 {
+        if (chip == .esp32_h2) {
+            // ESP-IDF v6.1.1 spi_flash/esp32h2/Kconfig.flash_freq lists the
+            // supported rates. bootloader_support/include/esp_app_format.h
+            // encodes their divisors, and bootloader_flash_config_esp32h2.c
+            // selects PLL_F64M as the SPI flash clock source.
+            return switch (freq) {
+                .@"16m" => 0x2,
+                .@"32m" => 0x0,
+                .@"64m" => 0xf,
+                else => null,
+            };
+        }
+        return switch (freq) {
+            .@"40m", .@"26m", .@"20m", .@"80m" => @backingInt(freq),
+            else => null,
+        };
+    }
 };
 
 pub const Flash_MMU_PageSize = enum(u8) {

@@ -198,6 +198,7 @@ pub fn putchar(ch: c_int) callconv(.c) c_int {
 /// XTAL frequency in MHz, referenced by the C6 PHY blob.
 pub fn rtc_clk_xtal_freq_get() callconv(.c) c_int {
     return switch (compatibility.chip) {
+        .esp32_h2 => @compileError("osi is not ported to ESP32-H2"),
         .esp32_c3 => 40,
         .esp32_c6 => peripherals.PCR.SYSCLK_CONF.read().CLK_XTAL_FREQ,
     };
@@ -1186,6 +1187,7 @@ fn limit(val: u8, low: u8, high: u8) u8 {
 /// PHY init data. The layout is chip specific and the blob reads it as is: the esp32c3 table
 /// does not describe the esp32c6 PHY.
 const phy_init_data_default: c.esp_phy_init_data_t = switch (compatibility.chip) {
+    .esp32_h2 => @compileError("osi is not ported to ESP32-H2"),
     .esp32_c3 => phy_init_data_esp32_c3,
     .esp32_c6 => phy_init_data_esp32_c6,
 };
@@ -1336,6 +1338,7 @@ const phy_init_data_esp32_c3: c.esp_phy_init_data_t = .{
 
 fn clocks_phy_set_enabled(enable: bool) void {
     switch (compatibility.chip) {
+        .esp32_h2 => @compileError("osi is not ported to ESP32-H2"),
         .esp32_c3 => clocks_phy_set_enabled_c3(enable),
         .esp32_c6 => clocks_c6.phy_clocks_set_enabled(enable),
     }
@@ -1566,6 +1569,7 @@ pub fn wifi_reset_mac() callconv(.c) void {
     log.debug("wifi_reset_mac", .{});
 
     switch (compatibility.chip) {
+        .esp32_h2 => @compileError("osi is not ported to ESP32-H2"),
         .esp32_c3 => {
             const APB_CTRL = peripherals.APB_CTRL;
             APB_CTRL.WIFI_RST_EN.write(.{ .WIFI_RST = APB_CTRL.WIFI_RST_EN.read().WIFI_RST | (1 << 2) });
@@ -1691,6 +1695,7 @@ pub fn random() callconv(.c) c_ulong {
 
 pub fn slowclk_cal_get() callconv(.c) u32 {
     return switch (compatibility.chip) {
+        .esp32_h2 => @compileError("osi is not ported to ESP32-H2"),
         .esp32_c3 => 28639,
         .esp32_c6 => clocks_c6.slowclk_cal(),
     };

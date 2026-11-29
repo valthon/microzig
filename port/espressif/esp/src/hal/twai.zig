@@ -4,6 +4,7 @@
 //! One owner must serialize access, including configuration and recovery. No IRQ handler is installed.
 
 const chip_specific = switch (@import("compatibility.zig").chip) {
+    .esp32_h2 => @compileError("twai is not ported to ESP32-H2"),
     .esp32_c3 => @import("twai/esp32_c3.zig"),
     .esp32_c6 => @import("twai/esp32_c6.zig"),
 };

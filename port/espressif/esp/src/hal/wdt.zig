@@ -3,6 +3,7 @@
 //! XTAL32K watchdog is intentionally untouched.
 
 const chip_specific = switch (@import("compatibility.zig").chip) {
+    .esp32_h2 => @compileError("wdt is not ported to ESP32-H2"),
     .esp32_c3 => @import("wdt/esp32_c3.zig"),
     .esp32_c6 => @import("wdt/esp32_c6.zig"),
 };

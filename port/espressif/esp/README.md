@@ -4,17 +4,80 @@
 
 SVD is copied from https://github.com/esp-rs/esp-pacs
 
+`src/chips/ESP32-H2.svd` is byte-for-byte the
+[esp-pacs base SVD](https://github.com/esp-rs/esp-pacs/blob/fe53e6c7a5829f3a2f9e445146ebf0e794703bb7/esp32h2/svd/esp32h2.base.svd)
+at commit `fe53e6c7a5829f3a2f9e445146ebf0e794703bb7`.
+
 ## Supported chips
 
 | Chip     | Targets                                                     |
 | -------- | ----------------------------------------------------------- |
 | ESP32-C3 | `esp32_c3`, `esp32_c3_direct_boot`, `esp32_c3_flashless`    |
 | ESP32-C6 | `esp32_c6`, `esp32_c6_direct_boot`, `esp32_c6_flashless`    |
+| ESP32-H2 | `esp32_h2` (second-stage image boot) |
 
-Both chips share clocks, cache, watchdog disable, interrupts, GPIO/IO MUX, systimer/time,
+The C3 and C6 share clocks, cache, watchdog disable, interrupts, GPIO/IO MUX, systimer/time,
 efuse/MAC reads and RNG. On the C6, peripheral interrupts are routed by the interrupt matrix
 (INTERRUPT_CORE0) to the CPU-local machine-mode PLIC (`PLIC_MX`), which holds their enable, type,
 priority and threshold; INTPRI is used only for the four CPU software interrupts.
+
+## ESP32-H2
+
+Hardware references for this port are [ESP-IDF v6.1.1](https://github.com/espressif/esp-idf/tree/v6.1.1),
+the [ESP32-H2 Technical Reference Manual v1.2](https://documentation.espressif.com/esp32-h2_technical_reference_manual_en.pdf),
+the [ESP32-H2 Series Datasheet v1.3](https://documentation.espressif.com/esp32-h2_datasheet_en.pdf)
+and the [ESP32-H2-MINI-1/MINI-1U datasheet v1.6](https://www.espressif.com/sites/default/files/documentation/esp32-h2-mini-1_mini-1u_datasheet_en.pdf).
+
+The `esp32_h2` image boots behind an ESP-IDF second-stage bootloader and partition table for
+your module; match both to the module's flash size. The image header defaults to 2 MiB DIO
+flash at 32 MHz (the flash clock source divided by two), and the app descriptor selects a
+64 KiB MMU page. For the H2, `elf2image --flash_freq` accepts the rates
+ESP-IDF lists in `components/spi_flash/esp32h2/Kconfig.flash_freq`: `16m`, `32m` and `64m`.
+
+The H2 HAL covers image startup, the CPU/AHB/APB clock tree, the interrupt matrix and PLIC,
+SYSTIMER/time, GPIO and the GPIO matrix, UART0/1, USB Serial/JTAG and eFuse MAC/revision reads.
+The default and maximum CPU rate is 96 MHz, with a 32 MHz APB. `Config.validate()` and
+`read_frequencies()` accept only these divider sets (XTAL from the SVD `PCR_CPU_DIV_NUM` and
+`PCR_AHB_DIV_NUM` fields and TRM Table 7.2-2; PLL pairs from ESP-IDF `rtc_clk.c`):
+
+| Source | CPU and AHB divisors | APB divisor (of AHB) |
+| --- | --- | --- |
+| XTAL (32 MHz) | CPU 1, 2 or 4; AHB 1, 2, 4 or 8; AHB divisor a multiple of the CPU divisor | 1, 2 or 4 |
+| PLL (96 MHz) | (CPU, AHB) = (1, 3) or (2, 4) | 1, 2 or 4 |
+| Flash PLL (64 MHz) | (CPU, AHB) = (1, 2) | 1, 2 or 4 |
+
+RC_FAST and automatic APB reduction are outside the clock API. The other peripheral drivers fail
+to compile on the H2 with a "not ported to ESP32-H2" error. The register patch
+(`patches/esp32_h2.zon`) adds the machine-mode PLIC bank that the upstream SVD omits and renames
+GDMA registers that the upstream SVD's missing dimension indices leave duplicated.
+
+The target links the PHY and coexistence archives from the `esp-wifi-sys` pin and exposes their
+entry points as `hal.radio.blobs`, with the diagnostic callbacks they need. The shared PHY and
+modem clock helpers (`hal.radio.PhyState`, `ClockUsers`, `apply_shared_clocks`) compile for the
+H2. The example build's `test` step links them, PHY calibration and coexistence initialization
+into an H2 image to keep that contract checked. The Wi-Fi, BLE and IEEE 802.15.4 drivers are
+compile-gated on the H2: selecting one is a compile error.
+
+`examples/espressif/esp/src/selftest_h2.zig` checks the port on a bare module with no wiring and
+reports over USB Serial/JTAG. Build it in `examples/espressif/esp` with
+`zig build -Doptimize=ReleaseSmall -Dexample=selftest_h2` and flash
+`zig-out/firmware/esp32_h2_selftest_h2.bin` at the application partition (`0x10000` with the
+ESP-IDF factory table). It repeats every verdict and the summary each second, so a host that
+opens the port late still sees them; a passing board reports `SELFTEST h2 DONE pass=7 fail=0`.
+
+| Check | Measurement |
+| --- | --- |
+| Identity | ROM chip ID, factory MAC, and the HAL wafer revision against a raw eFuse decode and the ESP-IDF supported range |
+| CPU and APB | PCR readback of the 96 MHz CPU and 32 MHz APB defaults |
+| SYSTIMER | `hal.time.get_time_since_boot()` across a 100 ms CPU-cycle interval, within 100 µs |
+| GPIO readback | GPIO10 driven low, high, low through the matrix and sampled at the pad |
+| GPIO interrupt | A rising edge on GPIO10, delivered within 10 ms by the CPU cycle counter |
+| UART1 | Four bytes looped back with TX and RX routed to GPIO11 |
+
+The GPIO interrupt and UART1 checks need the timebase that the clock and SYSTIMER checks verify,
+and report FAIL with `timebase_ok=false` without it. GPIO10 and GPIO11 are free pads on the
+ESP32-H2-MINI-1 and MINI-1U (module datasheet §3.2; chip datasheet §§2.3.1–2.3.3 and 3 for pin
+functions and straps). The SYSTIMER read inherits the snapshot wait tracked in issue #92.
 
 ## Drivers
 

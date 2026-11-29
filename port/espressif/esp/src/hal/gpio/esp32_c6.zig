@@ -1,4 +1,4 @@
-//! GPIO matrix and IO mux registers of the esp32c6.
+//! GPIO matrix and IO MUX registers shared by the ESP32-C6 and ESP32-H2.
 //!
 //! See section 7 of the Technical Reference Manual
 //! https://www.espressif.com/sites/default/files/documentation/esp32-c6_technical_reference_manual_en.pdf
@@ -11,20 +11,30 @@
 const std = @import("std");
 const microzig = @import("microzig");
 const peripherals = microzig.chip.peripherals;
+const is_h2 = @import("../compatibility.zig").chip == .esp32_h2;
 const IO_MUX = peripherals.IO_MUX;
 const GPIO = peripherals.GPIO;
 const DriveStrength = @import("../gpio_encoding.zig").DriveStrength;
 
 /// Number of usable pads, the pins are numbered 0 to `pin_count - 1`.
-pub const pin_count = 31;
+// ESP-IDF v6.1.1 soc/esp32h2/include/soc/soc_caps.h, SOC_GPIO_PIN_COUNT.
+pub const pin_count = if (is_h2) 28 else 31;
+
+pub fn require_valid_pad(pin: u5) void {
+    // ESP32-H2 TRM v1.2 §6.3 lists the GPIO matrix connections to package pads.
+    switch (pin) {
+        0...5, 8...14, 22...27 => {},
+        else => @panic("GPIO is not bonded to an ESP32-H2 pad"),
+    }
+}
 
 /// Integer holding one bit per pad.
-pub const PinMask = u31;
+pub const PinMask = @Int(.unsigned, pin_count);
 
 /// Width of the pad bitmasks in the GPIO registers.
 const RegMask = u32;
 
-pub const InputSignal = enum(u8) {
+pub const InputSignal = if (is_h2) @import("esp32_h2_signals.zig").InputSignal else enum(u8) {
     pcnt_unit0_channel0 = 101,
     pcnt_unit1_channel0 = 105,
     pcnt_unit2_channel0 = 109,
@@ -100,7 +110,7 @@ pub const InputSignal = enum(u8) {
     pub const always_high: InputSignal = .const_high;
 };
 
-pub const OutputSignal = enum(u8) {
+pub const OutputSignal = if (is_h2) @import("esp32_h2_signals.zig").OutputSignal else enum(u8) {
     mcpwm0_a = 87,
     mcpwm0_b = 88,
     sigma_delta0 = 83,
@@ -200,7 +210,7 @@ pub const OutputSignal = enum(u8) {
     pub const parl_tx_clk: @This() = .fspics2;
 };
 
-/// C6 TRM v1.2 §7.16.2, IO_MUX_GPIOn_REG: 0/1/2/3 select 5/10/20/40 mA.
+/// C6 TRM v1.2 §7.16.2 and H2 TRM v1.2 §6.18.2, IO_MUX_GPIOn_REG.
 /// The esp32c6 maps every drive strength straight onto its register value, there are no pads
 /// with a swapped 10 mA / 20 mA setting like on the esp32c3.
 pub fn drive_strength_value(pin: u5, strength: DriveStrength) u2 {
@@ -213,10 +223,10 @@ pub fn drive_strength_value(pin: u5, strength: DriveStrength) u2 {
     };
 }
 
-/// Assert that the USB_SERIAL_JTAG peripheral, which uses pins GPIO12 and GPIO13, is disabled
-/// and that the USB pullup/down resistors are disabled.
+/// Assert that USB Serial/JTAG and its pull resistors are disabled before reusing its pads.
 pub fn assert_usb_disabled(pin: u5) void {
-    if (pin == 12 or pin == 13) {
+    // ESP32-H2 datasheet v1.3 §2.3.2 lists USB D-/D+ on GPIO26/27.
+    if (if (is_h2) pin == 26 or pin == 27 else pin == 12 or pin == 13) {
         const usb_conf0 = peripherals.USB_DEVICE.CONF0.read();
         std.debug.assert(usb_conf0.USB_PAD_ENABLE == 0 and
             usb_conf0.DP_PULLUP == 0 and
@@ -256,11 +266,19 @@ fn func_out_sel(pin: u5) *volatile FuncOutSel {
 // C6 TRM v1.2 §§7.7.1–7.7.2: GPIO0–7 bypass the HP IO MUX and
 // GPIO matrix while their LP_AON_GPIO_MUX_SEL bit is set.
 fn select_hp_mux(pin: u5) void {
-    if (pin >= 8) return;
+    // ESP-IDF v6.1.1 soc/esp32h2/include/soc/rtc_io_channel.h and
+    // esp_hal_gpio/esp32h2/include/hal/rtc_io_ll.h map GPIO8–14 to LP channels 1–7.
+    const channel: u3 = if (is_h2) blk: {
+        if (pin < 8 or pin > 14) return;
+        break :blk @intCast(pin - 7);
+    } else blk: {
+        if (pin >= 8) return;
+        break :blk @intCast(pin);
+    };
     const cs = microzig.interrupt.enter_critical_section();
     defer cs.leave();
     const mux = peripherals.LP_AON.GPIO_MUX.read();
-    peripherals.LP_AON.GPIO_MUX.modify(.{ .SEL = mux.SEL & ~(@as(u8, 1) << @as(u3, @intCast(pin))) });
+    peripherals.LP_AON.GPIO_MUX.modify(.{ .SEL = mux.SEL & ~(@as(u8, 1) << channel) });
 }
 
 pub fn set_mux(pin: u5, options: struct {
@@ -312,11 +330,20 @@ pub fn set_open_drain(pin: u5, open_drain: bool) void {
     pin_cfg(pin).modify(.{ .PAD_DRIVER = @intFromBool(open_drain) });
 }
 
-// Preserve inversion and output-enable selection, as Pin.apply did before
-// the chip split. Complete peripheral routing is configured separately.
+// Preserve the inversion bits, as Pin.apply did before the chip split. The C6
+// also keeps its output-enable selection; the H2 selects GPIO_ENABLE. Complete
+// peripheral routing is configured separately.
 pub fn select_gpio_output(pin: u5) void {
     select_hp_mux(pin);
-    func_out_sel(pin).modify(.{ .FUNC_OUT_SEL = @backingInt(OutputSignal.gpio) });
+    if (is_h2) {
+        // ESP32-H2 TRM v1.2 §6.5: select GPIO_ENABLE as the output enable source.
+        func_out_sel(pin).modify(.{
+            .FUNC_OUT_SEL = @backingInt(OutputSignal.gpio),
+            .FUNC_OEN_SEL = 1,
+        });
+    } else {
+        func_out_sel(pin).modify(.{ .FUNC_OUT_SEL = @backingInt(OutputSignal.gpio) });
+    }
 }
 
 pub fn set_output_signal(pin: u5, options: struct {
@@ -358,7 +385,8 @@ pub fn set_input_signal(signal: u8, pin: u5, invert: bool) void {
     });
 }
 
-/// ESP32-C6 TRM v1.2 §7.4.3: FUNC_IN_SEL 0x3C reads always 0, 0x38 always 1.
+/// ESP32-C6 TRM v1.2 §7.4.3 and ESP-IDF v6.1.1
+/// soc/esp32h2/include/soc/gpio_pins.h define the constant input selectors.
 pub fn set_input_constant(signal: u8, level: u1) void {
     func_in_sel(signal).write(.{
         .FUNC0_IN_SEL = if (level == 0) 0x3c else 0x38,
@@ -400,7 +428,7 @@ test "drive strength encoding for every C6 GPIO" {
     }
 }
 
-// C6 TRM §7.16.1: PINn selects the trigger and maskable CPU route;
+// C6 TRM §7.16.1 and H2 TRM §6.18.1: PINn selects the trigger and maskable CPU route;
 // STATUS_W1TC clears only the written pins. Serialize PINn read-modify-writes
 // with set_open_drain, which shares this register with interrupt handlers.
 pub fn set_interrupt_type(pin: u5, event: u3) void {

@@ -1,6 +1,7 @@
 const std = @import("std");
 const microzig = @import("microzig");
-// Both generated chip maps call this USB_DEVICE.
+// ESP-IDF v6.1.1 soc/esp32h2/register/soc/usb_serial_jtag_reg.h
+// documents the H2 layout shared by this FIFO and logger implementation.
 const USB_SERIAL_JTAG = microzig.chip.peripherals.USB_DEVICE;
 const builtin = @import("builtin");
 const host_test = builtin.is_test and builtin.target.os.tag != .freestanding;

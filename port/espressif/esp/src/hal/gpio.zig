@@ -9,7 +9,7 @@ const std = @import("std");
 
 const compatibility = @import("compatibility.zig");
 
-/// Number of usable pads. The pins are numbered 0 to `pin_count - 1`.
+/// Upper bound on pad numbering. Only bonded pads can be used on H2. The range is 0 to `pin_count - 1`.
 pub const pin_count = chip_specific.pin_count;
 
 /// Peripheral signals that can be routed onto a pin.
@@ -58,6 +58,7 @@ pub const Mask = enum(chip_specific.PinMask) {
 
 pub fn num(n: u5) Pin {
     std.debug.assert(n < pin_count);
+    if (compatibility.chip == .esp32_h2) chip_specific.require_valid_pad(n);
     return @fromBackingInt(n);
 }
 
@@ -219,5 +220,5 @@ pub const Pin = enum(u5) {
 
 const chip_specific = switch (compatibility.chip) {
     .esp32_c3 => @import("gpio/esp32_c3.zig"),
-    .esp32_c6 => @import("gpio/esp32_c6.zig"),
+    .esp32_c6, .esp32_h2 => @import("gpio/esp32_c6.zig"),
 };

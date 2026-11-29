@@ -7,6 +7,7 @@ const ledc_timer = esp.ledc.timer(0);
 const ledc_channel = esp.ledc.channel(0);
 
 const ledc_clock: esp.ledc.ClockSource = switch (esp.compatibility.chip) {
+    .esp32_h2 => @compileError("ledc_pwm_servo is not ported to ESP32-H2"),
     .esp32_c3 => .apb_clk,
     .esp32_c6 => .pll_f80m_clk,
 };

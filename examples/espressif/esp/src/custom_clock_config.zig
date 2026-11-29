@@ -36,6 +36,7 @@ pub fn init() void {
 fn read_clock_hz() struct { cpu: u32, apb: u32 } {
     const p = microzig.chip.peripherals;
     switch (hal.compatibility.chip) {
+        .esp32_h2 => @compileError("custom_clock_config is not ported to ESP32-H2"),
         .esp32_c3 => {
             const sys = p.SYSTEM.SYSCLK_CONF.read();
             if (sys.SOC_CLK_SEL != 0) return .{ .cpu = 0, .apb = 0 };

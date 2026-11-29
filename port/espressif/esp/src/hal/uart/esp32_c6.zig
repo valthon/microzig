@@ -10,7 +10,7 @@ fn regs(index: u1) *volatile microzig.chip.types.peripherals.UART0 {
 }
 
 pub fn init(index: u1, config: uart.Config) uart.ConfigError!void {
-    const div = try timing.calculate(40_000_000, config.baud_rate);
+    const div = try timing.calculate(@import("../clocks.zig").xtal_clk_freq, config.baud_rate);
     const r = regs(index);
     const mask: system.PeripheralMask = if (index == 0) .{ .uart0 = true } else .{ .uart1 = true };
     system.enable_clocks_and_release_reset(mask);
@@ -59,7 +59,12 @@ pub fn init(index: u1, config: uart.Config) uart.ConfigError!void {
     r.CONF0_SYNC.modify(.{ .RXFIFO_RST = 0, .TXFIFO_RST = 0 });
     r.REG_UPDATE.write(.{ .REG_UPDATE = 1 });
     try wait_update(r, deadline);
-    r.INT_CLR.write_raw(0xffff_ffff);
+    if (@import("../compatibility.zig").chip == .esp32_h2) {
+        // ESP32-H2 TRM v1.2 §28.7.1, UART_INT_CLR_REG has 20 write-one clear bits.
+        r.INT_CLR.write_raw(0x000f_ffff);
+    } else {
+        r.INT_CLR.write_raw(0xffff_ffff);
+    }
 }
 
 fn wait_update(r: *volatile microzig.chip.types.peripherals.UART0, deadline: mtime.Deadline) error{Timeout}!void {

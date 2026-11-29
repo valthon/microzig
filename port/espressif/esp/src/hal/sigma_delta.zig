@@ -4,6 +4,7 @@ const microzig = @import("microzig");
 const compatibility = @import("compatibility.zig");
 const gpio = @import("gpio.zig");
 const regs = switch (compatibility.chip) {
+    .esp32_h2 => @compileError("sigma_delta is not ported to ESP32-H2"),
     .esp32_c3 => microzig.chip.peripherals.GPIOSD,
     .esp32_c6 => microzig.chip.peripherals.GPIO_SD,
 };
