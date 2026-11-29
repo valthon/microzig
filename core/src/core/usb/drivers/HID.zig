@@ -237,18 +237,24 @@ pub fn Runtime(report: usb.HID_report.Finalized) type {
                 self.out_partial_len = end;
         }
 
+        /// Returns true when the whole input report is queued.
         pub fn send_report(self: *@This(), rep: *const ReportIn) bool {
+            const bytes = std.mem.asBytes(rep);
+            if (bytes.len == 0) return false;
             if (!self.tx_ready.load(.seq_cst)) return false;
 
             self.tx_ready.store(false, .seq_cst);
 
             const len = self.device.ep_writev(
                 self.descriptor.ep_in.endpoint.num,
-                &.{std.mem.asBytes(rep)},
+                &.{bytes},
             );
 
-            log.debug("sent report {} {any}", .{ len, rep });
-
+            // A rejected nonempty write has no completion to restore readiness.
+            // A partial write still owns the endpoint until its IN completion.
+            if (len == 0) self.tx_ready.store(true, .seq_cst);
+            log.debug("queued {} of {} report bytes", .{ len, bytes.len });
+            if (len != bytes.len) return false;
             return true;
         }
 

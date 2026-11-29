@@ -1328,6 +1328,34 @@ test "the controller's HID runtime can be passed to a helper using the public ty
     try std.testing.expect(helpers.send_key(&ctl.drivers().?.hid));
 }
 
+test "HID send reports a refused or partial write and waits only for queued bytes" {
+    var dev: TestDevice = .{};
+    var ctl: TestHidController = .init;
+    ctl.on_setup_req(&dev.interface, &test_set_configuration(1));
+    const hid = &ctl.drivers().?.hid;
+    const HID = @TypeOf(hid.*);
+    var report: HID.ReportIn = undefined;
+    @memset(std.mem.asBytes(&report), 0x42);
+
+    // A refusal queues nothing and has no completion to wait for.
+    dev.packet_size = 0;
+    try std.testing.expect(!hid.send_report(&report));
+    try std.testing.expectEqual(0, dev.last_written_len);
+
+    // A HAL that took part of the packet still owns it until completion.
+    dev.packet_size = 1;
+    try std.testing.expect(!hid.send_report(&report));
+    try std.testing.expectEqual(1, dev.last_written_len);
+    const written = dev.written;
+    dev.packet_size = @sizeOf(HID.ReportIn);
+    try std.testing.expect(!hid.send_report(&report));
+    try std.testing.expectEqual(written, dev.written);
+
+    ctl.on_buffer(&dev.interface, comptime TestHidController.config_descriptor.drv.hid.ep_in.endpoint);
+    try std.testing.expect(hid.send_report(&report));
+    try std.testing.expectEqualSlices(u8, std.mem.asBytes(&report), dev.last_written_data[0..dev.last_written_len]);
+}
+
 const TestReportHidController = blk: {
     var builder: HID_report = .generic_desktop;
     builder.add_raw(.local_usage_enum(.{ .generic_desktop = .keyboard }));
