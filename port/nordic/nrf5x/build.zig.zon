@@ -6,8 +6,8 @@
         .@"microzig/build-internals" = .{ .path = "../../../build-internals" },
         .regz = .{ .path = "../../../tools/regz", .lazy = true },
         .nrfx = .{
-            .url = "https://github.com/NordicSemiconductor/nrfx/archive/refs/tags/v3.11.0.tar.gz",
-            .hash = "N-V-__8AABC-kgxbmC3Prd8fgisfbLs1giU34ofX1vz9bwaA",
+            .url = "https://github.com/NordicSemiconductor/nrfx/archive/refs/tags/v4.7.1.tar.gz",
+            .hash = "N-V-__8AAAxCzhe2f1_JV1rmBPHpuQ8Hq-FAEn9c4w5X6LCR",
             .lazy = true,
         },
     },
