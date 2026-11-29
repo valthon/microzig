@@ -272,9 +272,9 @@ pub fn with_ble(_: Self, target: *const microzig.Target) ?*const microzig.Target
 }
 
 fn ble_bindings(b: *std.Build, target: std.Build.ResolvedTarget) error{LazyDependencyNeeded}!*std.Build.Module {
-    const sdk = b.dependencyLazy("sdk-nrfxlib", .{}) catch null;
-    const nrfx = b.dependencyLazy("nrfx-ble", .{}) catch null;
-    const cmsis = b.dependencyLazy("cmsis", .{}) catch null;
+    const sdk = b.lazyDependency("sdk-nrfxlib", .{});
+    const nrfx = b.lazyDependency("nrfx-ble", .{});
+    const cmsis = b.lazyDependency("cmsis", .{});
     const libc = b.lazyDependency("foundationlibc", .{}) orelse return error.LazyDependencyNeeded;
 
     const nrfxlib = sdk orelse return error.LazyDependencyNeeded;
@@ -344,17 +344,14 @@ pub fn build(b: *std.Build) void {
 
     if (b.pkg_hash.len == 0) {
         const bindings_test = b.step("test-ble-bindings", "Check the translated nRF52840 BLE bindings");
-        const configure_bindings = b.option(bool, "configure-ble-bindings-test", "Configure the BLE bindings test for test-ble-bindings") orelse false;
+        // Zig selects steps after configuring the build graph. An explicit option
+        // lets the test resolve packages with the caller's cache and offline settings.
+        const configure_bindings = b.option(bool, "configure-ble-bindings-test", "Resolve BLE dependencies for test-ble-bindings") orelse false;
         if (configure_bindings) {
             add_ble_bindings_test(b, bindings_test);
         } else {
-            // Zig selects steps after configuration. Resolve the lazy packages
-            // in a separate configuration started by this step alone.
-            const run_bindings_test = b.addSystemCommand(&.{
-                b.graph.zig_exe, "build", "test-ble-bindings", "-Dconfigure-ble-bindings-test=true",
-            });
-            run_bindings_test.setCwd(b.path(""));
-            bindings_test.dependOn(&run_bindings_test.step);
+            const missing_option = b.addFail("Run zig build test-ble-bindings -Dconfigure-ble-bindings-test=true");
+            bindings_test.dependOn(&missing_option.step);
         }
     }
 
