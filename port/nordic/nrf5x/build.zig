@@ -255,6 +255,66 @@ pub fn init(dep: *std.Build.Dependency) ?Self {
     };
 }
 
+/// Derive an nRF52840 target with the SoftDevice Controller and MPSL bindings.
+/// Return null when Zig needs another configuration pass to fetch the lazy dependencies.
+pub fn with_ble(_: Self, target: *const microzig.Target) ?*const microzig.Target {
+    const b = target.dep.builder;
+    if (!std.mem.eql(u8, target.chip.name, "nrf52840") or target.zig_target.abi != .eabi)
+        @panic("with_ble requires an nRF52840 eabi target");
+
+    var hal = target.hal orelse @panic("with_ble requires the nRF52840 HAL");
+    const nrf_sdc = ble_bindings(b, b.resolveTargetQuery(target.zig_target)) catch return null;
+    const imports = b.allocator.alloc(std.Build.Module.Import, hal.imports.len + 1) catch @panic("out of memory");
+    @memcpy(imports[0..hal.imports.len], hal.imports);
+    imports[hal.imports.len] = .{ .name = "nrf_sdc", .module = nrf_sdc };
+    hal.imports = imports;
+    return target.derive(.{ .hal = hal });
+}
+
+fn ble_bindings(b: *std.Build, target: std.Build.ResolvedTarget) error{LazyDependencyNeeded}!*std.Build.Module {
+    const sdk = b.lazyDependency("sdk-nrfxlib", .{});
+    const nrfx = b.lazyDependency("nrfx-ble", .{});
+    const cmsis = b.lazyDependency("cmsis", .{});
+    const libc = b.lazyDependency("foundationlibc", .{}) orelse return error.LazyDependencyNeeded;
+
+    const nrfxlib = sdk orelse return error.LazyDependencyNeeded;
+    const mdk = nrfx orelse return error.LazyDependencyNeeded;
+    const cmsis_core = cmsis orelse return error.LazyDependencyNeeded;
+
+    const headers = b.path("src/hal/radio/ble");
+    const translate = b.addTranslateC(.{
+        .root_source_file = headers.path(b, "nrf_sdc.h"),
+        .target = target,
+        .optimize = .Debug,
+        .link_libc = false,
+    });
+    translate.addIncludePath(headers);
+    translate.addIncludePath(libc.path("include"));
+    translate.addIncludePath(cmsis_core.path("CMSIS/Core/Include"));
+    translate.addIncludePath(mdk.path(""));
+    translate.addIncludePath(mdk.path("templates"));
+    translate.addIncludePath(mdk.path("bsp/stable"));
+    translate.addIncludePath(mdk.path("bsp/stable/mdk"));
+    translate.addIncludePath(mdk.path("bsp/stable/soc"));
+    translate.addIncludePath(nrfxlib.path("mpsl/include"));
+    translate.addIncludePath(nrfxlib.path("softdevice_controller/include"));
+
+    const bindings = translate.createModule();
+    // sdk-nrfxlib mpsl/Kconfig selects nrf52 and soft-float when the FPU ABI is disabled.
+    for ([_][]const u8{
+        "softdevice_controller/lib/nrf52/soft-float/libsoftdevice_controller_multirole.a",
+        "mpsl/lib/nrf52/soft-float/libmpsl.a",
+    }) |sub_path| {
+        const archive = nrfxlib.path(sub_path);
+        b.dependOnFileMetadata(archive);
+        const root = nrfxlib.builder.root.root_dir;
+        root.handle.access(b.graph.io, sub_path, .{ .read = true }) catch |err|
+            std.debug.panic("cannot read BLE archive {s}/{s}: {t}", .{ root.path orelse ".", sub_path, err });
+        bindings.addObjectFile(archive);
+    }
+    return bindings;
+}
+
 pub fn build(b: *std.Build) void {
     const optimize = b.standardOptimizeOption(.{});
     const target = b.standardTargetOptions(.{});
@@ -282,6 +342,19 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&unit_tests_run.step);
     add_radio_tests(b, test_step, optimize);
 
+    if (b.pkg_hash.len == 0) {
+        const bindings_test = b.step("test-ble-bindings", "Check the translated nRF52840 BLE bindings");
+        // Zig selects steps after configuring the build graph. An explicit option
+        // lets the test resolve packages with the caller's cache and offline settings.
+        const configure_bindings = b.option(bool, "configure-ble-bindings-test", "Resolve BLE dependencies for test-ble-bindings") orelse false;
+        if (configure_bindings) {
+            add_ble_bindings_test(b, bindings_test);
+        } else {
+            const missing_option = b.addFail("Run zig build test-ble-bindings -Dconfigure-ble-bindings-test=true");
+            bindings_test.dependOn(&missing_option.step);
+        }
+    }
+
     const p256_job_tests = b.addTest(.{ .name = "p256_job", .root_module = b.createModule(.{
         .root_source_file = b.path("src/hal/radio/ble/p256_job.zig"),
         .target = b.graph.host,
@@ -291,6 +364,63 @@ pub fn build(b: *std.Build) void {
     // Use the standalone runner so the gate reports each P-256 test by name.
     p256_job_tests_run.stdio = .inherit;
     test_step.dependOn(&p256_job_tests_run.step);
+}
+
+fn add_ble_bindings_test(b: *std.Build, test_step: *std.Build.Step) void {
+    const target = b.resolveTargetQuery(.{
+        .cpu_arch = .thumb,
+        .cpu_model = .{ .explicit = &std.Target.arm.cpu.cortex_m4 },
+        .os_tag = .freestanding,
+        .abi = .eabi,
+    });
+    const bindings = ble_bindings(b, target) catch return;
+    const source = b.addWriteFiles().add("nrf_sdc_test.zig",
+        \\const std = @import("std");
+        \\const nrf_sdc = @import("nrf_sdc");
+        \\test "nrf_sdc: translated module declares mpsl_init, sdc_enable and the SDC_MEM_* macros" {
+        \\    comptime {
+        \\        _ = @typeInfo(@TypeOf(nrf_sdc.mpsl_init)).@"fn";
+        \\        _ = @typeInfo(@TypeOf(nrf_sdc.sdc_enable)).@"fn";
+        \\        std.debug.assert(nrf_sdc.SDC_MEM_PER_CENTRAL_LINK(27, 27, 2, 2) > 0);
+        \\        std.debug.assert(nrf_sdc.SDC_MEM_PER_PERIPHERAL_LINK(27, 27, 2, 2) > 0);
+        \\        std.debug.assert(nrf_sdc.SDC_MEM_CENTRAL_LINKS_SHARED > 0);
+        \\        std.debug.assert(nrf_sdc.SDC_MEM_PERIPHERAL_LINKS_SHARED > 0);
+        \\        std.debug.assert(nrf_sdc.SDC_MEM_PER_ADV_SET(31) > 0);
+        \\        std.debug.assert(nrf_sdc.SDC_MEM_SCAN(1) > 0);
+        \\        std.debug.assert(nrf_sdc.SDC_MEM_INITIATOR > 0);
+        \\        std.debug.assert(nrf_sdc.SDC_MEM_FAL(1) > 0);
+        \\    }
+        \\}
+        \\test "nrf_sdc: entropy registration, reserved PPI channels, clock and temperature bindings" {
+        \\    comptime {
+        \\        const register_entropy: fn ([*c]const nrf_sdc.sdc_rand_source_t) callconv(.c) i32 = nrf_sdc.sdc_rand_source_register;
+        \\        _ = register_entropy;
+        \\        std.debug.assert(nrf_sdc.SDC_PPI_CHANNELS_USED_MASK != 0);
+        \\        _ = @TypeOf(nrf_sdc.mpsl_clock_hfclk_latency_set);
+        \\        _ = @TypeOf(nrf_sdc.mpsl_clock_hfclk_src_request);
+        \\        _ = @TypeOf(nrf_sdc.mpsl_clock_hfclk_src_is_running);
+        \\        _ = @TypeOf(nrf_sdc.mpsl_temperature_get);
+        \\    }
+        \\}
+        \\test "nrf_sdc: vendor HCI static-address command and return type" {
+        \\    comptime {
+        \\        const Return = nrf_sdc.sdc_hci_cmd_vs_zephyr_read_static_addresses_return_t;
+        \\        const read_addresses: fn ([*c]Return) callconv(.c) u8 = nrf_sdc.sdc_hci_cmd_vs_zephyr_read_static_addresses;
+        \\        _ = read_addresses;
+        \\        std.debug.assert(@sizeOf(Return) == 1 and @alignOf(Return) == 1);
+        \\    }
+        \\}
+    );
+    const tests = b.addTest(.{
+        .name = "nrf-sdc-bindings",
+        .root_module = b.createModule(.{
+            .root_source_file = source,
+            .target = target,
+            .imports = &.{.{ .name = "nrf_sdc", .module = bindings }},
+        }),
+        .emit_object = true,
+    });
+    test_step.dependOn(&tests.step);
 }
 
 fn add_radio_tests(b: *std.Build, test_step: *std.Build.Step, optimize: std.builtin.OptimizeMode) void {
