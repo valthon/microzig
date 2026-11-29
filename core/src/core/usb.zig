@@ -386,10 +386,8 @@ pub fn DeviceController(options: Options, Configurations: []const type) type {
             break :blk max;
         };
 
-        /// If not zero, change the device address at the next opportunity.
-        /// Necessary because when the host sets the device address,
-        /// the acknowledgement step must use the _old_ address.
-        new_address: u8,
+        /// A pending SET_ADDRESS takes effect after status completes at the old address.
+        new_address: ?u7,
         /// 0 - no config set
         cfg_num: u16,
         remote_wakeup_enabled: bool = false,
@@ -411,7 +409,7 @@ pub fn DeviceController(options: Options, Configurations: []const type) type {
 
         /// Initial values
         pub const init: @This() = .{
-            .new_address = 0,
+            .new_address = null,
             .cfg_num = 0,
             .tx_slice = null,
             .tx_zlp = false,
@@ -441,7 +439,7 @@ pub fn DeviceController(options: Options, Configurations: []const type) type {
             // And so is a control write whose data had not all arrived.
             self.tx_slice = null;
             self.tx_zlp = false;
-            self.new_address = 0;
+            self.new_address = null;
             self.rx_setup = null;
 
             const ret = switch (setup.request_type.recipient) {
@@ -484,9 +482,9 @@ pub fn DeviceController(options: Options, Configurations: []const type) type {
             if (comptime ep == types.Endpoint.in(.ep0)) {
                 // We use this opportunity to finish the delayed
                 // SetAddress request, if there is one:
-                if (self.new_address != 0) {
-                    device_itf.set_address(@intCast(self.new_address));
-                    self.new_address = 0;
+                if (self.new_address) |address| {
+                    self.new_address = null;
+                    device_itf.set_address(address);
                 }
 
                 if (self.tx_slice) |slice| {
@@ -550,7 +548,12 @@ pub fn DeviceController(options: Options, Configurations: []const type) type {
                             const enabled: types.DeviceStatus = comptime .create(attr.self_powered, true);
                             return if (self.remote_wakeup_enabled) std.mem.asBytes(&enabled) else std.mem.asBytes(&disabled);
                         },
-                        .set_address => self.new_address = @truncate(setup.value.native()),
+                        .set_address => {
+                            // USB 2.0 §9.4.6: SET_ADDRESS is an OUT request with no data stage.
+                            if (setup.request_type.direction != .out or setup.index.native() != 0 or
+                                setup.length.native() != 0) return nak;
+                            self.new_address = std.math.cast(u7, setup.value.native()) orelse return nak;
+                        },
                         .set_configuration => self.process_set_config(device_itf, setup.value.native()),
                         // One byte: bConfigurationValue of the selected configuration, or 0
                         // while there is none (USB 2.0, 9.4.2). There is only one configuration,
@@ -1061,6 +1064,54 @@ test "a new setup request drops an address whose status packet the host never to
         try std.testing.expectEqual(2, dev.written);
         ctl.on_buffer(&dev.interface, ep0_in);
         try std.testing.expectEqual(null, dev.address);
+    }
+}
+
+test "SET_ADDRESS zero takes effect after its status packet" {
+    const Controller = DeviceController(test_options(), &.{test_configuration(.{ .serial = drivers.CDC{} })});
+    var dev: TestDevice = .{ .address = 5 };
+    var ctl: Controller = .init;
+    const setup: types.SetupPacket = .{
+        .request_type = .{ .recipient = .device, .type = .standard, .direction = .out },
+        .request = @backingInt(types.SetupRequest.set_address),
+        .value = .from(0),
+        .index = .from(0),
+        .length = .from(0),
+    };
+    dev.control.setup(&setup);
+    ctl.on_setup_req(&dev.interface, &setup);
+    try std.testing.expectEqual(1, dev.written);
+    try std.testing.expectEqual(0, dev.last_written_len);
+    try std.testing.expectEqual(5, dev.address);
+    ctl.on_buffer(&dev.interface, .in(.ep0));
+    try std.testing.expectEqual(0, dev.address);
+}
+
+test "malformed SET_ADDRESS stalls without changing a nonzero address" {
+    const Controller = DeviceController(test_options(), &.{test_configuration(.{ .serial = drivers.CDC{} })});
+    var dev: TestDevice = .{ .address = 5 };
+    var ctl: Controller = .init;
+    const cases: []const struct { direction: types.Dir = .out, value: u16 = 0, index: u16 = 0, length: u16 = 0 } = &.{
+        .{ .direction = .in, .length = 1 },
+        .{ .direction = .in },
+        .{ .index = 1 },
+        .{ .length = 1 },
+        .{ .value = 128 },
+    };
+    for (cases) |case| {
+        const setup: types.SetupPacket = .{
+            .request_type = .{ .recipient = .device, .type = .standard, .direction = case.direction },
+            .request = @backingInt(types.SetupRequest.set_address),
+            .value = .from(case.value),
+            .index = .from(case.index),
+            .length = .from(case.length),
+        };
+        dev.control.setup(&setup);
+        ctl.on_setup_req(&dev.interface, &setup);
+        try std.testing.expect(dev.control.needs_stall());
+        // A stray EP0 IN completion must have no pending address to apply.
+        ctl.on_buffer(&dev.interface, .in(.ep0));
+        try std.testing.expectEqual(5, dev.address);
     }
 }
 
