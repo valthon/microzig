@@ -29,7 +29,7 @@ pub const wdt = @import("hal/wdt.zig");
 pub const drivers = @import("hal/drivers.zig");
 // TODO: interrupts, wifi, nfc, bt, zigbee
 
-pub const nrf_sdc = if (microzig.options.hal.ble) @import("nrf_sdc") else struct {};
+const nrf_sdc = if (microzig.options.hal.ble) @import("nrf_sdc") else struct {};
 
 pub const HAL_Options = struct {
     /// Reserve the nRF52840 RADIO and TIMER3 interrupt vectors for the radio driver.

@@ -1,4 +1,5 @@
 #include <mpsl.h>
+#include <mpsl_clock.h>
 #include <mpsl_temp.h>
 #include <sdc.h>
 #include <sdc_hci.h>
@@ -8,3 +9,4 @@
 #include <sdc_hci_cmd_link_control.h>
 #include <sdc_hci_cmd_status_params.h>
 #include <sdc_hci_evt.h>
+#include <sdc_soc.h>

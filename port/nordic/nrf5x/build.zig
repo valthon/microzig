@@ -381,6 +381,17 @@ fn add_ble_bindings_test(b: *std.Build, test_step: *std.Build.Step) void {
         \\        std.debug.assert(nrf_sdc.SDC_MEM_FAL(1) > 0);
         \\    }
         \\}
+        \\test "nrf_sdc: entropy registration, reserved PPI channels, clock and temperature bindings" {
+        \\    comptime {
+        \\        const register_entropy: fn ([*c]const nrf_sdc.sdc_rand_source_t) callconv(.c) i32 = nrf_sdc.sdc_rand_source_register;
+        \\        _ = register_entropy;
+        \\        std.debug.assert(nrf_sdc.SDC_PPI_CHANNELS_USED_MASK != 0);
+        \\        _ = @TypeOf(nrf_sdc.mpsl_clock_hfclk_latency_set);
+        \\        _ = @TypeOf(nrf_sdc.mpsl_clock_hfclk_src_request);
+        \\        _ = @TypeOf(nrf_sdc.mpsl_clock_hfclk_src_is_running);
+        \\        _ = @TypeOf(nrf_sdc.mpsl_temperature_get);
+        \\    }
+        \\}
     );
     const tests = b.addTest(.{
         .name = "nrf-sdc-bindings",

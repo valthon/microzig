@@ -32,14 +32,19 @@ pub fn build(b: *std.Build) void {
     const nice_nano = mb.ports.nrf5x.boards.nicekeyboards.nice_nano;
     const xiao_nrf52840_sense = mb.ports.nrf5x.boards.seeed.xiao_nrf52840_sense;
 
-    const ble_without_target = mb.add_firmware(.{
-        .name = "ble-without-target",
-        .target = xiao_nrf52840_sense,
-        .optimize = optimize,
-        .root_source_file = b.path("src/compile_error/ble_without_target.zig"),
-    });
-    ble_without_target.exe.expect_errors = .{ .contains = "no module named 'nrf_sdc' available within module 'hal'" };
-    test_step.dependOn(&ble_without_target.exe.step);
+    for ([_][]const u8{ "ble_without_target", "private_ble_bindings" }, [_][]const u8{
+        "no module named 'nrf_sdc' available within module 'hal'",
+        "'nrf_sdc' is not marked 'pub'",
+    }) |name, expected| {
+        const invalid = mb.add_firmware(.{
+            .name = name,
+            .target = xiao_nrf52840_sense,
+            .optimize = optimize,
+            .root_source_file = b.path(b.fmt("src/compile_error/{s}.zig", .{name})),
+        });
+        invalid.exe.expect_errors = .{ .contains = expected };
+        test_step.dependOn(&invalid.exe.step);
+    }
 
     const available_examples = [_]Example{
         .{ .target = nrf52840_dongle, .name = "nrf52840_dongle_blinky", .file = "src/blinky.zig" },
