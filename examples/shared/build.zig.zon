@@ -1,0 +1,6 @@
+.{
+    .name = .microzig_example_support,
+    .version = "0.0.0",
+    .fingerprint = 0x49982326dda6fc84,
+    .paths = .{ "build.zig", "build.zig.zon", "kv_store_reset_workload.zig" },
+}

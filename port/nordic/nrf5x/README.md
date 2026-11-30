@@ -261,6 +261,41 @@ Hardware evidence: ran on a XIAO nRF52840 Sense (identity, accelerometer and
 gyroscope at rest). The host driver test covers register commands and signed
 sample decoding.
 
+### Key-value store reset self-test
+
+In `examples/nordic/nrf5x`, build
+`zig build -Doptimize=ReleaseSmall -Dexample=kv_store_reset` and load
+`xiao_nrf52840_sense_kv_store_reset.uf2` on a XIAO nRF52840 Sense. One image
+tests internal flash first, then the external QSPI flash. Watch progress on
+native USB CDC and configure the monitor to reopen it after each watchdog
+reboot. A different image starts a fresh run after UF2. Send `uf2` followed
+by a newline over CDC to enter the UF2 bootloader. If CDC never connects
+after the report, the watchdog sends the board to UF2 for any verdict.
+After a no-host UF2 return, the same image repeats a saved verdict with a
+`REPLAY` marker.
+Live reports end with `SELFTEST kv_store_reset DONE`.
+Each repeated verdict includes the startup boot class, raw reset cause,
+journal state and image CRC match.
+
+For a USB-only rerun, send `rerun` followed by a newline over CDC while the
+verdict is repeating. The firmware erases the journal and reboots using the
+watchdog. When a UF2 reflash leaves the fallback watchdog running, the new
+image waits for it to expire before starting the short cut watchdog. The
+wait is bounded by the configured CRV timeout plus one second. Allow the
+fallback interval and any UF2 window to elapse. Feeding the watchdog
+reloads the existing timeout, which stays locked until a watchdog, pin or
+power-on reset (nRF52840 PS v1.11 §§5.3.6.8 and 6.36).
+
+Reserve internal flash addresses `[0xe9000, 0xec000)` and QSPI offsets
+`[0x1fc000, 0x1fe000)`. The internal journal covers both flash tests. These
+ranges follow the [XIAO linker and Adafruit bootloader layout](build.zig)
+and leave the storage self-test's scratch areas free. The image checks its
+internal flash bounds before hashing it. A pin reset or power cycle starts a
+fresh run after a finished journal. It records a failure if the same image
+has a pending cut. For an independent scratch journal erase with an SWD
+probe, run `nrfjprog --family NRF52 --erasepage 0xeb000` followed by
+`nrfjprog --family NRF52 --reset`. The fresh run formats both test stores.
+
 ### Sense self-test
 
 Build `xiao_nrf52840_sense_selftest_sense` from `examples/nordic/nrf5x`.

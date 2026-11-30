@@ -7,7 +7,7 @@ const MicroBuild = microzig.MicroBuild(.{
 
 pub fn build(b: *std.Build) !void {
     const optimize = b.standardOptimizeOption(.{});
-    const test_step = b.step("test", "Run host tests for the ESP peer protocol and USB examples");
+    const test_step = b.step("test", "Run host tests for the ESP peer protocol, USB examples and key-value reset workload");
     // The RP2xxx USB gate builds all three example packages and runs this host test step.
     for ([_][]const u8{
         "src/esp_peer/protocol.zig",
@@ -41,6 +41,12 @@ pub fn build(b: *std.Build) !void {
         }
         test_step.dependOn(&b.addRunArtifact(tests).step);
     }
+    const workload_tests = b.addTest(.{ .root_module = b.createModule(.{
+        .root_source_file = b.dependency("example_support", .{}).path("kv_store_reset_workload.zig"),
+        .target = b.graph.host,
+        .optimize = optimize,
+    }) });
+    test_step.dependOn(&b.addRunArtifact(workload_tests).step);
     const maybe_example = b.option([]const u8, "example", "only build matching examples");
     const ap_security = b.option(
         enum { open, wpa_psk, wpa2_psk, wpa3_sae },
@@ -75,7 +81,7 @@ pub fn build(b: *std.Build) !void {
     const pico2_w_ram = raspberrypi.pico2_arm_flashless.derive(.{
         .board = .{
             .name = "Raspberry Pi Pico 2 W (ram image)",
-            .url = "https://datasheets.raspberrypi.com/pico/pico-2-w-datasheet.pdf",
+            .url = "https://datasheets.raspberrypi.com/picow/pico-2-w-datasheet.pdf",
             .root_source_file = b.path("src/boards/pico2_w.zig"),
         },
     });
@@ -89,6 +95,14 @@ pub fn build(b: *std.Build) !void {
         },
     });
 
+    const pico2_w = raspberrypi.pico2_arm.derive(.{
+        .board = .{
+            .name = "Raspberry Pi Pico 2 W",
+            .url = "https://datasheets.raspberrypi.com/picow/pico-2-w-datasheet.pdf",
+            .root_source_file = b.path("src/boards/pico2_w.zig"),
+        },
+    });
+
     const pizero_rp2350_ram = raspberrypi.pico2_arm_flashless.derive(.{
         .board = .{
             .name = "Waveshare RP2350-PiZero (ram image)",
@@ -98,6 +112,7 @@ pub fn build(b: *std.Build) !void {
     });
 
     const specific_examples: []const Example = &.{
+        .{ .target = pico2_w, .name = "pico2_w_kv_store_reset", .file = "src/kv_store_reset.zig" },
         .{ .target = pico2_w_ram, .name = "pico2_w_ram_esp_peer", .file = "src/esp_peer.zig" },
         .{ .target = pico2_w_ram, .name = "pico2_w_ram_i2c_slave_peer", .file = "src/i2c_slave_peer.zig" },
         .{ .target = pico2_w_ram, .name = "pico2_w_ram_rtt-log", .file = "src/rtt_log.zig" },
@@ -268,6 +283,13 @@ pub fn build(b: *std.Build) !void {
             .root_source_file = b.path(example.file),
             .imports = example.imports,
         });
+
+        if (std.mem.endsWith(u8, example.name, "kv_store_reset")) {
+            fw.exe.root_module.addImport("kv_store_reset_workload", b.createModule(.{
+                .root_source_file = b.dependency("example_support", .{}).path("kv_store_reset_workload.zig"),
+                .imports = &.{.{ .name = "microzig", .module = fw.core_mod }},
+            }));
+        }
 
         // Import net module for some examples
         if (std.mem.find(u8, example.name, "_net-") != null) {

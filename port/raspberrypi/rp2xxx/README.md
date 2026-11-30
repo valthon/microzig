@@ -154,3 +154,36 @@ The RP2350 is very similar to the RP2040, but has enough differences to require 
 - [ ] uart
 - [ ] usb
 - [x] watchdog
+
+## Key-value store reset self-test
+
+In `examples/raspberrypi/rp2xxx`, build
+`zig build -Doptimize=ReleaseSmall -Dexample=kv_store_reset` and load
+`pico2_w_kv_store_reset.uf2` on a Pico 2 W. Use the board's native USB CDC
+port and configure the monitor to reopen it after each watchdog reboot.
+A different image starts a fresh run after BOOTSEL. For the same image, a RUN
+pin reset or power cycle starts a fresh run after a finished journal. Other
+boots repeat the saved verdict as `SELFTEST kv_store_reset REPLAY PASS` or
+`SELFTEST kv_store_reset REPLAY FAIL`. Live verdicts place `PASS` or `FAIL`
+immediately after the test name. A RUN pin reset or power cycle during an
+unfinished run with a pending cut records a failure.
+Each repeated verdict includes the startup boot class, raw reset cause,
+journal state and image CRC match.
+
+For a USB-only rerun of the same image, send `rerun` followed by a newline
+over CDC while the verdict is repeating. The firmware erases the journal and
+reboots. To erase all scratch over USB, send `uf2` followed by a newline to
+enter BOOTSEL, then run:
+
+```sh
+picotool erase -r 0x103fd000 0x10400000
+picotool reboot
+```
+
+Reserve flash offsets `[0x3fd000, 0x400000)` for the store and journal
+(Pico 2 W Datasheet §1). The image checks its linker bounds against scratch
+before hashing the flash bytes. It needs the reset-state identity XIP mapping:
+booted from a partition, the boot ROM maps the partition at 0x10000000 and
+limits the mapping to its size (RP2350 Datasheet §5.1.19), and the image
+reports `ImageNotIdentityMapped` or `NotIdentityMapped` instead of reading
+scratch.

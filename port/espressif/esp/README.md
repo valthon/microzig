@@ -2190,6 +2190,35 @@ References: ESP-IDF `components/nvs_flash/src/nvs_types.*`,
 `nvs_page.*` and `nvs_pagemanager.cpp`. Derived code credits
 `totorototo`'s MicroZig implementation in source.
 
+### Key-value store reset self-test
+
+In `examples/espressif/esp`, build
+`zig build -Doptimize=ReleaseSmall -Dexample=kv_store_reset`. Use
+`esp32_c3_kv_store_reset.bin` or `esp32_c6_kv_store_reset.bin` as the
+application in the board's ESP-IDF flash layout. Add a dedicated unencrypted
+entry to the partition table, for example `kv_reset,data,0x40,,0x3000,`.
+The test checks the partition table and refuses a region that overlaps the
+running image. Reserve that partition for the self-test.
+
+Follow USB Serial/JTAG through the autonomous reboots, reconnecting without
+resetting the board. A different image starts a fresh run after an esptool
+flash over USB. Live verdicts repeat as `SELFTEST kv_store_reset PASS` or
+`SELFTEST kv_store_reset FAIL`. Same-image replays put `REPLAY` before
+`PASS` or `FAIL`.
+Each repeated verdict includes the startup boot class, raw reset cause,
+journal state and image CRC match.
+
+For a USB-only rerun of the same image, erase scratch over USB Serial/JTAG.
+Use the actual `kv_reset` flash offset from the generated partition table
+and let esptool reset back into the application:
+
+```sh
+esptool erase-region "$kv_reset_offset" 0x3000
+```
+
+An EN reset or power cycle also starts a fresh run after a finished journal.
+It records a failure if the same image has a pending cut.
+
 ### NVS board self-test
 
 Build `examples/espressif/esp` with `zig build -Doptimize=ReleaseSmall
