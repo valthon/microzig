@@ -1,6 +1,7 @@
 const std = @import("std");
+const hal = @import("../hal.zig");
 
-const microzig = @import("microzig");
+const microzig = if (hal.serial_fixture) hal.serial_test else @import("microzig");
 const peripherals = microzig.chip.peripherals;
 const compatibility = @import("compatibility.zig");
 

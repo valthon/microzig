@@ -18,10 +18,30 @@ pub fn build(b: *std.Build) void {
         .target = b.graph.host,
         .imports = &.{.{ .name = "radio_interface", .module = radio_interface }},
     }) });
-    b.step("test", "Run host tests for the IEEE 802.15.4 self-test").dependOn(&b.addRunArtifact(selftest).step);
+    const test_step = b.step("test", "Run host tests and compile the application HAL test");
+    test_step.dependOn(&b.addRunArtifact(selftest).step);
 
     const mz_dep = b.dependency("microzig", .{});
     const mb = MicroBuild.init(b, mz_dep) orelse return;
+
+    // Compile a freestanding application test with the normal MicroZig modules.
+    const application = mb.add_firmware(.{
+        .name = "nrf52832-application-test",
+        .target = mb.ports.nrf5x.chips.nrf52832,
+        .optimize = optimize,
+        .root_source_file = b.path("src/application_compile_test.zig"),
+    });
+    test_step.dependOn(&b.addTest(.{
+        .root_module = application.exe.root_module,
+        .test_runner = .{
+            .path = b.addWriteFiles().add("compile_only_runner.zig",
+                \\pub const std_options = @import("microzig").std_options(.{});
+                \\pub fn main() void {}
+            ),
+            .mode = .simple,
+        },
+        .emit_object = true,
+    }).step);
 
     const nrf52840_dongle = mb.ports.nrf5x.boards.nordic.nrf52840_dongle;
     const nrf52840_mdk = mb.ports.nrf5x.boards.nordic.nrf52840_mdk;

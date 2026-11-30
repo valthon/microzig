@@ -1,6 +1,7 @@
 const std = @import("std");
 
-const microzig = @import("microzig");
+const hal = @import("../hal.zig");
+const microzig = if (hal.serial_fixture) hal.serial_test else @import("microzig");
 const mdf = microzig.drivers;
 const peripherals = microzig.chip.peripherals;
 const compatibility = @import("compatibility.zig");
@@ -9,7 +10,7 @@ const Deadline = mdf.time.Deadline;
 const Duration = mdf.time.Duration;
 
 const gpio = @import("gpio.zig");
-const time = @import("time.zig");
+const time = if (hal.serial_fixture) hal.serial_test else @import("time.zig");
 
 const version: enum {
     nrf5283x,
@@ -52,16 +53,23 @@ const Frequency = switch (version) {
 };
 
 pub const TransactionError = error{
+    BusStuck,
     Timeout,
+    /// Anomaly 58 would clock an extra byte for RX count 1 and TX count 0 or 1.
+    Unsupported,
     NoData,
     Overrun,
     UnknownAbort,
 };
 
+/// Selects SPIM0 or SPIM1.
 pub fn num(n: u2) SPIM {
-    return @fromBackingInt(n);
+    return @fromBackingInt(@as(u1, @intCast(n)));
 }
 
+/// After error.BusStuck, the previous transfer's buffers remain owned by
+/// EasyDMA. Keep them alive and untouched until a subsequent transfer,
+/// apply, or deinit on the same instance returns without error.BusStuck.
 pub const SPIM = enum(u1) {
     _,
 
@@ -73,7 +81,12 @@ pub const SPIM = enum(u1) {
     }
 
     pub fn apply(spi: SPIM, config: Config) !void {
+        try hal.wait_for_shared_dma(@backingInt(spi));
         const regs = spi.get_regs();
+        // nRF52840 PS v1.2 §6.25.3 requires SPIM disabled for PSEL writes.
+        regs.ENABLE.write(.{ .ENABLE = .Disabled });
+        hal.clear_shared_dma_registers(@backingInt(spi));
+
         // TODO: Chip-specific
         if (config.miso_pin) |miso| {
             miso.set_direction(.in);
@@ -175,79 +188,131 @@ pub const SPIM = enum(u1) {
         regs.INTENCLR.write_raw(0xFFFFFFFF);
     }
 
+    /// Disable the peripheral once EasyDMA has released any outstanding buffers.
+    pub fn deinit(spi: SPIM) error{BusStuck}!void {
+        try hal.wait_for_shared_dma(@backingInt(spi));
+        spi.get_regs().ENABLE.write(.{ .ENABLE = .Disabled });
+        hal.clear_shared_dma_registers(@backingInt(spi));
+    }
+
     pub fn write_blocking(spi: SPIM, data: []const u8, timeout: ?Duration) TransactionError!void {
+        try spi.wait_for_dma();
         const deadline: Deadline = .init_relative(time.get_time_since_boot(), timeout);
         try spi.inner_tx_rx(data, &.{}, deadline);
     }
 
     pub fn writev_blocking(spi: SPIM, chunks: []const []const u8, timeout: ?Duration) TransactionError!void {
-        if (timeout) |initial_timeout| {
-            const deadline: Deadline = .init_relative(time.get_time_since_boot(), initial_timeout);
-            var remaining_timeout = initial_timeout;
-
-            var last = time.get_time_since_boot();
-            for (chunks) |chunk| {
-                const now = time.get_time_since_boot();
-                if (deadline.is_reached_by(now))
-                    return error.Timeout;
-                const elapsed = now.diff(last);
-                remaining_timeout = remaining_timeout.minus(elapsed);
-
-                try spi.write_blocking(chunk, remaining_timeout);
-                last = now;
-            }
-        } else {
-            for (chunks) |chunk| {
-                try spi.write_blocking(chunk, null);
-            }
-        }
+        try spi.wait_for_dma();
+        const deadline: Deadline = .init_relative(time.get_time_since_boot(), timeout);
+        for (chunks) |chunk| try spi.inner_tx_rx(chunk, &.{}, deadline);
     }
 
     pub fn read_blocking(spi: SPIM, dst: []u8, timeout: ?Duration) TransactionError!void {
+        try spi.wait_for_dma();
         const deadline: Deadline = .init_relative(time.get_time_since_boot(), timeout);
         try spi.inner_tx_rx(&.{}, dst, deadline);
     }
 
     pub fn readv_blocking(spi: SPIM, chunks: []const []u8, timeout: ?Duration) TransactionError!void {
-        if (timeout) |initial_timeout| {
-            const deadline: Deadline = .init_relative(time.get_time_since_boot(), initial_timeout);
-            var remaining_timeout = initial_timeout;
-
-            var last = time.get_time_since_boot();
-            for (chunks) |chunk| {
-                const now = time.get_time_since_boot();
-                if (deadline.is_reached_by(now))
-                    return error.Timeout;
-                const elapsed = now.diff(last);
-                remaining_timeout = remaining_timeout.minus(elapsed);
-
-                try spi.read_blocking(chunk, remaining_timeout);
-                last = now;
-            }
-        } else {
-            for (chunks) |chunk| {
-                try spi.read_blocking(chunk, null);
-            }
-        }
+        try spi.wait_for_dma();
+        for (chunks) |chunk| try reject_anomaly_58(0, chunk.len);
+        const deadline: Deadline = .init_relative(time.get_time_since_boot(), timeout);
+        for (chunks) |chunk| try spi.inner_tx_rx(&.{}, chunk, deadline);
     }
 
     pub fn transceive_blocking(spi: SPIM, tx: []const u8, rx: []u8, timeout: ?Duration) TransactionError!void {
+        try spi.wait_for_dma();
         const deadline: Deadline = .init_relative(time.get_time_since_boot(), timeout);
         try spi.inner_tx_rx(tx, rx, deadline);
     }
 
+    /// Staging must be nonempty and disjoint from the vector and every chunk.
+    /// Writable RX chunks must also be disjoint from the vector descriptors.
+    /// Reads longer than one byte need enough staging to split without a
+    /// one-byte DMA chunk. Recovery precedes validation. If DMA started and
+    /// this returns BusStuck, keep staging alive and untouched until release.
+    pub fn staged_transfer_blocking(
+        spi: SPIM,
+        comptime Slice: type,
+        chunks: []const Slice,
+        staging: []u8,
+        timeout: ?Duration,
+    ) (TransactionError || error{InvalidStaging})!void {
+        comptime std.debug.assert(Slice == []const u8 or Slice == []u8);
+        try spi.wait_for_dma();
+        if (staging.len == 0 or dma_ranges_overlap(staging, std.mem.sliceAsBytes(chunks)))
+            return error.InvalidStaging;
+        const limit = @min(staging.len, EASY_DMA_SIZE);
+        for (chunks) |chunk| {
+            if (dma_ranges_overlap(staging, chunk)) return error.InvalidStaging;
+            if (Slice == []u8) try reject_anomaly_58(0, chunk.len);
+            if (Slice == []u8 and chunk.len > limit and (limit == 1 or (limit == 2 and chunk.len % 2 != 0)))
+                return error.InvalidStaging;
+        }
+
+        const deadline = Deadline.init_relative(time.get_time_since_boot(), timeout);
+        for (chunks) |chunk| {
+            var rest = chunk;
+            while (rest.len != 0) {
+                var count = @min(rest.len, limit);
+                // Nordic nRF52832 and nRF52840 Engineering A Errata, anomaly 58:
+                // a one-byte RX chunk can clock an extra byte. Share the final
+                // two bytes in a chunk when splitting a larger read.
+                if (Slice == []u8 and count > 2 and rest.len - count == 1) count -= 1;
+                const dma = staging[0..count];
+                if (Slice == []const u8) {
+                    @memcpy(dma, rest[0..count]);
+                    if (!hal.serial_fixture) asm volatile ("dmb" ::: .{ .memory = true });
+                    try spi.inner_tx_rx_chunk(dma, staging[0..0], deadline, staging.ptr);
+                } else {
+                    try spi.inner_tx_rx_chunk(staging[0..0], dma, deadline, staging.ptr);
+                    if (!hal.serial_fixture) asm volatile ("dmb" ::: .{ .memory = true });
+                    @memcpy(rest[0..count], dma);
+                }
+                rest = rest[count..];
+            }
+        }
+    }
+
     fn prepare_dma_transfer(spi: SPIM, tx: []const u8, rx: []u8) TransactionError!void {
         const regs = spi.get_regs();
-        regs.RXD.PTR.write_raw(@intFromPtr(rx.ptr));
+        regs.RXD.PTR.write_raw(@truncate(@intFromPtr(rx.ptr)));
         regs.RXD.MAXCNT.write(.{ .MAXCNT = @truncate(rx.len) });
 
-        regs.TXD.PTR.write_raw(@intFromPtr(tx.ptr));
+        regs.TXD.PTR.write_raw(@truncate(@intFromPtr(tx.ptr)));
         regs.TXD.MAXCNT.write(.{ .MAXCNT = @truncate(tx.len) });
 
         regs.EVENTS_END.write(.{ .EVENTS_END = .NotGenerated });
+        regs.EVENTS_STOPPED.write(.{ .EVENTS_STOPPED = .NotGenerated });
         regs.INTENSET.modify(.{ .END = .Enabled });
 
         regs.TASKS_START.write(.{ .TASKS_START = .Trigger });
+    }
+
+    fn release_dma(regs: *volatile SpimRegs) void {
+        regs.RXD.MAXCNT.write(.{ .MAXCNT = 0 });
+        regs.TXD.MAXCNT.write(.{ .MAXCNT = 0 });
+    }
+
+    /// Waits for STOPPED and END before the caller reuses its DMA buffers.
+    pub fn wait_for_dma(spi: SPIM) error{BusStuck}!void {
+        return hal.wait_for_shared_dma(@backingInt(spi));
+    }
+
+    pub fn owns_staging(spi: SPIM, staging: [*]const u8) bool {
+        return hal.pending_dma_owns_staging(@backingInt(spi), staging);
+    }
+
+    /// Completes an already-requested SPIM STOP for the shared recovery guard.
+    pub fn finish_dma_stop(spi: SPIM) error{BusStuck}!mdf.time.Absolute {
+        const regs = spi.get_regs();
+        // nRF52840 PS v1.2 §§6.25.4–5 require END for DMA release and STOPPED
+        // before disabling after STOP. At 250 kbps or faster the minimum wins.
+        const frequency: u32 = if (regs.FREQUENCY.read().FREQUENCY == .K125) 125_000 else 250_000;
+        const cleanup = Deadline.init_relative(time.get_time_since_boot(), .from_us(hal.stop_budget_us(frequency, 8)));
+        const observed_at = try hal.wait_for_stop(regs, cleanup, time.get_time_since_boot, true);
+        release_dma(regs);
+        return observed_at;
     }
 
     fn inner_tx_rx(spi: SPIM, write_data: []const u8, read_data: []u8, deadline: Deadline) TransactionError!void {
@@ -258,32 +323,77 @@ pub const SPIM = enum(u1) {
         // Chunkify into slices that fit in the max length for a DMA transfer
         const xfer_len = @max(write_data.len, read_data.len);
         var offset: usize = 0;
-        while (offset < xfer_len) : (offset += EASY_DMA_SIZE) {
-            const rx_chunk_start = offset;
-            const rx_chunk_end = @min(offset + EASY_DMA_SIZE, read_data.len);
-            const rx_chunk = read_data[rx_chunk_start..rx_chunk_end];
-
-            const tx_chunk_start = offset;
-            const tx_chunk_end = @min(offset + EASY_DMA_SIZE, write_data.len);
-            const tx_chunk = write_data[tx_chunk_start..tx_chunk_end];
-            try spi.inner_tx_rx_chunk(tx_chunk, rx_chunk, deadline);
+        while (offset < xfer_len) {
+            const remaining = xfer_len - offset;
+            var count: usize = @min(remaining, EASY_DMA_SIZE);
+            // Nordic anomaly 58: avoid a one-byte RX remainder, including
+            // when TX continues beyond RX. Balance a one-byte bus tail too.
+            if (remaining - count == 1 or read_data.len -| offset == count + 1) count -= 1;
+            const rx_chunk = dma_chunk(read_data, offset, count);
+            const tx_chunk = dma_chunk(write_data, offset, count);
+            try spi.inner_tx_rx_chunk(tx_chunk, rx_chunk, deadline, null);
+            offset += count;
         }
     }
 
-    fn inner_tx_rx_chunk(spi: SPIM, write_data: []const u8, read_data: []u8, deadline: Deadline) TransactionError!void {
+    fn inner_tx_rx_chunk(spi: SPIM, write_data: []const u8, read_data: []u8, deadline: Deadline, staging: ?[*]const u8) TransactionError!void {
+        try reject_anomaly_58(write_data.len, read_data.len);
         if (deadline.is_reached_by(time.get_time_since_boot())) return TransactionError.Timeout;
 
         const regs = spi.get_regs();
+        if (regs.ENABLE.read().ENABLE != .Enabled) return TransactionError.UnknownAbort;
         try spi.prepare_dma_transfer(write_data, read_data);
 
+        // nRF52840 Product Specification, SPIM, "EasyDMA": END means both
+        // channels have finished accessing RAM.
         while (true) {
-            if (regs.EVENTS_END.read().EVENTS_END == .Generated)
-                break;
-            if (deadline.is_reached_by(time.get_time_since_boot())) {
-                // TODO: Do we have to stop the task on timeout?
-                // regs.TASKS_STOP.write(.{ .TASKS_STOP = .Trigger });
+            const ended = regs.EVENTS_END.read().EVENTS_END == .Generated;
+            const expired = deadline.is_reached_by(time.get_time_since_boot());
+            if (ended) {
+                release_dma(regs);
+                // END has no timestamp. Require a clock sample before the deadline.
+                if (expired) return TransactionError.Timeout;
+                return;
+            }
+            if (expired) {
+                regs.TASKS_STOP.write(.{ .TASKS_STOP = .Trigger });
+                _ = try hal.finish_dma_stop(@backingInt(spi), .{ .mode = .spim, .staging = staging });
                 return TransactionError.Timeout;
             }
         }
     }
 };
+
+fn reject_anomaly_58(tx_count: usize, rx_count: usize) error{Unsupported}!void {
+    if (rx_count == 1 and tx_count <= 1 and anomaly_58_applies()) return error.Unsupported;
+}
+
+fn anomaly_58_applies() bool {
+    const chip = if (hal.serial_fixture) hal.serial_test.spim_chip() else compatibility.chip;
+    switch (chip) {
+        // nrfx v3.11.0 mdk/nrf52_erratas.h, nrf52_errata_58:
+        // every nRF52832 revision is affected. The nrf52 target is nRF52832.
+        .nrf52 => return true,
+        .nrf52840 => {
+            if (hal.serial_fixture) return hal.serial_test.spim_factory_revision() == 0;
+            // nrfx checks these factory words to identify Engineering A.
+            const Register = microzig.mmio.Mmio(packed struct(u32) { value: u32 });
+            const part: *volatile Register = @ptrFromInt(0x10000130);
+            const revision: *volatile Register = @ptrFromInt(0x10000134);
+            return part.raw == 0x08 and revision.raw == 0;
+        },
+        else => return false,
+    }
+}
+
+fn dma_ranges_overlap(a: []const u8, b: []const u8) bool {
+    if (a.len == 0 or b.len == 0) return false;
+    const a_start = @intFromPtr(a.ptr);
+    const b_start = @intFromPtr(b.ptr);
+    return if (a_start <= b_start) b_start - a_start < a.len else a_start - b_start < b.len;
+}
+
+fn dma_chunk(data: anytype, offset: usize, limit: usize) @TypeOf(data) {
+    const start = @min(offset, data.len);
+    return data[start..][0..@min(limit, data.len - start)];
+}
