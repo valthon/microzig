@@ -186,7 +186,9 @@ pub fn main() void {
 }
 
 fn exercise() void {
-    var link: BoundedTransport = .{ .inner = radio.transport() };
+    const transport = radio.transport();
+    const host_step_limit_ms = 10_000;
+    var link: BoundedTransport = .{ .inner = transport, .cutoff = transport.now_ms() + host_step_limit_ms };
     var h = host.Host.init(link.interface());
     h.identity = .{ .random_static = ble.static_address() catch |err| {
         check("identity", err);
@@ -198,12 +200,15 @@ fn exercise() void {
     };
     check("host_init", {});
 
+    link.limit(host_step_limit_ms);
     h.advertise("MZ-nRF") catch |err| {
         check("advertise", err);
         return;
     };
     check("advertise", {});
+    link.limit(host_step_limit_ms);
     check("accept", await_connection(&h, &link));
+    link.limit(host_step_limit_ms);
     if (h.connection != null) {
         h.disconnect() catch |err| {
             check("peripheral_disconnect", err);
@@ -220,6 +225,7 @@ fn exercise() void {
     if (link.connect_named(&h, "MZ-C6", 6_000)) |_| {
         check("connect_named", {});
         check("provider_draws", exercise_provider(&link));
+        link.limit(host_step_limit_ms);
         check("central_disconnect", h.disconnect());
     } else |err| {
         check("connect_named", err);
@@ -239,6 +245,7 @@ fn exercise() void {
         });
         if (result) |_| {
             check("absent_name", error.UnexpectedConnection);
+            link.limit(host_step_limit_ms);
             check("absent_disconnect", h.disconnect());
         } else |err| {
             const verdict = if (err == error.Timeout and scan.deadline_reached and h.named_scan == .off)
@@ -282,17 +289,19 @@ const AbsentScan = struct {
     }
 };
 
-// connect_named checks its deadline after a receive timeout. Keep that
-// behavior for the nominal timeout and abort the self-test on a busy scan
-// that still has not yielded a timeout after the extra margin.
+// The host judges procedure deadlines after a receive timeout. Keep
+// that behavior while capping each self-test step under continuous traffic.
 const BoundedTransport = struct {
     inner: Transport,
-    cutoff: ?u64 = null,
+    cutoff: u64,
     absent_scan: ?*AbsentScan = null,
 
+    fn limit(self: *BoundedTransport, timeout_ms: u32) void {
+        self.cutoff = self.inner.now_ms() + timeout_ms;
+    }
+
     fn connect_named(self: *BoundedTransport, h: *host.Host, name: []const u8, timeout_ms: u32) host.Error!void {
-        self.cutoff = self.inner.now_ms() + timeout_ms + 1_000;
-        defer self.cutoff = null;
+        self.limit(timeout_ms + 1_000);
         return h.connect_named(name, timeout_ms, .default);
     }
 
@@ -319,8 +328,8 @@ const BoundedTransport = struct {
 
     fn receive(ctx: *anyopaque, timeout_ms: u32) Transport.Error!Transport.Packet {
         const self = context(ctx);
-        const remaining = if (self.cutoff) |cutoff| cutoff -| self.inner.now_ms() else timeout_ms;
-        if (self.cutoff != null and remaining == 0) return error.TransportFailed;
+        const remaining = self.cutoff -| self.inner.now_ms();
+        if (remaining == 0) return error.TransportFailed;
         return self.inner.receive(@intCast(@min(remaining, timeout_ms))) catch |err| {
             if (err == error.Timeout) {
                 if (self.absent_scan) |scan| {
