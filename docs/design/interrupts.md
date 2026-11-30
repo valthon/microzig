@@ -1,6 +1,6 @@
 # Interrupt handling and ISR routing
 
-Covers: core/src/interrupt.zig, core/src/microzig.zig, core/src/utilities.zig, core/src/cpus/cortex_m.zig, port/espressif/esp/src/cpus/esp_riscv.zig, port/espressif/esp/src/cpus/esp_riscv/esp32_c6.zig, port/espressif/esp/src/hal/interrupt_encoding.zig, port/espressif/esp/src/hal/rtos.zig, port/espressif/esp/src/hal/radio.zig, port/espressif/esp/src/hal/radio/, port/raspberrypi/rp2xxx/src/cpus/hazard3.zig, port/wch/ch32v/src/cpus/main.zig, port/nordic/nrf5x/src/hal/usbd.zig, port/nordic/nrf5x/src/usb_test_microzig.zig, port/stmicro/stm32/src/hals/common/systick.zig
+Covers: core/src/interrupt.zig, core/src/microzig.zig, core/src/utilities.zig, core/src/cpus/cortex_m.zig, port/espressif/esp/src/cpus/esp_riscv.zig, port/espressif/esp/src/cpus/esp_riscv/esp32_c6.zig, port/espressif/esp/src/hal/interrupt_encoding.zig, port/espressif/esp/src/hal/rtos.zig, port/espressif/esp/src/hal/radio.zig, port/espressif/esp/src/hal/radio/, port/raspberrypi/rp2xxx/src/cpus/hazard3.zig, port/wch/ch32v/src/cpus/main.zig, port/nordic/nrf5x/src/hal/usbd.zig, port/nordic/nrf5x/src/usb_test_microzig.zig, port/stmicro/stm32/src/hals/common/systick.zig, port/nordic/nrf5x/src/hal.zig, port/nordic/nrf5x/src/hal/radio/ble.zig, port/nordic/nrf5x/src/hal/radio/ble/
 
 ## Purpose
 
