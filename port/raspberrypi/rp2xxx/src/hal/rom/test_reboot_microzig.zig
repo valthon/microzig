@@ -6,7 +6,8 @@ pub const chip = struct {
     pub const peripherals = struct {
         pub const SYSINFO = &sysinfo;
         pub const WATCHDOG = &watchdog;
-        pub const PSM: *Psm = &psm;
+        /// Placed by `place_psm` before the flash reset runs.
+        pub var PSM: *Psm = undefined;
     };
 };
 
@@ -72,7 +73,7 @@ const WatchdogSelect = extern struct {
     raw: u32 = 0,
 
     pub fn write(self: *@This(), bits: anytype) void {
-        require(self == &psm.wdsel_set, "expected WDSEL SET alias");
+        require(self == &chip.peripherals.PSM.wdsel_set, "expected WDSEL SET alias");
         require(phase == .stopped, "reset domains selected before stopping the watchdog");
         require(bits.ROSC == 0 and bits.XOSC == 0 and bits.CLOCKS == 1 and bits.RESETS == 1 and
             bits.BUSFABRIC == 1 and bits.ROM == 1 and bits.SRAM0 == 1 and bits.SRAM1 == 1 and
@@ -89,4 +90,22 @@ const Psm = extern struct {
     padding: [0x2000 - @sizeOf(WatchdogSelect)]u8 = @splat(0),
     wdsel_set: WatchdogSelect = .{},
 };
-var psm: Psm align(0x4000) = .{};
+
+/// The HAL reaches the SET alias by ORing 0x2000 into the WDSEL address, so
+/// `wdsel_set` is the alias only when that bit of the WDSEL address is clear.
+/// A static `align(0x4000)` cannot promise that: on x86_64-windows a global
+/// aligned above 4 KiB can land on any 4 KiB boundary. Place the fixture at
+/// run time instead, in the half of this buffer whose address has bit 13 clear.
+var psm_storage: [0x2000 + @sizeOf(Psm)]u8 align(@alignOf(Psm)) = undefined;
+
+pub fn place_psm() void {
+    const base = @intFromPtr(&psm_storage);
+    const offset: usize = if (base & 0x2000 == 0) 0 else 0x2000;
+    const psm: *Psm = @ptrCast(@alignCast(psm_storage[offset..][0..@sizeOf(Psm)]));
+    psm.* = .{};
+    chip.peripherals.PSM = psm;
+    if (@intFromPtr(&psm.WDSEL) | 0x2000 != @intFromPtr(&psm.wdsel_set)) {
+        std.debug.print("RP2040 watchdog fixture: WDSEL at {x} has no SET alias slot\n", .{@intFromPtr(&psm.WDSEL)});
+        std.process.exit(1);
+    }
+}

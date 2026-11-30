@@ -85,6 +85,7 @@ pub fn main(init: std.process.Init) !void {
     switch (chip) {
         .RP2040 => switch (mode) {
             .flash => {
+                microzig.place_psm();
                 microzig.expect_flash_reset = true;
                 rom.reset_to_flash();
             },
