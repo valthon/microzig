@@ -14,6 +14,8 @@ pub const Ble = Controller(Hardware);
 var owner: ?*Ble = null;
 
 pub const LowFrequencyClock = enum { crystal, rc };
+pub const EntropyEvent = entropy.Event;
+pub const CriticalSectionSite = enum { init_claim_owner, init_failure_cleanup, service_pending_timestamp };
 pub const LowPriorityStats = struct {
     longest_gap_us: u64 = 0,
     handled: u64 = 0,
@@ -47,7 +49,7 @@ fn Controller(comptime Backend: type) type {
         /// The handle must stay at this address for the boot, including after init errors.
         pub fn init(self: *Self, clock: LowFrequencyClock) InitError!void {
             {
-                const cs = Backend.enter_critical_section();
+                const cs = Backend.critical_sections(.init_claim_owner).enter_critical_section();
                 defer cs.leave();
                 if (Backend.owner_ptr().* != null) return error.AlreadyInitialized;
                 Backend.owner_ptr().* = self;
@@ -60,7 +62,7 @@ fn Controller(comptime Backend: type) type {
                 0 => {},
                 Backend.err_invalid => {
                     {
-                        const cs = Backend.enter_critical_section();
+                        const cs = Backend.critical_sections(.init_failure_cleanup).enter_critical_section();
                         defer cs.leave();
                         inline for (comptime std.meta.tags(Line)) |line| {
                             Backend.disable(line);
@@ -160,7 +162,7 @@ fn Controller(comptime Backend: type) type {
             if (@atomicLoad(bool, &self.low_priority_pending, .acquire)) {
                 const pended_at = snapshot: {
                     // Allow SWI5 to write a new timestamp only after we copy this one.
-                    const cs = Backend.enter_critical_section();
+                    const cs = Backend.critical_sections(.service_pending_timestamp).enter_critical_section();
                     defer cs.leave();
                     @atomicStore(bool, &self.low_priority_pending, false, .monotonic);
                     break :snapshot self.low_priority_pended_at;
@@ -339,7 +341,10 @@ const Hardware = struct {
     const max_acl_size = sdc.HCI_DATA_PACKET_MAX_SIZE;
     const err_invalid = -sdc.NRF_EINVAL;
     const ClockEvent = sdc.mpsl_clock_evt_type_t;
-    const enter_critical_section = microzig.interrupt.enter_critical_section;
+    fn critical_sections(comptime site: CriticalSectionSite) type {
+        return microzig.interrupt.critical_sections(site);
+    }
+
     const reset_chip = reset;
     const dispatch = hci.dispatch;
     const read_unchecked = struct {
@@ -598,6 +603,10 @@ const Fake = struct {
 
     fn owner_ptr() *?*TestBle {
         return &state.owner;
+    }
+
+    fn critical_sections(comptime _: CriticalSectionSite) type {
+        return @This();
     }
 
     fn enter_critical_section() struct {

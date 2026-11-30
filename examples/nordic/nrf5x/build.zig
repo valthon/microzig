@@ -47,16 +47,9 @@ pub fn build(b: *std.Build) void {
     }
 
     add_ble_ownership_tests(b, mb, test_step, xiao_nrf52840_sense, optimize);
-    const link_test = b.step("test-ble-link", "Link the nRF52840 BLE fixture against Nordic archives");
-    if (b.option(bool, "configure-ble-link-test", "Resolve Nordic dependencies for test-ble-link") orelse false) {
-        const ble_target = mb.ports.nrf5x.with_ble(xiao_nrf52840_sense) orelse return;
-        const fw = add_ble_test_firmware(b, mb, ble_target, optimize, .linked);
-        const symbols = b.addSystemCommand(&.{ "llvm-nm", "--defined-only", "--extern-only", "--format=bsd" });
-        symbols.addFileArg(fw.exe.getEmittedBin());
-        symbols.expectStdOutMatch(" T mpsl_init\n");
-        symbols.expectStdOutMatch(" T sdc_enable\n");
-        link_test.dependOn(&symbols.step);
-    } else {
+    const link_test = b.step("test-ble-link", "Check the nRF52840 BLE self-test ELF symbols");
+    const configure_link = b.option(bool, "configure-ble-link-test", "Resolve Nordic dependencies for test-ble-link") orelse false;
+    if (!configure_link) {
         const missing_option = b.addFail("Run zig build test-ble-link -Dconfigure-ble-link-test=true");
         link_test.dependOn(&missing_option.step);
     }
@@ -102,13 +95,13 @@ pub fn build(b: *std.Build) void {
         .{ .target = xiao_nrf52840_sense, .name = "xiao_nrf52840_sense_selftest_sense", .file = "src/selftest/sense.zig" },
         .{ .target = xiao_nrf52840_sense, .name = "xiao_nrf52840_sense_selftest_ieee802154", .file = "src/selftest/ieee802154.zig" },
         .{ .target = xiao_nrf52840_sense, .name = "xiao_nrf52840_sense_selftest_p256", .file = "src/selftest/p256.zig" },
+        .{ .target = xiao_nrf52840_sense, .name = "xiao_nrf52840_sense_selftest_ble", .file = "src/selftest/ble.zig", .with_ble = true },
     };
 
     for (available_examples) |example| {
-        // If we specify example, only select the ones that match
-        if (maybe_example) |selected_example|
-            if (!std.mem.containsAtLeast(u8, example.name, 1, selected_example))
-                continue;
+        const selected = if (maybe_example) |pattern| std.mem.containsAtLeast(u8, example.name, 1, pattern) else true;
+        const check_link = example.with_ble and configure_link;
+        if (!selected and !check_link) continue;
 
         // `add_firmware` basically works like addExecutable, but takes a
         // `microzig.Target` for target instead of a `std.zig.CrossTarget`.
@@ -117,7 +110,7 @@ pub fn build(b: *std.Build) void {
         // cpu and potentially the board as well.
         const fw = mb.add_firmware(.{
             .name = example.name,
-            .target = example.target,
+            .target = if (example.with_ble) mb.ports.nrf5x.with_ble(example.target) orelse return else example.target,
             .optimize = optimize,
             .root_source_file = b.path(example.file),
         });
@@ -126,6 +119,35 @@ pub fn build(b: *std.Build) void {
             .root_source_file = b.path("src/cdc_console.zig"),
             .imports = &.{.{ .name = "microzig", .module = fw.core_mod }},
         }));
+        if (std.mem.eql(u8, example.file, "src/selftest/p256.zig")) {
+            // Keep MPSL off for the timing image. Zig assigns the originals to
+            // the HAL module even with BLE disabled, so give their standalone
+            // module its own paths without maintaining a second implementation.
+            const source = "../../../port/nordic/nrf5x/src/hal/radio/ble/";
+            const files = b.addWriteFiles();
+            const crypto = files.addCopyFile(b.path(source ++ "crypto.zig"), "crypto.zig");
+            _ = files.addCopyFile(b.path(source ++ "entropy.zig"), "entropy.zig");
+            _ = files.addCopyFile(b.path(source ++ "p256_job.zig"), "p256_job.zig");
+            fw.exe.root_module.addImport("nrf_ble_crypto", b.createModule(.{
+                .root_source_file = crypto,
+                .imports = &.{.{ .name = "microzig", .module = fw.core_mod }},
+            }));
+        }
+
+        if (check_link) {
+            const elf = fw.exe.getEmittedBin();
+            const defined = b.addSystemCommand(&.{ "llvm-nm", "--defined-only", "--extern-only", "--format=bsd" });
+            defined.addFileArg(elf);
+            defined.expectStdOutMatch(" T mpsl_init\n");
+            defined.expectStdOutMatch(" T sdc_enable\n");
+            link_test.dependOn(&defined.step);
+
+            const undefined_symbols = b.addSystemCommand(&.{ "llvm-nm", "--undefined-only" });
+            undefined_symbols.addFileArg(elf);
+            undefined_symbols.expectStdOutEqual("");
+            link_test.dependOn(&undefined_symbols.step);
+        }
+        if (!selected) continue;
 
         // `install_firmware()` is the MicroZig pendant to `Build.installArtifact()`
         // and allows installing the firmware as a typical firmware file.
@@ -142,6 +164,7 @@ const Example = struct {
     target: *const microzig.Target,
     name: []const u8,
     file: []const u8,
+    with_ble: bool = false,
 };
 
 const OwnershipCase = enum {

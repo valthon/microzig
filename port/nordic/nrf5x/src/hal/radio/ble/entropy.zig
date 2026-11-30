@@ -1,10 +1,15 @@
 //! Single-producer, single-consumer entropy pool for the nRF52840 BLE glue.
 const std = @import("std");
 const microzig = @import("microzig");
+const root = @import("root");
 
 // Provisional until F1 measures the largest controller request and provider draws.
 pub const pool_size = 64;
 pub const Pool = PoolWith(Hardware);
+pub const Event = union(enum) {
+    rand_poll: usize,
+    provider_draw: struct { requested: usize, available: u32 },
+};
 
 fn fill_level(head: u32, tail: u32) u32 {
     return head -% tail;
@@ -22,6 +27,7 @@ fn wait_budget_us(missing: usize) u64 {
 fn PoolWith(comptime Registers: type) type {
     return struct {
         const Self = @This();
+        pub const capacity = pool_size;
 
         bytes: [pool_size]u8 = undefined,
         // The handler writes head. Only the foreground writes tail.
@@ -42,6 +48,11 @@ fn PoolWith(comptime Registers: type) type {
         /// The BLE vector passes the pool of its routed owner, if any.
         pub fn rng_interrupt(owner: ?*Self) void {
             const self = owner orelse return Registers.reset(null);
+            self.handle_ready();
+        }
+
+        /// Handles VALRDY when the vector already has a stationary pool.
+        pub fn handle_ready(self: *Self) void {
             if (!self.regs.event_ready()) return;
             const byte = self.regs.read_value();
             self.clear_event();
@@ -65,7 +76,13 @@ fn PoolWith(comptime Registers: type) type {
         /// Fill the request in order, waiting only for bytes missing on the first take.
         /// A timeout can leave a prefix written.
         pub fn take(self: *Self, out: []u8) error{Timeout}!void {
-            var taken = self.take_once(self.sample_head(), out, .partial);
+            return self.take_request(out, Registers.observe_enabled);
+        }
+
+        fn take_request(self: *Self, out: []u8, comptime provider_draw: bool) error{Timeout}!void {
+            const initial_head = self.sample_head();
+            if (provider_draw and Registers.observe_enabled) self.observe_draw(out.len, initial_head);
+            var taken = self.take_once(initial_head, out, .partial);
             if (taken == out.len) return;
             const deadline = self.regs.now_us() +| wait_budget_us(out.len - taken);
             while (taken < out.len) {
@@ -78,13 +95,15 @@ fn PoolWith(comptime Registers: type) type {
         /// SDC rand_poll must fill the request or reset (sdc_soc.h, sdc_rand_source_t).
         pub fn rand_poll(owner: ?*Self, out: []u8) void {
             const self = owner orelse return Registers.reset(null);
-            self.take(out) catch Registers.reset(&self.regs);
+            if (Registers.observe_enabled) self.regs.observe(.{ .rand_poll = out.len });
+            self.take_request(out, false) catch Registers.reset(&self.regs);
         }
 
         /// Try a whole draw without waiting. The first attempt sets its deadline.
         /// An expired or short draw leaves the output and tail alone.
         pub fn take_whole(self: *Self, out: []u8, deadline: *?u64) error{Timeout}!bool {
             const head = self.sample_head();
+            if (Registers.observe_enabled) self.observe_draw(out.len, head);
             const now = self.regs.now_us();
             if (deadline.* == null) deadline.* = now +| wait_budget_us(out.len);
             if (now >= deadline.*.?) return error.Timeout;
@@ -92,6 +111,19 @@ fn PoolWith(comptime Registers: type) type {
         }
 
         const TakeMode = enum { partial, whole };
+
+        /// Foreground snapshot, used to prefill the standalone P-256 timing test.
+        pub fn fill(self: *const Self) u32 {
+            return self.fill_at(@atomicLoad(u32, &self.head, .acquire));
+        }
+
+        fn fill_at(self: *const Self, head: u32) u32 {
+            return fill_level(head, @atomicLoad(u32, &self.tail, .monotonic));
+        }
+
+        fn observe_draw(self: *Self, requested: usize, head: u32) void {
+            self.regs.observe(.{ .provider_draw = .{ .requested = requested, .available = self.fill_at(head) } });
+        }
 
         // Timed callers check the clock after this load and consume only this snapshot.
         fn sample_head(self: *Self) u32 {
@@ -122,6 +154,11 @@ fn PoolWith(comptime Registers: type) type {
 const Hardware = struct {
     const rng = microzig.chip.peripherals.RNG;
     const irq = microzig.cpu.interrupt;
+    const observe_enabled = @hasDecl(root, "ble_entropy_observer");
+
+    fn observe(_: Hardware, event: Event) void {
+        root.ble_entropy_observer(event);
+    }
 
     fn enable_bias_correction(_: Hardware) void {
         rng.CONFIG.write(.{ .DERCEN = .Enabled });
@@ -176,6 +213,7 @@ const FakeRng = struct {
 
     // The reset path can run before a pool exists. Keep its record in the fake.
     threadlocal var reset_calls: ResetCalls = .{};
+    const observe_enabled = true;
 
     init_steps: u8 = 0,
     running: bool = false,
@@ -198,6 +236,14 @@ const FakeRng = struct {
     injections: usize = 0,
     injected_tail: u32 = 0,
     starts_at_injection: usize = 0,
+    observations: []Event = &.{},
+    observed: usize = 0,
+
+    fn observe(self: *FakeRng, event: Event) void {
+        if (self.observed == self.observations.len) return;
+        self.observations[self.observed] = event;
+        self.observed += 1;
+    }
 
     fn enable_bias_correction(self: *FakeRng) void {
         std.debug.assert(self.init_steps == 0);
@@ -304,6 +350,32 @@ pub fn feed_byte(pool: *TestPool, byte: u8) void {
 
 fn fill_for_test(pool: *TestPool) void {
     for (0..pool_size) |byte| feed_byte(pool, @truncate(byte));
+}
+
+test "entropy: observer sees controller requests and each provider draw's sampled fill" {
+    var events: [4]Event = undefined;
+    var pool: TestPool = .{};
+    pool.regs.observations = &events;
+    pool.start();
+    for (0..8) |byte| feed_byte(&pool, @intCast(byte));
+
+    var request: [3]u8 = undefined;
+    TestPool.rand_poll(&pool, &request);
+    var candidate: [6]u8 = undefined;
+    var deadline: ?u64 = null;
+    try std.testing.expect(!try pool.take_whole(&candidate, &deadline));
+    feed_byte(&pool, 8);
+    feed_byte(&pool, 9);
+    try std.testing.expect(try pool.take_whole(&candidate, &deadline));
+    try pool.take(request[0..1]);
+
+    try std.testing.expectEqual(events.len, pool.regs.observed);
+    try std.testing.expectEqualSlices(Event, &.{
+        .{ .rand_poll = 3 },
+        .{ .provider_draw = .{ .requested = 6, .available = 5 } },
+        .{ .provider_draw = .{ .requested = 6, .available = 7 } },
+        .{ .provider_draw = .{ .requested = 1, .available = 1 } },
+    }, &events);
 }
 
 test "entropy: refill and drain" {
