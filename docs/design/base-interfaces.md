@@ -79,24 +79,32 @@ the bus from selection through deselection. Check the adapter's timeout scope an
 
 ### HCI_Transport
 
-The shared BLE host owns the transport in foreground context. The port controller must be
-started before the host uses the interface. On nRF52840 call `Ble.init` and `Ble.enable`.
-Before enable, `send_command`, `send_acl`, and `receive` return `error.NotEnabled`. The
-`now_ms` clock is usable once `Ble.init` succeeds and panics before then. On ESP32-C6 call
-`Controller.start`. Before start, both sends return `error.NotEnabled`. `receive` requires
-the queue initialized by `Controller.start`, and `now_ms` reads the port clock independently
-of the controller.
+The shared BLE host owns the transport in foreground context. Start the port controller
+successfully before using the transport.
+
+- On nRF52840, call `Ble.init` and then `Ble.enable`. `send_command`, `send_acl`, and `receive`
+  return `error.NotEnabled` in every phase except `enabled`, including `failed` after an
+  unsuccessful enable sequence. `now_ms` panics on a handle whose `Ble.init` did not succeed.
+  After successful init the clock runs before enable and after an enable failure.
+- On ESP32-C6, call `Controller.start`. Both sends return `error.NotEnabled` while the
+  controller's `enabled` flag is false. A late startup failure can leave that flag set.
+  Calling `receive` before `Controller.start` succeeds violates the contract and has no
+  defined return. It can access an undefined queue if startup has yet to initialize it.
+  `now_ms` reads the port clock independently of controller startup.
 
 `send_command` and `send_acl` take HCI packets without the H4 type byte. On success the port
-copies the input before returning. The host owns command serialization, reply correlation by
-opcode and command and ACL credit accounting. `Busy` and `Timeout` are retryable send errors
-and consume no credit.
+copies the input before returning. Every failed send accepts no packet and consumes no
+credit. The host restores the credit on every send error and retries only `Busy` and
+`Timeout`. The host serializes commands and correlates replies by opcode.
 
-`receive` gives the caller an event or ACL packet by value. With a zero timeout it checks for
-a ready packet without waiting. The nRF transport returns a pending command reply before
-controller packets and services MPSL while waiting for a packet. The ESP transport latches
-`error.ReceiveOverflow` if its receive queue fills. The host uses the monotonic `now_ms` clock
-for deadlines.
+`receive` returns a packet by value. Received packets omit the H4 type byte and carry their
+event or ACL type in `Packet.kind`. A zero timeout skips waiting for a packet. The nRF
+transport returns a pending command reply first. With an empty reply slot it runs a service
+pass before checking the controller, even for `receive(0)`. That pass can wait for entropy
+through `rand_poll`, so include MPSL work in the foreground budget for zero-timeout receives.
+With a positive timeout, the nRF transport checks the deadline after each service and packet
+check. The ESP transport latches `error.ReceiveOverflow` if its receive queue fills. The host
+uses the monotonic `now_ms` clock for deadlines.
 
 ### SMP_Crypto
 
@@ -115,9 +123,11 @@ and wipes them when finished. Calling `step` without an active job violates the 
 `cancel` wipes a pending job and is a no-op when idle.
 
 On nRF52840 the provider slices P-256 across steps. Key-pair draws check for entropy without
-waiting inside a step. `random` can wait up to an entropy deadline. Before `Ble.init` succeeds,
-`random` and key-pair start return `error.CryptoFailed`. On ESP32-C6 a caller-owned
-`SecurityProvider` finishes each job in its first step using the ECC peripheral.
+waiting inside a step. `random` can wait up to an entropy deadline and may write a prefix
+before returning `error.CryptoFailed`. Before `Ble.init` succeeds, `random` and key-pair
+start return `error.CryptoFailed`. DH needs no entropy on this port. On ESP32-C6 a caller-owned
+`SecurityProvider` waits for hardware point verification when starting DH and runs the ECC
+operation to completion or error in the first step.
 
 ## Design tables
 

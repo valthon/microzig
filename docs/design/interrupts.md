@@ -65,6 +65,8 @@ purpose. It does not cover RTOS scheduling (`hal/rtos.zig`) or the radio blobs' 
   nRF BLE holds its owner for the boot and resets if a routed interrupt or callback finds no owner.
   ESP BLE uses an `active` pointer. Wi-Fi also has adapter hooks in `radio/osi.zig`
   (`gpa`, `wifi_interrupt_handler`).
+- The application must never assign priority 0 to any interrupt in an nRF BLE image.
+  See the [nRF BLE interrupt rules](nrf-ble.md#interrupts).
 
 ## Prior art: singleton routing
 
@@ -74,7 +76,7 @@ purpose. It does not cover RTOS scheduling (`hal/rtos.zig`) or the radio blobs' 
 | ESP-NOW `radio/espnow_session.zig` | `owner: ?*Session` | `AlreadyInitialized` | `Busy` while a send completion is outstanding. Otherwise clears the pointer before `esp_now_deinit` and restores it on error. |
 | ESP 802.15.4 `radio/ieee802154.zig` | `owner: ?*Radio` | `AlreadyInitialized` | no refusal: stops the MAC synchronously (operations are synchronous); `WouldBlock` from a coex callback; silent for a non-owner |
 | ESP BLE `radio/bluetooth.zig` | `active: ?*Controller` | `AlreadyStarted` | none: one controller per boot |
-| [nRF BLE](nrf-ble.md) `hal/radio/ble.zig` | `owner: ?*Ble` | `AlreadyInitialized` | Held for the boot. `Ble.init` sets the pointer before enabling interrupts. |
+| [nRF BLE](nrf-ble.md) `hal/radio/ble.zig` | `owner: ?*Ble` | `AlreadyInitialized` | Held for the boot. `Ble.init` sets the pointer before any BLE interrupt line is enabled. |
 
 ESP-NOW is the reference for a driver with asynchronous completions: read its `deinit` and the
 test "delayed completion prevents teardown and reuse until the old send completes" before writing
