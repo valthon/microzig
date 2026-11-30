@@ -76,7 +76,7 @@ fn PoolWith(comptime Registers: type) type {
         /// Fill the request in order, waiting only for bytes missing on the first take.
         /// A timeout can leave a prefix written.
         pub fn take(self: *Self, out: []u8) error{Timeout}!void {
-            return self.take_request(out, true);
+            return self.take_request(out, Registers.observe_enabled);
         }
 
         fn take_request(self: *Self, out: []u8, comptime provider_draw: bool) error{Timeout}!void {
