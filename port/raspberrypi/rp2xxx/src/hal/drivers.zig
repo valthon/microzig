@@ -3,6 +3,7 @@
 //!
 
 const std = @import("std");
+const flash_geometry = @import("flash_geometry.zig");
 const microzig = @import("microzig");
 const hal = @import("../hal.zig");
 const mdf = microzig.drivers;
@@ -631,3 +632,167 @@ pub const WiFi = struct {
         return events;
     }
 };
+
+/// A caller-owned flash interval in physical flash offsets, with the same
+/// offsets in the XIP mapping. `init` refuses a region that does not use
+/// identity address translation.
+/// The caller must keep the other core and DMA
+/// off XIP during mutation. See RP2040 Datasheet §§2.6.3 (XIP and SSI) and
+/// 2.8.3.1.3 (ROM flash functions), and RP2350 Datasheet §§2.2.2 (XIP),
+/// 12.14.5 (QMI direct mode), and 5.4.8.10–11 (ROM erase and program).
+pub const Flash = struct {
+    pub const Error = error{ OutOfBounds, Unaligned, TransferTooLarge };
+    pub const InitError = Error || error{NotIdentityMapped};
+    pub const write_size = flash_geometry.page_size;
+    pub const read_size = 1;
+    pub const erase_size = flash_geometry.sector_size;
+
+    base: u32,
+    size: u32,
+
+    /// QMI ATRANS0–3 BASE and SIZE, which translate the CS0 XIP window in
+    /// four 4 MiB windows, both in 4 KiB sectors. Reset is identity (RP2350
+    /// Datasheet §12.14.4 and Table 1416). A partition boot maps the
+    /// partition at 0x10000000 and sizes the mapping to it, and accesses
+    /// past it bus-fault (§5.1.19).
+    pub const Window = struct { base: u12, size: u11 };
+    pub const Translation = [4]Window;
+    pub const identity_translation: Translation = .{
+        .{ .base = 0x000, .size = 0x400 },
+        .{ .base = 0x400, .size = 0x400 },
+        .{ .base = 0x800, .size = 0x400 },
+        .{ .base = 0xc00, .size = 0x400 },
+    };
+
+    /// The live translation. RP2040 has no address translation.
+    pub fn current_translation() Translation {
+        return switch (hal.compatibility.chip) {
+            .RP2040 => identity_translation,
+            .RP2350 => blk: {
+                const qmi = microzig.chip.peripherals.QMI;
+                const regs = .{ qmi.ATRANS0.read(), qmi.ATRANS1.read(), qmi.ATRANS2.read(), qmi.ATRANS3.read() };
+                var translation: Translation = undefined;
+                inline for (regs, 0..) |reg, n| translation[n] = .{ .base = reg.BASE, .size = reg.SIZE };
+                break :blk translation;
+            },
+        };
+    }
+
+    /// Whether XIP offsets [base, base + size) read the same physical
+    /// offsets: every 4 MiB window they touch has BASE equal to its own
+    /// start and a SIZE aperture that covers the part used. Sector offsets
+    /// at or past SIZE bus-fault (§12.14.4).
+    pub fn identity_mapped(translation: Translation, base: u32, size: u32) bool {
+        const window_size = 1 << 22;
+        const end = @as(u64, base) + size;
+        var offset: u64 = base;
+        while (offset < end) {
+            const index = offset / window_size;
+            if (index >= translation.len) return false;
+            const window = translation[@intCast(index)];
+            const window_start = index * window_size;
+            const used_end = @min(end, window_start + window_size);
+            if (window.base != index * (window_size / erase_size)) return false;
+            if (used_end - window_start > @as(u64, window.size) * erase_size) return false;
+            offset = used_end;
+        }
+        return true;
+    }
+
+    pub fn init(base: u32, size: u32) InitError!Flash {
+        return init_with_translation(current_translation(), base, size);
+    }
+
+    pub fn init_with_translation(translation: Translation, base: u32, size: u32) InitError!Flash {
+        // Only the primary flash aperture (CS0 on RP2350) is supported.
+        const xip_size = flash_geometry.xip_size;
+        if (size == 0 or base >= xip_size or size > xip_size - base) return error.OutOfBounds;
+        if (base % erase_size != 0 or size % erase_size != 0) return error.Unaligned;
+        if (!identity_mapped(translation, base, size)) return error.NotIdentityMapped;
+        return .{ .base = base, .size = size };
+    }
+
+    pub fn read(flash: Flash, offset: u32, dest: []u8) Error!void {
+        const address = try flash.transfer(offset, dest.len, read_size);
+        if (dest.len == 0) return;
+        const source: [*]const u8 = @ptrFromInt(hal.flash.XIP_BASE + address);
+        @memcpy(dest, source[0..dest.len]);
+    }
+
+    pub fn write(flash: Flash, offset: u32, data: []const u8) Error!void {
+        const address = try flash.transfer(offset, data.len, write_size);
+        if (data.len == 0) return;
+        // The source may itself be in XIP flash. The ROM reads it with XIP off.
+        var page: [write_size]u8 align(4) = undefined;
+        @memcpy(&page, data);
+        const cs = microzig.interrupt.enter_critical_section();
+        defer cs.leave();
+        hal.flash.range_program(address, &page);
+    }
+
+    pub fn erase(flash: Flash, offset: u32) Error!void {
+        const address = try flash.erase_address(offset);
+        const cs = microzig.interrupt.enter_critical_section();
+        defer cs.leave();
+        hal.flash.range_erase(address, erase_size);
+    }
+
+    fn erase_address(flash: Flash, offset: u32) Error!u32 {
+        return flash.access(offset, erase_size, erase_size);
+    }
+
+    fn transfer(flash: Flash, offset: u32, len: usize, alignment: u32) Error!u32 {
+        if (len > write_size) return error.TransferTooLarge;
+        return flash.access(offset, len, alignment);
+    }
+
+    fn access(flash: Flash, offset: u32, len: usize, alignment: u32) Error!u32 {
+        if (offset > flash.size or len > flash.size - offset) return error.OutOfBounds;
+        if (offset % alignment != 0 or len % alignment != 0) return error.Unaligned;
+        return flash.base + offset;
+    }
+};
+
+test "Flash translates caller-owned offsets and enforces the store geometry" {
+    const sector = Flash.erase_size;
+    const flash = try Flash.init_with_translation(Flash.identity_translation, 0x8000, 2 * sector);
+    try std.testing.expectEqual(@as(u32, 0x8001), try flash.transfer(1, 256, 1));
+    try std.testing.expectError(error.TransferTooLarge, flash.transfer(0, 257, 1));
+    try std.testing.expectError(error.Unaligned, flash.transfer(4, 256, 256));
+    try std.testing.expectError(error.Unaligned, flash.transfer(0, 4, 256));
+    try std.testing.expectEqual(@as(u32, 0x8000 + sector), try flash.erase_address(sector));
+    try std.testing.expectError(error.Unaligned, flash.erase_address(4));
+    try std.testing.expectError(error.OutOfBounds, flash.erase_address(flash.size));
+    try std.testing.expectError(error.OutOfBounds, flash.erase_address(0xfffff000));
+    _ = try Flash.init_with_translation(Flash.identity_translation, 0x0100_0000 - sector, sector);
+    try std.testing.expectError(error.OutOfBounds, Flash.init_with_translation(Flash.identity_translation, 0x0100_0000 - sector, 2 * sector));
+    try std.testing.expectError(error.OutOfBounds, Flash.init_with_translation(Flash.identity_translation, 0xfffff000, sector));
+    try std.testing.expectError(error.OutOfBounds, Flash.init_with_translation(Flash.identity_translation, 0, 0));
+    try std.testing.expectError(error.Unaligned, Flash.init_with_translation(Flash.identity_translation, 1, sector));
+    try std.testing.expectError(error.Unaligned, Flash.init_with_translation(Flash.identity_translation, 0, sector + 1));
+}
+
+test "Flash refuses regions outside an identity XIP mapping" {
+    const sector = Flash.erase_size;
+    const scratch = 4 * 1024 * 1024 - 3 * sector;
+    // A 2 MiB partition booted from offset 0: identity, but SIZE ends at 2 MiB.
+    const small: Flash.Translation = .{ .{ .base = 0, .size = 0x200 }, .{ .base = 0, .size = 0 }, .{ .base = 0, .size = 0 }, .{ .base = 0, .size = 0 } };
+    try std.testing.expect(Flash.identity_mapped(small, 0, 0x20_0000));
+    try std.testing.expectError(error.NotIdentityMapped, Flash.init_with_translation(small, scratch, 3 * sector));
+    // RP2350 Datasheet §5.1.19 Table 461: 6 MB partition at 1 MB.
+    const moved: Flash.Translation = .{ .{ .base = 0x100, .size = 0x400 }, .{ .base = 0x500, .size = 0x200 }, .{ .base = 0, .size = 0 }, .{ .base = 0, .size = 0 } };
+    try std.testing.expect(!Flash.identity_mapped(moved, 0, sector));
+    try std.testing.expectError(error.NotIdentityMapped, Flash.init_with_translation(moved, 0x10_0000, sector));
+    // Reset state, and a region spanning two identity windows.
+    _ = try Flash.init_with_translation(Flash.identity_translation, scratch, 3 * sector);
+    try std.testing.expect(Flash.identity_mapped(Flash.identity_translation, 0x40_0000 - sector, 2 * sector));
+    // The second window shrunk: the spanning region is refused.
+    const short: Flash.Translation = .{ .{ .base = 0, .size = 0x400 }, .{ .base = 0x400, .size = 0 }, .{ .base = 0, .size = 0 }, .{ .base = 0, .size = 0 } };
+    try std.testing.expect(!Flash.identity_mapped(short, 0x40_0000 - sector, 2 * sector));
+    try std.testing.expect(Flash.identity_mapped(short, 0, 0x40_0000));
+    // One sector short of the window: the last scratch sector is refused.
+    var one_short = Flash.identity_translation;
+    one_short[0].size = 0x3ff;
+    try std.testing.expectError(error.NotIdentityMapped, Flash.init_with_translation(one_short, scratch, 3 * sector));
+    _ = try Flash.init_with_translation(one_short, scratch - sector, 3 * sector);
+}

@@ -18,7 +18,8 @@ extern const microzig_data_start: u8;
 extern const microzig_data_end: u8;
 
 pub const sector_size = 4096;
-pub const Error = error{ OutOfBounds, Unaligned, RunningImage, UnsupportedFlash, RomFailure, Timeout };
+pub const IO_Error = error{ OutOfBounds, Unaligned, RunningImage, RomFailure, Timeout };
+pub const Error = IO_Error || error{UnsupportedFlash};
 pub const Options = struct {
     /// Optional caller-owned snapshots, populated even when initialization fails.
     diagnostics: ?*Diagnostics = null,
@@ -76,7 +77,7 @@ pub const Flash = struct {
 
     /// Buffers need not be aligned. Only the private, aligned RAM bounce buffer
     /// is passed to ROM, so flash-backed sources remain safe with cache off.
-    pub fn read(self: Flash, offset: u32, dest: []u8) Error!void {
+    pub fn read(self: Flash, offset: u32, dest: []u8) IO_Error!void {
         try self.check_range(offset, dest.len, false);
         var words: [64]u32 = undefined;
         const bytes = std.mem.asBytes(&words);
@@ -92,7 +93,7 @@ pub const Flash = struct {
     /// Programming only clears bits, including when a source bit is one over
     /// an existing zero. Erase first to restore ones. Partial writes on errors
     /// are possible; no automatic retry or erase is performed.
-    pub fn write(self: Flash, offset: u32, src: []const u8) Error!void {
+    pub fn write(self: Flash, offset: u32, src: []const u8) IO_Error!void {
         try self.check_range(offset, src.len, true);
         var words: [64]u32 = undefined;
         const bytes = std.mem.asBytes(&words);
@@ -108,7 +109,7 @@ pub const Flash = struct {
         }
     }
 
-    pub fn erase_sector(self: Flash, offset: u32) Error!void {
+    pub fn erase_sector(self: Flash, offset: u32) IO_Error!void {
         if (offset % sector_size != 0) return error.Unaligned;
         try self.check_range(offset, sector_size, true);
         var unused: [64]u32 = undefined;
@@ -134,7 +135,7 @@ pub const Flash = struct {
         return .{ .device = device, .offset = offset, .size = size };
     }
 
-    fn check_range(self: Flash, offset: u32, len: usize, modifying: bool) Error!void {
+    fn check_range(self: Flash, offset: u32, len: usize, modifying: bool) IO_Error!void {
         if (offset > self.size or len > self.size - offset) return error.OutOfBounds;
         if (offset % 4 != 0 or len % 4 != 0) return error.Unaligned;
         if (modifying and len != 0 and !self.allow_running_image and offset < self.protected_end)
@@ -169,22 +170,22 @@ pub const DataRegion = struct {
     offset: u32,
     size: u32,
 
-    pub fn read(self: DataRegion, offset: u32, dest: []u8) Error!void {
+    pub fn read(self: DataRegion, offset: u32, dest: []u8) IO_Error!void {
         try self.check_range(offset, dest.len);
         try self.device.read(self.offset + offset, dest);
     }
 
-    pub fn write(self: DataRegion, offset: u32, bytes: []const u8) Error!void {
+    pub fn write(self: DataRegion, offset: u32, bytes: []const u8) IO_Error!void {
         try self.check_range(offset, bytes.len);
         try self.device.write(self.offset + offset, bytes);
     }
 
-    pub fn erase_sector(self: DataRegion, offset: u32) Error!void {
+    pub fn erase_sector(self: DataRegion, offset: u32) IO_Error!void {
         try self.check_range(offset, sector_size);
         try self.device.erase_sector(self.offset + offset);
     }
 
-    fn check_range(self: DataRegion, offset: u32, len: usize) Error!void {
+    fn check_range(self: DataRegion, offset: u32, len: usize) IO_Error!void {
         if (offset > self.size or len > self.size - offset) return error.OutOfBounds;
     }
 };
@@ -269,7 +270,7 @@ fn normalized_id(raw: u32) u32 {
     return ((raw & 0xff) << 16) | (raw & 0xff00) | ((raw >> 16) & 0xff);
 }
 
-fn result(rc: u32) Error!void {
+fn result(rc: u32) IO_Error!void {
     return switch (rc) {
         0 => {},
         2 => error.Timeout,
@@ -373,8 +374,18 @@ test "bounded data regions allow NVS below app and reject image and boot overlap
     try std.testing.expectError(error.RunningImage, validate_data_region(0x400000, .{ .start = 0, .end = 0x400000 }, 0x9000, 0x6000));
     try std.testing.expectError(error.OutOfBounds, validate_data_region(0x400000, image, 0xfffff000, 0x2000));
     try std.testing.expectError(error.Unaligned, validate_data_region(0x400000, image, 0x9004, 0x1000));
-    const region: DataRegion = .{ .device = undefined, .offset = 0x9000, .size = 0x6000 };
+    const region: DataRegion = .{
+        .device = .{ .size = 0x400000, .protected_end = image.end, .allow_running_image = true },
+        .offset = 0x9000,
+        .size = 0x6000,
+    };
     try region.check_range(0x5ffc, 4);
     try std.testing.expectError(error.OutOfBounds, region.check_range(0x6000, 4));
     try std.testing.expectError(error.OutOfBounds, region.check_range(0xfffffffc, 8));
+}
+
+test "ROM flash results preserve timeout and generic failure" {
+    try result(0);
+    try std.testing.expectError(error.Timeout, result(2));
+    try std.testing.expectError(error.RomFailure, result(1));
 }

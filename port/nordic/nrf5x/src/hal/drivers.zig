@@ -2,6 +2,7 @@
 //! This file implements driver abstractions based on HAL devices.
 //!
 
+const std = @import("std");
 const hal = @import("../hal.zig");
 const microzig = if (hal.serial_fixture) hal.serial_test else @import("microzig");
 const gpio = if (hal.serial_fixture) hal.serial_test.gpio else hal.gpio;
@@ -436,4 +437,179 @@ pub fn clock_device() drivers.ClockDevice {
         .ptr = undefined,
         .vtable = &S.vtable,
     };
+}
+
+/// Internal code flash. The caller excludes firmware and reserved pages.
+pub const InternalFlash = struct {
+    pub const Error = error{ OutOfBounds, Unaligned, TransferTooLarge, NotErased, PowerFailWarning, Timeout, VerifyFailed };
+    pub const write_size = @sizeOf(u32);
+    pub const read_size = write_size;
+    pub const erase_size = hal.nvmc.page_size;
+
+    region: hal.nvmc.Region,
+
+    pub fn init(region: hal.nvmc.Region) Error!InternalFlash {
+        if (region.start >= region.end) return error.OutOfBounds;
+        if (region.start % erase_size != 0 or region.end % erase_size != 0) return error.Unaligned;
+        return .{ .region = region };
+    }
+
+    pub fn read(flash: InternalFlash, offset: u32, dest: []u8) Error!void {
+        const address = try flash.transfer(offset, dest.len);
+        for (0..dest.len / read_size) |i| {
+            const pos = i * read_size;
+            const word = flash.region.read_word(address + pos) catch |err| return map_error(err);
+            std.mem.writeInt(u32, dest[pos..][0..read_size], word, .little);
+        }
+    }
+
+    pub fn write(flash: InternalFlash, offset: u32, data: []const u8) Error!void {
+        const address = try flash.transfer(offset, data.len);
+        for (0..data.len / write_size) |i| {
+            const pos = i * write_size;
+            const word = std.mem.readInt(u32, data[pos..][0..write_size], .little);
+            flash.region.write_word(address + pos, word) catch |err| return map_error(err);
+        }
+    }
+
+    pub fn erase(flash: InternalFlash, offset: u32) Error!void {
+        const address = try flash.erase_address(offset);
+        flash.region.erase_page(address) catch |err| return map_error(err);
+    }
+
+    fn erase_address(flash: InternalFlash, offset: u32) Error!usize {
+        return relative_address(flash.region.start, flash.region.end - flash.region.start, offset, erase_size, erase_size);
+    }
+
+    fn transfer(flash: InternalFlash, offset: u32, len: usize) Error!usize {
+        if (len > 256) return error.TransferTooLarge;
+        return relative_address(flash.region.start, flash.region.end - flash.region.start, offset, len, write_size);
+    }
+
+    fn map_error(err: hal.nvmc.Error) Error {
+        return switch (err) {
+            error.OutOfRegion => error.OutOfBounds,
+            else => |e| e,
+        };
+    }
+};
+
+/// An interval of external flash on an initialized, borrowed QSPI handle.
+/// Keep the handle stationary and exclusively owned while the store uses it.
+pub const QspiFlash = QspiAdapter(hal.qspi.QSPI);
+
+fn QspiAdapter(comptime Device: type) type {
+    return struct {
+        const Self = @This();
+        pub const Error = error{ OutOfBounds, Unaligned, TransferTooLarge, Inactive, Timeout, Faulted };
+        pub const write_size = @sizeOf(u32);
+        pub const read_size = write_size;
+        pub const erase_size = hal.qspi.sector_size;
+
+        qspi: *Device,
+        base: u32,
+        size: u32,
+
+        pub fn init(qspi: *Device, base: u32, size: u32) Error!Self {
+            switch (qspi.state) {
+                .idle => return error.Inactive,
+                .faulted => return error.Faulted,
+                .active => {},
+            }
+            const capacity = qspi.config.capacity;
+            if (size == 0 or base > capacity or size > capacity - base) return error.OutOfBounds;
+            if (base % erase_size != 0 or size % erase_size != 0) return error.Unaligned;
+            return .{ .qspi = qspi, .base = base, .size = size };
+        }
+
+        pub fn read(flash: Self, offset: u32, dest: []u8) Error!void {
+            const address = try flash.transfer(offset, dest.len);
+            if (dest.len == 0) return;
+            flash.qspi.read(address, dest) catch |err| return map_error(err);
+        }
+
+        pub fn write(flash: Self, offset: u32, data: []const u8) Error!void {
+            const address = try flash.transfer(offset, data.len);
+            if (data.len == 0) return;
+            flash.qspi.program(address, data) catch |err| return map_error(err);
+        }
+
+        pub fn erase(flash: Self, offset: u32) Error!void {
+            const address = try relative_address(flash.base, flash.size, offset, erase_size, erase_size);
+            flash.qspi.erase(@intCast(address), .sector) catch |err| return map_error(err);
+        }
+
+        fn transfer(flash: Self, offset: u32, len: usize) Error!u32 {
+            if (len > hal.qspi.max_transfer) return error.TransferTooLarge;
+            return @intCast(try relative_address(flash.base, flash.size, offset, len, write_size));
+        }
+
+        fn map_error(err: hal.qspi.Error) Error {
+            return switch (err) {
+                error.InvalidLength => error.TransferTooLarge,
+                error.InvalidConfig, error.AlreadyEnabled => unreachable, // QSPI.init errors only.
+                else => |e| e,
+            };
+        }
+    };
+}
+
+fn relative_address(base: usize, size: usize, offset: u32, len: usize, alignment: usize) error{ OutOfBounds, Unaligned }!usize {
+    if (offset > size or len > size - offset) return error.OutOfBounds;
+    if (offset % alignment != 0 or len % alignment != 0) return error.Unaligned;
+    return base + offset;
+}
+
+test "NVMC adapter validates regions and erase offsets and maps errors" {
+    const page = InternalFlash.erase_size;
+    const flash = try InternalFlash.init(.{ .start = page, .end = 3 * page });
+    try std.testing.expectEqual(@as(usize, page + 4), try flash.transfer(4, 256));
+    try std.testing.expectError(error.Unaligned, flash.transfer(1, 4));
+    try std.testing.expectError(error.Unaligned, flash.transfer(0, 5));
+    try std.testing.expectError(error.TransferTooLarge, flash.transfer(0, 260));
+    try std.testing.expectError(error.OutOfBounds, flash.transfer(2 * page, 4));
+    try std.testing.expectError(error.Unaligned, flash.erase_address(4));
+    try std.testing.expectError(error.OutOfBounds, flash.erase_address(2 * page));
+    try std.testing.expectError(error.OutOfBounds, InternalFlash.init(.{ .start = page, .end = page }));
+    try std.testing.expectError(error.Unaligned, InternalFlash.init(.{ .start = 4, .end = page }));
+    try std.testing.expectEqual(error.OutOfBounds, InternalFlash.map_error(error.OutOfRegion));
+    try std.testing.expectEqual(error.PowerFailWarning, InternalFlash.map_error(error.PowerFailWarning));
+}
+
+test "QSPI adapter validates regions and erase offsets and maps device failures" {
+    const Device = struct {
+        state: enum { idle, active, faulted } = .idle,
+        config: struct { capacity: u32 } = .{ .capacity = 0x4000 },
+
+        fn read(_: *@This(), offset: u32, _: []u8) error{InvalidLength}!void {
+            std.debug.assert(offset == 0x1004);
+            return error.InvalidLength;
+        }
+
+        fn erase(_: *@This(), offset: u32, _: enum { sector }) error{Timeout}!void {
+            std.debug.assert(offset == 0x2000);
+            return error.Timeout;
+        }
+    };
+    const Adapter = QspiAdapter(Device);
+    const sector = Adapter.erase_size;
+    var device: Device = .{};
+    try std.testing.expectError(error.Inactive, Adapter.init(&device, sector, 2 * sector));
+    device.state = .faulted;
+    try std.testing.expectError(error.Faulted, Adapter.init(&device, sector, 2 * sector));
+    device.state = .active;
+    try std.testing.expectError(error.OutOfBounds, Adapter.init(&device, sector, 0));
+    try std.testing.expectError(error.OutOfBounds, Adapter.init(&device, 0xfffff000, sector));
+    try std.testing.expectError(error.OutOfBounds, Adapter.init(&device, 3 * sector, 2 * sector));
+    try std.testing.expectError(error.Unaligned, Adapter.init(&device, sector + 4, sector));
+    const qspi = try Adapter.init(&device, sector, 2 * sector);
+    var word: [4]u8 = @splat(0xff);
+    try std.testing.expectError(error.Unaligned, qspi.read(1, &word));
+    try std.testing.expectError(error.OutOfBounds, qspi.read(0xfffffffc, &word));
+    var too_large: [260]u8 = @splat(0xff);
+    try std.testing.expectError(error.TransferTooLarge, qspi.read(4, &too_large));
+    try std.testing.expectError(error.TransferTooLarge, qspi.read(4, &word));
+    try std.testing.expectError(error.Unaligned, qspi.erase(4));
+    try std.testing.expectError(error.OutOfBounds, qspi.erase(2 * sector));
+    try std.testing.expectError(error.Timeout, qspi.erase(sector));
 }

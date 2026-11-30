@@ -455,6 +455,16 @@ pub fn build(b: *std.Build) void {
         .root_module = shared_register_tests,
         .test_runner = .{ .path = b.path("src/systimer_panic_runner.zig"), .mode = .simple },
     })).step);
+
+    const flash_store_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/hal/flash_store.zig"),
+            .target = target,
+            .optimize = optimize,
+        }),
+    });
+    test_step.dependOn(&b.addRunArtifact(flash_store_tests).step);
+
     if (b.lazyDependency("esp-wifi-sys", .{})) |sys| {
         const headers = wifi_headers(b, sys, "esp32c6", target);
         const HostRadios = enum { coex, wifi_disabled, wifi_only, ble_only };
