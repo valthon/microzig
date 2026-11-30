@@ -100,6 +100,7 @@ pub const Session = struct {
     peer_irk: Key = @splat(0),
     identity: Address = @splat(0),
     received_identity: u2 = 0,
+    identity_queued: bool = false,
     sent_identity: bool = false,
     start_encryption: bool = false,
     save_bond: bool = false,
@@ -121,12 +122,20 @@ pub const Session = struct {
     }
     /// The caller owns the returned copy and wipes it after sending: it may
     /// carry the local IRK. The vacated queue slot is wiped here.
-    pub fn pop(self: *Session) ?Pdu {
-        if (self.queued == 0) return null;
-        const pdu = self.queue[0];
+    pub fn peek(self: *const Session) ?*const Pdu {
+        return if (self.queued == 0) null else &self.queue[0];
+    }
+
+    pub fn drop(self: *Session) void {
+        std.debug.assert(self.queued != 0);
         self.queued -= 1;
         std.mem.copyForwards(Pdu, self.queue[0..self.queued], self.queue[1..][0..self.queued]);
         std.crypto.secureZero(u8, &self.queue[self.queued].bytes);
+    }
+
+    pub fn pop(self: *Session) ?Pdu {
+        const pdu = (self.peek() orelse return null).*;
+        self.drop();
         return pdu;
     }
     fn clear_queue(self: *Session) void {
@@ -199,18 +208,22 @@ pub const Session = struct {
     pub fn tick(self: *Session, now: u64) void {
         if (self.active() and now >= self.deadline) {
             self.erase_secrets();
-            self.clear_queue();
             self.state = .timed_out;
+            self.clear_queue();
             self.authenticated = false;
         }
     }
     /// Core §3.4: restart the timer when a command is transmitted. The host
     /// supplies the actual time after IO hooks and ACL-credit waits finish.
-    pub fn sent(self: *Session, now: u64) void {
+    pub fn sent(self: *Session, opcode: u8, now: u64) void {
         self.tick(now);
         if (self.active()) self.deadline = now + 30_000;
+        if (opcode == 9 and self.state == .distribution) {
+            self.sent_identity = true;
+            self.finish_distribution(!self.wants_peer_identity() or self.received_identity == 2);
+        }
     }
-    fn active(self: *const Session) bool {
+    pub fn active(self: *const Session) bool {
         return switch (self.state) {
             .idle, .complete, .failed, .timed_out => false,
             else => true,
@@ -348,7 +361,7 @@ pub const Session = struct {
             var pdu = self.held;
             defer std.crypto.secureZero(u8, &pdu.bytes);
             self.clear_hold();
-            try self.receive(pdu.data(), clock.now());
+            try self.process(pdu.data(), clock.now(), true);
         }
     }
     fn finish_dh(self: *Session, clock: Clock) Error!void {
@@ -467,12 +480,16 @@ pub const Session = struct {
     /// An error (no queue space, a crypto failure) aborts the procedure with
     /// Pairing Failed (unspecified reason) before it is returned.
     pub fn receive(self: *Session, data: []const u8, now: u64) Error!void {
-        self.receive_pdu(data, now) catch |err| return self.abort_with(err);
+        try self.process(data, now, false);
+    }
+
+    fn process(self: *Session, data: []const u8, now: u64, replay: bool) Error!void {
+        self.receive_pdu(data, now, replay) catch |err| return self.abort_with(err);
         // Ask only after this PDU's replies are queued, so an answer given at
         // once still queues its PDUs behind them.
         try self.poll_io();
     }
-    fn receive_pdu(self: *Session, data: []const u8, now: u64) Error!void {
+    fn receive_pdu(self: *Session, data: []const u8, now: u64, replay: bool) Error!void {
         self.tick(now);
         if (self.state == .timed_out) return;
         if (data.len == 0) return self.fail(.invalid_parameters);
@@ -502,12 +519,15 @@ pub const Session = struct {
         // feature exchange or encryption procedure already owns its keys and
         // requirements; a crossing request must not restart or abort it.
         if (op == 0x0b and self.central and (self.active() or self.state == .complete)) return;
+        if (!replay and self.active() and (op == 1 or op == 0x0b or op == 0x0e))
+            self.deadline = now + 30_000;
         if (self.has_job()) {
             if (self.held.len != 0) return self.abort(.unspecified);
             self.held.len = @intCast(data.len);
             @memcpy(self.held.bytes[0..data.len], data);
             return;
         }
+        if (op == 0x0e and self.active()) return;
         if (op == 0x0b and self.central and self.state == .idle) {
             if (data[1] & 3 > 1) return self.abort(.invalid_parameters);
             const require_authenticated = self.config.require_authenticated or data[1] & 4 != 0;
@@ -578,7 +598,6 @@ pub const Session = struct {
             // One procedure per connection: a completed exchange is not restarted.
             return self.reject(if (op == 1 and !self.central) .pairing_not_supported else .command_not_supported);
         } else return self.abort(.unspecified);
-        if (self.active()) self.deadline = now + 30_000;
     }
     /// Idle (possibly holding a restored bond) or complete: no exchange owns
     /// the keys, so an unexpected PDU is refused without failing the session.
@@ -601,13 +620,17 @@ pub const Session = struct {
     }
     fn distribute(self: *Session) Error!void {
         const received = !self.wants_peer_identity() or self.received_identity == 2;
-        if (!self.sent_identity and (!self.central or received)) {
-            self.sent_identity = true;
+        if (!self.identity_queued and (!self.central or received)) {
+            self.identity_queued = true;
             if (self.response[if (self.central) @as(usize, 5) else 6] & 2 != 0) {
                 try self.send_key(8, self.config.irk.?);
                 try self.send(&([2]u8{ 9, self.local[0] } ++ crypto.reverse(6, self.local[1..7].*)));
-            }
+            } else self.sent_identity = true;
         }
+        self.finish_distribution(received);
+    }
+
+    fn finish_distribution(self: *Session, received: bool) void {
         if (received and self.sent_identity) {
             self.state = .complete;
             self.save_bond = self.request[3] & self.response[3] & 1 != 0;
@@ -799,12 +822,14 @@ const TestPair = struct {
             try step_at(&self.b, 1);
             var delivered = false;
             while (self.a.pop()) |pdu| {
+                self.a.sent(pdu.bytes[0], 1);
                 var bytes = pdu;
                 if (corrupt == bytes.bytes[0]) bytes.bytes[1] ^= 1;
                 try self.b.receive(bytes.data(), 1);
                 delivered = true;
             }
             while (self.b.pop()) |pdu| {
+                self.b.sent(pdu.bytes[0], 1);
                 var bytes = pdu;
                 if (corrupt == bytes.bytes[0]) bytes.bytes[1] ^= 1;
                 try self.a.receive(bytes.data(), 1);
@@ -871,10 +896,10 @@ test "SMP timeout poisons bearer; legacy, OOB and unsupported authentication fai
     var delayed = Session.init(ca.config(), true, pair.a.local, pair.a.peer);
     try delayed.start(0);
     _ = delayed.pop();
-    delayed.sent(29_000);
+    delayed.sent(1, 29_000);
     delayed.tick(30_000);
     try std.testing.expectEqual(State.response, delayed.state);
-    delayed.sent(59_000);
+    delayed.sent(1, 59_000);
     try std.testing.expectEqual(State.timed_out, delayed.state);
     try std.testing.expectEqual(@as(u64, 59_000), delayed.deadline);
     try delayed.encryption_changed(true, 59_001);
@@ -1454,7 +1479,7 @@ test "a withdrawn IO request is cancelled once and the next pairing asks again" 
     var pair = patient_pair(&users, &user_a, &user_b, &ca, &cb, .display_only, .keyboard_only);
     try pair.a.start(0);
     const request = pair.a.pop().?;
-    try pair.b.receive_pdu(request.data(), 0);
+    try pair.b.receive_pdu(request.data(), 0, false);
     try std.testing.expect(pair.b.awaiting_io() and !pair.b.io_asked);
     pair.b.disconnected();
     try std.testing.expectEqual(@as(u32, 0), users.asked[1] + users.cancelled[1]);
@@ -1790,4 +1815,33 @@ test "smp: nonce generation that reaches the deadline cannot replay a held Confi
     try std.testing.expectEqual(@as(usize, 0), provider.cancels);
     try std.testing.expect(std.mem.allEqual(u8, &s.held.bytes, 0));
     try std.testing.expect(std.mem.allEqual(u8, &s.nonce, 0));
+}
+
+test "smp: received pairing response, public key, confirm, random and DHKey check do not extend the timer" {
+    var central_crypto: TestCrypto = .{ .counter = 1 };
+    var peripheral_crypto: TestCrypto = .{ .counter = 2 };
+    var pair = TestPair.init(central_crypto.config(), peripheral_crypto.config());
+    try pair.a.start(0);
+    var seen: u16 = 0;
+    const checked = (1 << 2) | (1 << 3) | (1 << 4) | (1 << 0x0c) | (1 << 0x0d);
+    for (1..20) |now| {
+        try step_at(&pair.a, now);
+        try step_at(&pair.b, now);
+        for ([_]*Session{ &pair.a, &pair.b }, [_]*Session{ &pair.b, &pair.a }) |sender, receiver| {
+            while (sender.pop()) |pdu| {
+                const bit = @as(u16, 1) << @as(u4, @intCast(pdu.bytes[0]));
+                sender.sent(pdu.bytes[0], now);
+                const deadline = receiver.deadline;
+                try receiver.receive(pdu.data(), now);
+                if (bit & checked != 0) {
+                    seen |= bit;
+                    try std.testing.expectEqual(deadline, receiver.deadline);
+                }
+            }
+        }
+        if (pair.a.state == .encryption and pair.b.state == .encryption) break;
+    }
+    try std.testing.expectEqual(@as(u16, checked), seen);
+    try std.testing.expectEqual(State.encryption, pair.a.state);
+    try std.testing.expectEqual(State.encryption, pair.b.state);
 }

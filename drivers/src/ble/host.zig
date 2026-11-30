@@ -23,18 +23,122 @@ const Response = struct {
         return self.bytes[0..self.len];
     }
 };
-const LtkRequest = struct { handle: u16, valid: bool };
-const Command = union(enum) {
-    raw: struct { opcode: u16, parameters: []const u8 },
-    ltk_reply: LtkRequest,
-    enable_encryption: u16,
+pub const Identity = union(enum) {
+    public,
+    /// Static random address in HCI byte order.
+    random_static: [6]u8,
+
+    fn address_type(self: Identity) u8 {
+        return @intFromBool(self == .random_static);
+    }
+};
+
+pub const ConnectionParameters = struct {
+    interval_min: u16,
+    interval_max: u16,
+    latency: u16,
+    supervision_timeout: u16,
+
+    pub const default: ConnectionParameters = .{
+        .interval_min = 24,
+        .interval_max = 40,
+        .latency = 0,
+        .supervision_timeout = 256,
+    };
+
+    fn validate(self: ConnectionParameters) Error!void {
+        // Core v6.2 Vol 4 Part E §7.8.12 and Vol 6 Part B §4.5.2.
+        if (self.interval_min < 6 or self.interval_min > self.interval_max or self.interval_max > 3200 or
+            self.latency > 499 or self.supervision_timeout < 10 or self.supervision_timeout > 3200 or
+            @as(u32, self.supervision_timeout) * 4 <= (@as(u32, self.latency) + 1) * self.interval_max)
+            return error.InvalidParameters;
+    }
+};
+
+const Pass = enum { outer, procedure, command };
+const ReceiveResult = union(enum) {
+    packet,
+    skipped,
+    idle: u64,
+
+    fn expired(self: ReceiveResult, deadline: u64) bool {
+        return self == .idle and self.idle >= deadline;
+    }
+};
+
+const SecurityCommand = struct {
+    epoch: u32,
+    request: union(enum) { enable_encryption, ltk_reply: bool },
+};
+const SecurityOutcome = struct {
+    epoch: u32,
+    err: Error,
+    state: enum { undrained, unresolved, final },
+    enable_encryption: bool = false,
+};
+const CommandEffect = enum { none, create, cancel, scan_on, scan_off };
+const CommandOwner = union(enum) {
+    foreground,
+    security: struct { epoch: u32, encryption_event: bool = false },
+    host,
+};
+const Submission = struct {
+    opcode: u16,
+    owner: CommandOwner,
+    deadline: u64,
+    effect: CommandEffect,
+};
+const CommandSlot = union(enum) {
+    free,
+    submitted: Submission,
+    replied: Response,
+};
+
+const Initiation = struct {
+    peer: Advertisement,
+    host_owned: bool = false,
+    phase: union(enum) {
+        submitted,
+        sent,
+        cancelling: bool, // Whether Cancel was submitted.
+        orphaned,
+        connected: struct { handle: u16, epoch: u32 },
+        failed: Error,
+    } = .submitted,
+};
+const Scan = enum { off, on, off_owed, off_submitted };
+const CommandContext = union(enum) {
+    normal,
+    create: Advertisement,
+    cancel,
+    scan_on,
+    scan_off,
+    advertising: *u32,
+
+    fn effect(self: CommandContext) CommandEffect {
+        return switch (self) {
+            .create => .create,
+            .cancel => .cancel,
+            .scan_on => .scan_on,
+            .scan_off => .scan_off,
+            .normal, .advertising => .none,
+        };
+    }
 };
 
 /// The link security a frame needs when it is handed to the controller.
 /// `refusal` replaces a withheld ATT response; other protected frames are
 /// dropped.
 const Guard = struct { permission: gatt.Permission = .open, refusal: ?[5]u8 = null };
-const Tx = struct { len: u8, bytes: [69]u8, guard: Guard };
+const Tx = struct {
+    len: u8,
+    bytes: [69]u8,
+    guard: Guard = .{},
+    ticket: u32 = 0,
+    smp_opcode: ?u8 = null,
+};
+const TxCurrent = struct { frame: Tx, offset: usize };
+const Accepted = struct { end: usize, smp_time: ?u64 };
 pub const Peer = struct {
     service_start: u16,
     service_end: u16,
@@ -47,11 +151,18 @@ pub const Peer = struct {
 /// into the host. Controller callbacks only copy packets into the transport.
 pub const Host = struct {
     transport: HCI_Transport,
+    identity: Identity = .public,
     on_advertisement: ?*const fn (?*anyopaque, *const Advertisement) void = null,
     advertisement_context: ?*anyopaque = null,
     connection: ?u16 = null,
     connection_epoch: u32 = 0,
+    central: bool = false,
     connection_status: ?u8 = null,
+    peripheral_connections: u32 = 0,
+    initiation: ?Initiation = null,
+    named_scan: Scan = .off,
+    untracked: [2]u16 = undefined,
+    untracked_count: usize = 0,
     disconnect_reason: ?u8 = null,
     supervision_timeout_ms: u32 = 2560,
     last_hci_status: u8 = 0,
@@ -73,8 +184,13 @@ pub const Host = struct {
     acl_capacity: u16 = 0,
     acl_credits: u16 = 0,
     commanding: bool = false,
-    command_pending: ?u16 = null,
-    command_reply: ?Response = null,
+    command_slot: CommandSlot = .free,
+    // Each opcode admitted by the host has one bit, retained until its late reply.
+    lost: std.StaticBitSet(command_opcodes.len) = .empty,
+    controller_reset: bool = false,
+    accepting_late_reset: bool = false,
+    pass_transport_failed: bool = false,
+    reset_serial: u32 = 0,
     att_pending: ?u8 = null,
     att_reply: ?Response = null,
     // An expired request makes this fixed ATT bearer unusable until reconnect.
@@ -89,12 +205,14 @@ pub const Host = struct {
     security_config: ?smp.Config = null,
     security: ?smp.Session = null,
     local_address: smp.crypto.Address = @splat(0),
-    ltk_request: ?LtkRequest = null,
-    servicing_security: bool = false,
+    security_command: ?SecurityCommand = null,
+    security_outcome: ?SecurityOutcome = null,
     polling: bool = false,
     tx: [8]Tx = undefined,
     tx_count: u4 = 0,
-    transmitting: bool = false,
+    tx_current: ?TxCurrent = null,
+    next_ticket: u32 = 0,
+    accepted_ticket: u32 = 0,
     negative_ltk_replies: u32 = 0,
     /// Frames withheld because the link lost the security they needed while
     /// they waited for ACL credits: dropped, or for an ATT response, replaced
@@ -111,17 +229,17 @@ pub const Host = struct {
         return .{ .ptr = self.transport.ptr, .now_ms_fn = self.transport.vtable.now_ms_fn };
     }
     fn wait(self: *Host, deadline: u64) Error!void {
-        const current = self.now();
-        if (current >= deadline) return error.Timeout;
-        self.poll(@intCast(@min(deadline - current, procedure_timeout_ms))) catch |err| {
-            if (err != error.Timeout) return err;
-            if (self.now() >= deadline) return error.Timeout;
-        };
+        const result = try self.pass(.procedure, 0, deadline);
+        if (result.expired(deadline)) return error.Timeout;
     }
 
     /// Reset and configure event delivery, then obtain controller ACL credits.
     pub fn initialize(self: *Host) Error!void {
         _ = try self.command(0x0c03, &.{});
+        if (self.identity == .random_static) {
+            _ = try self.command(0x2005, &self.identity.random_static);
+            self.local_address = [1]u8{1} ++ smp.crypto.reverse(6, self.identity.random_static);
+        }
         // Vol 4 Part E: Encryption Change (bit 7), Key Refresh (bit 47),
         // and LE LTK Request (LE bit 4), as well as existing host events.
         _ = try self.command(0x0c01, &.{ 0x90, 0xe0, 0x04, 0, 0, 0x80, 0, 0x20 });
@@ -140,48 +258,80 @@ pub const Host = struct {
         self.acl_packet_size = @min(size, 255);
         self.acl_capacity = count;
         self.acl_credits = count;
-        const address = try self.command(0x1009, &.{});
-        if (address.len != 7) return error.InvalidPacket;
-        self.local_address = [1]u8{0} ++ smp.crypto.reverse(6, address.bytes[1..7].*);
+        if (self.identity == .public) {
+            const address = try self.command(0x1009, &.{});
+            if (address.len != 7) return error.InvalidPacket;
+            self.local_address = [1]u8{0} ++ smp.crypto.reverse(6, address.bytes[1..7].*);
+        }
     }
 
     /// Configure before connecting. Store, crypto and IO contexts outlive Host.
     /// During pairing, poll at intervals of at most 13 ms. With sliced P-256
     /// on both peers, this leaves about 16 s of the SMP timer for user input.
     pub fn configure_security(self: *Host, config: smp.Config) Error!void {
-        if (self.connection != null) return error.Busy;
+        if (self.polling or self.commanding or self.connection != null) return error.Busy;
         self.security_config = config;
     }
     /// Central starts encryption from a bond when available, otherwise pairs.
     /// A peripheral sends Security Request and processes the central's exchange.
-    pub fn secure(self: *Host) Error!void {
-        const security = if (self.security) |*s| s else return error.Unsupported;
-        if (security.encrypted and security.state == .complete) return;
-        if (security.state == .timed_out) return error.Timeout;
-        if (security.state != .idle) return error.Busy;
-        if (security.central and security.bonded) {
-            security.state = .complete;
-            security.start_encryption = true;
-        } else try security.start(self.now());
-        try self.service_security();
-        const deadline = self.now() + 30_000;
-        while (true) {
-            if (self.connection == null) return error.Disconnected;
-            const current = self.now();
-            self.tick_security(current);
-            if (security.encrypted and security.state == .complete) break;
-            if (security.state == .failed) return error.SecurityFailed;
-            if (security.state == .timed_out) return error.Timeout;
-            const smp_deadline = if (security.state == .complete) deadline else security.deadline;
-            if (current >= smp_deadline) return error.Timeout;
-            // Polling can send a PDU and extend the timer. After an idle
-            // receive, read the live state and deadline on the next iteration.
-            _ = try self.poll_once(@intCast(@min(smp_deadline - current, procedure_timeout_ms)));
+    pub fn start_security(self: *Host) Error!void {
+        if (self.polling or self.commanding) return error.Busy;
+        self.polling = true;
+        defer self.polling = false;
+        if (self.security_outcome) |outcome| {
+            if (outcome.state != .final) return error.Busy;
+            return self.report_security(false);
         }
+        const s = if (self.security) |*session| session else return error.Unsupported;
+        if (s.state == .timed_out) return error.Timeout;
+        if (self.security_pending()) return error.Busy;
+        if (s.state == .complete and s.encrypted) return;
+        if (s.state != .idle) return error.Busy;
+        if (s.central and s.bonded) {
+            s.state = .complete;
+            self.security_command = .{ .epoch = self.connection_epoch, .request = .enable_encryption };
+        } else try s.start(self.now());
+        self.tick_security(self.now());
         try self.service_security();
+        try self.flush();
+        try self.report_security(false);
+    }
+
+    fn security_pending(self: *const Host) bool {
+        if (self.security_outcome != null or self.security_command != null) return true;
+        if (self.command_slot == .submitted and self.command_slot.submitted.owner == .security and
+            self.command_slot.submitted.owner.security.epoch == self.connection_epoch) return true;
+        const s = if (self.security) |*session| session else return false;
+        return s.active() or (s.state == .complete and !s.encrypted);
+    }
+
+    pub fn secure(self: *Host) Error!void {
+        if (self.polling or self.commanding) return error.Busy;
+        const deadline = self.now() + 30_000;
+        const epoch = self.connection_epoch;
+        self.start_security() catch |err| {
+            if (err != error.Busy or !self.security_pending()) return err;
+        };
+        self.polling = true;
+        defer self.polling = false;
+        var received: ReceiveResult = .packet;
+        while (true) {
+            if (self.connection_epoch != epoch or self.connection == null) return error.Disconnected;
+            const s = if (self.security) |*session| session else return error.Unsupported;
+            if (s.state == .complete and s.encrypted and self.security_outcome == null and !s.save_bond) return;
+            if (s.state == .timed_out) return error.Timeout;
+            if (s.state == .failed and self.security_outcome == null) return error.SecurityFailed;
+            if (!s.active() and received.expired(deadline))
+                return if (self.security_outcome != null and self.security_outcome.?.state == .unresolved)
+                    error.SecurityTimeout
+                else
+                    error.Timeout;
+            received = try self.pass(.outer, 0, if (s.active()) s.deadline else deadline);
+        }
     }
     /// Remove persisted key material. Disconnect before pairing again.
     pub fn remove_bond(self: *Host, peer: smp.crypto.Address) Error!void {
+        if (self.polling or self.commanding) return error.Busy;
         const config = self.security_config orelse return error.Unsupported;
         const store = config.store orelse return error.Unsupported;
         try store.remove(peer);
@@ -193,64 +343,123 @@ pub const Host = struct {
             }
         }
     }
-    fn service_security(self: *Host) Error!void {
-        if (self.servicing_security or self.commanding) return;
-        self.servicing_security = true;
-        defer self.servicing_security = false;
-        defer self.tick_security(self.now());
-        // One slot: the controller raises LE LTK Request from the peer's
-        // LL_ENC_REQ in the encryption start procedure (Core v5.4 Vol 6 Part B
-        // §5.1.3.1), which waits for this reply before the link encrypts, so a
-        // second request on one connection is not expected before the first is
-        // answered. A request for another handle is stale (disconnect clears
-        // the slot) and is dropped without holding back the SMP queue.
-        if (self.ltk_request) |ltk| {
-            self.ltk_request = null;
-            if (self.connection == ltk.handle) {
-                _ = self.run_command(.{ .ltk_reply = ltk }) catch |err| switch (err) {
-                    error.Disconnected => {},
-                    else => return err,
-                };
+    fn queue_encryption(self: *Host) void {
+        if (self.security) |*s| {
+            if (s.start_encryption) {
+                s.start_encryption = false;
+                self.security_command = .{ .epoch = self.connection_epoch, .request = .enable_encryption };
             }
         }
-        const security = if (self.security) |*s| s else return;
-        self.tick_security(self.now());
-        {
-            defer self.sync_server();
-            try security.poll_io();
+    }
+
+    fn owe_security(self: *Host, outcome: SecurityOutcome) void {
+        if (outcome.epoch != self.connection_epoch) return;
+        if (self.security_outcome) |*owed| {
+            if (owed.state == .undrained) owed.state = .final;
+        } else self.security_outcome = outcome;
+    }
+
+    fn report_security(self: *Host, can_drain: bool) Error!void {
+        if (self.security_outcome) |outcome| {
+            if (outcome.state == .unresolved) return;
+            if (outcome.state == .undrained) {
+                if (!can_drain) return;
+                try self.drain();
+            }
         }
-        self.tick_security(self.now());
-        while (security.pop()) |popped| {
-            var pdu = popped;
-            defer std.crypto.secureZero(u8, &pdu.bytes);
-            try self.send_fixed(6, pdu.data());
-            if (self.connection == null) return error.Disconnected;
-            security.sent(self.now());
-            self.sync_server();
+        const outcome = self.security_outcome orelse return;
+        self.security_outcome = null;
+        if (outcome.epoch != self.connection_epoch) return;
+        if (outcome.enable_encryption) try self.encryption_changed(false);
+        return outcome.err;
+    }
+
+    fn save_bond(self: *Host) Error!void {
+        const s = if (self.security) |*session| session else return;
+        if (!s.save_bond) return;
+        s.save_bond = false;
+        const store = s.config.store orelse return error.StorageFailed;
+        var bond = s.bond();
+        defer std.crypto.secureZero(u8, std.mem.asBytes(&bond));
+        try store.save(bond);
+        s.bonded = true;
+    }
+
+    fn service_security(self: *Host) Error!void {
+        if (self.command_slot != .free or self.command_credits == 0) return;
+        if (self.security_command) |queued| {
+            if (queued.epoch != self.connection_epoch) {
+                self.security_command = null;
+            } else if (queued.request != .enable_encryption or self.security_outcome == null) {
+                try self.submit_security(queued);
+                return;
+            }
         }
-        if (security.start_encryption) {
-            security.start_encryption = false;
-            const handle = self.connection orelse return error.NoConnection;
-            const epoch = self.connection_epoch;
-            _ = self.run_command(.{ .enable_encryption = handle }) catch |err| {
-                if (self.connection_epoch != epoch or self.connection != handle) return error.Disconnected;
-                try self.encryption_changed(false);
-                return err;
-            };
-            if (self.connection_epoch != epoch or self.connection != handle) return error.Disconnected;
+        if (self.initiation) |*initiation| {
+            if (initiation.host_owned and initiation.phase == .cancelling) {
+                if (self.command_blocked(0x200e)) {
+                    initiation.phase = .orphaned;
+                } else {
+                    if (try self.send_command(0x200e, &.{}, .host, .cancel))
+                        initiation.phase = .{ .cancelling = true };
+                    return;
+                }
+            }
         }
-        if (security.save_bond) {
-            // Attempt each completed bond once. A refused or failed save is
-            // reported to this poll's caller; the link keeps working
-            // unbonded and later polls still receive packets.
-            security.save_bond = false;
-            const store = security.config.store orelse return error.StorageFailed;
-            var bond = security.bond();
-            defer std.crypto.secureZero(u8, std.mem.asBytes(&bond));
-            try store.save(bond);
-            security.bonded = true;
+        if (self.named_scan == .off_owed and !self.command_blocked(0x200c)) {
+            if (try self.send_command(0x200c, &.{ 0, 0 }, .host, .scan_off))
+                self.named_scan = .off_submitted;
+            return;
+        }
+        if (self.untracked_count != 0) {
+            const handle = self.untracked[0];
+            if (self.command_blocked(0x0406) or
+                try self.send_command(0x0406, &.{ @truncate(handle), @truncate(handle >> 8), 0x13 }, .host, .none))
+                self.remove_untracked(handle);
         }
     }
+
+    fn submit_security(self: *Host, queued: SecurityCommand) Error!void {
+        const handle = self.connection orelse {
+            self.security_command = null;
+            return;
+        };
+        var parameters: [28]u8 = @splat(0);
+        defer std.crypto.secureZero(u8, &parameters);
+        write16(&parameters, handle);
+        const enable = queued.request == .enable_encryption;
+        const key = if (self.security) |*s| key: {
+            const cached = s.bonded and (s.state == .idle or s.state == .complete or
+                (!s.central and s.state == .response));
+            if (s.state == .encryption or cached) break :key &s.derived.ltk;
+            break :key null;
+        } else null;
+        if (enable and key == null) {
+            self.security_command = null;
+            self.owe_security(.{ .epoch = queued.epoch, .err = error.SecurityFailed, .state = .final, .enable_encryption = true });
+            return;
+        }
+        const opcode: u16, const len: usize = if (enable) build: {
+            parameters[12..28].* = smp.crypto.reverse(16, key.?.*);
+            break :build .{ 0x2019, 28 };
+        } else if (queued.request.ltk_reply and key != null) build: {
+            parameters[2..18].* = smp.crypto.reverse(16, key.?.*);
+            break :build .{ 0x201a, 18 };
+        } else .{ 0x201b, 2 };
+        if (self.command_blocked(opcode)) {
+            self.security_command = null;
+            if (opcode != 0x201b) self.owe_security(.{
+                .epoch = queued.epoch,
+                .err = error.SecurityTimeout,
+                .state = .final,
+                .enable_encryption = enable,
+            });
+            return;
+        }
+        if (try self.send_command(opcode, parameters[0..len], .{ .security = .{ .epoch = queued.epoch } }, .none))
+            self.security_command = null;
+    }
+
     fn sync_server(self: *Host) void {
         if (self.server) |*server| {
             const security = if (self.security) |*s| s else {
@@ -272,84 +481,109 @@ pub const Host = struct {
             try security.encryption_changed(enabled, self.now());
         }
     }
-    fn command(self: *Host, comptime opcode: u16, parameters: []const u8) Error!Response {
-        // Key commands acquire credit before reading the live session key.
-        if (opcode == 0x2019 or opcode == 0x201a) @compileError("key commands require live SMP validation");
-        if (parameters.len > 255) return error.Busy;
-        return self.run_command(.{ .raw = .{ .opcode = opcode, .parameters = parameters } });
-    }
-    fn run_command(self: *Host, pending: Command) Error!Response {
-        if (self.commanding) return error.Busy;
-        self.commanding = true;
-        defer self.commanding = false;
-        const epoch = self.connection_epoch;
-        const deadline = self.now() + procedure_timeout_ms;
-        while (self.command_credits == 0) try self.wait(deadline);
+    const command_opcodes = [_]u16{
+        0x0406, 0x0c01, 0x0c03, 0x1005, 0x1009, 0x2001, 0x2002, 0x2005, 0x2006,
+        0x2008, 0x200a, 0x200b, 0x200c, 0x200d, 0x200e, 0x2019, 0x201a, 0x201b,
+    };
 
+    fn opcode_index(opcode: u16) ?usize {
+        for (command_opcodes, 0..) |candidate, i| {
+            if (opcode == candidate) return i;
+        }
+        return null;
+    }
+
+    fn opcode_lost(self: *const Host, opcode: u16) bool {
+        return self.lost.isSet(opcode_index(opcode) orelse return false);
+    }
+
+    fn command_blocked(self: *const Host, opcode: u16) bool {
+        return self.opcode_lost(0x0c03) or self.opcode_lost(opcode);
+    }
+
+    fn send_command(self: *Host, opcode: u16, parameters: []const u8, owner: CommandOwner, effect: CommandEffect) Error!bool {
+        std.debug.assert(self.command_slot == .free and self.command_credits != 0 and !self.command_blocked(opcode));
         var buf: [258]u8 = undefined;
         defer std.crypto.secureZero(u8, &buf);
-        // The credit wait pumps HCI. Build key-bearing commands only from
-        // the current connection's eligible key, with no wait before send.
-        if (pending != .raw) {
-            self.tick_security(self.now());
-            if (self.connection_epoch != epoch) return error.Disconnected;
-        }
-        const opcode, const len = switch (pending) {
-            .raw => |raw| blk: {
-                @memcpy(buf[3..][0..raw.parameters.len], raw.parameters);
-                break :blk .{ raw.opcode, raw.parameters.len };
-            },
-            .ltk_reply => |ltk| blk: {
-                if (self.connection != ltk.handle) return error.Disconnected;
-                write16(buf[3..5], ltk.handle);
-                if (ltk.valid) {
-                    if (self.security) |*s| {
-                        const cached_key = s.bonded and (s.state == .idle or s.state == .complete or
-                            (!s.central and s.state == .response));
-                        if (s.state == .encryption or cached_key) {
-                            buf[5..21].* = s.derived.ltk;
-                            std.mem.reverse(u8, buf[5..21]);
-                            break :blk .{ @as(u16, 0x201a), @as(usize, 18) };
-                        }
-                    }
-                }
-                break :blk .{ @as(u16, 0x201b), @as(usize, 2) };
-            },
-            .enable_encryption => |handle| blk: {
-                if (self.connection != handle) return error.Disconnected;
-                const s = if (self.security) |*s| s else return error.SecurityFailed;
-                if (s.state == .timed_out) return error.Timeout;
-                if (!s.central or (s.state != .encryption and !(s.state == .complete and s.bonded))) return error.SecurityFailed;
-                write16(buf[3..5], handle);
-                @memset(buf[5..15], 0);
-                buf[15..31].* = s.derived.ltk;
-                std.mem.reverse(u8, buf[15..31]);
-                break :blk .{ @as(u16, 0x2019), @as(usize, 28) };
-            },
-        };
         write16(&buf, opcode);
-        buf[2] = @intCast(len);
-        self.command_pending = opcode;
-        defer self.command_pending = null;
-        self.command_reply = null;
+        buf[2] = @intCast(parameters.len);
+        @memcpy(buf[3..][0..parameters.len], parameters);
         self.command_credits -= 1;
-        self.transport.send_command(buf[0 .. len + 3]) catch |err| {
+        self.transport.send_command(buf[0 .. parameters.len + 3]) catch |err| {
             self.command_credits += 1;
+            if (err == error.Busy or err == error.Timeout) return false;
+            self.pass_transport_failed = true;
             return err;
         };
-        std.crypto.secureZero(u8, &buf);
-        while (self.command_reply == null) try self.wait(deadline);
-        const response = self.command_reply.?;
-        self.command_reply = null;
+        self.command_slot = .{ .submitted = .{
+            .opcode = opcode,
+            .deadline = self.now() + procedure_timeout_ms,
+            .owner = owner,
+            .effect = effect,
+        } };
+        return true;
+    }
+
+    fn command(self: *Host, comptime opcode: u16, parameters: []const u8) Error!Response {
+        return self.foreground_command(opcode, parameters, .normal);
+    }
+
+    fn foreground_command(self: *Host, opcode: u16, parameters: []const u8, context: CommandContext) Error!Response {
+        if (self.commanding or self.polling) return error.Busy;
+        self.commanding = true;
+        defer self.commanding = false;
+        const deadline = self.now() + procedure_timeout_ms;
+        const reset_serial = self.reset_serial;
+        const accept_late_reset = opcode == 0x0c03 and self.opcode_lost(opcode);
+        self.accepting_late_reset = accept_late_reset;
+        defer self.accepting_late_reset = false;
+        while (true) {
+            if (!self.command_blocked(opcode) and self.command_slot == .free and self.command_credits != 0) {
+                const advertising_count = self.peripheral_connections;
+                if (try self.send_command(opcode, parameters, .foreground, context.effect())) {
+                    switch (context) {
+                        .create => |peer| self.initiation = .{ .peer = peer },
+                        .cancel => if (self.initiation) |*i| {
+                            i.phase = .{ .cancelling = true };
+                        },
+                        .scan_on => self.named_scan = .on,
+                        .advertising => |counter| counter.* = advertising_count,
+                        else => {},
+                    }
+                    break;
+                }
+            }
+            const result = try self.pass(.command, 0, deadline);
+            if (accept_late_reset and self.reset_serial != reset_serial) return .{ .len = 1, .bytes = @splat(0) };
+            if (result.expired(deadline)) return if (self.command_blocked(opcode)) error.Busy else error.Timeout;
+        }
+        defer switch (self.command_slot) {
+            .submitted => |*slot| slot.owner = .host,
+            .replied => self.command_slot = .free,
+            .free => {},
+        };
+        const reply_deadline = self.command_slot.submitted.deadline;
+        while (self.command_slot == .submitted) _ = try self.pass(.command, 0, reply_deadline);
+        if (self.command_slot == .free) return error.Timeout;
+        const response = self.command_slot.replied;
+        self.command_slot = .free;
         self.last_hci_status = response.bytes[0];
-        if (self.last_hci_status != 0) return error.CommandFailed;
-        if (opcode == 0x201b) self.negative_ltk_replies +%= 1;
+        if (response.bytes[0] != 0) {
+            try self.drain();
+            return error.CommandFailed;
+        }
         return response;
     }
 
     pub fn scan(self: *Host, enabled: bool) Error!void {
-        if (enabled) _ = try self.command(0x200b, &.{ 1, 0x60, 0, 0x30, 0, 0, 0 });
+        if (self.polling or self.commanding) return error.Busy;
+        if (self.named_scan == .off_owed) self.named_scan = .off;
+        if (enabled) try self.set_scan_parameters();
         _ = try self.command(0x200c, &.{ @intFromBool(enabled), 0 });
+    }
+
+    fn set_scan_parameters(self: *Host) Error!void {
+        _ = try self.command(0x200b, &.{ 1, 0x60, 0, 0x30, 0, self.identity.address_type(), 0 });
     }
     pub fn advertise(self: *Host, name: []const u8) Error!void {
         try self.configure_advertising(name);
@@ -360,19 +594,20 @@ pub const Host = struct {
         if (self.connection != null) return error.Busy;
         try self.set_advertising_parameters(.nonconnectable);
         try self.set_advertising_data(data);
-        _ = try self.command(0x200a, &.{1});
+        try self.advertising_enable(true);
     }
     /// Configure with advertising disabled. Set server permissions before
     /// resume_advertising() makes this server reachable by a peer.
     pub fn configure_advertising(self: *Host, name: []const u8) Error!void {
+        if (self.polling or self.commanding) return error.Busy;
         self.server = try gatt.Server.init(name);
         try self.set_advertising_parameters(.connectable);
         try self.set_advertising_name(name);
     }
     const AdvertisingType = enum(u8) { connectable = 0, nonconnectable = 3 };
     fn set_advertising_parameters(self: *Host, kind: AdvertisingType) Error!void {
-        // 100 ms, undirected, public address, all primary channels.
-        _ = try self.command(0x2006, &.{ 0xa0, 0, 0xa0, 0, @backingInt(kind), 0, 0, 0, 0, 0, 0, 0, 0, 7, 0 });
+        // 100 ms, undirected, all primary channels.
+        _ = try self.command(0x2006, &.{ 0xa0, 0, 0xa0, 0, @backingInt(kind), self.identity.address_type(), 0, 0, 0, 0, 0, 0, 0, 7, 0 });
     }
     /// Change the advertised local name while advertising is disabled. Does
     /// not recreate the GATT server or change its permissions or GAP name.
@@ -396,294 +631,576 @@ pub const Host = struct {
     }
     pub fn resume_advertising(self: *Host) Error!void {
         if (self.server == null or self.connection != null) return error.Busy;
-        _ = try self.command(0x200a, &.{1});
+        try self.advertising_enable(true);
     }
     pub fn stop_advertising(self: *Host) Error!void {
-        _ = try self.command(0x200a, &.{0});
+        try self.advertising_enable(false);
+    }
+
+    fn advertising_enable(self: *Host, enabled: bool) Error!void {
+        var count: u32 = undefined;
+        _ = self.foreground_command(0x200a, &.{@intFromBool(enabled)}, .{ .advertising = &count }) catch |err| {
+            if (err != error.CommandFailed or count == self.peripheral_connections) return err;
+            return if (enabled) error.Busy else {};
+        };
+    }
+
+    fn await_host_initiation(self: *Host, deadline: u64) Error!void {
+        if (self.polling or self.commanding or self.connection != null) return error.Busy;
+        while (self.initiation != null) {
+            if (!self.initiation.?.host_owned) return error.Busy;
+            self.wait(deadline) catch |err| return if (err == error.Timeout) error.Busy else err;
+            if (self.connection != null) return error.Busy;
+        }
     }
 
     /// Active scan so a name carried in a scan response is also visible.
-    pub fn connect_named(self: *Host, name: []const u8, timeout_ms: u32) Error!void {
+    pub fn connect_named(self: *Host, name: []const u8, timeout_ms: u32, parameters: ConnectionParameters) Error!void {
+        try parameters.validate();
         if (name.len == 0 or name.len > 31) return error.InvalidName;
-        if (self.connection != null) return error.Busy;
+        const deadline = self.now() + timeout_ms;
+        try self.await_host_initiation(deadline);
+        if (self.named_scan == .off_owed) self.named_scan = .off;
+        defer if (self.named_scan == .on) {
+            self.named_scan = .off_owed;
+        };
         self.target_name = name;
         defer self.target_name = null;
         self.found = null;
-        try self.scan(true);
-        const deadline = self.now() + timeout_ms;
-        while (self.found == null) self.wait(deadline) catch |err| {
-            try self.scan(false);
+        try self.set_scan_parameters();
+        _ = try self.foreground_command(0x200c, &.{ 1, 0 }, .scan_on);
+        while (self.found == null and self.connection == null) self.wait(deadline) catch |err| {
+            if (err != error.ControllerReset and err != error.HardwareError and !self.pass_transport_failed)
+                _ = try self.foreground_command(0x200c, &.{ 0, 0 }, .scan_off);
             return err;
         };
-        const peer = self.found.?;
-        try self.scan(false);
-        try self.connect_address(peer, timeout_ms);
+        _ = try self.foreground_command(0x200c, &.{ 0, 0 }, .scan_off);
+        if (self.connection != null) return error.Busy;
+        try self.initiate(self.found.?, deadline, parameters);
     }
 
     /// Initiate to the exact address and type from a fresh advertising report.
-    /// Caller must stop scanning first; no name-based reselection takes place.
-    pub fn connect_address(self: *Host, peer: Advertisement, timeout_ms: u32) Error!void {
-        if (self.connection != null) return error.Busy;
+    /// Caller must stop scanning first.
+    pub fn connect_address(self: *Host, peer: Advertisement, timeout_ms: u32, parameters: ConnectionParameters) Error!void {
+        try parameters.validate();
         if (peer.address_type > 1) return error.InvalidPacket;
-        // IDF v5.5.1 NimBLE ble_gap_conn_params_dflt: continuous 10 ms
-        // initiating scan, 30–50 ms interval, latency 0, supervision 2.56 s.
-        var parameters: [25]u8 = .{ 0x10, 0, 0x10, 0, 0, peer.address_type, 0, 0, 0, 0, 0, 0, 0, 0x18, 0, 0x28, 0, 0, 0, 0, 1, 0, 0, 0, 0 };
+        const deadline = self.now() + timeout_ms;
+        try self.await_host_initiation(deadline);
+        try self.initiate(peer, deadline, parameters);
+    }
+
+    fn abandon_initiation(self: *Host) void {
+        const i = if (self.initiation) |*initiation| initiation else return;
+        if (i.host_owned) return;
+        switch (i.phase) {
+            .submitted, .sent => i.phase = .{ .cancelling = false },
+            .cancelling => |submitted| if (submitted) {
+                i.phase = .orphaned;
+            },
+            .orphaned => {},
+            .connected, .failed => {
+                self.initiation = null;
+                return;
+            },
+        }
+        i.host_owned = true;
+    }
+
+    fn initiation_result(self: *Host) ?Error!void {
+        const i = self.initiation orelse return null;
+        return switch (i.phase) {
+            .connected => |link| if (self.connection == link.handle and self.connection_epoch == link.epoch) {} else error.Disconnected,
+            .failed => |err| err,
+            else => null,
+        };
+    }
+
+    fn initiate(self: *Host, peer: Advertisement, deadline: u64, config: ConnectionParameters) Error!void {
+        // Continuous 10 ms initiation scan, no filter accept list.
+        var parameters: [25]u8 = .{ 0x10, 0, 0x10, 0, 0, peer.address_type, 0, 0, 0, 0, 0, 0, self.identity.address_type(), 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
         @memcpy(parameters[6..12], &peer.address);
-        self.connection_status = null;
-        _ = try self.command(0x200d, &parameters);
-        const connect_deadline = self.now() + timeout_ms;
-        while (self.connection_status == null) self.wait(connect_deadline) catch |err| {
-            if (err == error.Timeout) {
-                // Cancel the outstanding procedure and consume its completion.
-                _ = try self.command(0x200e, &.{});
-                const cancel_deadline = self.now() + procedure_timeout_ms;
-                while (self.connection_status == null) try self.wait(cancel_deadline);
-                if (self.connection != null) try self.disconnect();
+        write16(parameters[13..], config.interval_min);
+        write16(parameters[15..], config.interval_max);
+        write16(parameters[17..], config.latency);
+        write16(parameters[19..], config.supervision_timeout);
+        defer self.abandon_initiation();
+        _ = self.foreground_command(0x200d, &parameters, .{ .create = peer }) catch |err| {
+            if (err == error.CommandFailed or err == error.Timeout) {
+                if (self.initiation_result()) |result| return result;
+                if (err == error.Timeout and self.initiation != null) return self.cancel_initiation();
             }
             return err;
         };
-        if (self.connection_status.? != 0 or self.connection == null) return error.ConnectionFailed;
+        while (self.initiation_result() == null) self.wait(deadline) catch |err| {
+            if (err == error.Timeout) return self.cancel_initiation();
+            return err;
+        };
+        return self.initiation_result().?;
     }
+
+    fn cancel_initiation(self: *Host) Error!void {
+        if (self.initiation_result()) |result| return result;
+        const i = &self.initiation.?;
+        if (self.command_blocked(0x200e)) {
+            i.phase = .orphaned;
+            return error.Timeout;
+        }
+        i.phase = .{ .cancelling = false };
+        _ = self.foreground_command(0x200e, &.{}, .cancel) catch |err| {
+            if (err == error.Timeout or err == error.CommandFailed) {
+                if (self.initiation_result()) |result| return result;
+                if (err == error.CommandFailed and self.last_hci_status == 0x0c) {
+                    self.initiation = null;
+                    return error.Timeout;
+                }
+            }
+            return err;
+        };
+        const deadline = self.now() + procedure_timeout_ms;
+        while (self.initiation_result() == null) try self.wait(deadline);
+        return self.initiation_result().?;
+    }
+
     pub fn disconnect(self: *Host) Error!void {
         const handle = self.connection orelse return error.NoConnection;
-        _ = try self.command(0x0406, &.{ @truncate(handle), @truncate(handle >> 8), 0x13 });
-        // The controller may need the supervision timeout to terminate a
-        // silent peer; the HCI command deadline alone can expire too soon.
+        const epoch = self.connection_epoch;
+        _ = self.command(0x0406, &.{ @truncate(handle), @truncate(handle >> 8), 0x13 }) catch |err| {
+            if (err == error.CommandFailed and self.connection_epoch != epoch) return;
+            return err;
+        };
         const deadline = self.now() + self.supervision_timeout_ms + procedure_timeout_ms;
-        while (self.connection != null) try self.wait(deadline);
+        while (self.connection_epoch == epoch) try self.wait(deadline);
     }
 
     /// Process one transport packet. Timeout is a normal idle result.
-    /// During pairing, keep passes at most 13 ms apart. With sliced P-256 on
-    /// both peers, this leaves about 16 s of the SMP timer for user input.
+    /// During pairing, keep passes at most 13 ms apart.
     pub fn poll(self: *Host, timeout_ms: u32) Error!void {
-        if (!try self.poll_once(timeout_ms)) return error.Timeout;
+        if (self.polling or self.commanding) return error.Busy;
+        switch (try self.pass(.outer, timeout_ms, null)) {
+            .packet => {},
+            .idle => return error.Timeout,
+            .skipped => return error.InvalidPacket,
+        }
     }
-    /// False on an idle receive or if SMP expired during this outer pass.
-    fn poll_once(self: *Host, timeout_ms: u32) Error!bool {
+
+    fn pass(self: *Host, kind: Pass, timeout_ms: u32, deadline: ?u64) Error!ReceiveResult {
         const was_polling = self.polling;
-        const nested = was_polling or self.commanding or self.servicing_security or self.transmitting;
         self.polling = true;
         defer self.polling = was_polling;
-
-        const was_timed_out = if (self.security) |*s| s.state == .timed_out else false;
-        var step_error: ?smp.Error = null;
-        if (!nested) {
+        const reset_serial = self.reset_serial;
+        self.pass_transport_failed = false;
+        self.tick_security(self.now());
+        if (kind != .command) {
             if (self.security) |*s| {
-                if (s.has_job()) s.step(self.smp_clock()) catch |err| {
-                    step_error = err;
-                };
-                self.sync_server();
+                defer self.sync_server();
+                defer self.queue_encryption();
+                if (s.has_job()) try s.step(self.smp_clock()) else try s.poll_io();
+            }
+            try self.service_security();
+        }
+        try self.flush();
+        const now_ms = self.now();
+        // Blocking passes also watch the in-flight command (regardless of owner).
+        var receive_ms = if (deadline) |limit| time_left(now_ms, limit) else timeout_ms;
+        if (deadline != null and self.command_slot == .submitted)
+            receive_ms = @min(receive_ms, time_left(now_ms, self.command_slot.submitted.deadline));
+        if (kind != .command) {
+            if (self.security) |*s| {
+                if (s.has_job()) receive_ms = 0 else if (s.awaiting_io())
+                    receive_ms = @min(receive_ms, io_poll_ms);
             }
         }
-        // A failed step can still queue Pairing Failed.
-        try self.service_security();
-        if (step_error) |err| return err;
-        const receive_ms = blk: {
-            const s = if (self.security) |*s| s else break :blk timeout_ms;
-            self.tick_security(self.now());
-            // Nested waits must yield even if an SMP job is pending.
-            if (nested) break :blk timeout_ms;
-            if (s.state == .timed_out and !was_timed_out) return false;
-            if (s.has_job()) break :blk 0;
-            if (s.awaiting_io()) break :blk @min(timeout_ms, io_poll_ms);
-            break :blk timeout_ms;
+        const result = try self.receive_packet(receive_ms, now_ms);
+        if (result != .idle) try self.flush();
+        if (result == .idle) self.expire_command(result.idle);
+        if (kind != .command) self.save_bond() catch |err| {
+            if (kind == .outer) return err;
+            self.owe_security(.{ .epoch = self.connection_epoch, .err = err, .state = .final });
         };
+        if (kind == .outer or self.reset_serial != reset_serial) try self.report_reset();
+        if (kind == .outer) try self.report_security(true);
+        return result;
+    }
+
+    fn time_left(now_ms: u64, deadline: u64) u32 {
+        return @intCast(@min(deadline -| now_ms, procedure_timeout_ms));
+    }
+
+    fn receive_packet(self: *Host, receive_ms: u32, began: u64) Error!ReceiveResult {
         var packet = self.transport.receive(receive_ms) catch |err| {
-            self.tick_security(self.now());
-            if (err == error.Timeout) return false;
+            if (err == error.Timeout) return .{ .idle = began };
+            self.pass_transport_failed = true;
             return err;
         };
         defer std.crypto.secureZero(u8, &packet.bytes);
-        // An ACL continuation fragment (PB=01) has no L2CAP header: keep only
-        // its 4-byte HCI header, so no SMP payload byte reaches diagnostics.
+        if (packet.len > packet.bytes.len) return .skipped;
         const continuation = packet.kind == .acl and packet.len >= 2 and read16(packet.bytes[0..2]) >> 12 & 3 == 1;
         var header: [8]u8 = @splat(0);
         const header_len = @min(packet.len, if (continuation) @as(usize, 4) else header.len);
         @memcpy(header[0..header_len], packet.bytes[0..header_len]);
+        const result = switch (packet.kind) {
+            .event => self.event(packet.data()),
+            .acl => self.acl(packet.data()),
+        };
+        result catch |err| return if (err == error.InvalidPacket) .skipped else err;
         self.last_packet = .{ .kind = packet.kind, .len = packet.len, .header = header };
-        if (packet.len > packet.bytes.len) return error.InvalidPacket;
-        self.tick_security(self.now());
-        switch (packet.kind) {
-            .event => try self.event(packet.data()),
-            .acl => try self.acl(packet.data()),
-        }
-        try self.service_security();
-        return true;
+        return .packet;
     }
+
+    fn drain(self: *Host) Error!void {
+        const was_polling = self.polling;
+        self.polling = true;
+        defer self.polling = was_polling;
+        const serial = self.reset_serial;
+        while (try self.receive_packet(0, self.now()) != .idle) {
+            if (self.reset_serial != serial) try self.report_reset();
+        }
+    }
+
+    fn report_reset(self: *Host) Error!void {
+        if (!self.controller_reset) return;
+        self.controller_reset = false;
+        return error.ControllerReset;
+    }
+
     /// Call regularly in the peripheral loop, even while traffic is arriving.
     pub fn tick(self: *Host) Error!void {
-        const server = if (self.server) |*s| s else return;
+        if (self.polling or self.commanding) return error.Busy;
         const current = self.now();
         self.tick_security(current);
-        if (self.connection == null or !server.subscribed or current - self.last_notify_ms < 1000) return;
-        if (server.permission_error(gatt.notify_handle) != null) return;
-        const notification = server.notification();
-        // A notification has no response (Core v5.4 Vol 3 Part F §3.4.7.1), so
-        // one withheld for lost security is dropped without a replacement.
-        try self.send_frame(4, &notification, .{ .permission = server.permissions[gatt.notify_handle - 1] });
+        const server = if (self.server) |*s| s else return;
+        if (!self.notify_ready() or current - self.last_notify_ms < 1000 or !self.tx_room(false)) return;
+        try self.queue_frame(4, &server.notification(), .{ .permission = server.permissions[gatt.notify_handle - 1] }, false, 0);
         self.last_notify_ms = current;
+        try self.flush();
     }
-    /// Send one notification now if a subscribed peer is connected, for an
-    /// application that paces notifications itself. The notified attribute's
-    /// permission applies as in `tick`. Returns whether the notification went to
-    /// the controller; false while the link lacks the permission.
+
+    /// Send one notification if the link, subscription and permission allow it.
     pub fn notify(self: *Host) Error!bool {
-        // Without a subscribed peer there is nothing to send: return before
-        // spending up to procedure_timeout_ms on a credit wait.
-        if (!self.notify_subscribed()) return false;
-        // A credit wait processes events, which can end the link, the
-        // subscription or the link's security, so check all three after it.
-        // With a credit in hand the one-fragment frame goes out without
-        // another wait.
-        const deadline = self.now() + procedure_timeout_ms;
-        while (self.connection != null and self.acl_credits == 0) try self.wait(deadline);
+        if (self.polling or self.commanding) return error.Busy;
         self.tick_security(self.now());
-        if (!self.notify_subscribed()) return false;
+        if (!self.notify_ready()) return false;
+        const epoch = self.connection_epoch;
+        const deadline = self.now() + procedure_timeout_ms;
+        while (!self.tx_room(false)) {
+            try self.wait(deadline);
+            if (self.connection_epoch != epoch or !self.notify_ready()) return false;
+        }
         const server = &self.server.?;
-        if (server.permission_error(gatt.notify_handle) != null) return false;
-        const notification = server.notification();
-        try self.send_frame(4, &notification, .{ .permission = server.permissions[gatt.notify_handle - 1] });
+        const ticket = self.new_ticket();
+        try self.queue_frame(4, &server.notification(), .{ .permission = server.permissions[gatt.notify_handle - 1] }, false, ticket);
+        defer self.remove_ticket(ticket);
+        try self.flush();
+        while (self.accepted_ticket != ticket) {
+            if (self.connection_epoch != epoch or !self.notify_ready()) return false;
+            try self.wait(deadline);
+        }
         return true;
     }
+
+    fn notify_ready(self: *const Host) bool {
+        return self.notify_subscribed() and self.server.?.permission_error(gatt.notify_handle) == null;
+    }
+
     fn notify_subscribed(self: *const Host) bool {
         const server = if (self.server) |*s| s else return false;
         return self.connection != null and server.subscribed;
     }
+    fn command_reply(self: *Host, opcode: u16, complete: bool, bytes: []const u8) Error!void {
+        if (opcode == 0) return;
+        const lost_index = opcode_index(opcode);
+        const late = lost_index != null and self.lost.isSet(lost_index.?);
+        const slot = switch (self.command_slot) {
+            .submitted => |slot| if (slot.opcode == opcode) slot else null,
+            else => null,
+        };
+        if (opcode == 0x0c03 and complete and (slot != null or late)) {
+            const foreground = slot != null and slot.?.owner == .foreground;
+            self.reset_controller(!foreground and !(late and self.accepting_late_reset));
+            if (foreground) self.store_reply(bytes);
+            return;
+        }
+        if (late and opcode != 0x0c03) {
+            self.lost.unset(lost_index.?);
+            return;
+        }
+        if (opcode == 0x0c03) return error.InvalidPacket;
+        const submitted = slot orelse return error.InvalidPacket;
+        const status = bytes[0];
+        self.command_effect(submitted, status);
+        switch (submitted.owner) {
+            .foreground => self.store_reply(bytes),
+            .host => self.command_slot = .free,
+            .security => |owned| {
+                self.command_slot = .free;
+                if (owned.epoch != self.connection_epoch) return;
+                self.last_hci_status = status;
+                if (status != 0) self.owe_security(.{
+                    .epoch = owned.epoch,
+                    .err = error.CommandFailed,
+                    .state = .undrained,
+                    .enable_encryption = opcode == 0x2019,
+                }) else if (opcode == 0x201b) self.negative_ltk_replies +%= 1;
+            },
+        }
+    }
+
+    fn store_reply(self: *Host, bytes: []const u8) void {
+        var response: Response = .{ .len = @intCast(bytes.len), .bytes = undefined };
+        @memcpy(response.bytes[0..bytes.len], bytes);
+        self.command_slot = .{ .replied = response };
+    }
+
+    fn command_effect(self: *Host, submitted: Submission, status: u8) void {
+        switch (submitted.effect) {
+            .none => {},
+            .create => if (self.initiation) |*i| {
+                if (i.host_owned) {
+                    if (status != 0) self.initiation = null;
+                } else if (i.phase == .submitted) {
+                    i.phase = if (status == 0) .sent else .{ .failed = error.CommandFailed };
+                }
+            },
+            .cancel => if (self.initiation) |*i| {
+                if (i.host_owned) i.phase = .orphaned;
+            },
+            .scan_on => {
+                if (status != 0 and self.named_scan == .on) self.named_scan = .off_owed;
+            },
+            .scan_off => self.named_scan = .off,
+        }
+    }
+
+    fn expire_command(self: *Host, began: u64) void {
+        const slot = switch (self.command_slot) {
+            .submitted => |slot| slot,
+            else => return,
+        };
+        if (began < slot.deadline) return;
+        self.command_slot = .free;
+        self.lost.set(opcode_index(slot.opcode).?);
+        switch (slot.owner) {
+            .foreground => if (slot.effect == .create) {
+                if (self.initiation) |*i| {
+                    if (i.phase == .submitted) i.phase = .{ .cancelling = false };
+                }
+            },
+            .host => switch (slot.effect) {
+                .cancel => if (self.initiation) |*i| {
+                    i.phase = .orphaned;
+                },
+                .scan_off => self.named_scan = .off_owed,
+                else => {},
+            },
+            .security => |owned| if (!owned.encryption_event and slot.opcode != 0x201b) self.owe_security(.{
+                .epoch = owned.epoch,
+                .err = error.SecurityTimeout,
+                .state = .unresolved,
+                .enable_encryption = slot.opcode == 0x2019,
+            }),
+        }
+    }
+
+    fn remove_untracked(self: *Host, handle: u16) void {
+        for (self.untracked[0..self.untracked_count], 0..) |candidate, i| {
+            if (candidate != handle) continue;
+            self.untracked_count -= 1;
+            std.mem.copyForwards(u16, self.untracked[i..self.untracked_count], self.untracked[i + 1 .. self.untracked_count + 1]);
+            return;
+        }
+    }
+
+    fn end_link(self: *Host) void {
+        self.connection = null;
+        self.connection_epoch +%= 1;
+        std.crypto.secureZero(u8, &self.rx);
+        self.rx_len = 0;
+        self.rx_expected = 0;
+        self.acl_credits = self.acl_capacity;
+        self.att_pending = null;
+        self.att_reply = null;
+        self.att_timed_out = false;
+        if (self.security) |*s| s.disconnected();
+        self.security = null;
+        self.security_command = null;
+        self.security_outcome = null;
+        for (&self.tx) |*frame| std.crypto.secureZero(u8, &frame.bytes);
+        self.tx_count = 0;
+        if (self.tx_current) |*tx| std.crypto.secureZero(u8, &tx.frame.bytes);
+        self.tx_current = null;
+        if (self.server) |*server| server.disconnected();
+    }
+
+    fn reset_controller(self: *Host, report: bool) void {
+        self.end_link();
+        self.initiation = null;
+        self.named_scan = .off;
+        self.found = null;
+        self.untracked_count = 0;
+        self.command_slot = .free;
+        self.lost = .empty;
+        self.reset_serial +%= 1;
+        self.controller_reset = report;
+    }
+
+    fn connection_complete(self: *Host, data: []const u8) Error!void {
+        const enhanced = data[2] == 0x0a;
+        if (data.len != if (enhanced) @as(usize, 33) else 21) return error.InvalidPacket;
+        const status = data[3];
+        if (status == 0x3c) return error.InvalidPacket;
+        if (status != 0) {
+            const i = if (self.initiation) |*i| i else return error.InvalidPacket;
+            if (i.host_owned) {
+                self.connection_status = status;
+                self.initiation = null;
+            } else switch (i.phase) {
+                .submitted, .sent => i.phase = .{ .failed = error.ConnectionFailed },
+                .cancelling => i.phase = .{ .failed = if (status == 2) error.Timeout else error.ConnectionFailed },
+                else => return error.InvalidPacket,
+            }
+            self.connection_status = status;
+            return;
+        }
+        const handle = read16(data[4..6]);
+        if (self.connection == handle) return error.InvalidPacket;
+        if (handle > 0x0eff or data[6] > 1 or data[7] > @as(u8, if (enhanced) 3 else 1)) return error.InvalidPacket;
+        const central = data[6] == 0;
+        var tracked = self.connection == null and !central;
+        if (central) {
+            if (self.initiation) |*i| {
+                const pending = switch (i.phase) {
+                    .submitted, .sent, .cancelling, .orphaned => true,
+                    else => false,
+                };
+                if (pending and data[7] == i.peer.address_type and std.mem.eql(u8, data[8..14], &i.peer.address)) {
+                    if (i.host_owned or i.phase == .orphaned) {
+                        self.initiation = null;
+                    } else if (self.connection != null) {
+                        i.phase = .{ .failed = error.Busy };
+                    } else {
+                        tracked = true;
+                        i.phase = .{ .connected = .{ .handle = handle, .epoch = self.connection_epoch } };
+                    }
+                }
+            }
+        } else self.peripheral_connections +%= 1;
+        if (!tracked) {
+            if (std.mem.findScalar(u16, self.untracked[0..self.untracked_count], handle) != null) return;
+            if (self.untracked_count == self.untracked.len) return error.NoBuffer;
+            self.untracked[self.untracked_count] = handle;
+            self.untracked_count += 1;
+            return;
+        }
+        if (self.server) |*server| server.disconnected();
+        self.connection = handle;
+        self.connection_status = 0;
+        self.central = central;
+        self.supervision_timeout_ms = @as(u32, read16(data[data.len - 3 ..][0..2])) * 10;
+        self.disconnect_reason = null;
+        self.last_encryption_status = null;
+        self.last_encryption_enabled = null;
+        self.peer_notify = 0;
+        self.notifications = 0;
+        if (data[7] > 1) return;
+        const config = self.security_config orelse return;
+        const peer = [1]u8{data[7]} ++ smp.crypto.reverse(6, data[8..14].*);
+        self.security = smp.Session.init(config, central, self.local_address, peer);
+        const security = &self.security.?;
+        const store = config.store orelse return;
+        const loaded = store.load(peer) catch |err| {
+            // A missed authenticated bond must not allow Just Works pairing.
+            security.config.require_authenticated = true;
+            return err;
+        };
+        if (loaded) |found| {
+            var bond = found;
+            defer std.crypto.secureZero(u8, std.mem.asBytes(&bond));
+            _ = security.restore(bond);
+        }
+    }
+
     fn event(self: *Host, data: []const u8) Error!void {
         if (data.len < 2 or data.len != @as(usize, data[1]) + 2) return error.InvalidPacket;
         switch (data[0]) {
             0x0e => {
                 if (data.len < 5) return error.InvalidPacket;
+                const opcode = read16(data[3..5]);
+                if (data.len == 5 and opcode != 0) return error.InvalidPacket;
                 self.command_credits = data[2];
-                // Opcode 0x0000 (NOP) only reports command credits and has no
-                // status byte. The C6 controller sends one when it becomes
-                // ready, while the first command is outstanding; NimBLE's
-                // controller does the same (ble_ll_hci.c ble_ll_hci_send_noop)
-                // and its host accepts it without a status (ble_hs_hci.c).
-                if (read16(data[3..5]) == 0) return;
-                if (data.len < 6) return error.InvalidPacket;
-                if (self.command_pending == null or read16(data[3..5]) != self.command_pending.?) return error.InvalidPacket;
-                if (self.command_reply != null) return error.InvalidPacket;
-                var response: Response = .{ .len = @intCast(data.len - 5), .bytes = undefined };
-                @memcpy(response.bytes[0..response.len], data[5..]);
-                self.command_reply = response;
+                try self.command_reply(opcode, true, data[5..]);
             },
             0x0f => {
                 if (data.len != 6) return error.InvalidPacket;
                 self.command_credits = data[3];
-                if (read16(data[4..6]) == 0) return; // NOP: credits only
-                if (self.command_pending == null or read16(data[4..6]) != self.command_pending.?) return error.InvalidPacket;
-                if (self.command_reply != null) return error.InvalidPacket;
-                var response: Response = .{ .len = 1, .bytes = undefined };
-                response.bytes[0] = data[2];
-                self.command_reply = response;
+                try self.command_reply(read16(data[4..6]), false, data[2..3]);
             },
             0x13 => {
                 if (data.len < 3 or data.len != 3 + @as(usize, data[2]) * 4) return error.InvalidPacket;
+                var outstanding = self.acl_capacity - self.acl_credits;
                 var offset: usize = 3;
                 while (offset < data.len) : (offset += 4) {
-                    if (self.connection != read16(data[offset..])) continue;
+                    const handle = read16(data[offset..]);
+                    if (handle > 0x0eff) return error.InvalidPacket;
+                    if (self.connection != handle) continue;
                     const count = read16(data[offset + 2 ..]);
-                    if (count > self.acl_capacity - self.acl_credits) return error.InvalidPacket;
-                    self.acl_credits += count;
+                    if (count > outstanding) return error.InvalidPacket;
+                    outstanding -= count;
                 }
+                self.acl_credits = self.acl_capacity - outstanding;
             },
             5 => {
                 if (data.len != 6) return error.InvalidPacket;
-                if (data[2] == 0 and self.connection == read16(data[3..5])) {
-                    self.connection = null;
-                    self.connection_epoch +%= 1;
+                const handle = read16(data[3..5]);
+                if (handle > 0x0eff) return error.InvalidPacket;
+                if (data[2] != 0) return;
+                if (self.connection == handle) {
+                    self.end_link();
                     self.disconnect_reason = data[5];
-                    self.rx_len = 0;
-                    self.rx_expected = 0;
-                    self.acl_credits = self.acl_capacity;
-                    self.att_reply = null;
-                    if (self.security) |*s| s.disconnected();
-                    self.security = null;
-                    self.ltk_request = null;
-                    for (&self.tx) |*frame| std.crypto.secureZero(u8, &frame.bytes);
-                    self.tx_count = 0;
-                    if (self.server) |*server| server.disconnected();
-                }
+                } else self.remove_untracked(handle);
             },
-            0x10 => return error.HardwareError,
+            0x10 => return if (data.len == 3) error.HardwareError else error.InvalidPacket,
             8, 0x30 => {
                 if (data.len != (if (data[0] == 8) @as(usize, 6) else 5)) return error.InvalidPacket;
-                if (self.connection != read16(data[3..5])) return;
+                const handle = read16(data[3..5]);
+                if (handle > 0x0eff or (data[0] == 8 and data[5] > 1)) return error.InvalidPacket;
+                if (self.connection != handle) return;
                 self.last_encryption_status = data[2];
                 self.last_encryption_enabled = if (data[0] == 8) data[5] else null;
                 const enabled = data[2] == 0 and (data[0] == 0x30 or data[5] == 1);
+                if (self.command_slot == .submitted and self.command_slot.submitted.owner == .security) {
+                    const owner = &self.command_slot.submitted.owner.security;
+                    if (owner.epoch == self.connection_epoch) owner.encryption_event = true;
+                }
+                if (self.security_outcome != null and self.security_outcome.?.state == .unresolved)
+                    self.security_outcome = null;
                 try self.encryption_changed(enabled);
             },
             0x3e => {
                 if (data.len < 3) return error.InvalidPacket;
                 switch (data[2]) {
-                    1, 0x0a => {
-                        if (data.len != (if (data[2] == 1) @as(usize, 21) else 33)) return error.InvalidPacket;
-                        self.connection_status = data[3];
-                        if (data[3] == 0) {
-                            const handle = read16(data[4..6]);
-                            if (handle > 0x0eff or self.connection != null) return error.InvalidPacket;
-                            self.connection = handle;
-                            self.supervision_timeout_ms = @as(u32, read16(data[data.len - 3 ..][0..2])) * 10;
-                            self.disconnect_reason = null;
-                            self.last_encryption_status = null;
-                            self.last_encryption_enabled = null;
-                            self.att_timed_out = false;
-                            self.acl_credits = self.acl_capacity;
-                            self.peer_notify = 0;
-                            self.notifications = 0;
-                            self.rx_len = 0;
-                            self.rx_expected = 0;
-                            if (self.server) |*server| server.disconnected();
-                            self.security = null;
-                            if (self.security_config) |config| {
-                                // Resolved-address types (2, 3) need controller privacy,
-                                // which is not enabled; SMP stays unconfigured and refuses.
-                                if (data[7] > 1) return error.Unsupported;
-                                const peer = [1]u8{data[7]} ++ smp.crypto.reverse(6, data[8..14].*);
-                                self.security = smp.Session.init(config, data[6] == 0, self.local_address, peer);
-                                const security = &self.security.?;
-                                if (config.store) |store| {
-                                    const loaded = store.load(peer) catch |err| {
-                                        // Fail closed: an unreadable store may hold an
-                                        // authenticated bond that Just Works must not replace.
-                                        security.config.require_authenticated = true;
-                                        return err;
-                                    };
-                                    if (loaded) |found| {
-                                        var bond = found;
-                                        defer std.crypto.secureZero(u8, std.mem.asBytes(&bond));
-                                        _ = security.restore(bond);
-                                    }
-                                }
-                            }
-                        }
-                    },
+                    1, 0x0a => try self.connection_complete(data),
                     3 => {
-                        if (data.len != 12) return error.InvalidPacket;
+                        if (data.len != 12 or read16(data[4..6]) > 0x0eff) return error.InvalidPacket;
                         if (data[3] == 0 and self.connection == read16(data[4..6]))
                             self.supervision_timeout_ms = @as(u32, read16(data[10..12])) * 10;
                     },
                     5 => {
                         if (data.len != 15) return error.InvalidPacket;
                         const handle = read16(data[3..5]);
+                        if (handle > 0x0eff) return error.InvalidPacket;
                         if (self.connection != handle) return;
+                        if (self.central) return error.InvalidPacket;
                         // Secure Connections always uses zero Rand and EDIV.
-                        self.ltk_request = .{ .handle = handle, .valid = std.mem.allEqual(u8, data[5..15], 0) };
-                        if (self.security == null) {
-                            // Unconfigured hosts still reject the controller's request.
-                            // Defer until no synchronous HCI command is outstanding.
-                            return;
-                        }
+                        self.security_command = .{ .epoch = self.connection_epoch, .request = .{ .ltk_reply = std.mem.allEqual(u8, data[5..15], 0) } };
                     },
                     2 => {
                         var reports = try wire.Reports.init(data[2..]);
+                        var validation = reports;
+                        while (try validation.next()) |_| {}
                         while (try reports.next()) |ad| {
                             if (self.on_advertisement) |callback| callback(self.advertisement_context, &ad);
                             if (self.target_name) |target| {
-                                if (ad.address_type > 1 or (ad.event_type != 0 and ad.event_type != 1 and ad.event_type != 4)) continue;
+                                if (self.named_scan != .on or ad.address_type > 1 or (ad.event_type != 0 and ad.event_type != 1 and ad.event_type != 4)) continue;
                                 if (ad.name()) |name| if (std.mem.eql(u8, name, target)) {
                                     self.found = ad;
                                 };
@@ -696,17 +1213,21 @@ pub const Host = struct {
             else => {},
         }
     }
+
     fn acl(self: *Host, data: []const u8) Error!void {
         if (data.len < 4 or data.len != @as(usize, read16(data[2..4])) + 4) return error.InvalidPacket;
         const flags = read16(data[0..2]);
-        if (self.connection != flags & 0x0fff) return;
-        if (flags & 0xc000 != 0) return error.InvalidPacket;
+        const handle = flags & 0x0fff;
+        if (handle > 0x0eff) return error.InvalidPacket;
+        if (self.connection != handle) return;
+        if (flags & 0xc000 != 0 or flags >> 12 & 3 == 3) return error.InvalidPacket;
         const pb = flags >> 12 & 3;
         const fragment = data[4..];
         if (pb != 1) {
             if (self.rx_len != 0 or fragment.len < 4) return error.InvalidPacket;
-            self.rx_expected = @as(usize, read16(fragment[0..2])) + 4;
-            if (self.rx_expected > self.rx.len) return error.InvalidPacket;
+            const expected = @as(usize, read16(fragment[0..2])) + 4;
+            if (expected > self.rx.len or fragment.len > expected) return error.InvalidPacket;
+            self.rx_expected = expected;
         } else if (self.rx_len == 0) return error.InvalidPacket;
         if (fragment.len == 0 or fragment.len > self.rx_expected - self.rx_len) return error.InvalidPacket;
         @memcpy(self.rx[self.rx_len..][0..fragment.len], fragment);
@@ -736,6 +1257,7 @@ pub const Host = struct {
             },
             6 => {
                 if (self.security) |*security| {
+                    defer self.queue_encryption();
                     defer self.sync_server();
                     try security.receive(packet[4..len], self.now());
                 } else if (len > 4 and (packet[4] == 1 or packet[4] == 0x0b)) try self.send_fixed(6, &.{ 5, 5 });
@@ -743,12 +1265,10 @@ pub const Host = struct {
             else => {},
         }
     }
-    /// SMP key distribution (Encryption Information through Signing
-    /// Information) needs an encrypted link, Core v5.4 Vol 3 Part H §2.4.3.2.
     fn send_fixed(self: *Host, cid: u16, payload: []const u8) Error!void {
-        const key = cid == 6 and payload.len != 0 and payload[0] >= 6 and payload[0] <= 0x0a;
-        return self.send_frame(cid, payload, .{ .permission = if (key) .encrypted else .open });
+        try self.queue_frame(cid, payload, .{}, true, 0);
     }
+
     fn link_meets(self: *const Host, permission: gatt.Permission) bool {
         const security = self.security orelse return permission == .open;
         return switch (permission) {
@@ -757,92 +1277,148 @@ pub const Host = struct {
             .authenticated => security.encrypted and security.authenticated,
         };
     }
-    fn send_frame(self: *Host, cid: u16, payload: []const u8, guard: Guard) Error!void {
-        if (cid == 4 and self.att_timed_out) return error.Timeout;
-        if (payload.len > (if (cid == 6) @as(usize, 65) else gatt.mtu)) return error.Unsupported;
-        // Protected frames (ATT at MTU 23, SMP keys of 17 bytes) fit in one
-        // fragment, as initialize() requires 27-byte ACL buffers: the security
-        // check before the first fragment covers the whole frame.
-        if (guard.permission != .open and payload.len + 4 > self.acl_packet_size) return error.Unsupported;
-        if (self.connection == null) return error.Disconnected;
-        if (self.tx_count == self.tx.len) return error.NoBuffer;
-        const slot = &self.tx[self.tx_count];
-        slot.len = @intCast(payload.len + 4);
-        slot.guard = guard;
-        write16(&slot.bytes, @intCast(payload.len));
-        write16(slot.bytes[2..], cid);
-        @memcpy(slot.bytes[4..][0..payload.len], payload);
-        self.tx_count += 1;
-        // Credit waits pump RX. A nested response is queued behind the entire
-        // current L2CAP SDU, never between its ACL continuation fragments.
-        if (self.transmitting) return;
-        self.transmitting = true;
-        defer self.transmitting = false;
-        // Frames can carry the local IRK: wipe every copy once it is sent or dropped.
-        errdefer {
-            for (&self.tx) |*slot_bytes| std.crypto.secureZero(u8, &slot_bytes.bytes);
-            self.tx_count = 0;
-        }
-        var data: [259]u8 = undefined;
-        defer std.crypto.secureZero(u8, &data);
-        while (self.tx_count != 0) {
-            var frame = self.tx[0];
-            defer std.crypto.secureZero(u8, &frame.bytes);
-            self.tx_count -= 1;
-            std.mem.copyForwards(Tx, self.tx[0..self.tx_count], self.tx[1..][0..self.tx_count]);
-            std.crypto.secureZero(u8, &self.tx[self.tx_count].bytes);
-            const frame_cid = read16(frame.bytes[2..4]);
-            var offset: usize = 0;
-            const deadline = self.now() + procedure_timeout_ms;
-            while (offset < frame.len) {
-                while (self.acl_credits == 0) {
-                    if (self.connection == null) return error.Disconnected;
-                    try self.wait(deadline);
-                }
-                const handle = self.connection orelse return error.Disconnected;
-                // A credit wait can exhaust the SMP timer. Drop an expired
-                // frame before its first fragment reaches the controller.
-                if (offset == 0 and frame_cid == 6) {
-                    self.tick_security(self.now());
-                    if (self.security != null and self.security.?.state == .timed_out) break;
-                }
-                // A credit wait can process an encryption loss. A protected
-                // frame is one fragment (checked when queued), so none of it
-                // has been sent yet. An ATT response is still owed to its
-                // request (Core v5.4 Vol 3 Part F §3.3.3): answer it with an
-                // Error Response naming the strictest protected attribute it
-                // would have disclosed.
-                if (offset == 0 and !self.link_meets(frame.guard.permission)) {
-                    self.withheld_protected +%= 1;
-                    const refusal = frame.guard.refusal orelse break;
-                    frame.len = 4 + refusal.len;
-                    write16(&frame.bytes, refusal.len);
-                    frame.bytes[4..][0..refusal.len].* = refusal;
-                    frame.guard = .{};
-                }
-                // LE Host -> Controller starts are non-flushable (PB=00), unlike
-                // Controller -> Host starts (PB=10). IDF v5.5.1 l2c_utils.c,
-                // l2cu_set_acl_hci_header uses L2CAP_PKT_START_NON_FLUSHABLE for LE.
-                const count = @min(self.acl_packet_size, frame.len - offset);
-                write16(&data, handle | (if (offset == 0) @as(u16, 0) else 0x1000));
-                write16(data[2..], @intCast(count));
-                @memcpy(data[4..][0..count], frame.bytes[offset..][0..count]);
-                self.acl_credits -= 1;
-                self.transport.send_acl(data[0 .. count + 4]) catch |err| {
-                    self.acl_credits += 1;
-                    return err;
-                };
-                offset += count;
+
+    fn tx_room(self: *const Host, owed_response: bool) bool {
+        return @as(usize, self.tx_count) + @intFromBool(!owed_response) < self.tx.len;
+    }
+
+    fn new_ticket(self: *Host) u32 {
+        self.next_ticket +%= 1;
+        if (self.next_ticket == 0) self.next_ticket = 1;
+        self.accepted_ticket = 0;
+        return self.next_ticket;
+    }
+
+    fn remove_ticket(self: *Host, ticket: u32) void {
+        for (self.tx[0..self.tx_count], 0..) |frame, i| {
+            if (frame.ticket == ticket) {
+                self.remove_frame(i);
+                return;
             }
-            // Report only frames handed to the controller in full.
-            if (frame_cid == 4 and offset == frame.len) if (self.on_att_packet) |callback| callback(self, true, frame.bytes[4..frame.len]);
         }
     }
+
+    fn remove_frame(self: *Host, i: usize) void {
+        self.tx_count -= 1;
+        std.mem.copyForwards(Tx, self.tx[i..self.tx_count], self.tx[i + 1 .. @as(usize, self.tx_count) + 1]);
+        std.crypto.secureZero(u8, &self.tx[self.tx_count].bytes);
+    }
+
+    fn make_frame(cid: u16, payload: []const u8, guard: Guard, ticket: u32) Tx {
+        var frame: Tx = .{ .len = @intCast(payload.len + 4), .bytes = undefined, .guard = guard, .ticket = ticket };
+        write16(&frame.bytes, @intCast(payload.len));
+        write16(frame.bytes[2..], cid);
+        @memcpy(frame.bytes[4..][0..payload.len], payload);
+        return frame;
+    }
+
+    fn queue_frame(self: *Host, cid: u16, payload: []const u8, guard: Guard, owed: bool, ticket: u32) Error!void {
+        if (payload.len > (if (cid == 6) @as(usize, 65) else gatt.mtu)) return error.Unsupported;
+        // The guard at the first fragment covers the entire protected frame.
+        if (guard.permission != .open and payload.len + 4 > self.acl_packet_size) return error.Unsupported;
+        if (self.connection == null) return error.Disconnected;
+        if (!self.tx_room(owed)) return error.NoBuffer;
+        self.tx[self.tx_count] = make_frame(cid, payload, guard, ticket);
+        self.tx_count += 1;
+    }
+
+    fn flush(self: *Host) Error!void {
+        const was_polling = self.polling;
+        self.polling = true;
+        defer self.polling = was_polling;
+        const handle = self.connection orelse return;
+        while (self.acl_credits != 0) {
+            if (self.tx_current) |*current| {
+                const accepted = (try self.send_fragment(handle, &current.frame, current.offset)) orelse return;
+                current.offset = accepted.end;
+                if (accepted.end == current.frame.len) {
+                    self.frame_sent(&current.frame, accepted.smp_time);
+                    std.crypto.secureZero(u8, &current.frame.bytes);
+                    self.tx_current = null;
+                }
+                continue;
+            }
+            self.tick_security(self.now());
+            if (self.security) |*s| {
+                if (s.peek()) |pdu| {
+                    const opcode = pdu.bytes[0];
+                    if (opcode >= 6 and opcode <= 0x0a and !self.link_meets(.encrypted)) {
+                        self.withheld_protected +%= 1;
+                        s.drop();
+                        continue;
+                    }
+                    var frame = make_frame(6, pdu.data(), .{}, 0);
+                    defer std.crypto.secureZero(u8, &frame.bytes);
+                    frame.smp_opcode = opcode;
+                    const accepted = (try self.send_fragment(handle, &frame, 0)) orelse return;
+                    s.drop();
+                    self.first_fragment(&frame, accepted);
+                    continue;
+                }
+            }
+            if (self.tx_count == 0) return;
+            const head = &self.tx[0];
+            const notification = head.ticket != 0 and read16(head.bytes[2..4]) == 4 and head.bytes[4] == 0x1b;
+            if (!self.link_meets(head.guard.permission)) {
+                self.withheld_protected +%= 1;
+                if (head.guard.refusal) |refusal| {
+                    head.* = make_frame(4, &refusal, .{}, head.ticket);
+                } else {
+                    self.remove_frame(0);
+                    continue;
+                }
+            }
+            if (notification and !self.notify_subscribed()) {
+                self.remove_frame(0);
+                continue;
+            }
+            var frame = head.*;
+            defer std.crypto.secureZero(u8, &frame.bytes);
+            const accepted = (try self.send_fragment(handle, &frame, 0)) orelse return;
+            self.remove_frame(0);
+            self.first_fragment(&frame, accepted);
+        }
+    }
+
+    fn send_fragment(self: *Host, handle: u16, frame: *const Tx, offset: usize) Error!?Accepted {
+        var data: [259]u8 = undefined;
+        defer std.crypto.secureZero(u8, &data);
+        const count = @min(self.acl_packet_size, frame.len - offset);
+        // Core v6.2 Vol 4 Part E §5.4.2: non-flushable start, then continuation.
+        write16(&data, handle | if (offset == 0) @as(u16, 0) else 0x1000);
+        write16(data[2..], @intCast(count));
+        @memcpy(data[4..][0..count], frame.bytes[offset..][0..count]);
+        self.acl_credits -= 1;
+        self.transport.send_acl(data[0 .. count + 4]) catch |err| {
+            self.acl_credits += 1;
+            if (err == error.Busy or err == error.Timeout) return null;
+            self.pass_transport_failed = true;
+            return err;
+        };
+        const end = offset + count;
+        return .{ .end = end, .smp_time = if (frame.smp_opcode != null and end == frame.len) self.now() else null };
+    }
+
+    fn first_fragment(self: *Host, frame: *const Tx, accepted: Accepted) void {
+        if (frame.ticket != 0) self.accepted_ticket = frame.ticket;
+        if (accepted.end == frame.len) {
+            self.frame_sent(frame, accepted.smp_time);
+        } else self.tx_current = .{ .frame = frame.*, .offset = accepted.end };
+    }
+
+    fn frame_sent(self: *Host, frame: *const Tx, smp_time: ?u64) void {
+        if (smp_time) |accepted| {
+            if (self.security) |*s| s.sent(frame.smp_opcode.?, accepted);
+            self.sync_server();
+        }
+        if (read16(frame.bytes[2..4]) == 4)
+            if (self.on_att_packet) |callback| callback(self, true, frame.bytes[4..frame.len]);
+    }
+
     fn att(self: *Host, data: []const u8) Error!void {
         if (self.on_att_packet) |callback| callback(self, false, data);
         self.tick_security(self.now());
         if (data.len == 0 or data.len > gatt.mtu) return error.InvalidPacket;
-        if (self.att_timed_out) return;
         if (data[0] == 0x1b or data[0] == 0x1d) {
             if (data.len < 3) return error.InvalidPacket;
             if (read16(data[1..3]) == self.peer_notify and self.peer_notify != 0) {
@@ -855,11 +1431,11 @@ pub const Host = struct {
         }
         if (data[0] & 1 != 0) {
             const pending = self.att_pending orelse return error.InvalidPacket;
+            if (self.accepted_ticket == 0 or self.att_reply != null) return error.InvalidPacket;
             if (data[0] == 1) {
                 if (data.len != 5 or data[1] != pending) return error.InvalidPacket;
                 self.last_att_error = data[4];
             } else if (data[0] != pending + 1) return error.InvalidPacket;
-            if (self.att_reply != null) return error.InvalidPacket;
             var response: Response = .{ .len = @intCast(data.len), .bytes = undefined };
             @memcpy(response.bytes[0..data.len], data);
             self.att_reply = response;
@@ -871,7 +1447,7 @@ pub const Host = struct {
             const response = server.respond(data, &out);
             if (!was_subscribed and server.subscribed) self.last_notify_ms = self.now();
             const disclosure = server.disclosure;
-            if (response.len != 0) try self.send_frame(4, response, .{ .permission = disclosure.permission, .refusal = if (disclosure.permission == .open) null else disclosure.refusal() });
+            if (response.len != 0) try self.queue_frame(4, response, .{ .permission = disclosure.permission, .refusal = if (disclosure.permission == .open) null else disclosure.refusal() }, true, 0);
         } else if (data[0] == 2 and data.len == 3 and read16(data[1..3]) >= 23) {
             try self.send_fixed(4, &.{ 3, 23, 0 });
         } else if (data[0] & 0x40 == 0) {
@@ -879,29 +1455,50 @@ pub const Host = struct {
         }
     }
     fn exchange(self: *Host, pdu: []const u8) Error!Response {
+        if (self.polling or self.commanding or self.att_pending != null) return error.Busy;
         if (self.connection == null) return error.NoConnection;
         if (self.att_timed_out) return error.Timeout;
-        if (self.att_pending != null) return error.Busy;
-        self.att_pending = pdu[0];
-        defer self.att_pending = null;
-        self.att_reply = null;
-        self.last_att_error = 0;
-        try self.send_fixed(4, pdu);
+        const epoch = self.connection_epoch;
+        const ticket = self.new_ticket();
         const deadline = self.now() + att_timeout_ms;
-        while (self.att_reply == null) {
-            if (self.connection == null) return error.Disconnected;
-            self.wait(deadline) catch |err| {
-                // Requests have no transaction ID. A late response must never
-                // satisfy a later request. The caller must disconnect, as
-                // NimBLE ble_gattc_timer does for its fixed ATT bearer.
-                if (err == error.Timeout) self.att_timed_out = true;
-                return err;
-            };
+        try self.queue_frame(4, pdu, .{}, false, ticket);
+        self.att_pending = pdu[0];
+        defer {
+            self.remove_ticket(ticket);
+            self.att_pending = null;
+            self.att_reply = null;
         }
-        const response = self.att_reply.?;
-        self.att_reply = null;
-        return response;
+        errdefer if (self.connection_epoch == epoch and self.accepted_ticket == ticket) {
+            self.att_timed_out = true;
+        };
+        self.last_att_error = 0;
+        while (self.att_reply == null) {
+            try self.wait(deadline);
+            if (self.connection_epoch != epoch) return error.Disconnected;
+        }
+        return self.att_reply.?;
     }
+
+    fn write_command(self: *Host, pdu: []const u8) Error!void {
+        if (self.polling or self.commanding) return error.Busy;
+        if (self.connection == null) return error.Disconnected;
+        if (self.att_timed_out) return error.Timeout;
+        const epoch = self.connection_epoch;
+        const deadline = self.now() + procedure_timeout_ms;
+        while (!self.tx_room(false)) {
+            try self.wait(deadline);
+            if (self.connection_epoch != epoch) return error.Disconnected;
+        }
+        const ticket = self.new_ticket();
+        try self.queue_frame(4, pdu, .{}, false, ticket);
+        defer self.remove_ticket(ticket);
+        try self.flush();
+        while (self.accepted_ticket != ticket) {
+            try self.wait(deadline);
+            if (self.connection_epoch != epoch) return error.Disconnected;
+        }
+    }
+
     fn request(self: *Host, data: []const u8) Error!Response {
         const response = try self.exchange(data);
         if (response.bytes[0] == 1) return error.AttError;
@@ -920,12 +1517,13 @@ pub const Host = struct {
         pdu[0] = if (without_response) 0x52 else 0x12;
         write16(pdu[1..3], handle);
         @memcpy(pdu[3..][0..value.len], value);
-        if (without_response) try self.send_fixed(4, pdu[0 .. value.len + 3]) else {
+        if (without_response) try self.write_command(pdu[0 .. value.len + 3]) else {
             const response = try self.request(pdu[0 .. value.len + 3]);
             if (response.len != 1) return error.InvalidPacket;
         }
     }
     pub fn subscribe(self: *Host, peer: Peer) Error!void {
+        if (self.polling or self.commanding) return error.Busy;
         if (peer.notify == 0 or peer.cccd == 0) return error.NotFound;
         self.peer_notify = peer.notify;
         self.notifications = 0;
@@ -1052,17 +1650,33 @@ const Fixture = struct {
     captured_len: usize = 0,
     last_command: [258]u8 = undefined,
     last_command_len: usize = 0,
+    disconnected_handles: [8]u16 = undefined,
+    disconnections: usize = 0,
     encryption_status: ?u8 = null,
     crossing_auth_req: ?u8 = null,
     bond_security_request: bool = false,
-    fragments: [4][31]u8 = undefined,
-    fragment_lengths: [4]usize = @splat(0),
+    fragments: [32][31]u8 = undefined,
+    fragment_lengths: [32]usize = @splat(0),
     fragment_count: usize = 0,
     clock_ms: u64 = 1000,
     defer_address_reply: bool = false,
     yielding_receives: usize = 0,
     last_yield_timeout: u32 = 0,
     last_receive_timeout: u32 = 0,
+    receive_calls: usize = 0,
+    delivered: usize = 0,
+    packet_delay: u32 = 0,
+    send_delay: u32 = 0,
+    command_error: ?HCI_Transport.Error = null,
+    acl_error: ?HCI_Transport.Error = null,
+    receive_error: ?HCI_Transport.Error = null,
+    receive_error_after: usize = 0,
+    on_command: ?*const fn (*Fixture, []const u8) HCI_Transport.Error!bool = null,
+    command_trace: [64]u16 = undefined,
+    scan_address_type: u8 = 0,
+    adv_address_type: u8 = 0,
+    connection_address_type: u8 = 0,
+    random_address: ?[6]u8 = null,
 
     fn transport(self: *Fixture) HCI_Transport {
         return .{ .ptr = self, .vtable = &.{
@@ -1091,7 +1705,14 @@ const Fixture = struct {
     }
     fn receive(context: *anyopaque, timeout_ms: u32) HCI_Transport.Error!wire.Packet {
         const self: *Fixture = @ptrCast(@alignCast(context));
+        self.receive_calls += 1;
         self.last_receive_timeout = timeout_ms;
+        if (self.delivered >= self.receive_error_after) {
+            if (self.receive_error) |err| {
+                self.receive_error = null;
+                return err;
+            }
+        }
         if (self.len == 0) {
             if (self.delayed_response_ms != 0) {
                 const delay = @min(timeout_ms, self.delayed_response_ms);
@@ -1118,15 +1739,25 @@ const Fixture = struct {
         }
         self.head = (self.head + 1) % self.queue.len;
         self.len -= 1;
+        self.delivered += 1;
+        self.clock_ms += self.packet_delay;
         return item.packet;
     }
     fn send_command(context: *anyopaque, data: []const u8) HCI_Transport.Error!void {
         const self: *Fixture = @ptrCast(@alignCast(context));
         if (data.len < 3 or data.len != 3 + @as(usize, data[2])) return error.InvalidPacket;
+        if (self.command_error) |err| {
+            self.command_error = null;
+            return err;
+        }
+        self.command_trace[self.commands] = read16(data);
         self.commands += 1;
         @memcpy(self.last_command[0..data.len], data);
         self.last_command_len = data.len;
         const opcode = read16(data);
+        if (self.on_command) |hook| {
+            if (try hook(self, data)) return;
+        }
         if (self.nop_first) {
             self.nop_first = false;
             try self.enqueue(.event, &.{ 0x0e, 3, 1, 0, 0 });
@@ -1142,16 +1773,26 @@ const Fixture = struct {
             return;
         }
         if (opcode == 0x200d) {
+            self.connection_address_type = data[15];
             if (!std.mem.eql(u8, data[3..7], &.{ 0x10, 0, 0x10, 0 }) or
                 !std.mem.eql(u8, data[16..], &.{ 0x18, 0, 0x28, 0, 0, 0, 0, 1, 0, 0, 0, 0 })) return error.InvalidPacket;
             try self.enqueue(.event, &.{ 0x0f, 4, 0, 1, 0x0d, 0x20 });
-            try self.enqueue(.event, &.{ 0x3e, 19, 1, 0, 7, 0, 0, 0, 1, 2, 3, 4, 5, 6, 24, 0, 0, 0, 0, 1, 0 });
+            var complete = [21]u8{ 0x3e, 19, 1, 0, 7, 0, 0, 0, 1, 2, 3, 4, 5, 6, 24, 0, 0, 0, 0, 1, 0 };
+            complete[7..14].* = data[8..15].*;
+            try self.enqueue(.event, &complete);
         } else if (opcode == 0x0406) {
+            self.disconnected_handles[self.disconnections] = read16(data[3..5]);
+            self.disconnections += 1;
             try self.enqueue(.event, &.{ 0x0f, 4, 0, 1, 6, 4 });
-            try self.enqueue(.event, &.{ 5, 4, 0, 7, 0, 0x16 });
+            try self.enqueue(.event, &.{ 5, 4, 0, data[3], data[4], 0x16 });
         } else {
             if (!self.reject_command) switch (opcode) {
-                0x2006 => self.advertising_type = data[7],
+                0x2005 => self.random_address = data[3..9].*,
+                0x2006 => {
+                    self.advertising_type = data[7];
+                    self.adv_address_type = data[8];
+                },
+                0x200b => self.scan_address_type = data[8],
                 0x200c => self.scanning = data[3] == 1,
                 0x200a => self.advertising = data[3] == 1,
                 else => {},
@@ -1187,6 +1828,11 @@ const Fixture = struct {
     }
     fn send_acl(context: *anyopaque, data: []const u8) HCI_Transport.Error!void {
         const self: *Fixture = @ptrCast(@alignCast(context));
+        if (self.acl_error) |err| {
+            self.acl_error = null;
+            return err;
+        }
+        self.clock_ms += self.send_delay;
         if (self.capture_only) {
             if (data.len > self.captured.len) return error.InvalidPacket;
             @memcpy(self.captured[0..data.len], data);
@@ -1315,7 +1961,7 @@ test "protected read decodes the server's unencrypted refusal, then permits encr
     try fixture.enqueue(.acl, &.{ 7, 0x20, 9, 0, 5, 0, 4, 0 });
     try std.testing.expectError(error.InvalidPacket, host.poll(1));
     try std.testing.expectEqual(wire.PacketKind.acl, host.last_packet.?.kind);
-    try std.testing.expectEqualSlices(u8, &.{ 7, 0x20, 9, 0, 5, 0, 4, 0 }, &host.last_packet.?.header);
+    try std.testing.expectEqualSlices(u8, &.{ 7, 0x20, 5, 0, 1, 0, 4, 0 }, &host.last_packet.?.header);
 }
 
 test "host commands, named scan response, fragmented GATT and interleaved notification" {
@@ -1323,7 +1969,7 @@ test "host commands, named scan response, fragmented GATT and interleaved notifi
     var host = Host.init(fixture.transport());
     try host.initialize();
     try std.testing.expectEqual(@as(u16, 1), host.acl_credits);
-    try host.connect_named("H2-PEER", 1000);
+    try host.connect_named("H2-PEER", 1000, .default);
     try std.testing.expectEqual(@as(?u16, 7), host.connection);
     const peer = try host.discover();
     try std.testing.expectEqual(Peer{ .service_start = 0x20, .service_end = 0x2f, .read_write = 0x22, .notify = 0x26, .cccd = 0x28 }, peer);
@@ -1345,10 +1991,10 @@ test "a NOP command completion only updates credits" {
     // A different credit count shows the NOP's credits are taken.
     try host.event(&.{ 0x0e, 3, 3, 0, 0 });
     try std.testing.expectEqual(@as(u8, 3), host.command_credits);
-    try std.testing.expectEqual(@as(?Response, null), host.command_reply);
+    try std.testing.expect(host.command_slot == .free);
     try host.event(&.{ 0x0f, 4, 0, 2, 0, 0 });
     try std.testing.expectEqual(@as(u8, 2), host.command_credits);
-    try std.testing.expectEqual(@as(?Response, null), host.command_reply);
+    try std.testing.expect(host.command_slot == .free);
 }
 test "host rejects invalid completions and fails bounded waits" {
     var fixture: Fixture = .{};
@@ -1357,11 +2003,11 @@ test "host rejects invalid completions and fails bounded waits" {
     host.connection = 7;
     try std.testing.expectError(error.InvalidPacket, host.event(&.{ 0x13, 5, 1, 7, 0, 1, 0 }));
     try std.testing.expectError(error.InvalidPacket, host.acl(&.{ 7, 0x10, 1, 0, 1 }));
-    try std.testing.expectError(error.Busy, host.connect_named("other", 1000));
+    try std.testing.expectError(error.Busy, host.connect_named("other", 1000, .default));
     host.connection = null;
-    try std.testing.expectError(error.Timeout, host.connect_named("other", 1000));
+    try std.testing.expectError(error.Timeout, host.connect_named("other", 1000, .default));
     const before = fixture.clock_ms;
-    try std.testing.expectError(error.Timeout, host.connect_named("other", 5000));
+    try std.testing.expectError(error.Timeout, host.connect_named("other", 5000, .default));
     try std.testing.expectEqual(before + 5000, fixture.clock_ms);
     fixture.reject_command = true;
     try std.testing.expectError(error.CommandFailed, host.scan(false));
@@ -1381,6 +2027,7 @@ test "peripheral answers CCCD writes, ticks a counter and clears subscription on
     try host.poll(1); // Number Of Completed Packets restores the single credit.
     host.last_notify_ms = 0;
     try host.tick();
+    try host.poll(1);
     try std.testing.expectEqualSlices(u8, &.{ 0x1b, 8, 0, 1, 0, 0, 0 }, fixture.captured[8..fixture.captured_len]);
     try host.event(&.{ 5, 4, 0, 7, 0, 0x13 });
     try std.testing.expect(!host.server.?.subscribed);
@@ -1445,11 +2092,11 @@ test "notify applies the notified attribute's permission like tick" {
         host.acl_credits = 0;
         try fixture.enqueue(.event, &.{ 8, 4, 0, 7, 0, 0 });
         try fixture.enqueue(.event, &.{ 0x13, 5, 1, 7, 0, 1, 0 });
-        const counter = host.server.?.counter;
         try std.testing.expect(!try host.notify());
+        try std.testing.expectEqual(@as(u4, 0), host.tx_count);
+        try host.poll(1);
         try std.testing.expectEqual(@as(u16, 1), host.acl_credits);
         try std.testing.expectEqual(@as(usize, 1), fixture.fragment_count);
-        try std.testing.expectEqual(counter, host.server.?.counter);
     }
 }
 test "client write command is response-free and subscribe uses the discovered CCCD" {
@@ -1486,13 +2133,13 @@ test "ATT timeout forbids bearer reuse and late responses but allows disconnect"
     try std.testing.expectError(error.Timeout, host.write(0x22, "C6", false));
     try std.testing.expectEqual(before + 30_000, fixture.clock_ms);
     try fixture.acl_response(&.{0x13}, false);
-    try host.poll(1); // A late write response cannot revive this bearer.
+    try std.testing.expectError(error.InvalidPacket, host.poll(1)); // A late response is unexpected.
     try std.testing.expectError(error.Timeout, host.write(0x22, "again", false));
     try std.testing.expectError(error.Timeout, host.write(0x22, "command", true));
     try host.disconnect();
     try std.testing.expectEqual(@as(?u16, null), host.connection);
     // Only a fresh connection makes ATT usable again.
-    try host.connect_named("H2-PEER", 1000);
+    try host.connect_named("H2-PEER", 1000, .default);
     try std.testing.expect(!host.att_timed_out);
     try std.testing.expectEqual(@as(u32, 2560), host.supervision_timeout_ms);
     try host.event(&.{ 0x3e, 10, 3, 0, 7, 0, 40, 0, 0, 0, 0xf4, 1 });
@@ -1526,7 +2173,7 @@ const test_bond: smp.bonds.Bond = .{
     .ltk = smp.crypto.hex("0123456789abcdef0123456789abcdef"),
     .authenticated = true,
 };
-test "LTK Request replies and negative replies validate handle, Rand and EDIV" {
+test "host: an LTK request with non-zero Rand or EDIV gets a negative reply" {
     var fixture: Fixture = .{};
     var host = Host.init(fixture.transport());
     host.connection = 7;
@@ -1535,27 +2182,32 @@ test "LTK Request replies and negative replies validate handle, Rand and EDIV" {
     const ltk_event = [_]u8{ 0x3e, 13, 5, 7, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
     try host.event(&ltk_event);
     try host.service_security();
+    if (fixture.len != 0) try host.poll(1);
     try std.testing.expectEqual(@as(u16, 0x201a), read16(&fixture.last_command));
     try std.testing.expectEqualSlices(u8, &smp.crypto.reverse(16, test_bond.ltk), fixture.last_command[5..21]);
     var invalid = ltk_event;
     invalid[5] = 1;
     try host.event(&invalid);
     try host.service_security();
+    if (fixture.len != 0) try host.poll(1);
     try std.testing.expectEqual(@as(u16, 0x201b), read16(&fixture.last_command));
     invalid = ltk_event;
     invalid[13] = 1;
     try host.event(&invalid);
     try host.service_security();
+    if (fixture.len != 0) try host.poll(1);
     try std.testing.expectEqual(@as(u32, 2), host.negative_ltk_replies);
     invalid = ltk_event;
     invalid[3] = 8;
     const commands = fixture.commands;
     try host.event(&invalid);
     try host.service_security();
+    if (fixture.len != 0) try host.poll(1);
     try std.testing.expectEqual(commands, fixture.commands);
     host.security = null;
     try host.event(&ltk_event);
     try host.service_security();
+    if (fixture.len != 0) try host.poll(1);
     try std.testing.expectEqual(@as(u32, 3), host.negative_ltk_replies);
 }
 test "stored LTK reencrypts without SMP; encryption refresh failure revokes ATT access" {
@@ -1620,6 +2272,8 @@ test "65-byte SMP public key fragments with credits and LE continuation flags" {
     var payload: [65]u8 = @splat(0x5a);
     payload[0] = 0x0c;
     try host.send_fixed(6, &payload);
+    try host.poll(1);
+    try host.poll(1);
     try std.testing.expectEqual(@as(usize, 3), fixture.fragment_count);
     try std.testing.expectEqual(@as(u16, 7), read16(&fixture.fragments[0]));
     try std.testing.expectEqual(@as(u16, 0x1007), read16(&fixture.fragments[1]));
@@ -1649,7 +2303,7 @@ test "Security Request AuthReq controls cached bond reuse and authenticated upgr
             try host.acl(&.{ 7, 0x20, 6, 0, 2, 0, 6, 0, 0x0b, auth_req });
             const security = &host.security.?;
             if (auth_req & 4 != 0 and !authenticated) {
-                try std.testing.expect(!security.start_encryption);
+                try std.testing.expect(host.security_command == null);
                 try std.testing.expectEqual(smp.State.response, security.state);
                 try std.testing.expect(security.config.require_authenticated);
                 try std.testing.expect(!security.bonded and !security.authenticated);
@@ -1658,7 +2312,7 @@ test "Security Request AuthReq controls cached bond reuse and authenticated upgr
                 try std.testing.expectEqual(@as(u8, 1), request.bytes[0]);
                 try std.testing.expectEqual(@as(u8, 4), request.bytes[3] & 4);
             } else {
-                try std.testing.expect(security.start_encryption);
+                try std.testing.expect(host.security_command.?.request == .enable_encryption);
                 try std.testing.expectEqual(smp.State.complete, security.state);
                 try std.testing.expectEqualSlices(u8, &saved.ltk, &security.derived.ltk);
                 try std.testing.expectEqual(@as(u3, 0), security.queued);
@@ -1695,7 +2349,7 @@ test "address connection preserves selected wire address and exact address type"
         var host = Host.init(fixture.transport());
         try host.initialize();
         const selected: Advertisement = .{ .event_type = 0, .address_type = address_type, .address = .{ 9, 8, 7, 6, 5, 4 }, .rssi = -25, .len = 0, .bytes = @splat(0) };
-        try host.connect_address(selected, 1000);
+        try host.connect_address(selected, 1000, .default);
         try std.testing.expectEqual(@as(u16, 0x200d), read16(&fixture.last_command));
         try std.testing.expectEqual(address_type, fixture.last_command[8]);
         try std.testing.expectEqualSlices(u8, &selected.address, fixture.last_command[9..15]);
@@ -1705,6 +2359,7 @@ test "address connection preserves selected wire address and exact address type"
 
 const FailingStore = struct {
     fail_load: bool = false,
+    allow_save: bool = false,
     saves: u32 = 0,
     fn load(context: *anyopaque, _: smp.crypto.Address) smp.bonds.Error!?smp.bonds.Bond {
         const self: *FailingStore = @ptrCast(@alignCast(context));
@@ -1714,7 +2369,7 @@ const FailingStore = struct {
     fn save(context: *anyopaque, _: smp.bonds.Bond) smp.bonds.Error!void {
         const self: *FailingStore = @ptrCast(@alignCast(context));
         self.saves += 1;
-        return error.StorageFailed;
+        if (!self.allow_save) return error.StorageFailed;
     }
     fn remove(_: *anyopaque, _: smp.crypto.Address) smp.bonds.Error!void {}
     fn config(self: *FailingStore) smp.Config {
@@ -1734,6 +2389,7 @@ test "a failed bond save is reported once and never stalls packet processing" {
     try host.security.?.encryption_changed(true, 0);
     host.security.?.bonded = false;
     host.security.?.save_bond = true;
+    try fixture.enqueue(.event, &.{ 0x11, 0 });
     try fixture.enqueue(.event, &.{ 5, 4, 0, 7, 0, 0x13 });
     try std.testing.expectError(error.StorageFailed, host.poll(1));
     try std.testing.expectEqual(@as(u32, 1), store.saves);
@@ -1770,9 +2426,10 @@ test "a stale LTK Request does not hold back queued SMP PDUs" {
     host.acl_credits = 1;
     host.security = smp.Session.init(UnusedCrypto.config, true, @splat(0), test_bond.peer);
     try host.security.?.start(0);
-    host.ltk_request = .{ .handle = 8, .valid = true };
+    try fixture.enqueue(.event, &.{ 0x3e, 13, 5, 8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 });
+    try host.poll(1);
     try host.service_security();
-    try std.testing.expectEqual(@as(?@TypeOf(host.ltk_request.?), null), host.ltk_request);
+    try std.testing.expect(host.security_command == null);
     try std.testing.expectEqual(@as(usize, 1), fixture.fragment_count);
     try std.testing.expectEqual(@as(u8, 1), fixture.captured[8]); // Pairing Request
     try std.testing.expectEqual(@as(usize, 0), fixture.commands);
@@ -1783,12 +2440,14 @@ test "ACL continuation diagnostics and sent SMP frames retain no payload bytes" 
     host.connection = 7;
     try fixture.enqueue(.acl, &.{ 7, 0x10, 4, 0, 0xaa, 0xbb, 0xcc, 0xdd });
     try std.testing.expectError(error.InvalidPacket, host.poll(1));
-    try std.testing.expectEqualSlices(u8, &.{ 7, 0x10, 4, 0, 0, 0, 0, 0 }, &host.last_packet.?.header);
+    try std.testing.expect(host.last_packet == null);
     host.acl_capacity = 1;
     host.acl_credits = 1;
     const irk: smp.crypto.Key = @splat(0x5a);
     try host.send_fixed(6, &([1]u8{8} ++ irk));
     try host.send_fixed(6, &([1]u8{8} ++ irk));
+    try host.poll(1);
+    try host.poll(1);
     for (host.tx) |slot| try std.testing.expect(std.mem.indexOf(u8, &slot.bytes, &irk) == null);
 }
 test "encryption lost during an ACL credit wait drops queued identity keys" {
@@ -1811,10 +2470,12 @@ test "encryption lost during an ACL credit wait drops queued identity keys" {
     try fixture.enqueue(.event, &.{ 8, 4, 0, 7, 0, 0 }); // lost while waiting
     try fixture.enqueue(.event, &.{ 0x13, 5, 1, 7, 0, 1, 0 }); // credit returns
     try host.poll(1);
+    try host.poll(1);
+    try host.poll(1);
     try std.testing.expectEqual(smp.State.failed, security.state);
     try std.testing.expectEqual(@as(u3, 0), security.queued);
     try std.testing.expectEqual(@as(usize, 0), fixture.fragment_count);
-    try std.testing.expectEqual(@as(u32, 1), host.withheld_protected);
+    try std.testing.expectEqual(@as(u32, 0), host.withheld_protected);
     try std.testing.expectEqual(@as(u16, 1), host.acl_credits);
 }
 /// ATT packets the host reported sending, for the diagnostics callback tests.
@@ -1829,7 +2490,7 @@ const TxTrace = struct {
         @memcpy(last[0..pdu.len], pdu);
     }
 };
-test "security lost during an ACL credit wait answers a protected ATT read with an Error Response" {
+test "host: a protected response loses its encryption while queued and is answered with an error response" {
     // The link stays up in both cases: a failed encryption event, and an
     // Encryption Change the session does not expect (an old-key completion
     // racing a fresh pairing), which revokes encryption.
@@ -1863,6 +2524,8 @@ test "security lost during an ACL credit wait answers a protected ATT read with 
             try fixture.enqueue(.event, &.{ 8, 4, 0, 7, 0, if (loss == .failed) 0 else 1 });
             try fixture.enqueue(.event, &.{ 0x13, 5, 1, 7, 0, 1, 0 });
             try host.poll(1);
+            try host.poll(1);
+            try host.poll(1);
             try std.testing.expect(!host.server.?.encrypted);
             try std.testing.expectEqual(@as(?u16, 7), host.connection);
             try std.testing.expectEqual(@as(u32, 1), host.withheld_protected);
@@ -1882,7 +2545,7 @@ test "security lost during an ACL credit wait answers a protected ATT read with 
         }
     }
 }
-test "security lost during an ACL credit wait drops a protected notification unreported" {
+test "host: a protected notification loses its encryption while queued and is dropped" {
     var fixture: Fixture = .{ .capture_only = true };
     var host = Host.init(fixture.transport());
     host.connection = 7;
@@ -1895,17 +2558,19 @@ test "security lost during an ACL credit wait drops a protected notification unr
     try host.security.?.encryption_changed(true, 0);
     try fixture.enqueue(.event, &.{ 8, 4, 0, 7, 0, 0 });
     try fixture.enqueue(.event, &.{ 0x13, 5, 1, 7, 0, 1, 0 });
-    try host.send_frame(4, &.{ 0x1b, gatt.notify_handle, 0, 1, 0, 0, 0 }, .{ .permission = .encrypted });
+    try host.queue_frame(4, &.{ 0x1b, gatt.notify_handle, 0, 1, 0, 0, 0 }, .{ .permission = .encrypted }, false, 0);
+    try host.poll(1);
+    try host.poll(1);
     try std.testing.expectEqual(@as(usize, 0), fixture.fragment_count);
     try std.testing.expectEqual(@as(u32, 1), host.withheld_protected);
     try std.testing.expectEqual(@as(usize, 0), TxTrace.count);
     try std.testing.expectEqual(@as(u16, 1), host.acl_credits);
     // A protected frame longer than one fragment is refused when queued.
-    try std.testing.expectError(error.Unsupported, host.send_frame(6, &([1]u8{0x0c} ++ @as([64]u8, @splat(0))), .{ .permission = .encrypted }));
+    try std.testing.expectError(error.Unsupported, host.queue_frame(6, &([1]u8{0x0c} ++ @as([64]u8, @splat(0))), .{ .permission = .encrypted }, false, 0));
 }
 
 test "host: poll runs one job step per pass and none in a nested poll" {
-    var fixture: Fixture = .{ .capture_only = true };
+    var fixture: Fixture = .{ .capture_only = true, .capture_ack = false };
     var provider: smp.TestCrypto = .{ .counter = 1, .steps_per_job = 3 };
     var host = Host.init(fixture.transport());
     host.connection = 7;
@@ -1947,31 +2612,30 @@ test "host: nested command credit and reply waits yield during an SMP job" {
     try std.testing.expectEqualSlices(u8, &.{ 0, 1, 2, 3, 4, 5, 6 }, response.bytes[0..response.len]);
     try std.testing.expectEqual(@as(usize, 1), fixture.commands);
     try std.testing.expectEqual(@as(usize, 2), fixture.yielding_receives);
-    try std.testing.expectEqual(@as(u32, procedure_timeout_ms - 1), fixture.last_yield_timeout);
+    try std.testing.expectEqual(@as(u32, procedure_timeout_ms), fixture.last_yield_timeout);
     try std.testing.expectEqual(@as(usize, 0), provider.steps);
 }
 
-test "host: Pairing Response waits for ACL credit in the pass that starts its job" {
-    var fixture: Fixture = .{ .capture_only = true };
-    var provider: smp.TestCrypto = .{ .counter = 1 };
+test "host: Pairing Response waits in the Session for a later credit" {
+    var fixture: Fixture = .{ .capture_only = true, .capture_ack = false };
+    var provider: smp.TestCrypto = .{ .counter = 1, .steps_per_job = 3 };
     var host = Host.init(fixture.transport());
     host.connection = 7;
     host.acl_capacity = 1;
-    host.acl_credits = 0;
     host.security = smp.Session.init(provider.config(), false, @splat(0), @splat(1));
     try fixture.enqueue(.acl, &.{ 7, 0x20, 11, 0, 7, 0, 6, 0, 1, 3, 0, 8, 16, 0, 0 });
-    try fixture.enqueue_packet(.event, &.{ 0x13, 5, 1, 7, 0, 1, 0 }, true);
-
+    try fixture.enqueue(.event, &.{ 0x13, 5, 1, 7, 0, 1, 0 });
     try host.poll(13);
-    try std.testing.expectEqual(@as(usize, 1), fixture.yielding_receives);
-    try std.testing.expectEqual(@as(u32, procedure_timeout_ms), fixture.last_yield_timeout);
-    try std.testing.expectEqual(@as(usize, 1), fixture.fragment_count);
-    try std.testing.expectEqualSlices(u8, &.{ 2, 3, 0, 8, 16, 0, 0 }, fixture.captured[8..fixture.captured_len]);
-    try std.testing.expectEqual(smp.State.key_pair, host.security.?.state);
+    try std.testing.expectEqual(@as(usize, 0), fixture.fragment_count);
+    try std.testing.expectEqual(@as(u8, 2), host.security.?.peek().?.bytes[0]);
     try std.testing.expectEqual(@as(usize, 0), provider.steps);
+    try host.poll(13);
+    try std.testing.expectEqual(@as(usize, 1), fixture.fragment_count);
+    try std.testing.expectEqual(@as(u8, 2), fixture.captured[8]);
+    try std.testing.expectEqual(@as(usize, 1), provider.steps);
 }
 
-test "smp: secure and configure_security are Busy while a job runs" {
+test "smp: start_security is Busy while a job runs" {
     var fixture: Fixture = .{};
     var provider: smp.TestCrypto = .{ .counter = 1 };
     var host = Host.init(fixture.transport());
@@ -1979,38 +2643,36 @@ test "smp: secure and configure_security are Busy while a job runs" {
     host.security = smp.Session.init(provider.config(), false, @splat(0), @splat(1));
     try host.security.?.receive(&.{ 1, 3, 0, 8, 16, 0, 0 }, fixture.clock_ms);
     try std.testing.expectEqual(smp.State.key_pair, host.security.?.state);
-    try std.testing.expectError(error.Busy, host.secure());
+    try std.testing.expectError(error.Busy, host.start_security());
     try std.testing.expectError(error.Busy, host.configure_security(provider.config()));
     try host.security.?.step(host.smp_clock());
     const point = (try std.crypto.ecc.P256.basePoint.mul(@as([31]u8, @splat(0)) ++ [1]u8{2}, .big)).toUncompressedSec1();
     try host.security.?.receive(&([1]u8{0x0c} ++ smp.crypto.reverse(32, point[1..33].*) ++ smp.crypto.reverse(32, point[33..65].*)), fixture.clock_ms);
     try std.testing.expectEqual(smp.State.dhkey, host.security.?.state);
-    try std.testing.expectError(error.Busy, host.secure());
+    try std.testing.expectError(error.Busy, host.start_security());
     try std.testing.expectError(error.Busy, host.configure_security(provider.config()));
     try std.testing.expectEqual(@as(usize, 1), provider.steps);
 }
 
-test "host: an outer poll rechecks for a job started inside service_security" {
-    var fixture: Fixture = .{ .capture_only = true };
-    var provider: smp.TestCrypto = .{ .counter = 1 };
+test "host: job starts during dispatch while a security reply stays in flight" {
+    var fixture: Fixture = .{ .capture_only = true, .capture_ack = false };
+    var provider: smp.TestCrypto = .{ .counter = 1, .steps_per_job = 3 };
     var host = Host.init(fixture.transport());
     host.connection = 7;
-    host.command_credits = 1;
     host.acl_capacity = 1;
     host.acl_credits = 1;
     host.security = smp.Session.init(provider.config(), false, @splat(0), @splat(1));
-    host.ltk_request = .{ .handle = 7, .valid = false };
-    // The LTK Negative Reply's command wait handles the request before its
-    // own reply arrives. The outer receive then sees the response's ACL ack.
+    host.security_command = .{ .epoch = host.connection_epoch, .request = .{ .ltk_reply = false } };
     try fixture.enqueue(.acl, &.{ 7, 0x20, 11, 0, 7, 0, 6, 0, 1, 3, 0, 8, 16, 0, 0 });
     try host.poll(150);
-    try std.testing.expectEqual(@as(u32, 1), host.negative_ltk_replies);
+    try std.testing.expect(host.command_slot == .submitted);
     try std.testing.expectEqual(@as(usize, 1), fixture.fragment_count);
     try std.testing.expectEqual(smp.State.key_pair, host.security.?.state);
     try std.testing.expectEqual(@as(usize, 0), provider.steps);
+    try host.poll(150);
     try std.testing.expectEqual(@as(u32, 0), fixture.last_receive_timeout);
-    try std.testing.expectError(error.Timeout, host.poll(150));
     try std.testing.expectEqual(@as(usize, 1), provider.steps);
+    try std.testing.expectEqual(@as(u32, 1), host.negative_ltk_replies);
 }
 
 test "host: secure keeps waiting after a job reply renews the SMP deadline" {
@@ -2043,7 +2705,7 @@ test "host: secure keeps waiting after a job reply renews the SMP deadline" {
     try std.testing.expectEqual(smp.State.failed, host.security.?.state);
 }
 
-test "host: ACL credit at the SMP deadline cannot send or renew an expired response" {
+test "host: credit after the SMP deadline fails with Timeout and sends nothing" {
     var fixture: Fixture = .{ .capture_only = true };
     var provider: smp.TestCrypto = .{ .counter = 1, .steps_per_job = 2 };
     var host = Host.init(fixture.transport());
@@ -2052,11 +2714,11 @@ test "host: ACL credit at the SMP deadline cannot send or renew an expired respo
     host.security = smp.Session.init(provider.config(), false, @splat(0), @splat(1));
     try host.security.?.receive(&.{ 1, 3, 0, 8, 16, 0, 0 }, fixture.clock_ms);
     const deadline = host.security.?.deadline;
-    fixture.clock_ms = deadline - 1;
-    try fixture.enqueue_packet(.event, &.{ 0x13, 5, 1, 7, 0, 1, 0 }, true);
+    fixture.clock_ms = deadline;
+    try fixture.enqueue(.event, &.{ 0x13, 5, 1, 7, 0, 1, 0 });
 
-    try std.testing.expectError(error.Timeout, host.poll(13));
-    try std.testing.expectEqual(@as(usize, 1), fixture.yielding_receives);
+    try host.poll(13);
+    try std.testing.expectError(error.Timeout, host.start_security());
     try std.testing.expectEqual(@as(usize, 0), fixture.fragment_count);
     try std.testing.expectEqual(smp.State.timed_out, host.security.?.state);
     try std.testing.expectEqual(deadline, host.security.?.deadline);
@@ -2072,10 +2734,11 @@ test "host: an LTK Request waiting for command credit rejects an expired key" {
     host.security.?.state = .encryption;
     host.security.?.deadline = fixture.clock_ms + 1;
     host.security.?.derived.ltk = test_bond.ltk;
-    host.ltk_request = .{ .handle = 7, .valid = true };
+    host.security_command = .{ .epoch = host.connection_epoch, .request = .{ .ltk_reply = true } };
     try fixture.enqueue_packet(.event, &.{ 0x0e, 3, 1, 0, 0 }, true);
 
-    try host.service_security();
+    try host.poll(1);
+    try host.poll(1);
     try std.testing.expectEqual(@as(usize, 1), fixture.yielding_receives);
     try std.testing.expectEqual(@as(usize, 1), fixture.commands);
     try std.testing.expectEqualSlices(u8, &.{ 0x1b, 0x20, 2, 7, 0 }, fixture.last_command[0..fixture.last_command_len]);
@@ -2095,7 +2758,9 @@ test "host: LE Enable Encryption does not submit a key that expires during its c
     host.security.?.start_encryption = true;
     try fixture.enqueue_packet(.event, &.{ 0x0e, 3, 1, 0, 0 }, true);
 
-    try std.testing.expectError(error.Timeout, host.service_security());
+    host.queue_encryption();
+    try host.poll(1);
+    try std.testing.expectError(error.SecurityFailed, host.poll(1));
     try std.testing.expectEqual(@as(usize, 1), fixture.yielding_receives);
     try std.testing.expectEqual(@as(usize, 0), fixture.commands);
     try std.testing.expectEqual(smp.State.timed_out, host.security.?.state);
@@ -2147,16 +2812,2304 @@ test "host: a key command waiting for credit is discarded when the handle is reu
         host.security.?.derived.ltk = test_bond.ltk;
         if (central) {
             host.security.?.start_encryption = true;
-        } else host.ltk_request = .{ .handle = 7, .valid = true };
+        } else host.security_command = .{ .epoch = host.connection_epoch, .request = .{ .ltk_reply = true } };
         try fixture.enqueue(.event, &.{ 5, 4, 0, 7, 0, 0x13 });
         try fixture.enqueue(.event, &.{ 0x3e, 19, 1, 0, 7, 0, 1, 0, 1, 2, 3, 4, 5, 6, 24, 0, 0, 0, 0, 1, 0 });
         try fixture.enqueue_packet(.event, &.{ 0x0e, 3, 1, 0, 0 }, true);
 
-        if (central) {
-            try std.testing.expectError(error.Disconnected, host.service_security());
-        } else try host.service_security();
+        host.queue_encryption();
+        try host.poll(1);
+        try host.poll(1);
+        try host.poll(1);
         try std.testing.expectEqual(@as(?u16, 7), host.connection);
         try std.testing.expectEqual(@as(usize, 1), fixture.yielding_receives);
         try std.testing.expectEqual(@as(usize, 0), fixture.commands);
+    }
+}
+
+const test_peer: Advertisement = .{ .event_type = 0, .address_type = 0, .address = .{ 1, 2, 3, 4, 5, 6 }, .rssi = 0, .len = 0, .bytes = @splat(0) };
+const test_link = [21]u8{ 0x3e, 19, 1, 0, 7, 0, 1, 0, 1, 2, 3, 4, 5, 6, 24, 0, 0, 0, 0, 1, 0 };
+const test_disconnect = [_]u8{ 5, 4, 0, 7, 0, 0x13 };
+const test_ltk = [_]u8{ 0x3e, 13, 5, 7, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+const test_credit = [_]u8{ 0x13, 5, 1, 7, 0, 1, 0 };
+const test_hardware_error = [_]u8{ 0x10, 1, 0xed };
+
+test "host: connection parameters outside the spec are refused" {
+    var fixture: Fixture = .{};
+    var host = Host.init(fixture.transport());
+    const invalid = [_]ConnectionParameters{
+        .{ .interval_min = 5, .interval_max = 40, .latency = 0, .supervision_timeout = 256 },
+        .{ .interval_min = 6, .interval_max = 3201, .latency = 0, .supervision_timeout = 3200 },
+        .{ .interval_min = 40, .interval_max = 39, .latency = 0, .supervision_timeout = 256 },
+        .{ .interval_min = 6, .interval_max = 8, .latency = 500, .supervision_timeout = 3200 },
+        .{ .interval_min = 6, .interval_max = 8, .latency = 0, .supervision_timeout = 9 },
+        .{ .interval_min = 6, .interval_max = 8, .latency = 0, .supervision_timeout = 3201 },
+        .{ .interval_min = 6, .interval_max = 8, .latency = 4, .supervision_timeout = 10 },
+    };
+    for (invalid) |parameters| {
+        try std.testing.expectError(error.InvalidParameters, host.connect_address(test_peer, 100, parameters));
+        try std.testing.expectError(error.InvalidParameters, host.connect_named("peer", 100, parameters));
+    }
+    try std.testing.expectEqual(@as(usize, 0), fixture.commands);
+    try std.testing.expectEqual(@as(usize, 0), fixture.receive_calls);
+}
+
+test "host: default connection parameters are unchanged" {
+    var fixture: Fixture = .{};
+    var host = Host.init(fixture.transport());
+    try host.connect_address(test_peer, 100, .default);
+    try std.testing.expectEqualSlices(u8, &.{ 0x18, 0, 0x28, 0, 0, 0, 0, 1, 0, 0, 0, 0 }, fixture.last_command[16..28]);
+}
+
+test "identity: random-static identity changes own-address fields and SMP inputs" {
+    var fixture: Fixture = .{};
+    var host = Host.init(fixture.transport());
+    const address: [6]u8 = .{ 1, 3, 5, 7, 9, 0xd0 };
+    host.identity = .{ .random_static = address };
+    try host.initialize();
+    try std.testing.expectEqualSlices(u16, &.{ 0x0c03, 0x2005 }, fixture.command_trace[0..2]);
+    try std.testing.expectEqual(address, fixture.random_address.?);
+    try host.configure_security(UnusedCrypto.config);
+    try host.configure_advertising("random");
+    try host.connect_named("H2-PEER", 100, .default);
+    try std.testing.expectEqual(@as(u8, 1), fixture.adv_address_type);
+    try std.testing.expectEqual(@as(u8, 1), fixture.scan_address_type);
+    try std.testing.expectEqual(@as(u8, 1), fixture.connection_address_type);
+    try std.testing.expectEqual([1]u8{1} ++ smp.crypto.reverse(6, address), host.security.?.local);
+    try std.testing.expectEqual([1]u8{0} ++ smp.crypto.reverse(6, test_peer.address), host.security.?.peer);
+    try host.disconnect();
+    try fixture.enqueue(.event, &test_link);
+    try host.poll(1);
+    try std.testing.expect(!host.security.?.central);
+    try std.testing.expectEqual([1]u8{1} ++ smp.crypto.reverse(6, address), host.security.?.local);
+}
+
+test "host: an unexpected valid-length Command Complete restores a credit and changes nothing else" {
+    var fixture: Fixture = .{};
+    var host = Host.init(fixture.transport());
+    host.command_slot = .{ .submitted = .{ .opcode = 0x200c, .owner = .host, .deadline = 6000, .effect = .scan_off } };
+    host.command_credits = 0;
+    host.connection = 7;
+    host.named_scan = .off_submitted;
+    const slot = host.command_slot;
+    const epoch = host.connection_epoch;
+    try fixture.enqueue(.event, &.{ 0x0e, 4, 1, 0xff, 0xff, 0 });
+    try std.testing.expectError(error.InvalidPacket, host.poll(1));
+    try std.testing.expectEqual(@as(u8, 1), host.command_credits);
+    try std.testing.expectEqualDeep(slot, host.command_slot);
+    try std.testing.expectEqual(@as(?u16, 7), host.connection);
+    try std.testing.expectEqual(epoch, host.connection_epoch);
+    try std.testing.expectEqual(Scan.off_submitted, host.named_scan);
+    try std.testing.expect(host.last_packet == null and host.lost.count() == 0);
+    try std.testing.expectEqual(@as(usize, 1), fixture.delivered);
+}
+
+test "host: every command complete and status sets the credits" {
+    var fixture: Fixture = .{};
+    var host = Host.init(fixture.transport());
+    try fixture.enqueue(.event, &.{ 0x0e, 3, 2, 0, 0 });
+    try fixture.enqueue(.event, &.{ 0x0f, 4, 0, 3, 0, 0 });
+    try fixture.enqueue(.event, &.{ 0x0f, 4, 0, 4, 9, 0x10 });
+    try host.poll(1);
+    try std.testing.expectEqual(@as(u8, 2), host.command_credits);
+    try host.poll(1);
+    try std.testing.expectEqual(@as(u8, 3), host.command_credits);
+    try std.testing.expectError(error.InvalidPacket, host.poll(1));
+    try std.testing.expectEqual(@as(u8, 4), host.command_credits);
+    try std.testing.expectEqual(@as(usize, 3), fixture.delivered);
+}
+
+test "host: no command is sent without a credit" {
+    var fixture: Fixture = .{};
+    var host = Host.init(fixture.transport());
+    host.command_credits = 0;
+    try std.testing.expectError(error.Timeout, host.initialize());
+    try std.testing.expectEqual(@as(usize, 0), fixture.commands);
+}
+
+fn failed_send(err: HCI_Transport.Error) !void {
+    var fixture: Fixture = .{ .capture_only = true, .capture_ack = false, .acl_error = err, .command_error = err };
+    var host = Host.init(fixture.transport());
+    host.connection = 7;
+    host.acl_capacity = 1;
+    host.acl_credits = 1;
+    try host.queue_frame(4, &.{ 0x52, 1, 0, 3 }, .{}, false, 0);
+    const transient = err == error.Busy or err == error.Timeout;
+    if (transient) {
+        try std.testing.expect(!try host.send_command(0x200c, &.{ 0, 0 }, .foreground, .none));
+        try host.flush();
+    } else {
+        try std.testing.expectError(err, host.send_command(0x200c, &.{ 0, 0 }, .foreground, .none));
+        try std.testing.expectError(err, host.flush());
+    }
+    try std.testing.expectEqual(@as(u8, 1), host.command_credits);
+    try std.testing.expectEqual(@as(u16, 1), host.acl_credits);
+    try std.testing.expect(host.command_slot == .free);
+    try std.testing.expectEqual(@as(u4, 1), host.tx_count);
+    try std.testing.expectEqual(@as(usize, 0), fixture.commands);
+    try std.testing.expectEqual(@as(usize, 0), fixture.fragment_count);
+    try host.flush();
+    try std.testing.expectEqual(@as(usize, 1), fixture.fragment_count);
+}
+
+fn unsupported_command(fixture: *Fixture, data: []const u8) HCI_Transport.Error!bool {
+    _ = fixture;
+    _ = data;
+    return true;
+}
+
+const Reorder = enum(u16) {
+    disconnect = 0x0406,
+    cancel = 0x200e,
+    encrypt = 0x2019,
+    ltk = 0x201a,
+    negative_ltk = 0x201b,
+    advertise = 0x200a,
+
+    fn hook(comptime kind: Reorder, comptime event_first: bool, comptime intervening: bool) *const fn (*Fixture, []const u8) HCI_Transport.Error!bool {
+        return struct {
+            fn send(fixture: *Fixture, data: []const u8) HCI_Transport.Error!bool {
+                const opcode = read16(data);
+                if (kind == .cancel and opcode == 0x200d) {
+                    try fixture.enqueue(.event, &.{ 0x0f, 4, 0, 1, 0x0d, 0x20 });
+                    return true;
+                }
+                if (opcode != @backingInt(kind)) return false;
+                var connection = test_link;
+                if (kind == .cancel) connection[6] = 0;
+                const explaining: []const u8 = switch (kind) {
+                    .advertise, .cancel => &connection,
+                    else => &test_disconnect,
+                };
+                if (event_first) try fixture.enqueue(.event, explaining);
+                switch (kind) {
+                    .disconnect, .encrypt => try fixture.enqueue(.event, &.{ 0x0f, 4, 2, 1, data[0], data[1] }),
+                    else => try fixture.enqueue(.event, &.{ 0x0e, 4, 1, data[0], data[1], 0x0c }),
+                }
+                if (intervening) try fixture.enqueue(.event, &.{ 5, 1, 0 });
+                if (!event_first) try fixture.enqueue(.event, explaining);
+                return true;
+            }
+        }.send;
+    }
+
+    fn run(comptime kind: Reorder, comptime event_first: bool, comptime intervening: bool) !void {
+        var fixture: Fixture = .{ .on_command = hook(kind, event_first, intervening) };
+        var host = Host.init(fixture.transport());
+        switch (kind) {
+            .disconnect => {
+                host.connection = 7;
+                try host.disconnect();
+                try std.testing.expectEqual(@as(?u16, null), host.connection);
+            },
+            .cancel => {
+                try host.connect_address(test_peer, 1, .default);
+                try std.testing.expectEqual(@as(?u16, 7), host.connection);
+                try std.testing.expectEqualSlices(u16, &.{ 0x200d, 0x200e }, fixture.command_trace[0..fixture.commands]);
+            },
+            .advertise => {
+                host.server = try gatt.Server.init("test");
+                try std.testing.expectError(error.Busy, host.resume_advertising());
+                try std.testing.expectEqual(@as(?u16, 7), host.connection);
+            },
+            .encrypt, .ltk, .negative_ltk => {
+                host.connection = 7;
+                if (kind != .negative_ltk) {
+                    host.security = smp.Session.init(UnusedCrypto.config, kind == .encrypt, @splat(0), test_bond.peer);
+                    try std.testing.expect(host.security.?.restore(test_bond));
+                }
+                if (kind == .encrypt) {
+                    try host.start_security();
+                } else {
+                    try fixture.enqueue(.event, &test_ltk);
+                    try host.poll(1);
+                }
+                try host.poll(1);
+                if (event_first) try host.poll(1);
+                try std.testing.expect(host.security_outcome == null);
+                try std.testing.expectEqual(@as(?u16, null), host.connection);
+            },
+        }
+        try std.testing.expect(host.command_slot == .free);
+        const extra: usize = switch (kind) {
+            .cancel, .ltk, .negative_ltk => 1,
+            else => 0,
+        };
+        try std.testing.expectEqual(2 + extra + @as(usize, @intFromBool(intervening)), fixture.delivered);
+    }
+};
+
+test "host: an intervening malformed packet does not end the drain" {
+    inline for (std.enums.values(Reorder)) |member| try member.run(false, true);
+}
+
+test "host: Busy send errors restore command and ACL credits" {
+    try failed_send(error.Busy);
+}
+
+test "host: Timeout send errors restore command and ACL credits" {
+    try failed_send(error.Timeout);
+}
+
+test "host: TransportFailed send errors restore command and ACL credits" {
+    try failed_send(error.TransportFailed);
+}
+
+test "host: ReceiveOverflow send errors restore command and ACL credits" {
+    try failed_send(error.ReceiveOverflow);
+}
+
+test "host: InvalidPacket send errors restore command and ACL credits" {
+    try failed_send(error.InvalidPacket);
+}
+
+test "host: NoBuffer send errors restore command and ACL credits" {
+    try failed_send(error.NoBuffer);
+}
+
+test "host: NotEnabled send errors restore command and ACL credits" {
+    try failed_send(error.NotEnabled);
+}
+
+test "host: drain before CommandFailed: Disconnect, event first" {
+    try Reorder.disconnect.run(true, false);
+}
+
+test "host: drain before CommandFailed: Disconnect, status first" {
+    try Reorder.disconnect.run(false, false);
+}
+
+test "host: drain before CommandFailed: LE Create Connection Cancel, event first" {
+    try Reorder.cancel.run(true, false);
+}
+
+test "host: drain before CommandFailed: LE Create Connection Cancel, status first" {
+    try Reorder.cancel.run(false, false);
+}
+
+test "host: drain before CommandFailed: LE Enable Encryption, event first" {
+    try Reorder.encrypt.run(true, false);
+}
+
+test "host: drain before CommandFailed: LE Enable Encryption, status first" {
+    try Reorder.encrypt.run(false, false);
+}
+
+test "host: drain before CommandFailed: LTK Request Reply, event first" {
+    try Reorder.ltk.run(true, false);
+}
+
+test "host: drain before CommandFailed: LTK Request Reply, status first" {
+    try Reorder.ltk.run(false, false);
+}
+
+test "host: drain before CommandFailed: LTK Request Negative Reply, event first" {
+    try Reorder.negative_ltk.run(true, false);
+}
+
+test "host: drain before CommandFailed: LTK Request Negative Reply, status first" {
+    try Reorder.negative_ltk.run(false, false);
+}
+
+test "host: drain before CommandFailed: Set Advertising Enable, event first" {
+    try Reorder.advertise.run(true, false);
+}
+
+test "host: drain before CommandFailed: Set Advertising Enable, status first" {
+    try Reorder.advertise.run(false, false);
+}
+
+fn init_bonded_host(fixture: *Fixture, central: bool) !Host {
+    var host = Host.init(fixture.transport());
+    host.connection = 7;
+    host.central = central;
+    host.security = smp.Session.init(UnusedCrypto.config, central, @splat(0), test_bond.peer);
+    try std.testing.expect(host.security.?.restore(test_bond));
+    return host;
+}
+
+test "host: start_security returns after one SMP pass, and secure equals start_security plus its wait" {
+    var first: Fixture = .{ .encryption_status = 0 };
+    var split = try init_bonded_host(&first, true);
+    try split.start_security();
+    try std.testing.expectEqual(@as(usize, 0), first.receive_calls);
+    try std.testing.expectEqual(@as(usize, 1), first.commands);
+    try std.testing.expectEqual(@as(u64, 1000), first.clock_ms);
+    try std.testing.expect(split.command_slot == .submitted);
+    try std.testing.expectError(error.Busy, split.start_security());
+    try split.secure();
+
+    var second: Fixture = .{ .encryption_status = 0 };
+    var combined = try init_bonded_host(&second, true);
+    try combined.secure();
+    try std.testing.expectEqual(first.commands, second.commands);
+    try std.testing.expectEqual(first.delivered, second.delivered);
+    try std.testing.expectEqual(split.security.?.state, combined.security.?.state);
+    try std.testing.expect(split.security.?.encrypted and combined.security.?.encrypted);
+}
+
+test "host: start_security returns without waiting on every path with zero credit" {
+    for ([_]bool{ false, true }) |central| {
+        for ([_]bool{ false, true }) |bonded| {
+            var fixture: Fixture = .{};
+            var host = try init_bonded_host(&fixture, central);
+            if (!bonded) host.security.?.bonded = false;
+            host.command_credits = 0;
+            try host.start_security();
+            try std.testing.expectEqual(@as(usize, 0), fixture.receive_calls);
+            try std.testing.expectEqual(@as(usize, 0), fixture.commands);
+            try std.testing.expectEqual(@as(usize, 0), fixture.fragment_count);
+            if (central and bonded)
+                try std.testing.expect(host.security_command.?.request == .enable_encryption)
+            else
+                try std.testing.expectEqual(@as(u8, if (central) 1 else 0x0b), host.security.?.peek().?.bytes[0]);
+        }
+    }
+}
+
+fn pending_pairing(central: bool, fixture: *Fixture) !Host {
+    var host = try init_bonded_host(fixture, central);
+    host.security.?.bonded = false;
+    host.acl_capacity = 1;
+    return host;
+}
+
+test "host: zero ACL credit then credit on a later poll sends the request once" {
+    var fixture: Fixture = .{ .capture_only = true };
+    var host = try pending_pairing(true, &fixture);
+    try host.start_security();
+    try std.testing.expectEqual(@as(u3, 1), host.security.?.queued);
+    try fixture.enqueue(.event, &test_credit);
+    try host.poll(1);
+    try host.poll(1); // ACL completion
+    try std.testing.expectEqual(@as(usize, 1), fixture.fragment_count);
+    try std.testing.expectEqual(@as(u8, 1), fixture.captured[8]);
+    try std.testing.expectEqual(@as(u3, 0), host.security.?.queued);
+    try std.testing.expectEqual(@as(usize, 2), fixture.delivered);
+}
+
+test "host: a transient send failure re-sends the request" {
+    for ([_]HCI_Transport.Error{ error.Busy, error.Timeout }) |failure| {
+        var fixture: Fixture = .{ .capture_only = true, .capture_ack = false, .acl_error = failure };
+        var host = try pending_pairing(false, &fixture);
+        host.acl_credits = 1;
+        try host.start_security();
+        try std.testing.expectEqual(@as(u3, 1), host.security.?.queued);
+        try std.testing.expectEqual(@as(u16, 1), host.acl_credits);
+        try std.testing.expectError(error.Timeout, host.poll(1));
+        try std.testing.expectEqual(@as(usize, 1), fixture.fragment_count);
+        try std.testing.expectEqual(@as(u8, 0x0b), fixture.captured[8]);
+    }
+}
+
+test "host: a locally started Pairing Request or Security Request queued behind a Pairing Failed is sent after it, across a credit wait and a transient send failure" {
+    for ([_]bool{ false, true }) |central| {
+        var fixture: Fixture = .{ .capture_only = true, .acl_error = error.Busy };
+        var host = try pending_pairing(central, &fixture);
+        try host.security.?.receive(&.{0xff}, fixture.clock_ms);
+        try host.start_security();
+        try std.testing.expectEqual(@as(u3, 2), host.security.?.queued);
+        try fixture.enqueue(.event, &test_credit);
+        try host.poll(1);
+        try std.testing.expectEqual(@as(u3, 2), host.security.?.queued);
+        try std.testing.expectEqual(@as(usize, 0), fixture.fragment_count);
+        try host.poll(1);
+        try host.poll(1);
+        try std.testing.expectEqual(@as(usize, 2), fixture.fragment_count);
+        try std.testing.expectEqual(@as(u8, 5), fixture.fragments[0][8]);
+        try std.testing.expectEqual(@as(u8, if (central) 1 else 0x0b), fixture.fragments[1][8]);
+    }
+}
+
+test "host: a PDU accepted before the deadline whose send returns after it expires the procedure" {
+    var fixture: Fixture = .{ .capture_only = true, .capture_ack = false, .send_delay = 2 };
+    var host = try pending_pairing(true, &fixture);
+    try host.start_security();
+    const deadline = host.security.?.deadline;
+    fixture.clock_ms = deadline - 1;
+    host.acl_credits = 1;
+    try std.testing.expectError(error.Timeout, host.poll(0));
+    try std.testing.expectEqual(@as(usize, 1), fixture.fragment_count);
+    try std.testing.expectEqual(deadline + 1, fixture.clock_ms);
+    try std.testing.expectEqual(deadline, host.security.?.deadline);
+    try std.testing.expectEqual(smp.State.timed_out, host.security.?.state);
+}
+
+test "host: a PDU whose send returns before the deadline renews it" {
+    var fixture: Fixture = .{ .capture_only = true, .capture_ack = false, .send_delay = 1 };
+    var host = try pending_pairing(true, &fixture);
+    try host.start_security();
+    const deadline = host.security.?.deadline;
+    fixture.clock_ms = deadline - 2;
+    host.acl_credits = 1;
+    try std.testing.expectError(error.Timeout, host.poll(0));
+    try std.testing.expectEqual(@as(usize, 1), fixture.fragment_count);
+    try std.testing.expectEqual(deadline - 1 + 30_000, host.security.?.deadline);
+    try std.testing.expectEqual(smp.State.response, host.security.?.state);
+}
+
+test "host: a frame's fragments stay contiguous across passes, Busy and Timeout" {
+    var fixture: Fixture = .{ .capture_only = true, .capture_ack = false };
+    var host = try pending_pairing(false, &fixture);
+    host.acl_credits = 1;
+    try host.send_fixed(6, &([1]u8{0x0c} ++ @as([64]u8, @splat(0x31))));
+    try std.testing.expectError(error.Timeout, host.poll(0));
+    try std.testing.expectEqual(@as(usize, 27), host.tx_current.?.offset);
+    try host.start_security();
+    try host.send_fixed(4, &.{0x13});
+    for ([_]HCI_Transport.Error{ error.Busy, error.Timeout }) |err| {
+        host.acl_credits = 1;
+        fixture.acl_error = err;
+        try std.testing.expectError(error.Timeout, host.poll(0));
+        try std.testing.expectEqual(@as(usize, 27), host.tx_current.?.offset);
+        try std.testing.expectEqual(@as(u16, 1), host.acl_credits);
+    }
+    for (0..3) |_| {
+        try fixture.enqueue(.event, &test_credit);
+        // Previous retained credit is withheld by the fake until the next poll.
+        host.acl_credits = 0;
+        try host.poll(1);
+    }
+    try std.testing.expectEqual(@as(usize, 4), fixture.fragment_count);
+    try std.testing.expectEqual(@as(u16, 7), read16(&fixture.fragments[0]));
+    try std.testing.expectEqual(@as(u16, 0x1007), read16(&fixture.fragments[1]));
+    try std.testing.expectEqual(@as(u16, 0x1007), read16(&fixture.fragments[2]));
+    try std.testing.expectEqual(@as(u8, 0x0b), fixture.fragments[3][8]);
+    try std.testing.expectEqual(@as(u4, 1), host.tx_count);
+}
+
+test "host: a full run of notifications still leaves room for an ATT response" {
+    var fixture: Fixture = .{ .capture_only = true, .capture_ack = false };
+    var host = try pending_pairing(false, &fixture);
+    host.server = try gatt.Server.init("test");
+    host.server.?.subscribed = true;
+    for (0..host.tx.len) |_| {
+        fixture.clock_ms += 1000;
+        try host.tick();
+    }
+    try std.testing.expectEqual(@as(usize, host.tx.len - 1), host.tx_count);
+    try fixture.acl_response(&.{ 0x0a, gatt.value_handle, 0 }, false);
+    try host.poll(1);
+    try std.testing.expectEqual(@as(usize, host.tx.len), host.tx_count);
+    try std.testing.expectEqual(@as(u8, 0x0b), host.tx[host.tx_count - 1].bytes[4]);
+}
+
+test "host: write without response waits for its frame and gives back-pressure" {
+    var fixture: Fixture = .{ .capture_only = true, .capture_ack = false };
+    var host = try pending_pairing(true, &fixture);
+    try fixture.enqueue(.event, &test_credit);
+    try host.write(1, "x", true);
+    try std.testing.expectEqual(@as(usize, 1), fixture.fragment_count);
+    try std.testing.expectEqualSlices(u8, &.{ 0x52, 1, 0, 'x' }, fixture.captured[8..fixture.captured_len]);
+    try std.testing.expectEqual(@as(usize, 1), fixture.delivered);
+}
+
+fn wait_own_frame(host: *Host, notify: bool) !void {
+    if (notify) {
+        try std.testing.expect(try host.notify());
+    } else try host.write(1, "x", true);
+}
+
+test "host: a notify or write past its deadline removes its queued frame" {
+    for ([_]bool{ false, true }) |notify| {
+        var fixture: Fixture = .{ .capture_only = true, .capture_ack = false };
+        var host = try pending_pairing(false, &fixture);
+        host.server = try gatt.Server.init("test");
+        host.server.?.subscribed = true;
+        try std.testing.expectError(error.Timeout, wait_own_frame(&host, notify));
+        try std.testing.expectEqual(@as(u4, 0), host.tx_count);
+        try fixture.enqueue(.event, &test_credit);
+        try host.poll(1);
+        try std.testing.expectEqual(@as(usize, 0), fixture.fragment_count);
+    }
+}
+
+test "host: notify and write without response left by a fatal or local error remove their queued frame" {
+    for ([_]bool{ false, true }) |notify| {
+        var fixture: Fixture = .{ .capture_only = true, .capture_ack = false };
+        var host = try pending_pairing(false, &fixture);
+        host.server = try gatt.Server.init("test");
+        host.server.?.subscribed = true;
+        try fixture.enqueue(.event, &test_hardware_error);
+        try std.testing.expectError(error.HardwareError, wait_own_frame(&host, notify));
+        var extra = test_link;
+        for (0..3) |i| {
+            extra[4] = @intCast(8 + i);
+            try fixture.enqueue(.event, &extra);
+        }
+        host.command_credits = 0;
+        try std.testing.expectError(error.NoBuffer, wait_own_frame(&host, notify));
+        try std.testing.expectEqual(@as(usize, 4), fixture.delivered);
+        try std.testing.expectEqual(@as(u4, 0), host.tx_count);
+        try fixture.enqueue(.event, &test_credit);
+        try host.poll(1);
+        try std.testing.expectEqual(@as(usize, 0), fixture.fragment_count);
+    }
+}
+
+test "host: an ATT exchange left early after its request went out times the bearer out and skips the late response" {
+    var fixture: Fixture = .{ .capture_only = true, .capture_ack = false };
+    var host = try pending_pairing(true, &fixture);
+    host.acl_credits = 1;
+    try fixture.enqueue(.event, &test_hardware_error);
+    try std.testing.expectError(error.HardwareError, host.write(1, "x", false));
+    try std.testing.expect(host.att_timed_out);
+    try fixture.acl_response(&.{0x13}, false);
+    try std.testing.expectError(error.InvalidPacket, host.poll(1));
+    try std.testing.expectError(error.Timeout, host.write(1, "x", false));
+    try std.testing.expectEqual(@as(usize, 1), fixture.fragment_count);
+    try std.testing.expectEqual(@as(usize, 2), fixture.delivered);
+}
+
+test "host: a number of completed packets event with one bad entry changes no credit" {
+    var fixture: Fixture = .{};
+    var host = try pending_pairing(true, &fixture);
+    for ([_][11]u8{
+        .{ 0x13, 9, 2, 7, 0, 1, 0, 0, 0xf0, 0, 0 },
+        .{ 0x13, 9, 2, 7, 0, 1, 0, 7, 0, 1, 0 },
+    }) |packets| {
+        try fixture.enqueue(.event, &packets);
+        try std.testing.expectError(error.InvalidPacket, host.poll(1));
+        try std.testing.expectEqual(@as(u16, 0), host.acl_credits);
+    }
+    try std.testing.expectEqual(@as(usize, 2), fixture.delivered);
+}
+
+test "host: encryption change with a reserved value is skipped" {
+    var fixture: Fixture = .{};
+    var host = try init_bonded_host(&fixture, false);
+    try fixture.enqueue(.event, &.{ 8, 4, 0, 7, 0, 2 });
+    try std.testing.expectError(error.InvalidPacket, host.poll(1));
+    try std.testing.expect(host.last_encryption_enabled == null);
+    try std.testing.expect(host.security.?.bonded and !host.security.?.encrypted);
+    try std.testing.expectEqual(@as(usize, 1), fixture.delivered);
+}
+
+test "host: hardware error of the wrong length is skipped" {
+    var fixture: Fixture = .{};
+    var host = Host.init(fixture.transport());
+    try fixture.enqueue(.event, &.{ 0x10, 0 });
+    try std.testing.expectError(error.InvalidPacket, host.poll(0));
+    try fixture.enqueue(.event, &test_hardware_error);
+    try std.testing.expectError(error.HardwareError, host.poll(0));
+    try std.testing.expectEqual(@as(usize, 2), fixture.delivered);
+}
+
+test "host: a resolved identity link has no Session and start_security is Unsupported" {
+    for ([_]u8{ 2, 3 }) |address_type| {
+        var fixture: Fixture = .{};
+        var host = Host.init(fixture.transport());
+        try host.configure_security(UnusedCrypto.config);
+        var complete: [33]u8 = @splat(0);
+        complete[0..14].* = test_link[0..14].*;
+        complete[1] = 31;
+        complete[2] = 0x0a;
+        complete[7] = address_type;
+        complete[30] = 10;
+        try fixture.enqueue(.event, &complete);
+        try host.poll(1);
+        try std.testing.expectEqual(@as(?u16, 7), host.connection);
+        try std.testing.expect(host.security == null);
+        try std.testing.expectError(error.Unsupported, host.start_security());
+        try std.testing.expectEqual(@as(usize, 1), fixture.delivered);
+    }
+}
+
+test "host: connection complete with a reserved role, address type or handle changes no state" {
+    for ([_]bool{ false, true }) |enhanced| {
+        for ([_]usize{ 6, 7, 5 }) |invalid_index| {
+            var fixture: Fixture = .{};
+            var host = Host.init(fixture.transport());
+            var complete: [33]u8 = @splat(0);
+            complete[0..21].* = test_link;
+            if (enhanced) {
+                complete[1] = 31;
+                complete[2] = 0x0a;
+            }
+            complete[invalid_index] = 0x0f;
+            try fixture.enqueue(.event, complete[0 .. @as(usize, complete[1]) + 2]);
+            try std.testing.expectError(error.InvalidPacket, host.poll(1));
+            try std.testing.expect(host.connection == null and host.security == null and host.connection_status == null);
+            try std.testing.expectEqual(@as(u32, 0), host.peripheral_connections);
+            try std.testing.expectEqual(@as(usize, 0), host.untracked_count);
+            try std.testing.expectEqual(@as(usize, 1), fixture.delivered);
+        }
+    }
+}
+
+test "host: a full untracked list completes the event's other changes, counts a peripheral link, and returns NoBuffer" {
+    var fixture: Fixture = .{};
+    var host = try pending_pairing(true, &fixture);
+    host.command_credits = 0;
+    var extra = test_link;
+    for (0..3) |i| {
+        extra[4] = @intCast(8 + i);
+        try fixture.enqueue(.event, &extra);
+    }
+    try host.poll(1);
+    try host.poll(1);
+    try std.testing.expectError(error.NoBuffer, host.poll(1));
+    try std.testing.expectEqual(@as(u32, 3), host.peripheral_connections);
+    try std.testing.expectEqualSlices(u16, &.{ 8, 9 }, host.untracked[0..host.untracked_count]);
+    try std.testing.expectEqual(@as(usize, 3), fixture.delivered);
+    try std.testing.expectEqual(@as(?u16, 7), host.connection);
+}
+
+test "host: a failed disconnection complete leaves the link and its operations" {
+    var fixture: Fixture = .{};
+    var host = try pending_pairing(true, &fixture);
+    try host.start_security();
+    var failed = test_disconnect;
+    failed[2] = 2;
+    try fixture.enqueue(.event, &failed);
+    try host.poll(1);
+    try std.testing.expectEqual(@as(?u16, 7), host.connection);
+    try std.testing.expectEqual(@as(u3, 1), host.security.?.queued);
+    try std.testing.expectEqual(@as(usize, 1), fixture.delivered);
+}
+
+test "host: disconnection restores ACL credits and drops only the link's frames" {
+    var fixture: Fixture = .{};
+    var host = try pending_pairing(false, &fixture);
+    try host.start_security();
+    try host.send_fixed(4, &.{0x13});
+    host.named_scan = .off_owed;
+    host.command_credits = 0;
+    try fixture.enqueue(.event, &test_disconnect);
+    try host.poll(1);
+    try std.testing.expectEqual(host.acl_capacity, host.acl_credits);
+    try std.testing.expect(host.security == null and host.connection == null and host.tx_count == 0);
+    try std.testing.expectEqual(Scan.off_owed, host.named_scan);
+    try std.testing.expectEqual(@as(usize, 1), fixture.delivered);
+}
+
+test "host: reset is sent past other lost opcodes and empties them" {
+    var fixture: Fixture = .{};
+    var host = Host.init(fixture.transport());
+    host.lost.set(Host.opcode_index(0x200c).?);
+    try host.initialize();
+    try std.testing.expectEqual(@as(u16, 0x0c03), fixture.command_trace[0]);
+    try std.testing.expectEqual(@as(usize, 0), host.lost.count());
+}
+
+test "host: a lost command reply does not block reset or other opcodes" {
+    var fixture: Fixture = .{ .on_command = unsupported_command };
+    var host = Host.init(fixture.transport());
+    try std.testing.expectError(error.Timeout, host.scan(false));
+    try std.testing.expect(host.opcode_lost(0x200c));
+    try fixture.enqueue(.event, &.{ 0x0e, 3, 1, 0, 0 });
+    fixture.on_command = null;
+    _ = try host.command(0x1009, &.{});
+    try std.testing.expect(host.opcode_lost(0x200c));
+    try host.initialize();
+    try std.testing.expect(!host.opcode_lost(0x200c));
+}
+
+test "host: a foreground command retried without a poll after its opcode was lost goes out once the late reply comes" {
+    var fixture: Fixture = .{ .on_command = unsupported_command };
+    var host = Host.init(fixture.transport());
+    try std.testing.expectError(error.Timeout, host.scan(false));
+    try fixture.enqueue(.event, &.{ 0x0e, 4, 1, 0x0c, 0x20, 0x0c });
+    fixture.on_command = null;
+    try host.scan(false);
+    try std.testing.expectEqualSlices(u16, &.{ 0x200c, 0x200c }, fixture.command_trace[0..fixture.commands]);
+    try std.testing.expectEqual(@as(usize, 2), fixture.delivered);
+}
+
+const reset_complete = [_]u8{ 0x0e, 4, 1, 3, 0x0c, 0 };
+const nop = [_]u8{ 0x0e, 3, 1, 0, 0 };
+
+test "host: reset with a lost reset waits, then is busy, and a stale reset reply never completes a new one" {
+    var fixture: Fixture = .{ .on_command = unsupported_command };
+    var host = Host.init(fixture.transport());
+    try std.testing.expectError(error.Timeout, host.initialize());
+    try std.testing.expectError(error.Busy, host.initialize());
+    try std.testing.expectEqual(@as(usize, 1), fixture.commands);
+    try fixture.enqueue(.event, &reset_complete);
+    fixture.on_command = null;
+    try host.initialize();
+    try std.testing.expectEqual(@as(u16, 0x0c01), fixture.command_trace[1]);
+    try std.testing.expectEqual(@as(usize, 5), fixture.commands);
+}
+
+test "host: initialize meeting its lost reset's late reply continues its sequence and never returns ControllerReset" {
+    var fixture: Fixture = .{};
+    var host = try init_bonded_host(&fixture, false);
+    host.lost.set(Host.opcode_index(0x0c03).?);
+    try fixture.enqueue(.event, &reset_complete);
+    try host.initialize();
+    try std.testing.expect(host.connection == null and !host.controller_reset);
+    try std.testing.expectEqual(@as(u16, 0x0c01), fixture.command_trace[0]);
+    try std.testing.expectEqual(@as(usize, 5), fixture.delivered);
+}
+
+test "host: while a reset is in lost no command is sent, host work included, and a foreground command returns Busy at its deadline" {
+    var fixture: Fixture = .{};
+    var host = try init_bonded_host(&fixture, false);
+    host.lost.set(Host.opcode_index(0x0c03).?);
+    host.initiation = .{ .peer = test_peer, .host_owned = true, .phase = .{ .cancelling = false } };
+    host.named_scan = .off_owed;
+    host.untracked[0] = 8;
+    host.untracked_count = 1;
+    try std.testing.expectError(error.Timeout, host.poll(0));
+    try std.testing.expect(host.initiation.?.phase == .orphaned);
+    try std.testing.expect(host.named_scan == .off_owed);
+    try std.testing.expectEqual(@as(usize, 0), host.untracked_count);
+    const begin = fixture.clock_ms;
+    try std.testing.expectError(error.Busy, host.scan(false));
+    try std.testing.expectEqual(begin + procedure_timeout_ms, fixture.clock_ms);
+    try std.testing.expectEqual(@as(usize, 0), fixture.commands);
+}
+
+test "host: a reset command complete with no reset in the slot or lost is skipped" {
+    var fixture: Fixture = .{};
+    var host = try init_bonded_host(&fixture, false);
+    try fixture.enqueue(.event, &reset_complete);
+    try std.testing.expectError(error.InvalidPacket, host.poll(1));
+    try std.testing.expectEqual(@as(?u16, 7), host.connection);
+    try std.testing.expect(!host.controller_reset);
+    try std.testing.expectEqual(@as(usize, 1), fixture.delivered);
+}
+
+test "host: a lost reset's late command complete with the slot free, and with each other slot phase, ends every operation and poll reports ControllerReset once" {
+    const submitted: Submission = .{ .opcode = 0x201a, .owner = .{ .security = .{ .epoch = 0 } }, .deadline = 5000, .effect = .none };
+    for ([_]CommandSlot{ .free, .{ .submitted = submitted }, .{ .replied = .{ .len = 1, .bytes = @splat(0) } } }) |slot| {
+        var fixture: Fixture = .{};
+        var host = try init_bonded_host(&fixture, false);
+        host.lost.set(Host.opcode_index(0x0c03).?);
+        host.command_slot = slot;
+        host.command_credits = 0;
+        host.security.?.save_bond = true;
+        host.security_command = .{ .epoch = host.connection_epoch, .request = .{ .ltk_reply = true } };
+        host.security_outcome = .{ .epoch = host.connection_epoch, .err = error.StorageFailed, .state = .final };
+        host.initiation = .{ .peer = test_peer, .host_owned = true, .phase = .orphaned };
+        host.named_scan = .off_owed;
+        host.untracked[0] = 8;
+        host.untracked_count = 1;
+        try host.send_fixed(4, &.{0x13});
+        try fixture.enqueue(.event, &reset_complete);
+        try std.testing.expectError(error.ControllerReset, host.poll(1));
+        try std.testing.expectError(error.Timeout, host.poll(1));
+        try std.testing.expect(host.command_slot == .free and host.lost.count() == 0);
+        try std.testing.expect(host.connection == null and host.security == null and host.tx_count == 0);
+        try std.testing.expect(host.security_command == null and host.security_outcome == null);
+        try std.testing.expect(host.initiation == null and host.named_scan == .off and host.untracked_count == 0);
+        try std.testing.expectEqual(@as(usize, 1), fixture.delivered);
+    }
+}
+
+test "host: a controller reset dispatched in a procedure or command wait is returned by that entry point and never again by poll" {
+    for ([_]bool{ false, true }) |in_command| {
+        var fixture: Fixture = .{};
+        var host = try pending_pairing(false, &fixture);
+        host.lost.set(Host.opcode_index(0x0c03).?);
+        try fixture.enqueue(.event, &reset_complete);
+        if (in_command) {
+            try std.testing.expectError(error.ControllerReset, host.scan(false));
+        } else try std.testing.expectError(error.ControllerReset, host.write(1, "x", true));
+        try std.testing.expectError(error.Timeout, host.poll(1));
+        try std.testing.expectEqual(@as(usize, 1), fixture.delivered);
+        try std.testing.expectEqual(@as(usize, 0), fixture.commands);
+    }
+}
+
+test "host: a reset handed to the host by initialize's early exit resets the host when its reply comes" {
+    var fixture: Fixture = .{ .on_command = unsupported_command };
+    var host = try init_bonded_host(&fixture, false);
+    try fixture.enqueue(.event, &test_hardware_error);
+    try std.testing.expectError(error.HardwareError, host.initialize());
+    try std.testing.expect(host.command_slot.submitted.owner == .host);
+    try fixture.enqueue(.event, &reset_complete);
+    try std.testing.expectError(error.ControllerReset, host.poll(1));
+    try std.testing.expectEqual(@as(usize, 2), fixture.delivered);
+    try std.testing.expect(host.connection == null and host.command_slot == .free);
+}
+
+test "host: a hardware error in the pass that would report a final outcome, or an owed ControllerReset, is returned first and the report comes on the next pass" {
+    for ([_]bool{ false, true }) |reset| {
+        var fixture: Fixture = .{};
+        var host = try pending_pairing(false, &fixture);
+        if (reset) {
+            host.controller_reset = true;
+        } else host.owe_security(.{ .epoch = host.connection_epoch, .err = error.StorageFailed, .state = .final });
+        try fixture.enqueue(.event, &test_hardware_error);
+        try std.testing.expectError(error.HardwareError, host.poll(1));
+        try std.testing.expectError(if (reset) error.ControllerReset else error.StorageFailed, host.poll(1));
+        try std.testing.expectError(error.Timeout, host.poll(1));
+        try std.testing.expectEqual(@as(usize, 1), fixture.delivered);
+    }
+}
+
+test "host: a command left by a fatal or local error in its reply wait becomes host-owned, its late reply is dropped and the next command and Reset go out" {
+    for (Host.command_opcodes) |opcode| {
+        if (opcode == 0x0c03 or opcode == 0x2019 or opcode == 0x201a or opcode == 0x201b) continue;
+        for ([_]bool{ false, true }) |local| {
+            var fixture: Fixture = .{ .on_command = unsupported_command };
+            var host = Host.init(fixture.transport());
+            var store: FailingStore = .{ .fail_load = true };
+            try host.configure_security(store.config());
+            try fixture.enqueue(.event, if (local) &test_link else &test_hardware_error);
+            try std.testing.expectError(if (local) error.StorageFailed else error.HardwareError, host.foreground_command(opcode, &.{}, .normal));
+            try std.testing.expect(host.command_slot.submitted.owner == .host);
+            try fixture.enqueue(.event, &.{ 0x0e, 4, 1, @truncate(opcode), @truncate(opcode >> 8), 0x12 });
+            fixture.on_command = null;
+            _ = try host.command(0x1009, &.{});
+            try std.testing.expectEqual(@as(usize, 3), fixture.delivered);
+            try std.testing.expect(host.command_slot == .free);
+            try host.initialize();
+            try std.testing.expectEqual(@as(u16, 0x0c03), fixture.command_trace[2]);
+        }
+    }
+}
+
+test "host: an advertising command left early is host-owned and its reply dropped" {
+    var fixture: Fixture = .{ .on_command = unsupported_command };
+    var host = Host.init(fixture.transport());
+    try fixture.enqueue(.event, &test_hardware_error);
+    try std.testing.expectError(error.HardwareError, host.stop_advertising());
+    try std.testing.expect(host.command_slot.submitted.owner == .host);
+    try fixture.enqueue(.event, &.{ 0x0e, 4, 1, 0x0a, 0x20, 0x0c });
+    try host.poll(1);
+    try std.testing.expect(host.command_slot == .free);
+    try std.testing.expectEqual(@as(usize, 2), fixture.delivered);
+}
+
+const CommandTimeline = enum {
+    create_lost,
+    cancel_lost,
+    create_early,
+    sent_early,
+    cancel_early,
+    create_failed_early,
+    completed_before_status,
+    failed_before_status,
+    failed_before_cancel,
+    failed_after_cancel,
+
+    fn inject(comptime mode: CommandTimeline) *const fn (*Fixture, []const u8) HCI_Transport.Error!bool {
+        return struct {
+            fn hook(fixture: *Fixture, data: []const u8) HCI_Transport.Error!bool {
+                var complete = test_link;
+                complete[6] = 0;
+                const opcode = read16(data);
+                switch (opcode) {
+                    0x200d => {
+                        switch (mode) {
+                            .create_lost => {},
+                            .create_early, .create_failed_early => try fixture.enqueue(.event, &test_hardware_error),
+                            .completed_before_status, .failed_before_status => {
+                                if (mode == .failed_before_status) complete[3] = 0x3e;
+                                try fixture.enqueue(.event, &complete);
+                                try fixture.enqueue(.event, &.{ 0x0f, 4, 0, 1, 0x0d, 0x20 });
+                            },
+                            else => {
+                                try fixture.enqueue(.event, &.{ 0x0f, 4, 0, 1, 0x0d, 0x20 });
+                                if (mode == .sent_early) try fixture.enqueue(.event, &test_hardware_error);
+                            },
+                        }
+                    },
+                    0x200e => {
+                        switch (mode) {
+                            .create_lost => {
+                                try fixture.enqueue(.event, &.{ 0x0f, 4, 0, 1, 0x0d, 0x20 });
+                                try fixture.enqueue(.event, &.{ 0x0e, 4, 1, 0x0e, 0x20, 0x0c });
+                                try fixture.enqueue(.event, &complete);
+                            },
+                            .cancel_lost => {},
+                            .cancel_early => try fixture.enqueue(.event, &test_hardware_error),
+                            .failed_before_cancel, .failed_after_cancel => {
+                                complete[3] = 0x3e;
+                                if (mode == .failed_before_cancel) try fixture.enqueue(.event, &complete);
+                                try fixture.enqueue(.event, &.{ 0x0e, 4, 1, 0x0e, 0x20, 0 });
+                                if (mode == .failed_after_cancel) try fixture.enqueue(.event, &complete);
+                            },
+                            else => try fixture.enqueue(.event, &.{ 0x0e, 4, 1, 0x0e, 0x20, 0 }),
+                        }
+                    },
+                    else => return false,
+                }
+                return true;
+            }
+        }.hook;
+    }
+};
+
+test "host: a lost create connection is cancelled and its late status dropped" {
+    var fixture: Fixture = .{ .on_command = CommandTimeline.create_lost.inject() };
+    var host = Host.init(fixture.transport());
+    // The controller can issue credit proactively without answering 0x200D.
+    try fixture.enqueue(.event, &nop);
+    try host.connect_address(test_peer, 4000, .default);
+    try std.testing.expectEqualSlices(u16, &.{ 0x200d, 0x200e }, fixture.command_trace[0..fixture.commands]);
+    try std.testing.expectEqual(@as(usize, 4), fixture.delivered);
+    try std.testing.expect(!host.opcode_lost(0x200d));
+    try std.testing.expectEqual(@as(?u16, 7), host.connection);
+}
+
+test "host: a lost cancel leaves the initiation orphaned and its late completion is disconnected" {
+    var fixture: Fixture = .{ .on_command = CommandTimeline.cancel_lost.inject() };
+    var host = Host.init(fixture.transport());
+    try std.testing.expectError(error.Timeout, host.connect_address(test_peer, 1, .default));
+    try std.testing.expect(host.initiation.?.host_owned and host.initiation.?.phase == .orphaned);
+    try std.testing.expect(host.opcode_lost(0x200e));
+    var complete = test_link;
+    complete[6] = 0;
+    try fixture.enqueue(.event, &complete);
+    try fixture.enqueue(.event, &nop);
+    try host.poll(1);
+    try std.testing.expect(host.initiation == null and host.connection == null and host.untracked_count == 1);
+    try host.poll(1);
+    try host.poll(1);
+    try std.testing.expectEqualSlices(u16, &.{ 0x200d, 0x200e, 0x0406 }, fixture.command_trace[0..fixture.commands]);
+    try std.testing.expectEqual(@as(usize, 4), fixture.delivered);
+}
+
+test "host: connect left early in submitted, sent and cancelling cancels from the host and orphans the initiation" {
+    inline for (.{ CommandTimeline.create_early, CommandTimeline.sent_early, CommandTimeline.cancel_early }) |mode| {
+        var fixture: Fixture = .{ .on_command = mode.inject() };
+        var host = Host.init(fixture.transport());
+        try std.testing.expectError(error.HardwareError, host.connect_address(test_peer, 1, .default));
+        try std.testing.expect(host.initiation.?.host_owned);
+        switch (mode) {
+            .create_early => {
+                try fixture.enqueue(.event, &.{ 0x0f, 4, 0, 1, 0x0d, 0x20 });
+                try host.poll(1);
+            },
+            .cancel_early => {
+                try std.testing.expect(host.initiation.?.phase == .orphaned);
+                try fixture.enqueue(.event, &.{ 0x0e, 4, 1, 0x0e, 0x20, 0 });
+            },
+            else => {},
+        }
+        fixture.on_command = CommandTimeline.sent_early.inject();
+        try host.poll(1);
+        try std.testing.expect(host.initiation.?.phase == .orphaned);
+        try std.testing.expectEqualSlices(u16, &.{ 0x200d, 0x200e }, fixture.command_trace[0..fixture.commands]);
+        try std.testing.expectEqual(@as(usize, 3), fixture.delivered);
+    }
+}
+
+test "host: a host-owned create connection with a non-zero status needs no cancel" {
+    var fixture: Fixture = .{ .on_command = CommandTimeline.create_failed_early.inject() };
+    var host = Host.init(fixture.transport());
+    try std.testing.expectError(error.HardwareError, host.connect_address(test_peer, 1, .default));
+    try fixture.enqueue(.event, &.{ 0x0f, 4, 0x0c, 1, 0x0d, 0x20 });
+    try host.poll(1);
+    try std.testing.expectError(error.Timeout, host.poll(1));
+    try std.testing.expect(host.initiation == null);
+    try std.testing.expectEqual(@as(usize, 1), fixture.commands);
+    try std.testing.expectEqual(@as(usize, 2), fixture.delivered);
+}
+
+test "host: a completion before LE Create Connection's command status connects, and the status does not move it back to sent" {
+    var fixture: Fixture = .{ .on_command = CommandTimeline.completed_before_status.inject() };
+    var host = Host.init(fixture.transport());
+    try host.connect_address(test_peer, 1, .default);
+    try std.testing.expectEqual(@as(?u16, 7), host.connection);
+    try std.testing.expectEqual(@as(usize, 1), fixture.commands);
+    try std.testing.expectEqual(@as(usize, 2), fixture.delivered);
+}
+
+test "host: a failure completion before the command status, and before and after the cancel's reply, ends the initiation with its result" {
+    inline for (.{ CommandTimeline.failed_before_status, CommandTimeline.failed_before_cancel, CommandTimeline.failed_after_cancel }) |mode| {
+        var fixture: Fixture = .{ .on_command = mode.inject() };
+        var host = Host.init(fixture.transport());
+        try std.testing.expectError(error.ConnectionFailed, host.connect_address(test_peer, 1, .default));
+        try std.testing.expect(host.initiation == null and host.connection == null);
+        try std.testing.expectEqual(@as(?u8, 0x3e), host.connection_status);
+        try std.testing.expectEqual(@as(usize, if (mode == .failed_before_status) 2 else 3), fixture.delivered);
+    }
+}
+
+test "host: connect waits for a host-owned initiation to end, and is busy only at its deadline" {
+    var fixture: Fixture = .{};
+    var host = Host.init(fixture.transport());
+    host.initiation = .{ .peer = test_peer, .host_owned = true, .phase = .orphaned };
+    try std.testing.expectError(error.Busy, host.connect_address(test_peer, 101, .default));
+    try std.testing.expectEqual(@as(u64, 1101), fixture.clock_ms);
+    try std.testing.expectEqual(@as(usize, 0), fixture.commands);
+    try std.testing.expect(host.initiation.?.phase == .orphaned);
+}
+
+test "host: connect retried without a poll after an early exit goes out once the host's initiation ends" {
+    var fixture: Fixture = .{ .on_command = CommandTimeline.sent_early.inject() };
+    var host = Host.init(fixture.transport());
+    try std.testing.expectError(error.HardwareError, host.connect_address(test_peer, 100, .default));
+    var failure = test_link;
+    failure[3] = 0x3e;
+    try fixture.enqueue(.event, &failure);
+    fixture.on_command = null;
+    try host.connect_address(test_peer, 100, .default);
+    try std.testing.expectEqual(@as(?u16, 7), host.connection);
+    try std.testing.expectEqual(@as(usize, 6), fixture.delivered);
+}
+
+test "host: connect that waited for a host-owned initiation keeps one deadline from the call for the rest of its work" {
+    var fixture: Fixture = .{ .on_command = Reorder.cancel.hook(false, false), .packet_delay = 50 };
+    var host = Host.init(fixture.transport());
+    host.initiation = .{ .peer = test_peer, .host_owned = true, .phase = .orphaned };
+    var failure = test_link;
+    failure[3] = 0x3e;
+    try fixture.enqueue(.event, &failure);
+    try host.connect_address(test_peer, 120, .default);
+    // Failure and Command Status cost 50 ms each, then 20 ms until Cancel.
+    // Cancel's reply and the drained Connection Complete cost 50 ms each.
+    try std.testing.expectEqual(@as(u64, 1220), fixture.clock_ms);
+    try std.testing.expectEqual(@as(usize, 4), fixture.delivered);
+}
+
+test "host: status 0x3C is skipped with and without an initiation" {
+    for ([_]bool{ false, true }) |pending| {
+        var fixture: Fixture = .{};
+        var host = Host.init(fixture.transport());
+        if (pending) host.initiation = .{ .peer = test_peer, .phase = .sent };
+        var failed = test_link;
+        failed[3] = 0x3c;
+        try fixture.enqueue(.event, &failed);
+        try std.testing.expectError(error.InvalidPacket, host.poll(1));
+        if (pending) try std.testing.expect(host.initiation.?.phase == .sent);
+        try std.testing.expect(host.connection == null and host.connection_status == null);
+        try std.testing.expectEqual(@as(usize, 1), fixture.delivered);
+    }
+}
+
+fn scan_enable_error(comptime status: ?u8) *const fn (*Fixture, []const u8) HCI_Transport.Error!bool {
+    return struct {
+        fn hook(fixture: *Fixture, data: []const u8) HCI_Transport.Error!bool {
+            if (read16(data) != 0x200c or data[3] != 1) return false;
+            if (status) |code| {
+                try fixture.enqueue(.event, &.{ 0x0e, 4, 1, 0x0c, 0x20, code });
+            } else try fixture.enqueue(.event, &test_hardware_error);
+            return true;
+        }
+    }.hook;
+}
+
+test "host: a non-zero reply to connect_named's own scan enable on returns CommandFailed and leaves the off owed, and the host sends it" {
+    var fixture: Fixture = .{ .on_command = scan_enable_error(0x0c), .scanning = true };
+    var host = Host.init(fixture.transport());
+    try std.testing.expectError(error.CommandFailed, host.connect_named("peer", 100, .default));
+    try std.testing.expect(host.named_scan == .off_owed and fixture.scanning);
+    try host.poll(1);
+    try std.testing.expect(host.named_scan == .off and !fixture.scanning);
+    try std.testing.expectEqualSlices(u16, &.{ 0x200b, 0x200c, 0x200c }, fixture.command_trace[0..fixture.commands]);
+    try std.testing.expectEqual(@as(usize, 3), fixture.delivered);
+}
+
+fn scan_early(status: u8, takeover: bool) !void {
+    var fixture: Fixture = .{ .on_command = scan_enable_error(null), .scanning = true };
+    var host = Host.init(fixture.transport());
+    try std.testing.expectError(error.HardwareError, host.connect_named("peer", 100, .default));
+    try std.testing.expect(host.named_scan == .off_owed and host.command_slot.submitted.owner == .host);
+    try fixture.enqueue(.event, &.{ 0x0e, 4, 1, 0x0c, 0x20, status });
+    if (takeover) {
+        fixture.on_command = null;
+        try host.scan(true);
+        try std.testing.expect(host.named_scan == .off and fixture.scanning);
+        try std.testing.expectEqualSlices(u16, &.{ 0x200b, 0x200c, 0x200b, 0x200c }, fixture.command_trace[0..fixture.commands]);
+    } else {
+        try host.poll(1);
+        try std.testing.expect(host.named_scan == .off_owed and fixture.scanning);
+        try host.poll(1);
+        try std.testing.expect(host.named_scan == .off and !fixture.scanning);
+        try std.testing.expectEqualSlices(u16, &.{ 0x200b, 0x200c, 0x200c }, fixture.command_trace[0..fixture.commands]);
+    }
+    try std.testing.expectEqual(fixture.commands + 1, fixture.delivered);
+}
+
+test "host: connect_named left early in its scan enable's reply wait leaves the off owed and the host sends it" {
+    try scan_early(0, false);
+}
+
+test "host: a non-zero reply to a host-owned scan enable on keeps the off owed, and the host sends it" {
+    try scan_early(0x0c, false);
+}
+
+test "host: scan after connect_named left early takes the scan over" {
+    try scan_early(0x0c, true);
+}
+
+test "host: a host-owned scan off past its deadline is owed again and sent after its late reply" {
+    var fixture: Fixture = .{ .on_command = unsupported_command, .scanning = true };
+    var host = Host.init(fixture.transport());
+    host.named_scan = .off_owed;
+    try std.testing.expectError(error.Timeout, host.poll(procedure_timeout_ms));
+    try std.testing.expect(host.named_scan == .off_submitted and !host.opcode_lost(0x200c));
+    try std.testing.expectError(error.Timeout, host.poll(1));
+    try std.testing.expect(host.named_scan == .off_owed and host.opcode_lost(0x200c));
+    try fixture.enqueue(.event, &.{ 0x0e, 4, 1, 0x0c, 0x20, 0 });
+    try host.poll(1);
+    try std.testing.expect(host.named_scan == .off_owed and !host.opcode_lost(0x200c));
+    fixture.on_command = null;
+    try host.poll(1);
+    try std.testing.expect(host.named_scan == .off and !fixture.scanning);
+    try std.testing.expectEqualSlices(u16, &.{ 0x200c, 0x200c }, fixture.command_trace[0..fixture.commands]);
+    try std.testing.expectEqual(@as(usize, 2), fixture.delivered);
+}
+
+const encryption_ok = [_]u8{ 8, 4, 0, 7, 0, 1 };
+const encryption_failed = [_]u8{ 8, 4, 0x06, 7, 0, 0 };
+const encryption_status_ok = [_]u8{ 0x0f, 4, 0, 1, 0x19, 0x20 };
+const peer_security_request = [_]u8{ 7, 0x20, 6, 0, 2, 0, 6, 0, 0x0b, 0x08 };
+
+fn submit_ltk(host: *Host, fixture: *Fixture) !void {
+    try fixture.enqueue(.event, &test_ltk);
+    try host.poll(0);
+    try std.testing.expectError(error.Timeout, host.poll(0));
+}
+
+fn expire_security_reply(host: *Host, fixture: *Fixture) !void {
+    const deadline = host.command_slot.submitted.deadline;
+    fixture.clock_ms = deadline;
+    try std.testing.expectError(error.Timeout, host.poll(0));
+    try std.testing.expect(host.command_slot == .free);
+}
+
+test "host: bonded central with no command credit, then with Command Status delayed, encrypts once" {
+    var fixture: Fixture = .{ .on_command = unsupported_command };
+    var host = try init_bonded_host(&fixture, true);
+    host.command_credits = 0;
+    try host.start_security();
+    try std.testing.expectError(error.Timeout, host.poll(0));
+    try std.testing.expectEqual(@as(usize, 0), fixture.commands);
+    try fixture.enqueue(.event, &nop);
+    try host.poll(0);
+    try std.testing.expectError(error.Timeout, host.poll(0));
+    try fixture.enqueue(.event, &encryption_status_ok);
+    try fixture.enqueue(.event, &encryption_ok);
+    try host.secure();
+    try std.testing.expectEqual(@as(usize, 1), fixture.commands);
+    try std.testing.expectEqual(@as(usize, 3), fixture.delivered);
+}
+
+test "host: a lost LE Enable Encryption followed by Encryption Change(1), before and after its reply deadline, owes nothing and secure succeeds" {
+    for ([_]bool{ false, true }) |before_deadline| {
+        var fixture: Fixture = .{ .on_command = unsupported_command };
+        var host = try init_bonded_host(&fixture, true);
+        try host.start_security();
+        if (before_deadline) {
+            try fixture.enqueue(.event, &encryption_ok);
+            try host.poll(0);
+        }
+        try expire_security_reply(&host, &fixture);
+        try std.testing.expectEqual(!before_deadline, host.security_outcome != null);
+        if (!before_deadline) try fixture.enqueue(.event, &encryption_ok);
+        try host.secure();
+        try std.testing.expect(host.security.?.encrypted and host.security_outcome == null);
+        try std.testing.expectEqual(@as(usize, 1), fixture.delivered);
+        try std.testing.expectEqual(@as(usize, 1), fixture.commands);
+    }
+}
+
+test "host: a lost LE Enable Encryption followed by a failed Encryption Change runs the failed-encryption path once" {
+    var fixture: Fixture = .{ .on_command = unsupported_command };
+    var host = try init_bonded_host(&fixture, true);
+    try host.start_security();
+    try expire_security_reply(&host, &fixture);
+    try fixture.enqueue(.event, &encryption_failed);
+    try std.testing.expectError(error.SecurityFailed, host.secure());
+    try std.testing.expect(host.security_outcome == null and host.security.?.state == .failed);
+    try std.testing.expectError(error.Timeout, host.poll(0));
+    try std.testing.expectEqual(@as(usize, 1), fixture.delivered);
+}
+
+test "host: a lost LTK Request Reply followed by Encryption Change owes nothing" {
+    for ([_]u8{ 8, 0x30 }) |code| {
+        var fixture: Fixture = .{ .on_command = unsupported_command };
+        var host = try init_bonded_host(&fixture, false);
+        try submit_ltk(&host, &fixture);
+        try expire_security_reply(&host, &fixture);
+        try std.testing.expect(host.security_outcome.?.state == .unresolved);
+        if (code == 8) try fixture.enqueue(.event, &encryption_ok) else try fixture.enqueue(.event, &.{ 0x30, 3, 0, 7, 0 });
+        try host.poll(0);
+        try std.testing.expect(host.security_outcome == null and host.security.?.encrypted);
+        try std.testing.expectEqual(@as(usize, 2), fixture.delivered);
+    }
+}
+
+fn unresolved_until(disconnect_link: bool) !void {
+    var fixture: Fixture = .{ .on_command = unsupported_command };
+    var host = try init_bonded_host(&fixture, true);
+    try host.start_security();
+    try expire_security_reply(&host, &fixture);
+    for (0..3) |_| {
+        fixture.clock_ms += 30_000;
+        try std.testing.expectError(error.Timeout, host.poll(0));
+        try std.testing.expectEqual(error.SecurityTimeout, host.security_outcome.?.err);
+        try std.testing.expect(host.security_outcome.?.state == .unresolved and !host.security.?.encrypted);
+    }
+    try fixture.enqueue(.event, if (disconnect_link) &test_disconnect else &encryption_failed);
+    try host.poll(0);
+    try std.testing.expect(host.security_outcome == null);
+    try std.testing.expectEqual(@as(usize, 1), fixture.delivered);
+}
+
+test "host: an unresolved SecurityTimeout is never reported and ends only at an encryption event for its link or the link's end" {
+    try unresolved_until(false);
+    try unresolved_until(true);
+}
+
+test "host: a security command deadline with no encryption event leaves SecurityTimeout unresolved, never reported by poll, until the link's end discards it" {
+    try unresolved_until(true);
+}
+
+test "host: secure joined on an unresolved SecurityTimeout returns SecurityTimeout at its 30 s deadline and leaves it owed" {
+    var fixture: Fixture = .{ .on_command = unsupported_command };
+    var host = try init_bonded_host(&fixture, true);
+    try host.start_security();
+    try expire_security_reply(&host, &fixture);
+    const begin = fixture.clock_ms;
+    try std.testing.expectError(error.SecurityTimeout, host.secure());
+    try std.testing.expectEqual(begin + 30_000, fixture.clock_ms);
+    try std.testing.expect(host.security_outcome.?.state == .unresolved);
+    try std.testing.expectEqual(@as(usize, 1), fixture.commands);
+}
+
+test "host: secure times out on a command credit that never returns" {
+    var fixture: Fixture = .{};
+    var host = try init_bonded_host(&fixture, true);
+    host.command_credits = 0;
+    try std.testing.expectError(error.Timeout, host.secure());
+    try std.testing.expectEqual(@as(u64, 31_000), fixture.clock_ms);
+    try std.testing.expectEqual(@as(usize, 0), fixture.commands);
+    try std.testing.expect(host.security_command.?.request == .enable_encryption);
+}
+
+test "host: secure joins a pending start_security and a peer-started pairing" {
+    for ([_]bool{ false, true }) |peer_started| {
+        var fixture: Fixture = .{ .capture_only = true, .capture_ack = false };
+        var host = try pending_pairing(true, &fixture);
+        if (peer_started) {
+            try fixture.enqueue(.acl, &peer_security_request);
+            try host.poll(0);
+        } else try host.start_security();
+        try fixture.enqueue(.event, &test_credit);
+        try fixture.enqueue(.acl, &.{ 7, 0x20, 6, 0, 2, 0, 6, 0, 5, 8 });
+        try std.testing.expectError(error.SecurityFailed, host.secure());
+        try std.testing.expectEqual(@as(usize, 1), fixture.fragment_count);
+        try std.testing.expectEqual(@as(u8, 1), fixture.fragments[0][8]);
+        try std.testing.expectEqual(@as(usize, if (peer_started) 3 else 2), fixture.delivered);
+    }
+}
+
+test "host: disconnect during a security command gets its own reply" {
+    var fixture: Fixture = .{};
+    var host = try init_bonded_host(&fixture, true);
+    try host.start_security();
+    try std.testing.expect(host.command_slot.submitted.owner == .security);
+    try host.disconnect();
+    try std.testing.expectEqualSlices(u16, &.{ 0x2019, 0x0406 }, fixture.command_trace[0..fixture.commands]);
+    try std.testing.expectEqual(@as(usize, 3), fixture.delivered);
+    try std.testing.expect(host.connection == null and host.command_slot == .free);
+}
+
+test "host: a security command with its opcode or a Reset lost ends at once, and an LTK Request Negative Reply ends silently" {
+    for ([_]u16{ 0x2019, 0x0c03 }) |opcode| {
+        var fixture: Fixture = .{};
+        var host = try init_bonded_host(&fixture, true);
+        host.lost.set(Host.opcode_index(opcode).?);
+        try std.testing.expectError(error.SecurityTimeout, host.start_security());
+        try std.testing.expectEqual(@as(usize, 0), fixture.commands);
+        try std.testing.expect(host.security_outcome == null and host.security.?.state == .failed);
+        host.central = false;
+        host.security = null;
+        host.lost.set(Host.opcode_index(0x201b).?);
+        try fixture.enqueue(.event, &test_ltk);
+        try host.poll(0);
+        try std.testing.expectError(error.Timeout, host.poll(0));
+        try std.testing.expect(host.security_outcome == null and host.security_command == null);
+        try std.testing.expectEqual(@as(usize, 0), fixture.commands);
+    }
+}
+
+test "host: an LTK Request Negative Reply lost at its reply deadline, or ended unsent with 0x201B in lost, owes no outcome and merges into none" {
+    var fixture: Fixture = .{ .on_command = unsupported_command };
+    var host = Host.init(fixture.transport());
+    host.connection = 7;
+    try submit_ltk(&host, &fixture);
+    try std.testing.expectEqual(@as(u16, 0x201b), host.command_slot.submitted.opcode);
+    try expire_security_reply(&host, &fixture);
+    try std.testing.expect(host.security_outcome == null and host.opcode_lost(0x201b));
+    host.command_credits = 1;
+    host.owe_security(.{ .epoch = host.connection_epoch, .err = error.CommandFailed, .state = .undrained });
+    try fixture.enqueue(.event, &test_ltk);
+    _ = try host.pass(.procedure, 0, fixture.clock_ms);
+    _ = try host.pass(.procedure, 0, fixture.clock_ms);
+    try std.testing.expect(host.security_outcome.?.state == .undrained);
+    try std.testing.expect(host.security_command == null);
+    try std.testing.expectEqual(@as(usize, 1), fixture.commands);
+    try std.testing.expectEqual(@as(usize, 2), fixture.delivered);
+}
+
+test "host: an LTK request on a central link is skipped" {
+    var fixture: Fixture = .{};
+    var host = try init_bonded_host(&fixture, true);
+    try fixture.enqueue(.event, &test_ltk);
+    try std.testing.expectError(error.InvalidPacket, host.poll(0));
+    try std.testing.expect(host.security_command == null);
+    try std.testing.expectEqual(@as(usize, 0), fixture.commands);
+    try std.testing.expectEqual(@as(usize, 1), fixture.delivered);
+}
+
+test "host: an LTK request with no Session gets a negative reply and its failure reaches poll" {
+    var fixture: Fixture = .{ .reject_command = true };
+    var host = Host.init(fixture.transport());
+    host.connection = 7;
+    try fixture.enqueue(.event, &test_ltk);
+    try host.poll(0);
+    try std.testing.expectError(error.CommandFailed, host.poll(0));
+    try std.testing.expectEqual(@as(u16, 0x201b), fixture.command_trace[0]);
+    try std.testing.expectEqual(@as(usize, 2), fixture.delivered);
+    try std.testing.expectError(error.Timeout, host.poll(0));
+}
+
+test "host: a merged LTK request is answered for the later request's Rand and EDIV" {
+    for ([_]usize{ 5, 13 }) |i| {
+        var fixture: Fixture = .{};
+        var host = try init_bonded_host(&fixture, false);
+        host.command_credits = 0;
+        var later = test_ltk;
+        later[i] = 1;
+        try fixture.enqueue(.event, &test_ltk);
+        try fixture.enqueue(.event, &later);
+        try host.poll(0);
+        try host.poll(0);
+        try std.testing.expectEqual(@as(usize, 0), fixture.commands);
+        host.command_credits = 1;
+        try host.poll(0);
+        try std.testing.expectEqual(@as(u16, 0x201b), fixture.command_trace[0]);
+        try std.testing.expectEqual(@as(usize, 1), fixture.commands);
+        try std.testing.expectEqual(@as(usize, 3), fixture.delivered);
+    }
+}
+
+test "host: a second LTK request merges with the queued reply and follows a submitted one" {
+    var fixture: Fixture = .{ .on_command = unsupported_command };
+    var host = try init_bonded_host(&fixture, false);
+    try submit_ltk(&host, &fixture);
+    var invalid = test_ltk;
+    invalid[13] = 3;
+    try fixture.enqueue(.event, &invalid);
+    try fixture.enqueue(.event, &test_ltk);
+    try fixture.enqueue(.event, &.{ 0x0e, 4, 1, 0x1a, 0x20, 0 });
+    try host.poll(0);
+    try host.poll(0);
+    try std.testing.expect(host.security_command.?.request.ltk_reply);
+    try std.testing.expectEqual(@as(usize, 1), fixture.commands);
+    try host.poll(0);
+    fixture.on_command = null;
+    try host.poll(0);
+    try std.testing.expectEqualSlices(u16, &.{ 0x201a, 0x201a }, fixture.command_trace[0..fixture.commands]);
+    try std.testing.expectEqual(@as(usize, 5), fixture.delivered);
+}
+
+test "host: a security reply after a reconnect is discarded by its epoch" {
+    var fixture: Fixture = .{ .on_command = unsupported_command };
+    var host = try init_bonded_host(&fixture, false);
+    try submit_ltk(&host, &fixture);
+    try fixture.enqueue(.event, &test_disconnect);
+    try fixture.enqueue(.event, &test_link);
+    try fixture.enqueue(.event, &.{ 0x0e, 4, 1, 0x1a, 0x20, 2 });
+    try host.poll(0);
+    try host.poll(0);
+    try host.poll(0);
+    try std.testing.expect(host.security_outcome == null and host.command_slot == .free);
+    try std.testing.expectEqual(@as(?u16, 7), host.connection);
+    try std.testing.expectEqual(@as(usize, 4), fixture.delivered);
+}
+
+test "host: a security reply queued behind several ignored packets, read over passes spaced more than procedure_timeout_ms apart, is not lost" {
+    var fixture: Fixture = .{ .on_command = unsupported_command };
+    var host = try init_bonded_host(&fixture, true);
+    try host.start_security();
+    for (0..3) |_| try fixture.enqueue(.event, &.{ 0xff, 0 });
+    try fixture.enqueue(.event, &encryption_status_ok);
+    for (0..4) |_| {
+        fixture.clock_ms += procedure_timeout_ms + 1;
+        try host.poll(0);
+        try std.testing.expect(!host.opcode_lost(0x2019));
+    }
+    try std.testing.expect(host.security_outcome == null and host.command_slot == .free);
+    try std.testing.expectEqual(@as(usize, 4), fixture.delivered);
+}
+
+fn queue_smp(fixture: *Fixture, pdu: []const u8) !void {
+    var acl: [73]u8 = undefined;
+    write16(acl[0..2], 0x2007);
+    write16(acl[2..4], @intCast(4 + pdu.len));
+    write16(acl[4..6], @intCast(pdu.len));
+    write16(acl[6..8], 6);
+    @memcpy(acl[8..][0..pdu.len], pdu);
+    try fixture.enqueue(.acl, acl[0 .. pdu.len + 8]);
+}
+
+// Pump real Just Works SMP traffic. Leave the responder's DHKey Check
+// pending in the fake transport so either pass kind can dispatch it.
+fn run_to_dhkey_check(host: *Host, fixture: *Fixture, peer: *smp.Session) !usize {
+    try host.start_security();
+    var next_fragment: usize = 0;
+    var pdu: [65]u8 = undefined;
+    var assembled: usize = 0;
+    var expected: usize = 0;
+    for (0..40) |_| {
+        while (next_fragment < fixture.fragment_count) : (next_fragment += 1) {
+            const fragment = fixture.fragments[next_fragment][0..fixture.fragment_lengths[next_fragment]];
+            const first = read16(fragment) & 0xf000 == 0;
+            const payload = if (first) fragment[8..] else fragment[4..];
+            if (first) {
+                expected = read16(fragment[4..6]);
+                assembled = 0;
+            }
+            @memcpy(pdu[assembled..][0..payload.len], payload);
+            assembled += payload.len;
+            if (assembled == expected) try peer.receive(pdu[0..assembled], fixture.clock_ms);
+        }
+        if (peer.has_job()) try peer.step(host.smp_clock());
+        while (peer.pop()) |outgoing| {
+            try queue_smp(fixture, outgoing.data());
+            peer.sent(outgoing.bytes[0], fixture.clock_ms);
+            if (outgoing.bytes[0] == 0x0d) return fixture.delivered;
+        }
+        host.poll(0) catch |err| {
+            if (err != error.Timeout) return err;
+        };
+    }
+    return error.TestUnexpectedResult;
+}
+
+fn fresh_central_check(command_pass: bool) !void {
+    var fixture: Fixture = .{ .capture_only = true, .capture_ack = false };
+    var local_crypto: smp.TestCrypto = .{ .counter = 1 };
+    var peer_crypto: smp.TestCrypto = .{ .counter = 2 };
+    var host = Host.init(fixture.transport());
+    host.connection = 7;
+    host.central = true;
+    host.acl_capacity = 16;
+    host.acl_credits = 16;
+    host.security = .init(local_crypto.config(), true, @splat(0), test_bond.peer);
+    var peer: smp.Session = .init(peer_crypto.config(), false, test_bond.peer, @splat(0));
+    const before = try run_to_dhkey_check(&host, &fixture, &peer);
+    try std.testing.expect(host.security.?.state == .dh_check and host.security_command == null);
+    if (command_pass) {
+        _ = try host.command(0x1009, &.{});
+        try std.testing.expectEqual(@as(usize, 1), fixture.commands);
+        try std.testing.expectEqual(before + 2, fixture.delivered);
+    } else {
+        host.command_credits = 0;
+        try host.poll(0);
+        try std.testing.expectEqual(before + 1, fixture.delivered);
+    }
+    try std.testing.expectEqual(host.connection_epoch, host.security_command.?.epoch);
+    try std.testing.expect(host.security_command.?.request == .enable_encryption);
+    if (!command_pass) {
+        try std.testing.expectError(error.Timeout, host.poll(0));
+        try std.testing.expectEqual(@as(usize, 0), fixture.commands);
+        try fixture.enqueue(.event, &nop);
+        try host.poll(0);
+    }
+    fixture.on_command = unsupported_command;
+    try std.testing.expectError(error.Timeout, host.poll(0));
+    try std.testing.expectEqual(@as(u16, 0x2019), host.command_slot.submitted.opcode);
+    try std.testing.expectEqualSlices(u8, &smp.crypto.reverse(16, peer.derived.ltk), fixture.last_command[15..31]);
+    try fixture.enqueue(.event, &encryption_status_ok);
+    try fixture.enqueue(.event, &encryption_ok);
+    try host.secure();
+    try std.testing.expect(host.security.?.state == .complete and host.security.?.encrypted);
+    try std.testing.expectEqual(@as(usize, if (command_pass) 2 else 1), fixture.commands);
+}
+
+test "host: a fresh central pairing queues LE Enable Encryption at the DHKey check and encrypts across a command credit wait and a delayed Command Status" {
+    try fresh_central_check(false);
+}
+
+test "host: a DHKey check dispatched in a command pass queues the command for the next outer or procedure pass" {
+    try fresh_central_check(true);
+}
+
+test "host: a DHKey check held during a job fails the pairing on replay and queues no LE Enable Encryption" {
+    for ([_]bool{ false, true }) |during_dh| {
+        var fixture: Fixture = .{ .capture_only = true, .capture_ack = false };
+        var provider: smp.TestCrypto = .{ .counter = 1, .steps_per_job = 2 };
+        var host = Host.init(fixture.transport());
+        host.connection = 7;
+        host.central = true;
+        host.security = .init(provider.config(), true, @splat(0), test_bond.peer);
+        try host.start_security();
+        _ = host.security.?.pop().?;
+        try host.security.?.receive(&.{ 2, 3, 0, 8, 16, 0, 0 }, fixture.clock_ms);
+        if (during_dh) {
+            for (0..2) |_| try host.security.?.step(host.smp_clock());
+            _ = host.security.?.pop().?;
+            const point = (try std.crypto.ecc.P256.basePoint.mul(@as([31]u8, @splat(0)) ++ [1]u8{2}, .big)).toUncompressedSec1();
+            try host.security.?.receive(&([1]u8{0x0c} ++ smp.crypto.reverse(32, point[1..33].*) ++ smp.crypto.reverse(32, point[33..65].*)), fixture.clock_ms);
+        }
+        const check = [1]u8{0x0d} ++ @as([16]u8, @splat(0));
+        try queue_smp(&fixture, &check);
+        try host.poll(0);
+        try std.testing.expect(host.security.?.has_job());
+        try std.testing.expectEqualSlices(u8, &check, host.security.?.held.data());
+        try std.testing.expectError(error.Timeout, host.poll(0));
+        try std.testing.expectEqual(smp.State.failed, host.security.?.state);
+        try std.testing.expectEqualSlices(u8, &.{ 5, @backingInt(smp.Failure.unspecified) }, host.security.?.peek().?.data());
+        try std.testing.expect(host.security_command == null and host.command_slot == .free);
+        try std.testing.expectEqual(@as(usize, 0), fixture.commands);
+        try std.testing.expectEqual(@as(usize, 1), fixture.delivered);
+    }
+}
+
+test "host: a peer Security Request at a bonded central queues LE Enable Encryption once" {
+    var fixture: Fixture = .{ .encryption_status = 0 };
+    var host = try init_bonded_host(&fixture, true);
+    try fixture.enqueue(.acl, &peer_security_request);
+    try host.poll(0);
+    try std.testing.expect(host.security_command.?.request == .enable_encryption);
+    try std.testing.expectEqual(@as(usize, 0), fixture.commands);
+    try host.secure();
+    try std.testing.expectEqual(@as(usize, 1), fixture.commands);
+    try std.testing.expectEqual(@as(u16, 0x2019), fixture.command_trace[0]);
+    try std.testing.expectEqual(@as(usize, 3), fixture.delivered);
+}
+
+fn peer_requests_pairing(with_bond: bool) !void {
+    var fixture: Fixture = .{ .capture_only = true, .capture_ack = false };
+    var host = try pending_pairing(true, &fixture);
+    var request = peer_security_request;
+    if (with_bond) {
+        var unauthenticated = test_bond;
+        unauthenticated.authenticated = false;
+        host.security.?.config.require_authenticated = false;
+        try std.testing.expect(host.security.?.restore(unauthenticated));
+        request[9] |= 4;
+    }
+    try fixture.enqueue(.acl, &request);
+    try host.poll(0);
+    try std.testing.expectEqual(@as(u8, 1), host.security.?.peek().?.bytes[0]);
+    try std.testing.expect(host.security_command == null and !host.security.?.bonded);
+    try fixture.enqueue(.event, &test_credit);
+    try host.poll(0);
+    try std.testing.expectEqual(@as(usize, 1), fixture.fragment_count);
+    try std.testing.expectEqual(@as(u8, 1), fixture.captured[8]);
+    try std.testing.expectEqual(@as(usize, 2), fixture.delivered);
+}
+
+test "host: a peer Security Request at a central without a sufficient bond starts pairing" {
+    try peer_requests_pairing(true);
+}
+
+test "host: a peer Security Request's Pairing Request survives a credit wait" {
+    try peer_requests_pairing(false);
+}
+
+const encryption_status_failed = [_]u8{ 0x0f, 4, 2, 1, 0x19, 0x20 };
+
+test "host: a failed status frees the slot and drains before its outcome" {
+    var fixture: Fixture = .{ .on_command = unsupported_command };
+    var host = try init_bonded_host(&fixture, true);
+    try host.start_security();
+    try fixture.enqueue(.event, &encryption_status_failed);
+    try fixture.enqueue(.event, &.{ 0x0e, 3, 2, 0, 0 });
+    try std.testing.expectError(error.CommandFailed, host.poll(0));
+    try std.testing.expectEqual(@as(usize, 2), fixture.delivered);
+    try std.testing.expectEqual(@as(u8, 2), host.command_credits);
+    try std.testing.expect(host.command_slot == .free and host.security_outcome == null);
+    try std.testing.expect(host.security.?.state == .failed);
+}
+
+test "host: a drain ended by a fatal error leaves the outcome owed for the next outer pass" {
+    var fixture: Fixture = .{ .on_command = unsupported_command };
+    var host = try init_bonded_host(&fixture, true);
+    try host.start_security();
+    try fixture.enqueue(.event, &encryption_status_failed);
+    try fixture.enqueue(.event, &test_hardware_error);
+    try std.testing.expectError(error.HardwareError, host.poll(0));
+    try std.testing.expect(host.command_slot == .free and host.security_outcome.?.state == .undrained);
+    try std.testing.expect(host.security.?.state == .complete);
+    try std.testing.expectError(error.CommandFailed, host.poll(0));
+    try std.testing.expect(host.security_outcome == null and host.security.?.state == .failed);
+    try std.testing.expectEqual(@as(usize, 2), fixture.delivered);
+}
+
+test "host: start_security returns Busy with an undrained CommandFailed owed, and secure and poll report it after the drain" {
+    for ([_]bool{ false, true }) |blocking| {
+        var fixture: Fixture = .{ .on_command = unsupported_command };
+        var host = try init_bonded_host(&fixture, true);
+        try host.start_security();
+        try fixture.enqueue(.event, &encryption_status_failed);
+        _ = try host.pass(.procedure, 0, fixture.clock_ms);
+        const before = fixture.receive_calls;
+        try std.testing.expectError(error.Busy, host.start_security());
+        try std.testing.expectEqual(before, fixture.receive_calls);
+        try fixture.enqueue(.event, &.{ 0x0e, 3, 2, 0, 0 });
+        try fixture.enqueue(.event, &.{ 0x0e, 3, 3, 0, 0 });
+        if (blocking) {
+            try std.testing.expectError(error.CommandFailed, host.secure());
+        } else try std.testing.expectError(error.CommandFailed, host.poll(0));
+        try std.testing.expectEqual(@as(u8, 3), host.command_credits);
+        try std.testing.expectEqual(@as(usize, 3), fixture.delivered);
+        try std.testing.expect(host.security_outcome == null);
+    }
+}
+
+test "host: an LTK reply failing while an outcome is owed merges into it" {
+    var fixture: Fixture = .{ .reject_command = true };
+    var host = try init_bonded_host(&fixture, false);
+    host.owe_security(.{ .epoch = host.connection_epoch, .err = error.StorageFailed, .state = .final });
+    try fixture.enqueue(.event, &test_ltk);
+    _ = try host.pass(.procedure, 0, fixture.clock_ms);
+    _ = try host.pass(.procedure, 0, fixture.clock_ms);
+    try std.testing.expectEqual(@as(u16, 0x201a), fixture.command_trace[0]);
+    try std.testing.expectEqual(@as(usize, 2), fixture.delivered);
+    try std.testing.expectError(error.StorageFailed, host.start_security());
+    try std.testing.expect(host.security_outcome == null);
+    try std.testing.expectError(error.Timeout, host.poll(0));
+}
+
+fn drain_error(comptime kind: Reorder, expected: Error) !void {
+    var fixture: Fixture = .{ .on_command = unsupported_command, .capture_only = true };
+    var host = Host.init(fixture.transport());
+    var store: FailingStore = .{ .fail_load = true };
+    if (expected == error.StorageFailed) try host.configure_security(store.config());
+    if (expected == error.NoBuffer) {
+        host.connection = 7;
+        host.untracked[0..2].* = .{ 8, 9 };
+        host.untracked_count = 2;
+    }
+    const opcode = @backingInt(kind);
+    switch (kind) {
+        .disconnect, .encrypt => try fixture.enqueue(.event, &.{ 0x0f, 4, 2, 1, @truncate(opcode), @truncate(opcode >> 8) }),
+        else => try fixture.enqueue(.event, &.{ 0x0e, 4, 1, @truncate(opcode), @truncate(opcode >> 8), 0x0c }),
+    }
+    switch (expected) {
+        error.HardwareError => try fixture.enqueue(.event, &test_hardware_error),
+        error.StorageFailed, error.NoBuffer => {
+            var extra = test_link;
+            extra[4] = 10;
+            try fixture.enqueue(.event, &extra);
+        },
+        error.TransportFailed => {
+            fixture.receive_error = error.TransportFailed;
+            fixture.receive_error_after = 1;
+        },
+        else => unreachable,
+    }
+    if (kind == .encrypt or kind == .ltk or kind == .negative_ltk) {
+        try std.testing.expect(try host.send_command(opcode, &.{}, .{ .security = .{ .epoch = host.connection_epoch } }, .none));
+        try std.testing.expectError(expected, host.poll(0));
+    } else try std.testing.expectError(expected, host.foreground_command(opcode, &.{}, .normal));
+    try std.testing.expect(host.command_slot == .free);
+    try std.testing.expectEqual(@as(usize, if (expected == error.TransportFailed) 1 else 2), fixture.delivered);
+    if (kind == .encrypt or kind == .ltk or kind == .negative_ltk)
+        try std.testing.expect(host.security_outcome.?.state == .undrained);
+}
+
+test "host: a drain ended by a fatal or local error leaves no slot owned" {
+    inline for (std.enums.values(Reorder)) |member| {
+        try drain_error(member, error.HardwareError);
+        try drain_error(member, error.StorageFailed);
+    }
+}
+
+test "host: bond-store error, NoBuffer and transport failure end the drain as themselves" {
+    for ([_]Error{ error.StorageFailed, error.NoBuffer, error.TransportFailed }) |err|
+        try drain_error(.advertise, err);
+}
+
+test "host: a valid hardware error ends the drain and every wait as HardwareError" {
+    try drain_error(.advertise, error.HardwareError);
+    var fixture: Fixture = .{ .on_command = unsupported_command, .capture_only = true };
+    var host = try init_bonded_host(&fixture, true);
+    try fixture.enqueue(.event, &test_hardware_error);
+    try std.testing.expectError(error.HardwareError, host.secure());
+    try std.testing.expectEqual(@as(usize, 1), fixture.delivered);
+    try std.testing.expect(host.command_slot.submitted.owner == .security);
+    try fixture.enqueue(.event, &test_hardware_error);
+    try std.testing.expectError(error.HardwareError, host.write(1, "x", true));
+    try std.testing.expectEqual(@as(usize, 2), fixture.delivered);
+    try fixture.enqueue(.event, &test_hardware_error);
+    try std.testing.expectError(error.HardwareError, host.stop_advertising());
+    try std.testing.expectEqual(@as(usize, 3), fixture.delivered);
+}
+
+fn disconnection_reply(fixture: *Fixture, data: []const u8) HCI_Transport.Error!bool {
+    if (read16(data) != 0x0406) return false;
+    try fixture.enqueue(.event, &.{ 0x0f, 4, 0, 1, 6, 4 });
+    try fixture.enqueue(.event, &.{ 0xff, 0 });
+    return true;
+}
+
+fn host_with_pending_bond(fixture: *Fixture, store: *FailingStore) !Host {
+    var host = try init_bonded_host(fixture, false);
+    host.security.?.config = store.config();
+    host.security.?.bonded = false;
+    host.security.?.encrypted = true;
+    host.security.?.state = .complete;
+    host.security.?.save_bond = true;
+    host.acl_capacity = 1;
+    host.server = try gatt.Server.init("bond");
+    host.server.?.subscribed = true;
+    return host;
+}
+
+test "host: a bond pending during notify and ATT waits is saved by that wait's procedure pass, once" {
+    for ([_]bool{ false, true }) |notify| {
+        var fixture: Fixture = .{ .capture_only = true, .capture_ack = false };
+        var store: FailingStore = .{ .allow_save = true };
+        var host = try host_with_pending_bond(&fixture, &store);
+        try fixture.enqueue(.event, &test_credit);
+        if (notify) {
+            try std.testing.expect(try host.notify());
+        } else {
+            try fixture.acl_response(&.{0x13}, false);
+            try host.write(1, "x", false);
+        }
+        try std.testing.expect(host.security.?.bonded);
+        try std.testing.expectEqual(@as(u32, 1), store.saves);
+        try std.testing.expectEqual(@as(usize, if (notify) 1 else 2), fixture.delivered);
+        try std.testing.expectError(error.Timeout, host.poll(0));
+        try std.testing.expectEqual(@as(u32, 1), store.saves);
+    }
+}
+
+test "host: a peripheral looping only on notify that then disconnects keeps its bond" {
+    var fixture: Fixture = .{ .capture_only = true };
+    var store: FailingStore = .{ .allow_save = true };
+    var host = try host_with_pending_bond(&fixture, &store);
+    try fixture.enqueue(.event, &test_credit);
+    try std.testing.expect(try host.notify());
+    try std.testing.expect(try host.notify());
+    try host.disconnect();
+    try std.testing.expectEqual(@as(u32, 1), store.saves);
+    try std.testing.expectEqual(@as(usize, 2), fixture.fragment_count);
+    try std.testing.expect(host.security == null and host.connection == null);
+}
+
+test "host: a bond store error is returned by the pass that saves, with an owed outcome left owed" {
+    var fixture: Fixture = .{};
+    var store: FailingStore = .{};
+    var host = try host_with_pending_bond(&fixture, &store);
+    host.owe_security(.{ .epoch = host.connection_epoch, .err = error.SecurityFailed, .state = .final });
+    try fixture.enqueue(.event, &.{ 0xff, 0 });
+    try std.testing.expectError(error.StorageFailed, host.poll(0));
+    try std.testing.expectEqual(@as(usize, 1), fixture.delivered);
+    try std.testing.expectEqual(@as(u32, 1), store.saves);
+    try std.testing.expect(!host.security.?.bonded and !host.security.?.save_bond);
+    try std.testing.expectError(error.SecurityFailed, host.poll(0));
+    try std.testing.expectError(error.Timeout, host.poll(0));
+}
+
+test "host: a command pass never saves a pending bond" {
+    var fixture: Fixture = .{};
+    var store: FailingStore = .{ .allow_save = true };
+    var host = try host_with_pending_bond(&fixture, &store);
+    _ = try host.command(0x1009, &.{});
+    try std.testing.expect(host.security.?.save_bond);
+    try std.testing.expectEqual(@as(u32, 0), store.saves);
+    try std.testing.expectEqual(@as(usize, 1), fixture.delivered);
+    try std.testing.expectError(error.Timeout, host.poll(0));
+    try std.testing.expectEqual(@as(u32, 1), store.saves);
+}
+
+test "host: a link that ends before any outer or procedure pass discards its pending bond" {
+    var fixture: Fixture = .{};
+    var store: FailingStore = .{ .allow_save = true };
+    var host = try host_with_pending_bond(&fixture, &store);
+    try fixture.enqueue(.event, &test_disconnect);
+    _ = try host.command(0x1009, &.{});
+    try std.testing.expect(host.security == null);
+    try std.testing.expectEqual(@as(u32, 0), store.saves);
+    try std.testing.expectEqual(@as(usize, 2), fixture.delivered);
+    try std.testing.expectError(error.Timeout, host.poll(0));
+    try std.testing.expectEqual(@as(u32, 0), store.saves);
+}
+
+test "host: a bond store error in a procedure pass of notify, write without response, an ATT exchange, connect and disconnect is owed as a final outcome, the call carries on, and the next poll or secure reports it once" {
+    const Wait = enum { notify, write, att, connect, disconnect };
+    for (std.enums.values(Wait)) |wait_kind| {
+        var fixture: Fixture = .{ .capture_only = true, .capture_ack = false };
+        var store: FailingStore = .{};
+        var host = try host_with_pending_bond(&fixture, &store);
+        // Drive the connect wait with a peripheral link already installed.
+        if (wait_kind == .connect) {
+            try fixture.enqueue(.event, &.{ 0xff, 0 });
+            try host.wait(fixture.clock_ms + 10);
+        } else if (wait_kind == .disconnect) {
+            fixture.on_command = disconnection_reply;
+            try std.testing.expectError(error.Timeout, host.disconnect());
+        } else {
+            try fixture.enqueue(.event, &test_credit);
+            switch (wait_kind) {
+                .notify => try std.testing.expect(try host.notify()),
+                .write => try host.write(1, "x", true),
+                .att => {
+                    try fixture.acl_response(&.{0x13}, false);
+                    try host.write(1, "x", false);
+                },
+                else => unreachable,
+            }
+        }
+        try std.testing.expectEqual(@as(u32, 1), store.saves);
+        try std.testing.expectEqual(@as(usize, if (wait_kind == .att or wait_kind == .disconnect) 2 else 1), fixture.delivered);
+        try std.testing.expect(host.security_outcome.?.state == .final);
+        if (wait_kind == .att) {
+            try std.testing.expectError(error.StorageFailed, host.secure());
+        } else try std.testing.expectError(error.StorageFailed, host.poll(0));
+        try std.testing.expectError(error.Timeout, host.poll(0));
+        try std.testing.expectEqual(@as(u32, 1), store.saves);
+    }
+}
+
+test "host: remove_bond with LE Enable Encryption queued ends it with SecurityFailed" {
+    var fixture: Fixture = .{};
+    var store: FailingStore = .{};
+    var host = try init_bonded_host(&fixture, true);
+    host.security.?.config = store.config();
+    host.security_config = store.config();
+    host.command_credits = 0;
+    try host.start_security();
+    try host.remove_bond(test_bond.peer);
+    try fixture.enqueue(.event, &nop);
+    try host.poll(0);
+    try std.testing.expectError(error.SecurityFailed, host.poll(0));
+    try std.testing.expect(host.security_command == null and host.security.?.state == .failed);
+    try std.testing.expectEqual(@as(usize, 0), fixture.commands);
+    try std.testing.expectEqual(@as(usize, 1), fixture.delivered);
+}
+
+fn pairing_job(fixture: *Fixture, provider: *smp.TestCrypto) !Host {
+    var host = Host.init(fixture.transport());
+    host.connection = 7;
+    host.acl_capacity = 1;
+    host.security = .init(provider.config(), false, @splat(0), test_bond.peer);
+    try host.security.?.receive(&.{ 1, 3, 0, 8, 16, 0, 0 }, fixture.clock_ms);
+    return host;
+}
+
+test "host: a command wait runs no job unit and submits nothing, and still delivers SMP PDUs to the Session" {
+    var fixture: Fixture = .{};
+    var provider: smp.TestCrypto = .{ .counter = 1, .steps_per_job = 8 };
+    var host = try pairing_job(&fixture, &provider);
+    try fixture.enqueue(.event, &test_ltk);
+    const remote_key = [1]u8{0x0c} ++ @as([64]u8, @splat(1));
+    try queue_smp(&fixture, &remote_key);
+    _ = try host.command(0x1009, &.{});
+    try std.testing.expectEqualSlices(u8, &remote_key, host.security.?.held.data());
+    try std.testing.expect(host.security_command.?.request == .ltk_reply);
+    try std.testing.expectEqual(@as(usize, 1), fixture.commands);
+    try std.testing.expectEqual(@as(usize, 0), provider.steps);
+    try std.testing.expectEqual(@as(usize, 3), fixture.delivered);
+}
+
+test "host: an outer or procedure pass runs one job step and a command pass none" {
+    var fixture: Fixture = .{};
+    var provider: smp.TestCrypto = .{ .counter = 1, .steps_per_job = 8 };
+    var host = try pairing_job(&fixture, &provider);
+    try std.testing.expectError(error.Timeout, host.poll(10));
+    try std.testing.expectEqual(@as(usize, 1), provider.steps);
+    _ = try host.pass(.procedure, 0, fixture.clock_ms + 20);
+    try std.testing.expectEqual(@as(usize, 2), provider.steps);
+    _ = try host.command(0x1009, &.{});
+    try std.testing.expectEqual(@as(usize, 2), provider.steps);
+    try std.testing.expectEqual(@as(usize, 1), fixture.delivered);
+}
+
+test "host: a pass with a job receives with a zero timeout, in poll and in procedure waits" {
+    var fixture: Fixture = .{};
+    var provider: smp.TestCrypto = .{ .counter = 1, .steps_per_job = 8 };
+    var host = try pairing_job(&fixture, &provider);
+    try fixture.enqueue(.event, &.{ 0xff, 0 });
+    try host.poll(100);
+    try std.testing.expectEqual(@as(u32, 0), fixture.last_receive_timeout);
+    try fixture.enqueue(.event, &.{ 0xff, 0 });
+    try host.wait(fixture.clock_ms + 100);
+    try std.testing.expectEqual(@as(u32, 0), fixture.last_receive_timeout);
+    try std.testing.expectEqual(@as(usize, 2), fixture.delivered);
+}
+
+test "host: an outer pass ticks the Session before its job unit, so an expired procedure runs no unit" {
+    var fixture: Fixture = .{};
+    var provider: smp.TestCrypto = .{ .counter = 1, .steps_per_job = 8 };
+    var host = try pairing_job(&fixture, &provider);
+    fixture.clock_ms = host.security.?.deadline;
+    try std.testing.expectError(error.Timeout, host.poll(0));
+    try std.testing.expectEqual(@as(usize, 0), provider.steps);
+    try std.testing.expectEqual(@as(usize, 1), provider.cancels);
+    try std.testing.expect(host.security.?.state == .timed_out and host.security.?.queued == 0);
+}
+
+fn paired_wait(notify: bool, failing_outcome: bool) !void {
+    var fixture: Fixture = .{ .capture_only = true };
+    var provider: smp.TestCrypto = .{ .counter = 1, .steps_per_job = 12 };
+    var host = try pairing_job(&fixture, &provider);
+    host.server = try gatt.Server.init("pairing");
+    host.server.?.subscribed = true;
+    if (failing_outcome)
+        host.owe_security(.{ .epoch = host.connection_epoch, .err = error.StorageFailed, .state = .final });
+    try fixture.enqueue(.event, &test_ltk);
+    try fixture.enqueue(.event, &test_credit);
+    if (notify) {
+        try std.testing.expect(try host.notify());
+    } else {
+        fixture.delayed_response_ms = 1;
+        try host.write(1, "x", false);
+    }
+    try std.testing.expect(provider.steps >= 2);
+    try std.testing.expectEqual(@as(usize, 1), fixture.commands);
+    try std.testing.expectEqual(@as(u16, 0x201b), fixture.command_trace[0]);
+    try std.testing.expectEqual(@as(u32, 1), host.negative_ltk_replies);
+    try std.testing.expect(fixture.delivered >= 4);
+    try std.testing.expectEqual(failing_outcome, host.security_outcome != null);
+}
+
+test "host: a peripheral looping on notify answers an LTK request and steps its job" {
+    try paired_wait(true, false);
+}
+
+test "host: a peripheral looping on notify with a failing outcome owed still answers the next LTK request" {
+    try paired_wait(true, true);
+}
+
+test "host: an ATT exchange during pairing steps the job and submits the security command" {
+    try paired_wait(false, false);
+}
+
+fn identity_distribution_host(fixture: *Fixture, store: *FailingStore) !Host {
+    var host = try init_bonded_host(fixture, false);
+    var config = store.config();
+    config.irk = @splat(0x5a);
+    host.security.?.config = config;
+    host.security.?.bonded = false;
+    host.security.?.state = .encryption;
+    host.security.?.deadline = fixture.clock_ms + 30_000;
+    host.security.?.request = .{ 1, 3, 0, 9, 16, 0, 2 };
+    host.security.?.response = .{ 2, 3, 0, 9, 16, 0, 2 };
+    host.acl_capacity = 1;
+    try fixture.enqueue(.event, &encryption_ok);
+    try host.poll(0);
+    try std.testing.expectEqual(@as(u3, 2), host.security.?.queued);
+    return host;
+}
+
+test "host: identity address information is never submitted before identity information" {
+    var fixture: Fixture = .{ .capture_only = true, .capture_ack = false };
+    var store: FailingStore = .{ .allow_save = true };
+    var host = try identity_distribution_host(&fixture, &store);
+    try fixture.enqueue(.event, &test_credit);
+    try host.poll(0);
+    try std.testing.expectEqual(@as(u8, 8), fixture.captured[8]);
+    try std.testing.expectEqual(@as(u8, 9), host.security.?.peek().?.bytes[0]);
+    try std.testing.expectEqual(@as(u32, 0), store.saves);
+    try fixture.enqueue(.event, &test_credit);
+    try host.poll(0);
+    try std.testing.expectEqual(@as(u8, 9), fixture.captured[8]);
+    try std.testing.expectEqual(@as(usize, 2), fixture.fragment_count);
+    try std.testing.expectEqual(@as(u32, 1), store.saves);
+    try std.testing.expectEqual(@as(usize, 3), fixture.delivered);
+}
+
+test "host: a failed identity information send keeps it queued and saves no bond" {
+    var fixture: Fixture = .{ .capture_only = true, .capture_ack = false, .acl_error = error.TransportFailed };
+    var store: FailingStore = .{ .allow_save = true };
+    var host = try identity_distribution_host(&fixture, &store);
+    try fixture.enqueue(.event, &test_credit);
+    try std.testing.expectError(error.TransportFailed, host.poll(0));
+    try std.testing.expectEqual(@as(u3, 2), host.security.?.queued);
+    try std.testing.expectEqual(@as(u8, 8), host.security.?.peek().?.bytes[0]);
+    try std.testing.expectEqual(@as(u32, 0), store.saves);
+    try std.testing.expectEqual(@as(usize, 0), fixture.fragment_count);
+    try std.testing.expectEqual(@as(usize, 2), fixture.delivered);
+    try std.testing.expectError(error.Timeout, host.poll(0));
+    try std.testing.expectEqual(@as(u8, 8), fixture.captured[8]);
+    try std.testing.expectEqual(@as(u32, 0), store.saves);
+}
+
+test "host: an ATT response queued behind an SMP PDU survives both timeout paths" {
+    for ([_]bool{ false, true }) |during_send| {
+        var fixture: Fixture = .{ .capture_only = true, .capture_ack = false };
+        var host = try pending_pairing(false, &fixture);
+        try host.start_security();
+        try fixture.acl_response(&.{ 2, 23, 0 }, false);
+        try host.poll(0);
+        try std.testing.expectEqual(@as(u4, 1), host.tx_count);
+        const deadline = host.security.?.deadline;
+        fixture.clock_ms = if (during_send) deadline - 1 else deadline;
+        fixture.send_delay = if (during_send) 2 else 0;
+        try fixture.enqueue(.event, &test_credit);
+        try host.poll(0);
+        try std.testing.expect(host.security.?.state == .timed_out);
+        if (during_send) {
+            try std.testing.expectEqual(@as(u8, 0x0b), fixture.captured[8]);
+            try fixture.enqueue(.event, &test_credit);
+            try host.poll(0);
+        }
+        try std.testing.expectEqualSlices(u8, &.{ 3, 23, 0 }, fixture.captured[8..fixture.captured_len]);
+        try std.testing.expect(host.tx_count == 0 and host.security.?.queued == 0);
+        try std.testing.expectEqual(@as(usize, if (during_send) 3 else 2), fixture.delivered);
+    }
+}
+
+test "host: each SMP PDU kind resets the timer at its submission" {
+    const shapes = [_]struct { opcode: u8, length: u8 }{
+        .{ .opcode = 1, .length = 7 },     .{ .opcode = 2, .length = 7 },
+        .{ .opcode = 3, .length = 17 },    .{ .opcode = 4, .length = 17 },
+        .{ .opcode = 5, .length = 2 },     .{ .opcode = 8, .length = 17 },
+        .{ .opcode = 9, .length = 8 },     .{ .opcode = 0x0b, .length = 2 },
+        .{ .opcode = 0x0c, .length = 65 }, .{ .opcode = 0x0d, .length = 17 },
+    };
+    for (shapes) |shape| {
+        var fixture: Fixture = .{ .capture_only = true, .capture_ack = false, .send_delay = 1 };
+        var host = try pending_pairing(true, &fixture);
+        host.acl_capacity = 4;
+        host.acl_credits = 4;
+        const session = &host.security.?;
+        session.state = .response;
+        session.encrypted = true;
+        session.deadline = fixture.clock_ms + 11;
+        session.queue[0] = .{ .len = shape.length, .bytes = @splat(0) };
+        session.queue[0].bytes[0] = shape.opcode;
+        session.queued = 1;
+        try std.testing.expectError(error.Timeout, host.poll(0));
+        try std.testing.expectEqual(shape.opcode, fixture.fragments[0][8]);
+        try std.testing.expectEqual(@as(usize, if (shape.opcode == 0x0c) 3 else 1), fixture.fragment_count);
+        try std.testing.expectEqual(fixture.clock_ms + 30_000, session.deadline);
+    }
+}
+
+fn delayed_foreground_reply(fixture: *Fixture, data: []const u8) HCI_Transport.Error!bool {
+    if (read16(data) != 0x200c) return false;
+    for (0..3) |_| try fixture.enqueue(.event, &.{ 0xff, 0 });
+    try fixture.enqueue(.event, &.{ 0x0e, 4, 1, 0x0c, 0x20, 0 });
+    return true;
+}
+
+test "host: a foreground reply read over such passes is returned, not Timeout" {
+    var fixture: Fixture = .{ .on_command = delayed_foreground_reply, .packet_delay = procedure_timeout_ms + 1 };
+    var host = Host.init(fixture.transport());
+    try host.scan(false);
+    try std.testing.expectEqual(@as(usize, 4), fixture.delivered);
+    try std.testing.expect(!host.opcode_lost(0x200c));
+}
+
+test "host: a host-owned LE Create Connection's status and Create Connection Cancel's reply read over such passes move the initiation" {
+    var fixture: Fixture = .{ .on_command = CommandTimeline.create_early.inject() };
+    var host = Host.init(fixture.transport());
+    try std.testing.expectError(error.HardwareError, host.connect_address(test_peer, 1, .default));
+    for (0..2) |_| try fixture.enqueue(.event, &.{ 0xff, 0 });
+    try fixture.enqueue(.event, &.{ 0x0f, 4, 0, 1, 0x0d, 0x20 });
+    for (0..3) |_| {
+        fixture.clock_ms += procedure_timeout_ms + 1;
+        try host.poll(0);
+        try std.testing.expect(!host.opcode_lost(0x200d));
+    }
+    for (0..2) |_| try fixture.enqueue(.event, &.{ 0xff, 0 });
+    fixture.on_command = CommandTimeline.sent_early.inject();
+    for (0..3) |_| {
+        fixture.clock_ms += procedure_timeout_ms + 1;
+        try host.poll(0);
+        try std.testing.expect(!host.opcode_lost(0x200e));
+    }
+    try std.testing.expect(host.initiation.?.phase == .orphaned);
+    try std.testing.expectEqualSlices(u16, &.{ 0x200d, 0x200e }, fixture.command_trace[0..fixture.commands]);
+    try std.testing.expectEqual(@as(usize, 7), fixture.delivered);
+}
+
+test "host: a malformed connection complete installs nothing and is not disconnected" {
+    var fixture: Fixture = .{};
+    var host = Host.init(fixture.transport());
+    try fixture.enqueue(.event, test_link[0..17]);
+    try std.testing.expectError(error.InvalidPacket, host.poll(0));
+    try std.testing.expectError(error.Timeout, host.poll(0));
+    try std.testing.expect(host.connection == null and host.untracked_count == 0);
+    try std.testing.expectEqual(@as(usize, 0), fixture.commands);
+    try std.testing.expectEqual(@as(usize, 1), fixture.delivered);
+}
+
+test "host: a second link and an unmatched central completion are disconnected by the host" {
+    for ([_]bool{ false, true }) |has_link| {
+        var fixture: Fixture = .{};
+        var host = Host.init(fixture.transport());
+        if (has_link) host.connection = 7;
+        var extra = test_link;
+        extra[4] = 8;
+        extra[6] = if (has_link) 1 else 0;
+        try fixture.enqueue(.event, &extra);
+        for (0..3) |_| try host.poll(0);
+        try std.testing.expectEqual(if (has_link) @as(?u16, 7) else null, host.connection);
+        try std.testing.expectEqualSlices(u16, &.{8}, fixture.disconnected_handles[0..fixture.disconnections]);
+        try std.testing.expectEqual(@as(usize, 3), fixture.delivered);
+    }
+}
+
+test "host: an untracked-link disconnect goes out while a failing outcome is owed" {
+    var fixture: Fixture = .{};
+    var host = try init_bonded_host(&fixture, true);
+    var extra = test_link;
+    extra[4] = 8;
+    try fixture.enqueue(.event, &extra);
+    try host.poll(0);
+    host.owe_security(.{ .epoch = host.connection_epoch, .err = error.SecurityFailed, .state = .final });
+    host.security_command = .{ .epoch = host.connection_epoch, .request = .enable_encryption };
+    try std.testing.expectError(error.SecurityFailed, host.poll(0));
+    try std.testing.expectEqualSlices(u16, &.{8}, fixture.disconnected_handles[0..fixture.disconnections]);
+    try std.testing.expect(host.security_command != null and host.security_outcome == null);
+    try std.testing.expectEqual(@as(usize, 2), fixture.delivered);
+}
+
+test "host: unhandled events and stale-handle packets are ignored by poll" {
+    var fixture: Fixture = .{};
+    var host = try pending_pairing(false, &fixture);
+    try fixture.enqueue(.event, &.{ 0xff, 0 });
+    try fixture.enqueue(.event, &.{ 0x3e, 1, 0xff });
+    try fixture.enqueue(.event, &.{ 5, 4, 0, 8, 0, 0x13 });
+    try fixture.enqueue(.event, &.{ 8, 4, 0, 8, 0, 1 });
+    try fixture.enqueue(.event, &.{ 0x30, 3, 0, 8, 0 });
+    try fixture.enqueue(.event, &.{ 0x13, 5, 1, 8, 0, 1, 0 });
+    var stale_ltk = test_ltk;
+    stale_ltk[3] = 8;
+    try fixture.enqueue(.event, &stale_ltk);
+    try fixture.enqueue(.acl, &.{ 8, 0x20, 5, 0, 1, 0, 4, 0, 0x13 });
+    for (0..8) |_| try host.poll(0);
+    try std.testing.expectEqual(@as(?u16, 7), host.connection);
+    try std.testing.expect(host.security.?.state == .idle and host.security_command == null and host.last_encryption_status == null);
+    try std.testing.expectEqual(@as(u16, 0), host.acl_credits);
+    try std.testing.expectEqual(@as(usize, 8), fixture.delivered);
+}
+
+const AdvRace = enum {
+    none,
+    new_link,
+    ended_link,
+    untracked_link,
+
+    fn hook(comptime race: AdvRace, comptime event_first: bool) *const fn (*Fixture, []const u8) HCI_Transport.Error!bool {
+        return struct {
+            fn command(fixture: *Fixture, data: []const u8) HCI_Transport.Error!bool {
+                if (read16(data) != 0x200a) return false;
+                if (event_first) try events(fixture);
+                try fixture.enqueue(.event, &.{ 0x0e, 4, 1, 0x0a, 0x20, 0x12 });
+                if (!event_first) try events(fixture);
+                return true;
+            }
+            fn events(fixture: *Fixture) HCI_Transport.Error!void {
+                if (race == .none) return;
+                var complete = test_link;
+                if (race == .untracked_link) complete[4] = 8;
+                try fixture.enqueue(.event, &complete);
+                if (race == .ended_link) try fixture.enqueue(.event, &test_disconnect);
+            }
+        }.command;
+    }
+};
+
+test "host: advertising enable and disable in both orders, with and without a racing link, and with connect then disconnect in the drain" {
+    inline for (.{ AdvRace.none, AdvRace.new_link, AdvRace.ended_link }) |race| {
+        inline for (.{ false, true }) |event_first| {
+            for ([_]bool{ false, true }) |enable| {
+                var fixture: Fixture = .{ .on_command = race.hook(event_first), .packet_delay = procedure_timeout_ms + 1 };
+                var host = Host.init(fixture.transport());
+                host.server = try gatt.Server.init("race");
+                const result = if (enable) host.resume_advertising() else host.stop_advertising();
+                if (race == .none) {
+                    try std.testing.expectError(error.CommandFailed, result);
+                } else if (enable) {
+                    try std.testing.expectError(error.Busy, result);
+                } else try result;
+                try std.testing.expectEqual(@as(?u16, if (race == .new_link) 7 else null), host.connection);
+                try std.testing.expectEqual(@as(usize, switch (race) {
+                    .none => 1,
+                    .new_link => 2,
+                    .ended_link => 3,
+                    else => unreachable,
+                }), fixture.delivered);
+            }
+        }
+    }
+}
+
+test "host: an untracked peripheral link counts for the advertising race" {
+    var fixture: Fixture = .{ .on_command = AdvRace.untracked_link.hook(false) };
+    var host = Host.init(fixture.transport());
+    host.connection = 7;
+    try host.stop_advertising();
+    try std.testing.expectEqual(@as(u32, 1), host.peripheral_connections);
+    try std.testing.expectEqualSlices(u16, &.{8}, host.untracked[0..host.untracked_count]);
+    try std.testing.expectEqual(@as(usize, 2), fixture.delivered);
+}
+
+fn scan_advertisement_failure(comptime local: bool) *const fn (*Fixture, []const u8) HCI_Transport.Error!bool {
+    return struct {
+        fn send(fixture: *Fixture, data: []const u8) HCI_Transport.Error!bool {
+            if (read16(data) != 0x200c or data[3] != 1) return false;
+            fixture.scanning = true;
+            try fixture.enqueue(.event, &.{ 0x0e, 4, 1, 0x0c, 0x20, 0 });
+            try fixture.enqueue(.event, if (local) &test_link else &test_hardware_error);
+            return true;
+        }
+    }.send;
+}
+
+test "host: connect_named left early turns scanning off" {
+    inline for (.{ false, true }) |local| {
+        var fixture: Fixture = .{ .on_command = scan_advertisement_failure(local) };
+        var host = Host.init(fixture.transport());
+        var store: FailingStore = .{ .fail_load = true };
+        if (local) try host.configure_security(store.config());
+        try std.testing.expectError(if (local) error.StorageFailed else error.HardwareError, host.connect_named("test", 100, .default));
+        if (local) {
+            try std.testing.expectEqual(@as(usize, 3), fixture.commands);
+        } else {
+            try std.testing.expectEqual(@as(usize, 2), fixture.commands);
+            try std.testing.expect(fixture.scanning and host.named_scan == .off_owed);
+            try host.poll(0);
+        }
+        try std.testing.expect(host.named_scan == .off and !fixture.scanning);
+        try std.testing.expectEqual(@as(usize, 4), fixture.delivered);
+    }
+}
+
+fn cancel_correlation(comptime enhanced: bool, comptime event_first: bool) *const fn (*Fixture, []const u8) HCI_Transport.Error!bool {
+    return struct {
+        fn send(fixture: *Fixture, data: []const u8) HCI_Transport.Error!bool {
+            switch (read16(data)) {
+                0x200d => try fixture.enqueue(.event, &.{ 0x0f, 4, 0, 1, 0x0d, 0x20 }),
+                0x200e => {
+                    var wrong = test_link;
+                    wrong[6] = 0;
+                    wrong[4] = 8;
+                    wrong[8] = 0xe3;
+                    try fixture.enqueue(.event, &wrong);
+                    var correct: [33]u8 = @splat(0);
+                    correct[0..21].* = test_link;
+                    correct[6] = 0;
+                    if (enhanced) {
+                        correct[1] = 31;
+                        correct[2] = 0x0a;
+                        correct[30] = 10;
+                    }
+                    const complete = correct[0 .. @as(usize, correct[1]) + 2];
+                    if (event_first) try fixture.enqueue(.event, complete);
+                    try fixture.enqueue(.event, &.{ 0x0e, 4, 1, 0x0e, 0x20, 0x0c });
+                    if (!event_first) try fixture.enqueue(.event, complete);
+                },
+                else => return false,
+            }
+            return true;
+        }
+    }.send;
+}
+
+test "host: recovery after a disallowed cancel matches the central completion for the requested peer, with the completion dispatched before the 0x0C (in the Cancel's own wait) and after it (in the drain)" {
+    inline for (.{ false, true }) |enhanced| {
+        inline for (.{ false, true }) |event_first| {
+            for ([_]bool{ false, true }) |named| {
+                var fixture: Fixture = .{ .on_command = cancel_correlation(enhanced, event_first) };
+                var host = Host.init(fixture.transport());
+                if (named) {
+                    try host.connect_named("H2-PEER", 1, .default);
+                } else try host.connect_address(test_peer, 1, .default);
+                try std.testing.expectEqual(@as(?u16, 7), host.connection);
+                try std.testing.expectEqualSlices(u16, &.{8}, host.untracked[0..host.untracked_count]);
+                try std.testing.expectEqual(@as(usize, if (named) 8 else 4), fixture.delivered);
+            }
+        }
     }
 }

@@ -2763,12 +2763,13 @@ Configure before connecting, after `host.initialize()`:
 
 ```zig
 const smp = bluetooth.host.smp;
-// Keep storage, adapter and all callback contexts alive for the whole session.
+// Keep storage, adapter, provider and callback contexts alive for the lifetime of the host.
+var provider: bluetooth.SecurityProvider = .{};
 var adapter: smp.bonds.Nvs(hal.nvs_flash.Store.Handle) = .{
     .handle = try storage.open("ble_bonds", .read_write_purge),
 };
 try host.configure_security(.{
-    .crypto = bluetooth.security_crypto,
+    .crypto = provider.interface(),
     .store = adapter.interface(),
     .irk = local_irk, // Generate once, persist separately in NVS, reuse on reboot.
 });

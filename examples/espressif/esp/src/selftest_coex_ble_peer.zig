@@ -102,7 +102,7 @@ pub fn main() void {
 
 /// Connect, discover and subscribe; a link left half set up is dropped.
 fn link() ble.host.Error!void {
-    try host.connect_named(peer_name, 5000);
+    try host.connect_named(peer_name, 5000, ble.host.ConnectionParameters.default);
     errdefer host.disconnect() catch {};
     const peer = try host.discover();
     try host.subscribe(peer);

@@ -372,7 +372,7 @@ fn connect_peer() !void {
         try find_ready();
         const selected = peer.?;
         log_peer("initiate", selected);
-        host.connect_address(selected, 5000) catch |err| {
+        host.connect_address(selected, 5000, ble.host.ConnectionParameters.default) catch |err| {
             try retry_connection(err);
             continue;
         };

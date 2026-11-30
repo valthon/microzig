@@ -193,6 +193,7 @@ fn host_now(_: *anyopaque) u64 {
 }
 fn transport_error(err: Error) HCI_Transport.Error {
     return switch (err) {
+        error.NotEnabled => error.NotEnabled,
         error.Timeout => error.Timeout,
         error.ReceiveOverflow => error.ReceiveOverflow,
         error.InvalidPacket => error.InvalidPacket,
