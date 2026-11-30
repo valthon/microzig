@@ -50,7 +50,7 @@ jobs:
             while IFS= read -r -d '' path; do
               case "$path" in
                 # Manifests anywhere and shared build inputs can affect every job.
-                core/*|build.zig|build.zig.zon|*/build.zig.zon|build-internals/*|modules/*|.tool-versions|.gitattributes|.github/workflows/*)
+                core/*|build.zig|build.zig.zon|*/build.zig.zon|build-internals/*|modules/*|.tool-versions|.gitattributes|.github/workflows/*|.github/actions/*)
                   ports=true
                   ;;
               esac
@@ -76,6 +76,11 @@ jobs:
       uses: actions/checkout@v7
     - name: Setup Zig
       uses: mlugg/setup-zig@v2
+
+    - name: Fetch dependencies
+      uses: ./.github/actions/fetch-deps
+      with:
+        dirs: port/*/* examples/*/*
 
     - name: espressif/esp
       run: zig build test
@@ -158,6 +163,11 @@ jobs:
       uses: actions/checkout@v7
     - name: Setup Zig
       uses: mlugg/setup-zig@v2
+
+    - name: Fetch dependencies
+      uses: ./.github/actions/fetch-deps
+      with:
+        dirs: port/*/* examples/*/*
 
     - name: espressif/esp
       run: zig build -Doptimize=ReleaseSmall

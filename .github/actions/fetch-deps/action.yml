@@ -1,0 +1,46 @@
+name: Fetch Zig dependencies
+description: >
+  Fetch the Zig dependencies of the given package directories into
+  ZIG_LOCAL_PKG_DIR, retrying failed fetches, with the packages hosted on
+  Codeberg restored from and saved to the Actions cache (#130).
+
+inputs:
+  dirs:
+    description: Package directories, space-separated; bash globs are expanded.
+    required: true
+
+runs:
+  using: composite
+  steps:
+    # Packages are stored under their content hash, so a restored package that
+    # no manifest needs any more is never used, and a partial match is safe.
+    # Only the small Codeberg packages are cached; the rest come from hosts
+    # that have not dropped fetches, and some are too large to cache.
+    - name: Restore Codeberg packages
+      id: restore
+      uses: actions/cache/restore@v6
+      with:
+        path: |
+          ${{ env.ZIG_LOCAL_PKG_DIR }}/translate_c-*
+          ${{ env.ZIG_LOCAL_PKG_DIR }}/aro-*
+        key: zig-codeberg-${{ runner.os }}-${{ hashFiles('**/build.zig.zon') }}
+        restore-keys: zig-codeberg-${{ runner.os }}-
+
+    - name: Fetch dependencies
+      shell: bash
+      env:
+        DIRS: ${{ inputs.dirs }}
+      run: |
+        [[ -n "${ZIG_LOCAL_PKG_DIR:-}" ]] || { echo "::error::ZIG_LOCAL_PKG_DIR is not set"; exit 1; }
+        # DIRS is left unquoted so that its globs expand.
+        # shellcheck disable=SC2086
+        bash "$GITHUB_ACTION_PATH/fetch-deps.sh" $DIRS
+
+    - name: Save Codeberg packages
+      if: steps.restore.outputs.cache-hit != 'true'
+      uses: actions/cache/save@v6
+      with:
+        path: |
+          ${{ env.ZIG_LOCAL_PKG_DIR }}/translate_c-*
+          ${{ env.ZIG_LOCAL_PKG_DIR }}/aro-*
+        key: ${{ steps.restore.outputs.cache-primary-key }}

@@ -59,7 +59,7 @@ jobs:
             while IFS= read -r -d '' path; do
               case "$path" in
                 # Manifests anywhere and shared build inputs can affect every job.
-                core/*|build.zig|build.zig.zon|*/build.zig.zon|build-internals/*|modules/*|.tool-versions|.gitattributes|.github/workflows/*)
+                core/*|build.zig|build.zig.zon|*/build.zig.zon|build-internals/*|modules/*|.tool-versions|.gitattributes|.github/workflows/*|.github/actions/*)
                   regz=true
                   uf2=true
                   esp_image=true
@@ -139,11 +139,17 @@ jobs:
       matrix:
         os: ${{ fromJSON(github.event_name == 'workflow_dispatch' && '["ubuntu-latest", "windows-latest", "macos-latest"]' || '["ubuntu-latest", "windows-latest"]') }}
     runs-on: ${{ matrix.os }}
+    env:
+      ZIG_LOCAL_PKG_DIR: ${{ github.workspace }}/zig-pkg
     steps:
       - name: Checkout
         uses: actions/checkout@v7
       - name: Setup Zig
         uses: mlugg/setup-zig@v2
+      - name: Fetch dependencies
+        uses: ./.github/actions/fetch-deps
+        with:
+          dirs: tools/regz
       - name: Unit Test Regz
         run: zig build test
         working-directory: tools/regz
@@ -222,11 +228,17 @@ jobs:
     name: Check that stm32 generated code is up to date
     continue-on-error: true
     runs-on: ubuntu-latest
+    env:
+      ZIG_LOCAL_PKG_DIR: ${{ github.workspace }}/zig-pkg
     steps:
       - name: Checkout code
         uses: actions/checkout@v7
       - name: Setup Zig
         uses: mlugg/setup-zig@v2
+      - name: Fetch dependencies
+        uses: ./.github/actions/fetch-deps
+        with:
+          dirs: port/stmicro/stm32
       - name: Generate Code
         run: zig build -Dgenerate
         working-directory: port/stmicro/stm32
@@ -250,10 +262,16 @@ jobs:
     strategy:
       matrix:
         os: ${{ fromJSON(github.event_name == 'workflow_dispatch' && '["ubuntu-latest", "windows-latest", "macos-latest"]' || '["ubuntu-latest"]') }}
+    env:
+      ZIG_LOCAL_PKG_DIR: ${{ github.workspace }}/zig-pkg
     steps:
       - name: Checkout
         uses: actions/checkout@v7
       - name: Setup Zig
         uses: mlugg/setup-zig@v2
+      - name: Fetch dependencies
+        uses: ./.github/actions/fetch-deps
+        with:
+          dirs: .
       - name: Build
         run: zig build -Doptimize=ReleaseSmall
