@@ -136,9 +136,10 @@ test "entropy: random_fn past its deadline returns CryptoFailed" {
     pool.regs.tick_us = 1;
     var provider: TestProvider = .{ .pool = &pool };
     var out: [2]u8 = @splat(0xff);
+    const resets = entropy.reset_count_for_test();
     try std.testing.expectError(error.CryptoFailed, provider.interface().random(&out));
     try std.testing.expectEqual(@as(u64, 3969), pool.regs.clock_us);
-    try std.testing.expectEqual(@as(usize, 0), pool.regs.resets);
+    try std.testing.expectEqual(resets, entropy.reset_count_for_test());
     try std.testing.expectEqualSlices(u8, &.{ 7, 0xff }, &out);
 }
 

@@ -160,17 +160,23 @@ pub const TestPool = PoolWith(FakeRng);
 
 const FakeRng = struct {
     const Boundary = enum { before_tail_store, after_tail_store };
+    const ResetCalls = struct { owned: usize = 0, ownerless: usize = 0 };
+
+    // The reset path can run before a pool exists. Keep its record in the fake.
+    threadlocal var reset_calls: ResetCalls = .{};
 
     init_steps: u8 = 0,
     running: bool = false,
     starts: usize = 0,
     stops: usize = 0,
-    resets: usize = 0,
     event: bool = false,
     clear_pending_read: bool = false,
+    event_reads: usize = 0,
+    event_clears: usize = 0,
     value: u8 = 0,
     value_reads: usize = 0,
     clear_readbacks: usize = 0,
+    clock_reads: usize = 0,
     clock_us: u64 = 0,
     tick_us: u64 = 0,
     refill_pool: ?*TestPool = null,
@@ -185,6 +191,7 @@ const FakeRng = struct {
     }
 
     fn clear_event(self: *FakeRng) void {
+        self.event_clears += 1;
         if (self.init_steps == 1) self.init_steps = 2;
         self.clear_pending_read = self.event;
     }
@@ -217,6 +224,7 @@ const FakeRng = struct {
     }
 
     fn event_ready(self: *FakeRng) bool {
+        self.event_reads += 1;
         if (self.clear_pending_read) {
             self.clear_pending_read = false;
             self.event = false;
@@ -231,15 +239,20 @@ const FakeRng = struct {
     }
 
     fn now_us(self: *FakeRng) u64 {
+        self.clock_reads += 1;
         if (self.refill_pool) |pool| {
-            if (self.running) feed_byte(pool, @intCast(self.value_reads));
+            if (self.running) feed_byte(pool, @truncate(self.value_reads));
         }
-        defer self.clock_us += self.tick_us;
+        defer self.clock_us +|= self.tick_us;
         return self.clock_us;
     }
 
     fn reset(self: ?*FakeRng) void {
-        self.?.resets += 1;
+        if (self == null) {
+            reset_calls.ownerless += 1;
+        } else {
+            reset_calls.owned += 1;
+        }
     }
 
     fn inject(self: *FakeRng, pool: *TestPool, boundary: Boundary) void {
@@ -254,6 +267,10 @@ const FakeRng = struct {
     }
 };
 
+pub fn reset_count_for_test() usize {
+    return FakeRng.reset_calls.owned + FakeRng.reset_calls.ownerless;
+}
+
 pub fn feed_byte(pool: *TestPool, byte: u8) void {
     std.debug.assert(!pool.regs.event);
     pool.regs.value = byte;
@@ -262,7 +279,7 @@ pub fn feed_byte(pool: *TestPool, byte: u8) void {
 }
 
 fn fill_for_test(pool: *TestPool) void {
-    for (0..pool_size) |byte| feed_byte(pool, @intCast(byte));
+    for (0..pool_size) |byte| feed_byte(pool, @truncate(byte));
 }
 
 test "entropy: refill and drain" {
@@ -280,6 +297,7 @@ test "entropy: refill and drain" {
     try pool.take(out[0..2]);
     try std.testing.expectEqualSlices(u8, &.{ 8, 9 }, out[0..2]);
     try std.testing.expectEqual(@as(usize, 3), pool.regs.starts);
+    try std.testing.expectEqual(@as(usize, 0), pool.regs.clock_reads);
 }
 
 test "entropy: request larger than the pool" {
@@ -288,9 +306,11 @@ test "entropy: request larger than the pool" {
     fill_for_test(&pool);
     pool.regs.refill_pool = &pool;
     pool.regs.tick_us = 120;
-    var out: [pool_size + 7]u8 = undefined;
+    // Cross both the pool boundary and the fake's repeating byte sequence.
+    const request_size = @max(pool_size, 1 << @bitSizeOf(u8)) + 7;
+    var out: [request_size]u8 = undefined;
     try pool.take(&out);
-    for (out, 0..) |byte, i| try std.testing.expectEqual(i, byte);
+    for (out, 0..) |byte, i| try std.testing.expectEqual(@as(u8, @truncate(i)), byte);
 }
 
 test "entropy: rand_poll past its deadline resets" {
@@ -299,10 +319,28 @@ test "entropy: rand_poll past its deadline resets" {
     feed_byte(&pool, 5);
     pool.regs.tick_us = 1;
     var out: [2]u8 = @splat(0xff);
+    const before = FakeRng.reset_calls;
     TestPool.rand_poll(&pool, &out);
-    try std.testing.expectEqual(@as(usize, 1), pool.regs.resets);
+    try std.testing.expectEqual(before.owned + 1, FakeRng.reset_calls.owned);
+    try std.testing.expectEqual(before.ownerless, FakeRng.reset_calls.ownerless);
     try std.testing.expectEqual(@as(u64, 3969), pool.regs.clock_us);
     try std.testing.expectEqualSlices(u8, &.{ 5, 0xff }, &out);
+}
+
+test "entropy: RNG interrupt without an owner resets once" {
+    const before = FakeRng.reset_calls;
+    TestPool.rng_interrupt(null);
+    try std.testing.expectEqual(before.ownerless + 1, FakeRng.reset_calls.ownerless);
+    try std.testing.expectEqual(before.owned, FakeRng.reset_calls.owned);
+}
+
+test "entropy: rand_poll without an owner resets once" {
+    const before = FakeRng.reset_calls;
+    var out: [1]u8 = .{0xff};
+    TestPool.rand_poll(null, &out);
+    try std.testing.expectEqual(before.ownerless + 1, FakeRng.reset_calls.ownerless);
+    try std.testing.expectEqual(before.owned, FakeRng.reset_calls.owned);
+    try std.testing.expectEqual(@as(u8, 0xff), out[0]);
 }
 
 fn test_tail_store_race(boundary: FakeRng.Boundary, expected_tail: u32) !void {
@@ -347,7 +385,11 @@ test "entropy: entry with EVENTS_VALRDY clear stores nothing" {
     var pool: TestPool = .{};
     pool.start();
     feed_byte(&pool, 42);
+    const reads = pool.regs.event_reads;
+    const clears = pool.regs.event_clears;
     TestPool.rng_interrupt(&pool);
+    try std.testing.expectEqual(reads + 1, pool.regs.event_reads);
+    try std.testing.expectEqual(clears, pool.regs.event_clears);
     try std.testing.expectEqual(@as(usize, 1), pool.regs.value_reads);
     try std.testing.expectEqual(@as(usize, 1), pool.regs.clear_readbacks);
     try std.testing.expectEqual(@as(u32, 1), pool.head);
