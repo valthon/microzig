@@ -47,6 +47,19 @@ pub fn build(b: *std.Build) void {
     }
 
     add_ble_ownership_tests(b, mb, test_step, xiao_nrf52840_sense, optimize);
+    const link_test = b.step("test-ble-link", "Link the nRF52840 BLE fixture against Nordic archives");
+    if (b.option(bool, "configure-ble-link-test", "Resolve Nordic dependencies for test-ble-link") orelse false) {
+        const ble_target = mb.ports.nrf5x.with_ble(xiao_nrf52840_sense) orelse return;
+        const fw = add_ble_test_firmware(b, mb, ble_target, optimize, .linked);
+        const symbols = b.addSystemCommand(&.{ "llvm-nm", "--defined-only", "--extern-only", "--format=bsd" });
+        symbols.addFileArg(fw.exe.getEmittedBin());
+        symbols.expectStdOutMatch(" T mpsl_init\n");
+        symbols.expectStdOutMatch(" T sdc_enable\n");
+        link_test.dependOn(&symbols.step);
+    } else {
+        const missing_option = b.addFail("Run zig build test-ble-link -Dconfigure-ble-link-test=true");
+        link_test.dependOn(&missing_option.step);
+    }
 
     const available_examples = [_]Example{
         .{ .target = nrf52840_dongle, .name = "nrf52840_dongle_blinky", .file = "src/blinky.zig" },
@@ -133,6 +146,7 @@ const Example = struct {
 
 const OwnershipCase = enum {
     available,
+    linked,
     rng_fill,
     temp_init,
     temp_read,
@@ -146,6 +160,13 @@ const OwnershipCase = enum {
     lfclk_set_source,
     lfclk_get_source,
     ieee802154_init,
+    ieee802154_config_type,
+    ieee802154_cca_mode,
+    ieee802154_error,
+    ieee802154_ed_level,
+    ieee802154_deinit,
+    ieee802154_configure,
+    ieee802154_interface,
     ieee802154_radio_interrupt,
     ieee802154_timer_interrupt,
     time_init,
@@ -161,29 +182,20 @@ fn add_ble_ownership_tests(
     target: *const microzig.Target,
     optimize: std.builtin.OptimizeMode,
 ) void {
-    // These firmware checks exercise HAL ownership without pulling vendor
-    // archives into the example build. The dedicated bindings test checks that module.
-    const bindings = b.createModule(.{
-        .root_source_file = b.addWriteFiles().add("nrf_sdc.zig", ""),
-    });
+    // These compile checks exercise the resource guards without enabling startup vectors.
+    const bindings = b.createModule(.{ .root_source_file = b.addWriteFiles().add("nrf_sdc.zig", "") });
     var hal = target.hal.?;
-    hal.imports = b.allocator.dupe(std.Build.Module.Import, &.{
-        .{ .name = "nrf_sdc", .module = bindings },
-    }) catch @panic("out of memory");
-    const ble_target = target.derive(.{ .hal = hal });
+    const imports = b.allocator.alloc(std.Build.Module.Import, hal.imports.len + 1) catch @panic("out of memory");
+    @memcpy(imports[0..hal.imports.len], hal.imports);
+    imports[hal.imports.len] = .{ .name = "nrf_sdc", .module = bindings };
+    hal.imports = imports;
+    const ownership_target = target.derive(.{ .hal = hal });
 
     for (std.enums.values(OwnershipCase)) |case| {
-        const fw = mb.add_firmware(.{
-            .name = b.fmt("ble_ownership_{s}", .{@tagName(case)}),
-            .target = ble_target,
-            .optimize = optimize,
-            .root_source_file = b.path("src/compile_error/ble_ownership.zig"),
-        });
-        const options = b.addOptions();
-        options.addOption(OwnershipCase, "case", case);
-        fw.exe.root_module.addOptions("ownership_test", options);
+        if (case == .linked) continue;
+        const fw = add_ble_test_firmware(b, mb, ownership_target, optimize, case);
         const expected: ?[]const u8 = switch (case) {
-            .available => null,
+            .available, .linked => null,
             .rng_fill => "hal.rng.fill is unavailable with hal.ble",
             .temp_init => "hal.temp.init is unavailable with hal.ble",
             .temp_read => "hal.temp.read is unavailable with hal.ble",
@@ -197,6 +209,13 @@ fn add_ble_ownership_tests(
             .lfclk_set_source => "hal.clocks.lfclk.set_source is unavailable with hal.ble",
             .lfclk_get_source => "hal.clocks.lfclk.get_source is unavailable with hal.ble",
             .ieee802154_init => "hal.ieee802154.Radio.init is unavailable with hal.ble",
+            .ieee802154_config_type => "hal.ieee802154.Config is unavailable with hal.ble",
+            .ieee802154_cca_mode => "hal.ieee802154.CcaMode is unavailable with hal.ble",
+            .ieee802154_error => "hal.ieee802154.Error is unavailable with hal.ble",
+            .ieee802154_ed_level => "hal.ieee802154.ed_level is unavailable with hal.ble",
+            .ieee802154_deinit => "hal.ieee802154.Radio.deinit is unavailable with hal.ble",
+            .ieee802154_configure => "hal.ieee802154.Radio.configure is unavailable with hal.ble",
+            .ieee802154_interface => "hal.ieee802154.Radio.ieee802154_radio is unavailable with hal.ble",
             .ieee802154_radio_interrupt => "hal.ieee802154.radio_interrupt is unavailable with hal.ble",
             .ieee802154_timer_interrupt => "hal.ieee802154.timer_interrupt is unavailable with hal.ble",
             .time_init => "has no member named 'init'",
@@ -207,4 +226,23 @@ fn add_ble_ownership_tests(
         if (expected) |message| fw.exe.expect_errors = .{ .contains = message };
         test_step.dependOn(&fw.exe.step);
     }
+}
+
+fn add_ble_test_firmware(
+    b: *std.Build,
+    mb: *MicroBuild,
+    target: *const microzig.Target,
+    optimize: std.builtin.OptimizeMode,
+    case: OwnershipCase,
+) *MicroBuild.Firmware {
+    const fw = mb.add_firmware(.{
+        .name = b.fmt("ble_ownership_{s}", .{@tagName(case)}),
+        .target = target,
+        .optimize = optimize,
+        .root_source_file = b.path("src/compile_error/ble_ownership.zig"),
+    });
+    const options = b.addOptions();
+    options.addOption(OwnershipCase, "case", case);
+    fw.exe.root_module.addOptions("ownership_test", options);
+    return fw;
 }

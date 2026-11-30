@@ -106,7 +106,7 @@ fn ProviderWith(comptime Pool: type) type {
     };
 }
 
-const TestProvider = ProviderWith(entropy.TestPool);
+pub const TestProvider = ProviderWith(entropy.TestPool);
 const P256 = std.crypto.ecc.P256;
 const base_point: SMP_Crypto.Point = .{
     .x = P256.basePoint.x.toBytes(.big),

@@ -129,10 +129,38 @@ fn time_ready(ble: bool, started: bool) bool {
     return !ble or started;
 }
 
+const test_ble = @import("builtin").is_test and ble_enabled;
+pub const testing = if (test_ble) struct {
+    // Capture the panic message without stopping the host test runner.
+    pub var on_panic: ?*const fn ([]const u8) void = null;
+
+    pub fn reset() void {
+        @atomicStore(bool, &rtc_started, false, .release);
+    }
+
+    pub fn ready() bool {
+        return time_ready(ble_enabled, @atomicLoad(bool, &rtc_started, .acquire));
+    }
+} else struct {};
+
+/// HAL-internal clock precondition, shared by the BLE transport.
+pub fn panic_before_ble_init() void {
+    const message = "hal.time before hal.ble init";
+    if (test_ble) {
+        if (testing.on_panic) |handler| {
+            handler(message);
+            return;
+        }
+    }
+    @panic(message);
+}
+
 pub fn get_time_since_boot() time.Absolute {
     if (ble_enabled) {
-        if (!time_ready(ble_enabled, @atomicLoad(bool, &rtc_started, .acquire)))
-            @panic("hal.time before hal.ble init");
+        if (!time_ready(ble_enabled, @atomicLoad(bool, &rtc_started, .acquire))) {
+            panic_before_ble_init();
+            return @fromBackingInt(0);
+        }
     }
     return read_unchecked();
 }

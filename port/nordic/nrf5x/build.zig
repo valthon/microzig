@@ -304,6 +304,8 @@ fn ble_bindings(b: *std.Build, target: std.Build.ResolvedTarget) error{LazyDepen
     for ([_][]const u8{
         "softdevice_controller/lib/nrf52/soft-float/libsoftdevice_controller_multirole.a",
         "mpsl/lib/nrf52/soft-float/libmpsl.a",
+        // SDC references the protocol FEM API even on boards without an external FEM.
+        "mpsl/fem/common/lib/nrf52/soft-float/libmpsl_fem_common.a",
     }) |sub_path| {
         const archive = nrfxlib.path(sub_path);
         b.dependOnFileMetadata(archive);
@@ -368,6 +370,29 @@ pub fn build(b: *std.Build) void {
 }
 
 fn add_ble_host_tests(b: *std.Build, test_step: *std.Build.Step, optimize: std.builtin.OptimizeMode) void {
+    const host_config = b.addOptions();
+    host_config.addOption(bool, "asserts", true);
+    const host_drivers = b.createModule(.{
+        .root_source_file = b.path("../../../drivers/src/root.zig"),
+        .imports = &.{.{ .name = "config", .module = host_config.createModule() }},
+    });
+    const host_microzig = b.createModule(.{
+        .root_source_file = b.path("src/hal/radio/ble/host_microzig.zig"),
+        .imports = &.{.{ .name = "drivers", .module = host_drivers }},
+    });
+    const glue_tests = b.addRunArtifact(b.addTest(.{
+        .name = "ble_glue",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/hal.zig"),
+            .target = b.graph.host,
+            .optimize = optimize,
+            .imports = &.{.{ .name = "microzig", .module = host_microzig }},
+        }),
+        .filters = &.{ "ble:", "identity:", "ppi:" },
+    }));
+    glue_tests.stdio = .inherit;
+    test_step.dependOn(&glue_tests.step);
+
     const hci = b.createModule(.{
         .root_source_file = b.path("src/hal/radio/ble/hci_command.zig"),
         .target = b.graph.host,

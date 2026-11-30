@@ -25,6 +25,7 @@ const Command = struct {
 // Wire sizes from Core v6.2 Vol 4 Part E §7. Return sizes exclude the status
 // byte, which sdk-nrfxlib v3.4.2 returns separately from the output struct.
 fn command_table(comptime bind: anytype) []const Command {
+    @setEvalBranchQuota(4000);
     return &.{
         command(bind, 0x0406, "lc_disconnect", 3, 0, .status),
         command(bind, 0x0c01, "cb_set_event_mask", 8, 0, .complete),
@@ -66,8 +67,12 @@ fn command(
     };
 }
 
-fn bind_sdc(comptime symbol: []const u8, comptime _: u16, comptime params_len: u8, comptime returns_len: u8) Handler {
-    const call = @field(@import("nrf_sdc"), symbol);
+fn bind_sdc(comptime symbol: []const u8, comptime opcode: u16, comptime params_len: u8, comptime returns_len: u8) Handler {
+    const sdc = @import("nrf_sdc");
+    const suffix = symbol["sdc_hci_cmd_".len..];
+    if (@field(sdc, "SDC_HCI_OPCODE_CMD_" ++ uppercase(suffix)) != opcode)
+        @compileError(symbol ++ " does not match the Nordic opcode");
+    const call = @field(sdc, symbol);
     const args = @typeInfo(@TypeOf(call)).@"fn".param_types;
     const Params = if (params_len == 0) void else pointee(args[0].?);
     const Returns = if (returns_len == 0) void else pointee(args[@intFromBool(params_len != 0)].?);
@@ -93,7 +98,10 @@ fn bind_sdc(comptime symbol: []const u8, comptime _: u16, comptime params_len: u
     return &struct {
         fn invoke(params: []const u8, returns: []u8) u8 {
             // The HCI packet may be unaligned. Pass typed local copies to SDC.
-            const input = if (Params != void) std.mem.bytesToValue(Params, params) else {};
+            var input = if (Params != void) std.mem.bytesToValue(Params, params) else {};
+            // LE Enable Encryption and LE Long Term Key Request Reply carry an LTK.
+            defer if (opcode == 0x2019 or opcode == 0x201a)
+                std.crypto.secureZero(u8, std.mem.asBytes(&input));
             var output: Returns = undefined;
             if (Returns != void) @memset(std.mem.asBytes(&output), 0);
 
@@ -143,7 +151,7 @@ fn dispatch_with(table: []const Command, packet: []const u8, event: *[max_event_
             invalid_parameters;
 
         if (entry.reply == .status) return encode_status(event, opcode, status);
-        // Vol 4 Part E §4.4 requires the same handle as in the command on error.
+        // Vol 4 Part E §4.5.1 requires the same handle as in the command on error.
         if (status != 0 and entry.reply == .complete_with_handle and params.len >= 2)
             returns[0..2].* = params[0..2].*;
         return encode_complete(event, opcode, status, returns);
@@ -165,11 +173,45 @@ fn encode_status(event: *[max_event_size]u8, opcode: u16, status: u8) usize {
     return 6;
 }
 
-fn bind_fake(comptime _: []const u8, comptime opcode: u16, comptime params_len: u8, comptime returns_len: u8) Handler {
+fn uppercase(comptime text: []const u8) [text.len]u8 {
+    var result: [text.len]u8 = undefined;
+    inline for (text, &result) |byte, *out| out.* = std.ascii.toUpper(byte);
+    return result;
+}
+
+// Independent symbol-to-opcode fixture from nrfxlib v3.4.2 sdc_hci_cmd_*.h.
+// The production binding also checks the translated SDC_HCI_OPCODE_CMD_* constants.
+const nordic_opcodes = struct {
+    const lc_disconnect: u16 = 0x0406;
+    const cb_set_event_mask: u16 = 0x0c01;
+    const cb_reset: u16 = 0x0c03;
+    const ip_read_bd_addr: u16 = 0x1009;
+    const le_set_event_mask: u16 = 0x2001;
+    const le_read_buffer_size: u16 = 0x2002;
+    const le_set_random_address: u16 = 0x2005;
+    const le_set_adv_params: u16 = 0x2006;
+    const le_set_adv_data: u16 = 0x2008;
+    const le_set_adv_enable: u16 = 0x200a;
+    const le_set_scan_params: u16 = 0x200b;
+    const le_set_scan_enable: u16 = 0x200c;
+    const le_create_conn: u16 = 0x200d;
+    const le_create_conn_cancel: u16 = 0x200e;
+    const le_enable_encryption: u16 = 0x2019;
+    const le_long_term_key_request_reply: u16 = 0x201a;
+    const le_long_term_key_request_negative_reply: u16 = 0x201b;
+};
+
+fn bind_fake(comptime symbol: []const u8, comptime opcode: u16, comptime params_len: u8, comptime returns_len: u8) Handler {
+    const expected = @field(nordic_opcodes, symbol["sdc_hci_cmd_".len..]);
     return &struct {
         fn invoke(params: []const u8, returns: []u8) u8 {
+            std.testing.expectEqual(expected, opcode) catch @panic("wrong Nordic HCI symbol");
             std.testing.expectEqual(params_len, params.len) catch @panic("wrong fake input length");
             std.testing.expectEqual(returns_len, returns.len) catch @panic("wrong fake output length");
+            if ((opcode == 0x201a or opcode == 0x201b) and params[0] == 0xab) {
+                returns[0..2].* = .{ 0x11, 0x02 };
+                return 0x02;
+            }
             for (params, 0..) |byte, i|
                 std.testing.expectEqual(@as(u8, @truncate(opcode + i)), byte) catch @panic("wrong fake input bytes");
             for (returns, 0..) |*byte, i| byte.* = @truncate(opcode + i);
@@ -179,6 +221,20 @@ fn bind_fake(comptime _: []const u8, comptime opcode: u16, comptime params_len: 
 }
 
 const fake_table = command_table(bind_fake);
+
+pub fn dispatch_for_test(packet: []const u8, event: *[max_event_size]u8) error{InvalidPacket}!usize {
+    return dispatch_with(fake_table, packet, event);
+}
+
+test "hci_command: failed LTK replies echo the input handle instead of the SDC output" {
+    for ([_]u16{ 0x201a, 0x201b }, [_]u8{ 18, 2 }) |opcode, size| {
+        var packet = test_packet(opcode, size);
+        packet[3..5].* = .{ 0xab, 0x03 };
+        var event: [max_event_size]u8 = undefined;
+        const len = try dispatch_for_test(packet[0 .. header_size + @as(usize, size)], &event);
+        try std.testing.expectEqualSlices(u8, &.{ 0x0e, 6, 1, @truncate(opcode), 0x20, 0x02, 0xab, 0x03 }, event[0..len]);
+    }
+}
 
 fn test_packet(opcode: u16, params_len: u8) [header_size + 255]u8 {
     var packet: [header_size + 255]u8 = undefined;

@@ -496,6 +496,7 @@ pub const Radio = struct {
 
     /// Release the handle after all queued outcomes have been drained.
     pub fn deinit(self: *Radio) Error!void {
+        if (ble_enabled) @compileError("hal.ieee802154.Radio.deinit is unavailable with hal.ble");
         const cs = microzig.interrupt.enter_critical_section();
         defer cs.leave();
         if (owner != self) return;
@@ -750,6 +751,7 @@ pub const Radio = struct {
 
     /// Update settings as one generation. Use receive() to select a channel.
     pub fn configure(self: *Radio, config: Config) Error!void {
+        if (ble_enabled) @compileError("hal.ieee802154.Radio.configure is unavailable with hal.ble");
         const cs = microzig.interrupt.enter_critical_section();
         defer cs.leave();
         if (owner != self) return error.InvalidState;
@@ -763,6 +765,7 @@ pub const Radio = struct {
     }
 
     pub fn ieee802154_radio(self: *Radio) Interface {
+        if (ble_enabled) @compileError("hal.ieee802154.Radio.ieee802154_radio is unavailable with hal.ble");
         const cs = microzig.interrupt.enter_critical_section();
         defer cs.leave();
         if (owner == self and self.enabled) _ = self.resolve();
