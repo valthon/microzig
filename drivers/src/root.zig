@@ -220,6 +220,8 @@ pub const time = struct {
     }
 };
 
+pub const kv_store = @import("kv_store.zig");
+
 pub const DateTime = @import("base/DateTime.zig");
 
 pub const base = struct {
@@ -262,6 +264,7 @@ test {
 
     _ = time;
     _ = DateTime;
+    _ = kv_store;
 
     _ = base.DatagramDevice;
     _ = base.StreamDevice;
