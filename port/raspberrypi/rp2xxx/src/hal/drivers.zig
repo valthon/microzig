@@ -147,7 +147,7 @@ pub const I2C_DatagramDevice = struct {
             => error.IoError,
 
             error.Timeout => error.Timeout,
-            error.NoData => {},
+            error.NoData => {}, // Both vectors are empty.
         };
     }
 };
@@ -207,7 +207,7 @@ pub const I2C_Device = struct {
     }
 
     pub fn write_then_read(dev: I2C_Device, address: I2CAddress, src: []const u8, dst: []u8) I2CError!void {
-        try dev.bus.write_then_read_blocking(address, src, dst, dev.timeout);
+        return dev.writev_then_readv(address, &.{src}, &.{dst});
     }
 
     pub fn writev_then_readv(
@@ -333,7 +333,7 @@ pub const SPI_Device = struct {
         dev.bus.read_blocking(u8, dev.rx_dummy_data, datagrams);
     }
 
-    pub fn readv(dev: SPI_Device, datagrams: []const []const u8) !usize {
+    pub fn readv(dev: SPI_Device, datagrams: []const []u8) !usize {
         dev.bus.readv_blocking(u8, dev.rx_dummy_data, datagrams);
         return microzig.utilities.SliceVector([]u8).init(datagrams).size();
     }
@@ -362,8 +362,7 @@ pub const SPI_Device = struct {
 
     fn readv_fn(dd: *anyopaque, chunks: []const []u8) ReadError!usize {
         const dev: *SPI_Device = @ptrCast(@alignCast(dd));
-        dev.bus.readv_blocking(u8, dev.rx_dummy_data, chunks);
-        return microzig.utilities.SliceVector([]u8).init(chunks).size();
+        return dev.readv(chunks);
     }
 };
 

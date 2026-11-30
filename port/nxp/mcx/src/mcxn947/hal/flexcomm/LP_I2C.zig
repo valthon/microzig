@@ -1,6 +1,7 @@
 const std = @import("std");
+const use_fake_registers = @import("i2c-test-options").use_fake_registers;
 const microzig = @import("microzig");
-const FlexComm = @import("../flexcomm.zig").FlexComm;
+const FlexComm = microzig.hal.FlexComm;
 const SliceVector = microzig.utilities.SliceVector;
 
 const I2C_Device = microzig.drivers.base.I2C_Device;
@@ -52,7 +53,15 @@ pub const LP_I2C = enum(u4) {
         pub const Default = Config{ .baudrate = 100_000, .mode = .standard, .relaxed = false, .enabled = true, .debug = false, .enable_doze = false, .ignore_nack = false, .bus_idle_timeout = null, .pin_low_timeout = null, .sda_glitch_filter = null, .scl_glitch_filter = null };
     };
 
-    pub const Error = error{ UnexpectedNack, ArbitrationLost, FifoError, PinLowTimeout, BusBusy };
+    pub const Error = error{
+        UnexpectedNack,
+        ArbitrationLost,
+        FifoError,
+        PinLowTimeout,
+        BusBusy,
+        Timeout,
+        BufferOverrun,
+    };
 
     pub const ConfigError = error{UnsupportedBaudRate};
 
@@ -126,39 +135,38 @@ pub const LP_I2C = enum(u4) {
 
     /// Returns an error if any is indicated by the status register.
     pub fn check_flags(i2c: LP_I2C) Error!void {
-        const MSR = i2c.get_regs().MSR.read();
-        const NDF: bool = MSR.NDF == .INT_YES;
-        const ALF: bool = MSR.ALF == .INT_YES;
-        const FEF: bool = MSR.FEF == .INT_YES;
-        const PLTF: bool = MSR.PLTF == .INT_YES;
-        if (NDF or ALF or FEF or PLTF) {
-            // note: this may not clear FLTF flag (see reference manual)
-            i2c.clear_flags();
+        return i2c.check_status(i2c.get_regs().MSR.read());
+    }
 
-            // The sdk resets the fifos for some reason
-            // i2c.reset_fifos();
+    fn check_status(i2c: LP_I2C, MSR: @FieldType(chip.types.peripherals.LPI2C0, "MSR").underlying_type) Error!void {
+        // MCXN947_cm33_core0.xml, LPI2C0.MSR: NDF through PLTF are bits 10–13.
+        // Acknowledge only sampled errors. STOP and newly latched errors stay pending.
+        const errors = @as(u32, @bitCast(MSR)) & controller_error_flags;
+        if (errors == 0) return;
+        i2c.get_regs().MSR.write_raw(errors);
 
-            if (NDF) return error.UnexpectedNack;
-            if (ALF) return error.ArbitrationLost;
-            if (FEF) return error.FifoError;
-            if (PLTF) return error.PinLowTimeout;
-        }
-        return;
+        if (MSR.NDF == .INT_YES) return error.UnexpectedNack;
+        if (MSR.ALF == .INT_YES) return error.ArbitrationLost;
+        if (MSR.FEF == .INT_YES) return error.FifoError;
+        return error.PinLowTimeout;
     }
 
     pub fn clear_flags(i2c: LP_I2C) void {
-        i2c.get_regs().MSR.write_raw(0);
+        // MCXN947_cm33_core0.xml, LPI2C0.MSR: EPF through STF (bits 8–15)
+        // are oneToClear. Write only those bits without reading back MSR.
+        i2c.get_regs().MSR.write_raw(0xff00);
     }
 
     fn reset_fifos(i2c: LP_I2C) void {
-        i2c.get_regs().MCR.modify(.{ .RRF = .NOW_EMPTY, .RTF = .NOW_EMPTY });
+        i2c.get_regs().MCR.modify(.{ .RRF = .RESET, .RTF = .RESET });
     }
 
     fn get_n(i2c: LP_I2C) u4 {
         return @backingInt(i2c);
     }
 
-    pub fn get_regs(i2c: LP_I2C) RegTy {
+    pub fn get_regs(i2c: LP_I2C) if (use_fake_registers) *TestRegisters else RegTy {
+        if (use_fake_registers) return &test_registers[i2c.get_n()];
         return LP_I2C.Registers[i2c.get_n()];
     }
 
@@ -350,30 +358,95 @@ pub const LP_I2C = enum(u4) {
 
     /// Sends a I2C start. Blocks until the start command can be written in the tx fifo.
     /// Does not block until the start has been sent.
+    /// If a repeated START times out before it is queued, the caller must close the
+    /// previously opened transfer with `send_stop_blocking`.
     pub fn send_start_blocking(i2c: LP_I2C, address: u7, mode: enum(u2) { write = 0, read = 1 }) Error!void {
         try i2c.wait_for_tx_space();
 
         i2c.get_regs().MTDR.write(.{ .DATA = (@as(u8, address) << 1) | @backingInt(mode), .CMD = .GENERATE_START_AND_TRANSMIT_ADDRESS_IN_DATA_7_THROUGH_0 });
     }
 
-    /// Sends a I2C stop. Blocks until the stop command has been sent.
+    /// Sends an I2C STOP and waits for detection or an error.
+    /// Attempts bounded recovery before returning a software Timeout.
     pub fn send_stop_blocking(i2c: LP_I2C) Error!void {
+        var phase: TransferPhase = .data;
+        i2c.finish_blocking(&phase) catch |err| return i2c.recover_timeout(err, phase);
+    }
+
+    fn queue_stop(i2c: LP_I2C) void {
+        const regs = i2c.get_regs();
+        regs.MSR.write_raw(clear_sdf);
+        regs.MTDR.write(.{ .DATA = 0, .CMD = .GENERATE_STOP_CONDITION });
+    }
+
+    fn finish_blocking(i2c: LP_I2C, phase: *TransferPhase) Error!void {
         try i2c.wait_for_tx_space();
+        i2c.queue_stop();
+        phase.* = .stop_queued;
+        try wait_until(i2c, .stop, poll_limit);
+        i2c.get_regs().MSR.write_raw(clear_sdf);
+    }
 
-        i2c.get_regs().MTDR.write(.{ .DATA = 0, .CMD = .GENERATE_STOP_CONDITION });
+    fn recover_timeout(i2c: LP_I2C, err: Error, phase: TransferPhase) Error {
+        if (err != error.Timeout or phase == .idle) return err;
 
-        // wait for the tx fifo to be empty and stop be sent
-        var flags = i2c.get_regs().MSR.read();
-        try i2c.check_flags();
-        while (flags.SDF != .INT_YES and flags.TDF != .ENABLED) {
-            flags = i2c.get_regs().MSR.read();
-            try i2c.check_flags();
+        const regs = i2c.get_regs();
+        if (phase == .data) {
+            // MCXNP184M150F70RM, LPI2C MCR.RTF/RRF, MSR.MBF and MTDR.CMD.
+            // Discard outstanding commands so a full TX FIFO cannot block STOP.
+            i2c.reset_fifos();
+            if (regs.MSR.read().MBF == .IDLE) {
+                i2c.clear_recovery_flags(.data);
+                return err;
+            }
+            i2c.queue_stop();
         }
-        i2c.get_regs().MSR.write_raw(1 << 9);
+
+        // Give an already queued STOP time to complete without replacing it.
+        for (0..poll_limit) |_| {
+            // An idle controller can still have commands queued behind a busy bus.
+            const tx_empty = regs.MFSR.read().TXCOUNT == 0;
+            const status = regs.MSR.read();
+            if (status.MBF == .IDLE and tx_empty) {
+                regs.MCR.modify(.{ .RRF = .RESET });
+                i2c.clear_recovery_flags(.stop_queued);
+                return err;
+            }
+            // A receive command already executing can still fill RX before STOP.
+            if (i2c.can_read()) _ = regs.MRDR.read();
+        }
+        i2c.reset_after_timeout();
+        return err;
+    }
+
+    fn clear_recovery_flags(i2c: LP_I2C, phase: TransferPhase) void {
+        const regs = i2c.get_regs();
+        // Resample after cleanup. Errors observed here belong to the timed-out
+        // transfer, and events outside this sample must stay pending.
+        const stop_flag: u32 = if (phase == .stop_queued) clear_sdf else 0;
+        const mask = controller_error_flags | stop_flag;
+        const flags = @as(u32, @bitCast(regs.MSR.read())) & mask;
+        if (flags != 0) regs.MSR.write_raw(flags);
+    }
+
+    fn reset_after_timeout(i2c: LP_I2C) void {
+        // MCXNP184M150F70RM, LPI2C MCR.RST. Reset the controller so an
+        // executing receive cannot stall before STOP and pending commands
+        // cannot start after the timeout has been returned.
+        const regs = i2c.get_regs();
+        const control = regs.MCR.read();
+        var config: [controller_config_registers.len]u32 = undefined;
+        inline for (controller_config_registers, 0..) |name, index|
+            config[index] = @bitCast(@field(regs, name).read());
+
+        i2c.reset();
+        inline for (controller_config_registers, 0..) |name, index|
+            @field(regs, name).write_raw(config[index]);
+        regs.MCR.write(.{ .MEN = control.MEN, .DOZEN = control.DOZEN, .DBGEN = control.DBGEN });
     }
 
     fn wait_for_tx_space(i2c: LP_I2C) Error!void {
-        while (!i2c.can_write()) try i2c.check_flags();
+        return wait_until(i2c, .tx_space, poll_limit);
     }
 
     pub fn send_blocking(i2c: LP_I2C, address: u7, data: []const u8) Error!void {
@@ -383,12 +456,13 @@ pub const LP_I2C = enum(u4) {
         i2c.clear_flags();
 
         try i2c.send_start_blocking(address, .write);
+        var phase: TransferPhase = .data;
 
         for (data) |c| {
-            try i2c.wait_for_tx_space();
+            i2c.wait_for_tx_space() catch |err| return i2c.recover_timeout(err, phase);
             MTDR.* = c;
         }
-        try i2c.send_stop_blocking();
+        i2c.finish_blocking(&phase) catch |err| return i2c.recover_timeout(err, phase);
     }
 
     // Follows the linux kernel's approach
@@ -400,28 +474,58 @@ pub const LP_I2C = enum(u4) {
         },
         address: u16,
         chunks: union { read: []const []u8, write: []const []const u8 },
+
+        fn for_read(address: u16, chunks: []const []u8) I2C_Msg {
+            return .{ .address = address, .flags = .{ .direction = .read }, .chunks = .{ .read = chunks } };
+        }
+
+        fn has_data(message: I2C_Msg) bool {
+            const chunks: []const []const u8 = switch (message.flags.direction) {
+                .read => message.chunks.read,
+                .write => message.chunks.write,
+            };
+            for (chunks) |chunk| {
+                if (chunk.len != 0) return true;
+            }
+            return false;
+        }
     };
 
     pub fn transfer_blocking(i2c: LP_I2C, messages: []const I2C_Msg) Error!void {
+        for (messages) |message| {
+            if (message.flags.direction == .read) try i2c.check_read_size(message.chunks.read);
+        }
+
         // TODO: retries
         if (i2c.is_bus_busy()) return error.BusBusy;
         i2c.clear_flags();
 
+        var phase: TransferPhase = .idle;
         for (messages) |message| {
-            switch (message.flags.direction) {
-                .read => try i2c.readv_blocking(message),
-                .write => try i2c.writev_blocking(message),
-            }
+            if (!message.has_data()) continue;
+            const result = switch (message.flags.direction) {
+                .read => i2c.read_message(message, &phase),
+                .write => i2c.write_message(message, &phase),
+            };
+            result catch |err| return i2c.recover_timeout(err, phase);
         }
 
-        try i2c.send_stop_blocking();
+        if (phase == .data)
+            i2c.finish_blocking(&phase) catch |err| return i2c.recover_timeout(err, phase);
     }
 
     /// Sends `START` and the bytes to the given address.
     /// Skips empty datagrams.
-    /// Does not send `STOP` afterwards.
+    /// Leaves the transfer open on success. On Timeout after queuing START,
+    /// attempts bounded recovery. If START could not be queued, the caller
+    /// must close any previously opened transfer with `send_stop_blocking`.
     /// Does not check if the bus is busy and does not clear flags beforehand.
     pub fn writev_blocking(i2c: LP_I2C, msg: I2C_Msg) Error!void {
+        var phase: TransferPhase = .idle;
+        i2c.write_message(msg, &phase) catch |err| return i2c.recover_timeout(err, phase);
+    }
+
+    fn write_message(i2c: LP_I2C, msg: I2C_Msg, phase: *TransferPhase) Error!void {
         assert(msg.flags.direction == .write);
         const MTDR: *volatile u8 = @ptrCast(&i2c.get_regs().MTDR);
 
@@ -430,6 +534,7 @@ pub const LP_I2C = enum(u4) {
 
         // TODO: 10 bit addresses support
         try i2c.send_start_blocking(@truncate(msg.address), .write);
+        phase.* = .data;
 
         var iter = write_vec.iterator();
         while (iter.next_element()) |element| {
@@ -438,21 +543,30 @@ pub const LP_I2C = enum(u4) {
         }
     }
 
-    /// Sends `START` and the bytes to the give address
-    /// Does not send `STOP` afterwards.
+    /// Sends `START` and reads the bytes from the given address.
+    /// Leaves the transfer open on success. On Timeout after queuing START,
+    /// attempts bounded recovery. If START could not be queued, the caller
+    /// must close any previously opened transfer with `send_stop_blocking`.
     /// Does not check if the bus is busy and does not clear flags beforehand.
     ///
-    /// Currently, msg.buffer must be less than `8 × 256`.
+    /// Returns BufferOverrun if the receive vectors exceed the receive command capacity.
     pub fn readv_blocking(i2c: LP_I2C, msg: I2C_Msg) Error!void {
+        assert(msg.flags.direction == .read);
+        try i2c.check_read_size(msg.chunks.read);
+        var phase: TransferPhase = .idle;
+        i2c.read_message(msg, &phase) catch |err| return i2c.recover_timeout(err, phase);
+    }
+
+    fn read_message(i2c: LP_I2C, msg: I2C_Msg, phase: *TransferPhase) Error!void {
         assert(msg.flags.direction == .read);
 
         const read_vec = SliceVector([]u8).init(msg.chunks.read);
         var len = read_vec.size();
         if (len == 0) return; // other impls return error.NoData
-        assert(len <= i2c.get_fifo_sizes().tx * 256); // see comments above the loop below
 
         // TODO: 10 bit addresses support
         try i2c.send_start_blocking(@truncate(msg.address), .read);
+        phase.* = .data;
 
         // Because the tx fifo has a size of 8
         // we can issue at most eight 256 bytes read at once.
@@ -470,42 +584,89 @@ pub const LP_I2C = enum(u4) {
 
         var iter = read_vec.iterator();
         while (iter.next_element_ptr()) |element| {
-            try i2c.check_flags();
-            var mrdr = i2c.get_regs().MRDR.read();
-            while (mrdr.RXEMPTY == .EMPTY) {
-                try i2c.check_flags();
-                mrdr = i2c.get_regs().MRDR.read();
-            }
-            element.value_ptr.* = mrdr.DATA;
+            element.value_ptr.* = try wait_until(i2c, .rx_byte, poll_limit);
+        }
+    }
+
+    fn check_read_size(i2c: LP_I2C, chunks: []const []u8) Error!void {
+        var remaining = @as(usize, i2c.get_fifo_sizes().tx) * 256;
+        for (chunks) |chunk| {
+            if (chunk.len > remaining) return error.BufferOverrun;
+            remaining -= chunk.len;
         }
     }
 
     pub fn i2c_device(i2c: LP_I2C) I2C_Device {
-        return .{ .ptr = @ptrFromInt(@backingInt(i2c)), .vtable = &.{ .readv_fn = readv, .writev_fn = writev, .writev_then_readv_fn = writev_then_readv } };
+        return .{ .ptr = i2c.encode_context(), .vtable = &.{ .readv_fn = readv, .writev_fn = writev, .writev_then_readv_fn = writev_then_readv } };
+    }
+    fn encode_context(i2c: LP_I2C) *anyopaque {
+        // The opaque value carries an instance number and is never dereferenced.
+        return @ptrFromInt(@as(usize, i2c.get_n()) + 1);
+    }
+
+    fn decode_context(context: *anyopaque) LP_I2C {
+        return @fromBackingInt(@intCast(@intFromPtr(context) - 1));
     }
 };
 
+const TransferPhase = enum { idle, data, stop_queued };
+const clear_sdf = 1 << 9;
+const controller_error_flags = 0x3c00;
+const controller_config_registers = .{
+    "MCFGR0", "MCFGR1", "MCFGR2", "MCFGR3", "MDMR", "MCCR0", "MCCR1", "MFCR", "MDER", "MIER",
+};
+
+// Per-event software limit. A fresh budget for each byte or command lets
+// long transfers continue while they make progress, without requiring a timer.
+const poll_limit = if (use_fake_registers) 4 else 10_000_000;
+const WaitEvent = enum { tx_space, stop, rx_byte };
+
+fn wait_until(i2c: anytype, comptime event: WaitEvent, limit: usize) LP_I2C.Error!(if (event == .rx_byte) u8 else void) {
+    // Take a poll from the budget before reading any hardware event.
+    for (0..limit) |_| {
+        if (event != .stop) try i2c.check_flags();
+        switch (event) {
+            .tx_space => if (i2c.can_write()) return,
+            // MCXNP184M150F70RM, LPI2C MCFGR1.STOPCFG, MSR.SDF/MBF and MFSR.TXCOUNT.
+            .stop => {
+                // With ANY_STOP, SDF can latch before our queued START runs.
+                const tx_empty = i2c.get_fifo_counts().tx == 0;
+                const status = i2c.get_regs().MSR.read();
+                try i2c.check_status(status);
+                if (status.SDF == .INT_YES and status.MBF == .IDLE and tx_empty) return;
+            },
+            .rx_byte => {
+                const data = i2c.get_regs().MRDR.read();
+                if (data.RXEMPTY != .EMPTY) return data.DATA;
+            },
+        }
+    }
+    return error.Timeout;
+}
+
 // TODO: check for reserved addresses
 fn writev(d: *anyopaque, addr: I2C_Device.Address, datagrams: []const []const u8) I2C_Device.Error!void {
-    const dev: LP_I2C = @fromBackingInt(@intCast(@intFromPtr(d)));
+    const dev = LP_I2C.decode_context(d);
     const message: LP_I2C.I2C_Msg = .{ .address = @backingInt(addr), .flags = .{ .direction = .write }, .chunks = .{ .write = datagrams } };
     dev.transfer_blocking(&.{message}) catch |err| switch (err) {
         LP_I2C.Error.UnexpectedNack, LP_I2C.Error.FifoError, LP_I2C.Error.BusBusy, LP_I2C.Error.ArbitrationLost => {
             std.log.debug("ew: {}\n", .{err});
             return I2C_Device.Error.UnknownAbort;
         },
-        LP_I2C.Error.PinLowTimeout => return I2C_Device.Error.Timeout,
+        LP_I2C.Error.PinLowTimeout, LP_I2C.Error.Timeout => return I2C_Device.Error.Timeout,
+        error.BufferOverrun => return error.BufferOverrun,
     };
 }
 fn readv(d: *anyopaque, addr: I2C_Device.Address, datagrams: []const []u8) I2C_Device.Error!usize {
-    const dev: LP_I2C = @fromBackingInt(@intCast(@intFromPtr(d)));
-    const message: LP_I2C.I2C_Msg = .{ .address = @backingInt(addr), .flags = .{ .direction = .write }, .chunks = .{ .write = datagrams } };
+    const dev = LP_I2C.decode_context(d);
+    const message = LP_I2C.I2C_Msg.for_read(@backingInt(addr), datagrams);
     dev.transfer_blocking(&.{message}) catch |err| switch (err) {
         LP_I2C.Error.UnexpectedNack, LP_I2C.Error.FifoError, LP_I2C.Error.BusBusy, LP_I2C.Error.ArbitrationLost => {
             std.log.debug("er: {}\n", .{err});
             return I2C_Device.Error.UnknownAbort;
         },
-        LP_I2C.Error.PinLowTimeout => return I2C_Device.Error.Timeout,
+        LP_I2C.Error.PinLowTimeout, LP_I2C.Error.Timeout => return I2C_Device.Error.Timeout,
+        error.BufferOverrun => return error.BufferOverrun,
     };
 
     return SliceVector([]u8).init(datagrams).size();
@@ -517,15 +678,570 @@ fn writev_then_readv(
     write_chunks: []const []const u8,
     read_chunks: []const []u8,
 ) I2C_Device.Error!void {
-    const dev: LP_I2C = @fromBackingInt(@intCast(@intFromPtr(d)));
-    const messages: []const LP_I2C.I2C_Msg = &.{ .{ .address = @backingInt(addr), .flags = .{ .direction = .write }, .chunks = .{ .write = write_chunks } }, .{ .address = @backingInt(addr), .flags = .{ .direction = .read }, .chunks = .{ .read = read_chunks } } };
+    const dev = LP_I2C.decode_context(d);
+    const messages: []const LP_I2C.I2C_Msg = &.{ .{ .address = @backingInt(addr), .flags = .{ .direction = .write }, .chunks = .{ .write = write_chunks } }, LP_I2C.I2C_Msg.for_read(@backingInt(addr), read_chunks) };
     dev.transfer_blocking(messages) catch |err| switch (err) {
         LP_I2C.Error.UnexpectedNack, LP_I2C.Error.FifoError, LP_I2C.Error.BusBusy, LP_I2C.Error.ArbitrationLost => {
             std.log.debug("erw: {}\n", .{err});
             return I2C_Device.Error.UnknownAbort;
         },
-        LP_I2C.Error.PinLowTimeout => return I2C_Device.Error.Timeout,
+        LP_I2C.Error.PinLowTimeout, LP_I2C.Error.Timeout => return I2C_Device.Error.Timeout,
+        error.BufferOverrun => return error.BufferOverrun,
     };
 }
 
 // TODO: use the register VERID to check the presence of controller mode
+
+var test_registers: [10]TestRegisters = @splat(.{});
+
+const TestRegisters = struct {
+    const Registers = chip.types.peripherals.LPI2C0;
+    const Control = @FieldType(Registers, "MCR").underlying_type;
+    const Status = @FieldType(Registers, "MSR").underlying_type;
+    const Command = @FieldType(Registers, "MTDR").underlying_type;
+    const Receive = @FieldType(Registers, "MRDR").underlying_type;
+
+    MCR: struct {
+        value: Control = .{ .MEN = .ENABLED },
+        tx_resets: usize = 0,
+        controller_resets: usize = 0,
+
+        fn read(control: *@This()) Control {
+            return control.value;
+        }
+
+        fn write(control: *@This(), value: Control) void {
+            const regs: *TestRegisters = @fieldParentPtr("MCR", control);
+            control.value = value;
+            if (value.RST != .RESET) return;
+            control.controller_resets += 1;
+            regs.MSR.bus_active = false;
+            regs.MSR.stop_pending = false;
+            regs.MSR.flags = .{};
+            regs.MRDR.remaining = 0;
+            regs.MFSR.raw = 0;
+            inline for (controller_config_registers) |name| @field(regs, name).write_raw(0);
+        }
+
+        fn modify_one(control: *@This(), comptime name: []const u8, value: @FieldType(Control, name)) void {
+            @field(control.value, name) = value;
+        }
+
+        fn modify(control: *@This(), changes: anytype) void {
+            const regs: *TestRegisters = @fieldParentPtr("MCR", control);
+            if (@hasField(@TypeOf(changes), "RTF")) {
+                control.tx_resets += 1;
+                regs.MFSR.modify_one("TXCOUNT", 0);
+                if (regs.MSR.nack_on_tx_reset) regs.MSR.flags.NDF = .INT_YES;
+            }
+            regs.MFSR.modify_one("RXCOUNT", 0);
+        }
+    } = .{},
+    MCFGR0: @FieldType(Registers, "MCFGR0") = .{ .raw = 0 },
+    MCFGR1: @FieldType(Registers, "MCFGR1") = .{ .raw = 0 },
+    MCFGR2: @FieldType(Registers, "MCFGR2") = .{ .raw = 0 },
+    MCFGR3: @FieldType(Registers, "MCFGR3") = .{ .raw = 0 },
+    MDMR: @FieldType(Registers, "MDMR") = .{ .raw = 0 },
+    MCCR0: @FieldType(Registers, "MCCR0") = .{ .raw = 0 },
+    MCCR1: @FieldType(Registers, "MCCR1") = .{ .raw = 0 },
+    MFCR: @FieldType(Registers, "MFCR") = .{ .raw = 0 },
+    MDER: @FieldType(Registers, "MDER") = .{ .raw = 0 },
+    MIER: @FieldType(Registers, "MIER") = .{ .raw = 0 },
+    MFSR: @FieldType(Registers, "MFSR") = .{ .raw = 0 },
+    MSR: struct {
+        flags: Status = .{},
+        latch_before_clear: u32 = 0,
+        bus_active: bool = false,
+        stop_pending: bool = false,
+        stop_reads: usize = 0,
+        detect_stop: bool = true,
+        stop_at: usize = 3,
+        nack_at_stop: bool = false,
+        nack_on_tx_reset: bool = false,
+
+        fn read(status: *@This()) Status {
+            const regs: *TestRegisters = @fieldParentPtr("MSR", status);
+            if (status.stop_pending) {
+                status.stop_reads += 1;
+                if (regs.hold_start and status.stop_reads == 1) status.flags.SDF = .INT_YES;
+                const can_stop = !regs.hold_start and regs.MRDR.progress_before_stop(regs, status.stop_reads);
+                if (status.detect_stop and status.stop_reads >= status.stop_at and can_stop) {
+                    status.stop_pending = false;
+                    status.flags.SDF = .INT_YES;
+                    if (status.nack_at_stop) status.flags.NDF = .INT_YES;
+                    status.bus_active = false;
+                }
+            }
+            var sample = status.flags;
+            if (status.bus_active) {
+                sample.BBF = .BUSY;
+                sample.MBF = .BUSY;
+            }
+            if (regs.hold_start and regs.MFSR.read().TXCOUNT != 0) sample.BBF = .BUSY;
+            return sample;
+        }
+
+        fn write_raw(status: *@This(), mask: u32) void {
+            const pending = @as(u32, @bitCast(status.flags)) | status.latch_before_clear;
+            status.latch_before_clear = 0;
+            status.flags = @bitCast(pending & ~(mask & 0xff00));
+        }
+    } = .{},
+    MTDR: extern struct {
+        // The driver's byte stores target the DATA byte at the start of MTDR.
+        data: u8 = 0,
+        last_command: Command = .{},
+        address_byte: u8 = 0,
+        status_at_start: Status = .{},
+        stop_writes: u32 = 0,
+
+        fn write(tx: *@This(), command: Command) void {
+            tx.last_command = command;
+            const regs: *TestRegisters = @alignCast(@fieldParentPtr("MTDR", tx));
+            if (regs.hold_start) regs.MFSR.modify_one("TXCOUNT", regs.MFSR.read().TXCOUNT + 1);
+            if (command.CMD == .GENERATE_START_AND_TRANSMIT_ADDRESS_IN_DATA_7_THROUGH_0) {
+                tx.address_byte = command.DATA;
+                tx.status_at_start = regs.MSR.flags;
+                regs.MSR.bus_active = !regs.hold_start;
+                if (regs.stall_tx_after_start) regs.MFSR.modify_one("TXCOUNT", 8);
+            } else if (command.CMD == .GENERATE_STOP_CONDITION) {
+                tx.stop_writes += 1;
+                regs.MSR.stop_reads = 0;
+                regs.MSR.stop_pending = true;
+            } else if (command.CMD == .RECEIVE_DATA_7_THROUGH_0_PLUS_ONE) {
+                regs.MRDR.remaining += @as(usize, command.DATA) + 1;
+            }
+        }
+    } = .{},
+    MRDR: struct {
+        next_byte: u8 = 0x51,
+        stall: bool = false,
+        remaining: usize = 0,
+        resume_at: ?usize = null,
+        peak_rx: u8 = 0,
+        discarded: usize = 0,
+
+        fn progress_before_stop(rx: *@This(), regs: *TestRegisters, poll: usize) bool {
+            const resume_at = rx.resume_at orelse return true;
+            if (poll < resume_at) return false;
+
+            // The running command survives FIFO reset and a queued STOP.
+            const available = regs.MFSR.read().RXCOUNT;
+            const incoming: @TypeOf(available) = @intCast(@min(8 - available, rx.remaining));
+            rx.remaining -= incoming;
+            const filled = available + incoming;
+            regs.MFSR.modify_one("RXCOUNT", filled);
+            rx.peak_rx = @max(rx.peak_rx, filled);
+            return rx.remaining == 0;
+        }
+
+        fn read(rx: *@This()) Receive {
+            const regs: *TestRegisters = @alignCast(@fieldParentPtr("MRDR", rx));
+            if (rx.resume_at != null) {
+                const available = regs.MFSR.read().RXCOUNT;
+                if (available == 0) return .{};
+                regs.MFSR.modify_one("RXCOUNT", available - 1);
+                rx.discarded += 1;
+            } else {
+                if (rx.stall or rx.remaining == 0) return .{};
+                rx.remaining -= 1;
+            }
+            defer rx.next_byte +%= 1;
+            return .{ .DATA = rx.next_byte, .RXEMPTY = .NOT_EMPTY };
+        }
+    } = .{},
+    hold_start: bool = false,
+    stall_tx_after_start: bool = false,
+};
+
+test "I2C adapter reads into each vector on instance zero and waits for STOP" {
+    if (!use_fake_registers) return error.SkipZigTest;
+    const regs = &test_registers[0];
+    regs.* = .{};
+    const i2c: LP_I2C = @fromBackingInt(0);
+    const dev = i2c.i2c_device();
+    var first: [1]u8 = .{0};
+    var second: [1]u8 = .{0};
+
+    try std.testing.expectEqual(@as(usize, 2), try dev.readv(@fromBackingInt(0x42), &.{ &first, &.{}, &second }));
+    try std.testing.expectEqual(@as(u8, 0x85), regs.MTDR.address_byte);
+    try std.testing.expectEqualSlices(u8, &.{0x51}, &first);
+    try std.testing.expectEqualSlices(u8, &.{0x52}, &second);
+    try std.testing.expectEqual(.GENERATE_STOP_CONDITION, regs.MTDR.last_command.CMD);
+    try std.testing.expect(regs.MSR.stop_reads >= 3);
+    try std.testing.expectEqual(.INT_NO, regs.MSR.flags.SDF);
+}
+
+test "I2C adapter returns Timeout if a queued STOP never arrives" {
+    if (!use_fake_registers) return error.SkipZigTest;
+    const regs = &test_registers[0];
+    regs.* = .{};
+    regs.MSR.detect_stop = false;
+    const i2c: LP_I2C = @fromBackingInt(0);
+    const dev = i2c.i2c_device();
+    var byte: [1]u8 = .{0};
+
+    try std.testing.expectError(error.Timeout, dev.readv(@fromBackingInt(0x42), &.{&byte}));
+    try std.testing.expectEqual(@as(u8, 0x51), byte[0]);
+    try std.testing.expectEqual(.GENERATE_STOP_CONDITION, regs.MTDR.last_command.CMD);
+    try std.testing.expectEqual(@as(u32, 1), regs.MTDR.stop_writes);
+    try std.testing.expectEqual(@as(usize, 2 * poll_limit), regs.MSR.stop_reads);
+}
+
+test "I2C erased read can retry when RX resumes too late for STOP recovery" {
+    if (!use_fake_registers) return error.SkipZigTest;
+    const i2c: LP_I2C = @fromBackingInt(0);
+    const regs = i2c.get_regs();
+    regs.* = .{};
+    regs.MRDR.resume_at = poll_limit + 1;
+    const dev = i2c.i2c_device();
+    const address: I2C_Device.Address = @fromBackingInt(0x42);
+    var dest: [16]u8 = undefined;
+
+    try std.testing.expectError(error.Timeout, dev.readv(address, &.{&dest}));
+    try std.testing.expectEqual(@as(u32, 1), regs.MTDR.stop_writes);
+    try std.testing.expectEqual(@as(usize, 1), regs.MCR.controller_resets);
+    try std.testing.expect(!i2c.is_bus_busy());
+
+    regs.MRDR.resume_at = null;
+    try std.testing.expectEqual(@as(usize, 1), try dev.read(address, dest[0..1]));
+    try std.testing.expectEqual(@as(u8, 0x51), dest[0]);
+}
+
+test "I2C read size is checked before either direction can start" {
+    if (!use_fake_registers) return error.SkipZigTest;
+    const i2c: LP_I2C = @fromBackingInt(0);
+    const regs = i2c.get_regs();
+    regs.* = .{};
+    const dev = i2c.i2c_device();
+    const address: I2C_Device.Address = @fromBackingInt(0x42);
+    var dest: [2049]u8 = undefined;
+    const chunks: []const []u8 = &.{ dest[0..1024], &.{}, dest[1024..] };
+
+    try std.testing.expectError(error.BufferOverrun, dev.read(address, &dest));
+    try std.testing.expectError(error.BufferOverrun, dev.readv(address, chunks));
+    try std.testing.expectError(error.BufferOverrun, dev.write_then_read(address, &.{0x12}, &dest));
+    try std.testing.expectError(error.BufferOverrun, dev.writev_then_readv(address, &.{&.{0x12}}, chunks));
+    try std.testing.expectError(error.BufferOverrun, i2c.readv_blocking(LP_I2C.I2C_Msg.for_read(0x42, chunks)));
+    try std.testing.expectEqual(@as(u8, 0), regs.MTDR.address_byte);
+    try std.testing.expect(!i2c.is_bus_busy());
+
+    try std.testing.expectEqual(@as(usize, 2048), try dev.readv(address, &.{ dest[0..1024], dest[1024..2048] }));
+}
+
+test "I2C error acknowledgement retains STOP and unsampled errors" {
+    if (!use_fake_registers) return error.SkipZigTest;
+    const i2c: LP_I2C = @fromBackingInt(0);
+    const regs = i2c.get_regs();
+    regs.* = .{};
+    regs.MSR.flags = .{ .NDF = .INT_YES, .FEF = .INT_YES, .EPF = .INT_YES };
+    regs.MSR.latch_before_clear = @bitCast(TestRegisters.Status{ .SDF = .INT_YES, .ALF = .INT_YES });
+
+    try std.testing.expectError(error.UnexpectedNack, i2c.check_flags());
+    try std.testing.expectEqual(TestRegisters.Status{ .EPF = .INT_YES, .SDF = .INT_YES, .ALF = .INT_YES }, regs.MSR.flags);
+    try std.testing.expectError(error.ArbitrationLost, i2c.check_flags());
+    try std.testing.expectEqual(TestRegisters.Status{ .EPF = .INT_YES, .SDF = .INT_YES }, regs.MSR.flags);
+}
+
+test "I2C transfer clears stale W1C flags before checking for a new error" {
+    if (!use_fake_registers) return error.SkipZigTest;
+    const i2c: LP_I2C = @fromBackingInt(0);
+    const regs = i2c.get_regs();
+    regs.* = .{};
+    regs.MSR.flags = .{
+        .EPF = .INT_YES,
+        .SDF = .INT_YES,
+        .NDF = .INT_YES,
+        .ALF = .INT_YES,
+        .FEF = .INT_YES,
+        .PLTF = .INT_YES,
+        .DMF = .INT_YES,
+        .STF = .INT_YES,
+    };
+
+    const message: LP_I2C.I2C_Msg = .{ .address = 0x42, .flags = .{ .direction = .write }, .chunks = .{ .write = &.{&.{0x12}} } };
+    try i2c.transfer_blocking(&.{message});
+    try std.testing.expectEqual(@as(u8, 0x84), regs.MTDR.address_byte);
+    try std.testing.expectEqual(TestRegisters.Status{}, regs.MTDR.status_at_start);
+    try std.testing.expectEqual(TestRegisters.Status{}, regs.MSR.flags);
+}
+
+test "I2C STOP reports an error latched in the same status sample as STOP" {
+    if (!use_fake_registers) return error.SkipZigTest;
+    const i2c: LP_I2C = @fromBackingInt(0);
+    const regs = i2c.get_regs();
+    regs.* = .{};
+    regs.MSR.stop_at = 2;
+    regs.MSR.nack_at_stop = true;
+
+    try std.testing.expectError(error.UnexpectedNack, i2c.send_stop_blocking());
+    try std.testing.expectEqual(@as(usize, 2), regs.MSR.stop_reads);
+    try std.testing.expectEqual(.INT_YES, regs.MSR.flags.SDF);
+    try std.testing.expectEqual(.INT_NO, regs.MSR.flags.NDF);
+}
+
+test "I2C send timeout waits for the already queued STOP" {
+    if (!use_fake_registers) return error.SkipZigTest;
+    const i2c: LP_I2C = @fromBackingInt(0);
+    const regs = i2c.get_regs();
+    regs.* = .{};
+    regs.MSR.stop_at = poll_limit + 2;
+    regs.MSR.nack_at_stop = true;
+
+    try std.testing.expectError(error.Timeout, i2c.send_blocking(0x42, &.{0x12}));
+    try std.testing.expectEqual(@as(u32, 1), regs.MTDR.stop_writes);
+    try std.testing.expectEqual(@as(usize, 0), regs.MCR.tx_resets);
+    try std.testing.expectEqual(@as(usize, poll_limit + 2), regs.MSR.stop_reads);
+    try std.testing.expect(!i2c.is_bus_busy());
+    try std.testing.expectEqual(.INT_NO, regs.MSR.flags.NDF);
+    try i2c.send_start_blocking(0x43, .write);
+    try std.testing.expectEqual(@as(u8, 0x86), regs.MTDR.address_byte);
+}
+
+test "I2C idle timeout recovery acknowledges sampled errors after FIFO reset" {
+    if (!use_fake_registers) return error.SkipZigTest;
+    const i2c: LP_I2C = @fromBackingInt(0);
+    const regs = i2c.get_regs();
+    regs.* = .{};
+    regs.MFSR.modify_one("TXCOUNT", 8);
+    regs.MSR.flags.EPF = .INT_YES;
+    regs.MSR.nack_on_tx_reset = true;
+    regs.MSR.latch_before_clear = @bitCast(TestRegisters.Status{ .ALF = .INT_YES });
+
+    try std.testing.expectError(error.Timeout, i2c.send_stop_blocking());
+    try std.testing.expectEqual(@as(usize, 1), regs.MCR.tx_resets);
+    try std.testing.expectEqual(@as(u32, 0), regs.MTDR.stop_writes);
+    try std.testing.expectEqual(TestRegisters.Status{ .EPF = .INT_YES, .ALF = .INT_YES }, regs.MSR.flags);
+    try std.testing.expectError(error.ArbitrationLost, i2c.check_flags());
+    try i2c.send_start_blocking(0x43, .write);
+    try std.testing.expectEqual(@as(u8, 0x86), regs.MTDR.address_byte);
+}
+
+test "I2C direct STOP timeout drains in-flight RX and resets the stalled controller" {
+    if (!use_fake_registers) return error.SkipZigTest;
+    const i2c: LP_I2C = @fromBackingInt(0);
+    const regs = i2c.get_regs();
+    regs.* = .{};
+    regs.MRDR.resume_at = 1;
+    try i2c.send_start_blocking(0x42, .read);
+    regs.MTDR.write(.{ .CMD = .RECEIVE_DATA_7_THROUGH_0_PLUS_ONE, .DATA = 15 });
+
+    try std.testing.expectError(error.Timeout, i2c.send_stop_blocking());
+    try std.testing.expectEqual(@as(u32, 1), regs.MTDR.stop_writes);
+    try std.testing.expectEqual(@as(usize, poll_limit), regs.MRDR.discarded);
+    try std.testing.expectEqual(@as(usize, 1), regs.MCR.controller_resets);
+    try std.testing.expect(!i2c.is_bus_busy());
+
+    regs.MRDR.resume_at = null;
+    try i2c.send_blocking(0x42, &.{0x34});
+}
+
+test "I2C foreign STOP cannot complete a transfer with a queued START" {
+    if (!use_fake_registers) return error.SkipZigTest;
+    const i2c: LP_I2C = @fromBackingInt(0);
+    const regs = i2c.get_regs();
+    const dev = i2c.i2c_device();
+    const address: I2C_Device.Address = @fromBackingInt(0x42);
+
+    for ([_]bool{ false, true }) |erased| {
+        regs.* = .{ .hold_start = true };
+        if (erased) {
+            try std.testing.expectError(error.Timeout, dev.write(address, &.{0x12}));
+        } else {
+            try std.testing.expectError(error.Timeout, i2c.send_blocking(0x42, &.{0x12}));
+        }
+        try std.testing.expectEqual(@as(u32, 1), regs.MTDR.stop_writes);
+        try std.testing.expectEqual(@as(usize, 2 * poll_limit), regs.MSR.stop_reads);
+        try std.testing.expectEqual(@as(usize, 1), regs.MCR.controller_resets);
+        try std.testing.expectEqual(@as(u8, 0), i2c.get_fifo_counts().tx);
+        try std.testing.expect(!regs.MSR.stop_pending);
+
+        regs.hold_start = false;
+        try dev.write(address, &.{0x34});
+    }
+}
+
+const FakeController = struct {
+    MSR: StopStatus = .{},
+    MRDR: ReceiveData = .{},
+    tx_polls: usize = 0,
+    fail: bool = false,
+
+    const StopStatus = struct {
+        polls: usize = 0,
+
+        fn read(status: *StopStatus) struct { SDF: enum { INT_NO, INT_YES }, TDF: enum { ENABLED }, MBF: enum { IDLE } } {
+            status.polls += 1;
+            return .{ .SDF = if (status.polls >= 2) .INT_YES else .INT_NO, .TDF = .ENABLED, .MBF = .IDLE };
+        }
+    };
+
+    const ReceiveData = struct {
+        polls: usize = 0,
+
+        fn read(reg: *ReceiveData) struct { RXEMPTY: enum { EMPTY, DATA_READY }, DATA: u8 } {
+            reg.polls += 1;
+            return .{ .RXEMPTY = if (reg.polls >= 2) .DATA_READY else .EMPTY, .DATA = 0x51 };
+        }
+    };
+
+    fn get_regs(fake: *FakeController) *FakeController {
+        return fake;
+    }
+
+    fn can_write(fake: *FakeController) bool {
+        fake.tx_polls += 1;
+        return fake.tx_polls >= 2;
+    }
+
+    fn get_fifo_counts(_: *FakeController) struct { tx: u8 } {
+        return .{ .tx = 0 };
+    }
+
+    fn check_flags(fake: *FakeController) LP_I2C.Error!void {
+        if (fake.fail) return error.PinLowTimeout;
+    }
+
+    fn check_status(fake: *FakeController, _: anytype) LP_I2C.Error!void {
+        return fake.check_flags();
+    }
+};
+
+test "STOP wait ignores transmit requests and preserves controller errors" {
+    var fake: FakeController = .{};
+    try wait_until(&fake, .stop, 2);
+    try std.testing.expectEqual(@as(usize, 2), fake.MSR.polls);
+    fake.fail = true;
+    try std.testing.expectError(error.PinLowTimeout, wait_until(&fake, .stop, 2));
+}
+
+test "TX, RX and STOP waits time out when progress stops" {
+    var fake: FakeController = .{};
+    try std.testing.expectError(error.Timeout, wait_until(&fake, .tx_space, 1));
+    try std.testing.expectError(error.Timeout, wait_until(&fake, .rx_byte, 1));
+    try std.testing.expectError(error.Timeout, wait_until(&fake, .stop, 1));
+    try std.testing.expectEqual(@as(usize, 1), fake.tx_polls);
+    try std.testing.expectEqual(@as(usize, 1), fake.MRDR.polls);
+    try std.testing.expectEqual(@as(usize, 1), fake.MSR.polls);
+
+    // Each next sample would be ready, but an exhausted budget cannot take it.
+    try std.testing.expectError(error.Timeout, wait_until(&fake, .tx_space, 0));
+    try std.testing.expectError(error.Timeout, wait_until(&fake, .rx_byte, 0));
+    try std.testing.expectError(error.Timeout, wait_until(&fake, .stop, 0));
+    try std.testing.expectEqual(@as(usize, 1), fake.tx_polls);
+    try std.testing.expectEqual(@as(usize, 1), fake.MRDR.polls);
+    try std.testing.expectEqual(@as(usize, 1), fake.MSR.polls);
+
+    try wait_until(&fake, .tx_space, 1);
+    try std.testing.expectEqual(@as(u8, 0x51), try wait_until(&fake, .rx_byte, 1));
+    try wait_until(&fake, .stop, 1);
+}
+
+test "I2C send and erased write timeouts release the bus after a full TX FIFO" {
+    if (!use_fake_registers) return error.SkipZigTest;
+    const i2c: LP_I2C = @fromBackingInt(0);
+    const regs = i2c.get_regs();
+    const dev = i2c.i2c_device();
+    const address: I2C_Device.Address = @fromBackingInt(0x42);
+
+    for ([_]bool{ false, true }) |erased| {
+        regs.* = .{ .stall_tx_after_start = true };
+        if (erased) {
+            try std.testing.expectError(error.Timeout, dev.writev(address, &.{&.{0x12}}));
+        } else {
+            try std.testing.expectError(error.Timeout, i2c.send_blocking(0x42, &.{0x12}));
+        }
+        try std.testing.expectEqual(@as(usize, 1), regs.MCR.tx_resets);
+        try std.testing.expectEqual(@as(u32, 1), regs.MTDR.stop_writes);
+        try std.testing.expect(!i2c.is_bus_busy());
+
+        regs.stall_tx_after_start = false;
+        try dev.writev(address, &.{&.{0x34}});
+    }
+}
+
+test "I2C combined timeout releases the bus when no RX data arrives" {
+    if (!use_fake_registers) return error.SkipZigTest;
+    const i2c: LP_I2C = @fromBackingInt(0);
+    const regs = i2c.get_regs();
+    regs.* = .{};
+    regs.MRDR.stall = true;
+    const dev = i2c.i2c_device();
+    const address: I2C_Device.Address = @fromBackingInt(0x42);
+    var dest: [1]u8 = .{0};
+
+    try std.testing.expectError(error.Timeout, dev.writev_then_readv(address, &.{&.{0x12}}, &.{&dest}));
+    try std.testing.expectEqual(@as(usize, 1), regs.MCR.tx_resets);
+    try std.testing.expectEqual(@as(u32, 1), regs.MTDR.stop_writes);
+    try std.testing.expect(!i2c.is_bus_busy());
+}
+
+test "I2C direct STOP and vectored write recover a full TX FIFO" {
+    if (!use_fake_registers) return error.SkipZigTest;
+    const i2c: LP_I2C = @fromBackingInt(0);
+    const regs = i2c.get_regs();
+    const message: LP_I2C.I2C_Msg = .{ .address = 0x42, .flags = .{ .direction = .write }, .chunks = .{ .write = &.{&.{0x12}} } };
+
+    for ([_]bool{ false, true }) |stop| {
+        regs.* = .{ .stall_tx_after_start = true };
+        if (stop) {
+            try i2c.send_start_blocking(0x42, .write);
+            try std.testing.expectError(error.Timeout, i2c.send_start_blocking(0x42, .read));
+            try std.testing.expectEqual(@as(u32, 0), regs.MTDR.stop_writes);
+            try std.testing.expectError(error.Timeout, i2c.send_stop_blocking());
+        } else {
+            try std.testing.expectError(error.Timeout, i2c.writev_blocking(message));
+        }
+        try std.testing.expectEqual(@as(usize, 1), regs.MCR.tx_resets);
+        try std.testing.expectEqual(@as(u32, 1), regs.MTDR.stop_writes);
+        try std.testing.expect(!i2c.is_bus_busy());
+
+        regs.stall_tx_after_start = false;
+        try i2c.send_blocking(0x42, &.{0x34});
+    }
+}
+
+test "I2C direct vectored read recovers when RX stays empty" {
+    if (!use_fake_registers) return error.SkipZigTest;
+    const i2c: LP_I2C = @fromBackingInt(0);
+    const regs = i2c.get_regs();
+    regs.* = .{};
+    regs.MRDR.stall = true;
+    var dest: [1]u8 = undefined;
+    const message: LP_I2C.I2C_Msg = .{ .address = 0x42, .flags = .{ .direction = .read }, .chunks = .{ .read = &.{&dest} } };
+
+    try std.testing.expectError(error.Timeout, i2c.readv_blocking(message));
+    try std.testing.expectEqual(@as(u32, 1), regs.MTDR.stop_writes);
+    try std.testing.expect(!i2c.is_bus_busy());
+    try i2c.send_blocking(0x42, &.{0x34});
+}
+
+test "I2C timeout resets a receive that can keep STOP blocked after recovery" {
+    if (!use_fake_registers) return error.SkipZigTest;
+    const i2c: LP_I2C = @fromBackingInt(0);
+    const regs = i2c.get_regs();
+    const dev = i2c.i2c_device();
+    const address: I2C_Device.Address = @fromBackingInt(0x42);
+
+    for ([_]usize{ 1, poll_limit + 1 }) |resume_at| {
+        regs.* = .{};
+        regs.MRDR.resume_at = resume_at;
+        const clock = @as(@FieldType(TestRegisters.Registers, "MCCR0").underlying_type, .{ .CLKLO = 31 });
+        regs.MCCR0.write(clock);
+        var dest: [16]u8 = undefined;
+
+        try std.testing.expectError(error.Timeout, dev.writev_then_readv(address, &.{&.{0x12}}, &.{&dest}));
+        try std.testing.expectEqual(@as(u32, 1), regs.MTDR.stop_writes);
+        try std.testing.expectEqual(@as(usize, poll_limit), regs.MSR.stop_reads);
+        try std.testing.expectEqual(@as(u8, if (resume_at == 1) 8 else 0), regs.MRDR.peak_rx);
+        try std.testing.expectEqual(@as(usize, if (resume_at == 1) poll_limit else 0), regs.MRDR.discarded);
+        try std.testing.expectEqual(@as(usize, 1), regs.MCR.controller_resets);
+        try std.testing.expectEqual(.ENABLED, regs.MCR.read().MEN);
+        try std.testing.expectEqual(clock, regs.MCCR0.read());
+        try std.testing.expectEqual(@as(usize, 0), regs.MRDR.remaining);
+        try std.testing.expect(!i2c.is_bus_busy());
+
+        regs.MRDR.resume_at = null;
+        try dev.writev(address, &.{&.{0x34}});
+    }
+}

@@ -59,7 +59,12 @@ pub fn init(dep: *std.Build.Dependency) ?Self {
         // TODO: not need that ?
         .stack = .{ .symbol_name = "end_of_stack" },
         .linker_script = .{ .generate = .none, .file = b.path("linker.ld") },
-        .hal = .{ .root_source_file = b.path("src/mcxn947/hal/hal.zig") },
+        .hal = .{
+            .root_source_file = b.path("src/mcxn947/hal/hal.zig"),
+            .imports = b.allocator.dupe(std.Build.Module.Import, &.{
+                .{ .name = "i2c-test-options", .module = i2c_test_options(b, false) },
+            }) catch @panic("OOM"),
+        },
     };
 
     return .{
@@ -74,6 +79,55 @@ pub fn init(dep: *std.Build.Dependency) ?Self {
     };
 }
 
-pub fn build(b: *std.Build) void {
-    _ = b.step("test", "Run platform agnostic unit tests");
+pub fn build(b: *std.Build) !void {
+    const tests = b.createModule(.{
+        .root_source_file = b.path("src/mcxn947/hal/flexcomm/LP_I2C.zig"),
+        .target = b.graph.host,
+        .optimize = b.standardOptimizeOption(.{}),
+    });
+    const use_fake_registers = try add_i2c_host_imports(b, tests);
+    tests.addImport("i2c-test-options", i2c_test_options(b, use_fake_registers));
+
+    const lp_i2c_tests = b.addTest(.{ .root_module = tests });
+    const test_step = b.step("test", "Run platform agnostic unit tests");
+    test_step.dependOn(&b.addRunArtifact(lp_i2c_tests).step);
+}
+
+fn i2c_test_options(b: *std.Build, use_fake_registers: bool) *std.Build.Module {
+    const options = b.addOptions();
+    options.addOption(bool, "use_fake_registers", use_fake_registers);
+    return options.createModule();
+}
+
+fn add_i2c_host_imports(b: *std.Build, tests: *std.Build.Module) !bool {
+    const core_path = "../../../core/src/microzig.zig";
+    const drivers_path = "../../../drivers/src/root.zig";
+    // Standalone port archives omit the sibling sources used by these host tests.
+    for ([_][]const u8{ core_path, drivers_path }) |path| {
+        b.root.access(b.graph.io, path, .{}) catch |err| switch (err) {
+            error.FileNotFound => return false,
+            else => return err,
+        };
+    }
+
+    const svd = try b.dependencyLazy("mcux-soc-svd", .{});
+    const internals = b.dependency("microzig/build-internals", .{});
+    const regz = internals.builder.dependency("regz", .{ .optimize = .safe }).artifact("regz");
+    const generate_chip = b.addRunArtifact(regz);
+    generate_chip.addArgs(&.{ "--format", "svd", "--output_path" });
+    const chip_dir = generate_chip.addOutputDirectoryArg2("chips", .{});
+    generate_chip.addFileArg2(svd.path("MCXN947/MCXN947_cm33_core0.xml"), .{});
+
+    const chip = b.createModule(.{ .root_source_file = chip_dir.path(b, "MCXN947_cm33_core0.zig") });
+    const core = b.createModule(.{
+        .root_source_file = b.path(core_path),
+        .imports = &.{
+            .{ .name = "chip", .module = chip },
+            .{ .name = "drivers", .module = b.createModule(.{ .root_source_file = b.path(drivers_path) }) },
+        },
+    });
+    chip.addImport("microzig", core);
+
+    tests.addImport("microzig", core);
+    return true;
 }
