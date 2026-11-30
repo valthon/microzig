@@ -26,6 +26,9 @@ comptime {
     _ = microzig.export_startup();
 }
 
+const ep0_max_packet_size = 64;
+const report_max_packet_size = 8;
+
 // ============== HID Descriptor ================
 const DeviceDescriptor = [18]u8{
     0x12, // bLength
@@ -34,7 +37,7 @@ const DeviceDescriptor = [18]u8{
     0x00, // bDeviceClass (Defined at Interface)
     0x00, // bDeviceSubClass
     0x00, // bDeviceProtocol
-    0x40, // bMaxPacketSize0 (64 bytes)
+    ep0_max_packet_size, // bMaxPacketSize0
     0x55, 0xF0, // idVendor FOSS
     0x01, 0x98, // idProduct (0x9801) HID
     0x00, 0x01, // bcdDevice (1.00)
@@ -85,7 +88,7 @@ const ConfigurationDescriptor = [34]u8{
     0x05, // bDescriptorType (Endpoint)
     0x81, // bEndpointAddress (EP1 IN)
     0x03, // bmAttributes (Interrupt)
-    0x08, 0x00, // wMaxPacketSize (8 bytes)
+    report_max_packet_size, 0x00, // wMaxPacketSize
     0x0A, // bInterval (10 ms)
 };
 
@@ -181,6 +184,7 @@ fn set_addr(receive_addr: u7, epc: EpControl) void {
 }
 
 fn ep0_setup(epc: EpControl, _: ?*anyopaque) void {
+    device_addr = null;
     const setup = epc.read_buffer(&EP0_RX_BUFFER) catch unreachable;
     if (setup.len == 0) {
         return;
@@ -206,6 +210,7 @@ fn ep0_rx(epc: EpControl, _: ?*anyopaque) void {
 
 fn ep0_tx(epc: EpControl, _: ?*anyopaque) void {
     if (device_addr) |addr| {
+        device_addr = null;
         usb_ll.set_addr(addr);
     }
     epc.set_status(.RX, .Valid, .no_change) catch unreachable;
@@ -223,8 +228,9 @@ const endpoint0 = usb_ll.Endpoint{
     .ep_kind = false,
     .rx_reset_state = .Valid,
     .tx_reset_state = .Nak,
-    .rx_buffer_size = .{ .block_qtd = 2, .block_size = .@"32bytes" },
-    .tx_buffer_size = 64,
+    .rx_buffer_size = .from_bytes(ep0_max_packet_size),
+    .tx_buffer_size = ep0_max_packet_size,
+    .tx_max_packet_size = ep0_max_packet_size,
     .rx_callback = ep0_rx,
     .tx_callback = ep0_tx,
     .setup_callback = ep0_setup,
@@ -235,28 +241,40 @@ const endpoint1 = usb_ll.Endpoint{
     .endpoint = 1,
     .ep_type = .Interrupt,
     .ep_kind = false,
-    .rx_reset_state = .Nak,
     .tx_reset_state = .Nak,
-    .rx_buffer_size = .{ .block_qtd = 1, .block_size = .@"2bytes" },
+    .rx_buffer_size = .from_bytes(0),
     .tx_buffer_size = 16,
+    .tx_max_packet_size = report_max_packet_size,
     .tx_callback = ep1_tx,
 };
+
+fn bus_reset(_: ?*anyopaque) void {
+    device_addr = null;
+    config = false;
+    to_report = false;
+    usb_ll.default_reset_handler();
+}
 
 const USB_conf = usb_ll.Config{
     .endpoints = &.{ endpoint0, endpoint1 },
     .RX_buffer = &USB_RX_BUFFER,
+    .reset_callback = bus_reset,
 };
 
 //TODO: full HID report function
 fn report(keys: []const u8) void {
     const len = @min(keys.len, 5);
-    const epc = usb_ll.EpControl.EPC1;
-    const report_flag: *volatile bool = &to_report;
-    if (!config) return;
-    while (report_flag.*) {}
-    std.mem.copyForwards(u8, hid_send[3..], keys[0..len]);
-    report_flag.* = true;
-    epc.USB_send(&hid_send, .no_change) catch unreachable;
+    while (true) {
+        const cs = microzig.interrupt.enter_critical_section();
+        defer cs.leave();
+        if (!config) return;
+        if (to_report) continue;
+
+        std.mem.copyForwards(u8, hid_send[3..], keys[0..len]);
+        to_report = true;
+        EpControl.EPC1.USB_send(&hid_send, .no_change) catch unreachable;
+        return;
+    }
 }
 
 pub fn main() !void {
@@ -296,4 +314,40 @@ pub fn main() !void {
         report(&.{0x28});
         report(&.{ 0, 0, 0, 0, 0, 0 });
     }
+}
+
+test "HID retires pending state on SETUP, completion and reset" {
+    const host = microzig.testing_usb;
+    try host.start(USB_conf);
+    defer host.stop();
+
+    usb_ll.set_addr(0);
+    host.load_ep0(&.{ 0, 5, 42, 0, 0, 0, 0, 0 });
+    ep0_setup(.EPC0, null);
+    try std.testing.expectEqual(@as(u7, 0), host.address());
+
+    host.load_ep0(&.{ 0, 9, 1, 0, 0, 0, 0, 0 });
+    ep0_setup(.EPC0, null);
+    ep0_tx(.EPC0, null);
+    try std.testing.expectEqual(@as(u7, 0), host.address());
+
+    // HID status completion applies an address once.
+    host.load_ep0(&.{ 0, 5, 42, 0, 0, 0, 0, 0 });
+    ep0_setup(.EPC0, null);
+    ep0_tx(.EPC0, null);
+    try std.testing.expectEqual(@as(u7, 42), host.address());
+    try std.testing.expectEqual(@as(?u7, null), device_addr);
+
+    // HID bus reset clears the session and releases a pending report.
+    usb_ll.set_addr(12);
+    device_addr = 42;
+    config = true;
+    to_report = true;
+    host.raise_reset();
+    microzig_options.interrupts.USB_LP_CAN1_RX0.c();
+
+    try std.testing.expectEqual(@as(u7, 0), host.address());
+    try std.testing.expectEqual(@as(?u7, null), device_addr);
+    try std.testing.expect(!config);
+    try std.testing.expect(!to_report);
 }
