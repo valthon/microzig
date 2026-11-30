@@ -181,14 +181,17 @@ pub fn usleep(time_us: u32) callconv(.c) c_int {
     return 0;
 }
 
-pub fn vTaskDelay(ticks: u32) callconv(.c) void {
+pub fn v_task_delay(ticks: u32) callconv(.c) void {
     rtos.sleep(.from_ticks(ticks));
 }
 
 pub var WIFI_EVENT: c.esp_event_base_t = "WIFI_EVENT";
 
-pub fn printf(fmt: ?[*:0]const u8, ...) callconv(.c) void {
-    syslog(fmt, @cVaStart());
+/// Output hook of the bundled libprintf: its rtc/phy/coexist/net80211/pp_printf format into an
+/// 80-byte buffer, strip trailing whitespace and call this (esp-wireless-drivers-3rdparty
+/// helper_project/main/printf/printf.c).
+pub fn esp_radio_printf(tag: [*:0]const u8, s: [*:0]const u8) callconv(.c) void {
+    log.debug("{s}: {s}", .{ tag, s });
 }
 
 /// Referenced by the C6 PHY blob for debug output; dropped, like esp-radio does by default.
@@ -228,18 +231,11 @@ pub fn export_symbols() void {
     @export(&gettimeofday, .{ .name = "gettimeofday", .linkage = .weak });
     @export(&sleep, .{ .name = "sleep", .linkage = .weak });
     @export(&usleep, .{ .name = "usleep", .linkage = .weak });
-    @export(&vTaskDelay, .{ .name = "vTaskDelay", .linkage = .weak });
+    @export(&v_task_delay, .{ .name = "vTaskDelay", .linkage = .weak });
 
     @export(&WIFI_EVENT, .{ .name = "WIFI_EVENT" });
-    inline for (&.{
-        "rtc_printf",
-        "phy_printf",
-        "coexist_printf",
-        "net80211_printf",
-        "pp_printf",
-    }) |name| {
-        @export(&printf, .{ .name = name });
-    }
+    @export(&esp_radio_printf, .{ .name = "__esp_radio_printf" });
+    @import("ftm_calibration.zig").export_symbols();
     @export(&esp_fill_random, .{ .name = "esp_fill_random" });
     if (compatibility.chip == .esp32_c6) {
         @export(&putchar, .{ .name = "putchar", .linkage = .weak });
@@ -377,8 +373,7 @@ pub fn semphr_delete(ptr: ?*anyopaque) callconv(.c) void {
 /// in IDF v5.5.1 esp_coex/esp32c6/esp_coex_adapter.c:87-94 (esp32c3 alike).
 /// Linked callers compare the result with 1: ieee80211_ioctl reads an
 /// ioctl's result only then, and otherwise returns 0 (C3 and C6 libnet80211.a
-/// ieee80211_ioctl+0x1b8..0x1be), and wps_post_block returns -1 instead of
-/// the posted request's result (libwpa_supplicant.a wps_post_block+0x38..0x3e).
+/// ieee80211_ioctl+0x1b8..0x1be in the v5.5.1 and v6.1 libraries).
 pub fn semphr_take(ptr: ?*anyopaque, tick: u32) callconv(.c) i32 {
     log.debug("semphr_take {?} {}", .{ ptr, tick });
 
@@ -509,27 +504,28 @@ pub fn mutex_create() callconv(.c) ?*anyopaque {
     return mutex;
 }
 
-// IDF v5.5.1 wpa_supplicant/port/eloop.c:72-90 installs the timer
-// before creating its recursive mutex. esp_wpa_main.c:513 ignores the
-// eloop_init result. Reserve both before entering esp_supplicant_init.
-// Both come from `callback_allocator()`: the blob frees them through `timer_done` and
-// `mutex_delete`.
+// ESP-IDF v6.1 wpa_supplicant/port/eloop.c: the first eloop_init creates
+// the recursive data lock, and every init installs the timer
+// (eloop_reset_state_locked). eloop_destroy releases the timer (timer_done)
+// but keeps the lock for the rest of the boot, and esp_wpa_main.c ignores the
+// eloop_init result. So the lock comes from static storage, handed to the
+// first supplicant init, and never from a session allocator. The timer node
+// is reserved from `callback_allocator()` before esp_supplicant_init, so an
+// out-of-memory init fails instead of running the loop without its timer; the
+// blob frees the node through `timer_done`.
+var eloop_lock: RecursiveMutex = .{ .recursive = true };
+var eloop_lock_issued = false;
+
 pub const EloopReservation = struct {
     owner: ?*rtos.Task = null,
     timer_node: ?*timer.Timer = null,
-    mutex: ?*RecursiveMutex = null,
 
     pub fn reserve(self: *@This(), caller: *rtos.Task) error{OutOfMemory}!void {
-        const node = try callback_allocator().create(timer.Timer);
-        errdefer callback_allocator().destroy(node);
-        const lock = try callback_allocator().create(RecursiveMutex);
-        lock.* = .{ .recursive = true };
-        self.* = .{ .owner = caller, .timer_node = node, .mutex = lock };
+        self.* = .{ .owner = caller, .timer_node = try callback_allocator().create(timer.Timer) };
     }
 
     pub fn finish(self: *@This()) void {
         if (self.timer_node) |node| callback_allocator().destroy(node);
-        if (self.mutex) |lock| callback_allocator().destroy(lock);
         self.* = .{};
     }
 
@@ -541,10 +537,9 @@ pub const EloopReservation = struct {
     }
 
     pub fn take_mutex(self: *@This(), caller: *rtos.Task) ?*anyopaque {
-        if (self.owner != caller) return null;
-        const lock = self.mutex;
-        self.mutex = null;
-        return lock;
+        if (self.owner != caller or eloop_lock_issued) return null;
+        eloop_lock_issued = true;
+        return &eloop_lock;
     }
 };
 
@@ -585,6 +580,8 @@ pub fn mutex_delete(ptr: ?*anyopaque) callconv(.c) void {
     log.debug("mutex_delete {?}", .{ptr});
 
     const mutex: *RecursiveMutex = @ptrCast(@alignCast(ptr));
+    // The eloop lock is static for the boot; v6.1 eloop never deletes it.
+    if (mutex == &eloop_lock) @panic("blob deleted the boot-lifetime eloop lock");
     callback_allocator().destroy(mutex);
 }
 
@@ -1088,8 +1085,8 @@ pub const WifiShutdown = struct {
     /// A task that deletes itself exits without being freed. In the C3/C6 Wi-Fi
     /// blobs that is ppTask (C3 +0x10e, C6 +0x110), which teardown frees,
     /// and tasks the port never starts: libmesh's task mains and
-    /// libwpa_supplicant.a's wpa2_task (+0x17e) and wps_task (+0x192), which
-    /// only the WPA2-Enterprise and WPS APIs create (the port has neither).
+    /// libwpa_supplicant.a's wpa2_task, which only the WPA2-Enterprise API
+    /// creates (the port has none; the v6.1 supplicant has no WPS task).
     /// Starting any of them would leak its stack and TCB for the boot.
     pub fn delete_task(self: *WifiShutdown, handle: ?*anyopaque, current: *rtos.Task, comptime detach: anytype, comptime yield: anytype) void {
         const task: *rtos.Task = @ptrCast(@alignCast(handle orelse return yield(.exit)));
@@ -1151,6 +1148,13 @@ pub fn esp_event_post(
     ticks_to_wait: u32,
 ) callconv(.c) i32 {
     log.debug("esp_event_post {*} {} {?} {} {}", .{ base, id, data, data_size, ticks_to_wait });
+    // Other libraries post on their own bases with overlapping IDs: libsmartconfig posts SC_EVENT 1,
+    // which is ScanDone on WIFI_EVENT.
+    const name = base orelse return 0;
+    if (!std.mem.eql(u8, std.mem.span(name), "WIFI_EVENT")) {
+        log.debug("dropping event {} on base {s}", .{ id, std.mem.span(name) });
+        return 0;
+    }
     wifi.on_event_post(id, data, data_size);
     return 0;
 }
@@ -1171,12 +1175,25 @@ pub fn dport_access_stall_other_cpu_end_wrap() callconv(.c) void {
     log.debug("dport_access_stall_other_cpu_end_wrap", .{});
 }
 
-pub fn wifi_apb80m_request() callconv(.c) void {
-    log.debug("wifi_apb80m_request", .{});
+/// No power management: IDF's wrapper is empty without CONFIG_PM_ENABLE.
+pub fn wifi_pm_sleep_lock_acquire() callconv(.c) void {
+    log.debug("wifi_pm_sleep_lock_acquire", .{});
 }
 
-pub fn wifi_apb80m_release() callconv(.c) void {
-    log.debug("wifi_apb80m_release", .{});
+pub fn wifi_pm_sleep_lock_release() callconv(.c) void {
+    log.debug("wifi_pm_sleep_lock_release", .{});
+}
+
+/// ESP32-C6: IDF v6.1 esp_wifi/esp32c6/esp_adapter.c returns false (11ac/11ax cannot be
+/// disabled on the C6).
+pub fn wifi_disable_ac_ax() callconv(.c) bool {
+    return false;
+}
+
+/// ESP32-C6 BB/MAC sleep retention attach/detach. IDF returns 1 without CONFIG_MAC_BB_PD,
+/// which this port never enables (no modem sleep).
+pub fn wifi_sleep_retention_unsupported() callconv(.c) i32 {
+    return 1;
 }
 
 const CONFIG_ESP32_PHY_MAX_TX_POWER: u8 = 20;
@@ -1364,6 +1381,7 @@ const phy = struct {
     extern fn phy_close_rf() void;
     extern fn phy_xpd_tsens() void;
     extern fn phy_param_track_tot(wifi_enabled: bool, bt_enabled: bool) void;
+    extern fn phy_wait_freq_hw_hop_done() void;
 
     // Like IDF's _lock_acquire: calibration must allow interrupts/task scheduling.
     // Short blob register critical sections use the existing PHY OS callbacks.
@@ -1429,10 +1447,9 @@ const phy = struct {
         defer mutex.unlock();
         if (modems.enable(modem)) {
             clocks_phy_set_enabled(true);
-            // phy_init.c:276-288: only BT and 802.15.4 open the calibration
-            // clocks; Wi-Fi's own clocks already include the baseband.
-            const calibration_clocks = modem != .wifi;
-            if (calibration_clocks) clocks_c6.calibration_clocks_set_enabled(true);
+            // IDF v6.1 phy_init.c esp_phy_enable: phy_module_enable opens the
+            // calibration clocks for every modem (periph_ctrl.c).
+            clocks_c6.calibration_clocks_set_enabled(true);
             if (calibrated) {
                 phy_wakeup_init();
             } else {
@@ -1442,7 +1459,7 @@ const phy = struct {
                 _ = c.register_chipv7_phy(&phy_init_data_default, &cal_data, c.PHY_RF_CAL_FULL);
                 calibrated = true;
             }
-            if (calibration_clocks) clocks_c6.calibration_clocks_set_enabled(false);
+            clocks_c6.calibration_clocks_set_enabled(false);
             timer.arm(&tracking_timer, .from_us(phy_modems.track_period_us), true);
         }
         // phy_init.c:369-370: track immediately when a group is overdue.
@@ -1460,6 +1477,8 @@ const phy = struct {
         timer.disarm(&tracking_timer);
         phy_close_rf();
         phy_xpd_tsens();
+        // IDF v6.1 phy_init.c esp_phy_disable, before the common clocks stop.
+        phy_wait_freq_hw_hop_done();
         clocks_phy_set_enabled(false);
     }
 
@@ -1475,8 +1494,8 @@ const phy = struct {
         timer.disarm(&tracking_timer);
         phy_close_rf();
         phy_xpd_tsens();
-        // The pinned esp-wifi-sys C3/C6 libphy.a does not export
-        // phy_wait_freq_hw_hop_done (IDF v6.0.2 does). No callable hop wait.
+        // IDF v6.1 phy_init.c esp_phy_disable, before the common clocks stop.
+        phy_wait_freq_hw_hop_done();
         clocks_phy_set_enabled(false);
     }
 };

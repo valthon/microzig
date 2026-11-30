@@ -509,10 +509,10 @@ port directory. Firmware FAIL lines include expected/actual hex and driver error
 ### IEEE 802.15.4 raw MAC (C6)
 
 Select `.hal.radio.radios = .{ .wifi = false, .ieee802154 = true }` and enable RTOS. The image uses the
-existing PHY lifecycle, timer and pinned `esp-wifi-sys` blobs (ESP-IDF v5.5.1 ABI).
+existing PHY lifecycle, timer and the radio libraries (see "Radio libraries").
 The MAC sequence and power conversion follow **v5.5.1**, rather than v6.0.2's
-newer blob TX-power-table API. The existing v6.0.2 Wi-Fi ROM script is retained;
-no new ROM scripts or blobs are added. MAC registers come from the generated SVD
+newer blob TX-power-table API. The image uses the Wi-Fi ROM script; it adds no
+ROM scripts or libraries of its own. MAC registers come from the generated SVD
 definitions with a command-opcode enum patch. The public C6 TRM does not document
 the MAC interface; the register protocol is sourced from v5.5.1's
 `components/hal/include/hal/ieee802154_common_ll.h` and `components/ieee802154/driver/`.
@@ -627,14 +627,14 @@ the first heap in use; an attach from an interrupt or a radio callback returns
 `error.WouldBlock`. Single-radio images have no shared heap and no
 `attach_shared_heap` (calling it is a compile error); there the radio
 uses the first init's allocator, as before. The blobs' `malloc` and `free`
-callbacks take no context argument (esp-wifi-sys
-`wifi_os_adapter.h:73-74`), so in a coexistence image the attached handle's
+callbacks take no context argument (ESP-IDF v6.1
+`esp_private/wifi_os_adapter.h`), so in a coexistence image the attached handle's
 address is the one routing pointer for the radio's allocations. Attach
 writes it once, under the radio init lock; it is never changed or cleared.
 The OSI callbacks (allocation, semaphores, mutexes, queues, tasks and
 timers) read it on every call, as does the radio code that frees what those
 callbacks allocated: Wi-Fi teardown for the blob's packet task, the
-supplicant start for the eloop timer and mutex it reserves for the blob, and
+supplicant start for the eloop timer it reserves for the blob, and
 the last radio deinit for the timer worker and its nodes. Radio init reads it
 to allocate the timer worker and the PHY and coex timer nodes. The pointer
 lives in an internal module that `hal.radio` does not export; applications
@@ -1188,6 +1188,31 @@ a report can slip by up to 0.5 s and the interval between reports is 3 to 3.5 s.
 The last promiscuous window may start just before the five seconds end, so the
 promiscuous phase can overrun by up to 0.5 s.
 
+### Radio libraries
+
+Wi-Fi, BLE, ESP-NOW, coexistence and the PHY link Espressif's closed libraries
+from [esp-wifi-sys](https://github.com/esp-rs/esp-wifi-sys) `5afc3a38`
+(`build.zig.zon`), which carries ESP-IDF `v6.1-255-g4dbfecac7e3`: the
+`esp_wifi`, `esp_phy`, `esp_coex` and BT controller libraries of the v6.1 tag,
+plus the supplicant and printf shim that esp-rs compiles without SAE (see
+`wifi_feature_caps` in `radio/wifi.zig`). The headers in the same package are
+translated with `translate-c`. ESP-IDF v6.1.1 has newer libraries; no
+esp-wifi-sys release carries them yet.
+
+The glue follows ESP-IDF v6.1: the Wi-Fi OS adapter table
+(`esp_wifi/<chip>/esp_adapter.c`, version 9), `wifi_init_config_t`
+(`WIFI_INIT_CONFIG_DEFAULT`), the ESP32-C6 BLE controller configuration and
+stack order (`bt/controller/esp32c6/bt.c`, `ble.c`), the controller's
+`os_mempool` functions (`bt/porting/mem/os_mempool.c`, now outside the
+library; `radio/ble/os_mempool.zig`) and the PHY enable/disable sequence
+(`esp_phy/src/phy_init.c`). `translate-c` gives a field the port does not set a
+zero default, so a struct that grows compiles silently: `radio/wifi.zig`
+checks the hand-written `wifi_config_t` layouts against the sizes and offsets
+GCC computes for those headers. The ROM linker scripts
+(`ld/esp32_c3/rom_functions.ld`, `ld/esp32_c6/radio_rom_functions.ld`) follow
+v6.1's `esp_rom` scripts: a ROM function that the libraries replace stays
+unbound, so the library's version links.
+
 ### Wi-Fi station and RTOS
 
 See the [ESP Wi-Fi handle design](../../../docs/design/esp-wifi-handle.md)
@@ -1440,8 +1465,9 @@ access after `system.init` and configures the modem clock maps in the existing a
 Both PHYs keep the USB PLL enabled during calibration, calibrate fully once per boot/reset,
 and use a task mutex and reference count for calibration/wakeup and final RF close. Calibration
 allows interrupts, matching IDF's PHY access lock. Both run PLL tracking every second and on
-enable when a tracking period elapsed. The pinned `esp-wifi-sys` C3/C6 blobs do not
-export `phy_wait_freq_hw_hop_done`, so the IDF v6.0.2 hop-wait call is unavailable.
+enable when a tracking period elapsed. As in IDF v6.1 `esp_phy_disable`, the last disable
+calls `phy_wait_freq_hw_hop_done` before the common clocks stop, and on the C6 the first enable
+opens the calibration clocks (`phy_module_enable`).
 Every enable/disable updates the blob's Wi-Fi enabled flag, including an unbalanced disable,
 which is tolerated. Calibration data is not stored in NVS.
 C6 clocks follow IDF v6.0.2 reference/inited semantics: MAC/APB/BB/44M stay enabled while
@@ -1560,7 +1586,7 @@ Results on the C3 rev v0.4, 2026-11-20, OLED reporter, one run each:
 ### C6 light sleep and deep sleep
 
 `hal.clocks.sleep` selects the C6 PMU implementation; the C3 code is unchanged.
-The reference is **ESP-IDF v5.5.1**, matching the radio blobs. `pmu_c6.zig` cites the
+The reference is **ESP-IDF v5.5.1** (the radio libraries were v5.5.1 when it was written). `pmu_c6.zig` cites the
 source file/line for each table group and the TRM v1.2 ch. 12 section documenting its fields.
 The v6.0.2 checkout serves only as a comparison (its optional PVT startup is not imported).
 
@@ -2629,11 +2655,13 @@ reopen. Evidence: unit tests.
 ## ESP32-C6 BLE controller and HCI
 
 `hal.radio.bluetooth.Controller.start(allocator)` ports the controller-only
-lifecycle from **ESP-IDF v5.5.1**, `components/bt/controller/esp32c6/{bt,ble}.c`,
-with NPL backed by `hal.rtos`. It uses the existing pinned `esp-wifi-sys`
-revision `7623c8d746b55cd8d9f7473359069aef381b7d3b` (`libble_app.a`, `libbtbb.a`
-and `libphy.a`). Its configuration ABI is `0x20250606`; v6.0.2 is incompatible.
-The existing Wi-Fi ROM script is retained. No BLE ROM overrides are added.
+lifecycle from **ESP-IDF v6.1**, `components/bt/controller/esp32c6/{bt,ble}.c`,
+with NPL backed by `hal.rtos`, linking `libble_app.a`, `libbtbb.a` and `libphy.a`
+from the radio libraries (see "Radio libraries"). Its configuration ABI is
+`0x20260123` and its extension-function ABI `0x20250825`. The controller's
+advertising fast-path code (`.adv_fast_execute_code_iram1`) runs from flash and
+its `.high_perf_code_iram1` from RAM, as ESP-IDF's `linker_esp_ble_controller.lf`
+places them by default. No BLE ROM overrides are added.
 
 Select `hal.radio.radios = .{ .wifi = false, .ble = true }`, enable the RTOS and interrupt stack, and register
 `bluetooth.interrupt_handler` on interrupt 29, plus the existing radio and RTOS
@@ -2877,17 +2905,17 @@ buffers and the RTOS queue slots in `bluetooth.Controller` still hold transient
 copies until reused. The existing `hal.ecc` driver makes no
 fault-resistance or constant-time hardware claim.
 
-Controller source/settings are pinned to ESP-IDF **v5.5.1**:
+Controller source/settings follow ESP-IDF **v6.1**:
 
 - [`bt.c`, `esp_ecc_gen_key_pair`, `esp_ecc_gen_dh_key`, `s_ext_funcs`,
-  `ble_sm_alg_gen_key_pair`, `ble_sm_alg_gen_dhkey`](https://github.com/espressif/esp-idf/blob/v5.5.1/components/bt/controller/esp32c6/bt.c):
+  `ble_sm_alg_gen_key_pair`, `ble_sm_alg_gen_dhkey`](https://github.com/espressif/esp-idf/blob/v6.1/components/bt/controller/esp32c6/bt.c):
   IDF's wrappers gate ECC with `CONFIG_BT_LE_SM_LEGACY || CONFIG_BT_LE_SM_SC`.
   Our `ExtFuncs.ecc_key/ecc_dh` are real C6 hardware implementations with the
   same little-endian ABI. Legacy pairing
   remains disabled in the host. Host SMP computes ECDH directly; it does not
   require HCI Read Local P-256 Public Key / Generate DHKey.
-- [`esp_bt_cfg.h`](https://github.com/espressif/esp-idf/blob/v5.5.1/components/bt/controller/esp32c6/esp_bt_cfg.h)
-  and [`esp_bt.h`, `esp_bt_controller_config_t`, `BT_CONTROLLER_INIT_CONFIG_DEFAULT`](https://github.com/espressif/esp-idf/blob/v5.5.1/components/bt/include/esp32c6/include/esp_bt.h):
+- [`esp_bt_cfg.h`](https://github.com/espressif/esp-idf/blob/v6.1/components/bt/controller/esp32c6/esp_bt_cfg.h)
+  and [`esp_bt.h`, `esp_bt_controller_config_t`, `BT_CONTROLLER_INIT_CONFIG_DEFAULT`](https://github.com/espressif/esp-idf/blob/v6.1/components/bt/include/esp32c6/include/esp_bt.h):
   this ABI has no runtime pairing/SC enable field. No invented config bit or blob
   rebuild is needed. Existing `vhci_enabled = 1`, one connection, ACL buffers,
   3000 authentication-payload timeout and no modem sleep are retained.
@@ -3210,8 +3238,8 @@ order in `nvs.zig` and `nvs_storage.cpp`, not tested.
 
 ### ESP-NOW (C3 and C6)
 
-`hal.radio.espnow` uses the already-linked `libespnow` from pinned
-`esp-wifi-sys` revision `7623c8d746b55cd8d9f7473359069aef381b7d3b`.
+`hal.radio.espnow` uses the already-linked `libespnow` from the radio libraries
+(see "Radio libraries").
 The reference is [ESP-IDF v5.5.1 esp_now.h](https://github.com/espressif/esp-idf/blob/v5.5.1/components/esp_wifi/include/esp_now.h)
 and the [v5.5.1 ESP-NOW guide](https://docs.espressif.com/projects/esp-idf/en/v5.5.1/esp32c6/api-reference/network/esp_now.html)
 (sections Security, Initialization and Deinitialization, Add Paired Device,
@@ -3269,7 +3297,7 @@ when needed. Poll from a task with an application deadline. If it expires, keep 
 session at its original address and Wi-Fi running: `deinit` returns `Busy` until
 the completion arrives. Continue polling later, then retry teardown if needed.
 If completion never arrives, the radio cannot safely be reused through this API;
-reset the device for recovery. The pinned esp-wifi-sys `7623c8d` blob's `mt_deinit`
+reset the device for recovery. The ESP-NOW library's `mt_deinit` (IDF v5.5.1 and v6.1)
 unregisters callbacks, but `ppUnregisterTxCallback` does not drain transmissions,
 so unregistering is not a cancellation boundary.
 

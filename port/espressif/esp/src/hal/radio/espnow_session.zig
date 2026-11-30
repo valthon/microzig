@@ -67,7 +67,7 @@ pub fn Driver(comptime platform: type) type {
                 {
                     const cs = microzig.interrupt.enter_critical_section();
                     defer cs.leave();
-                    // esp-wifi-sys 7623c8d: mt_deinit unregisters callbacks, but
+                    // libespnow (IDF v5.5.1 and v6.1): mt_deinit unregisters callbacks, but
                     // ppUnregisterTxCallback does not drain outstanding transmissions.
                     // The callback has no session token: retain routing until completion
                     // so an old send can never complete a new owner's send.
