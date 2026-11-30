@@ -11,6 +11,7 @@ const gpio = @import("gpio.zig");
 const gdma = @import("gdma.zig");
 const time = @import("time.zig");
 const hw = switch (compatibility.chip) {
+    .esp32_h2 => @compileError("i2s is not ported to ESP32-H2"),
     .esp32_c3 => microzig.chip.peripherals.I2S,
     .esp32_c6 => microzig.chip.peripherals.I2S0,
 };

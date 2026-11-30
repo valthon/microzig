@@ -16,6 +16,7 @@ comptime {
 // the verified C3 location; C6 uses the final sector. Protection stays on:
 // an image reaching the scratch sector must refuse the destructive checks.
 const scratch: u32 = switch (hal.compatibility.chip) {
+    .esp32_h2 => @compileError("selftest_flash is not ported to ESP32-H2"),
     .esp32_c3 => 0x3f0000,
     .esp32_c6 => 0x3ff000,
 };

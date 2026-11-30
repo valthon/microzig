@@ -1,9 +1,9 @@
-//! Blocking ESP32-C3/C6 HP UARTs. Each controller must have one exclusive owner;
+//! Blocking ESP HP UARTs. Each controller must have one exclusive owner;
 //! do not share it with interrupts, DMA, ROM logging, or another handle.
 
 const chip_specific = switch (@import("compatibility.zig").chip) {
     .esp32_c3 => @import("uart/esp32_c3.zig"),
-    .esp32_c6 => @import("uart/esp32_c6.zig"),
+    .esp32_c6, .esp32_h2 => @import("uart/esp32_c6.zig"),
 };
 
 const microzig = @import("microzig");
@@ -41,9 +41,10 @@ pub const UART = struct {
         };
     }
 
-    /// Destructively initializes this UART. Uses the 40 MHz XTAL, independent
+    /// Destructively initializes this UART. Uses XTAL, independent
     /// of CPU/APB frequency changes (C3 TRM v1.4 §§26.4.1, 26.5.2;
-    /// C6 TRM v1.2 §§27.4.1, 27.5.2).
+    /// C6 TRM v1.2 §§27.4.1, 27.5.2; ESP-IDF v6.1.1
+    /// esp_hal_uart/esp32h2/include/hal/uart_ll.h).
     pub fn init(self: UART, config: Config) ConfigError!void {
         try chip_specific.init(self.index, config);
     }
@@ -81,6 +82,8 @@ pub const UART = struct {
     pub fn try_write(self: UART, bytes: []const u8) usize {
         const r = self.regs();
         const count = @min(bytes.len, 128 - r.STATUS.read().TXFIFO_CNT);
+        // ESP-IDF v6.1.1 esp_hal_uart/esp32h2/include/hal/uart_ll.h uses a
+        // full-width write to the FIFO. A read from that address consumes RX data.
         for (bytes[0..count]) |byte| r.FIFO.write_raw(byte);
         return count;
     }

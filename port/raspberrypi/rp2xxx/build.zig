@@ -34,15 +34,16 @@ pub fn init(dep: *std.Build.Dependency) ?Self {
     const b = dep.builder;
 
     const riscv32_common_dep = b.dependency("microzig/modules/riscv32-common", .{});
+    const rtt = b.dependency("microzig/modules/rtt", .{}).module("rtt");
     const pico_sdk = b.dependencyLazy("pico-sdk", .{}) catch return null;
     const bounded_array_dep = b.dependency("bounded-array", .{});
 
     const hal: microzig.HardwareAbstractionLayer = .{
         .root_source_file = b.path("src/hal.zig"),
-        .imports = b.allocator.dupe(std.Build.Module.Import, &.{.{
-            .name = "bounded-array",
-            .module = bounded_array_dep.module("bounded-array"),
-        }}) catch @panic("OOM"),
+        .imports = b.allocator.dupe(std.Build.Module.Import, &.{
+            .{ .name = "bounded-array", .module = bounded_array_dep.module("bounded-array") },
+            .{ .name = "i2c-test-options", .module = i2c_test_options(b, false) },
+        }) catch @panic("OOM"),
     };
 
     const chip_rp2040: microzig.Target = .{
@@ -133,6 +134,7 @@ pub fn init(dep: *std.Build.Dependency) ?Self {
                     .name = "riscv32-common",
                     .module = riscv32_common_dep.module("riscv32-common"),
                 },
+                .{ .name = "rtt", .module = rtt },
             }) catch @panic("OOM"),
         },
         .chip = .{
@@ -329,6 +331,8 @@ pub fn build(b: *std.Build) !void {
         }),
     });
     unit_tests.root_module.addIncludePath(b.path("src/hal/pio/assembler"));
+    const use_fake_registers = target.query.isNative() and try add_i2c_host_imports(b, unit_tests.root_module);
+    unit_tests.root_module.addImport("i2c-test-options", i2c_test_options(b, use_fake_registers));
 
     const unit_tests_run = b.addRunArtifact(unit_tests);
     const test_step = b.step("test", "Run platform agnostic unit tests");
@@ -340,6 +344,46 @@ pub fn build(b: *std.Build) !void {
     hwtest_tests.addDirectoryArg(b.path("tools/pio-hwtest"));
     const hwtest_step = b.step("test-hwtest-runner", "Run the PIO self-test runner's unit tests (needs python3)");
     hwtest_step.dependOn(&hwtest_tests.step);
+}
+
+fn i2c_test_options(b: *std.Build, use_fake_registers: bool) *std.Build.Module {
+    const options = b.addOptions();
+    options.addOption(bool, "use_fake_registers", use_fake_registers);
+    return options.createModule();
+}
+
+fn add_i2c_host_imports(b: *std.Build, tests: *std.Build.Module) !bool {
+    const core_path = "../../../core/src/microzig.zig";
+    const drivers_path = "../../../drivers/src/root.zig";
+    // Standalone port archives omit the sibling sources used by these host tests.
+    for ([_][]const u8{ core_path, drivers_path }) |path| {
+        b.root.access(b.graph.io, path, .{}) catch |err| switch (err) {
+            error.FileNotFound => return false,
+            else => return err,
+        };
+    }
+
+    const pico_sdk = try b.dependencyLazy("pico-sdk", .{});
+    const internals = b.dependency("microzig/build-internals", .{});
+    const regz = internals.builder.dependency("regz", .{ .optimize = .safe }).artifact("regz");
+    const generate_chip = b.addRunArtifact(regz);
+    generate_chip.addArgs(&.{ "--format", "svd", "--output_path" });
+    const chip_dir = generate_chip.addOutputDirectoryArg2("chips", .{});
+    generate_chip.addArg("--patch_path");
+    generate_chip.addFileArg2(b.path("patches/rp2040.zon"), .{});
+    generate_chip.addFileArg2(pico_sdk.path("src/rp2040/hardware_regs/RP2040.svd"), .{});
+
+    const chip = b.createModule(.{ .root_source_file = chip_dir.path(b, "RP2040.zig") });
+    const core = b.createModule(.{
+        .root_source_file = b.path(core_path),
+        .imports = &.{
+            .{ .name = "chip", .module = chip },
+            .{ .name = "drivers", .module = b.createModule(.{ .root_source_file = b.path(drivers_path) }) },
+        },
+    });
+    chip.addImport("microzig", core);
+    tests.addImport("microzig", core);
+    return true;
 }
 
 const BootROM = union(enum) {

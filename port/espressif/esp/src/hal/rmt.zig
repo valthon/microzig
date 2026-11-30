@@ -2,6 +2,7 @@
 //! own the peripheral and must service each half-block before the next fills.
 
 const chip_specific = switch (@import("compatibility.zig").chip) {
+    .esp32_h2 => @compileError("rmt is not ported to ESP32-H2"),
     .esp32_c3 => @import("rmt/esp32_c3.zig"),
     .esp32_c6 => @import("rmt/esp32_c6.zig"),
 };

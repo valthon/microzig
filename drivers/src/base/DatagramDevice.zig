@@ -292,7 +292,8 @@ pub const TestDevice = struct {
 
     fn writev_then_readv(ctx: *anyopaque, write_chunks: []const []const u8, read_chunks: []const []u8) (WriteError || ReadError)!void {
         try TestDevice.writev(ctx, write_chunks);
-        _ = try TestDevice.readv(ctx, read_chunks);
+        if (try TestDevice.readv(ctx, read_chunks) != chunks_len(read_chunks))
+            return error.IoError;
     }
 
     fn transceivev(ctx: *anyopaque, write_chunks: []const []const u8, read_chunks: []const []u8) (WriteError || ReadError)!void {
@@ -429,4 +430,21 @@ test "transceive is unsupported without transceivev_fn" {
     var buffer: [1]u8 = undefined;
     try std.testing.expectError(error.Unsupported, dd.transceive("x", &buffer));
     try std.testing.expectError(error.Unsupported, dd.transceivev(&.{"x"}, &.{&buffer}));
+}
+
+test "writev_then_readv rejects a short reply" {
+    var td = TestDevice.init(&.{ "ab", "abc" }, true);
+    defer td.deinit();
+    const dd = td.datagram_device();
+    try dd.connect();
+    defer dd.disconnect();
+
+    var first: [1]u8 = undefined;
+    var second: [2]u8 = undefined;
+    const rx: []const []u8 = &.{ &first, &second };
+    try std.testing.expectError(error.IoError, dd.writev_then_readv(&.{"request"}, rx));
+    try dd.writev_then_readv(&.{"retry"}, rx);
+    try std.testing.expectEqualStrings("a", &first);
+    try std.testing.expectEqualStrings("bc", &second);
+    try td.expect_sent(&.{ "request", "retry" });
 }

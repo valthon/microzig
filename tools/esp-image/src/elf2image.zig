@@ -39,7 +39,7 @@ const CLI_Args = struct {
         \\--min_rev=<u16>                            Minimal chip revision (in format: major * 100 + minor)
         \\--max_rev=<u16>                            Maximal chip revision (in format: major * 100 + minor)
         \\--no_digest                                Don't append a SHA256 digest of the entire image after the checksum
-        \\--flash_freq=<FlashFreq>                   SPI Flash frequency
+        \\--flash_freq=<FlashFreq>                   SPI Flash frequency (H2: 16m, 32m, 64m)
         \\--flash_mode=<FlashMode>                   SPI Flash mode
         \\--flash_size=<FlashSize>                   SPI Flash size in megabytes
         \\--flash_mmu-page_size=<FlashMMU_PageSize>  Flash MMU page size
@@ -70,6 +70,10 @@ pub fn main(init: std.process.Init) !void {
     };
 
     const flash_freq = cli_args.flash_freq orelse return error.MissingFlashFreq;
+    const flash_speed_code = flash_freq.header_code(chip_id) orelse {
+        std.log.err("flash frequency `{t}` is not supported by chip `{t}`", .{ flash_freq, chip_id });
+        return error.UnsupportedFlashFrequency;
+    };
     const flash_mode = cli_args.flash_mode orelse return error.MissingFlashMode;
     const flash_size = cli_args.flash_size orelse return error.MissingFlashSize;
     var flash_mmu_page_size: Flash_MMU_PageSize = esp_image.DEFAULT_FLASH_MMU_PAGE_SIZE;
@@ -235,7 +239,7 @@ pub fn main(init: std.process.Init) !void {
         .number_of_segments = segment_count,
         .flash_mode = flash_mode,
         .flash_size = flash_size,
-        .flash_freq = flash_freq,
+        .flash_speed_code = flash_speed_code,
         .entry_point = entry_point,
     };
 
@@ -305,6 +309,14 @@ pub const chips: std.enums.EnumMap(esp_image.ChipId, Chip) = .init(.{
         .drom_map_start = 0x42000000,
         .drom_map_end = 0x42800000,
     },
+    // ESP-IDF v6.1.1, components/soc/esp32h2/include/soc/soc.h:
+    // IROM and DROM share the same window of 256 pages (64 KiB by default).
+    .esp32_h2 = .{
+        .irom_map_start = 0x42000000,
+        .irom_map_end = 0x43000000,
+        .drom_map_start = 0x42000000,
+        .drom_map_end = 0x43000000,
+    },
 });
 
 const Chip = struct {
@@ -319,7 +331,7 @@ const FileHeader = struct {
     number_of_segments: u8,
     flash_mode: esp_image.FlashMode,
     flash_size: esp_image.FlashSize,
-    flash_freq: esp_image.FlashFreq,
+    flash_speed_code: u4,
     entry_point: u32,
 
     pub fn write_to(self: FileHeader, writer: *std.Io.Writer) !void {
@@ -327,11 +339,38 @@ const FileHeader = struct {
             0xE9,
             self.number_of_segments,
             @backingInt(self.flash_mode),
-            (@as(u8, @backingInt(self.flash_size)) << 4) | @backingInt(self.flash_freq),
+            (@as(u8, @backingInt(self.flash_size)) << 4) | self.flash_speed_code,
         });
         try writer.writeInt(u32, self.entry_point, .little);
     }
 };
+
+test "flash speed occupies the low header nibble with chip-specific encoding" {
+    for ([_]struct { freq: FlashFreq, code: u4 }{
+        .{ .freq = .@"64m", .code = 0xf },
+        .{ .freq = .@"32m", .code = 0x0 },
+        .{ .freq = .@"16m", .code = 0x2 },
+    }) |case| {
+        var bytes: [8]u8 = undefined;
+        var writer = std.Io.Writer.fixed(&bytes);
+        const header = FileHeader{
+            .number_of_segments = 1,
+            .flash_mode = .dio,
+            .flash_size = .@"2mb",
+            .flash_speed_code = case.freq.header_code(.esp32_h2).?,
+            .entry_point = 0,
+        };
+        try header.write_to(&writer);
+        try std.testing.expectEqual(@as(u8, 0x10) | case.code, writer.buffered()[3]);
+        try std.testing.expectEqual(null, case.freq.header_code(.esp32_c3));
+        try std.testing.expectEqual(null, case.freq.header_code(.esp32_c6));
+    }
+    for ([_]FlashFreq{ .@"40m", .@"26m", .@"20m", .@"80m" }, 0..) |freq, code| {
+        try std.testing.expectEqual(null, freq.header_code(.esp32_h2));
+        try std.testing.expectEqual(@as(?u4, @intCast(code)), freq.header_code(.esp32_c3));
+        try std.testing.expectEqual(@as(?u4, @intCast(code)), freq.header_code(.esp32_c6));
+    }
+}
 
 const ExtendedFileHeader = struct {
     pub const WpPin = enum(u8) {

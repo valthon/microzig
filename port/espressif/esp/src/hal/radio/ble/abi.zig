@@ -1,5 +1,5 @@
-//! ESP-IDF v5.5.1 components/bt/controller/esp32c6 and porting/transport.
-//! Keep this ABI paired with esp-wifi-sys revision 7623c8d; not IDF v6.
+//! ESP-IDF v6.1 components/bt/controller/esp32c6 and porting/transport.
+//! Keep this ABI paired with the pinned radio libraries (port README, "Radio libraries").
 const c = @import("esp-wifi-driver");
 pub const Config = c.esp_bt_controller_config_t;
 pub const Mbuf = extern struct {
@@ -32,11 +32,13 @@ pub extern fn base_stack_initEnv() c_int;
 pub extern fn conn_stack_initEnv() c_int;
 pub extern fn adv_stack_initEnv() c_int;
 pub extern fn extAdv_stack_initEnv() c_int;
+pub extern fn scan_stack_initEnv() c_int;
 pub extern fn sync_stack_initEnv() c_int;
 pub extern fn base_stack_enable() c_int;
 pub extern fn conn_stack_enable() c_int;
 pub extern fn adv_stack_enable() c_int;
 pub extern fn extAdv_stack_enable() c_int;
+pub extern fn scan_stack_enable() c_int;
 pub extern fn sync_stack_enable() c_int;
 pub extern fn bt_bb_v2_init_cmplx(u32) void;
 pub extern fn r_filter_duplicate_mode_disable(u32) void;
@@ -44,7 +46,7 @@ pub extern fn r_filter_duplicate_mode_enable(u32) void;
 pub extern fn r_filter_duplicate_set_ring_list_max_num(u32) void;
 
 pub const ExtFuncs = extern struct {
-    version: u32 = 0x20250415,
+    version: u32 = 0x20250825,
     intr_alloc: *const fn (c_int, c_int, *const fn (?*anyopaque) callconv(.c) void, ?*anyopaque, *?*anyopaque) callconv(.c) c_int,
     intr_free: *const fn (*?*anyopaque) callconv(.c) c_int,
     malloc: *const fn (usize) callconv(.c) ?*anyopaque,

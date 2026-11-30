@@ -58,9 +58,9 @@ pub const Adc1 = struct {
         microzig.chip.peripherals.I2C_ANA_MST.ANA_CONFIG.modify(.{ .SAR_FORCE_PD = 0 });
         microzig.chip.peripherals.I2C_ANA_MST.ANA_CONFIG2.modify(.{ .SAR_FORCE_PU = 1 });
         RTC.ANA_CONF.modify(.{ .SAR_I2C_PU = 1 });
-        rom.functions.esp_rom_regi2c_write_mask(0x69, 0, 2, 2, 0, 2); // SAMPLE_CYCLE
-        rom.functions.esp_rom_regi2c_write_mask(0x69, 0, 2, 6, 4, 1); // SAR1_DREF
-        rom.functions.esp_rom_regi2c_write_mask(0x69, 0, 7, 5, 5, 0); // SAR1_ENCAL_GND
+        rom.regi2c_write_mask(0x69, 0, 2, 2, 0, 2); // SAMPLE_CYCLE
+        rom.regi2c_write_mask(0x69, 0, 2, 6, 4, 1); // SAR1_DREF
+        rom.regi2c_write_mask(0x69, 0, 7, 5, 5, 0); // SAR1_ENCAL_GND
         rom.delay_us(100);
         return .{ .calibration = efuse.read_adc1_calibration() };
     }
@@ -73,8 +73,8 @@ pub const Adc1 = struct {
         if (self.calibration) |cal| {
             // IDF adc_ll_set_calibration_param: each attenuation has its own offset.
             const code = cal[atten].init_code;
-            rom.functions.esp_rom_regi2c_write_mask(0x69, 0, 1, 3, 0, @intCast(code >> 8));
-            rom.functions.esp_rom_regi2c_write_mask(0x69, 0, 0, 7, 0, @truncate(code));
+            rom.regi2c_write_mask(0x69, 0, 1, 3, 0, @intCast(code >> 8));
+            rom.regi2c_write_mask(0x69, 0, 0, 7, 0, @truncate(code));
         }
         ADC.ONETIME_SAMPLE.modify(.{
             .SARADC_ONETIME_START = 0,

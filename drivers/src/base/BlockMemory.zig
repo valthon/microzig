@@ -35,8 +35,8 @@ pub fn erase_sector(mem: BlockMemory, sector: u32) WriteError!void {
 pub fn write(mem: BlockMemory, sector: u32, data: []u8) WriteError!void {
     const sector_capacity = try mem.sector_size(sector);
     if (data.len > sector_capacity) return error.SectorOverrun;
-    try mem.erase_sector(sector);
     const write_fn = mem.vtable.write_fn orelse return error.Unsupported;
+    try mem.erase_sector(sector);
     return write_fn(mem.ptr, sector, data);
 }
 pub fn read(mem: BlockMemory, offset: u32, data: []u8) ReadError!usize {
@@ -92,7 +92,7 @@ pub const TestDevice = struct {
     }
     pub fn read(ctx: *anyopaque, offset: u32, data: []u8) ReadError!usize {
         const td: *TestDevice = @ptrCast(@alignCast(ctx));
-        if (td.write_enabled) {
+        if (td.read_enabled) {
             std.debug.print("Reading offset: {}\n", .{offset});
             const length = data.len;
             for (0..length) |i| {
@@ -142,4 +142,50 @@ test TestDevice {
     var big_buf: [11]u8 = undefined;
     @memset(big_buf[0..], 123);
     try std.testing.expectError(error.SectorOverrun, fd.write(0, big_buf[0..]));
+}
+
+test "write without a write slot does not erase" {
+    const Fake = struct {
+        fn erase(ctx: *anyopaque, _: u32) WriteError!void {
+            const contents: *u8 = @ptrCast(ctx);
+            contents.* = 0xff;
+        }
+
+        fn sector_size(_: *anyopaque, _: u32) BaseError!u32 {
+            return 1;
+        }
+    };
+    var contents: u8 = 0x42;
+    const mem: BlockMemory = .{
+        .ptr = &contents,
+        .vtable = .{
+            .enable_write_fn = null,
+            .disable_write_fn = null,
+            .erase_fn = Fake.erase,
+            .write_fn = null,
+            .read_fn = null,
+            .sector_size_fn = Fake.sector_size,
+        },
+    };
+
+    var data = [_]u8{0x80};
+    try std.testing.expectError(error.Unsupported, mem.write(0, &data));
+    try std.testing.expectEqual(0x42, contents);
+}
+
+test "TestDevice gates reads independently of writes" {
+    var td: TestDevice = .{
+        .arena = std.heap.ArenaAllocator.init(std.testing.allocator),
+        .read_enabled = true,
+        .write_enabled = false,
+    };
+    defer td.arena.deinit();
+
+    const mem = td.block_memory();
+    var buffer: [1]u8 = undefined;
+    try std.testing.expectEqual(1, try mem.read(0, &buffer));
+
+    td.read_enabled = false;
+    td.write_enabled = true;
+    try std.testing.expectError(error.ReadDisabled, mem.read(0, &buffer));
 }

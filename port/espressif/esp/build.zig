@@ -9,6 +9,7 @@ chips: struct {
     esp32_c3_direct_boot: *const microzig.Target,
     esp32_c3_flashless: *const microzig.Target,
     esp32_c6: *const microzig.Target,
+    esp32_h2: *const microzig.Target,
     esp32_c6_lp: *const microzig.Target,
     esp32_c6_direct_boot: *const microzig.Target,
     esp32_c6_flashless: *const microzig.Target,
@@ -40,9 +41,12 @@ pub fn init(dep: *std.Build.Dependency) ?Self {
         .root_source_file = b.path("src/hal/interrupt_encoding.zig"),
     });
 
-    // The esp32c6 high performance core is rv32imac, it has the atomics extension the esp32c3
-    // core lacks.
-    const esp32_c6_zig_target: std.Target.Query = .{
+    const shared_registers = b.createModule(.{
+        .root_source_file = b.path("src/shared_registers.zig"),
+    });
+
+    // The C6 HP core and the H2 core share RV32IMAC (ESP32-H2 TRM v1.2 §1.2).
+    const esp_rv32imac_target: std.Target.Query = .{
         .cpu_arch = .riscv32,
         .cpu_model = .{ .explicit = &std.Target.riscv.cpu.generic_rv32 },
         .cpu_features_add = std.Target.riscv.featureSet(&.{
@@ -58,6 +62,7 @@ pub fn init(dep: *std.Build.Dependency) ?Self {
 
     const riscv32_common_dep = b.dependency("microzig/modules/riscv32-common", .{});
     const riscv32_common_mod = riscv32_common_dep.module("riscv32-common");
+    const rtt = b.dependency("microzig/modules/rtt", .{}).module("rtt");
 
     const esp_image_dep = b.dependency("microzig/tools/esp-image", .{});
     const esp_image_mod = esp_image_dep.module("esp_image");
@@ -65,7 +70,7 @@ pub fn init(dep: *std.Build.Dependency) ?Self {
     const esp_wifi_sys_dep = b.lazyDependency("esp-wifi-sys", .{}) orelse return null;
     const esp_wifi_driver_mod = make_esp_wifi_driver_module(b, esp_wifi_sys_dep, "esp32c3", esp32_c3_zig_target);
 
-    const esp32_c6_wifi_driver_mod = make_esp_wifi_driver_module(b, esp_wifi_sys_dep, "esp32c6", esp32_c6_zig_target);
+    const esp32_c6_wifi_driver_mod = make_esp_wifi_driver_module(b, esp_wifi_sys_dep, "esp32c6", esp_rv32imac_target);
 
     const chip_esp32_c3: microzig.Target = .{
         .dep = dep,
@@ -88,6 +93,8 @@ pub fn init(dep: *std.Build.Dependency) ?Self {
                     .name = "riscv32-common",
                     .module = riscv32_common_mod,
                 },
+                .{ .name = "rtt", .module = rtt },
+                .{ .name = "shared-registers", .module = shared_registers },
                 .{ .name = "interrupt-encoding", .module = interrupt_encoding },
             }) catch @panic("OOM"),
         },
@@ -107,6 +114,7 @@ pub fn init(dep: *std.Build.Dependency) ?Self {
         .hal = .{
             .root_source_file = b.path("src/hal.zig"),
             .imports = b.allocator.dupe(std.Build.Module.Import, &.{
+                .{ .name = "shared-registers", .module = shared_registers },
                 .{
                     .name = "interrupt-encoding",
                     .module = interrupt_encoding,
@@ -143,7 +151,7 @@ pub fn init(dep: *std.Build.Dependency) ?Self {
             .flash_size = .@"4mb",
             .flash_freq = .@"40m",
         } },
-        .zig_target = esp32_c6_zig_target,
+        .zig_target = esp_rv32imac_target,
         .cpu = .{
             .name = "esp_riscv",
             .root_source_file = b.path("src/cpus/esp_riscv.zig"),
@@ -156,6 +164,8 @@ pub fn init(dep: *std.Build.Dependency) ?Self {
                     .name = "riscv32-common",
                     .module = riscv32_common_mod,
                 },
+                .{ .name = "rtt", .module = rtt },
+                .{ .name = "shared-registers", .module = shared_registers },
                 .{ .name = "interrupt-encoding", .module = interrupt_encoding },
             }) catch @panic("OOM"),
         },
@@ -179,6 +189,7 @@ pub fn init(dep: *std.Build.Dependency) ?Self {
         .hal = .{
             .root_source_file = b.path("src/hal.zig"),
             .imports = b.allocator.dupe(std.Build.Module.Import, &.{
+                .{ .name = "shared-registers", .module = shared_registers },
                 .{
                     .name = "interrupt-encoding",
                     .module = interrupt_encoding,
@@ -209,6 +220,87 @@ pub fn init(dep: *std.Build.Dependency) ?Self {
         },
     };
 
+    // Attach the archives independently of the HAL's ABI declarations and callbacks.
+    const h2_blobs = b.createModule(.{
+        .root_source_file = b.addWriteFiles().add("h2_radio_archives.zig", ""),
+        .target = b.resolveTargetQuery(esp_rv32imac_target),
+    });
+    h2_blobs.addObjectFile(esp_wifi_sys_dep.path("esp-wifi-sys-esp32h2/libs/libphy.a"));
+    h2_blobs.addObjectFile(esp_wifi_sys_dep.path("esp-wifi-sys-esp32h2/libs/libcoexist.a"));
+    // The PHY archive's diagnostics use sprintf from this companion archive.
+    h2_blobs.addObjectFile(esp_wifi_sys_dep.path("esp-wifi-sys-esp32h2/libs/libprintf.a"));
+
+    const chip_esp32_h2: microzig.Target = .{
+        .dep = dep,
+        .preferred_binary_format = .{
+            .esp = .{
+                .chip_id = .esp32_h2,
+                .flash_mode = .dio,
+                .flash_size = .@"2mb",
+                // ESP-IDF v6.1.1 bootloader_support/include/esp_app_format.h:
+                // code 0 divides the H2 flash clock source by two.
+                .flash_freq = .@"32m",
+            },
+        },
+        .zig_target = esp_rv32imac_target,
+        .cpu = .{
+            .name = "esp_riscv",
+            .root_source_file = b.path("src/cpus/esp_riscv.zig"),
+            .imports = b.allocator.dupe(Import, &.{
+                .{
+                    .name = "cpu-config",
+                    .module = get_cpu_config(b, .esp32_h2, .image),
+                },
+                .{
+                    .name = "riscv32-common",
+                    .module = riscv32_common_mod,
+                },
+                .{ .name = "shared-registers", .module = shared_registers },
+                .{ .name = "interrupt-encoding", .module = interrupt_encoding },
+            }) catch @panic("OOM"),
+        },
+        .chip = .{
+            .name = "ESP32-H2",
+            .url = "https://www.espressif.com/en/products/socs/esp32-h2",
+            .register_definition = .{ .svd = b.path("src/chips/ESP32-H2.svd") },
+            .patch_files = &.{b.path("patches/esp32_h2.zon")},
+            .memory_regions = &.{
+                // ESP-IDF v6.1.1 components/esp_system/ld/esp32h2/memory.ld.in.
+                // Keep the second-stage bootloader's loader region above SRAM_SEG_END.
+                .{ .name = "IROM", .offset = 0x4200_0000, .length = 0x0100_0000, .access = .rx },
+                .{ .name = "IRAM", .tag = .ram, .offset = 0x4080_0000, .length = 0x4083_EFD0 - 0x4080_0000, .access = .rwx },
+            },
+        },
+        .hal = .{
+            .root_source_file = b.path("src/hal.zig"),
+            .imports = b.allocator.dupe(std.Build.Module.Import, &.{
+                .{ .name = "shared-registers", .module = shared_registers },
+                .{
+                    .name = "interrupt-encoding",
+                    .module = interrupt_encoding,
+                },
+                .{
+                    .name = "esp_image",
+                    .module = esp_image_mod,
+                },
+                .{ .name = "esp-h2-radio-blobs", .module = h2_blobs },
+            }) catch @panic("OOM"),
+        },
+        .linker_script = .{
+            .generate = .memory_regions,
+            .file = generate_linker_script(
+                dep,
+                "final.ld",
+                &.{
+                    // IDF v6.1.1 esp_system/ld/esp32h2/memory.ld.in uses
+                    // the same unified IROM/DROM and IRAM/DRAM layout as C6.
+                    b.path("ld/esp32_c6/image_boot_sections.ld"),
+                    b.path("ld/esp32_h2/rom_functions.ld"),
+                },
+            ),
+        },
+    };
+
     return .{
         .chips = .{
             .esp32_c3 = chip_esp32_c3.derive(.{}),
@@ -226,6 +318,8 @@ pub fn init(dep: *std.Build.Dependency) ?Self {
                             .name = "riscv32-common",
                             .module = riscv32_common_mod,
                         },
+                        .{ .name = "rtt", .module = rtt },
+                        .{ .name = "shared-registers", .module = shared_registers },
                         .{ .name = "interrupt-encoding", .module = interrupt_encoding },
                     }) catch @panic("OOM"),
                 },
@@ -275,6 +369,7 @@ pub fn init(dep: *std.Build.Dependency) ?Self {
                 .linker_script = .{ .generate = .none, .file = b.path("ld/esp32_c6/lp_sections.ld") },
             }),
             .esp32_c6 = chip_esp32_c6.derive(.{}),
+            .esp32_h2 = chip_esp32_h2.derive(.{}),
             .esp32_c6_direct_boot = chip_esp32_c6.derive(.{
                 .preferred_binary_format = .binary,
                 .cpu = .{
@@ -289,6 +384,8 @@ pub fn init(dep: *std.Build.Dependency) ?Self {
                             .name = "riscv32-common",
                             .module = riscv32_common_mod,
                         },
+                        .{ .name = "rtt", .module = rtt },
+                        .{ .name = "shared-registers", .module = shared_registers },
                         .{ .name = "interrupt-encoding", .module = interrupt_encoding },
                     }) catch @panic("OOM"),
                 },
@@ -344,6 +441,20 @@ pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
 
     const test_step = b.step("test", "Run platform agnostic unit tests");
+    const shared_register_tests = b.createModule(.{
+        .root_source_file = b.path("src/shared_registers_test.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    test_step.dependOn(&b.addRunArtifact(b.addTest(.{
+        .name = "shared-registers",
+        .root_module = shared_register_tests,
+    })).step);
+    test_step.dependOn(&b.addRunArtifact(b.addTest(.{
+        .name = "systimer-first-timeout",
+        .root_module = shared_register_tests,
+        .test_runner = .{ .path = b.path("src/systimer_panic_runner.zig"), .mode = .simple },
+    })).step);
     if (b.lazyDependency("esp-wifi-sys", .{})) |sys| {
         const headers = wifi_headers(b, sys, "esp32c6", target);
         const HostRadios = enum { coex, wifi_disabled, wifi_only };
@@ -371,6 +482,9 @@ pub fn build(b: *std.Build) void {
                 },
             });
             host_microzig.addImport("hal-under-test", unit_tests.root_module);
+            unit_tests.root_module.addImport("shared-registers", b.createModule(.{
+                .root_source_file = b.path("src/shared_registers.zig"),
+            }));
             unit_tests.root_module.addImport("microzig", host_microzig);
             unit_tests.root_module.addImport("esp-wifi-driver", headers);
             unit_tests.root_module.addImport("interrupt-encoding", b.createModule(.{
@@ -414,6 +528,9 @@ pub fn build(b: *std.Build) void {
         }),
     });
     const callback_host = b.createModule(.{ .root_source_file = b.path("src/hal/radio/test_coex_host.zig") });
+    callback_probe.root_module.addImport("shared-registers", b.createModule(.{
+        .root_source_file = b.path("src/shared_registers.zig"),
+    }));
     callback_probe.root_module.addImport("microzig", callback_host);
     callback_probe.root_module.addImport("esp-wifi-driver", callback_host);
     for ([_][]const u8{ "callbacks", "take", "give", "timer_disarm", "timer_done", "timer_setfn", "timer_arm_us" }) |mode| {
@@ -562,6 +679,9 @@ pub fn build(b: *std.Build) void {
     const cpu_module = b.createModule(.{
         .root_source_file = b.path("src/cpus/esp_riscv.zig"),
     });
+    cpu_module.addImport("shared-registers", b.createModule(.{
+        .root_source_file = b.path("src/shared_registers.zig"),
+    }));
     cpu_module.addImport("microzig", cpu_without_hal.root_module);
     cpu_module.addImport("interrupt-encoding", b.createModule(.{
         .root_source_file = b.path("src/hal/interrupt_encoding.zig"),
@@ -602,6 +722,7 @@ pub fn build(b: *std.Build) void {
 const Chip = enum {
     esp32_c3,
     esp32_c6,
+    esp32_h2,
 };
 
 const BootMode = enum {

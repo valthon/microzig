@@ -1,4 +1,4 @@
-/* ESP-IDF v6.0.2 components/esp_rom/esp32c6/ld: unmodified scripts below. */
+/* ESP-IDF v6.1 components/esp_rom/esp32c6/ld: unmodified scripts below. */
 
 /* ---- esp32c6.rom.coexist.ld ---- */
 /*
@@ -480,7 +480,7 @@ ppTxProtoProc = 0x40000d44;
 ppTxqUpdateBitmap = 0x40000d48;
 /*pp_coex_tx_request = 0x40000d4c;*/
 pp_hdrsize = 0x40000d50;
-pp_post = 0x40000d54;
+//pp_post = 0x40000d54;
 pp_process_hmac_waiting_txq = 0x40000d58;
 rcGetAmpduSched = 0x40000d5c;
 rcUpdateRxDone = 0x40000d60;

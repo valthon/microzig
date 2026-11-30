@@ -45,6 +45,7 @@ const PadResult = struct {
         // C3 datasheet v2.5 §5.5 table 5-6: tops 750/1050/1300/2500
         // mV with ±10/10/10/35 mV error. Its calibration stays unchanged.
         return switch (hal.compatibility.chip) {
+            .esp32_h2 => @compileError("selftest_adc is not ported to ESP32-H2"),
             .esp32_c3 => ([4]i32{ 740, 1040, 1290, 2465 })[self.attenuation],
             .esp32_c6 => ([4]i32{ 988, 1288, 1877, 3000 })[self.attenuation],
         };
@@ -58,6 +59,7 @@ fn verdict(pass: bool) []const u8 {
 pub fn main() void {
     var init_error: ?[]const u8 = null;
     const adc: ?hal.adc.Adc1 = switch (hal.compatibility.chip) {
+        .esp32_h2 => @compileError("selftest_adc is not ported to ESP32-H2"),
         .esp32_c3 => hal.adc.Adc1.init(),
         .esp32_c6 => hal.adc.Adc1.init() catch |err| blk: {
             init_error = @errorName(err);
@@ -99,6 +101,7 @@ pub fn main() void {
     }
 
     const temperature_ready = switch (hal.compatibility.chip) {
+        .esp32_h2 => @compileError("selftest_adc is not ported to ESP32-H2"),
         .esp32_c3 => blk: {
             hal.temperature.init();
             break :blk true;

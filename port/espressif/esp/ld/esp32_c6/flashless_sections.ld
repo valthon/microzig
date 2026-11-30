@@ -16,6 +16,10 @@ SECTIONS
     *(.wifislpiram  .wifislpiram.*)
     *(.phyiram  .phyiram.*)
     *(.iram1  .iram1.*)
+    /* linker_esp_ble_controller.lf: high_perf_iram_text -> iram0_text. */
+    *(.high_perf_code_iram1 .high_perf_code_iram1.*)
+    /* No flash: the advertising fast path stays in RAM. */
+    *(.adv_fast_execute_code_iram1 .adv_fast_execute_code_iram1.*)
     *(.wifiextrairam.* )
     *(.coexiram.* )
   } > IRAM

@@ -132,6 +132,7 @@ pub const USBD = struct {
         .ep_listen = ep_listen,
         .ep_open = ep_open,
         .ep_close_all = ep_close_all,
+        .ep_set_stall = ep_set_stall,
         .set_address = set_address,
         // The data stage of a control write goes to the controller (see `poll`).
         .control_out_data = true,
@@ -325,7 +326,8 @@ pub const USBD = struct {
                     self.opened_in = 0;
                     self.opened_out = 0;
                     controller.on_setup_req(&self.interface, &setup);
-                    if (self.dma.faulted) return;
+                    // Leave the event for the reset path and skip the old reply and completions.
+                    if (self.dma.faulted or peripherals.USBD.EVENTS_USBRESET.raw != 0) return;
                     // The controller answers a request before it returns, or not at all.
                     self.ep0_trigger(self.control.setup_handled());
 
@@ -493,6 +495,10 @@ pub const USBD = struct {
     }
 
     fn teardown(self: *Self) void {
+        self.interface.halted = .{};
+        self.interface.opened = .{};
+        self.interface.isochronous = .{};
+
         // Upon VBUS removal detection, it is recommended to
         // let on-going EasyDMA transfers finish before disabling USBD
         //
@@ -960,8 +966,111 @@ pub const USBD = struct {
             cpu.interrupt.set_pending(.USBD);
     }
 
+    // mdk/nrf52840_bitfields.h: USBD_EPSTALL_IO_Pos and USBD_DTOGGLE_IO_Pos
+    // share the same position. Both registers put EP at bit 0.
+    const endpoint_io_pos = 7;
+    // mdk/nrf52840_bitfields.h: USBD_DTOGGLE_VALUE_Pos and USBD_DTOGGLE_VALUE_Data0.
+    const dtoggle_data0 = @as(u32, 1) << 8;
+    // mdk/nrf52840_bitfields.h: USBD_EPSTALL_STALL_Pos.
+    const epstall_stall_pos = 8;
+    const epout_halted = 1;
+
+    fn select_endpoint(ep: usb.types.Endpoint) u32 {
+        return @as(u32, @backingInt(ep.num)) | (@as(u32, @backingInt(ep.dir)) << endpoint_io_pos);
+    }
+
+    fn reset_data_toggle(regs: anytype, ep: usb.types.Endpoint) void {
+        // nRF52840 PS, USBD, "Bulk and interrupt transactions". Select the
+        // endpoint with Nop first, as nrfx's nrf_usbd_dtoggle_set does.
+        const select = select_endpoint(ep);
+        regs.DTOGGLE.write_raw(select);
+        regs.DTOGGLE.write_raw(select | dtoggle_data0);
+    }
+
+    fn write_endpoint_stall(ep: usb.types.Endpoint, stalled: bool) void {
+        // nRF52840 PS, USBD, "Bulk and interrupt transactions" (EPSTALL).
+        peripherals.USBD.EPSTALL.write_raw(select_endpoint(ep) | (@as(u32, @intFromBool(stalled)) << epstall_stall_pos));
+    }
+
+    fn ep_set_stall(itf: *usb.DeviceInterface, ep: usb.types.Endpoint, action: usb.DeviceInterface.StallAction) usb.DeviceInterface.StallError!void {
+        const self: *Self = @fieldParentPtr("interface", itf);
+        const was_enabled = cpu.interrupt.is_enabled(.USBD);
+        defer if (was_enabled and !self.dma.faulted) cpu.interrupt.enable(.USBD);
+        usbd_interrupt_off();
+        if (self.dma.faulted or peripherals.USBD.EVENTS_USBRESET.raw != 0)
+            return error.Unavailable;
+
+        if (action == .set) {
+            // EPSTALL cannot be written in low power mode (nRF52840 PS, USBD, "USB register
+            // access limitations"), so wake the peripheral first, as a class write does.
+            const was_low_power = self.low_power;
+            if (was_low_power and !self.leave_low_power()) return error.Timeout;
+            if (peripherals.USBD.EVENTS_USBRESET.raw != 0) return error.Unavailable;
+            write_endpoint_stall(ep, true);
+            if (was_low_power and !bus_active()) self.enter_low_power();
+            return;
+        }
+
+        // Host CLEAR_FEATURE arrives in SETUP, after poll has left low power.
+        std.debug.assert(!self.low_power);
+        if (action == .clear_and_retire_out) {
+            std.debug.assert(ep.dir == .out);
+            try self.clear_out_halt(ep, peripherals.USBD);
+            return;
+        }
+
+        const regs = peripherals.USBD;
+        const i = @backingInt(ep.num);
+        const out_status = @as(u32, 1) << (16 + @as(u5, i));
+        if (ep.dir == .out and regs.HALTED.EPOUT[i].raw & epout_halted != 0 and
+            !self.out.waiting[i] and regs.EPDATASTATUS.raw & out_status == 0)
+        {
+            // nRF52840 PS, USBD, "Bulk and interrupt transactions" (SIZE, EPDATASTATUS).
+            // Release an empty OUT slot before unstalling, as in nrfx_usbd_ep_stall_clear.
+            regs.SIZE.EPOUT[i].write_raw(0);
+        }
+        reset_data_toggle(regs, ep);
+        write_endpoint_stall(ep, false);
+    }
+
+    fn clear_out_halt(self: *Self, ep: usb.types.Endpoint, regs: anytype) usb.DeviceInterface.StallError!void {
+        const i = @backingInt(ep.num);
+        const mask = @as(u32, 1) << i;
+        const was_enabled = regs.EPOUTEN.raw & mask != 0;
+        // nRF52840 PS, USBD EPOUTEN: a disabled endpoint does not respond to OUT
+        // tokens. Hold it disabled even if CLEAR_FEATURE was sent while active.
+        try update_out_enable(regs, mask, false);
+        // USBD EPDATASTATUS is W1C. Retire only this endpoint's USB and EasyDMA
+        // events, leaving the shared EVENTS_EPDATA and the class listen intact.
+        regs.EPDATASTATUS.write_raw(mask << 16);
+        regs.EVENTS_ENDEPOUT[i].write_raw(0);
+        self.out.waiting[i] = false;
+        if (regs.EVENTS_USBRESET.raw != 0) return error.Unavailable;
+        reset_data_toggle(regs, ep);
+        // USBD SIZE.EPOUT[n] releases the local buffer and EPSTALL selects UnStall.
+        // Prepare both while disabled so the first accepted OUT can neither observe
+        // the old toggle nor have its buffer released by the clear.
+        regs.SIZE.EPOUT[i].write_raw(0);
+        regs.EPSTALL.write_raw(select_endpoint(ep));
+        try update_out_enable(regs, mask, was_enabled);
+    }
+
+    fn update_out_enable(regs: anytype, mask: u32, enable: bool) usb.DeviceInterface.StallError!void {
+        const current = regs.EPOUTEN.raw;
+        if (regs.EVENTS_USBRESET.raw != 0) return error.Unavailable;
+        regs.EPOUTEN.write_raw(if (enable) current | mask else current & ~mask);
+        if (regs.EVENTS_USBRESET.raw != 0) {
+            // nRF52840 PS, USBD "USB reset": reset disables all data endpoints.
+            // Restore that state if reset raced the read-modify-write itself.
+            regs.EPOUTEN.write_raw(1);
+            return error.Unavailable;
+        }
+    }
+
     fn ep_open(itf: *usb.DeviceInterface, desc: *const usb.descriptor.Endpoint) void {
         const self: *Self = @fieldParentPtr("interface", itf);
+        // Configuration init opens endpoints after poll has left low power for SETUP or reset.
+        std.debug.assert(!self.low_power);
         const was_enabled = cpu.interrupt.is_enabled(.USBD);
         defer if (was_enabled and !self.dma.faulted) cpu.interrupt.enable(.USBD);
         usbd_interrupt_off();
@@ -975,14 +1084,8 @@ pub const USBD = struct {
         // core/usb.zig), and enabling an endpoint that is already enabled changes nothing,
         // so what that configuration left behind is undone here.
         if (ep.num != .ep0) {
-            // Both sides start a configuration at DATA0 (USB 2.0, 9.1.1.5). "Controlling the
-            // data toggle of data IN or OUT endpoint n (n=1..7) is done through register
-            // DTOGGLE" (nRF52840 PS, USBD, "Bulk and interrupt transactions"): EP in bits
-            // 0-2, IO in bit 7 (1 = IN), VALUE in bits 8-9 (0 = Nop, 1 = Data0). Like nrfx's
-            // `nrf_usbd_dtoggle_set`, select the endpoint with a Nop write first.
-            const select: u32 = @as(u32, i) | (@as(u32, @intFromBool(ep.dir == .in)) << 7);
-            peripherals.USBD.DTOGGLE.write_raw(select);
-            peripherals.USBD.DTOGGLE.write_raw(select | (1 << 8));
+            // Both sides start a configuration at DATA0 (USB 2.0, 9.1.1.5).
+            reset_data_toggle(peripherals.USBD, ep);
         }
         switch (ep.dir) {
             .in => {
@@ -1009,6 +1112,7 @@ pub const USBD = struct {
                 if (ep.num != .ep0) peripherals.USBD.SIZE.EPOUT[i].write_raw(0);
             },
         }
+        if (ep.num != .ep0) write_endpoint_stall(ep, false);
 
         const attr = desc.attributes;
         log.debug(
@@ -1030,7 +1134,13 @@ pub const USBD = struct {
         // endpoints do not respond. Disarm via the approved nrfx sequence as well.
         peripherals.USBD.EPINEN.write_raw(1);
         peripherals.USBD.EPOUTEN.write_raw(1);
-        for (1..NUM_EP) |i| errata.disarm_in(@intCast(i));
+        for (1..NUM_EP) |i| {
+            errata.disarm_in(@intCast(i));
+            const num: usb.types.Endpoint.Num = @fromBackingInt(@as(u4, @intCast(i)));
+            for ([_]usb.types.Endpoint{ .in(num), .out(num) }) |ep| {
+                if (itf.halted.contains(ep)) write_endpoint_stall(ep, false);
+            }
+        }
         peripherals.USBD.EPDATASTATUS.write_raw(0xFFFEFFFE);
         self.in_busy = @splat(false);
         self.in_pending = @splat(null);
@@ -1043,6 +1153,15 @@ pub const USBD = struct {
 };
 
 pub const testing = if (@import("builtin").is_test) struct {
+    /// For a test whose subject is a failed wake: `leave_low_power`'s timeout warning is
+    /// the expected path, so print only errors until the caller restores the returned level.
+    /// The build runner's test server does not reset the level between tests. Error logs
+    /// still fail the test.
+    fn quiet_wake_timeout_warnings() std.log.Level {
+        const level = std.testing.log_level;
+        std.testing.log_level = .err;
+        return level;
+    }
     const cdc_desc = blk: {
         var alloc: usb.DescriptorAllocator = .init(false, &.{});
         break :blk (usb.drivers.CDC{}).driver_info(.{ .max_packet_size0 = 64, .max_packet_size = 64 }, &alloc).descriptor;
@@ -1086,6 +1205,8 @@ pub const testing = if (@import("builtin").is_test) struct {
     }
     pub fn cdc_in_wake_timeout() !void {
         const io = microzig.testing_io;
+        const log_level = quiet_wake_timeout_warnings();
+        defer std.testing.log_level = log_level;
         // A short and a full packet: either is sent whole once the wake succeeds. (The
         // later write of "x" cancels the full packet's ZLP, so no ZLP is checked here.)
         for ([_]usize{ 11, 64 }) |len| {
@@ -1153,6 +1274,8 @@ pub const testing = if (@import("builtin").is_test) struct {
     }
     pub fn wake_timeout() !void {
         const io = microzig.testing_io;
+        const log_level = quiet_wake_timeout_warnings();
+        defer std.testing.log_level = log_level;
         io.reset();
         var dev: USBD = .{ .interface = .{ .vtable = &USBD.vtable }, .low_power = true };
         // A stale readiness bit must not authorize this wake.
@@ -1218,6 +1341,155 @@ pub const testing = if (@import("builtin").is_test) struct {
             try std.testing.expectEqual(0, peripherals.USBD.EVENTCAUSE.raw & CAUSE_USBWUALLOWED);
         }
     }
+
+    pub fn halt_out_clear() !void {
+        microzig.testing_io.reset();
+        const regs = peripherals.USBD;
+        const ep: usb.types.Endpoint = .out(.ep2);
+        var dev: USBD = .{ .interface = .{ .vtable = &USBD.vtable }, .power = .connected };
+        dev.interface.opened.set(ep, true);
+        regs.EPOUTEN.raw = 0b111;
+        _ = dev.out.listen(2);
+
+        // Empty stalled slot, latched packet, and an already observed packet.
+        // Also clear an unhalted endpoint with and without a latched packet.
+        for (0..5) |scenario| {
+            if (scenario < 3) {
+                try dev.interface.ep_halt(ep);
+                try std.testing.expectEqual(0x102, regs.EPSTALL.raw);
+            }
+            dev.out.waiting[2] = scenario == 2;
+            const other_status = (1 << 17) | (1 << 2);
+            regs.EPDATASTATUS.raw = other_status | @as(u32, if (scenario == 1 or scenario == 4) 1 << 18 else 0);
+            regs.EVENTS_EPDATA.raw = 1;
+            regs.EVENTS_ENDEPOUT[1].raw = 1;
+            regs.EVENTS_ENDEPOUT[2].raw = 1;
+            regs.SIZE.EPOUT[2].raw = 7;
+            regs.DTOGGLE.raw = 0;
+            regs.EPSTALL.raw = 0;
+            microzig.testing_io.toggle_at_stall_write = 0;
+            const stall_writes = microzig.testing_io.stall_writes;
+            try USBD.ep_set_stall(&dev.interface, ep, .clear_and_retire_out);
+            // Each clear writes DTOGGLE and EPSTALL afresh, halted or not.
+            try std.testing.expectEqual(stall_writes + 1, microzig.testing_io.stall_writes);
+            try std.testing.expectEqual(0x102, regs.DTOGGLE.raw);
+            try std.testing.expectEqual(0x002, regs.EPSTALL.raw);
+            try std.testing.expectEqual(0x102, microzig.testing_io.toggle_at_stall_write);
+            try std.testing.expectEqual(0, microzig.testing_io.out_size_at_stall_write);
+            try std.testing.expectEqual(0b111, regs.EPOUTEN.raw);
+            try std.testing.expect(!dev.out.waiting[2]);
+            try std.testing.expectEqual(other_status, regs.EPDATASTATUS.raw);
+            try std.testing.expectEqual(1, regs.EVENTS_EPDATA.raw);
+            try std.testing.expectEqual(1, regs.EVENTS_ENDEPOUT[1].raw);
+            try std.testing.expectEqual(0, regs.EVENTS_ENDEPOUT[2].raw);
+            try std.testing.expect(dev.out.listening[2]);
+            dev.interface.halted.set(ep, false);
+        }
+    }
+
+    pub fn halt_in_clear() !void {
+        microzig.testing_io.reset();
+        const regs = peripherals.USBD;
+        const ep: usb.types.Endpoint = .in(.ep2);
+        var dev: USBD = .{ .interface = .{ .vtable = &USBD.vtable }, .power = .connected };
+        dev.interface.opened.set(ep, true);
+        dev.in_busy[2] = true;
+        try dev.interface.ep_halt(ep);
+        try std.testing.expectEqual(0x182, regs.EPSTALL.raw);
+
+        regs.DTOGGLE.raw = 0x282; // IN EP2, DATA1
+        try USBD.ep_set_stall(&dev.interface, ep, .clear);
+        try std.testing.expectEqual(0x082, regs.EPSTALL.raw);
+        try std.testing.expectEqual(0x182, microzig.testing_io.toggle_at_stall_write); // IN EP2, DATA0
+        try std.testing.expect(dev.in_busy[2]);
+    }
+
+    pub fn halt_wake() !void {
+        const io = microzig.testing_io;
+        io.reset();
+        const ep: usb.types.Endpoint = .in(.ep1);
+        var dev: USBD = .{ .interface = .{ .vtable = &USBD.vtable }, .power = .connected, .low_power = true };
+        dev.interface.opened.set(ep, true);
+        io.wake_ready = true;
+
+        try dev.interface.ep_halt(ep);
+        try std.testing.expect(dev.interface.halted.contains(ep));
+        try std.testing.expectEqual(1, io.stall_writes);
+        try std.testing.expectEqual(1, io.force_normal_writes_at_stall);
+        try std.testing.expectEqual(0x181, peripherals.USBD.EPSTALL.raw);
+    }
+
+    pub fn halt_wake_timeout() !void {
+        const io = microzig.testing_io;
+        const log_level = quiet_wake_timeout_warnings();
+        defer std.testing.log_level = log_level;
+        io.reset();
+        const ep: usb.types.Endpoint = .in(.ep1);
+        var dev: USBD = .{ .interface = .{ .vtable = &USBD.vtable }, .power = .connected, .low_power = true };
+        dev.interface.opened.set(ep, true);
+        dev.in_busy[1] = true; // Already loaded before suspend.
+
+        try std.testing.expectError(error.Timeout, dev.interface.ep_halt(ep));
+        try std.testing.expectEqual(1, io.force_normal_writes);
+        try std.testing.expect(dev.low_power);
+        try std.testing.expect(!dev.interface.halted.contains(ep));
+        try std.testing.expectEqual(0, io.stall_writes);
+
+        peripherals.USBD.EVENTCAUSE.raw = CAUSE_RESUME;
+        var ctl: CDC_Controller = .{};
+        dev.poll(&ctl);
+        try std.testing.expect(!dev.low_power);
+        try std.testing.expect(dev.in_busy[1]);
+        try std.testing.expect(!dev.interface.halted.contains(ep));
+        try std.testing.expectEqual(0, io.stall_writes);
+    }
+
+    pub fn halt_retirement() !void {
+        const io = microzig.testing_io;
+        io.reset();
+        const regs = peripherals.USBD;
+        const ep: usb.types.Endpoint = .out(.ep2);
+        var dev: USBD = .{ .interface = .{ .vtable = &USBD.vtable }, .power = .connected };
+        dev.interface.opened.set(ep, true);
+
+        regs.EVENTS_USBRESET.raw = 1;
+        try std.testing.expectError(error.Unavailable, dev.interface.ep_halt(ep));
+        try std.testing.expectError(error.Unavailable, USBD.ep_set_stall(&dev.interface, ep, .clear));
+        try std.testing.expect(!dev.interface.halted.contains(ep));
+
+        regs.EVENTS_USBRESET.raw = 0;
+        dev.dma.faulted = true;
+        try std.testing.expectError(error.Unavailable, dev.interface.ep_halt(ep));
+        try std.testing.expectError(error.Unavailable, USBD.ep_set_stall(&dev.interface, ep, .clear));
+        try std.testing.expect(!dev.interface.halted.contains(ep));
+        dev.dma.faulted = false;
+
+        dev.low_power = true;
+        io.wake_ready = true;
+        io.reset_on_wake = true;
+        try std.testing.expectError(error.Unavailable, dev.interface.ep_halt(ep));
+        try std.testing.expect(!dev.low_power);
+        try std.testing.expect(!dev.interface.halted.contains(ep));
+        try std.testing.expectEqual(0, io.stall_writes);
+        try std.testing.expectEqual(0, regs.DTOGGLE.raw);
+
+        var ctl: CDC_Controller = .{};
+        dev.poll(&ctl);
+        try std.testing.expectEqual(0, regs.EVENTS_USBRESET.raw);
+        try std.testing.expectEqual(0, io.stall_writes);
+
+        try dev.interface.ep_halt(ep);
+        USBD.ep_close_all(&dev.interface);
+        try std.testing.expectEqual(0, regs.HALTED.EPOUT[2].raw);
+
+        dev.interface.halted.set(ep, true);
+        dev.low_power = true;
+        dev.teardown();
+        try std.testing.expectError(error.NotOpen, dev.interface.ep_halt(ep));
+        try std.testing.expect(!dev.interface.opened.contains(ep));
+        try std.testing.expect(!dev.interface.halted.contains(ep));
+    }
+
     pub fn configuration_reselection() !void {
         microzig.testing_io.reset();
         var dev: USBD = .{ .interface = .{ .vtable = &USBD.vtable }, .power = .connected };
@@ -1293,3 +1565,246 @@ pub const testing = if (@import("builtin").is_test) struct {
         try std.testing.expect(!dev.dma.faulted);
     }
 } else struct {};
+
+test "Nordic OUT halt clear retires a completion at disable and blocks one during reset" {
+    const out_enable = 1 << 2;
+    const out_status = 1 << 18;
+    const other_status = (1 << 17) | (1 << 2);
+    const OutEnable = struct {
+        raw: u32,
+        complete_at_disable: bool,
+        armed_on_enable: bool = false,
+
+        fn write_raw(self: *@This(), value: u32) void {
+            if (self.raw & out_enable != 0 and value & out_enable == 0 and self.complete_at_disable) {
+                // A transaction acknowledged just as the endpoint was disabled.
+                peripherals.USBD.EPDATASTATUS.raw |= out_status;
+            }
+            if (self.raw & out_enable == 0 and value & out_enable != 0) {
+                const regs = peripherals.USBD;
+                self.armed_on_enable = regs.EPDATASTATUS.raw == other_status and
+                    regs.EVENTS_ENDEPOUT[2].raw == 0 and regs.DTOGGLE.raw == 0x102 and
+                    regs.SIZE.EPOUT[2].raw == 0 and regs.EPSTALL.raw == 2;
+            }
+            std.debug.assert((self.raw ^ value) & ~@as(u32, out_enable) == 0);
+            self.raw = value;
+        }
+    };
+    const EndEvent = struct {
+        enable: *const OutEnable,
+
+        fn write_raw(self: @This(), value: u32) void {
+            const regs = peripherals.USBD;
+            regs.EVENTS_ENDEPOUT[2].write_raw(value);
+            // An OUT token here can leave a completion after a status snapshot.
+            if (self.enable.raw & out_enable != 0) regs.EPDATASTATUS.raw |= out_status;
+        }
+    };
+
+    for ([_]bool{ false, true }) |complete_at_disable| {
+        microzig.testing_io.reset();
+        const regs = peripherals.USBD;
+        const enabled = 1 | (1 << 1) | out_enable;
+        var enable: OutEnable = .{ .raw = enabled, .complete_at_disable = complete_at_disable };
+        regs.EPDATASTATUS.raw = other_status;
+        regs.EVENTS_EPDATA.raw = 1;
+        regs.EVENTS_ENDEPOUT[2].raw = 1;
+        regs.SIZE.EPOUT[2].raw = 64;
+        var dev: USBD = .{ .interface = .{ .vtable = &USBD.vtable } };
+        _ = dev.out.listen(2);
+
+        try dev.clear_out_halt(.out(.ep2), .{
+            .EPOUTEN = &enable,
+            .EVENTS_USBRESET = &regs.EVENTS_USBRESET,
+            .EPDATASTATUS = &regs.EPDATASTATUS,
+            .EVENTS_ENDEPOUT = @as([8]EndEvent, @splat(.{ .enable = &enable })),
+            .DTOGGLE = &regs.DTOGGLE,
+            .EPSTALL = &regs.EPSTALL,
+            .SIZE = &regs.SIZE,
+        });
+        try std.testing.expectEqual(other_status, regs.EPDATASTATUS.raw);
+        try std.testing.expectEqual(0, regs.EVENTS_ENDEPOUT[2].raw);
+        try std.testing.expectEqual(1, regs.EVENTS_EPDATA.raw);
+        try std.testing.expectEqual(0x102, regs.DTOGGLE.raw);
+        try std.testing.expectEqual(0, regs.SIZE.EPOUT[2].raw);
+        try std.testing.expectEqual(enabled, enable.raw);
+        try std.testing.expect(enable.armed_on_enable);
+        try std.testing.expect(dev.out.listening[2]);
+        try std.testing.expect(!dev.out.waiting[2]);
+    }
+}
+
+test "Nordic bus reset keeps only EP0 OUT enabled during halt clear" {
+    const ResetAt = enum { disable, retire, reenable };
+    const OutEnable = struct {
+        raw: u32 = 0b111,
+        reset_at: ResetAt,
+        write_count: usize = 0,
+
+        fn bus_reset(self: *@This()) void {
+            self.raw = 1;
+            peripherals.USBD.EVENTS_USBRESET.raw = 1;
+        }
+
+        fn write_raw(self: *@This(), value: u32) void {
+            self.write_count += 1;
+            // Inject reset after software has prepared its read-modify-write.
+            if ((self.write_count == 1 and self.reset_at == .disable) or
+                (self.write_count == 2 and self.reset_at == .reenable)) self.bus_reset();
+            self.raw = value;
+        }
+    };
+    const EndEvent = struct {
+        enable: *OutEnable,
+
+        fn write_raw(self: @This(), value: u32) void {
+            peripherals.USBD.EVENTS_ENDEPOUT[2].write_raw(value);
+            if (self.enable.reset_at == .retire) self.enable.bus_reset();
+        }
+    };
+
+    for ([_]ResetAt{ .retire, .disable, .reenable }) |reset_at| {
+        microzig.testing_io.reset();
+        const regs = peripherals.USBD;
+        var enable: OutEnable = .{ .reset_at = reset_at };
+        var dev: USBD = .{ .interface = .{ .vtable = &USBD.vtable } };
+        try std.testing.expectError(error.Unavailable, dev.clear_out_halt(.out(.ep2), .{
+            .EPOUTEN = &enable,
+            .EVENTS_USBRESET = &regs.EVENTS_USBRESET,
+            .EPDATASTATUS = &regs.EPDATASTATUS,
+            .EVENTS_ENDEPOUT = @as([8]EndEvent, @splat(.{ .enable = &enable })),
+            .DTOGGLE = &regs.DTOGGLE,
+            .EPSTALL = &regs.EPSTALL,
+            .SIZE = &regs.SIZE,
+        }));
+        try std.testing.expectEqual(1, enable.raw);
+        try std.testing.expectEqual(1, regs.EVENTS_USBRESET.raw);
+        if (reset_at != .reenable) try std.testing.expectEqual(0, regs.DTOGGLE.raw);
+        try std.testing.expectEqual(@as(usize, switch (reset_at) {
+            .retire => 1,
+            .disable => 2,
+            .reenable => 3,
+        }), enable.write_count);
+    }
+}
+
+test "Nordic CDC delivers an ACKed OUT packet after clear on an unhalted endpoint" {
+    const Controller = usb.DeviceController(.{
+        .device_triple = .unspecified,
+        .bcd_device = .v1_00,
+        .serial = "test",
+        .device_capabilities = USBD.device_capabilities,
+    }, &.{usb.Configuration(
+        .{ .attributes = .{ .self_powered = false }, .max_current_ma = 50 },
+        .{ .serial = usb.drivers.CDC{} },
+    )});
+    const io = microzig.testing_io;
+    const regs = peripherals.USBD;
+
+    for ([_]bool{ false, true }) |already_observed| {
+        io.reset();
+        io.dma_ready = true;
+        var dev: USBD = .{ .interface = .{ .vtable = &USBD.vtable }, .power = .connected };
+        var ctl: Controller = .init;
+        regs.BREQUEST.raw = @backingInt(usb.types.SetupRequest.set_configuration);
+        regs.WVALUEL.raw = 1;
+        regs.EVENTS_EP0SETUP.raw = 1;
+        dev.poll(&ctl);
+        const serial = &ctl.drivers().?.serial;
+        const ep = serial.descriptor.ep_out.endpoint;
+        const n: u3 = @intCast(@backingInt(ep.num));
+        try std.testing.expect(!dev.interface.halted.contains(ep));
+        try std.testing.expect(dev.out.listening[n]);
+
+        io.out_packet = "abc";
+        regs.SIZE.EPOUT[n].raw = 3;
+        if (already_observed) {
+            dev.out.arrived(n);
+        } else {
+            regs.EPDATASTATUS.raw = @as(u32, 1) << (16 + @as(u5, n));
+            regs.EVENTS_EPDATA.raw = 1;
+        }
+        regs.BMREQUESTTYPE.raw = 2; // Standard endpoint OUT request.
+        regs.BREQUEST.raw = @backingInt(usb.types.SetupRequest.clear_feature);
+        regs.WVALUEL.raw = 0;
+        regs.WINDEXL.raw = @as(u8, @bitCast(ep));
+        regs.EVENTS_EP0SETUP.raw = 1;
+        dev.poll(&ctl);
+
+        try std.testing.expectEqual(3, io.out_size_at_stall_write);
+        try std.testing.expectEqual(0x100 | @as(u32, n), io.toggle_at_stall_write);
+        var received: [3]u8 = undefined;
+        try std.testing.expectEqual(0, serial.read(&received)); // Stage the completed packet from EasyDMA.
+        try std.testing.expectEqualStrings("abc", received[0..serial.read(&received)]);
+        dev.poll(&ctl);
+        try std.testing.expectEqual(0, serial.read(&received));
+    }
+}
+
+test "Nordic HID OUT clear retires a packet pending when SETUP is dispatched" {
+    const report = comptime blk: {
+        var builder: usb.HID_report = .generic_desktop;
+        builder.add_raw(.local_usage_enum(.{ .generic_desktop = .keyboard }));
+        builder.add_raw(.{ .main_collection = .Application });
+        builder.add_raw(.{ .global_report_id = 1 });
+        builder.add_data_dynamic("modifiers", u8, .keyboard, .lctrl, 8, .in);
+        builder.add_data_static(8, .out);
+        builder.add_raw(.{ .global_report_id = 2 });
+        builder.add_data_selector("keys", .keyboard, 65, .out);
+        break :blk builder.finalize();
+    };
+    const Configuration = usb.Configuration(.{ .attributes = .{ .self_powered = false }, .max_current_ma = 50 }, .{
+        .hid = usb.drivers.HID_Interrupt{ .subclass = .Unspecified, .protocol = .NoneRequired, .poll_interval = 1, .report = report },
+    });
+    const Controller = usb.DeviceController(.{
+        .device_triple = .unspecified,
+        .bcd_device = .v1_00,
+        .serial = "test",
+        .device_capabilities = USBD.device_capabilities,
+    }, &.{Configuration});
+    const config, _ = comptime Configuration.create(USBD.device_capabilities, &.{});
+    const desc: config.Descriptor = .{};
+    const ep = desc.drv.hid.ep_out.endpoint;
+    const n = @backingInt(ep.num);
+    const out_status = @as(u32, 1) << (16 + @as(u5, n));
+    const stale = [_]u8{2} ++ @as([63]u8, @splat(0x5a));
+    const fresh = [_]u8{ 1, 0x12 };
+    const io = microzig.testing_io;
+    const regs = peripherals.USBD;
+
+    for ([_]bool{ false, true }) |already_observed| {
+        io.reset();
+        io.dma_ready = true;
+        var dev: USBD = .{ .interface = .{ .vtable = &USBD.vtable }, .power = .connected };
+        var ctl: Controller = .init;
+        regs.BREQUEST.raw = @backingInt(usb.types.SetupRequest.set_configuration);
+        regs.WVALUEL.raw = 1;
+        regs.EVENTS_EP0SETUP.raw = 1;
+        dev.poll(&ctl);
+
+        io.out_packet = &stale;
+        regs.SIZE.EPOUT[n].raw = stale.len;
+        if (already_observed) {
+            dev.out.arrived(n);
+        } else {
+            regs.EPDATASTATUS.raw = out_status;
+            regs.EVENTS_EPDATA.raw = 1;
+        }
+        try dev.interface.ep_halt(ep);
+        regs.BMREQUESTTYPE.raw = 2; // Standard endpoint OUT request.
+        regs.BREQUEST.raw = @backingInt(usb.types.SetupRequest.clear_feature);
+        regs.WVALUEL.raw = 0;
+        regs.WINDEXL.raw = @as(u8, @bitCast(ep));
+        regs.EVENTS_EP0SETUP.raw = 1;
+        dev.poll(&ctl);
+
+        io.out_packet = &fresh;
+        regs.SIZE.EPOUT[n].raw = fresh.len;
+        regs.EPDATASTATUS.raw = out_status;
+        regs.EVENTS_EPDATA.raw = 1;
+        dev.poll(&ctl);
+        const hid = &ctl.drivers().?.hid;
+        try std.testing.expectEqualSlices(u8, &fresh, hid.receive_report_bytes() orelse return error.MissingReport);
+        try std.testing.expect(hid.receive_report_bytes() == null);
+    }
+}

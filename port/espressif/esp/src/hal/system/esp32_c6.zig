@@ -1,6 +1,8 @@
+const shared = @import("shared-registers");
 const std = @import("std");
 const microzig = @import("microzig");
 
+const is_h2 = @import("../compatibility.zig").chip == .esp32_h2;
 const PCR = microzig.chip.peripherals.PCR;
 const INTPRI = microzig.chip.peripherals.INTPRI;
 
@@ -9,7 +11,14 @@ const INTPRI = microzig.chip.peripherals.INTPRI;
 /// Unlike the esp32c3, which gathers every peripheral into two PERIP_CLK_ENx bitmasks, the
 /// esp32c6 gives each peripheral its own PCR configuration register holding a clock enable and a
 /// reset bit. The mask below is therefore a plain set of flags rather than a hardware layout.
-pub const PeripheralMask = packed struct {
+// H2 PCR fields used by its port (ESP-IDF v6.1.1 soc/esp32h2/register/soc/pcr_reg.h).
+pub const PeripheralMask = if (is_h2) packed struct {
+    uart0: bool = false,
+    uart1: bool = false,
+    systimer: bool = false,
+    usb_device: bool = false,
+    iomux: bool = false,
+} else packed struct {
     pub const empty: PeripheralMask = .{};
     pub const all: PeripheralMask = empty.inverse();
 
@@ -165,8 +174,14 @@ const Bit = enum {
 };
 
 fn write_bit(mask: PeripheralMask, comptime bit: Bit, value: u1) void {
+    const cs = microzig.interrupt.enter_critical_section();
+    defer cs.leave();
+    write_bit_locked(mask, bit, value);
+}
+
+fn write_bit_locked(mask: PeripheralMask, comptime bit: Bit, value: u1) void {
     inline for (mappings) |mapping| {
-        if (@field(mask, mapping.field)) {
+        if (@hasField(PeripheralMask, mapping.field) and @field(mask, mapping.field)) {
             const register = &@field(PCR, mapping.register);
             const name = comptime blk: {
                 // MODEM_APB_CONF is the one register whose reset bit does not repeat the full
@@ -176,9 +191,10 @@ fn write_bit(mask: PeripheralMask, comptime bit: Bit, value: u1) void {
                 break :blk mapping.prefix ++ bit.suffix();
             };
 
-            var current = register.read();
-            @field(current, name) = value;
-            register.write(current);
+            const Fields = @Struct(.auto, null, &.{name}, &.{u1}, &.{.{}});
+            var fields: Fields = undefined;
+            @field(fields, name) = value;
+            shared.modify(register, fields);
         }
     }
 }
@@ -186,6 +202,13 @@ fn write_bit(mask: PeripheralMask, comptime bit: Bit, value: u1) void {
 /// Disables most peripheral clocks and puts peripherals in the reset state to bring them to a
 /// known state.
 pub fn init() void {
+    if (is_h2) {
+        // Keep the bootloader's USB configuration while ensuring its bus
+        // clock and the IO MUX clock are enabled.
+        enable_clocks_and_release_reset(.{ .usb_device = true, .iomux = true });
+        return;
+    }
+
     // ESP-IDF v6.0.2 bootloader_init_mem (also called by the application):
     // disable access-path filters and set every implemented master to TEE.
     // C6 TRM v1.2 §§16.3.1, 16.3.2.3, 16.4: mode 0 is TEE; other masters
@@ -219,8 +242,10 @@ pub fn clocks_enable_clear(mask: PeripheralMask) void {
 
 /// Sets and clears the reset bits of the peripherals in the mask. Resets the peripherals.
 pub fn peripheral_reset(mask: PeripheralMask) void {
-    peripheral_reset_set(mask);
-    peripheral_reset_clear(mask);
+    const cs = microzig.interrupt.enter_critical_section();
+    defer cs.leave();
+    write_bit_locked(mask, .reset, 1);
+    write_bit_locked(mask, .reset, 0);
 }
 
 /// Sets the reset bits of the peripherals in the mask.

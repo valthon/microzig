@@ -4,6 +4,7 @@ const microzig = @import("microzig");
 pub const Chip = enum {
     esp32_c3,
     esp32_c6,
+    esp32_h2,
 };
 
 pub const chip: Chip = blk: {
@@ -11,6 +12,8 @@ pub const chip: Chip = blk: {
         break :blk .esp32_c3;
     } else if (std.mem.eql(u8, microzig.config.chip_name, "ESP32-C6")) {
         break :blk .esp32_c6;
+    } else if (std.mem.eql(u8, microzig.config.chip_name, "ESP32-H2")) {
+        break :blk .esp32_h2;
     } else {
         @compileError(std.fmt.comptimePrint("Unsupported chip for ESP HAL: \"{s}\"", .{microzig.config.chip_name}));
     }
@@ -22,4 +25,10 @@ pub fn require_esp32_c3(comptime module: []const u8) void {
     if (@import("builtin").is_test) return;
     if (chip != .esp32_c3)
         @compileError(module ++ " drives ESP32-C3 registers only and is not ported to " ++ @tagName(chip));
+}
+
+/// Keep unported HAL namespaces from resolving chip-specific register types on H2.
+pub fn require_not_esp32_h2(comptime module: []const u8) void {
+    if (chip == .esp32_h2)
+        @compileError(module ++ " is not ported to ESP32-H2");
 }

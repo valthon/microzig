@@ -103,6 +103,7 @@ fn begin() Error!void {
     system.peripheral_reset_clear(.{ .crypto_ds = true });
     system.peripheral_reset(.{ .crypto_rsa = true });
     switch (compatibility.chip) {
+        .esp32_h2 => @compileError("rsa is not ported to ESP32-H2"),
         .esp32_c3 => microzig.chip.peripherals.SYSTEM.RSA_PD_CTRL.modify(.{ .RSA_MEM_PD = 0 }),
         .esp32_c6 => microzig.chip.peripherals.PCR.RSA_PD_CTRL.modify(.{ .RSA_MEM_PD = 0, .RSA_MEM_FORCE_PD = 0 }),
     }
@@ -125,6 +126,7 @@ fn finish() void {
     // QUERY_CLEAN must complete before any new operands are loaded.
     system.peripheral_reset_set(.{ .crypto_rsa = true });
     switch (compatibility.chip) {
+        .esp32_h2 => @compileError("rsa is not ported to ESP32-H2"),
         .esp32_c3 => microzig.chip.peripherals.SYSTEM.RSA_PD_CTRL.modify(.{ .RSA_MEM_PD = 1 }),
         .esp32_c6 => microzig.chip.peripherals.PCR.RSA_PD_CTRL.modify(.{ .RSA_MEM_PD = 1, .RSA_MEM_FORCE_PU = 0 }),
     }

@@ -48,6 +48,9 @@ purpose. It does not cover RTOS scheduling (`hal/rtos.zig`) or the radio blobs' 
   vector at run time documents it at the write.
 - A critical section is `const cs = enter_critical_section(); defer cs.leave();` with nothing
   between ([`NO_SLOP.md`](../../NO_SLOP.md) §2.3).
+- ESP C3/C6 critical sections restore the previous interrupt state and can be nested.
+  The [ESP shared register design](esp-shared-registers.md) lists the register transactions
+  and the spans where callers must keep interrupts masked.
 - A HAL that owns a vector declares it: `hal.default_interrupts` on Cortex-M and WCH installs the
   HAL's handler (and an app override is a compile error); `expect_handler` on ESP makes a missing
   app handler a compile error. Exceptions today: ESP 802.15.4 checks its ACK handler in

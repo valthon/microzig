@@ -1,11 +1,15 @@
 const std = @import("std");
 const microzig = @import("microzig");
 const SYSTIMER = microzig.chip.peripherals.SYSTIMER;
+const is_h2 = @import("compatibility.zig").chip == .esp32_h2;
 
+const shared = @import("shared-registers");
+const snapshot = @import("systimer_read.zig");
 const system = @import("system.zig");
 
 pub fn ticks_per_us() u52 {
-    return 16;
+    // ESP-IDF v6.1.1 esp_hw_support/port/esp32h2/systimer.c: 32 MHz XTAL / 2.
+    return snapshot.ticks_per_us;
 }
 
 pub fn unit(num: u1) Unit {
@@ -33,42 +37,49 @@ pub const Unit = enum(u1) {
             .systimer = true,
         });
 
-        if (@import("compatibility.zig").chip == .esp32_c6) {
-            // C6 TRM v1.2 §13.3: XTAL / 2.5 gives 16 MHz.
-            microzig.chip.peripherals.PCR.SYSTIMER_FUNC_CLK_CONF.modify(.{
+        if (@import("compatibility.zig").chip != .esp32_c3) {
+            // C6 TRM v1.2 §13.3 and ESP-IDF v6.1.1
+            // esp_hal_systimer/esp32h2/include/hal/systimer_ll.h select XTAL with 0.
+            shared.guarded_modify(microzig.interrupt, &microzig.chip.peripherals.PCR.SYSTIMER_FUNC_CLK_CONF, .{
                 .SYSTIMER_FUNC_CLK_SEL = 0,
                 .SYSTIMER_FUNC_CLK_EN = 1,
             });
         }
 
+        if (is_h2) {
+            // ESP-IDF v6.1.1 esp_hal_systimer/systimer_hal.c and the H2 systimer_ll.h
+            // force the internal clock on before the counter is used.
+            shared.guarded_modify(microzig.interrupt, &SYSTIMER.CONF, .{ .SYSTIMER_CLK_FO = 1 });
+        }
+
         switch (config) {
             .disabled => switch (self) {
-                .unit0 => SYSTIMER.CONF.modify(.{
+                .unit0 => shared.guarded_modify(microzig.interrupt, &SYSTIMER.CONF, .{
                     .TIMER_UNIT0_WORK_EN = 0,
                 }),
-                .unit1 => SYSTIMER.CONF.modify(.{
+                .unit1 => shared.guarded_modify(microzig.interrupt, &SYSTIMER.CONF, .{
                     .TIMER_UNIT1_WORK_EN = 0,
                 }),
             },
             .disabled_if_cpu_stalled => switch (self) {
-                .unit0 => SYSTIMER.CONF.modify(.{
+                .unit0 => shared.guarded_modify(microzig.interrupt, &SYSTIMER.CONF, .{
                     .TIMER_UNIT0_WORK_EN = 1,
                     .TIMER_UNIT0_CORE0_STALL_EN = 1,
                     .TIMER_UNIT0_CORE1_STALL_EN = 0,
                 }),
-                .unit1 => SYSTIMER.CONF.modify(.{
+                .unit1 => shared.guarded_modify(microzig.interrupt, &SYSTIMER.CONF, .{
                     .TIMER_UNIT1_WORK_EN = 1,
                     .TIMER_UNIT1_CORE0_STALL_EN = 1,
                     .TIMER_UNIT1_CORE1_STALL_EN = 0,
                 }),
             },
             .enabled => switch (self) {
-                .unit0 => SYSTIMER.CONF.modify(.{
+                .unit0 => shared.guarded_modify(microzig.interrupt, &SYSTIMER.CONF, .{
                     .TIMER_UNIT0_WORK_EN = 1,
                     .TIMER_UNIT0_CORE0_STALL_EN = 0,
                     .TIMER_UNIT0_CORE1_STALL_EN = 0,
                 }),
-                .unit1 => SYSTIMER.CONF.modify(.{
+                .unit1 => shared.guarded_modify(microzig.interrupt, &SYSTIMER.CONF, .{
                     .TIMER_UNIT1_WORK_EN = 1,
                     .TIMER_UNIT1_CORE0_STALL_EN = 0,
                     .TIMER_UNIT1_CORE1_STALL_EN = 0,
@@ -77,6 +88,7 @@ pub const Unit = enum(u1) {
         }
     }
 
+    /// Starts a new counter epoch. Serialize the load with all readers of this unit.
     pub fn write(self: Unit, value: u52) void {
         const LOAD: @TypeOf(&SYSTIMER.UNIT0_LOAD) = switch (self) {
             .unit0 => &SYSTIMER.UNIT0_LOAD,
@@ -94,47 +106,152 @@ pub const Unit = enum(u1) {
         LO.write(.{ .TIMER_UNIT0_LOAD_LO = @truncate(value) });
         HI.write(.{ .TIMER_UNIT0_LOAD_HI = @truncate(value >> 32) });
         LOAD.write(.{ .TIMER_UNIT0_LOAD = 1 });
+        read_states[@backingInt(self)].reset_last(microzig.interrupt, value);
     }
 
-    /// Requires an active unit with its bus/function clocks enabled and reset
-    /// released (apply(.enabled) or apply(.disabled_if_cpu_stalled) first).
+    var read_states: [2]snapshot.State = @splat(.{});
+
+    /// Takes a bounded snapshot of an active unit with its clocks enabled.
+    pub fn try_read(self: Unit) error{Timeout}!u52 {
+        return switch (self) {
+            inline else => |selected| snapshot.try_read(Counter(selected){}),
+        };
+    }
+
+    /// Records a failed snapshot and advances the synthetic count for panic output.
+    pub fn read_or_fallback(self: Unit) u52 {
+        return switch (self) {
+            inline else => |selected| read_states[@backingInt(selected)].read_or_fallback(microzig.interrupt, Counter(selected){}),
+        };
+    }
+
+    /// Panics on the first failed snapshot. Later reads advance a synthetic count.
     pub fn read(self: Unit) u52 {
-        const OP: @TypeOf(&SYSTIMER.UNIT0_OP) = switch (self) {
-            .unit0 => &SYSTIMER.UNIT0_OP,
-            .unit1 => @ptrCast(&SYSTIMER.UNIT1_OP),
+        return switch (self) {
+            inline else => |selected| read_states[@backingInt(selected)].read(microzig.interrupt, Counter(selected){}, selected),
         };
-        const LO: @TypeOf(&SYSTIMER.UNIT0_VALUE_LO) = switch (self) {
-            .unit0 => &SYSTIMER.UNIT0_VALUE_LO,
-            .unit1 => @ptrCast(&SYSTIMER.UNIT1_VALUE_LO),
-        };
-        const HI: @TypeOf(&SYSTIMER.UNIT0_VALUE_HI) = switch (self) {
-            .unit0 => &SYSTIMER.UNIT0_VALUE_HI,
-            .unit1 => @ptrCast(&SYSTIMER.UNIT1_VALUE_HI),
-        };
-
-        // Match ESP-IDF v5.5.1 systimer_hal_get_counter_value: snapshot, then
-        // poll VALUE_VALID without a software timeout. C3 TRM v1.4 §10.4.1 and
-        // C6 TRM v1.2 §13.4.1 specify that UPDATE latches the count and asserts
-        // VALUE_VALID; §§10.5.1/13.5.1 prescribe this poll. With the clocks and
-        // unit active, this is a hardware handshake, not a wait for the count
-        // to advance or an external event. Neither TRM specifies a cycle limit;
-        // disabling its clocks/resetting it during read violates the precondition.
-        OP.modify(.{ .TIMER_UNIT0_UPDATE = 1 });
-        while (OP.read().TIMER_UNIT0_VALUE_VALID != 1) {}
-
-        // Read LO, HI, then LO again, check that LO returns the same value. This accounts for the case
-        // when an interrupt may happen between reading HI and LO values, and this function may get
-        // called from the ISR. In this case, the repeated read will return consistent values.
-        var lo_start = LO.read().TIMER_UNIT0_VALUE_LO; // 32 bits
-        while (true) {
-            const lo = lo_start;
-            const hi = HI.read().TIMER_UNIT0_VALUE_HI;
-            lo_start = LO.read().TIMER_UNIT0_VALUE_LO;
-
-            if (lo_start == lo) return (@as(u52, hi) << 32) | lo;
-        }
     }
 };
+
+/// Low-level snapshot IO, also used by the debugger attach probe.
+pub fn Counter(comptime selected: Unit) type {
+    const name = switch (selected) {
+        .unit0 => "UNIT0",
+        .unit1 => "UNIT1",
+    };
+    const op = &@field(SYSTIMER.*, name ++ "_OP");
+    const lo = &@field(SYSTIMER.*, name ++ "_VALUE_LO");
+    const hi = &@field(SYSTIMER.*, name ++ "_VALUE_HI");
+    const Op = @TypeOf(op.*).underlying_type;
+
+    return struct {
+        const Self = @This();
+
+        const valid_shift = 31 - @bitOffsetOf(Op, "TIMER_" ++ name ++ "_VALUE_VALID");
+        const update_bit: u32 = 1 << @bitOffsetOf(Op, "TIMER_" ++ name ++ "_UPDATE");
+
+        pub inline fn request(_: Self) void {
+            asm volatile (
+                \\ li t0, %[address]
+                \\ li t1, %[update]
+                \\ sw t1, 0(t0)
+                :
+                : [address] "i" (@intFromPtr(op)),
+                  [update] "i" (update_bit),
+                : .{ .x5 = true, .x6 = true, .x10 = true, .memory = true });
+        }
+
+        /// Polls VALUE_VALID with a0 free and a fresh immediate address per read.
+        pub inline fn wait_valid(_: Self, comptime limit: u32) bool {
+            comptime std.debug.assert(limit > 0);
+            return asm volatile (
+                \\ li t2, %[limit]
+                \\ 1:
+                \\ li t0, %[address]
+                \\ lw t1, 0(t0)
+                \\ slli t1, t1, %[shift]
+                \\ bltz t1, 2f
+                \\ addi t2, t2, -1
+                \\ bnez t2, 1b
+                \\ li %[ok], 0
+                \\ j 3f
+                \\ 2:
+                \\ li %[ok], 1
+                \\ 3:
+                : [ok] "=r" (-> u32),
+                : [address] "i" (@intFromPtr(op)),
+                  [limit] "i" (limit),
+                  [shift] "i" (valid_shift),
+                : .{ .x5 = true, .x6 = true, .x7 = true, .x10 = true, .memory = true }) != 0;
+        }
+
+        /// Reads LO, HI, LO until the two LO reads agree, up to `limit` times,
+        /// in one asm block like `wait_valid`.
+        pub inline fn snapshot(_: Self, comptime limit: u32) ?u52 {
+            comptime std.debug.assert(limit > 0);
+            var high_word: u32 = undefined;
+            var low_word: u32 = undefined;
+            const ok = asm volatile (
+                \\ li t2, %[limit]
+                \\ li t0, %[lo]
+                \\ lw t1, 0(t0)
+                \\ 1:
+                \\ li t0, %[hi]
+                \\ lw %[high], 0(t0)
+                \\ li t0, %[lo]
+                \\ lw %[low], 0(t0)
+                \\ beq t1, %[low], 2f
+                \\ mv t1, %[low]
+                \\ addi t2, t2, -1
+                \\ bnez t2, 1b
+                \\ li %[ok], 0
+                \\ j 3f
+                \\ 2:
+                \\ li %[ok], 1
+                \\ 3:
+                : [ok] "=&r" (-> u32),
+                  [high] "=&r" (high_word),
+                  [low] "=&r" (low_word),
+                : [lo] "i" (@intFromPtr(lo)),
+                  [hi] "i" (@intFromPtr(hi)),
+                  [limit] "i" (limit),
+                : .{ .x5 = true, .x6 = true, .x7 = true, .x10 = true, .memory = true });
+            if (ok == 0) return null;
+            const high_bits: u20 = @truncate(high_word);
+            return (@as(u52, high_bits) << 32) | low_word;
+        }
+
+        pub inline fn read_op(_: Self) Op {
+            return read_register(op);
+        }
+
+        pub inline fn valid(self: Self) bool {
+            return @field(self.read_op(), "TIMER_" ++ name ++ "_VALUE_VALID") != 0;
+        }
+
+        pub inline fn low(_: Self) u32 {
+            return @field(read_register(lo), "TIMER_" ++ name ++ "_VALUE_LO");
+        }
+
+        pub inline fn high(_: Self) u20 {
+            return @field(read_register(hi), "TIMER_" ++ name ++ "_VALUE_HI");
+        }
+    };
+}
+
+// A debugger attach can write 0x20000000 into a0 (x10) (#92). Like the
+// batched accesses used by the snapshot path, these single reads (for
+// `read_op`, `valid`, `low`, `high`) build the address inside their own asm
+// block and declare a0 clobbered.
+inline fn read_register(comptime register: anytype) @TypeOf(register.*).underlying_type {
+    const raw = asm volatile (
+        \\ li %[value], %[address]
+        \\ lw %[value], 0(%[value])
+        : [value] "=r" (-> u32),
+        : [address] "i" (@intFromPtr(register)),
+        : .{ .x10 = true, .memory = true });
+    return @bitCast(raw);
+}
 
 pub const Alarm = enum(u2) {
     alarm0,
@@ -144,9 +261,9 @@ pub const Alarm = enum(u2) {
     pub fn set_enabled(self: Alarm, enable: bool) void {
         const en = @intFromBool(enable);
         switch (self) {
-            .alarm0 => SYSTIMER.CONF.modify(.{ .TARGET0_WORK_EN = en }),
-            .alarm1 => SYSTIMER.CONF.modify(.{ .TARGET1_WORK_EN = en }),
-            .alarm2 => SYSTIMER.CONF.modify(.{ .TARGET2_WORK_EN = en }),
+            .alarm0 => shared.guarded_modify(microzig.interrupt, &SYSTIMER.CONF, .{ .TARGET0_WORK_EN = en }),
+            .alarm1 => shared.guarded_modify(microzig.interrupt, &SYSTIMER.CONF, .{ .TARGET1_WORK_EN = en }),
+            .alarm2 => shared.guarded_modify(microzig.interrupt, &SYSTIMER.CONF, .{ .TARGET2_WORK_EN = en }),
         }
     }
 
@@ -209,17 +326,19 @@ pub const Alarm = enum(u2) {
 
     pub fn set_interrupt_enabled(self: Alarm, enable: bool) void {
         switch (self) {
-            .alarm0 => SYSTIMER.INT_ENA.modify(.{ .TARGET0_INT_ENA = @intFromBool(enable) }),
-            .alarm1 => SYSTIMER.INT_ENA.modify(.{ .TARGET1_INT_ENA = @intFromBool(enable) }),
-            .alarm2 => SYSTIMER.INT_ENA.modify(.{ .TARGET2_INT_ENA = @intFromBool(enable) }),
+            .alarm0 => shared.guarded_modify(microzig.interrupt, &SYSTIMER.INT_ENA, .{ .TARGET0_INT_ENA = @intFromBool(enable) }),
+            .alarm1 => shared.guarded_modify(microzig.interrupt, &SYSTIMER.INT_ENA, .{ .TARGET1_INT_ENA = @intFromBool(enable) }),
+            .alarm2 => shared.guarded_modify(microzig.interrupt, &SYSTIMER.INT_ENA, .{ .TARGET2_INT_ENA = @intFromBool(enable) }),
         }
     }
 
     pub fn clear_interrupt(self: Alarm) void {
+        // Write-one-to-clear strobes (ESP32-H2 TRM v1.2 §12.7 lists the same
+        // fields as the C3 and C6).
         switch (self) {
-            .alarm0 => SYSTIMER.INT_CLR.modify(.{ .TARGET0_INT_CLR = 1 }),
-            .alarm1 => SYSTIMER.INT_CLR.modify(.{ .TARGET1_INT_CLR = 1 }),
-            .alarm2 => SYSTIMER.INT_CLR.modify(.{ .TARGET2_INT_CLR = 1 }),
+            .alarm0 => SYSTIMER.INT_CLR.write(.{ .TARGET0_INT_CLR = 1 }),
+            .alarm1 => SYSTIMER.INT_CLR.write(.{ .TARGET1_INT_CLR = 1 }),
+            .alarm2 => SYSTIMER.INT_CLR.write(.{ .TARGET2_INT_CLR = 1 }),
         }
     }
 

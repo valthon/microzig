@@ -82,8 +82,9 @@ pub const DeviceCapabilities = struct {
 /// Wraps a Descriptor type. Returned by the `create` method of the Descriptor.
 pub fn DriverInfo(Descriptor: type) type {
     return struct {
-        /// If not void, a pointer to a value of this type
-        /// will be passed to driver's init function.
+        /// For non-void Alloc, Configuration passes a pointer to this storage to
+        /// Runtime.init_with_alloc when declared, or to Runtime.init otherwise.
+        /// For void Alloc, Configuration calls Runtime.init without that pointer.
         Alloc: type = void,
         /// Field attributes of `Alloc`
         alloc_attrs: std.lang.Type.Struct.FieldAttributes = .{},
@@ -95,6 +96,25 @@ pub fn DriverInfo(Descriptor: type) type {
 /// USB Device interface
 /// Any device implementation used with DeviceController must implement these functions
 pub const DeviceInterface = struct {
+    pub const EndpointSet = struct {
+        bits: std.StaticBitSet(32) = .empty,
+
+        fn index(ep: types.Endpoint) usize {
+            return @as(usize, @backingInt(ep.dir)) * 16 + @backingInt(ep.num);
+        }
+
+        pub fn contains(self: EndpointSet, ep: types.Endpoint) bool {
+            return self.bits.isSet(index(ep));
+        }
+
+        pub fn set(self: *EndpointSet, ep: types.Endpoint, value: bool) void {
+            self.bits.setValue(index(ep), value);
+        }
+    };
+
+    pub const StallError = error{ NotSupported, Timeout, Unavailable };
+    pub const StallAction = enum { set, clear, clear_and_retire_out };
+
     pub const VTable = struct {
         ep_writev: *const fn (*DeviceInterface, types.Endpoint.Num, []const []const u8) types.PacketLength,
         ep_readv: *const fn (*DeviceInterface, types.Endpoint.Num, []const []u8) types.PacketLength,
@@ -103,6 +123,11 @@ pub const DeviceInterface = struct {
         /// Disable and disarm all non-control endpoints, discarding old completions.
         /// Called before replacing or deselecting an active configuration.
         ep_close_all: ?*const fn (*DeviceInterface) void = null,
+        /// Set and clear preserve armed packets and pending completions. Both clear actions
+        /// reset DATA0. clear_and_retire_out discards undelivered completions on the
+        /// addressed OUT endpoint and keeps its outstanding listen armed.
+        /// On error, leave the endpoint stall state unchanged.
+        ep_set_stall: ?*const fn (*DeviceInterface, types.Endpoint, StallAction) StallError!void = null,
         set_address: *const fn (*DeviceInterface, u7) void,
         /// The device hands the data stage of a control write to the controller, packet by
         /// packet, and leaves the answer to the request until the controller has seen the
@@ -125,6 +150,12 @@ pub const DeviceInterface = struct {
     };
 
     vtable: *const VTable,
+    halted: EndpointSet = .{},
+    opened: EndpointSet = .{},
+    /// Open isochronous endpoints. They have no handshake and so no Halt feature
+    /// (USB 2.0 §5.6.5), and halt requests for them are refused.
+    isochronous: EndpointSet = .{},
+    configuring: bool = false,
 
     /// Called by drivers to send a packet.
     pub fn ep_writev(self: *@This(), ep_num: types.Endpoint.Num, data: []const []const u8) types.PacketLength {
@@ -169,7 +200,31 @@ pub const DeviceInterface = struct {
     /// endpoint was opened again would reach the new configuration's driver as
     /// if its own packet had completed.
     pub fn ep_open(self: *@This(), desc: *const descriptor.Endpoint) void {
-        return self.vtable.ep_open(self, desc);
+        if (desc.endpoint.num != .ep0) {
+            self.halted.set(desc.endpoint, false);
+            self.opened.set(desc.endpoint, true);
+            self.isochronous.set(desc.endpoint, desc.attributes.transfer_type == .Isochronous);
+        }
+        self.vtable.ep_open(self, desc);
+    }
+
+    /// Halt an open data endpoint owned by the calling class, after configuration init.
+    /// The host clears the halt. Serialize this call with foreground poll.
+    /// Returns NotOpen during configuration init, for EP0, or for a closed endpoint, and
+    /// NotSupported for an isochronous endpoint or a port without `ep_set_stall`.
+    pub fn ep_halt(self: *@This(), ep: types.Endpoint) (StallError || error{NotOpen})!void {
+        if (self.configuring or ep.num == .ep0 or !self.opened.contains(ep))
+            return error.NotOpen;
+        return self.set_halt(ep, .set);
+    }
+
+    fn set_halt(self: *@This(), ep: types.Endpoint, action: StallAction) StallError!void {
+        if (self.isochronous.contains(ep)) return error.NotSupported;
+        const set_stall = self.vtable.ep_set_stall orelse return error.NotSupported;
+        const stalled = action == .set;
+        if (stalled and self.halted.contains(ep)) return;
+        try set_stall(self, ep, action);
+        self.halted.set(ep, stalled);
     }
 
     /// Immediately sets the device address.
@@ -336,12 +391,11 @@ pub fn DeviceController(options: Options, Configurations: []const type) type {
             break :blk max;
         };
 
-        /// If not zero, change the device address at the next opportunity.
-        /// Necessary because when the host sets the device address,
-        /// the acknowledgement step must use the _old_ address.
-        new_address: u8,
+        /// A pending SET_ADDRESS takes effect after status completes at the old address.
+        new_address: ?u7,
         /// 0 - no config set
         cfg_num: u16,
+        remote_wakeup_enabled: bool = false,
         /// Ep0 data waiting to be sent
         tx_slice: ?[]const u8,
         /// A full final packet short of wLength needs a terminating zero-length packet.
@@ -360,7 +414,7 @@ pub fn DeviceController(options: Options, Configurations: []const type) type {
 
         /// Initial values
         pub const init: @This() = .{
-            .new_address = 0,
+            .new_address = null,
             .cfg_num = 0,
             .tx_slice = null,
             .tx_zlp = false,
@@ -390,12 +444,13 @@ pub fn DeviceController(options: Options, Configurations: []const type) type {
             // And so is a control write whose data had not all arrived.
             self.tx_slice = null;
             self.tx_zlp = false;
-            self.new_address = 0;
+            self.new_address = null;
             self.rx_setup = null;
 
             const ret = switch (setup.request_type.recipient) {
                 .device => self.process_device_setup(device_itf, setup),
                 .interface => self.process_interface_setup(device_itf, setup),
+                .endpoint => self.process_endpoint_setup(device_itf, setup),
                 else => nak,
             };
             if (ret) |data| {
@@ -432,9 +487,9 @@ pub fn DeviceController(options: Options, Configurations: []const type) type {
             if (comptime ep == types.Endpoint.in(.ep0)) {
                 // We use this opportunity to finish the delayed
                 // SetAddress request, if there is one:
-                if (self.new_address != 0) {
-                    device_itf.set_address(@intCast(self.new_address));
-                    self.new_address = 0;
+                if (self.new_address) |address| {
+                    self.new_address = null;
+                    device_itf.set_address(address);
                 }
 
                 if (self.tx_slice) |slice| {
@@ -494,27 +549,34 @@ pub fn DeviceController(options: Options, Configurations: []const type) type {
                     switch (request) {
                         .get_status => {
                             const attr = config_descriptor.first.attributes;
-                            const status: types.DeviceStatus = comptime .create(attr.self_powered, false);
-                            return std.mem.asBytes(&status);
+                            const disabled: types.DeviceStatus = comptime .create(attr.self_powered, false);
+                            const enabled: types.DeviceStatus = comptime .create(attr.self_powered, true);
+                            return if (self.remote_wakeup_enabled) std.mem.asBytes(&enabled) else std.mem.asBytes(&disabled);
                         },
-                        .set_address => self.new_address = @truncate(setup.value.native()),
-                        .set_configuration => self.process_set_config(device_itf, setup.value.native()),
+                        .set_address => {
+                            // USB 2.0 §9.4.6: SET_ADDRESS is an OUT request with no data stage.
+                            if (setup.request_type.direction != .out or setup.index.native() != 0 or
+                                setup.length.native() != 0) return nak;
+                            self.new_address = std.math.cast(u7, setup.value.native()) orelse return nak;
+                        },
+                        .set_configuration => {
+                            const value = setup.value.native();
+                            if (value != 0 and value != config_descriptor.first.configuration_value) return nak;
+                            self.process_set_config(device_itf, value);
+                        },
                         // One byte: bConfigurationValue of the selected configuration, or 0
-                        // while there is none (USB 2.0, 9.4.2). There is only one configuration,
-                        // which any SET_CONFIGURATION value other than 0 selects.
+                        // while there is none (USB 2.0, 9.4.2).
                         .get_configuration => return if (self.cfg_num == 0)
                             &.{0}
                         else
                             std.mem.asBytes(&config_descriptor.first.configuration_value),
                         .get_descriptor => return get_descriptor(setup.value.native()),
-                        .set_feature => {
-                            const feature: types.FeatureSelector = @fromBackingInt(@intCast(setup.value.native() >> 8));
-                            switch (feature) {
-                                .DeviceRemoteWakeup, .EndpointHalt => {},
-                                // TODO: https://github.com/ZigEmbeddedGroup/microzig/issues/453
-                                .TestMode => return nak,
-                                else => return nak,
-                            }
+                        .set_feature, .clear_feature => {
+                            if (setup.value.native() != @backingInt(types.FeatureSelector.DeviceRemoteWakeup) or
+                                !config_descriptor.first.attributes.can_remote_wakeup or
+                                setup.request_type.direction != .out or setup.index.native() != 0 or
+                                setup.length.native() != 0) return nak;
+                            self.remote_wakeup_enabled = request == .set_feature;
                         },
                         else => {
                             log.warn("Unsupported standard request: {}", .{setup.request});
@@ -528,6 +590,54 @@ pub fn DeviceController(options: Options, Configurations: []const type) type {
                     return nak;
                 },
             }
+        }
+
+        fn process_endpoint_setup(self: *@This(), device_itf: *DeviceInterface, setup: *const types.SetupPacket) ?[]const u8 {
+            const index = setup.index.native();
+            if (setup.request_type.type != .standard or index & ~@as(u16, 0x8f) != 0) return nak;
+            const ep: types.Endpoint = @bitCast(@as(u8, @truncate(index)));
+            if (ep.num != .ep0 and (self.cfg_num == 0 or !device_itf.opened.contains(ep))) return nak;
+
+            const request: types.SetupRequest = @fromBackingInt(setup.request);
+            switch (request) {
+                .get_status => {
+                    if (setup.request_type.direction != .in or setup.value.native() != 0 or
+                        setup.length.native() != 2) return nak;
+                    return if (ep.num != .ep0 and device_itf.halted.contains(ep)) &.{ 1, 0 } else &.{ 0, 0 };
+                },
+                .set_feature, .clear_feature => {
+                    if (setup.request_type.direction != .out or setup.length.native() != 0 or
+                        setup.value.native() != @backingInt(types.FeatureSelector.EndpointHalt)) return nak;
+                    const stalled = request == .set_feature;
+                    if (ep.num == .ep0) return if (stalled) nak else ack;
+                    if (!stalled and ep.dir == .out) {
+                        self.clear_out_halt(device_itf, ep) catch return nak;
+                    } else {
+                        device_itf.set_halt(ep, if (stalled) .set else .clear) catch return nak;
+                    }
+                    return ack;
+                },
+                else => return nak,
+            }
+        }
+
+        fn clear_out_halt(self: *@This(), device_itf: *DeviceInterface, ep: types.Endpoint) DeviceInterface.StallError!void {
+            if (self.driver_data) |*data| {
+                switch (ep.num) {
+                    inline else => |num| {
+                        const drv = comptime configurations[0].endpoint2driver[@backingInt(types.Dir.out)][@backingInt(num)];
+                        if (comptime drv.len != 0) {
+                            const Driver = @FieldType(configurations[0].RuntimeData, drv);
+                            if (comptime @hasDecl(Driver, "on_out_endpoint_reset")) {
+                                try device_itf.set_halt(ep, .clear_and_retire_out);
+                                @field(data, drv).on_out_endpoint_reset(num);
+                                return;
+                            }
+                        }
+                    },
+                }
+            }
+            try device_itf.set_halt(ep, .clear);
         }
 
         fn process_interface_setup(self: *@This(), device_itf: *DeviceInterface, setup: *const types.SetupPacket) ?[]const u8 {
@@ -647,12 +757,17 @@ pub fn DeviceController(options: Options, Configurations: []const type) type {
                 configurations[0].deinit(device_itf, data_old);
             }
 
+            device_itf.halted = .{};
+            device_itf.opened = .{};
+            device_itf.isochronous = .{};
             self.cfg_num = cfg_num;
             if (cfg_num == 0)
                 self.driver_data = null
             else {
                 // We support just one config for now so ignore config index
                 self.driver_data = @as(configurations[0].RuntimeData, undefined);
+                device_itf.configuring = true;
+                defer device_itf.configuring = false;
                 configurations[0].init(device_itf, &self.driver_data.?, &self.driver_alloc, config_descriptor);
             }
         }
@@ -681,22 +796,30 @@ const TestDevice = struct {
     opened: usize = 0,
     closed: usize = 0,
     data_armed: bool = false,
+    stalled: DeviceInterface.EndpointSet = .{},
+    stall_calls: usize = 0,
+    stall_error: ?DeviceInterface.StallError = null,
+    last_stall_ep: ?types.Endpoint = null,
     record_endpoint_calls: bool = false,
     endpoint_calls: [32]u8 = undefined,
     endpoint_calls_len: usize = 0,
 
     control: ControlRequest = .{},
     listened: usize = 0,
+    read_calls: usize = 0,
+    last_listened_len: types.PacketLength = 0,
+    now_us: u64 = 0,
     written: usize = 0,
     /// The most an endpoint takes in one write, and what the last write was given credit for.
     packet_size: types.PacketLength = 64,
     last_written_len: types.PacketLength = 0,
     /// The bytes of the last write, as far as it was given credit for them.
-    last_written_data: [64]u8 = @splat(0),
+    last_written_data: [512]u8 = @splat(0),
     /// The address of the last `set_address`, if there was one.
     address: ?u7 = null,
     /// What the next `ep_readv` returns: the packet the host sent.
     rx_packet: []const u8 = "",
+    pending_out: ?types.Endpoint = null,
 
     fn record(dev: *TestDevice, event: u8) void {
         if (!dev.record_endpoint_calls) return;
@@ -724,6 +847,17 @@ const TestDevice = struct {
         .control_out_data = true,
     };
 
+    const vtable_halt: DeviceInterface.VTable = blk: {
+        var table = vtable_control_out;
+        table.ep_set_stall = ep_set_stall;
+        break :blk table;
+    };
+
+    fn read_time_us(itf: *const DeviceInterface) u64 {
+        const dev: *const TestDevice = @fieldParentPtr("interface", itf);
+        return dev.now_us;
+    }
+
     fn from(itf: *DeviceInterface) *TestDevice {
         return @fieldParentPtr("interface", itf);
     }
@@ -746,6 +880,7 @@ const TestDevice = struct {
 
     fn ep_readv(itf: *DeviceInterface, _: types.Endpoint.Num, data: []const []u8) types.PacketLength {
         const dev = from(itf);
+        dev.read_calls += 1;
         var rest = dev.rx_packet;
         for (data) |dst| {
             const len = @min(dst.len, rest.len);
@@ -755,24 +890,38 @@ const TestDevice = struct {
         return @intCast(dev.rx_packet.len - rest.len);
     }
 
-    fn ep_listen(itf: *DeviceInterface, ep_num: types.Endpoint.Num, _: types.PacketLength) void {
+    fn ep_listen(itf: *DeviceInterface, ep_num: types.Endpoint.Num, len: types.PacketLength) void {
         if (ep_num == .ep0) from(itf).control.listen();
         if (ep_num != .ep0) {
             from(itf).record('l');
             from(itf).data_armed = true;
         }
         from(itf).listened += 1;
+        from(itf).last_listened_len = len;
     }
 
-    fn ep_open(itf: *DeviceInterface, _: *const descriptor.Endpoint) void {
-        from(itf).record('o');
-        from(itf).opened += 1;
+    fn ep_open(itf: *DeviceInterface, desc: *const descriptor.Endpoint) void {
+        const dev = from(itf);
+        dev.record('o');
+        dev.opened += 1;
+        dev.stalled.set(desc.endpoint, false);
     }
 
     fn ep_close_all(itf: *DeviceInterface) void {
         from(itf).record('c');
         from(itf).closed += 1;
         from(itf).data_armed = false;
+        from(itf).stalled = .{};
+    }
+
+    fn ep_set_stall(itf: *DeviceInterface, ep: types.Endpoint, action: DeviceInterface.StallAction) DeviceInterface.StallError!void {
+        const dev = from(itf);
+        dev.record('s');
+        dev.stall_calls += 1;
+        dev.last_stall_ep = ep;
+        if (dev.stall_error) |err| return err;
+        if (action == .clear_and_retire_out and dev.pending_out == ep) dev.pending_out = null;
+        dev.stalled.set(ep, action == .set);
     }
 
     fn set_address(itf: *DeviceInterface, address: u7) void {
@@ -810,23 +959,34 @@ fn test_set_configuration(value: u16) types.SetupPacket {
 }
 
 test "the controller configures the echo example driver" {
-    const Controller = DeviceController(
-        test_options(),
-        &.{test_configuration(.{ .echo = drivers.EchoExample{ .itf_string = "echo" } })},
-    );
-    var dev: TestDevice = .{};
-    var ctl: Controller = .init;
+    inline for (.{ 64, 512 }) |max_packet_size| {
+        const options = comptime blk: {
+            var opts = test_options();
+            opts.device_capabilities.max_packet_size = max_packet_size;
+            break :blk opts;
+        };
+        const Controller = DeviceController(options, &.{test_configuration(.{ .echo = drivers.EchoExample{} })});
+        var dev: TestDevice = .{ .packet_size = max_packet_size };
+        var ctl: Controller = .init;
 
-    ctl.on_setup_req(&dev.interface, &test_set_configuration(1));
-    try std.testing.expect(ctl.drivers() != null);
-    // One OUT and one IN endpoint; the driver listens on the OUT endpoint when it starts.
-    try std.testing.expectEqual(2, dev.opened);
-    try std.testing.expectEqual(1, dev.listened);
+        ctl.on_setup_req(&dev.interface, &test_set_configuration(1));
+        try std.testing.expect(ctl.drivers() != null);
+        try std.testing.expectEqual(2, dev.opened);
+        try std.testing.expectEqual(1, dev.listened);
+        try std.testing.expectEqual(max_packet_size, dev.last_listened_len);
 
-    // A received packet is read and the driver listens again.
-    const echo = Controller.config_descriptor.drv.echo;
-    ctl.on_buffer(&dev.interface, comptime echo.ep_out.endpoint);
-    try std.testing.expectEqual(2, dev.listened);
+        // Echo the entire first packet, before any IN completion has happened.
+        var packet: [max_packet_size]u8 = undefined;
+        for (&packet, 0..) |*byte, i| byte.* = @truncate(i);
+        dev.rx_packet = &packet;
+        const echo = Controller.config_descriptor.drv.echo;
+        const before_echo = dev.written;
+        ctl.on_buffer(&dev.interface, comptime echo.ep_out.endpoint);
+        try std.testing.expectEqual(before_echo + 1, dev.written);
+        try std.testing.expectEqualSlices(u8, &packet, dev.last_written_data[0..dev.last_written_len]);
+        try std.testing.expectEqual(2, dev.listened);
+        try std.testing.expectEqual(max_packet_size, dev.last_listened_len);
+    }
 }
 
 test "completions and interface requests without a configuration reach no driver" {
@@ -943,6 +1103,54 @@ test "a new setup request drops an address whose status packet the host never to
         try std.testing.expectEqual(2, dev.written);
         ctl.on_buffer(&dev.interface, ep0_in);
         try std.testing.expectEqual(null, dev.address);
+    }
+}
+
+test "SET_ADDRESS zero takes effect after its status packet" {
+    const Controller = DeviceController(test_options(), &.{test_configuration(.{ .serial = drivers.CDC{} })});
+    var dev: TestDevice = .{ .address = 5 };
+    var ctl: Controller = .init;
+    const setup: types.SetupPacket = .{
+        .request_type = .{ .recipient = .device, .type = .standard, .direction = .out },
+        .request = @backingInt(types.SetupRequest.set_address),
+        .value = .from(0),
+        .index = .from(0),
+        .length = .from(0),
+    };
+    dev.control.setup(&setup);
+    ctl.on_setup_req(&dev.interface, &setup);
+    try std.testing.expectEqual(1, dev.written);
+    try std.testing.expectEqual(0, dev.last_written_len);
+    try std.testing.expectEqual(5, dev.address);
+    ctl.on_buffer(&dev.interface, .in(.ep0));
+    try std.testing.expectEqual(0, dev.address);
+}
+
+test "malformed SET_ADDRESS stalls without changing a nonzero address" {
+    const Controller = DeviceController(test_options(), &.{test_configuration(.{ .serial = drivers.CDC{} })});
+    var dev: TestDevice = .{ .address = 5 };
+    var ctl: Controller = .init;
+    const cases: []const struct { direction: types.Dir = .out, value: u16 = 0, index: u16 = 0, length: u16 = 0 } = &.{
+        .{ .direction = .in, .length = 1 },
+        .{ .direction = .in },
+        .{ .index = 1 },
+        .{ .length = 1 },
+        .{ .value = 128 },
+    };
+    for (cases) |case| {
+        const setup: types.SetupPacket = .{
+            .request_type = .{ .recipient = .device, .type = .standard, .direction = case.direction },
+            .request = @backingInt(types.SetupRequest.set_address),
+            .value = .from(case.value),
+            .index = .from(case.index),
+            .length = .from(case.length),
+        };
+        dev.control.setup(&setup);
+        ctl.on_setup_req(&dev.interface, &setup);
+        try std.testing.expect(dev.control.needs_stall());
+        // A stray EP0 IN completion must have no pending address to apply.
+        ctl.on_buffer(&dev.interface, .in(.ep0));
+        try std.testing.expectEqual(5, dev.address);
     }
 }
 
@@ -1101,23 +1309,818 @@ fn test_data_request(request: u8, length: u16) types.SetupPacket {
     };
 }
 
-const TestDiscardController = DeviceController(test_options(), &.{test_configuration(.{
+const TestHidController = DeviceController(test_options(), &.{test_configuration(.{
     .hid = drivers.HID_Interrupt{
         .subclass = .Boot,
-        .protocol = .NoneRequired,
-        .poll_interval = 10,
+        .protocol = .Boot,
+        .poll_interval = 1,
         .report = HID_report.Finalized.boot_keyboard,
+        .clock_us = TestDevice.read_time_us,
     },
 })});
 
-test "SET_REPORT without class_data drains one packet before status" {
+test "the controller's HID runtime can be passed to a helper using the public type" {
+    const Keyboard = drivers.HID_Interrupt.Runtime(HID_report.Finalized.boot_keyboard);
+    const helpers = struct {
+        fn send_key(hid: *Keyboard) bool {
+            var input = std.mem.zeroes(Keyboard.ReportIn);
+            input.keys[0] = .a;
+            return hid.send_report(&input);
+        }
+    };
+
+    var dev: TestDevice = .{};
+    var ctl: TestHidController = .init;
+    ctl.on_setup_req(&dev.interface, &test_set_configuration(1));
+    try std.testing.expect(helpers.send_key(&ctl.drivers().?.hid));
+}
+
+fn test_hid_request(
+    dev: *TestDevice,
+    ctl: *TestHidController,
+    request: u8,
+    direction: types.Dir,
+    value: u16,
+    length: u16,
+) void {
+    var setup = test_data_request(request, length);
+    setup.request_type.direction = direction;
+    setup.value = .from(value);
+    dev.control.setup(&setup);
+    ctl.on_setup_req(&dev.interface, &setup);
+}
+
+test "boot keyboard selects and reports the protocol and accepts a control LED report" {
+    var dev: TestDevice = .{ .interface = .{ .vtable = &TestDevice.vtable_control_out } };
+    var ctl: TestHidController = .init;
+    ctl.on_setup_req(&dev.interface, &test_set_configuration(1));
+    const hid = &ctl.drivers().?.hid;
+
+    test_hid_request(&dev, &ctl, 0x03, .in, 0, 1); // GET_PROTOCOL
+    try std.testing.expect(!dev.control.needs_stall());
+    try std.testing.expectEqualSlices(u8, &.{1}, dev.last_written_data[0..dev.last_written_len]);
+    test_hid_request(&dev, &ctl, 0x0b, .out, 0, 0); // SET_PROTOCOL boot
+    try std.testing.expect(!dev.control.needs_stall());
+    test_hid_request(&dev, &ctl, 0x03, .in, 0, 1);
+    try std.testing.expectEqualSlices(u8, &.{0}, dev.last_written_data[0..dev.last_written_len]);
+    var input = std.mem.zeroes(@TypeOf(hid.*).ReportIn);
+    input.keys[0] = .a;
+    try std.testing.expect(hid.send_report(&input));
+    try std.testing.expectEqualSlices(u8, &.{ 0, 0, 4, 0, 0, 0, 0, 0 }, dev.last_written_data[0..dev.last_written_len]);
+    ctl.on_buffer(&dev.interface, comptime TestHidController.config_descriptor.drv.hid.ep_in.endpoint);
+
+    const before_report = dev.written;
+    test_hid_request(&dev, &ctl, 0x09, .out, 0x0200, 1); // SET_REPORT(Output)
+    try std.testing.expect(!dev.control.needs_stall());
+    try std.testing.expectEqual(before_report, dev.written);
+    try std.testing.expect(hid.receive_report() == null);
+    try std.testing.expect(dev.control.out_packet());
+    dev.rx_packet = "";
+    ctl.on_buffer(&dev.interface, .out(.ep0));
+    try std.testing.expect(dev.control.needs_stall());
+    try std.testing.expect(hid.receive_report() == null);
+
+    test_hid_request(&dev, &ctl, 0x09, .out, 0x0200, 1);
+    try std.testing.expect(dev.control.out_packet());
+    try std.testing.expectEqual(before_report, dev.written);
+    dev.rx_packet = &.{0x02}; // Caps Lock
+    ctl.on_buffer(&dev.interface, .out(.ep0));
+    try std.testing.expect(!dev.control.needs_stall());
+    try std.testing.expectEqual(before_report + 1, dev.written);
+    try std.testing.expectEqual(0, dev.last_written_len);
+    const output = hid.receive_report() orelse return error.MissingReport;
+    try std.testing.expect(output.led.caps_lock);
+    try std.testing.expect(!output.led.num_lock);
+    try std.testing.expect(hid.receive_report() == null);
+    test_hid_request(&dev, &ctl, 0x01, .in, 0x0200, 1); // GET_REPORT(Output)
+    try std.testing.expect(!dev.control.needs_stall());
+    try std.testing.expectEqualSlices(u8, &.{0x02}, dev.last_written_data[0..dev.last_written_len]);
+
+    dev.rx_packet = &.{0x01}; // Num Lock through interrupt OUT
+    ctl.on_buffer(&dev.interface, comptime TestHidController.config_descriptor.drv.hid.ep_out.endpoint);
+    const interrupt_output = hid.receive_report() orelse return error.MissingReport;
+    try std.testing.expect(interrupt_output.led.num_lock);
+    try std.testing.expect(!interrupt_output.led.caps_lock);
+
+    test_hid_request(&dev, &ctl, 0x0b, .out, 1, 0);
+    try std.testing.expect(!dev.control.needs_stall());
+    test_hid_request(&dev, &ctl, 0x03, .in, 0, 1);
+    try std.testing.expectEqualSlices(u8, &.{1}, dev.last_written_data[0..dev.last_written_len]);
+
+    test_hid_request(&dev, &ctl, 0x09, .out, 0x0200, 1); // SET_REPORT in report protocol
+    try std.testing.expect(dev.control.out_packet());
+    dev.rx_packet = &.{0x02};
+    ctl.on_buffer(&dev.interface, .out(.ep0));
+    try std.testing.expect(!dev.control.needs_stall());
+    const report_output = hid.receive_report() orelse return error.MissingReport;
+    try std.testing.expect(report_output.led.caps_lock);
+
+    test_hid_request(&dev, &ctl, 0x0b, .out, 0, 0);
+    ctl.on_bus_reset(&dev.interface);
+    ctl.on_setup_req(&dev.interface, &test_set_configuration(1));
+    test_hid_request(&dev, &ctl, 0x03, .in, 0, 1);
+    try std.testing.expectEqualSlices(u8, &.{1}, dev.last_written_data[0..dev.last_written_len]);
+    try std.testing.expect(ctl.drivers().?.hid.receive_report() == null);
+}
+
+test "boot keyboard preserves its LED report after malformed interrupt OUT packets" {
+    var dev: TestDevice = .{};
+    var ctl: TestHidController = .init;
+    ctl.on_setup_req(&dev.interface, &test_set_configuration(1));
+    const hid = &ctl.drivers().?.hid;
+    const out_ep = comptime TestHidController.config_descriptor.drv.hid.ep_out.endpoint;
+
+    dev.rx_packet = &.{0x02}; // A valid Caps Lock report is waiting for the application.
+    ctl.on_buffer(&dev.interface, out_ep);
+    const listened = dev.listened;
+    for ([_][]const u8{ &.{ 0x01, 0x00 }, "" }, 1..) |packet, i| {
+        dev.rx_packet = packet;
+        ctl.on_buffer(&dev.interface, out_ep);
+        try std.testing.expectEqual(listened + i, dev.listened);
+        test_hid_request(&dev, &ctl, 0x01, .in, 0x0200, 1); // GET_REPORT(Output)
+        try std.testing.expect(!dev.control.needs_stall());
+        try std.testing.expectEqualSlices(u8, &.{0x02}, dev.last_written_data[0..dev.last_written_len]);
+    }
+    const output = hid.receive_report() orelse return error.MissingReport;
+    try std.testing.expect(output.led.caps_lock);
+    try std.testing.expect(!output.led.num_lock);
+    try std.testing.expect(hid.receive_report() == null);
+}
+
+test "boot keyboard applies the requested idle duration to unchanged input" {
+    var dev: TestDevice = .{};
+    var ctl: TestHidController = .init;
+    ctl.on_setup_req(&dev.interface, &test_set_configuration(1));
+    const hid = &ctl.drivers().?.hid;
+    const in_ep = comptime TestHidController.config_descriptor.drv.hid.ep_in.endpoint;
+    var input = std.mem.zeroes(@TypeOf(hid.*).ReportIn);
+
+    test_hid_request(&dev, &ctl, 0x02, .in, 0, 1); // GET_IDLE
+    try std.testing.expect(!dev.control.needs_stall());
+    try std.testing.expectEqualSlices(u8, &.{125}, dev.last_written_data[0..dev.last_written_len]);
+    test_hid_request(&dev, &ctl, 0x0a, .out, 0x0200, 0); // SET_IDLE(8 ms)
+    try std.testing.expect(!dev.control.needs_stall());
+    test_hid_request(&dev, &ctl, 0x02, .in, 0, 1);
+    try std.testing.expectEqualSlices(u8, &.{2}, dev.last_written_data[0..dev.last_written_len]);
+
+    try std.testing.expect(hid.send_report(&input));
+    dev.now_us = 1_000;
+    ctl.on_buffer(&dev.interface, in_ep);
+    const writes = dev.written;
+    dev.now_us = 8_999;
+    try std.testing.expect(!hid.send_report(&input));
+    try std.testing.expectEqual(writes, dev.written);
+    test_hid_request(&dev, &ctl, 0x0a, .out, 0, 0); // Late SET_IDLE(0) takes effect after the repeat.
+    try std.testing.expect(!dev.control.needs_stall());
+    dev.now_us = 9_000;
+    try std.testing.expect(hid.send_report(&input));
+    ctl.on_buffer(&dev.interface, in_ep);
+    test_hid_request(&dev, &ctl, 0x02, .in, 0, 1);
+    try std.testing.expectEqualSlices(u8, &.{0}, dev.last_written_data[0..dev.last_written_len]);
+    dev.now_us += 1_000_000;
+    try std.testing.expect(!hid.send_report(&input));
+    input.keys[0] = .a;
+    try std.testing.expect(hid.send_report(&input));
+    try std.testing.expectEqualSlices(u8, &.{ 0, 0, 4, 0, 0, 0, 0, 0 }, dev.last_written_data[0..dev.last_written_len]);
+    test_hid_request(&dev, &ctl, 0x01, .in, 0x0100, 8); // GET_REPORT(Input)
+    try std.testing.expect(!dev.control.needs_stall());
+    try std.testing.expectEqualSlices(u8, &.{ 0, 0, 4, 0, 0, 0, 0, 0 }, dev.last_written_data[0..dev.last_written_len]);
+}
+
+test "boot keyboard GET_REPORT sees a key release while interrupt IN is busy" {
+    var dev: TestDevice = .{};
+    var ctl: TestHidController = .init;
+    ctl.on_setup_req(&dev.interface, &test_set_configuration(1));
+    const hid = &ctl.drivers().?.hid;
+    const in_ep = comptime TestHidController.config_descriptor.drv.hid.ep_in.endpoint;
+    var input = std.mem.zeroes(@TypeOf(hid.*).ReportIn);
+    input.keys[0] = .a;
+    try std.testing.expect(hid.send_report(&input));
+    const writes = dev.written;
+
+    input.keys[0] = .reserved;
+    try std.testing.expect(!hid.send_report(&input));
+    try std.testing.expectEqual(writes, dev.written);
+    test_hid_request(&dev, &ctl, 0x01, .in, 0x0100, 8); // GET_REPORT(Input)
+    try std.testing.expect(!dev.control.needs_stall());
+    try std.testing.expectEqualSlices(u8, std.mem.asBytes(&input), dev.last_written_data[0..dev.last_written_len]);
+
+    // The release still counts as a change against the key-down packet on interrupt IN.
+    ctl.on_buffer(&dev.interface, in_ep);
+    try std.testing.expect(hid.send_report(&input));
+    try std.testing.expectEqualSlices(u8, std.mem.asBytes(&input), dev.last_written_data[0..dev.last_written_len]);
+    ctl.on_buffer(&dev.interface, in_ep);
+    try std.testing.expect(!hid.send_report(&input));
+}
+
+test "boot keyboard stalls invalid class requests at SETUP" {
+    var dev: TestDevice = .{ .interface = .{ .vtable = &TestDevice.vtable_control_out } };
+    var ctl: TestHidController = .init;
+    ctl.on_setup_req(&dev.interface, &test_set_configuration(1));
+    const cases: []const struct { request: u8, direction: types.Dir, value: u16, length: u16 } = &.{
+        .{ .request = 0x0b, .direction = .out, .value = 2, .length = 0 },
+        .{ .request = 0x03, .direction = .out, .value = 0, .length = 1 },
+        .{ .request = 0x0a, .direction = .out, .value = 0x0401, .length = 0 },
+        .{ .request = 0x02, .direction = .in, .value = 1, .length = 1 },
+        .{ .request = 0x09, .direction = .out, .value = 0x0300, .length = 1 },
+        .{ .request = 0x09, .direction = .out, .value = 0x0200, .length = 0 },
+    };
+    for (cases) |case| {
+        test_hid_request(&dev, &ctl, case.request, case.direction, case.value, case.length);
+        try std.testing.expect(dev.control.needs_stall());
+    }
+}
+
+test "boot keyboard on a legacy HAL acknowledges SET_REPORT and accepts LEDs on interrupt OUT" {
+    var dev: TestDevice = .{};
+    var ctl: TestHidController = .init;
+    ctl.on_setup_req(&dev.interface, &test_set_configuration(1));
+    const hid = &ctl.drivers().?.hid;
+    const written = dev.written;
+    const listened = dev.listened;
+
+    test_hid_request(&dev, &ctl, 0x09, .out, 0x0200, 1);
+    try std.testing.expect(!dev.control.needs_stall());
+    try std.testing.expectEqual(written + 1, dev.written);
+    try std.testing.expectEqual(0, dev.last_written_len);
+    try std.testing.expectEqual(listened, dev.listened);
+    try std.testing.expect(!dev.control.out_packet());
+    try std.testing.expect(hid.receive_report() == null);
+
+    dev.rx_packet = &.{0x02}; // Caps Lock
+    ctl.on_buffer(&dev.interface, comptime TestHidController.config_descriptor.drv.hid.ep_out.endpoint);
+    try std.testing.expectEqual(listened + 1, dev.listened);
+    const output = hid.receive_report() orelse return error.MissingReport;
+    try std.testing.expect(output.led.caps_lock);
+    try std.testing.expect(hid.receive_report() == null);
+
+    test_hid_request(&dev, &ctl, 0x01, .in, 0x0200, 1); // GET_REPORT(Output)
+    try std.testing.expect(!dev.control.needs_stall());
+    try std.testing.expectEqualSlices(u8, &.{0x02}, dev.last_written_data[0..dev.last_written_len]);
+}
+
+test "HID send reports a refused or partial write and waits only for queued bytes" {
+    var dev: TestDevice = .{};
+    var ctl: TestHidController = .init;
+    ctl.on_setup_req(&dev.interface, &test_set_configuration(1));
+    const hid = &ctl.drivers().?.hid;
+    const HID = @TypeOf(hid.*);
+    var report: HID.ReportIn = undefined;
+    @memset(std.mem.asBytes(&report), 0x42);
+
+    // A refusal queues nothing and has no completion to wait for.
+    dev.packet_size = 0;
+    try std.testing.expect(!hid.send_report(&report));
+    try std.testing.expectEqual(0, dev.last_written_len);
+
+    // A HAL that took part of the packet still owns it until completion.
+    dev.packet_size = 1;
+    try std.testing.expect(!hid.send_report(&report));
+    try std.testing.expectEqual(1, dev.last_written_len);
+    const written = dev.written;
+    dev.packet_size = @sizeOf(HID.ReportIn);
+    try std.testing.expect(!hid.send_report(&report));
+    try std.testing.expectEqual(written, dev.written);
+
+    ctl.on_buffer(&dev.interface, comptime TestHidController.config_descriptor.drv.hid.ep_in.endpoint);
+    try std.testing.expect(hid.send_report(&report));
+    try std.testing.expectEqualSlices(u8, std.mem.asBytes(&report), dev.last_written_data[0..dev.last_written_len]);
+}
+
+const TestReportHidController = blk: {
+    var builder: HID_report = .generic_desktop;
+    builder.add_raw(.local_usage_enum(.{ .generic_desktop = .keyboard }));
+    builder.add_raw(.{ .main_collection = .Application });
+    builder.add_data_dynamic("modifiers", u8, .keyboard, .lctrl, 8, .in);
+    builder.add_data_dynamic("led", u8, .led, .num_lock, 5, .out);
+    builder.add_data_static(8, .out);
+    break :blk DeviceController(test_options(), &.{test_configuration(.{
+        .hid = drivers.HID_Interrupt{
+            .subclass = .Unspecified,
+            .protocol = .NoneRequired,
+            .poll_interval = 10,
+            .report = builder.finalize(),
+        },
+    })});
+};
+
+fn test_hid_control_output(dev: *TestDevice, ctl: *TestReportHidController, packet: []const u8) !void {
+    const written = dev.written;
+    var setup = test_data_request(0x09, 2); // SET_REPORT(Output)
+    setup.value = .from(0x0200);
+    dev.control.setup(&setup);
+    ctl.on_setup_req(&dev.interface, &setup);
+    try std.testing.expect(!dev.control.needs_stall());
+    try std.testing.expectEqual(written, dev.written);
+
+    try std.testing.expect(dev.control.out_packet());
+    dev.rx_packet = packet;
+    ctl.on_buffer(&dev.interface, .out(.ep0));
+    try std.testing.expect(!dev.control.needs_stall());
+    try std.testing.expectEqual(written + 1, dev.written);
+    try std.testing.expectEqual(0, dev.last_written_len);
+}
+
+test "HID output keeps only the latest valid report in either callback order" {
+    const ep_out = comptime TestReportHidController.config_descriptor.drv.hid.ep_out.endpoint;
+    const interrupt: []const u8 = &.{ 0x01, 0x00 };
+    const control: []const u8 = &.{ 0x02, 0x00 };
+    for ([_]bool{ true, false }) |interrupt_first| {
+        var dev: TestDevice = .{ .interface = .{ .vtable = &TestDevice.vtable_control_out } };
+        var ctl: TestReportHidController = .init;
+        ctl.on_setup_req(&dev.interface, &test_set_configuration(1));
+        const hid = &ctl.drivers().?.hid;
+        if (!interrupt_first) try test_hid_control_output(&dev, &ctl, control);
+        dev.rx_packet = interrupt;
+        ctl.on_buffer(&dev.interface, ep_out);
+        if (interrupt_first) try test_hid_control_output(&dev, &ctl, control);
+
+        const output = hid.receive_report() orelse return error.MissingReport;
+        try std.testing.expectEqualSlices(u8, if (interrupt_first) control else interrupt, std.mem.asBytes(&output));
+        try std.testing.expect(hid.receive_report() == null);
+    }
+}
+
+test "HID accepts numbered SET_REPORT on both HAL paths" {
+    const WireReport = extern struct { id: u8, payload: [3]u8 };
+    const Controller = comptime blk: {
+        var builder: HID_report = .generic_desktop;
+        builder.add_raw(.local_usage_enum(.{ .generic_desktop = .keyboard }));
+        builder.add_raw(.{ .main_collection = .Application });
+        builder.add_raw(.{ .global_report_id = 1 });
+        builder.add_data_dynamic("modifiers", u8, .keyboard, .lctrl, 8, .in);
+        builder.add_data_static(8, .out);
+        builder.add_raw(.{ .global_push = null });
+        builder.add_raw(.{ .global_report_id = 200 });
+        builder.add_data_static(16, .out);
+        builder.add_data_static(8, .out);
+        builder.add_raw(.{ .global_pop = null });
+        builder.add_data_static(8, .out);
+        var report = builder.finalize();
+        report.out = WireReport;
+        break :blk DeviceController(test_options(), &.{test_configuration(.{
+            .hid = drivers.HID_Interrupt{
+                .subclass = .Unspecified,
+                .protocol = .NoneRequired,
+                .poll_interval = 10,
+                .report = report,
+            },
+        })});
+    };
+
+    for ([_]*const DeviceInterface.VTable{ &TestDevice.vtable_control_out, &TestDevice.vtable }) |vtable| {
+        var dev: TestDevice = .{ .interface = .{ .vtable = vtable } };
+        var ctl: Controller = .init;
+        ctl.on_setup_req(&dev.interface, &test_set_configuration(1));
+        const hid = &ctl.drivers().?.hid;
+        try std.testing.expectEqual(4, dev.last_listened_len);
+        for ([_]u16{ 0x0201, 0x0202 }) |value| {
+            // ID 1 needs three bytes, and ID 2 is not advertised.
+            var invalid = test_data_request(0x09, 4);
+            invalid.value = .from(value);
+            const listened = dev.listened;
+            const written = dev.written;
+            dev.control.setup(&invalid);
+            ctl.on_setup_req(&dev.interface, &invalid);
+            try std.testing.expect(dev.control.needs_stall());
+            try std.testing.expectEqual(listened, dev.listened);
+            try std.testing.expectEqual(written, dev.written);
+        }
+        for ([_][]const u8{ &.{ 1, 0x12, 0x34 }, &.{ 200, 0x56, 0x78, 0x9a } }) |packet| {
+            var setup = test_data_request(0x09, @intCast(packet.len));
+            setup.value = .from(0x0200 | @as(u16, packet[0]));
+            const listened = dev.listened;
+            const written = dev.written;
+            dev.control.setup(&setup);
+            ctl.on_setup_req(&dev.interface, &setup);
+            try std.testing.expect(!dev.control.needs_stall());
+            try std.testing.expect(hid.receive_report() == null);
+            if (vtable.control_out_data) {
+                try std.testing.expectEqual(listened + 1, dev.listened);
+                try std.testing.expectEqual(written, dev.written);
+                try std.testing.expect(dev.control.out_packet());
+                dev.rx_packet = packet;
+                ctl.on_buffer(&dev.interface, .out(.ep0));
+                if (packet.len == @sizeOf(WireReport)) {
+                    const output: WireReport = hid.receive_report() orelse return error.MissingReport;
+                    try std.testing.expectEqual(packet[0], output.id);
+                    try std.testing.expectEqualSlices(u8, packet[1..], &output.payload);
+                } else {
+                    try std.testing.expect(hid.receive_report() == null);
+                    const output = hid.receive_report_bytes() orelse return error.MissingReport;
+                    try std.testing.expectEqualSlices(u8, packet, output);
+                }
+                try std.testing.expect(hid.receive_report_bytes() == null);
+            } else {
+                try std.testing.expectEqual(listened, dev.listened);
+                try std.testing.expect(!dev.control.out_packet());
+                try std.testing.expect(hid.receive_report() == null);
+            }
+            try std.testing.expect(!dev.control.needs_stall());
+            try std.testing.expectEqual(written + 1, dev.written);
+            try std.testing.expectEqual(0, dev.last_written_len);
+        }
+
+        const ep_out = comptime Controller.config_descriptor.drv.hid.ep_out.endpoint;
+        const interrupt: []const u8 = &.{ 1, 0x33, 0x44 };
+        dev.rx_packet = interrupt;
+        ctl.on_buffer(&dev.interface, ep_out);
+        if (vtable.control_out_data) {
+            var mismatched = test_data_request(0x09, 4);
+            mismatched.value = .from(0x02c8);
+            dev.control.setup(&mismatched);
+            ctl.on_setup_req(&dev.interface, &mismatched);
+            try std.testing.expect(dev.control.out_packet());
+            dev.rx_packet = &.{ 1, 0x55, 0x66 }; // A complete ID 1 report, delivered in place of ID 200.
+            ctl.on_buffer(&dev.interface, .out(.ep0));
+            try std.testing.expect(dev.control.needs_stall());
+        }
+        const output = hid.receive_report_bytes() orelse return error.MissingReport;
+        try std.testing.expectEqualSlices(u8, interrupt, output);
+        try std.testing.expect(hid.receive_report_bytes() == null);
+    }
+}
+
+test "HID receive drops a short report and rearms for the next one" {
+    const ep_out = comptime TestReportHidController.config_descriptor.drv.hid.ep_out.endpoint;
+    var dev: TestDevice = .{};
+    var ctl: TestReportHidController = .init;
+    ctl.on_setup_req(&dev.interface, &test_set_configuration(1));
+    const hid = &ctl.drivers().?.hid;
+
+    const unsupported = test_data_request(0x0b, 0);
+    dev.control.setup(&unsupported);
+    ctl.on_setup_req(&dev.interface, &unsupported);
+    try std.testing.expect(dev.control.needs_stall());
+
+    dev.rx_packet = &.{1};
+    ctl.on_buffer(&dev.interface, ep_out);
+    try std.testing.expect(hid.receive_report() == null);
+    try std.testing.expectEqual(2, dev.listened);
+
+    dev.rx_packet = &.{ 2, 0 };
+    ctl.on_buffer(&dev.interface, ep_out);
+    const received = hid.receive_report() orelse return error.MissingReport;
+    try std.testing.expectEqualSlices(u8, dev.rx_packet, std.mem.asBytes(&received));
+    try std.testing.expectEqual(3, dev.listened);
+    try std.testing.expect(hid.receive_report() == null);
+}
+
+test "numbered HID interrupt OUT fits the wire report at open and rearm" {
+    const options: drivers.HID_Interrupt = comptime blk: {
+        var builder: HID_report = .generic_desktop;
+        builder.add_raw(.local_usage_enum(.{ .generic_desktop = .keyboard }));
+        builder.add_raw(.{ .main_collection = .Application });
+        builder.add_raw(.{ .global_report_id = 1 });
+        builder.add_data_dynamic("modifiers", u8, .keyboard, .lctrl, 8, .in);
+        builder.add_data_static(8, .out);
+        break :blk .{
+            .subclass = .Unspecified,
+            .protocol = .NoneRequired,
+            .poll_interval = 1,
+            .report = builder.finalize(),
+        };
+    };
+    const Controller = DeviceController(test_options(), &.{test_configuration(.{ .hid = options })});
+    const ep_out = comptime Controller.config_descriptor.drv.hid.ep_out;
+    var dev: TestDevice = .{};
+    var ctl: Controller = .init;
+    ctl.on_setup_req(&dev.interface, &test_set_configuration(1));
+    const hid = &ctl.drivers().?.hid;
+    try std.testing.expectEqual(2, ep_out.max_packet_size.native());
+    for ([_][2]u8{ .{ 1, 0x12 }, .{ 1, 0x34 } }) |packet| {
+        // Model a HAL that can only hand over the bytes opened and armed for OUT.
+        dev.rx_packet = packet[0..@min(packet.len, ep_out.max_packet_size.native(), dev.last_listened_len)];
+        ctl.on_buffer(&dev.interface, ep_out.endpoint);
+        const output = hid.receive_report_bytes() orelse return error.MissingReport;
+        try std.testing.expectEqualSlices(u8, &packet, output);
+        try std.testing.expectEqual(2, dev.last_listened_len);
+    }
+}
+
+test "HID controller accepts a descriptor with all 255 report IDs" {
+    const WireReport = extern struct { id: u8, value: u8 };
+    const options: drivers.HID_Interrupt = comptime blk: {
+        const header = [_]u8{
+            0x06, 0x00, 0xff, // Vendor usage page
+            0x09, 0x01, 0xa1, 0x01, // Application collection
+            0x15, 0x00, 0x26, 0xff, 0x00, // Logical range 0 to 255
+            0x75, 0x08, 0x95, 0x01, // One eight-bit field per main item
+        };
+        var outputs: [255 * 6]u8 = undefined;
+        for (1..256) |id| {
+            const offset = (id - 1) * 6;
+            outputs[offset..][0..6].* = .{ 0x85, @intCast(id), 0x09, 0x01, 0x91, 0x02 };
+        }
+        const input_and_end = [_]u8{ 0x09, 0x02, 0x81, 0x02, 0xc0 };
+        break :blk .{
+            .subclass = .Unspecified,
+            .protocol = .NoneRequired,
+            .poll_interval = 1,
+            .report = .{ .descriptor = &(header ++ outputs ++ input_and_end), .in = WireReport, .out = WireReport },
+        };
+    };
+    const Controller = DeviceController(test_options(), &.{test_configuration(.{ .hid = options })});
+    var dev: TestDevice = .{ .interface = .{ .vtable = &TestDevice.vtable_control_out } };
+    var ctl: Controller = .init;
+    ctl.on_setup_req(&dev.interface, &test_set_configuration(1));
+    var setup = test_data_request(0x09, 2);
+    setup.value = .from(0x02ff);
+    dev.control.setup(&setup);
+    ctl.on_setup_req(&dev.interface, &setup);
+    try std.testing.expect(dev.control.out_packet());
+    dev.rx_packet = &.{ 255, 42 };
+    ctl.on_buffer(&dev.interface, .out(.ep0));
+    try std.testing.expect(!dev.control.needs_stall());
+    const output: WireReport = ctl.drivers().?.hid.receive_report() orelse return error.MissingReport;
+    try std.testing.expectEqual(WireReport{ .id = 255, .value = 42 }, output);
+
+    // Direct users can still initialize the public type and reject overlength packets
+    // even when the HAL reports the number of bytes copied.
+    const ep_out = comptime Controller.config_descriptor.drv.hid.ep_out.endpoint;
+    const desc = comptime Controller.config_descriptor.drv.hid;
+    var direct: drivers.HID_Interrupt.Runtime(options.report) = undefined;
+    direct.init(options, &desc, &dev.interface);
+    dev.rx_packet = &.{ 255, 43, 0 };
+    direct.on_rx(ep_out.num);
+    try std.testing.expect(direct.receive_report() == null);
+    dev.rx_packet = &.{ 255, 44 };
+    direct.on_rx(ep_out.num);
+    const interrupt: WireReport = direct.receive_report() orelse return error.MissingReport;
+    try std.testing.expectEqual(WireReport{ .id = 255, .value = 44 }, interrupt);
+}
+
+test "boot keyboard accepts byte arrays with the built-in descriptor" {
+    const options: drivers.HID_Interrupt = .{
+        .subclass = .Boot,
+        .protocol = .Boot,
+        .poll_interval = 1,
+        .report = .{
+            .descriptor = HID_report.Finalized.boot_keyboard.descriptor,
+            .in = [8]u8,
+            .out = [1]u8,
+        },
+        .clock_us = TestDevice.read_time_us,
+    };
+    const Controller = DeviceController(test_options(), &.{test_configuration(.{ .hid = options })});
+    const ep_out = comptime Controller.config_descriptor.drv.hid.ep_out.endpoint;
+    var dev: TestDevice = .{};
+    var ctl: Controller = .init;
+    ctl.on_setup_req(&dev.interface, &test_set_configuration(1));
+    const hid = &ctl.drivers().?.hid;
+
+    const input = [8]u8{ 0, 0, 4, 0, 0, 0, 0, 0 };
+    try std.testing.expect(hid.send_report(&input));
+    try std.testing.expectEqualSlices(u8, &input, dev.last_written_data[0..dev.last_written_len]);
+
+    const leds = [1]u8{2};
+    dev.rx_packet = &leds;
+    ctl.on_buffer(&dev.interface, ep_out);
+    try std.testing.expectEqual(leds, hid.receive_report() orelse return error.MissingReport);
+}
+
+const test_large_hid_options: drivers.HID_Interrupt = blk: {
+    var builder: HID_report = .generic_desktop;
+    builder.add_raw(.local_usage_enum(.{ .generic_desktop = .keyboard }));
+    builder.add_raw(.{ .main_collection = .Application });
+    builder.add_raw(.{ .global_report_id = 1 });
+    builder.add_data_dynamic("modifiers", u8, .keyboard, .lctrl, 8, .in);
+    builder.add_data_static(8, .out);
+    builder.add_raw(.{ .global_report_id = 2 });
+    builder.add_data_selector("keys", .keyboard, 65, .out);
+    var report = builder.finalize();
+    report.out = [64]u8;
+    break :blk .{
+        .subclass = .Unspecified,
+        .protocol = .NoneRequired,
+        .poll_interval = 1,
+        .report = report,
+    };
+};
+
+test "HID reassembles a 66-byte interrupt OUT report on a 64-byte endpoint" {
+    const Controller = DeviceController(test_options(), &.{test_configuration(.{ .hid = test_large_hid_options })});
+    const ep_out = comptime Controller.config_descriptor.drv.hid.ep_out;
+    var dev: TestDevice = .{ .interface = .{ .vtable = &TestDevice.vtable_control_out } };
+    var ctl: Controller = .init;
+    ctl.on_setup_req(&dev.interface, &test_set_configuration(1));
+    const hid = &ctl.drivers().?.hid;
+    try std.testing.expectEqual(64, ep_out.max_packet_size.native());
+    try std.testing.expectEqual(64, dev.last_listened_len);
+
+    const short_report: []const u8 = &.{ 1, 0x12 };
+    // The two-byte tail would look like another ID 1 report if parsed on its own.
+    const long_report = [_]u8{2} ++ @as([63]u8, @splat(0x5a)) ++ [_]u8{ 1, 0x34 };
+    dev.rx_packet = short_report;
+    ctl.on_buffer(&dev.interface, ep_out.endpoint);
+    dev.rx_packet = long_report[0..64];
+    ctl.on_buffer(&dev.interface, ep_out.endpoint);
+    try std.testing.expectEqual(64, dev.last_listened_len);
+    const previous = hid.receive_report_bytes() orelse return error.MissingReport;
+    try std.testing.expectEqualSlices(u8, short_report, previous);
+    try std.testing.expect(hid.receive_report_bytes() == null);
+
+    dev.rx_packet = long_report[64..];
+    ctl.on_buffer(&dev.interface, ep_out.endpoint);
+    try std.testing.expectEqual(64, dev.last_listened_len);
+    const interrupt = hid.receive_report_bytes() orelse return error.MissingReport;
+    try std.testing.expectEqualSlices(u8, &long_report, interrupt);
+    try std.testing.expect(hid.receive_report_bytes() == null);
+
+    // A short continuation ends an incomplete report without publishing it.
+    dev.rx_packet = long_report[0..64];
+    ctl.on_buffer(&dev.interface, ep_out.endpoint);
+    dev.rx_packet = long_report[64..65];
+    ctl.on_buffer(&dev.interface, ep_out.endpoint);
+    try std.testing.expect(hid.receive_report_bytes() == null);
+    dev.rx_packet = short_report;
+    ctl.on_buffer(&dev.interface, ep_out.endpoint);
+    const next_interrupt = hid.receive_report_bytes() orelse return error.MissingReport;
+    try std.testing.expectEqualSlices(u8, short_report, next_interrupt);
+
+    const written = dev.written;
+    var setup = test_data_request(0x09, long_report.len);
+    setup.value = .from(0x0202);
+    dev.control.setup(&setup);
+    ctl.on_setup_req(&dev.interface, &setup);
+    try std.testing.expect(dev.control.out_packet());
+    dev.rx_packet = long_report[0..64];
+    ctl.on_buffer(&dev.interface, .out(.ep0));
+    try std.testing.expectEqual(written, dev.written);
+    try std.testing.expect(hid.receive_report_bytes() == null);
+    try std.testing.expect(dev.control.out_packet());
+    dev.rx_packet = long_report[64..];
+    ctl.on_buffer(&dev.interface, .out(.ep0));
+    try std.testing.expect(!dev.control.needs_stall());
+    try std.testing.expectEqual(written + 1, dev.written);
+    try std.testing.expectEqual(0, dev.last_written_len);
+    const control = hid.receive_report_bytes() orelse return error.MissingReport;
+    try std.testing.expectEqualSlices(u8, &long_report, control);
+}
+
+test "HID starts a fresh OUT report after endpoint clear and reconfiguration" {
+    const Controller = DeviceController(test_options(), &.{test_configuration(.{ .hid = test_large_hid_options })});
+    const endpoints = Controller.config_descriptor.drv.hid;
+    const out = comptime endpoints.ep_out.endpoint;
+    const in = comptime endpoints.ep_in.endpoint;
+    var dev: TestDevice = .{ .interface = .{ .vtable = &TestDevice.vtable_halt } };
+    var ctl: Controller = .init;
+    try expect_setup_reply(&ctl, &dev, test_set_configuration(1), ack);
+
+    const first_packet = [_]u8{2} ++ @as([63]u8, @splat(0x5a));
+    const short_report = &[_]u8{ 1, 0x12 };
+    for ([_]enum { in_clear, failed_out_clear, out_clear, reconfigure }{ .in_clear, .failed_out_clear, .out_clear, .reconfigure }) |recovery| {
+        dev.rx_packet = &first_packet;
+        ctl.on_buffer(&dev.interface, out);
+        try std.testing.expect(ctl.drivers().?.hid.receive_report_bytes() == null);
+
+        switch (recovery) {
+            .in_clear => try expect_setup_reply(&ctl, &dev, test_endpoint_request(.clear_feature, in), ack),
+            .failed_out_clear => {
+                dev.stall_error = error.Unavailable;
+                try expect_setup_reply(&ctl, &dev, test_endpoint_request(.clear_feature, out), nak);
+                dev.stall_error = null;
+            },
+            .out_clear => {
+                try expect_setup_reply(&ctl, &dev, test_endpoint_request(.set_feature, out), ack);
+                try expect_setup_reply(&ctl, &dev, test_endpoint_request(.clear_feature, out), ack);
+            },
+            .reconfigure => try expect_setup_reply(&ctl, &dev, test_set_configuration(1), ack),
+        }
+
+        dev.rx_packet = short_report;
+        ctl.on_buffer(&dev.interface, out);
+        const report = ctl.drivers().?.hid.receive_report_bytes();
+        switch (recovery) {
+            .in_clear, .failed_out_clear => try std.testing.expectEqualSlices(u8, &(first_packet ++ short_report.*), report orelse return error.MissingReport),
+            .out_clear, .reconfigure => try std.testing.expectEqualSlices(u8, short_report, report orelse return error.MissingReport),
+        }
+    }
+}
+
+test "HID OUT halt clear does not splice a latched packet into the next report" {
+    const Controller = DeviceController(test_options(), &.{test_configuration(.{ .hid = test_large_hid_options })});
+    const out = comptime Controller.config_descriptor.drv.hid.ep_out.endpoint;
+    var dev: TestDevice = .{ .interface = .{ .vtable = &TestDevice.vtable_halt } };
+    var ctl: Controller = .init;
+    try expect_setup_reply(&ctl, &dev, test_set_configuration(1), ack);
+
+    const stale = [_]u8{2} ++ @as([63]u8, @splat(0x5a));
+    dev.rx_packet = &stale;
+    dev.pending_out = out;
+    try expect_setup_reply(&ctl, &dev, test_endpoint_request(.set_feature, out), ack);
+    try expect_setup_reply(&ctl, &dev, test_endpoint_request(.clear_feature, out), ack);
+    // HALs that service SETUP first dispatch any completion still pending here.
+    if (dev.pending_out != null) ctl.on_buffer(&dev.interface, out);
+
+    const fresh = [_]u8{ 1, 0x12 };
+    dev.rx_packet = &fresh;
+    ctl.on_buffer(&dev.interface, out);
+    const hid = &ctl.drivers().?.hid;
+    try std.testing.expectEqualSlices(u8, &fresh, hid.receive_report_bytes() orelse return error.MissingReport);
+    try std.testing.expect(hid.receive_report_bytes() == null);
+}
+
+test "HID sizes interrupt OUT descriptors and arms from HAL packet capabilities" {
+    inline for ([_]types.PacketLength{ 64, 512 }, [_]u16{ 64, 66 }) |capacity, out_size| {
+        const options = comptime blk: {
+            var opts = test_options();
+            opts.device_capabilities.max_packet_size = capacity;
+            break :blk opts;
+        };
+        const Controller = DeviceController(options, &.{test_configuration(.{ .hid = test_large_hid_options })});
+        const ep_out = comptime Controller.config_descriptor.drv.hid.ep_out;
+        try std.testing.expectEqual(out_size, ep_out.max_packet_size.native());
+
+        var dev: TestDevice = .{};
+        var ctl: Controller = .init;
+        ctl.on_setup_req(&dev.interface, &test_set_configuration(1));
+        try std.testing.expectEqual(out_size, dev.last_listened_len);
+        dev.rx_packet = if (capacity == 512) &([_]u8{2} ++ @as([65]u8, @splat(0x5a))) else &.{ 1, 0x12 };
+        ctl.on_buffer(&dev.interface, ep_out.endpoint);
+        try std.testing.expectEqual(out_size, dev.last_listened_len);
+        const report = ctl.drivers().?.hid.receive_report_bytes() orelse return error.MissingReport;
+        try std.testing.expectEqualSlices(u8, dev.rx_packet, report);
+    }
+}
+
+test "HID advertises and sends a 65-byte input report on a 512-byte HAL" {
+    const WireInput = extern struct { id: u8, keys: [64]u8 };
+    const hid_options: drivers.HID_Interrupt = comptime blk: {
+        var builder: HID_report = .generic_desktop;
+        builder.add_raw(.local_usage_enum(.{ .generic_desktop = .keyboard }));
+        builder.add_raw(.{ .main_collection = .Application });
+        builder.add_raw(.{ .global_report_id = 1 });
+        builder.add_data_selector("keys", .keyboard, 64, .in);
+        var report = builder.finalize();
+        report.in = WireInput;
+        report.out = [1]u8;
+        break :blk .{
+            .subclass = .Unspecified,
+            .protocol = .NoneRequired,
+            .poll_interval = 1,
+            .report = report,
+        };
+    };
+    const options = comptime blk: {
+        var opts = test_options();
+        opts.device_capabilities.max_packet_size = 512;
+        break :blk opts;
+    };
+    const Controller = DeviceController(options, &.{test_configuration(.{ .hid = hid_options })});
+    const desc = comptime Controller.config_descriptor.drv.hid;
+    try std.testing.expectEqual(65, desc.ep_in.max_packet_size.native());
+
+    var dev: TestDevice = .{ .packet_size = 512 };
+    var ctl: Controller = .init;
+    ctl.on_setup_req(&dev.interface, &test_set_configuration(1));
+    const report: WireInput = .{ .id = 1, .keys = @splat(4) };
+    const written = dev.written;
+    try std.testing.expect(ctl.drivers().?.hid.send_report(&report));
+    try std.testing.expectEqual(written + 1, dev.written);
+    try std.testing.expectEqualSlices(u8, std.mem.asBytes(&report), dev.last_written_data[0..dev.last_written_len]);
+
+    var direct: drivers.HID_Interrupt.Runtime(hid_options.report) = undefined;
+    direct.init(hid_options, &desc, &dev.interface);
+    try std.testing.expect(direct.send_report(&report));
+    try std.testing.expectEqual(written + 2, dev.written);
+    try std.testing.expectEqualSlices(u8, std.mem.asBytes(&report), dev.last_written_data[0..dev.last_written_len]);
+}
+
+test "input-only HID keeps the reserved OUT endpoint size from its supplied type" {
+    const options: drivers.HID_Interrupt = comptime blk: {
+        var builder: HID_report = .generic_desktop;
+        builder.add_raw(.local_usage_enum(.{ .generic_desktop = .keyboard }));
+        builder.add_raw(.{ .main_collection = .Application });
+        builder.add_data_dynamic("modifiers", u8, .keyboard, .lctrl, 8, .in);
+        var report = builder.finalize();
+        report.out = [2]u8;
+        break :blk .{
+            .subclass = .Unspecified,
+            .protocol = .NoneRequired,
+            .poll_interval = 1,
+            .report = report,
+        };
+    };
+    const Controller = DeviceController(test_options(), &.{test_configuration(.{ .hid = options })});
+    var dev: TestDevice = .{};
+    var ctl: Controller = .init;
+    ctl.on_setup_req(&dev.interface, &test_set_configuration(1));
+    try std.testing.expectEqual(2, dev.last_listened_len);
+}
+
+const TestDiscardController = DeviceController(test_options(), &.{test_configuration(.{
+    .echo = drivers.EchoExample{},
+})});
+
+test "control write without class_data drains one packet before status" {
     var dev: TestDevice = .{ .interface = .{ .vtable = &TestDevice.vtable_control_out } };
     var ctl: TestDiscardController = .init;
     ctl.on_setup_req(&dev.interface, &test_set_configuration(1));
     const written = dev.written;
     const listened = dev.listened;
 
-    ctl.on_setup_req(&dev.interface, &test_data_request(0x09, 8));
+    ctl.on_setup_req(&dev.interface, &test_data_request(0x30, 8));
     try std.testing.expectEqual(written, dev.written);
     try std.testing.expectEqual(listened + 1, dev.listened);
     dev.rx_packet = &@as([8]u8, @splat(0x42));
@@ -1127,14 +2130,9 @@ test "SET_REPORT without class_data drains one packet before status" {
     try std.testing.expectEqual(listened + 1, dev.listened);
 }
 
-test "discarding SET_REPORT does not discard another interface's class_data" {
+test "discarding a control write does not discard another interface's class_data" {
     const Controller = DeviceController(test_options(), &.{test_configuration(.{
-        .hid = drivers.HID_Interrupt{
-            .subclass = .Boot,
-            .protocol = .NoneRequired,
-            .poll_interval = 10,
-            .report = HID_report.Finalized.boot_keyboard,
-        },
+        .echo = drivers.EchoExample{},
         .data = TestDataDriver{},
     })});
     var dev: TestDevice = .{ .interface = .{ .vtable = &TestDevice.vtable_control_out } };
@@ -1144,9 +2142,9 @@ test "discarding SET_REPORT does not discard another interface's class_data" {
     const written = dev.written;
     const listened = dev.listened;
 
-    var report = test_data_request(0x09, 8);
-    report.index = .from(Controller.config_descriptor.drv.hid.interface.interface_number);
-    ctl.on_setup_req(&dev.interface, &report);
+    var ignored = test_data_request(0x30, 8);
+    ignored.index = .from(Controller.config_descriptor.drv.echo.itf.interface_number);
+    ctl.on_setup_req(&dev.interface, &ignored);
     try std.testing.expectEqual(written, dev.written);
     try std.testing.expectEqual(listened + 1, dev.listened);
     dev.rx_packet = &@as([8]u8, @splat(0x42));
@@ -1170,14 +2168,14 @@ test "discarding SET_REPORT does not discard another interface's class_data" {
     try std.testing.expectEqualSlices(u8, &bytes, driver.data[0..driver.data_len.?]);
 }
 
-test "SET_REPORT without class_data drains multiple packets before status" {
+test "control write without class_data drains multiple packets before status" {
     var dev: TestDevice = .{ .interface = .{ .vtable = &TestDevice.vtable_control_out } };
     var ctl: TestDiscardController = .init;
     ctl.on_setup_req(&dev.interface, &test_set_configuration(1));
     const written = dev.written;
     const listened = dev.listened;
 
-    ctl.on_setup_req(&dev.interface, &test_data_request(0x09, 130));
+    ctl.on_setup_req(&dev.interface, &test_data_request(0x30, 130));
     try std.testing.expectEqual(written, dev.written);
     try std.testing.expectEqual(listened + 1, dev.listened);
     for (0..2) |i| {
@@ -1193,12 +2191,12 @@ test "SET_REPORT without class_data drains multiple packets before status" {
     try std.testing.expectEqual(listened + 3, dev.listened);
 }
 
-test "a new SETUP abandons a partially discarded SET_REPORT" {
+test "a new SETUP abandons a partially discarded control write" {
     var dev: TestDevice = .{ .interface = .{ .vtable = &TestDevice.vtable_control_out } };
     var ctl: TestDiscardController = .init;
     ctl.on_setup_req(&dev.interface, &test_set_configuration(1));
     const before = dev.written;
-    ctl.on_setup_req(&dev.interface, &test_data_request(0x09, 130));
+    ctl.on_setup_req(&dev.interface, &test_data_request(0x30, 130));
     dev.rx_packet = &@as([64]u8, @splat(0x42));
     ctl.on_buffer(&dev.interface, .out(.ep0));
     try std.testing.expectEqual(before, dev.written);
@@ -1211,7 +2209,7 @@ test "a new SETUP abandons a partially discarded SET_REPORT" {
     try std.testing.expectEqual(listened, dev.listened);
 
     // A subsequent write counts from zero, rather than resuming the abandoned one.
-    ctl.on_setup_req(&dev.interface, &test_data_request(0x09, 8));
+    ctl.on_setup_req(&dev.interface, &test_data_request(0x30, 8));
     try std.testing.expectEqual(written, dev.written);
     try std.testing.expectEqual(listened + 1, dev.listened);
     dev.rx_packet = &@as([8]u8, @splat(0x24));
@@ -1220,16 +2218,31 @@ test "a new SETUP abandons a partially discarded SET_REPORT" {
     try std.testing.expectEqual(0, dev.last_written_len);
 }
 
-test "SET_REPORT without class_data keeps immediate status on a legacy HAL" {
+test "control write without class_data keeps immediate status on a legacy HAL" {
     var dev: TestDevice = .{};
     var ctl: TestDiscardController = .init;
     ctl.on_setup_req(&dev.interface, &test_set_configuration(1));
     const written = dev.written;
     const listened = dev.listened;
-    ctl.on_setup_req(&dev.interface, &test_data_request(0x09, 130));
+    ctl.on_setup_req(&dev.interface, &test_data_request(0x30, 130));
     try std.testing.expectEqual(written + 1, dev.written);
     try std.testing.expectEqual(0, dev.last_written_len);
     try std.testing.expectEqual(listened, dev.listened);
+}
+
+test "SET_LINE_CODING stalls an invalid declared length at SETUP" {
+    const Controller = DeviceController(test_options(), &.{test_configuration(.{ .serial = drivers.CDC{} })});
+    for ([_]*const DeviceInterface.VTable{ &TestDevice.vtable, &TestDevice.vtable_control_out }) |vtable| {
+        var dev: TestDevice = .{ .interface = .{ .vtable = vtable } };
+        var ctl: Controller = .init;
+        ctl.on_setup_req(&dev.interface, &test_set_configuration(1));
+        for ([_]u16{ 0, 6, 8 }) |length| {
+            const setup = test_data_request(@backingInt(drivers.CDC.ManagementRequestType.SetLineCoding), length);
+            dev.control.setup(&setup);
+            ctl.on_setup_req(&dev.interface, &setup);
+            try std.testing.expect(dev.control.needs_stall());
+        }
+    }
 }
 
 test "SET_LINE_CODING reaches the CDC driver on a device that hands over the data stage" {
@@ -1584,6 +2597,286 @@ test "software EP0 stalls unhandled requests and clears the decision at SETUP" {
     }
 }
 
+fn halt_test_controller(comptime remote_wakeup: bool) type {
+    return DeviceController(test_options(), &.{Configuration(.{
+        .attributes = .{ .self_powered = false, .can_remote_wakeup = remote_wakeup },
+        .max_current_ma = 50,
+    }, .{ .serial = drivers.CDC{} })});
+}
+
+const HaltTestController = halt_test_controller(false);
+const halt_test_cdc = HaltTestController.config_descriptor.drv.serial;
+
+fn test_standard_request(recipient: types.RequestType.Recipient, request: types.SetupRequest, index: u16, value: u16) types.SetupPacket {
+    const read = request == .get_status;
+    return .{
+        .request_type = .{ .recipient = recipient, .type = .standard, .direction = if (read) .in else .out },
+        .request = @backingInt(request),
+        .value = .from(value),
+        .index = .from(index),
+        .length = .from(if (read) 2 else 0),
+    };
+}
+
+fn test_endpoint_request(request: types.SetupRequest, ep: types.Endpoint) types.SetupPacket {
+    return test_standard_request(.endpoint, request, @as(u8, @bitCast(ep)), 0);
+}
+
+fn expect_setup_reply(ctl: anytype, dev: *TestDevice, setup: types.SetupPacket, reply: ?[]const u8) !void {
+    const writes = dev.written;
+    dev.control.setup(&setup);
+    ctl.on_setup_req(&dev.interface, &setup);
+    try std.testing.expectEqual(reply == null, dev.control.needs_stall());
+    try std.testing.expectEqual(writes + @intFromBool(reply != null), dev.written);
+    if (reply) |bytes| try std.testing.expectEqualSlices(u8, bytes, dev.last_written_data[0..dev.last_written_len]);
+}
+
+test "endpoint halt requests change only the addressed endpoint and always clear its toggle" {
+    var ctl: HaltTestController = .init;
+    var dev: TestDevice = .{ .interface = .{ .vtable = &TestDevice.vtable_halt } };
+    ctl.on_setup_req(&dev.interface, &test_set_configuration(1));
+    const in = halt_test_cdc.ep_in.endpoint;
+    const out = halt_test_cdc.ep_out.endpoint;
+
+    for ([_]types.Endpoint{ in, out }) |ep| {
+        const calls = dev.stall_calls;
+        try expect_setup_reply(&ctl, &dev, test_endpoint_request(.set_feature, ep), ack);
+        try std.testing.expect(dev.interface.halted.contains(ep));
+        try std.testing.expect(dev.stalled.contains(ep));
+        try std.testing.expectEqual(ep, dev.last_stall_ep.?);
+        try expect_setup_reply(&ctl, &dev, test_endpoint_request(.set_feature, ep), ack);
+        try std.testing.expectEqual(calls + 1, dev.stall_calls);
+        try expect_setup_reply(&ctl, &dev, test_endpoint_request(.get_status, ep), &.{ 1, 0 });
+        try expect_setup_reply(&ctl, &dev, test_endpoint_request(.get_status, if (ep.dir == .in) out else in), &.{ 0, 0 });
+
+        for (0..2) |_| {
+            try expect_setup_reply(&ctl, &dev, test_endpoint_request(.clear_feature, ep), ack);
+            try std.testing.expect(!dev.interface.halted.contains(ep));
+            try std.testing.expect(!dev.stalled.contains(ep));
+            try std.testing.expectEqual(ep, dev.last_stall_ep.?);
+        }
+        // Both clears call the port to reset the data toggle, including the second clear.
+        try std.testing.expectEqual(calls + 3, dev.stall_calls);
+        try expect_setup_reply(&ctl, &dev, test_endpoint_request(.get_status, ep), &.{ 0, 0 });
+    }
+}
+
+test "endpoint halt requests report a port failure as a request error" {
+    var ctl: HaltTestController = .init;
+    var dev: TestDevice = .{ .interface = .{ .vtable = &TestDevice.vtable_halt } };
+    ctl.on_setup_req(&dev.interface, &test_set_configuration(1));
+    const ep = halt_test_cdc.ep_in.endpoint;
+
+    dev.stall_error = error.NotSupported;
+    try expect_setup_reply(&ctl, &dev, test_endpoint_request(.set_feature, ep), nak);
+    try expect_setup_reply(&ctl, &dev, test_endpoint_request(.clear_feature, ep), nak);
+    try std.testing.expectError(error.NotSupported, dev.interface.ep_halt(ep));
+    try std.testing.expectEqual(3, dev.stall_calls);
+    try expect_setup_reply(&ctl, &dev, test_endpoint_request(.get_status, ep), &.{ 0, 0 });
+
+    dev.stall_error = null;
+    try expect_setup_reply(&ctl, &dev, test_endpoint_request(.set_feature, ep), ack);
+    dev.stall_error = error.Unavailable;
+    try expect_setup_reply(&ctl, &dev, test_endpoint_request(.clear_feature, ep), nak);
+    try expect_setup_reply(&ctl, &dev, test_endpoint_request(.get_status, ep), &.{ 1, 0 });
+}
+
+test "endpoint requests reject unopened addresses and validate EP0 and legacy port requests" {
+    var ctl: HaltTestController = .init;
+    var dev: TestDevice = .{ .interface = .{ .vtable = &TestDevice.vtable_halt } };
+    const in = halt_test_cdc.ep_in.endpoint;
+    for ([_]types.SetupRequest{ .get_status, .set_feature, .clear_feature }) |request| {
+        try expect_setup_reply(&ctl, &dev, test_endpoint_request(request, in), nak);
+    }
+    ctl.on_setup_req(&dev.interface, &test_set_configuration(1));
+    for ([_]types.SetupRequest{ .get_status, .set_feature, .clear_feature }) |request| {
+        try expect_setup_reply(&ctl, &dev, test_endpoint_request(request, .in(.ep15)), nak);
+    }
+    for ([_]types.Endpoint{ .in(.ep0), .out(.ep0) }) |ep0| {
+        try expect_setup_reply(&ctl, &dev, test_endpoint_request(.get_status, ep0), &.{ 0, 0 });
+        try expect_setup_reply(&ctl, &dev, test_endpoint_request(.set_feature, ep0), nak);
+        try expect_setup_reply(&ctl, &dev, test_endpoint_request(.clear_feature, ep0), ack);
+    }
+    var invalid = test_endpoint_request(.get_status, in);
+    invalid.index = .from(invalid.index.native() | 0x100);
+    try expect_setup_reply(&ctl, &dev, invalid, nak);
+    invalid = test_endpoint_request(.get_status, in);
+    invalid.length = .from(1);
+    try expect_setup_reply(&ctl, &dev, invalid, nak);
+    invalid = test_endpoint_request(.set_feature, in);
+    invalid.value = .from(0x100);
+    try expect_setup_reply(&ctl, &dev, invalid, nak);
+    invalid = test_endpoint_request(.clear_feature, in);
+    invalid.length = .from(1);
+    try expect_setup_reply(&ctl, &dev, invalid, nak);
+    try std.testing.expectEqual(0, dev.stall_calls);
+
+    var legacy_ctl: HaltTestController = .init;
+    var legacy: TestDevice = .{};
+    legacy_ctl.on_setup_req(&legacy.interface, &test_set_configuration(1));
+    try expect_setup_reply(&legacy_ctl, &legacy, test_endpoint_request(.get_status, in), &.{ 0, 0 });
+    try expect_setup_reply(&legacy_ctl, &legacy, test_endpoint_request(.set_feature, in), nak);
+    try expect_setup_reply(&legacy_ctl, &legacy, test_endpoint_request(.clear_feature, in), nak);
+    try std.testing.expectError(error.NotSupported, legacy.interface.ep_halt(in));
+}
+
+test "isochronous endpoints have no halt feature" {
+    var ctl: HaltTestController = .init;
+    var dev: TestDevice = .{ .interface = .{ .vtable = &TestDevice.vtable_halt } };
+    ctl.on_setup_req(&dev.interface, &test_set_configuration(1));
+    const iso: types.Endpoint = .in(.ep5);
+    dev.interface.ep_open(&.{
+        .endpoint = iso,
+        .attributes = .{ .transfer_type = .Isochronous, .usage = .data },
+        .max_packet_size = .from(64),
+        .interval = 1,
+    });
+
+    // USB 2.0 §5.6.5: no handshake, so no Halt. Requests are refused and the status stays clear.
+    try expect_setup_reply(&ctl, &dev, test_endpoint_request(.set_feature, iso), nak);
+    try expect_setup_reply(&ctl, &dev, test_endpoint_request(.clear_feature, iso), nak);
+    try expect_setup_reply(&ctl, &dev, test_endpoint_request(.get_status, iso), &.{ 0, 0 });
+    try std.testing.expectError(error.NotSupported, dev.interface.ep_halt(iso));
+    try std.testing.expect(!dev.interface.halted.contains(iso));
+    try std.testing.expectEqual(0, dev.stall_calls);
+
+    // Reopening the same number as a bulk endpoint makes it haltable again.
+    dev.interface.ep_open(&.bulk(iso, 64));
+    try dev.interface.ep_halt(iso);
+    try std.testing.expect(dev.interface.halted.contains(iso));
+}
+
+test "class halt rejects unopened endpoints, EP0 and calls during configuration init" {
+    var dev: TestDevice = .{ .interface = .{ .vtable = &TestDevice.vtable_halt } };
+    const ep = halt_test_cdc.ep_in.endpoint;
+    try std.testing.expectError(error.NotOpen, dev.interface.ep_halt(ep));
+
+    // Mark EP0 open to exercise the EP0 guard independently of the opened check.
+    for ([_]types.Endpoint{ .in(.ep0), .out(.ep0) }) |ep0| {
+        dev.interface.opened.set(ep0, true);
+        try std.testing.expectError(error.NotOpen, dev.interface.ep_halt(ep0));
+    }
+
+    dev.interface.opened.set(ep, true);
+    dev.interface.configuring = true;
+    try std.testing.expectError(error.NotOpen, dev.interface.ep_halt(ep));
+
+    try std.testing.expectEqual(0, dev.stall_calls);
+    try std.testing.expectEqual(0, dev.interface.halted.bits.count());
+}
+
+test "configuration selection and bus reset retire endpoint halts" {
+    var ctl: HaltTestController = .init;
+    var dev: TestDevice = .{ .interface = .{ .vtable = &TestDevice.vtable_halt } };
+    const endpoints = [_]types.Endpoint{ halt_test_cdc.ep_in.endpoint, halt_test_cdc.ep_out.endpoint };
+    for (0..3) |step| {
+        ctl.on_setup_req(&dev.interface, &test_set_configuration(1));
+        for (endpoints) |ep| try dev.interface.ep_halt(ep);
+        switch (step) {
+            0 => ctl.on_setup_req(&dev.interface, &test_set_configuration(1)),
+            1 => ctl.on_setup_req(&dev.interface, &test_set_configuration(0)),
+            2 => ctl.on_bus_reset(&dev.interface),
+            else => unreachable,
+        }
+        for (endpoints) |ep| {
+            try std.testing.expect(!dev.interface.halted.contains(ep));
+            try std.testing.expect(!dev.stalled.contains(ep));
+            try std.testing.expectEqual(step == 0, dev.interface.opened.contains(ep));
+            try expect_setup_reply(&ctl, &dev, test_endpoint_request(.get_status, ep), if (step == 0) &.{ 0, 0 } else nak);
+        }
+    }
+}
+
+test "reopening a halted endpoint in the active configuration clears its halt" {
+    var ctl: HaltTestController = .init;
+    var dev: TestDevice = .{ .interface = .{ .vtable = &TestDevice.vtable_halt } };
+    ctl.on_setup_req(&dev.interface, &test_set_configuration(1));
+    const desc = &halt_test_cdc.ep_in;
+    const ep = desc.endpoint;
+    try dev.interface.ep_halt(ep);
+    try dev.interface.ep_halt(halt_test_cdc.ep_out.endpoint);
+    dev.interface.ep_open(desc);
+
+    try std.testing.expect(dev.interface.opened.contains(ep));
+    try std.testing.expect(!dev.stalled.contains(ep));
+    try expect_setup_reply(&ctl, &dev, test_endpoint_request(.get_status, ep), &.{ 0, 0 });
+    try expect_setup_reply(&ctl, &dev, test_endpoint_request(.get_status, halt_test_cdc.ep_out.endpoint), &.{ 1, 0 });
+    try expect_setup_reply(&ctl, &dev, test_endpoint_request(.set_feature, ep), ack);
+    try std.testing.expect(dev.stalled.contains(ep));
+    try std.testing.expectEqual(3, dev.stall_calls);
+}
+
+test "device feature requests use all of wValue and report the remote wakeup enable bit" {
+    const get = test_standard_request(.device, .get_status, 0, 0);
+    var disabled: HaltTestController = .init;
+    var enabled: halt_test_controller(true) = .init;
+    var dev: TestDevice = .{};
+    for ([_]types.SetupRequest{ .set_feature, .clear_feature }) |request| {
+        try expect_setup_reply(&disabled, &dev, test_standard_request(.device, request, 0, 1), nak);
+        for ([_]u16{ 0, 0x0100, 0x0101 }) |invalid|
+            try expect_setup_reply(&enabled, &dev, test_standard_request(.device, request, 0, invalid), nak);
+    }
+    try expect_setup_reply(&disabled, &dev, get, &.{ 0, 0 });
+    try expect_setup_reply(&enabled, &dev, get, &.{ 0, 0 });
+    const set = test_standard_request(.device, .set_feature, 0, 1);
+    try expect_setup_reply(&enabled, &dev, set, ack);
+    for ([_]u16{ 1, 1, 0 }) |value| {
+        try expect_setup_reply(&enabled, &dev, test_set_configuration(value), ack);
+        try expect_setup_reply(&enabled, &dev, get, &.{ 2, 0 });
+    }
+    try expect_setup_reply(&enabled, &dev, test_standard_request(.device, .clear_feature, 0, 1), ack);
+    try expect_setup_reply(&enabled, &dev, get, &.{ 0, 0 });
+    try expect_setup_reply(&enabled, &dev, set, ack);
+    enabled.on_bus_reset(&dev.interface);
+    try expect_setup_reply(&enabled, &dev, get, &.{ 0, 0 });
+}
+
+test "clearing an unhalted CDC OUT endpoint preserves its pending packet" {
+    const out = halt_test_cdc.ep_out.endpoint;
+    var ctl: HaltTestController = .init;
+    var dev: TestDevice = .{ .interface = .{ .vtable = &TestDevice.vtable_halt } };
+    try expect_setup_reply(&ctl, &dev, test_set_configuration(1), ack);
+    const serial = &ctl.drivers().?.serial;
+
+    dev.rx_packet = "abc";
+    dev.pending_out = out;
+    try expect_setup_reply(&ctl, &dev, test_endpoint_request(.clear_feature, out), ack);
+    if (dev.pending_out != null) ctl.on_buffer(&dev.interface, out);
+
+    var received: [3]u8 = undefined;
+    try std.testing.expectEqual(0, serial.read(&received)); // Stage the completed packet from the HAL.
+    try std.testing.expectEqualStrings("abc", received[0..serial.read(&received)]);
+    try std.testing.expectEqual(0, serial.read(&received));
+}
+
+test "a class halt calls only ep_set_stall and leaves CDC awaiting completion" {
+    const in = halt_test_cdc.ep_in.endpoint;
+    var ctl: HaltTestController = .init;
+    var dev: TestDevice = .{ .interface = .{ .vtable = &TestDevice.vtable_halt } };
+    ctl.on_setup_req(&dev.interface, &test_set_configuration(1));
+    const serial = &ctl.drivers().?.serial;
+    try std.testing.expectEqual(5, serial.write("first"));
+    try std.testing.expect(serial.flush());
+
+    const writes = dev.written;
+    const listens = dev.listened;
+    const reads = dev.read_calls;
+    const address = dev.address;
+    dev.record_endpoint_calls = true;
+    try dev.interface.ep_halt(in);
+    try dev.interface.ep_halt(in);
+    try std.testing.expectEqualStrings("s", dev.endpoint_calls[0..dev.endpoint_calls_len]);
+    try std.testing.expectEqual(writes, dev.written);
+    try std.testing.expectEqual(listens, dev.listened);
+    try std.testing.expectEqual(reads, dev.read_calls);
+    try std.testing.expectEqual(address, dev.address);
+
+    try std.testing.expectEqual(4, serial.write("next"));
+    try std.testing.expect(!serial.flush());
+    ctl.on_buffer(&dev.interface, in);
+    try std.testing.expect(serial.flush());
+}
+
 test "SET_CONFIGURATION with the current value opens the endpoints again" {
     const Controller = DeviceController(
         test_options(),
@@ -1609,6 +2902,26 @@ test "SET_CONFIGURATION with the current value opens the endpoints again" {
     ctl.on_setup_req(&dev.interface, &test_set_configuration(0));
     try std.testing.expect(ctl.drivers() == null);
     try std.testing.expectEqual(6, dev.opened);
+}
+
+test "SET_CONFIGURATION stalls unadvertised values without touching endpoints" {
+    const advertised = HaltTestController.config_descriptor.first.configuration_value;
+    const ep = halt_test_cdc.ep_in.endpoint;
+    var dev: TestDevice = .{ .interface = .{ .vtable = &TestDevice.vtable_halt } };
+    var ctl: HaltTestController = .init;
+    for ([_]u16{ 0, advertised }) |selected| {
+        try expect_setup_reply(&ctl, &dev, test_set_configuration(selected), ack);
+        if (selected != 0) try expect_setup_reply(&ctl, &dev, test_endpoint_request(.set_feature, ep), ack);
+        const opened = dev.opened;
+        const closed = dev.closed;
+        for ([_]u16{ 2, 0x0101 }) |invalid| {
+            try expect_setup_reply(&ctl, &dev, test_set_configuration(invalid), nak);
+            try std.testing.expectEqual(opened, dev.opened);
+            try std.testing.expectEqual(closed, dev.closed);
+            try std.testing.expectEqual(selected != 0, ctl.drivers() != null);
+            try expect_setup_reply(&ctl, &dev, test_endpoint_request(.get_status, ep), if (selected != 0) &.{ 1, 0 } else nak);
+        }
+    }
 }
 
 test "reconfiguration and deconfiguration close the old endpoints before reuse" {

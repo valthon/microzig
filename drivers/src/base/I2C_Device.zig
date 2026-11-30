@@ -229,14 +229,7 @@ pub const TestDevice = struct {
         const packet = inputs[td.input_sequence_pos];
         td.input_sequence_pos += 1;
 
-        const total_len = blk: {
-            var len: usize = 0;
-            for (datagrams) |dg| {
-                len += dg.len;
-            }
-            break :blk len;
-        };
-
+        const total_len = read_len(datagrams);
         const written = @min(packet.len, total_len);
 
         {
@@ -259,7 +252,14 @@ pub const TestDevice = struct {
 
     fn writev_then_readv(ctx: *anyopaque, address: Address, write_chunks: []const []const u8, read_chunks: []const []u8) InterfaceError!void {
         try TestDevice.writev(ctx, address, write_chunks);
-        _ = try TestDevice.readv(ctx, address, read_chunks);
+        if (try TestDevice.readv(ctx, address, read_chunks) != read_len(read_chunks))
+            return error.NoData;
+    }
+
+    fn read_len(chunks: []const []u8) usize {
+        var len: usize = 0;
+        for (chunks) |chunk| len += chunk.len;
+        return len;
     }
 
     const vtable = I2C_Device.VTable{
@@ -360,4 +360,20 @@ test TestDevice {
         "Hello, World!",
         "See you soon!",
     });
+}
+
+test "writev_then_readv rejects a short reply" {
+    var td = TestDevice.init(&.{ "ab", "abc" }, true);
+    defer td.deinit();
+    const dev = td.i2c_device();
+    const addr: Address = @fromBackingInt(0x20);
+
+    var first: [1]u8 = undefined;
+    var second: [2]u8 = undefined;
+    const rx: []const []u8 = &.{ &first, &second };
+    try std.testing.expectError(error.NoData, dev.writev_then_readv(addr, &.{"request"}, rx));
+    try dev.writev_then_readv(addr, &.{"retry"}, rx);
+    try std.testing.expectEqualStrings("a", &first);
+    try std.testing.expectEqualStrings("bc", &second);
+    try td.expect_sent(&.{ "request", "retry" });
 }

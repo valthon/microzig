@@ -2,6 +2,7 @@
 //! C6 TRM §1.14.5 (CSRs 0x803–0x805), §7.4–7.5 and table 7.11-1.
 //! C3 TRM CPU GPIO CSRs and IO MUX/GPIO matrix use the same signal layout.
 //! Call init() or connect() before direct CSR operations.
+const shared = @import("shared-registers");
 const microzig = @import("microzig");
 const compatibility = @import("compatibility.zig");
 const gpio = @import("gpio.zig");
@@ -13,8 +14,10 @@ const gpio = @import("gpio.zig");
 pub fn init() void {
     if (compatibility.chip == .esp32_c3) {
         const system = microzig.chip.peripherals.SYSTEM;
-        system.CPU_PERI_CLK_EN.modify(.{ .CLK_EN_DEDICATED_GPIO = 1 });
-        system.CPU_PERI_RST_EN.modify(.{ .RST_EN_DEDICATED_GPIO = 0 });
+        const cs = microzig.interrupt.enter_critical_section();
+        defer cs.leave();
+        shared.modify(&system.CPU_PERI_CLK_EN, .{ .CLK_EN_DEDICATED_GPIO = 1 });
+        shared.modify(&system.CPU_PERI_RST_EN, .{ .RST_EN_DEDICATED_GPIO = 0 });
     }
 }
 

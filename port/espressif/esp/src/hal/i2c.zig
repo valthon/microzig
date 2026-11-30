@@ -72,6 +72,7 @@ pub const I2C = struct {
 
     fn command_regs(self: I2C) *volatile [8]CommandRegister {
         return switch (compatibility.chip) {
+            .esp32_h2 => @compileError("i2c is not ported to ESP32-H2"),
             .esp32_c3 => @ptrCast(&self.regs.COMD),
             .esp32_c6 => @ptrCast(&self.regs.COMD0),
         };
@@ -236,6 +237,7 @@ pub const I2C = struct {
     /// are honoured as well.
     fn apb_clk_freq() u32 {
         switch (compatibility.chip) {
+            .esp32_h2 => @compileError("i2c is not ported to ESP32-H2"),
             // C3 TRM v1.4 Table 6.2-2: APB follows divided XTAL or is 80 MHz with PLL.
             .esp32_c3 => {
                 const system = peripherals.SYSTEM.SYSCLK_CONF.read();
@@ -274,6 +276,7 @@ pub const I2C = struct {
 
         // Set clock divider
         switch (compatibility.chip) {
+            .esp32_h2 => @compileError("i2c is not ported to ESP32-H2"),
             .esp32_c3 => self.get_regs().CLK_CONF.modify(.{
                 .SCLK_SEL = 0,
                 .SCLK_DIV_NUM = timing.divider,

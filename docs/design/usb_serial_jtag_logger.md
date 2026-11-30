@@ -44,6 +44,9 @@ A replug on a bus-powered board starts a new boot hold.
   An oversized line streamed directly is counted on timeout, even before its first commit.
   If a report or an earlier line times out, the current line is appended if it fits. A confirmed
   report subtracts only its snapshotted count.
+- A blocking write, a buffered `Writer` transfer ending at `flush`, and each replayed line
+  use a zero-length packet (ZLP) when their final data packet fills EP1. A short data packet
+  already terminates its transfer. Direct log lines and loss reports use `Writer.flush`.
 - Fatal takeover abandons the old writer's buffered bytes. With holding enabled it drops the RAM
   queue and suppresses reports. A pending FIFO commit can still block fatal output, and EP1 is not
   reset: bytes of a packet the old owner had started but not committed go out ahead of the fatal
@@ -75,8 +78,9 @@ interrupt priority threshold at `log` entry.
 | `state.host_stalled` | Owner sets/clears it directly. With holding enabled, `start_hold` clears it in a critical section. Fatal takeover always clears it with interrupts disabled. |
 | `hold.phase` and its timestamps | Boot starts `.probe(null)`. Unmasked `log` records commit times and settle deadlines and releases under the critical section. On a TX timeout the owner records the re-commit time in `.tx_pending` before releasing the claim. Quiesced reattach records the probe deadline and fatal takeover ends the hold with interrupts masked. |
 | `hold_bytes`, `hold.len`, `hold.lines` | Owner formats, appends and compacts. Fatal takeover clears lengths and makes bytes inaccessible. |
-| `hold.panic_mode` | Fatal takeover sets it with interrupts disabled when holding is enabled. |
+| `panic_mode` | Fatal takeover sets it with interrupts disabled, with or without holding. Log wrappers can inspect it through `logger.is_panicking()`. |
 | `buffer`, `writer.interface`, `writer.timeout`, `writer.deadline`, `writer.err` | Owner only. The owner can point the interface at the queue while staging and restores the direct writer after staging or on overflow. Fatal discard also restores the direct writer. `writer.storage` is fixed. |
+| Writer's pending terminator deadline | TX owner records the deadline of the last drained packet if it was full. A short packet, successful flush, or internal transfer abandonment clears it. `Writer.discard` preserves it for the next flush. |
 | `boot_tx_checked` | First sending logger or serialized `write_blocking` caller sets it in `release_stuck_tx_at_boot` under a critical section. |
 
 ### Events × phases
@@ -118,7 +122,11 @@ reattaches, then returns `null` if no host was counted, `false` on wait expiry, 
 observing reset. On all three paths, it starts a fresh hold after any wait and before returning.
 Starting the hold records the probe deadline in `.probe`, clears `host_stalled` and keeps queued lines.
 At zero hold size, `start_hold` is a no-op and reattach can leave the logger stalled.
-Fatal takeover still clears the stall. `panic_mode` stays unset and loss reports remain eligible.
+The C3 sleep self-test checks `logger.is_panicking()` before servicing its heartbeat around
+USB output. Fatal lines go directly to the logger, so the heartbeat and beacon cannot access
+the ordinary SYSTIMER clock during a panic.
+
+Fatal takeover still clears the stall and sets `panic_mode`; at zero hold size, loss reports remain eligible.
 
 ### Timing budget
 
@@ -126,8 +134,8 @@ Fatal takeover still clears the stall. `panic_mode` stays unset and loss reports
 | --- | --- |
 | First probe and retries | Immediate on the first unmasked boot log call. After HAL reattach, `probe_delay` (100 ms) starts at `Reenumeration.attach` or the end of `Disconnect.finish` after any bus-reset wait. `probe_retry_interval` (500 ms) runs from the last commit. The Windows diagnostic first committed 100 ms after `reconnect()` returned and retried every 500 ms. Both intervals are checked on unmasked log calls and add no waits. |
 | Unmasked hold | Probe polls for `packet_timeout` (2 ms), then rechecks readiness in the critical section even at expiry. Re-held samples without polling and samples again after a retry. `open_settle` (100 ms) runs from the ready observation to an absolute deadline, allowing for the Windows receive purge seen on the C6 bench. |
-| TX polling | `packet_timeout` (2 ms per packet) for unmasked report, replay and current line. Shorter waits lost lines on Windows C3/C6 (comment at `writer.timeout`). A call can spend probe, settle and multiple TX budgets plus formatting and FIFO work. |
-| Masked TX | Held calls never wait. Sends share one 2 ms `writer.deadline` across report and line, including staged, oversized and panic sends. An already-free FIFO can still accept a packet after expiry. |
+| TX polling | `packet_timeout` (2 ms per data packet) for unmasked report, replay and current line. A terminating ZLP commits after the final full packet drains and uses that packet's deadline when waiting for its own drain. A ZLP timeout uses the same recovery and accounting as a data packet timeout. Shorter waits lost lines on Windows C3/C6 (comment at `writer.timeout`). A call can spend probe, settle and multiple TX budgets plus formatting and FIFO work. |
+| Masked TX | Held calls never wait. Sends share one 2 ms `writer.deadline` across report and line, including staged and oversized sends. Panic sends share one 2 ms budget counted from the panic start in wrapping arithmetic, so it ends even when the panic clock advances a synthetic count. The timestamp, budget start and FIFO waits all use `get_time_since_boot_for_panic`, which also handles the first SYSTIMER timeout ([ESP shared registers](esp-shared-registers.md) rule 6). An already-free FIFO can still accept a packet after expiry. |
 | TX expiry | `wait_for_tx` samples readiness again after sampling expiry. Probe and TX can both accept ready after the deadline sample. |
 
 See the doc comments on `Disconnect.begin` and `Disconnect.finish` for SOF and bus-reset sampling.
@@ -137,6 +145,7 @@ See the doc comments on `Disconnect.begin` and `Disconnect.finish` for SOF and b
 | Clause | Rule | Host test |
 | --- | --- | --- |
 | C3 TRM v1.4 §30.3.2 and §30.6 regs 30.1/30.6. C6 TRM v1.2 §32.3.2 and §32.7 regs 32.1/32.2. | Check `SERIAL_IN_EP_DATA_FREE` before writing EP1 and after committing. Byte 64 auto-commits. A shorter buffer uses `WR_DONE`. | `logger strings crossing the line buffer keep their fields`, `state.zig`'s `deadline recheck accepts a packet drained during preemption` |
+| [ESP-IDF v6.1.1 USB Serial/JTAG driver](https://github.com/espressif/esp-idf/blob/v6.1.1/components/esp_driver_usb_serial_jtag/src/usb_serial_jtag.c), `usb_serial_jtag_isr_handler_default` | After the final full packet drains, commit the empty FIFO with `WR_DONE` to end the host's IN transfer. | `writes terminate with a ZLP only after a final full packet`, `direct and replayed 64-byte log lines terminate with a ZLP` |
 | C3 TRM v1.4 Table 30.3-1 | The controller accepts and ignores `SET_LINE_CODING`. The logger gates on IN drain. | `logger holds through Linux enumeration until tty open submits IN reads` toggles IN reads in the seam. Control requests are outside the model. |
 
 ## Prior art
@@ -185,7 +194,10 @@ Host tests are in `usb_serial_jtag.zig` unless marked `state.zig`.
   `zero hold size drops lines while a direct write or loss report is stalled`.
 - Fatal takeover and FIFO contention: `state.zig`'s `fatal takeover discards buffered owner and permits panic output`,
   `logger panic commits fatal text first when the first data packet stalls`, and
-  `a panic write times out within its packet budget when the probe is pending`.
+  `a panic write times out within its packet budget when the probe is pending`; across a
+  SYSTIMER wrap, `a stalled panic write times out across the SYSTIMER wrap` and
+  `a stalled panic ZLP after a full packet times out across the SYSTIMER wrap`.
+  `logger emits the full panic message when SYSTIMER has never latched` exercises fatal output before time initialization.
 - Windows bench coverage on an ESP32-C3, a Super Mini ESP32-C6 and a XIAO ESP32-C6 included
   `selftest_usj` for raw USB echo and `selftest_usj_reenumerate` for ordered logger replay after
   reconnect, including when the host reopened late.

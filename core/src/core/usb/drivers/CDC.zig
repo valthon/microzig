@@ -214,7 +214,7 @@ pub const Runtime = struct {
         log.debug("cdc setup: {any} {} {}", .{ mgmt_request, setup.length.native(), setup.value.native() });
 
         return switch (mgmt_request) {
-            .SetLineCoding => usb.ack, // The data stage is delivered to class_data.
+            .SetLineCoding => if (setup.length.native() == class_data_len) usb.ack else usb.nak,
             .GetLineCoding => std.mem.asBytes(&self.line_coding),
             .SetControlLineState => usb.ack,
             .SendBreak => usb.ack,

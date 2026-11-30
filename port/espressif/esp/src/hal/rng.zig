@@ -18,6 +18,7 @@ pub fn random_u32() u32 {
     defer cs.leave();
 
     const enabling = switch (compatibility.chip) {
+        .esp32_h2 => @compileError("rng is not ported to ESP32-H2"),
         .esp32_c3 => blk: {
             const RTC_CNTL = microzig.chip.peripherals.RTC_CNTL;
             const clock = RTC_CNTL.CLK_CONF.read();

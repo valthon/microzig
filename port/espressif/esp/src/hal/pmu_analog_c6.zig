@@ -2,6 +2,8 @@
 //! ESP-IDF v5.5.1 esp_rom/patches/esp_rom_hp_regi2c_esp32c6.c:107–245,
 //! hal/esp32c6/include/hal/{regi2c_ctrl_ll.h:70–95,clk_tree_ll.h:297–339}.
 //! The bus itself is undocumented in the TRM; PMU ownership: §12.4.2.3.
+const std = @import("std");
+const shared = @import("shared-registers");
 const microzig = @import("microzig");
 const p = microzig.chip.peripherals;
 const master = p.I2C_ANA_MST;
@@ -17,10 +19,12 @@ pub const Bus = struct {
     sysmap: @TypeOf(p.MODEM_SYSCON.CLK_CONF_POWER_ST.read()),
     lpmap: @TypeOf(p.MODEM_LPCON.CLK_CONF_POWER_ST.read()),
 
+    /// Keep HP interrupts masked from begin through end.
     pub fn begin() Bus {
+        std.debug.assert(!microzig.interrupt.globally_enabled());
         const apb = p.PCR.MODEM_APB_CONF.read();
         diagnostic.milestone(0x10, @intFromPtr(&p.PCR.MODEM_APB_CONF));
-        p.PCR.MODEM_APB_CONF.modify(.{ .MODEM_APB_CLK_EN = 1, .MODEM_RST_EN = 0 });
+        shared.modify(&p.PCR.MODEM_APB_CONF, .{ .MODEM_APB_CLK_EN = 1, .MODEM_RST_EN = 0 });
         var saved: Bus = .{
             .modem_apb = apb,
             .clock = p.MODEM_LPCON.CLK_CONF.read(),
@@ -33,18 +37,19 @@ pub const Bus = struct {
         // clock references. Open the current PMU code without radio ownership.
         const bit = @as(u4, 1) << p.PMU.CLK_STATE0.read().ICG_MODEM_CODE_STATE;
         diagnostic.milestone(0x19, @intFromPtr(&p.MODEM_SYSCON.CLK_CONF_POWER_ST));
-        p.MODEM_SYSCON.CLK_CONF_POWER_ST.modify(.{ .CLK_MODEM_APB_ST_MAP = saved.sysmap.CLK_MODEM_APB_ST_MAP | bit });
+        shared.modify(&p.MODEM_SYSCON.CLK_CONF_POWER_ST, .{ .CLK_MODEM_APB_ST_MAP = saved.sysmap.CLK_MODEM_APB_ST_MAP | bit });
         diagnostic.milestone(0x19, @intFromPtr(&p.MODEM_LPCON.CLK_CONF_POWER_ST));
-        p.MODEM_LPCON.CLK_CONF_POWER_ST.modify(.{ .CLK_LP_APB_ST_MAP = saved.lpmap.CLK_LP_APB_ST_MAP | bit, .CLK_I2C_MST_ST_MAP = saved.lpmap.CLK_I2C_MST_ST_MAP | bit });
+        shared.modify(&p.MODEM_LPCON.CLK_CONF_POWER_ST, .{ .CLK_LP_APB_ST_MAP = saved.lpmap.CLK_LP_APB_ST_MAP | bit, .CLK_I2C_MST_ST_MAP = saved.lpmap.CLK_I2C_MST_ST_MAP | bit });
         diagnostic.milestone(0x11, @intFromPtr(&p.MODEM_LPCON.CLK_CONF_FORCE_ON));
-        p.MODEM_LPCON.CLK_CONF_FORCE_ON.modify(.{ .CLK_I2C_MST_FO = 1 });
+        shared.modify(&p.MODEM_LPCON.CLK_CONF_FORCE_ON, .{ .CLK_I2C_MST_FO = 1 });
         diagnostic.milestone(0x19, @intFromPtr(&p.MODEM_LPCON.CLK_CONF));
-        p.MODEM_LPCON.CLK_CONF.modify(.{ .CLK_I2C_MST_EN = 1 });
+        shared.modify(&p.MODEM_LPCON.CLK_CONF, .{ .CLK_I2C_MST_EN = 1 });
         diagnostic.milestone(0x13, @intFromPtr(&master.ANA_CONF1));
         saved.mask = master.ANA_CONF1.read();
         return saved;
     }
     pub fn end(self: Bus) void {
+        std.debug.assert(!microzig.interrupt.globally_enabled());
         diagnostic.milestone(0x12, @intFromPtr(&master.ANA_CONF1));
         master.ANA_CONF1.write(self.mask);
         diagnostic.milestone(0x19, @intFromPtr(&p.MODEM_LPCON.CLK_CONF));
@@ -118,14 +123,14 @@ pub fn calibrate_pll() Error!void {
     const bus = Bus.begin();
     defer bus.end();
     diagnostic.milestone(0x15, @intFromPtr(&master.ANA_CONF0));
-    master.ANA_CONF0.modify(.{ .BBPLL_STOP_FORCE_HIGH = 0 });
+    shared.modify(&master.ANA_CONF0, .{ .BBPLL_STOP_FORCE_HIGH = 0 });
     diagnostic.milestone(0x19, @intFromPtr(&master.ANA_CONF0));
-    master.ANA_CONF0.modify(.{ .BBPLL_STOP_FORCE_LOW = 1 });
+    shared.modify(&master.ANA_CONF0, .{ .BBPLL_STOP_FORCE_LOW = 1 });
     defer {
         diagnostic.milestone(0x19, @intFromPtr(&master.ANA_CONF0));
-        master.ANA_CONF0.modify(.{ .BBPLL_STOP_FORCE_LOW = 0 });
+        shared.modify(&master.ANA_CONF0, .{ .BBPLL_STOP_FORCE_LOW = 0 });
         diagnostic.milestone(0x19, @intFromPtr(&master.ANA_CONF0));
-        master.ANA_CONF0.modify(.{ .BBPLL_STOP_FORCE_HIGH = 1 });
+        shared.modify(&master.ANA_CONF0, .{ .BBPLL_STOP_FORCE_HIGH = 1 });
     }
     // clk_tree_ll.h:310–339: 480 MHz PLL, 40 MHz XTAL.
     try write_mask(0x66, 2, 0xff, 0x50);
@@ -160,9 +165,9 @@ pub fn ocode_init(slow_period: u32) Error!void {
     const clock = @import("clocks/sleep_c6.zig").Saved.capture();
     clock.to_xtal();
     diagnostic.milestone(0x17, @intFromPtr(&p.PMU.IMM_HP_CK_POWER));
-    p.PMU.IMM_HP_CK_POWER.modify(.{ .TIE_LOW_GLOBAL_BBPLL_ICG = 1 });
+    p.PMU.IMM_HP_CK_POWER.write(.{ .TIE_LOW_GLOBAL_BBPLL_ICG = 1 });
     diagnostic.milestone(0x19, @intFromPtr(&p.PMU.IMM_HP_CK_POWER));
-    p.PMU.IMM_HP_CK_POWER.modify(.{ .TIE_LOW_XPD_BBPLL = 1, .TIE_LOW_XPD_BBPLL_I2C = 1 });
+    p.PMU.IMM_HP_CK_POWER.write(.{ .TIE_LOW_XPD_BBPLL = 1, .TIE_LOW_XPD_BBPLL_I2C = 1 });
     const result = calibrate_ocode(slow_period);
     try clock.restore();
     return result;

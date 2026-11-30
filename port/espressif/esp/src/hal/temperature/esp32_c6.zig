@@ -2,6 +2,7 @@
 //! range (offset zero); measures die temperature, without eFuse correction.
 //! Call init after HAL initialization, from task context. init can time out
 //! on the analog-I2C bus; read_celsius requires successful initialization.
+const shared = @import("shared-registers");
 const std = @import("std");
 const microzig = @import("microzig");
 const analog = @import("../analog/esp32_c6.zig");
@@ -15,8 +16,8 @@ pub fn init() analog.Error!void {
         defer cs.leave();
         // C6 TRM v1.2 §8.5 register 8.33 and §39.3.3: XTAL selection
         // moved to PCR; do not reset the ADC/temperature shared registers.
-        PCR.SARADC_CONF.modify(.{ .SARADC_REG_CLK_EN = 1, .SARADC_REG_RST_EN = 0 });
-        PCR.TSENS_CLK_CONF.modify(.{ .TSENS_CLK_EN = 1, .TSENS_RST_EN = 0, .TSENS_CLK_SEL = 1 });
+        shared.modify(&PCR.SARADC_CONF, .{ .SARADC_REG_CLK_EN = 1, .SARADC_REG_RST_EN = 0 });
+        shared.modify(&PCR.TSENS_CLK_CONF, .{ .TSENS_CLK_EN = 1, .TSENS_RST_EN = 0, .TSENS_CLK_SEL = 1 });
         analog.enable();
         ADC.APB_TSENS_CTRL.modify(.{ .TSENS_PU = 0 });
         // ESP-IDF v5.4 temperature_sensor_ll_set_range and

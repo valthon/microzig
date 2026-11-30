@@ -54,9 +54,11 @@ var semaphore_count: usize = 0;
 var startup: abi.Startup(timer.Timer) = .{};
 
 // coex_rom_osi_funcs_init+0x30..0x48 skips malloc if coexist_funcs is
-// already set. Its only allocation is 13 RV32 function pointers, populated
-// at +0x82..0xfa. The table survives final radio.deinit and arena release.
-const RomFuncs = [13]u32;
+// already set. Its only allocation is 14 RV32 function pointers, populated
+// at +0x82..0x104 (ESP-IDF v6.1 C6 libcoexist.a; v5.5.1's had 13, without
+// coex_schm_status_bitmap_get). The table survives final radio.deinit and
+// arena release.
+const RomFuncs = [14]u32;
 var rom_funcs: RomFuncs = undefined;
 var rom_funcs_in_use = false;
 
@@ -266,7 +268,7 @@ test "coex and Wi-Fi retain boot locks and ROM callbacks across fresh radio aren
             installed = reservation.take_timer();
             installed.?.* = 1;
             if (coexist_funcs == null) {
-                const storage = adapter_ptr.malloc_internal(0x34) orelse return 0x101;
+                const storage = adapter_ptr.malloc_internal(0x38) orelse return 0x101;
                 coexist_funcs = @ptrCast(@alignCast(storage));
                 // Distinct simulated ROM entries reveal any overwrite between inits.
                 for (coexist_funcs.?, 0..) |*entry, idx| entry.* = @intCast(0x40000000 + 4 * idx);
@@ -318,7 +320,7 @@ test "coex and Wi-Fi retain boot locks and ROM callbacks across fresh radio aren
         wifi_locks.install(&Blob.wifi_api_lock, &Blob.wifi_global_lock);
         try Blob.reservation.start(arena.allocator(), &table, Blob.register, Blob.pre_init);
         try expect(Blob.coexist_funcs.? == &rom_funcs);
-        try expect(table.malloc_internal(0x34) == null); // never alias a live allocation
+        try expect(table.malloc_internal(0x38) == null); // never alias a live allocation
         const scheme = Blob.scheme.?;
         if (saved_scheme) |saved| try expect(scheme == saved);
         saved_scheme = scheme;
@@ -336,7 +338,7 @@ test "coex and Wi-Fi retain boot locks and ROM callbacks across fresh radio aren
     }
     table.free(Blob.coexist_funcs);
     Blob.coexist_funcs = null;
-    try expect(table.malloc_internal(0x34) == @as(Handle, &rom_funcs));
+    try expect(table.malloc_internal(0x38) == @as(Handle, &rom_funcs));
     table.free(&rom_funcs);
 }
 

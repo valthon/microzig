@@ -2,7 +2,10 @@
 //! C3 TRM v1.4 §§11.2–11.3; C6 TRM v1.2 §§14.2–14.3.
 //! The caller owns the group; serialize access with any interrupt handler.
 
-const chip_specific = switch (@import("compatibility.zig").chip) {
+const shared = @import("shared-registers");
+const chip = @import("compatibility.zig").chip;
+const chip_specific = switch (chip) {
+    .esp32_h2 => @compileError("timer is not ported to ESP32-H2"),
     .esp32_c3 => @import("timer/esp32_c3.zig"),
     .esp32_c6 => @import("timer/esp32_c6.zig"),
 };
@@ -31,7 +34,8 @@ pub const Group = enum(u1) {
     pub fn enable_clock(self: Group) void {
         const cs = microzig.interrupt.enter_critical_section();
         defer cs.leave();
-        const was_reset = switch (@import("compatibility.zig").chip) {
+        const was_reset = switch (chip) {
+            .esp32_h2 => @compileError("timer is not ported to ESP32-H2"),
             .esp32_c3 => switch (self) {
                 .timg0 => peripherals.SYSTEM.PERIP_RST_EN0.read().TIMERGROUP_RST != 0,
                 .timg1 => peripherals.SYSTEM.PERIP_RST_EN0.read().TIMERGROUP1_RST != 0,
@@ -47,16 +51,16 @@ pub const Group = enum(u1) {
         });
         if (!was_reset) return;
         const r = self.registers();
-        r.WDTWPROTECT.write(.{ .WDT_WKEY = 0x50d83aa1 });
-        defer r.WDTWPROTECT.write(.{ .WDT_WKEY = 0 });
-        r.WDTCONFIG0.modify(.{ .WDT_FLASHBOOT_MOD_EN = 0 });
-        r.WDTCONFIG0.modify(.{ .WDT_CONF_UPDATE_EN = 1 });
+        const protection = shared.unlock(&r.WDTWPROTECT, 0x50d83aa1);
+        defer protection.lock();
+        shared.modify(&r.WDTCONFIG0, .{ .WDT_FLASHBOOT_MOD_EN = 0 });
+        shared.modify(&r.WDTCONFIG0, .{ .WDT_CONF_UPDATE_EN = 1 });
     }
 
     pub fn interrupt_source(self: Group) microzig.cpu.interrupt.Source {
         return switch (self) {
-            .timg0 => .tg0_t0_level,
-            .timg1 => .tg1_t0_level,
+            .timg0 => if (chip == .esp32_c3) .tg0_t0_level else .tg0_t0,
+            .timg1 => if (chip == .esp32_c3) .tg1_t0_level else .tg1_t0,
         };
     }
 
@@ -73,7 +77,7 @@ pub const Group = enum(u1) {
     pub fn configure(self: Group, config: Config) void {
         self.enable_clock();
         const r = self.registers();
-        r.REGCLK.modify(.{ .TIMER_CLK_IS_ACTIVE = 1 });
+        shared.guarded_modify(microzig.interrupt, &r.REGCLK, .{ .TIMER_CLK_IS_ACTIVE = 1 });
         self.set_enabled(false);
         chip_specific.configure_timer(self, config);
         chip_specific.reset_divider(r);
@@ -111,7 +115,7 @@ pub const Group = enum(u1) {
     }
 
     pub fn set_interrupt_enabled(self: Group, enabled: bool) void {
-        self.registers().INT_ENA_TIMERS.modify(.{ .T0_INT_ENA = @intFromBool(enabled) });
+        shared.guarded_modify(microzig.interrupt, &self.registers().INT_ENA_TIMERS, .{ .T0_INT_ENA = @intFromBool(enabled) });
     }
 
     pub fn interrupt_raw(self: Group) bool {

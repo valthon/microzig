@@ -1,12 +1,16 @@
 //! ESP32-C3/C6 watchdogs (C3 TRM v1.4 ch.12; C6 TRM v1.2 ch.15).
-//! Caller owns configuration and must serialize protected transactions with ISRs.
+//! The caller owns watchdog policy. Protected register transactions mask interrupts.
 //! XTAL32K watchdog is intentionally untouched.
 
+const shared = @import("shared-registers");
 const chip_specific = switch (@import("compatibility.zig").chip) {
+    .esp32_h2 => @compileError("wdt is not ported to ESP32-H2"),
     .esp32_c3 => @import("wdt/esp32_c3.zig"),
     .esp32_c6 => @import("wdt/esp32_c6.zig"),
 };
 
+const microzig = @import("microzig");
+const std = @import("std");
 const timer = @import("timer.zig");
 const key = 0x50d83aa1;
 
@@ -35,11 +39,13 @@ pub const Main = enum(u1) {
         const g = self.group();
         g.enable_clock();
         const r = g.registers();
-        r.REGCLK.modify(.{ .WDT_CLK_IS_ACTIVE = 1 });
-        r.WDTWPROTECT.write(.{ .WDT_WKEY = key });
-        defer r.WDTWPROTECT.write(.{ .WDT_WKEY = 0 });
-        r.WDTCONFIG0.modify(.{ .WDT_EN = 0 });
-        r.WDTCONFIG0.modify(.{ .WDT_CONF_UPDATE_EN = 1 });
+        const cs = microzig.interrupt.enter_critical_section();
+        defer cs.leave();
+        shared.modify(&r.REGCLK, .{ .WDT_CLK_IS_ACTIVE = 1 });
+        const protection = shared.unlock(&r.WDTWPROTECT, key);
+        defer protection.lock();
+        shared.modify(&r.WDTCONFIG0, .{ .WDT_EN = 0 });
+        shared.modify(&r.WDTCONFIG0, .{ .WDT_CONF_UPDATE_EN = 1 });
         r.WDTCONFIG1.write(.{ .WDT_CLK_PRESCALE = prescaler, .WDT_DIVCNT_RST = 1 });
         r.WDTCONFIG2.write(.{ .WDT_STG0_HOLD = stages[0].timeout });
         r.WDTCONFIG3.write(.{ .WDT_STG1_HOLD = stages[1].timeout });
@@ -48,26 +54,24 @@ pub const Main = enum(u1) {
         chip_specific.configure_main(g, use_xtal, stages);
         // TIMG_WDTCONFIG0 update strobe commits buffered configuration
         // (C3 TRM v1.4 §11.5; C6 TRM v1.2 §14.6). Feed is a command.
-        r.WDTCONFIG0.modify(.{ .WDT_CONF_UPDATE_EN = 1 });
+        shared.modify(&r.WDTCONFIG0, .{ .WDT_CONF_UPDATE_EN = 1 });
         r.WDTFEED.write(.{ .WDT_FEED = 1 });
         self.clear_interrupt();
-        r.WDTCONFIG0.modify(.{ .WDT_EN = 1 });
-        r.WDTCONFIG0.modify(.{ .WDT_CONF_UPDATE_EN = 1 });
+        shared.modify(&r.WDTCONFIG0, .{ .WDT_EN = 1 });
+        shared.modify(&r.WDTCONFIG0, .{ .WDT_CONF_UPDATE_EN = 1 });
     }
 
     pub fn feed(self: Main) void {
         const r = self.group().registers();
-        r.WDTWPROTECT.write(.{ .WDT_WKEY = key });
-        defer r.WDTWPROTECT.write(.{ .WDT_WKEY = 0 });
+        const cs = microzig.interrupt.enter_critical_section();
+        defer cs.leave();
+        const protection = shared.unlock(&r.WDTWPROTECT, key);
+        defer protection.lock();
         r.WDTFEED.write(.{ .WDT_FEED = 1 });
     }
 
     pub fn disable(self: Main) void {
-        const r = self.group().registers();
-        r.WDTWPROTECT.write(.{ .WDT_WKEY = key });
-        defer r.WDTWPROTECT.write(.{ .WDT_WKEY = 0 });
-        r.WDTCONFIG0.modify(.{ .WDT_EN = 0, .WDT_FLASHBOOT_MOD_EN = 0 });
-        r.WDTCONFIG0.modify(.{ .WDT_CONF_UPDATE_EN = 1 });
+        shared.disable_main_watchdog(microzig.interrupt, self.group().registers(), key);
     }
 
     pub fn interrupt_raw(self: Main) bool {
@@ -75,7 +79,7 @@ pub const Main = enum(u1) {
     }
 
     pub fn set_interrupt_enabled(self: Main, enabled: bool) void {
-        self.group().registers().INT_ENA_TIMERS.modify(.{ .WDT_INT_ENA = @intFromBool(enabled) });
+        shared.guarded_modify(microzig.interrupt, &self.group().registers().INT_ENA_TIMERS, .{ .WDT_INT_ENA = @intFromBool(enabled) });
     }
 
     pub fn clear_interrupt(self: Main) void {
@@ -102,7 +106,6 @@ pub const C6SleepGuard = struct {
     saved_hold: u32,
     saved_interrupt: u32,
 
-    const microzig = @import("microzig");
     const p = microzig.chip.peripherals;
     const magic: u32 = 0xc6_51_ee_90;
     // Last two words of the existing milestone reservation. SRAM, not MMIO.
@@ -126,6 +129,7 @@ pub const C6SleepGuard = struct {
     }
 
     pub fn begin(slow_period: u32, bench_ticks: ?u48, reset_ticks: ?u48) error{ InvalidTimer, WatchdogActive }!C6SleepGuard {
+        std.debug.assert(!microzig.interrupt.globally_enabled());
         if (@import("compatibility.zig").chip != .esp32_c6)
             @compileError("C6 sleep guard is C6-only");
         if (slow_period == 0) return error.InvalidTimer;
@@ -152,9 +156,9 @@ pub const C6SleepGuard = struct {
         const quantum = @as(u64, 1) << shift;
         const hold = if (bench_ticks != null) (ticks + quantum - 1) >> shift else ticks >> shift;
         if (hold == 0 or hold > 0xffff_ffff) return error.InvalidTimer;
-        rtc.WPROTECT.write(.{ .WDT_WKEY = key });
-        defer rtc.WPROTECT.write(.{ .WDT_WKEY = 0 });
-        rtc.CONFIG0.modify(.{
+        const protection = shared.unlock(&rtc.WPROTECT, key);
+        defer protection.lock();
+        shared.modify(&rtc.CONFIG0, .{
             .WDT_EN = 0,
             .WDT_FLASHBOOT_MOD_EN = 0,
             .WDT_STG0 = 4,
@@ -169,7 +173,7 @@ pub const C6SleepGuard = struct {
             .WDT_SYS_RESET_LENGTH = 7,
         });
         rtc.INT_CLR.write(.{ .LP_WDT_INT_CLR = 1 });
-        rtc.INT_ENA.modify(.{ .LP_WDT_INT_ENA = 0 });
+        shared.modify(&rtc.INT_ENA, .{ .LP_WDT_INT_ENA = 0 });
         rtc.CONFIG1.write(.{ .WDT_STG0_HOLD = @intCast(hold) });
         if (bench_ticks != null) {
             record[2] = magic;
@@ -177,16 +181,17 @@ pub const C6SleepGuard = struct {
             asm volatile ("fence iorw, iorw");
         }
         rtc.FEED.write(.{ .RTC_WDT_FEED = 1 });
-        rtc.CONFIG0.modify(.{ .WDT_EN = 1 });
+        shared.modify(&rtc.CONFIG0, .{ .WDT_EN = 1 });
         return saved;
     }
 
     pub fn finish(self: C6SleepGuard) void {
+        std.debug.assert(!microzig.interrupt.globally_enabled());
         if (!self.installed) return;
         const rtc = p.LP_WDT;
-        rtc.WPROTECT.write(.{ .WDT_WKEY = key });
-        defer rtc.WPROTECT.write(.{ .WDT_WKEY = 0 });
-        rtc.CONFIG0.modify(.{ .WDT_EN = 0 });
+        const protection = shared.unlock(&rtc.WPROTECT, key);
+        defer protection.lock();
+        shared.modify(&rtc.CONFIG0, .{ .WDT_EN = 0 });
         rtc.CONFIG1.write_raw(self.saved_hold);
         rtc.INT_ENA.write_raw(self.saved_interrupt);
         rtc.CONFIG0.write_raw(self.saved_config);

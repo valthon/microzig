@@ -147,6 +147,7 @@ pub const SPI = enum(u2) {
         self.register("USER").write_raw(0);
 
         switch (compatibility.chip) {
+            .esp32_h2 => @compileError("spi is not ported to ESP32-H2"),
             .esp32_c3 => self.modify_register("CLK_GATE", .{
                 .MST_CLK_ACTIVE = 1,
                 .MST_CLK_SEL = config.get_clock_source().select,

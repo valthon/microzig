@@ -1,6 +1,7 @@
 /// ESP Wi-Fi drivers integration.
 ///
 /// Based on https://github.com/esp-rs/esp-hal/tree/main/esp-radio.
+const shared = @import("shared-registers");
 const builtin = @import("builtin");
 const std = @import("std");
 const assert = std.debug.assert;
@@ -16,6 +17,10 @@ const clocks_c6 = @import("analog/esp32_c6.zig");
 const efuse = @import("efuse.zig");
 pub const bluetooth = @import("radio/bluetooth.zig");
 const osi = @import("radio/osi.zig");
+const phy_i2c = @import("radio/phy_i2c.zig");
+
+/// Cumulative blob analog-bus hook invocations, for diagnostics.
+pub const phy_i2c_counts = phy_i2c.read_counts;
 const timer = @import("radio/timer.zig");
 const callbacks = @import("radio/callback_context.zig");
 pub const espnow = @import("radio/espnow.zig");
@@ -83,6 +88,7 @@ pub fn init(session_allocator: Allocator) InitError!void {
         // C6 TRM v1.2 §8.2.4.4: Wi-Fi requires the PLL CPU clock source.
         // Read hardware so custom hal.init_sequence clock configurations are checked too.
         const source = if (callbacks.host_test) microzig.radio_test.clock_source else switch (compatibility.chip) {
+            .esp32_h2 => @compileError("radio is not ported to ESP32-H2"),
             .esp32_c3 => peripherals.SYSTEM.SYSCLK_CONF.read().SOC_CLK_SEL,
             .esp32_c6 => peripherals.PCR.SYSCLK_CONF.read().SOC_CLK_SEL,
         };
@@ -95,6 +101,7 @@ pub fn init(session_allocator: Allocator) InitError!void {
             if (!callbacks.host_test) {
                 microzig.cpu.interrupt.expect_handler(microzig.options.hal.radio.interrupt, interrupt_handler);
                 osi.export_symbols();
+                phy_i2c.export_symbols();
             }
         }
     }
@@ -120,6 +127,7 @@ pub fn init(session_allocator: Allocator) InitError!void {
         const cs = microzig.interrupt.enter_critical_section();
         defer cs.leave();
 
+        if (compatibility.chip == .esp32_c6) clocks_c6.set_radio_calibrating(true);
         enable_wifi_power_domain_and_init_clocks();
         // phy_mem_init(); // only sets some global variable on esp32c3
 
@@ -132,7 +140,10 @@ pub fn init(session_allocator: Allocator) InitError!void {
         microzig.cpu.interrupt.set_priority(radio_interrupt, .highest);
     }
 
-    if (compatibility.chip == .esp32_c6) try clocks_c6.calibrate_slow_clock();
+    if (compatibility.chip == .esp32_c6) {
+        defer clocks_c6.set_radio_calibrating(false);
+        try clocks_c6.calibrate_slow_clock();
+    }
 
     if (coex_enabled) try @import("radio/coex.zig").init(gpa);
 
@@ -192,6 +203,7 @@ pub fn read_mac(iface: enum {
 
 fn enable_wifi_power_domain_and_init_clocks() void {
     switch (compatibility.chip) {
+        .esp32_h2 => @compileError("radio is not ported to ESP32-H2"),
         .esp32_c3 => enable_wifi_power_domain_and_init_clocks_c3(),
         .esp32_c6 => clocks_c6.radio_init(),
     }
@@ -224,8 +236,8 @@ fn enable_wifi_power_domain_and_init_clocks_c3() void {
         .BT_FORCE_PD = 0,
     });
 
-    APB_CTRL.WIFI_RST_EN.write(.{ .WIFI_RST = APB_CTRL.WIFI_RST_EN.read().WIFI_RST | modem_reset_field_when_pu });
-    APB_CTRL.WIFI_RST_EN.write(.{ .WIFI_RST = APB_CTRL.WIFI_RST_EN.read().WIFI_RST & ~modem_reset_field_when_pu });
+    shared.update(shared.VolatileWord{ .ptr = &APB_CTRL.WIFI_RST_EN.raw }, 0, modem_reset_field_when_pu);
+    shared.update(shared.VolatileWord{ .ptr = &APB_CTRL.WIFI_RST_EN.raw }, modem_reset_field_when_pu, 0);
 
     RTC_CNTL.DIG_ISO.modify(.{
         .WIFI_FORCE_ISO = 0,
@@ -247,11 +259,7 @@ fn enable_wifi_power_domain_and_init_clocks_c3() void {
         .BT_FORCE_PD = 0,
     });
 
-    APB_CTRL.WIFI_CLK_EN.write(.{
-        .WIFI_CLK_EN = APB_CTRL.WIFI_CLK_EN.read().WIFI_CLK_EN &
-            ~wifi_bt_sdio_clk |
-            system_wifi_clk_en,
-    });
+    shared.update(shared.VolatileWord{ .ptr = &APB_CTRL.WIFI_CLK_EN.raw }, wifi_bt_sdio_clk, system_wifi_clk_en);
 }
 
 pub const interrupt_handler: microzig.cpu.InterruptHandler = .{
@@ -272,7 +280,9 @@ pub const interrupt_handler: microzig.cpu.InterruptHandler = .{
 test {
     _ = wifi;
     _ = osi;
+    _ = phy_i2c;
     _ = @import("radio/ble/npl.zig");
+    _ = @import("radio/ble/os_mempool.zig");
     _ = @import("radio/coex.zig");
     _ = @import("radio/coex_abi.zig");
     _ = @import("radio/coex_timer_wait.zig");

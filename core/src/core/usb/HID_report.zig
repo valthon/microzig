@@ -286,7 +286,11 @@ pub const Item = union(enum) {
                     const data: []const u8 = switch (@TypeOf(payload)) {
                         void => "",
                         Collection, UsagePage => encode_int(@backingInt(payload)),
-                        u31, i32, ?i32 => encode_int(payload),
+                        u31 => if (it == .global_report_id)
+                            &.{std.math.cast(u8, payload) orelse @compileError("HID report ID must fit in one byte")}
+                        else
+                            encode_int(payload),
+                        i32, ?i32 => encode_int(payload),
                         InputOutput => &.{@backingInt(payload)},
                         else => |T| @compileError(@typeName(T) ++ " cannot be turned into a HID report"),
                     };
@@ -304,6 +308,92 @@ pub const Finalized = struct {
     descriptor: []const u8,
     in: type,
     out: type,
+
+    pub const OutputReports = struct {
+        numbered: bool,
+        wire_lengths: [256]u16,
+        max_wire_len: u16,
+    };
+
+    /// HID 1.11 §§6.2.2 and 8.1. Count Output bits per report ID, then round each
+    /// total to bytes and include its ID prefix when the descriptor uses Report IDs.
+    pub fn output_reports(comptime self: Finalized) OutputReports {
+        // Allow for the scan and decoding work per descriptor byte, plus the 256 ID slots.
+        @setEvalBranchQuota(@intCast(1000 + 16 * self.descriptor.len));
+        const Tag = enum(u8) {
+            output = 0x90,
+            report_size = 0x74,
+            report_id = 0x84,
+            report_count = 0x94,
+            push = 0xa4,
+            pop = 0xb4,
+            _,
+        };
+        const Globals = struct { size: u32 = 0, count: u32 = 0, id: u8 = 0 };
+        var globals: Globals = .{};
+        var stack: [self.descriptor.len]Globals = undefined;
+        var depth: usize = 0;
+        var bit_lengths: [256]u32 = @splat(0);
+        var reports: OutputReports = .{ .numbered = false, .wire_lengths = @splat(0), .max_wire_len = 0 };
+        var items = self.descriptor;
+
+        while (items.len != 0) {
+            const prefix = items[0];
+            if (prefix == 0xfe) {
+                if (items.len < 3 or items[1] > items.len - 3)
+                    @compileError("truncated long item in HID report descriptor");
+                items = items[3 + @as(usize, items[1]) ..];
+                continue;
+            }
+            const size_code = prefix & 3;
+            const len: usize = if (size_code == 3) 4 else size_code;
+            if (len > items.len - 1) @compileError("truncated short item in HID report descriptor");
+            const data = items[1..][0..len];
+            items = items[1 + len ..];
+
+            const value = switch (len) {
+                0 => 0,
+                1 => data[0],
+                2 => std.mem.readInt(u16, data[0..2], .little),
+                4 => std.mem.readInt(u32, data[0..4], .little),
+                else => unreachable,
+            };
+            switch (@as(Tag, @fromBackingInt(@intCast(prefix & 0xfc)))) {
+                .report_size => globals.size = value,
+                .report_count => globals.count = value,
+                .report_id => {
+                    if (value == 0 or value > 255) @compileError("invalid HID report ID");
+                    globals.id = @intCast(value);
+                    reports.numbered = true;
+                },
+                .push => {
+                    stack[depth] = globals;
+                    depth += 1;
+                },
+                .pop => {
+                    if (depth == 0) @compileError("HID report descriptor Pop without Push");
+                    depth -= 1;
+                    globals = stack[depth];
+                },
+                .output => {
+                    const bits = @as(u64, globals.size) * globals.count + bit_lengths[globals.id];
+                    if (bits > @as(u32, std.math.maxInt(u16)) * 8) @compileError("HID output report is too large");
+                    bit_lengths[globals.id] = @intCast(bits);
+                },
+                else => {},
+            }
+        }
+
+        if (reports.numbered and bit_lengths[0] != 0)
+            @compileError("HID descriptor mixes numbered and unnumbered output reports");
+        for (bit_lengths, &reports.wire_lengths) |bits, *wire_len| {
+            if (bits == 0) continue;
+            wire_len.* = std.math.cast(u16, (bits + 7) / 8 + @intFromBool(reports.numbered)) orelse
+                @compileError("HID output report is too large");
+            reports.max_wire_len = @max(reports.max_wire_len, wire_len.*);
+        }
+        return reports;
+    }
 
     pub const boot_keyboard = blk: {
         var ret: Report = .generic_desktop;

@@ -401,12 +401,36 @@ pub fn is_valid(self: DateTime) Error!void {
     return;
 }
 
-/// Create a DateTime from a timestamp in milliseconds since the epoch
-/// 1970-01-01 00:00:00 UTC
-pub fn from_timestamp(in_time: u64) DateTime {
-    // Hours minutes and seconds are easy
+const last_representable: DateTime = .{
+    .year = std.math.maxInt(u16),
+    .month = 12,
+    .day = 31,
+    .hour = 23,
+    .minute = 59,
+    .second = 59,
+    .millisecond = 999,
+};
 
-    var input = in_time;
+// A westward timezone can display a date in 1969 for an instant after the Unix epoch.
+// Even the largest offset representable by Timezone is less than a year.
+const calendar_start_year = 1969;
+const epoch_from_calendar_start = 365 * 24 * 60 * 60 * 1000;
+
+/// Create a DateTime from milliseconds since 1970-01-01 00:00:00 UTC.
+/// Timestamps past the end of year 65535 saturate to the last representable date and time.
+pub fn from_timestamp(in_time: u64) DateTime {
+    return from_timestamp_in_timezone(in_time, .UTC) orelse last_representable;
+}
+
+fn shift_timestamp(value: u64, delta: i64) ?u64 {
+    return if (delta < 0)
+        std.math.sub(u64, value, @abs(delta)) catch null
+    else
+        std.math.add(u64, value, @intCast(delta)) catch null;
+}
+
+fn from_timestamp_in_timezone(in_time: u64, timezone: Timezone) ?DateTime {
+    var input = shift_timestamp(in_time, epoch_from_calendar_start + Timezone.UTC.offset(timezone)) orelse return null;
 
     const millisecond = input % 1_000;
     input /= 1_000;
@@ -420,35 +444,23 @@ pub fn from_timestamp(in_time: u64) DateTime {
     // The rest are a bit trickier
 
     var day = input;
-    var year: u12 = 1970;
+    var year: u16 = calendar_start_year;
 
-    while (day >= 365) {
-        day -= 365;
-        if (is_leap_year(year)) {
-            day -= 1;
-        }
-        year += 1;
+    while (true) {
+        const days_in_year: u16 = if (is_leap_year(year)) 366 else 365;
+        if (day < days_in_year) break;
+        day -= days_in_year;
+        year = std.math.add(u16, year, 1) catch return null;
     }
 
     // Now we need to find the month
     var month: u4 = 1;
 
     while (true) {
-        switch (month) {
-            1, 3, 5, 7, 8, 10, 12 => if (day >= 31) {
-                day -= 31;
-                month += 1;
-            } else break,
-            4, 6, 9, 11 => if (day >= 30) {
-                day -= 30;
-                month += 1;
-            } else break,
-            2 => if (day >= if (is_leap_year(year)) @as(u5, 29) else @as(u5, 28)) {
-                day -= if (is_leap_year(year)) 29 else 28;
-                month += 1;
-            } else break,
-            else => unreachable,
-        }
+        const days = days_in_month(year, month);
+        if (day < days) break;
+        day -= days;
+        month += 1;
     }
 
     return .{
@@ -459,26 +471,26 @@ pub fn from_timestamp(in_time: u64) DateTime {
         .minute = @intCast(minute),
         .second = @intCast(second),
         .millisecond = @intCast(millisecond),
+        .timezone = timezone,
     };
 }
 
 /// Convert a DateTime to a timestamp in milliseconds since the epoch
-/// 1970-01-01 00:00:00
+/// 1970-01-01 00:00:00 UTC.
 ///
-/// Trying to convert a date prior to 1970-01-01 will return an error.
-///
+/// Returns InvalidYear if the represented instant precedes the UTC epoch.
 pub fn timestamp(self: DateTime) Error!u64 {
     try self.is_valid();
 
-    if (self.year < 1970) return error.InvalidYear;
+    if (self.year < calendar_start_year) return error.InvalidYear;
 
     const leap_year = is_leap_year(self.year);
 
-    // First computer number of days since 1970-01-01
-    var result: u64 = @as(u64, self.year - 1970) * 365;
+    // Count the days since the start of the local calendar.
+    var result: u64 = @as(u64, self.year - calendar_start_year) * 365;
 
     // Add leap years
-    for (1970..self.year) |y| {
+    for (calendar_start_year..self.year) |y| {
         if (is_leap_year(@intCast(y))) {
             result += 1;
         }
@@ -524,39 +536,23 @@ pub fn timestamp(self: DateTime) Error!u64 {
     result *= 1_000;
     result += @as(u64, self.millisecond);
 
-    // Subtract the timezone offset checking for underflow.
-
-    const tz_offset = self.timezone.offset(.UTC);
-
-    if (tz_offset > 0) {
-        if (result < @abs(tz_offset)) return error.InvalidYear;
-        result -= @abs(tz_offset);
-    } else {
-        result += @abs(tz_offset);
-    }
-
-    return result;
+    return shift_timestamp(result, self.timezone.offset(.UTC) - epoch_from_calendar_start) orelse error.InvalidYear;
 }
 
-/// Offset the DateTime by a number of milliseconds
+/// Shift the instant by a number of milliseconds and keep its timezone.
+/// Returns InvalidOffset if the result precedes the UTC epoch or exceeds the local calendar range.
 pub fn offset(self: DateTime, offset_ms: i64) Error!DateTime {
     if (offset_ms == 0) return self;
 
-    var t = try self.timestamp();
-    if (-offset_ms > t) return error.InvalidOffset;
-    t += @intCast(offset_ms);
-
-    return DateTime.from_timestamp(t);
+    const t = try self.timestamp();
+    const shifted = shift_timestamp(t, offset_ms) orelse return error.InvalidOffset;
+    return from_timestamp_in_timezone(shifted, self.timezone) orelse error.InvalidOffset;
 }
 
-/// Convert a DateTime to a different timezone
+/// Represent the same instant in another timezone.
 pub fn to_timezone(self: DateTime, tz: Timezone) Error!DateTime {
-    const delta = tz.offset(self.timezone);
-    var result = try self.offset(-delta);
-
-    result.timezone = tz;
-
-    return result;
+    if (self.timezone == tz) return self;
+    return from_timestamp_in_timezone(try self.timestamp(), tz) orelse error.InvalidOffset;
 }
 
 /// Compute the day of the week for a given date
@@ -575,11 +571,17 @@ pub fn day_of_week(self: DateTime) DayOfWeek {
     var dow: i32 = (13 * (m + 1) / 5) + y + (y / 4) + (c / 4) + self.day;
     dow -= 2 * c;
 
-    return @fromBackingInt(@intCast(@mod(dow, 7) - 1));
+    return @fromBackingInt(@intCast(@mod(dow - 1, 7)));
 }
 
-/// Convert the DateTime to an ISO 8601 string.
+const max_four_digit_year = 9999;
+const first_five_digit_utc_timestamp = 253_402_300_800_000; // 10000-01-01 00:00:00 UTC
+
+/// Convert the DateTime to an ISO 8601 string with a four-digit local year.
+/// Returns InvalidYear when the local year exceeds 9999.
 pub fn to_iso_8601(self: DateTime, out_string: []u8) !usize {
+    if (self.year > max_four_digit_year) return error.InvalidYear;
+
     if (self.timezone != .UTC) {
         if (self.millisecond == 0) {
             return try self.to_string(out_string, "%Y-%m-%dT%H:%M:%S%z", null);
@@ -596,17 +598,25 @@ pub fn to_iso_8601(self: DateTime, out_string: []u8) !usize {
 }
 
 /// Convert the DateTime to an RFC 7231 string in the format
-/// ddd, DD MMM YYYY HH:MM:SS GMT
+/// ddd, DD MMM YYYY HH:MM:SS GMT.
+/// Returns InvalidYear when the UTC year exceeds 9999.
 pub fn to_rfc_7231(self: DateTime, out_string: []u8) !usize {
-    const the_date = if (self.timezone != .UTC)
-        try self.to_timezone(.UTC)
-    else
-        self;
+    var utc_date = self;
+    if (self.timezone != .UTC) {
+        const utc_timestamp = try self.timestamp();
+        if (utc_timestamp >= first_five_digit_utc_timestamp) return error.InvalidYear;
+        utc_date = from_timestamp(utc_timestamp);
+    } else if (self.year > max_four_digit_year) {
+        return error.InvalidYear;
+    }
 
-    return try the_date.to_string(out_string, "%a, %d %b %Y %H:%M:%S GMT", null);
+    return try utc_date.to_string(out_string, "%a, %d %b %Y %H:%M:%S GMT", null);
 }
 
 /// Format date time to string:
+///
+/// For %Y, returns NotEnoughSpace if the remaining buffer cannot hold the year
+/// padded to at least four digits, or InvalidYear if the year exceeds 9999.
 ///
 /// Format characters:
 ///
@@ -624,7 +634,7 @@ pub fn to_rfc_7231(self: DateTime, out_string: []u8) !usize {
 ///
 /// %y    Year without century as a zero-padded decimal number.      00, 01, ..., 99
 /// %-y   Year without century as a decimal number.                  0, 1, ..., 99
-/// %Y    Year with century as a decimal number.                     2013, 2019 etc.
+/// %Y    Four-digit year as a zero-padded decimal number.          0000, ..., 9999
 ///
 /// %H    Hour (24-hour clock) as a zero-padded decimal number.      00, 01, ..., 23
 /// %-H   Hour (24-hour clock) as a decimal number.                  0, 1, ..., 23
@@ -696,7 +706,9 @@ pub fn to_string(self: DateTime, out_string: []u8, format: []const u8, localizat
                     i += int_to_string_padded(out_string[i..], self.year % 100, 2);
                 },
                 'Y' => {
-                    if (i + 4 > out_string.len) return error.NotEnoughSpace;
+                    const digits: usize = if (self.year > max_four_digit_year) 5 else 4;
+                    if (out_string.len - i < digits) return error.NotEnoughSpace;
+                    if (digits > 4) return error.InvalidYear;
                     i += int_to_string_padded(out_string[i..], self.year, 4);
                 },
                 'H' => {
@@ -940,4 +952,165 @@ test "Boundary Conditions - Feb/Mar - Leap Year" {
     try std.testing.expect(dt.millisecond == 0);
 
     try std.testing.expect(try dt.timestamp() == ts + 1 + 24 * 60 * 60 * 1000);
+}
+
+test "from_timestamp handles the last day of a leap year" {
+    const last_day: DateTime = .{
+        .year = 2024,
+        .month = 12,
+        .day = 31,
+        .hour = 23,
+        .minute = 59,
+        .second = 59,
+        .millisecond = 999,
+    };
+    const ts = try last_day.timestamp();
+    try std.testing.expectEqual(last_day, DateTime.from_timestamp(ts));
+    const next = DateTime.from_timestamp(ts + 1);
+    try std.testing.expectEqual(2025, next.year);
+    try std.testing.expectEqual(1, next.month);
+    try std.testing.expectEqual(1, next.day);
+}
+
+test "from_timestamp handles the full year range" {
+    const year_4096: DateTime = .{
+        .year = 4096,
+        .month = 1,
+        .day = 1,
+        .hour = 0,
+        .minute = 0,
+        .second = 0,
+        .millisecond = 0,
+    };
+    try std.testing.expectEqual(year_4096, DateTime.from_timestamp(try year_4096.timestamp()));
+
+    const last: DateTime = .{
+        .year = std.math.maxInt(u16),
+        .month = 12,
+        .day = 31,
+        .hour = 23,
+        .minute = 59,
+        .second = 59,
+        .millisecond = 999,
+    };
+    const ts = try last.timestamp();
+    try std.testing.expectEqual(last, DateTime.from_timestamp(ts));
+    try std.testing.expectEqual(last, DateTime.from_timestamp(ts + 1));
+    try std.testing.expectEqual(last, DateTime.from_timestamp(std.math.maxInt(u64)));
+}
+
+test "offset checks negative offsets and both calendar bounds" {
+    const dt = DateTime.from_timestamp(1000);
+    try std.testing.expectEqual(DateTime.from_timestamp(1), try dt.offset(-999));
+    try std.testing.expectEqual(DateTime.from_timestamp(0), try dt.offset(-1000));
+    try std.testing.expectError(error.InvalidOffset, dt.offset(-1001));
+    try std.testing.expectError(error.InvalidOffset, dt.offset(std.math.minInt(i64)));
+    try std.testing.expectError(error.InvalidOffset, dt.offset(std.math.maxInt(i64)));
+}
+
+test "timezone conversion preserves the instant and HTTP date" {
+    const utc = DateTime.from_timestamp(1_704_715_200_000); // 2024-01-08 12:00 UTC
+    const east = try Timezone.from_string("+02:00");
+    const west = try Timezone.from_string("-05:30");
+
+    const local = try utc.to_timezone(east);
+    try std.testing.expectEqual(14, local.hour);
+    try std.testing.expectEqual(utc, try local.to_timezone(.UTC));
+    try std.testing.expectEqual(try utc.timestamp(), try local.timestamp());
+    const other = try local.to_timezone(west);
+    try std.testing.expectEqual(6, other.hour);
+    try std.testing.expectEqual(30, other.minute);
+    try std.testing.expectEqual(try utc.timestamp(), try other.timestamp());
+
+    var buffer: [29]u8 = undefined;
+    const len = try local.to_rfc_7231(&buffer);
+    try std.testing.expectEqualStrings("Mon, 08 Jan 2024 12:00:00 GMT", buffer[0..len]);
+}
+
+test "negative offsets preserve the source timezone" {
+    const ts = 1_704_715_200_000;
+    const east = try Timezone.from_string("+02:00");
+    const local = try DateTime.from_timestamp(ts).to_timezone(east);
+    const shifted = try local.offset(-3 * 60 * 60 * 1000);
+
+    try std.testing.expectEqual(east, shifted.timezone);
+    try std.testing.expectEqual(11, shifted.hour);
+    try std.testing.expectEqual(ts - 3 * 60 * 60 * 1000, try shifted.timestamp());
+}
+
+test "timezone conversion crosses the local epoch boundary" {
+    const west = try Timezone.from_string("-05:30");
+    const epoch = DateTime.from_timestamp(0);
+    const local = try epoch.to_timezone(west);
+    try std.testing.expectEqual(1969, local.year);
+    try std.testing.expectEqual(12, local.month);
+    try std.testing.expectEqual(31, local.day);
+    try std.testing.expectEqual(18, local.hour);
+    try std.testing.expectEqual(30, local.minute);
+    try std.testing.expectEqual(0, try local.timestamp());
+    try std.testing.expectEqual(epoch, try local.to_timezone(.UTC));
+    try std.testing.expectError(error.InvalidOffset, local.offset(-1));
+}
+
+test "day of week and HTTP date handle Saturday" {
+    const utc = DateTime.from_timestamp(1_704_542_400_000); // 2024-01-06 12:00 UTC
+    try std.testing.expectEqual(.Saturday, utc.day_of_week());
+
+    var buffer: [29]u8 = undefined;
+    const len = try utc.to_rfc_7231(&buffer);
+    try std.testing.expectEqualStrings("Sat, 06 Jan 2024 12:00:00 GMT", buffer[0..len]);
+}
+
+test "strftime rejects years wider than four digits" {
+    const year_10000 = DateTime.from_timestamp(253_402_300_800_000);
+    try std.testing.expectEqual(10000, year_10000.year);
+
+    var buffer: [5]u8 = undefined;
+    try std.testing.expectError(error.NotEnoughSpace, year_10000.to_string(buffer[0..4], "%Y", null));
+    try std.testing.expectError(error.InvalidYear, year_10000.to_string(&buffer, "%Y", null));
+
+    const year_9999 = DateTime.from_timestamp(253_402_300_799_999);
+    const len = try year_9999.to_string(buffer[0..4], "%Y", null);
+    try std.testing.expectEqualStrings("9999", buffer[0..len]);
+}
+
+test "HTTP date rejects wide years in UTC" {
+    const year_10000 = DateTime.from_timestamp(253_402_300_800_000);
+    const west = try Timezone.from_string("-02:00");
+    const east = try Timezone.from_string("+02:00");
+    var buffer: [40]u8 = undefined;
+    try std.testing.expectError(error.InvalidYear, year_10000.to_rfc_7231(&buffer));
+    const local_9999 = try year_10000.to_timezone(west);
+    try std.testing.expectEqual(9999, local_9999.year);
+    try std.testing.expectError(error.InvalidYear, local_9999.to_rfc_7231(&buffer));
+
+    const local_65535: DateTime = .{
+        .year = 65535,
+        .month = 12,
+        .day = 31,
+        .hour = 23,
+        .minute = 0,
+        .second = 0,
+        .millisecond = 0,
+        .timezone = west,
+    };
+    try std.testing.expectError(error.InvalidYear, local_65535.to_rfc_7231(&buffer));
+
+    const year_9999 = DateTime.from_timestamp(253_402_300_799_999);
+    const local_10000 = try year_9999.to_timezone(east);
+    try std.testing.expectEqual(10000, local_10000.year);
+    const len = try local_10000.to_rfc_7231(&buffer);
+    try std.testing.expectEqualStrings("Fri, 31 Dec 9999 23:59:59 GMT", buffer[0..len]);
+}
+
+test "ISO 8601 rejects wide local years" {
+    const year_10000 = DateTime.from_timestamp(253_402_300_800_000);
+    var buffer: [40]u8 = undefined;
+    try std.testing.expectError(error.InvalidYear, year_10000.to_iso_8601(&buffer));
+
+    const year_9999 = DateTime.from_timestamp(253_402_300_799_999);
+    const local_10000 = try year_9999.to_timezone(try Timezone.from_string("+02:00"));
+    try std.testing.expectError(error.InvalidYear, local_10000.to_iso_8601(&buffer));
+    const len = try year_9999.to_iso_8601(&buffer);
+    try std.testing.expectEqualStrings("9999-12-31T23:59:59.999Z", buffer[0..len]);
 }

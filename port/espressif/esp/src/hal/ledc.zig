@@ -1,3 +1,4 @@
+const shared = @import("shared-registers");
 const std = @import("std");
 const microzig = @import("microzig");
 const LEDC = microzig.chip.peripherals.LEDC;
@@ -21,7 +22,7 @@ pub fn apply(clock_source: ClockSource) void {
 /// Timers configuration is specific to a clock source. If changed, all active
 /// timers must be reconfigured.
 pub fn set_clock_source(clock_source: ClockSource) void {
-    LEDC.CONF.modify(.{
+    shared.guarded_modify(microzig.interrupt, &LEDC.CONF, .{
         .APB_CLK_SEL = @backingInt(clock_source),
     });
 }
@@ -198,10 +199,10 @@ pub const Channel = enum(u2) {
         regs.duty.write(.{ .DUTY_LSCH0 = @as(u19, starting_duty) << 4 });
 
         switch (chan) {
-            .channel0 => LEDC.INT_CLR.modify(.{ .DUTY_CHNG_END_LSCH0_INT_CLR = 1 }),
-            .channel1 => LEDC.INT_CLR.modify(.{ .DUTY_CHNG_END_LSCH1_INT_CLR = 1 }),
-            .channel2 => LEDC.INT_CLR.modify(.{ .DUTY_CHNG_END_LSCH2_INT_CLR = 1 }),
-            .channel3 => LEDC.INT_CLR.modify(.{ .DUTY_CHNG_END_LSCH3_INT_CLR = 1 }),
+            .channel0 => LEDC.INT_CLR.write(.{ .DUTY_CHNG_END_LSCH0_INT_CLR = 1 }),
+            .channel1 => LEDC.INT_CLR.write(.{ .DUTY_CHNG_END_LSCH1_INT_CLR = 1 }),
+            .channel2 => LEDC.INT_CLR.write(.{ .DUTY_CHNG_END_LSCH2_INT_CLR = 1 }),
+            .channel3 => LEDC.INT_CLR.write(.{ .DUTY_CHNG_END_LSCH3_INT_CLR = 1 }),
         }
 
         regs.conf1.write(.{

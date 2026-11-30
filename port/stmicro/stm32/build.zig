@@ -87,12 +87,8 @@ pub fn init(dep: *std.Build.Dependency) ?Self {
 pub fn build(b: *std.Build) !void {
     const generate = b.option(bool, "generate", "") orelse false;
     if (generate) {
-        const stm32_data_generated = try b.dependencyLazy("stm32-data-generated", .{});
-
-        const generate_optimize: std.lang.Optimize = .safe;
-        const regz_dep = b.dependency("microzig/tools/regz", .{
-            .optimize = generate_optimize,
-        });
+        const data = try b.dependencyLazy("stm32-data-generated", .{});
+        const regz_dep = b.dependency("microzig/tools/regz", .{ .optimize = .safe });
         const regz = regz_dep.module("regz");
 
         const generate_exe = b.addExecutable(.{
@@ -100,16 +96,193 @@ pub fn build(b: *std.Build) !void {
             .root_module = b.createModule(.{
                 .root_source_file = b.path("src/generate.zig"),
                 .target = b.graph.host,
-                .optimize = generate_optimize,
+                .optimize = .safe,
             }),
         });
         generate_exe.root_module.addImport("regz", regz);
 
         const generate_run = b.addRunArtifact(generate_exe);
-        generate_run.addFileArg(stm32_data_generated.path("."));
+        generate_run.addFileArg(data.path("."));
 
         b.getInstallStep().dependOn(&generate_run.step);
     }
 
-    _ = b.step("test", "Run platform agnostic unit tests");
+    const test_step = b.step("test", "Run platform agnostic unit tests");
+
+    const core_source = "../../../core/src/microzig.zig";
+    const drivers_source = "../../../drivers/src/root.zig";
+    // The published port omits core and drivers.
+    if (!try have_checkout_sources(b, &.{ core_source, drivers_source })) return;
+
+    const host = b.graph.host;
+    const core = b.createModule(.{ .root_source_file = b.path(core_source), .target = host });
+    const drivers = b.createModule(.{ .root_source_file = b.path(drivers_source), .target = host });
+    const data = try b.dependencyLazy("stm32-data-generated", .{});
+    const regz = b.dependency("microzig/tools/regz", .{ .optimize = .safe }).artifact("regz");
+
+    add_hal_tests(b, test_step, core, drivers, test_chip_module(b, regz, data, "STM32F303VC"));
+    try add_usb_tests(b, test_step, core, drivers, regz, data);
+}
+
+fn add_hal_tests(
+    b: *std.Build,
+    test_step: *std.Build.Step,
+    core: *std.Build.Module,
+    drivers: *std.Build.Module,
+    chip: *std.Build.Module,
+) void {
+    const sources = b.addWriteFiles();
+    // Keep relative imports between HAL files within the host test module.
+    _ = sources.addCopyDirectory(b.path("src/hals"), "hals", .{});
+    const test_root = sources.add("tests.zig",
+        \\test {
+        \\    _ = @import("hals/STM32F103/drivers.zig");
+        \\    _ = @import("hals/common/i2c_v2.zig");
+        \\    _ = @import("hals/common/spi_v2.zig");
+        \\    _ = @import("hals/common/systick.zig");
+        \\}
+    );
+    // Host tests use real peripheral register layouts and portable drivers.
+    // ARM interrupt instructions and SysTick registers have host stand-ins.
+    const shim = b.createModule(.{ .root_source_file = sources.add("microzig.zig",
+        \\pub const chip = @import("chip");
+        \\pub const config = .{ .chip_name = "STM32F303VC" };
+        \\pub const mmio = @import("core").mmio;
+        \\pub const utilities = @import("core").utilities;
+        \\pub const drivers = @import("drivers");
+        \\pub const interrupt = struct {
+        \\    pub fn enter_critical_section() Section { return .{}; }
+        \\    const Section = struct { pub fn leave(_: Section) void {} };
+        \\};
+        \\pub const cpu = struct {
+        \\    pub const using_ram_vector_table = true;
+        \\    pub var ram_vector_table: struct { SysTick: struct { c: *const fn () callconv(.c) void } } = undefined;
+        \\    pub const peripherals = struct {
+        \\        const Timer = extern struct {
+        \\            CTRL: mmio.Mmio(packed struct(u32) {
+        \\                ENABLE: u1, TICKINT: u1, CLKSOURCE: u1, reserved0: u13 = 0,
+        \\                COUNTFLAG: u1, reserved1: u15 = 0,
+        \\            }),
+        \\            LOAD: mmio.Mmio(packed struct(u32) { RELOAD: u24, reserved0: u8 = 0 }),
+        \\            VAL: mmio.Mmio(packed struct(u32) { CURRENT: u24, reserved0: u8 = 0 }),
+        \\        };
+        \\        var timer: Timer = @import("std").mem.zeroes(Timer);
+        \\        pub const systick: *volatile Timer = &timer;
+        \\    };
+        \\};
+        \\pub const hal = struct {
+        \\    pub fn get_sys_clk() u32 { return 48_000_000; }
+        \\    pub fn get_systick_clk() u32 { return 48_000_000; }
+        \\};
+    ) });
+    chip.addImport("microzig", shim);
+    shim.addImport("chip", chip);
+    shim.addImport("core", core);
+    shim.addImport("drivers", drivers);
+
+    const tests = b.addTest(.{
+        .name = "stm32-hal",
+        .root_module = b.createModule(.{
+            .root_source_file = test_root,
+            .target = b.graph.host,
+            .imports = &.{.{ .name = "microzig", .module = shim }},
+        }),
+    });
+    test_step.dependOn(&b.addRunArtifact(tests).step);
+}
+
+fn add_usb_tests(
+    b: *std.Build,
+    test_step: *std.Build.Step,
+    core: *std.Build.Module,
+    drivers: *std.Build.Module,
+    regz: *std.Build.Step.Compile,
+    data: *std.Build.Dependency,
+) !void {
+    const examples_dir = "../../../examples/stmicro/stm32/src/stm32f1xx/";
+    const cdc_source = examples_dir ++ "usb_cdc.zig";
+    const hid_source = examples_dir ++ "usb_hid.zig";
+
+    // The USB suites additionally use both example sources from the checkout.
+    if (!try have_checkout_sources(b, &.{ cdc_source, hid_source })) return;
+
+    const host = b.graph.host;
+    const chip = test_chip_module(b, regz, data, "STM32F103C8");
+    const usb_dir = "src/hals/STM32F103/usb_internals/";
+    const ll = b.createModule(.{
+        .root_source_file = b.path(usb_dir ++ "usb_ll.zig"),
+        .target = host,
+    });
+    const test_microzig = b.createModule(.{
+        .root_source_file = b.path(usb_dir ++ "usb_test_microzig.zig"),
+        .target = host,
+        .imports = &.{
+            .{ .name = "chip", .module = chip },
+            .{ .name = "core_support", .module = core },
+            .{ .name = "drivers", .module = drivers },
+            .{ .name = "usb_ll", .module = ll },
+        },
+    });
+    chip.addImport("microzig", test_microzig);
+    ll.addImport("microzig", test_microzig);
+
+    const ll_tests = b.addTest(.{ .name = "stm32f103-usb-ll", .root_module = ll });
+    test_step.dependOn(&b.addRunArtifact(ll_tests).step);
+    inline for (.{ .{ "cdc", cdc_source }, .{ "hid", hid_source } }) |entry| {
+        const example_tests = b.addTest(.{
+            .name = "stm32f103-usb-" ++ entry[0],
+            .root_module = b.createModule(.{
+                .root_source_file = b.path(entry[1]),
+                .target = host,
+                .imports = &.{.{ .name = "microzig", .module = test_microzig }},
+            }),
+        });
+        test_step.dependOn(&b.addRunArtifact(example_tests).step);
+    }
+}
+
+fn test_chip_module(
+    b: *std.Build,
+    regz: *std.Build.Step.Compile,
+    data: *std.Build.Dependency,
+    device: []const u8,
+) *std.Build.Module {
+    const generate_chip = b.addRunArtifact(regz);
+    generate_chip.addArgs(&.{ "--format", "embassy", "--output_path" });
+    const chip_dir = generate_chip.addOutputDirectoryArg("chips");
+    generate_chip.addArgs(&.{ "--device", device });
+    generate_chip.addDirectoryArg(data.path("."));
+    return b.createModule(.{
+        .root_source_file = chip_dir.path(b, b.fmt("{s}.zig", .{device})),
+        .target = b.graph.host,
+    });
+}
+
+fn have_checkout_sources(b: *std.Build, checkout_sources: []const []const u8) !bool {
+    for (checkout_sources) |source| try track_checkout_source(b, source);
+    for (checkout_sources) |source| {
+        const stat = b.root.statFile(b.graph.io, source) catch |err| switch (err) {
+            error.FileNotFound, error.NotDir => return false,
+            else => return err,
+        };
+        if (stat.kind != .file) return false;
+    }
+    return true;
+}
+
+fn track_checkout_source(b: *std.Build, source: []const u8) !void {
+    // Zig's configuration cache can record an existing directory even when
+    // the source or its immediate parent is absent.
+    var path = source;
+    while (std.Io.Dir.path.dirname(path)) |ancestor| {
+        path = ancestor;
+        const stat = b.root.statFile(b.graph.io, ancestor) catch |err| switch (err) {
+            error.FileNotFound, error.NotDir => continue,
+            else => return err,
+        };
+        if (stat.kind != .directory) continue;
+        b.dependOnDirectoryMetadata(b.path(ancestor));
+        return;
+    }
+    return error.FileNotFound;
 }
