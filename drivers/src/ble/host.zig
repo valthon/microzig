@@ -1406,8 +1406,14 @@ pub const Host = struct {
 
     fn guard_frame(self: *Host, frame: *Tx) bool {
         const att_frame = read16(frame.bytes[2..4]) == 4;
-        if (att_frame and self.att_timed_out) return false;
-        if (att_frame and frame.ticket != 0 and frame.bytes[4] == 0x1b and !self.notify_subscribed()) return false;
+        if (att_frame) {
+            if (self.att_timed_out) return false;
+            switch (frame.bytes[4]) {
+                0x1b => if (frame.len < 7 or read16(frame.bytes[5..7]) != gatt.notify_handle or !self.notify_subscribed()) return false,
+                0x1d => return false, // The local CCCD only supports notifications.
+                else => {},
+            }
+        }
         if (!self.link_meets(frame.guard.permission)) {
             self.withheld_protected +%= 1;
             const refusal = frame.guard.refusal orelse return false;
@@ -1496,7 +1502,7 @@ pub const Host = struct {
             try self.send_fixed(4, &.{ 1, data[0], if (data.len >= 3) data[1] else 0, if (data.len >= 3) data[2] else 0, 6 });
         }
     }
-    fn exchange(self: *Host, pdu: []const u8) Error!Response {
+    fn exchange(self: *Host, pdu: []const u8, subscribing_to: ?u16) Error!Response {
         if (self.polling or self.commanding or self.att_pending != null) return error.Busy;
         if (self.connection == null) return error.NoConnection;
         if (self.att_timed_out) return error.Timeout;
@@ -1505,12 +1511,16 @@ pub const Host = struct {
         const deadline = self.now() + att_timeout_ms;
         try self.queue_frame(4, pdu, .{}, false, ticket);
         self.att_pending = pdu[0];
+        if (subscribing_to) |handle| {
+            self.peer_notify = handle;
+            self.notifications = 0;
+        }
         defer {
             self.remove_ticket(ticket);
             self.att_pending = null;
             self.att_reply = null;
         }
-        errdefer if (self.connection_epoch == epoch and self.accepted_ticket == ticket) {
+        errdefer if (self.connection_epoch == epoch and self.accepted_ticket == ticket and self.att_reply == null) {
             self.att_timed_out = true;
         };
         self.last_att_error = 0;
@@ -1537,13 +1547,13 @@ pub const Host = struct {
         if (!try self.wait_frame(ticket, epoch, deadline, false)) return error.Disconnected;
     }
 
-    fn request(self: *Host, data: []const u8) Error!Response {
-        const response = try self.exchange(data);
+    fn request(self: *Host, data: []const u8, subscribing_to: ?u16) Error!Response {
+        const response = try self.exchange(data, subscribing_to);
         if (response.bytes[0] == 1) return error.AttError;
         return response;
     }
     pub fn read(self: *Host, handle: u16, out: []u8) Error!usize {
-        const response = try self.request(&.{ 0x0a, @truncate(handle), @truncate(handle >> 8) });
+        const response = try self.request(&.{ 0x0a, @truncate(handle), @truncate(handle >> 8) }, null);
         const len = @as(usize, response.len) - 1;
         if (len > out.len) return error.NoBuffer;
         @memcpy(out[0..len], response.bytes[1..][0..len]);
@@ -1555,17 +1565,17 @@ pub const Host = struct {
         pdu[0] = if (without_response) 0x52 else 0x12;
         write16(pdu[1..3], handle);
         @memcpy(pdu[3..][0..value.len], value);
-        if (without_response) try self.write_command(pdu[0 .. value.len + 3]) else {
-            const response = try self.request(pdu[0 .. value.len + 3]);
-            if (response.len != 1) return error.InvalidPacket;
-        }
+        if (without_response) try self.write_command(pdu[0 .. value.len + 3]) else try self.write_request(pdu[0 .. value.len + 3], null);
+    }
+
+    fn write_request(self: *Host, pdu: []const u8, subscribing_to: ?u16) Error!void {
+        const response = try self.request(pdu, subscribing_to);
+        if (response.len != 1) return error.InvalidPacket;
     }
     pub fn subscribe(self: *Host, peer: Peer) Error!void {
         if (self.polling or self.commanding) return error.Busy;
         if (peer.notify == 0 or peer.cccd == 0) return error.NotFound;
-        self.peer_notify = peer.notify;
-        self.notifications = 0;
-        try self.write(peer.cccd, &.{ 1, 0 }, false);
+        try self.write_request(&.{ 0x12, @truncate(peer.cccd), @truncate(peer.cccd >> 8), 1, 0 }, peer.notify);
     }
 
     /// Discover the primary FFF0 service, its 16-bit characteristics, and the
@@ -1574,7 +1584,7 @@ pub const Host = struct {
         var start: u16 = 1;
         var peer: ?Peer = null;
         while (true) {
-            const response = try self.exchange(&.{ 0x10, @truncate(start), @truncate(start >> 8), 0xff, 0xff, 0, 0x28 });
+            const response = try self.exchange(&.{ 0x10, @truncate(start), @truncate(start >> 8), 0xff, 0xff, 0, 0x28 }, null);
             const data = response.data();
             if (data[0] == 1) {
                 if (data[4] != 0x0a) return error.AttError;
@@ -1598,7 +1608,7 @@ pub const Host = struct {
         var notify_end = result.service_end;
         var last_decl: u16 = start - 1;
         while (true) {
-            const response = try self.exchange(&.{ 8, @truncate(start), @truncate(start >> 8), @truncate(result.service_end), @truncate(result.service_end >> 8), 3, 0x28 });
+            const response = try self.exchange(&.{ 8, @truncate(start), @truncate(start >> 8), @truncate(result.service_end), @truncate(result.service_end >> 8), 3, 0x28 }, null);
             const data = response.data();
             if (data[0] == 1) {
                 if (data[4] != 0x0a) return error.AttError;
@@ -1630,7 +1640,7 @@ pub const Host = struct {
         if (result.read_write == 0 or result.notify == 0 or result.notify >= notify_end) return error.NotFound;
         start = result.notify + 1;
         while (start <= notify_end) {
-            const response = try self.exchange(&.{ 4, @truncate(start), @truncate(start >> 8), @truncate(notify_end), @truncate(notify_end >> 8) });
+            const response = try self.exchange(&.{ 4, @truncate(start), @truncate(start >> 8), @truncate(notify_end), @truncate(notify_end >> 8) }, null);
             const data = response.data();
             if (data[0] == 1) {
                 if (data[4] != 0x0a) return error.AttError;
@@ -1712,6 +1722,7 @@ const Fixture = struct {
     receive_error: ?HCI_Transport.Error = null,
     receive_error_after: usize = 0,
     on_command: ?*const fn (*Fixture, []const u8) HCI_Transport.Error!bool = null,
+    before_acl: ?*const fn (*Fixture, []const u8) HCI_Transport.Error!void = null,
     command_trace: [64]u16 = undefined,
     scan_address_type: u8 = 0,
     adv_address_type: u8 = 0,
@@ -1872,6 +1883,7 @@ const Fixture = struct {
     }
     fn send_acl(context: *anyopaque, data: []const u8) HCI_Transport.Error!void {
         const self: *Fixture = @ptrCast(@alignCast(context));
+        if (self.before_acl) |check| try check(self, data);
         if (self.acl_error) |err| {
             self.acl_error = null;
             return err;
@@ -2155,6 +2167,11 @@ test "client write command is response-free and subscribe uses the discovered CC
     try host.subscribe(.{ .service_start = 0x20, .service_end = 0x2f, .notify = 0x26, .cccd = 0x28 });
     try std.testing.expectEqualSlices(u8, &.{ 0x12, 0x28, 0, 1, 0 }, fixture.captured[8..fixture.captured_len]);
     try std.testing.expectEqual(@as(u16, 0x26), host.peer_notify);
+    host.notifications = 1;
+    while (host.tx_room(false)) try host.queue_frame(4, &.{ 0x52, 0x22, 0, 'x' }, .{}, false, 0);
+    try std.testing.expectError(error.NoBuffer, host.subscribe(.{ .service_start = 4, .service_end = 9, .notify = 8, .cccd = 9 }));
+    try std.testing.expectEqual(@as(u16, 0x26), host.peer_notify);
+    try std.testing.expectEqual(@as(u32, 1), host.notifications);
 }
 
 test "a write response after two seconds still completes the ATT transaction" {
@@ -2595,6 +2612,8 @@ test "host: a protected notification loses its encryption while queued and is dr
     host.connection = 7;
     host.acl_capacity = 1;
     host.acl_credits = 0;
+    host.server = try gatt.Server.init("test");
+    host.server.?.subscribed = true;
     host.on_att_packet = TxTrace.packet;
     TxTrace.count = 0;
     host.security = smp.Session.init(UnusedCrypto.config, false, @splat(0), test_bond.peer);
@@ -3218,6 +3237,27 @@ fn pending_pairing(central: bool, fixture: *Fixture) !Host {
     return host;
 }
 
+test "host: a full SMP queue leaves either security start idle and retryable" {
+    for ([_]bool{ false, true }) |central| {
+        var fixture: Fixture = .{};
+        var host = try pending_pairing(central, &fixture);
+        const session = &host.security.?;
+        const deadline = session.deadline;
+        for (0..session.queue.len) |_| try session.receive(&.{0xff}, fixture.clock_ms);
+
+        try std.testing.expectError(error.NoBuffer, host.start_security());
+        try std.testing.expect(!session.active());
+        try std.testing.expectEqual(deadline, session.deadline);
+        try std.testing.expectEqual(session.queue.len, session.queued);
+
+        try std.testing.expectEqual(@as(u8, 5), session.pop().?.bytes[0]);
+        try host.start_security();
+        try std.testing.expect(session.active());
+        try std.testing.expectEqual(fixture.clock_ms + 30_000, session.deadline);
+        try std.testing.expectEqual(@as(u8, if (central) 1 else 0x0b), session.queue[session.queued - 1].bytes[0]);
+    }
+}
+
 test "host: zero ACL credit then credit on a later poll sends the request once" {
     var fixture: Fixture = .{ .capture_only = true };
     var host = try pending_pairing(true, &fixture);
@@ -3338,6 +3378,41 @@ test "host: a full run of notifications still leaves room for an ATT response" {
     try std.testing.expectEqual(@as(u8, 0x0b), host.tx[host.tx_count - 1].bytes[4]);
 }
 
+test "host: queued notifications and indications require the current subscription at first fragment" {
+    for ([_]bool{ false, true }) |periodic| {
+        var fixture: Fixture = .{ .capture_only = true, .capture_ack = false };
+        var host = try pending_pairing(false, &fixture);
+        host.server = try gatt.Server.init("test");
+        try fixture.acl_response(&.{ 0x52, gatt.cccd_handle, 0, 1, 0 }, false);
+        try host.poll(0);
+        fixture.clock_ms += 1000;
+
+        if (periodic) {
+            try host.tick();
+            try std.testing.expectEqual(@as(u4, 1), host.tx_count);
+        }
+        try fixture.acl_response(&.{ 0x12, gatt.cccd_handle, 0, 0, 0 }, false);
+        try fixture.enqueue(.event, &test_credit);
+        if (periodic) try host.poll(0) else try std.testing.expect(!try host.notify());
+        try host.poll(0);
+
+        try std.testing.expectEqual(@as(usize, 1), fixture.fragment_count);
+        try std.testing.expectEqual(@as(u8, 0x13), fixture.captured[8]);
+        try std.testing.expectEqual(@as(u4, 0), host.tx_count);
+    }
+
+    var fixture: Fixture = .{ .capture_only = true, .capture_ack = false };
+    var host = try pending_pairing(false, &fixture);
+    host.server = try gatt.Server.init("test");
+    host.server.?.subscribed = true;
+    // The server's notification subscription cannot authorize an indication.
+    try host.queue_frame(4, &.{ 0x1d, gatt.notify_handle, 0, 'x' }, .{}, false, 0);
+    try fixture.enqueue(.event, &test_credit);
+    try host.poll(0);
+    try std.testing.expectEqual(@as(usize, 0), fixture.fragment_count);
+    try std.testing.expectEqual(@as(u4, 0), host.tx_count);
+}
+
 test "host: write without response waits for its frame and gives back-pressure" {
     var fixture: Fixture = .{ .capture_only = true, .capture_ack = false };
     var host = try pending_pairing(true, &fixture);
@@ -3403,6 +3478,46 @@ test "host: an ATT exchange left early after its request went out times the bear
     try std.testing.expectError(error.Timeout, host.write(1, "x", false));
     try std.testing.expectEqual(@as(usize, 1), fixture.fragment_count);
     try std.testing.expectEqual(@as(usize, 2), fixture.delivered);
+}
+
+test "host: a recorded ATT reply keeps the bearer usable after a transport failure in the same pass" {
+    const Confirmation = struct {
+        fn send(fixture: *Fixture, data: []const u8) HCI_Transport.Error!void {
+            if (data.len != 9 or data[8] != 0x1e) return;
+            // Keep the indication confirmation queued until the ATT reply arrives.
+            if (fixture.delivered == 1) return error.Busy;
+            fixture.before_acl = null;
+            return error.TransportFailed;
+        }
+    };
+    const Exchange = enum { read, write, discover, subscribe };
+    for ([_]Exchange{ .read, .write, .discover, .subscribe }) |operation| {
+        var fixture: Fixture = .{ .capture_only = true, .capture_ack = false, .before_acl = Confirmation.send };
+        var host = try pending_pairing(true, &fixture);
+        host.acl_capacity = 2;
+        host.acl_credits = 2;
+        try fixture.acl_response(&.{ 0x1d, 8, 0 }, false);
+        try fixture.acl_response(switch (operation) {
+            .read => &.{ 0x0b, 'A' },
+            .write, .subscribe => &.{0x13},
+            .discover => &.{ 0x11, 6, 4, 0, 9, 0, 0xf0, 0xff },
+        }, false);
+
+        var value: [1]u8 = undefined;
+        switch (operation) {
+            .read => try std.testing.expectError(error.TransportFailed, host.read(1, &value)),
+            .write => try std.testing.expectError(error.TransportFailed, host.write(1, "x", false)),
+            .discover => try std.testing.expectError(error.TransportFailed, host.discover()),
+            .subscribe => try std.testing.expectError(error.TransportFailed, host.subscribe(.{ .service_start = 4, .service_end = 9, .notify = 8, .cccd = 9 })),
+        }
+        try std.testing.expectEqual(@as(usize, 2), fixture.delivered);
+        try fixture.enqueue(.event, &test_credit);
+        try fixture.acl_response(&.{ 0x0b, 'B' }, false);
+        try std.testing.expectEqual(@as(usize, 1), try host.read(1, &value));
+        try std.testing.expectEqualStrings("B", &value);
+        try std.testing.expectEqual(@as(usize, 3), fixture.fragment_count);
+        try std.testing.expectEqual(@as(u8, 0x1e), fixture.fragments[1][8]);
+    }
 }
 
 test "host: a number of completed packets event with one bad entry changes no credit" {
