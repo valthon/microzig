@@ -4,12 +4,20 @@ const time = @import("time.zig");
 const enums = @import("../common/enums.zig");
 
 const I2C_Peripheral = microzig.chip.types.peripherals.i2c_v1.I2C;
+const Control = @FieldType(I2C_Peripheral, "CR1").underlying_type;
 const DUTY = microzig.chip.types.peripherals.i2c_v1.DUTY;
 const F_S = microzig.chip.types.peripherals.i2c_v1.F_S;
 const mdf = microzig.drivers;
 const drivers = mdf.base;
 const Duration = mdf.time.Duration;
-const Deadline = mdf.time.Deadline;
+const PollDeadline = @import("../common/systick.zig").PollDeadline;
+
+const default_timeout_us = 100_000;
+const recovery_timeout_us = 5_000;
+
+fn now_us() u64 {
+    return time.get_time_since_boot().to_us();
+}
 
 pub const Mode = enum {
     standard,
@@ -228,106 +236,200 @@ pub const I2C = struct {
 
     fn reset(i2c: *const I2C) void {
         const regs = i2c.regs;
-        regs.CR1.modify(.{ .SWRST = 1 });
-        regs.CR1.modify(.{ .SWRST = 0 });
+        // RM0008 §26.6.1 and ES096 §2.8.4. Assert SWRST without
+        // writing back a pending START or STOP request.
+        regs.CR1.write(std.mem.zeroInit(Control, .{ .SWRST = 1 }));
+        regs.CR1.write(std.mem.zeroes(Control));
     }
 
-    fn check_error(i2c: *const I2C, deadline: Deadline) Error!void {
+    fn reset_after_failure(i2c: *const I2C, idle_control: Control) void {
         const regs = i2c.regs;
-        const status = regs.SR1.read();
+        const control2 = regs.CR2.read();
+        var own_address = regs.OAR1.read();
+        // RM0008 §26.6.3 requires bit 14 to be written as one.
+        own_address.reserved15 |= 1 << 4;
+        const second_address = regs.OAR2.read();
+        const clock_control = regs.CCR.read();
+        const rise_time = regs.TRISE.read();
 
-        var io_err: ?Error = null;
+        i2c.reset();
+        regs.CR2.write(control2);
+        regs.OAR1.write(own_address);
+        regs.OAR2.write(second_address);
+        regs.CCR.write(clock_control);
+        regs.TRISE.write(rise_time);
+        regs.CR1.write(idle_control);
+    }
 
-        if (status.AF == 1) {
-            io_err = Error.NoAcknowledge;
-        } else if (status.ARLO == 1) {
-            io_err = Error.ArbitrationLoss;
-        } else if (status.BERR == 1) {
-            io_err = Error.BusError;
-        } else if (status.TIMEOUT == 1) {
-            io_err = Error.BusTimeout;
-        } else if (deadline.is_reached_by(time.get_time_since_boot())) {
-            io_err = Error.Timeout;
+    fn status_error(status: @FieldType(I2C_Peripheral, "SR1").underlying_type) ?Error {
+        if (status.AF == 1) return error.NoAcknowledge;
+        if (status.ARLO == 1) return error.ArbitrationLoss;
+        if (status.BERR == 1) return error.BusError;
+        if (status.TIMEOUT == 1) return error.BusTimeout;
+        return null;
+    }
+
+    fn wait(regs: anytype, comptime flag: []const u8, deadline: *PollDeadline, comptime clock: fn () u64) Error!void {
+        while (true) {
+            const status = regs.SR1.read();
+            if (deadline.expired(clock())) return error.Timeout;
+            if (status_error(status)) |err| return err;
+            if (@field(status, flag) == 1) return;
         }
+    }
 
-        //generate a stop condition if there is an error
-        //if stop condition is not generated in time, i2c bus need to be reset
-        if (io_err) |err| {
-            switch (err) {
-                error.Timeout => {},
-                else => try i2c.STOP(deadline),
+    fn retire_failed_receive(i2c: anytype, err: Error, idle_control: Control, stop_requested: bool) Error {
+        defer clear_status_errors(i2c.regs);
+        abort_receive(i2c.regs, err == error.ArbitrationLoss, stop_requested) catch |recovery_err| {
+            if (i2c.regs.SR1.read().ARLO == 1) {
+                drain_receive(i2c.regs);
+            } else {
+                i2c.reset_after_failure(idle_control);
+                std.log.warn("STM32F103 I2C recovery failed ({s}). Peripheral reset.", .{@errorName(recovery_err)});
             }
-            return err;
+        };
+        return err;
+    }
+
+    fn abort_receive(regs: anytype, arbitration_lost: bool, stop_requested: bool) Error!void {
+        var recovery = PollDeadline.init(now_us(), recovery_timeout_us);
+        {
+            const cs = microzig.interrupt.enter_critical_section();
+            defer cs.leave();
+
+            const control = regs.CR1.read();
+            if (arbitration_lost or regs.SR1.read().ARLO == 1) {
+                // RM0008 §26.6.6. ARLO relinquishes master ownership.
+                drain_receive(regs);
+                return;
+            }
+            if (control.START == 1) return error.UnrecoverableError;
+            if (!stop_requested and control.STOP == 0) {
+                // RM0008 §26.3.3 and §26.6.1. ADDR can latch at any time
+                // before SR2 releases SCL, so arm the abort before reading SR2.
+                regs.CR1.modify(.{ .ACK = 0, .POS = .Current, .STOP = 1 });
+                if (regs.SR1.read().ARLO == 0) _ = regs.SR2.read();
+            }
+            // Drain before waiting for STOP so a full receive path cannot
+            // hold SCL low. A pending hardware STOP forbids further CR1 writes.
+            drain_receive(regs);
         }
+        while (true) {
+            const stopping = regs.CR1.read().STOP == 1;
+            if (regs.SR1.read().ARLO == 1) break;
+            if (recovery.expired(now_us())) return error.Timeout;
+            if (!stopping) break;
+        }
+        // STOP can leave a byte that arrived after the first drain.
+        drain_receive(regs);
+    }
+
+    fn drain_receive(regs: anytype) void {
+        // RM0008 §26.3.3 and §26.6.6. DR and the shift register can
+        // contain two unread bytes. Recheck RXNE after each read.
+        for (0..2) |_| {
+            const status = regs.SR1.read();
+            if (status.RXNE == 0 and status.BTF == 0) break;
+            _ = regs.DR.read();
+        }
+    }
+
+    fn retire_failed_write(i2c: *const I2C, err: Error, idle_control: Control) Error {
+        const regs = i2c.regs;
+        defer clear_status_errors(regs);
+        if (err == error.ArbitrationLoss or regs.SR1.read().ARLO == 1) return err;
+
+        abort_write(regs) catch |recovery_err| {
+            if (err != error.Timeout) return error.UnrecoverableError;
+            i2c.reset_after_failure(idle_control);
+            std.log.warn("STM32F103 I2C recovery failed ({s}). Peripheral reset.", .{@errorName(recovery_err)});
+        };
+        return err;
+    }
+
+    fn abort_write(regs: anytype) Error!void {
+        var recovery = PollDeadline.init(now_us(), recovery_timeout_us);
+        {
+            const cs = microzig.interrupt.enter_critical_section();
+            defer cs.leave();
+
+            const control = regs.CR1.read();
+            if (control.START == 1) return error.UnrecoverableError;
+            if (control.STOP == 0 and regs.SR2.read().MSL == 0) return;
+            clear_status_errors(regs);
+            if (control.STOP == 0) request_stop(regs);
+        }
+        try wait_for_stop(regs, &recovery, now_us);
+    }
+
+    fn prepare(i2c: *const I2C) Error!Control {
+        const control = i2c.regs.CR1.read();
+        // RM0008 §26.6.1 forbids modifying CR1 while START or STOP is set.
+        if (control.START == 1 or control.STOP == 1 or i2c.regs.SR2.read().MSL == 1)
+            return error.UnrecoverableError;
+        return control;
     }
 
     pub fn clear_errors(i2c: *const I2C) void {
-        const regs = i2c.regs;
+        clear_status_errors(i2c.regs);
+    }
+
+    fn clear_status_errors(regs: anytype) void {
         regs.SR1.modify(.{
             .AF = 0,
             .ARLO = 0,
             .BERR = 0,
+            .TIMEOUT = 0,
         });
     }
 
-    fn START(i2c: *const I2C, deadline: Deadline) Error!void {
-        const regs = i2c.regs;
-
+    fn START(regs: anytype, deadline: *PollDeadline) Error!void {
         regs.CR1.modify(.{
             .ACK = 1,
             .START = 1,
         });
 
-        //if start condition is not generated in time, i2c bus need to be reset
-        //NOTE: this is a workaround for the errata 2.9.4
-        while (regs.SR1.read().START != 1) {
-            i2c.check_error(deadline) catch return Error.UnrecoverableError;
-        }
+        // Recovery requires a reset if the START request remains pending.
+        try wait(regs, "START", deadline, now_us);
     }
 
-    fn STOP(i2c: *const I2C, deadline: Deadline) Error!void {
-        const regs = i2c.regs;
-
-        //if stop is already set, just wait for it to be cleared
+    fn request_stop(regs: anytype) void {
+        // An already pending STOP does not need another request.
         if (regs.CR1.read().STOP != 1) {
             regs.CR1.modify(.{
                 .ACK = 0,
                 .STOP = 1,
             });
         }
+    }
 
-        //if stop condition is not generated in time, i2c bus need to be reset
-        //if the bus still busy after stop condition, it means that the bus is in an error state, errata: 2.9.7
-        while ((regs.CR1.read().STOP != 0) or i2c.is_busy()) {
-            if (deadline.is_reached_by(time.get_time_since_boot())) {
-                return Error.UnrecoverableError;
-            }
+    fn wait_for_stop(regs: anytype, deadline: *PollDeadline, comptime clock: fn () u64) Error!void {
+        while (true) {
+            // STOPF is a slave flag on F1 (RM0008 §26.6.6). A master
+            // waits for CR1.STOP and BUSY to clear.
+            const bus_error = status_error(regs.SR1.read());
+            const stopped = bus_error == null and regs.CR1.read().STOP == 0 and regs.SR2.read().BUSY == 0;
+            if (deadline.expired(clock())) return error.Timeout;
+            if (bus_error) |err| return err;
+            if (stopped) return;
         }
     }
 
-    fn clear_flags(i2c: *const I2C) void {
-        const regs = i2c.regs;
+    fn clear_addr(regs: anytype) void {
         //clear ADDR register
-        std.mem.doNotOptimizeAway(regs.SR1.raw);
-        std.mem.doNotOptimizeAway(regs.SR2.raw);
+        _ = regs.SR1.read();
+        _ = regs.SR2.read();
     }
 
-    fn send_7bits_addr(i2c: *const I2C, addr: u10, IO: u1, deadline: Deadline) Error!void {
-        const regs = i2c.regs;
+    fn send_7bits_addr(regs: anytype, addr: u10, IO: u1, deadline: *PollDeadline) Error!void {
         const addr7 = @as(u8, @intCast(addr));
         const byte: u8 = (addr7 << 1) + IO;
         regs.DR.modify(.{ .DR = byte });
 
-        while (regs.SR1.read().ADDR != 1) {
-            try i2c.check_error(deadline);
-        }
-
-        i2c.clear_flags();
+        try wait(regs, "ADDR", deadline, now_us);
     }
 
-    fn send_10bits_addr(i2c: *const I2C, addr: u10, IO: u1, deadline: Deadline) Error!void {
-        const regs = i2c.regs;
-
+    fn send_10bits_addr(regs: anytype, addr: u10, IO: u1, deadline: *PollDeadline) Error!void {
         //10 bits address is sent in 2 bytes
         //first byte is  made of a 5 bit prefix 111100 | the 2 MSB of the address + 0
         //second byte is made of the 8 LSB of the address
@@ -337,79 +439,136 @@ pub const I2C = struct {
         const header: u8 = ((0xF0 | (high << 1)) & 0b11110110); //first header is always in Write mode
 
         regs.DR.modify(.{ .DR = header });
-        while (regs.SR1.read().ADD10 != 1) {
-            try i2c.check_error(deadline);
-        }
+        try wait(regs, "ADD10", deadline, now_us);
 
         regs.DR.modify(.{ .DR = low });
-        while (regs.SR1.read().ADDR != 1) {
-            try i2c.check_error(deadline);
-        }
-        //clear ADDR register
-        i2c.clear_flags();
+        try wait(regs, "ADDR", deadline, now_us);
         if (IO == 1) {
+            clear_addr(regs);
             const read_header: u8 = header | 1;
-            try i2c.START(deadline);
+            try START(regs, deadline);
             regs.DR.modify(.{ .DR = read_header });
-            while (regs.SR1.read().ADDR != 1) {
-                try i2c.check_error(deadline);
-            }
-
-            i2c.clear_flags();
+            try wait(regs, "ADDR", deadline, now_us);
         }
     }
 
-    fn set_addr(i2c: *const I2C, address: Address, rw: u1, deadline: Deadline) Error!void {
+    fn set_addr(regs: anytype, address: Address, rw: u1, deadline: *PollDeadline) Error!void {
         switch (address.mode) {
-            .@"7bits" => try i2c.send_7bits_addr(address.addr, rw, deadline),
-            .@"10bits" => try i2c.send_10bits_addr(address.addr, rw, deadline),
+            .@"7bits" => try send_7bits_addr(regs, address.addr, rw, deadline),
+            .@"10bits" => try send_10bits_addr(regs, address.addr, rw, deadline),
         }
+    }
+
+    fn read_rxne(regs: anytype, deadline: *PollDeadline) Error!u8 {
+        try wait(regs, "RXNE", deadline, now_us);
+        return regs.DR.read().DR;
+    }
+
+    fn request_receive_stop(regs: anytype, stop_requested: *bool) void {
+        regs.CR1.modify(.{ .STOP = 1 });
+        stop_requested.* = true;
+    }
+
+    fn read_last_two(regs: anytype, deadline: *PollDeadline, stop_requested: *bool) Error![2]u8 {
+        try wait(regs, "BTF", deadline, now_us);
+        // ES096, "Wrong data read into data register", workaround 2.
+        const cs = microzig.interrupt.enter_critical_section();
+        defer cs.leave();
+        request_receive_stop(regs, stop_requested);
+        return .{ regs.DR.read().DR, regs.DR.read().DR };
+    }
+
+    fn read_last_three(regs: anytype, deadline: *PollDeadline, stop_requested: *bool) Error![3]u8 {
+        try wait(regs, "BTF", deadline, now_us);
+        const third_last, const second_last = blk: {
+            // ES096, "Wrong data read into data register", workaround 2.
+            const cs = microzig.interrupt.enter_critical_section();
+            defer cs.leave();
+            regs.CR1.modify(.{ .ACK = 0 });
+            const byte = regs.DR.read().DR;
+            request_receive_stop(regs, stop_requested);
+            break :blk .{ byte, regs.DR.read().DR };
+        };
+        return .{ third_last, second_last, try read_rxne(regs, deadline) };
+    }
+
+    // RM0008 rev 21 §26.3.3, master receiver method 2 (EV7, EV7_2, EV7_3).
+    // The tail is selected once for the whole transaction, across slice boundaries.
+    fn receive_data(regs: anytype, vector: microzig.utilities.SliceVector([]u8), count: usize, deadline: *PollDeadline, stop_requested: *bool) Error!void {
+        // RM0008 rev 21 §26.3.3, master receiver method 2 (EV6_1 and EV6_3).
+        // set_addr leaves the final ADDR latched, stretching SCL until cleared.
+        {
+            const cs = microzig.interrupt.enter_critical_section();
+            defer cs.leave();
+            if (count == 1) regs.CR1.modify(.{ .ACK = 0 });
+            clear_addr(regs);
+            switch (count) {
+                1 => request_receive_stop(regs, stop_requested),
+                2 => regs.CR1.modify(.{ .ACK = 0 }),
+                else => {},
+            }
+        }
+
+        var dest = vector.iterator();
+        for (0..count -| 3) |_| {
+            dest.next_element_ptr().?.value_ptr.* = try read_rxne(regs, deadline);
+        }
+        const tail: [3]u8, const tail_len: usize = switch (count) {
+            1 => .{ .{ try read_rxne(regs, deadline), 0, 0 }, 1 },
+            2 => blk: {
+                const bytes = try read_last_two(regs, deadline, stop_requested);
+                break :blk .{ .{ bytes[0], bytes[1], 0 }, 2 };
+            },
+            else => .{ try read_last_three(regs, deadline, stop_requested), 3 },
+        };
+        for (tail[0..tail_len]) |byte| dest.next_element_ptr().?.value_ptr.* = byte;
     }
 
     pub fn readv_blocking(i2c: *const I2C, addr: Address, chunks: []const []u8, timeout: ?Duration) Error!void {
-        const regs = i2c.regs;
-        const deadline = Deadline.init_relative(time.get_time_since_boot(), timeout);
-        try i2c.START(deadline);
-        try i2c.set_addr(addr, 1, deadline);
+        const idle_control = try i2c.prepare();
+        // Track STOP even after hardware clears the bit. Recovery must
+        // avoid requesting a second STOP on a transfer that already ended.
+        var stop_requested = false;
+        readv(i2c.regs, addr, chunks, timeout, &stop_requested) catch |err| return retire_failed_receive(i2c, err, idle_control, stop_requested);
+    }
 
-        regs.CR1.modify(.{
-            .ACK = 1,
-        });
-        for (chunks) |data| {
-            for (0..data.len) |index| {
-                if (index == data.len - 1) {
-                    //disable ACk on last byte
-                    regs.CR1.modify(.{
-                        .ACK = 0,
-                    });
-                }
-                while (regs.SR1.read().RXNE != 1) {
-                    try i2c.check_error(deadline);
-                }
+    fn readv(regs: anytype, addr: Address, chunks: []const []u8, timeout: ?Duration, stop_requested: *bool) Error!void {
+        const Vector = microzig.utilities.SliceVector([]u8);
+        const vector = Vector.init(chunks);
+        const count = vector.size();
 
-                data[index] = regs.DR.read().DR;
-            }
+        var deadline = PollDeadline.init(now_us(), if (timeout) |t| t.to_us() else default_timeout_us);
+        regs.CR1.modify_one("POS", if (count == 2) .Next else .Current);
+        try START(regs, &deadline);
+        try set_addr(regs, addr, 1, &deadline);
 
-            while (regs.SR1.read().BTF != 1) {
-                try i2c.check_error(deadline);
-            }
-        }
-
-        try i2c.STOP(deadline);
+        // Preserve the address phase for an empty read. If acknowledged,
+        // use the one-byte receive sequence and discard its data.
+        var discarded: [1]u8 = undefined;
+        const discard_chunks = [_][]u8{&discarded};
+        const receive_vector = if (count == 0) Vector.init(&discard_chunks) else vector;
+        try receive_data(regs, receive_vector, @max(count, 1), &deadline, stop_requested);
+        try wait_for_stop(regs, &deadline, now_us);
+        regs.CR1.modify_one("POS", .Current);
     }
 
     pub fn writev_blocking(i2c: *const I2C, addr: Address, chunks: []const []const u8, timeout: ?Duration) Error!void {
-        const regs = i2c.regs;
-        const deadline = Deadline.init_relative(time.get_time_since_boot(), timeout);
+        const idle_control = try i2c.prepare();
+        i2c.writev(addr, chunks, timeout) catch |err| return i2c.retire_failed_write(err, idle_control);
+    }
 
-        try i2c.START(deadline);
-        try i2c.set_addr(addr, 0, deadline);
+    fn writev(i2c: *const I2C, addr: Address, chunks: []const []const u8, timeout: ?Duration) Error!void {
+        const regs = i2c.regs;
+        var deadline = PollDeadline.init(now_us(), if (timeout) |t| t.to_us() else default_timeout_us);
+
+        regs.CR1.modify_one("POS", .Current);
+        try START(regs, &deadline);
+        try set_addr(regs, addr, 0, &deadline);
+        clear_addr(regs);
 
         for (chunks) |data| {
             for (data) |byte| {
-                while (regs.SR1.read().TXE != 1) {
-                    try i2c.check_error(deadline);
-                }
+                try wait(regs, "TXE", &deadline, now_us);
 
                 regs.DR.modify(.{
                     .DR = byte,
@@ -417,11 +576,10 @@ pub const I2C = struct {
             }
         }
 
-        while (regs.SR1.read().BTF != 1) {
-            try i2c.check_error(deadline);
-        }
+        try wait(regs, "BTF", &deadline, now_us);
 
-        try i2c.STOP(deadline);
+        request_stop(regs);
+        try wait_for_stop(regs, &deadline, now_us);
     }
 
     pub fn write_blocking(i2c: *const I2C, address: Address, data: []const u8, timeout: ?Duration) Error!void {
@@ -444,3 +602,411 @@ pub const I2C = struct {
         return .{ .regs = enums.get_regs(I2C_Peripheral, instance) };
     }
 };
+
+test "F1 receiver writes ACK and STOP at the transaction tail across chunks" {
+    const Event = enum { clear_addr, nack, stop, data };
+    const Bus = struct {
+        const Self = @This();
+        events: [9]Event = undefined,
+        event_count: usize = 0,
+        next: u8 = 1,
+
+        fn record(self: *Self, event: Event) void {
+            self.events[self.event_count] = event;
+            self.event_count += 1;
+        }
+
+        const Control = struct {
+            bus: *Self,
+
+            fn modify(self: @This(), fields: anytype) void {
+                if (@hasField(@TypeOf(fields), "ACK") and fields.ACK == 0) self.bus.record(.nack);
+                if (@hasField(@TypeOf(fields), "STOP") and fields.STOP == 1) self.bus.record(.stop);
+            }
+        };
+        const Status = struct {
+            fn read(_: @This()) @FieldType(I2C_Peripheral, "SR1").underlying_type {
+                return std.mem.zeroInit(@FieldType(I2C_Peripheral, "SR1").underlying_type, .{ .RXNE = 1, .BTF = 1 });
+            }
+        };
+        const Status2 = struct {
+            bus: *Self,
+
+            fn read(self: @This()) void {
+                self.bus.record(.clear_addr);
+            }
+        };
+        const Data = struct {
+            bus: *Self,
+
+            fn read(self: @This()) struct { DR: u8 } {
+                self.bus.record(.data);
+                defer self.bus.next += 1;
+                return .{ .DR = self.bus.next };
+            }
+        };
+    };
+
+    const sequences: []const []const Event = &.{
+        &.{ .nack, .clear_addr, .stop, .data },
+        &.{ .clear_addr, .nack, .stop, .data, .data },
+        &.{ .clear_addr, .nack, .data, .stop, .data, .data },
+        &.{ .clear_addr, .data, .nack, .data, .stop, .data, .data },
+        &.{ .clear_addr, .data, .data, .nack, .data, .stop, .data, .data },
+    };
+    for (sequences, 1..) |expected, len| {
+        var first: [1]u8 = undefined;
+        var rest: [4]u8 = undefined;
+        const chunks: []const []u8 = &.{ &.{}, &first, &.{}, rest[0 .. len - 1], &.{} };
+        const vector = microzig.utilities.SliceVector([]u8).init(chunks);
+        var bus: Bus = .{};
+        const regs = .{
+            .CR1 = Bus.Control{ .bus = &bus },
+            .SR1 = Bus.Status{},
+            .SR2 = Bus.Status2{ .bus = &bus },
+            .DR = Bus.Data{ .bus = &bus },
+        };
+        var deadline = PollDeadline.init(0, default_timeout_us);
+        var stop_requested = false;
+        try I2C.receive_data(regs, vector, vector.size(), &deadline, &stop_requested);
+        try std.testing.expect(stop_requested);
+        try std.testing.expectEqualSlices(Event, expected, bus.events[0..bus.event_count]);
+        try std.testing.expectEqual(@as(u8, 1), first[0]);
+        try std.testing.expectEqualSlices(u8, (&[_]u8{ 2, 3, 4, 5 })[0 .. len - 1], rest[0 .. len - 1]);
+    }
+}
+
+test "F1 empty reads send the read address and report NACK" {
+    const Bus = struct {
+        const Self = @This();
+        ack_address: bool,
+        started: bool = false,
+        address: ?u8 = null,
+        addr_released: bool = false,
+        ack: bool = true,
+        stopped: bool = false,
+        received: bool = false,
+
+        const ControlRegister = struct {
+            bus: *Self,
+
+            fn modify(self: @This(), fields: anytype) void {
+                if (@hasField(@TypeOf(fields), "START")) self.bus.started = fields.START == 1;
+                if (@hasField(@TypeOf(fields), "ACK")) self.bus.ack = fields.ACK == 1;
+                if (@hasField(@TypeOf(fields), "STOP")) {
+                    std.debug.assert(self.bus.addr_released and !self.bus.ack);
+                    self.bus.stopped = fields.STOP == 1;
+                }
+            }
+
+            fn modify_one(_: @This(), comptime _: []const u8, _: @FieldType(Control, "POS")) void {}
+
+            fn read(_: @This()) Control {
+                return std.mem.zeroes(Control);
+            }
+        };
+        const Status = struct {
+            bus: *Self,
+            const Value = @FieldType(I2C_Peripheral, "SR1").underlying_type;
+
+            fn read(self: @This()) Value {
+                const bus = self.bus;
+                return std.mem.zeroInit(Value, .{
+                    .START = @intFromBool(bus.started and bus.address == null),
+                    .ADDR = @intFromBool(bus.address != null and bus.ack_address and !bus.addr_released),
+                    .AF = @intFromBool(bus.address != null and !bus.ack_address),
+                    .RXNE = @intFromBool(bus.stopped and !bus.received),
+                });
+            }
+        };
+        const Status2 = struct {
+            bus: *Self,
+
+            fn read(self: @This()) struct { BUSY: u1 } {
+                std.debug.assert(!self.bus.ack);
+                self.bus.addr_released = true;
+                return .{ .BUSY = @intFromBool(!self.bus.stopped) };
+            }
+        };
+        const Data = struct {
+            bus: *Self,
+
+            fn modify(self: @This(), fields: anytype) void {
+                std.debug.assert(self.bus.started);
+                self.bus.address = fields.DR;
+            }
+
+            fn read(self: @This()) struct { DR: u8 } {
+                std.debug.assert(self.bus.stopped and !self.bus.received);
+                self.bus.received = true;
+                return .{ .DR = 0xa5 };
+            }
+        };
+    };
+
+    for ([_][]const []u8{ &.{}, &.{ &.{}, &.{} } }) |chunks| {
+        for ([_]bool{ false, true }) |ack_address| {
+            var bus: Bus = .{ .ack_address = ack_address };
+            const regs = .{
+                .CR1 = Bus.ControlRegister{ .bus = &bus },
+                .SR1 = Bus.Status{ .bus = &bus },
+                .SR2 = Bus.Status2{ .bus = &bus },
+                .DR = Bus.Data{ .bus = &bus },
+            };
+            var stop_requested = false;
+            const result = I2C.readv(regs, Address.new(0x40), chunks, null, &stop_requested);
+            if (ack_address) {
+                try result;
+            } else {
+                try std.testing.expectError(error.NoAcknowledge, result);
+            }
+            try std.testing.expectEqual(@as(?u8, 0x81), bus.address);
+            try std.testing.expectEqual(ack_address, stop_requested);
+            try std.testing.expectEqual(ack_address, bus.received);
+        }
+    }
+}
+
+test "F1 receive errors release ADDR safely and discard buffered data before the next read" {
+    const Bus = struct {
+        const Self = @This();
+        master: bool = true,
+        hold_stop: bool,
+        stuck_stop: bool,
+        stop_pending: bool = false,
+        stop_writes: usize = 0,
+        sr2_reads: usize = 0,
+        resets: usize = 0,
+        addr_latched: bool,
+        latch_addr_on_abort: bool,
+        released_safely: ?bool = null,
+        ack: bool = true,
+        pos: @FieldType(Control, "POS") = .Next,
+        fault: ?Error,
+        bytes: [3]u8 = .{ 0xa1, 0xa2, 0 },
+        read_pos: usize = 0,
+        end: usize,
+
+        const ControlRegister = struct {
+            bus: *Self,
+
+            fn read(self: @This()) Control {
+                const pending = self.bus.stop_pending;
+                if (pending and !self.bus.stuck_stop and !self.bus.addr_latched and self.bus.read_pos == self.bus.end) {
+                    self.bus.stop_pending = false;
+                    self.bus.master = false;
+                }
+                return std.mem.zeroInit(Control, .{
+                    .STOP = @intFromBool(pending),
+                    .ACK = @intFromBool(self.bus.ack),
+                    .POS = self.bus.pos,
+                });
+            }
+
+            fn modify(self: @This(), fields: anytype) void {
+                if (@hasField(@TypeOf(fields), "ACK")) {
+                    self.bus.ack = fields.ACK != 0;
+                    if (!self.bus.ack and self.bus.latch_addr_on_abort) {
+                        // The earlier SR1 snapshot had ADDR clear.
+                        self.bus.addr_latched = true;
+                        self.bus.latch_addr_on_abort = false;
+                    }
+                }
+                if (@hasField(@TypeOf(fields), "POS")) self.bus.pos = fields.POS;
+                if (@hasField(@TypeOf(fields), "STOP") and fields.STOP == 1) {
+                    self.bus.stop_writes += 1;
+                    self.bus.stop_pending = self.bus.hold_stop or self.bus.addr_latched;
+                    self.bus.master = self.bus.stop_pending;
+                }
+            }
+        };
+        const Status = struct {
+            bus: *Self,
+            const Value = @FieldType(I2C_Peripheral, "SR1").underlying_type;
+
+            fn read(self: @This()) Value {
+                const buffered = self.bus.end - self.bus.read_pos;
+                const fault = self.bus.fault orelse error.Timeout;
+                return std.mem.zeroInit(Value, .{
+                    .RXNE = @intFromBool(buffered != 0),
+                    .BTF = @intFromBool(buffered == 2),
+                    .ADDR = @intFromBool(self.bus.addr_latched),
+                    .ARLO = @intFromBool(fault == error.ArbitrationLoss),
+                    .BERR = @intFromBool(fault == error.BusError),
+                    .TIMEOUT = @intFromBool(fault == error.BusTimeout),
+                });
+            }
+
+            fn modify(self: @This(), _: anytype) void {
+                self.bus.fault = null;
+            }
+        };
+        const Status2 = struct {
+            bus: *Self,
+
+            fn read(self: @This()) struct { MSL: u1, BUSY: u1 } {
+                self.bus.sr2_reads += 1;
+                if (self.bus.addr_latched) {
+                    self.bus.released_safely = !self.bus.ack and self.bus.pos == .Current and self.bus.stop_pending;
+                    self.bus.addr_latched = false;
+                }
+                const active: u1 = @intFromBool(self.bus.master);
+                return .{ .MSL = active, .BUSY = active };
+            }
+        };
+        const Data = struct {
+            bus: *Self,
+
+            fn read(self: @This()) struct { DR: u8 } {
+                std.debug.assert((!self.bus.master or self.bus.stop_pending) and !self.bus.addr_latched);
+                std.debug.assert(self.bus.read_pos < self.bus.end);
+                defer self.bus.read_pos += 1;
+                return .{ .DR = self.bus.bytes[self.bus.read_pos] };
+            }
+        };
+
+        const Registers = struct { CR1: ControlRegister, SR1: Status, SR2: Status2, DR: Data };
+
+        fn registers(self: *Self) Registers {
+            return .{ .CR1 = .{ .bus = self }, .SR1 = .{ .bus = self }, .SR2 = .{ .bus = self }, .DR = .{ .bus = self } };
+        }
+    };
+
+    const Fixture = struct {
+        regs: Bus.Registers,
+
+        fn reset_after_failure(self: @This(), _: Control) void {
+            const bus = self.regs.CR1.bus;
+            bus.resets += 1;
+            bus.stop_pending = false;
+            bus.master = false;
+            bus.read_pos = bus.end;
+        }
+    };
+
+    const cases = [_]struct {
+        count: usize,
+        hold_stop: bool,
+        late_addr: bool = false,
+        stuck_stop: bool = false,
+        late_arlo: bool = false,
+    }{
+        .{ .count = 1, .hold_stop = false },
+        .{ .count = 1, .hold_stop = true },
+        .{ .count = 2, .hold_stop = true },
+        .{ .count = 3, .hold_stop = false },
+        .{ .count = 4, .hold_stop = false },
+        .{ .count = 0, .hold_stop = false },
+        .{ .count = 0, .hold_stop = false, .late_addr = true },
+        .{ .count = 2, .hold_stop = true, .stuck_stop = true },
+        .{ .count = 2, .hold_stop = false, .late_arlo = true },
+    };
+    const Vector = microzig.utilities.SliceVector([]u8);
+    for ([_]Error{ error.Timeout, error.BusTimeout, error.BusError, error.ArbitrationLoss }) |expected| {
+        for (cases) |case| {
+            if (expected == error.ArbitrationLoss and (case.count == 0 or case.stuck_stop or case.late_arlo)) continue;
+            var bus: Bus = .{
+                .hold_stop = case.hold_stop,
+                .stuck_stop = case.stuck_stop,
+                .addr_latched = case.count == 0 and !case.late_addr,
+                .latch_addr_on_abort = case.late_addr,
+                .fault = expected,
+                .end = @min(case.count, 2),
+            };
+            const regs = bus.registers();
+            var data = std.mem.zeroes([4]u8);
+            var deadline = PollDeadline.init(0, default_timeout_us);
+            var stop_requested = false;
+            if (expected == error.Timeout) _ = deadline.expired(default_timeout_us + 1);
+            if (case.count == 0) {
+                try std.testing.expectError(expected, I2C.wait(regs, "ADDR", &deadline, now_us));
+            } else {
+                const vector = Vector.init(&.{data[0..case.count]});
+                try std.testing.expectError(expected, I2C.receive_data(regs, vector, case.count, &deadline, &stop_requested));
+            }
+            const lost = expected == error.ArbitrationLoss or case.late_arlo;
+            if (lost) {
+                bus.master = false;
+                bus.stop_pending = false;
+                bus.fault = if (case.late_arlo) error.ArbitrationLoss else null;
+            }
+            const stop_writes = bus.stop_writes;
+            const sr2_reads = bus.sr2_reads;
+            const result = I2C.retire_failed_receive(Fixture{ .regs = regs }, expected, std.mem.zeroes(Control), stop_requested);
+            try std.testing.expectEqual(expected, result);
+            try std.testing.expectEqual(@as(usize, if (case.stuck_stop) 1 else 0), bus.resets);
+            try std.testing.expectEqual(stop_writes + @as(usize, if (lost or stop_requested) 0 else 1), bus.stop_writes);
+            if (lost) try std.testing.expectEqual(sr2_reads, bus.sr2_reads);
+            if (case.count == 0) try std.testing.expectEqual(true, bus.released_safely.?);
+
+            bus.bytes[bus.end] = 0x5a;
+            bus.end += 1;
+            bus.master = true;
+            bus.hold_stop = false;
+            deadline = PollDeadline.init(0, default_timeout_us);
+            try I2C.receive_data(regs, Vector.init(&.{data[0..1]}), 1, &deadline, &stop_requested);
+            try std.testing.expectEqual(@as(u8, 0x5a), data[0]);
+        }
+    }
+}
+
+test "F1 master waits time out with a stalled clock and prioritize hardware TIMEOUT" {
+    var regs = std.mem.zeroes(I2C_Peripheral);
+    const bus: I2C = .{ .regs = &regs };
+    inline for (.{ "START", "ADDR", "ADD10", "RXNE", "TXE", "BTF" }) |flag| {
+        regs.SR1.raw = 0;
+        var deadline = PollDeadline.init(0, default_timeout_us);
+        deadline.stalled_polls_left = 1;
+        try std.testing.expectError(error.Timeout, I2C.wait(bus.regs, flag, &deadline, now_us));
+        regs.SR1.modify(.{ .TIMEOUT = 1 });
+        regs.SR1.modify_one(flag, 1);
+        deadline = PollDeadline.init(0, default_timeout_us);
+        try std.testing.expectError(error.BusTimeout, I2C.wait(bus.regs, flag, &deadline, now_us));
+    }
+    regs.SR1.raw = 0;
+    regs.CR1.modify(.{ .STOP = 1 });
+    var deadline = PollDeadline.init(0, default_timeout_us);
+    deadline.stalled_polls_left = 1;
+    try std.testing.expectError(error.Timeout, I2C.wait_for_stop(bus.regs, &deadline, now_us));
+    try std.testing.expectError(error.UnrecoverableError, bus.prepare());
+}
+
+test "F1 rejects master readiness first observed after the transaction deadline" {
+    const Clock = struct {
+        fn late() u64 {
+            return default_timeout_us + 1;
+        }
+    };
+    var regs = std.mem.zeroes(I2C_Peripheral);
+    const bus: I2C = .{ .regs = &regs };
+    inline for (.{ "START", "ADDR", "ADD10", "RXNE", "TXE", "BTF" }) |flag| {
+        regs.SR1.raw = 0;
+        regs.SR1.modify_one(flag, 1);
+        var deadline = PollDeadline.init(0, default_timeout_us);
+        try std.testing.expectError(error.Timeout, I2C.wait(bus.regs, flag, &deadline, Clock.late));
+    }
+
+    regs.SR1.raw = 0;
+    var deadline = PollDeadline.init(0, default_timeout_us);
+    try std.testing.expectError(error.Timeout, I2C.wait_for_stop(bus.regs, &deadline, Clock.late));
+}
+
+test "F1 blocking transfers return Timeout and reset a stuck START" {
+    var regs = std.mem.zeroes(I2C_Peripheral);
+    const bus: I2C = .{ .regs = &regs };
+    bus.apply(.{ .pclk = 8_000_000, .speed = 100_000 });
+    const address = Address.new(0x40);
+    const timeout = Duration.from_us(0);
+    const control = regs.CR1.read();
+    const clock_control = regs.CCR.read();
+    var data = [_]u8{0xa5};
+
+    try std.testing.expectError(error.Timeout, bus.read_blocking(address, &data, timeout));
+    try std.testing.expectEqual(control, regs.CR1.read());
+    try std.testing.expectEqual(clock_control, regs.CCR.read());
+    try std.testing.expectEqual(@as(u8, 0xa5), data[0]);
+
+    try std.testing.expectError(error.Timeout, bus.write_blocking(address, &data, timeout));
+    try std.testing.expectEqual(control, regs.CR1.read());
+    try std.testing.expectEqual(clock_control, regs.CCR.read());
+}
