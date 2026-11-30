@@ -437,9 +437,9 @@ const BoundedTransport = struct {
     fn send_command(ctx: *anyopaque, packet: []const u8) Transport.Error!void {
         try context(ctx).inner.send_command(packet);
         if (measuring and repetition.disconnect_checkpoint != null and repetition.trial.active(host_link()) and
-            packet.len == 6 and host.wire.read16(packet[0..2]) == 0x0406 and
+            packet.len == 6 and host.wire.read16(packet[0..2]) == gate.disconnect_opcode and
             host.wire.read16(packet[3..5]) == dut.connection.?)
-            repetition.trial.disconnect_sent = true;
+            repetition.trial.disconnect_command = .sent;
     }
 
     fn send_acl(ctx: *anyopaque, packet: []const u8) Transport.Error!void {
@@ -458,7 +458,9 @@ const BoundedTransport = struct {
         // Bound individual USB/foreground service intervals even inside secure().
         const packet = try self.inner.receive(@intCast(@min(remaining, timeout_ms, 10)));
         if (measuring and packet.kind == .event and packet.len <= packet.bytes.len) {
-            if (gate.Event.parse(packet.data())) |event| self.pending_event = .{ .event = event, .before = host_link() };
+            const before = host_link();
+            repetition.trial.observe_command_status(packet.data(), before);
+            if (gate.Event.parse(packet.data())) |event| self.pending_event = .{ .event = event, .before = before };
         }
         return packet;
     }

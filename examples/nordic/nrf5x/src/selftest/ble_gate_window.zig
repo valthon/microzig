@@ -4,6 +4,7 @@ const std = @import("std");
 pub const max_gap_us = 2_000 - 32;
 pub const max_step_us = 1_000 - 32;
 pub const min_control_gap_us = 100_000 + 32;
+pub const disconnect_opcode = 0x0406;
 
 pub const Snapshot = struct {
     at_us: u64,
@@ -130,12 +131,22 @@ pub const Trial = struct {
     connection: ?Connection = null,
     bad_parameters: ?Parameters = null,
     end: ?End = null,
-    disconnect_sent: bool = false,
+    disconnect_command: enum { idle, sent, accepted, refused } = .idle,
     extra_connection: bool = false,
 
     pub fn active(self: Trial, link: HostLink) bool {
         const connection = self.connection orelse return false;
         return self.end == null and link.handle == connection.handle and link.epoch == connection.epoch;
+    }
+
+    /// The nRF transport delivers the command reply before queued events.
+    /// Validate the status for this epoch's app-owned Disconnect.
+    pub fn observe_command_status(self: *Trial, packet: []const u8, link: HostLink) void {
+        // Core v6.2 Vol 4 Part E §§7.1.6 and 7.7.15.
+        if (self.disconnect_command != .sent or !self.active(link) or packet.len != 6 or
+            packet[0] != 0x0f or packet[1] != 4 or Parameters.read16(packet[4..6]) != disconnect_opcode)
+            return;
+        self.disconnect_command = if (packet[2] == 0) .accepted else .refused;
     }
 
     fn check(self: *Trial, tuple: Parameters) void {
@@ -163,7 +174,7 @@ pub const Trial = struct {
                 if (event.handle != before.handle or !self.active(before) or after.handle != null or after.epoch != before.epoch +% 1)
                     return .none;
                 // Core v6.2 Vol 1 Part F §2.22 assigns 0x16 to the local host.
-                self.end = .{ .reason = reason, .own_disconnect = self.disconnect_sent and reason == 0x16 };
+                self.end = .{ .reason = reason, .own_disconnect = self.disconnect_command == .accepted and reason == 0x16 };
                 return .closed;
             },
         }
@@ -273,7 +284,7 @@ test "ble_gate: checks legacy and enhanced connection parameters and latches a b
     _ = trial.observe(Event.parse(&bad).?, active, active);
     _ = trial.observe(Event.parse(&restored).?, active, active);
     try std.testing.expectEqual(@as(u16, 7), trial.bad_parameters.?.interval);
-    trial.disconnect_sent = true;
+    trial.disconnect_command = .sent;
     try std.testing.expectEqual(.closed, trial.observe(Event.parse(&.{ 5, 4, 0, 1, 0, 0x16 }).?, active, ended));
     try std.testing.expect(!trial.passes(false));
     try std.testing.expect(!trial.passes(true));
@@ -292,13 +303,15 @@ test "ble_gate: only a matching Disconnection Complete can close a trial" {
     const connected: Event = .{ .handle = 1, .detail = .{ .connected = .required } };
     const remote = Event.parse(&.{ 5, 4, 0, 1, 0, 8 }).?;
     const local = Event.parse(&.{ 5, 4, 0, 1, 0, 0x16 }).?;
+    const accepted: []const u8 = &.{ 0x0f, 4, 0, 1, 6, 4 };
+    const refused: []const u8 = &.{ 0x0f, 4, 2, 1, 6, 4 };
     var trial: Trial = .{};
 
     try std.testing.expectEqual(.none, trial.observe(local, old, idle));
     try std.testing.expectEqual(null, trial.end);
     try std.testing.expectEqual(.opened, trial.observe(connected, idle, active));
     // An accepted send followed by a timeout or reset has no terminal event.
-    trial.disconnect_sent = true;
+    trial.disconnect_command = .sent;
     try std.testing.expect(!trial.passes(true));
     try std.testing.expectEqual(null, Event.parse(&.{ 5, 4, 1, 1, 0, 8 }));
     try std.testing.expectEqual(.none, trial.observe(remote, old, idle));
@@ -310,7 +323,16 @@ test "ble_gate: only a matching Disconnection Complete can close a trial" {
 
     trial = .{};
     try std.testing.expectEqual(.opened, trial.observe(connected, idle, active));
-    trial.disconnect_sent = true;
+    trial.disconnect_command = .sent;
+    trial.observe_command_status(refused, active);
+    try std.testing.expectEqual(.closed, trial.observe(local, active, ended));
+    try std.testing.expect(trial.passes(true));
+    try std.testing.expect(!trial.passes(false));
+
+    trial = .{};
+    try std.testing.expectEqual(.opened, trial.observe(connected, idle, active));
+    trial.disconnect_command = .sent;
+    trial.observe_command_status(accepted, active);
     try std.testing.expectEqual(.closed, trial.observe(local, active, ended));
     try std.testing.expect(trial.passes(false));
 }
