@@ -352,8 +352,8 @@ Planned layout; names bind the implementation unless a review changes this doc.
     `dhkey`, calls `cancel_fn`; `erase_secrets` also runs from the other states (`abort`,
     `disconnected`, `tick`, a Security Request restart), where the Session has no job.
 
-    `Host.poll` begins with one `Session.step` when the Session has a job, before
-    `service_security` and the flush, so PDUs a finished job queues go out in the same pass, and
+    `Host.poll` begins with `Session.tick` and then one `Session.step` when the Session still
+    has a job, before `service_security` and the flush (Host operation ownership, Passes), so PDUs a finished job queues go out in the same pass, and
     it then calls `receive` with a zero timeout while a job remains, as it already shortens the timeout while an
     IO answer is outstanding. On the nRF, `receive` calls `service` before `sdc_hci_get`, so
     between two units MPSL is serviced at least once. The waits of `notify`, `write(…, true)`, an
@@ -767,15 +767,17 @@ over the same packets (`poll`, `secure`'s wait, every entry point's own wait, th
 accepted has exactly one owner in each phase, and exactly one terminal ends it**. The terminals
 are: its completion; the end of its SMP procedure (SMP PDUs only); the end of its link; a
 deadline; the security guard at a protected frame's first fragment; a security command found
-unsendable when it is built; and `initialize`'s Reset. Each operation's own terminals are in its
-row of the Design tables (Phases, Host operations). No other call, wait or cleanup removes an
-operation, completes it, or receives its result. The Design tables give the fields (Ownership),
+unsendable when it is built; and a controller reset, the Command Complete of a Reset the host
+sent (Link end and reset). An entry point that returns before an operation it owns has ended
+hands that operation to the host, which ends it at one of these terminals (Early exit). Each
+operation's own terminals are in its row of the Design tables (Phases, Host operations). No
+other call, wait or cleanup removes an operation, completes it, or receives its result. The Design tables give the fields (Ownership),
 the events (Events × phases, Host) and the calls (Entry points × phases, Host).
 
 - **Session and link.** A Session lives exactly as long as its link. It is created when a
   validated LE Connection Complete installs the link, if `configure_security` has run and the
-  peer address type is 0 or 1 (Correlation), and it is discarded at the link's end and at Reset
-  (Link end and reset). An SMP procedure ends by failure (`abort`, a received Pairing Failed, a
+  peer address type is 0 or 1 (Correlation), and it is discarded at the link's end and at a
+  controller reset (Link end and reset). An SMP procedure ends by failure (`abort`, a received Pairing Failed, a
   failed encryption) or by SMP timeout; either leaves the Session in `failed` or `timed_out`, and
   neither ends the Session or anything else bound to the link.
 - **Operations.**
@@ -789,19 +791,24 @@ the events (Events × phases, Host) and the calls (Entry points × phases, Host)
     (`write(…, true)`) and ATT requests.
   - *SDU in progress*: the one frame, from either outbox, whose first fragment the transport has
     accepted and whose last it has not (`tx_current`, with its offset).
-  - *Security command*: LE Enable Encryption for a bonded central; at a peripheral, LTK Request
-    Reply or Negative Reply, also with no Session. It is queued (`security_command`) with the
-    link's `connection_epoch`, built and submitted later; its result goes to the security outcome
-    (`security_outcome`), never to another call.
+  - *Security command*: at a central, LE Enable Encryption, for a bonded central's
+    `start_security`, for its own pairing once the DHKey check passes, and for a peer Security
+    Request answered from a bond; at a peripheral, LTK Request Reply or Negative Reply, also with
+    no Session. It is queued (`security_command`) with the link's `connection_epoch`, built and
+    submitted later; its result goes to the security outcome (`security_outcome`), never to
+    another call.
   - *Untracked-link Disconnect*: a Disconnect with reason 0x13, Remote User Terminated Connection
     (the reason `disconnect` sends), for a well-formed link the host does not track (Correlation).
     It waits in `untracked`, owned by the host itself.
   - *Foreground command*: every other HCI command, sent by an entry point that waits for its reply.
   - *Command slot*: the one command in flight, with its owner (foreground, security or host),
     opcode and reply deadline, and for a security owner the epoch of its link; and the `lost`
-    opcodes, commands whose reply deadline passed.
+    opcodes, commands whose reply deadline passed. The host owns an untracked-link Disconnect,
+    its own Create Connection Cancel (Initiation), and any command whose foreground owner
+    returned before its reply (Early exit).
   - *Initiation*: LE Create Connection, from its submission to its completion, its cancel, or the
-    Disconnect of a completion that came too late (`initiation`).
+    Disconnect of a completion that came too late (`initiation`). `connect_*` owns it while it
+    waits; the host owns it once `connect_*` has returned.
   - *Advertising change*: Set Advertising Enable on or off, from submission to its reply and, on a
     non-zero status, the drain.
 - **One outbox per owner; a frame leaves it only on acceptance or a terminal.** The Session owns
@@ -810,8 +817,9 @@ the events (Events × phases, Host) and the calls (Entry points × phases, Host)
   drops it: the end of its SMP procedure (SMP timeout drops the whole queue; `abort` and a failed
   encryption drop all but the Pairing Failed they queue; a received Pairing Failed drops the
   whole queue, `smp.zig`), the link's end, or the security guard. `Host.tx` follows the same rule
-  for other frames; their terminals are the link's end, the security guard, and the deadline of
-  the call that queued the frame (`notify` and `write(…, true)`, below). While an SDU is in
+  for other frames; their terminals are the link's end, the security guard, and the early exit of
+  the call that queued the frame (`notify`, `write(…, true)` and an ATT exchange: Waits and Early
+  exit, below). While an SDU is in
   progress no other frame starts, so one SDU's fragments are contiguous on the link (Core v6.2
   Vol 4 Part E §5.4.2, Packet_Boundary_Flag: 0b00 starts a non-flushable PDU, 0b01 continues
   one). With no SDU in progress the flush takes the head of `Session.queue` first, then the head
@@ -848,34 +856,43 @@ the events (Events × phases, Host) and the calls (Entry points × phases, Host)
   that is the back-pressure the base host gave by waiting for a credit (`host.zig:send_frame`).
   Past the deadline a frame still in `Host.tx` is removed (the deadline is its terminal) and the
   call returns `Timeout`; a frame whose first fragment was accepted is in progress and completes.
-  `notify` returns `false` if the link, the subscription or the permission ends first.
+  `notify` returns `false` if the link, the subscription or the permission ends first. Every other
+  return before acceptance removes the frame the same way (Early exit).
 - **Passes.** There are three kinds.
-  - *Outer pass*: a call of `Host.poll` by the app, or one pass of `secure`'s wait: one job unit
-    when the Session has a job (P-256 is sliced), `Session.tick`, `service_security`, the flush,
-    one `receive` and its dispatch, the flush again, and then the report of an owed security
-    outcome.
+  - *Outer pass*: a call of `Host.poll` by the app, or one pass of `secure`'s wait, in this order:
+    `Session.tick`, one job unit when the Session still has a job (P-256 is sliced),
+    `service_security`, the flush, one `receive` and its dispatch, the flush again, and then the
+    report: a pending controller reset (Link end and reset), or else an owed security outcome,
+    after its drain when it is a `CommandFailed` not yet drained (Outcome, below). The tick comes
+    first so that an expired procedure is recorded, and its job cancelled, before a unit runs.
   - *Procedure pass*: a pass inside the wait of an entry point for anything but a command:
     `notify` and `write(…, true)` waiting for their frame, an ATT exchange (`read`, `write`,
     `discover`, `subscribe`) waiting for its response, `connect_named` waiting for the
     advertisement, `connect_*` waiting for LE Connection Complete, `disconnect` waiting for
     Disconnection Complete. It runs the steps of an outer pass except the report, which it leaves
-    owed for a reporter. So a peripheral that loops on `notify`, and a central in an ATT exchange,
-    still step the job and answer LE LTK Request, as the base host's waits did
+    owed for a reporter, with no drain for it. So a peripheral that loops on `notify`, and a
+    central in an ATT exchange, still step the job and answer LE LTK Request, as the base host's waits did
     (`host.zig:poll_once` runs the job unit and `service_security` in those waits). An unanswered LTK Request would stall the
     peer's encryption procedure until "the procedure response timeout timer reaches 40 seconds"
     and "the ACL connection is considered lost" (Core v6.2 Vol 6 Part B §5.2).
   - *Command pass*: a pass inside a command's own credit, slot or reply wait (`Host.command`,
     which every foreground command uses, `initialize` included): `Session.tick`, the flush, one
-    `receive` and its dispatch, the flush again. It runs no job unit and submits nothing, so no
-    Session update and no other command starts between a command's build and its reply. It stalls
+    `receive` and its dispatch, the flush again. It runs no job unit and submits no command, so no
+    job unit runs and no other command is submitted between a command's build and its reply.
+    Dispatch still delivers SMP PDUs to `Session.receive`, which may queue PDUs and a security
+    command, and the flush still calls `Session.sent`. It stalls
     the job and the security command for at most that command's waits (Timing budget, Job stall
     in a command wait). The drain before `CommandFailed` only receives with a zero timeout and
     dispatches, runs no unit, and leaves the flush to its caller.
 
-  `service_security` is one non-blocking step: it builds and submits the queued security command,
-  or ends it unsent (below), or with none queued submits the head of `untracked`, each only when
-  the slot is free and a command credit is in hand, and returns. `start_security` runs
-  `Session.tick`, `service_security` and the flush once, without receiving.
+  `service_security` is one non-blocking step. When the slot is free and a command credit is in
+  hand, it submits at most one command, in this order: the queued security command if it may go
+  now (Submission, below), or it ends that command unsent (Built at submission); otherwise the
+  host's own work, first a Create Connection Cancel the host owes (Initiation after an early
+  exit), then the head of `untracked`. Host work never waits on security state: a queued LE Enable
+  Encryption held back by an owed outcome leaves the slot to it. Then it returns. `start_security`
+  runs `Session.tick`, `service_security` and the flush once, without receiving; its only report
+  is an outcome that is already final (Outcome, below).
 - **The command slot.** A command is submitted only with a command credit in hand and the slot
   free, and its submission records owner, opcode and a reply deadline, `procedure_timeout_ms` from
   the submission, and for a security owner the link's epoch. Every Command Complete and Command
@@ -883,30 +900,42 @@ the events (Events × phases, Host) and the calls (Entry points × phases, Host)
   opcode, including 0x0000, which only updates the count (Core v6.2 Vol 4 Part E §4.4). Then the
   opcode decides:
   - the slot's opcode, foreground owner: the reply is stored for the waiting entry point, which
-    reads it and frees the slot. On a non-zero status it drains first (Reply slot), then returns
-    `CommandFailed` or the member's own result;
+    frees the slot as it reads it. On a non-zero status it then drains (Reply slot), with the slot
+    already free, and returns `CommandFailed` or the member's own result;
   - the slot's opcode, security owner: the slot is freed at once and the result goes to the
     security outcome (below), or is discarded if the recorded epoch is not the current link's.
     Whatever pass dispatched it, a foreground wait included, never returns it. A non-zero Command
     Status means no completion event follows (§4.5);
-  - the slot's opcode, host owner (an untracked-link Disconnect): the slot is freed and the reply
-    dropped, whatever its status; a non-zero status means the link was already gone;
+  - the slot's opcode, host owner (an untracked-link Disconnect, the host's Create Connection
+    Cancel, or a command handed over at an early exit): the slot is freed and the reply dropped,
+    whatever its status. The status still moves the operation the command serves: LE Create
+    Connection's moves the initiation, and the host's Cancel's makes it `orphaned` (Initiation
+    after an early exit). A non-zero status of an untracked-link Disconnect means the link was
+    already gone;
   - an opcode in `lost`: the opcode leaves `lost` and the reply is dropped;
-  - any other opcode: unexpected (Packet classes).
+  - Reset (0x0C03) as the slot's opcode or in `lost`: besides the above, a controller reset (Link
+    end and reset);
+  - any other opcode, Reset's included when no Reset is in the slot or in `lost`: unexpected
+    (Packet classes).
 - **`lost`.** When the reply deadline passes, the opcode moves to `lost` and the slot is free. A
-  foreground owner gets `Timeout`; a security owner's outcome is `SecurityTimeout`; a host
-  owner's Disconnect is dropped. A later command with a different opcode goes out as soon as a
+  foreground owner gets `Timeout`; a security owner's outcome is `SecurityTimeout`; a host-owned
+  command is dropped, and for LE Create Connection or the host's Cancel the initiation moves as
+  Initiation after an early exit says. A later command with a different opcode goes out as soon as a
   credit allows. A command whose opcode is still in `lost` is never sent, since its reply could
   not be told from the lost one's: a foreground command returns `Busy`, a queued security command
   ends with the outcome `SecurityTimeout`, and an untracked-link Disconnect is dropped. `lost`
-  ends only on a late reply with that opcode or on Reset, never on a timer: no wait can hang on
+  ends only on a late reply with that opcode or at a controller reset, never on a timer: no wait can hang on
   it, since a foreground command returns at once, the security command ends at once, and a lost
   LE Create Connection is cancelled (Initiation).
 
   HCI_Reset follows the same rule for its own opcode: with a Reset in `lost`, `initialize`
   returns `Busy`, because a stale Command Complete from the lost Reset would be taken as the new
   one's reply. Other lost opcodes do not hold Reset back: their replies cannot be taken for
-  Reset's. Reset's Command Complete empties `lost`. That is the host's reading, not a statement of
+  Reset's. A Command Complete for Reset is a controller reset whenever a Reset is in the slot or
+  in `lost`, whoever owns the slot: `initialize`'s own reply, the reply of a Reset handed to the
+  host, and the late reply of a lost Reset, the slot `free` or not, each end every operation and
+  empty `lost` (Link end and reset). With no Reset in the slot or in `lost` it is unexpected and
+  skipped. That is the host's reading, not a statement of
   the spec: Core v6.2 Vol 4 Part E §7.3.2 says that on Reset "the current operational state will
   be lost" and that "The Host shall not send additional HCI commands before the
   HCI_Command_Complete event related to the HCI_Reset command has been received", and says
@@ -925,58 +954,92 @@ the events (Events × phases, Host) and the calls (Entry points × phases, Host)
     Negative Reply. The base host answers that way (`host.zig:event` keeps the request of an
     unconfigured host, and `run_command` builds the Negative Reply), and so do Zephyr and trouble when they hold no key
     for a known link (`hci_core.c:le_ltk_request`; trouble `connection_manager.rs`, the
-    no-key and unknown-peer branches). `start_security` on a bonded central queues LE Enable
-    Encryption. The command records the link's `connection_epoch`.
+    no-key and unknown-peer branches). At a central, LE Enable Encryption is queued in three
+    places, each in the step that decides it, so no pass sees the decision without the command:
+    - `start_security` on a bonded central;
+    - the central's own pairing, when its check of the peer's DHKey Check passes: in that PDU's
+      dispatch, in any pass (a command pass included), or in the job unit's replay of one that
+      arrived during the DH job and was held (`Session.held`). Base `smp.zig:verify_check` sets
+      `start_encryption` there. "The initiating device shall encrypt the link using the
+      generated key (STK in LE legacy pairing or LTK in LE Secure Connections)" (Core v6.2 Vol 3
+      Part H §3.5.4). The pairing gate's first run depends on this entry;
+    - a peer Security Request at a bonded central in `idle` whose bond meets the request (base
+      `smp.zig:receive_pdu`, which then sets `start_encryption`). "When a Central receives a Security
+      Request command it may encrypt the link, initiate the pairing procedure, or reject the
+      request" (§2.4.6).
+
+    LE Enable Encryption "shall only be used when the local device's role is Central" (Vol 4
+    Part E §7.8.24). Each command records the link's `connection_epoch` when it is queued.
   - *At most one queued per link.* The controller raises LE LTK Request when the peer's Link
     Layer starts encryption, and the procedure goes on only once "the Peripheral's Host has
     notified its Link Layer of the Long Term Key" (Core v6.2 Vol 6 Part B §5.1.3.1). A second LTK
-    Request for the link while one is queued is merged into it: the reply is built at submission
-    from the Session's live state, so one reply answers both. A request that arrives while the
-    previous reply is submitted is queued as the next. LE LTK Request "shall only be generated
+    Request for the link while one is queued is merged into it: the queued command takes the
+    later request's Rand and EDIV, which the controller is now waiting on, as the base host keeps
+    only the latest request (`host.zig:event`, `ltk_request`), and the reply is built at
+    submission from the Session's live state, so one reply answers both. A request that arrives
+    while the previous reply is submitted is queued as the next. LE LTK Request "shall only be generated
     when the local device's role is Peripheral" (Vol 4 Part E §7.7.65.5), so one on a central
     link is unexpected (Packet classes), and LE Enable Encryption, queued only by a central, never
     meets an LTK reply on one link.
   - *Built at submission.* The command is built when it is submitted, from the Session's live
     state, as the base host builds key-bearing commands only once it holds a credit
-    (`host.zig:run_command`). An LTK reply is LTK Request Reply when the Session holds this link's
-    key (the procedure's own or a restored bond's, today's rule), otherwise Negative Reply. LE
+    (`host.zig:run_command`). An LTK reply is LTK Request Reply only when the Rand and EDIV it
+    answers are all zero and the Session holds this link's key (the procedure's own or a restored
+    bond's, today's rule); otherwise it is Negative Reply. The zero check is the base host's
+    (`host.zig:event`, `valid`): the host pairs only with LE Secure Connections (`smp.zig`), where
+    "the EDIV and Rand are set to zero" (Core v6.2 Vol 3 Part H §2.4.4), so other values name a
+    key the host never made. LE
     Enable Encryption needs a central Session with an eligible key (a bond still held, or the
     pairing's own key); without one (`remove_bond` ran, or the procedure failed or timed out) it
     ends unsent with the outcome `SecurityFailed`. A command whose epoch is not the current link's
     is dropped unsent with no outcome. A command whose opcode, as built, is in `lost` ends unsent
     with the outcome `SecurityTimeout`.
   - *Submission.* An outer or procedure pass, or `start_security`, submits it when the slot is
-    free, a credit is in hand and no failing outcome is owed. Until then a foreground command may
-    take the slot first; while security owns the slot, a foreground command waits in its command
-    passes for the slot.
+    free and a credit is in hand. An LTK reply, positive or negative, never waits on a report:
+    the peer's encryption start waits for it (Vol 6 Part B §5.1.3.1), so it goes even while a
+    failing outcome is owed. LE Enable Encryption also waits until no failing outcome is owed.
+    Until then a foreground command may take the slot first; while security owns the slot, a
+    foreground command waits in its command passes for the slot.
   - *Outcome.* A status of 0 is consumed at once and nothing is owed: encryption is then reported
     by Encryption Change, as today. A failing outcome is owed with its epoch: `CommandFailed` for
     a non-zero status, `SecurityTimeout` for a reply deadline or a lost opcode, and
     `SecurityFailed` for an LE Enable Encryption built without a key. `SecurityTimeout` is its own
-    error so that `poll`'s idle `Timeout` is never taken for it. A reporter takes the owed outcome
-    exactly once: `start_security` (and so `secure`) on entry, `secure`'s wait, or the end of an
-    outer `poll`, whichever runs first. It reports `CommandFailed` only after the drain (Reply
-    slot), so the disconnection or Encryption Change that explains the status is dispatched first.
-    For LE Enable Encryption, a failing outcome reported on its own link first runs the Session's
-    failed-encryption path (`encryption_changed(false)`), as the base host does after a failed
-    enable (`host.zig:service_security`). An outcome whose epoch is not the current link's is
-    discarded: `secure` gets `Disconnected` and `poll` reports nothing. While a failing outcome
-    is owed no further security command is submitted, so failures are reported one at a time and
-    in order; a status of 0 never waits for a reporter, so a peripheral that only loops on
-    `notify` answers every LTK Request whose earlier reply succeeded.
+    error so that `poll`'s idle `Timeout` is never taken for it. An owed `CommandFailed` is
+    *undrained* until the drain (Reply slot) has run after it, so that the disconnection or
+    Encryption Change that explains the status is dispatched before the report; the other two
+    are final when owed. Exactly one reporter takes the outcome, whichever runs first:
+    - `start_security`, and so `secure`, on entry, only a final outcome. `start_security` runs no
+      receive and so never drains: with an undrained `CommandFailed` owed it starts nothing and
+      returns `Busy`, and `secure` joins it (below);
+    - the end of an outer pass (a call of `poll`, or a pass of `secure`'s wait): it first runs the
+      drain for an undrained `CommandFailed`, then reports. A drain ended by a fatal or local
+      error leaves the outcome owed and undrained, and that error is the pass's result.
+
+    Procedure and command passes never report. For LE Enable Encryption, a failing outcome
+    reported on its own link first runs the Session's failed-encryption path
+    (`encryption_changed(false)`), as the base host does after a failed enable
+    (`host.zig:service_security`). An outcome whose epoch is not the current link's is discarded:
+    `secure` gets `Disconnected` and `poll` reports nothing. Only an LTK reply can fail while an
+    outcome is owed, since LE Enable Encryption waits for the report; its failure is on the same
+    link (the link's end discards the owed one) and is merged into the owed outcome, which keeps
+    its first error, as one LTK reply answers two merged requests. A status of 0 never waits for
+    a reporter and no LTK reply waits for one, so a peripheral that only loops on `notify`
+    answers every LTK Request.
   - *Link end.* The link's end drops a queued security command and discards an owed outcome. A
     submitted one keeps the slot until its reply or deadline, as any command does, and its result
     is discarded by the epoch check.
 - **`secure`.** `secure` is `start_security` followed by outer passes until its result. When
   security work is already pending (the initial request queued, a pairing in progress, started
-  locally or by the peer, or a security command queued or submitted), `secure` joins it: it
+  locally or by the peer, a security command queued or submitted, or an undrained `CommandFailed`
+  owed), `secure` joins it: it
   starts nothing and waits for that work as for its own. The wait ends at encryption (success),
   the procedure's failure (`SecurityFailed`), the SMP timeout (`Timeout`), an owed outcome's
   error, the link's end (`Disconnected`), or its own deadline. While an SMP procedure runs, the
   SMP timer bounds it; outside one (a bonded central's LE Enable Encryption, a finished pairing
   waiting for Encryption Change, a security command waiting for a credit that does not come) the
   deadline is 30 s from the call, as in the base host (`host.zig:secure`). Past it `secure`
-  returns `Timeout` and leaves the work with the host, which ends it at its own terminal.
+  returns `Timeout`; on that and on every other early exit (a fatal or local error) it leaves the
+  work with the host and the Session, which end it at its own terminal. `secure` owns nothing.
 - **Packet classes.** Every packet is classified at dispatch, before it changes any state:
   - *Malformed*: a length that differs from its event's (or a whole Number Of Completed Packets
     event that does not add up), or a reserved value in a field the host acts on: a role other than
@@ -1007,10 +1070,11 @@ the events (Events × phases, Host) and the calls (Entry points × phases, Host)
     that matches no initiation, or the completion of an orphaned initiation (Correlation). The
     host does not install it and queues its handle in `untracked` for a host-owned Disconnect,
     as Zephyr disconnects a completion it has no pending connection for
-    (`hci_core.c:bt_hci_le_enh_conn_complete`, with Remote User Terminated Connection). A full
-    `untracked` (two entries) skips the completion and returns the local error `NoBuffer`; that
-    link then stays in the controller until the peer or the supervision timeout ends it, or
-    Reset.
+    (`hci_core.c:bt_hci_le_enh_conn_complete`, with Remote User Terminated Connection). With
+    `untracked` full (two entries) the completion is a local error (below): its other state
+    changes complete (an initiation it ends; `peripheral_connections` for a peripheral
+    completion), only its handle is not queued, and then `NoBuffer` propagates. That link stays
+    in the controller until the peer or the supervision timeout ends it, or a controller reset.
   - *Fatal*: a Hardware Error event of valid length (one Hardware_Code octet, Vol 4 Part E
     §7.7.16), and transport failure: a `receive` error other than `Timeout`, a `send_acl` or
     `send_command` error other than `Busy` and `Timeout`.
@@ -1022,9 +1086,10 @@ the events (Events × phases, Host) and the calls (Entry points × phases, Host)
   point and in the drain, which keep going until their own end. `Host.poll` called by the app
   returns `InvalidPacket` for them, after the skip, and the next call carries on. Fatal and local
   errors end every wait and the drain, and reach the caller as themselves, never as
-  `CommandFailed`. A skipped malformed LE Connection Complete may hide a link the controller
-  holds; the host cannot name its handle, so that link stays until the peer or the supervision
-  timeout ends it, or Reset.
+  `CommandFailed`; the entry point hands what it owns to the host as it returns (Early exit). A
+  skipped malformed LE Connection Complete may hide a link the controller holds; the host cannot
+  name its handle, so that link stays until the peer or the supervision timeout ends it, or a
+  controller reset.
 - **Hardware Error.** The host changes no state on a Hardware Error and returns `HardwareError`.
   The app's recovery is `initialize`, which needs a command credit like any command. A Hardware
   Error carries only its Hardware_Code (§7.7.16), so a command outstanding when the controller
@@ -1061,28 +1126,49 @@ the events (Events × phases, Host) and the calls (Entry points × phases, Host)
     unexpected, and status 0x3C is unexpected in every state (Packet classes).
   - A peripheral completion never satisfies a central request. With no link up it installs its
     own handle and increments `peripheral_connections`, but only after validation; with a link up
-    it is an untracked link and still increments the counter (advertising below). In LE Enhanced
+    it is an untracked link and still increments the counter (advertising below), `untracked`
+    full or not. In LE Enhanced
     Connection Complete, peer address types 2 and 3 are resolved identity addresses
     (§7.7.65.10): the link is accepted, but no Session is created and `start_security` returns
     `Unsupported`.
   - *Initiation.* `connect_*` records `initiation` (the peer's address type and address) when it
     submits LE Create Connection, before its Command Status: the phase `submitted`. Status 0
     moves it to `sent`; a non-zero status ends it, and `connect_*` returns `CommandFailed` after
-    the drain. If the Command Status does not come by the reply deadline, 0x200D goes to `lost`,
+    the drain. In `submitted`, `sent` and `cancelling`, a matching central completion (status 0,
+    no link up) moves it to `connected` in whichever pass dispatches it, a command pass and the
+    drain included, and a later reply to LE Create Connection or to its Cancel leaves `connected`
+    as it is: a Command Status 0 never moves it back to `sent`. On ESP the completion can come
+    before the Command Status; on the nRF the status always comes first (Reply slot). If the
+    Command Status does not come by the reply deadline, 0x200D goes to `lost`,
     but the controller may have started initiating, so the initiation enters `cancelling` and
     `connect_*` sends LE Create Connection Cancel; `initiation` stays set, so a late completion
     is matched to it. At `connect_*`'s own deadline in `sent`, it enters `cancelling` the same
     way. In `cancelling`, a Cancel status of 0 is followed by the completion with Unknown
     Connection Identifier (0x02) (§7.8.13), which ends the initiation, and `connect_*` returns
     `Timeout`. A Cancel status of 0x0C (Command Disallowed: "No HCI_LE_Create_Connection ... command
-    is pending", §7.8.13) is success only if the drain completed this initiation, in the current
-    connection epoch with the handle it installed; a peripheral link interleaved in the drain does
-    not count. Without that completion the initiation ends and `connect_*` returns `Timeout`. If
+    is pending", §7.8.13) means the completion was already generated. It is success when this
+    initiation is `connected` by the end of the drain, whichever pass dispatched the completion:
+    the Cancel's own credit, slot or reply wait (completion first, then 0x0C), or the drain (0x0C
+    first). The completion must be this initiation's, in the current connection epoch with the
+    handle it installed; a peripheral link interleaved in either does not count. Without it the
+    initiation ends and `connect_*` returns `Timeout`. If
     the Cancel itself is lost (its own reply deadline), or its completion does not arrive within
     `procedure_timeout_ms` of the Cancel's reply, `connect_*` returns `Timeout` and the initiation
     becomes `orphaned`: the controller may still be initiating. An orphaned initiation ends at its
     completion (status 0: an untracked link, disconnected by the host; a failure: ended) or at
-    Reset. While it is set, `connect_*` returns `Busy`.
+    a controller reset. While it is set, `connect_*` returns `Busy`.
+  - *Initiation after an early exit.* When `connect_*` returns early (Early exit) with the
+    initiation in `submitted` or `sent`, or in `cancelling` before its own Cancel is submitted,
+    the initiation stays in, or enters, `cancelling`, now owned by the host, which owes a Create
+    Connection Cancel; `service_security` submits it as host work. In `submitted` the LE Create
+    Connection reply, now host-owned, still decides: a non-zero status ends the initiation and the
+    Cancel is no longer owed; status 0, or its reply deadline (0x200D to `lost`), keeps the Cancel
+    owed. The reply to the host's Cancel, whatever its status, or its reply deadline (0x200E to
+    `lost`), makes the initiation `orphaned`, and so does 0x200E already in `lost` when the Cancel
+    is due. When `connect_*`'s own Cancel was already submitted, or answered and its completion
+    awaited, the initiation becomes `orphaned` at once, and a Cancel reply still to come goes to
+    the host. While the host owns the initiation, a matching completion ends it as in `orphaned`:
+    status 0 is an untracked link, a failure just ends it, and an owed Cancel is dropped.
   - *Advertising.* Set Advertising Enable reads `peripheral_connections` before it is submitted.
     A non-zero status is the advertising-stop race only if the counter moved during the operation:
     a link that also disconnected within the drain still counts, and so does a peripheral link
@@ -1093,14 +1179,62 @@ the events (Events × phases, Host) and the calls (Entry points × phases, Host)
     cases), so the counter decides alone.
   - `disconnect` returns success on a non-zero status when the drained events ended the link it
     targeted (its connection epoch changed).
+- **Early exit.** An entry point that returns before an operation it owns has ended, on a fatal or
+  local error, its own deadline, the link's end, or `notify`'s subscription or permission ending,
+  hands that operation to the host, which ends it at one of its terminals. The base host freed
+  its reply slot on every return (`host.zig:run_command`, the `defer` on `command_pending`); this
+  host keeps the slot until the reply or its deadline instead, since the controller still holds
+  the command. Per operation:
+  - *Foreground command, `waiting`*: nothing was sent; nothing is handed over.
+  - *Foreground command, slot `submitted`*: the slot's owner becomes the host. The reply is
+    dropped when it comes, its deadline still runs and puts the opcode in `lost`, and the
+    opcode's own effect still applies (Command slot): LE Create Connection's status moves the
+    initiation, and Reset's Command Complete is a controller reset.
+  - *Foreground command, slot `replied`*: the slot is freed and the reply dropped.
+  - *The drain*: it holds no slot, since the reply was read first; the operations it serves are
+    handed over as their own items say.
+  - *Initiation*: in `submitted`, `sent`, or `cancelling` before its Cancel is submitted, it is
+    `cancelling` with the host owing the Cancel; with the Cancel submitted or answered, it is
+    `orphaned` (Correlation, Initiation after an early exit). Once `connected`, the link is the
+    host's current link and nothing is handed over.
+  - *Scan of `connect_named`*: on its deadline or a local error, the advertisement wait turns
+    scanning off with Set Scan Enable as a foreground command before returning, as the base host
+    does on any error of that wait (`host.zig:connect_named`); after a fatal error nothing more is
+    sent, and scanning stays on until a controller reset.
+  - *Advertising change*: ends with the call; its command, if still in the slot, is host-owned as
+    above, and `peripheral_connections` is not read again.
+  - *`disconnect`'s wait for Disconnection Complete*: nothing is owned; the link ends at its own
+    event, or stays.
+  - *Own frame of `notify`, `write(…, true)` or an ATT exchange*: removed from `Host.tx` if its
+    first fragment has not been accepted; once accepted it is in progress and completes (Waits).
+  - *ATT request on the link*: once its first fragment has been accepted, the bearer is marked
+    timed out, as the base host does at its ATT deadline (`host.zig:exchange`, `att_timed_out`),
+    so a late response is never taken for a later request: ATT requests return `Timeout`, unsent,
+    until the link's end, and the late response is unexpected (Packet classes). A request removed
+    unsent leaves the bearer usable.
+  - *`start_security`, `secure`, `tick`, `poll`*: they own nothing across passes. Security work
+    stays with the host and the Session, an owed outcome stays owed (a drain ended early leaves
+    it undrained), and a frame `tick` queued stays in `Host.tx` with its own terminals.
+
+  The Host tables under Entry points × phases give each call's early exit.
 - **Link end and reset.** A Disconnection Complete with status 0 for the current handle ends every
   operation bound to the link. It clears the Session with its queue, `Host.tx`, the SDU in
   progress, any queued security command and any owed outcome. It restores the ACL credits to the
   controller's buffer count, since the controller frees an ended link's unacknowledged packets
   (Vol 4 Part E §4.3). It leaves the command slot alone: a submitted command keeps it until its
   reply or deadline. A non-zero status changes nothing, and the link stays (§7.7.5).
-  `initialize`'s Reset ends everything, the slot, `lost`, `untracked` and an orphaned initiation
-  included, when its Command Complete arrives.
+  A *controller reset* is the Command Complete of a Reset in the slot or in `lost`, whoever owns
+  the slot (`lost`, above). On Reset "the current operational state will be lost" (§7.3.2), so
+  the host ends every operation at that dispatch: the link with its Session, `Host.tx`, the SDU
+  in progress, the security command and outcome and an ATT request in flight, as at the link's
+  end but with no Disconnection Complete to come; the initiation in any phase; `untracked`; a
+  command in the slot other than that Reset, whose reply cannot come; and `lost`, emptied. ACL
+  credits go back to the buffer count. When the Reset is `initialize`'s own, still waited on, its
+  reply is stored as usual and `initialize` goes on. Otherwise (a Reset handed to the host at an
+  early exit, or a lost Reset's late reply) `ControllerReset` is owed: the next outer pass reports
+  it once, before any other report, and an entry point waiting on an operation it ended returns
+  `ControllerReset`. The controller then runs with its default configuration, so the app's
+  recovery is `initialize`.
 
 Prior art. Zephyr's host (`subsys/bluetooth/host/`, read for behavior):
 - `hci_core.c` checks each event's minimum length before its handler runs; this design checks
@@ -1111,7 +1245,11 @@ Prior art. Zephyr's host (`subsys/bluetooth/host/`, read for behavior):
   and `bt_hci_le_enh_conn_complete` disconnects a completion with no pending connection, as the
   untracked-link Disconnect does.
 - `hci_core.c:le_ltk_request` answers a known link's LTK Request with a Negative Reply when SMP
-  has no key, as the security command does with no Session.
+  has no key, as the security command does with no Session; `smp.c:bt_smp_request_ltk` gives a
+  Secure Connections key only for zero Rand and EDIV, as the LTK reply's zero check does.
+- `smp.c:smp_dhkey_check` starts encryption at the central once the DHKey check passes, and
+  `smp_security_request` starts it from stored keys, the two central entries of LE Enable
+  Encryption here.
 - `hci_core.c` only logs a Hardware Error; the ruling here propagates it.
 - `smp.c` resets its timer after a PDU is handed to L2CAP, and sends Identity Information before
   Identity Address Information on one FIFO.
@@ -1142,30 +1280,34 @@ and keeps everything while a connect it admitted is still in flight.
 | `failed` | MPSL running; the SDC refused its sequence; entropy pool filling | `Ble.enable` error | reset only | foreground |
 | `faulted` | interrupts off, chip resetting. Not a stored value: nothing writes `phase` (it keeps its last value); this is the state from the moment interrupts are disabled until the reset | the library disabling interrupts before its MPSL assert or SDC fault handler, or the glue's reset path setting PRIMASK (refused resource, unexpected ECB interrupt, entropy deadline in `rand_poll`, `mpsl_init` reporting MPSL already initialized, a non-zero latency return, a handler or callback finding `owner` null) | reset | none (no write to `phase`) |
 
-Host operations (Host operation ownership). Every operation also ends at `initialize`'s Reset; the
-table lists the other ends.
+Host operations (Host operation ownership). Every operation also ends at a controller reset (Link
+end and reset); the table lists the other ends. An *early exit* is the owning entry point's return
+before the operation has ended (Early exit).
 
 | Operation | Phase | Entered by | Left by | Owner |
 | --- | --- | --- | --- | --- |
 | SMP PDU | `queued` (`Session.queue`) | the Session queueing it: `start`, `receive`, a job's end, key distribution, `abort`'s Pairing Failed | first fragment accepted: `sending`, or `submitted` for a one-fragment PDU; the security guard failing a key-distribution PDU: dropped; SMP timeout, the procedure's failure (`abort` and a failed encryption keep only their Pairing Failed; a received Pairing Failed drops all) or the link's end: dropped | Session |
-| SMP PDU, L2CAP frame | `sending` (`tx_current`, offset) | first fragment accepted for a frame longer than one fragment | last fragment accepted: `submitted`; the link's end: dropped. SMP timeout and the caller's deadline do not end it | Host (flush) |
+| SMP PDU, L2CAP frame | `sending` (`tx_current`, offset) | first fragment accepted for a frame longer than one fragment | last fragment accepted: `submitted`; the link's end: dropped. SMP timeout and the caller's early exit do not end it | Host (flush) |
 | SMP PDU | `submitted` | last fragment accepted; `Session.sent(opcode, now)` with the clock read after `send_acl` returned | terminal | controller |
-| L2CAP frame | `queued` (`Host.tx`; an owed response may take the reserved slot, any other frame needs two free) | `send_frame` (owed response; notification from `notify` or `tick`; Write Command; ATT request) | first fragment accepted; the security guard: an owed ATT response rewritten as its Error Response (stays `queued`), any other protected frame dropped; the deadline of `notify` or `write(…, true)` with the frame still here: removed, the call returns `Timeout`; the link's end: dropped | Host |
-| security command | `queued` (`security_command`, epoch) | LE LTK Request for the current peripheral link, with or without a Session (a second one while queued merges into it); `start_security` on a bonded central | built and submitted by an outer or procedure pass or `start_security`, with the slot free, a credit in hand and no failing outcome owed: `submitted`; built as LE Enable Encryption without a key: ended, outcome `SecurityFailed`; built with its opcode in `lost`: ended, outcome `SecurityTimeout`; the link's end: dropped, no outcome | Host, for the link |
-| security command | `submitted` (command slot, epoch) | submission | its Command Status or Complete: slot freed, status 0 consumed, a non-zero status owed as `CommandFailed`; reply deadline: opcode to `lost`, `SecurityTimeout` owed; either discarded if the epoch is not the current link's | command slot |
-| security outcome | `owed` (`security_outcome`, epoch) | a failing result of the security command (`CommandFailed`, `SecurityTimeout`, `SecurityFailed`) | reported once by the first reporter: `start_security` or `secure` on entry, `secure`'s wait, the end of an outer `poll`; `CommandFailed` after the drain; for LE Enable Encryption the Session's failed-encryption path first; the link's end or an epoch mismatch at the report: discarded (`secure` gets `Disconnected`, `poll` nothing) | Host |
-| untracked-link Disconnect | `queued` (`untracked`, at most two) | a well-formed status-0 LE Connection Complete the host does not track (Packet classes, Untracked link) | submitted by an outer or procedure pass with no security command queued, the slot free and a credit in hand: `submitted`; opcode 0x0406 in `lost`: dropped; Disconnection Complete status 0 for its handle: removed | Host |
+| L2CAP frame | `queued` (`Host.tx`; an owed response may take the reserved slot, any other frame needs two free) | `send_frame` (owed response; notification from `notify` or `tick`; Write Command; ATT request) | first fragment accepted; the security guard: an owed ATT response rewritten as its Error Response (stays `queued`), any other protected frame dropped; an early exit of the `notify`, `write(…, true)` or ATT exchange that queued it, with the frame still here (its deadline, where it returns `Timeout`; a fatal or local error; for `notify`, the subscription or permission ending): removed; the link's end: dropped | Host |
+| security command | `queued` (`security_command`, epoch; for an LTK reply, the Rand and EDIV check) | LE LTK Request for the current peripheral link, with or without a Session (a second one while queued merges into it and its Rand and EDIV replace the first's); at a central, LE Enable Encryption: `start_security` on a bonded central, the central's check of the peer's DHKey Check passing (in its dispatch or in the job unit that replays it), or a peer Security Request at a bonded central in `idle` whose bond meets it | built and submitted by an outer or procedure pass or `start_security`, with the slot free and a credit in hand (LE Enable Encryption also with no failing outcome owed; an LTK reply regardless): `submitted`; built as LE Enable Encryption without a key: ended, outcome `SecurityFailed`; built with its opcode in `lost`: ended, outcome `SecurityTimeout`; the link's end: dropped, no outcome | Host, for the link |
+| security command | `submitted` (command slot, epoch) | submission | its Command Status or Complete: slot freed, status 0 consumed, a non-zero status owed as `CommandFailed`, undrained; reply deadline: opcode to `lost`, `SecurityTimeout` owed; an LTK reply's failure with an outcome already owed: merged into it; either discarded if the epoch is not the current link's | command slot |
+| security outcome | `owed` (`security_outcome`, epoch; a `CommandFailed` undrained until its drain has run, the others final) | a failing result of the security command (`CommandFailed`, `SecurityTimeout`, `SecurityFailed`) with none owed; with one owed, an LTK reply's failure merges into it, which keeps its first error | reported once by the first reporter: `start_security` or `secure` on entry, a final outcome only; the end of an outer pass (`poll`, a pass of `secure`'s wait), after running the drain for an undrained `CommandFailed` (a drain ended by an error leaves it owed and undrained); for LE Enable Encryption the Session's failed-encryption path first; the link's end or an epoch mismatch at the report: discarded (`secure` gets `Disconnected`, `poll` nothing) | Host |
+| untracked-link Disconnect | `queued` (`untracked`, at most two) | a well-formed status-0 LE Connection Complete the host does not track (Packet classes, Untracked link) | submitted by an outer or procedure pass or `start_security` with the slot free, a credit in hand, no security command able to go and no host Cancel owed, whatever the security state (an owed outcome does not hold it): `submitted`; opcode 0x0406 in `lost`: dropped; Disconnection Complete status 0 for its handle: removed | Host |
 | untracked-link Disconnect | `submitted` | submission | its Command Status, whatever its status: done, reply dropped; reply deadline: opcode to `lost`, dropped | command slot (host owner) |
-| foreground command | `waiting` | an entry point calling `command` | slot free and a credit in hand: `submitted`; its opcode in `lost`: `Busy`, unsent; its deadline: `Timeout`, unsent | the entry point's wait |
-| command slot | `free` | start; a reply read or routed; a reply deadline | a submission | none |
-| command slot | `submitted` (owner, opcode, deadline; epoch for security) | `send_command` success | reply with its opcode: foreground owner, `replied`; security or host owner, `free`; deadline: `free`, opcode to `lost` | foreground entry point, security, or host |
-| command slot | `replied` | the foreground owner's reply | the owner reads it, drains first on a non-zero status: `free` | foreground entry point |
-| lost opcode | in `lost` | a reply deadline | a late reply with that opcode (credits updated, reply dropped); Reset's Command Complete (the host's reading of §7.3.2, Host operation ownership) | none |
-| initiation | `submitted` | LE Create Connection submitted, `initiation` recorded | Command Status 0: `sent`; non-zero: ended, `CommandFailed` after the drain; reply deadline: opcode to `lost`, `cancelling` | `connect_*` |
-| initiation | `sent` | LE Create Connection's Command Status 0 | matching central completion, no link up: `connected`; with a link up: ended, the link untracked, `connect_*` returns `Busy`; failure: ended, `ConnectionFailed`; `connect_*` deadline: `cancelling` | `connect_*` |
-| initiation | `cancelling` | Create Connection Cancel submitted | Cancel status 0 and the completion with 0x02: ended, `Timeout`; Cancel 0x0C: the drain decides (`connected` only for this initiation's own completion, else ended, `Timeout`); Cancel lost, or its completion absent `procedure_timeout_ms` after the Cancel's reply: `orphaned`, `Timeout` | `connect_*` |
-| initiation | `orphaned` | `cancelling` without a known end | its completion: status 0, the link untracked (host-owned Disconnect); a failure: ended | Host (`connect_*` has returned; a new `connect_*` returns `Busy`) |
-| advertising change | `submitted` | Set Advertising Enable submitted, `peripheral_connections` read | reply 0: done; non-zero: drain, then race (counter moved) or `CommandFailed` | `resume_advertising`, `stop_advertising`, `advertise*` |
+| foreground command | `waiting` | an entry point calling `command` | slot free and a credit in hand: `submitted`; its opcode in `lost`: `Busy`, unsent; its deadline: `Timeout`, unsent; a fatal or local error in its wait: that error, unsent | the entry point's wait |
+| command slot | `free` | start; a reply read, routed or dropped; a reply deadline; the early exit of a `replied` slot's owner; a controller reset (any command but `initialize`'s awaited Reset freed) | a submission | none |
+| command slot | `submitted` (owner, opcode, deadline; epoch for security) | `send_command` success | reply with its opcode: foreground owner, `replied`; security or host owner, `free`; deadline: `free`, opcode to `lost`; the foreground owner's early exit: stays `submitted`, owner the host; a controller reset by a lost Reset's reply: `free`, a foreground owner returns `ControllerReset` | foreground entry point, security, or host (its untracked-link Disconnect and Create Connection Cancel, and commands handed over at an early exit) |
+| command slot | `replied` | the foreground owner's reply | the owner reads it: `free`, before any drain on a non-zero status; the owner's early exit: `free`, reply dropped; a controller reset by a lost Reset's reply: `free`, reply dropped, the owner returns `ControllerReset` | foreground entry point |
+| lost opcode | in `lost` | a reply deadline | a late reply with that opcode (credits updated, reply dropped; a lost Reset's: a controller reset); a controller reset (the host's reading of §7.3.2, Host operation ownership) | none |
+| initiation | `submitted` | LE Create Connection submitted, `initiation` recorded | Command Status 0: `sent`; non-zero: ended, `CommandFailed` after the drain; a matching central completion before the status, no link up: `connected` (the later status 0 leaves it there); with a link up: ended, the link untracked, `connect_*` returns `Busy`; a failure completion: ended, `ConnectionFailed`; reply deadline: opcode to `lost`, `cancelling`; `connect_*`'s early exit: `cancelling`, host-owned, the Cancel owed | `connect_*` |
+| initiation | `sent` | LE Create Connection's Command Status 0 | matching central completion, no link up: `connected`; with a link up: ended, the link untracked, `connect_*` returns `Busy`; failure: ended, `ConnectionFailed`; `connect_*` deadline: `cancelling`; `connect_*`'s other early exits: `cancelling`, host-owned, the Cancel owed | `connect_*` |
+| initiation | `cancelling`, `connect_*`'s | Create Connection Cancel due from `connect_*` (its deadline in `sent`, or LE Create Connection's reply deadline) | a matching central completion, no link up, in any pass before the Cancel's outcome is known: `connected`; Cancel status 0 and the completion with 0x02: ended, `Timeout`; Cancel 0x0C: `connected` if this initiation is `connected` by the end of the drain, whichever pass dispatched its completion (the Cancel's own wait or the drain), else ended, `Timeout`; Cancel lost, or its completion absent `procedure_timeout_ms` after the Cancel's reply: `orphaned`, `Timeout`; 0x200E in `lost`: `orphaned`, `Timeout`; `connect_*`'s early exit: with its Cancel not yet submitted, `cancelling`, host-owned; submitted or answered, `orphaned` | `connect_*` |
+| initiation | `cancelling`, host-owned | `connect_*`'s early exit in `submitted` or `sent`, or before its own Cancel was submitted | a host-owned LE Create Connection's non-zero status: ended, the Cancel no longer owed; the host's Cancel replied (any status) or past its reply deadline, or 0x200E in `lost` when it is due: `orphaned`; a matching completion: status 0, the link untracked (host-owned Disconnect), a failure, ended; either way the owed Cancel dropped | Host (`connect_*` has returned; a new `connect_*` returns `Busy`) |
+| initiation | `orphaned` | `connect_*`'s `cancelling` without a known end; `connect_*`'s early exit with its Cancel submitted or answered; the host's Cancel replied or lost | its completion: status 0, the link untracked (host-owned Disconnect); a failure: ended | Host (`connect_*` has returned; a new `connect_*` returns `Busy`) |
+| advertising change | `submitted` | Set Advertising Enable submitted, `peripheral_connections` read | reply 0: done; non-zero: drain, then race (counter moved) or `CommandFailed`; the call's early exit: ended, its command host-owned if still in the slot | `resume_advertising`, `stop_advertising`, `advertise*` |
+| ATT request | `in flight` (`att_pending`) | an ATT exchange's request frame, first fragment accepted | its response: returned to the exchange; the exchange's early exit: the bearer timed out (`att_timed_out`) and the request abandoned, its late response unexpected; the link's end: ended | the ATT exchange |
+| controller reset report | `owed` (`controller_reset`) | a controller reset other than one by `initialize`'s own awaited Reset | reported once by the next outer pass, before any security outcome; `initialize`'s own Reset: cleared | Host |
 
 ### 2. Ownership
 
@@ -1198,17 +1340,19 @@ foreground only:
 | --- | --- | --- | --- |
 | `Session.queue` | the Session (queue; `abort`, a received Pairing Failed and a failed encryption drop as listed in Phases); the flush (remove the head once its first fragment is accepted, or drop a key-distribution PDU the security guard fails); `Session.tick` on expiry (clear); the link's end (discarded with the Session) | the flush | FIFO; nothing else removes a PDU |
 | `Session.deadline` | `Session.start` (arm); `Session.sent` (reset, only when not past it); `receive` of Security Request, Pairing Request or Keypress Notification (reset) | `Session.tick` | expiry is recorded (`timed_out`) before any PDU is dropped |
-| `Host.tx` | `send_frame` (append: an owed response into any free slot, any other frame only with two free; `NoBuffer` when an owed response finds none); the flush (remove the head once its first fragment is accepted; the security guard rewrites or drops a protected head); `notify` and `write(…, true)` at their deadline (remove their own frame if its first fragment is not yet accepted); Disconnection Complete (clear) | the flush | FIFO; one slot kept for an owed response; an SMP timeout never touches it |
-| `tx_current` (frame, offset) | the flush (set at the first fragment, advance per fragment, clear at the last); Disconnection Complete (clear) | the flush | while set, no other frame starts |
-| `acl_credits` | the flush (take one per fragment, restore on `Busy` or `Timeout`); Number Of Completed Packets (restore, after the whole event is validated); Disconnection Complete (back to the buffer count); `initialize` | the flush | never above the buffer count |
+| `Host.tx` | `send_frame` (append: an owed response into any free slot, any other frame only with two free; `NoBuffer` when an owed response finds none); the flush (remove the head once its first fragment is accepted; the security guard rewrites or drops a protected head); `notify`, `write(…, true)` and an ATT exchange at any early exit (remove their own frame if its first fragment is not yet accepted); Disconnection Complete and a controller reset (clear) | the flush | FIFO; one slot kept for an owed response; an SMP timeout never touches it |
+| `tx_current` (frame, offset) | the flush (set at the first fragment, advance per fragment, clear at the last); Disconnection Complete and a controller reset (clear) | the flush | while set, no other frame starts |
+| `acl_credits` | the flush (take one per fragment, restore on `Busy` or `Timeout`); Number Of Completed Packets (restore, after the whole event is validated); Disconnection Complete and a controller reset (back to the buffer count); `initialize` | the flush | never above the buffer count |
 | `command_credits` | every valid Command Complete or Command Status (set from Num_HCI_Command_Packets); submission (take one) | submission | no command without one, Reset included |
-| command slot (owner, opcode, deadline, reply; epoch for a security owner) | submission (set); its reply (store for a foreground owner, route for security, drop for the host owner); the owner's read; its deadline (free) | the owning entry point's wait; dispatch (match by opcode) | one command in flight; a foreground wait never reads a security or host reply |
-| `lost` (opcodes) | a reply deadline (add); a late reply with that opcode (remove); Reset's Command Complete (clear) | dispatch; submission (a same-opcode command is never sent, Reset included) | at most one entry per opcode |
-| `security_command` (kind, epoch) | a validated LE LTK Request for the current peripheral link, with or without a Session (set, or merge into one queued); `start_security` (bonded central); `service_security` (clear at submission, or when it ends unsent); Disconnection Complete (clear) | `service_security` | at most one queued per link; built from the Session's live state only at submission |
-| `security_outcome` (error, epoch) | `service_security` (an unsent end); dispatch of the security command's non-zero reply; its reply deadline | the reporters: `start_security` and `secure` on entry, `secure`'s wait, the end of an outer `poll`; `service_security` (no submission while set) | written only with none owed (submission waits for the report); read and cleared once; discarded at the link's end or on an epoch mismatch |
-| `untracked` (handles, at most two) | dispatch of an untracked-link completion (append; `NoBuffer` when full); `service_security` (remove the head at submission, or when 0x0406 is in `lost`); Disconnection Complete status 0 for a queued handle (remove); Reset (clear) | `service_security` | FIFO; a handle is never the current link's |
-| `initiation` (peer, phase) | `connect_*` (set when it submits LE Create Connection); LE Create Connection's Command Status; a validated central completion that matches it; its failure; the Cancel path; `connect_*`'s end (clear, or leave it `orphaned`); Reset (clear) | dispatch; `connect_*` (`Busy` while orphaned) | matched by role, peer address type and address |
-| `peripheral_connections` | a validated peripheral LE Connection Complete with status 0, tracked or untracked (increment) | Set Advertising Enable (before submission and after the drain) | moves only after the event is validated |
+| command slot (owner, opcode, deadline, reply; epoch for a security owner) | submission (set); its reply (store for a foreground owner, route for security, drop for the host owner); the owner's read (free); the foreground owner's early exit (owner to the host, or free a `replied` slot); its deadline (free); a controller reset (free any command but `initialize`'s awaited Reset) | the owning entry point's wait; dispatch (match by opcode) | one command in flight; a foreground wait never reads a security or host reply; no entry point owns the slot after it has returned |
+| `lost` (opcodes) | a reply deadline (add); a late reply with that opcode (remove); a controller reset (clear) | dispatch; submission (a same-opcode command is never sent, Reset included) | at most one entry per opcode |
+| `security_command` (kind, epoch; Rand and EDIV check for an LTK reply) | a validated LE LTK Request for the current peripheral link, with or without a Session (set, or merge into one queued, taking the later Rand and EDIV); at a central, `start_security` (bonded), the Session's DHKey check passing (dispatch or job unit), and a peer Security Request answered from a bond (set); `service_security` (clear at submission, or when it ends unsent); Disconnection Complete and a controller reset (clear) | `service_security` | at most one queued per link; built from the Session's live state and the latest request's Rand and EDIV only at submission |
+| `security_outcome` (error, epoch, undrained) | `service_security` (an unsent end); dispatch of the security command's non-zero reply (set undrained); its reply deadline; an LTK reply's failure while one is owed (merged, the first error kept); the end of an outer pass (the drain run: drained; the report: cleared) | the reporters: `start_security` and `secure` on entry (a final outcome only), the end of an outer pass (`poll`, `secure`'s wait); `service_security` (no LE Enable Encryption submitted while set) | at most one owed; reported and cleared once; discarded at the link's end, at a controller reset, or on an epoch mismatch |
+| `untracked` (handles, at most two) | dispatch of an untracked-link completion (append; when full, not appended and `NoBuffer` after the event's other changes); `service_security` (remove the head at submission, whatever the security state, or when 0x0406 is in `lost`); Disconnection Complete status 0 for a queued handle (remove); a controller reset (clear) | `service_security` | FIFO; a handle is never the current link's |
+| `initiation` (peer, phase, owner, Cancel owed) | `connect_*` (set when it submits LE Create Connection); LE Create Connection's Command Status, whoever owns the slot; a validated central completion that matches it, in any pass; its failure; the Cancel path, `connect_*`'s or the host's; `connect_*`'s end (clear; leave it `orphaned`; or, at an early exit, hand it to the host with the Cancel owed); `service_security` (submit the owed Cancel); a controller reset (clear) | dispatch; `service_security` (the owed Cancel); `connect_*` (`Busy` while the host owns it) | matched by role, peer address type and address; owned by `connect_*` only while it waits |
+| `peripheral_connections` | a validated peripheral LE Connection Complete with status 0, tracked or untracked, `untracked` full or not (increment) | Set Advertising Enable (before submission and after the drain) | moves only after the event is validated |
+| `att_pending`, `att_timed_out` | an ATT exchange (set `att_pending` when it queues its request; clear it on return; set `att_timed_out` at an early exit once the request's first fragment was accepted); the response's dispatch (store it); the link's end and a controller reset (clear both) | dispatch (match a response); an ATT exchange (`Busy` while pending, `Timeout` while timed out) | one request in flight per bearer; a late response never satisfies a later request |
+| `controller_reset` (owed) | dispatch of a controller reset (set, unless it is `initialize`'s own awaited Reset); the end of an outer pass (clear when reported) | the end of an outer pass | reported once, before any security outcome |
 
 The fields an interrupt shares with the foreground are `owner` (read only by handlers),
 `low_priority_pending` and `low_priority_pended_at`, the entropy ring with its two counters and the
@@ -1261,13 +1405,14 @@ Host: events × the command slot. Columns are the slot's phases and `lost`.
 
 | Event | `free` | `submitted`, foreground | `submitted`, security | `submitted`, host (untracked-link Disconnect) | `replied` | opcode in `lost` |
 | --- | --- | --- | --- | --- | --- | --- |
-| Command Complete or Status with the slot's opcode | cannot occur: with the slot free there is no slot opcode, so the reply is classed by the rows below (lost, 0x0000, else unexpected) | stored: `replied` | slot `free`; status 0 consumed; non-zero owed as `CommandFailed` (no later event follows, §4.5); discarded if the epoch is not the current link's | slot `free`, reply dropped whatever its status | unexpected: credits set, skipped | cannot occur: this column's opcode is not the slot's |
-| Command Complete or Status with a lost opcode | removed from `lost`, dropped | same | same | same | same | removed from `lost`, dropped |
+| Command Complete or Status with the slot's opcode, Reset's excepted (its own row) | cannot occur: with the slot free there is no slot opcode, so the reply is classed by the rows below (lost, 0x0000, else unexpected) | stored: `replied` | slot `free`; status 0 consumed; non-zero owed as `CommandFailed`, undrained (no later event follows, §4.5), or merged into an owed outcome; discarded if the epoch is not the current link's | slot `free`, reply dropped whatever its status; LE Create Connection's status moves a host-owned initiation (non-zero: ended; 0: the Cancel stays owed); the host's Cancel's makes it `orphaned` | unexpected: credits set, skipped | cannot occur: this column's opcode is not the slot's |
+| Command Complete or Status with a lost opcode, Reset's excepted (its own row) | removed from `lost`, dropped | same | same | same | same | removed from `lost`, dropped |
 | Command Complete or Status, opcode 0x0000 | credits set | credits set | credits set | credits set | credits set | credits set |
-| reply deadline passes | no deadline runs (nothing submitted) | opcode to `lost`, slot `free`; the entry point returns `Timeout` (`connect_*` on LE Create Connection: `cancelling`) | opcode to `lost`, slot `free`; `SecurityTimeout` owed, or discarded on an epoch mismatch | opcode to `lost`, slot `free`; the Disconnect dropped | no deadline runs (the owner holds the reply) | the opcode stays in `lost` |
+| reply deadline passes | no deadline runs (nothing submitted) | opcode to `lost`, slot `free`; the entry point returns `Timeout` (`connect_*` on LE Create Connection: `cancelling`) | opcode to `lost`, slot `free`; `SecurityTimeout` owed, merged into an owed outcome, or discarded on an epoch mismatch | opcode to `lost`, slot `free`; the command dropped; a host-owned LE Create Connection keeps the Cancel owed, the host's Cancel makes the initiation `orphaned` | no deadline runs (the owner holds the reply) | the opcode stays in `lost` |
+| the foreground owner's early exit (Early exit) | nothing owned | owner the host: the reply dropped when it comes, the deadline still running; the opcode's own effect still applies | not the owner: unchanged | unchanged | slot `free`, reply dropped | unchanged |
 | Disconnection Complete, status 0, current handle | Link end; slot unchanged | Link end; slot kept until reply or deadline | Link end; slot kept; the result is discarded when it comes (epoch) | Link end; slot kept | Link end; the owner still reads its reply | Link end; `lost` unchanged |
 | Hardware Error, valid | returned by the pass | returned to the waiting entry point; slot kept | returned by the pass; slot kept | returned by the pass; slot kept | returned to the owner | returned by the pass |
-| Reset's Command Complete | `initialize` ends every operation | Reset is this foreground command: `initialize` ends every operation | cannot occur: Reset waits for the slot | cannot occur: Reset waits for the slot | the owner reads it, then as `free` | `lost` emptied; Reset itself is never sent while its own opcode is in `lost` |
+| Command Complete for Reset (0x0C03): a controller reset when a Reset is in the slot or in `lost`; unexpected otherwise | no Reset in `lost`: unexpected, credits set, skipped; a Reset in `lost`: the last column | `initialize`'s own Reset: stored, `replied`, and a controller reset with nothing owed; another opcode in the slot: unexpected, skipped, unless a Reset is in `lost` (the last column) | unexpected, skipped, unless a Reset is in `lost` (the last column) | a Reset handed to the host by `initialize`'s early exit: slot `free`, a controller reset, `ControllerReset` owed; another opcode: unexpected, skipped, unless a Reset is in `lost` (the last column) | unexpected (a second reply to the slot's Reset, or no Reset sent), skipped, unless a Reset is in `lost` (the last column) | a lost Reset's late reply, whatever the slot's phase: a controller reset; `lost` emptied; the slot freed, its foreground owner, or the owner of a stored reply, returning `ControllerReset`, a security result discarded with the link; `ControllerReset` owed. Reset itself is never sent while its own opcode is in `lost` |
 | ignored packet | nothing | nothing, the wait goes on | nothing | nothing | nothing | nothing |
 | malformed or unexpected packet | skipped; `poll` returns `InvalidPacket` | skipped, the wait goes on | skipped | skipped | skipped | skipped |
 
@@ -1276,18 +1421,27 @@ Host: events × link-bound operations. "Current" means the event names the curre
 | Event | SMP PDU `queued` | L2CAP frame `queued` | `sending` | security command `queued` | security outcome `owed` | initiation `submitted`, `sent` or `cancelling` | initiation `orphaned` | untracked-link Disconnect `queued` | advertising change `submitted` |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
 | Number Of Completed Packets, valid | sent by the next flush with credit | sent after `Session.queue` is empty | continued | unchanged | unchanged | unchanged | unchanged | unchanged | unchanged |
-| LE Connection Complete, central, status 0, initiation's peer, no link up | none queued (no link yet) | none queued | none in progress | none queued | none owed (no link yet) | `connected`; handle installed | ended; the link untracked | unchanged | unchanged (a central link does not stop advertising) |
-| LE Connection Complete, central, status 0, with a link up or matching no initiation | unchanged | unchanged | unchanged | unchanged | unchanged | with a link up and the initiation's peer: ended, `connect_*` returns `Busy`; otherwise unchanged; the link untracked either way | the initiation's peer: ended; the link untracked | the handle appended | unchanged |
-| LE Connection Complete, peripheral, status 0 | none queued if no link is up; with a link up: unchanged | same | same | same | same | unchanged; a central request is never satisfied | unchanged | with a link up: the handle appended | `peripheral_connections` moved: the race, even if the link ends in the drain or is untracked |
-| LE Connection Complete, failure, not 0x3C | unchanged | unchanged | unchanged | unchanged | unchanged | ended: `submitted` or `sent`: `ConnectionFailed`; `cancelling` with 0x02 after a Cancel: `Timeout` | ended | unchanged | unchanged |
+| LE Connection Complete, central, status 0, initiation's peer, no link up | none queued (no link yet) | none queued | none in progress | none queued | none owed (no link yet) | `connect_*`'s, in any phase and whichever pass dispatches it (a command pass or the drain included): `connected`, handle installed, and a later Command Status 0 or Cancel reply leaves it `connected`; host-owned `cancelling`: ended, the link untracked, the owed Cancel dropped | ended; the link untracked | the handle appended if the initiation was host-owned or orphaned (full: not appended, `NoBuffer` after the other changes); otherwise unchanged | unchanged (a central link does not stop advertising) |
+| LE Connection Complete, central, status 0, with a link up or matching no initiation | unchanged | unchanged | unchanged | unchanged | unchanged | with a link up and the initiation's peer: ended, `connect_*` returns `Busy` (host-owned: just ended); otherwise unchanged; the link untracked either way | the initiation's peer: ended; the link untracked | the handle appended (full: not appended, `NoBuffer` after the other changes) | unchanged |
+| LE Connection Complete, peripheral, status 0 | none queued if no link is up; with a link up: unchanged | same | same | same | same | unchanged; a central request is never satisfied | unchanged | with a link up: the handle appended (full: not appended, `NoBuffer` after the counter moves) | `peripheral_connections` moved: the race, even if the link ends in the drain or is untracked, `untracked` full or not |
+| LE Connection Complete, failure, not 0x3C | unchanged | unchanged | unchanged | unchanged | unchanged | ended: `submitted` or `sent`: `ConnectionFailed`; `connect_*`'s `cancelling` with 0x02 after a Cancel: `Timeout`; host-owned `cancelling`: ended, the owed Cancel dropped | ended | unchanged | unchanged |
+| Command Status for LE Create Connection, whoever owns the slot | unchanged | unchanged | unchanged | unchanged | unchanged | `submitted`: 0, `sent`; non-zero, ended (`CommandFailed` after the drain). Host-owned `cancelling`: non-zero, ended and the Cancel no longer owed; 0, the Cancel stays owed. An initiation already `connected` by an earlier completion has ended and does not move | unchanged | unchanged | unchanged |
+| reply to Create Connection Cancel | unchanged | unchanged | unchanged | unchanged | unchanged | `connect_*`'s: 0, wait for the 0x02 completion; 0x0C, `connected` if this initiation is `connected` by the end of the drain, else ended; the host's: `orphaned` | a Cancel reply that went to the host at `connect_*`'s early exit: dropped | unchanged | unchanged |
+| `connect_*`'s early exit (Early exit) | not link-bound: unchanged | unchanged | unchanged | unchanged | unchanged | `submitted`, `sent`, or `cancelling` before its Cancel is submitted: host-owned `cancelling`, the Cancel owed (in `submitted`, the host-owned reply still decides); Cancel submitted or answered: `orphaned` | unchanged | unchanged | unchanged |
+| early exit of `notify`, `write(…, true)` or an ATT exchange (Early exit) | unchanged | the call's own frame removed if its first fragment is not yet accepted; other frames kept. An ATT request already accepted marks the bearer timed out | continued: an accepted frame completes | unchanged | unchanged | unchanged | unchanged | unchanged | unchanged |
+| early exit of an advertising command (Early exit) | unchanged | unchanged | unchanged | unchanged | unchanged | unchanged | unchanged | unchanged | ended; its command host-owned if still in the slot |
+| controller reset (Link end and reset) | dropped with the Session | dropped | dropped | dropped | discarded | ended; a waiting `connect_*` returns `ControllerReset` | ended | cleared | ended; its call returns `ControllerReset` |
 | LE Connection Complete, failure, with no initiation, or status 0x3C | unexpected: unchanged | same | same | same | same | unexpected (0x3C): unchanged | unexpected (0x3C): unchanged | unchanged | unchanged |
 | Disconnection Complete, status 0, current handle | dropped with the Session | dropped | dropped | dropped | discarded | the initiation is not bound to the link: unchanged | unchanged | unchanged | unchanged |
 | Disconnection Complete, status 0, handle in `untracked` | unchanged | unchanged | unchanged | unchanged | unchanged | unchanged | unchanged | that entry removed | unchanged |
 | Disconnection Complete, non-zero status | unchanged | unchanged | unchanged | unchanged | unchanged | unchanged | unchanged | unchanged | unchanged |
-| LE LTK Request, current peripheral link, nothing queued | unchanged | unchanged | unchanged | queued (Negative Reply with no Session), with the epoch; submitted when the slot is free, a credit in hand and no failure owed | held: the new command waits until the outcome is reported | unchanged | unchanged | unchanged | unchanged |
-| LE LTK Request, current peripheral link, one already queued | unchanged | unchanged | unchanged | merged: the one reply, built at submission, answers both | unchanged | unchanged | unchanged | unchanged | unchanged |
+| LE LTK Request, current peripheral link, nothing queued | unchanged | unchanged | unchanged | queued with the epoch and its Rand and EDIV check (built as Negative Reply with no Session, or with Rand or EDIV not all zero); submitted when the slot is free and a credit is in hand, an owed failure or not | unchanged: the reply still goes; a failure of it merges into the owed outcome | unchanged | unchanged | unchanged | unchanged |
+| LE LTK Request, current peripheral link, one already queued | unchanged | unchanged | unchanged | merged: the queued command takes this request's Rand and EDIV check; the one reply, built at submission, answers both | unchanged | unchanged | unchanged | unchanged | unchanged |
 | LE LTK Request, current peripheral link, the previous reply `submitted` | unchanged | unchanged | unchanged | queued as the next | unchanged | unchanged | unchanged | unchanged | unchanged |
 | LE LTK Request, current central link | unexpected: unchanged | same | same | same | same | same | same | same | same |
+| peer's Pairing DHKey Check at a central, check passing (dispatched in any pass, or replayed by the job unit after a job) | unchanged: the central queues no PDU until encryption | unchanged | continued | LE Enable Encryption queued with the epoch; submitted by an outer or procedure pass or `start_security` with the slot free, a credit in hand and no failure owed | unchanged; the new command waits for the report | unchanged | unchanged | unchanged | unchanged |
+| peer's Security Request at a central, Session `idle`, bonded with a key that meets the request | none queued: the Session moves to `complete` | unchanged | continued | LE Enable Encryption queued with the epoch, as the row above | unchanged; the new command waits for the report | unchanged | unchanged | unchanged | unchanged |
+| peer's Security Request at a central, Session `idle`, no bond or one that does not meet the request | Pairing Request queued (`Session.start`) | unchanged | continued | unchanged | unchanged | unchanged | unchanged | unchanged | unchanged |
 | Encryption Change, current, status 0 and Encryption_Enabled 0x01, or Key Refresh Complete status 0 | the Session goes on (key distribution may queue PDUs) | the security guard passes frames that now meet their permission | continued | unchanged | unchanged | unchanged | unchanged | unchanged | unchanged |
 | Encryption Change, current, non-zero status or Encryption_Enabled 0x00, or Key Refresh Complete non-zero | the Session's failed-encryption path: all but Pairing Failed dropped | kept; the security guard rewrites or drops a protected frame at its first fragment | continued (a protected frame is one fragment, so none is in progress) | kept; built at submission from the failed Session: an LTK reply becomes Negative Reply, LE Enable Encryption ends with `SecurityFailed` | unchanged | unchanged | unchanged | unchanged | unchanged |
 | SMP timeout (`Session.tick`) | dropped after `timed_out` is recorded | kept | completed; not credited | kept (it is the link's, not the procedure's); LE Enable Encryption built later ends with `SecurityFailed` | unchanged | no Session involved: unchanged | unchanged | unchanged | unchanged |
@@ -1350,36 +1504,38 @@ Host entry points × the command slot (Host operation ownership). Entry points a
 the `submitted`, foreground and `replied` columns are reached only from a callback (an
 advertisement or ATT diagnostic callback) running inside another entry point's pass.
 
-| Call | `free` | `submitted`, security or host | `submitted`, foreground, or `replied` | its own opcode in `lost` |
-| --- | --- | --- | --- | --- |
-| `Host.poll` (outer pass) | run: job unit, tick, `service_security` (builds and submits a queued security command, or else the head of `untracked`, with a credit), flush, receive, dispatch, flush; then returns an owed security outcome, `InvalidPacket` for a skipped packet, fatal and local errors, or `Timeout` when idle | same, without submitting | `Busy` from a callback | sends no foreground command: its security command's opcode in `lost` ends it with `SecurityTimeout`, which this pass reports |
-| procedure pass (inside `notify`, `write(…, true)`, an ATT exchange, `connect_*`'s waits for an advertisement or a completion, `disconnect`'s wait for Disconnection Complete) | run: as an outer pass, but an owed outcome stays owed; skipped packets do not end the wait | same, without submitting | it is that entry point's own wait, which holds no command | as `Host.poll`, the outcome left owed |
-| command pass (inside a command's credit, slot or reply wait, `initialize` included) | run: tick, flush, receive, dispatch, flush; no job unit, no submission | same | it is that command's own wait | not reached: the command returned `Busy` before waiting |
-| `start_security` | run one step (Entry points, security work, below) | same; a security command it queues waits for the slot | `Busy` from a callback | its LE Enable Encryption ends with `SecurityTimeout`, returned at once |
-| `secure` | `start_security`, or join pending work, then outer passes until the result | same | `Busy` from a callback | as `start_security` |
-| a foreground command (`scan`, `advertise*`, `configure_advertising`, `set_advertising_*`, `disconnect`'s Disconnect) | wait for a credit in command passes, then submit and wait for the reply in command passes; `Timeout` past its deadline, unsent or lost | wait in command passes for the slot; the security or host reply is routed, never returned here; `Timeout` past its deadline, unsent | `Busy` | `Busy`, unsent |
-| `initialize` (Reset first) | as a foreground command | same | `Busy` | Reset in `lost`: `Busy`, unsent; another opcode in `lost` does not hold Reset; its Command Complete empties `lost` |
-| `connect_*` (LE Create Connection) | `initiation` set (`submitted`), then as a foreground command; then procedure passes until the completion or its deadline; `Busy` while an initiation is orphaned | same | `Busy` | 0x200D in `lost`: `Busy`, unsent, no initiation |
-| `connect_*` cancel path (reply deadline of LE Create Connection, or `connect_*`'s deadline) | Create Connection Cancel as a foreground command; status 0: procedure passes until the 0x02 completion, then `Timeout`; 0x0C: the drain, then `connected` only for this initiation's own completion, else `Timeout`; Cancel lost or no completion: `orphaned`, `Timeout` | same | `Busy` | 0x200E in `lost`: unsent; the initiation becomes `orphaned`, `Timeout` |
-| `stop_advertising`, `resume_advertising` | snapshot `peripheral_connections`, submit, then Correlation's race rule | same | `Busy` | `Busy`, unsent |
-| `notify` | wait in procedure passes for an unreserved `Host.tx` slot, queue the notification, then procedure passes until its first fragment is accepted (`true`); `false` if the link, subscription or permission ends first; past `procedure_timeout_ms` the frame is removed if still queued and `Timeout` is returned | same | `Busy` from a callback | sends no command |
-| `write(…, true)` (Write Without Response) | as `notify`: wait for an unreserved slot, queue the Write Command, procedure passes until its first fragment is accepted; `Disconnected` if the link ends first; past `procedure_timeout_ms` the frame is removed if still queued and `Timeout` is returned | same | `Busy` from a callback | sends no command |
-| `tick` (peripheral notifications) | queue the notification and flush once; never waits; with no unreserved slot, skip it and leave `last_notify_ms`, so the next call retries | same | same | sends no command |
-| ATT exchange (`read`, `write`, `discover`, `subscribe`) | queue the request (`NoBuffer`, unsent, with no unreserved slot), procedure passes until the response; existing ATT rules | same | `Busy` from a callback | sends no command |
+| Call | `free` | `submitted`, security or host | `submitted`, foreground, or `replied` | its own opcode in `lost` | early exit (fatal or local error, deadline, link end): what it owns goes to the host |
+| --- | --- | --- | --- | --- | --- |
+| `Host.poll` (outer pass) | run: tick, job unit, `service_security` (submits a queued security command that may go, or else host work: an owed Cancel, then the head of `untracked`, with a credit), flush, receive, dispatch, flush; then returns a pending `ControllerReset`, else an owed security outcome (after the drain for an undrained `CommandFailed`), else `InvalidPacket` for a skipped packet, fatal and local errors, or `Timeout` when idle | same, without submitting | `Busy` from a callback | sends no foreground command: its security command's opcode in `lost` ends it with `SecurityTimeout`, which this pass reports | owns nothing across passes; an outcome whose drain an error ended stays owed and undrained, and the error is returned |
+| procedure pass (inside `notify`, `write(…, true)`, an ATT exchange, `connect_*`'s waits for an advertisement or a completion, `disconnect`'s wait for Disconnection Complete) | run: as an outer pass, but an owed outcome or controller reset stays owed, with no drain; skipped packets do not end the wait | same, without submitting | it is that entry point's own wait, which holds no command | as `Host.poll`, the outcome left owed | owns nothing itself; its entry point's row applies (`disconnect`'s wait owns nothing: the link ends at its own event) |
+| command pass (inside a command's credit, slot or reply wait, `initialize` included) | run: tick, flush, receive, dispatch (SMP PDUs still reach the Session), flush; no job unit, no submission | same | it is that command's own wait | not reached: the command returned `Busy` before waiting | its command's row applies |
+| `start_security` | run one step (Entry points, security work, below) | same; a security command it queues waits for the slot | `Busy` from a callback | its LE Enable Encryption ends with `SecurityTimeout`, returned at once | owns nothing: what it queued stays with the Session and the host; a transport failure from its flush is returned |
+| `secure` | `start_security`, or join pending work, then outer passes until the result | same | `Busy` from a callback | as `start_security` | owns nothing: the work stays with the Session and the host (Entry points, security work) |
+| a foreground command (`scan`, `advertise*`, `configure_advertising`, `set_advertising_*`, `disconnect`'s Disconnect) | wait for a credit in command passes, then submit and wait for the reply in command passes; `Timeout` past its deadline, unsent or lost | wait in command passes for the slot; the security or host reply is routed, never returned here; `Timeout` past its deadline, unsent | `Busy` | `Busy`, unsent | `waiting`: unsent, nothing owned; slot `submitted`: owner the host, its reply dropped, its deadline still running; slot `replied`: `free`, reply dropped; in the drain: no slot held |
+| `initialize` (Reset first) | as a foreground command | same | `Busy` | Reset in `lost`: `Busy`, unsent; another opcode in `lost` does not hold Reset; a lost Reset's late Command Complete is a controller reset that empties `lost` | as a foreground command; a Reset handed to the host is a controller reset when its Command Complete comes, with `ControllerReset` owed |
+| `connect_*` (LE Create Connection) | `initiation` set (`submitted`), then as a foreground command; then procedure passes until the completion or its deadline; `Busy` while the host owns an initiation (host-owned `cancelling` or `orphaned`) | same | `Busy` | 0x200D in `lost`: `Busy`, unsent, no initiation | initiation in `submitted` or `sent`: host-owned `cancelling`, the Cancel owed (in `submitted` the host-owned reply still decides); `connected`: nothing to hand over; `connect_named`'s advertisement wait: scanning turned off first, except after a fatal error |
+| `connect_*` cancel path (reply deadline of LE Create Connection, or `connect_*`'s deadline) | Create Connection Cancel as a foreground command; status 0: procedure passes until the 0x02 completion, then `Timeout`; 0x0C: the drain, then `connected` if this initiation is `connected` by its end, whichever pass dispatched the completion, else `Timeout`; Cancel lost or no completion: `orphaned`, `Timeout` | same | `Busy` | 0x200E in `lost`: unsent; the initiation becomes `orphaned`, `Timeout` | Cancel not yet submitted: host-owned `cancelling`, the Cancel owed; submitted or answered (the 0x0C drain included, unless `connected` by then): `orphaned`, a reply still to come dropped by the host |
+| `stop_advertising`, `resume_advertising` | snapshot `peripheral_connections`, submit, then Correlation's race rule | same | `Busy` | `Busy`, unsent | the advertising change ends; its command, if still in the slot, host-owned |
+| `notify` | wait in procedure passes for an unreserved `Host.tx` slot, queue the notification, then procedure passes until its first fragment is accepted (`true`); `false` if the link, subscription or permission ends first; past `procedure_timeout_ms` the frame is removed if still queued and `Timeout` is returned | same | `Busy` from a callback | sends no command | its frame removed if its first fragment is not yet accepted, on every return but `true`; an accepted frame completes |
+| `write(…, true)` (Write Without Response) | as `notify`: wait for an unreserved slot, queue the Write Command, procedure passes until its first fragment is accepted; `Disconnected` if the link ends first; past `procedure_timeout_ms` the frame is removed if still queued and `Timeout` is returned | same | `Busy` from a callback | sends no command | as `notify` |
+| `tick` (peripheral notifications) | queue the notification and flush once; never waits; with no unreserved slot, skip it and leave `last_notify_ms`, so the next call retries | same | same | sends no command | owns nothing after it returns: a queued notification keeps its own terminals; a transport failure from its flush is returned |
+| ATT exchange (`read`, `write`, `discover`, `subscribe`) | queue the request (`NoBuffer`, unsent, with no unreserved slot), procedure passes until the response; existing ATT rules | same | `Busy` from a callback | sends no command | request not yet accepted: removed, the bearer usable; accepted: the bearer timed out until the link's end, the late response unexpected |
 
 Host entry points × security work. A Session exists only with a link, `configure_security`, and a
 peer that is not a resolved identity (Correlation). "Pending" is the initial request queued, a
-pairing in progress, or a security command queued or submitted. A failing outcome owed is
-reported first, before any column applies: `start_security` and `secure` return it (once), and
-`Host.poll` returns it at the end of its pass.
+pairing in progress, a security command queued or submitted, or an undrained `CommandFailed` owed.
+A final failing outcome owed is reported first, before any column applies: `start_security` and
+`secure` return it (once). An undrained `CommandFailed` is reported only at the end of an outer
+pass, after its drain: by `Host.poll`, or by `secure`'s wait.
 
 | Call | no Session | `idle`, nothing pending | initial request `queued` | pairing in progress (request submitted, job, exchange) | security command `queued` or `submitted` | `complete`, not encrypted (bonded central before Encryption Change, or pairing done and Encryption Change not yet in) | `complete`, encrypted | `failed` | `timed_out` | a failing outcome owed |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| `start_security` | `Unsupported` | central bonded: queue LE Enable Encryption; otherwise `Session.start` queues the request; then one non-blocking step (tick, `service_security`, flush); success | `Busy` | `Busy` | `Busy` | `Busy` (its encryption is pending) | success | `Busy` (one pairing per connection, as today) | `Timeout` | that outcome's error, cleared |
-| `secure` | `Unsupported` | as `start_security`, then outer passes until encrypted (success), Pairing Failed (`SecurityFailed`), `timed_out` (`Timeout`), an owed outcome's error, the link's end (`Disconnected`), or its 30 s deadline outside a procedure (`Timeout`) | joins: outer passes as in `idle`, starting nothing | joins | joins | joins: outer passes until Encryption Change or the 30 s deadline | success | `Busy` (nothing pending to join; one pairing per connection, as today) | `Timeout` | that outcome's error, cleared |
-| `Host.poll` | an LTK Request's Negative Reply submitted as security work | as the slot table | flush sends it when a credit is in hand | the job unit, flush and dispatch | builds and submits a queued command with the slot free, a credit in hand and no failure owed | as the slot table | as the slot table | as the slot table | as the slot table | returns it at the end of the pass, after the drain for `CommandFailed` |
+| `start_security` | `Unsupported` | central bonded: queue LE Enable Encryption; otherwise `Session.start` queues the request; then one non-blocking step (tick, `service_security`, flush); success | `Busy` | `Busy` | `Busy` | `Busy` (its encryption is pending) | success | `Busy` (one pairing per connection, as today) | `Timeout` | final: that outcome's error, cleared; an undrained `CommandFailed`: `Busy`, nothing started, the outcome left for an outer pass |
+| `secure` | `Unsupported` | as `start_security`, then outer passes until encrypted (success), Pairing Failed (`SecurityFailed`), `timed_out` (`Timeout`), an owed outcome's error, the link's end (`Disconnected`), or its 30 s deadline outside a procedure (`Timeout`) | joins: outer passes as in `idle`, starting nothing | joins | joins | joins: outer passes until Encryption Change or the 30 s deadline | success | `Busy` (nothing pending to join; one pairing per connection, as today) | `Timeout` | final: that outcome's error, cleared; an undrained `CommandFailed`: joins, and its first outer pass drains and returns it |
+| `Host.poll` | an LTK Request's Negative Reply submitted as security work, a failure owed or not | as the slot table; at a bonded central, a peer Security Request queues LE Enable Encryption | flush sends it when a credit is in hand | the job unit, flush and dispatch; at a central, the pass whose dispatch or job unit passes the DHKey check queues LE Enable Encryption | builds and submits a queued command with the slot free and a credit in hand (LE Enable Encryption also with no failure owed) | as the slot table | as the slot table | as the slot table | as the slot table | returns it at the end of the pass, after the drain for an undrained `CommandFailed`; LTK replies and host work still go out while it is owed |
 | `remove_bond` | `Unsupported` without a store; otherwise removes the stored bond | removes it; the Session's `bonded` clears when the store no longer holds the peer | same | same; the pairing goes on | removes it; a queued LE Enable Encryption is then built without a key and ends with `SecurityFailed`; a submitted one, or an LTK reply already submitted, completes with the key it carried | removes it; the link's encryption, once on, stays | same | same | same | unchanged: the outcome stays owed |
 | `disconnect` | as a foreground command | same | same; the queued request ends with the link | same | same; a queued command ends with the link, a submitted one keeps the slot and its reply is never `disconnect`'s | same | same | same | same | same; the owed outcome is discarded with the link |
+| early exit of `start_security` or `secure` (fatal or local error, or `secure`'s deadline; at the link's end, `secure` returns `Disconnected` and all of this ends with the link) | nothing started, nothing owned | what `start_security` queued stays with the Session (the request) or the host (LE Enable Encryption) | stays in `Session.queue` | the pairing goes on in later passes | stays queued or submitted, owned by the host | Encryption Change still reaches the Session | cannot occur: success returns at once | cannot occur: `Busy` returns at once | cannot occur: `Timeout` returns at once | stays owed; a drain ended early leaves it undrained |
 
 ### 5. Timing budget
 
@@ -1403,12 +1559,13 @@ poller; a whole P-256 job is not.
 | Gate supervision timeout | 100 ms, the minimum; must exceed (1 + latency) × interval × 2 | Core v6.2 Vol 6 Part B §4.5.2 | pairing gate; `ConnectionParameters` check |
 | Gate repetitions | ten pairings per run, plus one control repetition (the whole job in one `step_fn`), outside the ten's checks | design choice | pairing gate |
 | Gate hold before `disconnect` | 200 ms after encryption, two supervision timeouts, still polling | design choice from the supervision timeout row | pairing gate: a link lost late in the pairing shows before the app's own Disconnect |
-| Drain before `CommandFailed` | until `Timeout`, at most `procedure_timeout_ms`; malformed and unexpected packets do not end it | `host.zig` | Reply slot; for a security command, run by the reporter of its outcome |
-| Command reply deadline | `procedure_timeout_ms` from submission; past it the opcode goes to `lost`, and a lost LE Create Connection is cancelled | design choice: the host's existing procedure bound; Zephyr waits 10 s and then treats the transport as broken (`hci_core.c`) | the command slot; Initiation |
+| Drain before `CommandFailed` | until `Timeout`, at most `procedure_timeout_ms`; malformed and unexpected packets do not end it, fatal and local errors do | `host.zig` | Reply slot; for a security command, run at the end of an outer pass (`poll` or a pass of `secure`'s wait) before its report, never by `start_security` |
+| Command reply deadline | `procedure_timeout_ms` from submission, whoever owns the slot, a command handed to the host at an early exit included; past it the opcode goes to `lost`, and a lost LE Create Connection is cancelled | design choice: the host's existing procedure bound; Zephyr waits 10 s and then treats the transport as broken (`hci_core.c`) | the command slot; Initiation; Early exit |
+| Host-owned Create Connection Cancel | submitted by the first outer or procedure pass, or `start_security`, with the slot free and a credit in hand; then its reply or reply deadline, after which the initiation is `orphaned` | design choice | Initiation after an early exit |
 | Cancel's completion | `procedure_timeout_ms` after Create Connection Cancel's status 0; past it the initiation is `orphaned` | design choice, as the base host's cancel wait (`host.zig:connect_address`) | `connect_*` cancel path |
 | Job stall in a command wait | at most the command's credit or slot wait, its reply wait and, on a non-zero status, the drain: three times `procedure_timeout_ms`; on the nRF the reply is ready at the next `receive`, so the reply wait is one pass. It counts against the SMP timer's margin like user time | Passes | SMP timer row; why procedure passes run units |
 | Foreground wait for the slot and a credit | `procedure_timeout_ms` from the call; past it `Timeout`, unsent | `host.zig` | foreground commands while security owns the slot or no credit is in hand |
-| Security command submission | the first outer or procedure pass, or `start_security`, with the slot free, a credit in hand and no failing outcome owed; no deadline of its own: it ends at submission, at the link's end, or at once, unsent, when its opcode is in `lost` or LE Enable Encryption has no key | design choice | `service_security` |
+| Security command submission | the first outer or procedure pass, or `start_security`, with the slot free and a credit in hand; LE Enable Encryption also waits until no failing outcome is owed, an LTK reply never does; no deadline of its own: it ends at submission, at the link's end, or at once, unsent, when its opcode is in `lost` or LE Enable Encryption has no key | design choice; LTK replies: Vol 6 Part B §5.1.3.1, §5.2 | `service_security` |
 | `secure` deadline outside an SMP procedure | 30 s from the call while it waits on a security command or Encryption Change with no procedure running; past it `Timeout`, the work left with the host. Inside a procedure the SMP timer bounds the wait | the base host's `secure` (`host.zig`) | `secure` |
 | SMP submission time | the clock read right after `send_acl` returns success for a PDU's last fragment; past the deadline it earns no reset | Core v6.2 Vol 3 Part H §3.4; the reading point is a design choice, as the transport reports no acceptance time | `Session.sent` |
 | `notify` and `write(…, true)` wait | for an unreserved `Host.tx` slot and then until the frame's first fragment is accepted, at most `procedure_timeout_ms` from the call; past it a frame still queued is removed and `Timeout` returned | `host.zig` (the base host's credit wait in `send_frame`) | `notify`, Write Without Response |
@@ -1449,7 +1606,7 @@ The synthesized LF source is not offered.
 | Vol 3 Part H §2.3.5.6.1 | The debug key pair: the private key times the base point gives the published public key | `p256_job: debug key vector` |
 | Vol 3 Part H §2.3.5.6.1 | A device not in debug mode never uses the debug private key | `crypto: the debug private key and zero are drawn again` |
 | Vol 3 Part H §2.3.5.6.1 (the peer's public key) | A public key not on the curve fails the pairing | `crypto: an off-curve peer key fails the DH start`, `smp: an off-curve peer key aborts with Invalid Parameters` |
-| Vol 3 Part H §3.4 | The SMP timer keeps running during a job; on expiry the procedure fails | `smp: an SMP timeout during a job cancels it and ends timed_out` |
+| Vol 3 Part H §3.4 | The SMP timer keeps running during a job; on expiry the procedure fails, and an outer pass ticks the Session before its job unit | `smp: an SMP timeout during a job cancels it and ends timed_out`, `host: an outer pass ticks the Session before its job unit, so an expired procedure runs no unit` |
 | none (the job's correctness) | The sliced multiplication equals `std`'s | `p256_job: equals P256.mul for random and edge scalars`, `p256_job: every scalar runs the same unit sequence` |
 | `smp.zig` design (one procedure per connection), not a spec rule; Vol 3 Part H §3.4 requires a new physical link only after an SMP timeout | One pairing per connection | `smp: a second Pairing Request on one connection is refused and starts no job` |
 | Vol 3 Part H §3.4 (reset on queueing) | The timer resets when the transport accepts each SMP PDU kind, judged by the clock after `send_acl` returns; a PDU whose send returns past the deadline earns no reset and the procedure has expired | `host: each SMP PDU kind resets the timer at its submission`, `host: a PDU accepted before the deadline whose send returns after it expires the procedure`, `host: a PDU whose send returns before the deadline renews it` |
@@ -1460,23 +1617,25 @@ The synthesized LF source is not offered.
 | Vol 4 Part E §4.5 | A non-zero Command Status ends the command: no completion event is awaited | `host: a failed status frees the slot and drains before its outcome` |
 | Vol 4 Part E §4.3 | Disconnection Complete frees the link's unacknowledged ACL buffers: credits back to the buffer count, the link's frames dropped | `host: disconnection restores ACL credits and drops only the link's frames` |
 | Vol 4 Part E §5.4.2 | One SDU's continuation fragments follow its start with no other frame between, across passes and transient send failures | `host: a frame's fragments stay contiguous across passes, Busy and Timeout` |
-| Vol 4 Part E §7.3.2 | "The Host shall not send additional HCI commands before the HCI_Command_Complete event related to the HCI_Reset command has been received." The host also never sends Reset while a Reset is in `lost`; that Reset's Command Complete empties `lost` is the host's reading (Host operation ownership, `lost`), not the clause | `host: reset is sent past other lost opcodes and empties them`, `host: reset with a lost reset is busy and a stale reset reply never completes a new one` |
-| Vol 4 Part E §7.8.13 | Create Connection Cancel after a lost or overdue Create Connection; status 0 is followed by the completion with Unknown Connection Identifier (0x02); Command Disallowed (0x0C) means none was pending | `host: a lost create connection is cancelled and its late status dropped`, `host: a lost cancel leaves the initiation orphaned and its late completion is disconnected`, `host: connect is busy while an initiation is orphaned` |
-| Vol 4 Part E §7.7.65.5, §7.8.25, §7.8.26 | LE LTK Request is answered on the current peripheral link, with a Negative Reply when no Session holds a key; on a central link it is unexpected; a second request while one is queued is merged | `host: an LTK request with no Session gets a negative reply and its failure reaches poll`, `host: an LTK request on a central link is skipped`, `host: a second LTK request merges with the queued reply and follows a submitted one` |
-| Vol 6 Part B §5.1.3.1, §5.2 | The peripheral's encryption start waits for the Host's key, and an LL procedure ends the link at 40 s: every wait that is not a command's own runs the job and submits the security command | `host: a peripheral looping on notify answers an LTK request and steps its job`, `host: an ATT exchange during pairing steps the job and submits the security command`, `host: a command wait runs no job unit and submits nothing` |
+| Vol 4 Part E §7.3.2 | "The Host shall not send additional HCI commands before the HCI_Command_Complete event related to the HCI_Reset command has been received." The host also never sends Reset while a Reset is in `lost`. A Command Complete for Reset with a Reset in the slot or in `lost` is a controller reset that ends every operation and empties `lost`, reported as `ControllerReset` unless it is `initialize`'s awaited reply; with neither it is unexpected. That is the host's reading (Host operation ownership, `lost`), not the clause | `host: reset is sent past other lost opcodes and empties them`, `host: reset with a lost reset is busy and a stale reset reply never completes a new one`, `host: a lost reset's late command complete with the slot free, and with each other slot phase, ends every operation and poll reports ControllerReset once`, `host: a reset handed to the host by initialize's early exit resets the host when its reply comes`, `host: a reset command complete with no reset in the slot or lost is skipped` |
+| Vol 4 Part E §7.8.13 | Create Connection Cancel after a lost or overdue Create Connection, and from the host after `connect_*` leaves early; status 0 is followed by the completion with Unknown Connection Identifier (0x02); Command Disallowed (0x0C) means none was pending, and is success when this initiation is `connected` by the end of the drain, in either arrival order | `host: a lost create connection is cancelled and its late status dropped`, `host: connect left early in submitted, sent and cancelling cancels from the host and orphans the initiation`, `host: a host-owned create connection with a non-zero status needs no cancel`, `host: a lost cancel leaves the initiation orphaned and its late completion is disconnected`, `host: connect is busy while an initiation is orphaned` |
+| Vol 4 Part E §7.7.65.5, §7.8.25, §7.8.26; Vol 3 Part H §2.4.4 | LE LTK Request is answered on the current peripheral link: LTK Request Reply only when its Rand and EDIV are all zero and the Session holds the link's key, otherwise a Negative Reply; on a central link it is unexpected; a second request while one is queued is merged, and the later request's Rand and EDIV decide | `host: an LTK request with no Session gets a negative reply and its failure reaches poll`, `host: an LTK request with non-zero Rand or EDIV gets a negative reply`, `host: an LTK request on a central link is skipped`, `host: a second LTK request merges with the queued reply and follows a submitted one`, `host: a merged LTK request is answered for the later request's Rand and EDIV` |
+| Vol 6 Part B §5.1.3.1, §5.2 | The peripheral's encryption start waits for the Host's key, and an LL procedure ends the link at 40 s: every wait that is not a command's own runs the job and submits the security command | `host: a peripheral looping on notify answers an LTK request and steps its job`, `host: a peripheral looping on notify with a failing outcome owed still answers the next LTK request`, `host: an untracked-link disconnect goes out while a failing outcome is owed`, `host: an ATT exchange during pairing steps the job and submits the security command`, `host: a command wait runs no job unit and submits nothing, and still delivers SMP PDUs to the Session` |
+| Vol 3 Part H §3.5.4, §2.4.6; Vol 4 Part E §7.8.24 | A central encrypts the link with its pairing's LTK once the peer's DHKey Check passes, and may answer a peer Security Request from a bond; both queue LE Enable Encryption with the epoch, at a central only | `host: a fresh central pairing queues LE Enable Encryption at the DHKey check and encrypts across a command credit wait and a delayed Command Status`, `host: a DHKey check held during a job queues LE Enable Encryption when the job unit replays it`, `host: a DHKey check dispatched in a command pass queues the command for the next outer or procedure pass`, `host: a peer Security Request at a bonded central queues LE Enable Encryption once`, `host: a peer Security Request at a central without a sufficient bond starts pairing` |
 | Vol 4 Part E §7.8.9 | Advertising Timeout (0x3C) ends only high duty cycle directed advertising, which the host never starts: unexpected in every state; a connection created from the advertising disables it, so an untracked peripheral link counts for the race | `host: status 0x3C is skipped with and without an initiation`, `host: an untracked peripheral link counts for the advertising race` |
 | Vol 4 Part E §7.7.16 | Hardware Error has exactly one Hardware_Code octet: other lengths are skipped, a valid one returns `HardwareError` from every wait, the drain included | `host: hardware error of the wrong length is skipped`, `host: a valid hardware error ends the drain and every wait as HardwareError` |
 | Vol 4 Part E §7.7.19 | Number Of Completed Packets is validated whole (length, handles, counts) before any credit moves | `host: a number of completed packets event with one bad entry changes no credit` |
 | Vol 4 Part E §7.7.5 | A non-zero Disconnection Complete status leaves the link | `host: a failed disconnection complete leaves the link and its operations` |
 | Vol 4 Part E §7.7.8 | Encryption_Enabled other than 0x00 and 0x01 is not an LE value (0x02 is BR/EDR, the rest reserved): skipped | `host: encryption change with a reserved value is skipped` |
 | Vol 4 Part E §7.7.65.1, §7.7.65.10 | Role, peer address type (0–1 legacy, 0–3 enhanced) and handle (at most 0x0EFF) are validated before any state changes; types 2 and 3 get no Session | `host: connection complete with a reserved role, address type or handle changes no state`, for both variants; `host: a resolved identity link has no Session and start_security is Unsupported` |
-| Vol 4 Part E §7.7.65.1 | A completion satisfies a request only with the requested role and peer; a peripheral link never satisfies a central request | `host: recovery after a disallowed cancel matches the central completion for the requested peer`, for `connect_address` and `connect_named` and both variants |
+| Vol 4 Part E §7.7.65.1 | A completion satisfies a request only with the requested role and peer, in whichever pass it is dispatched; a peripheral link never satisfies a central request; a later Command Status 0 never moves a connected initiation back | `host: recovery after a disallowed cancel matches the central completion for the requested peer, with the completion dispatched before the 0x0C (in the Cancel's own wait) and after it (in the drain)`, for `connect_address` and `connect_named` and both variants; `host: a completion before LE Create Connection's command status connects, and the status does not move it back to sent` |
 | none (host design: drain classification) | Malformed and unexpected packets never end a wait or the drain; fatal and local errors end both as themselves | `host: an intervening malformed packet does not end the drain`, for every reply-reorder member in the status-first order; `host: bond-store error, NoBuffer and transport failure end the drain as themselves` |
+| none (host design: early exit) | An entry point that returns before an operation it owns has ended (fatal or local error, its deadline, the link's end) hands it to the host: a submitted command becomes host-owned and its reply is dropped, a `replied` slot is freed, an initiation is cancelled by the host or orphaned, its own queued frame is removed, an accepted ATT request times the bearer out | `host: a command left by a fatal or local error in its reply wait becomes host-owned, its late reply is dropped and the next command and Reset go out`, for every foreground command; `host: a drain ended by a fatal or local error leaves no slot owned`, for every reply-reorder member; `host: notify and write without response left by a fatal or local error remove their queued frame`; `host: an ATT exchange left early after its request went out times the bearer out and skips the late response`; `host: connect_named left early turns scanning off`; `host: an advertising command left early is host-owned and its reply dropped` |
 | none (host design: advertising race) | A non-zero Set Advertising Enable status is the race only if a peripheral link completed during the operation | `host: advertising enable and disable in both orders, with and without a racing link, and with connect then disconnect in the drain` |
 | none (host design: ownership) | Deferred work survives passes that cannot progress and goes out once; the security outcome reaches only a reporter (`start_security`, `secure`, an outer `poll`); a lost reply never blocks another opcode | `host: start_security returns without waiting on every path with zero credit`, `host: zero ACL credit then credit on a later poll sends the request once`, `host: bonded central with no command credit, then with Command Status delayed, encrypts once`, `host: a transient send failure re-sends the request`, `host: a peer Security Request's Pairing Request survives a credit wait`, `host: a locally started Pairing Request or Security Request queued behind a Pairing Failed is sent after it, across a credit wait and a transient send failure`, `host: disconnect during a security command gets its own reply`, `host: a lost command reply does not block reset or other opcodes` |
-| none (host design: security outcome) | A security command's deadline is `SecurityTimeout`, never `poll`'s idle `Timeout`; a command whose opcode is in `lost` ends at once; a late reply never becomes the next link's outcome; `secure` keeps a deadline outside a procedure and joins pending work | `host: a security command deadline reaches poll as SecurityTimeout`, `host: a security command with its opcode lost ends at once`, `host: a security reply after a reconnect is discarded by its epoch`, `host: secure times out on a command credit that never returns`, `host: secure joins a pending start_security and a peer-started pairing`, `host: remove_bond with LE Enable Encryption queued ends it with SecurityFailed` |
+| none (host design: security outcome) | A security command's deadline is `SecurityTimeout`, never `poll`'s idle `Timeout`; a command whose opcode is in `lost` ends at once; a late reply never becomes the next link's outcome; `secure` keeps a deadline outside a procedure and joins pending work; `start_security` reports only a final outcome, and an undrained `CommandFailed` is reported by the end of an outer pass after its drain; an LTK reply failing while an outcome is owed merges into it | `host: start_security returns Busy with an undrained CommandFailed owed, and secure and poll report it after the drain`, `host: a drain ended by a fatal error leaves the outcome owed for the next outer pass`, `host: an LTK reply failing while an outcome is owed merges into it`, `host: a security command deadline reaches poll as SecurityTimeout`, `host: a security command with its opcode lost ends at once`, `host: a security reply after a reconnect is discarded by its epoch`, `host: secure times out on a command credit that never returns`, `host: secure joins a pending start_security and a peer-started pairing`, `host: remove_bond with LE Enable Encryption queued ends it with SecurityFailed` |
 | none (host design: outbox and guard) | Write Without Response waits as `notify` does; one `Host.tx` slot stays for an owed response; the security guard runs at a protected frame's first fragment and rewrites an owed ATT response into its Error Response | `host: write without response waits for its frame and gives back-pressure`, `host: a full run of notifications still leaves room for an ATT response`, `host: a notify or write past its deadline removes its queued frame`, `host: a protected response loses its encryption while queued and is answered with an error response`, `host: a protected notification loses its encryption while queued and is dropped` |
-| none (host design: packet classes) | A well-formed packet the host does not handle, or one for a handle that is not the current link, is ignored: no state change and no error from `poll`; a well-formed untracked link is disconnected by the host, a malformed completion skipped | `host: unhandled events and stale-handle packets are ignored by poll`, `host: a second link and an unmatched central completion are disconnected by the host`, `host: a full untracked list skips the completion with NoBuffer`, `host: a malformed connection complete installs nothing and is not disconnected` |
+| none (host design: packet classes) | A well-formed packet the host does not handle, or one for a handle that is not the current link, is ignored: no state change and no error from `poll`; a well-formed untracked link is disconnected by the host, a malformed completion skipped | `host: unhandled events and stale-handle packets are ignored by poll`, `host: a second link and an unmatched central completion are disconnected by the host`, `host: a full untracked list completes the event's other changes, counts a peripheral link, and returns NoBuffer`, `host: a malformed connection complete installs nothing and is not disconnected` |
 
 ### 7. Interface consumer traces
 
@@ -1488,16 +1647,19 @@ Features, which NCS synthesizes, `hci_internal.c`); that is its own issue.
 
 | Consumer call | Interface call | When |
 | --- | --- | --- |
-| `Host.command` (every foreground HCI command), `service_security` (the security command and the untracked-link Disconnect) | `send_command` | one at a time, with a command credit and the slot free (Host operation ownership) |
+| `Host.command` (every foreground HCI command), `service_security` (the security command, the host's Create Connection Cancel and the untracked-link Disconnect) | `send_command` | one at a time, with a command credit and the slot free (Host operation ownership) |
 | `Host.poll`, and `Host.wait` through it | `receive(timeout)` | every blocking host call's wait |
-| the drain before `CommandFailed` (Reply slot) | `receive(0)` until `Timeout` or its deadline | after a non-zero command status, or before a `CommandFailed` security outcome is reported |
+| the drain before `CommandFailed` (Reply slot) | `receive(0)` until `Timeout` or its deadline | after a foreground command's non-zero status, or at the end of an outer pass before an undrained `CommandFailed` security outcome is reported |
 | the flush (SMP PDUs from `Session.queue`, other frames from `Host.tx`) | `send_acl` | with an ACL credit in hand, never waiting for one; `Busy` and `Timeout` keep the frame and restore the credit |
 | `Host.now` (every deadline) | the clock | before and after each wait; right after `send_acl` returns, for the SMP timer |
 
 - **Correlation:** one command in flight; the reply is matched by opcode to the slot. A reply for
-  a lost opcode updates the credits and is dropped; a security command's reply goes to the
-  security outcome, never to a foreground wait, and is discarded if its link's epoch has passed;
-  an untracked-link Disconnect's reply is dropped (Host operation ownership).
+  a lost opcode updates the credits and is dropped, and a Command Complete for a Reset in the
+  slot or in `lost` is a controller reset; a security command's reply goes to the security
+  outcome, never to a foreground wait, and is discarded if its link's epoch has passed; the reply
+  of a host-owned command (an untracked-link Disconnect, the host's Create Connection Cancel, a
+  command handed over at an early exit) is dropped after it moves its operation (Host operation
+  ownership).
 - **Failed sends:** a `send_command` or `send_acl` that returns an error consumes no credit and
   sends nothing; `Busy` and `Timeout` are transient, any other error is a transport failure.
 - **Buffer lifetime:** `send_*` copies before returning; `receive` returns the packet by value.
@@ -1704,15 +1866,18 @@ injections), so a test cannot pass with its interleaving skipped.
   runs; and `host: an outer or procedure pass runs one job step and a command pass none`.
 - `start_security`: `host: start_security returns after one SMP pass, and secure equals
   start_security plus its wait` (the same results for every refusal, the Session started, one
-  non-blocking step, no wait for credit, Command Status or encryption).
+  non-blocking step, no receive, no wait for credit, Command Status or encryption, and only a
+  final outcome reported).
 - Host operation ownership: `host` and `smp` host tests for every cell of the host tables (Phases,
   Host operations; Events × phases, Host; Entry points × phases, Host) and every host row of Spec
   rules. The fake transport withholds ACL and command credits, delays Command Status or never
   sends it, returns `Busy`, `Timeout` or another error from `send_acl`, advances the clock between
   a send's acceptance and its return, and injects malformed, reserved-value, unexpected, ignored
-  and untracked-link packets, and LE LTK Requests, ahead of the events a wait or drain is waiting
-  for, and between a link's end and the next link's completion; each test asserts the fake
-  delivered its injection at the chosen point.
+  and untracked-link packets, LE LTK Requests, the peer's DHKey Check and Security Request, and
+  a lost Reset's late Command Complete, ahead of the events a wait or drain is waiting for, and
+  between a link's end and the next link's completion. It also ends each entry point early (a
+  fatal error, a local error, its deadline, the link's end) in every phase of what it owns, and
+  each test asserts the fake delivered its injection at the chosen point.
 - Init failure: host tests for `AlreadyInitialized` (nothing touched) and `MpslInit` (the five MPSL
   lines and SWI5 disabled and unpended before the phase becomes `init_failed`, the RNG line never
   enabled), and that `-NRF_EPERM` from `mpsl_init` resets without touching a line and a non-zero
