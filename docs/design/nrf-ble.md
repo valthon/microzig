@@ -1,6 +1,6 @@
 # nRF52840 Bluetooth LE over the SoftDevice Controller
 
-Covers: port/nordic/nrf5x/build.zig, port/nordic/nrf5x/build.zig.zon, port/nordic/nrf5x/src/hal.zig, port/nordic/nrf5x/src/hal/time.zig, port/nordic/nrf5x/src/hal/clocks.zig, port/nordic/nrf5x/src/hal/timer.zig, port/nordic/nrf5x/src/hal/rtc.zig, port/nordic/nrf5x/src/hal/ppi.zig, port/nordic/nrf5x/src/hal/temp.zig, port/nordic/nrf5x/src/hal/nvmc.zig, port/nordic/nrf5x/src/hal/usbd.zig, port/nordic/nrf5x/src/hal/rng.zig, port/nordic/nrf5x/src/hal/radio/ieee802154.zig, port/nordic/nrf5x/src/hal/radio/ble.zig, port/nordic/nrf5x/src/hal/radio/ble/, drivers/src/base/HCI_Transport.zig, drivers/src/base/SMP_Crypto.zig, drivers/src/ble/, drivers/src/root.zig, port/espressif/esp/src/hal/radio/bluetooth.zig, port/espressif/esp/src/hal/radio/ble/, port/espressif/esp/build.zig, scripts/image_compare.sh, examples/nordic/nrf5x/build.zig, examples/nordic/nrf5x/src/selftest/p256.zig, examples/nordic/nrf5x/src/selftest/ble.zig, examples/nordic/nrf5x/src/selftest/ble_gate.zig, examples/espressif/esp/build.zig, examples/espressif/esp/src/selftest_ble_gate_peer.zig, examples/espressif/esp/src/selftest_ble_smp.zig, examples/espressif/esp/src/selftest_coex_ble_peer.zig, examples/espressif/esp/src/ble_bench.zig
+Covers: core/src/interrupt.zig, port/nordic/nrf5x/build.zig, port/nordic/nrf5x/build.zig.zon, port/nordic/nrf5x/src/hal.zig, port/nordic/nrf5x/src/hal/time.zig, port/nordic/nrf5x/src/hal/clocks.zig, port/nordic/nrf5x/src/hal/timer.zig, port/nordic/nrf5x/src/hal/rtc.zig, port/nordic/nrf5x/src/hal/ppi.zig, port/nordic/nrf5x/src/hal/temp.zig, port/nordic/nrf5x/src/hal/nvmc.zig, port/nordic/nrf5x/src/hal/usbd.zig, port/nordic/nrf5x/src/hal/rng.zig, port/nordic/nrf5x/src/hal/radio/ieee802154.zig, port/nordic/nrf5x/src/hal/radio/ble.zig, port/nordic/nrf5x/src/hal/radio/ble/, drivers/src/base/HCI_Transport.zig, drivers/src/base/SMP_Crypto.zig, drivers/src/ble/, drivers/src/root.zig, port/espressif/esp/src/hal/radio/bluetooth.zig, port/espressif/esp/src/hal/radio/ble/, port/espressif/esp/build.zig, scripts/image_compare.sh, examples/nordic/nrf5x/build.zig, examples/nordic/nrf5x/src/selftest/p256.zig, examples/nordic/nrf5x/src/selftest/ble.zig, examples/nordic/nrf5x/src/selftest/ble_gate.zig, examples/espressif/esp/build.zig, examples/espressif/esp/src/selftest_ble_gate_peer.zig, examples/espressif/esp/src/selftest_ble_smp.zig, examples/espressif/esp/src/selftest_coex_ble_peer.zig, examples/espressif/esp/src/ble_bench.zig
 
 ## Purpose
 
@@ -65,8 +65,10 @@ Planned layout; names bind the implementation unless a review changes this doc.
   `drivers/` is already imported by every port, and Zig compiles only referenced declarations, so a
   non-BLE image gains nothing.
 - **Two switches.** A BLE image uses a target from `with_ble(target)`. It resolves the lazy
-  `sdk-nrfxlib` and `nrfx` v4.7.1 dependencies and translates the SDC/MPSL headers, with a config
-  shim of ours holding only the macros `nrfx.h` requires. It adds the result as a HAL import and links
+  `sdk-nrfxlib` and `nrfx` v4.7.1 dependencies, plus CMSIS_6 v6.4.0 (the core headers the MDK
+  includes) and the repo's `modules/foundation-libc` headers (the C headers the SDC and MPSL
+  headers include), and translates the SDC/MPSL headers, with a config shim of ours holding only
+  the macros `nrfx.h` requires. It adds the result as a HAL import and links
   `libmpsl.a` and `libsoftdevice_controller_multirole.a`, from the soft-float directory the port's
   `eabi` target selects (nrfxlib `mpsl/Kconfig`); the build fails if the file is missing. Multirole
   is the only variant with both advertiser and central; the smaller variants are a later size
@@ -609,7 +611,11 @@ Planned layout; names bind the implementation unless a review changes this doc.
   number of sections it entered and its longest; a site with none is reported as unmeasured, not
   as short, so a path the runs never reached cannot pass for a short one. The cycle counter is
   enabled before the first critical section the image enters, at the start of `init`, so no
-  section is timed against a counter that was not yet running. A BASEPRI section
+  section is timed against a counter that was not yet running.
+  The timing hook is a comptime option in `core/src/interrupt.zig`: off by default, so other
+  images compile as before; only the self-test sets it. With it on, `enter_critical_section`
+  records its caller's return address and the cycle count, and `leave` reports the site and the
+  elapsed cycles to the hook. A BASEPRI section
   that spares priority 0 is the fallback if a measurement fails.
 - **Failures reset.** The MPSL assert and SDC fault handlers return at once. Both libraries disable
   interrupts before calling them and reset the chip on return (`mpsl.h`, `sdc.h`). The glue's own
@@ -1943,8 +1949,9 @@ Features, which NCS synthesizes, `hci_internal.c`); that is its own issue.
 - **Notification:** none; `receive(timeout)` blocks on the port's clock, servicing MPSL on the nRF.
 - **Argument rules:** packets passed to `send_command` and `send_acl` exclude the H4 type byte, as
   do received packets. `receive` with a zero timeout returns a ready packet or `Timeout` without
-  waiting, which the drain rule relies on. The nRF glue validates command lengths itself
-  (`hci_command.zig`); ESP passes the packet to its controller unchecked.
+  waiting, which the drain rule relies on. A command whose length field does not match its size
+  returns `InvalidPacket` unsent on both ports: the nRF glue checks it in `hci_command.zig`, ESP
+  in `Controller.send_command` (which checks ACL packets the same way in `send_acl`).
 - **Unavailable:** on the nRF, `send_command`, `send_acl` and `receive` return `NotEnabled` in
   every phase but `enabled`. The clock is `hal.time`, which runs from `mpsl_only` onward, so in
   `mpsl_only` and `failed` a blocking caller times out rather than spinning. In `uninitialized`
