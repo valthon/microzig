@@ -230,6 +230,7 @@ pub const base = struct {
     pub const BlockMemory = @import("base/BlockMemory.zig");
     pub const IEEE802154_Radio = @import("base/IEEE802154_Radio.zig");
     pub const I2C_Device = @import("base/I2C_Device.zig");
+    pub const SMP_Crypto = @import("base/SMP_Crypto.zig");
     pub const HCI_Transport = @import("base/HCI_Transport.zig");
 };
 
