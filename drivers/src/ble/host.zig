@@ -144,10 +144,16 @@ const Accepted = struct { end: usize, smp_time: ?u64 };
 const AttHandleRange = struct {
     first: u16,
     last: u16,
+    // End of the last accepted discovery entry, independent of request bounds.
+    previous_end: u16,
 
     fn contains(self: AttHandleRange, handle: u16) bool {
         return handle >= self.first and handle <= self.last;
     }
+};
+const AttExchangeOptions = struct {
+    subscribing_to: ?u16 = null,
+    previous_end: u16 = 0,
 };
 pub const Peer = struct {
     service_start: u16,
@@ -1486,7 +1492,13 @@ pub const Host = struct {
         if (opcode == 1) {
             if (data.len != 5 or data[1] != request_opcode) return false;
             const handle = read16(data[2..4]);
-            return handle == 0 or handles.contains(handle);
+            // Error handles refer to the request, including a discovery range's start.
+            if (handle != 0) return handles.contains(handle);
+            return switch (data[4]) {
+                // Core v6.2 Vol 3 Part F §3.3 uses zero for these request-wide errors.
+                0x04, 0x06, 0x0e, 0x11 => true,
+                else => false,
+            };
         }
         if (opcode != request_opcode + 1) return false;
         if (opcode == 0x0b) return true; // A read may return an empty value.
@@ -1496,7 +1508,7 @@ pub const Host = struct {
         const width = discovery_entry_width(opcode, data[1]) orelse return false;
         const entries = data[2..];
         if (entries.len == 0 or entries.len % width != 0) return false;
-        var previous: u16 = 0;
+        var previous = handles.previous_end;
         var offset: usize = 0;
         while (offset < entries.len) : (offset += width) {
             const entry = entries[offset..][0..width];
@@ -1556,7 +1568,7 @@ pub const Host = struct {
             try self.send_fixed(4, &.{ 1, data[0], if (data.len >= 3) data[1] else 0, if (data.len >= 3) data[2] else 0, 6 });
         }
     }
-    fn exchange(self: *Host, pdu: []const u8, subscribing_to: ?u16) Error!Response {
+    fn exchange(self: *Host, pdu: []const u8, options: AttExchangeOptions) Error!Response {
         if (self.polling or self.commanding or self.att_pending != null) return error.Busy;
         if (self.connection == null) return error.NoConnection;
         if (self.att_timed_out) return error.Timeout;
@@ -1571,9 +1583,10 @@ pub const Host = struct {
                 4, 8, 0x10 => read16(pdu[3..5]),
                 else => first,
             },
+            .previous_end = options.previous_end,
         };
         self.att_pending = pdu[0];
-        if (subscribing_to) |handle| {
+        if (options.subscribing_to) |handle| {
             self.peer_notify = handle;
             self.notifications = 0;
         }
@@ -1610,7 +1623,7 @@ pub const Host = struct {
     }
 
     fn request(self: *Host, data: []const u8, subscribing_to: ?u16) Error!Response {
-        const response = try self.exchange(data, subscribing_to);
+        const response = try self.exchange(data, .{ .subscribing_to = subscribing_to });
         if (response.bytes[0] == 1) return error.AttError;
         return response;
     }
@@ -1642,32 +1655,34 @@ pub const Host = struct {
     /// Discover the primary FFF0 service, its 16-bit characteristics, and the
     /// CCCD within FFF2's descriptor range. Handles are never assumed.
     pub fn discover(self: *Host) Error!Peer {
-        var start: u16 = 1;
+        var last_group_end: u16 = 0;
         var peer: ?Peer = null;
         while (true) {
-            const response = try self.exchange(&.{ 0x10, @truncate(start), @truncate(start >> 8), 0xff, 0xff, 0, 0x28 }, null);
+            const start = last_group_end + 1;
+            const response = try self.exchange(&.{ 0x10, @truncate(start), @truncate(start >> 8), 0xff, 0xff, 0, 0x28 }, .{ .previous_end = last_group_end });
             const data = response.data();
             if (data[0] == 1) {
                 if (data[4] != 0x0a) return error.AttError;
                 break;
             }
             var offset: usize = 2;
-            var last = start - 1;
             while (offset < data.len) : (offset += data[1]) {
                 const first = read16(data[offset..]);
                 const end = read16(data[offset + 2 ..]);
-                last = end;
+                last_group_end = end;
                 if (data[1] == 6 and read16(data[offset + 4 ..]) == 0xfff0) peer = .{ .service_start = first, .service_end = end };
             }
-            if (peer != null or last == 0xffff) break;
-            start = last + 1;
+            if (peer != null or last_group_end == 0xffff) break;
         }
         var result = peer orelse return error.NotFound;
-        start = result.service_start;
         var notify_end = result.service_end;
-        var last_decl: u16 = start - 1;
-        while (true) {
-            const response = try self.exchange(&.{ 8, @truncate(start), @truncate(start >> 8), @truncate(result.service_end), @truncate(result.service_end >> 8), 3, 0x28 }, null);
+        var last_decl = result.service_start - 1;
+        var last_value = last_decl;
+        while (last_decl < result.service_end) {
+            // Core v6.2 Vol 3 Part G §4.6.1 resumes from the declaration.
+            // Part G §3.3 still requires the next declaration to follow its value.
+            const start = last_decl + 1;
+            const response = try self.exchange(&.{ 8, @truncate(start), @truncate(start >> 8), @truncate(result.service_end), @truncate(result.service_end >> 8), 3, 0x28 }, .{ .previous_end = last_value });
             const data = response.data();
             if (data[0] == 1) {
                 if (data[4] != 0x0a) return error.AttError;
@@ -1678,6 +1693,7 @@ pub const Host = struct {
                 const decl = read16(data[offset..]);
                 const value = read16(data[offset + 3 ..]);
                 last_decl = decl;
+                last_value = value;
                 if (result.notify != 0 and decl > result.notify and notify_end == result.service_end) notify_end = decl - 1;
                 if (data[1] == 7) switch (read16(data[offset + 5 ..])) {
                     0xfff1 => {
@@ -1691,13 +1707,12 @@ pub const Host = struct {
                     else => {},
                 };
             }
-            if (last_decl == result.service_end) break;
-            start = last_decl + 1;
         }
         if (result.read_write == 0 or result.notify == 0 or result.notify >= notify_end) return error.NotFound;
-        start = result.notify + 1;
-        while (start <= notify_end) {
-            const response = try self.exchange(&.{ 4, @truncate(start), @truncate(start >> 8), @truncate(notify_end), @truncate(notify_end >> 8) }, null);
+        var last_handle = result.notify;
+        while (last_handle < notify_end) {
+            const start = last_handle + 1;
+            const response = try self.exchange(&.{ 4, @truncate(start), @truncate(start >> 8), @truncate(notify_end), @truncate(notify_end >> 8) }, .{ .previous_end = last_handle });
             const data = response.data();
             if (data[0] == 1) {
                 if (data[4] != 0x0a) return error.AttError;
@@ -1705,14 +1720,12 @@ pub const Host = struct {
             }
             const width = discovery_entry_width(data[0], data[1]).?;
             var offset: usize = 2;
-            var last = start - 1;
             while (offset < data.len) : (offset += width) {
                 const handle = read16(data[offset..]);
-                last = handle;
+                last_handle = handle;
                 if (width == 4 and read16(data[offset + 2 ..]) == 0x2902) result.cccd = handle;
             }
-            if (result.cccd != 0 or last == notify_end) break;
-            start = last + 1;
+            if (result.cccd != 0) break;
         }
         if (result.cccd == 0) return error.NotFound;
         return result;
@@ -3595,21 +3608,21 @@ const AttReplyTest = struct {
         return error.TransportFailed;
     }
 
-    fn run(operation: Operation, reply: []const u8, completes: bool) !void {
+    fn run(operation: Operation, reply: []const u8, completes: bool, previous_page: ?[]const u8) !void {
         var fixture: Fixture = .{ .capture_only = true, .capture_ack = false, .before_acl = fail_confirmation_after_reply };
         var host = try pending_pairing(true, &fixture);
-        host.acl_capacity = 2;
-        host.acl_credits = 2;
+        host.acl_capacity = 6;
+        host.acl_credits = host.acl_capacity;
         if (operation == .characteristic or operation == .descriptor) {
-            try fixture.acl_response(&service, false);
-            try fixture.enqueue(.event, &test_credit);
+            var service_page = service;
+            if (operation == .descriptor and previous_page != null) service_page[4] = 11;
+            try fixture.acl_response(&service_page, false);
         }
         if (operation == .descriptor) {
             try fixture.acl_response(&characteristics, false);
-            try fixture.enqueue(.event, &test_credit);
             try fixture.acl_response(&.{ 1, 8, 8, 0, 0x0a }, false);
-            try fixture.enqueue(.event, &test_credit);
         }
+        if (previous_page) |page| try fixture.acl_response(page, false);
         try fixture.acl_response(&.{ 0x1d, 8, 0 }, false);
         try fixture.acl_response(reply, reply.len > gatt.mtu);
 
@@ -3622,6 +3635,7 @@ const AttReplyTest = struct {
         }
         try std.testing.expect(fixture.len == 0 and fixture.before_acl == null);
         try std.testing.expectEqual(!completes, host.att_timed_out);
+        try std.testing.expectEqual(if (completes and reply[0] == 1) reply[4] else 0, host.last_att_error);
         const sent = fixture.fragment_count;
         if (completes) {
             try fixture.enqueue(.event, &test_credit);
@@ -3631,7 +3645,6 @@ const AttReplyTest = struct {
             try std.testing.expectEqual(sent + 2, fixture.fragment_count);
             try std.testing.expectEqual(@as(u8, 0x1e), fixture.fragments[sent][8]);
         } else {
-            try std.testing.expectEqual(@as(u8, 0), host.last_att_error);
             try std.testing.expectError(error.Timeout, host.read(1, &value));
             try std.testing.expectEqual(sent, fixture.fragment_count);
         }
@@ -3639,14 +3652,42 @@ const AttReplyTest = struct {
 };
 
 test "host: a recorded ATT reply keeps the bearer usable after a transport failure in the same pass" {
-    for (AttReplyTest.cases) |case| try AttReplyTest.run(case.operation, case.valid, true);
-    try AttReplyTest.run(.read, &.{ 1, 0x0a, 1, 0, 0x02 }, true);
+    for (AttReplyTest.cases) |case| try AttReplyTest.run(case.operation, case.valid, true, null);
+    try AttReplyTest.run(.read, &.{ 1, 0x0a, 1, 0, 0x02 }, true, null);
 }
 
 test "host: a malformed ATT reply before a flush failure leaves the accepted request unanswered" {
     for (AttReplyTest.cases) |case| {
-        for (case.malformed) |reply| try AttReplyTest.run(case.operation, reply, false);
+        for (case.malformed) |reply| try AttReplyTest.run(case.operation, reply, false, null);
     }
+}
+
+test "host: overlapping discovery pages do not complete an exchange before a flush failure" {
+    const first_characteristic = &.{ 9, 7, 5, 0, 0x0e, 7, 0, 0xf1, 0xff };
+    try AttReplyTest.run(.characteristic, &.{ 9, 7, 7, 0, 0x10, 8, 0, 0xf2, 0xff }, false, first_characteristic);
+    try AttReplyTest.run(.characteristic, &.{ 9, 7, 8, 0, 0x10, 9, 0, 0xf2, 0xff }, true, first_characteristic);
+
+    const first_service = &.{ 0x11, 6, 1, 0, 3, 0, 0, 0x18 };
+    try AttReplyTest.run(.service, &.{ 0x11, 6, 3, 0, 9, 0, 0xf0, 0xff }, false, first_service);
+    try AttReplyTest.run(.service, &AttReplyTest.service, true, first_service);
+
+    const first_descriptor = &.{ 5, 1, 9, 0, 1, 0x29 };
+    try AttReplyTest.run(.descriptor, &.{ 5, 1, 9, 0, 2, 0x29 }, false, first_descriptor);
+    try AttReplyTest.run(.descriptor, &.{ 5, 1, 10, 0, 2, 0x29 }, true, first_descriptor);
+}
+
+test "host: only request-wide ATT errors with handle zero complete before a flush failure" {
+    for ([_]u8{ 0x01, 0x02, 0x05, 0x08, 0x0c, 0x0f }) |code|
+        try AttReplyTest.run(.read, &.{ 1, 0x0a, 0, 0, code }, false, null);
+    try AttReplyTest.run(.write, &.{ 1, 0x12, 0, 0, 0x03 }, false, null);
+    try AttReplyTest.run(.subscribe, &.{ 1, 0x12, 0, 0, 0x03 }, false, null);
+    try AttReplyTest.run(.write, &.{ 1, 0x12, 1, 0, 0x03 }, true, null);
+    try AttReplyTest.run(.subscribe, &.{ 1, 0x12, AttReplyTest.peer.cccd, 0, 0x03 }, true, null);
+    try AttReplyTest.run(.service, &.{ 1, 0x10, 0, 0, 0x0a }, false, null);
+    try AttReplyTest.run(.characteristic, &.{ 1, 8, 0, 0, 0x0a }, false, null);
+    try AttReplyTest.run(.descriptor, &.{ 1, 4, 0, 0, 0x0a }, false, null);
+    for ([_]u8{ 0x04, 0x06, 0x0e, 0x11 }) |code|
+        try AttReplyTest.run(.read, &.{ 1, 0x0a, 0, 0, code }, true, null);
 }
 
 test "host: a number of completed packets event with one bad entry changes no credit" {
