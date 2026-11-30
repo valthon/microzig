@@ -3053,8 +3053,9 @@ peer selection, HCI initiation parameters, fragmented ATT refusal decoding and
 retry limits.
 
 Each check prints PASS/FAIL;
-final output is `SELFTEST ble_smp DONE pass=N fail=0` (central N=10, peripheral
-N=7). Each boot has a 40 s failure-report deadline, for a total below 90 s.
+final output is `SELFTEST ble_smp DONE pass=N fail=0` (central N=12, peripheral
+N=9, counting the first boot's two `SecurityProvider` checks: an off-curve peer point refused at
+the DH job's start, and two local pairings through the same provider). Each boot has a 40 s failure-report deadline, for a total below 90 s.
 
 On hardware on 2026-11-24, a Super Mini ESP32-C6 and a XIAO ESP32-C6 with forced roles
 and erased `nvs` before each run, `ble_smp_user.py` answering: each of the four `-Dsmp_method`
