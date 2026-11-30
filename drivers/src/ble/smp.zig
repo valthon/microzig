@@ -515,12 +515,17 @@ pub const Session = struct {
             self.state = .failed;
             return;
         }
-        // Both applications may request security at once. The outstanding
-        // feature exchange or encryption procedure already owns its keys and
-        // requirements; a crossing request must not restart or abort it.
+        // Core v6.2 Vol 3 Part H §3.4 renews on reception, including a
+        // crossing Security Request, and never on replay.
+        const renews = switch (op) {
+            1 => true,
+            0x0b => data[1] & 3 <= 1,
+            0x0e => data[1] <= 4,
+            else => false,
+        };
+        if (!replay and self.active() and renews) self.deadline = now + 30_000;
+        // A crossing request leaves the ongoing exchange and keys in place.
         if (op == 0x0b and self.central and (self.active() or self.state == .complete)) return;
-        if (!replay and self.active() and (op == 1 or op == 0x0b or op == 0x0e))
-            self.deadline = now + 30_000;
         if (self.has_job()) {
             if (self.held.len != 0) return self.abort(.unspecified);
             self.held.len = @intCast(data.len);
@@ -1127,12 +1132,11 @@ test "crossing Security Request preserves outstanding Pairing Request" {
     try pair.a.start(0);
     try pair.b.start(0);
     const security_request = pair.b.pop().?;
-    const deadline = pair.a.deadline;
     const features = pair.a.request;
     try pair.a.receive(security_request.data(), 1);
     try std.testing.expectEqual(State.response, pair.a.state);
     try std.testing.expectEqual(@as(?u8, null), pair.a.failure);
-    try std.testing.expectEqual(deadline, pair.a.deadline);
+    try std.testing.expectEqual(@as(u64, 30_001), pair.a.deadline);
     try std.testing.expectEqualSlices(u8, &features, &pair.a.request);
     try std.testing.expect(pair.a.config.require_authenticated);
     try std.testing.expectEqual(@as(u3, 1), pair.a.queued);
@@ -1706,6 +1710,7 @@ test "smp: a central's Security Request during a job is ignored and not held" {
         const pdu = [1]u8{3} ++ @as(Key, @splat(1));
         try s.receive(&pdu, 4);
         try s.receive(&.{ 0x0b, 0x0d }, 5);
+        try std.testing.expectEqual(@as(u64, 30_005), s.deadline);
         try std.testing.expectEqualSlices(u8, &pdu, s.held.data());
         try std.testing.expectEqual(state, s.state);
         try std.testing.expectEqual(@as(usize, 0), provider.cancels);

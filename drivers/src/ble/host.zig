@@ -113,6 +113,8 @@ const CommandContext = union(enum) {
     cancel,
     scan_on,
     scan_off,
+    manual_scan,
+    disconnect: u32,
     advertising: *u32,
 
     fn effect(self: CommandContext) CommandEffect {
@@ -121,7 +123,7 @@ const CommandContext = union(enum) {
             .cancel => .cancel,
             .scan_on => .scan_on,
             .scan_off => .scan_off,
-            .normal, .advertising => .none,
+            .normal, .manual_scan, .disconnect, .advertising => .none,
         };
     }
 };
@@ -538,15 +540,18 @@ pub const Host = struct {
         self.accepting_late_reset = accept_late_reset;
         defer self.accepting_late_reset = false;
         while (true) {
+            if (context == .disconnect and context.disconnect != self.connection_epoch) return error.Disconnected;
+            if (context == .create and self.connection != null) return error.Busy;
             if (!self.command_blocked(opcode) and self.command_slot == .free and self.command_credits != 0) {
                 const advertising_count = self.peripheral_connections;
                 if (try self.send_command(opcode, parameters, .foreground, context.effect())) {
                     switch (context) {
                         .create => |peer| self.initiation = .{ .peer = peer },
                         .cancel => if (self.initiation) |*i| {
-                            i.phase = .{ .cancelling = true };
+                            if (i.phase == .cancelling) i.phase = .{ .cancelling = true };
                         },
                         .scan_on => self.named_scan = .on,
+                        .manual_scan => self.named_scan = .off,
                         .advertising => |counter| counter.* = advertising_count,
                         else => {},
                     }
@@ -577,9 +582,8 @@ pub const Host = struct {
 
     pub fn scan(self: *Host, enabled: bool) Error!void {
         if (self.polling or self.commanding) return error.Busy;
-        if (self.named_scan == .off_owed) self.named_scan = .off;
         if (enabled) try self.set_scan_parameters();
-        _ = try self.command(0x200c, &.{ @intFromBool(enabled), 0 });
+        _ = try self.foreground_command(0x200c, &.{ @intFromBool(enabled), 0 }, .manual_scan);
     }
 
     fn set_scan_parameters(self: *Host) Error!void {
@@ -660,7 +664,6 @@ pub const Host = struct {
         if (name.len == 0 or name.len > 31) return error.InvalidName;
         const deadline = self.now() + timeout_ms;
         try self.await_host_initiation(deadline);
-        if (self.named_scan == .off_owed) self.named_scan = .off;
         defer if (self.named_scan == .on) {
             self.named_scan = .off_owed;
         };
@@ -670,13 +673,21 @@ pub const Host = struct {
         try self.set_scan_parameters();
         _ = try self.foreground_command(0x200c, &.{ 1, 0 }, .scan_on);
         while (self.found == null and self.connection == null) self.wait(deadline) catch |err| {
-            if (err != error.ControllerReset and err != error.HardwareError and !self.pass_transport_failed)
-                _ = try self.foreground_command(0x200c, &.{ 0, 0 }, .scan_off);
+            self.target_name = null;
+            if (err != error.ControllerReset and err != error.HardwareError and !self.pass_transport_failed) {
+                _ = self.foreground_command(0x200c, &.{ 0, 0 }, .scan_off) catch |cleanup_err| {
+                    // Keep the wait's error. A reset from cleanup still needs a reporter.
+                    if (cleanup_err == error.ControllerReset) self.controller_reset = true;
+                    return err;
+                };
+            }
             return err;
         };
+        const peer = self.found;
+        self.target_name = null;
         _ = try self.foreground_command(0x200c, &.{ 0, 0 }, .scan_off);
         if (self.connection != null) return error.Busy;
-        try self.initiate(self.found.?, deadline, parameters);
+        try self.initiate(peer orelse return error.Busy, deadline, parameters);
     }
 
     /// Initiate to the exact address and type from a fresh advertising report.
@@ -764,8 +775,8 @@ pub const Host = struct {
     pub fn disconnect(self: *Host) Error!void {
         const handle = self.connection orelse return error.NoConnection;
         const epoch = self.connection_epoch;
-        _ = self.command(0x0406, &.{ @truncate(handle), @truncate(handle >> 8), 0x13 }) catch |err| {
-            if (err == error.CommandFailed and self.connection_epoch != epoch) return;
+        _ = self.foreground_command(0x0406, &.{ @truncate(handle), @truncate(handle >> 8), 0x13 }, .{ .disconnect = epoch }) catch |err| {
+            if ((err == error.CommandFailed or err == error.Disconnected) and self.connection_epoch != epoch) return;
             return err;
         };
         const deadline = self.now() + self.supervision_timeout_ms + procedure_timeout_ms;
@@ -883,17 +894,24 @@ pub const Host = struct {
         const epoch = self.connection_epoch;
         const deadline = self.now() + procedure_timeout_ms;
         while (!self.tx_room(false)) {
-            try self.wait(deadline);
+            const received = try self.pass(.procedure, 0, deadline);
             if (self.connection_epoch != epoch or !self.notify_ready()) return false;
+            if (received.expired(deadline)) return error.Timeout;
         }
         const server = &self.server.?;
         const ticket = self.new_ticket();
         try self.queue_frame(4, &server.notification(), .{ .permission = server.permissions[gatt.notify_handle - 1] }, false, ticket);
         defer self.remove_ticket(ticket);
+        return self.wait_frame(ticket, epoch, deadline, true);
+    }
+
+    fn wait_frame(self: *Host, ticket: u32, epoch: u32, deadline: u64, notification: bool) Error!bool {
         try self.flush();
+        var received: ReceiveResult = .packet;
         while (self.accepted_ticket != ticket) {
-            if (self.connection_epoch != epoch or !self.notify_ready()) return false;
-            try self.wait(deadline);
+            if (self.connection_epoch != epoch or (notification and !self.notify_ready())) return false;
+            if (received.expired(deadline)) return error.Timeout;
+            received = try self.pass(.procedure, 0, deadline);
         }
         return true;
     }
@@ -962,7 +980,7 @@ pub const Host = struct {
                 }
             },
             .cancel => if (self.initiation) |*i| {
-                if (i.host_owned) i.phase = .orphaned;
+                if (i.host_owned and i.phase == .cancelling) i.phase = .orphaned;
             },
             .scan_on => {
                 if (status != 0 and self.named_scan == .on) self.named_scan = .off_owed;
@@ -987,7 +1005,7 @@ pub const Host = struct {
             },
             .host => switch (slot.effect) {
                 .cancel => if (self.initiation) |*i| {
-                    i.phase = .orphaned;
+                    if (i.phase == .cancelling) i.phase = .orphaned;
                 },
                 .scan_off => self.named_scan = .off_owed,
                 else => {},
@@ -1200,7 +1218,7 @@ pub const Host = struct {
                         while (try reports.next()) |ad| {
                             if (self.on_advertisement) |callback| callback(self.advertisement_context, &ad);
                             if (self.target_name) |target| {
-                                if (self.named_scan != .on or ad.address_type > 1 or (ad.event_type != 0 and ad.event_type != 1 and ad.event_type != 4)) continue;
+                                if (self.found != null or self.named_scan != .on or ad.address_type > 1 or (ad.event_type != 0 and ad.event_type != 1 and ad.event_type != 4)) continue;
                                 if (ad.name()) |name| if (std.mem.eql(u8, name, target)) {
                                     self.found = ad;
                                 };
@@ -1492,11 +1510,7 @@ pub const Host = struct {
         const ticket = self.new_ticket();
         try self.queue_frame(4, pdu, .{}, false, ticket);
         defer self.remove_ticket(ticket);
-        try self.flush();
-        while (self.accepted_ticket != ticket) {
-            try self.wait(deadline);
-            if (self.connection_epoch != epoch) return error.Disconnected;
-        }
+        if (!try self.wait_frame(ticket, epoch, deadline, false)) return error.Disconnected;
     }
 
     fn request(self: *Host, data: []const u8) Error!Response {
@@ -1646,6 +1660,8 @@ const Fixture = struct {
     advertising_type: ?u8 = null,
     delayed_response_ms: u32 = 0,
     delayed_smp_failure: bool = false,
+    delayed_event: ?[]const u8 = null,
+    delayed_followup: ?[]const u8 = null,
     captured: [31]u8 = undefined,
     captured_len: usize = 0,
     last_command: [258]u8 = undefined,
@@ -1719,7 +1735,10 @@ const Fixture = struct {
                 self.clock_ms += delay;
                 self.delayed_response_ms -= delay;
                 if (self.delayed_response_ms == 0) {
-                    if (self.delayed_smp_failure) {
+                    if (self.delayed_event) |event| {
+                        try self.enqueue(.event, event);
+                        if (self.delayed_followup) |followup| try self.enqueue(.event, followup);
+                    } else if (self.delayed_smp_failure) {
                         try self.enqueue(.acl, &.{ 7, 0x20, 6, 0, 2, 0, 6, 0, 5, 8 });
                     } else try self.acl_response(&.{0x13}, false);
                     return receive(context, 0);
@@ -5112,4 +5131,203 @@ test "host: recovery after a disallowed cancel matches the central completion fo
             }
         }
     }
+}
+
+fn cancel_credit_wait(comptime failed: bool) *const fn (*Fixture, []const u8) HCI_Transport.Error!bool {
+    return struct {
+        const completion = event: {
+            var bytes = test_link;
+            bytes[6] = 0;
+            bytes[3] = if (failed) 0x3e else 0;
+            break :event bytes;
+        };
+
+        fn command(fixture: *Fixture, data: []const u8) HCI_Transport.Error!bool {
+            switch (read16(data)) {
+                0x200d => {
+                    try fixture.enqueue(.event, &.{ 0x0f, 4, 0, 0, 0x0d, 0x20 });
+                    fixture.delayed_response_ms = 2;
+                    fixture.delayed_event = &completion;
+                    fixture.delayed_followup = &nop;
+                },
+                0x200e => try fixture.enqueue(.event, &.{ 0x0e, 4, 1, 0x0e, 0x20, 0x0c }),
+                else => return false,
+            }
+            return true;
+        }
+    }.command;
+}
+
+test "host: Create Connection Cancel preserves completion during its credit wait" {
+    inline for (.{ false, true }) |failed| {
+        for ([_]bool{ false, true }) |named| {
+            var fixture: Fixture = .{ .on_command = cancel_credit_wait(failed) };
+            var host = Host.init(fixture.transport());
+            const result = if (named)
+                host.connect_named("H2-PEER", 1, .default)
+            else
+                host.connect_address(test_peer, 1, .default);
+            if (failed) {
+                try std.testing.expectError(error.ConnectionFailed, result);
+                try std.testing.expect(host.connection == null);
+            } else {
+                try result;
+                try std.testing.expectEqual(@as(?u16, 7), host.connection);
+            }
+            try std.testing.expectEqualSlices(u16, &.{ 0x200d, 0x200e }, fixture.command_trace[fixture.commands - 2 .. fixture.commands]);
+            try std.testing.expectEqual(@as(usize, if (named) 8 else 4), fixture.delivered);
+        }
+    }
+}
+
+test "host: manual scan takes over a host Scan Disable that expires during its wait" {
+    const late_disable = [_]u8{ 0x0e, 4, 1, 0x0c, 0x20, 0 };
+    for ([_]bool{ false, true }) |enable| {
+        var fixture: Fixture = .{ .delayed_response_ms = 1, .delayed_event = &late_disable };
+        var host = Host.init(fixture.transport());
+        host.command_credits = 0;
+        host.named_scan = .off_submitted;
+        host.command_slot = .{ .submitted = .{ .opcode = 0x200c, .owner = .host, .deadline = fixture.clock_ms, .effect = .scan_off } };
+        try host.scan(enable);
+        try std.testing.expectEqual(enable, fixture.scanning);
+        try std.testing.expectEqual(Scan.off, host.named_scan);
+        try std.testing.expect(!host.opcode_lost(0x200c));
+        if (enable) try host.poll(0); // Ignore the advertised name on the manual scan.
+        try std.testing.expectError(error.Timeout, host.poll(0));
+        try std.testing.expectEqual(@as(usize, if (enable) 2 else 1), fixture.commands);
+        try std.testing.expectEqual(@as(usize, if (enable) 4 else 2), fixture.delivered);
+        try std.testing.expectEqual(enable, fixture.scanning);
+    }
+}
+
+fn later_same_name(fixture: *Fixture, data: []const u8) HCI_Transport.Error!bool {
+    if (read16(data) != 0x200c or data[3] != 0) return false;
+    try fixture.enqueue(.event, &.{ 0x3e, 21, 2, 1, 4, 0, 9, 8, 7, 6, 5, 4, 9, 8, 9, 'H', '2', '-', 'P', 'E', 'E', 'R', 0xc4 });
+    try fixture.enqueue(.event, &.{ 0x0e, 4, 1, 0x0c, 0x20, 0 });
+    return true;
+}
+
+test "host: connect_named keeps its selected peer through scan shutdown" {
+    var fixture: Fixture = .{ .on_command = later_same_name };
+    var host = Host.init(fixture.transport());
+    try host.connect_named("H2-PEER", 100, .default);
+    try std.testing.expectEqualSlices(u8, &test_peer.address, fixture.last_command[9..15]);
+    try std.testing.expectEqual(@as(usize, 7), fixture.delivered);
+    try std.testing.expectEqual(@as(?u16, 7), host.connection);
+}
+
+test "host: write without response and notify report acceptance before a later link end in the same pass" {
+    for ([_]bool{ false, true }) |notify| {
+        var fixture: Fixture = .{ .capture_only = true, .capture_ack = false, .acl_error = error.Busy };
+        var host = Host.init(fixture.transport());
+        host.connection = 7;
+        host.acl_capacity = 1;
+        host.acl_credits = 1;
+        host.server = try gatt.Server.init("accept");
+        host.server.?.subscribed = true;
+        try fixture.enqueue(.event, &test_disconnect);
+        try wait_own_frame(&host, notify);
+        try std.testing.expect(host.connection == null);
+        try std.testing.expectEqual(@as(usize, 1), fixture.fragment_count);
+        try std.testing.expectEqual(@as(usize, 1), fixture.delivered);
+        try std.testing.expectEqual(@as(usize, 1), fixture.receive_calls);
+    }
+}
+
+test "host: disconnect skips sending after the targeted link ends during its credit wait" {
+    var fixture: Fixture = .{};
+    var host = Host.init(fixture.transport());
+    host.connection = 7;
+    host.command_credits = 0;
+    try fixture.enqueue(.event, &test_disconnect);
+    try fixture.enqueue(.event, &test_link);
+    try fixture.enqueue(.event, &nop);
+    try host.disconnect();
+    try std.testing.expectEqual(@as(usize, 1), fixture.delivered);
+    try std.testing.expectEqual(@as(usize, 0), fixture.commands);
+    try host.poll(0);
+    try std.testing.expectEqual(@as(?u16, 7), host.connection);
+}
+
+fn failed_scan_cleanup(comptime original: Error) *const fn (*Fixture, []const u8) HCI_Transport.Error!bool {
+    return struct {
+        fn command(fixture: *Fixture, data: []const u8) HCI_Transport.Error!bool {
+            if (read16(data) != 0x200c) return false;
+            if (data[3] == 1) {
+                fixture.scanning = true;
+                try fixture.enqueue(.event, &.{ 0x0e, 4, 0, 0x0c, 0x20, 0 });
+                var incoming = test_link;
+                if (original == error.NoBuffer) {
+                    incoming[6] = 0;
+                    incoming[4] = 10;
+                }
+                try fixture.enqueue(.event, &incoming);
+                try fixture.enqueue(.event, &nop);
+            } else try fixture.enqueue(.event, &.{ 0x0e, 4, 1, 0x0c, 0x20, 0x0c });
+            return true;
+        }
+    }.command;
+}
+
+test "host: scan cleanup preserves advertisement wait NoBuffer and StorageFailed" {
+    inline for (.{ error.NoBuffer, error.StorageFailed }) |original| {
+        var fixture: Fixture = .{ .on_command = failed_scan_cleanup(original) };
+        var host = Host.init(fixture.transport());
+        var store: FailingStore = .{ .fail_load = true };
+        try host.configure_security(store.config());
+        if (original == error.NoBuffer) {
+            host.untracked = .{ 8, 9 };
+            host.untracked_count = 2;
+        }
+        try std.testing.expectError(original, host.connect_named("test", 100, .default));
+        try std.testing.expectEqualSlices(u16, &.{ 0x200b, 0x200c, 0x200c }, fixture.command_trace[0..fixture.commands]);
+        try std.testing.expectEqual(@as(usize, 5), fixture.delivered);
+        try std.testing.expect(host.named_scan == .off and host.command_slot == .free);
+        try std.testing.expectEqual(@as(u8, 0x0c), host.last_hci_status);
+    }
+}
+
+test "host: crossing Security Request renews the timer without restarting a central job" {
+    var fixture: Fixture = .{ .capture_only = true, .capture_ack = false };
+    var provider: smp.TestCrypto = .{ .counter = 1, .steps_per_job = 12 };
+    var host = Host.init(fixture.transport());
+    host.connection = 7;
+    host.central = true;
+    host.security = .init(provider.config(), true, @splat(0), test_bond.peer);
+    try host.start_security();
+    try queue_smp(&fixture, &.{ 2, 3, 0, 8, 16, 0, 0 });
+    try host.poll(0);
+    const deadline = host.security.?.deadline;
+    fixture.clock_ms = deadline - 1;
+    try fixture.enqueue(.acl, &peer_security_request);
+    try host.poll(0);
+    try std.testing.expectEqual(fixture.clock_ms + 30_000, host.security.?.deadline);
+    fixture.clock_ms = deadline;
+    try std.testing.expectError(error.Timeout, host.poll(0));
+    try std.testing.expectEqual(smp.State.key_pair, host.security.?.state);
+    try std.testing.expectEqual(@as(usize, 2), provider.steps);
+    try std.testing.expectEqual(@as(usize, 0), provider.cancels);
+    try std.testing.expectEqual(@as(u8, 0), host.security.?.held.len);
+    try std.testing.expectEqual(@as(usize, 2), fixture.delivered);
+}
+
+test "host: Pairing Request and Keypress Notification renew the SMP timer at reception" {
+    var fixture: Fixture = .{};
+    var provider: smp.TestCrypto = .{ .counter = 1 };
+    var host = Host.init(fixture.transport());
+    host.connection = 7;
+    host.security = .init(provider.config(), false, @splat(0), test_bond.peer);
+    try host.start_security();
+    const original = host.security.?.deadline;
+    fixture.clock_ms += 100;
+    try queue_smp(&fixture, &.{ 1, 3, 0, 8, 16, 0, 0 });
+    try host.poll(0);
+    try std.testing.expectEqual(original + 100, host.security.?.deadline);
+    try std.testing.expectEqual(smp.State.key_pair, host.security.?.state);
+    fixture.clock_ms += 100;
+    try queue_smp(&fixture, &.{ 0x0e, 0 });
+    try host.poll(0);
+    try std.testing.expectEqual(original + 200, host.security.?.deadline);
+    try std.testing.expectEqual(smp.State.public_key, host.security.?.state);
+    try std.testing.expectEqual(@as(usize, 2), fixture.delivered);
 }
