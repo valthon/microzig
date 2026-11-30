@@ -143,17 +143,23 @@ pub const testing = if (test_ble) struct {
     }
 } else struct {};
 
+/// HAL-internal clock precondition, shared by the BLE transport.
+pub fn panic_before_ble_init() void {
+    const message = "hal.time before hal.ble init";
+    if (test_ble) {
+        if (testing.on_panic) |handler| {
+            handler(message);
+            return;
+        }
+    }
+    @panic(message);
+}
+
 pub fn get_time_since_boot() time.Absolute {
     if (ble_enabled) {
         if (!time_ready(ble_enabled, @atomicLoad(bool, &rtc_started, .acquire))) {
-            const message = "hal.time before hal.ble init";
-            if (test_ble) {
-                if (testing.on_panic) |handler| {
-                    handler(message);
-                    return @fromBackingInt(0);
-                }
-            }
-            @panic(message);
+            panic_before_ble_init();
+            return @fromBackingInt(0);
         }
     }
     return read_unchecked();

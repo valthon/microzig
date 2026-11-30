@@ -51,8 +51,11 @@ pub fn build(b: *std.Build) void {
     if (b.option(bool, "configure-ble-link-test", "Resolve Nordic dependencies for test-ble-link") orelse false) {
         const ble_target = mb.ports.nrf5x.with_ble(xiao_nrf52840_sense) orelse return;
         const fw = add_ble_test_firmware(b, mb, ble_target, optimize, .linked);
-        _ = fw.exe.getEmittedBin();
-        link_test.dependOn(&fw.exe.step);
+        const symbols = b.addSystemCommand(&.{ "llvm-nm", "--defined-only", "--extern-only", "--format=bsd" });
+        symbols.addFileArg(fw.exe.getEmittedBin());
+        symbols.expectStdOutMatch(" T mpsl_init\n");
+        symbols.expectStdOutMatch(" T sdc_enable\n");
+        link_test.dependOn(&symbols.step);
     } else {
         const missing_option = b.addFail("Run zig build test-ble-link -Dconfigure-ble-link-test=true");
         link_test.dependOn(&missing_option.step);

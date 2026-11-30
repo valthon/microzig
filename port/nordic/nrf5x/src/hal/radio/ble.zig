@@ -245,7 +245,12 @@ fn Controller(comptime Backend: type) type {
             }
         }
 
-        fn now_ms(_: *anyopaque) u64 {
+        fn now_ms(ctx: *anyopaque) u64 {
+            const self = from_context(ctx);
+            if (!self.mpsl_running()) {
+                time.panic_before_ble_init();
+                return 0;
+            }
             return Backend.now_us() / 1000;
         }
 
@@ -907,13 +912,39 @@ test "ble: receive polls service and get until the clock reaches its deadline" {
     }), Fake.trace());
 }
 
+const ClockPanic = struct {
+    var message: ?[]const u8 = null;
+
+    fn capture(text: []const u8) void {
+        message = text;
+    }
+
+    fn expect_reported() !void {
+        try std.testing.expectEqualStrings("hal.time before hal.ble init", message orelse return error.PanicNotCalled);
+    }
+};
+
+fn expect_transport_unavailable(ble: *TestBle) !void {
+    const calls = Fake.state.count;
+    const clock_reads = Fake.state.clock_reads;
+    const link = ble.transport();
+    try std.testing.expectError(error.NotEnabled, link.send_command(&.{ 3, 0x0c, 0 }));
+    try std.testing.expectError(error.NotEnabled, link.send_acl(&.{ 0, 0, 0, 0 }));
+    try std.testing.expectError(error.NotEnabled, link.receive(1));
+
+    time.testing.on_panic = ClockPanic.capture;
+    defer time.testing.on_panic = null;
+    ClockPanic.message = null;
+    _ = link.now_ms();
+    try ClockPanic.expect_reported();
+    try std.testing.expectEqual(calls, Fake.state.count);
+    try std.testing.expectEqual(clock_reads, Fake.state.clock_reads);
+}
+
 fn expect_unavailable(ble: *TestBle, enable_error: anyerror) !void {
     const calls = Fake.state.count;
     try std.testing.expectError(enable_error, ble.enable());
-    const link = ble.transport();
-    try std.testing.expectError(error.NotEnabled, link.send_command(&.{}));
-    try std.testing.expectError(error.NotEnabled, link.send_acl(&.{}));
-    try std.testing.expectError(error.NotEnabled, link.receive(0));
+    try expect_transport_unavailable(ble);
     ble.service();
     try std.testing.expectEqual(LowPriorityStats{}, ble.low_priority_stats());
     try std.testing.expectError(error.NotInitialized, ble.request_clock());
@@ -936,22 +967,12 @@ fn expect_unavailable(ble: *TestBle, enable_error: anyerror) !void {
     try std.testing.expectEqual(calls, Fake.state.count);
     try std.testing.expectEqual(0, Fake.state.clock_reads);
 
-    const Capture = struct {
-        var message: ?[]const u8 = null;
-
-        fn record(message_text: []const u8) void {
-            message = message_text;
-        }
-    };
-    time.testing.on_panic = Capture.record;
+    time.testing.on_panic = ClockPanic.capture;
     defer time.testing.on_panic = null;
     const public_time = @import("../../hal.zig").time;
-    Capture.message = null;
+    ClockPanic.message = null;
     _ = public_time.get_time_since_boot();
-    try std.testing.expectEqualStrings("hal.time before hal.ble init", Capture.message orelse return error.PanicNotCalled);
-    Capture.message = null;
-    _ = link.now_ms();
-    try std.testing.expectEqualStrings("hal.time before hal.ble init", Capture.message orelse return error.PanicNotCalled);
+    try ClockPanic.expect_reported();
 }
 
 test "ble: every entry point in uninitialized" {
@@ -980,6 +1001,18 @@ test "ble: AlreadyInitialized touches nothing" {
     try std.testing.expectEqualDeep(@as([]const Fake.Call, &.{ .lock, .unlock }), Fake.trace());
     try std.testing.expectEqual(&first, Fake.state.owner.?);
     try std.testing.expectEqual(.uninitialized, second.phase);
+}
+
+test "ble: a rejected second handle cannot use any transport entry point" {
+    Fake.begin();
+    var first: TestBle = .{};
+    var second: TestBle = .{};
+    try first.init(.crystal);
+    try first.enable();
+    try std.testing.expectError(error.AlreadyInitialized, second.init(.crystal));
+    try std.testing.expectEqual(.uninitialized, second.phase);
+    try std.testing.expectEqual(@as(u64, 1), first.transport().now_ms());
+    try expect_transport_unavailable(&second);
 }
 
 test "ble: MpslInit disables and unpends the MPSL lines and SWI5 before init_failed" {
