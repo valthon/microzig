@@ -47,6 +47,16 @@ pub fn build(b: *std.Build) void {
     }
 
     add_ble_ownership_tests(b, mb, test_step, xiao_nrf52840_sense, optimize);
+    const link_test = b.step("test-ble-link", "Link the nRF52840 BLE fixture against Nordic archives");
+    if (b.option(bool, "configure-ble-link-test", "Resolve Nordic dependencies for test-ble-link") orelse false) {
+        const ble_target = mb.ports.nrf5x.with_ble(xiao_nrf52840_sense) orelse return;
+        const fw = add_ble_test_firmware(b, mb, ble_target, optimize, .linked);
+        _ = fw.exe.getEmittedBin();
+        link_test.dependOn(&fw.exe.step);
+    } else {
+        const missing_option = b.addFail("Run zig build test-ble-link -Dconfigure-ble-link-test=true");
+        link_test.dependOn(&missing_option.step);
+    }
 
     const available_examples = [_]Example{
         .{ .target = nrf52840_dongle, .name = "nrf52840_dongle_blinky", .file = "src/blinky.zig" },
@@ -133,6 +143,7 @@ const Example = struct {
 
 const OwnershipCase = enum {
     available,
+    linked,
     rng_fill,
     temp_init,
     temp_read,
@@ -168,20 +179,20 @@ fn add_ble_ownership_tests(
     target: *const microzig.Target,
     optimize: std.builtin.OptimizeMode,
 ) void {
-    const ble_target = mb.ports.nrf5x.with_ble(target) orelse return;
+    // These compile checks exercise the resource guards without enabling startup vectors.
+    const bindings = b.createModule(.{ .root_source_file = b.addWriteFiles().add("nrf_sdc.zig", "") });
+    var hal = target.hal.?;
+    const imports = b.allocator.alloc(std.Build.Module.Import, hal.imports.len + 1) catch @panic("out of memory");
+    @memcpy(imports[0..hal.imports.len], hal.imports);
+    imports[hal.imports.len] = .{ .name = "nrf_sdc", .module = bindings };
+    hal.imports = imports;
+    const ownership_target = target.derive(.{ .hal = hal });
 
     for (std.enums.values(OwnershipCase)) |case| {
-        const fw = mb.add_firmware(.{
-            .name = b.fmt("ble_ownership_{s}", .{@tagName(case)}),
-            .target = ble_target,
-            .optimize = optimize,
-            .root_source_file = b.path("src/compile_error/ble_ownership.zig"),
-        });
-        const options = b.addOptions();
-        options.addOption(OwnershipCase, "case", case);
-        fw.exe.root_module.addOptions("ownership_test", options);
+        if (case == .linked) continue;
+        const fw = add_ble_test_firmware(b, mb, ownership_target, optimize, case);
         const expected: ?[]const u8 = switch (case) {
-            .available => null,
+            .available, .linked => null,
             .rng_fill => "hal.rng.fill is unavailable with hal.ble",
             .temp_init => "hal.temp.init is unavailable with hal.ble",
             .temp_read => "hal.temp.read is unavailable with hal.ble",
@@ -209,12 +220,26 @@ fn add_ble_ownership_tests(
             .timer0 => "has no member named 'timer0'",
             .rtc1 => "has no member named 'rtc1'",
         };
-        if (expected) |message| {
-            fw.exe.expect_errors = .{ .contains = message };
-        } else {
-            // Force a link against MPSL and SDC. Compile-only checks do not resolve archives.
-            _ = fw.exe.getEmittedBin();
-        }
+        if (expected) |message| fw.exe.expect_errors = .{ .contains = message };
         test_step.dependOn(&fw.exe.step);
     }
+}
+
+fn add_ble_test_firmware(
+    b: *std.Build,
+    mb: *MicroBuild,
+    target: *const microzig.Target,
+    optimize: std.builtin.OptimizeMode,
+    case: OwnershipCase,
+) *MicroBuild.Firmware {
+    const fw = mb.add_firmware(.{
+        .name = b.fmt("ble_ownership_{s}", .{@tagName(case)}),
+        .target = target,
+        .optimize = optimize,
+        .root_source_file = b.path("src/compile_error/ble_ownership.zig"),
+    });
+    const options = b.addOptions();
+    options.addOption(OwnershipCase, "case", case);
+    fw.exe.root_module.addOptions("ownership_test", options);
+    return fw;
 }

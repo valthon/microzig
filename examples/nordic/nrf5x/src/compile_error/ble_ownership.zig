@@ -16,12 +16,18 @@ pub const std_options = microzig.std_options(.{});
 pub const panic = microzig.panic;
 
 comptime {
-    if (case == .available) {
-        microzig.export_startup();
+    if (case == .available or case == .linked) {
         std.debug.assert(!@hasField(hal.timer.Timer, "timer0"));
         std.debug.assert(!@hasField(hal.rtc.Rtc, "rtc1"));
         std.debug.assert(hal.timer.Timer.interrupt(.timer1) == .TIMER1);
         std.debug.assert(hal.rtc.Rtc.interrupt(.rtc2) == .RTC2);
+        std.debug.assert(!@hasDecl(hal.time, "read_unchecked"));
+        std.debug.assert(!@hasDecl(hal.time, "rtc_interrupt"));
+        @export(&check_ppi, .{ .name = "check_ppi" });
+        @export(&check_radio_queue, .{ .name = "check_radio_queue" });
+    }
+    if (case == .linked) {
+        microzig.export_startup();
         std.debug.assert(hal.default_interrupts.RTC0 != null);
         std.debug.assert(hal.default_interrupts.RADIO != null);
         std.debug.assert(hal.default_interrupts.TIMER0 != null);
@@ -30,12 +36,8 @@ comptime {
         std.debug.assert(hal.default_interrupts.RNG != null);
         std.debug.assert(hal.default_interrupts.ECB != null);
         std.debug.assert(hal.default_interrupts.RTC1 != null);
-        std.debug.assert(!@hasDecl(hal.time, "read_unchecked"));
-        std.debug.assert(!@hasDecl(hal.time, "rtc_interrupt"));
-        @export(&check_ppi, .{ .name = "check_ppi" });
-        @export(&check_radio_queue, .{ .name = "check_radio_queue" });
     } else {
-        // Startup references both radio handlers. Compile only the selected call.
+        // Check the selected ownership declaration without resolving vendor vectors.
         @export(&negative_entry, .{ .name = "_start" });
     }
 }
@@ -62,6 +64,10 @@ pub fn main() void {
     const deadline: microzig.drivers.time.Absolute = @fromBackingInt(0);
     switch (case) {
         .available => {
+            _ = hal.time.get_time_since_boot();
+            _ = region.read_word(0) catch unreachable;
+        },
+        .linked => {
             ble.init(.crystal) catch unreachable;
             ble.enable() catch unreachable;
             const link = ble.transport();
@@ -72,7 +78,7 @@ pub fn main() void {
             hal.ble.service();
             _ = ble.low_priority_stats();
             _ = hal.ble.temperature() catch unreachable;
-            _ = hal.ble.static_address();
+            _ = hal.ble.static_address() catch unreachable;
             _ = hal.usbd.USBD.init() catch unreachable;
             hal.ble.hfclk_release() catch unreachable;
             _ = region.read_word(0) catch unreachable;

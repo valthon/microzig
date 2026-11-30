@@ -90,7 +90,7 @@ fn Controller(comptime Backend: type) type {
             self.phase = .mpsl_only;
         }
 
-        pub fn enable(self: *Self) error{ NotInitialized, AlreadyEnabled, Failed, SdcInit, SdcSupport, SdcConfig, PoolTooSmall, SdcRandSource, SdcEnable }!void {
+        pub fn enable(self: *Self) error{ NotInitialized, AlreadyEnabled, Failed, InvalidStaticAddress, SdcInit, SdcSupport, SdcConfig, PoolTooSmall, SdcRandSource, SdcEnable }!void {
             switch (self.phase) {
                 .uninitialized => return error.NotInitialized,
                 .enabled => return error.AlreadyEnabled,
@@ -98,6 +98,7 @@ fn Controller(comptime Backend: type) type {
                 .mpsl_only => {},
             }
             errdefer self.phase = .failed;
+            _ = try static_address();
             if (Backend.sdc_init(sdc_fault) != 0) return error.SdcInit;
             inline for (comptime std.meta.tags(Support)) |role| {
                 if (Backend.support(role) != 0) return error.SdcSupport;
@@ -301,16 +302,19 @@ pub fn service() void {
     if (owner) |self| self.service();
 }
 
-pub fn static_address() [6]u8 {
+/// Factory identity in HCI byte order. An invalid factory value cannot identify this device.
+pub fn static_address() error{InvalidStaticAddress}![6]u8 {
     const ficr = microzig.chip.peripherals.FICR;
     return encode_static_address(ficr.DEVICEADDR[0].read().DEVICEADDR, ficr.DEVICEADDR[1].read().DEVICEADDR);
 }
 
-fn encode_static_address(low: u32, high: u32) [6]u8 {
-    var address: [6]u8 = undefined;
-    std.mem.writeInt(u32, address[0..4], low, .little);
+fn encode_static_address(low: u32, high: u32) error{InvalidStaticAddress}![6]u8 {
     // nRF52840 PS, FICR DEVICEADDR; Bluetooth Core v6.2 Vol 6 Part B §1.3.2.1.
-    std.mem.writeInt(u16, address[4..6], @as(u16, @truncate(high)) | 0xc000, .little);
+    const high_random: u14 = @truncate(high);
+    const random = (@as(u46, high_random) << 32) | low;
+    if (random == 0 or random == std.math.maxInt(u46)) return error.InvalidStaticAddress;
+    var address: [6]u8 = undefined;
+    std.mem.writeInt(u48, &address, @as(u48, random) | (0b11 << 46), .little);
     return address;
 }
 
@@ -575,6 +579,7 @@ const Fake = struct {
         time.testing.reset();
         microzig.chip.peripherals.RTC1.COUNTER.raw = 0;
         microzig.chip.peripherals.RTC1.TASKS_START.raw = 0;
+        microzig.chip.peripherals.FICR.DEVICEADDR = .{ .{ .raw = 0x76543210 }, .{ .raw = 0xbeef3629 } };
     }
 
     fn log(call: Call) void {
@@ -906,7 +911,6 @@ fn expect_unavailable(ble: *TestBle, enable_error: anyerror) !void {
     const calls = Fake.state.count;
     try std.testing.expectError(enable_error, ble.enable());
     const link = ble.transport();
-    try std.testing.expect(!time.testing.ready()); // hal.time and transport.now both panic through this guard.
     try std.testing.expectError(error.NotEnabled, link.send_command(&.{}));
     try std.testing.expectError(error.NotEnabled, link.send_acl(&.{}));
     try std.testing.expectError(error.NotEnabled, link.receive(0));
@@ -931,6 +935,23 @@ fn expect_unavailable(ble: *TestBle, enable_error: anyerror) !void {
     provider.cancel();
     try std.testing.expectEqual(calls, Fake.state.count);
     try std.testing.expectEqual(0, Fake.state.clock_reads);
+
+    const Capture = struct {
+        var message: ?[]const u8 = null;
+
+        fn record(message_text: []const u8) void {
+            message = message_text;
+        }
+    };
+    time.testing.on_panic = Capture.record;
+    defer time.testing.on_panic = null;
+    const public_time = @import("../../hal.zig").time;
+    Capture.message = null;
+    _ = public_time.get_time_since_boot();
+    try std.testing.expectEqualStrings("hal.time before hal.ble init", Capture.message orelse return error.PanicNotCalled);
+    Capture.message = null;
+    _ = link.now_ms();
+    try std.testing.expectEqualStrings("hal.time before hal.ble init", Capture.message orelse return error.PanicNotCalled);
 }
 
 test "ble: every entry point in uninitialized" {
@@ -1090,8 +1111,27 @@ test "ble: RC calibration is due every four seconds" {
 }
 
 test "identity: FICR address becomes a valid static address" {
-    const address = encode_static_address(0x76543210, 0xbeef3629);
+    Fake.begin();
+    const address = try static_address();
     try std.testing.expectEqual([6]u8{ 0x10, 0x32, 0x54, 0x76, 0x29, 0xf6 }, address);
     const random = std.mem.readInt(u48, &address, .little) & std.math.maxInt(u46);
     try std.testing.expect(random != 0 and random != std.math.maxInt(u46));
+}
+
+test "identity: all-zero and all-one FICR random bits prevent enabling SDC" {
+    const ficr = microzig.chip.peripherals.FICR;
+    for ([_][2]u32{ .{ 0, 0xffffc000 }, .{ 0xffffffff, 0x00003fff } }) |words| {
+        Fake.begin();
+        ficr.DEVICEADDR[0].raw = words[0];
+        ficr.DEVICEADDR[1].raw = words[1];
+        try std.testing.expectError(error.InvalidStaticAddress, static_address());
+
+        var ble: TestBle = .{};
+        try ble.init(.crystal);
+        Fake.state.count = 0;
+        try std.testing.expectError(error.InvalidStaticAddress, ble.enable());
+        try std.testing.expectEqual(.failed, ble.phase);
+        try std.testing.expectEqual(0, Fake.state.count);
+        try std.testing.expectError(error.Failed, ble.enable());
+    }
 }

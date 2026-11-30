@@ -29,6 +29,9 @@ pub const cpu = struct {
 pub const chip = struct {
     pub const peripherals = struct {
         pub const PPI = &ppi;
+        pub const FICR = struct {
+            pub var DEVICEADDR: [2]Register = @splat(.{});
+        };
         pub const RTC1 = struct {
             pub var COUNTER: Register = .{};
             pub var INTENSET: Register = .{};
@@ -59,8 +62,8 @@ pub var ppi: chip.types.peripherals.PPI = .{};
 const Register = struct {
     raw: u32 = 0,
 
-    pub fn read(self: Register) struct { COUNTER: u24, STATE: enum { Running, Stopped } } {
-        return .{ .COUNTER = @truncate(self.raw), .STATE = .Running };
+    pub fn read(self: Register) struct { COUNTER: u24, STATE: enum { Running, Stopped }, DEVICEADDR: u32 } {
+        return .{ .COUNTER = @truncate(self.raw), .STATE = .Running, .DEVICEADDR = self.raw };
     }
 
     pub fn modify(_: *Register, comptime _: struct { COMPARE2: enum { Enabled }, OVRFLW: enum { Enabled } }) void {}

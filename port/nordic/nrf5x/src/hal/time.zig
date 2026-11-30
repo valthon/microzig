@@ -129,7 +129,11 @@ fn time_ready(ble: bool, started: bool) bool {
     return !ble or started;
 }
 
-pub const testing = if (@import("builtin").is_test and ble_enabled) struct {
+const test_ble = @import("builtin").is_test and ble_enabled;
+pub const testing = if (test_ble) struct {
+    // Capture the panic message without stopping the host test runner.
+    pub var on_panic: ?*const fn ([]const u8) void = null;
+
     pub fn reset() void {
         @atomicStore(bool, &rtc_started, false, .release);
     }
@@ -141,8 +145,16 @@ pub const testing = if (@import("builtin").is_test and ble_enabled) struct {
 
 pub fn get_time_since_boot() time.Absolute {
     if (ble_enabled) {
-        if (!time_ready(ble_enabled, @atomicLoad(bool, &rtc_started, .acquire)))
-            @panic("hal.time before hal.ble init");
+        if (!time_ready(ble_enabled, @atomicLoad(bool, &rtc_started, .acquire))) {
+            const message = "hal.time before hal.ble init";
+            if (test_ble) {
+                if (testing.on_panic) |handler| {
+                    handler(message);
+                    return @fromBackingInt(0);
+                }
+            }
+            @panic(message);
+        }
     }
     return read_unchecked();
 }
