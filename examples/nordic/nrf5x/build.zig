@@ -79,6 +79,8 @@ pub fn build(b: *std.Build) void {
         // A UF2 image for a flash region that starts behind a SoftDevice, at 0x26000.
         .{ .target = nice_nano, .name = "nice_nano_uart", .file = "src/uart.zig" },
 
+        .{ .target = xiao_nrf52840_sense, .name = "xiao_nrf52840_sense_kv_store_reset", .file = "src/kv_store_reset.zig" },
+
         // UF2 images for the flash behind the board's SoftDevice S140 v7, at 0x27000.
         .{ .target = xiao_nrf52840_sense, .name = "xiao_nrf52840_sense_blinky", .file = "src/blinky.zig" },
         .{ .target = xiao_nrf52840_sense, .name = "xiao_nrf52840_sense_usb_cdc", .file = "src/usb_cdc.zig" },
@@ -110,6 +112,13 @@ pub fn build(b: *std.Build) void {
             .optimize = optimize,
             .root_source_file = b.path(example.file),
         });
+
+        if (std.mem.endsWith(u8, example.name, "kv_store_reset")) {
+            fw.exe.root_module.addImport("kv_store_reset_workload", b.createModule(.{
+                .root_source_file = b.dependency("example_support", .{}).path("kv_store_reset_workload.zig"),
+                .imports = &.{.{ .name = "microzig", .module = fw.core_mod }},
+            }));
+        }
 
         fw.exe.root_module.addImport("cdc_console", b.createModule(.{
             .root_source_file = b.path("src/cdc_console.zig"),

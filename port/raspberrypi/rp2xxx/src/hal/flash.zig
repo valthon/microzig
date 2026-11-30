@@ -12,8 +12,9 @@ pub const Command = enum(u8) {
     ruid_cmd = 0x4b,
 };
 
-pub const PAGE_SIZE = 256;
-pub const SECTOR_SIZE = 4096;
+const geometry = @import("flash_geometry.zig");
+pub const PAGE_SIZE = geometry.page_size;
+pub const SECTOR_SIZE = geometry.sector_size;
 pub const BLOCK_SIZE = 65536;
 
 /// Bus reads to a 16MB memory window start at this address.

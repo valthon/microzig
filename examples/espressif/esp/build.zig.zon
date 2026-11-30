@@ -3,6 +3,7 @@
     .fingerprint = 0xa568458fa3375cb1,
     .version = "0.0.0",
     .dependencies = .{
+        .example_support = .{ .path = "../../shared" },
         .microzig = .{ .path = "../../.." },
         .lwip = .{ .path = "../../../modules/lwip" },
         .foundation_libc = .{ .path = "../../../modules/foundation-libc" },

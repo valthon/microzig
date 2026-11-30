@@ -226,6 +226,7 @@ pub fn build(b: *std.Build) void {
     }
 
     const examples: []const Example = &.{
+        .{ .name = "kv_store_reset", .file = "src/kv_store_reset.zig", .chips = &.{ .esp32_c3, .esp32_c6 }, .features = .{ .image_boot_only = true } },
         .{ .name = "selftest_espnow", .file = "src/selftest_espnow.zig", .chips = &.{ .esp32_c3, .esp32_c6 }, .xiao_board = true, .antenna_option = true, .features = .{ .image_boot_only = true } },
         .{ .name = "compile_wifi", .xiao_board = true, .antenna_option = true, .file = "src/compile_wifi.zig", .chips = &.{ .esp32_c3, .esp32_c6 }, .features = .{ .image_boot_only = true } },
         .{ .name = "selftest_ieee802154_sec", .file = "src/selftest_ieee802154_sec.zig", .chips = &.{.esp32_c6}, .features = .{ .image_boot_only = true } },
@@ -396,6 +397,13 @@ pub fn build(b: *std.Build) void {
                 check.addFileArg(fw.exe.getEmittedBin());
                 b.step("test-phy-i2c-link", "Check the C3 Wi-Fi ELF for strong PHY bus hooks").dependOn(&check.step);
                 test_step.dependOn(&check.step);
+            }
+
+            if (std.mem.endsWith(u8, example.name, "kv_store_reset")) {
+                fw.exe.root_module.addImport("kv_store_reset_workload", b.createModule(.{
+                    .root_source_file = b.dependency("example_support", .{}).path("kv_store_reset_workload.zig"),
+                    .imports = &.{.{ .name = "microzig", .module = fw.core_mod }},
+                }));
             }
 
             if (std.mem.eql(u8, example.name, "selftest_sleep_c6_regs") and target_enum == .esp32_c6) {

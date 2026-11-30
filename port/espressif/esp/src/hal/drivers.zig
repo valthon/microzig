@@ -458,6 +458,11 @@ pub fn clock_device() ClockDevice {
 }
 
 comptime {
-    _ = hal.i2c.I2C.write_then_read_blocking;
-    _ = hal.i2c.I2C.writev_then_readv_blocking;
+    if (!@import("builtin").is_test) {
+        _ = hal.i2c.I2C.write_then_read_blocking;
+        _ = hal.i2c.I2C.writev_then_readv_blocking;
+    }
 }
+
+/// Store access to an image-checked interval from hal.flash.Flash.data_region.
+pub const Flash = @import("flash_store.zig").Adapter(hal.flash.DataRegion);

@@ -3,6 +3,7 @@
     .fingerprint = 0x485c8762b6f2f539,
     .version = "0.0.0",
     .dependencies = .{
+        .example_support = .{ .path = "../../shared" },
         .microzig = .{ .path = "../../.." },
     },
 

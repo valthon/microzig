@@ -13,6 +13,9 @@ const version: enum {
 };
 
 pub const hfxo = struct {
+    /// Start the crystal and wait for it. On nRF52, return at once if it
+    /// already runs; otherwise clear a stale event first so a start after a
+    /// stop waits for the new one.
     pub fn start() void {
         switch (version) {
             .nrf51 => {
@@ -20,12 +23,24 @@ pub const hfxo = struct {
                 while (CLOCK.EVENTS_HFCLKSTARTED == 0) {}
             },
             .nrf52 => {
+                if (is_running()) return;
+                CLOCK.EVENTS_HFCLKSTARTED.write_raw(0);
                 CLOCK.TASKS_HFCLKSTART.write_raw(1);
                 while (CLOCK.EVENTS_HFCLKSTARTED.raw == 0) {}
             },
         }
     }
 
+    /// nRF52: HFCLKSTAT shows SRC = Xtal (bit 0) and STATE = Running (bit 16)
+    /// (nRF52840 PS v1.11 CLOCK, register HFCLKSTAT).
+    fn is_running() bool {
+        const xtal_running: u32 = 1 << 16 | 1 << 0;
+        return CLOCK.HFCLKSTAT.raw & xtal_running == xtal_running;
+    }
+
+    /// On nRF52, also wait until HFCLKSTAT no longer shows the crystal
+    /// running, as nrfx's clock_stop does, so that a start right after the
+    /// stop does not see the stopping crystal as running and skip its start.
     pub fn stop() void {
         switch (version) {
             .nrf51 => {
@@ -33,6 +48,7 @@ pub const hfxo = struct {
             },
             .nrf52 => {
                 CLOCK.TASKS_HFCLKSTOP.write_raw(1);
+                while (is_running()) {}
             },
         }
     }
@@ -60,15 +76,27 @@ pub const lfclk = struct {
         }
     };
 
+    /// Calibrate the running LFRC. On nRF52 calibration needs the HFXO: "The
+    /// HFCLK crystal oscillator has to be started (by triggering the
+    /// HFCLKSTART task) in order for the calibration mechanism to work"
+    /// (nRF52840 PS v1.11 CLOCK, Calibrating the 32.768 kHz RC oscillator).
+    /// Start it for the calibration and stop it again if it was not running.
+    /// The stop does not track other HFXO requesters, so call this before
+    /// them, as hal.time.init does.
     pub fn calibrate() void {
         switch (version) {
             .nrf51 => {
+                CLOCK.EVENTS_DONE = 0;
                 CLOCK.TASKS_CAL = 1;
                 while (CLOCK.EVENTS_DONE == 0) {}
             },
             .nrf52 => {
+                const started_hfxo = !hfxo.is_running();
+                if (started_hfxo) hfxo.start();
+                CLOCK.EVENTS_DONE.write_raw(0);
                 CLOCK.TASKS_CAL.write_raw(1);
                 while (CLOCK.EVENTS_DONE.raw == 0) {}
+                if (started_hfxo) hfxo.stop();
             },
         }
     }
@@ -128,13 +156,17 @@ pub const lfclk = struct {
         }
     }
 
+    /// Start the LFCLK and wait for this start. Clear LFCLKSTARTED first so
+    /// that an event from an earlier start cannot end the wait.
     pub fn start() void {
         switch (version) {
             .nrf51 => {
+                CLOCK.EVENTS_LFCLKSTARTED = 0;
                 CLOCK.TASKS_LFCLKSTART = 1;
                 while (CLOCK.EVENTS_LFCLKSTARTED == 0) {}
             },
             .nrf52 => {
+                CLOCK.EVENTS_LFCLKSTARTED.write_raw(0);
                 CLOCK.TASKS_LFCLKSTART.write_raw(1);
                 while (CLOCK.EVENTS_LFCLKSTARTED.raw == 0) {}
             },

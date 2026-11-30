@@ -24,7 +24,7 @@ var report_len: usize = 0;
 var pass_count: u32 = 0;
 var fail_count: u32 = 0;
 
-fn append(comptime fmt: []const u8, args: anytype) void {
+pub fn append(comptime fmt: []const u8, args: anytype) void {
     const out = std.fmt.bufPrint(report_buf[report_len..], fmt, args) catch {
         // Keep the report bounded; mark that it was cut.
         const cut = "...report truncated\r\n";
@@ -77,16 +77,52 @@ var usb_controller: usb.DeviceController(.{
     .{ .serial = usb.drivers.CDC{ .itf_notifi_str = "Selftest CDC", .itf_data_str = "Selftest CDC Data" } },
 )}) = .init;
 
+pub fn start_usb() void {
+    nrf.clocks.hfxo.start();
+    usb_device = .init();
+}
+
+pub fn poll_usb() void {
+    console.poll(&usb_device, &usb_controller);
+}
+
+pub fn log(comptime fmt: []const u8, args: anytype) void {
+    var buffer: [256]u8 = undefined;
+    const bytes = std.fmt.bufPrint(&buffer, fmt ++ "\r\n", args) catch "Selftest log line too long\r\n";
+    poll_usb();
+    _ = console.write_all(&usb_device, &usb_controller, bytes);
+}
+
 /// Appends the DONE line, then serves the report over USB CDC forever.
 pub fn finish(suite: []const u8) noreturn {
     mark(3);
-    append("SELFTEST {s} DONE pass={d} fail={d}\r\n", .{ suite, pass_count, fail_count });
+    append_done(suite);
     mark(4);
     nrf.clocks.hfxo.start();
     mark(5);
     usb_device = .init();
     mark(6);
+    serve(true, null, null);
+}
 
+pub fn finish_started(
+    suite: []const u8,
+    comptime before_uf2: fn () void,
+    comptime rerun: fn () anyerror!void,
+) noreturn {
+    append_done(suite);
+    serve(false, before_uf2, rerun);
+}
+
+fn append_done(suite: []const u8) void {
+    append("SELFTEST {s} DONE pass={d} fail={d}\r\n", .{ suite, pass_count, fail_count });
+}
+
+fn serve(
+    comptime mark_progress: bool,
+    comptime before_uf2: ?fn () void,
+    comptime rerun: ?fn () anyerror!void,
+) noreturn {
     // The watchdog is fed only while USB is up, so an image that never
     // enumerates falls back to the bootloader.
     var lines: console.Lines = .{};
@@ -94,9 +130,9 @@ pub fn finish(suite: []const u8) noreturn {
     var last_us: u64 = 0;
     var polled = false;
     while (true) {
-        console.poll(&usb_device, &usb_controller);
+        poll_usb();
         lines.sync_configuration(usb_device.get_configuration_generation());
-        if (!polled) {
+        if (mark_progress and !polled) {
             polled = true;
             mark(7);
         }
@@ -104,7 +140,7 @@ pub fn finish(suite: []const u8) noreturn {
             lines.clear();
             continue;
         }
-        mark(8);
+        if (mark_progress) mark(8);
         feed();
 
         const now_us = time.get_time_since_boot().to_us();
@@ -120,9 +156,15 @@ pub fn finish(suite: []const u8) noreturn {
         const n = serial.read(&rx_buf);
         for (rx_buf[0..n]) |byte| {
             const line = lines.push(byte) orelse continue;
-            if (@hasDecl(board, "reboot_to_bootloader") and
-                std.mem.eql(u8, std.mem.trim(u8, line, " "), "uf2"))
+            const command = std.mem.trim(u8, line, " ");
+            if (rerun) |hook| {
+                if (std.mem.eql(u8, command, "rerun")) hook() catch |err|
+                    log("KV reset rerun failed: {s}", .{@errorName(err)});
+            }
+            if (@hasDecl(board, "reboot_to_bootloader") and std.mem.eql(u8, command, "uf2")) {
+                if (before_uf2) |hook| hook();
                 board.reboot_to_bootloader();
+            }
         }
     }
 }
