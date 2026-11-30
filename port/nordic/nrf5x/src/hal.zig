@@ -1,5 +1,7 @@
 const microzig = @import("microzig");
 
+pub const ble = if (microzig.options.hal.ble) @import("hal/radio/ble.zig") else struct {};
+
 pub const clocks = @import("hal/clocks.zig");
 pub const compatibility = @import("hal/compatibility.zig");
 pub const gpio = @import("hal/gpio.zig");
@@ -21,7 +23,12 @@ pub const rtc = @import("hal/rtc.zig");
 pub const saadc = @import("hal/saadc.zig");
 pub const spim = @import("hal/spim.zig");
 pub const temp = @import("hal/temp.zig");
-pub const time = @import("hal/time.zig");
+const time_impl = @import("hal/time.zig");
+pub const time = if (microzig.options.hal.ble) struct {
+    pub const get_time_since_boot = time_impl.get_time_since_boot;
+    pub const sleep_ms = time_impl.sleep_ms;
+    pub const sleep_us = time_impl.sleep_us;
+} else time_impl;
 pub const timer = @import("hal/timer.zig");
 pub const uart = @import("hal/uart.zig");
 pub const usbd = @import("hal/usbd.zig");
@@ -43,10 +50,8 @@ pub const default_interrupts: microzig.cpu.InterruptOptions = interrupts: {
     // Check the target's BLE import at startup even without an explicit HAL API call.
     if (microzig.options.hal.ble) _ = nrf_sdc;
 
-    var handlers: microzig.cpu.InterruptOptions = .{
-        // Required for timekeeping longer than 512 seconds.
-        .RTC0 = .{ .c = time.rtc_interrupt },
-    };
+    var handlers: microzig.cpu.InterruptOptions = .{};
+    @field(handlers, @tagName(time_impl.rtc_interrupt_line)) = .{ .c = time_impl.rtc_interrupt };
     if (microzig.options.hal.ieee802154) {
         if (compatibility.chip != .nrf52840) compatibility.unsupported_chip("IEEE 802.15.4");
         handlers.RADIO = .{ .c = ieee802154.radio_interrupt };
@@ -56,7 +61,7 @@ pub const default_interrupts: microzig.cpu.InterruptOptions = interrupts: {
 };
 
 pub fn init() void {
-    time.init();
+    if (!microzig.options.hal.ble) time_impl.init();
 }
 
 test "hal tests" {
@@ -65,6 +70,7 @@ test "hal tests" {
     _ = gpio;
     _ = i2c;
     _ = i2cdma;
+    _ = ppi;
     _ = spim;
     _ = time;
     _ = uart;

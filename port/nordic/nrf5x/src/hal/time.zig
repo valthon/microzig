@@ -1,7 +1,7 @@
 ///
 /// Basic timekeeping for the nRF5x series MCUs.
 ///
-/// This module uses RTC0 and hogs CC[2]
+/// This module uses CC[2] on RTC0, or RTC1 in a BLE image.
 /// It also sets up an interrupt to fire at certain values so that we are able to count them and
 /// keep time for centuries.
 const std = @import("std");
@@ -19,7 +19,9 @@ const version: enum {
     else => compatibility.unsupported_chip("time"),
 };
 
-const rtc = microzig.chip.peripherals.RTC0;
+const ble_enabled = microzig.options.hal.ble;
+pub const rtc_interrupt_line: microzig.cpu.Interrupt = if (ble_enabled) .RTC1 else .RTC0;
+const rtc = @field(microzig.chip.peripherals, @tagName(rtc_interrupt_line));
 const COMPARE_INDEX = 2;
 const TIMER_BITS = 23;
 
@@ -27,20 +29,41 @@ const TIMER_BITS = 23;
 /// Must use atomic operations to load/store
 var period: u32 = 0;
 
+// Published once the BLE bring-up has started RTC1. The RTC ISR does not read it.
+var rtc_started: bool = false;
+
 pub fn init() void {
+    if (ble_enabled) @compileError("hal.time.init is unavailable with hal.ble");
+    clocks.lfclk.set_source(.RC);
+    clocks.lfclk.start();
+    clocks.lfclk.calibrate();
+    start_rtc();
+
+    // Preserve the RTC0 startup sequence.
+    while (rtc.COUNTER.read().COUNTER != 0) {}
+}
+
+/// HAL-internal, for Ble.init step 6 after successful MPSL initialization.
+/// MPSL has waited for LFCLK (mpsl_clock.h, skip_wait_lfclk_started).
+pub fn start_ble() error{ AlreadyStarted, LfclkStopped }!void {
+    if (!ble_enabled) @compileError("RTC1 timekeeping requires hal.ble");
+    if (@atomicLoad(bool, &rtc_started, .acquire)) return error.AlreadyStarted;
+    // nRF52840 PS v1.11, CLOCK, LFCLKSTAT. Check status without configuring MPSL's clock.
+    if (microzig.chip.peripherals.CLOCK.LFCLKSTAT.read().STATE != .Running)
+        return error.LfclkStopped;
+
+    start_rtc();
+    @atomicStore(bool, &rtc_started, true, .release);
+}
+
+inline fn start_rtc() void {
     // We only use 23 of 24 bits of the RTC to avoid a race condition where time_since_boot() is
     // called during an overflow, where we read the high bits, then an overflow occurs, then we read
     // the low bits, which overflowed and would be near 0. This means that we have to increment the
     // 'period' on two different events:
     // First, when it hits the halfway point, and again on overflow.
 
-    // Set clock source and start clock
-    clocks.lfclk.set_source(.RC);
-    clocks.lfclk.start();
-    clocks.lfclk.calibrate();
-
-    // Enable RTC0 interrupt
-    microzig.cpu.interrupt.enable(.RTC0);
+    microzig.cpu.interrupt.enable(rtc_interrupt_line);
 
     // Enable interrupt firing on compare AND on overflow
     rtc.INTENSET.modify(.{
@@ -61,9 +84,6 @@ pub fn init() void {
             rtc.TASKS_START.write_raw(1);
         },
     }
-
-    // Wait for clear
-    while (rtc.COUNTER.read().COUNTER != 0) {}
 }
 
 /// Handle both overflow and compare interrupts. Update the period which acts as the high bits of
@@ -105,7 +125,20 @@ fn calc_ticks(p: u32, counter: u24) u64 {
     return (@as(u64, p) << TIMER_BITS) + @as(u64, counter ^ ((p & 1) << TIMER_BITS));
 }
 
+fn time_ready(ble: bool, started: bool) bool {
+    return !ble or started;
+}
+
 pub fn get_time_since_boot() time.Absolute {
+    if (ble_enabled) {
+        if (!time_ready(ble_enabled, @atomicLoad(bool, &rtc_started, .acquire)))
+            @panic("hal.time before hal.ble init");
+    }
+    return read_unchecked();
+}
+
+/// HAL-internal reading for SWI5, including signals before RTC1 has started.
+pub inline fn read_unchecked() time.Absolute {
     const p = microzig.cpu.atomic.load(u32, &period, .acquire);
     const counter = rtc.COUNTER.read().COUNTER;
     const ticks = calc_ticks(p, counter);
@@ -114,7 +147,7 @@ pub fn get_time_since_boot() time.Absolute {
 }
 
 pub fn sleep_ms(time_ms: u32) void {
-    sleep_us(time_ms * 1000);
+    sleep_us(if (ble_enabled) @as(u64, time_ms) * 1000 else time_ms * 1000);
 }
 
 pub fn sleep_us(time_us: u64) void {
@@ -134,4 +167,11 @@ test "tick calculations" {
     try std.testing.expectEqual(calc_ticks(2, 0xFFFFFF), 0x1_FFFFFF);
     try std.testing.expectEqual(calc_ticks(1, 0x000000), 0x1_000000);
     try std.testing.expectEqual(calc_ticks(2, 0x000000), 0x1_000000);
+}
+
+test "time: time_ready for every combination of the BLE option and RTC state" {
+    try std.testing.expect(time_ready(false, false));
+    try std.testing.expect(time_ready(false, true));
+    try std.testing.expect(!time_ready(true, false));
+    try std.testing.expect(time_ready(true, true));
 }
