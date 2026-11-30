@@ -343,6 +343,7 @@ pub fn build(b: *std.Build) void {
     add_radio_tests(b, test_step, optimize);
 
     if (b.pkg_hash.len == 0) {
+        add_ble_host_tests(b, test_step, optimize);
         const bindings_test = b.step("test-ble-bindings", "Check the translated nRF52840 BLE bindings");
         // Zig selects steps after configuring the build graph. An explicit option
         // lets the test resolve packages with the caller's cache and offline settings.
@@ -366,6 +367,31 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&p256_job_tests_run.step);
 }
 
+fn add_ble_host_tests(b: *std.Build, test_step: *std.Build.Step, optimize: std.builtin.OptimizeMode) void {
+    const hci = b.createModule(.{
+        .root_source_file = b.path("src/hal/radio/ble/hci_command.zig"),
+        .target = b.graph.host,
+        .optimize = optimize,
+    });
+    hci.addAnonymousImport("ble_host_source", .{
+        .root_source_file = b.path("../../../drivers/src/ble/host.zig"),
+    });
+    const hci_tests = b.addRunArtifact(b.addTest(.{ .name = "hci_command", .root_module = hci }));
+    hci_tests.stdio = .inherit;
+    test_step.dependOn(&hci_tests.step);
+
+    const memory_tests = b.addRunArtifact(b.addTest(.{
+        .name = "memory",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/hal/radio/ble/memory.zig"),
+            .target = b.graph.host,
+            .optimize = optimize,
+        }),
+    }));
+    memory_tests.stdio = .inherit;
+    test_step.dependOn(&memory_tests.step);
+}
+
 fn add_ble_bindings_test(b: *std.Build, test_step: *std.Build.Step) void {
     const target = b.resolveTargetQuery(.{
         .cpu_arch = .thumb,
@@ -374,9 +400,26 @@ fn add_ble_bindings_test(b: *std.Build, test_step: *std.Build.Step) void {
         .abi = .eabi,
     });
     const bindings = ble_bindings(b, target) catch return;
+    const hci = b.createModule(.{
+        .root_source_file = b.path("src/hal/radio/ble/hci_command.zig"),
+        .imports = &.{.{ .name = "nrf_sdc", .module = bindings }},
+    });
+    const memory = b.createModule(.{
+        .root_source_file = b.path("src/hal/radio/ble/memory.zig"),
+        .imports = &.{.{ .name = "nrf_sdc", .module = bindings }},
+    });
     const source = b.addWriteFiles().add("nrf_sdc_test.zig",
         \\const std = @import("std");
         \\const nrf_sdc = @import("nrf_sdc");
+        \\const hci_command = @import("hci_command");
+        \\const memory = @import("memory");
+        \\test "nrf_sdc: pinned pool bound matches the translated macros" {
+        \\    comptime std.debug.assert(memory.pool_size == 3778);
+        \\}
+        \\test "nrf_sdc: HCI dispatcher compiles against the translated functions" {
+        \\    var event: [hci_command.max_event_size]u8 = undefined;
+        \\    _ = try hci_command.dispatch(&.{ 0x03, 0x0c, 0 }, &event);
+        \\}
         \\test "nrf_sdc: translated module declares mpsl_init, sdc_enable and the SDC_MEM_* macros" {
         \\    comptime {
         \\        _ = @typeInfo(@TypeOf(nrf_sdc.mpsl_init)).@"fn";
@@ -416,7 +459,11 @@ fn add_ble_bindings_test(b: *std.Build, test_step: *std.Build.Step) void {
         .root_module = b.createModule(.{
             .root_source_file = source,
             .target = target,
-            .imports = &.{.{ .name = "nrf_sdc", .module = bindings }},
+            .imports = &.{
+                .{ .name = "nrf_sdc", .module = bindings },
+                .{ .name = "hci_command", .module = hci },
+                .{ .name = "memory", .module = memory },
+            },
         }),
         .emit_object = true,
     });
