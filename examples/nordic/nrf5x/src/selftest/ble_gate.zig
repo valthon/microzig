@@ -25,7 +25,6 @@ comptime {
 const Role = enum { central, peripheral };
 const JobKind = std.meta.Tag(Crypto.Job);
 const samples_per_run = 10;
-const hold_us = 200_000;
 const host_limit_ms = 35_000;
 const public_key_held_flag: u32 = 1 << 31;
 // Core v6.2 Vol 4 Part E §7.8.12. Intervals in 1.25 ms, timeout in 10 ms.
@@ -95,6 +94,7 @@ const Repetition = struct {
     worst_step_us: u64 = 0,
     held_opcodes: u16 = 0,
     peer_public_key_hold: ?bool = null,
+    traffic: gate.Traffic = .{},
     encrypted: bool = false,
     held_encryption: bool = false,
 };
@@ -116,6 +116,7 @@ pub fn main() void {
     board.mark(2);
     link = .{ .inner = radio.transport() };
     dut = .init(link.interface());
+    dut.on_att_packet = att_packet;
     dut.identity = .{ .random_static = address };
     append("BLE_GATE send central, peripheral, or uf2\r\n", .{});
 
@@ -226,7 +227,8 @@ fn run(role: Role) void {
             }
         } else false;
         const valid = dut.reset_serial == reset_serial and !fault and !repetition.unexpected_role and
-            repetition.trial.passes(control) and repetition.window.passes(control);
+            repetition.trial.passes(control) and repetition.window.passes(control) and
+            repetition.traffic.passes(repetition.encrypted);
         const passed = valid and if (control) completed_control_key_pair() else result == null and repetition.encrypted and repetition.held_encryption and
             repetition.worst_step_us <= gate.max_step_us;
 
@@ -310,7 +312,7 @@ fn pair(role: Role) host.Error!void {
     if (!encrypted()) return error.SecurityFailed;
     repetition.encrypted = true;
     link.limit(host_limit_ms);
-    const hold_until = clock_us() + hold_us;
+    const hold_until = clock_us() + gate.min_hold_us;
     while (clock_us() < hold_until) {
         try poll(10);
         try check_link();
@@ -376,6 +378,21 @@ fn poll(timeout_ms: u32) host.Error!void {
 
 fn host_link() gate.HostLink {
     return .{ .handle = dut.connection, .epoch = dut.connection_epoch };
+}
+
+fn att_packet(h: *const host.Host, tx: bool, pdu: []const u8) void {
+    if (tx or !measuring or repetition.disconnect_checkpoint != null or
+        !repetition.trial.active(.{ .handle = h.connection, .epoch = h.connection_epoch }))
+        return;
+    const session = if (h.security) |*s| s else return;
+    const phase: gate.Traffic.Phase = if (repetition.encrypted and !repetition.held_encryption and session.encrypted)
+        .hold
+    else if (!session.encrypted and session.active())
+        .pairing
+    else
+        return;
+    const handle = if (h.central) h.peer_notify else host.gatt.value_handle;
+    repetition.traffic.record(phase, h.central, handle, pdu);
 }
 
 fn observe() void {
@@ -569,6 +586,12 @@ fn report_repetition(role: Role, number: usize, passed: bool, result: ?host.Erro
     if (repetition.trial.bad_parameters) |bad| {
         append("BLE_GATE invalid_interval={d} invalid_latency={d} invalid_timeout={d}\r\n", .{ bad.interval, bad.latency, bad.timeout });
     }
+    append("BLE_GATE traffic={s} pairing_rx={d} hold_rx={d} hold_started={}\r\n", .{
+        if (role == .central) "notifications" else "write_commands",
+        repetition.traffic.pairing,
+        repetition.traffic.hold,
+        repetition.encrypted,
+    });
     append("BLE_GATE window_us={?d} pends={?d} gap_us={?d} pre_pends={?d} pre_gap_us={?d} confirm_held={} public_key_held={?} nrf_held_opcodes=0x{x} max_step_us={d}\r\n", .{
         repetition.window.duration_us(),   if (after) |s| s.pends else null,           if (after) |s| s.longest_gap_us else null,
         if (before) |s| s.pends else null, if (before) |s| s.longest_gap_us else null, confirm_held,

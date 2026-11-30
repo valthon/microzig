@@ -91,8 +91,8 @@ fn run_central() ble.host.Error!void {
 }
 
 fn run_peripheral() ble.host.Error!void {
-    try host.advertise(peripheral_name);
-    while (host.connection == null) try poll(10);
+    host.advertise(peripheral_name) catch |err| stop("advertise", err);
+    while (host.connection == null) poll(10) catch |err| stop("advertising_wait", err);
     links += 1;
     var held = false;
     var notifications: u32 = 0;

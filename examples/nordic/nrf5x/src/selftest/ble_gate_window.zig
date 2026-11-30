@@ -1,10 +1,37 @@
 //! Connection-scoped MPSL measurements for the pairing gate.
 const std = @import("std");
 
-pub const max_gap_us = 2_000 - 32;
-pub const max_step_us = 1_000 - 32;
-pub const min_control_gap_us = 100_000 + 32;
+// nRF BLE design, Timing budget: one RTC1 tick plus conversion rounding.
+const reading_bound_us = 32;
+pub const max_gap_us = 2_000 - reading_bound_us;
+pub const max_step_us = 1_000 - reading_bound_us;
+pub const min_control_gap_us = 100_000 + reading_bound_us;
+pub const min_hold_us = 200_000 + reading_bound_us;
 pub const disconnect_opcode = 0x0406;
+
+pub const Traffic = struct {
+    pub const Phase = enum { pairing, hold };
+
+    pairing: u32 = 0,
+    hold: u32 = 0,
+
+    pub fn record(self: *Traffic, phase: Phase, central: bool, handle: u16, pdu: []const u8) void {
+        // Core v6.2 Vol 3 Part F §§3.4.5, 3.4.7. Both peer payloads
+        // carry a four-byte counter. Match the opcode and value handle.
+        const expected_opcode: u8 = if (central) 0x1b else 0x52;
+        if (pdu.len != 7 or pdu[0] != expected_opcode or handle == 0 or
+            std.mem.readInt(u16, pdu[1..3], .little) != handle)
+            return;
+        switch (phase) {
+            .pairing => self.pairing +|= 1,
+            .hold => self.hold +|= 1,
+        }
+    }
+
+    pub fn passes(self: Traffic, hold_started: bool) bool {
+        return self.pairing != 0 and (!hold_started or self.hold != 0);
+    }
+};
 
 pub const Snapshot = struct {
     at_us: u64,
@@ -347,4 +374,29 @@ test "ble_gate: a remote end after a disconnect request counts a pending SWI5 on
         Snapshot{ .at_us = 105_000, .longest_gap_us = 104_000, .pends = 4 },
         checkpoint.continue_to(end),
     );
+}
+
+test "ble_gate: each applicable phase needs the peer's expected ATT traffic" {
+    const value_handle = 6;
+    const notify_handle = 8;
+    const write: []const u8 = &.{ 0x52, value_handle, 0, 0, 0, 0, 0 };
+    const notification: []const u8 = &.{ 0x1b, notify_handle, 0, 0, 0, 0, 0 };
+    var peripheral: Traffic = .{};
+    peripheral.record(.pairing, false, value_handle, notification);
+    peripheral.record(.pairing, false, value_handle, &.{ 0x52, notify_handle, 0, 0, 0, 0, 0 });
+    peripheral.record(.pairing, false, value_handle, &.{ 0x52, value_handle, 0 });
+    try std.testing.expect(!peripheral.passes(false));
+    peripheral.record(.pairing, false, value_handle, write);
+    try std.testing.expect(peripheral.passes(false));
+    try std.testing.expect(!peripheral.passes(true));
+    peripheral.record(.hold, false, value_handle, write);
+    try std.testing.expect(peripheral.passes(true));
+
+    var central: Traffic = .{};
+    central.record(.hold, true, notify_handle, notification);
+    try std.testing.expect(!central.passes(true));
+    central.record(.pairing, true, notify_handle, &.{ 0x1d, notify_handle, 0, 0, 0, 0, 0 });
+    try std.testing.expect(!central.passes(true));
+    central.record(.pairing, true, notify_handle, notification);
+    try std.testing.expect(central.passes(true));
 }
