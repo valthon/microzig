@@ -11,6 +11,8 @@ The application configures the concrete device and lends a handle to the consume
 
 - `drivers/src/root.zig:base` exports the runtime device types. Some consumers also accept concrete adapters.
 - `drivers/src/root.zig:DateTime` exports the calendar value, and `drivers/src/root.zig:time` supplies monotonic types.
+- `drivers/src/base/HCI_Transport.zig` and `drivers/src/base/SMP_Crypto.zig` define the controller
+  and pairing-provider boundaries for `drivers/src/ble/host.zig` and `drivers/src/ble/smp.zig`.
 
 ## Invariants
 
@@ -74,6 +76,48 @@ the bus from selection through deselection. Check the adapter's timeout scope an
   specifies how many copies of the final chunk to request. Check the returned count
   for new data consumed. It can be zero if buffered bytes remain, or short if the
   underlying device writes fewer bytes than requested.
+
+### HCI_Transport
+
+The shared BLE host owns the transport in foreground context. The port controller must be
+started before the host uses the interface. On nRF52840 call `Ble.init` and `Ble.enable`.
+Before enable, `send_command`, `send_acl`, and `receive` return `error.NotEnabled`. The
+`now_ms` clock is usable once `Ble.init` succeeds and panics before then. On ESP32-C6 call
+`Controller.start`. Before start, both sends return `error.NotEnabled`. `receive` requires
+the queue initialized by `Controller.start`, and `now_ms` reads the port clock independently
+of the controller.
+
+`send_command` and `send_acl` take HCI packets without the H4 type byte. On success the port
+copies the input before returning. The host owns command serialization, reply correlation by
+opcode and command and ACL credit accounting. `Busy` and `Timeout` are retryable send errors
+and consume no credit.
+
+`receive` gives the caller an event or ACL packet by value. With a zero timeout it checks for
+a ready packet without waiting. The nRF transport returns a pending command reply before
+controller packets and services MPSL while waiting for a packet. The ESP transport latches
+`error.ReceiveOverflow` if its receive queue fills. The host uses the monotonic `now_ms` clock
+for deadlines.
+
+### SMP_Crypto
+
+Keep the provider stationary while the host borrows its interface. The session uses it in
+foreground context for synchronous `random` and for P-256 jobs. `random` fills the caller's
+buffer on success. Coordinates, private scalars and the shared X value are big-endian.
+
+Call `start` with no outstanding job. A key-pair job generates a fresh pair and excludes the
+debug key (Bluetooth Core v6.2 Vol 3 Part H §2.3.5.6.1). A DH job copies the private scalar and
+peer point and validates the point before returning. A failed start returns `error.CryptoFailed`
+and leaves no job active.
+
+The caller advances an active job with `step`. A null result means it needs another step. A
+result or error ends the job and wipes provider job storage. The caller owns returned secrets
+and wipes them when finished. Calling `step` without an active job violates the contract.
+`cancel` wipes a pending job and is a no-op when idle.
+
+On nRF52840 the provider slices P-256 across steps. Key-pair draws check for entropy without
+waiting inside a step. `random` can wait up to an entropy deadline. Before `Ble.init` succeeds,
+`random` and key-pair start return `error.CryptoFailed`. On ESP32-C6 a caller-owned
+`SecurityProvider` finishes each job in its first step using the ECC peripheral.
 
 ## Design tables
 

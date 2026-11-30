@@ -2704,8 +2704,9 @@ and XIAO ESP32-C6).
 
 ## Minimal Zig BLE host
 
-`bluetooth.host.Host.init(controller.transport())` owns all host state and
-allocates nothing. `initialize()` resets HCI, enables the event masks, and
+After `Controller.start` succeeds, create the shared Zig host with
+`bluetooth.host.Host.init(controller.transport())`. The host owns all its state
+and allocates nothing. `initialize()` resets HCI, enables the event masks, and
 obtains ACL buffer credits. HCI commands and ATT requests are serialized with
 two-second procedure deadlines. Longer named-peer scan/connection deadlines
 are caller supplied. Number Of Completed Packets replenishes outbound ACL
@@ -2728,8 +2729,14 @@ not persisted.
 The central actively scans for an exact advertised name, connects, discovers
 FFF0 and its FFF1/FFF2 declarations and FFF2's CCCD, then offers `read`, `write`
 and `subscribe`. It does not assume peer handles. Discovery supports 16-bit
-service/characteristic UUIDs and skips unrelated 128-bit UUID entries. The
-host uses ATT MTU 23, one connection and one ATT bearer; values longer than 20
+service/characteristic UUIDs and skips unrelated 128-bit UUID entries.
+
+Pass `bluetooth.host.ConnectionParameters.default` to `connect_named` or
+`connect_address` to keep the example defaults. A custom `ConnectionParameters`
+sets the connection interval bounds, peripheral latency and supervision timeout.
+`connect_address` uses a fresh advertising report and requires scanning to be stopped.
+
+The host uses ATT MTU 23, one connection and one ATT bearer; values longer than 20
 bytes, queued/reliable writes, dynamic L2CAP channels, extended advertising,
 controller privacy/resolving lists are unsupported. Security is opt-in; without
 `configure_security`, pairing requests receive Pairing Not Supported and no
@@ -2773,9 +2780,13 @@ try host.configure_security(.{
     .store = adapter.interface(),
     .irk = local_irk, // Generate once, persist separately in NVS, reuse on reboot.
 });
-// Central: uses a bond if present, otherwise pairs. Peripheral: requests security.
-try host.secure();
 ```
+
+After connecting, call `secure()` to wait for encryption, or call `start_security()` to
+initiate the exchange and drive it with `poll()`. The central uses a stored bond if available
+and otherwise pairs. The peripheral sends a Security Request. `secure()` can also wait on
+an exchange already in progress. Keep the `SecurityProvider` stationary while the host
+uses its interface.
 
 `storage` is an initialized `hal.nvs_flash.Store` on a validated named partition
 (see NVS above). Store errors propagate as `StorageFailed`; a missing record is
@@ -2894,7 +2905,7 @@ long as one or more of the following conditions are met: RF subsystem is
 enabled. i.e., Wi-Fi or Bluetooth or 802.15.4 Thread/Zigbee are enabled. [...]
 If none of the above conditions are true, the output of the RNG should be
 considered as pseudo-random only." SMP draws randomness only on a live
-connection, after `Controller.enable` has run IDF's BLE PHY bring-up
+connection, after `Controller.start` has run IDF's BLE PHY bring-up
 (`register_chipv7_phy`, full calibration) with modem sleep disabled; this
 relies on IDF's documented "Bluetooth enabled" condition and has not been
 measured on our boards. The 802.15.4 raw MAC above still makes no entropy claim
@@ -3042,7 +3053,7 @@ values passed 2/2 runs with each board as central (16 runs, `DONE pass=10 fail=0
 and `pass=7 fail=0` on the peripheral). In each of the 16 Passkey Entry pairings the harness typed
 the passkey only after it had read the other board's `io display` line.
 
-Central connection creation matches ESP-IDF v5.5.1's pinned NimBLE
+`ConnectionParameters.default` preserves the connection parameters used by ESP-IDF v5.5.1's pinned NimBLE
 [`ble_gap_conn_params_dflt`](https://github.com/espressif/esp-nimble/blob/b45dcedcafb7888174c3567002c36b342ec0b723/nimble/host/src/ble_gap.c)
 and [`BLE_GAP_INITIAL_*`](https://github.com/espressif/esp-nimble/blob/b45dcedcafb7888174c3567002c36b342ec0b723/nimble/host/include/host/ble_gap.h):
 10 ms continuous initiating scan, 30–50 ms connection interval, zero latency,
