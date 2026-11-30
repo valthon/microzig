@@ -420,9 +420,11 @@ Planned layout; names bind the implementation unless a review changes this doc.
     `SDC_MEM_SHORTER_CONNECTION_INTERVALS` in `sdc.h`, which is not enabled), latency 0, the
     shortest supervision timeout, 100 ms (§4.5.2), so any stall that costs the link shows as a
     disconnection, and ACL traffic from the peer throughout the pairing. Both sides run this host,
-    and both set IO capability NoInputNoOutput, so every pairing is Just Works. Each run then
-    exercises the responder's Pairing Confirm held at the initiator during its DH job, since the
-    responder queues that Confirm right after its Pairing Public Key; and the initiator's Pairing
+    and both set IO capability NoInputNoOutput, so every pairing is Just Works. Run 1 (nRF
+    initiator) exercises the responder's Pairing Confirm held at the initiator during its DH job,
+    since the responder queues that Confirm right after its Pairing Public Key. In run 2 the
+    initiator is the ESP32-C6, whose provider finishes DH in its first step, so that hold does
+    not occur there; no peer wrapper stretches it. Either run exercises the initiator's Pairing
     Public Key held at the responder during its key-pair job whenever the initiator's key pair
     finishes first. The report says, per repetition, which holds occurred.
     `Host.start_security()` is the first half of `secure`: the same checks and results, then the
