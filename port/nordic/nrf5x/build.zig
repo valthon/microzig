@@ -390,6 +390,32 @@ fn add_ble_host_tests(b: *std.Build, test_step: *std.Build.Step, optimize: std.b
     }));
     memory_tests.stdio = .inherit;
     test_step.dependOn(&memory_tests.step);
+
+    const crypto_tests = b.createModule(.{
+        .root_source_file = b.path("src/hal/radio/ble/crypto.zig"),
+        .target = b.graph.host,
+        .optimize = optimize,
+    });
+    const crypto_test_microzig = b.createModule(.{
+        .root_source_file = b.addWriteFiles().add("crypto_test_microzig.zig",
+            \\pub const drivers = struct {
+            \\    pub const base = struct {
+            \\        pub const SMP_Crypto = @import("smp_crypto");
+            \\    };
+            \\};
+        ),
+    });
+    crypto_test_microzig.addAnonymousImport("smp_crypto", .{
+        .root_source_file = b.path("../../../drivers/src/base/SMP_Crypto.zig"),
+    });
+    crypto_tests.addImport("microzig", crypto_test_microzig);
+    const crypto_tests_run = b.addRunArtifact(b.addTest(.{
+        .name = "ble_crypto",
+        .root_module = crypto_tests,
+        .filters = &.{ "entropy:", "crypto:" },
+    }));
+    crypto_tests_run.stdio = .inherit;
+    test_step.dependOn(&crypto_tests_run.step);
 }
 
 fn add_ble_bindings_test(b: *std.Build, test_step: *std.Build.Step) void {

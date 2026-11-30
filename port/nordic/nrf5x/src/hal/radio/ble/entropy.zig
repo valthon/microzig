@@ -1,0 +1,354 @@
+//! Single-producer, single-consumer entropy pool for the nRF52840 BLE glue.
+const std = @import("std");
+const microzig = @import("microzig");
+
+// Provisional until F1 measures the largest controller request and provider draws.
+pub const pool_size = 64;
+pub const Pool = PoolWith(Hardware);
+
+fn fill_level(head: u32, tail: u32) u32 {
+    return head -% tail;
+}
+
+fn slot(counter: u32) usize {
+    return counter % pool_size;
+}
+
+pub fn wait_budget_us(missing: usize) u64 {
+    // nRF52840 PS v1.11 §6.21, typical t_RNG,START and t_RNG,BC.
+    return 16 *| (128 +| (120 *| @as(u64, missing)));
+}
+
+fn PoolWith(comptime Registers: type) type {
+    return struct {
+        const Self = @This();
+
+        bytes: [pool_size]u8 = undefined,
+        // The handler writes head. Only the foreground writes tail.
+        head: u32 = 0,
+        tail: u32 = 0,
+        regs: Registers = .{},
+
+        /// Init step 7, after routing the owner and configuring the IRQ priority.
+        pub fn start(self: *Self) void {
+            self.regs.enable_bias_correction();
+            self.regs.clear_event();
+            self.regs.clear_pending();
+            self.regs.enable_event_interrupt();
+            self.regs.enable_irq();
+            self.regs.start_rng();
+        }
+
+        /// The BLE vector passes the pool of its routed owner, if any.
+        pub fn rng_interrupt(owner: ?*Self) void {
+            const self = owner orelse return Registers.reset(null);
+            if (!self.regs.event_ready()) return;
+            const byte = self.regs.read_value();
+            self.regs.clear_event();
+            // nrfx nrf_event_readback: complete the event clear before returning.
+            _ = self.regs.event_ready();
+
+            const head = @atomicLoad(u32, &self.head, .monotonic);
+            const tail = @atomicLoad(u32, &self.tail, .acquire);
+            if (fill_level(head, tail) == pool_size) {
+                self.regs.stop_rng();
+                return;
+            }
+            self.bytes[slot(head)] = byte;
+            @atomicStore(u32, &self.head, head +% 1, .release);
+        }
+
+        pub fn now_us(self: *Self) u64 {
+            return self.regs.now_us();
+        }
+
+        /// Fill the request in order, waiting only for bytes missing on the first take.
+        /// A timeout can leave a prefix written.
+        pub fn take(self: *Self, out: []u8) error{Timeout}!void {
+            var taken = self.take_once(out, .partial);
+            if (taken == out.len) return;
+            const deadline = self.now_us() +| wait_budget_us(out.len - taken);
+            while (taken < out.len) {
+                if (self.now_us() >= deadline) return error.Timeout;
+                taken += self.take_once(out[taken..], .partial);
+            }
+        }
+
+        /// SDC rand_poll must fill the request or reset (sdc_soc.h, sdc_rand_source_t).
+        pub fn rand_poll(owner: ?*Self, out: []u8) void {
+            const self = owner orelse return Registers.reset(null);
+            self.take(out) catch Registers.reset(&self.regs);
+        }
+
+        /// Leave the output and tail alone if the pool is short.
+        pub fn take_whole(self: *Self, out: []u8) bool {
+            return self.take_once(out, .whole) == out.len;
+        }
+
+        const TakeMode = enum { partial, whole };
+
+        fn take_once(self: *Self, out: []u8, mode: TakeMode) usize {
+            const head = @atomicLoad(u32, &self.head, .acquire);
+            const tail = @atomicLoad(u32, &self.tail, .monotonic);
+            const available = fill_level(head, tail);
+            const count = if (mode == .whole and available < out.len) 0 else @min(available, out.len);
+            for (out[0..count], 0..) |*byte, offset| {
+                byte.* = self.bytes[slot(tail +% @as(u32, @intCast(offset)))];
+            }
+            if (Registers == FakeRng) self.regs.inject(self, .before_tail_store);
+            if (mode == .partial or count != 0)
+                @atomicStore(u32, &self.tail, tail +% @as(u32, @intCast(count)), .release);
+            if (Registers == FakeRng) self.regs.inject(self, .after_tail_store);
+            // Keep START after the tail store so it undoes a STOP that saw the old tail.
+            if (Registers == Hardware) asm volatile ("dmb" ::: .{ .memory = true });
+            self.regs.start_rng();
+            return count;
+        }
+    };
+}
+
+const Hardware = struct {
+    const rng = microzig.chip.peripherals.RNG;
+    const irq = microzig.cpu.interrupt;
+
+    fn enable_bias_correction(_: Hardware) void {
+        rng.CONFIG.write(.{ .DERCEN = .Enabled });
+    }
+
+    fn clear_event(_: Hardware) void {
+        rng.EVENTS_VALRDY.write_raw(0);
+    }
+
+    fn clear_pending(_: Hardware) void {
+        irq.clear_pending(.RNG);
+    }
+
+    fn enable_event_interrupt(_: Hardware) void {
+        rng.INTENSET.write(.{ .VALRDY = .Enabled });
+    }
+
+    fn enable_irq(_: Hardware) void {
+        irq.enable(.RNG);
+    }
+
+    fn start_rng(_: Hardware) void {
+        rng.TASKS_START.write_raw(1);
+    }
+
+    fn stop_rng(_: Hardware) void {
+        rng.TASKS_STOP.write_raw(1);
+    }
+
+    fn event_ready(_: Hardware) bool {
+        return rng.EVENTS_VALRDY.raw != 0;
+    }
+
+    fn read_value(_: Hardware) u8 {
+        return rng.VALUE.read().VALUE;
+    }
+
+    fn now_us(_: Hardware) u64 {
+        return microzig.hal.time.get_time_since_boot().to_us();
+    }
+
+    fn reset(_: ?*Hardware) noreturn {
+        microzig.hal.ble.reset();
+    }
+};
+
+pub const TestPool = PoolWith(FakeRng);
+
+const FakeRng = struct {
+    const Boundary = enum { before_tail_store, after_tail_store };
+
+    init_steps: u8 = 0,
+    running: bool = false,
+    starts: usize = 0,
+    stops: usize = 0,
+    resets: usize = 0,
+    event: bool = false,
+    clear_pending_read: bool = false,
+    value: u8 = 0,
+    value_reads: usize = 0,
+    clear_readbacks: usize = 0,
+    clock_us: u64 = 0,
+    tick_us: u64 = 0,
+    refill_pool: ?*TestPool = null,
+    hook: ?Boundary = null,
+    injections: usize = 0,
+    injected_tail: u32 = 0,
+    starts_at_injection: usize = 0,
+
+    fn enable_bias_correction(self: *FakeRng) void {
+        std.debug.assert(self.init_steps == 0);
+        self.init_steps = 1;
+    }
+
+    fn clear_event(self: *FakeRng) void {
+        if (self.init_steps == 1) self.init_steps = 2;
+        self.clear_pending_read = self.event;
+    }
+
+    fn clear_pending(self: *FakeRng) void {
+        std.debug.assert(self.init_steps == 2);
+        self.init_steps = 3;
+    }
+
+    fn enable_event_interrupt(self: *FakeRng) void {
+        std.debug.assert(self.init_steps == 3);
+        self.init_steps = 4;
+    }
+
+    fn enable_irq(self: *FakeRng) void {
+        std.debug.assert(self.init_steps == 4);
+        self.init_steps = 5;
+    }
+
+    fn start_rng(self: *FakeRng) void {
+        std.debug.assert(self.init_steps == 5 or self.init_steps == 6);
+        self.init_steps = 6;
+        self.starts += 1;
+        self.running = true;
+    }
+
+    fn stop_rng(self: *FakeRng) void {
+        self.stops += 1;
+        self.running = false;
+    }
+
+    fn event_ready(self: *FakeRng) bool {
+        if (self.clear_pending_read) {
+            self.clear_pending_read = false;
+            self.event = false;
+            self.clear_readbacks += 1;
+        }
+        return self.event;
+    }
+
+    fn read_value(self: *FakeRng) u8 {
+        self.value_reads += 1;
+        return self.value;
+    }
+
+    fn now_us(self: *FakeRng) u64 {
+        if (self.refill_pool) |pool| {
+            if (self.running) feed_byte(pool, @intCast(self.value_reads));
+        }
+        defer self.clock_us += self.tick_us;
+        return self.clock_us;
+    }
+
+    fn reset(self: ?*FakeRng) void {
+        self.?.resets += 1;
+    }
+
+    fn inject(self: *FakeRng, pool: *TestPool, boundary: Boundary) void {
+        if (self.hook != boundary) return;
+        self.hook = null;
+        self.injections += 1;
+        self.injected_tail = @atomicLoad(u32, &pool.tail, .monotonic);
+        self.starts_at_injection = self.starts;
+        feed_byte(pool, 0xee);
+        // After tail moves, the first byte takes the free slot. The next stops at full.
+        if (boundary == .after_tail_store) feed_byte(pool, 0xff);
+    }
+};
+
+pub fn feed_byte(pool: *TestPool, byte: u8) void {
+    std.debug.assert(!pool.regs.event);
+    pool.regs.value = byte;
+    pool.regs.event = true;
+    TestPool.rng_interrupt(pool);
+}
+
+fn fill_for_test(pool: *TestPool) void {
+    for (0..pool_size) |byte| feed_byte(pool, @intCast(byte));
+}
+
+test "entropy: refill and drain" {
+    var pool: TestPool = .{ .head = std.math.maxInt(u32) - 1, .tail = std.math.maxInt(u32) - 1 };
+    pool.start();
+    try std.testing.expectEqual(@as(u8, 6), pool.regs.init_steps);
+    fill_for_test(&pool);
+    var out: [pool_size]u8 = undefined;
+    try std.testing.expect(pool.take_whole(&out));
+    for (out, 0..) |byte, i| try std.testing.expectEqual(i, byte);
+    try std.testing.expectEqual(@as(u32, pool_size - 2), pool.tail);
+    try std.testing.expectEqual(pool.head, pool.tail);
+    feed_byte(&pool, 8);
+    feed_byte(&pool, 9);
+    try pool.take(out[0..2]);
+    try std.testing.expectEqualSlices(u8, &.{ 8, 9 }, out[0..2]);
+    try std.testing.expectEqual(@as(usize, 3), pool.regs.starts);
+}
+
+test "entropy: request larger than the pool" {
+    var pool: TestPool = .{};
+    pool.start();
+    fill_for_test(&pool);
+    pool.regs.refill_pool = &pool;
+    pool.regs.tick_us = 120;
+    var out: [pool_size + 7]u8 = undefined;
+    try pool.take(&out);
+    for (out, 0..) |byte, i| try std.testing.expectEqual(i, byte);
+}
+
+test "entropy: rand_poll past its deadline resets" {
+    var pool: TestPool = .{};
+    pool.start();
+    feed_byte(&pool, 5);
+    pool.regs.tick_us = 1;
+    var out: [2]u8 = @splat(0xff);
+    TestPool.rand_poll(&pool, &out);
+    try std.testing.expectEqual(@as(usize, 1), pool.regs.resets);
+    try std.testing.expectEqual(@as(u64, 3969), pool.regs.clock_us);
+    try std.testing.expectEqualSlices(u8, &.{ 5, 0xff }, &out);
+}
+
+fn test_tail_store_race(boundary: FakeRng.Boundary, expected_tail: u32) !void {
+    var pool: TestPool = .{};
+    pool.start();
+    fill_for_test(&pool);
+    pool.regs.hook = boundary;
+    var first: [1]u8 = undefined;
+    try std.testing.expect(pool.take_whole(&first));
+    try std.testing.expectEqual(@as(u8, 0), first[0]);
+    try std.testing.expectEqual(@as(usize, 1), pool.regs.injections);
+    try std.testing.expectEqual(expected_tail, pool.regs.injected_tail);
+    try std.testing.expectEqual(@as(usize, 1), pool.regs.starts_at_injection);
+    try std.testing.expectEqual(@as(usize, 1), pool.regs.stops);
+    try std.testing.expect(pool.regs.running);
+    try std.testing.expectEqual(@as(u32, pool_size) + expected_tail, pool.head);
+    if (boundary == .after_tail_store) try std.testing.expectEqual(@as(u8, 0xee), pool.bytes[0]);
+}
+
+test "entropy: handler stops at full before the take's tail store, RNG running after the take" {
+    try test_tail_store_race(.before_tail_store, 0);
+}
+
+test "entropy: handler stops at full after the take's tail store, RNG running after the take" {
+    try test_tail_store_race(.after_tail_store, 1);
+}
+
+test "entropy: byte latched after a stop" {
+    var pool: TestPool = .{};
+    pool.start();
+    fill_for_test(&pool);
+    feed_byte(&pool, 0xaa);
+    try std.testing.expect(!pool.regs.running);
+    feed_byte(&pool, 0xbb);
+    try std.testing.expectEqual(@as(usize, 2), pool.regs.stops);
+    try std.testing.expectEqual(@as(u32, pool_size), pool.head);
+    try std.testing.expectEqual(@as(usize, pool_size + 2), pool.regs.clear_readbacks);
+    try std.testing.expect(!pool.regs.event);
+}
+
+test "entropy: entry with EVENTS_VALRDY clear stores nothing" {
+    var pool: TestPool = .{};
+    pool.start();
+    feed_byte(&pool, 42);
+    TestPool.rng_interrupt(&pool);
+    try std.testing.expectEqual(@as(usize, 1), pool.regs.value_reads);
+    try std.testing.expectEqual(@as(usize, 1), pool.regs.clear_readbacks);
+    try std.testing.expectEqual(@as(u32, 1), pool.head);
+}
