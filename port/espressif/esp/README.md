@@ -2686,8 +2686,9 @@ controller's LP timer runs at 100 kHz; as in IDF's `bt.c` (612-628) its
 divider is 399 on chip revision v0.0 and 4 on later revisions, which clock it
 from the 500 kHz Wi-Fi power clock (`SOC_BLE_USE_WIFI_PWR_CLK_WORKAROUND`).
 
-`send_command` takes an HCI command header and parameters; `send_acl` takes the
-ACL header and payload. Neither includes an H4 packet-type byte. Both copy their
+Use the HCI transport only after `Controller.start` succeeds. `send_command` takes
+an HCI command header and parameters. `send_acl` takes the ACL header and payload.
+Neither includes an H4 packet-type byte. Both copy their
 input into controller-owned buffers. `receive(timeout_ms)` returns an owned
 packet copy from a 16-packet queue; the C callback releases the controller buffer
 immediately. Queue overflow is latched and reported as `ReceiveOverflow`, never
@@ -2704,11 +2705,12 @@ and XIAO ESP32-C6).
 
 ## Minimal Zig BLE host
 
-`bluetooth.host.Host.init(controller.transport())` owns all host state and
-allocates nothing. `initialize()` resets HCI, enables the event masks, and
-obtains ACL buffer credits. HCI commands and ATT requests are serialized with
-two-second procedure deadlines. Longer named-peer scan/connection deadlines
-are caller supplied. Number Of Completed Packets replenishes outbound ACL
+After `Controller.start` succeeds, create the shared Zig host with
+`bluetooth.host.Host.init(controller.transport())`. The host owns all its state
+and allocates nothing. `initialize()` resets HCI, enables the event masks, and
+obtains ACL buffer credits. The host serializes HCI commands and ATT requests,
+which have separate deadlines described below. The caller supplies the named-peer
+scan and connection timeout. Number Of Completed Packets replenishes outbound ACL
 credits; incoming ACL fragments are reassembled before fixed-channel dispatch.
 One task owns the host, including callbacks. Do not reenter the host from its
 advertiser callback. A protocol, transport, overflow or procedure error aborts
@@ -2728,8 +2730,17 @@ not persisted.
 The central actively scans for an exact advertised name, connects, discovers
 FFF0 and its FFF1/FFF2 declarations and FFF2's CCCD, then offers `read`, `write`
 and `subscribe`. It does not assume peer handles. Discovery supports 16-bit
-service/characteristic UUIDs and skips unrelated 128-bit UUID entries. The
-host uses ATT MTU 23, one connection and one ATT bearer; values longer than 20
+service/characteristic UUIDs and skips unrelated 128-bit UUID entries.
+
+Pass `bluetooth.host.ConnectionParameters.default` to `connect_named` or
+`connect_address` to keep the example defaults. For custom parameters, `interval_min`
+and `interval_max` use 1.25 ms units, `latency` counts connection events, and
+`supervision_timeout` uses 10 ms units. Both calls validate these fields before sending
+any HCI commands and return `error.InvalidParameters` for an invalid set.
+`connect_address` uses a fresh advertising report and requires scanning to be stopped.
+See the [connection parameter validation rules](../../../docs/design/nrf-ble.md#controller-and-hci).
+
+The host uses ATT MTU 23, one connection and one ATT bearer; values longer than 20
 bytes, queued/reliable writes, dynamic L2CAP channels, extended advertising,
 controller privacy/resolving lists are unsupported. Security is opt-in; without
 `configure_security`, pairing requests receive Pairing Not Supported and no
@@ -2773,9 +2784,16 @@ try host.configure_security(.{
     .store = adapter.interface(),
     .irk = local_irk, // Generate once, persist separately in NVS, reuse on reboot.
 });
-// Central: uses a bond if present, otherwise pairs. Peripheral: requests security.
-try host.secure();
 ```
+
+After connecting, call `secure()` to complete the security procedure, or call
+`start_security()` to initiate the exchange without waiting for the peer and drive it with
+`poll()`. The central uses a stored bond if available and otherwise pairs. The peripheral
+sends a Security Request. `secure()` can join an exchange already in progress. During fresh
+pairing it can keep waiting after encryption while key distribution finishes. It attempts
+any bond save that becomes ready during the wait before reporting success, so an already
+encrypted link can still yield `StorageFailed`. Keep the `SecurityProvider` stationary
+while the host uses its interface.
 
 `storage` is an initialized `hal.nvs_flash.Store` on a validated named partition
 (see NVS above). Store errors propagate as `StorageFailed`; a missing record is
@@ -2893,12 +2911,14 @@ page for the ESP32-C6 states: "The hardware RNG produces true random numbers so
 long as one or more of the following conditions are met: RF subsystem is
 enabled. i.e., Wi-Fi or Bluetooth or 802.15.4 Thread/Zigbee are enabled. [...]
 If none of the above conditions are true, the output of the RNG should be
-considered as pseudo-random only." SMP draws randomness only on a live
-connection, after `Controller.enable` has run IDF's BLE PHY bring-up
-(`register_chipv7_phy`, full calibration) with modem sleep disabled; this
-relies on IDF's documented "Bluetooth enabled" condition and has not been
-measured on our boards. The 802.15.4 raw MAC above still makes no entropy claim
-for its own hand-ported PHY configuration.
+considered as pseudo-random only." `SecurityProvider` requires an active entropy source
+for `random` and key-pair generation. It reads the hardware RNG without checking PHY
+readiness, so a call can succeed with output unsuitable for key material. In a BLE-only
+image, successful `Controller.start` establishes that prerequisite through BLE PHY
+bring-up with modem sleep disabled. The SMP self-test runs local pairing exchanges after
+startup and before connecting. This relies on IDF's documented "Bluetooth enabled"
+condition and has not been measured on our boards. The 802.15.4 raw MAC above still
+makes no entropy claim for its own hand-ported PHY configuration.
 AES-CMAC, f4/f5/f6/g2 and ah use `std.crypto` AES-128/CMAC: this reuses the standard
 CMAC construction and portable host-test implementation without repeatedly
 masking interrupts and acquiring the hardware AES peripheral for small blocks.
@@ -3042,11 +3062,11 @@ values passed 2/2 runs with each board as central (16 runs, `DONE pass=10 fail=0
 and `pass=7 fail=0` on the peripheral). In each of the 16 Passkey Entry pairings the harness typed
 the passkey only after it had read the other board's `io display` line.
 
-Central connection creation matches ESP-IDF v5.5.1's pinned NimBLE
-[`ble_gap_conn_params_dflt`](https://github.com/espressif/esp-nimble/blob/b45dcedcafb7888174c3567002c36b342ec0b723/nimble/host/src/ble_gap.c)
-and [`BLE_GAP_INITIAL_*`](https://github.com/espressif/esp-nimble/blob/b45dcedcafb7888174c3567002c36b342ec0b723/nimble/host/include/host/ble_gap.h):
-10 ms continuous initiating scan, 30–50 ms connection interval, zero latency,
-2.56 s supervision timeout and zero connection-event length hints.
+`ConnectionParameters.default` supplies the interval bounds, latency and supervision timeout
+from ESP-IDF v5.5.1's pinned NimBLE
+[`ble_gap_conn_params_dflt`](https://github.com/espressif/esp-nimble/blob/b45dcedcafb7888174c3567002c36b342ec0b723/nimble/host/src/ble_gap.c).
+`Host.initiate` uses fixed continuous initiating scan settings and zero connection-event length
+hints for both default and custom parameters.
 
 ATT transactions use the 30 s deadline required by Bluetooth Core v6.0
 [Vol 3 Part F §3.3.3](https://www.bluetooth.com/wp-content/uploads/Files/Specification/HTML/Core-60/out/en/host/attribute-protocol--att-.html),

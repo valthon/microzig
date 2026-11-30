@@ -11,6 +11,8 @@ The application configures the concrete device and lends a handle to the consume
 
 - `drivers/src/root.zig:base` exports the runtime device types. Some consumers also accept concrete adapters.
 - `drivers/src/root.zig:DateTime` exports the calendar value, and `drivers/src/root.zig:time` supplies monotonic types.
+- `drivers/src/base/HCI_Transport.zig` and `drivers/src/base/SMP_Crypto.zig` define the controller
+  and pairing-provider boundaries for `drivers/src/ble/host.zig` and `drivers/src/ble/smp.zig`.
 
 ## Invariants
 
@@ -74,6 +76,63 @@ the bus from selection through deselection. Check the adapter's timeout scope an
   specifies how many copies of the final chunk to request. Check the returned count
   for new data consumed. It can be zero if buffered bytes remain, or short if the
   underlying device writes fewer bytes than requested.
+
+### HCI_Transport
+
+The shared BLE host owns the transport in foreground context. Start the port controller
+successfully before using the transport.
+
+- On nRF52840, call `Ble.init` and then `Ble.enable`. `send_command`, `send_acl`, and `receive`
+  return `error.NotEnabled` in every phase except `enabled`, including `failed` after an
+  unsuccessful enable sequence. `now_ms` panics on a handle whose `Ble.init` did not succeed.
+  After successful init the clock runs before enable and after an enable failure.
+- On ESP32-C6, call `Controller.start`. Both sends return `error.NotEnabled` while the
+  controller's `enabled` flag is false. A late startup failure can leave that flag set.
+  Calling `receive` before `Controller.start` succeeds violates the contract and has no
+  defined return. It can access an undefined queue if startup has yet to initialize it.
+  `now_ms` reads the port clock independently of controller startup.
+
+`send_command` and `send_acl` take HCI packets without the H4 type byte. On success the port
+copies the input before returning. Every failed send accepts no packet and consumes no
+credit. The host restores the credit on every send error and retries only `Busy` and
+`Timeout`. The host serializes commands and correlates replies by opcode.
+
+`receive` returns a packet by value. Received packets omit the H4 type byte and carry their
+event or ACL type in `Packet.kind`. A zero timeout skips waiting for a packet. The nRF
+transport returns a pending command reply first. With an empty reply slot it runs a service
+pass before checking the controller, even for `receive(0)`. That pass can wait for entropy
+through `rand_poll`, so include MPSL work in the foreground budget for zero-timeout receives.
+With a positive timeout, the nRF transport checks the deadline only after an empty controller
+read. It can return a packet after the timeout has elapsed, so the timeout does not bound
+when the call returns. The ESP transport latches `error.ReceiveOverflow` if its receive queue
+fills. The host uses the monotonic `now_ms` clock for deadlines.
+
+### SMP_Crypto
+
+Keep the provider stationary while the host borrows its interface. The session uses it in
+foreground context for synchronous `random` and for P-256 jobs. `random` fills the caller's
+buffer on success. Coordinates, private scalars and the shared X value are big-endian.
+
+Call `start` with no outstanding job. A key-pair job generates a fresh pair and excludes the
+debug key (Bluetooth Core v6.2 Vol 3 Part H §2.3.5.6.1). A DH job copies the private scalar and
+peer point and validates the point before returning. A failed start returns `error.CryptoFailed`
+and leaves no job active.
+
+The caller advances an active job with `step`. A null result means it needs another step. A
+result or error ends the job and wipes provider job storage. The caller owns returned secrets
+and wipes them when finished. Calling `step` without an active job violates the contract.
+`cancel` wipes a pending job and is a no-op when idle.
+
+On nRF52840 the provider slices P-256 across steps. Key-pair draws check for entropy without
+waiting inside a step. `random` can wait up to an entropy deadline and may write a prefix
+before returning `error.CryptoFailed`. Before `Ble.init` succeeds, `random` and key-pair
+start return `error.CryptoFailed`. DH needs no entropy on this port.
+
+On ESP32-C6, `random` and key-pair generation through `SecurityProvider` require an active
+entropy source. The provider reads the hardware RNG without checking PHY readiness, so a call
+can succeed with output unsuitable for key material. In a BLE-only image, successful
+`Controller.start` establishes the entropy prerequisite. The provider waits for hardware point
+verification when starting DH and runs the ECC operation to completion or error in the first step.
 
 ## Design tables
 

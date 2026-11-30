@@ -2,6 +2,31 @@
 
 HALs and register definitions for nrf5x devices
 
+## Bluetooth LE on nRF52840
+
+In the build, derive the firmware target with the Nordic port's `with_ble` and set
+`microzig_options.hal.ble = true` in the application. `with_ble` supplies the Nordic
+SoftDevice Controller and MPSL to the HAL. It resolves the nrfx device headers, the CMSIS_6
+core headers and the `modules/foundation-libc` C headers for translation.
+
+Keep a caller-owned `hal.ble.Ble` at a stable address for the boot. In foreground context,
+call `Ble.init` to start MPSL and then `Ble.enable` to start the controller before using
+`Ble.transport()` with the shared host in `microzig.drivers.ble`. Call `Ble.service` from
+the foreground to process MPSL work even when the application is idle. In a BLE image,
+`hal.time` becomes available after `Ble.init` starts RTC1. USB obtains the high-frequency
+crystal through MPSL after `Ble.init`, including before `Ble.enable` or after an enable failure.
+
+BLE reserves RTC0 for MPSL, RTC1 for `hal.time`, and TIMER0 for MPSL. The `Rtc` and `Timer`
+enums omit the reserved instances. The HAL rejects IEEE 802.15.4 alongside BLE, direct
+HFXO and LFCLK operations, direct temperature and RNG operations, and NVMC writes and erases.
+Call `hal.ble.temperature()` from the foreground after `Ble.init` succeeds. It returns
+`error.NotInitialized` before then and reports die temperature in signed quarter-degrees
+Celsius on success. PPI channel operations and group masks reset the chip if they select
+a reserved channel (PPI 17–31). The application must never assign
+priority 0 to any interrupt in a BLE image. See the nRF BLE design for
+[resource ownership](../../../docs/design/nrf-ble.md#resource-ownership) and
+[interrupt priorities](../../../docs/design/nrf-ble.md#interrupts).
+
 ## Renode supports:
 
 - nrf52840 development kit
