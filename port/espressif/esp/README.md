@@ -2786,11 +2786,14 @@ try host.configure_security(.{
 });
 ```
 
-After connecting, call `secure()` to wait for encryption, or call `start_security()` to
-initiate the exchange without waiting for the peer and drive it with `poll()`. The central
-uses a stored bond if available and otherwise pairs. The peripheral sends a Security Request.
-`secure()` can also wait on an exchange already in progress. Keep the `SecurityProvider`
-stationary while the host uses its interface.
+After connecting, call `secure()` to complete the security procedure, or call
+`start_security()` to initiate the exchange without waiting for the peer and drive it with
+`poll()`. The central uses a stored bond if available and otherwise pairs. The peripheral
+sends a Security Request. `secure()` can join an exchange already in progress. During fresh
+pairing it can keep waiting after encryption while key distribution finishes. It attempts
+any bond save that becomes ready during the wait before reporting success, so an already
+encrypted link can still yield `StorageFailed`. Keep the `SecurityProvider` stationary
+while the host uses its interface.
 
 `storage` is an initialized `hal.nvs_flash.Store` on a validated named partition
 (see NVS above). Store errors propagate as `StorageFailed`; a missing record is
@@ -2908,12 +2911,14 @@ page for the ESP32-C6 states: "The hardware RNG produces true random numbers so
 long as one or more of the following conditions are met: RF subsystem is
 enabled. i.e., Wi-Fi or Bluetooth or 802.15.4 Thread/Zigbee are enabled. [...]
 If none of the above conditions are true, the output of the RNG should be
-considered as pseudo-random only." SMP draws randomness only on a live
-connection, after `Controller.start` has run IDF's BLE PHY bring-up
-(`register_chipv7_phy`, full calibration) with modem sleep disabled; this
-relies on IDF's documented "Bluetooth enabled" condition and has not been
-measured on our boards. The 802.15.4 raw MAC above still makes no entropy claim
-for its own hand-ported PHY configuration.
+considered as pseudo-random only." `SecurityProvider` requires an active entropy source
+for `random` and key-pair generation. It reads the hardware RNG without checking PHY
+readiness, so a call can succeed with output unsuitable for key material. In a BLE-only
+image, successful `Controller.start` establishes that prerequisite through BLE PHY
+bring-up with modem sleep disabled. The SMP self-test runs local pairing exchanges after
+startup and before connecting. This relies on IDF's documented "Bluetooth enabled"
+condition and has not been measured on our boards. The 802.15.4 raw MAC above still
+makes no entropy claim for its own hand-ported PHY configuration.
 AES-CMAC, f4/f5/f6/g2 and ah use `std.crypto` AES-128/CMAC: this reuses the standard
 CMAC construction and portable host-test implementation without repeatedly
 masking interrupts and acquiring the hardware AES peripheral for small blocks.

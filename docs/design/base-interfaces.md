@@ -102,9 +102,10 @@ event or ACL type in `Packet.kind`. A zero timeout skips waiting for a packet. T
 transport returns a pending command reply first. With an empty reply slot it runs a service
 pass before checking the controller, even for `receive(0)`. That pass can wait for entropy
 through `rand_poll`, so include MPSL work in the foreground budget for zero-timeout receives.
-With a positive timeout, the nRF transport checks the deadline after each service and packet
-check. The ESP transport latches `error.ReceiveOverflow` if its receive queue fills. The host
-uses the monotonic `now_ms` clock for deadlines.
+With a positive timeout, the nRF transport checks the deadline only after an empty controller
+read. It can return a packet after the timeout has elapsed, so the timeout does not bound
+when the call returns. The ESP transport latches `error.ReceiveOverflow` if its receive queue
+fills. The host uses the monotonic `now_ms` clock for deadlines.
 
 ### SMP_Crypto
 
@@ -125,9 +126,13 @@ and wipes them when finished. Calling `step` without an active job violates the 
 On nRF52840 the provider slices P-256 across steps. Key-pair draws check for entropy without
 waiting inside a step. `random` can wait up to an entropy deadline and may write a prefix
 before returning `error.CryptoFailed`. Before `Ble.init` succeeds, `random` and key-pair
-start return `error.CryptoFailed`. DH needs no entropy on this port. On ESP32-C6 a caller-owned
-`SecurityProvider` waits for hardware point verification when starting DH and runs the ECC
-operation to completion or error in the first step.
+start return `error.CryptoFailed`. DH needs no entropy on this port.
+
+On ESP32-C6, `random` and key-pair generation through `SecurityProvider` require an active
+entropy source. The provider reads the hardware RNG without checking PHY readiness, so a call
+can succeed with output unsuitable for key material. In a BLE-only image, successful
+`Controller.start` establishes the entropy prerequisite. The provider waits for hardware point
+verification when starting DH and runs the ECC operation to completion or error in the first step.
 
 ## Design tables
 
