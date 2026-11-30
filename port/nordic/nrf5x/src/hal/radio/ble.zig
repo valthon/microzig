@@ -14,6 +14,7 @@ pub const Ble = Controller(Hardware);
 var owner: ?*Ble = null;
 
 pub const LowFrequencyClock = enum { crystal, rc };
+pub const EntropyEvent = entropy.Event;
 pub const LowPriorityStats = struct {
     longest_gap_us: u64 = 0,
     handled: u64 = 0,

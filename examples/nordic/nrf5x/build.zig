@@ -102,6 +102,7 @@ pub fn build(b: *std.Build) void {
         .{ .target = xiao_nrf52840_sense, .name = "xiao_nrf52840_sense_selftest_sense", .file = "src/selftest/sense.zig" },
         .{ .target = xiao_nrf52840_sense, .name = "xiao_nrf52840_sense_selftest_ieee802154", .file = "src/selftest/ieee802154.zig" },
         .{ .target = xiao_nrf52840_sense, .name = "xiao_nrf52840_sense_selftest_p256", .file = "src/selftest/p256.zig" },
+        .{ .target = xiao_nrf52840_sense, .name = "xiao_nrf52840_sense_selftest_ble", .file = "src/selftest/ble.zig", .with_ble = true },
     };
 
     for (available_examples) |example| {
@@ -117,7 +118,7 @@ pub fn build(b: *std.Build) void {
         // cpu and potentially the board as well.
         const fw = mb.add_firmware(.{
             .name = example.name,
-            .target = example.target,
+            .target = if (example.with_ble) mb.ports.nrf5x.with_ble(example.target) orelse return else example.target,
             .optimize = optimize,
             .root_source_file = b.path(example.file),
         });
@@ -126,6 +127,20 @@ pub fn build(b: *std.Build) void {
             .root_source_file = b.path("src/cdc_console.zig"),
             .imports = &.{.{ .name = "microzig", .module = fw.core_mod }},
         }));
+        if (std.mem.eql(u8, example.file, "src/selftest/p256.zig")) {
+            // Keep MPSL off for the timing image. Zig assigns the originals to
+            // the HAL module even with BLE disabled, so give their standalone
+            // module its own paths without maintaining a second implementation.
+            const source = "../../../port/nordic/nrf5x/src/hal/radio/ble/";
+            const files = b.addWriteFiles();
+            const crypto = files.addCopyFile(b.path(source ++ "crypto.zig"), "crypto.zig");
+            _ = files.addCopyFile(b.path(source ++ "entropy.zig"), "entropy.zig");
+            _ = files.addCopyFile(b.path(source ++ "p256_job.zig"), "p256_job.zig");
+            fw.exe.root_module.addImport("nrf_ble_crypto", b.createModule(.{
+                .root_source_file = crypto,
+                .imports = &.{.{ .name = "microzig", .module = fw.core_mod }},
+            }));
+        }
 
         // `install_firmware()` is the MicroZig pendant to `Build.installArtifact()`
         // and allows installing the firmware as a typical firmware file.
@@ -142,6 +157,7 @@ const Example = struct {
     target: *const microzig.Target,
     name: []const u8,
     file: []const u8,
+    with_ble: bool = false,
 };
 
 const OwnershipCase = enum {

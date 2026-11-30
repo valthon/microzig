@@ -1,5 +1,7 @@
 const builtin = @import("builtin");
 const microzig = @import("microzig.zig");
+const root = @import("root");
+const time_sections = @hasDecl(root, "critical_section_timing");
 
 /// Unmasks the given interrupt and enables its execution.
 /// Note that interrupts must be globally enabled with `enable_interrupts()` as well.
@@ -37,24 +39,39 @@ pub inline fn globally_enabled() bool {
 
 /// Enters a critical section and disables interrupts globally.
 /// Call `.leave()` on the return value to restore the previous state.
-pub fn enter_critical_section() CriticalSection {
-    const section = CriticalSection{
-        .enable_on_leave = globally_enabled(),
-    };
+pub const enter_critical_section = if (time_sections) timed_enter else untimed_enter;
+
+fn untimed_enter() CriticalSection {
+    const section: CriticalSection = .{ .enable_on_leave = globally_enabled() };
     disable_interrupts();
     return section;
+}
+
+// Keep a real call in the image, so the return address identifies this entry.
+noinline fn timed_enter() CriticalSection {
+    const enabled = globally_enabled();
+    disable_interrupts();
+    return .{
+        .enable_on_leave = enabled,
+        .timing = .{ .site = @returnAddress(), .start = root.critical_section_timing.cycles() },
+    };
 }
 
 /// A critical section structure that allows restoring the interrupt
 /// status that was set before entering.
 pub const CriticalSection = struct {
     enable_on_leave: bool,
+    timing: if (time_sections) struct { site: usize, start: u32 } else void = if (time_sections) undefined else {},
 
     /// Leaves the critical section and restores the interrupt state.
     pub fn leave(self: @This()) void {
+        const end = if (time_sections) root.critical_section_timing.cycles() else {};
         if (self.enable_on_leave) {
             enable_interrupts();
         }
+        // May still be masked in a nested section. The hook owns any
+        // synchronization needed across contexts and must not call leave.
+        if (time_sections) root.critical_section_timing.record(self.timing.site, end -% self.timing.start);
     }
 };
 
