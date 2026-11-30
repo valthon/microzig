@@ -102,6 +102,7 @@ fn toggle_next(tog: u1) u1 {
 
 // We use offset-based access for per-EP regs to keep helpers compact.
 const Reg_U32 = microzig.mmio.Mmio(packed struct(u32) { v: u32 = 0 });
+const Reg_U16 = microzig.mmio.Mmio(packed struct(u16) { v: u16 = 0 });
 const Reg_U8 = microzig.mmio.Mmio(packed struct(u8) { v: u8 = 0 });
 pub const RegCtrl = microzig.mmio.Mmio(packed struct(u8) {
     /// bit mask of handshake response type for USB endpoint X receiving (OUT)
@@ -118,8 +119,9 @@ pub const RegCtrl = microzig.mmio.Mmio(packed struct(u8) {
 // or 256 bytes, and contain the TX and RX buffers
 const UEP_DMA: *volatile [8]Reg_U32 = @ptrFromInt(0x50000010); // Regs.R32_UEP0_DMA
 const EP_Regs: *volatile [8]extern struct {
-    UEP_T_LEN: Reg_U8,
-    padding: u8,
+    // CH32FV2x_V3x RM §23.2.2.7: EP3 uses bits 9:0. Use the
+    // halfword access used by WCH EVT so reserved upper bits are zero.
+    UEP_T_LEN: Reg_U16,
     UEP_TX_CTRL: RegCtrl,
     UEP_RX_CTRL: RegCtrl,
 } = if (@import("builtin").is_test) @ptrCast(&microzig.testing_io.fs_ep_regs) else @ptrFromInt(0x50000030); // Regs.R8_UEP0_T_LEN
@@ -598,8 +600,7 @@ pub fn Polled(comptime _: Setup, comptime cfg: Config) type {
                 },
             }
 
-            const tx_len: *volatile Reg_U8 = &EP_Regs[ep_i].UEP_T_LEN;
-            tx_len.raw = 0;
+            EP_Regs[ep_i].UEP_T_LEN.raw = 0;
             enable_endpoint(ep_i);
 
             // EP0 OUT always ACK
@@ -701,8 +702,7 @@ pub fn Polled(comptime _: Setup, comptime cfg: Config) type {
                 w += n;
             }
 
-            const tx_len: *volatile Reg_U8 = &EP_Regs[ep_i].UEP_T_LEN;
-            tx_len.raw = @as(u8, @intCast(w));
+            EP_Regs[ep_i].UEP_T_LEN.raw = @intCast(w);
 
             st_in.tx_busy = true;
             set_tx_ctrl(ep_i, RES_ACK, current_tx_tog(ep_i), false);
@@ -887,4 +887,23 @@ test "USBFS control read keeps DATA1 status OUT armed through IN completion" {
     dev.handle_out(0, &ctl);
     try std.testing.expectEqual(rx, EP_Regs[0].UEP_RX_CTRL.read());
     try std.testing.expectEqual(2, ctl.completions);
+}
+
+test "USBFS EP3 IN clears stale high transmit length bits before arming" {
+    const Device = Polled(.{}, .{});
+    var dev: Device = undefined;
+    dev.endpoints = @splat(@splat(.{}));
+    var tx: [64]u8 align(4) = undefined;
+    dev.st(.ep3, .in).buf = &tx;
+    set_tx_ctrl(3, RES_NAK, TOG_DATA0, false);
+
+    // RM §23.2.2.7: EP3 implements length bits 9:8 at 0x5000003d.
+    const ep3_length = microzig.testing_io.fs_ep_regs[0x0c..0x0e];
+    ep3_length.* = .{ 0xff, 0x03 };
+
+    const payload: [64]u8 = @splat(0xa5);
+    try std.testing.expectEqual(payload.len, Device.ep_writev(&dev.interface, .ep3, &.{&payload}));
+    try std.testing.expectEqualSlices(u8, &.{ 64, 0 }, ep3_length);
+    try std.testing.expectEqualSlices(u8, &payload, &tx);
+    try std.testing.expectEqual(RES_ACK, EP_Regs[3].UEP_TX_CTRL.read().RES);
 }
