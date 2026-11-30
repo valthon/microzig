@@ -615,7 +615,10 @@ Planned layout; names bind the implementation unless a review changes this doc.
   The timing hook is a comptime option in `core/src/interrupt.zig`: off by default, so other
   images compile as before; only the self-test sets it. With it on, `enter_critical_section`
   records its caller's return address and the cycle count, and `leave` reports the site and the
-  elapsed cycles to the hook. A BASEPRI section
+  elapsed cycles to the hook.
+  MPSL and the SDC mask interrupts inside their own code, which the hook cannot see and which
+  their license forbids disassembling; the report names that class as not instrumented, so a run
+  never claims to cover it. Those sections are Nordic's to bound, as in NCS. A BASEPRI section
   that spares priority 0 is the fallback if a measurement fails.
 - **Failures reset.** The MPSL assert and SDC fault handlers return at once. Both libraries disable
   interrupts before calling them and reset the chip on return (`mpsl.h`, `sdc.h`). The glue's own
