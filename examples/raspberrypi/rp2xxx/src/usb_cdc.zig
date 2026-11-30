@@ -1,5 +1,6 @@
 const std = @import("std");
 const microzig = @import("microzig");
+const cdc_write = @import("pio_selftest/cdc_write.zig");
 
 const rp2xxx = microzig.hal;
 const time = rp2xxx.time;
@@ -73,42 +74,31 @@ pub fn main() !void {
         // You can now poll for USB events
         usb_device.poll(&usb_controller);
 
-        // Ensure that the host as finished enumerating our USB device
+        // Send only after the host configures the device.
+        new = time.get_time_since_boot().to_us();
+        if (new - old > 500_000 and usb_controller.drivers() != null) {
+            old = new;
+            pins.led.toggle();
+            i += 1;
+            std.log.info("cdc test: {}", .{i});
+            usb_cdc_write("This is very very long text sent from RP Pico by USB CDC to your device: {}\r\n", .{i});
+        }
+
+        // The write can poll, so borrow again before reading.
         if (usb_controller.drivers()) |drivers| {
-            new = time.get_time_since_boot().to_us();
-            if (new - old > 500_000) {
-                old = new;
-                pins.led.toggle();
-                i += 1;
-                std.log.info("cdc test: {}", .{i});
-
-                usb_cdc_write(&drivers.serial, "This is very very long text sent from RP Pico by USB CDC to your device: {}\r\n", .{i});
-            }
-
-            // read and print host command if present
             const message = usb_cdc_read(&drivers.serial);
-            if (message.len > 0) {
-                usb_cdc_write(&drivers.serial, "Your message to me was: {s}\r\n", .{message});
-            }
+            if (message.len > 0)
+                usb_cdc_write("Your message to me was: {s}\r\n", .{message});
         }
     }
 }
 
 var usb_tx_buff: [1024]u8 = undefined;
 
-/// Transfer data to host
-/// NOTE: After each USB chunk transfer, we have to call the USB task so that bus TX events can be
-/// handled
-pub fn usb_cdc_write(serial: *usb.drivers.CDC.Runtime, comptime fmt: []const u8, args: anytype) void {
-    var tx = std.mem.print(&usb_tx_buff, fmt, args) catch &.{};
-
-    while (tx.len > 0) {
-        tx = tx[serial.write(tx)..];
-        usb_device.poll(&usb_controller);
-    }
-    // Short messages are not sent right away; instead, they accumulate in a buffer, so we have to force a flush to send them
-    while (!serial.flush())
-        usb_device.poll(&usb_controller);
+/// Transfer data to the host while the current USB configuration remains active.
+pub fn usb_cdc_write(comptime fmt: []const u8, args: anytype) void {
+    const tx = std.mem.print(&usb_tx_buff, fmt, args) catch return;
+    cdc_write.write(&usb_device, &usb_controller, tx, null, 0);
 }
 
 var usb_rx_buff: [1024]u8 = undefined;

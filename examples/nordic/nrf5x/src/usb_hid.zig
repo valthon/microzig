@@ -2,6 +2,7 @@
 //! examples/raspberrypi/rp2xxx/src/usb_cdc.zig
 
 const std = @import("std");
+const builtin = @import("builtin");
 const microzig = @import("microzig");
 const nrf = microzig.hal;
 const board = microzig.board;
@@ -11,9 +12,9 @@ const USBD = nrf.usbd.USBD;
 const clocks = nrf.clocks;
 const uart = nrf.uart.num(0);
 
-pub const panic = microzig.panic;
+pub const panic = if (builtin.is_test) std.debug.FullPanic(std.debug.defaultPanic) else microzig.panic;
 
-pub const std_options = microzig.std_options(.{
+pub const std_options: std.Options = if (builtin.is_test) .{} else microzig.std_options(.{
     .log_level = .debug,
     .log_scope_levels = &.{
         .{ .scope = .usb_dev, .level = .warn },
@@ -24,7 +25,7 @@ pub const std_options = microzig.std_options(.{
 });
 
 comptime {
-    _ = microzig.export_startup();
+    if (!builtin.is_test) _ = microzig.export_startup();
 }
 
 const hid_driver_options: usb.drivers.HID_Interrupt = .{
@@ -67,9 +68,7 @@ pub fn main() !void {
 
     while (true) {
         // You can now poll for USB events
-        usb_device.poll(&usb_controller);
-
-        if (usb_controller.drivers()) |drivers| {
+        if (poll_for_drivers(&usb_device, &usb_controller)) |drivers| {
             new = time.get_time_since_boot().to_us();
             if (new - old > 2_000_000) {
                 old = new;
@@ -86,4 +85,49 @@ pub fn main() !void {
                 board.led1.put(@intFromBool(report.led.caps_lock));
         }
     }
+}
+
+fn poll_for_drivers(device: anytype, controller: anytype) @TypeOf(controller.drivers()) {
+    device.poll(controller);
+    if (!device.is_connected()) {
+        // The HAL tears down the endpoints on detach. Clear the software
+        // configuration so enabling the pull-up cannot expose the old runtime.
+        controller.* = .init;
+        return null;
+    }
+    return controller.drivers();
+}
+
+test "HID stays unavailable from detach until a new configuration" {
+    const Controller = struct {
+        configuration: ?u8 = null,
+        const init: @This() = .{};
+
+        fn drivers(self: *@This()) ?*u8 {
+            return if (self.configuration) |*value| value else null;
+        }
+    };
+    const Device = struct {
+        event: enum { detach, attach, configure },
+        connected: bool = true,
+
+        fn is_connected(self: *const @This()) bool {
+            return self.connected;
+        }
+
+        fn poll(self: *@This(), controller: *Controller) void {
+            switch (self.event) {
+                .detach => self.connected = false,
+                .attach => self.connected = true,
+                .configure => controller.configuration = 2,
+            }
+        }
+    };
+    var device: Device = .{ .event = .detach };
+    var controller: Controller = .{ .configuration = 1 };
+    try std.testing.expect(poll_for_drivers(&device, &controller) == null);
+    device.event = .attach;
+    try std.testing.expect(poll_for_drivers(&device, &controller) == null);
+    device.event = .configure;
+    try std.testing.expectEqual(2, poll_for_drivers(&device, &controller).?.*);
 }

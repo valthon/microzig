@@ -5,14 +5,42 @@ const MicroBuild = microzig.MicroBuild(.{
     .rp2xxx = true,
 });
 
-pub fn build(b: *std.Build) void {
+pub fn build(b: *std.Build) !void {
     const optimize = b.standardOptimizeOption(.{});
-    const protocol_tests = b.addTest(.{ .root_module = b.createModule(.{
-        .root_source_file = b.path("src/esp_peer/protocol.zig"),
-        .target = b.graph.host,
-        .optimize = optimize,
-    }) });
-    b.step("test", "Test the ESP peer protocol").dependOn(&b.addRunArtifact(protocol_tests).step);
+    const test_step = b.step("test", "Run host tests for the ESP peer protocol and USB examples");
+    // The RP2xxx USB gate builds all three example packages and runs this host test step.
+    for ([_][]const u8{
+        "src/esp_peer/protocol.zig",
+        "src/pio_selftest/cdc_write.zig",
+        "../../wch/ch32v/src/usb_cdc.zig",
+        "../../nordic/nrf5x/src/usb_hid.zig",
+    }) |source| {
+        // Standalone release archives omit sibling examples. Run their host
+        // tests when the checkout contains them.
+        if (std.mem.startsWith(u8, source, "../")) {
+            const path = try b.root.joinString(b.allocator, source);
+            std.Io.Dir.cwd().access(b.graph.io, path, .{}) catch |err| switch (err) {
+                error.FileNotFound => continue,
+                else => return err,
+            };
+        }
+        const tests = b.addTest(.{
+            .name = std.fs.path.stem(source),
+            .root_module = b.createModule(.{
+                .root_source_file = b.path(source),
+                .target = b.graph.host,
+                .optimize = optimize,
+            }),
+        });
+        if (std.mem.eql(u8, source, "../../wch/ch32v/src/usb_cdc.zig")) {
+            tests.root_module.addImport("usb-test-core", b.createModule(.{
+                .root_source_file = b.path("../../../core/src/microzig.zig"),
+                .target = b.graph.host,
+                .optimize = optimize,
+            }));
+        }
+        test_step.dependOn(&b.addRunArtifact(tests).step);
+    }
     const maybe_example = b.option([]const u8, "example", "only build matching examples");
 
     const mz_dep = b.dependency("microzig", .{});

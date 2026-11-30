@@ -186,7 +186,6 @@ pub fn get_board_id() [8]u8 {
 
 test "hal tests" {
     _ = pio;
-    _ = usb;
     _ = i2c;
     _ = uart;
     _ = mutex;
