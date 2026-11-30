@@ -54,7 +54,7 @@ fn now_ms() u64 {
 }
 
 pub fn main() void {
-    if (@hasDecl(microzig.board, "antenna"))
+    if (microzig.board != void and @hasDecl(microzig.board, "antenna"))
         microzig.board.antenna.apply(@field(microzig.board.antenna.Selection, @tagName(antenna)));
     host = .init(controller.transport());
     var heap = microzig.Allocator.init_with_heap(160 * 1024) catch |err| fatal("heap", err);
