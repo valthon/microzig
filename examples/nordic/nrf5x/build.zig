@@ -20,6 +20,12 @@ pub fn build(b: *std.Build) void {
     }) });
     const test_step = b.step("test", "Run host tests and firmware compile-error checks");
     test_step.dependOn(&b.addRunArtifact(selftest).step);
+    const gate_tests = b.addTest(.{ .root_module = b.createModule(.{
+        .root_source_file = b.path("src/selftest/ble_gate_window.zig"),
+        .target = b.graph.host,
+        .optimize = optimize,
+    }) });
+    test_step.dependOn(&b.addRunArtifact(gate_tests).step);
 
     const mz_dep = b.dependency("microzig", .{});
     const mb = MicroBuild.init(b, mz_dep) orelse return;
@@ -96,6 +102,7 @@ pub fn build(b: *std.Build) void {
         .{ .target = xiao_nrf52840_sense, .name = "xiao_nrf52840_sense_selftest_ieee802154", .file = "src/selftest/ieee802154.zig" },
         .{ .target = xiao_nrf52840_sense, .name = "xiao_nrf52840_sense_selftest_p256", .file = "src/selftest/p256.zig" },
         .{ .target = xiao_nrf52840_sense, .name = "xiao_nrf52840_sense_selftest_ble", .file = "src/selftest/ble.zig", .with_ble = true },
+        .{ .target = xiao_nrf52840_sense, .name = "xiao_nrf52840_sense_selftest_ble_gate", .file = "src/selftest/ble_gate.zig", .with_ble = true },
     };
 
     for (available_examples) |example| {
