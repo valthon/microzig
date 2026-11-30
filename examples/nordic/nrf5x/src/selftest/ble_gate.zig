@@ -30,10 +30,10 @@ const host_limit_ms = 35_000;
 const public_key_held_flag: u32 = 1 << 31;
 // Core v6.2 Vol 4 Part E §7.8.12. Intervals in 1.25 ms, timeout in 10 ms.
 const parameters: host.ConnectionParameters = .{
-    .interval_min = 6,
-    .interval_max = 6,
-    .latency = 0,
-    .supervision_timeout = 10,
+    .interval_min = gate.Parameters.required.interval,
+    .interval_max = gate.Parameters.required.interval,
+    .latency = gate.Parameters.required.latency,
+    .supervision_timeout = gate.Parameters.required.timeout,
 };
 
 const USBD = nrf.usbd.USBD;
@@ -78,13 +78,17 @@ const source: Source = .{};
 const UnitTimes = std.EnumArray(Unit, u64);
 const Job = struct {
     start_us: u64,
-    wall_us: ?u64 = null,
+    finished_us: ?u64 = null,
     units: u32 = 0,
     worst_unit_us: UnitTimes = .initFill(0),
     outcome: enum { running, completed, failed, cancelled } = .running,
 };
 const Repetition = struct {
+    role: Role = .central,
     control: bool = false,
+    trial: gate.Trial = .{},
+    unexpected_role: bool = false,
+    disconnect_checkpoint: ?gate.Checkpoint = null,
     window: gate.Window = .{},
     jobs: std.EnumArray(JobKind, ?Job) = .initFill(null),
     active_job: ?JobKind = null,
@@ -93,7 +97,6 @@ const Repetition = struct {
     peer_public_key_hold: ?bool = null,
     encrypted: bool = false,
     held_encryption: bool = false,
-    requested_disconnect: bool = false,
 };
 
 pub fn init() void {
@@ -166,7 +169,7 @@ fn pump_console() void {
     const cdc = console.serial(&usb_device, &usb_controller) orelse return;
     board.feed_bootloader_fallback();
     // Send outside the measured window. USB still gets polled on every pass.
-    if (repetition.window.before != null and repetition.window.after == null) return;
+    if (measuring and repetition.window.before != null and repetition.window.after == null) return;
     const now = clock_us();
     if (report_offset == report_len and replay_at != 0 and now >= replay_at) {
         report_offset = 0;
@@ -204,24 +207,31 @@ fn run(role: Role) void {
     var attempted: u8 = 0;
     for (0..samples_per_run + 1) |index| {
         const control = index == samples_per_run;
-        repetition = .{ .control = control };
+        repetition = .{ .role = role, .control = control };
+        const reset_serial = dut.reset_serial;
         measuring = true;
         const result = exercise(role);
         observe();
         // If a procedure failed on a live link, still close at our Disconnect.
-        if (dut.connection != null) {
-            disconnect() catch |err| append("BLE_GATE cleanup_disconnect={t}\r\n", .{err});
-        }
+        const cleanup_error: ?host.Error = cleanup: {
+            if (dut.connection != null and repetition.disconnect_checkpoint == null)
+                disconnect() catch |err| break :cleanup err;
+            break :cleanup null;
+        };
         measuring = false;
 
-        const passed = if (control)
-            repetition.window.passes(true) and if (repetition.jobs.get(.key_pair)) |job| job.outcome == .completed else false
-        else
-            result == null and repetition.encrypted and repetition.held_encryption and
-                repetition.requested_disconnect and dut.disconnect_reason == 0x16 and
-                repetition.window.passes(false) and repetition.worst_step_us <= gate.max_step_us;
+        const fault = for ([_]?host.Error{ result, cleanup_error }) |maybe_error| {
+            if (maybe_error) |err| {
+                if (err == error.HardwareError) break true;
+            }
+        } else false;
+        const valid = dut.reset_serial == reset_serial and !fault and !repetition.unexpected_role and
+            repetition.trial.passes(control) and repetition.window.passes(control);
+        const passed = valid and if (control) completed_control_key_pair() else result == null and repetition.encrypted and repetition.held_encryption and
+            repetition.worst_step_us <= gate.max_step_us;
 
         report_repetition(role, index + 1, passed, result);
+        if (cleanup_error) |err| append("BLE_GATE cleanup_disconnect={t}\r\n", .{err});
         attempted += 1;
         if (control) {
             control_passed = passed;
@@ -249,6 +259,13 @@ fn run(role: Role) void {
     });
 }
 
+fn completed_control_key_pair() bool {
+    const end = repetition.window.after orelse return false;
+    const job = repetition.jobs.get(.key_pair) orelse return false;
+    const finished_us = job.finished_us orelse return false;
+    return job.outcome == .completed and finished_us <= end.at_us;
+}
+
 fn exercise(role: Role) ?host.Error {
     pair(role) catch |err| return err;
     disconnect() catch |err| return err;
@@ -263,9 +280,11 @@ fn pair(role: Role) host.Error!void {
             const peer = try scan_peer();
             link.limit(host_limit_ms);
             try dut.connect_address(peer, 8_000, parameters);
-            observe();
+            try check_link();
             const services = try dut.discover();
+            try check_link();
             try dut.subscribe(services);
+            try check_link();
             link.limit(host_limit_ms);
             try dut.secure();
         },
@@ -274,10 +293,11 @@ fn pair(role: Role) host.Error!void {
             const deadline = clock_us() + 12_000_000;
             while (dut.connection == null and clock_us() < deadline) try poll(10);
             if (dut.connection == null) return error.Timeout;
+            try check_link();
             link.limit(host_limit_ms);
             while (!encrypted()) {
                 try poll(10);
-                if (dut.connection == null) return error.Disconnected;
+                try check_link();
                 if (dut.security) |*session| switch (session.state) {
                     .failed => return error.SecurityFailed,
                     .timed_out => return error.SecurityTimeout,
@@ -286,18 +306,15 @@ fn pair(role: Role) host.Error!void {
             }
         },
     }
+    try check_link();
     if (!encrypted()) return error.SecurityFailed;
     repetition.encrypted = true;
-    if (dut.supervision_timeout_ms != @as(u32, parameters.supervision_timeout) * 10)
-        return error.InvalidParameters;
     link.limit(host_limit_ms);
     const hold_until = clock_us() + hold_us;
     while (clock_us() < hold_until) {
         try poll(10);
-        if (dut.connection == null) return error.Disconnected;
+        try check_link();
         if (!encrypted()) return error.SecurityFailed;
-        if (dut.supervision_timeout_ms != @as(u32, parameters.supervision_timeout) * 10)
-            return error.InvalidParameters;
     }
     repetition.held_encryption = true;
 }
@@ -307,11 +324,22 @@ fn encrypted() bool {
     return session.encrypted and session.state == .complete;
 }
 
+fn check_link() host.Error!void {
+    observe();
+    if (!repetition.trial.active(host_link())) return error.Disconnected;
+    if (repetition.unexpected_role or repetition.trial.bad_parameters != null) return error.InvalidParameters;
+}
+
 fn disconnect() host.Error!void {
     observe();
-    if (repetition.window.after == null) repetition.window.close(source);
-    repetition.requested_disconnect = true;
+    if (repetition.trial.active(host_link()) and repetition.disconnect_checkpoint == null) {
+        // The ISR only latches the pending flag and timestamp. The foreground
+        // handled count distinguishes earlier work from an outstanding pend.
+        const handled = radio.stats.handled;
+        repetition.disconnect_checkpoint = .{ .snapshot = .read(source), .handled = handled };
+    }
     link.limit(host_limit_ms);
+    defer observe();
     try dut.disconnect();
 }
 
@@ -346,13 +374,32 @@ fn poll(timeout_ms: u32) host.Error!void {
     };
 }
 
+fn host_link() gate.HostLink {
+    return .{ .handle = dut.connection, .epoch = dut.connection_epoch };
+}
+
 fn observe() void {
-    if (!measuring or repetition.window.after != null) return;
-    if (dut.connection == null) {
-        if (repetition.window.before != null) repetition.window.close(source);
-        return;
+    if (!measuring) return;
+    const current = host_link();
+    if (link.pending_event) |pending| {
+        link.pending_event = null;
+        switch (repetition.trial.observe(pending.event, pending.before, current)) {
+            .none => {},
+            .opened => {
+                repetition.unexpected_role = dut.central != (repetition.role == .central);
+                repetition.window.open(source);
+            },
+            .closed => {
+                if (repetition.trial.end.?.own_disconnect) {
+                    repetition.window.close_at(repetition.disconnect_checkpoint.?.snapshot);
+                } else {
+                    const end: gate.Snapshot = .read(source);
+                    repetition.window.close_at(if (repetition.disconnect_checkpoint) |checkpoint| checkpoint.continue_to(end) else end);
+                }
+            },
+        }
     }
-    if (repetition.window.before == null) repetition.window.open(source);
+    if (!repetition.trial.active(current)) return;
     if (dut.security) |*session| {
         if (session.held.len != 0) {
             const op = session.held.bytes[0];
@@ -368,6 +415,7 @@ fn observe() void {
 const BoundedTransport = struct {
     inner: Transport,
     cutoff: u64 = 0,
+    pending_event: ?struct { event: gate.Event, before: gate.HostLink } = null,
 
     fn limit(self: *BoundedTransport, ms: u32) void {
         self.cutoff = self.inner.now_ms() + ms;
@@ -387,7 +435,11 @@ const BoundedTransport = struct {
     }
 
     fn send_command(ctx: *anyopaque, packet: []const u8) Transport.Error!void {
-        return context(ctx).inner.send_command(packet);
+        try context(ctx).inner.send_command(packet);
+        if (measuring and repetition.disconnect_checkpoint != null and repetition.trial.active(host_link()) and
+            packet.len == 6 and host.wire.read16(packet[0..2]) == 0x0406 and
+            host.wire.read16(packet[3..5]) == dut.connection.?)
+            repetition.trial.disconnect_sent = true;
     }
 
     fn send_acl(ctx: *anyopaque, packet: []const u8) Transport.Error!void {
@@ -404,7 +456,11 @@ const BoundedTransport = struct {
         const remaining = self.cutoff -| self.inner.now_ms();
         if (remaining == 0) return error.TransportFailed;
         // Bound individual USB/foreground service intervals even inside secure().
-        return self.inner.receive(@intCast(@min(remaining, timeout_ms, 10)));
+        const packet = try self.inner.receive(@intCast(@min(remaining, timeout_ms, 10)));
+        if (measuring and packet.kind == .event and packet.len <= packet.bytes.len) {
+            if (gate.Event.parse(packet.data())) |event| self.pending_event = .{ .event = event, .before = host_link() };
+        }
+        return packet;
     }
 
     fn now_ms(ctx: *anyopaque) u64 {
@@ -426,6 +482,8 @@ fn random(_: *anyopaque, out: []u8) Crypto.Error!void {
 }
 
 fn start(_: *anyopaque, request: Crypto.Job) Crypto.Error!void {
+    observe();
+    if (!repetition.trial.active(host_link())) return error.CryptoFailed;
     const timestamp = clock_us();
     try radio.security_crypto().start(request);
     const kind = std.meta.activeTag(request);
@@ -467,12 +525,12 @@ fn step(_: *anyopaque) Crypto.Error!?Crypto.Result {
     if (result) |value| {
         if (value != null) {
             job.outcome = .completed;
-            job.wall_us = ended - job.start_us;
+            job.finished_us = ended;
             repetition.active_job = null;
         }
     } else |_| {
         job.outcome = .failed;
-        job.wall_us = ended - job.start_us;
+        job.finished_us = ended;
         repetition.active_job = null;
     }
     return result;
@@ -483,7 +541,7 @@ fn cancel(_: *anyopaque) void {
     if (repetition.active_job) |kind| {
         const job = &repetition.jobs.getPtr(kind).*.?;
         job.outcome = .cancelled;
-        job.wall_us = clock_us() - job.start_us;
+        job.finished_us = clock_us();
         repetition.active_job = null;
     }
 }
@@ -497,9 +555,18 @@ fn report_repetition(role: Role, number: usize, passed: bool, result: ?host.Erro
     const after = repetition.window.after;
     const confirm_held = role == .central and repetition.held_opcodes & (1 << 3) != 0;
     const key_held = if (role == .central) repetition.peer_public_key_hold else repetition.held_opcodes & (1 << 0x0c) != 0;
+    const end = repetition.trial.end;
     append("BLE_GATE run={t} rep={d} control={} result={s} error={?t} encrypted={} hold_200ms={} own_disconnect={} reason={?x}\r\n", .{
-        role, number, repetition.control, verdict(passed), result, repetition.encrypted, repetition.held_encryption, repetition.requested_disconnect, dut.disconnect_reason,
+        role, number, repetition.control, verdict(passed), result, repetition.encrypted, repetition.held_encryption, if (end) |e| e.own_disconnect else false, if (end) |e| e.reason else null,
     });
+    if (repetition.trial.connection) |connection| {
+        append("BLE_GATE epoch={d} handle=0x{x} initial_interval={d} initial_latency={d} initial_timeout={d} role_matches={}\r\n", .{
+            connection.epoch, connection.handle, connection.initial.interval, connection.initial.latency, connection.initial.timeout, !repetition.unexpected_role,
+        });
+    }
+    if (repetition.trial.bad_parameters) |bad| {
+        append("BLE_GATE invalid_interval={d} invalid_latency={d} invalid_timeout={d}\r\n", .{ bad.interval, bad.latency, bad.timeout });
+    }
     append("BLE_GATE window_us={?d} pends={?d} gap_us={?d} pre_pends={?d} pre_gap_us={?d} confirm_held={} public_key_held={?} nrf_held_opcodes=0x{x} max_step_us={d}\r\n", .{
         repetition.window.duration_us(),   if (after) |s| s.pends else null,           if (after) |s| s.longest_gap_us else null,
         if (before) |s| s.pends else null, if (before) |s| s.longest_gap_us else null, confirm_held,
@@ -507,7 +574,7 @@ fn report_repetition(role: Role, number: usize, passed: bool, result: ?host.Erro
     });
     for (std.enums.values(JobKind)) |kind| {
         const job = repetition.jobs.get(kind) orelse continue;
-        append("BLE_GATE job={t} outcome={t} units={d} wall_us={?d} worst_unit_us", .{ kind, job.outcome, job.units, job.wall_us });
+        append("BLE_GATE job={t} outcome={t} units={d} wall_us={?d} worst_unit_us", .{ kind, job.outcome, job.units, if (job.finished_us) |finished| finished - job.start_us else null });
         for (std.enums.values(Unit)) |unit| append(" {t}={d}", .{ unit, job.worst_unit_us.get(unit) });
         append("\r\n", .{});
     }

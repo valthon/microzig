@@ -52,7 +52,7 @@ pub fn main() !void {
     var heap = try microzig.Allocator.init_with_heap(160 * 1024);
     try controller.start(heap.allocator());
     host = .init(controller.transport());
-    try host.initialize();
+    host.initialize() catch |err| stop("hci_init", err);
     try host.configure_security(.{ .crypto = provider.interface(), .io = .no_input_output });
     std.log.info("BLE gate peer ready central={}", .{central});
 
@@ -110,11 +110,20 @@ fn run_peripheral() ble.host.Error!void {
 }
 
 fn recover(err: ble.host.Error) void {
+    if (err == error.ReceiveOverflow) stop("traffic", err);
     if (err != error.Timeout or host.connection != null)
-        std.log.warn("BLE gate peer link={d} error={t} reason={?x}", .{ links, err, host.disconnect_reason });
+        std.log.warn("BLE gate peer links_seen={d} error={t}", .{ links, err });
     if (host.connection != null) host.disconnect() catch |disconnect_err| {
+        if (disconnect_err == error.ReceiveOverflow) stop("disconnect", disconnect_err);
         std.log.err("BLE gate peer disconnect: {t}", .{disconnect_err});
-        host.initialize() catch |reset_err| @panic(@errorName(reset_err));
+        host.initialize() catch |reset_err| stop("recovery_init", reset_err);
     };
     hal.rtos.sleep(.from_ms(20));
+}
+
+fn stop(stage: []const u8, err: ble.host.Error) noreturn {
+    // ReceiveOverflow stays latched for the life of this controller. Publish
+    // the terminal result without attempting another HCI operation.
+    std.log.err("BLE gate peer result=FAIL stage={s} error={t} links_seen={d}", .{ stage, err, links });
+    while (true) hal.rtos.sleep(.from_ms(1000));
 }

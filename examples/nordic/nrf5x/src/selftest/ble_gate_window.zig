@@ -5,17 +5,32 @@ pub const max_gap_us = 2_000 - 32;
 pub const max_step_us = 1_000 - 32;
 pub const min_control_gap_us = 100_000 + 32;
 
-const Snapshot = struct {
+pub const Snapshot = struct {
     at_us: u64,
     longest_gap_us: u64,
     pends: u64,
 
-    fn read(source: anytype) Snapshot {
+    pub fn read(source: anytype) Snapshot {
         const stats = source.low_priority_stats();
         return .{
             .at_us = source.now_us(),
             .longest_gap_us = stats.longest_gap_us,
             .pends = stats.handled,
+        };
+    }
+};
+
+pub const Checkpoint = struct {
+    snapshot: Snapshot,
+    handled: u64,
+
+    pub fn continue_to(self: Checkpoint, end: Snapshot) Snapshot {
+        // Add the serviced pends before the checkpoint. An outstanding pend
+        // counted there is already counted as outstanding or serviced at end.
+        return .{
+            .at_us = end.at_us,
+            .longest_gap_us = @max(self.snapshot.longest_gap_us, end.longest_gap_us),
+            .pends = self.handled +| end.pends,
         };
     }
 };
@@ -30,8 +45,12 @@ pub const Window = struct {
     }
 
     pub fn close(self: *Window, source: anytype) void {
+        self.close_at(.read(source));
+    }
+
+    pub fn close_at(self: *Window, end: Snapshot) void {
         std.debug.assert(self.before != null and self.after == null);
-        self.after = .read(source);
+        self.after = end;
     }
 
     pub fn duration_us(self: Window) ?u64 {
@@ -43,6 +62,117 @@ pub const Window = struct {
         const end = self.after orelse return false;
         if (end.pends == 0) return false;
         return if (control) end.longest_gap_us >= min_control_gap_us else end.longest_gap_us <= max_gap_us;
+    }
+};
+
+// Core v6.2 Vol 4 Part E §§7.7.65.1, 7.7.65.3, 7.7.65.10 and 7.7.5.
+pub const Parameters = struct {
+    interval: u16,
+    latency: u16,
+    timeout: u16,
+
+    pub const required: Parameters = .{ .interval = 6, .latency = 0, .timeout = 10 };
+
+    fn read(data: *const [6]u8) Parameters {
+        return .{ .interval = read16(data[0..2]), .latency = read16(data[2..4]), .timeout = read16(data[4..6]) };
+    }
+
+    fn read16(data: *const [2]u8) u16 {
+        return std.mem.readInt(u16, data, .little);
+    }
+};
+
+pub const Event = struct {
+    handle: u16,
+    detail: union(enum) {
+        connected: Parameters,
+        updated: Parameters,
+        disconnected: u8,
+    },
+
+    pub fn parse(data: []const u8) ?Event {
+        if (data.len < 2 or data[1] != data.len - 2) return null;
+        switch (data[0]) {
+            0x05 => {
+                if (data.len != 6 or data[2] != 0) return null;
+                return .{ .handle = Parameters.read16(data[3..5]), .detail = .{ .disconnected = data[5] } };
+            },
+            0x3e => {
+                if (data.len < 6 or data[3] != 0) return null;
+                const detail: @FieldType(Event, "detail") = switch (data[2]) {
+                    1, 0x0a => conn: {
+                        if (data.len != (if (data[2] == 1) @as(usize, 21) else 33)) return null;
+                        break :conn .{ .connected = .read(data[data.len - 7 ..][0..6]) };
+                    },
+                    3 => update: {
+                        if (data.len != 12) return null;
+                        break :update .{ .updated = .read(data[6..12]) };
+                    },
+                    else => return null,
+                };
+                return .{ .handle = Parameters.read16(data[4..6]), .detail = detail };
+            },
+            else => return null,
+        }
+    }
+};
+
+pub const HostLink = struct {
+    handle: ?u16,
+    epoch: u32,
+};
+
+pub const Trial = struct {
+    const Connection = struct { handle: u16, epoch: u32, initial: Parameters };
+    pub const End = struct { reason: u8, own_disconnect: bool };
+    pub const Change = enum { none, opened, closed };
+
+    connection: ?Connection = null,
+    bad_parameters: ?Parameters = null,
+    end: ?End = null,
+    disconnect_sent: bool = false,
+    extra_connection: bool = false,
+
+    pub fn active(self: Trial, link: HostLink) bool {
+        const connection = self.connection orelse return false;
+        return self.end == null and link.handle == connection.handle and link.epoch == connection.epoch;
+    }
+
+    fn check(self: *Trial, tuple: Parameters) void {
+        if (self.bad_parameters == null and !std.meta.eql(tuple, Parameters.required))
+            self.bad_parameters = tuple;
+    }
+
+    /// Accept only events that the host applied to this connection epoch.
+    pub fn observe(self: *Trial, event: Event, before: HostLink, after: HostLink) Change {
+        switch (event.detail) {
+            .connected => |tuple| {
+                if (before.handle != null or after.handle != event.handle or before.epoch != after.epoch) return .none;
+                if (self.connection != null) {
+                    self.extra_connection = true;
+                    return .none;
+                }
+                self.connection = .{ .handle = event.handle, .epoch = after.epoch, .initial = tuple };
+                self.check(tuple);
+                return .opened;
+            },
+            .updated => |tuple| {
+                if (event.handle == before.handle and self.active(before) and self.active(after)) self.check(tuple);
+            },
+            .disconnected => |reason| {
+                if (event.handle != before.handle or !self.active(before) or after.handle != null or after.epoch != before.epoch +% 1)
+                    return .none;
+                // Core v6.2 Vol 1 Part F §2.22 assigns 0x16 to the local host.
+                self.end = .{ .reason = reason, .own_disconnect = self.disconnect_sent and reason == 0x16 };
+                return .closed;
+            },
+        }
+        return .none;
+    }
+
+    pub fn passes(self: Trial, control: bool) bool {
+        const end = self.end orelse return false;
+        return self.bad_parameters == null and !self.extra_connection and (control or end.own_disconnect);
     }
 };
 
@@ -122,4 +252,77 @@ test "ble_gate: the control's whole-job step shows a gap at least the step's len
     try std.testing.expect(window.after.?.longest_gap_us >= elapsed);
     try std.testing.expect(window.passes(true));
     try std.testing.expect(!window.passes(false));
+}
+
+test "ble_gate: checks legacy and enhanced connection parameters and latches a bad update" {
+    const legacy = [_]u8{ 0x3e, 19, 1, 0, 1, 0, 0, 0 } ++ @as([6]u8, @splat(0)) ++ [_]u8{ 6, 0, 0, 0, 10, 0, 0 };
+    const enhanced = [_]u8{ 0x3e, 31, 0x0a, 0, 1, 0, 1, 0 } ++ @as([18]u8, @splat(0)) ++ [_]u8{ 6, 0, 1, 0, 11, 0, 0 };
+    const idle: HostLink = .{ .handle = null, .epoch = 100 };
+    const active: HostLink = .{ .handle = 1, .epoch = 100 };
+    const ended: HostLink = .{ .handle = null, .epoch = 101 };
+
+    var trial: Trial = .{};
+    try std.testing.expectEqual(.opened, trial.observe(Event.parse(&legacy).?, idle, active));
+    try std.testing.expectEqual(Parameters.required, trial.connection.?.initial);
+    const unrelated = [_]u8{ 0x3e, 10, 3, 0, 2, 0, 7, 0, 0, 0, 10, 0 };
+    _ = trial.observe(Event.parse(&unrelated).?, active, active);
+    try std.testing.expectEqual(null, trial.bad_parameters);
+
+    const bad = [_]u8{ 0x3e, 10, 3, 0, 1, 0, 7, 0, 0, 0, 10, 0 };
+    const restored = [_]u8{ 0x3e, 10, 3, 0, 1, 0, 6, 0, 0, 0, 10, 0 };
+    _ = trial.observe(Event.parse(&bad).?, active, active);
+    _ = trial.observe(Event.parse(&restored).?, active, active);
+    try std.testing.expectEqual(@as(u16, 7), trial.bad_parameters.?.interval);
+    trial.disconnect_sent = true;
+    try std.testing.expectEqual(.closed, trial.observe(Event.parse(&.{ 5, 4, 0, 1, 0, 0x16 }).?, active, ended));
+    try std.testing.expect(!trial.passes(false));
+    try std.testing.expect(!trial.passes(true));
+
+    trial = .{};
+    try std.testing.expectEqual(.opened, trial.observe(Event.parse(&enhanced).?, idle, active));
+    _ = trial.observe(Event.parse(&restored).?, active, active);
+    try std.testing.expectEqual(Parameters{ .interval = 6, .latency = 1, .timeout = 11 }, trial.bad_parameters.?);
+}
+
+test "ble_gate: only a matching Disconnection Complete can close a trial" {
+    const idle: HostLink = .{ .handle = null, .epoch = 100 };
+    const active: HostLink = .{ .handle = 1, .epoch = 100 };
+    const ended: HostLink = .{ .handle = null, .epoch = 101 };
+    const old: HostLink = .{ .handle = 1, .epoch = 99 };
+    const connected: Event = .{ .handle = 1, .detail = .{ .connected = .required } };
+    const remote = Event.parse(&.{ 5, 4, 0, 1, 0, 8 }).?;
+    const local = Event.parse(&.{ 5, 4, 0, 1, 0, 0x16 }).?;
+    var trial: Trial = .{};
+
+    try std.testing.expectEqual(.none, trial.observe(local, old, idle));
+    try std.testing.expectEqual(null, trial.end);
+    try std.testing.expectEqual(.opened, trial.observe(connected, idle, active));
+    // An accepted send followed by a timeout or reset has no terminal event.
+    trial.disconnect_sent = true;
+    try std.testing.expect(!trial.passes(true));
+    try std.testing.expectEqual(null, Event.parse(&.{ 5, 4, 1, 1, 0, 8 }));
+    try std.testing.expectEqual(.none, trial.observe(remote, old, idle));
+    try std.testing.expectEqual(.none, trial.observe(remote, active, active));
+    try std.testing.expectEqual(.closed, trial.observe(remote, active, ended));
+    try std.testing.expectEqual(Trial.End{ .reason = 8, .own_disconnect = false }, trial.end.?);
+    try std.testing.expect(trial.passes(true));
+    try std.testing.expect(!trial.passes(false));
+
+    trial = .{};
+    try std.testing.expectEqual(.opened, trial.observe(connected, idle, active));
+    trial.disconnect_sent = true;
+    try std.testing.expectEqual(.closed, trial.observe(local, active, ended));
+    try std.testing.expect(trial.passes(false));
+}
+
+test "ble_gate: a remote end after a disconnect request counts a pending SWI5 once" {
+    const checkpoint: Checkpoint = .{
+        .snapshot = .{ .at_us = 103_000, .longest_gap_us = 102_000, .pends = 2 },
+        .handled = 1,
+    };
+    const end: Snapshot = .{ .at_us = 105_000, .longest_gap_us = 104_000, .pends = 3 };
+    try std.testing.expectEqual(
+        Snapshot{ .at_us = 105_000, .longest_gap_us = 104_000, .pends = 4 },
+        checkpoint.continue_to(end),
+    );
 }
