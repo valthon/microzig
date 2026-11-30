@@ -1,4 +1,8 @@
-//! XIAO nRF52840 Sense BLE bring-up and timing report over USB CDC.
+//! XIAO nRF52840 Sense BLE bring-up and timing report over USB CDC and RTT.
+//! Probe CRUMB stage values (after B12D): 0001 init, 0002 USB, 0003 enable,
+//! 0004 host init, 0005 advertise, 0006 accept, 0007 peripheral disconnect
+//! or stop advertising, 0008 connect, 0009 provider draws, 000A central
+//! disconnect, 000B absent scan, 000C absent disconnect, 000D report.
 const std = @import("std");
 const microzig = @import("microzig");
 const console = @import("cdc_console");
@@ -102,7 +106,9 @@ pub fn ble_entropy_observer(event: ble.EntropyEvent) void {
 }
 
 const USBD = nrf.usbd.USBD;
+const CDC = usb.drivers.CDC;
 var usb_device: USBD = undefined;
+var usb_started = false;
 var usb_controller: usb.DeviceController(.{
     .device_triple = .unspecified,
     .bcd_device = .v1_00,
@@ -117,23 +123,41 @@ var radio: ble.Ble = .{};
 var reset_reason: nrf.power.ResetReason = undefined;
 const report_capacity = 24 * 1024;
 var report: [report_capacity]u8 = undefined;
-// The failure path may have neither MPSL's crystal nor hal.time. Publish once
-// in a buffer large enough for the complete report, even with no probe attached.
-const failure_rtt = microzig.cpu.rtt.RTT(.{
+// Keep the complete report available even when no probe is attached during
+// the exercise. RTT is usable before MPSL and the USB device are ready.
+const report_rtt = microzig.cpu.rtt.RTT(.{
     .up_channels = &.{.{ .name = "Terminal", .buffer_size = report_capacity + 1, .mode = .no_block_skip }},
-    .exclusive_access = null, // Only finish() uses this channel.
+    .exclusive_access = null, // Only foreground append() writes this channel.
     .linker_section = ".bss",
 });
 var report_len: usize = 0;
+var report_offset: usize = 0;
+var report_generation: u32 = 0;
 var passed: u8 = 0;
 var failed: u8 = 0;
+
+const Stage = enum(u16) {
+    init = 0x01,
+    usb = 0x02,
+    enable = 0x03,
+    host_init = 0x04,
+    advertise = 0x05,
+    accept = 0x06,
+    peripheral_disconnect = 0x07,
+    connect = 0x08,
+    provider_draws = 0x09,
+    central_disconnect = 0x0a,
+    absent_scan = 0x0b,
+    absent_disconnect = 0x0c,
+    report = 0x0d,
+};
 
 pub fn init() void {
     demcr.modify_one("trcena", true);
     dwt_cyccnt.write_raw(0);
     dwt_ctrl.modify_one("cyccntena", true);
     reset_reason = board.arm_bootloader_fallback(20_000);
-    board.mark(1);
+    board.mark(@backingInt(Stage.init));
     nrf.init();
     board.init();
 }
@@ -141,6 +165,50 @@ pub fn init() void {
 fn append(comptime fmt: []const u8, args: anytype) void {
     const line = std.fmt.bufPrint(report[report_len..], fmt, args) catch @panic("BLE self-test report overflow");
     report_len += line.len;
+    _ = report_rtt.write(0, line);
+    if (usb_started) {
+        if (console.serial(&usb_device, &usb_controller)) |cdc| _ = write_report(cdc);
+    }
+}
+
+fn begin(stage: Stage) void {
+    board.mark(@backingInt(stage));
+    append("SELFTEST ble stage={s}\r\n", .{@tagName(stage)});
+}
+
+// The report owns all unsent bytes. Submit at most one write and flush
+// attempt per call so a detached or slow CDC reader cannot stall a step.
+fn write_report(cdc: *CDC.Runtime) bool {
+    if (report_offset < report_len)
+        report_offset += cdc.write(report[report_offset..report_len]);
+    return cdc.flush() and report_offset == report_len and usb_device.is_connected();
+}
+
+fn poll_io() ?*CDC.Runtime {
+    radio.service();
+    if (!usb_started) return null;
+    console.poll(&usb_device, &usb_controller);
+    const generation = usb_device.get_configuration_generation();
+    if (report_generation != generation) {
+        report_generation = generation;
+        report_offset = 0;
+    }
+    return console.serial(&usb_device, &usb_controller);
+}
+
+fn service_io() void {
+    if (poll_io()) |cdc| _ = write_report(cdc);
+}
+
+fn await_usb() error{Timeout}!void {
+    const deadline = nrf.time.get_time_since_boot().to_us() + 10_000_000;
+    while (nrf.time.get_time_since_boot().to_us() < deadline) {
+        if (poll_io()) |cdc| {
+            _ = write_report(cdc);
+            return;
+        }
+    }
+    return error.Timeout;
 }
 
 fn check(name: []const u8, result: anyerror!void) void {
@@ -155,6 +223,8 @@ fn check(name: []const u8, result: anyerror!void) void {
 }
 
 pub fn main() void {
+    report_rtt.init();
+    begin(.init);
     // nRF52840 PS v1.11, POWER RESETREAS.
     append("SELFTEST ble reset_reason=0x{x}\r\n", .{@as(u32, @bitCast(reset_reason))});
     const radio_init = radio.init(.crystal);
@@ -163,31 +233,32 @@ pub fn main() void {
     // nRF52840 PS v1.11, CLOCK LFCLKSTAT.
     const clock = microzig.chip.peripherals.CLOCK.LFCLKSTAT.read();
     append("SELFTEST ble LFCLKSTAT=0x{x}\r\n", .{@as(u32, @bitCast(clock))});
-    radio_init catch {
-        board.mark(0x10);
-        finish(false);
-    };
+    radio_init catch finish();
     check("lfclk_crystal", if (clock.STATE == .Running and clock.SRC == .Xtal) {} else error.UnexpectedLfclk);
 
-    usb_device = USBD.init() catch |err| {
+    begin(.usb);
+    if (USBD.init()) |device| {
+        usb_device = device;
+        usb_started = true;
+        check("usb", await_usb());
+    } else |err| {
         check("usb", err);
-        board.mark(0x11);
-        finish(false);
-    };
-    check("usb", {});
+    }
 
+    begin(.enable);
     if (radio.enable()) |_| {
         check("enable", {});
         exercise();
     } else |err| {
         check("enable", err);
     }
-    finish(true);
+    finish();
 }
 
 const host_step_limit_ms = 10_000;
 
 fn exercise() void {
+    begin(.host_init);
     const transport = radio.transport();
     var link: BoundedTransport = .{ .inner = transport, .cutoff = transport.now_ms() + host_step_limit_ms };
     var h = host.Host.init(link.interface());
@@ -201,37 +272,50 @@ fn exercise() void {
     };
     check("host_init", {});
 
+    begin(.advertise);
     link.limit(host_step_limit_ms);
     h.advertise("MZ-nRF") catch |err| {
         check("advertise", err);
         return;
     };
     check("advertise", {});
-    link.limit(host_step_limit_ms);
+
+    begin(.accept);
+    link.limit(8_000);
     check("accept", await_connection(&h, &link));
-    link.limit(host_step_limit_ms);
-    if (h.connection != null) {
-        h.disconnect() catch |err| {
-            check("peripheral_disconnect", err);
-            return;
-        };
-        check("peripheral_disconnect", {});
-    } else {
+
+    begin(.peripheral_disconnect);
+    if (h.connection == null) {
+        link.limit(host_step_limit_ms);
         h.stop_advertising() catch |err| {
             check("stop_advertising", err);
             return;
         };
         check("stop_advertising", {});
     }
+    // The stop command can dispatch a connection that raced with the
+    // accept deadline. Check again before moving to the central exercise.
+    if (h.connection != null) {
+        link.limit(host_step_limit_ms);
+        h.disconnect() catch |err| {
+            check("peripheral_disconnect", err);
+            return;
+        };
+        check("peripheral_disconnect", {});
+    }
 
+    begin(.connect);
     if (link.connect_named(&h, "MZ-C6", 6_000, null)) |_| {
         check("connect_named", {});
+        begin(.provider_draws);
         check("provider_draws", exercise_provider(&link));
+        begin(.central_disconnect);
         link.limit(host_step_limit_ms);
         check("central_disconnect", h.disconnect());
     } else |err| {
         check("connect_named", err);
     }
+    begin(.absent_scan);
     if (h.connection == null) {
         var scan: AbsentScan = .{ .host = &h };
         const result = link.connect_named(&h, "MZ-E1-absent", AbsentScan.duration_ms, &scan);
@@ -241,6 +325,7 @@ fn exercise() void {
         });
         if (result) |_| {
             check("absent_name", error.UnexpectedConnection);
+            begin(.absent_disconnect);
             link.limit(host_step_limit_ms);
             check("absent_disconnect", h.disconnect());
         } else |err| {
@@ -256,11 +341,9 @@ fn exercise() void {
 }
 
 fn await_connection(h: *host.Host, link: *const BoundedTransport) host.Error!void {
-    const deadline = link.inner.now_ms() + 8_000;
     while (h.connection == null) {
-        if (link.inner.now_ms() >= deadline) return error.Timeout;
+        if (link.inner.now_ms() >= link.cutoff) return error.Timeout;
         h.poll(2) catch |err| if (err != error.Timeout) return err;
-        console.poll(&usb_device, &usb_controller);
     }
 }
 
@@ -347,22 +430,27 @@ const BoundedTransport = struct {
 
     fn receive(ctx: *anyopaque, timeout_ms: u32) Transport.Error!Transport.Packet {
         const self = context(ctx);
-        // The inner transport also services MPSL while polling, but its
-        // command-reply fast path returns before that poll.
-        radio.service();
-        const remaining = self.cutoff -| self.inner.now_ms();
-        if (remaining == 0) return error.TransportFailed;
-        return self.inner.receive(@intCast(@min(remaining, timeout_ms))) catch |err| {
-            if (err == error.Timeout) {
-                if (self.absent_scan) |scan| {
-                    // Host.wait tests its deadline against the clock sample
-                    // taken before receive, after receive has returned idle.
-                    if (scan.scanning() and scan.last_now - scan.started_at.? >= AbsentScan.duration_ms)
-                        scan.deadline_reached = true;
-                }
+        const deadline = self.inner.now_ms() + timeout_ms;
+        while (true) {
+            // Only the wrapper waits. Even an idle controller must leave time
+            // for USB, and the inner reply fast path bypasses MPSL service.
+            service_io();
+            if (self.inner.now_ms() >= self.cutoff) return error.TransportFailed;
+            if (self.inner.receive(0)) |packet| return packet else |err| {
+                if (err != error.Timeout) return err;
             }
-            return err;
-        };
+            const now = self.inner.now_ms();
+            // A hard step cutoff must escape even the host's receive-driven
+            // deadline and drain loops, which treat Timeout as normal idle.
+            if (now >= self.cutoff) return error.TransportFailed;
+            if (now >= deadline) break;
+        }
+        if (self.absent_scan) |scan| {
+            // Host.wait judges idle using the clock sample before receive.
+            if (scan.scanning() and scan.last_now - scan.started_at.? >= AbsentScan.duration_ms)
+                scan.deadline_reached = true;
+        }
+        return error.Timeout;
     }
 
     fn now_ms(ctx: *anyopaque) u64 {
@@ -386,8 +474,7 @@ fn exercise_provider(link: *const BoundedTransport) error{ CryptoFailed, Timeout
     defer crypto.cancel();
     const deadline = link.inner.now_ms() + 2_000;
     while (link.inner.now_ms() < deadline) {
-        radio.service();
-        console.poll(&usb_device, &usb_controller);
+        service_io();
         if (try crypto.step()) |value| {
             var key = value.key_pair;
             std.crypto.secureZero(u8, &key.private);
@@ -397,13 +484,14 @@ fn exercise_provider(link: *const BoundedTransport) error{ CryptoFailed, Timeout
     return error.Timeout;
 }
 
-fn finish(usb_ready: bool) noreturn {
+fn finish() noreturn {
+    begin(.report);
     capture_sections = false;
     capture_entropy = false;
     const stats = radio.low_priority_stats();
     append("SELFTEST ble SWI5_service_max_gap_us={d} samples={d}\r\n", .{ stats.longest_gap_us, stats.handled });
     while (entropy_log.pop()) |event| {
-        radio.service();
+        service_io();
         switch (event) {
             .rand_poll => |size| append("SELFTEST ble rand_poll requested={d}\r\n", .{size}),
             .provider_draw => |draw| append("SELFTEST ble provider_draw requested={d} fill={d}\r\n", .{ draw.requested, draw.available }),
@@ -422,15 +510,7 @@ fn finish(usb_ready: bool) noreturn {
     check("entropy_trace", entropy_result);
     report_sites();
     append("SELFTEST ble DONE pass={d} fail={d}\r\n", .{ passed, failed });
-    if (usb_ready) {
-        board.mark(3);
-        serve_report();
-    }
-    failure_rtt.init();
-    _ = failure_rtt.write(0, report[0..report_len]);
-    // Leave the report available until the watchdog resets. USB init can fail
-    // with MPSL running, so poll service here as in the CDC report loop.
-    while (true) radio.service();
+    serve_report();
 }
 
 fn report_sites() void {
@@ -456,26 +536,25 @@ fn report_sites() void {
 fn serve_report() noreturn {
     var lines: console.Lines = .{};
     var rx: [64]u8 = undefined;
-    var offset: usize = 0;
-    var repeat_at: u64 = 0;
+    var repeat_at: ?u64 = null;
     while (true) {
-        radio.service();
-        console.poll(&usb_device, &usb_controller);
-        const generation = usb_device.get_configuration_generation();
-        if (generation != lines.configuration_generation) {
-            lines.sync_configuration(generation);
-            offset = 0;
-            repeat_at = 0;
+        const cdc = poll_io() orelse continue;
+        if (report_generation != lines.configuration_generation) {
+            lines.sync_configuration(report_generation);
+            repeat_at = null;
         }
-        const cdc = console.serial(&usb_device, &usb_controller) orelse continue;
-        board.feed_bootloader_fallback();
         const now = nrf.time.get_time_since_boot().to_us();
-        if (now >= repeat_at) {
-            offset += cdc.write(report[offset..report_len]);
-            if (offset == report_len and cdc.flush()) {
-                offset = 0;
-                repeat_at = now + 2_000_000;
+        if (repeat_at) |at| {
+            if (now >= at) {
+                report_offset = 0;
+                repeat_at = null;
             }
+        }
+        if (repeat_at == null and write_report(cdc)) {
+            // A complete report submission counts as progress. A host that
+            // never takes the pending data leaves the watchdog to expire.
+            board.feed_bootloader_fallback();
+            repeat_at = now + 2_000_000;
         }
         for (rx[0..cdc.read(&rx)]) |byte| {
             const line = lines.push(byte) orelse continue;
