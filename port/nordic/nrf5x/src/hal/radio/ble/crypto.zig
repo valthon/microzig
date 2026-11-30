@@ -69,35 +69,29 @@ fn ProviderWith(comptime Pool: type) type {
 
             const unit = self.job.work.next_unit.?;
             self.unit = unit;
-            var source: ?p256.Entropy = null;
-            if (unit == .draw) {
+            const point = (if (unit == .draw) draw: {
                 const pool = self.pool orelse return error.CryptoFailed;
-                const now = pool.now_us();
-                if (self.job.draw_deadline) |deadline| {
-                    if (now >= deadline) return error.CryptoFailed;
-                } else {
-                    self.job.draw_deadline = now +| entropy.wait_budget_us(@sizeOf(p256.Scalar));
-                }
-                source = .{ .context = pool, .take = take_candidate };
-            }
-
-            const point = (self.job.work.step(source) catch return error.CryptoFailed) orelse return null;
+                var candidate: p256.Scalar = undefined;
+                const ready = pool.take_whole(&candidate, &self.job.draw_deadline) catch return error.CryptoFailed;
+                if (!ready) return null;
+                defer std.crypto.secureZero(u8, &candidate);
+                break :draw self.job.work.step(.{ .context = &candidate, .take = read_candidate });
+            } else self.job.work.step(null)) catch return error.CryptoFailed;
+            const coordinates = point orelse return null;
             const result: SMP_Crypto.Result = switch (self.job.kind) {
                 .key_pair => .{ .key_pair = .{
-                    .public = .{ .x = point.x, .y = point.y },
+                    .public = .{ .x = coordinates.x, .y = coordinates.y },
                     .private = self.job.work.scalar,
                 } },
-                .dh => .{ .dh = point.x },
+                .dh => .{ .dh = coordinates.x },
             };
             self.clear_job();
             return result;
         }
 
-        fn take_candidate(ctx: ?*anyopaque) ?p256.Scalar {
-            const pool: *Pool = @ptrCast(@alignCast(ctx.?));
-            var candidate: p256.Scalar = undefined;
-            defer std.crypto.secureZero(u8, &candidate);
-            return if (pool.take_whole(&candidate)) candidate else null;
+        fn read_candidate(ctx: ?*anyopaque) ?p256.Scalar {
+            const candidate: *const p256.Scalar = @ptrCast(@alignCast(ctx.?));
+            return candidate.*;
         }
 
         fn cancel(ctx: *anyopaque) void {
@@ -140,6 +134,27 @@ test "entropy: random_fn past its deadline returns CryptoFailed" {
     try std.testing.expectError(error.CryptoFailed, provider.interface().random(&out));
     try std.testing.expectEqual(@as(u64, 3969), pool.regs.clock_us);
     try std.testing.expectEqual(resets, entropy.reset_count_for_test());
+    try std.testing.expectEqualSlices(u8, &.{ 7, 0xff }, &out);
+}
+
+test "entropy: random_fn fails when the final byte arrives after the deadline" {
+    var pool: entropy.TestPool = .{};
+    pool.start();
+    entropy.feed_byte(&pool, 7);
+    const one_byte_deadline_us = 3968;
+    pool.regs.tick_us = one_byte_deadline_us - 1;
+    pool.regs.late_byte = .{ .before_us = one_byte_deadline_us - 1, .value = 8 };
+    var provider: TestProvider = .{ .pool = &pool };
+    var out: [2]u8 = @splat(0xff);
+    const resets = entropy.reset_count_for_test();
+
+    try std.testing.expectError(error.CryptoFailed, provider.interface().random(&out));
+
+    try std.testing.expectEqual(@as(usize, 1), pool.regs.late_injections);
+    try std.testing.expectEqual(@as(usize, 2), pool.regs.clock_reads);
+    try std.testing.expectEqual(resets, entropy.reset_count_for_test());
+    try std.testing.expectEqual(@as(u32, 2), pool.head);
+    try std.testing.expectEqual(@as(u32, 1), pool.tail);
     try std.testing.expectEqualSlices(u8, &.{ 7, 0xff }, &out);
 }
 
@@ -211,6 +226,28 @@ test "crypto: short pool makes the draw step return without a unit, and the dead
     pool.regs.clock_us = 163_488;
     try std.testing.expectError(error.CryptoFailed, crypto.step());
     try std.testing.expectEqual(.draw, provider.last_unit());
+    try std.testing.expectEqual(@as(u32, 0), pool.tail);
+    try expect_wiped(&provider);
+}
+
+test "crypto: the draw fails when the final candidate byte arrives after the deadline" {
+    var pool: entropy.TestPool = .{};
+    pool.start();
+    for (0..31) |_| entropy.feed_byte(&pool, 0);
+    var provider: TestProvider = .{ .pool = &pool };
+    const crypto = provider.interface();
+    try crypto.start(.key_pair);
+    try std.testing.expectEqual(null, try crypto.step());
+    const draw_deadline_us = 63_488;
+    pool.regs.clock_us = draw_deadline_us - 1;
+    pool.regs.late_byte = .{ .before_us = draw_deadline_us - 1, .value = 1 };
+
+    try std.testing.expectError(error.CryptoFailed, crypto.step());
+
+    try std.testing.expectEqual(@as(usize, 1), pool.regs.late_injections);
+    try std.testing.expectEqual(@as(usize, 2), pool.regs.clock_reads);
+    try std.testing.expectEqual(.draw, provider.last_unit());
+    try std.testing.expectEqual(@as(u32, 32), pool.head);
     try std.testing.expectEqual(@as(u32, 0), pool.tail);
     try expect_wiped(&provider);
 }

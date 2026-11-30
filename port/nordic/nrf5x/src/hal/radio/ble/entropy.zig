@@ -14,7 +14,7 @@ fn slot(counter: u32) usize {
     return counter % pool_size;
 }
 
-pub fn wait_budget_us(missing: usize) u64 {
+fn wait_budget_us(missing: usize) u64 {
     // nRF52840 PS v1.11 §6.21, typical t_RNG,START and t_RNG,BC.
     return 16 *| (128 +| (120 *| @as(u64, missing)));
 }
@@ -32,7 +32,7 @@ fn PoolWith(comptime Registers: type) type {
         /// Init step 7, after routing the owner and configuring the IRQ priority.
         pub fn start(self: *Self) void {
             self.regs.enable_bias_correction();
-            self.regs.clear_event();
+            self.clear_event();
             self.regs.clear_pending();
             self.regs.enable_event_interrupt();
             self.regs.enable_irq();
@@ -44,9 +44,7 @@ fn PoolWith(comptime Registers: type) type {
             const self = owner orelse return Registers.reset(null);
             if (!self.regs.event_ready()) return;
             const byte = self.regs.read_value();
-            self.regs.clear_event();
-            // nrfx nrf_event_readback: complete the event clear before returning.
-            _ = self.regs.event_ready();
+            self.clear_event();
 
             const head = @atomicLoad(u32, &self.head, .monotonic);
             const tail = @atomicLoad(u32, &self.tail, .acquire);
@@ -58,19 +56,22 @@ fn PoolWith(comptime Registers: type) type {
             @atomicStore(u32, &self.head, head +% 1, .release);
         }
 
-        pub fn now_us(self: *Self) u64 {
-            return self.regs.now_us();
+        fn clear_event(self: *Self) void {
+            self.regs.clear_event();
+            // nrfx nrf_event_readback: complete the clear on the peripheral bus.
+            _ = self.regs.event_ready();
         }
 
         /// Fill the request in order, waiting only for bytes missing on the first take.
         /// A timeout can leave a prefix written.
         pub fn take(self: *Self, out: []u8) error{Timeout}!void {
-            var taken = self.take_once(out, .partial);
+            var taken = self.take_once(self.sample_head(), out, .partial);
             if (taken == out.len) return;
-            const deadline = self.now_us() +| wait_budget_us(out.len - taken);
+            const deadline = self.regs.now_us() +| wait_budget_us(out.len - taken);
             while (taken < out.len) {
-                if (self.now_us() >= deadline) return error.Timeout;
-                taken += self.take_once(out[taken..], .partial);
+                const head = self.sample_head();
+                if (self.regs.now_us() >= deadline) return error.Timeout;
+                taken += self.take_once(head, out[taken..], .partial);
             }
         }
 
@@ -80,15 +81,26 @@ fn PoolWith(comptime Registers: type) type {
             self.take(out) catch Registers.reset(&self.regs);
         }
 
-        /// Leave the output and tail alone if the pool is short.
-        pub fn take_whole(self: *Self, out: []u8) bool {
-            return self.take_once(out, .whole) == out.len;
+        /// Try a whole draw without waiting. The first attempt sets its deadline.
+        /// An expired or short draw leaves the output and tail alone.
+        pub fn take_whole(self: *Self, out: []u8, deadline: *?u64) error{Timeout}!bool {
+            const head = self.sample_head();
+            const now = self.regs.now_us();
+            if (deadline.* == null) deadline.* = now +| wait_budget_us(out.len);
+            if (now >= deadline.*.?) return error.Timeout;
+            return self.take_once(head, out, .whole) == out.len;
         }
 
         const TakeMode = enum { partial, whole };
 
-        fn take_once(self: *Self, out: []u8, mode: TakeMode) usize {
+        // Timed callers check the clock after this load and consume only this snapshot.
+        fn sample_head(self: *Self) u32 {
             const head = @atomicLoad(u32, &self.head, .acquire);
+            if (Registers == FakeRng) self.regs.after_head_sample(self);
+            return head;
+        }
+
+        fn take_once(self: *Self, head: u32, out: []u8, mode: TakeMode) usize {
             const tail = @atomicLoad(u32, &self.tail, .monotonic);
             const available = fill_level(head, tail);
             const count = if (mode == .whole and available < out.len) 0 else @min(available, out.len);
@@ -180,6 +192,8 @@ const FakeRng = struct {
     clock_us: u64 = 0,
     tick_us: u64 = 0,
     refill_pool: ?*TestPool = null,
+    late_byte: ?struct { before_us: u64, value: u8 } = null,
+    late_injections: usize = 0,
     hook: ?Boundary = null,
     injections: usize = 0,
     injected_tail: u32 = 0,
@@ -255,6 +269,16 @@ const FakeRng = struct {
         }
     }
 
+    fn after_head_sample(self: *FakeRng, pool: *TestPool) void {
+        const late = self.late_byte orelse return;
+        if (self.clock_us != late.before_us) return;
+        self.late_byte = null;
+        // Model an interrupt after the snapshot that publishes a byte past expiry.
+        self.clock_us += 2;
+        self.late_injections += 1;
+        feed_byte(pool, late.value);
+    }
+
     fn inject(self: *FakeRng, pool: *TestPool, boundary: Boundary) void {
         if (self.hook != boundary) return;
         self.hook = null;
@@ -288,7 +312,7 @@ test "entropy: refill and drain" {
     try std.testing.expectEqual(@as(u8, 6), pool.regs.init_steps);
     fill_for_test(&pool);
     var out: [pool_size]u8 = undefined;
-    try std.testing.expect(pool.take_whole(&out));
+    try pool.take(&out);
     for (out, 0..) |byte, i| try std.testing.expectEqual(i, byte);
     try std.testing.expectEqual(@as(u32, pool_size - 2), pool.tail);
     try std.testing.expectEqual(pool.head, pool.tail);
@@ -327,6 +351,26 @@ test "entropy: rand_poll past its deadline resets" {
     try std.testing.expectEqualSlices(u8, &.{ 5, 0xff }, &out);
 }
 
+test "entropy: rand_poll resets when the final byte arrives after the deadline" {
+    var pool: TestPool = .{};
+    pool.start();
+    feed_byte(&pool, 5);
+    const one_byte_deadline_us = 3968;
+    pool.regs.tick_us = one_byte_deadline_us - 1;
+    pool.regs.late_byte = .{ .before_us = one_byte_deadline_us - 1, .value = 6 };
+    const before = FakeRng.reset_calls;
+    var out: [2]u8 = @splat(0xff);
+
+    TestPool.rand_poll(&pool, &out);
+
+    try std.testing.expectEqual(@as(usize, 1), pool.regs.late_injections);
+    try std.testing.expectEqual(@as(usize, 2), pool.regs.clock_reads);
+    try std.testing.expectEqual(before.owned + 1, FakeRng.reset_calls.owned);
+    try std.testing.expectEqual(@as(u32, 2), pool.head);
+    try std.testing.expectEqual(@as(u32, 1), pool.tail);
+    try std.testing.expectEqualSlices(u8, &.{ 5, 0xff }, &out);
+}
+
 test "entropy: RNG interrupt without an owner resets once" {
     const before = FakeRng.reset_calls;
     TestPool.rng_interrupt(null);
@@ -349,7 +393,7 @@ fn test_tail_store_race(boundary: FakeRng.Boundary, expected_tail: u32) !void {
     fill_for_test(&pool);
     pool.regs.hook = boundary;
     var first: [1]u8 = undefined;
-    try std.testing.expect(pool.take_whole(&first));
+    try pool.take(&first);
     try std.testing.expectEqual(@as(u8, 0), first[0]);
     try std.testing.expectEqual(@as(usize, 1), pool.regs.injections);
     try std.testing.expectEqual(expected_tail, pool.regs.injected_tail);
@@ -393,4 +437,19 @@ test "entropy: entry with EVENTS_VALRDY clear stores nothing" {
     try std.testing.expectEqual(@as(usize, 1), pool.regs.value_reads);
     try std.testing.expectEqual(@as(usize, 1), pool.regs.clear_readbacks);
     try std.testing.expectEqual(@as(u32, 1), pool.head);
+}
+
+test "entropy: start clears a prelatched byte before receiving a fresh byte" {
+    var pool: TestPool = .{ .regs = .{ .event = true, .value = 0xee } };
+    pool.start();
+    try std.testing.expect(!pool.regs.event);
+    try std.testing.expectEqual(@as(usize, 1), pool.regs.clear_readbacks);
+    try std.testing.expectEqual(@as(usize, 0), pool.regs.value_reads);
+    try std.testing.expectEqual(@as(u32, 0), pool.head);
+
+    feed_byte(&pool, 0xab);
+    try std.testing.expectEqual(@as(u32, 1), pool.head);
+    var out: [1]u8 = undefined;
+    try pool.take(&out);
+    try std.testing.expectEqual(@as(u8, 0xab), out[0]);
 }
