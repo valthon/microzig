@@ -32,6 +32,7 @@ pub fn build(b: *std.Build) void {
     if (ble_scan_seconds == 0 or ble_scan_seconds > 3600) @panic("ble_scan_seconds must be in 1..3600");
     const antenna = b.option(Antenna, "antenna", "Antenna the XIAO ESP32C6 radio examples select (default internal)") orelse .internal;
     const coex_ble_first = b.option(bool, "coex_ble_first", "selftest_coex_wifi_ble: start BLE before Wi-Fi (default Wi-Fi first)") orelse false;
+    const gate_peer_central = b.option(bool, "ble_gate_peer_central", "Run the pairing gate peer as central (run 2)") orelse false;
     const smp_role = b.option(SmpRole, "smp_role", "SMP self-test role (default auto)") orelse .auto;
     const smp_method = b.option(SmpMethod, "smp_method", "SMP self-test pairing method (default just_works)") orelse .just_works;
     const smp_peer_text = b.option([]const u8, "smp_peer_address", "SMP peer public address (aa:bb:cc:dd:ee:ff)");
@@ -314,6 +315,7 @@ pub fn build(b: *std.Build) void {
             .lwip = true,
         } },
         .{ .name = "selftest_ble_hci", .file = "src/selftest_ble_hci.zig", .chips = &.{.esp32_c6}, .features = .{ .image_boot_only = true } },
+        .{ .name = "selftest_ble_gate_peer", .file = "src/selftest_ble_gate_peer.zig", .chips = &.{.esp32_c6}, .features = .{ .image_boot_only = true } },
         .{ .name = "selftest_ble_smp", .file = "src/selftest_ble_smp.zig", .chips = &.{.esp32_c6}, .features = .{ .image_boot_only = true } },
         .{ .name = "ble_scan", .file = "src/ble_scan.zig", .chips = &.{.esp32_c6}, .ble_options = true, .features = .{ .image_boot_only = true } },
         .{ .name = "ble_peripheral", .file = "src/ble_peripheral.zig", .chips = &.{.esp32_c6}, .ble_options = true, .features = .{ .image_boot_only = true } },
@@ -446,6 +448,11 @@ pub fn build(b: *std.Build) void {
                 const options = b.addOptions();
                 options.addOption(bool, "ble_first", coex_ble_first);
                 fw.exe.root_module.addOptions("coex_options", options);
+            }
+            if (std.mem.eql(u8, example.name, "selftest_ble_gate_peer")) {
+                const options = b.addOptions();
+                options.addOption(bool, "central", gate_peer_central);
+                fw.exe.root_module.addOptions("ble_gate_options", options);
             }
             if (std.mem.eql(u8, example.name, "selftest_ble_smp")) {
                 const options = b.addOptions();
