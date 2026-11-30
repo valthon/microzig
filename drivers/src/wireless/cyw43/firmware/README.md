@@ -20,4 +20,6 @@ Licensed under the [Infineon Permissive Binary License](./LICENSE-permissive-bin
 
   [1.035957] debug (cyw43_chip): 000000.055 wl0: Broadcom BCM43439 802.11 Wireless Controller 7.95.61 (abcd531 CY)
 
-* The Pico SDK and Embassy use a slightly older version of the CYW-43439 firmware. For development purposes, please use the older version to match the Embassy driver code, which is used as a reference.
+* The cyw43439 driver (`drivers/src/wireless/cyw43439`) loads 7.95.88: as a WPA3-SAE access
+  point, the chip does not complete SAE on 7.95.61. The older cyw43 driver
+  (`drivers/src/wireless/cyw43`) loads 7.95.61, the version embassy-rs ships.

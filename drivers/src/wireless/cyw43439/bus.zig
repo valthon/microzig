@@ -46,7 +46,7 @@ pub fn init(self: *Self) !void {
                 break :out;
             self.sleep_ms(2);
         }
-        log.err("ro register first read unexpected value: {x}", .{val});
+        log.warn("ro register first read unexpected value: {x}", .{val});
         return error.Cyw43RoTestReadFailed;
     }
 
@@ -56,7 +56,7 @@ pub fn init(self: *Self) !void {
         self.write_swapped(.bus, reg.test_read_write, test_rw_value);
         const val = self.read_swapped(.bus, reg.test_read_write);
         if (val != test_rw_value) {
-            log.err("rw register first read unexpected value: {x}", .{val});
+            log.warn("rw register first read unexpected value: {x}", .{val});
             return error.Cyw43RwTestReadFailed;
         }
     }
@@ -86,13 +86,13 @@ pub fn init(self: *Self) !void {
     {
         const ro_val = self.read_int(u32, .bus, reg.test_read_only);
         if (ro_val != reg.test_read_only_content) {
-            log.err("ro register second read unexpected value: {x}", .{ro_val});
+            log.warn("ro register second read unexpected value: {x}", .{ro_val});
             return error.Cyw43SecondTestReadFailed;
         }
 
         const rw_val = self.read_int(u32, .bus, reg.test_read_write);
         if (rw_val != test_rw_value) {
-            log.err("rw register second read unexpected value: {x}", .{rw_val});
+            log.warn("rw register second read unexpected value: {x}", .{rw_val});
             return error.Cyw43SecondTestReadFailed;
         }
     }
@@ -383,6 +383,7 @@ pub const backplane = struct {
     pub const address_low: u32 = 0x1000A;
     pub const address_mid: u32 = 0x1000B;
     pub const address_high: u32 = 0x1000C;
+    pub const frame_control: u32 = 0x1000D;
     pub const chip_clock_csr: u32 = 0x1000E;
     pub const pull_up: u32 = 0x1000F;
     pub const sleep_csr: u32 = 0x1001F;
