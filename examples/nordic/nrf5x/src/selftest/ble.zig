@@ -185,9 +185,10 @@ pub fn main() void {
     finish(true);
 }
 
+const host_step_limit_ms = 10_000;
+
 fn exercise() void {
     const transport = radio.transport();
-    const host_step_limit_ms = 10_000;
     var link: BoundedTransport = .{ .inner = transport, .cutoff = transport.now_ms() + host_step_limit_ms };
     var h = host.Host.init(link.interface());
     h.identity = .{ .random_static = ble.static_address() catch |err| {
@@ -220,9 +221,10 @@ fn exercise() void {
             check("stop_advertising", err);
             return;
         };
+        check("stop_advertising", {});
     }
 
-    if (link.connect_named(&h, "MZ-C6", 6_000)) |_| {
+    if (link.connect_named(&h, "MZ-C6", 6_000, null)) |_| {
         check("connect_named", {});
         check("provider_draws", exercise_provider(&link));
         link.limit(host_step_limit_ms);
@@ -231,17 +233,11 @@ fn exercise() void {
         check("connect_named", err);
     }
     if (h.connection == null) {
-        const start = link.inner.now_ms();
         var scan: AbsentScan = .{ .host = &h };
-        link.absent_scan = &scan;
-        h.on_advertisement = AbsentScan.advertisement;
-        h.advertisement_context = &scan;
-        const result = link.connect_named(&h, "MZ-E1-absent", AbsentScan.duration_ms);
-        link.absent_scan = null;
-        h.on_advertisement = null;
-        h.advertisement_context = null;
-        append("SELFTEST ble absent_name_elapsed_ms={d} reports={d} deadline={any}\r\n", .{
-            link.inner.now_ms() - start, scan.reports, scan.deadline_reached,
+        const result = link.connect_named(&h, "MZ-E1-absent", AbsentScan.duration_ms, &scan);
+        const elapsed = if (scan.started_at) |start| link.inner.now_ms() - start else null;
+        append("SELFTEST ble absent_name_elapsed_ms={?d} reports={d} deadline={any}\r\n", .{
+            elapsed, scan.reports, scan.deadline_reached,
         });
         if (result) |_| {
             check("absent_name", error.UnexpectedConnection);
@@ -272,7 +268,7 @@ const AbsentScan = struct {
     const duration_ms = 750;
 
     host: *const host.Host,
-    deadline: ?u64 = null,
+    started_at: ?u64 = null,
     last_now: u64 = 0,
     deadline_reached: bool = false,
     reports: u32 = 0,
@@ -300,8 +296,31 @@ const BoundedTransport = struct {
         self.cutoff = self.inner.now_ms() + timeout_ms;
     }
 
-    fn connect_named(self: *BoundedTransport, h: *host.Host, name: []const u8, timeout_ms: u32) host.Error!void {
+    fn connect_named(self: *BoundedTransport, h: *host.Host, name: []const u8, timeout_ms: u32, observation: ?*AbsentScan) host.Error!void {
+        // The nRF transport puts command replies ahead of queued events.
+        // Confirm scan-off and dispatch everything through the host before
+        // installing a name filter or counting reports for the next scan.
+        self.limit(host_step_limit_ms);
+        try h.scan(false); // Core v6.2 Vol 4 Part E §7.8.11 permits disabling an idle scan.
+        while (true) {
+            h.poll(0) catch |err| switch (err) {
+                error.Timeout => break,
+                error.InvalidPacket => continue, // The packet was consumed.
+                else => return err,
+            };
+        }
+
         self.limit(timeout_ms + 1_000);
+        self.absent_scan = observation;
+        if (observation) |scan| {
+            h.on_advertisement = AbsentScan.advertisement;
+            h.advertisement_context = scan;
+        }
+        defer if (observation != null) {
+            self.absent_scan = null;
+            h.on_advertisement = null;
+            h.advertisement_context = null;
+        };
         return h.connect_named(name, timeout_ms, .default);
     }
 
@@ -328,6 +347,9 @@ const BoundedTransport = struct {
 
     fn receive(ctx: *anyopaque, timeout_ms: u32) Transport.Error!Transport.Packet {
         const self = context(ctx);
+        // The inner transport also services MPSL while polling, but its
+        // command-reply fast path returns before that poll.
+        radio.service();
         const remaining = self.cutoff -| self.inner.now_ms();
         if (remaining == 0) return error.TransportFailed;
         return self.inner.receive(@intCast(@min(remaining, timeout_ms))) catch |err| {
@@ -335,7 +357,7 @@ const BoundedTransport = struct {
                 if (self.absent_scan) |scan| {
                     // Host.wait tests its deadline against the clock sample
                     // taken before receive, after receive has returned idle.
-                    if (scan.scanning() and scan.last_now >= scan.deadline.?)
+                    if (scan.scanning() and scan.last_now - scan.started_at.? >= AbsentScan.duration_ms)
                         scan.deadline_reached = true;
                 }
             }
@@ -348,7 +370,7 @@ const BoundedTransport = struct {
         const now = self.inner.now_ms();
         if (self.absent_scan) |scan| {
             // The first host clock read in connect_named starts its deadline.
-            if (scan.deadline == null) scan.deadline = now + AbsentScan.duration_ms;
+            if (scan.started_at == null) scan.started_at = now;
             scan.last_now = now;
         }
         return now;
@@ -380,10 +402,13 @@ fn finish(usb_ready: bool) noreturn {
     capture_entropy = false;
     const stats = radio.low_priority_stats();
     append("SELFTEST ble SWI5_service_max_gap_us={d} samples={d}\r\n", .{ stats.longest_gap_us, stats.handled });
-    while (entropy_log.pop()) |event| switch (event) {
-        .rand_poll => |size| append("SELFTEST ble rand_poll requested={d}\r\n", .{size}),
-        .provider_draw => |draw| append("SELFTEST ble provider_draw requested={d} fill={d}\r\n", .{ draw.requested, draw.available }),
-    };
+    while (entropy_log.pop()) |event| {
+        radio.service();
+        switch (event) {
+            .rand_poll => |size| append("SELFTEST ble rand_poll requested={d}\r\n", .{size}),
+            .provider_draw => |draw| append("SELFTEST ble provider_draw requested={d} fill={d}\r\n", .{ draw.requested, draw.available }),
+        }
+    }
     append("SELFTEST ble entropy max_rand_poll={?d} max_draw_size={d} max_draw_fill={d} dropped={d}\r\n", .{
         entropy_log.max_rand_poll, entropy_log.max_draw_size, entropy_log.max_draw_fill, entropy_log.dropped,
     });
@@ -403,8 +428,9 @@ fn finish(usb_ready: bool) noreturn {
     }
     failure_rtt.init();
     _ = failure_rtt.write(0, report[0..report_len]);
-    // Leave the buffered report available until the fallback watchdog resets.
-    while (true) microzig.cpu.wfi();
+    // Leave the report available until the watchdog resets. USB init can fail
+    // with MPSL running, so poll service here as in the CDC report loop.
+    while (true) radio.service();
 }
 
 fn report_sites() void {
