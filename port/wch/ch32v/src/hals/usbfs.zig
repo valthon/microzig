@@ -364,7 +364,10 @@ pub fn Polled(comptime _: Setup, comptime cfg: Config) type {
         }
 
         fn handle_transfer(self: *Self, ep: u4, token: u2, controller: anytype) void {
-            if (ep >= cfg.max_endpoints_count) return;
+            // The USBFS SETUP token reports an EP0 transaction even when
+            // R8_USB_INT_ST carries other endpoint bits (RM §23.2.1.6 and
+            // §23.2.2, and WCH EVT USBFS_IRQHandler's token-only SETUP case).
+            if (token != TOKEN_SETUP and ep >= cfg.max_endpoints_count) return;
             if (token == TOKEN_SOF) return;
             log.debug("Got token: {} on ep{}", .{ token, ep });
             switch (token) {
@@ -815,6 +818,29 @@ test "USBFS reset discards co-latched SETUP and standalone SETUP ignores endpoin
     try std.testing.expectEqual(RES_NAK, EP_Regs[0].UEP_TX_CTRL.read().RES);
     try std.testing.expectEqual(0, ctl.setups);
     try std.testing.expectEqual(TestFlags{}, test_poll_regs.R8_USB_INT_FG.pending);
+
+    test_poll_regs.R8_USB_INT_FG.pending = .{ .RB_UIF_TRANSFER = 1 };
+    dev.poll(false, &ctl);
+    try std.testing.expectEqual(1, ctl.setups);
+    // A flag outside the reset snapshot remains pending.
+    ctl.setup_during_reset = true;
+    test_poll_regs.R8_USB_INT_FG.pending = .{ .RB_UIF_BUS_RST__RB_UIF_DETECT = 1 };
+    dev.poll(false, &ctl);
+    try std.testing.expectEqual(1, ctl.setups);
+    try std.testing.expectEqual(1, test_poll_regs.R8_USB_INT_FG.pending.RB_UIF_TRANSFER);
+    dev.poll(false, &ctl);
+    try std.testing.expectEqual(2, ctl.setups);
+
+    // A SETUP that arrived before a second reset must be discarded.
+    const resets = ctl.resets;
+    const setups = ctl.setups;
+    ctl.setup_during_reset = true;
+    ctl.second_reset = true;
+    test_poll_regs.R8_USB_INT_FG.pending = .{ .RB_UIF_BUS_RST__RB_UIF_DETECT = 1 };
+    dev.poll(false, &ctl);
+    dev.poll(false, &ctl);
+    try std.testing.expectEqual(resets + 2, ctl.resets);
+    try std.testing.expectEqual(setups, ctl.setups);
 }
 
 test "USBFS control read keeps DATA1 status OUT armed through IN completion" {
