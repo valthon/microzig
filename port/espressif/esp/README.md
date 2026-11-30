@@ -2763,12 +2763,13 @@ Configure before connecting, after `host.initialize()`:
 
 ```zig
 const smp = bluetooth.host.smp;
-// Keep storage, adapter and all callback contexts alive for the whole session.
+// Keep storage, adapter, provider and callback contexts alive for the lifetime of the host.
+var provider: bluetooth.SecurityProvider = .{};
 var adapter: smp.bonds.Nvs(hal.nvs_flash.Store.Handle) = .{
     .handle = try storage.open("ble_bonds", .read_write_purge),
 };
 try host.configure_security(.{
-    .crypto = bluetooth.security_crypto,
+    .crypto = provider.interface(),
     .store = adapter.interface(),
     .irk = local_irk, // Generate once, persist separately in NVS, reuse on reboot.
 });
@@ -2778,9 +2779,12 @@ try host.secure();
 
 `storage` is an initialized `hal.nvs_flash.Store` on a validated named partition
 (see NVS above). Store errors propagate as `StorageFailed`; a missing record is
-normal. A completed bond is saved once, from the next `poll()`/`secure()`: if the
-save fails or is refused, that call returns `StorageFailed`, the link stays
-encrypted but unbonded, and later polls process packets normally. If loading
+normal. The first eligible pass saves a completed bond once. This can happen in
+`poll()`, `secure()`, or while another host call is waiting for a procedure,
+such as `notify()` or an ATT exchange. If the save fails, `poll()` or
+`secure()` reports `StorageFailed` immediately when it attempted the save.
+A procedure wait continues and leaves the error for a later `poll()` or
+`secure()` on that link. The link stays encrypted and unbonded. If loading
 the peer's bond fails at connection, the connection event returns
 `StorageFailed` and that connection requires authenticated pairing (fail closed:
 the unreadable record may be an authenticated bond). The adapter atomically replaces one versioned NVS blob holding at most
@@ -2806,15 +2810,18 @@ Secure Connections uses zero Rand/EDIV; other requests get a negative reply.
 `host.security` exposes encrypted/authenticated/bonded state and pairing count.
 A peripheral loads a bond on connection and answers the controller's LTK
 request; a central calls `secure()` to re-encrypt without another SMP exchange.
-The adapter also resolves a peer's RPA with stored IRKs using ah; local addresses
-remain public, and controller resolving lists/local privacy are not enabled.
-The application remains responsible for discovering/connecting to that peer.
+The adapter also resolves a peer's RPA with stored IRKs using ah. The host uses
+the controller's public address by default. Set `host.identity` to
+`.{ .random_static = address }` before `host.initialize()` to use a static
+random identity in HCI byte order. Controller resolving lists and local
+privacy are disabled. The application remains responsible for discovering and
+connecting to the peer.
 When no security procedure is outstanding, a peer Security Request reuses a
 cached key only if it satisfies the requested authentication. A MITM request
 upgrades a Just Works bond through fresh authenticated pairing; unavailable IO
 authentication fails closed. Crossing requests during pairing or pending
-encryption are ignored, preserving the outstanding procedure's requirements,
-key material and timeout.
+encryption preserve the outstanding procedure's requirements and key material.
+A valid crossing Security Request renews the active SMP timer.
 
 Use `host.remove_bond(peer_address)` to purge a bond by connection address,
 identity address or matching RPA. Removing a bond does not terminate the current

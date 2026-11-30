@@ -6,7 +6,7 @@ const HCI_Transport = @This();
 ptr: *anyopaque,
 vtable: *const VTable,
 
-pub const Error = error{ Timeout, TransportFailed, ReceiveOverflow, InvalidPacket, NoBuffer, NotEnabled };
+pub const Error = error{ Busy, Timeout, TransportFailed, ReceiveOverflow, InvalidPacket, NoBuffer, NotEnabled };
 
 pub const PacketKind = enum { event, acl };
 pub const Packet = struct {
@@ -26,12 +26,12 @@ pub const VTable = struct {
     now_ms_fn: *const fn (*anyopaque) u64,
 };
 
-/// Send a command. The implementation copies the data before returning.
+/// Send a command. Success copies the data before returning. An error accepts no packet.
 pub fn send_command(self: HCI_Transport, data: []const u8) Error!void {
     return self.vtable.send_command_fn(self.ptr, data);
 }
 
-/// Send an ACL packet. The implementation copies the data before returning.
+/// Send an ACL packet. Success copies the data before returning. An error accepts no packet.
 pub fn send_acl(self: HCI_Transport, data: []const u8) Error!void {
     return self.vtable.send_acl_fn(self.ptr, data);
 }

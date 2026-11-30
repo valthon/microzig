@@ -318,7 +318,7 @@ fn central() Error!void {
         host.connection_status = null;
         host.disconnect_reason = null;
         reporter.begin("connect");
-        host.connect_named(options.peer_name, 15_000) catch |err| {
+        host.connect_named(options.peer_name, 15_000, ble.host.ConnectionParameters.default) catch |err| {
             try retry_connection(err, attempt);
             continue;
         };
