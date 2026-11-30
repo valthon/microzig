@@ -29,7 +29,12 @@ const dwt_ctrl: *volatile microzig.mmio.Mmio(packed struct(u32) {
 }) = @ptrFromInt(0xe000_1000);
 const dwt_cyccnt: *volatile microzig.mmio.Mmio(u32) = @ptrFromInt(0xe000_1004);
 
-const Site = struct { address: usize = 0, count: u32 = 0, max_cycles: u32 = 0 };
+const Site = struct {
+    name: ble.CriticalSectionSite = undefined,
+    address: usize = 0,
+    count: u32 = 0,
+    max_cycles: u32 = 0,
+};
 var sites: [16]Site = @splat(.{});
 var dropped_sites: u32 = 0;
 var capture_sections = true;
@@ -41,10 +46,11 @@ pub const critical_section_timing = struct {
 
     // The instrumented sites in this image are the foreground Ble.init and
     // Ble.service call sites. Report reads happen after capture stops.
-    pub fn record(address: usize, elapsed: u32) void {
+    pub fn record(name: ble.CriticalSectionSite, address: usize, elapsed: u32) void {
         if (!capture_sections) return;
         for (&sites) |*site| {
             if (site.address != 0 and site.address != address) continue;
+            site.name = name;
             site.address = address;
             site.count +|= 1;
             site.max_cycles = @max(site.max_cycles, elapsed);
@@ -109,7 +115,15 @@ var usb_controller: usb.DeviceController(.{
 
 var radio: ble.Ble = .{};
 var reset_reason: nrf.power.ResetReason = undefined;
-var report: [24 * 1024]u8 = undefined;
+const report_capacity = 24 * 1024;
+var report: [report_capacity]u8 = undefined;
+// The failure path may have neither MPSL's crystal nor hal.time. Publish once
+// in a buffer large enough for the complete report, even with no probe attached.
+const failure_rtt = microzig.cpu.rtt.RTT(.{
+    .up_channels = &.{.{ .name = "Terminal", .buffer_size = report_capacity + 1, .mode = .no_block_skip }},
+    .exclusive_access = null, // Only finish() uses this channel.
+    .linker_section = ".bss",
+});
 var report_len: usize = 0;
 var passed: u8 = 0;
 var failed: u8 = 0;
@@ -143,24 +157,22 @@ fn check(name: []const u8, result: anyerror!void) void {
 pub fn main() void {
     // nRF52840 PS v1.11, POWER RESETREAS.
     append("SELFTEST ble reset_reason=0x{x}\r\n", .{@as(u32, @bitCast(reset_reason))});
-    if (radio.init(.crystal)) |_| {
-        check("init", {});
-    } else |err| {
-        check("init", err);
-        // USBD needs the MPSL crystal, which is unavailable after init failure.
-        board.mark(0x10);
-        return;
-    }
+    const radio_init = radio.init(.crystal);
+    check("init", radio_init);
 
     // nRF52840 PS v1.11, CLOCK LFCLKSTAT.
     const clock = microzig.chip.peripherals.CLOCK.LFCLKSTAT.read();
     append("SELFTEST ble LFCLKSTAT=0x{x}\r\n", .{@as(u32, @bitCast(clock))});
+    radio_init catch {
+        board.mark(0x10);
+        finish(false);
+    };
     check("lfclk_crystal", if (clock.STATE == .Running and clock.SRC == .Xtal) {} else error.UnexpectedLfclk);
 
     usb_device = USBD.init() catch |err| {
         check("usb", err);
         board.mark(0x11);
-        return;
+        finish(false);
     };
     check("usb", {});
 
@@ -170,7 +182,7 @@ pub fn main() void {
     } else |err| {
         check("enable", err);
     }
-    finish();
+    finish(true);
 }
 
 fn exercise() void {
@@ -214,14 +226,29 @@ fn exercise() void {
     }
     if (h.connection == null) {
         const start = link.inner.now_ms();
-        const result = link.connect_named(&h, "MZ-E1-absent", 750);
-        append("SELFTEST ble absent_name_elapsed_ms={d}\r\n", .{link.inner.now_ms() - start});
+        var scan: AbsentScan = .{ .host = &h };
+        link.absent_scan = &scan;
+        h.on_advertisement = AbsentScan.advertisement;
+        h.advertisement_context = &scan;
+        const result = link.connect_named(&h, "MZ-E1-absent", AbsentScan.duration_ms);
+        link.absent_scan = null;
+        h.on_advertisement = null;
+        h.advertisement_context = null;
+        append("SELFTEST ble absent_name_elapsed_ms={d} reports={d} deadline={any}\r\n", .{
+            link.inner.now_ms() - start, scan.reports, scan.deadline_reached,
+        });
         if (result) |_| {
             check("absent_name", error.UnexpectedConnection);
             check("absent_disconnect", h.disconnect());
         } else |err| {
-            check("absent_name", if (err == error.Timeout) {} else err);
+            const verdict = if (err == error.Timeout and scan.deadline_reached and h.named_scan == .off)
+                if (scan.reports > 0) {} else error.NoAdvertisingTraffic
+            else
+                err;
+            check("absent_name", verdict);
         }
+    } else {
+        check("absent_name", error.LinkStillConnected);
     }
 }
 
@@ -234,12 +261,34 @@ fn await_connection(h: *host.Host, link: *const BoundedTransport) host.Error!voi
     }
 }
 
+const AbsentScan = struct {
+    const duration_ms = 750;
+
+    host: *const host.Host,
+    deadline: ?u64 = null,
+    last_now: u64 = 0,
+    deadline_reached: bool = false,
+    reports: u32 = 0,
+
+    // The host runs the procedure pass only after scan enable succeeds.
+    // In particular, command passes can run while named_scan is already on.
+    fn scanning(self: *const AbsentScan) bool {
+        return !self.host.commanding and self.host.named_scan == .on and self.host.target_name != null;
+    }
+
+    fn advertisement(ctx: ?*anyopaque, _: *const host.Advertisement) void {
+        const self: *AbsentScan = @ptrCast(@alignCast(ctx.?));
+        if (self.scanning()) self.reports +|= 1;
+    }
+};
+
 // connect_named checks its deadline after a receive timeout. Keep that
 // behavior for the nominal timeout and abort the self-test on a busy scan
 // that still has not yielded a timeout after the extra margin.
 const BoundedTransport = struct {
     inner: Transport,
     cutoff: ?u64 = null,
+    absent_scan: ?*AbsentScan = null,
 
     fn connect_named(self: *BoundedTransport, h: *host.Host, name: []const u8, timeout_ms: u32) host.Error!void {
         self.cutoff = self.inner.now_ms() + timeout_ms + 1_000;
@@ -270,16 +319,30 @@ const BoundedTransport = struct {
 
     fn receive(ctx: *anyopaque, timeout_ms: u32) Transport.Error!Transport.Packet {
         const self = context(ctx);
-        if (self.cutoff) |cutoff| {
-            const remaining = cutoff -| self.inner.now_ms();
-            if (remaining == 0) return error.TransportFailed;
-            return self.inner.receive(@intCast(@min(remaining, timeout_ms)));
-        }
-        return self.inner.receive(timeout_ms);
+        const remaining = if (self.cutoff) |cutoff| cutoff -| self.inner.now_ms() else timeout_ms;
+        if (self.cutoff != null and remaining == 0) return error.TransportFailed;
+        return self.inner.receive(@intCast(@min(remaining, timeout_ms))) catch |err| {
+            if (err == error.Timeout) {
+                if (self.absent_scan) |scan| {
+                    // Host.wait tests its deadline against the clock sample
+                    // taken before receive, after receive has returned idle.
+                    if (scan.scanning() and scan.last_now >= scan.deadline.?)
+                        scan.deadline_reached = true;
+                }
+            }
+            return err;
+        };
     }
 
     fn now_ms(ctx: *anyopaque) u64 {
-        return context(ctx).inner.now_ms();
+        const self = context(ctx);
+        const now = self.inner.now_ms();
+        if (self.absent_scan) |scan| {
+            // The first host clock read in connect_named starts its deadline.
+            if (scan.deadline == null) scan.deadline = now + AbsentScan.duration_ms;
+            scan.last_now = now;
+        }
+        return now;
     }
 };
 
@@ -303,7 +366,7 @@ fn exercise_provider(link: *const BoundedTransport) error{ CryptoFailed, Timeout
     return error.Timeout;
 }
 
-fn finish() noreturn {
+fn finish(usb_ready: bool) noreturn {
     capture_sections = false;
     capture_entropy = false;
     const stats = radio.low_priority_stats();
@@ -315,27 +378,44 @@ fn finish() noreturn {
     append("SELFTEST ble entropy max_rand_poll={?d} max_draw_size={d} max_draw_fill={d} dropped={d}\r\n", .{
         entropy_log.max_rand_poll, entropy_log.max_draw_size, entropy_log.max_draw_fill, entropy_log.dropped,
     });
-    check("entropy_trace", if (entropy_log.dropped == 0) {} else error.TraceOverflow);
+    const entropy_result = if (entropy_log.dropped != 0)
+        error.TraceOverflow
+    else if (entropy_log.max_rand_poll == null)
+        error.NoRandPoll
+    else if (entropy_log.max_draw_size == 0)
+        error.NoProviderDraw
+    else {};
+    check("entropy_trace", entropy_result);
     report_sites();
     append("SELFTEST ble DONE pass={d} fail={d}\r\n", .{ passed, failed });
-    board.mark(3);
-    serve_report();
+    if (usb_ready) {
+        board.mark(3);
+        serve_report();
+    }
+    failure_rtt.init();
+    _ = failure_rtt.write(0, report[0..report_len]);
+    // Leave the buffered report available until the fallback watchdog resets.
+    while (true) microzig.cpu.wfi();
 }
 
 fn report_sites() void {
+    var measured: std.EnumSet(ble.CriticalSectionSite) = .{};
     for (sites) |site| {
         if (site.count == 0) continue;
+        measured.insert(site.name);
         // Thumb return address, normalized to point inside the calling BL.
-        append("SELFTEST ble PRIMASK pc=0x{x} count={d} max_cycles={d}\r\n", .{
-            (site.address & ~@as(usize, 1)) - 2, site.count, site.max_cycles,
+        append("SELFTEST ble PRIMASK site={s} pc=0x{x} count={d} max_cycles={d}\r\n", .{
+            @tagName(site.name), (site.address & ~@as(usize, 1)) - 2, site.count, site.max_cycles,
         });
     }
-    // An init failure stops before USB is available. The cleanup call site
-    // can therefore never appear in a completed report.
-    append("SELFTEST ble PRIMASK Ble.init failed-init cleanup: unmeasured\r\n", .{});
-    if (sites[1].count == 0)
-        append("SELFTEST ble PRIMASK Ble.service pending timestamp: unmeasured\r\n", .{});
-    check("primask_trace", if (dropped_sites == 0 and sites[0].count != 0) {} else error.IncompleteTrace);
+    for (std.enums.values(ble.CriticalSectionSite)) |site| {
+        if (!measured.contains(site))
+            append("SELFTEST ble PRIMASK site={s} unmeasured\r\n", .{@tagName(site)});
+    }
+    append("SELFTEST ble PRIMASK MPSL/SDC-internal masking: not instrumented\r\n", .{});
+    append("SELFTEST ble PRIMASK direct masking in ble.reset and microzig.hang: not instrumented\r\n", .{});
+    append("SELFTEST ble PRIMASK dropped_samples={d}\r\n", .{dropped_sites});
+    check("primask_trace", if (dropped_sites != 0) error.TraceOverflow else error.IncompleteTrace);
 }
 
 fn serve_report() noreturn {
