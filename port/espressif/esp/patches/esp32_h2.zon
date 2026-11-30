@@ -24,11 +24,19 @@
                 .{ .name = "WRITE", .offset_bits = 24, .size_bits = 1 },
                 .{ .name = "BUSY", .offset_bits = 25, .size_bits = 1, .access = .read_only },
             } },
+            .{ .name = "ANA_CONF0", .offset_bytes = 0x18, .size_bits = 32, .fields = .{
+                .{ .name = "BBPLL_STOP_FORCE_HIGH", .offset_bits = 2, .size_bits = 1 },
+                .{ .name = "BBPLL_STOP_FORCE_LOW", .offset_bits = 3, .size_bits = 1 },
+                .{ .name = "BBPLL_CAL_DONE", .offset_bits = 24, .size_bits = 1, .access = .read_only },
+            } },
             .{ .name = "ANA_CONF1", .offset_bytes = 0x1c, .size_bits = 32, .fields = .{
                 .{ .name = "READ_MASK", .offset_bits = 0, .size_bits = 24 },
             } },
             .{ .name = "ANA_CONF2", .offset_bytes = 0x20, .size_bits = 32, .fields = .{
+                .{ .name = "BIAS_MST_SEL", .offset_bits = 8, .size_bits = 1 },
+                .{ .name = "BBPLL_MST_SEL", .offset_bits = 9, .size_bits = 1 },
                 .{ .name = "SAR_MST_SEL", .offset_bits = 11, .size_bits = 1 },
+                .{ .name = "PMU_MST_SEL", .offset_bits = 12, .size_bits = 1 },
             } },
         },
     } },

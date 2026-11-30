@@ -64,6 +64,7 @@ Sections, in order (leave out a section that does not apply; never leave a headi
 | [Interrupt handling and ISR routing](interrupts.md) | core interrupt API, vector tables, singleton routing |
 | [ESP Wi-Fi handle](esp-wifi-handle.md) | Wi-Fi ownership, lifecycle and vendor event routing |
 | [ESP USB Serial/JTAG logger](usb_serial_jtag_logger.md) | logger queue, reattach hold, and replay |
+| [ESP32-H2 sleep and low-power support](esp32h2-sleep.md) | PMU sleep, wake sources, LP timer, RTC watchdog, and USB recovery |
 | [ESP radio stack and coexistence](esp-radio.md) | common radio lifetime, coexistence adapter, blob OS interface |
 | [USB device stack](usb-device.md) | portable USB device core, controller ports, and class drivers |
 | [Network and lwIP](network.md) | lwIP build, Ethernet netifs, buffer ownership and execution context |

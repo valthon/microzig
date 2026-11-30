@@ -8,6 +8,7 @@ pub const lp_core = unported("lp_core", if (compatibility.chip == .esp32_c6) @im
 
 pub const cache = @import("hal/cache.zig");
 pub const adc = @import("hal/adc.zig");
+pub const sleep = clocks.sleep;
 pub const clocks = if (compatibility.chip == .esp32_h2) @import("hal/clocks/esp32_h2.zig") else @import("hal/clocks.zig");
 pub const compatibility = @import("hal/compatibility.zig");
 pub const drivers = unported("drivers", @import("hal/drivers.zig"));
@@ -91,7 +92,7 @@ pub const HAL_Options = struct {
     /// send times out before the first commit. Oversized lines stream directly.
     /// Set to zero for immediate writes.
     usb_serial_jtag_log_hold_size: usize = 2048,
-    /// On C6, disable retained EXT1 selection and release its pad holds at startup.
+    /// On C6 and H2, disable retained EXT1 selection and release its pad holds at startup.
     /// Disable when the application manages retained wake pads itself.
     release_ext1_holds_at_startup: bool = true,
 };
@@ -113,6 +114,9 @@ pub fn init_sequence(clock_cfg: clocks.Config) void {
     clock_cfg.apply();
 
     system.init();
+
+    if (comptime compatibility.chip == .esp32_h2)
+        sleep.startup(microzig.options.hal.release_ext1_holds_at_startup);
 
     time.init();
 
@@ -206,7 +210,11 @@ pub const mcpwm = @import("hal/mcpwm.zig");
 
 pub const lp_io = unported("lp_io", if (compatibility.chip == .esp32_c6) @import("hal/lp_io.zig") else void);
 
-pub const lp_timer = unported("lp_timer", if (compatibility.chip == .esp32_c6) @import("hal/lp_timer.zig") else void);
+pub const lp_timer = switch (compatibility.chip) {
+    .esp32_c3 => unported("lp_timer", void),
+    .esp32_c6 => @import("hal/lp_timer.zig"),
+    .esp32_h2 => @import("hal/lp_timer_h2.zig"),
+};
 
 pub const lp_uart = unported("lp_uart", if (compatibility.chip == .esp32_c6) @import("hal/lp_uart.zig") else void);
 

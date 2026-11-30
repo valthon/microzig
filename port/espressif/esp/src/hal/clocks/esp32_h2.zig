@@ -6,6 +6,7 @@ const rom = @import("../rom.zig");
 
 pub const Error = clocks.Error;
 pub const sleep = clocks.sleep;
+pub const calibrate_lp = @import("sleep_h2.zig").calibrate;
 
 // ESP32-H2 TRM v1.2 §7.2.4.1, Tables 7.2-1 and 7.2-2.
 pub const xtal_clk_freq: u32 = 32_000_000;
