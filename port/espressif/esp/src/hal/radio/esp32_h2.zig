@@ -44,11 +44,10 @@ pub fn apply_shared_clocks(users: ClockUsers, phy_active: bool) void {
     const cs = microzig.interrupt.enter_critical_section();
     defer cs.leave();
 
+    @import("../analog/esp32_c6.zig").apply_h2_phy_clocks(phy_active);
     p.MODEM_SYSCON.CLK_CONF1.modify(.{
         .CLK_BT_APB_EN = users.bt(),
         .CLK_BT_EN = users.bt(),
-        .CLK_FE_APB_EN = fe,
-        .CLK_FE_32M_EN = fe,
         .CLK_FE_SDM_EN = fe,
         .CLK_FE_ADC_EN = fe,
         .CLK_FE_16M_EN = fe,
@@ -56,7 +55,6 @@ pub fn apply_shared_clocks(users: ClockUsers, phy_active: bool) void {
     p.MODEM_LPCON.CLK_CONF.modify(.{
         .CLK_COEX_EN = users.coex(),
         .CLK_FE_MEM_EN = fe,
-        .CLK_I2C_MST_EN = fe,
     });
     p.MODEM_SYSCON.CLK_CONF.modify(.{
         .CLK_ETM_EN = users.etm(),

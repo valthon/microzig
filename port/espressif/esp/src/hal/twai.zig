@@ -1,12 +1,11 @@
-//! ESP32-C3/C6 CAN 2.0 controller, polling interface.
+//! ESP32-C3/C6/H2 CAN 2.0 controller, polling interface.
 //! Hardware layout and sequences: ESP32-C3 TRM v1.4, §§31.3.1, 31.4.1–31.4.7;
 //! ESP32-C6 TRM v1.2, §§33.3–33.6 and PCR §8.5.1.
 //! One owner must serialize access, including configuration and recovery. No IRQ handler is installed.
 
 const chip_specific = switch (@import("compatibility.zig").chip) {
-    .esp32_h2 => @compileError("twai is not ported to ESP32-H2"),
     .esp32_c3 => @import("twai/esp32_c3.zig"),
-    .esp32_c6 => @import("twai/esp32_c6.zig"),
+    .esp32_c6, .esp32_h2 => @import("twai/esp32_c6.zig"),
 };
 pub const controller_count = chip_specific.controller_count;
 
@@ -34,13 +33,20 @@ pub const Timing = struct {
     segment1: u4 = 14,
     segment2: u3 = 3,
 
-    /// 20 Tq per bit, 80% sample point, SJW = 1 Tq (§31.4.2).
-    /// Supply the source frequency: APB on C3, XTAL on C6. Keep it fixed while running.
+    /// SJW = 1 Tq. Use 20 Tq (80% sample point) where exact, or 16 Tq
+    /// (81.25%) for clocks such as the H2 32 MHz XTAL (TRM v1.2 §34.2.4).
+    /// Supply the source frequency: APB on C3, XTAL on C6/H2. Keep it fixed while running.
     pub fn init(comptime source_hz: u32, comptime bitrate: Bitrate) Timing {
-        const divisor = 2 * 20 * @backingInt(bitrate);
+        const rate = @backingInt(bitrate);
+        const quanta = if (source_hz % (2 * 20 * rate) == 0) 20 else 16;
+        const divisor = 2 * quanta * rate;
         if (source_hz % divisor != 0 or source_hz / divisor < 1 or source_hz / divisor > 8192)
             @compileError("TWAI bitrate cannot be represented at this source clock");
-        return .{ .prescaler = source_hz / divisor - 1 };
+        return .{
+            .prescaler = source_hz / divisor - 1,
+            .segment1 = if (quanta == 20) 14 else 11,
+            .segment2 = if (quanta == 20) 3 else 2,
+        };
     }
 };
 
@@ -84,7 +90,7 @@ pub const Command = enum { abort_tx, release_rx, clear_overrun };
 pub const Controller = Instance(0).Controller;
 pub const error_counters = Instance(0).error_counters;
 
-/// Independent controller namespace; C3 has index 0, C6 has indices 0 and 1.
+/// Independent controller namespace; C3 and H2 have index 0, C6 has indices 0 and 1.
 /// Each controller exclusively owns its selected register bank and GPIO routes.
 pub fn Instance(comptime controller_index: usize) type {
     return struct {
@@ -283,11 +289,11 @@ test "DLC 9 through 15 preserves raw code and limits payload to eight bytes" {
     }
 }
 
-test "exact APB timing at 40 and 80 MHz" {
-    inline for (.{ 40_000_000, 80_000_000 }) |apb| {
+test "exact TWAI timing at 32, 40 and 80 MHz" {
+    inline for (.{ 32_000_000, 40_000_000, 80_000_000 }) |source_hz| {
         inline for (std.enums.values(Bitrate)) |rate| {
-            const timing = Timing.init(apb, rate);
-            try std.testing.expectEqual(@backingInt(rate), apb / (2 * (@as(u32, timing.prescaler) + 1) * (1 + @as(u32, timing.segment1) + 1 + @as(u32, timing.segment2) + 1)));
+            const timing = Timing.init(source_hz, rate);
+            try std.testing.expectEqual(@backingInt(rate), source_hz / (2 * (@as(u32, timing.prescaler) + 1) * (1 + @as(u32, timing.segment1) + 1 + @as(u32, timing.segment2) + 1)));
         }
     }
 }

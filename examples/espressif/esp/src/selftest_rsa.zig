@@ -1,85 +1,105 @@
-//! No wiring. std.crypto.ff cross-checks modular operations; Zig u256 checks
-//! plain multiplication. Maximum-width cases use (R-1) identities.
+//! No wiring. Known modular powers and products with distinct words at maximum width.
 const std = @import("std");
 const microzig = @import("microzig");
 const hal = microzig.hal;
+const selftest = @import("selftest_crypto.zig");
+const Report = selftest.Report("rsa");
 pub const panic = microzig.panic;
-pub const std_options = microzig.std_options(.{ .log_level = .info, .logFn = hal.usb_serial_jtag.logger.log });
+pub const std_options = selftest.std_options;
 comptime {
     _ = microzig.export_startup();
 }
-fn limbs(comptime n: usize, value: u256) [n]u32 {
+fn limbs(comptime n: usize, comptime value: @Int(.unsigned, n * 32)) [n]u32 {
     var words: [n]u32 = undefined;
     for (&words, 0..) |*w, i| w.* = @truncate(value >> @intCast(i * 32));
     return words;
 }
-fn check_modular(comptime n: usize, comptime modulus: u128, comptime exponentiate: bool) !bool {
-    const m = limbs(n, modulus);
-    const x = limbs(n, modulus - 2);
-    const y = limbs(n, if (exponentiate) 65537 else modulus - 3);
+fn check_modular(comptime n: usize, comptime modulus: u128, comptime exponentiate: bool, comptime power: u128) !bool {
+    const m = limbs(n, @intCast(modulus));
+    const x = limbs(n, @intCast(modulus - 2));
+    const y = limbs(n, if (exponentiate) 65537 else @intCast(modulus - 3));
     const rr_value: u512 = (@as(u512, 1) << (n * 64)) % modulus;
     const rr = limbs(n, @intCast(rr_value));
-    var actual: [n]u32 = undefined;
-    const F = std.crypto.ff.Modulus(128);
-    const field = try F.fromPrimitive(u128, modulus);
-    const a = try F.Fe.fromPrimitive(u128, field, modulus - 2);
-    const b = try F.Fe.fromPrimitive(u128, field, if (exponentiate) 65537 else modulus - 3);
-    const expected = if (exponentiate) try field.powPublic(a, b) else field.mul(a, b);
-    const words = limbs(n, try expected.toPrimitive(u128));
+    // (M-2)(M-3) is 6 modulo M. Exponentiation answers are fixed in the table.
+    const expected = limbs(n, if (exponentiate) @intCast(power) else 6);
+    var actual = selftest.inverted(expected);
     if (exponentiate) try hal.rsa.mod_exp(&x, &y, &m, &rr, &actual) else try hal.rsa.mod_multiply(&x, &y, &m, &rr, &actual);
-    return std.mem.eql(u32, &words, &actual);
+    return std.mem.eql(u32, &expected, &actual);
 }
 fn check_multiply(comptime n: usize, comptime value: u128) !bool {
-    const x = limbs(n, value);
-    const y = limbs(n, value - 1);
-    const expected = limbs(n * 2, @as(u256, value) * (value - 1));
-    var actual: [n * 2]u32 = undefined;
+    const x = limbs(n, @intCast(value));
+    const y = limbs(n, @intCast(value - 1));
+    const expected = limbs(n * 2, @intCast(@as(u256, value) * (value - 1)));
+    var actual = selftest.inverted(expected);
     try hal.rsa.multiply(&x, &y, &actual);
     return std.mem.eql(u32, &expected, &actual);
 }
-fn check_max_multiply() !bool {
-    const x: [48]u32 = @splat(0xffffffff);
-    var result: [96]u32 = undefined;
-    try hal.rsa.multiply(&x, &x, &result);
-    for (result, 0..) |word, i| {
-        const expected: u32 = if (i == 0) 1 else if (i < 48) 0 else if (i == 48) 0xfffffffe else 0xffffffff;
-        if (word != expected) return false;
+fn patterned_integer(comptime n: usize, comptime first: u32, comptime step: u32) @Int(.unsigned, n * 32) {
+    const T = @Int(.unsigned, n * 32);
+    var value: T = 0;
+    for (0..n) |i| {
+        const word = first + @as(u32, @intCast(i)) * step;
+        value |= @as(T, word) << @intCast(i * 32);
     }
-    return true;
+    return value;
 }
-fn check_max_modular(comptime exponentiate: bool) !bool {
-    const m: [96]u32 = @splat(0xffffffff);
-    var x = m;
-    x[0] -= 2;
-    var y: [96]u32 = @splat(0);
-    y[0] = 3;
-    var rr: [96]u32 = @splat(0);
-    rr[0] = 1; // R mod (R-1) = 1, hence R² mod (R-1) = 1.
-    var actual: [96]u32 = undefined;
-    if (exponentiate) try hal.rsa.mod_exp(&x, &y, &m, &rr, &actual) else try hal.rsa.mod_multiply(&x, &y, &m, &rr, &actual);
-    var expected = m;
-    expected[0] -= if (exponentiate) 8 else 6;
+
+fn check_max_multiply() !bool {
+    const x = comptime patterned_integer(48, 0x2498_7feb, 0x0013_579b);
+    const y = comptime patterned_integer(48, 0x78c6_2a35, 0x000b_eef3);
+    const expected = limbs(96, @as(u3072, x) * y);
+    var actual = selftest.inverted(expected);
+    try hal.rsa.multiply(&limbs(48, x), &limbs(48, y), &actual);
     return std.mem.eql(u32, &expected, &actual);
 }
-fn report(name: []const u8, ok: bool, pass: *usize, fail: *usize) void {
-    if (ok) pass.* += 1 else fail.* += 1;
-    std.log.info("SELFTEST rsa {s}: {s}", .{ name, if (ok) @as([]const u8, "PASS") else "FAIL" });
+
+// pow(x, y, m) for the three patterned integers in check_max_modular, least significant word first.
+const max_power = [96]u32{
+    0xcf0c62d0, 0x307f06ef, 0xa5ca1310, 0x36b6ccc5, 0x1213cf2c, 0xa6298ab5, 0xaf029ba3, 0x716fc64f,
+    0xf507399b, 0xd99ae975, 0x470b8e7b, 0x25be45b4, 0x82ea4958, 0x0c7e91b4, 0x2567aa60, 0x85e0c44d,
+    0x4bcb01fe, 0xc0686b5c, 0x6d4b877d, 0xf1226e55, 0x5ffa41bb, 0xb3465faf, 0x80e18618, 0x68d373b2,
+    0x03fcd6cc, 0x46f9556f, 0xc78ff21a, 0xf7a532ed, 0x1e8dc872, 0x1f110539, 0x0052055d, 0xb545b976,
+    0xf9bbbe78, 0x3bf7f11b, 0x7e555626, 0xc51d47dd, 0x012505e1, 0xe4ae23d3, 0x91d7f750, 0x173e8657,
+    0x03aa34ce, 0x6ef70fba, 0xc3fd4509, 0x4359b7f3, 0x72471205, 0xa867c2bc, 0xb8538408, 0x044e8794,
+    0x2e177611, 0xc2c76083, 0x95b54f9c, 0x6b8a6f93, 0x4566d944, 0x4015b769, 0xf5c84c27, 0x846c3bbd,
+    0x1db54b2d, 0xf8a550b2, 0x697d75e8, 0xd5c35660, 0xa8f91d86, 0x8e98733d, 0x0ae7f16b, 0xdd9ea502,
+    0xe7ede941, 0x9a57fd0f, 0xea7e4f7a, 0x9db0c0d5, 0x39d62649, 0x39406209, 0xff52ff23, 0x336dd06f,
+    0x0cc4db2c, 0x91134018, 0x829c0716, 0xebfe0853, 0x0a8060a8, 0x7e2670ed, 0x108aa1f5, 0x8d9a9a4a,
+    0x2a90d4cd, 0xcfb3ac33, 0xca13457b, 0x019346ff, 0x9c56404d, 0x6bea50cb, 0x9987920a, 0x309e0ec3,
+    0x85220d3c, 0x64e0c56a, 0x54a7e5cc, 0x05f12266, 0xcd24f38c, 0x88782cfb, 0xd66fed92, 0x561f454f,
+};
+
+fn check_max_modular(comptime exponentiate: bool) !bool {
+    // This odd modulus gives R² mod M 96 distinct, nonzero words.
+    const m = comptime patterned_integer(96, 0xd931_5a81, 0x0012_3456);
+    const x = comptime patterned_integer(96, 0x2498_7feb, 0x0013_579b);
+    const y = comptime patterned_integer(96, 0x78c6_2a35, 0x000b_eef3);
+    const rr = limbs(96, @intCast((@as(u6145, 1) << 6144) % m));
+    const expected = if (exponentiate) max_power else limbs(96, @intCast((@as(u6144, x) * y) % m));
+    var actual = selftest.inverted(expected);
+    if (exponentiate) {
+        try hal.rsa.mod_exp(&limbs(96, x), &limbs(96, y), &limbs(96, m), &rr, &actual);
+    } else {
+        try hal.rsa.mod_multiply(&limbs(96, x), &limbs(96, y), &limbs(96, m), &rr, &actual);
+    }
+    return std.mem.eql(u32, &expected, &actual);
 }
 pub fn main() void {
-    hal.time.sleep_ms(1500);
-    var pass: usize = 0;
-    var fail: usize = 0;
-    inline for (.{ .{ 1, 0xfffffffb }, .{ 2, 0xffffffffffffffc5 }, .{ 4, 0xffffffffffffffffffffffffffffff61 } }) |v| {
+    Report.run(collect);
+}
+
+fn collect(report: *Report) std.Io.Writer.Error!void {
+    inline for (.{
+        .{ 1, 0xfffffffb, 0xed016252 },
+        .{ 2, 0xffffffffffffffc5, 0xcbd836535b0850b2 },
+        .{ 4, 0xffffffffffffffffffffffffffffff61, 0xc9cc5304ac4ce7f6ec2c5b54c62b955 },
+    }) |v| {
         inline for (.{ false, true }) |exp| {
-            report(std.fmt.comptimePrint("{s}_{d}", .{ if (exp) "mod_exp" else "mod_mul", v[0] * 32 }), check_modular(v[0], v[1], exp) catch false, &pass, &fail);
+            try report.record("{s}_{d}", .{ if (exp) "mod_exp" else "mod_mul", v[0] * 32 }, check_modular(v[0], v[1], exp, v[2]) catch false);
         }
-        report(std.fmt.comptimePrint("multiply_{d}", .{v[0] * 32}), check_multiply(v[0], v[1] - 2) catch false, &pass, &fail);
+        try report.record("multiply_{d}", .{v[0] * 32}, check_multiply(v[0], v[1] - 2) catch false);
     }
-    report("multiply_1536", check_max_multiply() catch false, &pass, &fail);
-    report("mod_mul_3072", check_max_modular(false) catch false, &pass, &fail);
-    report("mod_exp_3072", check_max_modular(true) catch false, &pass, &fail);
-    while (true) {
-        std.log.info("SELFTEST rsa DONE pass={} fail={}", .{ pass, fail });
-        hal.time.sleep_ms(1000);
-    }
+    try report.record("multiply_1536", .{}, check_max_multiply() catch false);
+    try report.record("mod_mul_3072", .{}, check_max_modular(false) catch false);
+    try report.record("mod_exp_3072", .{}, check_max_modular(true) catch false);
 }

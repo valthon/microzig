@@ -1,6 +1,8 @@
-//! Eight CPU GPIO signals on C3 and C6, mapped through the GPIO matrix.
+//! Eight CPU GPIO signals on C3, C6 and H2, mapped through the GPIO matrix.
 //! C6 TRM §1.14.5 (CSRs 0x803–0x805), §7.4–7.5 and table 7.11-1.
 //! C3 TRM CPU GPIO CSRs and IO MUX/GPIO matrix use the same signal layout.
+//! ESP-IDF v6.1.1 esp_hal_gpio/esp32h2/include/hal/dedic_gpio_cpu_ll.h
+//! and soc/esp32h2/include/soc/gpio_sig_map.h define the same CSRs and routes.
 //! Call init() or connect() before direct CSR operations.
 const shared = @import("shared-registers");
 const microzig = @import("microzig");
@@ -29,7 +31,7 @@ pub fn connect(channel: u3, pin: gpio.Pin) void {
     disable_output(mask);
     clear(mask);
     pin.apply(.{ .input_enable = true });
-    pin.connect_input_to_peripheral(.{ .signal = @fromBackingInt(@as(u8, 28) + channel) });
+    pin.connect_input_to_peripheral(.{ .signal = @fromBackingInt(@as(u7, 28) + channel) });
     pin.connect_peripheral_to_output(.{
         .signal = @fromBackingInt(@as(u8, 28) + channel),
         .output_enable_signal_controlled_by_peripheral = true,

@@ -21,6 +21,15 @@ fn permission_modes() [16]u2 {
     return modes;
 }
 
+fn set_permission_modes(modes: [16]u2) void {
+    inline for (0..16) |selector| {
+        const master = std.fmt.comptimePrint("M{d}", .{16 + selector});
+        @field(microzig.chip.peripherals.TEE, master ++ "_MODE_CTRL").modify_one(master ++ "_MODE", modes[selector]);
+    }
+}
+
+const has_tee = hal.compatibility.chip != .esp32_c3;
+
 pub fn main() void {
     var state: u32 = 0x12345678;
     for (&source) |*byte| {
@@ -30,21 +39,42 @@ pub fn main() void {
         byte.* = @truncate(state);
     }
     gdma.init();
-    const before = if (hal.compatibility.chip == .esp32_c6) permission_modes() else undefined;
+    const original_modes = if (has_tee) permission_modes() else undefined;
+    // H2 TRM v1.2 Table 15.4-1 and C6 TRM v1.2 §16.4. Give every
+    // GDMA client a known REE2 mode so an unintended write of TEE mode
+    // is observable even if startup already granted that client access.
+    const restricted_modes: [16]u2 = @splat(3);
     var pass: usize = 0;
     var fail: usize = 0;
     const lengths = [_]usize{ 1, 64, 4092, 4096, 10000 };
     // Per case: null passed, otherwise the copy error or "Mismatch".
     var results: [3][lengths.len]?[]const u8 = undefined;
-    var permissions: ?bool = null;
+    var permissions_ok = true;
+    const copy_selectors = [_]u4{ 1, 4, 5 };
     inline for (0..3) |channel| {
         for (lengths, 0..) |length, case| {
+            const before = if (has_tee) blk: {
+                set_permission_modes(restricted_modes);
+                break :blk permission_modes();
+            } else undefined;
             @memset(&destination, 0xa5);
             var ok = true;
             gdma.Channel(channel).copy(destination[0..length], source[0..length], &output, &input, 100000) catch |err| {
                 results[channel][case] = @errorName(err);
                 ok = false;
             };
+            if (has_tee) {
+                const after = permission_modes();
+                set_permission_modes(original_modes);
+                var expected = restricted_modes;
+                expected[copy_selectors[channel]] = 0;
+                const isolated = std.mem.eql(u2, &before, &restricted_modes) and std.mem.eql(u2, &after, &expected);
+                if (!isolated) {
+                    permissions_ok = false;
+                    if (ok) results[channel][case] = "PermissionIsolation";
+                    ok = false;
+                }
+            }
             if (ok) {
                 ok = std.mem.eql(u8, source[0..length], destination[0..length]);
                 for (destination[length..]) |byte| {
@@ -55,15 +85,8 @@ pub fn main() void {
             if (ok) pass += 1 else fail += 1;
         }
     }
-    if (hal.compatibility.chip == .esp32_c6) {
-        const after = permission_modes();
-        var ok = true;
-        for (before, after, 0..) |old, new, selector| {
-            const expected: u2 = if (selector == 1 or selector == 4 or selector == 5) 0 else old;
-            if (new != expected) ok = false;
-        }
-        permissions = ok;
-        if (ok) pass += 1 else fail += 1;
+    if (has_tee) {
+        if (permissions_ok) pass += 1 else fail += 1;
     }
     // Lines logged in the first moments after the RAM load are lost before the
     // host reopens the port; report once it is back, and repeat.
@@ -76,7 +99,7 @@ pub fn main() void {
                 } else std.log.info("SELFTEST gdma ch{d}_{d}: PASS", .{ channel, length });
             }
         }
-        if (permissions) |ok| std.log.info("SELFTEST gdma permissions: {s}", .{if (ok) "PASS" else "FAIL"});
+        if (has_tee) std.log.info("SELFTEST gdma permissions: {s}", .{if (permissions_ok) "PASS" else "FAIL"});
         std.log.info("SELFTEST gdma DONE pass={d} fail={d}", .{ pass, fail });
         hal.time.sleep_ms(1000);
     }

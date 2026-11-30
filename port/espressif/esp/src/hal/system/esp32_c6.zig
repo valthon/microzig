@@ -15,9 +15,20 @@ const INTPRI = microzig.chip.peripherals.INTPRI;
 pub const PeripheralMask = if (is_h2) packed struct {
     uart0: bool = false,
     uart1: bool = false,
+    timergroup0: bool = false,
+    timergroup1: bool = false,
     systimer: bool = false,
     usb_device: bool = false,
     iomux: bool = false,
+    i2c_ext0: bool = false,
+    i2c_ext1: bool = false,
+    i2s0: bool = false,
+    twai0: bool = false,
+    pcnt: bool = false,
+    mcpwm: bool = false,
+    rmt: bool = false,
+    dma: bool = false,
+    spi2: bool = false,
 } else packed struct {
     pub const empty: PeripheralMask = .{};
     pub const all: PeripheralMask = empty.inverse();
@@ -110,7 +121,8 @@ const mappings: []const Mapping = &.{
     .{ .field = "uart0", .register = "UART0_CONF", .prefix = "UART0" },
     .{ .field = "uart1", .register = "UART1_CONF", .prefix = "UART1" },
     .{ .field = "mspi", .register = "MSPI_CONF", .prefix = "MSPI" },
-    .{ .field = "i2c_ext0", .register = "I2C_CONF", .prefix = "I2C" },
+    if (is_h2) .{ .field = "i2c_ext0", .register = "I2C0_CONF", .prefix = "I2C0" } else .{ .field = "i2c_ext0", .register = "I2C_CONF", .prefix = "I2C" },
+    .{ .field = "i2c_ext1", .register = "I2C1_CONF", .prefix = "I2C1" },
     .{ .field = "uhci0", .register = "UHCI_CONF", .prefix = "UHCI" },
     .{ .field = "rmt", .register = "RMT_CONF", .prefix = "RMT" },
     .{ .field = "ledc", .register = "LEDC_CONF", .prefix = "LEDC" },
@@ -270,6 +282,8 @@ pub const CPU_Interrupt = enum {
     cpu_interrupt_2,
     cpu_interrupt_3,
 
+    // H2: ESP-IDF v6.1.1 soc/esp32h2/include/soc/interrupts.h and
+    // soc/esp32h2/register/soc/intpri_reg.h define the same software interrupt interface.
     pub fn source(cpu_interrupt: CPU_Interrupt) microzig.cpu.interrupt.Source {
         return switch (cpu_interrupt) {
             .cpu_interrupt_0 => .cpu_intr_from_cpu_0,

@@ -35,7 +35,8 @@ flash at 32 MHz (the flash clock source divided by two), and the app descriptor 
 ESP-IDF lists in `components/spi_flash/esp32h2/Kconfig.flash_freq`: `16m`, `32m` and `64m`.
 
 The H2 HAL covers image startup, the CPU/AHB/APB clock tree, the interrupt matrix and PLIC,
-SYSTIMER/time, GPIO and the GPIO matrix, UART0/1, USB Serial/JTAG and eFuse MAC/revision reads.
+SYSTIMER/time, GPIO and the GPIO matrix, UART0/1, USB Serial/JTAG, eFuse MAC/revision reads,
+the SHA, AES, RSA and ECC accelerators, and the peripheral HALs listed below.
 The default and maximum CPU rate is 96 MHz, with a 32 MHz APB. `Config.validate()` and
 `read_frequencies()` accept only these divider sets (XTAL from the SVD `PCR_CPU_DIV_NUM` and
 `PCR_AHB_DIV_NUM` fields and TRM Table 7.2-2; PLL pairs from ESP-IDF `rtc_clk.c`):
@@ -46,10 +47,85 @@ The default and maximum CPU rate is 96 MHz, with a 32 MHz APB. `Config.validate(
 | PLL (96 MHz) | (CPU, AHB) = (1, 3) or (2, 4) | 1, 2 or 4 |
 | Flash PLL (64 MHz) | (CPU, AHB) = (1, 2) | 1, 2 or 4 |
 
-RC_FAST and automatic APB reduction are outside the clock API. The other peripheral drivers fail
-to compile on the H2 with a "not ported to ESP32-H2" error. The register patch
-(`patches/esp32_h2.zon`) adds the machine-mode PLIC bank that the upstream SVD omits and renames
-GDMA registers that the upstream SVD's missing dimension indices leave duplicated.
+RC_FAST and automatic APB reduction are outside the clock API. Unported peripheral drivers
+report "not ported to ESP32-H2" at compile time. The register patch
+(`patches/esp32_h2.zon`) adds the machine-mode PLIC bank and SAR analog I²C master omitted
+by the upstream SVD, fixes the missing GDMA dimension indices, and supplies 32-bit CPU views
+of the SHA, RSA and ECC operand windows.
+
+The crypto self-tests run without wiring and repeat their PASS/FAIL lines and
+`SELFTEST <name> DONE pass=N fail=M` summary over USB Serial/JTAG. Build them in
+`examples/espressif/esp` with `zig build -Doptimize=ReleaseSmall`, or select one with
+`-Dexample=selftest_<name>`. Flash the corresponding image from `zig-out/firmware/` to the
+application partition.
+
+| HAL | H2 image | Known-answer checks |
+| --- | --- | --- |
+| `hal.sha` | `esp32_h2_selftest_sha.bin` | SHA-1, SHA-224 and SHA-256 across padding and block boundaries, with distinct message words |
+| `hal.aes` | `esp32_h2_selftest_aes.bin` | AES-128 and AES-256 encryption and decryption with disjoint and in-place buffers in all six supported modes |
+| `hal.rsa` | `esp32_h2_selftest_rsa.bin` | Full-width integer multiply, modular multiply and exponentiation with nonzero operands and Montgomery precomputation in every word |
+| `hal.ecc` | `esp32_h2_selftest_ecc.bin` | P-192 and P-256 affine verification and multiplication with nonzero words throughout each scalar |
+
+The following firmware images run without external wiring. Build in `examples/espressif/esp`
+with `zig build -Doptimize=ReleaseSmall`. Install the corresponding
+`zig-out/firmware/esp32_h2_<example>.bin` at the application partition. The tests repeat
+their verdicts and `SELFTEST <name> DONE pass=N fail=M` over USB Serial/JTAG.
+
+| HAL modules | Example | Hardware check |
+| --- | --- | --- |
+| `timer`, `wdt.Main` | `selftest_timers` | Both timer groups' rates, alarm and auto-reload, both watchdogs' expiry and feed, and concurrent updates to the shared interrupt-enable register in both directions (H2 TRM v1.2 §13.6) |
+| `wdt.Rtc` | `selftest_rwdt` | Autonomous RWDT core reset, verified with the reset cause and a retained pre-reset timing witness |
+| `rng` | `selftest_rng` | Changing hardware samples and a bounded buffer fill |
+| `temperature` | `selftest_temperature` | Live die-temperature conversion verified with an analog DAC range change |
+| `flash` | `selftest_flash` | Program, read, verify NOR behavior, verify the live image guard without issuing write or erase commands to the image, then erase the explicitly reserved sector |
+| `partition_table`, `nvs`, `nvs_flash` | `selftest_nvs` | Default ESP-IDF single-app table and NVS writes, reopen, erase, and purge |
+| `rtos` | `rtos` | Task switching, five ordered queue deliveries, a timed empty-queue read, and contended RNG handoff at 1 MHz APB (`DONE pass=7 fail=0`) |
+| `systimer` | `systimer` | Four periodic interrupts timed against TIMG0 |
+
+The C3, C6 and H2 flash self-tests boot as ESP-IDF apps. Use the matching files
+from `zig-out/firmware/` with a bench bootloader configured for a table at `0x8000`.
+
+| Board | Partition table at `0x8000` | App at `0x10000` |
+| --- | --- | --- |
+| ESP32-C3 | `esp32_c3_selftest_flash_partitions.bin` | `esp32_c3_selftest_flash.bin` |
+| ESP32-C6 | `esp32_c6_selftest_flash_partitions.bin` | `esp32_c6_selftest_flash.bin` |
+| ESP32-H2 | `esp32_h2_selftest_flash_partitions.bin` | `esp32_h2_selftest_flash.bin` |
+
+These identical tables keep the ESP-IDF v6.1.1 `partitions_singleapp.csv`
+entries and reserve one 4 KiB `mz_flash_test` partition at `0x110000`
+(type `data`, subtype `0x40`, no flags). Install this table only on a bench
+device whose existing data has been backed up or whose `0x110000` sector is
+available for erasure. The app checks the table and the image boundary before
+erasing. For a custom bootloader layout, build with
+`-Dflash-test-table-offset=<decimal offset>` and install a table with the same
+named scratch partition after the app images. The existing
+`-Dh2-flash-test-table-offset` can override the offset for H2.
+
+For `esp32_h2_selftest_nvs.bin`, use the ESP-IDF v6.1.1 default
+`partitions_singleapp.csv` table at `0x8000` and flash the app at `0x10000`.
+If the flash-test table was installed, restore the default table before running NVS.
+The test verifies the three entries and the table MD5 before opening the
+`mz_selftest` and `mz_purge` namespaces for writes.
+
+Keep the USB monitor attached for the watchdog reset, following re-enumeration without resetting
+the device. H2 firmware resets the USB controller and forces a host-visible detach after
+watchdog resets, including Super Watchdog cause `0x12`. The H2 RWDT test checks the digital-core
+reset cause and the retained last RTC tick sampled before reset. It uses an RTC reset
+as a fallback, as in ESP-IDF v6.1.1 `esp_system/port/soc/esp32h2/system_internal.c`. H2 timer and MWDT clock sources are PLL_F48M by default and 32 MHz with
+`use_xtal` (ESP-IDF v6.1.1 `esp_hal_timg/esp32h2/include/hal/timer_ll.h` and
+`esp_hal_wdt/esp32h2/include/hal/mwdt_ll.h`). RNG liveness alone gives no entropy guarantee.
+As described in ESP-IDF's `docs/en/api-reference/system/random.rst`, cryptographic use requires
+an active entropy source. Other peripheral drivers retain their H2 compile gates.
+GDMA registers that the upstream SVD's missing dimension indices leave duplicated. It also adds
+the internal analog I2C master for SAR ADC calibration.
+
+On H2, call `rng.random_u32` and `rng.read` from foreground or task context with
+interrupts enabled. An interrupt handler can post a request for foreground sampling.
+With the RTOS running, tasks take turns in FIFO order for each word. Contention can
+block a task before its first word and between words in `rng.read`. The spacing wait
+runs with interrupts enabled and is measured from the preceding sample once the RNG
+clocks are running. This preserves the 1536 APB-cycle spacing from ESP-IDF v6.1.1
+`esp_hw_support/hw_random.c`.
 
 The target links the PHY and coexistence archives from the `esp-wifi-sys` pin and exposes their
 entry points as `hal.radio.blobs`, with the diagnostic callbacks they need. The shared PHY and
@@ -77,7 +153,91 @@ opens the port late still sees them; a passing board reports `SELFTEST h2 DONE p
 The GPIO interrupt and UART1 checks need the timebase that the clock and SYSTIMER checks verify,
 and report FAIL with `timebase_ok=false` without it. GPIO10 and GPIO11 are free pads on the
 ESP32-H2-MINI-1 and MINI-1U (module datasheet §3.2; chip datasheet §§2.3.1–2.3.3 and 3 for pin
-functions and straps). The SYSTIMER read inherits the snapshot wait tracked in issue #92.
+functions and straps). The SYSTIMER snapshot and freshness checks use the bounded reads from issue #92.
+
+### Analog and timing self-tests
+
+These images use on-chip measurements or same-pad GPIO loopback without external wiring.
+They repeat verdicts and a `SELFTEST <name> DONE pass=N fail=M` line over USB Serial/JTAG.
+Build them from `examples/espressif/esp` with `zig build -Doptimize=ReleaseSmall`.
+The H2 application binaries are in `zig-out/firmware` with the `esp32_h2_` prefix.
+
+| HAL | Self-test | Measurement |
+| --- | --- | --- |
+| `adc` | `selftest_adc` | GPIO1 driven low/high/low and biased at midrail. Checks all four selectors and factory curves, plus a raw gain change at one fixed offset |
+| `ledc` | `selftest_h2_ledc` | GPIO10 output frequency and duty on XTAL and PLL, plus fade ramp and duration on channels 4 and 5, Busy rejection and duty validation |
+| `rmt` | `selftest_rmt` | GPIO10 TX-to-RX pulse levels and widths, including RAM wrap, fractional clock timing, cancellation and a full RX buffer |
+| `sigma_delta` | `selftest_sigma_delta` | GPIO10 output density at three programmed levels |
+| `pcnt` | `selftest_pcnt` | GPIO10 loopback counts, both thresholds and limits at their programmed counts, pause, clear and glitch filter |
+| `mcpwm` | `selftest_mcpwm` | GPIO10/11 complementary waveforms and dead time at each handoff, with frequency measured by PCNT |
+| `etm` | `selftest_etm` | GPIO10 rising events toggle GPIO11 via both channel enable banks |
+
+The LEDC HAL exposes six channels and four timers on H2. `channel(index)` returns
+`error.InvalidChannel` for indices outside 0–5. Apply the channel before setting
+duty or starting a fade, and keep exclusive ownership of the channel and its completion flag.
+On H2, configuring the channel or writing a new duty returns `error.Busy` until the previous
+update completes. The HAL reserves the channel during gamma programming
+and preserves the caller's interrupt state during the synchronization delays.
+After a fade timeout, poll `is_duty_fade_done` before retrying. H2 rejects duty
+and fade endpoints outside the bound timer's range. Timer and clock changes return
+`error.Busy` while any channel has a pending update, because a channel rebinding can still use
+its previous timer until the next overflow. Timer reconfiguration returns
+`error.InvalidDuty` if a bound channel exceeds the requested range. Unsupported selectors return
+`error.UnsupportedClockSource`. The H2 MCPWM clock sources are XTAL and PLL_F96M.
+H2 RMT polling preserves successful completion, cancellation and transfer errors on repeat calls.
+On stop, a completion or error already latched in hardware takes precedence over cancellation.
+
+ADC1 supports GPIO1–5. Callers configure the pad for analog input, then use `Adc1.read`
+for a 12-bit one-shot sample. When factory calibration is unavailable the HAL calibrates
+the hardware offset against internal ground, and reports raw samples without millivolts.
+After successful ADC initialization, the analog I2C and common front-end clocks remain owned
+by the ADC for the rest of the boot, including after PHY shutdown. Serialize ADC operations
+with radio or PHY analog register transactions.
+The ADC self-test requires factory calibration to pass its voltage checks. With the pad held
+near midrail by its weak pulls, the test reads 0 dB, 12 dB and 0 dB with a single hardware
+offset code. It requires a drop of at least 500 raw counts at 12 dB and repeatability within
+100 counts at 0 dB. It also compares the reported voltage at each range's driven-high code
+against the slope from that range's independently read factory reference, within 24 mV for
+curve correction and rounding. The two lowest ranges can both clip at midrail. Their hardware
+selectors are checked separately.
+
+Build the bus self-tests with `zig build -Doptimize=ReleaseSmall` from `examples/espressif/esp`
+and flash the named image in `zig-out/firmware/` at the application partition.
+Leave the test pads unconnected. Each image repeats its verdicts and
+`SELFTEST <name> DONE pass=N fail=M` summary over USB Serial/JTAG each second.
+
+| HAL | Image | No-wiring check |
+| --- | --- | --- |
+| `hal.i2c` (I2C0/1) | `esp32_h2_selftest_i2c.bin` | Each controller writes to and reads from the other, including a repeated START. Checks 100 kHz SCL (±2%), NACK, a held clock with successful controls, and a recovery burst and STOP on an interrupted bus |
+| `hal.spi` (SPI2 FIFO and GDMA) | `esp32_h2_selftest_spi_dma.bin` | Same-pad payload loopback across descriptors, 1 MHz transfer timing, and inverted FIFO readback |
+| `hal.i2s` (I2S0) | `esp32_h2_selftest_i2s.bin` | 16- and 32-bit stereo loopback with measured 1 MHz BCK (±2%) |
+| `hal.twai` (TWAI0) | `esp32_h2_selftest_twai.bin` | Standard, extended and remote frames with same-pad self reception and measured 125/500 kbit/s (±5%) |
+| `hal.gdma` | `esp32_h2_selftest_gdma.bin` | SRAM-to-SRAM payload and guard checks on all three channel pairs, plus TEE master-mode isolation |
+| `hal.parl_io` | `esp32_h2_selftest_parl_io.bin` | 1-, 2-, 4-, and 8-bit loopback at measured 1 MHz (±2%). During the valid-low rejection, TX must still put a full frame on the pads |
+| `hal.dedicated_gpio` | `esp32_h2_selftest_dedicated_gpio.bin` | Drive and sample both levels through each of the eight CPU GPIO channels |
+
+H2 I2C accepts rates up to 1 MHz (UM10204 Rev. 7.0 Table 11). The I2C self-test
+shares the master's SCL pad. MCPWM cycle-by-cycle faults combine the two
+open-drain SDA output pads and feed the result back to both controllers
+(H2 TRM v1.2 §§6.5, 36.3.3.4). Nine clocks are required to clear stuck SDA
+([UM10204 Rev. 7.0 §3.1.16](https://www.nxp.com/docs/en/user-guide/UM10204.pdf)).
+The H2 rev v1.2 bench measured eight complete clocks on both controllers with
+the register setting of nine used by ESP-IDF v6.1.1 `esp_driver_i2c/i2c_master.c`
+and the H2 `i2c_ll.h` (H2 TRM v1.2 §30.4.4). A setting of ten produced nine
+complete clocks in both directions with the interrupted-read fixtures. The H2
+driver uses ten and keeps SCL routed to the generator for a full 100 kHz period
+after the enable bit self-clears. It then allows a Standard-mode high phase
+before STOP.
+
+The fixtures interrupt the read during the address ACK. One lets the target
+transmit a zero byte and sample the ninth clock as a NACK. The other uses GPIO
+to hold SDA low until the ninth recovery clock starts. PCNT counts rising edges
+and verifies that SDA is held through eight rises and releases with SCL low.
+RMT independently records nine low phases. Both observe the peripheral-only SCL
+mirror (H2 TRM v1.2 §§32.2, 37.3.3). A separate counter on the bus checks for one
+GPIO STOP, and a target probe must succeed afterward.
+The rate checks use pad edge timestamps from the independent 16 MHz RMT receive
+clock path (H2 TRM v1.2 §§37.3.3, 37.3.5).
 
 ## Drivers
 
@@ -487,12 +647,15 @@ stretch, the stretched read measured +14 to +17 us over normal reads of
 
 ### Crypto accelerators
 
-| Crypto driver | Chips | Limits | Evidence |
+| Crypto driver | Chips | Limits | Historical hardware evidence |
 | --- | --- | --- | --- |
-| `sha` | C3, C6 | SHA-1/224/256; CPU, no DMA; synchronous whole-message API, exclusive against DS/HMAC; TRM §23.4.2.1 | `selftest_sha` compares empty, abc, padding boundaries and multi-block input with std.crypto: 21/21 on the C3, Super Mini ESP32-C6 and XIAO ESP32-C6, 3 runs each, at 24ebc5d1 (RAM images, 2026-11-19) |
-| `aes` | C3, C6 | AES-128/256 CPU ECB, software CBC/OFB/CTR/CFB8/CFB128 chaining; whole blocks except CFB8, no padding/authentication/DMA, exclusive against DS; TRM §§19.4–19.5 | host `aes/cfb128_vectors.zig` tests pin CFB128 to `std.crypto`; `selftest_aes` SP 800-38A encrypt/decrypt vectors: 24/24 on the C3, Super Mini ESP32-C6 and XIAO ESP32-C6, 3 runs each, at 24ebc5d1 (RAM images, 2026-11-19) |
-| `rsa` | C3, C6 | Raw integer operations: modular exponent/multiply 32–3072 bits, multiply 32–1536 bits; odd modulus, caller supplies R², little-endian u32 limbs, bounded polling, exclusive against DS; TRM §§22.3.1–22.3.4 | `selftest_rsa` compares with std.crypto.ff and wide integer multiplication: 12/12 on the C3, Super Mini ESP32-C6 and XIAO ESP32-C6, 3 runs each, at 24ebc5d1 (RAM images, 2026-11-19) |
-| `ecc` | C6 only (compile-time gate) | P-192/P-256 affine point verification and verified multiplication; big-endian fixed-size coordinates/scalars, nonzero scalar below group order; no ECDSA/ECDH protocol or Jacobian API; TRM §§20.3.2–20.7 | `selftest_ecc` compares with std.crypto P256 and ff P-192 doubling, including invalid inputs: 7/7 on the Super Mini ESP32-C6 and XIAO ESP32-C6, one image boot each, with interrupts enabled during calculations (2026-11-23) |
+| `sha` | C3, C6, H2 | SHA-1/224/256; CPU, no DMA; synchronous whole-message API, exclusive against DS/HMAC; TRM §23.4.2.1 | `selftest_sha` compared empty, abc, padding boundaries and multi-block input with std.crypto: 21/21 on the C3, Super Mini ESP32-C6 and XIAO ESP32-C6, 3 runs each, at 24ebc5d1 (RAM images, 2026-11-19) |
+| `aes` | C3, C6, H2 | AES-128/256 CPU ECB, software CBC/OFB/CTR/CFB8/CFB128 chaining; whole blocks except CFB8, no padding/authentication/DMA, exclusive against DS; TRM §§19.4–19.5 | `selftest_aes` SP 800-38A encrypt/decrypt vectors: 24/24 on the C3, Super Mini ESP32-C6 and XIAO ESP32-C6, 3 runs each, at 24ebc5d1 (RAM images, 2026-11-19) |
+| `rsa` | C3, C6, H2 | Raw integer operations: modular exponent/multiply 32–3072 bits, multiply 32–1536 bits; odd modulus, caller supplies R², little-endian u32 limbs, bounded polling, exclusive against DS; TRM §§22.3.1–22.3.4 | `selftest_rsa` compared with std.crypto.ff and wide integer multiplication: 12/12 on the C3, Super Mini ESP32-C6 and XIAO ESP32-C6, 3 runs each, at 24ebc5d1 (RAM images, 2026-11-19) |
+| `ecc` | C6, H2 | P-192/P-256 affine point verification and verified multiplication; big-endian fixed-size coordinates/scalars, nonzero scalar below group order; no ECDSA/ECDH protocol or Jacobian API; TRM §§20.3.2–20.7 | `selftest_ecc` compared with std.crypto P256 and ff P-192 doubling, including invalid inputs: 7/7 on the Super Mini ESP32-C6 and XIAO ESP32-C6, one image boot each, with interrupts enabled during calculations (2026-11-23, recorded in fb8a3848) |
+
+The TRM sections in this table refer to the ESP32-C6 TRM v1.2. See [ESP32-H2](#esp32-h2)
+for H2 self-test images. H2 hardware validation is pending.
 
 AES CFB128 uses the forward block transform for encryption and decryption, with
 ciphertext feedback. This matches ESP-IDF's `esp_aes_crypt_cfb128` CPU path in
@@ -504,7 +667,7 @@ reading TEXT_OUT. §19.5's BLOCK_MODE selection applies to DMA operations.
 The shared answers come from [NIST SP 800-38A](https://nvlpubs.nist.gov/nistpubs/Legacy/SP/nistspecialpublication800-38a.pdf)
 F.3.13–F.3.14 (AES-128) and F.3.17–F.3.18 (AES-256); F.3.15–F.3.16 are AES-192.
 Run the host regression with `zig test src/hal/aes/cfb128_vectors.zig` from this
-port directory. Firmware FAIL lines include expected/actual hex and driver errors.
+port directory to check the CFB128 answers against `std.crypto`.
 
 ### IEEE 802.15.4 raw MAC (C6)
 
@@ -1267,32 +1430,28 @@ on the C3, Super Mini ESP32-C6 and XIAO ESP32-C6, 3 runs each, at 24ebc5d1 (2026
 
 `systimer` observes four interrupts in at most five seconds of TIMG0 time (six of
 TIMG1 time), then checks their three consecutive intervals against TIMG0's 1 MHz
-counter (80 MHz APB on C3, PLL_F80M on C6, divider 80). Both counters derive from the
-one 40 MHz crystal, so each interval must be 1 s +/-100 us: the margin covers timestamp
+counter (80 MHz APB on C3, PLL_F80M on C6, PLL_F48M on H2). Both counters derive from the
+same crystal on each chip. Each interval must be 1 s +/-100 us. The margin covers timestamp
 latency (measured 999,997 to 1,000,002 us) and still fails a wrong ticks-per-us value
 (at least 6.25% off). An additional half-period observation rejects extra interrupts.
 The first alarm's phase is not scored. The ISR only clears the alarm and increments a
 volatile scalar counter; main captures timestamps with interrupts masked,
 without logging during observation. The alarm clear is forced inline so the RAM ISR
-avoids the C3's flash-resident atomic helpers. The six-second TIMG1 deadline and ROM report delays avoid
-using the clock under test: a stopped systimer or TIMG0 produces FAIL lines within
-7.5 seconds plus bounded TIMG read and reporting overhead, provided TIMG1 and the CPU run.
-All demo logging, including observation errors, uses a local USB FIFO reporter with
-one shared budget of 1,000,000 full-FIFO polls per line, including final-packet
-consumption. It never calls the systimer-based logger or reads `hal.time`. A stalled
-host may lose or truncate output; the saved PASS/FAIL lines repeat after the host
-resumes, starting with a newline to separate any previous fragment. The poll budget
-bounds CPU work, not guaranteed delivery to an absent or stalled host. See C3
-TRM v1.4 sections 10.3, 11.2.1 and C6 TRM v1.2 sections 13.3, 13.5.3, 14.3.1.
-`Unit.read` follows ESP-IDF v5.5.1 `components/hal/systimer_hal.c`
-(`systimer_hal_get_counter_value`) and both chips' `systimer_ll.h`: request a
-snapshot, poll `VALUE_VALID` without a software timeout, then retry LO/HI/LO if
-an interrupt took another snapshot. Callers must keep the unit active, its clocks
-enabled and reset released. C3 TRM v1.4 §10.4.1 and C6 TRM v1.2 §13.4.1 specify
-that UPDATE latches the value and asserts VALID; §§10.5.1/13.5.1 prescribe polling
-it. This handshake does not depend on elapsed counter ticks or an external event.
-The TRMs give no numeric completion bound; this follows IDF's active-clock contract,
-not a fault-recovery guarantee if SYSTIMER is unclocked or reset during a read.
+avoids the C3's flash-resident atomic helpers. TIMG1 supplies an independent
+observation deadline. H2 reports through the normal USB Serial/JTAG logger
+when SYSTIMER advances. MWDT0 bounds both interrupt observation and reporting
+if the counter stalls later. After a detected stall or recovery reset, H2
+uses bounded FIFO output and ROM delays. C3 and C6 use that reporter for every
+verdict. Each line has a budget of 1,000,000 full-FIFO polls, including the wait
+for the final packet. A stalled host can lose a line. The demo repeats its saved
+verdicts for late attachment.
+
+`Unit.try_read` polls for two distinct stable snapshots within a fixed attempt budget
+and returns `error.Timeout` if the budget runs out. Each latch uses UPDATE, VALUE_VALID,
+and a LO/HI/LO consistency check (C3 TRM v1.4 §§10.4.1, 10.5.1, C6 TRM v1.2
+§§13.4.1, 13.5.1, H2 TRM v1.2 §§12.4–12.5). `Unit.read` panics on its first
+timeout and uses a synthetic counter for subsequent panic reporting. See
+[ESP Shared Registers](../../../docs/design/esp-shared-registers.md) for the snapshot contract.
 
 `custom_clock_config` decodes the XTAL source and CPU/APB divider registers,
 including C6's root/AHB/APB dividers and disabled automatic APB reduction
@@ -2221,10 +2380,10 @@ It records a failure if the same image has a pending cut.
 
 ### NVS board self-test
 
-Build `examples/espressif/esp` with `zig build -Doptimize=ReleaseSmall
+For C3 and C6, build `examples/espressif/esp` with `zig build -Doptimize=ReleaseSmall
 -Dexample=selftest_nvs`. Outputs `esp32_c3_selftest_nvs.bin` and
-`esp32_c6_selftest_nvs.bin` (and ELF files); only ESP-IDF image-boot targets are
-registered. No external wiring is required. Use an existing ESP-IDF bootloader
+`esp32_c6_selftest_nvs.bin`, and `esp32_h2_selftest_nvs.bin` (and ELF files).
+All three are ESP-IDF image-boot targets. No external wiring is required. Use an existing ESP-IDF bootloader
 and ESP-IDF's default single-app partition table (`partitions_singleapp.csv`: `nvs`
 0x9000/0x6000, `phy_init` 0xf000/0x1000, `factory` 0x10000/1 MiB, with its MD5 entry) at
 `0x8000`; `partition_list` fails on any other layout. Install the app at 0x10000 with
@@ -2247,7 +2406,7 @@ re-initializes and verifies the committed values remain. In `mz_purge`, a
 raw flash reads verify the string/blob payloads were zeroed. Re-initialization
 finds those keys absent, and a new write survives commit and re-initialization
 before cleanup. This empties the test namespace, not the whole partition. A final
-`boots_increment` case increments the u32 key `boots`, commits, reopens and reads it back;
+`boot_counter_reopen` case increments the u32 key `boots`, commits, reopens and reads it back;
 This case checks the increment and same-boot reopen, not persistence across boots.
 `boots` is never erased, so `SELFTEST nvs boots=N` must rise by one on each
 reboot without reflashing (the host compares the two boots). Store initialization may repair pages and garbage

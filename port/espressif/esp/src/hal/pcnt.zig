@@ -1,16 +1,27 @@
 //! ESP32-C6 TRM v1.2 §31.2–31.3: signed edge counters and watchpoints.
+//! H2 layout and mux indices follow ESP-IDF v6.1.1
+//! esp_hal_pcnt/esp32h2/include/hal/pcnt_ll.h and soc/esp32h2/include/soc/gpio_sig_map.h.
 //! Polling API. Each unit owns channel 0; channel 1 is disabled.
 const microzig = @import("microzig");
 const gpio = @import("gpio.zig");
 const system = @import("system.zig");
+const is_h2 = @import("compatibility.zig").chip == .esp32_h2;
 comptime {
-    if (@import("compatibility.zig").chip != .esp32_c6) @compileError("PCNT requires ESP32-C6");
+    if (@import("compatibility.zig").chip == .esp32_c3) @compileError("PCNT requires ESP32-C6 or ESP32-H2");
 }
 const PCNT = microzig.chip.peripherals.PCNT;
 
 /// Call once before configuring units; does not reset other units.
 pub fn apply() void {
-    system.enable_clocks_and_release_reset(.{ .pcnt = true });
+    if (is_h2) {
+        // ESP-IDF v6.1.1 esp_hal_pcnt/esp32h2/include/hal/pcnt_ll.h.
+        const pcr = microzig.chip.peripherals.PCR;
+        const cs = microzig.interrupt.enter_critical_section();
+        defer cs.leave();
+        pcr.PCNT_CONF.modify(.{ .PCNT_CLK_EN = 1, .PCNT_RST_EN = 0 });
+    } else {
+        system.enable_clocks_and_release_reset(.{ .pcnt = true });
+    }
 }
 pub fn unit(index: u2) Unit {
     return @fromBackingInt(@intCast(index));
@@ -66,6 +77,10 @@ pub const Unit = enum(u2) {
         return @bitCast(self.count_reg().read().PULSE_CNT_U);
     }
     pub fn events(self: Unit) Events {
+        // ESP-IDF v6.1.1 soc/esp32h2/register/soc/pcnt_reg.h: U_STATUS
+        // latches are valid only for a pending threshold event (INT_RAW).
+        if (is_h2 and PCNT.INT_RAW.raw & (@as(u32, 1) << @backingInt(self)) == 0)
+            return .{ .threshold0 = false, .threshold1 = false, .low_limit = false, .high_limit = false, .zero = false };
         const value = self.status_reg().read();
         return .{ .threshold0 = value.CNT_THR_THRES0_LAT_U == 1, .threshold1 = value.CNT_THR_THRES1_LAT_U == 1, .low_limit = value.CNT_THR_L_LIM_LAT_U == 1, .high_limit = value.CNT_THR_H_LIM_LAT_U == 1, .zero = value.CNT_THR_ZERO_LAT_U == 1 };
     }

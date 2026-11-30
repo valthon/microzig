@@ -1,13 +1,12 @@
-//! ESP32-C3/C6 timer0 in each timer group.
-//! C3 TRM v1.4 §§11.2–11.3; C6 TRM v1.2 §§14.2–14.3.
-//! The caller owns the group; serialize access with any interrupt handler.
+//! ESP32-C3/C6/H2 timer0 in each timer group.
+//! H2 TRM v1.2 §§13.3, 13.6; C3 TRM v1.4 §§11.2–11.3; C6 TRM v1.2 §§14.2–14.3.
+//! The caller owns configuration and must serialize it with any interrupt handler.
 
 const shared = @import("shared-registers");
 const chip = @import("compatibility.zig").chip;
 const chip_specific = switch (chip) {
-    .esp32_h2 => @compileError("timer is not ported to ESP32-H2"),
     .esp32_c3 => @import("timer/esp32_c3.zig"),
-    .esp32_c6 => @import("timer/esp32_c6.zig"),
+    .esp32_c6, .esp32_h2 => @import("timer/esp32_c6.zig"),
 };
 
 const microzig = @import("microzig");
@@ -26,21 +25,20 @@ pub const Group = enum(u1) {
     }
 
     /// Enables the group without resetting an active timer or watchdog.
-    /// `hal.system.init` holds both groups in reset, and leaving reset restores
+    /// On C3 and C6, `hal.system.init` holds both groups in reset. Leaving reset restores
     /// TIMG_WDT_FLASHBOOT_MOD_EN = 1: the MWDT then runs its flash-boot stage 0
     /// although WDT_EN = 0 (C3 TRM v1.4 §12.2.2.4, register 11.10; C6 TRM v1.2
-    /// §15.2.2.4, register 14.10). Only when releasing reset, clear it again
+    /// §15.2.2.4, register 14.10; H2 TRM v1.2 §13.6). When releasing reset, clear it
     /// atomically with respect to interrupts. An active MWDT is never touched.
     pub fn enable_clock(self: Group) void {
         const cs = microzig.interrupt.enter_critical_section();
         defer cs.leave();
         const was_reset = switch (chip) {
-            .esp32_h2 => @compileError("timer is not ported to ESP32-H2"),
             .esp32_c3 => switch (self) {
                 .timg0 => peripherals.SYSTEM.PERIP_RST_EN0.read().TIMERGROUP_RST != 0,
                 .timg1 => peripherals.SYSTEM.PERIP_RST_EN0.read().TIMERGROUP1_RST != 0,
             },
-            .esp32_c6 => switch (self) {
+            .esp32_c6, .esp32_h2 => switch (self) {
                 .timg0 => peripherals.PCR.TIMERGROUP0_CONF.read().TG0_RST_EN != 0,
                 .timg1 => peripherals.PCR.TIMERGROUP1_CONF.read().TG1_RST_EN != 0,
             },
@@ -58,6 +56,7 @@ pub const Group = enum(u1) {
     }
 
     pub fn interrupt_source(self: Group) microzig.cpu.interrupt.Source {
+        // H2 uses the C6 source names (ESP-IDF v6.1.1 soc/esp32h2/include/soc/interrupts.h).
         return switch (self) {
             .timg0 => if (chip == .esp32_c3) .tg0_t0_level else .tg0_t0,
             .timg1 => if (chip == .esp32_c3) .tg1_t0_level else .tg1_t0,
@@ -67,8 +66,9 @@ pub const Group = enum(u1) {
     pub const Config = struct {
         /// Zero encodes 65536; one and two both divide by two
         /// (C3 TRM v1.4 §11.2.1; C6 TRM v1.2 §14.3.1).
-        divider: u16 = 80,
+        divider: u16 = if (chip == .esp32_h2) 48 else 80,
         /// Select 40 MHz XTAL instead of 80 MHz APB (C3) / PLL_F80M (C6).
+        /// On H2, select 32 MHz XTAL instead of 48 MHz PLL_F48M.
         use_xtal: bool = false,
         increase: bool = true,
     };
@@ -79,7 +79,23 @@ pub const Group = enum(u1) {
         const r = self.registers();
         shared.guarded_modify(microzig.interrupt, &r.REGCLK, .{ .TIMER_CLK_IS_ACTIVE = 1 });
         self.set_enabled(false);
-        chip_specific.configure_timer(self, config);
+        if (chip == .esp32_h2) {
+            // ESP-IDF v6.1.1 esp_hal_timg/esp32h2/include/hal/timer_ll.h:
+            // mux 0 = XTAL, mux 2 = PLL_F48M. The timer registers match C6.
+            const sel: u2 = if (config.use_xtal) 0 else 2;
+            const pcr = peripherals.PCR;
+            switch (self) {
+                .timg0 => pcr.TIMERGROUP0_TIMER_CLK_CONF.modify(.{ .TG0_TIMER_CLK_SEL = sel, .TG0_TIMER_CLK_EN = 1 }),
+                .timg1 => pcr.TIMERGROUP1_TIMER_CLK_CONF.modify(.{ .TG1_TIMER_CLK_SEL = sel, .TG1_TIMER_CLK_EN = 1 }),
+            }
+            r.TCONFIG.write(.{
+                .T_AUTORELOAD = 0,
+                .T_DIVIDER = config.divider,
+                .T_INCREASE = @intFromBool(config.increase),
+            });
+        } else {
+            chip_specific.configure_timer(self, config);
+        }
         chip_specific.reset_divider(r);
         self.set_interrupt_enabled(false);
         self.clear_interrupt();
@@ -115,6 +131,7 @@ pub const Group = enum(u1) {
     }
 
     pub fn set_interrupt_enabled(self: Group, enabled: bool) void {
+        // H2 TRM v1.2 §13.6: timer and watchdog enables share this R/W word.
         shared.guarded_modify(microzig.interrupt, &self.registers().INT_ENA_TIMERS, .{ .T0_INT_ENA = @intFromBool(enabled) });
     }
 

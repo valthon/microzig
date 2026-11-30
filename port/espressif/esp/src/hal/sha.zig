@@ -1,7 +1,10 @@
 //! CPU SHA, ESP32-C6 TRM v1.2 §§23.4.1–23.4.2.1 (same CPU interface on C3).
+//! H2 uses the same CPU path per ESP-IDF v6.1.1 components/esp_hal_security/esp32h2/include/hal/sha_ll.h.
 //! Synchronous, no allocation. Do not use from interrupts or concurrently with DS/HMAC.
 const std = @import("std");
 const microzig = @import("microzig");
+const is_h2 = @import("compatibility.zig").chip == .esp32_h2;
+const PCR = microzig.chip.peripherals.PCR;
 const system = @import("system.zig");
 const SHA = microzig.chip.peripherals.SHA;
 const CPU = microzig.chip.peripherals.SHA_CPU;
@@ -25,11 +28,29 @@ pub fn hash(algorithm: Algorithm, input: []const u8, output: []u8) Error!void {
     if (output.len != algorithm.digest_length()) return error.InvalidOutput;
     const cs = microzig.interrupt.enter_critical_section();
     defer cs.leave();
-    system.enable_clocks_and_release_reset(.{ .crypto_sha = true });
-    // ESP-IDF sha_ll_reset_register: these parent reset lines also hold SHA in reset.
-    system.peripheral_reset_clear(.{ .crypto_ds = true, .crypto_hmac = true });
-    system.peripheral_reset(.{ .crypto_sha = true });
-    defer system.peripheral_reset(.{ .crypto_sha = true });
+    if (is_h2) {
+        // ESP-IDF v6.1.1 components/esp_hal_security/esp32h2/include/hal/sha_ll.h:
+        // Clock and reset the engine, then release the parent resets that hold it in reset.
+        PCR.SHA_CONF.modify_one("SHA_CLK_EN", 1);
+        PCR.SHA_CONF.modify_one("SHA_RST_EN", 1);
+        PCR.SHA_CONF.modify_one("SHA_RST_EN", 0);
+        PCR.DS_CONF.modify_one("DS_RST_EN", 0);
+        PCR.HMAC_CONF.modify_one("HMAC_RST_EN", 0);
+        PCR.ECDSA_CONF.modify_one("ECDSA_RST_EN", 0);
+    } else {
+        system.enable_clocks_and_release_reset(.{ .crypto_sha = true });
+        // ESP-IDF sha_ll_reset_register: these parent reset lines also hold SHA in reset.
+        system.peripheral_reset_clear(.{ .crypto_ds = true, .crypto_hmac = true });
+        system.peripheral_reset(.{ .crypto_sha = true });
+    }
+    defer {
+        if (is_h2) {
+            PCR.SHA_CONF.modify_one("SHA_RST_EN", 1);
+            PCR.SHA_CONF.modify_one("SHA_CLK_EN", 0);
+        } else {
+            system.peripheral_reset(.{ .crypto_sha = true });
+        }
+    }
     SHA.MODE.write(.{ .MODE = @backingInt(algorithm) });
     var offset: usize = 0;
     var first = true;

@@ -1,17 +1,19 @@
-//! ESP32-C3/C6 watchdogs (C3 TRM v1.4 ch.12; C6 TRM v1.2 ch.15).
+//! ESP32-C3/C6/H2 watchdogs (C3 TRM v1.4 ch.12; C6 TRM v1.2 ch.15).
 //! The caller owns watchdog policy. Protected register transactions mask interrupts.
 //! XTAL32K watchdog is intentionally untouched.
 
 const shared = @import("shared-registers");
-const chip_specific = switch (@import("compatibility.zig").chip) {
-    .esp32_h2 => @compileError("wdt is not ported to ESP32-H2"),
+const chip = @import("compatibility.zig").chip;
+const chip_specific = switch (chip) {
     .esp32_c3 => @import("wdt/esp32_c3.zig"),
-    .esp32_c6 => @import("wdt/esp32_c6.zig"),
+    .esp32_c6, .esp32_h2 => @import("wdt/esp32_c6.zig"),
 };
 
 const microzig = @import("microzig");
 const std = @import("std");
+const peripherals = microzig.chip.peripherals;
 const timer = @import("timer.zig");
+// ESP-IDF v6.1.1 esp_hal_wdt/esp32h2/include/hal/{mwdt,lpwdt}_ll.h.
 const key = 0x50d83aa1;
 
 pub const Action = enum(u2) { off, interrupt, reset_cpu, reset_core };
@@ -20,7 +22,7 @@ pub const Stage = struct { timeout: u32, action: Action = .off };
 pub const RtcStage = struct {
     /// Raw HOLD value in RTC slow-clock cycles. Stage 0's effective timeout is
     /// HOLD << (EFUSE_WDT_DELAY_SEL + 1), unlike stages 1–3
-    /// (C3 TRM v1.4 §12.2.2.2; C6 TRM v1.2 §15.2.2.2).
+    /// (C3 TRM v1.4 §12.2.2.2; C6 TRM v1.2 §15.2.2.2; H2 TRM v1.2 §14.2.2).
     timeout: u32,
     action: RtcAction = .off,
 };
@@ -44,14 +46,42 @@ pub const Main = enum(u1) {
         shared.modify(&r.REGCLK, .{ .WDT_CLK_IS_ACTIVE = 1 });
         const protection = shared.unlock(&r.WDTWPROTECT, key);
         defer protection.lock();
-        shared.modify(&r.WDTCONFIG0, .{ .WDT_EN = 0 });
+        // Commit the disable on the current source before selecting another.
+        // H2 TRM v1.2 §13.6: FLASHBOOT can run with WDT_EN cleared.
+        if (chip == .esp32_h2)
+            shared.modify(&r.WDTCONFIG0, .{ .WDT_EN = 0, .WDT_FLASHBOOT_MOD_EN = 0 })
+        else
+            shared.modify(&r.WDTCONFIG0, .{ .WDT_EN = 0 });
         shared.modify(&r.WDTCONFIG0, .{ .WDT_CONF_UPDATE_EN = 1 });
+        if (chip == .esp32_h2) {
+            // ESP-IDF v6.1.1 esp_hal_wdt/esp32h2/include/hal/mwdt_ll.h:
+            // the functional gate is independent of the clock mux.
+            switch (g) {
+                .timg0 => set_h2_clock(r, &peripherals.PCR.TIMERGROUP0_WDT_CLK_CONF, "TG0", use_xtal),
+                .timg1 => set_h2_clock(r, &peripherals.PCR.TIMERGROUP1_WDT_CLK_CONF, "TG1", use_xtal),
+            }
+        }
         r.WDTCONFIG1.write(.{ .WDT_CLK_PRESCALE = prescaler, .WDT_DIVCNT_RST = 1 });
         r.WDTCONFIG2.write(.{ .WDT_STG0_HOLD = stages[0].timeout });
         r.WDTCONFIG3.write(.{ .WDT_STG1_HOLD = stages[1].timeout });
         r.WDTCONFIG4.write(.{ .WDT_STG2_HOLD = stages[2].timeout });
         r.WDTCONFIG5.write(.{ .WDT_STG3_HOLD = stages[3].timeout });
-        chip_specific.configure_main(g, use_xtal, stages);
+        if (chip == .esp32_h2) {
+            shared.modify(&r.WDTCONFIG0, .{
+                .WDT_STG0 = @backingInt(stages[0].action),
+                .WDT_STG1 = @backingInt(stages[1].action),
+                .WDT_STG2 = @backingInt(stages[2].action),
+                .WDT_STG3 = @backingInt(stages[3].action),
+                .WDT_FLASHBOOT_MOD_EN = 0,
+                .WDT_PROCPU_RESET_EN = 1,
+                // ESP-IDF v6.1.1 esp_hal_wdt/wdt_hal_iram.c selects
+                // 3.2 us reset pulses for both modes.
+                .WDT_CPU_RESET_LENGTH = 7,
+                .WDT_SYS_RESET_LENGTH = 7,
+            });
+        } else {
+            chip_specific.configure_main(g, use_xtal, stages);
+        }
         // TIMG_WDTCONFIG0 update strobe commits buffered configuration
         // (C3 TRM v1.4 §11.5; C6 TRM v1.2 §14.6). Feed is a command.
         shared.modify(&r.WDTCONFIG0, .{ .WDT_CONF_UPDATE_EN = 1 });
@@ -59,6 +89,20 @@ pub const Main = enum(u1) {
         self.clear_interrupt();
         shared.modify(&r.WDTCONFIG0, .{ .WDT_EN = 1 });
         shared.modify(&r.WDTCONFIG0, .{ .WDT_CONF_UPDATE_EN = 1 });
+    }
+
+    fn set_h2_clock(r: @TypeOf(peripherals.TIMG0), clock: anytype, comptime prefix: []const u8, use_xtal: bool) void {
+        var config = clock.read();
+        if (@field(config, prefix ++ "_WDT_CLK_EN") == 0) {
+            // On first use, let the disable strobe reach the watchdog with
+            // the existing selection before changing its rate.
+            @field(config, prefix ++ "_WDT_CLK_EN") = 1;
+            clock.write(config);
+            shared.modify(&r.WDTCONFIG0, .{ .WDT_CONF_UPDATE_EN = 1 });
+        }
+        // ESP-IDF v6.1.1 mwdt_ll.h selects XTAL at 0 and PLL_F48M at 2.
+        @field(config, prefix ++ "_WDT_CLK_SEL") = if (use_xtal) 0 else 2;
+        clock.write(config);
     }
 
     pub fn feed(self: Main) void {
@@ -79,6 +123,7 @@ pub const Main = enum(u1) {
     }
 
     pub fn set_interrupt_enabled(self: Main, enabled: bool) void {
+        // H2 TRM v1.2 §13.6: timer and watchdog enables share this R/W word.
         shared.guarded_modify(microzig.interrupt, &self.group().registers().INT_ENA_TIMERS, .{ .WDT_INT_ENA = @intFromBool(enabled) });
     }
 
@@ -87,9 +132,93 @@ pub const Main = enum(u1) {
     }
 };
 
-pub const Rtc = chip_specific.Rtc;
-pub const Super = chip_specific.Super;
-pub const disable_at_boot = chip_specific.disable_at_boot;
+pub const Rtc = if (chip == .esp32_h2) struct {
+    // H2 shares the RTC watchdog configuration, feed and disable registers
+    // (ESP-IDF v6.1.1 esp_hal_wdt/esp32h2/include/hal/lpwdt_ll.h).
+    pub const configure = chip_specific.Rtc.configure;
+    pub const feed = chip_specific.Rtc.feed;
+    pub const disable = chip_specific.Rtc.disable;
+    pub const recover_usb_at_startup = recover_h2_usb_at_startup;
+} else chip_specific.Rtc;
+
+fn recover_h2_usb_at_startup() void {
+    const p = peripherals;
+    // ESP-IDF v6.1.1 soc/esp32h2/include/soc/reset_reasons.h.
+    switch (p.LP_CLKRST.RESET_CAUSE.read().RESET_CAUSE) {
+        0x07, 0x08, 0x09, 0x0b, 0x0d, 0x10, 0x11, 0x12 => {},
+        else => return,
+    }
+    const saved = p.USB_DEVICE.CONF0.read();
+    if (saved.USB_PAD_ENABLE == 0) return;
+
+    // ESP-IDF v6.1.1 esp_system/port/soc/esp32h2/system_internal.c keeps
+    // BBPLL running across orderly CPU restart. An autonomous watchdog can
+    // reset the digital core without that preparation. Startup restores
+    // clocks first, then resets the USJ block and forces a host disconnect.
+    // esp_hal_usb/esp32h2/include/hal/usb_serial_jtag_ll.h gives the PCR
+    // reset pulse. soc/esp32h2/register/soc/usb_serial_jtag_reg.h defines
+    // the pad and pull override controls.
+    var detached = saved;
+    detached.USB_PAD_ENABLE = 0;
+    detached.PAD_PULL_OVERRIDE = 1;
+    detached.DP_PULLUP = 0;
+    detached.DM_PULLUP = 0;
+    detached.DP_PULLDOWN = 0;
+    detached.DM_PULLDOWN = 0;
+    p.USB_DEVICE.CONF0.write(detached);
+    @import("system.zig").peripheral_reset(.{ .usb_device = true });
+    p.USB_DEVICE.CONF0.write(detached);
+    // USB recovery must also finish after a watchdog triggered by a stalled
+    // SYSTIMER counter. The ROM delay runs from the configured CPU clock.
+    @import("rom.zig").delay_us(100_000);
+    p.USB_DEVICE.CONF0.write(saved);
+}
+
+pub const Super = if (chip == .esp32_h2) struct {
+    pub fn feed() void {
+        command(false, true);
+    }
+
+    pub fn disable() void {
+        command(true, false);
+    }
+
+    fn command(disable_watchdog: bool, feed_watchdog: bool) void {
+        // H2 TRM v1.2 §14.6 RTC_WDT_SWD_CONFIG_REG mixes persistent
+        // settings, status and write triggers. Preserve only settings.
+        const r = peripherals.LP_WDT;
+        const cs = microzig.interrupt.enter_critical_section();
+        defer cs.leave();
+        const protection = shared.unlock(&r.SWD_WPROTECT, key);
+        defer protection.lock();
+        const config = r.SWD_CONFIG.read();
+        r.SWD_CONFIG.write(.{
+            .SWD_AUTO_FEED_EN = config.SWD_AUTO_FEED_EN,
+            .SWD_SIGNAL_WIDTH = config.SWD_SIGNAL_WIDTH,
+            .SWD_DISABLE = if (disable_watchdog) 1 else config.SWD_DISABLE,
+            .SWD_FEED = @intFromBool(feed_watchdog),
+        });
+    }
+} else chip_specific.Super;
+
+pub fn disable_at_boot() void {
+    if (chip != .esp32_h2) return chip_specific.disable_at_boot();
+
+    // ESP32-H2 TRM v1.2 §§13.6, 14.6. Keep startup's MWDT update
+    // strobe and clear flash-boot mode before applying the clock config.
+    inline for (.{ peripherals.TIMG0, peripherals.TIMG1 }) |r| {
+        const cs = microzig.interrupt.enter_critical_section();
+        defer cs.leave();
+        const protection = shared.unlock(&r.WDTWPROTECT, key);
+        defer protection.lock();
+        r.WDTCONFIG0.write_raw(0);
+        var disabled: @TypeOf(r.WDTCONFIG0.read()) = @bitCast(@as(u32, 0));
+        disabled.WDT_CONF_UPDATE_EN = 1;
+        r.WDTCONFIG0.write(disabled);
+    }
+    Rtc.disable();
+    Super.disable();
+}
 
 /// C6 sleep owns this temporary RWDT only when no application RWDT is active.
 /// IDF v5.5.1 sleep_modes.c:1557–1565 uses stage 0 RESET_RTC at one second.

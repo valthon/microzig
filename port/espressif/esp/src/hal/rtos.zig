@@ -110,6 +110,7 @@ var idle_task: Task = .{
 };
 
 var rtos_state: RTOS_State = undefined;
+var initialized: bool = false;
 pub const RTOS_State = struct {
     ready_queue: ReadyPriorityQueue = .{},
     sleep_queues: [2]DoublyLinkedList = @splat(.{}),
@@ -165,6 +166,18 @@ pub fn init() void {
     var _hptw = false;
     make_ready(&idle_task, &_hptw);
 
+    if (@import("compatibility.zig").chip == .esp32_h2) {
+        // H2 startup preserves SYSTIMER and software interrupt state.
+        // ESP-IDF v6.1.1 soc/esp32h2/register/soc/{systimer,intpri}_reg.h.
+        microzig.cpu.interrupt.disable(rtos_options.interrupt);
+        const alarm = rtos_options.systimer_alarm;
+        alarm.set_interrupt_enabled(false);
+        alarm.set_enabled(false);
+        alarm.clear_interrupt();
+        alarm.set_mode(.target);
+        rtos_options.cpu_interrupt.set_pending(false);
+    }
+
     // unit0 is already enabled as it is used by `hal.time`.
     if (rtos_options.systimer_unit != .unit0) {
         rtos_options.systimer_unit.apply(.enabled);
@@ -181,6 +194,12 @@ pub fn init() void {
     microzig.cpu.interrupt.set_type(rtos_options.interrupt, .level);
     microzig.cpu.interrupt.set_priority(rtos_options.interrupt, .lowest);
     microzig.cpu.interrupt.enable(rtos_options.interrupt);
+    initialized = true;
+}
+
+/// Also covers applications that start the scheduler explicitly with init().
+pub fn is_initialized() bool {
+    return initialized;
 }
 
 fn init_scheduler(caller: *Task) void {

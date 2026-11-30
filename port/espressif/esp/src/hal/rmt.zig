@@ -1,10 +1,11 @@
 //! ESP32-C3/C6 RMT, C3 TRM v1.4 §§33.3–33.5; C6 TRM v1.2 §§37.3–37.5. Polling only; callers exclusively
 //! own the peripheral and must service each half-block before the next fills.
 
-const chip_specific = switch (@import("compatibility.zig").chip) {
-    .esp32_h2 => @compileError("rmt is not ported to ESP32-H2"),
+const chip = @import("compatibility.zig").chip;
+const is_h2 = chip == .esp32_h2;
+const chip_specific = switch (chip) {
     .esp32_c3 => @import("rmt/esp32_c3.zig"),
-    .esp32_c6 => @import("rmt/esp32_c6.zig"),
+    .esp32_c6, .esp32_h2 => @import("rmt/esp32_c6.zig"),
 };
 
 const std = @import("std");
@@ -40,13 +41,28 @@ pub fn init(config: ClockConfig) error{InvalidDivider}!void {
     if (config.numerator != 0 and
         (config.denominator == 0 or config.numerator >= config.denominator))
         return error.InvalidDivider;
-    system.enable_clocks_and_release_reset(.{ .rmt = true });
-    system.peripheral_reset(.{ .rmt = true });
+    chip_specific_reset();
     chip_specific.configure_clock(config);
     RMT.INT_ENA.write_raw(0);
     RMT.INT_CLR.write_raw(0x3fff);
 }
 
+fn chip_specific_reset() void {
+    if (is_h2) {
+        // ESP-IDF v6.1.1 esp_hal_rmt/esp32h2/include/hal/rmt_ll.h.
+        const pcr = microzig.chip.peripherals.PCR;
+        const cs = microzig.interrupt.enter_critical_section();
+        defer cs.leave();
+        pcr.RMT_CONF.modify(.{ .RMT_CLK_EN = 1, .RMT_RST_EN = 1 });
+        pcr.RMT_CONF.modify(.{ .RMT_RST_EN = 0 });
+    } else {
+        system.enable_clocks_and_release_reset(.{ .rmt = true });
+        system.peripheral_reset(.{ .rmt = true });
+    }
+}
+
+// ESP-IDF v6.1.1 soc/esp32h2/ld/esp32h2.peripherals.ld (RMTMEM),
+// soc_caps.h and esp_hal_rmt/esp32h2/include/hal/rmt_ll.h.
 // RAM has no generated register declaration. Address each 32-bit RAM word
 // through Mmio; the four 48-word blocks start at RMT + 0x400 (§33.3.2).
 fn memory(channel: usize, offset: usize) *volatile microzig.mmio.Mmio(u32) {
@@ -83,7 +99,7 @@ pub fn Tx(comptime channel: u1) type {
         items: []const Item,
         next: usize,
         half: usize = 0,
-        finished: bool = false,
+        finished: if (is_h2) ?(PollError!bool) else bool = if (is_h2) null else false,
 
         /// Keep items alive until complete. No ISR may access this channel.
         /// Durations must satisfy TRM v1.4 equations 33.1 and 33.3 (continuous).
@@ -109,14 +125,22 @@ pub fn Tx(comptime channel: u1) type {
             }
         }
 
-        /// Returns true on end; errors stop the channel. Call often enough to
+        pub const PollError = error{TxError} || if (is_h2) error{Cancelled} else error{};
+
+        /// Returns true on successful end. H2 preserves failure and
+        /// cancellation results across calls. Call often enough to
         /// refill 24 items before the other 24 have transmitted. Missed service
         /// deadlines cannot be detected reliably by RMT hardware.
-        pub fn poll(self: *Self) error{TxError}!bool {
-            if (self.finished) return true;
-            const raw = RMT.INT_RAW.raw;
+        pub fn poll(self: *Self) PollError!bool {
+            if (is_h2) {
+                if (self.finished) |result| return result;
+            } else if (self.finished) return true;
+            return poll_latched(self, RMT.INT_RAW.raw);
+        }
+
+        fn poll_latched(self: *Self, raw: u32) PollError!bool {
             if (raw & error_mask != 0) {
-                self.stop();
+                self.terminate(error.TxError);
                 return error.TxError;
             }
             if (raw & end_mask != 0) {
@@ -132,9 +156,27 @@ pub fn Tx(comptime channel: u1) type {
             return false;
         }
 
+        /// H2 gives terminal events present in the pre-stop interrupt
+        /// snapshot precedence over cancellation (H2 TRM v1.2 §37.3.7).
         pub fn stop(self: *Self) void {
+            if (is_h2) {
+                if (self.finished != null) return;
+                const raw = RMT.INT_RAW.raw;
+                if (raw & (end_mask | error_mask) != 0) {
+                    // A terminal flag makes poll_latched record the result.
+                    self.finished = self.poll_latched(raw);
+                    return;
+                }
+                self.terminate(error.Cancelled);
+            } else {
+                self.terminate(true);
+            }
+        }
+
+        fn terminate(self: *Self, result: PollError!bool) void {
+            if (is_h2 and self.finished != null) return;
             chip_specific.stop_tx(channel);
-            self.finished = true;
+            self.finished = if (is_h2) result else true;
         }
     };
 }
@@ -164,7 +206,7 @@ pub fn Rx(comptime channel: u2) type {
         buffer: []Item,
         count: usize = 0,
         cursor: usize = 0,
-        finished: bool = false,
+        finished: if (is_h2) ?(PollError!bool) else bool = if (is_h2) null else false,
 
         /// Buffer may include the final idle/end-marker item. Service every
         /// 24 items; each channel uses only its own RAM block.
@@ -177,7 +219,10 @@ pub fn Rx(comptime channel: u2) type {
         }
 
         fn copy(self: *Self, count: usize) error{BufferFull}!void {
-            if (count > self.buffer.len - self.count) return error.BufferFull;
+            if (count > self.buffer.len - self.count) {
+                self.terminate(error.BufferFull);
+                return error.BufferFull;
+            }
             // Read completed words through NONFIFO addressing while the receiver
             // owns RAM. In wrap mode it writes the other half during a threshold
             // copy (§33.3.5.2); finish copying before it wraps back to this half.
@@ -190,14 +235,22 @@ pub fn Rx(comptime channel: u2) type {
             }
         }
 
-        pub fn poll(self: *Self) error{ RxError, BufferFull }!bool {
-            if (self.finished) return true;
-            const raw = RMT.INT_RAW.raw;
+        pub const PollError = error{ RxError, BufferFull } || if (is_h2) error{Cancelled} else error{};
+
+        /// H2 retains the terminal result. Buffer contents are partial after
+        /// an error or cancellation, even if some items were copied.
+        pub fn poll(self: *Self) PollError!bool {
+            if (is_h2) {
+                if (self.finished) |result| return result;
+            } else if (self.finished) return true;
+            return poll_latched(self, RMT.INT_RAW.raw);
+        }
+
+        fn poll_latched(self: *Self, raw: u32) PollError!bool {
             if (raw & error_mask != 0) {
-                self.stop();
+                self.terminate(error.RxError);
                 return error.RxError;
             }
-            errdefer self.stop();
             if (raw & threshold_mask != 0) {
                 RMT.INT_CLR.write_raw(threshold_mask);
                 try self.copy(half_words);
@@ -205,15 +258,34 @@ pub fn Rx(comptime channel: u2) type {
             if (raw & end_mask != 0) {
                 const end = @as(usize, chip_specific.rx_end(channel)) % block_words;
                 try self.copy((end + block_words - self.cursor) % block_words);
-                self.stop();
+                self.terminate(true);
                 return true;
             }
             return false;
         }
 
+        /// H2 gives terminal events present in the pre-stop interrupt
+        /// snapshot precedence over cancellation (H2 TRM v1.2 §37.3.7).
         pub fn stop(self: *Self) void {
+            if (is_h2) {
+                if (self.finished != null) return;
+                const raw = RMT.INT_RAW.raw;
+                if (raw & (end_mask | error_mask) != 0) {
+                    // poll_latched records the successful or failed result,
+                    // including draining the final RX words on completion.
+                    self.finished = self.poll_latched(raw);
+                    return;
+                }
+                self.terminate(error.Cancelled);
+            } else {
+                self.terminate(true);
+            }
+        }
+
+        fn terminate(self: *Self, result: PollError!bool) void {
+            if (is_h2 and self.finished != null) return;
             chip_specific.stop_rx(channel);
-            self.finished = true;
+            self.finished = if (is_h2) result else true;
         }
     };
 }

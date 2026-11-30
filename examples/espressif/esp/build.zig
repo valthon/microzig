@@ -12,6 +12,9 @@ pub fn build(b: *std.Build) void {
     const optimize = b.standardOptimizeOption(.{});
     const sleep_report = b.option(enum { oled, beacon }, "sleep_report", "C3 sleep reporter on GPIO5/6 (default oled)") orelse .oled;
     const maybe_example = b.option([]const u8, "example", "only build matching examples");
+    const nvs_test_table_offset = b.option(u32, "nvs-test-table-offset", "active bootloader partition-table offset for the H2 destructive NVS self-test");
+    const flash_test_table_offset = b.option(u32, "flash-test-table-offset", "active bootloader partition-table offset for the destructive flash self-test");
+    const h2_flash_test_table_offset = b.option(u32, "h2-flash-test-table-offset", "H2 override for the flash self-test partition-table offset");
     const wifi_ssid = b.option([]const u8, "wifi_ssid", "Wi-Fi station SSID for tcp_server and Wi-Fi self-tests") orelse "SSID";
     const wifi_password = b.option([]const u8, "wifi_password", "Wi-Fi station passphrase for tcp_server and Wi-Fi self-tests") orelse "";
     // Names of hal.radio.wifi.AuthMethod; the station joins no AP weaker than this.
@@ -146,7 +149,6 @@ pub fn build(b: *std.Build) void {
 
     const h2_negative_sources = b.addWriteFiles();
     for ([_][]const u8{
-        "i2c",
         "radio.wifi",
         "radio.espnow",
         "radio.bluetooth",
@@ -243,21 +245,25 @@ pub fn build(b: *std.Build) void {
         .{ .name = "selftest_lp_timer", .file = "src/selftest_lp_timer.zig", .chips = &.{.esp32_c6}, .lp_image = .timer },
         .{ .name = "selftest_lp_core", .file = "src/selftest_lp_core.zig", .chips = &.{.esp32_c6}, .lp_image = .counter },
         .{ .name = "selftest_i2c", .file = "src/selftest_i2c.zig" },
+        .{ .name = "selftest_i2c", .file = "src/selftest_h2_i2c.zig", .chips = &.{.esp32_h2} },
         .{ .name = "selftest_i2s", .file = "src/selftest_i2s.zig" },
+        .{ .name = "selftest_i2s", .file = "src/selftest_h2_i2s.zig", .chips = &.{.esp32_h2} },
         .{ .name = "selftest_parl_io", .file = "src/selftest_parl_io.zig", .chips = &.{.esp32_c6} },
-        .{ .name = "selftest_dedicated_gpio", .file = "src/selftest_dedicated_gpio.zig" },
-        .{ .name = "selftest_gdma", .file = "src/selftest_gdma.zig" },
-        .{ .name = "selftest_ecc", .file = "src/selftest_ecc.zig", .chips = &.{.esp32_c6} },
-        .{ .name = "selftest_rsa", .file = "src/selftest_rsa.zig" },
-        .{ .name = "selftest_aes", .file = "src/selftest_aes.zig" },
-        .{ .name = "selftest_sha", .file = "src/selftest_sha.zig" },
-        .{ .name = "selftest_nvs", .file = "src/selftest_nvs.zig", .chips = &.{ .esp32_c3, .esp32_c6 }, .features = .{ .image_boot_only = true } },
-        .{ .name = "selftest_mcpwm", .file = "src/selftest_mcpwm.zig", .chips = &.{.esp32_c6} },
-        .{ .name = "selftest_etm", .file = "src/selftest_etm.zig", .chips = &.{.esp32_c6} },
-        .{ .name = "selftest_pcnt", .file = "src/selftest_pcnt.zig", .chips = &.{.esp32_c6} },
-        .{ .name = "selftest_sigma_delta", .file = "src/selftest_sigma_delta.zig", .chips = &.{ .esp32_c3, .esp32_c6 } },
+        .{ .name = "selftest_parl_io", .file = "src/selftest_h2_parl_io.zig", .chips = &.{.esp32_h2} },
+        .{ .name = "selftest_dedicated_gpio", .file = "src/selftest_dedicated_gpio.zig", .chips = &.{ .esp32_c3, .esp32_c6, .esp32_h2 } },
+        .{ .name = "selftest_gdma", .file = "src/selftest_gdma.zig", .chips = &.{ .esp32_c3, .esp32_c6, .esp32_h2 } },
+        .{ .name = "selftest_ecc", .file = "src/selftest_ecc.zig", .chips = &.{ .esp32_c6, .esp32_h2 } },
+        .{ .name = "selftest_rsa", .file = "src/selftest_rsa.zig", .chips = &.{ .esp32_c3, .esp32_c6, .esp32_h2 } },
+        .{ .name = "selftest_aes", .file = "src/selftest_aes.zig", .chips = &.{ .esp32_c3, .esp32_c6, .esp32_h2 } },
+        .{ .name = "selftest_sha", .file = "src/selftest_sha.zig", .chips = &.{ .esp32_c3, .esp32_c6, .esp32_h2 } },
+        .{ .name = "selftest_nvs", .file = "src/selftest_nvs.zig", .chips = &.{ .esp32_c3, .esp32_c6, .esp32_h2 }, .features = .{ .image_boot_only = true } },
+        .{ .name = "selftest_mcpwm", .file = "src/selftest_mcpwm.zig", .chips = &.{ .esp32_c6, .esp32_h2 } },
+        .{ .name = "selftest_etm", .file = "src/selftest_etm.zig", .chips = &.{ .esp32_c6, .esp32_h2 } },
+        .{ .name = "selftest_pcnt", .file = "src/selftest_pcnt.zig", .chips = &.{ .esp32_c6, .esp32_h2 } },
+        .{ .name = "selftest_sigma_delta", .file = "src/selftest_sigma_delta.zig", .chips = &.{ .esp32_c3, .esp32_c6, .esp32_h2 } },
         .{ .name = "selftest_gpio_irq", .file = "src/selftest_gpio_irq.zig", .chips = &.{ .esp32_c3, .esp32_c6 } },
         .{ .name = "selftest_spi_dma", .file = "src/selftest_spi_dma.zig" },
+        .{ .name = "selftest_spi_dma", .file = "src/selftest_h2_spi_dma.zig", .chips = &.{.esp32_h2} },
         .{ .name = "selftest_sleep_c6_regs", .file = "src/selftest_sleep_c6_regs.zig", .chips = &.{.esp32_c6} },
         .{ .name = "selftest_sleep_c6_s1", .file = "src/selftest_sleep_c6.zig", .sleep_stage = 1, .chips = &.{.esp32_c6} },
         .{ .name = "selftest_sleep_c6_s2", .file = "src/selftest_sleep_c6.zig", .sleep_stage = 2, .chips = &.{.esp32_c6} },
@@ -277,6 +283,9 @@ pub fn build(b: *std.Build) void {
         .{ .name = "selftest_sleep_s6", .file = "src/selftest_sleep.zig", .sleep_stage = 6, .chips = &.{.esp32_c3} },
         .{ .name = "selftest_sleep", .file = "src/selftest_sleep.zig", .sleep_stage = 4, .chips = &.{.esp32_c3} },
         .{ .name = "selftest_c6_ledc", .file = "src/selftest_c6_ledc.zig", .chips = &.{.esp32_c6} },
+        .{ .name = "selftest_h2_ledc", .file = "src/selftest_c6_ledc.zig", .chips = &.{.esp32_h2} },
+        .{ .name = "selftest_adc", .file = "src/selftest_h2_adc.zig", .chips = &.{.esp32_h2} },
+        .{ .name = "selftest_rmt", .file = "src/selftest_h2_rmt.zig", .chips = &.{.esp32_h2} },
         .{ .name = "selftest_h2", .file = "src/selftest_h2.zig", .chips = &.{.esp32_h2} },
         .{ .name = "selftest_c6_core", .file = "src/selftest_c6_core.zig", .chips = &.{.esp32_c6}, .mac_option = true },
         .{ .name = "blinky", .file = "src/blinky.zig", .chips = &.{ .esp32_c3, .esp32_c6, .esp32_h2 } },
@@ -295,18 +304,21 @@ pub fn build(b: *std.Build) void {
         .{ .chips = &.{ .esp32_c3, .esp32_c6 }, .name = "selftest_rmt", .file = "src/selftest_rmt.zig" },
         .{ .chips = &.{ .esp32_c3, .esp32_c6 }, .name = "selftest_shared_regs", .file = "src/selftest_shared_regs.zig" },
         .{ .chips = &.{ .esp32_c3, .esp32_c6, .esp32_h2 }, .name = "debug_attach_probe", .file = "src/debug_attach_probe.zig" },
-        .{ .chips = &.{ .esp32_c3, .esp32_c6 }, .name = "selftest_timers", .file = "src/selftest_timers.zig" },
-        .{ .chips = &.{ .esp32_c3, .esp32_c6 }, .name = "selftest_rwdt", .file = "src/selftest_rwdt.zig", .features = .{ .flashless = false } },
+        .{ .name = "selftest_temperature", .file = "src/selftest_temperature.zig", .chips = &.{.esp32_h2} },
+        .{ .name = "selftest_rng", .file = "src/selftest_rng.zig", .chips = &.{.esp32_h2} },
+        .{ .chips = &.{ .esp32_c3, .esp32_c6, .esp32_h2 }, .name = "selftest_timers", .file = "src/selftest_timers.zig" },
+        .{ .chips = &.{ .esp32_c3, .esp32_c6, .esp32_h2 }, .name = "selftest_rwdt", .file = "src/selftest_rwdt.zig", .features = .{ .flashless = false } },
         .{ .name = "selftest_usj_log", .file = "src/selftest_usj_log.zig", .chips = &.{ .esp32_c3, .esp32_c6, .esp32_h2 } },
         .{ .chips = &.{ .esp32_c3, .esp32_c6, .esp32_h2 }, .name = "selftest_usj", .file = "src/selftest_usj.zig" },
         .{ .name = "rtt_log", .file = "src/rtt_log.zig" },
         .{ .chips = &.{ .esp32_c3, .esp32_c6 }, .name = "selftest_usj_reenumerate", .file = "src/selftest_usj_reenumerate.zig" },
-        .{ .name = "systimer", .file = "src/systimer.zig", .chips = &.{ .esp32_c3, .esp32_c6 } },
+        .{ .name = "systimer", .file = "src/systimer.zig", .chips = &.{ .esp32_c3, .esp32_c6, .esp32_h2 } },
         .{ .chips = &.{ .esp32_c3, .esp32_c6 }, .name = "selftest_twai", .file = "src/selftest_twai.zig" },
-        .{ .chips = &.{ .esp32_c3, .esp32_c6 }, .name = "selftest_flash", .file = "src/selftest_flash.zig" },
+        .{ .chips = &.{ .esp32_c3, .esp32_c6, .esp32_h2 }, .name = "selftest_flash", .file = "src/selftest_flash.zig", .features = .{ .image_boot_only = true } },
+        .{ .name = "selftest_twai", .file = "src/selftest_h2_twai.zig", .chips = &.{.esp32_h2} },
         .{ .chips = &.{ .esp32_c3, .esp32_c6 }, .name = "selftest_adc", .file = "src/selftest_adc.zig" },
         .{ .name = "ws2812_blinky", .file = "src/ws2812_blinky.zig" },
-        .{ .chips = &.{ .esp32_c3, .esp32_c6 }, .name = "rtos", .file = "src/rtos.zig" },
+        .{ .chips = &.{ .esp32_c3, .esp32_c6, .esp32_h2 }, .name = "rtos", .file = "src/rtos.zig" },
         .{ .chips = &.{ .esp32_c3, .esp32_c6 }, .name = "selftest_wifi_lifecycle", .xiao_board = true, .antenna_option = true, .file = "src/selftest_wifi_lifecycle.zig", .wifi_options = true, .features = .{
             .flashless = false,
             .lwip = true,
@@ -348,6 +360,20 @@ pub fn build(b: *std.Build) void {
             .antenna_option = true,
         },
     };
+
+    const flash_table_writes = b.addWriteFiles();
+    const flash_table_bytes = flash_test_partition_table();
+    const flash_table_file = flash_table_writes.add("selftest_flash_partitions.bin", &flash_table_bytes);
+    const partition_table = b.createModule(.{
+        .root_source_file = mz_dep.path("port/espressif/esp/src/hal/partition_table.zig"),
+    });
+    const flash_reservation_tests = b.addTest(.{ .root_module = b.createModule(.{
+        .root_source_file = b.path("src/flash_test_reservation.zig"),
+        .target = b.graph.host,
+        .imports = &.{.{ .name = "partition_table", .module = partition_table }},
+    }) });
+    flash_reservation_tests.root_module.addAnonymousImport("flash_test_partition_table", .{ .root_source_file = flash_table_file });
+    test_step.dependOn(&b.addRunArtifact(flash_reservation_tests).step);
 
     for (examples) |example| {
         // If we specify example, only select the ones that match
@@ -404,6 +430,25 @@ pub fn build(b: *std.Build) void {
                     .root_source_file = b.dependency("example_support", .{}).path("kv_store_reset_workload.zig"),
                     .imports = &.{.{ .name = "microzig", .module = fw.core_mod }},
                 }));
+            }
+
+            if (target_enum == .esp32_h2 and std.mem.eql(u8, example.name, "selftest_nvs")) {
+                const options = b.addOptions();
+                options.addOption(u32, "table_offset", nvs_test_table_offset orelse 0x8000);
+                fw.exe.root_module.addOptions("nvs_test_options", options);
+            }
+
+            if (std.mem.eql(u8, example.name, "selftest_flash")) {
+                const options = b.addOptions();
+                const table_offset = if (target_enum == .esp32_h2)
+                    h2_flash_test_table_offset orelse flash_test_table_offset
+                else
+                    flash_test_table_offset;
+                options.addOption(?u32, "table_offset", table_offset);
+                fw.exe.root_module.addOptions("flash_test_options", options);
+                fw.exe.root_module.addAnonymousImport("flash_test_partition_table", .{ .root_source_file = flash_table_file });
+                const filename = b.fmt("firmware/{s}_selftest_flash_partitions.bin", .{target_desc.prefix});
+                b.getInstallStep().dependOn(&b.addInstallFile(flash_table_file, filename).step);
             }
 
             if (std.mem.eql(u8, example.name, "selftest_sleep_c6_regs") and target_enum == .esp32_c6) {
@@ -548,6 +593,32 @@ const BoardExample = struct {
     /// Receives `-Dantenna` as module `antenna_options`.
     antenna_option: bool = false,
 };
+
+// ESP-IDF v6.1.1 partitions_singleapp.csv with one extra test sector.
+fn flash_test_partition_table() [0xc00]u8 {
+    const entries = .{
+        .{ "nvs", 1, 2, 0x9000, 0x6000 },
+        .{ "phy_init", 1, 1, 0xf000, 0x1000 },
+        .{ "factory", 0, 0, 0x10000, 0x100000 },
+        .{ "mz_flash_test", 1, 0x40, 0x110000, 0x1000 },
+    };
+    // Entry and MD5 formats from v6.1.1 gen_esp32part.py.
+    var out: [0xc00]u8 = @splat(0xff);
+    inline for (entries, 0..) |entry, i| {
+        const bytes = out[i * 32 ..][0..32];
+        @memset(bytes, 0);
+        std.mem.writeInt(u16, bytes[0..2], 0x50aa, .little);
+        bytes[2] = entry[1];
+        bytes[3] = entry[2];
+        std.mem.writeInt(u32, bytes[4..8], entry[3], .little);
+        std.mem.writeInt(u32, bytes[8..12], entry[4], .little);
+        @memcpy(bytes[12..][0..entry[0].len], entry[0]);
+    }
+    const md5_offset = entries.len * 32;
+    std.mem.writeInt(u16, out[md5_offset..][0..2], 0xebeb, .little);
+    std.crypto.hash.Md5.hash(out[0..md5_offset], out[md5_offset + 16 ..][0..16], .{});
+    return out;
+}
 
 const TargetEnum = enum {
     esp32_c3,

@@ -1,16 +1,27 @@
-//! SAR analog register access. C6 TRM v1.2 §§39.2–39.3 covers the
+//! C6/H2 SAR analog register access. C6 TRM v1.2 §§39.2–39.3 covers the
 //! sensors; the internal I2C protocol is specified by ESP-IDF v5.4
 //! esp_rom/patches/esp_rom_hp_regi2c_esp32c6.c (Apache-2.0), not the TRM.
 //! Do not use concurrently with radio/PHY analog configuration or LP firmware.
 const shared = @import("shared-registers");
 const microzig = @import("microzig");
 const peripherals = microzig.chip.peripherals;
+const is_h2 = @import("../compatibility.zig").chip == .esp32_h2;
 const master = peripherals.I2C_ANA_MST;
 pub const Error = error{ Timeout, VerificationFailed };
 
 pub fn enable() void {
     const cs = microzig.interrupt.enter_critical_section();
     defer cs.leave();
+    if (is_h2) {
+        // ESP-IDF v6.1.1 soc/esp32h2/register/soc/pcr_reg.h,
+        // esp_hal_regi2c/esp32h2/include/hal/regi2c_ctrl_ll.h and
+        // hal/esp32h2/modem_clock_hal.c (ADC common front end).
+        peripherals.PCR.MODEM_CONF.modify(.{ .MODEM_CLK_EN = 1 });
+        analog_clock_owned = true;
+        apply_h2_phy_clocks(false);
+        peripherals.PMU.RF_PWC.modify(.{ .XPD_PERIF_I2C = 1 });
+        return;
+    }
     // system.init disables/resets MODEM_APB. Restore register access before
     // touching MODEM_LPCON, MODEM_SYSCON or the HP analog master.
     // C6 TRM v1.2 §8.5, register 8.61 (PCR_MODEM_APB_CONF).
@@ -43,13 +54,23 @@ pub fn enable() void {
     peripherals.PMU.RF_PWC.modify(.{ .PERIF_I2C_RSTB = 1 });
 }
 
+/// Caller holds the interrupt guard used for modem gate updates.
+pub fn apply_h2_phy_clocks(phy_active: bool) void {
+    const enabled: u1 = @intFromBool(phy_active or analog_clock_owned);
+    shared.modify(&peripherals.MODEM_SYSCON.CLK_CONF1, .{ .CLK_FE_APB_EN = enabled, .CLK_FE_32M_EN = enabled });
+    shared.modify(&peripherals.MODEM_LPCON.CLK_CONF, .{ .CLK_I2C_MST_EN = enabled });
+}
+
 pub fn write_mask(reg: u8, comptime msb: u3, comptime lsb: u3, value: u8) Error!void {
     const cs = microzig.interrupt.enter_critical_section();
     defer cs.leave();
     // Select SAR for readback while masking other analog slaves, as in IDF.
     // Restore the mask so unrelated analog clients keep their configuration.
+    if (is_h2) try wait_h2_idle();
     const saved = master.ANA_CONF1.read();
     defer master.ANA_CONF1.write(saved);
+    // H2 uses the same SAR read mask and master-select polarity.
+    // ESP-IDF v6.1.1 esp_hal_regi2c/esp32h2/regi2c_impl.c.
     shared.modify(&master.ANA_CONF1, .{ .READ_MASK = 0xfffdff });
     if (master.ANA_CONF2.read().SAR_MST_SEL != 0) {
         try update("I2C0_CTRL", reg, msb, lsb, value);
@@ -67,16 +88,49 @@ fn read_register(comptime name: []const u8, reg: u8) error{Timeout}!u8 {
 }
 
 fn update(comptime name: []const u8, reg: u8, comptime msb: u3, comptime lsb: u3, value: u8) Error!void {
+    const old = read_register(name, reg) catch |err| {
+        if (is_h2) drain_h2();
+        return err;
+    };
+    const mask: u8 = @intCast(((@as(u16, 1) << (@as(u4, msb) - lsb + 1)) - 1) << lsb);
+    const data = (old & ~mask) | ((value << lsb) & mask);
+    write_verified(name, reg, data, mask) catch |err| {
+        if (is_h2) {
+            // The write may have completed even if a poll timed out.
+            // Drain with the SAR mask still selected, then restore and
+            // verify the previous byte before releasing bus ownership.
+            drain_h2();
+            write_verified(name, reg, old, mask) catch {
+                drain_h2();
+                if ((read_register(name, reg) catch restart()) & mask != old & mask) restart();
+            };
+        }
+        return err;
+    };
+}
+
+fn write_verified(comptime name: []const u8, reg: u8, data: u8, mask: u8) Error!void {
     const ctrl = &@field(master, name);
-    const old = try read_register(name, reg);
-    const mask: u8 = @intCast((@as(u16, 1) << (@as(u4, msb) - lsb + 1)) - 1);
-    const data = (old & ~(mask << lsb)) | ((value & mask) << lsb);
     ctrl.write(.{ .SLAVE_ID = 0x69, .REGISTER = reg, .DATA = data, .WRITE = 1, .BUSY = 0 });
     try wait_idle(name);
-    // BUSY=0 alone also occurs for an inaccessible master. Issue a new
-    // read command so a dropped write cannot masquerade as successful init.
-    if ((try read_register(name, reg)) & (mask << lsb) != data & (mask << lsb))
+    // BUSY=0 also occurs for an inaccessible master. Check the write.
+    if ((try read_register(name, reg)) & mask != data & mask)
         return error.VerificationFailed;
+}
+
+fn wait_h2_idle() error{Timeout}!void {
+    try wait_idle("I2C0_CTRL");
+    try wait_idle("I2C1_CTRL");
+}
+
+fn drain_h2() void {
+    // ESP-IDF v6.1.1 i2c_ana_mst_reg.h: a master reset would also lose
+    // the other analog clients' routing, timing and arbitration state.
+    wait_h2_idle() catch restart();
+}
+
+fn restart() noreturn {
+    @import("../rom.zig").functions.esp_rom_software_reset_system();
 }
 
 fn wait_idle(comptime name: []const u8) error{Timeout}!void {

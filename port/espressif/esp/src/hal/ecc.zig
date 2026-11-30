@@ -2,12 +2,15 @@
 //! curve membership, not signature verification. Thread context only.
 //! One caller owns the accelerator at a time; a concurrent caller gets
 //! error.Busy. Interrupts stay enabled while the hardware calculates.
+//! H2 uses its own MULT_CONF layout (ESP-IDF v6.1.1 components/soc/esp32h2/register/soc/ecc_mult_reg.h)
+//! and the same affine operation sequence (components/esp_hal_security/ecc_hal.c).
 //! No constant-time or fault resistance claim.
 const std = @import("std");
 const microzig = @import("microzig");
 const system = @import("system.zig");
+const chip = @import("compatibility.zig").chip;
 comptime {
-    if (@import("compatibility.zig").chip != .esp32_c6) @compileError("ECC requires ESP32-C6");
+    if (chip != .esp32_c6 and chip != .esp32_h2) @compileError("ECC requires ESP32-C6 or ESP32-H2");
 }
 const ECC = microzig.chip.peripherals.ECC;
 const CPU = microzig.chip.peripherals.ECC_CPU;
@@ -88,13 +91,31 @@ fn release() void {
 fn calculate(comptime curve: Curve, point: Point(curve), scalar: ?[curve.byte_length()]u8) Error!Result(curve) {
     try acquire();
     defer release();
-    system.enable_clocks_and_release_reset(.{ .crypto_ecc = true });
-    PCR.ECC_PD_CTRL.modify(.{ .ECC_MEM_PD = 0, .ECC_MEM_FORCE_PD = 0 });
-    system.peripheral_reset(.{ .crypto_ecc = true });
+    if (chip == .esp32_h2) {
+        // ESP-IDF v6.1.1 components/esp_security/src/esp_crypto_periph_clk.c:
+        // Enable the bus clock and power operand SRAM before pulsing reset.
+        PCR.ECC_CONF.modify_one("ECC_CLK_EN", 1);
+        PCR.ECC_PD_CTRL.modify(.{ .ECC_MEM_PD = 0, .ECC_MEM_FORCE_PD = 0 });
+        // ESP-IDF v6.1.1 components/esp_hal_security/esp32h2/include/hal/ecc_ll.h:
+        // Release the ECDSA parent reset before accessing ECC.
+        PCR.ECC_CONF.modify_one("ECC_RST_EN", 1);
+        PCR.ECC_CONF.modify_one("ECC_RST_EN", 0);
+        PCR.ECDSA_CONF.modify_one("ECDSA_RST_EN", 0);
+    } else {
+        system.enable_clocks_and_release_reset(.{ .crypto_ecc = true });
+        PCR.ECC_PD_CTRL.modify(.{ .ECC_MEM_PD = 0, .ECC_MEM_FORCE_PD = 0 });
+        system.peripheral_reset(.{ .crypto_ecc = true });
+    }
     defer {
-        system.peripheral_reset_set(.{ .crypto_ecc = true });
+        if (chip == .esp32_h2)
+            PCR.ECC_CONF.modify_one("ECC_RST_EN", 1)
+        else
+            system.peripheral_reset_set(.{ .crypto_ecc = true });
         PCR.ECC_PD_CTRL.modify(.{ .ECC_MEM_PD = 1, .ECC_MEM_FORCE_PU = 0 });
-        system.clocks_enable_clear(.{ .crypto_ecc = true });
+        if (chip == .esp32_h2)
+            PCR.ECC_CONF.modify_one("ECC_CLK_EN", 0)
+        else
+            system.clocks_enable_clear(.{ .crypto_ecc = true });
     }
     ECC.MULT_INT_ENA.write(.{ .CALC_DONE_INT_ENA = 0 });
     ECC.MULT_INT_CLR.write(.{ .CALC_DONE_INT_CLR = 1 });

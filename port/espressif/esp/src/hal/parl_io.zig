@@ -1,5 +1,5 @@
-//! C6 PARL_IO, 1/2/4/8 data lines, XTAL-clocked master TX and external-clock RX.
-//! C6 TRM §38.5.1–38.5.4, §38.6. Caller exclusively owns PARL_IO, pins and
+//! C6/H2 PARL_IO, 1/2/4/8 data lines, XTAL-clocked master TX and external-clock RX.
+//! C6 and H2 TRMs v1.2 §§38.5–38.6. Caller exclusively owns PARL_IO, pins and
 //! the selected GDMA pair. No interrupts or allocation; initialize gdma first.
 const shared = @import("shared-registers");
 const microzig = @import("microzig");
@@ -8,8 +8,11 @@ const gpio = @import("gpio.zig");
 const gdma = @import("gdma.zig");
 const time = @import("time.zig");
 comptime {
-    if (compatibility.chip != .esp32_c6) @compileError("PARL_IO requires ESP32-C6");
+    if (compatibility.chip == .esp32_c3) @compileError("PARL_IO requires ESP32-C6 or ESP32-H2");
 }
+// ESP-IDF v6.1.1 esp_hal_parlio/esp32h2/include/hal/parlio_ll.h and
+// soc/esp32h2/register/soc/{parl_io_struct,pcr_reg}.h.
+const is_h2 = compatibility.chip == .esp32_h2;
 const hw = microzig.chip.peripherals.PARL_IO;
 const pcr = microzig.chip.peripherals.PCR;
 pub const Width = enum(u3) { bits8 = 1, bits4 = 2, bits2 = 3, bits1 = 4 };
@@ -21,7 +24,8 @@ pub const Config = struct {
     rx_data: []const gpio.Pin = &.{},
     tx_clock: ?gpio.Pin = null,
     rx_clock: ?gpio.Pin = null,
-    /// Optional TXD15 valid output and active-high RX enable on RXD15.
+    /// Optional TX valid and active-high RX enable on line 15 (C6) or 7 (H2).
+    /// On H2, valid is available with widths up to four bits.
     tx_valid: ?gpio.Pin = null,
     rx_valid: ?gpio.Pin = null,
 };
@@ -47,7 +51,7 @@ pub fn Port(comptime channel: u2) type {
         /// return, including errors. RX-only setup never enables pad outputs.
         /// RX without rx_valid uses software enable; the sender must start later.
         /// Every TX stretches the clock during setup: allow about 2 ms at a
-        /// 40 MHz XTAL plus frame time in timeout_us (the whole-call budget).
+        /// 40 MHz XTAL (or 32 MHz on H2) plus frame time in timeout_us (the whole-call budget).
         /// ClockGateFailed means the gated pad remained high, not a timeout.
         pub fn transfer(config: Config, buffers: gdma.Transfer, timeout_us: u32) Error!void {
             const tx = buffers.tx != null;
@@ -55,6 +59,8 @@ pub fn Port(comptime channel: u2) type {
             const width: usize = @as(usize, 16) >> @backingInt(config.width);
             if (config.clock_divider < 2 or (tx and (config.tx_data.len != width or config.tx_clock == null)) or
                 (rx and (config.rx_data.len != width or config.rx_clock == null))) return error.InvalidConfig;
+            if (is_h2 and width == 8 and ((tx and config.tx_valid != null) or
+                (rx and config.rx_valid != null))) return error.InvalidConfig;
             // One output driver per pad; inputs may deliberately share TX pads.
             var outputs: [10]gpio.Pin = undefined;
             var output_count: usize = 0;
@@ -92,18 +98,20 @@ pub fn Port(comptime channel: u2) type {
             }
             dma.reset();
             defer stop();
-            pcr.PARL_CLK_TX_CONF.modify(.{ .PARL_CLK_TX_SEL = 0, .PARL_CLK_TX_DIV_NUM = config.clock_divider - 1, .PARL_CLK_TX_EN = 1 });
+            // H2 TRM v1.2 §38.5.2 requires two clocks for FIFO reset
+            // synchronization, so the H2 resets with the undivided clock.
+            const reset_divider: u16 = if (is_h2) 0 else config.clock_divider - 1;
+            pcr.PARL_CLK_TX_CONF.modify(.{ .PARL_CLK_TX_SEL = 0, .PARL_CLK_TX_DIV_NUM = reset_divider, .PARL_CLK_TX_EN = 1 });
             pcr.PARL_CLK_RX_CONF.modify(.{ .PARL_CLK_RX_SEL = 0, .PARL_CLK_RX_DIV_NUM = 0, .PARL_CLK_RX_EN = 1 });
-            hw.TX_CFG0.modify(.{ .TX_FIFO_SRST = 1 });
-            hw.RX_CFG0.modify(.{ .RX_FIFO_SRST = 1 });
+            reset_fifos(1);
             time.sleep_us(2);
-            hw.TX_CFG0.modify(.{ .TX_FIFO_SRST = 0 });
-            hw.RX_CFG0.modify(.{ .RX_FIFO_SRST = 0 });
+            reset_fifos(0);
             time.sleep_us(2);
             pcr.PARL_CLK_TX_CONF.modify(.{ .PARL_TX_RST_EN = 1 });
             pcr.PARL_CLK_RX_CONF.modify(.{ .PARL_RX_RST_EN = 1 });
             pcr.PARL_CLK_TX_CONF.modify(.{ .PARL_TX_RST_EN = 0 });
             pcr.PARL_CLK_RX_CONF.modify(.{ .PARL_RX_RST_EN = 0 });
+            if (is_h2) pcr.PARL_CLK_TX_CONF.modify(.{ .PARL_CLK_TX_DIV_NUM = config.clock_divider - 1 });
             hw.INT_ENA.write_raw(0);
             hw.INT_CLR.write_raw(7);
             if (rx) {
@@ -112,10 +120,15 @@ pub fn Port(comptime channel: u2) type {
                 if (config.rx_valid) |pin| pin.apply(.{ .input_enable = true });
             }
             if (tx) {
-                for (config.tx_data, 0..) |pin, i| output(pin, @fromBackingInt(@as(u8, @intCast(47 + i))));
-                if (config.tx_valid) |pin| output(pin, .parl_data15);
-                hw.TX_CFG0.modify(.{ .TX_BYTELEN = @as(u16, @intCast(buffers.tx.?.len)), .TX_BUS_WID_SEL = @backingInt(config.width), .TX_HW_VALID_EN = @as(u1, @intFromBool(config.tx_valid != null)), .TX_GATING_EN = 0, .TX_SMP_EDGE_SEL = 0, .TX_BIT_UNPACK_ORDER = 0 });
-                hw.TX_CFG1.modify(.{ .TX_IDLE_VALUE = 0 });
+                for (config.tx_data, 0..) |pin, i| output(pin, @fromBackingInt(@as(u7, @intCast(47 + i))));
+                if (config.tx_valid) |pin| output(pin, if (is_h2) .parl_data7 else .parl_data15);
+                if (is_h2) {
+                    hw.TX_DATA_CFG.modify(.{ .TX_BITLEN = @as(u19, @intCast(buffers.tx.?.len * 8)), .TX_BUS_WID_SEL = h2_width(config.width), .TX_DATA_ORDER_INV = 0 });
+                    hw.TX_GENRL_CFG.modify(.{ .TX_IDLE_VALUE = 0, .TX_GATING_EN = 0, .TX_VALID_OUTPUT_EN = @as(u1, @intFromBool(config.tx_valid != null)) });
+                } else {
+                    hw.TX_CFG0.modify(.{ .TX_BYTELEN = @as(u16, @intCast(buffers.tx.?.len)), .TX_BUS_WID_SEL = @backingInt(config.width), .TX_HW_VALID_EN = @as(u1, @intFromBool(config.tx_valid != null)), .TX_GATING_EN = 0, .TX_SMP_EDGE_SEL = 0, .TX_BIT_UNPACK_ORDER = 0 });
+                    hw.TX_CFG1.modify(.{ .TX_IDLE_VALUE = 0 });
+                }
                 dma.start(.tx, 9, lists.tx);
                 while (hw.ST.read().TX_READY == 0) {
                     if (deadline.is_reached_by(time.get_time_since_boot())) return error.Timeout;
@@ -131,15 +144,23 @@ pub fn Port(comptime channel: u2) type {
                 try stop_tx_clock_low(config.tx_clock.?, config.clock_divider, deadline);
             }
             if (rx) {
-                for (config.rx_data, 0..) |pin, i| input(pin, @fromBackingInt(@as(u8, @intCast(47 + i))));
+                for (config.rx_data, 0..) |pin, i| input(pin, @fromBackingInt(@as(u7, @intCast(47 + i))));
                 input(config.rx_clock.?, .parl_rx_clk);
-                if (config.rx_valid) |pin| input(pin, .parl_data15);
-                hw.RX_CFG0.modify(.{ .RX_DATA_BYTELEN = @as(u16, @intCast(buffers.rx.?.len)), .RX_BUS_WID_SEL = @backingInt(config.width), .RX_EOF_GEN_SEL = 0, .RX_SMP_MODE_SEL = @as(u2, if (config.rx_valid != null) 0 else 2), .RX_SW_EN = 1, .RX_LEVEL_SUBMODE_SEL = 0, .RX_CLK_EDGE_SEL = 1, .RX_BIT_PACK_ORDER = 0 });
-                hw.RX_CFG1.modify(.{ .RX_TIMEOUT_EN = 0, .RX_EXT_EN_SEL = 15, .RX_REG_UPDATE = 1 });
+                if (config.rx_valid) |pin| input(pin, if (is_h2) .parl_data7 else .parl_data15);
+                if (is_h2) {
+                    hw.RX_DATA_CFG.modify(.{ .RX_BITLEN = @as(u19, @intCast(buffers.rx.?.len * 8)), .RX_BUS_WID_SEL = h2_width(config.width), .RX_DATA_ORDER_INV = 0 });
+                    hw.RX_GENRL_CFG.modify(.{ .RX_EOF_GEN_SEL = 0, .RX_TIMEOUT_EN = 0 });
+                    hw.RX_MODE_CFG.modify(.{ .RX_SMP_MODE_SEL = @as(u2, if (config.rx_valid != null) 0 else 2), .RX_SW_EN = 1, .RX_EXT_EN_SEL = 7, .RX_EXT_EN_INV = 0 });
+                    hw.RX_CLK_CFG.modify(.{ .RX_CLK_I_INV = 1, .RX_CLK_O_INV = 1 });
+                    hw.REG_UPDATE.modify(.{ .RX_REG_UPDATE = 1 });
+                } else {
+                    hw.RX_CFG0.modify(.{ .RX_DATA_BYTELEN = @as(u16, @intCast(buffers.rx.?.len)), .RX_BUS_WID_SEL = @backingInt(config.width), .RX_EOF_GEN_SEL = 0, .RX_SMP_MODE_SEL = @as(u2, if (config.rx_valid != null) 0 else 2), .RX_SW_EN = 1, .RX_LEVEL_SUBMODE_SEL = 0, .RX_CLK_EDGE_SEL = 1, .RX_BIT_PACK_ORDER = 0 });
+                    hw.RX_CFG1.modify(.{ .RX_TIMEOUT_EN = 0, .RX_EXT_EN_SEL = 15, .RX_REG_UPDATE = 1 });
+                }
                 // Keep the internal clock running through configuration CDC
                 // (C6 TRM v1.2 §38.5.2, Register 38.2). Waiting here after
                 // switching to an idle external clock would prevent arming.
-                while (hw.RX_CFG1.read().RX_REG_UPDATE != 0) {
+                while ((if (is_h2) hw.REG_UPDATE.read().RX_REG_UPDATE else hw.RX_CFG1.read().RX_REG_UPDATE) != 0) {
                     if (deadline.is_reached_by(time.get_time_since_boot())) return error.Timeout;
                 }
                 dma.start(.rx, 9, lists.rx);
@@ -147,17 +168,17 @@ pub fn Port(comptime channel: u2) type {
                 // No external edge is required before transfer reaches its
                 // bounded completion wait, so an idle-low peer can start later.
                 pcr.PARL_CLK_RX_CONF.modify(.{ .PARL_CLK_RX_EN = 0, .PARL_CLK_RX_SEL = 3, .PARL_CLK_RX_DIV_NUM = 0 });
-                hw.RX_CFG0.modify(.{ .RX_START = 1 });
+                set_started(.rx, 1);
                 pcr.PARL_CLK_RX_CONF.modify(.{ .PARL_CLK_RX_EN = 1 });
             }
             if (tx) {
                 // RX is armed; release the first TX edge only after TX_START.
-                hw.TX_CFG0.modify(.{ .TX_START = 1 });
+                set_started(.tx, 1);
                 pcr.PARL_CLK_TX_CONF.modify(.{ .PARL_CLK_TX_EN = 1 });
             }
             while (true) {
                 const status = hw.INT_RAW.read();
-                if (status.RX_FIFO_WFULL_INT_RAW != 0) return error.RxOverflow;
+                if ((if (is_h2) status.RX_FIFO_WOVF_INT_RAW else status.RX_FIFO_WFULL_INT_RAW) != 0) return error.RxOverflow;
                 if (try dma.completed(tx, rx) and (!tx or status.TX_EOF_INT_RAW != 0)) break;
                 if (deadline.is_reached_by(time.get_time_since_boot())) return error.Timeout;
             }
@@ -191,13 +212,38 @@ pub fn Port(comptime channel: u2) type {
             if (clock.read() != 0) return error.ClockGateFailed;
         }
 
+        fn reset_fifos(value: u1) void {
+            if (is_h2) {
+                hw.FIFO_CFG.modify(.{ .TX_FIFO_SRST = value, .RX_FIFO_SRST = value });
+            } else {
+                hw.TX_CFG0.modify(.{ .TX_FIFO_SRST = value });
+                hw.RX_CFG0.modify(.{ .RX_FIFO_SRST = value });
+            }
+        }
+
+        fn set_started(comptime direction: gdma.Direction, value: u1) void {
+            switch (direction) {
+                .tx => if (is_h2) hw.TX_START_CFG.modify(.{ .TX_START = value }) else hw.TX_CFG0.modify(.{ .TX_START = value }),
+                .rx => if (is_h2) hw.RX_START_CFG.modify(.{ .RX_START = value }) else hw.RX_CFG0.modify(.{ .RX_START = value }),
+            }
+        }
+
         fn stop() void {
             pcr.PARL_CLK_TX_CONF.modify(.{ .PARL_CLK_TX_EN = 0 });
             pcr.PARL_CLK_RX_CONF.modify(.{ .PARL_CLK_RX_EN = 0 });
-            hw.TX_CFG0.modify(.{ .TX_START = 0 });
-            hw.RX_CFG0.modify(.{ .RX_START = 0 });
+            set_started(.tx, 0);
+            set_started(.rx, 0);
             shared.guarded_modify(microzig.interrupt, &pcr.PARL_IO_CONF, .{ .PARL_RST_EN = 1 });
             dma.reset();
         }
+    };
+}
+
+fn h2_width(width: Width) u3 {
+    return switch (width) {
+        .bits1 => 0,
+        .bits2 => 1,
+        .bits4 => 2,
+        .bits8 => 3,
     };
 }

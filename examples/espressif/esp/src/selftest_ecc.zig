@@ -1,11 +1,12 @@
-//! No wiring. FIPS 186-4 Appendix D generators; std.crypto cross-checks
-//! P-256 multiplication and P-192 doubling over its prime field.
+//! No wiring. Affine multiples of the FIPS 186-4 Appendix D generators.
 const std = @import("std");
 const microzig = @import("microzig");
 const hal = microzig.hal;
 const ecc = hal.ecc;
+const selftest = @import("selftest_crypto.zig");
+const Report = selftest.Report("ecc");
 pub const panic = microzig.panic;
-pub const std_options = microzig.std_options(.{ .log_level = .info, .logFn = hal.usb_serial_jtag.logger.log });
+pub const std_options = selftest.std_options;
 comptime {
     _ = microzig.export_startup();
 }
@@ -28,45 +29,19 @@ fn generator(comptime curve: ecc.Curve) ecc.Point(curve) {
 fn same(comptime curve: ecc.Curve, a: ecc.Point(curve), b: ecc.Point(curve)) bool {
     return std.mem.eql(u8, &a.x, &b.x) and std.mem.eql(u8, &a.y, &b.y);
 }
-fn software_double_p192() !ecc.Point(.p192) {
-    const F = std.crypto.ff.Modulus(192);
-    const p: u192 = 0xfffffffffffffffffffffffffffffffeffffffffffffffff;
-    const field = try F.fromPrimitive(u192, p);
-    const g = generator(.p192);
-    const x = try F.Fe.fromBytes(field, &g.x, .big);
-    const y = try F.Fe.fromBytes(field, &g.y, .big);
-    const three = try F.Fe.fromPrimitive(u192, field, 3);
-    const inverse_exponent = try F.Fe.fromPrimitive(u192, field, p - 2);
-    // slope = (3*x² - 3)/(2*y); Fermat inverse since p is prime.
-    const numerator = field.sub(field.mul(three, field.mul(x, x)), three);
-    const denominator = field.add(y, y);
-    const slope = field.mul(numerator, try field.powPublic(denominator, inverse_exponent));
-    const out_x = field.sub(field.mul(slope, slope), field.add(x, x));
-    const out_y = field.sub(field.mul(slope, field.sub(x, out_x)), y);
-    var result: ecc.Point(.p192) = undefined;
-    try out_x.toBytes(&result.x, .big);
-    try out_y.toBytes(&result.y, .big);
-    return result;
-}
-fn check_multiply(comptime curve: ecc.Curve, comptime scalar_value: u32) !bool {
-    var scalar: [curve.byte_length()]u8 = @splat(0);
-    std.mem.writeInt(u32, scalar[scalar.len - 4 ..][0..4], scalar_value, .big);
+fn check_multiply(comptime curve: ecc.Curve, scalar_value: @Int(.unsigned, curve.byte_length() * 8), expected: ecc.Point(curve)) !bool {
+    var scalar: [curve.byte_length()]u8 = undefined;
+    std.mem.writeInt(@TypeOf(scalar_value), &scalar, scalar_value, .big);
     const actual = try ecc.multiply(curve, scalar, generator(curve));
-    const expected = if (curve == .p192) try software_double_p192() else blk: {
-        const P = std.crypto.ecc.P256;
-        const sw = try P.basePoint.mul(scalar, .big);
-        const affine = sw.affineCoordinates();
-        break :blk ecc.Point(.p256){ .x = affine.x.toBytes(.big), .y = affine.y.toBytes(.big) };
-    };
     return same(curve, actual, expected) and try ecc.verify(curve, actual);
 }
-fn check_rejections(comptime curve: ecc.Curve) !bool {
+fn check_verification(comptime curve: ecc.Curve) !bool {
     const zero: [curve.byte_length()]u8 = @splat(0);
     const g = generator(curve);
     var invalid = ecc.Point(curve){ .x = zero, .y = zero };
     invalid.x[invalid.x.len - 1] = 1;
     invalid.y[invalid.y.len - 1] = 1;
-    if (try ecc.verify(curve, invalid)) return false;
+    if (!try ecc.verify(curve, g) or try ecc.verify(curve, invalid)) return false;
     var scalar = zero;
     scalar[scalar.len - 1] = 2;
     if (ecc.multiply(curve, scalar, invalid)) |_| return false else |err| {
@@ -83,22 +58,34 @@ fn check_rejections(comptime curve: ecc.Curve) !bool {
     invalid.x = @splat(0xff);
     return !try ecc.verify(curve, invalid);
 }
-fn report(name: []const u8, ok: bool, pass: *usize, fail: *usize) void {
-    if (ok) pass.* += 1 else fail.* += 1;
-    std.log.info("SELFTEST ecc {s}: {s}", .{ name, if (ok) @as([]const u8, "PASS") else "FAIL" });
-}
 pub fn main() void {
-    hal.time.sleep_ms(1500);
-    var pass: usize = 0;
-    var fail: usize = 0;
+    Report.run(collect);
+}
+
+fn collect(report: *Report) std.Io.Writer.Error!void {
     inline for (.{ ecc.Curve.p192, ecc.Curve.p256 }) |curve| {
-        report(@tagName(curve) ++ "_generator", ecc.verify(curve, generator(curve)) catch false, &pass, &fail);
-        report(@tagName(curve) ++ "_double", check_multiply(curve, 2) catch false, &pass, &fail);
-        report(@tagName(curve) ++ "_reject", check_rejections(curve) catch false, &pass, &fail);
+        try report.record("{s}_verify", .{@tagName(curve)}, check_verification(curve) catch false);
     }
-    report("p256_scalar_12345678", check_multiply(.p256, 0x12345678) catch false, &pass, &fail);
-    while (true) {
-        std.log.info("SELFTEST ecc DONE pass={} fail={}", .{ pass, fail });
-        hal.time.sleep_ms(1000);
-    }
+    // Affine coordinates computed over the corresponding prime field.
+    try report.record("p192_double", .{}, check_multiply(.p192, 2, .{
+        .x = hex("dafebf5828783f2ad35534631588a3f629a70fb16982a888"),
+        .y = hex("dd6bda0d993da0fa46b27bbc141b868f59331afa5c7e93ab"),
+    }) catch false);
+    try report.record("p256_double", .{}, check_multiply(.p256, 2, .{
+        .x = hex("7cf27b188d034f7e8a52380304b51ac3c08969e277f21b35a60b48fc47669978"),
+        .y = hex("07775510db8ed040293d9ac69f7430dbba7dade63ce982299e04b79d227873d1"),
+    }) catch false);
+    try report.record("p256_scalar_12345678", .{}, check_multiply(.p256, 0x12345678, .{
+        .x = hex("e40245b7de085c2604aa63f2e80b72cc80fa7c46891628a4271b5ff88e2131ca"),
+        .y = hex("af653a90244e3ae05851dd2b1295d4369205a3819f1b5e6913d42e315d16f8e2"),
+    }) catch false);
+    // Every scalar word used by each curve is distinct and nonzero.
+    try report.record("p192_full_scalar", .{}, check_multiply(.p192, 0x01234567_89abcdef_fedcba98_76543210_0f1e2d3c_4b5a6978, .{
+        .x = hex("5c4b451864e1f08ac3c42338319e1e259fb65fc179b75f59"),
+        .y = hex("d1e01ceff2e6883ca9cd32a9e86528dd85438422e6b3a381"),
+    }) catch false);
+    try report.record("p256_full_scalar", .{}, check_multiply(.p256, 0x01234567_89abcdef_fedcba98_76543210_0f1e2d3c_4b5a6978_8796a5b4_c3d2e1f0, .{
+        .x = hex("bab47346ed163f061ac6d2191c3deea7bd5070ca32f929656837d6ba05d64b27"),
+        .y = hex("c14cf0f1f6041d29ee085d4a6a2b9df4665a45cdb50ec7dbf89f6130b49c8aed"),
+    }) catch false);
 }

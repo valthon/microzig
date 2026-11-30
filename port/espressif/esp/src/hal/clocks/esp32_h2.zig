@@ -12,6 +12,14 @@ pub const xtal_clk_freq: u32 = 32_000_000;
 pub const pll_clk_freq: u32 = 96_000_000;
 const flash_pll_clk_freq: u32 = 64_000_000;
 
+// Written by Config.apply with interrupts masked. RNG readers use this to
+// detect clock transitions even if the same APB rate has been restored.
+var bus_generation: u32 = 0;
+
+pub fn bus_clock_generation() u32 {
+    return @atomicLoad(u32, &bus_generation, .monotonic);
+}
+
 pub const ValidationError = clocks.Error || error{ InvalidAhbClockFrequency, InvalidApbClockFrequency };
 
 const Dividers = struct {
@@ -136,6 +144,7 @@ pub const Config = struct {
         for (0..1024) |_| {
             if (PCR.BUS_CLK_UPDATE.read().BUS_CLOCK_UPDATE == 0) {
                 rom.functions.ets_update_cpu_frequency(config.cpu_clk_freq / 1_000_000);
+                @atomicStore(u32, &bus_generation, bus_clock_generation() +% 1, .monotonic);
                 return;
             }
         }

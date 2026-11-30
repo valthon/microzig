@@ -1,22 +1,30 @@
 //! ESP32-C6 TRM v1.2 §§22.3.1–22.3.4; shared C3 interface.
+//! H2 uses the same CPU path per ESP32-H2 TRM v1.2 §§22.3.1–22.3.4 and
+//! ESP-IDF v6.1.1 components/esp_hal_security/esp32h2/include/hal/mpi_ll.h.
 //! Raw large-integer arithmetic, not RSA padding or a signature protocol.
 //! All limbs are least significant first. Thread context only; no concurrent DS.
 //! Interrupts remain masked for each synchronous operation (up to ~753 ms for
-//! 3072-bit exponentiation, TRM Table 22.3-1). Validation is not constant-time.
+//! 3072-bit exponentiation on C6, TRM Table 22.3-1). Validation is not constant-time.
 const std = @import("std");
 const microzig = @import("microzig");
 const system = @import("system.zig");
 const compatibility = @import("compatibility.zig");
+const PCR = microzig.chip.peripherals.PCR;
 const RSA = microzig.chip.peripherals.RSA;
 const CPU = microzig.chip.peripherals.RSA_CPU;
 pub const Error = error{ InvalidLength, InvalidModulus, NonCanonical, Timeout };
 
-// Patch format has no array operation: these word views repair the truncated
-// SVD byte windows. Every access still uses a generated Mmio32 register.
+// H2 TRM v1.2 Table 22.4-1: each bank contains 96 consecutive 32-bit
+// words. The H2 patch supplies each bank's first Mmio word for the typed view.
 fn memory(comptime bank: []const u8) [96]*volatile @TypeOf(CPU.M0) {
     @setEvalBranchQuota(100_000);
     var result: [96]*volatile @TypeOf(CPU.M0) = undefined;
-    inline for (0..96) |i| result[i] = @ptrCast(&@field(CPU, bank ++ std.fmt.comptimePrint("{d}", .{i})));
+    if (compatibility.chip == .esp32_h2) {
+        const words: *volatile [96]@TypeOf(CPU.M0) = @ptrCast(&@field(CPU, bank ++ "0"));
+        for (&result, 0..) |*word, i| word.* = &words[i];
+    } else {
+        inline for (0..96) |i| result[i] = @ptrCast(&@field(CPU, bank ++ std.fmt.comptimePrint("{d}", .{i})));
+    }
     return result;
 }
 const m_mem = memory("M");
@@ -99,13 +107,25 @@ pub fn multiply(x: []const u32, y: []const u32, output: []u32) Error!void {
 }
 
 fn begin() Error!void {
-    system.enable_clocks_and_release_reset(.{ .crypto_rsa = true });
-    system.peripheral_reset_clear(.{ .crypto_ds = true });
-    system.peripheral_reset(.{ .crypto_rsa = true });
-    switch (compatibility.chip) {
-        .esp32_h2 => @compileError("rsa is not ported to ESP32-H2"),
-        .esp32_c3 => microzig.chip.peripherals.SYSTEM.RSA_PD_CTRL.modify(.{ .RSA_MEM_PD = 0 }),
-        .esp32_c6 => microzig.chip.peripherals.PCR.RSA_PD_CTRL.modify(.{ .RSA_MEM_PD = 0, .RSA_MEM_FORCE_PD = 0 }),
+    if (compatibility.chip == .esp32_h2) {
+        // ESP-IDF v6.1.1 components/esp_security/src/esp_crypto_periph_clk.c:
+        // Enable the bus clock and power operand SRAM before pulsing reset.
+        PCR.RSA_CONF.modify_one("RSA_CLK_EN", 1);
+        PCR.RSA_PD_CTRL.modify(.{ .RSA_MEM_PD = 0, .RSA_MEM_FORCE_PD = 0 });
+        // ESP-IDF v6.1.1 components/esp_hal_security/esp32h2/include/hal/mpi_ll.h:
+        // Release DS and ECDSA resets after pulsing the MPI reset.
+        PCR.RSA_CONF.modify_one("RSA_RST_EN", 1);
+        PCR.RSA_CONF.modify_one("RSA_RST_EN", 0);
+        PCR.DS_CONF.modify_one("DS_RST_EN", 0);
+        PCR.ECDSA_CONF.modify_one("ECDSA_RST_EN", 0);
+    } else {
+        system.enable_clocks_and_release_reset(.{ .crypto_rsa = true });
+        system.peripheral_reset_clear(.{ .crypto_ds = true });
+        system.peripheral_reset(.{ .crypto_rsa = true });
+        if (compatibility.chip == .esp32_c3)
+            microzig.chip.peripherals.SYSTEM.RSA_PD_CTRL.modify(.{ .RSA_MEM_PD = 0 })
+        else
+            PCR.RSA_PD_CTRL.modify(.{ .RSA_MEM_PD = 0, .RSA_MEM_FORCE_PD = 0 });
     }
     RSA.INT_ENA.write(.{ .INT_ENA = 0 });
     for (0..1_000_000) |_| {
@@ -124,11 +144,16 @@ fn wait_idle() Error!void {
 fn finish() void {
     // Stop a timed-out engine and power down operand SRAM. On next power-up,
     // QUERY_CLEAN must complete before any new operands are loaded.
-    system.peripheral_reset_set(.{ .crypto_rsa = true });
+    if (compatibility.chip == .esp32_h2)
+        PCR.RSA_CONF.modify_one("RSA_RST_EN", 1)
+    else
+        system.peripheral_reset_set(.{ .crypto_rsa = true });
     switch (compatibility.chip) {
-        .esp32_h2 => @compileError("rsa is not ported to ESP32-H2"),
         .esp32_c3 => microzig.chip.peripherals.SYSTEM.RSA_PD_CTRL.modify(.{ .RSA_MEM_PD = 1 }),
-        .esp32_c6 => microzig.chip.peripherals.PCR.RSA_PD_CTRL.modify(.{ .RSA_MEM_PD = 1, .RSA_MEM_FORCE_PU = 0 }),
+        .esp32_c6, .esp32_h2 => PCR.RSA_PD_CTRL.modify(.{ .RSA_MEM_PD = 1, .RSA_MEM_FORCE_PU = 0 }),
     }
-    system.clocks_enable_clear(.{ .crypto_rsa = true });
+    if (compatibility.chip == .esp32_h2)
+        PCR.RSA_CONF.modify_one("RSA_CLK_EN", 0)
+    else
+        system.clocks_enable_clear(.{ .crypto_rsa = true });
 }

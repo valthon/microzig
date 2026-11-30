@@ -1,9 +1,12 @@
 //! ESP32-C6 TRM v1.2 §19.4: CPU block transforms; same interface on C3.
 //! §19.5's six SP 800-38A modes are chained in software: the hardware mode
 //! controller requires DMA. No padding, authentication, allocation or eFuse use.
+//! H2 uses the same CPU path per ESP-IDF v6.1.1 components/esp_hal_security/esp32h2/include/hal/aes_ll.h.
 //! Call only from thread context, exclusively against DS and other crypto users.
 const std = @import("std");
 const microzig = @import("microzig");
+const is_h2 = @import("compatibility.zig").chip == .esp32_h2;
+const PCR = microzig.chip.peripherals.PCR;
 const system = @import("system.zig");
 const AES = microzig.chip.peripherals.AES;
 const key_names = .{ "KEY_0", "KEY_1", "KEY_2", "KEY_3", "KEY_4", "KEY_5", "KEY_6", "KEY_7" };
@@ -22,13 +25,27 @@ pub fn crypt(key: []const u8, mode: Mode, direction: Direction, iv: *[16]u8, inp
     if (input.len != output.len or (mode != .cfb8 and input.len % 16 != 0)) return error.InvalidLength;
     const cs = microzig.interrupt.enter_critical_section();
     defer cs.leave();
-    system.enable_clocks_and_release_reset(.{ .crypto_aes = true });
-    // ESP-IDF aes_ll_reset_register: DS reset also holds AES in reset.
-    system.peripheral_reset_clear(.{ .crypto_ds = true });
-    system.peripheral_reset(.{ .crypto_aes = true });
+    if (is_h2) {
+        // ESP-IDF v6.1.1 components/esp_hal_security/esp32h2/include/hal/aes_ll.h:
+        // Clock and reset the engine, then release the parent resets that hold it in reset.
+        PCR.AES_CONF.modify_one("AES_CLK_EN", 1);
+        PCR.AES_CONF.modify_one("AES_RST_EN", 1);
+        PCR.AES_CONF.modify_one("AES_RST_EN", 0);
+        PCR.DS_CONF.modify_one("DS_RST_EN", 0);
+    } else {
+        system.enable_clocks_and_release_reset(.{ .crypto_aes = true });
+        // ESP-IDF aes_ll_reset_register: DS reset also holds AES in reset.
+        system.peripheral_reset_clear(.{ .crypto_ds = true });
+        system.peripheral_reset(.{ .crypto_aes = true });
+    }
     defer {
         inline for (key_names) |name| @field(AES, name).raw = 0;
-        system.peripheral_reset(.{ .crypto_aes = true });
+        if (is_h2) {
+            PCR.AES_CONF.modify_one("AES_RST_EN", 1);
+            PCR.AES_CONF.modify_one("AES_CLK_EN", 0);
+        } else {
+            system.peripheral_reset(.{ .crypto_aes = true });
+        }
     }
     AES.DMA_ENABLE.write(.{ .DMA_ENABLE = 0 });
     // CFB decrypt also uses the forward AES transform (ESP-IDF

@@ -1,5 +1,5 @@
 //! Three GDMA channel pairs, under exclusive caller ownership.
-//! C3 TRM v1.4 ch. 2; C6 TRM v1.2 ch. 4. No allocation or global state.
+//! C3 TRM v1.4 ch. 2, C6 TRM v1.2 ch. 4, H2 TRM v1.2 ch. 3. No allocation or global state.
 const shared = @import("shared-registers");
 const std = @import("std");
 const microzig = @import("microzig");
@@ -29,7 +29,12 @@ pub fn valid_region(address: usize, bytes: usize, lower: usize, end: usize) bool
 fn check_memory(address: usize, bytes: usize) Error!void {
     // C3 §2.4.7; C6 §4.4.7. Reject flash, MMIO and SRAM-crossing slices.
     const lower: usize = if (compatibility.chip == .esp32_c3) 0x3fc80000 else 0x40800000;
-    const end: usize = if (compatibility.chip == .esp32_c3) 0x3fce0000 else 0x40880000;
+    // ESP-IDF v6.1.1 soc/esp32h2/include/soc/soc.h: SOC_DMA_LOW/HIGH.
+    const end: usize = switch (compatibility.chip) {
+        .esp32_c3 => 0x3fce0000,
+        .esp32_c6 => 0x40880000,
+        .esp32_h2 => 0x40850000,
+    };
     if (!valid_region(address, bytes, lower, end)) return error.InvalidMemory;
 }
 
@@ -119,7 +124,8 @@ pub fn init() void {
 /// Reset REE2 mode denies SRAM descriptor reads. Select TEE for this trusted
 /// machine-mode HAL client only; preserve all other masters and APM policy.
 fn configure_memory_access(peripheral: u6) void {
-    if (compatibility.chip == .esp32_c6) {
+    // H2 TRM v1.2 Tables 15.4-1 and 3.4-1 use the same mapping and TEE mode.
+    if (compatibility.chip != .esp32_c3) {
         switch (peripheral) {
             inline 0...15 => |selector| {
                 const master = std.fmt.comptimePrint("M{d}", .{16 + @as(u8, selector)});

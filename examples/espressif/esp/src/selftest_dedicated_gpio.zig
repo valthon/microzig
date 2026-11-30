@@ -9,7 +9,7 @@ comptime {
 }
 
 pub fn main() void {
-    const pin = hal.gpio.num(4);
+    const pin = if (hal.compatibility.chip == .esp32_h2) @import("h2_bus_selftest.zig").pads[0] else hal.gpio.num(4);
     const c3 = hal.compatibility.chip == .esp32_c3;
     const clock_before: u32 = if (c3) @bitCast(microzig.chip.peripherals.SYSTEM.CPU_PERI_CLK_EN.read()) else 0;
     const reset_before: u32 = if (c3) @bitCast(microzig.chip.peripherals.SYSTEM.CPU_PERI_RST_EN.read()) else 0;
