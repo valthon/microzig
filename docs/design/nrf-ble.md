@@ -718,11 +718,10 @@ This is the Zig form of nrf-mpsl's `Peripherals` ownership struct.
   transport has ready (receive with a zero timeout until `Timeout`), dispatching each as usual (a
   malformed or unexpected packet is skipped, an ignored one changes nothing, and the drain goes on; a fatal or local error ends it
   as itself: Host operation ownership, Packet classes), and only then returns `CommandFailed` to
-  the caller, which re-reads connection state. The drain also
-  ends at `procedure_timeout_ms` from its start, so a controller that keeps producing packets
-  (advertising reports while scanning) cannot hold it; the explaining event was queued before the
-  reply, so it is among the first packets drained, and packets left over stay in the controller
-  for the next `poll`. With the drain:
+  the caller, which re-reads connection state. The drain has no time cap: a controller that
+  keeps producing packets (advertising reports while scanning) holds it open, which is the
+  accepted limit in the Timing budget (Deadlines are judged after a receive); the explaining event
+  was queued before the reply, so it is among the first packets drained. With the drain:
   - `disconnect` returns success when the drained events show the link is down (the caller's goal);
   - the connect cancel then sees the queued LE Connection Complete and reports the connection;
   - LE Enable Encryption, the LTK replies and advertising enable see the
@@ -1234,7 +1233,8 @@ the events (Events × phases, Host) and the calls (Entry points × phases, Host)
     first (the handle installed, the Session updated), and then the error propagates.
 
   Malformed and unexpected packets are skipped with no state change in every wait inside an entry
-  point and in the drain, which keep going until their own end. `Host.poll` called by the app
+  point and in the drain (a valid-length Command Complete or Command Status still sets the
+  command credits, Core v6.2 Vol 4 Part E §4.4: flow control, not owner state), which keep going until their own end. `Host.poll` called by the app
   returns `InvalidPacket` for them, after the skip, and the next call carries on. Fatal and local
   errors end every wait and the drain, and reach the caller as themselves, never as
   `CommandFailed`; the entry point hands what it owns to the host as it returns (Early exit). A
