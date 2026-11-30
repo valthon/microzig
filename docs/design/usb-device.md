@@ -19,9 +19,8 @@ The logger built on it is described in [usb_serial_jtag_logger.md](usb_serial_jt
 
 ## Invariants
 
-- **Configuration lifetime.** Zero deselects. Selecting the configuration recreates its classes, even
-  when it is already active. (Core today accepts any nonzero value, including one the descriptor
-  does not advertise; that is a defect, see Open questions.)
+- **Configuration lifetime.** Zero deselects. Selecting the advertised value recreates its classes,
+  even when it is already active. Other values stall without changing the active configuration.
   Use `ep_close_all` to retire endpoints and completions before replacement. For each class in turn,
   core opens OUT, initializes the runtime, then opens IN. Data endpoints open at DATA0.
 - **Class lifetime.** Keep the port and controller at fixed addresses while classes borrow their storage.
@@ -38,9 +37,12 @@ The logger built on it is described in [usb_serial_jtag_logger.md](usb_serial_jt
 
 To add a class, supply a `driver_info` factory returning `core/src/core/usb.zig:DriverInfo`.
 Use the descriptor allocator within port limits, start with an interface or association,
-and match `Runtime.handlers` names to endpoint descriptor fields. In `Runtime.init`, rely only on
-your own OUT endpoints being open and use any supplied `Alloc` storage. An optional IN-open
-callback can run before other IN endpoints open or a later class's runtime exists.
+and match `Runtime.handlers` names to endpoint descriptor fields. `Configuration` requires
+`Runtime.init`. With non-void `Alloc`, it passes a pointer to the storage to
+`Runtime.init_with_alloc` if declared, or to `Runtime.init` otherwise. With void `Alloc`,
+it calls `Runtime.init` without the pointer. In either initializer, rely only on your
+own OUT endpoints being open. An optional IN-open callback can run before other IN endpoints
+open or a later class's runtime exists.
 
 Return null from `class_request` to refuse SETUP, an empty slice to accept, or a nonempty IN reply.
 Keep replies stable until copied or abandoned. A class that consumes control-write payloads
@@ -59,10 +61,11 @@ If a payload is required, reject invalid announced lengths at SETUP because zero
 | EP0 SETUP | Core drops the previous transfer and dispatches the request. | Replace the old EP0 decision and recover from any STALL. |
 | EP0 IN data | Core caps the reply at `wLength` and advances it on IN completions. | Take one packet per write and keep status OUT receivable after the last IN. |
 | EP0 OUT data | Core listens, reads each packet, and collects or discards the data. | With `control_out_data` set, withhold each data OUT ACK until `ep_listen(.ep0, len)`. |
-| EP0 status IN | Core requests status after acceptance and applies a pending nonzero address on EP0 IN completion. | For software SET_ADDRESS, send status at the old address and apply the new one when core calls `set_address`. |
+| EP0 status IN | Core requests status after acceptance and applies a pending address, including zero, on EP0 IN completion. | For software SET_ADDRESS, send status at the old address and apply the new one when core calls `set_address`. |
 | EP0 STALL | Core leaves a refused request unanswered. | After SETUP or data OUT, STALL if core neither listened nor replied, subject to hardware-owned SET_ADDRESS. |
 | Data IN idle → armed → idle | The class marks busy before submitting and handles completion. | Release the buffer before notifying core. |
 | Data OUT idle → listening → reported | The class keeps at most one listen outstanding per endpoint. | Keep the reported packet available until the read. |
+| Boot keyboard IN idle or armed | With IN idle, a changed report can be armed immediately. An unchanged report waits for the configured idle interval. With IN armed, the class waits for completion. | Report IN completion after the host takes the packet. |
 
 All portable ports supply `ep_close_all` and set `control_out_data`. Core refuses overruns and requests
 status after data acceptance or discard. With the flag clear, the port handles data after SETUP.
@@ -80,6 +83,9 @@ cited at `port/raspberrypi/rp2xxx/src/hal/usb.zig:Polled.poll`).
 | Class data and readiness | Class | Readiness authorizes a packet operation and lasts only within the current configuration. |
 | Armed IN or OUT storage | Port hardware | Establish completion or withdrawal before reusing storage. See [Open questions](#open-questions) for RP2040 B0/B1. |
 | Completed OUT packet | Port | The class copies it with `ep_readv` before rearming. |
+| Unread HID output report | HID runtime | Each valid interrupt OUT or control data callback replaces it. The foreground consumes it after polling. |
+| Partial HID interrupt OUT report | HID runtime | The foreground OUT callback assembles it in a buffer separate from the published report. Runtime retirement abandons it. |
+| Boot protocol, idle rate and report state | HID runtime | The controller's SETUP, data and completion callbacks and the application's calls are serialized by foreground poll. These fields are reset with the runtime. |
 
 ### Events × phases
 
@@ -89,6 +95,8 @@ cited at `port/raspberrypi/rp2xxx/src/hal/usb.zig:Polled.poll`).
 | IN completion | EP0 completions still run. | Advance IN data or commit the pending address. | Report completion against the current endpoint and direction. |
 | OUT arrival | Core drops data-endpoint callbacks. | Expose one listened-for packet to `ep_readv` during `on_buffer(.out(.ep0))` or consume status OUT locally. | Report one packet per listen. |
 | Bus reset | The port handles the hardware reset and reports it to core. | Core abandons data and pending address. | Core drops the runtime after calling the port's endpoint retirement hook if supplied. |
+| Boot keyboard IN completion | Data-endpoint callbacks are dropped. | EP0 continues independently. | A complete input report starts a new idle interval and applies a late SET_IDLE. A partial submission only releases IN. |
+| HID output report | No class receives it. | A HAL with `control_out_data` hands a valid SET_REPORT(Output) payload to the class, which publishes the report before status. An abandoned or short data stage publishes nothing. With the flag clear, core requests status at SETUP and the payload is discarded without updating the report. | Interrupt OUT reads and rearms in its callback on either HAL. A short packet or the descriptor-derived length ends the report. Only a complete report replaces any unread output from either pipe. |
 
 ### Entry points × phases
 
@@ -98,6 +106,8 @@ cited at `port/raspberrypi/rp2xxx/src/hal/usb.zig:Polled.poll`).
 | `ep_writev` | On an open, idle data IN endpoint, keep the total vector length within its advertised maximum packet size. | Wait for completion before submitting another packet. |
 | `ep_listen` / `ep_readv` | Listen on an open OUT endpoint with no outstanding listen. | Read once with capacity for the whole packet, before relistening or requesting EP0 status. |
 | `ep_close_all` / `ep_open` | Retire the old endpoints before opening replacements. | Drop old completions before an endpoint number and direction can be reused. |
+| Boot keyboard `send_report` | Pass the current report on each foreground poll. GET_REPORT reads this input even if it could not be queued. | Return false while IN is busy or an unchanged report is inhibited. A zero idle duration permits only changes after the first report. |
+| HID `receive_report` / `receive_report_bytes` | Call from the foreground after polling. | Consume the latest unread valid report from either pipe. The typed call requires a matching wire length and leaves reports of other lengths pending for the byte-reading call. |
 | STM32F103 `EpControl` | Match each `Config.endpoints` entry's `endpoint` and `ep_control` numbers so I/O uses the PMA entry assigned during init. | Wait for TX completion before reusing armed PMA because `write_buffer`, `USB_send` and `ZLP` lack busy checks. |
 | STM32F103 `USB_read` | Keep the caller-provided `Config.RX_buffer` alive while USB uses it. | The call rearms RX, so consume or copy the borrowed bytes before the next read replaces them. |
 
@@ -111,6 +121,7 @@ cited at `port/raspberrypi/rp2xxx/src/hal/usb.zig:Polled.poll`).
 | WCH startup | Configure and enable the chosen USB peripheral clock before `Polled.init` using `enable_usbd_clock`, `enable_usbfs_clock` or `enable_usbhs_clock` in `port/wch/ch32v/src/hals/clocks.zig`. For USBD, start SysTick with `port/wch/ch32v/src/hals/time.zig:init` before `Polled.init` because its delays wait on that counter. |
 | STM32F103 startup | Configure and enable the USB clock and start HAL time before `usb_init` or `usb_runtime_init`, as both examples do with `time.init_timer(.TIM2)`. A positive startup delay cannot expire while `port/stmicro/stm32/src/hals/STM32F103/time.zig:get_time_since_boot` returns zero for an uninitialized source. Provide the external D+ pull-up required by both STM32F103 examples. |
 | Nordic DMA and wake | `port/nordic/nrf5x/src/hal/usbd.zig:USBD` bounds wake and EasyDMA waits in iterations. An EasyDMA timeout quarantines the instance until system reset. |
+| Boot keyboard idle rate | HID 1.11 §7.2.4 uses 4 ms steps up to 1,020 ms and recommends 500 ms at initialization. The driver measures from foreground IN completion dispatch using the HAL monotonic clock or the configured `clock_us` callback. Dispatch latency contributes to the interval observed on the bus. Service the input path each poll. |
 
 ### Spec rules
 
@@ -119,8 +130,11 @@ cited at `port/raspberrypi/rp2xxx/src/hal/usb.zig:Polled.poll`).
 | USB 2.0 §5.5.5 in `core/src/core/usb.zig:DeviceController.on_setup_req` | A new SETUP ends the old transfer. |
 | USB 2.0 §5.5.3 and §8.5.3 in `core/src/core/usb.zig:DeviceController` | End data on a short packet or at the requested length. |
 | USB 2.0 §9.2.7 and §8.5.3.4 in the header of `core/src/core/usb/ControlRequest.zig` | Stall an unsupported control request. |
-| USB 2.0 §9.4.2, §9.4.7 and §9.1.1.5 in `core/src/core/usb.zig:DeviceController` | GET_CONFIGURATION returns the selected descriptor's value or zero. The port reopens data endpoints at DATA0 on each selection. |
+| USB 2.0 §9.4.6 in `core/src/core/usb.zig:DeviceController` | Software SET_ADDRESS requires an OUT request with zero index, zero length, and a seven-bit address. Apply the address on status IN completion. |
+| USB 2.0 §9.4.2, §9.4.7 and §9.1.1.5 in `core/src/core/usb.zig:DeviceController` | GET_CONFIGURATION returns the selected descriptor's value or zero. SET_CONFIGURATION accepts zero and the advertised value. The port reopens data endpoints at DATA0 on each selection. |
 | USB 2.0 §5.8.3 in `core/src/core/usb/drivers/CDC.zig:Runtime` | CDC uses a ZLP when a full bulk packet completes and no further data has been queued. |
+| [HID 1.11](https://www.usb.org/sites/default/files/hid1_11.pdf) §§7.2.1–7.2.6 and Appendices B.1 and F | The built-in boot keyboard starts in report protocol and uses the same input and LED layout in both protocols. It supports protocol and idle readback, unnumbered input/output report reads, and complete one-byte LED writes. |
+| HID 1.11 §§6.2.2, 7.2.2, 8.1 and Appendix G in `core/src/core/usb/drivers/HID.zig:Runtime` | A HID interface with an output report accepts SET_REPORT(Output) even when interrupt OUT is present. Setup must name an advertised Output report and give its exact wire length, including the ID byte for numbered reports. A delivered payload must carry the requested ID. |
 
 ### Consumer trace
 
@@ -138,10 +152,34 @@ Hardware handles SET_ADDRESS and its status (nRF52840 PS v1.1 §6.35.9, as cited
 
 | Class | OUT and IN readiness | Interface requests |
 | --- | --- | --- |
-| `core/src/core/usb/drivers/CDC.zig:Runtime` | Init listens and starts IN ready. A terminating ZLP holds IN busy until completion. | SET_LINE_CODING validates the delivered payload in `class_data`. |
-| `core/src/core/usb/drivers/HID.zig:Runtime` | Init listens and starts IN ready, and each IN completion restores readiness. | Serves HID and report descriptors and accepts writes without a data hook. |
-| `core/src/core/usb/drivers/EchoExample.zig:Runtime` | The OUT handler reads and rearms, and echoes only after IN readiness is signalled. | Accepts interface requests without a data hook. |
+| `core/src/core/usb/drivers/CDC.zig:Runtime` | Init listens and starts IN ready. A terminating ZLP holds IN busy until completion. | SET_LINE_CODING requires seven bytes at SETUP and validates the delivered length in `class_data`. |
+| `core/src/core/usb/drivers/HID.zig:Runtime` | Init listens and starts IN ready. The driver reads at device packet capacity, rearms OUT after each read and publishes only complete reports of the advertised wire length. | Serves HID and report descriptors and accepts SET_REPORT(Output). Control output reaches `receive_report` on HALs with `control_out_data`. |
+| `core/src/core/usb/drivers/HID.zig:Runtime.send_report` | A refused nonempty write leaves IN ready. An accepted packet holds IN busy through completion, and `send_report` succeeds only when all report bytes were queued. | |
+| `core/src/core/usb/drivers/EchoExample.zig:Runtime` | Init listens and starts IN ready. The OUT handler reads into the allocated packet buffer and rearms at the advertised packet size. It echoes when IN is ready. | Accepts interface requests without a data hook. |
 | `port/raspberrypi/rp2xxx/src/hal/usb.zig:ResetDriver` | Interface only. | Handles RP2xxx vendor reset requests. |
+
+The Nordic and RP2xxx `usb_hid.zig` examples both service input from their foreground poll loop
+using the HAL clock and consume the LED byte through `receive_report`. Interrupt and control output
+reports reach the same application call.
+`receive_report` returns the supplied Zig output type when the pending report's wire length matches
+its size. `receive_report_bytes` gives the complete wire report, including the ID byte for numbered
+reports. Its slice is valid until the next valid output or the end of the configured lifetime.
+Interrupt OUT uses the greater of the supplied output type's size and the longest advertised output
+wire report, capped at the HAL's reported packet limit. Interrupt IN uses the supplied input type's
+size, which must fit within that limit. HID 1.11 §8.4 allows a report to span multiple interrupt OUT
+packets. The driver reads the report ID from the first packet for numbered reports and uses the
+descriptor to determine the complete wire length. A short packet that ends the report before that
+length, or a packet that exceeds the remaining length, drops the partial report. Configuration
+replacement also drops any partial report. The controller lends HID an OUT scratch buffer sized
+to the device's maximum packet capacity for the configured lifetime. A standalone HID initialized
+through `Runtime.init` uses a full interrupt packet buffer on the stack while reading OUT.
+
+Selecting the Boot subclass requires the keyboard interface protocol, the built-in keyboard
+descriptor and wire sizes, and a monotonic clock. Unsupported class requests stall.
+Both HID initializers take compile-time options and enforce the same Boot keyboard requirements
+as descriptor construction. Callers may use their own report storage types with the built-in
+descriptor bytes, provided their byte representation follows the descriptor and their input and
+output sizes match the built-in keyboard's eight-byte input and one-byte LED report.
 
 ## Endpoint halt
 
@@ -150,21 +188,20 @@ with SET_FEATURE and CLEAR_FEATURE(ENDPOINT_HALT) (§9.4.9, §9.4.1) and reads i
 halted endpoint answers its tokens with STALL. A class may halt its own endpoint (a functional
 stall, §8.4.5), and the host clears it.
 
-**The halt is invisible to class state.** A halt neither cancels nor completes anything a class has
-armed. An IN packet submitted before or during the halt stays armed and goes out after the clear, as
-DATA0. An outstanding OUT listen stays outstanding and receives the first packet after the clear. A
-completion that happened before the halt is still reported, possibly by a poll after the halt. No
-data moves while the endpoint is halted. The existing classes (CDC, HID, Echo) know nothing of halt,
-and a host that clears the halt on a CDC bulk endpoint must not leave CDC waiting for a completion
-that was dropped.
+**Halt preserves packet ownership.** Setting halt keeps armed packets and pending completions.
+An IN packet submitted before or during halt stays armed and goes out after the clear as DATA0.
+Clearing an OUT halt preserves pending completions by default. A class opts in to retiring
+them on its OUT endpoints by providing `on_out_endpoint_reset`. For those endpoints the HAL
+keeps the outstanding listen armed for the first packet after the clear. Core calls the hook
+after successful retirement and before requesting EP0 status. HID uses the hook to abandon
+any partial report. Data already delivered to the class remains readable.
 
 Out of scope: a halt that must survive the host's CLEAR_FEATURE (mass-storage Bulk-Only Transport
-keeps its pipes halted until Reset Recovery). Core clears on every host request and tells no class.
-That needs a class hook on the host's clear, added with its first user.
+keeps its pipes halted until Reset Recovery). Core clears the halt before notifying the class.
 
 **Interface.**
 
-- The optional vtable entry `ep_set_stall(ep, bool) error{ NotSupported, Timeout, Unavailable }!void` lets
+- The optional vtable entry `ep_set_stall(ep, StallAction) error{ NotSupported, Timeout, Unavailable }!void` lets
   a port report an unsupported chip revision, a wake timeout, or a controller unavailable for stall operations. An absent entry yields
   `error.NotSupported`.
 - `DeviceInterface` gains `halted`, a bit set with one bit per endpoint number and direction. Core
@@ -175,18 +212,20 @@ That needs a class hook on the host's clear, added with its first user.
   isochronous endpoints, which have no Halt feature (USB 2.0 §5.6.5): core refuses halt requests and
   `ep_halt` for them, and GET_STATUS reports them unhalted.
 - Classes call `DeviceInterface.ep_halt(ep) error{ NotSupported, NotOpen, Timeout, Unavailable }!void`. For an
-  open data endpoint after configuration init, it calls `ep_set_stall(ep, true)` if the endpoint
+  open data endpoint after configuration init, it calls `ep_set_stall(ep, .set)` if the endpoint
   is not already halted and sets the bit after success. Calls during init, for EP0, or for endpoints
   that are not open return `error.NotOpen`. A port error leaves the bit clear and reaches the caller.
   Only the host clears the halt.
-- Core uses `set_halt(ep, bool)` for host set and clear. A port error leaves the bit unchanged and
+- Core uses `set_halt(ep, StallAction)` for host set and clear. A port error leaves the bit unchanged and
   produces a request error.
 
-`ep_set_stall(ep, true)` makes the port answer the endpoint's tokens with STALL and keep any armed
-buffer armed. `ep_set_stall(ep, false)` stops the STALL and puts the endpoint's data toggle at DATA0,
-whether or not it was stalled. §9.4.5: "regardless of whether an endpoint has the Halt feature set, a
+`ep_set_stall(ep, .set)` makes the port answer the endpoint's tokens with STALL and keep any armed
+buffer armed. Both clear actions stop the STALL and put the endpoint's data toggle at DATA0.
+`.clear` preserves pending completions. `.clear_and_retire_out` discards pending completions
+on the addressed OUT endpoint and restores the listen. USB 2.0 §9.4.5 requires the toggle reset
+even when the endpoint was already active: "regardless of whether an endpoint has the Halt feature set, a
 ClearFeature(ENDPOINT_HALT) request always results in the data toggle being reinitialized to DATA0".
-Both are idempotent and are called only for a data endpoint open in the active configuration, after
+These actions apply only to a data endpoint open in the active configuration, after
 `Configuration.init` has opened all of them.
 
 ### Halt phases
@@ -206,16 +245,17 @@ Both are idempotent and are called only for a data endpoint open in the active c
 | `DeviceInterface.isochronous` | the `DeviceInterface.ep_open` wrapper, set or cleared from the descriptor's transfer type on every open, so a number reopened as bulk or interrupt is haltable again | core's endpoint requests, `ep_halt` | Cleared with `opened`: in `process_set_config` and by the Nordic port at detach. |
 | Port stall state (rp2xxx buffer-control STALL, Nordic EPSTALL) | port, from `ep_set_stall`, `ep_open`, `ep_close_all` and reset | hardware | `ep_open` and `ep_close_all` leave the endpoint not stalled. |
 | `DeviceInterface.configuring` (new) | core, set around `Configuration.init` in `process_set_config` | `ep_halt` | `ep_halt` returns `error.NotOpen` during init, including the IN-open callback. |
-| Armed buffer while halted | port hardware | class, via the completion after the clear | Unchanged by halt; see the Ownership table above. |
+| Armed buffer while halted | port hardware | class, via the completion after the clear | Setting halt preserves the arm. If an opted-in OUT clear retires a pending completion, it restores the arm that completion consumed. |
+| OUT completion pending at clear | controller latch or Nordic `out_flow.waiting` | foreground port poll and halt clear | The ordinary clear leaves the completion for poll. An opted-in clear discards it before returning to core and preserves the listen. Both preserve other endpoints' events. |
 
 ### Halt events × phases
 
 | Event | `active` | `halted, nothing armed` | `halted, armed` |
 | --- | --- | --- | --- |
-| SET_FEATURE(ENDPOINT_HALT) for an open bulk or interrupt endpoint | `ep_set_stall(true)`, then set the bit and ACK on success. Otherwise request error | idempotent, ACK | idempotent, ACK |
-| CLEAR_FEATURE(ENDPOINT_HALT) for an open bulk or interrupt endpoint | `ep_set_stall(false)` resets the toggle to DATA0. Clear the bit and ACK on success. Otherwise request error | as `active` | as `active`; the armed packet is the next one, at DATA0 |
+| SET_FEATURE(ENDPOINT_HALT) for an open bulk or interrupt endpoint | `ep_set_stall(ep, .set)`, then set the bit and ACK on success. Otherwise request error | idempotent, ACK | idempotent, ACK |
+| CLEAR_FEATURE(ENDPOINT_HALT) for an open bulk or interrupt endpoint | Reset the toggle to DATA0. For an opted-in OUT class, retire the pending completion as well. On success, clear the bit, call the class hook if opted in, then ACK. On failure return a request error | as `active` | as `active`; the armed packet is the next one, at DATA0 |
 | GET_STATUS(endpoint) | two bytes, bit 0 clear | bit 0 set | bit 0 set |
-| Completion latched before the halt | reported by the next poll that services the endpoint. During Nordic suspend this is the first poll after host activity, as with any late listen | same. The class may arm again, and that buffer is held. In the H8 fallback read-modify-write race listed under Open questions, the completion can stay pending until the clear | n/a |
+| Completion latched before the halt | Reported when poll services the endpoint, unless an opted-in OUT clear retires it first. During Nordic suspend the next poll follows host activity | Same. After delivery the class may arm again, and that buffer is held | n/a |
 | rp2xxx completion on an endpoint whose bit is set (H8 fallback below) | n/a | write STALL again before reporting | same |
 | SET_CONFIGURATION, deconfiguration, bus reset | `ep_close_all` leaves the port not stalled and core clears every bit (§9.4.5: the Halt feature "is reset to zero after either a SetConfiguration() or SetInterface() request"; a bus reset returns the device to the Default state, §9.1.1.3) | same | same; the buffer is withdrawn as in any reconfiguration |
 | Nordic detach (VBUS loss, `teardown`) | the port clears `halted`, `opened` and `isochronous` | same | same |
@@ -244,16 +284,16 @@ wValue's high byte (issue #70). ENDPOINT_HALT sent to the device recipient is a 
 | `ep_halt(ep)` for EP0 or an endpoint not in `opened` | `error.NotOpen`. Classes may halt only their own endpoints. `DeviceInterface` has no caller identity to check ownership. | same | same |
 | `ep_halt(ep)` after init for an open isochronous endpoint, or with halt unsupported (absent entry or RP2040 B0/B1) | `error.NotSupported` | n/a | n/a |
 | `ep_writev` (IN) | run | accept the whole packet and hold it armed (the Packet lifetime invariant holds) | not allowed, as for any IN endpoint that is not idle (rp2xxx overwrites the armed packet then asserts, #65) |
-| `ep_listen` (OUT) | run | arm and hold. On Nordic, a packet acknowledged before the halt is reported by the next poll that services the endpoint, as described above | not allowed, as today |
+| `ep_listen` (OUT) | run | arm and hold. Nordic reports a packet already waiting when poll services the endpoint, unless an opted-in clear retires it first | not allowed, as today |
 | `ep_readv` | after a reported OUT packet only, as today | same | same |
 | `ep_close_all` / `ep_open` | run | run; leaves the endpoint not stalled | run; withdraws the buffer, leaves the endpoint not stalled |
 
 ### Halt in the ports
 
-| Port | `ep_set_stall(ep, true)` | `ep_set_stall(ep, false)` |
+| Port | `ep_set_stall(ep, .set)` | `ep_set_stall` with a clear action |
 | --- | --- | --- |
-| rp2xxx (`Polled`) | On RP2040 B0/B1 return `error.NotSupported` before touching buffer control (erratum RP2040-E2 rules out EP_ABORT). On RP2040 B2 and RP2350, if AVAILABLE is set, take ownership with the EP_ABORT handshake first: at a transaction's STATUS phase the controller rewrites the buffer-control half, "Everything else is written to zero" (RP2040 datasheet §4.1.2.8.2; RP2350 §12.7.3.8.2), which would erase a STALL written during the transaction. Then write the register back with STALL set and every other bit kept, so an armed buffer stays AVAILABLE and a completed one keeps its BUFF_STATUS bit for the next poll, and release EP_ABORT after that write. If H8 shows EP_ABORT_DONE does not come on a suspended bus, then while the bus is idle (a port flag that suspend support, #44, adds) the stall is written without the handshake instead: no transaction can be in progress on an idle bus, so nothing can erase the write (the premise of the Halt timing budget row). That flag can outlast the idle bus (until the next resume event, SETUP, reset or dispatched completion); a transaction that erases the STALL completes on that endpoint, and the "write STALL again before reporting" row covers it. IN checks STALL before AVAILABLE ("If STALL is set in the buffer control register ... then send a STALL response", §4.1.2.8.2), so a held IN buffer is not sent. OUT checks STALL inside the AVAILABLE branch ("Is the AVAILABLE bit set and the FULL bit unset. If so go to the data phase, unless the STALL bit is set", §4.1.2.8.3), so a held OUT buffer is not filled. An OUT endpoint halted with nothing armed is not covered by that text and may answer NAK; TinyUSB's `dcd_edpt_stall` writes STALL alone and relies on it (unverified here: hardware test H3). EP_STALL_ARM gates EP0 only (§4.1.2.8.1) and is not written. | On RP2040 B0/B1 return `error.NotSupported` before touching buffer control. On RP2040 B2 and RP2350, if the endpoint is not stalled and AVAILABLE is set, take ownership as for a stall. If a buffer is armed, set its PID to DATA0; if not, set PID to DATA1 so that the flip in the next `ep_writev`/`ep_listen` arms DATA0. LENGTH and FULL are kept, so a completed OUT packet not yet read stays readable. That write leaves STALL as read; after the `config.sync_noops` gap that `ep_writev` uses, a second write clears STALL, and EP_ABORT, if taken, is released after it. The controller reads the register at every token, stalled or not, and the datasheet's warning under §4.1.2.7.4 (RP2350 §12.7.3.7.4) is that "the available and stall bits should be set after the other data", so the PID change must be visible before the endpoint stops stalling. |
-| nrf5x (`USBD`) | If EasyDMA is quarantined (`dma.faulted`) or USBRESET is pending, return `error.Unavailable`. If `low_power`, first call `leave_low_power` as a class write does. Return `error.Timeout` on wake timeout, or `error.Unavailable` if USBRESET is pending after wake. These errors leave EPSTALL untouched. Host activity can wake the peripheral and reach an armed endpoint before `poll`, so the halt must succeed during the call. On success write EPSTALL with IO, STALL and the endpoint number (nRF52840 PS, USBD, "Bulk and interrupt transactions": "It is also possible to stall or resume communication on an endpoint through the EPSTALL register"; register layout from the MDK header). After a successful wake and the write, return to low power if `!bus_active()` (no resume, reset or SETUP observed). Stall needs only a register write, so it can leave the peripheral awake for activity already signaled by the host. `ep_writev` defers `enter_low_power` whenever it woke the peripheral, after its EasyDMA path, and relies on that helper's resume check. The HAL's armed state (`out_flow`, the IN busy state) is left alone. | Called only from the host's CLEAR_FEATURE, which arrives as a SETUP that has already ended `low_power` (`USBD.poll`), so `low_power` is false here (asserted). If EasyDMA is quarantined or USBRESET is pending, return `error.Unavailable` without writing DTOGGLE or EPSTALL. For an OUT endpoint that is stalled (HALTED.EPOUT[n]), with no packet waiting in `out_flow` and its EPDATASTATUS bit clear, write SIZE.EPOUT[n] first, while it still stalls and no packet can arrive; nrfx releases the buffer at the same point (`nrfx_usbd_ep_stall_clear`, `nrfx_usbd.c` 2253-2260, which drops a waiting packet where this design keeps it reported through `out_flow`). Then write DTOGGLE to DATA0 the way `ep_open` does (same section: "Controlling the data toggle ... is done through register DTOGGLE", naming ClearFeature as a use), and only then write EPSTALL with STALL clear, so that a held IN packet cannot go out with the old toggle; that DTOGGLE takes effect on a stalled endpoint is checked by H4. |
+| rp2xxx (`Polled`) | On RP2040 B0/B1 return `error.NotSupported` before touching buffer control (erratum RP2040-E2 rules out EP_ABORT). On RP2040 B2 and RP2350, if AVAILABLE is set, take ownership with the EP_ABORT handshake first: at a transaction's STATUS phase the controller rewrites the buffer-control half, "Everything else is written to zero" (RP2040 datasheet §4.1.2.8.2; RP2350 §12.7.3.8.2), which would erase a STALL written during the transaction. Then write the register back with STALL set and every other bit kept, so an armed buffer stays AVAILABLE and a completed one keeps its BUFF_STATUS bit for the next poll, and release EP_ABORT after that write. If H8 shows EP_ABORT_DONE does not come on a suspended bus, then while the bus is idle (a port flag that suspend support, #44, adds) the stall is written without the handshake instead: no transaction can be in progress on an idle bus, so nothing can erase the write (the premise of the Halt timing budget row). That flag can outlast the idle bus (until the next resume event, SETUP, reset or dispatched completion); a transaction that erases the STALL completes on that endpoint, and the "write STALL again before reporting" row covers it. IN checks STALL before AVAILABLE ("If STALL is set in the buffer control register ... then send a STALL response", §4.1.2.8.2), so a held IN buffer is not sent. OUT checks STALL inside the AVAILABLE branch ("Is the AVAILABLE bit set and the FULL bit unset. If so go to the data phase, unless the STALL bit is set", §4.1.2.8.3), so a held OUT buffer is not filled. An OUT endpoint halted with nothing armed is not covered by that text and may answer NAK; TinyUSB's `dcd_edpt_stall` writes STALL alone and relies on it (unverified here: hardware test H3). EP_STALL_ARM gates EP0 only (§4.1.2.8.1) and is not written. | On RP2040 B0/B1 return `error.NotSupported` before touching buffer control. On RP2040 B2 and RP2350, if the endpoint is active and AVAILABLE is set, take ownership as for a stall. With `.clear`, leave a completed OUT buffer and its BUFF_STATUS bit for poll. With `.clear_and_retire_out`, clear only that endpoint's BUFF_STATUS bit (RP2040 datasheet §4.1.4, RP2350 §12.7.5) and replace the received LENGTH and FULL with the saved listen capacity and an empty buffer. Set DATA0 for an armed or restored buffer and DATA1 for an unarmed buffer so the next arm flips it to DATA0. Let those fields settle before making the restored buffer AVAILABLE and clearing STALL (RP2040 §4.1.2.7.4, RP2350 §12.7.3.7.4). Release EP_ABORT if taken. |
+| nrf5x (`USBD`) | If EasyDMA is quarantined (`dma.faulted`) or USBRESET is pending, return `error.Unavailable`. If `low_power`, first call `leave_low_power` as a class write does. Return `error.Timeout` on wake timeout, or `error.Unavailable` if USBRESET is pending after wake. These errors leave EPSTALL untouched. Host activity can wake the peripheral and reach an armed endpoint before `poll`, so the halt must succeed during the call. On success write EPSTALL with IO, STALL and the endpoint number (nRF52840 PS, USBD, "Bulk and interrupt transactions": "It is also possible to stall or resume communication on an endpoint through the EPSTALL register"; register layout from the MDK header). After a successful wake and the write, return to low power if `!bus_active()` (no resume, reset or SETUP observed). Stall needs only a register write, so it can leave the peripheral awake for activity already signaled by the host. `ep_writev` defers `enter_low_power` whenever it woke the peripheral, after its EasyDMA path, and relies on that helper's resume check. The HAL's armed state (`out_flow`, the IN busy state) is left alone. | CLEAR_FEATURE arrives in SETUP after `USBD.poll` leaves low power. If EasyDMA is quarantined or USBRESET is pending, return `error.Unavailable` before writing DTOGGLE or EPSTALL. For `.clear`, preserve pending OUT packets and release a slot through SIZE.EPOUT[n] only if it is stalled and empty. Reset DATA0 before clearing EPSTALL. For `.clear_and_retire_out`, clear the addressed EPOUTEN bit so the endpoint cannot respond to OUT tokens, including when the host clears an active endpoint. Clear its EPDATASTATUS bit, EVENTS_ENDEPOUT[n] and `out_flow.waiting`. Preserve the shared EVENTS_EPDATA and `out_flow.listening`. Reset DATA0, release the local slot through SIZE.EPOUT[n], and clear EPSTALL while the endpoint is disabled. Restore only the addressed EPOUTEN bit last so the next token sees an armed DATA0 slot. Read EPOUTEN afresh for both writes. A pending USBRESET aborts the clear, and if it races an EPOUTEN write the HAL restores the reset value (EP0 OUT only). The next poll handles the reset. [nRF52840 PS, USBD](https://docs.nordicsemi.com/r/bundle/ps_nrf52840/page/usbd.html) describes USB reset and the EPOUTEN, EPSTALL, DTOGGLE, EPDATASTATUS, EVENTS_ENDEPOUT[n] and SIZE.EPOUT[n] registers. |
 | WCH, STM32F103 | No `ep_set_stall`. | — |
 
 What the PS text available here does not settle, and the hardware test must: that an IN packet
@@ -275,17 +315,19 @@ Nordic's HTML edition of the USBD chapter, and register fields from `mdk/nrf5284
 | Clause | Rule | Host test |
 | --- | --- | --- |
 | USB 2.0 §9.4.9, §9.4.1 | Set/clear ENDPOINT_HALT on an open data endpoint updates the bit after the port succeeds. | `endpoint halt requests change only the addressed endpoint and always clear its toggle` |
-| USB 2.0 §9.4.5 | A successful CLEAR_FEATURE(ENDPOINT_HALT) resets the toggle even when the endpoint was not halted. | `endpoint halt requests change only the addressed endpoint and always clear its toggle`, `clearing a Nordic OUT halt resets DATA0 and releases only an empty stalled slot` |
+| USB 2.0 §9.4.5 | A successful CLEAR_FEATURE(ENDPOINT_HALT) resets the toggle even when the endpoint was not halted. | `endpoint halt requests change only the addressed endpoint and always clear its toggle`, Nordic OUT register and halt-clear tests |
 | USB 2.0 §9.4.5 | GET_STATUS(endpoint) returns two bytes, bit 0 = halted. | `endpoint halt requests change only the addressed endpoint and always clear its toggle` |
 | USB 2.0 §9.4, §9.4.5 | Endpoint requests to an endpoint not in the active configuration, or in Address state, are a request error. | `endpoint requests reject unopened addresses and validate EP0 and legacy port requests` |
 | USB 2.0 §5.6.5 | Isochronous endpoints have no Halt: SET_FEATURE and CLEAR_FEATURE(ENDPOINT_HALT) are request errors, GET_STATUS reports zero, and `ep_halt` returns NotSupported. | `isochronous endpoints have no halt feature` |
 | USB 2.0 §9.4.5, §9.1.1.3 | SET_CONFIGURATION and bus reset clear every halt. | `configuration selection and bus reset retire endpoint halts` |
 | USB 2.0 §9.4.1, §9.4.9 | The selector is wValue; ENDPOINT_HALT to the device is a request error. | `device feature requests use all of wValue and report the remote wakeup enable bit` |
-| — (contract) | A completion latched before the halt is reported; an armed buffer survives the clear. | Hardware H2/H4 cover packet lifetime. `a class halt calls only ep_set_stall and leaves CDC awaiting completion` checks the class-facing part in core. |
+| — (contract) | Setting halt and ordinary clear preserve completions. An opted-in OUT clear discards the pending completion and restores the listen. | `clearing an unhalted CDC OUT endpoint preserves its pending packet`, `Nordic CDC delivers an ACKed OUT packet after clear on an unhalted endpoint`, `HID OUT halt clear does not splice a latched packet into the next report`, `Nordic HID OUT clear retires a packet pending when SETUP is dispatched`. Hardware H2/H4 cover packet lifetime. |
 | — (contract) | A failed port set or clear is a request error and preserves the bit. | `endpoint halt requests report a port failure as a request error` |
-| — (port) | RP2040 B0/B1 reject data-endpoint set and clear with `error.NotSupported`. | Core tests the error path. The RP2xxx host harness has no SYSINFO register mock. |
+| — (port) | RP2040 B0/B1 reject data-endpoint set and clear with `error.NotSupported`. | Core tests the error path. The RP2xxx clear-halt register model exercises buffer retirement after the chip revision check. |
 | — (port) | Nordic wake timeout fails a class halt with the bit clear and no EPSTALL write. | `Nordic halt wake timeout leaves the Halt bit clear and does not write EPSTALL` |
-| — (port) | RP2040 B2 and RP2350 stall and clear keep LENGTH/FULL/AVAILABLE and set the documented PID. | Hardware H1–H3 |
+| — (port) | RP2040 B2 and RP2350 preserve armed buffers, restore the listen after an opted-in retirement, and reset the PID on clear. | `RP2xxx OUT halt clear preserves a completion or retires it and rearms DATA0` exercises both paths and the first fresh packet. Hardware H1–H3 cover stall, loopback and idle responses. |
+| — (port) | For an opted-in clear, Nordic disables the addressed OUT endpoint until retirement, toggle reset and rearm are complete. | `Nordic OUT halt clear retires a completion at disable and blocks one during reset` models an OUT completing at disable and an attempt after the retirement point. |
+| — (port) | Nordic gives USBRESET precedence over both OUT enable writes. | `Nordic bus reset keeps only EP0 OUT enabled during halt clear` injects reset at both writes and during completion retirement. |
 | — (port) | Nordic DMA quarantine and pending USBRESET reject set and clear, including a reset detected after wake. | `Nordic reset, close and detach retire endpoint halts` |
 | — (port) | Nordic clears a held IN endpoint's halt after setting DATA0. | `clearing a Nordic IN halt resets DATA0 before clearing EPSTALL` |
 
@@ -293,9 +335,9 @@ Nordic's HTML edition of the USBD chapter, and register fields from `mdk/nrf5284
 
 | Consumer | Uses | Notes |
 | --- | --- | --- |
-| `core/src/core/usb/drivers/CDC.zig:Runtime` | nothing new | A host clear on its bulk endpoints leaves CDC's readiness correct: nothing is dropped. |
-| `core/src/core/usb/drivers/HID.zig:Runtime` | nothing new | Same. |
-| `core/src/core/usb/drivers/EchoExample.zig:Runtime` | nothing new | Same. |
+| `core/src/core/usb/drivers/CDC.zig:Runtime` | ordinary clear | A pending OUT packet is dispatched as usual. A delivered OUT packet remains readable. |
+| `core/src/core/usb/drivers/HID.zig:Runtime` | `on_out_endpoint_reset` | Opt in to retiring an undelivered OUT packet and abandon a partial interrupt OUT report after a successful clear. |
+| `core/src/core/usb/drivers/EchoExample.zig:Runtime` | ordinary clear | A pending OUT packet is dispatched as usual. |
 | Host test (bench) | SET_FEATURE, GET_STATUS, CLEAR_FEATURE on a CDC bulk endpoint, then loopback | Checks that the first packet after the clear arrives (#43's toggle risk). |
 
 ### Halt hardware tests
@@ -305,7 +347,7 @@ Nordic's HTML edition of the USBD chapter, and register fields from `mdk/nrf5284
 | H1 | Pico 2 W, XIAO nRF52840 | Host SET_FEATURE(ENDPOINT_HALT) on CDC bulk IN and OUT, GET_STATUS reads 1, transfers STALL. |
 | H2 | same | CLEAR_FEATURE, GET_STATUS reads 0, CDC loopback passes, the first packet after the clear arrives. |
 | H3 | Pico 2 W | OUT halted with no listen outstanding answers STALL, not NAK. If it answers NAK, that is recorded under Open questions as a deviation (the host sees NAK until the class listens); no workaround is designed. |
-| H4 | XIAO nRF52840 | An IN packet queued before and one queued during a halt both arrive after the clear, with the right toggle; an OUT packet acknowledged before the halt and read during it arrives intact, and the next packet after the clear arrives. Any failure returns the nrf5x stall and clear cells to design (the likely change is nrfx's: drop the held packet at the clear and tell the class). |
+| H4 | XIAO nRF52840 | An IN packet queued before and one queued during a halt both arrive after the clear, with the right toggle. For CDC, an OUT packet acknowledged before the halt arrives intact whether read during or after halt, and the next packet after the clear arrives. For HID, a packet still pending at clear is discarded and the outstanding listen receives the next packet. |
 | H8 | Pico 2 W | A class halts an armed IN endpoint while the bus is suspended: EP_ABORT_DONE comes, no panic. If not, the handshake-free write in the rp2xxx stall cell applies. |
 
 ## Prior art
@@ -331,36 +373,35 @@ Run `zig build test` in each package. `core/build.zig:build` reaches USB via `co
 
 - **`core/`** exercises configuration with `core/src/core/usb.zig` tests "completions and interface requests without a configuration reach no driver", "reconfiguration and deconfiguration close the old endpoints before reuse", "SET_CONFIGURATION with the current value opens the endpoints again" and "GET_CONFIGURATION returns the selected configuration, or 0 without one".
 - **`core/`** exercises EP0 replacement in `core/src/core/usb.zig` with "a new setup request drops the rest of an abandoned control read", "a new setup request drops a control write whose data had not all arrived" and "a bus reset drops a control write whose data had not all arrived".
-- **`core/`** checks software SET_ADDRESS timing in the first case of "a new setup request drops an address whose status packet the host never took" in `core/src/core/usb.zig`, and abandonment in the second.
+- **`core/`** checks software SET_ADDRESS status timing, abandonment, and the rejection of malformed requests at a nonzero address in `core/src/core/usb.zig`.
 - **`core/`** checks EP0 IN and STALL in `core/src/core/usb.zig` with "a control read that ends on a packet boundary short of wLength ends with a zero-length packet" and "software EP0 stalls unhandled requests and clears the decision at SETUP".
 - **`core/`** checks halt and device features in `core/src/core/usb.zig` with "isochronous endpoints have no halt feature", "endpoint halt requests change only the addressed endpoint and always clear its toggle", "endpoint requests reject unopened addresses and validate EP0 and legacy port requests", "configuration selection and bus reset retire endpoint halts", "device feature requests use all of wValue and report the remote wakeup enable bit", "class halt rejects unopened endpoints, EP0 and calls during configuration init" and "a class halt calls only ep_set_stall and leaves CDC awaiting completion".
 - **`core/`** checks direct reopen in `core/src/core/usb.zig` with "reopening a halted endpoint in the active configuration clears its halt" and checks port failures with "endpoint halt requests report a port failure as a request error".
-- **`core/`** checks EP0 writes in `core/src/core/usb.zig` with "software EP0 delivers a control write before acknowledging it", "the data stage of a control write is collected over its packets", "SET_REPORT without class_data drains multiple packets before status", "SET_REPORT without class_data keeps immediate status on a legacy HAL" and "SET_LINE_CODING reaches the CDC driver on a device that hands over the data stage".
+- **`core/`** checks EP0 writes in `core/src/core/usb.zig` with "software EP0 delivers a control write before acknowledging it", "the data stage of a control write is collected over its packets", "control write without class_data drains multiple packets before status", "control write without class_data keeps immediate status on a legacy HAL" and "SET_LINE_CODING reaches the CDC driver on a device that hands over the data stage".
 - **`core/`** checks the abort handshake path in `core/src/core/usb/endpoint_buffer.zig` with "abort timeout retains buffer ownership and pending completion" and "successful abort withdraws the buffer before dropping its completion".
-- **`core/`** checks Echo's initial listen and rearm after OUT notification in `core/src/core/usb.zig` with "the controller configures the echo example driver".
+- **`core/`** checks Echo's initial listen, first echo and rearm at full-speed and high-speed packet capacities in `core/src/core/usb.zig` with "the controller configures the echo example driver".
+- **`core/`** checks HID output callback ordering, numbered control output delivery and legacy status, and short and overlength OUT packets in `core/src/core/usb.zig`.
+- **`core/`** checks HID IN submission results in `core/src/core/usb.zig`.
+- **`core/`** checks boot keyboard protocol and report readback, idle deadlines, and malformed requests in `core/src/core/usb.zig`.
 - **`core/`** checks CDC readiness in `core/src/core/usb/drivers/CDC.zig` with "full CDC packets terminate with a ZLP before making the endpoint writable", "CDC queued data continues a transfer and terminates its final full packet" and "CDC short final packets end transfers without an extra ZLP".
 - **`port/nordic/nrf5x/`** checks IRQ startup and wakeup in `port/nordic/nrf5x/src/usb_tests.zig` with "init masks and clears a bootloader's USBD interrupt before late OUT listen" and "late OUT listen pends the previously enabled USBD interrupt".
 - **`port/nordic/nrf5x/`** checks foreground dispatch, suspend and reselection in `port/nordic/nrf5x/src/usb_tests.zig` with "ISR poll leaves control OUT DMA for foreground", "CDC reads notified OUT across suspend without a successful wake", "CDC IN survives wake timeout and completes after host resume", "reselecting the active USB configuration invalidates the previous CDC lifetime" and "failed wake prevents OUT and IN DMA without quarantine".
-- **`port/nordic/nrf5x/`** checks halt register writes and lifecycle in `port/nordic/nrf5x/src/usb_tests.zig` with "clearing a Nordic OUT halt resets DATA0 and releases only an empty stalled slot", "clearing a Nordic IN halt resets DATA0 before clearing EPSTALL", "Nordic halt wakes the peripheral before writing EPSTALL", "Nordic halt wake timeout leaves the Halt bit clear and does not write EPSTALL" and "Nordic reset, close and detach retire endpoint halts".
+- **`port/nordic/nrf5x/`** checks OUT halt retirement in `port/nordic/nrf5x/src/hal/usbd.zig` and halt register writes and lifecycle in `port/nordic/nrf5x/src/usb_tests.zig` with "clearing a Nordic IN halt resets DATA0 before clearing EPSTALL", "Nordic halt wakes the peripheral before writing EPSTALL", "Nordic halt wake timeout leaves the Halt bit clear and does not write EPSTALL" and "Nordic reset, close and detach retire endpoint halts".
 - **`port/nordic/nrf5x/`** checks early arrival, listen and retirement in `port/nordic/nrf5x/src/hal/usbd/out_flow.zig` with "a packet is reported only to a driver that listens", "a packet is reported once, and the next one waits for the next listen" and "an endpoint that is opened again starts with nothing".
 - **`port/nordic/nrf5x/`** checks DMA release and timeout in `port/nordic/nrf5x/src/hal/usbd/dma.zig` with "completed EasyDMA releases the workaround and allows the next transfer" and "EasyDMA timeout retains workaround and quarantines subsequent transfers".
 - **`port/nordic/nrf5x/`** checks EP0 in `port/nordic/nrf5x/src/hal/usbd/ep0.zig` with "a control read gets its status stage when the host has taken the last packet", "a control write whose data the controller refuses is stalled" and "SET_ADDRESS gets neither a status stage nor a stall".
 - **`port/nordic/nrf5x/`** checks EP0 OUT listen and termination in `port/nordic/nrf5x/src/hal/usbd/ep0.zig` with "a control write the controller listens for runs packet by packet" and "a control write's data stage runs until wLength or a short packet".
+- **`port/raspberrypi/rp2xxx/`** models OUT clear and rearm in `port/raspberrypi/rp2xxx/src/hal/usb.zig`. From the repo root, run `zig test port/raspberrypi/rp2xxx/src/hal/usb.zig`.
 - **`port/wch/ch32v/`** checks wrong-toggle OUT in `port/wch/ch32v/src/usb_tests.zig` with "USBFS EP0 discards retransmitted OUT without advancing state" and "USBHS EP0 discards retransmitted OUT without advancing state".
 - Dedicated tests are absent for stationary handles, descriptor and handler rules, synchronous callbacks,
   packet and read capacities, clock and IRQ setup, Nordic attach/detach, physical toggles, RP2xxx and
-  WCH USBD register paths, STM32F103 startup and PMA mapping, reset ordering and callbacks, HID I/O,
-  Echo's first IN readiness and ROM reset effects.
+  WCH USBD register paths, STM32F103 startup and PMA mapping, reset ordering and callbacks,
+  and ROM reset effects.
 
 ## Open questions
 
-- `core/src/core/usb.zig:DeviceController.on_buffer` treats address zero as no pending update. ([#70](https://github.com/valthon/microzig/issues/70))
 - `core/src/core/usb/descriptor.zig:BOS` has an empty capability type and `core/src/core/usb.zig:DeviceController.get_descriptor` has no BOS dispatch.
 - `core/src/core/usb/configuration.zig:Configuration.deinit` has no class cleanup hook.
-- `core/src/core/usb/drivers/CDC.zig:Runtime.class_request` accepts zero-length SET_LINE_CODING, so core ACKs it without calling `class_data`. ([#70](https://github.com/valthon/microzig/issues/70))
-- `core/src/core/usb/drivers/HID.zig:Runtime.send_report` reports success on a short write, and `core/src/core/usb/drivers/HID.zig:Runtime.class_request` accepts SetIdle, SetProtocol and SetReport without implementing their effects. ([#70](https://github.com/valthon/microzig/issues/70))
-- `core/src/core/usb/drivers/HID.zig:Runtime.receive_report` logs the byte count but returns a partially undefined report after a short read, with no length or error for the caller. ([#70](https://github.com/valthon/microzig/issues/70))
-- `core/src/core/usb/drivers/EchoExample.zig:Runtime.on_tx_ready` is never called on IN open by Nordic, RP2xxx, WCH USBD, USBFS or USBHS, so Echo starts busy and cannot send its first packet. ([#68](https://github.com/valthon/microzig/issues/68))
 - `port/wch/ch32v/src/hals/usbfs.zig:Polled.poll` uses the saved transfer flag after reset and can dispatch a SETUP from before the reset. ([#72](https://github.com/valthon/microzig/issues/72))
 - `port/wch/ch32v/src/hals/usbhs.zig:Polled.poll` can use saved SETUP_ACT or a SETUP token via TRANSFER after reset, so a stale SET_CONFIGURATION can recreate the runtime. ([#72](https://github.com/valthon/microzig/issues/72))
 - `port/wch/ch32v/src/hals/usbfs.zig:Polled.handle_in` rearms OUT at DATA0 after each EP0 IN completion, overwriting the OUT toggle set for the control read's status stage. ([#72](https://github.com/valthon/microzig/issues/72))
@@ -380,7 +421,6 @@ Run `zig build test` in each package. `core/build.zig:build` reaches USB via `co
 - `examples/stmicro/stm32/src/stm32f1xx/usb_hid.zig:USB_conf` relies on the default reset handler, which leaves `config`, `device_addr` and `to_report` unchanged, so the app can send before reconfiguration, wait for a discarded report completion or apply a stale address. ([#73](https://github.com/valthon/microzig/issues/73))
 - `examples/stmicro/stm32/src/stm32f1xx/usb_cdc.zig:ep0_setup` leaves `device_addr`, `remain_pkg` and `CDC_coding` pending, so later callbacks can apply an abandoned address or use stale control data. ([#73](https://github.com/valthon/microzig/issues/73))
 - `examples/stmicro/stm32/src/stm32f1xx/usb_hid.zig:ep0_setup` leaves `device_addr` pending, and `examples/stmicro/stm32/src/stm32f1xx/usb_hid.zig:ep0_tx` can reapply it because it never clears it. ([#73](https://github.com/valthon/microzig/issues/73))
-- `core/src/core/usb.zig:DeviceController.process_device_setup` accepts a nonzero SET_CONFIGURATION value the descriptor does not define, where USB 2.0 §9.4.7 calls for a request error. ([#70](https://github.com/valthon/microzig/issues/70))
 - `port/stmicro/stm32/src/hals/STM32F103/usb_internals/usb_ll.zig:usb_handler` dispatches the previous transfer's TX completion after the new SETUP callback when both are pending in one snapshot, so it can apply a newly pending address before its status packet completes even if the application clears old state at SETUP. ([#73](https://github.com/valthon/microzig/issues/73))
 - `port/stmicro/stm32/src/hals/STM32F103/usb_internals/usb_ll.zig:usb_check` accepts mismatched endpoint and controller slot numbers, so endpoint I/O can use the wrong PMA entry. ([#73](https://github.com/valthon/microzig/issues/73))
 - `port/stmicro/stm32/src/hals/STM32F103/usb_internals/usb_ll.zig:inner_init` waits for RESET without a deadline.

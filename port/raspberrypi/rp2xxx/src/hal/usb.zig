@@ -73,6 +73,119 @@ const buffer_control: *volatile [16]PerEndpoint(BufferControlMmio) = @ptrCast(&p
 const EndpointControlMmio = microzig.mmio.Mmio(@TypeOf(peripherals.USB_DPRAM.EP1_IN_CONTROL).underlying_type);
 const endpoint_control: *volatile [15]PerEndpoint(EndpointControlMmio) = @ptrCast(&peripherals.USB_DPRAM.EP1_IN_CONTROL);
 
+fn buffer_status_bit(endpoint_number: u4, out: bool) u32 {
+    return @as(u32, 1) << (2 * @as(u5, endpoint_number) + @as(u5, @intFromBool(out)));
+}
+
+/// Call with the buffer under CPU control. Supply a capacity to retire a pending OUT
+/// completion and restore the listen. Otherwise leave any completion for the next poll.
+fn clear_buffer_stall(io: anytype, initial: anytype, retire_out_capacity: ?u10) void {
+    var state = initial;
+    const rearm = retire_out_capacity != null and io.completion_pending();
+    if (rearm) {
+        // RP2040 datasheet §4.1.4 / RP2350 §12.7.5, BUFF_STATUS: acknowledge
+        // this OUT completion before returning the buffer to hardware. STATUS
+        // replaced LENGTH, so restore the capacity of the outstanding listen.
+        io.clear_completion();
+        state.AVAILABLE_0 = 0;
+        state.FULL_0 = 0;
+        state.LENGTH_0 = retire_out_capacity.?;
+    }
+    // An idle buffer's PID flips when software next arms it.
+    state.PID_0 = @intFromBool(state.AVAILABLE_0 == 0 and !rearm);
+    io.write_control(state);
+    // RP2040 §4.1.2.7.4 / RP2350 §12.7.3.7.4: settle the other fields before
+    // exposing the new buffer through AVAILABLE and STALL.
+    io.settle_control();
+    state.STALL = 0;
+    if (rearm) state.AVAILABLE_0 = 1;
+    io.write_control(state);
+}
+
+test "RP2xxx OUT halt clear preserves a completion or retires it and rearms DATA0" {
+    const addressed = 1 << 5; // EP2 OUT.
+    const other = (1 << 4) | (1 << 7); // EP2 IN and EP3 OUT.
+    const Control = struct {
+        AVAILABLE_0: u1 = 0,
+        FULL_0: u1 = 1,
+        LENGTH_0: u10,
+        PID_0: u1 = 1,
+        STALL: u1 = 1,
+    };
+    const Registers = struct {
+        status: u32 = addressed | other,
+        control: Control,
+        settled: ?Control = null,
+        status_at_settle: u32 = 0,
+        data: [64]u8 = [_]u8{2} ++ @as([63]u8, @splat(0x5a)),
+
+        fn completion_pending(self: *const @This()) bool {
+            return self.status & buffer_status_bit(2, true) != 0;
+        }
+        fn clear_completion(self: *@This()) void {
+            self.status &= ~buffer_status_bit(2, true); // W1C.
+        }
+        fn write_control(self: *@This(), control: Control) void {
+            self.control = control;
+        }
+        fn settle_control(self: *@This()) void {
+            self.settled = self.control;
+            self.status_at_settle = self.status;
+        }
+        fn arm(self: *@This(), len: u10) void {
+            self.control.PID_0 ^= 1;
+            self.control.FULL_0 = 0;
+            self.control.LENGTH_0 = len;
+            self.control.AVAILABLE_0 = 1;
+        }
+        fn receive_data0(self: *@This(), packet: []const u8) bool {
+            if (self.control.AVAILABLE_0 == 0 or self.control.STALL != 0 or
+                self.control.FULL_0 != 0 or self.control.PID_0 != 0 or packet.len > self.control.LENGTH_0)
+                return false;
+            @memcpy(self.data[0..packet.len], packet);
+            self.control.AVAILABLE_0 = 0;
+            self.control.FULL_0 = 1;
+            self.control.LENGTH_0 = @intCast(packet.len);
+            self.status |= addressed;
+            return true;
+        }
+        fn take_packet(self: *@This()) ?[]const u8 {
+            if (self.status & addressed == 0 or self.control.AVAILABLE_0 != 0) return null;
+            self.clear_completion();
+            return self.data[0..self.control.LENGTH_0];
+        }
+    };
+
+    // Include a short stale packet so leaving LENGTH untouched cannot pass.
+    for ([_]u10{ 64, 7 }) |stale_length| {
+        var regs: Registers = .{ .control = .{ .LENGTH_0 = stale_length } };
+        clear_buffer_stall(&regs, regs.control, 64);
+        try std.testing.expectEqual(other, regs.status_at_settle);
+        try std.testing.expectEqual(Control{ .FULL_0 = 0, .LENGTH_0 = 64, .PID_0 = 0 }, regs.settled orelse return error.MissingControlWrite);
+        try std.testing.expectEqual(Control{ .AVAILABLE_0 = 1, .FULL_0 = 0, .LENGTH_0 = 64, .PID_0 = 0, .STALL = 0 }, regs.control);
+        try std.testing.expect(regs.take_packet() == null);
+
+        const fresh = [_]u8{ 1, 0x12 };
+        try std.testing.expect(regs.receive_data0(&fresh));
+        try std.testing.expectEqualSlices(u8, &fresh, regs.take_packet() orelse return error.MissingPacket);
+        try std.testing.expectEqual(other, regs.status);
+    }
+
+    // Ordinary clear on an active OUT endpoint leaves the ACKed packet for dispatch.
+    var regs: Registers = .{ .control = .{ .LENGTH_0 = 3, .PID_0 = 0, .STALL = 0 } };
+    @memcpy(regs.data[0..3], "abc");
+    clear_buffer_stall(&regs, regs.control, null);
+    try std.testing.expectEqual(addressed | other, regs.status_at_settle);
+    try std.testing.expectEqual(Control{ .LENGTH_0 = 3, .STALL = 0 }, regs.control);
+    try std.testing.expectEqualStrings("abc", regs.take_packet() orelse return error.MissingPacket);
+    try std.testing.expect(regs.take_packet() == null);
+
+    regs.arm(64);
+    try std.testing.expect(regs.receive_data0("def"));
+    try std.testing.expectEqualStrings("def", regs.take_packet() orelse return error.MissingPacket);
+    try std.testing.expectEqual(other, regs.status);
+}
+
 // +++++++++++++++++++++++++++++++++++++++++++++++++
 // Code
 // +++++++++++++++++++++++++++++++++++++++++++++++++
@@ -113,6 +226,7 @@ pub fn Polled(config: Config) type {
         };
 
         endpoints: [config.max_endpoints_count][2]HardwareEndpointData,
+        out_listen_lengths: [config.max_endpoints_count]u10 = @splat(0),
         control: usb.ControlRequest = .{},
         data_buffer: []align(64) u8,
         interface: usb.DeviceInterface,
@@ -442,6 +556,7 @@ pub fn Polled(config: Config) type {
             bufctrl.PID_0 ^= 1; // Flip DATA0/1
             bufctrl.FULL_0 = 0; // Buffer is NOT full, we want the computer to fill it
             bufctrl.LENGTH_0 = @intCast(@min(len, ep.data_buffer.len)); // Up tho this many bytes
+            self.out_listen_lengths[@backingInt(ep_num)] = bufctrl.LENGTH_0;
 
             if (config.sync_noops != 0) {
                 bufctrl_ptr.write(bufctrl);
@@ -494,7 +609,7 @@ pub fn Polled(config: Config) type {
             buffer_control[0].out.modify(.{ .STALL = 1 });
         }
 
-        fn ep_set_stall(_: *usb.DeviceInterface, ep: usb.types.Endpoint, stalled: bool) usb.DeviceInterface.StallError!void {
+        fn ep_set_stall(itf: *usb.DeviceInterface, ep: usb.types.Endpoint, action: usb.DeviceInterface.StallAction) usb.DeviceInterface.StallError!void {
             // RP2040-E2 rules out EP_ABORT on B0/B1. A STATUS rewrite can race the
             // buffer-control read-modify-write without the abort handshake.
             if (!ep_abort_usable()) return error.NotSupported;
@@ -503,7 +618,7 @@ pub fn Polled(config: Config) type {
             var state = ctrl.read();
             var io: BufferWithdrawal = .{ .ep = ep };
             var aborting = false;
-            if (stalled or state.STALL == 0) {
+            if (action == .set or state.STALL == 0) {
                 // RP2040 datasheet 4.1.2.8.2–3 / RP2350 datasheet 12.7.3.8.2–3:
                 // STATUS may rewrite an armed buffer. Read again after taking ownership.
                 aborting = io.begin_abort();
@@ -513,19 +628,18 @@ pub fn Polled(config: Config) type {
             }
             defer if (aborting) io.end_abort();
 
-            if (stalled) {
+            if (action == .set) {
                 state.STALL = 1;
-            } else {
-                // An idle buffer's PID flips when software next arms it.
-                state.PID_0 = @intFromBool(state.AVAILABLE_0 == 0);
                 ctrl.write(state);
-                // RP2040 datasheet 4.1.2.7.4 / RP2350 datasheet 12.7.3.7.4:
-                // let the other buffer-control fields settle before changing STALL.
-                inline for (0..config.sync_noops) |_|
-                    asm volatile ("nop");
-                state.STALL = 0;
+            } else {
+                const self: *@This() = @fieldParentPtr("interface", itf);
+                assert(action != .clear_and_retire_out or ep.dir == .out);
+                const retire_out_capacity = if (action == .clear_and_retire_out)
+                    self.out_listen_lengths[@backingInt(ep.num)]
+                else
+                    null;
+                clear_buffer_stall(&io, state, retire_out_capacity);
             }
-            ctrl.write(state);
         }
 
         fn ep_close_all(itf: *usb.DeviceInterface) void {
@@ -601,8 +715,20 @@ pub fn Polled(config: Config) type {
             ep: usb.types.Endpoint,
 
             fn bit(self: *const @This()) u32 {
-                return @as(u32, 1) << (2 * @as(u5, @backingInt(self.ep.num)) +
-                    @as(u5, @intFromBool(self.ep.dir == .out)));
+                return buffer_status_bit(@backingInt(self.ep.num), self.ep.dir == .out);
+            }
+
+            fn completion_pending(self: *const @This()) bool {
+                return peripherals.USB.BUFF_STATUS.raw & self.bit() != 0;
+            }
+
+            fn write_control(self: *const @This(), state: BufferControlMmio.underlying_type) void {
+                buffer_control[@backingInt(self.ep.num)].get(self.ep.dir).write(state);
+            }
+
+            fn settle_control(_: *const @This()) void {
+                inline for (0..config.sync_noops) |_|
+                    asm volatile ("nop");
             }
 
             pub fn begin_abort(self: *@This()) bool {

@@ -231,11 +231,13 @@ pub fn Configuration(
                 if (!@hasDecl(@TypeOf(runtime.*), "init"))
                     @compileError(@typeName(@TypeOf(runtime.*)) ++ ".init() missing");
 
-                // Don't pass *void around
-                if (@TypeOf(alloc) != *void)
-                    runtime.init(driver, &cfg, device_itf, alloc)
-                else
+                if (@TypeOf(alloc) == *void) {
                     runtime.init(driver, &cfg, device_itf);
+                } else if (@hasDecl(@TypeOf(runtime.*), "init_with_alloc")) {
+                    runtime.init_with_alloc(driver, &cfg, device_itf, alloc);
+                } else {
+                    runtime.init(driver, &cfg, device_itf, alloc);
+                }
 
                 // Open IN endpoint last so that callbacks can happen
                 inline for (desc_info.field_names, desc_info.field_types) |field_name, field_type| {

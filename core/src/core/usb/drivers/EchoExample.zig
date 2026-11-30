@@ -56,11 +56,12 @@ pub const Runtime = struct {
         data: []u8,
     ) void {
         assert(data.len == descriptor.ep_in.max_packet_size.native());
+        assert(data.len == descriptor.ep_out.max_packet_size.native());
         self.* = .{
             .device = device,
             .descriptor = descriptor,
             .packet_buffer = data,
-            .tx_ready = .init(false),
+            .tx_ready = .init(true),
         };
         device.ep_listen(
             descriptor.ep_out.endpoint.num,
@@ -88,10 +89,9 @@ pub const Runtime = struct {
     /// Receive handler callback.
     /// Endpoint number is passed as an argument so that it does not need to be stored in the driver.
     pub fn on_rx(self: *@This(), ep_rx: usb.types.Endpoint.Num) void {
-        var buf: [64]u8 = undefined;
-        // Read incoming packet into a local buffer
-        const len_rx = self.device.ep_readv(ep_rx, &.{&buf});
-        log.info("Received on {t}: {s}", .{ ep_rx, buf[0..len_rx] });
+        const buf = self.packet_buffer;
+        const len_rx = self.device.ep_readv(ep_rx, &.{buf});
+        log.info("Received {} bytes on {t}", .{ len_rx, ep_rx });
 
         // Check if we can transmit
         if (self.tx_ready.load(.seq_cst)) {
@@ -107,7 +107,7 @@ pub const Runtime = struct {
                 log.err("Only sent {} bytes", .{len_tx});
         }
         // Listen for next packet
-        self.device.ep_listen(ep_rx, 64);
+        self.device.ep_listen(ep_rx, @intCast(buf.len));
     }
 };
 
