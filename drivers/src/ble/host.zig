@@ -23,6 +23,13 @@ const Response = struct {
         return self.bytes[0..self.len];
     }
 };
+const LtkRequest = struct { handle: u16, valid: bool };
+const Command = union(enum) {
+    raw: struct { opcode: u16, parameters: []const u8 },
+    ltk_reply: LtkRequest,
+    enable_encryption: u16,
+};
+
 /// The link security a frame needs when it is handed to the controller.
 /// `refusal` replaces a withheld ATT response; other protected frames are
 /// dropped.
@@ -43,6 +50,7 @@ pub const Host = struct {
     on_advertisement: ?*const fn (?*anyopaque, *const Advertisement) void = null,
     advertisement_context: ?*anyopaque = null,
     connection: ?u16 = null,
+    connection_epoch: u32 = 0,
     connection_status: ?u8 = null,
     disconnect_reason: ?u8 = null,
     supervision_timeout_ms: u32 = 2560,
@@ -81,7 +89,7 @@ pub const Host = struct {
     security_config: ?smp.Config = null,
     security: ?smp.Session = null,
     local_address: smp.crypto.Address = @splat(0),
-    ltk_request: ?struct { handle: u16, valid: bool } = null,
+    ltk_request: ?LtkRequest = null,
     servicing_security: bool = false,
     polling: bool = false,
     tx: [8]Tx = undefined,
@@ -160,7 +168,7 @@ pub const Host = struct {
         while (true) {
             if (self.connection == null) return error.Disconnected;
             const current = self.now();
-            security.tick(current);
+            self.tick_security(current);
             if (security.encrypted and security.state == .complete) break;
             if (security.state == .failed) return error.SecurityFailed;
             if (security.state == .timed_out) return error.Timeout;
@@ -189,7 +197,7 @@ pub const Host = struct {
         if (self.servicing_security or self.commanding) return;
         self.servicing_security = true;
         defer self.servicing_security = false;
-        defer if (self.security) |*s| s.tick(self.now());
+        defer self.tick_security(self.now());
         // One slot: the controller raises LE LTK Request from the peer's
         // LL_ENC_REQ in the encryption start procedure (Core v5.4 Vol 6 Part B
         // §5.1.3.1), which waits for this reply before the link encrypts, so a
@@ -199,43 +207,38 @@ pub const Host = struct {
         if (self.ltk_request) |ltk| {
             self.ltk_request = null;
             if (self.connection == ltk.handle) {
-                const have_key = if (self.security) |s| ltk.valid and (s.state == .encryption or s.bonded) else false;
-                const handle = [2]u8{ @truncate(ltk.handle), @truncate(ltk.handle >> 8) };
-                if (have_key) {
-                    var params = handle ++ smp.crypto.reverse(16, self.security.?.derived.ltk);
-                    defer std.crypto.secureZero(u8, &params);
-                    _ = try self.command(0x201a, &params);
-                } else {
-                    _ = try self.command(0x201b, &handle);
-                    self.negative_ltk_replies +%= 1;
-                }
+                _ = self.run_command(.{ .ltk_reply = ltk }) catch |err| switch (err) {
+                    error.Disconnected => {},
+                    else => return err,
+                };
             }
         }
         const security = if (self.security) |*s| s else return;
-        security.tick(self.now());
-        try security.poll_io();
-        security.tick(self.now());
+        self.tick_security(self.now());
+        {
+            defer self.sync_server();
+            try security.poll_io();
+        }
+        self.tick_security(self.now());
         while (security.pop()) |popped| {
             var pdu = popped;
             defer std.crypto.secureZero(u8, &pdu.bytes);
             try self.send_fixed(6, pdu.data());
             if (self.connection == null) return error.Disconnected;
             security.sent(self.now());
+            self.sync_server();
         }
         if (security.start_encryption) {
             security.start_encryption = false;
             const handle = self.connection orelse return error.NoConnection;
-            var params = [2]u8{ @truncate(handle), @truncate(handle >> 8) } ++ @as([10]u8, @splat(0)) ++ smp.crypto.reverse(16, security.derived.ltk);
-            defer std.crypto.secureZero(u8, &params);
-            _ = self.command(0x2019, &params) catch |err| {
-                if (self.connection == null) return error.Disconnected;
-                try security.encryption_changed(false, self.now());
-                self.sync_server();
+            const epoch = self.connection_epoch;
+            _ = self.run_command(.{ .enable_encryption = handle }) catch |err| {
+                if (self.connection_epoch != epoch or self.connection != handle) return error.Disconnected;
+                try self.encryption_changed(false);
                 return err;
             };
-            if (self.connection == null) return error.Disconnected;
+            if (self.connection_epoch != epoch or self.connection != handle) return error.Disconnected;
         }
-        self.sync_server();
         if (security.save_bond) {
             // Attempt each completed bond once. A refused or failed save is
             // reported to this poll's caller; the link keeps working
@@ -249,37 +252,98 @@ pub const Host = struct {
         }
     }
     fn sync_server(self: *Host) void {
-        const security = if (self.security) |*s| s else return;
         if (self.server) |*server| {
+            const security = if (self.security) |*s| s else {
+                server.encrypted = false;
+                server.authenticated = false;
+                return;
+            };
             server.encrypted = security.encrypted;
             server.authenticated = security.encrypted and security.authenticated;
         }
     }
-    fn command(self: *Host, opcode: u16, parameters: []const u8) Error!Response {
-        if (self.commanding or parameters.len > 255) return error.Busy;
+    fn tick_security(self: *Host, current: u64) void {
+        if (self.security) |*s| s.tick(current);
+        self.sync_server();
+    }
+    fn encryption_changed(self: *Host, enabled: bool) Error!void {
+        if (self.security) |*security| {
+            defer self.sync_server();
+            try security.encryption_changed(enabled, self.now());
+        }
+    }
+    fn command(self: *Host, comptime opcode: u16, parameters: []const u8) Error!Response {
+        // Key commands acquire credit before reading the live session key.
+        if (opcode == 0x2019 or opcode == 0x201a) @compileError("key commands require live SMP validation");
+        if (parameters.len > 255) return error.Busy;
+        return self.run_command(.{ .raw = .{ .opcode = opcode, .parameters = parameters } });
+    }
+    fn run_command(self: *Host, pending: Command) Error!Response {
+        if (self.commanding) return error.Busy;
         self.commanding = true;
         defer self.commanding = false;
+        const epoch = self.connection_epoch;
         const deadline = self.now() + procedure_timeout_ms;
         while (self.command_credits == 0) try self.wait(deadline);
+
         var buf: [258]u8 = undefined;
-        // Parameters can carry an LTK (LE Enable Encryption, LTK Request Reply).
         defer std.crypto.secureZero(u8, &buf);
+        // The credit wait pumps HCI. Build key-bearing commands only from
+        // the current connection's eligible key, with no wait before send.
+        if (pending != .raw) {
+            self.tick_security(self.now());
+            if (self.connection_epoch != epoch) return error.Disconnected;
+        }
+        const opcode, const len = switch (pending) {
+            .raw => |raw| blk: {
+                @memcpy(buf[3..][0..raw.parameters.len], raw.parameters);
+                break :blk .{ raw.opcode, raw.parameters.len };
+            },
+            .ltk_reply => |ltk| blk: {
+                if (self.connection != ltk.handle) return error.Disconnected;
+                write16(buf[3..5], ltk.handle);
+                if (ltk.valid) {
+                    if (self.security) |*s| {
+                        const cached_key = s.bonded and (s.state == .idle or s.state == .complete or
+                            (!s.central and s.state == .response));
+                        if (s.state == .encryption or cached_key) {
+                            buf[5..21].* = s.derived.ltk;
+                            std.mem.reverse(u8, buf[5..21]);
+                            break :blk .{ @as(u16, 0x201a), @as(usize, 18) };
+                        }
+                    }
+                }
+                break :blk .{ @as(u16, 0x201b), @as(usize, 2) };
+            },
+            .enable_encryption => |handle| blk: {
+                if (self.connection != handle) return error.Disconnected;
+                const s = if (self.security) |*s| s else return error.SecurityFailed;
+                if (s.state == .timed_out) return error.Timeout;
+                if (!s.central or (s.state != .encryption and !(s.state == .complete and s.bonded))) return error.SecurityFailed;
+                write16(buf[3..5], handle);
+                @memset(buf[5..15], 0);
+                buf[15..31].* = s.derived.ltk;
+                std.mem.reverse(u8, buf[15..31]);
+                break :blk .{ @as(u16, 0x2019), @as(usize, 28) };
+            },
+        };
         write16(&buf, opcode);
-        buf[2] = @intCast(parameters.len);
-        @memcpy(buf[3..][0..parameters.len], parameters);
+        buf[2] = @intCast(len);
         self.command_pending = opcode;
         defer self.command_pending = null;
         self.command_reply = null;
         self.command_credits -= 1;
-        self.transport.send_command(buf[0 .. parameters.len + 3]) catch |err| {
+        self.transport.send_command(buf[0 .. len + 3]) catch |err| {
             self.command_credits += 1;
             return err;
         };
+        std.crypto.secureZero(u8, &buf);
         while (self.command_reply == null) try self.wait(deadline);
         const response = self.command_reply.?;
         self.command_reply = null;
         self.last_hci_status = response.bytes[0];
         if (self.last_hci_status != 0) return error.CommandFailed;
+        if (opcode == 0x201b) self.negative_ltk_replies +%= 1;
         return response;
     }
 
@@ -409,6 +473,7 @@ pub const Host = struct {
                 if (s.has_job()) s.step(self.smp_clock()) catch |err| {
                     step_error = err;
                 };
+                self.sync_server();
             }
         }
         // A failed step can still queue Pairing Failed.
@@ -416,7 +481,7 @@ pub const Host = struct {
         if (step_error) |err| return err;
         const receive_ms = blk: {
             const s = if (self.security) |*s| s else break :blk timeout_ms;
-            s.tick(self.now());
+            self.tick_security(self.now());
             // Nested waits must yield even if an SMP job is pending.
             if (nested) break :blk timeout_ms;
             if (s.state == .timed_out and !was_timed_out) return false;
@@ -425,7 +490,7 @@ pub const Host = struct {
             break :blk timeout_ms;
         };
         var packet = self.transport.receive(receive_ms) catch |err| {
-            if (self.security) |*s| s.tick(self.now());
+            self.tick_security(self.now());
             if (err == error.Timeout) return false;
             return err;
         };
@@ -438,7 +503,7 @@ pub const Host = struct {
         @memcpy(header[0..header_len], packet.bytes[0..header_len]);
         self.last_packet = .{ .kind = packet.kind, .len = packet.len, .header = header };
         if (packet.len > packet.bytes.len) return error.InvalidPacket;
-        if (self.security) |*s| s.tick(self.now());
+        self.tick_security(self.now());
         switch (packet.kind) {
             .event => try self.event(packet.data()),
             .acl => try self.acl(packet.data()),
@@ -450,6 +515,7 @@ pub const Host = struct {
     pub fn tick(self: *Host) Error!void {
         const server = if (self.server) |*s| s else return;
         const current = self.now();
+        self.tick_security(current);
         if (self.connection == null or !server.subscribed or current - self.last_notify_ms < 1000) return;
         if (server.permission_error(gatt.notify_handle) != null) return;
         const notification = server.notification();
@@ -472,6 +538,7 @@ pub const Host = struct {
         // another wait.
         const deadline = self.now() + procedure_timeout_ms;
         while (self.connection != null and self.acl_credits == 0) try self.wait(deadline);
+        self.tick_security(self.now());
         if (!self.notify_subscribed()) return false;
         const server = &self.server.?;
         if (server.permission_error(gatt.notify_handle) != null) return false;
@@ -526,6 +593,7 @@ pub const Host = struct {
                 if (data.len != 6) return error.InvalidPacket;
                 if (data[2] == 0 and self.connection == read16(data[3..5])) {
                     self.connection = null;
+                    self.connection_epoch +%= 1;
                     self.disconnect_reason = data[5];
                     self.rx_len = 0;
                     self.rx_expected = 0;
@@ -545,11 +613,8 @@ pub const Host = struct {
                 if (self.connection != read16(data[3..5])) return;
                 self.last_encryption_status = data[2];
                 self.last_encryption_enabled = if (data[0] == 8) data[5] else null;
-                if (self.security) |*security| {
-                    const enabled = data[2] == 0 and (data[0] == 0x30 or data[5] == 1);
-                    try security.encryption_changed(enabled, self.now());
-                    self.sync_server();
-                }
+                const enabled = data[2] == 0 and (data[0] == 0x30 or data[5] == 1);
+                try self.encryption_changed(enabled);
             },
             0x3e => {
                 if (data.len < 3) return error.InvalidPacket;
@@ -671,6 +736,7 @@ pub const Host = struct {
             },
             6 => {
                 if (self.security) |*security| {
+                    defer self.sync_server();
                     try security.receive(packet[4..len], self.now());
                 } else if (len > 4 and (packet[4] == 1 or packet[4] == 0x0b)) try self.send_fixed(6, &.{ 5, 5 });
             },
@@ -737,10 +803,8 @@ pub const Host = struct {
                 // A credit wait can exhaust the SMP timer. Drop an expired
                 // frame before its first fragment reaches the controller.
                 if (offset == 0 and frame_cid == 6) {
-                    if (self.security) |*s| {
-                        s.tick(self.now());
-                        if (s.state == .timed_out) break;
-                    }
+                    self.tick_security(self.now());
+                    if (self.security != null and self.security.?.state == .timed_out) break;
                 }
                 // A credit wait can process an encryption loss. A protected
                 // frame is one fragment (checked when queued), so none of it
@@ -776,6 +840,7 @@ pub const Host = struct {
     }
     fn att(self: *Host, data: []const u8) Error!void {
         if (self.on_att_packet) |callback| callback(self, false, data);
+        self.tick_security(self.now());
         if (data.len == 0 or data.len > gatt.mtu) return error.InvalidPacket;
         if (self.att_timed_out) return;
         if (data[0] == 0x1b or data[0] == 0x1d) {
@@ -1996,4 +2061,102 @@ test "host: ACL credit at the SMP deadline cannot send or renew an expired respo
     try std.testing.expectEqual(smp.State.timed_out, host.security.?.state);
     try std.testing.expectEqual(deadline, host.security.?.deadline);
     try std.testing.expectEqual(@as(usize, 1), provider.cancels);
+}
+
+test "host: an LTK Request waiting for command credit rejects an expired key" {
+    var fixture: Fixture = .{};
+    var host = Host.init(fixture.transport());
+    host.connection = 7;
+    host.command_credits = 0;
+    host.security = smp.Session.init(UnusedCrypto.config, false, @splat(0), test_bond.peer);
+    host.security.?.state = .encryption;
+    host.security.?.deadline = fixture.clock_ms + 1;
+    host.security.?.derived.ltk = test_bond.ltk;
+    host.ltk_request = .{ .handle = 7, .valid = true };
+    try fixture.enqueue_packet(.event, &.{ 0x0e, 3, 1, 0, 0 }, true);
+
+    try host.service_security();
+    try std.testing.expectEqual(@as(usize, 1), fixture.yielding_receives);
+    try std.testing.expectEqual(@as(usize, 1), fixture.commands);
+    try std.testing.expectEqualSlices(u8, &.{ 0x1b, 0x20, 2, 7, 0 }, fixture.last_command[0..fixture.last_command_len]);
+    try std.testing.expectEqual(@as(u32, 1), host.negative_ltk_replies);
+    try std.testing.expectEqual(smp.State.timed_out, host.security.?.state);
+}
+
+test "host: LE Enable Encryption does not submit a key that expires during its credit wait" {
+    var fixture: Fixture = .{};
+    var host = Host.init(fixture.transport());
+    host.connection = 7;
+    host.command_credits = 0;
+    host.security = smp.Session.init(UnusedCrypto.config, true, @splat(0), test_bond.peer);
+    host.security.?.state = .encryption;
+    host.security.?.deadline = fixture.clock_ms + 1;
+    host.security.?.derived.ltk = test_bond.ltk;
+    host.security.?.start_encryption = true;
+    try fixture.enqueue_packet(.event, &.{ 0x0e, 3, 1, 0, 0 }, true);
+
+    try std.testing.expectError(error.Timeout, host.service_security());
+    try std.testing.expectEqual(@as(usize, 1), fixture.yielding_receives);
+    try std.testing.expectEqual(@as(usize, 0), fixture.commands);
+    try std.testing.expectEqual(smp.State.timed_out, host.security.?.state);
+}
+
+test "host: SMP expiry before ATT dispatch refuses authenticated writes" {
+    for ([_]u8{ 0x12, 0x52 }) |opcode| {
+        for ([_]u8{ gatt.value_handle, gatt.cccd_handle }) |handle| {
+            var fixture: Fixture = .{ .capture_only = true };
+            var host = Host.init(fixture.transport());
+            host.connection = 7;
+            host.acl_capacity = 1;
+            host.acl_credits = 1;
+            host.server = try gatt.Server.init("secure");
+            host.server.?.permissions[handle - 1] = .authenticated;
+            host.server.?.value[0] = 0xa5;
+            host.server.?.value_len = 1;
+            host.security = smp.Session.init(UnusedCrypto.config, false, @splat(0), test_bond.peer);
+            host.security.?.state = .distribution;
+            host.security.?.deadline = fixture.clock_ms + 1;
+            host.security.?.encrypted = true;
+            host.security.?.authenticated = true;
+            host.sync_server();
+            try fixture.enqueue_packet(.acl, &.{ 7, 0x20, 9, 0, 5, 0, 4, 0, opcode, handle, 0, 1, 0 }, true);
+
+            try host.poll(1);
+            try std.testing.expectEqual(@as(usize, 1), fixture.yielding_receives);
+            try std.testing.expectEqual(smp.State.timed_out, host.security.?.state);
+            try std.testing.expect(host.server.?.encrypted and !host.server.?.authenticated);
+            try std.testing.expectEqualSlices(u8, &.{0xa5}, host.server.?.value[0..host.server.?.value_len]);
+            try std.testing.expect(!host.server.?.subscribed);
+            if (opcode == 0x12) {
+                try std.testing.expectEqual(@as(usize, 1), fixture.fragment_count);
+                try std.testing.expectEqualSlices(u8, &.{ 1, opcode, handle, 0, 0x05 }, fixture.captured[8..fixture.captured_len]);
+            } else try std.testing.expectEqual(@as(usize, 0), fixture.fragment_count);
+        }
+    }
+}
+
+test "host: a key command waiting for credit is discarded when the handle is reused" {
+    for ([_]bool{ false, true }) |central| {
+        var fixture: Fixture = .{};
+        var host = Host.init(fixture.transport());
+        host.connection = 7;
+        host.command_credits = 0;
+        host.security = smp.Session.init(UnusedCrypto.config, central, @splat(0), test_bond.peer);
+        host.security.?.state = .encryption;
+        host.security.?.deadline = fixture.clock_ms + 30_000;
+        host.security.?.derived.ltk = test_bond.ltk;
+        if (central) {
+            host.security.?.start_encryption = true;
+        } else host.ltk_request = .{ .handle = 7, .valid = true };
+        try fixture.enqueue(.event, &.{ 5, 4, 0, 7, 0, 0x13 });
+        try fixture.enqueue(.event, &.{ 0x3e, 19, 1, 0, 7, 0, 1, 0, 1, 2, 3, 4, 5, 6, 24, 0, 0, 0, 0, 1, 0 });
+        try fixture.enqueue_packet(.event, &.{ 0x0e, 3, 1, 0, 0 }, true);
+
+        if (central) {
+            try std.testing.expectError(error.Disconnected, host.service_security());
+        } else try host.service_security();
+        try std.testing.expectEqual(@as(?u16, 7), host.connection);
+        try std.testing.expectEqual(@as(usize, 1), fixture.yielding_receives);
+        try std.testing.expectEqual(@as(usize, 0), fixture.commands);
+    }
 }
