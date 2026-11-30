@@ -129,6 +129,16 @@ fn time_ready(ble: bool, started: bool) bool {
     return !ble or started;
 }
 
+pub const testing = if (@import("builtin").is_test and ble_enabled) struct {
+    pub fn reset() void {
+        @atomicStore(bool, &rtc_started, false, .release);
+    }
+
+    pub fn ready() bool {
+        return time_ready(ble_enabled, @atomicLoad(bool, &rtc_started, .acquire));
+    }
+} else struct {};
+
 pub fn get_time_since_boot() time.Absolute {
     if (ble_enabled) {
         if (!time_ready(ble_enabled, @atomicLoad(bool, &rtc_started, .acquire)))

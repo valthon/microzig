@@ -146,6 +146,13 @@ const OwnershipCase = enum {
     lfclk_set_source,
     lfclk_get_source,
     ieee802154_init,
+    ieee802154_config_type,
+    ieee802154_cca_mode,
+    ieee802154_error,
+    ieee802154_ed_level,
+    ieee802154_deinit,
+    ieee802154_configure,
+    ieee802154_interface,
     ieee802154_radio_interrupt,
     ieee802154_timer_interrupt,
     time_init,
@@ -161,16 +168,7 @@ fn add_ble_ownership_tests(
     target: *const microzig.Target,
     optimize: std.builtin.OptimizeMode,
 ) void {
-    // These firmware checks exercise HAL ownership without pulling vendor
-    // archives into the example build. The dedicated bindings test checks that module.
-    const bindings = b.createModule(.{
-        .root_source_file = b.addWriteFiles().add("nrf_sdc.zig", ""),
-    });
-    var hal = target.hal.?;
-    hal.imports = b.allocator.dupe(std.Build.Module.Import, &.{
-        .{ .name = "nrf_sdc", .module = bindings },
-    }) catch @panic("out of memory");
-    const ble_target = target.derive(.{ .hal = hal });
+    const ble_target = mb.ports.nrf5x.with_ble(target) orelse return;
 
     for (std.enums.values(OwnershipCase)) |case| {
         const fw = mb.add_firmware(.{
@@ -197,6 +195,13 @@ fn add_ble_ownership_tests(
             .lfclk_set_source => "hal.clocks.lfclk.set_source is unavailable with hal.ble",
             .lfclk_get_source => "hal.clocks.lfclk.get_source is unavailable with hal.ble",
             .ieee802154_init => "hal.ieee802154.Radio.init is unavailable with hal.ble",
+            .ieee802154_config_type => "hal.ieee802154.Config is unavailable with hal.ble",
+            .ieee802154_cca_mode => "hal.ieee802154.CcaMode is unavailable with hal.ble",
+            .ieee802154_error => "hal.ieee802154.Error is unavailable with hal.ble",
+            .ieee802154_ed_level => "hal.ieee802154.ed_level is unavailable with hal.ble",
+            .ieee802154_deinit => "hal.ieee802154.Radio.deinit is unavailable with hal.ble",
+            .ieee802154_configure => "hal.ieee802154.Radio.configure is unavailable with hal.ble",
+            .ieee802154_interface => "hal.ieee802154.Radio.ieee802154_radio is unavailable with hal.ble",
             .ieee802154_radio_interrupt => "hal.ieee802154.radio_interrupt is unavailable with hal.ble",
             .ieee802154_timer_interrupt => "hal.ieee802154.timer_interrupt is unavailable with hal.ble",
             .time_init => "has no member named 'init'",
@@ -204,7 +209,12 @@ fn add_ble_ownership_tests(
             .timer0 => "has no member named 'timer0'",
             .rtc1 => "has no member named 'rtc1'",
         };
-        if (expected) |message| fw.exe.expect_errors = .{ .contains = message };
+        if (expected) |message| {
+            fw.exe.expect_errors = .{ .contains = message };
+        } else {
+            // Force a link against MPSL and SDC. Compile-only checks do not resolve archives.
+            _ = fw.exe.getEmittedBin();
+        }
         test_step.dependOn(&fw.exe.step);
     }
 }

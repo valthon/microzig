@@ -8,6 +8,7 @@ const std = @import("std");
 const log = std.log.scoped(.usb_dev);
 const microzig = @import("microzig");
 const cpu = microzig.cpu;
+const ble_enabled = microzig.options.hal.ble;
 const peripherals = microzig.chip.peripherals;
 const usb = microzig.core.usb;
 
@@ -68,7 +69,7 @@ const EP_Config = struct {
     max_packet_size: u16 = MAX_PACKET_SIZE,
 };
 
-/// The application starts the high frequency crystal oscillator before it calls `poll`,
+/// In a non-BLE image the application starts the high frequency crystal oscillator before `poll`,
 /// with `clocks.hfxo.start()`, and keeps it running: "The USBD will not be able to respond
 /// to USB traffic unless HFXO is enabled and stable" (nRF52840 PS v1.1, 6.35.7.1). The
 /// same section allows it to be stopped "during the USB suspend, while the USB pull-up is
@@ -146,7 +147,9 @@ pub const USBD = struct {
     /// and ready (signalled by the READY bit in EVENTCAUSE after a USBEVENT event)"
     /// (nRF52840 PS v1.1, 6.35.12), and it is disabled here. `poll` writes them when READY
     /// has come.
-    pub fn init() Self {
+    /// In a BLE image, hold an MPSL HFXO request for the lifetime of the driver.
+    pub fn init() if (ble_enabled) error{HfclkUnavailable}!Self else Self {
+        if (ble_enabled) microzig.hal.ble.hfclk_request() catch return error.HfclkUnavailable;
         // The EasyDMA registers, against the register table (nRF52840 PS v1.1, 6.35.13). A
         // buffer pointer written anywhere else leaves the endpoint's real PTR as it was
         // found, and a transfer then copies to or from wherever that points. Host tests
@@ -240,7 +243,7 @@ pub const USBD = struct {
             .waiting_pwrrdy => {
                 if (peripherals.POWER.USBREGSTATUS.read().OUTPUTRDY == .Ready) {
                     // The host is about to talk to a device that cannot answer.
-                    if (peripherals.CLOCK.HFCLKSTAT.raw & HFCLK_XTAL_RUNNING != HFCLK_XTAL_RUNNING)
+                    if (!ble_enabled and peripherals.CLOCK.HFCLKSTAT.raw & HFCLK_XTAL_RUNNING != HFCLK_XTAL_RUNNING)
                         log.warn("the crystal oscillator (HFXO) is not running: start it before USB", .{});
                     peripherals.USBD.USBPULLUP.write_raw(1);
                     self.power = .connected;

@@ -22,11 +22,18 @@ comptime {
         std.debug.assert(!@hasField(hal.rtc.Rtc, "rtc1"));
         std.debug.assert(hal.timer.Timer.interrupt(.timer1) == .TIMER1);
         std.debug.assert(hal.rtc.Rtc.interrupt(.rtc2) == .RTC2);
-        std.debug.assert(hal.default_interrupts.RTC0 == null);
+        std.debug.assert(hal.default_interrupts.RTC0 != null);
+        std.debug.assert(hal.default_interrupts.RADIO != null);
+        std.debug.assert(hal.default_interrupts.TIMER0 != null);
+        std.debug.assert(hal.default_interrupts.CLOCK_POWER != null);
+        std.debug.assert(hal.default_interrupts.EGU5_SWI5 != null);
+        std.debug.assert(hal.default_interrupts.RNG != null);
+        std.debug.assert(hal.default_interrupts.ECB != null);
         std.debug.assert(hal.default_interrupts.RTC1 != null);
         std.debug.assert(!@hasDecl(hal.time, "read_unchecked"));
         std.debug.assert(!@hasDecl(hal.time, "rtc_interrupt"));
         @export(&check_ppi, .{ .name = "check_ppi" });
+        @export(&check_radio_queue, .{ .name = "check_radio_queue" });
     } else {
         // Startup references both radio handlers. Compile only the selected call.
         @export(&negative_entry, .{ .name = "_start" });
@@ -39,6 +46,12 @@ fn check_ppi(index: u32, channels: u32) callconv(.c) void {
     hal.ppi.Group.group0.set_channels(channels);
 }
 
+fn check_radio_queue(radio: *hal.ieee802154.Radio) callconv(.c) usize {
+    return radio.queued_event_count();
+}
+
+var ble: hal.ble.Ble = .{};
+
 fn negative_entry() callconv(.c) noreturn {
     main();
     microzig.hang();
@@ -49,7 +62,19 @@ pub fn main() void {
     const deadline: microzig.drivers.time.Absolute = @fromBackingInt(0);
     switch (case) {
         .available => {
-            _ = hal.time.get_time_since_boot();
+            ble.init(.crystal) catch unreachable;
+            ble.enable() catch unreachable;
+            const link = ble.transport();
+            link.send_command(&.{ 3, 0x0c, 0 }) catch unreachable;
+            link.send_acl(&.{ 0, 0, 0, 0 }) catch unreachable;
+            _ = link.receive(1) catch unreachable;
+            _ = link.now_ms();
+            hal.ble.service();
+            _ = ble.low_priority_stats();
+            _ = hal.ble.temperature() catch unreachable;
+            _ = hal.ble.static_address();
+            _ = hal.usbd.USBD.init() catch unreachable;
+            hal.ble.hfclk_release() catch unreachable;
             _ = region.read_word(0) catch unreachable;
         },
         .rng_fill => {
@@ -70,6 +95,22 @@ pub fn main() void {
         .ieee802154_init => {
             var radio: hal.ieee802154.Radio = undefined;
             radio.init(.{}) catch unreachable;
+        },
+        .ieee802154_config_type => _ = hal.ieee802154.Config,
+        .ieee802154_cca_mode => _ = hal.ieee802154.CcaMode,
+        .ieee802154_error => _ = hal.ieee802154.Error,
+        .ieee802154_ed_level => _ = hal.ieee802154.ed_level(0),
+        .ieee802154_deinit => {
+            var radio: hal.ieee802154.Radio = undefined;
+            radio.deinit() catch unreachable;
+        },
+        .ieee802154_configure => {
+            var radio: hal.ieee802154.Radio = undefined;
+            radio.configure(.{}) catch unreachable;
+        },
+        .ieee802154_interface => {
+            var radio: hal.ieee802154.Radio = undefined;
+            _ = radio.ieee802154_radio();
         },
         .ieee802154_radio_interrupt => hal.ieee802154.radio_interrupt(),
         .ieee802154_timer_interrupt => hal.ieee802154.timer_interrupt(),

@@ -7,8 +7,17 @@ pub const compatibility = @import("hal/compatibility.zig");
 pub const gpio = @import("hal/gpio.zig");
 pub const gpiote = @import("hal/gpiote.zig");
 pub const i2c = @import("hal/i2c.zig");
-pub const ieee802154 = if (microzig.options.hal.ieee802154 and compatibility.chip == .nrf52840)
-    @import("hal/radio/ieee802154.zig")
+const ieee802154_impl = @import("hal/radio/ieee802154.zig");
+pub const ieee802154 = if (microzig.options.hal.ble) struct {
+    pub const CcaMode = @compileError("hal.ieee802154.CcaMode is unavailable with hal.ble");
+    pub const Config = @compileError("hal.ieee802154.Config is unavailable with hal.ble");
+    pub const Error = @compileError("hal.ieee802154.Error is unavailable with hal.ble");
+    pub const ed_level = @compileError("hal.ieee802154.ed_level is unavailable with hal.ble");
+    pub const Radio = ieee802154_impl.Radio;
+    pub const radio_interrupt = ieee802154_impl.radio_interrupt;
+    pub const timer_interrupt = ieee802154_impl.timer_interrupt;
+} else if (microzig.options.hal.ieee802154 and compatibility.chip == .nrf52840)
+    ieee802154_impl
 else
     struct {};
 pub const i2cdma = @import("hal/i2cdma.zig");
@@ -47,12 +56,18 @@ pub const HAL_Options = struct {
 };
 
 pub const default_interrupts: microzig.cpu.InterruptOptions = interrupts: {
-    // Check the target's BLE import at startup even without an explicit HAL API call.
-    if (microzig.options.hal.ble) _ = nrf_sdc;
-
     var handlers: microzig.cpu.InterruptOptions = .{};
     @field(handlers, @tagName(time_impl.rtc_interrupt_line)) = .{ .c = time_impl.rtc_interrupt };
-    if (microzig.options.hal.ieee802154) {
+    if (microzig.options.hal.ble) {
+        if (microzig.options.hal.ieee802154) @compileError("hal.ieee802154 is unavailable with hal.ble");
+        handlers.RADIO = .{ .c = nrf_sdc.MPSL_IRQ_RADIO_Handler };
+        handlers.RTC0 = .{ .c = nrf_sdc.MPSL_IRQ_RTC0_Handler };
+        handlers.TIMER0 = .{ .c = nrf_sdc.MPSL_IRQ_TIMER0_Handler };
+        handlers.CLOCK_POWER = .{ .c = nrf_sdc.MPSL_IRQ_CLOCK_Handler };
+        handlers.EGU5_SWI5 = .{ .c = ble.swi5_interrupt };
+        handlers.RNG = .{ .c = ble.rng_interrupt };
+        handlers.ECB = .{ .c = ble.ecb_interrupt };
+    } else if (microzig.options.hal.ieee802154) {
         if (compatibility.chip != .nrf52840) compatibility.unsupported_chip("IEEE 802.15.4");
         handlers.RADIO = .{ .c = ieee802154.radio_interrupt };
         handlers.TIMER3 = .{ .c = ieee802154.timer_interrupt };
@@ -77,4 +92,11 @@ test "hal tests" {
     _ = usbd;
 
     _ = drivers;
+}
+
+comptime {
+    if (@import("builtin").is_test and microzig.options.hal.ble) {
+        _ = ble;
+        _ = ppi;
+    }
 }
