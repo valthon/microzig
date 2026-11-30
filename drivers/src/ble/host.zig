@@ -319,15 +319,18 @@ pub const Host = struct {
         var received: ReceiveResult = .packet;
         while (true) {
             if (self.connection_epoch != epoch or self.connection == null) return error.Disconnected;
+            // The SMP procedure and its submitted HCI command have separate
+            // terminals. A pending report can outlive the Session's timer.
+            if (self.security_outcome) |outcome| {
+                if (outcome.state == .unresolved and received.expired(deadline)) return error.SecurityTimeout;
+                received = try self.pass(.outer, 0, deadline);
+                continue;
+            }
             const s = if (self.security) |*session| session else return error.Unsupported;
-            if (s.state == .complete and s.encrypted and self.security_outcome == null and !s.save_bond) return;
+            if (s.state == .complete and s.encrypted and !s.save_bond) return;
             if (s.state == .timed_out) return error.Timeout;
-            if (s.state == .failed and self.security_outcome == null) return error.SecurityFailed;
-            if (!s.active() and received.expired(deadline))
-                return if (self.security_outcome != null and self.security_outcome.?.state == .unresolved)
-                    error.SecurityTimeout
-                else
-                    error.Timeout;
+            if (s.state == .failed) return error.SecurityFailed;
+            if (!s.active() and received.expired(deadline)) return error.Timeout;
             received = try self.pass(.outer, 0, if (s.active()) s.deadline else deadline);
         }
     }
@@ -587,6 +590,15 @@ pub const Host = struct {
     }
 
     fn set_scan_parameters(self: *Host) Error!void {
+        // Core v6.2 Vol 4 Part E §7.8.10 allows Set Scan Parameters to
+        // fail while scanning. Finish any host-owned disable first.
+        const deadline = self.now() + procedure_timeout_ms;
+        while (self.named_scan == .off_submitted) {
+            const result = try self.pass(.command, 0, deadline);
+            if (result.expired(deadline) and self.named_scan == .off_submitted) return error.Timeout;
+        }
+        if (self.named_scan == .off_owed)
+            _ = try self.foreground_command(0x200c, &.{ 0, 0 }, .scan_off);
         _ = try self.command(0x200b, &.{ 1, 0x60, 0, 0x30, 0, self.identity.address_type(), 0 });
     }
     pub fn advertise(self: *Host, name: []const u8) Error!void {
@@ -676,7 +688,8 @@ pub const Host = struct {
             self.target_name = null;
             if (err != error.ControllerReset and err != error.HardwareError and !self.pass_transport_failed) {
                 _ = self.foreground_command(0x200c, &.{ 0, 0 }, .scan_off) catch |cleanup_err| {
-                    // Keep the wait's error. A reset from cleanup still needs a reporter.
+                    if (err == error.Timeout) return cleanup_err;
+                    // A reset from cleanup still needs a reporter.
                     if (cleanup_err == error.ControllerReset) self.controller_reset = true;
                     return err;
                 };
@@ -917,7 +930,7 @@ pub const Host = struct {
     }
 
     fn notify_ready(self: *const Host) bool {
-        return self.notify_subscribed() and self.server.?.permission_error(gatt.notify_handle) == null;
+        return !self.att_timed_out and self.notify_subscribed() and self.server.?.permission_error(gatt.notify_handle) == null;
     }
 
     fn notify_subscribed(self: *const Host) bool {
@@ -1242,9 +1255,12 @@ pub const Host = struct {
         const pb = flags >> 12 & 3;
         const fragment = data[4..];
         if (pb != 1) {
-            if (self.rx_len != 0 or fragment.len < 4) return error.InvalidPacket;
+            if (fragment.len < 4) return error.InvalidPacket;
             const expected = @as(usize, read16(fragment[0..2])) + 4;
             if (expected > self.rx.len or fragment.len > expected) return error.InvalidPacket;
+            // A valid start is a new SDU even if a continuation was lost.
+            std.crypto.secureZero(u8, self.rx[0..self.rx_len]);
+            self.rx_len = 0;
             self.rx_expected = expected;
         } else if (self.rx_len == 0) return error.InvalidPacket;
         if (fragment.len == 0 or fragment.len > self.rx_expected - self.rx_len) return error.InvalidPacket;
@@ -1360,14 +1376,14 @@ pub const Host = struct {
             if (self.security) |*s| {
                 if (s.peek()) |pdu| {
                     const opcode = pdu.bytes[0];
-                    if (opcode >= 6 and opcode <= 0x0a and !self.link_meets(.encrypted)) {
-                        self.withheld_protected +%= 1;
+                    const permission: gatt.Permission = if (opcode >= 6 and opcode <= 0x0a) .encrypted else .open;
+                    var frame = make_frame(6, pdu.data(), .{ .permission = permission }, 0);
+                    defer std.crypto.secureZero(u8, &frame.bytes);
+                    frame.smp_opcode = opcode;
+                    if (!self.guard_frame(&frame)) {
                         s.drop();
                         continue;
                     }
-                    var frame = make_frame(6, pdu.data(), .{}, 0);
-                    defer std.crypto.secureZero(u8, &frame.bytes);
-                    frame.smp_opcode = opcode;
                     const accepted = (try self.send_fragment(handle, &frame, 0)) orelse return;
                     s.drop();
                     self.first_fragment(&frame, accepted);
@@ -1376,17 +1392,7 @@ pub const Host = struct {
             }
             if (self.tx_count == 0) return;
             const head = &self.tx[0];
-            const notification = head.ticket != 0 and read16(head.bytes[2..4]) == 4 and head.bytes[4] == 0x1b;
-            if (!self.link_meets(head.guard.permission)) {
-                self.withheld_protected +%= 1;
-                if (head.guard.refusal) |refusal| {
-                    head.* = make_frame(4, &refusal, .{}, head.ticket);
-                } else {
-                    self.remove_frame(0);
-                    continue;
-                }
-            }
-            if (notification and !self.notify_subscribed()) {
+            if (!self.guard_frame(head)) {
                 self.remove_frame(0);
                 continue;
             }
@@ -1396,6 +1402,18 @@ pub const Host = struct {
             self.remove_frame(0);
             self.first_fragment(&frame, accepted);
         }
+    }
+
+    fn guard_frame(self: *Host, frame: *Tx) bool {
+        const att_frame = read16(frame.bytes[2..4]) == 4;
+        if (att_frame and self.att_timed_out) return false;
+        if (att_frame and frame.ticket != 0 and frame.bytes[4] == 0x1b and !self.notify_subscribed()) return false;
+        if (!self.link_meets(frame.guard.permission)) {
+            self.withheld_protected +%= 1;
+            const refusal = frame.guard.refusal orelse return false;
+            frame.* = make_frame(4, &refusal, .{}, frame.ticket);
+        }
+        return true;
     }
 
     fn send_fragment(self: *Host, handle: u16, frame: *const Tx, offset: usize) Error!?Accepted {
@@ -1437,6 +1455,12 @@ pub const Host = struct {
         if (self.on_att_packet) |callback| callback(self, false, data);
         self.tick_security(self.now());
         if (data.len == 0 or data.len > gatt.mtu) return error.InvalidPacket;
+        if (self.att_timed_out) {
+            // A late response is unexpected. Other ATT traffic cannot use
+            // this bearer again until the link is replaced.
+            if (data[0] & 1 != 0 and data[0] != 0x1b and data[0] != 0x1d) return error.InvalidPacket;
+            return;
+        }
         if (data[0] == 0x1b or data[0] == 0x1d) {
             if (data.len < 3) return error.InvalidPacket;
             if (read16(data[1..3]) == self.peer_notify and self.peer_notify != 0) {
@@ -1805,7 +1829,8 @@ const Fixture = struct {
             try self.enqueue(.event, &.{ 0x0f, 4, 0, 1, 6, 4 });
             try self.enqueue(.event, &.{ 5, 4, 0, data[3], data[4], 0x16 });
         } else {
-            if (!self.reject_command) switch (opcode) {
+            const reject = self.reject_command or (opcode == 0x200b and self.scanning);
+            if (!reject) switch (opcode) {
                 0x2005 => self.random_address = data[3..9].*,
                 0x2006 => {
                     self.advertising_type = data[7];
@@ -1816,7 +1841,7 @@ const Fixture = struct {
                 0x200a => self.advertising = data[3] == 1,
                 else => {},
             };
-            var reply: [9]u8 = .{ 0x0e, 4, 1, data[0], data[1], if (self.reject_command) 0x0c else 0, 27, 0, 1 };
+            var reply: [9]u8 = .{ 0x0e, 4, 1, data[0], data[1], if (reject) 0x0c else 0, 27, 0, 1 };
             const len: usize = if (opcode == 0x2002) 9 else 6;
             reply[1] = @intCast(len - 2);
             try self.enqueue(.event, reply[0..len]);
@@ -3896,6 +3921,7 @@ fn scan_enable_error(comptime status: ?u8) *const fn (*Fixture, []const u8) HCI_
     return struct {
         fn hook(fixture: *Fixture, data: []const u8) HCI_Transport.Error!bool {
             if (read16(data) != 0x200c or data[3] != 1) return false;
+            fixture.scanning = true;
             if (status) |code| {
                 try fixture.enqueue(.event, &.{ 0x0e, 4, 1, 0x0c, 0x20, code });
             } else try fixture.enqueue(.event, &test_hardware_error);
@@ -3905,7 +3931,7 @@ fn scan_enable_error(comptime status: ?u8) *const fn (*Fixture, []const u8) HCI_
 }
 
 test "host: a non-zero reply to connect_named's own scan enable on returns CommandFailed and leaves the off owed, and the host sends it" {
-    var fixture: Fixture = .{ .on_command = scan_enable_error(0x0c), .scanning = true };
+    var fixture: Fixture = .{ .on_command = scan_enable_error(0x0c) };
     var host = Host.init(fixture.transport());
     try std.testing.expectError(error.CommandFailed, host.connect_named("peer", 100, .default));
     try std.testing.expect(host.named_scan == .off_owed and fixture.scanning);
@@ -3916,7 +3942,7 @@ test "host: a non-zero reply to connect_named's own scan enable on returns Comma
 }
 
 fn scan_early(status: u8, takeover: bool) !void {
-    var fixture: Fixture = .{ .on_command = scan_enable_error(null), .scanning = true };
+    var fixture: Fixture = .{ .on_command = scan_enable_error(null) };
     var host = Host.init(fixture.transport());
     try std.testing.expectError(error.HardwareError, host.connect_named("peer", 100, .default));
     try std.testing.expect(host.named_scan == .off_owed and host.command_slot.submitted.owner == .host);
@@ -3925,7 +3951,7 @@ fn scan_early(status: u8, takeover: bool) !void {
         fixture.on_command = null;
         try host.scan(true);
         try std.testing.expect(host.named_scan == .off and fixture.scanning);
-        try std.testing.expectEqualSlices(u16, &.{ 0x200b, 0x200c, 0x200b, 0x200c }, fixture.command_trace[0..fixture.commands]);
+        try std.testing.expectEqualSlices(u16, &.{ 0x200b, 0x200c, 0x200c, 0x200b, 0x200c }, fixture.command_trace[0..fixture.commands]);
     } else {
         try host.poll(1);
         try std.testing.expect(host.named_scan == .off_owed and fixture.scanning);
@@ -5194,8 +5220,8 @@ test "host: manual scan takes over a host Scan Disable that expires during its w
         try std.testing.expect(!host.opcode_lost(0x200c));
         if (enable) try host.poll(0); // Ignore the advertised name on the manual scan.
         try std.testing.expectError(error.Timeout, host.poll(0));
-        try std.testing.expectEqual(@as(usize, if (enable) 2 else 1), fixture.commands);
-        try std.testing.expectEqual(@as(usize, if (enable) 4 else 2), fixture.delivered);
+        try std.testing.expectEqual(@as(usize, if (enable) 3 else 1), fixture.commands);
+        try std.testing.expectEqual(@as(usize, if (enable) 5 else 2), fixture.delivered);
         try std.testing.expectEqual(enable, fixture.scanning);
     }
 }
@@ -5330,4 +5356,208 @@ test "host: Pairing Request and Keypress Notification renew the SMP timer at rec
     try std.testing.expectEqual(original + 200, host.security.?.deadline);
     try std.testing.expectEqual(smp.State.public_key, host.security.?.state);
     try std.testing.expectEqual(@as(usize, 2), fixture.delivered);
+}
+
+test "host: an expired ATT bearer drops queued notifications, responses and confirmations and leaves SMP usable" {
+    var fixture: Fixture = .{ .capture_only = true, .capture_ack = false };
+    var host = try pending_pairing(false, &fixture);
+    host.server = try gatt.Server.init("ATT");
+    host.server.?.subscribed = true;
+
+    // Queue the tick notification and an explicit notification with no credit.
+    try host.tick();
+    try host.queue_frame(4, &host.server.?.notification(), .{}, false, host.new_ticket());
+    try fixture.acl_response(&.{ 0x0a, gatt.value_handle, 0 }, false);
+    try fixture.acl_response(&.{ 0x1d, 1, 0, 'x' }, false);
+    try host.poll(0);
+    try host.poll(0);
+    try std.testing.expectEqual(@as(u4, 4), host.tx_count);
+    for ([_]u8{ 0x1b, 0x1b, 0x0b, 0x1e }, 0..) |opcode, i|
+        try std.testing.expectEqual(opcode, host.tx[i].bytes[4]);
+
+    // The queued frames predate an accepted ATT request's timeout.
+    host.att_timed_out = true;
+    try fixture.enqueue(.event, &test_credit);
+    try host.poll(0);
+    try std.testing.expectEqual(@as(usize, 0), fixture.fragment_count);
+    try std.testing.expectEqual(@as(u4, 0), host.tx_count);
+    try std.testing.expectEqual(@as(u16, 1), host.acl_credits);
+    try host.start_security();
+    try std.testing.expectEqual(@as(u8, 0x0b), fixture.captured[8]);
+    try std.testing.expectEqual(@as(usize, 1), fixture.fragment_count);
+}
+
+test "host: ATT timeout prevents new notifications, responses and confirmations until reconnect" {
+    var fixture: Fixture = .{ .capture_only = true, .capture_ack = false };
+    var host = try pending_pairing(false, &fixture);
+    host.acl_credits = 1;
+    host.server = try gatt.Server.init("ATT");
+    host.server.?.subscribed = true;
+    var bytes: [10]u8 = undefined;
+    try std.testing.expectError(error.Timeout, host.read(gatt.value_handle, &bytes));
+    try std.testing.expect(host.att_timed_out);
+    try std.testing.expectEqual(@as(usize, 1), fixture.fragment_count);
+    try fixture.enqueue(.event, &test_credit);
+    try fixture.acl_response(&.{ 0x0a, gatt.value_handle, 0 }, false);
+    try fixture.acl_response(&.{ 0x1d, 1, 0, 'x' }, false);
+    try std.testing.expect(!try host.notify());
+    try host.tick();
+    for (0..3) |_| try host.poll(0);
+    try std.testing.expectEqual(@as(u4, 0), host.tx_count);
+    try std.testing.expectEqual(@as(usize, 1), fixture.fragment_count);
+    try std.testing.expectEqual(@as(usize, 3), fixture.delivered);
+    try fixture.enqueue(.event, &test_disconnect);
+    try fixture.enqueue(.event, &test_link);
+    try host.poll(0);
+    try host.poll(0);
+    try fixture.acl_response(&.{ 0x1d, 1, 0, 'x' }, false);
+    try host.poll(0);
+    try std.testing.expectEqual(@as(u8, 0x1e), fixture.captured[8]);
+}
+
+test "host: connect_named disables a running host-owned scan before setting scan parameters" {
+    var fixture: Fixture = .{ .on_command = scan_enable_error(null) };
+    var host = Host.init(fixture.transport());
+    // The earlier on command's reply will reach the next call.
+    try std.testing.expectError(error.HardwareError, host.connect_named("peer", 100, .default));
+    try std.testing.expect(fixture.scanning);
+    try std.testing.expectEqual(Scan.off_owed, host.named_scan);
+    fixture.on_command = null;
+    try fixture.enqueue(.event, &.{ 0x0e, 4, 1, 0x0c, 0x20, 0 });
+    try host.connect_named("H2-PEER", 100, .default);
+    try std.testing.expectEqualSlices(u16, &.{ 0x200b, 0x200c, 0x200c, 0x200b, 0x200c, 0x200c, 0x200d }, fixture.command_trace[0..fixture.commands]);
+    try std.testing.expectEqual(@as(?u16, 7), host.connection);
+    try std.testing.expectEqual(@as(usize, 10), fixture.delivered);
+}
+
+fn scan_disable_failure(comptime failure: Error) *const fn (*Fixture, []const u8) HCI_Transport.Error!bool {
+    return struct {
+        fn command(fixture: *Fixture, data: []const u8) HCI_Transport.Error!bool {
+            if (read16(data) != 0x200c) return false;
+            if (data[3] == 1) {
+                fixture.scanning = true;
+                try fixture.enqueue(.event, &.{ 0x0e, 4, 1, 0x0c, 0x20, 0 });
+                return true;
+            }
+            switch (failure) {
+                error.HardwareError => try fixture.enqueue(.event, &test_hardware_error),
+                error.StorageFailed => try fixture.enqueue(.event, &test_link),
+                error.TransportFailed => {
+                    fixture.receive_error = error.TransportFailed;
+                    fixture.receive_error_after = fixture.delivered;
+                },
+                else => unreachable,
+            }
+            return true;
+        }
+    }.command;
+}
+
+test "host: discovery timeout returns a fatal or local Scan Disable error" {
+    inline for (.{ error.HardwareError, error.StorageFailed, error.TransportFailed }) |failure| {
+        var fixture: Fixture = .{ .on_command = scan_disable_failure(failure) };
+        var host = Host.init(fixture.transport());
+        var store: FailingStore = .{ .fail_load = true };
+        try host.configure_security(store.config());
+        try std.testing.expectError(failure, host.connect_named("missing", 1, .default));
+        try std.testing.expectEqualSlices(u16, &.{ 0x200b, 0x200c, 0x200c }, fixture.command_trace[0..fixture.commands]);
+        try std.testing.expectEqual(@as(usize, if (failure == error.TransportFailed) 2 else 3), fixture.delivered);
+        try std.testing.expectEqual(Scan.off_owed, host.named_scan);
+        try std.testing.expect(host.command_slot.submitted.owner == .host);
+    }
+}
+
+test "host: discovery timeout reports a controller reset during Scan Disable" {
+    const Hook = struct {
+        fn advertisement(context: ?*anyopaque, _: *const Advertisement) void {
+            const host: *Host = @ptrCast(@alignCast(context.?));
+            host.lost.set(Host.opcode_index(0x0c03).?);
+        }
+        fn command(fixture: *Fixture, data: []const u8) HCI_Transport.Error!bool {
+            if (read16(data) == 0x200c and data[3] == 1) {
+                fixture.delayed_response_ms = 2;
+                fixture.delayed_event = &reset_complete;
+            }
+            return false;
+        }
+    };
+    var fixture: Fixture = .{ .on_command = Hook.command };
+    var host = Host.init(fixture.transport());
+    host.on_advertisement = Hook.advertisement;
+    host.advertisement_context = &host;
+    try std.testing.expectError(error.ControllerReset, host.connect_named("missing", 1, .default));
+    try std.testing.expectEqual(@as(usize, 4), fixture.delivered);
+    try std.testing.expectEqual(Scan.off, host.named_scan);
+    try std.testing.expect(!host.controller_reset);
+    try std.testing.expectError(error.Timeout, host.poll(0));
+}
+
+test "host: secure drains an owed CommandFailed after SMP expires" {
+    var fixture: Fixture = .{ .on_command = unsupported_command };
+    var host = try init_bonded_host(&fixture, true);
+    try host.start_security();
+    try fixture.enqueue(.event, &encryption_status_failed);
+    _ = try host.pass(.procedure, 0, fixture.clock_ms);
+    host.security.?.state = .timed_out;
+    try fixture.enqueue(.event, &nop);
+    try fixture.enqueue(.event, &.{ 0x0e, 3, 2, 0, 0 });
+    try std.testing.expectError(error.CommandFailed, host.secure());
+    try std.testing.expectEqual(@as(u8, 2), host.command_credits);
+    try std.testing.expectEqual(@as(usize, 3), fixture.delivered);
+    try std.testing.expect(host.security_outcome == null);
+}
+
+test "host: secure stays joined to an unresolved security command after SMP expires" {
+    const Ending = enum { deadline, link_end, encryption_event };
+    for ([_]u16{ 0x2019, 0x201a }) |opcode| {
+        for (std.enums.values(Ending)) |ending| {
+            var fixture: Fixture = .{ .on_command = unsupported_command };
+            var host = try init_bonded_host(&fixture, opcode == 0x2019);
+            if (opcode == 0x2019) try host.start_security() else try submit_ltk(&host, &fixture);
+            try expire_security_reply(&host, &fixture);
+            host.security.?.state = .timed_out;
+            const began = fixture.clock_ms;
+            const delivered = fixture.delivered;
+            switch (ending) {
+                .link_end => try fixture.enqueue(.event, &test_disconnect),
+                .encryption_event => try fixture.enqueue(.event, &encryption_failed),
+                .deadline => {},
+            }
+            try std.testing.expectError(switch (ending) {
+                .link_end => error.Disconnected,
+                .encryption_event => error.Timeout,
+                .deadline => error.SecurityTimeout,
+            }, host.secure());
+            try std.testing.expectEqual(delivered + @intFromBool(ending != .deadline), fixture.delivered);
+            if (ending == .deadline) {
+                try std.testing.expectEqual(began + 30_000, fixture.clock_ms);
+                try std.testing.expectEqual(error.SecurityTimeout, host.security_outcome.?.err);
+            } else try std.testing.expect(host.security_outcome == null);
+        }
+    }
+}
+
+test "host: a valid new ACL start replaces a partial ATT or SMP SDU" {
+    for ([_]bool{ false, true }) |smp_channel| {
+        var fixture: Fixture = .{ .capture_only = true, .capture_ack = false };
+        var host = try pending_pairing(smp_channel, &fixture);
+        host.acl_credits = 1;
+        const cid: u8 = if (smp_channel) 6 else 4;
+        try fixture.enqueue(.acl, &.{ 7, 0x20, 6, 0, 9, 0, cid, 0, 0xaa, 0xbb });
+        try host.poll(0);
+        try std.testing.expectEqual(@as(usize, 6), host.rx_len);
+        try fixture.enqueue(.acl, &.{ 7, 0x20, 6, 0, 1, 0, cid, 0, 0xcc, 0xdd });
+        try std.testing.expectError(error.InvalidPacket, host.poll(0));
+        try std.testing.expectEqual(@as(usize, 6), host.rx_len);
+        if (smp_channel) {
+            try fixture.enqueue(.acl, &peer_security_request);
+        } else try fixture.acl_response(&.{ 2, 23, 0 }, false);
+        try host.poll(0);
+        try std.testing.expectEqual(@as(usize, 0), host.rx_len);
+        try std.testing.expectEqual(@as(usize, 0), host.rx_expected);
+        try std.testing.expectEqual(@as(usize, 3), fixture.delivered);
+        try std.testing.expectEqual(@as(usize, 1), fixture.fragment_count);
+        try std.testing.expectEqual(@as(u16, cid), read16(fixture.captured[6..8]));
+        try std.testing.expectEqual(@as(u8, if (smp_channel) 1 else 3), fixture.captured[8]);
+    }
 }
