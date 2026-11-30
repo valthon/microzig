@@ -2,6 +2,7 @@
 //! do not combine with continuous/radio ADC use. Configure pads separately;
 //! read preserves the output driver for same-pad loopback. Initialization
 //! and reads report analog-bus/conversion timeouts to the caller.
+const shared = @import("shared-registers");
 const microzig = @import("microzig");
 const efuse = @import("../efuse.zig");
 const calibration_c6 = @import("calibration_c6.zig");
@@ -49,10 +50,10 @@ pub const Adc1 = struct {
         // and preserve the maps for other states/domains. No sleep support.
         const modem = microzig.chip.peripherals.MODEM_SYSCON;
         const pmu_code = microzig.chip.peripherals.PMU.CLK_STATE0.read().ICG_MODEM_CODE_STATE;
-        modem.CLK_CONF_POWER_ST.modify(.{
+        shared.modify(&modem.CLK_CONF_POWER_ST, .{
             .CLK_FE_ST_MAP = modem.CLK_CONF_POWER_ST.read().CLK_FE_ST_MAP | (@as(u4, 1) << pmu_code),
         });
-        microzig.chip.peripherals.MODEM_SYSCON.CLK_CONF1.modify(.{ .CLK_FE_APB_EN = 1, .CLK_FE_80M_EN = 1 });
+        shared.modify(&microzig.chip.peripherals.MODEM_SYSCON.CLK_CONF1, .{ .CLK_FE_APB_EN = 1, .CLK_FE_80M_EN = 1 });
         // C6 TRM v1.2 §8.5.1, registers 8.31–8.32: separate register
         // clock/reset and functional clock. Match IDF's oneshot dividers:
         // XTAL / (15 + 1) = 2.5 MHz, then SAR divider 1.
@@ -61,7 +62,7 @@ pub const Adc1 = struct {
         // system.init also asserts the separate function reset (captured
         // SARADC_CONF=0x6). Release it as well as the APB register reset.
         // Do not pulse either reset: temperature shares the register block.
-        PCR.SARADC_CONF.modify(.{ .SARADC_RST_EN = 0, .SARADC_REG_CLK_EN = 1, .SARADC_REG_RST_EN = 0 });
+        shared.modify(&PCR.SARADC_CONF, .{ .SARADC_RST_EN = 0, .SARADC_REG_CLK_EN = 1, .SARADC_REG_RST_EN = 0 });
         PCR.SARADC_CLKM_CONF.modify(.{ .SARADC_CLKM_EN = 1, .SARADC_CLKM_SEL = 0, .SARADC_CLKM_DIV_NUM = 15, .SARADC_CLKM_DIV_A = 0, .SARADC_CLKM_DIV_B = 1 });
         // Use digital-controller power ownership, not PWDET/radio ownership.
         // adc_ll_set_power_manage: force=3 is SW on; 0 is FSM, 2 SW off.

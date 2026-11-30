@@ -29,7 +29,7 @@ pub fn init() void {
         // temperature_sensor_periph.c temperature_sensor_attributes:
         // DAC code 15 selects offset 0 (-10..80 °C). Analog field from
         // soc/esp32c3/include/soc/regi2c_saradc.h (Apache-2.0).
-        rom.functions.esp_rom_regi2c_write_mask(0x69, 0, 6, 3, 0, 15);
+        rom.regi2c_write_mask(0x69, 0, 6, 3, 0, 15);
         ADC.TSENS_CTRL2.modify(.{ .TSENS_CLK_SEL = 1, .TSENS_XPD_WAIT = 2 });
         ADC.APB_TSENS_CTRL.modify(.{ .TSENS_CLK_DIV = 6, .TSENS_IN_INV = 0, .TSENS_PU = 1 });
     }

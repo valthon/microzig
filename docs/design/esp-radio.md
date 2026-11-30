@@ -41,6 +41,20 @@ allocations fail. A second attach from a task returns `SharedHeapAlreadyAttached
 In single-radio images, serialize common acquire and release and keep the first acquire's
 allocator and storage live through final release. Later acquires reuse that allocator.
 
+The C3, C6 and H2 `libphy.a` archives pinned by `esp-wifi-sys` define weak
+`phy_i2c_enter_critical` and `phy_i2c_exit_critical`. The HAL overrides both with strong
+definitions. The IRQ mask is shared with the C3 ROM regi2c wrappers and the C6 analog
+bus guard. The first PHY entry saves the interrupt state and the last exit restores it,
+including when a wrapper already holds a critical section. ESP-IDF v6.1.1 forwards the
+same ABI to the bus lock used by other analog clients.
+[PHY overrides](https://github.com/espressif/esp-idf/blob/v6.1.1/components/esp_phy/src/phy_override.c),
+[regi2c lock](https://github.com/espressif/esp-idf/blob/v6.1.1/components/esp_hw_support/regi2c_ctrl.c)
+
+An `llvm-nm` audit of the pinned C3, C6 and H2 radio archives found these two as the
+only weak lock or critical-section hooks. The C3/C6 radio exports them from common
+init. The H2 blob module exports them when linked by the H2 probe. The pinned package
+keeps the blob ABI used by the existing radio adapters.
+
 **Keep the counts separate.** The common count tracks successful acquires. The coexistence PHY
 uses per-modem flags under its mutex. The first enable opens the PHY, runs calibration on first
 use or restores it on wake, and arms tracking. Only the last enabled modem's disable disarms
@@ -152,6 +166,25 @@ The ESP port's `test` step (`port/espressif/esp/build.zig:build`) runs these hos
 - “callout init returns ENOMEM and can retry after its event allocation fails” in `radio/ble/npl.zig` covers coex NPL callout rollback. There is no direct test for void-hook exhaustion.
 - The port records both start orders and Wi-Fi cycling under a live BLE link with
   `selftest_coex_wifi_ble` on Super Mini ESP32-C6. [Port README](../../port/espressif/esp/README.md)
+- The host verifies PHY hook nesting with and without an outer critical section. The
+  C3 `selftest_wifi_phy_i2c` ELF is checked for strong definitions of both blob hooks.
+  On a board, this test cycles a station without associating, while an RTOS task reads
+  the die-temperature DAC and raw output under one guard. Only samples between the
+  Wi-Fi started event and the call to stop count toward the temperature result.
+  Each cycle needs a plausible reading and reports invalid raw samples, invalid DAC
+  codes and samples discarded while settling. The sampler waits 300 µs from observing a
+  range change or power-on before using the output.
+  [ESP-IDF v6.1.1 range change](https://github.com/espressif/esp-idf/blob/v6.1.1/components/esp_hal_ana_conv/temperature_sensor_hal.c#L74-L80)
+  USB Serial/JTAG also reports Wi-Fi start/stop and balanced hook counts for the whole
+  cycle. An uncounted start and stop calibrates the PHY and establishes the first
+  stopped phase. The Wi-Fi event callback masks interrupts before dispatch.
+  StaStart and StaStop capture and publish their arrival times under that guard
+  so another task cannot delay dispatch or replace the SYSTIMER latch during the
+  bounded read.
+  Each transition requires a fresh event recorded before the five-second deadline
+  measured from its call. A lifecycle error or timeout fails the cycle, ends Wi-Fi
+  calls, and leaves the self-test repeating its final summary. This includes a stop
+  that posts StaStop and then reports a hardware shutdown error.
 - There are no direct tests of common hardware bring-up and rollback, hardware PHY or clock
   updates, worker join, timer key and argument lifetime, or single-radio timer waits and allocator
   routing across overlapping references. Blob core lock routing, the general OSI task and queue

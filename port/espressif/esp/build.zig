@@ -41,6 +41,10 @@ pub fn init(dep: *std.Build.Dependency) ?Self {
         .root_source_file = b.path("src/hal/interrupt_encoding.zig"),
     });
 
+    const shared_registers = b.createModule(.{
+        .root_source_file = b.path("src/shared_registers.zig"),
+    });
+
     // The C6 HP core and the H2 core share RV32IMAC (ESP32-H2 TRM v1.2 §1.2).
     const esp_rv32imac_target: std.Target.Query = .{
         .cpu_arch = .riscv32,
@@ -90,6 +94,7 @@ pub fn init(dep: *std.Build.Dependency) ?Self {
                     .module = riscv32_common_mod,
                 },
                 .{ .name = "rtt", .module = rtt },
+                .{ .name = "shared-registers", .module = shared_registers },
                 .{ .name = "interrupt-encoding", .module = interrupt_encoding },
             }) catch @panic("OOM"),
         },
@@ -109,6 +114,7 @@ pub fn init(dep: *std.Build.Dependency) ?Self {
         .hal = .{
             .root_source_file = b.path("src/hal.zig"),
             .imports = b.allocator.dupe(std.Build.Module.Import, &.{
+                .{ .name = "shared-registers", .module = shared_registers },
                 .{
                     .name = "interrupt-encoding",
                     .module = interrupt_encoding,
@@ -159,6 +165,7 @@ pub fn init(dep: *std.Build.Dependency) ?Self {
                     .module = riscv32_common_mod,
                 },
                 .{ .name = "rtt", .module = rtt },
+                .{ .name = "shared-registers", .module = shared_registers },
                 .{ .name = "interrupt-encoding", .module = interrupt_encoding },
             }) catch @panic("OOM"),
         },
@@ -182,6 +189,7 @@ pub fn init(dep: *std.Build.Dependency) ?Self {
         .hal = .{
             .root_source_file = b.path("src/hal.zig"),
             .imports = b.allocator.dupe(std.Build.Module.Import, &.{
+                .{ .name = "shared-registers", .module = shared_registers },
                 .{
                     .name = "interrupt-encoding",
                     .module = interrupt_encoding,
@@ -247,6 +255,7 @@ pub fn init(dep: *std.Build.Dependency) ?Self {
                     .name = "riscv32-common",
                     .module = riscv32_common_mod,
                 },
+                .{ .name = "shared-registers", .module = shared_registers },
                 .{ .name = "interrupt-encoding", .module = interrupt_encoding },
             }) catch @panic("OOM"),
         },
@@ -265,6 +274,7 @@ pub fn init(dep: *std.Build.Dependency) ?Self {
         .hal = .{
             .root_source_file = b.path("src/hal.zig"),
             .imports = b.allocator.dupe(std.Build.Module.Import, &.{
+                .{ .name = "shared-registers", .module = shared_registers },
                 .{
                     .name = "interrupt-encoding",
                     .module = interrupt_encoding,
@@ -309,6 +319,7 @@ pub fn init(dep: *std.Build.Dependency) ?Self {
                             .module = riscv32_common_mod,
                         },
                         .{ .name = "rtt", .module = rtt },
+                        .{ .name = "shared-registers", .module = shared_registers },
                         .{ .name = "interrupt-encoding", .module = interrupt_encoding },
                     }) catch @panic("OOM"),
                 },
@@ -374,6 +385,7 @@ pub fn init(dep: *std.Build.Dependency) ?Self {
                             .module = riscv32_common_mod,
                         },
                         .{ .name = "rtt", .module = rtt },
+                        .{ .name = "shared-registers", .module = shared_registers },
                         .{ .name = "interrupt-encoding", .module = interrupt_encoding },
                     }) catch @panic("OOM"),
                 },
@@ -429,6 +441,20 @@ pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
 
     const test_step = b.step("test", "Run platform agnostic unit tests");
+    const shared_register_tests = b.createModule(.{
+        .root_source_file = b.path("src/shared_registers_test.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    test_step.dependOn(&b.addRunArtifact(b.addTest(.{
+        .name = "shared-registers",
+        .root_module = shared_register_tests,
+    })).step);
+    test_step.dependOn(&b.addRunArtifact(b.addTest(.{
+        .name = "systimer-first-timeout",
+        .root_module = shared_register_tests,
+        .test_runner = .{ .path = b.path("src/systimer_panic_runner.zig"), .mode = .simple },
+    })).step);
     if (b.lazyDependency("esp-wifi-sys", .{})) |sys| {
         const headers = wifi_headers(b, sys, "esp32c6", target);
         const HostRadios = enum { coex, wifi_disabled, wifi_only };
@@ -456,6 +482,9 @@ pub fn build(b: *std.Build) void {
                 },
             });
             host_microzig.addImport("hal-under-test", unit_tests.root_module);
+            unit_tests.root_module.addImport("shared-registers", b.createModule(.{
+                .root_source_file = b.path("src/shared_registers.zig"),
+            }));
             unit_tests.root_module.addImport("microzig", host_microzig);
             unit_tests.root_module.addImport("esp-wifi-driver", headers);
             unit_tests.root_module.addImport("interrupt-encoding", b.createModule(.{
@@ -499,6 +528,9 @@ pub fn build(b: *std.Build) void {
         }),
     });
     const callback_host = b.createModule(.{ .root_source_file = b.path("src/hal/radio/test_coex_host.zig") });
+    callback_probe.root_module.addImport("shared-registers", b.createModule(.{
+        .root_source_file = b.path("src/shared_registers.zig"),
+    }));
     callback_probe.root_module.addImport("microzig", callback_host);
     callback_probe.root_module.addImport("esp-wifi-driver", callback_host);
     for ([_][]const u8{ "callbacks", "take", "give", "timer_disarm", "timer_done", "timer_setfn", "timer_arm_us" }) |mode| {
@@ -652,6 +684,9 @@ pub fn build(b: *std.Build) void {
     const cpu_module = b.createModule(.{
         .root_source_file = b.path("src/cpus/esp_riscv.zig"),
     });
+    cpu_module.addImport("shared-registers", b.createModule(.{
+        .root_source_file = b.path("src/shared_registers.zig"),
+    }));
     cpu_module.addImport("microzig", cpu_without_hal.root_module);
     cpu_module.addImport("interrupt-encoding", b.createModule(.{
         .root_source_file = b.path("src/hal/interrupt_encoding.zig"),

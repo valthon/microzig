@@ -217,13 +217,13 @@ fn rom_cpu_frequency_update(freq: u32) void {
 /// before it hands over control, so re-running that calibration is only needed once this hal
 /// starts powering the pll down again.
 fn bbpll_enable() void {
-    PMU.IMM_HP_CK_POWER.modify(.{
+    PMU.IMM_HP_CK_POWER.write(.{
         .TIE_HIGH_XPD_BB_I2C = 1,
         .TIE_HIGH_XPD_BBPLL = 1,
         .TIE_HIGH_XPD_BBPLL_I2C = 1,
     });
 
-    PMU.IMM_HP_CK_POWER.modify(.{
+    PMU.IMM_HP_CK_POWER.write(.{
         .TIE_HIGH_GLOBAL_BBPLL_ICG = 1,
     });
 }

@@ -1,4 +1,28 @@
 //! Deterministic FIFO/host seam; only selected by host unit tests.
+const counter = @import("../systimer_read.zig");
+const Absolute = @import("microzig").drivers.time.Absolute;
+
+pub var never_latches = false;
+pub var latch_requests: usize = 0;
+var clock_state: counter.State = .{};
+
+const NeverLatches = struct {
+    pub fn request(_: @This()) void {
+        latch_requests += 1;
+    }
+
+    pub fn valid(_: @This()) bool {
+        return false;
+    }
+
+    pub fn low(_: @This()) u32 {
+        return 0;
+    }
+
+    pub fn high(_: @This()) u20 {
+        return 0;
+    }
+};
 var bytes: [16384]u8 = undefined;
 var lengths: [16384]u8 = undefined;
 var len: usize = 0;
@@ -10,6 +34,7 @@ var now: u64 = 0;
 var critical_depth: usize = 0;
 pub var preemption: ?struct { at_us: u64, run: *const fn () void } = null;
 pub var latency_us: u64 = 0;
+pub var time_reads_left: ?usize = null;
 var reading = true;
 pub var masked = false;
 pub var stall_packet: ?usize = null;
@@ -29,6 +54,10 @@ pub fn reset() void {
     critical_depth = 0;
     preemption = null;
     latency_us = 0;
+    time_reads_left = null;
+    never_latches = false;
+    latch_requests = 0;
+    clock_state = .{};
     reading = true;
     masked = false;
     stall_packet = null;
@@ -54,11 +83,29 @@ pub fn output() []const u8 {
 pub fn packet_lengths() []const u8 {
     return lengths[0..packets_read];
 }
-pub fn get_time_since_boot() @import("microzig").drivers.time.Absolute {
+pub fn get_time_since_boot() Absolute {
+    if (never_latches)
+        return .from_us(clock_state.read(interrupt, NeverLatches{}, .unit0) / counter.ticks_per_us);
+    return sample_clock();
+}
+
+pub fn get_time_since_boot_for_panic() Absolute {
+    if (never_latches) {
+        advance(1);
+        return .from_us(clock_state.read_or_fallback(interrupt, NeverLatches{}) / counter.ticks_per_us);
+    }
+    return sample_clock();
+}
+
+fn sample_clock() Absolute {
     // A preemption at the sampling boundary can delay returning the sample.
+    if (time_reads_left) |*left| {
+        if (left.* == 0) @panic("fake USB logger clock read budget exhausted");
+        left.* -= 1;
+    }
     const sampled = now + 10;
     advance(10);
-    return .from_us(sampled);
+    return .from_us(@as(u48, @truncate(sampled)));
 }
 pub fn clock_us() u64 {
     return now;

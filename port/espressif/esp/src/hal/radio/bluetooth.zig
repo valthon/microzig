@@ -2,6 +2,7 @@
 //! One controller per boot; storage and allocator must outlive it. No modem
 //! sleep. Wi-Fi may run concurrently only in a Wi-Fi + BLE coexistence
 //! image. See the port README for evidence.
+const shared = @import("shared-registers");
 const std = @import("std");
 const microzig = @import("microzig");
 const c = @import("esp-wifi-driver");
@@ -303,7 +304,7 @@ pub const interrupt_handler: microzig.cpu.InterruptHandler = .{ .c = struct {
 fn clocks_enable() void {
     const cs = cs_enter();
     defer cs.leave();
-    p.MODEM_SYSCON.CLK_CONF.modify(.{
+    shared.modify(&p.MODEM_SYSCON.CLK_CONF, .{
         .CLK_MODEM_SEC_EN = 1,
         .CLK_MODEM_SEC_ECB_EN = 1,
         .CLK_MODEM_SEC_CCM_EN = 1,
@@ -314,20 +315,20 @@ fn clocks_enable() void {
     });
     if (radio.coex_enabled) {
         analog.shared_clocks_set_enabled(.ble, true);
-        p.MODEM_LPCON.CLK_CONF.modify(.{ .CLK_LP_TIMER_EN = 1 });
+        shared.modify(&p.MODEM_LPCON.CLK_CONF, .{ .CLK_LP_TIMER_EN = 1 });
     } else {
-        p.MODEM_SYSCON.CLK_CONF1.modify(.{ .CLK_BT_APB_EN = 1, .CLK_BT_EN = 1 });
-        p.MODEM_LPCON.CLK_CONF.modify(.{ .CLK_COEX_EN = 1, .CLK_LP_TIMER_EN = 1 });
+        shared.modify(&p.MODEM_SYSCON.CLK_CONF1, .{ .CLK_BT_APB_EN = 1, .CLK_BT_EN = 1 });
+        shared.modify(&p.MODEM_LPCON.CLK_CONF, .{ .CLK_COEX_EN = 1, .CLK_LP_TIMER_EN = 1 });
     }
-    p.MODEM_LPCON.LP_TIMER_CONF.modify(.{
+    shared.modify(&p.MODEM_LPCON.LP_TIMER_CONF, .{
         .CLK_LP_TIMER_SEL_OSC_SLOW = 0,
         .CLK_LP_TIMER_SEL_OSC_FAST = 0,
         .CLK_LP_TIMER_SEL_XTAL = 1,
         .CLK_LP_TIMER_SEL_XTAL32K = 0,
         .CLK_LP_TIMER_DIV_NUM = lp_timer_divider(chip_revision()),
     });
-    p.MODEM_SYSCON.MODEM_RST_CONF.modify(.{ .RST_BTMAC = 1, .RST_BTMAC_APB = 1, .RST_BLE_TIMER = 1, .RST_MODEM_SEC = 1 });
-    p.MODEM_SYSCON.MODEM_RST_CONF.modify(.{ .RST_BTMAC = 0, .RST_BTMAC_APB = 0, .RST_BLE_TIMER = 0, .RST_MODEM_SEC = 0 });
+    shared.modify(&p.MODEM_SYSCON.MODEM_RST_CONF, .{ .RST_BTMAC = 1, .RST_BTMAC_APB = 1, .RST_BLE_TIMER = 1, .RST_MODEM_SEC = 1 });
+    shared.modify(&p.MODEM_SYSCON.MODEM_RST_CONF, .{ .RST_BTMAC = 0, .RST_BTMAC_APB = 0, .RST_BLE_TIMER = 0, .RST_MODEM_SEC = 0 });
 }
 /// Controller LP timer rate; config() reports it as rtc_freq (IDF v5.5.1
 /// components/bt/controller/esp32c6/bt.c:469 s_bt_lpclk_freq, bt.c:965-966).
@@ -390,8 +391,8 @@ const CoexModemHw = struct {
         coex_hw_timer_disable(idx);
     }
     fn reset_btbb(_: CoexModemHw) void {
-        p.MODEM_SYSCON.MODEM_RST_CONF.modify(.{ .RST_BTBB = 1, .RST_BTBB_APB = 1 });
-        p.MODEM_SYSCON.MODEM_RST_CONF.modify(.{ .RST_BTBB = 0, .RST_BTBB_APB = 0 });
+        shared.modify(&p.MODEM_SYSCON.MODEM_RST_CONF, .{ .RST_BTBB = 1, .RST_BTBB_APB = 1 });
+        shared.modify(&p.MODEM_SYSCON.MODEM_RST_CONF, .{ .RST_BTBB = 0, .RST_BTBB_APB = 0 });
     }
 };
 
@@ -405,8 +406,8 @@ fn reset_modem(opts: u8, start: u8) callconv(.c) void {
     const cs = cs_enter();
     defer cs.leave();
     // IDF bt.c toggles bits 16 (BT BB) and 18 (BT BB APB).
-    p.MODEM_SYSCON.MODEM_RST_CONF.modify(.{ .RST_BTBB = 1, .RST_BTBB_APB = 1 });
-    p.MODEM_SYSCON.MODEM_RST_CONF.modify(.{ .RST_BTBB = 0, .RST_BTBB_APB = 0 });
+    shared.modify(&p.MODEM_SYSCON.MODEM_RST_CONF, .{ .RST_BTBB = 1, .RST_BTBB_APB = 1 });
+    shared.modify(&p.MODEM_SYSCON.MODEM_RST_CONF, .{ .RST_BTBB = 0, .RST_BTBB_APB = 0 });
 }
 extern fn phy_init_param_set(u8) void;
 extern fn phy_bbpll_en_usb(bool) void;
@@ -419,7 +420,7 @@ fn phy_enable() Error!void {
         if (!radio.coex_enabled) {
             const cs = cs_enter();
             defer cs.leave();
-            p.MODEM_SYSCON.CLK_CONF1.modify(.{ .CLK_BT_APB_EN = 1, .CLK_BT_EN = 1 });
+            shared.modify(&p.MODEM_SYSCON.CLK_CONF1, .{ .CLK_BT_APB_EN = 1, .CLK_BT_EN = 1 });
         }
     }
     phy_init_param_set(1);

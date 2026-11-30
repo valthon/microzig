@@ -366,9 +366,11 @@ fn report_delay(ms: u32) void {
 
 // Keep the heartbeat serviced even when a host is absent and logging times out.
 fn log(comptime level: std.log.Level, comptime scope: @TypeOf(.EnumLiteral), comptime format: []const u8, args: anytype) void {
-    heartbeat();
-    hal.usb_serial_jtag.logger.log(level, scope, format, args);
-    heartbeat();
+    const logger = hal.usb_serial_jtag.logger;
+    const service_heartbeat = !logger.is_panicking();
+    if (service_heartbeat) heartbeat();
+    logger.log(level, scope, format, args);
+    if (service_heartbeat) heartbeat();
 }
 
 fn trace(step: sleep.Step) void {

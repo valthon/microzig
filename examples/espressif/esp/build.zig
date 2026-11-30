@@ -231,6 +231,7 @@ pub fn build(b: *std.Build) void {
         .{ .name = "selftest_ieee802154", .file = "src/selftest_ieee802154.zig", .chips = &.{.esp32_c6}, .antenna_option = true, .features = .{ .image_boot_only = true } },
         .{ .name = "selftest_wifi_softap_echo", .xiao_board = true, .antenna_option = true, .file = "src/selftest_wifi_softap_echo.zig", .wifi_options = true, .softap_options = true, .features = .{ .image_boot_only = true, .flashless = false, .lwip = true } },
         .{ .name = "selftest_wifi_open_ap", .xiao_board = true, .antenna_option = true, .file = "src/selftest_wifi_open_ap.zig", .wifi_options = true, .features = .{ .image_boot_only = true, .flashless = false, .lwip = true } },
+        .{ .name = "selftest_wifi_phy_i2c", .file = "src/selftest_wifi_phy_i2c.zig", .chips = &.{.esp32_c3}, .features = .{ .image_boot_only = true } },
         .{ .name = "selftest_wifi_modes", .xiao_board = true, .antenna_option = true, .file = "src/selftest_wifi_modes.zig", .chips = &.{ .esp32_c3, .esp32_c6 }, .features = .{ .image_boot_only = true } },
         .{ .name = "selftest_wifi_tx_done", .xiao_board = true, .antenna_option = true, .file = "src/selftest_wifi_tx_done.zig", .wifi_options = true, .features = .{ .image_boot_only = true, .flashless = false, .lwip = true } },
         .{ .name = "softap", .xiao_board = true, .antenna_option = true, .file = "src/softap.zig", .softap_options = true, .features = .{ .image_boot_only = true, .flashless = false, .lwip = true } },
@@ -290,6 +291,8 @@ pub fn build(b: *std.Build) void {
         .{ .name = "stepper_driver_dumb", .file = "src/stepper_driver_dumb.zig" },
         .{ .chips = &.{ .esp32_c3, .esp32_c6, .esp32_h2 }, .name = "selftest_uart", .file = "src/selftest_uart.zig" },
         .{ .chips = &.{ .esp32_c3, .esp32_c6 }, .name = "selftest_rmt", .file = "src/selftest_rmt.zig" },
+        .{ .chips = &.{ .esp32_c3, .esp32_c6 }, .name = "selftest_shared_regs", .file = "src/selftest_shared_regs.zig" },
+        .{ .chips = &.{ .esp32_c3, .esp32_c6, .esp32_h2 }, .name = "debug_attach_probe", .file = "src/debug_attach_probe.zig" },
         .{ .chips = &.{ .esp32_c3, .esp32_c6 }, .name = "selftest_timers", .file = "src/selftest_timers.zig" },
         .{ .chips = &.{ .esp32_c3, .esp32_c6 }, .name = "selftest_rwdt", .file = "src/selftest_rwdt.zig", .features = .{ .flashless = false } },
         .{ .name = "selftest_usj_log", .file = "src/selftest_usj_log.zig", .chips = &.{ .esp32_c3, .esp32_c6, .esp32_h2 } },
@@ -379,6 +382,20 @@ pub fn build(b: *std.Build) void {
                 .optimize = optimize,
                 .root_source_file = b.path(example.file),
             });
+
+            if (std.mem.eql(u8, example.name, "selftest_wifi_phy_i2c") and target_enum == .esp32_c3) {
+                fw.exe.root_module.strip = false;
+                const check = b.addRunArtifact(b.addExecutable(.{
+                    .name = "check-phy-i2c-symbols",
+                    .root_module = b.createModule(.{
+                        .root_source_file = b.path("src/check_phy_i2c_symbols.zig"),
+                        .target = b.graph.host,
+                    }),
+                }));
+                check.addFileArg(fw.exe.getEmittedBin());
+                b.step("test-phy-i2c-link", "Check the C3 Wi-Fi ELF for strong PHY bus hooks").dependOn(&check.step);
+                test_step.dependOn(&check.step);
+            }
 
             if (std.mem.eql(u8, example.name, "selftest_sleep_c6_regs") and target_enum == .esp32_c6) {
                 const host_tests = b.addTest(.{

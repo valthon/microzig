@@ -1,3 +1,4 @@
+const shared = @import("shared-registers");
 const microzig = @import("microzig");
 const timer = @import("../timer.zig");
 const wdt = @import("../wdt.zig");
@@ -28,14 +29,16 @@ pub const Rtc = struct {
 
     /// RWDT uses RTC_SLOW_CLK directly and has no configuration-update latch.
     pub fn configure(stages: [4]RtcStage) void {
-        rtc.WPROTECT.write(.{ .WDT_WKEY = key });
-        defer rtc.WPROTECT.write(.{ .WDT_WKEY = 0 });
-        rtc.CONFIG0.modify(.{ .WDT_EN = 0, .WDT_FLASHBOOT_MOD_EN = 0 });
+        const cs = microzig.interrupt.enter_critical_section();
+        defer cs.leave();
+        const protection = shared.unlock(&rtc.WPROTECT, key);
+        defer protection.lock();
+        shared.modify(&rtc.CONFIG0, .{ .WDT_EN = 0, .WDT_FLASHBOOT_MOD_EN = 0 });
         rtc.CONFIG1.write(.{ .WDT_STG0_HOLD = stages[0].timeout });
         rtc.CONFIG2.write(.{ .WDT_STG1_HOLD = stages[1].timeout });
         rtc.CONFIG3.write(.{ .WDT_STG2_HOLD = stages[2].timeout });
         rtc.CONFIG4.write(.{ .WDT_STG3_HOLD = stages[3].timeout });
-        rtc.CONFIG0.modify(.{
+        shared.modify(&rtc.CONFIG0, .{
             .WDT_STG0 = @backingInt(stages[0].action),
             .WDT_STG1 = @backingInt(stages[1].action),
             .WDT_STG2 = @backingInt(stages[2].action),
@@ -48,33 +51,41 @@ pub const Rtc = struct {
             .WDT_CPU_RESET_LENGTH = 7,
         });
         rtc.FEED.write(.{ .RTC_WDT_FEED = 1 });
-        rtc.CONFIG0.modify(.{ .WDT_EN = 1 });
+        shared.modify(&rtc.CONFIG0, .{ .WDT_EN = 1 });
     }
 
     pub fn feed() void {
-        rtc.WPROTECT.write(.{ .WDT_WKEY = key });
-        defer rtc.WPROTECT.write(.{ .WDT_WKEY = 0 });
+        const cs = microzig.interrupt.enter_critical_section();
+        defer cs.leave();
+        const protection = shared.unlock(&rtc.WPROTECT, key);
+        defer protection.lock();
         rtc.FEED.write(.{ .RTC_WDT_FEED = 1 });
     }
 
     pub fn disable() void {
-        rtc.WPROTECT.write(.{ .WDT_WKEY = key });
-        defer rtc.WPROTECT.write(.{ .WDT_WKEY = 0 });
+        const cs = microzig.interrupt.enter_critical_section();
+        defer cs.leave();
+        const protection = shared.unlock(&rtc.WPROTECT, key);
+        defer protection.lock();
         rtc.CONFIG0.write_raw(0);
     }
 };
 
 pub const Super = struct {
     pub fn feed() void {
-        rtc.SWD_WPROTECT.write(.{ .SWD_WKEY = swd_key });
-        defer rtc.SWD_WPROTECT.write(.{ .SWD_WKEY = 0 });
-        rtc.SWD_CONFIG.modify(.{ .SWD_FEED = 1 });
+        const cs = microzig.interrupt.enter_critical_section();
+        defer cs.leave();
+        const protection = shared.unlock(&rtc.SWD_WPROTECT, swd_key);
+        defer protection.lock();
+        shared.modify(&rtc.SWD_CONFIG, .{ .SWD_FEED = 1 });
     }
 
     pub fn disable() void {
-        rtc.SWD_WPROTECT.write(.{ .SWD_WKEY = swd_key });
-        defer rtc.SWD_WPROTECT.write(.{ .SWD_WKEY = 0 });
-        rtc.SWD_CONFIG.modify(.{ .SWD_DISABLE = 1 });
+        const cs = microzig.interrupt.enter_critical_section();
+        defer cs.leave();
+        const protection = shared.unlock(&rtc.SWD_WPROTECT, swd_key);
+        defer protection.lock();
+        shared.modify(&rtc.SWD_CONFIG, .{ .SWD_DISABLE = 1 });
     }
 };
 
@@ -83,10 +94,12 @@ pub const Super = struct {
 pub fn disable_at_boot() void {
     inline for (.{ timer.Group.timg0, timer.Group.timg1 }) |g| {
         const r = g.registers();
-        r.WDTWPROTECT.write(.{ .WDT_WKEY = key });
+        const cs = microzig.interrupt.enter_critical_section();
+        defer cs.leave();
+        const protection = shared.unlock(&r.WDTWPROTECT, key);
+        defer protection.lock();
         r.WDTCONFIG0.write_raw(0);
-        r.WDTCONFIG0.modify(.{ .WDT_CONF_UPDATE_EN = 1 });
-        r.WDTWPROTECT.write(.{ .WDT_WKEY = 0 });
+        shared.modify(&r.WDTCONFIG0, .{ .WDT_CONF_UPDATE_EN = 1 });
     }
     Rtc.disable();
     Super.disable();
@@ -101,7 +114,7 @@ pub fn configure_main(group: timer.Group, use_xtal: bool, stages: [4]wdt.Stage) 
         .timg0 => pcr.TIMERGROUP0_WDT_CLK_CONF.modify(.{ .TG0_WDT_CLK_SEL = @as(u2, if (use_xtal) 0 else 1), .TG0_WDT_CLK_EN = 1 }),
         .timg1 => pcr.TIMERGROUP1_WDT_CLK_CONF.modify(.{ .TG1_WDT_CLK_SEL = @as(u2, if (use_xtal) 0 else 1), .TG1_WDT_CLK_EN = 1 }),
     }
-    r.WDTCONFIG0.modify(.{
+    shared.modify(&r.WDTCONFIG0, .{
         .WDT_STG0 = @backingInt(stages[0].action),
         .WDT_STG1 = @backingInt(stages[1].action),
         .WDT_STG2 = @backingInt(stages[2].action),

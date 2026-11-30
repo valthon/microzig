@@ -11,6 +11,11 @@ pub fn get_time_since_boot() time.Absolute {
     return @fromBackingInt(get_time());
 }
 
+/// Clock for fatal diagnostics, including panics before time initialization.
+pub fn get_time_since_boot_for_panic() time.Absolute {
+    return .from_us(systimer.unit(0).read_or_fallback() / systimer.ticks_per_us());
+}
+
 pub fn sleep_ms(time_ms: u32) void {
     sleep_us(time_ms * 1000);
 }

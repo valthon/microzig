@@ -207,7 +207,7 @@ fn bbpll_configure(pll_freq: CpuClockSource.PllClock.PllFreq) void {
             dcur = 3;
             dbias = 2;
 
-            rom.functions.esp_rom_regi2c_write(0x66, 0, 4, 0x69); // I2C_BBPLL_REG4
+            rom.regi2c_write(0x66, 0, 4, 0x69); // I2C_BBPLL_REG4
         },
         .@"480mhz" => {
             div_ref = 0;
@@ -218,7 +218,7 @@ fn bbpll_configure(pll_freq: CpuClockSource.PllClock.PllFreq) void {
             dcur = 3;
             dbias = 2;
 
-            rom.functions.esp_rom_regi2c_write(0x66, 0, 4, 0x6b); // I2C_BBPLL_REG4
+            rom.regi2c_write(0x66, 0, 4, 0x6b); // I2C_BBPLL_REG4
         },
     }
 
@@ -226,18 +226,18 @@ fn bbpll_configure(pll_freq: CpuClockSource.PllClock.PllFreq) void {
     const i2c_bbpll_dcur: u8 =
         (2 << i2c_bbpll_oc_dlref_sel_lsb) | (1 << i2c_bbpll_oc_dhref_sel_lsb) | dcur;
 
-    rom.functions.esp_rom_regi2c_write(0x66, 0, 2, i2c_bbpll_lref); // I2C_BBPLL_OC_REF
-    rom.functions.esp_rom_regi2c_write(0x66, 0, 3, div7_0); // I2C_BBPLL_OC_DIV_REG
+    rom.regi2c_write(0x66, 0, 2, i2c_bbpll_lref); // I2C_BBPLL_OC_REF
+    rom.regi2c_write(0x66, 0, 3, div7_0); // I2C_BBPLL_OC_DIV_REG
 
-    rom.functions.esp_rom_regi2c_write_mask(0x66, 0, 5, 2, 0, dr1); // I2C_BBPLL_OC_DR1
-    rom.functions.esp_rom_regi2c_write_mask(0x66, 0, 5, 6, 4, dr3); // I2C_BBPLL_OC_DR3
+    rom.regi2c_write_mask(0x66, 0, 5, 2, 0, dr1); // I2C_BBPLL_OC_DR1
+    rom.regi2c_write_mask(0x66, 0, 5, 6, 4, dr3); // I2C_BBPLL_OC_DR3
 
-    rom.functions.esp_rom_regi2c_write(0x66, 0, 6, i2c_bbpll_dcur); // I2C_BBPLL_REG6
+    rom.regi2c_write(0x66, 0, 6, i2c_bbpll_dcur); // I2C_BBPLL_REG6
 
-    rom.functions.esp_rom_regi2c_write_mask(0x66, 0, 9, 1, 0, dbias); // I2C_BBPLL_OC_VCO_DBIAS
+    rom.regi2c_write_mask(0x66, 0, 9, 1, 0, dbias); // I2C_BBPLL_OC_VCO_DBIAS
 
-    rom.functions.esp_rom_regi2c_write_mask(0x66, 0, 6, 5, 4, 2); // I2C_BBPLL_OC_DHREF_SEL
-    rom.functions.esp_rom_regi2c_write_mask(0x66, 0, 6, 7, 6, 1); // I2C_BBPLL_OC_DLREF_SEL
+    rom.regi2c_write_mask(0x66, 0, 6, 5, 4, 2); // I2C_BBPLL_OC_DHREF_SEL
+    rom.regi2c_write_mask(0x66, 0, 6, 7, 6, 1); // I2C_BBPLL_OC_DLREF_SEL
 }
 
 const I2C_ANA_MST_TYPE = extern struct {

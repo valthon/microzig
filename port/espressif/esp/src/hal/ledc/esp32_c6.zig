@@ -1,4 +1,5 @@
 //! ESP32-C6 LEDC: TRM v1.2 §35.3.2–35.3.4.
+const shared = @import("shared-registers");
 const std = @import("std");
 const microzig = @import("microzig");
 const LEDC = microzig.chip.peripherals.LEDC;
@@ -23,7 +24,7 @@ pub fn apply(clock_source: ClockSource) void {
 /// timers must be reconfigured.
 pub fn set_clock_source(clock_source: ClockSource) void {
     // C6 TRM v1.2 §35.3.2.1: functional source lives in PCR.
-    microzig.chip.peripherals.PCR.LEDC_SCLK_CONF.modify(.{
+    shared.guarded_modify(microzig.interrupt, &microzig.chip.peripherals.PCR.LEDC_SCLK_CONF, .{
         .LEDC_SCLK_SEL = @backingInt(clock_source),
         .LEDC_SCLK_EN = 1,
     });

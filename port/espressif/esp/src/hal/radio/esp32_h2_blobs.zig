@@ -34,6 +34,7 @@ const log = std.log.scoped(.esp_radio);
 // The vendor PHY and coexistence archives use the same printf callback ABI
 // (ESP-IDF v6.1.1 esp_phy/src/lib_printf.c and esp_coex/src/lib_printf.c).
 comptime {
+    @import("phy_i2c.zig").export_symbols();
     @export(&blob_printf, .{ .name = "phy_printf", .linkage = .weak });
     @export(&blob_printf, .{ .name = "coexist_printf", .linkage = .weak });
     @export(&blob_puts, .{ .name = "puts", .linkage = .weak });

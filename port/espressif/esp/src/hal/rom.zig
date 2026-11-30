@@ -1,3 +1,4 @@
+const microzig = @import("microzig");
 const compatibility = @import("compatibility.zig");
 
 /// ESP-IDF esp_rom_spiflash.h, esp_rom_spiflash_legacy_data_t prefix.
@@ -16,6 +17,30 @@ pub fn delay_us(us: u32) void {
         .esp32_c3 => functions.ets_delay_us(us),
         .esp32_c6, .esp32_h2 => functions.ets_delay_us(us),
     }
+}
+
+pub fn regi2c_read(block: u8, host_id: u8, reg_add: u8) u8 {
+    const cs = microzig.interrupt.enter_critical_section();
+    defer cs.leave();
+    return functions.esp_rom_regi2c_read(block, host_id, reg_add);
+}
+
+pub fn regi2c_read_mask(block: u8, host_id: u8, reg_add: u8, msb: u8, lsb: u8) u8 {
+    const cs = microzig.interrupt.enter_critical_section();
+    defer cs.leave();
+    return functions.esp_rom_regi2c_read_mask(block, host_id, reg_add, msb, lsb);
+}
+
+pub fn regi2c_write(block: u8, host_id: u8, reg_add: u8, data: u8) void {
+    const cs = microzig.interrupt.enter_critical_section();
+    defer cs.leave();
+    functions.esp_rom_regi2c_write(block, host_id, reg_add, data);
+}
+
+pub fn regi2c_write_mask(block: u8, host_id: u8, reg_add: u8, msb: u8, lsb: u8, data: u8) void {
+    const cs = microzig.interrupt.enter_critical_section();
+    defer cs.leave();
+    functions.esp_rom_regi2c_write_mask(block, host_id, reg_add, msb, lsb, data);
 }
 
 pub const functions = switch (compatibility.chip) {

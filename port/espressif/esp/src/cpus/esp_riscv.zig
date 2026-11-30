@@ -1,3 +1,4 @@
+const shared = @import("shared-registers");
 const std = @import("std");
 const microzig = @import("microzig");
 
@@ -77,11 +78,11 @@ pub const interrupt = struct {
     /// Panics on C6 CLINT IDs, including in ReleaseSmall.
     pub fn enable(int: Interrupt) void {
         require_peripheral_interrupt(int);
-        chip_specific.cpu_int_enable().* |= @as(u32, 1) << @backingInt(int);
+        shared.guarded_update(microzig.interrupt, shared.VolatileWord{ .ptr = chip_specific.cpu_int_enable() }, 0, @as(u32, 1) << @backingInt(int));
     }
 
     pub fn disable(int: Interrupt) void {
-        chip_specific.cpu_int_enable().* &= ~(@as(u32, 1) << @backingInt(int));
+        shared.guarded_update(microzig.interrupt, shared.VolatileWord{ .ptr = chip_specific.cpu_int_enable() }, @as(u32, 1) << @backingInt(int), 0);
     }
 
     /// Checks if a given interrupt is pending.
@@ -94,8 +95,7 @@ pub const interrupt = struct {
     /// if required, by first disabling it and only then call clearing it.
     pub fn clear_pending(int: Interrupt) void {
         // C3 TRM §1.5.2; C6 TRM §1.6.2: pulse the clear bit.
-        chip_specific.cpu_int_clear().* = @as(u32, 1) << @backingInt(int);
-        chip_specific.cpu_int_clear().* = 0;
+        shared.clear_pending(microzig.interrupt, shared.VolatileWord{ .ptr = chip_specific.cpu_int_clear() }, @as(u32, 1) << @backingInt(int));
     }
 
     pub const Priority = enum(u4) {
@@ -135,11 +135,8 @@ pub const interrupt = struct {
     pub const Type = @import("interrupt-encoding").Type;
 
     pub fn set_type(int: Interrupt, typ: Type) void {
-        const num = @backingInt(int);
-        switch (typ) {
-            .level => chip_specific.cpu_int_type().* &= ~(@as(u32, 1) << num),
-            .edge => chip_specific.cpu_int_type().* |= @as(u32, 1) << num,
-        }
+        const mask = @as(u32, 1) << @backingInt(int);
+        shared.guarded_update(microzig.interrupt, shared.VolatileWord{ .ptr = chip_specific.cpu_int_type() }, mask, if (typ == .edge) mask else 0);
     }
 
     pub fn get_type(int: Interrupt) Type {

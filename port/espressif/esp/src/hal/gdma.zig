@@ -1,5 +1,6 @@
 //! Three GDMA channel pairs, under exclusive caller ownership.
 //! C3 TRM v1.4 ch. 2; C6 TRM v1.2 ch. 4. No allocation or global state.
+const shared = @import("shared-registers");
 const std = @import("std");
 const microzig = @import("microzig");
 const compatibility = @import("compatibility.zig");
@@ -110,7 +111,7 @@ fn descriptor_control(len: u12, direction: Direction, last: bool) u32 {
 pub fn init() void {
     system.clocks_enable_set(.{ .dma = true });
     system.peripheral_reset_clear(.{ .dma = true });
-    microzig.chip.peripherals.DMA.MISC_CONF.modify(.{ .CLK_EN = 1 });
+    shared.guarded_modify(microzig.interrupt, &microzig.chip.peripherals.DMA.MISC_CONF, .{ .CLK_EN = 1 });
 }
 
 /// C6 TRM v1.2 §16.3.1–2, §16.4–16.5 and Table 18.4-5: a GDMA
