@@ -236,15 +236,15 @@ pub const Session = struct {
     }
     pub fn start(self: *Session, now: u64) Error!void {
         if (self.state != .idle or self.encrypted) return;
-        self.deadline = now + 30_000;
-        if (!self.central) {
+        if (self.central) {
+            const request = self.features(1);
+            try self.send(&request);
+            self.request = request;
+        } else {
             try self.send(&.{ 0x0b, self.features(1)[3] });
-            self.state = .response;
-            return;
         }
-        self.request = self.features(1);
+        self.deadline = now + 30_000;
         self.state = .response;
-        try self.send(&self.request);
     }
     fn negotiate(self: *Session) Error!bool {
         // Once a fresh exchange starts, the previous key must not satisfy an
@@ -626,11 +626,11 @@ pub const Session = struct {
     fn distribute(self: *Session) Error!void {
         const received = !self.wants_peer_identity() or self.received_identity == 2;
         if (!self.identity_queued and (!self.central or received)) {
-            self.identity_queued = true;
             if (self.response[if (self.central) @as(usize, 5) else 6] & 2 != 0) {
                 try self.send_key(8, self.config.irk.?);
                 try self.send(&([2]u8{ 9, self.local[0] } ++ crypto.reverse(6, self.local[1..7].*)));
             } else self.sent_identity = true;
+            self.identity_queued = true;
         }
         self.finish_distribution(received);
     }
@@ -679,7 +679,7 @@ pub const Session = struct {
         if (self.state == .encryption) {
             self.state = .distribution;
             self.deadline = now + 30_000;
-            try self.distribute();
+            self.distribute() catch |err| return self.abort_with(err);
         } else if (cached_key) {
             self.state = .complete;
         }
@@ -1524,6 +1524,23 @@ test "an encryption failure keeps a queued Pairing Failed and drops identity key
     try std.testing.expectEqualSlices(u8, &.{ 5, 0x0a }, session.pop().?.data());
     try std.testing.expectEqual(@as(u3, 0), session.queued);
     for (session.queue) |pdu| try std.testing.expect(std.mem.allEqual(u8, &pdu.bytes, 0));
+}
+
+test "key distribution aborts if both identity PDUs cannot be queued" {
+    var source: TestCrypto = .{ .counter = 1 };
+    var config = source.config();
+    config.irk = @splat(0x5a);
+    var session = Session.init(config, false, @splat(0), crypto.hex("00010203040506"));
+    session.state = .encryption;
+    session.deadline = 30_000;
+    session.response[6] = 2;
+    for (0..session.queue.len - 1) |_| try session.send(&.{ 5, 0x0a });
+
+    try std.testing.expectError(error.NoBuffer, session.encryption_changed(true, 1));
+    try std.testing.expectEqual(State.failed, session.state);
+    try std.testing.expect(session.encrypted and !session.identity_queued and !session.save_bond);
+    try std.testing.expectEqualSlices(u8, &.{ 5, 8 }, session.pop().?.data());
+    try std.testing.expectEqual(@as(u3, 0), session.queued);
 }
 
 const job_request = [7]u8{ 1, 3, 0, 8, 16, 0, 0 };

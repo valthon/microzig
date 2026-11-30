@@ -141,6 +141,20 @@ const Tx = struct {
 };
 const TxCurrent = struct { frame: Tx, offset: usize };
 const Accepted = struct { end: usize, smp_time: ?u64 };
+const AttHandleRange = struct {
+    first: u16,
+    last: u16,
+    // End of the last accepted discovery entry, independent of request bounds.
+    previous_end: u16,
+
+    fn contains(self: AttHandleRange, handle: u16) bool {
+        return handle >= self.first and handle <= self.last;
+    }
+};
+const AttExchangeOptions = struct {
+    subscribing_to: ?u16 = null,
+    previous_end: u16 = 0,
+};
 pub const Peer = struct {
     service_start: u16,
     service_end: u16,
@@ -194,6 +208,7 @@ pub const Host = struct {
     pass_transport_failed: bool = false,
     reset_serial: u32 = 0,
     att_pending: ?u8 = null,
+    att_handles: AttHandleRange = undefined,
     att_reply: ?Response = null,
     // An expired request makes this fixed ATT bearer unusable until reconnect.
     att_timed_out: bool = false,
@@ -1406,8 +1421,14 @@ pub const Host = struct {
 
     fn guard_frame(self: *Host, frame: *Tx) bool {
         const att_frame = read16(frame.bytes[2..4]) == 4;
-        if (att_frame and self.att_timed_out) return false;
-        if (att_frame and frame.ticket != 0 and frame.bytes[4] == 0x1b and !self.notify_subscribed()) return false;
+        if (att_frame) {
+            if (self.att_timed_out) return false;
+            switch (frame.bytes[4]) {
+                0x1b => if (frame.len < 7 or read16(frame.bytes[5..7]) != gatt.notify_handle or !self.notify_subscribed()) return false,
+                0x1d => return false, // The local CCCD only supports notifications.
+                else => {},
+            }
+        }
         if (!self.link_meets(frame.guard.permission)) {
             self.withheld_protected +%= 1;
             const refusal = frame.guard.refusal orelse return false;
@@ -1451,6 +1472,59 @@ pub const Host = struct {
             if (self.on_att_packet) |callback| callback(self, true, frame.bytes[4..frame.len]);
     }
 
+    fn discovery_entry_width(opcode: u8, format: u8) ?usize {
+        return switch (opcode) {
+            5 => switch (format) {
+                1 => 4,
+                2 => 18,
+                else => null,
+            },
+            9 => if (format == 7 or format == 21) format else null,
+            0x11 => if (format == 6 or format == 20) format else null,
+            else => null,
+        };
+    }
+
+    // Core v6.2 Vol 3 Part F §3.4 covers ATT reply formats and error handles.
+    // Part G §3.3 places each characteristic value after its declaration.
+    fn valid_att_reply(request_opcode: u8, handles: AttHandleRange, data: []const u8) bool {
+        const opcode = data[0];
+        if (opcode == 1) {
+            if (data.len != 5 or data[1] != request_opcode) return false;
+            const handle = read16(data[2..4]);
+            // Error handles refer to the request, including a discovery range's start.
+            if (handle != 0) return handles.contains(handle);
+            return switch (data[4]) {
+                // Core v6.2 Vol 3 Part F §3.3 uses zero for these request-wide errors.
+                0x04, 0x06, 0x0e, 0x11 => true,
+                else => false,
+            };
+        }
+        if (opcode != request_opcode + 1) return false;
+        if (opcode == 0x0b) return true; // A read may return an empty value.
+        if (opcode == 0x13) return data.len == 1;
+        if (data.len < 2) return false;
+
+        const width = discovery_entry_width(opcode, data[1]) orelse return false;
+        const entries = data[2..];
+        if (entries.len == 0 or entries.len % width != 0) return false;
+        var previous = handles.previous_end;
+        var offset: usize = 0;
+        while (offset < entries.len) : (offset += width) {
+            const entry = entries[offset..][0..width];
+            const handle = read16(entry);
+            if (handle <= previous or !handles.contains(handle)) return false;
+            const end = switch (opcode) {
+                0x11 => read16(entry[2..4]),
+                9 => read16(entry[3..5]),
+                else => handle,
+            };
+            if (end < handle or end > handles.last or (opcode == 9 and end == handle)) return false;
+            previous = end;
+        }
+        return true;
+    }
+
     fn att(self: *Host, data: []const u8) Error!void {
         if (self.on_att_packet) |callback| callback(self, false, data);
         self.tick_security(self.now());
@@ -1474,10 +1548,8 @@ pub const Host = struct {
         if (data[0] & 1 != 0) {
             const pending = self.att_pending orelse return error.InvalidPacket;
             if (self.accepted_ticket == 0 or self.att_reply != null) return error.InvalidPacket;
-            if (data[0] == 1) {
-                if (data.len != 5 or data[1] != pending) return error.InvalidPacket;
-                self.last_att_error = data[4];
-            } else if (data[0] != pending + 1) return error.InvalidPacket;
+            if (!valid_att_reply(pending, self.att_handles, data)) return error.InvalidPacket;
+            if (data[0] == 1) self.last_att_error = data[4];
             var response: Response = .{ .len = @intCast(data.len), .bytes = undefined };
             @memcpy(response.bytes[0..data.len], data);
             self.att_reply = response;
@@ -1496,7 +1568,7 @@ pub const Host = struct {
             try self.send_fixed(4, &.{ 1, data[0], if (data.len >= 3) data[1] else 0, if (data.len >= 3) data[2] else 0, 6 });
         }
     }
-    fn exchange(self: *Host, pdu: []const u8) Error!Response {
+    fn exchange(self: *Host, pdu: []const u8, options: AttExchangeOptions) Error!Response {
         if (self.polling or self.commanding or self.att_pending != null) return error.Busy;
         if (self.connection == null) return error.NoConnection;
         if (self.att_timed_out) return error.Timeout;
@@ -1504,13 +1576,26 @@ pub const Host = struct {
         const ticket = self.new_ticket();
         const deadline = self.now() + att_timeout_ms;
         try self.queue_frame(4, pdu, .{}, false, ticket);
+        const first = read16(pdu[1..3]);
+        self.att_handles = .{
+            .first = first,
+            .last = switch (pdu[0]) {
+                4, 8, 0x10 => read16(pdu[3..5]),
+                else => first,
+            },
+            .previous_end = options.previous_end,
+        };
         self.att_pending = pdu[0];
+        if (options.subscribing_to) |handle| {
+            self.peer_notify = handle;
+            self.notifications = 0;
+        }
         defer {
             self.remove_ticket(ticket);
             self.att_pending = null;
             self.att_reply = null;
         }
-        errdefer if (self.connection_epoch == epoch and self.accepted_ticket == ticket) {
+        errdefer if (self.connection_epoch == epoch and self.accepted_ticket == ticket and self.att_reply == null) {
             self.att_timed_out = true;
         };
         self.last_att_error = 0;
@@ -1537,80 +1622,82 @@ pub const Host = struct {
         if (!try self.wait_frame(ticket, epoch, deadline, false)) return error.Disconnected;
     }
 
-    fn request(self: *Host, data: []const u8) Error!Response {
-        const response = try self.exchange(data);
+    fn request(self: *Host, data: []const u8, subscribing_to: ?u16) Error!Response {
+        const response = try self.exchange(data, .{ .subscribing_to = subscribing_to });
         if (response.bytes[0] == 1) return error.AttError;
         return response;
     }
     pub fn read(self: *Host, handle: u16, out: []u8) Error!usize {
-        const response = try self.request(&.{ 0x0a, @truncate(handle), @truncate(handle >> 8) });
+        // ATT reserves handle 0x0000: refuse it unsent instead of waiting on
+        // a reply the completion validator cannot accept.
+        if (handle == 0) return error.InvalidParameters;
+        const response = try self.request(&.{ 0x0a, @truncate(handle), @truncate(handle >> 8) }, null);
         const len = @as(usize, response.len) - 1;
         if (len > out.len) return error.NoBuffer;
         @memcpy(out[0..len], response.bytes[1..][0..len]);
         return len;
     }
     pub fn write(self: *Host, handle: u16, value: []const u8, without_response: bool) Error!void {
+        if (handle == 0) return error.InvalidParameters;
         if (value.len > 20) return error.Unsupported;
         var pdu: [23]u8 = undefined;
         pdu[0] = if (without_response) 0x52 else 0x12;
         write16(pdu[1..3], handle);
         @memcpy(pdu[3..][0..value.len], value);
-        if (without_response) try self.write_command(pdu[0 .. value.len + 3]) else {
-            const response = try self.request(pdu[0 .. value.len + 3]);
-            if (response.len != 1) return error.InvalidPacket;
-        }
+        if (without_response) try self.write_command(pdu[0 .. value.len + 3]) else try self.write_request(pdu[0 .. value.len + 3], null);
+    }
+
+    fn write_request(self: *Host, pdu: []const u8, subscribing_to: ?u16) Error!void {
+        _ = try self.request(pdu, subscribing_to);
     }
     pub fn subscribe(self: *Host, peer: Peer) Error!void {
         if (self.polling or self.commanding) return error.Busy;
         if (peer.notify == 0 or peer.cccd == 0) return error.NotFound;
-        self.peer_notify = peer.notify;
-        self.notifications = 0;
-        try self.write(peer.cccd, &.{ 1, 0 }, false);
+        try self.write_request(&.{ 0x12, @truncate(peer.cccd), @truncate(peer.cccd >> 8), 1, 0 }, peer.notify);
     }
 
     /// Discover the primary FFF0 service, its 16-bit characteristics, and the
     /// CCCD within FFF2's descriptor range. Handles are never assumed.
     pub fn discover(self: *Host) Error!Peer {
-        var start: u16 = 1;
+        var last_group_end: u16 = 0;
         var peer: ?Peer = null;
         while (true) {
-            const response = try self.exchange(&.{ 0x10, @truncate(start), @truncate(start >> 8), 0xff, 0xff, 0, 0x28 });
+            const start = last_group_end + 1;
+            const response = try self.exchange(&.{ 0x10, @truncate(start), @truncate(start >> 8), 0xff, 0xff, 0, 0x28 }, .{ .previous_end = last_group_end });
             const data = response.data();
             if (data[0] == 1) {
                 if (data[4] != 0x0a) return error.AttError;
                 break;
             }
-            if (data.len < 2 or (data[1] != 6 and data[1] != 20) or data.len < 2 + @as(usize, data[1]) or (data.len - 2) % data[1] != 0) return error.InvalidPacket;
             var offset: usize = 2;
-            var last: u16 = start - 1;
             while (offset < data.len) : (offset += data[1]) {
                 const first = read16(data[offset..]);
                 const end = read16(data[offset + 2 ..]);
-                if (first <= last or end < first) return error.InvalidPacket;
-                last = end;
+                last_group_end = end;
                 if (data[1] == 6 and read16(data[offset + 4 ..]) == 0xfff0) peer = .{ .service_start = first, .service_end = end };
             }
-            if (peer != null or last == 0xffff) break;
-            start = last + 1;
+            if (peer != null or last_group_end == 0xffff) break;
         }
         var result = peer orelse return error.NotFound;
-        start = result.service_start;
         var notify_end = result.service_end;
-        var last_decl: u16 = start - 1;
-        while (true) {
-            const response = try self.exchange(&.{ 8, @truncate(start), @truncate(start >> 8), @truncate(result.service_end), @truncate(result.service_end >> 8), 3, 0x28 });
+        var last_decl = result.service_start - 1;
+        var last_value = last_decl;
+        while (last_decl < result.service_end) {
+            // Core v6.2 Vol 3 Part G §4.6.1 resumes from the declaration.
+            // Part G §3.3 still requires the next declaration to follow its value.
+            const start = last_decl + 1;
+            const response = try self.exchange(&.{ 8, @truncate(start), @truncate(start >> 8), @truncate(result.service_end), @truncate(result.service_end >> 8), 3, 0x28 }, .{ .previous_end = last_value });
             const data = response.data();
             if (data[0] == 1) {
                 if (data[4] != 0x0a) return error.AttError;
                 break;
             }
-            if (data.len < 2 or (data[1] != 7 and data[1] != 21) or data.len < 2 + @as(usize, data[1]) or (data.len - 2) % data[1] != 0) return error.InvalidPacket;
             var offset: usize = 2;
             while (offset < data.len) : (offset += data[1]) {
                 const decl = read16(data[offset..]);
                 const value = read16(data[offset + 3 ..]);
-                if (decl < start or decl <= last_decl or value <= decl or value > result.service_end) return error.InvalidPacket;
                 last_decl = decl;
+                last_value = value;
                 if (result.notify != 0 and decl > result.notify and notify_end == result.service_end) notify_end = decl - 1;
                 if (data[1] == 7) switch (read16(data[offset + 5 ..])) {
                     0xfff1 => {
@@ -1624,31 +1711,25 @@ pub const Host = struct {
                     else => {},
                 };
             }
-            if (last_decl == result.service_end) break;
-            start = last_decl + 1;
         }
         if (result.read_write == 0 or result.notify == 0 or result.notify >= notify_end) return error.NotFound;
-        start = result.notify + 1;
-        while (start <= notify_end) {
-            const response = try self.exchange(&.{ 4, @truncate(start), @truncate(start >> 8), @truncate(notify_end), @truncate(notify_end >> 8) });
+        var last_handle = result.notify;
+        while (last_handle < notify_end) {
+            const start = last_handle + 1;
+            const response = try self.exchange(&.{ 4, @truncate(start), @truncate(start >> 8), @truncate(notify_end), @truncate(notify_end >> 8) }, .{ .previous_end = last_handle });
             const data = response.data();
             if (data[0] == 1) {
                 if (data[4] != 0x0a) return error.AttError;
                 break;
             }
-            if (data.len < 2 or (data[1] != 1 and data[1] != 2)) return error.InvalidPacket;
-            const width: usize = if (data[1] == 1) 4 else 18;
-            if (data.len < width + 2 or (data.len - 2) % width != 0) return error.InvalidPacket;
+            const width = discovery_entry_width(data[0], data[1]).?;
             var offset: usize = 2;
-            var last: u16 = start - 1;
             while (offset < data.len) : (offset += width) {
                 const handle = read16(data[offset..]);
-                if (handle <= last or handle < start or handle > notify_end) return error.InvalidPacket;
-                last = handle;
+                last_handle = handle;
                 if (width == 4 and read16(data[offset + 2 ..]) == 0x2902) result.cccd = handle;
             }
-            if (result.cccd != 0 or last == notify_end) break;
-            start = last + 1;
+            if (result.cccd != 0) break;
         }
         if (result.cccd == 0) return error.NotFound;
         return result;
@@ -1712,6 +1793,7 @@ const Fixture = struct {
     receive_error: ?HCI_Transport.Error = null,
     receive_error_after: usize = 0,
     on_command: ?*const fn (*Fixture, []const u8) HCI_Transport.Error!bool = null,
+    before_acl: ?*const fn (*Fixture, []const u8) HCI_Transport.Error!void = null,
     command_trace: [64]u16 = undefined,
     scan_address_type: u8 = 0,
     adv_address_type: u8 = 0,
@@ -1872,6 +1954,7 @@ const Fixture = struct {
     }
     fn send_acl(context: *anyopaque, data: []const u8) HCI_Transport.Error!void {
         const self: *Fixture = @ptrCast(@alignCast(context));
+        if (self.before_acl) |check| try check(self, data);
         if (self.acl_error) |err| {
             self.acl_error = null;
             return err;
@@ -1998,6 +2081,10 @@ test "protected read decodes the server's unencrypted refusal, then permits encr
     fixture.att_server.?.encrypted = true;
     try std.testing.expectEqual(@as(usize, 0), try host.read(gatt.value_handle, &out));
     try std.testing.expectEqual(@as(u8, 0), host.last_att_error);
+    // Handle zero is refused unsent: the trace panics on any other request.
+    try std.testing.expectError(error.InvalidParameters, host.read(0, &out));
+    try std.testing.expectError(error.InvalidParameters, host.write(0, &.{1}, false));
+    try std.testing.expectError(error.InvalidParameters, host.write(0, &.{1}, true));
     try host.event(&.{ 8, 4, 0x06, 7, 0, 0 });
     try std.testing.expectEqual(@as(?u8, 0x06), host.last_encryption_status);
     try std.testing.expectEqual(@as(?u8, 0), host.last_encryption_enabled);
@@ -2155,6 +2242,11 @@ test "client write command is response-free and subscribe uses the discovered CC
     try host.subscribe(.{ .service_start = 0x20, .service_end = 0x2f, .notify = 0x26, .cccd = 0x28 });
     try std.testing.expectEqualSlices(u8, &.{ 0x12, 0x28, 0, 1, 0 }, fixture.captured[8..fixture.captured_len]);
     try std.testing.expectEqual(@as(u16, 0x26), host.peer_notify);
+    host.notifications = 1;
+    while (host.tx_room(false)) try host.queue_frame(4, &.{ 0x52, 0x22, 0, 'x' }, .{}, false, 0);
+    try std.testing.expectError(error.NoBuffer, host.subscribe(.{ .service_start = 4, .service_end = 9, .notify = 8, .cccd = 9 }));
+    try std.testing.expectEqual(@as(u16, 0x26), host.peer_notify);
+    try std.testing.expectEqual(@as(u32, 1), host.notifications);
 }
 
 test "a write response after two seconds still completes the ATT transaction" {
@@ -2595,6 +2687,8 @@ test "host: a protected notification loses its encryption while queued and is dr
     host.connection = 7;
     host.acl_capacity = 1;
     host.acl_credits = 0;
+    host.server = try gatt.Server.init("test");
+    host.server.?.subscribed = true;
     host.on_att_packet = TxTrace.packet;
     TxTrace.count = 0;
     host.security = smp.Session.init(UnusedCrypto.config, false, @splat(0), test_bond.peer);
@@ -3218,6 +3312,27 @@ fn pending_pairing(central: bool, fixture: *Fixture) !Host {
     return host;
 }
 
+test "host: a full SMP queue leaves either security start idle and retryable" {
+    for ([_]bool{ false, true }) |central| {
+        var fixture: Fixture = .{};
+        var host = try pending_pairing(central, &fixture);
+        const session = &host.security.?;
+        const deadline = session.deadline;
+        for (0..session.queue.len) |_| try session.receive(&.{0xff}, fixture.clock_ms);
+
+        try std.testing.expectError(error.NoBuffer, host.start_security());
+        try std.testing.expect(!session.active());
+        try std.testing.expectEqual(deadline, session.deadline);
+        try std.testing.expectEqual(session.queue.len, session.queued);
+
+        try std.testing.expectEqual(@as(u8, 5), session.pop().?.bytes[0]);
+        try host.start_security();
+        try std.testing.expect(session.active());
+        try std.testing.expectEqual(fixture.clock_ms + 30_000, session.deadline);
+        try std.testing.expectEqual(@as(u8, if (central) 1 else 0x0b), session.queue[session.queued - 1].bytes[0]);
+    }
+}
+
 test "host: zero ACL credit then credit on a later poll sends the request once" {
     var fixture: Fixture = .{ .capture_only = true };
     var host = try pending_pairing(true, &fixture);
@@ -3338,6 +3453,41 @@ test "host: a full run of notifications still leaves room for an ATT response" {
     try std.testing.expectEqual(@as(u8, 0x0b), host.tx[host.tx_count - 1].bytes[4]);
 }
 
+test "host: queued notifications and indications require the current subscription at first fragment" {
+    for ([_]bool{ false, true }) |periodic| {
+        var fixture: Fixture = .{ .capture_only = true, .capture_ack = false };
+        var host = try pending_pairing(false, &fixture);
+        host.server = try gatt.Server.init("test");
+        try fixture.acl_response(&.{ 0x52, gatt.cccd_handle, 0, 1, 0 }, false);
+        try host.poll(0);
+        fixture.clock_ms += 1000;
+
+        if (periodic) {
+            try host.tick();
+            try std.testing.expectEqual(@as(u4, 1), host.tx_count);
+        }
+        try fixture.acl_response(&.{ 0x12, gatt.cccd_handle, 0, 0, 0 }, false);
+        try fixture.enqueue(.event, &test_credit);
+        if (periodic) try host.poll(0) else try std.testing.expect(!try host.notify());
+        try host.poll(0);
+
+        try std.testing.expectEqual(@as(usize, 1), fixture.fragment_count);
+        try std.testing.expectEqual(@as(u8, 0x13), fixture.captured[8]);
+        try std.testing.expectEqual(@as(u4, 0), host.tx_count);
+    }
+
+    var fixture: Fixture = .{ .capture_only = true, .capture_ack = false };
+    var host = try pending_pairing(false, &fixture);
+    host.server = try gatt.Server.init("test");
+    host.server.?.subscribed = true;
+    // The server's notification subscription cannot authorize an indication.
+    try host.queue_frame(4, &.{ 0x1d, gatt.notify_handle, 0, 'x' }, .{}, false, 0);
+    try fixture.enqueue(.event, &test_credit);
+    try host.poll(0);
+    try std.testing.expectEqual(@as(usize, 0), fixture.fragment_count);
+    try std.testing.expectEqual(@as(u4, 0), host.tx_count);
+}
+
 test "host: write without response waits for its frame and gives back-pressure" {
     var fixture: Fixture = .{ .capture_only = true, .capture_ack = false };
     var host = try pending_pairing(true, &fixture);
@@ -3403,6 +3553,149 @@ test "host: an ATT exchange left early after its request went out times the bear
     try std.testing.expectError(error.Timeout, host.write(1, "x", false));
     try std.testing.expectEqual(@as(usize, 1), fixture.fragment_count);
     try std.testing.expectEqual(@as(usize, 2), fixture.delivered);
+}
+
+const AttReplyTest = struct {
+    const Operation = enum { read, write, subscribe, service, characteristic, descriptor };
+
+    operation: Operation,
+    valid: []const u8,
+    malformed: []const []const u8,
+
+    const cases = [_]AttReplyTest{
+        .{
+            .operation = .read,
+            .valid = &.{ 0x0b, 'A' },
+            .malformed = &.{
+                &.{ 1, 0x0a, 2, 0, 0x02 }, // Error for a different handle.
+                &.{ 1, 0x0a, 1, 0 }, // Missing error code.
+                &([1]u8{0x0b} ++ @as([gatt.mtu]u8, @splat(0))), // Exceeds the MTU.
+            },
+        },
+        .{ .operation = .write, .valid = &.{0x13}, .malformed = &.{&.{ 0x13, 0 }} },
+        .{ .operation = .subscribe, .valid = &.{0x13}, .malformed = &.{&.{ 0x13, 0 }} },
+        .{
+            .operation = .service,
+            .valid = &service,
+            .malformed = &.{
+                &.{ 0x11, 7, 4, 0, 9, 0, 0xf0, 0xff, 0 }, // Invalid entry width.
+                &.{ 0x11, 6, 4, 0, 9, 0, 0xf0 }, // Truncated UUID.
+                &.{ 0x11, 6, 4, 0, 3, 0, 0xf0, 0xff }, // End before start.
+                &(service ++ [_]u8{ 9, 0, 10, 0, 0, 0x18 }), // Overlapping groups.
+            },
+        },
+        .{
+            .operation = .characteristic,
+            .valid = &characteristics,
+            .malformed = &.{
+                &.{ 9, 7, 5, 0, 0x0e, 6, 0, 0xf1 }, // Truncated UUID.
+                &.{ 9, 7, 5, 0, 0x0e, 5, 0, 0xf1, 0xff }, // Value aliases declaration.
+                &.{ 9, 7, 5, 0, 0x0e, 10, 0, 0xf1, 0xff }, // Value outside the service.
+                &.{ 9, 7, 5, 0, 0x0e, 7, 0, 0xf1, 0xff, 7, 0, 0x10, 8, 0, 0xf2, 0xff }, // Overlapping characteristics.
+            },
+        },
+        .{
+            .operation = .descriptor,
+            .valid = &.{ 5, 1, 9, 0, 2, 0x29 },
+            .malformed = &.{
+                &.{ 5, 3, 9, 0, 2, 0x29 }, // Reserved format.
+                &.{ 5, 1, 9, 0, 2 }, // Truncated UUID.
+                &.{ 5, 1, 8, 0, 2, 0x29 }, // Handle precedes the requested range.
+                &.{ 5, 1, 9, 0, 2, 0x29, 9, 0, 1, 0x29 }, // Duplicate handle.
+            },
+        },
+    };
+    const service = [_]u8{ 0x11, 6, 4, 0, 9, 0, 0xf0, 0xff };
+    const characteristics = [_]u8{ 9, 7, 5, 0, 0x0e, 6, 0, 0xf1, 0xff, 7, 0, 0x10, 8, 0, 0xf2, 0xff };
+    const peer: Peer = .{ .service_start = 4, .service_end = 9, .read_write = 6, .notify = 8, .cccd = 9 };
+
+    fn fail_confirmation_after_reply(fixture: *Fixture, data: []const u8) HCI_Transport.Error!void {
+        if (data.len != 9 or data[8] != 0x1e) return;
+        if (fixture.len != 0) return error.Busy;
+        fixture.before_acl = null;
+        return error.TransportFailed;
+    }
+
+    fn run(operation: Operation, reply: []const u8, completes: bool, previous_page: ?[]const u8) !void {
+        var fixture: Fixture = .{ .capture_only = true, .capture_ack = false, .before_acl = fail_confirmation_after_reply };
+        var host = try pending_pairing(true, &fixture);
+        host.acl_capacity = 6;
+        host.acl_credits = host.acl_capacity;
+        if (operation == .characteristic or operation == .descriptor) {
+            var service_page = service;
+            if (operation == .descriptor and previous_page != null) service_page[4] = 11;
+            try fixture.acl_response(&service_page, false);
+        }
+        if (operation == .descriptor) {
+            try fixture.acl_response(&characteristics, false);
+            try fixture.acl_response(&.{ 1, 8, 8, 0, 0x0a }, false);
+        }
+        if (previous_page) |page| try fixture.acl_response(page, false);
+        try fixture.acl_response(&.{ 0x1d, 8, 0 }, false);
+        try fixture.acl_response(reply, reply.len > gatt.mtu);
+
+        var value: [1]u8 = undefined;
+        switch (operation) {
+            .read => try std.testing.expectError(error.TransportFailed, host.read(1, &value)),
+            .write => try std.testing.expectError(error.TransportFailed, host.write(1, "x", false)),
+            .subscribe => try std.testing.expectError(error.TransportFailed, host.subscribe(peer)),
+            .service, .characteristic, .descriptor => try std.testing.expectError(error.TransportFailed, host.discover()),
+        }
+        try std.testing.expect(fixture.len == 0 and fixture.before_acl == null);
+        try std.testing.expectEqual(!completes, host.att_timed_out);
+        try std.testing.expectEqual(if (completes and reply[0] == 1) reply[4] else 0, host.last_att_error);
+        const sent = fixture.fragment_count;
+        if (completes) {
+            try fixture.enqueue(.event, &test_credit);
+            try fixture.acl_response(&.{ 0x0b, 'B' }, false);
+            try std.testing.expectEqual(@as(usize, 1), try host.read(1, &value));
+            try std.testing.expectEqualStrings("B", &value);
+            try std.testing.expectEqual(sent + 2, fixture.fragment_count);
+            try std.testing.expectEqual(@as(u8, 0x1e), fixture.fragments[sent][8]);
+        } else {
+            try std.testing.expectError(error.Timeout, host.read(1, &value));
+            try std.testing.expectEqual(sent, fixture.fragment_count);
+        }
+    }
+};
+
+test "host: a recorded ATT reply keeps the bearer usable after a transport failure in the same pass" {
+    for (AttReplyTest.cases) |case| try AttReplyTest.run(case.operation, case.valid, true, null);
+    try AttReplyTest.run(.read, &.{ 1, 0x0a, 1, 0, 0x02 }, true, null);
+}
+
+test "host: a malformed ATT reply before a flush failure leaves the accepted request unanswered" {
+    for (AttReplyTest.cases) |case| {
+        for (case.malformed) |reply| try AttReplyTest.run(case.operation, reply, false, null);
+    }
+}
+
+test "host: overlapping discovery pages do not complete an exchange before a flush failure" {
+    const first_characteristic = &.{ 9, 7, 5, 0, 0x0e, 7, 0, 0xf1, 0xff };
+    try AttReplyTest.run(.characteristic, &.{ 9, 7, 7, 0, 0x10, 8, 0, 0xf2, 0xff }, false, first_characteristic);
+    try AttReplyTest.run(.characteristic, &.{ 9, 7, 8, 0, 0x10, 9, 0, 0xf2, 0xff }, true, first_characteristic);
+
+    const first_service = &.{ 0x11, 6, 1, 0, 3, 0, 0, 0x18 };
+    try AttReplyTest.run(.service, &.{ 0x11, 6, 3, 0, 9, 0, 0xf0, 0xff }, false, first_service);
+    try AttReplyTest.run(.service, &AttReplyTest.service, true, first_service);
+
+    const first_descriptor = &.{ 5, 1, 9, 0, 1, 0x29 };
+    try AttReplyTest.run(.descriptor, &.{ 5, 1, 9, 0, 2, 0x29 }, false, first_descriptor);
+    try AttReplyTest.run(.descriptor, &.{ 5, 1, 10, 0, 2, 0x29 }, true, first_descriptor);
+}
+
+test "host: only request-wide ATT errors with handle zero complete before a flush failure" {
+    for ([_]u8{ 0x01, 0x02, 0x05, 0x08, 0x0c, 0x0f }) |code|
+        try AttReplyTest.run(.read, &.{ 1, 0x0a, 0, 0, code }, false, null);
+    try AttReplyTest.run(.write, &.{ 1, 0x12, 0, 0, 0x03 }, false, null);
+    try AttReplyTest.run(.subscribe, &.{ 1, 0x12, 0, 0, 0x03 }, false, null);
+    try AttReplyTest.run(.write, &.{ 1, 0x12, 1, 0, 0x03 }, true, null);
+    try AttReplyTest.run(.subscribe, &.{ 1, 0x12, AttReplyTest.peer.cccd, 0, 0x03 }, true, null);
+    try AttReplyTest.run(.service, &.{ 1, 0x10, 0, 0, 0x0a }, false, null);
+    try AttReplyTest.run(.characteristic, &.{ 1, 8, 0, 0, 0x0a }, false, null);
+    try AttReplyTest.run(.descriptor, &.{ 1, 4, 0, 0, 0x0a }, false, null);
+    for ([_]u8{ 0x04, 0x06, 0x0e, 0x11 }) |code|
+        try AttReplyTest.run(.read, &.{ 1, 0x0a, 0, 0, code }, true, null);
 }
 
 test "host: a number of completed packets event with one bad entry changes no credit" {
