@@ -33,7 +33,7 @@ Planned layout; names bind the implementation unless a review changes this doc.
 | --- | --- |
 | `drivers/src/base/HCI_Transport.zig` | Port-agnostic HCI transport (pointer + vtable): send command, send ACL, receive one packet with a timeout, clock. Replaces `wire.Transport` in the host. |
 | `drivers/src/base/SMP_Crypto.zig` | Port-agnostic SMP crypto provider (pointer + vtable): random bytes, and P-256 key-pair and DH jobs that the caller starts, steps and cancels. Lifted from `smp.Crypto` so ports implement it without depending on the host; its contract is traced below. |
-| `drivers/src/ble/` | The host, moved from `port/espressif/esp/src/hal/radio/ble/` (`host.zig`, `protocol.zig`, `gatt.zig`, `smp.zig`, `smp_bond.zig`, `smp_crypto.zig` and their in-file tests), exported as `microzig.drivers.ble`. Imports only `std` and `drivers.base`. Host changes, each specified below: the identity setting; the drain before `CommandFailed` (Reply slot); the Session's `key_pair` and `dhkey` states with their one-PDU hold, and one job step at the top of `Host.poll` (P-256 is sliced); a `ConnectionParameters` argument on `connect_address` and `connect_named` (Connection parameters); and `start_security`, the non-blocking first half of `secure` (Gate). |
+| `drivers/src/ble/` | The host, moved from `port/espressif/esp/src/hal/radio/ble/` (`host.zig`, `protocol.zig`, `gatt.zig`, `smp.zig`, `smp_bond.zig`, `smp_crypto.zig` and their in-file tests), exported as `microzig.drivers.ble`. Imports only `std` and `drivers.base`. Host changes, each specified below: the identity setting; the drain before `CommandFailed` (Reply slot); the Session's `key_pair` and `dhkey` states with their one-PDU hold, and one job step at the top of `Host.poll` (P-256 is sliced); a `ConnectionParameters` argument on `connect_address` and `connect_named` (Connection parameters); `start_security`, the non-blocking first half of `secure` (Gate); and host operation ownership: one outbox per owner with a flush that never waits, the command slot with its `lost` opcodes, deferred security commands, packet classes, and the SMP timer bound to submission (Host operation ownership). |
 | `port/espressif/esp/src/hal/radio/bluetooth.zig` | Keeps `Controller`; `transport()` returns an `HCI_Transport`. `host` stays as a re-export of `microzig.drivers.ble.host`. `smp_hardware.zig` implements `SMP_Crypto` on the C6 ECC block, finishing each job in its first step. Today's provider is a `const smp.Crypto` with a null context (`bluetooth.zig:security_crypto`), which has nowhere to keep a job between `start_fn` and `step_fn`; it becomes a caller-owned `Provider` struct that holds one job, which `bluetooth.zig` exports as the type `SecurityProvider` in place of the `security_crypto` constant. Its `start_fn(.dh)` checks the peer's point with `ecc.verify` (`hal/ecc.zig`: canonical coordinates, then the hardware's point-verification mode) and refuses an off-curve point there, as the contract requires; today the check happens only inside `ecc.multiply`. The controller ABI hooks `controller_key` and `controller_dh` keep calling the one-shot functions, which need no job. |
 | `port/espressif/esp/build.zig`, `port/espressif/esp/src/hal/radio/ble/smp_bond_test.zig` | `build.zig` drops its `ble_host_tests` artifact: the host's tests run from `drivers/`. `smp_bond_test.zig` stays in the ESP port: it is an NVS-backed integration test that imports the HAL's `nvs` module, so moving it would break the rule that `drivers/src/ble/` imports only `std` and `drivers.base`. It reaches the moved `smp_bond.zig` and `smp_crypto.zig` through a `drivers` module import, the form `build.zig` already uses for its host tests. |
 | `examples/espressif/esp/src/selftest_ble_smp.zig`, `selftest_coex_ble_peer.zig`, `ble_bench.zig` | The ESP examples that call `connect_address` or `connect_named`. They pass `ConnectionParameters.default`, which is today's parameter set, so their behavior does not change. `selftest_ble_smp.zig` also passes `ble.security_crypto` to `configure_security` and calls its `random_fn` with a null context; it gains a `ble.SecurityProvider` variable and passes that provider's interface instead. The new gate peer (`selftest_ble_gate_peer.zig`, below) creates its own `ble.SecurityProvider` the same way. |
@@ -353,12 +353,13 @@ Planned layout; names bind the implementation unless a review changes this doc.
     `disconnected`, `tick`, a Security Request restart), where the Session has no job.
 
     `Host.poll` begins with one `Session.step` when the Session has a job, before
-    `service_security`, so PDUs a finished job queues go out in the same pass, and it then calls
-    `receive` with a zero timeout while a job remains, as it already shortens the timeout while an
+    `service_security` and the flush, so PDUs a finished job queues go out in the same pass, and
+    it then calls `receive` with a zero timeout while a job remains, as it already shortens the timeout while an
     IO answer is outstanding. On the nRF, `receive` calls `service` before `sdc_hci_get`, so
-    between two units MPSL is serviced at least once. A `poll` nested inside a command or inside
-    `service_security` (a wait for a command credit or an ACL credit) runs no unit, so a unit
-    never runs in the middle of a Session or command update. `secure`'s wait polls back to back,
+    between two units MPSL is serviced at least once. A pass nested inside an entry point's wait
+    (a command's credit, slot or reply wait, `notify`, an ATT exchange; Host operation ownership,
+    Passes) runs no unit, so a unit never runs in the middle of a Session or command update;
+    `service_security` itself never waits. `secure`'s wait polls back to back,
     so a host blocked in `secure` advances a unit per pass; an app that drives `poll` itself
     advances one unit per call.
   - **The SMP timer.** Core v6.2 Vol 3 Part H §3.4: "The Security Manager Timer shall be reset
@@ -391,9 +392,11 @@ Planned layout; names bind the implementation unless a review changes this doc.
     stretch is the jobs' back-to-back run times, about 226 + 235 + 235 ms, under 0.7 s, plus the passes between
     units. Against a peer on another stack, its own key generation replaces its share of the
     units. The doc comments on `poll` and `configure_security` give the 13 ms figure. A procedure
-    that times out cancels its job. The moved host also restarts its own timer on every PDU it
-    accepts (`smp.zig:receive_pdu`, the deadline update at its end), more often than §3.4 requires
-    on reception; the bound above uses §3.4's rule, which is the one a peer follows.
+    that times out cancels its job. The ESP host restarted its timer on every PDU it accepted
+    (`smp.zig:receive_pdu`, the deadline update at its end), more often than §3.4 requires on
+    reception; the moved host follows §3.4: on reception only Security Request, Pairing Request
+    and Keypress Notification reset it, and on sending, the transport's acceptance of each PDU does
+    (Host operation ownership, SMP timer). The bound above uses that rule.
   - **Key pair: one per pairing, generated in place.** Core v6.2 Vol 3 Part H §2.3.6: "A device
     shall generate a new public/private key-pair after every pairing (successful or failed)." Every
     `negotiate` starts a new key-pair job, and the key lives in the Session, which lives only for
@@ -419,8 +422,10 @@ Planned layout; names bind the implementation unless a review changes this doc.
     Public Key held at the responder during its key-pair job whenever the initiator's key pair
     finishes first. The report says, per repetition, which holds occurred.
     `Host.start_security()` is the first half of `secure`: the same checks and results, then the
-    Session's `start` and one pass of the SMP queue, returning at once without waiting for
-    encryption. `secure` becomes `start_security` followed by its existing wait loop. The peer as
+    Session's `start` (for a bonded central, LE Enable Encryption queued as the security command)
+    and one non-blocking step, returning at once without waiting for credit, Command Status or
+    encryption; later passes finish the work (Host operation ownership; Entry points × phases,
+    security work). `secure` becomes `start_security` followed by its existing wait loop. The peer as
     central uses it to keep sending while it pairs.
 
     1. nRF central to the ESP32-C6 peripheral: `connect_address` with interval 7.5 ms (minimum and
@@ -707,8 +712,10 @@ This is the Zig form of nrf-mpsl's `Peripherals` ownership struct.
   connection completed), LE Enable Encryption and LTK Request (Negative) Reply
   (after the link dropped), and Set Advertising Enable (after a connection made advertising stop).
   The rule, in `host.zig:command`: on a non-zero status, the host first drains every packet the
-  transport has ready (receive with a zero timeout until `Timeout`), dispatching each as usual, and
-  only then returns `CommandFailed` to the caller, which re-reads connection state. The drain also
+  transport has ready (receive with a zero timeout until `Timeout`), dispatching each as usual (a
+  malformed or unexpected packet is skipped and the drain goes on; a fatal or local error ends it
+  as itself: Host operation ownership, Packet classes), and only then returns `CommandFailed` to
+  the caller, which re-reads connection state. The drain also
   ends at `procedure_timeout_ms` from its start, so a controller that keeps producing packets
   (advertising reports while scanning) cannot hold it; the explaining event was queued before the
   reply, so it is among the first packets drained, and packets left over stay in the controller
@@ -716,7 +723,8 @@ This is the Zig form of nrf-mpsl's `Peripherals` ownership struct.
   - `disconnect` returns success when the drained events show the link is down (the caller's goal);
   - the connect cancel then sees the queued LE Connection Complete and reports the connection;
   - LE Enable Encryption, the LTK replies and advertising enable see the
-    disconnection or the new connection before deciding.
+    disconnection or the new connection before deciding. The first two are security commands,
+    whose drain runs where their outcome is reported (Host operation ownership).
 
   Each member gets a host test in both arrival orders.
 
@@ -745,6 +753,191 @@ This is the Zig form of nrf-mpsl's `Peripherals` ownership struct.
   FICR address is unverified, as the header does not say. Reading FICR directly keeps the host free
   of vendor commands.
 
+### Host operation ownership
+
+The host in `drivers/src/ble/` starts work in one call that ends in a later one: an SMP PDU waits
+for an ACL credit, an HCI command waits for a command credit and then for its Command Status or
+Command Complete, a connection request waits for LE Connection Complete. Several calls run passes
+over the same packets (`poll`, `secure`'s wait, every entry point's own wait, the drain before
+`CommandFailed`), so each operation needs one owner across passes. The rule is the one
+[ieee802154.md](ieee802154.md) states as "One terminal per operation": **an operation the host has
+accepted has exactly one owner in each phase, and exactly one terminal ends it** (its completion,
+the end of its Session, the end of its link, a deadline, or `initialize`'s Reset). No other call,
+wait or cleanup removes it, completes it, or receives its result. The Design tables give each
+operation's phases (Phases, Host operations), the fields (Ownership), the events (Events × phases,
+Host) and the calls (Entry points × phases, Host).
+
+- **Operations.**
+  - *SMP PDU*: every PDU the Session queues: the initial Pairing Request or Security Request, the
+    PDUs of the exchange, key distribution, and Pairing Failed. It waits in `Session.queue`, the
+    only SMP outbox.
+  - *L2CAP frame*: every other frame the host sends on a link: ATT (responses, notifications,
+    requests), and the Pairing Not Supported reply sent when no Session exists. It waits in
+    `Host.tx`.
+  - *SDU in progress*: the one frame, from either outbox, whose first fragment the transport has
+    accepted and whose last it has not (`tx_current`, with its offset).
+  - *Security command*: LE Enable Encryption for a bonded central, and LTK Request Reply or
+    Negative Reply at a peripheral. Both are queued (`security_command`) and submitted later; their
+    results go to the security outcome (`security_outcome`), never to another call.
+  - *Foreground command*: every other HCI command, sent by an entry point that waits for its reply.
+  - *Command slot*: the one command in flight, with its owner (foreground or security), opcode and
+    reply deadline; and the `lost` opcodes, commands whose reply deadline passed.
+  - *Initiation*: LE Create Connection, from its Command Status to its LE Connection Complete or
+    its cancel (`initiation`).
+  - *Advertising change*: Set Advertising Enable on or off, from submission to its reply and, on a
+    non-zero status, the drain.
+- **One outbox per owner; a frame leaves it only on acceptance.** The Session owns its PDUs until
+  the transport accepts them, and only a terminal (SMP timeout, the Session's end, the link's end)
+  drops one before then: a PDU leaves `Session.queue` otherwise only when `send_acl` accepts its first fragment, and leaves the host when the
+  last is accepted. `Host.tx` follows the same rule for other frames. While an SDU is in progress
+  no other frame starts, so one SDU's fragments are contiguous on the link (Core v6.2 Vol 4 Part E
+  §5.4.2, Packet_Boundary_Flag: 0b00 starts a non-flushable PDU, 0b01 continues one). With no SDU
+  in progress the flush takes the head of `Session.queue` first, then the head of `Host.tx`: the
+  channels are independent, and the Session queues a bounded number of PDUs per peer step, so ATT
+  cannot starve. Each queue is FIFO, so Identity Address Information (opcode 9) is never submitted
+  before the Identity Information (opcode 8) queued ahead of it.
+- **The flush never waits.** It sends while it holds an ACL credit and stops at none, leaving the
+  frame where it was. `send_acl` returning `Busy` or `Timeout` is transient: the credit is restored
+  and the frame keeps its place and offset for a later flush. Any other `send_acl` error is a
+  transport failure; it propagates, and the frame stays. A flush runs at the start of every pass
+  and after every dispatched packet, so credit returned by Number Of Completed Packets is used by
+  the pass that receives it. No call waits for an ACL credit on its own, except `notify`, which
+  waits for its own frame to leave `Host.tx` (Timing budget).
+- **Passes.** An *outer pass* is a call of `Host.poll` by the app or one pass of `secure`'s wait:
+  one job unit when the Session has a job (P-256 is sliced), `Session.tick`, `service_security`,
+  the flush, one `receive` and its dispatch, the flush again. `service_security` is one
+  non-blocking step: it submits the queued security command when the slot is free and a command
+  credit is in hand, and returns. `start_security` runs `Session.tick`, `service_security` and the
+  flush once, without receiving. A *nested pass* runs inside the wait of an entry point (a
+  foreground command's credit, slot and reply waits, `notify`, an ATT exchange, `connect_*`,
+  `disconnect`): `Session.tick`, the flush, one `receive` and its dispatch, the flush again. It runs
+  no job unit and submits no security command, so neither starts in the middle of another
+  command. The drain before `CommandFailed` only receives with a zero timeout and dispatches; its
+  caller flushes after it.
+- **The command slot.** A command is submitted only with a command credit in hand and the slot
+  free, and its submission records owner, opcode and a reply deadline, `procedure_timeout_ms` from
+  the submission. Every Command Complete and Command Status of valid length sets the credit count
+  from Num_HCI_Command_Packets first, whatever its opcode, including 0x0000, which only updates
+  the count (Core v6.2 Vol 4 Part E §4.4). Then the opcode decides:
+  - the slot's opcode, foreground owner: the reply is stored for the waiting entry point, which
+    reads it and frees the slot. On a non-zero status it drains first (Reply slot), then returns
+    `CommandFailed` or the member's own result;
+  - the slot's opcode, security owner: the slot is freed at once and the status goes to
+    `security_outcome`. Whatever pass dispatched it, a foreground wait included, never returns it.
+    A non-zero Command Status means no completion event follows (§4.5);
+  - an opcode in `lost`: the opcode leaves `lost` and the reply is dropped;
+  - any other opcode: unexpected (Packet classes).
+
+  When the reply deadline passes, the opcode moves to `lost` and the slot is free. A foreground
+  owner gets `Timeout`; a security owner's outcome is `Timeout`. A later command with a different
+  opcode goes out as soon as a credit allows. A command with an opcode still in `lost` returns
+  `Busy` without sending, since its reply could not be told from the lost one's. HCI_Reset is the
+  exception: Reset's Command Complete ends every command before it (Vol 4 Part E §7.3.2), so
+  `initialize` sends it whatever `lost` holds, still only with a credit, and its Command Complete
+  empties `lost`. No command, Reset included, is sent without a credit; a controller that never
+  returns one leaves only a transport-level recovery, outside HCI. On the nRF the dispatcher
+  answers inside `send_command` (Reply slot), so the reply is always ready at the next `receive`
+  and `lost` cannot occur there; the rule exists for ESP's controller and any later transport.
+- **Security commands are deferred.** A peripheral's LE LTK Request, once validated, queues the
+  reply as the security command; `start_security` on a bonded central queues LE Enable Encryption.
+  At most one is queued per link: the controller raises one LTK Request per encryption start and
+  waits for its reply (Core v6.2 Vol 6 Part B §5.1.3.1). An outer pass, or `start_security`,
+  submits it when the slot is free and a credit is in hand. Until then a foreground command may
+  take the slot first; while security owns the slot, a foreground command waits in its nested
+  passes for the slot. The security outcome is reported once: to `secure` if it is waiting, else
+  as the error of the next outer `poll`. A non-zero outcome is reported only after the drain
+  (Reply slot), run by the reporter, so the disconnection or Encryption Change that explains it is
+  dispatched first. If the link ended before the report, `secure` gets `Disconnected` and `poll`
+  reports nothing. Disconnection drops a queued security command; a submitted one keeps the slot
+  until its reply or its deadline, as any command does.
+- **Packet classes.** Every packet is classified at dispatch, before it changes any state:
+  - *Malformed*: a length that differs from its event's (or a whole Number Of Completed Packets
+    event that does not add up), or a reserved value in a field the host acts on: a role other than
+    0 or 1, a peer address type above 1 (LE Connection Complete) or above 3 (LE Enhanced
+    Connection Complete), a handle above 0x0EFF, Encryption_Enabled other than 0x00 or 0x01, a
+    completed-packet count above the packets outstanding, ACL flags the reassembler does not
+    accept. Each event is validated whole before its first write: every Number Of Completed Packets
+    entry is checked before any credit is restored, and an LE Connection Complete's role, address
+    type and handle before the handle is installed or any counter moves.
+  - *Unexpected*: well formed, but no operation owns it: a reply for an opcode neither in the slot
+    nor in `lost`, a central LE Connection Complete matching no initiation, a second link while one
+    is up, an ATT response with no request pending.
+  - *Fatal*: a Hardware Error event of valid length (one Hardware_Code octet, Vol 4 Part E
+    §7.7.16), and transport failure: a `receive` error other than `Timeout`, a `send_acl` or
+    `send_command` error other than `Busy` and `Timeout`.
+  - *Local*: a bond-store error, `NoBuffer` (an outbox full), `CryptoFailed` from the Session.
+    These arise while a valid packet is handled; the packet's state change completes first (the
+    handle installed, the Session updated), and then the error propagates.
+
+  Malformed and unexpected packets are skipped with no state change in every wait inside an entry
+  point and in the drain, which keep going until their own end. `Host.poll` called by the app
+  returns `InvalidPacket` for them, after the skip, and the next call carries on. Fatal and local
+  errors end every wait and the drain, and reach the caller as themselves, never as
+  `CommandFailed`. The host changes no state on a Hardware Error; the app's recovery is
+  `initialize`.
+- **The SMP timer is bound to submission.** Core v6.2 Vol 3 Part H §3.4 resets the timer "when an
+  L2CAP SMP command is queued for transmission"; this host reads that as the transport accepting
+  the PDU's last fragment, judged by the clock read right after `send_acl` returns success. If that
+  reading is past the deadline, the procedure has expired and the PDU earns no reset. A delayed
+  return after a timely acceptance therefore counts as late, the conservative side: the transport
+  gives no acceptance time, and ESP's `send_acl` copies the packet before handing it to the
+  controller (`bluetooth.zig`), so the handoff can come well after the call began. On reception
+  the timer is reset only for Security Request, Pairing Request and Keypress Notification. The
+  Session arms it when it starts, before its first PDU is submitted, so an initial request that
+  never gets a credit ends the procedure after 30 s like any other. Expiry is decided by
+  `Session.tick`, which every pass runs first and the flush runs before taking an SMP PDU, so the
+  Session records `timed_out` before anything is dropped. Expiry then drops `Session.queue` only:
+  `Host.tx` and the link stay, and ATT goes on. An SMP SDU already in progress is completed, since
+  its first fragment is already on the link; its late acceptance is not credited (Open questions).
+- **Correlation.** A command's reply is matched by opcode to the slot (above). A connection event
+  is matched by role, peer address and handle, after the event is validated:
+  - LE Connection Complete or LE Enhanced Connection Complete with role central, status 0, and the
+    initiation's peer address type and address completes the initiation. A failure carries no
+    usable role or peer address and goes to the initiator, as the spec says it does (Vol 4 Part E
+    §7.7.65.1). Status 0x3C (Advertising Timeout) is the exception: it ends advertising, not an
+    initiation.
+  - A peripheral completion never satisfies a central request. It keeps its own handle and
+    increments `peripheral_connections`, but only after validation. In LE Enhanced Connection
+    Complete, peer address types 2 and 3 are resolved identity addresses (§7.7.65.10): the link is
+    accepted, but no Session is created and `start_security` returns `Unsupported`.
+  - Recovery after Create Connection Cancel fails with 0x0C (Command Disallowed) is success only if
+    the drain completed this initiation, in the current connection epoch with the handle it
+    installed. A peripheral link interleaved in the drain does not count.
+  - Set Advertising Enable reads `peripheral_connections` before it is submitted. A non-zero status
+    is the advertising-stop race only if the counter moved during the operation; a link that also
+    disconnected within the drain still counts. Then enable returns `Busy` and disable returns
+    success; any other non-zero status returns `CommandFailed`.
+  - `disconnect` returns success on a non-zero status when the drained events ended the link it
+    targeted (its connection epoch changed).
+- **Link end and reset.** A Disconnection Complete with status 0 for the current handle ends every
+  operation bound to the link. It clears the Session with its queue, `Host.tx`, the SDU in
+  progress, any queued security command and the LTK request. It restores the ACL credits to the
+  controller's buffer count, since the controller frees an ended link's unacknowledged packets
+  (Vol 4 Part E §4.3). It leaves the command slot alone: a submitted command keeps it until its
+  reply or deadline. A non-zero status changes nothing, and the link stays (§7.7.5). `initialize`'s
+  Reset ends everything, the slot and `lost` included, when its Command Complete arrives.
+
+Prior art. Zephyr's host (`subsys/bluetooth/host/`, read for behavior):
+- `hci_core.c` checks each event's minimum length before its handler runs; this design checks
+  exact lengths and reserved values as well.
+- `hci_core.c` times out a command after 10 s and then treats the transport as broken, where this
+  design keeps the host usable through `lost`.
+- `hci_core.c`'s `find_pending_connect` matches a completion by role and peer address, as here.
+- `hci_core.c` only logs a Hardware Error; the ruling here propagates it.
+- `smp.c` resets its timer after a PDU is handed to L2CAP, and sends Identity Information before
+  Identity Address Information on one FIFO.
+- `conn.c` keeps one buffer's fragments contiguous.
+
+trouble (`host/src/command.rs`, `connection_manager.rs`, `security_manager/mod.rs`):
+- one active command at a time;
+- an outbound queue drained by a transmit task;
+- on SMP timeout, no more SMP is sent while the link stays.
+
+Its security manager resets the timer after every handled PDU, which is looser than §3.4 and is
+not reused. In-tree: [ieee802154.md](ieee802154.md), "One terminal per operation", the same rule
+for radio operations; [esp-wifi-handle.md](esp-wifi-handle.md), whose `deinit` returns `Timeout`
+and keeps everything while a connect it admitted is still in flight.
+
 ## Design tables
 
 ### 1. Phases (`Ble` handle)
@@ -757,6 +950,27 @@ This is the Zig form of nrf-mpsl's `Peripherals` ownership struct.
 | `init_failed` | nothing: MPSL refused its parameters; MPSL lines and SWI5 disabled and unpended before the phase is set; `hal.time` not started; RNG line never enabled | `Ble.init` returning `MpslInit` | reset only | foreground |
 | `failed` | MPSL running; the SDC refused its sequence; entropy pool filling | `Ble.enable` error | reset only | foreground |
 | `faulted` | interrupts off, chip resetting. Not a stored value: nothing writes `phase` (it keeps its last value); this is the state from the moment interrupts are disabled until the reset | the library disabling interrupts before its MPSL assert or SDC fault handler, or the glue's reset path setting PRIMASK (refused resource, unexpected ECB interrupt, entropy deadline in `rand_poll`, `mpsl_init` reporting MPSL already initialized, a non-zero latency return, a handler or callback finding `owner` null) | reset | none (no write to `phase`) |
+
+Host operations (Host operation ownership). Every operation also ends at `initialize`'s Reset; the
+table lists the other ends.
+
+| Operation | Phase | Entered by | Left by | Owner |
+| --- | --- | --- | --- | --- |
+| SMP PDU | `queued` (`Session.queue`) | the Session queueing it: `start`, `receive`, a job's end, key distribution, `abort`'s Pairing Failed | first fragment accepted: `sending`, or `submitted` for a one-fragment PDU; SMP timeout, Session end or disconnection: dropped | Session |
+| SMP PDU, L2CAP frame | `sending` (`tx_current`, offset) | first fragment accepted for a frame longer than one fragment | last fragment accepted: `submitted`; disconnection: dropped. SMP timeout does not end it | Host (flush) |
+| SMP PDU | `submitted` | last fragment accepted; `Session.sent(opcode, now)` with the clock read after `send_acl` returned | terminal | controller |
+| L2CAP frame | `queued` (`Host.tx`) | `send_frame` (ATT response, notification, request; Pairing Not Supported without a Session) | first fragment accepted; disconnection: dropped | Host |
+| security command | `queued` (`security_command`) | a validated LE LTK Request (peripheral); `start_security` on a bonded central | submitted by an outer pass or `start_security`; disconnection or the Session's end: dropped, no outcome | Host, for the Session |
+| security command | `submitted` | submission with the slot free and a credit in hand | its Command Status or Complete: slot freed, outcome stored; reply deadline: opcode to `lost`, outcome `Timeout` | command slot |
+| security outcome | `owed` (`security_outcome`) | the security command's reply or deadline | reported once, after the drain if non-zero, to `secure`'s wait or the next outer `poll`; disconnection: `secure` gets `Disconnected`, `poll` nothing | Host |
+| foreground command | `waiting` | an entry point calling `command` | slot free and a credit in hand: `submitted`; its deadline: `Timeout`, unsent | the entry point's wait |
+| command slot | `free` | start; a reply read or routed; a reply deadline | a submission | none |
+| command slot | `submitted` (owner, opcode, deadline) | `send_command` success | reply with its opcode: security owner, `free`; foreground owner, `replied`; deadline: `free`, opcode to `lost` | foreground entry point or security |
+| command slot | `replied` | the foreground owner's reply | the owner reads it, drains first on a non-zero status: `free` | foreground entry point |
+| lost opcode | in `lost` | a reply deadline | a late reply with that opcode (credits updated, reply dropped); Reset's Command Complete | none |
+| initiation | `sent` | LE Create Connection's Command Status 0 | matching central completion: `connected`; failure: `failed`; `connect_*` deadline: `cancelling` | `connect_*` |
+| initiation | `cancelling` | Create Connection Cancel submitted | Cancel success and the completion with its status: `failed`; Cancel 0x0C: the drain decides (`connected` only for this initiation's own completion) | `connect_*` |
+| advertising change | `submitted` | Set Advertising Enable submitted, `peripheral_connections` read | reply 0: done; non-zero: drain, then race (counter moved) or `CommandFailed` | `resume_advertising`, `stop_advertising`, `advertise*` |
 
 ### 2. Ownership
 
@@ -781,6 +995,24 @@ the Session's hold in the last two rows.
 | `pool` | SDC after `sdc_enable` | SDC | owned by the SDC for the boot |
 | provider job (`crypto.zig`: kind, `p256_job.zig` state, scalar, draw deadline, last unit kind; on the C6, `smp_hardware.zig`'s `Provider`: kind, private key, peer point) | `start_fn`, `step_fn`, `cancel_fn` | `step_fn`; `last_unit` (nRF) | foreground only; one job at a time, in the caller-owned provider on both ports; wiped when it ends, fails or is cancelled |
 | `Session.held` (host, one PDU) | `receive` while the Session is in `key_pair` or `dhkey` (hold); the job's end (replay and clear); `erase_secrets` (wipe) | the replay | foreground only; at most one PDU |
+
+The host's operation fields (Host operation ownership), all in `Host` or its Session, all
+foreground only:
+
+| Field | Written by | Read by | Guard |
+| --- | --- | --- | --- |
+| `Session.queue` | the Session (queue); the flush (remove the head once its first fragment is accepted); `Session.tick` on expiry and the Session's end (clear) | the flush | FIFO; nothing else removes a PDU |
+| `Session.deadline` | `Session.start` (arm); `Session.sent` (reset, only when not past it); `receive` of Security Request, Pairing Request or Keypress Notification (reset) | `Session.tick` | expiry is recorded (`timed_out`) before any PDU is dropped |
+| `Host.tx` | `send_frame` (append; `NoBuffer` when full); the flush (remove the head once its first fragment is accepted); Disconnection Complete (clear) | the flush | FIFO; an SMP timeout never touches it |
+| `tx_current` (frame, offset) | the flush (set at the first fragment, advance per fragment, clear at the last); Disconnection Complete (clear) | the flush | while set, no other frame starts |
+| `acl_credits` | the flush (take one per fragment, restore on `Busy` or `Timeout`); Number Of Completed Packets (restore, after the whole event is validated); Disconnection Complete (back to the buffer count); `initialize` | the flush | never above the buffer count |
+| `command_credits` | every valid Command Complete or Command Status (set from Num_HCI_Command_Packets); submission (take one) | submission | no command without one, Reset included |
+| command slot (owner, opcode, deadline, reply) | submission (set); its reply (store for a foreground owner, route for security); the owner's read; its deadline (free) | the owning entry point's wait; dispatch (match by opcode) | one command in flight; a foreground wait never reads a security reply |
+| `lost` (opcodes) | a reply deadline (add); a late reply with that opcode (remove); Reset's Command Complete (clear) | dispatch; submission (`Busy` for a same-opcode command, Reset excepted) | at most one entry per opcode |
+| `security_command` | a validated LE LTK Request; `start_security` (bonded central); submission (clear); Disconnection Complete and the Session's end (clear) | `service_security` | at most one per link |
+| `security_outcome` | dispatch of the security command's reply; its deadline | `secure`'s wait; the next outer `poll` | read once; cleared with the link |
+| `initiation` | `connect_*` (set at its Command Status 0); a validated central completion that matches it; its failure; `connect_*`'s end (clear) | dispatch; `connect_*` | matched by role, peer address type and address |
+| `peripheral_connections` | a validated peripheral LE Connection Complete with status 0 (increment) | Set Advertising Enable (before submission and after the drain) | moves only after the event is validated |
 
 The fields an interrupt shares with the foreground are `owner` (read only by handlers),
 `low_priority_pending` and `low_priority_pended_at`, the entropy ring with its two counters and the
@@ -812,6 +1044,50 @@ in the same column.
 | MPSL assert | before `Ble.init`: impossible. During it, from step 4: reset | reset | reset | impossible (MPSL not running) | reset | n/a (already resetting) | n/a |
 | SDC fault | impossible (SDC not initialized) | possible only during `Ble.enable`: reset | reset | impossible | reset | n/a (already resetting) | n/a |
 | any routed handler or callback finding `owner` null | impossible by the order (`owner` is set at step 0, before any line is enabled); reset if it happens | same | same | same | same | impossible (PRIMASK set) | n/a |
+
+Host: each packet's class (Host operation ownership, Packet classes). Validation runs before any
+write; a skipped packet changes nothing.
+
+| Packet | Malformed (skipped) when | Unexpected (skipped) when | Otherwise |
+| --- | --- | --- | --- |
+| Command Complete, Command Status (§7.7.14, §7.7.15) | shorter than its fixed part | its opcode is neither 0x0000, the slot's, nor in `lost` | credits set, then the opcode's cell in the table below |
+| Number Of Completed Packets (§7.7.19) | its length disagrees with Num_Handles, or a count exceeds the packets outstanding for its handle | a handle that is not the current link | every entry applied, then a flush |
+| LE Connection Complete (§7.7.65.1), LE Enhanced Connection Complete (§7.7.65.10) | wrong length; with status 0: handle above 0x0EFF, role not 0 or 1, peer address type above 1 (legacy) or above 3 (enhanced) | status 0 and central role with no matching initiation; a second link while one is up | Correlation; then the handle is installed and, for a peripheral, `peripheral_connections` moves |
+| Disconnection Complete (§7.7.5) | wrong length | a handle that is not the current link | status 0: Link end; non-zero: nothing |
+| Encryption Change (§7.7.8), Encryption Key Refresh Complete (§7.7.39) | wrong length; Encryption_Enabled other than 0x00 or 0x01 | a handle that is not the current link | the Session's `encryption_changed` |
+| LE LTK Request (§7.7.65.5) | wrong length | a handle that is not the current link; no Session | the security command queued |
+| Hardware Error (§7.7.16) | a length other than one octet | never | fatal: returned from every wait |
+| ACL data | header length disagrees with the packet; a continuation with no start; an SDU longer than the reassembly buffer. A start while reassembling is the one ACL case with a state change: the partial SDU is discarded as malformed and the new start begins the next SDU, so the receiver never sticks | a handle that is not the current link; an unknown channel | ATT, SMP or signaling handler |
+| any other event | its own length check | an event the host does not handle | as today |
+
+Host: events × the command slot. Columns are the slot's phases and `lost`.
+
+| Event | `free` | `submitted`, foreground | `submitted`, security | `replied` | opcode in `lost` |
+| --- | --- | --- | --- | --- | --- |
+| Command Complete or Status with the slot's opcode | n/a: unexpected (no slot opcode) | stored: `replied` | slot `free`, outcome stored (a non-zero status means no later event follows, §4.5) | unexpected: credits set, skipped | n/a (column is a different opcode) |
+| Command Complete or Status with a lost opcode | removed from `lost`, dropped | same | same | same | removed from `lost`, dropped |
+| Command Complete or Status, opcode 0x0000 | credits set | credits set | credits set | credits set | credits set |
+| reply deadline passes | n/a | opcode to `lost`, slot `free`; the entry point returns `Timeout` | opcode to `lost`, slot `free`; outcome `Timeout` | n/a (the owner holds the reply) | n/a |
+| Disconnection Complete | Link end; slot unchanged | Link end; slot kept until reply or deadline | Link end; slot kept; the outcome is discarded when it comes | Link end; the owner still reads its reply | Link end; `lost` unchanged |
+| Hardware Error, valid | returned by the pass | returned to the waiting entry point; slot kept | returned by the pass; slot kept | returned to the owner | returned by the pass |
+| Reset's Command Complete | `initialize` ends every operation | n/a (Reset is the foreground command here) | n/a (Reset waits for the slot) | n/a | `lost` emptied |
+| malformed or unexpected packet | skipped; `poll` returns `InvalidPacket` | skipped, the wait goes on | skipped | skipped | skipped |
+
+Host: events × link-bound operations.
+
+| Event | SMP PDU `queued` | L2CAP frame `queued` | `sending` | security command `queued` | initiation `sent` or `cancelling` | advertising change `submitted` |
+| --- | --- | --- | --- | --- | --- | --- |
+| Number Of Completed Packets, valid | sent by the next flush with credit | sent after `Session.queue` is empty | continued | unchanged | unchanged | unchanged |
+| LE Connection Complete, central, status 0, initiation's peer | n/a (no link yet) | n/a | n/a | n/a | `connected`; handle installed | unchanged (a central link does not stop advertising) |
+| LE Connection Complete, peripheral, status 0 | n/a (no link yet) | n/a | n/a | n/a | unchanged; a central request is never satisfied | `peripheral_connections` moved: the race, even if the link ends in the drain |
+| LE Connection Complete, failure | n/a | n/a | n/a | n/a | `failed` (0x3C excepted: advertising's) | unchanged |
+| Disconnection Complete, status 0, current handle | dropped with the Session | dropped | dropped | dropped | n/a (no link) | unchanged |
+| Disconnection Complete, non-zero status | unchanged | unchanged | unchanged | unchanged | unchanged | unchanged |
+| SMP timeout (`Session.tick`) | dropped after `timed_out` is recorded | kept | completed; not credited | kept (it is the link's, not the procedure's) | n/a | n/a |
+| `send_acl` `Busy` or `Timeout` | head kept, credit restored | same | offset kept, credit restored | n/a | n/a | n/a |
+| `send_acl` other error | head kept; transport failure returned | same | offset kept; returned | n/a | n/a | n/a |
+| Hardware Error, valid | kept; returned | kept; returned | kept; returned | kept; returned | kept; returned | kept; returned |
+| malformed or unexpected packet | unchanged | unchanged | unchanged | unchanged | unchanged | unchanged |
 
 ### 4. Entry points × phases
 
@@ -861,6 +1137,34 @@ providers. The C6 provider's jobs end in their first step, so on the C6 a job st
 | `secure`, `start_security` | `Busy` | same |
 | `configure_security` | `Busy` (connected, today's rule) | same |
 
+Host entry points × the command slot (Host operation ownership). Entry points are not re-entrant:
+the `submitted`, foreground and `replied` columns are reached only from a callback (an
+advertisement or ATT diagnostic callback) running inside another entry point's pass.
+
+| Call | `free` | `submitted`, security | `submitted`, foreground, or `replied` | its own opcode in `lost` |
+| --- | --- | --- | --- | --- |
+| `Host.poll` (outer pass) | run: job unit, tick, `service_security` (submits a queued security command with a credit), flush, receive, dispatch, flush; returns a security outcome owed, `InvalidPacket` for a skipped packet, fatal and local errors | same, without submitting | `Busy` from a callback | n/a (sends no foreground command) |
+| nested pass (inside an entry point's wait) | run: tick, flush, receive, dispatch, flush; no job unit, no security submission; skipped packets do not end the wait | same | n/a (it is that entry point's wait) | n/a |
+| `start_security` | run one step (Entry points, security work, below) | same; a security command it queues waits for the slot | `Busy` from a callback | n/a |
+| `secure` | `start_security`, then outer passes until the outcome | same | `Busy` from a callback | n/a |
+| a foreground command (`scan`, `advertise*`, `configure_advertising`, `set_advertising_*`, `connect_*`, `disconnect`) | wait for a credit, then submit and wait for the reply in nested passes; `Timeout` past its deadline, unsent or lost | wait in nested passes for the slot; the security reply is routed, never returned here; `Timeout` past its deadline, unsent | `Busy` | `Busy`, unsent |
+| `initialize` (Reset first) | as a foreground command | same | `Busy` | sent with a credit; its Command Complete empties `lost` |
+| `connect_*` cancel path | Create Connection Cancel as a foreground command; on 0x0C the drain, then `connected` only for this initiation's own completion | same | `Busy` | `Busy`, and the initiation ends `failed` with `Timeout` |
+| `stop_advertising`, `resume_advertising` | snapshot `peripheral_connections`, submit, then Correlation's race rule | same | `Busy` | `Busy`, unsent |
+| `notify` | queue the notification, then nested passes until its first fragment is accepted; `false` if the link, subscription or permission ends first; `Timeout` past its deadline | same | `Busy` from a callback | n/a |
+| `tick` (peripheral notifications) | queue the notification and flush once; never waits | same | same | n/a |
+| ATT exchange (`read`, `write`, `discover`, `subscribe`) | queue the request, nested passes until the response; existing ATT rules | same | `Busy` from a callback | n/a |
+
+Host entry points × security work. A Session exists only with a link, `configure_security`, and a
+peer that is not a resolved identity (Correlation).
+
+| Call | no Session | `idle`, nothing queued | initial request `queued` | pairing in progress (request submitted, job, exchange) | security command `queued` or `submitted` | `complete`, encrypted | `failed` | `timed_out` |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| `start_security` | `Unsupported` | central bonded: queue LE Enable Encryption; otherwise `Session.start` queues the request; then one non-blocking step (tick, `service_security`, flush); success | `Busy` | `Busy` | `Busy` | success | `Busy` (one pairing per connection, as today) | `Timeout` |
+| `secure` | `Unsupported` | as `start_security`, then outer passes until encrypted (success), Pairing Failed (`SecurityFailed`), `timed_out` (`Timeout`), the outcome's error, or the link's end (`Disconnected`) | `Busy` | `Busy` | `Busy` | success | `Busy` | `Timeout` |
+| `Host.poll` | as the slot table | as the slot table | flush sends it when a credit is in hand | the job unit, flush and dispatch | submits a queued command with the slot free and a credit; reports a stored outcome once | as the slot table | as the slot table | as the slot table |
+| `disconnect` | as a foreground command | same | same; the queued request ends with the link | same | same; a queued command ends with the link, a submitted one keeps the slot and its reply is never `disconnect`'s | same | same | same |
+
 ### 5. Timing budget
 
 A P-256 unit and both entropy wait rows are blocks of `service` and of every other foreground
@@ -877,13 +1181,18 @@ poller; a whole P-256 job is not.
 | Worst time per unit kind, in the gate | reported per unit kind by the gate's wrapper; includes MPSL's preempting handlers, whose time per connection event is unpublished (unverified) | gate report | the split rule: a kind whose worst gate step reads above 1 ms − 32 µs is split |
 | Job run time back to back, MPSL off | key pair about 226 ms, DH about 235 ms: the self-test's wall time from a job's first unit to its last, two `hal.time` reads per unit included, averaged over its three jobs of each kind | `selftest_p256` | SMP timer row (back-to-back polling) |
 | Job wall time | the back-to-back run time plus the poll passes between units; the passes are unmeasured, and the gate reports each job's wall time | gate report | none (no deadline depends on it beyond the SMP timer) |
-| SMP timer | 30 s per procedure; reset when a side queues an SMP command, and on reception only for Security Request and Pairing Request (and, should, Keypress Notification). With both sides on this host, the longest stretch in which a side queues nothing is the initiator's, at most 1077 units (the responder's key pair and DH, then its own DH); the responder's is at most 714 of its own units. Draw steps that found too few bytes add at most the 63.5 ms draw deadline plus one pass per key-pair job. User time (a passkey still being entered) adds to the stretch | Core v6.2 Vol 3 Part H §3.4 | the app's `poll` passes at most 13 ms apart while pairing: 1077 units in about 14 s, under half the timer, leaving about 16 s for user time |
+| SMP timer | 30 s per procedure; reset when a side queues an SMP command (here: when the transport accepts it, SMP submission time row), and on reception only for Security Request and Pairing Request (and, should, Keypress Notification). With both sides on this host, the longest stretch in which a side queues nothing is the initiator's, at most 1077 units (the responder's key pair and DH, then its own DH); the responder's is at most 714 of its own units. Draw steps that found too few bytes add at most the 63.5 ms draw deadline plus one pass per key-pair job. User time (a passkey still being entered) adds to the stretch | Core v6.2 Vol 3 Part H §3.4 | the app's `poll` passes at most 13 ms apart while pairing: 1077 units in about 14 s, under half the timer, leaving about 16 s for user time |
 | Gate thresholds | gap: reading at most 2 ms − 32 µs; step: at most 1 ms − 32 µs; control's gap: at least 100 ms + 32 µs; the gaps are each repetition's longest over its window, LE Connection Complete to the app's own `disconnect` (or to the reported Disconnection Complete, if the link drops first) | the quantum row | pairing gate |
 | Gate connection interval | 7.5 ms, the shortest baseline (BCV) value; Shorter Connection Intervals not enabled | Core v6.2 Vol 6 Part B §4.5.1, §4.6.50; `sdc.h` | pairing gate |
 | Gate supervision timeout | 100 ms, the minimum; must exceed (1 + latency) × interval × 2 | Core v6.2 Vol 6 Part B §4.5.2 | pairing gate; `ConnectionParameters` check |
 | Gate repetitions | ten pairings per run, plus one control repetition (the whole job in one `step_fn`), outside the ten's checks | design choice | pairing gate |
 | Gate hold before `disconnect` | 200 ms after encryption, two supervision timeouts, still polling | design choice from the supervision timeout row | pairing gate: a link lost late in the pairing shows before the app's own Disconnect |
-| Drain before `CommandFailed` | until `Timeout`, at most `procedure_timeout_ms` | `host.zig` | Reply slot |
+| Drain before `CommandFailed` | until `Timeout`, at most `procedure_timeout_ms`; malformed and unexpected packets do not end it | `host.zig` | Reply slot; for a security command, run by the reporter of its outcome |
+| Command reply deadline | `procedure_timeout_ms` from submission; past it the opcode goes to `lost` | design choice: the host's existing procedure bound; Zephyr waits 10 s and then treats the transport as broken (`hci_core.c`) | the command slot |
+| Foreground wait for the slot and a credit | `procedure_timeout_ms` from the call; past it `Timeout`, unsent | `host.zig` | foreground commands while security owns the slot or no credit is in hand |
+| Security command submission | the first outer pass, or `start_security`, with the slot free and a credit; no deadline of its own, as the command ends with its link | design choice | `service_security` |
+| SMP submission time | the clock read right after `send_acl` returns success for a PDU's last fragment; past the deadline it earns no reset | Core v6.2 Vol 3 Part H §3.4; the reading point is a design choice, as the transport reports no acceptance time | `Session.sent` |
+| `notify` wait | until its frame's first fragment is accepted, at most `procedure_timeout_ms` | `host.zig` | `notify` |
 | Priority of RADIO, RTC0, TIMER0 | 0, unshared | `mpsl.h`, `mpsl.rst` | `Ble.init` |
 | Priority of ECB | 0; vector resets | `mpsl.rst` (reserved list) | `Ble.init` |
 | Priority of POWER_CLOCK and SWI5 | 6 (must be below 0) | `mpsl.rst` | `Ble.init` |
@@ -924,6 +1233,24 @@ The synthesized LF source is not offered.
 | Vol 3 Part H §3.4 | The SMP timer keeps running during a job; on expiry the procedure fails | `smp: an SMP timeout during a job cancels it and ends timed_out` |
 | none (the job's correctness) | The sliced multiplication equals `std`'s | `p256_job: equals P256.mul for random and edge scalars`, `p256_job: every scalar runs the same unit sequence` |
 | `smp.zig` design (one procedure per connection), not a spec rule; Vol 3 Part H §3.4 requires a new physical link only after an SMP timeout | One pairing per connection | `smp: a second Pairing Request on one connection is refused and starts no job` |
+| Vol 3 Part H §3.4 (reset on queueing) | The timer resets when the transport accepts each SMP PDU kind, judged by the clock after `send_acl` returns; a PDU whose send returns past the deadline earns no reset and the procedure has expired | `host: each SMP PDU kind resets the timer at its submission`, `host: a PDU accepted before the deadline whose send returns after it expires the procedure`, `host: a PDU whose send returns before the deadline renews it` |
+| Vol 3 Part H §3.4 (reset on reception) | Only Security Request, Pairing Request and Keypress Notification reset the timer on reception | `smp: received pairing response, public key, confirm, random and DHKey check do not extend the timer` |
+| Vol 3 Part H §3.4 (expiry) | After expiry no SMP PDU is submitted; only the Session's queue is dropped, after `timed_out` is recorded; other channels go on | `host: credit after the SMP deadline fails with Timeout and sends nothing`, `host: an ATT response queued behind an SMP PDU survives both timeout paths` |
+| Vol 3 Part H §3.6.1 | Keys go out in the specified order; identity distribution completes, and the bond is saved, only after both identity PDUs are submitted | `host: identity address information is never submitted before identity information`, `host: a failed identity information send keeps it queued and saves no bond` |
+| Vol 4 Part E §4.4 | Every Command Complete and Command Status sets the credit count, opcode 0x0000 included; no command, Reset included, is sent without a credit | `host: every command complete and status sets the credits`, `host: no command is sent without a credit` |
+| Vol 4 Part E §4.5 | A non-zero Command Status ends the command: no completion event is awaited | `host: a failed status frees the slot and drains before its outcome` |
+| Vol 4 Part E §4.3 | Disconnection Complete frees the link's unacknowledged ACL buffers: credits back to the buffer count, the link's frames dropped | `host: disconnection restores ACL credits and drops only the link's frames` |
+| Vol 4 Part E §5.4.2 | One SDU's continuation fragments follow its start with no other frame between, across passes and transient send failures | `host: a frame's fragments stay contiguous across passes, Busy and Timeout` |
+| Vol 4 Part E §7.3.2 | After Reset, no other command before its Command Complete; that Command Complete ends every command before it | `host: reset is sent past lost opcodes and empties them` |
+| Vol 4 Part E §7.7.16 | Hardware Error has exactly one Hardware_Code octet: other lengths are skipped, a valid one returns `HardwareError` from every wait, the drain included | `host: hardware error of the wrong length is skipped`, `host: a valid hardware error ends the drain and every wait as HardwareError` |
+| Vol 4 Part E §7.7.19 | Number Of Completed Packets is validated whole (length, handles, counts) before any credit moves | `host: a number of completed packets event with one bad entry changes no credit` |
+| Vol 4 Part E §7.7.5 | A non-zero Disconnection Complete status leaves the link | `host: a failed disconnection complete leaves the link and its operations` |
+| Vol 4 Part E §7.7.8 | Encryption_Enabled other than 0x00 and 0x01 is not an LE value (0x02 is BR/EDR, the rest reserved): skipped | `host: encryption change with a reserved value is skipped` |
+| Vol 4 Part E §7.7.65.1, §7.7.65.10 | Role, peer address type (0–1 legacy, 0–3 enhanced) and handle (at most 0x0EFF) are validated before any state changes; types 2 and 3 get no Session | `host: connection complete with a reserved role, address type or handle changes no state`, for both variants; `host: a resolved identity link has no Session and start_security is Unsupported` |
+| Vol 4 Part E §7.7.65.1 | A completion satisfies a request only with the requested role and peer; a peripheral link never satisfies a central request | `host: recovery after a disallowed cancel matches the central completion for the requested peer`, for `connect_address` and `connect_named` and both variants |
+| none (host design: drain classification) | Malformed and unexpected packets never end a wait or the drain; fatal and local errors end both as themselves | `host: an intervening malformed packet does not end the drain`, for every reply-reorder member in the status-first order; `host: bond-store error, NoBuffer and transport failure end the drain as themselves` |
+| none (host design: advertising race) | A non-zero Set Advertising Enable status is the race only if a peripheral link completed during the operation | `host: advertising enable and disable in both orders, with and without a racing link, and with connect then disconnect in the drain` |
+| none (host design: ownership) | Deferred work survives passes that cannot progress and goes out once; the security outcome reaches only `secure` or `poll`; a lost reply never blocks another opcode | `host: start_security returns without waiting on every path with zero credit`, `host: zero ACL credit then credit on a later poll sends the request once`, `host: bonded central with no command credit, then with Command Status delayed, encrypts once`, `host: a transient send failure re-sends the request`, `host: a peer Security Request's Pairing Request survives a credit wait`, `host: disconnect during a security command gets its own reply`, `host: a lost command reply does not block reset or other opcodes` |
 
 ### 7. Interface consumer traces
 
@@ -935,13 +1262,17 @@ Features, which NCS synthesizes, `hci_internal.c`); that is its own issue.
 
 | Consumer call | Interface call | When |
 | --- | --- | --- |
-| `Host.command` (every HCI command) | `send_command` | one at a time, after the previous reply |
+| `Host.command` (every foreground HCI command), `service_security` (the security command) | `send_command` | one at a time, with a command credit and the slot free (Host operation ownership) |
 | `Host.poll`, and `Host.wait` through it | `receive(timeout)` | every blocking host call's wait |
-| the drain before `CommandFailed` (Reply slot) | `receive(0)` until `Timeout` or its deadline | after a non-zero command status |
-| `Host.send_frame` (ATT and SMP frames) | `send_acl` | with an ACL credit in hand |
-| `Host.now` (every deadline) | the clock | before and after each wait |
+| the drain before `CommandFailed` (Reply slot) | `receive(0)` until `Timeout` or its deadline | after a non-zero command status, or before a non-zero security outcome is reported |
+| the flush (SMP PDUs from `Session.queue`, other frames from `Host.tx`) | `send_acl` | with an ACL credit in hand, never waiting for one; `Busy` and `Timeout` keep the frame and restore the credit |
+| `Host.now` (every deadline) | the clock | before and after each wait; right after `send_acl` returns, for the SMP timer |
 
-- **Correlation:** one command in flight; the reply is matched by opcode.
+- **Correlation:** one command in flight; the reply is matched by opcode to the slot. A reply for
+  a lost opcode updates the credits and is dropped; a security command's reply goes to the
+  security outcome, never to a foreground wait (Host operation ownership).
+- **Failed sends:** a `send_command` or `send_acl` that returns an error consumes no credit and
+  sends nothing; `Busy` and `Timeout` are transient, any other error is a transport failure.
 - **Buffer lifetime:** `send_*` copies before returning; `receive` returns the packet by value.
 - **Event completeness and order:** every controller event and ACL packet is delivered. A command
   reply comes ahead of earlier-queued controller packets (nRF; see Reply slot); everything else is
@@ -1146,7 +1477,14 @@ injections), so a test cannot pass with its interleaving skipped.
   runs; and `host: poll runs one job step per pass and none in a nested poll`.
 - `start_security`: `host: start_security returns after one SMP pass, and secure equals
   start_security plus its wait` (the same results for every refusal, the Session started, one
-  pass of the SMP queue, no wait for encryption).
+  non-blocking step, no wait for credit, Command Status or encryption).
+- Host operation ownership: `host` and `smp` host tests for every cell of the host tables (Phases,
+  Host operations; Events × phases, Host; Entry points × phases, Host) and every host row of Spec
+  rules. The fake transport withholds ACL and command credits, delays Command Status, returns
+  `Busy`, `Timeout` or another error from `send_acl`, advances the clock between a send's
+  acceptance and its return, and injects malformed, reserved-value and unexpected packets ahead
+  of the events a wait or drain is waiting for; each test asserts the fake delivered its
+  injection at the chosen point.
 - Init failure: host tests for `AlreadyInitialized` (nothing touched) and `MpslInit` (the five MPSL
   lines and SWI5 disabled and unpended before the phase becomes `init_failed`, the RNG line never
   enabled), and that `-NRF_EPERM` from `mpsl_init` resets without touching a line and a non-zero
@@ -1182,3 +1520,13 @@ injections), so a test cannot pass with its interleaving skipped.
   unpublished. With MPSL off the worst unit leaves 144 µs; the gate measures each unit kind with
   MPSL running, and a kind over the budget there is split (Slice budget).
 - 802.15.4 coexistence, as above, needs its own reviewed table changes.
+- An SMP SDU in progress when the SMP timer expires is completed, since its first fragment is on
+  the link; §3.4's "No further SMP commands shall be sent" could also be read as abandoning it,
+  which would leave the peer's reassembly with a partial SDU. Confirm the reading.
+- Whether the host should disconnect a link it does not track: a second link while one is up, or
+  a link whose LE Connection Complete was malformed and skipped (the controller holds a link the
+  host does not know). Zephyr disconnects links it refuses; this design only skips the event.
+- `lost` ends only on a late reply or Reset. Whether it should also end on a timer, letting a
+  same-opcode command through at the risk of a late reply matching it, is open.
+- Whether the advertising race should require status 0x0C (Command Disallowed) as well as a
+  peripheral link during the operation.
