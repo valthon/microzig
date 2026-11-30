@@ -1628,6 +1628,9 @@ pub const Host = struct {
         return response;
     }
     pub fn read(self: *Host, handle: u16, out: []u8) Error!usize {
+        // ATT reserves handle 0x0000: refuse it unsent instead of waiting on
+        // a reply the completion validator cannot accept.
+        if (handle == 0) return error.InvalidParameters;
         const response = try self.request(&.{ 0x0a, @truncate(handle), @truncate(handle >> 8) }, null);
         const len = @as(usize, response.len) - 1;
         if (len > out.len) return error.NoBuffer;
@@ -1635,6 +1638,7 @@ pub const Host = struct {
         return len;
     }
     pub fn write(self: *Host, handle: u16, value: []const u8, without_response: bool) Error!void {
+        if (handle == 0) return error.InvalidParameters;
         if (value.len > 20) return error.Unsupported;
         var pdu: [23]u8 = undefined;
         pdu[0] = if (without_response) 0x52 else 0x12;
@@ -2077,6 +2081,10 @@ test "protected read decodes the server's unencrypted refusal, then permits encr
     fixture.att_server.?.encrypted = true;
     try std.testing.expectEqual(@as(usize, 0), try host.read(gatt.value_handle, &out));
     try std.testing.expectEqual(@as(u8, 0), host.last_att_error);
+    // Handle zero is refused unsent: the trace panics on any other request.
+    try std.testing.expectError(error.InvalidParameters, host.read(0, &out));
+    try std.testing.expectError(error.InvalidParameters, host.write(0, &.{1}, false));
+    try std.testing.expectError(error.InvalidParameters, host.write(0, &.{1}, true));
     try host.event(&.{ 8, 4, 0x06, 7, 0, 0 });
     try std.testing.expectEqual(@as(?u8, 0x06), host.last_encryption_status);
     try std.testing.expectEqual(@as(?u8, 0), host.last_encryption_enabled);
