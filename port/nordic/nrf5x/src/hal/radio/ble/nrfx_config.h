@@ -1,0 +1,7 @@
+#ifndef MICROZIG_NRFX_CONFIG_H
+#define MICROZIG_NRFX_CONFIG_H
+
+#define NRF52840_XXAA 1
+#define NRF_DECLARE_ONLY 1
+
+#endif

@@ -18,8 +18,14 @@ pub fn build(b: *std.Build) void {
         .target = b.graph.host,
         .imports = &.{.{ .name = "radio_interface", .module = radio_interface }},
     }) });
-    const test_step = b.step("test", "Run host tests and compile the application HAL test");
+    const test_step = b.step("test", "Run host tests, firmware compile-error checks and the application HAL compile test");
     test_step.dependOn(&b.addRunArtifact(selftest).step);
+    const gate_tests = b.addTest(.{ .root_module = b.createModule(.{
+        .root_source_file = b.path("src/selftest/ble_gate_window.zig"),
+        .target = b.graph.host,
+        .optimize = optimize,
+    }) });
+    test_step.dependOn(&b.addRunArtifact(gate_tests).step);
 
     const mz_dep = b.dependency("microzig", .{});
     const mb = MicroBuild.init(b, mz_dep) orelse return;
@@ -50,6 +56,28 @@ pub fn build(b: *std.Build) void {
     const microbit_v2 = mb.ports.nrf5x.boards.bbc.microbit_v2;
     const nice_nano = mb.ports.nrf5x.boards.nicekeyboards.nice_nano;
     const xiao_nrf52840_sense = mb.ports.nrf5x.boards.seeed.xiao_nrf52840_sense;
+
+    for ([_][]const u8{ "ble_without_target", "private_ble_bindings" }, [_][]const u8{
+        "no module named 'nrf_sdc' available within module 'hal'",
+        "'nrf_sdc' is not marked 'pub'",
+    }) |name, expected| {
+        const invalid = mb.add_firmware(.{
+            .name = name,
+            .target = xiao_nrf52840_sense,
+            .optimize = optimize,
+            .root_source_file = b.path(b.fmt("src/compile_error/{s}.zig", .{name})),
+        });
+        invalid.exe.expect_errors = .{ .contains = expected };
+        test_step.dependOn(&invalid.exe.step);
+    }
+
+    add_ble_ownership_tests(b, mb, test_step, xiao_nrf52840_sense, optimize);
+    const link_test = b.step("test-ble-link", "Check the nRF52840 BLE self-test ELF symbols");
+    const configure_link = b.option(bool, "configure-ble-link-test", "Resolve Nordic dependencies for test-ble-link") orelse false;
+    if (!configure_link) {
+        const missing_option = b.addFail("Run zig build test-ble-link -Dconfigure-ble-link-test=true");
+        link_test.dependOn(&missing_option.step);
+    }
 
     const available_examples = [_]Example{
         .{ .target = nrf52840_dongle, .name = "nrf52840_dongle_blinky", .file = "src/blinky.zig" },
@@ -94,13 +122,15 @@ pub fn build(b: *std.Build) void {
         .{ .target = xiao_nrf52840_sense, .name = "xiao_nrf52840_sense_selftest_sense", .file = "src/selftest/sense.zig" },
         .{ .target = xiao_nrf52840_sense, .name = "xiao_nrf52840_sense_selftest_ieee802154", .file = "src/selftest/ieee802154.zig" },
         .{ .target = xiao_nrf52840_sense, .name = "xiao_nrf52840_sense_selftest_ieee802154_passive", .file = "src/selftest/ieee802154_passive.zig" },
+        .{ .target = xiao_nrf52840_sense, .name = "xiao_nrf52840_sense_selftest_p256", .file = "src/selftest/p256.zig" },
+        .{ .target = xiao_nrf52840_sense, .name = "xiao_nrf52840_sense_selftest_ble", .file = "src/selftest/ble.zig", .with_ble = true },
+        .{ .target = xiao_nrf52840_sense, .name = "xiao_nrf52840_sense_selftest_ble_gate", .file = "src/selftest/ble_gate.zig", .with_ble = true },
     };
 
     for (available_examples) |example| {
-        // If we specify example, only select the ones that match
-        if (maybe_example) |selected_example|
-            if (!std.mem.containsAtLeast(u8, example.name, 1, selected_example))
-                continue;
+        const selected = if (maybe_example) |pattern| std.mem.containsAtLeast(u8, example.name, 1, pattern) else true;
+        const check_link = example.with_ble and configure_link;
+        if (!selected and !check_link) continue;
 
         // `add_firmware` basically works like addExecutable, but takes a
         // `microzig.Target` for target instead of a `std.zig.CrossTarget`.
@@ -109,7 +139,7 @@ pub fn build(b: *std.Build) void {
         // cpu and potentially the board as well.
         const fw = mb.add_firmware(.{
             .name = example.name,
-            .target = example.target,
+            .target = if (example.with_ble) mb.ports.nrf5x.with_ble(example.target) orelse return else example.target,
             .optimize = optimize,
             .root_source_file = b.path(example.file),
         });
@@ -125,6 +155,35 @@ pub fn build(b: *std.Build) void {
             .root_source_file = b.path("src/cdc_console.zig"),
             .imports = &.{.{ .name = "microzig", .module = fw.core_mod }},
         }));
+        if (std.mem.eql(u8, example.file, "src/selftest/p256.zig")) {
+            // Keep MPSL off for the timing image. Zig assigns the originals to
+            // the HAL module even with BLE disabled, so give their standalone
+            // module its own paths without maintaining a second implementation.
+            const source = "../../../port/nordic/nrf5x/src/hal/radio/ble/";
+            const files = b.addWriteFiles();
+            const crypto = files.addCopyFile(b.path(source ++ "crypto.zig"), "crypto.zig");
+            _ = files.addCopyFile(b.path(source ++ "entropy.zig"), "entropy.zig");
+            _ = files.addCopyFile(b.path(source ++ "p256_job.zig"), "p256_job.zig");
+            fw.exe.root_module.addImport("nrf_ble_crypto", b.createModule(.{
+                .root_source_file = crypto,
+                .imports = &.{.{ .name = "microzig", .module = fw.core_mod }},
+            }));
+        }
+
+        if (check_link) {
+            const elf = fw.exe.getEmittedBin();
+            const defined = b.addSystemCommand(&.{ "llvm-nm", "--defined-only", "--extern-only", "--format=bsd" });
+            defined.addFileArg(elf);
+            defined.expectStdOutMatch(" T mpsl_init\n");
+            defined.expectStdOutMatch(" T sdc_enable\n");
+            link_test.dependOn(&defined.step);
+
+            const undefined_symbols = b.addSystemCommand(&.{ "llvm-nm", "--undefined-only" });
+            undefined_symbols.addFileArg(elf);
+            undefined_symbols.expectStdOutEqual("");
+            link_test.dependOn(&undefined_symbols.step);
+        }
+        if (!selected) continue;
 
         // `install_firmware()` is the MicroZig pendant to `Build.installArtifact()`
         // and allows installing the firmware as a typical firmware file.
@@ -141,4 +200,108 @@ const Example = struct {
     target: *const microzig.Target,
     name: []const u8,
     file: []const u8,
+    with_ble: bool = false,
 };
+
+const OwnershipCase = enum {
+    available,
+    linked,
+    rng_fill,
+    temp_init,
+    temp_read,
+    nvmc_write,
+    nvmc_erase,
+    hfxo_start,
+    hfxo_stop,
+    lfclk_start,
+    lfclk_stop,
+    lfclk_calibrate,
+    lfclk_set_source,
+    lfclk_get_source,
+    ieee802154_init,
+    ieee802154_config_type,
+    ieee802154_cca_mode,
+    ieee802154_error,
+    ieee802154_ed_level,
+    ieee802154_deinit,
+    ieee802154_configure,
+    ieee802154_interface,
+    ieee802154_radio_interrupt,
+    ieee802154_timer_interrupt,
+    time_init,
+    time_start_ble,
+    timer0,
+    rtc1,
+};
+
+fn add_ble_ownership_tests(
+    b: *std.Build,
+    mb: *MicroBuild,
+    test_step: *std.Build.Step,
+    target: *const microzig.Target,
+    optimize: std.builtin.OptimizeMode,
+) void {
+    // These compile checks exercise the resource guards without enabling startup vectors.
+    const bindings = b.createModule(.{ .root_source_file = b.addWriteFiles().add("nrf_sdc.zig", "") });
+    var hal = target.hal.?;
+    const imports = b.allocator.alloc(std.Build.Module.Import, hal.imports.len + 1) catch @panic("out of memory");
+    @memcpy(imports[0..hal.imports.len], hal.imports);
+    imports[hal.imports.len] = .{ .name = "nrf_sdc", .module = bindings };
+    hal.imports = imports;
+    const ownership_target = target.derive(.{ .hal = hal });
+
+    for (std.enums.values(OwnershipCase)) |case| {
+        if (case == .linked) continue;
+        const fw = add_ble_test_firmware(b, mb, ownership_target, optimize, case);
+        const expected: ?[]const u8 = switch (case) {
+            .available, .linked => null,
+            .rng_fill => "hal.rng.fill is unavailable with hal.ble",
+            .temp_init => "hal.temp.init is unavailable with hal.ble",
+            .temp_read => "hal.temp.read is unavailable with hal.ble",
+            .nvmc_write => "hal.nvmc.Region.write_word is unavailable with hal.ble",
+            .nvmc_erase => "hal.nvmc.Region.erase_page is unavailable with hal.ble",
+            .hfxo_start => "hal.clocks.hfxo.start is unavailable with hal.ble",
+            .hfxo_stop => "hal.clocks.hfxo.stop is unavailable with hal.ble",
+            .lfclk_start => "hal.clocks.lfclk.start is unavailable with hal.ble",
+            .lfclk_stop => "hal.clocks.lfclk.stop is unavailable with hal.ble",
+            .lfclk_calibrate => "hal.clocks.lfclk.calibrate is unavailable with hal.ble",
+            .lfclk_set_source => "hal.clocks.lfclk.set_source is unavailable with hal.ble",
+            .lfclk_get_source => "hal.clocks.lfclk.get_source is unavailable with hal.ble",
+            .ieee802154_init => "hal.ieee802154.Radio.init is unavailable with hal.ble",
+            .ieee802154_config_type => "hal.ieee802154.Config is unavailable with hal.ble",
+            .ieee802154_cca_mode => "hal.ieee802154.CcaMode is unavailable with hal.ble",
+            .ieee802154_error => "hal.ieee802154.Error is unavailable with hal.ble",
+            .ieee802154_ed_level => "hal.ieee802154.ed_level is unavailable with hal.ble",
+            .ieee802154_deinit => "hal.ieee802154.Radio.deinit is unavailable with hal.ble",
+            .ieee802154_configure => "hal.ieee802154.Radio.configure is unavailable with hal.ble",
+            .ieee802154_interface => "hal.ieee802154.Radio.ieee802154_radio is unavailable with hal.ble",
+            .ieee802154_radio_interrupt => "hal.ieee802154.radio_interrupt is unavailable with hal.ble",
+            .ieee802154_timer_interrupt => "hal.ieee802154.timer_interrupt is unavailable with hal.ble",
+            .time_init => "has no member named 'init'",
+            .time_start_ble => "has no member named 'start_ble'",
+            .timer0 => "has no member named 'timer0'",
+            .rtc1 => "has no member named 'rtc1'",
+        };
+        if (expected) |message| fw.exe.expect_errors = .{ .contains = message };
+        test_step.dependOn(&fw.exe.step);
+    }
+}
+
+fn add_ble_test_firmware(
+    b: *std.Build,
+    mb: *MicroBuild,
+    target: *const microzig.Target,
+    optimize: std.builtin.OptimizeMode,
+    case: OwnershipCase,
+) *MicroBuild.Firmware {
+    const fw = mb.add_firmware(.{
+        .name = b.fmt("ble_ownership_{s}", .{@tagName(case)}),
+        .target = target,
+        .optimize = optimize,
+        .root_source_file = b.path("src/compile_error/ble_ownership.zig"),
+    });
+    const options = b.addOptions();
+    options.addOption(OwnershipCase, "case", case);
+    fw.exe.root_module.addOptions("ownership_test", options);
+    return fw;
+}

@@ -2,6 +2,7 @@
 //! Peripheral ownership and interrupt latency requirements are in the port README.
 const std = @import("std");
 const microzig = @import("microzig");
+const ble_enabled = microzig.options.hal.ble;
 const hal = microzig.hal;
 const ppi = hal.ppi;
 const phy = @import("ieee802154_phy.zig");
@@ -423,6 +424,7 @@ pub const Radio = struct {
     /// not be confirmed and ownership is retained, so keep the handle and its
     /// DMA storage stationary until chip reset; never let it go out of scope.
     pub fn init(self: *Radio, config: Config) Error!void {
+        if (ble_enabled) @compileError("hal.ieee802154.Radio.init is unavailable with hal.ble");
         if (!microzig.options.hal.ieee802154)
             @compileError("Set microzig_options.hal.ieee802154 to install the RADIO and TIMER3 vectors");
         const cs = microzig.interrupt.enter_critical_section();
@@ -494,6 +496,7 @@ pub const Radio = struct {
 
     /// Release the handle after all queued outcomes have been drained.
     pub fn deinit(self: *Radio) Error!void {
+        if (ble_enabled) @compileError("hal.ieee802154.Radio.deinit is unavailable with hal.ble");
         const cs = microzig.interrupt.enter_critical_section();
         defer cs.leave();
         if (owner != self) return;
@@ -748,6 +751,7 @@ pub const Radio = struct {
 
     /// Update settings as one generation. Use receive() to select a channel.
     pub fn configure(self: *Radio, config: Config) Error!void {
+        if (ble_enabled) @compileError("hal.ieee802154.Radio.configure is unavailable with hal.ble");
         const cs = microzig.interrupt.enter_critical_section();
         defer cs.leave();
         if (owner != self) return error.InvalidState;
@@ -761,6 +765,7 @@ pub const Radio = struct {
     }
 
     pub fn ieee802154_radio(self: *Radio) Interface {
+        if (ble_enabled) @compileError("hal.ieee802154.Radio.ieee802154_radio is unavailable with hal.ble");
         const cs = microzig.interrupt.enter_critical_section();
         defer cs.leave();
         if (owner == self and self.enabled) _ = self.resolve();
@@ -2354,6 +2359,7 @@ const rx_close_shorts: @TypeOf(radio.SHORTS).underlying_type = .{
 const tx_shorts: @TypeOf(radio.SHORTS).underlying_type = .{ .TXREADY_START = .Enabled, .PHYEND_DISABLE = .Enabled };
 
 pub fn radio_interrupt() callconv(.c) void {
+    if (ble_enabled) @compileError("hal.ieee802154.radio_interrupt is unavailable with hal.ble");
     const cs = microzig.interrupt.enter_critical_section();
     defer cs.leave();
     const self = owner orelse return;
@@ -2361,6 +2367,7 @@ pub fn radio_interrupt() callconv(.c) void {
 }
 
 pub fn timer_interrupt() callconv(.c) void {
+    if (ble_enabled) @compileError("hal.ieee802154.timer_interrupt is unavailable with hal.ble");
     const cs = microzig.interrupt.enter_critical_section();
     defer cs.leave();
     if (owner) |self| _ = self.resolve();

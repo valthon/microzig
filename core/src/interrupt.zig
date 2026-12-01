@@ -149,3 +149,40 @@ pub const CriticalSectionMutex = struct {
         }
     }
 };
+
+/// Select timing for a HAL that participates in the application's measurement.
+/// Keep the regular entry points intact, including their debug metadata, for
+/// firmware formats that embed a hash of the full ELF.
+pub fn critical_sections(comptime site: anytype) type {
+    return if (@hasDecl(@import("root"), "critical_section_timing")) TimedCriticalSections(site) else @This();
+}
+
+const enter_untimed_section = enter_critical_section;
+
+fn TimedCriticalSections(comptime site: anytype) type {
+    return struct {
+        const hook = @import("root").critical_section_timing;
+
+        const Section = struct {
+            section: CriticalSection,
+            address: usize,
+            start: u32,
+
+            pub fn leave(self: @This()) void {
+                self.section.leave();
+                const elapsed = hook.cycles() -% self.start;
+                // An interrupt just outside the masked window can lengthen the interval.
+                // The hook owns synchronization across contexts.
+                hook.record(site, self.address, elapsed);
+            }
+        };
+
+        // Keep a real call in the image so its return address identifies the site.
+        pub noinline fn enter_critical_section() Section {
+            const address = @returnAddress();
+            const start = hook.cycles();
+            const section = enter_untimed_section();
+            return .{ .section = section, .address = address, .start = start };
+        }
+    };
+}

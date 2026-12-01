@@ -5,9 +5,25 @@
     .dependencies = .{
         .@"microzig/build-internals" = .{ .path = "../../../build-internals" },
         .regz = .{ .path = "../../../tools/regz", .lazy = true },
+        .foundationlibc = .{ .path = "../../../modules/foundation-libc", .lazy = true },
         .nrfx = .{
             .url = "https://github.com/NordicSemiconductor/nrfx/archive/refs/tags/v4.7.1.tar.gz",
             .hash = "N-V-__8AAAxCzhe2f1_JV1rmBPHpuQ8Hq-FAEn9c4w5X6LCR",
+            .lazy = true,
+        },
+        .@"sdk-nrfxlib" = .{
+            .url = "https://codeload.github.com/nrfconnect/sdk-nrfxlib/tar.gz/refs/tags/v3.4.2",
+            .hash = "N-V-__8AADwOewcN0NI7jZxEj9CI6RGDS2YzuouY67BLuThD",
+            .lazy = true,
+        },
+        .@"nrfx-ble" = .{
+            .url = "https://github.com/NordicSemiconductor/nrfx/archive/refs/tags/v4.7.1.tar.gz",
+            .hash = "N-V-__8AAAxCzhe2f1_JV1rmBPHpuQ8Hq-FAEn9c4w5X6LCR",
+            .lazy = true,
+        },
+        .cmsis = .{
+            .url = "https://codeload.github.com/ARM-software/CMSIS_6/tar.gz/refs/tags/v6.4.0",
+            .hash = "N-V-__8AAKACIgHtTTMTUCl2F_RJRA5LLhDPMtHe7ucFDxDy",
             .lazy = true,
         },
     },

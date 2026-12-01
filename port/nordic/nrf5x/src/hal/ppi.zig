@@ -1,11 +1,24 @@
 //! nRF52840 PPI (Product Specification v1.11, §6.16).
+const std = @import("std");
 const microzig = @import("microzig");
 const compatibility = @import("compatibility.zig");
+const ble_enabled = microzig.options.hal.ble;
+const reset = if (@import("builtin").is_test and ble_enabled) Fake.reset_chip else @import("radio/ble.zig").reset;
+// nrfxlib v3.4.2, sdc_soc.h, SDC_PPI_CHANNELS_USED_MASK for nRF52.
+const reserved_channels: u32 = 0xfffe_0000;
 const Regs = microzig.chip.types.peripherals.PPI;
 
 fn regs() *volatile Regs {
     if (compatibility.chip != .nrf52840) compatibility.unsupported_chip("PPI");
     return microzig.chip.peripherals.PPI;
+}
+
+fn permits(channels: u32) bool {
+    if (ble_enabled and channels & reserved_channels != 0) {
+        reset();
+        return false;
+    }
+    return true;
 }
 
 pub const Channel = enum(u5) {
@@ -25,19 +38,23 @@ pub const Channel = enum(u5) {
     _, // 0–19 are programmable.
 
     pub fn mask(channel: Channel) u32 {
-        return @as(u32, 1) << @backingInt(channel);
+        const bits = @as(u32, 1) << @backingInt(channel);
+        return if (permits(bits)) bits else 0;
     }
 
     pub fn enabled(channel: Channel) bool {
-        return regs().CHEN.raw & channel.mask() != 0;
+        const bit = channel.mask();
+        return bit != 0 and regs().CHEN.raw & bit != 0;
     }
 
     pub fn enable(channel: Channel) void {
-        regs().CHENSET.write_raw(channel.mask());
+        const bit = channel.mask();
+        if (bit != 0) regs().CHENSET.write_raw(bit);
     }
 
     pub fn disable(channel: Channel) void {
-        regs().CHENCLR.write_raw(channel.mask());
+        const bit = channel.mask();
+        if (bit != 0) regs().CHENCLR.write_raw(bit);
     }
 
     /// Program a disabled channel using addresses of generated event and task
@@ -49,17 +66,23 @@ pub const Channel = enum(u5) {
         task: *volatile anyopaque,
         fork: ?*volatile anyopaque,
     ) error{FixedChannel}!void {
+        if (channel.mask() == 0) return;
         const r = regs();
         const i = @backingInt(channel);
         if (i >= r.CH.len) return error.FixedChannel;
 
         r.CH[i].EEP.write(.{ .EEP = @intFromPtr(event) });
         r.CH[i].TEP.write(.{ .TEP = @intFromPtr(task) });
-        channel.set_fork(fork);
+        channel.write_fork(fork);
     }
 
     /// Set or remove the second task of a disabled programmable or fixed channel.
     pub fn set_fork(channel: Channel, task: ?*volatile anyopaque) void {
+        if (channel.mask() == 0) return;
+        channel.write_fork(task);
+    }
+
+    fn write_fork(channel: Channel, task: ?*volatile anyopaque) void {
         regs().FORK[@backingInt(channel)].TEP.write(.{ .TEP = if (task) |t| @intFromPtr(t) else 0 });
     }
 };
@@ -74,6 +97,7 @@ pub const Group = enum(u3) {
 
     /// Replace group membership without changing channel enable bits.
     pub fn set_channels(group: Group, channels: u32) void {
+        if (!permits(channels)) return;
         regs().CHG[@backingInt(group)].write_raw(channels);
     }
 
@@ -93,3 +117,55 @@ pub const Group = enum(u3) {
         return &regs().TASKS_CHG[@backingInt(group)].DIS;
     }
 };
+
+const Fake = struct {
+    var resets: usize = 0;
+
+    fn reset_chip() void {
+        resets += 1;
+    }
+};
+
+test "ppi: public Channel operations reset for 17-31 in a BLE image" {
+    if (!ble_enabled) return;
+    const endpoint: *volatile anyopaque = @ptrFromInt(4);
+    microzig.ppi = .{};
+    for (17..32) |i| {
+        Fake.resets = 0;
+        const channel: Channel = @fromBackingInt(@as(u5, @intCast(i)));
+        try std.testing.expectEqual(0, channel.mask());
+        try std.testing.expectEqual(1, Fake.resets);
+        try std.testing.expect(!channel.enabled());
+        try std.testing.expectEqual(2, Fake.resets);
+        channel.enable();
+        try std.testing.expectEqual(3, Fake.resets);
+        channel.disable();
+        try std.testing.expectEqual(4, Fake.resets);
+        try channel.connect(endpoint, endpoint, endpoint);
+        try std.testing.expectEqual(5, Fake.resets);
+        channel.set_fork(endpoint);
+        try std.testing.expectEqual(6, Fake.resets);
+        try std.testing.expectEqualDeep(Regs{}, microzig.ppi);
+    }
+
+    Fake.resets = 0;
+    const allowed: Channel = @fromBackingInt(16);
+    allowed.enable();
+    allowed.disable();
+    try allowed.connect(endpoint, endpoint, endpoint);
+    try std.testing.expectEqual(0, Fake.resets);
+    try std.testing.expectEqual(1 << 16, microzig.ppi.CHENSET.raw);
+    try std.testing.expectEqual(1 << 16, microzig.ppi.CHENCLR.raw);
+}
+
+test "ppi: public Group.set_channels resets for masks touching 17-31" {
+    if (!ble_enabled) return;
+    Fake.resets = 0;
+    Group.group0.set_channels(0x1ffff);
+    try std.testing.expectEqual(0, Fake.resets);
+    for (17..32) |i| {
+        Group.group0.set_channels((@as(u32, 1) << @intCast(i)) | 1);
+        try std.testing.expectEqual(i - 16, Fake.resets);
+        try std.testing.expectEqual(0x1ffff, microzig.ppi.CHG[0].raw);
+    }
+}
