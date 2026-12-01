@@ -1,16 +1,16 @@
-//! Image-boot C3/C6 self-test; no external wiring.
+//! Image-boot C3/C6/H2 self-test; no external wiring.
 //! Uses only partition "nvs"; reserves namespaces "mz_selftest" and "mz_purge".
 //! Expected: SELFTEST nvs DONE pass=12 fail=0 (see the README).
 //! Expects ESP-IDF's default single-app table (partitions_singleapp.csv) at 0x8000:
-//! nvs, phy_init and factory at the offsets in `default_table`; `partition_list`
-//! fails on any other layout; store cases still run against the named NVS partition.
+//! H2 requires the default NVS, PHY and factory entries before any writes.
 //! Key "boots" survives the run: each boot logs boots=N, so a reboot without
 //! reflashing must report N+1 (checked by the host, not by the test).
 const std = @import("std");
 const microzig = @import("microzig");
 const hal = microzig.hal;
 const Store = hal.nvs_flash.Store;
-const Error = Store.Err || hal.nvs_flash.Error || error{Mismatch};
+const is_h2 = hal.compatibility.chip == .esp32_h2;
+const Error = Store.Err || hal.nvs_flash.Error || error{ Mismatch, ActiveLayoutUnverified };
 
 pub const panic = microzig.panic;
 pub const std_options = microzig.std_options(.{
@@ -21,7 +21,7 @@ comptime {
     _ = microzig.export_startup();
 }
 
-const names = [_][]const u8{ "partition", "integers", "string", "blob", "rollover", "commit_reopen", "erase", "boots_increment", "read_only", "purge", "partition_list", "partition_md5" };
+const names = [_][]const u8{ "partition", "integers", "string", "blob", "rollover", "commit_reopen", "erase", "boot_counter_reopen", "read_only", "purge", "partition_list", "partition_md5" };
 var store: Store = undefined;
 var expected: [6000]u8 = undefined;
 var actual: [6000]u8 = undefined;
@@ -40,7 +40,7 @@ const Expected = struct {
     offset: u32,
     size: u32,
 };
-// ESP-IDF v6.0.2 components/partition_table/partitions_singleapp.csv, as
+// ESP-IDF v6.1.1 components/partition_table/partitions_singleapp.csv, as
 // placed by gen_esp32part.py: the table the bench flashes before the app.
 const default_table = [_]Expected{
     .{ .label = "nvs", .type = .data, .subtype = @backingInt(hal.partition_table.DataSubtype.nvs), .offset = 0x9000, .size = 0x6000 },
@@ -79,11 +79,16 @@ pub fn main() void {
 }
 
 fn run(passed: *[names.len]bool) Error!void {
+    if (is_h2) {
+        stage = "active_layout";
+        // The bench bootloader uses the default offset. Reject builds
+        // configured for any other offset before touching the NVS store.
+        const active_offset = @import("nvs_test_options").table_offset;
+        if (active_offset != hal.partition_table.default_offset) return error.ActiveLayoutUnverified;
+    }
     const device = try hal.flash.Flash.init(.{});
     stage = "partition_list";
     partitions = try hal.partition_table.read(device);
-    // Table diagnostics are independent of the store cases. A valid custom
-    // table can fail the default-layout check and still contain a usable NVS.
     if (check_partition_list()) |_| {
         passed[10] = true;
     } else |err| {
@@ -94,6 +99,11 @@ fn run(passed: *[names.len]bool) Error!void {
         passed[11] = true;
     } else |err| {
         partition_md5_error = err;
+    }
+
+    if (is_h2) {
+        if (partition_list_error) |err| return err;
+        if (partition_md5_error) |err| return err;
     }
 
     stage = "partition";
@@ -228,7 +238,7 @@ fn run(passed: *[names.len]bool) Error!void {
     try reused.commit();
     passed[9] = true;
 
-    stage = "boots_increment";
+    stage = "boot_counter_reopen";
     const counter = try store.open("mz_selftest", .read_write);
     const previous = counter.get(u32, "boots") catch |err| switch (err) {
         error.NotFound => 0,
@@ -249,6 +259,7 @@ fn check_partition_list() Error!void {
         try require(std.mem.eql(u8, got.label(), want.label));
         try require(got.type == want.type and got.subtype == want.subtype);
         try require(got.offset == want.offset and got.size == want.size);
+        if (is_h2) try require(got.flags == 0);
     }
 }
 

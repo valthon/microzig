@@ -45,8 +45,22 @@ pub fn regi2c_write_mask(block: u8, host_id: u8, reg_add: u8, msb: u8, lsb: u8, 
 
 pub const functions = switch (compatibility.chip) {
     .esp32_h2 => struct {
+        pub extern fn esp_rom_software_reset_system() callconv(.c) noreturn;
         pub extern fn ets_delay_us(us: u32) callconv(.c) void;
         pub extern fn ets_update_cpu_frequency(ticks_per_us: u32) callconv(.c) void;
+
+        // ESP-IDF v6.1.1 esp_rom/{esp32h2/ld,include/esp_rom_spiflash.h}.
+        pub extern fn Cache_Suspend_ICache() callconv(.c) u32;
+        pub extern fn Cache_Resume_ICache(autoload: u32) callconv(.c) void;
+        pub extern fn Cache_Invalidate_ICache_All() callconv(.c) void;
+
+        pub extern var rom_spiflash_legacy_data: *FlashChip;
+        pub extern fn esp_rom_spiflash_attach(pin_config: u32, legacy: bool) callconv(.c) void;
+        pub extern fn esp_rom_spiflash_config_param(id: u32, size: u32, block: u32, sector: u32, page: u32, status_mask: u32) callconv(.c) u32;
+        pub extern fn esp_rom_spiflash_read(address: u32, dest: [*]u32, len: i32) callconv(.c) u32;
+        pub extern fn esp_rom_spiflash_write(address: u32, src: [*]const u32, len: i32) callconv(.c) u32;
+        pub extern fn esp_rom_spiflash_erase_sector(sector: u32) callconv(.c) u32;
+        pub extern fn esp_rom_spiflash_unlock() callconv(.c) u32;
     },
     .esp32_c3 => struct {
         pub extern fn ets_delay_us(us: u32) callconv(.c) void;

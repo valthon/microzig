@@ -7,39 +7,38 @@ const microzig = @import("microzig");
 pub const lp_core = unported("lp_core", if (compatibility.chip == .esp32_c6) @import("hal/lp_core.zig") else void);
 
 pub const cache = @import("hal/cache.zig");
-pub const adc = unported("adc", @import("hal/adc.zig"));
+pub const adc = @import("hal/adc.zig");
 pub const clocks = if (compatibility.chip == .esp32_h2) @import("hal/clocks/esp32_h2.zig") else @import("hal/clocks.zig");
 pub const compatibility = @import("hal/compatibility.zig");
 pub const drivers = unported("drivers", @import("hal/drivers.zig"));
 pub const efuse = if (compatibility.chip == .esp32_h2) @import("hal/efuse_h2.zig") else @import("hal/efuse.zig");
-pub const nvs_flash = unported("nvs_flash", @import("hal/nvs_flash.zig"));
-pub const nvs = unported("nvs", @import("hal/nvs.zig"));
-pub const partition_table = unported("partition_table", @import("hal/partition_table.zig"));
-pub const flash = unported("flash", @import("hal/flash.zig"));
-pub const parl_io = unported("parl_io", if (compatibility.chip == .esp32_c6) @import("hal/parl_io.zig") else void);
-pub const dedicated_gpio = unported("dedicated_gpio", @import("hal/dedicated_gpio.zig"));
-pub const gdma = unported("gdma", @import("hal/gdma.zig"));
+pub const nvs_flash = @import("hal/nvs_flash.zig");
+pub const nvs = @import("hal/nvs.zig");
+pub const partition_table = @import("hal/partition_table.zig");
+pub const flash = @import("hal/flash.zig");
+pub const parl_io = if (compatibility.chip == .esp32_c3) void else @import("hal/parl_io.zig");
+pub const dedicated_gpio = @import("hal/dedicated_gpio.zig");
+pub const gdma = @import("hal/gdma.zig");
 pub const gpio = @import("hal/gpio.zig");
-pub const i2s = unported("i2s", @import("hal/i2s.zig"));
-pub const i2c = unported("i2c", @import("hal/i2c.zig"));
-pub const ledc = unported("ledc", switch (compatibility.chip) {
+pub const i2s = @import("hal/i2s.zig");
+pub const i2c = @import("hal/i2c.zig");
+pub const ledc = switch (compatibility.chip) {
     .esp32_c3 => @import("hal/ledc.zig"),
-    .esp32_c6 => @import("hal/ledc/esp32_c6.zig"),
-    .esp32_h2 => void,
-});
+    .esp32_c6, .esp32_h2 => @import("hal/ledc/esp32_c6.zig"),
+};
 pub const radio = if (compatibility.chip == .esp32_h2) @import("hal/radio/esp32_h2.zig") else @import("hal/radio.zig");
-pub const rmt = unported("rmt", @import("hal/rmt.zig"));
-pub const rng = unported("rng", @import("hal/rng.zig"));
+pub const rng = @import("hal/rng.zig");
+pub const rmt = @import("hal/rmt.zig");
 pub const rom = @import("hal/rom.zig");
-pub const rtos = unported("rtos", @import("hal/rtos.zig"));
-pub const spi = unported("spi", @import("hal/spi.zig"));
+pub const rtos = @import("hal/rtos.zig");
+pub const spi = @import("hal/spi.zig");
 pub const system = @import("hal/system.zig");
 pub const systimer = @import("hal/systimer.zig");
-pub const timer = unported("timer", @import("hal/timer.zig"));
-pub const wdt = unported("wdt", @import("hal/wdt.zig"));
+pub const timer = @import("hal/timer.zig");
+pub const wdt = @import("hal/wdt.zig");
 pub const time = @import("hal/time.zig");
-pub const twai = unported("twai", @import("hal/twai.zig"));
-pub const temperature = unported("temperature", @import("hal/temperature.zig"));
+pub const temperature = @import("hal/temperature.zig");
+pub const twai = @import("hal/twai.zig");
 pub const uart = @import("hal/uart.zig");
 pub const usb_serial_jtag = @import("hal/usb_serial_jtag.zig");
 
@@ -76,9 +75,9 @@ pub const HAL_Options = struct {
         secure_version: u32 = 0,
         version: []const u8 = "0.0.0",
     } = .{},
-    rtos: if (compatibility.chip == .esp32_h2) struct { enable: bool = false } else rtos.Options = .{},
+    rtos: rtos.Options = .{},
     radio: radio.Options = .{},
-    /// On C6, recover USB Serial/JTAG at startup after RWDT core reset (0x09).
+    /// Recover USB Serial/JTAG at startup after RWDT core reset on C6 or watchdog reset on H2.
     /// Disable when the application manages USB recovery itself.
     recover_usb_at_startup: bool = true,
     /// RAM reserved for complete USB Serial/JTAG log lines on C3 and C6.
@@ -109,7 +108,7 @@ pub fn init() void {
 pub fn init_sequence(clock_cfg: clocks.Config) void {
     cache.init();
 
-    disable_watchdogs();
+    wdt.disable_at_boot();
 
     clock_cfg.apply();
 
@@ -124,62 +123,11 @@ pub fn init_sequence(clock_cfg: clocks.Config) void {
     // bounded waits. Run before RTOS tasks or application USB users can start.
     // C3 USJ is not affected by SRST (C3 TRM v1.4 §30.3.4).
     // It also keeps its USB connection through RWDT core reset.
-    if (comptime compatibility.chip == .esp32_c6 and microzig.options.hal.recover_usb_at_startup)
+    if (comptime compatibility.chip != .esp32_c3 and microzig.options.hal.recover_usb_at_startup)
         wdt.Rtc.recover_usb_at_startup();
 
     if (microzig.options.hal.rtos.enable)
         rtos.init();
-}
-
-fn disable_watchdogs() void {
-    switch (compatibility.chip) {
-        .esp32_c3, .esp32_c6 => wdt.disable_at_boot(),
-        // `hal.wdt` is not ported to the H2. Each unlock, change and relock
-        // runs in one critical section (docs/design/esp-shared-registers.md
-        // rule 2): `init_sequence` is public and can run with interrupts live.
-        .esp32_h2 => {
-            const peripherals = microzig.chip.peripherals;
-            const LP_WDT = peripherals.LP_WDT;
-
-            // ESP-IDF v6.1.1 esp_hal_wdt/esp32h2/include/hal/{mwdt,lpwdt}_ll.h
-            // uses the same write-protect key and MWDT update latch on H2.
-            const dogfood = 0x50D83AA1;
-
-            inline for (.{ peripherals.TIMG0, peripherals.TIMG1 }) |timg| {
-                const cs = microzig.interrupt.enter_critical_section();
-                defer cs.leave();
-                timg.WDTWPROTECT.raw = dogfood;
-                timg.WDTCONFIG0.raw = 0;
-                // TIMG_WDTCONFIG0_REG latches the change on the update strobe
-                // (H2 TRM v1.2 §13.6).
-                var disabled: @TypeOf(timg.WDTCONFIG0.read()) = @bitCast(@as(u32, 0));
-                disabled.WDT_CONF_UPDATE_EN = 1;
-                timg.WDTCONFIG0.write(disabled);
-                timg.WDTWPROTECT.raw = 0;
-            }
-
-            {
-                const cs = microzig.interrupt.enter_critical_section();
-                defer cs.leave();
-                LP_WDT.WPROTECT.raw = dogfood;
-                LP_WDT.CONFIG0.raw = 0;
-                LP_WDT.WPROTECT.raw = 0;
-            }
-
-            const cs = microzig.interrupt.enter_critical_section();
-            defer cs.leave();
-            LP_WDT.SWD_WPROTECT.raw = dogfood;
-            // ESP32-H2 TRM v1.2 §14.6, RTC_WDT_SWD_CONFIG_REG mixes
-            // persistent configuration, status, and write triggers.
-            const config = LP_WDT.SWD_CONFIG.read();
-            LP_WDT.SWD_CONFIG.write(.{
-                .SWD_AUTO_FEED_EN = config.SWD_AUTO_FEED_EN,
-                .SWD_SIGNAL_WIDTH = config.SWD_SIGNAL_WIDTH,
-                .SWD_DISABLE = 1,
-            });
-            LP_WDT.SWD_WPROTECT.raw = 0;
-        },
-    }
 }
 
 // Don't change the name of this export, it is checked by espflash tool. Only
@@ -248,13 +196,13 @@ test {
     _ = @import("hal/radio/ieee802154_rx.zig");
 }
 
-pub const sigma_delta = unported("sigma_delta", @import("hal/sigma_delta.zig"));
+pub const sigma_delta = @import("hal/sigma_delta.zig");
 
-pub const pcnt = unported("pcnt", @import("hal/pcnt.zig"));
+pub const pcnt = @import("hal/pcnt.zig");
 
-pub const etm = unported("etm", @import("hal/etm.zig"));
+pub const etm = @import("hal/etm.zig");
 
-pub const mcpwm = unported("mcpwm", @import("hal/mcpwm.zig"));
+pub const mcpwm = @import("hal/mcpwm.zig");
 
 pub const lp_io = unported("lp_io", if (compatibility.chip == .esp32_c6) @import("hal/lp_io.zig") else void);
 
@@ -264,10 +212,10 @@ pub const lp_uart = unported("lp_uart", if (compatibility.chip == .esp32_c6) @im
 
 pub const lp_i2c = unported("lp_i2c", if (compatibility.chip == .esp32_c6) @import("hal/lp_i2c.zig") else void);
 
-pub const sha = unported("sha", @import("hal/sha.zig"));
+pub const sha = @import("hal/sha.zig");
 
-pub const aes = unported("aes", @import("hal/aes.zig"));
+pub const aes = @import("hal/aes.zig");
 
-pub const rsa = unported("rsa", @import("hal/rsa.zig"));
+pub const rsa = @import("hal/rsa.zig");
 
-pub const ecc = unported("ecc", @import("hal/ecc.zig"));
+pub const ecc = @import("hal/ecc.zig");

@@ -4,14 +4,15 @@ const mdf = microzig.drivers;
 const drivers = mdf.base;
 const peripherals = microzig.chip.peripherals;
 pub const I2C0 = peripherals.I2C0;
+pub const I2C1 = if (compatibility.chip == .esp32_h2) peripherals.I2C1 else void;
 
 const gpio = @import("gpio.zig");
 const time = @import("time.zig");
 const compatibility = @import("compatibility.zig");
 
 // XTAL_CLK is 40 MHz: C3 TRM v1.4 §28.4.1; C6 TRM v1.2 §29.4.1.
-const SOURCE_CLK_FREQ: u32 = 40_000_000;
-const FILTER_THRESHOLD: u4 = 7;
+// H2 XTAL source: ESP-IDF v6.1.1 soc/esp32h2/register/soc/pcr_reg.h.
+const SOURCE_CLK_FREQ: u32 = if (compatibility.chip == .esp32_h2) microzig.hal.clocks.xtal_clk_freq else 40_000_000;
 
 pub const ConfigError = error{
     InvalidClkConfig,
@@ -29,7 +30,7 @@ pub const Error = drivers.I2C_Device.Error || error{
 };
 
 const logic = @import("i2c_logic.zig");
-const calculate_timing = logic.calculate_timing;
+const timing_model: logic.TimingModel = if (compatibility.chip == .esp32_h2) .h2 else .legacy;
 const read_commands = logic.read_commands;
 const Command = logic.Command;
 
@@ -40,6 +41,8 @@ const OperationType = enum(u1) {
 
 pub const instance = struct {
     pub fn num(n: u1) I2C {
+        // ESP-IDF v6.1.1 soc/esp32h2/include/soc/soc_caps.h: two HP controllers.
+        if (compatibility.chip == .esp32_h2) return .{ .regs = if (n == 0) I2C0 else I2C1 };
         if (n != 0) @compileError("Only I2C0 is present");
         return .{ .regs = I2C0 };
     }
@@ -62,7 +65,17 @@ pub const I2C = struct {
         return self.regs;
     }
 
-    // Both chips have eight 32-bit command registers (C6 TRM v1.2 §29.4.9).
+    fn is_second(self: I2C) bool {
+        return compatibility.chip == .esp32_h2 and self.regs == I2C1;
+    }
+
+    fn clock_mask(self: I2C) microzig.hal.system.PeripheralMask {
+        if (compatibility.chip == .esp32_h2 and self.is_second()) return .{ .i2c_ext1 = true };
+        return .{ .i2c_ext0 = true };
+    }
+
+    // ESP-IDF v6.1.1 soc/esp32h2/register/soc/i2c_struct.h has the same layout.
+    // All three chips have eight 32-bit command registers (C6 TRM v1.2 §29.4.9).
     // C6 spells the index in every field name; normalize the identical layout.
     const CommandRegister = microzig.mmio.Mmio(packed struct(u32) {
         COMMAND: u14 = 0,
@@ -72,9 +85,8 @@ pub const I2C = struct {
 
     fn command_regs(self: I2C) *volatile [8]CommandRegister {
         return switch (compatibility.chip) {
-            .esp32_h2 => @compileError("i2c is not ported to ESP32-H2"),
             .esp32_c3 => @ptrCast(&self.regs.COMD),
-            .esp32_c6 => @ptrCast(&self.regs.COMD0),
+            .esp32_c6, .esp32_h2 => @ptrCast(&self.regs.COMD0),
         };
     }
 
@@ -82,15 +94,19 @@ pub const I2C = struct {
     /// HAL initialization and the monotonic system timer must already be running.
     /// A stuck bus is logged; initialization still leaves the controller configured.
     pub fn apply(self: *I2C, frequency: u32) ConfigError!void {
-        self.frequency = frequency;
-        try self.init();
+        try logic.configure(self, program_configuration, SOURCE_CLK_FREQ, apb_clk_freq(), frequency, timing_model);
     }
 
     pub fn init(self: I2C) ConfigError!void {
+        var controller = self;
+        try controller.apply(self.frequency);
+    }
+
+    fn program_configuration(self: I2C, timing: logic.Timing, recovery: ?logic.Timing) void {
         const regs = self.get_regs();
 
         // Enable I2C peripheral clock and take it out of reset
-        microzig.hal.system.enable_clocks_and_release_reset(.{ .i2c_ext0 = true });
+        microzig.hal.system.enable_clocks_and_release_reset(self.clock_mask());
 
         // Reset entire peripheral (also resets fifo)
         self.reset();
@@ -113,21 +129,19 @@ pub const I2C = struct {
             .CLK_EN = @intFromBool(compatibility.chip == .esp32_c3), // Reserved on C6
         });
 
-        // Configure filter
-        self.set_filter(FILTER_THRESHOLD, FILTER_THRESHOLD);
+        // Configure filter (H2 programs its SCL filter with the timing)
+        if (compatibility.chip != .esp32_h2)
+            self.set_filter(logic.filter_threshold, logic.filter_threshold);
 
-        // Configure frequency
-        // TODO: Take timeout as extra arg and handle saturation?
-        try self.set_frequency(SOURCE_CLK_FREQ, self.frequency);
+        self.set_timing(timing);
 
         // Propagate configuration changes
         self.update_config();
 
-        if (self.sda_pin != null and self.scl_pin != null) {
-            self.recover_bus() catch |err| switch (err) {
-                error.Timeout => std.log.warn("I2C bus recovery timed out; controller restored", .{}),
-                else => return err,
-            };
+        if (recovery) |recovery_timing| {
+            // Recovery timing is present only when both pads are connected.
+            self.recover_with_timing(self.sda_pin.?, self.scl_pin.?, timing, recovery_timing) catch
+                std.log.warn("I2C bus recovery timed out; controller restored", .{});
         }
     }
 
@@ -158,14 +172,14 @@ pub const I2C = struct {
 
         if (pins.sda) |sda_pin| {
             self.sda_pin = sda_pin;
-            sda_pin.connect_peripheral_to_output(.{ .signal = .i2cext0_sda });
-            sda_pin.connect_input_to_peripheral(.{ .signal = .i2cext0_sda });
+            sda_pin.connect_peripheral_to_output(.{ .signal = if (compatibility.chip == .esp32_h2 and self.is_second()) .i2cext1_sda else .i2cext0_sda });
+            sda_pin.connect_input_to_peripheral(.{ .signal = if (compatibility.chip == .esp32_h2 and self.is_second()) .i2cext1_sda else .i2cext0_sda });
         }
 
         if (pins.scl) |scl_pin| {
             self.scl_pin = scl_pin;
-            scl_pin.connect_peripheral_to_output(.{ .signal = .i2cext0_scl });
-            scl_pin.connect_input_to_peripheral(.{ .signal = .i2cext0_scl });
+            scl_pin.connect_peripheral_to_output(.{ .signal = if (compatibility.chip == .esp32_h2 and self.is_second()) .i2cext1_scl else .i2cext0_scl });
+            scl_pin.connect_input_to_peripheral(.{ .signal = if (compatibility.chip == .esp32_h2 and self.is_second()) .i2cext1_scl else .i2cext0_scl });
         }
     }
 
@@ -229,15 +243,11 @@ pub const I2C = struct {
         });
     }
 
-    fn timing_for_frequency(source_clk: u32, bus_freq: u32) ConfigError!logic.Timing {
-        return calculate_timing(source_clk, apb_clk_freq(), bus_freq);
-    }
-
     /// Reads the active APB clock frequency from the clock registers, so custom clock configs
     /// are honoured as well.
     fn apb_clk_freq() u32 {
         switch (compatibility.chip) {
-            .esp32_h2 => @compileError("i2c is not ported to ESP32-H2"),
+            .esp32_h2 => return if (microzig.hal.clocks.read_frequencies()) |freq| freq.apb_clk_freq else 0,
             // C3 TRM v1.4 Table 6.2-2: APB follows divided XTAL or is 80 MHz with PLL.
             .esp32_c3 => {
                 const system = peripherals.SYSTEM.SYSCLK_CONF.read();
@@ -267,16 +277,29 @@ pub const I2C = struct {
         }
     }
 
-    /// Sets the frequency of the I2C interface
-    fn set_frequency(self: I2C, source_clk: u32, bus_freq: u32) ConfigError!void {
-        self.set_timing(try timing_for_frequency(source_clk, bus_freq));
-    }
-
     fn set_timing(self: I2C, timing: logic.Timing) void {
+        // H2: keep the SDA filter at its default and apply the computed SCL
+        // filter with its phase timings on init, bus clear and restore.
+        // C3/C6 program the fixed filter once in init.
+        if (compatibility.chip == .esp32_h2)
+            self.set_filter(logic.filter_threshold, if (timing.scl_filter == 0) null else timing.scl_filter);
 
         // Set clock divider
         switch (compatibility.chip) {
-            .esp32_h2 => @compileError("i2c is not ported to ESP32-H2"),
+            // ESP-IDF v6.1.1 soc/esp32h2/register/soc/pcr_reg.h.
+            .esp32_h2 => if (self.is_second()) peripherals.PCR.I2C1_SCLK_CONF.modify(.{
+                .I2C1_SCLK_SEL = 0,
+                .I2C1_SCLK_DIV_NUM = timing.divider,
+                .I2C1_SCLK_DIV_A = 0,
+                .I2C1_SCLK_DIV_B = 0,
+                .I2C1_SCLK_EN = 1,
+            }) else peripherals.PCR.I2C0_SCLK_CONF.modify(.{
+                .I2C0_SCLK_SEL = 0,
+                .I2C0_SCLK_DIV_NUM = timing.divider,
+                .I2C0_SCLK_DIV_A = 0,
+                .I2C0_SCLK_DIV_B = 0,
+                .I2C0_SCLK_EN = 1,
+            }),
             .esp32_c3 => self.get_regs().CLK_CONF.modify(.{
                 .SCLK_SEL = 0,
                 .SCLK_DIV_NUM = timing.divider,
@@ -322,8 +345,13 @@ pub const I2C = struct {
     pub fn recover_bus(self: I2C) ConfigError!void {
         const sda = self.sda_pin orelse return error.PeripheralDisabled;
         const scl = self.scl_pin orelse return error.PeripheralDisabled;
-        const original_timing = try timing_for_frequency(SOURCE_CLK_FREQ, self.frequency);
-        const recovery_timing = try timing_for_frequency(SOURCE_CLK_FREQ, 100_000);
+        const apb = apb_clk_freq();
+        const original_timing = try logic.calculate_timing(SOURCE_CLK_FREQ, apb, self.frequency, timing_model);
+        const recovery_timing = try logic.calculate_timing(SOURCE_CLK_FREQ, apb, logic.recovery_frequency, timing_model);
+        try self.recover_with_timing(sda, scl, original_timing, recovery_timing);
+    }
+
+    fn recover_with_timing(self: I2C, sda: gpio.Pin, scl: gpio.Pin, original_timing: logic.Timing, recovery_timing: logic.Timing) error{Timeout}!void {
         const regs = self.get_regs();
         const saved_sda_output = sda.get_output_routing();
         const saved_scl_output = scl.get_output_routing();
@@ -348,11 +376,13 @@ pub const I2C = struct {
         sda.put(1);
         scl.put(1);
         sda.connect_peripheral_to_output(.{ .signal = .gpio });
-        // C3 TRM v1.4 28.4.4, C6 TRM v1.2 29.4.4: hardware clocks the slave while
-        // the master is idle.
-        // UM10204 Rev. 7.0 3.1.16 specifies nine clocks to release stuck SDA.
+        // Hardware clocks the target while the controller is idle.
+        // C3 TRM v1.4 §28.4.4, C6 TRM v1.2 §29.4.4, H2 TRM v1.2 §30.4.4.
+        // UM10204 Rev. 7.0 §3.1.16 specifies nine clocks to release stuck SDA.
+        // On the H2 rev v1.2 bench, both controllers delivered eight clocks
+        // with a setting of nine and nine clocks with a setting of ten.
         regs.SCL_SP_CONF.write(.{
-            .SCL_RST_SLV_NUM = 9,
+            .SCL_RST_SLV_NUM = if (compatibility.chip == .esp32_h2) 10 else 9,
             .SCL_RST_SLV_EN = 1,
             .SCL_PD_EN = 0,
             .SDA_PD_EN = 0,
@@ -363,7 +393,18 @@ pub const I2C = struct {
             if (deadline.is_reached_by(time.get_time_since_boot()))
                 return error.Timeout;
         }
-        // 28.4.4 requires CONF_UPGATE after the enable bit self-clears.
+        if (compatibility.chip == .esp32_h2) {
+            // The self-clearing bit crosses from I2C_SCLK to the APB domain
+            // (H2 TRM v1.2 §§30.4.4–6). Allow a full 100 kHz period before
+            // synchronizing configuration again or taking over SCL for STOP.
+            time.sleep_us(11);
+            while (scl.read() == 0) {
+                if (deadline.is_reached_by(time.get_time_since_boot()))
+                    return error.Timeout;
+            }
+            time.sleep_us(5); // At least 4 us high after timer quantization.
+        }
+        // Synchronize the self-cleared enable bit before issuing STOP.
         self.update_config();
 
         // Controller capture: a standalone STOP command from idle produced no
@@ -399,7 +440,7 @@ pub const I2C = struct {
     fn reset_fsm(self: I2C) !void {
         // Even though C2 and C3 have a FSM reset bit, esp-idf does not
         // define SOC_I2C_SUPPORT_HW_FSM_RST for them, so include them in the fallback impl.
-        microzig.hal.system.peripheral_reset(.{ .i2c_ext0 = true });
+        microzig.hal.system.peripheral_reset(self.clock_mask());
 
         try self.init();
     }
@@ -420,7 +461,12 @@ pub const I2C = struct {
             return Error.NoAcknowledge;
         } else if (interrupts.ARBITRATION_LOST_INT_RAW == 1) {
             return Error.ArbitrationLost;
-        } else if (interrupts.TRANS_COMPLETE_INT_RAW == 1 and self.get_regs().SR.read().RESP_REC == 0) {
+        } else if (compatibility.chip != .esp32_h2 and interrupts.TRANS_COMPLETE_INT_RAW == 1 and
+            self.get_regs().SR.read().RESP_REC == 0)
+        {
+            // Keep the legacy C3/C6 check. H2 RESP_REC=0 is ACK (TRM v1.2
+            // §30.8, I2C_SR_REG); ESP-IDF v6.1.1 esp_hal_i2c/esp32h2/
+            // include/hal/i2c_ll.h i2c_ll_master_get_event uses NACK_INT.
             return Error.NoAcknowledge;
         }
     }

@@ -5,7 +5,7 @@ pub const gdma = @import("gdma.zig");
 const time = @import("time.zig");
 const mtime = microzig.drivers.time;
 
-const clocks = @import("clocks.zig");
+const clocks = microzig.hal.clocks;
 const gpio = @import("gpio.zig");
 const system = @import("system.zig");
 const compatibility = @import("compatibility.zig");
@@ -41,6 +41,12 @@ pub const SPI = enum(u2) {
         bit_order: BitOrder = .msb_first,
 
         fn get_clock_source(self: Config) struct { select: u1, frequency: u32 } {
+            // H2 TRM v1.2 Register 7.45 PCR_SPI2_CLKM_CONF and ESP-IDF
+            // v6.1.1 esp_hal_gpspi/esp32h2/include/hal/spi_ll.h.
+            if (compatibility.chip == .esp32_h2) return switch (self.clock_config.cpu_clk_source) {
+                .pll, .flash_pll => .{ .select = 1, .frequency = 48_000_000 },
+                .xtal => .{ .select = 0, .frequency = clocks.xtal_clk_freq },
+            };
             // ESP32-C3 TRM v1.4, section 27.11, SPI_CLK_GATE_REG:
             // MST_CLK_SEL selects PLL_F80M (1) or the undivided XTAL (0).
             // Only rely on the PLL when the CPU clock config enables it.
@@ -147,13 +153,13 @@ pub const SPI = enum(u2) {
         self.register("USER").write_raw(0);
 
         switch (compatibility.chip) {
-            .esp32_h2 => @compileError("spi is not ported to ESP32-H2"),
             .esp32_c3 => self.modify_register("CLK_GATE", .{
                 .MST_CLK_ACTIVE = 1,
                 .MST_CLK_SEL = config.get_clock_source().select,
             }),
             // C6 TRM v1.2 §8.4 PCR_SPI2_CLKM_CONF_REG, §28.5.1.
-            .esp32_c6 => microzig.chip.peripherals.PCR.SPI2_CLKM_CONF.modify(.{
+            // ESP-IDF v6.1.1 soc/esp32h2/register/soc/{pcr_reg,spi_reg}.h.
+            .esp32_c6, .esp32_h2 => microzig.chip.peripherals.PCR.SPI2_CLKM_CONF.modify(.{
                 .SPI2_CLKM_SEL = config.get_clock_source().select,
                 .SPI2_CLKM_EN = 1,
             }),
@@ -165,7 +171,7 @@ pub const SPI = enum(u2) {
             .WP_POL = 0,
         });
 
-        // this also disables all cs lines
+        // Select idle-low mode. connect_pins leaves the CS signals unrouted.
         self.register("MISC").write_raw(0);
 
         self.register("SLAVE").write_raw(0);
@@ -497,7 +503,7 @@ pub const SPI = enum(u2) {
     // C6's SVD keeps the SPI_ prefix; select generated names without copying
     // register definitions or duplicating the transfer implementation.
     fn register_name(comptime name: []const u8) []const u8 {
-        return if (compatibility.chip == .esp32_c6) "SPI_" ++ name else name;
+        return if (compatibility.chip != .esp32_c3) "SPI_" ++ name else name;
     }
 
     fn register(self: SPI, comptime name: []const u8) *volatile @FieldType(SPI_Regs, register_name(name)) {

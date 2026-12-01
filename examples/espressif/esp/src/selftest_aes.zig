@@ -3,8 +3,10 @@ const std = @import("std");
 const microzig = @import("microzig");
 const hal = microzig.hal;
 const cfb128_vectors = hal.aes.cfb128_vectors;
+const selftest = @import("selftest_crypto.zig");
+const Report = selftest.Report("aes");
 pub const panic = microzig.panic;
-pub const std_options = microzig.std_options(.{ .log_level = .info, .logFn = hal.usb_serial_jtag.logger.log });
+pub const std_options = selftest.std_options;
 comptime {
     _ = microzig.export_startup();
 }
@@ -16,9 +18,11 @@ fn hex(comptime text: []const u8) [text.len / 2]u8 {
     };
 }
 pub fn main() void {
-    hal.time.sleep_ms(1500);
-    var pass: usize = 0;
-    var fail: usize = 0;
+    Report.run(collect);
+}
+
+fn collect(report: *Report) std.Io.Writer.Error!void {
+    @setEvalBranchQuota(100_000);
     const plain = cfb128_vectors.plain;
     inline for (.{
         .{ hex("2b7e151628aed2a6abf7158809cf4f3c"), .{ "3ad77bb40d7a3660a89ecaf32466ef97f5d3d58503b9699de785895a96fdbaaf43b1cd7f598ece23881b00e3ed0306887b0c785e27e8ad3f8223207104725dd4", "7649abac8119b246cee98e9b12e9197d5086cb9b507219ee95db113a917678b273bed6b8e3c1743b7116e69e222295163ff1caa1681fac09120eca307586e1a7", "3b3fd92eb72dad20333449f8e83cfb4a7789508d16918f03f53c52dac54ed8259740051e9c5fecf64344f7a82260edcc304c6528f659c77866a510d9c1d6ae5e", "874d6191b620e3261bef6864990db6ce9806f66b7970fdff8617187bb9fffdff5ae4df3edbd5d35e5b4f09020db03eab1e031dda2fbe03d1792170a0f3009cee", "3b79424c9c0dd436bace9e0ed4586a4f32b9ded50ae3ba69d472e88267fb505270cbad1e257691f7c47c5038297edda32ff26d0ed19174096161ecc14086dd62", cfb128_vectors.ciphertext_hex[0] } },
@@ -26,36 +30,29 @@ pub fn main() void {
     }) |vector| {
         inline for (.{ .ecb, .cbc, .ofb, .ctr, .cfb8, .cfb128 }, vector[1]) |tag, expected_hex| {
             const mode: hal.aes.Mode = tag;
-            const expected = hex(expected_hex);
+            const expected = comptime hex(expected_hex);
             const initial = if (mode == .ctr) hex("f0f1f2f3f4f5f6f7f8f9fafbfcfdfeff") else hex("000102030405060708090a0b0c0d0e0f");
-            var iv = initial;
-            inline for (.{ .encrypt, .decrypt }) |direction| {
-                // Decrypt in place, including CFB8's dependence on ciphertext.
-                var actual: [64]u8 = if (direction == .decrypt) expected else @splat(0);
-                const input = if (direction == .decrypt) &actual else &plain;
-                const wanted = if (direction == .decrypt) &plain else &expected;
-                iv = initial;
-                const failure: ?hal.aes.Error = if (hal.aes.crypt(&vector[0], mode, direction, &iv, input, &actual)) |_| null else |err| err;
-                const ok = failure == null and std.mem.eql(u8, wanted, &actual);
-                if (ok) {
-                    pass += 1;
-                    std.log.info("SELFTEST aes {s}_{d}_{s}: PASS", .{ @tagName(mode), vector[0].len * 8, @tagName(direction) });
-                } else {
-                    fail += 1;
-                    std.log.info("SELFTEST aes {s}_{d}_{s}: FAIL expected={s} actual={s} error={s}", .{
-                        @tagName(mode),
-                        vector[0].len * 8,
-                        @tagName(direction),
-                        std.fmt.bytesToHex(wanted, .lower),
-                        std.fmt.bytesToHex(&actual, .lower),
-                        if (failure) |err| @errorName(err) else "none",
-                    });
+            // AES-128 CFB128 has an unchanged byte in block three. Its first two
+            // blocks still test ciphertext feedback and expose every omitted write.
+            const alias_len = if (mode == .cfb128 and vector[0].len == 16) 32 else plain.len;
+            comptime {
+                for (plain[0..alias_len], expected[0..alias_len]) |p, c| {
+                    if (p == c) @compileError("in-place AES test must change every byte");
                 }
             }
+            inline for (.{ .encrypt, .decrypt }) |direction| {
+                const input = if (direction == .decrypt) &expected else &plain;
+                const wanted = if (direction == .decrypt) &plain else &expected;
+                var iv = initial;
+                var actual = selftest.inverted(wanted.*);
+                const ok = if (hal.aes.crypt(&vector[0], mode, direction, &iv, input, &actual)) |_| std.mem.eql(u8, wanted, &actual) else |_| false;
+                try report.record("{s}_{d}_{s}", .{ @tagName(mode), vector[0].len * 8, @tagName(direction) }, ok);
+
+                iv = initial;
+                var aliased = input[0..alias_len].*;
+                const alias_ok = if (hal.aes.crypt(&vector[0], mode, direction, &iv, &aliased, &aliased)) |_| std.mem.eql(u8, wanted[0..alias_len], &aliased) else |_| false;
+                try report.record("{s}_{d}_{s}_in_place", .{ @tagName(mode), vector[0].len * 8, @tagName(direction) }, alias_ok);
+            }
         }
-    }
-    while (true) {
-        std.log.info("SELFTEST aes DONE pass={} fail={}", .{ pass, fail });
-        hal.time.sleep_ms(1000);
     }
 }

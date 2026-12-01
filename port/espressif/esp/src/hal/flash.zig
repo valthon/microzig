@@ -1,12 +1,12 @@
-//! Raw, unencrypted ESP32-C3/C6 flash access. Call after HAL initialization, from
+//! Raw, unencrypted ESP32-C3/C6/H2 flash access. Call after HAL initialization, from
 //! task context, with no concurrent SPI1 users. No allocation or MMU changes.
 //! Offsets and lengths must be multiples of four; erase offsets are 4 KiB aligned.
 
 const compatibility = @import("compatibility.zig");
 const impl = switch (compatibility.chip) {
-    .esp32_h2 => @compileError("flash is not ported to ESP32-H2"),
     .esp32_c3 => @import("flash/esp32_c3.zig"),
     .esp32_c6 => @import("flash/esp32_c6.zig"),
+    .esp32_h2 => @import("flash/esp32_h2.zig"),
 };
 
 const std = @import("std");
@@ -49,6 +49,9 @@ pub const Flash = struct {
             diagnostics.after = rom.rom_spiflash_legacy_data.*;
             dest.* = diagnostics;
         };
+        // H2 also uses this MSPI/ROM setup (ESP-IDF v6.1.1
+        // bootloader_flash_config_esp32h2.c, soc/esp32h2/register/soc/spi_mem_reg.h,
+        // and esp32h2.rom.ld).
         // RAM boot has no guarantee that SPI1 or its pads were attached.
         // Direct/ESP boot already has a working cache mapping; attach only
         // when the legacy descriptor is incomplete, leaving MMU state alone.
@@ -61,7 +64,10 @@ pub const Flash = struct {
         // bootloader_flash_hardware_init attaches before RDID; update_flash_config
         // sets 64 KiB blocks, 4 KiB sectors, 256-byte pages and mask 0xffff.
         // https://github.com/espressif/esp-idf/blob/v5.4/components/bootloader_support/bootloader_flash/src/bootloader_flash_config_esp32c3.c
-        try result(impl.configure(id, size));
+        // Keep H2's bootloader configuration if the independent RDID probe
+        // agrees with its ROM descriptor and the geometry is already usable.
+        if (compatibility.chip != .esp32_h2 or diagnostics.attached or chip.device_id != id or chip.chip_size != size)
+            try result(impl.configure(id, size));
         var self: Flash = .{
             .size = size,
             .protected_end = 0,
@@ -94,7 +100,7 @@ pub const Flash = struct {
     /// an existing zero. Erase first to restore ones. Partial writes on errors
     /// are possible; no automatic retry or erase is performed.
     pub fn write(self: Flash, offset: u32, src: []const u8) IO_Error!void {
-        try self.check_range(offset, src.len, true);
+        try self.check_write(offset, src.len);
         var words: [64]u32 = undefined;
         const bytes = std.mem.asBytes(&words);
         var done: usize = 0;
@@ -110,10 +116,20 @@ pub const Flash = struct {
     }
 
     pub fn erase_sector(self: Flash, offset: u32) IO_Error!void {
-        if (offset % sector_size != 0) return error.Unaligned;
-        try self.check_range(offset, sector_size, true);
+        try self.check_erase_sector(offset);
         var unused: [64]u32 = undefined;
         try result(impl.transaction(.erase, offset, &unused, 0));
+    }
+
+    /// Validate a write range without issuing a flash command.
+    pub fn check_write(self: Flash, offset: u32, len: usize) IO_Error!void {
+        return self.check_range(offset, len, true);
+    }
+
+    /// Validate a sector erase without issuing a flash command.
+    pub fn check_erase_sector(self: Flash, offset: u32) IO_Error!void {
+        if (offset % sector_size != 0) return error.Unaligned;
+        return self.check_range(offset, sector_size, true);
     }
 
     /// A bounded data region outside boot metadata and all copies of the
@@ -151,9 +167,9 @@ pub const Flash = struct {
             const load = @extern(*const u8, .{ .name = "microzig_data_load_start", .linkage = .weak });
             const start = @intFromPtr(load);
             const drom: usize = switch (compatibility.chip) {
-                .esp32_h2 => @compileError("flash is not ported to ESP32-H2"),
                 .esp32_c3 => 0x3c00_0000,
-                .esp32_c6 => 0x4200_0000,
+                // H2: ESP-IDF v6.1.1 soc/esp32h2/include/soc/soc.h (SOC_DROM_LOW).
+                .esp32_c6, .esp32_h2 => 0x4200_0000,
             };
             if (start < drom or start > drom + 0x800000) return self.size;
             const end = start - drom + @intFromPtr(&microzig_data_end) - @intFromPtr(&microzig_data_start);

@@ -2,6 +2,9 @@
 const std = @import("std");
 const microzig = @import("microzig");
 const hal = microzig.hal;
+const is_h2 = hal.compatibility.chip == .esp32_h2;
+// ESP32-H2 datasheet v1.3 §§2.3.1–2.3.3: free GPIO pads outside USB and flash.
+const pad_a = if (is_h2) 10 else 0;
 pub const panic = microzig.panic;
 pub const std_options = microzig.std_options(.{ .log_level = .info, .logFn = hal.usb_serial_jtag.logger.log });
 comptime {
@@ -13,14 +16,14 @@ fn sample() u32 {
     var total: u32 = 0;
     const start = hal.time.get_time_since_boot().to_us();
     while (hal.time.get_time_since_boot().to_us() - start < 100_000) {
-        high += hal.gpio.num(0).read();
+        high += hal.gpio.num(pad_a).read();
         total += 1;
     }
     return high * 1000 / @max(1, total);
 }
 
 pub fn main() void {
-    const pin = hal.gpio.num(0);
+    const pin = hal.gpio.num(pad_a);
     pin.apply(.{ .input_enable = true, .output_enable = true });
     const channel = hal.sigma_delta.channel(0);
     channel.connect_pin(pin);

@@ -1,5 +1,8 @@
 const shared = @import("shared-registers");
-pub const ClockSource = enum(u2) { pll_f80m = 1, rc_fast = 2, xtal = 3 };
+const is_h2 = @import("../compatibility.zig").chip == .esp32_h2;
+// ESP-IDF v6.1.1 esp_hal_rmt/esp32h2/include/hal/rmt_ll.h. H2 TRM v1.2
+// §37.3.3 specifies the H2 fractional divider as A / B.
+pub const ClockSource = if (is_h2) enum(u1) { xtal = 0, rc_fast = 1 } else enum(u2) { pll_f80m = 1, rc_fast = 2, xtal = 3 };
 const microzig = @import("microzig");
 const peripherals = microzig.chip.peripherals;
 const ClockConfig = @import("../rmt.zig").ClockConfig;
@@ -9,8 +12,8 @@ const ClockConfig = @import("../rmt.zig").ClockConfig;
 pub fn configure_clock(config: ClockConfig) void {
     shared.guarded_modify(microzig.interrupt, &peripherals.PCR.RMT_SCLK_CONF, .{
         .RMT_SCLK_DIV_NUM = config.integer,
-        .RMT_SCLK_DIV_A = config.denominator,
-        .RMT_SCLK_DIV_B = config.numerator,
+        .RMT_SCLK_DIV_A = if (is_h2) config.numerator else config.denominator,
+        .RMT_SCLK_DIV_B = if (is_h2) config.denominator else config.numerator,
         .RMT_SCLK_SEL = @backingInt(config.source),
         .RMT_SCLK_EN = 1,
     });
@@ -25,7 +28,7 @@ pub fn configure_clock(config: ClockConfig) void {
 }
 
 const RMT = peripherals.RMT;
-// C6 TRM v1.2 §§37.3.1–37.3.7, 37.4–37.5: TX 0/1 and RX 2/3;
+// H2 TRM v1.2 §§37.3–37.5 and C6 TRM v1.2 §§37.3.1–37.3.7, 37.4–37.5: TX 0/1 and RX 2/3;
 // the vendor SVD indexes each RX register array from zero.
 
 const rmt = @import("../rmt.zig");

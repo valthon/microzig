@@ -2,6 +2,8 @@ const std = @import("std");
 const microzig = @import("microzig");
 const hal = microzig.hal;
 const flash = hal.flash;
+const reservation = @import("flash_test_reservation.zig");
+const TestError = flash.Error || reservation.Error || error{ImageUnverified};
 
 pub const panic = microzig.panic;
 pub const std_options = microzig.std_options(.{
@@ -12,20 +14,13 @@ comptime {
     _ = microzig.export_startup();
 }
 
-// Destructive scratch sector in the last 64 KiB of a 4 MiB part. Preserve
-// the verified C3 location; C6 uses the final sector. Protection stays on:
-// an image reaching the scratch sector must refuse the destructive checks.
-const scratch: u32 = switch (hal.compatibility.chip) {
-    .esp32_h2 => @compileError("selftest_flash is not ported to ESP32-H2"),
-    .esp32_c3 => 0x3f0000,
-    .esp32_c6 => 0x3ff000,
-};
 var pattern: [flash.sector_size]u8 = undefined;
 var actual: [flash.sector_size]u8 = undefined;
 const names = [_][]const u8{ "erase", "pattern", "nor_and", "bounds", "image_guard" };
 const Evidence = struct {
     stage: []const u8 = "init",
     diagnostics: flash.Diagnostics = .{},
+    scratch: u32 = 0,
     offset: usize = 0,
     expected: u32 = 0,
     observed: u32 = 0,
@@ -34,7 +29,7 @@ const Evidence = struct {
 
 pub fn main() void {
     var passed: [names.len]bool = @splat(false);
-    var failure: ?flash.Error = null;
+    var failure: ?TestError = null;
     var evidence: Evidence = .{};
     run(&passed, &evidence) catch |err| {
         failure = err;
@@ -45,7 +40,7 @@ pub fn main() void {
         for (names, passed) |name, ok| {
             if (ok) count += 1;
             std.log.info("SELFTEST flash {s}: {s} scratch=0x{X} {s}", .{
-                name, if (ok) "PASS" else "FAIL", scratch, if (failure) |err| @errorName(err) else "comparison",
+                name, if (ok) "PASS" else "FAIL", evidence.scratch, if (failure) |err| @errorName(err) else "comparison",
             });
             if (!ok) {
                 std.log.info("SELFTEST flash {s}: stopped_at={s}", .{ name, evidence.stage });
@@ -68,13 +63,12 @@ pub fn main() void {
     }
 }
 
-fn run(passed: *[names.len]bool, evidence: *Evidence) flash.Error!void {
+fn run(passed: *[names.len]bool, evidence: *Evidence) TestError!void {
     const device = try flash.Flash.init(.{ .diagnostics = &evidence.diagnostics });
-    evidence.stage = "size";
-    evidence.expected = 0x400000;
-    evidence.observed = device.size;
-    evidence.comparison = true;
-    if (device.size != 0x400000) return error.UnsupportedFlash;
+    evidence.stage = "scratch_reservation";
+    const reserved = try reserved_sector(device);
+    const scratch = reserved.scratch;
+    evidence.scratch = scratch;
 
     evidence.stage = "bounds";
     evidence.comparison = false;
@@ -90,22 +84,28 @@ fn run(passed: *[names.len]bool, evidence: *Evidence) flash.Error!void {
         evidence.comparison = true;
         return;
     }
-    // Check the public protection boundary without attempting a destructive
-    // operation on the image, even if the driver were to regress.
     evidence.stage = "image_guard";
-    evidence.expected = scratch;
+    evidence.expected = reserved.image_end;
     evidence.observed = device.protected_end;
     evidence.comparison = true;
-    passed[4] = device.allow_running_image == false and
-        (microzig.config.ram_image or (device.protected_end > 0 and device.protected_end <= scratch));
-    if (!passed[4]) return error.RunningImage;
+    if (device.allow_running_image or device.protected_end > scratch) return error.RunningImage;
+    // Exercise the real validators without issuing a command to the live app.
+    if (device.protected_end < reserved.image_end) return error.ImageUnverified;
+    if (device.check_write(reserved.image_end - 4, 4)) |_| return else |err| {
+        if (err != error.RunningImage) return err;
+    }
+    const last_sector = (reserved.image_end - 1) & ~@as(u32, flash.sector_size - 1);
+    if (device.check_erase_sector(last_sector)) |_| return else |err| {
+        if (err != error.RunningImage) return err;
+    }
+    passed[4] = true;
 
     evidence.stage = "erase";
     evidence.comparison = false;
     try device.erase_sector(scratch);
     try device.read(scratch, &actual);
-    passed[0] = std.mem.allEqual(u8, &actual, 0xff);
-    if (!passed[0]) {
+    const initially_erased = std.mem.allEqual(u8, &actual, 0xff);
+    if (!initially_erased) {
         for (actual, 0..) |byte, i| {
             if (byte != 0xff) {
                 evidence.offset = scratch + i;
@@ -138,14 +138,76 @@ fn run(passed: *[names.len]bool, evidence: *Evidence) flash.Error!void {
     for (&pattern) |*byte| byte.* &= 0x5a;
     try device.read(scratch, &actual);
     passed[2] = std.mem.eql(u8, &pattern, &actual);
-    if (!passed[2]) record_mismatch(evidence);
+    if (!passed[2]) {
+        record_mismatch(evidence);
+        return;
+    }
+    // Prove the sector changed from programmed bits to erased bits.
+    evidence.stage = "erase_programmed";
+    try device.erase_sector(scratch);
+    try device.read(scratch, &actual);
+    passed[0] = std.mem.allEqual(u8, &actual, 0xff);
     // No mmap API: the driver leaves all bootloader MMU mappings untouched.
+}
+
+const Reservation = struct {
+    scratch: u32,
+    image_end: u32,
+};
+
+fn reserved_sector(device: flash.Flash) TestError!Reservation {
+    const pt = hal.partition_table;
+    const configured_offset = @import("flash_test_options").table_offset;
+    const table_offset = configured_offset orelse pt.default_offset;
+    if (table_offset < pt.default_offset or table_offset % flash.sector_size != 0 or
+        table_offset > device.size or device.size - table_offset < flash.sector_size)
+        return error.ScratchUnreserved;
+
+    var raw: [pt.table_size]u8 = undefined;
+    try device.read(table_offset, &raw);
+    const selected = try reservation.select(&raw, device.size, configured_offset);
+    var image_end: u32 = 0;
+    for (selected.table.entries[0..selected.table.count]) |entry| {
+        if (entry.type == .app)
+            image_end = @max(image_end, try installed_image_end(device, entry));
+    }
+    if (image_end == 0) return error.ImageUnverified;
+    if (selected.scratch < image_end) return error.ScratchUnreserved;
+    return .{ .scratch = selected.scratch, .image_end = image_end };
+}
+
+fn installed_image_end(device: flash.Flash, partition: hal.partition_table.Partition) TestError!u32 {
+    // Read the image at the verified app partition, independently of the
+    // byte count returned by Flash.init. ESP-IDF v6.1.1
+    // bootloader_support/include/esp_app_format.h and MicroZig elf2image
+    // define the header, segment headers, padded checksum and appended hash.
+    const entry = @intFromPtr(@extern(*const u8, .{ .name = "_start" }));
+    var header: [hal.esp_image.IMAGE_HEADER_LEN]u8 = undefined;
+    if (partition.size < header.len) return error.ImageUnverified;
+    try device.read(partition.offset, &header);
+    if (header[0] != 0xe9 or std.mem.readInt(u32, header[4..8], .little) != entry) return 0;
+    if (header[1] == 0 or header[1] > 16 or header[23] > 1) return error.ImageUnverified;
+
+    var cursor: u32 = header.len;
+    for (0..header[1]) |_| {
+        var segment: [hal.esp_image.SEGMENT_HEADER_LEN]u8 = undefined;
+        if (partition.size - cursor < segment.len) return error.ImageUnverified;
+        try device.read(partition.offset + cursor, &segment);
+        cursor += segment.len;
+        const len = std.mem.readInt(u32, segment[4..8], .little);
+        if (len % 4 != 0 or len > partition.size - cursor) return error.ImageUnverified;
+        cursor += len;
+    }
+    const checksum_end = std.mem.alignForward(u32, cursor + 1, 16);
+    const image_end = checksum_end + @as(u32, header[23]) * 32;
+    if (image_end > partition.size) return error.ImageUnverified;
+    return partition.offset + image_end;
 }
 
 fn record_mismatch(evidence: *Evidence) void {
     for (pattern, actual, 0..) |expected, observed, i| {
         if (expected != observed) {
-            evidence.offset = scratch + i;
+            evidence.offset = evidence.scratch + i;
             evidence.expected = expected;
             evidence.observed = observed;
             evidence.comparison = true;

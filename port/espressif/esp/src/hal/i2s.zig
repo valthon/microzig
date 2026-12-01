@@ -10,11 +10,14 @@ const system = @import("system.zig");
 const gpio = @import("gpio.zig");
 const gdma = @import("gdma.zig");
 const time = @import("time.zig");
+const is_h2 = compatibility.chip == .esp32_h2;
 const hw = switch (compatibility.chip) {
-    .esp32_h2 => @compileError("i2s is not ported to ESP32-H2"),
     .esp32_c3 => microzig.chip.peripherals.I2S,
-    .esp32_c6 => microzig.chip.peripherals.I2S0,
+    .esp32_c6, .esp32_h2 => microzig.chip.peripherals.I2S0,
 };
+// ESP-IDF v6.1.1 esp_hal_i2s/esp32h2/include/hal/i2s_ll.h and
+// soc/esp32h2/register/soc/i2s_struct.h: source 0 is XTAL, EOF counts bytes.
+const source_clock_hz = if (is_h2) microzig.hal.clocks.xtal_clk_freq else 160_000_000;
 pub const SampleBits = enum(u6) { bits16 = 16, bits32 = 32 };
 pub const Config = struct {
     bits: SampleBits = .bits16,
@@ -22,9 +25,9 @@ pub const Config = struct {
     ws: gpio.Pin,
     tx_data: ?gpio.Pin = null,
     rx_data: ?gpio.Pin = null,
-    /// BCK = PLL160M / clock_divider / bck_divider. Sample rate is
+    /// BCK = source_clock_hz / clock_divider / bck_divider. Sample rate is
     /// BCK / (2 * bits). Both dividers are integer; no rate rounding is hidden.
-    clock_divider: u8 = 20,
+    clock_divider: u8 = source_clock_hz / 8_000_000,
     /// At least eight core clocks per BCK, including the duplex RX slave.
     bck_divider: u7 = 8,
     /// RX_EOF_NUM byte-count override for silicon diagnostics. Null selects
@@ -48,10 +51,11 @@ fn configure_clocks(config: Config, tx: bool) void {
     // C6 §30.6: set a small integer divider first, then the fractional
     // coefficients, then the requested integer divider. The small-divider
     // transition also follows ESP-IDF i2s_ll_*_set_raw_clk_div's workaround.
-    if (compatibility.chip == .esp32_c6) {
+    if (compatibility.chip != .esp32_c3) {
+        const source = if (is_h2) 0 else 2;
         const pcr = microzig.chip.peripherals.PCR;
-        pcr.I2S_TX_CLKM_CONF.modify(.{ .I2S_TX_CLKM_EN = 1, .I2S_TX_CLKM_SEL = 2, .I2S_TX_CLKM_DIV_NUM = 2 });
-        pcr.I2S_RX_CLKM_CONF.modify(.{ .I2S_RX_CLKM_EN = 1, .I2S_RX_CLKM_SEL = 2, .I2S_RX_CLKM_DIV_NUM = 2, .I2S_MCLK_SEL = @as(u1, @intFromBool(!tx)) });
+        pcr.I2S_TX_CLKM_CONF.modify(.{ .I2S_TX_CLKM_EN = 1, .I2S_TX_CLKM_SEL = source, .I2S_TX_CLKM_DIV_NUM = 2 });
+        pcr.I2S_RX_CLKM_CONF.modify(.{ .I2S_RX_CLKM_EN = 1, .I2S_RX_CLKM_SEL = source, .I2S_RX_CLKM_DIV_NUM = 2, .I2S_MCLK_SEL = @as(u1, @intFromBool(!tx)) });
         pcr.I2S_TX_CLKM_DIV_CONF.write(.{ .I2S_TX_CLKM_DIV_X = 0, .I2S_TX_CLKM_DIV_Y = 1, .I2S_TX_CLKM_DIV_Z = 0, .I2S_TX_CLKM_DIV_YN1 = 0 });
         pcr.I2S_RX_CLKM_DIV_CONF.write(.{ .I2S_RX_CLKM_DIV_X = 0, .I2S_RX_CLKM_DIV_Y = 1, .I2S_RX_CLKM_DIV_Z = 0, .I2S_RX_CLKM_DIV_YN1 = 0 });
         pcr.I2S_TX_CLKM_CONF.modify(.{ .I2S_TX_CLKM_DIV_NUM = config.clock_divider });
@@ -139,8 +143,18 @@ pub fn Port(comptime channel: u2) type {
             hw.TX_CONF.write(.{ .TX_SLAVE_MOD = 0, .TX_TDM_EN = 1, .TX_PDM_EN = 0, .TX_MONO = 0, .TX_PCM_BYPASS = 1, .TX_STOP_EN = 1, .TX_BIG_ENDIAN = 0, .TX_BIT_ORDER = 0, .TX_LEFT_ALIGN = 1, .TX_WS_IDLE_POL = 0, .SIG_LOOPBACK = @as(u1, @intFromBool(tx and rx)) });
             hw.RX_CONF.write(.{ .RX_SLAVE_MOD = @as(u1, @intFromBool(tx)), .RX_TDM_EN = 1, .RX_PDM_EN = 0, .RX_MONO = 0, .RX_PCM_BYPASS = 1, .RX_STOP_MODE = 1, .RX_BIG_ENDIAN = 0, .RX_BIT_ORDER = 0, .RX_LEFT_ALIGN = 1, .RX_WS_IDLE_POL = 0 });
             const bits_minus_one: u5 = @intCast(@backingInt(config.bits) - 1);
-            hw.TX_CONF1.modify(.{ .TX_BITS_MOD = bits_minus_one, .TX_TDM_CHAN_BITS = bits_minus_one, .TX_HALF_SAMPLE_BITS = bits_minus_one, .TX_TDM_WS_WIDTH = bits_minus_one, .TX_MSB_SHIFT = 1, .TX_BCK_DIV_NUM = @as(u6, @intCast(config.bck_divider - 1)) });
-            hw.RX_CONF1.modify(.{ .RX_BITS_MOD = bits_minus_one, .RX_TDM_CHAN_BITS = bits_minus_one, .RX_HALF_SAMPLE_BITS = bits_minus_one, .RX_TDM_WS_WIDTH = bits_minus_one, .RX_MSB_SHIFT = 1, .RX_BCK_DIV_NUM = @as(u6, @intCast(config.bck_divider - 1)) });
+            const bck_divider: u6 = @intCast(config.bck_divider - 1);
+            // ESP-IDF v6.1.1 esp_hal_i2s/esp32h2/include/hal/i2s_ll.h:
+            // H2 puts the BCK divider and Philips MSB shift in CONF.
+            if (is_h2) {
+                hw.TX_CONF1.modify(.{ .TX_BITS_MOD = bits_minus_one, .TX_TDM_CHAN_BITS = bits_minus_one, .TX_HALF_SAMPLE_BITS = bits_minus_one, .TX_TDM_WS_WIDTH = bits_minus_one });
+                hw.RX_CONF1.modify(.{ .RX_BITS_MOD = bits_minus_one, .RX_TDM_CHAN_BITS = bits_minus_one, .RX_HALF_SAMPLE_BITS = bits_minus_one, .RX_TDM_WS_WIDTH = bits_minus_one });
+                hw.TX_CONF.modify(.{ .TX_MSB_SHIFT = 1, .TX_BCK_DIV_NUM = bck_divider });
+                hw.RX_CONF.modify(.{ .RX_MSB_SHIFT = 1, .RX_BCK_DIV_NUM = bck_divider });
+            } else {
+                hw.TX_CONF1.modify(.{ .TX_BITS_MOD = bits_minus_one, .TX_TDM_CHAN_BITS = bits_minus_one, .TX_HALF_SAMPLE_BITS = bits_minus_one, .TX_TDM_WS_WIDTH = bits_minus_one, .TX_MSB_SHIFT = 1, .TX_BCK_DIV_NUM = bck_divider });
+                hw.RX_CONF1.modify(.{ .RX_BITS_MOD = bits_minus_one, .RX_TDM_CHAN_BITS = bits_minus_one, .RX_HALF_SAMPLE_BITS = bits_minus_one, .RX_TDM_WS_WIDTH = bits_minus_one, .RX_MSB_SHIFT = 1, .RX_BCK_DIV_NUM = bck_divider });
+            }
             var tx_slots = std.mem.zeroes(@TypeOf(hw.TX_TDM_CTRL.read()));
             tx_slots.TX_TDM_CHAN0_EN = 1;
             tx_slots.TX_TDM_CHAN1_EN = 1;

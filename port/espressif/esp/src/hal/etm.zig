@@ -1,17 +1,28 @@
 //! ESP32-C6 TRM v1.2 §11.3.2–11.3.5 and §7.14.
+//! H2 IDs and channel registers follow ESP-IDF v6.1.1 soc/esp32h2/include/soc/soc_etm_source.h,
+//! hal/esp32h2/include/hal/etm_ll.h and esp_hal_gpio/esp32h2/include/hal/gpio_etm_ll.h.
 //! Polling-free event/task routing; the caller owns the selected channels/pads.
 const std = @import("std");
 const microzig = @import("microzig");
 const gpio = @import("gpio.zig");
 const system = @import("system.zig");
+const is_h2 = @import("compatibility.zig").chip == .esp32_h2;
 comptime {
-    if (@import("compatibility.zig").chip != .esp32_c6) @compileError("ETM requires ESP32-C6");
+    if (@import("compatibility.zig").chip == .esp32_c3) @compileError("ETM requires ESP32-C6 or ESP32-H2");
 }
 const ETM = microzig.chip.peripherals.SOC_ETM;
 const GPIO_SD = microzig.chip.peripherals.GPIO_SD;
 
 pub fn apply() void {
-    system.enable_clocks_and_release_reset(.{ .etm = true });
+    if (is_h2) {
+        // ESP-IDF v6.1.1 hal/esp32h2/include/hal/etm_ll.h.
+        const pcr = microzig.chip.peripherals.PCR;
+        const cs = microzig.interrupt.enter_critical_section();
+        defer cs.leave();
+        pcr.ETM_CONF.modify(.{ .ETM_CLK_EN = 1, .ETM_RST_EN = 0 });
+    } else {
+        system.enable_clocks_and_release_reset(.{ .etm = true });
+    }
 }
 
 /// IDs from TRM Tables 11.3-1/11.3-2. Peripheral event/task enables
@@ -40,7 +51,8 @@ pub fn gpio_event(comptime index: u3, pin: gpio.Pin, edge: Edge) Event {
 /// Bind a pad to one of eight GPIO task groups; several pads can share a group.
 /// Configure the pad as a GPIO output first. Disable its matrix route to unbind.
 pub fn gpio_task(comptime pin: u5, index: u3, action: Action, enabled: bool) Task {
-    if (pin >= 31) @compileError("invalid C6 GPIO");
+    if (pin >= gpio.pin_count) @compileError("invalid GPIO");
+    if (is_h2) _ = comptime gpio.num(pin);
     const reg = &@field(GPIO_SD, std.fmt.comptimePrint("ETM_TASK_P{d}_CFG", .{pin / 4}));
     const cs = microzig.interrupt.enter_critical_section();
     defer cs.leave();

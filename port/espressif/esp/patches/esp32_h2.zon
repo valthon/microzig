@@ -2,6 +2,36 @@
 // ESP-IDF v6.1.1 components/soc/esp32h2/include/soc/interrupt_reg.h selects
 // PLIC, and components/soc/esp32h2/register/soc/plic_reg.h defines its layout.
 .{
+    // ESP-IDF v6.1.1 soc/esp32h2/include/modem/{reg_base,i2c_ana_mst_reg}.h
+    // and esp_hal_regi2c/esp32h2/regi2c_impl.c define the missing SAR master.
+    .{ .add_peripheral = .{
+        .device_name = "ESP32-H2",
+        .name = "I2C_ANA_MST",
+        .description = "Analog register I2C master",
+        .base_address = 0x600AD800,
+        .registers = .{
+            .{ .name = "I2C0_CTRL", .offset_bytes = 0, .size_bits = 32, .fields = .{
+                .{ .name = "SLAVE_ID", .offset_bits = 0, .size_bits = 8 },
+                .{ .name = "REGISTER", .offset_bits = 8, .size_bits = 8 },
+                .{ .name = "DATA", .offset_bits = 16, .size_bits = 8 },
+                .{ .name = "WRITE", .offset_bits = 24, .size_bits = 1 },
+                .{ .name = "BUSY", .offset_bits = 25, .size_bits = 1, .access = .read_only },
+            } },
+            .{ .name = "I2C1_CTRL", .offset_bytes = 4, .size_bits = 32, .fields = .{
+                .{ .name = "SLAVE_ID", .offset_bits = 0, .size_bits = 8 },
+                .{ .name = "REGISTER", .offset_bits = 8, .size_bits = 8 },
+                .{ .name = "DATA", .offset_bits = 16, .size_bits = 8 },
+                .{ .name = "WRITE", .offset_bits = 24, .size_bits = 1 },
+                .{ .name = "BUSY", .offset_bits = 25, .size_bits = 1, .access = .read_only },
+            } },
+            .{ .name = "ANA_CONF1", .offset_bytes = 0x1c, .size_bits = 32, .fields = .{
+                .{ .name = "READ_MASK", .offset_bits = 0, .size_bits = 24 },
+            } },
+            .{ .name = "ANA_CONF2", .offset_bytes = 0x20, .size_bits = 32, .fields = .{
+                .{ .name = "SAR_MST_SEL", .offset_bits = 11, .size_bits = 1 },
+            } },
+        },
+    } },
     .{ .add_peripheral = .{
         .device_name = "ESP32-H2",
         .name = "PLIC_MX",
@@ -59,5 +89,100 @@
         .offset_bytes = 0x190,
         .expected_name = "OUT_CONF0_CH0",
         .name = "OUT_CONF0_CH1",
+    } },
+    // ESP-IDF v6.1.1 components/soc/esp32h2/register/soc/{reg_base,sha_reg}.h:
+    // SHA CPU windows use 32-bit accesses and both triggers use bit 0.
+    .{ .add_peripheral = .{
+        .device_name = "ESP32-H2",
+        .name = "SHA_CPU",
+        .base_address = 0x60089000,
+        .registers = .{
+            .{ .name = "H0", .offset_bytes = 0x40, .size_bits = 32, .fields = .{.{ .name = "VALUE", .offset_bits = 0, .size_bits = 32 }} },
+            .{ .name = "H1", .offset_bytes = 0x44, .size_bits = 32, .fields = .{.{ .name = "VALUE", .offset_bits = 0, .size_bits = 32 }} },
+            .{ .name = "H2", .offset_bytes = 0x48, .size_bits = 32, .fields = .{.{ .name = "VALUE", .offset_bits = 0, .size_bits = 32 }} },
+            .{ .name = "H3", .offset_bytes = 0x4c, .size_bits = 32, .fields = .{.{ .name = "VALUE", .offset_bits = 0, .size_bits = 32 }} },
+            .{ .name = "H4", .offset_bytes = 0x50, .size_bits = 32, .fields = .{.{ .name = "VALUE", .offset_bits = 0, .size_bits = 32 }} },
+            .{ .name = "H5", .offset_bytes = 0x54, .size_bits = 32, .fields = .{.{ .name = "VALUE", .offset_bits = 0, .size_bits = 32 }} },
+            .{ .name = "H6", .offset_bytes = 0x58, .size_bits = 32, .fields = .{.{ .name = "VALUE", .offset_bits = 0, .size_bits = 32 }} },
+            .{ .name = "H7", .offset_bytes = 0x5c, .size_bits = 32, .fields = .{.{ .name = "VALUE", .offset_bits = 0, .size_bits = 32 }} },
+            .{ .name = "M0", .offset_bytes = 0x80, .size_bits = 32, .fields = .{.{ .name = "VALUE", .offset_bits = 0, .size_bits = 32 }} },
+            .{ .name = "M1", .offset_bytes = 0x84, .size_bits = 32, .fields = .{.{ .name = "VALUE", .offset_bits = 0, .size_bits = 32 }} },
+            .{ .name = "M2", .offset_bytes = 0x88, .size_bits = 32, .fields = .{.{ .name = "VALUE", .offset_bits = 0, .size_bits = 32 }} },
+            .{ .name = "M3", .offset_bytes = 0x8c, .size_bits = 32, .fields = .{.{ .name = "VALUE", .offset_bits = 0, .size_bits = 32 }} },
+            .{ .name = "M4", .offset_bytes = 0x90, .size_bits = 32, .fields = .{.{ .name = "VALUE", .offset_bits = 0, .size_bits = 32 }} },
+            .{ .name = "M5", .offset_bytes = 0x94, .size_bits = 32, .fields = .{.{ .name = "VALUE", .offset_bits = 0, .size_bits = 32 }} },
+            .{ .name = "M6", .offset_bytes = 0x98, .size_bits = 32, .fields = .{.{ .name = "VALUE", .offset_bits = 0, .size_bits = 32 }} },
+            .{ .name = "M7", .offset_bytes = 0x9c, .size_bits = 32, .fields = .{.{ .name = "VALUE", .offset_bits = 0, .size_bits = 32 }} },
+            .{ .name = "M8", .offset_bytes = 0xa0, .size_bits = 32, .fields = .{.{ .name = "VALUE", .offset_bits = 0, .size_bits = 32 }} },
+            .{ .name = "M9", .offset_bytes = 0xa4, .size_bits = 32, .fields = .{.{ .name = "VALUE", .offset_bits = 0, .size_bits = 32 }} },
+            .{ .name = "M10", .offset_bytes = 0xa8, .size_bits = 32, .fields = .{.{ .name = "VALUE", .offset_bits = 0, .size_bits = 32 }} },
+            .{ .name = "M11", .offset_bytes = 0xac, .size_bits = 32, .fields = .{.{ .name = "VALUE", .offset_bits = 0, .size_bits = 32 }} },
+            .{ .name = "M12", .offset_bytes = 0xb0, .size_bits = 32, .fields = .{.{ .name = "VALUE", .offset_bits = 0, .size_bits = 32 }} },
+            .{ .name = "M13", .offset_bytes = 0xb4, .size_bits = 32, .fields = .{.{ .name = "VALUE", .offset_bits = 0, .size_bits = 32 }} },
+            .{ .name = "M14", .offset_bytes = 0xb8, .size_bits = 32, .fields = .{.{ .name = "VALUE", .offset_bits = 0, .size_bits = 32 }} },
+            .{ .name = "M15", .offset_bytes = 0xbc, .size_bits = 32, .fields = .{.{ .name = "VALUE", .offset_bits = 0, .size_bits = 32 }} },
+            .{ .name = "START", .offset_bytes = 0x10, .size_bits = 32, .fields = .{.{ .name = "VALUE", .offset_bits = 0, .size_bits = 1 }} },
+            .{ .name = "CONTINUE", .offset_bytes = 0x14, .size_bits = 32, .fields = .{.{ .name = "VALUE", .offset_bits = 0, .size_bits = 1 }} },
+        },
+    } },
+    // ESP-IDF v6.1.1 components/soc/esp32h2/register/soc/{reg_base,rsa_reg}.h:
+    // First 32-bit word of each operand bank (H2 TRM v1.2 Table 22.4-1).
+    // The SVD exposes only 16 bytes per bank.
+    .{ .add_peripheral = .{
+        .device_name = "ESP32-H2",
+        .name = "RSA_CPU",
+        .base_address = 0x6008a000,
+        .registers = .{
+            .{ .name = "M0", .offset_bytes = 0x0, .size_bits = 32, .fields = .{.{ .name = "VALUE", .offset_bits = 0, .size_bits = 32 }} },
+            .{ .name = "Z0", .offset_bytes = 0x200, .size_bits = 32, .fields = .{.{ .name = "VALUE", .offset_bits = 0, .size_bits = 32 }} },
+            .{ .name = "Y0", .offset_bytes = 0x400, .size_bits = 32, .fields = .{.{ .name = "VALUE", .offset_bits = 0, .size_bits = 32 }} },
+            .{ .name = "X0", .offset_bytes = 0x600, .size_bits = 32, .fields = .{.{ .name = "VALUE", .offset_bits = 0, .size_bits = 32 }} },
+        },
+    } },
+    // ESP-IDF v6.1.1 components/soc/esp32h2/register/soc/{reg_base,ecc_mult_reg}.h
+    // and components/esp_hal_security/esp32h2/include/hal/ecc_ll.h:
+    // The CPU writes 32-bit words to the K, PX and PY windows.
+    .{ .add_peripheral = .{
+        .device_name = "ESP32-H2",
+        .name = "ECC_CPU",
+        .base_address = 0x6008b000,
+        .registers = .{
+            .{ .name = "K0", .offset_bytes = 0x100, .size_bits = 32, .fields = .{.{ .name = "VALUE", .offset_bits = 0, .size_bits = 32 }} },
+            .{ .name = "K1", .offset_bytes = 0x104, .size_bits = 32, .fields = .{.{ .name = "VALUE", .offset_bits = 0, .size_bits = 32 }} },
+            .{ .name = "K2", .offset_bytes = 0x108, .size_bits = 32, .fields = .{.{ .name = "VALUE", .offset_bits = 0, .size_bits = 32 }} },
+            .{ .name = "K3", .offset_bytes = 0x10c, .size_bits = 32, .fields = .{.{ .name = "VALUE", .offset_bits = 0, .size_bits = 32 }} },
+            .{ .name = "K4", .offset_bytes = 0x110, .size_bits = 32, .fields = .{.{ .name = "VALUE", .offset_bits = 0, .size_bits = 32 }} },
+            .{ .name = "K5", .offset_bytes = 0x114, .size_bits = 32, .fields = .{.{ .name = "VALUE", .offset_bits = 0, .size_bits = 32 }} },
+            .{ .name = "K6", .offset_bytes = 0x118, .size_bits = 32, .fields = .{.{ .name = "VALUE", .offset_bits = 0, .size_bits = 32 }} },
+            .{ .name = "K7", .offset_bytes = 0x11c, .size_bits = 32, .fields = .{.{ .name = "VALUE", .offset_bits = 0, .size_bits = 32 }} },
+            .{ .name = "PX0", .offset_bytes = 0x120, .size_bits = 32, .fields = .{.{ .name = "VALUE", .offset_bits = 0, .size_bits = 32 }} },
+            .{ .name = "PX1", .offset_bytes = 0x124, .size_bits = 32, .fields = .{.{ .name = "VALUE", .offset_bits = 0, .size_bits = 32 }} },
+            .{ .name = "PX2", .offset_bytes = 0x128, .size_bits = 32, .fields = .{.{ .name = "VALUE", .offset_bits = 0, .size_bits = 32 }} },
+            .{ .name = "PX3", .offset_bytes = 0x12c, .size_bits = 32, .fields = .{.{ .name = "VALUE", .offset_bits = 0, .size_bits = 32 }} },
+            .{ .name = "PX4", .offset_bytes = 0x130, .size_bits = 32, .fields = .{.{ .name = "VALUE", .offset_bits = 0, .size_bits = 32 }} },
+            .{ .name = "PX5", .offset_bytes = 0x134, .size_bits = 32, .fields = .{.{ .name = "VALUE", .offset_bits = 0, .size_bits = 32 }} },
+            .{ .name = "PX6", .offset_bytes = 0x138, .size_bits = 32, .fields = .{.{ .name = "VALUE", .offset_bits = 0, .size_bits = 32 }} },
+            .{ .name = "PX7", .offset_bytes = 0x13c, .size_bits = 32, .fields = .{.{ .name = "VALUE", .offset_bits = 0, .size_bits = 32 }} },
+            .{ .name = "PY0", .offset_bytes = 0x140, .size_bits = 32, .fields = .{.{ .name = "VALUE", .offset_bits = 0, .size_bits = 32 }} },
+            .{ .name = "PY1", .offset_bytes = 0x144, .size_bits = 32, .fields = .{.{ .name = "VALUE", .offset_bits = 0, .size_bits = 32 }} },
+            .{ .name = "PY2", .offset_bytes = 0x148, .size_bits = 32, .fields = .{.{ .name = "VALUE", .offset_bits = 0, .size_bits = 32 }} },
+            .{ .name = "PY3", .offset_bytes = 0x14c, .size_bits = 32, .fields = .{.{ .name = "VALUE", .offset_bits = 0, .size_bits = 32 }} },
+            .{ .name = "PY4", .offset_bytes = 0x150, .size_bits = 32, .fields = .{.{ .name = "VALUE", .offset_bits = 0, .size_bits = 32 }} },
+            .{ .name = "PY5", .offset_bytes = 0x154, .size_bits = 32, .fields = .{.{ .name = "VALUE", .offset_bits = 0, .size_bits = 32 }} },
+            .{ .name = "PY6", .offset_bytes = 0x158, .size_bits = 32, .fields = .{.{ .name = "VALUE", .offset_bits = 0, .size_bits = 32 }} },
+            .{ .name = "PY7", .offset_bytes = 0x15c, .size_bits = 32, .fields = .{.{ .name = "VALUE", .offset_bits = 0, .size_bits = 32 }} },
+        },
+    } },
+    // ESP-IDF v6.1.1 soc/esp32h2/register/soc/lpperi_reg.h
+    // inserts RNG_CFG before RNG_DATA on ECO5 (rev 1.2 and later).
+    .{ .add_peripheral = .{
+        .device_name = "ESP32-H2",
+        .name = "LP_RNG_ECO5",
+        .base_address = 0x600b280c,
+        .registers = .{
+            .{ .name = "DATA", .offset_bytes = 0, .size_bits = 32, .access = .read_only, .fields = .{
+                .{ .name = "RND_DATA", .offset_bits = 0, .size_bits = 32 },
+            } },
+        },
     } },
 }

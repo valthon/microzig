@@ -1,10 +1,12 @@
 // C6 TRM v1.2 §§8.5.1 (PCR TWAI0/1_CONF and FUNC_CLK_CONF),
 // 33.3–33.6: separate register banks, XTAL functional clock and GPIO routes.
+// ESP-IDF v6.1.1 soc/esp32h2 register/soc/{twai_struct,pcr_reg}.h,
+// include/soc/{gpio_sig_map,soc_caps,clk_tree_defs}.h: H2 shares controller 0.
 const std = @import("std");
 const microzig = @import("microzig");
 const hal = microzig.hal;
 const twai = @import("../twai.zig");
-pub const controller_count = 2;
+pub const controller_count = if (hal.compatibility.chip == .esp32_h2) 1 else 2;
 pub fn Instance(comptime index: usize) type {
     if (index >= controller_count) @compileError("TWAI controller does not exist on this chip");
     return struct {
