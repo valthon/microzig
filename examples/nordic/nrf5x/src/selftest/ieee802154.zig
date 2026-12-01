@@ -23,6 +23,13 @@
 //! It tries up to five AR sends to 0x0001 at 200 ms intervals, then sniffs
 //! channel 25 for 3 s. The H2 automatically ACKs in filtered RX. With no
 //! peer the peer and idle RX cases report FAIL.
+//!
+//! For an ESP bench, reset this board and start the ESP test within six
+//! seconds. A broadcast start probe on channel 25 selects the air observer.
+//! It timestamps data and ACKs from the radio and repeats the capture over USB.
+//! For passive Close capture, flash xiao_nrf52840_sense_selftest_ieee802154_passive
+//! instead. Open USB CDC and wait for PASSIVE READY. Frames stream from
+//! channel 25, including bad FCS.
 const std = @import("std");
 const builtin = @import("builtin");
 const microzig = @import("microzig");
@@ -36,6 +43,9 @@ pub const panic = microzig.panic;
 pub const init = harness.init;
 pub const microzig_options: microzig.Options = .{ .hal = .{ .ieee802154 = true } };
 pub const std_options = microzig.std_options(.{});
+// The observer reports 96 frame records, two six-pair reference exchanges,
+// a verdict, and the harness DONE footer. The host test exercises their widths.
+pub const selftest_report_bytes = 16_384;
 
 comptime {
     if (!builtin.is_test) _ = microzig.export_startup();
@@ -69,6 +79,11 @@ pub fn main() void {
         hardware.deinit() catch |deinit_err| fail("deinit", deinit_err);
         harness.finish(suite);
     };
+    if (passive_at_boot()) passive_capture(radio);
+    select_air_observer(radio) catch |err| {
+        harness.check(suite, "air_observer", false, "error={s}", .{@errorName(err)});
+        harness.finish(suite);
+    };
     harness.check(suite, "init", true, "channel=25 pan=0x1234 short=0x0003", .{});
 
     radio.set_rx_on_when_idle(false) catch |err| stop_case(radio, "init", err);
@@ -85,6 +100,266 @@ pub fn main() void {
     sleep_when_ready(radio) catch |err| stop_case(radio, "sleep", err);
     drain(radio, "deinit");
     deinit_when_ready(radio) catch |err| stop_case(radio, "deinit", err);
+    harness.finish(suite);
+}
+
+// The passive capture image sets this; no strap or jumper selects it.
+fn passive_at_boot() bool {
+    return @hasDecl(@import("root"), "ieee802154_passive_capture");
+}
+
+fn passive_capture(radio: Radio) noreturn {
+    radio.set_promiscuous(true);
+    radio.set_deliver_bad_fcs(true) catch |err| stop_case(radio, "passive_capture", err);
+    radio.receive(channel) catch |err| stop_case(radio, "passive_capture", err);
+    var capture: PassiveCapture = .{ .radio = radio };
+    harness.serve_stream(&capture);
+}
+
+const PassiveCapture = struct {
+    radio: Radio,
+    next_ready_us: u64 = 0,
+    line: [512]u8 = undefined,
+    len: usize = 0,
+    written: usize = 0,
+
+    pub fn step(self: *PassiveCapture, serial: anytype) void {
+        defer _ = serial.flush();
+        if (self.written == self.len) {
+            const now = self.radio.now_us();
+            const line = if (now >= self.next_ready_us) blk: {
+                self.next_ready_us = now + 1_000_000;
+                break :blk std.fmt.bufPrint(&self.line, "PASSIVE READY channel={d} bad_fcs=true\r\n", .{channel});
+            } else if (self.radio.poll()) |event| switch (event) {
+                .rx => |rx| std.fmt.bufPrint(&self.line, "PASSIVE RX sfd_us={?d} fcs_ok={} mac_bytes={d} bytes={x}\r\n", .{ rx.timestamp_us, rx.fcs_ok, rx.bytes.len, rx.bytes }),
+                .rx_error => |err| std.fmt.bufPrint(&self.line, "PASSIVE RX_ERROR {s}\r\n", .{@tagName(err)}),
+                .fault => |fault| std.fmt.bufPrint(&self.line, "PASSIVE FAULT {s}\r\n", .{@tagName(fault.reason)}),
+                else => return,
+            } else return;
+            const bytes = line catch blk: {
+                const overflow = "PASSIVE RX_ERROR format_overflow\r\n";
+                @memcpy(self.line[0..overflow.len], overflow);
+                break :blk self.line[0..overflow.len];
+            };
+            self.len = bytes.len;
+            self.written = 0;
+        }
+        self.written += serial.write(self.line[self.written..self.len]);
+    }
+};
+
+// Match the nonce-bearing AS/AR/AT message in the ESP bench. SFD stamps
+// come from the nRF radio hardware; the AT frame reports both reference SFDs.
+const SyncProbe = struct {
+    // The ESP listens for all six pairs. The DSN identifies the copy and
+    // keeps start and finish replies distinct even when one frame is lost.
+    const copies = 6;
+    const ReplyStamps = struct { ar_sfd: u64, at_sfd: u64 };
+
+    dsn: u8,
+    nonce: u32,
+    rx_sfd: u64,
+
+    fn from_frame(rx: Radio.RxFrame, dsn: u8) ?SyncProbe {
+        const prefix = [_]u8{ 0x41, 0x88, dsn, 0x34, 0x12, 0xff, 0xff, 1, 0, 'A', 'S' };
+        if (rx.bytes.len != 15 or !std.mem.eql(u8, rx.bytes[0..11], &prefix)) return null;
+        return .{ .dsn = dsn, .nonce = std.mem.readInt(u32, rx.bytes[11..15], .little), .rx_sfd = rx.timestamp_us orelse return null };
+    }
+
+    fn reply(self: SyncProbe, radio: Radio) ![copies]ReplyStamps {
+        var message: [31]u8 = undefined;
+        message[0..11].* = .{ 0x41, 0x88, self.dsn, 0x34, 0x12, 1, 0, 4, 0, 'A', 'R' };
+        std.mem.writeInt(u32, message[11..15], self.nonce, .little);
+        std.mem.writeInt(u64, message[15..23], self.rx_sfd, .little);
+        var stamps: [copies]ReplyStamps = undefined;
+        for (&stamps, 0..) |*pair, index| {
+            message[2] = self.dsn + @as(u8, @intCast(2 * index));
+            message[10] = 'R';
+            time.sleep_us(2_000); // Leave room to finish TX and arm RX.
+            const response = try observer_send(radio, message[0..15]);
+            const tx_sfd = response.timestamp_us orelse return error.AirTimestampMissing;
+            message[10] = 'T';
+            std.mem.writeInt(u64, message[23..31], tx_sfd, .little);
+            time.sleep_us(2_000); // Leave room to retire and rearm after AR.
+            const follow_up = try observer_send(radio, &message);
+            pair.* = .{ .ar_sfd = tx_sfd, .at_sfd = follow_up.timestamp_us orelse return error.AirTimestampMissing };
+        }
+        return stamps;
+    }
+
+    fn report(self: SyncProbe, stamps: [copies]ReplyStamps, reporter: anytype) void {
+        for (stamps, 0..) |pair, index| {
+            reporter.check(suite, "air_reply", true, "nonce={d} dsn={d} as_sfd_us={d} ar_sfd_us={d} at_sfd_us={d} copy={d}", .{
+                self.nonce, self.dsn, self.rx_sfd, pair.ar_sfd, pair.at_sfd, index,
+            });
+        }
+    }
+};
+
+fn observer_send(radio: Radio, bytes: []const u8) !Radio.TxDone {
+    const result = try radio.transmit_blocking(&.{ .bytes = bytes, .channel = channel, .csma_ca = false }, 25_000, null);
+    if (result.status != .sent) return error.AirTransmitFailed;
+    return result;
+}
+
+const CcaCapture = struct {
+    trials_only: bool = false,
+
+    fn keep(self: *CcaCapture, bytes: []const u8, fcs_ok: bool) bool {
+        if (!fcs_ok) return true;
+        const trigger = [_]u8{ 0x61, 0x88, 0xe0, 0x34, 0x12, 3, 0, 1, 0, 'C', 'B' };
+        if (std.mem.eql(u8, bytes, &trigger)) self.trials_only = true;
+        const peer_burst = [_]u8{ 0x34, 0x12, 0xff, 0xff, 3, 0, 'P', 'R' };
+        return !(self.trials_only and bytes.len == 125 and bytes[0] == 0x41 and bytes[1] == 0x88 and
+            std.mem.eql(u8, bytes[3..11], &peer_burst));
+    }
+
+    fn is_trial(bytes: []const u8) bool {
+        const payload = [_]u8{ 0x34, 0x12, 0xff, 0xff, 1, 0, 'C', 'S' };
+        return bytes.len == 11 and bytes[0] == 0x41 and bytes[1] == 0x88 and
+            bytes[2] >= 0x60 and bytes[2] <= 0x77 and std.mem.eql(u8, bytes[3..], &payload);
+    }
+};
+
+test "chained CCA observer leaves room for trials under a full peer stream" {
+    var capture: CcaCapture = .{};
+    var peer_burst: [125]u8 = @splat(0xa5);
+    peer_burst[0..11].* = .{ 0x41, 0x88, 0x50, 0x34, 0x12, 0xff, 0xff, 3, 0, 'P', 'R' };
+    try std.testing.expect(capture.keep(&peer_burst, true)); // ED exposure capture
+    const trigger = [_]u8{ 0x61, 0x88, 0xe0, 0x34, 0x12, 3, 0, 1, 0, 'C', 'B' };
+    try std.testing.expect(capture.keep(&trigger, true));
+    var retained: usize = 0;
+    for (0..607) |_| retained += @intFromBool(capture.keep(&peer_burst, true));
+    try std.testing.expectEqual(@as(usize, 0), retained);
+    try std.testing.expect(capture.keep(&peer_burst, false));
+    const trial = [_]u8{ 0x41, 0x88, 0x60, 0x34, 0x12, 0xff, 0xff, 1, 0, 'C', 'S' };
+    try std.testing.expect(capture.keep(&trial, true));
+    try std.testing.expect(capture.keep(&trial, false));
+}
+
+fn select_air_observer(radio: Radio) !void {
+    radio.set_promiscuous(true);
+    try radio.set_deliver_bad_fcs(true);
+    try radio.receive(channel);
+    const deadline = radio.now_us() + 6_000_000;
+    while (radio.now_us() < deadline) {
+        const event = radio.poll() orelse continue;
+        if (event == .fault) return error.HardwareFault;
+        if (event == .rx and event.rx.fcs_ok) if (SyncProbe.from_frame(event.rx, 0xf0)) |probe| {
+            try observe_air(radio, probe);
+        };
+    }
+    try sleep_when_ready(radio);
+    while (radio.poll()) |event| if (event == .fault) return error.HardwareFault;
+    try radio.set_deliver_bad_fcs(false);
+    radio.set_promiscuous(false);
+}
+
+const air_frame_capacity = 96;
+const AirFrame = struct { us: u64, dsn: u8, fc: u16, source: u16, len: usize, fcs_ok: bool, cca_trial: bool };
+const AirReply = struct { probe: SyncProbe, stamps: [SyncProbe.copies]SyncProbe.ReplyStamps };
+
+fn report_air_capture(start: AirReply, finish: ?AirReply, frames: []const AirFrame, dropped: usize, faults: usize, reporter: anytype) void {
+    start.probe.report(start.stamps, reporter);
+    if (finish) |reply| reply.probe.report(reply.stamps, reporter);
+    for (frames) |f| {
+        reporter.check(suite, "air", true, "sfd_us={d} dsn={d} fc={x} src={d} mac_bytes={d} fcs_ok={} cca_trial={}", .{ f.us, f.dsn, f.fc, f.source, f.len, f.fcs_ok, f.cca_trial });
+    }
+    reporter.check(suite, "air_observer", finish != null and frames.len != 0 and dropped == 0 and faults == 0, "nonce={d} complete={} frames={d} dropped={d} faults={d}", .{ start.probe.nonce, finish != null, frames.len, dropped, faults });
+}
+
+test "a maximum-width full air capture fits its verdict and nonce in the USB report" {
+    const Reporter = struct {
+        writer: std.Io.Writer,
+        failed: bool = false,
+
+        fn check(self: *@This(), name: []const u8, case: []const u8, ok: bool, comptime fmt: []const u8, args: anytype) void {
+            self.writer.print("SELFTEST {s} {s}: {s} ", .{ name, case, if (ok) "PASS" else "FAIL" }) catch {
+                self.failed = true;
+                return;
+            };
+            self.writer.print(fmt ++ "\r\n", args) catch {
+                self.failed = true;
+            };
+        }
+    };
+    var buffer: [selftest_report_bytes]u8 = undefined;
+    var reporter: Reporter = .{ .writer = .fixed(&buffer) };
+    const max_us = std.math.maxInt(u64);
+    const reply: AirReply = .{
+        .probe = .{ .dsn = 240, .nonce = std.math.maxInt(u32), .rx_sfd = max_us },
+        .stamps = @splat(.{ .ar_sfd = max_us, .at_sfd = max_us }),
+    };
+    const frames: [air_frame_capacity]AirFrame = @splat(.{
+        .us = max_us,
+        .dsn = 255,
+        .fc = 0xffff,
+        .source = 0xffff,
+        .len = 125,
+        .fcs_ok = false,
+        .cca_trial = false,
+    });
+    report_air_capture(reply, reply, &frames, 0, 0, &reporter);
+    try std.testing.expect(!reporter.failed);
+    try std.testing.expect(std.mem.endsWith(u8, reporter.writer.buffered(), "SELFTEST ieee802154 air_observer: PASS nonce=4294967295 complete=true frames=96 dropped=0 faults=0\r\n"));
+    // Allow for the harness's DONE line and any teardown diagnostics.
+    try std.testing.expect(reporter.writer.end + 512 <= buffer.len);
+}
+
+fn observe_air(radio: Radio, start: SyncProbe) !noreturn {
+    const start_reply = try start.reply(radio);
+    try radio.receive(channel);
+    var frames: [air_frame_capacity]AirFrame = undefined;
+    var count: usize = 0;
+    var dropped: usize = 0;
+    var faults: usize = 0;
+    var cca_capture: CcaCapture = .{};
+    var finish: ?AirReply = null;
+    const deadline = radio.now_us() + 10_000_000;
+    while (radio.now_us() < deadline) {
+        const event = radio.poll() orelse continue;
+        switch (event) {
+            .rx => |rx| {
+                if (rx.fcs_ok) if (SyncProbe.from_frame(rx, 0xf1)) |probe| {
+                    if (probe.nonce == start.nonce) {
+                        finish = .{ .probe = probe, .stamps = try probe.reply(radio) };
+                        break;
+                    }
+                };
+                if (rx.bytes.len < 3) {
+                    if (!rx.fcs_ok) dropped += 1;
+                    continue;
+                }
+                if (!cca_capture.keep(rx.bytes, rx.fcs_ok)) continue;
+                const stamp = rx.timestamp_us orelse {
+                    dropped += 1;
+                    continue;
+                };
+                if (count == frames.len) {
+                    dropped += 1;
+                    continue;
+                }
+                frames[count] = .{
+                    .us = stamp,
+                    .dsn = rx.bytes[2],
+                    .fc = std.mem.readInt(u16, rx.bytes[0..2], .little),
+                    .source = if (rx.bytes.len >= 9) std.mem.readInt(u16, rx.bytes[7..9], .little) else 0,
+                    .len = rx.bytes.len,
+                    .fcs_ok = rx.fcs_ok,
+                    .cca_trial = CcaCapture.is_trial(rx.bytes),
+                };
+                count += 1;
+            },
+            .rx_error => |err| if (err == .overrun) {
+                dropped += 1;
+            },
+            .fault => faults += 1,
+            else => {},
+        }
+    }
+    report_air_capture(.{ .probe = start, .stamps = start_reply }, finish, frames[0..count], dropped, faults, harness);
+    try sleep_when_ready(radio);
+    try deinit_when_ready(radio);
     harness.finish(suite);
 }
 
