@@ -17,6 +17,9 @@ const Core = enum {
 const cortex_m = std.meta.stringToEnum(Core, microzig.config.cpu_name) orelse
     @compileError(std.fmt.comptimePrint("Unrecognized Cortex-M core name: {s}", .{microzig.config.cpu_name}));
 
+/// Opt-in C memory routines for freestanding Cortex-M firmware.
+pub const memory = @import("cortex_m/memory.zig");
+
 /// Segger's RTT support
 pub const rtt = @import("rtt");
 

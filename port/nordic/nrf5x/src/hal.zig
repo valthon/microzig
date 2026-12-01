@@ -95,8 +95,12 @@ test "hal tests" {
 }
 
 comptime {
-    if (@import("builtin").is_test and microzig.options.hal.ble) {
-        _ = ble;
-        _ = ppi;
+    if (microzig.options.hal.ble) {
+        if (@import("builtin").is_test) {
+            _ = ble;
+            _ = ppi;
+        } else {
+            microzig.cpu.memory.export_symbols();
+        }
     }
 }
