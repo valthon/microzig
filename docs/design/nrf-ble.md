@@ -255,10 +255,13 @@ Planned layout; names bind the implementation unless a review changes this doc.
     keeps that loop (`pcMul16`), its select (`pcSelect`), its table builder (`precompute`) and its
     base-point table private, so the job rebuilds them from public declarations only: `P256.add`
     and `P256.dbl` (the complete formulas of Renes, Costello and Batina 2015, Algorithms 4 and 6,
-    as cited in the source), `P256.identityElement`, `P256.basePoint`, `P256.rejectIdentity`, the
+    as cited in the source), `P256.B`, `P256.identityElement`, `P256.basePoint`, `P256.rejectIdentity`, the
     public coordinate fields `x`, `y` and `z`, and from `P256.Fe` (declared in
-    `lib/std/crypto/pcurves/p256/field.zig` as an instance of `common.zig`'s `Field`) `cMov`, `mul`, `sq`, `toBytes`, `orderSwap` and `one`. The base-point table is computed at
-    compile time, as `std` computes its own. `Fe.invert` is public but one indivisible call, so
+    `lib/std/crypto/pcurves/p256/field.zig` as an instance of `common.zig`'s `Field`) `cMov`,
+    `add`, `sub`, `dbl`, `mul`, `sq` and `toBytes`. The base-point table uses `P256.add` and
+    `P256.dbl` at compile time, as `std` computes its own. Both runtime addition paths use the same
+    complete formula as `P256.add`, with seven field multiplications per half. `Fe.invert` is
+    public but one indivisible call, so
     the conversion to affine coordinates uses Fermat's little theorem instead: z^(p−2), left to
     right over the bits of p − 2, which has 128 one bits, so 255 squarings and 127
     multiplications. The units:
@@ -266,12 +269,16 @@ Planned layout; names bind the implementation unless a review changes this doc.
     | Unit | Work | Key pair | DH |
     | --- | --- | --- | --- |
     | `draw` | take 32 bytes from the entropy pool and run the scalar checks (Constant time) on one candidate; a step whose take finds too few bytes, or whose candidate is rejected, makes no other progress | 1, or 2 after a rejected candidate, plus any steps that found too few bytes (bounded by the draw deadline) | 0 |
-    | `table` | one `dbl` or `add` building one of the multiples 2·P to 15·P | 0 (compile-time table) | 14 |
-    | `add` | constant-time select of the window's multiple, one `add` (14 field multiplications) | 64 | 64 |
+    | `table` | one `dbl` for an even multiple or the first half of an addition for an odd multiple, building 2·P to 15·P | 0 (compile-time table) | 14 |
+    | `table_finish` | second half of a table addition, storing the odd multiple | 0 | 7 |
+    | `add` | constant-time select of the window's multiple and the first half of the addition | 64 | 64 |
+    | `add_finish` | second half of a window addition, storing the new accumulator | 64 | 64 |
     | `dbl` | one `dbl` (10 multiplications, 3 squarings) | 252 | 252 |
     | `invert` | 12 field operations of z^(p−2) (each one `sq` or one `mul`); the last unit has 10 | 32 | 32 |
     | `encode` | x·z^(−1) and y·z^(−1) (two `mul`), `toBytes` | 1 | 1 |
-    | total | | 350 (351 after a rejected candidate), plus short draw steps | 363 |
+    | total | | 414 (415 after a rejected candidate), plus short draw steps | 434 |
+
+    `last_unit`, the self-test and the gate report the two halves under their separate unit names.
 
     The key-pair job's draw is its own unit, the job's first, so no arithmetic unit's time includes
     it and the split rule (Slice budget) applies to it like any other kind; the steps of a draw that
@@ -310,27 +317,25 @@ Planned layout; names bind the implementation unless a review changes this doc.
     packet, sending queued PDUs) and `service` itself. Both figures sit well inside the 7.5 ms
     interval, so low-priority work MPSL asks for during one connection event is processed before
     the next; whether the SDC needs that is unpublished (unverified). The units are sized to one
-    point operation or less: no unit makes more than 14 field multiplications. `selftest_p256`
-    measured the worst time of each unit kind as the provider runs them (XIAO nRF52840 Sense,
+    point operation or less. Before additions were split, `selftest_p256`
+    measured the worst time of each unit kind (XIAO nRF52840 Sense,
     ReleaseSmall, MPSL not running, worst over all repeats): in the key-pair job `draw` 61 µs,
     `add` 794 µs, `dbl` 641 µs, `invert` 489 µs, `encode` 152 µs; in the DH job `table` 763 µs,
     `add` 824 µs, `dbl` 641 µs, `invert` 489 µs, `encode` 153 µs. Run back to back, a job took
-    about 226 ms (key pair) and 235 ms (DH): the
-    self-test's wall time from a job's first unit to its last, which also holds two `hal.time`
-    reads per unit, averaged over its three jobs of each kind. That is close to the one-shot
-    times, so slicing costs little arithmetic; a job's wall time in the host adds the poll passes
+    about 226 ms (key pair) and 235 ms (DH), averaged for each job kind. The self-test's wall
+    time from a job's first unit to its last includes two `hal.time` reads per unit.
+    A job's wall time in the host adds the poll passes
     between units. The unit readings come from `hal.time` and can fall short of the true time by
     up to one reading quantum, 32 µs (Timing budget), so the worst unit took at most 856 µs:
     144 µs inside the budget with MPSL off.
 
-    The gate, not the self-test, decides whether that margin holds with MPSL running. A step's
+    The gate checks the margin with MPSL running. A step's
     `hal.time` wall time includes every interrupt handler that preempts it, MPSL's priority-0
     handlers among them, whose time per connection event is unpublished (unverified). So the
     gate's wrapper reports the worst step of each unit kind (from `crypto.zig:last_unit`) with
     MPSL running and link traffic, and the split rule applies to those figures: a unit kind whose
     worst gate step reads above 1 ms − 32 µs is split, by writing its formula as public `Fe`
-    operations over two steps; that changes this unit table, not the interface. The self-test's
-    figures are a lower bound on the gate's.
+    operations over two steps. The addition split applies to both window and table additions.
   - **AES through the provider.** SMP's other functions are AES-128: AES-CMAC (RFC 4493) for f4,
     f5, f6 and g2 (Core v6.2 Vol 3 Part H §2.2.5–§2.2.9) and one block for the RPA check `ah`
     (§2.2.2). A *Session entry call* below is one call of `Session.receive`, `Session.poll_io` or
@@ -427,28 +432,28 @@ Planned layout; names bind the implementation unless a review changes this doc.
     counts is the longest stretch in which a side queues no SMP command, counting both sides'
     jobs. With both sides on this host:
     - a responder queues its Pairing Response, then nothing until its Pairing Public Key, which
-      follows its key-pair job (351 units at most, with a rejected candidate) and its DH job (363),
-      and the DH job waits for the initiator's Pairing Public Key: at most 714 of its own units,
+      follows its key-pair job (415 units at most, with a rejected candidate) and its DH job (434),
+      and the DH job waits for the initiator's Pairing Public Key: at most 849 of its own units,
       plus short draw steps (below) and any wait for a slower initiator's key pair;
     - an initiator queues its Pairing Public Key, then nothing until its next command (Pairing
       Random for Just Works and Numeric Comparison, Pairing Confirm for Passkey Entry), which
       follows the responder's key-pair and DH jobs (the responder's key-pair job can still be
       running when the initiator's Public Key arrives) and then its own DH job: at most
-      351 + 363 + 363 = 1077 units, plus short draw steps.
+      415 + 434 + 434 = 1283 units, plus short draw steps.
 
     These counts are of units that make progress. A key-pair job's draw steps that find too few
     bytes in the pool add to them, but those steps end by the draw deadline, 63.5 ms after the
-    job's first step, plus one pass (Timing budget, key-pair job draw); that is negligible against
-    the 16 s margin below, so the bound stands with it added. At one unit per `poll` pass, an app whose passes are at most 13 ms apart during pairing, on
-    both sides, finishes 1077 units in about 14 s, under half the timer; at 20 ms the same stretch
-    is 21.5 s. The bound leaves out user time, which adds to it: in Passkey Entry a side whose
+    job's first step, plus one pass (Timing budget, key-pair job draw). At one unit per `poll`
+    pass, an app whose passes are at most 13 ms apart during pairing, on both sides, finishes
+    1283 units in about 16.7 s; at 20 ms the same units take about 25.7 s. In Passkey Entry a side whose
     passkey is not yet entered owes its first Pairing Confirm until it is (`smp.zig:passkey_confirm`,
-    `confirm_owed`), inside the same stretch, and at the 13 ms figure about 16 s of the timer remain
-    for that entry. Numeric Comparison's confirmation comes after the nonce exchange, before DHKey
-    Check, in a stretch with no job. The worst unit is under 1 ms (Slice budget), so the bound is set by the app's poll
-    interval, not by the units. A host blocked in `secure` polls back to back, and then the
-    stretch is the jobs' back-to-back run times, about 226 + 235 + 235 ms, under 0.7 s, plus the passes between
-    units. Against a peer on another stack, its own key generation replaces its share of the
+    `confirm_owed`), inside the same stretch. At the 13 ms figure, about 13.2 s of the timer remain
+    for that entry after the short-draw allowance. Numeric Comparison's confirmation comes after
+    the nonce exchange, before DHKey Check, in a stretch with no job. The slice budget is 1 ms,
+    so the app's poll interval sets the bound. A host blocked in `secure` polls back to back, and
+    then the stretch is the jobs' back-to-back run times plus the passes between units. Before
+    the split, those job times summed to about 226 + 235 + 235 ms, under 0.7 s.
+    Against a peer on another stack, its own key generation replaces its share of the
     units. The doc comments on `poll` and `configure_security` give the 13 ms figure. A procedure
     that times out cancels its job. The ESP host restarted its timer on every PDU it accepted
     (`smp.zig:receive_pdu`, the deadline update at its end), more often than §3.4 requires on
@@ -566,7 +571,7 @@ Planned layout; names bind the implementation unless a review changes this doc.
     A check that cannot fail proves nothing, so each run ends with one control repetition, in which
     the wrapper's `step_fn` runs the provider's units back to back until the job ends: the one-shot
     behavior. The control is outside the ten repetitions' checks: its steps exceed the budget by
-    design, and its key-pair block alone, about 226 ms, is longer than the 100 ms supervision
+    design, and its key-pair block alone (about 226 ms before the split) is longer than the 100 ms supervision
     timeout, so its link may drop before a DH job starts. Its window opens at LE Connection
     Complete as in the ten, and closes at the app's own `disconnect` or, if the link drops first,
     when the host reports that Disconnection Complete. Its condition: the window counted a pend and
@@ -1900,12 +1905,12 @@ poller; a whole P-256 job is not.
 | P-256 key pair / DH as one call | about 241 ms / 248 ms, worst over all of the self-test's repeats; key generation and DH as `std` runs them in one call, excluding the entropy wait (the pool is filled before each timed call), with MPSL not running | `selftest_p256`, XIAO nRF52840 Sense, ReleaseSmall, timed with `hal.time` | why P-256 is sliced |
 | Slice budget | 1 ms per `step_fn` call (one unit): half the 2 ms target; checked as a reading of at most 1 ms − 32 µs | design choice from the `service` row | unit sizes; the gate's longest-step check |
 | AES-128 block | software (`std.crypto`): about 1 ms per block with MPSL off or running, f5 about 11 ms, f4, f6 and g2 about 5 ms each; ECB through `mpsl_ecb_block_encrypt_extended`, MPSL running: one block reads at most 31 µs, twelve back to back 153 µs. The most one Session entry call runs is 31 blocks (a Numeric Comparison initiator's f4 check and g2, then f5 and f6 on an at-once IO answer), about 0.40 ms at the twelve-block rate; a bond `Store` call runs at most 8 (`load`, `remove`) or 16 (`save`) `ah` blocks with eight records | bench diagnostics on the XIAO nRF52840 Sense, ReleaseSmall, timed with `hal.time`: a `selftest_p256` build with an added timing line (software, MPSL off), a `selftest_ble` build with an added ECB timing line (ECB, and one software block for comparison, MPSL running); block counts from `smp.zig:process` and `smp_bond.zig:matches` | why AES runs on the hardware; the slice budget; the gate's `encrypt_fn` report |
-| Units per job | key pair 350 (351 after a rejected candidate), plus any draw steps that found too few bytes, which end by the draw deadline; DH 363 (unit table) | `p256_job.zig`; the scalar has 64 four-bit windows | the SMP timer row |
-| Worst time per unit kind, MPSL off | key-pair job: `draw` 61 µs, `add` 794, `dbl` 641, `invert` 489, `encode` 152; DH job: `table` 763 µs, `add` 824, `dbl` 641, `invert` 489, `encode` 153. Readings; the worst unit's true time is at most 856 µs, 144 µs inside the budget | `selftest_p256`, same board and build, worst over all repeats | slice budget; a lower bound on the gate's figures |
+| Units per job | key pair 414 (415 after a rejected candidate), plus any draw steps that found too few bytes, which end by the draw deadline; DH 434 (unit table) | `p256_job.zig`; the scalar has 64 four-bit windows | the SMP timer row |
+| Worst time per unit kind, MPSL off, before the addition split | key-pair job: `draw` 61 µs, `add` 794, `dbl` 641, `invert` 489, `encode` 152; DH job: `table` 763 µs, `add` 824, `dbl` 641, `invert` 489, `encode` 153. Readings; the worst unit's true time was at most 856 µs, 144 µs inside the budget | `selftest_p256`, same board and build, worst over all repeats | slice budget before the split |
 | Worst time per unit kind, in the gate | reported per unit kind by the gate's wrapper; includes MPSL's preempting handlers, whose time per connection event is unpublished (unverified) | gate report | the split rule: a kind whose worst gate step reads above 1 ms − 32 µs is split |
-| Job run time back to back, MPSL off | key pair about 226 ms, DH about 235 ms: the self-test's wall time from a job's first unit to its last, two `hal.time` reads per unit included, averaged over its three jobs of each kind | `selftest_p256` | SMP timer row (back-to-back polling) |
+| Job run time back to back, MPSL off, before the addition split | key pair about 226 ms, DH about 235 ms: the self-test's wall time from a job's first unit to its last, two `hal.time` reads per unit included, averaged for each job kind | `selftest_p256` | SMP timer (back-to-back polling before the split) |
 | Job wall time | the back-to-back run time plus the poll passes between units; the passes are unmeasured, and the gate reports each job's wall time | gate report | none (no deadline depends on it beyond the SMP timer) |
-| SMP timer | 30 s per procedure; reset when a side queues an SMP command (here: when the transport accepts it, SMP submission time row), and on reception only for Security Request and Pairing Request (and, should, Keypress Notification). With both sides on this host, the longest stretch in which a side queues nothing is the initiator's, at most 1077 units (the responder's key pair and DH, then its own DH); the responder's is at most 714 of its own units. Draw steps that found too few bytes add at most the 63.5 ms draw deadline plus one pass per key-pair job. User time (a passkey still being entered) adds to the stretch | Core v6.2 Vol 3 Part H §3.4 | the app's `poll` passes at most 13 ms apart while pairing: 1077 units in about 14 s, under half the timer, leaving about 16 s for user time |
+| SMP timer | 30 s per procedure; reset when a side queues an SMP command (here: when the transport accepts it, SMP submission time row), and on reception only for Security Request and Pairing Request (and, should, Keypress Notification). With both sides on this host, the longest stretch in which a side queues nothing is the initiator's, at most 1283 units (the responder's key pair and DH, then its own DH); the responder's is at most 849 of its own units. Draw steps that found too few bytes add at most the 63.5 ms draw deadline plus one pass per key-pair job. User time (a passkey still being entered) adds to the stretch | Core v6.2 Vol 3 Part H §3.4 | the app's `poll` passes at most 13 ms apart while pairing: 1283 units in about 16.7 s, leaving about 13.2 s for user time after the short-draw allowance |
 | Gate thresholds | gap: reading at most 2 ms − 32 µs; step: at most 1 ms − 32 µs; control's gap: at least 100 ms + 32 µs; the gaps are each repetition's longest over its window, LE Connection Complete to the app's own `disconnect` (or to the reported Disconnection Complete, if the link drops first) | the quantum row | pairing gate |
 | Gate connection interval | 7.5 ms, the shortest baseline (BCV) value; Shorter Connection Intervals not enabled | Core v6.2 Vol 6 Part B §4.5.1, §4.6.50; `sdc.h` | pairing gate |
 | Gate supervision timeout | 100 ms, the minimum; must exceed (1 + latency) × interval × 2 | Core v6.2 Vol 6 Part B §4.5.2 | pairing gate; `ConnectionParameters` check |
@@ -2327,10 +2332,11 @@ injections), so a test cannot pass with its interleaving skipped.
   build, and their behavior is unchanged.
 - Off means unchanged: `scripts/image_compare.sh` in the PR.
 - On hardware (XIAO nRF52840 Sense):
-  - P-256 timing, ran on hardware (XIAO nRF52840 Sense): `selftest_p256` gave the timing table's
+  - P-256 timing, ran on hardware before the addition split (XIAO nRF52840 Sense):
+    `selftest_p256` gave the timing table's
     one-shot figures, excluding the entropy wait, which the `rand_poll` and pool rows budget, and
-    its worst time per unit kind, the key-pair job's draw included, and job run time; its sliced
-    results equal `std`'s and the debug vector holds. It calls `crypto.zig` once that exists.
+    its worst time per unit kind and job run time, the key-pair job's draw included. Its sliced
+    results equalled `std`'s and the debug vector held.
   - Advertise and accept a connection from a PC.
   - Scan for and connect to an ESP32-C6 running the existing `ble_peripheral` example.
   - `connect_named` for a name no device advertises, scanning among other advertisers: its
@@ -2359,7 +2365,7 @@ injections), so a test cannot pass with its interleaving skipped.
 - Low-power waiting needs a deadline wake in `hal.time`; the transport polls until then.
 - The entropy pool size waits on the self-test's log of `rand_poll` requests and provider draws.
 - How much of a P-256 step's 1 ms budget MPSL's priority-0 handlers take with a link running is
-  unpublished. With MPSL off the worst unit leaves 144 µs; the gate measures each unit kind with
+  unpublished. Before the split, the worst unit left 144 µs with MPSL off. The gate measures each unit kind with
   MPSL running, and a kind over the budget there is split (Slice budget).
 - 802.15.4 coexistence, as above, needs its own reviewed table changes.
 - A Hardware Error that leaves no command credit leaves the host unable to send Reset; the

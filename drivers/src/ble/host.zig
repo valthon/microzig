@@ -284,7 +284,7 @@ pub const Host = struct {
 
     /// Configure before connecting. Store, crypto and IO contexts outlive Host.
     /// During pairing, poll at intervals of at most 13 ms. With sliced P-256
-    /// on both peers, this leaves about 16 s of the SMP timer for user input.
+    /// on both peers, this leaves about 13.2 s of the SMP timer for user input.
     pub fn configure_security(self: *Host, config: smp.Config) Error!void {
         if (self.polling or self.commanding or self.connection != null) return error.Busy;
         self.security_config = config;
