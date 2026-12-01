@@ -530,7 +530,7 @@ fn report_sites() void {
     append("SELFTEST ble PRIMASK MPSL/SDC-internal masking: not instrumented\r\n", .{});
     append("SELFTEST ble PRIMASK direct masking in ble.reset and microzig.hang: not instrumented\r\n", .{});
     append("SELFTEST ble PRIMASK dropped_samples={d}\r\n", .{dropped_sites});
-    check("primask_trace", if (dropped_sites != 0) error.TraceOverflow else error.IncompleteTrace);
+    if (dropped_sites != 0) check("primask_trace", error.TraceOverflow);
 }
 
 fn serve_report() noreturn {

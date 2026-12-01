@@ -57,6 +57,14 @@ fn Controller(comptime Backend: type) type {
             Backend.install_vectors();
             Backend.set_priorities();
             Backend.unpend(.EGU5_SWI5);
+            Backend.clear_power_interrupt_enables(.{
+                .POFWARN = .Enabled,
+                .SLEEPENTER = .Enabled,
+                .SLEEPEXIT = .Enabled,
+                .USBDETECTED = .Enabled,
+                .USBREMOVED = .Enabled,
+                .USBPWRRDY = .Enabled,
+            });
 
             switch (Backend.mpsl_init(clock, mpsl_assert)) {
                 0 => {},
@@ -386,6 +394,13 @@ const Hardware = struct {
         irq.disable(@field(cpu.Interrupt, @tagName(line)));
     }
 
+    const PowerIntenclr = @TypeOf(microzig.chip.peripherals.POWER.INTENCLR).underlying_type;
+
+    fn clear_power_interrupt_enables(events: PowerIntenclr) void {
+        // nRF52840 PS v1.11, POWER and CLOCK INTENCLR share an address.
+        microzig.chip.peripherals.POWER.INTENCLR.write(events);
+    }
+
     fn mpsl_init(clock: LowFrequencyClock, handler: sdc.mpsl_assert_handler_t) i32 {
         const config: sdc.mpsl_clock_lfclk_cfg_t = .{
             .source = if (clock == .rc) sdc.MPSL_CLOCK_LF_SRC_RC else sdc.MPSL_CLOCK_LF_SRC_XTAL,
@@ -559,6 +574,7 @@ const Fake = struct {
         vectors,
         priorities,
         unpend: Line,
+        clear_power_interrupt_enables: u32,
         mpsl_init,
         latency,
         start_time,
@@ -646,6 +662,25 @@ const Fake = struct {
         during_init();
         std.debug.assert(state.critical);
         log(.{ .disable = line });
+    }
+
+    const InterruptEnable = enum(u1) { Disabled, Enabled };
+    // Model the POWER view of INTENCLR for the host's raw write trace.
+    const PowerIntenclr = packed struct(u32) {
+        reserved2: u2 = 0,
+        POFWARN: InterruptEnable = .Disabled,
+        reserved5: u2 = 0,
+        SLEEPENTER: InterruptEnable = .Disabled,
+        SLEEPEXIT: InterruptEnable = .Disabled,
+        USBDETECTED: InterruptEnable = .Disabled,
+        USBREMOVED: InterruptEnable = .Disabled,
+        USBPWRRDY: InterruptEnable = .Disabled,
+        padding: u22 = 0,
+    };
+
+    fn clear_power_interrupt_enables(events: PowerIntenclr) void {
+        during_init();
+        log(.{ .clear_power_interrupt_enables = @bitCast(events) });
     }
 
     fn mpsl_init(_: LowFrequencyClock, _: FaultHandler) i32 {
@@ -794,9 +829,14 @@ const Fake = struct {
     }
 };
 
-const init_trace: []const Fake.Call = &.{
-    .lock,      .unlock,  .vectors,    .priorities,    .{ .unpend = .EGU5_SWI5 },
-    .mpsl_init, .latency, .start_time, .start_entropy,
+const init_through_mpsl = [_]Fake.Call{
+    .lock,
+    .unlock,
+    .vectors,
+    .priorities,
+    .{ .unpend = .EGU5_SWI5 },
+    .{ .clear_power_interrupt_enables = 0x3e4 },
+    .mpsl_init,
 };
 const enable_trace: []const Fake.Call = &.{
     .sdc_init,
@@ -815,11 +855,18 @@ const enable_trace: []const Fake.Call = &.{
     .sdc_enable,
 };
 
-test "ble: init order and phase after each step" {
+test "ble: init clears only POWER interrupt enables before mpsl_init" {
     Fake.begin();
     var ble: TestBle = .{};
     try ble.init(.crystal);
-    try std.testing.expectEqualDeep(init_trace, Fake.trace());
+    const expected: []const Fake.Call = &(init_through_mpsl ++ .{ .latency, .start_time, .start_entropy });
+    try std.testing.expectEqualDeep(expected, Fake.trace());
+}
+
+test "ble: successful init starts the RTC and enters mpsl_only" {
+    Fake.begin();
+    var ble: TestBle = .{};
+    try ble.init(.crystal);
     try std.testing.expectEqual(&ble, Fake.state.owner.?);
     try std.testing.expectEqual(.mpsl_only, ble.phase);
     try std.testing.expectEqual(@as(u32, 1), microzig.chip.peripherals.RTC1.TASKS_START.raw);
@@ -1030,7 +1077,7 @@ test "ble: MpslInit disables and unpends the MPSL lines and SWI5 before init_fai
     var ble: TestBle = .{};
     try std.testing.expectError(error.MpslInit, ble.init(.crystal));
     try std.testing.expectEqual(.init_failed, ble.phase);
-    try std.testing.expectEqualDeep(init_trace[0..6], Fake.trace()[0..6]);
+    try std.testing.expectEqualDeep(@as([]const Fake.Call, &init_through_mpsl), Fake.trace()[0..init_through_mpsl.len]);
     try std.testing.expectEqualDeep(@as([]const Fake.Call, &.{
         .lock,
         .{ .disable = .RADIO },
@@ -1046,7 +1093,7 @@ test "ble: MpslInit disables and unpends the MPSL lines and SWI5 before init_fai
         .{ .disable = .EGU5_SWI5 },
         .{ .unpend = .EGU5_SWI5 },
         .unlock,
-    }), Fake.trace()[6..]);
+    }), Fake.trace()[init_through_mpsl.len..]);
 }
 
 test "ble: -NRF_EPERM resets without touching a line" {
@@ -1054,8 +1101,8 @@ test "ble: -NRF_EPERM resets without touching a line" {
     Fake.state.init_status = Fake.err_permission;
     var ble: TestBle = .{};
     try std.testing.expectError(error.MpslInit, ble.init(.crystal));
-    try std.testing.expectEqualDeep(init_trace[0..6], Fake.trace()[0..6]);
-    try std.testing.expectEqualDeep(@as([]const Fake.Call, &.{.reset}), Fake.trace()[6..]);
+    const expected: []const Fake.Call = &(init_through_mpsl ++ .{.reset});
+    try std.testing.expectEqualDeep(expected, Fake.trace());
     try std.testing.expectEqual(.uninitialized, ble.phase);
 }
 
@@ -1064,8 +1111,8 @@ test "ble: non-zero latency return resets" {
     Fake.state.latency_status = -1;
     var ble: TestBle = .{};
     try std.testing.expectError(error.MpslInit, ble.init(.crystal));
-    try std.testing.expectEqualDeep(init_trace[0..7], Fake.trace()[0..7]);
-    try std.testing.expectEqualDeep(@as([]const Fake.Call, &.{.reset}), Fake.trace()[7..]);
+    const expected: []const Fake.Call = &(init_through_mpsl ++ .{ .latency, .reset });
+    try std.testing.expectEqualDeep(expected, Fake.trace());
     try std.testing.expectEqual(.uninitialized, ble.phase);
 }
 
