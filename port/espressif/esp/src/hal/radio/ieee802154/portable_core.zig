@@ -1,0 +1,1903 @@
+//! Pure ESP portable MAC state machine. Inputs carry timestamped snapshots and
+//! verified executor observations. DMA arrays live in the stationary state;
+//! results carry descriptors and slices. The foreground fills TX staging before
+//! dispatching a submission. This file has no register access.
+const std = @import("std");
+const Radio = if (@import("builtin").is_test)
+    @import("drivers").base.IEEE802154_Radio
+else
+    @import("microzig").drivers.base.IEEE802154_Radio;
+const Queue = @import("portable_queue.zig").Queue;
+const Operation = @import("portable_queue.zig").Operation;
+pub const wire = @import("wire/frame.zig");
+const abort = @import("wire/abort.zig");
+const timing = @import("portable_timing.zig");
+const hw_events = @import("portable_events.zig");
+const Csma = @import("wire/csma.zig").Csma;
+
+pub const Phase = enum { D, I, R, B, A, C, T, W, M };
+pub const Read = enum { service, decision, guard, ack, final, startup };
+const Settlement = enum { live, drain, stopped, uncertain };
+const Progress = enum { none, response_expired, slot, peer_timeout };
+const Handoff = enum { retired, busy, fault };
+pub const Timer = enum { continuation, terminal };
+const Close = enum { quiet, retire, cancel, peer_timeout };
+const ack_stop_budget_us = 192;
+// The post-ACK timing table reserves four symbols for IRQ entry and sampling.
+const ack_stop_irq_entry_budget_us = 64;
+pub const Role = enum { response, slot, rx, own_ack, cca_tx, tx, peer, measure, stop };
+
+/// Extend the 52-bit C6 counter at 16 ticks per microsecond. The backend
+/// samples within half a wrap (C6 TRM §13 and systimer.zig:ticks_per_us).
+pub const PublicClock = struct {
+    last: ?u48 = null,
+    now_us: u64 = 0,
+
+    pub fn sample(self: *PublicClock, ticks: u52) linksection(".iram1.esp154") error{AmbiguousSample}!u64 {
+        const raw: u48 = @intCast(ticks >> 4);
+        if (self.last) |last| {
+            const delta = raw -% last;
+            if (delta >= @as(u48, 1) << 47) return error.AmbiguousSample;
+            self.now_us +%= delta;
+        } else {
+            self.now_us = raw;
+        }
+        self.last = raw;
+        return self.now_us;
+    }
+};
+
+pub const Bits = hw_events.Bits;
+
+pub const ProducerLatches = struct {
+    arm: u32,
+    bits: Bits = .{},
+    rx_reason: u8 = 0,
+    tx_reason: u8 = 0,
+};
+
+pub const Evidence = struct {
+    retired: []const ProducerLatches = &.{},
+    bits: Bits = .{},
+    arm: u32 = 0,
+    now: u64 = 0,
+    rx_reason: u8 = 0,
+    tx_reason: u8 = 0,
+    rx_owned: bool = false,
+    peer_active: ?bool = true,
+    software_peer_timeout: bool = false,
+    settled: bool = false,
+    rssi: i8 = 0,
+    crc_good: bool = true,
+    ack_pending: ?bool = null,
+    tx_on_air: bool = false,
+    quiescent: bool = true,
+    rx_dma_finished: bool = true,
+    peer_dma_finished: bool = true,
+    timer0: u32 = 0,
+    timer1: u32 = 0,
+    failure: ?Radio.FaultReason = null,
+    peak: i8 = 0,
+    clear: bool = true,
+};
+
+pub const Settings = struct {
+    filter: wire.Filter = .{},
+    idle: bool = true,
+    power: i8 = 0,
+    threshold: i8 = -75,
+    match_enabled: bool = false,
+    short: [16]?u16 = @splat(null),
+    extended: [16]?[8]u8 = @splat(null),
+
+    fn pending(self: *const Settings, bytes: []const u8) linksection(".iram1.esp154") bool {
+        if (!wire.possible_data_request(bytes)) return false;
+        if (!self.match_enabled) return true;
+        const src = wire.source(bytes);
+        switch (src.len) {
+            2 => for (self.short) |entry| {
+                if (entry == std.mem.readInt(u16, src[0..2], .little)) return true;
+            },
+            8 => for (self.extended) |entry| {
+                if (entry) |addr| if (std.mem.eql(u8, src, &addr)) return true;
+            },
+            else => {},
+        }
+        return false;
+    }
+};
+
+pub const Setting = union(enum) {
+    pan: u16,
+    short: u16,
+    extended: [8]u8,
+    coordinator: bool,
+    promiscuous: bool,
+    idle: bool,
+    power: i8, // effective dBm after backend quantization
+    threshold: i8,
+    match_enabled: bool,
+    match_add: Radio.Address,
+    match_remove: Radio.Address,
+    match_clear: Radio.AddressKind,
+
+    pub fn is_void(self: Setting) linksection(".iram1.esp154") bool {
+        return switch (self) {
+            .pan, .short, .extended, .coordinator, .promiscuous, .match_enabled, .match_clear => true,
+            else => false,
+        };
+    }
+};
+
+pub const Tx = struct {
+    len: u8,
+    channel: u8,
+    cca: bool,
+    max_backoffs: u8,
+    retries: u8,
+    power: ?i8 = null,
+    timed: bool = false,
+    entropy: u32 = 1,
+};
+
+pub const Call = union(enum) {
+    init: bool, // singleton route is available
+    deinit,
+    enable: bool, // exclusive RF route is available
+    disable,
+    sleep,
+    receive: u8,
+    receive_at,
+    tx: Tx,
+    scan: struct { channel: u8, duration: u32 },
+    cca,
+    rssi,
+    view,
+    capabilities,
+    now_us,
+    state,
+    receive_sensitivity,
+    get_promiscuous,
+    get_tx_power,
+    get_cca_threshold,
+    fault_pending,
+    poll: Radio.PollMode,
+    notify: ?Radio.Notify,
+    setting: Setting,
+    bad_fcs,
+};
+
+pub const Reply = union(enum) {
+    ok,
+    failure: Radio.Error,
+    sample: i8,
+    time: u64,
+    state: Radio.State,
+    value: bool,
+    fault: Radio.FaultPending,
+    capabilities: Radio.Capabilities,
+};
+
+pub const Stop = enum { rx, own_ack, cca_tx, tx, peer, scan, cca };
+
+pub const CcaMode = enum { energy };
+pub const TxLaunch = struct {
+    chained: bool,
+    channel: u8,
+    power: i8,
+    threshold: i8,
+    cca_mode: CcaMode,
+    ack_wait_us: u32,
+};
+
+pub const Action = union(enum) {
+    acquire,
+    isolate,
+    reset,
+    clear: Bits,
+    clear_stale,
+    event_mask: Bits,
+    reserve_rx: u8,
+    reserve_operation: struct { kind: Operation, credits: u8 },
+    rx_starved,
+    release_rx: u8,
+    install_rx_dma: u8,
+    install_peer_dma: u8,
+    install_tx_dma,
+    install_own_ack_dma,
+    fence,
+    configure_rx: struct { channel: u8, auto_ack: bool, filter: wire.Filter, ack_power: i8 },
+    rx_start,
+    stop: Stop,
+    publish_result: std.meta.Tag(Radio.Event),
+    publish_settings,
+    pending_bit: bool,
+    notify_enhanced_ack,
+    tx_start: TxLaunch,
+    ed_start: struct { channel: u8, duration: u16, threshold: i8, cca: bool },
+    timer_stop: Timer,
+    timer_arm: struct { timer: Timer, generation: u32, delay: u32 },
+    pend_wake,
+    deliver_wake,
+};
+
+pub const Actions = struct {
+    items: [48]Action = undefined,
+    len: usize = 0,
+
+    fn add(self: *Actions, action: Action) linksection(".iram1.esp154") void {
+        self.items[self.len] = action;
+        self.len += 1;
+    }
+
+    pub fn slice(self: *const Actions) linksection(".iram1.esp154") []const Action {
+        return self.items[0..self.len];
+    }
+};
+
+const Request = struct { channel: u8, sequence: u32 };
+const Origin = enum { ordinary, response, backoff };
+const Data = struct {
+    slot: u8,
+    channel: u8,
+    origin: Origin,
+    sfd: ?u64 = null,
+    request: ?u32 = null,
+    settings_pin: u2,
+    owned: bool = false,
+    settled: bool = false,
+    pending: bool = false,
+    saved: ?Radio.RxFrame = null,
+};
+const CcaOutcome = enum { busy, failed };
+const Transmission = struct {
+    request: Tx,
+    peer_slot: ?u8 = null,
+    peer_sfd: ?u64 = null,
+    last_sfd: ?u64 = 0,
+    started: bool = false,
+    seen_on_air: bool = false,
+    attempts: u8 = 0,
+    csma: Csma = .{},
+    launch_time: u64 = 0,
+    config: TxLaunch,
+    cca_outcome: ?CcaOutcome = null,
+};
+const Measurement = struct {
+    channel: u8,
+    duration: u16,
+    threshold: i8,
+    operation: Operation,
+    projection: Radio.State,
+};
+const Compare = struct {
+    generation: u32 = 0,
+    target: u64 = 0,
+    role: ?Role = null,
+};
+
+pub const State = struct {
+    installed: bool = false,
+    phase: Phase = .D,
+    quarantined: bool = false,
+    recovering: bool = false,
+    // A terminal can release logical ownership before process status goes idle.
+    // These fields hold the producer and its resources through this dispatch's STOP.
+    checking_retirement: bool = false,
+    retiring: ?Stop = null,
+    retiring_data: ?u8 = null,
+    retiring_rx_unowed_ack: bool = false,
+    retiring_peer: ?u8 = null,
+    tx_dma_live: bool = false,
+    own_ack_dma_live: bool = false,
+    producer_mask: Bits = .{},
+    retry_transmit: bool = false,
+    generations: [3]Settings = .{ .{}, undefined, undefined },
+    settings_index: u2 = 0,
+    channel: u8 = 11,
+    next_sequence: u32 = 0,
+    explicit: ?Request = null,
+    deferred: ?Request = null,
+    response: ?u8 = null,
+    idle_requested: bool = false,
+    arm: u32 = 0,
+    data: ?Data = null,
+    tx: ?Transmission = null,
+    measurement: ?Measurement = null,
+    timers: [2]Compare = @splat(.{}),
+    queue: Queue = .{},
+    rx_dma: [128]u8 align(4) = undefined,
+    tx_dma: [128]u8 align(4) = undefined,
+    outgoing_ack: [128]u8 align(4) = undefined,
+    wake: bool = false,
+    source_pending: bool = false,
+    wake_serviced: bool = false,
+    dispatch_fault: bool = false,
+    applying_settings: ?u2 = null,
+    poll_credit: bool = false,
+    notify: ?Radio.Notify = null,
+    now: u64 = 0,
+    rssi_sample: i8 = 0,
+    sensitivity_dbm: i8 = -104,
+    entropy: u32 = 1,
+    backoff_exhausted: bool = false,
+
+    pub const capabilities: Radio.Capabilities = .{
+        .energy_scan = true,
+        .csma_backoff = true,
+        .transmit_retries = true,
+        .ack_timeout = true,
+        .sleep_to_tx = true,
+        .rx_on_when_idle = true,
+        .src_match = true,
+    };
+
+    pub fn settings(self: *const State) linksection(".iram1.esp154") *const Settings {
+        return &self.generations[self.settings_index];
+    }
+
+    fn arm_settings(self: *const State) linksection(".iram1.esp154") *const Settings {
+        return &self.generations[self.data.?.settings_pin];
+    }
+
+    pub fn logical_state(self: *const State) Radio.State {
+        if (self.phase == .D) return .disabled;
+        if (self.tx != null) return .transmit;
+        if (self.measurement) |m| return m.projection;
+        if (self.data != null or self.explicit != null or self.response != null or self.idle_requested) return .receive;
+        return .sleep;
+    }
+
+    pub fn stage_tx(self: *State, bytes: []const u8) Radio.Error!u8 {
+        if (!self.can_stage_tx()) return error.Busy;
+        return self.copy_tx(bytes);
+    }
+
+    pub fn can_stage_tx(self: *const State) bool {
+        return !self.tx_dma_live and self.queue.credits[@backingInt(Operation.tx)] == null;
+    }
+
+    pub fn copy_tx(self: *State, bytes: []const u8) Radio.Error!u8 {
+        if (bytes.len > Radio.max_frame_len) return error.InvalidFrame;
+        self.tx_dma[0] = @intCast(bytes.len + 2);
+        @memcpy(self.tx_dma[1..][0..bytes.len], bytes);
+        self.tx_dma[bytes.len + 1 ..][0..2].* = .{ 0, 0 };
+        return @intCast(bytes.len);
+    }
+
+    fn tx_bytes(self: *const State, len: u8) linksection(".iram1.esp154") []const u8 {
+        return self.tx_dma[1..][0..len];
+    }
+
+    fn timer_stop(self: *State, out: *Actions, timer: Timer) linksection(".iram1.esp154") void {
+        const compare = &self.timers[@backingInt(timer)];
+        if (compare.role != null) out.add(.{ .timer_stop = timer });
+        compare.role = null;
+    }
+
+    fn timer_arm(self: *State, out: *Actions, timer: Timer, role: Role, delay: u32) linksection(".iram1.esp154") void {
+        self.timer_stop(out, timer);
+        const compare = &self.timers[@backingInt(timer)];
+        compare.generation +%= 1;
+        compare.target = self.now +% delay;
+        compare.role = role;
+        out.add(.{ .timer_arm = .{ .timer = timer, .generation = compare.generation, .delay = delay } });
+    }
+
+    fn retire_window(self: *State, out: *Actions, promote: bool) linksection(".iram1.esp154") void {
+        if (self.response == null) return;
+        self.response = null;
+        self.timer_stop(out, .continuation);
+        if (promote) if (self.deferred) |renewal| {
+            self.explicit = renewal;
+            self.channel = renewal.channel;
+        };
+        self.deferred = null;
+    }
+
+    fn discard_requests(self: *State, out: *Actions) linksection(".iram1.esp154") void {
+        self.retire_window(out, false);
+        self.explicit = null;
+        self.idle_requested = false;
+    }
+
+    fn arm_rx(self: *State, out: *Actions, origin: Origin, channel: u8) linksection(".iram1.esp154") void {
+        self.phase = if (origin == .backoff) .B else .R;
+        const used = self.queue.used(false);
+        if (used >= Queue.capacity and !(self.poll_credit and used == Queue.capacity)) {
+            if (self.queue.mark_starved()) out.add(.rx_starved);
+            return;
+        }
+        const slot = self.queue.acquire_slot(false) orelse {
+            if (self.queue.mark_starved()) out.add(.rx_starved);
+            return;
+        };
+        self.arm +%= 1;
+        self.data = .{
+            .slot = slot,
+            .origin = origin,
+            .channel = channel,
+            .request = if (origin == .ordinary and self.explicit != null) self.explicit.?.sequence else null,
+            .settings_pin = self.applying_settings orelse self.settings_index,
+        };
+        out.add(.{ .reserve_rx = slot });
+        out.add(.clear_stale);
+        const settings_for_arm = self.arm_settings();
+        const filter = settings_for_arm.filter;
+        out.add(.{ .configure_rx = .{ .channel = channel, .auto_ack = !filter.promiscuous, .filter = filter, .ack_power = settings_for_arm.power } });
+        self.route(out, hw_events.rx);
+        out.add(.{ .install_rx_dma = slot });
+        out.add(.fence);
+        out.add(.rx_start);
+    }
+
+    fn resume_rx(self: *State, out: *Actions) linksection(".iram1.esp154") void {
+        if (self.data != null or self.phase == .D or self.retiring != null) return;
+        if (self.retry_transmit) {
+            self.retry_transmit = false;
+            self.begin_attempt(out);
+        }
+        if (self.backoff_exhausted) self.finish_tx(out, .channel_access_failure, null);
+        if (self.tx) |tx| {
+            if (self.timers[@backingInt(Timer.continuation)].role == .slot)
+                self.arm_rx(out, .backoff, tx.config.channel);
+            return;
+        }
+        if (self.measurement != null or self.phase == .D) return;
+        if (self.response) |channel| {
+            self.arm_rx(out, .response, channel);
+        } else if (self.explicit) |request| {
+            self.arm_rx(out, .ordinary, request.channel);
+        } else if (self.idle_requested and (if (self.applying_settings) |index| self.generations[index].idle else self.settings().idle)) {
+            self.arm_rx(out, .ordinary, self.channel);
+        } else {
+            self.phase = .I;
+        }
+    }
+
+    fn rx_owner(self: *const State) linksection(".iram1.esp154") bool {
+        return if (self.data) |d| d.owned else false;
+    }
+
+    fn claim_rx(self: *State, out: *Actions, stamp: ?u64, wait: bool) linksection(".iram1.esp154") void {
+        const data = if (self.data) |*d| d else return;
+        if (!data.owned) {
+            data.owned = true;
+            if (wait)
+                self.timer_arm(out, .terminal, .rx, 4096 + 320);
+        }
+        if (data.sfd == null) data.sfd = stamp;
+    }
+
+    fn release_data(self: *State, out: *Actions, quarantine: bool) linksection(".iram1.esp154") void {
+        const data = self.data orelse return;
+        self.data = null;
+        if (self.checking_retirement and !quarantine) {
+            self.retiring_data = data.slot;
+        } else {
+            self.queue.slots[data.slot] = if (quarantine) .quarantined else .free;
+            if (!quarantine) out.add(.{ .release_rx = data.slot });
+        }
+    }
+
+    fn publish_rx(self: *State, out: *Actions, flags: bool) linksection(".iram1.esp154") void {
+        const data = &self.data.?;
+        const frame = &data.saved.?;
+        frame.ack_sent = flags;
+        frame.acked_with_frame_pending = flags and data.pending;
+        out.add(.fence);
+        self.queue.push(data.slot, null).* = .{ .rx = frame.* };
+        out.add(.{ .publish_result = .rx });
+        if (!self.arm_settings().idle and self.explicit != null and self.explicit.?.sequence == data.request)
+            self.explicit = null;
+        self.data = null;
+    }
+
+    fn receive_frame(dma: wire.Rx_DMA, channel: u8, timestamp: ?u64) linksection(".iram1.esp154") Radio.RxFrame {
+        return .{
+            .bytes = dma.bytes,
+            .fcs = .{ 0, 0 }, // reconstructed in poll
+            .rssi = dma.rssi,
+            .lqi = dma.lqi,
+            .channel = channel,
+            .timestamp_us = timestamp,
+        };
+    }
+
+    fn finish_wait(self: *State, out: *Actions) linksection(".iram1.esp154") void {
+        // A natural completion can beat STOP readback. It retires its own
+        // wait while the issued STOP keeps its independent deadline.
+        if (self.timers[@backingInt(Timer.terminal)].role != .stop)
+            self.timer_stop(out, .terminal);
+    }
+
+    fn finish_data(self: *State, out: *Actions, bits: Bits, evidence: *const Evidence, mode: Settlement) linksection(".iram1.esp154") void {
+        if (self.data == null) return;
+        const stopped = mode == .stopped or mode == .uncertain;
+        const reason = if (bits.rx_abort) evidence.rx_reason else 0;
+        const ack_stop = reason == abort.tx_ack_stop;
+        const own_reason = reason >= 16 and reason <= 19;
+        const disposition = if (bits.rx_abort and !own_reason) abort.classify(.data, reason, stopped) else null;
+        if (disposition == .reject or (!stopped and reason == 1)) {
+            // The reject wins for delivery. A companion completion can still
+            // expose the hardware ACK path when STOP retires this RX arm.
+            if (!stopped and self.checking_retirement and !self.arm_settings().filter.promiscuous and
+                ((bits.rx_end and evidence.rx_dma_finished) or bits.our_ack))
+                self.retiring_rx_unowed_ack = true;
+            self.release_data(out, false);
+            return self.finish_wait(out);
+        }
+        if (bits.rx_sfd or evidence.rx_owned or (bits.rx_end and evidence.rx_dma_finished))
+            self.claim_rx(out, if (bits.rx_sfd) self.now else null, !stopped and !bits.rx_end and !bits.rx_abort and !bits.our_ack and evidence.failure == null);
+        if (!bits.rx_end or !evidence.rx_dma_finished) {
+            if (disposition == .fault or own_reason or bits.our_ack) self.fault(out, .producer_revocation);
+            return;
+        }
+        const data = &self.data.?;
+        var frame = if (wire.decode_rx_dma(&self.rx_dma)) |dma|
+            receive_frame(dma, data.channel, data.sfd orelse (self.now -| ((dma.bytes.len + Radio.fcs_len) * 32)))
+        else
+            null;
+        const filter = self.arm_settings().filter;
+        const reception = if (frame) |f| wire.receive(filter, f.bytes, evidence.crc_good) else wire.Reception{};
+        // Only a classified RX_DONE on an auto-ACK arm can leave an
+        // autonomous ACK to retire without a software ACK obligation.
+        if (!stopped and self.checking_retirement and !filter.promiscuous and reception.ack == .none)
+            self.retiring_rx_unowed_ack = true;
+        if (!reception.deliver) {
+            self.release_data(out, false);
+            self.finish_wait(out);
+            if (disposition == .fault or bits.our_ack or own_reason) self.fault(out, .producer_revocation);
+            return;
+        }
+        if (disposition == .fault) return self.fault(out, .producer_revocation);
+        // The MAC can return to RX on this arm and fill RX DMA before STOP.
+        // Preserve the accepted frame in its reserved result slot.
+        const bytes = self.queue.bytes(data.slot)[0..frame.?.bytes.len];
+        @memcpy(bytes, frame.?.bytes);
+        frame.?.bytes = bytes;
+        data.saved = frame;
+        if (reception.ack == .none) {
+            self.publish_rx(out, false);
+            self.finish_wait(out);
+            if (bits.our_ack or own_reason) self.fault(out, .producer_revocation);
+            return;
+        }
+        self.phase = .A;
+        if (ack_stop and stopped) {
+            // C6 can report TX_ACK_STOP while waiting for enhanced ACK Notify.
+            // With RX_DONE first serviced here, software never launched that ACK.
+            const valid = if (reception.ack == .legacy)
+                mode == .stopped or bits.our_ack
+            else
+                mode == .stopped and !bits.our_ack;
+            if (!valid) return self.fault(out, .producer_revocation);
+        }
+        if (stopped or evidence.failure != null or bits.our_ack or own_reason) return;
+        const pending = self.arm_settings().pending(frame.?.bytes);
+        data.pending = pending;
+        self.timer_arm(out, .terminal, .own_ack, 192 + 4256 + 320);
+        if (reception.ack == .legacy) {
+            out.add(.{ .pending_bit = pending });
+        } else {
+            if (self.own_ack_dma_live) return self.fault(out, .producer_revocation);
+            wire.enhanced_ack(&self.outgoing_ack, frame.?.bytes, pending) catch
+                return self.fault(out, .producer_revocation);
+            out.add(.install_own_ack_dma);
+            out.add(.fence);
+            out.add(.notify_enhanced_ack);
+        }
+    }
+
+    fn finish_own_ack(self: *State, out: *Actions, bits: Bits, evidence: *const Evidence, mode: Settlement) linksection(".iram1.esp154") void {
+        if (!bits.rx_abort and !bits.our_ack) return;
+        const stopped = mode == .stopped or mode == .uncertain;
+        // ACK_TX_DONE returns the MAC to RX. The final snapshot can expose
+        // that completion together with the resulting RX_STOP.
+        const arm: abort.Arm = if (evidence.rx_reason == 1) .data else .own_ack;
+        const disposition = if (bits.rx_abort) abort.classify(arm, evidence.rx_reason, stopped) else null;
+        if (disposition == .fault)
+            return self.fault(out, .producer_revocation);
+        // Retain the ACK path for STOP validation after the result is published.
+        if (self.checking_retirement) self.retiring = .own_ack;
+        const from_backoff = self.data.?.origin == .backoff;
+        if (bits.our_ack) if (evidence.ack_pending) |pending| {
+            self.data.?.pending = pending;
+        };
+        self.publish_rx(out, bits.our_ack and disposition != .lost_ack);
+        self.finish_wait(out);
+        self.phase = if (from_backoff) .B else .R;
+    }
+
+    fn tx_started(self: *State, out: *Actions, captured: ?u64) linksection(".iram1.esp154") void {
+        const tx = &self.tx.?;
+        if (tx.started) return;
+        tx.started = true;
+        tx.attempts += 1;
+        tx.last_sfd = captured;
+        self.queue.start(.{ .timestamp_us = captured, .attempt = tx.attempts });
+        out.add(.{ .publish_result = .tx_started });
+    }
+
+    fn finish_tx(self: *State, out: *Actions, status: Radio.TxStatus, ack: ?*const Radio.RxFrame) linksection(".iram1.esp154") void {
+        // TX_DONE can advance C/T through W in this same snapshot. Save
+        // that producer before publishing the terminal and dropping its phase.
+        if (self.checking_retirement and self.retiring == null) {
+            switch (self.phase) {
+                .C, .T, .W => self.retiring = self.active_producer(),
+                else => {},
+            }
+        }
+        const tx = &self.tx.?;
+        const slot = if (ack != null) tx.peer_slot else null;
+        if (ack == null) if (tx.peer_slot) |peer| {
+            if (self.recovering) {
+                self.queue.slots[peer] = .quarantined;
+            } else if (self.checking_retirement) {
+                self.retiring_peer = peer;
+            } else {
+                self.queue.slots[peer] = .free;
+            }
+        };
+        if (ack != null) out.add(.fence);
+        self.queue.terminal(.tx, slot).* = .{ .tx_done = .{
+            .status = status,
+            .timestamp_us = tx.last_sfd,
+            .ack = if (ack) |frame| frame.* else null,
+        } };
+        out.add(.{ .publish_result = .tx_done });
+        self.tx = null;
+        self.retry_transmit = false;
+        self.backoff_exhausted = false;
+        self.finish_wait(out);
+        self.timer_stop(out, .continuation);
+        self.phase = .I;
+    }
+
+    fn assessment_busy(self: *State, out: *Actions, retry: bool) linksection(".iram1.esp154") void {
+        if (self.tx.?.csma.busy(self.tx.?.request.max_backoffs)) {
+            if (self.data != null) {
+                self.backoff_exhausted = true;
+            } else {
+                self.finish_tx(out, .channel_access_failure, null);
+            }
+        } else if (retry) {
+            self.backoff(out);
+        }
+    }
+
+    fn software_busy_slot(self: *State, executor: anytype, out: *Actions) linksection(".iram1.esp154") void {
+        if (@hasDecl(@TypeOf(executor.*), "note_software_busy_slot")) executor.note_software_busy_slot();
+        self.assessment_busy(out, true);
+    }
+
+    fn backoff(self: *State, out: *Actions) linksection(".iram1.esp154") void {
+        if (self.phase != .A) self.phase = .B;
+        var random = self.entropy;
+        random ^= random << 13;
+        random ^= random >> 17;
+        random ^= random << 5;
+        self.entropy = random;
+        self.timer_arm(out, .continuation, .slot, self.tx.?.csma.delay(random));
+    }
+
+    fn no_ack(self: *State, out: *Actions, allow_retry: bool) linksection(".iram1.esp154") void {
+        if (self.tx.?.request.retries == 0 or !allow_retry) {
+            self.finish_tx(out, .no_ack, null);
+            return;
+        }
+        const tx = &self.tx.?;
+        tx.request.retries -= 1;
+        tx.csma = .{};
+        tx.started = false;
+        tx.peer_sfd = null;
+        self.finish_wait(out);
+        if (self.checking_retirement) {
+            self.retiring = .peer;
+            self.retry_transmit = true;
+        } else {
+            self.begin_attempt(out);
+        }
+    }
+
+    fn launch_tx(self: *State, out: *Actions) linksection(".iram1.esp154") void {
+        const tx = &self.tx.?;
+        const config = tx.config;
+        const wait_for_ack = config.ack_wait_us != 0;
+        tx.launch_time = self.now;
+        tx.seen_on_air = false;
+        tx.peer_sfd = null;
+        self.arm +%= 1;
+        self.phase = if (config.chained) .C else .T;
+        out.add(.clear_stale);
+        self.route(out, hw_events.sender(wait_for_ack));
+        out.add(.install_tx_dma);
+        if (wait_for_ack) {
+            if (tx.peer_slot == null) tx.peer_slot = self.queue.acquire_slot(true);
+            const slot = tx.peer_slot orelse return self.fault(out, .event_reservation);
+            out.add(.{ .install_peer_dma = slot });
+        }
+        self.timer_arm(out, .terminal, if (config.chained) .cca_tx else .tx, if (config.chained) 256 + 4256 + 320 else 98 + airtime(tx.request.len) + 320);
+        out.add(.fence);
+        out.add(.{ .tx_start = config });
+    }
+
+    fn airtime(len: u8) linksection(".iram1.esp154") u32 {
+        return (@as(u32, len) + 8) * 32;
+    }
+
+    fn begin_attempt(self: *State, out: *Actions) linksection(".iram1.esp154") void {
+        if (self.tx.?.config.chained and self.tx.?.request.max_backoffs != 0) {
+            self.backoff(out);
+        } else {
+            self.launch_tx(out);
+        }
+    }
+
+    fn cca_conflicts(self: *const State, bits: Bits, evidence: *const Evidence) linksection(".iram1.esp154") bool {
+        const saved = if (self.tx) |tx| tx.started or tx.seen_on_air or tx.peer_sfd != null else false;
+        return saved or evidence.tx_on_air or bits.tx_sfd or bits.tx_end or bits.rx_sfd or bits.peer_ack;
+    }
+
+    fn sender(self: *State, out: *Actions, bits: Bits, evidence: *const Evidence, mode: Settlement, close: ?Close, deferred_fault: *?Radio.FaultReason) linksection(".iram1.esp154") void {
+        if (self.tx == null) return;
+        const wait = self.tx.?.config.ack_wait_us;
+        const old_phase = self.phase;
+        const stopped = mode == .stopped or mode == .uncertain;
+        const peer_reason = bits.tx_abort and (old_phase == .W or evidence.tx_reason <= 16);
+        const disposition = if (bits.tx_abort and !peer_reason) abort.classify(.sender, evidence.tx_reason, stopped) else null;
+        self.tx.?.seen_on_air = self.tx.?.seen_on_air or evidence.tx_on_air;
+        const observed_cca: ?CcaOutcome = if (disposition == .busy) .busy else if (disposition == .failed) .failed else null;
+        const cca_outcome = self.tx.?.cca_outcome orelse observed_cca;
+        if (old_phase != .W and (bits.tx_sfd or bits.tx_end or ((stopped or cca_outcome != null or bits.rx_abort) and self.tx.?.seen_on_air))) {
+            const phr = @as(u64, self.tx.?.request.len) + Radio.fcs_len;
+            self.tx_started(out, if (bits.tx_sfd) self.now else self.now -| ((1 + phr) * 32));
+            self.phase = .T;
+        }
+        if (bits.rx_sfd and self.tx.?.peer_sfd == null and wait != 0) {
+            // A masked snapshot can expose the peer's SFD before TX END
+            // is replayed. Keep its first service sample with the attempt.
+            self.tx.?.peer_sfd = self.now;
+        }
+        const reached_ack_wait = bits.tx_end and old_phase != .W and wait != 0;
+        if (disposition == .fault or bits.rx_abort or (peer_reason and old_phase != .W and !reached_ack_wait)) {
+            if (reached_ack_wait) self.phase = .W;
+            return self.fault(out, .producer_revocation);
+        }
+        if (cca_outcome) |outcome| {
+            if (old_phase != .C or self.cca_conflicts(bits, evidence) or
+                (bits.tx_abort and observed_cca != outcome and disposition != .stopped))
+                return self.fault(out, .producer_revocation);
+            if (deferred_fault.* != null) return;
+            self.finish_wait(out);
+            if (!stopped and !evidence.quiescent) {
+                self.tx.?.cca_outcome = outcome;
+                self.retiring = .cca_tx;
+                return;
+            }
+            self.tx.?.cca_outcome = null;
+            if (outcome == .failed) return self.finish_tx(out, .failed, null);
+            return self.assessment_busy(out, close != .cancel);
+        }
+        if (old_phase == .C and bits.tx_sfd and !bits.tx_end and !stopped and deferred_fault.* == null) {
+            const remaining = self.tx_remaining();
+            self.timer_arm(out, .terminal, .tx, remaining);
+        }
+        if (bits.tx_end and old_phase != .W) {
+            if (wait == 0) return self.finish_tx(out, .sent, null);
+            self.phase = .W;
+            // The MAC starts its ACK wait after TX, independently of launch
+            // latency. Use TX_DONE service as the watchdog's upper bound.
+            if (!stopped and !bits.peer_ack and !peer_reason and deferred_fault.* == null)
+                self.timer_arm(out, .terminal, .peer, wait + 320);
+        }
+        if (self.phase != .W) {
+            if (!stopped and bits.peer_ack) self.fault(out, .producer_revocation);
+            return;
+        }
+        if (!bits.peer_ack and !peer_reason and disposition != .stopped) return;
+        const peer_disposition = if (peer_reason) abort.classify(.peer, evidence.tx_reason, stopped) else disposition;
+        if (peer_disposition == .fault)
+            return self.fault(out, .producer_revocation);
+        if (bits.peer_ack and evidence.peer_dma_finished and peer_disposition != .reject) {
+            const tx = &self.tx.?;
+            if (tx.peer_slot) |slot| {
+                if (wire.decode_rx_dma(self.queue.bytes(slot))) |dma| {
+                    const frame = receive_frame(dma, tx.config.channel, tx.peer_sfd);
+                    const sent = self.tx_bytes(tx.request.len);
+                    if (wire.match_ack(sent, frame.bytes, evidence.crc_good)) {
+                        const can_resume = mode == .live or (mode == .stopped and close == .peer_timeout);
+                        const response = can_resume and deferred_fault.* == null and !self.settings().idle and wire.pending_response(sent, frame.bytes);
+                        const channel = tx.config.channel;
+                        self.finish_tx(out, .acked, &frame);
+                        if (!stopped and evidence.peer_active == null)
+                            return self.fault(out, .producer_revocation);
+                        if (response) {
+                            self.response = channel;
+                            self.timer_arm(out, .continuation, .response, 100_000);
+                        }
+                        return;
+                    }
+                }
+            }
+        }
+        if (stopped or deferred_fault.* != null) return;
+        if (evidence.peer_active == null) return self.fault(out, .producer_revocation);
+        if (peer_disposition == .timeout or peer_disposition == .stopped or !evidence.peer_active.?) {
+            self.no_ack(out, mode == .live and peer_disposition != .stopped);
+        } else {
+            self.tx.?.peer_sfd = null;
+            if (old_phase != .W and !stopped) {
+                self.timer_arm(out, .terminal, .peer, wait + 320);
+            }
+        }
+    }
+
+    fn tx_remaining(self: *const State) linksection(".iram1.esp154") u32 {
+        const tx = &self.tx.?;
+        const lead: u32 = if (tx.config.chained) 256 else 98;
+        const elapsed = self.now -% tx.launch_time;
+        return @intCast((lead + airtime(tx.request.len) + 320) -| elapsed);
+    }
+
+    fn launch_measurement(self: *State, out: *Actions) linksection(".iram1.esp154") void {
+        const m = self.measurement.?;
+        self.phase = .M;
+        self.arm +%= 1;
+        out.add(.clear_stale);
+        self.route(out, hw_events.measure);
+        self.timer_arm(out, .terminal, .measure, 146 + timing.rounded_symbols_us(m.duration) + 320);
+        out.add(.{ .ed_start = .{
+            .channel = m.channel,
+            .duration = m.duration,
+            .threshold = m.threshold,
+            .cca = m.operation == .cca,
+        } });
+    }
+
+    fn finish_measurement(self: *State, out: *Actions, evidence: ?*const Evidence) linksection(".iram1.esp154") void {
+        const operation = self.measurement.?.operation;
+        const result = self.queue.terminal(operation, null);
+        if (operation == .scan) {
+            if (evidence) |e| {
+                result.* = .{ .energy_scan_done = e.peak };
+            } else {
+                result.* = .{ .energy_scan_failed = error.Aborted };
+            }
+        } else {
+            result.* = .{ .cca_done = if (evidence) |e| e.clear else error.Aborted };
+        }
+        out.add(.{ .publish_result = result.* });
+        self.measurement = null;
+        self.finish_wait(out);
+        self.phase = .I;
+    }
+
+    fn measure(self: *State, out: *Actions, bits: Bits, evidence: *const Evidence, mode: Settlement) linksection(".iram1.esp154") void {
+        const stopped = mode == .stopped or mode == .uncertain;
+        const disposition = if (bits.rx_abort) abort.classify(.measurement, evidence.rx_reason, stopped) else null;
+        if (disposition == .fault) return self.fault(out, .producer_revocation);
+        if (bits.ed_end and disposition != .aborted) return self.finish_measurement(out, evidence);
+        if (disposition != null) self.finish_measurement(out, null);
+    }
+
+    fn fault(self: *State, out: *Actions, reason: Radio.FaultReason) linksection(".iram1.esp154") void {
+        const waiting_for_ack = self.phase == .W;
+        self.dispatch_fault = true;
+        self.applying_settings = null;
+        self.queue.record_fault(reason);
+        self.wake = true;
+        self.recovering = true;
+        // Reset now owns producer retirement. Publishing fault results
+        // must not schedule another STOP, even inside final settlement.
+        self.checking_retirement = false;
+        self.retiring = null;
+        self.retiring_rx_unowed_ack = false;
+        self.retry_transmit = false;
+        if (self.retiring_data) |slot| self.queue.slots[slot] = .quarantined;
+        if (self.retiring_peer) |slot| self.queue.slots[slot] = .quarantined;
+        self.retiring_data = null;
+        self.retiring_peer = null;
+        self.source_pending = false;
+        self.discard_requests(out);
+        self.timer_stop(out, .continuation);
+        self.timer_stop(out, .terminal);
+        if (self.data) |data| {
+            if (data.saved != null) {
+                self.publish_rx(out, false);
+                // The DMA slot remains pinned until reset retirement is known.
+            } else {
+                if (data.owned) {
+                    self.queue.push(null, null).* = .{ .rx_error = .aborted };
+                    out.add(.{ .publish_result = .rx_error });
+                }
+                self.release_data(out, true);
+            }
+        }
+        if (self.tx != null) self.finish_tx(out, if (waiting_for_ack) .no_ack else .failed, null);
+        if (self.measurement != null) self.finish_measurement(out, null);
+        self.queue.invalidate_new_timestamps();
+        self.phase = .D;
+        out.add(.isolate);
+        out.add(.reset);
+    }
+
+    pub fn reset_result(self: *State, verified: bool) linksection(".iram1.esp154") void {
+        if (!self.recovering) return;
+        self.recovering = false;
+        self.quarantined = !verified;
+        if (verified) {
+            self.tx_dma_live = false;
+            self.own_ack_dma_live = false;
+            for (&self.queue.slots) |*slot| if (slot.* == .quarantined) {
+                slot.* = .free;
+            };
+        } else {
+            self.queue.record_fault(.interrupt_isolation);
+        }
+    }
+
+    fn expired(self: *const State, timer: Timer, latched: bool, generation: u32) linksection(".iram1.esp154") bool {
+        const compare = self.timers[@backingInt(timer)];
+        if (compare.role == null) return false;
+        return (latched and generation == compare.generation) or @as(i64, @bitCast(self.now -% compare.target)) >= 0;
+    }
+
+    const Guard = packed struct {
+        admission: bool,
+        tx: bool,
+        scan: bool,
+        cca: bool,
+        receive: bool,
+        renewal: bool,
+        rssi: bool,
+    };
+
+    fn can_admit(self: *const State) linksection(".iram1.esp154") bool {
+        return switch (self.phase) {
+            .I, .R => !self.rx_owner(),
+            else => false,
+        } and self.tx == null and self.measurement == null;
+    }
+
+    fn guard(self: *const State) linksection(".iram1.esp154") Guard {
+        const admissible = self.can_admit();
+        const free = self.queue.available(self.data != null);
+        return .{
+            .admission = admissible,
+            .tx = admissible and free >= 2 and self.queue.credits[@backingInt(Operation.tx)] == null,
+            .scan = admissible and free >= 1 and self.queue.credits[@backingInt(Operation.scan)] == null,
+            .cca = admissible and free >= 1 and self.queue.credits[@backingInt(Operation.cca)] == null,
+            .receive = self.phase != .D and self.tx == null and self.measurement == null,
+            .renewal = self.response == null or !self.rx_owner(),
+            .rssi = (self.phase == .R or self.phase == .B) and self.data != null and self.data.?.settled,
+        };
+    }
+
+    fn reopen(self: *State, before: Guard, backlog: bool) linksection(".iram1.esp154") void {
+        const after = self.guard();
+        if (self.phase != .D and
+            ((!before.admission and after.admission) or (!before.tx and after.tx) or
+                (!before.scan and after.scan) or (!before.cca and after.cca) or
+                (!before.receive and after.receive) or (!before.renewal and after.renewal) or
+                (!before.rssi and after.rssi)))
+            self.wake = true;
+        if (!backlog and self.queue.backlog()) self.wake = true;
+    }
+
+    /// The executor has already fenced completed DMA. Clear sampled bits
+    /// before running any actions that could start or configure another producer.
+    fn settle(self: *State, executor: anytype, evidence: *const Evidence, out: *Actions, mode: Settlement, close: ?Close) linksection(".iram1.esp154") Progress {
+        self.now = evidence.now;
+        if (self.phase == .D) return .none;
+        const before = self.guard();
+        const backlog = self.queue.backlog();
+        defer self.reopen(before, backlog);
+        const terminal = self.timers[@backingInt(Timer.terminal)];
+        const deadline = self.timers[@backingInt(Timer.continuation)];
+        const watchdog_due = self.expired(.terminal, evidence.bits.watchdog, evidence.timer1);
+        const deadline_due = self.expired(.continuation, evidence.bits.deadline, evidence.timer0);
+        const live_evidence = evidence.arm == self.arm;
+        const bits = if (live_evidence) evidence.bits else Bits{
+            .deadline = evidence.bits.deadline,
+            .watchdog = evidence.bits.watchdog,
+            .wake = evidence.bits.wake,
+        };
+        const clear_at = out.len;
+        out.add(.{ .clear = .{} });
+        if (bits.wake) {
+            self.wake_serviced = true;
+            self.wake = self.wake or self.source_pending;
+            self.source_pending = false;
+        }
+        const old_phase = self.phase;
+        const producer = self.active_producer();
+        const final = mode == .stopped or mode == .uncertain;
+        defer if (!final and live_evidence and evidence.quiescent and !self.dispatch_fault) {
+            self.tx_dma_live = false;
+            self.own_ack_dma_live = false;
+        };
+        self.checking_retirement = final or (live_evidence and !evidence.quiescent);
+        defer self.checking_retirement = false;
+        var deferred_fault = evidence.failure;
+        if (mode == .uncertain) deferred_fault = .radio_timeout;
+        if (live_evidence and (mode == .stopped or mode == .uncertain)) {
+            if (self.retiring) |stop| {
+                if (stop == .own_ack and (bits.rx_sfd or bits.rx_end))
+                    deferred_fault = .radio_timeout
+                else if (self.invalid_retiring_abort(stop, evidence, mode == .stopped))
+                    deferred_fault = .producer_revocation;
+            }
+        }
+        const data_busy = self.rx_owner() or (live_evidence and evidence.rx_owned) or bits.rx_sfd or bits.rx_end or old_phase == .A;
+        const ack_loss = bits.rx_abort and (evidence.rx_reason == 16 or evidence.rx_reason == 18);
+        const ack_stop = bits.rx_abort and evidence.rx_reason == abort.tx_ack_stop;
+        if (live_evidence) switch (old_phase) {
+            .R, .B => data_rx: {
+                if (self.data) |*data| {
+                    // The original SFD was already cleared. A new one with
+                    // RX_DONE and an ACK terminal makes this DMA ambiguous.
+                    // Before STOP, even a frame without an ACK terminal
+                    // could seed the unowed-ACK retirement marker here.
+                    const rx_rejected = bits.rx_abort and abort.classify(.data, evidence.rx_reason, false) == .reject;
+                    const may_retire_unowed_ack = !final and !rx_rejected and self.checking_retirement and !self.arm_settings().filter.promiscuous;
+                    const live_reject = !final and bits.rx_abort and (rx_rejected or evidence.rx_reason == 1);
+                    // A successor's reject must not erase an earlier
+                    // completion whose DMA or ACK we can no longer attribute.
+                    const ambiguous = if (live_reject)
+                        bits.rx_end or bits.our_ack
+                    else
+                        bits.rx_end and (bits.our_ack or ack_loss or ack_stop or may_retire_unowed_ack);
+                    if (data.sfd != null and bits.rx_sfd and ambiguous) {
+                        self.fault(out, .radio_timeout);
+                        break :data_rx;
+                    }
+                    if (evidence.settled) {
+                        data.settled = true;
+                        self.rssi_sample = evidence.rssi;
+                    }
+                }
+                self.finish_data(out, bits, evidence, mode);
+                if (self.phase == .A) {
+                    var ack_bits = bits;
+                    ack_bits.rx_abort = bits.rx_abort and (evidence.rx_reason == 1 or evidence.rx_reason >= 16);
+                    self.finish_own_ack(out, ack_bits, evidence, mode);
+                }
+            },
+            .A => {
+                if (bits.rx_sfd or bits.rx_end) {
+                    // Once the successor has reached RX_DONE, the ACK latch
+                    // could belong to either frame, regardless of abort reason.
+                    self.publish_rx(out, bits.our_ack and !bits.rx_end and !ack_loss);
+                    self.fault(out, .radio_timeout);
+                } else self.finish_own_ack(out, bits, evidence, mode);
+            },
+            .C, .T, .W => self.sender(out, bits, evidence, mode, close, &deferred_fault),
+            .M => self.measure(out, bits, evidence, mode),
+            .I, .D => {},
+        };
+        // Settle terminals owed by the handoff while its DMA is still pinned.
+        if (final and self.phase != .D) {
+            if (self.measurement != null) self.finish_measurement(out, null);
+            if (self.tx != null and self.phase == .W and !self.retry_transmit)
+                self.no_ack(out, close == .peer_timeout and mode == .stopped and deferred_fault == null)
+            else if (self.tx != null and mode == .stopped and deferred_fault == null and
+                (self.data == null or self.data.?.saved == null))
+            {
+                if (self.backoff_exhausted)
+                    self.finish_tx(out, .channel_access_failure, null)
+                else if (close == .cancel)
+                    self.finish_tx(out, .aborted, null);
+            }
+        }
+        if (self.checking_retirement and self.phase != .D and self.retiring == null) {
+            self.retiring = switch (old_phase) {
+                .R, .B => if (self.data == null) producer else null,
+                .C => if (self.phase == .B) producer else null,
+                .M => if (self.measurement == null) producer else null,
+                else => null,
+            };
+        }
+        var clear_mask: u16 = @bitCast(evidence.bits);
+        for (evidence.retired) |retired| clear_mask |= @bitCast(retired.bits);
+        out.items[clear_at] = .{ .clear = @bitCast(clear_mask) };
+        if (self.phase == .D) return .none;
+        if (deferred_fault) |reason| {
+            self.fault(out, reason);
+            return .none;
+        }
+        if (mode == .stopped) return .none;
+        if (watchdog_due and self.timers[@backingInt(Timer.terminal)].role != null and
+            self.timers[@backingInt(Timer.terminal)].generation == terminal.generation)
+        {
+            // H2 can remain in peer RX without latching RX_ACK_TIMEOUT.
+            // Retire the producer before resolving no-ACK or retrying.
+            if (self.phase == .W and terminal.role == .peer and evidence.software_peer_timeout)
+                return .peer_timeout;
+            self.fault(out, .radio_timeout);
+            return .none;
+        }
+        if (deadline_due and deadline.role == .response and self.response != null) {
+            self.retire_window(out, true);
+            if (self.data != null and !data_busy) return .response_expired;
+        } else if (deadline_due and deadline.role == .slot and self.tx != null and
+            self.timers[@backingInt(Timer.continuation)].generation == deadline.generation)
+        {
+            self.timer_stop(out, .continuation);
+            if (data_busy) self.software_busy_slot(executor, out) else return .slot;
+        }
+        return .none;
+    }
+
+    fn flush(self: *State, executor: anytype, out: *Actions) linksection(".iram1.esp154") void {
+        if (out.len == 0) return;
+        for (out.slice()) |*action| switch (action.*) {
+            .clear_stale => {
+                self.tx_dma_live = false;
+                self.own_ack_dma_live = false;
+            },
+            .install_tx_dma => self.tx_dma_live = true,
+            .install_own_ack_dma => self.own_ack_dma_live = true,
+            .isolate => self.producer_mask = .{},
+            else => {},
+        };
+        executor.apply(self, out.slice());
+        out.len = 0;
+    }
+
+    fn resume_listening(self: *State, executor: anytype, out: *Actions) linksection(".iram1.esp154") void {
+        self.resume_rx(out);
+        self.flush(executor, out);
+    }
+
+    fn settle_live(self: *State, executor: anytype, out: *Actions, kind: Read, rearm: bool) linksection(".iram1.esp154") void {
+        if (self.phase == .D) return;
+        const evidence = executor.read(self, kind);
+        const progress = self.settle(executor, &evidence, out, if (rearm) .live else .drain, null);
+        self.flush(executor, out);
+        if (self.retiring != null and self.handoff(executor, out, if (rearm) .retire else .cancel) == .fault) return;
+        if (progress == .peer_timeout and self.handoff(executor, out, if (rearm) .peer_timeout else .cancel) == .fault) return;
+        if (rearm) switch (progress) {
+            .none, .peer_timeout => {},
+            .response_expired => _ = self.handoff(executor, out, .quiet),
+            .slot => switch (self.handoff(executor, out, .quiet)) {
+                .retired => self.launch_tx(out),
+                .busy => if (self.tx != null) self.software_busy_slot(executor, out),
+                .fault => {},
+            },
+        };
+        if (rearm) self.resume_listening(executor, out) else self.flush(executor, out);
+    }
+
+    fn invalid_retiring_abort(self: *const State, stop: Stop, evidence: *const Evidence, verified: bool) linksection(".iram1.esp154") bool {
+        // The pending assessment still owns phase C. Sender settlement
+        // classifies both abort sources and preserves any newly proven start.
+        if (stop == .cca_tx and self.tx != null and self.tx.?.cca_outcome != null) return false;
+        // The MAC can start a legacy ACK for a frame software did not
+        // accept. RX_DONE or ACK_TX_DONE can prove that path even when a
+        // data abort suppresses delivery. Keep the departing DMA pinned.
+        if (stop == .rx and verified and self.retiring_rx_unowed_ack and evidence.bits.rx_abort and
+            !evidence.bits.rx_sfd and !evidence.bits.rx_end and
+            evidence.rx_reason == abort.tx_ack_stop)
+            return false;
+        const arm: abort.Arm = switch (stop) {
+            .rx => .data,
+            .own_ack => if (evidence.rx_reason == 1) .data else .own_ack,
+            .cca_tx, .tx => .sender,
+            .peer => .peer,
+            .scan, .cca => .measurement,
+        };
+        const tx_reason = arm == .sender or arm == .peer;
+        if (tx_reason and evidence.bits.rx_abort) return true;
+        const present = if (tx_reason) evidence.bits.tx_abort else evidence.bits.rx_abort;
+        const reason = if (tx_reason) evidence.tx_reason else evidence.rx_reason;
+        return present and (abort.classify(arm, reason, true) == .fault or
+            (arm == .sender and (reason == 24 or reason == 25) and (stop == .tx or self.cca_conflicts(evidence.bits, evidence))));
+    }
+
+    fn active_producer(self: *const State) linksection(".iram1.esp154") ?Stop {
+        return switch (self.phase) {
+            .R, .B => if (self.data != null) .rx else null,
+            .A => .own_ack,
+            .C => .cca_tx,
+            .T => .tx,
+            .W => .peer,
+            .M => if (self.measurement.?.operation == .scan) .scan else .cca,
+            .D, .I => null,
+        };
+    }
+
+    /// Complete one handoff under the caller's mask. wait_stop reads process
+    /// status alone. The sole event read after the command is the final snapshot.
+    /// wait_ack services the existing ACK deadline with rearm suppressed.
+    fn handoff(self: *State, executor: anytype, out: *Actions, close: Close) linksection(".iram1.esp154") Handoff {
+        const quiet = close == .quiet;
+        var producer = self.retiring orelse self.active_producer() orelse return .retired;
+        if (@hasDecl(@TypeOf(executor.*), "note_close")) executor.note_close(self.arm, producer, quiet);
+        var guard_busy = false;
+        const stop_budget = 10_000;
+        var stop_target = executor.clock() +% stop_budget;
+        const departure = self.phase;
+        if (self.retiring == null and self.data != null and self.phase != .A) {
+            const guard_evidence = executor.read(self, .guard);
+            const bits = guard_evidence.bits;
+            const live = guard_evidence.arm == self.arm;
+            const exchange = live and (bits.rx_end or bits.our_ack or
+                (quiet and (guard_evidence.rx_owned or bits.rx_sfd)));
+            if (guard_evidence.failure != null or exchange or (live and bits.rx_abort)) {
+                _ = self.settle(executor, &guard_evidence, out, .drain, null);
+                self.flush(executor, out);
+                if (self.dispatch_fault) return .fault;
+                guard_busy = quiet and exchange;
+                if (self.retiring) |retiring| {
+                    producer = retiring;
+                } else {
+                    if (guard_busy) return .busy;
+                    if (self.data == null) return .retired;
+                }
+            } else {
+                self.now = guard_evidence.now;
+                const response_due = self.response != null and
+                    self.expired(.continuation, bits.deadline, guard_evidence.timer0);
+                if (response_due) self.retire_window(out, true);
+            }
+        }
+        if (self.phase == .A) {
+            if (quiet) return .busy;
+            const evidence = executor.wait_ack(self, self.timers[@backingInt(Timer.terminal)].target);
+            _ = self.settle(executor, &evidence, out, .drain, null);
+            self.flush(executor, out);
+            if (self.phase == .A) {
+                self.fault(out, .radio_timeout);
+                self.flush(executor, out);
+            }
+            if (self.dispatch_fault) return .fault;
+            producer = self.retiring orelse return .retired;
+            stop_target = executor.clock() +% stop_budget;
+        }
+        const terminal_sample = self.now;
+        self.now = executor.clock();
+        const remaining: i64 = @bitCast(stop_target -% self.now);
+        if (remaining <= 0) {
+            self.fault(out, .radio_timeout);
+            self.flush(executor, out);
+            return .fault;
+        }
+        self.timer_arm(out, .terminal, .stop, @intCast(remaining));
+        out.add(.{ .stop = producer });
+        self.flush(executor, out);
+        const command_late = producer == .own_ack and
+            executor.clock() -% terminal_sample >= ack_stop_budget_us - ack_stop_irq_entry_budget_us;
+        const verified = executor.wait_stop(self, self.timers[@backingInt(Timer.terminal)].target);
+        const final = executor.read(self, .final);
+        _ = self.settle(executor, &final, out, if (verified and !command_late) .stopped else .uncertain, close);
+        self.flush(executor, out);
+        if (self.dispatch_fault) return .fault;
+        if (self.data != null and self.data.?.saved != null) {
+            self.fault(out, .producer_revocation);
+            self.flush(executor, out);
+            return .fault;
+        }
+        self.timer_stop(out, .terminal);
+        out.add(.clear_stale);
+        self.flush(executor, out);
+        self.retiring = null;
+        self.retiring_rx_unowed_ack = false;
+        if (self.retiring_data) |slot| {
+            self.queue.slots[slot] = .free;
+            out.add(.{ .release_rx = slot });
+            self.retiring_data = null;
+        }
+        if (self.retiring_peer) |slot| {
+            self.queue.slots[slot] = .free;
+            self.retiring_peer = null;
+        }
+        if (self.data != null) {
+            self.release_data(out, false);
+            self.phase = if (departure == .B) .B else .R;
+        }
+        return if (guard_busy) .busy else .retired;
+    }
+
+    fn route(self: *State, out: *Actions, bits: Bits) linksection(".iram1.esp154") void {
+        if (@as(u16, @bitCast(bits)) == @as(u16, @bitCast(self.producer_mask))) return;
+        self.producer_mask = bits;
+        out.add(.{ .event_mask = bits });
+    }
+
+    fn end_dispatch(self: *State, out: *Actions) linksection(".iram1.esp154") void {
+        // Our ACK keeps the RX routes so late RX evidence can fault the
+        // retirement. Sender ACK wait can drop the departing TX routes.
+        switch (self.phase) {
+            .A => self.route(out, hw_events.rx),
+            .W => self.route(out, hw_events.peer),
+            .I => self.route(out, .{}),
+            .R, .B => if (self.data == null) self.route(out, .{}),
+            else => {},
+        }
+        if (!self.wake or self.notify == null) return;
+        if (self.phase == .D or self.wake_serviced) {
+            self.source_pending = false;
+            self.wake = false;
+            out.add(.deliver_wake);
+        } else if (!self.source_pending) {
+            self.source_pending = true;
+            out.add(.pend_wake);
+        }
+    }
+
+    fn read_rssi(self: *const State) Reply {
+        return switch (self.phase) {
+            .R, .B => if (self.data != null and self.data.?.settled)
+                .{ .sample = self.rssi_sample }
+            else
+                .{ .failure = error.InvalidState },
+            .A => .{ .failure = error.Busy },
+            else => .{ .failure = error.InvalidState },
+        };
+    }
+
+    fn new_request(self: *State, channel: u8) Request {
+        self.next_sequence +%= 1;
+        return .{ .channel = channel, .sequence = self.next_sequence };
+    }
+
+    fn receive(self: *State, executor: anytype, out: *Actions, channel: u8) Radio.Error!void {
+        if (self.tx != null or self.measurement != null) return error.Busy;
+        if (!wire.channel_valid(channel)) return error.InvalidArgument;
+        if (self.response) |response| {
+            if (channel == response or (self.explicit != null and self.explicit.?.channel == channel)) {
+                if (channel != response and (self.rx_owner() or self.phase == .A)) return error.Busy;
+                self.deferred = self.new_request(channel);
+                return;
+            }
+        }
+        const same_arm = if (self.data) |data| data.channel == channel and
+            (data.origin == .ordinary or (data.origin == .response and self.response == null)) else false;
+        if (self.phase == .A and !(same_arm and self.data.?.origin == .response)) return error.Busy;
+        if (!same_arm) {
+            switch (self.handoff(executor, out, .quiet)) {
+                .retired => {},
+                .busy => {
+                    self.resume_listening(executor, out);
+                    return error.Busy;
+                },
+                .fault => return error.Aborted,
+            }
+            self.retire_window(out, false);
+        }
+        self.explicit = self.new_request(channel);
+        self.channel = channel;
+        self.idle_requested = self.settings().idle;
+        const arm = self.arm;
+        self.resume_listening(executor, out);
+        if (self.arm != arm) self.verify_start(executor, out);
+        if (self.dispatch_fault) return error.Aborted;
+    }
+
+    fn admission(self: *State, executor: anytype, out: *Actions, operation: Operation, credits: u8) Radio.Error!void {
+        if (!self.can_admit() or self.queue.credits[@backingInt(operation)] != null) return error.Busy;
+        if (self.queue.available(false) < credits) return error.Busy;
+        switch (self.handoff(executor, out, .quiet)) {
+            .retired => {},
+            .busy => {
+                self.resume_listening(executor, out);
+                return error.Busy;
+            },
+            .fault => return error.Aborted,
+        }
+        if (!self.queue.reserve(operation, credits, false)) {
+            self.resume_listening(executor, out);
+            return error.Busy;
+        }
+        out.add(.{ .reserve_operation = .{ .kind = operation, .credits = credits } });
+        self.flush(executor, out);
+    }
+
+    fn update_settings(self: *State, executor: anytype, out: *Actions, setting: Setting) Radio.Error!void {
+        if (setting == .idle and setting.idle == self.settings().idle) {
+            if (!setting.idle or self.data != null) return;
+        }
+        const pin = if (self.data) |data| data.settings_pin else self.settings_index;
+        var candidate: u2 = 0;
+        while (candidate == pin or candidate == self.settings_index) candidate += 1;
+        const next = &self.generations[candidate];
+        next.* = self.settings().*;
+        switch (setting) {
+            .pan => |pan| next.filter.pan = pan,
+            .short => |short| next.filter.short = short,
+            .extended => |extended| next.filter.extended = extended,
+            .coordinator => |coordinator| next.filter.coordinator = coordinator,
+            .promiscuous => |promiscuous| next.filter.promiscuous = promiscuous,
+            .idle => |idle| next.idle = idle,
+            .power => |power| next.power = power,
+            .threshold => |threshold| next.threshold = threshold,
+            .match_enabled => |enabled| next.match_enabled = enabled,
+            .match_clear => |kind| switch (kind) {
+                .short => next.short = @splat(null),
+                .extended => next.extended = @splat(null),
+            },
+            .match_add, .match_remove => |address| switch (address) {
+                .short => |short| try update_match(u16, &next.short, short, setting == .match_add),
+                .extended => |extended| try update_match([8]u8, &next.extended, extended, setting == .match_add),
+            },
+        }
+        if (self.data != null and !self.rx_owner() and self.phase != .A) {
+            if (self.handoff(executor, out, .quiet) == .fault)
+                return if (setting.is_void()) {} else error.Aborted;
+        }
+        if (setting == .idle and !setting.idle) {
+            self.explicit = null;
+            self.deferred = null;
+            self.idle_requested = false;
+        } else if (setting == .idle and self.phase != .D) {
+            self.idle_requested = true;
+        }
+        self.applying_settings = candidate;
+        const arm = self.arm;
+        self.resume_listening(executor, out);
+        if (self.arm != arm) self.verify_start(executor, out);
+        if (self.dispatch_fault) return if (setting.is_void()) {} else error.Aborted;
+        self.settings_index = candidate;
+        self.applying_settings = null;
+        out.add(.publish_settings);
+    }
+
+    fn verify_start(self: *State, executor: anytype, out: *Actions) void {
+        if (self.phase == .D) return;
+        const evidence = executor.read(self, .startup);
+        if (evidence.failure) |reason| self.fault(out, reason);
+        self.flush(executor, out);
+    }
+
+    fn update_match(comptime T: type, entries: *[16]?T, address: T, add: bool) Radio.Error!void {
+        var vacant: ?*?T = null;
+        for (entries) |*entry| {
+            if (entry.*) |existing| {
+                if (std.meta.eql(existing, address)) {
+                    if (!add) entry.* = null;
+                    return;
+                }
+            } else if (vacant == null) vacant = entry;
+        }
+        if (!add) return error.NotFound;
+        const entry = vacant orelse return error.NoSpace;
+        entry.* = address;
+    }
+
+    /// One masked dispatch may replay several snapshots before its call.
+    pub fn begin_dispatch(self: *State) linksection(".iram1.esp154") void {
+        self.queue.published = 0;
+        self.wake_serviced = false;
+        self.dispatch_fault = false;
+        self.poll_credit = false;
+        if (!self.installed) {
+            self.notify = null;
+            self.wake = false;
+            self.source_pending = false;
+        }
+    }
+
+    /// Keep the FIFO head and token until launch evidence settles.
+    pub fn prepare_poll(self: *State, out: *Actions) void {
+        self.queue.release_borrow();
+        if (self.data != null or (self.phase != .R and self.phase != .B)) return;
+        const can_pop = !self.queue.fault.pending and self.queue.overrun_position != 0 and self.queue.len != 0;
+        self.poll_credit = can_pop;
+        if (can_pop) self.resume_rx(out);
+    }
+
+    pub fn entry_refusal(self: *const State, input: *const Call) ?Radio.Error {
+        return switch (input.*) {
+            .deinit => if (self.queue.backlog()) error.Busy else null,
+            .sleep, .receive, .tx, .scan, .cca, .rssi => if (self.phase == .D) error.InvalidState else null,
+            else => null,
+        };
+    }
+
+    fn observes(input: Call) bool {
+        return switch (input) {
+            .view,
+            .init,
+            .capabilities,
+            .now_us,
+            .state,
+            .receive_sensitivity,
+            .get_promiscuous,
+            .get_tx_power,
+            .get_cca_threshold,
+            .fault_pending,
+            .receive_at,
+            .bad_fcs,
+            => true,
+            else => false,
+        };
+    }
+
+    /// IRQ entry has no foreground call or FIFO borrow to materialize.
+    pub fn dispatch_interrupt(self: *State, executor: anytype) linksection(".iram1.esp154") void {
+        self.begin_dispatch();
+        var out: Actions = .{};
+        self.settle_live(executor, &out, .service, true);
+        self.end_dispatch(&out);
+        self.flush(executor, &out);
+    }
+
+    /// One complete masked dispatch. The executor supplies observations and
+    /// executes ordered actions. No foreground call can suspend a handoff.
+    pub fn dispatch(self: *State, executor: anytype, input: ?*const Call, event: *?Radio.Event) Reply {
+        event.* = null;
+        self.begin_dispatch();
+        if (input) |call| if (self.entry_refusal(call)) |err| return .{ .failure = err };
+        var out: Actions = .{};
+        if (input) |call| {
+            if (call.* == .notify and self.installed) {
+                self.notify = call.notify;
+                self.wake = self.wake or self.queue.backlog();
+                if (self.notify == null) self.source_pending = false;
+            }
+        }
+        const sealing = if (input) |call| switch (call.*) {
+            .deinit, .disable, .sleep => true,
+            else => false,
+        } else false;
+        if (input == null or !observes(input.?.*)) self.settle_live(executor, &out, .service, !sealing);
+        if (input != null and !observes(input.?.*))
+            self.settle_live(executor, &out, .decision, !sealing);
+        var reply: Reply = .ok;
+        if (input) |call| {
+            if (call.* == .poll) {
+                const arm = self.arm;
+                self.prepare_poll(&out);
+                self.flush(executor, &out);
+                if (arm != self.arm) self.settle_live(executor, &out, .service, true);
+            }
+            reply = self.call_inner(executor, call, &out, event) catch |err| .{ .failure = err };
+        }
+        self.flush(executor, &out);
+        self.end_dispatch(&out);
+        self.flush(executor, &out);
+        return reply;
+    }
+
+    fn verify_isolation(self: *State, executor: anytype, out: *Actions) Radio.Error!void {
+        if (executor.isolation_verified()) return;
+        self.fault(out, .interrupt_isolation);
+        self.flush(executor, out);
+        return error.HardwareFault;
+    }
+
+    fn call_inner(self: *State, executor: anytype, input: *const Call, out: *Actions, event: *?Radio.Event) Radio.Error!Reply {
+        const before = self.guard();
+        const backlog = self.queue.backlog();
+        defer self.reopen(before, backlog);
+        if (self.dispatch_fault) switch (input.*) {
+            .enable, .deinit, .disable => return error.HardwareFault,
+            .sleep, .receive, .tx, .scan, .cca, .rssi => return error.Aborted,
+            .setting => |setting| return if (setting.is_void()) .ok else error.Aborted,
+            else => {},
+        };
+        switch (input.*) {
+            .view => return .ok,
+            .capabilities => return .{ .capabilities = capabilities },
+            .now_us => return .{ .time = if (self.installed) executor.clock() else 0 },
+            .state => return .{ .state = self.logical_state() },
+            .receive_sensitivity => return .{ .sample = self.sensitivity_dbm },
+            .get_promiscuous => return .{ .value = self.installed and self.settings().filter.promiscuous },
+            .get_tx_power => return .{ .sample = if (self.installed) self.settings().power else 0 },
+            .get_cca_threshold => return .{ .sample = if (self.installed) self.settings().threshold else -75 },
+            .fault_pending => return .{ .fault = if (self.installed) self.queue.fault else .{} },
+            .receive_at, .bad_fcs => return error.Unsupported,
+            .init => |available| {
+                if (self.installed or !available) return error.Busy;
+                const sensitivity = self.sensitivity_dbm;
+                self.* = .{ .installed = true, .sensitivity_dbm = sensitivity };
+                return .ok;
+            },
+            else => {},
+        }
+        if (!self.installed) return switch (input.*) {
+            .poll, .notify, .disable, .deinit => .ok,
+            .setting => |setting| if (setting.is_void()) .ok else error.InvalidState,
+            else => error.InvalidState,
+        };
+        switch (input.*) {
+            .notify => {},
+            .poll => |mode| {
+                self.poll_credit = false;
+                self.queue.poll(mode != .drain, self.phase != .D, event);
+                if (event.*) |*result| switch (result.*) {
+                    .rx => |*frame| frame.fcs = wire.fcs(frame.bytes),
+                    .tx_done => |*done| if (done.ack) |*frame| {
+                        frame.fcs = wire.fcs(frame.bytes);
+                    },
+                    else => {},
+                };
+                self.wake = self.wake or self.queue.backlog();
+            },
+            .enable => |available| {
+                if (self.recovering or self.quarantined) return error.HardwareFault;
+                if (self.phase != .D) return .ok;
+                if (!available) return error.Busy;
+                self.phase = .I;
+                out.add(.acquire);
+                self.flush(executor, out);
+                self.verify_start(executor, out);
+                if (self.dispatch_fault) return error.HardwareFault;
+            },
+            .deinit, .disable, .sleep => {
+                if (self.phase == .D) {
+                    if (input.* == .sleep) return error.InvalidState;
+                    if (input.* == .deinit) {
+                        if (self.quarantined or self.recovering) return error.HardwareFault;
+                        try self.verify_isolation(executor, out);
+                        self.installed = false;
+                    }
+                    return .ok;
+                }
+                if (self.handoff(executor, out, .cancel) == .fault)
+                    return if (input.* == .sleep) error.Aborted else error.HardwareFault;
+                self.discard_requests(out);
+                self.timer_stop(out, .continuation);
+                if (self.tx != null) self.finish_tx(out, if (self.phase == .W) .no_ack else .aborted, null);
+                self.phase = .I;
+                if (input.* != .sleep) {
+                    out.add(.isolate);
+                    self.flush(executor, out);
+                    try self.verify_isolation(executor, out);
+                    self.phase = .D;
+                    self.source_pending = false;
+                }
+                if (input.* == .deinit) {
+                    if (self.queue.backlog()) return error.Busy;
+                    self.installed = false;
+                }
+            },
+            .receive => |channel| try self.receive(executor, out, channel),
+            .rssi => return self.read_rssi(),
+            .tx => |request| {
+                if (self.phase == .D) return error.InvalidState;
+                if (!self.can_admit() or self.queue.credits[@backingInt(Operation.tx)] != null) return error.Busy;
+                if (request.timed) return error.Unsupported;
+                if (!wire.channel_valid(request.channel) or request.retries > 7 or
+                    (request.cca and request.max_backoffs > 5)) return error.InvalidArgument;
+                if (request.len > Radio.max_frame_len) return error.InvalidFrame;
+                const bytes = self.tx_bytes(request.len);
+                try wire.validate_tx(bytes);
+                try self.admission(executor, out, .tx, request.retries + 2);
+                self.retire_window(out, false);
+                self.tx = .{
+                    .request = request,
+                    .config = .{
+                        .chained = request.cca,
+                        .channel = request.channel,
+                        .power = request.power orelse self.settings().power,
+                        .threshold = self.settings().threshold,
+                        .cca_mode = .energy,
+                        .ack_wait_us = if (wire.ack_requested(bytes)) wire.ack_wait_us(bytes) else 0,
+                    },
+                };
+                self.entropy = if (request.entropy == 0) 1 else request.entropy;
+                self.begin_attempt(out);
+                const slot = self.timers[@backingInt(Timer.continuation)];
+                if (slot.role == .slot and timing.compare_us(executor.clock(), slot.target) == null) {
+                    // Admission already retired the old producer. Record the
+                    // slot before consuming it so its absolute target survives.
+                    self.flush(executor, out);
+                    self.timer_stop(out, .continuation);
+                    self.now = executor.clock();
+                    self.launch_tx(out);
+                }
+                self.resume_listening(executor, out);
+                self.verify_start(executor, out);
+            },
+            .scan, .cca => {
+                if (self.phase == .D) return error.InvalidState;
+                if (!self.can_admit()) return error.Busy;
+                const prior = self.logical_state();
+                const ed = input.* == .scan;
+                const duration = if (ed) input.scan.duration else timing.cca_us;
+                if ((ed and !wire.channel_valid(input.scan.channel)) or duration == 0 or duration > 65535)
+                    return error.InvalidArgument;
+                const operation: Operation = if (ed) .scan else .cca;
+                try self.admission(executor, out, operation, 1);
+                const channel = if (ed) input.scan.channel else self.response orelse
+                    (if (self.explicit) |request| request.channel else self.channel);
+                self.retire_window(out, false);
+                self.measurement = .{
+                    .channel = channel,
+                    .duration = @intCast(duration),
+                    .threshold = self.settings().threshold,
+                    .operation = operation,
+                    .projection = if (ed) .energy_scan else prior,
+                };
+                self.launch_measurement(out);
+                self.flush(executor, out);
+                self.verify_start(executor, out);
+            },
+            .setting => |setting| try self.update_settings(executor, out, setting),
+            else => unreachable,
+        }
+        return .ok;
+    }
+};
+
+const TestMac = struct {
+    now: u64 = 0,
+    service: Evidence = .{},
+    final: Evidence = .{},
+    verified: bool = true,
+    reset_verified: bool = true,
+    isolated: bool = true,
+    stop_count: u8 = 0,
+    final_reads: u8 = 0,
+    stale_clears: u8 = 0,
+
+    pub fn clock(self: *const TestMac) u64 {
+        return self.now;
+    }
+
+    pub fn read(self: *TestMac, state: *State, kind: Read) Evidence {
+        var evidence = switch (kind) {
+            .service, .decision, .ack => self.service,
+            .final => blk: {
+                self.final_reads += 1;
+                break :blk self.final;
+            },
+            .guard, .startup => Evidence{},
+        };
+        evidence.now = self.now;
+        evidence.arm = state.arm;
+        return evidence;
+    }
+
+    pub fn apply(self: *TestMac, state: *State, actions: []const Action) void {
+        for (actions) |action| switch (action) {
+            .stop => self.stop_count += 1,
+            .clear_stale => self.stale_clears += 1,
+            .clear => self.service.bits = .{},
+            .reset => {
+                self.isolated = self.reset_verified;
+                state.reset_result(self.reset_verified);
+            },
+            else => {},
+        };
+    }
+
+    pub fn isolation_verified(self: *const TestMac) bool {
+        return self.isolated;
+    }
+
+    pub fn wait_stop(self: *const TestMac, _: *State, _: u64) bool {
+        return self.verified;
+    }
+
+    pub fn wait_ack(self: *TestMac, state: *State, _: u64) Evidence {
+        return self.read(state, .ack);
+    }
+};
+
+test "chained close keeps one reconstructed TX start before abort" {
+    var state: State = .{ .installed = true, .phase = .I };
+    var mac: TestMac = .{};
+    var event: ?Radio.Event = null;
+    const len = try state.stage_tx(&.{ 1, 8, 7, 0x34, 0x12, 1, 0 });
+    const tx: Call = .{ .tx = .{ .len = len, .channel = 11, .cca = true, .max_backoffs = 0, .retries = 0 } };
+    try std.testing.expectEqual(Reply.ok, state.dispatch(&mac, &tx, &event));
+    mac.now = 1000;
+    try std.testing.expectEqual(Reply.ok, state.dispatch(&mac, null, &event));
+    try std.testing.expectEqual(Phase.C, state.phase);
+    mac.final.tx_on_air = true;
+    mac.stale_clears = 0;
+    try std.testing.expectEqual(Reply.ok, state.dispatch(&mac, &.sleep, &event));
+    try std.testing.expectEqual(@as(u8, 1), mac.stop_count);
+    try std.testing.expectEqual(@as(u8, 1), mac.final_reads);
+    try std.testing.expectEqual(@as(u8, 1), mac.stale_clears);
+    _ = state.dispatch(&mac, &.{ .poll = .drain }, &event);
+    try std.testing.expectEqual(@as(?u64, 680), event.?.tx_started.timestamp_us);
+    _ = state.dispatch(&mac, &.{ .poll = .drain }, &event);
+    try std.testing.expectEqual(Radio.TxStatus.aborted, event.?.tx_done.status);
+}
+
+test "STOP timeout keeps earned measurement and quarantines incomplete RX DMA" {
+    var state: State = .{ .installed = true, .phase = .I };
+    var mac: TestMac = .{ .verified = false, .reset_verified = false };
+    var event: ?Radio.Event = null;
+    try std.testing.expectEqual(Reply.ok, state.dispatch(&mac, &.{ .scan = .{ .channel = 11, .duration = 200 } }, &event));
+    mac.final = .{ .bits = .{ .ed_end = true }, .peak = -47 };
+    mac.stale_clears = 0;
+    try std.testing.expectEqual(Reply{ .failure = error.HardwareFault }, state.dispatch(&mac, &.disable, &event));
+    try std.testing.expectEqual(@as(u8, 1), mac.final_reads);
+    try std.testing.expectEqual(@as(u8, 0), mac.stale_clears);
+    _ = state.dispatch(&mac, &.{ .poll = .drain }, &event);
+    try std.testing.expectEqual(Radio.FaultReason.radio_timeout, event.?.fault.reason);
+    _ = state.dispatch(&mac, &.{ .poll = .drain }, &event);
+    try std.testing.expectEqual(@as(i8, -47), event.?.energy_scan_done);
+
+    state = .{ .installed = true, .phase = .I };
+    try std.testing.expectEqual(Reply.ok, state.dispatch(&mac, &.{ .receive = 11 }, &event));
+    mac.final = .{ .bits = .{ .rx_end = true }, .rx_dma_finished = false };
+    try std.testing.expectEqual(Reply{ .failure = error.HardwareFault }, state.dispatch(&mac, &.disable, &event));
+    try std.testing.expectEqual(.quarantined, state.queue.slots[0]);
+}
+
+test "one-shot renewal does not change the request bound to the running RX arm" {
+    var state: State = .{ .installed = true, .phase = .I };
+    state.generations[0] = .{ .idle = false, .filter = .{ .pan = 0x1234, .short = 1 } };
+    var mac: TestMac = .{};
+    var event: ?Radio.Event = null;
+    _ = state.dispatch(&mac, &.{ .receive = 11 }, &event);
+    const first = state.explicit.?.sequence;
+    _ = state.dispatch(&mac, &.{ .receive = 11 }, &event);
+    try std.testing.expectEqual(@as(?u32, first), state.data.?.request);
+    try std.testing.expect(first != state.explicit.?.sequence);
+    @memcpy(state.rx_dma[0..10], &[_]u8{ 0x89, 1, 8, 7, 0x34, 0x12, 1, 0, 0xbc, 100 });
+    mac.now = 1000;
+    mac.service.bits.rx_end = true;
+    _ = state.dispatch(&mac, null, &event);
+    try std.testing.expectEqual(@as(u8, 1), state.queue.len);
+    try std.testing.expectEqual(@as(?u32, state.explicit.?.sequence), state.data.?.request);
+    _ = state.dispatch(&mac, &.{ .poll = .drain }, &event);
+    try std.testing.expectEqual(@as(?u64, 712), event.?.rx.timestamp_us);
+    try std.testing.expectEqual(@as(i8, -68), event.?.rx.rssi);
+    try std.testing.expectEqual(@as(u8, 100), event.?.rx.lqi);
+}
+
+test "marked peer ACK DMA retains the decoded payload and metadata" {
+    var state: State = .{ .installed = true, .phase = .I };
+    var mac: TestMac = .{};
+    var event: ?Radio.Event = null;
+    const len = try state.stage_tx(&.{ 0x21, 8, 7, 0x34, 0x12, 1, 0 });
+    const tx: Call = .{ .tx = .{ .len = len, .channel = 11, .cca = false, .max_backoffs = 0, .retries = 0 } };
+    try std.testing.expectEqual(Reply.ok, state.dispatch(&mac, &tx, &event));
+    mac.now = 2000;
+    @memcpy(state.queue.bytes(state.tx.?.peer_slot.?)[0..6], &[_]u8{ 0x85, 2, 0, 7, 0xbd, 81 });
+    mac.service.bits = .{ .tx_end = true, .peer_ack = true };
+    mac.service.peer_dma_finished = true;
+    mac.service.peer_active = false;
+    _ = state.dispatch(&mac, null, &event);
+    _ = state.dispatch(&mac, &.{ .poll = .drain }, &event);
+    try std.testing.expect(event.? == .tx_started);
+    _ = state.dispatch(&mac, &.{ .poll = .drain }, &event);
+    try std.testing.expectEqual(Radio.TxStatus.acked, event.?.tx_done.status);
+    const ack_frame = event.?.tx_done.ack.?;
+    try std.testing.expectEqualSlices(u8, &.{ 2, 0, 7 }, ack_frame.bytes);
+    try std.testing.expectEqual(@as(i8, -67), ack_frame.rssi);
+    try std.testing.expectEqual(@as(u8, 81), ack_frame.lqi);
+}
+
+test "disable and deinit retain ownership on failed isolation verification" {
+    for ([_]Call{ .disable, .deinit }) |call| for ([_]bool{ false, true }) |recovered| {
+        var state: State = .{ .installed = true, .phase = .I };
+        var mac: TestMac = .{ .isolated = false, .reset_verified = recovered };
+        var event: ?Radio.Event = null;
+        try std.testing.expectEqual(Reply{ .failure = error.HardwareFault }, state.dispatch(&mac, &call, &event));
+        try std.testing.expect(state.installed);
+        try std.testing.expectEqual(!recovered, state.quarantined);
+        _ = state.dispatch(&mac, &.{ .poll = .drain }, &event);
+        try std.testing.expectEqual(Radio.FaultReason.interrupt_isolation, event.?.fault.reason);
+        const deinit = state.dispatch(&mac, &.deinit, &event);
+        if (recovered) {
+            try std.testing.expectEqual(Reply.ok, deinit);
+            try std.testing.expect(!state.installed);
+        } else {
+            try std.testing.expectEqual(Reply{ .failure = error.HardwareFault }, deinit);
+            try std.testing.expect(state.installed);
+        }
+    };
+}
+
+test "deinit rereads isolation after disable and retains the handle on failure" {
+    for ([_]bool{ false, true }) |recovered| {
+        var state: State = .{ .installed = true, .phase = .I };
+        var mac: TestMac = .{ .reset_verified = recovered };
+        var event: ?Radio.Event = null;
+        try std.testing.expectEqual(Reply.ok, state.dispatch(&mac, &.disable, &event));
+        mac.isolated = false;
+        try std.testing.expectEqual(Reply{ .failure = error.HardwareFault }, state.dispatch(&mac, &.deinit, &event));
+        try std.testing.expect(state.installed);
+        try std.testing.expectEqual(!recovered, state.quarantined);
+        _ = state.dispatch(&mac, &.{ .poll = .drain }, &event);
+        try std.testing.expectEqual(Radio.FaultReason.interrupt_isolation, event.?.fault.reason);
+    }
+}

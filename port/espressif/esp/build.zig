@@ -541,6 +541,23 @@ pub fn build(b: *std.Build) void {
             }
         }
     }
+    for ([_][]const u8{
+        "src/hal/radio/ieee802154/reference_model.zig",
+        "src/hal/radio/ieee802154_portable_tests.zig",
+    }) |path| {
+        const radio_tests = b.addTest(.{
+            .root_module = b.createModule(.{
+                .root_source_file = b.path(path),
+                .target = target,
+                .optimize = optimize,
+            }),
+        });
+        radio_tests.root_module.addImport("drivers", b.createModule(.{
+            .root_source_file = b.path("../../../drivers/src/root.zig"),
+        }));
+        test_step.dependOn(&b.addRunArtifact(radio_tests).step);
+    }
+
     // Compile the actual C6 ABI layout on RV32 even on a 64-bit test host.
     const coex_layout = b.addObject(.{ .name = "coex-layout", .root_module = b.createModule(.{
         .root_source_file = b.path("src/hal/radio/coex_abi.zig"),
