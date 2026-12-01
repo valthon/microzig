@@ -482,3 +482,9 @@ test "timer worker cannot release its own final reference" {
     defer timer_task = null;
     deinit(std.testing.allocator);
 }
+
+// The exclusive portable C6 worker must run while the radio owner computes
+// in the foreground. Keep the stock worker priority for legacy images.
+pub fn prioritize_phy_worker() void {
+    rtos.reserve_phy_priority(timer_task.?);
+}

@@ -1,0 +1,4503 @@
+//! Each scenario gives the ledger and the reducer fixture the same stimuli.
+const std = @import("std");
+const Radio = @import("drivers").base.IEEE802154_Radio;
+const reference = @import("reference_model.zig");
+const fixture = @import("portable_fixture.zig");
+const core = @import("portable_core.zig");
+const lifecycle = @import("portable_lifecycle.zig");
+const rf_binding = @import("portable_rf_binding.zig");
+
+test {
+    _ = @import("portable_trace.zig");
+}
+
+const Phase = reference.Phase;
+const Call = reference.Call;
+const Input = reference.Injection;
+const Point = reference.Point;
+const Stimulus = reference.Stimulus;
+const Latch = reference.Latch;
+
+const data = [_]u8{ 1, 8, 7, 0x34, 0x12, 1, 0 };
+const requesting = [_]u8{ 0x21, 8, 7, 0x34, 0x12, 1, 0 };
+const data_request = [_]u8{ 0x63, 0x88, 7, 0x34, 0x12, 1, 0, 2, 0, 4 };
+const ack = [_]u8{ 2, 0, 7 };
+const pending_ack = [_]u8{ 0x12, 0, 7 };
+
+fn at(point: Point, input: Stimulus) Input {
+    return .{ .at = point, .stimulus = input };
+}
+
+fn latch(point: Point, which: Latch) Input {
+    return at(point, .{ .visible = .{ .latch = which } });
+}
+
+fn reason(point: Point, which: Latch, value: u8) Input {
+    return at(point, .{ .visible = .{ .latch = which, .reason = value } });
+}
+
+fn packet(point: Point, bytes: []const u8, channel: u8) Input {
+    return at(point, .{ .rx_end = .{ .bytes = bytes, .channel = channel } });
+}
+
+fn peer(point: Point, bytes: []const u8, channel: u8) Input {
+    return at(point, .{ .peer_end = .{ .bytes = bytes, .channel = channel } });
+}
+
+fn tx(bytes: []const u8, channel: u8, cca: bool, backoffs: u8) Call {
+    return .{ .tx = .{ .bytes = bytes, .channel = channel, .csma_ca = cca, .max_csma_backoffs = backoffs, .max_frame_retries = 0 } };
+}
+
+const Scenario = struct {
+    ideal: reference.Model = .{},
+    mac: fixture.Mac = .{},
+
+    fn setup(self: *Scenario, phase: Phase) !void {
+        try self.step(.{ .init = true }, &.{});
+        try self.step(.{ .setting = .{ .pan = 0x1234 } }, &.{});
+        try self.step(.{ .setting = .{ .short = 1 } }, &.{});
+        if (phase != .D) try self.step(.{ .enable = true }, &.{});
+        switch (phase) {
+            .D, .I => {},
+            .R => try self.step(.{ .receive = 11 }, &.{}),
+            .B => try self.step(tx(&requesting, 11, true, 2), &.{}),
+            .A => {
+                try self.step(.{ .receive = 11 }, &.{});
+                try self.step(null, &.{ packet(.read, &requesting, 11), latch(.read, .rx_end) });
+            },
+            .C => try self.step(tx(&requesting, 11, true, 0), &.{}),
+            .T, .W => {
+                try self.step(tx(&requesting, 11, false, 0), &.{});
+                if (phase == .W) try self.step(null, &.{ at(.read, .{ .time = 800 }), at(.read, .tx_end), latch(.read, .tx_end) });
+            },
+            .M => try self.step(.{ .scan = .{ .channel = 11, .duration = 500 } }, &.{}),
+        }
+        try std.testing.expectEqual(phase, self.ideal.phase());
+    }
+
+    fn step(self: *Scenario, call: ?Call, script: []const Input) !void {
+        _ = try self.dispatch(call, script);
+    }
+
+    fn dispatch(self: *Scenario, call: ?Call, script: []const Input) !reference.Reply {
+        const expected = self.ideal.dispatch(call, script) catch |err| {
+            std.debug.print("model step {d} {s} at injection {d}\n", .{ self.mac.calls + 1, call_name(call), self.ideal.cursor });
+            return err;
+        };
+        self.mac.expected = self.ideal.actions();
+        self.mac.checkpoints = self.ideal.checkpoints[0..self.ideal.checkpoint_count];
+        const actual = try self.mac.dispatch(call, script);
+        self.compare(expected, actual) catch |err| {
+            std.debug.print("step {d} {s}, model phase {s}, reducer phase {s}\n", .{
+                self.mac.calls, call_name(call), @tagName(self.ideal.phase()), @tagName(self.mac.state.phase),
+            });
+            return err;
+        };
+        return actual;
+    }
+
+    fn compare(self: *Scenario, expected: reference.Reply, actual: reference.Reply) !void {
+        if (@as(std.meta.Tag(reference.Reply), expected) != @as(std.meta.Tag(reference.Reply), actual)) return error.CallTag;
+        try std.testing.expectEqualDeep(expected, actual);
+        const model = &self.ideal;
+        const state = &self.mac.state;
+        try std.testing.expectEqualStrings(@tagName(model.phase()), @tagName(state.phase));
+        try std.testing.expectEqual(model.installed, state.installed);
+        try std.testing.expectEqual(model.tx_dma_live, state.tx_dma_live);
+        try std.testing.expectEqual(model.own_ack_dma_live, state.own_ack_dma_live);
+        try std.testing.expectEqual(model.channel, state.channel);
+        const settings = state.settings();
+        try std.testing.expectEqual(model.settings.pan, settings.filter.pan);
+        try std.testing.expectEqual(model.settings.short, settings.filter.short);
+        try std.testing.expectEqual(model.settings.extended, settings.filter.extended);
+        try std.testing.expectEqual(model.settings.coordinator, settings.filter.coordinator);
+        try std.testing.expectEqual(model.settings.promiscuous, settings.filter.promiscuous);
+        try std.testing.expectEqual(model.settings.idle, settings.idle);
+        try std.testing.expectEqual(model.settings.power, settings.power);
+        try std.testing.expectEqual(model.settings.threshold, settings.threshold);
+        try std.testing.expectEqual(model.settings.match_enabled, settings.match_enabled);
+        for (model.settings.entries[0..16], settings.short) |expected_entry, observed_entry|
+            try std.testing.expectEqual(if (expected_entry) |addr| @as(?u16, addr.short) else null, observed_entry);
+        for (model.settings.entries[16..], settings.extended) |expected_entry, observed_entry|
+            try std.testing.expectEqual(if (expected_entry) |addr| @as(?[8]u8, addr.extended) else null, observed_entry);
+        try std.testing.expectEqual(model.request == null, state.explicit == null);
+        if (model.request) |request| {
+            try std.testing.expectEqual(request.channel, state.explicit.?.channel);
+            try std.testing.expectEqual(request.id, state.explicit.?.sequence);
+        }
+        try std.testing.expectEqual(if (model.window) |window| @as(?u8, window.channel) else null, state.response);
+        if (model.len != state.queue.len) return error.FifoLength;
+        try std.testing.expectEqual(model.credits(), state.queue.used(state.data != null));
+        try std.testing.expectEqual(model.tokens.values, state.queue.credits);
+        try std.testing.expectEqual(model.overruns, state.queue.overrun_count);
+        try std.testing.expectEqual(model.overrun, if (state.queue.overrun_position) |position| @as(?usize, position) else null);
+        try std.testing.expectEqual(model.sticky, state.queue.fault);
+        for (model.ledger(), 0..) |item, i| {
+            const descriptor = &state.queue.fifo[state.queue.index(i)];
+            var result = item.event;
+            if (@as(std.meta.Tag(Radio.Event), result) != @as(std.meta.Tag(Radio.Event), descriptor.event))
+                return error.FifoOrder;
+            // FCS is supplied at the public poll boundary.
+            switch (result) {
+                .rx => |*frame| frame.fcs = .{ 0, 0 },
+                .tx_done => |*done| if (done.ack) |*frame| {
+                    frame.fcs = .{ 0, 0 };
+                },
+                else => {},
+            }
+            try std.testing.expectEqualDeep(result, descriptor.event);
+            try std.testing.expectEqual(item.lease, descriptor.slot);
+        }
+        try std.testing.expectEqual(model.borrowed, state.queue.borrowed);
+        try std.testing.expectEqual(model.quarantined, state.quarantined);
+        for (model.leases, state.queue.slots, 0..) |wanted, slot, i| {
+            const lease: reference.Lease = switch (slot) {
+                .free => .free,
+                .active => if (state.phase == .A and state.data.?.slot == i) .ack else .armed,
+                .borrowed => .borrowed,
+                .queued => .queued,
+                .quarantined => .quarantined,
+            };
+            try std.testing.expectEqual(wanted, lease);
+        }
+        if (model.ack_count != self.mac.ack_count) return error.AckCount;
+        for (model.acks[0..model.ack_count], self.mac.acks[0..self.mac.ack_count]) |wanted, observed| {
+            try std.testing.expectEqual(wanted.arm, observed.arm);
+            try std.testing.expectEqual(wanted.lease, observed.slot);
+            try std.testing.expectEqual(wanted.frame.autonomous, observed.autonomous);
+            try std.testing.expectEqual(wanted.power, observed.power);
+            try std.testing.expectEqualSlices(u8, wanted.frame.bytes[0..wanted.frame.len], observed.bytes[0..observed.len]);
+            try std.testing.expectEqual(wanted.air_done, observed.done);
+            if (wanted.disposition == .verified or wanted.disposition == .lost)
+                try std.testing.expectEqual(wanted.disposition == .verified, observed.done and !observed.lost);
+        }
+        try self.compare_actions(true);
+    }
+
+    fn compare_actions(self: *const Scenario, diagnose: bool) !void {
+        const actual = self.mac.trace[0..self.mac.trace_len];
+        var next: usize = 0;
+        for (self.ideal.actions()) |expected| {
+            const obligation = reference.register_obligation(expected) orelse continue;
+            if (next >= actual.len) {
+                if (diagnose) std.debug.print("obligation {d} missing: {any}\n", .{ next, obligation });
+                return error.MissingObligation;
+            }
+            if (!std.meta.eql(obligation, actual[next])) {
+                if (diagnose) std.debug.print("obligation {d}: expected {any}, observed {any}\n", .{ next, obligation, actual[next] });
+                return error.ObligationOrder;
+            }
+            next += 1;
+        }
+        if (next < actual.len) {
+            if (diagnose) std.debug.print("unexpected obligation {d}: {any}\n", .{ next, actual[next] });
+            return error.ExtraObligation;
+        }
+    }
+};
+
+fn call_name(call: ?Call) []const u8 {
+    return if (call) |c| @tagName(c) else "irq";
+}
+
+const Event = enum { rx_sfd, rx_end, tx_sfd, tx_end, our_ack, peer_ack, rx_abort, tx_abort, ed_end, deadline, watchdog, boundary, wake };
+
+fn event_case(which: Event, phase: Phase) !void {
+    var scenario: Scenario = .{};
+    if (which == .deadline and (phase == .R or phase == .A)) {
+        try start_response(&scenario);
+        if (phase == .A) try scenario.step(null, &.{ packet(.read, &requesting, 12), latch(.read, .rx_end) });
+    } else try scenario.setup(phase);
+    switch (which) {
+        .rx_sfd => switch (phase) {
+            .R, .B => try scenario.step(null, &.{ at(.read, .rx_sfd), latch(.read, .rx_sfd) }),
+            .C, .T, .W => try scenario.step(null, &.{latch(.read, .peer_sfd)}),
+            else => try scenario.step(null, &.{latch(.mask, .rx_sfd)}),
+        },
+        .rx_end => if (phase == .R or phase == .B)
+            try scenario.step(null, &.{ packet(.read, &data, 11), latch(.read, .rx_end) })
+        else
+            try scenario.step(null, &.{latch(.mask, .rx_end)}),
+        .tx_sfd => if (phase == .C or phase == .T)
+            try scenario.step(null, &.{ at(.read, .tx_sfd), latch(.read, .tx_sfd) })
+        else
+            try scenario.step(null, &.{latch(.mask, .tx_sfd)}),
+        .tx_end => if (phase == .C or phase == .T)
+            try scenario.step(null, &.{ at(.read, .tx_end), latch(.read, .tx_end) })
+        else
+            try scenario.step(null, &.{latch(.mask, .tx_end)}),
+        .our_ack => switch (phase) {
+            .R, .B => try scenario.step(null, &.{
+                packet(.read, &requesting, 11), latch(.read, .rx_end), at(.read, .own_ack), latch(.read, .our_ack),
+            }),
+            .A => try scenario.step(null, &.{ at(.read, .own_ack), latch(.read, .our_ack) }),
+            else => try scenario.step(null, &.{latch(.mask, .our_ack)}),
+        },
+        .peer_ack => switch (phase) {
+            .C, .T => try scenario.step(null, &.{
+                at(.read, .tx_end), latch(.read, .tx_end), peer(.read, &ack, 11), latch(.read, .peer_ack),
+            }),
+            .W => try scenario.step(null, &.{ peer(.read, &ack, 11), latch(.read, .peer_ack) }),
+            else => try scenario.step(null, &.{latch(.mask, .peer_ack)}),
+        },
+        .rx_abort => {
+            const value: u8 = switch (phase) {
+                .A => 16,
+                .M => 24,
+                else => 2,
+            };
+            try scenario.step(null, &.{reason(.mask, .rx_abort, value)});
+        },
+        .tx_abort => {
+            const value: u8 = switch (phase) {
+                .C => 25,
+                .W => 16,
+                else => 17,
+            };
+            try scenario.step(null, &.{reason(.mask, .tx_abort, value)});
+        },
+        .ed_end => try scenario.step(null, &.{
+            at(.mask, .{ .measurement = .{ .peak = -28, .clear = true } }), latch(.mask, .ed_end),
+        }),
+        .deadline => try scenario.step(null, &.{latch(.mask, .deadline)}),
+        .watchdog => {
+            if (phase == .R or phase == .B) try scenario.step(null, &.{ at(.read, .rx_sfd), latch(.read, .rx_sfd) });
+            try scenario.step(null, &.{latch(.mask, .watchdog)});
+        },
+        .boundary => try boundary_case(&scenario, phase),
+        .wake => {
+            try scenario.step(.{ .notify = 1 }, &.{});
+            try scenario.step(null, &.{latch(.mask, .wake)});
+        },
+    }
+}
+
+fn boundary_case(scenario: *Scenario, phase: Phase) !void {
+    switch (phase) {
+        .D => try scenario.step(.disable, &.{latch(.mask, .ed_end)}),
+        .I => try scenario.step(.{ .receive = 11 }, &.{}),
+        .R, .B => try scenario.step(.sleep, &.{
+            packet(.status, &requesting, 11),  latch(.status, .rx_end),
+            at(.status, .own_ack),             latch(.status, .our_ack),
+            latch(.after_snapshot, .rx_abort),
+        }),
+        .A => try scenario.step(.sleep, &.{ at(.status, .own_ack), latch(.status, .our_ack) }),
+        .C, .T => try scenario.step(.sleep, &.{
+            at(.status, .tx_end),              latch(.status, .tx_end),
+            peer(.status, &ack, 11),           latch(.status, .peer_ack),
+            latch(.after_snapshot, .tx_abort),
+        }),
+        .W => try scenario.step(.disable, &.{ peer(.status, &ack, 11), latch(.status, .peer_ack), latch(.after_snapshot, .tx_abort) }),
+        .M => try scenario.step(.sleep, &.{
+            at(.status, .{ .measurement = .{ .peak = -30, .clear = true } }),
+            latch(.status, .ed_end),
+            latch(.after_snapshot, .rx_abort),
+        }),
+    }
+}
+
+const Entry = enum { init, deinit, view, enable, disable, sleep, receive, receive_at, tx, scan, cca, rssi, obs, fault, poll, notify, settings, match, bad_fcs, wrap };
+
+fn entry_calls(which: Entry) []const Call {
+    return switch (which) {
+        .init => &.{.{ .init = true }},
+        .deinit => &.{.deinit},
+        .view => &.{.view},
+        .enable => &.{.{ .enable = true }},
+        .disable => &.{.disable},
+        .sleep => &.{.sleep},
+        .receive => &.{ .{ .receive = 11 }, .{ .receive = 12 }, .{ .receive = 27 } },
+        .receive_at => &.{.receive_at},
+        .tx => &.{tx(&data, 12, false, 0)},
+        .scan => &.{.{ .scan = .{ .channel = 13, .duration = 400 } }},
+        .cca => &.{.cca},
+        .rssi => &.{.rssi},
+        .obs => &.{ .capabilities, .now_us, .state, .sensitivity, .get_promiscuous, .get_power, .get_threshold },
+        .fault => &.{.fault_pending},
+        .poll => &.{ .{ .poll = .drain }, .{ .poll = .preserve_fault } },
+        .notify => &.{ .{ .notify = 1 }, .{ .notify = null } },
+        .settings => &.{
+            .{ .setting = .{ .pan = 0x4321 } },            .{ .setting = .{ .short = 2 } },
+            .{ .setting = .{ .extended = @splat(0x33) } }, .{ .setting = .{ .coordinator = true } },
+            .{ .setting = .{ .promiscuous = true } },      .{ .setting = .{ .power = 5 } },
+            .{ .setting = .{ .threshold = -80 } },         .{ .setting = .{ .idle = false } },
+            .{ .setting = .{ .idle = true } },
+        },
+        .match => &.{
+            .{ .setting = .{ .match_enabled = true } },     .{ .setting = .{ .add = .{ .short = 1 } } },
+            .{ .setting = .{ .remove = .{ .short = 2 } } }, .{ .setting = .{ .clear = .extended } },
+        },
+        .bad_fcs => &.{.bad_fcs},
+        .wrap => &.{},
+    };
+}
+
+fn entry_case(which: Entry, phase: Phase) !void {
+    if (which == .wrap) return wrapper_cases(phase);
+    for (entry_calls(which)) |call| {
+        var scenario: Scenario = .{};
+        try scenario.setup(phase);
+        const script: []const Input = if (phase == .A and (call == .sleep or call == .disable or call == .deinit))
+            &.{ at(.status, .own_ack), latch(.status, .our_ack) }
+        else if (call == .rssi and (phase == .R or phase == .B))
+            &.{at(.read, .{ .rssi = -69 })}
+        else
+            &.{};
+        try scenario.step(call, script);
+    }
+}
+
+test "E/rx_sfd/D" {
+    try event_case(.rx_sfd, .D);
+}
+
+test "E/rx_sfd/I" {
+    try event_case(.rx_sfd, .I);
+}
+
+test "E/rx_sfd/R" {
+    try event_case(.rx_sfd, .R);
+}
+
+test "E/rx_sfd/B" {
+    try event_case(.rx_sfd, .B);
+}
+
+test "E/rx_sfd/A" {
+    try event_case(.rx_sfd, .A);
+}
+
+test "E/rx_sfd/C" {
+    try event_case(.rx_sfd, .C);
+}
+
+test "E/rx_sfd/T" {
+    try event_case(.rx_sfd, .T);
+}
+
+test "E/rx_sfd/W" {
+    try event_case(.rx_sfd, .W);
+}
+
+test "E/rx_sfd/M" {
+    try event_case(.rx_sfd, .M);
+}
+
+test "E/rx_end/D" {
+    try event_case(.rx_end, .D);
+}
+
+test "E/rx_end/I" {
+    try event_case(.rx_end, .I);
+}
+
+test "E/rx_end/R" {
+    try event_case(.rx_end, .R);
+}
+
+test "E/rx_end/B" {
+    try event_case(.rx_end, .B);
+}
+
+test "E/rx_end/A" {
+    try event_case(.rx_end, .A);
+}
+
+test "E/rx_end/C" {
+    try event_case(.rx_end, .C);
+}
+
+test "E/rx_end/T" {
+    try event_case(.rx_end, .T);
+}
+
+test "E/rx_end/W" {
+    try event_case(.rx_end, .W);
+}
+
+test "E/rx_end/M" {
+    try event_case(.rx_end, .M);
+}
+
+test "E/tx_sfd/D" {
+    try event_case(.tx_sfd, .D);
+}
+
+test "E/tx_sfd/I" {
+    try event_case(.tx_sfd, .I);
+}
+
+test "E/tx_sfd/R" {
+    try event_case(.tx_sfd, .R);
+}
+
+test "E/tx_sfd/B" {
+    try event_case(.tx_sfd, .B);
+}
+
+test "E/tx_sfd/A" {
+    try event_case(.tx_sfd, .A);
+}
+
+test "E/tx_sfd/C" {
+    try event_case(.tx_sfd, .C);
+}
+
+test "E/tx_sfd/T" {
+    try event_case(.tx_sfd, .T);
+}
+
+test "E/tx_sfd/W" {
+    try event_case(.tx_sfd, .W);
+}
+
+test "E/tx_sfd/M" {
+    try event_case(.tx_sfd, .M);
+}
+
+test "E/tx_end/D" {
+    try event_case(.tx_end, .D);
+}
+
+test "E/tx_end/I" {
+    try event_case(.tx_end, .I);
+}
+
+test "E/tx_end/R" {
+    try event_case(.tx_end, .R);
+}
+
+test "E/tx_end/B" {
+    try event_case(.tx_end, .B);
+}
+
+test "E/tx_end/A" {
+    try event_case(.tx_end, .A);
+}
+
+test "E/tx_end/C" {
+    try event_case(.tx_end, .C);
+}
+
+test "E/tx_end/T" {
+    try event_case(.tx_end, .T);
+}
+
+test "E/tx_end/W" {
+    try event_case(.tx_end, .W);
+}
+
+test "E/tx_end/M" {
+    try event_case(.tx_end, .M);
+}
+
+test "E/our_ack/D" {
+    try event_case(.our_ack, .D);
+}
+
+test "E/our_ack/I" {
+    try event_case(.our_ack, .I);
+}
+
+test "E/our_ack/R" {
+    try event_case(.our_ack, .R);
+}
+
+test "E/our_ack/B" {
+    try event_case(.our_ack, .B);
+}
+
+test "E/our_ack/A" {
+    try event_case(.our_ack, .A);
+}
+
+test "E/our_ack/C" {
+    try event_case(.our_ack, .C);
+}
+
+test "E/our_ack/T" {
+    try event_case(.our_ack, .T);
+}
+
+test "E/our_ack/W" {
+    try event_case(.our_ack, .W);
+}
+
+test "E/our_ack/M" {
+    try event_case(.our_ack, .M);
+}
+
+test "E/peer_ack/D" {
+    try event_case(.peer_ack, .D);
+}
+
+test "E/peer_ack/I" {
+    try event_case(.peer_ack, .I);
+}
+
+test "E/peer_ack/R" {
+    try event_case(.peer_ack, .R);
+}
+
+test "E/peer_ack/B" {
+    try event_case(.peer_ack, .B);
+}
+
+test "E/peer_ack/A" {
+    try event_case(.peer_ack, .A);
+}
+
+test "E/peer_ack/C" {
+    try event_case(.peer_ack, .C);
+}
+
+test "E/peer_ack/T" {
+    try event_case(.peer_ack, .T);
+}
+
+test "E/peer_ack/W" {
+    try event_case(.peer_ack, .W);
+}
+
+test "E/peer_ack/M" {
+    try event_case(.peer_ack, .M);
+}
+
+test "E/rx_abort/D" {
+    try event_case(.rx_abort, .D);
+}
+
+test "E/rx_abort/I" {
+    try event_case(.rx_abort, .I);
+}
+
+test "E/rx_abort/R" {
+    try event_case(.rx_abort, .R);
+}
+
+test "E/rx_abort/B" {
+    try event_case(.rx_abort, .B);
+}
+
+test "E/rx_abort/A" {
+    try event_case(.rx_abort, .A);
+}
+
+test "E/rx_abort/C" {
+    try event_case(.rx_abort, .C);
+}
+
+test "E/rx_abort/T" {
+    try event_case(.rx_abort, .T);
+}
+
+test "E/rx_abort/W" {
+    try event_case(.rx_abort, .W);
+}
+
+test "E/rx_abort/M" {
+    try event_case(.rx_abort, .M);
+}
+
+test "E/tx_abort/D" {
+    try event_case(.tx_abort, .D);
+}
+
+test "E/tx_abort/I" {
+    try event_case(.tx_abort, .I);
+}
+
+test "E/tx_abort/R" {
+    try event_case(.tx_abort, .R);
+}
+
+test "E/tx_abort/B" {
+    try event_case(.tx_abort, .B);
+}
+
+test "E/tx_abort/A" {
+    try event_case(.tx_abort, .A);
+}
+
+test "E/tx_abort/C" {
+    try event_case(.tx_abort, .C);
+}
+
+test "E/tx_abort/T" {
+    try event_case(.tx_abort, .T);
+}
+
+test "E/tx_abort/W" {
+    try event_case(.tx_abort, .W);
+}
+
+test "E/tx_abort/M" {
+    try event_case(.tx_abort, .M);
+}
+
+test "E/ed_end/D" {
+    try event_case(.ed_end, .D);
+}
+
+test "E/ed_end/I" {
+    try event_case(.ed_end, .I);
+}
+
+test "E/ed_end/R" {
+    try event_case(.ed_end, .R);
+}
+
+test "E/ed_end/B" {
+    try event_case(.ed_end, .B);
+}
+
+test "E/ed_end/A" {
+    try event_case(.ed_end, .A);
+}
+
+test "E/ed_end/C" {
+    try event_case(.ed_end, .C);
+}
+
+test "E/ed_end/T" {
+    try event_case(.ed_end, .T);
+}
+
+test "E/ed_end/W" {
+    try event_case(.ed_end, .W);
+}
+
+test "E/ed_end/M" {
+    try event_case(.ed_end, .M);
+}
+
+test "E/deadline/D" {
+    try event_case(.deadline, .D);
+}
+
+test "E/deadline/I" {
+    try event_case(.deadline, .I);
+}
+
+test "E/deadline/R" {
+    try event_case(.deadline, .R);
+}
+
+test "E/deadline/B" {
+    try event_case(.deadline, .B);
+}
+
+test "E/deadline/A" {
+    try event_case(.deadline, .A);
+}
+
+test "E/deadline/C" {
+    try event_case(.deadline, .C);
+}
+
+test "E/deadline/T" {
+    try event_case(.deadline, .T);
+}
+
+test "E/deadline/W" {
+    try event_case(.deadline, .W);
+}
+
+test "E/deadline/M" {
+    try event_case(.deadline, .M);
+}
+
+test "E/watchdog/D" {
+    try event_case(.watchdog, .D);
+}
+
+test "E/watchdog/I" {
+    try event_case(.watchdog, .I);
+}
+
+test "E/watchdog/R" {
+    try event_case(.watchdog, .R);
+}
+
+test "E/watchdog/B" {
+    try event_case(.watchdog, .B);
+}
+
+test "E/watchdog/A" {
+    try event_case(.watchdog, .A);
+}
+
+test "E/watchdog/C" {
+    try event_case(.watchdog, .C);
+}
+
+test "E/watchdog/T" {
+    try event_case(.watchdog, .T);
+}
+
+test "E/watchdog/W" {
+    try event_case(.watchdog, .W);
+}
+
+test "E/watchdog/M" {
+    try event_case(.watchdog, .M);
+}
+
+test "E/boundary/D" {
+    try event_case(.boundary, .D);
+}
+
+test "E/boundary/I" {
+    try event_case(.boundary, .I);
+}
+
+test "E/boundary/R" {
+    try event_case(.boundary, .R);
+}
+
+test "E/boundary/B" {
+    try event_case(.boundary, .B);
+}
+
+test "E/boundary/A" {
+    try event_case(.boundary, .A);
+}
+
+test "E/boundary/C" {
+    try event_case(.boundary, .C);
+}
+
+test "E/boundary/T" {
+    try event_case(.boundary, .T);
+}
+
+test "E/boundary/W" {
+    try event_case(.boundary, .W);
+}
+
+test "E/boundary/M" {
+    try event_case(.boundary, .M);
+}
+
+test "E/wake/D" {
+    try event_case(.wake, .D);
+}
+
+test "E/wake/I" {
+    try event_case(.wake, .I);
+}
+
+test "E/wake/R" {
+    try event_case(.wake, .R);
+}
+
+test "E/wake/B" {
+    try event_case(.wake, .B);
+}
+
+test "E/wake/A" {
+    try event_case(.wake, .A);
+}
+
+test "E/wake/C" {
+    try event_case(.wake, .C);
+}
+
+test "E/wake/T" {
+    try event_case(.wake, .T);
+}
+
+test "E/wake/W" {
+    try event_case(.wake, .W);
+}
+
+test "E/wake/M" {
+    try event_case(.wake, .M);
+}
+
+test "F/init/D" {
+    try entry_case(.init, .D);
+}
+
+test "F/init/I" {
+    try entry_case(.init, .I);
+}
+
+test "F/init/R" {
+    try entry_case(.init, .R);
+}
+
+test "F/init/B" {
+    try entry_case(.init, .B);
+}
+
+test "F/init/A" {
+    try entry_case(.init, .A);
+}
+
+test "F/init/C" {
+    try entry_case(.init, .C);
+}
+
+test "F/init/T" {
+    try entry_case(.init, .T);
+}
+
+test "F/init/W" {
+    try entry_case(.init, .W);
+}
+
+test "F/init/M" {
+    try entry_case(.init, .M);
+}
+
+test "F/deinit/D" {
+    try entry_case(.deinit, .D);
+}
+
+test "F/deinit/I" {
+    try entry_case(.deinit, .I);
+}
+
+test "F/deinit/R" {
+    try entry_case(.deinit, .R);
+}
+
+test "F/deinit/B" {
+    try entry_case(.deinit, .B);
+}
+
+test "F/deinit/A" {
+    try entry_case(.deinit, .A);
+}
+
+test "F/deinit/C" {
+    try entry_case(.deinit, .C);
+}
+
+test "F/deinit/T" {
+    try entry_case(.deinit, .T);
+}
+
+test "F/deinit/W" {
+    try entry_case(.deinit, .W);
+}
+
+test "F/deinit/M" {
+    try entry_case(.deinit, .M);
+}
+
+test "F/view/D" {
+    try entry_case(.view, .D);
+}
+
+test "F/view/I" {
+    try entry_case(.view, .I);
+}
+
+test "F/view/R" {
+    try entry_case(.view, .R);
+}
+
+test "F/view/B" {
+    try entry_case(.view, .B);
+}
+
+test "F/view/A" {
+    try entry_case(.view, .A);
+}
+
+test "F/view/C" {
+    try entry_case(.view, .C);
+}
+
+test "F/view/T" {
+    try entry_case(.view, .T);
+}
+
+test "F/view/W" {
+    try entry_case(.view, .W);
+}
+
+test "F/view/M" {
+    try entry_case(.view, .M);
+}
+
+test "F/enable/D" {
+    try entry_case(.enable, .D);
+}
+
+test "F/enable/I" {
+    try entry_case(.enable, .I);
+}
+
+test "F/enable/R" {
+    try entry_case(.enable, .R);
+}
+
+test "F/enable/B" {
+    try entry_case(.enable, .B);
+}
+
+test "F/enable/A" {
+    try entry_case(.enable, .A);
+}
+
+test "F/enable/C" {
+    try entry_case(.enable, .C);
+}
+
+test "F/enable/T" {
+    try entry_case(.enable, .T);
+}
+
+test "F/enable/W" {
+    try entry_case(.enable, .W);
+}
+
+test "F/enable/M" {
+    try entry_case(.enable, .M);
+}
+
+test "F/disable/D" {
+    try entry_case(.disable, .D);
+}
+
+test "F/disable/I" {
+    try entry_case(.disable, .I);
+}
+
+test "F/disable/R" {
+    try entry_case(.disable, .R);
+}
+
+test "F/disable/B" {
+    try entry_case(.disable, .B);
+}
+
+test "F/disable/A" {
+    try entry_case(.disable, .A);
+}
+
+test "F/disable/C" {
+    try entry_case(.disable, .C);
+}
+
+test "F/disable/T" {
+    try entry_case(.disable, .T);
+}
+
+test "F/disable/W" {
+    try entry_case(.disable, .W);
+}
+
+test "F/disable/M" {
+    try entry_case(.disable, .M);
+}
+
+test "F/sleep/D" {
+    try entry_case(.sleep, .D);
+}
+
+test "F/sleep/I" {
+    try entry_case(.sleep, .I);
+}
+
+test "F/sleep/R" {
+    try entry_case(.sleep, .R);
+}
+
+test "F/sleep/B" {
+    try entry_case(.sleep, .B);
+}
+
+test "F/sleep/A" {
+    try entry_case(.sleep, .A);
+}
+
+test "F/sleep/C" {
+    try entry_case(.sleep, .C);
+}
+
+test "F/sleep/T" {
+    try entry_case(.sleep, .T);
+}
+
+test "F/sleep/W" {
+    try entry_case(.sleep, .W);
+}
+
+test "F/sleep/M" {
+    try entry_case(.sleep, .M);
+}
+
+test "F/receive/D" {
+    try entry_case(.receive, .D);
+}
+
+test "F/receive/I" {
+    try entry_case(.receive, .I);
+}
+
+test "F/receive/R" {
+    try entry_case(.receive, .R);
+}
+
+test "F/receive/B" {
+    try entry_case(.receive, .B);
+}
+
+test "F/receive/A" {
+    try entry_case(.receive, .A);
+}
+
+test "F/receive/C" {
+    try entry_case(.receive, .C);
+}
+
+test "F/receive/T" {
+    try entry_case(.receive, .T);
+}
+
+test "F/receive/W" {
+    try entry_case(.receive, .W);
+}
+
+test "F/receive/M" {
+    try entry_case(.receive, .M);
+}
+
+test "F/receive_at/D" {
+    try entry_case(.receive_at, .D);
+}
+
+test "F/receive_at/I" {
+    try entry_case(.receive_at, .I);
+}
+
+test "F/receive_at/R" {
+    try entry_case(.receive_at, .R);
+}
+
+test "F/receive_at/B" {
+    try entry_case(.receive_at, .B);
+}
+
+test "F/receive_at/A" {
+    try entry_case(.receive_at, .A);
+}
+
+test "F/receive_at/C" {
+    try entry_case(.receive_at, .C);
+}
+
+test "F/receive_at/T" {
+    try entry_case(.receive_at, .T);
+}
+
+test "F/receive_at/W" {
+    try entry_case(.receive_at, .W);
+}
+
+test "F/receive_at/M" {
+    try entry_case(.receive_at, .M);
+}
+
+test "F/tx/D" {
+    try entry_case(.tx, .D);
+}
+
+test "F/tx/I" {
+    try entry_case(.tx, .I);
+}
+
+test "F/tx/R" {
+    try entry_case(.tx, .R);
+}
+
+test "F/tx/B" {
+    try entry_case(.tx, .B);
+}
+
+test "F/tx/A" {
+    try entry_case(.tx, .A);
+}
+
+test "F/tx/C" {
+    try entry_case(.tx, .C);
+}
+
+test "F/tx/T" {
+    try entry_case(.tx, .T);
+}
+
+test "F/tx/W" {
+    try entry_case(.tx, .W);
+}
+
+test "F/tx/M" {
+    try entry_case(.tx, .M);
+}
+
+test "F/scan/D" {
+    try entry_case(.scan, .D);
+}
+
+test "F/scan/I" {
+    try entry_case(.scan, .I);
+}
+
+test "F/scan/R" {
+    try entry_case(.scan, .R);
+}
+
+test "F/scan/B" {
+    try entry_case(.scan, .B);
+}
+
+test "F/scan/A" {
+    try entry_case(.scan, .A);
+}
+
+test "F/scan/C" {
+    try entry_case(.scan, .C);
+}
+
+test "F/scan/T" {
+    try entry_case(.scan, .T);
+}
+
+test "F/scan/W" {
+    try entry_case(.scan, .W);
+}
+
+test "F/scan/M" {
+    try entry_case(.scan, .M);
+}
+
+test "F/cca/D" {
+    try entry_case(.cca, .D);
+}
+
+test "F/cca/I" {
+    try entry_case(.cca, .I);
+}
+
+test "F/cca/R" {
+    try entry_case(.cca, .R);
+}
+
+test "F/cca/B" {
+    try entry_case(.cca, .B);
+}
+
+test "F/cca/A" {
+    try entry_case(.cca, .A);
+}
+
+test "F/cca/C" {
+    try entry_case(.cca, .C);
+}
+
+test "F/cca/T" {
+    try entry_case(.cca, .T);
+}
+
+test "F/cca/W" {
+    try entry_case(.cca, .W);
+}
+
+test "F/cca/M" {
+    try entry_case(.cca, .M);
+}
+
+test "F/rssi/D" {
+    try entry_case(.rssi, .D);
+}
+
+test "F/rssi/I" {
+    try entry_case(.rssi, .I);
+}
+
+test "F/rssi/R" {
+    try entry_case(.rssi, .R);
+}
+
+test "F/rssi/B" {
+    try entry_case(.rssi, .B);
+}
+
+test "F/rssi/A" {
+    try entry_case(.rssi, .A);
+}
+
+test "F/rssi/C" {
+    try entry_case(.rssi, .C);
+}
+
+test "F/rssi/T" {
+    try entry_case(.rssi, .T);
+}
+
+test "F/rssi/W" {
+    try entry_case(.rssi, .W);
+}
+
+test "F/rssi/M" {
+    try entry_case(.rssi, .M);
+}
+
+test "F/obs/D" {
+    try entry_case(.obs, .D);
+}
+
+test "F/obs/I" {
+    try entry_case(.obs, .I);
+}
+
+test "F/obs/R" {
+    try entry_case(.obs, .R);
+}
+
+test "F/obs/B" {
+    try entry_case(.obs, .B);
+}
+
+test "F/obs/A" {
+    try entry_case(.obs, .A);
+}
+
+test "F/obs/C" {
+    try entry_case(.obs, .C);
+}
+
+test "F/obs/T" {
+    try entry_case(.obs, .T);
+}
+
+test "F/obs/W" {
+    try entry_case(.obs, .W);
+}
+
+test "F/obs/M" {
+    try entry_case(.obs, .M);
+}
+
+test "F/fault/D" {
+    try entry_case(.fault, .D);
+}
+
+test "F/fault/I" {
+    try entry_case(.fault, .I);
+}
+
+test "F/fault/R" {
+    try entry_case(.fault, .R);
+}
+
+test "F/fault/B" {
+    try entry_case(.fault, .B);
+}
+
+test "F/fault/A" {
+    try entry_case(.fault, .A);
+}
+
+test "F/fault/C" {
+    try entry_case(.fault, .C);
+}
+
+test "F/fault/T" {
+    try entry_case(.fault, .T);
+}
+
+test "F/fault/W" {
+    try entry_case(.fault, .W);
+}
+
+test "F/fault/M" {
+    try entry_case(.fault, .M);
+}
+
+test "F/poll/D" {
+    try entry_case(.poll, .D);
+}
+
+test "F/poll/I" {
+    try entry_case(.poll, .I);
+}
+
+test "F/poll/R" {
+    try entry_case(.poll, .R);
+}
+
+test "F/poll/B" {
+    try entry_case(.poll, .B);
+}
+
+test "F/poll/A" {
+    try entry_case(.poll, .A);
+}
+
+test "F/poll/C" {
+    try entry_case(.poll, .C);
+}
+
+test "F/poll/T" {
+    try entry_case(.poll, .T);
+}
+
+test "F/poll/W" {
+    try entry_case(.poll, .W);
+}
+
+test "F/poll/M" {
+    try entry_case(.poll, .M);
+}
+
+test "F/notify/D" {
+    try entry_case(.notify, .D);
+}
+
+test "F/notify/I" {
+    try entry_case(.notify, .I);
+}
+
+test "F/notify/R" {
+    try entry_case(.notify, .R);
+}
+
+test "F/notify/B" {
+    try entry_case(.notify, .B);
+}
+
+test "F/notify/A" {
+    try entry_case(.notify, .A);
+}
+
+test "F/notify/C" {
+    try entry_case(.notify, .C);
+}
+
+test "F/notify/T" {
+    try entry_case(.notify, .T);
+}
+
+test "F/notify/W" {
+    try entry_case(.notify, .W);
+}
+
+test "F/notify/M" {
+    try entry_case(.notify, .M);
+}
+
+test "F/settings/D" {
+    try entry_case(.settings, .D);
+}
+
+test "F/settings/I" {
+    try entry_case(.settings, .I);
+}
+
+test "F/settings/R" {
+    try entry_case(.settings, .R);
+}
+
+test "F/settings/B" {
+    try entry_case(.settings, .B);
+}
+
+test "F/settings/A" {
+    try entry_case(.settings, .A);
+}
+
+test "F/settings/C" {
+    try entry_case(.settings, .C);
+}
+
+test "F/settings/T" {
+    try entry_case(.settings, .T);
+}
+
+test "F/settings/W" {
+    try entry_case(.settings, .W);
+}
+
+test "F/settings/M" {
+    try entry_case(.settings, .M);
+}
+
+test "F/match/D" {
+    try entry_case(.match, .D);
+}
+
+test "F/match/I" {
+    try entry_case(.match, .I);
+}
+
+test "F/match/R" {
+    try entry_case(.match, .R);
+}
+
+test "F/match/B" {
+    try entry_case(.match, .B);
+}
+
+test "F/match/A" {
+    try entry_case(.match, .A);
+}
+
+test "F/match/C" {
+    try entry_case(.match, .C);
+}
+
+test "F/match/T" {
+    try entry_case(.match, .T);
+}
+
+test "F/match/W" {
+    try entry_case(.match, .W);
+}
+
+test "F/match/M" {
+    try entry_case(.match, .M);
+}
+
+test "F/bad_fcs/D" {
+    try entry_case(.bad_fcs, .D);
+}
+
+test "F/bad_fcs/I" {
+    try entry_case(.bad_fcs, .I);
+}
+
+test "F/bad_fcs/R" {
+    try entry_case(.bad_fcs, .R);
+}
+
+test "F/bad_fcs/B" {
+    try entry_case(.bad_fcs, .B);
+}
+
+test "F/bad_fcs/A" {
+    try entry_case(.bad_fcs, .A);
+}
+
+test "F/bad_fcs/C" {
+    try entry_case(.bad_fcs, .C);
+}
+
+test "F/bad_fcs/T" {
+    try entry_case(.bad_fcs, .T);
+}
+
+test "F/bad_fcs/W" {
+    try entry_case(.bad_fcs, .W);
+}
+
+test "F/bad_fcs/M" {
+    try entry_case(.bad_fcs, .M);
+}
+
+test "F/wrap/D" {
+    try entry_case(.wrap, .D);
+}
+
+test "F/wrap/I" {
+    try entry_case(.wrap, .I);
+}
+
+test "F/wrap/R" {
+    try entry_case(.wrap, .R);
+}
+
+test "F/wrap/B" {
+    try entry_case(.wrap, .B);
+}
+
+test "F/wrap/A" {
+    try entry_case(.wrap, .A);
+}
+
+test "F/wrap/C" {
+    try entry_case(.wrap, .C);
+}
+
+test "F/wrap/T" {
+    try entry_case(.wrap, .T);
+}
+
+test "F/wrap/W" {
+    try entry_case(.wrap, .W);
+}
+
+test "F/wrap/M" {
+    try entry_case(.wrap, .M);
+}
+
+const Blocking = struct {
+    case: *Scenario,
+    failure: ?anyerror = null,
+    clock_reads: usize = 0,
+    polls: usize = 0,
+    first_poll: []const Input = &.{},
+
+    fn self(ptr: *anyopaque) *Blocking {
+        return @ptrCast(@alignCast(ptr));
+    }
+
+    fn invoke(adapter: *Blocking, call: Call, script: []const Input) Radio.Error!reference.Reply {
+        const reply = adapter.case.dispatch(call, script) catch |err| {
+            adapter.failure = err;
+            return error.Aborted;
+        };
+        return if (reply == .failure) reply.failure else reply;
+    }
+
+    fn now(ptr: *anyopaque) u64 {
+        const adapter = self(ptr);
+        adapter.clock_reads += 1;
+        const reply = adapter.invoke(.now_us, &.{at(.mask, .{ .time = adapter.case.ideal.now + 100 })}) catch return 0;
+        return reply.time;
+    }
+
+    fn state(ptr: *anyopaque) Radio.State {
+        const reply = self(ptr).invoke(.state, &.{}) catch return .disabled;
+        return reply.state;
+    }
+
+    fn fault(ptr: *anyopaque) Radio.FaultPending {
+        const reply = self(ptr).invoke(.fault_pending, &.{}) catch return .{};
+        return reply.fault;
+    }
+
+    fn receive(ptr: *anyopaque, channel: u8) Radio.Error!void {
+        _ = try self(ptr).invoke(.{ .receive = channel }, &.{});
+    }
+
+    fn send(ptr: *anyopaque, request: *const Radio.TxRequest) Radio.Error!void {
+        _ = try self(ptr).invoke(.{ .tx = request.* }, &.{});
+    }
+
+    fn scan(ptr: *anyopaque, channel: u8, duration: u32) Radio.Error!void {
+        _ = try self(ptr).invoke(.{ .scan = .{ .channel = channel, .duration = duration } }, &.{});
+    }
+
+    fn cca(ptr: *anyopaque) Radio.Error!void {
+        _ = try self(ptr).invoke(.cca, &.{});
+    }
+
+    fn poll(ptr: *anyopaque, mode: Radio.PollMode) ?Radio.Event {
+        const adapter = self(ptr);
+        adapter.polls += 1;
+        const script = if (adapter.polls == 1) adapter.first_poll else &.{};
+        const reply = adapter.invoke(.{ .poll = mode }, script) catch return null;
+        return reply.event;
+    }
+
+    fn capabilities(_: *anyopaque) Radio.Capabilities {
+        return .{};
+    }
+
+    fn unsupported(_: *anyopaque) Radio.Error!void {
+        return error.Unsupported;
+    }
+
+    fn sample(_: *anyopaque) Radio.Error!i8 {
+        return error.Unsupported;
+    }
+
+    fn value(_: *anyopaque) i8 {
+        return 0;
+    }
+
+    fn set_value(_: *anyopaque, _: i8) Radio.Error!void {
+        return error.Unsupported;
+    }
+
+    fn address(_: *anyopaque, _: u16) void {}
+    fn extended(_: *anyopaque, _: [8]u8) void {}
+    fn set_flag(_: *anyopaque, _: bool) void {}
+    fn flag(_: *anyopaque) bool {
+        return false;
+    }
+    fn notify(_: *anyopaque, _: ?Radio.Notify) void {}
+
+    const vtable: Radio.VTable = .{
+        .capabilities = capabilities,
+        .now_us = now,
+        .state = state,
+        .receive_sensitivity = value,
+        .enable = unsupported,
+        .disable = unsupported,
+        .sleep = unsupported,
+        .receive = receive,
+        .transmit = send,
+        .energy_scan = scan,
+        .cca = cca,
+        .rssi = sample,
+        .poll = poll,
+        .fault_pending = fault,
+        .set_notify = notify,
+        .set_pan_id = address,
+        .set_short_address = address,
+        .set_extended_address = extended,
+        .set_pan_coordinator = set_flag,
+        .set_promiscuous = set_flag,
+        .get_promiscuous = flag,
+        .set_tx_power = set_value,
+        .get_tx_power = value,
+        .set_cca_threshold = set_value,
+        .get_cca_threshold = sample,
+    };
+};
+
+fn wrapper_cases(phase: Phase) !void {
+    const Wrapper = enum { rx, tx, scan, cca };
+    const fault_cases: []const bool = if (phase == .D) &.{ false, true } else &.{false};
+    for (fault_cases) |faulted| for (std.enums.values(Wrapper)) |wrapper| {
+        var scenario: Scenario = .{};
+        try scenario.setup(if (faulted) .I else phase);
+        if (faulted) try scenario.step(null, &.{at(.read, .{ .fault = .producer_revocation })});
+        var adapter = Blocking{ .case = &scenario };
+        const radio = Radio{ .ptr = &adapter, .vtable = &Blocking.vtable };
+        const expected: Radio.Error = if (scenario.ideal.sticky.pending)
+            error.Aborted
+        else if (scenario.ideal.phase() == .D)
+            error.InvalidState
+        else
+            error.Timeout;
+        switch (wrapper) {
+            .rx => try std.testing.expectError(expected, radio.receive_blocking(500, null)),
+            .tx => try std.testing.expectError(expected, radio.transmit_blocking(&tx(&data, 11, false, 0).tx, 500, null)),
+            .scan => try std.testing.expectError(expected, radio.energy_scan_blocking(11, 500, 500, null)),
+            .cca => try std.testing.expectError(expected, radio.cca_blocking(500, null)),
+        }
+        if (adapter.failure) |err| return err;
+        if (phase == .D) {
+            try std.testing.expectEqual(@as(usize, 0), adapter.clock_reads);
+            try std.testing.expectEqual(@as(usize, 0), adapter.polls);
+        }
+    };
+}
+
+fn start_response(scenario: *Scenario) !void {
+    try scenario.setup(.R);
+    try scenario.step(.{ .setting = .{ .idle = false } }, &.{});
+    try scenario.step(.{ .receive = 11 }, &.{});
+    try scenario.step(tx(&data_request, 12, false, 0), &.{});
+    try scenario.step(null, &.{
+        at(.read, .{ .time = 500 }),   at(.read, .tx_end),      latch(.read, .tx_end),
+        peer(.read, &pending_ack, 12), latch(.read, .peer_ack),
+    });
+    try scenario.step(.{ .poll = .drain }, &.{});
+    try scenario.step(.{ .poll = .drain }, &.{});
+}
+
+test "wire/peak_cca_rssi" {
+    var scenario: Scenario = .{};
+    try scenario.setup(.R);
+    try scenario.step(.rssi, &.{at(.read, .{ .rssi = -68 })});
+    try scenario.step(.cca, &.{});
+    try scenario.step(null, &.{ at(.read, .{ .measurement = .{ .peak = -78, .clear = false } }), latch(.read, .ed_end) });
+    try scenario.step(.{ .poll = .drain }, &.{});
+    try scenario.step(.{ .scan = .{ .channel = 18, .duration = 256 } }, &.{});
+    try scenario.step(null, &.{ at(.read, .{ .measurement = .{ .peak = -53, .clear = true } }), latch(.read, .ed_end) });
+    try scenario.step(.{ .poll = .drain }, &.{});
+}
+
+test "interleave/frame_conservation" {
+    var scenario: Scenario = .{};
+    try scenario.setup(.R);
+    var frames: [16][data.len]u8 = @splat(data);
+    for (&frames, 0..) |*bytes, i| {
+        bytes[2] = @intCast(i);
+        try scenario.step(null, &.{ packet(.mask, bytes, 11), latch(.mask, .rx_end) });
+    }
+    try scenario.step(null, &.{reason(.mask, .rx_abort, 2)});
+    while (scenario.ideal.len != 0 or scenario.ideal.overrun != null)
+        try scenario.step(.{ .poll = .drain }, &.{});
+}
+
+test "interleave/response_cutoff_late_sfd" {
+    var scenario: Scenario = .{};
+    try start_response(&scenario);
+    try scenario.step(.{ .receive = 12 }, &.{});
+    try scenario.step(null, &.{
+        at(.read, .rx_sfd),             latch(.read, .deadline), latch(.read, .rx_sfd),
+        packet(.read, &requesting, 12), latch(.read, .rx_end),   at(.read, .own_ack),
+        latch(.read, .our_ack),
+    });
+    try scenario.step(.{ .poll = .drain }, &.{});
+    try scenario.step(.{ .poll = .drain }, &.{});
+    try scenario.step(.{ .poll = .drain }, &.{});
+}
+
+test "interleave/window_renewal" {
+    for ([_]Call{ .{ .receive = 13 }, .cca, .{ .scan = .{ .channel = 14, .duration = 700 } }, tx(&data, 15, false, 0) }) |call| {
+        var scenario: Scenario = .{};
+        try start_response(&scenario);
+        try scenario.step(.{ .receive = 12 }, &.{});
+        try scenario.step(call, &.{});
+        try scenario.step(null, &.{latch(.mask, .deadline)});
+    }
+}
+
+test "interleave/assessment_channel" {
+    for ([_]bool{ false, true }) |expiry| for ([_]bool{ false, true }) |renewal| {
+        var scenario: Scenario = .{};
+        try start_response(&scenario);
+        if (renewal) try scenario.step(.{ .receive = 12 }, &.{});
+        try scenario.step(.cca, if (expiry) &.{latch(.mask, .deadline)} else &.{});
+    };
+}
+
+test "interleave/peer_ack_before_tx_done_service" {
+    for ([_]Phase{ .C, .T }) |phase| for ([_]bool{ false, true }) |stop| {
+        var scenario: Scenario = .{};
+        try scenario.setup(phase);
+        const point: Point = if (stop) .status else .read;
+        try scenario.step(if (stop) .sleep else null, &.{
+            at(point, .{ .time = 750 }), at(point, .tx_sfd),      latch(point, .tx_sfd),
+            at(point, .tx_end),          latch(point, .tx_end),   latch(point, .peer_sfd),
+            peer(point, &ack, 11),       latch(point, .peer_ack),
+        });
+    };
+}
+
+test "interleave/peer_ack_before_tx_done_service retains the first SFD sample" {
+    var scenario: Scenario = .{};
+    try scenario.setup(.T);
+    try scenario.step(null, &.{ at(.read, .{ .time = 700 }), latch(.read, .peer_sfd) });
+    try scenario.step(null, &.{
+        at(.read, .{ .time = 800 }), at(.read, .tx_end),      latch(.read, .tx_end),
+        peer(.read, &ack, 11),       latch(.read, .peer_ack),
+    });
+}
+
+test "interleave/attempt_order" {
+    for ([_]Phase{ .C, .T }) |phase| for ([_]bool{ false, true }) |verified| {
+        var scenario: Scenario = .{};
+        try scenario.setup(phase);
+        try scenario.step(.sleep, &.{
+            at(.status, .{ .time = 1800 }), at(.status, .{ .stop_verified = verified }), at(.status, .tx_sfd),
+        });
+        try scenario.step(.{ .poll = .drain }, &.{});
+    };
+}
+
+test "interleave/missing_tx_sfd_keeps_the_earned_peer_result" {
+    for ([_]Phase{ .C, .T }) |phase| {
+        var scenario: Scenario = .{};
+        try scenario.setup(phase);
+        try scenario.step(.disable, &.{
+            at(.status, .{ .time = 1700 }), at(.status, .tx_end),      latch(.status, .tx_end),
+            peer(.status, &ack, 11),        latch(.status, .peer_ack), at(.status, .{ .stop_verified = false }),
+        });
+    }
+}
+
+test "interleave/ack_ownership" {
+    for ([_]Phase{ .R, .B }) |phase| {
+        var scenario: Scenario = .{};
+        try scenario.setup(phase);
+        try scenario.step(.sleep, &.{ at(.stop, .rx_sfd), latch(.stop, .rx_sfd), reason(.status, .rx_abort, 1) });
+    }
+    var scenario: Scenario = .{};
+    try scenario.setup(.R);
+    try scenario.step(tx(&data, 11, false, 0), &.{ packet(.guard, &requesting, 11), latch(.guard, .rx_end) });
+    try scenario.step(.disable, &.{ at(.status, .own_ack), latch(.status, .our_ack) });
+}
+
+test "interleave/source_match_settings_generation_and_pending" {
+    var scenario: Scenario = .{};
+    try scenario.setup(.R);
+    try scenario.step(.{ .setting = .{ .match_enabled = true } }, &.{});
+    try scenario.step(.{ .setting = .{ .add = .{ .short = 2 } } }, &.{});
+    try scenario.step(null, &.{ at(.read, .rx_sfd), latch(.read, .rx_sfd) });
+    try scenario.step(.{ .setting = .{ .remove = .{ .short = 2 } } }, &.{});
+    try scenario.step(.{ .setting = .{ .power = 7 } }, &.{});
+    try scenario.step(null, &.{ packet(.read, &data_request, 11), latch(.read, .rx_end) });
+    try scenario.step(null, &.{ at(.read, .own_ack), latch(.read, .our_ack) });
+    try scenario.step(null, &.{ packet(.read, &data_request, 11), latch(.read, .rx_end) });
+    try scenario.step(null, &.{ at(.read, .own_ack), latch(.read, .our_ack) });
+}
+
+test "interleave/legacy_autonomous_ack_covers_versions_addresses_and_crc" {
+    for ([_]u8{ 0, 0x10 }) |version| for ([_]bool{ false, true }) |extended| for ([_]bool{ false, true }) |crc| {
+        var scenario: Scenario = .{};
+        try scenario.setup(.R);
+        const address = [8]u8{ 1, 2, 3, 4, 5, 6, 7, 8 };
+        try scenario.step(.{ .setting = .{ .extended = address } }, &.{});
+        var bytes = [13]u8{ 0x21, version | @as(u8, if (extended) 12 else 8), 7, 0xff, 0xff, 1, 0, 0, 0, 0, 0, 0, 0 };
+        if (extended) bytes[5..13].* = address;
+        try scenario.step(null, &.{
+            at(.read, .{ .rx_end = .{ .bytes = bytes[0..if (extended) @as(usize, 13) else 7], .crc = crc } }),
+            latch(.read, .rx_end),
+        });
+        if (crc) try scenario.step(null, &.{ at(.read, .own_ack), latch(.read, .our_ack) });
+    };
+}
+
+test "interleave/repeated_enable_fault" {
+    for (std.enums.values(Phase)) |phase| {
+        if (phase == .D) continue;
+        var scenario: Scenario = .{};
+        try scenario.setup(phase);
+        try scenario.step(.{ .enable = true }, &.{at(.read, .{ .fault = .producer_revocation })});
+    }
+}
+
+test "interleave/missing_terminal" {
+    for ([_]Phase{ .R, .B, .A, .C, .T, .W, .M }) |phase| {
+        var scenario: Scenario = .{};
+        try scenario.setup(phase);
+        if (phase == .R or phase == .B) try scenario.step(null, &.{ at(.read, .rx_sfd), latch(.read, .rx_sfd) });
+        try scenario.step(null, &.{ latch(.mask, .watchdog), at(.mask, .{ .reset_verified = false }) });
+        try scenario.step(.{ .poll = .preserve_fault }, &.{});
+        try scenario.step(.{ .poll = .drain }, &.{});
+        try scenario.step(.{ .enable = true }, &.{});
+    }
+}
+
+test "interleave/sticky_fault" {
+    try wrapper_cases(.D);
+    var scenario: Scenario = .{};
+    try scenario.setup(.I);
+    try scenario.step(null, &.{at(.read, .{ .fault = .radio_timeout })});
+    try scenario.step(.{ .enable = true }, &.{});
+    try scenario.step(null, &.{at(.read, .{ .fault = .producer_revocation })});
+    try scenario.step(.fault_pending, &.{});
+    try scenario.step(.{ .poll = .preserve_fault }, &.{});
+    try scenario.step(.{ .poll = .drain }, &.{});
+}
+
+test "interleave/credits" {
+    var scenario: Scenario = .{};
+    try scenario.setup(.I);
+    try scenario.step(tx(&requesting, 11, false, 0), &.{});
+    try scenario.step(null, &.{ at(.read, .tx_end), latch(.read, .tx_end), peer(.read, &ack, 11), latch(.read, .peer_ack) });
+    try scenario.step(tx(&requesting, 11, false, 0), &.{});
+    try scenario.step(.{ .poll = .drain }, &.{});
+    try scenario.step(tx(&requesting, 11, false, 0), &.{});
+    try scenario.step(.{ .poll = .drain }, &.{});
+    try scenario.step(tx(&requesting, 11, false, 0), &.{});
+    try scenario.step(null, &.{ at(.read, .tx_end), latch(.read, .tx_end), peer(.read, &ack, 11), latch(.read, .peer_ack) });
+    try scenario.step(.{ .poll = .drain }, &.{});
+    try scenario.step(.{ .poll = .drain }, &.{});
+}
+
+test "interleave/immediate_arm_fault_aborts_receive_and_idle_policy" {
+    for ([_]bool{ false, true }) |idle| {
+        var scenario: Scenario = .{};
+        try scenario.setup(.I);
+        try scenario.step(.{ .setting = .{ .idle = idle } }, if (idle) &.{at(.arm, .{ .fault = .producer_revocation })} else &.{});
+        if (!idle) try scenario.step(.{ .setting = .{ .idle = true } }, &.{at(.arm, .{ .fault = .producer_revocation })});
+    }
+    var scenario: Scenario = .{};
+    try scenario.setup(.R);
+    try scenario.step(.{ .setting = .{ .idle = true } }, &.{});
+}
+
+test "interleave/replacement_arm_fault_leaves_every_settings_generation_uncommitted" {
+    for ([_]Call{
+        .{ .setting = .{ .short = 2 } },            .{ .setting = .{ .power = 5 } },
+        .{ .setting = .{ .match_enabled = true } }, .{ .setting = .{ .add = .{ .short = 2 } } },
+    }) |call| {
+        var scenario: Scenario = .{};
+        try scenario.setup(.R);
+        try scenario.step(call, &.{at(.arm, .{ .fault = .producer_revocation })});
+        try scenario.step(.get_power, &.{});
+        try scenario.step(.{ .poll = .drain }, &.{});
+    }
+}
+
+test "interleave/unowned_observations_return_defaults_after_deinit" {
+    var scenario: Scenario = .{};
+    try scenario.setup(.I);
+    try scenario.step(.{ .setting = .{ .power = 5 } }, &.{});
+    try scenario.step(.deinit, &.{});
+    for ([_]Call{ .view, .state, .now_us, .get_power, .get_threshold, .fault_pending, .get_promiscuous, .capabilities }) |call|
+        try scenario.step(call, &.{});
+}
+
+test "interleave/deinit_backlog_guard_precedes_reads_and_empty_entry_seals" {
+    var scenario: Scenario = .{};
+    try scenario.setup(.T);
+    try scenario.step(.deinit, &.{ at(.status, .tx_end), latch(.status, .tx_end) });
+    try scenario.step(.deinit, &.{latch(.mask, .rx_end)});
+    try scenario.step(.{ .poll = .drain }, &.{});
+    try scenario.step(.{ .poll = .drain }, &.{});
+    try scenario.step(.deinit, &.{});
+}
+
+test "interleave/verified_recovery_allows_enable_with_diagnostics_and_fifo" {
+    var scenario: Scenario = .{};
+    try scenario.setup(.W);
+    try scenario.step(null, &.{latch(.mask, .watchdog)});
+    try scenario.step(.{ .enable = true }, &.{});
+    try scenario.step(.fault_pending, &.{});
+    try scenario.step(.{ .poll = .drain }, &.{});
+    try scenario.step(.{ .poll = .drain }, &.{});
+    try scenario.step(.{ .poll = .drain }, &.{});
+}
+
+test "verified reset after a final sender fault leaves no producer to stop" {
+    for ([_]Phase{ .C, .T, .W }) |phase| {
+        var scenario: Scenario = .{};
+        try scenario.setup(phase);
+        try std.testing.expectEqual(reference.Reply{ .failure = error.Aborted }, try scenario.dispatch(.sleep, &.{
+            reason(.snapshot, .rx_abort, 1),
+        }));
+        try std.testing.expectEqual(Radio.FaultReason.producer_revocation, scenario.ideal.sticky.reason);
+        try std.testing.expectEqual(core.Phase.D, scenario.mac.state.phase);
+        try std.testing.expect(!scenario.mac.state.quarantined);
+        try std.testing.expectEqual(null, scenario.ideal.retirement);
+        try std.testing.expectEqual(null, scenario.mac.state.retiring);
+        try std.testing.expectEqual(if (phase == .W) Radio.TxStatus.no_ack else .failed, scenario.ideal.ledger()[@intFromBool(phase == .W)].event.tx_done.status);
+
+        try scenario.step(.{ .enable = true }, &.{});
+        try scenario.step(null, &.{});
+        for (scenario.mac.trace[0..scenario.mac.trace_len]) |action| {
+            try std.testing.expect(action != .stop);
+        }
+        // A TX terminal retains its admission credit until it is dequeued.
+        for (0..3) |_| try scenario.step(.{ .poll = .drain }, &.{});
+        try std.testing.expectEqual(reference.Reply.ok, try scenario.dispatch(tx(&data, 11, false, 0), &.{}));
+        try scenario.step(null, &.{ at(.read, .tx_end), latch(.read, .tx_end) });
+        const ledger = scenario.ideal.ledger();
+        try std.testing.expectEqual(Radio.TxStatus.sent, ledger[ledger.len - 1].event.tx_done.status);
+    }
+}
+
+test "interleave/ack_watchdog_precedes_notify_and_resolved_rx_is_never_armed" {
+    const enhanced = [_]u8{ 0x21, 0x28, 7, 0x34, 0x12, 1, 0 };
+    var scenario: Scenario = .{};
+    try scenario.setup(.R);
+    try scenario.step(null, &.{ packet(.read, &enhanced, 11), latch(.read, .rx_end) });
+    try scenario.step(null, &.{ at(.read, .own_ack), latch(.read, .our_ack) });
+    try scenario.step(null, &.{ packet(.read, &requesting, 11), latch(.read, .rx_end), latch(.read, .rx_sfd) });
+}
+
+test "own ACK watchdog bench observations leave the timer available for ISR proof" {
+    var scenario: Scenario = .{};
+    try scenario.setup(.A);
+    const target = scenario.mac.state.timers[@backingInt(core.Timer.terminal)].target;
+    try scenario.step(.fault_pending, &.{at(.mask, .{ .time = target })});
+    try scenario.step(.now_us, &.{});
+    try std.testing.expectEqual(core.Phase.A, scenario.mac.state.phase);
+    try std.testing.expect(!scenario.ideal.sticky.pending);
+    try scenario.step(null, &.{latch(.mask, .watchdog)});
+    try std.testing.expectEqual(core.Phase.D, scenario.mac.state.phase);
+    try std.testing.expectEqual(Radio.FaultReason.radio_timeout, scenario.ideal.sticky.reason);
+
+    var polled: Scenario = .{};
+    try polled.setup(.A);
+    const polled_target = polled.mac.state.timers[@backingInt(core.Timer.terminal)].target;
+    try polled.step(.{ .poll = .preserve_fault }, &.{at(.mask, .{ .time = polled_target })});
+    try std.testing.expectEqual(Radio.FaultReason.radio_timeout, polled.ideal.sticky.reason);
+}
+
+test "precedence/data_reject" {
+    for ([_]Phase{ .R, .B }) |phase| for (2..10) |code| {
+        var scenario: Scenario = .{};
+        try scenario.setup(phase);
+        try scenario.step(null, &.{
+            packet(.read, &data, 11),                 latch(.read, .rx_end), latch(.read, .our_ack),
+            reason(.read, .rx_abort, @intCast(code)),
+        });
+        try scenario.step(null, &.{ packet(.read, &data, 11), latch(.read, .rx_end) });
+    };
+}
+
+test "precedence/data_stop_end" {
+    for ([_]Phase{ .R, .B }) |phase| for ([_]bool{ false, true }) |verified| {
+        var scenario: Scenario = .{};
+        try scenario.setup(phase);
+        try scenario.step(.sleep, &.{
+            packet(.status, &data, 11),                  latch(.status, .rx_end), reason(.status, .rx_abort, 1),
+            at(.status, .{ .stop_verified = verified }),
+        });
+    };
+}
+
+test "precedence/data_fault" {
+    for ([_]Phase{ .R, .B }) |phase| for ([_]u8{ 10, 19, 255 }) |code| {
+        var scenario: Scenario = .{};
+        try scenario.setup(phase);
+        try scenario.step(null, &.{ at(.read, .rx_sfd), latch(.read, .rx_sfd) });
+        try scenario.step(null, &.{reason(.read, .rx_abort, code)});
+    };
+}
+
+test "live data RX_STOP rejects malformed reception and rearms" {
+    for ([_]Phase{ .R, .B }) |phase| {
+        var scenario: Scenario = .{};
+        try scenario.setup(phase);
+        try scenario.step(null, &.{ at(.read, .rx_sfd), latch(.read, .rx_sfd) });
+        try scenario.step(null, &.{ reason(.read, .rx_abort, 1), at(.read, .{ .quiescent = false }) });
+        try std.testing.expectEqual(phase, scenario.ideal.phase());
+        try std.testing.expectEqual(@as(usize, 0), scenario.ideal.ledger().len);
+        try scenario.step(null, &.{ packet(.read, &data, 11), latch(.read, .rx_end) });
+        try std.testing.expectEqualSlices(u8, &data, scenario.ideal.ledger()[0].event.rx.bytes);
+        try std.testing.expectEqual(@as(?Radio.FaultReason, null), scenario.ideal.sticky.reason);
+    }
+}
+
+test "a successor data reject cannot discard an earlier completion" {
+    const Terminal = enum { rx_end, ack_done, both };
+    for ([_]Phase{ .R, .B }) |phase| for (1..10) |code| for (std.enums.values(Terminal)) |terminal| {
+        var scenario: Scenario = .{};
+        try scenario.setup(phase);
+        try scenario.step(null, &.{ at(.read, .rx_sfd), latch(.read, .rx_sfd) });
+        const completion: []const Input = switch (terminal) {
+            .rx_end => &.{latch(.read, .rx_end)},
+            .ack_done => &.{ at(.read, .own_ack), latch(.read, .our_ack) },
+            .both => &.{ latch(.read, .rx_end), at(.read, .own_ack), latch(.read, .our_ack) },
+        };
+        var script: [7]Input = undefined;
+        script[0] = packet(.read, &requesting, 11);
+        @memcpy(script[1..][0..completion.len], completion);
+        script[1 + completion.len ..][0..3].* = .{
+            at(.read, .rx_sfd), latch(.read, .rx_sfd), reason(.read, .rx_abort, @intCast(code)),
+        };
+        try scenario.step(null, script[0 .. completion.len + 4]);
+        try std.testing.expectEqual(Phase.D, scenario.ideal.phase());
+        try std.testing.expectEqual(Radio.FaultReason.radio_timeout, scenario.ideal.sticky.reason);
+        try std.testing.expectEqual(Radio.RxError.aborted, scenario.ideal.ledger()[0].event.rx_error);
+        for (scenario.ideal.ledger()) |result| try std.testing.expect(result.event != .rx);
+    };
+}
+
+test "live RX_STOP cannot settle an owed ACK" {
+    var scenario: Scenario = .{};
+    try scenario.setup(.A);
+    try scenario.step(null, &.{reason(.read, .rx_abort, 1)});
+    try std.testing.expectEqual(Radio.FaultReason.producer_revocation, scenario.ideal.sticky.reason);
+}
+
+test "precedence/own_ack_reject" {
+    for ([_]Phase{ .R, .B }) |phase| {
+        var scenario: Scenario = .{};
+        try scenario.setup(phase);
+        try scenario.step(null, &.{
+            at(.read, .{ .rx_end = .{ .bytes = &requesting, .crc = false } }),
+            latch(.read, .rx_end),
+            latch(.read, .our_ack),
+            reason(.read, .rx_abort, 2),
+        });
+    }
+}
+
+test "precedence/own_ack_abort" {
+    for ([_]Phase{ .R, .B, .A }) |phase| for ([_]u8{ 16, 18 }) |code| {
+        var scenario: Scenario = .{};
+        try scenario.setup(phase);
+        if (phase == .A) {
+            try scenario.step(null, &.{ at(.read, .own_ack), latch(.read, .our_ack), reason(.read, .rx_abort, code) });
+        } else {
+            try scenario.step(null, &.{
+                packet(.read, &requesting, 11), latch(.read, .rx_end),
+                at(.read, .own_ack),            latch(.read, .our_ack),
+                reason(.read, .rx_abort, code),
+            });
+        }
+    };
+}
+
+test "precedence/own_ack_stop_verified" {
+    for ([_]Phase{ .R, .B }) |phase| for ([_]bool{ false, true }) |verified| {
+        for ([_]u8{ 1, 17 }) |code| {
+            var scenario: Scenario = .{};
+            try scenario.setup(phase);
+            try scenario.step(.disable, &.{
+                packet(.status, &requesting, 11), latch(.status, .rx_end),
+                at(.status, .own_ack),            latch(.status, .our_ack),
+                reason(.status, .rx_abort, code), at(.status, .{ .stop_verified = verified }),
+            });
+            try std.testing.expect(scenario.ideal.ledger()[0].event.rx.ack_sent);
+        }
+    };
+}
+
+test "precedence/own_ack_fault" {
+    for ([_]Phase{ .A, .R, .B }) |phase| {
+        var scenario: Scenario = .{};
+        try scenario.setup(phase);
+        if (phase != .A) try scenario.step(null, &.{ packet(.read, &requesting, 11), latch(.read, .rx_end) });
+        try scenario.step(null, &.{reason(.read, .rx_abort, 19)});
+    }
+}
+
+test "precedence/tx_cca_abort" {
+    for ([_]u8{ 24, 25 }) |code| for ([_]bool{ false, true }) |sfd| {
+        var scenario: Scenario = .{};
+        try scenario.setup(.C);
+        const script = [_]Input{
+            reason(.read, .tx_abort, code), at(.read, .tx_sfd), latch(.read, .tx_sfd),
+        };
+        try scenario.step(null, script[0..if (sfd) @as(usize, 3) else 1]);
+    };
+}
+
+test "precedence/tx_stop_end" {
+    for ([_]bool{ false, true }) |cca| {
+        var scenario: Scenario = .{};
+        try scenario.setup(.I);
+        try scenario.step(tx(&data, 11, cca, 0), &.{});
+        try scenario.step(.sleep, &.{ at(.status, .tx_end), latch(.status, .tx_end), reason(.status, .tx_abort, 17) });
+    }
+}
+
+test "precedence/tx_fault" {
+    for ([_]Phase{ .C, .T }) |phase| {
+        var scenario: Scenario = .{};
+        try scenario.setup(phase);
+        try scenario.step(null, &.{ at(.read, .tx_sfd), latch(.read, .tx_sfd), reason(.read, .tx_abort, 26) });
+    }
+}
+
+fn peer_precedence(which: enum { active, ended, timeout, stop, fault }) !void {
+    for ([_]Phase{ .C, .T, .W }) |phase| {
+        var scenario: Scenario = .{};
+        try scenario.setup(phase);
+        const point: Point = if (which == .stop) .status else .read;
+        const code: u8 = switch (which) {
+            .active, .ended => 4,
+            .timeout => 16,
+            .stop => 1,
+            .fault => 20,
+        };
+        const script = [_]Input{
+            at(point, .tx_end),                             latch(point, .tx_end),
+            peer(point, &ack, 11),                          latch(point, .peer_ack),
+            at(point, .{ .peer_active = which != .ended }), reason(point, .tx_abort, code),
+        };
+        try scenario.step(if (which == .stop) .sleep else null, script[if (phase == .W) @as(usize, 2) else 0..]);
+        if (which == .active) try scenario.step(null, &.{ peer(.read, &ack, 11), latch(.read, .peer_ack) });
+    }
+}
+
+test "precedence/peer_reject_active" {
+    try peer_precedence(.active);
+}
+
+test "precedence/peer_reject_terminal" {
+    try peer_precedence(.ended);
+}
+
+test "precedence/peer_timeout_done" {
+    try peer_precedence(.timeout);
+}
+
+test "late TX_DONE leaves a full watchdog budget for peer ACK wait" {
+    for ([_]bool{ false, true }) |hardware_timeout| {
+        var scenario: Scenario = .{};
+        try scenario.setup(.W); // TX_DONE sampled at 800 us.
+        // The old launch-based compare was already due by this point.
+        try scenario.step(null, &.{at(.read, .{ .time = 1800 })});
+        try std.testing.expectEqual(Phase.W, scenario.ideal.phase());
+        if (hardware_timeout) {
+            try scenario.step(null, &.{ at(.read, .{ .time = 1880 }), reason(.read, .tx_abort, 16) });
+        } else {
+            try scenario.step(null, &.{at(.read, .{ .time = 1984 })});
+        }
+        try std.testing.expectEqual(Radio.TxStatus.no_ack, scenario.ideal.ledger()[1].event.tx_done.status);
+        try std.testing.expectEqual(if (hardware_timeout) null else @as(?Radio.FaultReason, .radio_timeout), scenario.ideal.sticky.reason);
+    }
+}
+
+test "H2 software peer timeout settles one final snapshot before reusing DMA" {
+    const End = enum { no_ack, retry, ack_at_stop, unverified_stop, cancel };
+    for (std.enums.values(End)) |end| {
+        var scenario: Scenario = .{};
+        try scenario.setup(.I);
+        scenario.ideal.software_peer_timeout = true;
+        scenario.mac.software_peer_timeout = true;
+        var request = tx(&requesting, 11, false, 0);
+        request.tx.max_frame_retries = @intFromBool(end == .retry or end == .cancel);
+        try scenario.step(request, &.{});
+        try scenario.step(null, &.{ at(.read, .{ .time = 800 }), at(.read, .tx_end), latch(.read, .tx_end) });
+        const completed_in_window: []const Input = if (end == .ack_at_stop)
+            &.{ at(.read, .{ .time = 1500 }), peer(.read, &ack, 11) }
+        else
+            &.{};
+        const expiry = [_]Input{ at(.read, .{ .time = 1984 }), at(.read, .{ .quiescent = false }) };
+        const final: []const Input = switch (end) {
+            .ack_at_stop => &.{latch(.status, .peer_ack)},
+            .unverified_stop => &.{at(.status, .{ .stop_verified = false })},
+            else => &.{reason(.status, .tx_abort, 1)},
+        };
+        var script: [5]Input = undefined;
+        @memcpy(script[0..completed_in_window.len], completed_in_window);
+        script[completed_in_window.len..][0..2].* = expiry;
+        const close_at = completed_in_window.len + 2;
+        @memcpy(script[close_at..][0..final.len], final);
+        try scenario.step(if (end == .cancel) .sleep else null, script[0 .. close_at + final.len]);
+        if (end == .retry) {
+            try std.testing.expectEqual(Phase.T, scenario.ideal.phase());
+            try std.testing.expectEqual(@as(usize, 1), scenario.ideal.ledger().len);
+            try scenario.step(null, &.{ at(.read, .tx_end), latch(.read, .tx_end), reason(.read, .tx_abort, 16) });
+        }
+        const results = scenario.ideal.ledger();
+        try std.testing.expectEqual(if (end == .ack_at_stop) Radio.TxStatus.acked else .no_ack, results[results.len - 1].event.tx_done.status);
+        try std.testing.expectEqual(if (end == .unverified_stop) @as(?Radio.FaultReason, .radio_timeout) else null, scenario.ideal.sticky.reason);
+    }
+}
+
+test "H2 Pending ACK at peer expiry opens RX only after automatic verified STOP" {
+    const ClosePath = enum { automatic, cancel, failed_stop };
+    for (std.enums.values(ClosePath)) |path| {
+        var scenario: Scenario = .{};
+        try scenario.setup(.I);
+        scenario.ideal.software_peer_timeout = true;
+        scenario.mac.software_peer_timeout = true;
+        try scenario.step(.{ .setting = .{ .idle = false } }, &.{});
+        try scenario.step(tx(&data_request, 15, false, 0), &.{});
+        try scenario.step(null, &.{ at(.read, .{ .time = 800 }), at(.read, .tx_end), latch(.read, .tx_end) });
+        try scenario.step(if (path == .cancel) .sleep else null, &.{
+            at(.read, .{ .time = 1500 }),                            peer(.read, &pending_ack, 15),
+            at(.read, .{ .time = 1984 }),                            at(.read, .{ .quiescent = false }),
+            at(.status, .{ .stop_verified = path != .failed_stop }), latch(.status, .peer_ack),
+        });
+        const done = scenario.ideal.ledger()[1].event.tx_done;
+        try std.testing.expectEqual(Radio.TxStatus.acked, done.status);
+        try std.testing.expectEqualSlices(u8, &pending_ack, done.ack.?.bytes);
+        try std.testing.expectEqual(if (path == .failed_stop) @as(?Radio.FaultReason, .radio_timeout) else null, scenario.ideal.sticky.reason);
+        if (path == .automatic) {
+            try std.testing.expectEqual(Phase.R, scenario.ideal.phase());
+            try std.testing.expectEqual(@as(u8, 15), scenario.ideal.window.?.channel);
+            try std.testing.expectEqual(@as(u64, 101984), scenario.ideal.window.?.until);
+            try scenario.step(null, &.{ at(.read, .{ .time = 101983 }), packet(.read, &data, 15), latch(.read, .rx_end) });
+            try std.testing.expectEqualSlices(u8, &data, scenario.ideal.ledger()[2].event.rx.bytes);
+            try scenario.step(null, &.{at(.read, .{ .time = 101984 })});
+            try std.testing.expectEqual(Phase.I, scenario.ideal.phase());
+        }
+        try std.testing.expectEqual(@as(?u8, null), scenario.mac.state.response);
+        try std.testing.expect(scenario.mac.bindings.rx == null);
+    }
+}
+
+test "interop sniffer broadcasts do not rearm the previous responder" {
+    const probe = [_]u8{ 0x41, 0x88, 0x80, 0x34, 0x12, 0xff, 0xff, 1, 0, 'H', '2' };
+    const nrf = [_]u8{ 0x61, 0x88, 0x20, 0x34, 0x12, 1, 0, 3, 0, 'N', 'R', 'F' };
+    var scenario: Scenario = .{};
+    try scenario.setup(.R);
+    try scenario.step(.sleep, &.{});
+    try scenario.step(tx(&probe, 11, false, 0), &.{});
+    try scenario.step(null, &.{ at(.read, .tx_end), latch(.read, .tx_end) });
+    try std.testing.expectEqual(Phase.I, scenario.ideal.phase());
+    try scenario.step(null, &.{packet(.read, &nrf, 11)});
+    try std.testing.expectEqual(@as(usize, 0), scenario.mac.ack_count);
+}
+
+test "precedence/peer_stop_done" {
+    try peer_precedence(.stop);
+}
+
+test "precedence/peer_fault" {
+    try peer_precedence(.fault);
+}
+
+fn assessment_precedence(call: ?Call, code: u8) !void {
+    for ([_]Call{ .cca, .{ .scan = .{ .channel = 11, .duration = 400 } } }) |submission| {
+        var scenario: Scenario = .{};
+        try scenario.setup(.I);
+        try scenario.step(submission, &.{});
+        const point: Point = if (call == null) .read else .status;
+        try scenario.step(call, &.{
+            at(point, .{ .measurement = .{ .peak = -21, .clear = false } }),
+            latch(point, .ed_end),
+            reason(point, .rx_abort, code),
+        });
+    }
+}
+
+test "precedence/ed_abort" {
+    try assessment_precedence(null, 24);
+    try assessment_precedence(null, 26);
+}
+
+test "precedence/ed_stop_done" {
+    try assessment_precedence(.sleep, 25);
+}
+
+test "precedence/ed_fault" {
+    try assessment_precedence(null, 25);
+    try assessment_precedence(null, 255);
+}
+
+fn add_inputs(out: *[7]Input, point: Point, phase: Phase, event: Latch) []const Input {
+    const live_data = phase == .R or phase == .B;
+    const sending = phase == .C or phase == .T;
+    const values: []const Input = switch (event) {
+        .rx_sfd => if (live_data) &.{at(point, .rx_sfd)} else &.{},
+        .rx_end => if (live_data) &.{packet(point, &data, 11)} else &.{},
+        .tx_sfd => if (sending) &.{at(point, .tx_sfd)} else &.{},
+        .tx_end => if (sending) &.{at(point, .tx_end)} else &.{},
+        .our_ack => if (live_data)
+            &.{ packet(point, &requesting, 11), latch(point, .rx_end), at(point, .own_ack) }
+        else if (phase == .A)
+            &.{at(point, .own_ack)}
+        else
+            &.{},
+        .peer_sfd => &.{},
+        .peer_ack => if (sending)
+            &.{ at(point, .tx_end), latch(point, .tx_end), peer(point, &ack, 11) }
+        else if (phase == .W)
+            &.{peer(point, &ack, 11)}
+        else
+            &.{},
+        .ed_end => &.{at(point, .{ .measurement = .{ .peak = -57, .clear = false } })},
+        else => &.{},
+    };
+    @memcpy(out[0..values.len], values);
+    out[values.len] = switch (event) {
+        .rx_abort => reason(point, event, if (phase == .A) 16 else if (phase == .M) 24 else 2),
+        .tx_abort => reason(point, event, if (phase == .C) 25 else if (phase == .W) 16 else 26),
+        else => latch(point, event),
+    };
+    return out[0 .. values.len + 1];
+}
+
+fn reads_mac(call: ?Call, phase: Phase) bool {
+    if (phase == .D) return false;
+    const c = call orelse return true;
+    return switch (c) {
+        .init,
+        .view,
+        .capabilities,
+        .now_us,
+        .state,
+        .sensitivity,
+        .get_promiscuous,
+        .get_power,
+        .get_threshold,
+        .fault_pending,
+        .receive_at,
+        .bad_fcs,
+        => false,
+        .deinit => phase != .W,
+        else => true,
+    };
+}
+
+test "interleave/live_latches_at_masked_handoff" {
+    for (std.enums.values(Phase)) |phase| {
+        for (std.enums.values(Entry)) |entry| {
+            for (entry_calls(entry)) |call| {
+                for (std.enums.values(Latch)) |event| {
+                    // RX SFD and peer SFD share a MAC latch. The semantic role
+                    // follows the physical producer associated with the injection.
+                    if (event == .rx_sfd and (phase == .C or phase == .T or phase == .W)) continue;
+                    if (event == .peer_sfd and phase != .C and phase != .T and phase != .W) continue;
+                    const points: []const Point = if (reads_mac(call, phase))
+                        &.{ .mask, .read, .after_read, .clear, .after_clear, .decision, .commit, .unmask }
+                    else
+                        &.{ .mask, .commit, .unmask };
+                    for (points) |point| {
+                        // Past return, a call may already have replaced this arm.
+                        // Exercise those orders on calls that leave it in place.
+                        if ((point == .commit or point == .unmask) and reads_mac(call, phase) and
+                            (event == .our_ack or event == .rx_end or event == .peer_ack or event == .tx_end or event == .tx_sfd or event == .rx_sfd))
+                            continue;
+                        var scenario: Scenario = .{};
+                        try scenario.setup(phase);
+                        var inputs: [7]Input = undefined;
+                        const script = add_inputs(&inputs, point, phase, event);
+                        scenario.step(call, script) catch |err| {
+                            std.debug.print("masked sweep {s}/{s}/{s}/{s}\n", .{
+                                @tagName(phase), @tagName(entry), @tagName(event), @tagName(point),
+                            });
+                            return err;
+                        };
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "interleave/arm_publication_and_w1c" {
+    var scenario: Scenario = .{};
+    try scenario.setup(.R);
+    try scenario.step(.{ .receive = 12 }, &.{
+        latch(.snapshot, .rx_abort),     reason(.snapshot, .rx_abort, 1),
+        latch(.after_snapshot, .ed_end), latch(.after_clear, .tx_end),
+        latch(.stale_clear, .peer_ack),  at(.arm, .rx_sfd),
+        latch(.arm, .rx_sfd),
+    });
+    try scenario.step(null, &.{ packet(.read, &data, 12), latch(.read, .rx_end) });
+}
+
+test "interleave/preserve_poll_keeps_head_when_rearm_faults" {
+    var scenario: Scenario = .{};
+    try scenario.setup(.R);
+    var frames: [16][data.len]u8 = @splat(data);
+    for (&frames, 0..) |*bytes, i| {
+        bytes[2] = @intCast(i);
+        try scenario.step(null, &.{ packet(.read, bytes, 11), latch(.read, .rx_end) });
+    }
+    try scenario.step(.{ .poll = .preserve_fault }, &.{at(.arm, .{ .fault = .producer_revocation })});
+    try scenario.step(.{ .poll = .preserve_fault }, &.{});
+    try scenario.step(.{ .poll = .drain }, &.{});
+    try scenario.step(.{ .poll = .drain }, &.{});
+}
+
+test "interleave/fault_timestamps_apply_only_to_results_from_this_dispatch" {
+    var scenario: Scenario = .{};
+    try scenario.setup(.R);
+    try scenario.step(null, &.{
+        at(.read, .{ .time = 500 }), packet(.read, &data, 11), latch(.read, .rx_end),
+    });
+    try scenario.step(tx(&requesting, 11, false, 0), &.{});
+    try scenario.step(null, &.{
+        at(.read, .{ .time = 950 }),             at(.read, .tx_end),      latch(.read, .tx_end),
+        peer(.read, &ack, 11),                   latch(.read, .peer_sfd), latch(.read, .peer_ack),
+        at(.read, .{ .fault = .clock_stalled }),
+    });
+}
+
+test "interleave/wake_reopen" {
+    var scenario: Scenario = .{};
+    try scenario.setup(.R);
+    try scenario.step(.{ .notify = 1 }, &.{});
+    try scenario.step(null, &.{latch(.read, .wake)});
+    try scenario.step(null, &.{ at(.read, .rx_sfd), latch(.read, .rx_sfd) });
+    try scenario.step(.cca, &.{});
+    try scenario.step(null, &.{reason(.read, .rx_abort, 2)});
+    try scenario.step(null, &.{latch(.read, .wake)});
+    try scenario.step(.cca, &.{});
+}
+
+test "interleave/wake_isolation_and_swap" {
+    var scenario: Scenario = .{};
+    try scenario.setup(.W);
+    try scenario.step(.{ .notify = 1 }, &.{});
+    try scenario.step(.{ .notify = 2 }, &.{});
+    try scenario.step(.disable, &.{
+        peer(.status, &ack, 11),       latch(.status, .peer_ack),
+        latch(.after_snapshot, .wake),
+    });
+    try scenario.step(.{ .notify = null }, &.{});
+    try scenario.step(.{ .notify = 3 }, &.{});
+    try scenario.step(.{ .poll = .drain }, &.{});
+}
+
+test "interleave/terminal_evidence_wins_watchdog_ties" {
+    for ([_]Phase{ .R, .B, .A, .C, .T, .W, .M }) |phase| {
+        var scenario: Scenario = .{};
+        try scenario.setup(phase);
+        const terminal: Latch = switch (phase) {
+            .R, .B => .rx_end,
+            .A => .our_ack,
+            .C, .T => .peer_ack,
+            .W => .peer_ack,
+            .M => .ed_end,
+            else => unreachable,
+        };
+        var buffer: [7]Input = undefined;
+        buffer[0] = latch(.mask, .watchdog);
+        var event_buffer: [7]Input = undefined;
+        const event = add_inputs(&event_buffer, .mask, phase, terminal);
+        @memcpy(buffer[1..][0..event.len], event);
+        try scenario.step(null, buffer[0 .. event.len + 1]);
+    }
+}
+
+test "interleave/ack_wait_lifecycle_reports_no_ack_or_earned_result" {
+    for ([_]Phase{ .C, .T, .W }) |phase| for ([_]bool{ false, true }) |earned| {
+        for ([_]?Call{ null, .disable }) |call| {
+            var scenario: Scenario = .{};
+            try scenario.setup(phase);
+            const point: Point = if (call == null) .read else .status;
+            const prefix = [_]Input{
+                at(point, .tx_end),                            latch(point, .tx_end),
+                peer(point, &ack, 11),                         latch(point, .peer_ack),
+                at(point, .{ .fault = .producer_revocation }),
+            };
+            var inputs: [5]Input = undefined;
+            var len: usize = 0;
+            if (phase != .W) {
+                inputs[0..2].* = prefix[0..2].*;
+                len = 2;
+            }
+            if (earned) {
+                inputs[len..][0..2].* = prefix[2..4].*;
+                len += 2;
+            }
+            if (call == null) {
+                inputs[len] = prefix[4];
+                len += 1;
+            }
+            try scenario.step(call, inputs[0..len]);
+        }
+    };
+}
+
+test "interleave/synchronous_owed_ack_close_times_out_without_losing_frame" {
+    for ([_]Call{ .sleep, .disable, .deinit }) |call| {
+        var scenario: Scenario = .{};
+        try scenario.setup(.A);
+        try scenario.step(call, &.{at(.status, .{ .time = 10_000 })});
+        try scenario.step(.{ .poll = .drain }, &.{});
+        try scenario.step(.{ .poll = .drain }, &.{});
+    }
+}
+
+test "interleave/verified_close_evidence_respects_arm_identity" {
+    var scenario: Scenario = .{};
+    try scenario.setup(.T);
+    try scenario.step(.sleep, &.{
+        at(.status, .{ .visible = .{ .latch = .tx_end, .arm = 0 } }),
+        at(.status, .{ .visible = .{ .latch = .peer_ack, .arm = 0 } }),
+    });
+    try scenario.step(tx(&requesting, 11, false, 0), &.{});
+    try scenario.step(null, &.{
+        at(.read, .tx_end),    latch(.read, .tx_end),
+        peer(.read, &ack, 11), latch(.read, .peer_ack),
+    });
+}
+
+test "interleave/compare_wrap_and_stale_roles" {
+    var scenario: Scenario = .{};
+    try scenario.setup(.I);
+    try scenario.step(tx(&data, 11, true, 2), &.{at(.mask, .{ .time = std.math.maxInt(u64) - 200 })});
+    try scenario.step(null, &.{at(.read, .{ .visible = .{ .latch = .deadline, .compare = 0 } })});
+    try scenario.step(null, &.{at(.read, .{ .time = 120 })});
+    try scenario.step(null, &.{
+        at(.read, .{ .visible = .{ .latch = .watchdog, .compare = 0 } }),
+        at(.read, .tx_end),
+        latch(.read, .tx_end),
+    });
+}
+
+test "interleave/public_clock_wrap" {
+    var clock: core.PublicClock = .{};
+    const modulus: u64 = @as(u64, 1) << 48;
+    const first: u52 = @intCast((modulus - 2) * 16);
+    try std.testing.expectEqual(modulus - 2, try clock.sample(first));
+    try std.testing.expectEqual(modulus + 3, try clock.sample(48));
+    try std.testing.expectError(error.AmbiguousSample, clock.sample(32));
+    try std.testing.expectEqual(modulus + 4, try clock.sample(64));
+}
+
+test "interleave/commit_settles_expiry_before_all_operation_admissions" {
+    for ([_]Point{ .decision, .guard }) |point| for ([_]Call{
+        .cca, .{ .scan = .{ .channel = 18, .duration = 400 } }, tx(&data, 14, false, 0),
+    }) |call| {
+        var scenario: Scenario = .{};
+        try start_response(&scenario);
+        try scenario.step(.{ .receive = 12 }, &.{});
+        try scenario.step(call, &.{latch(point, .deadline)});
+    };
+}
+
+test "interleave/commit_settles_sfd_before_receive_renewal" {
+    var scenario: Scenario = .{};
+    try scenario.setup(.I);
+    try scenario.step(.{ .setting = .{ .idle = false } }, &.{});
+    try scenario.step(.{ .receive = 11 }, &.{});
+    try scenario.step(.{ .receive = 11 }, &.{at(.decision, .rx_sfd)});
+    try scenario.step(null, &.{ packet(.read, &data, 11), latch(.read, .rx_end) });
+    try scenario.step(null, &.{ packet(.read, &data, 11), latch(.read, .rx_end) });
+}
+
+test "interleave/deinit_settlement_fault" {
+    var scenario: Scenario = .{};
+    try scenario.setup(.M);
+    try scenario.step(.deinit, &.{
+        at(.status, .{ .stop_verified = false }), at(.status, .{ .reset_verified = false }),
+    });
+    try scenario.step(.{ .poll = .drain }, &.{});
+    try scenario.step(.{ .poll = .drain }, &.{});
+    try scenario.step(.deinit, &.{});
+}
+
+test "interleave/pre_arm_ack_done_is_stale_but_current_ack_needs_no_sfd" {
+    var scenario: Scenario = .{};
+    try scenario.setup(.I);
+    try scenario.step(tx(&requesting, 11, false, 0), &.{latch(.stale_clear, .peer_ack)});
+    try scenario.step(null, &.{
+        at(.read, .tx_end), latch(.read, .tx_end), peer(.read, &ack, 11), latch(.read, .peer_ack),
+    });
+}
+
+test "interleave/wake_is_delivered_after_last_snapshot_seals" {
+    var scenario: Scenario = .{};
+    try scenario.setup(.A);
+    try scenario.step(.{ .notify = 3 }, &.{});
+    try scenario.step(.disable, &.{
+        at(.status, .own_ack), latch(.status, .our_ack), at(.status, .{ .quiescent = false }),
+        latch(.stop, .wake),
+    });
+    try scenario.step(.{ .poll = .drain }, &.{});
+}
+
+test "interleave/data_end_without_sfd_estimates_timestamp_in_r_b_and_stop" {
+    for ([_]Phase{ .R, .B }) |phase| for ([_]bool{ false, true }) |stop| {
+        var scenario: Scenario = .{};
+        try scenario.setup(phase);
+        const point: Point = if (stop) .status else .read;
+        try scenario.step(if (stop) .sleep else null, &.{
+            at(point, .{ .time = 300 }), packet(point, &data, 11), latch(point, .rx_end),
+        });
+    };
+}
+
+test "interleave/commit_settles_fault_before_drain_and_wakes_once" {
+    var scenario: Scenario = .{};
+    try scenario.setup(.R);
+    try scenario.step(.{ .notify = 3 }, &.{});
+    try scenario.step(.{ .poll = .drain }, &.{at(.decision, .{ .fault = .clock_stalled })});
+    try scenario.step(.fault_pending, &.{});
+}
+
+test "interleave/settings_fault_keeps_committed_generation" {
+    var scenario: Scenario = .{};
+    try scenario.setup(.R);
+    try scenario.step(.{ .setting = .{ .power = 5 } }, &.{});
+    try scenario.step(.{ .setting = .{ .power = 7 } }, &.{at(.status, .{ .stop_verified = false })});
+    try scenario.step(.get_power, &.{});
+}
+
+test "interleave/wake_reopen after quiet expiry and ACK completion" {
+    var scenario: Scenario = .{};
+    try start_response(&scenario);
+    try scenario.step(.{ .notify = 1 }, &.{});
+    try scenario.step(null, &.{latch(.read, .wake)});
+    try scenario.step(null, &.{ packet(.read, &requesting, 12), latch(.read, .rx_end) });
+    try scenario.step(.{ .receive = 13 }, &.{}); // Busy while the ACK is owed.
+    try scenario.step(null, &.{ latch(.read, .deadline), at(.read, .own_ack), latch(.read, .our_ack) });
+    try scenario.step(null, &.{latch(.read, .wake)});
+    try scenario.step(.{ .receive = 13 }, &.{});
+}
+
+test "interleave/retune_rejects_an_exchange_at_the_final_guard" {
+    for ([_]Call{
+        .{ .receive = 13 }, .cca, .{ .scan = .{ .channel = 13, .duration = 500 } }, tx(&data, 13, false, 0),
+    }) |call| {
+        var scenario: Scenario = .{};
+        try scenario.setup(.R);
+        try scenario.step(call, &.{ at(.guard, .rx_sfd), latch(.guard, .rx_sfd) });
+        try scenario.step(null, &.{ packet(.read, &data, 11), latch(.read, .rx_end) });
+        try scenario.step(call, &.{});
+    }
+}
+
+test "interleave/retire an autonomous ACK after software rejects RX DMA" {
+    var scenario: Scenario = .{};
+    try scenario.setup(.I);
+    try scenario.step(.{ .receive = 25 }, &.{});
+    try scenario.step(null, &.{ at(.read, .rx_sfd), latch(.read, .rx_sfd) });
+    const retune = try scenario.dispatch(.{ .receive = 26 }, &.{});
+    try std.testing.expectEqual(error.Busy, retune.failure);
+
+    const frame = [_]u8{ 0x61, 0x88, 7, 0x34, 0x12, 1, 0, 3, 0, 'P', 'R' };
+    const drain = try scenario.dispatch(.{ .poll = .drain }, &.{
+        at(.read, .{ .rx_end = .{ .bytes = &frame, .rx_dma_bytes = &.{}, .channel = 25 } }),
+        latch(.read, .rx_end),
+        at(.read, .{ .quiescent = false }),
+        at(.stop, .stop_abort),
+        at(.status, .{ .quiescent = true }),
+    });
+    try std.testing.expectEqual(@as(?Radio.Event, null), drain.event);
+    try std.testing.expectEqual(@as(usize, 1), scenario.mac.ack_count);
+    try std.testing.expect(scenario.mac.acks[0].lost);
+    try scenario.step(.{ .receive = 26 }, &.{});
+}
+
+test "interleave/TX_ACK_STOP requires verified retirement of a classified auto-ACK RX_DONE" {
+    const Case = enum { reject_abort, promiscuous, unverified, successor, enhanced_unverified };
+    const enhanced = [_]u8{ 0x21, 0x28, 7, 0x34, 0x12, 1, 0 };
+    for ([_]Phase{ .R, .B }) |phase| for (std.enums.values(Case)) |case| {
+        var scenario: Scenario = .{};
+        try scenario.setup(.I);
+        if (case == .promiscuous) try scenario.step(.{ .setting = .{ .promiscuous = true } }, &.{});
+        try scenario.step(if (phase == .R) .{ .receive = 11 } else tx(&requesting, 11, true, 2), &.{});
+        const script: []const Input = switch (case) {
+            .reject_abort => &.{ at(.read, .{ .quiescent = false }), reason(.read, .rx_abort, 5), reason(.snapshot, .rx_abort, 17) },
+            .promiscuous => &.{
+                at(.read, .{ .quiescent = false }), packet(.read, &requesting, 11), latch(.read, .rx_end),
+                reason(.snapshot, .rx_abort, 17),
+            },
+            .unverified, .successor => blk: {
+                break :blk &.{
+                    at(.read, .{ .quiescent = false }),
+                    at(.read, .{ .rx_end = .{ .bytes = &requesting, .rx_dma_bytes = &.{} } }),
+                    latch(.read, .rx_end),
+                    if (case == .unverified) at(.status, .{ .stop_verified = false }) else latch(.snapshot, .rx_sfd),
+                    reason(.snapshot, .rx_abort, 17),
+                };
+            },
+            .enhanced_unverified => &.{
+                packet(.status, &enhanced, 11),           latch(.status, .rx_end),
+                at(.status, .{ .stop_verified = false }), reason(.snapshot, .rx_abort, 17),
+            },
+        };
+        try std.testing.expectEqual(reference.Reply{ .failure = error.Aborted }, try scenario.dispatch(.sleep, script));
+        try std.testing.expectEqual(Radio.FaultReason.producer_revocation, scenario.mac.state.queue.fault.reason);
+    };
+}
+
+test "interleave/C6 RX_RESTART co-latched with RX_DONE retires at TX_ACK_STOP" {
+    const probe = [_]u8{ 0x61, 0x88, 0xa3, 0x34, 0x12, 1, 0, 3, 0, 'P', 'R' };
+    var scenario: Scenario = .{};
+    try scenario.setup(.I);
+    try scenario.step(.{ .receive = 25 }, &.{});
+    const slept = try scenario.dispatch(.sleep, &.{
+        at(.read, .{ .time = 21_327_804 }),
+        at(.read, .{ .quiescent = false }),
+        at(.read, .rx_sfd),
+        packet(.read, &probe, 25),
+        latch(.read, .rx_sfd),
+        latch(.read, .rx_end),
+        reason(.read, .rx_abort, 9),
+        at(.stop, .{ .time = 21_327_873 }),
+        at(.status, .{ .quiescent = true }),
+        at(.snapshot, .{ .time = 21_327_891 }),
+        reason(.snapshot, .rx_abort, 17),
+    });
+    try std.testing.expectEqual(reference.Reply.ok, slept);
+    try std.testing.expectEqual(@as(?Radio.FaultReason, null), scenario.mac.state.queue.fault.reason);
+    try std.testing.expectEqual(@as(?Radio.Event, null), (try scenario.dispatch(.{ .poll = .drain }, &.{})).event);
+    try scenario.step(.{ .receive = 25 }, &.{});
+}
+
+test "interleave/busy data rejects retain the hardware ACK retirement path" {
+    const Terminal = enum { rx_end, ack_done, both };
+    for ([_]Phase{ .R, .B }) |phase| for (1..10) |code| for (std.enums.values(Terminal)) |terminal| {
+        var scenario: Scenario = .{};
+        try scenario.setup(phase);
+        const completion: []const Input = switch (terminal) {
+            .rx_end => &.{latch(.read, .rx_end)},
+            .ack_done => &.{ at(.read, .own_ack), latch(.read, .our_ack) },
+            .both => &.{ latch(.read, .rx_end), at(.read, .own_ack), latch(.read, .our_ack) },
+        };
+        var script: [7]Input = undefined;
+        script[0] = at(.read, .{ .quiescent = false });
+        script[1] = packet(.read, &requesting, 11);
+        @memcpy(script[2..][0..completion.len], completion);
+        script[2 + completion.len ..][0..2].* = .{
+            reason(.read, .rx_abort, @intCast(code)), reason(.snapshot, .rx_abort, 17),
+        };
+        try std.testing.expectEqual(reference.Reply.ok, try scenario.dispatch(.sleep, script[0 .. 4 + completion.len]));
+        try std.testing.expectEqual(@as(?Radio.FaultReason, null), scenario.mac.state.queue.fault.reason);
+        for (scenario.ideal.ledger()) |result|
+            try std.testing.expect(result.event != .rx and result.event != .rx_error);
+    };
+}
+
+test "interleave/C6 STOP retires an enhanced ACK wait before software notifies the MAC" {
+    const probe = [_]u8{ 0x61, 0xa8, 0x8e, 0x34, 0x12, 1, 0, 3, 0, 'P', 'R' };
+    var scenario: Scenario = .{};
+    try scenario.setup(.R);
+    try scenario.step(null, &.{ at(.read, .rx_sfd), latch(.read, .rx_sfd) });
+    try scenario.step(.sleep, &.{ packet(.stop, &probe, 11), latch(.stop, .rx_end), reason(.snapshot, .rx_abort, 17) });
+
+    try std.testing.expectEqual(@as(?Radio.FaultReason, null), scenario.mac.state.queue.fault.reason);
+    try std.testing.expectEqual(@as(usize, 0), scenario.mac.ack_count);
+    const received = (try scenario.dispatch(.{ .poll = .drain }, &.{})).event.?.rx;
+    try std.testing.expectEqualSlices(u8, &probe, received.bytes);
+    try std.testing.expect(!received.ack_sent and !received.acked_with_frame_pending);
+    try std.testing.expectEqual(@as(?Radio.Event, null), (try scenario.dispatch(.{ .poll = .drain }, &.{})).event);
+    try scenario.step(.{ .receive = 11 }, &.{});
+}
+
+test "interleave/own-ACK aborts require RX_DONE even in the final snapshot" {
+    for ([_]Phase{ .R, .B }) |phase| for ([_]u8{ 16, 17, 18, 19 }) |code| {
+        var scenario: Scenario = .{};
+        try scenario.setup(phase);
+        try std.testing.expectEqual(reference.Reply{ .failure = error.Aborted }, try scenario.dispatch(.sleep, &.{
+            reason(.snapshot, .rx_abort, code),
+        }));
+        try std.testing.expectEqual(Radio.FaultReason.producer_revocation, scenario.mac.state.queue.fault.reason);
+    };
+}
+
+test "interleave/a successor SFD prevents TX_ACK_STOP from attributing RX DMA to the old frame" {
+    for ([_]Phase{ .R, .B }) |phase| for ([_]bool{ false, true }) |final| {
+        var scenario: Scenario = .{};
+        try scenario.setup(phase);
+        try scenario.step(null, &.{ at(.read, .rx_sfd), latch(.read, .rx_sfd) });
+        const script: []const Input = if (final) &.{
+            packet(.status, &requesting, 11), latch(.status, .rx_end),
+            latch(.status, .rx_sfd),          reason(.snapshot, .rx_abort, 17),
+        } else &.{
+            at(.read, .{ .quiescent = false }),
+            at(.read, .{ .rx_end = .{ .bytes = &requesting, .rx_dma_bytes = &.{} } }),
+            latch(.read, .rx_sfd),
+            latch(.read, .rx_end),
+        };
+        try std.testing.expectEqual(reference.Reply{ .failure = error.Aborted }, try scenario.dispatch(.sleep, script));
+        try std.testing.expectEqual(Radio.FaultReason.radio_timeout, scenario.mac.state.queue.fault.reason);
+        try std.testing.expectEqual(Radio.RxError.aborted, scenario.ideal.ledger()[0].event.rx_error);
+        for (scenario.ideal.ledger()) |result| try std.testing.expect(result.event != .rx);
+    };
+}
+
+const H2_Startup = struct {
+    const Register = extern struct {
+        const Fields = packed struct(u32) { M4_MODE: u2, reserved: u30 };
+        raw: u32 = 0x1237, // Reset REE2 in the low two bits. Keep unrelated bits.
+
+        pub fn read(self: *Register) Fields {
+            return @bitCast(self.raw);
+        }
+
+        pub fn write(self: *Register, fields: Fields) void {
+            self.raw = @bitCast(fields);
+        }
+    };
+    const Step = enum { clocks_on, clocks_off, calibrate, version, wake, baseband, reset, rssi, close };
+
+    TEE: struct {
+        M3_MODE_CTRL: Register = .{},
+        M4_MODE_CTRL: Register = .{},
+        M5_MODE_CTRL: Register = .{},
+    } = .{},
+    steps: [24]Step = undefined,
+    len: usize = 0,
+    fail_calibration: bool = false,
+    route_occupied: bool = false,
+    occupy_on_calibration: bool = false,
+
+    pub fn peripherals(self: *H2_Startup) *H2_Startup {
+        return self;
+    }
+
+    fn record(self: *H2_Startup, step: Step) void {
+        self.steps[self.len] = step;
+        self.len += 1;
+    }
+
+    pub fn set_clocks(self: *H2_Startup, enabled: bool) void {
+        self.record(if (enabled) .clocks_on else .clocks_off);
+    }
+
+    pub fn calibrate(self: *H2_Startup) error{HardwareFault}!void {
+        self.record(.calibrate);
+        if (self.fail_calibration) return error.HardwareFault;
+        if (self.occupy_on_calibration) self.route_occupied = true;
+    }
+
+    pub fn print_version(self: *H2_Startup) void {
+        self.record(.version);
+    }
+
+    pub fn wake(self: *H2_Startup) void {
+        self.record(.wake);
+    }
+
+    pub fn init_baseband(self: *H2_Startup) void {
+        self.record(.baseband);
+    }
+
+    pub fn reset_mac(self: *H2_Startup) void {
+        self.record(.reset);
+    }
+
+    pub fn rssi_compensation(self: *H2_Startup) i8 {
+        self.record(.rssi);
+        return 3;
+    }
+
+    pub fn close_rf(self: *H2_Startup) void {
+        self.record(.close);
+    }
+};
+
+const H2_Endpoint = struct {
+    const Adapter = lifecycle.Adapter(H2_Endpoint, struct {
+        pub const RfBinding = rf_binding.Binding(true, *H2_Startup, void);
+        const CriticalSection = struct {
+            pub fn leave(_: @This()) void {}
+        };
+
+        pub fn mask() CriticalSection {
+            return .{};
+        }
+
+        pub fn route_busy(self: *H2_Endpoint) bool {
+            return self.hardware.route_occupied;
+        }
+
+        pub fn routed(self: *H2_Endpoint) bool {
+            return self.executor.producer != .D;
+        }
+
+        pub fn rf_hardware(self: *H2_Endpoint) RfBinding.Hardware {
+            return &self.hardware;
+        }
+
+        pub fn rf_started(self: *H2_Endpoint, offset: i8) void {
+            self.rssi_offset = offset;
+            self.tracker = true;
+        }
+
+        pub fn configure_mac(self: *H2_Endpoint) void {
+            self.configures += 1;
+        }
+
+        pub fn rf_stopping(self: *H2_Endpoint) void {
+            self.tracker = false;
+        }
+    });
+
+    state: core.State = .{},
+    executor: fixture.Mac = .{},
+    rf: Adapter.Rf = .{},
+    hardware: H2_Startup = .{},
+    tracker: bool = false,
+    rssi_offset: i8 = 0,
+    configures: usize = 0,
+
+    fn setup(self: *H2_Endpoint) !void {
+        self.executor.modem_dma_mode = &self.hardware.TEE.M4_MODE_CTRL.raw;
+        try self.call(.{ .init = true });
+    }
+
+    fn call(self: *H2_Endpoint, input: core.Call) !void {
+        self.executor.trace_len = 0;
+        var event: ?Radio.Event = null;
+        try std.testing.expectEqual(.ok, self.state.dispatch(&self.executor, &input, &event));
+        try self.executor.validate_registers();
+    }
+};
+
+test "H2 cold and warm enable grant M4 before the first RX and TX DMA installs" {
+    var endpoint: H2_Endpoint = .{};
+    try endpoint.setup();
+    const hardware = &endpoint.hardware;
+    try H2_Endpoint.Adapter.enable(&endpoint);
+    try endpoint.call(.{ .receive = 11 });
+    try std.testing.expect(endpoint.executor.bindings.rx != null);
+    try std.testing.expectEqual(@as(i8, 3), endpoint.rssi_offset);
+    try std.testing.expectEqual(@as(u32, 0x1234), hardware.TEE.M4_MODE_CTRL.raw);
+    try H2_Endpoint.Adapter.enable(&endpoint);
+    try std.testing.expectEqual(@as(usize, 1), endpoint.configures);
+    try H2_Endpoint.Adapter.disable(&endpoint);
+    try std.testing.expectEqual(@as(u32, 0x1237), hardware.TEE.M4_MODE_CTRL.raw);
+    try std.testing.expect(!endpoint.tracker and !endpoint.rf.enabled);
+
+    try H2_Endpoint.Adapter.enable(&endpoint);
+    const len = try endpoint.state.copy_tx(&data);
+    try endpoint.call(.{ .tx = .{ .len = len, .channel = 11, .cca = false, .max_backoffs = 0, .retries = 0 } });
+    try std.testing.expect(endpoint.executor.bindings.tx);
+    try H2_Endpoint.Adapter.disable(&endpoint);
+    try std.testing.expectEqual(@as(u32, 0x1237), hardware.TEE.M4_MODE_CTRL.raw);
+    try std.testing.expectEqualSlices(H2_Startup.Step, &.{
+        .clocks_on, .calibrate, .version,  .baseband, .reset, .rssi,  .close,      .clocks_off,
+        .clocks_on, .wake,      .baseband, .reset,    .rssi,  .close, .clocks_off,
+    }, hardware.steps[0..hardware.len]);
+}
+
+test "H2 calibration failure aborts enable and releases DMA access and clocks" {
+    var endpoint: H2_Endpoint = .{};
+    try endpoint.setup();
+    const hardware = &endpoint.hardware;
+    hardware.fail_calibration = true;
+    try std.testing.expectError(error.HardwareFault, H2_Endpoint.Adapter.enable(&endpoint));
+    try std.testing.expectEqual(.D, endpoint.state.phase);
+    try std.testing.expectEqual(.D, endpoint.executor.producer);
+    try std.testing.expectEqual(@as(usize, 0), endpoint.configures);
+    try std.testing.expectEqual(@as(u32, 0x1237), hardware.TEE.M4_MODE_CTRL.raw);
+    try std.testing.expectEqualSlices(H2_Startup.Step, &.{ .clocks_on, .calibrate, .clocks_off }, hardware.steps[0..hardware.len]);
+    try std.testing.expect(!endpoint.rf.lease.calibrated and !endpoint.rf.enabled);
+}
+
+test "H2 checked adapter rejects occupied IRQ routes before acquisition" {
+    for ([_]bool{ false, true }) |during_calibration| {
+        var endpoint: H2_Endpoint = .{};
+        try std.testing.expectError(error.InvalidState, H2_Endpoint.Adapter.enable(&endpoint));
+        try endpoint.setup();
+        endpoint.hardware.route_occupied = !during_calibration;
+        endpoint.hardware.occupy_on_calibration = during_calibration;
+        try std.testing.expectError(error.Busy, H2_Endpoint.Adapter.enable(&endpoint));
+        try std.testing.expectEqual(.D, endpoint.state.phase);
+        try std.testing.expectEqual(.D, endpoint.executor.producer);
+        try std.testing.expectEqual(@as(usize, 0), endpoint.configures);
+        try std.testing.expectEqual(@as(u32, 0x1237), endpoint.hardware.TEE.M4_MODE_CTRL.raw);
+        try std.testing.expect(!endpoint.tracker and !endpoint.rf.enabled);
+        try std.testing.expectEqual(during_calibration, endpoint.hardware.len != 0);
+    }
+}
+
+test "precedence/own_ack_stop_verified keeps flags if STOP readback fails later" {
+    var scenario: Scenario = .{};
+    try scenario.setup(.A);
+    try scenario.step(.disable, &.{
+        at(.status, .own_ack),                  latch(.status, .our_ack),                at(.status, .{ .quiescent = false }),
+        at(.stop, .{ .stop_verified = false }), at(.stop, .{ .reset_verified = false }),
+    });
+    try scenario.step(.{ .poll = .drain }, &.{});
+    try scenario.step(.{ .poll = .drain }, &.{});
+}
+
+test "interleave/air_oracle_requires_a_terminal_cause_and_preserves_earned_ack" {
+    var scenario: Scenario = .{};
+    try scenario.setup(.T);
+    try scenario.step(null, &.{ at(.read, .tx_sfd), latch(.read, .tx_sfd) });
+    try scenario.step(null, &.{at(.read, .{ .time = 400 })});
+    try scenario.step(null, &.{
+        at(.read, .tx_end),                      latch(.read, .tx_end), peer(.read, &ack, 11), latch(.read, .peer_ack),
+        at(.read, .{ .fault = .clock_stalled }),
+    });
+}
+
+test "CSMA admission launches an already-due slot without arming listening RX" {
+    for ([_]u32{ 8, 1 }, [_]Phase{ .C, .B }) |entropy, expected| {
+        var scenario: Scenario = .{};
+        try scenario.setup(.I);
+        try scenario.step(tx(&data, 11, true, 1), &.{at(.mask, .{ .entropy = entropy })});
+        try std.testing.expectEqual(expected, scenario.ideal.phase());
+        for (scenario.mac.trace[0..scenario.mac.trace_len]) |action| {
+            if (expected == .C) {
+                try std.testing.expect(action != .arm_rx and action != .stop);
+            } else {
+                try std.testing.expect(action != .arm_tx);
+            }
+        }
+        if (expected == .B) {
+            try scenario.step(null, &.{latch(.read, .deadline)});
+            try std.testing.expectEqual(.C, scenario.ideal.phase());
+        }
+    }
+}
+
+test "CSMA charges both software busy slots during one owned RX frame" {
+    var scenario: Scenario = .{};
+    try scenario.setup(.I);
+    try scenario.step(tx(&data, 11, true, 1), &.{});
+    try scenario.step(null, &.{ at(.read, .rx_sfd), latch(.read, .rx_sfd), latch(.read, .deadline) });
+    try std.testing.expectEqual(@as(usize, 1), scenario.mac.software_busy_slots);
+    try scenario.step(null, &.{latch(.read, .deadline)});
+    try std.testing.expectEqual(@as(usize, 2), scenario.mac.software_busy_slots);
+    try scenario.step(null, &.{ packet(.read, &data, 11), latch(.read, .rx_end) });
+    const frame = try scenario.dispatch(.{ .poll = .drain }, &.{});
+    try std.testing.expect(frame.event.? == .rx);
+    const terminal = try scenario.dispatch(.{ .poll = .drain }, &.{});
+    try std.testing.expectEqual(.channel_access_failure, terminal.event.?.tx_done.status);
+    try std.testing.expectEqual(@as(usize, 2), scenario.mac.software_busy_slots);
+}
+
+test "interleave/CSMA busy slots exhaust independently of a sender ACK retry" {
+    var scenario: Scenario = .{};
+    try scenario.setup(.I);
+    var request = tx(&requesting, 11, true, 2);
+    request.tx.max_frame_retries = 1;
+    try scenario.step(request, &.{});
+    try scenario.step(null, &.{latch(.read, .deadline)});
+    try scenario.step(null, &.{reason(.read, .tx_abort, 25)});
+    try scenario.step(null, &.{latch(.read, .deadline)});
+    try scenario.step(null, &.{ at(.read, .tx_end), latch(.read, .tx_end), reason(.read, .tx_abort, 16) });
+    for (0..3) |_| {
+        try scenario.step(null, &.{latch(.read, .deadline)});
+        try scenario.step(null, &.{reason(.read, .tx_abort, 25)});
+    }
+    try scenario.step(.{ .poll = .drain }, &.{});
+    try scenario.step(.{ .poll = .drain }, &.{});
+}
+
+test "interleave/unverified STOP rejects END without completed DMA" {
+    var rx: Scenario = .{};
+    try rx.setup(.R);
+    try rx.step(.disable, &.{
+        at(.status, .{ .stop_verified = false }), at(.status, .{ .reset_verified = false }),
+        latch(.status, .rx_end),
+    });
+
+    var sender: Scenario = .{};
+    try sender.setup(.W);
+    try sender.step(.disable, &.{
+        at(.status, .{ .stop_verified = false }), at(.status, .{ .reset_verified = false }),
+        latch(.status, .peer_ack),
+    });
+}
+
+test "interleave/missing TX SFD remains legal through full chained transmission" {
+    var scenario: Scenario = .{};
+    try scenario.setup(.I);
+    var maximum: [Radio.max_frame_len]u8 = @splat(0xff);
+    maximum[0..data.len].* = data;
+    try scenario.step(tx(&maximum, 11, true, 0), &.{});
+    try scenario.step(null, &.{ at(.read, .{ .time = 2000 }), at(.read, .tx_sfd) });
+    try scenario.step(null, &.{ at(.read, .{ .time = 4512 }), at(.read, .tx_end), latch(.read, .tx_end) });
+}
+
+test "interleave/guard-to-STOP distinguishes a committed frame from a late SFD" {
+    for ([_]bool{ false, true }) |late| {
+        var scenario: Scenario = .{};
+        try scenario.setup(.R);
+        const point: Point = if (late) .stop else .guard;
+        try scenario.step(.{ .receive = 12 }, &.{ at(point, .rx_sfd), latch(point, .rx_sfd) });
+    }
+}
+
+test "oracle rejects wrong call, lost start, reordered or duplicate FIFO, and unleased ACK" {
+    var scenario: Scenario = .{};
+    try scenario.setup(.W);
+    try scenario.step(null, &.{ peer(.read, &ack, 11), latch(.read, .peer_ack) });
+    try std.testing.expectError(error.CallTag, scenario.compare(.ok, .{ .failure = error.Busy }));
+
+    const queue = &scenario.mac.state.queue;
+    queue.len -= 1;
+    try std.testing.expectError(error.FifoLength, scenario.compare(.ok, .ok));
+    queue.len += 1;
+    std.mem.swap(@TypeOf(queue.fifo[0]), &queue.fifo[queue.index(0)], &queue.fifo[queue.index(1)]);
+    try std.testing.expectError(error.FifoOrder, scenario.compare(.ok, .ok));
+    std.mem.swap(@TypeOf(queue.fifo[0]), &queue.fifo[queue.index(0)], &queue.fifo[queue.index(1)]);
+    queue.len += 1;
+    queue.fifo[queue.index(2)] = queue.fifo[queue.index(1)];
+    try std.testing.expectError(error.FifoLength, scenario.compare(.ok, .ok));
+    queue.len -= 1;
+
+    scenario.mac.ack_count += 1;
+    try std.testing.expectError(error.AckCount, scenario.compare(.ok, .ok));
+    scenario.mac.ack_count -= 1;
+    scenario.mac.waiting_for_retirement = true;
+    scenario.mac.apply(&scenario.mac.state, &.{.{ .install_rx_dma = 0 }});
+    try std.testing.expectError(error.PrematureReuse, scenario.mac.validate_registers());
+}
+
+test "interleave/co-latched legacy ACK reports only the Pending bit that was sent" {
+    var scenario: Scenario = .{};
+    try scenario.setup(.R);
+    try scenario.step(null, &.{
+        packet(.read, &data_request, 11), latch(.read, .rx_end),
+        at(.read, .own_ack),              latch(.read, .our_ack),
+    });
+    try scenario.step(.{ .poll = .drain }, &.{});
+}
+
+test "interleave/each vendor abort reason through each entry point" {
+    // ESP-IDF v6.1.1 ieee802154_common_ll.h RX and TX abort enums.
+    const rx_codes = [_]u8{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 16, 17, 18, 19, 24, 25, 26, 255 };
+    const tx_codes = [_]u8{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 16, 17, 18, 19, 24, 25, 255 };
+    for (std.enums.values(Phase)) |phase| for (std.enums.values(Entry)) |entry| {
+        for (entry_calls(entry)) |call| {
+            for ([_]Latch{ .rx_abort, .tx_abort }) |bit| {
+                const codes: []const u8 = if (bit == .rx_abort) &rx_codes else &tx_codes;
+                for (codes) |code| {
+                    var scenario: Scenario = .{};
+                    try scenario.setup(phase);
+                    scenario.step(call, &.{reason(.mask, bit, code)}) catch |err| {
+                        std.debug.print("abort sweep {s}/{s}/{s}/{d}\n", .{
+                            @tagName(phase), @tagName(entry), @tagName(bit), code,
+                        });
+                        return err;
+                    };
+                }
+            }
+        }
+    };
+}
+
+test "interleave/foreground seals settle each producer's final boundary" {
+    for ([_]Call{ .sleep, .disable, .deinit }) |call| for ([_]Phase{ .R, .B, .A, .C, .T, .W, .M }) |phase| {
+        var scenario: Scenario = .{};
+        try scenario.setup(phase);
+        if (phase == .W and call == .deinit) try scenario.step(.{ .poll = .drain }, &.{});
+        const script: []const Input = switch (phase) {
+            .R, .B => &.{
+                packet(.status, &requesting, 11),  latch(.status, .rx_end),
+                at(.status, .own_ack),             latch(.status, .our_ack),
+                latch(.after_snapshot, .rx_abort),
+            },
+            .A => &.{ at(.status, .own_ack), latch(.status, .our_ack) },
+            .C, .T => &.{
+                at(.status, .tx_sfd),    latch(.status, .tx_sfd),   at(.status, .tx_end),              latch(.status, .tx_end),
+                peer(.status, &ack, 11), latch(.status, .peer_ack), latch(.after_snapshot, .tx_abort),
+            },
+            .W => &.{ peer(.status, &ack, 11), latch(.status, .peer_ack), latch(.after_snapshot, .tx_abort) },
+            .M => &.{
+                at(.status, .{ .measurement = .{ .peak = -19, .clear = true } }), latch(.status, .ed_end),
+                latch(.after_snapshot, .rx_abort),
+            },
+            else => unreachable,
+        };
+        try scenario.step(call, script);
+    };
+}
+
+fn retired_latch(point: Point, arm: u32, bit: Latch, code: u8) Input {
+    return at(point, .{ .visible = .{ .latch = bit, .arm = arm, .reason = code } });
+}
+
+test "retirement keeps sent for finished TX without a requested ACK" {
+    for ([_]bool{ false, true }) |chained| for ([_]bool{ false, true }) |requests_ack| {
+        var scenario: Scenario = .{};
+        try scenario.setup(.I);
+        try scenario.step(tx(if (requests_ack) &requesting else &data, 11, chained, 0), &.{});
+        try scenario.step(.disable, &.{
+            at(.status, .{ .stop_verified = false }), at(.status, .tx_end), latch(.snapshot, .tx_end),
+        });
+        const results = scenario.ideal.ledger();
+        try std.testing.expectEqual(@as(usize, 2), results.len);
+        try std.testing.expectEqual(@as(?u64, null), results[0].event.tx_started.timestamp_us);
+        try std.testing.expectEqual(if (requests_ack) Radio.TxStatus.no_ack else .sent, results[1].event.tx_done.status);
+        try std.testing.expectEqual(Radio.FaultReason.radio_timeout, scenario.ideal.sticky.reason.?);
+    };
+}
+
+test "RX publishes with the one-shot policy and settings pinned by its arm" {
+    const Path = enum { direct, ack, stop, fault };
+    for (std.enums.values(Path)) |path| {
+        var scenario: Scenario = .{};
+        try scenario.setup(.I);
+        try scenario.step(.{ .setting = .{ .idle = false } }, &.{});
+        try scenario.step(.{ .receive = 11 }, &.{});
+        try scenario.step(null, &.{at(.read, .rx_sfd)});
+        try scenario.step(.{ .setting = .{ .idle = true } }, &.{});
+        try scenario.step(.{ .setting = .{ .short = 2 } }, &.{});
+        switch (path) {
+            .direct => try scenario.step(null, &.{ packet(.read, &data, 11), latch(.read, .rx_end) }),
+            .ack => {
+                try scenario.step(null, &.{ packet(.read, &requesting, 11), latch(.read, .rx_end) });
+                try scenario.step(null, &.{ at(.read, .own_ack), latch(.read, .our_ack) });
+            },
+            .stop, .fault => try scenario.step(.sleep, &.{
+                at(.status, .{ .stop_verified = path == .stop }), packet(.status, &data, 11), latch(.snapshot, .rx_end),
+            }),
+        }
+        try std.testing.expectEqual(@as(usize, 1), scenario.ideal.ledger().len);
+        try std.testing.expectEqualSlices(u8, if (path == .ack) &requesting else &data, scenario.ideal.ledger()[0].event.rx.bytes);
+        try std.testing.expect(scenario.mac.state.explicit == null);
+        if (scenario.mac.state.data) |arm| try std.testing.expect(arm.request == null);
+    }
+}
+
+test "retirement keeps current evidence and reasons separate from retired producers" {
+    for ([_]bool{ false, true }) |verified| {
+        for ([_]Phase{ .R, .B, .C, .T, .W, .M }) |phase| {
+            var scenario: Scenario = .{};
+            try scenario.setup(phase);
+            switch (phase) {
+                .R, .B => for ([_]bool{ false, true }) |own_ack| {
+                    var receive = scenario;
+                    const former = receive.ideal.arm -% 1;
+                    const older = former -% 1;
+                    if (own_ack) {
+                        try receive.step(.disable, &.{
+                            at(.status, .{ .stop_verified = verified }),
+                            packet(.status, &requesting, 11),
+                            at(.status, .own_ack),
+                            latch(.snapshot, .rx_end),
+                            latch(.snapshot, .our_ack),
+                            reason(.snapshot, .rx_abort, 1),
+                            retired_latch(.snapshot, former, .rx_abort, 18),
+                            retired_latch(.snapshot, older, .rx_abort, 3),
+                        });
+                    } else try receive.step(.disable, &.{
+                        at(.status, .{ .stop_verified = verified }),    packet(.status, &data, 11),
+                        latch(.snapshot, .rx_end),                      retired_latch(.snapshot, former, .rx_abort, 3),
+                        retired_latch(.snapshot, older, .tx_abort, 25),
+                    });
+                },
+                .C, .T => try scenario.step(.disable, &.{
+                    at(.status, .{ .stop_verified = verified }), at(.status, .tx_end),        peer(.status, &ack, 11),
+                    latch(.snapshot, .tx_end),                   latch(.snapshot, .peer_ack), reason(.snapshot, .tx_abort, 17),
+                    retired_latch(.snapshot, 0, .tx_abort, 25),
+                }),
+                .W => try scenario.step(.disable, &.{
+                    at(.status, .{ .stop_verified = verified }), peer(.status, &ack, 11),
+                    latch(.snapshot, .peer_ack),                 reason(.snapshot, .tx_abort, 16),
+                    retired_latch(.snapshot, 0, .tx_abort, 7),
+                }),
+                .M => try scenario.step(.disable, &.{
+                    at(.status, .{ .stop_verified = verified }),
+                    at(.status, .{ .measurement = .{ .peak = -37, .clear = true } }),
+                    latch(.snapshot, .ed_end),
+                    reason(.snapshot, .rx_abort, 25),
+                    retired_latch(.snapshot, 0, .rx_abort, 24),
+                }),
+                else => unreachable,
+            }
+        }
+    }
+}
+
+test "standalone CCA and drained incoming ACK use their own STOP orders" {
+    for ([_]bool{ false, true }) |verified| for ([_]Call{ .sleep, .disable, .deinit }) |call| {
+        var cca: Scenario = .{};
+        try cca.setup(.I);
+        try cca.step(.cca, &.{});
+        try cca.step(call, &.{
+            at(.status, .{ .stop_verified = verified }),
+            at(.status, .{ .measurement = .{ .peak = -20, .clear = true } }),
+            latch(.snapshot, .ed_end),
+            retired_latch(.snapshot, 0, .rx_abort, 24),
+            retired_latch(.after_snapshot, 0, .ed_end, 0),
+        });
+
+        var receive: Scenario = .{};
+        try receive.setup(.A);
+        try receive.step(call, &.{
+            at(.status, .own_ack),                     at(.status, .{ .quiescent = false }),
+            latch(.snapshot, .our_ack),                retired_latch(.snapshot, 0, .rx_abort, 18),
+            at(.stop, .{ .stop_verified = verified }), retired_latch(.after_snapshot, 0, .our_ack, 0),
+        });
+    };
+}
+
+test "blocking wrappers return the model's completed operation after late evidence" {
+    const Wrapper = enum { rx, tx, scan, cca };
+    for (std.enums.values(Wrapper)) |kind| for ([_]Point{
+        .mask, .read, .after_read, .clear, .after_clear, .decision, .commit, .unmask,
+    }) |point| {
+        var scenario: Scenario = .{};
+        try scenario.setup(if (kind == .rx) .R else .I);
+        var model = scenario.ideal;
+        const submission: ?Call = switch (kind) {
+            .rx => null,
+            .tx => tx(&data, 11, false, 0),
+            .scan => .{ .scan = .{ .channel = 11, .duration = 500 } },
+            .cca => .cca,
+        };
+        if (submission) |call| {
+            try std.testing.expectEqual(.ok, try model.dispatch(call, &.{at(.mask, .{ .time = 200 })}));
+        }
+        const scripts = [_][]const Input{
+            &.{ packet(point, &data, 11), latch(point, .rx_end) },
+            &.{ at(point, .tx_end), latch(point, .tx_end) },
+            &.{ at(point, .{ .measurement = .{ .peak = -31, .clear = false } }), latch(point, .ed_end) },
+        };
+        const script = switch (kind) {
+            .rx => scripts[0],
+            .tx => scripts[1],
+            .scan, .cca => scripts[2],
+        };
+        model.now = if (kind == .rx) 100 else 200;
+        var expected: ?Radio.Event = null;
+        for (0..3) |poll_index| {
+            const clock = [_]Input{at(.mask, .{ .time = model.now + 100 })};
+            _ = try model.dispatch(.now_us, &clock);
+            const sampled = (try model.dispatch(.{ .poll = .preserve_fault }, if (poll_index == 0) script else &.{})).event;
+            if (sampled) |event| {
+                if (event == .tx_started) continue;
+                expected = event;
+                break;
+            }
+        }
+        const result = expected orelse return error.MissingModelWrapperResult;
+        var adapter = Blocking{ .case = &scenario, .first_poll = script };
+        const radio = Radio{ .ptr = &adapter, .vtable = &Blocking.vtable };
+        switch (kind) {
+            .rx => {
+                // Receive waits with the armed channel. The first wait sample
+                // checks its original budget before polling.
+                try std.testing.expectEqualDeep(result.rx, try radio.receive_blocking(500, null));
+            },
+            .tx => try std.testing.expectEqualDeep(result.tx_done, try radio.transmit_blocking(&submission.?.tx, 500, null)),
+            .scan => try std.testing.expectEqual(result.energy_scan_done, try radio.energy_scan_blocking(11, 500, 500, null)),
+            .cca => try std.testing.expectEqual(try result.cca_done, try radio.cca_blocking(500, null)),
+        }
+        if (adapter.failure) |err| return err;
+    };
+}
+
+test "physical and stale latch orders at the final guard and DMA launch" {
+    for ([_]Call{ .{ .receive = 12 }, tx(&data, 11, false, 0), .cca, .{ .scan = .{ .channel = 12, .duration = 500 } } }) |call| {
+        for ([_]bool{ false, true }) |own_ack| {
+            var scenario: Scenario = .{};
+            try scenario.setup(.R);
+            if (own_ack) {
+                try scenario.step(call, &.{
+                    packet(.guard, &requesting, 11),         latch(.guard, .rx_end),
+                    at(.guard, .own_ack),                    latch(.guard, .our_ack),
+                    retired_latch(.guard, 0, .rx_abort, 18),
+                });
+            } else try scenario.step(call, &.{
+                packet(.guard, &data, 11),              latch(.guard, .rx_end),
+                retired_latch(.guard, 0, .rx_abort, 3),
+            });
+        }
+    }
+    var rx: Scenario = .{};
+    try rx.setup(.I);
+    try rx.step(.{ .receive = 11 }, &.{
+        retired_latch(.reserve, 0xffffffff, .rx_abort, 3),
+        retired_latch(.dma, 0xffffffff, .tx_abort, 25),
+        at(.arm, .{ .time = 400 }),
+        packet(.arm, &data, 11),
+        latch(.arm, .rx_end),
+    });
+    try rx.step(null, &.{});
+
+    for ([_]bool{ false, true }) |chained| {
+        var sender: Scenario = .{};
+        try sender.setup(.I);
+        try sender.step(tx(&requesting, 11, chained, 0), &.{
+            retired_latch(.dma, 0xffffffff, .tx_abort, 25),
+            at(.arm, .{ .time = 450 }),
+            at(.arm, .tx_end),
+            latch(.arm, .tx_end),
+        });
+        try sender.step(null, &.{ peer(.read, &ack, 11), latch(.read, .peer_ack) });
+    }
+}
+
+test "fixture refuses final snapshot until the STOP status wait has returned" {
+    var fixture_mac: fixture.Mac = .{};
+    fixture_mac.apply(&fixture_mac.state, &.{.{ .stop = .tx }});
+    const early = fixture_mac.read(&fixture_mac.state, .final);
+    try std.testing.expectEqual(Radio.FaultReason.producer_revocation, early.failure.?);
+    try std.testing.expectError(error.ReadDuringStop, fixture_mac.validate_registers());
+}
+
+test "peer SFD survives W1C in software without holding the level IRQ" {
+    for ([_]Phase{ .C, .T }) |phase| {
+        var scenario: Scenario = .{};
+        try scenario.setup(phase);
+        try scenario.step(null, &.{
+            at(.read, .{ .time = 500 }),         latch(.read, .peer_sfd),
+            retired_latch(.read, 0, .rx_sfd, 0),
+        });
+        try std.testing.expect(!scenario.mac.latched.rx_sfd);
+        var w1c = false;
+        for (scenario.mac.trace[0..scenario.mac.trace_len]) |action| {
+            if (action == .clear and action.clear.contains(.rx_sfd)) w1c = true;
+        }
+        try std.testing.expect(w1c);
+        try scenario.step(null, &.{
+            at(.read, .{ .time = 750 }), at(.read, .tx_end),      latch(.read, .tx_end),
+            peer(.read, &ack, 11),       latch(.read, .peer_ack),
+        });
+        try std.testing.expectEqual(@as(?u64, 500), scenario.ideal.ledger()[1].event.tx_done.ack.?.timestamp_us);
+    }
+}
+
+test "the obligation comparison rejects wrong commands and reversed order" {
+    var scenario: Scenario = .{};
+    try scenario.setup(.R);
+    try scenario.step(.{ .receive = 12 }, &.{
+        retired_latch(.snapshot, 0, .rx_abort, 3),
+    });
+    const trace = scenario.mac.trace[0..scenario.mac.trace_len];
+    var stop: ?usize = null;
+    var fence: ?usize = null;
+    for (trace, 0..) |action, index| {
+        if (action == .stop) stop = index;
+        if (action == .fence) fence = index;
+    }
+    const command = stop orelse return error.MissingStop;
+    const barrier = fence orelse return error.MissingFence;
+    trace[command] = .{ .stop = .tx };
+    try std.testing.expectError(error.ObligationOrder, scenario.compare_actions(false));
+    trace[command] = .{ .stop = .rx };
+    std.mem.swap(reference.Obligation, &trace[command + 1], &trace[command + 2]);
+    try std.testing.expectError(error.ObligationOrder, scenario.compare_actions(false));
+    std.mem.swap(reference.Obligation, &trace[command + 1], &trace[command + 2]);
+    std.mem.swap(reference.Obligation, &trace[barrier - 1], &trace[barrier]);
+    try std.testing.expectError(error.ObligationOrder, scenario.compare_actions(false));
+}
+
+test "a completed immediate ACK retires its arm from every read and foreground call" {
+    const calls = [_]Call{
+        .sleep,                  .disable,                                         .deinit, .{ .receive = 12 }, .{ .setting = .{ .power = 7 } },
+        tx(&data, 13, false, 0), .{ .scan = .{ .channel = 14, .duration = 600 } }, .cca,
+    };
+    for (calls) |call| for ([_]Point{ .read, .decision, .guard }) |point| for ([_]bool{ false, true }) |verified| {
+        var scenario: Scenario = .{};
+        try scenario.setup(if (point == .guard) .R else .A);
+        var script: [7]Input = undefined;
+        var len: usize = 0;
+        if (point == .guard) {
+            script[0..2].* = .{ packet(point, &requesting, 11), latch(point, .rx_end) };
+            len = 2;
+        }
+        script[len..][0..5].* = .{
+            at(point, .own_ack),                         latch(point, .our_ack),
+            at(point, .{ .quiescent = false }),          at(.stop, .stop_abort),
+            at(.status, .{ .stop_verified = verified }),
+        };
+        try scenario.step(call, script[0 .. len + 5]);
+        var ack_stop = false;
+        for (scenario.mac.trace[0..scenario.mac.trace_len]) |action| if (action == .stop) {
+            try std.testing.expectEqual(.own_ack, action.stop);
+            ack_stop = true;
+            break;
+        };
+        try std.testing.expect(ack_stop);
+        try std.testing.expect(scenario.ideal.ledger()[0].event.rx.ack_sent);
+        try std.testing.expectEqual(if (verified) null else @as(?Radio.FaultReason, .radio_timeout), scenario.ideal.sticky.reason);
+    };
+}
+
+test "C6 interop trace retires RX with RX_STOP after ACK_TX_DONE" {
+    var scenario: Scenario = .{};
+    try scenario.setup(.R);
+    try scenario.step(null, &.{ at(.read, .rx_sfd), latch(.read, .rx_sfd) });
+    try scenario.step(null, &.{ packet(.read, &requesting, 11), latch(.read, .rx_end) });
+    for (scenario.mac.trace[0..scenario.mac.trace_len]) |action| {
+        if (action == .pending) break;
+    } else return error.MissingLegacyPendingWrite;
+
+    try scenario.step(null, &.{
+        at(.read, .{ .quiescent = false }), at(.read, .own_ack), latch(.read, .our_ack),
+        at(.stop, .stop_abort),
+    });
+    try std.testing.expectEqual(@as(u8, 1), scenario.mac.rx_reason);
+    try std.testing.expectEqual(@as(?Radio.FaultReason, null), scenario.mac.state.queue.fault.reason);
+    try std.testing.expectEqual(@as(usize, 1), scenario.ideal.ledger().len);
+    try std.testing.expect(scenario.ideal.ledger()[0].event.rx.ack_sent);
+}
+
+test "our ACK retires with either commanded STOP reason" {
+    for ([_]u8{ 1, 17 }) |code| for ([_]?u8{ null, 16, 18 }) |loss| {
+        var scenario: Scenario = .{};
+        try scenario.setup(.A);
+        const script: []const Input = if (loss) |why| &.{
+            at(.read, .{ .quiescent = false }), reason(.read, .rx_abort, why),
+            reason(.snapshot, .rx_abort, code),
+        } else &.{
+            at(.read, .{ .quiescent = false }), at(.read, .own_ack), latch(.read, .our_ack),
+            reason(.snapshot, .rx_abort, code),
+        };
+        try std.testing.expectEqual(.ok, try scenario.dispatch(.sleep, script));
+        try std.testing.expectEqual(@as(?Radio.FaultReason, null), scenario.ideal.sticky.reason);
+        try std.testing.expectEqual(@as(usize, 1), scenario.ideal.ledger().len);
+        try std.testing.expectEqual(loss == null, scenario.ideal.ledger()[0].event.rx.ack_sent);
+    };
+}
+
+test "successor RX evidence faults after preserving our ACK result" {
+    for ([_]Point{ .read, .stop }) |point| for ([_]Latch{ .rx_sfd, .rx_end }) |bit| {
+        for ([_]?u8{ null, 16, 18 }) |loss| {
+            var scenario: Scenario = .{};
+            try scenario.setup(.A);
+            const terminal: []const Input = if (loss) |why| &.{reason(.read, .rx_abort, why)} else &.{ at(.read, .own_ack), latch(.read, .our_ack) };
+            var script: [6]Input = undefined;
+            script[0] = at(.read, .{ .quiescent = false });
+            @memcpy(script[1..][0..terminal.len], terminal);
+            const after = 1 + terminal.len;
+            script[after..][0..2].* = .{
+                if (bit == .rx_end) packet(point, &data, 11) else at(point, .rx_sfd),
+                at(point, .{ .visible = .{ .latch = bit, .respect_mask = true } }),
+            };
+            const len = after + 2;
+            if (point == .stop) script[len] = at(.stop, .stop_abort);
+            try std.testing.expectEqual(reference.Reply{ .failure = error.Aborted }, try scenario.dispatch(
+                .sleep,
+                script[0 .. len + @intFromBool(point == .stop)],
+            ));
+            try std.testing.expectEqual(Radio.FaultReason.radio_timeout, scenario.ideal.sticky.reason);
+            try std.testing.expectEqual(@as(usize, 1), scenario.ideal.ledger().len);
+            try std.testing.expectEqual(loss == null and (point == .stop or bit == .rx_sfd), scenario.ideal.ledger()[0].event.rx.ack_sent);
+        }
+    };
+}
+
+test "a successor abort cannot replace the post-ACK timing fault" {
+    for ([_]Point{ .read, .stop }) |point| {
+        var scenario: Scenario = .{};
+        try scenario.setup(.A);
+        try std.testing.expectEqual(reference.Reply{ .failure = error.Aborted }, try scenario.dispatch(.sleep, &.{
+            at(.read, .{ .quiescent = false }), at(.read, .own_ack),                                                    latch(.read, .our_ack),
+            at(point, .rx_sfd),                 at(point, .{ .visible = .{ .latch = .rx_sfd, .respect_mask = true } }), reason(point, .rx_abort, 19),
+        }));
+        try std.testing.expectEqual(Radio.FaultReason.radio_timeout, scenario.ideal.sticky.reason);
+        try std.testing.expect(scenario.ideal.ledger()[0].event.rx.ack_sent);
+    }
+}
+
+test "ambiguous ACK terminals clear both flags on the successor timeout path" {
+    for ([_]u8{ 16, 18 }) |loss| for ([_]bool{ false, true }) |first_completed| {
+        for ([_]bool{ false, true }) |overwrite_loss| {
+            var scenario: Scenario = .{};
+            try scenario.setup(.R);
+            try scenario.step(null, &.{ packet(.read, &data_request, 11), latch(.read, .rx_end) });
+            try std.testing.expect(scenario.mac.acks[0].bytes[0] & 0x10 != 0);
+            const lost = reason(.read, .rx_abort, loss);
+            const done = [_]Input{ at(.read, .own_ack), latch(.read, .our_ack) };
+            const successor = [_]Input{
+                packet(.read, &requesting, 11),
+                at(.read, .{ .visible = .{ .latch = .rx_end, .respect_mask = true } }),
+            };
+            const terminals = if (first_completed) done ++ successor ++ .{lost} else .{lost} ++ successor ++ done;
+            const script = terminals ++ .{reason(.read, .rx_abort, 3)};
+            try std.testing.expectEqual(reference.Reply{ .failure = error.Aborted }, try scenario.dispatch(
+                .sleep,
+                script[0 .. terminals.len + @intFromBool(overwrite_loss)],
+            ));
+            try std.testing.expectEqual(Radio.FaultReason.radio_timeout, scenario.ideal.sticky.reason);
+            try std.testing.expectEqual(@as(usize, 2), scenario.mac.ack_count);
+            try std.testing.expectEqual(first_completed, scenario.mac.acks[0].done);
+            try std.testing.expectEqual(!first_completed, scenario.mac.acks[1].done);
+            try std.testing.expectEqual(@as(usize, 1), scenario.ideal.ledger().len);
+            const frame = scenario.ideal.ledger()[0].event.rx;
+            try std.testing.expectEqualSlices(u8, &data_request, frame.bytes);
+            try std.testing.expect(!frame.ack_sent and !frame.acked_with_frame_pending);
+        }
+    };
+}
+
+test "a new SFD before R or B settlement prevents publication of successor DMA" {
+    for ([_]Phase{ .R, .B }) |phase| for ([_]bool{ false, true }) |successor_finished| {
+        var scenario: Scenario = .{};
+        try scenario.setup(phase);
+        try scenario.step(null, &.{ at(.read, .rx_sfd), latch(.read, .rx_sfd) });
+        const script = [_]Input{
+            packet(.read, &requesting, 11), latch(.read, .rx_end),
+            at(.read, .own_ack),            latch(.read, .our_ack),
+            at(.read, .rx_sfd),             at(.read, .{ .visible = .{ .latch = .rx_sfd, .respect_mask = true } }),
+            packet(.read, &data, 11),       latch(.read, .rx_end),
+        };
+        try std.testing.expectEqual(reference.Reply{ .failure = error.Aborted }, try scenario.dispatch(
+            .sleep,
+            script[0..if (successor_finished) script.len else script.len - 2],
+        ));
+        try std.testing.expectEqual(Radio.FaultReason.radio_timeout, scenario.ideal.sticky.reason);
+        try std.testing.expectEqual(Radio.RxError.aborted, scenario.ideal.ledger()[0].event.rx_error);
+        for (scenario.ideal.ledger()) |result| try std.testing.expect(result.event != .rx);
+    };
+}
+
+test "RX_STOP settles ACK-eligible RX_DONE after overwriting ACK loss" {
+    for ([_]Phase{ .R, .B }) |phase| for ([_]u8{ 16, 18 }) |loss| {
+        var scenario: Scenario = .{};
+        try scenario.setup(phase);
+        try std.testing.expectEqual(.ok, try scenario.dispatch(.sleep, &.{
+            packet(.stop, &data_request, 11), latch(.stop, .rx_end),
+            reason(.stop, .rx_abort, loss),   at(.stop, .stop_abort),
+        }));
+        try std.testing.expectEqual(@as(u8, 1), scenario.mac.rx_reason);
+        try std.testing.expectEqual(@as(?Radio.FaultReason, null), scenario.ideal.sticky.reason);
+        const frame = scenario.ideal.ledger()[0].event.rx;
+        try std.testing.expectEqualSlices(u8, &data_request, frame.bytes);
+        try std.testing.expect(!frame.ack_sent and !frame.acked_with_frame_pending);
+    };
+}
+
+test "RX can launch autonomous ACK only between RX_START and retirement" {
+    var scenario: Scenario = .{};
+    try scenario.setup(.I);
+    try scenario.step(.{ .receive = 11 }, &.{packet(.dma, &requesting, 11)});
+    try std.testing.expectEqual(@as(usize, 0), scenario.mac.ack_count);
+    try scenario.step(.sleep, &.{packet(.snapshot, &requesting, 11)});
+    try std.testing.expectEqual(@as(usize, 0), scenario.mac.ack_count);
+    try scenario.step(.{ .receive = 11 }, &.{});
+    try scenario.step(null, &.{
+        at(.read, .{ .fault = .producer_revocation }),
+        packet(.commit, &requesting, 11),
+    });
+    try std.testing.expectEqual(@as(usize, 0), scenario.mac.ack_count);
+}
+
+test "post-ACK STOP budget includes IRQ entry allowance and the command write" {
+    for ([_]u64{ 127, 128 }) |elapsed| {
+        var scenario: Scenario = .{};
+        try scenario.setup(.A);
+        const expected: reference.Reply = if (elapsed == 128) .{ .failure = error.Aborted } else .ok;
+        try std.testing.expectEqual(expected, try scenario.dispatch(.sleep, &.{
+            at(.read, .{ .quiescent = false }), at(.read, .own_ack),    latch(.read, .our_ack),
+            at(.stop, .{ .time = elapsed }),    at(.stop, .stop_abort),
+        }));
+        try std.testing.expectEqual(if (elapsed == 128) @as(?Radio.FaultReason, .radio_timeout) else null, scenario.ideal.sticky.reason);
+        try std.testing.expect(scenario.ideal.ledger()[0].event.rx.ack_sent);
+    }
+}
+
+test "STOP abort follows the MAC producer at the command boundary" {
+    const Case = enum { rx, ack_in_progress, chained_cca, chained_tx, direct_tx, peer_rx };
+    for (std.enums.values(Case)) |substate| {
+        var scenario: Scenario = .{};
+        try scenario.setup(switch (substate) {
+            .rx, .ack_in_progress => .R,
+            .chained_cca, .chained_tx => .C,
+            .direct_tx, .peer_rx => .T,
+        });
+        const script: []const Input = switch (substate) {
+            .rx, .chained_cca, .direct_tx => &.{at(.stop, .stop_abort)},
+            .ack_in_progress => &.{
+                packet(.stop, &requesting, 11), latch(.stop, .rx_end), at(.stop, .stop_abort),
+            },
+            .chained_tx => &.{
+                at(.stop, .tx_sfd), latch(.stop, .tx_sfd), at(.stop, .stop_abort),
+            },
+            .peer_rx => &.{
+                at(.stop, .tx_end), at(.stop, .stop_abort), latch(.status, .tx_end),
+            },
+        };
+        try scenario.step(.sleep, script);
+        switch (substate) {
+            .rx => try std.testing.expectEqual(@as(u8, 1), scenario.mac.rx_reason),
+            .ack_in_progress => try std.testing.expectEqual(@as(u8, 17), scenario.mac.rx_reason),
+            .chained_cca, .chained_tx, .direct_tx => try std.testing.expectEqual(@as(u8, 17), scenario.mac.tx_reason),
+            .peer_rx => try std.testing.expectEqual(@as(u8, 1), scenario.mac.tx_reason),
+        }
+        try std.testing.expectEqual(@as(?Radio.FaultReason, null), scenario.ideal.sticky.reason);
+        if (substate == .ack_in_progress)
+            try std.testing.expect(!scenario.ideal.ledger()[0].event.rx.ack_sent);
+    }
+}
+
+test "STOP rejects abort reasons for unproven producer transitions" {
+    for ([_]Phase{ .A, .C, .T, .W }) |phase| {
+        var scenario: Scenario = .{};
+        try scenario.setup(phase);
+        const script: []const Input = switch (phase) {
+            .A => &.{
+                at(.read, .{ .quiescent = false }), at(.read, .own_ack), latch(.read, .our_ack),
+                reason(.snapshot, .rx_abort, 19),
+            },
+            .C, .T => &.{reason(.snapshot, .tx_abort, 1)},
+            .W => &.{reason(.snapshot, .tx_abort, 17)},
+            else => unreachable,
+        };
+        try scenario.step(.sleep, script);
+        try std.testing.expectEqual(Radio.FaultReason.producer_revocation, scenario.ideal.sticky.reason);
+        if (phase == .A) try std.testing.expect(scenario.ideal.ledger()[0].event.rx.ack_sent);
+    }
+}
+
+test "a terminal between process and event reads retains its producer through final abort classification" {
+    for ([_]Phase{ .R, .B, .A, .C, .T, .W, .M }) |phase| {
+        var scenario: Scenario = .{};
+        if (phase == .C or phase == .T) {
+            try scenario.setup(.I);
+            try scenario.step(tx(&data, 11, phase == .C, 0), &.{});
+        } else try scenario.setup(phase);
+        const point: Point = .before_events;
+        const completion: [2]Input = switch (phase) {
+            .R, .B => .{ packet(point, &data, 11), latch(point, .rx_end) },
+            .A => .{ at(point, .own_ack), latch(point, .our_ack) },
+            .C, .T => .{ at(point, .tx_end), latch(point, .tx_end) },
+            .W => .{ peer(point, &ack, 11), latch(point, .peer_ack) },
+            .M => .{
+                at(point, .{ .measurement = .{ .peak = -22, .clear = true } }), latch(point, .ed_end),
+            },
+            else => unreachable,
+        };
+        try scenario.step(.disable, &.{
+            at(if (phase == .A) .snapshot else .decision, .{ .quiescent = false }),
+            at(point, .{ .quiescent = true }),
+            completion[0],
+            completion[1],
+            // Move past the live read before injecting into the final one.
+            at(.snapshot, .{ .quiescent = true }),
+            reason(.before_events, .rx_abort, 31),
+        });
+        try std.testing.expectEqual(Radio.FaultReason.producer_revocation, scenario.ideal.sticky.reason);
+        try std.testing.expect(scenario.ideal.ledger().len != 0);
+    }
+}
+
+test "a rejected peer candidate uses the process sample taken before its latch" {
+    const wrong_dsn = [_]u8{ 2, 0, 99 };
+    for ([_]Phase{ .C, .T, .W }) |phase| {
+        var scenario: Scenario = .{};
+        try scenario.setup(phase);
+        var script: [6]Input = undefined;
+        script[0] = at(.read, .{ .peer_active = true });
+        script[1] = at(.before_events, .{ .peer_active = false });
+        var len: usize = 2;
+        if (phase != .W) {
+            script[len..][0..2].* = .{ at(.before_events, .tx_end), latch(.before_events, .tx_end) };
+            len += 2;
+        }
+        script[len..][0..2].* = .{ peer(.before_events, &wrong_dsn, 11), latch(.before_events, .peer_ack) };
+        try scenario.step(null, script[0 .. len + 2]);
+        try std.testing.expectEqual(Phase.W, scenario.ideal.phase());
+        try std.testing.expectEqual(@as(usize, 1), scenario.ideal.ledger().len);
+        try scenario.step(null, &.{ peer(.before_events, &ack, 11), latch(.before_events, .peer_ack) });
+        try std.testing.expectEqual(Radio.TxStatus.acked, scenario.ideal.ledger()[1].event.tx_done.status);
+    }
+}
+
+test "renewing a response arm after cutoff keeps the wave on its original lease" {
+    for ([_]bool{ false, true }) |ack_owned| {
+        var scenario: Scenario = .{};
+        try start_response(&scenario);
+        const arm = scenario.ideal.arm;
+        if (ack_owned) {
+            try scenario.step(null, &.{ packet(.read, &requesting, 12), latch(.read, .rx_end) });
+        } else try scenario.step(null, &.{ at(.read, .rx_sfd), latch(.read, .rx_sfd) });
+
+        const renewed = try scenario.dispatch(.{ .receive = 12 }, &.{latch(.decision, .deadline)});
+        try std.testing.expectEqual(.ok, renewed);
+        try std.testing.expectEqual(arm, scenario.ideal.arm);
+        try std.testing.expectEqual(@as(?u32, null), scenario.mac.state.data.?.request);
+        if (ack_owned) {
+            try scenario.step(null, &.{ at(.read, .own_ack), latch(.read, .our_ack) });
+        } else try scenario.step(null, &.{ packet(.read, &data, 12), latch(.read, .rx_end) });
+        try std.testing.expectEqual(scenario.mac.state.explicit.?.sequence, scenario.mac.state.data.?.request.?);
+    }
+}
+
+test "final snapshot classifies failed CCA, measurement STOP and invalid abort before timeout" {
+    var chained: Scenario = .{};
+    try chained.setup(.C);
+    try chained.step(.sleep, &.{reason(.snapshot, .tx_abort, 24)});
+    try std.testing.expectEqual(Radio.TxStatus.failed, chained.ideal.ledger()[0].event.tx_done.status);
+
+    for ([_]Call{ .cca, .{ .scan = .{ .channel = 18, .duration = 240 } } }) |operation| {
+        var measure: Scenario = .{};
+        try measure.setup(.I);
+        try measure.step(operation, &.{});
+        try measure.step(.sleep, &.{reason(.snapshot, .rx_abort, 25)});
+    }
+
+    for ([_]Phase{ .R, .B, .A, .C, .T, .W, .M }) |phase| {
+        var scenario: Scenario = .{};
+        try scenario.setup(phase);
+        if (phase == .A) {
+            try scenario.step(.disable, &.{
+                at(.read, .own_ack),                      latch(.read, .our_ack),            at(.read, .{ .quiescent = false }),
+                at(.status, .{ .stop_verified = false }), reason(.snapshot, .rx_abort, 255),
+            });
+        } else {
+            const bit: Latch = switch (phase) {
+                .C, .T, .W => .tx_abort,
+                else => .rx_abort,
+            };
+            try scenario.step(.disable, &.{ at(.status, .{ .stop_verified = false }), reason(.snapshot, bit, 255) });
+        }
+        try std.testing.expectEqual(Radio.FaultReason.producer_revocation, scenario.ideal.sticky.reason.?);
+    }
+}
+
+test "reinstall initializes a fresh handle after nondefault settings and DMA history" {
+    var scenario: Scenario = .{};
+    try scenario.setup(.I);
+    try scenario.step(.{ .setting = .{ .power = 9 } }, &.{});
+    try scenario.step(.{ .setting = .{ .threshold = -62 } }, &.{});
+    try scenario.step(.{ .setting = .{ .match_enabled = true } }, &.{});
+    try scenario.step(.{ .setting = .{ .add = .{ .short = 3 } } }, &.{});
+    try scenario.step(.{ .receive = 19 }, &.{});
+    try scenario.step(null, &.{ packet(.read, &requesting, 19), latch(.read, .rx_end) });
+    try scenario.step(null, &.{ at(.read, .own_ack), latch(.read, .our_ack) });
+    try scenario.step(.{ .poll = .drain }, &.{});
+    try scenario.step(.deinit, &.{});
+    try scenario.step(.{ .init = true }, &.{});
+    try scenario.step(.get_power, &.{});
+    try scenario.step(.get_threshold, &.{});
+    try scenario.step(.{ .enable = true }, &.{});
+    try scenario.step(.{ .setting = .{ .idle = true } }, &.{});
+    try std.testing.expectEqual(@as(u8, 11), scenario.ideal.channel);
+    try std.testing.expectEqual(@as(u8, 0), scenario.mac.dma_rx.?);
+}
+
+test "operation reservation and both ACK DMA bindings are checked at their boundary" {
+    for ([_]Call{ tx(&requesting, 18, false, 0), .cca, .{ .scan = .{ .channel = 20, .duration = 900 } } }) |call| {
+        var scenario: Scenario = .{};
+        try scenario.setup(.I);
+        if (call == .tx) {
+            try scenario.step(call, &.{
+                retired_latch(.reserve, 0xffffffff, .rx_abort, 3),
+                retired_latch(.peer_dma, 0xffffffff, .peer_ack, 0),
+            });
+        } else try scenario.step(call, &.{retired_latch(.reserve, 0xffffffff, .ed_end, 0)});
+    }
+    const enhanced = [_]u8{ 0x21, 0x28, 7, 0x34, 0x12, 1, 0 };
+    var incoming: Scenario = .{};
+    try incoming.setup(.R);
+    try incoming.step(null, &.{
+        packet(.read, &enhanced, 11),                       latch(.read, .rx_end),
+        retired_latch(.ack_dma, 0xffffffff, .rx_abort, 19),
+    });
+    try incoming.step(null, &.{ at(.read, .own_ack), latch(.read, .our_ack) });
+}
+
+fn expect_tx_launch(scenario: *const Scenario, expected: reference.TxLaunch) !void {
+    var launches: usize = 0;
+    for (scenario.ideal.actions()) |action| {
+        if (action != .arm_tx) continue;
+        try std.testing.expectEqual(expected, action.arm_tx);
+        launches += 1;
+    }
+    // Scenario also compares the reducer's programmed action with this obligation.
+    try std.testing.expectEqual(@as(usize, 1), launches);
+}
+
+test "TX admission pins every launch field through backoff, reassessment and ACK retry" {
+    const enhanced = [_]u8{ 0x21, 0x28, 7, 0x34, 0x12, 1, 0 };
+    for ([_][]const u8{ &data, &requesting, &enhanced }, [_]u32{ 0, 864, 4512 }) |bytes, wait| {
+        for ([_]bool{ false, true }) |chained| {
+            var scenario: Scenario = .{};
+            try scenario.setup(.I);
+            try scenario.step(.{ .setting = .{ .threshold = -67 } }, &.{});
+            try scenario.step(.{ .setting = .{ .power = 9 } }, &.{});
+            var request = tx(bytes, 18, chained, if (chained) 2 else 0);
+            request.tx.max_frame_retries = 1;
+            if (wait == 4512) request.tx.tx_power = -3;
+            const expected: reference.TxLaunch = .{
+                .chained = chained,
+                .channel = 18,
+                .power = request.tx.tx_power orelse 9,
+                .threshold = -67,
+                .cca_mode = .energy,
+                .ack_wait_us = wait,
+            };
+            try scenario.step(request, &.{});
+            if (chained) {
+                try scenario.step(.{ .setting = .{ .threshold = -80 } }, &.{});
+                try scenario.step(.{ .setting = .{ .power = 3 } }, &.{});
+                try scenario.step(null, &.{latch(.read, .deadline)});
+            }
+            try expect_tx_launch(&scenario, expected);
+            if (chained) {
+                try scenario.step(null, &.{reason(.read, .tx_abort, 25)});
+                try scenario.step(.{ .setting = .{ .threshold = -84 } }, &.{});
+                try scenario.step(.{ .setting = .{ .power = 6 } }, &.{});
+                try scenario.step(null, &.{latch(.read, .deadline)});
+                try expect_tx_launch(&scenario, expected);
+            }
+            if (wait != 0) {
+                try scenario.step(.{ .setting = .{ .threshold = -90 } }, &.{});
+                try scenario.step(null, &.{ at(.read, .tx_end), latch(.read, .tx_end), reason(.read, .tx_abort, 16) });
+                if (chained) {
+                    try scenario.step(.{ .setting = .{ .power = 0 } }, &.{});
+                    try scenario.step(.{ .setting = .{ .threshold = -94 } }, &.{});
+                    try scenario.step(null, &.{latch(.read, .deadline)});
+                }
+                try expect_tx_launch(&scenario, expected);
+            }
+        }
+    }
+}
+
+test "mutation detection / removed event masks" {
+    for ([_]Call{ .{ .receive = 12 }, tx(&requesting, 15, true, 0), .cca }) |call| {
+        var scenario: Scenario = .{};
+        try scenario.setup(.I);
+        scenario.mac.launch_mutation = .omit_event_masks;
+        try std.testing.expectError(error.MissingEventRoute, scenario.dispatch(call, &.{}));
+    }
+}
+
+fn reject_launch_mutation(mutation: fixture.LaunchMutation, call: Call) !void {
+    var scenario: Scenario = .{};
+    try scenario.setup(.I);
+    try scenario.step(.{ .setting = .{ .power = 9 } }, &.{});
+    try scenario.step(.{ .setting = .{ .threshold = -67 } }, &.{});
+    _ = try scenario.ideal.dispatch(call, &.{});
+    scenario.mac.launch_mutation = mutation;
+    _ = try scenario.mac.dispatch(call, &.{});
+    try std.testing.expectError(error.ObligationOrder, scenario.compare_actions(false));
+}
+
+test "mutation detection / zero TX power" {
+    try reject_launch_mutation(.zero_tx_power, tx(&requesting, 15, true, 0));
+    var request = tx(&requesting, 16, false, 0);
+    request.tx.tx_power = -5;
+    try reject_launch_mutation(.zero_tx_power, request);
+}
+
+test "mutation detection / disabled peer ACK wait" {
+    try reject_launch_mutation(.disable_ack_wait, tx(&requesting, 11, false, 0));
+    const enhanced = [_]u8{ 0x21, 0x28, 7, 0x34, 0x12, 1, 0 };
+    try reject_launch_mutation(.disable_ack_wait, tx(&enhanced, 12, true, 0));
+}
+
+test "mutation detection / one microsecond measurement without CCA or threshold" {
+    try reject_launch_mutation(.corrupt_measurement, .cca);
+    try reject_launch_mutation(.corrupt_measurement, .{ .scan = .{ .channel = 21, .duration = 1750 } });
+}
+
+test "fresh and stale completion orders after commit and unmask" {
+    for ([_]Point{ .commit, .unmask }) |point| {
+        for ([_]bool{ false, true }) |chained| {
+            var scenario: Scenario = .{};
+            try scenario.setup(.R);
+            try scenario.step(tx(&requesting, 11, chained, 0), &.{
+                retired_latch(point, 1, .tx_abort, 25),
+                at(point, .tx_sfd),
+                latch(point, .tx_sfd),
+                at(point, .tx_end),
+                latch(point, .tx_end),
+                peer(point, &ack, 11),
+                latch(point, .peer_ack),
+            });
+            try scenario.step(null, &.{});
+        }
+        for ([_]bool{ false, true }) |ack_requested| {
+            var scenario: Scenario = .{};
+            try scenario.setup(.R);
+            try scenario.step(.{ .receive = 12 }, &.{
+                retired_latch(point, 1, .rx_abort, 3),
+                at(point, .rx_sfd),
+                latch(point, .rx_sfd),
+                packet(point, if (ack_requested) &requesting else &data, 12),
+                latch(point, .rx_end),
+            });
+            try scenario.step(null, &.{});
+            if (ack_requested) {
+                try scenario.step(.{ .enable = true }, &.{ at(point, .own_ack), latch(point, .our_ack) });
+                try scenario.step(null, &.{});
+            }
+        }
+        for ([_]Call{ .cca, .{ .scan = .{ .channel = 18, .duration = 400 } } }) |measure| {
+            var scenario: Scenario = .{};
+            try scenario.setup(.R);
+            try scenario.step(measure, &.{
+                retired_latch(point, 1, .rx_abort, 24),
+                at(point, .{ .measurement = .{ .peak = -34, .clear = true } }),
+                latch(point, .ed_end),
+            });
+            try scenario.step(null, &.{});
+        }
+    }
+}
+
+test "only a peer DMA completion inside the configured ACK wait can match" {
+    const enhanced_request = [_]u8{ 0x21, 0x28, 7, 0x34, 0x12, 1, 0 };
+    const enhanced_reply = [_]u8{ 2, 0x20, 7 };
+    for ([_]bool{ false, true }) |enhanced| for ([_]bool{ false, true }) |late| {
+        var scenario: Scenario = .{};
+        try scenario.setup(.I);
+        try scenario.step(tx(if (enhanced) &enhanced_request else &requesting, 11, false, 0), &.{});
+        try scenario.step(null, &.{
+            at(.read, .{ .time = 450 }), at(.read, .tx_end), latch(.read, .tx_end),
+        });
+        const wait: u64 = if (enhanced) 4512 else 864;
+        try scenario.step(null, &.{
+            at(.read, .{ .time = 450 + wait + @intFromBool(late) }),
+            peer(.read, if (enhanced) &enhanced_reply else &ack, 11),
+            latch(.read, .peer_ack),
+            reason(.read, .tx_abort, 16),
+        });
+        try std.testing.expectEqual(if (late) Radio.TxStatus.no_ack else .acked, scenario.ideal.ledger()[1].event.tx_done.status);
+    };
+}
+
+test "busy C and T terminals retire the peer producer after co-latched TX_DONE" {
+    const Outcome = enum { matching_ack, timeout, rejected_candidate };
+    const wrong_dsn = [_]u8{ 2, 0, 99 };
+    for ([_]Phase{ .C, .T }) |phase| for ([_]Point{ .read, .decision }) |point| {
+        for ([_]Call{ .sleep, .disable, .deinit }) |call| for (std.enums.values(Outcome)) |outcome| {
+            for ([_]bool{ false, true }) |verified| {
+                var scenario: Scenario = .{};
+                try scenario.setup(phase);
+                const completion: []const Input = switch (outcome) {
+                    .matching_ack => &.{ peer(point, &ack, 11), latch(point, .peer_ack) },
+                    .timeout => &.{reason(point, .tx_abort, 16)},
+                    .rejected_candidate => &.{
+                        peer(point, &wrong_dsn, 11),          latch(point, .peer_ack),
+                        at(point, .{ .peer_active = false }),
+                    },
+                };
+                var script: [8]Input = undefined;
+                script[0..3].* = .{
+                    at(point, .tx_end), latch(point, .tx_end), at(point, .{ .quiescent = false }),
+                };
+                @memcpy(script[3..][0..completion.len], completion);
+                const end = 3 + completion.len;
+                script[end..][0..2].* = .{
+                    at(.status, .{ .stop_verified = verified }),
+                    reason(.snapshot, .tx_abort, 1), // Commanded RX_ACK_STOP.
+                };
+                const reply = try scenario.dispatch(call, script[0 .. end + 2]);
+                const expected_status: Radio.TxStatus = if (outcome == .matching_ack) .acked else .no_ack;
+                try std.testing.expectEqual(expected_status, scenario.ideal.ledger()[1].event.tx_done.status);
+                try std.testing.expectEqual(if (verified) null else @as(?Radio.FaultReason, .radio_timeout), scenario.ideal.sticky.reason);
+                const expected_reply: reference.Reply = if (verified)
+                    if (call == .deinit) .{ .failure = error.Busy } else .ok
+                else
+                    .{ .failure = if (call == .sleep) error.Aborted else error.HardwareFault };
+                try std.testing.expectEqual(expected_reply, reply);
+                var stops: usize = 0;
+                for (scenario.mac.trace[0..scenario.mac.trace_len]) |action| {
+                    if (action != .stop) continue;
+                    try std.testing.expectEqual(reference.Stop.peer, action.stop);
+                    stops += 1;
+                }
+                try std.testing.expectEqual(@as(usize, 1), stops);
+            }
+        };
+    };
+}
+
+test "busy non-ACK TX and chained CCA retire their last actual producer" {
+    for ([_]bool{ false, true }) |chained| {
+        var scenario: Scenario = .{};
+        try scenario.setup(.I);
+        try scenario.step(tx(&data, 11, chained, 0), &.{});
+        try scenario.step(.sleep, &.{
+            at(.read, .tx_end),               latch(.read, .tx_end), at(.read, .{ .quiescent = false }),
+            reason(.snapshot, .tx_abort, 17),
+        });
+        try std.testing.expectEqual(Radio.TxStatus.sent, scenario.ideal.ledger()[1].event.tx_done.status);
+        for (scenario.mac.trace[0..scenario.mac.trace_len]) |action| {
+            if (action == .stop) try std.testing.expectEqual(reference.Stop.tx, action.stop);
+        }
+    }
+    for ([_]u8{ 24, 25 }) |abort_reason| {
+        var scenario: Scenario = .{};
+        try scenario.setup(.C);
+        try scenario.step(.sleep, &.{
+            reason(.read, .tx_abort, abort_reason), at(.read, .{ .quiescent = false }),
+        });
+        for (scenario.mac.trace[0..scenario.mac.trace_len]) |action| {
+            if (action == .stop) try std.testing.expectEqual(reference.Stop.cca_tx, action.stop);
+        }
+    }
+}
+
+test "sender RX_ABORT precedes every companion in the phase event table" {
+    const Companion = enum {
+        tx_sfd,
+        tx_end,
+        tx_end_with_ack,
+        peer_sfd,
+        peer_ack,
+        cca_failed,
+        cca_busy,
+        tx_stop,
+        ack_timeout,
+        rx_end,
+        own_ack,
+        ed_end,
+        deadline,
+        watchdog,
+        wake,
+    };
+    for ([_]Phase{ .C, .T, .W }) |phase| for (std.enums.values(Companion)) |event| {
+        // C/T include the automatic peer-receive routes. Even impossible
+        // ordered pairs can be present together on a masked snapshot.
+        for ([_]Point{ .read, .decision, .snapshot }) |point| {
+            var scenario: Scenario = .{};
+            if (phase != .W and event == .tx_end) {
+                try scenario.setup(.I);
+                try scenario.step(tx(&data, 11, phase == .C, 0), &.{});
+            } else try scenario.setup(phase);
+            const companion: []const Input = switch (event) {
+                .tx_sfd => &.{ at(point, .tx_sfd), latch(point, .tx_sfd) },
+                .tx_end, .tx_end_with_ack => &.{ at(point, .tx_end), latch(point, .tx_end) },
+                .peer_sfd => &.{latch(point, .peer_sfd)},
+                .peer_ack => &.{ peer(point, &ack, 11), latch(point, .peer_ack) },
+                .cca_failed => &.{reason(point, .tx_abort, 24)},
+                .cca_busy => &.{reason(point, .tx_abort, 25)},
+                .tx_stop => &.{reason(point, .tx_abort, 17)},
+                .ack_timeout => &.{reason(point, .tx_abort, 16)},
+                .rx_end => &.{latch(point, .rx_end)},
+                .own_ack => &.{latch(point, .our_ack)},
+                .ed_end => &.{latch(point, .ed_end)},
+                .deadline => &.{latch(point, .deadline)},
+                .watchdog => &.{latch(point, .watchdog)},
+                .wake => &.{latch(point, .wake)},
+            };
+            var inputs: [3]Input = undefined;
+            @memcpy(inputs[0..companion.len], companion);
+            inputs[companion.len] = reason(point, .rx_abort, 1);
+            try scenario.step(if (point == .read) null else .sleep, inputs[0 .. companion.len + 1]);
+            try std.testing.expectEqual(Radio.FaultReason.producer_revocation, scenario.ideal.sticky.reason);
+            const ledger = scenario.ideal.ledger();
+            const started = phase == .W or event == .tx_sfd or event == .tx_end or event == .tx_end_with_ack;
+            if (started) try std.testing.expectEqual(.tx_started, std.meta.activeTag(ledger[0].event));
+            try std.testing.expectEqual(if (phase == .W or event == .tx_end_with_ack) Radio.TxStatus.no_ack else .failed, ledger[@intFromBool(started)].event.tx_done.status);
+        }
+    };
+}
+
+test "final RX_ABORT faults against a retired sender while preserving published results" {
+    for ([_]Phase{ .C, .T, .W }) |phase| for ([_]Point{ .read, .decision }) |point| {
+        var scenario: Scenario = .{};
+        switch (phase) {
+            .T => {
+                try scenario.setup(.I);
+                try scenario.step(tx(&data, 11, false, 0), &.{});
+            },
+            else => try scenario.setup(phase),
+        }
+        const completion: [2]Input = switch (phase) {
+            .C => .{ reason(point, .tx_abort, 24), at(point, .{ .quiescent = false }) },
+            .T => .{ at(point, .tx_end), latch(point, .tx_end) },
+            .W => .{ peer(point, &ack, 11), latch(point, .peer_ack) },
+            else => unreachable,
+        };
+        const tx_abort: u8 = if (phase == .W) 1 else 17;
+        const script = [_]Input{
+            completion[0],                          completion[1],                   at(point, .{ .quiescent = false }),
+            reason(.snapshot, .tx_abort, tx_abort), reason(.snapshot, .rx_abort, 1),
+        };
+        try scenario.step(.disable, &script);
+        try std.testing.expectEqual(Radio.FaultReason.producer_revocation, scenario.ideal.sticky.reason);
+        const expected: Radio.TxStatus = switch (phase) {
+            .C => .failed,
+            .T => .sent,
+            .W => .acked,
+            else => unreachable,
+        };
+        try std.testing.expectEqual(expected, scenario.ideal.ledger()[@intFromBool(phase != .C)].event.tx_done.status);
+    };
+}
+
+test "final ED and CCA settlement precedes stale clear or fault recovery" {
+    const Terminal = enum { absent, stop_abort, done, coex_abort };
+    const scan: Call = .{ .scan = .{ .channel = 18, .duration = 450 } };
+    for ([_]Call{ .cca, scan }) |operation| for ([_]Call{ .sleep, .disable, .deinit }) |call| {
+        for (std.enums.values(Terminal)) |terminal| for ([_]bool{ false, true }) |verified| {
+            var scenario: Scenario = .{};
+            try scenario.setup(.I);
+            try scenario.step(operation, &.{});
+            var script: [5]Input = undefined;
+            script[0] = at(.status, .{ .stop_verified = verified });
+            var len: usize = 1;
+            switch (terminal) {
+                .absent => {},
+                .stop_abort, .coex_abort => {
+                    script[len] = reason(.snapshot, .rx_abort, if (terminal == .stop_abort) 25 else 26);
+                    len += 1;
+                },
+                .done => {
+                    script[len..][0..2].* = .{
+                        at(.status, .{ .measurement = .{ .peak = -35, .clear = true } }),
+                        latch(.snapshot, .ed_end),
+                    };
+                    len += 2;
+                },
+            }
+            // A post-snapshot terminal is stale. In the verified path the
+            // stale-clear checkpoint observes the result already published.
+            script[len] = retired_latch(.after_snapshot, 0, .ed_end, 0);
+            len += 1;
+            if (verified) {
+                script[len] = retired_latch(.stale_clear, 0, .rx_abort, 25);
+                len += 1;
+            }
+            try scenario.step(call, script[0..len]);
+            const result = scenario.ideal.ledger()[0].event;
+            if (terminal == .done) {
+                if (operation == .cca) try std.testing.expect(try result.cca_done) else try std.testing.expectEqual(@as(i8, -35), result.energy_scan_done);
+            } else {
+                if (operation == .cca) try std.testing.expectError(error.Aborted, result.cca_done) else try std.testing.expectEqual(error.Aborted, result.energy_scan_failed);
+            }
+            const trace = scenario.mac.trace[0..scenario.mac.trace_len];
+            var published = false;
+            for (trace) |action| switch (action) {
+                .publish_result => published = true,
+                .stale_clear, .reset, .isolate => try std.testing.expect(published),
+                else => {},
+            };
+            try std.testing.expect(published);
+        };
+    };
+}
+
+test "STOP rejects a completed invalid frame without publishing an RX abort" {
+    const invalid = [_]reference.Frame{
+        .{ .bytes = &data, .channel = 11, .crc = false },
+        .{ .bytes = &.{ 1, 8, 7, 0x34, 0x12, 2, 0 }, .channel = 11 },
+        .{ .bytes = &.{ 1, 8, 7 }, .channel = 11 },
+    };
+    for ([_]Phase{ .R, .B }) |phase| for (invalid) |frame| {
+        for ([_]bool{ false, true }) |verified| for ([_]bool{ false, true }) |unknown_abort| {
+            var scenario: Scenario = .{};
+            try scenario.setup(phase);
+            try scenario.step(null, &.{ at(.read, .rx_sfd), latch(.read, .rx_sfd) });
+            var script = [_]Input{
+                at(.status, .{ .stop_verified = verified }),
+                at(.status, .{ .reset_verified = false }),
+                at(.status, .{ .rx_end = frame }),
+                latch(.snapshot, .rx_end),
+                reason(.snapshot, .rx_abort, 255),
+            };
+            try scenario.step(.sleep, script[0 .. script.len - @intFromBool(!unknown_abort)]);
+            for (scenario.ideal.ledger()) |result| {
+                try std.testing.expect(result.event != .rx and result.event != .rx_error);
+            }
+            const fault: ?Radio.FaultReason = if (unknown_abort) .producer_revocation else if (!verified) .radio_timeout else null;
+            try std.testing.expectEqual(fault, scenario.ideal.sticky.reason);
+        };
+    };
+}
+
+test "STOP publishes the sender terminal before stale clear or recovery" {
+    const wrong_ack = [_]u8{ 2, 0, 99 };
+    for ([_]Phase{ .C, .T, .W }) |phase| for ([_]bool{ false, true }) |verified| {
+        for ([_]bool{ false, true }) |candidate| {
+            var scenario: Scenario = .{};
+            try scenario.setup(phase);
+            var script: [7]Input = undefined;
+            var len: usize = 0;
+            script[len] = at(.status, .{ .stop_verified = verified });
+            len += 1;
+            if (phase != .W) {
+                script[len..][0..2].* = .{ at(.status, .tx_end), latch(.status, .tx_end) };
+                len += 2;
+            }
+            if (candidate) {
+                script[len..][0..2].* = .{ peer(.status, &wrong_ack, 11), latch(.status, .peer_ack) };
+                len += 2;
+            }
+            script[len] = retired_latch(.after_snapshot, 0, .tx_abort, 16);
+            len += 1;
+            if (verified) {
+                script[len] = retired_latch(.stale_clear, 0, .peer_ack, 0);
+                len += 1;
+            }
+            try scenario.step(.sleep, script[0..len]);
+            try std.testing.expectEqual(Radio.TxStatus.no_ack, scenario.ideal.ledger()[1].event.tx_done.status);
+            var published = false;
+            for (scenario.mac.trace[0..scenario.mac.trace_len]) |action| switch (action) {
+                .publish_result => |which| published = published or which == .tx_done,
+                .stale_clear, .reset, .isolate => try std.testing.expect(published),
+                else => {},
+            };
+            try std.testing.expect(published);
+        }
+    };
+}
+
+test "chained CCA abort conflicts with current or remembered TX status" {
+    for ([_]u8{ 24, 25 }) |code| for ([_]Point{ .read, .decision, .snapshot }) |point| {
+        for ([_]bool{ false, true }) |remembered| for ([_]bool{ false, true }) |sfd| {
+            var scenario: Scenario = .{};
+            try scenario.setup(.C);
+            if (remembered) try scenario.step(null, &.{at(.read, .tx_sfd)});
+            const script = [_]Input{
+                at(point, if (remembered) .tx_off_air else .tx_sfd),
+                reason(point, .tx_abort, code),
+                latch(point, .tx_sfd),
+            };
+            try scenario.step(if (point == .read) null else .sleep, script[0 .. script.len - @intFromBool(!sfd)]);
+            try std.testing.expectEqual(Radio.FaultReason.producer_revocation, scenario.ideal.sticky.reason);
+            try std.testing.expectEqual(Radio.TxStatus.failed, scenario.ideal.ledger()[1].event.tx_done.status);
+        };
+    };
+}
+
+test "CCA outcomes wait for the final evidence and verified retirement" {
+    const Late = enum { none, tx_sfd, tx_end, peer_sfd, peer_ack, tx_status };
+    for ([_]u8{ 24, 25 }) |code| for ([_]u8{ 0, 2 }) |backoffs| {
+        for ([_]Point{ .read, .decision }) |first| for (std.enums.values(Late)) |late| {
+            for ([_]bool{ true, false }) |verified| {
+                var scenario: Scenario = .{};
+                try scenario.setup(.I);
+                try scenario.step(tx(&requesting, 11, true, backoffs), &.{});
+                if (backoffs != 0) try scenario.step(null, &.{latch(.read, .deadline)});
+                const evidence: []const Input = switch (late) {
+                    .none => &.{},
+                    .tx_sfd => &.{ at(.snapshot, .tx_sfd), latch(.snapshot, .tx_sfd) },
+                    .tx_end => &.{ at(.snapshot, .tx_end), latch(.snapshot, .tx_end) },
+                    .peer_sfd => &.{latch(.snapshot, .peer_sfd)},
+                    .peer_ack => &.{latch(.snapshot, .peer_ack)},
+                    .tx_status => &.{at(.snapshot, .tx_sfd)},
+                };
+                var inputs: [6]Input = undefined;
+                inputs[0..4].* = .{
+                    at(first, .{ .quiescent = false }),         reason(.before_events, .tx_abort, code),
+                    at(.before_events, .{ .quiescent = true }), at(.status, .{ .stop_verified = verified }),
+                };
+                @memcpy(inputs[4..][0..evidence.len], evidence);
+                try scenario.step(if (first == .read) null else .{ .setting = .{ .threshold = -78 } }, inputs[0 .. 4 + evidence.len]);
+
+                var snapshot = false;
+                for (scenario.ideal.actions()) |action| switch (action) {
+                    .snapshot => snapshot = true,
+                    .slot, .publish_result => try std.testing.expect(snapshot),
+                    else => {},
+                };
+                try std.testing.expect(snapshot);
+                const fault: ?Radio.FaultReason = if (late != .none) .producer_revocation else if (!verified) .radio_timeout else null;
+                try std.testing.expectEqual(fault, scenario.ideal.sticky.reason);
+                const starts = late == .tx_sfd or late == .tx_end or late == .tx_status;
+                const ledger = scenario.ideal.ledger();
+                if (starts) try std.testing.expectEqual(.tx_started, std.meta.activeTag(ledger[0].event));
+                if (fault != null or code == 24 or backoffs == 0) {
+                    const wanted: Radio.TxStatus = if (fault != null or code == 24) .failed else .channel_access_failure;
+                    try std.testing.expectEqual(wanted, ledger[@intFromBool(starts)].event.tx_done.status);
+                } else {
+                    try std.testing.expectEqual(@as(usize, 0), ledger.len);
+                    try std.testing.expectEqual(Phase.B, scenario.ideal.phase());
+                }
+            }
+        };
+    };
+}
+
+test "sender RX_ABORT preserves a start proven by current or saved status without latches" {
+    for ([_]Phase{ .C, .T }) |phase| for ([_]bool{ false, true }) |remembered| {
+        for ([_]Point{ .read, .decision }) |point| {
+            var scenario: Scenario = .{};
+            try scenario.setup(phase);
+            if (remembered) {
+                try scenario.step(null, &.{at(.read, .tx_sfd)});
+                try std.testing.expectEqual(@as(usize, 0), scenario.ideal.ledger().len);
+            }
+            try scenario.step(if (point == .read) null else .sleep, &.{
+                at(point, if (remembered) .tx_off_air else .tx_sfd),
+                reason(point, .rx_abort, 1),
+            });
+            try std.testing.expectEqual(Radio.FaultReason.producer_revocation, scenario.ideal.sticky.reason);
+            const ledger = scenario.ideal.ledger();
+            try std.testing.expectEqual(@as(usize, 2), ledger.len);
+            try std.testing.expect(ledger[0].event == .tx_started);
+            try std.testing.expectEqual(Radio.TxStatus.failed, ledger[1].event.tx_done.status);
+        }
+    };
+}
+
+test "chained CCA rejects both abort reasons after peer SFD has been acknowledged" {
+    for ([_]u8{ 24, 25 }) |code| for ([_]Point{ .read, .decision, .snapshot }) |point| {
+        var scenario: Scenario = .{};
+        try scenario.setup(.C);
+        try scenario.step(null, &.{latch(.read, .peer_sfd)});
+        try std.testing.expect(!scenario.mac.latched.rx_sfd);
+        try scenario.step(if (point == .read) null else .sleep, &.{reason(point, .tx_abort, code)});
+        try std.testing.expectEqual(Radio.FaultReason.producer_revocation, scenario.ideal.sticky.reason);
+    };
+}
+
+test "lifecycle cancels listening backoff before clearing its retiring RX producer" {
+    for ([_]Point{ .read, .decision, .snapshot }) |point| {
+        var scenario: Scenario = .{};
+        try scenario.setup(.B);
+        try scenario.step(.sleep, &.{
+            packet(if (point == .snapshot) .status else point, &data, 11), latch(point, .rx_end),
+            at(point, .{ .quiescent = false }),                            retired_latch(.stale_clear, 0, .rx_end, 0),
+        });
+        try std.testing.expectEqual(Radio.TxStatus.aborted, scenario.ideal.ledger()[1].event.tx_done.status);
+        var published = false;
+        for (scenario.mac.trace[0..scenario.mac.trace_len]) |action| switch (action) {
+            .publish_result => |which| published = published or which == .tx_done,
+            .stale_clear => try std.testing.expect(published),
+            else => {},
+        };
+        try std.testing.expect(published);
+    }
+}
+
+test "STOP retires rejected data and the previous attempt's peer DMA independently" {
+    for ([_]bool{ false, true }) |missed_ack| for ([_]bool{ false, true }) |wire_reject| {
+        var scenario: Scenario = .{};
+        try scenario.setup(.I);
+        // More cancellations than there are data DMA slots.
+        for (0..20) |_| {
+            var request = tx(&requesting, 11, true, 2);
+            request.tx.max_frame_retries = 1;
+            try scenario.step(request, &.{});
+            try scenario.step(null, &.{latch(.read, .deadline)});
+            if (missed_ack) {
+                try scenario.step(null, &.{
+                    at(.read, .tx_end),           latch(.read, .tx_end),
+                    reason(.read, .tx_abort, 16),
+                });
+            } else {
+                try scenario.step(null, &.{reason(.read, .tx_abort, 25)});
+            }
+            try std.testing.expectEqual(Phase.B, scenario.ideal.phase());
+            if (wire_reject) {
+                try scenario.step(.sleep, &.{
+                    at(.status, .{ .rx_end = .{ .bytes = &data, .channel = 11, .crc = false } }),
+                    latch(.snapshot, .rx_end),
+                });
+            } else {
+                try scenario.step(.sleep, &.{reason(.snapshot, .rx_abort, 3)});
+            }
+            for (scenario.mac.state.queue.slots) |slot| try std.testing.expect(slot == .free);
+            while (scenario.ideal.ledger().len != 0) try scenario.step(.{ .poll = .drain }, &.{});
+        }
+    };
+}
+
+test "sender phases retain live RX abort routing through the peer wait" {
+    for ([_]Phase{ .C, .T, .W }) |phase| {
+        var scenario: Scenario = .{};
+        try scenario.setup(phase);
+        try std.testing.expect(scenario.mac.event_mask.rx_abort);
+        try scenario.step(null, &.{reason(.read, .rx_abort, 7)});
+        try std.testing.expectEqual(Radio.FaultReason.producer_revocation, scenario.mac.state.queue.fault.reason);
+    }
+}

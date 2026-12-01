@@ -722,3 +722,8 @@ fn configure_security(key: [16]u8, extended: [8]u8, offset: u7) void {
     mac.SEC_KEY3.write(.{ .SEC_KEY3 = std.mem.readInt(u32, key[12..16], .little) });
     mac.SEC_CTRL.modify(.{ .SEC_EN = 1, .SEC_PAYLOAD_OFFSET = offset });
 }
+
+comptime {
+    if (@hasDecl(@import("root"), "esp_ieee802154_portable"))
+        @compileError("esp_ieee802154_portable requires the portable C6 target");
+}

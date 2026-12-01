@@ -25,7 +25,9 @@
 const std = @import("std");
 const microzig = @import("microzig");
 const hal = microzig.hal;
-const ieee = hal.radio.ieee802154;
+const ieee = hal.radio.ieee802154_portable;
+const Interface = microzig.drivers.base.IEEE802154_Radio;
+const poll_with_fault_log = @import("ieee802154_bench.zig").poll_with_fault_log;
 const antenna = @import("antenna_options").antenna;
 
 pub const panic = microzig.panic;
@@ -38,8 +40,11 @@ pub const std_options = microzig.std_options(.{
         .{ .scope = .esp_radio_osi, .level = .err },
     },
 });
+pub const esp_ieee802154_portable: hal.radio.Portable802154 = .{ .wake = .cpu_interrupt_1 };
+
 pub const microzig_options: microzig.Options = .{
     .interrupts = .{
+        .interrupt29 = ieee.interrupt_handler,
         .interrupt30 = hal.radio.interrupt_handler,
         .interrupt31 = hal.rtos.interrupt_handler,
     },
@@ -61,15 +66,16 @@ const PEER_SHORT: u16 = 0x0001;
 // near its receive floor, so the peer counts ACKs as missing that the C6 sent.
 const TX_POWER_DBM = 20;
 const LISTEN_SECONDS = 5;
+var heap: microzig.Allocator = undefined;
+var device: ieee.Radio = .{};
 
 const Results = struct {
     local_short: u16,
     peer_checks_complete: bool = false,
     init_error: ?anyerror = null,
-    energy: ieee.Error!ieee.Energy = error.NotInitialized,
-    tx: ieee.Error!ieee.TxResult = error.NotInitialized,
+    energy: Interface.Error!i8 = error.InvalidState,
+    tx: Interface.Error!Interface.TxStatus = error.InvalidState,
     received: u32 = 0,
-    crc_errors: u32 = 0,
     rx_errors: u32 = 0,
     peer_ack: u32 = 0,
     peer_no_ack: u32 = 0,
@@ -90,10 +96,10 @@ const Results = struct {
         }
         if (self.energy) |energy| {
             pass += 1;
-            std.log.info("SELFTEST ieee802154 energy_detect: PASS rssi={d} busy={}", .{ energy.rssi, energy.busy });
+            std.log.info("SELFTEST ieee802154 energy_detect: PASS rssi={d}", .{energy});
         } else |err| std.log.err("SELFTEST ieee802154 energy_detect: FAIL {s}", .{@errorName(err)});
         if (self.tx) |result| {
-            const ok = result == .tx_done;
+            const ok = result == .sent;
             if (ok) pass += 1;
             std.log.info("SELFTEST ieee802154 tx_without_ack: {s} result={s}", .{ if (ok) "PASS" else "FAIL", tx_name(result) });
         } else |err| std.log.err("SELFTEST ieee802154 tx_without_ack: FAIL {s}", .{@errorName(err)});
@@ -103,8 +109,8 @@ const Results = struct {
             std.log.info("SELFTEST ieee802154 peer_ack: {s} ack={d}/2 required=2/2", .{ if (ok) "PASS" else "FAIL", self.peer_ack });
             std.log.info("SELFTEST ieee802154 DONE pass={d} fail={d}", .{ pass, 4 - pass });
         }
-        std.log.info("PEERS rx={d} crc_errors={d} rx_errors={d} ack={d} no_ack={d} cca_busy={d} tx_errors={d}", .{
-            self.received, self.crc_errors, self.rx_errors, self.peer_ack, self.peer_no_ack, self.peer_busy, self.peer_errors,
+        std.log.info("PEERS rx={d} rx_errors={d} ack={d} no_ack={d} cca_busy={d} tx_errors={d}", .{
+            self.received, self.rx_errors, self.peer_ack, self.peer_no_ack, self.peer_busy, self.peer_errors,
         });
     }
 };
@@ -126,45 +132,45 @@ pub fn main() void {
         extended_wire[6], extended_wire[7],
     });
     var results: Results = .{ .local_short = local_short, .next_report = now() + 1_500_000 };
-    var heap = microzig.Allocator.init_with_heap(16384) catch |err| {
+    heap = microzig.Allocator.init_with_heap(16384) catch |err| {
         results.init_error = err;
         report_forever(&results);
     };
-    var device: ieee.Radio = .{};
-    var config: ieee.Config = .{
-        .channel = CHANNEL,
-        .pan_id = PAN_ID,
-        .short_address = local_short,
-        .extended_address = extended_wire,
-        .tx_power = TX_POWER_DBM,
-        .promiscuous = true,
+    device.init(heap.allocator()) catch |err| {
+        results.init_error = err;
+        report_forever(&results);
     };
-    device.init(heap.allocator(), config) catch |err| {
+    const radio = device.ieee802154_radio();
+    radio.set_pan_id(PAN_ID);
+    radio.set_short_address(local_short);
+    radio.set_extended_address(extended_wire);
+    radio.set_tx_power(TX_POWER_DBM) catch |err| {
+        retire(radio);
+        results.init_error = err;
+        report_forever(&results);
+    };
+    radio.set_promiscuous(true);
+    radio.enable() catch |err| {
+        retire(radio);
         results.init_error = err;
         report_forever(&results);
     };
     // Radio-only checks: no loopback, peer, ACK or quiet channel required.
-    results.energy = device.energy_detect(128);
+    results.energy = radio.energy_scan_blocking(CHANNEL, 128, 10_000, null);
     const probe = data_frame(local_short, 0x10, false, 0xffff);
-    results.tx = device.transmit(&probe, false);
+    results.tx = send(radio, &probe, false, null);
 
     // Begin sniffing immediately after the short radio-only checks. Report
     // within the loop so the host sees radio-only cases while listening.
     const listen_until = now() + LISTEN_SECONDS * 1_000_000;
     while (now() < listen_until) {
-        listen(&device, &results);
+        listen(radio, &results);
         results.report();
     }
 
     // Leave promiscuous mode to exercise address filtering and legacy auto-ACK
     // for incoming peer frames after our fixed outgoing set.
-    config.promiscuous = false;
-    device.configure(config) catch |err| {
-        results.rx_errors += 1;
-        std.log.err("RX configure failed: {s}", .{@errorName(err)});
-        device.deinit();
-        report_forever(&results);
-    };
+    radio.set_promiscuous(false);
     const cases = [_]struct { seq: u8, ack: bool, dest: u16, cca: bool }{
         .{ .seq = 0x20, .ack = false, .dest = PEER_SHORT, .cca = false },
         .{ .seq = 0x21, .ack = true, .dest = PEER_SHORT, .cca = true },
@@ -173,17 +179,19 @@ pub fn main() void {
     };
     for (cases) |case| {
         const frame = data_frame(local_short, case.seq, case.ack, case.dest);
-        const result = device.transmit(&frame, case.cca);
+        var attempts: u8 = 0;
+        const result = send(radio, &frame, case.cca, &attempts);
         if (result) |value| {
             switch (value) {
-                .ack_received => if (case.ack) {
+                .acked => if (case.ack) {
                     results.peer_ack += 1;
                 },
                 .no_ack => results.peer_no_ack += 1,
-                .cca_busy => results.peer_busy += 1,
-                .tx_done => {},
+                .channel_access_failure => results.peer_busy += 1,
+                .sent => {},
+                .failed, .aborted => results.peer_errors += 1,
             }
-            std.log.info("TX seq={d} ack_request={} cca={} {s} attempts={d}", .{ case.seq, case.ack, case.cca, tx_name(value), device.last_tx_attempts });
+            std.log.info("TX seq={d} ack_request={} cca={} {s} attempts={d}", .{ case.seq, case.ack, case.cca, tx_name(value), attempts });
         } else |err| {
             results.peer_errors += 1;
             std.log.err("TX seq={d} FAIL {s}", .{ case.seq, @errorName(err) });
@@ -195,38 +203,46 @@ pub fn main() void {
     results.next_report = 0;
     results.report();
     while (true) {
-        listen(&device, &results);
+        listen(radio, &results);
         results.report();
     }
 }
 
-fn listen(device: *ieee.Radio, results: *Results) void {
-    // Let the shared PHY tracking timer task run while the MAC is idle.
+fn observe_tx(context: ?*anyopaque, event: Interface.Event) void {
+    const attempts: *u8 = @ptrCast(context.?);
+    if (event == .tx_started) attempts.* += 1;
+}
+
+fn send(radio: Interface, bytes: []const u8, cca: bool, attempts: ?*u8) Interface.Error!Interface.TxStatus {
+    const result = try radio.transmit_blocking(&.{
+        .bytes = bytes,
+        .channel = CHANNEL,
+        .csma_ca = cca,
+        .max_csma_backoffs = if (cca) 4 else 0,
+        .max_frame_retries = if (cca) 3 else 0,
+    }, 250_000, if (attempts) |ptr| .{ .context = ptr, .call = observe_tx } else null);
+    return result.status;
+}
+
+fn listen(radio: Interface, results: *Results) void {
     defer hal.rtos.sleep(.from_ms(1));
-    // The MAC listens only inside receive(), and every call ends with a stop.
-    // A long window keeps that gap rare: with 10 ms windows the C6 missed
-    // about 1 frame in 20 from an H2 sending every 0.6 s.
-    const frame = device.receive(500_000) catch |err| {
-        switch (err) {
-            error.Timeout => {},
-            error.Crc => results.crc_errors += 1,
-            else => {
-                results.rx_errors += 1;
-                // Bound error output if a hardware fault persists.
-                if (results.rx_errors == 1) std.log.err("RX FAIL {s}", .{@errorName(err)});
-                hal.rtos.sleep(.from_ms(10));
-            },
-        }
-        return;
+    radio.receive(CHANNEL) catch |err| {
+        if (err != error.Busy) results.rx_errors += 1;
     };
-    results.received += 1;
-    var hex: [250]u8 = undefined;
-    const digits = "0123456789abcdef";
-    for (frame.bytes(), 0..) |byte, i| {
-        hex[2 * i] = digits[byte >> 4];
-        hex[2 * i + 1] = digits[byte & 15];
-    }
-    std.log.info("FRAME len={d} lqi={d} rssi={d} {s}", .{ frame.len, frame.lqi, frame.rssi, hex[0 .. 2 * @as(usize, frame.len)] });
+    while (poll_with_fault_log(radio)) |event| switch (event) {
+        .rx => |frame| {
+            results.received += 1;
+            var hex: [250]u8 = undefined;
+            const digits = "0123456789abcdef";
+            for (frame.bytes, 0..) |byte, i| {
+                hex[2 * i] = digits[byte >> 4];
+                hex[2 * i + 1] = digits[byte & 15];
+            }
+            std.log.info("FRAME len={d} lqi={d} rssi={d} {s}", .{ frame.bytes.len, frame.lqi, frame.rssi, hex[0 .. 2 * frame.bytes.len] });
+        },
+        .rx_error, .fault => results.rx_errors += 1,
+        else => {},
+    };
 }
 
 fn short_address(mac: [6]u8) u16 {
@@ -248,13 +264,21 @@ fn data_frame(source: u16, seq: u8, ack: bool, dest: u16) [13]u8 {
     };
 }
 
-fn tx_name(result: ieee.TxResult) []const u8 {
+fn tx_name(result: Interface.TxStatus) []const u8 {
     return switch (result) {
-        .tx_done => "TX_DONE",
-        .ack_received => "ACK_RECEIVED",
+        .sent => "TX_DONE",
+        .acked => "ACK_RECEIVED",
         .no_ack => "NO_ACK",
-        .cca_busy => "CCA_BUSY",
+        .channel_access_failure => "CCA_BUSY",
+        .failed => "FAILED",
+        .aborted => "ABORTED",
     };
+}
+
+fn retire(radio: Interface) void {
+    radio.disable() catch |err| std.log.err("Disable failed: {s}", .{@errorName(err)});
+    while (poll_with_fault_log(radio)) |_| {}
+    device.deinit() catch |err| std.log.err("Deinit failed: {s}", .{@errorName(err)});
 }
 
 fn report_forever(results: *Results) noreturn {

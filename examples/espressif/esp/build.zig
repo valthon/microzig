@@ -77,6 +77,20 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
     }) });
     test_step.dependOn(&b.addRunArtifact(smp_tests).step);
+    // The 802.15.4 bench verdict oracles are std-only, so their tests run on
+    // the host; the firmware images that import them exclude test blocks.
+    for ([_][]const u8{
+        "src/bench_close_sweep.zig",
+        "src/bench_cca_occupied.zig",
+        "src/bench_timing_verdict.zig",
+    }) |path| {
+        const oracle_tests = b.addTest(.{ .root_module = b.createModule(.{
+            .root_source_file = b.path(path),
+            .target = b.graph.host,
+            .optimize = optimize,
+        }) });
+        test_step.dependOn(&b.addRunArtifact(oracle_tests).step);
+    }
     const coex_udp_loss_tests = b.addTest(.{ .root_module = b.createModule(.{
         .root_source_file = b.path("src/selftest_coex_udp_loss.zig"),
         .target = b.graph.host,
@@ -214,6 +228,47 @@ pub fn build(b: *std.Build) void {
     });
     test_step.dependOn(&probe_test.step);
 
+    const mixed_driver = mb.add_firmware(.{
+        .name = "mixed-ieee802154-driver",
+        .target = mb.ports.esp.with_portable_ieee802154(mb.ports.esp.chips.esp32_c6),
+        .root_source_file = b.addWriteFiles().add("mixed_ieee802154_driver.zig",
+            \\const microzig = @import("microzig");
+            \\pub const esp_ieee802154_portable: microzig.hal.radio.Portable802154 = .{ .wake = .cpu_interrupt_1 };
+            \\comptime { _ = microzig.hal.radio.ieee802154; }
+            \\pub fn main() void {}
+        ),
+        .optimize = .ReleaseSmall,
+    });
+    mixed_driver.exe.expect_errors = .{ .contains = "select exactly one IEEE 802.15.4 driver" };
+    test_step.dependOn(&mixed_driver.exe.step);
+
+    const stock_driver = mb.add_firmware(.{
+        .name = "portable-marker-on-stock-c6",
+        .target = mb.ports.esp.chips.esp32_c6,
+        .root_source_file = b.addWriteFiles().add("portable_marker_on_stock_c6.zig",
+            \\const microzig = @import("microzig");
+            \\pub const esp_ieee802154_portable = .{ .wake = .cpu_interrupt_1 };
+            \\pub fn main() void {}
+            \\comptime { _ = microzig.export_startup(); _ = microzig.hal.radio.ieee802154.Radio; }
+        ),
+        .optimize = .ReleaseSmall,
+    });
+    stock_driver.exe.expect_errors = .{ .contains = "esp_ieee802154_portable requires the portable C6 target" };
+    test_step.dependOn(&stock_driver.exe.step);
+
+    const missing_marker = mb.add_firmware(.{
+        .name = "portable-c6-without-marker",
+        .target = mb.ports.esp.with_portable_ieee802154(mb.ports.esp.chips.esp32_c6),
+        .root_source_file = b.addWriteFiles().add("portable_c6_without_marker.zig",
+            \\const microzig = @import("microzig");
+            \\pub fn main() void {}
+            \\comptime { _ = microzig.export_startup(); }
+        ),
+        .optimize = .ReleaseSmall,
+    });
+    missing_marker.exe.expect_errors = .{ .contains = "declare esp_ieee802154_portable in the image root to use the portable C6 target" };
+    test_step.dependOn(&missing_marker.exe.step);
+
     var lp_images: [std.enums.values(LpImage).len]*MicroBuild.Firmware = undefined;
     for (std.enums.values(LpImage)) |image| {
         const lp = mb.add_firmware(.{
@@ -232,7 +287,14 @@ pub fn build(b: *std.Build) void {
         .{ .name = "selftest_espnow", .file = "src/selftest_espnow.zig", .chips = &.{ .esp32_c3, .esp32_c6 }, .xiao_board = true, .antenna_option = true, .features = .{ .image_boot_only = true } },
         .{ .name = "compile_wifi", .xiao_board = true, .antenna_option = true, .file = "src/compile_wifi.zig", .chips = &.{ .esp32_c3, .esp32_c6 }, .features = .{ .image_boot_only = true } },
         .{ .name = "selftest_ieee802154_sec", .file = "src/selftest_ieee802154_sec.zig", .chips = &.{.esp32_c6}, .features = .{ .image_boot_only = true } },
-        .{ .name = "selftest_ieee802154", .file = "src/selftest_ieee802154.zig", .chips = &.{.esp32_c6}, .antenna_option = true, .features = .{ .image_boot_only = true } },
+        .{ .name = "selftest_ieee802154", .file = "src/selftest_ieee802154.zig", .chips = &.{.esp32_c6}, .xiao_board = true, .antenna_option = true, .portable_ieee802154 = true, .features = .{ .image_boot_only = true } },
+        .{ .name = "selftest_ieee802154_iface", .file = "src/selftest_ieee802154_iface.zig", .chips = &.{ .esp32_c6, .esp32_h2 }, .xiao_board = true, .antenna_option = true, .portable_ieee802154 = true, .features = .{ .image_boot_only = true } },
+        .{ .name = "bench_close", .file = "src/bench_close.zig", .chips = &.{ .esp32_c6, .esp32_h2 }, .xiao_board = true, .antenna_option = true, .portable_ieee802154 = true, .features = .{ .image_boot_only = true } },
+        .{ .name = "bench_turnaround", .file = "src/bench_turnaround.zig", .chips = &.{ .esp32_c6, .esp32_h2 }, .xiao_board = true, .antenna_option = true, .portable_ieee802154 = true, .features = .{ .image_boot_only = true } },
+        .{ .name = "bench_ramp", .file = "src/bench_ramp.zig", .chips = &.{ .esp32_c6, .esp32_h2 }, .xiao_board = true, .antenna_option = true, .portable_ieee802154 = true, .features = .{ .image_boot_only = true } },
+        .{ .name = "bench_cca_ed", .file = "src/bench_cca_ed.zig", .chips = &.{ .esp32_c6, .esp32_h2 }, .xiao_board = true, .antenna_option = true, .portable_ieee802154 = true, .features = .{ .image_boot_only = true } },
+        .{ .name = "bench_watchdog", .file = "src/bench_watchdog.zig", .chips = &.{ .esp32_c6, .esp32_h2 }, .xiao_board = true, .antenna_option = true, .portable_ieee802154 = true, .features = .{ .image_boot_only = true } },
+        .{ .name = "bench_sfd_service_latency", .file = "src/bench_sfd_service_latency.zig", .chips = &.{ .esp32_c6, .esp32_h2 }, .xiao_board = true, .antenna_option = true, .portable_ieee802154 = true, .features = .{ .image_boot_only = true } },
         .{ .name = "selftest_wifi_softap_echo", .xiao_board = true, .antenna_option = true, .file = "src/selftest_wifi_softap_echo.zig", .wifi_options = true, .softap_options = true, .features = .{ .image_boot_only = true, .flashless = false, .lwip = true } },
         .{ .name = "selftest_wifi_open_ap", .xiao_board = true, .antenna_option = true, .file = "src/selftest_wifi_open_ap.zig", .wifi_options = true, .features = .{ .image_boot_only = true, .flashless = false, .lwip = true } },
         .{ .name = "selftest_wifi_phy_i2c", .file = "src/selftest_wifi_phy_i2c.zig", .chips = &.{.esp32_c3}, .features = .{ .image_boot_only = true } },
@@ -351,14 +413,6 @@ pub fn build(b: *std.Build) void {
         .{ .name = "ble_peripheral", .file = "src/ble_peripheral.zig", .prefix = "xiao_esp32_c6", .target = mb.ports.esp.boards.seeedstudio.xiao_esp32_c6, .ble_options = true },
         .{ .name = "ble_central", .file = "src/ble_central.zig", .prefix = "xiao_esp32_c6", .target = mb.ports.esp.boards.seeedstudio.xiao_esp32_c6, .ble_options = true },
         .{ .name = "selftest_coex_ble_peer", .file = "src/selftest_coex_ble_peer.zig", .prefix = "xiao_esp32_c6", .target = mb.ports.esp.boards.seeedstudio.xiao_esp32_c6, .antenna_option = true },
-        // The radio self-test again, for the XIAO ESP32-C6's rf switch (see its main).
-        .{
-            .name = "selftest_ieee802154",
-            .file = "src/selftest_ieee802154.zig",
-            .prefix = "xiao_esp32_c6",
-            .target = mb.ports.esp.boards.seeedstudio.xiao_esp32_c6,
-            .antenna_option = true,
-        },
     };
 
     const flash_table_writes = b.addWriteFiles();
@@ -406,7 +460,10 @@ pub fn build(b: *std.Build) void {
             // cpu and potentially the board as well.
             const fw = mb.add_firmware(.{
                 .name = b.fmt("{s}_{s}", .{ target_desc.prefix, example.name }),
-                .target = target_desc.target,
+                .target = if (example.portable_ieee802154)
+                    mb.ports.esp.with_portable_ieee802154(target_desc.target)
+                else
+                    target_desc.target,
                 .optimize = optimize,
                 .root_source_file = b.path(example.file),
             });
@@ -715,6 +772,8 @@ const Example = struct {
     softap_options: bool = false,
     /// Receives BLE options as `ble_options` and `-Dantenna` as `antenna_options`.
     ble_options: bool = false,
+    /// Builds the opt-in portable IEEE 802.15.4 driver into the image.
+    portable_ieee802154: bool = false,
     /// Receives `-Dantenna` as module `antenna_options`.
     antenna_option: bool = false,
     lp_image: ?LpImage = null,

@@ -19,7 +19,9 @@ const usb = microzig.core.usb;
 const time = nrf.time;
 const USBD = nrf.usbd.USBD;
 
-var report_buf: [4096]u8 = undefined;
+const root = @import("root");
+const report_bytes = if (@hasDecl(root, "selftest_report_bytes")) root.selftest_report_bytes else 4096;
+var report_buf: [report_bytes]u8 = undefined;
 var report_len: usize = 0;
 var pass_count: u32 = 0;
 var fail_count: u32 = 0;
@@ -102,7 +104,18 @@ pub fn finish(suite: []const u8) noreturn {
     mark(5);
     usb_device = .init();
     mark(6);
-    serve(true, null, null);
+    serve(true, null, null, {});
+}
+
+/// Stream live test output over CDC. The stream supplies one nonblocking
+/// step per USB service pass and owns any bytes a write has yet to accept.
+pub fn serve_stream(stream: anytype) noreturn {
+    mark(4);
+    nrf.clocks.hfxo.start();
+    mark(5);
+    usb_device = .init();
+    mark(6);
+    serve(true, null, null, stream);
 }
 
 pub fn finish_started(
@@ -111,7 +124,7 @@ pub fn finish_started(
     comptime rerun: fn () anyerror!void,
 ) noreturn {
     append_done(suite);
-    serve(false, before_uf2, rerun);
+    serve(false, before_uf2, rerun, {});
 }
 
 fn append_done(suite: []const u8) void {
@@ -122,6 +135,7 @@ fn serve(
     comptime mark_progress: bool,
     comptime before_uf2: ?fn () void,
     comptime rerun: ?fn () anyerror!void,
+    stream: anytype,
 ) noreturn {
     // The watchdog is fed only while USB is up, so an image that never
     // enumerates falls back to the bootloader.
@@ -143,16 +157,19 @@ fn serve(
         if (mark_progress) mark(8);
         feed();
 
-        const now_us = time.get_time_since_boot().to_us();
-        if (now_us - last_us >= 2_000_000) {
-            last_us = now_us;
-            if (!console.write_all(&usb_device, &usb_controller, report_buf[0..report_len])) {
-                lines.clear();
-                continue;
+        if (@TypeOf(stream) == void) {
+            const now_us = time.get_time_since_boot().to_us();
+            if (now_us - last_us >= 2_000_000) {
+                last_us = now_us;
+                if (!console.write_all(&usb_device, &usb_controller, report_buf[0..report_len])) {
+                    lines.clear();
+                    continue;
+                }
             }
         }
 
         const serial = console.serial(&usb_device, &usb_controller) orelse continue;
+        if (@TypeOf(stream) != void) stream.step(serial);
         const n = serial.read(&rx_buf);
         for (rx_buf[0..n]) |byte| {
             const line = lines.push(byte) orelse continue;
