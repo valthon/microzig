@@ -35,7 +35,7 @@ Planned layout; names bind the implementation unless a review changes this doc.
 | `drivers/src/base/SMP_Crypto.zig` | Port-agnostic SMP crypto provider (pointer + vtable): random bytes, P-256 key-pair and DH jobs that the caller starts, steps and cancels, and one AES-128 block encryption on the chip's AES hardware, `encrypt_fn: *const fn (*anyopaque, key: *const [16]u8, block: *const [16]u8) Error![16]u8`, with key, block and result big-endian (FIPS-197 byte order), which the host's AES-CMAC, f4, f5, f6, g2 and `ah` run on (AES through the provider). Lifted from `smp.Crypto` so ports implement it without depending on the host; its contract is traced below. |
 | `drivers/src/ble/` | The host, moved from `port/espressif/esp/src/hal/radio/ble/` (`host.zig`, `protocol.zig`, `gatt.zig`, `smp.zig`, `smp_bond.zig`, `smp_crypto.zig` and their in-file tests), exported as `microzig.drivers.ble`. Imports only `std` and `drivers.base`. Host changes, each specified below: the identity setting; the drain before `CommandFailed` (Reply slot); the Session's `key_pair` and `dhkey` states with their one-PDU hold, and one job step at the top of `Host.poll` (P-256 is sliced); a `ConnectionParameters` argument on `connect_address` and `connect_named` (Connection parameters); `start_security`, the non-blocking first half of `secure` (Gate); and host operation ownership: one outbox per owner with a flush that never waits and a `Host.tx` slot kept for an owed response, the security guard at a frame's first fragment, three kinds of pass (outer, procedure, command), the command slot with its `lost` opcodes, deferred security commands with a link epoch and the `SecurityTimeout` outcome, the cancel of a lost LE Create Connection, the host-owned Disconnect of an untracked link and Set Scan Enable off, deadlines judged after a `receive`, the bond save in outer and procedure passes, the `ControllerReset` report, packet classes, `secure` joining pending work, and the SMP timer bound to submission (Host operation ownership); and every AES block through the provider's `encrypt_fn`: `smp_crypto.zig` builds AES-CMAC on it and its functions take the provider; the bond `Store` vtable's functions take it as an argument (`load_fn(ctx, peer, crypto)`, `save_fn(ctx, bond, crypto)`, `remove_fn(ctx, peer, crypto)`), since all three run `ah`, and `smp_bond.Error` gains `CryptoFailed`; `Host` passes its configured provider to every `Store` call (AES through the provider). Every implementer and direct caller of `Store` changes with it: the host tests' stores (`host.zig:FailingStore`, `smp.zig:TestStore`), `smp_bond_test.zig` and `selftest_ble_smp.zig` (rows below). The host tests' providers (`host.zig:UnusedCrypto`, `smp.zig:TestCrypto`) gain `encrypt_fn`. |
 | `port/espressif/esp/src/hal/radio/bluetooth.zig` | Keeps `Controller`; `transport()` returns an `HCI_Transport`. `host` stays as a re-export of `microzig.drivers.ble.host`. `smp_hardware.zig` implements `SMP_Crypto` on the C6 ECC block, finishing each job in its first step. Today's provider is a `const smp.Crypto` with a null context (`bluetooth.zig:security_crypto`), which has nowhere to keep a job between `start_fn` and `step_fn`; it becomes a caller-owned `Provider` struct that holds one job, which `bluetooth.zig` exports as the type `SecurityProvider` in place of the `security_crypto` constant. Its `start_fn(.dh)` checks the peer's point with `ecc.verify` (`hal/ecc.zig`: canonical coordinates, then the hardware's point-verification mode) and refuses an off-curve point there, as the contract requires; today the check happens only inside `ecc.multiply`. The controller ABI hooks `controller_key` and `controller_dh` keep calling the one-shot functions, which need no job. Its `encrypt_fn` runs one ECB block on the C6 AES accelerator through `hal.aes.crypt` (TRM §19.4 block transform), not software AES. |
-| `port/espressif/esp/build.zig`, `port/espressif/esp/src/hal/radio/ble/smp_bond_test.zig` | `build.zig` drops its `ble_host_tests` artifact: the host's tests run from `drivers/`. `smp_bond_test.zig` stays in the ESP port: it is an NVS-backed integration test that imports the HAL's `nvs` module, so moving it would break the rule that `drivers/src/ble/` imports only `std` and `drivers.base`. It reaches the moved `smp_bond.zig` and `smp_crypto.zig` through a `drivers` module import, the form `build.zig` already uses for its host tests. Its `load`, `save` and `remove` calls pass the host tests' deterministic provider (`smp.TestCrypto`, whose `encrypt_fn` is `std.crypto`'s AES), so its RPA cases run `ah` through the provider interface. |
+| `port/espressif/esp/build.zig`, `port/espressif/esp/src/hal/radio/ble/smp_bond_test.zig` | `build.zig` drops its `ble_host_tests` artifact: the host's tests run from `drivers/`. `smp_bond_test.zig` stays in the ESP port: it is an NVS-backed integration test that imports the HAL's `nvs` module, so moving it would break the rule that `drivers/src/ble/` imports only `std` and `drivers.base`. It reaches the moved `smp_bond.zig` and `smp_crypto.zig` through a `drivers` module import, the form `build.zig` already uses for its host tests. Its `load`, `save` and `remove` calls pass the host tests' deterministic provider (`smp.TestCrypto`, whose `encrypt_fn` is `std.crypto`'s AES), so its RPA cases run `ah` through the provider interface; its direct `ah` call passes the same provider, as does every direct caller of `smp_crypto`'s functions (`smp.zig` and this test). |
 | `examples/espressif/esp/src/selftest_ble_smp.zig`, `selftest_coex_ble_peer.zig`, `ble_bench.zig` | The ESP examples that call `connect_address` or `connect_named`. They pass `ConnectionParameters.default`, which is today's parameter set, so their behavior does not change. `selftest_ble_smp.zig` also passes `ble.security_crypto` to `configure_security` and calls its `random_fn` with a null context; it gains a `ble.SecurityProvider` variable and passes that provider's interface instead, also to its direct bond store calls (`remove`, and the `load` checks after a pairing and after a removal), which now take the provider. It checks the C6 provider's `encrypt_fn` against FIPS-197 Appendix C.1, the Core's Appendix D `ah` vector and its f5 vector (Evidence). The new gate peer (`selftest_ble_gate_peer.zig`, below) creates its own `ble.SecurityProvider` the same way. |
 | `port/nordic/nrf5x/src/hal/radio/ble.zig` | `Ble`: the caller-owned handle (state, SDC pool, reply slot, entropy ring), `init` (MPSL), `enable` (SDC), `service`, `low_priority_stats`, `transport()`, HFCLK and temperature. One routing pointer `owner: ?*Ble`. |
 | `port/nordic/nrf5x/src/hal/radio/ble/hci_command.zig` | Pure: validate an HCI command packet, call the matching `sdc_hci_cmd_*` through a function table, encode Command Complete or Command Status. |
@@ -334,14 +334,15 @@ Planned layout; names bind the implementation unless a review changes this doc.
   - **AES through the provider.** SMP's other functions are AES-128: AES-CMAC (RFC 4493) for f4,
     f5, f6 and g2 (Core v6.2 Vol 3 Part H §2.2.5–§2.2.9) and one block for the RPA check `ah`
     (§2.2.2). A *Session entry call* below is one call of `Session.receive`, `Session.poll_io` or
-    `Session.step` (`smp.zig`), the three calls through which the host enters the Session;
+    `Session.step` (`smp.zig`), the three Session calls that can run AES;
     `receive` runs `poll_io` after its PDU (`smp.zig:process`), and `step` replays a held PDU
     through that same path. AES runs only inside Session entry calls and the bond `Store` calls,
     never inside `step_fn`. In software (`std.crypto`) one block took about 1 ms, f5 about 11 ms
     and f4, f6 and g2 about 5 ms each, all inside one Session entry call (bench diagnostic on the
     XIAO nRF52840 Sense, ReleaseSmall: a `selftest_p256` build with an added timing line, MPSL off;
-    a `selftest_ble` build timed one software block at the same figure with MPSL running); the pairing gate's longest gaps matched those sums. One block alone
-    exceeds the slice budget, so slicing the software cannot meet it. The chips have AES hardware,
+    a `selftest_ble` build timed one software block at the same figure with MPSL running). The
+    pairing gate, run on hardware with software AES, failed its gap check with longest gaps
+    matching those sums (Evidence). One block alone exceeds the slice budget, so slicing the software cannot meet it. The chips have AES hardware,
     so the host uses it: `SMP_Crypto` gains `encrypt_fn` (signature in the Code map), one AES-128
     block, key and block big-endian as in FIPS-197, synchronous. `smp_crypto.zig` builds AES-CMAC
     on it (subkeys from the encryption of the zero block, RFC 4493 §2.3), `f4`, `f5`, `f6`, `g2`
@@ -349,8 +350,9 @@ Planned layout; names bind the implementation unless a review changes this doc.
     which runs `ah` (`smp_bond.zig:matches`). On the nRF the block runs on the ECB peripheral,
     which MPSL owns. `sdc_soc.h` says that while the SDC is enabled "the application should only
     use the provided APIs to access NRF_ECB", but the `sdc_soc.h` of the nrfxlib release used here
-    provides no ECB function; `mpsl.rst` lists ECB as "provided through `mpsl_ecb.h`" among the
-    peripherals MPSL gives limited access to. That `mpsl_ecb.h` is therefore the access the SDC
+    provides no ECB function; `sdc_soc.h` opens by saying the interface "provides APIs for block encryption", yet declares
+    none. `mpsl.rst` says "Limited access to some of these peripherals is provided through the
+    following APIs", listing "``ECB`` through :file:`mpsl_ecb.h`". That `mpsl_ecb.h` is therefore the access the SDC
     permits is an inference from the two documents, not a statement in either. The provider calls
     `mpsl_ecb_block_encrypt_extended` (the non-deprecated form) without the little-endian flags,
     so key, block and result are big-endian, and with `MPSL_ECB_CLEARTEXT_IN_LOCAL_RAM`, since it
@@ -358,13 +360,19 @@ Planned layout; names bind the implementation unless a review changes this doc.
     RAM). Like every MPSL call it runs in the foreground (`mpsl.rst`: MPSL APIs only from
     non-preemptible threads). Through it one block read at most 31 µs, within one reading quantum,
     and twelve back to back 153 µs (bench diagnostics on the same board and build with MPSL
-    running: a `selftest_ble` build with an added ECB timing line). The largest function, f5, is
+    running: a `selftest_ble` build with an added ECB timing line, not kept in the tree; the gate's
+    `encrypt_fn` report re-measures the single-call figure on every run). The largest function, f5, is
     13 blocks with its three subkey blocks. The most one Session entry call runs is 31 blocks: a
     Numeric Comparison initiator's `receive` of the responder's Pairing Random checks the
     responder's confirm (f4, 6 blocks) and computes the comparison value (g2, 6 blocks), and when
     the IO hook answers at once its `poll_io` in the same call computes f5 (13) and its own DHKey
     Check (f6, 6) (`smp.zig:process`). That is about 0.40 ms by the twelve-block figure, so the
-    functions stay whole, one Session entry call each, inside the slice budget. The gate's step
+    functions stay whole, one Session entry call each. The slice budget bounds `step_fn` alone;
+    the bound that applies to AES is the 2 ms `service` target per poll pass (Timing budget). A
+    pass runs `step` or `poll_io` and then one `receive` (`host.zig:pass`): at worst a `step` whose
+    final unit (up to the 1 ms slice budget) completes the job and replays a held PDU (up to 25
+    blocks), then a `receive` that checks the peer's DHKey Check and sends its own (two f6, 12
+    blocks), about 1 ms plus 0.47 ms, under the 2 ms target. The gate's step
     check does not time them (it times `step_fn` alone); its gap check covers them, with the
     same pend-frequency inference as for the units, and its wrapper reports the worst single
     `encrypt_fn` call and the call count per repetition (Gate). On the C6 the provider runs the
@@ -2076,9 +2084,10 @@ forward every vtable function, `encrypt_fn` included: the gate's `measured_crypt
   the provider copies key and block into its own RAM staging, runs the block from there, returns
   the result by value and wipes its staging before returning, on success and on error; the
   consumer wipes intermediate keys as it does today. On the nRF the staging is
-  passed to `mpsl_ecb_block_encrypt_extended` with `MPSL_ECB_CLEARTEXT_IN_LOCAL_RAM`, so MPSL
-  makes no copy of the cleartext (`mpsl_ecb.h`); where MPSL places the key for the ECB hardware,
-  and what MPSL or the ECB peripheral retain after the call, is unpublished (unverified). On the
+  passed to `mpsl_ecb_block_encrypt_extended` with `MPSL_ECB_CLEARTEXT_IN_LOCAL_RAM`, so the header's copy of the cleartext to RAM is
+  skipped (`mpsl_ecb.h`); any copy MPSL makes on its own, where MPSL places the key for the ECB
+  hardware, and what MPSL or the ECB peripheral retain after the call, are unpublished
+  (unverified). On the
   C6, `hal.aes.crypt` zeroes the eight key registers and puts the AES block back in reset before
   it returns, on success and on error (its deferred block, `aes.zig:crypt`); it writes no zeros to
   the text registers and does not wipe its own stack copies of the block (`original`, `work`,
@@ -2124,6 +2133,10 @@ forward every vtable function, `encrypt_fn` included: the gate's `measured_crypt
   Wi-Fi + BLE (`supported_coex_sets`, `validate`). The port's Wi-Fi code makes no use of the AES
   block (no `hal.aes` call or AES register access in `hal/radio/` outside `ieee802154/`). Other
   `hal.aes` callers are serialised by `crypt`'s critical section, which covers the whole call.
+  Whether the closed Wi-Fi and BLE controller libraries touch the AES block is unverified: by
+  their symbol tables, the BLE controller libraries import no AES function and the Wi-Fi
+  supplicant defines the AES functions it calls itself, but direct register access does not show
+  in symbols.
 - **Unavailable:** the nRF provider's `random_fn` and `start_fn(.key_pair)` return `CryptoFailed`
   in `uninitialized` and `init_failed`, where the entropy pool was never started (Init order step
   7), rather than waiting on an RNG that is not running; the DH job needs no entropy and runs in
@@ -2215,8 +2228,9 @@ is not prior art we can read. The public timeslot API is.
 
 ## Evidence
 
-Planned, except the timings that have run on hardware: the P-256 timing (`selftest_p256`) and
-the AES timings (bench diagnostics, AES through the provider), on the XIAO nRF52840 Sense. Each
+Planned, except what has run on hardware, on the XIAO nRF52840 Sense: the P-256 timing
+(`selftest_p256`), the AES timings (bench diagnostics, AES through the provider), and a pairing
+gate run with software AES, which failed its gap check with longest gaps matching the AES sums. Each
 planned item names the test the implementation adds. Each host test that injects an
 interrupt or event at a chosen point asserts that the fake delivered it there (the fake counts its
 injections), so a test cannot pass with its interleaving skipped.
