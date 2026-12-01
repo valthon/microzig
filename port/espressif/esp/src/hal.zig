@@ -28,7 +28,13 @@ pub const ledc = switch (compatibility.chip) {
     .esp32_c6, .esp32_h2 => @import("hal/ledc/esp32_c6.zig"),
 };
 pub const radio = if (compatibility.chip == .esp32_h2) @import("hal/radio/esp32_h2.zig") else @import("hal/radio.zig");
-pub const rng = @import("hal/rng.zig");
+pub const rng = struct {
+    const impl = @import("hal/rng.zig");
+    pub const random_u32 = impl.random_u32;
+    pub const read = impl.read;
+    /// Number of controller RNG timing failures, wrapping at 32 bits.
+    pub const ble_spacing_timeouts = impl.ble_spacing_timeouts;
+};
 pub const rmt = @import("hal/rmt.zig");
 pub const rom = @import("hal/rom.zig");
 pub const rtos = @import("hal/rtos.zig");
@@ -53,8 +59,12 @@ comptime {
         const radios = microzig.options.hal.radio.radios;
         if (compatibility.chip != .esp32_h2) {
             radios.validate();
-        } else if (radios.wifi or radios.ble or (radios.ieee802154 and !@hasDecl(microzig.hal.radio, "Portable802154"))) {
+        } else if (radios.ble and radios.ieee802154) {
+            @compileError("ESP32-H2 BLE and IEEE 802.15.4 cannot be selected together");
+        } else if (radios.wifi or (radios.ieee802154 and !@hasDecl(microzig.hal.radio, "Portable802154"))) {
             @compileError("Radio drivers are not ported to ESP32-H2");
+        } else if (radios.ble) {
+            _ = @import("esp-h2-ble-archives");
         }
         // Keep otherwise unused register accessors in firmware compile coverage.
         if (compatibility.chip != .esp32_h2)
@@ -198,6 +208,24 @@ test {
     _ = @import("hal/clocks/esp32_h2.zig");
     _ = @import("hal/radio/ieee802154_frame.zig");
     _ = @import("hal/radio/ieee802154_rx.zig");
+    _ = @import("hal/radio/esp32_h2_bluetooth.zig");
+    if (@hasDecl(microzig, "ble_scheduler_test") and compatibility.chip == .esp32_h2)
+        _ = @import("hal/radio/ble/npl.zig");
+}
+
+test "BLE controller API exposes only application declarations" {
+    if (!@hasDecl(microzig, "ble_scheduler_test")) return error.SkipZigTest;
+    const ble = radio.bluetooth;
+    const names = .{ "Controller", "Error", "Packet", "PacketKind", "host", "SecurityProvider", "interrupt_handler" };
+    try std.testing.expectEqual(names.len, std.meta.declarations(ble).len);
+    inline for (names) |name| try std.testing.expect(@hasDecl(ble, name));
+
+    try std.testing.expect(!@hasDecl(radio, "set_clock_user"));
+    try std.testing.expect(!@hasDecl(clocks, "pin_ble_frequencies"));
+    try std.testing.expect(!@hasDecl(clocks, "ble_apb_frequency"));
+    try std.testing.expect(!@hasDecl(rng, "ble_random_u32"));
+    try std.testing.expect(!@hasDecl(rng, "c6_ble_random_u32"));
+    try std.testing.expect(!@hasDecl(rng, "random_u32_spaced"));
 }
 
 pub const sigma_delta = @import("hal/sigma_delta.zig");

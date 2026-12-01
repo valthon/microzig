@@ -127,12 +127,10 @@ runs with interrupts enabled and is measured from the preceding sample once the 
 clocks are running. This preserves the 1536 APB-cycle spacing from ESP-IDF v6.1.1
 `esp_hw_support/hw_random.c`.
 
-The target links the PHY and coexistence archives from the `esp-wifi-sys` pin and exposes their
-entry points as `hal.radio.blobs`, with the diagnostic callbacks they need. The shared PHY and
-modem clock helpers (`hal.radio.PhyState`, `ClockUsers`, `apply_shared_clocks`) compile for the
-H2. The example build's `test` step links them, PHY calibration and coexistence initialization
-into an H2 image to keep that contract checked. The Wi-Fi, BLE and IEEE 802.15.4 drivers are
-compile-gated on the H2: selecting one is a compile error.
+The target links the PHY and coexistence archives from the `esp-wifi-sys` pin. In H2 images
+without BLE, `hal.radio.blobs` and the shared PHY and modem clock helpers remain available.
+The example build's `test` step checks the link for those entry points. H2 BLE and portable
+IEEE 802.15.4 use separate opt-in targets. H2 does not support Wi-Fi.
 
 `examples/espressif/esp/src/selftest_h2.zig` checks the port on a bare module with no wiring and
 reports over USB Serial/JTAG. Build it in `examples/espressif/esp` with
@@ -2901,10 +2899,28 @@ or block. Buffers support 255-byte ACL payloads and full-length HCI events.
 
 `selftest_ble_hci` needs no peer or wiring. It checks HCI Reset, Read Local Version,
 Read BD_ADDR and LE Read Buffer Size, including completion status and response
-length. Output starts after 1.5 seconds and repeats `SELFTEST ble_hci DONE
+length. It also enables non-connectable advertising, checks that HCI still responds
+after 350 ms of advertising, and checks that advertising disables successfully.
+The test waits for the controller's initial HCI credit before Reset. Each command
+must complete successfully and return a credit. Hardware Error and unexpected
+events end the test and their event codes are logged. Reset the board before the
+next test, as advertising may still be active.
+Output starts after 1.5 seconds and repeats `SELFTEST ble_hci DONE
 pass=N fail=M` every three seconds. Evidence: see the per-build counts under
 "BLE bench examples" below (at 24ebc5d1: 4/4 in 3 of 3 boots each on the Super Mini ESP32-C6
 and XIAO ESP32-C6).
+
+## ESP32-H2 BLE controller
+
+Derive the image-boot target with `mb.ports.esp.with_ble(mb.ports.esp.chips.esp32_h2)`.
+Select `.radio = .{ .radios = .{ .wifi = false, .ble = true } }` and enable the
+RTOS and interrupt stack. Register `hal.radio.ble_interrupt_handler` on interrupt
+29 and the RTOS handler on interrupt 31. See `selftest_ble_hci` and
+`selftest_ble_smp` for complete configurations. The H2 uses the same transport
+and shared host as the C6. Only `Controller.start` can initialize the controller.
+BLE owns the modem until reset, and the H2 light and
+deep sleep entry points are unavailable in BLE images. See the
+[controller design](../../../docs/design/esp32-h2-ble.md).
 
 ## Minimal Zig BLE host
 

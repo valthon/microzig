@@ -436,6 +436,33 @@ pub fn init(dep: *std.Build.Dependency) ?Self {
     };
 }
 
+/// Add the pinned controller and baseband archives to an H2 BLE image.
+pub fn with_ble(_: Self, target: *const microzig.Target) *const microzig.Target {
+    if (!std.mem.eql(u8, target.chip.name, "ESP32-H2"))
+        @panic("with_ble requires an ESP32-H2 target");
+    var hal = target.hal.?;
+    const b = target.dep.builder;
+    for (hal.imports) |entry| {
+        if (std.mem.eql(u8, entry.name, "esp-h2-ieee802154-archives"))
+            @panic("with_ble cannot be combined with with_portable_ieee802154");
+    }
+    const sys = b.lazyDependency("esp-wifi-sys", .{}).?;
+    const archives = b.createModule(.{
+        .root_source_file = b.addWriteFiles().add("h2_ble_archives.zig", ""),
+        .target = b.resolveTargetQuery(target.zig_target),
+    });
+    archives.addObjectFile(sys.path("esp-wifi-sys-esp32h2/libs/libble_app.a"));
+    archives.addObjectFile(sys.path("esp-wifi-sys-esp32h2/libs/libbtbb.a"));
+    hal.imports = std.mem.concat(b.allocator, Import, &.{ hal.imports, &.{
+        .{ .name = "esp-h2-ble-archives", .module = archives },
+    } }) catch @panic("OOM");
+    var chip = target.chip;
+    chip.patch_files = std.mem.concat(b.allocator, std.Build.LazyPath, &.{ chip.patch_files, &.{
+        b.path("patches/esp32_h2_ble.zon"),
+    } }) catch @panic("OOM");
+    return target.derive(.{ .chip = chip, .hal = hal });
+}
+
 /// Preserve cache-off execution for a C6 or H2 image-boot application opting into
 /// the portable 802.15.4 MAC. Derive from the chip or XIAO image-boot target.
 pub fn with_portable_ieee802154(_: Self, target: *const microzig.Target) *const microzig.Target {
@@ -446,6 +473,10 @@ pub fn with_portable_ieee802154(_: Self, target: *const microzig.Target) *const 
     const b = dep.builder;
     hal.root_source_file = portable_radio_hal_source(b);
     if (std.mem.eql(u8, chip.name, "ESP32-H2")) {
+        for (hal.imports) |entry| {
+            if (std.mem.eql(u8, entry.name, "esp-h2-ble-archives"))
+                @panic("with_portable_ieee802154 cannot be combined with with_ble");
+        }
         cpu.root_source_file = h2_portable_cpu_source(b);
         chip.patch_files = std.mem.concat(b.allocator, std.Build.LazyPath, &.{ chip.patch_files, &.{
             b.path("patches/esp32_h2_ieee802154.zon"),
@@ -596,16 +627,34 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&b.addRunArtifact(flash_store_tests).step);
 
     if (b.lazyDependency("esp-wifi-sys", .{})) |sys| {
+        const rv32 = b.resolveTargetQuery(.{ .cpu_arch = .riscv32, .os_tag = .freestanding });
+        const h2_header = wifi_headers(b, sys, "esp32h2", rv32);
+        const h2_layout = b.addObject(.{
+            .name = "h2-ble-layout",
+            .root_module = b.createModule(.{
+                .root_source_file = b.path("src/hal/radio/ble/config_h2_layout.zig"),
+                .target = rv32,
+                .imports = &.{.{ .name = "esp-bt-h2", .module = h2_header }},
+            }),
+        });
+        test_step.dependOn(&h2_layout.step);
+
         const headers = wifi_headers(b, sys, "esp32c6", target);
-        const HostRadios = enum { coex, wifi_disabled, wifi_only, ble_only };
-        for ([_]HostRadios{ .coex, .wifi_disabled, .wifi_only, .ble_only }) |radios| {
+        const HostRadios = enum { coex, wifi_disabled, wifi_only, ble_only, h2_ble_only };
+        for (std.enums.values(HostRadios)) |radios| {
+            const ble_only = radios == .ble_only or radios == .h2_ble_only;
             const host_microzig = b.createModule(.{
-                .root_source_file = b.path(if (radios == .ble_only)
+                .root_source_file = b.path(if (ble_only)
                     "src/hal/radio/test_ble_host.zig"
                 else
                     "src/hal/usb_serial_jtag/test_microzig.zig"),
             });
-            if (radios != .ble_only) {
+            if (ble_only) {
+                const options = b.addOptions();
+                options.addOption([]const u8, "chip_name", if (radios == .h2_ble_only) "ESP32-H2" else "ESP32-C6");
+                options.addOption(u32, "tick_hz", if (radios == .h2_ble_only) 100 else 1000);
+                host_microzig.addOptions("test-ble-options", options);
+            } else {
                 const options = b.addOptions();
                 options.addOption(bool, "wifi", radios != .wifi_disabled);
                 options.addOption(bool, "coex", radios != .wifi_only);
@@ -629,7 +678,8 @@ pub fn build(b: *std.Build) void {
                         "timer worker dispatches",
                         "timer worker stops",
                     },
-                    .ble_only => &.{"BLE-only task ABI removes a timed waiter and reclaims the task"},
+                    .ble_only => &.{ "BLE-only ", "BLE controller " },
+                    .h2_ble_only => &.{ "BLE controller ", "BLE-only NPL" },
                 },
             });
             host_microzig.addImport("hal-under-test", unit_tests.root_module);
@@ -642,7 +692,7 @@ pub fn build(b: *std.Build) void {
                 .root_source_file = b.path("src/hal/interrupt_encoding.zig"),
             }));
             test_step.dependOn(&b.addRunArtifact(unit_tests).step);
-            if (radios != .coex and radios != .wifi_only) continue;
+            if (radios == .wifi_disabled or radios == .ble_only) continue;
 
             // Run expected panics and the debug logging probe in isolated processes.
             const RadioProbe = [2][]const u8;
@@ -652,6 +702,9 @@ pub fn build(b: *std.Build) void {
                 .{ "rejects both stops", "Wi-Fi stop: the PP queue rejected the interface stop and the hardware stop (ESP_ERR_WIFI_POST)" },
                 .{ "fails after the interfaces stopped", "Wi-Fi stop failed after the interfaces stopped" },
                 .{ "timer setfn panics when allocation fails", "radio timer_setfn: out of memory" },
+            } else if (radios == .h2_ble_only) &.{
+                .{ "H2 callout init panics when the callout allocation fails", "BLE NPL allocation failed" },
+                .{ "H2 callout init panics when the nested event allocation fails", "BLE NPL allocation failed" },
             } else &.{
                 .{ "timer worker cannot release its own final reference", "radio timer worker cannot release its own final reference" },
                 .{ "ISR queue send and yield are silent with OSI debug logging enabled", "" },
@@ -687,6 +740,21 @@ pub fn build(b: *std.Build) void {
         }));
         test_step.dependOn(&b.addRunArtifact(radio_tests).step);
     }
+
+    const h2_ble_import_checker = b.createModule(.{
+        .root_source_file = b.path("src/tools/check_h2_ble_imports.zig"),
+        .target = b.graph.host,
+    });
+    const check_h2_ble_imports = b.addRunArtifact(b.addExecutable(.{
+        .name = "check-h2-ble-imports",
+        .root_module = h2_ble_import_checker,
+    }));
+    check_h2_ble_imports.addDirectoryArg(b.path("src/hal"));
+    check_h2_ble_imports.has_side_effects = true;
+    const h2_ble_import_step = b.step("test-h2-ble-imports", "Check the ESP32-H2 BLE import closure");
+    h2_ble_import_step.dependOn(&check_h2_ble_imports.step);
+    h2_ble_import_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = h2_ble_import_checker })).step);
+    test_step.dependOn(h2_ble_import_step);
 
     // Compile the actual C6 ABI layout on RV32 even on a 64-bit test host.
     const coex_layout = b.addObject(.{ .name = "coex-layout", .root_module = b.createModule(.{

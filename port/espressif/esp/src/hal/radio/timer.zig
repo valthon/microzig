@@ -136,9 +136,9 @@ pub fn arm(
         defer mutex.unlock();
 
         if (find(ets_timer)) |tim| {
-            const now: time.Absolute = if (host_test) .from_us(0) else get_time_since_boot();
+            const now: time.Absolute = if (host_test) .from_us(0) else timer_now();
             const interval: time.Duration = if (repeat) .from_us(@max(duration.to_us(), 1)) else duration;
-            tim.deadline = .init_relative(now, interval);
+            tim.deadline = .init_relative(now, dispatch_interval(interval));
             tim.periodic = if (repeat) interval else null;
         } else {
             log.warn("arm: timer not found based on ets_timer", .{});
@@ -181,9 +181,26 @@ const WorkerWait = struct {
     }
 };
 
+fn timer_now() time.Absolute {
+    if (comptime microzig.options.hal.radio.radios.ble) {
+        const cs = microzig.interrupt.enter_critical_section();
+        defer cs.leave();
+        return get_time_since_boot();
+    }
+    return get_time_since_boot();
+}
+
+fn dispatch_interval(interval: time.Duration) time.Duration {
+    // The coexistence worker also runs the C6 BLE PHY tracking timer.
+    // Cover the phase of the truncated microsecond snapshot on every arm.
+    if (comptime !host_test and microzig.options.hal.radio.radios.ble)
+        if (interval.to_us() != 0) return .from_us(interval.to_us() +| 1);
+    return interval;
+}
+
 fn task_fn() void {
     while (!exit_flag.load(.monotonic))
-        run_scan(get_time_since_boot, WorkerWait{}, rtos.Duration.us_per_tick);
+        run_scan(timer_now, WorkerWait{}, rtos.Duration.us_per_tick);
 }
 
 fn run_scan(comptime clock: fn () time.Absolute, signal: anytype, us_per_tick: u32) void {
@@ -221,7 +238,7 @@ fn take_expired(now: time.Absolute) ?struct { CallbackFn, ?*anyopaque } {
     const tim = find_expired(now) orelse return null;
     tim.dispatched = true;
     if (tim.periodic) |period| {
-        tim.deadline = .init_relative(now, period);
+        tim.deadline = .init_relative(now, dispatch_interval(period));
     } else {
         tim.deadline = .no_deadline;
     }

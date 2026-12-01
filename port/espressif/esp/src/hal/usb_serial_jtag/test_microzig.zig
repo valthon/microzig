@@ -60,3 +60,9 @@ pub const interrupt = struct {
         if (self.enable_on_leave) enabled = true;
     }
 };
+
+pub const cpu = struct {
+    pub const interrupt = struct {
+        pub const Source = enum(u7) { _ };
+    };
+};

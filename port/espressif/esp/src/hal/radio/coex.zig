@@ -10,6 +10,11 @@ const rtos = @import("../rtos.zig");
 const Handle = ?*anyopaque;
 const Adapter = abi.Adapter;
 
+pub const ble_status_funcs: @import("ble/abi.zig").CoexFuncs = .{
+    .set = osi.coex_schm_status_bit_set,
+    .clear = osi.coex_schm_status_bit_clear,
+};
+
 pub extern fn coex_status_get(bitmap: u8) u32;
 pub extern fn coex_schm_get_phase_by_idx(index: c_int) ?*anyopaque;
 extern fn esp_coex_adapter_register(*Adapter) c_int;

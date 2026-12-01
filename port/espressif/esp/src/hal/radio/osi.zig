@@ -1,7 +1,6 @@
 const shared = @import("shared-registers");
 const std = @import("std");
 const assert = std.debug.assert;
-const builtin = @import("builtin");
 
 const c = @import("esp-wifi-driver");
 const microzig = @import("microzig");
@@ -24,29 +23,14 @@ const coex_enabled = radio.coex_enabled;
 const coex = @import("coex.zig");
 const callback_context = @import("callback_context.zig");
 const phy_modems = @import("phy_modems.zig");
-const shared_heap = @import("shared_heap.zig");
+const blob_osi = @import("blob_osi.zig");
 
-/// The allocator of the blob-facing C callbacks in this file. The blobs
-/// call `malloc(size_t)` and `free(void *)` by symbol, and the adapter
-/// table's `void *(*_malloc)(size_t size)` and `void (*_free)(void *p)`
-/// (esp-wifi-sys `c/include/esp_private/wifi_os_adapter.h:73-74`) carry no
-/// context argument, so these callbacks cannot be handed an allocator.
-///
-/// Read by those callbacks (`malloc`, `calloc`, `free`, the semaphore,
-/// mutex, queue and task create and delete slots, `timer_setfn` and
-/// `timer_done`) and by the Zig code that frees what they allocated: the
-/// Wi-Fi PP task, the eloop reservation, the radio timer worker and nodes.
-///
-/// A coexistence image keeps no allocator here: this reads the route
-/// `radio.attach_shared_heap` writes once (`shared_heap.zig`), and returns
-/// `Allocator.failing` until then. A single-radio image returns
-/// `gpa`, which the first owner's `radio.init` writes in a critical section.
-pub inline fn callback_allocator() std.mem.Allocator {
-    return if (coex_enabled) shared_heap.callback_allocator() else gpa;
-}
-
-/// Single-radio images only; see `callback_allocator`.
-pub var gpa: if (coex_enabled) void else std.mem.Allocator = if (coex_enabled) {} else undefined;
+pub const callback_allocator = blob_osi.callback_allocator;
+pub const malloc = blob_osi.malloc;
+pub const calloc = blob_osi.calloc;
+pub const free = blob_osi.free;
+pub const __assert_func = blob_osi.__assert_func;
+const delete_blob_task = blob_osi.delete_blob_task;
 
 pub var wifi_interrupt_handler: ?struct {
     f: *const fn (?*anyopaque) callconv(.c) void,
@@ -100,63 +84,6 @@ pub fn strrchr(str: ?[*:0]const u8, chr: u32) callconv(.c) ?[*:0]const u8 {
     } else {
         return null;
     }
-}
-
-pub fn __assert_func(
-    file: ?[*:0]const u8,
-    line: u32,
-    func: ?[*:0]const u8,
-    failed_expr: ?[*:0]const u8,
-) callconv(.c) void {
-    switch (builtin.mode) {
-        .Debug, .ReleaseSafe => {
-            log.err("assertion failed: `{s}` in file {s}, line {}, function {s}", .{
-                failed_expr orelse "",
-                file orelse "",
-                line,
-                func orelse "",
-            });
-            @panic("assertion failed");
-        },
-        .ReleaseSmall => @panic("assertion failed"),
-        .ReleaseFast => unreachable,
-    }
-}
-
-pub fn malloc(len: usize) callconv(.c) ?*anyopaque {
-    log.debug("malloc {}", .{len});
-
-    if (len == 0) return null;
-    const alloc_len = std.math.add(usize, 8, len) catch return null;
-    const buf = callback_allocator().rawAlloc(alloc_len, .@"8", @returnAddress()) orelse {
-        log.warn("failed to allocate memory: {}", .{len});
-        return null;
-    };
-
-    const stored_len: *usize = @ptrCast(@alignCast(buf));
-    stored_len.* = len;
-    return @ptrFromInt(@intFromPtr(buf) + 8);
-}
-
-pub fn calloc(number: usize, size: usize) callconv(.c) ?*anyopaque {
-    const total_size = std.math.mul(usize, number, size) catch return null;
-    if (malloc(total_size)) |ptr| {
-        @memset(@as([*]u8, @ptrCast(ptr))[0..total_size], 0);
-        return ptr;
-    }
-    return null;
-}
-
-pub fn free(ptr: ?*anyopaque) callconv(.c) void {
-    log.debug("free {?}", .{ptr});
-
-    // NOTE: The wifi driver calls this function with null sometimes. Just
-    // ignore it.
-    if (ptr == null) return;
-
-    const buf_ptr: [*]u8 = @ptrFromInt(@intFromPtr(ptr) - 8);
-    const buf_len: *usize = @ptrCast(@alignCast(buf_ptr));
-    callback_allocator().rawFree(buf_ptr[0 .. 8 + buf_len.*], .@"8", @returnAddress());
 }
 
 pub fn puts(ptr: ?*anyopaque) callconv(.c) void {
@@ -735,13 +662,6 @@ pub fn event_group_wait_bits() callconv(.c) void {
     @panic("event_group_wait_bits: not implemented");
 }
 
-fn task_wrapper(
-    task_entry: *const fn (param: ?*anyopaque) callconv(.c) noreturn,
-    param: ?*anyopaque,
-) noreturn {
-    task_entry(param);
-}
-
 extern var pp_task_hdl: ?*rtos.Task;
 
 fn task_create_common(
@@ -755,18 +675,7 @@ fn task_create_common(
 ) i32 {
     _ = core_id; // autofix
 
-    if (stack_depth == 0) return 0;
-    const debug_stack_extra = if (builtin.mode == .debug) 6000 else 0;
-    const stack_size = std.math.add(u32, stack_depth, debug_stack_extra) catch return 0;
-    const task_entry: *const fn (param: ?*anyopaque) callconv(.c) noreturn = @ptrCast(@alignCast(task_func));
-    const task: *rtos.Task = rtos.spawn(callback_allocator(), task_wrapper, .{ task_entry, param }, .{
-        .name = std.mem.span(name),
-        .priority = @fromBackingInt(@truncate(prio)),
-        .stack_size = stack_size,
-    }) catch {
-        log.warn("failed to create task", .{});
-        return 0;
-    };
+    const task = blob_osi.spawn_task(task_func, name, stack_depth, param, prio, false) orelse return 0;
 
     if (microzig.options.hal.radio.radios.wifi and task_handle == @as(?*anyopaque, @ptrCast(&pp_task_hdl))) {
         // C3/C6 libpp.a pp_create_task loads &pp_task_hdl at +0x154, calls at +0x164.
@@ -825,19 +734,6 @@ pub fn task_delete(handle: ?*anyopaque) callconv(.c) void {
     // C6 libble_app.a r_ble_controller_disable+0xc loads the saved handle,
     // skips NULL at +0x14, and calls ExtFuncs.task_delete at +0x20.
     delete_blob_task(handle, rtos.get_current_task(), null, rtos.detach_task, rtos.yield);
-}
-
-fn delete_blob_task(
-    handle: ?*anyopaque,
-    current: *rtos.Task,
-    retained_worker: ?*rtos.Task,
-    comptime detach: anytype,
-    comptime yield: anytype,
-) void {
-    const task: *rtos.Task = @ptrCast(@alignCast(handle orelse return yield(.exit)));
-    if (task == current) return yield(.exit);
-    detach(task);
-    if (task != retained_worker) rtos.free_exited_task(callback_allocator(), task);
 }
 
 // C6 libnet80211.a esp_wifi_stop posts three stop steps to the PP task through

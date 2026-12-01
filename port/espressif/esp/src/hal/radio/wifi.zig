@@ -3191,10 +3191,10 @@ test "single-radio cleanup joins and reclaims both packet-worker deletion paths"
     for ([_]bool{ false, true }) |manual| {
         var accounting = std.testing.FailingAllocator.init(std.testing.allocator, .{});
         var route: @import("shared_heap.zig").TestRoute = .{};
-        const previous_gpa = osi.gpa;
-        if (radio.coex_enabled) route.install(accounting.allocator()) else osi.gpa = accounting.allocator();
+        const previous_gpa = @import("blob_osi.zig").gpa;
+        if (radio.coex_enabled) route.install(accounting.allocator()) else @import("blob_osi.zig").gpa = accounting.allocator();
         defer if (radio.coex_enabled) route.restore() else {
-            osi.gpa = previous_gpa;
+            @import("blob_osi.zig").gpa = previous_gpa;
         };
         const mem = try osi.callback_allocator().alignedAlloc(u8, .@"16", @sizeOf(rtos.Task) + 64);
         const worker: *rtos.Task = @ptrCast(mem.ptr);

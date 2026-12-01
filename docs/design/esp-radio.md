@@ -4,6 +4,11 @@ Covers: port/espressif/esp/README.md, port/espressif/esp/build.zig, port/espress
 
 ## Purpose
 
+The [ESP32-H2 BLE design](esp32-h2-ble.md) documents the chip adapters and the common HCI
+controller that H2 and C6 share. H2 selects BLE through `with_ble` and the BLE radio option.
+The controller registers the shared blob allocation and task hooks directly. The Wi-Fi OSI
+wraps those task primitives to retain its PP worker during teardown.
+
 The C3 and C6 radio HAL connects vendor libraries to MicroZig's RTOS and keeps the timer worker
 live while a radio holds a reference. In C6 Wi-Fi + BLE images the HAL installs the coexistence
 adapter for the vendor RF arbiter. The IEEE 802.15.4 MAC has its own state machine.
@@ -111,14 +116,19 @@ Use one calling task and keep the session stationary. Wait for session deinit to
 stopping or reconfiguring Wi-Fi. Use only the wrapper to call ESP-NOW while the session is active.
 An outstanding send completion makes deinit return `Busy` in either image.
 
-**BLE** starts from a task and checks the CPU clock configuration (C6 TRM §8.2.4.1, as cited at
-`port/espressif/esp/src/hal/radio/bluetooth.zig:Controller.start`). It acquires a common reference before
+**BLE** checks task context, RTOS initialization, the coexistence heap and the CPU clock before
+checking the singleton claim. The C6 clock check follows C6 TRM §8.2.4.1. After claiming, C6
+acquires a common reference before
 starting NPL and enabling controller clocks. In coexistence it registers status callbacks before
 coex init, then initializes the controller and stack. It enables the BT PHY modem, baseband and coex
 before enabling the stack and controller. The higher-priority coex NPL callout worker must block
 for at least one RTOS tick between polls so startup can resume after spawn. BLE-only uses a private
 PHY and tracking task. Keep the controller and allocator live and stationary for the boot. BLE
 holds its reference for the boot because it has no shutdown API. A failure after claim requires reboot.
+On H2, BLE startup verifies that modem bus master M4 is in TEE mode so the MAC can access
+SRAM. BLE holds that mode for the boot. See [ESP32-H2 BLE](esp32-h2-ble.md) for the
+ownership and source references. The C6 and H2 reset hooks pulse BT MAC and BT baseband
+together, with the coex timer armed first on C6 when coex is enabled.
 
 **IEEE 802.15.4** acquires the common layer before clocks, PHY, baseband and MAC setup. Serialize calls
 on one task and keep the handle and DMA buffers stationary through teardown. Teardown stops and
@@ -142,7 +152,7 @@ Wi-Fi use task slots. See `port/espressif/esp/src/hal/radio/coex.zig:adapter`.
 
 | Entry or event | Context and contract |
 | --- | --- |
-| Heap attach, common acquire and release, and BLE start | In coexistence they return `WouldBlock` in ISRs or callbacks marked by `port/espressif/esp/src/hal/radio/callback_context.zig:Scope`. Defer these calls to an application task. ESP-NOW init and deinit return `Busy` in these contexts. |
+| Heap attach, common acquire and release, and BLE start | In coexistence they return `WouldBlock` in ISRs or callbacks marked by `port/espressif/esp/src/hal/radio/callback_context.zig:Scope`. BLE checks the context even when its singleton is already claimed. Defer these calls to an application task. ESP-NOW init and deinit return `Busy` in these contexts. |
 | Coex task semaphore slots | They panic on ISR entry. Take forwards the timeout and give returns 0 when full. |
 | Coex ISR semaphore slots | Take polls and ignores its wake pointer. Give returns 0 when full and sets the optional wake flag on a higher-priority wake. |
 | Coex scheme timer slots | They panic on ISR entry. Scheme `setfn` requires the pre-init reservation. |
@@ -173,7 +183,7 @@ The ESP port's `test` step (`port/espressif/esp/build.zig:build`) runs these hos
 - “public Wi-Fi deinit completes when StaStop calls public init” checks common lifecycle refusal from a Wi-Fi callback. “public Wi-Fi stop hands every stop step the reserved ioctl” checks the coex stop allocation. `hal-host-wifi_only` runs “single-radio adapter runs before driver init and releases the radio on failure”. All three are in `radio/wifi.zig`. See the [Wi-Fi evidence](esp-wifi-handle.md#evidence) for the other handle and cleanup tests.
 - “a driver deinit without heap for its ioctl stays pending and is retried” and “a deleted blob task is freed into the callback route, the PP task only by teardown” in `radio/osi.zig` check deinit allocation and worker reclamation.
 - The separate ESP-NOW host test artifact runs “ownership, start requirement, init rollback, and late callback after deinit”, “delayed completion prevents teardown and reuse until the old send completes”, “ESP-NOW rejects lifecycle re-entry before changing ownership” and “a Wi-Fi + BLE selection runs ESP-NOW over Wi-Fi” in `radio/espnow_session.zig`. These tests exercise the wrapper and leave Wi-Fi ordering and vendor API exclusivity to callers.
-- “callout init returns ENOMEM and can retry after its event allocation fails” in `radio/ble/npl.zig` covers coex NPL callout rollback. There is no direct test for void-hook exhaustion.
+- “C6 coexistence callout init returns ENOMEM and rolls back either allocation failure” in `radio/ble/npl.zig` covers rollback and retry. There is no direct test for void-hook exhaustion.
 - The port records both start orders and Wi-Fi cycling under a live BLE link with
   `selftest_coex_wifi_ble` on Super Mini ESP32-C6. [Port README](../../port/espressif/esp/README.md)
 - The host verifies PHY hook nesting with and without an outer critical section. The

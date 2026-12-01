@@ -9,6 +9,9 @@ Ordinary GPIO wake requires light sleep with retained peripherals. The applicati
 USB Serial/JTAG detachment and reattachment, and the host proves the restored link.
 Scope excludes automatic idle sleep, radio coordination, light-sleep power-down and wake stubs.
 
+Both sleep entry points are unavailable in ESP32-H2 BLE images. See the clock and
+controller lifecycle constraints in [ESP32-H2 BLE](esp32-h2-ble.md).
+
 ## Code map
 
 - `port/espressif/esp/src/hal.zig`: add `hal.sleep` as an alias of `hal.clocks.sleep` and

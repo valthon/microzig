@@ -24,7 +24,8 @@ pub const Scope = struct {
     previous: bool = false,
 
     pub inline fn enter() Scope {
-        if (!@import("../radio.zig").coex_enabled or in_isr()) return .{};
+        if (comptime !microzig.options.hal.radio.radios.coexistence()) return .{};
+        if (in_isr()) return .{};
         const task = current_task();
         const previous = task.in_radio_callback;
         task.in_radio_callback = true;
@@ -32,7 +33,7 @@ pub const Scope = struct {
     }
 
     pub inline fn leave(self: Scope) void {
-        if (@import("../radio.zig").coex_enabled) {
+        if (comptime microzig.options.hal.radio.radios.coexistence()) {
             if (self.task) |task| task.in_radio_callback = self.previous;
         }
     }

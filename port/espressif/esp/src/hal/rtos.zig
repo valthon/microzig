@@ -5,7 +5,6 @@ const log = std.log.scoped(.rtos);
 const microzig = @import("microzig");
 const enter_critical_section = microzig.interrupt.enter_critical_section;
 const host_test = @import("radio/callback_context.zig").host_test;
-const TrapFrame = if (host_test) void else microzig.cpu.TrapFrame;
 const rtos_options = microzig.options.hal.rtos;
 const radios = microzig.options.hal.radio.radios;
 const coex_enabled = radios.coexistence();
@@ -36,8 +35,9 @@ const systimer = @import("systimer.zig");
 // TODO: use @stackUpperBound when implemented
 // TODO: support SMP for other esp32 chips with multicore (far future)
 
-const STACK_ALIGN: std.mem.Alignment = .@"16";
-const EXTRA_STACK_SIZE = @max(@sizeOf(TrapFrame), 32 * @sizeOf(usize));
+const task_prepare = @import("radio/task_prepare.zig");
+const STACK_ALIGN = task_prepare.STACK_ALIGN;
+const EXTRA_STACK_SIZE = task_prepare.EXTRA_STACK_SIZE;
 
 pub const TickFrequency = enum(u32) {
     _,
@@ -212,6 +212,13 @@ fn init_scheduler(caller: *Task) void {
 
 /// Host tests drive the real ready and sleep queues without switching stacks.
 pub const TestScheduler = struct {
+    pub fn swap_initialized(value: bool) bool {
+        comptime assert(host_test);
+        const previous = initialized;
+        initialized = value;
+        return previous;
+    }
+
     pub fn init(caller: *Task) void {
         comptime assert(host_test);
         caller.state = .running;
@@ -238,6 +245,11 @@ pub const TestScheduler = struct {
     pub fn has_sleepers() bool {
         comptime assert(host_test);
         return rtos_state.sleep_queues[0].first != null or rtos_state.sleep_queues[1].first != null;
+    }
+
+    pub fn yield_current(action: YieldAction) void {
+        comptime assert(host_test);
+        _ = yield_inner(action);
     }
 };
 
@@ -268,68 +280,7 @@ pub fn spawn(
     options: SpawnOptions,
 ) !*Task {
     assert(options.priority != .idle);
-
-    const Args = @TypeOf(args);
-    const args_align: std.mem.Alignment = comptime .fromByteUnits(@alignOf(Args));
-
-    const result_type_info = @typeInfo(@typeInfo(@TypeOf(function)).@"fn".return_type.?);
-    switch (result_type_info) {
-        .noreturn, .void => {},
-        else => @compileError("the return type of an rtos task must be noreturn or void"),
-    }
-
-    const TypeErased = struct {
-        fn call() callconv(.c) void {
-            // interrupts are initially disabled in new tasks
-            microzig.cpu.interrupt.enable_interrupts();
-
-            const context_ptr: *const Args =
-                @ptrFromInt(args_align.forward(@intFromPtr(rtos_state.current_task) + @sizeOf(Task)));
-
-            @call(.auto, function, context_ptr.*);
-
-            if (result_type_info != .noreturn) {
-                yield(.exit);
-                unreachable;
-            }
-        }
-    };
-
-    const alloc_align = comptime STACK_ALIGN.max(.of(Task)).max(args_align);
-
-    const args_start = args_align.forward(@sizeOf(Task));
-    const stack_start = STACK_ALIGN.forward(args_start + @sizeOf(Args));
-    const stack_payload_end = std.math.add(usize, stack_start, options.stack_size) catch return error.OutOfMemory;
-    const padding = STACK_ALIGN.toByteUnits() - 1;
-    const padded_end = std.math.add(usize, stack_payload_end, EXTRA_STACK_SIZE + padding) catch return error.OutOfMemory;
-    const stack_end = STACK_ALIGN.backward(padded_end);
-
-    const alloc_size = stack_end;
-    const raw_alloc = try gpa.alignedAlloc(u8, alloc_align, alloc_size);
-
-    const task: *Task = @ptrCast(@alignCast(raw_alloc));
-
-    const task_args: *Args = @ptrCast(@alignCast(raw_alloc[args_start..][0..@sizeOf(Args)]));
-    task_args.* = args;
-
-    const stack: []u8 = raw_alloc[stack_start..stack_end];
-    if (!host_test) {
-        if (rtos_options.paint_stack_byte) |paint_byte| @memset(stack, paint_byte);
-    }
-
-    task.* = .{
-        .name = options.name,
-        .context = .{
-            .sp = stack[stack.len..].ptr,
-            .pc = if (host_test) null else &TypeErased.call,
-            .fp = null,
-        },
-        .stack = stack,
-        .priority = options.priority,
-    };
-
-    if (task_teardown_enabled) task.allocation_alignment = alloc_align;
-
+    const task = try task_prepare.prepare_task(gpa, function, args, options);
     const cs = enter_critical_section();
     defer cs.leave();
 
@@ -794,6 +745,7 @@ pub const Task = struct {
     in_radio_callback: if (coex_enabled) bool else void = if (coex_enabled) false else {},
     active_wait: if (task_teardown_enabled) ?ActiveWait else void = if (task_teardown_enabled) null else {},
     allocation_alignment: if (task_teardown_enabled) std.mem.Alignment else void = if (task_teardown_enabled) STACK_ALIGN else {},
+    ble: if (radios.ble) Ble else void = if (radios.ble) .{} else {},
 
     /// What is the deal with this task right now?
     state: State = .none,
@@ -811,6 +763,10 @@ pub const Task = struct {
     semaphore: Semaphore = .init(0, 1),
 
     const ActiveWait = struct { queue: *PriorityWaitQueue, node: *DoublyLinkedList.Node };
+    const Ble = struct {
+        handle: ?*anyopaque = null,
+        next: ?*Task = null,
+    };
 
     pub const State = enum {
         none,
@@ -960,6 +916,15 @@ pub const Duration = enum(u32) {
 
     pub fn from_ms(v: u32) Duration {
         return @fromBackingInt(v / ms_per_tick);
+    }
+
+    /// Round up and allow for starting just before a tick. Saturates at
+    /// the longest representable sleep. Zero remains a nonblocking yield.
+    pub fn from_ms_at_least(ms: u32) Duration {
+        if (ms == 0) return .from_ticks(0);
+        const us = @as(u64, ms) * 1000;
+        const ticks = (us - 1) / us_per_tick + 2;
+        return .from_ticks(@intCast(@min(ticks, std.math.maxInt(u32))));
     }
 
     pub fn from_ticks(v: u32) Duration {

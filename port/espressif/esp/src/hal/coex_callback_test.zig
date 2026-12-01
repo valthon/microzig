@@ -68,7 +68,7 @@ pub fn main(init: std.process.Init) !void {
     if (diagnostics != 1) return error.DisabledDiagnosticCounter;
     diagnostics = 0;
 
-    const ble = @import("radio/bluetooth.zig").coex_funcs;
+    const ble = coex.ble_status_funcs;
     ble.set(1, 7);
     ble.clear(1, 2);
     osi.task_yield_from_isr();

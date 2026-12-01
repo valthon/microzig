@@ -218,7 +218,7 @@ var analog_clock_owned = false;
 var radio_calibrating = false;
 var slowclk_period: u32 = 0;
 var ieee802154_clocks_owned = false;
-const coex_enabled = @import("../radio.zig").coex_enabled;
+const coex_enabled = microzig.options.hal.radio.radios.coexistence();
 const ClockUsers = @import("../radio/shared_clocks.zig").Users;
 var clock_users: ClockUsers = .{};
 

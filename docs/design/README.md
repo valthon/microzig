@@ -76,3 +76,4 @@ Sections, in order (leave out a section that does not apply; never leave a headi
 | [ESP shared registers and the SYSTIMER counter read](esp-shared-registers.md) | atomic updates of multi-owner ESP registers, bounded counter snapshot |
 | [Key-value flash store](kv-store.md) | power-loss-safe store on raw flash, flash backends per port |
 | [ESP32-C6/H2 IEEE 802.15.4 radio](esp-ieee802154.md) | portable radio implementation design, ESP MAC backend and harness |
+| [ESP32-H2 BLE controller](esp32-h2-ble.md) | Shared C6/H2 BLE controller core and the H2 opt-in |

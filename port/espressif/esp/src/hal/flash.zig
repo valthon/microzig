@@ -161,7 +161,10 @@ pub const Flash = struct {
     fn image_end(self: Flash) Error!u32 {
         if (microzig.config.ram_image) return 0; // This image is entirely in RAM.
         const entry = @intFromPtr(&_start);
-        if (entry == 0x4200_0008) {
+        // with_ble on H2 uses image boot. That linker script has no
+        // microzig_data_load_start because the bootloader loads the data.
+        const h2_ble = comptime compatibility.chip == .esp32_h2 and microzig.options.hal.radio.radios.ble;
+        if (!h2_ble and entry == 0x4200_0008) {
             // Direct-boot linker: RAM text and initialized data follow rodata
             // in the binary; microzig_data_start includes the RAM text alias.
             const load = @extern(*const u8, .{ .name = "microzig_data_load_start", .linkage = .weak });

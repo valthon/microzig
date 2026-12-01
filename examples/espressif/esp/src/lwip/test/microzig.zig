@@ -192,6 +192,8 @@ const Timeout = union(enum) {
 };
 
 const Duration = struct {
+    pub const from_ms_at_least = from_ms;
+
     pub fn from_ms(_: u32) Duration {
         return .{};
     }

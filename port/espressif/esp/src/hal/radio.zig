@@ -115,7 +115,7 @@ pub fn init(session_allocator: Allocator) InitError!void {
     errdefer _ = refcount.rmw(.Sub, 1, .monotonic);
     if (callbacks.host_test) {
         try HostResources.start(gpa);
-        if (!coex_enabled) osi.gpa = gpa;
+        if (!coex_enabled) @import("radio/blob_osi.zig").gpa = gpa;
         return;
     }
     const radio_interrupt = microzig.options.hal.radio.interrupt;
@@ -132,7 +132,7 @@ pub fn init(session_allocator: Allocator) InitError!void {
         // phy_mem_init(); // only sets some global variable on esp32c3
 
         // A coexistence image routes the callbacks from attach_shared_heap.
-        if (!coex_enabled) osi.gpa = gpa;
+        if (!coex_enabled) @import("radio/blob_osi.zig").gpa = gpa;
 
         microzig.cpu.interrupt.map(.wifi_mac, radio_interrupt);
         microzig.cpu.interrupt.map(.wifi_pwr, radio_interrupt);

@@ -60,11 +60,19 @@ const advertising_data = [_]u8{ 2, 1, 6, ble_name.len + 1, 9 } ++ ble_name.*;
 /// How long a board scans for the peer's advertisement.
 const scan_ms = 5000;
 
+fn test_now() microzig.drivers.time.Absolute {
+    return if (coex)
+        .from_us(@import("ble_time.zig").now_us())
+    else
+        hal.time.get_time_since_boot();
+}
 fn deadline(ms: u32) microzig.drivers.time.Deadline {
-    return .init_relative(hal.time.get_time_since_boot(), .from_ms(ms));
+    if (!coex) return .init_relative(hal.time.get_time_since_boot(), .from_ms(ms));
+    const pad: u64 = if (ms == 0) 0 else 1;
+    return .init_relative(test_now(), .from_us(@as(u64, ms) * 1000 + pad));
 }
 fn expired(limit: microzig.drivers.time.Deadline) bool {
-    const time = hal.time.get_time_since_boot();
+    const time = test_now();
     return limit.is_reached_by(time) or run_limit.is_reached_by(time);
 }
 fn packet(out: []u8, kind: u8, phase: u8) void {
@@ -313,14 +321,14 @@ fn hear_peer(hold: microzig.drivers.time.Deadline) !bool {
     host.on_advertisement = peer_advertisement;
     host.advertisement_context = &heard;
     defer host.on_advertisement = null;
-    const start = hal.time.get_time_since_boot();
+    const start = test_now();
     try host.scan(true);
     const limit = deadline(scan_ms);
     while (!heard and !expired(limit)) try poll_host();
     try host.scan(false);
-    if (heard) std.log.info("SELFTEST espnow heard the peer's {s} after {d} ms", .{ ble_name, (hal.time.get_time_since_boot().to_us() - start.to_us()) / 1000 });
+    if (heard) std.log.info("SELFTEST espnow heard the peer's {s} after {d} ms", .{ ble_name, (test_now().to_us() - start.to_us()) / 1000 });
     while (!expired(hold)) try poll_host();
-    if (!hold.is_reached_by(hal.time.get_time_since_boot()))
+    if (!hold.is_reached_by(test_now()))
         std.log.warn("SELFTEST espnow run limit cut the advertising hold short", .{});
     return heard;
 }
