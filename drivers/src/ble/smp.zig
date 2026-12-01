@@ -387,7 +387,7 @@ pub const Session = struct {
         try self.config.crypto.random(&self.nonce);
     }
     fn send_confirm(self: *Session) Error!void {
-        try self.send_key(3, crypto.f4(self.keys.public.x, self.remote.x, self.nonce, self.z()));
+        try self.send_key(3, try crypto.f4(self.config.crypto, self.keys.public.x, self.remote.x, self.nonce, self.z()));
     }
     /// The first Passkey Entry confirm commits to a passkey bit (§2.3.5.6.3).
     fn passkey_confirm(self: *Session) Error!void {
@@ -402,7 +402,7 @@ pub const Session = struct {
             // §2.3.5.6.2: both sides show the value after the nonce exchange.
             // The responder's Pairing Random is already queued; the answer is
             // collected by poll_io without holding it back.
-            const value = crypto.g2(if (self.central) self.keys.public.x else self.remote.x, if (self.central) self.remote.x else self.keys.public.x, na, nb) % 1_000_000;
+            const value = (try crypto.g2(self.config.crypto, if (self.central) self.keys.public.x else self.remote.x, if (self.central) self.remote.x else self.keys.public.x, na, nb)) % 1_000_000;
             self.state = .compare;
             self.io_request = .{ .compare = value };
             return;
@@ -415,21 +415,21 @@ pub const Session = struct {
         const nb = if (self.central) self.peer_nonce else self.nonce;
         const a = if (self.central) self.local else self.peer;
         const b = if (self.central) self.peer else self.local;
-        self.derived = crypto.f5(self.dh, na, nb, a, b);
+        self.derived = try crypto.f5(self.config.crypto, self.dh, na, nb, a, b);
         std.crypto.secureZero(u8, &self.keys.private);
         std.crypto.secureZero(u8, &self.dh);
         self.state = .dh_check;
         if (self.central) {
-            try self.send_key(0x0d, self.check(false));
+            try self.send_key(0x0d, try self.check(false));
         } else if (self.peer_check) |value| {
             self.peer_check = null;
             try self.verify_check(value);
         }
     }
     fn verify_check(self: *Session, value: Key) Error!void {
-        if (!crypto.equal(value, self.check(true))) return self.abort(.dhkey_failed);
+        if (!crypto.equal(value, try self.check(true))) return self.abort(.dhkey_failed);
         self.authenticated = self.method != .just_works;
-        if (!self.central) try self.send_key(0x0d, self.check(false));
+        if (!self.central) try self.send_key(0x0d, try self.check(false));
         self.state = .encryption;
         if (self.central) self.start_encryption = true;
     }
@@ -470,12 +470,12 @@ pub const Session = struct {
             .display, .cancel => {},
         }
     }
-    fn check(self: *const Session, remote: bool) Key {
+    fn check(self: *const Session, remote: bool) SMP_Crypto.Error!Key {
         const local_first = !remote;
         const feature = if (self.central == local_first) self.request else self.response;
         var r: Key = @splat(0);
         if (self.passkey_method()) std.mem.writeInt(u32, r[12..16], self.passkey, .big);
-        return crypto.f6(self.derived.mac, if (local_first) self.nonce else self.peer_nonce, if (local_first) self.peer_nonce else self.nonce, r, .{ feature[3], feature[2], feature[1] }, if (local_first) self.local else self.peer, if (local_first) self.peer else self.local);
+        return crypto.f6(self.config.crypto, self.derived.mac, if (local_first) self.nonce else self.peer_nonce, if (local_first) self.peer_nonce else self.nonce, r, .{ feature[3], feature[2], feature[1] }, if (local_first) self.local else self.peer, if (local_first) self.peer else self.local);
     }
     /// An error (no queue space, a crypto failure) aborts the procedure with
     /// Pairing Failed (unspecified reason) before it is returned.
@@ -575,7 +575,7 @@ pub const Session = struct {
             if (self.central) try self.send_key(4, self.nonce) else if (self.passkey_method()) try self.passkey_confirm() else return self.abort(.invalid_parameters);
         } else if (op == 4 and !self.confirm_owed and (self.state == .random or (!self.central and self.state == .confirm and !self.passkey_method()))) {
             self.peer_nonce = crypto.reverse(16, data[1..17].*);
-            if ((self.central or self.passkey_method()) and !crypto.equal(self.confirm, crypto.f4(self.remote.x, self.keys.public.x, self.peer_nonce, self.z()))) return self.abort(.confirm_failed);
+            if ((self.central or self.passkey_method()) and !crypto.equal(self.confirm, try crypto.f4(self.config.crypto, self.remote.x, self.keys.public.x, self.peer_nonce, self.z()))) return self.abort(.confirm_failed);
             if (!self.central) try self.send_key(4, self.nonce);
             if (self.passkey_method() and self.round < 19) {
                 self.round += 1;
@@ -717,6 +717,8 @@ pub const TestCrypto = struct {
     steps_left: usize = 0,
     steps: usize = 0,
     fail_step: bool = false,
+    fail_encrypt: bool = false,
+    encrypt_calls: usize = 0,
     step_delay: ?struct { clock: *u64, ms: u64 } = null,
     nonce_clock: ?*u64 = null,
     job: ?SMP_Crypto.Job = null,
@@ -736,6 +738,14 @@ pub const TestCrypto = struct {
         }
         self.counter +%= 1;
         @memset(bytes, self.counter);
+    }
+    fn encrypt(ctx: *anyopaque, key: *const Key, block: *const Key) SMP_Crypto.Error!Key {
+        const self: *TestCrypto = @ptrCast(@alignCast(ctx));
+        self.encrypt_calls += 1;
+        if (self.fail_encrypt) return error.CryptoFailed;
+        var out: Key = undefined;
+        std.crypto.core.aes.Aes128.initEnc(key.*).encrypt(&out, block);
+        return out;
     }
     fn start(ctx: *anyopaque, job: SMP_Crypto.Job) SMP_Crypto.Error!void {
         const self: *TestCrypto = @ptrCast(@alignCast(ctx));
@@ -806,6 +816,7 @@ pub const TestCrypto = struct {
     pub fn config(self: *TestCrypto) Config {
         return .{ .crypto = .{ .ptr = self, .vtable = &.{
             .random_fn = random,
+            .encrypt_fn = encrypt,
             .start_fn = start,
             .step_fn = step,
             .cancel_fn = cancel,
@@ -845,6 +856,19 @@ const TestPair = struct {
         return error.DidNotConverge;
     }
 };
+test "smp: an AES provider failure aborts pairing with Unspecified Reason" {
+    var ca: TestCrypto = .{ .counter = 1 };
+    var cb: TestCrypto = .{ .counter = 2, .fail_encrypt = true };
+    var pair = TestPair.init(ca.config(), cb.config());
+    try pair.a.start(0);
+    try std.testing.expectError(error.CryptoFailed, pair.pump(null));
+    try std.testing.expectEqual(1, cb.encrypt_calls);
+    try std.testing.expectEqual(State.failed, pair.b.state);
+    try std.testing.expectEqual(@as(?u8, @backingInt(Failure.unspecified)), pair.b.failure);
+    try std.testing.expectEqualSlices(u8, &.{ 5, @backingInt(Failure.unspecified) }, pair.b.pop().?.data());
+    try std.testing.expectEqual(null, pair.b.pop());
+}
+
 test "both roles perform Just Works, Numeric Comparison and twenty passkey rounds" {
     inline for (.{ .{ IoCapability.no_input_output, IoCapability.no_input_output }, .{ IoCapability.display_yes_no, IoCapability.keyboard_display }, .{ IoCapability.keyboard_only, IoCapability.keyboard_display }, .{ IoCapability.keyboard_display, IoCapability.keyboard_only } }) |capabilities| {
         var ca: TestCrypto = .{ .counter = 1 };
@@ -923,11 +947,11 @@ test "SMP timeout poisons bearer; legacy, OOB and unsupported authentication fai
 }
 
 const TestStore = struct {
-    fn load(_: *anyopaque, _: Address) bonds.Error!?bonds.Bond {
+    fn load(_: *anyopaque, _: Address, _: SMP_Crypto) bonds.Error!?bonds.Bond {
         return null;
     }
-    fn save(_: *anyopaque, _: bonds.Bond) bonds.Error!void {}
-    fn remove(_: *anyopaque, _: Address) bonds.Error!void {}
+    fn save(_: *anyopaque, _: bonds.Bond, _: SMP_Crypto) bonds.Error!void {}
+    fn remove(_: *anyopaque, _: Address, _: SMP_Crypto) bonds.Error!void {}
     fn interface(context: *anyopaque) bonds.Store {
         return .{ .context = context, .load_fn = load, .save_fn = save, .remove_fn = remove };
     }

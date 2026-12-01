@@ -344,7 +344,7 @@ const Hardware = struct {
     const cpu = microzig.cpu;
     const irq = cpu.interrupt;
     const Pool = entropy.Pool;
-    const Provider = crypto.Provider;
+    const Provider = crypto.MpslProvider(sdc);
     const pool_size = memory.pool_size;
     const max_acl_size = sdc.HCI_DATA_PACKET_MAX_SIZE;
     const err_invalid = -sdc.NRF_EINVAL;
@@ -922,6 +922,24 @@ test "ble: enable order and PoolTooSmall" {
     }
 }
 
+test "ble: provider encryption runs in mpsl_only, enabled and failed" {
+    for ([_]bool{ false, true }) |too_small| {
+        Fake.begin();
+        var ble: TestBle = .{};
+        const provider = ble.security_crypto();
+        try ble.init(.crystal);
+        const key: [16]u8 = @splat(0xa5);
+        const block: [16]u8 = @splat(0x55);
+        const expected: [16]u8 = @splat(0xf0);
+        try std.testing.expectEqual(expected, try provider.encrypt(&key, &block));
+        if (too_small) {
+            Fake.state.requirement += 1;
+            try std.testing.expectError(error.PoolTooSmall, ble.enable());
+        } else try ble.enable();
+        try std.testing.expectEqual(expected, try provider.encrypt(&key, &block));
+    }
+}
+
 test "ble: SWI5 during the process call runs it again" {
     Fake.begin();
     var ble: TestBle = .{};
@@ -1009,6 +1027,8 @@ fn expect_unavailable(ble: *TestBle, enable_error: anyerror) !void {
     const provider = ble.security_crypto();
     var random: [1]u8 = undefined;
     try std.testing.expectError(error.CryptoFailed, provider.random(&random));
+    const zero: [16]u8 = @splat(0);
+    try std.testing.expectError(error.CryptoFailed, provider.encrypt(&zero, &zero));
     try std.testing.expectError(error.CryptoFailed, provider.start(.key_pair));
     provider.cancel();
     const base = std.crypto.ecc.P256.basePoint;
