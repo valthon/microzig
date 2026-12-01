@@ -17,6 +17,8 @@ pub const hfxo = struct {
     /// already runs; otherwise clear a stale event first so a start after a
     /// stop waits for the new one.
     pub fn start() void {
+        if (microzig.options.hal.ble)
+            @compileError("hal.clocks.hfxo.start is unavailable with hal.ble");
         switch (version) {
             .nrf51 => {
                 CLOCK.TASKS_HFCLKSTART = 1;
@@ -42,6 +44,8 @@ pub const hfxo = struct {
     /// running, as nrfx's clock_stop does, so that a start right after the
     /// stop does not see the stopping crystal as running and skip its start.
     pub fn stop() void {
+        if (microzig.options.hal.ble)
+            @compileError("hal.clocks.hfxo.stop is unavailable with hal.ble");
         switch (version) {
             .nrf51 => {
                 CLOCK.TASKS_HFCLKSTOP = 1;
@@ -84,6 +88,8 @@ pub const lfclk = struct {
     /// The stop does not track other HFXO requesters, so call this before
     /// them, as hal.time.init does.
     pub fn calibrate() void {
+        if (microzig.options.hal.ble)
+            @compileError("hal.clocks.lfclk.calibrate is unavailable with hal.ble");
         switch (version) {
             .nrf51 => {
                 CLOCK.EVENTS_DONE = 0;
@@ -102,6 +108,8 @@ pub const lfclk = struct {
     }
 
     pub fn set_source(comptime source: Source) void {
+        if (microzig.options.hal.ble)
+            @compileError("hal.clocks.lfclk.set_source is unavailable with hal.ble");
         switch (version) {
             .nrf51 => {
                 CLOCK.LFCLKSRC.write(.{
@@ -132,6 +140,8 @@ pub const lfclk = struct {
     }
 
     pub fn get_source() Source {
+        if (microzig.options.hal.ble)
+            @compileError("hal.clocks.lfclk.get_source is unavailable with hal.ble");
         const source = CLOCK.LFCLKSRC.read();
         switch (version) {
             .nrf51 => {
@@ -159,6 +169,8 @@ pub const lfclk = struct {
     /// Start the LFCLK and wait for this start. Clear LFCLKSTARTED first so
     /// that an event from an earlier start cannot end the wait.
     pub fn start() void {
+        if (microzig.options.hal.ble)
+            @compileError("hal.clocks.lfclk.start is unavailable with hal.ble");
         switch (version) {
             .nrf51 => {
                 CLOCK.EVENTS_LFCLKSTARTED = 0;
@@ -174,6 +186,8 @@ pub const lfclk = struct {
     }
 
     pub fn stop() void {
+        if (microzig.options.hal.ble)
+            @compileError("hal.clocks.lfclk.stop is unavailable with hal.ble");
         switch (version) {
             .nrf51 => {
                 CLOCK.TASKS_LFCLKSTOP = 1;

@@ -232,6 +232,8 @@ pub const base = struct {
     pub const BlockMemory = @import("base/BlockMemory.zig");
     pub const IEEE802154_Radio = @import("base/IEEE802154_Radio.zig");
     pub const I2C_Device = @import("base/I2C_Device.zig");
+    pub const SMP_Crypto = @import("base/SMP_Crypto.zig");
+    pub const HCI_Transport = @import("base/HCI_Transport.zig");
 };
 
 test {
@@ -278,4 +280,12 @@ test {
     _ = @import("wireless/cyw43/sdpcm.zig");
     _ = @import("wireless/cyw43/wifi.zig");
     _ = @import("wireless/cyw43439/wifi.zig");
+
+    _ = ble.host;
+    _ = ble.smp;
 }
+
+pub const ble = struct {
+    pub const host = @import("ble/host.zig");
+    pub const smp = @import("ble/smp.zig");
+};

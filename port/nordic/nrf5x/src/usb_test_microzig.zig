@@ -1,4 +1,6 @@
 //! Host register boundary for USB HAL regression tests. No target MMIO is accessed.
+pub const options = .{ .hal = .{ .ble = false } };
+
 pub const core = struct {
     pub const usb = @import("usb").core.usb;
 };

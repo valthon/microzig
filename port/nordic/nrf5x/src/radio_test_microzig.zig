@@ -3,7 +3,7 @@
 const std = @import("std");
 
 pub const config = .{ .chip_name = "nrf52840" };
-pub const options = .{ .hal = .{ .ieee802154 = true } };
+pub const options = .{ .hal = .{ .ieee802154 = true, .ble = false } };
 pub const drivers = struct {
     pub const base = struct {
         pub const IEEE802154_Radio = @import("radio_interface");

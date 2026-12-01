@@ -36,6 +36,8 @@ pub const Region = struct {
 
     /// Program one previously erased word. Erase the page before rewriting it.
     pub fn write_word(region: Region, address: usize, value: u32) Error!void {
+        if (microzig.options.hal.ble)
+            @compileError("hal.nvmc.Region.write_word is unavailable with hal.ble");
         try region.check(address, @sizeOf(u32));
         const cs = microzig.interrupt.enter_critical_section();
         defer cs.leave();
@@ -56,6 +58,8 @@ pub const Region = struct {
 
     /// Erase and verify one whole page contained in the region.
     pub fn erase_page(region: Region, address: usize) Error!void {
+        if (microzig.options.hal.ble)
+            @compileError("hal.nvmc.Region.erase_page is unavailable with hal.ble");
         try region.check(address, page_size);
         const cs = microzig.interrupt.enter_critical_section();
         defer cs.leave();

@@ -78,6 +78,7 @@ Drivers with a checkmark are already implemented, drivers without are missing:
   - [x] WS2812
 
 - **Wireless**
+  - [x] Bluetooth LE host (`microzig.drivers.ble`)
   - [ ] CYW43 (WIP)
   - [x] nRF24L01+ / Si24R1 (fixed payloads on pipe 0, polled; untested on hardware)
   - [ ] [SX1276, SX1278](https://github.com/ZigEmbeddedGroup/microzig/issues/248)
@@ -89,7 +90,9 @@ Drivers with a checkmark are already implemented, drivers without are missing:
 
 ## Base Interfaces
 
-All base interfaces are located in `drivers/base/` and are re-exported through `microzig.drivers.base.*`.
+All base interfaces are located in `drivers/src/base/` and are re-exported through `microzig.drivers.base.*`.
+The BLE host uses [`HCI_Transport` and `SMP_Crypto`](../docs/design/base-interfaces.md#hci_transport)
+for controller I/O and pairing crypto.
 
 ### DatagramDevice
 
