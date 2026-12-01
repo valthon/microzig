@@ -2092,10 +2092,8 @@ pub const Radio = struct {
 
     fn service_phase(self: *Radio) void {
         const on_air = (self.phase == .tx or self.phase == .tx_cca) and self.tx_attempt.launched and radio.EVENTS_PHYEND.raw != 0;
-        const phase_before = self.phase;
         if (!on_air and (self.phase == .ed or self.phase == .cca or self.phase == .tx_cca)) {
-            if (!self.service_measurement()) return;
-            if (phase_before != self.phase) return;
+            if (!self.service_measurement(false)) return;
         }
         if (self.phase == .tx or self.phase == .tx_cca) {
             if (!self.tx_attempt.launched and radio.EVENTS_TXREADY.raw != 0 and radio.EVENTS_DISABLED.raw == 0) {
@@ -2240,7 +2238,18 @@ pub const Radio = struct {
         }
     }
 
-    fn service_measurement(self: *Radio) bool {
+    fn finish_measurement(self: *Radio, result: Measurement) void {
+        if (!self.retire_for_transition()) return;
+        self.operation = .idle;
+        switch (result) {
+            .energy => |energy| self.enqueue(.{ .ed_done = energy }),
+            .cca => |clear| self.enqueue(.{ .cca_done = clear }),
+        }
+        self.start_disabled_arm(.rx);
+    }
+
+    // Return true while the sampled arm remains live.
+    fn service_measurement(self: *Radio, disabled: bool) bool {
         if (self.measurement_result != null) return true;
         const ed = self.phase == .ed;
         const started = if (ed) radio.EVENTS_READY.raw != 0 else radio.EVENTS_RXREADY.raw != 0;
@@ -2253,30 +2262,32 @@ pub const Radio = struct {
             mask_radio(if (ed) .{ .READY = .Enabled } else .{ .RXREADY = .Enabled });
         }
         const due = if (self.deadline) |tick| phy.tick_reached(counter_now(), tick) else false;
-        const wait = due or radio.EVENTS_DISABLED.raw != 0;
+        const wait = disabled or due or radio.EVENTS_DISABLED.raw != 0;
         for (0..if (wait) transition_checks else 1) |_| {
             if (self.phase == .tx_cca and self.tx_attempt.launched and radio.EVENTS_PHYEND.raw != 0) return true;
             if (ed) {
-                if (radio.EVENTS_EDEND.raw == 0) continue;
+                if (@as(u32, @bitCast(radio.EVENTS_EDEND.read())) == 0) continue;
                 self.measurement_result = .{ .energy = level_dbm(correct_level(radio.EDSAMPLE.read().EDLVL, self.adjustment)) };
                 mask_radio(.{ .EDEND = .Enabled });
             } else {
                 const clear = radio.EVENTS_CCAIDLE.raw != 0;
-                if (!clear and radio.EVENTS_CCABUSY.raw == 0) continue;
+                if (!clear and @as(u32, @bitCast(radio.EVENTS_CCABUSY.read())) == 0) continue;
                 self.measurement_result = .{ .cca = clear };
                 mask_radio(.{ .CCAIDLE = .Enabled, .CCABUSY = .Enabled });
             }
             self.disarm_deadline();
             if (ed) {
                 if (!self.finish_shortcut_close()) return false;
-                self.consume_disabled();
+                self.finish_measurement(self.measurement_result.?);
+                return false;
             } else if (self.phase == .cca) {
                 _ = self.commit_close();
                 if (!self.quiesce_close()) return false;
-                self.consume_disabled();
+                self.finish_measurement(self.measurement_result.?);
+                return false;
             } else if (self.phase == .tx_cca and !self.measurement_result.?.cca) {
                 self.transition(self.busy_assessment());
-                return self.enabled;
+                return false;
             }
             return true;
         }
@@ -2331,21 +2342,14 @@ pub const Radio = struct {
                 }
             },
             .auto_ack => self.service_auto_ack(),
-            .tx, .tx_cca => self.handle_tx(),
-            .ack_rx, .ack_drain => self.handle_ack_rx(),
-            .ed, .cca => {
-                const result = self.measurement_result orelse {
-                    self.enter_fault(.unexpected_disabled);
-                    return;
-                };
-                if (!self.retire_for_transition()) return;
-                self.operation = .idle;
-                switch (result) {
-                    .energy => |energy| self.enqueue(.{ .ed_done = energy }),
-                    .cca => |clear| self.enqueue(.{ .cca_done = clear }),
-                }
-                self.start_disabled_arm(.rx);
+            .tx_cca => {
+                // CCABUSY may have disabled RADIO after the first result read.
+                if (!self.service_measurement(true)) return;
+                self.handle_tx();
             },
+            .tx => self.handle_tx(),
+            .ack_rx, .ack_drain => self.handle_ack_rx(),
+            .ed, .cca => _ = self.service_measurement(true),
             .off => clear_disabled(),
         }
     }
@@ -8700,4 +8704,57 @@ test "immediate ACK carries the received frame's sequence number" {
         try std.testing.expectEqual(case.fcf == 0x12, frame.acked_with_frame_pending);
         try std.testing.expect(iface.poll() == null);
     }
+}
+
+fn expect_disabled_after_empty_measurement(comptime phase: Phase) !void {
+    var self: Radio = undefined;
+    defer owner = null;
+    const iface = try init_test_radio(&self);
+    try iface.receive(25);
+    switch (phase) {
+        .tx_cca => try iface.transmit(&.{
+            .bytes = &test_unicast,
+            .channel = 25,
+            .max_csma_backoffs = 0,
+        }),
+        .cca => try iface.cca(),
+        .ed => try iface.energy_scan(25, ed_sample_us),
+        else => unreachable,
+    }
+    microzig.Fixture.dispatch_ready_rx();
+    try std.testing.expect(service_test_radio());
+    try std.testing.expectEqual(phase, self.phase);
+    const result = if (phase == .ed) &radio.EVENTS_EDEND else &radio.EVENTS_CCABUSY;
+    microzig.Fixture.after_empty_read(result, &struct {
+        fn complete() void {
+            std.debug.assert(radio.EVENTS_DISABLED.raw == 0);
+            microzig.Fixture.raise(result);
+        }
+    }.complete);
+    // The dispatch begins before the result is available. Its final
+    // result read returns zero, then the shortcut latches DISABLED.
+    microzig.cpu.interrupt.set_pending(.RADIO);
+    try std.testing.expect(service_test_radio());
+    try std.testing.expect(microzig.fx.after_empty_event_read == null);
+    try std.testing.expectEqual(null, iface.fault_pending().reason);
+    const event = iface.poll().?;
+    switch (phase) {
+        .tx_cca => try std.testing.expectEqual(.channel_access_failure, event.tx_done.status),
+        .cca => try std.testing.expectEqual(false, try event.cca_done),
+        .ed => try std.testing.expect(event == .energy_scan_done),
+        else => unreachable,
+    }
+    try std.testing.expect(iface.poll() == null);
+}
+
+test "DISABLED after an empty result read settles TX CCA" {
+    try expect_disabled_after_empty_measurement(.tx_cca);
+}
+
+test "DISABLED after an empty result read settles standalone CCA" {
+    try expect_disabled_after_empty_measurement(.cca);
+}
+
+test "DISABLED after an empty result read settles ED" {
+    try expect_disabled_after_empty_measurement(.ed);
 }

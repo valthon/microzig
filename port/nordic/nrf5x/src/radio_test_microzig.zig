@@ -68,6 +68,13 @@ pub const mmio = struct {
                     }
                 }
                 const raw = self.raw;
+                if (fx.after_empty_event_read) |hook| {
+                    if (@intFromPtr(self) == hook.address) {
+                        std.debug.assert(raw == 0);
+                        fx.after_empty_event_read = null;
+                        hook.call();
+                    }
+                }
                 if (fx.delayed_capture) |capture| {
                     if (@intFromPtr(self) == @intFromPtr(&timer.CC[capture.cc])) {
                         std.debug.assert(fx.routes[capture.route].enabled);
@@ -212,6 +219,7 @@ pub const Fixture = struct {
     hide_rx_departure_state: bool = false,
     on_end_read: ?*const fn () void = null,
     on_phyend_read: ?*const fn () void = null,
+    after_empty_event_read: ?struct { address: usize, call: *const fn () void } = null,
     on_backoff_departure: ?struct { boundary: Fixture.BackoffBoundary, call: *const fn () void } = null,
     on_rx_crc_read: ?*const fn () void = null,
     enabled: [2]bool = @splat(false),
@@ -388,6 +396,11 @@ pub const Fixture = struct {
         if (address == @intFromPtr(&radio.EVENTS_PHYEND)) return .phyend;
         if (address == @intFromPtr(&radio.EVENTS_DISABLED)) return .disabled;
         return null;
+    }
+
+    pub fn after_empty_read(event: anytype, call: *const fn () void) void {
+        std.debug.assert(fx.after_empty_event_read == null);
+        fx.after_empty_event_read = .{ .address = @intFromPtr(event), .call = call };
     }
 
     pub fn hold_latch(event: anytype) void {
