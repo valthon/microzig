@@ -7,6 +7,7 @@ const MicroBuild = microzig.MicroBuild(.{
 
 pub fn build(b: *std.Build) void {
     const optimize = b.standardOptimizeOption(.{});
+    const coex_154_only = b.option(bool, "coex-154-only", "Build the coexistence traffic workload with only IEEE 802.15.4") orelse false;
     const maybe_example = b.option([]const u8, "example", "only build matching examples");
 
     const radio_interface = b.createModule(.{
@@ -26,6 +27,11 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
     }) });
     test_step.dependOn(&b.addRunArtifact(gate_tests).step);
+    const coex_checks = b.addTest(.{ .root_module = b.createModule(.{
+        .root_source_file = b.path("src/selftest/coex_evidence.zig"),
+        .target = b.graph.host,
+    }) });
+    test_step.dependOn(&b.addRunArtifact(coex_checks).step);
 
     const mz_dep = b.dependency("microzig", .{});
     const mb = MicroBuild.init(b, mz_dep) orelse return;
@@ -124,6 +130,13 @@ pub fn build(b: *std.Build) void {
         .{ .target = xiao_nrf52840_sense, .name = "xiao_nrf52840_sense_selftest_ieee802154_passive", .file = "src/selftest/ieee802154_passive.zig" },
         .{ .target = xiao_nrf52840_sense, .name = "xiao_nrf52840_sense_selftest_p256", .file = "src/selftest/p256.zig" },
         .{ .target = xiao_nrf52840_sense, .name = "xiao_nrf52840_sense_selftest_ble", .file = "src/selftest/ble.zig", .with_ble = true },
+        .{ .target = xiao_nrf52840_sense, .name = "xiao_nrf52840_sense_coex", .file = "src/coex.zig", .with_ble = true },
+        .{
+            .target = xiao_nrf52840_sense,
+            .name = if (coex_154_only) "xiao_nrf52840_sense_selftest_coex_154_only" else "xiao_nrf52840_sense_selftest_coex",
+            .file = "src/selftest/coex.zig",
+            .with_ble = !coex_154_only,
+        },
         .{ .target = xiao_nrf52840_sense, .name = "xiao_nrf52840_sense_selftest_ble_gate", .file = "src/selftest/ble_gate.zig", .with_ble = true },
     };
 
@@ -144,6 +157,11 @@ pub fn build(b: *std.Build) void {
             .root_source_file = b.path(example.file),
         });
 
+        if (std.mem.eql(u8, example.file, "src/selftest/coex.zig")) {
+            const options = b.addOptions();
+            options.addOption(bool, "ieee802154_only", coex_154_only);
+            fw.exe.root_module.addOptions("coex_options", options);
+        }
         if (std.mem.endsWith(u8, example.name, "kv_store_reset")) {
             fw.exe.root_module.addImport("kv_store_reset_workload", b.createModule(.{
                 .root_source_file = b.dependency("example_support", .{}).path("kv_store_reset_workload.zig"),
