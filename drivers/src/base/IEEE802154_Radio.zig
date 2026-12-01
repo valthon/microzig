@@ -137,7 +137,7 @@ pub const TxStatus = enum {
     acked,
     /// ACK requested but none arrived after all retries.
     no_ack,
-    /// CCA failed after all backoffs.
+    /// CCA failed after all backoffs, or the driver had no radio time within its deferral bound.
     channel_access_failure,
     /// Cancelled by a control call or by driver recovery.
     aborted,
@@ -276,15 +276,15 @@ pub const VTable = struct {
     /// deadline. It can submit the retry after polling `tx_done`, or change
     /// RX state with `receive` or `sleep`.
     transmit: *const fn (*anyopaque, request: *const TxRequest) Error!void,
-    /// Return Busy until a previous scan has finished and its success or failure has been polled.
-    /// Return Busy during an immediate ACK. Poll and retry once the ACK has finished.
+    /// Return Busy until the prior scan result is polled or the immediate ACK finishes.
+    /// Poll and retry Busy. Slot starvation reports `energy_scan_failed` with `Aborted`.
     energy_scan: ?*const fn (*anyopaque, channel: u8, duration_us: u32) Error!void = null,
     /// Run a standalone clear-channel assessment on the current channel.
-    /// Return Busy until a previous assessment has finished and its `cca_done` has been polled.
-    /// Return Busy during an immediate ACK. Poll and retry once the ACK has finished.
+    /// Return Busy until the prior `cca_done` is polled or the immediate ACK finishes.
+    /// Poll and retry Busy. Slot starvation reports `cca_done` with `Aborted`.
     cca: ?*const fn (*anyopaque) Error!void = null,
-    /// Instantaneous RSSI on the current channel, dBm.
-    /// Return Busy during an immediate ACK. Poll and retry once the ACK has finished.
+    /// Current-channel RSSI, dBm. Poll and retry Busy during an immediate ACK.
+    /// On a shared radio, retry Busy for the requested sample. Deferral expiry returns Timeout.
     rssi: *const fn (*anyopaque) Error!i8,
     /// Next pending event, or null. After a notification, poll until null
     /// before waiting again. Frame bytes are valid until the next poll.

@@ -45,6 +45,12 @@ purpose. It does not cover RTOS scheduling (`hal/rtos.zig`) or the radio blobs' 
 - `port/wch/ch32v/src/cpus/main.zig`: a bare function-pointer handler; merges
   `default_interrupts` like Cortex-M.
 
+In an [nRF52840 coexistence image](nrf-ble-ieee802154-coex.md), MPSL owns the RADIO
+vector at priority 0 and forwards events during the IEEE 802.15.4 timeslot. TIMER3
+belongs to the driver and runs at priority 1. Driver sections use BASEPRI to mask
+priority 1 and below, with the RADIO NVIC line masked only while the driver owns the slot.
+Applications use priorities 2–7.
+
 ## Invariants
 
 - Handlers are chosen at compile time, with two run-time routes: the Cortex-M RAM vector table,

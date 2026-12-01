@@ -576,30 +576,49 @@ fn add_radio_tests(b: *std.Build, test_step: *std.Build.Step, optimize: std.buil
     }
     generate.addFileArg2(nrfx.path("bsp/stable/mdk/nrf52/nrf52840/nrf52840.svd"), .{});
 
-    const registers = b.createModule(.{
-        .root_source_file = chips.path(b, "nrf52840.zig"),
-        .target = b.graph.host,
-    });
     const radio_interface = b.createModule(.{
         .root_source_file = b.path("../../../drivers/src/base/IEEE802154_Radio.zig"),
         .target = b.graph.host,
     });
-    const core = b.createModule(.{
-        .root_source_file = b.path("src/radio_test_microzig.zig"),
-        .target = b.graph.host,
-        .imports = &.{
-            .{ .name = "registers", .module = registers },
-            .{ .name = "radio_interface", .module = radio_interface },
-            .{ .name = "nrf5x_build_options", .module = hal_build_options(b, false) },
-        },
-    });
-    registers.addImport("microzig", core);
-    core.addImport("microzig", core);
-    const tests = b.addTest(.{ .root_module = b.createModule(.{
-        .root_source_file = b.path("src/hal/radio/ieee802154.zig"),
-        .target = b.graph.host,
-        .optimize = optimize,
-        .imports = &.{.{ .name = "microzig", .module = core }},
-    }) });
-    test_step.dependOn(&b.addRunArtifact(tests).step);
+    for ([_]bool{ false, true }) |coex| {
+        const options = b.addOptions();
+        options.addOption(bool, "coex", coex);
+        const bindings = b.createModule(.{
+            .root_source_file = b.path("src/hal/radio/ieee802154_coex_fake.zig"),
+            .target = b.graph.host,
+        });
+        const core = b.createModule(.{
+            .root_source_file = b.path("src/radio_test_microzig.zig"),
+            .target = b.graph.host,
+            .imports = &.{
+                .{ .name = "radio_interface", .module = radio_interface },
+                .{ .name = "radio_test_options", .module = options.createModule() },
+                .{ .name = "nrf5x_build_options", .module = hal_build_options(b, false) },
+                .{ .name = "fake_mpsl", .module = bindings },
+            },
+        });
+        // A separate register module gives each test configuration its own MMIO shim.
+        const fixture_registers = b.createModule(.{
+            .root_source_file = chips.path(b, "nrf52840.zig"),
+            .target = b.graph.host,
+        });
+        core.addImport("registers", fixture_registers);
+        fixture_registers.addImport("microzig", core);
+        core.addImport("microzig", core);
+        const tests = b.addTest(.{
+            .root_module = b.createModule(.{
+                .root_source_file = b.path("src/hal/radio/ieee802154.zig"),
+                .target = b.graph.host,
+                .optimize = optimize,
+                .imports = &.{
+                    .{ .name = "microzig", .module = core },
+                    .{ .name = "nrf_sdc", .module = bindings },
+                },
+            }),
+            .filters = if (coex) &.{"coex driver:"} else &.{},
+        });
+        const run = b.addRunArtifact(tests);
+        if (coex) run.stdio = .inherit;
+        test_step.dependOn(&run.step);
+    }
 }

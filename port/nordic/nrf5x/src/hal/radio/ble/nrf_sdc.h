@@ -2,7 +2,7 @@
 #include <mpsl_clock.h>
 #include <mpsl_ecb.h>
 #include <mpsl_temp.h>
-// mpsl_timeslot.h is deferred until BLE and IEEE 802.15.4 coexistence support.
+#include <mpsl_timeslot.h>
 #include <sdc.h>
 #include <sdc_hci.h>
 #include <sdc_hci_cmd_controller_baseband.h>

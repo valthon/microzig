@@ -17,13 +17,14 @@ the foreground to process MPSL work even when the application is idle. In a BLE 
 crystal through MPSL after `Ble.init`, including before `Ble.enable` or after an enable failure.
 
 BLE reserves RTC0 for MPSL, RTC1 for `hal.time`, and TIMER0 for MPSL. The `Rtc` and `Timer`
-enums omit the reserved instances. The HAL rejects IEEE 802.15.4 alongside BLE, direct
-HFXO and LFCLK operations, direct temperature and RNG operations, and NVMC writes and erases.
+enums omit the reserved instances. The HAL rejects direct HFXO and LFCLK operations, direct
+temperature and RNG operations, and NVMC writes and erases. IEEE 802.15.4 can run alongside
+BLE; see [IEEE 802.15.4 with BLE](#ieee-802154-with-ble).
 Call `hal.ble.temperature()` from the foreground after `Ble.init` succeeds. It returns
 `error.NotInitialized` before then and reports die temperature in signed quarter-degrees
 Celsius on success. PPI channel operations and group masks reset the chip if they select
-a reserved channel (PPI 17–31). The application must never assign
-priority 0 to any interrupt in a BLE image. See the nRF BLE design for
+a reserved channel (see [PPI](#ppi) for the reserved channels in each mode). The application
+must never assign priority 0 to any interrupt in a BLE image. See the nRF BLE design for
 [resource ownership](../../../docs/design/nrf-ble.md#resource-ownership) and
 [interrupt priorities](../../../docs/design/nrf-ble.md#interrupts).
 
@@ -90,6 +91,18 @@ Specification v1.11, §6.16.1. Fixed channels 28–31 use RTC0 COMPARE0. The HAL
 timekeeper owns RTC0, so applications using it must leave that RTC unchanged.
 Applications allocate their channels and groups and coordinate any other
 firmware's ownership.
+
+The radios reserve channels, depending on which are enabled. In a BLE image the HAL resets the
+chip when a `Channel` operation or group mask selects a reserved channel, including a read such
+as `Channel.enabled()`. In an IEEE 802.15.4-only image the HAL does not check; the application
+must leave the driver's channels alone.
+
+| Image | Reserved PPI channels | Free for the application |
+| --- | --- | --- |
+| No radio | none | 0–31 (28–31 use RTC0, see above) |
+| IEEE 802.15.4 only | 17–19 (the driver's captures and ACK launch) | 0–16, 20–31 |
+| BLE only | 17–31 (SoftDevice Controller and MPSL) | 0–16 |
+| BLE and IEEE 802.15.4 | 14–31 (the 802.15.4 driver moves to 14–16) | 0–13 |
 
 Evidence: ran on a XIAO nRF52840 Sense. The timing self-test routes TIMER4 COMPARE5 to two
 GPIOTE toggle tasks, checks both pins by readback, then disables the group
@@ -344,14 +357,20 @@ handlers. Initialize the HAL timebase, initialize a stationary
 installs it as the owner before verifying the hardware, and if init returns
 `HardwareFault` it keeps that ownership, so the handle and its DMA storage
 must stay stationary until chip reset. Only one handle may own RADIO, TIMER3 and PPI
-channels 17–19. Serialize foreground calls. TEMP is reserved for
-compensation while the handle is active. Init seeds the CSMA-CA PRNG with
+channels 17–19 (14–16 when BLE is also enabled; see [PPI](#ppi)). Serialize foreground calls.
+
+In an 802.15.4-only image, TEMP is reserved for compensation while the handle is active and
+the TIMER3 interrupt samples it, and init seeds the CSMA-CA PRNG with
 eight bias-corrected RNG bytes. Each byte gets its own 3,968 µs deadline,
 16 times the sum of the typical 128 µs startup and 120 µs corrected-byte times
 in the [nRF52840 Product Specification v1.11 RNG electrical table](https://docs.nordicsemi.com/r/bundle/ps_nrf52840/page/rng.html).
 If any byte times out, init continues with a backoff seed that mixes FICR
 `DEVICEID` with RTC-backed time since boot. The HFXO request stays active for
-other users such as USB.
+other users such as USB. With BLE also enabled, the driver uses neither TEMP nor RNG directly:
+init draws its seed from the BLE entropy pool (falling back to the same `DEVICEID` and time
+mix if the pool times out), the foreground slot pump samples temperature through
+`hal.ble.temperature()`, and enable requests the HFXO through MPSL; see
+[IEEE 802.15.4 with BLE](#ieee-802154-with-ble).
 
 `disable()` synchronously seals event publication and leaves accepted results
 available to poll. `deinit()` returns `Busy` while a result is unread. With an
@@ -480,3 +499,20 @@ ACKs with pending clear for the H2's frames, a TX the H2 ACKs, and a
 three-second sniffer capture. The
 port's host tests cover source matching and the driver’s register-boundary
 dispatch, deadline and lifecycle regressions.
+
+### IEEE 802.15.4 with BLE
+
+Set both `microzig_options.hal.ble = true` and `microzig_options.hal.ieee802154 = true` and
+derive the target with `with_ble`. Initialize and enable `hal.ble.Ble` first, then the
+802.15.4 `Radio`. The driver gets radio time from MPSL through a timeslot session and
+touches RADIO only inside granted slots, so BLE timing is kept. Call `hal.ble.service()`
+from the foreground loop; every 802.15.4 entry also runs it. BLE preemption shows up through
+the existing results: a transmit that gets no radio time ends as
+`channel_access_failure`, a frame cut off by the slot end is `rx_error.aborted`, and an ACK
+that does not fit before the slot end is not sent (`ack_sent = false`). `Config` gains
+`coex_priority` (`.ble_first` by default, or `.escalate_starved` to let a starved
+802.15.4 operation request a high-priority slot). In this mode the driver uses PPI channels
+14–16 and TIMER3 at priority 1, and applications may not use interrupt priorities 0 or 1.
+Images that enable only one radio, or neither, are unchanged. See the
+[coexistence design](../../../docs/design/nrf-ble-ieee802154-coex.md) for the timing
+budget and measured results.

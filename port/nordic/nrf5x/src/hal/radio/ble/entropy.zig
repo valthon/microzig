@@ -79,6 +79,23 @@ fn PoolWith(comptime Registers: type) type {
             return self.take_request(out, Registers.observe_enabled);
         }
 
+        pub fn take_coex_seed(self: *Self, out: *[8]u8) error{Timeout}!void {
+            // PS v1.11 §4.1: the CPU cannot run more than 64 loop
+            // iterations per microsecond, even if HAL time stops.
+            const initial_head = self.sample_head();
+            if (Registers.observe_enabled) self.observe_draw(out.len, initial_head);
+            if (self.take_once(initial_head, out, .whole) == out.len) return;
+            const budget = wait_budget_us(out.len);
+            const deadline = self.regs.now_us() +| budget;
+            const checks: usize = @intCast(64 * budget);
+            for (0..checks) |_| {
+                const head = self.sample_head();
+                if (self.regs.now_us() >= deadline) break;
+                if (self.take_once(head, out, .whole) == out.len) return;
+            }
+            return error.Timeout;
+        }
+
         fn take_request(self: *Self, out: []u8, comptime provider_draw: bool) error{Timeout}!void {
             const initial_head = self.sample_head();
             if (provider_draw and Registers.observe_enabled) self.observe_draw(out.len, initial_head);
@@ -524,4 +541,13 @@ test "entropy: start clears a prelatched byte before receiving a fresh byte" {
     var out: [1]u8 = undefined;
     try pool.take(&out);
     try std.testing.expectEqual(@as(u8, 0xab), out[0]);
+}
+
+test "entropy: coexistence seed times out with stopped HAL time and an empty pool" {
+    var pool: TestPool = .{};
+    pool.start();
+    var seed: [8]u8 = @splat(0xff);
+    try std.testing.expectError(error.Timeout, pool.take_coex_seed(&seed));
+    try std.testing.expectEqual(0, pool.regs.clock_us);
+    try std.testing.expectEqual(@as([8]u8, @splat(0xff)), seed);
 }

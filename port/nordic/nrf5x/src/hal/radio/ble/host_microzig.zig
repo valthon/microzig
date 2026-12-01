@@ -1,6 +1,6 @@
 //! Host HAL boundaries used by the BLE and BLE-owned resource tests.
 pub const config = .{ .chip_name = "nrf52840" };
-pub const options = .{ .hal = .{ .ble = true } };
+pub const options = .{ .hal = .{ .ble = true, .ieee802154 = false } };
 /// Marks this fixture for hal.zig: it has no serial peripheral registers.
 pub const serial_registers = false;
 

@@ -9,6 +9,10 @@ const hci = @import("ble/hci_command.zig");
 const memory = @import("ble/memory.zig");
 const time = @import("../time.zig");
 const sdc = @import("nrf_sdc");
+const coex_enabled = @import("../../hal.zig").coex_enabled;
+const coex_timing = @import("ieee802154_coex.zig");
+const coex = if (coex_enabled) @import("ieee802154.zig") else struct {};
+var timeslot_context: if (coex_enabled) [sdc.MPSL_TIMESLOT_CONTEXT_SIZE]u8 else void align(4) = undefined;
 
 pub const Ble = Controller(Hardware);
 var owner: ?*Ble = null;
@@ -88,6 +92,8 @@ fn Controller(comptime Backend: type) type {
                 },
             }
 
+            if (coex_enabled and sdc.mpsl_timeslot_session_count_set(&timeslot_context, 1) != 0)
+                reset();
             if (Backend.set_latency() != 0 or !Backend.start_time()) {
                 Backend.reset_chip();
                 return error.MpslInit;
@@ -121,6 +127,11 @@ fn Controller(comptime Backend: type) type {
             if (required > self.pool.len) return error.PoolTooSmall;
             if (Backend.register_random(rand_poll) != 0) return error.SdcRandSource;
             if (Backend.sdc_enable(sdc_ready, &self.pool) != 0) return error.SdcEnable;
+            if (coex_enabled) {
+                if (sdc.sdc_hci_cmd_vs_conn_event_extend(&.{ .enable = 0 }) != 0 or
+                    sdc.sdc_hci_cmd_vs_event_length_set(&.{ .event_length_us = 7500 }) != 0)
+                    return error.SdcConfig;
+            }
             self.phase = .enabled;
         }
 
@@ -137,6 +148,7 @@ fn Controller(comptime Backend: type) type {
                 self.low_priority_pended_at = Backend.read_unchecked();
                 @atomicStore(bool, &self.low_priority_pending, true, .release);
             }
+            if (coex_enabled) coex.coex_low_priority_wake();
         }
 
         fn rng_interrupt() callconv(.c) void {
@@ -185,6 +197,7 @@ fn Controller(comptime Backend: type) type {
                     self.calibration_due_us = now +| calibration_interval_us;
                 }
             }
+            if (coex_enabled) coex.coex_service();
         }
 
         pub fn low_priority_stats(self: *Self) LowPriorityStats {
@@ -278,6 +291,23 @@ fn Controller(comptime Backend: type) type {
             self.hfclk_requests = std.math.add(usize, self.hfclk_requests, 1) catch return error.HfclkUnavailable;
         }
 
+        fn request_clock_bounded(self: *Self) HfclkError!void {
+            if (!self.mpsl_running()) return error.NotInitialized;
+            if (self.hfclk_requests != 0) return self.request_clock();
+            const deadline = Backend.now_us() +| hfclk_timeout_us;
+            if (Backend.hfclk_request(hfclk_ready) != 0) return error.HfclkUnavailable;
+            errdefer self.release_clock_source();
+            for (0..coex_timing.spin_checks(hfclk_timeout_us)) |_| {
+                if (Backend.now_us() >= deadline) break;
+                if (try Backend.hfclk_running()) {
+                    self.hfclk_requests = 1;
+                    return;
+                }
+                self.service();
+            }
+            return error.HfclkUnavailable;
+        }
+
         fn release_clock(self: *Self) error{NotInitialized}!void {
             if (!self.mpsl_running()) return error.NotInitialized;
             if (self.hfclk_requests == 0) return;
@@ -305,6 +335,37 @@ pub fn hfclk_request() HfclkError!void {
 pub fn hfclk_release() error{NotInitialized}!void {
     const self = owner orelse return error.NotInitialized;
     return self.release_clock();
+}
+
+/// Draw from the controller's foreground entropy pool.
+pub fn random_bytes(out: []u8) error{ NotInitialized, Timeout }!void {
+    const self = owner orelse return error.NotInitialized;
+    if (!self.mpsl_running()) return error.NotInitialized;
+    try self.entropy_pool.take(out);
+}
+
+pub fn coex_hfclk_request() HfclkError!void {
+    if (!coex_enabled) @compileError("coex_hfclk_request requires both radios");
+    const self = owner orelse return error.NotInitialized;
+    return self.request_clock_bounded();
+}
+
+pub fn coex_random_bytes(out: *[8]u8) error{ NotInitialized, Timeout }!void {
+    if (!coex_enabled) @compileError("coex_random_bytes requires both radios");
+    const self = owner orelse return error.NotInitialized;
+    if (!self.mpsl_running()) return error.NotInitialized;
+    return self.entropy_pool.take_coex_seed(out);
+}
+
+pub fn coex_lfclk_is_rc() bool {
+    if (!coex_enabled) @compileError("coex_lfclk_is_rc requires both radios");
+    const self = owner orelse reset();
+    return self.calibration_due_us != null;
+}
+
+pub fn coex_reset_chip() noreturn {
+    if (!coex_enabled) @compileError("coex_reset_chip requires both radios");
+    reset();
 }
 
 /// Die temperature in quarter degrees Celsius (nrfxlib mpsl_temp.h).
@@ -381,6 +442,7 @@ const Hardware = struct {
             if (@backingInt(line) >= 0) irq.set_priority(line, @fromBackingInt(switch (line) {
                 .RADIO, .RTC0, .TIMER0, .ECB => 0,
                 .CLOCK_POWER, .EGU5_SWI5 => 6,
+                .TIMER3 => if (coex_enabled) 1 else 2,
                 else => 2,
             }));
         }
@@ -563,6 +625,7 @@ const Fake = struct {
         rng_injections: usize = 0,
         early_timestamp: ?u64 = null,
         critical: bool = false,
+        quiet_clock_wait: bool = false,
         hfclk_available: bool = false,
         hfclk_ready_after_process: bool = false,
         hfclk_status: i32 = 0,
@@ -609,6 +672,7 @@ const Fake = struct {
     }
 
     fn log(call: Call) void {
+        if (state.quiet_clock_wait and call != .hfclk_request and call != .hfclk_release) return;
         state.calls[state.count] = call;
         state.count += 1;
     }
@@ -1243,4 +1307,18 @@ test "identity: all-zero and all-one FICR random bits prevent enabling SDC" {
         try std.testing.expectEqual(0, Fake.state.count);
         try std.testing.expectError(error.Failed, ble.enable());
     }
+}
+
+test "ble: coexistence HFCLK acquisition releases an unready clock even when HAL time stops" {
+    Fake.begin();
+    var ble: TestBle = .{};
+    try ble.init(.crystal);
+    Fake.state.count = 0;
+    Fake.state.quiet_clock_wait = true;
+    Fake.state.hfclk_available = false;
+    const started = Fake.state.clock_us;
+    try std.testing.expectError(error.HfclkUnavailable, ble.request_clock_bounded());
+    try std.testing.expectEqual(started, Fake.state.clock_us);
+    try std.testing.expectEqual(0, ble.hfclk_requests);
+    try std.testing.expectEqualSlices(Fake.Call, &.{ .hfclk_request, .hfclk_release }, Fake.trace());
 }
