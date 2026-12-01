@@ -316,11 +316,16 @@ test "crypto: last_unit names each unit kind in sequence" {
         try crypto.start(request);
         switch (request) {
             .key_pair => try expect_unit(&provider, .draw),
-            .dh => for (0..14) |_| try expect_unit(&provider, .table),
+            .dh => for (0..7) |_| {
+                try expect_unit(&provider, .table);
+                try expect_unit(&provider, .table);
+                try expect_unit(&provider, .table_finish);
+            },
         }
         for (0..64) |window| {
             if (window != 0) for (0..4) |_| try expect_unit(&provider, .dbl);
             try expect_unit(&provider, .add);
+            try expect_unit(&provider, .add_finish);
         }
         for (0..32) |_| try expect_unit(&provider, .invert);
         const result = (try crypto.step()).?;

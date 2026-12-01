@@ -59,9 +59,15 @@ const UnitTimes = struct {
     total_us: u64 = 0,
 
     fn report(self: *const UnitTimes, name: []const u8, ok: bool) void {
-        harness.check(suite, name, ok, "draw_worst_us={d} n={d} table_worst_us={d} n={d} add_worst_us={d} n={d} dbl_worst_us={d} n={d} invert_worst_us={d} n={d} encode_worst_us={d} n={d} total_us={d}", .{
-            self.worst_us[0], self.count[0], self.worst_us[1], self.count[1], self.worst_us[2], self.count[2],
-            self.worst_us[3], self.count[3], self.worst_us[4], self.count[4], self.worst_us[5], self.count[5],
+        harness.check(suite, name, ok, "draw_worst_us={d} n={d} table_worst_us={d} n={d} table_finish_worst_us={d} n={d} add_worst_us={d} n={d} add_finish_worst_us={d} n={d} dbl_worst_us={d} n={d} invert_worst_us={d} n={d} encode_worst_us={d} n={d} total_us={d}", .{
+            self.worst_us[@backingInt(Unit.draw)],         self.count[@backingInt(Unit.draw)],
+            self.worst_us[@backingInt(Unit.table)],        self.count[@backingInt(Unit.table)],
+            self.worst_us[@backingInt(Unit.table_finish)], self.count[@backingInt(Unit.table_finish)],
+            self.worst_us[@backingInt(Unit.add)],          self.count[@backingInt(Unit.add)],
+            self.worst_us[@backingInt(Unit.add_finish)],   self.count[@backingInt(Unit.add_finish)],
+            self.worst_us[@backingInt(Unit.dbl)],          self.count[@backingInt(Unit.dbl)],
+            self.worst_us[@backingInt(Unit.invert)],       self.count[@backingInt(Unit.invert)],
+            self.worst_us[@backingInt(Unit.encode)],       self.count[@backingInt(Unit.encode)],
             self.total_us,
         });
     }

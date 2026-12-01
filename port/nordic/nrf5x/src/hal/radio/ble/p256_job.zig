@@ -5,7 +5,7 @@ const Fe = P256.Fe;
 
 pub const Scalar = P256.scalar.CompressedScalar;
 pub const Coordinates = struct { x: [32]u8, y: [32]u8 };
-pub const Unit = enum { draw, table, add, dbl, invert, encode };
+pub const Unit = enum { draw, table, table_finish, add, add_finish, dbl, invert, encode };
 
 pub const Entropy = struct {
     context: ?*anyopaque,
@@ -17,20 +17,61 @@ pub const StepError = std.crypto.errors.IdentityElementError || error{RejectedCa
 
 const Table = [16]P256;
 
-fn table_entry(table: *const Table, index: usize) P256 {
-    return if (index % 2 == 0)
-        table[index / 2].dbl()
-    else
-        table[index - 1].add(table[1]);
-}
-
 const base_table = table: {
     @setEvalBranchQuota(50_000);
     var table: Table = undefined;
     table[0] = P256.identityElement;
     table[1] = P256.basePoint;
-    for (2..table.len) |index| table[index] = table_entry(&table, index);
+    for (2..table.len) |index| {
+        table[index] = if (index % 2 == 0)
+            table[index / 2].dbl()
+        else
+            table[index - 1].add(table[1]);
+    }
     break :table table;
+};
+
+// The complete formula used by P256.add (Renes, Costello and Batina,
+// Algorithm 4), split after the first seven field multiplications.
+const Addition = struct {
+    xx: Fe,
+    yy: Fe,
+    zz: Fe,
+    xy: Fe,
+    yz: Fe,
+    xz: Fe,
+    bzz: Fe,
+
+    fn begin(p: P256, q: P256) Addition {
+        const xx = p.x.mul(q.x);
+        const yy = p.y.mul(q.y);
+        const zz = p.z.mul(q.z);
+        return .{
+            .xx = xx,
+            .yy = yy,
+            .zz = zz,
+            .xy = p.x.add(p.y).mul(q.x.add(q.y)).sub(xx.add(yy)),
+            .yz = p.y.add(p.z).mul(q.y.add(q.z)).sub(yy.add(zz)),
+            .xz = p.x.add(p.z).mul(q.x.add(q.z)).sub(xx.add(zz)),
+            .bzz = P256.B.mul(zz),
+        };
+    }
+
+    fn finish(self: Addition) P256 {
+        const xz_minus_bzz = self.xz.sub(self.bzz);
+        const yy_offset = xz_minus_bzz.dbl().add(xz_minus_bzz);
+        const yy_plus = self.yy.add(yy_offset);
+        const yy_minus = self.yy.sub(yy_offset);
+        const three_zz = self.zz.dbl().add(self.zz);
+        const bxz_minus = P256.B.mul(self.xz).sub(three_zz).sub(self.xx);
+        const xz_factor = bxz_minus.dbl().add(bxz_minus);
+        const xx_factor = self.xx.dbl().add(self.xx).sub(three_zz);
+        return .{
+            .x = self.xy.mul(yy_plus).sub(self.yz.mul(xz_factor)),
+            .y = yy_plus.mul(yy_minus).add(xx_factor.mul(xz_factor)),
+            .z = self.yz.mul(yy_minus).add(self.xy.mul(xx_factor)),
+        };
+    }
 };
 
 fn select_window(table: *const Table, window: u4) P256 {
@@ -98,6 +139,7 @@ pub const Job = struct {
     windows_left: usize = 64,
     doublings_left: u3 = 0,
     point: P256 = P256.identityElement,
+    addition: Addition = undefined,
     inverse: Fe = undefined,
     invert_offset: usize = 0,
 
@@ -133,11 +175,19 @@ pub const Job = struct {
                 self.scalar = candidate;
                 self.next_unit = .add;
             },
-            .table => {
+            .table, .table_finish => |unit| {
                 const index = self.table_index;
-                self.peer_table[index] = table_entry(&self.peer_table, index);
+                if (unit == .table and index % 2 != 0) {
+                    self.addition = .begin(self.peer_table[index - 1], self.peer_table[1]);
+                    self.next_unit = .table_finish;
+                    return null;
+                }
+                self.peer_table[index] = if (unit == .table_finish)
+                    self.addition.finish()
+                else
+                    self.peer_table[index / 2].dbl();
                 self.table_index += 1;
-                if (self.table_index == self.peer_table.len) self.next_unit = .add;
+                self.next_unit = if (self.table_index == self.peer_table.len) .add else .table;
             },
             .add => {
                 const table = if (self.use_peer_table) &self.peer_table else &base_table;
@@ -145,7 +195,11 @@ pub const Job = struct {
                 const byte = self.scalar[self.scalar.len - 1 - self.windows_left / 2];
                 const shift: u3 = if (self.windows_left % 2 == 0) 0 else 4;
                 const window: u4 = @truncate(byte >> shift);
-                self.point = self.point.add(select_window(table, window));
+                self.addition = .begin(self.point, select_window(table, window));
+                self.next_unit = .add_finish;
+            },
+            .add_finish => {
+                self.point = self.addition.finish();
                 if (self.windows_left == 0) {
                     // Only a zero scalar modulo the group order can give the identity
                     // with a validated point. This public error cannot occur for keys
@@ -250,14 +304,14 @@ const TestEntropy = struct {
 };
 
 const multiplication_units = units: {
-    var units: [349]Unit = undefined;
-    units[0] = .add;
+    var units: [413]Unit = undefined;
+    units[0..2].* = .{ .add, .add_finish };
     for (0..63) |window| {
-        const offset = 1 + 5 * window;
-        units[offset..][0..5].* = .{ .dbl, .dbl, .dbl, .dbl, .add };
+        const offset = 2 + 6 * window;
+        units[offset..][0..6].* = .{ .dbl, .dbl, .dbl, .dbl, .add, .add_finish };
     }
-    @memset(units[316..348], .invert);
-    units[348] = .encode;
+    @memset(units[380..412], .invert);
+    units[412] = .encode;
     break :units units;
 };
 
@@ -272,6 +326,20 @@ fn expect_units(job: *Job, units: []const Unit, entropy: ?Entropy) !void {
 }
 
 test "p256_job: every scalar runs the same unit sequence" {
+    const key_pair_units = .{Unit.draw} ++ multiplication_units;
+    const retry_units = .{ Unit.draw, Unit.draw } ++ multiplication_units;
+    const table_units = comptime units: {
+        var units: [21]Unit = undefined;
+        for (0..7) |pair| units[3 * pair ..][0..3].* = .{ .table, .table, .table_finish };
+        break :units units;
+    };
+    const dh_units = table_units ++ multiplication_units;
+    // These traces are checked against the full jobs below. The design's unit
+    // counts exclude draw steps that found too few bytes.
+    try std.testing.expectEqual(414, key_pair_units.len);
+    try std.testing.expectEqual(415, retry_units.len);
+    try std.testing.expectEqual(434, dh_units.len);
+
     var prng = std.Random.DefaultPrng.init(1);
     var scalars: [19]Scalar = undefined;
     scalars[0..3].* = edge_scalars[0..3].*;
@@ -282,21 +350,25 @@ test "p256_job: every scalar runs the same unit sequence" {
     for (scalars) |scalar| {
         var draw: TestEntropy = .{ .candidates = &.{scalar} };
         var base = Job.start_key_pair();
-        try expect_units(&base, &(.{Unit.draw} ++ multiplication_units), draw.source());
+        try expect_units(&base, &key_pair_units, draw.source());
         try std.testing.expectEqual(scalar, base.scalar);
         try std.testing.expectEqual(@as(?Unit, null), base.next_unit);
 
         var dh = try Job.start_dh(scalar, debug_public_key);
-        try expect_units(&dh, &(@as([14]Unit, @splat(.table)) ++ multiplication_units), null);
+        try expect_units(&dh, &dh_units, null);
         try std.testing.expectEqual(@as(?Unit, null), dh.next_unit);
     }
 
     // A short pool does not consume a candidate or advance the multiplication.
     for ([_]Scalar{ zero_scalar, debug_private_key, scalar_bytes(order) }) |rejected| {
-        var draw: TestEntropy = .{ .candidates = &.{ null, rejected, scalar_bytes(1) } };
-        var job = Job.start_key_pair();
-        try expect_units(&job, &(@as([3]Unit, @splat(.draw)) ++ multiplication_units), draw.source());
-        try std.testing.expectEqual(scalar_bytes(1), job.scalar);
+        for ([_][]const ?Scalar{ &.{ rejected, scalar_bytes(1) }, &.{ null, rejected, scalar_bytes(1) } }) |candidates| {
+            var draw: TestEntropy = .{ .candidates = candidates };
+            var job = Job.start_key_pair();
+            if (candidates.len == 3) try expect_units(&job, &.{.draw}, draw.source());
+            try expect_units(&job, &retry_units, draw.source());
+            try std.testing.expectEqual(scalar_bytes(1), job.scalar);
+            try std.testing.expectEqual(@as(?Unit, null), job.next_unit);
+        }
     }
 
     var draw: TestEntropy = .{ .candidates = &.{ zero_scalar, debug_private_key } };
