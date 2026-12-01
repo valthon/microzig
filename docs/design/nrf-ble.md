@@ -516,6 +516,14 @@ Planned layout; names bind the implementation unless a review changes this doc.
     to a stall in the pairing's last passes shows before the app ends the link.
 
     Each run has ten repetitions, each from a new connection, then one control repetition (below).
+    Core v6.2 Vol 6 Part B §4.5.2 treats an ACL link that fails to establish after six connection
+    events as lost. If the link ends with reason 0x3E (Connection Failed to be Established) before
+    either side sends an SMP PDU, the gate reports the attempt as `VOID` with its figures and
+    retries the same repetition. It detects the start of SMP traffic at the first HCI ACL
+    fragment on the LE SMP channel in either direction. This rule applies to both sliced and
+    control repetitions. The run allows three replacements in total and fails on a fourth void,
+    naming the cause. A 0x3E after SMP starts fails the repetition, and all other failures still
+    count. The run reports its void count separately, with every attempt included in `attempted`.
     At boot the nRF image logs `hal.power.reset_reason()` and then clears the flags it read with
     `clear_reset_reason` (`hal/power.zig`). The flags accumulate across resets (port README, POWER
     reset reason), so a flag an earlier reset left set reads again until it is cleared; the logged
@@ -533,8 +541,8 @@ Planned layout; names bind the implementation unless a review changes this doc.
       which opens the repetition's window (the figures that read returns cover the time before
       the connection and are reported, not checked), and once more just before the app's own
       `disconnect`, which closes it, or, if the link drops first, when the host reports that
-      Disconnection Complete; a repetition that fails that way reports its window's figures with
-      the failure. So one window covers the whole connection: discovery, the pairing with both
+      Disconnection Complete. The gate reports the window's figures even if the link drops.
+      So one window covers the whole connection: discovery, the pairing with both
       jobs, and the 200 ms hold. A pend still outstanding at the closing read counts in it with
       its age so far (Execution context).
 
@@ -1921,7 +1929,7 @@ poller; a whole P-256 job is not.
 | Gate thresholds | gap: reading at most 2 ms − 32 µs; step: at most 1 ms − 32 µs; control's gap: at least 100 ms + 32 µs; the gaps are each repetition's longest over its window, LE Connection Complete to the app's own `disconnect` (or to the reported Disconnection Complete, if the link drops first) | the quantum row | pairing gate |
 | Gate connection interval | 7.5 ms, the shortest baseline (BCV) value; Shorter Connection Intervals not enabled | Core v6.2 Vol 6 Part B §4.5.1, §4.6.50; `sdc.h` | pairing gate |
 | Gate supervision timeout | 100 ms, the minimum; must exceed (1 + latency) × interval × 2 | Core v6.2 Vol 6 Part B §4.5.2 | pairing gate; `ConnectionParameters` check |
-| Gate repetitions | ten pairings per run, plus one control repetition (the whole job in one `step_fn`), outside the ten's checks | design choice | pairing gate |
+| Gate repetitions | ten pairings per run, plus one control repetition (the whole job in one `step_fn`), outside the ten's checks. For either kind, a 0x3E before any SMP traffic is reported as void and replaced, up to three times per run | Core v6.2 Vol 6 Part B §4.5.2 (establishment loss); replacement limit is a design choice | pairing gate |
 | Gate hold before `disconnect` | 200 ms after encryption, two supervision timeouts, still polling | design choice from the supervision timeout row | pairing gate: a link lost late in the pairing shows before the app's own Disconnect |
 | Drain before `CommandFailed` | until a `receive` returns `Timeout`, so a transport that never goes idle holds it open (the Deadline judgment row); malformed and unexpected packets do not end it, fatal and local errors do | `host.zig` | Reply slot; for a security command, run at the end of an outer pass (`poll` or a pass of `secure`'s wait) before its report, never by `start_security` |
 | Command reply deadline | `procedure_timeout_ms` from submission, whoever owns the slot, a command handed to the host at an early exit included; judged only by a pass's deadline step, after its `receive`, so a reply ready when it passes is dispatched first; past it the opcode goes to `lost`, and a lost LE Create Connection is cancelled | design choice: the host's existing procedure bound; Zephyr waits 10 s and then treats the transport as broken (`hci_core.c`) | the command slot; Initiation; Early exit |

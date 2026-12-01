@@ -9,6 +9,28 @@ pub const min_control_gap_us = 100_000 + reading_bound_us;
 pub const min_hold_us = 200_000 + reading_bound_us;
 pub const disconnect_opcode = 0x0406;
 
+// Core v6.2 Vol 1 Part F §2.62 and Vol 6 Part B §4.5.2.
+const establishment_failed = 0x3e;
+
+pub const RunAttempts = struct {
+    pub const max_voids = 3;
+
+    attempted: u8 = 0,
+    repetitions: u8 = 0,
+    voids: u8 = 0,
+
+    /// Returns false when the run has exhausted its replacements.
+    pub fn record(self: *RunAttempts, is_void: bool) bool {
+        self.attempted += 1;
+        if (is_void) {
+            self.voids += 1;
+        } else {
+            self.repetitions += 1;
+        }
+        return self.voids <= max_voids;
+    }
+};
+
 pub const Traffic = struct {
     pub const Phase = enum { pairing, hold };
 
@@ -160,10 +182,25 @@ pub const Trial = struct {
     end: ?End = null,
     disconnect_command: enum { idle, sent, accepted, refused } = .idle,
     extra_connection: bool = false,
+    smp_started: bool = false,
 
     pub fn active(self: Trial, link: HostLink) bool {
         const connection = self.connection orelse return false;
         return self.end == null and link.handle == connection.handle and link.epoch == connection.epoch;
+    }
+
+    pub fn observe_acl(self: *Trial, packet: []const u8, link: HostLink) void {
+        if (self.smp_started or !self.active(link) or packet.len < 8) return;
+        // Core v6.2 Vol 4 Part E §5.4.2 and Vol 3 Part A §2.1. The
+        // first fragment identifies the SMP channel even before reassembly.
+        const flags = Parameters.read16(packet[0..2]);
+        const pb = (flags >> 12) & 3;
+        if (flags & 0x0fff != link.handle.? or flags & 0xc000 != 0 or pb == 1 or pb == 3) return;
+        const acl_len = Parameters.read16(packet[2..4]);
+        const l2cap_len = Parameters.read16(packet[4..6]);
+        const cid = Parameters.read16(packet[6..8]);
+        if (acl_len == packet.len - 4 and l2cap_len != 0 and l2cap_len >= packet.len - 8 and cid == 6)
+            self.smp_started = true;
     }
 
     /// The nRF transport delivers the command reply before queued events.
@@ -210,7 +247,14 @@ pub const Trial = struct {
 
     pub fn passes(self: Trial, control: bool) bool {
         const end = self.end orelse return false;
-        return self.bad_parameters == null and !self.extra_connection and (control or end.own_disconnect);
+        return end.reason != establishment_failed and self.bad_parameters == null and
+            !self.extra_connection and (control or end.own_disconnect);
+    }
+
+    pub fn is_establishment_void(self: Trial) bool {
+        const end = self.end orelse return false;
+        return end.reason == establishment_failed and !self.smp_started and
+            self.bad_parameters == null and !self.extra_connection;
     }
 };
 
@@ -362,6 +406,42 @@ test "ble_gate: only a matching Disconnection Complete can close a trial" {
     trial.observe_command_status(accepted, active);
     try std.testing.expectEqual(.closed, trial.observe(local, active, ended));
     try std.testing.expect(trial.passes(false));
+}
+
+test "ble_gate: only 0x3e before SMP traffic is an establishment void" {
+    const idle: HostLink = .{ .handle = null, .epoch = 100 };
+    const active: HostLink = .{ .handle = 1, .epoch = 100 };
+    const ended: HostLink = .{ .handle = null, .epoch = 101 };
+    const connected: Event = .{ .handle = 1, .detail = .{ .connected = .required } };
+    const att: []const u8 = &.{ 1, 0x20, 7, 0, 3, 0, 4, 0, 2, 23, 0 };
+    const pairing_request: []const u8 = &.{ 1, 0x20, 11, 0, 7, 0, 6, 0, 1, 3, 0, 8, 16, 0, 0 };
+    const Case = struct { reason: u8, packet: []const u8, want_void: bool };
+    for ([_]Case{
+        .{ .reason = 0x3e, .packet = att, .want_void = true },
+        .{ .reason = 0x3e, .packet = pairing_request, .want_void = false },
+        .{ .reason = 0x08, .packet = &.{}, .want_void = false },
+    }) |case| {
+        var trial: Trial = .{};
+        try std.testing.expectEqual(.opened, trial.observe(connected, idle, active));
+        trial.observe_acl(case.packet, active);
+        const disconnect = Event.parse(&.{ 5, 4, 0, 1, 0, case.reason }).?;
+        try std.testing.expectEqual(.closed, trial.observe(disconnect, active, ended));
+        try std.testing.expectEqual(case.want_void, trial.is_establishment_void());
+        try std.testing.expect(!trial.passes(false));
+        if (case.reason == 0x3e) try std.testing.expect(!trial.passes(true));
+    }
+}
+
+test "ble_gate: sliced and control attempts share the void replacement budget" {
+    var attempts: RunAttempts = .{};
+    try std.testing.expect(attempts.record(true));
+    try std.testing.expect(attempts.record(true));
+    for (0..10) |_| try std.testing.expect(attempts.record(false));
+    // The control uses the last replacement and then exhausts the budget.
+    try std.testing.expect(attempts.record(true));
+    try std.testing.expectEqual(@as(u8, 10), attempts.repetitions);
+    try std.testing.expect(!attempts.record(true));
+    try std.testing.expectEqual(RunAttempts{ .attempted = 14, .repetitions = 10, .voids = 4 }, attempts);
 }
 
 test "ble_gate: a remote end after a disconnect request counts a pending SWI5 once" {

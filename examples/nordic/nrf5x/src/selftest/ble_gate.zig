@@ -47,7 +47,8 @@ var usb_controller: usb.DeviceController(.{
     .{ .serial = usb.drivers.CDC{ .itf_notifi_str = "BLE Gate CDC", .itf_data_str = "BLE Gate CDC Data" } },
 )}) = .init;
 var lines: console.Lines = .{};
-var report: [24 * 1024]u8 = undefined;
+// Keep both runs available for replay, including their void attempts.
+var report: [32 * 1024]u8 = undefined;
 var report_len: usize = 0;
 var report_offset: usize = 0;
 var replay_at: u64 = 0;
@@ -200,16 +201,16 @@ fn run(role: Role) void {
         role, gate.max_gap_us, gate.max_step_us, gate.min_control_gap_us,
     });
     configure_host() catch |err| {
-        append("BLE_GATE run={t} result=FAIL hci_init={t}\r\n", .{ role, err });
+        append("BLE_GATE run={t} result=FAIL hci_init={t} attempted=0 void=0\r\n", .{ role, err });
         return;
     };
 
     var worst: UnitTimes = .initFill(0);
     var sliced_passed: u8 = 0;
     var control_passed = false;
-    var attempted: u8 = 0;
-    for (0..samples_per_run + 1) |index| {
-        const control = index == samples_per_run;
+    var attempts: gate.RunAttempts = .{};
+    while (attempts.repetitions <= samples_per_run) {
+        const control = attempts.repetitions == samples_per_run;
         repetition = .{ .role = role, .control = control };
         const reset_serial = dut.reset_serial;
         measuring = true;
@@ -234,12 +235,18 @@ fn run(role: Role) void {
         const passed = valid and if (control) completed_control_key_pair() else result == null and repetition.encrypted and repetition.held_encryption and
             repetition.worst_step_us <= gate.max_step_us;
 
-        report_repetition(role, index + 1, passed, result);
+        const is_void = result != null and result.? == error.Disconnected and cleanup_error == null and
+            dut.reset_serial == reset_serial and !repetition.unexpected_role and repetition.trial.is_establishment_void();
+        const within_budget = attempts.record(is_void);
+        report_repetition(role, attempts.attempted, if (is_void) "VOID" else verdict(passed), result);
         if (cleanup_error) |err| append("BLE_GATE cleanup_disconnect={t}\r\n", .{err});
-        attempted += 1;
-        if (control) {
+        if (!within_budget) {
+            append("BLE_GATE run={t} void_limit={d} cause=ConnectionFailedToBeEstablished\r\n", .{ role, gate.RunAttempts.max_voids });
+            break;
+        }
+        if (!is_void and control) {
             control_passed = passed;
-        } else {
+        } else if (!is_void) {
             sliced_passed += @intFromBool(passed);
             for (repetition.jobs.values) |maybe_job| {
                 const job = maybe_job orelse continue;
@@ -251,15 +258,15 @@ fn run(role: Role) void {
 
         // A failed attempt can leave an initiation, scan, or link in flight.
         // Reset HCI before retrying on the same boot.
-        if (!control and !passed) configure_host() catch |err| {
+        if (is_void or (!control and !passed)) configure_host() catch |err| {
             append("BLE_GATE run={t} recovery={t}\r\n", .{ role, err });
             break;
         };
     }
     append("BLE_GATE run={t} worst_sliced_step_us", .{role});
     for (std.enums.values(Unit)) |unit| append(" {t}={d}", .{ unit, worst.get(unit) });
-    append("\r\nBLE_GATE run={t} result={s} sliced_passed={d}/{d} control_passed={} attempted={d}\r\n", .{
-        role, verdict(sliced_passed == samples_per_run and control_passed), sliced_passed, samples_per_run, control_passed, attempted,
+    append("\r\nBLE_GATE run={t} result={s} sliced_passed={d}/{d} control_passed={} attempted={d} void={d}\r\n", .{
+        role, verdict(sliced_passed == samples_per_run and control_passed), sliced_passed, samples_per_run, control_passed, attempts.attempted, attempts.voids,
     });
 }
 
@@ -294,8 +301,10 @@ fn pair(role: Role) host.Error!void {
         },
         .peripheral => {
             try dut.advertise("MZ-GATE-NRF");
+            observe();
             const deadline = clock_us() + 12_000_000;
-            while (dut.connection == null and clock_us() < deadline) try poll(10);
+            while (dut.connection == null and repetition.trial.end == null and clock_us() < deadline) try poll(10);
+            if (repetition.trial.end != null) return error.Disconnected;
             if (dut.connection == null) return error.Timeout;
             try check_link();
             link.limit(host_limit_ms);
@@ -462,7 +471,11 @@ const BoundedTransport = struct {
     }
 
     fn send_acl(ctx: *anyopaque, packet: []const u8) Transport.Error!void {
-        return context(ctx).inner.send_acl(packet);
+        try context(ctx).inner.send_acl(packet);
+        if (measuring and !repetition.trial.smp_started) {
+            observe();
+            repetition.trial.observe_acl(packet, host_link());
+        }
     }
 
     fn receive(ctx: *anyopaque, timeout_ms: u32) Transport.Error!Transport.Packet {
@@ -476,10 +489,14 @@ const BoundedTransport = struct {
         if (remaining == 0) return error.TransportFailed;
         // Bound individual USB/foreground service intervals even inside secure().
         const packet = try self.inner.receive(@intCast(@min(remaining, timeout_ms, 10)));
-        if (measuring and packet.kind == .event and packet.len <= packet.bytes.len) {
-            const before = host_link();
-            repetition.trial.observe_command_status(packet.data(), before);
-            if (gate.Event.parse(packet.data())) |event| self.pending_event = .{ .event = event, .before = before };
+        if (measuring and packet.len <= packet.bytes.len) {
+            if (packet.kind == .event) {
+                const before = host_link();
+                repetition.trial.observe_command_status(packet.data(), before);
+                if (gate.Event.parse(packet.data())) |event| self.pending_event = .{ .event = event, .before = before };
+            } else if (packet.kind == .acl and !repetition.trial.smp_started) {
+                repetition.trial.observe_acl(packet.data(), host_link());
+            }
         }
         return packet;
     }
@@ -581,14 +598,14 @@ fn verdict(passed: bool) []const u8 {
     return if (passed) "PASS" else "FAIL";
 }
 
-fn report_repetition(role: Role, number: usize, passed: bool, result: ?host.Error) void {
+fn report_repetition(role: Role, number: usize, outcome: []const u8, result: ?host.Error) void {
     const before = repetition.window.before;
     const after = repetition.window.after;
     const confirm_held = role == .central and repetition.held_opcodes & (1 << 3) != 0;
     const key_held = if (role == .central) repetition.peer_public_key_hold else repetition.held_opcodes & (1 << 0x0c) != 0;
     const end = repetition.trial.end;
     append("BLE_GATE run={t} rep={d} control={} result={s} error={?t} encrypted={} hold_200ms={} own_disconnect={} reason={?x}\r\n", .{
-        role, number, repetition.control, verdict(passed), result, repetition.encrypted, repetition.held_encryption, if (end) |e| e.own_disconnect else false, if (end) |e| e.reason else null,
+        role, number, repetition.control, outcome, result, repetition.encrypted, repetition.held_encryption, if (end) |e| e.own_disconnect else false, if (end) |e| e.reason else null,
     });
     if (repetition.trial.connection) |connection| {
         append("BLE_GATE epoch={d} handle=0x{x} initial_interval={d} initial_latency={d} initial_timeout={d} role_matches={}\r\n", .{
@@ -598,11 +615,12 @@ fn report_repetition(role: Role, number: usize, passed: bool, result: ?host.Erro
     if (repetition.trial.bad_parameters) |bad| {
         append("BLE_GATE invalid_interval={d} invalid_latency={d} invalid_timeout={d}\r\n", .{ bad.interval, bad.latency, bad.timeout });
     }
-    append("BLE_GATE traffic={s} pairing_rx={d} hold_rx={d} hold_started={}\r\n", .{
+    append("BLE_GATE traffic={s} pairing_rx={d} hold_rx={d} hold_started={} smp_started={}\r\n", .{
         if (role == .central) "notifications" else "write_commands",
         repetition.traffic.pairing,
         repetition.traffic.hold,
         repetition.encrypted,
+        repetition.trial.smp_started,
     });
     append("BLE_GATE window_us={?d} pends={?d} gap_us={?d} pre_pends={?d} pre_gap_us={?d} confirm_held={} public_key_held={?} nrf_held_opcodes=0x{x} max_step_us={d}\r\n", .{
         repetition.window.duration_us(),   if (after) |s| s.pends else null,           if (after) |s| s.longest_gap_us else null,
