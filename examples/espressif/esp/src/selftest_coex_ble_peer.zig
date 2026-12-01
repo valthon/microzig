@@ -54,7 +54,7 @@ fn now_ms() u64 {
 }
 
 pub fn main() void {
-    if (@hasDecl(microzig.board, "antenna"))
+    if (microzig.board != void and @hasDecl(microzig.board, "antenna"))
         microzig.board.antenna.apply(@field(microzig.board.antenna.Selection, @tagName(antenna)));
     host = .init(controller.transport());
     var heap = microzig.Allocator.init_with_heap(160 * 1024) catch |err| fatal("heap", err);
@@ -102,7 +102,7 @@ pub fn main() void {
 
 /// Connect, discover and subscribe; a link left half set up is dropped.
 fn link() ble.host.Error!void {
-    try host.connect_named(peer_name, 5000);
+    try host.connect_named(peer_name, 5000, ble.host.ConnectionParameters.default);
     errdefer host.disconnect() catch {};
     const peer = try host.discover();
     try host.subscribe(peer);

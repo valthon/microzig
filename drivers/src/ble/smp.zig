@@ -1,6 +1,7 @@
 //! Allocation-free LE Secure Connections, Core v5.4 Vol 3 Part H §§2–3.
 //! One procedure per connection. Legacy/OOB/CTKD/signing are not supported.
 const std = @import("std");
+const SMP_Crypto = @import("../base/SMP_Crypto.zig");
 pub const crypto = @import("smp_crypto.zig");
 pub const bonds = @import("smp_bond.zig");
 const Key = crypto.Key;
@@ -13,16 +14,10 @@ pub const IoRequest = union(enum) { compare: u32, display: u32, input, cancel };
 /// An IO hook's answer. `.pending` means "not yet": the host keeps exchanging
 /// packets and asks again on its next poll.
 pub const IoAnswer = union(enum) { pending, accept, reject, passkey: u32 };
-pub const Point = struct { x: [32]u8, y: [32]u8 };
-pub const KeyPair = struct { public: Point, private: [32]u8 };
-pub const Crypto = struct {
-    context: ?*anyopaque = null,
-    random_fn: *const fn (?*anyopaque, []u8) Error!void,
-    key_pair_fn: *const fn (?*anyopaque) Error!KeyPair,
-    dh_fn: *const fn (?*anyopaque, [32]u8, Point) Error![32]u8,
-};
+const Point = SMP_Crypto.Point;
+const KeyPair = SMP_Crypto.KeyPair;
 pub const Config = struct {
-    crypto: Crypto,
+    crypto: SMP_Crypto,
     io: IoCapability = .no_input_output,
     require_authenticated: bool = false,
     /// The hook must not block and must not call the host. `.display` is a
@@ -47,7 +42,7 @@ pub const Config = struct {
 };
 /// `compare`: Numeric Comparison values are computed and the local user's
 /// answer is outstanding.
-pub const State = enum { idle, response, public_key, confirm, random, compare, dh_check, encryption, distribution, complete, failed, timed_out };
+pub const State = enum { idle, response, key_pair, public_key, dhkey, confirm, random, compare, dh_check, encryption, distribution, complete, failed, timed_out };
 pub const Method = enum { just_works, numeric_comparison, passkey_display, passkey_input };
 pub const Failure = enum(u8) {
     passkey_failed = 1,
@@ -68,6 +63,16 @@ pub const Pdu = struct {
         return self.bytes[0..self.len];
     }
 };
+pub const Clock = struct {
+    ptr: *anyopaque,
+    now_ms_fn: *const fn (*anyopaque) u64,
+
+    fn now(self: Clock) u64 {
+        return self.now_ms_fn(self.ptr);
+    }
+};
+
+/// A Session with an active provider job must not be copied.
 pub const Session = struct {
     config: Config,
     central: bool,
@@ -77,9 +82,14 @@ pub const Session = struct {
     method: Method = .just_works,
     failure: ?u8 = null,
     deadline: u64 = 0,
+    /// The host owns the remaining fragments once the first is accepted.
+    fragmented_send: enum { none, sending, expired } = .none,
     encrypted: bool = false,
     authenticated: bool = false,
     bonded: bool = false,
+    /// A cached key reached the controller. Revocation bars later submissions
+    /// while the encryption event for this command may still arrive.
+    cached_encryption_submitted: bool = false,
     pairing_count: u32 = 0,
     request: [7]u8 = @splat(0),
     response: [7]u8 = @splat(0),
@@ -95,11 +105,13 @@ pub const Session = struct {
     peer_irk: Key = @splat(0),
     identity: Address = @splat(0),
     received_identity: u2 = 0,
+    identity_queued: bool = false,
     sent_identity: bool = false,
     start_encryption: bool = false,
     save_bond: bool = false,
     queue: [4]Pdu = undefined,
     queued: u3 = 0,
+    held: Pdu = .{ .len = 0, .bytes = @splat(0) },
     /// The comparison or passkey input the IO hook has not answered yet.
     io_request: ?IoRequest = null,
     /// The hook has been asked `io_request`: withdrawing it sends `.cancel`.
@@ -115,12 +127,20 @@ pub const Session = struct {
     }
     /// The caller owns the returned copy and wipes it after sending: it may
     /// carry the local IRK. The vacated queue slot is wiped here.
-    pub fn pop(self: *Session) ?Pdu {
-        if (self.queued == 0) return null;
-        const pdu = self.queue[0];
+    pub fn peek(self: *const Session) ?*const Pdu {
+        return if (self.queued == 0) null else &self.queue[0];
+    }
+
+    pub fn drop(self: *Session) void {
+        std.debug.assert(self.queued != 0);
         self.queued -= 1;
         std.mem.copyForwards(Pdu, self.queue[0..self.queued], self.queue[1..][0..self.queued]);
         std.crypto.secureZero(u8, &self.queue[self.queued].bytes);
+    }
+
+    pub fn pop(self: *Session) ?Pdu {
+        const pdu = (self.peek() orelse return null).*;
+        self.drop();
         return pdu;
     }
     fn clear_queue(self: *Session) void {
@@ -158,6 +178,8 @@ pub const Session = struct {
         try self.send(&.{ 5, @backingInt(reason) });
     }
     fn erase_secrets(self: *Session) void {
+        if (self.has_job()) self.config.crypto.cancel();
+        self.clear_hold();
         std.crypto.secureZero(u8, &self.keys.private);
         std.crypto.secureZero(u8, &self.dh);
         std.crypto.secureZero(u8, &self.nonce);
@@ -168,6 +190,7 @@ pub const Session = struct {
         self.start_encryption = false;
         self.save_bond = false;
         self.bonded = false;
+        self.cached_encryption_submitted = false;
         self.withdraw_io();
         self.confirm_owed = false;
         if (self.peer_check) |*value| std.crypto.secureZero(u8, value);
@@ -182,25 +205,53 @@ pub const Session = struct {
     pub fn disconnected(self: *Session) void {
         self.erase_secrets();
         self.clear_queue();
+        self.fragmented_send = .none;
         std.crypto.secureZero(u8, &self.peer_irk);
         self.encrypted = false;
         self.authenticated = false;
+        self.state = .failed;
     }
     /// Timeout poisons this SMP bearer until disconnect, §3.4. No retries.
     pub fn tick(self: *Session, now: u64) void {
-        if (self.active() and now >= self.deadline) {
-            self.erase_secrets();
-            self.clear_queue();
-            self.state = .timed_out;
-            self.authenticated = false;
+        if (!self.active() or now < self.deadline) return;
+        if (self.fragmented_send != .none) {
+            self.fragmented_send = .expired;
+            return;
+        }
+        self.expire();
+    }
+    fn expire(self: *Session) void {
+        self.erase_secrets();
+        self.state = .timed_out;
+        self.clear_queue();
+        self.authenticated = false;
+    }
+    pub fn first_fragment_sent(self: *Session, now: u64) void {
+        self.fragmented_send = .sending;
+        self.tick(now);
+    }
+    /// Core §3.4: restart the timer after successful command submission.
+    /// The caller supplies the post-send time. Expiry observed while waiting
+    /// for continuations takes effect now, after the link's PDU is complete.
+    pub fn sent(self: *Session, opcode: u8, now: u64) void {
+        const expired = self.fragmented_send == .expired;
+        self.fragmented_send = .none;
+        if (expired) {
+            self.expire();
+            return;
+        }
+        if (self.active()) self.deadline = now + 30_000;
+        if (opcode == 9 and self.state == .distribution) {
+            self.sent_identity = true;
+            self.finish_distribution(!self.wants_peer_identity() or self.received_identity == 2);
         }
     }
-    /// Core §3.4: restart the timer when a command is transmitted. The host
-    /// supplies the actual time after IO hooks and ACL-credit waits finish.
-    pub fn sent(self: *Session, now: u64) void {
-        if (self.active()) self.deadline = now + 30_000;
+    /// The procedure has timed out (§3.4), including while a started PDU's
+    /// continuations still drain before the expiry takes effect.
+    pub fn timed_out(self: *const Session) bool {
+        return self.state == .timed_out or self.fragmented_send == .expired;
     }
-    fn active(self: *const Session) bool {
+    pub fn active(self: *const Session) bool {
         return switch (self.state) {
             .idle, .complete, .failed, .timed_out => false,
             else => true,
@@ -213,21 +264,22 @@ pub const Session = struct {
     }
     pub fn start(self: *Session, now: u64) Error!void {
         if (self.state != .idle or self.encrypted) return;
-        self.deadline = now + 30_000;
-        if (!self.central) {
+        if (self.central) {
+            const request = self.features(1);
+            try self.send(&request);
+            self.request = request;
+        } else {
             try self.send(&.{ 0x0b, self.features(1)[3] });
-            self.state = .response;
-            return;
         }
-        self.request = self.features(1);
+        self.deadline = now + 30_000;
         self.state = .response;
-        try self.send(&self.request);
     }
     fn negotiate(self: *Session) Error!bool {
         // Once a fresh exchange starts, the previous key must not satisfy an
         // LTK Request during this procedure. Authentication is granted only
         // after checking the peer's DHKey Check, never from IO negotiation.
         self.bonded = false;
+        self.cached_encryption_submitted = false;
         self.authenticated = false;
         std.crypto.secureZero(u8, &self.derived.ltk);
         const req = self.request;
@@ -281,7 +333,7 @@ pub const Session = struct {
             // Rejection sampling avoids bias in the six-digit passkey.
             var accepted = false;
             for (0..16) |_| {
-                try self.config.crypto.random_fn(self.config.crypto.context, &bytes);
+                try self.config.crypto.random(&bytes);
                 const value = std.mem.readInt(u32, &bytes, .big);
                 if (value >= 4_294_000_000) continue;
                 self.passkey = value % 1_000_000;
@@ -291,9 +343,65 @@ pub const Session = struct {
             if (!accepted) return error.CryptoFailed;
             _ = self.config.io_fn.?(self.config.io_context, .{ .display = self.passkey });
         }
-        self.keys = try self.config.crypto.key_pair_fn(self.config.crypto.context);
+        try self.config.crypto.start(.key_pair);
+        self.state = .key_pair;
         self.pairing_count += 1;
         return true;
+    }
+    pub fn has_job(self: *const Session) bool {
+        return self.state == .key_pair or self.state == .dhkey;
+    }
+    fn clear_hold(self: *Session) void {
+        std.crypto.secureZero(u8, &self.held.bytes);
+        self.held.len = 0;
+    }
+    /// Advance one unit using a live monotonic clock for expiry and replay.
+    pub fn step(self: *Session, clock: Clock) Error!void {
+        self.tick(clock.now());
+        if (!self.has_job() or self.fragmented_send == .expired) return;
+
+        var outcome = self.config.crypto.step();
+        self.tick(clock.now());
+        const maybe_result = if (outcome) |*result| result else |err| {
+            if (!self.has_job() or self.fragmented_send == .expired) return;
+            if (self.state == .dhkey) return self.abort(.invalid_parameters);
+            return self.abort_with(err);
+        };
+        const result = if (maybe_result.*) |*value| value else return;
+        defer std.crypto.secureZero(u8, std.mem.asBytes(result));
+        if (!self.has_job() or self.fragmented_send == .expired) return;
+
+        switch (self.state) {
+            .key_pair => {
+                std.debug.assert(result.* == .key_pair);
+                self.keys = result.key_pair;
+                self.state = .public_key;
+                if (self.central) self.public_key() catch |err| return self.abort_with(err);
+            },
+            .dhkey => {
+                std.debug.assert(result.* == .dh);
+                self.dh = result.dh;
+                self.state = .confirm;
+                self.finish_dh(clock) catch |err| return self.abort_with(err);
+            },
+            else => unreachable,
+        }
+        if (self.held.len != 0) {
+            var pdu = self.held;
+            defer std.crypto.secureZero(u8, &pdu.bytes);
+            self.clear_hold();
+            try self.process(pdu.data(), clock.now(), true);
+        }
+    }
+    fn finish_dh(self: *Session, clock: Clock) Error!void {
+        const nonce = self.new_nonce();
+        self.tick(clock.now());
+        if (self.state == .timed_out or self.fragmented_send == .expired) return;
+        try nonce;
+        if (!self.central) {
+            try self.public_key();
+            if (!self.passkey_method()) try self.send_confirm();
+        } else if (self.passkey_method()) try self.passkey_confirm();
     }
     fn public_key(self: *Session) Error!void {
         try self.send(&([1]u8{0x0c} ++ crypto.reverse(32, self.keys.public.x) ++ crypto.reverse(32, self.keys.public.y)));
@@ -305,10 +413,10 @@ pub const Session = struct {
         return if (self.passkey_method()) @as(u8, 0x80) | @as(u8, @intCast(self.passkey >> self.round & 1)) else 0;
     }
     fn new_nonce(self: *Session) Error!void {
-        try self.config.crypto.random_fn(self.config.crypto.context, &self.nonce);
+        try self.config.crypto.random(&self.nonce);
     }
     fn send_confirm(self: *Session) Error!void {
-        try self.send_key(3, crypto.f4(self.keys.public.x, self.remote.x, self.nonce, self.z()));
+        try self.send_key(3, try crypto.f4(self.config.crypto, self.keys.public.x, self.remote.x, self.nonce, self.z()));
     }
     /// The first Passkey Entry confirm commits to a passkey bit (§2.3.5.6.3).
     fn passkey_confirm(self: *Session) Error!void {
@@ -323,7 +431,7 @@ pub const Session = struct {
             // §2.3.5.6.2: both sides show the value after the nonce exchange.
             // The responder's Pairing Random is already queued; the answer is
             // collected by poll_io without holding it back.
-            const value = crypto.g2(if (self.central) self.keys.public.x else self.remote.x, if (self.central) self.remote.x else self.keys.public.x, na, nb) % 1_000_000;
+            const value = (try crypto.g2(self.config.crypto, if (self.central) self.keys.public.x else self.remote.x, if (self.central) self.remote.x else self.keys.public.x, na, nb)) % 1_000_000;
             self.state = .compare;
             self.io_request = .{ .compare = value };
             return;
@@ -336,21 +444,21 @@ pub const Session = struct {
         const nb = if (self.central) self.peer_nonce else self.nonce;
         const a = if (self.central) self.local else self.peer;
         const b = if (self.central) self.peer else self.local;
-        self.derived = crypto.f5(self.dh, na, nb, a, b);
+        self.derived = try crypto.f5(self.config.crypto, self.dh, na, nb, a, b);
         std.crypto.secureZero(u8, &self.keys.private);
         std.crypto.secureZero(u8, &self.dh);
         self.state = .dh_check;
         if (self.central) {
-            try self.send_key(0x0d, self.check(false));
+            try self.send_key(0x0d, try self.check(false));
         } else if (self.peer_check) |value| {
             self.peer_check = null;
             try self.verify_check(value);
         }
     }
     fn verify_check(self: *Session, value: Key) Error!void {
-        if (!crypto.equal(value, self.check(true))) return self.abort(.dhkey_failed);
+        if (!crypto.equal(value, try self.check(true))) return self.abort(.dhkey_failed);
         self.authenticated = self.method != .just_works;
-        if (!self.central) try self.send_key(0x0d, self.check(false));
+        if (!self.central) try self.send_key(0x0d, try self.check(false));
         self.state = .encryption;
         if (self.central) self.start_encryption = true;
     }
@@ -362,6 +470,7 @@ pub const Session = struct {
     /// poll; `.pending` leaves the procedure waiting. An error aborts the
     /// procedure, as in `receive`.
     pub fn poll_io(self: *Session) Error!void {
+        if (self.fragmented_send == .expired) return;
         self.answer_io() catch |err| return self.abort_with(err);
     }
     fn abort_with(self: *Session, err: Error) Error!void {
@@ -391,24 +500,28 @@ pub const Session = struct {
             .display, .cancel => {},
         }
     }
-    fn check(self: *const Session, remote: bool) Key {
+    fn check(self: *const Session, remote: bool) SMP_Crypto.Error!Key {
         const local_first = !remote;
         const feature = if (self.central == local_first) self.request else self.response;
         var r: Key = @splat(0);
         if (self.passkey_method()) std.mem.writeInt(u32, r[12..16], self.passkey, .big);
-        return crypto.f6(self.derived.mac, if (local_first) self.nonce else self.peer_nonce, if (local_first) self.peer_nonce else self.nonce, r, .{ feature[3], feature[2], feature[1] }, if (local_first) self.local else self.peer, if (local_first) self.peer else self.local);
+        return crypto.f6(self.config.crypto, self.derived.mac, if (local_first) self.nonce else self.peer_nonce, if (local_first) self.peer_nonce else self.nonce, r, .{ feature[3], feature[2], feature[1] }, if (local_first) self.local else self.peer, if (local_first) self.peer else self.local);
     }
     /// An error (no queue space, a crypto failure) aborts the procedure with
     /// Pairing Failed (unspecified reason) before it is returned.
     pub fn receive(self: *Session, data: []const u8, now: u64) Error!void {
-        self.receive_pdu(data, now) catch |err| return self.abort_with(err);
+        try self.process(data, now, false);
+    }
+
+    fn process(self: *Session, data: []const u8, now: u64, replay: bool) Error!void {
+        self.receive_pdu(data, now, replay) catch |err| return self.abort_with(err);
         // Ask only after this PDU's replies are queued, so an answer given at
         // once still queues its PDUs behind them.
         try self.poll_io();
     }
-    fn receive_pdu(self: *Session, data: []const u8, now: u64) Error!void {
+    fn receive_pdu(self: *Session, data: []const u8, now: u64, replay: bool) Error!void {
         self.tick(now);
-        if (self.state == .timed_out) return;
+        if (self.state == .timed_out or self.fragmented_send == .expired) return;
         if (data.len == 0) return self.fail(.invalid_parameters);
         const op = data[0];
         const expected: usize = switch (op) {
@@ -432,10 +545,24 @@ pub const Session = struct {
             self.state = .failed;
             return;
         }
-        // Both applications may request security at once. The outstanding
-        // feature exchange or encryption procedure already owns its keys and
-        // requirements; a crossing request must not restart or abort it.
+        // Core v6.2 Vol 3 Part H §3.4 renews on reception, including a
+        // crossing Security Request, and never on replay.
+        const renews = switch (op) {
+            1 => true,
+            0x0b => data[1] & 3 <= 1,
+            0x0e => data[1] <= 4,
+            else => false,
+        };
+        if (!replay and self.active() and renews) self.deadline = now + 30_000;
+        // A crossing request leaves the ongoing exchange and keys in place.
         if (op == 0x0b and self.central and (self.active() or self.state == .complete)) return;
+        if (self.has_job()) {
+            if (self.held.len != 0) return self.abort(.unspecified);
+            self.held.len = @intCast(data.len);
+            @memcpy(self.held.bytes[0..data.len], data);
+            return;
+        }
+        if (op == 0x0e and self.active()) return;
         if (op == 0x0b and self.central and self.state == .idle) {
             if (data[1] & 3 > 1) return self.abort(.invalid_parameters);
             const require_authenticated = self.config.require_authenticated or data[1] & 4 != 0;
@@ -458,14 +585,11 @@ pub const Session = struct {
             self.response[6] &= self.request[6];
             if (!try self.negotiate()) return;
             self.deadline = now + 30_000;
-            self.state = .public_key;
             try self.send(&self.response);
         } else if (op == 2 and self.central and self.state == .response) {
             self.response = data[0..7].*;
             if (self.response[5] & ~self.request[5] != 0 or self.response[6] & ~self.request[6] != 0) return self.abort(.invalid_parameters);
             if (!try self.negotiate()) return;
-            self.state = .public_key;
-            try self.public_key();
         } else if (op == 0x0c and self.state == .public_key) {
             self.remote = .{ .x = crypto.reverse(32, data[1..33].*), .y = crypto.reverse(32, data[33..65].*) };
             // §2.3.5.6: reflected public keys are forbidden.
@@ -473,19 +597,15 @@ pub const Session = struct {
             // Known Core §2.3.5.6.1 debug key: never grant security using a
             // publicly known private scalar, even if the peer advertises MITM.
             if (std.mem.eql(u8, &self.remote.x, &crypto.hex("20b003d2f297be2c5e2c83a7e9f9a5b9eff49111acf4fddbcc0301480e359de6"))) return self.abort(.authentication_requirements);
-            self.dh = self.config.crypto.dh_fn(self.config.crypto.context, self.keys.private, self.remote) catch return self.abort(.invalid_parameters);
-            try self.new_nonce();
-            self.state = .confirm;
-            if (!self.central) try self.public_key();
-            if (!self.central and !self.passkey_method()) try self.send_confirm();
-            if (self.central and self.passkey_method()) try self.passkey_confirm();
+            self.config.crypto.start(.{ .dh = .{ .private = self.keys.private, .peer = self.remote } }) catch return self.abort(.invalid_parameters);
+            self.state = .dhkey;
         } else if (op == 3 and self.state == .confirm and !self.confirm_owed) {
             self.confirm = crypto.reverse(16, data[1..17].*);
             self.state = .random;
             if (self.central) try self.send_key(4, self.nonce) else if (self.passkey_method()) try self.passkey_confirm() else return self.abort(.invalid_parameters);
         } else if (op == 4 and !self.confirm_owed and (self.state == .random or (!self.central and self.state == .confirm and !self.passkey_method()))) {
             self.peer_nonce = crypto.reverse(16, data[1..17].*);
-            if ((self.central or self.passkey_method()) and !crypto.equal(self.confirm, crypto.f4(self.remote.x, self.keys.public.x, self.peer_nonce, self.z()))) return self.abort(.confirm_failed);
+            if ((self.central or self.passkey_method()) and !crypto.equal(self.confirm, try crypto.f4(self.config.crypto, self.remote.x, self.keys.public.x, self.peer_nonce, self.z()))) return self.abort(.confirm_failed);
             if (!self.central) try self.send_key(4, self.nonce);
             if (self.passkey_method() and self.round < 19) {
                 self.round += 1;
@@ -513,7 +633,6 @@ pub const Session = struct {
             // One procedure per connection: a completed exchange is not restarted.
             return self.reject(if (op == 1 and !self.central) .pairing_not_supported else .command_not_supported);
         } else return self.abort(.unspecified);
-        if (self.active()) self.deadline = now + 30_000;
     }
     /// Idle (possibly holding a restored bond) or complete: no exchange owns
     /// the keys, so an unexpected PDU is refused without failing the session.
@@ -536,13 +655,17 @@ pub const Session = struct {
     }
     fn distribute(self: *Session) Error!void {
         const received = !self.wants_peer_identity() or self.received_identity == 2;
-        if (!self.sent_identity and (!self.central or received)) {
-            self.sent_identity = true;
+        if (!self.identity_queued and (!self.central or received)) {
             if (self.response[if (self.central) @as(usize, 5) else 6] & 2 != 0) {
                 try self.send_key(8, self.config.irk.?);
                 try self.send(&([2]u8{ 9, self.local[0] } ++ crypto.reverse(6, self.local[1..7].*)));
-            }
+            } else self.sent_identity = true;
+            self.identity_queued = true;
         }
+        self.finish_distribution(received);
+    }
+
+    fn finish_distribution(self: *Session, received: bool) void {
         if (received and self.sent_identity) {
             self.state = .complete;
             self.save_bond = self.request[3] & self.response[3] & 1 != 0;
@@ -552,6 +675,11 @@ pub const Session = struct {
             self.passkey = 0;
         }
     }
+    pub fn cached_key_eligible(self: *const Session) bool {
+        return self.bonded and (self.state == .idle or self.state == .complete or
+            (!self.central and self.state == .response));
+    }
+
     /// Called for every controller encryption event on this connection.
     /// `enabled = false` (a failed or disabled encryption, or a failed LE
     /// Enable Encryption command) revokes encryption and fails the session.
@@ -559,14 +687,19 @@ pub const Session = struct {
     /// keys are distributed only over the link encrypted with this pairing's
     /// key (§2.4.3.2).
     pub fn encryption_changed(self: *Session, enabled: bool, now: u64) Error!void {
+        self.tick(now);
+        if (self.state == .timed_out or self.fragmented_send == .expired) {
+            if (!enabled) self.encrypted = false;
+            return;
+        }
         // An old-key encryption completion racing fresh pairing must not
         // authenticate the new exchange. Accept only a verified new key,
         // cached-key reconnect, or refresh of an already completed link.
         // A peripheral's Security Request can be answered with the cached key
         // instead of Pairing Request. negotiate() retires that key if a fresh
         // pairing starts; a central awaiting Pairing Response cannot use it.
-        const cached_key = self.bonded and (self.state == .idle or self.state == .complete or
-            (!self.central and self.state == .response));
+        const cached_key = self.cached_key_eligible() or self.cached_encryption_submitted;
+        self.cached_encryption_submitted = false;
         const expected = self.state == .encryption or cached_key or
             (self.encrypted and self.state == .complete);
         if (!enabled or !expected) {
@@ -581,7 +714,7 @@ pub const Session = struct {
         if (self.state == .encryption) {
             self.state = .distribution;
             self.deadline = now + 30_000;
-            try self.distribute();
+            self.distribute() catch |err| return self.abort_with(err);
         } else if (cached_key) {
             self.state = .complete;
         }
@@ -602,27 +735,107 @@ pub const Session = struct {
     }
 };
 
-const TestCrypto = struct {
+fn test_now(context: *anyopaque) u64 {
+    const value: *u64 = @ptrCast(@alignCast(context));
+    return value.*;
+}
+fn step_at(session: *Session, now: u64) Error!void {
+    var clock = now;
+    return session.step(.{ .ptr = &clock, .now_ms_fn = test_now });
+}
+
+pub const TestCrypto = struct {
     counter: u8,
     compared: ?u32 = null,
+    fixed_passkey: bool = false,
+    steps_per_job: usize = 1,
+    steps_left: usize = 0,
+    steps: usize = 0,
+    fail_step: bool = false,
+    fail_encrypt: bool = false,
+    encrypt_calls: usize = 0,
+    step_delay: ?struct { clock: *u64, ms: u64 } = null,
+    nonce_clock: ?*u64 = null,
+    job: ?SMP_Crypto.Job = null,
+    key_starts: usize = 0,
+    dh_starts: usize = 0,
+    cancels: usize = 0,
     const P256 = std.crypto.ecc.P256;
-    fn random(ctx: ?*anyopaque, bytes: []u8) Error!void {
-        const self: *TestCrypto = @ptrCast(@alignCast(ctx.?));
+
+    fn random(ctx: *anyopaque, bytes: []u8) SMP_Crypto.Error!void {
+        const self: *TestCrypto = @ptrCast(@alignCast(ctx));
+        if (bytes.len == 4 and self.fixed_passkey) {
+            std.mem.writeInt(u32, bytes[0..4], 424242, .big);
+            return;
+        }
+        if (bytes.len == 16) {
+            if (self.nonce_clock) |clock| clock.* += 1;
+        }
         self.counter +%= 1;
         @memset(bytes, self.counter);
     }
-    fn pair(ctx: ?*anyopaque) Error!KeyPair {
-        var scalar: [32]u8 = @splat(0);
-        const self: *TestCrypto = @ptrCast(@alignCast(ctx.?));
-        scalar[31] = self.counter;
-        const p = P256.basePoint.mul(scalar, .big) catch return error.CryptoFailed;
-        const encoded = p.toUncompressedSec1();
-        return .{ .public = .{ .x = encoded[1..33].*, .y = encoded[33..65].* }, .private = scalar };
+    fn encrypt(ctx: *anyopaque, key: *const Key, block: *const Key) SMP_Crypto.Error!Key {
+        const self: *TestCrypto = @ptrCast(@alignCast(ctx));
+        self.encrypt_calls += 1;
+        if (self.fail_encrypt) return error.CryptoFailed;
+        var out: Key = undefined;
+        std.crypto.core.aes.Aes128.initEnc(key.*).encrypt(&out, block);
+        return out;
     }
-    fn dh(_: ?*anyopaque, scalar: [32]u8, peer: Point) Error![32]u8 {
-        const p = P256.fromSerializedAffineCoordinates(peer.x, peer.y, .big) catch return error.CryptoFailed;
-        const shared = p.mul(scalar, .big) catch return error.CryptoFailed;
-        return shared.toUncompressedSec1()[1..33].*;
+    fn start(ctx: *anyopaque, job: SMP_Crypto.Job) SMP_Crypto.Error!void {
+        const self: *TestCrypto = @ptrCast(@alignCast(ctx));
+        std.debug.assert(self.job == null);
+        switch (job) {
+            .key_pair => {
+                self.key_starts += 1;
+            },
+            .dh => |args| {
+                _ = P256.fromSerializedAffineCoordinates(args.peer.x, args.peer.y, .big) catch return error.CryptoFailed;
+                self.dh_starts += 1;
+            },
+        }
+        self.steps_left = self.steps_per_job;
+        self.job = job;
+    }
+    fn step(ctx: *anyopaque) SMP_Crypto.Error!?SMP_Crypto.Result {
+        const self: *TestCrypto = @ptrCast(@alignCast(ctx));
+        const job = if (self.job) |*job| job else unreachable;
+        self.steps += 1;
+        if (self.step_delay) |delay| {
+            delay.clock.* += delay.ms;
+            self.step_delay = null;
+        }
+        self.steps_left -= 1;
+        if (!self.fail_step and self.steps_left != 0) return null;
+        defer self.clear_job();
+        if (self.fail_step) return error.CryptoFailed;
+        switch (job.*) {
+            .key_pair => {
+                var scalar: [32]u8 = @splat(0);
+                defer std.crypto.secureZero(u8, &scalar);
+                scalar[30] = @truncate(self.key_starts);
+                scalar[31] = self.counter;
+                const p = P256.basePoint.mul(scalar, .big) catch return error.CryptoFailed;
+                const encoded = p.toUncompressedSec1();
+                return .{ .key_pair = .{ .public = .{ .x = encoded[1..33].*, .y = encoded[33..65].* }, .private = scalar } };
+            },
+            .dh => |args| {
+                const p = P256.fromSerializedAffineCoordinates(args.peer.x, args.peer.y, .big) catch return error.CryptoFailed;
+                const shared = p.mul(args.private, .big) catch return error.CryptoFailed;
+                return .{ .dh = shared.toUncompressedSec1()[1..33].* };
+            },
+        }
+    }
+    fn cancel(ctx: *anyopaque) void {
+        const self: *TestCrypto = @ptrCast(@alignCast(ctx));
+        self.cancels += 1;
+        self.clear_job();
+    }
+    fn clear_job(self: *TestCrypto) void {
+        if (self.job) |*job| {
+            if (job.* == .dh) std.crypto.secureZero(u8, std.mem.asBytes(&job.dh));
+        }
+        self.job = null;
     }
     fn io(ctx: ?*anyopaque, req: IoRequest) IoAnswer {
         const self: *TestCrypto = @ptrCast(@alignCast(ctx.?));
@@ -635,8 +848,14 @@ const TestCrypto = struct {
             .display, .cancel => .accept,
         };
     }
-    fn config(self: *TestCrypto) Config {
-        return .{ .crypto = .{ .context = self, .random_fn = random, .key_pair_fn = pair, .dh_fn = dh }, .io_context = self, .io_fn = io };
+    pub fn config(self: *TestCrypto) Config {
+        return .{ .crypto = .{ .ptr = self, .vtable = &.{
+            .random_fn = random,
+            .encrypt_fn = encrypt,
+            .start_fn = start,
+            .step_fn = step,
+            .cancel_fn = cancel,
+        } }, .io_context = self, .io_fn = io };
     }
 };
 const TestPair = struct {
@@ -649,24 +868,42 @@ const TestPair = struct {
     }
     fn pump(self: *TestPair, corrupt: ?u8) !void {
         for (0..200) |_| {
-            var progressed = false;
+            const progressed = self.a.has_job() or self.b.has_job();
+            try step_at(&self.a, 1);
+            try step_at(&self.b, 1);
+            var delivered = false;
             while (self.a.pop()) |pdu| {
+                self.a.sent(pdu.bytes[0], 1);
                 var bytes = pdu;
                 if (corrupt == bytes.bytes[0]) bytes.bytes[1] ^= 1;
                 try self.b.receive(bytes.data(), 1);
-                progressed = true;
+                delivered = true;
             }
             while (self.b.pop()) |pdu| {
+                self.b.sent(pdu.bytes[0], 1);
                 var bytes = pdu;
                 if (corrupt == bytes.bytes[0]) bytes.bytes[1] ^= 1;
                 try self.a.receive(bytes.data(), 1);
-                progressed = true;
+                delivered = true;
             }
-            if (!progressed) return;
+            if (!progressed and !delivered) return;
         }
         return error.DidNotConverge;
     }
 };
+test "smp: an AES provider failure aborts pairing with Unspecified Reason" {
+    var ca: TestCrypto = .{ .counter = 1 };
+    var cb: TestCrypto = .{ .counter = 2, .fail_encrypt = true };
+    var pair = TestPair.init(ca.config(), cb.config());
+    try pair.a.start(0);
+    try std.testing.expectError(error.CryptoFailed, pair.pump(null));
+    try std.testing.expectEqual(1, cb.encrypt_calls);
+    try std.testing.expectEqual(State.failed, pair.b.state);
+    try std.testing.expectEqual(@as(?u8, @backingInt(Failure.unspecified)), pair.b.failure);
+    try std.testing.expectEqualSlices(u8, &.{ 5, @backingInt(Failure.unspecified) }, pair.b.pop().?.data());
+    try std.testing.expectEqual(null, pair.b.pop());
+}
+
 test "both roles perform Just Works, Numeric Comparison and twenty passkey rounds" {
     inline for (.{ .{ IoCapability.no_input_output, IoCapability.no_input_output }, .{ IoCapability.display_yes_no, IoCapability.keyboard_display }, .{ IoCapability.keyboard_only, IoCapability.keyboard_display }, .{ IoCapability.keyboard_display, IoCapability.keyboard_only } }) |capabilities| {
         var ca: TestCrypto = .{ .counter = 1 };
@@ -678,8 +915,8 @@ test "both roles perform Just Works, Numeric Comparison and twenty passkey round
         ac.require_authenticated = ac.io != .no_input_output;
         bc.require_authenticated = bc.io != .no_input_output;
         // Fix the displayed passkey for this transcript; input returns 424242.
-        if (ac.io == .keyboard_display and bc.io == .keyboard_only) ac.crypto.random_fn = test_passkey_random;
-        if (bc.io == .keyboard_display and ac.io == .keyboard_only) bc.crypto.random_fn = test_passkey_random;
+        if (ac.io == .keyboard_display and bc.io == .keyboard_only) ca.fixed_passkey = true;
+        if (bc.io == .keyboard_display and ac.io == .keyboard_only) cb.fixed_passkey = true;
         var pair = TestPair.init(ac, bc);
         try pair.a.start(0);
         try pair.pump(null);
@@ -696,11 +933,6 @@ test "both roles perform Just Works, Numeric Comparison and twenty passkey round
         try std.testing.expectEqual(ac.require_authenticated, pair.a.authenticated);
         if (pair.a.passkey_method()) try std.testing.expectEqual(@as(u5, 19), pair.a.round);
     }
-}
-fn test_passkey_random(ctx: ?*anyopaque, bytes: []u8) Error!void {
-    if (bytes.len == 4) {
-        std.mem.writeInt(u32, bytes[0..4], 424242, .big);
-    } else try TestCrypto.random(ctx, bytes);
 }
 test "invalid point, confirm mismatch and DHKey check failure abort without encryption" {
     for ([_]u8{ 0x0c, 4, 0x0d }) |opcode| {
@@ -728,11 +960,15 @@ test "SMP timeout poisons bearer; legacy, OOB and unsupported authentication fai
     var delayed = Session.init(ca.config(), true, pair.a.local, pair.a.peer);
     try delayed.start(0);
     _ = delayed.pop();
-    delayed.sent(29_000);
+    delayed.sent(1, 29_000);
     delayed.tick(30_000);
     try std.testing.expectEqual(State.response, delayed.state);
     delayed.tick(59_000);
     try std.testing.expectEqual(State.timed_out, delayed.state);
+    try std.testing.expectEqual(@as(u64, 59_000), delayed.deadline);
+    try delayed.encryption_changed(true, 59_001);
+    try std.testing.expectEqual(State.timed_out, delayed.state);
+    try std.testing.expect(!delayed.encrypted);
     inline for (.{ .{ 0, 0, 5 }, .{ 1, 8, 3 } }) |v| {
         var s = Session.init(cb.config(), false, pair.b.local, pair.b.peer);
         try s.receive(&.{ 1, 3, v[0], v[1], 16, 2, 2 }, 0);
@@ -746,11 +982,11 @@ test "SMP timeout poisons bearer; legacy, OOB and unsupported authentication fai
 }
 
 const TestStore = struct {
-    fn load(_: *anyopaque, _: Address) bonds.Error!?bonds.Bond {
+    fn load(_: *anyopaque, _: Address, _: SMP_Crypto) bonds.Error!?bonds.Bond {
         return null;
     }
-    fn save(_: *anyopaque, _: bonds.Bond) bonds.Error!void {}
-    fn remove(_: *anyopaque, _: Address) bonds.Error!void {}
+    fn save(_: *anyopaque, _: bonds.Bond, _: SMP_Crypto) bonds.Error!void {}
+    fn remove(_: *anyopaque, _: Address, _: SMP_Crypto) bonds.Error!void {}
     fn interface(context: *anyopaque) bonds.Store {
         return .{ .context = context, .load_fn = load, .save_fn = save, .remove_fn = remove };
     }
@@ -860,6 +1096,7 @@ test "fresh pairing retires cached LTK and cannot authenticate before DHKey chec
     try std.testing.expectEqual(Method.numeric_comparison, pair.b.method);
     try std.testing.expect(!pair.b.bonded and !pair.b.authenticated);
     try std.testing.expect(std.mem.allEqual(u8, &pair.b.derived.ltk, 0));
+    try step_at(&pair.b, 1);
     var premature = pair.b;
     try premature.encryption_changed(true, 1);
     try std.testing.expectEqual(State.failed, premature.state);
@@ -954,12 +1191,11 @@ test "crossing Security Request preserves outstanding Pairing Request" {
     try pair.a.start(0);
     try pair.b.start(0);
     const security_request = pair.b.pop().?;
-    const deadline = pair.a.deadline;
     const features = pair.a.request;
     try pair.a.receive(security_request.data(), 1);
     try std.testing.expectEqual(State.response, pair.a.state);
     try std.testing.expectEqual(@as(?u8, null), pair.a.failure);
-    try std.testing.expectEqual(deadline, pair.a.deadline);
+    try std.testing.expectEqual(@as(u64, 30_001), pair.a.deadline);
     try std.testing.expectEqualSlices(u8, &features, &pair.a.request);
     try std.testing.expect(pair.a.config.require_authenticated);
     try std.testing.expectEqual(@as(u3, 1), pair.a.queued);
@@ -969,6 +1205,7 @@ test "crossing Security Request preserves outstanding Pairing Request" {
     try pair.b.receive(request.data(), 1);
     const response = pair.b.pop().?;
     try pair.a.receive(response.data(), 1);
+    try step_at(&pair.a, 1);
     const private = pair.a.keys.private;
     try pair.a.receive(&.{ 0x0b, 0x0d }, 2);
     try std.testing.expectEqual(State.public_key, pair.a.state);
@@ -1170,10 +1407,14 @@ test "an unanswered passkey keeps the first confirm and refuses the peer's early
     try pair.a.receive(response.data(), 0);
     try std.testing.expect(users.shown[0] != null);
     users.shown[0] = null;
+    try step_at(&pair.a, 0);
     const key_a = pair.a.pop().?;
     try pair.b.receive(key_a.data(), 0);
+    try step_at(&pair.b, 0);
+    try step_at(&pair.b, 0);
     const key_b = pair.b.pop().?;
     try pair.a.receive(key_b.data(), 0);
+    try step_at(&pair.a, 0);
     const confirm_a = pair.a.pop().?;
     try pair.b.receive(confirm_a.data(), 0);
     try std.testing.expect(pair.b.confirm_owed and pair.b.awaiting_io());
@@ -1301,7 +1542,7 @@ test "a withdrawn IO request is cancelled once and the next pairing asks again" 
     var pair = patient_pair(&users, &user_a, &user_b, &ca, &cb, .display_only, .keyboard_only);
     try pair.a.start(0);
     const request = pair.a.pop().?;
-    try pair.b.receive_pdu(request.data(), 0);
+    try pair.b.receive_pdu(request.data(), 0, false);
     try std.testing.expect(pair.b.awaiting_io() and !pair.b.io_asked);
     pair.b.disconnected();
     try std.testing.expectEqual(@as(u32, 0), users.asked[1] + users.cancelled[1]);
@@ -1332,6 +1573,7 @@ test "an encryption failure keeps a queued Pairing Failed and drops identity key
     config.irk = @splat(0x5a);
     var session = Session.init(config, false, @splat(0), crypto.hex("00010203040506"));
     session.state = .distribution;
+    session.deadline = 30_000;
     session.encrypted = true;
     try session.send_key(8, config.irk.?);
     try session.send(&.{ 5, 0x0a });
@@ -1341,4 +1583,346 @@ test "an encryption failure keeps a queued Pairing Failed and drops identity key
     try std.testing.expectEqualSlices(u8, &.{ 5, 0x0a }, session.pop().?.data());
     try std.testing.expectEqual(@as(u3, 0), session.queued);
     for (session.queue) |pdu| try std.testing.expect(std.mem.allEqual(u8, &pdu.bytes, 0));
+}
+
+test "key distribution aborts if both identity PDUs cannot be queued" {
+    var source: TestCrypto = .{ .counter = 1 };
+    var config = source.config();
+    config.irk = @splat(0x5a);
+    var session = Session.init(config, false, @splat(0), crypto.hex("00010203040506"));
+    session.state = .encryption;
+    session.deadline = 30_000;
+    session.response[6] = 2;
+    for (0..session.queue.len - 1) |_| try session.send(&.{ 5, 0x0a });
+
+    try std.testing.expectError(error.NoBuffer, session.encryption_changed(true, 1));
+    try std.testing.expectEqual(State.failed, session.state);
+    try std.testing.expect(session.encrypted and !session.identity_queued and !session.save_bond);
+    try std.testing.expectEqualSlices(u8, &.{ 5, 8 }, session.pop().?.data());
+    try std.testing.expectEqual(@as(u3, 0), session.queued);
+}
+
+const job_request = [7]u8{ 1, 3, 0, 8, 16, 0, 0 };
+const job_response = [7]u8{ 2, 3, 0, 8, 16, 0, 0 };
+
+fn central_job(provider: *TestCrypto, state: State) !Session {
+    var s = Session.init(provider.config(), true, @splat(0), @splat(1));
+    try s.start(0);
+    _ = s.pop().?;
+    try s.receive(&job_response, 0);
+    if (state == .dhkey) {
+        for (0..provider.steps_per_job) |_| try step_at(&s, 1);
+        _ = s.pop().?;
+        const p = try TestCrypto.P256.basePoint.mul(@as([31]u8, @splat(0)) ++ [1]u8{7}, .big);
+        const pubkey = p.toUncompressedSec1();
+        try s.receive(&([1]u8{0x0c} ++ crypto.reverse(32, pubkey[1..33].*) ++ crypto.reverse(32, pubkey[33..65].*)), 2);
+    }
+    try std.testing.expectEqual(state, s.state);
+    return s;
+}
+
+fn expect_job_failure(s: *Session, reason: Failure) !void {
+    try std.testing.expectEqual(State.failed, s.state);
+    try std.testing.expectEqual(@as(?u8, @backingInt(reason)), s.failure);
+    try std.testing.expectEqualSlices(u8, &.{ 5, @backingInt(reason) }, s.pop().?.data());
+    try std.testing.expectEqual(@as(u8, 0), s.held.len);
+    try std.testing.expect(std.mem.allEqual(u8, &s.held.bytes, 0));
+}
+
+test "smp: each pairing starts its own key-pair job, for success, failure, timeout and disconnect" {
+    var a: TestCrypto = .{ .counter = 1 };
+    var b: TestCrypto = .{ .counter = 101 };
+    const Ending = enum { success, failure, timeout, disconnect };
+    for (std.enums.values(Ending), 1..) |ending, starts| {
+        var pair = TestPair.init(a.config(), b.config());
+        try pair.a.start(0);
+        const request = pair.a.pop().?;
+        try pair.b.receive(request.data(), 0);
+        const response = pair.b.pop().?;
+        try pair.a.receive(response.data(), 0);
+        try std.testing.expectEqual(starts, a.key_starts);
+        try std.testing.expectEqual(starts, b.key_starts);
+        switch (ending) {
+            .success => {
+                try pair.pump(null);
+                try pair.a.encryption_changed(true, 2);
+                try pair.b.encryption_changed(true, 2);
+                try std.testing.expectEqual(State.complete, pair.a.state);
+                try std.testing.expectEqual(State.complete, pair.b.state);
+            },
+            .failure => {
+                try pair.a.receive(&.{ 5, 8 }, 1);
+                try pair.b.receive(&.{ 5, 8 }, 1);
+                try std.testing.expectEqual(State.failed, pair.a.state);
+            },
+            .timeout => {
+                try step_at(&pair.a, 30_000);
+                try step_at(&pair.b, 30_000);
+                try std.testing.expectEqual(State.timed_out, pair.a.state);
+            },
+            .disconnect => {},
+        }
+        pair.a.disconnected();
+        pair.b.disconnected();
+        try std.testing.expect(a.job == null and b.job == null);
+    }
+    try std.testing.expectEqual(@as(usize, 3), a.cancels);
+    try std.testing.expectEqual(@as(usize, 3), b.cancels);
+}
+
+test "smp: an off-curve peer key aborts with Invalid Parameters" {
+    var provider: TestCrypto = .{ .counter = 1 };
+    var s = try central_job(&provider, .key_pair);
+    try step_at(&s, 1);
+    _ = s.pop().?;
+    try s.receive(&([1]u8{0x0c} ++ @as([64]u8, @splat(0))), 2);
+    try expect_job_failure(&s, .invalid_parameters);
+    try std.testing.expectEqual(@as(usize, 1), provider.steps);
+    try std.testing.expectEqual(@as(usize, 0), provider.dh_starts);
+    try std.testing.expectEqual(@as(usize, 0), provider.cancels);
+}
+
+test "smp: an SMP timeout during a job cancels it and ends timed_out" {
+    for ([_]State{ .key_pair, .dhkey }) |state| {
+        var provider: TestCrypto = .{ .counter = 1, .steps_per_job = 2 };
+        var s = try central_job(&provider, state);
+        try s.receive(&([1]u8{3} ++ @as(Key, @splat(1))), 3);
+        const deadline = s.deadline;
+        try step_at(&s, deadline - 1);
+        try std.testing.expectEqual(state, s.state);
+        const steps = provider.steps;
+        try step_at(&s, deadline);
+        try std.testing.expectEqual(State.timed_out, s.state);
+        try std.testing.expectEqual(steps, provider.steps);
+        try std.testing.expectEqual(@as(usize, 1), provider.cancels);
+        try std.testing.expect(std.mem.allEqual(u8, &s.held.bytes, 0));
+        try std.testing.expect(s.pop() == null and provider.job == null);
+    }
+}
+
+test "smp: a second Pairing Request on one connection is refused and starts no job" {
+    var ca: TestCrypto = .{ .counter = 1 };
+    var cb: TestCrypto = .{ .counter = 2 };
+    var pair = TestPair.init(ca.config(), cb.config());
+    try pair.a.start(0);
+    try pair.pump(null);
+    try pair.a.encryption_changed(true, 2);
+    try pair.b.encryption_changed(true, 2);
+    try pair.b.receive(&job_request, 3);
+    try std.testing.expectEqual(State.complete, pair.b.state);
+    try std.testing.expectEqualSlices(u8, &.{ 5, @backingInt(Failure.pairing_not_supported) }, pair.b.pop().?.data());
+    try std.testing.expectEqual(@as(usize, 1), cb.key_starts);
+    try std.testing.expect(cb.job == null);
+}
+
+test "smp: one held PDU is replayed in order" {
+    var ca: TestCrypto = .{ .counter = 1, .steps_per_job = 2 };
+    var cb: TestCrypto = .{ .counter = 2, .steps_per_job = 3 };
+    var pair = TestPair.init(ca.config(), cb.config());
+    try pair.a.start(0);
+    try pair.b.receive(pair.a.pop().?.data(), 0);
+    try pair.a.receive(pair.b.pop().?.data(), 0);
+    try step_at(&pair.a, 1);
+    try step_at(&pair.a, 2);
+    const key = pair.a.pop().?;
+    try pair.b.receive(key.data(), 2);
+    try std.testing.expectEqualSlices(u8, key.data(), pair.b.held.data());
+    for (0..2) |_| {
+        try step_at(&pair.b, 3);
+        try std.testing.expectEqual(State.key_pair, pair.b.state);
+        try std.testing.expect(pair.b.pop() == null);
+    }
+    try step_at(&pair.b, 4);
+    try std.testing.expectEqual(State.dhkey, pair.b.state);
+    try std.testing.expectEqual(@as(usize, 3), cb.steps);
+    try std.testing.expect(std.mem.allEqual(u8, &pair.b.held.bytes, 0));
+    for (0..3) |_| try step_at(&pair.b, 5);
+    try pair.a.receive(pair.b.pop().?.data(), 5);
+    const confirm = pair.b.pop().?;
+    try std.testing.expectEqual(@as(u8, 3), confirm.bytes[0]);
+    try pair.a.receive(confirm.data(), 5);
+    try std.testing.expectEqualSlices(u8, confirm.data(), pair.a.held.data());
+    try step_at(&pair.a, 6);
+    try std.testing.expectEqual(State.dhkey, pair.a.state);
+    try std.testing.expect(pair.a.pop() == null);
+    try step_at(&pair.a, 7);
+    try std.testing.expectEqual(State.random, pair.a.state);
+    try std.testing.expectEqual(@as(u8, 4), pair.a.pop().?.bytes[0]);
+    try std.testing.expect(std.mem.allEqual(u8, &pair.a.held.bytes, 0));
+}
+
+test "smp: a second PDU during a job aborts with Unspecified" {
+    for ([_]State{ .key_pair, .dhkey }) |state| {
+        var provider: TestCrypto = .{ .counter = 1 };
+        var s = try central_job(&provider, state);
+        const pdu = [1]u8{3} ++ @as(Key, @splat(1));
+        try s.receive(&pdu, 3);
+        try std.testing.expectEqualSlices(u8, &pdu, s.held.data());
+        try s.receive(&pdu, 4);
+        try expect_job_failure(&s, .unspecified);
+        try std.testing.expectEqual(@as(usize, 1), provider.cancels);
+    }
+}
+
+test "smp: a malformed or unknown PDU during a job aborts and is not held" {
+    for ([_]State{ .key_pair, .dhkey }) |state| {
+        for ([_][]const u8{ &.{}, &.{3}, &.{0xff} }, [_]Failure{ .invalid_parameters, .invalid_parameters, .command_not_supported }) |pdu, reason| {
+            var provider: TestCrypto = .{ .counter = 1 };
+            var s = try central_job(&provider, state);
+            try s.receive(&([1]u8{3} ++ @as(Key, @splat(1))), 3);
+            try s.receive(pdu, 4);
+            try expect_job_failure(&s, reason);
+            try std.testing.expectEqual(@as(usize, 1), provider.cancels);
+        }
+    }
+}
+
+test "smp: a central's Security Request during a job is ignored and not held" {
+    for ([_]State{ .key_pair, .dhkey }) |state| {
+        var provider: TestCrypto = .{ .counter = 1 };
+        var s = try central_job(&provider, state);
+        try s.receive(&.{ 0x0b, 0x0d }, 3);
+        try std.testing.expectEqual(@as(u8, 0), s.held.len);
+        const pdu = [1]u8{3} ++ @as(Key, @splat(1));
+        try s.receive(&pdu, 4);
+        try s.receive(&.{ 0x0b, 0x0d }, 5);
+        try std.testing.expectEqual(@as(u64, 30_005), s.deadline);
+        try std.testing.expectEqualSlices(u8, &pdu, s.held.data());
+        try std.testing.expectEqual(state, s.state);
+        try std.testing.expectEqual(@as(usize, 0), provider.cancels);
+    }
+}
+
+test "smp: Pairing Failed and disconnection cancel the job" {
+    for ([_]State{ .key_pair, .dhkey }) |state| {
+        const Ending = enum { pairing_failed, disconnect, encryption_failed };
+        for (std.enums.values(Ending)) |ending| {
+            var provider: TestCrypto = .{ .counter = 1 };
+            var s = try central_job(&provider, state);
+            try s.receive(&([1]u8{3} ++ @as(Key, @splat(1))), 3);
+            switch (ending) {
+                .pairing_failed => {
+                    try s.receive(&.{ 5, 8 }, 4);
+                    try std.testing.expectEqual(@as(?u8, 8), s.failure);
+                },
+                .disconnect => s.disconnected(),
+                .encryption_failed => try s.encryption_changed(false, 4),
+            }
+            try std.testing.expectEqual(State.failed, s.state);
+            try std.testing.expectEqual(@as(usize, 1), provider.cancels);
+            try std.testing.expect(provider.job == null and s.pop() == null);
+            try std.testing.expect(std.mem.allEqual(u8, &s.held.bytes, 0));
+        }
+    }
+}
+
+test "smp: a failed step aborts (key_pair Unspecified, dhkey Invalid Parameters)" {
+    var provider: TestCrypto = .{ .counter = 1 };
+    var s = try central_job(&provider, .key_pair);
+    provider.fail_step = true;
+    try std.testing.expectError(error.CryptoFailed, step_at(&s, 3));
+    try expect_job_failure(&s, .unspecified);
+    try std.testing.expectEqual(@as(usize, 1), provider.cancels);
+
+    provider.fail_step = false;
+    s = try central_job(&provider, .dhkey);
+    provider.fail_step = true;
+    try step_at(&s, 3);
+    try expect_job_failure(&s, .invalid_parameters);
+    try std.testing.expectEqual(@as(usize, 2), provider.cancels);
+}
+
+test "smp: cancel_fn is called only from key_pair and dhkey" {
+    for (std.enums.values(State)) |state| {
+        var provider: TestCrypto = .{ .counter = 1 };
+        var s = Session.init(provider.config(), false, @splat(0), @splat(1));
+        s.state = state;
+        s.disconnected();
+        s.disconnected();
+        try std.testing.expectEqual(@as(usize, @intFromBool(state == .key_pair or state == .dhkey)), provider.cancels);
+    }
+}
+
+test "smp: an expired step discards pending, successful and failed outcomes before replay" {
+    const Outcome = enum { pending, success, failure };
+    for ([_]State{ .key_pair, .dhkey }) |state| {
+        for (std.enums.values(Outcome)) |outcome| {
+            var provider: TestCrypto = .{ .counter = 1 };
+            var s = if (state == .key_pair)
+                Session.init(provider.config(), false, @splat(0), @splat(1))
+            else
+                try central_job(&provider, .dhkey);
+            if (state == .key_pair) {
+                try s.receive(&job_request, 0);
+                _ = s.pop().?;
+                const p = TestCrypto.P256.basePoint.toUncompressedSec1();
+                try s.receive(&([1]u8{0x0c} ++ crypto.reverse(32, p[1..33].*) ++ crypto.reverse(32, p[33..65].*)), 1);
+            } else try s.receive(&([1]u8{3} ++ @as(Key, @splat(1))), 3);
+            try std.testing.expect(s.held.len != 0);
+            const deadline = s.deadline;
+            var clock = deadline - 1;
+            const steps = provider.steps;
+            const dh_starts = provider.dh_starts;
+            provider.steps_left = if (outcome == .pending) 2 else 1;
+            provider.fail_step = outcome == .failure;
+            provider.step_delay = .{ .clock = &clock, .ms = 1 };
+
+            try s.step(.{ .ptr = &clock, .now_ms_fn = test_now });
+            try std.testing.expectEqual(deadline, clock);
+            try std.testing.expectEqual(deadline, s.deadline);
+            try std.testing.expectEqual(steps + 1, provider.steps);
+            try std.testing.expectEqual(dh_starts, provider.dh_starts);
+            try std.testing.expectEqual(@as(usize, 1), provider.cancels);
+            try std.testing.expectEqual(State.timed_out, s.state);
+            try std.testing.expect(s.failure == null and s.pop() == null and provider.job == null);
+            try std.testing.expectEqual(@as(u8, 0), s.held.len);
+            try std.testing.expect(std.mem.allEqual(u8, &s.held.bytes, 0));
+            try std.testing.expect(std.mem.allEqual(u8, &s.keys.private, 0));
+            try std.testing.expect(std.mem.allEqual(u8, &s.dh, 0));
+        }
+    }
+}
+
+test "smp: nonce generation that reaches the deadline cannot replay a held Confirm" {
+    var provider: TestCrypto = .{ .counter = 1 };
+    var s = try central_job(&provider, .dhkey);
+    try s.receive(&([1]u8{3} ++ @as(Key, @splat(1))), 3);
+    var clock = s.deadline - 1;
+    provider.nonce_clock = &clock;
+    try s.step(.{ .ptr = &clock, .now_ms_fn = test_now });
+    try std.testing.expectEqual(s.deadline, clock);
+    try std.testing.expectEqual(State.timed_out, s.state);
+    try std.testing.expect(s.pop() == null and provider.job == null);
+    try std.testing.expectEqual(@as(usize, 0), provider.cancels);
+    try std.testing.expect(std.mem.allEqual(u8, &s.held.bytes, 0));
+    try std.testing.expect(std.mem.allEqual(u8, &s.nonce, 0));
+}
+
+test "smp: received pairing response, public key, confirm, random and DHKey check do not extend the timer" {
+    var central_crypto: TestCrypto = .{ .counter = 1 };
+    var peripheral_crypto: TestCrypto = .{ .counter = 2 };
+    var pair = TestPair.init(central_crypto.config(), peripheral_crypto.config());
+    try pair.a.start(0);
+    var seen: u16 = 0;
+    const checked = (1 << 2) | (1 << 3) | (1 << 4) | (1 << 0x0c) | (1 << 0x0d);
+    for (1..20) |now| {
+        try step_at(&pair.a, now);
+        try step_at(&pair.b, now);
+        for ([_]*Session{ &pair.a, &pair.b }, [_]*Session{ &pair.b, &pair.a }) |sender, receiver| {
+            while (sender.pop()) |pdu| {
+                const bit = @as(u16, 1) << @as(u4, @intCast(pdu.bytes[0]));
+                sender.sent(pdu.bytes[0], now);
+                const deadline = receiver.deadline;
+                try receiver.receive(pdu.data(), now);
+                if (bit & checked != 0) {
+                    seen |= bit;
+                    try std.testing.expectEqual(deadline, receiver.deadline);
+                }
+            }
+        }
+        if (pair.a.state == .encryption and pair.b.state == .encryption) break;
+    }
+    try std.testing.expectEqual(@as(u16, checked), seen);
+    try std.testing.expectEqual(State.encryption, pair.a.state);
+    try std.testing.expectEqual(State.encryption, pair.b.state);
 }

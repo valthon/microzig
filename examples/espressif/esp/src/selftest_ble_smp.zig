@@ -43,6 +43,7 @@ var selecting_ready = false;
 const connection_policy = @import("selftest_ble_smp_connection.zig");
 var connection_attempt: u8 = 0;
 var controller: ble.Controller = .{};
+var provider: ble.SecurityProvider = .{};
 var host: Host = undefined;
 var storage: Store = undefined;
 var adapter: smp.bonds.Nvs(Store.Handle) = undefined;
@@ -178,7 +179,7 @@ fn advert(_: ?*anyopaque, ad: *const ble.host.Advertisement) void {
     peer = ad.*;
 }
 fn pump() !void {
-    host.poll(50) catch |err| switch (err) {
+    host.poll(13) catch |err| switch (err) {
         error.Timeout => {},
         else => return err,
     };
@@ -235,17 +236,19 @@ fn run(allocator: std.mem.Allocator) !void {
     adapter = .{ .handle = try storage.open("smp_bonds", .read_write_purge) };
     try controller.start(allocator);
     try host.initialize();
+    const security_crypto = provider.interface();
+    if (phase == 0) try check_provider(security_crypto);
     var irk: [16]u8 = undefined;
     const saved_irk = control.get_blob("irk", &irk) catch |err| switch (err) {
         error.NotFound => blk: {
-            try ble.security_crypto.random_fn(null, &irk);
+            try security_crypto.random(&irk);
             try control.set_blob("irk", &irk);
             break :blk &irk;
         },
         else => return err,
     };
     try require(saved_irk.len == 16);
-    try ble.security_crypto.random_fn(null, &boot_nonce);
+    try security_crypto.random(&boot_nonce);
     const central = if (role == .auto) blk: {
         const data = connection_policy.advertising_data(suite_name, boot_nonce, false);
         try host.advertise_nonconnectable(data[1 .. data[0] + 1]);
@@ -261,11 +264,11 @@ fn run(allocator: std.mem.Allocator) !void {
         if (peer) |ad| log_peer("discovery", ad);
         const address = if (peer) |found| smp.crypto.reverse(6, found.address) else null;
         const elected = try connection_policy.is_central(.auto, host.local_address[1..7].*, address);
-        if (phase == 0) try adapter.interface().remove([1]u8{0} ++ address.?);
+        if (phase == 0) try adapter.interface().remove([1]u8{0} ++ address.?, security_crypto);
         break :blk elected;
     } else try connection_policy.is_central(role, host.local_address[1..7].*, null);
     try host.configure_security(.{
-        .crypto = ble.security_crypto,
+        .crypto = security_crypto,
         .store = adapter.interface(),
         .irk = irk,
         .io = switch (connection_policy.capability(method, central)) {
@@ -291,6 +294,67 @@ fn run(allocator: std.mem.Allocator) !void {
         while (host.connection == null) try pump();
         try peripheral_run();
     }
+}
+fn check_provider(interface: microzig.drivers.base.SMP_Crypto) !void {
+    set_step("provider_aes_vectors");
+    {
+        const c = smp.crypto;
+        // FIPS-197 Appendix C.1 and Core v6.2 Vol 3 Part H Appendix D.
+        const ciphertext = try interface.encrypt(&c.hex("000102030405060708090a0b0c0d0e0f"), &c.hex("00112233445566778899aabbccddeeff"));
+        const hash = try c.ah(interface, c.hex("ec0234a357c8ad05341010a60a397d9b"), c.hex("708194"));
+        const keys = try c.f5(
+            interface,
+            c.hex("ec0234a357c8ad05341010a60a397d9b99796b13b4f866f1868d34f373bfa698"),
+            c.hex("d5cb8454d177733effffb2ec712baeab"),
+            c.hex("a6e8e7cc25a75f6e216583f7ff3dc4cf"),
+            c.hex("0056123737bfce"),
+            c.hex("00a713702dcfc1"),
+        );
+        try require(c.equal(ciphertext, c.hex("69c4e0d86a7b0430d8cdb78070b4c55a")));
+        try require(std.mem.eql(u8, &hash, &c.hex("0dfbaa")));
+        try require(c.equal(keys.mac, c.hex("2965f176a1084a02fd3f6a20ce636e20")));
+        try require(c.equal(keys.ltk, c.hex("6986791169d7cd23980522b594750a38")));
+    }
+    try pass(step);
+
+    set_step("off_curve_dh_start");
+    if (interface.start(.{ .dh = .{ .private = @splat(1), .peer = .{ .x = @splat(0), .y = @splat(0) } } })) |_| {
+        interface.cancel();
+        return error.UnexpectedPointAccepted;
+    } else |err| try require(err == error.CryptoFailed);
+    try pass(step);
+
+    set_step("provider_reused");
+    var peer_provider: ble.SecurityProvider = .{};
+    const a_addr = smp.crypto.hex("00010203040506");
+    const b_addr = smp.crypto.hex("000708090a0b0c");
+    var previous_public: ?[32]u8 = null;
+    const transport = controller.transport();
+    const clock: smp.Clock = .{ .ptr = transport.ptr, .now_ms_fn = transport.vtable.now_ms_fn };
+    // Drive two complete local SMP exchanges through the same providers.
+    for (0..2) |_| {
+        var a = smp.Session.init(.{ .crypto = interface }, true, a_addr, b_addr);
+        var b = smp.Session.init(.{ .crypto = peer_provider.interface() }, false, b_addr, a_addr);
+        defer a.disconnected();
+        defer b.disconnected();
+        try a.start(now());
+        for (0..12) |_| {
+            try a.step(clock);
+            try b.step(clock);
+            while (a.pop()) |pdu| try b.receive(pdu.data(), now());
+            while (b.pop()) |pdu| try a.receive(pdu.data(), now());
+            if (a.state == .encryption and b.state == .encryption) break;
+        }
+        try require(a.state == .encryption and b.state == .encryption);
+        try require(a.pairing_count == 1 and b.pairing_count == 1);
+        try require(smp.crypto.equal(a.derived.ltk, b.derived.ltk));
+        if (previous_public) |key| try require(!std.mem.eql(u8, &a.keys.public.x, &key));
+        previous_public = a.keys.public.x;
+        try a.encryption_changed(true, now());
+        try b.encryption_changed(true, now());
+        try require(a.state == .complete and b.state == .complete);
+    }
+    try pass(step);
 }
 fn log_local(context: []const u8) void {
     const a = host.local_address;
@@ -329,7 +393,7 @@ fn connect_peer() !void {
         try find_ready();
         const selected = peer.?;
         log_peer("initiate", selected);
-        host.connect_address(selected, 5000) catch |err| {
+        host.connect_address(selected, 5000, ble.host.ConnectionParameters.default) catch |err| {
             try retry_connection(err);
             continue;
         };
@@ -409,7 +473,7 @@ fn central_run() !void {
     try pass(step);
     // End the failed encryption procedure before attempting fresh pairing.
     const remote = host.security_config.?.store.?;
-    try remote.remove(peer_address);
+    try remote.remove(peer_address, provider.interface());
     if (host.connection != null) try host.disconnect();
     try connect_peer();
     set_step("fresh_pairing");
@@ -424,7 +488,7 @@ fn central_run() !void {
 fn verify_bond() !void {
     set_step("bond_stored");
     const session = host.security.?;
-    const saved = (try adapter.interface().load(session.peer)) orelse return error.BondMissing;
+    const saved = (try adapter.interface().load(session.peer, session.config.crypto)) orelse return error.BondMissing;
     try require(smp.crypto.equal(saved.ltk, session.derived.ltk));
     try require(std.mem.eql(u8, &saved.irk, &session.peer_irk));
     try require(saved.authenticated == authenticated);
@@ -482,7 +546,7 @@ fn peripheral_run() !void {
             reset();
         } else if (phase == 1 and std.mem.eql(u8, value, "remove_bond")) {
             try host.remove_bond(host.security.?.peer);
-            try require(try adapter.interface().load(host.security.?.peer) == null);
+            try require(try adapter.interface().load(host.security.?.peer, provider.interface()) == null);
             removed = true;
             set_value("removed");
             set_step("wait_missing_key_then_fresh_pairing");

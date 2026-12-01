@@ -81,12 +81,15 @@ Device-independent drivers that talk to hardware through base interface abstract
 
 - _base/_: Interface types using a pointer+vtable pattern:
   - _Digital_IO.zig_: GPIO pin abstraction (direction, bias, read/write).
+  - _HCI_Transport.zig_: Bluetooth HCI command and ACL sends, packet receive, and a deadline clock.
   - _I2C_Device.zig_: I2C bus communication.
   - _IEEE802154_Radio.zig_: Asynchronous 2.4 GHz IEEE 802.15.4 radio and frame metadata.
+  - _SMP_Crypto.zig_: Bluetooth pairing randomness and foreground P-256 jobs.
   - _StreamDevice.zig_: Byte-stream I/O (UART-like).
   - _DatagramDevice.zig_: Packet-based I/O.
   - _BlockMemory.zig_: Block storage.
   - _ClockDevice.zig_: Real-time clock.
+- _ble/_: Shared Zig Bluetooth LE host, exported as `microzig.drivers.ble`.
 - _time/_: `Absolute` (microseconds since boot), `Duration`, `Deadline`.
 - Device drivers organized by category: _display/_ (SSD1306, ST77xx, HD44780), _input/_ (debounced
   buttons, rotary encoders, keyboard matrices), _sensor/_ (temperature, motion, magnetic),
@@ -172,6 +175,10 @@ Enhanced ACKs and TX security offload have reserved capability bits. Their
 API and OpenThread mappings will be defined alongside the first implementations.
 No Thread or Zigbee stack, OpenThread wrapper, or sniffer library is implemented
 yet.
+
+The BLE host lives in `drivers/src/ble/` because it is MicroZig's own protocol stack and the ESP
+HAL re-exports it. `modules/` houses separate packages, such as a future OpenThread wrapper.
+The BLE host uses `HCI_Transport` and `SMP_Crypto` to reach each port.
 
 ## Build Flow: SVD to `blink`
 
