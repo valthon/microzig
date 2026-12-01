@@ -2,7 +2,10 @@ const compatibility = @import("../compatibility.zig");
 const microzig = @import("microzig");
 const selection = @import("radios.zig");
 
-pub const blobs = @import("esp32_h2_blobs.zig");
+pub const blobs = if (microzig.options.hal.radio.radios.ble)
+    unavailable_with_ble("blobs")
+else
+    @import("esp32_h2_blobs.zig");
 pub const PhyState = @import("phy_modems.zig").State;
 pub const ClockUsers = @import("shared_clocks.zig").Users;
 
@@ -12,7 +15,10 @@ pub const Options = struct {
 
 pub const wifi = unsupported("wifi");
 pub const espnow = unsupported("espnow");
-pub const bluetooth = unsupported("bluetooth");
+pub const bluetooth = if (microzig.options.hal.radio.radios.ble) @import("esp32_h2_bluetooth.zig") else unsupported("bluetooth");
+/// Use this in microzig_options.interrupts to avoid reading those options
+/// while they are being constructed. The controller still requires BLE.
+pub const ble_interrupt_handler = @import("esp32_h2_bluetooth.zig").interrupt_handler;
 pub const ieee802154 = unsupported("ieee802154");
 
 pub const Radios = unsupported("Radios");
@@ -32,6 +38,10 @@ fn unsupported(comptime name: []const u8) type {
     return void;
 }
 
+fn unavailable_with_ble(comptime name: []const u8) type {
+    @compileError("hal.radio." ++ name ++ " is unavailable in ESP32-H2 BLE images");
+}
+
 /// Apply H2's common PHY, baseband and coexistence gates. The caller owns
 /// the reference counts and serializes their updates with these writes.
 /// Gates specific to one MAC belong to the respective radio driver.
@@ -39,27 +49,7 @@ fn unsupported(comptime name: []const u8) type {
 /// ESP-IDF v6.1.1 esp_hw_support/modem/port/esp32h2/modem_clock_impl.c,
 /// hal/esp32h2/modem_clock_hal.c and esp_hal_regi2c/esp32h2/include/hal/regi2c_ctrl_ll.h.
 pub fn apply_shared_clocks(users: ClockUsers, phy_active: bool) void {
-    const p = microzig.chip.peripherals;
-    const fe: u1 = @intFromBool(phy_active);
-    const cs = microzig.interrupt.enter_critical_section();
-    defer cs.leave();
-
-    @import("../analog/esp32_c6.zig").apply_h2_phy_clocks(phy_active);
-    p.MODEM_SYSCON.CLK_CONF1.modify(.{
-        .CLK_BT_APB_EN = users.bt(),
-        .CLK_BT_EN = users.bt(),
-        .CLK_FE_SDM_EN = fe,
-        .CLK_FE_ADC_EN = fe,
-        .CLK_FE_16M_EN = fe,
-    });
-    p.MODEM_LPCON.CLK_CONF.modify(.{
-        .CLK_COEX_EN = users.coex(),
-        .CLK_FE_MEM_EN = fe,
-    });
-    p.MODEM_SYSCON.CLK_CONF.modify(.{
-        .CLK_ETM_EN = users.etm(),
-        // modem_clock_bt_apb_configure pairs the security engine APB
-        // gate with the BT APB gate on H2.
-        .CLK_MODEM_SEC_APB_EN = users.bt(),
-    });
+    if (microzig.options.hal.radio.radios.ble)
+        @compileError("hal.radio.apply_shared_clocks is unavailable in ESP32-H2 BLE images");
+    @import("esp32_h2_clock_gates.zig").apply(users, phy_active);
 }

@@ -78,6 +78,12 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
     }) });
     test_step.dependOn(&b.addRunArtifact(smp_tests).step);
+    const hci_event_tests = b.addTest(.{ .root_module = b.createModule(.{
+        .root_source_file = b.path("src/selftest_ble_hci_event.zig"),
+        .target = b.graph.host,
+        .optimize = optimize,
+    }) });
+    test_step.dependOn(&b.addRunArtifact(hci_event_tests).step);
     // The 802.15.4 bench verdict oracles are std-only, so their tests run on
     // the host; the firmware images that import them exclude test blocks.
     for ([_][]const u8{
@@ -166,7 +172,6 @@ pub fn build(b: *std.Build) void {
     for ([_][]const u8{
         "radio.wifi",
         "radio.espnow",
-        "radio.bluetooth",
         "radio.ieee802154",
         "radio.Radios",
         "radio.coex_enabled",
@@ -192,6 +197,103 @@ pub fn build(b: *std.Build) void {
         test_step.dependOn(&h2_unsupported.exe.step);
     }
 
+    const mixed_ble_source = h2_negative_sources.add("h2_ble_ieee802154.zig",
+        \\const microzig = @import("microzig");
+        \\pub const microzig_options: microzig.Options = .{
+        \\    .hal = .{ .radio = .{ .radios = .{ .wifi = false, .ble = true, .ieee802154 = true } } },
+        \\};
+        \\comptime { microzig.export_startup(); }
+        \\pub fn main() void {}
+    );
+    for ([_]bool{ false, true }) |portable| {
+        const invalid_ble = mb.add_firmware(.{
+            .name = if (portable) "h2-ble-with-portable-ieee802154" else "h2-ble-with-ieee802154",
+            .target = if (portable)
+                mb.ports.esp.with_portable_ieee802154(mb.ports.esp.chips.esp32_h2)
+            else
+                mb.ports.esp.with_ble(mb.ports.esp.chips.esp32_h2),
+            .optimize = .ReleaseSmall,
+            .root_source_file = mixed_ble_source,
+        });
+        invalid_ble.exe.expect_errors = .{ .contains = "ESP32-H2 BLE and IEEE 802.15.4 cannot be selected together" };
+        test_step.dependOn(&invalid_ble.exe.step);
+    }
+
+    const stock_ble_source = h2_negative_sources.add("h2_ble_without_archives.zig",
+        \\const microzig = @import("microzig");
+        \\pub const microzig_options: microzig.Options = .{
+        \\    .hal = .{ .radio = .{ .radios = .{ .wifi = false, .ble = true } } },
+        \\};
+        \\comptime { microzig.export_startup(); }
+        \\pub fn main() void {}
+    );
+    const stock_ble = mb.add_firmware(.{
+        .name = "h2-ble-without-archives",
+        .target = mb.ports.esp.chips.esp32_h2,
+        .optimize = .ReleaseSmall,
+        .root_source_file = stock_ble_source,
+    });
+    stock_ble.exe.expect_errors = .{ .contains = "no module named 'esp-h2-ble-archives' available within module 'hal'" };
+    test_step.dependOn(&stock_ble.exe.step);
+
+    const stock_ble_rng_source = h2_negative_sources.add("h2_ble_rng_without_ble.zig",
+        \\const microzig = @import("microzig");
+        \\comptime { microzig.export_startup(); }
+        \\pub fn main() void {
+        \\    _ = microzig.hal.rng.ble_random_u32() catch return;
+        \\}
+    );
+    const stock_ble_rng = mb.add_firmware(.{
+        .name = "h2-ble-rng-without-ble",
+        .target = mb.ports.esp.chips.esp32_h2,
+        .optimize = .ReleaseSmall,
+        .root_source_file = stock_ble_rng_source,
+    });
+    stock_ble_rng.exe.expect_errors = .{ .contains = "has no member named 'ble_random_u32'" };
+    test_step.dependOn(&stock_ble_rng.exe.step);
+
+    inline for (.{ "enter_light_sleep", "enter_deep_sleep" }) |entry| {
+        const source = h2_negative_sources.add(entry ++ "_with_h2_ble.zig",
+            \\const microzig = @import("microzig");
+            \\pub const microzig_options: microzig.Options = .{
+            \\    .hal = .{ .radio = .{ .radios = .{ .wifi = false, .ble = true } } },
+            \\};
+            \\comptime { microzig.export_startup(); }
+            \\pub fn main() void {
+        ++ "\n    _ = microzig.hal.sleep." ++ entry ++ "(.{}) catch return;\n}\n");
+        const invalid_sleep = mb.add_firmware(.{
+            .name = entry ++ "-with-h2-ble",
+            .target = mb.ports.esp.with_ble(mb.ports.esp.chips.esp32_h2),
+            .optimize = .ReleaseSmall,
+            .root_source_file = source,
+        });
+        invalid_sleep.exe.expect_errors = .{ .contains = "ESP32-H2 light and deep sleep are unavailable in a BLE image" };
+        test_step.dependOn(&invalid_sleep.exe.step);
+    }
+
+    inline for (.{
+        .{ "blobs", "_ = radio.blobs" },
+        .{ "apply_shared_clocks", "radio.apply_shared_clocks(.{}, false)" },
+    }) |probe| {
+        const source = h2_negative_sources.add(probe[0] ++ "_with_h2_ble.zig",
+            \\const microzig = @import("microzig");
+            \\const radio = microzig.hal.radio;
+            \\pub const microzig_options: microzig.Options = .{
+            \\    .hal = .{ .radio = .{ .radios = .{ .wifi = false, .ble = true } } },
+            \\};
+            \\comptime { microzig.export_startup(); }
+            \\pub fn main() void {
+        ++ "\n    " ++ probe[1] ++ ";\n}\n");
+        const invalid_bypass = mb.add_firmware(.{
+            .name = probe[0] ++ "-with-h2-ble",
+            .target = mb.ports.esp.with_ble(mb.ports.esp.chips.esp32_h2),
+            .optimize = .ReleaseSmall,
+            .root_source_file = source,
+        });
+        invalid_bypass.exe.expect_errors = .{ .contains = "hal.radio." ++ probe[0] ++ " is unavailable in ESP32-H2 BLE images" };
+        test_step.dependOn(&invalid_bypass.exe.step);
+    }
+
     const shared_api_probe_source = b.addWriteFiles().add("shared_api_probe.zig",
         \\const microzig = @import("microzig");
         \\pub const panic = microzig.panic;
@@ -199,6 +301,8 @@ pub fn build(b: *std.Build) void {
         \\comptime {
         \\    if (@hasDecl(microzig.hal.clocks, "read_frequencies"))
         \\        @compileError("clock readback is only exposed on ESP32-H2");
+        \\    if (@hasDecl(microzig.hal.rtos, "prepare_task"))
+        \\        @compileError("task preparation is internal to the ESP scheduler and radio");
         \\    microzig.export_startup();
         \\}
         \\pub fn main() void {}
@@ -282,6 +386,9 @@ pub fn build(b: *std.Build) void {
         mb.install_firmware(lp, .{});
         mb.install_firmware(lp, .{ .format = .elf });
     }
+
+    const h2_ble_link = b.step("test-h2-ble-link", "Link the ESP32-H2 HCI and SMP self-tests");
+    test_step.dependOn(h2_ble_link);
 
     const examples: []const Example = &.{
         .{ .name = "kv_store_reset", .file = "src/kv_store_reset.zig", .chips = &.{ .esp32_c3, .esp32_c6 }, .features = .{ .image_boot_only = true } },
@@ -399,9 +506,9 @@ pub fn build(b: *std.Build) void {
             .flashless = false,
             .lwip = true,
         } },
-        .{ .name = "selftest_ble_hci", .file = "src/selftest_ble_hci.zig", .chips = &.{.esp32_c6}, .features = .{ .image_boot_only = true } },
+        .{ .name = "selftest_ble_hci", .file = "src/selftest_ble_hci.zig", .chips = &.{ .esp32_c6, .esp32_h2 }, .h2_ble = true, .features = .{ .image_boot_only = true } },
         .{ .name = "selftest_ble_gate_peer", .file = "src/selftest_ble_gate_peer.zig", .chips = &.{.esp32_c6}, .features = .{ .image_boot_only = true } },
-        .{ .name = "selftest_ble_smp", .file = "src/selftest_ble_smp.zig", .chips = &.{.esp32_c6}, .features = .{ .image_boot_only = true } },
+        .{ .name = "selftest_ble_smp", .file = "src/selftest_ble_smp.zig", .chips = &.{ .esp32_c6, .esp32_h2 }, .h2_ble = true, .features = .{ .image_boot_only = true } },
         .{ .name = "ble_scan", .file = "src/ble_scan.zig", .chips = &.{.esp32_c6}, .ble_options = true, .features = .{ .image_boot_only = true } },
         .{ .name = "ble_peripheral", .file = "src/ble_peripheral.zig", .chips = &.{.esp32_c6}, .ble_options = true, .features = .{ .image_boot_only = true } },
         .{ .name = "ble_central", .file = "src/ble_central.zig", .chips = &.{.esp32_c6}, .ble_options = true, .features = .{ .image_boot_only = true } },
@@ -473,11 +580,16 @@ pub fn build(b: *std.Build) void {
                 .name = b.fmt("{s}_{s}", .{ target_desc.prefix, example.name }),
                 .target = if (example.portable_ieee802154)
                     mb.ports.esp.with_portable_ieee802154(target_desc.target)
+                else if (example.h2_ble and target_enum.chip() == .esp32_h2)
+                    mb.ports.esp.with_ble(target_desc.target)
                 else
                     target_desc.target,
                 .optimize = optimize,
                 .root_source_file = b.path(example.file),
             });
+
+            if (example.h2_ble and target_enum.chip() == .esp32_h2)
+                fw.exe.getEmittedBin().addStepDependencies(h2_ble_link);
 
             if (std.mem.eql(u8, example.name, "selftest_wifi_phy_i2c") and target_enum == .esp32_c3) {
                 fw.exe.root_module.strip = false;
@@ -806,6 +918,7 @@ const Example = struct {
     ble_options: bool = false,
     /// Builds the opt-in portable IEEE 802.15.4 driver into the image.
     portable_ieee802154: bool = false,
+    h2_ble: bool = false,
     /// Receives `-Dantenna` as module `antenna_options`.
     antenna_option: bool = false,
     lp_image: ?LpImage = null,

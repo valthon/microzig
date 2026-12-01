@@ -4,6 +4,7 @@ const std = @import("std");
 const microzig = @import("microzig");
 const options = @import("ble_options");
 const hal = microzig.hal;
+const ble_time = @import("ble_time.zig");
 const rtos = hal.rtos;
 const ble = hal.radio.bluetooth;
 const Host = ble.host.Host;
@@ -115,10 +116,10 @@ const Reporter = struct {
             std.log.info("BLE {s} attempts={d}", .{ self.suite, attempts });
     }
     fn run(self: *Reporter) void {
-        rtos.sleep(.from_ms(1500));
+        rtos.sleep(.from_ms_at_least(1500));
         while (true) {
             self.print();
-            rtos.sleep(.from_ms(3000));
+            rtos.sleep(.from_ms_at_least(3000));
         }
     }
     fn metrics(self: *Reporter) void {
@@ -188,10 +189,7 @@ pub fn run(comptime role: Role) !void {
     idle();
 }
 fn idle() noreturn {
-    while (true) rtos.sleep(.from_ms(1000));
-}
-fn now_ms() u64 {
-    return hal.time.get_time_since_boot().to_us() / 1000;
+    while (true) rtos.sleep(.from_ms_at_least(1000));
 }
 fn central_teardown() Error!void {
     // Keep the original failing step/status before cleanup changes diagnostics.
@@ -203,7 +201,7 @@ fn central_teardown() Error!void {
     // requested maximum 50 ms intervals. DONE therefore cannot race a new boot
     // against this run's still-live peer link.
     reporter.begin("peer_release");
-    rtos.sleep(.from_ms(host.supervision_timeout_ms + 100));
+    rtos.sleep(.from_ms_at_least(host.supervision_timeout_ms + 100));
 }
 fn poll_idle() Error!void {
     host.poll(100) catch |err| switch (err) {
@@ -218,8 +216,8 @@ fn scan() Error!void {
     try host.scan(true);
     reporter.pass("scan_start");
     reporter.begin("scan");
-    const deadline = now_ms() + @as(u64, options.scan_seconds) * 1000;
-    while (now_ms() < deadline) try poll_idle();
+    const deadline = ble_time.deadline_after_ms(@as(u64, options.scan_seconds) * 1000);
+    while (ble_time.now_us() < deadline) try poll_idle();
     reporter.begin("scan_stop");
     try host.scan(false);
     reporter.pass("scan_stop");
@@ -303,7 +301,7 @@ fn retry_connection(err: Error, attempt: u8) Error!void {
     };
     if (!establishment_failed or host.connection != null or attempt >= max_connect_attempts) return err;
     std.log.info("BLE ble_central retry backoff_ms={d}", .{connect_backoff_ms});
-    rtos.sleep(.from_ms(connect_backoff_ms));
+    rtos.sleep(.from_ms_at_least(connect_backoff_ms));
 }
 
 fn central() Error!void {
@@ -359,8 +357,8 @@ fn central() Error!void {
     try host.subscribe(peer);
     reporter.pass("subscribe");
     reporter.begin("notifications");
-    const deadline = now_ms() + 6000;
-    while (host.notifications < 2 and now_ms() < deadline) {
+    const deadline = ble_time.deadline_after_ms(6000);
+    while (host.notifications < 2 and ble_time.now_us() < deadline) {
         try poll_idle();
         if (host.connection == null) return error.Disconnected;
         reporter.metrics();

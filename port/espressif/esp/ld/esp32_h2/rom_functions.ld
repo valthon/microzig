@@ -17,3 +17,11 @@ PROVIDE(rom_spiflash_legacy_data = 0x4084ffec);
 PROVIDE(Cache_Invalidate_ICache_All = 0x40000620);
 PROVIDE(Cache_Suspend_ICache = 0x4000066c);
 PROVIDE(Cache_Resume_ICache = 0x40000670);
+
+/* BLE controller helpers from ESP-IDF v6.1.1 esp32h2.rom*.ld. */
+PROVIDE(strcmp = 0x400004b8);
+PROVIDE(strncmp = 0x400004bc);
+PROVIDE(abs = 0x40000570);
+PROVIDE(ets_printf = 0x40000028);
+PROVIDE(rom_gpio_matrix_out = 0x400006a8);
+PROVIDE(esp_rom_gpio_connect_out_signal = rom_gpio_matrix_out);

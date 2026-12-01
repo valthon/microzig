@@ -118,12 +118,12 @@ fn recover(err: ble.host.Error) void {
         std.log.err("BLE gate peer disconnect: {t}", .{disconnect_err});
         host.initialize() catch |reset_err| stop("recovery_init", reset_err);
     };
-    hal.rtos.sleep(.from_ms(20));
+    hal.rtos.sleep(.from_ms_at_least(20));
 }
 
 fn stop(stage: []const u8, err: ble.host.Error) noreturn {
     // ReceiveOverflow stays latched for the life of this controller. Publish
     // the terminal result without attempting another HCI operation.
     std.log.err("BLE gate peer result=FAIL stage={s} error={t} links_seen={d}", .{ stage, err, links });
-    while (true) hal.rtos.sleep(.from_ms(1000));
+    while (true) hal.rtos.sleep(.from_ms_at_least(1000));
 }

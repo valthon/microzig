@@ -1,6 +1,6 @@
 //! Synchronous ESP32-H2 light and deep sleep (H2 TRM v1.2 §§11.4–11.6).
 //! Foreground owns clocks, flash, sources and pads until return or reset.
-//! Quiesce peripherals, radio and console before entering.
+//! Quiesce peripherals, radio and console before entering. BLE images cannot enter sleep.
 const microzig = @import("microzig");
 const p = microzig.chip.peripherals;
 const gpio_regs = @import("gpio/esp32_c6.zig");
@@ -190,6 +190,10 @@ pub fn enter_deep_sleep(config: Config) Error!noreturn {
 }
 
 fn enter(config: Config, deep: bool) Error!WakeCause {
+    // This path changes the CPU/APB clock profile and can power down the
+    // modem (ESP32-H2 TRM v1.2 §§11.4–11.6). BLE has no suspend/resume path.
+    if (microzig.options.hal.radio.radios.ble)
+        @compileError("ESP32-H2 light and deep sleep are unavailable in a BLE image");
     const cs = microzig.interrupt.enter_critical_section();
     defer cs.leave();
     try lp.check_boot();

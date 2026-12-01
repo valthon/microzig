@@ -109,6 +109,24 @@ pub const Unit = enum(u1) {
         read_states[@backingInt(self)].reset_last(microzig.interrupt, value);
     }
 
+    /// Wait against a live unit with a CPU-side poll limit. try_read also
+    /// bounds each snapshot. A successful snapshot consumes at least one
+    /// tick, so ticks polls suffice for a normally advancing counter.
+    pub fn wait_ticks(self: Unit, start: u52, ticks: u32) error{Timeout}!void {
+        return wait_until(self, start, ticks, try_read_serialized);
+    }
+
+    pub fn delay_ticks(self: Unit, ticks: u32) error{Timeout}!void {
+        if (ticks == 0) return;
+        return self.wait_ticks(try self.try_read_serialized(), ticks);
+    }
+
+    fn try_read_serialized(self: Unit) error{Timeout}!u52 {
+        const cs = microzig.interrupt.enter_critical_section();
+        defer cs.leave();
+        return self.try_read();
+    }
+
     var read_states: [2]snapshot.State = @splat(.{});
 
     /// Takes a bounded snapshot of an active unit with its clocks enabled.
@@ -132,6 +150,34 @@ pub const Unit = enum(u1) {
         };
     }
 };
+
+fn wait_until(counter: anytype, start: u52, ticks: u32, comptime read: anytype) error{Timeout}!void {
+    if (ticks == 0) return;
+    for (0..ticks) |_| {
+        if ((try read(counter)) -% start >= ticks) return;
+    }
+    return error.Timeout;
+}
+
+test "counter wait times out without progress and accepts native rollover" {
+    const Fake = struct {
+        value: u52,
+        step: u52,
+        reads: usize = 0,
+
+        fn try_read(self: *@This()) error{Timeout}!u52 {
+            self.reads += 1;
+            self.value +%= self.step;
+            return self.value;
+        }
+    };
+    var stopped: Fake = .{ .value = 5, .step = 0 };
+    try std.testing.expectError(error.Timeout, wait_until(&stopped, 5, 4, Fake.try_read));
+    try std.testing.expectEqual(4, stopped.reads);
+    var running: Fake = .{ .value = std.math.maxInt(u52), .step = 1 };
+    try wait_until(&running, running.value, 4, Fake.try_read);
+    try std.testing.expectEqual(3, running.value);
+}
 
 /// Low-level snapshot IO, also used by the debugger attach probe.
 pub fn Counter(comptime selected: Unit) type {

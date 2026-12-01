@@ -1,7 +1,5 @@
-//! ESP-IDF v6.1 components/bt/controller/esp32c6 and porting/transport.
+//! ESP-IDF v6.1.1 components/bt/controller/{esp32c6,esp32h2} and porting/transport.
 //! Keep this ABI paired with the pinned radio libraries (port README, "Radio libraries").
-const c = @import("esp-wifi-driver");
-pub const Config = c.esp_bt_controller_config_t;
 pub const Mbuf = extern struct {
     data: [*]u8,
     flags: u8,
@@ -15,7 +13,6 @@ pub extern fn esp_register_ext_funcs(*const ExtFuncs) c_int;
 pub extern fn esp_register_npl_funcs(*const anyopaque) c_int;
 pub extern fn ble_osi_coex_funcs_register(*const CoexFuncs) c_int;
 pub extern fn esp_ble_register_bb_funcs() c_int;
-pub extern fn r_ble_controller_init(*Config) c_int;
 pub extern fn r_ble_controller_enable(u8) c_int;
 pub extern fn r_esp_ble_ll_set_public_addr([*]const u8) c_int;
 pub extern fn r_esp_ble_msys_init(u16, u16, u16, u16, u8) c_int;

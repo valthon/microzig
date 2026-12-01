@@ -46,6 +46,7 @@ const microzig = @import("microzig");
 const wifi_options = @import("wifi_options");
 const coex_options = @import("coex_options");
 const hal = microzig.hal;
+const ble_time = @import("ble_time.zig");
 const rtos = hal.rtos;
 const radio = hal.radio;
 
@@ -211,10 +212,6 @@ var passed: u32 = 0;
 var void_run = false;
 var finished = false;
 
-fn now_ms() u64 {
-    return hal.time.get_time_since_boot().to_us() / 1000;
-}
-
 fn pass(step: []const u8) void {
     passed += 1;
     std.log.info("SELFTEST {s} {s}: PASS", .{ suite, step });
@@ -235,7 +232,7 @@ fn report_loop() noreturn {
         if (finished) print_summary();
         std.log.info("COEX order={s}", .{order});
         std.log.info("SELFTEST {s} DONE pass={d} fail={d} void={d}", .{ suite, passed, checks - passed, @intFromBool(void_run) });
-        rtos.sleep(.from_ms(3000));
+        rtos.sleep(.from_ms_at_least(3000));
     }
 }
 
@@ -263,7 +260,7 @@ pub fn main() void {
         fail("ble_link", err);
         report_loop();
     };
-    if (relink(now_ms() + 120_000)) pass("ble_link") else {
+    if (relink(ble_time.deadline_after_ms(120_000))) pass("ble_link") else {
         fail("ble_link", error.Timeout);
         report_loop();
     }
@@ -326,7 +323,7 @@ fn connect_wifi() !void {
 
 fn get_address() !void {
     try lwip.c_err(lwip.c.netifapi_netif_common(&netif, lwip.c.netif_set_link_up, null));
-    try ip_ready.wait_with_timeout(.{ .after = .from_ms(wait_ms) });
+    try ip_ready.wait_with_timeout(.{ .after = .from_ms_at_least(wait_ms) });
 }
 
 /// D phase, on the UDP task: tear Wi-Fi down while the main task keeps
@@ -340,10 +337,10 @@ fn cycle_wifi(conn: *lwip.c.struct_netconn, phase: usize, phase_start: u64) void
     if (!deinit_wifi(phase, cycle)) return;
     wifi_off.store(true, .release);
 
-    const resume_at = phase_start + wifi_down_ms;
-    while (now_ms() < resume_at) {
+    const resume_at = phase_start + wifi_down_ms * 1000 + 1;
+    while (ble_time.now_us() < resume_at) {
         drain(conn);
-        rtos.sleep(.from_ms(udp_period_ms));
+        rtos.sleep(.from_ms_at_least(udp_period_ms));
     }
     // libnet80211 wifi_set_country+0x86 rejects zero channels with
     // ESP_ERR_INVALID_ARG after the driver and supplicant are up, so init
@@ -360,7 +357,7 @@ fn cycle_wifi(conn: *lwip.c.struct_netconn, phase: usize, phase_start: u64) void
             return;
         },
     }
-    const rejoin_start = now_ms();
+    const rejoin_start = ble_time.now_us();
     ip_ready.clear();
     start_wifi(heap_gpa) catch |err| {
         std.log.err("COEX phase={d} wifi re-init: {t}", .{ phase + 1, err });
@@ -382,12 +379,12 @@ fn cycle_wifi(conn: *lwip.c.struct_netconn, phase: usize, phase_start: u64) void
         std.log.err("COEX phase={d} dhcp after re-init: {t}", .{ phase + 1, err });
         return;
     };
-    cycle.rejoin_ms = @intCast(now_ms() - rejoin_start);
+    cycle.rejoin_ms = @intCast((ble_time.now_us() - rejoin_start) / 1000);
 
     probe_echoed.store(false, .release);
     for (0..probe_datagrams) |seq| {
         send(conn, .{ .phase = probe_tag, .seq = @intCast(seq) }) catch |err| std.log.warn("COEX probe send: {t}", .{err});
-        rtos.sleep(.from_ms(udp_period_ms));
+        rtos.sleep(.from_ms_at_least(udp_period_ms));
         drain(conn);
         if (probe_echoed.load(.acquire)) {
             cycle.probe_ok = true;
@@ -403,13 +400,13 @@ fn deinit_wifi(phase: usize, cycle: *CyclePhase) bool {
     lwip.c_err(lwip.c.netifapi_netif_common(&netif, lwip.c.dhcp_release_and_stop, null)) catch |err| std.log.warn("COEX dhcp release: {t}", .{err});
     tx_gate.set_enabled(false);
     lwip.c_err(lwip.c.netifapi_netif_common(&netif, lwip.c.netif_set_link_down, null)) catch |err| std.log.warn("COEX link down: {t}", .{err});
-    const deinit_start = now_ms();
+    const deinit_start = ble_time.now_us();
     while (true) {
         wifi.deinit() catch |err| switch (err) {
             error.WouldBlock => {
                 cycle.would_block += 1;
                 if (cycle.would_block < deinit_retries) {
-                    rtos.sleep(.from_ms(deinit_retry_ms));
+                    rtos.sleep(.from_ms_at_least(deinit_retry_ms));
                     continue;
                 }
                 std.log.err("COEX phase={d} wifi deinit: still WouldBlock", .{phase + 1});
@@ -422,7 +419,7 @@ fn deinit_wifi(phase: usize, cycle: *CyclePhase) bool {
         };
         break;
     }
-    cycle.deinit_ms = @intCast(now_ms() - deinit_start);
+    cycle.deinit_ms = @intCast((ble_time.now_us() - deinit_start) / 1000);
     cycle.deinit_ok = true;
     return true;
 }
@@ -433,10 +430,10 @@ fn fail_with(step: []const u8, err: anyerror) anyerror {
 }
 
 fn wait_sta(expected: radio.wifi.StaState) !void {
-    const deadline = now_ms() + wait_ms;
+    const deadline = ble_time.deadline_after_ms(wait_ms);
     while (wifi.get_sta_state() != expected) {
-        if (now_ms() >= deadline) return error.Timeout;
-        rtos.sleep(.from_ms(20));
+        if (ble_time.now_us() >= deadline) return error.Timeout;
+        rtos.sleep(.from_ms_at_least(20));
     }
 }
 
@@ -456,7 +453,7 @@ fn subscribed() bool {
 /// Wait for the peer to connect and subscribe; advertising is already on.
 fn relink(deadline: u64) bool {
     while (!subscribed()) {
-        if (now_ms() >= deadline) return false;
+        if (ble_time.now_us() >= deadline) return false;
         poll(100) catch |err| {
             std.log.warn("COEX relink poll: {t}", .{err});
             if (host.connection == null) host.resume_advertising() catch {};
@@ -472,17 +469,17 @@ fn run_phase(phase: usize) bool {
     if (uses_link(mode)) {
         if (!subscribed()) {
             if (host.connection == null) host.resume_advertising() catch |err| std.log.warn("COEX advertise: {t}", .{err});
-            if (!relink(now_ms() + relink_ms)) stats.relink_failed = true;
+            if (!relink(ble_time.deadline_after_ms(relink_ms))) stats.relink_failed = true;
         }
     } else if (host.connection != null) {
         host.disconnect() catch |err| std.log.warn("COEX drop link: {t}", .{err});
     }
     std.log.info("COEX phase={d}/{d} mode={t} start", .{ phase + 1, phase_count, mode });
     current_phase.store(@intCast(phase), .release);
-    const end = now_ms() + phase_ms;
-    var next_notify = now_ms();
+    const end = ble_time.deadline_after_ms(phase_ms);
+    var next_notify = ble_time.now_us();
     var was_connected = host.connection != null;
-    while (now_ms() < end) {
+    while (ble_time.now_us() < end) {
         poll(if (notifies(mode)) 5 else 50) catch |err| std.log.warn("COEX poll: {t}", .{err});
         if (was_connected and host.connection == null) {
             stats.disconnects += 1;
@@ -490,8 +487,8 @@ fn run_phase(phase: usize) bool {
             if (uses_link(mode)) host.resume_advertising() catch |err| std.log.warn("COEX advertise: {t}", .{err});
         }
         was_connected = host.connection != null;
-        if (notifies(mode) and now_ms() >= next_notify) {
-            next_notify += notify_period_ms;
+        if (notifies(mode) and ble_time.now_us() >= next_notify) {
+            next_notify += notify_period_ms * 1000;
             if (host.notify() catch |err| blk: {
                 std.log.warn("COEX notify: {t}", .{err});
                 break :blk false;
@@ -500,7 +497,7 @@ fn run_phase(phase: usize) bool {
                 if (wifi_off.load(.acquire)) stats.sent_wifi_off += 1;
             }
             // Do not build a backlog after a stall; keep the period from now.
-            if (next_notify < now_ms()) next_notify = now_ms() + notify_period_ms;
+            if (next_notify < ble_time.now_us()) next_notify = ble_time.deadline_after_ms(notify_period_ms);
         }
     }
     current_phase.store(idle_phase, .release);
@@ -508,11 +505,11 @@ fn run_phase(phase: usize) bool {
     // the phase. A Wi-Fi cycle still running past the phase end is waited for
     // and then fails its in_phase check. A UDP task stuck past the sum of the
     // cycle's bounds ends the run: its phase results are not read.
-    rtos.sleep(.from_ms(udp_period_ms * 3));
+    rtos.sleep(.from_ms_at_least(udp_period_ms * 3));
     udp_close.store(@intCast(phase + 1), .release);
-    const close_deadline = now_ms() + close_wait_ms;
+    const close_deadline = ble_time.deadline_after_ms(close_wait_ms);
     while (udp_closed.load(.acquire) <= phase) {
-        if (now_ms() >= close_deadline) {
+        if (ble_time.now_us() >= close_deadline) {
             std.log.err("COEX phase={d} UDP task did not close the phase within {d} ms", .{ phase + 1, close_wait_ms });
             return false;
         }
@@ -636,7 +633,7 @@ fn udp_loop() !void {
     ip.u_addr.ip4.addr = @bitCast([4]u8{ 192, 168, 4, 1 });
     try lwip.c_err(lwip.c.netconn_connect(conn, &ip, 7));
     var seq: u32 = 0;
-    var next_rssi = now_ms();
+    var next_rssi = ble_time.now_us();
     while (true) {
         drain(conn);
         // Acknowledge at the top of the loop, after this task's last write to
@@ -646,14 +643,14 @@ fn udp_loop() !void {
         if (close == phase_count) return;
         const raw = current_phase.load(.acquire);
         if (raw != idle_phase and cycles_wifi(mode_of(raw)) and !cycle_phases[raw].done) {
-            cycle_wifi(conn, raw, now_ms());
+            cycle_wifi(conn, raw, ble_time.now_us());
             continue;
         }
         if (raw != idle_phase) {
             const phase: usize = raw;
             const u = &udp_phases[phase];
-            if (now_ms() >= next_rssi and !cycles_wifi(mode_of(phase))) {
-                next_rssi = now_ms() + 1000;
+            if (ble_time.now_us() >= next_rssi and !cycles_wifi(mode_of(phase))) {
+                next_rssi = ble_time.deadline_after_ms(1000);
                 if (wifi.get_sta_rssi()) |rssi| {
                     if (u.rssi_len < u.rssi.len) {
                         u.rssi[u.rssi_len] = @intCast(std.math.clamp(rssi, -128, 127));
@@ -667,7 +664,7 @@ fn udp_loop() !void {
                 u.sent += 1;
             }
         }
-        rtos.sleep(.from_ms(udp_period_ms));
+        rtos.sleep(.from_ms_at_least(udp_period_ms));
     }
 }
 

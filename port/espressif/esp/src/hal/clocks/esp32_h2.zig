@@ -131,6 +131,10 @@ pub const Config = struct {
         const cs = microzig.interrupt.enter_critical_section();
         defer cs.leave();
 
+        if (comptime microzig.options.hal.radio.radios.ble) {
+            if (@import("esp32_h2_ble.zig").is_pinned()) @panic("ESP32-H2 BLE requires fixed CPU and APB clocks");
+        }
+
         // The image bootloader brings up BBPLL for PLL_F64M_CLK. Both
         // PLL sources share BBPLL, which we leave on for flash.
         // ESP-IDF v6.1.1 bootloader/Kconfig.projbuild and

@@ -8,6 +8,7 @@
 const std = @import("std");
 const microzig = @import("microzig");
 const hal = microzig.hal;
+const ble_time = @import("ble_time.zig");
 const rtos = hal.rtos;
 const ble = hal.radio.bluetooth;
 const Host = ble.host.Host;
@@ -49,10 +50,6 @@ const Window = struct {
     links: u32 = 0,
 };
 
-fn now_ms() u64 {
-    return hal.time.get_time_since_boot().to_us() / 1000;
-}
-
 pub fn main() void {
     if (microzig.board != void and @hasDecl(microzig.board, "antenna"))
         microzig.board.antenna.apply(@field(microzig.board.antenna.Selection, @tagName(antenna)));
@@ -64,7 +61,7 @@ pub fn main() void {
 
     var window: Window = .{};
     var total: u64 = 0;
-    var next_report = now_ms() + window_ms;
+    var next_report = ble_time.deadline_after_ms(window_ms);
     while (true) {
         if (host.connection == null) {
             link() catch |err| std.log.info("COEX peer link attempt: {t} disconnect_reason={?x}", .{ err, host.disconnect_reason });
@@ -88,8 +85,8 @@ pub fn main() void {
                 total += 1;
             }
         }
-        if (now_ms() >= next_report) {
-            next_report += window_ms;
+        if (ble_time.now_us() >= next_report) {
+            next_report += window_ms * 1000;
             std.log.info("COEX peer link={} window_ms={d} received={d} gaps={d} links={d} total={d} disconnect_reason={?x}", .{
                 host.connection != null, window_ms, window.received, window.gaps, window.links, total, host.disconnect_reason,
             });
@@ -111,6 +108,6 @@ fn link() ble.host.Error!void {
 fn fatal(step: []const u8, err: anyerror) noreturn {
     while (true) {
         std.log.err("COEX peer {s}: FAIL {t}", .{ step, err });
-        rtos.sleep(.from_ms(3000));
+        rtos.sleep(.from_ms_at_least(3000));
     }
 }

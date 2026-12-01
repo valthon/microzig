@@ -1,5 +1,5 @@
-//! Flash the SAME esp32_c6_selftest_ble_smp image on both boards, with a valid
-//! named "nvs" partition. No wiring. Reserves GPIO3/14 for XIAO's RF switch.
+//! Flash the chip-specific selftest_ble_smp image and provide a named "nvs"
+//! partition on each board. No wiring. On C6, GPIO3/14 drive XIAO's RF switch.
 //! Start both boards within 3 s. USB capture must follow the software reset.
 //! With -Dsmp_method other than just_works an operator (or
 //! tools/bench/ble_smp_user.py) answers each board's `io` prompt on its
@@ -7,7 +7,9 @@
 const std = @import("std");
 const microzig = @import("microzig");
 const hal = microzig.hal;
+const ble_time = @import("ble_time.zig");
 const ble = hal.radio.bluetooth;
+const is_h2 = hal.compatibility.chip == .esp32_h2;
 const Host = ble.host.Host;
 const smp = ble.host.smp;
 const Store = hal.nvs_flash.Store;
@@ -19,11 +21,11 @@ pub const std_options = microzig.std_options(.{
     .log_scope_levels = &.{ .{ .scope = .esp_radio_osi, .level = .err }, .{ .scope = .esp_radio_timer, .level = .err } },
 });
 pub const microzig_options: microzig.Options = .{
-    .interrupts = .{ .interrupt29 = ble.interrupt_handler, .interrupt30 = hal.radio.interrupt_handler, .interrupt31 = hal.rtos.interrupt_handler },
+    .interrupts = .{ .interrupt29 = if (is_h2) hal.radio.ble_interrupt_handler else ble.interrupt_handler, .interrupt30 = if (is_h2) null else hal.radio.interrupt_handler, .interrupt31 = hal.rtos.interrupt_handler },
     .cpu = .{ .interrupt_stack = .{ .enable = true, .size = 8192 } },
     .hal = .{ .rtos = .{ .enable = true, .priority_bits = 5, .preempt_same_priority_tasks_on_tick = true }, .radio = .{ .radios = .{ .wifi = false, .ble = true } } },
 };
-const clock_config: hal.clocks.Config = .init_comptime(160_000_000);
+const clock_config: hal.clocks.Config = .init_comptime(if (is_h2) 96_000_000 else 160_000_000);
 pub fn init() void {
     hal.init_sequence(clock_config);
 }
@@ -160,7 +162,7 @@ fn user_io(_: ?*anyopaque, request: smp.IoRequest) smp.IoAnswer {
 }
 
 fn now() u64 {
-    return hal.time.get_time_since_boot().to_us() / 1000;
+    return ble_time.now_us() / 1000;
 }
 fn pass(name: []const u8) error{Deadline}!void {
     mutex.lock();
@@ -187,11 +189,11 @@ fn pump() !void {
 fn monitor() void {
     // Each of the two boots has a 40 s budget, including discovery. Report a
     // failure even if the host is stuck in a controller/ATT procedure.
-    const deadline = now() + 40_000;
+    const deadline = ble_time.deadline_after_ms(40_000);
     while (true) {
-        hal.rtos.sleep(.from_ms(1000));
+        hal.rtos.sleep(.from_ms_at_least(1000));
         mutex.lock();
-        if (!finished and now() >= deadline) {
+        if (!finished and ble_time.now_us() >= deadline) {
             diagnostics();
             std.log.err("SELFTEST ble_smp deadline: FAIL phase={d}", .{phase});
             finished = true;
@@ -202,13 +204,16 @@ fn monitor() void {
     }
 }
 pub fn main() !void {
-    // See XIAO board definition / Seeed hardware overview, RF switch assignment.
-    // These otherwise unused pins stay low on the Super Mini as well.
-    hal.gpio.num(3).apply(.{ .output_enable = true });
-    hal.gpio.num(3).put(0);
-    hal.gpio.num(14).apply(.{ .output_enable = true });
-    hal.gpio.num(14).put(0);
-    var heap: microzig.Allocator = try .init_with_heap(160 * 1024);
+    if (!is_h2) {
+        // See XIAO board definition / Seeed hardware overview, RF switch assignment.
+        // These otherwise unused pins stay low on the Super Mini as well.
+        hal.gpio.num(3).apply(.{ .output_enable = true });
+        hal.gpio.num(3).put(0);
+        hal.gpio.num(14).apply(.{ .output_enable = true });
+        hal.gpio.num(14).put(0);
+    }
+    // Reserve the startup task's stack. RTOS tasks and IRQs use separate stacks.
+    var heap: microzig.Allocator = try .init_with_heap(if (is_h2) 48 * 1024 else 160 * 1024);
     run(heap.allocator()) catch |err| {
         mutex.lock();
         diagnostics();
@@ -218,7 +223,7 @@ pub fn main() !void {
         mutex.unlock();
         std.log.info("SELFTEST ble_smp DONE pass={d} fail=1", .{passed});
     };
-    while (true) hal.rtos.sleep(.from_ms(1000));
+    while (true) hal.rtos.sleep(.from_ms_at_least(1000));
 }
 fn run(allocator: std.mem.Allocator) !void {
     host = Host.init(controller.transport());
@@ -255,8 +260,8 @@ fn run(allocator: std.mem.Allocator) !void {
         host.on_advertisement = advert;
         set_step("role_discovery");
         try host.scan(true);
-        const discovery_end = now() + 6000;
-        while (now() < discovery_end) try pump();
+        const discovery_end = ble_time.deadline_after_ms(6000);
+        while (ble_time.now_us() < discovery_end) try pump();
         try host.scan(false);
         host.on_advertisement = null;
         try host.stop_advertising();
@@ -370,13 +375,14 @@ fn find_ready() !void {
     host.on_advertisement = advert;
     defer host.on_advertisement = null;
     try host.scan(true);
-    const deadline = now() + 5000;
-    while (peer == null and now() < deadline) pump() catch |err| {
+    const deadline = ble_time.deadline_after_ms(5000);
+    while (peer == null and ble_time.now_us() < deadline) pump() catch |err| {
         try host.scan(false);
         return err;
     };
+    const found = peer != null and ble_time.now_us() < deadline;
     try host.scan(false);
-    if (peer == null) return error.SelftestPeerNotFound;
+    if (!found) return error.SelftestPeerNotFound;
 }
 fn wrong_gatt(value: []const u8) error{WrongSelftestGatt} {
     std.log.err("SELFTEST ble_smp wrong_peer_gatt expected=FFF1_declaration_handle5_value6_encrypted received={x} att={d}; refusing security", .{ value, host.last_att_error });
@@ -423,7 +429,7 @@ fn retry_connection(err: ble.host.Error) !void {
     if (!connection_policy.retry(err, connection_attempt, host.connection, host.connection_status, host.disconnect_reason)) return err;
     std.log.warn("SELFTEST ble_smp {s} attempt={d}/{d} failed={t} connection_status={?d} disconnect_reason={?d}; retrying", .{ step, connection_attempt, connection_policy.max_attempts, err, host.connection_status, host.disconnect_reason });
     try alive();
-    hal.rtos.sleep(.from_ms(connection_policy.backoff_ms));
+    hal.rtos.sleep(.from_ms_at_least(connection_policy.backoff_ms));
 }
 fn central_run() !void {
     var out: [20]u8 = undefined;
@@ -495,12 +501,13 @@ fn verify_bond() !void {
     try pass(step);
 }
 fn wait_value(expected: []const u8) !void {
-    const deadline = now() + 3000;
+    const deadline = ble_time.deadline_after_ms(3000);
     var bytes: [20]u8 = undefined;
-    while (now() < deadline) {
+    while (ble_time.now_us() < deadline) {
         const len = try host.read(Value, &bytes);
+        if (ble_time.now_us() >= deadline) break;
         if (std.mem.eql(u8, bytes[0..len], expected)) return;
-        hal.rtos.sleep(.from_ms(20));
+        hal.rtos.sleep(.from_ms_at_least(20));
     }
     return error.PeerTimeout;
 }
@@ -557,8 +564,8 @@ fn peripheral_run() !void {
             try verify_bond();
             set_value("finished");
             // Service the central's final read before finishing this role.
-            const end = now() + 500;
-            while (now() < end) try pump();
+            const end = ble_time.deadline_after_ms(500);
+            while (ble_time.now_us() < end) try pump();
             try finish();
             return;
         }
@@ -579,8 +586,8 @@ fn finish() !void {
 }
 extern fn esp_rom_software_reset_system() callconv(.c) noreturn;
 fn reset() noreturn {
-    // Pinned C6 ROM alias in ld/esp32_c6/rom_functions.ld; software system
-    // reset reloads the same flash image. No flash writes after the checkpoint.
-    hal.rtos.sleep(.from_ms(200));
+    // The C6 and H2 ROM aliases are in their respective rom_functions.ld.
+    // Software reset reloads the image after the NVS checkpoint.
+    hal.rtos.sleep(.from_ms_at_least(200));
     esp_rom_software_reset_system();
 }

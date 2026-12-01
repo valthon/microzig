@@ -1,0 +1,27 @@
+// ESP-IDF v6.1.1 esp_hw_support/modem/port/esp32h2/modem_clock_impl.c
+// selects the BLE RTC in r_esp_ble_rtc_ticks_delay. The pinned H2
+// libble_app.a supplies the register sequence via r_hal_timer_ticks_delay:
+// write 1 to start at +0, poll count at +0x44, write 1 to stop at +4
+// and clear at +8. r_hal_timer_read_tick extends that 24-bit counter.
+.{
+    .{ .add_peripheral = .{
+        .device_name = "ESP32-H2",
+        .name = "BLE_RTC_TIMER",
+        .description = "BLE low-power RTC timer",
+        .base_address = 0x600b3000,
+        .registers = .{
+            .{ .name = "START", .offset_bytes = 0, .size_bits = 32, .access = .write_only, .fields = .{
+                .{ .name = "TRIGGER", .offset_bits = 0, .size_bits = 1 },
+            } },
+            .{ .name = "STOP", .offset_bytes = 4, .size_bits = 32, .access = .write_only, .fields = .{
+                .{ .name = "TRIGGER", .offset_bits = 0, .size_bits = 1 },
+            } },
+            .{ .name = "CLEAR", .offset_bytes = 8, .size_bits = 32, .access = .write_only, .fields = .{
+                .{ .name = "TRIGGER", .offset_bits = 0, .size_bits = 1 },
+            } },
+            .{ .name = "COUNT", .offset_bytes = 0x44, .size_bits = 32, .access = .read_only, .fields = .{
+                .{ .name = "TICKS", .offset_bits = 0, .size_bits = 24 },
+            } },
+        },
+    } },
+}

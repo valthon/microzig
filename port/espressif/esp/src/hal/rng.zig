@@ -20,6 +20,7 @@ const shared = @import("shared-registers");
 /// Requires HAL initialization and the monotonic system timer (all chips).
 /// On H2, call from foreground/task context with interrupts enabled. Defer interrupt
 /// requests to a task. RTOS callers wait for each word in FIFO order.
+/// With H2 BLE enabled, the caller yields and retries if the controller keeps winning the spacing wait.
 /// C3 TRM v1.4 §24.3 caps reads at 1 MHz.
 pub fn random_u32() u32 {
     if (compatibility.chip == .esp32_h2) return random_h2(H2Sampler{});
@@ -107,6 +108,8 @@ fn random_h2(sampler: anytype) u32 {
     if (@hasDecl(root, "h2_rng_selftest_ticket"))
         root.h2_rng_selftest_ticket(tickets.is_served(ticket));
     while (!tickets.is_served(ticket)) sampler.wait_for_turn();
+    if (comptime @TypeOf(sampler) == H2Sampler and shared_with_ble())
+        return sample_h2_with_hook(sampler, &H2Sampler.last) catch @panic("H2 RNG: sampling timed out");
     return sample_h2(sampler);
 }
 
@@ -153,7 +156,9 @@ fn sample_h2(sampler: anytype) u32 {
 
 const H2Sampler = struct {
     var tickets: SampleTickets = .{};
-    var last: ?H2Sample = null;
+    // All H2 RNG APIs use this history. BLE images need tick precision
+    // to share it between the task sampler and the interrupt hook.
+    var last: if (shared_with_ble()) ?SharedSample else ?H2Sample = null;
 
     fn ticket_queue(_: H2Sampler) *SampleTickets {
         return &tickets;
@@ -164,6 +169,11 @@ const H2Sampler = struct {
         // rather than reschedule so even a lower-priority owner can run.
         std.debug.assert(rtos.is_initialized());
         rtos.sleep(.from_ticks(1));
+    }
+
+    fn yield_after_contention(_: H2Sampler) void {
+        // Before scheduler initialization the foreground retries with interrupts enabled.
+        if (rtos.is_initialized()) rtos.sleep(.from_ticks(1));
     }
 
     fn last_sample(_: H2Sampler) ?H2Sample {
@@ -208,6 +218,18 @@ const H2Sampler = struct {
     fn now_us(_: H2Sampler) u48 {
         const ticks = systimer.Unit.unit0.try_read() catch @panic("H2 RNG: SYSTIMER snapshot timed out");
         return @intCast(ticks / systimer.ticks_per_us());
+    }
+
+    fn now_ticks(_: H2Sampler) error{Timeout}!u52 {
+        return systimer.Unit.unit0.try_read();
+    }
+
+    fn spacing_timeouts(_: H2Sampler) u32 {
+        return controller_spacing_timeouts;
+    }
+
+    fn wait_ticks(_: H2Sampler, start: u52, ticks: u32) error{Timeout}!void {
+        return systimer.Unit.unit0.wait_ticks(start, ticks);
     }
 
     fn wait_spacing(sampler: H2Sampler, start: u48, duration: u32) void {
@@ -467,4 +489,259 @@ test "H2 clock changes during or between samples use the minimum APB rate" {
     const second_at = model.last.?.at;
     model.generation += 2;
     try std.testing.expectEqual(second_at + 1537 + 2, random_h2(&model));
+}
+
+// At 16 MHz, IDF v6.1.1 esp_hw_support/hw_random.c's 1536 APB cycles
+// take 96 us. Budget at most 100 us for this wait (one tenth of the port's
+// default 1 ms RTOS tick in rtos.Options), with clock/read overhead separate.
+pub const h2_ble_min_apb_hz = 16_000_000;
+const h2_apb_spacing = 1536;
+
+fn shared_with_ble() bool {
+    return compatibility.chip == .esp32_h2 and microzig.options.hal.radio.radios.ble;
+}
+
+const SharedSample = struct {
+    at: u52,
+    clock_generation: u32,
+};
+
+fn spacing_ticks(apb_hz: u32) u32 {
+    const numerator = h2_apb_spacing * 1_000_000 * @as(u64, systimer.ticks_per_us());
+    // Cover the phase of the initial SYSTIMER tick.
+    return @intCast((numerator + apb_hz - 1) / apb_hz + 1);
+}
+
+/// Sample in task context for startup or SMP. Controller contention is retried.
+/// A hardware timing failure supplies no key material.
+pub fn ble_random_u32() error{Timeout}!u32 {
+    if (comptime !shared_with_ble()) @compileError("the H2 BLE task RNG requires an ESP32-H2 BLE image");
+    const sampler = H2Sampler{};
+    const tickets = sampler.ticket_queue();
+    const ticket = tickets.take();
+    defer tickets.release(ticket);
+    while (!tickets.is_served(ticket)) sampler.wait_for_turn();
+    return sample_h2_with_hook(sampler, &H2Sampler.last);
+}
+
+pub fn c6_ble_random_u32() error{Timeout}!u32 {
+    if (compatibility.chip != .esp32_c6 or !microzig.options.hal.radio.radios.ble)
+        @compileError("the C6 BLE task RNG requires an ESP32-C6 BLE image");
+    return sample_c6_ble(false);
+}
+
+var controller_spacing_timeouts: u32 = 0;
+
+/// Number of controller hook timing failures, wrapping at 32 bits.
+pub fn ble_spacing_timeouts() u32 {
+    const cs = microzig.interrupt.enter_critical_section();
+    defer cs.leave();
+    return controller_spacing_timeouts;
+}
+
+/// The context-free controller hook cannot return an error. On timeout it
+/// reads once, updates the diagnostic, and returns without waiting again.
+pub fn random_u32_spaced() u32 {
+    if (compatibility.chip != .esp32_h2) return sample_c6_ble(true);
+    if (comptime !shared_with_ble()) @compileError("the H2 spaced RNG hook requires BLE");
+    return sample_spaced_h2(H2Sampler{}, &H2Sampler.last, @import("clocks/esp32_h2_ble.zig").apb_frequency(), &controller_spacing_timeouts);
+}
+
+fn sample_c6_ble(comptime controller_hook: bool) if (controller_hook) u32 else error{Timeout}!u32 {
+    const cs = microzig.interrupt.enter_critical_section();
+    defer cs.leave();
+    // Same C6 RNG gates and minimum one microsecond as random_u32.
+    // C6 TRM v1.2 §§8.4, 26.3; retain two microseconds of spacing.
+    peripherals.LP_CLKRST.LP_CLK_PO_EN.modify(.{ .FOSC_OEN = 1, .RNG_OEN = 1 });
+    const timer = systimer.Unit.unit0;
+    timer.delay_ticks(comptime 2 * systimer.ticks_per_us() + 1) catch {
+        if (!controller_hook) return error.Timeout;
+        controller_spacing_timeouts +%= 1;
+    };
+    return peripherals.RNG.DATA;
+}
+
+fn sample_spaced_h2(sampler: anytype, latest: *?SharedSample, apb_hz: u32, timeouts: *u32) u32 {
+    const cs = sampler.enter_critical_section();
+    defer cs.leave();
+    const spaced = spaced: {
+        // An absent timestamp after a failed snapshot requires full spacing
+        // once the timer is readable again.
+        const start = if (latest.*) |last| last.at else sampler.now_ticks() catch break :spaced false;
+        sampler.wait_ticks(start, spacing_ticks(apb_hz)) catch break :spaced false;
+        break :spaced true;
+    };
+    const value = sampler.sample();
+    if (spaced) {
+        if (sampler.now_ticks()) |at| {
+            latest.* = .{ .at = at, .clock_generation = sampler.clock_generation() };
+            return value;
+        } else |_| {}
+    }
+    latest.* = null;
+    timeouts.* +%= 1;
+    return value;
+}
+
+fn sample_h2_with_hook(sampler: anytype, latest: *?SharedSample) error{Timeout}!u32 {
+    while (true) {
+        return try_sample_h2_with_hook(sampler, latest) catch |err| switch (err) {
+            error.Contended => {
+                sampler.yield_after_contention();
+                continue;
+            },
+            error.Timeout => return error.Timeout,
+        };
+    }
+}
+
+fn try_sample_h2_with_hook(sampler: anytype, latest: *?SharedSample) error{ Timeout, Contended }!u32 {
+    var cold_start: ?SharedSample = null;
+    var observed_timeouts: ?u32 = null;
+    // Check under the mask before each wait and after the last one.
+    const max_waits = 8;
+    for (0..max_waits + 1) |waits| {
+        const start, const duration = blk: {
+            const cs = sampler.enter_critical_section();
+            defer cs.leave();
+            const generation = sampler.clock_generation();
+            const apb_hz = sampler.apb_hz();
+            const timeouts = sampler.spacing_timeouts();
+            if (sampler.enable_clocks()) {
+                latest.* = null;
+                cold_start = null;
+            }
+            if (latest.* == null and observed_timeouts != timeouts) cold_start = null;
+            observed_timeouts = timeouts;
+            if (latest.* == null and cold_start == null)
+                cold_start = .{ .at = try sampler.now_ticks(), .clock_generation = generation };
+            const now = try sampler.now_ticks();
+
+            // A hook may have consumed the accumulated entropy during the
+            // task's unmasked wait. Re-read the timestamp and the clock rate
+            // together before touching the data register.
+            const previous = latest.* orelse cold_start orelse unreachable;
+            const start = previous.at;
+            const spacing = spacing_ticks(if (previous.clock_generation != generation)
+                1_000_000
+            else
+                apb_hz);
+            const duration = if (latest.* == null)
+                @max(spacing, 50 * systimer.ticks_per_us() + 1)
+            else
+                spacing;
+            if (now -% start >= duration) {
+                const value = sampler.sample();
+                // A failed snapshot after this read invalidates the old
+                // timestamp, so the next caller must wait full spacing.
+                latest.* = null;
+                latest.* = .{ .at = try sampler.now_ticks(), .clock_generation = generation };
+                return value;
+            }
+            break :blk .{ start, duration };
+        };
+        if (waits == max_waits) break;
+        try sampler.wait_ticks(start, @intCast(duration));
+    }
+    return error.Contended;
+}
+
+test "H2 task sampling rechecks its deadline when the BLE hook reads RNG" {
+    const Model = struct {
+        const Self = @This();
+        now: u52 = 0,
+        masked: bool = false,
+        clocks_running: bool = false,
+        hook_waits: usize = 0,
+        hook_sample: ?u32 = null,
+        latest: ?SharedSample = null,
+        masked_wait: u52 = 0,
+        timeouts: u32 = 0,
+        stalled: bool = false,
+        samples: usize = 0,
+        yields: usize = 0,
+
+        const frequency = h2_ble_min_apb_hz;
+        const Section = struct {
+            model: *Self,
+            fn leave(cs: Section) void {
+                cs.model.masked = false;
+            }
+        };
+        fn enter_critical_section(model: *Self) Section {
+            std.debug.assert(!model.masked);
+            model.masked = true;
+            return .{ .model = model };
+        }
+        fn enable_clocks(model: *Self) bool {
+            const was_running = model.clocks_running;
+            model.clocks_running = true;
+            return !was_running;
+        }
+        fn clock_generation(_: *Self) u32 {
+            return 0;
+        }
+        fn apb_hz(_: *Self) u32 {
+            return frequency;
+        }
+        fn spacing_timeouts(model: *Self) u32 {
+            return model.timeouts;
+        }
+        fn yield_after_contention(model: *Self) void {
+            std.debug.assert(!model.masked);
+            model.yields += 1;
+        }
+        fn now_ticks(model: *Self) error{Timeout}!u52 {
+            return model.now;
+        }
+        fn sample(model: *Self) u32 {
+            std.debug.assert(model.masked);
+            model.samples += 1;
+            return @intCast(model.now);
+        }
+        fn wait_ticks(model: *Self, start: u52, duration: u32) error{Timeout}!void {
+            if (model.stalled) return error.Timeout;
+            if (!model.masked and model.hook_waits != 0) {
+                model.hook_waits -= 1;
+                model.hook_sample = sample_spaced_h2(model, &model.latest, frequency, &model.timeouts);
+            }
+            const remaining = duration -| (model.now -% start);
+            if (model.masked) model.masked_wait += remaining;
+            model.now +%= remaining;
+        }
+    };
+
+    var model: Model = .{};
+    const spacing = spacing_ticks(Model.frequency);
+    const first = try sample_h2_with_hook(&model, &model.latest);
+    model.hook_waits = 1;
+    const next = try sample_h2_with_hook(&model, &model.latest);
+    try std.testing.expectEqual(1537, model.masked_wait);
+    try std.testing.expectEqual(first + spacing, model.hook_sample);
+    try std.testing.expectEqual(first + 2 * spacing, next);
+
+    model.stalled = true;
+    try std.testing.expectError(error.Timeout, sample_h2_with_hook(&model, &model.latest));
+    try std.testing.expectEqual(3, model.samples);
+    _ = sample_spaced_h2(&model, &model.latest, Model.frequency, &model.timeouts);
+    try std.testing.expectEqual(4, model.samples);
+    try std.testing.expectEqual(1, model.timeouts);
+    try std.testing.expectEqual(null, model.latest);
+
+    model.stalled = false;
+    const recovered = try sample_h2_with_hook(&model, &model.latest);
+    try std.testing.expectEqual(next + spacing, recovered);
+
+    model.hook_waits = 7;
+    const before_contention = try sample_h2_with_hook(&model, &model.latest);
+    try std.testing.expectEqual(recovered + 8 * spacing, before_contention);
+    try std.testing.expectEqual(0, model.hook_waits);
+    try std.testing.expectEqual(0, model.yields);
+
+    model.hook_waits = 9;
+    const after_contention = try sample_h2_with_hook(&model, &model.latest);
+    try std.testing.expectEqual(0, model.hook_waits);
+    try std.testing.expectEqual(1, model.yields);
+    try std.testing.expectEqual(before_contention + 9 * spacing, model.hook_sample);
+    try std.testing.expectEqual(before_contention + 10 * spacing, after_contention);
 }
