@@ -107,10 +107,14 @@ fn calc_ticks(p: u32, counter: u24) u64 {
 
 pub fn get_time_since_boot() time.Absolute {
     const p = microzig.cpu.atomic.load(u32, &period, .acquire);
-    const counter = rtc.COUNTER.read().COUNTER;
-    const ticks = calc_ticks(p, counter);
+    const ticks = calc_ticks(p, get_rtc_ticks());
     // RTC updates at 32768 hertz, so we can just multiply by 1M, then shift 15
     return @fromBackingInt((ticks * 1_000_000) >> 15);
+}
+
+/// The wrapping RTC0 count, without the software extension maintained by the RTC ISR.
+pub fn get_rtc_ticks() u24 {
+    return rtc.COUNTER.read().COUNTER;
 }
 
 pub fn sleep_ms(time_ms: u32) void {

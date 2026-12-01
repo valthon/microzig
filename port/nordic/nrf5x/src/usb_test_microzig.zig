@@ -7,6 +7,11 @@ pub const hal = struct {
     pub const compatibility = struct {
         pub const chip = .nrf52833;
     };
+    pub const time = struct {
+        pub fn get_rtc_ticks() u24 {
+            return testing_io.rtc_ticks;
+        }
+    };
 };
 pub const cpu = struct {
     pub fn executing_isr() bool {
@@ -42,6 +47,8 @@ pub const testing_io = struct {
     pub var irq_pending = false;
     pub var wake_ready = false;
     pub var reset_on_wake = false;
+    pub var defer_usbd_disable = false;
+    pub var rtc_ticks: u24 = 0;
     pub var force_normal_writes: usize = 0;
     pub var stall_writes: usize = 0;
     pub var toggle_at_stall_write: u32 = 0;
@@ -56,12 +63,15 @@ pub const testing_io = struct {
         irq_pending = false;
         wake_ready = false;
         reset_on_wake = false;
+        defer_usbd_disable = false;
+        rtc_ticks = 0;
         force_normal_writes = 0;
         stall_writes = 0;
         toggle_at_stall_write = 0;
         out_size_at_stall_write = 0;
         force_normal_writes_at_stall = 0;
         usbd = .{};
+        power = .{};
     }
 };
 const Register = extern struct {
@@ -70,6 +80,7 @@ const Register = extern struct {
     kind: enum(u8) { normal, lowpower, cause, out_task, in_task, stall } = .normal,
     pub fn write_raw(self: *Register, value: anytype) void {
         const v: u32 = @truncate(@as(u64, value));
+        if (self == &usbd.ENABLE and v == 0 and testing_io.defer_usbd_disable) return;
         if (self.kind == .cause) {
             self.raw &= ~v;
             return;
@@ -114,13 +125,6 @@ const Register = extern struct {
     pub fn write(self: *Register, value: anytype) void {
         _ = value;
         self.raw = 0;
-    }
-    pub fn read(_: *const Register) struct {
-        VBUSDETECT: enum { NoVbus, VbusPresent } = .VbusPresent,
-        OUTPUTRDY: enum { Ready, NotReady } = .Ready,
-        READY: enum { Ready, NotReady } = .Ready,
-    } {
-        return .{};
     }
 };
 const Endpoint = extern struct { PTR: Register = .{}, MAXCNT: Register = .{} };
@@ -181,5 +185,16 @@ pub const chip = struct {
         pub const CLOCK = &clock;
     };
 };
-var power: struct { USBREGSTATUS: Register = .{} } = .{};
+const PowerStatus = struct {
+    VBUSDETECT: enum { NoVbus, VbusPresent } = .VbusPresent,
+    OUTPUTRDY: enum { Ready, NotReady } = .Ready,
+
+    pub fn read(self: PowerStatus) PowerStatus {
+        return self;
+    }
+};
+var power: struct {
+    USBREGSTATUS: PowerStatus = .{},
+    EVENTS_USBREMOVED: Register = .{},
+} = .{};
 var clock: struct { HFCLKSTAT: Register = .{} } = .{};

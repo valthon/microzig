@@ -29,10 +29,17 @@ The logger built on it is described in [usb_serial_jtag_logger.md](usb_serial_jt
   The RP2xxx and WCH CDC examples stop their writes when polling retires the configuration.
   WCH watches `ep_close_all` during the write. A SET_CONFIGURATION request that core rejects
   leaves the write running.
-- **Nordic lifetime.** Invalidate the runtime on detach and wait for a fresh configuration before
-  resuming I/O. The Nordic HID example and `examples/nordic/nrf5x/src/cdc_console.zig:poll`
-  clear the controller when `is_connected()` is false. Detect replacement across polls with
-  `get_configuration_generation()`.
+- **Nordic lifetime.** A poll that sees absent VBUS or a latched `POWER.EVENTS_USBREMOVED` retires
+  the endpoint state and calls core's bus-reset callback. A latched removal wins even when VBUS is
+  already present again (nRF52840 PS v1.8 §§5.3.2, 6.35.4). Poll checks the latch at entry and
+  again before enabling USBD or connecting the pull-up. Leave the latch for poll to consume.
+  If removal interrupts startup after USBD enable, poll requests disable and completes the
+  startup errata workarounds, including when READY has latched but is still pending.
+  After USBD finishes disabling, foreground polls keep the pull-up off for the USB 2.0
+  disconnect interval before reattaching. The next pull-up can report a connection before
+  the host selects a new configuration. Wait for `drivers()` to return a runtime before resuming I/O.
+  The Nordic HID example and `examples/nordic/nrf5x/src/cdc_console.zig:poll` clear the controller
+  when `is_connected()` is false. Detect replacement across polls with `get_configuration_generation()`.
 - **Packet lifetime.** An open, healthy, idle IN endpoint must copy and accept the whole submission
   before returning when it fits within the endpoint's maximum packet size; it never takes only a
   prefix. Class drivers rely on this (`core/src/core/usb.zig:DeviceInterface`). Publish busy before submission. Use nonempty vectors with payload in the first write
@@ -103,6 +110,7 @@ cited at `port/raspberrypi/rp2xxx/src/hal/usb.zig:Polled.poll`).
 | Bus reset | The port handles the hardware reset and reports it to core. | Core abandons data and pending address. | Core drops the runtime after calling the port's endpoint retirement hook if supplied. |
 | Boot keyboard IN completion | Data-endpoint callbacks are dropped. | EP0 continues independently. | A complete input report starts a new idle interval and applies a late SET_IDLE. A partial submission only releases IN. |
 | HID output report | No class receives it. | A HAL with `control_out_data` hands a valid SET_REPORT(Output) payload to the class, which publishes the report before status. An abandoned or short data stage publishes nothing. With the flag clear, core requests status at SETUP and the payload is discarded without updating the report. | Interrupt OUT reads and rearms in its callback on either HAL. A short packet or the descriptor-derived length ends the report. Only a complete report replaces any unread output from either pipe. |
+| Nordic VBUS loss | Poll consumes the removal event and returns to detached. After complete disable, poll holds the pull-up off for the disconnect interval. Reattachment also requires USBD READY and regulator readiness (nRF52840 PS v1.8 §§6.35.4, 6.35.13.41). | Poll forgets the transfer and calls core's bus-reset callback. | Poll retires endpoints, clears the halt, open and isochronous bits, and advances the generation before notifying core. |
 
 USBFS acknowledges reset and discards co-latched packet events before the controller callback.
 A reset latched during the callback takes priority in the next snapshot.
@@ -122,6 +130,7 @@ USBFS and USBHS leave EP0 OUT able to ACK a retried control-read status packet a
 | `ep_close_all` / `ep_open` | Retire the old endpoints before opening replacements. | Drop old completions before an endpoint number and direction can be reused. |
 | Boot keyboard `send_report` | Pass the current report on each foreground poll. GET_REPORT reads this input even if it could not be queued. | Return false while IN is busy or an unchanged report is inhibited. A zero idle duration permits only changes after the first report. |
 | HID `receive_report` / `receive_report_bytes` | Call from the foreground after polling. | Consume the latest unread valid report from either pipe. The typed call requires a matching wire length and leaves reports of other lengths pending for the byte-reading call. |
+| Nordic `DeviceInterface` while detached or before poll processes READY | Calls return without register access, including from the detach notification (nRF52840 PS v1.8 §6.35.12). | Reads and writes return zero. The port rejects stall operations with `error.Unavailable`. |
 | STM32F103 `EpControl` | Match each `Config.endpoints` entry's `endpoint` and `ep_control` numbers so I/O uses the PMA entry assigned during init. | Wait for TX completion before reusing armed PMA because `write_buffer`, `USB_send` and `ZLP` lack busy checks. |
 | STM32F103 endpoint buffers | Pass known descriptor maxima in `rx_max_packet_size` and `tx_max_packet_size`. Each active interrupt direction requires a positive declaration. With no declaration, control uses the largest legal maximum that fits both allocations, and bulk uses the largest legal maximum that fits each direction. The PMA layout supports single-buffered endpoints. | Init and runtime I/O require a packet buffer before enabling RX or TX. A zero allocation can represent an unused direction on a non-control endpoint. |
 | STM32F103 `USB_read` | Keep the caller-provided `Config.RX_buffer` alive while USB uses it. | The call rearms RX after a successful read or after discarding an oversized packet and returning `RecvBufferOVF`. Consume or copy borrowed bytes before the next read replaces them. |
@@ -131,12 +140,13 @@ USBFS and USBHS leave EP0 OUT able to ACK a retried control-read status packet a
 | Path | Requirement or bound |
 | --- | --- |
 | RP2xxx startup and poll | When supplying a custom clock configuration, enable `clk_usb` before `Polled.init` by applying the USB generator settings in `port/raspberrypi/rp2xxx/src/hal/clocks/rp2040.zig:config.Global` or `port/raspberrypi/rp2xxx/src/hal/clocks/rp2350.zig:config.Global`. Keep foreground polls less than 10 ms apart, the interval `port/raspberrypi/rp2xxx/src/hal/usb.zig:Polled.poll` assumes when servicing reset after packet events. |
-| Nordic startup and power | Start HFXO before polling and keep it running (nRF52840 PS v1.1 §6.35.7.1, as cited at `port/nordic/nrf5x/src/hal/usbd.zig:USBD`). Poll regularly in foreground even without a USBD IRQ so attachment and detachment can advance. |
+| Nordic startup and power | Start HFXO before polling and keep it running (nRF52840 PS v1.1 §6.35.7.1, as cited at `port/nordic/nrf5x/src/hal/usbd.zig:USBD`). Keep RTC0 running, as started by default HAL initialization. Poll requires RTC0 to advance before the first enable and after detach to enforce the disconnect interval. Poll regularly in foreground even without a USBD IRQ so attachment and detachment can advance. |
 | RP2xxx withdrawal | `port/raspberrypi/rp2xxx/src/hal/usb.zig:Polled.withdraw_buffer` panics if its abort wait expires. See [Open questions](#open-questions) for RP2040 B0/B1. |
 | WCH startup | Configure and enable the chosen USB peripheral clock before `Polled.init` using `enable_usbd_clock`, `enable_usbfs_clock` or `enable_usbhs_clock` in `port/wch/ch32v/src/hals/clocks.zig`. For USBD, start SysTick with `port/wch/ch32v/src/hals/time.zig:init` before `Polled.init` because its delays wait on that counter. |
 | STM32F103 startup | Configure and enable the USB clock and start HAL time before `usb_init` or `usb_runtime_init`, as both examples do with `time.init_timer(.TIM2)`. A positive startup delay cannot expire while `port/stmicro/stm32/src/hals/STM32F103/time.zig:get_time_since_boot` returns zero for an uninitialized source. Provide the external D+ pull-up required by both STM32F103 examples. |
 | Nordic DMA and wake | `port/nordic/nrf5x/src/hal/usbd.zig:USBD` bounds wake and EasyDMA waits in iterations. An EasyDMA timeout quarantines the instance until system reset. |
 | Boot keyboard idle rate | HID 1.11 §7.2.4 uses 4 ms steps up to 1,020 ms and recommends 500 ms at initialization. The driver measures from foreground IN completion dispatch using the HAL monotonic clock or the configured `clock_us` callback. Dispatch latency contributes to the interval observed on the bus. Service the input path each poll. |
+| Nordic EP0 tasks and callbacks | Poll owns the control transfer. Read reset, SETUP, then reset again before issuing a task or publishing the result. Check the OUT result again after EasyDMA returns and restores the IRQ, before marking the packet available to core. A superseded action leaves the event for poll. A task already issued retains DMA ownership through END. |
 
 ### Spec rules
 
@@ -154,6 +164,8 @@ USBFS and USBHS leave EP0 OUT able to ACK a retried control-read status packet a
 | USB 2.0 §5.8.3 in `core/src/core/usb/drivers/CDC.zig:Runtime` | CDC uses a ZLP when a full bulk packet completes and no further data has been queued. |
 | [HID 1.11](https://www.usb.org/sites/default/files/hid1_11.pdf) §§7.2.1–7.2.6 and Appendices B.1 and F | The built-in boot keyboard starts in report protocol and uses the same input and LED layout in both protocols. It supports protocol and idle readback, unnumbered input/output report reads, and complete one-byte LED writes. |
 | HID 1.11 §§6.2.2, 7.2.2, 8.1 and Appendix G in `core/src/core/usb/drivers/HID.zig:Runtime` | A HID interface with an output report accepts SET_REPORT(Output) even when interrupt OUT is present. Setup must name an advertised Output report and give its exact wire length, including the ID byte for numbered reports. A delivered payload must carry the requested ID. |
+| USB 2.0 §7.1.7.3 and Table 7-13 in `port/nordic/nrf5x/src/hal/usbd.zig:USBD.poll` | Keep the pull-up off after VBUS-loss retirement long enough for downstream disconnect detection. |
+| nRF52840 PS v1.8 §§6.35.6, 6.35.9, 6.35.13.1, 6.35.13.5–7 and 6.35.13.19 | SETUP replaces the control request. The software arms the appropriate stage after reading SETUP. STARTEPIN captures the previously prepared IN buffer address and length. |
 
 ### Consumer trace
 
@@ -448,6 +460,15 @@ Nordic's HTML edition of the USBD chapter, and register fields from `mdk/nrf5284
   (v3.9.0, `drivers/src/nrfx_usbd.c`) for the Nordic register sequences.
 - Nordic's `port/nordic/nrf5x/src/hal/usbd.zig:USBD` follows the RP2xxx interface and cites nrf-rs/nrf-usbd.
   `port/raspberrypi/rp2xxx/src/hal/usb.zig:Polled.poll` follows TinyUSB and pico-examples in servicing reset last.
+- Nordic EP0 follows the pending-SETUP check in TinyUSB's nrf5x DCD
+  (`ep0_superseded`, `dma_dispatch_isr`, and `dcd_edpt_stall`). Foreground owns both the
+  event and the actions, so the port needs no ISR-to-foreground SETUP tag. The nRF52840 PS v1.8
+  (§§6.35.9, 6.35.13.1, 6.35.13.3, 6.35.13.5–7, 6.35.13.10 and 6.35.13.19) describes
+  separate event and task registers and provides no atomic check-and-trigger. Either event
+  can still latch between its final read and the task write.
+  [TinyUSB nrf5x DCD](https://github.com/hathach/tinyusb/blob/master/src/portable/nordic/nrf5x/dcd_nrf5x.c)
+  · [nRF52840 Product Specification v1.8](https://docs-be.nordicsemi.com/bundle/nRF52840_PS_v1.8/raw/resource/enus/nRF52840_PS_v1.8.pdf)
+  · [nRF52840 Revision 3 Errata, anomaly 199](https://docs.nordicsemi.com/r/bundle/errata_nrf52840_rev3/page/err/nrf52840/rev3/latest/anomaly_840_199.html)
 
 ## Shared patterns
 
@@ -487,8 +508,9 @@ Run `zig build test` in each package. `core/build.zig:build` reaches USB via `co
 - **`port/wch/ch32v/`** checks the EP0 receive toggle on retried status OUT in `port/wch/ch32v/src/hals/usbfs.zig` and `port/wch/ch32v/src/hals/usbhs.zig`.
 - **`port/wch/ch32v/`** checks USBHS bulk packet size in `port/wch/ch32v/src/hals/usbhs.zig`.
 - **`port/stmicro/stm32/`** checks endpoint lookup and validation, PMA layout and RX count, co-latched SETUP and TX completion, and CDC/HID reset dispatch in the host suites registered when the checkout includes core, drivers and both examples.
+- **`port/nordic/nrf5x/`** models VBUS loss and reattachment in `port/nordic/nrf5x/src/hal/usbd.zig`, including latched removal, the disconnect interval across RTC wrap, and endpoint calls from the detach callback.
 - Dedicated tests are absent for stationary handles, descriptor and handler rules, synchronous callbacks,
-  packet and read capacities, clock and IRQ setup, Nordic attach/detach, physical toggles, RP2xxx and
+  packet and read capacities, clock and IRQ setup, physical toggles, RP2xxx and
   WCH USBD register paths, STM32F103 hardware startup, and ROM reset effects.
 
 ## Open questions
@@ -499,7 +521,6 @@ Run `zig build test` in each package. `core/build.zig:build` reaches USB via `co
 - `port/raspberrypi/rp2xxx/src/hal/usb.zig:Polled.BufferWithdrawal.begin_abort` skips the abort handshake on RP2040 B0/B1 even with AVAILABLE set, so `core/src/core/usb/endpoint_buffer.zig:withdraw` rewrites buffer control and clears completion without hardware confirmation of ownership.
 - `port/raspberrypi/rp2xxx/src/hal/usb.zig:Polled.ep_writev`, `port/wch/ch32v/src/hals/usbfs.zig:Polled.ep_writev` and `port/wch/ch32v/src/hals/usbhs.zig:Polled.ep_writev` cap writes by buffer capacity, which can exceed the advertised packet size. ([#65](https://github.com/valthon/microzig/issues/65))
 - `port/raspberrypi/rp2xxx/src/hal/usb.zig:Polled.poll` orders co-latched events using a reset interval cited to TinyUSB without a datasheet section. Its reset branch leaves EP0 buffer retirement to the next SETUP.
-- `port/nordic/nrf5x/src/hal/usbd.zig:USBD.poll` leaves the core runtime intact on VBUS loss and marks the next connection live at pull-up enable, before the next bus reset. ([#71](https://github.com/valthon/microzig/issues/71))
-- `port/nordic/nrf5x/src/hal/usbd.zig:USBD.ep0_trigger` can issue an old transfer's task if a new SETUP arrives after the guard. ([#71](https://github.com/valthon/microzig/issues/71))
-- `port/nordic/nrf5x/src/hal/usbd.zig:USBD.load_in` can arm old EP0 IN data if SETUP arrives between its check and `TASKS_STARTEPIN`. ([#71](https://github.com/valthon/microzig/issues/71))
+- `port/nordic/nrf5x/src/hal/usbd.zig:USBD.ep0_trigger` can issue an old transfer's task if a new SETUP arrives after the guard. ([#132](https://github.com/valthon/microzig/issues/132))
+- `port/nordic/nrf5x/src/hal/usbd.zig:USBD.load_in` can arm old EP0 IN data if SETUP arrives between its check and `TASKS_STARTEPIN`. ([#132](https://github.com/valthon/microzig/issues/132))
 - `port/stmicro/stm32/src/hals/STM32F103/usb_internals/usb_ll.zig:inner_init` waits for RESET without a deadline.
