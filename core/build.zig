@@ -19,7 +19,7 @@ pub fn build(b: *std.Build) !void {
 
     const run_unit_tests = b.addRunArtifact(unit_tests);
 
-    const test_step = b.step("test", "Run unit tests");
+    const test_step = b.step("test", "Run unit tests and check Cortex-M memory exports");
     test_step.dependOn(&run_unit_tests.step);
     const stack_tests = b.addTest(.{
         .root_module = b.createModule(.{
@@ -38,6 +38,8 @@ pub fn build(b: *std.Build) !void {
         }),
     });
     test_step.dependOn(&b.addRunArtifact(mpu_tests).step);
+
+    add_memory_checks(b, test_step);
 
     const hid_configs = b.addWriteFiles();
     const invalid_options = [_]struct { change: []const u8, diagnostic: []const u8 }{
@@ -93,4 +95,75 @@ pub fn build(b: *std.Build) !void {
             test_step.dependOn(&invalid.step);
         }
     }
+}
+
+fn add_memory_checks(b: *std.Build, test_step: *std.Build.Step) void {
+    const memory_source = b.path("src/cpus/cortex_m/memory.zig");
+    const memory_tests = b.addTest(.{
+        .name = "cortex-m-memory-tests",
+        .root_module = b.createModule(.{
+            .root_source_file = memory_source,
+            .target = b.graph.host,
+            .optimize = .ReleaseSmall,
+        }),
+        .use_llvm = true,
+    });
+    test_step.dependOn(&b.addRunArtifact(memory_tests).step);
+
+    const checker = b.addExecutable(.{
+        .name = "check-cortex-m-memory",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tools/check_cortex_m_memory.zig"),
+            .target = b.graph.host,
+        }),
+    });
+    const check = b.addRunArtifact(checker);
+    const exports = b.addWriteFiles().add("exports.zig",
+        \\comptime {
+        \\    @import("memory").export_symbols();
+        \\}
+    );
+    const arm = std.Target.arm.cpu;
+    // Match the Cortex-M variants supported by src/cpus/cortex_m.zig.
+    const cpus = [_]*const std.Target.Cpu.Model{
+        &arm.cortex_m0, &arm.cortex_m0plus, &arm.cortex_m3, &arm.cortex_m33,
+        &arm.cortex_m4, &arm.cortex_m55,    &arm.cortex_m7,
+    };
+    for (cpus) |cpu| {
+        const target = b.resolveTargetQuery(.{
+            .cpu_arch = .thumb,
+            .cpu_model = .{ .explicit = cpu },
+            .os_tag = .freestanding,
+            .abi = .eabi,
+        });
+        const obj = b.addObject(.{
+            .name = b.fmt("{s}-memory", .{cpu.name}),
+            .root_module = b.createModule(.{
+                .root_source_file = exports,
+                .target = target,
+                .optimize = .ReleaseSmall,
+                .imports = &.{.{ .name = "memory", .module = b.createModule(.{
+                    .root_source_file = memory_source,
+                    .target = target,
+                    .optimize = .ReleaseSmall,
+                    .unwind_tables = .none,
+                }) }},
+                .unwind_tables = .none,
+            }),
+            .use_llvm = true,
+        });
+        // Use the already optimized Zig IR. Suppress machine outlining and ARM
+        // EHABI records so the check object can require zero calls and relocations.
+        const emit = b.addSystemCommand(&.{
+            b.graph.zig_exe,      "cc",                             "-c",
+            "-target",            "thumb-freestanding-eabi",        b.fmt("-mcpu={s}", .{cpu.name}),
+            "-Oz",                "-Xclang",                        "-disable-llvm-passes",
+            "-mllvm",             "-enable-machine-outliner=never", "-fdwarf-exceptions",
+            "-fno-unwind-tables",
+        });
+        emit.addFileArg(obj.getEmittedLlvmBc());
+        emit.addArg("-o");
+        check.addFileArg(emit.addOutputFileArg(b.fmt("{s}-memory.o", .{cpu.name})));
+    }
+    test_step.dependOn(&check.step);
 }
