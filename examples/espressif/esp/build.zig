@@ -214,6 +214,47 @@ pub fn build(b: *std.Build) void {
     });
     test_step.dependOn(&probe_test.step);
 
+    const mixed_driver = mb.add_firmware(.{
+        .name = "mixed-ieee802154-driver",
+        .target = mb.ports.esp.with_portable_ieee802154(mb.ports.esp.chips.esp32_c6),
+        .root_source_file = b.addWriteFiles().add("mixed_ieee802154_driver.zig",
+            \\const microzig = @import("microzig");
+            \\pub const esp_ieee802154_portable: microzig.hal.radio.Portable802154 = .{ .wake = .cpu_interrupt_1 };
+            \\comptime { _ = microzig.hal.radio.ieee802154; }
+            \\pub fn main() void {}
+        ),
+        .optimize = .ReleaseSmall,
+    });
+    mixed_driver.exe.expect_errors = .{ .contains = "select exactly one IEEE 802.15.4 driver" };
+    test_step.dependOn(&mixed_driver.exe.step);
+
+    const stock_driver = mb.add_firmware(.{
+        .name = "portable-marker-on-stock-c6",
+        .target = mb.ports.esp.chips.esp32_c6,
+        .root_source_file = b.addWriteFiles().add("portable_marker_on_stock_c6.zig",
+            \\const microzig = @import("microzig");
+            \\pub const esp_ieee802154_portable = .{ .wake = .cpu_interrupt_1 };
+            \\pub fn main() void {}
+            \\comptime { _ = microzig.export_startup(); _ = microzig.hal.radio.ieee802154.Radio; }
+        ),
+        .optimize = .ReleaseSmall,
+    });
+    stock_driver.exe.expect_errors = .{ .contains = "esp_ieee802154_portable requires the portable C6 target" };
+    test_step.dependOn(&stock_driver.exe.step);
+
+    const missing_marker = mb.add_firmware(.{
+        .name = "portable-c6-without-marker",
+        .target = mb.ports.esp.with_portable_ieee802154(mb.ports.esp.chips.esp32_c6),
+        .root_source_file = b.addWriteFiles().add("portable_c6_without_marker.zig",
+            \\const microzig = @import("microzig");
+            \\pub fn main() void {}
+            \\comptime { _ = microzig.export_startup(); }
+        ),
+        .optimize = .ReleaseSmall,
+    });
+    missing_marker.exe.expect_errors = .{ .contains = "declare esp_ieee802154_portable in the image root to use the portable C6 target" };
+    test_step.dependOn(&missing_marker.exe.step);
+
     var lp_images: [std.enums.values(LpImage).len]*MicroBuild.Firmware = undefined;
     for (std.enums.values(LpImage)) |image| {
         const lp = mb.add_firmware(.{
@@ -406,7 +447,10 @@ pub fn build(b: *std.Build) void {
             // cpu and potentially the board as well.
             const fw = mb.add_firmware(.{
                 .name = b.fmt("{s}_{s}", .{ target_desc.prefix, example.name }),
-                .target = target_desc.target,
+                .target = if (example.portable_ieee802154)
+                    mb.ports.esp.with_portable_ieee802154(target_desc.target)
+                else
+                    target_desc.target,
                 .optimize = optimize,
                 .root_source_file = b.path(example.file),
             });
@@ -715,6 +759,8 @@ const Example = struct {
     softap_options: bool = false,
     /// Receives BLE options as `ble_options` and `-Dantenna` as `antenna_options`.
     ble_options: bool = false,
+    /// Builds the opt-in portable IEEE 802.15.4 driver into the image.
+    portable_ieee802154: bool = false,
     /// Receives `-Dantenna` as module `antenna_options`.
     antenna_option: bool = false,
     lp_image: ?LpImage = null,

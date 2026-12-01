@@ -436,6 +436,136 @@ pub fn init(dep: *std.Build.Dependency) ?Self {
     };
 }
 
+/// Preserve cache-off execution for a C6 or H2 image-boot application opting into
+/// the portable 802.15.4 MAC. Derive from the chip or XIAO image-boot target.
+pub fn with_portable_ieee802154(_: Self, target: *const microzig.Target) *const microzig.Target {
+    const dep = target.dep;
+    var hal = target.hal.?;
+    var cpu = target.cpu.?;
+    var chip = target.chip;
+    const b = dep.builder;
+    hal.root_source_file = portable_radio_hal_source(b);
+    if (std.mem.eql(u8, chip.name, "ESP32-H2")) {
+        cpu.root_source_file = h2_portable_cpu_source(b);
+        chip.patch_files = std.mem.concat(b.allocator, std.Build.LazyPath, &.{ chip.patch_files, &.{
+            b.path("patches/esp32_h2_ieee802154.zon"),
+        } }) catch @panic("OOM");
+        const sys = b.lazyDependency("esp-wifi-sys", .{}).?;
+        const btbb = b.createModule(.{
+            .root_source_file = b.addWriteFiles().add("h2_ieee802154_archives.zig", ""),
+            .target = b.resolveTargetQuery(target.zig_target),
+        });
+        btbb.addObjectFile(sys.path("esp-wifi-sys-esp32h2/libs/libbtbb.a"));
+        hal.imports = std.mem.concat(b.allocator, Import, &.{ target.hal.?.imports, &.{
+            .{ .name = "esp-h2-ieee802154-archives", .module = btbb },
+        } }) catch @panic("OOM");
+    }
+    return target.derive(.{
+        .cpu = cpu,
+        .chip = chip,
+        .hal = hal,
+        .linker_script = .{
+            .generate = .memory_regions,
+            .file = generate_linker_script(dep, "ieee802154_portable.ld", &.{
+                dep.builder.path("ld/esp32_c6/ieee802154_portable.ld"),
+                target.linker_script.file.?,
+            }),
+        },
+    });
+}
+
+fn replace_source(b: *std.Build, source: []const u8, old: []const u8, new: []const u8) []const u8 {
+    if (std.mem.count(u8, source, old) != 1) @panic("expected one portable target source anchor");
+    return std.mem.replaceOwned(u8, b.allocator, source, old, new) catch @panic("OOM");
+}
+
+/// The derived HAL shares the scheduler's implementation, with a cache-off
+/// dispatch guard and one extra priority above the application's range.
+/// Keep the stock source paths and ELF symbol numbering for other images.
+fn portable_radio_hal_source(b: *std.Build) std.Build.LazyPath {
+    const edits = [_][2][]const u8{
+        .{ "enum(@Int(.unsigned, rtos_options.priority_bits))", "enum(scheduler_priority_type)" },
+        .{ "std.math.maxInt(@typeInfo(@This()).@\"enum\".tag_type)", "std.math.maxInt(@Int(.unsigned, rtos_options.priority_bits))" },
+        .{ "    assert(options.priority != .idle);", "    assert(options.priority != .idle);\n    require_application_priority(options.priority);" },
+        .{
+            "pub fn change_priority(task: *Task, new_priority: Priority) void {",
+            \\const phy_priority: Priority = @fromBackingInt(@backingInt(Priority.highest) + 1);
+            \\
+            \\fn require_application_priority(priority: Priority) void {
+            \\    if (@backingInt(priority) > @backingInt(Priority.highest))
+            \\        @panic("priority is reserved by the portable PHY scheduler");
+            \\}
+            \\
+            \\pub fn reserve_phy_priority(task: *Task) void {
+            \\    const cs = enter_critical_section();
+            \\    defer cs.leave();
+            \\    set_priority(task, phy_priority);
+            \\    yield_from_isr();
+            \\}
+            \\
+            \\pub fn change_priority(task: *Task, new_priority: Priority) void {
+            \\    require_application_priority(new_priority);
+            \\    set_priority(task, new_priority);
+            \\}
+            \\
+            \\fn set_priority(task: *Task, new_priority: Priority) void {
+        },
+        .{ "change_priority(owning_task, current_task.priority);", "set_priority(owning_task, current_task.priority);" },
+        .{ "change_priority(owning_task, prev_priority);", "set_priority(owning_task, prev_priority);" },
+        .{
+            "    // if there is a higher priority task ready switch to it",
+            \\    // Leave expired tasks ready and return to the cache owner.
+            \\    // The next tick can dispatch them once flash is accessible.
+            \\    if (cache_off()) return;
+            \\
+            \\    // if there is a higher priority task ready switch to it
+        },
+        .{
+            "    const current_task, const next_task = yield_inner(action);",
+            \\    if (cache_off()) {
+            \\        // A cache-off owner must restore flash before blocking.
+            \\        if (action != .reschedule) @trap();
+            \\        return;
+            \\    }
+            \\    const current_task, const next_task = yield_inner(action);
+        },
+    };
+    var scheduler: []const u8 = @embedFile("src/hal/rtos.zig");
+    for (edits) |edit| scheduler = replace_source(b, scheduler, edit[0], edit[1]);
+    scheduler = std.mem.concat(b.allocator, u8, &.{
+        scheduler,
+        \\
+        \\const cache_off = @import("rtos_cache_off.zig").cache_off;
+        \\const scheduler_priority_type = blk: {
+        \\    const application_bits = rtos_options.priority_bits;
+        \\    if (application_bits == 0) @compileError("the portable scheduler requires at least one application priority bit");
+        \\    break :blk @Int(.unsigned, @as(u6, application_bits) + 1);
+        \\};
+        \\
+    }) catch @panic("OOM");
+
+    const files = b.addWriteFiles();
+    _ = files.addCopyDirectory(b.path("src/hal"), "hal", .{ .exclude_extensions = &.{"rtos.zig"} });
+    _ = files.add("hal/rtos.zig", scheduler);
+    _ = files.addCopyFile(b.path("src/hal.zig"), "hal.zig");
+    return files.addCopyFile(b.path("src/hal_ieee802154_portable.zig"), "hal_ieee802154_portable.zig");
+}
+
+/// Only portable H2 needs a private vector for its PHY scheduler. Resolve
+/// those vectors on the derived CPU source so stock builds keep their ELF
+/// symbol numbering and therefore their packaged digest.
+fn h2_portable_cpu_source(b: *std.Build) std.Build.LazyPath {
+    var source: []const u8 = @embedFile("src/cpus/esp_riscv.zig");
+    for ([_][]const u8{ "@tagName(int)", "field_name" }) |name| {
+        const stock = b.fmt("@field(microzig.options.interrupts, {s})", .{name});
+        const private = b.fmt("microzig.hal.interrupt_at({s})", .{name});
+        source = replace_source(b, source, stock, private);
+    }
+    const files = b.addWriteFiles();
+    _ = files.addCopyDirectory(b.path("src/cpus/esp_riscv"), "esp_riscv", .{});
+    return files.add("esp_riscv.zig", source);
+}
+
 pub fn build(b: *std.Build) void {
     const optimize = b.standardOptimizeOption(.{});
     const target = b.standardTargetOptions(.{});

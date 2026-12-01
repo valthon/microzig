@@ -1607,3 +1607,11 @@ test "LinkedList.doubly_linked" {
         try expect(head_struct.data == 40);
     }
 }
+
+// Free a task with the same alignment as spawn's erased argument tuple.
+pub fn join_and_free_with_args(gpa: std.mem.Allocator, task: *Task, comptime Args: type) void {
+    join(task);
+    const len = @intFromPtr(task.stack[task.stack.len..].ptr) - @intFromPtr(task);
+    const alignment = STACK_ALIGN.max(.of(Task)).max(.of(Args));
+    gpa.rawFree(@as([*]u8, @ptrCast(task))[0..len], alignment, @returnAddress());
+}

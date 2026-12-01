@@ -52,7 +52,7 @@ comptime {
         const radios = microzig.options.hal.radio.radios;
         if (compatibility.chip != .esp32_h2) {
             radios.validate();
-        } else if (radios.wifi or radios.ble or radios.ieee802154) {
+        } else if (radios.wifi or radios.ble or (radios.ieee802154 and !@hasDecl(microzig.hal.radio, "Portable802154"))) {
             @compileError("Radio drivers are not ported to ESP32-H2");
         }
         // Keep otherwise unused register accessors in firmware compile coverage.

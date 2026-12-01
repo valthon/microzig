@@ -1,0 +1,163 @@
+.{
+    // ESP-IDF v6.1.1 soc/esp32h2/register/soc/{reg_base,ieee802154_reg}.h.
+    // The SVD places this bank at 0x60047000. regz cannot relocate an
+    // instance, so give the radio a generated bank at the vendor address.
+    .{ .add_peripheral = .{
+        .device_name = "ESP32-H2",
+        .name = "IEEE802154_MAC",
+        .base_address = 0x600a3000,
+        .registers = .{
+            .{ .name = "COMMAND", .offset_bytes = 0x0, .size_bits = 32, .access = .read_write, .fields = .{
+                .{ .name = "OPCODE", .offset_bits = 0, .size_bits = 8 },
+            } },
+            .{ .name = "CTRL_CFG", .offset_bytes = 0x4, .size_bits = 32, .access = .read_write, .fields = .{
+                .{ .name = "HW_AUTO_ACK_TX_EN", .offset_bits = 0, .size_bits = 1 },
+                .{ .name = "HW_ENHANCE_ACK_TX_EN", .offset_bits = 1, .size_bits = 1 },
+                .{ .name = "HW_AUTO_ACK_RX_EN", .offset_bits = 3, .size_bits = 1 },
+                .{ .name = "DIS_IFS_CONTROL", .offset_bits = 5, .size_bits = 1 },
+                .{ .name = "PAN_COORDINATOR", .offset_bits = 6, .size_bits = 1 },
+                .{ .name = "PROMISCUOUS_MODE", .offset_bits = 7, .size_bits = 1 },
+                .{ .name = "DIS_FRAME_VERSION_RSV_FILTER", .offset_bits = 11, .size_bits = 1 },
+                .{ .name = "AUTOPEND_ENHANCE", .offset_bits = 12, .size_bits = 1 },
+                .{ .name = "FILTER_ENHANCE", .offset_bits = 14, .size_bits = 1 },
+                .{ .name = "COEX_ARB_DELAY", .offset_bits = 16, .size_bits = 5 },
+                .{ .name = "BIT_ORDER", .offset_bits = 24, .size_bits = 1 },
+                .{ .name = "NO_RSS_TRK_ENB", .offset_bits = 25, .size_bits = 1 },
+                .{ .name = "FORCE_RX_ENB", .offset_bits = 26, .size_bits = 1 },
+                .{ .name = "RX_DONE_TRIGGER_IDLE", .offset_bits = 27, .size_bits = 1 },
+                .{ .name = "MAC_INF0_ENABLE", .offset_bits = 28, .size_bits = 1 },
+                .{ .name = "MAC_INF1_ENABLE", .offset_bits = 29, .size_bits = 1 },
+                .{ .name = "MAC_INF2_ENABLE", .offset_bits = 30, .size_bits = 1 },
+                .{ .name = "MAC_INF3_ENABLE", .offset_bits = 31, .size_bits = 1 },
+            } },
+            .{ .name = "INF0_SHORT_ADDR", .offset_bytes = 0x8, .size_bits = 32, .access = .read_write, .fields = .{
+                .{ .name = "MAC_INF0_SHORT_ADDR", .offset_bits = 0, .size_bits = 16 },
+            } },
+            .{ .name = "INF0_PAN_ID", .offset_bytes = 0xc, .size_bits = 32, .access = .read_write, .fields = .{
+                .{ .name = "MAC_INF0_PAN_ID", .offset_bits = 0, .size_bits = 16 },
+            } },
+            .{ .name = "INF0_EXTEND_ADDR0", .offset_bytes = 0x10, .size_bits = 32, .access = .read_write, .fields = .{
+                .{ .name = "MAC_INF0_EXTEND_ADDR0", .offset_bits = 0, .size_bits = 32 },
+            } },
+            .{ .name = "INF0_EXTEND_ADDR1", .offset_bytes = 0x14, .size_bits = 32, .access = .read_write, .fields = .{
+                .{ .name = "MAC_INF0_EXTEND_ADDR1", .offset_bits = 0, .size_bits = 32 },
+            } },
+            .{ .name = "CHANNEL", .offset_bytes = 0x48, .size_bits = 32, .access = .read_write, .fields = .{
+                .{ .name = "HOP", .offset_bits = 0, .size_bits = 7 },
+            } },
+            .{ .name = "TX_POWER", .offset_bytes = 0x4c, .size_bits = 32, .access = .read_write, .fields = .{
+                .{ .name = "TX_POWER", .offset_bits = 0, .size_bits = 5 },
+            } },
+            .{ .name = "ED_SCAN_DURATION", .offset_bytes = 0x50, .size_bits = 32, .access = .read_write, .fields = .{
+                .{ .name = "ED_SCAN_DURATION", .offset_bits = 0, .size_bits = 24 },
+                .{ .name = "ED_SCAN_WAIT_DLY", .offset_bits = 24, .size_bits = 4 },
+            } },
+            .{ .name = "ED_SCAN_CFG", .offset_bytes = 0x54, .size_bits = 32, .access = .read_write, .fields = .{
+                .{ .name = "CCA_ED_THRESHOLD", .offset_bits = 0, .size_bits = 8 },
+                .{ .name = "ED_SAMPLE_MODE", .offset_bits = 11, .size_bits = 2 },
+                .{ .name = "DIS_ED_POWER_SEL", .offset_bits = 13, .size_bits = 1 },
+                .{ .name = "CCA_MODE", .offset_bits = 14, .size_bits = 2 },
+                .{ .name = "ED_RSS", .offset_bits = 16, .size_bits = 8 },
+                .{ .name = "CCA_BUSY", .offset_bits = 24, .size_bits = 1 },
+            } },
+            .{ .name = "ACK_TIMEOUT", .offset_bytes = 0x5c, .size_bits = 32, .access = .read_write, .fields = .{
+                .{ .name = "ACK_TIMEOUT", .offset_bits = 0, .size_bits = 16 },
+            } },
+            .{ .name = "EVENT_EN", .offset_bytes = 0x60, .size_bits = 32, .access = .read_write, .fields = .{
+                .{ .name = "EVENT_EN", .offset_bits = 0, .size_bits = 13 },
+            } },
+            .{ .name = "EVENT_STATUS", .offset_bytes = 0x64, .size_bits = 32, .access = .read_write, .fields = .{
+                .{ .name = "EVENT_STATUS", .offset_bits = 0, .size_bits = 13 },
+            } },
+            .{ .name = "RX_ABORT_INTR_CTRL", .offset_bytes = 0x68, .size_bits = 32, .access = .read_write, .fields = .{
+                .{ .name = "RX_ABORT_INTR_CTRL", .offset_bits = 0, .size_bits = 31 },
+            } },
+            .{ .name = "ACK_FRAME_PENDING_EN", .offset_bytes = 0x6c, .size_bits = 32, .access = .read_write, .fields = .{
+                .{ .name = "ACK_FRAME_PENDING_EN", .offset_bits = 0, .size_bits = 1 },
+                .{ .name = "ACK_TX_ACK_TIMEOUT", .offset_bits = 16, .size_bits = 16 },
+            } },
+            .{ .name = "COEX_PTI", .offset_bytes = 0x70, .size_bits = 32, .access = .read_write, .fields = .{
+                .{ .name = "COEX_PTI", .offset_bits = 0, .size_bits = 4 },
+                .{ .name = "COEX_ACK_PTI", .offset_bits = 4, .size_bits = 4 },
+                .{ .name = "CLOSE_RF_SEL", .offset_bits = 8, .size_bits = 1 },
+            } },
+            .{ .name = "TX_ABORT_INTERRUPT_CONTROL", .offset_bytes = 0x78, .size_bits = 32, .access = .read_write, .fields = .{
+                .{ .name = "TX_ABORT_INTERRUPT_CONTROL", .offset_bits = 0, .size_bits = 31 },
+            } },
+            .{ .name = "ENHANCE_ACK_CFG", .offset_bytes = 0x7c, .size_bits = 32, .access = .read_write, .fields = .{
+                .{ .name = "TX_ENH_ACK_GENERATE_DONE_NOTIFY", .offset_bits = 0, .size_bits = 32 },
+            } },
+            .{ .name = "RX_STATUS", .offset_bytes = 0x80, .size_bits = 32, .access = .read_write, .fields = .{
+                .{ .name = "FILTER_FAIL_STATUS", .offset_bits = 0, .size_bits = 4 },
+                .{ .name = "RX_ABORT_STATUS", .offset_bits = 4, .size_bits = 5 },
+                .{ .name = "RX_STATE", .offset_bits = 16, .size_bits = 3 },
+                .{ .name = "PREAMBLE_MATCH", .offset_bits = 20, .size_bits = 1 },
+                .{ .name = "SFD_MATCH", .offset_bits = 21, .size_bits = 1 },
+            } },
+            .{ .name = "TX_STATUS", .offset_bytes = 0x84, .size_bits = 32, .access = .read_write, .fields = .{
+                .{ .name = "TX_STATE", .offset_bits = 0, .size_bits = 4 },
+                .{ .name = "TX_ABORT_STATUS", .offset_bits = 4, .size_bits = 5 },
+                .{ .name = "TX_SEC_ERROR_CODE", .offset_bits = 16, .size_bits = 4 },
+            } },
+            .{ .name = "TXRX_STATUS", .offset_bytes = 0x88, .size_bits = 32, .access = .read_write, .fields = .{
+                .{ .name = "TXRX_STATE", .offset_bits = 0, .size_bits = 4 },
+                .{ .name = "TX_PROC", .offset_bits = 8, .size_bits = 1 },
+                .{ .name = "RX_PROC", .offset_bits = 9, .size_bits = 1 },
+                .{ .name = "ED_PROC", .offset_bits = 10, .size_bits = 1 },
+                .{ .name = "ED_TRIGGER_TX_PROC", .offset_bits = 11, .size_bits = 1 },
+                .{ .name = "RF_CTRL_STATE", .offset_bits = 16, .size_bits = 4 },
+            } },
+            .{ .name = "TIME0_THRESHOLD", .offset_bytes = 0xa8, .size_bits = 32, .access = .read_write, .fields = .{
+                .{ .name = "TIMER0_THRESHOLD", .offset_bits = 0, .size_bits = 32 },
+            } },
+            .{ .name = "TIME1_THRESHOLD", .offset_bytes = 0xb0, .size_bits = 32, .access = .read_write, .fields = .{
+                .{ .name = "TIMER1_THRESHOLD", .offset_bits = 0, .size_bits = 32 },
+            } },
+            .{ .name = "TXDMA_ADDR", .offset_bytes = 0xd0, .size_bits = 32, .access = .read_write, .fields = .{
+                .{ .name = "TXDMA_ADDR", .offset_bits = 0, .size_bits = 32 },
+            } },
+            .{ .name = "RXDMA_ADDR", .offset_bytes = 0xe0, .size_bits = 32, .access = .read_write, .fields = .{
+                .{ .name = "RXDMA_ADDR", .offset_bits = 0, .size_bits = 32 },
+            } },
+            .{ .name = "SEC_CTRL", .offset_bytes = 0x128, .size_bits = 32, .access = .read_write, .fields = .{
+                .{ .name = "SEC_EN", .offset_bits = 0, .size_bits = 1 },
+                .{ .name = "SEC_PAYLOAD_OFFSET", .offset_bits = 8, .size_bits = 7 },
+            } },
+            .{ .name = "DEBUG_SEL_CFG0", .offset_bytes = 0x184, .size_bits = 32, .access = .read_write, .fields = .{
+                .{ .name = "DEBUG_FIELD0_SEL", .offset_bits = 0, .size_bits = 5 },
+                .{ .name = "DEBUG_FIELD1_SEL", .offset_bits = 8, .size_bits = 5 },
+                .{ .name = "DEBUG_FIELD2_SEL", .offset_bits = 16, .size_bits = 5 },
+                .{ .name = "DEBUG_FIELD3_SEL", .offset_bits = 24, .size_bits = 5 },
+            } },
+            .{ .name = "DEBUG_SEL_CFG1", .offset_bytes = 0x188, .size_bits = 32, .access = .read_write, .fields = .{
+                .{ .name = "DEBUG_FIELD4_SEL", .offset_bits = 0, .size_bits = 5 },
+                .{ .name = "DEBUG_FIELD5_SEL", .offset_bits = 8, .size_bits = 5 },
+                .{ .name = "DEBUG_FIELD6_SEL", .offset_bits = 16, .size_bits = 5 },
+                .{ .name = "DEBUG_FIELD7_SEL", .offset_bits = 24, .size_bits = 5 },
+            } },
+            .{ .name = "MAC_DATE", .offset_bytes = 0x18c, .size_bits = 32, .access = .read_write, .fields = .{
+                .{ .name = "MAC_DATE", .offset_bits = 0, .size_bits = 32 },
+            } },
+        },
+    } },
+    // ESP-IDF v6.1.1 esp_hal_ieee802154/include/hal/ieee802154_common_ll.h.
+    .{ .add_enum_and_apply = .{
+        .parent = "types.peripherals.IEEE802154_MAC",
+        .@"enum" = .{
+            .name = "Opcode",
+            .bitsize = 8,
+            .fields = .{
+                .{ .name = "tx_start", .value = 0x41 },
+                .{ .name = "rx_start", .value = 0x42 },
+                .{ .name = "cca_tx_start", .value = 0x43 },
+                .{ .name = "ed_start", .value = 0x44 },
+                .{ .name = "stop", .value = 0x45 },
+                .{ .name = "timer0_start", .value = 0x4c },
+                .{ .name = "timer0_stop", .value = 0x4d },
+                .{ .name = "timer1_start", .value = 0x4e },
+                .{ .name = "timer1_stop", .value = 0x4f },
+            },
+        },
+        .apply_to = .{"types.peripherals.IEEE802154_MAC.COMMAND.OPCODE"},
+    } },
+}
