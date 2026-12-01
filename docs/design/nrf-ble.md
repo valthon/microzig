@@ -32,16 +32,16 @@ Planned layout; names bind the implementation unless a review changes this doc.
 | Path | Role |
 | --- | --- |
 | `drivers/src/base/HCI_Transport.zig` | Port-agnostic HCI transport (pointer + vtable): send command, send ACL, receive one packet with a timeout, clock. Replaces `wire.Transport` in the host. |
-| `drivers/src/base/SMP_Crypto.zig` | Port-agnostic SMP crypto provider (pointer + vtable): random bytes, and P-256 key-pair and DH jobs that the caller starts, steps and cancels. Lifted from `smp.Crypto` so ports implement it without depending on the host; its contract is traced below. |
-| `drivers/src/ble/` | The host, moved from `port/espressif/esp/src/hal/radio/ble/` (`host.zig`, `protocol.zig`, `gatt.zig`, `smp.zig`, `smp_bond.zig`, `smp_crypto.zig` and their in-file tests), exported as `microzig.drivers.ble`. Imports only `std` and `drivers.base`. Host changes, each specified below: the identity setting; the drain before `CommandFailed` (Reply slot); the Session's `key_pair` and `dhkey` states with their one-PDU hold, and one job step at the top of `Host.poll` (P-256 is sliced); a `ConnectionParameters` argument on `connect_address` and `connect_named` (Connection parameters); `start_security`, the non-blocking first half of `secure` (Gate); and host operation ownership: one outbox per owner with a flush that never waits and a `Host.tx` slot kept for an owed response, the security guard at a frame's first fragment, three kinds of pass (outer, procedure, command), the command slot with its `lost` opcodes, deferred security commands with a link epoch and the `SecurityTimeout` outcome, the cancel of a lost LE Create Connection, the host-owned Disconnect of an untracked link and Set Scan Enable off, deadlines judged after a `receive`, the bond save in outer and procedure passes, the `ControllerReset` report, packet classes, `secure` joining pending work, and the SMP timer bound to submission (Host operation ownership). |
-| `port/espressif/esp/src/hal/radio/bluetooth.zig` | Keeps `Controller`; `transport()` returns an `HCI_Transport`. `host` stays as a re-export of `microzig.drivers.ble.host`. `smp_hardware.zig` implements `SMP_Crypto` on the C6 ECC block, finishing each job in its first step. Today's provider is a `const smp.Crypto` with a null context (`bluetooth.zig:security_crypto`), which has nowhere to keep a job between `start_fn` and `step_fn`; it becomes a caller-owned `Provider` struct that holds one job, which `bluetooth.zig` exports as the type `SecurityProvider` in place of the `security_crypto` constant. Its `start_fn(.dh)` checks the peer's point with `ecc.verify` (`hal/ecc.zig`: canonical coordinates, then the hardware's point-verification mode) and refuses an off-curve point there, as the contract requires; today the check happens only inside `ecc.multiply`. The controller ABI hooks `controller_key` and `controller_dh` keep calling the one-shot functions, which need no job. |
+| `drivers/src/base/SMP_Crypto.zig` | Port-agnostic SMP crypto provider (pointer + vtable): random bytes, P-256 key-pair and DH jobs that the caller starts, steps and cancels, and one AES-128 block encryption (`encrypt_fn`) on the chip's AES hardware, which the host's AES-CMAC, f4, f5, f6, g2 and `ah` run on (AES through the provider). Lifted from `smp.Crypto` so ports implement it without depending on the host; its contract is traced below. |
+| `drivers/src/ble/` | The host, moved from `port/espressif/esp/src/hal/radio/ble/` (`host.zig`, `protocol.zig`, `gatt.zig`, `smp.zig`, `smp_bond.zig`, `smp_crypto.zig` and their in-file tests), exported as `microzig.drivers.ble`. Imports only `std` and `drivers.base`. Host changes, each specified below: the identity setting; the drain before `CommandFailed` (Reply slot); the Session's `key_pair` and `dhkey` states with their one-PDU hold, and one job step at the top of `Host.poll` (P-256 is sliced); a `ConnectionParameters` argument on `connect_address` and `connect_named` (Connection parameters); `start_security`, the non-blocking first half of `secure` (Gate); and host operation ownership: one outbox per owner with a flush that never waits and a `Host.tx` slot kept for an owed response, the security guard at a frame's first fragment, three kinds of pass (outer, procedure, command), the command slot with its `lost` opcodes, deferred security commands with a link epoch and the `SecurityTimeout` outcome, the cancel of a lost LE Create Connection, the host-owned Disconnect of an untracked link and Set Scan Enable off, deadlines judged after a `receive`, the bond save in outer and procedure passes, the `ControllerReset` report, packet classes, `secure` joining pending work, and the SMP timer bound to submission (Host operation ownership); and every AES block through the provider's `encrypt_fn`: `smp_crypto.zig` builds AES-CMAC on it, its functions and the bond store's `load` take the provider (AES through the provider). |
+| `port/espressif/esp/src/hal/radio/bluetooth.zig` | Keeps `Controller`; `transport()` returns an `HCI_Transport`. `host` stays as a re-export of `microzig.drivers.ble.host`. `smp_hardware.zig` implements `SMP_Crypto` on the C6 ECC block, finishing each job in its first step. Today's provider is a `const smp.Crypto` with a null context (`bluetooth.zig:security_crypto`), which has nowhere to keep a job between `start_fn` and `step_fn`; it becomes a caller-owned `Provider` struct that holds one job, which `bluetooth.zig` exports as the type `SecurityProvider` in place of the `security_crypto` constant. Its `start_fn(.dh)` checks the peer's point with `ecc.verify` (`hal/ecc.zig`: canonical coordinates, then the hardware's point-verification mode) and refuses an off-curve point there, as the contract requires; today the check happens only inside `ecc.multiply`. The controller ABI hooks `controller_key` and `controller_dh` keep calling the one-shot functions, which need no job. Its `encrypt_fn` runs one ECB block on the C6 AES accelerator through `hal.aes.crypt` (TRM §19.4 block transform), not software AES. |
 | `port/espressif/esp/build.zig`, `port/espressif/esp/src/hal/radio/ble/smp_bond_test.zig` | `build.zig` drops its `ble_host_tests` artifact: the host's tests run from `drivers/`. `smp_bond_test.zig` stays in the ESP port: it is an NVS-backed integration test that imports the HAL's `nvs` module, so moving it would break the rule that `drivers/src/ble/` imports only `std` and `drivers.base`. It reaches the moved `smp_bond.zig` and `smp_crypto.zig` through a `drivers` module import, the form `build.zig` already uses for its host tests. |
 | `examples/espressif/esp/src/selftest_ble_smp.zig`, `selftest_coex_ble_peer.zig`, `ble_bench.zig` | The ESP examples that call `connect_address` or `connect_named`. They pass `ConnectionParameters.default`, which is today's parameter set, so their behavior does not change. `selftest_ble_smp.zig` also passes `ble.security_crypto` to `configure_security` and calls its `random_fn` with a null context; it gains a `ble.SecurityProvider` variable and passes that provider's interface instead. The new gate peer (`selftest_ble_gate_peer.zig`, below) creates its own `ble.SecurityProvider` the same way. |
 | `port/nordic/nrf5x/src/hal/radio/ble.zig` | `Ble`: the caller-owned handle (state, SDC pool, reply slot, entropy ring), `init` (MPSL), `enable` (SDC), `service`, `low_priority_stats`, `transport()`, HFCLK and temperature. One routing pointer `owner: ?*Ble`. |
 | `port/nordic/nrf5x/src/hal/radio/ble/hci_command.zig` | Pure: validate an HCI command packet, call the matching `sdc_hci_cmd_*` through a function table, encode Command Complete or Command Status. |
 | `port/nordic/nrf5x/src/hal/radio/ble/memory.zig` | Pure: comptime pool bound for the role configuration. |
 | `port/nordic/nrf5x/src/hal/radio/ble/entropy.zig` | The entropy pool (Entropy pool): `start`, the RNG interrupt handler that fills the ring, the foreground `take` with its deadline, which serves `rand_poll` and the provider's `random_fn`, and the non-blocking whole-draw take the key-pair job uses. The ring arithmetic is a pure function with host tests. |
-| `port/nordic/nrf5x/src/hal/radio/ble/crypto.zig` | `SMP_Crypto` for the nRF: randomness from the pool; the key-pair job's draw (non-blocking, with its own entropy deadline) and the DH job's point validation; one `p256_job.zig` unit per `step_fn`. Holds one job at a time in the caller-owned provider. `last_unit` (port-side, not part of `SMP_Crypto`) names the kind of unit the last `step_fn` ran (`draw` also when the draw found too few bytes), for the gate's wrapper. |
+| `port/nordic/nrf5x/src/hal/radio/ble/crypto.zig` | `SMP_Crypto` for the nRF: randomness from the pool; the key-pair job's draw (non-blocking, with its own entropy deadline) and the DH job's point validation; one `p256_job.zig` unit per `step_fn`; `encrypt_fn` through MPSL's `mpsl_ecb_block_encrypt_extended` on the ECB peripheral. Holds one job at a time in the caller-owned provider. `last_unit` (port-side, not part of `SMP_Crypto`) names the kind of unit the last `step_fn` ran (`draw` also when the draw found too few bytes), for the gate's wrapper. |
 | `port/nordic/nrf5x/src/hal/radio/ble/p256_job.zig` | Pure: the sliced, constant-time P-256 scalar multiplication built on `std.crypto.ecc.P256`'s public declarations, with host tests against `P256.mul` (P-256 is sliced). |
 | `port/nordic/nrf5x/src/hal/time.zig:time_ready`, `read_unchecked` | `time_ready` is pure: whether a `hal.time` call may proceed, from the BLE option and whether the RTC has started; the panic below is its false branch. `get_time_since_boot`, through which every public `hal.time` call reads the clock, checks it and then calls `read_unchecked`, the HAL-internal reader without the check, which the SWI5 handler uses (Execution context). |
 | `port/nordic/nrf5x/src/hal/rng.zig` | `fill` is a compile error in a BLE image: the RNG belongs to `entropy.zig` (Resource ownership). |
@@ -331,6 +331,31 @@ Planned layout; names bind the implementation unless a review changes this doc.
     worst gate step reads above 1 ms − 32 µs is split, by writing its formula as public `Fe`
     operations over two steps; that changes this unit table, not the interface. The self-test's
     figures are a lower bound on the gate's.
+  - **AES through the provider.** SMP's other functions are AES-128: AES-CMAC (RFC 4493) for f4,
+    f5, f6 and g2 (Core v6.2 Vol 3 Part H §2.2.5–§2.2.9) and one block for the RPA check `ah`
+    (§2.2.2). In software (`std.crypto`) one block took about 1 ms on the XIAO nRF52840 Sense
+    (ReleaseSmall, with and without MPSL running), f5 about 11 ms and f4, f6 and g2 about 5 ms
+    each, all in one Session step; the pairing gate saw exactly those sums as its longest gaps. One
+    block alone exceeds the slice budget, so slicing the software cannot meet it. The chips have AES
+    hardware, so the host uses it: `SMP_Crypto` gains `encrypt_fn`, one AES-128 block, key and
+    block big-endian as in FIPS-197, synchronous. `smp_crypto.zig` builds AES-CMAC on it (subkeys
+    from the encryption of the zero block, RFC 4493 §2.3), and `f4`, `f5`, `f6`, `g2`, `ah` and the
+    bond store's `load` take the provider. On the nRF the block runs on the ECB peripheral, which
+    MPSL owns; `mpsl.rst` gives access to it through `mpsl_ecb.h`, and `sdc_soc.h` allows no other
+    while the SDC is enabled. The provider calls `mpsl_ecb_block_encrypt_extended` (the
+    non-deprecated form) with no flags, so key, block and result are big-endian and the cleartext
+    is copied to RAM by MPSL. Like every MPSL call it runs in the foreground (`mpsl.rst`: MPSL APIs
+    only from non-preemptible threads). Through it one block read at most 31 µs, within one reading
+    quantum, and twelve back to back 153 µs (same board and build, MPSL running). The largest
+    function, f5, is 13 blocks with its three subkey blocks; the most a Session step runs is 25 blocks: an
+    initiator's f4 confirm check, f5 and its own DHKey Check (f6), or a responder's f5 and both
+    DHKey Checks when the initiator's arrived first, about
+    0.35 ms by the twelve-block figure, so the functions stay whole, one Session step each, inside
+    the slice budget; the gate's longest-step and longest-gap checks cover them. On the C6 the
+    provider runs the block on the AES accelerator through `hal.aes.crypt` in ECB mode (C6 TRM
+    §19.4, the CPU block transform). Bond lookup runs one block per stored bond that has an IRK.
+    `std.crypto`'s AES stays only in the host tests' deterministic provider, which checks the
+    CMAC against RFC 4493's examples and f4 to g2 and `ah` against the Core's Appendix D vectors.
   - **Driving it from the host.** `SMP_Crypto` gains `start_fn`, `step_fn` and `cancel_fn` in
     place of `key_pair_fn` and `dh_fn` (consumer trace below). The Session gains two states,
     `key_pair` and `dhkey`, in which its job runs, and a one-PDU hold (Design tables, Session
@@ -663,7 +688,7 @@ This is the Zig form of nrf-mpsl's `Peripherals` ownership struct.
 | RADIO | MPSL, or a timeslot owner | `hal.ieee802154` together with `hal.ble` is a compile error until coexistence lands. |
 | CLOCK, POWER_CLOCK | MPSL | `clocks.hfxo.*` and `clocks.lfclk.*` are compile errors. `usbd` requests the crystal with `hal.ble.hfclk_request()`, which calls `mpsl_clock_hfclk_src_request` (the non-deprecated form, `mpsl_clock.h`), and waits by polling `mpsl_clock_hfclk_src_is_running` with `service` in the loop, as nrf-mpsl does (`hfclk.rs`), for at most 14 ms (ten times the 1400 µs worst-case ramp, `mpsl_clock.h`); a negative return from the request or the deadline is `error.HfclkUnavailable` to `usbd`. The deadline is checked between `service` calls and a call in flight finishes, so the wait is bounded by 14 ms plus one `service` call (which can include a `rand_poll` wait). [usb-device.md](usb-device.md) gains this rule in the same PR; without BLE its "start HFXO before polling" rule is unchanged. |
 | TEMP | MPSL | `hal.temp` is a compile error. `hal.ble.temperature()` calls `mpsl_temperature_get`, which takes about 50 µs (`mpsl_temp.h`). |
-| ECB | MPSL | The host uses software AES (`std.crypto`). The vector resets (Vectors). |
+| ECB | MPSL | The host's AES blocks run on it through `mpsl_ecb_block_encrypt_extended`, the access `mpsl.rst` gives to ECB and the only one `sdc_soc.h` allows while the SDC is enabled (AES through the provider). The vector resets (Vectors). |
 | CCM, AAR | SDC | Not exposed by the HAL; stays that way. |
 | NVMC | SDC | `hal.nvmc` write and erase are compile errors (nrf-mpsl routes flash through timeslots, `flash.rs`). |
 | PPI 17–31 | SDC (19, 30 and 31 also MPSL) | `ppi.Channel` operations refuse 17–31. `ppi.Group.set_channels` refuses masks with bits 17–31. |
@@ -1746,6 +1771,7 @@ bound to a link.
 | provider `random_fn`, `start_fn(.key_pair)` | `CryptoFailed` (no entropy pool) | run; `random_fn` returns `CryptoFailed` past the entropy deadline | same | `CryptoFailed` (no entropy pool) | same as `mpsl_only` | unreachable |
 | provider `step_fn` on a key-pair job | unreachable (its start failed) | run: one unit; `CryptoFailed` past the draw deadline or after a second rejected candidate | same | unreachable | same as `mpsl_only` | unreachable |
 | provider `start_fn(.dh)`, `step_fn` on a DH job, `cancel_fn` | run (needs no entropy) | run | run | run | run | unreachable |
+| provider `encrypt_fn` | `CryptoFailed` (MPSL not initialized) | run: one ECB block through MPSL | same | `CryptoFailed` (MPSL not initialized) | same as `mpsl_only` | unreachable |
 | any of these from an interrupt handler | contract violation; unchecked | same | same | same | same | same |
 
 The `faulted` column is unreachable because `faulted` is not a phase any call can observe: once
@@ -1829,6 +1855,7 @@ poller; a whole P-256 job is not.
 | `hal.time` reading quantum | 32 µs: one RTC1 tick (1/32768 s, about 30.5 µs) plus the 1 µs floor of the tick-to-µs conversion (`time.zig:get_time_since_boot`). A difference of two readings can fall short of the true interval by up to this much, and a deadline can expire this much early | `time.zig`; [`DRIVER_DESIGN.md`](../../DRIVER_DESIGN.md) §5 | every check below that compares a reading with a limit: an upper limit L is checked as a reading of at most L − 32 µs, a lower limit as at least L + 32 µs; deadlines carry a margin far above it |
 | P-256 key pair / DH as one call | about 241 ms / 248 ms, worst over all of the self-test's repeats; key generation and DH as `std` runs them in one call, excluding the entropy wait (the pool is filled before each timed call), with MPSL not running | `selftest_p256`, XIAO nRF52840 Sense, ReleaseSmall, timed with `hal.time` | why P-256 is sliced |
 | Slice budget | 1 ms per `step_fn` call (one unit): half the 2 ms target; checked as a reading of at most 1 ms − 32 µs | design choice from the `service` row | unit sizes; the gate's longest-step check |
+| AES-128 block | software (`std.crypto`): about 1 ms per block, f5 about 11 ms, f4, f6 and g2 about 5 ms each; ECB through `mpsl_ecb_block_encrypt_extended`, MPSL running: one block reads at most 31 µs, twelve back to back 153 µs. The most a Session step runs is 25 blocks (f4, f5 and f6, or f5 and two f6) | bench diagnostics on the XIAO nRF52840 Sense, ReleaseSmall, timed with `hal.time` | why AES runs on the hardware; the slice budget |
 | Units per job | key pair 350 (351 after a rejected candidate), plus any draw steps that found too few bytes, which end by the draw deadline; DH 363 (unit table) | `p256_job.zig`; the scalar has 64 four-bit windows | the SMP timer row |
 | Worst time per unit kind, MPSL off | key-pair job: `draw` 61 µs, `add` 794, `dbl` 641, `invert` 489, `encode` 152; DH job: `table` 763 µs, `add` 824, `dbl` 641, `invert` 489, `encode` 153. Readings; the worst unit's true time is at most 856 µs, 144 µs inside the budget | `selftest_p256`, same board and build, worst over all repeats | slice budget; a lower bound on the gate's figures |
 | Worst time per unit kind, in the gate | reported per unit kind by the gate's wrapper; includes MPSL's preempting handlers, whose time per connection event is unpublished (unverified) | gate report | the split rule: a kind whose worst gate step reads above 1 ms − 32 µs is split |
@@ -1986,11 +2013,13 @@ block, `crypto.zig` on the nRF, and the host tests' deterministic provider.
 | `Host.poll`, through `Session.step` | `step_fn`: null while the job runs, else the key pair or the shared X | once per `poll` pass while a job runs |
 | `Session.erase_secrets` | `cancel_fn` | every end of the procedure while the Session is in `key_pair` or `dhkey`; never from its other states |
 | nonce for each confirm round | `random_fn` (16 bytes) | pairing |
+| `Session` confirm, DHKey and DHKey Check computations (`smp_crypto.zig` f4, f5, f6, g2, through AES-CMAC) | `encrypt_fn`, one call per AES block | phase 2, inside the Session step that needs the value |
+| bond store `load` (RPA check `ah`) | `encrypt_fn`, one block per stored bond with an IRK | LE Connection Complete (`Host` loading the peer's bond), `remove_bond` |
 
 - **Correlation:** a provider holds at most one job, and a Session starts a job only in a state
   with none, so `step_fn`'s result always belongs to the job the Session started; the result's
-  kind (key pair or shared X) matches the job's, which the Session asserts. `random_fn` is
-  synchronous.
+  kind (key pair or shared X) matches the job's, which the Session asserts. `random_fn` and
+  `encrypt_fn` are synchronous and hold no job.
 - **Buffer lifetime:** `random_fn` writes the caller's buffer before returning; `start_fn(.dh)`
   copies the private key and the peer's coordinates into the provider's job; key pairs and shared
   X return by value from the last `step_fn`. The provider wipes its job when the job ends, fails or
@@ -2003,6 +2032,11 @@ block, `crypto.zig` on the nRF, and the host tests' deterministic provider.
   a DH whose result is the identity fails in `step_fn` the same way. A failed key-pair start or step
   and a failed `random_fn` end the pairing with the error returned to its caller.
 - **Notification:** none; the consumer steps the job.
+- **AES errors:** `encrypt_fn` returns `CryptoFailed` where the block cannot run (nRF: MPSL not
+  initialized; C6: `hal.aes.crypt` timed out). In the Session it ends the pairing as a failed
+  `step_fn` does (Pairing Failed, Unspecified Reason; `CryptoFailed` to the caller). In `load` it
+  fails the load: the store's error set gains `CryptoFailed`, which the host treats as it treats
+  `StorageFailed` from `load` (an authenticated bond is then required).
 - **Argument rules:** `start_fn(.dh)` receives the peer's coordinates untrusted. The key-pair job
   never returns the Core v6.2 Vol 3 Part H §2.3.5.6.1 debug private key. Each key pair the consumer
   receives is used for one pairing attempt (§2.3.6). `step_fn` without a job is a contract
@@ -2014,13 +2048,16 @@ block, `crypto.zig` on the nRF, and the host tests' deterministic provider.
   job's draw does not wait for entropy; `random_fn` waits only for bytes the entropy pool lacks, up
   to the entropy deadline, and returns `CryptoFailed` past it (Entropy pool). The C6 provider keeps
   its job in the caller-owned `Provider` (Code map) and runs the ECC block's whole operation in
-  its first `step_fn`, as its one-shot calls do today; its ECC times are unmeasured.
+  its first `step_fn`, as its one-shot calls do today; its ECC times are unmeasured. `encrypt_fn` holds the foreground for one hardware block: on the
+  nRF at most 31 µs per call as read, about 13 µs back to back (timing table); on the C6
+  `hal.aes.crypt` runs the block inside a critical section, unmeasured.
 - **Unavailable:** the nRF provider's `random_fn` and `start_fn(.key_pair)` return `CryptoFailed`
   in `uninitialized` and `init_failed`, where the entropy pool was never started (Init order step
   7), rather than waiting on an RNG that is not running; the DH job needs no entropy and runs in
-  every phase.
+  every phase. Its `encrypt_fn` returns `CryptoFailed` in `uninitialized` and `init_failed`,
+  where MPSL is not initialized, and runs in every other phase.
 - **Same meaning across ports:** coordinates, scalars and the shared X are big-endian on both
-  providers; `CryptoFailed` means the same refusal.
+  providers, as are `encrypt_fn`'s key, block and result; `CryptoFailed` means the same refusal.
 
 ## Coexistence with the 802.15.4 driver
 
