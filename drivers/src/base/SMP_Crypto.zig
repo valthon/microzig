@@ -19,6 +19,7 @@ pub const Result = union(enum) {
 
 pub const VTable = struct {
     random_fn: *const fn (*anyopaque, []u8) Error!void,
+    encrypt_fn: *const fn (*anyopaque, key: *const [16]u8, block: *const [16]u8) Error![16]u8,
     start_fn: *const fn (*anyopaque, Job) Error!void,
     step_fn: *const fn (*anyopaque) Error!?Result,
     cancel_fn: *const fn (*anyopaque) void,
@@ -27,6 +28,12 @@ pub const VTable = struct {
 /// Fill the caller's buffer before returning.
 pub fn random(self: SMP_Crypto, out: []u8) Error!void {
     return self.vtable.random_fn(self.ptr, out);
+}
+
+/// Encrypt one AES-128 block synchronously. Key, block and result use
+/// FIPS-197 byte order. The provider wipes its staging before returning.
+pub fn encrypt(self: SMP_Crypto, key: *const [16]u8, block: *const [16]u8) Error![16]u8 {
+    return self.vtable.encrypt_fn(self.ptr, key, block);
 }
 
 /// Start with no job outstanding. Copies DH inputs and validates the peer's

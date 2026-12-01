@@ -465,8 +465,26 @@ const BoundedTransport = struct {
     }
 };
 
-fn exercise_provider(link: *const BoundedTransport) error{ CryptoFailed, Timeout }!void {
+fn exercise_provider(link: *const BoundedTransport) error{ CryptoFailed, AesMismatch, Timeout }!void {
     const crypto = radio.security_crypto();
+    const c = host.smp.crypto;
+    // FIPS-197 Appendix C.1 and Core v6.2 Vol 3 Part H Appendix D.
+    const ciphertext = try crypto.encrypt(&c.hex("000102030405060708090a0b0c0d0e0f"), &c.hex("00112233445566778899aabbccddeeff"));
+    const hash = try c.ah(crypto, c.hex("ec0234a357c8ad05341010a60a397d9b"), c.hex("708194"));
+    const keys = try c.f5(
+        crypto,
+        c.hex("ec0234a357c8ad05341010a60a397d9b99796b13b4f866f1868d34f373bfa698"),
+        c.hex("d5cb8454d177733effffb2ec712baeab"),
+        c.hex("a6e8e7cc25a75f6e216583f7ff3dc4cf"),
+        c.hex("0056123737bfce"),
+        c.hex("00a713702dcfc1"),
+    );
+    if (!c.equal(ciphertext, c.hex("69c4e0d86a7b0430d8cdb78070b4c55a")) or
+        !std.mem.eql(u8, &hash, &c.hex("0dfbaa")) or
+        !c.equal(keys.mac, c.hex("2965f176a1084a02fd3f6a20ce636e20")) or
+        !c.equal(keys.ltk, c.hex("6986791169d7cd23980522b594750a38")))
+        return error.AesMismatch;
+
     var nonce: [16]u8 = undefined;
     defer std.crypto.secureZero(u8, &nonce);
     try crypto.random(&nonce);

@@ -92,6 +92,8 @@ const Repetition = struct {
     jobs: std.EnumArray(JobKind, ?Job) = .initFill(null),
     active_job: ?JobKind = null,
     worst_step_us: u64 = 0,
+    worst_encrypt_us: u64 = 0,
+    encrypt_calls: usize = 0,
     held_opcodes: u16 = 0,
     peer_public_key_hold: ?bool = null,
     traffic: gate.Traffic = .{},
@@ -490,6 +492,7 @@ const BoundedTransport = struct {
 fn measured_crypto() Crypto {
     return .{ .ptr = &radio, .vtable = &.{
         .random_fn = random,
+        .encrypt_fn = encrypt,
         .start_fn = start,
         .step_fn = step,
         .cancel_fn = cancel,
@@ -498,6 +501,15 @@ fn measured_crypto() Crypto {
 
 fn random(_: *anyopaque, out: []u8) Crypto.Error!void {
     try radio.security_crypto().random(out);
+}
+
+fn encrypt(_: *anyopaque, key: *const [16]u8, block: *const [16]u8) Crypto.Error![16]u8 {
+    const began = clock_us();
+    defer {
+        repetition.worst_encrypt_us = @max(repetition.worst_encrypt_us, clock_us() - began);
+        repetition.encrypt_calls += 1;
+    }
+    return radio.security_crypto().encrypt(key, block);
 }
 
 fn start(_: *anyopaque, request: Crypto.Job) Crypto.Error!void {
@@ -597,6 +609,7 @@ fn report_repetition(role: Role, number: usize, passed: bool, result: ?host.Erro
         if (before) |s| s.pends else null, if (before) |s| s.longest_gap_us else null, confirm_held,
         key_held,                          repetition.held_opcodes,                    repetition.worst_step_us,
     });
+    append("BLE_GATE max_encrypt_us={d} encrypt_calls={d}\r\n", .{ repetition.worst_encrypt_us, repetition.encrypt_calls });
     for (std.enums.values(JobKind)) |kind| {
         const job = repetition.jobs.get(kind) orelse continue;
         append("BLE_GATE job={t} outcome={t} units={d} wall_us={?d} worst_unit_us", .{ kind, job.outcome, job.units, if (job.finished_us) |finished| finished - job.start_us else null });

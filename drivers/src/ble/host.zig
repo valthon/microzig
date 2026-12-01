@@ -354,13 +354,19 @@ pub const Host = struct {
         if (self.polling or self.commanding) return error.Busy;
         const config = self.security_config orelse return error.Unsupported;
         const store = config.store orelse return error.Unsupported;
-        try store.remove(peer);
+        // A store error leaves the cached key unconfirmed. A command that
+        // already carried it can still complete on this link.
+        errdefer if (self.security) |*security| {
+            security.bonded = false;
+        };
+        try store.remove(peer, config.crypto);
         if (self.security) |*security| {
-            if (try store.load(security.peer) == null) {
+            var remaining = (try store.load(security.peer, config.crypto)) orelse {
                 security.bonded = false;
-                // Do not erase a key while its encryption procedure is in flight.
-                // It is discarded with the Session on disconnect.
-            }
+                return;
+            };
+            defer std.crypto.secureZero(u8, std.mem.asBytes(&remaining));
+            security.bonded = security.bonded and smp.crypto.equal(remaining.ltk, security.derived.ltk);
         }
     }
     fn queue_encryption(self: *Host) void {
@@ -398,10 +404,11 @@ pub const Host = struct {
         const s = if (self.security) |*session| session else return;
         if (!s.save_bond) return;
         s.save_bond = false;
+        s.bonded = false;
         const store = s.config.store orelse return error.StorageFailed;
         var bond = s.bond();
         defer std.crypto.secureZero(u8, std.mem.asBytes(&bond));
-        try store.save(bond);
+        try store.save(bond, s.config.crypto);
         s.bonded = true;
     }
 
@@ -448,10 +455,10 @@ pub const Host = struct {
         defer std.crypto.secureZero(u8, &parameters);
         write16(&parameters, handle);
         const enable = queued.request == .enable_encryption;
-        const key = if (self.security) |*s| key: {
-            const cached = s.bonded and (s.state == .idle or s.state == .complete or
-                (!s.central and s.state == .response));
-            if (s.state == .encryption or cached) break :key &s.derived.ltk;
+        const session = if (self.security) |*s| s else null;
+        const cached = if (session) |s| s.cached_key_eligible() else false;
+        const key = if (session) |s| key: {
+            if (cached or s.state == .encryption) break :key &s.derived.ltk;
             break :key null;
         } else null;
         if (enable and key == null) {
@@ -476,8 +483,10 @@ pub const Host = struct {
             });
             return;
         }
-        if (try self.send_command(opcode, parameters[0..len], .{ .security = .{ .epoch = queued.epoch } }, .none))
+        if (try self.send_command(opcode, parameters[0..len], .{ .security = .{ .epoch = queued.epoch } }, .none)) {
+            if (cached and opcode != 0x201b) session.?.cached_encryption_submitted = true;
             self.security_command = null;
+        }
     }
 
     fn sync_server(self: *Host) void {
@@ -981,12 +990,17 @@ pub const Host = struct {
                 self.command_slot = .free;
                 if (owned.epoch != self.connection_epoch) return;
                 self.last_hci_status = status;
-                if (status != 0) self.owe_security(.{
-                    .epoch = owned.epoch,
-                    .err = error.CommandFailed,
-                    .state = .undrained,
-                    .enable_encryption = opcode == 0x2019,
-                }) else if (opcode == 0x201b) self.negative_ltk_replies +%= 1;
+                if (status != 0) {
+                    if (opcode != 0x201b) {
+                        if (self.security) |*s| s.cached_encryption_submitted = false;
+                    }
+                    self.owe_security(.{
+                        .epoch = owned.epoch,
+                        .err = error.CommandFailed,
+                        .state = .undrained,
+                        .enable_encryption = opcode == 0x2019,
+                    });
+                } else if (opcode == 0x201b) self.negative_ltk_replies +%= 1;
             },
         }
     }
@@ -1153,7 +1167,7 @@ pub const Host = struct {
         self.security = smp.Session.init(config, central, self.local_address, peer);
         const security = &self.security.?;
         const store = config.store orelse return;
-        const loaded = store.load(peer) catch |err| {
+        const loaded = store.load(peer, config.crypto) catch |err| {
             // A missed authenticated bond must not allow Just Works pairing.
             security.config.require_authenticated = true;
             return err;
@@ -2287,6 +2301,9 @@ const UnusedCrypto = struct {
     fn random(_: *anyopaque, _: []u8) SMP_Crypto.Error!void {
         return error.CryptoFailed;
     }
+    fn encrypt(_: *anyopaque, _: *const [16]u8, _: *const [16]u8) SMP_Crypto.Error![16]u8 {
+        return error.CryptoFailed;
+    }
     fn start(_: *anyopaque, _: SMP_Crypto.Job) SMP_Crypto.Error!void {
         return error.CryptoFailed;
     }
@@ -2298,6 +2315,7 @@ const UnusedCrypto = struct {
     }
     const config: smp.Config = .{ .crypto = .{ .ptr = &context, .vtable = &.{
         .random_fn = random,
+        .encrypt_fn = encrypt,
         .start_fn = start,
         .step_fn = step,
         .cancel_fn = cancel,
@@ -2495,19 +2513,32 @@ test "address connection preserves selected wire address and exact address type"
 
 const FailingStore = struct {
     fail_load: bool = false,
+    loaded: ?smp.bonds.Bond = null,
     allow_save: bool = false,
     saves: u32 = 0,
-    fn load(context: *anyopaque, _: smp.crypto.Address) smp.bonds.Error!?smp.bonds.Bond {
-        const self: *FailingStore = @ptrCast(@alignCast(context));
-        if (self.fail_load) return error.StorageFailed;
-        return null;
+    fail_remove: bool = false,
+    aes_failure: bool = false,
+
+    fn fail(self: *FailingStore, provider: SMP_Crypto) smp.bonds.Error!void {
+        if (!self.aes_failure) return error.StorageFailed;
+        _ = try provider.encrypt(&@as([16]u8, @splat(0)), &@as([16]u8, @splat(0)));
+        return error.StorageFailed;
     }
-    fn save(context: *anyopaque, _: smp.bonds.Bond) smp.bonds.Error!void {
+
+    fn load(context: *anyopaque, _: smp.crypto.Address, provider: SMP_Crypto) smp.bonds.Error!?smp.bonds.Bond {
+        const self: *FailingStore = @ptrCast(@alignCast(context));
+        if (self.fail_load) try self.fail(provider);
+        return self.loaded;
+    }
+    fn save(context: *anyopaque, _: smp.bonds.Bond, provider: SMP_Crypto) smp.bonds.Error!void {
         const self: *FailingStore = @ptrCast(@alignCast(context));
         self.saves += 1;
-        if (!self.allow_save) return error.StorageFailed;
+        if (!self.allow_save) try self.fail(provider);
     }
-    fn remove(_: *anyopaque, _: smp.crypto.Address) smp.bonds.Error!void {}
+    fn remove(context: *anyopaque, _: smp.crypto.Address, provider: SMP_Crypto) smp.bonds.Error!void {
+        const self: *FailingStore = @ptrCast(@alignCast(context));
+        if (self.fail_remove) try self.fail(provider);
+    }
     fn config(self: *FailingStore) smp.Config {
         var result = UnusedCrypto.config;
         result.store = .{ .context = self, .load_fn = load, .save_fn = save, .remove_fn = remove };
@@ -2515,44 +2546,51 @@ const FailingStore = struct {
     }
 };
 test "a failed bond save is reported once and never stalls packet processing" {
-    var store: FailingStore = .{};
-    var fixture: Fixture = .{ .capture_only = true };
-    var host = Host.init(fixture.transport());
-    host.connection = 7;
-    host.server = try gatt.Server.init("secure");
-    host.security = smp.Session.init(store.config(), false, @splat(0), test_bond.peer);
-    try std.testing.expect(host.security.?.restore(test_bond));
-    try host.security.?.encryption_changed(true, 0);
-    host.security.?.bonded = false;
-    host.security.?.save_bond = true;
-    try fixture.enqueue(.event, &.{ 0x11, 0 });
-    try fixture.enqueue(.event, &.{ 5, 4, 0, 7, 0, 0x13 });
-    try std.testing.expectError(error.StorageFailed, host.poll(1));
-    try std.testing.expectEqual(@as(u32, 1), store.saves);
-    try std.testing.expect(host.server.?.encrypted and host.server.?.authenticated);
-    try std.testing.expect(!host.security.?.bonded);
-    try host.poll(1); // The queued disconnect is consumed on the next poll.
-    try std.testing.expectEqual(@as(?u16, null), host.connection);
-    try std.testing.expectEqual(@as(?u8, 0x13), host.disconnect_reason);
-    try std.testing.expectEqual(@as(u32, 1), store.saves);
+    for ([_]smp.bonds.Error{ error.StorageFailed, error.CryptoFailed }) |err| {
+        var store: FailingStore = .{ .aes_failure = err == error.CryptoFailed };
+        var fixture: Fixture = .{ .capture_only = true };
+        var host = Host.init(fixture.transport());
+        host.connection = 7;
+        host.server = try gatt.Server.init("secure");
+        host.security = smp.Session.init(store.config(), false, @splat(0), test_bond.peer);
+        try std.testing.expect(host.security.?.restore(test_bond));
+        try host.security.?.encryption_changed(true, 0);
+        host.security.?.save_bond = true;
+        try fixture.enqueue(.event, &.{ 0x11, 0 });
+        try fixture.enqueue(.event, &.{ 5, 4, 0, 7, 0, 0x13 });
+        try std.testing.expectError(err, host.poll(1));
+        try std.testing.expectEqual(@as(u32, 1), store.saves);
+        try std.testing.expect(host.server.?.encrypted and host.server.?.authenticated);
+        try std.testing.expect(!host.security.?.bonded);
+        try host.poll(1); // The queued disconnect is consumed on the next poll.
+        try std.testing.expectEqual(@as(?u16, null), host.connection);
+        try std.testing.expectEqual(@as(?u8, 0x13), host.disconnect_reason);
+        try std.testing.expectEqual(@as(u32, 1), store.saves);
+    }
 }
 test "an unreadable bond store fails the connection's pairing policy closed" {
-    var store: FailingStore = .{ .fail_load = true };
-    var fixture: Fixture = .{ .capture_only = true };
-    var host = Host.init(fixture.transport());
-    try host.configure_security(store.config());
-    host.server = try gatt.Server.init("secure");
-    host.server.?.subscribed = true;
-    // LE Connection Complete as peripheral (role 1) from a public address.
-    try std.testing.expectError(error.StorageFailed, host.event(&.{ 0x3e, 19, 1, 0, 7, 0, 1, 0, 1, 2, 3, 4, 5, 6, 24, 0, 0, 0, 0, 1, 0 }));
-    try std.testing.expectEqual(@as(?u16, 7), host.connection);
-    try std.testing.expect(!host.server.?.subscribed);
-    const security = &host.security.?;
-    try std.testing.expect(security.config.require_authenticated and !security.bonded);
-    // A Just Works Pairing Request is refused rather than accepted in RAM.
-    try host.acl(&.{ 7, 0x20, 11, 0, 7, 0, 6, 0, 1, 3, 0, 8, 16, 0, 0 });
-    try std.testing.expectEqual(smp.State.failed, security.state);
-    try std.testing.expectEqual(@as(?u8, 3), security.failure);
+    for ([_]smp.bonds.Error{ error.StorageFailed, error.CryptoFailed }) |err| {
+        var store: FailingStore = .{ .fail_load = true, .aes_failure = err == error.CryptoFailed };
+        var fixture: Fixture = .{ .capture_only = true };
+        var host = Host.init(fixture.transport());
+        try host.configure_security(store.config());
+        host.server = try gatt.Server.init("secure");
+        host.server.?.subscribed = true;
+        // LE Connection Complete as peripheral (role 1) from a public address.
+        try std.testing.expectError(err, host.event(&.{ 0x3e, 19, 1, 0, 7, 0, 1, 0, 1, 2, 3, 4, 5, 6, 24, 0, 0, 0, 0, 1, 0 }));
+        try std.testing.expectEqual(@as(?u16, 7), host.connection);
+        try std.testing.expect(!host.server.?.subscribed);
+        const security = &host.security.?;
+        try std.testing.expect(security.config.require_authenticated and !security.bonded);
+        try fixture.enqueue(.event, &test_ltk);
+        try host.poll(0);
+        try host.poll(0);
+        try std.testing.expectEqualSlices(u16, &.{0x201b}, fixture.command_trace[0..fixture.commands]);
+        // A Just Works Pairing Request is refused rather than accepted in RAM.
+        try host.acl(&.{ 7, 0x20, 11, 0, 7, 0, 6, 0, 1, 3, 0, 8, 16, 0, 0 });
+        try std.testing.expectEqual(smp.State.failed, security.state);
+        try std.testing.expectEqual(@as(?u8, 3), security.failure);
+    }
 }
 test "a stale LTK Request does not hold back queued SMP PDUs" {
     var fixture: Fixture = .{ .capture_only = true };
@@ -4961,38 +4999,40 @@ test "host: a link that ends before any outer or procedure pass discards its pen
 }
 
 test "host: a bond store error in a procedure pass of notify, write without response, an ATT exchange, connect and disconnect is owed as a final outcome, the call carries on, and the next poll or secure reports it once" {
-    const Wait = enum { notify, write, att, connect, disconnect };
-    for (std.enums.values(Wait)) |wait_kind| {
-        var fixture: Fixture = .{ .capture_only = true, .capture_ack = false };
-        var store: FailingStore = .{};
-        var host = try host_with_pending_bond(&fixture, &store);
-        // Drive the connect wait with a peripheral link already installed.
-        if (wait_kind == .connect) {
-            try fixture.enqueue(.event, &.{ 0xff, 0 });
-            try host.wait(fixture.clock_ms + 10);
-        } else if (wait_kind == .disconnect) {
-            fixture.on_command = disconnection_reply;
-            try std.testing.expectError(error.Timeout, host.disconnect());
-        } else {
-            try fixture.enqueue(.event, &test_credit);
-            switch (wait_kind) {
-                .notify => try std.testing.expect(try host.notify()),
-                .write => try host.write(1, "x", true),
-                .att => {
-                    try fixture.acl_response(&.{0x13}, false);
-                    try host.write(1, "x", false);
-                },
-                else => unreachable,
+    for ([_]smp.bonds.Error{ error.StorageFailed, error.CryptoFailed }) |err| {
+        const Wait = enum { notify, write, att, connect, disconnect };
+        for (std.enums.values(Wait)) |wait_kind| {
+            var fixture: Fixture = .{ .capture_only = true, .capture_ack = false };
+            var store: FailingStore = .{ .aes_failure = err == error.CryptoFailed };
+            var host = try host_with_pending_bond(&fixture, &store);
+            // Drive the connect wait with a peripheral link already installed.
+            if (wait_kind == .connect) {
+                try fixture.enqueue(.event, &.{ 0xff, 0 });
+                try host.wait(fixture.clock_ms + 10);
+            } else if (wait_kind == .disconnect) {
+                fixture.on_command = disconnection_reply;
+                try std.testing.expectError(error.Timeout, host.disconnect());
+            } else {
+                try fixture.enqueue(.event, &test_credit);
+                switch (wait_kind) {
+                    .notify => try std.testing.expect(try host.notify()),
+                    .write => try host.write(1, "x", true),
+                    .att => {
+                        try fixture.acl_response(&.{0x13}, false);
+                        try host.write(1, "x", false);
+                    },
+                    else => unreachable,
+                }
             }
+            try std.testing.expectEqual(@as(u32, 1), store.saves);
+            try std.testing.expectEqual(@as(usize, if (wait_kind == .att or wait_kind == .disconnect) 2 else 1), fixture.delivered);
+            try std.testing.expect(host.security_outcome.?.state == .final);
+            if (wait_kind == .att) {
+                try std.testing.expectError(err, host.secure());
+            } else try std.testing.expectError(err, host.poll(0));
+            try std.testing.expectError(error.Timeout, host.poll(0));
+            try std.testing.expectEqual(@as(u32, 1), store.saves);
         }
-        try std.testing.expectEqual(@as(u32, 1), store.saves);
-        try std.testing.expectEqual(@as(usize, if (wait_kind == .att or wait_kind == .disconnect) 2 else 1), fixture.delivered);
-        try std.testing.expect(host.security_outcome.?.state == .final);
-        if (wait_kind == .att) {
-            try std.testing.expectError(error.StorageFailed, host.secure());
-        } else try std.testing.expectError(error.StorageFailed, host.poll(0));
-        try std.testing.expectError(error.Timeout, host.poll(0));
-        try std.testing.expectEqual(@as(u32, 1), store.saves);
     }
 }
 
@@ -5011,6 +5051,72 @@ test "host: remove_bond with LE Enable Encryption queued ends it with SecurityFa
     try std.testing.expect(host.security_command == null and host.security.?.state == .failed);
     try std.testing.expectEqual(@as(usize, 0), fixture.commands);
     try std.testing.expectEqual(@as(usize, 1), fixture.delivered);
+}
+
+test "host: remove_bond returns store errors and bars queued commands from using the cached key" {
+    const cases = [_]FailingStore{
+        .{ .fail_remove = true, .aes_failure = true },
+        .{ .fail_load = true, .aes_failure = true },
+        .{ .fail_load = true },
+    };
+    for (cases) |failure| {
+        for ([_]bool{ false, true }) |central| {
+            var fixture: Fixture = .{};
+            var store = failure;
+            var host = try init_bonded_host(&fixture, central);
+            host.security_config = store.config();
+            host.security.?.peer = .{ 1, 0x70, 0x81, 0x94, 0x0d, 0xfb, 0xaa };
+            host.command_credits = 0;
+            if (central) try host.start_security() else try host.event(&test_ltk);
+            const expected = if (failure.aes_failure) error.CryptoFailed else error.StorageFailed;
+            try std.testing.expectError(expected, host.remove_bond(test_bond.identity));
+            try std.testing.expect(!host.security.?.bonded and host.security.?.config.require_authenticated);
+            try fixture.enqueue(.event, &nop);
+            try host.poll(0);
+            if (central) {
+                try std.testing.expectError(error.SecurityFailed, host.poll(0));
+                try std.testing.expectEqual(0, fixture.commands);
+            } else {
+                try host.poll(0);
+                try std.testing.expectEqualSlices(u16, &.{0x201b}, fixture.command_trace[0..fixture.commands]);
+            }
+        }
+    }
+}
+
+test "host: remove_bond followed by a failed reload lets submitted key commands complete" {
+    for ([_]bool{ false, true }) |central| {
+        var fixture: Fixture = .{ .encryption_status = 0 };
+        var store: FailingStore = .{ .fail_load = true, .aes_failure = true };
+        var host = try init_bonded_host(&fixture, central);
+        host.security_config = store.config();
+        if (central) {
+            try host.start_security();
+        } else {
+            try host.event(&test_ltk);
+            try host.service_security();
+        }
+        try std.testing.expect(host.command_slot == .submitted);
+        try std.testing.expectError(error.CryptoFailed, host.remove_bond(test_bond.identity));
+        try std.testing.expect(!host.security.?.bonded);
+        try host.poll(0); // HCI status or completion precedes the encryption event.
+        try std.testing.expect(host.command_slot == .free);
+        try host.poll(0);
+        try std.testing.expect(host.security.?.encrypted and host.security.?.authenticated and !host.security.?.bonded);
+        try std.testing.expectEqual(1, fixture.commands);
+    }
+}
+
+test "host: remove_bond retains the cached key only if the reload returns that key" {
+    for ([_]bool{ false, true }) |same_key| {
+        var fixture: Fixture = .{};
+        var store: FailingStore = .{ .loaded = test_bond };
+        if (!same_key) store.loaded.?.ltk[0] ^= 1;
+        var host = try init_bonded_host(&fixture, true);
+        host.security_config = store.config();
+        try host.remove_bond(test_bond.identity);
+        try std.testing.expectEqual(same_key, host.security.?.bonded);
+    }
 }
 
 fn pairing_job(fixture: *Fixture, provider: *smp.TestCrypto) !Host {

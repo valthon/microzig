@@ -1,6 +1,7 @@
 //! Versioned bond records in an application-owned hal.nvs namespace, opened
 //! read_write_purge. One atomic blob holds eight peers, including their IRKs.
 const std = @import("std");
+const SMP_Crypto = @import("../base/SMP_Crypto.zig");
 const crypto = @import("smp_crypto.zig");
 pub const Bond = struct {
     peer: crypto.Address,
@@ -9,20 +10,20 @@ pub const Bond = struct {
     identity: crypto.Address,
     authenticated: bool,
 };
-pub const Error = error{StorageFailed};
+pub const Error = error{ StorageFailed, CryptoFailed };
 pub const Store = struct {
     context: *anyopaque,
-    load_fn: *const fn (*anyopaque, crypto.Address) Error!?Bond,
-    save_fn: *const fn (*anyopaque, Bond) Error!void,
-    remove_fn: *const fn (*anyopaque, crypto.Address) Error!void,
-    pub fn load(self: Store, peer: crypto.Address) Error!?Bond {
-        return self.load_fn(self.context, peer);
+    load_fn: *const fn (*anyopaque, crypto.Address, SMP_Crypto) Error!?Bond,
+    save_fn: *const fn (*anyopaque, Bond, SMP_Crypto) Error!void,
+    remove_fn: *const fn (*anyopaque, crypto.Address, SMP_Crypto) Error!void,
+    pub fn load(self: Store, peer: crypto.Address, provider: SMP_Crypto) Error!?Bond {
+        return self.load_fn(self.context, peer, provider);
     }
-    pub fn save(self: Store, bond: Bond) Error!void {
-        return self.save_fn(self.context, bond);
+    pub fn save(self: Store, bond: Bond, provider: SMP_Crypto) Error!void {
+        return self.save_fn(self.context, bond, provider);
     }
-    pub fn remove(self: Store, peer: crypto.Address) Error!void {
-        return self.remove_fn(self.context, peer);
+    pub fn remove(self: Store, peer: crypto.Address, provider: SMP_Crypto) Error!void {
+        return self.remove_fn(self.context, peer, provider);
     }
 };
 /// Adapter owns a copy of the NVS handle; its storage/flash and this adapter
@@ -53,14 +54,14 @@ pub fn Nvs(comptime Handle: type) type {
         fn decode(bytes: *const [record_size]u8) Bond {
             return .{ .peer = bytes[2..9].*, .authenticated = bytes[1] == 1, .ltk = bytes[9..25].*, .identity = bytes[25..32].*, .irk = bytes[32..48].* };
         }
-        fn matches(bond: Bond, peer: crypto.Address) bool {
+        fn matches(bond: Bond, peer: crypto.Address, provider: SMP_Crypto) Error!bool {
             if (std.mem.eql(u8, &bond.peer, &peer) or std.mem.eql(u8, &bond.identity, &peer)) return true;
             // Core Vol 3 Part H §2.2.2: RPA = prand || ah(IRK, prand).
             return peer[0] == 1 and peer[1] & 0xc0 == 0x40 and
                 !std.mem.allEqual(u8, &bond.irk, 0) and
-                std.mem.eql(u8, &crypto.ah(bond.irk, peer[1..4].*), peer[4..7]);
+                std.mem.eql(u8, &(try crypto.ah(provider, bond.irk, peer[1..4].*)), peer[4..7]);
         }
-        fn load(ctx: *anyopaque, peer: crypto.Address) Error!?Bond {
+        fn load(ctx: *anyopaque, peer: crypto.Address, provider: SMP_Crypto) Error!?Bond {
             const self: *Self = @ptrCast(@alignCast(ctx));
             var table = try self.read();
             defer std.crypto.secureZero(u8, &table);
@@ -68,11 +69,11 @@ pub fn Nvs(comptime Handle: type) type {
                 const record = table[i * record_size ..][0..record_size];
                 if (record[0] == 0) continue;
                 const bond = decode(record);
-                if (matches(bond, peer)) return bond;
+                if (try matches(bond, peer, provider)) return bond;
             }
             return null;
         }
-        fn save(ctx: *anyopaque, bond: Bond) Error!void {
+        fn save(ctx: *anyopaque, bond: Bond, provider: SMP_Crypto) Error!void {
             const self: *Self = @ptrCast(@alignCast(ctx));
             var table = try self.read();
             defer std.crypto.secureZero(u8, &table);
@@ -92,7 +93,7 @@ pub fn Nvs(comptime Handle: type) type {
                     continue;
                 }
                 const old = decode(record);
-                if (!matches(old, bond.peer) and !matches(old, bond.identity)) continue;
+                if (!try matches(old, bond.peer, provider) and !try matches(old, bond.identity, provider)) continue;
                 if (old.authenticated) {
                     if (!bond.authenticated) return error.StorageFailed;
                     if (authenticated_match) return error.StorageFailed;
@@ -105,14 +106,14 @@ pub fn Nvs(comptime Handle: type) type {
             self.handle.set_blob("bonds_v1", &table) catch return error.StorageFailed;
             self.handle.commit() catch return error.StorageFailed;
         }
-        fn remove(ctx: *anyopaque, peer: crypto.Address) Error!void {
+        fn remove(ctx: *anyopaque, peer: crypto.Address, provider: SMP_Crypto) Error!void {
             const self: *Self = @ptrCast(@alignCast(ctx));
             var table = try self.read();
             defer std.crypto.secureZero(u8, &table);
             var changed = false;
             for (0..8) |i| {
                 const record = table[i * record_size ..][0..record_size];
-                if (record[0] == 0 or !matches(decode(record), peer)) continue;
+                if (record[0] == 0 or !try matches(decode(record), peer, provider)) continue;
                 @memset(record, 0);
                 changed = true;
             }

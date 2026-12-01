@@ -1,6 +1,7 @@
-//! C6 P-256 adapter. Hardware verifies curve membership before multiplication.
+//! C6 AES and P-256 adapter. Hardware verifies curve membership before multiplication.
 //! Scalars/points are big endian in hal.ecc; SMP encoding is handled separately.
 const std = @import("std");
+const aes = @import("../../aes.zig");
 const ecc = @import("../../ecc.zig");
 const osi = @import("../osi.zig");
 const SMP_Crypto = @import("microzig").drivers.base.SMP_Crypto;
@@ -11,6 +12,7 @@ pub const Provider = struct {
     pub fn interface(self: *Provider) SMP_Crypto {
         return .{ .ptr = self, .vtable = &.{
             .random_fn = fill_random,
+            .encrypt_fn = encrypt,
             .start_fn = start,
             .step_fn = step,
             .cancel_fn = cancel,
@@ -18,6 +20,17 @@ pub const Provider = struct {
     }
     fn fill_random(_: *anyopaque, out: []u8) SMP_Crypto.Error!void {
         random(out);
+    }
+    fn encrypt(_: *anyopaque, key: *const [16]u8, block: *const [16]u8) SMP_Crypto.Error![16]u8 {
+        var staging = struct { key: [16]u8, block: [16]u8, result: [16]u8 }{
+            .key = key.*,
+            .block = block.*,
+            .result = undefined,
+        };
+        defer std.crypto.secureZero(u8, std.mem.asBytes(&staging));
+        var iv: [16]u8 = @splat(0);
+        aes.crypt(&staging.key, .ecb, .encrypt, &iv, &staging.block, &staging.result) catch return error.CryptoFailed;
+        return staging.result;
     }
     fn start(ctx: *anyopaque, job: SMP_Crypto.Job) SMP_Crypto.Error!void {
         const self: *Provider = @ptrCast(@alignCast(ctx));

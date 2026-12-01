@@ -1,13 +1,26 @@
-//! Foreground SMP crypto jobs for the nRF52840.
+//! Foreground SMP crypto for the nRF52840.
 const std = @import("std");
 const SMP_Crypto = @import("microzig").drivers.base.SMP_Crypto;
 const entropy = @import("entropy.zig");
 const p256 = @import("p256_job.zig");
 
 pub const Unit = p256.Unit;
-pub const Provider = ProviderWith(entropy.Pool);
+/// The standalone P-256 self-test runs with MPSL off.
+pub const P256Provider = ProviderWith(entropy.Pool, null);
 
-fn ProviderWith(comptime Pool: type) type {
+const Block = [16]u8;
+const EncryptBlock = fn (*const Block, *const Block, *Block) void;
+
+pub fn MpslProvider(comptime bindings: type) type {
+    return ProviderWith(entropy.Pool, struct {
+        fn encrypt(key: *const Block, cleartext: *const Block, ciphertext: *Block) void {
+            // nrfxlib mpsl_ecb.h: use local RAM and retain the default big-endian order.
+            bindings.mpsl_ecb_block_encrypt_extended(key, cleartext, ciphertext, bindings.MPSL_ECB_CLEARTEXT_IN_LOCAL_RAM);
+        }
+    }.encrypt);
+}
+
+fn ProviderWith(comptime Pool: type, comptime encrypt_block: ?*const EncryptBlock) type {
     return struct {
         const Self = @This();
         const Job = struct {
@@ -17,7 +30,7 @@ fn ProviderWith(comptime Pool: type) type {
         };
 
         /// The BLE owner makes the pool available after successful init (step 8).
-        /// A null pool refuses randomness and key-pair starts. DH needs no pool.
+        /// A null pool marks MPSL unavailable. DH can still run in software.
         pool: ?*Pool = null,
         job: Job = undefined,
         active: bool = false,
@@ -26,6 +39,7 @@ fn ProviderWith(comptime Pool: type) type {
         pub fn interface(self: *Self) SMP_Crypto {
             return .{ .ptr = self, .vtable = &.{
                 .random_fn = random,
+                .encrypt_fn = encrypt,
                 .start_fn = start,
                 .step_fn = step,
                 .cancel_fn = cancel,
@@ -41,6 +55,20 @@ fn ProviderWith(comptime Pool: type) type {
             const self: *Self = @ptrCast(@alignCast(ctx));
             const pool = self.pool orelse return error.CryptoFailed;
             pool.take(out) catch return error.CryptoFailed;
+        }
+
+        fn encrypt(ctx: *anyopaque, key: *const Block, block: *const Block) SMP_Crypto.Error!Block {
+            const run = encrypt_block orelse return error.CryptoFailed;
+            const self: *Self = @ptrCast(@alignCast(ctx));
+            if (self.pool == null) return error.CryptoFailed;
+            var staging = struct { key: Block, block: Block, result: Block }{
+                .key = key.*,
+                .block = block.*,
+                .result = undefined,
+            };
+            defer std.crypto.secureZero(u8, std.mem.asBytes(&staging));
+            run(&staging.key, &staging.block, &staging.result);
+            return staging.result;
         }
 
         fn start(ctx: *anyopaque, request: SMP_Crypto.Job) SMP_Crypto.Error!void {
@@ -106,7 +134,11 @@ fn ProviderWith(comptime Pool: type) type {
     };
 }
 
-pub const TestProvider = ProviderWith(entropy.TestPool);
+pub const TestProvider = ProviderWith(entropy.TestPool, test_encrypt);
+
+fn test_encrypt(key: *const Block, block: *const Block, out: *Block) void {
+    for (out, key, block) |*byte, k, b| byte.* = k ^ b;
+}
 const P256 = std.crypto.ecc.P256;
 const base_point: SMP_Crypto.Point = .{
     .x = P256.basePoint.x.toBytes(.big),

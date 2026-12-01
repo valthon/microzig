@@ -8,11 +8,11 @@ const harness = @import("harness.zig");
 const P256 = std.crypto.ecc.P256;
 const crypto = @import("nrf_ble_crypto");
 const SMP_Crypto = microzig.drivers.base.SMP_Crypto;
-const Pool = @typeInfo(@typeInfo(@FieldType(crypto.Provider, "pool")).optional.child).pointer.child;
+const Pool = @typeInfo(@typeInfo(@FieldType(crypto.P256Provider, "pool")).optional.child).pointer.child;
 const Unit = crypto.Unit;
 
 var pool: Pool = .{};
-var provider: crypto.Provider = .{ .pool = &pool };
+var provider: crypto.P256Provider = .{ .pool = &pool };
 
 pub const microzig_options: microzig.Options = .{ .interrupts = .{ .RNG = .{ .c = rng_interrupt } } };
 
