@@ -532,7 +532,8 @@ Planned layout; names bind the implementation unless a review changes this doc.
     the handler for as long as the line is enabled and starves the foreground. Nothing in a BLE
     image wants a POWER event interrupt (`usbd` polls `USBREGSTATUS`), so `Ble.init` clears
     every POWER interrupt enable (`POWER.INTENCLR`; nRF52840 PS v1.11, POWER registers) before
-    `mpsl_init` enables the line. Measured on hardware: the XIAO nRF52840 Sense's UF2 bootloader
+    `mpsl_init` enables the line. POWER and CLOCK share that register block, so the write sets
+    only the POWER event bits and leaves the CLOCK enables, which MPSL owns. Measured on hardware: the XIAO nRF52840 Sense's UF2 bootloader
     leaves USBDETECTED, USBREMOVED and USBPWRRDY enabled, and without the clear the foreground
     stopped at the first USB power event;
   - SWI5_EGU5 → the signal handler;
