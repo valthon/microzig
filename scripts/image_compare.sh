@@ -1,0 +1,156 @@
+#!/usr/bin/env bash
+set -euo pipefail
+shopt -s dotglob globstar nullglob
+export LC_ALL=C
+
+fail() {
+    printf 'image_compare: %s\n' "$*" >&2
+    exit 1
+}
+
+if (( $# != 2 )); then
+    fail "usage: $0 BASE HEAD"
+fi
+
+repo=$(git -C "$(dirname -- "${BASH_SOURCE[0]}")" rev-parse --show-toplevel)
+base=$(git -C "$repo" rev-parse --verify --end-of-options "$1^{commit}")
+head=$(git -C "$repo" rev-parse --verify --end-of-options "$2^{commit}")
+[[ "$base" != "$head" ]] || fail "BASE and HEAD resolve to the same commit ($base)"
+zig=$(command -v "${ZIG:-zig}") || fail "Zig executable not found"
+# Keep the name of a shim symlink while making relative paths usable after cd.
+[[ "$zig" == /* ]] || zig=$PWD/$zig
+objcopy=$(command -v "${LLVM_OBJCOPY:-llvm-objcopy}") || fail "llvm-objcopy not found (set LLVM_OBJCOPY)"
+[[ "$objcopy" == /* ]] || objcopy=$PWD/$objcopy
+
+# Patterns match installed image stems. ESP names carry a chip or board prefix.
+declare -Ar excluded=(
+    ["^xiao_nrf52840_sense_selftest_ieee802154$"]='IEEE 802.15.4 radio self-test'
+    ["^xiao_nrf52840_sense_selftest_ieee802154_passive$"]='IEEE 802.15.4 passive radio self-test'
+    ["^xiao_nrf52840_sense_selftest_p256$"]='BLE P-256 crypto self-test'
+    ["^xiao_nrf52840_sense_selftest_ble$"]='nRF BLE bring-up self-test'
+    ["^xiao_nrf52840_sense_selftest_ble_gate$"]='nRF BLE pairing gate'
+    ["(^|_)selftest_ble_gate_peer$"]='ESP BLE pairing gate peer'
+    ["(^|_)selftest_ble_hci$"]='BLE controller HCI self-test'
+    ["(^|_)selftest_ble_smp$"]='BLE Security Manager self-test'
+    ["(^|_)ble_scan$"]='BLE observer example'
+    ["(^|_)ble_peripheral$"]='BLE peripheral example'
+    ["(^|_)ble_central$"]='BLE central example'
+    ["(^|_)compile_wifi$"]='Wi-Fi compile check'
+    ["(^|_)selftest_wifi_softap_echo$"]='Wi-Fi access point echo self-test'
+    ["(^|_)selftest_wifi_open_ap$"]='Wi-Fi open access point self-test'
+    ["(^|_)selftest_wifi_modes$"]='Wi-Fi mode self-test'
+    ["(^|_)selftest_wifi_tx_done$"]='Wi-Fi transmit completion self-test'
+    ["(^|_)selftest_wifi_lifecycle$"]='Wi-Fi lifecycle self-test'
+    ["(^|_)selftest_wifi_phy_i2c$"]='Wi-Fi PHY and I2C self-test'
+    ["(^|_)softap$"]='Wi-Fi access point example'
+    ["(^|_)tcp_server$"]='TCP server over Wi-Fi'
+    ["(^|_)selftest_espnow$"]='ESP-NOW self-test'
+    ["(^|_)selftest_espnow_coex$"]='ESP-NOW and BLE coexistence self-test'
+    ["(^|_)selftest_ieee802154_sec$"]='IEEE 802.15.4 security self-test'
+    ["(^|_)selftest_ieee802154$"]='IEEE 802.15.4 radio self-test'
+    ["(^|_)selftest_ieee802154_iface$"]='IEEE 802.15.4 radio interface self-test'
+    ["(^|_)bench_close$"]='IEEE 802.15.4 bench image'
+    ["(^|_)bench_turnaround$"]='IEEE 802.15.4 bench image'
+    ["(^|_)bench_ramp$"]='IEEE 802.15.4 bench image'
+    ["(^|_)bench_cca_ed$"]='IEEE 802.15.4 bench image'
+    ["(^|_)bench_watchdog$"]='IEEE 802.15.4 bench image'
+    ["(^|_)bench_sfd_service_latency$"]='IEEE 802.15.4 bench image'
+    ["(^|_)selftest_coex_wifi_ble$"]='Wi-Fi and BLE coexistence self-test'
+    ["(^|_)selftest_coex_ble_peer$"]='BLE peer for the coexistence self-test'
+)
+
+mkdir -p -- "$repo/.zig-cache"
+scratch=$(mktemp -d "$repo/.zig-cache/image-compare.XXXXXXXX")
+checkout=$scratch/checkout
+cleanup() {
+    if [[ -f "$checkout/.git" ]]; then
+        git -C "$repo" worktree remove --force "$checkout" || return 1
+    fi
+    rm -rf -- "$scratch"
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+export TMPDIR=$scratch
+
+build_suite() {
+    local side=$1 suite=$2 prefix=$scratch/$1/$2 firmware=$scratch/$1/$2/firmware
+    local file image stem pattern digest
+
+    cd -- "$checkout/examples/$suite"
+    if ! "$zig" build -Doptimize=ReleaseSmall --prefix "$prefix"; then
+        fail "$side failed to build $suite"
+    fi
+
+    for file in "$firmware"/**/*; do
+        [[ -f "$file" ]] || continue
+        image=$suite/${file#"$firmware"/}
+        stem=${file##*/}
+        stem=${stem%.*}
+        if [[ "$file" == *.elf ]]; then
+            # An ELF is compared without its symbol table and debug sections: a new
+            # declaration moves DWARF and symbols without changing what is flashed.
+            # The flashed images (.uf2, .hex, .bin) are compared whole; ESP images
+            # embed the ELF's hash, so a debug-only change still shows there.
+            "$objcopy" --strip-all -- "$file" "$scratch/stripped.elf" ||
+                fail "$side could not strip $image"
+            digest=$(sha256sum < "$scratch/stripped.elf")
+        else
+            digest=$(sha256sum < "$file")
+        fi
+        for pattern in "${!excluded[@]}"; do
+            if [[ "$stem" =~ $pattern ]]; then
+                printf 'SKIP %s %q (%s)\n' "$side" "$image" "${excluded[$pattern]}"
+                continue 2
+            fi
+        done
+        printf '%q\t%s\n' "$image" "${digest%% *}" >> "$scratch/$side.hashes"
+    done
+}
+
+build_commit() {
+    local side=$1 commit=$2
+    printf 'Building %s %s\n' "$side" "$commit"
+    # Reuse the source path so that ELF files can embed the same debug paths.
+    git -C "$repo" worktree add --quiet --detach "$checkout" "$commit"
+    : > "$scratch/$side.hashes"
+    build_suite "$side" nordic/nrf5x
+    build_suite "$side" espressif/esp
+    cd -- "$repo"
+    git -C "$repo" worktree remove --force "$checkout"
+}
+
+build_commit BASE "$base"
+build_commit HEAD "$head"
+
+awk -F '\t' '
+    FILENAME == ARGV[1] { base[$1] = $2; next }
+    { head[$1] = $2 }
+    END {
+        for (image in base) {
+            if (!(image in head)) {
+                print "MISSING HEAD", image
+                failed = 1
+            } else {
+                compared++
+                if (base[image] != head[image]) {
+                    print "DIFFER", image, base[image], head[image]
+                    failed = 1
+                } else {
+                    print "MATCH", image, base[image]
+                }
+            }
+        }
+        for (image in head) {
+            if (!(image in base)) {
+                print "MISSING BASE", image
+                failed = 1
+            }
+        }
+        if (!compared) {
+            print "image_compare: no images compared" > "/dev/stderr"
+            failed = 1
+        }
+        if (failed) exit 1
+    }
+' "$scratch/BASE.hashes" "$scratch/HEAD.hashes" | sort -k2
