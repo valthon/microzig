@@ -117,14 +117,11 @@ pub fn effective_power(dbm: i8) i8 {
     return if (is_h2) h2_min_power + index * power_step_db else (index - 3) * 3 - 15;
 }
 
+/// CSMA-CA backoff seed. Called by the foreground `transmit` with interrupts
+/// enabled, as `rng.random_u32` requires on H2. On H2 the RNG data register
+/// moves with the LP_PERI revision (ESP-IDF v6.1.1
+/// soc/esp32h2/register/soc/lpperi_reg.h, LPPERI_RNG_DATA_REG); the SVD's
+/// `RNG.DATA` is LPPERI_CLK_EN_REG, so read through the HAL sampler.
 pub fn entropy() u32 {
-    if (!is_h2) return microzig.hal.rng.random_u32();
-    const cs = microzig.interrupt.enter_critical_section();
-    defer cs.leave();
-    // ESP-IDF v6.1.1 soc/esp32h2/register/soc/lp_clkrst_reg.h:
-    // enable the RC_FAST and RNG outputs. RF is already active.
-    const p = microzig.chip.peripherals;
-    p.LP_CLKRST.LP_CLK_PO_EN.modify(.{ .FOSC_OEN = 1, .RNG_OEN = 1 });
-    microzig.hal.time.sleep_us(2); // Match the C6 RNG read interval and clock quantization.
-    return p.RNG.DATA;
+    return microzig.hal.rng.random_u32();
 }
