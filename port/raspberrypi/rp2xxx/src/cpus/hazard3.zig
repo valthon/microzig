@@ -1,6 +1,7 @@
 const std = @import("std");
 const microzig = @import("microzig");
 const riscv32_common = @import("riscv32-common");
+const meipra = @import("hazard3_meipra.zig");
 
 pub const rtt = @import("rtt");
 
@@ -110,21 +111,16 @@ pub const interrupt = struct {
     };
 
     pub fn set_priority(int: Interrupt, priority: Priority) void {
-        const num: u7 = @backingInt(int);
-        const index: u5 = @intCast(num >> 2);
-        const shift: u4 = @intCast(4 * (num & 0x4));
-        const set_mask: u16 = @as(u16, @backingInt(priority)) << shift;
-        const clear_mask: u16 = @as(u16, 0xf) << shift;
-        csr.meipra.clear(.{ .index = index, .window = clear_mask });
-        csr.meipra.set(.{ .index = index, .window = set_mask });
+        const field = meipra.field(@backingInt(int));
+        // No atomic field write: drop to the lowest priority, then set the bits of the new one.
+        csr.meipra.clear(.{ .index = field.index, .window = field.mask() });
+        csr.meipra.set(.{ .index = field.index, .window = @as(u16, @backingInt(priority)) << field.shift });
     }
 
     pub fn get_priority(int: Interrupt) Priority {
-        const num: u7 = @backingInt(int);
-        const index: u5 = @intCast(num >> 2);
-        const shift: u4 = @intCast(4 * (num & 0x4));
-        const mask: u16 = @as(u16, 0xf) << shift;
-        return @fromBackingInt((csr.meipra.read_set(.{ .index = index }).window & mask) >> shift);
+        const field = meipra.field(@backingInt(int));
+        const window = csr.meipra.read_set(.{ .index = field.index }).window;
+        return @fromBackingInt(@as(u4, @intCast((window & field.mask()) >> field.shift)));
     }
 };
 

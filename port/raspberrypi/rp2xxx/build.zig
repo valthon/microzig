@@ -355,6 +355,14 @@ pub fn build(b: *std.Build) !void {
         }),
     });
     test_step.dependOn(&b.addRunArtifact(usb_tests).step);
+    const hazard3_meipra_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/cpus/hazard3_meipra.zig"),
+            .target = target,
+            .optimize = optimize,
+        }),
+    });
+    test_step.dependOn(&b.addRunArtifact(hazard3_meipra_tests).step);
     if (has_usb_core) {
         const usb_core = b.createModule(.{
             .root_source_file = b.path(usb_core_path),

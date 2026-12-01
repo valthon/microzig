@@ -1,6 +1,6 @@
 # Interrupt handling and ISR routing
 
-Covers: core/src/interrupt.zig, core/src/microzig.zig, core/src/utilities.zig, core/src/cpus/cortex_m.zig, port/espressif/esp/src/cpus/esp_riscv.zig, port/espressif/esp/src/cpus/esp_riscv/esp32_c6.zig, port/espressif/esp/src/hal/interrupt_encoding.zig, port/espressif/esp/src/hal/rtos.zig, port/espressif/esp/src/hal/radio.zig, port/espressif/esp/src/hal/radio/, port/raspberrypi/rp2xxx/src/cpus/hazard3.zig, port/wch/ch32v/src/cpus/main.zig, port/nordic/nrf5x/src/hal/usbd.zig, port/nordic/nrf5x/src/usb_test_microzig.zig, port/stmicro/stm32/src/hals/common/systick.zig, port/nordic/nrf5x/src/hal.zig, port/nordic/nrf5x/src/hal/radio/ble.zig, port/nordic/nrf5x/src/hal/radio/ble/
+Covers: core/src/interrupt.zig, core/src/microzig.zig, core/src/utilities.zig, core/src/cpus/cortex_m.zig, port/espressif/esp/src/cpus/esp_riscv.zig, port/espressif/esp/src/cpus/esp_riscv/esp32_c6.zig, port/espressif/esp/src/hal/interrupt_encoding.zig, port/espressif/esp/src/hal/rtos.zig, port/espressif/esp/src/hal/radio.zig, port/espressif/esp/src/hal/radio/, port/raspberrypi/rp2xxx/src/cpus/hazard3.zig, port/raspberrypi/rp2xxx/src/cpus/hazard3_meipra.zig, port/wch/ch32v/src/cpus/main.zig, port/nordic/nrf5x/src/hal/usbd.zig, port/nordic/nrf5x/src/usb_test_microzig.zig, port/stmicro/stm32/src/hals/common/systick.zig, port/nordic/nrf5x/src/hal.zig, port/nordic/nrf5x/src/hal/radio/ble.zig, port/nordic/nrf5x/src/hal/radio/ble/
 
 ## Purpose
 
@@ -116,6 +116,9 @@ interleaving harness planned for the ESP 802.15.4 interface driver fills
 
 ## Evidence
 
+- Hazard3 `set_priority`/`get_priority` address IRQ `num` as field `num % 4` of `meipra` window
+  `num / 4` (RP2350 datasheet section 3.8.9, MEIPRA): `cpus/hazard3_meipra.zig`, test "each IRQ
+  owns its own four bits of the window". The CSR accesses themselves have no host test.
 - C6 CLINT IDs excluded from the peripheral mask that `map` and `enable` check:
   `esp_riscv/esp32_c6.zig`, test "C6 matrix interrupts exclude all four CLINT IDs". No test covers
   the panic wiring in `map` and `enable` itself.
@@ -142,7 +145,3 @@ interleaving harness planned for the ESP 802.15.4 interface driver fills
 - Second-owner errors differ (`AlreadyInitialized`, `AlreadyStarted`).
 - `radio/osi.zig:wifi_interrupt_handler` is an optional initialised to `undefined`, then tested
   with `if`.
-- `hazard3.zig:set_priority` and `get_priority` compute the shift as `4 * (num & 0x4)`, which is 0
-  or 16; 16 does not fit the `u4`, so IRQs with bit 2 set hit a safety-checked `@intCast`. Four
-  4-bit fields per window suggests `num & 0x3`. Not checked against the RP2350 datasheet or on
-  hardware ([#56](https://github.com/valthon/microzig/issues/56)).
