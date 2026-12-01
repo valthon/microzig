@@ -527,7 +527,14 @@ Planned layout; names bind the implementation unless a review changes this doc.
   An app that sets any line to 0 later breaks the contract; the doc comment on `hal.ble` says so.
 - **Vectors.** Only when `hal.ble` is set, `default_interrupts` gains:
   - RADIO, RTC0 and TIMER0 → `MPSL_IRQ_*_Handler`;
-  - POWER_CLOCK → `MPSL_IRQ_CLOCK_Handler` (MPSL ignores events it does not own, `mpsl.rst`);
+  - POWER_CLOCK → `MPSL_IRQ_CLOCK_Handler` (MPSL ignores events it does not own, `mpsl.rst`).
+    Ignoring an event does not clear it, so a POWER event whose interrupt is enabled re-enters
+    the handler for as long as the line is enabled and starves the foreground. Nothing in a BLE
+    image wants a POWER event interrupt (`usbd` polls `USBREGSTATUS`), so `Ble.init` clears
+    every POWER interrupt enable (`POWER.INTENCLR`; nRF52840 PS v1.11, POWER registers) before
+    `mpsl_init` enables the line. Measured on hardware: the XIAO nRF52840 Sense's UF2 bootloader
+    leaves USBDETECTED, USBREMOVED and USBPWRRDY enabled, and without the clear the foreground
+    stopped at the first USB power event;
   - SWI5_EGU5 → the signal handler;
   - RNG → the entropy handler (`entropy.zig`, priority 2, Entropy pool), which reaches the pool
     through `owner` like the SWI5 handler;
