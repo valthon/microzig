@@ -146,11 +146,24 @@ fn add_memory_checks(b: *std.Build, test_step: *std.Build.Step) void {
                     .root_source_file = memory_source,
                     .target = target,
                     .optimize = .ReleaseSmall,
+                    .unwind_tables = .none,
                 }) }},
+                .unwind_tables = .none,
             }),
             .use_llvm = true,
         });
-        check.addFileArg(obj.getEmittedBin());
+        // Use the already optimized Zig IR. Suppress machine outlining and ARM
+        // EHABI records so the check object can require zero calls and relocations.
+        const emit = b.addSystemCommand(&.{
+            b.graph.zig_exe,      "cc",                             "-c",
+            "-target",            "thumb-freestanding-eabi",        b.fmt("-mcpu={s}", .{cpu.name}),
+            "-Oz",                "-Xclang",                        "-disable-llvm-passes",
+            "-mllvm",             "-enable-machine-outliner=never", "-fdwarf-exceptions",
+            "-fno-unwind-tables",
+        });
+        emit.addFileArg(obj.getEmittedLlvmBc());
+        emit.addArg("-o");
+        check.addFileArg(emit.addOutputFileArg(b.fmt("{s}-memory.o", .{cpu.name})));
     }
     test_step.dependOn(&check.step);
 }

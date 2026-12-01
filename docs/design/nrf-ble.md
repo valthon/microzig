@@ -2254,7 +2254,7 @@ injections), so a test cannot pass with its interleaving skipped.
 - Dispatch, lengths, layouts and the Command Status set: `hci_command` host tests with a fake
   `sdc_hci_cmd_*` table.
 - Pool bound: `memory` host test against the translated header macros.
-- Cortex-M memory routines: `core/src/cpus/cortex_m/check_memory.sh` runs host alignment and
+- Cortex-M memory routines: `cd core && zig build test` runs host alignment and
   overlap tests and checks the ReleaseSmall exports for recursive calls across the supported
   Cortex-M cores.
 - Phases, enable order, flag handling, reply slot and the `uninitialized` and `init_failed`
