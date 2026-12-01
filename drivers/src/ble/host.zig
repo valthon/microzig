@@ -354,13 +354,19 @@ pub const Host = struct {
         if (self.polling or self.commanding) return error.Busy;
         const config = self.security_config orelse return error.Unsupported;
         const store = config.store orelse return error.Unsupported;
+        // A store error leaves the cached key unconfirmed. A command that
+        // already carried it can still complete on this link.
+        errdefer if (self.security) |*security| {
+            security.bonded = false;
+        };
         try store.remove(peer, config.crypto);
         if (self.security) |*security| {
-            if (try store.load(security.peer, config.crypto) == null) {
+            var remaining = (try store.load(security.peer, config.crypto)) orelse {
                 security.bonded = false;
-                // Do not erase a key while its encryption procedure is in flight.
-                // It is discarded with the Session on disconnect.
-            }
+                return;
+            };
+            defer std.crypto.secureZero(u8, std.mem.asBytes(&remaining));
+            security.bonded = security.bonded and smp.crypto.equal(remaining.ltk, security.derived.ltk);
         }
     }
     fn queue_encryption(self: *Host) void {
@@ -398,6 +404,7 @@ pub const Host = struct {
         const s = if (self.security) |*session| session else return;
         if (!s.save_bond) return;
         s.save_bond = false;
+        s.bonded = false;
         const store = s.config.store orelse return error.StorageFailed;
         var bond = s.bond();
         defer std.crypto.secureZero(u8, std.mem.asBytes(&bond));
@@ -448,10 +455,10 @@ pub const Host = struct {
         defer std.crypto.secureZero(u8, &parameters);
         write16(&parameters, handle);
         const enable = queued.request == .enable_encryption;
-        const key = if (self.security) |*s| key: {
-            const cached = s.bonded and (s.state == .idle or s.state == .complete or
-                (!s.central and s.state == .response));
-            if (s.state == .encryption or cached) break :key &s.derived.ltk;
+        const session = if (self.security) |*s| s else null;
+        const cached = if (session) |s| s.cached_key_eligible() else false;
+        const key = if (session) |s| key: {
+            if (cached or s.state == .encryption) break :key &s.derived.ltk;
             break :key null;
         } else null;
         if (enable and key == null) {
@@ -476,8 +483,10 @@ pub const Host = struct {
             });
             return;
         }
-        if (try self.send_command(opcode, parameters[0..len], .{ .security = .{ .epoch = queued.epoch } }, .none))
+        if (try self.send_command(opcode, parameters[0..len], .{ .security = .{ .epoch = queued.epoch } }, .none)) {
+            if (cached and opcode != 0x201b) session.?.cached_encryption_submitted = true;
             self.security_command = null;
+        }
     }
 
     fn sync_server(self: *Host) void {
@@ -981,12 +990,17 @@ pub const Host = struct {
                 self.command_slot = .free;
                 if (owned.epoch != self.connection_epoch) return;
                 self.last_hci_status = status;
-                if (status != 0) self.owe_security(.{
-                    .epoch = owned.epoch,
-                    .err = error.CommandFailed,
-                    .state = .undrained,
-                    .enable_encryption = opcode == 0x2019,
-                }) else if (opcode == 0x201b) self.negative_ltk_replies +%= 1;
+                if (status != 0) {
+                    if (opcode != 0x201b) {
+                        if (self.security) |*s| s.cached_encryption_submitted = false;
+                    }
+                    self.owe_security(.{
+                        .epoch = owned.epoch,
+                        .err = error.CommandFailed,
+                        .state = .undrained,
+                        .enable_encryption = opcode == 0x2019,
+                    });
+                } else if (opcode == 0x201b) self.negative_ltk_replies +%= 1;
             },
         }
     }
@@ -2499,6 +2513,7 @@ test "address connection preserves selected wire address and exact address type"
 
 const FailingStore = struct {
     fail_load: bool = false,
+    loaded: ?smp.bonds.Bond = null,
     allow_save: bool = false,
     saves: u32 = 0,
     fail_remove: bool = false,
@@ -2513,7 +2528,7 @@ const FailingStore = struct {
     fn load(context: *anyopaque, _: smp.crypto.Address, provider: SMP_Crypto) smp.bonds.Error!?smp.bonds.Bond {
         const self: *FailingStore = @ptrCast(@alignCast(context));
         if (self.fail_load) try self.fail(provider);
-        return null;
+        return self.loaded;
     }
     fn save(context: *anyopaque, _: smp.bonds.Bond, provider: SMP_Crypto) smp.bonds.Error!void {
         const self: *FailingStore = @ptrCast(@alignCast(context));
@@ -2540,7 +2555,6 @@ test "a failed bond save is reported once and never stalls packet processing" {
         host.security = smp.Session.init(store.config(), false, @splat(0), test_bond.peer);
         try std.testing.expect(host.security.?.restore(test_bond));
         try host.security.?.encryption_changed(true, 0);
-        host.security.?.bonded = false;
         host.security.?.save_bond = true;
         try fixture.enqueue(.event, &.{ 0x11, 0 });
         try fixture.enqueue(.event, &.{ 5, 4, 0, 7, 0, 0x13 });
@@ -2568,6 +2582,10 @@ test "an unreadable bond store fails the connection's pairing policy closed" {
         try std.testing.expect(!host.server.?.subscribed);
         const security = &host.security.?;
         try std.testing.expect(security.config.require_authenticated and !security.bonded);
+        try fixture.enqueue(.event, &test_ltk);
+        try host.poll(0);
+        try host.poll(0);
+        try std.testing.expectEqualSlices(u16, &.{0x201b}, fixture.command_trace[0..fixture.commands]);
         // A Just Works Pairing Request is refused rather than accepted in RAM.
         try host.acl(&.{ 7, 0x20, 11, 0, 7, 0, 6, 0, 1, 3, 0, 8, 16, 0, 0 });
         try std.testing.expectEqual(smp.State.failed, security.state);
@@ -5035,14 +5053,69 @@ test "host: remove_bond with LE Enable Encryption queued ends it with SecurityFa
     try std.testing.expectEqual(@as(usize, 1), fixture.delivered);
 }
 
-test "host: remove_bond returns CryptoFailed from either remove or reload" {
-    for ([_]bool{ false, true }) |fail_remove| {
+test "host: remove_bond returns store errors and bars queued commands from using the cached key" {
+    const cases = [_]FailingStore{
+        .{ .fail_remove = true, .aes_failure = true },
+        .{ .fail_load = true, .aes_failure = true },
+        .{ .fail_load = true },
+    };
+    for (cases) |failure| {
+        for ([_]bool{ false, true }) |central| {
+            var fixture: Fixture = .{};
+            var store = failure;
+            var host = try init_bonded_host(&fixture, central);
+            host.security_config = store.config();
+            host.security.?.peer = .{ 1, 0x70, 0x81, 0x94, 0x0d, 0xfb, 0xaa };
+            host.command_credits = 0;
+            if (central) try host.start_security() else try host.event(&test_ltk);
+            const expected = if (failure.aes_failure) error.CryptoFailed else error.StorageFailed;
+            try std.testing.expectError(expected, host.remove_bond(test_bond.identity));
+            try std.testing.expect(!host.security.?.bonded and host.security.?.config.require_authenticated);
+            try fixture.enqueue(.event, &nop);
+            try host.poll(0);
+            if (central) {
+                try std.testing.expectError(error.SecurityFailed, host.poll(0));
+                try std.testing.expectEqual(0, fixture.commands);
+            } else {
+                try host.poll(0);
+                try std.testing.expectEqualSlices(u16, &.{0x201b}, fixture.command_trace[0..fixture.commands]);
+            }
+        }
+    }
+}
+
+test "host: remove_bond followed by a failed reload lets submitted key commands complete" {
+    for ([_]bool{ false, true }) |central| {
+        var fixture: Fixture = .{ .encryption_status = 0 };
+        var store: FailingStore = .{ .fail_load = true, .aes_failure = true };
+        var host = try init_bonded_host(&fixture, central);
+        host.security_config = store.config();
+        if (central) {
+            try host.start_security();
+        } else {
+            try host.event(&test_ltk);
+            try host.service_security();
+        }
+        try std.testing.expect(host.command_slot == .submitted);
+        try std.testing.expectError(error.CryptoFailed, host.remove_bond(test_bond.identity));
+        try std.testing.expect(!host.security.?.bonded);
+        try host.poll(0); // HCI status or completion precedes the encryption event.
+        try std.testing.expect(host.command_slot == .free);
+        try host.poll(0);
+        try std.testing.expect(host.security.?.encrypted and host.security.?.authenticated and !host.security.?.bonded);
+        try std.testing.expectEqual(1, fixture.commands);
+    }
+}
+
+test "host: remove_bond retains the cached key only if the reload returns that key" {
+    for ([_]bool{ false, true }) |same_key| {
         var fixture: Fixture = .{};
-        var store: FailingStore = .{ .fail_remove = fail_remove, .fail_load = !fail_remove, .aes_failure = true };
+        var store: FailingStore = .{ .loaded = test_bond };
+        if (!same_key) store.loaded.?.ltk[0] ^= 1;
         var host = try init_bonded_host(&fixture, true);
         host.security_config = store.config();
-        try std.testing.expectError(error.CryptoFailed, host.remove_bond(test_bond.peer));
-        try std.testing.expect(host.security.?.bonded);
+        try host.remove_bond(test_bond.identity);
+        try std.testing.expectEqual(same_key, host.security.?.bonded);
     }
 }
 

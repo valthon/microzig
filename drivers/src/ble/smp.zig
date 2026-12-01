@@ -85,6 +85,9 @@ pub const Session = struct {
     encrypted: bool = false,
     authenticated: bool = false,
     bonded: bool = false,
+    /// A cached key reached the controller. Revocation bars later submissions
+    /// while the encryption event for this command may still arrive.
+    cached_encryption_submitted: bool = false,
     pairing_count: u32 = 0,
     request: [7]u8 = @splat(0),
     response: [7]u8 = @splat(0),
@@ -185,6 +188,7 @@ pub const Session = struct {
         self.start_encryption = false;
         self.save_bond = false;
         self.bonded = false;
+        self.cached_encryption_submitted = false;
         self.withdraw_io();
         self.confirm_owed = false;
         if (self.peer_check) |*value| std.crypto.secureZero(u8, value);
@@ -251,6 +255,7 @@ pub const Session = struct {
         // LTK Request during this procedure. Authentication is granted only
         // after checking the peer's DHKey Check, never from IO negotiation.
         self.bonded = false;
+        self.cached_encryption_submitted = false;
         self.authenticated = false;
         std.crypto.secureZero(u8, &self.derived.ltk);
         const req = self.request;
@@ -645,6 +650,11 @@ pub const Session = struct {
             self.passkey = 0;
         }
     }
+    pub fn cached_key_eligible(self: *const Session) bool {
+        return self.bonded and (self.state == .idle or self.state == .complete or
+            (!self.central and self.state == .response));
+    }
+
     /// Called for every controller encryption event on this connection.
     /// `enabled = false` (a failed or disabled encryption, or a failed LE
     /// Enable Encryption command) revokes encryption and fails the session.
@@ -663,8 +673,8 @@ pub const Session = struct {
         // A peripheral's Security Request can be answered with the cached key
         // instead of Pairing Request. negotiate() retires that key if a fresh
         // pairing starts; a central awaiting Pairing Response cannot use it.
-        const cached_key = self.bonded and (self.state == .idle or self.state == .complete or
-            (!self.central and self.state == .response));
+        const cached_key = self.cached_key_eligible() or self.cached_encryption_submitted;
+        self.cached_encryption_submitted = false;
         const expected = self.state == .encryption or cached_key or
             (self.encrypted and self.state == .complete);
         if (!enabled or !expected) {
