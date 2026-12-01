@@ -247,11 +247,11 @@ fn reg(comptime T: type, first: anytype, index: usize) *volatile T {
     return @ptrFromInt(@intFromPtr(first) + @sizeOf(u32) * index);
 }
 
-fn io_mux(pin: u5) *volatile IoMux {
+pub fn io_mux(pin: u5) *volatile IoMux {
     return reg(IoMux, &IO_MUX.GPIO0, pin);
 }
 
-fn pin_cfg(pin: u5) *volatile PinCfg {
+pub fn pin_cfg(pin: u5) *volatile PinCfg {
     return reg(PinCfg, &GPIO.PIN0, pin);
 }
 

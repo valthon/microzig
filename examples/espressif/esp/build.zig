@@ -327,6 +327,14 @@ pub fn build(b: *std.Build) void {
         .{ .name = "selftest_gpio_irq", .file = "src/selftest_gpio_irq.zig", .chips = &.{ .esp32_c3, .esp32_c6 } },
         .{ .name = "selftest_spi_dma", .file = "src/selftest_spi_dma.zig" },
         .{ .name = "selftest_spi_dma", .file = "src/selftest_h2_spi_dma.zig", .chips = &.{.esp32_h2} },
+        .{ .name = "selftest_sleep_h2_light", .file = "src/selftest_sleep_h2.zig", .sleep_stage = 1, .chips = &.{.esp32_h2}, .features = .{ .image_boot_only = true } },
+        .{ .name = "selftest_sleep_h2_deep", .file = "src/selftest_sleep_h2.zig", .sleep_stage = 2, .chips = &.{.esp32_h2}, .features = .{ .image_boot_only = true } },
+        .{ .name = "selftest_sleep_h2_guard", .file = "src/selftest_sleep_h2.zig", .sleep_stage = 3, .chips = &.{.esp32_h2}, .features = .{ .image_boot_only = true } },
+        .{ .name = "selftest_sleep_h2_wake", .file = "src/selftest_sleep_h2_wake.zig", .sleep_stage = 4, .chips = &.{.esp32_h2}, .features = .{ .image_boot_only = true } },
+        .{ .name = "selftest_sleep_h2_wake_manual", .file = "src/selftest_sleep_h2_wake.zig", .sleep_stage = 5, .chips = &.{.esp32_h2}, .features = .{ .image_boot_only = true } },
+        .{ .name = "selftest_sleep_h2_boot_fault", .file = "src/selftest_sleep_h2_boot_fault.zig", .chips = &.{.esp32_h2} },
+        .{ .name = "selftest_sleep_h2_recovery", .file = "src/selftest_sleep_h2_recovery.zig", .chips = &.{.esp32_h2}, .features = .{ .image_boot_only = true } },
+        .{ .name = "selftest_sleep_h2_timer", .file = "src/selftest_sleep_h2_timer.zig", .chips = &.{.esp32_h2} },
         .{ .name = "selftest_sleep_c6_regs", .file = "src/selftest_sleep_c6_regs.zig", .chips = &.{.esp32_c6} },
         .{ .name = "selftest_sleep_c6_s1", .file = "src/selftest_sleep_c6.zig", .sleep_stage = 1, .chips = &.{.esp32_c6} },
         .{ .name = "selftest_sleep_c6_s2", .file = "src/selftest_sleep_c6.zig", .sleep_stage = 2, .chips = &.{.esp32_c6} },
@@ -508,6 +516,22 @@ pub fn build(b: *std.Build) void {
                 fw.exe.root_module.addAnonymousImport("flash_test_partition_table", .{ .root_source_file = flash_table_file });
                 const filename = b.fmt("firmware/{s}_selftest_flash_partitions.bin", .{target_desc.prefix});
                 b.getInstallStep().dependOn(&b.addInstallFile(flash_table_file, filename).step);
+            }
+
+            if (std.mem.eql(u8, example.name, "selftest_sleep_h2_timer") and target_enum == .esp32_h2) {
+                const generated = fw.exe.root_module.import_table.get("microzig").?.import_table.get("chip").?;
+                const shim = b.createModule(.{ .root_source_file = b.path("tools/sleep_h2_test_host.zig") });
+                const chip = b.createModule(.{ .root_source_file = generated.root_source_file });
+                chip.addImport("microzig", shim);
+                shim.addImport("chip", chip);
+                shim.addImport("mmio", b.createModule(.{ .root_source_file = mz_dep.path("core/src/mmio.zig") }));
+                const mod = b.createModule(.{
+                    .root_source_file = mz_dep.path("port/espressif/esp/src/hal/sleep_h2.zig"),
+                    .target = b.graph.host,
+                });
+                mod.addImport("microzig", shim);
+                const host_tests = b.addTest(.{ .root_module = mod });
+                b.getInstallStep().dependOn(&b.addRunArtifact(host_tests).step);
             }
 
             if (std.mem.eql(u8, example.name, "selftest_sleep_c6_regs") and target_enum == .esp32_c6) {

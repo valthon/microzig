@@ -5,11 +5,14 @@ const compatibility = @import("compatibility.zig");
 pub const PeripheralMask = chip_specific.PeripheralMask;
 
 /// Disables most peripheral clocks and puts peripherals in the reset state to bring them to a
-/// known state. C6 also selects RC_FAST for LP_FAST at application startup.
+/// known state. C6 and H2 also select RC_FAST for LP_FAST at application startup.
 pub fn init() void {
     chip_specific.init();
-    if (compatibility.chip == .esp32_c6)
-        @import("clocks/esp32_c6.zig").init_lp_fast();
+    switch (compatibility.chip) {
+        .esp32_c3 => {},
+        .esp32_c6 => @import("clocks/esp32_c6.zig").init_lp_fast(),
+        .esp32_h2 => @import("clocks/sleep_h2.zig").init_lp_fast(),
+    }
 }
 
 /// Enables the clocks of the peripherals in the mask.
