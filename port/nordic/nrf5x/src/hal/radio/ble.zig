@@ -57,7 +57,14 @@ fn Controller(comptime Backend: type) type {
             Backend.install_vectors();
             Backend.set_priorities();
             Backend.unpend(.EGU5_SWI5);
-            Backend.clear_power_interrupt_enables();
+            Backend.clear_power_interrupt_enables(.{
+                .POFWARN = .Enabled,
+                .SLEEPENTER = .Enabled,
+                .SLEEPEXIT = .Enabled,
+                .USBDETECTED = .Enabled,
+                .USBREMOVED = .Enabled,
+                .USBPWRRDY = .Enabled,
+            });
 
             switch (Backend.mpsl_init(clock, mpsl_assert)) {
                 0 => {},
@@ -387,9 +394,11 @@ const Hardware = struct {
         irq.disable(@field(cpu.Interrupt, @tagName(line)));
     }
 
-    fn clear_power_interrupt_enables() void {
-        // nRF52840 PS v1.11, POWER INTENCLR. MPSL only handles CLOCK events on this line.
-        microzig.chip.peripherals.POWER.INTENCLR.write_raw(0xffffffff);
+    const PowerIntenclr = @TypeOf(microzig.chip.peripherals.POWER.INTENCLR).underlying_type;
+
+    fn clear_power_interrupt_enables(events: PowerIntenclr) void {
+        // nRF52840 PS v1.11, POWER and CLOCK INTENCLR share an address.
+        microzig.chip.peripherals.POWER.INTENCLR.write(events);
     }
 
     fn mpsl_init(clock: LowFrequencyClock, handler: sdc.mpsl_assert_handler_t) i32 {
@@ -565,7 +574,7 @@ const Fake = struct {
         vectors,
         priorities,
         unpend: Line,
-        clear_power_interrupt_enables,
+        clear_power_interrupt_enables: u32,
         mpsl_init,
         latency,
         start_time,
@@ -655,9 +664,23 @@ const Fake = struct {
         log(.{ .disable = line });
     }
 
-    fn clear_power_interrupt_enables() void {
+    const InterruptEnable = enum(u1) { Disabled, Enabled };
+    // Model the POWER view of INTENCLR for the host's raw write trace.
+    const PowerIntenclr = packed struct(u32) {
+        reserved2: u2 = 0,
+        POFWARN: InterruptEnable = .Disabled,
+        reserved5: u2 = 0,
+        SLEEPENTER: InterruptEnable = .Disabled,
+        SLEEPEXIT: InterruptEnable = .Disabled,
+        USBDETECTED: InterruptEnable = .Disabled,
+        USBREMOVED: InterruptEnable = .Disabled,
+        USBPWRRDY: InterruptEnable = .Disabled,
+        padding: u22 = 0,
+    };
+
+    fn clear_power_interrupt_enables(events: PowerIntenclr) void {
         during_init();
-        log(.clear_power_interrupt_enables);
+        log(.{ .clear_power_interrupt_enables = @bitCast(events) });
     }
 
     fn mpsl_init(_: LowFrequencyClock, _: FaultHandler) i32 {
@@ -807,8 +830,13 @@ const Fake = struct {
 };
 
 const init_through_mpsl = [_]Fake.Call{
-    .lock,                          .unlock,    .vectors, .priorities, .{ .unpend = .EGU5_SWI5 },
-    .clear_power_interrupt_enables, .mpsl_init,
+    .lock,
+    .unlock,
+    .vectors,
+    .priorities,
+    .{ .unpend = .EGU5_SWI5 },
+    .{ .clear_power_interrupt_enables = 0x3e4 },
+    .mpsl_init,
 };
 const enable_trace: []const Fake.Call = &.{
     .sdc_init,
@@ -827,7 +855,7 @@ const enable_trace: []const Fake.Call = &.{
     .sdc_enable,
 };
 
-test "ble: init clears POWER interrupt enables before mpsl_init" {
+test "ble: init clears only POWER interrupt enables before mpsl_init" {
     Fake.begin();
     var ble: TestBle = .{};
     try ble.init(.crystal);
