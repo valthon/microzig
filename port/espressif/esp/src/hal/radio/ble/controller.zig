@@ -295,7 +295,9 @@ pub fn Core(comptime Chip: type) type {
         }
 
         // The host scheduler exercises task slots without initializing hardware.
-        const ext_funcs: abi.ExtFuncs = .{
+        // The controller keeps the pointer and reads the table on each call, so it is in RAM
+        // like IDF v6.1.1's writable `ext_funcs_ro` (bt/controller/{esp32c6,esp32h2}/bt.c).
+        const ext_funcs: abi.ExtFuncs linksection(".dram1.ble_ext_funcs") = .{
             .intr_alloc = intr_alloc,
             .intr_free = intr_free,
             .malloc = hook_malloc,
@@ -629,7 +631,13 @@ pub fn Core(comptime Chip: type) type {
             try expect(2, Fake.frees);
         }
 
-        fn controller_assert(_: u32, _: [*:0]const u8, _: u32, _: u32) callconv(.c) void {
+        // IDF marks osi_assert_wrapper, osi_random_wrapper and esp_reset_modem IRAM_ATTR;
+        // the controller calls them from its IRAM code.
+        fn controller_assert(_: u32, _: [*:0]const u8, _: u32, _: u32) linksection(".ram_text") callconv(.c) void {
+            fail_assertion();
+        }
+        noinline fn fail_assertion() noreturn {
+            @branchHint(.cold);
             @panic("BLE controller assertion");
         }
         fn intr_alloc(source: c_int, _: c_int, callback: *const fn (?*anyopaque) callconv(.c) void, arg: ?*anyopaque, out: *?*anyopaque) callconv(.c) c_int {
@@ -781,7 +789,7 @@ pub fn Core(comptime Chip: type) type {
             }
         }
 
-        fn random() callconv(.c) u32 {
+        fn random() linksection(".ram_text") callconv(.c) u32 {
             return rng.random_u32_spaced();
         }
     };

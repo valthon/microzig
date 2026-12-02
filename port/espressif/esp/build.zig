@@ -383,6 +383,19 @@ pub fn init(dep: *std.Build.Dependency) ?Self {
     };
 }
 
+/// The target's linker settings with the H2 ROM routines the BLE callbacks call from RAM
+/// appended to its script, or as its script when it has none.
+fn with_ble_rom(target: *const microzig.Target) microzig.LinkerScript {
+    const b = target.dep.builder;
+    const rom = b.path("ld/esp32_h2/ble_rom.ld");
+    var script = target.linker_script;
+    script.file = if (target.linker_script.file) |file|
+        generate_linker_script(target.dep, "ble.ld", &.{ file, rom })
+    else
+        rom;
+    return script;
+}
+
 /// Add the pinned controller and baseband archives to an H2 BLE image.
 pub fn with_ble(_: Self, target: *const microzig.Target) *const microzig.Target {
     if (!std.mem.eql(u8, target.chip.name, "ESP32-H2"))
@@ -407,7 +420,11 @@ pub fn with_ble(_: Self, target: *const microzig.Target) *const microzig.Target 
     chip.patch_files = std.mem.concat(b.allocator, std.Build.LazyPath, &.{ chip.patch_files, &.{
         b.path("patches/esp32_h2_ble.zon"),
     } }) catch @panic("OOM");
-    return target.derive(.{ .chip = chip, .hal = hal });
+    return target.derive(.{
+        .chip = chip,
+        .hal = hal,
+        .linker_script = with_ble_rom(target),
+    });
 }
 
 /// Preserve cache-off execution for a C6 or H2 image-boot application opting into

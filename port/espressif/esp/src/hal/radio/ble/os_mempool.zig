@@ -15,10 +15,9 @@ const os_mem_not_aligned: c_int = 4;
 /// BLE_NPL_OS_ALIGNMENT (porting/npl/freertos/include/nimble/nimble_npl_os.h).
 const alignment = 4;
 
-// IDF puts get/put in IRAM (MEMPOOL_IRAM_ATTR), as it does the NPL callbacks the controller
-// calls from its IRAM code. Like the port's NPL callbacks, these stay in flash: the port masks
-// interrupts around its flash operations. Moving the whole callback path, critical sections
-// included, to RAM is tracked in #115.
+// IDF builds get, put and their helpers with MEMPOOL_IRAM_ATTR, which is IRAM_ATTR unless
+// CONFIG_BT_CTRL_RUN_IN_FLASH_ONLY: the controller calls them from its IRAM code
+// (`r_ble_ll_scan_dup_new`). They are in `.ram_text` here too, with the critical section inline.
 const flag_ext: u8 = 1 << 0;
 const flag_frag: u8 = 1 << 3;
 const flag_combination: u8 = 1 << 7;
@@ -62,7 +61,7 @@ comptime {
 /// g_os_mempool_list, a singly linked tail queue as in IDF.
 var list_head: ?*Mempool = null;
 
-fn true_block_size(mp: *const Mempool) usize {
+fn true_block_size(mp: *const Mempool) linksection(".ram_text") usize {
     return std.mem.alignForward(usize, mp.block_size, alignment);
 }
 
@@ -164,7 +163,7 @@ pub fn flags_set(mp: *Mempool, flags: u8) callconv(.c) void {
     mp.flags |= flags;
 }
 
-fn from(mp: *const Mempool, block: ?*anyopaque) bool {
+fn from(mp: *const Mempool, block: ?*anyopaque) linksection(".ram_text") bool {
     const addr = @intFromPtr(block);
     const base: usize = mp.membuf_addr;
     const stride = true_block_size(mp);
@@ -172,7 +171,7 @@ fn from(mp: *const Mempool, block: ?*anyopaque) bool {
     return mp.flags & flag_combination != 0 or (addr - base) % stride == 0;
 }
 
-pub fn memblock_get(mp_opt: ?*Mempool) callconv(.c) ?*anyopaque {
+pub fn memblock_get(mp_opt: ?*Mempool) linksection(".ram_text") callconv(.c) ?*anyopaque {
     const mp = mp_opt orelse return null;
     if (mp.flags & flag_ext != 0) {
         const mpe: *MempoolExt = @fieldParentPtr("mp", mp);
@@ -189,7 +188,7 @@ pub fn memblock_get(mp_opt: ?*Mempool) callconv(.c) ?*anyopaque {
 }
 
 /// os_memblock_put_from_cb.
-fn put_from_cb(mp: *Mempool, block_addr: *anyopaque) c_int {
+fn put_from_cb(mp: *Mempool, block_addr: *anyopaque) linksection(".ram_text") c_int {
     if (mp.flags & flag_frag == 0 and !from(mp, block_addr)) return os_invalid_parm;
     const block: BlockPtr = @ptrCast(@alignCast(block_addr));
     const cs = cs_enter();
@@ -203,7 +202,7 @@ fn put_from_cb(mp: *Mempool, block_addr: *anyopaque) c_int {
     return os_ok;
 }
 
-pub fn memblock_put(mp_opt: ?*Mempool, block_addr: ?*anyopaque) callconv(.c) c_int {
+pub fn memblock_put(mp_opt: ?*Mempool, block_addr: ?*anyopaque) linksection(".ram_text") callconv(.c) c_int {
     const mp = mp_opt orelse return os_invalid_parm;
     const block = block_addr orelse return os_invalid_parm;
     if (mp.flags & flag_ext != 0) {

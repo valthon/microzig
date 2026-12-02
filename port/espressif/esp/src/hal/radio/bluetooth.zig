@@ -122,7 +122,7 @@ const Chip = struct {
         shared.modify(&p.MODEM_SYSCON.MODEM_RST_CONF, .{ .RST_BTMAC = 0, .RST_BTMAC_APB = 0, .RST_BLE_TIMER = 0, .RST_MODEM_SEC = 0 });
     }
 
-    pub fn reset_modem(opts: u8, start: u8) callconv(.c) void {
+    pub fn reset_modem(opts: u8, start: u8) linksection(".ram_text") callconv(.c) void {
         if (radio.coex_enabled) {
             const cs = cs_enter();
             defer cs.leave();
@@ -172,7 +172,7 @@ fn chip_revision() u32 {
 }
 
 /// IDF v6.1.1 bt/controller/esp32c6/bt.c esp_reset_modem with coexistence enabled.
-fn reset_modem_sequence(hw: anytype, opts: u8, start: u8) void {
+fn reset_modem_sequence(hw: anytype, opts: u8, start: u8) linksection(".ram_text") void {
     if (opts != 5) return;
     if (start == 0) return hw.timer_disable(4);
     hw.timer_set(4, 2, 15, 0, 5000);

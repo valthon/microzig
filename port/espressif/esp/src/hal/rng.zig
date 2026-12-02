@@ -220,16 +220,18 @@ const H2Sampler = struct {
         return @intCast(ticks / systimer.ticks_per_us());
     }
 
-    fn now_ticks(_: H2Sampler) error{Timeout}!u52 {
-        return systimer.Unit.unit0.try_read();
+    // Inline: the BLE controller's random hook runs in RAM (`random_u32_spaced`). Only BLE
+    // images use these two.
+    inline fn now_ticks(_: H2Sampler) error{Timeout}!u52 {
+        return systimer.Unit.unit0.try_read_resident();
     }
 
     fn spacing_timeouts(_: H2Sampler) u32 {
         return controller_spacing_timeouts;
     }
 
-    fn wait_ticks(_: H2Sampler, start: u52, ticks: u32) error{Timeout}!void {
-        return systimer.Unit.unit0.wait_ticks(start, ticks);
+    inline fn wait_ticks(_: H2Sampler, start: u52, ticks: u32) error{Timeout}!void {
+        return systimer.Unit.unit0.wait_ticks_resident(start, ticks);
     }
 
     fn wait_spacing(sampler: H2Sampler, start: u48, duration: u32) void {
@@ -541,27 +543,27 @@ pub fn ble_spacing_timeouts() u32 {
 
 /// The context-free controller hook cannot return an error. On timeout it
 /// reads once, updates the diagnostic, and returns without waiting again.
-pub fn random_u32_spaced() u32 {
+pub fn random_u32_spaced() linksection(".ram_text") u32 {
     if (compatibility.chip != .esp32_h2) return sample_c6_ble(true);
     if (comptime !shared_with_ble()) @compileError("the H2 spaced RNG hook requires BLE");
     return sample_spaced_h2(H2Sampler{}, &H2Sampler.last, @import("clocks/esp32_h2_ble.zig").apb_frequency(), &controller_spacing_timeouts);
 }
 
-fn sample_c6_ble(comptime controller_hook: bool) if (controller_hook) u32 else error{Timeout}!u32 {
+fn sample_c6_ble(comptime controller_hook: bool) linksection(".ram_text") if (controller_hook) u32 else error{Timeout}!u32 {
     const cs = microzig.interrupt.enter_critical_section();
     defer cs.leave();
     // Same C6 RNG gates and minimum one microsecond as random_u32.
     // C6 TRM v1.2 §§8.4, 26.3; retain two microseconds of spacing.
     peripherals.LP_CLKRST.LP_CLK_PO_EN.modify(.{ .FOSC_OEN = 1, .RNG_OEN = 1 });
     const timer = systimer.Unit.unit0;
-    timer.delay_ticks(comptime 2 * systimer.ticks_per_us() + 1) catch {
+    timer.delay_ticks_resident(comptime 2 * systimer.ticks_per_us() + 1) catch {
         if (!controller_hook) return error.Timeout;
         controller_spacing_timeouts +%= 1;
     };
     return peripherals.RNG.DATA;
 }
 
-fn sample_spaced_h2(sampler: anytype, latest: *?SharedSample, apb_hz: u32, timeouts: *u32) u32 {
+fn sample_spaced_h2(sampler: anytype, latest: *?SharedSample, apb_hz: u32, timeouts: *u32) linksection(".ram_text") u32 {
     const cs = sampler.enter_critical_section();
     defer cs.leave();
     const spaced = spaced: {
