@@ -289,7 +289,11 @@ fn mutex_deinit(h: *Handle) callconv(.c) c_int {
 }
 fn mutex_pend(h: *Handle, ms: u32) callconv(.c) c_int {
     const m = optional_object(Mutex, h) orelse return invalid_param;
-    if (rtos.in_isr()) @panic("BLE NPL mutex pend in ISR");
+    if (rtos.in_isr()) {
+        if (ms != 0) @panic("BLE NPL blocking mutex pend in ISR");
+        m.base.lock_with_timeout(.non_blocking) catch return timed_out;
+        return 0;
+    }
     const task = rtos.get_current_task();
     {
         const cs = cs_enter();
@@ -308,7 +312,7 @@ fn mutex_pend(h: *Handle, ms: u32) callconv(.c) c_int {
 }
 fn mutex_release(h: *Handle) callconv(.c) c_int {
     const m = optional_object(Mutex, h) orelse return invalid_param;
-    if (rtos.in_isr()) @panic("BLE NPL mutex release in ISR");
+    if (rtos.in_isr()) return if (m.base.try_unlock_from_isr()) 0 else bad_mutex;
     const cs = cs_enter();
     defer cs.leave();
     if (m.owner != rtos.get_current_task() or m.depth == 0) return bad_mutex;
@@ -336,7 +340,10 @@ fn sem_deinit(h: *Handle) callconv(.c) c_int {
 }
 fn sem_pend(h: *Handle, ms: u32) callconv(.c) c_int {
     const s = optional_object(rtos.Semaphore, h) orelse return invalid_param;
-    if (rtos.in_isr() and ms != 0) @panic("BLE NPL blocking semaphore pend in ISR");
+    if (rtos.in_isr()) {
+        if (ms != 0) @panic("BLE NPL blocking semaphore pend in ISR");
+        return if (s.take_from_isr()) 0 else timed_out;
+    }
     s.take_with_timeout(timeout(ms)) catch return timed_out;
     return 0;
 }
@@ -853,4 +860,47 @@ test "BLE-only NPL returns the FreeRTOS ABI values on failure" {
         }
     };
     try expect(3, reset_callout(&handle, 0x80000000, Clock.now));
+}
+
+test "BLE-only NPL ISR callbacks try available and occupied objects without switching" {
+    var current: rtos.Task = .{ .context = undefined, .stack = &.{}, .priority = .lowest };
+    rtos.TestScheduler.init(&current);
+    var semaphore: rtos.Semaphore = .init(1, 1);
+    var sem_handle: Handle = .{ .ptr = &semaphore };
+    var mutex: Mutex = .{};
+    var mutex_handle: Handle = .{ .ptr = &mutex };
+    var events: EventQueue = .{};
+    var queue_handle: Handle = .{ .ptr = &events };
+    var event_handle: Handle = undefined;
+    var event: Event = .{ .handle = &event_handle, .arg = null, .callback = undefined };
+    event_handle = .{ .ptr = &event };
+
+    try std.testing.expectEqual(0, mutex_pend(&mutex_handle, 0));
+    {
+        const isr = rtos.TestScheduler.enter_isr();
+        defer isr.leave();
+        try std.testing.expectEqual(null, eventq_get(&queue_handle, 0));
+        eventq_put(&queue_handle, &event_handle);
+        try std.testing.expectEqual(&event_handle, eventq_get(&queue_handle, 0));
+        try std.testing.expectEqual(null, eventq_get(&queue_handle, 0));
+        try std.testing.expectEqual(0, sem_pend(&sem_handle, 0));
+        try std.testing.expectEqual(timed_out, sem_pend(&sem_handle, 0));
+        try std.testing.expectEqual(0, sem_release(&sem_handle));
+        try std.testing.expectEqual(0, sem_pend(&sem_handle, 0));
+        try std.testing.expectEqual(timed_out, mutex_pend(&mutex_handle, 0));
+        try std.testing.expectEqual(bad_mutex, mutex_release(&mutex_handle));
+    }
+    try std.testing.expectEqual(0, mutex_release(&mutex_handle));
+    {
+        const isr = rtos.TestScheduler.enter_isr();
+        defer isr.leave();
+        try std.testing.expectEqual(0, mutex_pend(&mutex_handle, 0));
+        try std.testing.expectEqual(timed_out, mutex_pend(&mutex_handle, 0));
+        try std.testing.expectEqual(0, mutex_release(&mutex_handle));
+    }
+    try std.testing.expectEqual(null, current.owned_mutexes);
+    try std.testing.expectEqual(null, mutex.base.state.owner);
+    try std.testing.expectEqual(null, mutex.base.interrupt_owner);
+    try std.testing.expectEqual(null, semaphore.wait_queue.list.first);
+    try std.testing.expectEqual(&current, rtos.get_current_task());
 }

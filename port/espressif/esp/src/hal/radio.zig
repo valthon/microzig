@@ -179,9 +179,10 @@ pub fn deinit() if (coex_enabled) error{WouldBlock}!void else void {
 
 /// Semaphore slot counters for a coexistence image. `task_calls` counts
 /// take/give calls on the task slots, which the coex scheme locks and every
-/// Wi-Fi driver semaphore share; `from_isr_calls` counts the from-ISR slots,
-/// which only the coex core lock uses. An interrupt entry into a task slot
-/// panics rather than counting. Coexistence images only.
+/// Wi-Fi driver semaphore share; `from_isr_calls` counts interrupt-context
+/// entries: the coex core lock's from-ISR slots, Wi-Fi semaphore gives from
+/// an interrupt, and zero-tick takes from an interrupt. Any other interrupt
+/// entry into a task slot panics rather than counting. Coexistence images only.
 pub fn coex_semaphore_stats() @import("radio/coex.zig").SemaphoreStats {
     if (!coex_enabled) @compileError("coex_semaphore_stats requires a coexistence radio selection");
     return @import("radio/coex.zig").semaphore_stats();

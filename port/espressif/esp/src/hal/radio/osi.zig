@@ -303,9 +303,11 @@ pub fn semphr_delete(ptr: ?*anyopaque) callconv(.c) void {
 /// ioctl's result only then, and otherwise returns 0 (C3 and C6 libnet80211.a
 /// ieee80211_ioctl+0x1b8..0x1be in the v5.5.1 and v6.1 libraries).
 pub fn semphr_take(ptr: ?*anyopaque, tick: u32) callconv(.c) i32 {
+    const sem: *rtos.Semaphore = @ptrCast(@alignCast(ptr));
+    if (tick == 0 and rtos.in_isr()) return @intFromBool(sem.take_from_isr());
+    rtos.require_task_context();
     log.debug("semphr_take {?} {}", .{ ptr, tick });
 
-    const sem: *rtos.Semaphore = @ptrCast(@alignCast(ptr));
     const timeout: rtos.Timeout = switch (tick) {
         0 => .non_blocking,
         c.OSI_FUNCS_TIME_BLOCKING => .never,
@@ -320,11 +322,9 @@ pub fn semphr_take(ptr: ?*anyopaque, tick: u32) callconv(.c) i32 {
 }
 
 pub fn semphr_give(ptr: ?*anyopaque) callconv(.c) i32 {
-    log.debug("semphr_give {?}", .{ptr});
-
+    if (!rtos.in_isr()) log.debug("semphr_give {?}", .{ptr});
     const sem: *rtos.Semaphore = @ptrCast(@alignCast(ptr));
-    sem.give();
-    return 1;
+    return @intFromBool(sem.try_give());
 }
 
 pub fn wifi_thread_semphr_get() callconv(.c) ?*anyopaque {
@@ -550,7 +550,7 @@ pub fn queue_delete(ptr: ?*anyopaque) callconv(.c) void {
 }
 
 pub fn queue_send(ptr: ?*anyopaque, item_ptr: ?*anyopaque, block_time_tick: u32) callconv(.c) i32 {
-    log.debug("queue_send {?} {?} {}", .{ ptr, item_ptr, block_time_tick });
+    if (!rtos.in_isr()) log.debug("queue_send {?} {?} {}", .{ ptr, item_ptr, block_time_tick });
 
     const queue: *QueueWrapper = @ptrCast(@alignCast(ptr));
     const item: [*]const u8 = @ptrCast(@alignCast(item_ptr));
@@ -583,7 +583,7 @@ pub fn queue_send_to_back(ptr: ?*anyopaque, item_ptr: ?*anyopaque, block_time_ti
 }
 
 pub fn queue_send_to_front(ptr: ?*anyopaque, item_ptr: ?*anyopaque, block_time_tick: u32) callconv(.c) i32 {
-    log.debug("queue_send_to_front {?} {?} {}", .{ ptr, item_ptr, block_time_tick });
+    if (!rtos.in_isr()) log.debug("queue_send_to_front {?} {?} {}", .{ ptr, item_ptr, block_time_tick });
 
     const queue: *QueueWrapper = @ptrCast(@alignCast(ptr));
     const item: [*]const u8 = @ptrCast(@alignCast(item_ptr));
@@ -597,7 +597,7 @@ pub fn queue_send_to_front(ptr: ?*anyopaque, item_ptr: ?*anyopaque, block_time_t
 }
 
 pub fn queue_recv(ptr: ?*anyopaque, item_ptr: ?*anyopaque, block_time_tick: u32) callconv(.c) i32 {
-    log.debug("queue_recv {?} {?} {}", .{ ptr, item_ptr, block_time_tick });
+    if (!rtos.in_isr()) log.debug("queue_recv {?} {?} {}", .{ ptr, item_ptr, block_time_tick });
 
     const queue: *QueueWrapper = @ptrCast(@alignCast(ptr));
     const item: [*]u8 = @ptrCast(@alignCast(item_ptr));
@@ -2026,6 +2026,8 @@ test "ISR queue send and yield are silent with OSI debug logging enabled" {
     log.debug("verify OSI debug logging is enabled", .{});
     try std.testing.expectEqual(1, root.osi_logs);
     root.osi_logs = 0;
+    const isr = rtos.TestScheduler.enter_isr();
+    defer isr.leave();
     var buffer: [1]u8 = undefined;
     var queue: QueueWrapper = .{ .item_len = 1, .inner = .init(&buffer) };
     var item: u8 = 42;
@@ -2281,4 +2283,22 @@ test "a driver deinit answered with NOT_INIT joins and frees the PP task" {
     try std.testing.expect(backend.joined == worker and backend.released);
     try std.testing.expect(shutdown.stage == .off and shutdown.worker == null);
     try std.testing.expectEqual(accounting.allocated_bytes, accounting.freed_bytes);
+}
+
+test "OSI callbacks take and receive immediately in ISR context" {
+    const isr = rtos.TestScheduler.enter_isr();
+    defer isr.leave();
+    var sem: rtos.Semaphore = .init(1, 1);
+    try std.testing.expectEqual(1, semphr_take(&sem, 0));
+    try std.testing.expectEqual(0, semphr_take(&sem, 0));
+
+    var item: u8 = 42;
+    var storage: [1]u8 = undefined;
+    var queue: QueueWrapper = .{ .item_len = 1, .inner = .init(&storage) };
+    try std.testing.expectEqual(-1, queue_recv(&queue, &item, 0));
+    try std.testing.expectEqual(1, queue_send_to_front(&queue, &item, 0));
+    item = 0;
+    try std.testing.expectEqual(1, queue_recv(&queue, &item, 0));
+    try std.testing.expectEqual(42, item);
+    try std.testing.expectEqual(-1, queue_recv(&queue, &item, 0));
 }

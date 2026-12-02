@@ -700,12 +700,14 @@ pub fn build(b: *std.Build) void {
                 .{ "rejects the hardware stop", "Wi-Fi stop: the PP queue rejected the hardware stop (ESP_ERR_WIFI_POST)" },
                 .{ "rejects both stops", "Wi-Fi stop: the PP queue rejected the interface stop and the hardware stop (ESP_ERR_WIFI_POST)" },
                 .{ "fails after the interfaces stopped", "Wi-Fi stop failed after the interfaces stopped" },
+                .{ "installed Wi-Fi ISR give and yield request deferred dispatch", "" },
                 .{ "timer setfn panics when allocation fails", "radio timer_setfn: out of memory" },
             } else if (radios == .h2_ble_only) &.{
                 .{ "H2 callout init panics when the callout allocation fails", "BLE NPL allocation failed" },
                 .{ "H2 callout init panics when the nested event allocation fails", "BLE NPL allocation failed" },
             } else &.{
                 .{ "timer worker cannot release its own final reference", "radio timer worker cannot release its own final reference" },
+                .{ "installed Wi-Fi ISR give and yield request deferred dispatch", "" },
                 .{ "ISR queue send and yield are silent with OSI debug logging enabled", "" },
             };
             const scheduler_probe = "RTOS invalid scheduler entry points panic";
