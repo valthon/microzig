@@ -355,7 +355,7 @@ pub const Wifi = struct {
 
         if (radio.coex_enabled and callbacks.active()) return error.WifiSessionBusy;
         // A released handle can still have a queued stop or a connect the stop gave up on.
-        if (self.calls.stops != 0 or self.calls.connects != 0 or self.stop_lock.locked != null)
+        if (self.calls.stops != 0 or self.calls.connects != 0 or self.stop_lock.state.owner != null)
             return error.WifiSessionBusy;
         if (!microzig.options.hal.radio.radios.wifi) return error.UnsupportedRadioProtocol;
         if (compatibility.chip == .esp32_c6 and config.power_save_mode != .none)
@@ -773,7 +773,7 @@ pub const Wifi = struct {
             if (radio.coex_enabled and operation == .deinit) {
                 // Claim the lifecycle and close connect admission in the same critical section.
                 if (!self.take_lifecycle()) return error.WouldBlock;
-            } else if (self.stop_lock.locked == callbacks.current_task()) {
+            } else if (self.stop_lock.state.owner == callbacks.current_task()) {
                 break :blk true;
             }
             self.calls.stops += 1;
@@ -1291,21 +1291,21 @@ pub const Protocol = enum(u8) {
 };
 
 const HostStopLock = struct {
-    locked: ?*rtos.Task = null,
+    state: struct { owner: ?*rtos.Task = null } = .{},
     on_wait: ?*const fn (*HostStopLock) void = null,
 
     fn lock_with_timeout(self: *HostStopLock, _: rtos.Timeout) rtos.TimeoutError!void {
-        if (self.locked != null) {
+        if (self.state.owner != null) {
             const on_wait = self.on_wait orelse return error.Timeout;
             on_wait(self);
         }
-        assert(self.locked == null);
-        self.locked = callbacks.current_task();
+        assert(self.state.owner == null);
+        self.state.owner = callbacks.current_task();
     }
 
     fn unlock(self: *HostStopLock) void {
-        assert(self.locked == callbacks.current_task());
-        self.locked = null;
+        assert(self.state.owner == callbacks.current_task());
+        self.state.owner = null;
     }
 };
 
@@ -1907,7 +1907,7 @@ const wifi_feature_caps: u64 = wifi_enable_enterprise;
 
 // The blob retains this OS adapter table through its C ABI.
 var g_wifi_osi_funcs: c.wifi_osi_funcs_t = osi_funcs: {
-    var f: c.wifi_osi_funcs_t = .{
+    var f: c.wifi_osi_funcs_t = if (callbacks.host_test) std.mem.zeroes(c.wifi_osi_funcs_t) else .{
         ._version = c.ESP_WIFI_OS_ADAPTER_VERSION,
         ._env_is_chip = osi.env_is_chip,
         ._set_intr = osi.set_intr,
@@ -1915,19 +1915,15 @@ var g_wifi_osi_funcs: c.wifi_osi_funcs_t = osi_funcs: {
         ._set_isr = osi.set_isr,
         ._ints_on = osi.ints_on,
         ._ints_off = osi.ints_off,
-        ._is_from_isr = osi.is_from_isr,
         ._spin_lock_create = osi.spin_lock_create,
         ._spin_lock_delete = osi.spin_lock_delete,
         ._wifi_int_disable = osi.wifi_int_disable,
         ._wifi_int_restore = osi.wifi_int_restore,
-        ._task_yield_from_isr = osi.task_yield_from_isr,
         ._semphr_create = osi.semphr_create,
         ._semphr_delete = osi.WifiPpSlots.delete_sem,
         // IDF v5.5.1 esp_wifi/esp32c6/esp_adapter.c:598-599 shares the
         // coex semaphore ABI. ieee80211_ioctl reads the driver's return
         // status only when its completion semaphore take returns pdTRUE.
-        ._semphr_take = if (radio.coex_enabled) @import("coex.zig").SemaphoreSlots.take else osi.semphr_take,
-        ._semphr_give = if (radio.coex_enabled) @import("coex.zig").SemaphoreSlots.give else osi.semphr_give,
         ._wifi_thread_semphr_get = osi.wifi_thread_semphr_get,
         ._mutex_create = osi.mutex_create,
         ._recursive_mutex_create = osi.wifi_recursive_mutex_create,
@@ -1937,7 +1933,6 @@ var g_wifi_osi_funcs: c.wifi_osi_funcs_t = osi_funcs: {
         ._queue_create = osi.queue_create,
         ._queue_delete = osi.queue_delete,
         ._queue_send = osi.queue_send,
-        ._queue_send_from_isr = osi.queue_send_from_isr,
         ._queue_send_to_back = osi.queue_send_to_back,
         ._queue_send_to_front = osi.queue_send_to_front,
         ._queue_recv = osi.queue_recv,
@@ -1967,11 +1962,8 @@ var g_wifi_osi_funcs: c.wifi_osi_funcs_t = osi_funcs: {
         ._phy_enable = osi.phy_enable,
         ._phy_update_country_info = osi.phy_update_country_info,
         ._read_mac = osi.read_mac,
-        ._timer_arm = osi.timer_arm,
-        ._timer_disarm = osi.timer_disarm,
         ._timer_done = osi.timer_done,
         ._timer_setfn = osi.wifi_timer_setfn,
-        ._timer_arm_us = osi.timer_arm_us,
         ._wifi_reset_mac = osi.wifi_reset_mac,
         ._wifi_clock_enable = osi.wifi_clock_enable,
         ._wifi_clock_disable = osi.wifi_clock_disable,
@@ -2031,10 +2023,18 @@ var g_wifi_osi_funcs: c.wifi_osi_funcs_t = osi_funcs: {
         ._coex_schm_flexible_period_get = osi.coex_schm_flexible_period_get,
         ._magic = @bitCast(c.ESP_WIFI_OS_ADAPTER_MAGIC),
     };
-    if (radio.coex_enabled) f._coex_schm_get_phase_by_idx = @import("coex.zig").coex_schm_get_phase_by_idx;
+    f._is_from_isr = osi.is_from_isr;
+    f._task_yield_from_isr = osi.task_yield_from_isr;
+    f._semphr_take = if (radio.coex_enabled) @import("coex.zig").SemaphoreSlots.take else osi.semphr_take;
+    f._semphr_give = if (radio.coex_enabled) @import("coex.zig").wifi_semphr_give else osi.semphr_give;
+    f._queue_send_from_isr = osi.queue_send_from_isr;
+    f._timer_arm = osi.timer_arm;
+    f._timer_disarm = osi.timer_disarm;
+    f._timer_arm_us = osi.timer_arm_us;
+    if (!callbacks.host_test and radio.coex_enabled) f._coex_schm_get_phase_by_idx = @import("coex.zig").coex_schm_get_phase_by_idx;
     // ESP32-C6 only: modem sleep retention hooks. Sleep isn't supported, so these must not be
     // called; stubs instead of null so a call shows up in the log instead of jumping to 0.
-    if (@hasField(c.wifi_osi_funcs_t, "_regdma_link_set_write_wait_content")) {
+    if (!callbacks.host_test and @hasField(c.wifi_osi_funcs_t, "_regdma_link_set_write_wait_content")) {
         f._regdma_link_set_write_wait_content = osi.regdma_link_set_write_wait_content;
         f._sleep_retention_find_link_by_id = osi.sleep_retention_find_link_by_id;
         f._wifi_bb_sleep_retention_attach = osi.wifi_sleep_retention_unsupported;
@@ -2043,9 +2043,67 @@ var g_wifi_osi_funcs: c.wifi_osi_funcs_t = osi_funcs: {
         f._wifi_mac_sleep_retention_detach = osi.wifi_sleep_retention_unsupported;
     }
     // ESP32-C6 (CONFIG_SOC_WIFI_HE_SUPPORT).
-    if (@hasField(c.wifi_osi_funcs_t, "_wifi_disable_ac_ax")) f._wifi_disable_ac_ax = osi.wifi_disable_ac_ax;
+    if (!callbacks.host_test and @hasField(c.wifi_osi_funcs_t, "_wifi_disable_ac_ax")) f._wifi_disable_ac_ax = osi.wifi_disable_ac_ax;
     break :osi_funcs f;
 };
+
+test "installed Wi-Fi ISR slots work from both scheduler contexts" {
+    const table = &g_wifi_osi_funcs;
+    var sem: rtos.Semaphore = .init(0, 1);
+    try std.testing.expect(!table._is_from_isr.?());
+    try std.testing.expectEqual(1, table._semphr_give.?(&sem));
+    try std.testing.expectEqual(0, table._semphr_give.?(&sem));
+    try std.testing.expectEqual(1, table._semphr_take.?(&sem, 0));
+
+    const timer = @import("timer.zig");
+    const noop = struct {
+        fn run(_: ?*anyopaque) callconv(.c) void {}
+    }.run;
+    var key = std.mem.zeroes(c.ets_timer);
+    try timer.setfn(std.testing.allocator, &key, noop, null);
+    defer timer.done(std.testing.allocator, &key);
+    table._timer_arm.?(&key, 1, false);
+    table._timer_disarm.?(&key);
+
+    const isr = rtos.TestScheduler.enter_isr();
+    defer isr.leave();
+    try std.testing.expect(table._is_from_isr.?());
+    try std.testing.expectEqual(1, table._semphr_give.?(&sem));
+    try std.testing.expectEqual(0, table._semphr_give.?(&sem));
+    try std.testing.expectEqual(1, table._semphr_take.?(&sem, 0));
+    var storage: [1]u8 = undefined;
+    var queue: osi.QueueWrapper = .{ .item_len = 1, .inner = .init(&storage) };
+    var item: u8 = 42;
+    var higher_priority: u32 = 0;
+    try std.testing.expectEqual(1, table._queue_send_from_isr.?(&queue, &item, &higher_priority));
+    try std.testing.expectEqual(42, storage[0]);
+    table._timer_arm.?(&key, 1, false);
+    table._timer_arm_us.?(&key, 10, true);
+    table._timer_disarm.?(&key);
+}
+
+test "installed Wi-Fi ISR give and yield request deferred dispatch" {
+    const root = @import("root");
+    if (!@hasDecl(root, "stop_panic_runner")) return error.SkipZigTest;
+    var caller: rtos.Task = .{ .context = undefined, .stack = &.{}, .priority = .lowest };
+    var waiter: rtos.Task = .{ .context = undefined, .stack = &.{}, .priority = .highest };
+    var sem: rtos.Semaphore = .init(0, 1);
+    var registration: rtos.PriorityWaitQueue.Waiter = .{ .task = &waiter };
+    rtos.TestScheduler.init(&caller);
+    var higher_priority = false;
+    rtos.make_ready(&waiter, &higher_priority);
+    rtos.TestScheduler.park(&sem.wait_queue, &registration);
+
+    const isr = rtos.TestScheduler.enter_isr();
+    defer isr.leave();
+    try std.testing.expectEqual(1, g_wifi_osi_funcs._semphr_give.?(&sem));
+    try std.testing.expectEqual(.ready, waiter.state);
+    try std.testing.expectEqual(1, root.isr_yield_requests);
+    try std.testing.expectEqual(1, g_wifi_osi_funcs._semphr_take.?(&sem, 0));
+    g_wifi_osi_funcs._task_yield_from_isr.?();
+    try std.testing.expectEqual(2, root.isr_yield_requests);
+    try std.testing.expectEqual(0, root.osi_logs);
+}
 
 pub const InternalError = wifi_status.Error;
 
@@ -2283,10 +2341,10 @@ test "coex Wi-Fi init releases each acquired stage and only the owner retries ro
 
         fn take_api(self: *@This()) bool {
             const caller = self.init_caller orelse &self.caller;
-            if (self.locks.api.owning_task) |locking_task| {
+            if (self.locks.api.state.owner) |locking_task| {
                 if (locking_task != caller) return false;
             }
-            self.locks.api.owning_task = caller;
+            self.locks.api.state.owner = caller;
             self.locks.api.value += 1;
             return true;
         }
@@ -2296,7 +2354,7 @@ test "coex Wi-Fi init releases each acquired stage and only the owner retries ro
         fn unlock_api(self: *@This()) void {
             assert(self.api_depth() > 0);
             self.locks.api.value -= 1;
-            if (self.locks.api.value == 0) self.locks.api.owning_task = null;
+            if (self.locks.api.value == 0) self.locks.api.state.owner = null;
         }
         fn detach(task: *rtos.Task) void {
             task.state = .exited;
@@ -2381,7 +2439,7 @@ test "coex Wi-Fi init releases each acquired stage and only the owner retries ro
         host.next_step = 0;
         try start_session(&host.state, &host);
         try host.rollback();
-        try std.testing.expect(host.joins == 1 and host.locks.api.owning_task == null);
+        try std.testing.expect(host.joins == 1 and host.locks.api.state.owner == null);
     }
 
     // Worker, reserved eloop timer, and the blob's wpa_cb.
@@ -2880,7 +2938,7 @@ test "a stop queued across single-radio teardown prevents reuse until it returns
         fn on_wait(lock: *HostStopLock) void {
             const handle: *Wifi = @fieldParentPtr("stop_lock", lock);
             const waiter = callbacks.host_current;
-            callbacks.host_current = lock.locked.?;
+            callbacks.host_current = lock.state.owner.?;
             defer callbacks.host_current = waiter;
 
             // The earlier task finishes teardown before this task acquires the lock.
@@ -2904,7 +2962,7 @@ test "a stop queued across single-radio teardown prevents reuse until it returns
     defer callbacks.host_current = previous_task;
     try std.testing.expectError(error.WifiNotInitialized, wifi.begin_stop(.stop));
     try std.testing.expectEqual(0, wifi.calls.stops);
-    try std.testing.expect(wifi.stop_lock.locked == null);
+    try std.testing.expect(wifi.stop_lock.state.owner == null);
     try std.testing.expect(!try wifi.claim_init(.{}));
     wifi.finish_init(.release);
 }
@@ -3200,11 +3258,8 @@ test "single-radio cleanup joins and reclaims both packet-worker deletion paths"
         const worker: *rtos.Task = @ptrCast(mem.ptr);
         worker.* = .{ .context = undefined, .stack = mem[@sizeOf(rtos.Task)..], .priority = .lowest, .state = .suspended };
         var queue: rtos.PriorityWaitQueue = .{};
-        var waiter: rtos.PriorityWaitQueue.Waiter = .{ .task = worker, .priority = .lowest };
-        if (manual) {
-            queue.list.append(&waiter.node);
-            worker.active_wait = .{ .queue = &queue, .node = &waiter.node };
-        }
+        var waiter: rtos.PriorityWaitQueue.Waiter = .{ .task = worker };
+        if (manual) rtos.TestScheduler.register_waiter(&queue, &waiter);
 
         var caller: rtos.Task = undefined;
         var backend: Backend = .{

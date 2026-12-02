@@ -1,5 +1,6 @@
 //! Test runner for radio panics. `<runner> <test name> <message>`
-//! runs the one test whose name ends with <test name>. An empty message
+//! runs the one test whose name ends with <test name>. An optional fourth
+//! argument selects a scenario. An empty message
 //! expects success. Otherwise the test must panic with exactly <message>.
 const builtin = @import("builtin");
 const std = @import("std");
@@ -21,6 +22,7 @@ fn count_osi_logs(comptime _: std.log.Level, comptime scope: @EnumLiteral(), com
     if (scope == .esp_radio_osi) osi_logs += 1;
 }
 
+pub var scenario: []const u8 = "";
 var expected_panic: []const u8 = "";
 
 fn check_panic(message: []const u8, _: ?usize) noreturn {
@@ -32,7 +34,8 @@ var args_buffer: [4096]u8 = undefined;
 pub fn main(init: std.process.Init.Minimal) void {
     var fba: std.heap.FixedBufferAllocator = .init(&args_buffer);
     const args = init.args.toSlice(fba.allocator()) catch std.process.exit(3);
-    if (args.len != 3) std.process.exit(3);
+    if (args.len != 3 and args.len != 4) std.process.exit(3);
+    if (args.len == 4) scenario = args[3];
     std.testing.allocator_instance = .init(std.heap.page_allocator, .{});
     std.testing.io_instance = .init(std.testing.allocator, .{});
     for (builtin.test_functions) |test_fn| {

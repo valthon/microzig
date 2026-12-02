@@ -9,16 +9,17 @@ pub const Deadlines = struct {
         earliest.* = @min(earliest.* orelse deadline_us, deadline_us);
     }
 
-    /// Returns true when a timer still needs dispatch in this pass.
-    pub fn wait(self: Deadlines, signal: anytype, now_us: u64, us_per_tick: u32) bool {
+    /// Returns whether a wait was requested. The worker checks for reloads
+    /// under the same interrupt guard so a requested wait actually blocks.
+    pub fn wait(self: Deadlines, signal: anytype, now_us: u64, now_ticks: u64, tick_hz: u32) bool {
         if (self.pending) |pending| {
-            if (pending <= now_us) return true;
+            if (pending <= now_us) return false;
         }
         if (self.dispatched) |dispatched| {
             if (dispatched <= now_us) {
                 // A pending reload would make a semaphore take return immediately.
                 signal.sleep_one_tick();
-                return false;
+                return true;
             }
         }
         const next = if (self.dispatched) |dispatched|
@@ -27,12 +28,12 @@ pub const Deadlines = struct {
             self.pending;
         if (next) |deadline| {
             const remaining = deadline - now_us;
-            const ticks: u32 = @intCast(std.math.clamp(remaining / us_per_tick, 1, std.math.maxInt(u32)));
-            signal.take_with_timeout(.{ .after = .from_ticks(ticks) }) catch {};
+            const ticks: u32 = @intCast(std.math.clamp((remaining *| tick_hz) / 1_000_000, 1, std.math.maxInt(u32)));
+            signal.take_until(signal.resolve_at(now_ticks, ticks)) catch {};
         } else {
-            signal.take_with_timeout(.never) catch {};
+            signal.take_until(.never) catch {};
         }
-        return false;
+        return true;
     }
 };
 
@@ -50,12 +51,16 @@ test "high priority repeating 500 us timer lets a lower priority task run" {
             self.worker_ready_us = (self.now_us / self.us_per_tick + 1) * self.us_per_tick;
         }
 
-        pub fn take_with_timeout(self: *@This(), timeout: TestTimeout) error{Timeout}!void {
+        pub fn resolve_at(_: *@This(), tick: u64, delay: u32) TestTimeout {
+            return @fromBackingInt(tick + delay);
+        }
+
+        pub fn take_until(self: *@This(), timeout: TestTimeout) error{Timeout}!void {
             if (self.pending_arm_signal) {
                 self.pending_arm_signal = false;
                 return;
             }
-            self.worker_ready_us = (self.now_us / self.us_per_tick + @backingInt(timeout.after)) * self.us_per_tick;
+            self.worker_ready_us = @backingInt(timeout) * self.us_per_tick;
             return error.Timeout;
         }
 
@@ -76,7 +81,7 @@ test "high priority repeating 500 us timer lets a lower priority task run" {
                 }
                 var next: Deadlines = .{};
                 next.include(deadline, due);
-                _ = next.wait(self, self.now_us, self.us_per_tick);
+                _ = next.wait(self, self.now_us, self.now_us / self.us_per_tick, 1_000_000 / self.us_per_tick);
             }
         }
     };
@@ -88,12 +93,7 @@ test "high priority repeating 500 us timer lets a lower priority task run" {
     }
 }
 
-const TestTimeout = union(enum) {
-    after: enum(u32) {
-        _,
-        pub fn from_ticks(ticks: u32) @This() {
-            return @fromBackingInt(ticks);
-        }
-    },
-    never,
+const TestTimeout = enum(u64) {
+    never = std.math.maxInt(u64),
+    _,
 };

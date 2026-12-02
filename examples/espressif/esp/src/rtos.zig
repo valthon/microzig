@@ -139,9 +139,7 @@ fn run() !Results {
         if (!is_h2) std.log.info("got item: {}", .{item});
         passed.* = item == expected;
     }
-    // The H2 image runs once and keeps its producer allocation. The shared RTOS
-    // reclamation contract is tracked in issue #121.
-    if (!is_h2) rtos.wait_and_free(gpa, task);
+    rtos.wait_and_free(gpa, task);
     const reference: esp.timer.Group = .timg0;
     if (is_h2) {
         reference.configure(.{});
@@ -155,12 +153,7 @@ fn run() !Results {
         results.timed_out = err == error.Timeout;
         if (is_h2) {
             const elapsed = try reference.read() -% start;
-            const exited = block: {
-                const cs = microzig.interrupt.enter_critical_section();
-                defer cs.leave();
-                break :block task.state == .exited;
-            };
-            results.timed_out = results.timed_out and exited and elapsed >= 990_000 and elapsed <= 1_010_000;
+            results.timed_out = results.timed_out and elapsed >= 990_000 and elapsed <= 1_010_000;
         }
         std.log.info("consumer: {s}", .{@errorName(err)});
     }

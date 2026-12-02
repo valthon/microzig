@@ -12,7 +12,7 @@ pub const options = .{ .hal = .{
         .enable = true,
         .priority_bits = 4,
         .ready_queue_force_no_buckets = false,
-        .preempt_same_priority_tasks_on_tick = false,
+        .preempt_same_priority_tasks_on_tick = true,
         .paint_stack_byte = @as(?u8, 0xa5),
         .tick_freq = hal.rtos.TickFrequency.from_hz(@import("test-ble-options").tick_hz),
         .cpu_interrupt = struct {

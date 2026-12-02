@@ -122,11 +122,13 @@ pub fn delete_blob_task(
     handle: ?*anyopaque,
     current: *rtos.Task,
     retained_worker: ?*rtos.Task,
-    comptime detach: anytype,
+    comptime delete_other: anytype,
     comptime yield: anytype,
 ) void {
+    rtos.require_task_context();
     const task: *rtos.Task = @ptrCast(@alignCast(handle orelse return yield(.exit)));
     if (task == current) return yield(.exit);
-    detach(task);
+    if (task != retained_worker) rtos.require_reap_context();
+    delete_other(task);
     if (task != retained_worker) rtos.free_exited_task(callback_allocator(), task);
 }

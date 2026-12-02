@@ -68,10 +68,10 @@ coexistence clock counts for Wi-Fi, BLE, 802.15.4 and calibration in the same cr
 that applies the gates (`port/espressif/esp/src/hal/analog/esp32_c6.zig:shared_clocks_set_enabled`).
 The coexistence BT baseband has its own mutex and runs blob init on the first acquire.
 
-**Keep timer keys and callback arguments live.** Call timer hooks from a task. Register a stable
-key with `setfn` before arming and keep it stable while registered. The blob's void registration hook
-panics if it cannot allocate a new timer. Millisecond arms accept the full `u32` range. Under the list mutex the worker
-disarms a one-shot or advances a repeating timer, then invokes the callback outside the mutex.
+**Keep timer keys and callback arguments live.** Register a stable key from a task before arming
+and keep it stable while registered. The blob's void registration hook panics if it cannot allocate
+a new timer. Millisecond arms accept the full `u32` range. The worker disarms a one-shot or advances
+a repeating timer under the timer critical section and invokes the selected callback after leaving.
 Keep the argument valid until the selected callback returns, even after re-registration, disarm or removal.
 Quiesce timer producers before final release. Run final release from another task. A single-radio
 final release from the timer worker panics before attempting the join.
@@ -86,7 +86,7 @@ aligned, writable `usize` handle slot to both task-create hooks
 (`port/espressif/esp/src/hal/radio/osi.zig:task_create_common`). Keep the C task-name storage valid
 for the life of the task because `port/espressif/esp/src/hal/rtos.zig:spawn` stores the slice by reference.
 Creation ignores core affinity and returns 1 on success or 0 on spawn failure. The delete slot
-exits the calling task for a null or current-task handle. Given another quiesced blob task's
+exits the calling task for a null or current-task handle. Given another blob task's
 handle, it removes that task from the scheduler and frees it through the callback allocation route.
 Wi-Fi teardown retains ownership of the packet worker's allocation until it joins the worker.
 Task queue send and
@@ -143,12 +143,14 @@ resets the MAC before releasing PHY, clocks and the common reference (`port/espr
 | In use | Wi-Fi and 802.15.4 release their own references at teardown. Call `radio.deinit` only for a reference you acquired directly. Later acquires and nonfinal releases leave the worker running. |
 | Final release | The releasing task sets the atomic exit flag and gives the reload semaphore to wake a worker waiting on it. During an overdue timer sleep the worker checks the flag when the sleep ends at the next RTOS tick. If a callback is running, the worker checks the flag when the callback returns. The releasing task joins the worker, then frees it and the timer nodes through the original route. |
 
-The coex init mutex serializes heap attachment, acquire and release. The timer list mutex
-serializes hooks and worker scans. The static coex adapter, semaphore slots and ROM table survive
-final release. The blob can reuse the core semaphore on retry after calling the delete hook during
+The coex init mutex serializes heap attachment, acquire and release. Timer handles store the registered node pointer
+and generation in the words reserved by the legacy timer ABI. A guarded generation
+change invalidates all handles at final release. The detached registration list is freed outside
+the guard. Allocation and callbacks also run outside the guard. The static coex adapter, semaphore
+slots and ROM table survive final release. The blob can reuse the core semaphore on retry after calling the delete hook during
 failed pre-init. Preserve the slot's state and ownership in `port/espressif/esp/src/hal/radio/coex.zig:keep_semaphore`.
-The core lock uses the RTOS context query to select task or ISR slots. The scheme lock and coex
-Wi-Fi use task slots. See `port/espressif/esp/src/hal/radio/coex.zig:adapter`.
+The core lock uses the RTOS context query to select task or ISR slots. The scheme lock uses task
+slots. Coex Wi-Fi selects the ISR slots for zero-tick take and give during an interrupt. See `port/espressif/esp/src/hal/radio/coex.zig:adapter`.
 
 | Entry or event | Context and contract |
 | --- | --- |
@@ -158,10 +160,39 @@ Wi-Fi use task slots. See `port/espressif/esp/src/hal/radio/coex.zig:adapter`.
 | Coex scheme timer slots | They panic on ISR entry. Scheme `setfn` requires the pre-init reservation. |
 | ISR queue send and yield | These hooks are silent in all images. Coex BLE status set/clear hooks are also silent. |
 | Wi-Fi interrupt dispatch | The initial callback slot is empty. Registration and removal publish the callback and argument together with interrupts masked. Dispatch calls an installed handler. |
+| Vendor task deletion | By-handle deletion drops an already granted wake through `detach_task`. Self-deletion exits from the running task. The Wi-Fi PP fallback deletes by handle and retains the worker for the teardown owner to reap. |
+| Wi-Fi semaphore take | A zero-tick take can poll from an ISR. Blocking takes require task context. |
+| Wi-Fi semaphore give | Gives in task or ISR context, returns 0 when full, and requests deferred dispatch on a higher-priority ISR wake. IDF v6.1.1 uses the task give wrapper for this slot. |
+| Wi-Fi legacy timers | Arm (ms or µs) and disarm can run in a task or an ISR, matching the IDF legacy timer start and stop paths. Setfn and done require task context. |
 | Wi-Fi ISR context query | Reports the RTOS interrupt context, including false from tasks. |
-| Timer deadline | The worker treats a zero repeat period as one microsecond and checks for exit between callbacks. It samples the clock again after callbacks and immediately rescans if a one-shot or repeat that has yet to run in this pass is due. Each timer runs at most once per pass, including a one-shot that rearms itself. If only timers that already ran are overdue, the worker sleeps until the next RTOS tick even when a reload is pending. Timers armed during that sleep are checked in the next pass. Other finite waits request at least one RTOS tick and can wake on reload. |
+| Timer deadline | The worker visits the unsorted registration list under its mutex. Each dispatched node records the generation, which advances only after the worker blocks or sleeps. The worker releases the mutex around each callback, then resumes from the next unvisited registration. Repeats advance by whole periods from the prior deadline and coalesce periods already missed at selection. Explicit rearm replaces the deadline. After dispatch, the worker reads all armed deadlines under the list mutex and per-node interrupt guards. If a due node has yet to dispatch in the current generation, the worker rescans immediately with the same generation. If all due nodes already dispatched in that generation, it sleeps one RTOS tick. Otherwise it waits on the reload semaphore until the next deadline. |
+| Wakes with interrupts masked | The semaphore, queue, mutex and timer reload paths pend the scheduler interrupt when they wake a higher-priority task inside an outer critical section. Dispatch can occur after the outer section restores interrupts. |
+| Finite radio waits | BLE NPL event retrieval keeps the original scheduler deadline through the semaphore wait and rechecks expiry before consuming a woken event. The timer worker and H2 PHY tracker anchor their rounded waits to the scheduler tick sampled alongside their native clock. They recheck the native deadline before dispatch or tracking. |
+
+| Timer state | Transition and guard |
+| --- | --- |
+| Unregistered or prior generation | The handle lookup misses. A task can allocate and publish a registration under the timer mutex. |
+| Registered, disarmed | Arm publishes a deadline and period in a short critical section. |
+| Armed | Arm replaces the deadline and period. Disarm clears the deadline. The worker claims a due callback and clears or advances the deadline under the same critical section. |
+| Callback selected | The mutex is released before dispatch. Task deletion can advance the worker cursor before freeing its node. The callback and argument were copied at selection. |
+| Deregistered | A task clears the handle under the interrupt guard, unlinks the node under the mutex and frees it. |
+
+| Timing quantity | Bound and source |
+| --- | --- |
+| Arm and disarm under the interrupt guard | Constant work per handle. Arm snapshots the native clock and updates one node. Its reload give can wake one worker. Disarm clears one deadline. |
+| Worker walk | Linear in registered nodes per dispatch walk and deadline rescan. A collection that finds a due node not yet dispatched in the current generation always rescans first. Otherwise a reload posted during collection triggers one retry, and if another reload invalidates the retry, the worker sleeps one tick before collecting again. The interrupt guard covers one node at a time. List changes and traversal use the task mutex. Each selected callback runs outside both guards. |
+| Delayed tick service | The tick ISR catches up from its dedicated periodic counter. Radio timers use the native microsecond clock for callback deadlines and the serviced scheduler count for the reload wait. See [ESP RTOS timing](esp-rtos.md#5-timing-budget). |
 
 ## Prior art
+
+- The RV32 legacy ABI stores the node pointer at byte 16 of the 20-byte handle.
+  ESP-IDF v6.1.1 `components/esp_timer/src/ets_timer_legacy.c:29–36` calls the pointer
+  field `timer_arg`. The Wi-Fi blob headers spell the same field `priv`. The adapter
+  allocates the node at registration, reuses it on arm and disarm, and clears the pointer
+  and frees the node on deregistration. [esp-radio’s timer adapter](https://github.com/esp-rs/esp-hal/blob/main/esp-radio/src/compat/timer_compat.rs)
+  also keeps its timer pointer in that field.
+- ESP-IDF v6.1.1 `timer_process_alarm` advances periodic alarms from their prior deadline.
+  [`components/esp_timer/src/esp_timer.c`](https://github.com/espressif/esp-idf/blob/v6.1.1/components/esp_timer/src/esp_timer.c)
 
 The HAL credits esp-rs esp-radio. The coex layout and PHY bookkeeping follow IDF v5.5.1 as cited
 at `port/espressif/esp/src/hal/radio/coex_abi.zig:Adapter` and `port/espressif/esp/src/hal/radio/phy_modems.zig:State`.
@@ -177,8 +208,9 @@ The ESP port's `test` step (`port/espressif/esp/build.zig:build`) runs these hos
 
 - `hal-host-coex` imports the shared tests via the HAL. Selection is checked by “each single radio is accepted and Wi-Fi is the default” and “Wi-Fi + BLE is the supported coexistence set” in `radio/radios.zig`. The `invalid-radio-selection` builds check rejected selections.
 - Common lifetime, allocation and entry guards are checked by “coexistence radio allocations come from the shared heap and survive release of the first radio owner”, “a coexistence radio init before attach_shared_heap returns SharedHeapNotAttached and acquires nothing”, “attach_shared_heap attaches once; a second attach is rejected and keeps the first heap” and “host radio rejects interrupt entry and a non-PLL clock before acquiring resources” in `port/espressif/esp/src/hal/radio.zig`.
-- “deinit returns every node to the allocator it is given” in `radio/timer.zig` checks list reclamation. “high priority repeating 500 us timer lets a lower priority task run” in `radio/coex_timer_wait.zig` models the shared wait policy. The timer worker tests exercise deadline crossings during callbacks, self-rearming one-shots, and exit between callbacks.
+- “deinit returns every node to the allocator it is given” in `radio/timer.zig` checks list reclamation. “high priority repeating 500 us timer lets a lower priority task run” in `radio/coex_timer_wait.zig` models the shared wait policy. The timer worker tests cover phase-preserving repeat rearm, deadlines crossed during callbacks, self-rearming and cross-rearming one-shots, task and ISR arms behind the cursor, registration during a callback, removal during a callback, and exit between callbacks.
 - “first enable powers on and only the last modem's disable powers off”, “tracking groups Wi-Fi apart from BT and 802.15.4 with separate stamps” and “802.15.4 shares the BT tracking group” in `radio/phy_modems.zig` check bookkeeping. “calibration and 802.15.4 release only their own references” and “baseband init runs only on transition from zero users” in `radio/shared_clocks.zig` check the counter rules.
+- The legacy timer ISR tests exercise millisecond and microsecond arm, disarm, and task-only registration and deletion. The Wi-Fi semaphore tests cover a full semaphore and deferred dispatch after an ISR wakes a higher-priority task.
 - `coex-layout` compiles the adapter layout assertions for RV32. `coex-callback-test` checks silent status/yield, task semaphore panics, the timer guards with a stub target, and BLE start resuming after spawn in a 100 Hz scheduler model where a one-millisecond wait would round down to zero. “core ISR slots report a wake and ordinary scheme slots forward the task timeout” and “coex and Wi-Fi retain boot locks and ROM callbacks across fresh radio arenas” in `radio/coex.zig` check slot behavior and boot storage with fakes, including core semaphore reuse after failed pre-init.
 - “public Wi-Fi deinit completes when StaStop calls public init” checks common lifecycle refusal from a Wi-Fi callback. “public Wi-Fi stop hands every stop step the reserved ioctl” checks the coex stop allocation. `hal-host-wifi_only` runs “single-radio adapter runs before driver init and releases the radio on failure”. All three are in `radio/wifi.zig`. See the [Wi-Fi evidence](esp-wifi-handle.md#evidence) for the other handle and cleanup tests.
 - “a driver deinit without heap for its ioctl stays pending and is retried” and “a deleted blob task is freed into the callback route, the PP task only by teardown” in `radio/osi.zig` check deinit allocation and worker reclamation.
@@ -208,7 +240,7 @@ The ESP port's `test` step (`port/espressif/esp/build.zig:build`) runs these hos
 - There are no direct tests of common hardware bring-up and rollback, hardware PHY or clock
   updates, worker join or timer key and argument lifetime, or single-radio allocator
   routing across overlapping references. Blob core lock routing, the general OSI task and queue
-  contracts, Wi-Fi timer slot context, BLE start admission and post-claim failure, and
+  contracts, BLE start admission and post-claim failure, and
   802.15.4 teardown order also lack direct tests.
 
 ## Open questions

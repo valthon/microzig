@@ -303,9 +303,11 @@ pub fn semphr_delete(ptr: ?*anyopaque) callconv(.c) void {
 /// ioctl's result only then, and otherwise returns 0 (C3 and C6 libnet80211.a
 /// ieee80211_ioctl+0x1b8..0x1be in the v5.5.1 and v6.1 libraries).
 pub fn semphr_take(ptr: ?*anyopaque, tick: u32) callconv(.c) i32 {
+    const sem: *rtos.Semaphore = @ptrCast(@alignCast(ptr));
+    if (tick == 0 and rtos.in_isr()) return @intFromBool(sem.take_from_isr());
+    rtos.require_task_context();
     log.debug("semphr_take {?} {}", .{ ptr, tick });
 
-    const sem: *rtos.Semaphore = @ptrCast(@alignCast(ptr));
     const timeout: rtos.Timeout = switch (tick) {
         0 => .non_blocking,
         c.OSI_FUNCS_TIME_BLOCKING => .never,
@@ -320,11 +322,9 @@ pub fn semphr_take(ptr: ?*anyopaque, tick: u32) callconv(.c) i32 {
 }
 
 pub fn semphr_give(ptr: ?*anyopaque) callconv(.c) i32 {
-    log.debug("semphr_give {?}", .{ptr});
-
+    if (!rtos.in_isr()) log.debug("semphr_give {?}", .{ptr});
     const sem: *rtos.Semaphore = @ptrCast(@alignCast(ptr));
-    sem.give();
-    return 1;
+    return @intFromBool(sem.try_give());
 }
 
 pub fn wifi_thread_semphr_get() callconv(.c) ?*anyopaque {
@@ -334,67 +334,41 @@ pub fn wifi_thread_semphr_get() callconv(.c) ?*anyopaque {
 const RecursiveMutex = struct {
     recursive: bool,
     value: u32 = 0,
-    owning_task: ?*rtos.Task = null,
-    prev_priority: ?rtos.Priority = null,
-    wait_queue: rtos.PriorityWaitQueue = .{},
+    state: rtos.MutexState = .{},
 
     pub fn lock(mutex: *RecursiveMutex) void {
+        rtos.require_task_context();
+        const enabled = rtos.interrupts_enabled();
         const cs = enter_critical_section();
         defer cs.leave();
 
         const current_task = rtos.get_current_task();
 
-        if (mutex.owning_task == current_task) {
+        if (mutex.state.owner == current_task) {
             assert(mutex.recursive);
             mutex.value += 1;
             return;
         }
 
-        while (mutex.owning_task) |owning_task| {
-            // Owning task inherits the priority of the current task if it the
-            // current task has a bigger priority.
-            if (@backingInt(current_task.priority) > @backingInt(owning_task.priority)) {
-                mutex.prev_priority = owning_task.priority;
-                owning_task.priority = current_task.priority;
-                var _hptw = false;
-                rtos.make_ready(owning_task, &_hptw);
-            }
-
-            mutex.wait_queue.wait(null);
-        }
-
+        rtos.acquire_mutex(&mutex.state, .never, enabled) catch unreachable;
         assert(mutex.value == 0);
-        mutex.value += 1;
-        mutex.owning_task = current_task;
+        mutex.value = 1;
     }
 
     pub fn unlock(mutex: *RecursiveMutex) bool {
+        rtos.require_task_context();
+        const enabled = rtos.interrupts_enabled();
         const cs = enter_critical_section();
         defer cs.leave();
 
-        assert(mutex.owning_task == rtos.get_current_task());
+        assert(mutex.state.owner == rtos.get_current_task());
 
         assert(mutex.value > 0);
         mutex.value -= 1;
-        if (mutex.value <= 0) {
-            const owning_task = mutex.owning_task.?;
+        if (mutex.value != 0) return false;
 
-            // Restore the priority of the task
-            if (mutex.prev_priority) |prev_priority| {
-                owning_task.priority = prev_priority;
-                mutex.prev_priority = null;
-            }
-
-            mutex.owning_task = null;
-
-            var hptw = false;
-            mutex.wait_queue.wake_one(&hptw);
-            if (hptw) rtos.yield_from_cs(.reschedule);
-
-            return true;
-        } else {
-            return false;
-        }
+        rtos.release_mutex(&mutex.state, enabled);
+        return true;
     }
 };
 
@@ -409,7 +383,7 @@ pub const WifiBootLocks = struct {
     pub fn api_depth(self: *WifiBootLocks, caller: *rtos.Task) u32 {
         const cs = enter_critical_section();
         defer cs.leave();
-        return if (self.api.owning_task == caller) self.api.value else 0;
+        return if (self.api.state.owner == caller) self.api.value else 0;
     }
 
     pub fn install(self: *WifiBootLocks, api_slot: *?*anyopaque, global_slot: *?*anyopaque) void {
@@ -510,6 +484,9 @@ pub fn mutex_delete(ptr: ?*anyopaque) callconv(.c) void {
     const mutex: *RecursiveMutex = @ptrCast(@alignCast(ptr));
     // The eloop lock is static for the boot; v6.1 eloop never deletes it.
     if (mutex == &eloop_lock) @panic("blob deleted the boot-lifetime eloop lock");
+    const cs = enter_critical_section();
+    defer cs.leave();
+    if (!mutex.state.is_idle()) @panic("cannot delete an owned or contended mutex");
     callback_allocator().destroy(mutex);
 }
 
@@ -573,7 +550,7 @@ pub fn queue_delete(ptr: ?*anyopaque) callconv(.c) void {
 }
 
 pub fn queue_send(ptr: ?*anyopaque, item_ptr: ?*anyopaque, block_time_tick: u32) callconv(.c) i32 {
-    log.debug("queue_send {?} {?} {}", .{ ptr, item_ptr, block_time_tick });
+    if (!rtos.in_isr()) log.debug("queue_send {?} {?} {}", .{ ptr, item_ptr, block_time_tick });
 
     const queue: *QueueWrapper = @ptrCast(@alignCast(ptr));
     const item: [*]const u8 = @ptrCast(@alignCast(item_ptr));
@@ -606,7 +583,7 @@ pub fn queue_send_to_back(ptr: ?*anyopaque, item_ptr: ?*anyopaque, block_time_ti
 }
 
 pub fn queue_send_to_front(ptr: ?*anyopaque, item_ptr: ?*anyopaque, block_time_tick: u32) callconv(.c) i32 {
-    log.debug("queue_send_to_front {?} {?} {}", .{ ptr, item_ptr, block_time_tick });
+    if (!rtos.in_isr()) log.debug("queue_send_to_front {?} {?} {}", .{ ptr, item_ptr, block_time_tick });
 
     const queue: *QueueWrapper = @ptrCast(@alignCast(ptr));
     const item: [*]const u8 = @ptrCast(@alignCast(item_ptr));
@@ -620,7 +597,7 @@ pub fn queue_send_to_front(ptr: ?*anyopaque, item_ptr: ?*anyopaque, block_time_t
 }
 
 pub fn queue_recv(ptr: ?*anyopaque, item_ptr: ?*anyopaque, block_time_tick: u32) callconv(.c) i32 {
-    log.debug("queue_recv {?} {?} {}", .{ ptr, item_ptr, block_time_tick });
+    if (!rtos.in_isr()) log.debug("queue_recv {?} {?} {}", .{ ptr, item_ptr, block_time_tick });
 
     const queue: *QueueWrapper = @ptrCast(@alignCast(ptr));
     const item: [*]u8 = @ptrCast(@alignCast(item_ptr));
@@ -957,6 +934,7 @@ pub const WifiShutdown = struct {
     // (argument and slot load at +0x108/+0x10a) or C6 +0x110 (+0x10a/+0x10c).
     pub fn join_worker(self: *WifiShutdown, backend: anytype) void {
         const task = self.worker orelse return;
+        rtos.require_reap_context();
         backend.join(task);
         rtos.free_exited_task(callback_allocator(), task);
         self.worker = null;
@@ -994,10 +972,10 @@ pub const WifiShutdown = struct {
     /// libwpa_supplicant.a's wpa2_task, which only the WPA2-Enterprise API
     /// creates (the port has none; the v6.1 supplicant has no WPS task).
     /// Starting any of them would leak its stack and TCB for the boot.
-    pub fn delete_task(self: *WifiShutdown, handle: ?*anyopaque, current: *rtos.Task, comptime detach: anytype, comptime yield: anytype) void {
+    pub fn delete_task(self: *WifiShutdown, handle: ?*anyopaque, current: *rtos.Task, comptime delete_other: anytype, comptime yield: anytype) void {
         // Shutdown joins the PP task on both manual and self-delete paths,
         // including rollback inside esp_wifi_init_internal.
-        delete_blob_task(handle, current, self.worker, detach, yield);
+        delete_blob_task(handle, current, self.worker, delete_other, yield);
     }
 };
 
@@ -1291,7 +1269,7 @@ const phy = struct {
     var mutex: rtos.Mutex = .{};
     var ref_count: u32 = 0;
     var calibrated = false;
-    var tracking_timer: c.ets_timer = undefined;
+    var tracking_timer: c.ets_timer = std.mem.zeroes(c.ets_timer);
     var last_tracking_us: u64 = 0;
     const tracking_period_us = 1_000_000; // IDF default ESP_PHY_PLL_TRACK_PERIOD_MS.
 
@@ -1448,20 +1426,21 @@ pub fn read_mac(mac: [*c]u8, typ: c_uint) callconv(.c) c_int {
 }
 
 pub fn timer_arm(ets_timer_ptr: ?*anyopaque, ms: u32, repeat: bool) callconv(.c) void {
-    log.debug("timer_arm {?} {} {}", .{ ets_timer_ptr, ms, repeat });
+    if (!rtos.in_isr()) log.debug("timer_arm {?} {} {}", .{ ets_timer_ptr, ms, repeat });
 
     const ets_timer: *c.ets_timer = @ptrCast(@alignCast(ets_timer_ptr));
     timer.arm(ets_timer, .from_ms(ms), repeat);
 }
 
 pub fn timer_disarm(ets_timer_ptr: ?*anyopaque) callconv(.c) void {
-    log.debug("timer_disarm {?}", .{ets_timer_ptr});
+    if (!rtos.in_isr()) log.debug("timer_disarm {?}", .{ets_timer_ptr});
 
     const ets_timer: *c.ets_timer = @ptrCast(@alignCast(ets_timer_ptr));
     timer.disarm(ets_timer);
 }
 
 pub fn timer_done(ets_timer_ptr: ?*anyopaque) callconv(.c) void {
+    timer.require_lifecycle_context();
     log.debug("timer_done {?}", .{ets_timer_ptr});
 
     const ets_timer: *c.ets_timer = @ptrCast(@alignCast(ets_timer_ptr));
@@ -1469,6 +1448,7 @@ pub fn timer_done(ets_timer_ptr: ?*anyopaque) callconv(.c) void {
 }
 
 pub fn timer_setfn(ets_timer_ptr: ?*anyopaque, callback_ptr: ?*anyopaque, arg: ?*anyopaque) callconv(.c) void {
+    timer.require_lifecycle_context();
     log.debug("timer_setfn {?} {?} {?}", .{ ets_timer_ptr, callback_ptr, arg });
 
     const ets_timer: *c.ets_timer = @ptrCast(@alignCast(ets_timer_ptr));
@@ -1478,7 +1458,7 @@ pub fn timer_setfn(ets_timer_ptr: ?*anyopaque, callback_ptr: ?*anyopaque, arg: ?
 }
 
 pub fn timer_arm_us(ets_timer_ptr: ?*anyopaque, us: u32, repeat: bool) callconv(.c) void {
-    log.debug("timer_arm_us {?} {} {}", .{ ets_timer_ptr, us, repeat });
+    if (!rtos.in_isr()) log.debug("timer_arm_us {?} {} {}", .{ ets_timer_ptr, us, repeat });
 
     const ets_timer: *c.ets_timer = @ptrCast(@alignCast(ets_timer_ptr));
     timer.arm(ets_timer, .from_us(us), repeat);
@@ -1917,7 +1897,118 @@ test "Wi-Fi interrupt callback starts empty and can be uninstalled" {
     try std.testing.expect(wifi_interrupt_handler == null);
 }
 
+test "recursive mutex wakes its waiter only on the final unlock" {
+    var caller: rtos.Task = .{ .context = undefined, .stack = &.{}, .priority = .highest };
+    var waiter: rtos.Task = .{ .context = undefined, .stack = &.{}, .priority = .lowest };
+    var mutex: RecursiveMutex = .{ .recursive = true };
+    var registration: rtos.PriorityWaitQueue.Waiter = .{ .task = &waiter };
+    rtos.TestScheduler.init(&caller);
+    mutex.lock();
+    mutex.lock();
+    var hptw = false;
+    rtos.make_ready(&waiter, &hptw);
+    rtos.TestScheduler.park_mutex(&mutex.state, &registration, .wait);
+
+    try std.testing.expect(!mutex.unlock());
+    try std.testing.expect(waiter.wait == .queue);
+    try std.testing.expect(mutex.unlock());
+    try std.testing.expect(waiter.state == .ready and waiter.wait == .none);
+    rtos.detach_task(&waiter);
+}
+
+test "recursive mutex exact inheritance spans nested and regular locks until final release" {
+    const middle: rtos.Priority = @fromBackingInt(2);
+    const high: rtos.Priority = @fromBackingInt(3);
+    const Departure = enum { recursive_release, regular_release, detach, timeout };
+    for (std.enums.values(Departure)) |departure| {
+        var owner: rtos.Task = .{ .context = undefined, .stack = &.{}, .priority = high };
+        var donor: rtos.Task = .{ .context = undefined, .stack = &.{}, .priority = high };
+        var peer: rtos.Task = .{ .context = undefined, .stack = &.{}, .priority = middle };
+        var recursive: RecursiveMutex = .{ .recursive = true };
+        var regular: rtos.Mutex = .{};
+        rtos.TestScheduler.init(&owner);
+        recursive.lock();
+        recursive.lock();
+        regular.lock();
+        var hptw = false;
+        rtos.make_ready(&donor, &hptw);
+        rtos.make_ready(&peer, &hptw);
+        var donor_waiter: rtos.PriorityWaitQueue.Waiter = .{ .task = &donor };
+        var peer_waiter: rtos.PriorityWaitQueue.Waiter = .{ .task = &peer };
+        if (departure == .timeout) {
+            rtos.TestScheduler.park_mutex(&regular.state, &donor_waiter, .{ .sleep = .from_ticks(1) });
+            rtos.TestScheduler.park_mutex(&recursive.state, &peer_waiter, .wait);
+        } else {
+            rtos.TestScheduler.park_mutex(&recursive.state, &donor_waiter, .wait);
+            rtos.TestScheduler.park_mutex(&regular.state, &peer_waiter, .wait);
+        }
+
+        rtos.change_priority(&owner, .lowest);
+        try std.testing.expectEqual(high, owner.priority);
+        rtos.change_priority(&owner, .highest);
+        try std.testing.expectEqual(rtos.Priority.highest, owner.priority);
+        rtos.change_priority(&owner, .lowest);
+        try std.testing.expectEqual(high, owner.priority);
+        try std.testing.expect(!recursive.unlock());
+        try std.testing.expectEqual(high, owner.priority);
+        try std.testing.expect(donor.wait == .queue and peer.wait == .queue);
+
+        const cs = enter_critical_section();
+        defer cs.leave();
+        switch (departure) {
+            .recursive_release, .detach => {
+                if (departure == .detach) {
+                    rtos.detach_task(&donor);
+                    try std.testing.expectEqual(middle, owner.priority);
+                }
+                try std.testing.expect(recursive.unlock());
+                try std.testing.expectEqual(middle, owner.priority);
+                regular.unlock();
+            },
+            .regular_release, .timeout => {
+                if (departure == .timeout) {
+                    rtos.TestScheduler.tick();
+                    try std.testing.expectEqual(middle, owner.priority);
+                }
+                regular.unlock();
+                try std.testing.expectEqual(if (departure == .timeout) middle else high, owner.priority);
+                try std.testing.expect(recursive.unlock());
+            },
+        }
+        try std.testing.expectEqual(.lowest, owner.priority);
+    }
+
+    // The middle task holds a recursive lock while waiting on a regular lock.
+    var a: rtos.Task = .{ .context = undefined, .stack = &.{}, .priority = middle };
+    var b: rtos.Task = .{ .context = undefined, .stack = &.{}, .priority = .lowest };
+    var c_task: rtos.Task = .{ .context = undefined, .stack = &.{}, .priority = .lowest };
+    var m1: rtos.Mutex = .{};
+    var m2: RecursiveMutex = .{ .recursive = true };
+    var m3: rtos.Mutex = .{};
+    rtos.TestScheduler.init(&b);
+    m2.lock();
+    m2.lock();
+    var hptw = false;
+    rtos.make_ready(&a, &hptw);
+    rtos.TestScheduler.yield_current(.reschedule);
+    m1.lock();
+    m3.lock();
+    rtos.make_ready(&c_task, &hptw);
+    var b_waiter: rtos.PriorityWaitQueue.Waiter = .{ .task = &b };
+    var c_waiter: rtos.PriorityWaitQueue.Waiter = .{ .task = &c_task };
+    rtos.TestScheduler.park_mutex(&m1.state, &b_waiter, .wait);
+    rtos.TestScheduler.park_mutex(&m2.state, &c_waiter, .wait);
+    rtos.change_priority(&c_task, high);
+    try std.testing.expectEqual(high, b.priority);
+    try std.testing.expectEqual(high, a.priority);
+    rtos.change_priority(&c_task, .lowest);
+    try std.testing.expectEqual(.lowest, b.priority);
+    try std.testing.expectEqual(middle, a.priority);
+}
+
 test "queue send from ISR preserves the wake flag and reports a full queue" {
+    const isr = rtos.TestScheduler.enter_isr();
+    defer isr.leave();
     var buffer: [4]u8 = undefined;
     var queue: QueueWrapper = .{ .item_len = 4, .inner = .init(&buffer) };
     var item: [4]u8 = .{ 1, 2, 3, 4 };
@@ -1935,6 +2026,8 @@ test "ISR queue send and yield are silent with OSI debug logging enabled" {
     log.debug("verify OSI debug logging is enabled", .{});
     try std.testing.expectEqual(1, root.osi_logs);
     root.osi_logs = 0;
+    const isr = rtos.TestScheduler.enter_isr();
+    defer isr.leave();
     var buffer: [1]u8 = undefined;
     var queue: QueueWrapper = .{ .item_len = 1, .inner = .init(&buffer) };
     var item: u8 = 42;
@@ -2024,34 +2117,46 @@ test "an overflowing OSI reallocation keeps the old allocation" {
 
 test "a deleted blob task is freed into the callback route, the PP task only by teardown" {
     const Host = struct {
-        var detached: usize = 0;
-        fn detach(task: *rtos.Task) void {
-            task.state = .exited;
-            detached += 1;
-        }
-        fn yield(_: rtos.YieldAction) void {
-            unreachable; // the caller deletes another task
-        }
         fn spawn() !*rtos.Task {
             const mem = try callback_allocator().alignedAlloc(u8, .@"16", @sizeOf(rtos.Task) + 64);
             const task: *rtos.Task = @ptrCast(mem.ptr);
             task.* = .{ .context = undefined, .stack = mem[@sizeOf(rtos.Task)..], .priority = .lowest, .allocation_alignment = .@"16" };
             return task;
         }
+
+        fn wake(task: *rtos.Task) !void {
+            var sem: rtos.Semaphore = .init(0, 1);
+            var waiter: rtos.PriorityWaitQueue.Waiter = .{ .task = task };
+            var hptw = false;
+            rtos.make_ready(task, &hptw);
+            rtos.TestScheduler.park(&sem.wait_queue, &waiter);
+            sem.give();
+            try std.testing.expect(task.state == .ready and task.wait == .none);
+            try std.testing.expect(sem.wait_queue.list.first == null);
+            // The semaphore goes out of scope before the delete callback.
+        }
     };
     var accounting = std.testing.FailingAllocator.init(std.testing.allocator, .{});
     var route: @import("shared_heap.zig").TestRoute = .{};
     route.install(accounting.allocator());
     defer route.restore();
-    var caller: rtos.Task = undefined;
-    var shutdown: WifiShutdown = .{};
+    var caller: rtos.Task = .{ .context = undefined, .stack = &.{}, .priority = .highest };
+    rtos.TestScheduler.init(&caller);
+    const saved_shutdown = wifi_shutdown;
+    defer wifi_shutdown = saved_shutdown;
+    wifi_shutdown = .{};
+
     const pp = try Host.spawn();
-    shutdown.record_worker(pp);
+    wifi_shutdown.record_worker(pp);
     const other = try Host.spawn();
-    shutdown.delete_task(other, &caller, Host.detach, Host.yield);
-    try std.testing.expect(Host.detached == 1 and accounting.deallocations == 1);
-    shutdown.delete_task(pp, &caller, Host.detach, Host.yield);
-    try std.testing.expect(Host.detached == 2 and pp.state == .exited and accounting.deallocations == 1);
+    try Host.wake(other);
+    task_delete(other);
+    try std.testing.expectEqual(1, accounting.deallocations);
+
+    try Host.wake(pp);
+    wifi_task_delete(pp);
+    try std.testing.expect(pp.state == .exited and pp.wait == .none);
+    try std.testing.expectEqual(1, accounting.deallocations);
     rtos.free_exited_task(callback_allocator(), pp);
     try std.testing.expectEqual(accounting.allocated_bytes, accounting.freed_bytes);
 }
@@ -2178,4 +2283,22 @@ test "a driver deinit answered with NOT_INIT joins and frees the PP task" {
     try std.testing.expect(backend.joined == worker and backend.released);
     try std.testing.expect(shutdown.stage == .off and shutdown.worker == null);
     try std.testing.expectEqual(accounting.allocated_bytes, accounting.freed_bytes);
+}
+
+test "OSI callbacks take and receive immediately in ISR context" {
+    const isr = rtos.TestScheduler.enter_isr();
+    defer isr.leave();
+    var sem: rtos.Semaphore = .init(1, 1);
+    try std.testing.expectEqual(1, semphr_take(&sem, 0));
+    try std.testing.expectEqual(0, semphr_take(&sem, 0));
+
+    var item: u8 = 42;
+    var storage: [1]u8 = undefined;
+    var queue: QueueWrapper = .{ .item_len = 1, .inner = .init(&storage) };
+    try std.testing.expectEqual(-1, queue_recv(&queue, &item, 0));
+    try std.testing.expectEqual(1, queue_send_to_front(&queue, &item, 0));
+    item = 0;
+    try std.testing.expectEqual(1, queue_recv(&queue, &item, 0));
+    try std.testing.expectEqual(42, item);
+    try std.testing.expectEqual(-1, queue_recv(&queue, &item, 0));
 }

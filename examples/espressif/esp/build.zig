@@ -498,6 +498,8 @@ pub fn build(b: *std.Build) void {
         .{ .chips = &.{ .esp32_c3, .esp32_c6 }, .name = "selftest_adc", .file = "src/selftest_adc.zig" },
         .{ .name = "ws2812_blinky", .file = "src/ws2812_blinky.zig" },
         .{ .chips = &.{ .esp32_c3, .esp32_c6, .esp32_h2 }, .name = "rtos", .file = "src/rtos.zig" },
+        .{ .chips = &.{ .esp32_c3, .esp32_c6, .esp32_h2 }, .name = "selftest_rtos", .file = "src/selftest_rtos.zig" },
+        .{ .chips = &.{ .esp32_c3, .esp32_c6, .esp32_h2 }, .name = "selftest_rtos_3khz", .file = "src/selftest_rtos.zig" },
         .{ .chips = &.{ .esp32_c3, .esp32_c6 }, .name = "selftest_wifi_lifecycle", .xiao_board = true, .antenna_option = true, .file = "src/selftest_wifi_lifecycle.zig", .wifi_options = true, .features = .{
             .flashless = false,
             .lwip = true,
@@ -687,6 +689,12 @@ pub fn build(b: *std.Build) void {
                 options.addOption(?u48, "expected_mac", expected_mac);
                 fw.exe.root_module.addOptions("c6_core_options", options);
             }
+            if (std.mem.eql(u8, example.file, "src/selftest_rtos.zig")) {
+                const options = b.addOptions();
+                options.addOption(u32, "tick_hz", if (std.mem.eql(u8, example.name, "selftest_rtos_3khz")) 3000 else 1000);
+                fw.exe.root_module.addOptions("rtos_test_options", options);
+            }
+
             if (std.mem.eql(u8, example.file, "src/selftest_espnow.zig")) {
                 const options = b.addOptions();
                 options.addOption(bool, "coex", std.mem.eql(u8, example.name, "selftest_espnow_coex"));

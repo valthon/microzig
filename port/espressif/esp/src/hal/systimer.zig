@@ -130,7 +130,7 @@ pub const Unit = enum(u1) {
     var read_states: [2]snapshot.State = @splat(.{});
 
     /// Takes a bounded snapshot of an active unit with its clocks enabled.
-    pub fn try_read(self: Unit) error{Timeout}!u52 {
+    pub inline fn try_read(self: Unit) error{Timeout}!u52 {
         return switch (self) {
             inline else => |selected| snapshot.try_read(Counter(selected){}),
         };
@@ -378,7 +378,7 @@ pub const Alarm = enum(u2) {
         }
     }
 
-    pub fn clear_interrupt(self: Alarm) void {
+    pub inline fn clear_interrupt(self: Alarm) void {
         // Write-one-to-clear strobes (ESP32-H2 TRM v1.2 §12.7 lists the same
         // fields as the C3 and C6).
         switch (self) {

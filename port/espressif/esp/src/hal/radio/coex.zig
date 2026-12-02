@@ -93,8 +93,8 @@ fn keep_semaphore(_: Handle) callconv(.c) void {
     // handle. Its boot-lifetime slot must remain initialized and exclusive.
 }
 
-/// The timer slots take the task-owned timer mutex, so an interrupt entry
-/// panics before logging or locking. In IDF v5.5.1 C6 libcoexist.a the only
+/// Scheme timer slots require task context. In IDF v5.5.1 and v6.1.1 C6
+/// libcoexist.a the only
 /// slot loads are in coex_schm_change_phase (disarm +0x7e, arm +0xde), after
 /// its call to coex_schm_lock at +0x14, which takes a task slot (+0x18);
 /// coex_schm_deinit (done +0x10); and coex_schm_init (setfn +0x72), reached
@@ -158,14 +158,7 @@ fn debug_matrix(_: c_int, _: c_int, _: bool) callconv(.c) c_int {
 // The core lock selects the dedicated ISR slots through is_in_isr.
 fn SemaphoreCallbacks(comptime Kernel: type, comptime enter: anytype, comptime task_take: anytype) type {
     return struct {
-        /// task_calls counts take/give calls on the task slots. The Wi-Fi
-        /// blob's OSI _semphr_take/_semphr_give use the same slots in a
-        /// coexistence image (wifi.zig g_wifi_osi_funcs), so the count mixes
-        /// coex scheme locks with every Wi-Fi driver semaphore call.
-        /// from_isr_calls counts calls of the separate from-ISR slots, which
-        /// only the coex core lock selects through is_in_isr. Neither is the
-        /// task-only check: an interrupt entry into a task slot panics, and
-        /// that panic is the check.
+        /// Includes Wi-Fi calls routed through these slots in coex images.
         pub var task_calls: std.atomic.Value(u32) = .init(0);
         pub var from_isr_calls: std.atomic.Value(u32) = .init(0);
 
@@ -175,6 +168,7 @@ fn SemaphoreCallbacks(comptime Kernel: type, comptime enter: anytype, comptime t
         }
 
         pub fn take(handle: Handle, ticks: u32) callconv(.c) i32 {
+            if (ticks == 0 and Kernel.in_isr()) return take_from_isr(handle, null);
             enter_task_slot("coex semphr_take requires task context");
             return task_take(handle, ticks);
         }
@@ -182,8 +176,7 @@ fn SemaphoreCallbacks(comptime Kernel: type, comptime enter: anytype, comptime t
         fn take_from_isr(handle: Handle, _: ?*i32) callconv(.c) i32 {
             _ = from_isr_calls.rmw(.Add, 1, .monotonic);
             const sem: *Kernel.Semaphore = @ptrCast(@alignCast(handle));
-            sem.take_with_timeout(.non_blocking) catch return 0;
-            return 1;
+            return @intFromBool(sem.take_from_isr());
         }
 
         fn give_from_isr(handle: Handle, woken: ?*i32) callconv(.c) i32 {
@@ -210,6 +203,15 @@ fn SemaphoreCallbacks(comptime Kernel: type, comptime enter: anytype, comptime t
             return 1;
         }
     };
+}
+
+/// The Wi-Fi table has no wake out-parameter, so request dispatch here.
+pub fn wifi_semphr_give(handle: Handle) callconv(.c) i32 {
+    if (!rtos.in_isr()) return SemaphoreSlots.give(handle);
+    var woken: i32 = 0;
+    const result = SemaphoreSlots.give_from_isr(handle, &woken);
+    if (woken != 0) rtos.yield_from_isr();
+    return result;
 }
 
 pub const SemaphoreStats = struct { task_calls: u32, from_isr_calls: u32 };
@@ -378,18 +380,16 @@ fn test_exhausted_wifi_shutdown(arena: *std.heap.FixedBufferAllocator, route: *@
         .state = switch (session) {
             0 => .suspended, // blocked waiting for a PP queue message
             1 => .sleep_queue_1, // timed wait across tick rollover
-            else => .ready, // woken but still on the queue until it resumes
+            else => .suspended, // queued before the worker has started processing
         },
     };
     const queue_handle = osi.wifi_create_queue(4, 8) orelse return error.OutOfMemory;
     const slot: *?*osi.QueueWrapper = @ptrCast(@alignCast(queue_handle));
     const getters = &slot.*.?.inner.getters;
-    var waiter: rtos.PriorityWaitQueue.Waiter = .{ .task = worker, .priority = worker.priority };
-    getters.list.append(&waiter.node);
-    worker.active_wait = .{ .queue = getters, .node = &waiter.node };
+    var waiter: rtos.PriorityWaitQueue.Waiter = .{ .task = worker };
+    rtos.TestScheduler.register_waiter(getters, &waiter);
     switch (worker.state) {
         .sleep_queue_1 => Host.scheduler.sleep_queues[1].append(&worker.node),
-        .ready => Host.scheduler.ready_queue.put(worker),
         .suspended => {},
         else => unreachable,
     }
@@ -452,10 +452,10 @@ test "core ISR slots report a wake and ordinary scheme slots forward the task ti
             higher_priority_waiter: bool = true,
             task_gives: usize = 0,
 
-            fn take_with_timeout(self: *@This(), timeout: rtos.Timeout) error{Timeout}!void {
-                std.debug.assert(timeout == .non_blocking);
-                if (self.current_value == 0) return error.Timeout;
+            fn take_from_isr(self: *@This()) bool {
+                if (self.current_value == 0) return false;
                 self.current_value -= 1;
+                return true;
             }
             fn give_from_isr(self: *@This(), woken: *bool) void {
                 self.current_value += 1;
@@ -492,4 +492,18 @@ test "core ISR slots report a wake and ordinary scheme slots forward the task ti
     try expect(1, Kernel.task_take_calls);
     try expect(1, table.semphr_give(&lock));
     try expect(1, lock.task_gives);
+}
+
+test "C6 coexistence ISR slots take available semaphores without blocking" {
+    const isr = rtos.TestScheduler.enter_isr();
+    defer isr.leave();
+    var sem: rtos.Semaphore = .init(1, 1);
+    var woken: i32 = 0;
+    try std.testing.expectEqual(1, SemaphoreSlots.take_from_isr(&sem, &woken));
+    try std.testing.expectEqual(0, SemaphoreSlots.take_from_isr(&sem, &woken));
+    try std.testing.expectEqual(1, SemaphoreSlots.give_from_isr(&sem, &woken));
+    try std.testing.expectEqual(1, SemaphoreSlots.take(&sem, 0));
+    try std.testing.expectEqual(0, SemaphoreSlots.take(&sem, 0));
+    try std.testing.expectEqual(0, woken);
+    try std.testing.expectEqual(null, sem.wait_queue.list.first);
 }

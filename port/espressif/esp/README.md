@@ -811,13 +811,11 @@ enable powers on and calibrates, the last disable powers off, and PLL tracking
 runs once a second per modem group (`phy_common.c:53-155`). BLE-only and
 Wi-Fi-only images keep their private PHY path. The coex preference stays at
 the blob default; there is no `coex_preference_set` call. The coexistence
-semaphore task slots and the four timer slots (`timer_disarm`, `timer_done`,
-`timer_setfn`, `timer_arm_us`) are task-only: an interrupt entry into one
-panics, and that panic is the check. `radio.coex_semaphore_stats()` counts take/give
-calls on the task slots, which the coex scheme locks share with every Wi-Fi
-driver semaphore, and calls of the from-ISR slots, which only the coex core
-lock uses; `from_isr_calls=0` shows that lock was never taken from an
-interrupt.
+scheme uses task-context semaphore and timer slots. The coex core lock and
+Wi-Fi semaphore give select the task or ISR path according to context. A
+zero-tick Wi-Fi take can also use the ISR path. `radio.coex_semaphore_stats()`
+counts both the core and Wi-Fi calls routed to the ISR slots, and counts task
+calls separately.
 `selftest_coex_wifi_ble` (Super Mini ESP32-C6) with its BLE peer
 `xiao_esp32_c6_selftest_coex_ble_peer` (XIAO ESP32-C6) and a WPA2 AP with a UDP
 echo on 192.168.4.1:7 measures UDP loss, AP RSSI and BLE notification rate in

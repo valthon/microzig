@@ -5,11 +5,10 @@ const log = std.log.scoped(.rtos);
 const microzig = @import("microzig");
 const enter_critical_section = microzig.interrupt.enter_critical_section;
 const host_test = @import("radio/callback_context.zig").host_test;
+const host_scheduler = host_test or @hasDecl(microzig, "rtos_host_probe");
 const rtos_options = microzig.options.hal.rtos;
 const radios = microzig.options.hal.radio.radios;
 const coex_enabled = radios.coexistence();
-// Wi-Fi and BLE blobs can detach their workers by handle.
-const task_teardown_enabled = radios.wifi or radios.ble;
 
 const system = @import("system.zig");
 const systimer = @import("systimer.zig");
@@ -43,16 +42,12 @@ pub const TickFrequency = enum(u32) {
     _,
 
     pub fn from_hz(v: u32) TickFrequency {
-        assert(v < 100_000); // frequency too high
+        if (v == 0 or v >= 100_000) @panic("RTOS tick frequency must be between 1 and 99999 Hz");
         return @fromBackingInt(v);
     }
 
     pub fn from_khz(v: u32) TickFrequency {
-        return .from_hz(v * 1_000);
-    }
-
-    fn to_us(comptime freq: TickFrequency) u24 {
-        return @intFromFloat(1_000_000.0 / @as(f32, @floatFromInt(@backingInt(freq))));
+        return .from_hz(v *| 1_000);
     }
 };
 
@@ -66,7 +61,6 @@ pub const Options = struct {
 
     interrupt: microzig.cpu.Interrupt = .interrupt31,
     tick_freq: TickFrequency = .from_khz(1),
-    systimer_unit: systimer.Unit = .unit0,
     systimer_alarm: systimer.Alarm = .alarm0,
     cpu_interrupt: system.CPU_Interrupt = .cpu_interrupt_0,
 
@@ -124,26 +118,41 @@ pub const RTOS_State = struct {
 
     current_ticks: u32 = 0,
     overflow_count: u32 = 0,
+    last_tick_target: u52 = 0,
 
     just_switched_tasks_cooperatively: bool = false,
 
-    /// Remove a quiesced driver task before reclaiming its stack. The caller
-    /// holds the critical section and owns the task's final join.
+    /// Remove another task inside a critical section.
     pub fn detach_task(state: *RTOS_State, task: *Task) void {
-        if (task == state.current_task or task.awaiter != null) @panic("detach_task: the task is running or joined");
-        if (task.active_wait) |wait| {
-            wait.queue.list.remove(wait.node);
-            task.active_wait = null;
+        require_task_context();
+        assert_in_cs();
+        if (task.state == .reaped or task == state.current_task or
+            (task.joiner != null and task.joiner != state.current_task))
+        {
+            @panic("detach_task: the task is reaped, running or joined by another task");
         }
+        require_unowned_task(task);
+        if (task.state == .exited) return;
+
+        clear_wait(task);
         switch (task.state) {
             .ready => state.ready_queue.remove(task),
             .sleep_queue_0 => state.sleep_queues[0].remove(&task.node),
             .sleep_queue_1 => state.sleep_queues[1].remove(&task.node),
-            .suspended, .exited, .none => {},
-            .running => unreachable,
+            .suspended, .none => {},
+            .running, .exited, .reaped => unreachable,
         }
         task.state = .exited;
     }
+};
+
+// System Timer features: ESP32-C3 TRM §10.2, ESP32-C6 TRM §13.2,
+// ESP32-H2 TRM §12.2. Round in counter ticks, not microseconds.
+const tick_counter: systimer.Unit = .unit1;
+const alarm_period: u26 = blk: {
+    const systimer_hz = systimer.ticks_per_us() * 1_000_000;
+    const tick_hz = Duration.tick_hz;
+    break :blk @intCast((systimer_hz + tick_hz / 2) / tick_hz);
 };
 
 /// Automatically called inside hal startup sequence if it the rtos is enabled
@@ -166,35 +175,32 @@ pub fn init() void {
     var _hptw = false;
     make_ready(&idle_task, &_hptw);
 
-    if (@import("compatibility.zig").chip == .esp32_h2) {
-        // H2 startup preserves SYSTIMER and software interrupt state.
-        // ESP-IDF v6.1.1 soc/esp32h2/register/soc/{systimer,intpri}_reg.h.
-        microzig.cpu.interrupt.disable(rtos_options.interrupt);
-        const alarm = rtos_options.systimer_alarm;
-        alarm.set_interrupt_enabled(false);
-        alarm.set_enabled(false);
-        alarm.clear_interrupt();
-        alarm.set_mode(.target);
-        rtos_options.cpu_interrupt.set_pending(false);
-    }
-
-    // unit0 is already enabled as it is used by `hal.time`.
-    if (rtos_options.systimer_unit != .unit0) {
-        rtos_options.systimer_unit.apply(.enabled);
-    }
-    rtos_options.systimer_alarm.set_unit(rtos_options.systimer_unit);
-    rtos_options.systimer_alarm.set_mode(.period);
-    rtos_options.systimer_alarm.set_period(comptime @intCast(systimer.ticks_per_us() * rtos_options.tick_freq.to_us()));
-    rtos_options.systimer_alarm.set_interrupt_enabled(true);
-    rtos_options.systimer_alarm.set_enabled(true);
+    // ESP-IDF v6.1.1 freertos/port_systick.c:vSystimerSetup starts the
+    // periodic alarm on its own zero-based counter. Unit 0 serves hal.time.
+    microzig.cpu.interrupt.disable(rtos_options.interrupt);
+    rtos_options.cpu_interrupt.set_pending(false);
+    const alarm = rtos_options.systimer_alarm;
+    alarm.set_interrupt_enabled(false);
+    alarm.set_enabled(false);
+    tick_counter.apply(.disabled);
+    tick_counter.write(0);
+    alarm.set_unit(tick_counter);
+    alarm.set_mode(.target);
+    alarm.set_target(0);
+    alarm.set_period(alarm_period);
+    alarm.set_mode(.period);
+    alarm.clear_interrupt();
+    alarm.set_enabled(true);
+    alarm.set_interrupt_enabled(true);
+    tick_counter.apply(.enabled);
 
     microzig.cpu.interrupt.map(rtos_options.cpu_interrupt.source(), rtos_options.interrupt);
     microzig.cpu.interrupt.map(rtos_options.systimer_alarm.interrupt_source(), rtos_options.interrupt);
 
     microzig.cpu.interrupt.set_type(rtos_options.interrupt, .level);
     microzig.cpu.interrupt.set_priority(rtos_options.interrupt, .lowest);
-    microzig.cpu.interrupt.enable(rtos_options.interrupt);
     initialized = true;
+    microzig.cpu.interrupt.enable(rtos_options.interrupt);
 }
 
 /// Also covers applications that start the scheduler explicitly with init().
@@ -203,6 +209,8 @@ pub fn is_initialized() bool {
 }
 
 fn init_scheduler(caller: *Task) void {
+    assert_in_cs();
+    caller.state = .running;
     rtos_state = .{
         .current_task = caller,
         .current_sleep_queue = &rtos_state.sleep_queues[0],
@@ -212,6 +220,47 @@ fn init_scheduler(caller: *Task) void {
 
 /// Host tests drive the real ready and sleep queues without switching stacks.
 pub const TestScheduler = struct {
+    const SwitchHook = struct {
+        context: *anyopaque,
+        run: *const fn (*anyopaque, YieldAction) void,
+    };
+    var on_switch: ?SwitchHook = null;
+    var counter: u52 = 0;
+    pub var switch_pending = false;
+
+    fn switch_tasks(action: YieldAction) void {
+        const hook = on_switch orelse @panic("host RTOS cannot switch stacks");
+        const caller, _ = yield_inner(action);
+        hook.run(hook.context, action);
+        assert(get_current_task() == caller);
+    }
+
+    const InterruptScope = struct {
+        previous: bool,
+
+        pub fn leave(self: InterruptScope) void {
+            microzig.radio_test.in_isr = self.previous;
+        }
+    };
+
+    pub fn enter_isr() InterruptScope {
+        comptime assert(host_test);
+        const previous = microzig.radio_test.in_isr;
+        microzig.radio_test.in_isr = true;
+        return .{ .previous = previous };
+    }
+
+    pub fn tick() void {
+        tick_at(rtos_state.last_tick_target +% alarm_period);
+    }
+
+    fn tick_at(sample: u52) void {
+        const isr = enter_isr();
+        defer isr.leave();
+        counter = sample;
+        _ = service_tick_alarm();
+    }
+
     pub fn swap_initialized(value: bool) bool {
         comptime assert(host_test);
         const previous = initialized;
@@ -221,11 +270,20 @@ pub const TestScheduler = struct {
 
     pub fn init(caller: *Task) void {
         comptime assert(host_test);
-        caller.state = .running;
+        counter = 0;
+        switch_pending = false;
         init_scheduler(caller);
     }
 
     pub fn park(queue: *PriorityWaitQueue, waiter: *PriorityWaitQueue.Waiter) void {
+        park_on(queue, waiter, null, .{ .sleep = .from_ticks(1) });
+    }
+
+    pub fn park_mutex(mutex: *MutexState, waiter: *PriorityWaitQueue.Waiter, action: YieldAction) void {
+        park_on(&mutex.wait_queue, waiter, mutex, action);
+    }
+
+    fn park_on(queue: *PriorityWaitQueue, waiter: *PriorityWaitQueue.Waiter, mutex: ?*MutexState, action: YieldAction) void {
         comptime assert(host_test);
         const task = waiter.task;
         assert(task.state == .ready);
@@ -237,9 +295,15 @@ pub const TestScheduler = struct {
         rtos_state.current_task = task;
         task.state = .running;
 
-        queue.enqueue(waiter);
-        _ = yield_inner(.{ .sleep = .from_ticks(1) });
+        queue.enqueue(waiter, mutex);
+        _ = yield_inner(action);
         assert(rtos_state.current_task == caller);
+    }
+
+    pub fn register_waiter(queue: *PriorityWaitQueue, waiter: *PriorityWaitQueue.Waiter) void {
+        comptime assert(host_test);
+        assert(waiter.task.state == .suspended or waiter.task.state == .sleep_queue_0 or waiter.task.state == .sleep_queue_1);
+        queue.enqueue(waiter, null);
     }
 
     pub fn has_sleepers() bool {
@@ -279,14 +343,16 @@ pub fn spawn(
     args: std.meta.ArgsTuple(@TypeOf(function)),
     options: SpawnOptions,
 ) !*Task {
+    require_task_context();
     assert(options.priority != .idle);
     const task = try task_prepare.prepare_task(gpa, function, args, options);
+    const enabled = interrupts_enabled();
     const cs = enter_critical_section();
     defer cs.leave();
 
     var hptw = false;
     make_ready(task, &hptw);
-    if (hptw) yield_from_cs(.reschedule);
+    reschedule_if_needed(hptw, enabled);
 
     return task;
 }
@@ -294,41 +360,119 @@ pub fn spawn(
 /// Wait for a task to finish and free its memory. The allocator must be the
 /// same as the one used for spawning.
 pub fn wait_and_free(gpa: std.mem.Allocator, task: *Task) void {
+    require_reap_context();
     join(task);
-    if (task_teardown_enabled) return free_exited_task(gpa, task);
-    // alloc_size = stack_end - task
-    const alloc_size = @intFromPtr(task.stack[task.stack.len..].ptr) - @intFromPtr(task);
-    const alloc: []u8 = @as([*]u8, @ptrCast(task))[0..alloc_size];
-    gpa.free(alloc);
+    free_exited_task(gpa, task);
 }
 
-/// Wait for a task to finish. Free it with `free_exited_task`.
+/// Wait for a task to finish and claim the right to free it. The caller must
+/// keep the handle alive through the join. Only the claimant can reap it.
 pub fn join(task: *Task) void {
+    require_task_context();
     const cs = enter_critical_section();
     defer cs.leave();
-    if (task.state != .exited) {
-        task.awaiter = rtos_state.current_task;
+
+    const caller = get_current_task();
+    if (task == caller or task.state == .reaped or (task.joiner != null and task.joiner != caller))
+        @panic("join: the task is self, reaped or already claimed");
+    if (task.joiner == null) {
+        caller.claims_held += 1;
+        task.joiner = caller;
+    }
+    while (task.state != .exited) {
+        caller.wait = .{ .join = task };
         yield_from_cs(.wait);
     }
 }
 
-/// Stop another task after its driver has finished using shared resources.
+/// Delete another task, dropping any wake already granted to it.
 pub fn detach_task(task: *Task) void {
+    require_task_context();
+    const enabled = interrupts_enabled();
     const cs = enter_critical_section();
     defer cs.leave();
+    const caller = get_current_task();
+    const previous_priority = caller.priority;
     rtos_state.detach_task(task);
+    reschedule_if_needed(@backingInt(caller.priority) < @backingInt(previous_priority) and higher_priority_ready(), enabled);
 }
 
+/// Reap a task from foreground code with interrupts enabled.
 pub fn free_exited_task(gpa: std.mem.Allocator, task: *Task) void {
-    if (task.state != .exited) @panic("free_exited_task: the task has not exited");
-    const len = @intFromPtr(task.stack[task.stack.len..].ptr) - @intFromPtr(task);
-    gpa.rawFree(@as([*]u8, @ptrCast(task))[0..len], task.allocation_alignment, @returnAddress());
+    require_reap_context();
+    const memory, const alignment = blk: {
+        const cs = enter_critical_section();
+        defer cs.leave();
+        if (task.state != .exited or (task.joiner != null and task.joiner != get_current_task()))
+            @panic("free_exited_task: the task has not exited or belongs to another joiner");
+
+        require_unowned_task(task);
+        if (task.joiner) |claimant| {
+            assert(claimant.claims_held > 0);
+            claimant.claims_held -= 1;
+            task.joiner = null;
+        }
+        task.state = .reaped;
+        const len = @intFromPtr(task.stack[task.stack.len..].ptr) - @intFromPtr(task);
+        break :blk .{ @as([*]u8, @ptrCast(task))[0..len], task.allocation_alignment };
+    };
+    gpa.rawFree(memory, alignment, @returnAddress());
+}
+
+/// Require foreground task context before an operation that can block or
+/// change task ownership. A C ISR may run with interrupts enabled.
+pub inline fn require_task_context() void {
+    if (in_isr()) @panic("RTOS operation requires task context");
+}
+
+inline fn require_timeout_context(timeout: Timeout) void {
+    if (timeout != .non_blocking) require_task_context();
+}
+
+/// Validate a join-and-reap sequence before publishing its claim.
+pub inline fn require_reap_context() void {
+    require_task_context();
+    if (@hasDecl(microzig.interrupt, "globally_enabled") and !microzig.interrupt.globally_enabled())
+        @panic("RTOS reaping requires interrupts enabled");
+}
+
+/// Inside a critical section. Check before removing a task or its radio handle.
+pub fn require_unowned_task(task: *const Task) linksection(".ram_text") void {
+    assert_in_cs();
+    if (task.owned_mutexes != null or task.claims_held != 0)
+        @panic("RTOS task still owns a mutex or join claim");
+}
+
+inline fn assert_in_cs() void {
+    if (!host_scheduler) assert(!microzig.interrupt.globally_enabled());
+}
+
+/// Clear the registration inside a critical section. A join claim is
+/// independent of the registration and survives a wake.
+fn clear_wait(task: *Task) linksection(".ram_text") void {
+    assert_in_cs();
+    const registration = task.wait;
+    task.wait = .none;
+    switch (registration) {
+        .none, .join => {},
+        .queue => |wait| {
+            wait.queue.list.remove(&wait.waiter.node);
+            if (wait.mutex) |mutex| {
+                if (mutex.owner) |owner| recompute_effective_priority(owner);
+            }
+        },
+        .signal => |slot| {
+            assert(slot.* == task);
+            slot.* = null;
+        },
+    }
 }
 
 /// Must execute inside a critical section.
 pub fn make_ready(task: *Task, hptw: *bool) linksection(".ram_text") void {
+    assert_in_cs();
     switch (task.state) {
-        .ready, .running, .exited => return,
+        .ready, .running, .exited, .reaped => return,
         .none, .suspended => {},
         .sleep_queue_0 => {
             rtos_state.sleep_queues[0].remove(&task.node);
@@ -338,19 +482,175 @@ pub fn make_ready(task: *Task, hptw: *bool) linksection(".ram_text") void {
         },
     }
 
+    const caller = get_current_task();
+    const previous_priority = caller.priority;
+    clear_wait(task);
     task.state = .ready;
     rtos_state.ready_queue.put(task);
-    hptw.* |= @backingInt(task.priority) > @backingInt(rtos_state.current_task.priority);
+    hptw.* |= @backingInt(task.priority) > @backingInt(caller.priority) or
+        (@backingInt(caller.priority) < @backingInt(previous_priority) and higher_priority_ready());
 }
 
 pub fn change_priority(task: *Task, new_priority: Priority) void {
-    if (task.state == .ready) {
-        rtos_state.ready_queue.remove(task);
+    const enabled = interrupts_enabled();
+    const cs = enter_critical_section();
+    defer cs.leave();
+    set_base_priority(task, new_priority);
+    reschedule_if_needed(higher_priority_ready(), enabled);
+}
+
+/// Inside a critical section. The portable PHY may set a reserved priority.
+fn set_base_priority(task: *Task, new_priority: Priority) void {
+    assert_in_cs();
+    switch (task.state) {
+        .reaped => @panic("change_priority: the task is reaped"),
+        .exited => return,
+        else => {},
     }
-    task.priority = new_priority;
-    if (task.state == .ready) {
-        rtos_state.ready_queue.put(task);
+
+    task.base_priority = new_priority;
+    recompute_effective_priority(task);
+}
+
+inline fn waiting_on_owner(task: *const Task) ?*Task {
+    if (task.wait == .queue) {
+        if (task.wait.queue.mutex) |mutex| return mutex.owner;
     }
+    return null;
+}
+
+fn wait_cycle_entry(start: *Task) linksection(".ram_text") ?*Task {
+    var slow = start;
+    var fast = start;
+    while (true) {
+        fast = waiting_on_owner(waiting_on_owner(fast) orelse return null) orelse return null;
+        slow = waiting_on_owner(slow).?;
+        if (slow == fast) break;
+    }
+    slow = start;
+    while (slow != fast) {
+        slow = waiting_on_owner(slow).?;
+        fast = waiting_on_owner(fast).?;
+    }
+    return slow;
+}
+
+fn inherited_priority(task: *const Task, excluding: ?*const Task) linksection(".ram_text") Priority {
+    var priority = task.base_priority orelse task.priority;
+    var held = task.owned_mutexes;
+    while (held) |mutex| : (held = mutex.next_owned) {
+        if (mutex.wait_queue.first_priority(excluding)) |donation| {
+            priority = @fromBackingInt(@max(@backingInt(priority), @backingInt(donation)));
+        }
+    }
+    return priority;
+}
+
+/// Recompute under the scheduler guard, following the only outgoing mutex
+/// wait edge of each changed task. A deadlocked cycle can still lose donors
+/// through timeouts or wakes. Its common priority comes from outside the
+/// cycle and from its members' bases, so its old priority cannot feed itself.
+fn recompute_effective_priority(start: *Task) linksection(".ram_text") void {
+    assert_in_cs();
+    const cycle = wait_cycle_entry(start);
+    var task = start;
+    while (task != cycle) {
+        const priority = inherited_priority(task, null);
+        if (task.priority == priority) return;
+        set_effective_priority(task, priority);
+        task = waiting_on_owner(task) orelse return;
+    }
+
+    var priority: Priority = .idle;
+    var donor = task;
+    while (true) {
+        const owner = waiting_on_owner(donor).?;
+        const local = inherited_priority(owner, donor);
+        priority = @fromBackingInt(@max(@backingInt(priority), @backingInt(local)));
+        donor = owner;
+        if (donor == task) break;
+    }
+    while (true) {
+        set_effective_priority(donor, priority);
+        donor = waiting_on_owner(donor).?;
+        if (donor == task) break;
+    }
+}
+
+/// Update the effective priority and preserve ready and wait queue ordering.
+fn set_effective_priority(task: *Task, priority: Priority) linksection(".ram_text") void {
+    if (task.priority == priority) return;
+    if (task.state == .ready) rtos_state.ready_queue.remove(task);
+    if (task.base_priority == null) task.base_priority = task.priority;
+    task.priority = priority;
+    if (task.state == .ready) rtos_state.ready_queue.put(task);
+
+    if (task.wait == .queue) {
+        const wait = task.wait.queue;
+        wait.queue.list.remove(&wait.waiter.node);
+        wait.queue.insert(wait.waiter);
+    }
+}
+
+inline fn higher_priority_ready() bool {
+    assert_in_cs();
+    const priority = rtos_state.ready_queue.max_ready_priority() orelse return false;
+    return @backingInt(priority) > @backingInt(get_current_task().priority);
+}
+
+/// Capture before entering the operation's critical section.
+pub inline fn interrupts_enabled() bool {
+    return !@hasDecl(microzig.interrupt, "globally_enabled") or microzig.interrupt.globally_enabled();
+}
+
+/// Inside the operation's critical section. A caller's outer guard keeps
+/// the software interrupt pending until interrupts are restored.
+pub inline fn reschedule_if_needed(needed: bool, enabled: bool) void {
+    if (!needed) return;
+    if (!enabled or in_isr()) yield_from_isr() else yield_from_cs(.reschedule);
+}
+
+/// Acquire either kind of mutex inside a critical section.
+pub fn acquire_mutex(mutex: *MutexState, timeout: ResolvedTimeout, enabled: bool) TimeoutError!void {
+    require_task_context();
+    assert_in_cs();
+    const caller = get_current_task();
+    var remaining = timeout.tick();
+    while (mutex.owner != null) {
+        mutex.wait_queue.wait_on(try remaining, mutex, 1);
+        remaining = timeout.tick();
+        _ = remaining catch |err| {
+            if (mutex.owner == null) {
+                var hptw = false;
+                mutex.wait_queue.wake_one(&hptw);
+                reschedule_if_needed(hptw, enabled);
+            }
+            return err;
+        };
+    }
+    mutex.owner = caller;
+    mutex.next_owned = caller.owned_mutexes;
+    caller.owned_mutexes = mutex;
+    recompute_effective_priority(caller);
+}
+
+/// Release the final acquisition of either kind of mutex inside a critical section.
+pub fn release_mutex(mutex: *MutexState, enabled: bool) void {
+    require_task_context();
+    assert_in_cs();
+    const holder = mutex.owner.?;
+    assert(holder == get_current_task());
+
+    var link = &holder.owned_mutexes;
+    while (link.*.? != mutex) link = &link.*.?.next_owned;
+    link.* = mutex.next_owned;
+    mutex.next_owned = null;
+    mutex.owner = null;
+    recompute_effective_priority(holder);
+
+    var hptw = false;
+    mutex.wait_queue.wake_one(&hptw);
+    reschedule_if_needed(higher_priority_ready(), enabled);
 }
 
 pub const YieldAction = union(enum) {
@@ -367,13 +667,16 @@ pub inline fn yield(action: YieldAction) void {
 }
 
 pub inline fn yield_from_cs(action: YieldAction) void {
-    if (host_test) @panic("host RTOS cannot switch stacks");
+    require_task_context();
+    if (host_test) return TestScheduler.switch_tasks(action);
+    if (host_scheduler) @panic("host RTOS cannot switch stacks");
     const current_task, const next_task = yield_inner(action);
     context_switch(&current_task.context, &next_task.context);
 }
 
 fn yield_inner(action: YieldAction) linksection(".ram_text") struct { *Task, *Task } {
-    assert(!in_isr());
+    assert_in_cs();
+    require_task_context();
 
     const current_task = rtos_state.current_task;
     action: switch (action) {
@@ -389,9 +692,8 @@ fn yield_inner(action: YieldAction) linksection(".ram_text") struct { *Task, *Ta
                 continue :action .reschedule;
             }
 
-            const expire_ticks, const overflow = @addWithOverflow(rtos_state.current_ticks, sleep_ticks);
-
-            const sleep_queue = if (overflow == 0)
+            const expire_ticks = rtos_state.current_ticks +% sleep_ticks;
+            const sleep_queue = if (expire_ticks >= rtos_state.current_ticks)
                 rtos_state.current_sleep_queue
             else
                 rtos_state.overflow_sleep_queue;
@@ -419,11 +721,14 @@ fn yield_inner(action: YieldAction) linksection(".ram_text") struct { *Task, *Ta
         },
         .exit => {
             assert(current_task != &idle_task and current_task != &main_task);
+            require_unowned_task(current_task);
             current_task.state = .exited;
 
-            if (current_task.awaiter) |awaiter| {
-                awaiter.state = .ready;
-                rtos_state.ready_queue.put(awaiter);
+            if (current_task.joiner) |joiner| {
+                if (joiner.wait == .join and joiner.wait.join == current_task) {
+                    var hptw = false;
+                    make_ready(joiner, &hptw);
+                }
             }
         },
     }
@@ -443,7 +748,16 @@ fn yield_inner(action: YieldAction) linksection(".ram_text") struct { *Task, *Ta
 }
 
 pub fn sleep(duration: Duration) void {
-    yield(.{ .sleep = duration });
+    require_task_context();
+    const cs = enter_critical_section();
+    defer cs.leave();
+
+    if (duration.to_ticks() == 0) return yield_from_cs(.reschedule);
+    const deadline: ResolvedTimeout = .init(.{ .after = duration });
+    while (true) {
+        const remaining = deadline.tick() catch return;
+        yield_from_cs(.{ .sleep = remaining.? });
+    }
 }
 
 inline fn context_switch(prev_context: *Context, next_context: *Context) void {
@@ -504,6 +818,10 @@ pub fn yield_from_isr() linksection(".ram_text") void {
     const root = @import("root");
     if (@import("builtin").is_test and @hasDecl(root, "stop_panic_runner")) {
         root.isr_yield_requests += 1;
+        return;
+    }
+    if (host_test) {
+        TestScheduler.switch_pending = true;
         return;
     }
     rtos_options.cpu_interrupt.set_pending(true);
@@ -645,49 +963,29 @@ pub const interrupt_handler: microzig.cpu.InterruptHandler = .{
     }.handler_fn,
 };
 
-// Can't be preempted by a higher priority interrupt so already in a "critical
-// section".
+// The trap entry masks interrupts before handing off to the scheduler.
 fn interrupt_handler_c(context: *Context) linksection(".ram_vectors") callconv(.c) void {
+    assert_in_cs();
     const status: microzig.cpu.interrupt.Status = .init();
-    if (status.is_set(rtos_options.systimer_alarm.interrupt_source())) {
-        rtos_options.systimer_alarm.clear_interrupt();
-
-        rtos_state.current_ticks +%= 1;
-
-        // if overflow
-        if (rtos_state.current_ticks == 0) {
-            @branchHint(.unlikely);
-
-            assert(rtos_state.current_sleep_queue.first == null); // the current sleep queue should be empty on an overflow
-            rtos_state.overflow_count += 1;
-            std.mem.swap(*DoublyLinkedList, &rtos_state.current_sleep_queue, &rtos_state.overflow_sleep_queue);
-        }
-
-        while (rtos_state.current_sleep_queue.first) |node| {
-            const task: *Task = @alignCast(@fieldParentPtr("node", node));
-            if (task.ticks > rtos_state.current_ticks) {
-                break;
-            }
-            _ = rtos_state.current_sleep_queue.pop_first().?;
-            task.state = .ready;
-            rtos_state.ready_queue.put(task);
-        }
-    }
+    const tick_serviced = status.is_set(rtos_options.systimer_alarm.interrupt_source()) and service_tick_alarm();
 
     if (status.is_set(rtos_options.cpu_interrupt.source())) {
         rtos_options.cpu_interrupt.set_pending(false);
     }
 
+    dispatch_from_interrupt(context, tick_serviced);
+}
+
+/// Select and install an interrupted context inside a critical section.
+fn dispatch_from_interrupt(context: *Context, tick_serviced: bool) linksection(".ram_text") void {
+    assert_in_cs();
     const current_task = rtos_state.current_task;
 
     // if there is a higher priority task ready switch to it
-    // if preempt if there is an equal priority task switch to it
-    const ready_task_constraint: ReadyTaskConstraint =
-        if (rtos_options.preempt_same_priority_tasks_on_tick and !rtos_state.just_switched_tasks_cooperatively) blk: {
-            break :blk .{ .at_least_prio = current_task.priority };
-        } else .{ .more_than_prio = current_task.priority };
-
-    if (rtos_options.preempt_same_priority_tasks_on_tick) {
+    var ready_task_constraint: ReadyTaskConstraint = .{ .more_than_prio = current_task.priority };
+    if (rtos_options.preempt_same_priority_tasks_on_tick and tick_serviced) {
+        if (!rtos_state.just_switched_tasks_cooperatively)
+            ready_task_constraint = .{ .at_least_prio = current_task.priority };
         rtos_state.just_switched_tasks_cooperatively = false;
     }
 
@@ -702,6 +1000,77 @@ fn interrupt_handler_c(context: *Context) linksection(".ram_vectors") callconv(.
 
     ready_task.state = .running;
     rtos_state.current_task = ready_task;
+}
+
+/// Serviced scheduler ticks. Inside a critical section.
+pub inline fn now_ticks() u64 {
+    assert_in_cs();
+    return (@as(u64, rtos_state.overflow_count) << 32) | rtos_state.current_ticks;
+}
+
+// ESP-IDF v6.1.1 freertos/port_systick.c:SysTickIsrHandler clears the
+// periodic alarm before reading the counter so a later match stays pending.
+fn service_tick_alarm() linksection(".ram_text") bool {
+    const counter = if (host_test) TestScheduler.counter else blk: {
+        rtos_options.systimer_alarm.clear_interrupt();
+        break :blk tick_counter.try_read() catch @trap();
+    };
+    return service_ticks(counter);
+}
+
+fn service_ticks(counter: u52) linksection(".ram_text") bool {
+    assert_in_cs();
+    const distance = counter -% rtos_state.last_tick_target;
+    if (distance < alarm_period) return false;
+    const elapsed, const fraction = divide_tick_distance(distance);
+    rtos_state.last_tick_target = counter -% fraction;
+    const ticks = now_ticks() +% elapsed;
+    const epoch: u32 = @truncate(ticks >> 32);
+    const wraps = epoch -% rtos_state.overflow_count;
+    if (wraps != 0) {
+        // Sleep registrations span at most one wrap. Drain the old epoch
+        // before changing roles so equal-priority wakes keep deadline order.
+        expire_sleepers(std.math.maxInt(u32));
+        std.mem.swap(*DoublyLinkedList, &rtos_state.current_sleep_queue, &rtos_state.overflow_sleep_queue);
+        if (wraps > 1) expire_sleepers(std.math.maxInt(u32));
+        rtos_state.overflow_count = epoch;
+    }
+    rtos_state.current_ticks = @truncate(ticks);
+    expire_sleepers(rtos_state.current_ticks);
+    return true;
+}
+
+/// RV32's native division keeps catch-up in RAM on cache-off images.
+inline fn divide_tick_distance(distance: u52) struct { u52, u32 } {
+    const period: u32 = alarm_period;
+    if (distance <= std.math.maxInt(u32)) {
+        const value: u32 = @intCast(distance);
+        return .{ value / period, value % period };
+    }
+    const high: u32 = @intCast(distance >> 32);
+    var quotient: u52 = high / period;
+    var remainder: u32 = high % period;
+    // The largest period is 16,000,000 ticks (1 Hz). A remainder and the
+    // next byte fit in one u32, regardless of how long the IRQ was masked.
+    inline for (0..4) |byte| {
+        const shift = (3 - byte) * 8;
+        const digit: u8 = @truncate(distance >> shift);
+        const value = (remainder << 8) | digit;
+        quotient = (quotient << 8) | (value / period);
+        remainder = value % period;
+    }
+    return .{ quotient, remainder };
+}
+
+fn expire_sleepers(through: u32) linksection(".ram_text") void {
+    while (rtos_state.current_sleep_queue.first) |node| {
+        const task: *Task = @alignCast(@fieldParentPtr("node", node));
+        if (task.ticks > through) {
+            break;
+        }
+        var hptw = false;
+        make_ready(task, &hptw);
+    }
 }
 
 pub fn log_task_info(task: *Task) void {
@@ -741,10 +1110,14 @@ pub const Task = struct {
     context: Context,
     stack: []u8,
     priority: Priority,
+    /// Null until the base is explicitly set or the first donation changes priority.
+    base_priority: ?Priority = null,
+    owned_mutexes: ?*MutexState = null,
+    claims_held: usize = 0,
 
     in_radio_callback: if (coex_enabled) bool else void = if (coex_enabled) false else {},
-    active_wait: if (task_teardown_enabled) ?ActiveWait else void = if (task_teardown_enabled) null else {},
-    allocation_alignment: if (task_teardown_enabled) std.mem.Alignment else void = if (task_teardown_enabled) STACK_ALIGN else {},
+    wait: WaitRegistration = .none,
+    allocation_alignment: std.mem.Alignment = STACK_ALIGN,
     ble: if (radios.ble) Ble else void = if (radios.ble) .{} else {},
 
     /// What is the deal with this task right now?
@@ -756,13 +1129,12 @@ pub const Task = struct {
     /// Ticks for when the task will wake.
     ticks: u32 = 0,
 
-    /// Another task waiting for this task to exit.
-    awaiter: ?*Task = null,
+    /// The task that owns the right to reap this task.
+    joiner: ?*Task = null,
 
     /// Task specific semaphore (required by the wifi driver)
     semaphore: Semaphore = .init(0, 1),
 
-    const ActiveWait = struct { queue: *PriorityWaitQueue, node: *DoublyLinkedList.Node };
     const Ble = struct {
         handle: ?*anyopaque = null,
         next: ?*Task = null,
@@ -776,7 +1148,19 @@ pub const Task = struct {
         sleep_queue_1,
         suspended,
         exited,
+        reaped,
     };
+};
+
+pub const WaitRegistration = union(enum) {
+    none,
+    queue: struct {
+        queue: *PriorityWaitQueue,
+        waiter: *PriorityWaitQueue.Waiter,
+        mutex: ?*MutexState = null,
+    },
+    signal: *?*Task,
+    join: *Task,
 };
 
 pub const Context = extern struct {
@@ -907,23 +1291,33 @@ pub const ReadyPriorityQueue = if (ready_queue_use_buckets) struct {
 pub const Duration = enum(u32) {
     _,
 
-    pub const us_per_tick = rtos_options.tick_freq.to_us();
-    pub const ms_per_tick = @max(1, us_per_tick / 1_000);
+    pub const tick_hz = @backingInt(rtos_options.tick_freq);
 
     pub fn from_us(v: u32) Duration {
-        return @fromBackingInt(v / us_per_tick);
+        return from_units(v, tick_hz, 1_000_000, false);
     }
 
     pub fn from_ms(v: u32) Duration {
-        return @fromBackingInt(v / ms_per_tick);
+        return from_units(v, tick_hz, 1_000, false);
     }
 
-    /// Round up and allow for starting just before a tick. Saturates at
-    /// the longest representable sleep. Zero remains a nonblocking yield.
+    /// Round up and pad one tick for phase. Zero stays nonblocking.
     pub fn from_ms_at_least(ms: u32) Duration {
-        if (ms == 0) return .from_ticks(0);
-        const us = @as(u64, ms) * 1000;
-        const ticks = (us - 1) / us_per_tick + 2;
+        return from_units(ms, tick_hz, 1_000, true);
+    }
+
+    /// Round up and pad one tick for phase. Zero stays nonblocking.
+    pub fn from_us_at_least(us: u32) Duration {
+        return from_units(us, tick_hz, 1_000_000, true);
+    }
+
+    fn from_units(value: u32, hz: u32, units_per_second: u32, at_least: bool) Duration {
+        if (value == 0) return .from_ticks(0);
+        const scaled = @as(u64, value) * hz;
+        const ticks = if (at_least)
+            (scaled - 1) / units_per_second + 2
+        else
+            scaled / units_per_second;
         return .from_ticks(@intCast(@min(ticks, std.math.maxInt(u32))));
     }
 
@@ -941,12 +1335,13 @@ pub const PriorityWaitQueue = struct {
 
     pub const Waiter = struct {
         task: *Task,
-        priority: Priority,
+        min_progress: usize = 1,
         node: DoublyLinkedList.Node = .{},
     };
 
     /// Wakes one waiting task. Must execute inside a critical section.
     pub fn wake_one(q: *PriorityWaitQueue, hptw: *bool) void {
+        assert_in_cs();
         if (q.list.first) |first_node| {
             const waiter: *Waiter = @alignCast(@fieldParentPtr("node", first_node));
             make_ready(waiter.task, hptw);
@@ -955,56 +1350,91 @@ pub const PriorityWaitQueue = struct {
 
     /// Wakes all waiting tasks. Must execute inside a critical section.
     pub fn wake_all(q: *PriorityWaitQueue, hptw: *bool) void {
-        while (q.list.pop_first()) |current_node| {
+        assert_in_cs();
+        while (q.list.first) |current_node| {
             const current_waiter: *Waiter = @alignCast(@fieldParentPtr("node", current_node));
-            if (task_teardown_enabled) current_waiter.task.active_wait = null;
             make_ready(current_waiter.task, hptw);
+        }
+    }
+
+    /// Wake the highest-priority waiter that can use this much progress.
+    /// Must execute inside a critical section.
+    fn wake_fitting(q: *PriorityWaitQueue, available: usize, hptw: *bool) void {
+        assert_in_cs();
+        if (available == 0) return;
+        var it = q.list.first;
+        while (it) |node| : (it = node.next) {
+            const waiter: *Waiter = @alignCast(@fieldParentPtr("node", node));
+            if (waiter.min_progress <= available) {
+                make_ready(waiter.task, hptw);
+                return;
+            }
         }
     }
 
     /// Puts the task to sleep. Must execute inside a critical section.
     pub fn wait(q: *PriorityWaitQueue, maybe_timeout_duration: ?Duration) void {
-        assert(!in_isr());
+        q.wait_on(maybe_timeout_duration, null, 1);
+    }
+
+    fn wait_on(q: *PriorityWaitQueue, maybe_timeout_duration: ?Duration, mutex: ?*MutexState, min_progress: usize) void {
+        assert_in_cs();
+        require_task_context();
+        if (maybe_timeout_duration) |duration| {
+            if (duration.to_ticks() == 0) return yield_from_cs(.reschedule);
+        }
 
         const task = get_current_task();
         var waiter: Waiter = .{
             .task = task,
-            .priority = task.priority,
+            .min_progress = min_progress,
         };
 
-        q.enqueue(&waiter);
+        q.enqueue(&waiter, mutex);
         if (maybe_timeout_duration) |duration| {
             yield_from_cs(.{ .sleep = duration });
         } else {
             yield_from_cs(.wait);
         }
-
-        if (task_teardown_enabled) {
-            // wake_all may already have removed this waiter before it resumed.
-            if (task.active_wait == null) return;
-            task.active_wait = null;
-        }
-        q.list.remove(&waiter.node);
     }
 
-    fn enqueue(q: *PriorityWaitQueue, waiter: *Waiter) void {
+    fn enqueue(q: *PriorityWaitQueue, waiter: *Waiter, mutex: ?*MutexState) void {
+        assert_in_cs();
+        assert(waiter.task.wait == .none);
+        q.insert(waiter);
+        waiter.task.wait = .{ .queue = .{ .queue = q, .waiter = waiter, .mutex = mutex } };
+        if (mutex) |state| {
+            if (state.owner) |owner| recompute_effective_priority(owner);
+        }
+    }
+
+    fn first_priority(q: *const PriorityWaitQueue, excluding: ?*const Task) linksection(".ram_text") ?Priority {
+        const node = q.list.first orelse return null;
+        const waiter: *const Waiter = @alignCast(@fieldParentPtr("node", node));
+        if (waiter.task != excluding) return waiter.task.priority;
+        const next: *const Waiter = @alignCast(@fieldParentPtr("node", node.next orelse return null));
+        return next.task.priority;
+    }
+
+    fn insert(q: *PriorityWaitQueue, waiter: *Waiter) linksection(".ram_text") void {
+        assert_in_cs();
         var it = q.list.first;
         while (it) |current_node| : (it = current_node.next) {
             const current_waiter: *Waiter = @alignCast(@fieldParentPtr("node", current_node));
-            if (@backingInt(waiter.priority) > @backingInt(current_waiter.priority)) {
+            if (@backingInt(waiter.task.priority) > @backingInt(current_waiter.task.priority)) {
                 q.list.insert_before(&current_waiter.node, &waiter.node);
                 break;
             }
         } else {
             q.list.append(&waiter.node);
         }
-
-        if (task_teardown_enabled) waiter.task.active_wait = .{ .queue = q, .node = &waiter.node };
     }
 };
 
 pub const TimeoutError = error{Timeout};
 
+/// A timed operation may try its predicate on entry. Once it parks or yields
+/// during the wait, it must observe the deadline before trying again.
 pub const Timeout = union(enum) {
     never,
     after: Duration,
@@ -1018,23 +1448,26 @@ pub const ResolvedTimeout = enum(u64) {
     _,
 
     pub fn init(timeout: Timeout) ResolvedTimeout {
+        assert_in_cs();
         return switch (timeout) {
             .non_blocking => .non_blocking,
             .never => .never,
-            .after => |duration| blk: {
-                const current_ticks = (@as(u64, rtos_state.overflow_count) << 32) | rtos_state.current_ticks;
-                break :blk @fromBackingInt(current_ticks + duration.to_ticks());
-            },
+            .after => |duration| after_at(now_ticks(), duration),
         };
     }
 
+    /// Interpret a relative delay at an already sampled scheduler tick.
+    pub fn after_at(ticks: u64, duration: Duration) ResolvedTimeout {
+        return @fromBackingInt(ticks + duration.to_ticks());
+    }
+
     pub fn tick(resolved_timeout: ResolvedTimeout) TimeoutError!?Duration {
+        assert_in_cs();
         return switch (resolved_timeout) {
             .non_blocking => error.Timeout,
             .never => null,
             else => {
-                const current_ticks = (@as(u64, rtos_state.overflow_count) << 32) | rtos_state.current_ticks;
-                const remaining = @backingInt(resolved_timeout) -| current_ticks;
+                const remaining = @backingInt(resolved_timeout) -| now_ticks();
                 if (remaining == 0) return error.Timeout;
                 return .from_ticks(@truncate(remaining));
             },
@@ -1042,64 +1475,84 @@ pub const ResolvedTimeout = enum(u64) {
     }
 };
 
-pub const Mutex = struct {
-    locked: ?*Task = null,
-    prev_priority: ?Priority = null,
+/// Task ownership shared by plain and recursive mutexes. Keep its address
+/// stable while it is owned or has registered waiters.
+pub const MutexState = struct {
+    owner: ?*Task = null,
+    next_owned: ?*MutexState = null,
     wait_queue: PriorityWaitQueue = .{},
+
+    /// Inside a critical section. Callers must end all use before freeing.
+    pub fn is_idle(mutex: *const MutexState) bool {
+        assert_in_cs();
+        return mutex.owner == null and mutex.wait_queue.list.first == null;
+    }
+};
+
+pub const Mutex = struct {
+    state: MutexState = .{},
+    interrupt_owner: ?u32 = null,
+
+    /// Inside a critical section. Callers must end all use before freeing.
+    pub fn is_idle(mutex: *const Mutex) bool {
+        assert_in_cs();
+        return mutex.interrupt_owner == null and mutex.state.is_idle();
+    }
 
     pub fn lock(mutex: *Mutex) void {
         mutex.lock_with_timeout(.never) catch unreachable;
     }
 
     pub fn lock_with_timeout(mutex: *Mutex, timeout: Timeout) TimeoutError!void {
+        require_timeout_context(timeout);
+        const enabled = interrupts_enabled();
         const cs = enter_critical_section();
         defer cs.leave();
 
-        const current_task = get_current_task();
-        const resolved_timeout: ResolvedTimeout = .init(timeout);
-
-        assert(mutex.locked != current_task);
-        while (mutex.locked) |owning_task| {
-            const maybe_remaining_duration = try resolved_timeout.tick();
-
-            // Owning task inherits the priority of the current task if it the
-            // current task has a bigger priority.
-            if (@backingInt(current_task.priority) > @backingInt(owning_task.priority)) {
-                if (mutex.prev_priority == null)
-                    mutex.prev_priority = owning_task.priority;
-                change_priority(owning_task, current_task.priority);
-            }
-
-            mutex.wait_queue.wait(maybe_remaining_duration);
+        if (interrupt_identity()) |source| {
+            if (mutex.state.owner != null or mutex.interrupt_owner != null) return error.Timeout;
+            mutex.interrupt_owner = source;
+            return;
         }
-
-        mutex.locked = current_task;
+        if (mutex.interrupt_owner != null) @panic("Mutex was left locked by an ISR");
+        if (mutex.state.owner == get_current_task()) @panic("Mutex cannot be locked recursively");
+        try acquire_mutex(&mutex.state, .init(timeout), enabled);
     }
 
     pub fn unlock(mutex: *Mutex) void {
+        if (in_isr()) {
+            if (!mutex.try_unlock_from_isr()) @panic("Mutex is not owned by this ISR");
+            return;
+        }
+        const enabled = interrupts_enabled();
         const cs = enter_critical_section();
         defer cs.leave();
-
-        mutex.unlock_impl();
+        if (mutex.interrupt_owner != null) @panic("Mutex was left locked by an ISR");
+        release_mutex(&mutex.state, enabled);
     }
 
-    fn unlock_impl(mutex: *Mutex) void {
-        const owning_task = mutex.locked.?;
-        assert(owning_task == get_current_task());
-
-        // Restore the priority of the task
-        if (mutex.prev_priority) |prev_priority| {
-            change_priority(owning_task, prev_priority);
-            mutex.prev_priority = null;
-        }
-
-        mutex.locked = null;
-
+    /// Release only a lock acquired by this interrupt, never a task's lock.
+    /// A handler must release its lock before returning.
+    pub fn try_unlock_from_isr(mutex: *Mutex) bool {
+        const source = interrupt_identity() orelse return false;
+        const cs = enter_critical_section();
+        defer cs.leave();
+        if (mutex.interrupt_owner != source) return false;
+        mutex.interrupt_owner = null;
         var hptw = false;
-        mutex.wait_queue.wake_one(&hptw);
-        if (hptw) yield_from_cs(.reschedule);
+        mutex.state.wait_queue.wake_one(&hptw);
+        if (hptw) yield_from_isr();
+        return true;
     }
 };
+
+inline fn interrupt_identity() ?u32 {
+    if (!in_isr()) return null;
+    // Nested C handlers run at strictly increasing interrupt priorities,
+    // so the current CPU interrupt number distinguishes their ownership.
+    if (host_scheduler) return 0;
+    return @intCast(microzig.cpu.csr.mcause.read().code);
+}
 
 pub const Semaphore = struct {
     current_value: u32,
@@ -1121,41 +1574,90 @@ pub const Semaphore = struct {
     }
 
     pub fn take_with_timeout(sem: *Semaphore, timeout: Timeout) TimeoutError!void {
+        require_timeout_context(timeout);
+        if (timeout == .non_blocking) {
+            if (!sem.take_from_isr()) return error.Timeout;
+            return;
+        }
+        const enabled = interrupts_enabled();
         const cs = enter_critical_section();
         defer cs.leave();
 
-        const resolved_timeout: ResolvedTimeout = .init(timeout);
-        while (sem.current_value <= 0) {
-            const maybe_remaining_duration = try resolved_timeout.tick();
-            sem.wait_queue.wait(maybe_remaining_duration);
+        return sem.take_resolved(.init(timeout), enabled, true);
+    }
+
+    /// Use an existing absolute deadline. An expired deadline is checked
+    /// before taking even when a token is already available.
+    pub fn take_until(sem: *Semaphore, deadline: ResolvedTimeout) TimeoutError!void {
+        if (deadline == .non_blocking) {
+            if (!sem.take_from_isr()) return error.Timeout;
+            return;
+        }
+        require_task_context();
+        const enabled = interrupts_enabled();
+        const cs = enter_critical_section();
+        defer cs.leave();
+        return sem.take_resolved(deadline, enabled, false);
+    }
+
+    fn take_resolved(sem: *Semaphore, resolved_timeout: ResolvedTimeout, enabled: bool, comptime allow_immediate: bool) TimeoutError!void {
+        var remaining = resolved_timeout.tick();
+        if (!allow_immediate) _ = try remaining;
+        while (sem.current_value == 0) {
+            sem.wait_queue.wait_on(try remaining, null, 1);
+            remaining = resolved_timeout.tick();
+            _ = remaining catch |err| {
+                if (sem.current_value != 0) {
+                    var hptw = false;
+                    sem.wait_queue.wake_one(&hptw);
+                    reschedule_if_needed(hptw, enabled);
+                }
+                return err;
+            };
         }
 
         sem.current_value -= 1;
     }
 
+    /// Try once under the guard without registering or switching stacks.
+    pub fn take_from_isr(sem: *Semaphore) bool {
+        const cs = enter_critical_section();
+        defer cs.leave();
+        if (sem.current_value == 0) return false;
+        sem.current_value -= 1;
+        return true;
+    }
+
     pub fn give(sem: *Semaphore) void {
+        require_task_context();
+        _ = sem.try_give();
+    }
+
+    /// Give without waiting, requesting deferred dispatch when called from an ISR.
+    pub fn try_give(sem: *Semaphore) bool {
+        const enabled = interrupts_enabled();
         const cs = enter_critical_section();
         defer cs.leave();
 
         var hptw = false;
-        sem.give_impl(&hptw);
-        if (hptw) yield_from_cs(.reschedule);
+        const given = sem.give_impl(&hptw);
+        reschedule_if_needed(hptw, enabled);
+        return given;
     }
 
     pub fn give_from_isr(sem: *Semaphore, hptw: *bool) void {
         const cs = enter_critical_section();
         defer cs.leave();
 
-        sem.give_impl(hptw);
+        _ = sem.give_impl(hptw);
     }
 
-    fn give_impl(sem: *Semaphore, hptw: *bool) void {
+    fn give_impl(sem: *Semaphore, hptw: *bool) bool {
+        assert_in_cs();
+        if (sem.current_value == sem.max_value) return false;
         sem.current_value += 1;
-        if (sem.current_value > sem.max_value) {
-            sem.current_value = sem.max_value;
-        } else {
-            sem.wait_queue.wake_one(hptw);
-        }
+        sem.wait_queue.wake_one(hptw);
+        return true;
     }
 };
 
@@ -1180,25 +1682,39 @@ pub const TypeErasedQueue = struct {
         min: usize,
         timeout: Timeout,
     ) usize {
+        require_timeout_context(timeout);
         assert(elements.len >= min);
         if (elements.len == 0) return 0;
 
+        const enabled = interrupts_enabled();
         const cs = enter_critical_section();
         defer cs.leave();
 
         const resolved_timeout: ResolvedTimeout = .init(timeout);
 
         var n: usize = 0;
+        var waited = false;
+        var hptw = false;
+        var remaining = resolved_timeout.tick();
         while (true) {
-            var hptw = false;
             n += q.put_non_blocking_from_cs(elements[n..], &hptw);
-            if (hptw) yield_from_cs(.reschedule);
-
-            if (n >= min) return n;
-
-            const maybe_remaining_duration = resolved_timeout.tick() catch return n;
-            q.putters.wait(maybe_remaining_duration);
+            if (n >= min) break;
+            const delay = remaining catch break;
+            if (hptw and enabled) {
+                yield_from_cs(.reschedule);
+            } else {
+                if (hptw) yield_from_isr();
+                q.putters.wait_on(delay, null, 1);
+                waited = true;
+            }
+            hptw = false;
+            remaining = resolved_timeout.tick();
+            _ = remaining catch break;
         }
+
+        if (waited) q.wake_putter(&hptw);
+        reschedule_if_needed(hptw, enabled);
+        return n;
     }
 
     pub fn put_from_isr(q: *TypeErasedQueue, elements: []const u8, hptw: *bool) usize {
@@ -1208,17 +1724,34 @@ pub const TypeErasedQueue = struct {
     }
 
     pub fn put_front(q: *TypeErasedQueue, elements: []const u8, timeout: Timeout) bool {
+        require_timeout_context(timeout);
         assert(elements.len <= q.buffer.len);
         if (elements.len == 0) return true;
 
+        const enabled = interrupts_enabled();
         const cs = enter_critical_section();
         defer cs.leave();
 
         const resolved_timeout: ResolvedTimeout = .init(timeout);
 
+        var waited = false;
+        var hptw = false;
+        var remaining = resolved_timeout.tick();
         while (q.buffer.len - q.len < elements.len) {
-            const maybe_remaining_duration = resolved_timeout.tick() catch return false;
-            q.putters.wait(maybe_remaining_duration);
+            const delay = remaining catch return false;
+            if (waited) {
+                q.wake_putter(&hptw);
+                if (hptw and !enabled) yield_from_isr();
+            }
+            q.putters.wait_on(delay, null, elements.len);
+            waited = true;
+            hptw = false; // Parking already dispatches the woken task.
+            remaining = resolved_timeout.tick();
+            _ = remaining catch {
+                q.wake_putter(&hptw);
+                reschedule_if_needed(hptw, enabled);
+                return false;
+            };
         }
 
         // Move the start back, wrapping around the end of the buffer.
@@ -1232,13 +1765,15 @@ pub const TypeErasedQueue = struct {
         @memcpy(q.buffer[q.start..][0..first_len], elements[0..first_len]);
         @memcpy(q.buffer[0 .. elements.len - first_len], elements[first_len..]);
 
-        var hptw = false;
         q.getters.wake_one(&hptw);
-        if (hptw) yield_from_cs(.reschedule);
+        if (waited) q.wake_putter(&hptw);
+        reschedule_if_needed(hptw, enabled);
         return true;
     }
 
     fn put_non_blocking_from_cs(q: *TypeErasedQueue, elements: []const u8, hptw: *bool) usize {
+        assert_in_cs();
+        if (elements.len == 0) return 0;
         var n: usize = 0;
         while (q.puttable_slice()) |slice| {
             const copy_len = @min(slice.len, elements.len - n);
@@ -1268,28 +1803,43 @@ pub const TypeErasedQueue = struct {
         min: usize,
         timeout: Timeout,
     ) usize {
+        require_timeout_context(timeout);
         assert(buffer.len >= min);
         if (buffer.len == 0) return 0;
 
+        const enabled = interrupts_enabled();
         const cs = enter_critical_section();
         defer cs.leave();
 
         const resolved_timeout: ResolvedTimeout = .init(timeout);
 
         var n: usize = 0;
+        var waited = false;
+        var hptw = false;
+        var remaining = resolved_timeout.tick();
         while (true) {
-            var hptw = false;
             n += q.get_non_blocking_from_cs(buffer[n..], &hptw);
-            if (hptw) yield_from_cs(.reschedule);
-
-            if (n >= min) return n;
-
-            const maybe_remaining_duration = resolved_timeout.tick() catch return n;
-            q.getters.wait(maybe_remaining_duration);
+            if (n >= min) break;
+            const delay = remaining catch break;
+            if (hptw and enabled) {
+                yield_from_cs(.reschedule);
+            } else {
+                if (hptw) yield_from_isr();
+                q.getters.wait_on(delay, null, 1);
+                waited = true;
+            }
+            hptw = false;
+            remaining = resolved_timeout.tick();
+            _ = remaining catch break;
         }
+
+        if (waited) q.getters.wake_fitting(q.len, &hptw);
+        reschedule_if_needed(hptw, enabled);
+        return n;
     }
 
     fn get_non_blocking_from_cs(q: *TypeErasedQueue, buffer: []u8, hptw: *bool) usize {
+        assert_in_cs();
         var n: usize = 0;
         while (q.gettable_slice()) |slice| {
             const copy_len = @min(slice.len, buffer.len - n);
@@ -1301,8 +1851,12 @@ pub const TypeErasedQueue = struct {
             n += copy_len;
             if (n == buffer.len) break;
         }
-        if (n > 0) q.putters.wake_one(hptw);
+        if (n > 0) q.wake_putter(hptw);
         return n;
+    }
+
+    fn wake_putter(q: *TypeErasedQueue, hptw: *bool) void {
+        q.putters.wake_fitting(q.buffer.len - q.len, hptw);
     }
 
     fn gettable_slice(q: *const TypeErasedQueue) ?[]const u8 {
@@ -1369,12 +1923,14 @@ pub fn Signal(T: type) type {
         awaiter: ?*Task = null,
 
         pub fn put(s: *Self, value: T) void {
+            require_task_context();
+            const enabled = interrupts_enabled();
             const cs = enter_critical_section();
             defer cs.leave();
 
             var hptw = false;
             s.put_impl(value, &hptw);
-            if (hptw) yield_from_cs(.reschedule);
+            reschedule_if_needed(hptw, enabled);
         }
 
         pub fn put_from_isr(s: *Self, value: T, hptw: *bool) void {
@@ -1385,6 +1941,7 @@ pub fn Signal(T: type) type {
         }
 
         fn put_impl(s: *Self, value: T, hptw: *bool) void {
+            assert_in_cs();
             s.value = value;
             if (s.awaiter) |awaiter| {
                 make_ready(awaiter, hptw);
@@ -1402,27 +1959,31 @@ pub fn Signal(T: type) type {
         }
 
         pub fn wait_with_timeout(s: *Self, timeout: Timeout) TimeoutError!T {
-            assert(s.awaiter == null);
-
+            require_timeout_context(timeout);
             const cs = enter_critical_section();
             defer cs.leave();
 
             const resolved_timeout: ResolvedTimeout = .init(timeout);
 
-            s.awaiter = get_current_task();
-            while (s.value == null) {
-                const maybe_remaining_duration = try resolved_timeout.tick();
+            var remaining = resolved_timeout.tick();
+            while (true) {
+                if (s.value) |value| {
+                    s.value = null;
+                    return value;
+                }
+                const maybe_remaining_duration = try remaining;
+                if (s.awaiter != null) @panic("Signal already has a waiter");
+                const task = get_current_task();
+                s.awaiter = task;
+                task.wait = .{ .signal = &s.awaiter };
                 if (maybe_remaining_duration) |remaining_duration| {
                     yield_from_cs(.{ .sleep = remaining_duration });
                 } else {
                     yield_from_cs(.wait);
                 }
+                remaining = resolved_timeout.tick();
+                _ = try remaining;
             }
-
-            const value = s.value.?;
-            s.value = null;
-            s.awaiter = null;
-            return value;
         }
     };
 }
@@ -1573,10 +2134,1673 @@ test "LinkedList.doubly_linked" {
     }
 }
 
-// Free a task with the same alignment as spawn's erased argument tuple.
-pub fn join_and_free_with_args(gpa: std.mem.Allocator, task: *Task, comptime Args: type) void {
-    join(task);
-    const len = @intFromPtr(task.stack[task.stack.len..].ptr) - @intFromPtr(task);
-    const alignment = STACK_ALIGN.max(.of(Task)).max(.of(Args));
-    gpa.rawFree(@as([*]u8, @ptrCast(task))[0..len], alignment, @returnAddress());
+const TestTasks = struct {
+    const middle: Priority = @fromBackingInt(2);
+    const high: Priority = @fromBackingInt(3);
+
+    fn task(priority: Priority) Task {
+        return .{ .context = undefined, .stack = &.{}, .priority = priority };
+    }
+
+    fn ready(target: *Task) void {
+        var hptw = false;
+        make_ready(target, &hptw);
+    }
+
+    fn run(target: *Task) void {
+        const caller = get_current_task();
+        if (caller == target) return;
+        assert(target.state == .ready);
+        rtos_state.ready_queue.remove(target);
+        caller.state = .ready;
+        rtos_state.ready_queue.put(caller);
+        target.state = .running;
+        rtos_state.current_task = target;
+    }
+
+    fn block(target: *Task, action: YieldAction) void {
+        ready(target);
+        run(target);
+        TestScheduler.yield_current(action);
+    }
+
+    fn check_ready_once(target: *Task) !void {
+        try std.testing.expectEqual(.ready, target.state);
+        try std.testing.expectEqual(target, rtos_state.ready_queue.pop(.none).?);
+        try std.testing.expectEqual(null, rtos_state.ready_queue.pop(.none));
+    }
+};
+
+test "RTOS tick expiry unlinks the first of two semaphore waiters before ISR gives" {
+    if (!host_test) return error.SkipZigTest;
+    var caller = TestTasks.task(TestTasks.high);
+    var first = TestTasks.task(TestTasks.middle);
+    var second = TestTasks.task(.lowest);
+    TestScheduler.init(&caller);
+    var sem: Semaphore = .init(0, 2);
+    var first_waiter: PriorityWaitQueue.Waiter = .{ .task = &first };
+    var second_waiter: PriorityWaitQueue.Waiter = .{ .task = &second };
+
+    TestTasks.block(&first, .{ .sleep = .from_ticks(1) });
+    TestTasks.block(&second, .wait);
+    TestScheduler.register_waiter(&sem.wait_queue, &first_waiter);
+    TestScheduler.register_waiter(&sem.wait_queue, &second_waiter);
+
+    TestScheduler.tick();
+    try std.testing.expectEqual(.none, first.wait);
+    const isr = TestScheduler.enter_isr();
+    defer isr.leave();
+    var woke = false;
+    sem.give_from_isr(&woke);
+    try std.testing.expectEqual(.ready, second.state);
+    sem.give_from_isr(&woke);
+    try std.testing.expectEqual(null, sem.wait_queue.list.first);
+    try std.testing.expectEqual(2, sem.current_value);
+    try std.testing.expectEqual(&first, rtos_state.ready_queue.pop(.none).?);
+    try std.testing.expectEqual(&second, rtos_state.ready_queue.pop(.none).?);
+    try std.testing.expectEqual(null, rtos_state.ready_queue.pop(.none));
+}
+
+test "RTOS Signal timeout clears the slot before ISR put and retry" {
+    if (!host_test) return error.SkipZigTest;
+    var caller = TestTasks.task(TestTasks.middle);
+    var driver = TestTasks.task(.lowest);
+    TestScheduler.init(&caller);
+    TestTasks.ready(&driver);
+    var signal: Signal(u8) = .{};
+    const Interleave = struct {
+        fn run(context: *anyopaque, action: YieldAction) void {
+            const s: *Signal(u8) = @ptrCast(@alignCast(context));
+            assert(action == .sleep and s.awaiter != null);
+            const waiter = s.awaiter.?;
+            TestScheduler.tick();
+            assert(s.awaiter == null and waiter.wait == .none);
+            const isr = TestScheduler.enter_isr();
+            defer isr.leave();
+            var woke = false;
+            s.put_from_isr(42, &woke);
+            assert(!woke and s.awaiter == null);
+            const queued = rtos_state.ready_queue.pop(.none);
+            const duplicate = rtos_state.ready_queue.pop(.none);
+            assert(queued == waiter and duplicate == null);
+            rtos_state.ready_queue.put(waiter);
+            TestTasks.run(waiter);
+        }
+    };
+    TestScheduler.on_switch = .{ .context = &signal, .run = Interleave.run };
+    defer TestScheduler.on_switch = null;
+
+    try std.testing.expectError(error.Timeout, signal.wait_with_timeout(.{ .after = .from_ticks(1) }));
+    try std.testing.expectEqual(42, try signal.wait_with_timeout(.non_blocking));
+    try std.testing.expectError(error.Timeout, signal.wait_with_timeout(.non_blocking));
+    try std.testing.expectEqual(null, signal.awaiter);
+}
+
+test "RTOS make_ready and priority change cover all scheduler states" {
+    if (!host_test) return error.SkipZigTest;
+    for (std.enums.values(Task.State)) |initial| {
+        if (initial == .reaped) continue; // Priority changes on a reaped task are probed separately.
+        var caller = TestTasks.task(TestTasks.high);
+        var target = TestTasks.task(.lowest);
+        TestScheduler.init(&caller);
+
+        switch (initial) {
+            .none => {},
+            .ready => TestTasks.ready(&target),
+            .running => {
+                TestTasks.ready(&target);
+                TestTasks.run(&target);
+            },
+            .sleep_queue_0 => TestTasks.block(&target, .{ .sleep = .from_ticks(3) }),
+            .sleep_queue_1 => {
+                rtos_state.current_ticks = std.math.maxInt(u32) - 1;
+                TestTasks.block(&target, .{ .sleep = .from_ticks(3) });
+            },
+            .suspended => TestTasks.block(&target, .wait),
+            .exited => detach_task(&target),
+            .reaped => unreachable,
+        }
+        try std.testing.expectEqual(initial, target.state);
+
+        const Resume = struct {
+            fn run(context: *anyopaque, action: YieldAction) void {
+                const task: *Task = @ptrCast(@alignCast(context));
+                assert(action == .reschedule);
+                assert(get_current_task() != task);
+                TestScheduler.tick();
+                TestTasks.run(task);
+            }
+        };
+        TestScheduler.on_switch = .{ .context = &target, .run = Resume.run };
+        defer TestScheduler.on_switch = null;
+
+        change_priority(&target, TestTasks.middle);
+        try std.testing.expectEqual(if (initial == .exited) .lowest else TestTasks.middle, target.priority);
+        try std.testing.expectEqual(initial, target.state);
+        TestScheduler.tick();
+        TestTasks.ready(&target);
+        TestTasks.ready(&target);
+        switch (initial) {
+            .running, .exited => try std.testing.expectEqual(initial, target.state),
+            else => try TestTasks.check_ready_once(&target),
+        }
+        try std.testing.expect(!TestScheduler.has_sleepers());
+    }
+
+    var caller = TestTasks.task(.lowest);
+    var reaped = TestTasks.task(.lowest);
+    TestScheduler.init(&caller);
+    reaped.state = .reaped;
+    TestTasks.ready(&reaped);
+    TestScheduler.tick();
+    try std.testing.expectEqual(.reaped, reaped.state);
+    try std.testing.expectEqual(null, rtos_state.ready_queue.pop(.none));
+}
+
+test "RTOS priority change rebuckets a sleeper before a pending tick can ready it" {
+    if (comptime !host_test or !@hasDecl(microzig.radio_test, "on_unmask")) return error.SkipZigTest;
+    const PendingTick = struct {
+        var delivered: bool = false;
+        fn run() void {
+            microzig.radio_test.on_unmask = null;
+            TestScheduler.tick();
+            delivered = true;
+        }
+    };
+    var caller = TestTasks.task(TestTasks.high);
+    var sleeper = TestTasks.task(.lowest);
+    TestScheduler.init(&caller);
+    TestTasks.block(&sleeper, .{ .sleep = .from_ticks(1) });
+
+    PendingTick.delivered = false;
+    microzig.radio_test.on_unmask = PendingTick.run;
+    defer microzig.radio_test.on_unmask = null;
+    change_priority(&sleeper, TestTasks.middle);
+    try std.testing.expect(PendingTick.delivered);
+    try std.testing.expectEqual(TestTasks.middle, rtos_state.ready_queue.max_ready_priority());
+    try TestTasks.check_ready_once(&sleeper);
+}
+
+test "RTOS wait queues and Signal clear sleeping and suspended registrations on wake" {
+    if (!host_test) return error.SkipZigTest;
+    const actions: []const YieldAction = &.{ .{ .sleep = .from_ticks(2) }, .wait };
+    for (actions) |action| {
+        var caller = TestTasks.task(TestTasks.high);
+        var first = TestTasks.task(TestTasks.middle);
+        var second = TestTasks.task(.lowest);
+        TestScheduler.init(&caller);
+        TestTasks.block(&first, action);
+        TestTasks.block(&second, action);
+        var queue: PriorityWaitQueue = .{};
+        var first_waiter: PriorityWaitQueue.Waiter = .{ .task = &first };
+        var second_waiter: PriorityWaitQueue.Waiter = .{ .task = &second };
+        TestScheduler.register_waiter(&queue, &second_waiter);
+        TestScheduler.register_waiter(&queue, &first_waiter);
+
+        var woke = false;
+        TestScheduler.tick();
+        queue.wake_one(&woke);
+        try std.testing.expectEqual(.none, first.wait);
+        try std.testing.expectEqual(&second_waiter.node, queue.list.first);
+        queue.wake_all(&woke);
+        try std.testing.expectEqual(.none, second.wait);
+        try std.testing.expectEqual(null, queue.list.first);
+        try std.testing.expect(!TestScheduler.has_sleepers());
+
+        TestTasks.run(&second);
+        var signal: Signal(u8) = .{ .awaiter = &second };
+        second.wait = .{ .signal = &signal.awaiter };
+        TestScheduler.yield_current(action);
+        TestScheduler.tick();
+        {
+            const isr = TestScheduler.enter_isr();
+            defer isr.leave();
+            signal.put_from_isr(7, &woke);
+        }
+        try std.testing.expectEqual(.none, second.wait);
+        try std.testing.expectEqual(null, signal.awaiter);
+        TestTasks.run(&second);
+        try std.testing.expectEqual(7, try signal.wait_with_timeout(.non_blocking));
+    }
+}
+
+test "RTOS sleep rechecks its absolute deadline after an ISR wake across rollover" {
+    if (!host_test) return error.SkipZigTest;
+    const Wake = struct {
+        sleeper: *Task,
+        switches: u32 = 0,
+
+        fn run(context: *anyopaque, action: YieldAction) void {
+            const self: *@This() = @ptrCast(@alignCast(context));
+            self.switches += 1;
+            TestScheduler.tick();
+            if (self.switches == 1) {
+                assert(action.sleep.to_ticks() == 3 and self.sleeper.state == .sleep_queue_1);
+                TestTasks.ready(self.sleeper);
+            } else {
+                assert(action.sleep.to_ticks() == 2);
+                TestScheduler.tick();
+            }
+            TestTasks.run(self.sleeper);
+        }
+    };
+    var caller = TestTasks.task(TestTasks.middle);
+    var driver = TestTasks.task(.lowest);
+    TestScheduler.init(&caller);
+    TestTasks.ready(&driver);
+    rtos_state.current_ticks = std.math.maxInt(u32) - 1;
+    var wake: Wake = .{ .sleeper = &caller };
+    TestScheduler.on_switch = .{ .context = &wake, .run = Wake.run };
+    defer TestScheduler.on_switch = null;
+    sleep(.from_ticks(3));
+    try std.testing.expectEqual(2, wake.switches);
+    try std.testing.expectEqual(1, rtos_state.current_ticks);
+    try std.testing.expect(!TestScheduler.has_sleepers());
+}
+
+test "RTOS catches up latched ticks across counter and sleep-queue rollover" {
+    if (!host_test) return error.SkipZigTest;
+    var caller = TestTasks.task(TestTasks.high);
+    var first = TestTasks.task(.lowest);
+    var second = TestTasks.task(.lowest);
+    var later = TestTasks.task(.lowest);
+    TestScheduler.init(&caller);
+    rtos_state.current_ticks = std.math.maxInt(u32) - 2;
+    const anchor: u52 = std.math.maxInt(u52) - @as(u52, alarm_period);
+    rtos_state.last_tick_target = anchor;
+    TestScheduler.counter = anchor;
+    TestTasks.block(&first, .{ .sleep = .from_ticks(2) });
+    TestTasks.block(&second, .{ .sleep = .from_ticks(4) });
+    TestTasks.block(&later, .{ .sleep = .from_ticks(6) });
+
+    const sample = anchor +% (5 * alarm_period + 1);
+    TestScheduler.tick_at(sample);
+    try std.testing.expectEqual(1, rtos_state.overflow_count);
+    try std.testing.expectEqual(2, rtos_state.current_ticks);
+    try std.testing.expectEqual(&first, rtos_state.ready_queue.pop(.none).?);
+    try std.testing.expectEqual(&second, rtos_state.ready_queue.pop(.none).?);
+    try std.testing.expectEqual(null, rtos_state.ready_queue.pop(.none));
+    try std.testing.expect(TestScheduler.has_sleepers());
+
+    TestScheduler.tick_at(sample);
+    try std.testing.expectEqual(2, rtos_state.current_ticks);
+    TestScheduler.tick_at(anchor +% (6 * alarm_period));
+    try TestTasks.check_ready_once(&later);
+    try std.testing.expect(!TestScheduler.has_sleepers());
+}
+
+test "RTOS skips empty epochs when a tick gap spans multiple rollovers" {
+    if (!host_test) return error.SkipZigTest;
+    var caller = TestTasks.task(TestTasks.high);
+    var sleeper = TestTasks.task(.lowest);
+    TestScheduler.init(&caller);
+    rtos_state.current_ticks = std.math.maxInt(u32) - 1;
+    TestTasks.block(&sleeper, .{ .sleep = .from_ticks(3) });
+    const gap: u52 = (@as(u52, 1) << 32) + 3;
+    TestScheduler.tick_at(gap * alarm_period);
+    try std.testing.expectEqual(2, rtos_state.overflow_count);
+    try std.testing.expectEqual(1, rtos_state.current_ticks);
+    try TestTasks.check_ready_once(&sleeper);
+    try std.testing.expect(!TestScheduler.has_sleepers());
+}
+
+test "RTOS semaphore preserves an absolute deadline across a call boundary" {
+    if (!host_test) return error.SkipZigTest;
+    const Interleave = struct {
+        waiter: *Task,
+
+        fn run(context: *anyopaque, action: YieldAction) void {
+            const self: *@This() = @ptrCast(@alignCast(context));
+            assert(action == .sleep and action.sleep.to_ticks() == 1);
+            assert(self.waiter.ticks == 2);
+            TestScheduler.tick_at(2 * alarm_period);
+            TestTasks.run(self.waiter);
+        }
+    };
+    var caller = TestTasks.task(TestTasks.high);
+    var driver = TestTasks.task(.lowest);
+    TestScheduler.init(&caller);
+    TestTasks.ready(&driver);
+    var sem: Semaphore = .init(0, 1);
+    var interleave: Interleave = .{ .waiter = &caller };
+    TestScheduler.on_switch = .{ .context = &interleave, .run = Interleave.run };
+    defer TestScheduler.on_switch = null;
+    const deadline: ResolvedTimeout = .after_at(0, .from_ticks(2));
+    TestScheduler.tick(); // Time advanced before the semaphore was called.
+    try std.testing.expectError(error.Timeout, sem.take_until(deadline));
+    sem.give();
+    try std.testing.expectError(error.Timeout, sem.take_until(deadline));
+    try std.testing.expect(sem.take_from_isr());
+}
+
+test "RTOS finite waits use serviced ticks while the alarm is pending" {
+    if (!host_test) return error.SkipZigTest;
+    const Interleave = struct {
+        waiter: *Task,
+
+        fn run(context: *anyopaque, action: YieldAction) void {
+            const self: *@This() = @ptrCast(@alignCast(context));
+            assert(action == .sleep and self.waiter.ticks == 2);
+            assert(now_ticks() == 0);
+            TestScheduler.tick_at(5 * alarm_period);
+            assert(self.waiter.state == .ready and now_ticks() == 5);
+            TestTasks.run(self.waiter);
+        }
+    };
+    var caller = TestTasks.task(TestTasks.high);
+    var driver = TestTasks.task(.lowest);
+    TestScheduler.init(&caller);
+    TestTasks.ready(&driver);
+    TestScheduler.counter = 5 * alarm_period;
+    var interleave: Interleave = .{ .waiter = &caller };
+    TestScheduler.on_switch = .{ .context = &interleave, .run = Interleave.run };
+    defer TestScheduler.on_switch = null;
+    var sem: Semaphore = .init(0, 1);
+    try std.testing.expectError(error.Timeout, sem.take_with_timeout(.{ .after = .from_ticks(2) }));
+    try std.testing.expectEqual(.none, caller.wait);
+}
+
+test "RTOS durations use Hz with floor, phase padding and saturation" {
+    for ([_]u32{ 400, 1_000, 2_000, 3_000 }, [_]u32{ 2, 5, 10, 15 }) |hz, five_ms| {
+        for ([_]u32{ 1_000, 1_000_000 }) |units| {
+            const five = units / 200;
+            try std.testing.expectEqual(hz, Duration.from_units(units, hz, units, false).to_ticks());
+            try std.testing.expectEqual(hz + 1, Duration.from_units(units, hz, units, true).to_ticks());
+            try std.testing.expectEqual(five_ms, Duration.from_units(five, hz, units, false).to_ticks());
+            try std.testing.expectEqual(five_ms + 1, Duration.from_units(five, hz, units, true).to_ticks());
+            try std.testing.expectEqual(0, Duration.from_units(0, hz, units, false).to_ticks());
+            try std.testing.expectEqual(0, Duration.from_units(0, hz, units, true).to_ticks());
+        }
+        try std.testing.expectEqual(0, Duration.from_units(1, hz, 1_000_000, false).to_ticks());
+        try std.testing.expectEqual(2, Duration.from_units(1, hz, 1_000_000, true).to_ticks());
+    }
+    try std.testing.expectEqual(std.math.maxInt(u32), Duration.from_units(std.math.maxInt(u32), 3_000, 1_000, false).to_ticks());
+    try std.testing.expectEqual(std.math.maxInt(u32), Duration.from_units(std.math.maxInt(u32), 3_000, 1_000, true).to_ticks());
+}
+
+test "RTOS batched queue progress passes to the next getter and putter" {
+    if (!host_test) return error.SkipZigTest;
+    const Interleave = struct {
+        queue: *Queue(u8),
+        waiter: *Task,
+        putters: bool,
+
+        fn run(context: *anyopaque, action: YieldAction) void {
+            const self: *@This() = @ptrCast(@alignCast(context));
+            assert(action == .wait);
+            TestScheduler.tick();
+            if (self.putters) {
+                var out: [2]u8 = undefined;
+                var woke = false;
+                const count = self.queue.type_erased.get_non_blocking_from_cs(&out, &woke);
+                assert(woke and count == 2 and std.mem.eql(u8, &out, &.{ 1, 2 }));
+            } else {
+                var woke = false;
+                const isr = TestScheduler.enter_isr();
+                defer isr.leave();
+                const count = self.queue.put_from_isr(&.{ 1, 2 }, &woke);
+                assert(woke and count == 2);
+            }
+            TestTasks.run(self.waiter);
+        }
+    };
+
+    for ([_]bool{ false, true }) |putters| {
+        var bytes: [2]u8 = undefined;
+        var queue: Queue(u8) = .init(&bytes);
+        var driver = TestTasks.task(.idle);
+        var first = TestTasks.task(TestTasks.high);
+        var second = TestTasks.task(TestTasks.middle);
+        TestScheduler.init(&driver);
+        TestTasks.block(&second, .wait);
+        var waiter: PriorityWaitQueue.Waiter = .{ .task = &second };
+        TestScheduler.register_waiter(if (putters) &queue.type_erased.putters else &queue.type_erased.getters, &waiter);
+        if (putters) try queue.put_all(&.{ 1, 2 }, .non_blocking);
+        TestTasks.ready(&first);
+        TestTasks.run(&first);
+
+        var interleave: Interleave = .{ .queue = &queue, .waiter = &first, .putters = putters };
+        TestScheduler.on_switch = .{ .context = &interleave, .run = Interleave.run };
+        defer TestScheduler.on_switch = null;
+        if (putters) {
+            try queue.put_one(3, .never);
+        } else {
+            try std.testing.expectEqual(1, try queue.get_one(.never));
+        }
+        try std.testing.expectEqual(.ready, second.state);
+
+        TestTasks.run(&second);
+        if (putters) {
+            try queue.put_one(4, .non_blocking);
+            var out: [2]u8 = undefined;
+            try std.testing.expectEqual(2, queue.get(&out, 2, .non_blocking));
+            try std.testing.expectEqualSlices(u8, &.{ 3, 4 }, &out);
+        } else {
+            try std.testing.expectEqual(2, try queue.get_one(.non_blocking));
+        }
+    }
+}
+
+test "RTOS join retries after a spurious wake and exit leaves a ready joiner queued once" {
+    if (!host_test) return error.SkipZigTest;
+    const Interleave = struct {
+        target: *Task,
+        caller: *Task,
+        calls: usize = 0,
+
+        fn run(context: *anyopaque, action: YieldAction) void {
+            const self: *@This() = @ptrCast(@alignCast(context));
+            self.calls += 1;
+            assert(action == .wait);
+            TestScheduler.tick();
+            TestTasks.ready(self.caller);
+            if (self.calls == 1) {
+                TestTasks.run(self.caller);
+                return;
+            }
+            TestTasks.ready(self.target);
+            TestTasks.run(self.target);
+            TestScheduler.yield_current(.exit);
+        }
+    };
+
+    for ([_]Task.State{ .none, .ready, .sleep_queue_0, .suspended }) |state| {
+        var caller = TestTasks.task(TestTasks.high);
+        var target = TestTasks.task(TestTasks.middle);
+        var driver = TestTasks.task(.lowest);
+        TestScheduler.init(&caller);
+        TestTasks.ready(&driver);
+        switch (state) {
+            .none => {},
+            .ready => TestTasks.ready(&target),
+            .sleep_queue_0 => TestTasks.block(&target, .{ .sleep = .from_ticks(1) }),
+            .suspended => TestTasks.block(&target, .wait),
+            else => unreachable,
+        }
+
+        var interleave: Interleave = .{ .target = &target, .caller = &caller };
+        TestScheduler.on_switch = .{ .context = &interleave, .run = Interleave.run };
+        defer TestScheduler.on_switch = null;
+        join(&target);
+        try std.testing.expectEqual(2, interleave.calls);
+        join(&target);
+        detach_task(&target);
+        try std.testing.expectEqual(.exited, target.state);
+        try std.testing.expectEqual(&caller, target.joiner);
+        try std.testing.expectEqual(1, caller.claims_held);
+        try std.testing.expectEqual(.none, caller.wait);
+        try std.testing.expectEqual(&driver, rtos_state.ready_queue.pop(.none).?);
+        try std.testing.expectEqual(null, rtos_state.ready_queue.pop(.none));
+    }
+}
+
+test "RTOS target exit clears a suspended or sleeping join registration and retains the claim" {
+    if (!host_test) return error.SkipZigTest;
+    for ([_]YieldAction{ .wait, .{ .sleep = .from_ticks(2) } }) |action| {
+        var target = TestTasks.task(TestTasks.high);
+        var joiner = TestTasks.task(TestTasks.middle);
+        var driver = TestTasks.task(.lowest);
+        TestScheduler.init(&target);
+        TestTasks.ready(&driver);
+        target.joiner = &joiner;
+        joiner.claims_held = 1;
+        TestTasks.ready(&joiner);
+        TestTasks.run(&joiner);
+        joiner.wait = .{ .join = &target };
+        TestScheduler.yield_current(action);
+        TestScheduler.tick();
+        TestScheduler.yield_current(.exit);
+        try std.testing.expectEqual(.exited, target.state);
+        try std.testing.expectEqual(&joiner, target.joiner);
+        try std.testing.expectEqual(&joiner, get_current_task());
+        try std.testing.expectEqual(.none, joiner.wait);
+        try std.testing.expect(!TestScheduler.has_sleepers());
+    }
+}
+
+test "RTOS detach clears unowned task registrations" {
+    if (!host_test) return error.SkipZigTest;
+    const Kind = enum { none, queue, signal };
+    for ([_]YieldAction{ .wait, .{ .sleep = .from_ticks(3) } }) |action| {
+        for (std.enums.values(Kind)) |kind| {
+            var caller = TestTasks.task(TestTasks.high);
+            var task = TestTasks.task(TestTasks.middle);
+            var queue: PriorityWaitQueue = .{};
+            var waiter: PriorityWaitQueue.Waiter = .{ .task = &task };
+            var signal: Signal(u8) = .{};
+            TestScheduler.init(&caller);
+            TestTasks.ready(&task);
+            TestTasks.run(&task);
+            switch (kind) {
+                .none => {},
+                .queue => queue.enqueue(&waiter, null),
+                .signal => {
+                    signal.awaiter = &task;
+                    task.wait = .{ .signal = &signal.awaiter };
+                },
+            }
+            TestScheduler.yield_current(action);
+            TestScheduler.tick();
+            detach_task(&task);
+            try std.testing.expectEqual(.exited, task.state);
+            try std.testing.expectEqual(.none, task.wait);
+            try std.testing.expectEqual(null, queue.list.first);
+            try std.testing.expectEqual(null, signal.awaiter);
+            try std.testing.expect(!TestScheduler.has_sleepers());
+        }
+    }
+
+    var caller = TestTasks.task(TestTasks.high);
+    var task = TestTasks.task(TestTasks.middle);
+    TestScheduler.init(&caller);
+    TestTasks.ready(&task);
+    detach_task(&task);
+    detach_task(&task);
+    try std.testing.expectEqual(.exited, task.state);
+    try std.testing.expectEqual(null, rtos_state.ready_queue.pop(.none));
+}
+
+const WakeKind = enum { wait_queue, broadcast, semaphore, mutex, queue_get, queue_put, signal };
+
+test "RTOS detach drops an unconsumed synchronization wake" {
+    if (!host_test) return error.SkipZigTest;
+    for (std.enums.values(WakeKind)) |kind| try check_woken_task_removal(kind);
+}
+
+fn check_woken_task_removal(kind: WakeKind) !void {
+    var caller = TestTasks.task(TestTasks.high);
+    var first = TestTasks.task(TestTasks.middle);
+    TestScheduler.init(&caller);
+
+    var sem: Semaphore = .init(0, 1);
+    var mutex: Mutex = .{};
+    var buffer: [2]u8 = undefined;
+    var queue: TypeErasedQueue = .init(&buffer);
+    var standalone: PriorityWaitQueue = .{};
+    var signal: Signal(u8) = .{};
+    const wait_queue = switch (kind) {
+        .wait_queue, .broadcast, .signal => &standalone,
+        .semaphore => &sem.wait_queue,
+        .mutex => &mutex.state.wait_queue,
+        .queue_get => &queue.getters,
+        .queue_put => &queue.putters,
+    };
+    if (kind == .mutex) mutex.lock();
+    if (kind == .queue_put) try std.testing.expectEqual(2, queue.put(&.{ 1, 2 }, 2, .non_blocking));
+
+    var first_waiter: PriorityWaitQueue.Waiter = .{ .task = &first };
+    TestTasks.block(&first, .wait);
+    if (kind == .signal) {
+        signal.awaiter = &first;
+        first.wait = .{ .signal = &signal.awaiter };
+    } else {
+        wait_queue.enqueue(&first_waiter, if (kind == .mutex) &mutex.state else null);
+    }
+
+    var item: [1]u8 = undefined;
+    var hptw = false;
+    switch (kind) {
+        .wait_queue => standalone.wake_one(&hptw),
+        .broadcast => standalone.wake_all(&hptw),
+        .signal => signal.put(1),
+        .semaphore => sem.give(),
+        .mutex => mutex.unlock(),
+        .queue_get => try std.testing.expectEqual(1, queue.put(&.{1}, 1, .non_blocking)),
+        .queue_put => try std.testing.expectEqual(1, queue.get(&item, 1, .non_blocking)),
+    }
+    try std.testing.expectEqual(.ready, first.state);
+    try std.testing.expectEqual(.none, first.wait);
+    detach_task(&first);
+    try std.testing.expectEqual(.exited, first.state);
+    try std.testing.expectEqual(null, rtos_state.ready_queue.pop(.none));
+}
+
+test "RTOS detach leaves an unrelated semaphore waiter parked" {
+    if (!host_test) return error.SkipZigTest;
+    var caller = TestTasks.task(TestTasks.high);
+    var first = TestTasks.task(TestTasks.middle);
+    var second = TestTasks.task(.lowest);
+    var sem: Semaphore = .init(0, 2);
+    TestScheduler.init(&caller);
+    TestTasks.block(&first, .wait);
+    TestTasks.block(&second, .wait);
+    var first_waiter: PriorityWaitQueue.Waiter = .{ .task = &first };
+    var second_waiter: PriorityWaitQueue.Waiter = .{ .task = &second };
+    sem.wait_queue.enqueue(&first_waiter, null);
+    sem.wait_queue.enqueue(&second_waiter, null);
+
+    sem.give();
+    detach_task(&first);
+    try std.testing.expectEqual(.suspended, second.state);
+    try std.testing.expectEqual(1, sem.current_value);
+    sem.give();
+    try TestTasks.check_ready_once(&second);
+}
+
+fn park_mutex_waiter(mutex: *Mutex, waiter: *PriorityWaitQueue.Waiter, action: YieldAction) void {
+    TestTasks.block(waiter.task, action);
+    mutex.state.wait_queue.enqueue(waiter, &mutex.state);
+}
+
+test "RTOS exact inheritance retains an equal-priority waiter until detach and dispatches a peer" {
+    if (!host_test) return error.SkipZigTest;
+    var owner = TestTasks.task(TestTasks.high);
+    var donor = TestTasks.task(TestTasks.high);
+    var peer = TestTasks.task(TestTasks.middle);
+    TestScheduler.init(&owner);
+    var mutex: Mutex = .{};
+    mutex.lock();
+    var waiter: PriorityWaitQueue.Waiter = .{ .task = &donor };
+    park_mutex_waiter(&mutex, &waiter, .wait);
+    TestTasks.ready(&peer);
+
+    const Dispatch = struct {
+        owner: *Task,
+        peer: *Task,
+        ran: bool = false,
+
+        fn run(context: *anyopaque, action: YieldAction) void {
+            const self: *@This() = @ptrCast(@alignCast(context));
+            assert(action == .reschedule and get_current_task() == self.peer);
+            self.ran = true;
+            TestTasks.run(self.owner);
+        }
+    };
+    var dispatch: Dispatch = .{ .owner = &owner, .peer = &peer };
+    TestScheduler.on_switch = .{ .context = &dispatch, .run = Dispatch.run };
+    defer TestScheduler.on_switch = null;
+    change_priority(&owner, .lowest);
+    try std.testing.expectEqual(TestTasks.high, owner.priority);
+    try std.testing.expect(!dispatch.ran);
+    detach_task(&donor);
+    try std.testing.expectEqual(.lowest, owner.priority);
+    try std.testing.expect(dispatch.ran);
+}
+
+fn check_two_mutex_release_order(first_release: usize) !void {
+    var owner = TestTasks.task(TestTasks.high);
+    var donors = [_]Task{ TestTasks.task(TestTasks.high), TestTasks.task(TestTasks.middle) };
+    var mutexes: [2]Mutex = @splat(.{});
+    TestScheduler.init(&owner);
+    for (&mutexes) |*mutex| mutex.lock();
+    var waiters = [_]PriorityWaitQueue.Waiter{ .{ .task = &donors[0] }, .{ .task = &donors[1] } };
+    for (&mutexes, &waiters) |*mutex, *waiter| park_mutex_waiter(mutex, waiter, .wait);
+
+    change_priority(&owner, .lowest);
+    try std.testing.expectEqual(TestTasks.high, owner.priority);
+    // Defer dispatch so the host can inspect the old owner immediately after unlock.
+    const cs = enter_critical_section();
+    defer cs.leave();
+    const last_release = 1 - first_release;
+    mutexes[first_release].unlock();
+    try std.testing.expectEqual(donors[last_release].priority, owner.priority);
+    mutexes[last_release].unlock();
+    try std.testing.expectEqual(.lowest, owner.priority);
+    try std.testing.expect(TestScheduler.switch_pending);
+}
+
+test "RTOS exact inheritance releases the higher donation first" {
+    if (!host_test) return error.SkipZigTest;
+    try check_two_mutex_release_order(0);
+}
+
+test "RTOS exact inheritance releases the lower donation first" {
+    if (!host_test) return error.SkipZigTest;
+    try check_two_mutex_release_order(1);
+}
+
+fn check_two_mutex_waiter_departure(timeout: bool) !void {
+    for ([_]bool{ false, true }) |departing_is_highest| {
+        const departing_priority = if (departing_is_highest) TestTasks.high else TestTasks.middle;
+        const staying_priority = if (departing_is_highest) TestTasks.middle else TestTasks.high;
+        var owner = TestTasks.task(.lowest);
+        var departing = TestTasks.task(.lowest);
+        var staying = TestTasks.task(.lowest);
+        var first: Mutex = .{};
+        var second: Mutex = .{};
+        TestScheduler.init(&owner);
+        first.lock();
+        second.lock();
+        var first_waiter: PriorityWaitQueue.Waiter = .{ .task = &departing };
+        var second_waiter: PriorityWaitQueue.Waiter = .{ .task = &staying };
+        park_mutex_waiter(&first, &first_waiter, if (timeout) .{ .sleep = .from_ticks(1) } else .wait);
+        park_mutex_waiter(&second, &second_waiter, .wait);
+        change_priority(&departing, departing_priority);
+        change_priority(&staying, staying_priority);
+        try std.testing.expectEqual(TestTasks.high, owner.priority);
+        if (timeout) TestScheduler.tick() else detach_task(&departing);
+        try std.testing.expectEqual(.none, departing.wait);
+        try std.testing.expectEqual(staying_priority, owner.priority);
+    }
+}
+
+test "RTOS exact inheritance recomputes both locks after waiter timeout" {
+    if (!host_test) return error.SkipZigTest;
+    try check_two_mutex_waiter_departure(true);
+}
+
+test "RTOS exact inheritance recomputes both locks after waiter detach" {
+    if (!host_test) return error.SkipZigTest;
+    try check_two_mutex_waiter_departure(false);
+}
+
+test "RTOS exact inheritance propagates increases and decreases through a mutex chain" {
+    if (!host_test) return error.SkipZigTest;
+    var a = TestTasks.task(.lowest);
+    var b = TestTasks.task(.lowest);
+    var c = TestTasks.task(.lowest);
+    var m1: Mutex = .{};
+    var m2: Mutex = .{};
+    var other: Mutex = .{};
+    TestScheduler.init(&a);
+    m1.lock();
+    other.lock();
+    TestTasks.ready(&b);
+    TestTasks.run(&b);
+    m2.lock();
+    var bw: PriorityWaitQueue.Waiter = .{ .task = &b };
+    var cw: PriorityWaitQueue.Waiter = .{ .task = &c };
+    park_mutex_waiter(&m1, &bw, .wait);
+    park_mutex_waiter(&m2, &cw, .wait);
+
+    change_priority(&c, TestTasks.high);
+    try std.testing.expectEqual(TestTasks.high, b.priority);
+    try std.testing.expectEqual(TestTasks.high, a.priority);
+    change_priority(&c, TestTasks.middle);
+    try std.testing.expectEqual(TestTasks.middle, b.priority);
+    try std.testing.expectEqual(TestTasks.middle, a.priority);
+}
+
+test "RTOS exact inheritance on acquisition includes waiters left queued by release" {
+    if (!host_test) return error.SkipZigTest;
+    var previous = TestTasks.task(.lowest);
+    var highest = TestTasks.task(.lowest);
+    var remaining = TestTasks.task(.lowest);
+    var mutex: Mutex = .{};
+    TestScheduler.init(&previous);
+    mutex.lock();
+    var highest_waiter: PriorityWaitQueue.Waiter = .{ .task = &highest };
+    var remaining_waiter: PriorityWaitQueue.Waiter = .{ .task = &remaining };
+    park_mutex_waiter(&mutex, &highest_waiter, .wait);
+    park_mutex_waiter(&mutex, &remaining_waiter, .wait);
+    change_priority(&highest, TestTasks.high);
+    change_priority(&remaining, TestTasks.middle);
+
+    const cs = enter_critical_section();
+    defer cs.leave();
+    mutex.unlock();
+    try std.testing.expectEqual(.ready, highest.state);
+    try std.testing.expectEqual(.suspended, remaining.state);
+    mutex.lock();
+    try std.testing.expectEqual(TestTasks.middle, previous.priority);
+    mutex.unlock();
+}
+
+test "RTOS exact inheritance restores the donation after a temporary base increase" {
+    if (!host_test) return error.SkipZigTest;
+    var owner = TestTasks.task(.lowest);
+    var donor = TestTasks.task(.lowest);
+    var mutex: Mutex = .{};
+    TestScheduler.init(&owner);
+    mutex.lock();
+    var waiter: PriorityWaitQueue.Waiter = .{ .task = &donor };
+    park_mutex_waiter(&mutex, &waiter, .wait);
+    change_priority(&donor, TestTasks.middle);
+    try std.testing.expectEqual(TestTasks.middle, owner.priority);
+    change_priority(&owner, TestTasks.high);
+    try std.testing.expectEqual(TestTasks.high, owner.priority);
+    change_priority(&owner, .lowest);
+    try std.testing.expectEqual(TestTasks.middle, owner.priority);
+}
+
+test "RTOS exact inheritance drops external donations from a mutex wait cycle" {
+    if (!host_test) return error.SkipZigTest;
+    var driver = TestTasks.task(TestTasks.high);
+    var a = TestTasks.task(.lowest);
+    var b = TestTasks.task(TestTasks.middle);
+    var donor = TestTasks.task(.lowest);
+    var m1: Mutex = .{};
+    var m2: Mutex = .{};
+    TestScheduler.init(&driver);
+    TestTasks.ready(&a);
+    TestTasks.ready(&b);
+    TestTasks.run(&a);
+    m1.lock();
+    TestTasks.run(&b);
+    m2.lock();
+    var bw: PriorityWaitQueue.Waiter = .{ .task = &b };
+    var aw: PriorityWaitQueue.Waiter = .{ .task = &a };
+    var dw: PriorityWaitQueue.Waiter = .{ .task = &donor };
+    park_mutex_waiter(&m1, &bw, .wait);
+    park_mutex_waiter(&m2, &aw, .wait);
+    park_mutex_waiter(&m1, &dw, .{ .sleep = .from_ticks(1) });
+    change_priority(&donor, TestTasks.high);
+    try std.testing.expectEqual(TestTasks.high, a.priority);
+    try std.testing.expectEqual(TestTasks.high, b.priority);
+    TestScheduler.tick();
+    try std.testing.expectEqual(TestTasks.middle, a.priority);
+    try std.testing.expectEqual(TestTasks.middle, b.priority);
+}
+
+test "portable PHY exact inheritance keeps its reserved base through mutex handoff and release" {
+    const self = @This();
+    if (!host_test or !@hasDecl(self, "reserve_phy_priority")) return error.SkipZigTest;
+    var owner = TestTasks.task(.lowest);
+    var phy = TestTasks.task(.lowest);
+    var other = TestTasks.task(.lowest);
+    var first: Mutex = .{};
+    var second: Mutex = .{};
+    TestScheduler.init(&owner);
+    first.lock();
+    second.lock();
+    var phy_waiter: PriorityWaitQueue.Waiter = .{ .task = &phy };
+    var other_waiter: PriorityWaitQueue.Waiter = .{ .task = &other };
+    park_mutex_waiter(&first, &phy_waiter, .wait);
+    park_mutex_waiter(&second, &other_waiter, .wait);
+    change_priority(&other, TestTasks.middle);
+    @field(self, "reserve_phy_priority")(&phy);
+    const reserved: Priority = @fromBackingInt(@backingInt(Priority.highest) + 1);
+    try std.testing.expectEqual(reserved, owner.priority);
+    {
+        const cs = enter_critical_section();
+        defer cs.leave();
+        first.unlock();
+    }
+    try std.testing.expectEqual(TestTasks.middle, owner.priority);
+    TestTasks.run(&phy);
+    first.lock();
+    first.unlock();
+    try std.testing.expectEqual(reserved, phy.priority);
+}
+
+test "RTOS a mutex waiter's priority change updates the owner's inherited priority" {
+    if (!host_test) return error.SkipZigTest;
+    var owner = TestTasks.task(.lowest);
+    var waiter_task = TestTasks.task(TestTasks.middle);
+    var mutex: Mutex = .{};
+    TestScheduler.init(&owner);
+    mutex.lock();
+    TestTasks.block(&waiter_task, .wait);
+    var waiter: PriorityWaitQueue.Waiter = .{ .task = &waiter_task };
+    {
+        const cs = enter_critical_section();
+        defer cs.leave();
+        mutex.state.wait_queue.enqueue(&waiter, &mutex.state);
+    }
+    try std.testing.expectEqual(TestTasks.middle, owner.priority);
+
+    // Raised waiter: the owner inherits the new priority, so a task between
+    // the old and the new priority cannot keep it from releasing the lock.
+    change_priority(&waiter_task, TestTasks.high);
+    try std.testing.expectEqual(TestTasks.high, owner.priority);
+    try std.testing.expectEqual(Priority.lowest, owner.base_priority.?);
+
+    // Lowered waiter: the owner gives the inheritance back.
+    change_priority(&waiter_task, TestTasks.middle);
+    try std.testing.expectEqual(TestTasks.middle, owner.priority);
+    change_priority(&waiter_task, .lowest);
+    try std.testing.expectEqual(Priority.lowest, owner.priority);
+
+    detach_task(&waiter_task);
+    mutex.unlock();
+    try std.testing.expectEqual(Priority.lowest, owner.priority);
+    try std.testing.expectEqual(null, owner.owned_mutexes);
+}
+
+test "RTOS contended mutex timeout and detach recompute to the remaining waiter and then base" {
+    if (!host_test) return error.SkipZigTest;
+    const Interleave = struct {
+        owner: *Task,
+        waiter: *Task,
+
+        fn run(context: *anyopaque, action: YieldAction) void {
+            const self: *@This() = @ptrCast(@alignCast(context));
+            assert(action == .sleep and get_current_task() == self.owner);
+            assert(self.owner.priority == TestTasks.high);
+            TestScheduler.tick();
+            assert(self.owner.priority == TestTasks.middle);
+            TestTasks.run(self.waiter);
+        }
+    };
+
+    var owner = TestTasks.task(.lowest);
+    var other_waiter = TestTasks.task(TestTasks.middle);
+    var timed_waiter = TestTasks.task(TestTasks.high);
+    var mutex: Mutex = .{};
+    TestScheduler.init(&owner);
+    mutex.lock();
+    var waiter: PriorityWaitQueue.Waiter = .{ .task = &other_waiter };
+    park_mutex_waiter(&mutex, &waiter, .wait);
+    TestTasks.ready(&timed_waiter);
+    TestTasks.run(&timed_waiter);
+
+    var interleave: Interleave = .{ .owner = &owner, .waiter = &timed_waiter };
+    TestScheduler.on_switch = .{ .context = &interleave, .run = Interleave.run };
+    defer TestScheduler.on_switch = null;
+    try std.testing.expectError(error.Timeout, mutex.lock_with_timeout(.{ .after = .from_ticks(1) }));
+    try std.testing.expectEqual(TestTasks.middle, owner.priority);
+
+    TestScheduler.yield_current(.wait);
+    change_priority(&owner, .lowest);
+    try std.testing.expectEqual(TestTasks.middle, owner.priority);
+    detach_task(&other_waiter);
+    mutex.unlock();
+    try std.testing.expectEqual(.lowest, owner.priority);
+    try std.testing.expectEqual(null, owner.owned_mutexes);
+}
+
+test "RTOS reap publishes the terminal state before releasing allocation with recorded alignment" {
+    if (!host_test) return error.SkipZigTest;
+    const Reaper = struct {
+        task: *Task,
+        freed: bool = false,
+        const vtable: std.mem.Allocator.VTable = .{
+            .alloc = std.mem.Allocator.noAlloc,
+            .resize = std.mem.Allocator.noResize,
+            .remap = std.mem.Allocator.noRemap,
+            .free = free,
+        };
+
+        fn free(context: *anyopaque, memory: []u8, alignment: std.mem.Alignment, address: usize) void {
+            const self: *@This() = @ptrCast(@alignCast(context));
+            assert(microzig.interrupt.globally_enabled());
+            assert(self.task.state == .reaped and self.task.joiner == null and alignment == .@"32");
+            assert(get_current_task().claims_held == 0);
+            TestScheduler.tick();
+            std.testing.allocator.rawFree(memory, alignment, address);
+            self.freed = true;
+        }
+    };
+
+    for ([_]bool{ false, true }) |claimed| {
+        var caller = TestTasks.task(.lowest);
+        TestScheduler.init(&caller);
+        const mem = try std.testing.allocator.alignedAlloc(u8, .@"32", @sizeOf(Task) + 32);
+        const task: *Task = @ptrCast(mem.ptr);
+        task.* = TestTasks.task(.lowest);
+        task.stack = mem[@sizeOf(Task)..];
+        task.allocation_alignment = .@"32";
+
+        detach_task(task);
+        var reaper: Reaper = .{ .task = task };
+        const allocator: std.mem.Allocator = .{ .ptr = &reaper, .vtable = &Reaper.vtable };
+        if (claimed) wait_and_free(allocator, task) else free_exited_task(allocator, task);
+        try std.testing.expect(reaper.freed);
+    }
+}
+
+test "RTOS invalid scheduler entry points panic" {
+    const root = @import("root");
+    if (!@hasDecl(root, "stop_panic_runner")) return error.SkipZigTest;
+    const Call = enum {
+        join,
+        detach,
+        free,
+        wait_and_free,
+        change_priority,
+        signal,
+        exit,
+        sleep,
+        mutex,
+        semaphore,
+        put,
+        put_front,
+        get,
+        queue_wait,
+    };
+    var args = std.mem.splitScalar(u8, root.scenario, ':');
+    const call = std.meta.stringToEnum(Call, args.next().?) orelse return error.InvalidTestScenario;
+    const state = args.next().?;
+    var caller = TestTasks.task(TestTasks.high);
+    var other = TestTasks.task(TestTasks.middle);
+    var target = TestTasks.task(.lowest);
+    var signal: Signal(u8) = .{};
+    TestScheduler.init(&caller);
+
+    var subject = &target;
+    if (std.mem.eql(u8, state, "isr") or std.mem.eql(u8, state, "masked")) {
+        if (call != .detach) detach_task(&target);
+    } else if (std.mem.eql(u8, state, "owns_mutex")) {
+        TestTasks.ready(&target);
+        TestTasks.run(&target);
+        var mutex: Mutex = .{};
+        mutex.lock();
+        if (call == .detach) TestTasks.run(&caller);
+    } else if (std.mem.startsWith(u8, state, "owns_claim")) {
+        // The holder can be registered, woken but not resumed, or done
+        // with join. All three keep the claim until the target is reaped.
+        subject = &other;
+        if (std.mem.eql(u8, state, "owns_claim_returned")) detach_task(&target);
+        TestTasks.ready(&other);
+        TestTasks.run(&other);
+        if (target.state == .exited) {
+            join(&target);
+            if (call == .detach) TestTasks.run(&caller);
+        } else {
+            const Park = struct {
+                fn detach_while_joining(context: *anyopaque, action: YieldAction) void {
+                    const holder: *Task = @ptrCast(@alignCast(context));
+                    assert(action == .wait);
+                    TestScheduler.tick();
+                    const wake = std.mem.eql(u8, @import("root").scenario, "detach:owns_claim_ready");
+                    if (wake) TestTasks.ready(holder);
+                    detach_task(holder);
+                    TestTasks.run(holder);
+                }
+            };
+            TestScheduler.on_switch = .{ .context = &other, .run = Park.detach_while_joining };
+            join(&target);
+            return error.JoinReturned;
+        }
+    } else if (std.mem.eql(u8, state, "claimed_wait")) {
+        // The caller takes over while the first joiner is still registered.
+        TestTasks.ready(&other);
+        TestTasks.run(&other);
+        target.joiner = &other;
+        other.claims_held = 1;
+        other.wait = .{ .join = &target };
+        TestScheduler.yield_current(.wait);
+    } else if (std.mem.eql(u8, state, "claimed_exit")) {
+        detach_task(&target);
+        TestTasks.ready(&other);
+        TestTasks.run(&other);
+        join(&target);
+        TestTasks.run(&caller);
+    } else switch (std.meta.stringToEnum(Task.State, state) orelse return error.InvalidTestScenario) {
+        .none, .running => {},
+        .ready => TestTasks.ready(&target),
+        .sleep_queue_0 => TestTasks.block(&target, .{ .sleep = .from_ticks(2) }),
+        .suspended => TestTasks.block(&target, .wait),
+        .reaped => target.state = .reaped,
+        else => return error.InvalidTestScenario,
+    }
+    if (call == .signal and !std.mem.eql(u8, state, "isr")) {
+        signal.awaiter = &target;
+        target.wait = .{ .signal = &signal.awaiter };
+    }
+
+    TestScheduler.tick();
+    const task = if (std.mem.eql(u8, state, "running")) &caller else subject;
+    if (std.mem.eql(u8, state, "isr")) microzig.radio_test.in_isr = true;
+    const cs = if (std.mem.eql(u8, state, "masked")) enter_critical_section() else null;
+    defer if (cs) |section| section.leave();
+    var queue_buffer: [1]u8 = .{0};
+    var queue: TypeErasedQueue = .init(&queue_buffer);
+    var mutex: Mutex = .{};
+    var semaphore: Semaphore = .init(1, 1);
+    switch (call) {
+        .join => join(task),
+        .detach => detach_task(task),
+        .free => free_exited_task(std.testing.allocator, task),
+        .wait_and_free => wait_and_free(std.testing.allocator, task),
+        .change_priority => change_priority(task, TestTasks.middle),
+        .signal => _ = try signal.wait_with_timeout(.never),
+        .exit => {
+            if (in_isr()) yield(.exit) else TestScheduler.yield_current(.exit);
+        },
+        .sleep => sleep(.from_ticks(0)),
+        .mutex => try mutex.lock_with_timeout(.never),
+        .semaphore => try semaphore.take_with_timeout(.never),
+        .put => _ = queue.put(&.{1}, 1, .never),
+        .put_front => _ = queue.put_front(&.{1}, .never),
+        .get => _ = queue.get(&queue_buffer, 1, .never),
+        .queue_wait => {
+            const wait_cs = enter_critical_section();
+            defer wait_cs.leave();
+            queue.getters.wait(.from_ticks(0));
+        },
+    }
+}
+
+test "RTOS public duration conversions follow the configured rate" {
+    if (!@hasDecl(microzig, "rtos_test_tick_hz")) return error.SkipZigTest;
+    const hz = microzig.rtos_test_tick_hz;
+    try std.testing.expectEqual(hz, Duration.tick_hz);
+    try std.testing.expectEqual(hz, Duration.from_ms(1000).to_ticks());
+    try std.testing.expectEqual(hz, Duration.from_us(1_000_000).to_ticks());
+    try std.testing.expectEqual(hz + 1, Duration.from_ms_at_least(1000).to_ticks());
+    try std.testing.expectEqual(hz + 1, Duration.from_us_at_least(1_000_000).to_ticks());
+    try std.testing.expectEqual(0, Duration.from_ms(0).to_ticks());
+    try std.testing.expectEqual(0, Duration.from_us(0).to_ticks());
+    try std.testing.expectEqual(0, Duration.from_ms_at_least(0).to_ticks());
+    try std.testing.expectEqual(0, Duration.from_us_at_least(0).to_ticks());
+}
+
+test "RTOS wait_and_free joins and reaps targets from each live state" {
+    if (!host_test) return error.SkipZigTest;
+    const Interleave = struct {
+        target: *Task,
+        fn task_entry() void {}
+        fn run(context: *anyopaque, action: YieldAction) void {
+            const self: *@This() = @ptrCast(@alignCast(context));
+            assert(action == .wait);
+            TestScheduler.tick();
+            TestTasks.ready(self.target);
+            TestTasks.run(self.target);
+            TestScheduler.yield_current(.exit);
+        }
+    };
+
+    for ([_]Task.State{ .none, .ready, .sleep_queue_0, .suspended }) |state| {
+        var accounting = std.testing.FailingAllocator.init(std.testing.allocator, .{});
+        const allocator = accounting.allocator();
+        var caller = TestTasks.task(TestTasks.high);
+        var driver = TestTasks.task(.lowest);
+        TestScheduler.init(&caller);
+        TestTasks.ready(&driver);
+        const target = try task_prepare.prepare_task(allocator, Interleave.task_entry, .{}, .{
+            .priority = TestTasks.middle,
+        });
+        switch (state) {
+            .none => {},
+            .ready => TestTasks.ready(target),
+            .sleep_queue_0 => TestTasks.block(target, .{ .sleep = .from_ticks(1) }),
+            .suspended => TestTasks.block(target, .wait),
+            else => unreachable,
+        }
+        var interleave: Interleave = .{ .target = target };
+        TestScheduler.on_switch = .{ .context = &interleave, .run = Interleave.run };
+        defer TestScheduler.on_switch = null;
+        wait_and_free(allocator, target);
+        try std.testing.expectEqual(1, accounting.deallocations);
+        try std.testing.expectEqual(accounting.allocated_bytes, accounting.freed_bytes);
+        try std.testing.expectEqual(0, caller.claims_held);
+        try std.testing.expectEqual(.none, caller.wait);
+    }
+}
+
+test "RTOS detach dispatches a ready task after lowering the running mutex owner" {
+    if (!host_test) return error.SkipZigTest;
+    var owner = TestTasks.task(.lowest);
+    var next = TestTasks.task(TestTasks.middle);
+    var blocked = TestTasks.task(TestTasks.high);
+    var mutex: Mutex = .{};
+    TestScheduler.init(&owner);
+    mutex.lock();
+    TestTasks.block(&blocked, .{ .sleep = .from_ticks(2) });
+    var waiter: PriorityWaitQueue.Waiter = .{ .task = &blocked };
+    mutex.state.wait_queue.enqueue(&waiter, &mutex.state);
+    TestTasks.ready(&next);
+    TestScheduler.tick();
+
+    const Dispatch = struct {
+        owner: *Task,
+        expected: *Task,
+        ran: bool = false,
+        fn run(context: *anyopaque, action: YieldAction) void {
+            const self: *@This() = @ptrCast(@alignCast(context));
+            assert(action == .reschedule and get_current_task() == self.expected);
+            self.ran = true;
+            TestTasks.run(self.owner);
+        }
+    };
+    var dispatch: Dispatch = .{ .owner = &owner, .expected = &next };
+    TestScheduler.on_switch = .{ .context = &dispatch, .run = Dispatch.run };
+    defer TestScheduler.on_switch = null;
+    detach_task(&blocked);
+    try std.testing.expect(dispatch.ran);
+    try std.testing.expectEqual(.lowest, owner.priority);
+    try std.testing.expectEqual(null, mutex.state.wait_queue.list.first);
+    mutex.unlock();
+}
+
+test "RTOS queue partial transfers keep their minimum and deadline under an outer guard" {
+    if (!host_test) return error.SkipZigTest;
+    const Mode = enum { cooperative, masked_timeout, masked_success };
+    const Peer = struct {
+        queue: *TypeErasedQueue,
+        caller: *Task,
+        put: bool,
+        mode: Mode,
+
+        fn run(context: *anyopaque, action: YieldAction) void {
+            const self: *@This() = @ptrCast(@alignCast(context));
+            switch (self.mode) {
+                .cooperative => assert(action == .reschedule and !TestScheduler.switch_pending),
+                .masked_timeout => assert(action == .sleep and TestScheduler.switch_pending),
+                .masked_success => assert(action == .wait and TestScheduler.switch_pending),
+            }
+            if (self.mode != .masked_success) TestScheduler.tick();
+            if (self.put) {
+                var data: [1]u8 = undefined;
+                const n = self.queue.get(&data, 1, .non_blocking);
+                assert(n == 1 and data[0] == 1);
+            } else {
+                var woke = false;
+                const isr = TestScheduler.enter_isr();
+                defer isr.leave();
+                const n = self.queue.put_from_isr(&.{2}, &woke);
+                assert(n == 1 and !woke);
+            }
+            TestTasks.run(self.caller);
+        }
+    };
+    for (std.enums.values(Mode)) |mode| {
+        for ([_]bool{ false, true }) |put| {
+            var caller = TestTasks.task(.lowest);
+            var peer = TestTasks.task(TestTasks.high);
+            TestScheduler.init(&caller);
+            var storage: [1]u8 = undefined;
+            var queue: Queue(u8) = .init(&storage);
+            if (!put) try queue.put_one(1, .non_blocking);
+            TestTasks.block(&peer, .wait);
+            var waiter: PriorityWaitQueue.Waiter = .{ .task = &peer };
+            const raw = &queue.type_erased;
+            TestScheduler.register_waiter(if (put) &raw.getters else &raw.putters, &waiter);
+            var interleave: Peer = .{ .queue = raw, .caller = &caller, .put = put, .mode = mode };
+            TestScheduler.on_switch = .{ .context = &interleave, .run = Peer.run };
+            defer TestScheduler.on_switch = null;
+            const outer = if (mode == .cooperative) null else enter_critical_section();
+            defer if (outer) |section| section.leave();
+
+            const deadline: Timeout = if (mode == .masked_success) .never else .{ .after = .from_ticks(1) };
+            if (put) {
+                if (mode == .masked_success) {
+                    try queue.put_all(&.{ 1, 2 }, deadline);
+                    try std.testing.expectEqual(2, try queue.get_one(.non_blocking));
+                } else {
+                    try std.testing.expectEqual(1, queue.put(&.{ 1, 2 }, 2, deadline));
+                    try std.testing.expectEqual(0, raw.len);
+                }
+            } else {
+                var out: [2]u8 = undefined;
+                try std.testing.expectEqual(@as(usize, if (mode == .masked_success) 2 else 1), queue.get(&out, 2, deadline));
+                try std.testing.expectEqual(1, out[0]);
+                try std.testing.expectEqual(2, if (mode == .masked_success) out[1] else raw.gettable_slice().?[0]);
+            }
+        }
+    }
+}
+
+test "RTOS mixed putters skip an oversized front waiter and hand off on repark" {
+    if (!host_test) return error.SkipZigTest;
+    const Peer = struct {
+        queue: *TypeErasedQueue,
+        front: *Task,
+        small: *PriorityWaitQueue.Waiter,
+        spurious: bool,
+        masked: bool,
+        calls: usize = 0,
+
+        fn run(context: *anyopaque, action: YieldAction) void {
+            const self: *@This() = @ptrCast(@alignCast(context));
+            assert(action == .wait and self.front.wait.queue.waiter.min_progress == 2);
+            self.calls += 1;
+            assert(TestScheduler.switch_pending == (self.masked and self.calls == 2));
+            if (self.masked and self.calls == 2) assert(get_current_task() == self.small.task);
+            var data: [1]u8 = undefined;
+            var woke = false;
+            const n = self.queue.get_non_blocking_from_cs(&data, &woke);
+            assert(n == 1);
+            if (self.calls == 1 and self.spurious) {
+                assert(!woke and self.front.state == .suspended);
+                TestScheduler.register_waiter(&self.queue.putters, self.small);
+                TestTasks.ready(self.front);
+            } else {
+                assert(self.small.task.wait == .none);
+                if (self.calls == 1) {
+                    assert(woke and self.front.state == .suspended);
+                    const rest = self.queue.get_non_blocking_from_cs(&data, &woke);
+                    assert(rest == 1);
+                }
+                assert(self.front.state == .ready);
+            }
+            TestTasks.run(self.front);
+        }
+    };
+    for ([_]enum { ordinary, spurious, masked }{ .ordinary, .spurious, .masked }) |mode| {
+        const spurious = mode != .ordinary;
+        const masked = mode == .masked;
+        var driver = TestTasks.task(.idle);
+        var front = TestTasks.task(if (masked) TestTasks.middle else TestTasks.high);
+        var small = TestTasks.task(if (masked) TestTasks.high else TestTasks.middle);
+        TestScheduler.init(&driver);
+        TestTasks.block(&small, .wait);
+        var storage: [2]u8 = undefined;
+        var queue: TypeErasedQueue = .init(&storage);
+        try std.testing.expectEqual(2, queue.put(&.{ 1, 2 }, 2, .non_blocking));
+        var waiter: PriorityWaitQueue.Waiter = .{ .task = &small };
+        if (!spurious) TestScheduler.register_waiter(&queue.putters, &waiter);
+        TestTasks.ready(&front);
+        TestTasks.run(&front);
+        var interleave: Peer = .{ .queue = &queue, .front = &front, .small = &waiter, .spurious = spurious, .masked = masked };
+        TestScheduler.on_switch = .{ .context = &interleave, .run = Peer.run };
+        defer TestScheduler.on_switch = null;
+        const outer = if (masked) enter_critical_section() else null;
+        defer if (outer) |section| section.leave();
+        try std.testing.expect(queue.put_front(&.{ 3, 4 }, .never));
+        try std.testing.expectEqual(if (spurious) @as(usize, 2) else 1, interleave.calls);
+        try std.testing.expectEqual(.ready, small.state);
+    }
+}
+
+test "RTOS an ISR wake reports disinheritance below an already-ready task" {
+    if (!host_test) return error.SkipZigTest;
+    for ([_]YieldAction{ .wait, .{ .sleep = .from_ticks(2) } }) |action| {
+        const next_priority: Priority = @fromBackingInt(5);
+        const retained: Priority = @fromBackingInt(4);
+        var owner = TestTasks.task(.lowest);
+        var donor = TestTasks.task(next_priority);
+        var remaining = TestTasks.task(retained);
+        var next = TestTasks.task(next_priority);
+        TestScheduler.init(&owner);
+        var mutex: Mutex = .{};
+        mutex.lock();
+        TestTasks.block(&donor, action);
+        TestTasks.block(&remaining, .wait);
+        var donor_waiter: PriorityWaitQueue.Waiter = .{ .task = &donor };
+        var remaining_waiter: PriorityWaitQueue.Waiter = .{ .task = &remaining };
+        mutex.state.wait_queue.enqueue(&donor_waiter, &mutex.state);
+        mutex.state.wait_queue.enqueue(&remaining_waiter, &mutex.state);
+        TestTasks.ready(&next);
+
+        microzig.radio_test.in_isr = true;
+        defer microzig.radio_test.in_isr = false;
+        var hptw = false;
+        make_ready(&donor, &hptw);
+        try std.testing.expectEqual(retained, owner.priority);
+        try std.testing.expect(hptw);
+        try std.testing.expectEqual(&next, rtos_state.ready_queue.pop(.none).?);
+    }
+}
+
+test "RTOS finite waits reject progress published after expiry before resume" {
+    if (!host_test) return error.SkipZigTest;
+    const Resource = enum { semaphore_isr, semaphore_task, mutex, put, put_front, get_isr, get_put, get_front, signal };
+    const Peer = struct {
+        caller: *Task,
+        sem: *Semaphore,
+        mutex: *Mutex,
+        queue: *TypeErasedQueue,
+        signal: *Signal(u8),
+        resource: Resource,
+
+        fn run(context: *anyopaque, action: YieldAction) void {
+            const self: *@This() = @ptrCast(@alignCast(context));
+            assert(action == .sleep);
+            TestScheduler.tick();
+            assert(self.caller.state == .ready and self.caller.wait == .none);
+            var hptw = false;
+            switch (self.resource) {
+                .semaphore_isr => {
+                    const isr = TestScheduler.enter_isr();
+                    defer isr.leave();
+                    self.sem.give_from_isr(&hptw);
+                },
+                .semaphore_task => self.sem.give(),
+                .mutex => self.mutex.unlock(),
+                .put, .put_front => {
+                    var out: [1]u8 = undefined;
+                    const n = self.queue.get(&out, 1, .non_blocking);
+                    assert(n == 1);
+                },
+                .get_isr => {
+                    const isr = TestScheduler.enter_isr();
+                    defer isr.leave();
+                    const n = self.queue.put_from_isr(&.{7}, &hptw);
+                    assert(n == 1);
+                },
+                .get_put => {
+                    const n = self.queue.put(&.{7}, 1, .non_blocking);
+                    assert(n == 1);
+                },
+                .get_front => {
+                    const sent = self.queue.put_front(&.{7}, .non_blocking);
+                    assert(sent);
+                },
+                .signal => self.signal.put(7),
+            }
+            assert(!hptw);
+            TestTasks.run(self.caller);
+        }
+    };
+    for (std.enums.values(Resource)) |resource| {
+        var driver = TestTasks.task(TestTasks.high);
+        var caller = TestTasks.task(TestTasks.middle);
+        TestScheduler.init(&driver);
+        var sem: Semaphore = .init(0, 1);
+        var mutex: Mutex = .{};
+        var backing: [1]u8 = undefined;
+        var queue: TypeErasedQueue = .init(&backing);
+        var signal: Signal(u8) = .{};
+        if (resource == .mutex) mutex.lock();
+        if (resource == .put or resource == .put_front)
+            try std.testing.expectEqual(1, queue.put(&.{7}, 1, .non_blocking));
+        TestTasks.ready(&caller);
+        TestTasks.run(&caller);
+        var interleave: Peer = .{
+            .caller = &caller,
+            .sem = &sem,
+            .mutex = &mutex,
+            .queue = &queue,
+            .signal = &signal,
+            .resource = resource,
+        };
+        TestScheduler.on_switch = .{ .context = &interleave, .run = Peer.run };
+        defer TestScheduler.on_switch = null;
+        const timeout: Timeout = .{ .after = .from_ticks(1) };
+        switch (resource) {
+            .semaphore_isr, .semaphore_task => {
+                try std.testing.expectError(error.Timeout, sem.take_with_timeout(timeout));
+                try sem.take_with_timeout(.non_blocking);
+            },
+            .mutex => {
+                try std.testing.expectError(error.Timeout, mutex.lock_with_timeout(timeout));
+                try std.testing.expectEqual(null, mutex.state.owner);
+            },
+            .put => try std.testing.expectEqual(0, queue.put(&.{7}, 1, timeout)),
+            .put_front => try std.testing.expect(!queue.put_front(&.{7}, timeout)),
+            .get_isr, .get_put, .get_front => {
+                var out: [1]u8 = undefined;
+                try std.testing.expectEqual(0, queue.get(&out, 1, timeout));
+                try std.testing.expectEqual(1, queue.len);
+            },
+            .signal => {
+                try std.testing.expectError(error.Timeout, signal.wait_with_timeout(timeout));
+                try std.testing.expectEqual(null, signal.awaiter);
+                try std.testing.expectEqual(7, try signal.wait_with_timeout(.non_blocking));
+            },
+        }
+    }
+}
+
+test "RTOS task wake and detach after expiry leave no stale registration" {
+    if (!host_test) return error.SkipZigTest;
+    for ([_]bool{ false, true }) |detach| {
+        var caller = TestTasks.task(TestTasks.high);
+        var target = TestTasks.task(TestTasks.middle);
+        var peer = TestTasks.task(.lowest);
+        TestScheduler.init(&caller);
+        TestTasks.block(&target, .{ .sleep = .from_ticks(1) });
+        TestTasks.block(&peer, .wait);
+        var queue: PriorityWaitQueue = .{};
+        var expired: PriorityWaitQueue.Waiter = .{ .task = &target };
+        var remaining: PriorityWaitQueue.Waiter = .{ .task = &peer };
+        TestScheduler.register_waiter(&queue, &expired);
+        TestScheduler.register_waiter(&queue, &remaining);
+        TestScheduler.tick();
+        if (detach) detach_task(&target) else TestTasks.ready(&target);
+        var hptw = false;
+        queue.wake_one(&hptw);
+        try std.testing.expectEqual(.none, target.wait);
+        try std.testing.expectEqual(null, queue.list.first);
+        if (!detach) try std.testing.expectEqual(&target, rtos_state.ready_queue.pop(.none).?);
+        try TestTasks.check_ready_once(&peer);
+    }
+}
+
+test "RTOS tick expiry dispatches a ready task after disinheriting the running owner" {
+    if (!host_test) return error.SkipZigTest;
+    const peer_priority: Priority = @fromBackingInt(5);
+    const remaining_priority: Priority = @fromBackingInt(4);
+    var owner = TestTasks.task(.lowest);
+    var donor = TestTasks.task(peer_priority);
+    var remaining = TestTasks.task(remaining_priority);
+    var peer = TestTasks.task(peer_priority);
+    const peer_context: Context = .{ .pc = &peer, .sp = null, .fp = null };
+    peer.context = peer_context;
+    TestScheduler.init(&owner);
+
+    var mutex: Mutex = .{};
+    mutex.lock();
+    TestTasks.block(&donor, .{ .sleep = .from_ticks(1) });
+    TestTasks.block(&remaining, .wait);
+    var donor_waiter: PriorityWaitQueue.Waiter = .{ .task = &donor };
+    var remaining_waiter: PriorityWaitQueue.Waiter = .{ .task = &remaining };
+    mutex.state.wait_queue.enqueue(&donor_waiter, &mutex.state);
+    mutex.state.wait_queue.enqueue(&remaining_waiter, &mutex.state);
+    TestTasks.ready(&peer);
+
+    var context: Context = .{ .pc = &owner, .sp = null, .fp = null };
+    TestScheduler.tick();
+    dispatch_from_interrupt(&context, true);
+    try std.testing.expectEqual(remaining_priority, owner.priority);
+    try std.testing.expectEqual(.none, donor.wait);
+    try std.testing.expectEqual(.ready, owner.state);
+    try std.testing.expectEqual(&peer, get_current_task());
+    try std.testing.expectEqual(peer_context, context);
+}
+
+test "RTOS nonblocking ISR attempts can wake a peer without switching stacks" {
+    if (!host_test) return error.SkipZigTest;
+    for ([_]enum { put, front, get }{ .put, .front, .get }) |operation| {
+        var caller = TestTasks.task(.lowest);
+        var peer = TestTasks.task(TestTasks.high);
+        TestScheduler.init(&caller);
+        TestTasks.block(&peer, .wait);
+        var storage: [1]u8 = undefined;
+        var queue: TypeErasedQueue = .init(&storage);
+        if (operation == .get) try std.testing.expectEqual(1, queue.put(&.{7}, 1, .non_blocking));
+        var waiter: PriorityWaitQueue.Waiter = .{ .task = &peer };
+        TestScheduler.register_waiter(if (operation == .get) &queue.putters else &queue.getters, &waiter);
+
+        const isr = TestScheduler.enter_isr();
+        defer isr.leave();
+        switch (operation) {
+            .put => try std.testing.expectEqual(1, queue.put(&.{7}, 1, .non_blocking)),
+            .front => try std.testing.expect(queue.put_front(&.{7}, .non_blocking)),
+            .get => {
+                var out: [1]u8 = undefined;
+                try std.testing.expectEqual(1, queue.get(&out, 1, .non_blocking));
+                try std.testing.expectEqual(7, out[0]);
+            },
+        }
+        try std.testing.expectEqual(&caller, get_current_task());
+        try std.testing.expectEqual(.none, peer.wait);
+        try TestTasks.check_ready_once(&peer);
+        var signal: Signal(u8) = .{};
+        var hptw = false;
+        try std.testing.expectError(error.Timeout, signal.wait_with_timeout(.non_blocking));
+        signal.put_from_isr(7, &hptw);
+        try std.testing.expectEqual(7, try signal.wait_with_timeout(.non_blocking));
+    }
+}
+
+test "RTOS equal-priority rotation and cooperative suppression require a serviced tick" {
+    if (!host_test or !rtos_options.preempt_same_priority_tasks_on_tick) return error.SkipZigTest;
+    var caller = TestTasks.task(.lowest);
+    var equal = TestTasks.task(.lowest);
+    var higher = TestTasks.task(TestTasks.high);
+    equal.context = .{ .pc = &equal, .sp = null, .fp = null };
+    var context: Context = .{ .pc = &caller, .sp = null, .fp = null };
+    TestScheduler.init(&caller);
+    TestTasks.block(&higher, .wait);
+    TestTasks.ready(&equal);
+
+    const outer = enter_critical_section();
+    defer outer.leave();
+    var sem: Semaphore = .init(0, 1);
+    var waiter: PriorityWaitQueue.Waiter = .{ .task = &higher };
+    TestScheduler.register_waiter(&sem.wait_queue, &waiter);
+    sem.give();
+    try std.testing.expect(TestScheduler.switch_pending);
+    detach_task(&higher);
+
+    dispatch_from_interrupt(&context, false);
+    try std.testing.expectEqual(&caller, get_current_task());
+    try std.testing.expect(rtos_state.just_switched_tasks_cooperatively);
+
+    // An alarm already covered by catch-up must leave suppression intact.
+    dispatch_from_interrupt(&context, service_tick_alarm());
+    try std.testing.expectEqual(&caller, get_current_task());
+    try std.testing.expect(rtos_state.just_switched_tasks_cooperatively);
+
+    TestScheduler.counter = alarm_period;
+    dispatch_from_interrupt(&context, service_tick_alarm());
+    try std.testing.expectEqual(&caller, get_current_task());
+    try std.testing.expect(!rtos_state.just_switched_tasks_cooperatively);
+
+    dispatch_from_interrupt(&context, service_tick_alarm());
+    try std.testing.expectEqual(&caller, get_current_task());
+
+    TestScheduler.counter += alarm_period;
+    dispatch_from_interrupt(&context, service_tick_alarm());
+    try std.testing.expectEqual(&equal, get_current_task());
+}
+
+test "RTOS task wakes pend dispatch until the outer critical section leaves" {
+    if (!host_test or !@hasDecl(microzig.radio_test, "on_unmask")) return error.SkipZigTest;
+    const Dispatch = struct {
+        var context: Context = undefined;
+
+        fn after_unmask() void {
+            if (!TestScheduler.switch_pending) return;
+            TestScheduler.switch_pending = false;
+            const cs = enter_critical_section();
+            defer cs.leave();
+            dispatch_from_interrupt(&context, false);
+        }
+    };
+    const Operation = enum { semaphore, signal, mutex, put, front, get };
+    for (std.enums.values(Operation)) |operation| {
+        var caller = TestTasks.task(.lowest);
+        var peer = TestTasks.task(TestTasks.high);
+        peer.context = .{ .pc = &peer, .sp = null, .fp = null };
+        Dispatch.context = .{ .pc = &caller, .sp = null, .fp = null };
+        TestScheduler.init(&caller);
+        TestTasks.block(&peer, .wait);
+        var sem: Semaphore = .init(0, 1);
+        var signal: Signal(u8) = .{};
+        var mutex: Mutex = .{};
+        var storage: [1]u8 = undefined;
+        var queue: TypeErasedQueue = .init(&storage);
+        var waiter: PriorityWaitQueue.Waiter = .{ .task = &peer };
+        switch (operation) {
+            .semaphore => TestScheduler.register_waiter(&sem.wait_queue, &waiter),
+            .signal => {
+                signal.awaiter = &peer;
+                peer.wait = .{ .signal = &signal.awaiter };
+            },
+            .mutex => {
+                mutex.lock();
+                mutex.state.wait_queue.enqueue(&waiter, &mutex.state);
+            },
+            .put, .front => TestScheduler.register_waiter(&queue.getters, &waiter),
+            .get => {
+                try std.testing.expectEqual(1, queue.put(&.{7}, 1, .non_blocking));
+                TestScheduler.register_waiter(&queue.putters, &waiter);
+            },
+        }
+        microzig.radio_test.on_unmask = Dispatch.after_unmask;
+        defer microzig.radio_test.on_unmask = null;
+        {
+            const outer = enter_critical_section();
+            defer outer.leave();
+            var out: [1]u8 = undefined;
+            switch (operation) {
+                .semaphore => sem.give(),
+                .signal => signal.put(7),
+                .mutex => mutex.unlock(),
+                .put => try std.testing.expectEqual(1, queue.put(&.{7}, 1, .non_blocking)),
+                .front => try std.testing.expect(queue.put_front(&.{7}, .non_blocking)),
+                .get => try std.testing.expectEqual(1, queue.get(&out, 1, .non_blocking)),
+            }
+            try std.testing.expect(TestScheduler.switch_pending);
+            try std.testing.expectEqual(&caller, get_current_task());
+            try std.testing.expectEqual(.ready, peer.state);
+        }
+        try std.testing.expect(!TestScheduler.switch_pending);
+        try std.testing.expectEqual(&peer, get_current_task());
+        try std.testing.expectEqual(peer.context, Dispatch.context);
+    }
 }

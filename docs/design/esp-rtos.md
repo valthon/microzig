@@ -1,0 +1,321 @@
+# ESP scheduler (`hal.rtos`)
+
+Covers: port/espressif/esp/src/hal/rtos.zig, port/espressif/esp/src/hal/radio/task_prepare.zig, port/espressif/esp/src/hal/radio/osi.zig, port/espressif/esp/src/hal/radio/blob_osi.zig, port/espressif/esp/src/hal/radio/timer.zig, port/espressif/esp/src/hal/radio/coex_timer_wait.zig, port/espressif/esp/src/hal/radio/ieee802154/phy_tracker_h2.zig, port/espressif/esp/src/hal/radio/ble/npl.zig, port/espressif/esp/src/hal/radio/ble/controller.zig, port/espressif/esp/src/hal/radio/test_coex_host.zig, port/espressif/esp/src/hal/coex_callback_test.zig, port/espressif/esp/build.zig, examples/espressif/esp/src/rtos.zig, examples/espressif/esp/src/selftest_rtos.zig, examples/espressif/esp/build.zig
+
+## Purpose
+
+A single-core, priority-preemptive scheduler for the RISC-V ESP chips (C3, C6, H2). It runs
+application tasks and the radio blobs' worker tasks (Wi-Fi, BLE, 802.15.4) and offers the blocking
+primitives they use: `sleep`, `Mutex`, `Semaphore`, `Queue`, `Signal`, `join`. A SYSTIMER
+periodic alarm drives the tick. A software interrupt requests dispatch from an ISR or a task with interrupts already masked. It does
+not do SMP, tickless idle or stack-overflow detection. Long waits and SYSTIMER wrap are
+[#142](https://github.com/valthon/microzig/issues/142).
+
+## Code map
+
+- `rtos.zig:RTOS_State`: ready queue, two sleep queues (current and overflow), tick counter.
+- `rtos.zig:make_ready`, `yield_inner`, `interrupt_handler_c`: every list move.
+- `rtos.zig:change_priority`, `set_base_priority`, `update_effective_priority`: priorities.
+- `rtos.zig:PriorityWaitQueue`, `WaitRegistration`: the wait list behind `Mutex`, `Semaphore` and
+  `TypeErasedQueue`, and the one registration a blocked task holds.
+- `rtos.zig:Signal`, `join`, `detach_task`, `free_exited_task`, `wait_and_free`: one-waiter waits
+  and task teardown.
+- `rtos.zig:Duration`, `ResolvedTimeout`: time conversions.
+- `task_prepare.zig:prepare_task`: allocates `Task`, argument tuple and stack in one block.
+- `osi.zig:RecursiveMutex`: the blob's recursive mutex, which inherits through the same primitives.
+- `build.zig:portable_radio_hal_source`: rewrites anchors in `rtos.zig` for the portable 802.15.4
+  image (reserved PHY priority, cache-off guard). The anchors it uses are listed under Invariant 9.
+
+## Invariants
+
+1. **One guard.** Every field in the ownership table marked "critical section" is written only
+   with interrupts masked. Each function that writes one enters a critical section itself
+   (sections nest), or is documented "inside a critical section" and asserts in safety builds
+   that interrupts are masked. Host tests model nesting and interrupt restoration.
+2. **One list, one registration.** A task is on at most one scheduler list (ready, sleep 0,
+   sleep 1), and `task.state` names it. Moves go through `make_ready`, `detach_task`, `yield_inner` or interrupt
+   dispatch, each of which removes before it inserts. A blocked task holds at most one wait
+   registration, `task.wait: WaitRegistration`, a tagged union of `none`, `queue` (a
+   `PriorityWaitQueue` node and, for a mutex wait, a pointer to its `MutexState`), `signal` (a `Signal`'s `awaiter`
+   slot) and `join` (the target task). The registration of a joiner `J` is `J.wait = .join(T)`;
+   the *claim* is `T.joiner = J`, a separate field that outlives the wait (invariant 6).
+3. **Whoever ends a wait unlinks it.** `make_ready` clears the registration of the task it makes
+   ready, so every waker (`wake_one`/`wake_all`, `Signal.put*`, target exit, a driver's
+   `make_ready`) unlinks under the same critical section; `service_ticks` on expiry and `detach_task`
+   do the same (FreeRTOS `xTaskIncrementTick` and `xTaskRemoveFromEventList`). No exit path of any
+   wait leaves a registration behind, and no wait list ever holds a task that is ready or running.
+   Target exit clears only the joiner's registration, never the claim.
+4. **Waits re-check their condition.** A wake is a hint. A timed call can attempt immediate
+   progress on entry, including with a zero timeout. After parking or yielding to a peer it
+   checks the same absolute deadline before retrying the predicate or transferring more data.
+   A timed-out waiter passes available progress to a peer before returning. Detaching a ready
+   task drops its wake, as FreeRTOS `vTaskDelete` does. `join` loops until its target exits.
+   `sleep` checks its absolute deadline after every wake, so an explicit `make_ready` cannot
+   shorten it.
+5. **Wake per unit of progress.** `TypeErasedQueue` wakes one getter when it adds data and one
+   eligible putter when it frees space. Streaming puts can use any space. An atomic `put_front`
+   registers the size it needs, and a wake skips it if that much space is unavailable. A
+   woken waiter passes remaining progress to an eligible peer before returning or parking again.
+   This lets `put(&.{a, b})` serve two `get_one` waiters and lets small writes proceed while a
+   larger front write waits for space. With interrupts masked on entry, a wake from a partial
+   transfer or front-put repark pends dispatch. The caller still parks if it needs more progress,
+   with the same minimum and deadline as a call entered with interrupts enabled.
+6. **One reaper and no abandoned ownership.** Only `join` claims a task. A second joiner
+   panics. Repeated joins by the claimant reuse the claim. First acquisition increments
+   the claimant's `claims_held` under the guard, including when the target has already exited.
+   The claim remains counted after `join` returns. `free_exited_task` validates the exited
+   target and its claim, releases the claim and decrements its holder's count, and marks
+   the target reaped before leaving the guard and calling the allocator. Further operations
+   on a reaped handle panic while its storage is valid.
+
+   Detach and self-exit reject a task with a nonempty `owned_mutexes` list or nonzero `claims_held` before
+   changing its state or registrations. Each regular or recursive mutex contributes one
+   held mutex until final release. An unowned task can exit with an incoming claim and can
+   be detached by its claimant. A task blocked in `join` owns a claim and cannot be detached.
+
+   Operations that can block and task join, detach, and reap reject ISR context before
+   changing state. Explicit nonblocking attempts are allowed in an ISR. Reaping also
+   requires interrupts enabled. `wait_and_free` checks that requirement
+   before joining. Task-only operations cannot use the interrupted task's identity even if
+   the C trap wrapper has enabled interrupts.
+7. **Allocation metadata is always recorded.** `Task.allocation_alignment` and `Task.wait` exist in
+   every configuration; every free uses the recorded alignment. `join_and_free_with_args` is
+   removed; its caller uses `wait_and_free`.
+8. **Exact priority inheritance.** A task's effective `priority` is the maximum of its base
+   priority and the highest effective waiter priority on each mutex it owns. A null
+   `base_priority` means the initial `priority`; the first effective change saves that
+   base. Regular and recursive mutexes use the same intrusive ownership list. Only the
+   first acquisition and final release change the list, and ISR ownership is separate.
+   A mutex stays at one address while owned or queued on. The deletion adapters reject
+   held mutexes and mutexes with registered waiters.
+   `recompute_effective_priority` scans the held mutexes, re-buckets ready tasks and reorders
+   changed waiters. A changed mutex waiter propagates its priority to the upstream owner.
+   In a mutex wait cycle, the tasks share the maximum of their bases and donations from
+   outside the cycle. This lets expired waits withdraw donations even in a deadlock.
+   This is stricter than FreeRTOS. FreeRTOS disinherits on release of the last held mutex
+   and only disinherits after a waiter times out if the owner holds one mutex. When the
+   running task drops in priority, compare the
+   entire ready queue against its new priority. A foreground wake yields immediately
+   when interrupts were enabled on entry. An ISR or a foreground wake entered with
+   interrupts masked requests a software interrupt. The pending interrupt can switch
+   tasks once the outer section restores interrupts. Only an interrupt that services at
+   least one tick can rotate equal-priority tasks or consume the cooperative-switch
+   suppression flag. Software-only dispatch and a duplicate alarm sample can switch
+   only to a strictly higher-priority task.
+9. **Portable-image anchors.** `build.zig` edits `rtos.zig` at the `Priority` tag type, the
+   `highest` constant, the `spawn` priority assert, the head of `pub fn change_priority`, the
+   "if there is a higher priority task ready" comment in `dispatch_from_interrupt` and the
+   `yield_inner(action)` line in `yield_from_cs`. Each anchor occurs exactly once.
+   `reserve_phy_priority` sets the reserved base above `Priority.highest` through
+   `set_base_priority`. It survives mutex release and can be donated to other tasks.
+   Spawn and public priority changes enforce the application range.
+10. **Durations.** Conversions use the tick rate in Hz with a 64-bit intermediate and saturate at
+    `maxInt(u32)` ticks. For unsaturated conversions, let `T` be the nominal tick period. With
+    tick service current at registration and expiry serviced on time, rounding down
+    (`from_ms`/`from_us`) gives an expiry in (request − 2T, request]. Rounding up and adding a
+    tick for phase (`from_ms_at_least`/`from_us_at_least`) gives an expiry in
+    [request, request + 2T]. A zero duration stays nonblocking. Alarm rounding can shift both
+    bounds, and interrupt or task dispatch latency can delay the return.
+    If tick service is behind at registration, the deadline is relative to the serviced count,
+    matching FreeRTOS `xTickCount`. Catch-up can shorten either nominal delay by the tick backlog
+    (for example, ticks elapsed during a masked interval), to as little as immediate expiry on
+    interrupt restore. Callers that need a wall-clock minimum must recheck a native clock deadline.
+    The alarm period is `round(systimer_hz / tick_hz)` SYSTIMER ticks. The periodic alarm uses a
+    dedicated counter loaded with zero before the schedule starts. Only the tick ISR reads that
+    counter during scheduling. It clears the alarm latch before sampling and services every
+    complete period since the last serviced boundary. `now_ticks` returns the serviced count,
+    matching FreeRTOS `xTickCount` while ticks are pending. Finite waits retain one absolute
+    deadline and compute remaining time with interrupts masked. Sleep insertion uses that
+    remaining duration and the same serviced count, so both select the same deadline and epoch.
+
+## Design tables
+
+### 1. Phases (task states)
+
+| State | Lists the task is on | Entered by | Left by | Owner of the transition |
+| --- | --- | --- | --- | --- |
+| `none` | none | `prepare_task` | `make_ready` (spawn), `detach_task` | foreground (spawner) |
+| `ready` | ready queue | `make_ready`, `service_ticks` (sleep expired), `yield_inner(.reschedule)`, preemption in ISR | dispatch (`yield_inner`, ISR), `detach_task` | both, under the critical section |
+| `running` | none | dispatch | `yield_inner` (any action), preemption in ISR | the task itself, or the ISR |
+| `sleep_queue_0/1` | one sleep queue; maybe one registration | `yield_inner(.sleep)` | `service_ticks`, `make_ready`, `detach_task` | both, under the critical section |
+| `suspended` | none; maybe one registration | `yield_inner(.wait)` | `make_ready`, `detach_task` | both, under the critical section |
+| `exited` | none; `joiner` claim may remain | `yield_inner(.exit)`, `detach_task` | `free_exited_task` | the claimant, else the code holding the handle |
+| `reaped` | none | `free_exited_task` | memory freed | the reaper |
+
+The tick-overflow swap of the two sleep queues swaps the role *pointers*; a task's state tag names
+the array slot it is on, so it stays correct across the swap.
+
+### 2. Ownership
+
+| Field | Written by | Read by | Guard |
+| --- | --- | --- | --- |
+| `task.state`, `task.node` | foreground, tick ISR | both | critical section |
+| `task.ticks` (sleep deadline) | `yield_inner(.sleep)` | `service_ticks` | critical section |
+| `task.context` | `context_switch`, tick ISR | dispatch | critical section (written by the outgoing side before the switch) |
+| `ready_queue`, `sleep_queues`, role pointers | foreground, tick ISR | both | critical section |
+| `current_ticks`, `overflow_count` (serviced time) | `service_ticks` | `now_ticks`, `service_ticks` | critical section |
+| `last_tick_target` | init, `service_ticks` | `service_ticks` | critical section |
+| `current_task` | dispatch | anyone | critical section to write; a task reading its own entry needs none |
+| `task.priority`, `task.base_priority` | `set_base_priority`, the inheritance recomputation | dispatch, wait queues, inheritance | critical section |
+| `task.owned_mutexes`, `MutexState.owner`, `MutexState.next_owned` | `acquire_mutex`, `release_mutex` | inheritance, lock and task teardown paths | critical section |
+| `task.wait`, `waiter.node` | `enqueue`, `make_ready`, tick ISR, `detach_task` | same | critical section |
+| `Signal.awaiter` | `wait*`, `make_ready` (via `put*`), tick ISR, `detach_task` | same | critical section |
+| `Signal.value` | `put*`, `wait*`, `clear` | same | critical section |
+| `task.joiner` (incoming claim), `task.claims_held` (outgoing count) | `join`, `free_exited_task` | `join`, `detach_task`, exit, `free_exited_task` | critical section |
+| `Mutex.interrupt_owner`, `Semaphore.current_value`, queue `start`/`len` | their methods | same | critical section |
+| `task.allocation_alignment` | `prepare_task`, before publication | `free_exited_task` | published by `make_ready` |
+| `just_switched_tasks_cooperatively` | dispatch, tick ISR | tick ISR | critical section |
+| `initialized` | `init` | `is_initialized` | written once before the tick can be delivered |
+
+### 3. Events × states
+
+| Event | `none` | `ready` | `running` | sleeping | `suspended` | `exited` | `reaped` |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| service tick expiry | n/a | n/a | n/a | clear registration and ready when due | n/a | n/a | n/a |
+| `make_ready` (any caller) | ready | no-op | no-op | clear registration and ready | clear registration and ready | no-op | no-op |
+| `wake_one`/`wake_all`, `Signal.put*` | impossible | impossible | impossible | clear registration and ready | clear registration and ready | impossible | impossible |
+| target exit (entry is its joiner) | impossible | leave queued once, keep claim | impossible | clear a registered join wait and ready, keep claim | clear registered join wait and ready, keep claim | impossible | impossible |
+| `detach_task` | exited | remove and exit | panic | clear registration, remove, exited | clear registration, exited | no-op | panic |
+| `change_priority` | set base and effective | set base, re-bucket if effective priority changes | set base and recompute effective priority | set base, recompute effective priority and propagate a change through the mutex wait chain | same as sleeping | ignore target | panic |
+
+| Inheritance input event | Recompute path |
+| --- | --- |
+| Task initialized | Effective priority starts at the base with an empty ownership list. |
+| Application or reserved PHY base changes | `set_base_priority` recomputes the target task. |
+| First acquire / final release | `acquire_mutex` recomputes the new owner after linking the mutex, even with waiters left over from release. `release_mutex` unlinks it and recomputes the former owner before waking a waiter. |
+| Waiter enqueues | `PriorityWaitQueue.enqueue` registers the wait and recomputes the mutex owner. |
+| Waiter leaves by wake, expiry or task detach | `clear_wait` unlinks the waiter and recomputes the owner if the mutex has a task owner. |
+| A blocked waiter's effective priority changes | The recomputation reorders the waiter and follows its mutex's current owner. |
+| Recursive relock / partial unlock, or ISR-only lock / unlock | No task ownership change. Any wake still uses `clear_wait`. |
+
+Walking the wait chain uses constant stack space. Recomputing each visited task
+scans its owned mutexes and reads the head of each priority-sorted wait queue.
+Reordering a changed waiter can scan its queue.
+
+Wake and expiry may disinherit a mutex owner when they clear a registration. A drop in the
+running task's priority can cause a switch to a task already in the ready queue. A woken sleeper
+or timed waiter checks its deadline when dispatched. Queue and Signal wakers can only select a
+registered task. Normal `join` suspends, while the exit path also handles a registered sleeper.
+Detach rejects a foreign claim, held mutex or outgoing claim before changing state and may
+reschedule after unlinking a mutex waiter. A join waiter always has an outgoing claim. As with detach, `change_priority` can dispatch a higher-priority ready task.
+
+### 4. Entry points × target state
+
+| Call | `none` | `ready` / sleeping / `suspended` | `running` (self) | `exited` | `reaped` |
+| --- | --- | --- | --- | --- | --- |
+| `join(t)` | claim, loop until exited | claim, loop until exited | panic | claim or reuse own claim, return | panic |
+| `detach_task(t)` | exited | exited | panic | no-op | panic |
+| `free_exited_task(t)` | panic | panic | panic | release incoming claim and reap under the guard, free after leaving | panic |
+| `wait_and_free(t)` | join then reap and free | join then reap and free | panic | claim or reuse own claim, then reap and free | panic |
+| `yield(.exit)` (spawned task) | n/a | n/a | panic if it owns a mutex or claim, else exit and wake a registered joiner without releasing its claim | n/a | n/a |
+
+All handle operations reject ISR context before changing state and reject a foreign
+incoming claim. Detach also rejects a held mutex or outgoing claim. Free and wait-and-free
+require interrupts enabled on entry, before joining or reaping. An unclaimed exited task stays
+allocated until its handle owner frees it. See Open questions.
+
+Sleep and an operation given a timeout other than `.non_blocking` require task context.
+Explicit nonblocking mutex lock, semaphore take, queue put/put-front/get, and Signal wait may
+run in ISR context. They attempt progress under the guard and return without registering.
+An ISR try-lock reserves an available mutex for the current interrupt, independently of the
+interrupted task. The same handler must release it before returning. An ISR cannot enter a
+mutex recursively or release a task's mutex. Blocking mutex waits and priority inheritance
+continue to use task owners.
+
+`Signal.wait*` panics when a caller would register a second waiter. An expired attempt returns
+before looking at the slot. `make_ready` requires a critical section and works in either
+context. Guarded synchronization `*_from_isr` methods enter that section themselves and
+never switch stacks. When a successful nonblocking ISR operation wakes a higher-priority task,
+the operation can request a software interrupt for dispatch after the handler returns.
+
+
+### 5. Timing budget
+
+| Quantity | Value | Source | Used in |
+| --- | --- | --- | --- |
+| Delayed tick service | Advance by `floor((counter -% last_tick_target) / alarm_period)` and retain the fractional period. The hardware repeats from the zero-based counter schedule. Clear before reading so a later match stays pending. The modulo delta requires less than one 52-bit counter revolution between samples. | ESP-IDF v6.1.1 [`components/freertos/port_systick.c`](https://github.com/espressif/esp-idf/blob/v6.1.1/components/freertos/port_systick.c), `vSystimerSetup` and `SysTickIsrHandler` | tick catch-up |
+| SYSTIMER counter rate | `systimer.ticks_per_us()`; 16 MHz on C3, C6 and H2 | the chips' TRMs, System Timer chapter (section cited in code); ESP-IDF v6.1.1 `esp_hw_support/port/<chip>/systimer.c` | alarm period |
+| tick rate | `Options.tick_freq`, 1 Hz to below 100 kHz | `TickFrequency.from_hz` | conversions |
+| alarm period | `round(systimer_hz / tick_hz)` SYSTIMER ticks; at most half a SYSTIMER tick of error per RTOS tick | arithmetic | `init` |
+| Round down, `from_ms(t)` / `from_us(t)` | `floor(t / T)` ticks. With current tick service, expiry is in (t − 2T, t]. With service behind by `B` of complete periods, the nominal delay can shorten by up to `B`, down to immediate expiry at catch-up. | FreeRTOS `pdMS_TO_TICKS` and serviced `xTickCount` | blob OSI, applications |
+| Round up and pad, `from_ms_at_least(t)` / `from_us_at_least(t)` | Zero for `t = 0`, otherwise `ceil(t / T) + 1` ticks. With current tick service, expiry is in [t, t + 2T]. With service behind by `B`, the same backlog can shorten the nominal delay by up to `B`. Recheck a native deadline for a wall-clock minimum. | DRIVER_DESIGN.md §5 and serviced `xTickCount` | settle times, deadlines |
+| longest finite wait | `maxInt(u32)` ticks | #142 | `ResolvedTimeout` |
+
+Here `T` is the nominal tick period. These ranges assume unsaturated conversions and timely
+expiry service. Add the alarm period rounding error to the bounds. A late interrupt or a
+higher-priority ready task can delay resumption beyond the expiry.
+
+The firmware timing check measures nominal behavior at 1 kHz and 3 kHz with current tick
+service. It accepts `sleep(from_ms(1000))` in (1000 ms − 2T − E, 1000 ms + E] and
+`sleep(from_ms_at_least(1000))` in [1000 ms − E, 1000 ms + 2T + E], where E allows half
+a SYSTIMER counter tick of alarm rounding per scheduler tick. The masked catch-up scenario
+checks serviced ticks and deferred dispatch separately.
+
+### 6. Spec rules
+
+Not a standard implementation; the API comments in `rtos.zig` are the contract.
+
+## Prior art
+
+- FreeRTOS-Kernel V11.3.3 `tasks.c`, which ESP-IDF v6.1.1 `components/freertos` builds on:
+  `xTaskIncrementTick` and `xTaskRemoveFromEventList` unlink the event-list item of the task they
+  wake (invariant 3). `vTaskDelete` removes task list entries and drops an already granted wake.
+  `vTaskPrioritySet`, `xTaskPriorityInherit`, `xTaskPriorityDisinherit` and
+  `vTaskPriorityDisinheritAfterTimeout` with `uxBasePriority`/`uxMutexesHeld` (invariant 8,
+  with exact recomputation across held mutexes in MicroZig); queues wake one waiter per
+  item (invariant 5). Differs: no idle-task reaper; a task is freed by its joiner or by the driver
+  that detached it, and the claim makes that ownership checkable.
+- ESP-IDF v6.1.1 RISC-V `vPortYield` pends a software interrupt and waits for it only outside
+  a critical section. [FreeRTOS RISC-V port](https://github.com/espressif/esp-idf/blob/v6.1.1/components/freertos/FreeRTOS-Kernel/portable/riscv/port.c)
+- POSIX `pthread_join`: joining twice is undefined there; here a second joiner panics.
+- In this tree: `osi.zig`/`blob_osi.zig` map by-handle task deletion onto `detach_task` and
+  `free_exited_task`. The Wi-Fi PP worker normally exits on its own after acknowledging the
+  shutdown post. The blob's allocation-failure and rejected-post paths request by-handle deletion.
+  The Wi-Fi owner retains the PP handle until it joins and reaps the worker. BLE self-deletion
+  exits on the current stack and publishes the task to the callout worker for reclamation. BLE
+  by-handle deletion uses the same removal entry. The radio timer exits
+  between scans after leaving the timer critical section. The H2 PHY tracker releases its mutex on the
+  stop return, and its caller drops the same mutex before waking and reaping the tracker.
+  `coex.zig` and `wifi.zig` host tests that
+  build a registration by hand use a `PriorityWaitQueue` test helper instead; the coex case that
+  builds a ready task still linked on a wait list (now an impossible state) is rebuilt as a
+  suspended waiter.
+
+## Shared patterns
+
+- [interrupts.md](interrupts.md): critical sections nest (`enter_critical_section` restores the
+  saved MIE), and `rtos.in_isr()` reads `mscratch`.
+- [esp-radio.md](esp-radio.md): the blob OSI maps FreeRTOS semaphores, queues and task deletion onto
+  these primitives.
+
+## Evidence
+
+- Invariants 1–8: host tests in `rtos.zig` drive `TestScheduler` through each cell of tables 3 and
+  4, with a tick injected at each interleaving point: two gives against a timed-out first waiter,
+  Signal and queue sends from foreground or ISR after expiry and before resume, exit while the
+  joiner is ready, a second joiner, detach of an unowned waiter, and rejection of teardown while
+  a mutex or claim is held. Tests also cover batched queue wake, mixed-size putter handoff,
+  deletion after an unconsumed wake, cooperative deadline retry, tick dispatch after disinheritance,
+  deferred dispatch on outer critical-section exit, tick-only equal-priority rotation, ISR rescheduling, and ISR entry
+  rejection even with interrupts enabled. The C6 coex, BLE NPL and Wi-Fi OSI callback tests
+  exercise immediate progress and unavailable objects in ISR context.
+- Invariant 7: `examples/espressif/esp/src/rtos.zig` joins and frees its producer on every chip,
+  radio configurations included.
+- Invariant 8: the exact inheritance host cases cover both unlock orders, waiter timeout and
+  detach, priority changes across a wait chain and wait cycle, acquisition with waiters still
+  queued, and regular and recursive mutexes held by the same task.
+- Invariant 9: the host test of the generated portable scheduler checks that a PHY task
+  retains its reserved priority after releasing a mutex it was waiting on.
+- Invariant 10: host tests inject several elapsed periods, a duplicate counter sample, and counter
+  and sleep-list rollover. A pending gap before semaphore registration checks that the deadline
+  uses serviced time. Conversion tests cover 400 Hz, 1 kHz, 2 kHz and 3 kHz.
+- Hardware: `selftest_rtos` and `selftest_rtos_3khz` exercise timeout and ISR wake, batched queue
+  progress, claim lifetime, detaching unowned registered waiters, spurious sleep wakes, and
+  mutex inheritance, deferred wake and tick catch-up on interrupt restore. On the first failure the image reports it and parks with
+  that scenario's stack and arena intact.
+
+## Open questions
+
+- Long finite waits and SYSTIMER wrap: [#142](https://github.com/valthon/microzig/issues/142).
+- A task that exits with no joiner and no retained handle stays allocated; FreeRTOS frees it from
+  the idle task. Whether MicroZig should record the allocator at spawn and reap such tasks.
