@@ -62,24 +62,24 @@ pub const Header = extern struct {
         ret.version = [_:0]u8{ '0', '0' };
         ret.typeflag = opts.typeflag;
 
-        try ret.setPath(opts.path);
-        try ret.setSize(opts.size);
-        try ret.setMtime(0);
-        try ret.setMode(opts.typeflag, opts.mode);
-        try ret.setUid(0);
-        try ret.setGid(0);
+        try ret.set_path(opts.path);
+        try ret.set_size(opts.size);
+        try ret.set_mtime(0);
+        try ret.set_mode(opts.typeflag, opts.mode);
+        try ret.set_uid(0);
+        try ret.set_gid(0);
 
         if (opts.linkname) |linkname|
-            try ret.setLinkname(linkname);
+            try ret.set_linkname(linkname);
 
         std.mem.copyForwards(u8, &ret.uname, "root");
         std.mem.copyForwards(u8, &ret.gname, "root");
 
-        try ret.updateChecksum();
+        try ret.update_checksum();
         return ret;
     }
 
-    pub fn setPath(self: *Self, path: []const u8) !void {
+    pub fn set_path(self: *Self, path: []const u8) !void {
         if (path.len > 100) {
             var i: usize = 100;
             while (i > 0) : (i -= 1) {
@@ -94,14 +94,14 @@ pub const Header = extern struct {
         }
     }
 
-    pub fn setLinkname(self: *Self, linkname: []const u8) !void {
+    pub fn set_linkname(self: *Self, linkname: []const u8) !void {
         if (linkname.len > self.linkname.len)
             return error.TooBig;
 
         _ = try std.mem.print(&self.linkname, "{s}", .{linkname});
     }
 
-    pub fn setSize(self: *Self, size: u64) !void {
+    pub fn set_size(self: *Self, size: u64) !void {
         _ = try std.mem.print(&self.size, "{o:0>11}", .{size});
     }
 
@@ -109,11 +109,11 @@ pub const Header = extern struct {
         return std.fmt.parseUnsigned(u64, &header.size, 8);
     }
 
-    pub fn setMtime(self: *Self, mtime: u32) !void {
+    pub fn set_mtime(self: *Self, mtime: u32) !void {
         _ = try std.mem.print(&self.mtime, "{o:0>11}", .{mtime});
     }
 
-    pub fn setMode(self: *Self, filetype: FileType, perm: u32) !void {
+    pub fn set_mode(self: *Self, filetype: FileType, perm: u32) !void {
         switch (filetype) {
             .regular => _ = try std.mem.print(&self.mode, "0{o:0>6}", .{perm}),
             .directory => _ = try std.mem.print(&self.mode, "0{o:0>6}", .{perm}),
@@ -126,15 +126,15 @@ pub const Header = extern struct {
         return std.fmt.parseUnsigned(u32, &header.mode, 8);
     }
 
-    fn setUid(self: *Self, uid: u32) !void {
+    fn set_uid(self: *Self, uid: u32) !void {
         _ = try std.mem.print(&self.uid, "{o:0>7}", .{uid});
     }
 
-    fn setGid(self: *Self, gid: u32) !void {
+    fn set_gid(self: *Self, gid: u32) !void {
         _ = try std.mem.print(&self.gid, "{o:0>7}", .{gid});
     }
 
-    pub fn updateChecksum(self: *Self) !void {
+    pub fn update_checksum(self: *Self) !void {
         const offset = @offsetOf(Self, "checksum");
         var checksum: usize = 0;
         for (std.mem.asBytes(self), 0..) |val, i| {
@@ -147,7 +147,7 @@ pub const Header = extern struct {
         _ = try std.mem.print(&self.checksum, "{o:0>7}", .{checksum});
     }
 
-    pub fn fromStat(stat: std.Io.File.Stat, path: []const u8) !Header {
+    pub fn from_stat(stat: std.Io.File.Stat, path: []const u8) !Header {
         if (std.mem.find(u8, path, "\\") != null) return error.NeedPosixPath;
         if (std.Io.Dir.path.isAbsolute(path)) return error.NeedRelPath;
 
@@ -158,22 +158,22 @@ pub const Header = extern struct {
             else => return error.UnsupportedType,
         };
 
-        try ret.setPath(path);
-        try ret.setSize(stat.size);
-        try ret.setMtime(0);
-        try ret.setMode(ret.typeflag, @intCast(@backingInt(stat.permissions)));
+        try ret.set_path(path);
+        try ret.set_size(stat.size);
+        try ret.set_mtime(0);
+        try ret.set_mode(ret.typeflag, @intCast(@backingInt(stat.permissions)));
 
-        try ret.setUid(0);
-        try ret.setGid(0);
+        try ret.set_uid(0);
+        try ret.set_gid(0);
 
         std.mem.copyForwards(u8, &ret.uname, "root");
         std.mem.copyForwards(u8, &ret.gname, "root");
 
-        try ret.updateChecksum();
+        try ret.update_checksum();
         return ret;
     }
 
-    pub fn isBlank(self: *const Header) bool {
+    pub fn is_blank(self: *const Header) bool {
         const block = std.mem.asBytes(self);
         return for (block) |elem| {
             if (elem != 0) break false;
@@ -200,7 +200,7 @@ pub fn instantiate(
                 err;
         };
 
-        if (header.isBlank()) {
+        if (header.is_blank()) {
             count += 1;
             continue;
         } else if (count > 0) {
@@ -291,7 +291,7 @@ pub fn Builder(comptime Writer: type) type {
             try self.writer.writeByteNTimes(0, 1024);
         }
 
-        fn maybeAddDirectories(
+        fn maybe_add_directories(
             self: *Self,
             path: []const u8,
         ) !void {
@@ -318,13 +318,13 @@ pub fn Builder(comptime Writer: type) type {
                 const posix_dirpath = try std.mem.replaceOwned(u8, allocator, dirpath, std.Io.Dir.path.sep_str_windows, std.Io.Dir.path.sep_str_posix);
                 defer allocator.free(posix_dirpath);
 
-                const header = try Header.fromStat(stat, posix_dirpath);
+                const header = try Header.from_stat(stat, posix_dirpath);
                 try self.writer.writeAll(std.mem.asBytes(&header));
             }
         }
 
         /// prefix is a path to prepend subpath with
-        pub fn addFile(
+        pub fn add_file(
             self: *Self,
             root: std.fs.Dir,
             prefix: ?[]const u8,
@@ -341,12 +341,12 @@ pub fn Builder(comptime Writer: type) type {
             defer allocator.free(posix_path);
 
             if (std.Io.Dir.path.dirname(posix_path)) |dirname|
-                try self.maybeAddDirectories(posix_path[0 .. dirname.len + 1]);
+                try self.maybe_add_directories(posix_path[0 .. dirname.len + 1]);
             const subfile = try root.openFile(subpath, .{ .mode = .read_write });
             defer subfile.close();
 
             const stat = try subfile.stat();
-            const header = try Header.fromStat(stat, posix_path);
+            const header = try Header.from_stat(stat, posix_path);
             var buf: [std.mem.page_size]u8 = undefined;
 
             try self.writer.writeAll(std.mem.asBytes(&header));
@@ -367,7 +367,7 @@ pub fn Builder(comptime Writer: type) type {
         }
 
         /// add slice of bytes as file `path`
-        pub fn addSlice(self: *Self, slice: []const u8, path: []const u8) !void {
+        pub fn add_slice(self: *Self, slice: []const u8, path: []const u8) !void {
             const allocator = self.arena.child_allocator;
             const posix_path = try std.mem.replaceOwned(u8, allocator, path, std.Io.Dir.path.sep_str_windows, std.Io.Dir.path.sep_str_posix);
             defer allocator.free(posix_path);
@@ -385,7 +385,7 @@ pub fn Builder(comptime Writer: type) type {
                 .ctime = undefined,
             };
 
-            var header = try Header.fromStat(stat, posix_path);
+            var header = try Header.from_stat(stat, posix_path);
             const padding = blk: {
                 const mod = slice.len % 512;
                 break :blk if (mod > 0) 512 - mod else 0;
@@ -441,7 +441,7 @@ pub const PaxHeaderMap = struct {
     }
 };
 
-pub fn fileExtractor(path: []const u8, reader: anytype) FileExtractor(@TypeOf(reader)) {
+pub fn file_extractor(path: []const u8, reader: anytype) FileExtractor(@TypeOf(reader)) {
     return FileExtractor(@TypeOf(reader)).init(path, reader);
 }
 

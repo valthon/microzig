@@ -1,6 +1,6 @@
 const std = @import("std");
 const bus = @import("bus.zig");
-const Cpu = @import("Cpu.zig");
+const CPU = @import("Cpu.zig");
 
 /// MCU configuration defines the memory layout and special register addresses
 /// for a specific AVR microcontroller.
@@ -40,13 +40,13 @@ pub const Config = struct {
     eeprom_size: u16,
 
     /// Code model (determines PC width)
-    code_model: Cpu.CodeModel,
+    code_model: CPU.CodeModel,
 
     /// Instruction set variant
-    instruction_set: Cpu.InstructionSet,
+    instruction_set: CPU.InstructionSet,
 
     /// Special I/O register addresses
-    special_io: Cpu.SpecialIoRegisters,
+    special_io: CPU.Special_IO_Registers,
 
     /// Start of IO window in data address space (inclusive).
     io_window_base: bus.DataBus.Address,

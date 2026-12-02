@@ -125,7 +125,7 @@ pub const opinfo = struct {
     pub const d5r5 = struct { d: Register, r: Register };
     pub const d4k8 = struct { d: Register4, k: u8 };
     pub const d4r4 = struct { d: Register4, r: Register4 };
-    pub const D4R4 = struct { D: Register4_pair, R: Register4_pair };
+    pub const D4R4 = struct { D: Register4Pair, R: Register4Pair };
     pub const d3r3 = struct { d: Register3, r: Register3 };
     pub const d2k6 = struct { d: u2, k: u6 };
     pub const k4 = struct { k: u4 };
@@ -208,7 +208,7 @@ pub const Register4 = enum(u4) {
     }
 };
 
-pub const Register4_pair = enum(u4) {
+pub const Register4Pair = enum(u4) {
     r1_r0 = 0,
     r3_r2 = 1,
     r5_r4 = 2,
@@ -226,7 +226,7 @@ pub const Register4_pair = enum(u4) {
     r29_r28 = 14,
     r31_r30 = 15,
 
-    pub fn format(reg4: Register4_pair, writer: *std.Io.Writer) !void {
+    pub fn format(reg4: Register4Pair, writer: *std.Io.Writer) !void {
         try writer.print("r{}:r{}", .{
             @as(u32, @backingInt(reg4)) * 2 + 1,
             @as(u32, @backingInt(reg4)) * 2,
@@ -234,16 +234,16 @@ pub const Register4_pair = enum(u4) {
     }
 
     /// Returns the numeric value of this value.
-    pub fn int(r4: Register4_pair) u4 {
+    pub fn int(r4: Register4Pair) u4 {
         return @backingInt(r4);
     }
 
     /// Returns the lower register number of the pair
-    pub fn num(r4: Register4_pair) u5 {
+    pub fn num(r4: Register4Pair) u5 {
         return @as(u5, @backingInt(r4)) * 2;
     }
 
-    pub fn reg(r4: Register4_pair) Register {
+    pub fn reg(r4: Register4Pair) Register {
         return @fromBackingInt(r4.num());
     }
 };

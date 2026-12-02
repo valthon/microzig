@@ -193,7 +193,7 @@ pub fn IOBusInterface(comptime address_type: type) type {
 pub const DataBus = Bus(.{ .address_type = u24 });
 
 /// Standard IO bus using 12-bit addressing (for AVR IO space)
-pub const IOBus = IOBusInterface(IO.Address);
+pub const IO_Bus = IOBusInterface(IO.Address);
 
 /// Unified byte-addressable bus interface used by MemoryMapping for RAM and IO
 pub fn Bus(comptime config: BusConfig) type {

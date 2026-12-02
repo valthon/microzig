@@ -373,11 +373,11 @@ test "flash speed occupies the low header nibble with chip-specific encoding" {
 }
 
 const ExtendedFileHeader = struct {
-    pub const WpPin = enum(u8) {
+    pub const WP_Pin = enum(u8) {
         disabled = 0xee,
     };
 
-    wp: WpPin,
+    wp: WP_Pin,
     flash_pins_drive_settings: u24,
     chip_id: esp_image.ChipId,
     min_rev: u16,

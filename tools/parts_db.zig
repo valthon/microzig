@@ -1,7 +1,7 @@
 const std = @import("std");
 const MicroZig = @import("build/definitions");
 
-pub const PartsDb = struct {
+pub const Parts_DB = struct {
     chips: []const MicroZig.Chip,
     boards: []const MicroZig.Board,
 };

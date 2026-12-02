@@ -92,7 +92,7 @@ fn run_test(
     var spaces = try aviron.mcu.build_spaces(gpa, mcu_config, sram.bus(), io_data_bus);
     defer spaces.deinit(gpa);
 
-    var cpu = aviron.Cpu{
+    var cpu = aviron.CPU{
         .trace = options.trace,
         .instruction_set = mcu_config.instruction_set,
         .flash = flash_mem,
@@ -107,7 +107,7 @@ fn run_test(
     io.sreg = &cpu.sreg;
 
     // Initialize CPU state
-    inline for (@typeInfo(aviron.Cpu.SREG).@"struct".field_names) |field_name| {
+    inline for (@typeInfo(aviron.CPU.SREG).@"struct".field_names) |field_name| {
         if (@field(test_config.precondition.sreg, field_name)) |init_value| {
             @field(cpu.sreg, field_name) = init_value;
         }
@@ -243,7 +243,7 @@ fn run_test(
         }
     }
 
-    inline for (@typeInfo(aviron.Cpu.SREG).@"struct".field_names) |field_name| {
+    inline for (@typeInfo(aviron.CPU.SREG).@"struct".field_names) |field_name| {
         if (@field(test_config.postcondition.sreg, field_name)) |expected_value| {
             const actual_value = @field(cpu.sreg, field_name);
             if (actual_value != expected_value) {
@@ -316,7 +316,7 @@ const IO = struct {
     scratch_regs: [16]u8 = @splat(0),
 
     sp: u16,
-    sreg: *aviron.Cpu.SREG,
+    sreg: *aviron.CPU.SREG,
 
     // RAMP registers for extended addressing (atmega2560)
     ramp_x: u8 = 0,
@@ -334,13 +334,13 @@ const IO = struct {
     exit_code: ?u8 = null,
 
     const DataBusType = aviron.Bus(.{ .address_type = u24 });
-    const IOBusType = aviron.IOBus;
+    const IO_BusType = aviron.IO_Bus;
 
     pub fn bus(self: *IO) DataBusType {
         return .{ .ctx = self, .vtable = &data_bus_vtable };
     }
 
-    pub fn io_bus(self: *IO) IOBusType {
+    pub fn io_bus(self: *IO) IO_BusType {
         return .{ .ctx = self, .vtable = &io_bus_vtable };
     }
 
@@ -350,7 +350,7 @@ const IO = struct {
         .check_exit = dev_check_exit,
     };
 
-    const io_bus_vtable = IOBusType.VTable{
+    const io_bus_vtable = IO_BusType.VTable{
         .read = dev_read,
         .write = dev_write_masked,
         .check_exit = dev_check_exit,
