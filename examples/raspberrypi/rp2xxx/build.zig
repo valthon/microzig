@@ -117,6 +117,7 @@ pub fn build(b: *std.Build) !void {
         .{ .target = pico2_w_ram, .name = "pico2_w_ram_i2c_slave_peer", .file = "src/i2c_slave_peer.zig" },
         .{ .target = pico2_w_ram, .name = "pico2_w_ram_rtt-log", .file = "src/rtt_log.zig" },
         .{ .target = pico2_w_ram_riscv, .name = "pico2_w_ram_riscv_rtt-log", .file = "src/rtt_log.zig" },
+        .{ .target = pico2_w_ram_riscv, .name = "pico2_w_ram_riscv_hazard3-irq-priority", .file = "src/rp2350_only/hazard3_irq_priority.zig" },
         .{ .target = pico2_w_ram, .name = "pico2_w_ram_net-access_point", .file = "src/net/access_point.zig" },
         // RaspberryPi Boards:
         .{ .target = raspberrypi.pico, .name = "pico_board_blinky", .file = "src/board_blinky.zig" },

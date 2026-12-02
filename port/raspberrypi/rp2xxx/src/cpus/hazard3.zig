@@ -1,6 +1,7 @@
 const std = @import("std");
 const microzig = @import("microzig");
 const riscv32_common = @import("riscv32-common");
+const irq_array = @import("hazard3_irq_array.zig");
 
 pub const rtt = @import("rtt");
 
@@ -27,8 +28,8 @@ pub const CoreInterrupt = enum(u5) {
     MachineExternal = 0xb,
 };
 
-// supports a maximum of 128 interrupts (actually supports 512 but for some reason priorities
-// only support 128)
+// The RP2350 has 52 IRQ lines (RP2350 datasheet, 3.8.6.1.2). Hazard3 supports up to 512, but
+// MEIPRA's 5-bit window index (Table 430) addresses priorities for IRQs 0 to 127 only.
 pub const Interrupt = microzig.utilities.GenerateInterruptEnum(u7);
 
 // NOTE: there is no way to use a custom incoming_stack_alignment with this way of doing things
@@ -56,51 +57,33 @@ pub const interrupt = struct {
     pub const core = riscv32_common.utilities.interrupt.CoreImpl(CoreInterrupt);
 
     pub fn is_enabled(int: Interrupt) bool {
-        const num: u7 = @backingInt(int);
-        const index: u3 = @intCast(num >> 4);
-        const mask: u16 = @as(u16, 1) << @as(u4, @intCast(num & 0xf));
-        return csr.meiea.read_set(.{ .index = index }).window & mask != 0;
+        const b = irq_array.bit(@backingInt(int));
+        return csr.meiea.read_set(.{ .index = b.index }).window & b.mask != 0;
     }
 
     pub fn enable(int: Interrupt) void {
-        const num: u7 = @backingInt(int);
-        const index: u3 = @intCast(num >> 4);
-        const mask: u16 = @as(u16, 1) << @as(u4, @intCast(num & 0xf));
-        csr.meiea.set(.{
-            .index = index,
-            .window = mask,
-        });
+        const b = irq_array.bit(@backingInt(int));
+        csr.meiea.set(.{ .index = b.index, .window = b.mask });
     }
 
     pub fn disable(int: Interrupt) void {
-        const num: u7 = @backingInt(int);
-        const index: u3 = @intCast(num >> 4);
-        const mask: u16 = @as(u16, 1) << @as(u4, @intCast(num & 0xf));
-        csr.meiea.clear(.{
-            .index = index,
-            .window = mask,
-        });
+        const b = irq_array.bit(@backingInt(int));
+        csr.meiea.clear(.{ .index = b.index, .window = b.mask });
     }
 
     pub fn is_pending(int: Interrupt) bool {
-        const num: u7 = @backingInt(int);
-        const index: u3 = @intCast(num >> 4);
-        const mask: u16 = @as(u16, 1) << @as(u4, @intCast(num & 0xf));
-        return csr.meipa.read_set(.{ .index = index }).window & mask != 0;
+        const b = irq_array.bit(@backingInt(int));
+        return csr.meipa.read_set(.{ .index = b.index }).window & b.mask != 0;
     }
 
     pub fn set_pending(int: Interrupt) void {
-        const num: u7 = @backingInt(int);
-        const index: u3 = @intCast(num >> 4);
-        const mask: u16 = @as(u16, 1) << @as(u4, @intCast(num & 0xf));
-        csr.meifa.set(.{ .index = index, .window = mask });
+        const b = irq_array.bit(@backingInt(int));
+        csr.meifa.set(.{ .index = b.index, .window = b.mask });
     }
 
     pub fn clear_pending(int: Interrupt) void {
-        const num: u7 = @backingInt(int);
-        const index: u3 = @intCast(num >> 4);
-        const mask: u16 = @as(u16, 1) << @as(u4, @intCast(num & 0xf));
-        csr.meifa.clear(.{ .index = index, .window = mask });
+        const b = irq_array.bit(@backingInt(int));
+        csr.meifa.clear(.{ .index = b.index, .window = b.mask });
     }
 
     pub const Priority = enum(u4) {
@@ -109,22 +92,20 @@ pub const interrupt = struct {
         _,
     };
 
+    /// Hazard3 has no atomic field write, so this lowers the IRQ to priority 0 and then raises it
+    /// to `priority` with a set, as the pico-sdk's `irq_set_priority` does. Each step is one CSR
+    /// instruction, so the other IRQs in the same window are never disturbed.
     pub fn set_priority(int: Interrupt, priority: Priority) void {
-        const num: u7 = @backingInt(int);
-        const index: u5 = @intCast(num >> 2);
-        const shift: u4 = @intCast(4 * (num & 0x4));
-        const set_mask: u16 = @as(u16, @backingInt(priority)) << shift;
-        const clear_mask: u16 = @as(u16, 0xf) << shift;
-        csr.meipra.clear(.{ .index = index, .window = clear_mask });
-        csr.meipra.set(.{ .index = index, .window = set_mask });
+        const field = irq_array.priority_field(@backingInt(int));
+        const value: u16 = @as(u16, @backingInt(priority)) << field.shift;
+        csr.meipra.clear(.{ .index = field.index, .window = field.mask() });
+        csr.meipra.set(.{ .index = field.index, .window = value });
     }
 
     pub fn get_priority(int: Interrupt) Priority {
-        const num: u7 = @backingInt(int);
-        const index: u5 = @intCast(num >> 2);
-        const shift: u4 = @intCast(4 * (num & 0x4));
-        const mask: u16 = @as(u16, 0xf) << shift;
-        return @fromBackingInt((csr.meipra.read_set(.{ .index = index }).window & mask) >> shift);
+        const field = irq_array.priority_field(@backingInt(int));
+        const window = csr.meipra.read_set(.{ .index = field.index }).window;
+        return @fromBackingInt(@as(u4, @truncate(window >> field.shift)));
     }
 };
 

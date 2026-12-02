@@ -355,6 +355,15 @@ pub fn build(b: *std.Build) !void {
         }),
     });
     test_step.dependOn(&b.addRunArtifact(usb_tests).step);
+    // The Hazard3 CPU module needs MicroZig, so its CSR-array field math is tested on its own.
+    const hazard3_irq_array_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/cpus/hazard3_irq_array.zig"),
+            .target = target,
+            .optimize = optimize,
+        }),
+    });
+    test_step.dependOn(&b.addRunArtifact(hazard3_irq_array_tests).step);
     if (has_usb_core) {
         const usb_core = b.createModule(.{
             .root_source_file = b.path(usb_core_path),
