@@ -29,9 +29,8 @@ pub fn main(init: std.process.Init) !void {
                 .fn_proto_one,
                 .fn_proto,
                 => {
-                    const identifier_tok = find_first_token_tag(ast, .identifier, main_tok_idx);
-                    const identifier_str = ast.tokenSlice(identifier_tok);
-                    if (is_camel_case(identifier_str) and !is_snake_case(identifier_str)) {
+                    if (camel_case_fn_name(ast, main_tok_idx)) |identifier_tok| {
+                        const identifier_str = ast.tokenSlice(identifier_tok);
                         const snake_case = try camel_to_snake(allocator, identifier_str);
                         const location = ast.tokenLocation(0, identifier_tok);
                         const message = try allocator.print("Please change to `{s}`, in MicroZig we use snake case for function names.", .{
@@ -504,6 +503,56 @@ fn is_capital_case(str: []const u8) bool {
     }
 
     return false;
+}
+
+/// True when the `fn` token at `fn_tok` is preceded by `export`, `extern` or `extern "lib"`.
+fn is_c_abi_fn(ast: std.zig.Ast, fn_tok: TokenIndex) bool {
+    const tags = ast.tokens.items(.tag);
+    var i = fn_tok;
+    while (i > 0) {
+        i -= 1;
+        switch (tags[i]) {
+            .keyword_export, .keyword_extern => return true,
+            // `extern "c" fn`, `pub inline fn`, `noinline fn`
+            .string_literal, .keyword_pub, .keyword_inline, .keyword_noinline => {},
+            else => return false,
+        }
+    }
+    return false;
+}
+
+/// The name token of the function whose `fn` token is `fn_tok`, if that name is camelCase.
+/// An exported or extern function's name is its C symbol, fixed by the ABI, so it is never flagged.
+fn camel_case_fn_name(ast: std.zig.Ast, fn_tok: TokenIndex) ?TokenIndex {
+    if (is_c_abi_fn(ast, fn_tok))
+        return null;
+
+    const identifier_tok = find_first_token_tag(ast, .identifier, fn_tok);
+    const identifier_str = ast.tokenSlice(identifier_tok);
+    return if (is_camel_case(identifier_str) and !is_snake_case(identifier_str)) identifier_tok else null;
+}
+
+fn fn_names_flagged(source: [:0]const u8) !usize {
+    var ast = try std.zig.Ast.parse(std.testing.allocator, source, .{});
+    defer ast.deinit(std.testing.allocator);
+
+    var count: usize = 0;
+    for (ast.nodes.items(.tag), ast.nodes.items(.main_token)) |node_tag, main_tok_idx| switch (node_tag) {
+        .fn_proto_simple, .fn_proto_multi, .fn_proto_one, .fn_proto => {
+            if (camel_case_fn_name(ast, main_tok_idx) != null) count += 1;
+        },
+        else => {},
+    };
+    return count;
+}
+
+test "camel_case_fn_name" {
+    try std.testing.expectEqual(1, try fn_names_flagged("fn camelCase() void {}"));
+    try std.testing.expectEqual(1, try fn_names_flagged("pub inline fn camelCase() void {}"));
+    try std.testing.expectEqual(0, try fn_names_flagged("export fn vTaskDelay() void {}"));
+    try std.testing.expectEqual(0, try fn_names_flagged("pub export fn vTaskDelay() void {}"));
+    try std.testing.expectEqual(0, try fn_names_flagged("extern fn vTaskDelay() void;"));
+    try std.testing.expectEqual(0, try fn_names_flagged("pub extern \"c\" fn vTaskDelay() void;"));
 }
 
 fn find_first_token_tag(ast: std.zig.Ast, tag: Token.Tag, start_idx: TokenIndex) TokenIndex {
