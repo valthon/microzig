@@ -552,11 +552,15 @@ pub fn build(b: *std.Build) void {
         .name = "shared-registers",
         .root_module = shared_register_tests,
     })).step);
-    test_step.dependOn(&b.addRunArtifact(b.addTest(.{
+    const systimer_first_timeout = b.addTest(.{
         .name = "systimer-first-timeout",
         .root_module = shared_register_tests,
         .test_runner = .{ .path = b.path("src/systimer_panic_runner.zig"), .mode = .simple },
-    })).step);
+    });
+    test_step.dependOn(&b.addRunArtifact(systimer_first_timeout).step);
+    const systimer_resident_first_timeout = b.addRunArtifact(systimer_first_timeout);
+    systimer_resident_first_timeout.addArg("SYSTIMER resident first timeout panics");
+    test_step.dependOn(&systimer_resident_first_timeout.step);
 
     const flash_store_tests = b.addTest(.{
         .root_module = b.createModule(.{

@@ -292,48 +292,76 @@ test "SYSTIMER reissues and times out when LO never stabilizes" {
     try std.testing.expectEqual(counter.reissue_limit * (3 * counter.poll_limit + 1), io.reads);
 }
 
+/// `State.read` and the inlined `State.read_resident` the BLE callbacks use must agree.
+fn read_with(comptime resident: bool, state: *counter.State, io: anytype, comptime unit: Unit) u52 {
+    if (!resident) return state.read(Interrupt, io, unit);
+    return state.read_resident(Interrupt, io, struct {
+        fn fail() noreturn {
+            std.debug.panic("SYSTIMER {t} snapshot timed out", .{unit});
+        }
+    }.fail);
+}
+
+const Unit = enum { unit0, unit1 };
+
 test "SYSTIMER returns the snapshot and keeps the highest panic seed" {
-    var state: counter.State = .{};
-    var io: Counter = .{ .mode = .valid };
-    const first = state.read(Interrupt, &io, .unit0);
-    io.value = first - 2;
-    try std.testing.expectEqual(first - 1, state.read(Interrupt, &io, .unit0));
-    try std.testing.expectEqual(first, state.last);
+    inline for (.{ false, true }) |resident| {
+        var state: counter.State = .{};
+        var io: Counter = .{ .mode = .valid };
+        const first = read_with(resident, &state, &io, .unit0);
+        io.value = first - 2;
+        try std.testing.expectEqual(first - 1, read_with(resident, &state, &io, .unit0));
+        try std.testing.expectEqual(first, state.last);
+    }
 }
 
 test "SYSTIMER returns a rolled-over snapshot and a load resets the panic seed" {
-    var state: counter.State = .{};
-    const last_tick = std.math.maxInt(u52);
-    var io: Counter = .{ .mode = .valid, .value = last_tick - 1 };
-    try std.testing.expectEqual(last_tick, state.read(Interrupt, &io, .unit0));
-    io.value = last_tick;
-    try std.testing.expectEqual(0, state.read(Interrupt, &io, .unit0));
-    try std.testing.expectEqual(std.math.maxInt(u52), state.last);
+    inline for (.{ false, true }) |resident| {
+        var state: counter.State = .{};
+        const last_tick = std.math.maxInt(u52);
+        var io: Counter = .{ .mode = .valid, .value = last_tick - 1 };
+        try std.testing.expectEqual(last_tick, read_with(resident, &state, &io, .unit0));
+        io.value = last_tick;
+        try std.testing.expectEqual(0, read_with(resident, &state, &io, .unit0));
+        try std.testing.expectEqual(std.math.maxInt(u52), state.last);
 
-    io.value = 32;
-    state.reset_last(Interrupt, io.value);
-    try std.testing.expectEqual(32, state.last);
-    io.value += 6;
-    try std.testing.expectEqual(39, state.read(Interrupt, &io, .unit0));
-    try std.testing.expectEqual(39, state.last);
+        io.value = 32;
+        state.reset_last(Interrupt, io.value);
+        try std.testing.expectEqual(32, state.last);
+        io.value += 6;
+        try std.testing.expectEqual(39, read_with(resident, &state, &io, .unit0));
+        try std.testing.expectEqual(39, state.last);
+    }
 }
 
 var panic_counter: Counter = .{ .mode = .never_valid };
 var panic_state: counter.State = .{ .last = std.math.maxInt(u52) - counter.ticks_per_us };
 
-fn verify_panic_reads() bool {
-    const reads = panic_counter.reads;
-    const last = panic_state.last;
-    const first = panic_state.read(Interrupt, &panic_counter, .unit1);
-    const second = panic_state.read(Interrupt, &panic_counter, .unit1);
-    return reads == counter.reissue_limit * counter.poll_limit and
-        panic_counter.reads == reads and first == last +% counter.ticks_per_us and
-        second == first +% counter.ticks_per_us and panic_state.last == second;
+fn verify_panic_reads(comptime resident: bool) fn () bool {
+    return struct {
+        fn verify() bool {
+            const reads = panic_counter.reads;
+            const last = panic_state.last;
+            const first = read_with(resident, &panic_state, &panic_counter, .unit1);
+            const second = read_with(resident, &panic_state, &panic_counter, .unit1);
+            return reads == counter.reissue_limit * counter.poll_limit and
+                panic_counter.reads == reads and first == last +% counter.ticks_per_us and
+                second == first +% counter.ticks_per_us and panic_state.last == second;
+        }
+    }.verify;
+}
+
+fn expect_first_timeout_panic(comptime resident: bool) !void {
+    const runner = @import("root");
+    if (!@hasDecl(runner, "after_panic")) return error.SkipZigTest;
+    runner.after_panic = verify_panic_reads(resident);
+    _ = read_with(resident, &panic_state, &panic_counter, .unit1);
 }
 
 test "SYSTIMER first timeout panics" {
-    const runner = @import("root");
-    if (!@hasDecl(runner, "after_panic")) return error.SkipZigTest;
-    runner.after_panic = verify_panic_reads;
-    _ = panic_state.read(Interrupt, &panic_counter, .unit1);
+    try expect_first_timeout_panic(false);
+}
+
+test "SYSTIMER resident first timeout panics" {
+    try expect_first_timeout_panic(true);
 }
