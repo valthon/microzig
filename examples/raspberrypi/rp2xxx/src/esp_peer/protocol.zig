@@ -20,15 +20,15 @@ pub fn parse(line: []const u8) error{InvalidCommand}!Command {
     if (words.next() != null) return error.InvalidCommand;
     return cmd;
 }
-pub const UartPhase = struct {
+pub const UART_Phase = struct {
     phase: enum { p0, p1, p2 } = .p0,
     burst: usize = 0,
     last_us: ?u64 = null,
-    pub fn receive(self: *UartPhase, now: u64) void {
+    pub fn receive(self: *UART_Phase, now: u64) void {
         self.burst +|= 1;
         self.last_us = now;
     }
-    pub fn idle(self: *UartPhase, now: u64) bool {
+    pub fn idle(self: *UART_Phase, now: u64) bool {
         const last = self.last_us orelse return false;
         if (now - last < (if (self.phase == .p2) @as(u64, 2_000_000) else 50_000)) return false;
         const old = self.phase;
@@ -42,7 +42,7 @@ pub const UartPhase = struct {
         self.last_us = if (self.phase == .p2) last else null;
         return old != self.phase;
     }
-    pub fn baud(self: UartPhase) u32 {
+    pub fn baud(self: UART_Phase) u32 {
         return if (self.phase == .p1) 1_000_000 else 115_200;
     }
 };
@@ -155,7 +155,7 @@ test "strict command grammar and bank availability" {
         try t.expectError(error.InvalidCommand, parse(line));
 }
 test "UART short probes, bursts, exact deadlines and parity idle return" {
-    var phase: UartPhase = .{};
+    var phase: UART_Phase = .{};
     phase.receive(0);
     try std.testing.expect(!phase.idle(50_000));
     for (0..300) |i| phase.receive(100_000 + i);
@@ -172,7 +172,7 @@ test "UART short probes, bursts, exact deadlines and parity idle return" {
 }
 test "UART P2 timeout recovers when no parity transfer arrives" {
     for ([_]u64{ 2_100_299, 3_000_000 }) |timeout_poll| {
-        var phase: UartPhase = .{};
+        var phase: UART_Phase = .{};
         for (0..300) |i| phase.receive(i);
         try std.testing.expect(phase.idle(50_299));
         for (0..300) |i| phase.receive(100_000 + i);

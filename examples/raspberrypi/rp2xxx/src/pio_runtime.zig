@@ -73,7 +73,7 @@ pub fn main() !void {
 
 fn exercise_rp2350() !void {
     try pio.set_gpio_base(.gpio0);
-    const loaded = try hal.pio.Pio.claim_sm_and_add_program_for_gpio_range(program, 0, 1);
+    const loaded = try hal.pio.PIO.claim_sm_and_add_program_for_gpio_range(program, 0, 1);
     defer loaded.pio.unclaim(loaded.sm);
     defer loaded.pio.remove_program(program, loaded.offset) catch @panic("reservation lost");
     const sm = loaded.sm;

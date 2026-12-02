@@ -485,8 +485,8 @@ pub const Pin = enum(u6) {
     /// Set or clear IRQ event enable for the input events
     /// if enable=true irqs will be enabled for the events indicated
     /// if enable=false irqs will be cleared for the events indicated
-    /// events not set in IrqEvents will not be changed
-    pub fn set_irq_enabled(gpio: Pin, events: IrqEvents, enable: bool) void {
+    /// events not set in IRQ_Events will not be changed
+    pub fn set_irq_enabled(gpio: Pin, events: IRQ_Events, enable: bool) void {
         // most of this is adapted from the pico-sdk implementation.
         // Get correct register set (based on calling core)
         const core_num = microzig.hal.get_cpu_id();
@@ -511,7 +511,7 @@ pub const Pin = enum(u6) {
         }
     }
     /// Acknowledge rise/fall IRQ events - should be called during IRQ callback to avoid re-entry
-    pub fn acknowledge_irq(gpio: Pin, events: IrqEvents) void {
+    pub fn acknowledge_irq(gpio: Pin, events: IRQ_Events) void {
         const base_intr: [*]volatile u32 = @ptrCast(&IO_BANK0.INTR0);
         const pin_num = @backingInt(gpio);
         base_intr[pin_num >> 3] = events.get_mask(gpio);
@@ -523,7 +523,7 @@ pub const Pin = enum(u6) {
 /// event triggered the interrupt this search should not be needed.
 /// Though rise/fall events would still need to be cleared (see `acknowledge_irq`)
 /// Default values will ensure a full search, it's not recommended to alter them.
-pub const IrqEventIter = struct {
+pub const IRQ_EventIter = struct {
     _base_gpio_num: u9 = 0,
     _allevents: u32 = 0,
     _gpio_num: u9 = 0,
@@ -531,7 +531,7 @@ pub const IrqEventIter = struct {
     /// return the next IRQ event that triggered.
     /// Attempts to inline to minimize execution overhead during IRQ
     /// Acknowledge rise/fall events which have been triggered - calling acknowledge_irq.
-    pub inline fn next(self: *IrqEventIter) ?IrqTrigger {
+    pub inline fn next(self: *IRQ_EventIter) ?IRQ_Trigger {
         const core_num = microzig.hal.get_cpu_id();
         const ints_base: [*]volatile u32 = switch (core_num) {
             0 => @ptrCast(&IO_BANK0.PROC0_INTS0),
@@ -558,21 +558,21 @@ pub const IrqEventIter = struct {
     }
 };
 
-/// Return type of the IrqEventIterator represents both the Pin and IrqEvents
-pub const IrqTrigger = struct {
+/// Return type of the IrqEventIterator represents both the Pin and IRQ_Events
+pub const IRQ_Trigger = struct {
     pin: Pin,
-    events: IrqEvents,
+    events: IRQ_Events,
 };
 
 /// Event flags for gpio IRQ events
-pub const IrqEvents = packed struct(u4) {
+pub const IRQ_Events = packed struct(u4) {
     low: u1 = 0,
     high: u1 = 0,
     fall: u1 = 0,
     rise: u1 = 0,
     /// Returns an appropriately shifted mask of the events represented
     /// This is generally only needed for low level - direct register - access
-    pub fn get_mask(events: IrqEvents, pin: Pin) u32 {
+    pub fn get_mask(events: IRQ_Events, pin: Pin) u32 {
         const pin_num = @backingInt(pin);
         const shift: u5 = @intCast(4 * (pin_num % 8)); // cannot overflow - max of 7
         const events_b: u4 = @bitCast(events);

@@ -773,7 +773,7 @@ test "loader origin relocation and raw words" {
 
 test "load and init returns the offset used for subsequent program jumps" {
     const TestExec = struct { wrap: u5, wrap_target: u5 };
-    const TestPio = struct {
+    const Test_PIO = struct {
         initial_pc: u5 = 0,
         wrap: u5 = 0,
         wrap_target: u5 = 0,
@@ -796,7 +796,7 @@ test "load and init returns the offset used for subsequent program jumps" {
             \\nop
             \\.wrap
         , .{}).get_program_by_name("resume");
-        var pio: TestPio = .{};
+        var pio: Test_PIO = .{};
         const offset = try load_and_init_program(&pio, @as(u2, 0), program, .{
             .pin_mappings = .{},
             .clkdiv = {},
@@ -915,7 +915,7 @@ test "loads removals clears and claims each hold one resource lock" {
 }
 
 test "failed initialization releases instruction memory" {
-    const TestPio = struct {
+    const Test_PIO = struct {
         removed: bool = false,
         fn add_program(_: *@This(), _: Program) !u5 {
             return 1;
@@ -930,7 +930,7 @@ test "failed initialization releases instruction memory" {
     };
     const Exec = struct { wrap: u5 = 0, wrap_target: u5 = 0 };
     const program = comptime assembler.assemble(.RP2040, ".program p\nnop", .{}).get_program_by_name("p");
-    var pio: TestPio = .{};
+    var pio: Test_PIO = .{};
     try std.testing.expectError(error.InvalidPin, load_and_init_program(&pio, @as(u2, 0), program, .{ .clkdiv = {}, .shift = {}, .pin_mappings = {}, .exec = Exec{} }));
     try std.testing.expect(pio.removed);
     pio.removed = false;

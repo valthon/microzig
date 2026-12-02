@@ -32,7 +32,7 @@ pub const image_def_block = if (microzig.config.ram_image and arch == .arm) Bloc
             .image_type_flags = .{
                 .image_type = .exe,
                 .exe_security = microzig.options.hal.bootmeta.image_def_exe_security,
-                .cpu = std.meta.stringToEnum(ImageDef.ImageTypeFlags.Cpu, @tagName(arch)).?,
+                .cpu = std.meta.stringToEnum(ImageDef.ImageTypeFlags.CPU, @tagName(arch)).?,
                 .chip = .RP2350,
                 .try_before_you_buy = false,
             },
@@ -69,7 +69,7 @@ pub const ImageDef = packed struct(u32) {
         image_type: ImageType,
         exe_security: ExeSecurity,
         reserved0: u2 = 0,
-        cpu: Cpu,
+        cpu: CPU,
         reserved1: u1 = 0,
         chip: Chip,
         try_before_you_buy: bool,
@@ -86,7 +86,7 @@ pub const ImageDef = packed struct(u32) {
             secure = 2,
         };
 
-        pub const Cpu = enum(u3) {
+        pub const CPU = enum(u3) {
             arm = 0,
             riscv = 1,
         };

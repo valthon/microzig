@@ -34,7 +34,7 @@ const gpio = hal.gpio;
 const time = hal.time;
 const usb = microzig.core.usb;
 
-const Pio = pio.Pio;
+const PIO = pio.PIO;
 const Sm = pio.StateMachine;
 
 const has_cyw43 = @hasDecl(microzig.board, "has_cyw43") and microzig.board.has_cyw43;
@@ -315,7 +315,7 @@ fn insn(comptime src: []const u8) pio.Instruction {
     return @bitCast(program.instructions[0]);
 }
 
-fn read_rx(p: Pio, sm: Sm, timeout_us: u32) ?u32 {
+fn read_rx(p: PIO, sm: Sm, timeout_us: u32) ?u32 {
     const start = now_us();
     while (p.sm_is_rx_fifo_empty(sm)) {
         if (now_us() - start > timeout_us) return null;
@@ -330,7 +330,7 @@ fn spin_us(us: u32) void {
 
 /// Read X through the RX FIFO with the SM stopped. The pushed word is waited
 /// for, as an exec'd push can lag the write (see interrupt_sources).
-fn read_x(p: Pio, sm: Sm) !u32 {
+fn read_x(p: PIO, sm: Sm) !u32 {
     p.sm_exec(sm, insn("mov isr, x"));
     p.sm_exec(sm, insn("push noblock"));
     return read_rx(p, sm, 100) orelse error.NoWordFromX;
@@ -709,7 +709,7 @@ fn t_interrupt_sources() !Result {
     return pass("INTF, tx_not_full on then off, rx_not_empty (ISR on irq1); irq_number {} and {}", .{ n0, n3 });
 }
 
-fn dma_roundtrip(p: Pio, sm: Sm) !?Result {
+fn dma_roundtrip(p: PIO, sm: Sm) !?Result {
     try p.claim_state_machine(sm);
     _ = try p.sm_load_and_start_program(sm, common("invert"), .{});
     p.sm_set_enabled(sm, true);
@@ -749,7 +749,7 @@ fn t_dma_dreq() !Result {
     return pass("32 words through TX and RX by DMA on sm_dreq: PIO0 SM3{s}", .{if (chip == .RP2350) ", PIO2 SM1" else ""});
 }
 
-fn counter_setup(p: Pio, sm: Sm, clkdiv: pio.ClkDivOptions) !void {
+fn counter_setup(p: PIO, sm: Sm, clkdiv: pio.ClkDivOptions) !void {
     try p.claim_state_machine(sm);
     _ = try p.sm_load_and_start_program(sm, common("counter"), .{ .clkdiv = clkdiv });
 }
@@ -766,7 +766,7 @@ const phase_tick_us: u32 = @intCast(@as(u64, phase_div_int) * 1_000_000 / sys_hz
 const phase_window_us = phase_tick_us * 9 / 2;
 
 /// Restart each divider in turn, a quarter period apart.
-fn stagger(p: Pio, comptime sms: []const Sm) void {
+fn stagger(p: PIO, comptime sms: []const Sm) void {
     inline for (sms) |sm| {
         p.sm_clkdiv_restart(sm);
         spin_us(phase_tick_us / 4);
@@ -774,7 +774,7 @@ fn stagger(p: Pio, comptime sms: []const Sm) void {
 }
 
 /// Count ticks over `phase_window_us` between `start` and one disabling write.
-fn phase_counts(p: Pio, comptime sms: []const Sm, comptime start: type) ![sms.len]u32 {
+fn phase_counts(p: PIO, comptime sms: []const Sm, comptime start: type) ![sms.len]u32 {
     var x: [sms.len]u32 = undefined;
     inline for (sms) |sm| p.sm_exec_set_x(sm, 0xffffffff);
     var mask: u4 = 0;
@@ -793,12 +793,12 @@ fn all_equal(x: anytype) bool {
 }
 
 const EnableOnly = struct {
-    fn go(p: Pio, mask: u4) void {
+    fn go(p: PIO, mask: u4) void {
         p.set_sm_mask_enabled(mask, true);
     }
 };
 const EnableInSync = struct {
-    fn go(p: Pio, mask: u4) void {
+    fn go(p: PIO, mask: u4) void {
         p.enable_sm_mask_in_sync(mask);
     }
 };
@@ -1226,7 +1226,7 @@ fn t_flags_4_7_isr() !Result {
     return pass("flags 4,5 on irq0 and 6,7 on irq1 each ran the ISR once (lines {} {})", .{ line_hits[1][0], line_hits[1][1] });
 }
 
-fn status_word(p: Pio, sm: Sm) ?u32 {
+fn status_word(p: PIO, sm: Sm) ?u32 {
     // The SM keeps pushing; drop what was queued before the change.
     var last: ?u32 = null;
     for (0..6) |_| last = read_rx(p, sm, 1_000) orelse return null;
@@ -1293,13 +1293,13 @@ fn t_gpiobase16() !Result {
 fn t_claim_for_gpio_range() !Result {
     // PIO0 at base 16 cannot reach GPIO 2: the claim must move it to base 0.
     try pio0.set_gpio_base(.gpio16);
-    const c = try Pio.claim_sm_and_add_program_for_gpio_range(v1p("low_high"), 2, 2);
+    const c = try PIO.claim_sm_and_add_program_for_gpio_range(v1p("low_high"), 2, 2);
     if (c.pio != pio0 or pio0.get_gpio_base() != 0) return fail("claim went to PIO{} with PIO0 base {}, want PIO0 moved to base 0", .{ @backingInt(c.pio), pio0.get_gpio_base() });
     if (!c.pio.is_claimed(c.sm)) return fail("returned SM not claimed", .{});
     if (c.pio.can_add_program_at_offset(v1p("low_high"), c.offset)) return fail("program memory not reserved", .{});
     // With every SM of PIO0 claimed the next claim must go elsewhere.
     try pio0.claim_sm_mask(~(@as(u4, 1) << @backingInt(c.sm)));
-    const d = try Pio.claim_sm_and_add_program_for_gpio_range(v1p("low_high"), 2, 2);
+    const d = try PIO.claim_sm_and_add_program_for_gpio_range(v1p("low_high"), 2, 2);
     if (d.pio == pio0) return fail("claimed a fifth PIO0 SM", .{});
     return pass("PIO0 base 16 -> 0 for GPIO 2-3: SM{} at {}, then PIO{} SM{} at {}", .{ @backingInt(c.sm), c.offset, @backingInt(d.pio), @backingInt(d.sm), d.offset });
 }
@@ -1654,7 +1654,7 @@ fn t_high_masks() !Result {
 
 fn t_high_claim_range() !Result {
     const program = common("idle");
-    const c = try Pio.claim_sm_and_add_program_for_gpio_range(program, 32, 8);
+    const c = try PIO.claim_sm_and_add_program_for_gpio_range(program, 32, 8);
     if (c.pio != pio0 or c.pio.get_gpio_base() != 16 or !c.pio.is_claimed(c.sm) or c.pio.can_add_program_at_offset(program, c.offset))
         return fail("high range claim: PIO{} base {} SM{} offset {}", .{ @backingInt(c.pio), c.pio.get_gpio_base(), @backingInt(c.sm), c.offset });
     // Exercise the returned SM and reserved program at the selected base.

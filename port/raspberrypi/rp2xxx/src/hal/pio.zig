@@ -39,7 +39,7 @@ pub inline fn assemble(comptime source: []const u8, comptime options: assembler.
     return assembler.assemble(chip, source, options);
 }
 
-pub fn num(n: u2) Pio {
+pub fn num(n: u2) PIO {
     switch (chip) {
         .RP2040 => {
             if (n > 1)
@@ -54,7 +54,7 @@ pub fn num(n: u2) Pio {
     return @fromBackingInt(@intCast(n));
 }
 
-pub const Pio = chip_specific.Pio;
+pub const PIO = chip_specific.PIO;
 
 test "pio" {
     _ = common;
@@ -65,8 +65,8 @@ test "pio" {
 }
 
 test "RP2350-only PIO methods are absent on RP2040" {
-    const rp2040 = @import("pio/rp2040.zig").Pio;
-    const rp2350 = @import("pio/rp2350.zig").Pio;
+    const rp2040 = @import("pio/rp2040.zig").PIO;
+    const rp2350 = @import("pio/rp2350.zig").PIO;
     inline for (.{ "set_gpio_base", "claim_sm_and_add_program_for_gpio_range", "sm_rxfifo_get", "sm_rxfifo_put", "enable_in_sync", "disable", "clkdiv_restart" }) |name| {
         try std.testing.expect(!@hasDecl(rp2040, name));
         try std.testing.expect(@hasDecl(rp2350, name));

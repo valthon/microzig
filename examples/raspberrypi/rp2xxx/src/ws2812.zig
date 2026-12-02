@@ -3,7 +3,7 @@
 const microzig = @import("microzig");
 const rp2xxx = microzig.hal;
 const gpio = rp2xxx.gpio;
-const Pio = rp2xxx.pio.Pio;
+const PIO = rp2xxx.pio.PIO;
 
 const ws2812_program = blk: {
     @setEvalBranchQuota(10_000);
@@ -32,7 +32,7 @@ const ws2812_program = blk: {
     , .{}).get_program_by_name("ws2812");
 };
 
-const pio: Pio = rp2xxx.pio.num(0);
+const pio: PIO = rp2xxx.pio.num(0);
 const led_pin = gpio.num(23);
 
 pub const panic = microzig.panic;

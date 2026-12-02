@@ -129,7 +129,7 @@ fn gpio_interrupt() linksection(".ram_text") callconv(.c) void {
     // // If there are multiple triggers use `disable_irq_if` in the triggers
     // // iterator. It will disable interrupt wifi_driver is the source of
     // // interrupt, returns true in that case otherwise false.
-    // var iter = gpio.IrqEventIter{};
+    // var iter = gpio.IRQ_EventIter{};
     // while (iter.next()) |trg| {
     //     if (wifi_driver.disable_irq_if(trg)) {
     //         wakeup_source.packet_ready = true;

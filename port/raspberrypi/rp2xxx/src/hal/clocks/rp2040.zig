@@ -381,22 +381,22 @@ pub const config = struct {
             return cfg;
         }
 
-        pub const GpioOutputConfig = struct {
+        pub const GPIO_OutputConfig = struct {
             source: Source,
             integer_divisor: u24 = 1,
         };
 
-        pub const GpioOutputs = struct {
-            gpout0: ?GpioOutputConfig = null,
-            gpout1: ?GpioOutputConfig = null,
-            gpout2: ?GpioOutputConfig = null,
-            gpout3: ?GpioOutputConfig = null,
+        pub const GPIO_Outputs = struct {
+            gpout0: ?GPIO_OutputConfig = null,
+            gpout1: ?GPIO_OutputConfig = null,
+            gpout2: ?GPIO_OutputConfig = null,
+            gpout3: ?GPIO_OutputConfig = null,
         };
 
         /// Returns a configuration for routing an active clock to GPIO(s)
         ///
         /// Requires the current config to ensure clock source is configured and of known frequency
-        pub fn output_to_gpio(gpio_outputs: GpioOutputs, comptime current_config: Global) Global {
+        pub fn output_to_gpio(gpio_outputs: GPIO_Outputs, comptime current_config: Global) Global {
             var cfg: Global = .{
                 // Grab the SYS frequency without re-applying any configs to SYS
                 .sys_freq = current_config.sys.?.frequency(),

@@ -50,10 +50,10 @@ const i2c = microzig.hal.i2c;
 const peripherals = microzig.chip.peripherals;
 const I2C0 = peripherals.I2C0;
 const I2C1 = peripherals.I2C1;
-const I2cRegs = microzig.chip.types.peripherals.I2C0;
+const I2C_Regs = microzig.chip.types.peripherals.I2C0;
 
-pub const RXCallback = *const fn (data: []const u8, first: bool, last: bool, gen_call: bool, param: ?*anyopaque) void;
-pub const TXCallback = *const fn (data: []u8, first: bool, param: ?*anyopaque) usize;
+pub const RX_Callback = *const fn (data: []const u8, first: bool, last: bool, gen_call: bool, param: ?*anyopaque) void;
+pub const TX_Callback = *const fn (data: []u8, first: bool, param: ?*anyopaque) usize;
 
 const Self = @This();
 
@@ -62,9 +62,9 @@ var i2cs: [2]Self = .{ .{ .regs = I2C0 }, .{ .regs = I2C1 } };
 pub const i2c0 = &i2cs[0];
 pub const i2c1 = &i2cs[1];
 
-regs: *volatile I2cRegs = undefined,
-rxCallback: RXCallback = undefined,
-txCallback: TXCallback = undefined,
+regs: *volatile I2C_Regs = undefined,
+rxCallback: RX_Callback = undefined,
+txCallback: TX_Callback = undefined,
 param: ?*anyopaque = null,
 transfer_buffer: []u8 = undefined,
 transfer_index: usize = 0,
@@ -91,7 +91,7 @@ pub fn isr1() callconv(.c) void {
 /// * `rxCallback` - The callback to use for handling data received from i2c
 /// * `txCallback` - The callback to use for providing data sent to i2c
 /// * `param` - An optional parameter to pass to the callback
-pub fn open(self: *Self, addr: i2c.Address, transfer_buffer: []u8, rxCallback: RXCallback, txCallback: TXCallback, param: ?*anyopaque) void {
+pub fn open(self: *Self, addr: i2c.Address, transfer_buffer: []u8, rxCallback: RX_Callback, txCallback: TX_Callback, param: ?*anyopaque) void {
     self.transfer_buffer = transfer_buffer;
     self.transfer_length = 0;
     self.txCallback = txCallback;
