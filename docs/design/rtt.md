@@ -24,7 +24,7 @@ framing, or Espressif's `app_trace`, which is a different protocol.
 - `modules/rtt/src/memory_barrier.zig:resolve_memory_barrier`: the per-architecture barrier.
 - CPU exports: `core/src/cpus/cortex_m.zig:rtt` (every Cortex-M port); this design adds
   `port/raspberrypi/rp2xxx/src/cpus/hazard3.zig:rtt` and
-  `port/espressif/esp/src/cpus/esp_riscv.zig:rtt` (ESP32-C3, ESP32-C6 HP core), each wired by the
+  `port/espressif/esp/src/cpus/esp_riscv.zig:rtt` (ESP32-C3, ESP32-C6 HP core, ESP32-H2), each wired by the
   port's `build.zig`/`build.zig.zon`. Applications use `microzig.cpu.rtt`.
 
 ## Invariants
@@ -197,25 +197,25 @@ The implementation adds these host tests in `modules/rtt` (`zig build test`).
 The lock saves and clears `mstatus.MIE` with one `csrrci` and sets `MIE` again at the outermost
 unlock only if it was set before (`csrs` of the saved bit). `mstatus.MIE` is the global enable for
 machine-mode interrupts while the hart runs in machine mode (The RISC-V Instruction Set Manual,
-Volume II: Privileged Architecture, version 20211203, §3.1.6.1). MicroZig runs application code in machine mode on all three
-targets: no startup path in `hazard3.zig` or `esp_riscv.zig` drops to a lower mode. This is what
+Volume II: Privileged Architecture, version 20211203, §3.1.6.1). MicroZig runs application code in machine mode on every
+RISC-V target here: no startup path in `hazard3.zig` or `esp_riscv.zig` drops to a lower mode. This is what
 `microzig.interrupt.enter_critical_section` already does on these CPUs
 (`port/espressif/esp/src/cpus/esp_riscv.zig:interrupt.disable_interrupts`,
-`modules/riscv32-common`). On the ESP32-C3/C6 it masks every CPU interrupt slot, RTOS and radio
+`modules/riscv32-common`). On the ESP32-C3, C6 and H2 it masks every CPU interrupt slot, RTOS and radio
 included, for the copy only; the priority threshold is not touched.
 
-None of the three cores documents an interrupt that `MIE` does not gate. Hazard3 takes an
+None of these cores documents an interrupt that `MIE` does not gate. Hazard3 takes an
 interrupt only when "MSTATUS.MIE is set" and lists only the external, timer and soft interrupts
-(RP2350 datasheet §3.8.4.2; the NMI of §3.2.1 is the Cortex-M33's). The ESP32-C3 and ESP32-C6
-CPU chapters describe only the `MIE`-gated controller (ESP32-C3 TRM v1.4 §1.5; ESP32-C6 TRM v1.2
-§1.6, §1.7). Both TRMs keep a GPIO "CPU non-maskable interrupt" enable bit
-(`GPIO_PINn_INT_ENA` bit 14) while their revision histories delete the NMI map registers; RTT
-assumes that bit stays clear.
+(RP2350 datasheet §3.8.4.2; the NMI of §3.2.1 is the Cortex-M33's). The ESP32-C3, ESP32-C6
+and ESP32-H2 CPU chapters describe only the `MIE`-gated controller (ESP32-C3 TRM v1.4 §1.5;
+ESP32-C6 TRM v1.2 §1.6, §1.7; ESP32-H2 TRM v1.2 §1.6, §1.7). All three TRMs keep a GPIO "CPU
+non-maskable interrupt" enable bit (`GPIO_PINn_INT_ENA` bit 14); the C3 and C6 revision histories
+delete the NMI map registers, and the H2 TRM has none. RTT assumes that bit stays clear.
 
 The barrier is `fence` (all earlier memory and I/O accesses before all later ones). It orders the
 buffer stores before the offset store, and the offset load before the buffer loads, for the hart.
 That a debug module's system-bus access observes the hart's stores in that order is an inference,
-not a sourced claim: none of the three cores documents a store buffer that `fence` does not
+not a sourced claim: none of these cores documents a store buffer that `fence` does not
 drain, and the bench run checks the data. As an `asm volatile` with a memory clobber, `fence` is
 also a compiler barrier.
 
@@ -239,6 +239,7 @@ On these RISC-V parts that path is the debug module's System Bus Access, which p
 | RP2350 caveat | an SBA transfer stalls while core 1 is in clock-gated sleep (`MSLEEP.DEEPSLEEP` + `wfi`) | RP2350 datasheet, erratum RP2350-E4 |
 | ESP32-C3 | "Debugger direct system bus access (SBA) to memory and peripherals" | ESP32-C3 TRM v1.4, §1.2 |
 | ESP32-C6 | "Debugger with a direct system bus access (SBA) to memory and peripherals" | ESP32-C6 TRM v1.2, §1.2 |
+| ESP32-H2 | "Debugger with a direct system bus access (SBA) to memory and peripherals" | ESP32-H2 TRM v1.2, §1.2 |
 
 On RISC-V the host is probe-rs. Neither OpenOCD build tried offers `rtt setup`/`rtt start` with a
 RISC-V target: `help rtt` lists only `rtt server` with openocd-esp32 v0.12.0-esp32-20260831 on the
@@ -279,9 +280,9 @@ not halt the core for RTT.
 - The id appears once: the example images contain the string `SEGGER RTT` only reversed (a
   strings search of each `rtt_log` ELF, recorded in the PR).
 - RISC-V lock, barrier and SBA reads, and the host contract: the `rtt_log` examples read with
-  probe-rs on an ESP32-C3 board and an ESP32-C6 Super Mini through their built-in USB-JTAG, and
-  on a Pico 2 W (RP2350) in RISC-V mode and in Arm mode through an SWD probe; in Arm mode also with
-  OpenOCD. Each run showed consecutive tick lines and the down-channel echo, and the ESP runs no
+  probe-rs on an ESP32-C3 board, an ESP32-C6 Super Mini and an ESP32-H2 board through their
+  built-in USB-JTAG, and on a Pico 2 W (RP2350) in RISC-V mode and in Arm mode through an SWD
+  probe; in Arm mode also with OpenOCD. Each run showed consecutive tick lines and the down-channel echo, and the ESP runs no
   loss across a re-attach.
 
 ## Open questions
