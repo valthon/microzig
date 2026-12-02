@@ -113,7 +113,10 @@ pub const hal = struct {
         }
 
         pub const Mutex = struct {
-            locked: ?*u8 = null,
+            state: struct { owner: ?*u8 = null } = .{},
+            pub fn is_idle(mutex: *const Mutex) bool {
+                return mutex.state.owner == null;
+            }
             pub fn lock(_: *Mutex) void {}
             pub fn unlock(_: *Mutex) void {}
         };

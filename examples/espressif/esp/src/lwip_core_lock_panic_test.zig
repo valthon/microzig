@@ -16,14 +16,14 @@ test "lwIP core lock assertion rejects an unlocked mutex" {
 
 test "lwIP core lock assertion rejects another task's lock" {
     var other_task: u8 = 0;
-    var mutex: rtos.Mutex = .{ .locked = &other_task };
+    var mutex: rtos.Mutex = .{ .state = .{ .owner = &other_task } };
     c.lock_tcpip_core = &mutex;
     defer c.lock_tcpip_core = null;
     lwip_assert_core_locked();
 }
 
 test "lwIP core lock assertion rejects ISR context" {
-    var mutex: rtos.Mutex = .{ .locked = rtos.get_current_task() };
+    var mutex: rtos.Mutex = .{ .state = .{ .owner = rtos.get_current_task() } };
     c.lock_tcpip_core = &mutex;
     defer c.lock_tcpip_core = null;
     rtos.interrupt_context = true;

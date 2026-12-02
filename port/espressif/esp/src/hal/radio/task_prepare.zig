@@ -5,8 +5,6 @@ const rtos = @import("../rtos.zig");
 const host_test = @import("callback_context.zig").host_test;
 const TrapFrame = if (host_test) void else microzig.cpu.TrapFrame;
 const rtos_options = microzig.options.hal.rtos;
-const radios = microzig.options.hal.radio.radios;
-const task_teardown_enabled = radios.wifi or radios.ble;
 
 pub const STACK_ALIGN: std.mem.Alignment = .@"16";
 pub const EXTRA_STACK_SIZE = @max(@sizeOf(TrapFrame), 32 * @sizeOf(usize));
@@ -75,8 +73,8 @@ pub inline fn prepare_task(
         },
         .stack = stack,
         .priority = options.priority,
+        .allocation_alignment = alloc_align,
     };
 
-    if (task_teardown_enabled) task.allocation_alignment = alloc_align;
     return task;
 }

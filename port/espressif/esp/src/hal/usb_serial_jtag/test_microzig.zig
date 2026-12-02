@@ -7,6 +7,7 @@ pub const config = .{ .chip_name = "ESP32-C6" };
 pub const radio_test = struct {
     pub var clock_source: u2 = 1;
     pub threadlocal var in_isr = false;
+    pub var on_unmask: ?*const fn () void = null;
 
     pub const Mutex = struct {
         inner: std.Io.Mutex = .init,
@@ -39,7 +40,16 @@ pub const options = .{ .hal = .{
         .wifi = radio.wifi.Options{ .on_event = on_wifi_event },
         .radios = radio.Radios{ .wifi = radio_options.wifi, .ble = radio_options.coex, .ieee802154 = radio_options.coex },
     },
-    .rtos = .{ .enable = true, .priority_bits = 4, .ready_queue_force_no_buckets = false },
+    .rtos = .{
+        .enable = true,
+        .priority_bits = 4,
+        .tick_freq = @import("hal-under-test").rtos.TickFrequency.from_hz(1000),
+        .ready_queue_force_no_buckets = false,
+        .preempt_same_priority_tasks_on_tick = false,
+        .cpu_interrupt = struct {
+            pub fn set_pending(_: bool) void {}
+        },
+    },
 } };
 
 pub const interrupt = struct {
@@ -57,7 +67,10 @@ pub const interrupt = struct {
     }
 
     pub fn leave(self: @This()) void {
-        if (self.enable_on_leave) enabled = true;
+        if (self.enable_on_leave) {
+            enabled = true;
+            if (radio_test.on_unmask) |callback| callback();
+        }
     }
 };
 

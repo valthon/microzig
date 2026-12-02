@@ -355,7 +355,7 @@ pub const Wifi = struct {
 
         if (radio.coex_enabled and callbacks.active()) return error.WifiSessionBusy;
         // A released handle can still have a queued stop or a connect the stop gave up on.
-        if (self.calls.stops != 0 or self.calls.connects != 0 or self.stop_lock.locked != null)
+        if (self.calls.stops != 0 or self.calls.connects != 0 or self.stop_lock.state.owner != null)
             return error.WifiSessionBusy;
         if (!microzig.options.hal.radio.radios.wifi) return error.UnsupportedRadioProtocol;
         if (compatibility.chip == .esp32_c6 and config.power_save_mode != .none)
@@ -773,7 +773,7 @@ pub const Wifi = struct {
             if (radio.coex_enabled and operation == .deinit) {
                 // Claim the lifecycle and close connect admission in the same critical section.
                 if (!self.take_lifecycle()) return error.WouldBlock;
-            } else if (self.stop_lock.locked == callbacks.current_task()) {
+            } else if (self.stop_lock.state.owner == callbacks.current_task()) {
                 break :blk true;
             }
             self.calls.stops += 1;
@@ -1291,21 +1291,21 @@ pub const Protocol = enum(u8) {
 };
 
 const HostStopLock = struct {
-    locked: ?*rtos.Task = null,
+    state: struct { owner: ?*rtos.Task = null } = .{},
     on_wait: ?*const fn (*HostStopLock) void = null,
 
     fn lock_with_timeout(self: *HostStopLock, _: rtos.Timeout) rtos.TimeoutError!void {
-        if (self.locked != null) {
+        if (self.state.owner != null) {
             const on_wait = self.on_wait orelse return error.Timeout;
             on_wait(self);
         }
-        assert(self.locked == null);
-        self.locked = callbacks.current_task();
+        assert(self.state.owner == null);
+        self.state.owner = callbacks.current_task();
     }
 
     fn unlock(self: *HostStopLock) void {
-        assert(self.locked == callbacks.current_task());
-        self.locked = null;
+        assert(self.state.owner == callbacks.current_task());
+        self.state.owner = null;
     }
 };
 
@@ -2283,10 +2283,10 @@ test "coex Wi-Fi init releases each acquired stage and only the owner retries ro
 
         fn take_api(self: *@This()) bool {
             const caller = self.init_caller orelse &self.caller;
-            if (self.locks.api.owning_task) |locking_task| {
+            if (self.locks.api.state.owner) |locking_task| {
                 if (locking_task != caller) return false;
             }
-            self.locks.api.owning_task = caller;
+            self.locks.api.state.owner = caller;
             self.locks.api.value += 1;
             return true;
         }
@@ -2296,7 +2296,7 @@ test "coex Wi-Fi init releases each acquired stage and only the owner retries ro
         fn unlock_api(self: *@This()) void {
             assert(self.api_depth() > 0);
             self.locks.api.value -= 1;
-            if (self.locks.api.value == 0) self.locks.api.owning_task = null;
+            if (self.locks.api.value == 0) self.locks.api.state.owner = null;
         }
         fn detach(task: *rtos.Task) void {
             task.state = .exited;
@@ -2381,7 +2381,7 @@ test "coex Wi-Fi init releases each acquired stage and only the owner retries ro
         host.next_step = 0;
         try start_session(&host.state, &host);
         try host.rollback();
-        try std.testing.expect(host.joins == 1 and host.locks.api.owning_task == null);
+        try std.testing.expect(host.joins == 1 and host.locks.api.state.owner == null);
     }
 
     // Worker, reserved eloop timer, and the blob's wpa_cb.
@@ -2880,7 +2880,7 @@ test "a stop queued across single-radio teardown prevents reuse until it returns
         fn on_wait(lock: *HostStopLock) void {
             const handle: *Wifi = @fieldParentPtr("stop_lock", lock);
             const waiter = callbacks.host_current;
-            callbacks.host_current = lock.locked.?;
+            callbacks.host_current = lock.state.owner.?;
             defer callbacks.host_current = waiter;
 
             // The earlier task finishes teardown before this task acquires the lock.
@@ -2904,7 +2904,7 @@ test "a stop queued across single-radio teardown prevents reuse until it returns
     defer callbacks.host_current = previous_task;
     try std.testing.expectError(error.WifiNotInitialized, wifi.begin_stop(.stop));
     try std.testing.expectEqual(0, wifi.calls.stops);
-    try std.testing.expect(wifi.stop_lock.locked == null);
+    try std.testing.expect(wifi.stop_lock.state.owner == null);
     try std.testing.expect(!try wifi.claim_init(.{}));
     wifi.finish_init(.release);
 }
@@ -3200,11 +3200,8 @@ test "single-radio cleanup joins and reclaims both packet-worker deletion paths"
         const worker: *rtos.Task = @ptrCast(mem.ptr);
         worker.* = .{ .context = undefined, .stack = mem[@sizeOf(rtos.Task)..], .priority = .lowest, .state = .suspended };
         var queue: rtos.PriorityWaitQueue = .{};
-        var waiter: rtos.PriorityWaitQueue.Waiter = .{ .task = worker, .priority = .lowest };
-        if (manual) {
-            queue.list.append(&waiter.node);
-            worker.active_wait = .{ .queue = &queue, .node = &waiter.node };
-        }
+        var waiter: rtos.PriorityWaitQueue.Waiter = .{ .task = worker };
+        if (manual) rtos.TestScheduler.register_waiter(&queue, &waiter);
 
         var caller: rtos.Task = undefined;
         var backend: Backend = .{

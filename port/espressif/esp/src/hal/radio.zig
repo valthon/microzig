@@ -303,7 +303,7 @@ const HostResources = struct {
         node: *timer.Timer,
     };
     var live: ?Allocation = null;
-    var key: c.ets_timer = undefined;
+    var key: c.ets_timer = std.mem.zeroes(c.ets_timer);
     fn start(gpa: Allocator) Allocator.Error!void {
         assert(live == null);
         const stack = try gpa.alloc(u8, 4096);

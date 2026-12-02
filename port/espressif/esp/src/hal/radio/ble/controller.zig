@@ -428,7 +428,7 @@ pub fn Core(comptime Chip: type) type {
             try std.testing.expectEqual(1, ext_funcs.task_create(entry, "ble", 512, null, 1, @ptrCast(&handle), 0));
             const task = instance.live_tasks.?;
             var queue: rtos.PriorityWaitQueue = .{};
-            var waiter: rtos.PriorityWaitQueue.Waiter = .{ .task = task, .priority = task.priority };
+            var waiter: rtos.PriorityWaitQueue.Waiter = .{ .task = task };
             rtos.TestScheduler.park(&queue, &waiter);
             try std.testing.expect(rtos.TestScheduler.has_sleepers());
             try std.testing.expect(queue.list.first != null);
@@ -505,6 +505,14 @@ pub fn Core(comptime Chip: type) type {
             @memset(Race.detaching.stack, paint_stack.?);
             Race.detaching.stack[Race.detaching.stack.len - 1] = 0;
             try expect_equal(1, instance.stack_high_water().?.used);
+            {
+                var queue: rtos.PriorityWaitQueue = .{};
+                var waiter: rtos.PriorityWaitQueue.Waiter = .{ .task = Race.detaching };
+                rtos.TestScheduler.park(&queue, &waiter);
+                var hptw = false;
+                queue.wake_one(&hptw);
+                try expect(Race.detaching.state == .ready and Race.detaching.wait == .none);
+            }
             test_context.on_unmask = Race.delete_at_detach;
             ext_funcs.task_delete(Race.handle);
             try expect_equal(2, accounting.deallocations);
@@ -605,10 +613,14 @@ pub fn Core(comptime Chip: type) type {
                     var hptw = false;
                     rtos.make_ready(&receiver, &hptw);
                 }
-                var waiter: rtos.PriorityWaitQueue.Waiter = .{ .task = &receiver, .priority = receiver.priority };
+                var waiter: rtos.PriorityWaitQueue.Waiter = .{ .task = &receiver };
                 rtos.TestScheduler.park(&instance.queue.type_erased.getters, &waiter);
                 try std.testing.expect(rtos.TestScheduler.has_sleepers());
-                try expect(-1, receive_acl_with(&incoming.mbuf, &instance, Fake.copy, Fake.free));
+                {
+                    const isr = rtos.TestScheduler.enter_isr();
+                    defer isr.leave();
+                    try expect(-1, receive_acl_with(&incoming.mbuf, &instance, Fake.copy, Fake.free));
+                }
                 try expect(.ready, receiver.state);
                 try std.testing.expect(!rtos.TestScheduler.has_sleepers());
                 try std.testing.expectError(error.ReceiveOverflow, instance.receive(0));
@@ -707,6 +719,7 @@ pub fn Core(comptime Chip: type) type {
             };
             const task = blob_osi.spawn_task(entry, name, stack, arg, priority, true) orelse return task_create_failed;
 
+            const enabled = rtos.interrupts_enabled();
             const cs = cs_enter();
             defer cs.leave();
             task.ble = .{ .handle = id, .next = self.live_tasks };
@@ -715,13 +728,14 @@ pub fn Core(comptime Chip: type) type {
             out.* = id;
             var hptw = false;
             rtos.make_ready(task, &hptw);
-            if (hptw) rtos.yield_from_cs(.reschedule);
+            rtos.reschedule_if_needed(hptw, enabled);
             // It may already have exited and been reclaimed after scheduling.
             return 1;
         }
 
         fn hook_task_delete(handle: ?*anyopaque) callconv(.c) void {
             require_task();
+            rtos.require_reap_context();
             const self = active orelse return;
             const current = rtos.get_current_task();
             // IDF v6.1.1 FreeRTOS tasks.c interprets null as self-delete.
@@ -732,6 +746,7 @@ pub fn Core(comptime Chip: type) type {
                 var link = &self.live_tasks;
                 while (link.*) |task| : (link = &task.ble.next) {
                     if (task.ble.handle != id) continue;
+                    rtos.require_unowned_task(task);
                     link.* = task.ble.next;
                     if (paint_stack != null and self.blob_task == task) self.blob_task = null;
                     if (task == current) {
@@ -751,6 +766,7 @@ pub fn Core(comptime Chip: type) type {
         }
 
         fn reap_tasks(state: *npl.State) void {
+            rtos.require_reap_context();
             const self: *Controller = @fieldParentPtr("npl_state", state);
             var next = pending: {
                 const cs = cs_enter();
@@ -778,7 +794,7 @@ fn receive_timeout(ms: u32) rtos.Timeout {
 test "H2 BLE controller receive preserves an explicit poll and covers the tick phase" {
     if (!@hasDecl(microzig, "ble_scheduler_test") or @import("../../compatibility.zig").chip != .esp32_h2)
         return error.SkipZigTest;
-    try std.testing.expectEqual(10_000, rtos.Duration.us_per_tick);
+    try std.testing.expectEqual(100, rtos.Duration.tick_hz);
     try std.testing.expectEqual(.non_blocking, receive_timeout(0));
     try std.testing.expectEqual(2, receive_timeout(1).after.to_ticks());
     try std.testing.expectEqual(2, receive_timeout(10).after.to_ticks());

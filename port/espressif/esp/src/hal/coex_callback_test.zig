@@ -75,7 +75,7 @@ pub fn main(init: std.process.Init) !void {
     if (host.bitmap != 5 or host.yield_requests != 1 or diagnostics != 0)
         return error.UnexpectedCallbackEffect;
 
-    if (Duration.us_per_tick != 10_000 or Scheduler.caller_resumes_after_spawn(Scheduler.millisecond_poll))
+    if (Duration.tick_hz != 100 or Scheduler.caller_resumes_after_spawn(Scheduler.millisecond_poll))
         return error.InvalidSlowTickControl;
     if (!Scheduler.caller_resumes_after_spawn(@import("radio/ble/npl.zig").wait_for_next_poll))
         return error.ControllerStartStarved;

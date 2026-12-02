@@ -119,12 +119,18 @@ fn eventq_deinit(h: *Handle) callconv(.c) void {
     h.ptr = null;
 }
 fn eventq_get(h: *Handle, ms: u32) callconv(.c) ?*Handle {
+    if (ms != 0) rtos.require_task_context();
     const q = object(EventQueue, h);
-    // Keep both wrap-count/tick snapshots and the semaphore's relative
-    // timeout resolution under one scheduler critical section.
     const cs = cs_enter();
     defer cs.leave();
-    const deadline = rtos.ResolvedTimeout.init(timeout(ms));
+    return eventq_get_until(q, .init(timeout(ms)), rtos.Semaphore.take_until);
+}
+
+fn eventq_get_until(
+    q: *EventQueue,
+    deadline: rtos.ResolvedTimeout,
+    comptime wait: fn (*rtos.Semaphore, rtos.ResolvedTimeout) rtos.TimeoutError!void,
+) ?*Handle {
     while (true) {
         if (q.head) |ev| {
             q.head = ev.next;
@@ -133,8 +139,19 @@ fn eventq_get(h: *Handle, ms: u32) callconv(.c) ?*Handle {
             ev.queue = null;
             return ev.handle;
         }
-        const remaining = deadline.tick() catch return null;
-        q.wake.take_with_timeout(if (remaining) |d| .{ .after = d } else .never) catch return null;
+        if (deadline == .non_blocking) return null;
+        wait(&q.wake, deadline) catch return null;
+        // The wake may have succeeded before expiry, and time can advance
+        // before the queue retries its predicate.
+        _ = deadline.tick() catch {
+            if (q.head != null) {
+                // This waiter took the notification but leaves its event queued.
+                var hptw = false;
+                q.wake.give_from_isr(&hptw);
+                if (hptw) rtos.yield_from_isr();
+            }
+            return null;
+        };
     }
 }
 
@@ -262,7 +279,10 @@ fn mutex_init(h: *Handle) callconv(.c) c_int {
     return 0;
 }
 fn mutex_deinit(h: *Handle) callconv(.c) c_int {
+    const cs = cs_enter();
+    defer cs.leave();
     const m = optional_object(Mutex, h) orelse return invalid_param;
+    if (!m.base.is_idle()) return bad_mutex;
     active.allocator.destroy(m);
     h.ptr = null;
     return 0;
@@ -670,6 +690,37 @@ fn check_queued_expiry(comptime reset: bool) !void {
     try expect(null, eventq_get(&queue, 0));
 }
 
+test "BLE-only NPL event queue leaves a late event queued after a successful wake" {
+    if (!@hasDecl(microzig, "ble_scheduler_test")) return error.SkipZigTest;
+    const Model = struct {
+        var queue: *EventQueue = undefined;
+        var event: *Event = undefined;
+        var expected: rtos.ResolvedTimeout = undefined;
+
+        fn wait(_: *rtos.Semaphore, deadline: rtos.ResolvedTimeout) rtos.TimeoutError!void {
+            std.debug.assert(deadline == expected);
+            queue.head = event;
+            queue.tail = event;
+            event.queue = queue;
+            rtos.TestScheduler.tick(); // The deadline passes on return from the wait.
+        }
+    };
+    var caller: rtos.Task = .{ .context = undefined, .stack = &.{}, .priority = .lowest };
+    rtos.TestScheduler.init(&caller);
+    var q: EventQueue = .{};
+    var handle: Handle = .{ .ptr = null };
+    var event: Event = .{ .handle = &handle, .callback = no_op_event, .arg = null };
+    Model.queue = &q;
+    Model.event = &event;
+    Model.expected = .after_at(0, .from_ticks(1));
+
+    const cs = cs_enter();
+    defer cs.leave();
+    try std.testing.expectEqual(null, eventq_get_until(&q, Model.expected, Model.wait));
+    try std.testing.expect(q.head == &event and q.tail == &event);
+    try std.testing.expectEqual(&handle, eventq_get_until(&q, .non_blocking, Model.wait).?);
+}
+
 test "BLE-only NPL reset after queued expiry cancels that event" {
     if (!@hasDecl(microzig, "ble_scheduler_test")) return error.SkipZigTest;
     try check_queued_expiry(true);
@@ -684,7 +735,7 @@ test "H2 BLE-only NPL rounds positive delays and waits at 100 Hz" {
     if (!@hasDecl(microzig, "ble_scheduler_test") or callout_allocation != .h2)
         return error.SkipZigTest;
     const expect = std.testing.expectEqual;
-    try expect(10_000, rtos.Duration.us_per_tick);
+    try expect(100, rtos.Duration.tick_hz);
     try expect(.non_blocking, timeout(0));
     try expect(.never, timeout(0xffffffff));
     try expect(0, duration_ms(0).to_ticks());
@@ -786,7 +837,7 @@ test "BLE-only NPL returns the FreeRTOS ABI values on failure" {
     try expect(null, handle.ptr);
 
     var other: rtos.Task = .{ .context = undefined, .stack = &.{}, .priority = .lowest };
-    var mutex: Mutex = .{ .owner = &other, .depth = 1, .base = .{ .locked = &other } };
+    var mutex: Mutex = .{ .owner = &other, .depth = 1, .base = .{ .state = .{ .owner = &other } } };
     handle.ptr = &mutex;
     try expect(6, mutex_pend(&handle, 0));
     try expect(5, mutex_release(&handle));

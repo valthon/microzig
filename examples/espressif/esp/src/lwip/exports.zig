@@ -35,7 +35,7 @@ fn core_lock_held() bool {
     const mutex: *rtos.Mutex = @ptrCast(@alignCast(c.lock_tcpip_core));
     const cs = microzig.interrupt.enter_critical_section();
     defer cs.leave();
-    return mutex.locked == rtos.get_current_task();
+    return mutex.state.owner == rtos.get_current_task();
 }
 
 export fn lwip_rand() u32 {
@@ -69,7 +69,10 @@ export fn sys_mutex_new(ptr: *c.sys_mutex_t) c.err_t {
 }
 
 export fn sys_mutex_free(ptr: *c.sys_mutex_t) void {
+    const cs = microzig.interrupt.enter_critical_section();
+    defer cs.leave();
     const mutex: *rtos.Mutex = @ptrCast(@alignCast(ptr.*));
+    if (!mutex.is_idle()) @panic("cannot free an owned or contended lwIP mutex");
     gpa.destroy(mutex);
 }
 
@@ -240,7 +243,7 @@ test "lwIP core lock belongs to the calling task" {
         extern fn lwip_assert_core_locked() void;
     };
     abi.lwip_assert_core_locked(); // lwip_init runs before the mutex is created.
-    var mutex: rtos.Mutex = .{ .locked = rtos.get_current_task() };
+    var mutex: rtos.Mutex = .{ .state = .{ .owner = rtos.get_current_task() } };
     c.lock_tcpip_core = &mutex;
     defer c.lock_tcpip_core = null;
 

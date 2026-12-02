@@ -93,8 +93,8 @@ fn keep_semaphore(_: Handle) callconv(.c) void {
     // handle. Its boot-lifetime slot must remain initialized and exclusive.
 }
 
-/// The timer slots take the task-owned timer mutex, so an interrupt entry
-/// panics before logging or locking. In IDF v5.5.1 C6 libcoexist.a the only
+/// Scheme timer slots require task context. In IDF v5.5.1 and v6.1.1 C6
+/// libcoexist.a the only
 /// slot loads are in coex_schm_change_phase (disarm +0x7e, arm +0xde), after
 /// its call to coex_schm_lock at +0x14, which takes a task slot (+0x18);
 /// coex_schm_deinit (done +0x10); and coex_schm_init (setfn +0x72), reached
@@ -378,18 +378,16 @@ fn test_exhausted_wifi_shutdown(arena: *std.heap.FixedBufferAllocator, route: *@
         .state = switch (session) {
             0 => .suspended, // blocked waiting for a PP queue message
             1 => .sleep_queue_1, // timed wait across tick rollover
-            else => .ready, // woken but still on the queue until it resumes
+            else => .suspended, // queued before the worker has started processing
         },
     };
     const queue_handle = osi.wifi_create_queue(4, 8) orelse return error.OutOfMemory;
     const slot: *?*osi.QueueWrapper = @ptrCast(@alignCast(queue_handle));
     const getters = &slot.*.?.inner.getters;
-    var waiter: rtos.PriorityWaitQueue.Waiter = .{ .task = worker, .priority = worker.priority };
-    getters.list.append(&waiter.node);
-    worker.active_wait = .{ .queue = getters, .node = &waiter.node };
+    var waiter: rtos.PriorityWaitQueue.Waiter = .{ .task = worker };
+    rtos.TestScheduler.register_waiter(getters, &waiter);
     switch (worker.state) {
         .sleep_queue_1 => Host.scheduler.sleep_queues[1].append(&worker.node),
-        .ready => Host.scheduler.ready_queue.put(worker),
         .suspended => {},
         else => unreachable,
     }

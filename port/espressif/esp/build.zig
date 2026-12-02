@@ -530,24 +530,18 @@ fn portable_radio_hal_source(b: *std.Build) std.Build.LazyPath {
             \\pub fn reserve_phy_priority(task: *Task) void {
             \\    const cs = enter_critical_section();
             \\    defer cs.leave();
-            \\    set_priority(task, phy_priority);
+            \\    set_base_priority(task, phy_priority);
             \\    yield_from_isr();
             \\}
             \\
             \\pub fn change_priority(task: *Task, new_priority: Priority) void {
             \\    require_application_priority(new_priority);
-            \\    set_priority(task, new_priority);
-            \\}
-            \\
-            \\fn set_priority(task: *Task, new_priority: Priority) void {
         },
-        .{ "change_priority(owning_task, current_task.priority);", "set_priority(owning_task, current_task.priority);" },
-        .{ "change_priority(owning_task, prev_priority);", "set_priority(owning_task, prev_priority);" },
         .{
             "    // if there is a higher priority task ready switch to it",
             \\    // Leave expired tasks ready and return to the cache owner.
             \\    // The next tick can dispatch them once flash is accessible.
-            \\    if (cache_off()) return;
+            \\    if (!host_test and cache_off()) return;
             \\
             \\    // if there is a higher priority task ready switch to it
         },
@@ -640,7 +634,7 @@ pub fn build(b: *std.Build) void {
         test_step.dependOn(&h2_layout.step);
 
         const headers = wifi_headers(b, sys, "esp32c6", target);
-        const HostRadios = enum { coex, wifi_disabled, wifi_only, ble_only, h2_ble_only };
+        const HostRadios = enum { coex, portable_phy, wifi_disabled, wifi_only, ble_only, h2_ble_only };
         for (std.enums.values(HostRadios)) |radios| {
             const ble_only = radios == .ble_only or radios == .h2_ble_only;
             const host_microzig = b.createModule(.{
@@ -665,15 +659,20 @@ pub fn build(b: *std.Build) void {
             const unit_tests = b.addTest(.{
                 .name = b.fmt("hal-host-{s}", .{@tagName(radios)}),
                 .root_module = b.createModule(.{
-                    .root_source_file = b.path("src/hal.zig"),
+                    .root_source_file = if (radios == .portable_phy)
+                        portable_radio_hal_source(b).dirname().path(b, "hal.zig")
+                    else
+                        b.path("src/hal.zig"),
                     .target = target,
                     .optimize = optimize,
                 }),
                 .filters = switch (radios) {
                     .coex => &.{},
+                    .portable_phy => &.{"portable PHY exact inheritance"},
                     .wifi_disabled => &.{"public Wi-Fi init validates options before acquiring a session"},
                     .wifi_only => &.{
                         "hal.radio.wifi.test.",
+                        "legacy millisecond and microsecond rearm",
                         "timer worker rescans",
                         "timer worker dispatches",
                         "timer worker stops",
@@ -692,7 +691,7 @@ pub fn build(b: *std.Build) void {
                 .root_source_file = b.path("src/hal/interrupt_encoding.zig"),
             }));
             test_step.dependOn(&b.addRunArtifact(unit_tests).step);
-            if (radios == .wifi_disabled or radios == .ble_only) continue;
+            if (radios == .wifi_disabled or radios == .ble_only or radios == .portable_phy) continue;
 
             // Run expected panics and the debug logging probe in isolated processes.
             const RadioProbe = [2][]const u8;
@@ -709,8 +708,11 @@ pub fn build(b: *std.Build) void {
                 .{ "timer worker cannot release its own final reference", "radio timer worker cannot release its own final reference" },
                 .{ "ISR queue send and yield are silent with OSI debug logging enabled", "" },
             };
-            const probe_filters = b.allocator.alloc([]const u8, probes.len) catch @panic("out of memory");
-            for (probes, probe_filters) |probe, *filter| filter.* = probe[0];
+            const scheduler_probe = "RTOS invalid scheduler entry points panic";
+            const timer_probe = "legacy ISR timer slots reject registration and deletion";
+            const probe_filters = b.allocator.alloc([]const u8, probes.len + @as(usize, if (radios == .coex) 2 else 0)) catch @panic("out of memory");
+            for (probes, probe_filters[0..probes.len]) |probe, *filter| filter.* = probe[0];
+            if (radios == .coex) probe_filters[probes.len..][0..2].* = .{ scheduler_probe, timer_probe };
             const probe_tests = b.addTest(.{
                 .name = b.fmt("radio-probes-{s}", .{@tagName(radios)}),
                 .root_module = unit_tests.root_module,
@@ -722,7 +724,70 @@ pub fn build(b: *std.Build) void {
                 run.addArgs(&case);
                 test_step.dependOn(&run.step);
             }
+            if (radios == .coex) {
+                for ([_][]const u8{ "setfn", "done" }) |call| {
+                    const run = b.addRunArtifact(probe_tests);
+                    run.addArgs(&.{ timer_probe, "radio timer registration and deletion require task context", call });
+                    test_step.dependOn(&run.step);
+                }
+                const Scenario = struct { call: []const u8, states: []const []const u8, message: []const u8 };
+                for ([_]Scenario{
+                    .{ .call = "join", .states = &.{ "running", "reaped", "claimed_wait", "claimed_exit" }, .message = "join: the task is self, reaped or already claimed" },
+                    .{ .call = "detach", .states = &.{ "running", "reaped", "claimed_wait", "claimed_exit" }, .message = "detach_task: the task is reaped, running or joined by another task" },
+                    .{ .call = "free", .states = &.{ "none", "ready", "sleep_queue_0", "suspended", "running", "reaped", "claimed_exit" }, .message = "free_exited_task: the task has not exited or belongs to another joiner" },
+                    .{ .call = "wait_and_free", .states = &.{ "running", "reaped", "claimed_exit" }, .message = "join: the task is self, reaped or already claimed" },
+                    .{ .call = "change_priority", .states = &.{"reaped"}, .message = "change_priority: the task is reaped" },
+                    .{ .call = "signal", .states = &.{ "sleep_queue_0", "suspended" }, .message = "Signal already has a waiter" },
+                }) |scenario| {
+                    for (scenario.states) |state| {
+                        const run = b.addRunArtifact(probe_tests);
+                        run.addArgs(&.{ scheduler_probe, scenario.message, b.fmt("{s}:{s}", .{ scenario.call, state }) });
+                        test_step.dependOn(&run.step);
+                    }
+                }
+                for ([_][]const u8{
+                    "join",       "detach",    "free",   "wait_and_free", "exit",      "sleep",
+                    "mutex",      "semaphore", "signal", "put",           "put_front", "get",
+                    "queue_wait",
+                }) |call| {
+                    const run = b.addRunArtifact(probe_tests);
+                    run.addArgs(&.{ scheduler_probe, "RTOS operation requires task context", b.fmt("{s}:isr", .{call}) });
+                    test_step.dependOn(&run.step);
+                }
+                for ([_][]const u8{ "free", "wait_and_free" }) |call| {
+                    const run = b.addRunArtifact(probe_tests);
+                    run.addArgs(&.{ scheduler_probe, "RTOS reaping requires interrupts enabled", b.fmt("{s}:masked", .{call}) });
+                    test_step.dependOn(&run.step);
+                }
+                for ([_][]const u8{
+                    "detach:owns_mutex",       "exit:owns_mutex",            "detach:owns_claim_blocked",
+                    "detach:owns_claim_ready", "detach:owns_claim_returned", "exit:owns_claim_returned",
+                }) |scenario| {
+                    const run = b.addRunArtifact(probe_tests);
+                    run.addArgs(&.{ scheduler_probe, "RTOS task still owns a mutex or join claim", scenario });
+                    test_step.dependOn(&run.step);
+                }
+            }
         }
+    }
+    for ([_]u32{ 400, 1_000, 2_000, 3_000 }) |tick_hz| {
+        const clock_options = b.addOptions();
+        clock_options.addOption(u32, "tick_hz", tick_hz);
+        const host_microzig = b.createModule(.{
+            .root_source_file = b.path("src/hal/radio/test_rtos_clock.zig"),
+        });
+        host_microzig.addOptions("test-clock-options", clock_options);
+        const scheduler_tests = b.addTest(.{
+            .name = b.fmt("rtos-clock-{d}", .{tick_hz}),
+            .root_module = b.createModule(.{
+                .root_source_file = b.path("src/hal/rtos.zig"),
+                .target = target,
+                .optimize = optimize,
+                .imports = &.{.{ .name = "microzig", .module = host_microzig }},
+            }),
+            .filters = &.{"RTOS public duration conversions"},
+        });
+        test_step.dependOn(&b.addRunArtifact(scheduler_tests).step);
     }
     for ([_][]const u8{
         "src/hal/radio/ieee802154/reference_model.zig",

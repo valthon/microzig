@@ -1,6 +1,7 @@
 //! ESP-IDF v6.1.1 esp_phy/src/phy_common.c runs the BT/802.15.4
 //! temperature, RFPLL and TX-power update from its periodic timer task.
 const std = @import("std");
+const interrupt = @import("microzig").interrupt;
 const rtos = @import("../../rtos.zig");
 const time = @import("../../time.zig");
 const period_us = @import("../phy_modems.zig").track_period_us;
@@ -25,6 +26,7 @@ pub const Tracker = struct {
     }
 
     pub fn deinit(self: *Tracker) void {
+        rtos.require_reap_context();
         {
             self.mutex.lock();
             defer self.mutex.unlock();
@@ -32,7 +34,7 @@ pub const Tracker = struct {
             self.stopping = true;
         }
         self.changed.give();
-        rtos.join_and_free_with_args(self.allocator, self.task, std.meta.ArgsTuple(@TypeOf(run)));
+        rtos.wait_and_free(self.allocator, self.task);
     }
 
     pub fn arm(self: *Tracker) void {
@@ -63,6 +65,13 @@ pub const Tracker = struct {
         return @truncate(time.get_time_since_boot().to_us());
     }
 
+    fn sample_clocks() struct { u48, u64 } {
+        const cs = interrupt.enter_critical_section();
+        defer cs.leave();
+        const tick = rtos.now_ticks();
+        return .{ clock(), tick };
+    }
+
     fn track(self: *Tracker, now: u48) void {
         self.last_track = now;
         phy_param_track_tot(false, true);
@@ -70,22 +79,21 @@ pub const Tracker = struct {
 
     fn run(self: *Tracker) void {
         while (true) {
-            const delay: rtos.Timeout = blk: {
+            const deadline: rtos.ResolvedTimeout = blk: {
                 self.mutex.lock();
                 defer self.mutex.unlock();
                 if (self.stopping) return;
                 const start = self.period_start orelse break :blk .never;
-                const now = clock();
+                const now, const tick = sample_clocks();
                 const elapsed = now -% start;
                 const remaining: u32 = if (elapsed >= period_us) track_now: {
                     self.track(now);
                     self.period_start = now;
                     break :track_now period_us;
                 } else @intCast(period_us - elapsed);
-                const tick = rtos.Duration.us_per_tick;
-                break :blk .{ .after = .from_us(remaining + tick - 1) };
+                break :blk .after_at(tick, .from_us_at_least(remaining));
             };
-            self.changed.take_with_timeout(delay) catch |err| switch (err) {
+            self.changed.take_until(deadline) catch |err| switch (err) {
                 error.Timeout => continue,
             };
         }
