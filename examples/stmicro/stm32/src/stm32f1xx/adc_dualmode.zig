@@ -8,15 +8,15 @@ const stm32 = microzig.hal;
 const rcc = stm32.rcc;
 const gpio = stm32.gpio;
 const dma = stm32.dma;
-const AdvancedADC = stm32.adc.AdvancedADC;
+const Advanced_ADC = stm32.adc.Advanced_ADC;
 const time = stm32.time;
 
 const adc_dma = dma.DMA1_Channel1;
 const uart = stm32.uart.UART.init(.USART1);
 
 const TX = gpio.Pin.from_port(.A, 9);
-const ADC_pin1 = gpio.Pin.from_port(.A, 1);
-const ADC_pin2 = gpio.Pin.from_port(.A, 2);
+const adc_pin1 = gpio.Pin.from_port(.A, 1);
+const adc_pin2 = gpio.Pin.from_port(.A, 2);
 
 pub const panic = microzig.panic;
 
@@ -28,7 +28,7 @@ comptime {
     _ = microzig.export_startup();
 }
 
-const AdcData = packed struct(u32) {
+const ADC_Data = packed struct(u32) {
     adc1: u16,
     adc2: u16,
 };
@@ -51,9 +51,9 @@ pub fn main() !void {
     rcc.enable_clock(.ADC2);
     time.init_timer(.TIM2);
 
-    const adc1 = AdvancedADC.init(.ADC1);
-    const adc2 = AdvancedADC.init(.ADC2);
-    var adc_buf: [2]AdcData = undefined;
+    const adc1 = Advanced_ADC.init(.ADC1);
+    const adc2 = Advanced_ADC.init(.ADC2);
+    var adc_buf: [2]ADC_Data = undefined;
     const dma_channel = adc_dma.get_channel();
 
     dma_channel.apply(.{
@@ -72,8 +72,8 @@ pub fn main() !void {
     dma_channel.start();
 
     TX.set_output_mode(.alternate_function_push_pull, .max_50MHz);
-    ADC_pin1.set_input_mode(.analog);
-    ADC_pin2.set_input_mode(.analog);
+    adc_pin1.set_input_mode(.analog);
+    adc_pin2.set_input_mode(.analog);
 
     try uart.apply_runtime(.{
         .clock_speed = rcc.get_clock(.USART1),

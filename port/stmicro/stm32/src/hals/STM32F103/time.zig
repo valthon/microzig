@@ -8,7 +8,7 @@ const timer = @import("../common/timer_v1.zig");
 const time = microzig.drivers.time;
 
 //timer ctx
-var tim_ctx: ?timer.GPTimer = null;
+var tim_ctx: ?timer.GP_Timer = null;
 var period: u32 = 0;
 var get_time: ?*const fn () time.Absolute = null;
 var deinit_fn: ?*const fn () void = null;
@@ -58,7 +58,7 @@ pub fn init_timer(comptime tim: timer.Instances) void {
     const clk = rcc.get_clock(tim_id);
     rcc.enable_clock(tim_id);
 
-    const gptim = timer.GPTimer.init(tim);
+    const gptim = timer.GP_Timer.init(tim);
     //configure the timer with interrupt on overflow
     gptim.timer_general_config(.{
         .prescaler = @intCast((clk / 1_000_000) - 1), //1uS per tick

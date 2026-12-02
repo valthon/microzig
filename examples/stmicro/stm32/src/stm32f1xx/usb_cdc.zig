@@ -12,7 +12,7 @@ const Duration = microzig.drivers.time.Duration;
 const usb_ll = stm32.usb.usb_ll;
 const descriptor = microzig.core.usb.descriptor;
 
-const EpControl = usb_ll.EpControl;
+const EP_Control = usb_ll.EP_Control;
 
 pub const panic = microzig.panic;
 pub const std_options = microzig.std_options(.{});
@@ -192,15 +192,15 @@ const SerialState = packed struct(u8) {
 
 //=============== USB DATA =================
 var USB_RX_BUFFER: [64]u8 = undefined;
-var CDC_fifo: microzig.utilities.CircularBuffer(u8, 64) = .empty;
+var cdc_fifo: microzig.utilities.CircularBuffer(u8, 64) = .empty;
 var device_addr: ?u7 = null;
 var remain_pkg: ?[]const u8 = null;
 var config: bool = false;
 var reset_generation: u32 = 0;
-var CDC_coding: bool = false;
+var cdc_coding: bool = false;
 var serial_config: Encoding = undefined;
 var serial_state: SerialState = undefined;
-var CDC_send: bool = false;
+var cdc_send: bool = false;
 var line_pkg: [7]u8 = .{ 0x00, 0xC2, 0x01, 0x00, 0x00, 0x00, 0x08 };
 //=============== USB DATA =================
 
@@ -216,7 +216,7 @@ fn get_string(index: usize) []const u8 {
 }
 
 //TODO port USB driver from RPxxxx USB HAL
-fn get_descriptor(setup: []const u8, epc: EpControl) void {
+fn get_descriptor(setup: []const u8, epc: EP_Control) void {
     const descriptor_type = setup[3];
     const descriptor_length: u16 = @as(u16, setup[6]) | (@as(u16, setup[7]) << 8);
 
@@ -238,7 +238,7 @@ fn get_descriptor(setup: []const u8, epc: EpControl) void {
     }
 }
 
-fn set_addr(receive_addr: u7, epc: EpControl) void {
+fn set_addr(receive_addr: u7, epc: EP_Control) void {
     device_addr = receive_addr;
     epc.ZLP(.force_data1) catch unreachable;
 }
@@ -246,10 +246,10 @@ fn set_addr(receive_addr: u7, epc: EpControl) void {
 fn clear_control_transfer() void {
     device_addr = null;
     remain_pkg = null;
-    CDC_coding = false;
+    cdc_coding = false;
 }
 
-fn ep0_setup(epc: EpControl, _: ?*anyopaque) void {
+fn ep0_setup(epc: EP_Control, _: ?*anyopaque) void {
     clear_control_transfer();
     const setup = epc.USB_read(.no_change) catch unreachable;
     if (setup.len != 8) {
@@ -268,7 +268,7 @@ fn ep0_setup(epc: EpControl, _: ?*anyopaque) void {
         //CDC request
         0x20 => {
             epc.set_status(.RX, .Valid, .force_data1) catch unreachable;
-            CDC_coding = true;
+            cdc_coding = true;
         },
         0x21 => {
             epc.USB_send(&line_pkg, .force_data1) catch unreachable;
@@ -283,14 +283,14 @@ fn ep0_setup(epc: EpControl, _: ?*anyopaque) void {
     }
 }
 
-fn ep0_rx(epc: EpControl, _: ?*anyopaque) void {
+fn ep0_rx(epc: EP_Control, _: ?*anyopaque) void {
     const rev = epc.USB_read(.no_change) catch unreachable;
-    if (CDC_coding) {
-        const ep1 = usb_ll.EpControl.EPC1;
+    if (cdc_coding) {
+        const ep1 = usb_ll.EP_Control.EPC1;
         epc.ZLP(.force_data1) catch unreachable;
         ep1.USB_send(&dev_serial_state, .force_data0) catch unreachable;
 
-        CDC_coding = false;
+        cdc_coding = false;
         std.mem.copyForwards(u8, &line_pkg, rev);
         serial_config = Encoding.from_pkg(rev) catch unreachable;
 
@@ -299,7 +299,7 @@ fn ep0_rx(epc: EpControl, _: ?*anyopaque) void {
     //epc.set_status(.RX, .Valid, .force_data0) catch unreachable;
 }
 
-fn ep0_tx(epc: EpControl, _: ?*anyopaque) void {
+fn ep0_tx(epc: EP_Control, _: ?*anyopaque) void {
     if (device_addr) |addr| {
         usb_ll.set_addr(addr);
         device_addr = null;
@@ -318,22 +318,22 @@ fn ep0_tx(epc: EpControl, _: ?*anyopaque) void {
     epc.set_status(.RX, .Valid, .no_change) catch unreachable;
 }
 
-fn ep1_tx(epc: EpControl, _: ?*anyopaque) void {
+fn ep1_tx(epc: EP_Control, _: ?*anyopaque) void {
     //This function is responsible for sending the status of our serial device (CTS and RTS)
     //This example does not use these features, so there is nothing to notify the host.
 
     epc.USB_send(&dev_serial_state, .no_change) catch unreachable;
 }
 
-fn ep2_tx(_: EpControl, _: ?*anyopaque) void {
-    CDC_send = false;
+fn ep2_tx(_: EP_Control, _: ?*anyopaque) void {
+    cdc_send = false;
 }
 
-fn ep3_rx(epc: EpControl, _: ?*anyopaque) void {
+fn ep3_rx(epc: EP_Control, _: ?*anyopaque) void {
     const recv = epc.USB_read(.no_change) catch unreachable;
-    const free_data = CDC_fifo.get_writable_len();
+    const free_data = cdc_fifo.get_writable_len();
     const to_write = @min(recv.len, free_data);
-    CDC_fifo.write_assume_capacity(recv[0..to_write]);
+    cdc_fifo.write_assume_capacity(recv[0..to_write]);
 }
 
 //=============== USB FUNC =================
@@ -400,42 +400,42 @@ fn bus_reset(_: ?*anyopaque) void {
     clear_control_transfer();
     config = false;
     reset_generation +%= 1;
-    CDC_send = false;
-    CDC_fifo.reset();
+    cdc_send = false;
+    cdc_fifo.reset();
     usb_ll.default_reset_handler();
 }
 
-const USB_conf = usb_ll.Config{
+const usb_conf = usb_ll.Config{
     .endpoints = &.{ endpoint0, endpoint1, endpoint2, endpoint3 },
     .RX_buffer = &USB_RX_BUFFER,
     .reset_callback = bus_reset,
 };
 
-const CdcRead = struct {
+const CDC_Read = struct {
     bytes: []const u8,
     generation: u32,
 };
 
-fn start_cdc_write(msg: CdcRead) bool {
+fn start_cdc_write(msg: CDC_Read) bool {
     const cs = microzig.interrupt.enter_critical_section();
     defer cs.leave();
     // A fresh configuration can already be active when the foreground resumes.
     if (!config or msg.generation != reset_generation) return false;
-    CDC_send = true;
-    EpControl.EPC2.USB_send(msg.bytes, .no_change) catch unreachable;
+    cdc_send = true;
+    EP_Control.EPC2.USB_send(msg.bytes, .no_change) catch unreachable;
     return true;
 }
 
-fn CDC_write(msg: CdcRead) void {
+fn CDC_write(msg: CDC_Read) void {
     if (!start_cdc_write(msg)) return;
     while (true) {
         const cs = microzig.interrupt.enter_critical_section();
         defer cs.leave();
-        if (!CDC_send) return;
+        if (!cdc_send) return;
     }
 }
 
-fn CDC_read(buf: []u8, timeout: ?Duration) !CdcRead {
+fn CDC_read(buf: []u8, timeout: ?Duration) !CDC_Read {
     const deadline = microzig.drivers.time.Deadline.init_relative(time.get_time_since_boot(), timeout);
     const generation = blk: {
         const cs = microzig.interrupt.enter_critical_section();
@@ -449,7 +449,7 @@ fn CDC_read(buf: []u8, timeout: ?Duration) !CdcRead {
             defer cs.leave();
             if (!config) return error.NotConfigured;
             if (generation != reset_generation) return error.SessionReset;
-            break :blk CDC_fifo.pop();
+            break :blk cdc_fifo.pop();
         };
         if (byte) |value| {
             buf[index] = value;
@@ -487,10 +487,10 @@ pub fn main() !void {
 
     const led = gpio.Pin.from_port(.B, 2);
     led.set_output_mode(.general_purpose_push_pull, .max_50MHz);
-    CDC_fifo.reset();
+    cdc_fifo.reset();
 
     //NOTE: the stm32f103 does not have an internal 1.5k pull-up resistor for USB, you must add one externally
-    usb_ll.usb_init(USB_conf, Duration.from_ms(25));
+    usb_ll.usb_init(usb_conf, Duration.from_ms(25));
     var recv_byte: [64]u8 = undefined;
     while (true) {
         led.toggle();
@@ -513,72 +513,72 @@ test "CDC retires pending state on SETUP and reset" {
             host.raise_reset();
             usb_irq();
             configure();
-            CDC_fifo.write_assume_capacity("new");
+            cdc_fifo.write_assume_capacity("new");
         }
     };
 
-    try host.start(USB_conf);
+    try host.start(usb_conf);
     defer host.stop();
 
     device_addr = 42;
     remain_pkg = "old descriptor data";
-    CDC_coding = true;
+    cdc_coding = true;
     host.load_ep0(&.{});
     ep0_setup(.EPC0, null);
 
     try std.testing.expectEqual(@as(?u7, null), device_addr);
     try std.testing.expectEqual(@as(?[]const u8, null), remain_pkg);
-    try std.testing.expect(!CDC_coding);
+    try std.testing.expect(!cdc_coding);
 
     // CDC bus reset clears the session and releases the writer.
     usb_ll.set_addr(12);
     device_addr = 42;
     remain_pkg = "old descriptor data";
-    CDC_coding = true;
+    cdc_coding = true;
     config = true;
-    CDC_send = true;
-    try CDC_fifo.write("old");
+    cdc_send = true;
+    try cdc_fifo.write("old");
     var recv_buf: [3]u8 = undefined;
     const old = try CDC_read(&recv_buf, null);
     try std.testing.expectEqualStrings("old", old.bytes);
-    try CDC_fifo.write("old bytes");
+    try cdc_fifo.write("old bytes");
     host.raise_reset();
     usb_irq();
 
     try std.testing.expectEqual(@as(u7, 0), host.address());
     try std.testing.expectEqual(@as(?u7, null), device_addr);
     try std.testing.expectEqual(@as(?[]const u8, null), remain_pkg);
-    try std.testing.expect(!CDC_coding);
+    try std.testing.expect(!cdc_coding);
     try std.testing.expect(!config);
-    try std.testing.expect(!CDC_send);
-    try std.testing.expect(CDC_fifo.is_empty());
+    try std.testing.expect(!cdc_send);
+    try std.testing.expect(cdc_fifo.is_empty());
 
     Interleave.configure();
     try std.testing.expect(config);
     const pma_before = host.pma_words;
     try std.testing.expect(!start_cdc_write(old));
-    try std.testing.expect(!CDC_send);
+    try std.testing.expect(!cdc_send);
     try std.testing.expectEqual(pma_before, host.pma_words);
 
-    try CDC_fifo.write("new");
+    try cdc_fifo.write("new");
     const fresh = try CDC_read(&recv_buf, null);
     try std.testing.expectEqualStrings("new", fresh.bytes);
     try std.testing.expect(start_cdc_write(fresh));
-    try std.testing.expect(CDC_send);
+    try std.testing.expect(cdc_send);
     ep2_tx(.EPC2, null);
 
     // The first section captures the generation. The second dequeues the old byte.
-    try CDC_fifo.write("x");
+    try cdc_fifo.write("x");
     host.interrupt_after_critical_sections(2, Interleave.reset_and_reconfigure);
     var partial: [4]u8 = undefined;
     try std.testing.expectError(error.SessionReset, CDC_read(&partial, .from_us(0)));
     try std.testing.expectEqual(@as(u8, 'x'), partial[0]);
-    try std.testing.expect(!CDC_send);
+    try std.testing.expect(!cdc_send);
     const after_partial = try CDC_read(&recv_buf, .from_us(0));
     try std.testing.expectEqualStrings("new", after_partial.bytes);
 
     // Between the final dequeue and the return, the original generation still owns the byte.
-    try CDC_fifo.write("y");
+    try cdc_fifo.write("y");
     host.interrupt_after_critical_sections(2, Interleave.reset_and_reconfigure);
     var last_byte: [1]u8 = undefined;
     const interrupted = try CDC_read(&last_byte, .from_us(0));
@@ -586,7 +586,7 @@ test "CDC retires pending state on SETUP and reset" {
     try std.testing.expect(config);
     const pma_after_reset = host.pma_words;
     try std.testing.expect(!start_cdc_write(interrupted));
-    try std.testing.expect(!CDC_send);
+    try std.testing.expect(!cdc_send);
     try std.testing.expectEqual(pma_after_reset, host.pma_words);
     const after_final = try CDC_read(&recv_buf, .from_us(0));
     try std.testing.expectEqualStrings("new", after_final.bytes);

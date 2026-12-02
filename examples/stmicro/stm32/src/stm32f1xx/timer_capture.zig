@@ -11,7 +11,7 @@ const microzig = @import("microzig");
 const stm32 = microzig.hal;
 const rcc = stm32.rcc;
 const gpio = stm32.gpio;
-const GPTimer = stm32.timer.GPTimer;
+const GP_Timer = stm32.timer.GP_Timer;
 const time = stm32.time;
 
 //gpios
@@ -35,7 +35,7 @@ pub const microzig_options: microzig.Options = .{
     .overwrite_hal_interrupts = true,
 };
 
-const comp = GPTimer.init(.TIM2);
+const comp = GP_Timer.init(.TIM2);
 
 var global_uptime: i32 = 0;
 var global_downtime: i32 = 0;

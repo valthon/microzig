@@ -16,17 +16,17 @@ const stm32 = microzig.hal;
 const rcc = stm32.rcc;
 const gpio = stm32.gpio;
 const dma = stm32.dma;
-const AdvancedADC = stm32.adc.AdvancedADC;
+const Advanced_ADC = stm32.adc.Advanced_ADC;
 const time = stm32.time;
 
 const adc_dma = dma.DMA1_Channel1;
 const uart = stm32.uart.UART.init(.USART1);
-const adc = AdvancedADC.init(.ADC1);
+const adc = Advanced_ADC.init(.ADC1);
 
 const TX = gpio.Pin.from_port(.A, 9);
-const ADC_pin1 = gpio.Pin.from_port(.A, 1);
-const ADC_pin2 = gpio.Pin.from_port(.A, 2);
-const ADC_pin3 = gpio.Pin.from_port(.A, 3);
+const adc_pin1 = gpio.Pin.from_port(.A, 1);
+const adc_pin2 = gpio.Pin.from_port(.A, 2);
+const adc_pin3 = gpio.Pin.from_port(.A, 3);
 
 pub const panic = microzig.panic;
 
@@ -102,9 +102,9 @@ pub fn main() !void {
 
     // configure adc
     interrupt.enable(.ADC1_2); // enable ADC1 interrupt
-    ADC_pin1.set_input_mode(.analog);
-    ADC_pin2.set_input_mode(.analog);
-    ADC_pin3.set_input_mode(.analog);
+    adc_pin1.set_input_mode(.analog);
+    adc_pin2.set_input_mode(.analog);
+    adc_pin3.set_input_mode(.analog);
 
     // enable ADC and VREF/tempsensor
     adc.enable(true);

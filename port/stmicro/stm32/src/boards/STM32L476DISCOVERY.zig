@@ -4,7 +4,7 @@
 // https://www.st.com/resource/en/user_manual/um1879-discovery-kit-with-stm32l476vg-mcu-stmicroelectronics.pdf
 const microzig = @import("microzig");
 const hal = microzig.hal;
-const LcdRam = hal.lcd.LcdRam;
+const LCD_Data = hal.lcd.LCD_Data;
 const hal_pins = hal.pins;
 
 pub const leds_config = (hal_pins.GlobalConfiguration{
@@ -16,10 +16,10 @@ pub const leds_config = (hal_pins.GlobalConfiguration{
     },
 });
 
-pub const Lcd = struct {
+pub const LCD = struct {
     const hal_lcd = hal.lcd;
 
-    current_ram: LcdRam,
+    current_ram: LCD_Data,
 
     // Rev C have the following segment map to each digit:
     //             5544_4433_-655_11--_--6-_3322_--66_-221 1---
@@ -103,7 +103,7 @@ pub const Lcd = struct {
     // MSB   { G , E , B , M   }
     //       -------------------
     //
-    fn get_digit(digit: usize, val: u16) LcdRam {
+    fn get_digit(digit: usize, val: u16) LCD_Data {
         const shift = SEGMENT_SHIFT[digit];
         const base = @as(u44, val);
         const com3 = (base & 0x1) << shift[3] |
@@ -191,8 +191,8 @@ pub const Lcd = struct {
         }).apply();
     }
 
-    pub fn init() Lcd {
-        Lcd.init_pins();
+    pub fn init() LCD {
+        LCD.init_pins();
         hal_lcd.init_lcd();
         hal_lcd.load_data(.{});
         hal_lcd.enable_lcd();
@@ -216,7 +216,7 @@ pub fn i2c1() !hal.i2c.I2C_Device {
     return try hal.i2c.I2C_Device.init(.I2C1);
 }
 
-pub const uart_logger = hal.uart.UARTLogger(.USART2);
+pub const uart_logger = hal.uart.UART_Logger(.USART2);
 
 pub fn init_log() void {
     _ = (hal.pins.GlobalConfiguration{

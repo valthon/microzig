@@ -366,7 +366,7 @@ inline fn calc_wait_ticks(val: usize) usize {
 pub fn enable_dma(index: enums.DMA_Type) void {
     inline for (@typeInfo(Bus).@"enum".field_names, @typeInfo(Bus).@"enum".field_values) |name, value| {
         if (@backingInt(index) == value) {
-            @field(RCC, chipdetails.DMAENReg).modify_one(name ++ "EN", 1);
+            @field(RCC, chipdetails.dmaen_reg).modify_one(name ++ "EN", 1);
         }
     }
 }
@@ -409,7 +409,7 @@ const details_rcc_f1 = struct {
         APB2,
     };
 
-    const DMAENReg = "AHBENR";
+    const dmaen_reg = "AHBENR";
 
     //TODO: Add STM32F105/7 devices peri
     const prescalerFields: []const util.rccPeripheralField =
@@ -491,7 +491,7 @@ const details_rcc_f4 = struct {
         APB2,
     };
 
-    const DMAENReg = "AHB1ENR";
+    const dmaen_reg = "AHB1ENR";
 
     const prescalerFields: []const util.rccPeripheralField =
         &[_]util.rccPeripheralField{

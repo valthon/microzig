@@ -6,7 +6,7 @@ pub const ASOS = microzig.chip.types.peripherals.bkp_v1.ASOS;
 pub const TPAL = microzig.chip.types.peripherals.bkp_v1.TPAL;
 
 const bkp_addr = @intFromPtr(bkp);
-const BKPData = packed struct(u32) {
+const BKP_Data = packed struct(u32) {
     data: u16,
     padding16: u16 = 0,
 };
@@ -17,8 +17,8 @@ pub const reset = @import("rcc.zig").reset_backup_domain;
 
 /// this data is retained as long as the backup domain is powered. (by VDD or VBAT)
 /// it also can be cleared by the TAMPER pin event.
-pub const BackupData1: *[10]BKPData = @ptrFromInt(bkp_addr + 0x04);
-pub const BackupData2: *[31]BKPData = @ptrFromInt(bkp_addr + 0x40);
+pub const BackupData1: *[10]BKP_Data = @ptrFromInt(bkp_addr + 0x04);
+pub const BackupData2: *[31]BKP_Data = @ptrFromInt(bkp_addr + 0x40);
 
 ///enable/disable the backup domain write protection.
 ///

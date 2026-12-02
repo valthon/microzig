@@ -6,7 +6,7 @@ const microzig = @import("microzig");
 const stm32 = microzig.hal;
 const rcc = stm32.rcc;
 const gpio = stm32.gpio;
-const GPTimer = stm32.timer.GPTimer;
+const GP_Timer = stm32.timer.GP_Timer;
 const time = stm32.time;
 
 //
@@ -17,7 +17,7 @@ const ch3 = gpio.Pin.from_port(.A, 2);
 const ch4 = gpio.Pin.from_port(.A, 3);
 
 //timers
-const pwm = GPTimer.init(.TIM2).into_pwm_mode();
+const pwm = GP_Timer.init(.TIM2).into_pwm_mode();
 pub const panic = microzig.panic;
 
 pub const std_options = microzig.std_options(.{});

@@ -4,27 +4,27 @@ const USB = microzig.chip.peripherals.USB;
 const PMA_BASE: u32 = 0x40006000;
 
 //PMA(u16) <==> CPU(u32)
-const PMA_value = packed struct(u32) {
+const PMA_Value = packed struct(u32) {
     value: u16,
     _reserved: u16 = 0,
 };
 
-const BTABLEDescriptor = extern struct {
-    TX_addr: PMA_value,
-    TX_count: PMA_value,
-    RX_addr: PMA_value,
-    RX_count: PMA_value,
+const BTABLE_Descriptor = extern struct {
+    TX_addr: PMA_Value,
+    TX_count: PMA_Value,
+    RX_addr: PMA_Value,
+    RX_count: PMA_Value,
 };
 
 pub const BlockSize = enum {
     @"2bytes",
     @"32bytes",
 };
-pub const RX_size = struct {
+pub const RX_Size = struct {
     block_size: BlockSize = .@"2bytes",
     block_qtd: usize,
 
-    pub fn calc_rx_size(size: *const RX_size) usize {
+    pub fn calc_rx_size(size: *const RX_Size) usize {
         // RM0008 Rev 21 §23.5.3 (USB_COUNTn_RX): the 32-byte encoding
         // stores one less than the number of blocks.
         return switch (size.block_size) {
@@ -33,13 +33,13 @@ pub const RX_size = struct {
         };
     }
 
-    pub fn to_RXcount(size: *const RX_size) u16 {
-        const SL_bit: u16 = @as(u16, @backingInt(size.block_size)) << 15;
+    pub fn to_RXcount(size: *const RX_Size) u16 {
+        const sl_bit: u16 = @as(u16, @backingInt(size.block_size)) << 15;
         const pkg_qtd: u16 = @as(u16, @intCast(size.block_qtd)) << 10;
-        return SL_bit | pkg_qtd;
+        return sl_bit | pkg_qtd;
     }
 
-    pub fn from_bytes(bytes: usize) RX_size {
+    pub fn from_bytes(bytes: usize) RX_Size {
         if (bytes > 62) {
             return .{ .block_qtd = (bytes - 1) / 32, .block_size = .@"32bytes" };
         }
@@ -49,7 +49,7 @@ pub const RX_size = struct {
 //the memory will be rounded to the nearest number of blocks to the value
 pub const EntryMetadata = struct {
     tx_max_size: usize,
-    rx_max_size: RX_size,
+    rx_max_size: RX_Size,
 };
 
 pub const Config = struct {
@@ -80,7 +80,7 @@ pub const Config = struct {
     }
 };
 
-pub const BTABLEError = error{
+pub const BTABLE_Error = error{
     PMAOverflow,
 };
 
@@ -92,7 +92,7 @@ const pma_words: [*]volatile u32 = if (@import("builtin").is_test and @hasDecl(m
     &microzig.testing_usb.pma_words
 else
     @ptrFromInt(PMA_BASE);
-const BTABLE: *volatile [8]BTABLEDescriptor = @ptrCast(pma_words);
+const BTABLE: *volatile [8]BTABLE_Descriptor = @ptrCast(pma_words);
 
 const BufferDescriptor = struct {
     tx_addr: u16,
@@ -102,7 +102,7 @@ const BufferDescriptor = struct {
 
 pub const Layout = [8]?BufferDescriptor;
 
-pub fn plan_layout(config: Config) BTABLEError!Layout {
+pub fn plan_layout(config: Config) BTABLE_Error!Layout {
     const entries: [8]?EntryMetadata = .{
         config.EP0, config.EP1, config.EP2, config.EP3,
         config.EP4, config.EP5, config.EP6, config.EP7,
@@ -142,7 +142,7 @@ pub inline fn RX_recv_size(EP: usize) usize {
 }
 
 pub fn RX_to_buffer(buffer: []u8, EP: usize) []const u8 {
-    const PMA_buf = BTABLE[EP];
+    const pma_buf = BTABLE[EP];
     const count = RX_recv_size(EP);
     if (count == 0) {
         return buffer[0..0];
@@ -150,7 +150,7 @@ pub fn RX_to_buffer(buffer: []u8, EP: usize) []const u8 {
 
     const len = @min(count, buffer.len);
     const to_read = len / 2;
-    const data = pma_words[PMA_buf.RX_addr.value / 2 ..][0..to_read];
+    const data = pma_words[pma_buf.RX_addr.value / 2 ..][0..to_read];
     const buf_ptr = @as([*]align(1) u16, @ptrCast(buffer.ptr))[0..to_read];
 
     for (data, buf_ptr) |word, *half| {
