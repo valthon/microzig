@@ -551,6 +551,51 @@ pub fn build(b: *std.Build) void {
     flash_reservation_tests.root_module.addAnonymousImport("flash_test_partition_table", .{ .root_source_file = flash_table_file });
     test_step.dependOn(&b.addRunArtifact(flash_reservation_tests).step);
 
+    // The BLE controller calls the NPL, mempool and hook callbacks from its IRAM code. Check
+    // that one C6 BLE, one C6 Wi-Fi + BLE and one H2 BLE image keep them, their tables and
+    // everything they reach in RAM. ReleaseSmall only: Debug and ReleaseSafe add safety
+    // panics whose messages are in flash.
+    const ble_ram_step = b.step("test-ble-ram", "Check BLE images for controller callbacks that reach flash");
+    const ble_ram_checker = b.addExecutable(.{
+        .name = "check-ble-ram-callbacks",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/check_ble_ram_callbacks.zig"),
+            .target = b.graph.host,
+        }),
+    });
+    // Linked fixtures with the same tables: the check must pass the clean one and reject each
+    // way of reaching flash.
+    const Case = @import("src/ble_ram_fixture/case.zig").Case;
+    const fixture_target = b.resolveTargetQuery(.{
+        .cpu_arch = .riscv32,
+        .cpu_model = .{ .explicit = &std.Target.riscv.cpu.generic_rv32 },
+        .cpu_features_add = std.Target.riscv.featureSet(&.{ .a, .c, .m }),
+        .os_tag = .freestanding,
+    });
+    for (std.enums.values(Case)) |case| {
+        const options = b.addOptions();
+        options.addOption(Case, "case", case);
+        const fixture = b.addExecutable(.{
+            .name = b.fmt("ble-ram-fixture-{t}", .{case}),
+            .root_module = b.createModule(.{
+                .root_source_file = b.path("src/ble_ram_fixture/fixture.zig"),
+                .target = fixture_target,
+                .optimize = .ReleaseSmall,
+                .strip = false,
+            }),
+        });
+        fixture.root_module.addOptions("fixture_options", options);
+        fixture.entry = .disabled;
+        fixture.link_emit_relocs = true;
+        fixture.setLinkerScript(b.path("src/ble_ram_fixture/fixture.ld"));
+        const run = b.addRunArtifact(ble_ram_checker);
+        run.addFileArg(fixture.getEmittedBin());
+        run.expectExitCode(if (case == .clean) 0 else 1);
+        test_step.dependOn(&run.step);
+        ble_ram_step.dependOn(&run.step);
+    }
+
+    var ble_ram_images: usize = 0;
     for (examples) |example| {
         // If we specify example, only select the ones that match
         if (maybe_example) |selected_example|
@@ -607,6 +652,22 @@ pub fn build(b: *std.Build) void {
                 check.addFileArg(fw.exe.getEmittedBin());
                 b.step("test-phy-i2c-link", "Check the C3 Wi-Fi ELF for strong PHY bus hooks").dependOn(&check.step);
                 test_step.dependOn(&check.step);
+            }
+
+            const ble_ram_image = switch (target_enum) {
+                .esp32_c6 => std.mem.eql(u8, example.name, "ble_scan") or
+                    std.mem.eql(u8, example.name, "selftest_coex_wifi_ble"),
+                .esp32_h2 => std.mem.eql(u8, example.name, "selftest_ble_hci"),
+                else => false,
+            };
+            if (ble_ram_image and optimize == .small) {
+                ble_ram_images += 1;
+                fw.exe.root_module.strip = false;
+                fw.exe.link_emit_relocs = true;
+                const check = b.addRunArtifact(ble_ram_checker);
+                check.addFileArg(fw.exe.getEmittedBin());
+                ble_ram_step.dependOn(&check.step);
+                b.getInstallStep().dependOn(&check.step);
             }
 
             if (std.mem.endsWith(u8, example.name, "kv_store_reset")) {
@@ -769,6 +830,13 @@ pub fn build(b: *std.Build) void {
             // For debugging, we also always install the firmware as an ELF file
             mb.install_firmware(fw, .{ .format = .elf });
         }
+    }
+
+    // The standalone step must check firmware, not only the fixtures.
+    if (optimize != .small) {
+        ble_ram_step.dependOn(&b.addFail("test-ble-ram checks firmware only with -Doptimize=ReleaseSmall").step);
+    } else if (ble_ram_images == 0) {
+        ble_ram_step.dependOn(&b.addFail("test-ble-ram: -Dexample selected none of the checked BLE images").step);
     }
 
     for (board_examples) |example| {
