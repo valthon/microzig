@@ -400,6 +400,7 @@ pub fn build(b: *std.Build) void {
         .{ .name = "selftest_ieee802154_backoff", .file = "src/selftest_ieee802154_backoff.zig", .chips = &.{ .esp32_c6, .esp32_h2 }, .xiao_board = true, .antenna_option = true, .portable_ieee802154 = true, .features = .{ .image_boot_only = true } },
         .{ .name = "bench_close", .file = "src/bench_close.zig", .chips = &.{ .esp32_c6, .esp32_h2 }, .xiao_board = true, .antenna_option = true, .portable_ieee802154 = true, .features = .{ .image_boot_only = true } },
         .{ .name = "bench_turnaround", .file = "src/bench_turnaround.zig", .chips = &.{ .esp32_c6, .esp32_h2 }, .xiao_board = true, .antenna_option = true, .portable_ieee802154 = true, .features = .{ .image_boot_only = true } },
+        .{ .name = "coex_154_peer", .file = "src/coex_154_peer.zig", .chips = &.{.esp32_h2}, .portable_ieee802154 = true, .features = .{ .image_boot_only = true } },
         .{ .name = "bench_ramp", .file = "src/bench_ramp.zig", .chips = &.{ .esp32_c6, .esp32_h2 }, .xiao_board = true, .antenna_option = true, .portable_ieee802154 = true, .features = .{ .image_boot_only = true } },
         .{ .name = "bench_cca_ed", .file = "src/bench_cca_ed.zig", .chips = &.{ .esp32_c6, .esp32_h2 }, .xiao_board = true, .antenna_option = true, .portable_ieee802154 = true, .features = .{ .image_boot_only = true } },
         .{ .name = "bench_watchdog", .file = "src/bench_watchdog.zig", .chips = &.{ .esp32_c6, .esp32_h2 }, .xiao_board = true, .antenna_option = true, .portable_ieee802154 = true, .features = .{ .image_boot_only = true } },
@@ -533,6 +534,7 @@ pub fn build(b: *std.Build) void {
         .{ .name = "ble_peripheral", .file = "src/ble_peripheral.zig", .prefix = "xiao_esp32_c6", .target = mb.ports.esp.boards.seeedstudio.xiao_esp32_c6, .ble_options = true },
         .{ .name = "ble_central", .file = "src/ble_central.zig", .prefix = "xiao_esp32_c6", .target = mb.ports.esp.boards.seeedstudio.xiao_esp32_c6, .ble_options = true },
         .{ .name = "selftest_coex_ble_peer", .file = "src/selftest_coex_ble_peer.zig", .prefix = "xiao_esp32_c6", .target = mb.ports.esp.boards.seeedstudio.xiao_esp32_c6, .antenna_option = true },
+        .{ .name = "coex_ble_central", .file = "src/coex_ble_central.zig", .prefix = "xiao_esp32_c6", .target = mb.ports.esp.boards.seeedstudio.xiao_esp32_c6, .antenna_option = true },
     };
 
     const flash_table_writes = b.addWriteFiles();

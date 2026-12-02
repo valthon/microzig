@@ -4,8 +4,9 @@ const microzig = @import("microzig");
 const compatibility = @import("compatibility.zig");
 const ble_enabled = microzig.options.hal.ble;
 const reset = if (@import("builtin").is_test and ble_enabled) Fake.reset_chip else @import("radio/ble.zig").reset;
-// nrfxlib v3.4.2, sdc_soc.h, SDC_PPI_CHANNELS_USED_MASK for nRF52.
-const reserved_channels: u32 = 0xfffe_0000;
+// Reserved in a BLE image: 17–31, nrfxlib v3.4.2 sdc_soc.h SDC_PPI_CHANNELS_USED_MASK for
+// nRF52. With IEEE 802.15.4 as well, 14–16 are the 802.15.4 driver's (README, PPI).
+const reserved_channels: u32 = if (ble_enabled and microzig.options.hal.ieee802154) 0xffff_c000 else 0xfffe_0000;
 const Regs = microzig.chip.types.peripherals.PPI;
 
 fn regs() *volatile Regs {

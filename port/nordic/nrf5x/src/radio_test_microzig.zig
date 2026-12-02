@@ -3,7 +3,9 @@
 const std = @import("std");
 
 pub const config = .{ .chip_name = "nrf52840" };
-pub const options = .{ .hal = .{ .ieee802154 = true, .ble = false } };
+const coex = @import("radio_test_options").coex;
+const mpsl = @import("fake_mpsl");
+pub const options = .{ .hal = .{ .ieee802154 = true, .ble = coex } };
 pub const drivers = struct {
     pub const base = struct {
         pub const IEEE802154_Radio = @import("radio_interface");
@@ -16,7 +18,8 @@ pub const chip = struct {
         pub const RADIO = &radio;
         pub const CLOCK = &clock;
         pub const TEMP = &temperature;
-        pub const TIMER0: *volatile regs.TIMER0 = undefined;
+        pub const TIMER0 = &slot_timer;
+        pub const PPI = &ppi;
         pub const TIMER1: *volatile regs.TIMER0 = undefined;
         pub const TIMER2: *volatile regs.TIMER0 = undefined;
         pub const TIMER3 = &timer;
@@ -32,6 +35,8 @@ var radio: regs.RADIO = std.mem.zeroes(regs.RADIO);
 var clock: regs.CLOCK = std.mem.zeroes(regs.CLOCK);
 var temperature: regs.TEMP = std.mem.zeroes(regs.TEMP);
 var timer: regs.TIMER0 = std.mem.zeroes(regs.TIMER0);
+var slot_timer: regs.TIMER0 = std.mem.zeroes(regs.TIMER0);
+var ppi: regs.PPI = std.mem.zeroes(regs.PPI);
 var rtc: regs.RTC0 = std.mem.zeroes(regs.RTC0);
 var rng: regs.RNG = std.mem.zeroes(regs.RNG);
 var ficr: regs.FICR = std.mem.zeroes(regs.FICR);
@@ -85,13 +90,36 @@ pub const mmio = struct {
                 return @bitCast(raw);
             }
 
+            pub fn modify_one(self: *volatile Self, comptime field: []const u8, value: @FieldType(Packed, field)) void {
+                var next = self.read();
+                @field(next, field) = value;
+                self.write(next);
+            }
+
             pub fn write(self: *volatile Self, value: Packed) void {
                 self.write_raw(@bitCast(value));
             }
 
             pub fn write_raw(self: *volatile Self, value: Int) void {
                 const address = @intFromPtr(self);
+                if (coex) {
+                    if (address == @intFromPtr(&slot_timer.TASKS_CAPTURE[3])) {
+                        slot_timer.CC[3].raw = fx.tick -% fx.slot_origin;
+                        Fixture.run_hook(&fx.on_slot_capture);
+                        if (fx.slot_capture_step != 0) Fixture.advance(fx.tick +% fx.slot_capture_step);
+                    }
+                    if (address == @intFromPtr(&slot_timer.CC[2])) {
+                        fx.kick_writes += 1;
+                        Fixture.run_hook(&fx.on_kick_write);
+                        if (fx.miss_kick_compare) {
+                            fx.miss_kick_compare = false;
+                            Fixture.advance(fx.slot_origin +% value);
+                        }
+                    }
+                    if (address == @intFromPtr(&ppi.CHENCLR)) ppi.CHEN.raw &= ~value;
+                }
                 if (address == @intFromPtr(&radio.SHORTS)) Fixture.run_hook(&fx.before_shorts_write);
+                if (address == @intFromPtr(&timer.CC[1])) Fixture.run_hook(&fx.before_deadline_compare_write);
                 const previous = self.raw;
                 self.raw = value;
                 Fixture.register_write(address, value, previous);
@@ -105,6 +133,7 @@ pub const interrupt = struct {
     const CriticalSection = struct {
         pub fn leave(_: CriticalSection) void {
             fx.mask_depth -= 1;
+            if (coex and fx.mask_depth == 0) Fixture.run_hook(&fx.on_unmask);
         }
     };
 
@@ -124,12 +153,17 @@ pub const cpu = struct {
     pub const interrupt = struct {
         pub fn set_priority(_: Interrupt, _: enum { highest }) void {}
 
+        pub fn globally_enabled() bool {
+            return fx.mask_depth == 0;
+        }
+
         pub fn enable(line: Interrupt) void {
             fx.enabled[@backingInt(line)] = true;
         }
 
         pub fn disable(line: Interrupt) void {
             fx.enabled[@backingInt(line)] = false;
+            if (coex and line == .TIMER3) Fixture.run_hook(&fx.on_timer_irq_disable);
         }
 
         pub fn set_pending(line: Interrupt) void {
@@ -143,6 +177,59 @@ pub const cpu = struct {
 };
 
 pub const hal = struct {
+    pub const time = struct {
+        pub fn get_rtc_ticks() u24 {
+            return rtc.COUNTER.read().COUNTER;
+        }
+
+        pub fn get_time_since_boot() struct {
+            pub fn to_us(_: @This()) u64 {
+                return fx.boot_us_base + fx.tick;
+            }
+        } {
+            return .{};
+        }
+    };
+    pub const ble = struct {
+        pub fn coex_lfclk_is_rc() bool {
+            return false;
+        }
+
+        pub fn coex_reset_chip() noreturn {
+            if (@import("builtin").os.tag == .linux)
+                if (mpsl.fake.reset_exit_code) |code| std.os.linux.exit(code);
+            @panic("test fixture observed chip reset");
+        }
+
+        pub fn coex_random_bytes(out: *[8]u8) error{ NotInitialized, Timeout }!void {
+            if (!mpsl.fake.initialized) return error.NotInitialized;
+            if (fx.entropy_unavailable) return error.Timeout;
+            @memset(out, 1);
+        }
+
+        pub fn coex_hfclk_request() error{ NotInitialized, HfclkUnavailable }!void {
+            if (mpsl.fake.hfclk_error) |err| return err;
+            Fixture.run_hook(&mpsl.fake.hfclk_hook);
+            mpsl.fake.hfclk_users += 1;
+        }
+
+        pub fn hfclk_release() error{NotInitialized}!void {
+            mpsl.fake.hfclk_users -= 1;
+        }
+
+        pub fn temperature() error{NotInitialized}!i32 {
+            return 100;
+        }
+
+        pub fn service() void {
+            Fixture.run_hook(&fx.on_ble_service);
+            if (mpsl.fake.queued_signal) |kind| {
+                mpsl.fake.queued_signal = null;
+                _ = mpsl.signal(kind);
+            }
+            // The foreground pump invokes coex_service after processing signals.
+        }
+    };
     pub const temp = struct {
         pub fn init() void {}
     };
@@ -189,10 +276,19 @@ pub var fx: Fixture = .{};
 
 pub const Fixture = struct {
     const Producer = enum { none, packet_rx, packet_tx, cca, ed };
-    const HeldLatch = enum { address, end, phyend, disabled };
+    const HeldLatch = enum { address, end, phyend, disabled, edend, ccaidle, ccabusy };
     const Capture = struct { cc: u3, route: u5, tick: u32 };
 
     producer: Producer = .none,
+    slot_origin: u32 = 0,
+    slot_timer_running: bool = false,
+    on_timer_irq_disable: ?*const fn () void = null,
+    on_unmask: ?*const fn () void = null,
+    miss_kick_compare: bool = false,
+    kick_writes: u32 = 0,
+    on_kick_write: ?*const fn () void = null,
+    slot_capture_step: u32 = 0,
+    on_slot_capture: ?*const fn () void = null,
     held: std.EnumSet(HeldLatch) = .empty,
     unseen: std.EnumSet(HeldLatch) = .empty,
     disable_completed_at: ?u32 = null,
@@ -245,6 +341,7 @@ pub const Fixture = struct {
     lose_disabled_event: bool = false,
     defer_shortcut_disabled: bool = false,
     shortcut_disable_pending: bool = false,
+    before_deadline_compare_write: ?*const fn () void = null,
     expire_on_compare_arm: ?u32 = null,
     tick_on_ack_compare_arm: ?u32 = null,
     capture_count: usize = 0,
@@ -266,6 +363,9 @@ pub const Fixture = struct {
     cca_starts: usize = 0,
     ed_starts: usize = 0,
     disables: usize = 0,
+    on_ble_service: ?*const fn () void = null,
+    boot_us_base: u64 = 0,
+    entropy_unavailable: bool = false,
     rssi_samples: bool = true,
     on_rssi_start: ?*const fn () void = null,
     rssistart_writes: usize = 0,
@@ -277,6 +377,8 @@ pub const Fixture = struct {
         clock = std.mem.zeroes(regs.CLOCK);
         temperature = std.mem.zeroes(regs.TEMP);
         timer = std.mem.zeroes(regs.TIMER0);
+        slot_timer = std.mem.zeroes(regs.TIMER0);
+        ppi = std.mem.zeroes(regs.PPI);
         rtc = std.mem.zeroes(regs.RTC0);
         rng = std.mem.zeroes(regs.RNG);
         ficr = std.mem.zeroes(regs.FICR);
@@ -297,9 +399,22 @@ pub const Fixture = struct {
                 }
             }
             const i = next orelse break;
-            fx.tick = from +% distance;
+            move_clock(from +% distance);
             serviced |= @as(u6, 1) << @intCast(i);
             raise(&timer.EVENTS_COMPARE[i]);
+        }
+        move_clock(tick);
+    }
+
+    fn move_clock(tick: u32) void {
+        if (coex and fx.slot_timer_running) {
+            // TIMER0 latches an equality match regardless of its IRQ mask.
+            const elapsed = tick -% fx.tick;
+            for (slot_timer.CC[0..4], 0..) |*compare, cc| {
+                const distance = (fx.slot_origin +% compare.raw) -% fx.tick;
+                if (distance != 0 and distance <= elapsed)
+                    slot_timer.EVENTS_COMPARE[cc].raw = 1;
+            }
         }
         fx.tick = tick;
     }
@@ -310,6 +425,11 @@ pub const Fixture = struct {
         sample_irq_lines();
         if (!fx.pending[index]) return false;
         fx.pending[index] = false;
+        const previous_handler = if (coex) mpsl.fake.handler else false;
+        if (coex) mpsl.fake.handler = true;
+        defer if (coex) {
+            mpsl.fake.handler = previous_handler;
+        };
         handler();
         return true;
     }
@@ -327,6 +447,8 @@ pub const Fixture = struct {
             if (radio.INTENSET.raw & (1 << @bitOffsetOf(Mask, source)) != 0 and
                 @field(radio, "EVENTS_" ++ source).raw != 0) return true;
         }
+        if (coex and radio.INTENSET.raw & (1 << @bitOffsetOf(Mask, "BCMATCH")) != 0)
+            return radio.EVENTS_BCMATCH.raw != 0;
         return false;
     }
 
@@ -395,6 +517,9 @@ pub const Fixture = struct {
         if (address == @intFromPtr(&radio.EVENTS_END)) return .end;
         if (address == @intFromPtr(&radio.EVENTS_PHYEND)) return .phyend;
         if (address == @intFromPtr(&radio.EVENTS_DISABLED)) return .disabled;
+        if (address == @intFromPtr(&radio.EVENTS_EDEND)) return .edend;
+        if (address == @intFromPtr(&radio.EVENTS_CCAIDLE)) return .ccaidle;
+        if (address == @intFromPtr(&radio.EVENTS_CCABUSY)) return .ccabusy;
         return null;
     }
 
@@ -567,6 +692,20 @@ pub const Fixture = struct {
         if (!fx.lose_disabled_event) raise(&radio.EVENTS_DISABLED);
     }
 
+    pub fn prepare_fake_slot() void {
+        slot_timer = std.mem.zeroes(regs.TIMER0);
+        slot_timer.BITMODE.write(.{ .BITMODE = .@"32Bit" });
+        fx.slot_origin = fx.tick;
+        fx.slot_timer_running = true;
+    }
+
+    pub fn advance_to_slot_compare(cc: u2) void {
+        std.debug.assert(slot_timer.INTENSET.raw & (@as(u32, 1) << (16 + @as(u5, cc))) != 0);
+        const deadline = fx.slot_origin +% slot_timer.CC[cc].raw;
+        if (@as(i32, @bitCast(deadline -% fx.tick)) > 0) advance(deadline);
+        std.debug.assert(slot_timer.EVENTS_COMPARE[cc].raw != 0);
+    }
+
     fn register_write(address: usize, value: u32, previous: u32) void {
         if (address == @intFromPtr(&radio.SHORTS) and fx.shorts_stuck) radio.SHORTS.raw = previous;
         if (address == @intFromPtr(&radio.PACKETPTR)) {
@@ -574,7 +713,7 @@ pub const Fixture = struct {
             if (value != 0) run_hook(&fx.on_packetptr_install) else run_hook(&fx.on_packetptr_clear);
         }
         if (address == @intFromPtr(&radio.FREQUENCY)) fx.frequency_writes += 1;
-        inline for (.{ &radio, &timer, &temperature, &rng }) |peripheral| {
+        inline for (.{ &radio, &timer, &slot_timer, &temperature, &rng }) |peripheral| {
             if (address == @intFromPtr(&peripheral.INTENSET)) {
                 peripheral.INTENSET.raw |= previous;
                 sample_irq_lines();
@@ -693,7 +832,11 @@ pub const Fixture = struct {
                 callback();
             }
         }
-        if (address == @intFromPtr(&timer.TASKS_CLEAR)) fx.tick = 0;
+        if (address == @intFromPtr(&timer.TASKS_CLEAR)) {
+            fx.boot_us_base += fx.tick;
+            fx.slot_origin -%= fx.tick;
+            fx.tick = 0;
+        }
         if (address == @intFromPtr(&timer.TASKS_START)) fx.timer_running = true;
         if (address == @intFromPtr(&timer.TASKS_STOP)) {
             fx.timer_stops += 1;

@@ -12,8 +12,8 @@ becomes the host for both chips. The nRF glue is an HCI transport with a command
 MPSL plumbing (vectors, priorities, clocks, low-priority service) and a static memory pool.
 
 It does not implement a link layer, run the SDC on any chip but the nRF52840, write internal flash
-while MPSL runs, use extended advertising, or (in the first implementation) run BLE and the 802.15.4
-driver in one image; the coexistence design is under its own heading below.
+while MPSL runs, use extended advertising, or use timed TX and RX for IEEE 802.15.4. See [coexistence](nrf-ble-ieee802154-coex.md) for
+images with both radios.
 
 The SDC and MPSL are `LicenseRef-Nordic-5-Clause`: Nordic ICs only, no reverse engineering. The glue
 is written from the public headers and integration notes of `sdk-nrfxlib` v3.4.2 (`mpsl/doc/mpsl.rst`,
@@ -46,7 +46,7 @@ The layout as implemented; a change to a name here changes this doc in the same 
 | `port/nordic/nrf5x/src/hal/radio/ble/p256_job.zig` | Pure: the sliced, constant-time P-256 scalar multiplication built on `std.crypto.ecc.P256`'s public declarations, with host tests against `P256.mul` (P-256 is sliced). |
 | `port/nordic/nrf5x/src/hal/time.zig:time_ready`, `read_unchecked` | `time_ready` is pure: whether a `hal.time` call may proceed, from the BLE option and whether the RTC has started; the panic below is its false branch. `get_time_since_boot`, through which every public `hal.time` call reads the clock, checks it and then calls `read_unchecked`, the HAL-internal reader without the check, which the SWI5 handler uses (Execution context). |
 | `port/nordic/nrf5x/src/hal/rng.zig` | `fill` is a compile error in a BLE image: the RNG belongs to `entropy.zig` (Resource ownership). |
-| `port/nordic/nrf5x/src/hal/radio/ieee802154.zig` | A compile error when `hal.ble` is also set, until coexistence lands (Resource ownership). |
+| `port/nordic/nrf5x/src/hal/radio/ieee802154.zig` | Uses one MPSL timeslot session when both radios are selected. Foreground `Ble.service` pumps the session. |
 | `port/nordic/nrf5x/build.zig:with_ble` | Build-time opt-in: derives a target whose HAL imports the translated SDC/MPSL headers and links the libraries. |
 | `scripts/image_compare.sh` | Builds every non-radio nRF and ESP example at two commits and compares image hashes (Off means unchanged). |
 | `examples/nordic/nrf5x/src/selftest/ble.zig` | The nRF BLE self-test for the XIAO nRF52840 Sense advertises and accepts a connection, scans for and connects to a peer, and reports the measurements listed under Evidence. It reports the `provider_aes_vectors` check separately from `provider_draws`. Its link is the undefined-symbol gate. Built from `examples/nordic/nrf5x/build.zig` on a `with_ble` target. |
@@ -762,13 +762,13 @@ This is the Zig form of nrf-mpsl's `Peripherals` ownership struct.
 | RTC0 | MPSL | `hal.time` moves to RTC1 and stops configuring LFCLK. |
 | RTC1 | `hal.time` | `hal.rtc.Rtc` has no `.rtc1`. |
 | TIMER0 | MPSL | `hal.timer.Timer` has no `.timer0`. |
-| RADIO | MPSL, or a timeslot owner | `hal.ieee802154` together with `hal.ble` is a compile error until coexistence lands. |
-| CLOCK, POWER_CLOCK | MPSL | `clocks.hfxo.*` and `clocks.lfclk.*` are compile errors. `usbd` requests the crystal with `hal.ble.hfclk_request()`, which calls `mpsl_clock_hfclk_src_request` (the non-deprecated form, `mpsl_clock.h`), and waits by polling `mpsl_clock_hfclk_src_is_running` with `service` in the loop, as nrf-mpsl does (`hfclk.rs`), for at most 14 ms (ten times the 1400 µs worst-case ramp, `mpsl_clock.h`); a negative return from the request or the deadline is `error.HfclkUnavailable` to `usbd`. The deadline is checked between `service` calls and a call in flight finishes, so the wait is bounded by 14 ms plus one `service` call (which can include a `rand_poll` wait). [usb-device.md](usb-device.md) gains this rule in the same PR; without BLE its "start HFXO before polling" rule is unchanged. |
-| TEMP | MPSL | `hal.temp` is a compile error. `hal.ble.temperature()` calls `mpsl_temperature_get`, which takes about 50 µs (`mpsl_temp.h`). |
+| RADIO | MPSL, or a timeslot owner | MPSL owns the vector. With both options set, it forwards RADIO events to the IEEE 802.15.4 driver during its timeslot. |
+| CLOCK, POWER_CLOCK | MPSL | `clocks.hfxo.*` and `clocks.lfclk.*` are compile errors. `usbd` requests the crystal with `hal.ble.hfclk_request()`, which calls `mpsl_clock_hfclk_src_request` (the non-deprecated form, `mpsl_clock.h`), and waits by polling `mpsl_clock_hfclk_src_is_running` with `service` in the loop, as nrf-mpsl does (`hfclk.rs`), for at most 14 ms (ten times the 1400 µs worst-case ramp, `mpsl_clock.h`); a negative return from the request or the deadline is `error.HfclkUnavailable` to `usbd`. The coexistence driver holds its own counted request while enabled. The deadline is checked between `service` calls and a call in flight finishes, so the wait is bounded by 14 ms plus one `service` call (which can include a `rand_poll` wait). [usb-device.md](usb-device.md) gains this rule in the same PR; without BLE its "start HFXO before polling" rule is unchanged. |
+| TEMP | MPSL | `hal.temp` is a compile error. `hal.ble.temperature()` calls `mpsl_temperature_get`, which takes about 50 µs (`mpsl_temp.h`). The coexistence driver samples through this function from foreground service. |
 | ECB | MPSL | The host's AES blocks run on it through `mpsl_ecb_block_encrypt_extended`, the access `mpsl.rst` lists for ECB (`mpsl_ecb.h`). `sdc_soc.h` restricts NRF_ECB to "the provided APIs" while the SDC is enabled but provides none in this release; that `mpsl_ecb.h` is the permitted one is an inference (AES through the provider). The vector resets; whether the MPSL call leaves an ECB interrupt pending is unpublished, and only the bench runs with MPSL running speak to it (Vectors). |
 | CCM, AAR | SDC | Not exposed by the HAL; stays that way. |
 | NVMC | SDC | `hal.nvmc` write and erase are compile errors (nrf-mpsl routes flash through timeslots, `flash.rs`). |
-| PPI 17–31 | SDC (19, 30 and 31 also MPSL) | `ppi.Channel` operations refuse 17–31. `ppi.Group.set_channels` refuses masks with bits 17–31. |
+| PPI 17–31 | SDC (19, 30 and 31 also MPSL) | `ppi.Channel` operations refuse 17–31. `ppi.Group.set_channels` refuses masks with bits 17–31. A coexistence image also reserves 14–16 for the IEEE 802.15.4 driver. |
 | SWI5/EGU5 | MPSL low-priority signal | Not exposed by the HAL; the vector is taken. |
 | RNG | `entropy.zig` | `hal.rng` is a compile error. The RNG interrupt (priority 2) fills a pool with bias-corrected bytes and stops the RNG at full; `rand_poll` and the SMP provider take from it, restart it, and wait up to a deadline for bytes the pool lacks (Entropy pool). Zephyr's nRF entropy driver works the same way (`drivers/entropy/entropy_nrf5.c`, ISR-filled pools). |
 
@@ -2189,30 +2189,17 @@ forward every vtable function, `encrypt_fn` included: the gate's `measured_crypt
 
 ## Coexistence with the 802.15.4 driver
 
-This is not in the first implementation: `hal.ble` with `hal.ieee802154` is a compile error. BLE
-plus 802.15.4 is likewise a compile error on the ESP32-C6 without its coex scheduler
-([interrupts.md](interrupts.md)). The design that removes the error gets its own review before
-code:
+The [coexistence design](nrf-ble-ieee802154-coex.md) specifies setup, timing, and resource
+ownership. Enable both options to share RADIO through one MPSL session. TIMER3 runs at priority
+1 and MPSL uses priority 0. Applications in a coexistence image use priorities 2–7.
+`hal.ble.random_bytes(out)` draws from the controller entropy pool in thread mode and returns
+`NotInitialized` before MPSL starts or `Timeout` when the pool cannot supply the draw.
 
-- **MPSL arbitrates the radio.** The 802.15.4 driver opens a timeslot session
-  (`mpsl_timeslot_session_open`) and touches RADIO only between `MPSL_TIMESLOT_SIGNAL_START` and the
-  end of the granted slot. RADIO interrupts reach it as `MPSL_TIMESLOT_SIGNAL_RADIO` through MPSL's
-  vector (`timeslot.rst`). It extends slots for continuous receive, and after a block or cancel it
-  re-requests *earliest possible*: the pattern `timeslot.rst` gives for an always-on listener.
-- **Its conflicts with the reserved list move:**
-  - PPI 17–19 move below 17.
-  - The direct HFCLK start becomes the slot's crystal guarantee
-    (`MPSL_TIMESLOT_HFCLK_CFG_XTAL_GUARANTEED`).
-  - TEMP sampling becomes `mpsl_temperature_get`.
-  - RTC0 reads move to the `hal.time` RTC.
-  - TIMER3 stays the driver's, at a priority below 0. Slot-bound deadlines use MPSL's TIMER0, which
-    the slot owner gets for the slot (`timeslot.rst`, "Ending a timeslot in time").
-- **The slot end is a new deadline phase** in the driver's tables. RX that cannot finish reports
-  `aborted`, and TX starts only if its airtime and ACK wait fit the slot. This changes the phase,
-  event and timing tables in [ieee802154.md](ieee802154.md).
 
-Nordic's own multiprotocol 802.15.4 service layer is a closed library under the same licence, so it
-is not prior art we can read. The public timeslot API is.
+The driver requests the crystal through the counted BLE clock API while enabled and
+samples TEMP from `Ble.service`. Its PPI routes use channels 14–16. The
+[IEEE 802.15.4 design](ieee802154.md) describes the portable operations, and the coexistence
+design records the slot deadlines, callbacks, and preemption outcomes.
 
 ## Prior art
 
@@ -2402,7 +2389,6 @@ injections), so a test cannot pass with its interleaving skipped.
 - Keeping a fault site across the reset needs a no-init RAM region, which the linker does not have
   yet.
 - Low-power waiting needs a deadline wake in `hal.time`; the transport polls until then.
-- 802.15.4 coexistence, as above, needs its own reviewed table changes.
 - A Hardware Error that leaves no command credit leaves the host unable to send Reset; the
   recovery below HCI on ESP (a controller restart) is not specified here (Host operation
   ownership, Hardware Error).

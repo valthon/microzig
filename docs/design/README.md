@@ -73,6 +73,7 @@ Sections, in order (leave out a section that does not apply; never leave a headi
 | [Base driver interfaces](base-interfaces.md) | portable driver contracts, HAL adapters and consumers |
 | [nRF52840 IEEE 802.15.4 radio](ieee802154.md) | portable 802.15.4 interface and nRF52840 driver |
 | [nRF52840 Bluetooth LE](nrf-ble.md) | SoftDevice Controller glue, MPSL ownership, shared BLE host |
+| [nRF52840 Bluetooth LE and IEEE 802.15.4 coexistence](nrf-ble-ieee802154-coex.md) | MPSL timeslots for the 802.15.4 driver, resource moves, preemption outcomes (design) |
 | [ESP shared registers and the SYSTIMER counter read](esp-shared-registers.md) | atomic updates of multi-owner ESP registers, bounded counter snapshot |
 | [Key-value flash store](kv-store.md) | power-loss-safe store on raw flash, flash backends per port |
 | [ESP32-C6/H2 IEEE 802.15.4 radio](esp-ieee802154.md) | portable radio implementation design, ESP MAC backend and harness |

@@ -24,6 +24,10 @@ objcopy=$(command -v "${LLVM_OBJCOPY:-llvm-objcopy}") || fail "llvm-objcopy not 
 
 # Patterns match installed image stems. ESP names carry a chip or board prefix.
 declare -Ar excluded=(
+    ["^xiao_nrf52840_sense_coex$"]='nRF BLE and IEEE 802.15.4 coexistence example'
+    ["^xiao_nrf52840_sense_selftest_coex$"]='nRF coexistence bench self-test'
+    ["(^|_)coex_154_peer$"]='IEEE 802.15.4 peer for the nRF coexistence bench'
+    ["(^|_)coex_ble_central$"]='BLE central for the nRF coexistence bench'
     ["^xiao_nrf52840_sense_selftest_ieee802154$"]='IEEE 802.15.4 radio self-test'
     ["^xiao_nrf52840_sense_selftest_ieee802154_passive$"]='IEEE 802.15.4 passive radio self-test'
     ["^xiao_nrf52840_sense_selftest_p256$"]='BLE P-256 crypto self-test'
@@ -75,7 +79,7 @@ export TMPDIR=$scratch
 
 build_suite() {
     local side=$1 suite=$2 prefix=$scratch/$1/$2 firmware=$scratch/$1/$2/firmware
-    local file image stem pattern digest
+    local file image stem pattern digest optional
 
     cd -- "$checkout/examples/$suite"
     if ! "$zig" build -Doptimize=ReleaseSmall --prefix "$prefix"; then
@@ -98,13 +102,18 @@ build_suite() {
         else
             digest=$(sha256sum < "$file")
         fi
+        optional=0
         for pattern in "${!excluded[@]}"; do
             if [[ "$stem" =~ $pattern ]]; then
+                if [[ ${IMAGE_COMPARE_RADIO:-0} == 1 ]]; then
+                    optional=1
+                    break
+                fi
                 printf 'SKIP %s %q (%s)\n' "$side" "$image" "${excluded[$pattern]}"
                 continue 2
             fi
         done
-        printf '%q\t%s\n' "$image" "${digest%% *}" >> "$scratch/$side.hashes"
+        printf '%q\t%s\t%s\n' "$image" "${digest%% *}" "$optional" >> "$scratch/$side.hashes"
     done
 }
 
@@ -124,10 +133,13 @@ build_commit BASE "$base"
 build_commit HEAD "$head"
 
 awk -F '\t' '
-    FILENAME == ARGV[1] { base[$1] = $2; next }
-    { head[$1] = $2 }
+    FILENAME == ARGV[1] { base[$1] = $2; optional[$1] = $3; next }
+    { head[$1] = $2; optional[$1] = $3 }
     END {
         for (image in base) {
+            # An image BASE builds and HEAD does not is always a failure, radio images
+            # included, so a deleted or renamed target cannot pass. Only a new radio
+            # image (HEAD without a BASE counterpart) may be skipped, below.
             if (!(image in head)) {
                 print "MISSING HEAD", image
                 failed = 1
@@ -143,8 +155,11 @@ awk -F '\t' '
         }
         for (image in head) {
             if (!(image in base)) {
-                print "MISSING BASE", image
-                failed = 1
+                if (optional[image]) print "SKIP HEAD", image, "(no BASE counterpart)"
+                else {
+                    print "MISSING BASE", image
+                    failed = 1
+                }
             }
         }
         if (!compared) {

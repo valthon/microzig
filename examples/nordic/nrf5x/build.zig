@@ -7,6 +7,7 @@ const MicroBuild = microzig.MicroBuild(.{
 
 pub fn build(b: *std.Build) void {
     const optimize = b.standardOptimizeOption(.{});
+    const coex_154_only = b.option(bool, "coex-154-only", "Build the coexistence traffic workload with only IEEE 802.15.4") orelse false;
     const maybe_example = b.option([]const u8, "example", "only build matching examples");
 
     const radio_interface = b.createModule(.{
@@ -26,6 +27,11 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
     }) });
     test_step.dependOn(&b.addRunArtifact(gate_tests).step);
+    const coex_checks = b.addTest(.{ .root_module = b.createModule(.{
+        .root_source_file = b.path("src/selftest/coex_evidence.zig"),
+        .target = b.graph.host,
+    }) });
+    test_step.dependOn(&b.addRunArtifact(coex_checks).step);
 
     const mz_dep = b.dependency("microzig", .{});
     const mb = MicroBuild.init(b, mz_dep) orelse return;
@@ -124,6 +130,13 @@ pub fn build(b: *std.Build) void {
         .{ .target = xiao_nrf52840_sense, .name = "xiao_nrf52840_sense_selftest_ieee802154_passive", .file = "src/selftest/ieee802154_passive.zig" },
         .{ .target = xiao_nrf52840_sense, .name = "xiao_nrf52840_sense_selftest_p256", .file = "src/selftest/p256.zig" },
         .{ .target = xiao_nrf52840_sense, .name = "xiao_nrf52840_sense_selftest_ble", .file = "src/selftest/ble.zig", .with_ble = true },
+        .{ .target = xiao_nrf52840_sense, .name = "xiao_nrf52840_sense_coex", .file = "src/coex.zig", .with_ble = true },
+        .{
+            .target = xiao_nrf52840_sense,
+            .name = if (coex_154_only) "xiao_nrf52840_sense_selftest_coex_154_only" else "xiao_nrf52840_sense_selftest_coex",
+            .file = "src/selftest/coex.zig",
+            .with_ble = !coex_154_only,
+        },
         .{ .target = xiao_nrf52840_sense, .name = "xiao_nrf52840_sense_selftest_ble_gate", .file = "src/selftest/ble_gate.zig", .with_ble = true },
     };
 
@@ -144,6 +157,11 @@ pub fn build(b: *std.Build) void {
             .root_source_file = b.path(example.file),
         });
 
+        if (std.mem.eql(u8, example.file, "src/selftest/coex.zig")) {
+            const options = b.addOptions();
+            options.addOption(bool, "ieee802154_only", coex_154_only);
+            fw.exe.root_module.addOptions("coex_options", options);
+        }
         if (std.mem.endsWith(u8, example.name, "kv_store_reset")) {
             fw.exe.root_module.addImport("kv_store_reset_workload", b.createModule(.{
                 .root_source_file = b.dependency("example_support", .{}).path("kv_store_reset_workload.zig"),
@@ -218,7 +236,6 @@ const OwnershipCase = enum {
     lfclk_calibrate,
     lfclk_set_source,
     lfclk_get_source,
-    ieee802154_init,
     ieee802154_config_type,
     ieee802154_cca_mode,
     ieee802154_error,
@@ -227,7 +244,6 @@ const OwnershipCase = enum {
     ieee802154_configure,
     ieee802154_interface,
     ieee802154_radio_interrupt,
-    ieee802154_timer_interrupt,
     time_init,
     time_start_ble,
     timer0,
@@ -267,16 +283,14 @@ fn add_ble_ownership_tests(
             .lfclk_calibrate => "hal.clocks.lfclk.calibrate is unavailable with hal.ble",
             .lfclk_set_source => "hal.clocks.lfclk.set_source is unavailable with hal.ble",
             .lfclk_get_source => "hal.clocks.lfclk.get_source is unavailable with hal.ble",
-            .ieee802154_init => "hal.ieee802154.Radio.init is unavailable with hal.ble",
-            .ieee802154_config_type => "hal.ieee802154.Config is unavailable with hal.ble",
-            .ieee802154_cca_mode => "hal.ieee802154.CcaMode is unavailable with hal.ble",
-            .ieee802154_error => "hal.ieee802154.Error is unavailable with hal.ble",
-            .ieee802154_ed_level => "hal.ieee802154.ed_level is unavailable with hal.ble",
-            .ieee802154_deinit => "hal.ieee802154.Radio.deinit is unavailable with hal.ble",
-            .ieee802154_configure => "hal.ieee802154.Radio.configure is unavailable with hal.ble",
-            .ieee802154_interface => "hal.ieee802154.Radio.ieee802154_radio is unavailable with hal.ble",
+            .ieee802154_config_type => "has no member named 'Config'",
+            .ieee802154_cca_mode => "has no member named 'CcaMode'",
+            .ieee802154_error => "has no member named 'Error'",
+            .ieee802154_ed_level => "has no member named 'ed_level'",
+            .ieee802154_deinit => "has no member named 'Radio'",
+            .ieee802154_configure => "has no member named 'Radio'",
+            .ieee802154_interface => "has no member named 'Radio'",
             .ieee802154_radio_interrupt => "hal.ieee802154.radio_interrupt is unavailable with hal.ble",
-            .ieee802154_timer_interrupt => "hal.ieee802154.timer_interrupt is unavailable with hal.ble",
             .time_init => "has no member named 'init'",
             .time_start_ble => "has no member named 'start_ble'",
             .timer0 => "has no member named 'timer0'",

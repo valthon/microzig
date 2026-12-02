@@ -7,7 +7,7 @@ pub const microzig_options: microzig.Options = .{
     .hal = .{
         .ble = true,
         .ieee802154 = switch (case) {
-            .ieee802154_init, .ieee802154_radio_interrupt, .ieee802154_timer_interrupt => true,
+            .ieee802154_radio_interrupt => true,
             else => false,
         },
     },
@@ -24,7 +24,7 @@ comptime {
         std.debug.assert(!@hasDecl(hal.time, "read_unchecked"));
         std.debug.assert(!@hasDecl(hal.time, "rtc_interrupt"));
         @export(&check_ppi, .{ .name = "check_ppi" });
-        @export(&check_radio_queue, .{ .name = "check_radio_queue" });
+        std.debug.assert(!@hasDecl(hal.ieee802154, "Radio"));
     }
     if (case == .linked) {
         microzig.export_startup();
@@ -46,10 +46,6 @@ fn check_ppi(index: u32, channels: u32) callconv(.c) void {
     const channel: hal.ppi.Channel = @fromBackingInt(@as(u5, @truncate(index)));
     channel.enable();
     hal.ppi.Group.group0.set_channels(channels);
-}
-
-fn check_radio_queue(radio: *hal.ieee802154.Radio) callconv(.c) usize {
-    return radio.queued_event_count();
 }
 
 var ble: hal.ble.Ble = .{};
@@ -98,10 +94,6 @@ pub fn main() void {
         .lfclk_calibrate => hal.clocks.lfclk.calibrate(),
         .lfclk_set_source => hal.clocks.lfclk.set_source(.RC),
         .lfclk_get_source => _ = hal.clocks.lfclk.get_source(),
-        .ieee802154_init => {
-            var radio: hal.ieee802154.Radio = undefined;
-            radio.init(.{}) catch unreachable;
-        },
         .ieee802154_config_type => _ = hal.ieee802154.Config,
         .ieee802154_cca_mode => _ = hal.ieee802154.CcaMode,
         .ieee802154_error => _ = hal.ieee802154.Error,
@@ -119,7 +111,6 @@ pub fn main() void {
             _ = radio.ieee802154_radio();
         },
         .ieee802154_radio_interrupt => hal.ieee802154.radio_interrupt(),
-        .ieee802154_timer_interrupt => hal.ieee802154.timer_interrupt(),
         .time_init => hal.time.init(),
         .time_start_ble => hal.time.start_ble() catch unreachable,
         .timer0 => _ = hal.timer.Timer.timer0,
