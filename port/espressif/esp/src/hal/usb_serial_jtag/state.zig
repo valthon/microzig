@@ -83,7 +83,7 @@ test "unconfirmed delivery remains an upper bound; confirmed reports preserve ne
 }
 
 test "deadline recheck accepts a packet drained during preemption" {
-    const Io = struct {
+    const IO = struct {
         reads: usize = 0,
         drained: bool,
         released: bool = false,
@@ -98,10 +98,10 @@ test "deadline recheck accepts a packet drained during preemption" {
             self.released = true;
         }
     };
-    var drained: Io = .{ .drained = true };
+    var drained: IO = .{ .drained = true };
     try wait_for_tx(&drained);
     try std.testing.expect(!drained.released);
-    var stalled: Io = .{ .drained = false };
+    var stalled: IO = .{ .drained = false };
     try std.testing.expectError(error.Timeout, wait_for_tx(&stalled));
     try std.testing.expect(stalled.released);
 }

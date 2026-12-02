@@ -415,14 +415,14 @@ pub const SPI = enum(u2) {
         self.read_fifo(&read_iter, read_buffer.len);
     }
 
-    pub const DmaBuffers = struct {
+    pub const DMA_Buffers = struct {
         tx: ?[]const u8 = null,
         rx: ?[]u8 = null,
         tx_descriptors: []gdma.Descriptor = &.{},
         rx_descriptors: []gdma.Descriptor = &.{},
     };
 
-    pub const DmaError = gdma.Error || error{ InvalidLength, OverlappingMemory, Timeout, Busy, SpiFault, ShortRead };
+    pub const DMA_Error = gdma.Error || error{ InvalidLength, OverlappingMemory, Timeout, Busy, SpiFault, ShortRead };
 
     /// Single 1-bit transaction, at most 32768 bytes (C3 §27.5.6.1,
     /// §27.5.8.3–4; C6 §28.5.6.1, §28.5.8.3–4). TX/RX lengths must match
@@ -431,7 +431,7 @@ pub const SPI = enum(u2) {
     /// once with gdma.init(). All buffers/descriptors must be disjoint SRAM.
     /// No buffer access survives return, including timeout. On a hardware error
     /// SPI2 is reset: call apply() again before using either the CPU or DMA API.
-    pub fn transfer_dma_blocking(self: SPI, buffers: DmaBuffers, timeout: mtime.Duration) DmaError!void {
+    pub fn transfer_dma_blocking(self: SPI, buffers: DMA_Buffers, timeout: mtime.Duration) DMA_Error!void {
         const tx = buffers.tx;
         const rx = buffers.rx;
         const len = if (tx) |b| b.len else if (rx) |b| b.len else return error.InvalidLength;

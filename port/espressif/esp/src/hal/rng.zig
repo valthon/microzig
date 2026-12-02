@@ -23,7 +23,7 @@ const shared = @import("shared-registers");
 /// With H2 BLE enabled, the caller yields and retries if the controller keeps winning the spacing wait.
 /// C3 TRM v1.4 §24.3 caps reads at 1 MHz.
 pub fn random_u32() u32 {
-    if (compatibility.chip == .esp32_h2) return random_h2(H2Sampler{});
+    if (compatibility.chip == .esp32_h2) return random_h2(H2_Sampler{});
 
     const cs = microzig.interrupt.enter_critical_section();
     defer cs.leave();
@@ -75,7 +75,7 @@ pub fn random_u32() u32 {
     return peripherals.RNG.DATA;
 }
 
-const H2Sample = struct {
+const H2_Sample = struct {
     // SYSTIMER has 52 bits at 16 ticks/us. Use its native rollover in microseconds.
     at: u48,
     clock_generation: u32,
@@ -108,8 +108,8 @@ fn random_h2(sampler: anytype) u32 {
     if (@hasDecl(root, "h2_rng_selftest_ticket"))
         root.h2_rng_selftest_ticket(tickets.is_served(ticket));
     while (!tickets.is_served(ticket)) sampler.wait_for_turn();
-    if (comptime @TypeOf(sampler) == H2Sampler and shared_with_ble())
-        return sample_h2_with_hook(sampler, &H2Sampler.last) catch @panic("H2 RNG: sampling timed out");
+    if (comptime @TypeOf(sampler) == H2_Sampler and shared_with_ble())
+        return sample_h2_with_hook(sampler, &H2_Sampler.last) catch @panic("H2 RNG: sampling timed out");
     return sample_h2(sampler);
 }
 
@@ -154,41 +154,41 @@ fn sample_h2(sampler: anytype) u32 {
     return value;
 }
 
-const H2Sampler = struct {
+const H2_Sampler = struct {
     var tickets: SampleTickets = .{};
     // All H2 RNG APIs use this history. BLE images need tick precision
     // to share it between the task sampler and the interrupt hook.
-    var last: if (shared_with_ble()) ?SharedSample else ?H2Sample = null;
+    var last: if (shared_with_ble()) ?SharedSample else ?H2_Sample = null;
 
-    fn ticket_queue(_: H2Sampler) *SampleTickets {
+    fn ticket_queue(_: H2_Sampler) *SampleTickets {
         return &tickets;
     }
 
-    fn wait_for_turn(_: H2Sampler) void {
+    fn wait_for_turn(_: H2_Sampler) void {
         // Without a scheduler there is only one foreground caller. Sleep
         // rather than reschedule so even a lower-priority owner can run.
         std.debug.assert(rtos.is_initialized());
         rtos.sleep(.from_ticks(1));
     }
 
-    fn yield_after_contention(_: H2Sampler) void {
+    fn yield_after_contention(_: H2_Sampler) void {
         // Before scheduler initialization the foreground retries with interrupts enabled.
         if (rtos.is_initialized()) rtos.sleep(.from_ticks(1));
     }
 
-    fn last_sample(_: H2Sampler) ?H2Sample {
+    fn last_sample(_: H2_Sampler) ?H2_Sample {
         return last;
     }
 
-    fn publish_sample(_: H2Sampler, sample_time: H2Sample) void {
+    fn publish_sample(_: H2_Sampler, sample_time: H2_Sample) void {
         last = sample_time;
     }
 
-    fn enter_critical_section(_: H2Sampler) microzig.interrupt.CriticalSection {
+    fn enter_critical_section(_: H2_Sampler) microzig.interrupt.CriticalSection {
         return microzig.interrupt.enter_critical_section();
     }
 
-    fn enable_clocks(_: H2Sampler) bool {
+    fn enable_clocks(_: H2_Sampler) bool {
         // ESP-IDF v6.1.1 esp_hal_clock/esp32h2/include/hal/clk_tree_ll.h
         // powers RC_FAST through the PMU. lp_clkrst_reg.h defines the gates.
         const gates = peripherals.LP_CLKRST.LP_CLK_PO_EN.read();
@@ -203,11 +203,11 @@ const H2Sampler = struct {
         return true;
     }
 
-    fn clock_generation(_: H2Sampler) u32 {
+    fn clock_generation(_: H2_Sampler) u32 {
         return h2_clocks.bus_clock_generation();
     }
 
-    fn apb_hz(_: H2Sampler) u32 {
+    fn apb_hz(_: H2_Sampler) u32 {
         return if (h2_clocks.read_frequencies()) |freq|
             freq.apb_clk_freq
         else
@@ -215,30 +215,30 @@ const H2Sampler = struct {
             1_000_000;
     }
 
-    fn now_us(_: H2Sampler) u48 {
+    fn now_us(_: H2_Sampler) u48 {
         const ticks = systimer.Unit.unit0.try_read() catch @panic("H2 RNG: SYSTIMER snapshot timed out");
         return @intCast(ticks / systimer.ticks_per_us());
     }
 
     // Inline: the BLE controller's random hook runs in RAM (`random_u32_spaced`). Only BLE
     // images use these two.
-    inline fn now_ticks(_: H2Sampler) error{Timeout}!u52 {
+    inline fn now_ticks(_: H2_Sampler) error{Timeout}!u52 {
         return systimer.Unit.unit0.try_read_resident();
     }
 
-    fn spacing_timeouts(_: H2Sampler) u32 {
+    fn spacing_timeouts(_: H2_Sampler) u32 {
         return controller_spacing_timeouts;
     }
 
-    inline fn wait_ticks(_: H2Sampler, start: u52, ticks: u32) error{Timeout}!void {
+    inline fn wait_ticks(_: H2_Sampler, start: u52, ticks: u32) error{Timeout}!void {
         return systimer.Unit.unit0.wait_ticks_resident(start, ticks);
     }
 
-    fn wait_spacing(sampler: H2Sampler, start: u48, duration: u32) void {
+    fn wait_spacing(sampler: H2_Sampler, start: u48, duration: u32) void {
         while (sampler.now_us() -% start < duration) {}
     }
 
-    fn sample(_: H2Sampler) u32 {
+    fn sample(_: H2_Sampler) u32 {
         // lpperi_reg.h LPPERI_REG_OFFSET selects the data register by
         // LP_PERI date. The original SVD address reads RNG_CFG on ECO5.
         if (peripherals.LP_PERI.DATE.read().LPPERI_DATE >= 0x2308030)
@@ -276,7 +276,7 @@ const SamplingModel = struct {
     periodic_ticket: ?u32 = null,
     periodic_sample: ?u32 = null,
     sleeps: u32 = 0,
-    last: ?H2Sample = null,
+    last: ?H2_Sample = null,
     clocks_running: bool = false,
     frequency: u32 = 32_000_000,
     generation: u32 = 0,
@@ -351,11 +351,11 @@ const SamplingModel = struct {
         model.advance_to(@max(wake, model.now));
     }
 
-    fn last_sample(model: *Self) ?H2Sample {
+    fn last_sample(model: *Self) ?H2_Sample {
         return model.last;
     }
 
-    fn publish_sample(model: *Self, value: H2Sample) void {
+    fn publish_sample(model: *Self, value: H2_Sample) void {
         std.debug.assert(model.masked_since != null);
         model.advance_by(3); // Timestamp and clock generation stores.
         model.last = value;
@@ -518,12 +518,12 @@ fn spacing_ticks(apb_hz: u32) u32 {
 /// A hardware timing failure supplies no key material.
 pub fn ble_random_u32() error{Timeout}!u32 {
     if (comptime !shared_with_ble()) @compileError("the H2 BLE task RNG requires an ESP32-H2 BLE image");
-    const sampler = H2Sampler{};
+    const sampler = H2_Sampler{};
     const tickets = sampler.ticket_queue();
     const ticket = tickets.take();
     defer tickets.release(ticket);
     while (!tickets.is_served(ticket)) sampler.wait_for_turn();
-    return sample_h2_with_hook(sampler, &H2Sampler.last);
+    return sample_h2_with_hook(sampler, &H2_Sampler.last);
 }
 
 pub fn c6_ble_random_u32() error{Timeout}!u32 {
@@ -546,7 +546,7 @@ pub fn ble_spacing_timeouts() u32 {
 pub fn random_u32_spaced() linksection(".ram_text") u32 {
     if (compatibility.chip != .esp32_h2) return sample_c6_ble(true);
     if (comptime !shared_with_ble()) @compileError("the H2 spaced RNG hook requires BLE");
-    return sample_spaced_h2(H2Sampler{}, &H2Sampler.last, @import("clocks/esp32_h2_ble.zig").apb_frequency(), &controller_spacing_timeouts);
+    return sample_spaced_h2(H2_Sampler{}, &H2_Sampler.last, @import("clocks/esp32_h2_ble.zig").apb_frequency(), &controller_spacing_timeouts);
 }
 
 fn sample_c6_ble(comptime controller_hook: bool) linksection(".ram_text") if (controller_hook) u32 else error{Timeout}!u32 {

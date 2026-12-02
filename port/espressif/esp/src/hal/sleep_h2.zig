@@ -11,7 +11,7 @@ const clock = @import("clocks/sleep_h2.zig");
 const setup = @import("pmu_h2.zig");
 const analog = @import("pmu_analog_h2.zig");
 const rom = @import("rom.zig").functions;
-const Guard = @import("wdt.zig").H2SleepGuard;
+const Guard = @import("wdt.zig").H2_SleepGuard;
 
 // ESP32-H2 TRM v1.2 Table 11.4-1 and IDF v6.1.1 pmu_bit_defs.h.
 const ext1_bit: u31 = 1 << 1;
@@ -19,16 +19,16 @@ const gpio_bit: u31 = 1 << 2;
 const timer_bit: u31 = 1 << 4;
 const ext1_phys_mask: u32 = 0x7f00;
 
-pub const GpioWake = struct { pin: u5, level: u1 };
+pub const GPIO_Wake = struct { pin: u5, level: u1 };
 /// Physical GPIO numbers 8–14. Set a level bit for active-high.
 pub const Ext1Wake = struct { pins: u32, levels: u32 };
 pub const Config = struct {
     timer_ticks: ?u48 = null,
     /// Single EXT1 pad. Mutually exclusive with ext1.
-    gpio: ?GpioWake = null,
+    gpio: ?GPIO_Wake = null,
     ext1: ?Ext1Wake = null,
     /// Bank-wide digital GPIO wake in light sleep only. Borrows one pin.
-    digital_gpio: ?GpioWake = null,
+    digital_gpio: ?GPIO_Wake = null,
     bench: ?Bench = null,
     diagnostics: ?*Diagnostics = null,
 };
@@ -362,7 +362,7 @@ const PadState = struct {
 const Pads = struct {
     channels: u8 = 0,
     levels: u8 = 0,
-    gpio: ?GpioWake = null,
+    gpio: ?GPIO_Wake = null,
 
     fn validate(config: Config, deep: bool) Error!Pads {
         const ext = aon.EXT_WAKEUP_CNTL.read();

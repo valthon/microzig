@@ -12,20 +12,20 @@ const clocks = microzig.hal.clocks;
 
 pub const xtal_clk_freq: u32 = 40_000_000;
 
-pub const CpuClockSource = union(enum) {
+pub const CPU_ClockSource = union(enum) {
     pub const PllClock = struct {
         pub const PllFreq = enum {
             @"320mhz",
             @"480mhz",
         };
 
-        pub const CpuFreq = enum {
+        pub const CPU_Freq = enum {
             @"80mhz",
             @"160mhz",
         };
 
         pll_freq: PllFreq,
-        cpu_freq: CpuFreq,
+        cpu_freq: CPU_Freq,
     };
 
     pll_clk: PllClock,
@@ -37,14 +37,14 @@ pub const Config = struct {
     /// Default clock config.
     pub const default: Config = .init_comptime(80_000_000);
 
-    cpu_clk_source: CpuClockSource,
+    cpu_clk_source: CPU_ClockSource,
 
     cpu_clk_freq: u32,
     apb_clk_freq: u32,
 
     /// Initializes a clock config for this cpu frequency.
     pub fn init(cpu_clk_freq: u32) clocks.Error!Config {
-        const cpu_clk_source: CpuClockSource = if (cpu_clk_freq <= xtal_clk_freq and cpu_clk_freq != 0) blk: {
+        const cpu_clk_source: CPU_ClockSource = if (cpu_clk_freq <= xtal_clk_freq and cpu_clk_freq != 0) blk: {
             const div: u10 = @intCast(xtal_clk_freq / cpu_clk_freq);
             const real_freq: u32 = (xtal_clk_freq + div / 2) / div;
 
@@ -81,7 +81,7 @@ pub const Config = struct {
     }
 
     /// Initializes a clock config from a cpu clock source.
-    pub fn init_from_cpu_clock_source(cpu_clk_source: CpuClockSource) Config {
+    pub fn init_from_cpu_clock_source(cpu_clk_source: CPU_ClockSource) Config {
         // ESP32-C3 TRM v1.4, Table 6.2-2: both PLL frequencies support 80/160 MHz.
         const cpu_clk_freq: u32 = switch (cpu_clk_source) {
             .pll_clk => |pll_clk| switch (pll_clk.cpu_freq) {
@@ -124,7 +124,7 @@ pub const Config = struct {
     }
 };
 
-fn switch_to_pll(pll_freq: CpuClockSource.PllClock.CpuFreq) void {
+fn switch_to_pll(pll_freq: CPU_ClockSource.PllClock.CPU_Freq) void {
     SYSTEM.SYSCLK_CONF.modify(.{
         .PRE_DIV_CNT = 0,
         .SOC_CLK_SEL = 1,
@@ -171,7 +171,7 @@ fn bbpll_enable() void {
     });
 }
 
-fn bbpll_configure(pll_freq: CpuClockSource.PllClock.PllFreq) void {
+fn bbpll_configure(pll_freq: CPU_ClockSource.PllClock.PllFreq) void {
     SYSTEM.CPU_PER_CONF.modify(.{
         .PLL_FREQ_SEL = @as(u1, switch (pll_freq) {
             .@"320mhz" => 0,

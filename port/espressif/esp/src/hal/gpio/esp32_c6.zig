@@ -238,7 +238,7 @@ pub fn assert_usb_disabled(pin: u5) void {
 
 // All pad blocks have a four-byte stride. Reuse the first generated type
 // for each block instead of redeclaring its bit positions (TRM §7.16).
-const IoMux = @TypeOf(IO_MUX.GPIO0);
+const IO_Mux = @TypeOf(IO_MUX.GPIO0);
 const PinCfg = @TypeOf(GPIO.PIN0);
 const FuncInSel = @TypeOf(GPIO.FUNC0_IN_SEL_CFG);
 const FuncOutSel = @TypeOf(GPIO.FUNC0_OUT_SEL_CFG);
@@ -247,8 +247,8 @@ fn reg(comptime T: type, first: anytype, index: usize) *volatile T {
     return @ptrFromInt(@intFromPtr(first) + @sizeOf(u32) * index);
 }
 
-pub fn io_mux(pin: u5) *volatile IoMux {
-    return reg(IoMux, &IO_MUX.GPIO0, pin);
+pub fn io_mux(pin: u5) *volatile IO_Mux {
+    return reg(IO_Mux, &IO_MUX.GPIO0, pin);
 }
 
 pub fn pin_cfg(pin: u5) *volatile PinCfg {

@@ -149,7 +149,7 @@ fn timer_check(ms: u32, hz: u48, attachment: *usj.Attachment) Result {
     return r;
 }
 pub fn main() void {
-    if (hal.wdt.C6SleepGuard.take_recovery()) |recovery| {
+    if (hal.wdt.C6_SleepGuard.take_recovery()) |recovery| {
         if (recovery.reset != 5) {
             hal.time.sleep_ms(1500);
             while (true) {

@@ -35,7 +35,7 @@ pub const Sample = struct {
 
 pub const Adc1 = struct {
     /// Encoding version 1 only; null for absent or unsupported eFuse data.
-    calibration: ?[4]efuse.AdcCalibration,
+    calibration: ?[4]efuse.ADC_Calibration,
 
     pub fn init() Adc1 {
         const cs = microzig.interrupt.enter_critical_section();
@@ -110,7 +110,7 @@ pub const Adc1 = struct {
 // get_reading_error; esp32c3/curve_fitting_coefficients.c: adc1_error_coef_atten.
 // Keep integer truncation per term, as in IDF. u64 covers the full u12 input
 // even at the smallest valid v1 reference code (1489).
-fn calibrated_mv(raw: u12, attenuation: Attenuation, cal: efuse.AdcCalibration) i32 {
+fn calibrated_mv(raw: u12, attenuation: Attenuation, cal: efuse.ADC_Calibration) i32 {
     const slope = @as(u64, 65536) * cal.reference_mv / cal.reference_code;
     const voltage = @as(u64, raw) * slope / 65536;
     if (voltage == 0) return 0;
@@ -143,7 +143,7 @@ test "curve fitting reference vectors and full scale extremes" {
     const expected = [4]i32{ 398, 547, 750, 1367 };
     const full_scale = [4][2]i32{ .{ 1087, 648 }, .{ 1492, 889 }, .{ 2020, 1213 }, .{ 3464, 2205 } };
     inline for (0..4) |i| {
-        const cal: efuse.AdcCalibration = .{ .init_code = 1000, .reference_code = 2000, .reference_mv = refs[i] };
+        const cal: efuse.ADC_Calibration = .{ .init_code = 1000, .reference_code = 2000, .reference_mv = refs[i] };
         try expect(@as(i32, 0), calibrated_mv(0, @fromBackingInt(@intCast(i)), cal));
         try expect(expected[i], calibrated_mv(2000, @fromBackingInt(@intCast(i)), cal));
         for ([_]u12{ 1489, 2511 }, full_scale[i]) |reference_code, expected_full_scale| {

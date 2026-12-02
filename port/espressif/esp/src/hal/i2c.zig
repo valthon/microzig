@@ -48,7 +48,7 @@ pub const instance = struct {
     }
 };
 
-const I2cRegs = microzig.chip.types.peripherals.I2C0;
+const I2C_Regs = microzig.chip.types.peripherals.I2C0;
 
 const I2C_FIFO_SIZE: usize = 32;
 // Chunk writes/reads by this size
@@ -56,12 +56,12 @@ const I2C_CHUNK_SIZE: usize = I2C_FIFO_SIZE - 1;
 
 /// I2C Master peripheral driver
 pub const I2C = struct {
-    regs: *volatile I2cRegs,
+    regs: *volatile I2C_Regs,
     frequency: u32 = 100_000,
     sda_pin: ?gpio.Pin = null,
     scl_pin: ?gpio.Pin = null,
 
-    inline fn get_regs(self: I2C) *volatile I2cRegs {
+    inline fn get_regs(self: I2C) *volatile I2C_Regs {
         return self.regs;
     }
 

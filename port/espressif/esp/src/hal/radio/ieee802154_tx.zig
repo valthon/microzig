@@ -117,7 +117,7 @@ pub fn transmit(io: anytype, config: Config, use_cca: bool) !Result {
     }
 }
 
-const TestIo = struct {
+const Test_IO = struct {
     results: []const Result,
     delays: []const u32,
     calls: usize = 0,
@@ -125,17 +125,17 @@ const TestIo = struct {
     use_cca: bool = true,
     random_word: u32 = 0xffff_ffff,
 
-    fn random(self: *TestIo) u32 {
+    fn random(self: *Test_IO) u32 {
         return self.random_word;
     }
 
-    fn wait(self: *TestIo, us: u32) void {
+    fn wait(self: *Test_IO, us: u32) void {
         std.debug.assert(self.waits < self.delays.len);
         std.debug.assert(us == self.delays[self.waits]);
         self.waits += 1;
     }
 
-    fn attempt(self: *TestIo, use_cca: bool) error{Timeout}!Result {
+    fn attempt(self: *Test_IO, use_cca: bool) error{Timeout}!Result {
         std.debug.assert(use_cca == self.use_cca);
         if (self.calls == self.results.len) return error.Timeout;
         const result = self.results[self.calls];
@@ -145,7 +145,7 @@ const TestIo = struct {
 };
 
 test "BE progresses 3 4 5 5 5; fifth busy CCA terminates without frame retries" {
-    var io: TestIo = .{
+    var io: Test_IO = .{
         .results = &.{ .cca_busy, .cca_busy, .cca_busy, .cca_busy, .cca_busy, .ack_received },
         .delays = &.{ 2240, 4800, 9920, 9920, 9920 },
     };
@@ -155,7 +155,7 @@ test "BE progresses 3 4 5 5 5; fifth busy CCA terminates without frame retries" 
 }
 
 test "missing ACK allows four transmissions and resets BE and NB each time" {
-    var io: TestIo = .{
+    var io: Test_IO = .{
         .results = &.{ .cca_busy, .no_ack, .cca_busy, .no_ack, .no_ack, .no_ack, .ack_received },
         .delays = &.{ 2240, 4800, 2240, 4800, 2240, 2240 },
     };
@@ -164,7 +164,7 @@ test "missing ACK allows four transmissions and resets BE and NB each time" {
 }
 
 test "success on final retry, no ACK request, and disabled CCA" {
-    var io: TestIo = .{
+    var io: Test_IO = .{
         .results = &.{ .no_ack, .no_ack, .no_ack, .ack_received },
         .delays = &.{},
         .use_cca = false,
@@ -177,7 +177,7 @@ test "success on final retry, no ACK request, and disabled CCA" {
 }
 
 test "configured backoff budget resets after NO_ACK; random slot endpoints" {
-    var io: TestIo = .{
+    var io: Test_IO = .{
         .results = &.{ .cca_busy, .no_ack, .cca_busy, .ack_received },
         .delays = &.{ 2240, 4800, 2240, 4800 },
     };
@@ -190,7 +190,7 @@ test "configured backoff budget resets after NO_ACK; random slot endpoints" {
 }
 
 test "configured zero budgets, zero exponent and abort propagation" {
-    var io: TestIo = .{ .results = &.{.cca_busy}, .delays = &.{0} };
+    var io: Test_IO = .{ .results = &.{.cca_busy}, .delays = &.{0} };
     try std.testing.expectEqual(Result.cca_busy, try transmit(&io, .{ .min_be = 0, .max_csma_backoffs = 0 }, true));
     io = .{ .results = &.{.no_ack}, .delays = &.{2240} };
     try std.testing.expectEqual(Result.no_ack, try transmit(&io, .{ .max_frame_retries = 0 }, true));
@@ -203,13 +203,13 @@ test "invalid policy rejected before any IO" {
         .{ .min_be = 6 },            .{ .max_be = 9 },            .{ .max_be = 2 },
         .{ .max_csma_backoffs = 6 }, .{ .max_frame_retries = 8 }, .{ .ack_wait_symbols = 0 },
     }) |config| {
-        var io: TestIo = .{ .results = &.{}, .delays = &.{} };
+        var io: Test_IO = .{ .results = &.{}, .delays = &.{} };
         try std.testing.expectError(error.InvalidTxConfig, transmit(&io, config, true));
         try std.testing.expectEqual(@as(usize, 0), io.calls);
     }
 }
 
-const CompletionIo = struct {
+const Completion_IO = struct {
     clock: u64 = 0,
     polls: usize = 0,
     sent_count: usize = 0,
@@ -218,29 +218,29 @@ const CompletionIo = struct {
     require_security_off: bool = false,
     security_enabled: bool = true,
 
-    fn now(self: *CompletionIo) u64 {
+    fn now(self: *Completion_IO) u64 {
         return self.clock;
     }
 
-    fn poll(self: *CompletionIo) Events {
+    fn poll(self: *Completion_IO) Events {
         self.polls += 1;
         return .{ .done = self.polls == 1, .ack_done = self.polls == 2 and self.latch_ack };
     }
 
-    fn mark_sent(self: *CompletionIo) void {
+    fn mark_sent(self: *Completion_IO) void {
         self.sent_count += 1;
     }
 
-    fn end_tx(self: *CompletionIo) void {
+    fn end_tx(self: *Completion_IO) void {
         self.security_enabled = false;
     }
 
-    fn validate_ack(self: *CompletionIo) error{InvalidFrame}!void {
+    fn validate_ack(self: *Completion_IO) error{InvalidFrame}!void {
         if (self.require_security_off and self.security_enabled) return error.InvalidFrame;
         self.ack_checks += 1;
     }
 
-    fn spin(self: *CompletionIo) void {
+    fn spin(self: *Completion_IO) void {
         // Task observes TX_DONE at 0 us, then is descheduled. A peer ACK
         // latches during the 864 us ACK window; the task resumes at 1000 us.
         self.clock = 1000;
@@ -248,7 +248,7 @@ const CompletionIo = struct {
 };
 
 test "ACK latched while descheduled across deadline completes without retry" {
-    var io: CompletionIo = .{};
+    var io: Completion_IO = .{};
     try std.testing.expectEqual(Result.ack_received, try wait_for_completion(&io, true, 54));
     try std.testing.expectEqual(@as(usize, 2), io.polls);
     try std.testing.expectEqual(@as(usize, 1), io.sent_count);
@@ -257,31 +257,31 @@ test "ACK latched while descheduled across deadline completes without retry" {
 }
 
 test "expired ACK deadline without latched completion returns NO_ACK" {
-    var io: CompletionIo = .{ .latch_ack = false };
+    var io: Completion_IO = .{ .latch_ack = false };
     try std.testing.expectEqual(Result.no_ack, try wait_for_completion(&io, true, 54));
     try std.testing.expectEqual(@as(usize, 2), io.polls);
     try std.testing.expectEqual(@as(usize, 1), io.sent_count);
     try std.testing.expectEqual(@as(usize, 0), io.ack_checks);
 }
 
-const TimedAckIo = struct {
+const TimedAck_IO = struct {
     clock: u64 = 0,
     complete_at: u64,
     checks: usize = 0,
     suppress_ack: bool = false,
 
-    fn now(self: *TimedAckIo) u64 {
+    fn now(self: *TimedAck_IO) u64 {
         return self.clock;
     }
-    fn poll(self: *TimedAckIo) Events {
+    fn poll(self: *TimedAck_IO) Events {
         return .{ .done = self.clock == 0, .ack_done = !self.suppress_ack and self.clock >= self.complete_at };
     }
-    fn mark_sent(_: *TimedAckIo) void {}
-    fn end_tx(_: *TimedAckIo) void {}
-    fn validate_ack(self: *TimedAckIo) error{InvalidFrame}!void {
+    fn mark_sent(_: *TimedAck_IO) void {}
+    fn end_tx(_: *TimedAck_IO) void {}
+    fn validate_ack(self: *TimedAck_IO) error{InvalidFrame}!void {
         self.checks += 1;
     }
-    fn spin(self: *TimedAckIo) void {
+    fn spin(self: *TimedAck_IO) void {
         self.clock += symbol_us;
     }
 };
@@ -298,7 +298,7 @@ test "complete secured enhanced ACKs with IEs before timing out; preserve legacy
     const finish_us = 12 * symbol_us + (6 + len + 2) * 2 * symbol_us;
     try std.testing.expectEqual(@as(usize, 1024), finish_us);
     const config: Config = .{};
-    var io: TimedAckIo = .{ .complete_at = finish_us };
+    var io: TimedAck_IO = .{ .complete_at = finish_us };
     try std.testing.expectEqual(Result.no_ack, try wait_for_completion(&io, true, config.completion_wait_symbols(1)));
     try std.testing.expectEqual(@as(u64, 864), io.clock);
     io = .{ .complete_at = finish_us };
@@ -334,7 +334,7 @@ test "complete secured enhanced ACKs with IEs before timing out; preserve legacy
 }
 
 test "TX security is disabled on TX_DONE before enhanced ACK validation" {
-    var io: CompletionIo = .{ .require_security_off = true };
+    var io: Completion_IO = .{ .require_security_off = true };
     try std.testing.expectEqual(Result.ack_received, try wait_for_completion(&io, true, 298));
     try std.testing.expect(!io.security_enabled);
     try std.testing.expectEqual(@as(usize, 1), io.ack_checks);

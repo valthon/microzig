@@ -97,7 +97,7 @@ a new one.
 | Pattern | Where | Use when |
 | --- | --- | --- |
 | Fixed ring in the handle, foreground polls | ESP-NOW `radio/espnow_state.zig` | bare metal, no RTOS, bounded backlog |
-| Mostly polled: the foreground poll services hardware events itself under a critical section; the ISR runs only for enhanced-ACK turnaround and posts to atomics (`pending_events`, `ack_failed`) | ESP 802.15.4 `radio/ieee802154.zig` (`RxIo.poll`, `interrupt_handler`); the poll loops in `radio/ieee802154_rx.zig`, `radio/ieee802154_tx.zig` | operations short enough to block on |
+| Mostly polled: the foreground poll services hardware events itself under a critical section; the ISR runs only for enhanced-ACK turnaround and posts to atomics (`pending_events`, `ack_failed`) | ESP 802.15.4 `radio/ieee802154.zig` (`Rx_IO.poll`, `interrupt_handler`); the poll loops in `radio/ieee802154_rx.zig`, `radio/ieee802154_tx.zig` | operations short enough to block on |
 | RTOS queue, `put_one_from_isr` + yield | ESP BLE `radio/bluetooth.zig` | RTOS present; consumer blocks |
 | IRQ only as a wakeup; all work in foreground `poll` | nrf5x `hal/usbd.zig` | complex state better kept out of the ISR |
 | SWI5 coalesces notifications into a pending flag. Foreground `Ble.service` clears the flag and runs MPSL low-priority work. | nRF BLE `hal/radio/ble.zig` | Vendor interrupt signals foreground work. |
@@ -112,7 +112,7 @@ error. A new queue states its overflow policy too.
 - ESP-NOW: `radio/espnow_test_backend.zig` replaces the blob and calls the captured callbacks
   directly; the late-completion case is the test in `radio/espnow_session.zig` that calls
   `Driver(mock).send_callback` after `deinit`.
-- ESP 802.15.4: `Mock`/`TestIo` in `radio/ieee802154_rx.zig` and `radio/ieee802154_tx.zig` script
+- ESP 802.15.4: `Mock`/`Test_IO` in `radio/ieee802154_rx.zig` and `radio/ieee802154_tx.zig` script
   event sequences and a fake clock; the ISR body `service_events` itself has no host test.
 - nrf5x USB: `port/nordic/nrf5x/src/usb_test_microzig.zig` fakes the CPU interrupt API and a USBD
   register block; tests set event registers and call `poll`.

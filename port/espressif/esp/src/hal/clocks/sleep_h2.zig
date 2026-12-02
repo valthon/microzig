@@ -175,5 +175,5 @@ inline fn apply_bus_update(mhz: u32) void {
             return;
         }
     }
-    @import("../wdt.zig").H2SleepGuard.reset_from_iram(0);
+    @import("../wdt.zig").H2_SleepGuard.reset_from_iram(0);
 }

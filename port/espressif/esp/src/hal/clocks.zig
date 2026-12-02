@@ -15,7 +15,7 @@ pub const Error = error{
 pub const xtal_clk_freq = chip_specific.xtal_clk_freq;
 
 /// Cpu clock source descriptor for this specific chip. May vary from chip to chip with platform.
-pub const CpuClockSource = chip_specific.CpuClockSource;
+pub const CPU_ClockSource = chip_specific.CPU_ClockSource;
 
 /// Clock config for this specific chip.
 /// Required decls:

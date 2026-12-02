@@ -163,7 +163,7 @@ pub const items = struct {
     };
 };
 
-pub const AdcCalibration = struct {
+pub const ADC_Calibration = struct {
     init_code: u12,
     reference_code: u12,
     reference_mv: u16,
@@ -173,9 +173,9 @@ pub const AdcCalibration = struct {
 /// including unburnt eFuses, return null. Zero payload fields are valid in v1.
 /// Arithmetic from ESP-IDF v5.3.1 esp_efuse_rtc_calib.c:
 /// esp_efuse_rtc_calib_get_ver/get_init_code/get_cal_voltage (Apache-2.0).
-pub fn read_adc1_calibration() ?[4]AdcCalibration {
+pub fn read_adc1_calibration() ?[4]ADC_Calibration {
     if (read(items.blk_version_major) != 1) return null;
-    var result: [4]AdcCalibration = undefined;
+    var result: [4]ADC_Calibration = undefined;
     inline for (0..4) |atten| {
         result[atten] = decode_adc_calibration(
             read(items.adc1_init_code[atten]),
@@ -186,7 +186,7 @@ pub fn read_adc1_calibration() ?[4]AdcCalibration {
     return result;
 }
 
-fn decode_adc_calibration(init_code: u10, voltage_code: u10, reference_mv: u16) AdcCalibration {
+fn decode_adc_calibration(init_code: u10, voltage_code: u10, reference_mv: u16) ADC_Calibration {
     const magnitude: u12 = voltage_code & 0x1ff;
     return .{
         .init_code = 1000 + @as(u12, init_code),

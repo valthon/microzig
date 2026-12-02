@@ -26,12 +26,12 @@ const wdt = @import("wdt.zig");
 var initialized = false;
 pub const milestone_address = setup.milestone_address;
 
-pub const GpioWake = struct { pin: u5, level: u1 };
+pub const GPIO_Wake = struct { pin: u5, level: u1 };
 /// EXT1-style OR of selected LP GPIO0–7, with independent high/low levels.
 /// Selected pads must not already be held. Sleep owns their input configuration
 /// until return, or until default HAL startup releases them after reset.
 pub const Ext1Wake = struct { pins: u8, levels: u8 };
-pub const UsbPolicy = enum { unchanged, disconnect_and_reenumerate };
+pub const USB_Policy = enum { unchanged, disconnect_and_reenumerate };
 pub const Step = enum(u8) {
     saved = 0x80,
     usb = 0x81,
@@ -48,7 +48,7 @@ pub const Step = enum(u8) {
     restore_usb = 0x92,
 };
 pub const Config = struct {
-    usb_policy: UsbPolicy = .unchanged,
+    usb_policy: USB_Policy = .unchanged,
     usb_reattach: usb.ReattachOptions = .{},
     allow_usb_loss: bool = false,
     /// Bench-only reset recovery, including while asleep; requires timer_ticks.
@@ -64,7 +64,7 @@ pub const Config = struct {
     /// Relative LP_SLOW_CLK ticks, 1 .. 2^47-1; calibrate for wall-clock time.
     timer_ticks: ?u48 = null,
     /// LP GPIO0–7 only. Caller configures LP mux, input and pull with lp_io.
-    gpio: ?GpioWake = null,
+    gpio: ?GPIO_Wake = null,
     /// Mutually exclusive with gpio; caller configures all selected LP inputs.
     ext1: ?Ext1Wake = null,
     /// Light sleep only. Configure UARTx.SLEEP_CONF2 first with WK_MODE_SEL=0
@@ -256,7 +256,7 @@ fn enter(config: Config, deep: bool) Error!WakeCause {
 
     // USB host reenumeration has its own potentially longer timeout. Keep
     // RWDT around hardware entry/exit, then disarm before waiting for a host.
-    const guard = try wdt.C6SleepGuard.begin(periods.slow, if (config.bench_recovery) config.timer_ticks else null, config.bench_reset_ticks);
+    const guard = try wdt.C6_SleepGuard.begin(periods.slow, if (config.bench_recovery) config.timer_ticks else null, config.bench_reset_ticks);
     defer guard.finish();
     const ext_saved = aon.EXT_WAKEUP_CNTL.read();
     config.mark(.saved);

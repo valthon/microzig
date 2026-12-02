@@ -187,7 +187,7 @@ fn light_pin(periods: Periods, attachment: *usj.Attachment, ext: bool, level: u1
     gate.modify(.{ .LP_IO_CK_EN = gate_state });
     if (!ext) p.GPIO.STATUS_W1TS.write(.{ .STATUS_W1TS = foreign_bit });
     defer if (!ext) p.GPIO.STATUS_W1TC.write(.{ .STATUS_W1TC = foreign_bit });
-    const source: sleep.GpioWake = .{ .pin = pin, .level = level };
+    const source: sleep.GPIO_Wake = .{ .pin = pin, .level = level };
     var d: sleep.Diagnostics = .{};
     const fallback = Periods.cycles(periods.slow, 500_000);
     // Disconnect requires interrupts masked from begin() through finish().

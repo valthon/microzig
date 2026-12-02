@@ -85,7 +85,7 @@ to XTAL and retains a working BBPLL for ROM USB logging when doing an orderly CP
 reset. Its RWDT fallback reaches an RTC reset, and `esp_system/panic.c` uses stage-0
 `RESET_RTC` for fault recovery. H2 IDF `rtc_clk_bbpll_configure` waits for calibration
 without a local timeout. The H2 sleep fault path uses that stage-0 system reset
-from IRAM (`hal/wdt.zig:H2SleepGuard.reset_from_iram`), with the RTC slow clock
+from IRAM (`hal/wdt.zig:H2_SleepGuard.reset_from_iram`), with the RTC slow clock
 independent of BBPLL. The IDF loader then runs clock initialization on the watchdog
 reset path (`bootloader_support/src/bootloader_clock_init.c:bootloader_clock_configure`);
 HAL startup recognizes `0x10` and uses its existing controller reset and 100 ms
@@ -181,7 +181,7 @@ PMU cause words or EXT1 selector/status. At HAL init, capture `LP_CLKRST.RESET_C
 bench marker on first observation before reporting or arming. Report unexpected resets separately.
 On a return, `finish` clears any installed guard marker during prepare unwind, rejection or
 light wake, and the deep test clears its own marker if deep entry returns an error. These
-are the C6 `wdt.zig:C6SleepGuard.finish` and `selftest_sleep_c6.zig:deep_test` rules.
+are the C6 `wdt.zig:C6_SleepGuard.finish` and `selftest_sleep_c6.zig:deep_test` rules.
 Reserve markers in H2 LP SRAM (`0x5000_0000..0x5000_0fff`) outside load segments and BSS. IDF
 `bootloader_support/src/esp_image_format.c:should_load` can reload RTC load segments on
 non-deep reset. A loader that clobbers needed cause or marker evidence before app entry is
@@ -296,11 +296,11 @@ IDF `rtc_timer_ll.h`, `soc/esp32h2/include/soc/interrupts.h`.)
 
 | Behavior and separate follow-up | C6 location |
 | --- | --- |
-| A request waits for terminal wake/reject or watchdog reset, with no retained request checkpoint. Reset mid-strobe and an LP slow-clock stall defeating RWDT are shared recovery gaps. | `sleep_c6.zig:request_sleep`, `wdt.zig:C6SleepGuard`, ESP port README C6 sleep section |
+| A request waits for terminal wake/reject or watchdog reset, with no retained request checkpoint. Reset mid-strobe and an LP slow-clock stall defeating RWDT are shared recovery gaps. | `sleep_c6.zig:request_sleep`, `wdt.zig:C6_SleepGuard`, ESP port README C6 sleep section |
 | PMU initializes lazily on the first valid entry, with one backend flag and no persistent init poison. Retry/partial-init recovery across resets is a shared issue. | `sleep_c6.zig:enter`, `pmu_c6.zig:init_plan`, `pmu_analog_c6.zig` |
 | Publish EXT1 selection before installing holds. Automatic startup releases selected holds; manual mode leaves EXT1 with the app. Interruption between disabling selection and releasing its holds remains a shared gap. | `sleep_c6.zig:enter_on_xtal/release_ext1_holds_at_startup`, `hal.zig:init_sequence` |
 | Target 0 clears only the alarm bit after disable. H2 adds boot drain/clear before exposing the same comparator to standalone clients. | `sleep_c6.zig:alarm_plan/cleanup_plan`, `lp_timer.zig` |
-| Use current boot cause. Consume valid markers before reporting, even on unexpected reset. Guard finish and a returning deep entry error retire their own markers. | `sleep_c6.zig:wake_cause`, `wdt.zig:C6SleepGuard.take_recovery/finish`, `selftest_sleep_c6.zig:main/deep_test` |
+| Use current boot cause. Consume valid markers before reporting, even on unexpected reset. Guard finish and a returning deep entry error retire their own markers. | `sleep_c6.zig:wake_cause`, `wdt.zig:C6_SleepGuard.take_recovery/finish`, `selftest_sleep_c6.zig:main/deep_test` |
 | Validate empty wake mask before entry and run a foreground register probe without entering sleep. | `sleep.zig:enter_light_sleep` (C3), `sleep_c6.zig:enter/probe_registers` |
 
 Reuse `clocks/sleep_c6.zig` save/restore, replacing its clock programming with H2
