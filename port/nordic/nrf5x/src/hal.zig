@@ -95,17 +95,17 @@ pub fn init() void {
     if (!microzig.options.hal.ble) time_impl.init();
 }
 
-pub const DmaMode = enum { spim, twim, twi };
+pub const DMA_Mode = enum { spim, twim, twi };
 
-pub const DmaStop = struct {
-    mode: DmaMode,
+pub const DMA_Stop = struct {
+    mode: DMA_Mode,
     // Staged SPIM calls lend this stationary buffer to the pending STOP.
     staging: ?[*]const u8 = null,
 };
 
 // The enum handles alias the same two physical instances. Callers serialize
 // each instance, including across modes. Interrupt handlers do not access this.
-var pending_dma_stop: [2]?DmaStop = @splat(null);
+var pending_dma_stop: [2]?DMA_Stop = @splat(null);
 
 /// Waits for a STOP that a previous call could not finish on this instance.
 pub fn wait_for_shared_dma(instance: u1) error{BusStuck}!void {
@@ -118,7 +118,7 @@ pub fn pending_dma_owns_staging(instance: u1, staging: [*]const u8) bool {
 }
 
 /// Returns the STOP observation time, recording the operation if release is unconfirmed.
-pub fn finish_dma_stop(instance: u1, stop: DmaStop) error{BusStuck}!Absolute {
+pub fn finish_dma_stop(instance: u1, stop: DMA_Stop) error{BusStuck}!Absolute {
     errdefer pending_dma_stop[instance] = stop;
     const observed_at = try switch (stop.mode) {
         .spim => spim.num(instance).finish_dma_stop(),

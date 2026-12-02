@@ -111,7 +111,7 @@ pub const uart = struct {
         space = 3,
     };
 
-    pub const CClkDiv = enum(u2) {
+    pub const CCLK_Div = enum(u2) {
         four = 0,
         one = 1,
         two = 2,
@@ -124,7 +124,7 @@ pub fn Uart(comptime index: usize, comptime pins: microzig.uart.Pins) type {
         @compileError("TODO: custom pins are not currently supported");
 
     return struct {
-        const UARTn = switch (index) {
+        const uart_n = switch (index) {
             0 => UART0,
             1 => UART1,
             2 => UART2,
@@ -138,25 +138,25 @@ pub fn Uart(comptime index: usize, comptime pins: microzig.uart.Pins) type {
             switch (index) {
                 0 => {
                     SYSCON.PCONP.modify(.{ .PCUART0 = 1 });
-                    SYSCON.PCLKSEL0.modify(.{ .PCLK_UART0 = @backingInt(uart.CClkDiv.four) });
+                    SYSCON.PCLKSEL0.modify(.{ .PCLK_UART0 = @backingInt(uart.CCLK_Div.four) });
                 },
                 1 => {
                     SYSCON.PCONP.modify(.{ .PCUART1 = 1 });
-                    SYSCON.PCLKSEL0.modify(.{ .PCLK_UART1 = @backingInt(uart.CClkDiv.four) });
+                    SYSCON.PCLKSEL0.modify(.{ .PCLK_UART1 = @backingInt(uart.CCLK_Div.four) });
                 },
                 2 => {
                     SYSCON.PCONP.modify(.{ .PCUART2 = 1 });
-                    SYSCON.PCLKSEL1.modify(.{ .PCLK_UART2 = @backingInt(uart.CClkDiv.four) });
+                    SYSCON.PCLKSEL1.modify(.{ .PCLK_UART2 = @backingInt(uart.CCLK_Div.four) });
                 },
                 3 => {
                     SYSCON.PCONP.modify(.{ .PCUART3 = 1 });
-                    SYSCON.PCLKSEL1.modify(.{ .PCLK_UART3 = @backingInt(uart.CClkDiv.four) });
+                    SYSCON.PCLKSEL1.modify(.{ .PCLK_UART3 = @backingInt(uart.CCLK_Div.four) });
                 },
                 else => unreachable,
             }
             microzig.debug.write("1");
 
-            UARTn.LCR.modify(.{
+            uart_n.LCR.modify(.{
                 // 8N1
                 .WLS = @backingInt(config.data_bits),
                 .SBS = @backingInt(config.stop_bits),
@@ -168,7 +168,7 @@ pub fn Uart(comptime index: usize, comptime pins: microzig.uart.Pins) type {
             microzig.debug.write("2");
 
             // TODO: UARTN_FIFOS_ARE_DISA is not available in all uarts
-            //UARTn.FCR.modify(.{ .FIFOEN = .UARTN_FIFOS_ARE_DISA });
+            //uart_n.FCR.modify(.{ .FIFOEN = .UARTN_FIFOS_ARE_DISA });
 
             microzig.debug.writer().print("clock: {} baud: {} ", .{
                 microzig.clock.get().cpu,
@@ -180,30 +180,30 @@ pub fn Uart(comptime index: usize, comptime pins: microzig.uart.Pins) type {
 
             const regval = std.math.cast(u16, divider) orelse return error.UnsupportedBaudRate;
 
-            UARTn.DLL.modify(.{ .DLLSB = @as(u8, @truncate(regval >> 0x00)) });
-            UARTn.DLM.modify(.{ .DLMSB = @as(u8, @truncate(regval >> 0x08)) });
+            uart_n.DLL.modify(.{ .DLLSB = @as(u8, @truncate(regval >> 0x00)) });
+            uart_n.DLM.modify(.{ .DLMSB = @as(u8, @truncate(regval >> 0x08)) });
 
-            UARTn.LCR.modify(.{ .DLAB = 0 });
+            uart_n.LCR.modify(.{ .DLAB = 0 });
 
             return Self{};
         }
 
         pub fn can_write(self: Self) bool {
             _ = self;
-            return (UARTn.LSR.read().THRE == 1);
+            return (uart_n.LSR.read().THRE == 1);
         }
         pub fn tx(self: Self, ch: u8) void {
             while (!self.can_write()) {} // Wait for Previous transmission
-            UARTn.THR.raw = ch; // Load the data to be transmitted
+            uart_n.THR.raw = ch; // Load the data to be transmitted
         }
 
         pub fn can_read(self: Self) bool {
             _ = self;
-            return (UARTn.LSR.read().RDR == 1);
+            return (uart_n.LSR.read().RDR == 1);
         }
         pub fn rx(self: Self) u8 {
             while (!self.can_read()) {} // Wait till the data is received
-            return UARTn.RBR.read().RBR; // Read received data
+            return uart_n.RBR.read().RBR; // Read received data
         }
     };
 }

@@ -2,11 +2,11 @@ const std = @import("std");
 const microzig = @import("microzig");
 
 const peri_types = microzig.chip.types.peripherals;
-const Uart = @This();
+const UART = @This();
 
 regs: *volatile peri_types.uart0,
 
-pub fn num(n: comptime_int) Uart {
+pub fn num(n: comptime_int) UART {
     const name = std.fmt.comptimePrint("uart{}", .{n});
     return .{ .regs = if (@hasDecl(microzig.chip.peripherals, name))
         @field(microzig.chip.peripherals, name)
@@ -32,7 +32,7 @@ pub const Config = struct {
 };
 
 /// See Technical Reference Manual 14.2.6: Initialization
-pub fn configure(self: Uart, cfg: Config) void {
+pub fn configure(self: UART, cfg: Config) void {
     self.regs.UART0_PWREN.raw = 0x2600_0001;
     // Technical reference manual part 2.2.6
     inline for (0..4) |_|
@@ -74,18 +74,18 @@ pub fn configure(self: Uart, cfg: Config) void {
     }
 }
 
-pub fn disable(self: Uart) void {
+pub fn disable(self: UART) void {
     self.regs.PWREN = 0;
 }
 
-pub fn write(self: Uart, b: u8) bool {
+pub fn write(self: UART, b: u8) bool {
     const stat = self.regs.UART0_STAT.read();
     if (stat.TXFF == .SET) return false;
     self.regs.UART0_TXDATA.write(.{ .DATA = @fromBackingInt(b) });
     return true;
 }
 
-pub fn read(self: Uart) ?u8 {
+pub fn read(self: UART) ?u8 {
     const stat = self.regs.UART0_STAT.read();
     if (stat.RXFE == .SET) return null;
     return @backingInt(self.regs.UART0_TXDATA.read().DATA);
@@ -96,7 +96,7 @@ pub const Writer = struct {
         .drain = drain,
     };
 
-    instance: Uart,
+    instance: UART,
     seek: usize = 0,
     interface: std.Io.Writer,
 
@@ -122,7 +122,7 @@ pub const Writer = struct {
     }
 };
 
-pub fn writer(self: Uart, buffer: []u8) Writer {
+pub fn writer(self: UART, buffer: []u8) Writer {
     return .{
         .instance = self,
         .interface = .{
@@ -132,7 +132,7 @@ pub fn writer(self: Uart, buffer: []u8) Writer {
     };
 }
 
-var logger: ?Uart.Writer = null;
+var logger: ?UART.Writer = null;
 
 /// Set a specific uart instance to be used for logging.
 ///
@@ -140,7 +140,7 @@ var logger: ?Uart.Writer = null;
 /// pub const microzig_options = .{
 ///     .logFn = hal.uart.log,
 /// };
-pub fn init_logger(uart: Uart) void {
+pub fn init_logger(uart: UART) void {
     logger = uart.writer("");
     logger.?.interface.writeAll("\r\n================ STARTING NEW LOGGER ================\r\n") catch {};
 }

@@ -102,19 +102,19 @@ pub fn main() !void {
     errdefer i2c0dma.reset();
 
     // Keep DMA buffers in RAM if BusStuck outlives main.
-    const Dma = struct {
+    const DMA = struct {
         var config = [3]u8{ 1, 0, 0 };
         var register = [1]u8{0}; // Temperature register
         var temperature: [2]u8 = undefined;
     };
 
     std.log.info("Writing config", .{});
-    try i2c0dma.write_blocking(@fromBackingInt(temp_sensor_address), &Dma.config, null);
+    try i2c0dma.write_blocking(@fromBackingInt(temp_sensor_address), &DMA.config, null);
 
     std.log.info("Reading temp", .{});
     for (0..5) |_| {
-        try i2c0dma.write_then_read_blocking(@fromBackingInt(temp_sensor_address), &Dma.register, &Dma.temperature, null);
-        const temp_u = std.mem.readInt(u16, &Dma.temperature, .big);
+        try i2c0dma.write_then_read_blocking(@fromBackingInt(temp_sensor_address), &DMA.register, &DMA.temperature, null);
+        const temp_u = std.mem.readInt(u16, &DMA.temperature, .big);
         const temp = @as(f32, @floatFromInt(temp_u)) * 7.8125E-3;
         std.log.info("Temp: {d:0.2}°C", .{temp});
         sleep_ms(500);

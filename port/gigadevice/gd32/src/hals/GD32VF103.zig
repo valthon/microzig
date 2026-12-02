@@ -79,7 +79,7 @@ pub fn Uart(comptime index: usize, comptime pins: microzig.uart.Pins) type {
         @compileError("TODO: custom pins are not currently supported");
 
     return struct {
-        const UARTn = switch (index) {
+        const uart_n = switch (index) {
             0 => UART3,
             1 => UART4,
             else => @compileError("GD32VF103 has 2 UARTs available."),

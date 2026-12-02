@@ -21,7 +21,7 @@ pub fn main() void {
     uart_rx.set_function(3);
     uart_tx.set_function(5);
 
-    const uart = mspm0.Uart.num(0);
+    const uart = mspm0.UART.num(0);
     uart.configure(.{
         .clk = .{ .div = .from_float(3.0) },
     });

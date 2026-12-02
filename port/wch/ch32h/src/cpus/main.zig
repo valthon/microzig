@@ -9,13 +9,13 @@ const PFIC = peripherals.PFIC;
 
 pub const cpu_frequency = cpu_impl.cpu_frequency;
 
-pub const CpuName = enum {
+pub const CPU_Name = enum {
     /// CH32H417 CORE0 (control-oriented, up to 150 MHz)
     qingkev3f,
     /// CH32H417 CORE1 (out-of-order superscalar, up to 400 MHz)
     qingkev5f,
 };
-pub const cpu_name: CpuName = std.meta.stringToEnum(CpuName, microzig.config.cpu_name) orelse @compileError("Unknown CPU name: " ++ microzig.config.cpu_name);
+pub const cpu_name: CPU_Name = std.meta.stringToEnum(CPU_Name, microzig.config.cpu_name) orelse @compileError("Unknown CPU name: " ++ microzig.config.cpu_name);
 
 // Interrupt
 
@@ -534,7 +534,7 @@ pub const csr = struct {
     });
 
     /// Layout shared by `mstatus` and its user-accessible alias `uacces_mstatus`.
-    pub const MStatus = packed struct(u32) {
+    pub const Mstatus = packed struct(u32) {
         pub const FS = enum(u2) {
             /// Floating-point unit status
             off = 0b00,
@@ -564,7 +564,7 @@ pub const csr = struct {
     };
 
     /// Machine Mode Status Register
-    pub const mstatus = Csr(0x300, MStatus);
+    pub const mstatus = Csr(0x300, Mstatus);
     pub const misa = Csr(0x301, packed struct(u32) {
         extensions: u26 = 0,
         reserved26: u4 = 0,
@@ -630,7 +630,7 @@ pub const csr = struct {
     /// UACCES_MSTATUS: user-accessible alias of `mstatus` (CSR 0x800).
     /// This port runs in Machine mode and uses `mstatus` directly, so the alias is
     /// only kept for parity with the WCH EVT code.
-    pub const uacces_mstatus = Csr(0x800, MStatus);
+    pub const uacces_mstatus = Csr(0x800, Mstatus);
     pub const intsyscr = Csr(0x804, cpu_impl.csr_types.intsyscr);
     pub const corecfgr = Csr(0xBC0, u32);
     pub const cstrcr = Csr(0xBC2, packed struct(u32) {

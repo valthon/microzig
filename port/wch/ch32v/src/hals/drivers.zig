@@ -14,8 +14,8 @@ const drivers = microzig.drivers.base;
 
 const DatagramDevice = drivers.DatagramDevice;
 const Digital_IO = drivers.Digital_IO;
-const I2CError = drivers.I2C_Device.Error;
-const I2CAddress = drivers.I2C_Device.Address;
+const I2C_Error = drivers.I2C_Device.Error;
+const I2C_Address = drivers.I2C_Device.Address;
 
 /// Adapts the configured I²C controller to `I2C_Device`.
 ///
@@ -49,34 +49,34 @@ pub fn I2C_Device(comptime config: i2c.Config) type {
             };
         }
 
-        pub fn write(dev: Self, address: I2CAddress, buf: []const u8) I2CError!void {
+        pub fn write(dev: Self, address: I2C_Address, buf: []const u8) I2C_Error!void {
             return dev.bus.write_auto(config, address, buf, dev.timeout) catch |err| map_i2c_error(err);
         }
 
-        pub fn writev(dev: Self, address: I2CAddress, chunks: []const []const u8) I2CError!void {
+        pub fn writev(dev: Self, address: I2C_Address, chunks: []const []const u8) I2C_Error!void {
             return dev.bus.writev_auto(config, address, chunks, dev.timeout) catch |err| map_i2c_error(err);
         }
 
-        pub fn read(dev: Self, address: I2CAddress, buf: []u8) I2CError!usize {
+        pub fn read(dev: Self, address: I2C_Address, buf: []u8) I2C_Error!usize {
             dev.bus.read_auto(config, address, buf, dev.timeout) catch |err| return map_i2c_error(err);
             return buf.len;
         }
 
-        pub fn readv(dev: Self, address: I2CAddress, chunks: []const []u8) I2CError!usize {
+        pub fn readv(dev: Self, address: I2C_Address, chunks: []const []u8) I2C_Error!usize {
             dev.bus.readv_auto(config, address, chunks, dev.timeout) catch |err| return map_i2c_error(err);
             return microzig.utilities.SliceVector([]u8).init(chunks).size();
         }
 
-        pub fn write_then_read(dev: Self, address: I2CAddress, src: []const u8, dst: []u8) I2CError!void {
+        pub fn write_then_read(dev: Self, address: I2C_Address, src: []const u8, dst: []u8) I2C_Error!void {
             return dev.writev_then_readv(address, &.{src}, &.{dst});
         }
 
         pub fn writev_then_readv(
             dev: Self,
-            address: I2CAddress,
+            address: I2C_Address,
             write_chunks: []const []const u8,
             read_chunks: []const []u8,
-        ) I2CError!void {
+        ) I2C_Error!void {
             return dev.bus.writev_then_readv_auto(config, address, write_chunks, read_chunks, dev.timeout) catch |err|
                 map_i2c_error(err);
         }
@@ -87,29 +87,29 @@ pub fn I2C_Device(comptime config: i2c.Config) type {
             .writev_then_readv_fn = writev_then_readv_fn,
         };
 
-        fn writev_fn(dd: *anyopaque, address: I2CAddress, chunks: []const []const u8) I2CError!void {
+        fn writev_fn(dd: *anyopaque, address: I2C_Address, chunks: []const []const u8) I2C_Error!void {
             const dev: *Self = @ptrCast(@alignCast(dd));
             return dev.writev(address, chunks);
         }
 
-        fn readv_fn(dd: *anyopaque, address: I2CAddress, chunks: []const []u8) I2CError!usize {
+        fn readv_fn(dd: *anyopaque, address: I2C_Address, chunks: []const []u8) I2C_Error!usize {
             const dev: *Self = @ptrCast(@alignCast(dd));
             return dev.readv(address, chunks);
         }
 
         fn writev_then_readv_fn(
             dd: *anyopaque,
-            address: I2CAddress,
+            address: I2C_Address,
             write_chunks: []const []const u8,
             read_chunks: []const []u8,
-        ) I2CError!void {
+        ) I2C_Error!void {
             const dev: *Self = @ptrCast(@alignCast(dd));
             return dev.writev_then_readv(address, write_chunks, read_chunks);
         }
     };
 }
 
-fn map_i2c_error(err: i2c.Error) I2CError {
+fn map_i2c_error(err: i2c.Error) I2C_Error {
     return switch (err) {
         error.ArbitrationLost, error.BusError, error.Overrun, error.TransferTooLong, error.DmaTransferFailed, error.RecoveryRequired => error.UnknownAbort,
         else => |protocol_error| protocol_error,

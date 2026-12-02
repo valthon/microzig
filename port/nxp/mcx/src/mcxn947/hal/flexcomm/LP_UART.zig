@@ -4,7 +4,7 @@ const FlexComm = @import("../flexcomm.zig").FlexComm;
 
 const chip = microzig.chip;
 const peripherals = chip.peripherals;
-const Io = std.Io;
+const IO = std.Io;
 
 /// Uart interface. Currently only support 8 bit mode.
 // TODO: 9 and 10 bit mode
@@ -258,18 +258,18 @@ pub const LP_UART = enum(u4) {
     }
 
     pub const Writer = struct {
-        interface: Io.Writer,
+        interface: IO.Writer,
         uart: LP_UART,
 
         pub fn init(uart: LP_UART, buffer: []u8) Writer {
             return .{ .uart = uart, .interface = init_interface(buffer) };
         }
 
-        fn init_interface(buffer: []u8) Io.Writer {
+        fn init_interface(buffer: []u8) IO.Writer {
             return .{ .vtable = &.{ .drain = drain }, .buffer = buffer };
         }
 
-        fn drain(io_w: *Io.Writer, data: []const []const u8, splat: usize) Io.Writer.Error!usize {
+        fn drain(io_w: *IO.Writer, data: []const []const u8, splat: usize) IO.Writer.Error!usize {
             const w: *Writer = @alignCast(@fieldParentPtr("interface", io_w));
             if (data.len == 0) return 0;
 
@@ -292,20 +292,20 @@ pub const LP_UART = enum(u4) {
     }
 
     pub const Reader = struct {
-        interface: Io.Reader,
+        interface: IO.Reader,
         uart: LP_UART,
 
         pub fn init(uart: LP_UART, buffer: []u8) Reader {
             return .{ .uart = uart, .interface = init_interface(buffer) };
         }
 
-        fn init_interface(buffer: []u8) Io.Reader {
+        fn init_interface(buffer: []u8) IO.Reader {
             return .{ .vtable = &.{ .stream = stream }, .buffer = buffer, .seek = 0, .end = 0 };
         }
 
         // TODO: config blocking / non blocking
         // TODO: configure timeout ?
-        fn stream(io_r: *Io.Reader, w: *Io.Writer, limit: Io.Limit) Io.Reader.StreamError!usize {
+        fn stream(io_r: *IO.Reader, w: *IO.Writer, limit: IO.Limit) IO.Reader.StreamError!usize {
             const r: *Reader = @alignCast(@fieldParentPtr("interface", io_r));
             const data = limit.slice(try w.writableSliceGreedy(1));
             for (data) |*byte| {

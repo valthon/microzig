@@ -37,14 +37,14 @@ pub const Speed = enum(u2) {
     max_50MHz,
 };
 
-pub const IrqLevel = enum(u2) {
+pub const IRQ_Level = enum(u2) {
     low,
     high,
     fall,
     rise,
 };
 
-pub const IrqCallback = fn (gpio: u32, events: u32) callconv(.c) void;
+pub const IRQ_Callback = fn (gpio: u32, events: u32) callconv(.c) void;
 
 pub const Enabled = enum {
     disabled,

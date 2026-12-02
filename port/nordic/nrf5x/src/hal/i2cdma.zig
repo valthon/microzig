@@ -23,7 +23,7 @@ const version: enum {
 const I2C0 = peripherals.TWIM0;
 const I2C1 = peripherals.TWIM1;
 
-const I2cRegs = microzig.chip.types.peripherals.TWIM0;
+const I2C_Regs = microzig.chip.types.peripherals.TWIM0;
 
 const Config = struct {
     scl_pin: gpio.Pin,
@@ -58,7 +58,7 @@ pub fn num(n: u1) I2C {
 pub const I2C = enum(u1) {
     _,
 
-    fn get_regs(i2c: I2C) *volatile I2cRegs {
+    fn get_regs(i2c: I2C) *volatile I2C_Regs {
         return switch (@backingInt(i2c)) {
             0 => I2C0,
             1 => I2C1,
@@ -161,7 +161,7 @@ pub const I2C = enum(u1) {
     fn set_tx_buffer(i2c: I2C, buf: []const u8) !void {
         // TODO: There has got to be a nicer way to do this. MAXCNT is u16 on nRF52840, and u8 on
         // nRF52831
-        const tx_cnt_type = @FieldType(@FieldType(@FieldType(I2cRegs, "TXD"), "MAXCNT").underlying_type, "MAXCNT");
+        const tx_cnt_type = @FieldType(@FieldType(@FieldType(I2C_Regs, "TXD"), "MAXCNT").underlying_type, "MAXCNT");
         if (std.math.cast(tx_cnt_type, buf.len) == null)
             return Error.TooMuchData;
 
@@ -176,7 +176,7 @@ pub const I2C = enum(u1) {
         const regs = i2c.get_regs();
         // TODO: There has got to be a nicer way to do this. MAXCNT is u16 on nRF52840, and u8 on
         // nRF52831
-        const rx_cnt_type = @FieldType(@FieldType(@FieldType(I2cRegs, "RXD"), "MAXCNT").underlying_type, "MAXCNT");
+        const rx_cnt_type = @FieldType(@FieldType(@FieldType(I2C_Regs, "RXD"), "MAXCNT").underlying_type, "MAXCNT");
         if (std.math.cast(rx_cnt_type, buf.len) == null)
             return Error.TooMuchData;
         regs.RXD.PTR.write(.{ .PTR = @truncate(@intFromPtr(buf.ptr)) });
@@ -264,13 +264,13 @@ pub const I2C = enum(u1) {
             return Error.Transmit;
     }
 
-    fn current_transfer_has_dma(regs: *volatile I2cRegs) bool {
+    fn current_transfer_has_dma(regs: *volatile I2C_Regs) bool {
         // Within a transaction each START has a non-null pointer, including
         // for address-only writes. Completion clears the pointers.
         return regs.TXD.PTR.read().PTR != 0 or regs.RXD.PTR.read().PTR != 0;
     }
 
-    fn release_dma(regs: *volatile I2cRegs) void {
+    fn release_dma(regs: *volatile I2C_Regs) void {
         regs.TXD.PTR.write(.{ .PTR = 0 });
         regs.RXD.PTR.write(.{ .PTR = 0 });
     }
@@ -295,7 +295,7 @@ pub const I2C = enum(u1) {
         return observed_at;
     }
 
-    fn release_stopped(regs: *volatile I2cRegs) void {
+    fn release_stopped(regs: *volatile I2C_Regs) void {
         release_dma(regs);
         regs.EVENTS_STOPPED.raw = 0;
     }

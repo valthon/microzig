@@ -9,7 +9,7 @@ pub const i2c = @import("i2c.zig");
 pub const usart = @import("usart.zig");
 pub const spi = @import("spi.zig");
 pub const dma = @import("dma.zig");
-pub const UsbDriver = enum { usbd, usbfs };
+pub const USB_Driver = enum { usbd, usbfs };
 
 pub const usb = if (microzig.config.has_board and @hasDecl(microzig.board, "usb_driver"))
     switch (microzig.board.usb_driver) {
