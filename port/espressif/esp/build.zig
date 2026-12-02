@@ -63,6 +63,12 @@ pub fn init(dep: *std.Build.Dependency) ?Self {
     const riscv32_common_dep = b.dependency("microzig/modules/riscv32-common", .{});
     const riscv32_common_mod = riscv32_common_dep.module("riscv32-common");
     const rtt = b.dependency("microzig/modules/rtt", .{}).module("rtt");
+    const esp_cpu_imports: EspCpuImports = .{
+        .riscv32_common = riscv32_common_mod,
+        .rtt = rtt,
+        .shared_registers = shared_registers,
+        .interrupt_encoding = interrupt_encoding,
+    };
 
     const esp_image_dep = b.dependency("microzig/tools/esp-image", .{});
     const esp_image_mod = esp_image_dep.module("esp_image");
@@ -84,19 +90,7 @@ pub fn init(dep: *std.Build.Dependency) ?Self {
         .cpu = .{
             .name = "esp_riscv",
             .root_source_file = b.path("src/cpus/esp_riscv.zig"),
-            .imports = b.allocator.dupe(Import, &.{
-                .{
-                    .name = "cpu-config",
-                    .module = get_cpu_config(b, .esp32_c3, .image),
-                },
-                .{
-                    .name = "riscv32-common",
-                    .module = riscv32_common_mod,
-                },
-                .{ .name = "rtt", .module = rtt },
-                .{ .name = "shared-registers", .module = shared_registers },
-                .{ .name = "interrupt-encoding", .module = interrupt_encoding },
-            }) catch @panic("OOM"),
+            .imports = esp_cpu_imports.for_chip(b, .esp32_c3, .image),
         },
         .chip = .{
             .name = "ESP32-C3",
@@ -155,19 +149,7 @@ pub fn init(dep: *std.Build.Dependency) ?Self {
         .cpu = .{
             .name = "esp_riscv",
             .root_source_file = b.path("src/cpus/esp_riscv.zig"),
-            .imports = b.allocator.dupe(Import, &.{
-                .{
-                    .name = "cpu-config",
-                    .module = get_cpu_config(b, .esp32_c6, .image),
-                },
-                .{
-                    .name = "riscv32-common",
-                    .module = riscv32_common_mod,
-                },
-                .{ .name = "rtt", .module = rtt },
-                .{ .name = "shared-registers", .module = shared_registers },
-                .{ .name = "interrupt-encoding", .module = interrupt_encoding },
-            }) catch @panic("OOM"),
+            .imports = esp_cpu_imports.for_chip(b, .esp32_c6, .image),
         },
         .chip = .{
             .name = "ESP32-C6",
@@ -246,18 +228,7 @@ pub fn init(dep: *std.Build.Dependency) ?Self {
         .cpu = .{
             .name = "esp_riscv",
             .root_source_file = b.path("src/cpus/esp_riscv.zig"),
-            .imports = b.allocator.dupe(Import, &.{
-                .{
-                    .name = "cpu-config",
-                    .module = get_cpu_config(b, .esp32_h2, .image),
-                },
-                .{
-                    .name = "riscv32-common",
-                    .module = riscv32_common_mod,
-                },
-                .{ .name = "shared-registers", .module = shared_registers },
-                .{ .name = "interrupt-encoding", .module = interrupt_encoding },
-            }) catch @panic("OOM"),
+            .imports = esp_cpu_imports.for_chip(b, .esp32_h2, .image),
         },
         .chip = .{
             .name = "ESP32-H2",
@@ -309,19 +280,7 @@ pub fn init(dep: *std.Build.Dependency) ?Self {
                 .cpu = .{
                     .name = "esp_riscv",
                     .root_source_file = b.path("src/cpus/esp_riscv.zig"),
-                    .imports = b.allocator.dupe(Import, &.{
-                        .{
-                            .name = "cpu-config",
-                            .module = get_cpu_config(b, .esp32_c3, .direct),
-                        },
-                        .{
-                            .name = "riscv32-common",
-                            .module = riscv32_common_mod,
-                        },
-                        .{ .name = "rtt", .module = rtt },
-                        .{ .name = "shared-registers", .module = shared_registers },
-                        .{ .name = "interrupt-encoding", .module = interrupt_encoding },
-                    }) catch @panic("OOM"),
+                    .imports = esp_cpu_imports.for_chip(b, .esp32_c3, .direct),
                 },
                 .linker_script = .{
                     .generate = .memory_regions,
@@ -375,19 +334,7 @@ pub fn init(dep: *std.Build.Dependency) ?Self {
                 .cpu = .{
                     .name = "esp_riscv",
                     .root_source_file = b.path("src/cpus/esp_riscv.zig"),
-                    .imports = b.allocator.dupe(Import, &.{
-                        .{
-                            .name = "cpu-config",
-                            .module = get_cpu_config(b, .esp32_c6, .direct),
-                        },
-                        .{
-                            .name = "riscv32-common",
-                            .module = riscv32_common_mod,
-                        },
-                        .{ .name = "rtt", .module = rtt },
-                        .{ .name = "shared-registers", .module = shared_registers },
-                        .{ .name = "interrupt-encoding", .module = interrupt_encoding },
-                    }) catch @panic("OOM"),
+                    .imports = esp_cpu_imports.for_chip(b, .esp32_c6, .direct),
                 },
                 .linker_script = .{
                     .generate = .memory_regions,
@@ -982,6 +929,25 @@ const Chip = enum {
 const BootMode = enum {
     direct,
     image,
+};
+
+/// The imports of `src/cpus/esp_riscv.zig`, shared by every HP-core target so that a chip
+/// cannot miss one; only `cpu-config` differs per chip.
+const EspCpuImports = struct {
+    riscv32_common: *std.Build.Module,
+    rtt: *std.Build.Module,
+    shared_registers: *std.Build.Module,
+    interrupt_encoding: *std.Build.Module,
+
+    fn for_chip(self: EspCpuImports, b: *std.Build, chip: Chip, boot_mode: BootMode) []const Import {
+        return b.allocator.dupe(Import, &.{
+            .{ .name = "cpu-config", .module = get_cpu_config(b, chip, boot_mode) },
+            .{ .name = "riscv32-common", .module = self.riscv32_common },
+            .{ .name = "rtt", .module = self.rtt },
+            .{ .name = "shared-registers", .module = self.shared_registers },
+            .{ .name = "interrupt-encoding", .module = self.interrupt_encoding },
+        }) catch @panic("OOM");
+    }
 };
 
 fn get_cpu_config(b: *std.Build, chip: Chip, boot_mode: BootMode) *std.Build.Module {
