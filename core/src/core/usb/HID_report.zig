@@ -1,6 +1,6 @@
 const std = @import("std");
 const usb = @import("../usb.zig");
-const SFAttributes = std.lang.Type.Struct.FieldAttributes;
+const FieldAttributes = std.lang.Type.Struct.FieldAttributes;
 
 const Report = @This();
 
@@ -8,7 +8,7 @@ reserved: u16 = 0,
 items: []const Item,
 names: [2][]const [:0]const u8,
 types: [2][]const type,
-attrs: [2][]const SFAttributes,
+attrs: [2][]const FieldAttributes,
 
 pub const Keycode = enum(u8) {
     // Codes taken from:
@@ -462,7 +462,7 @@ pub fn add_data_dynamic(
     );
     var names: [count + @intFromBool(count < @bitSizeOf(BackingInt))][:0]const u8 = undefined;
     var types: [names.len]type = @splat(bool);
-    var attrs: [names.len]SFAttributes = @splat(.{});
+    var attrs: [names.len]FieldAttributes = @splat(.{});
     for (0..count) |i|
         names[i] = @tagName(@as(T, @fromBackingInt(@backingInt(first) + i)));
 
@@ -509,7 +509,7 @@ pub fn with_first_item(item: Item) Report {
 pub const generic_desktop = with_first_item(.{ .global_usage_page = .generic_desktop });
 
 fn add_field(self: *Report, dir: usb.types.Dir, name: [:0]const u8, Type: type) void {
-    var attr = SFAttributes{ .@"align" = 1 };
+    var attr = FieldAttributes{ .@"align" = 1 };
     if (name.len > 0)
         self.names[@backingInt(dir)] = self.names[@backingInt(dir)] ++ [_][:0]const u8{name}
     else {
@@ -517,7 +517,7 @@ fn add_field(self: *Report, dir: usb.types.Dir, name: [:0]const u8, Type: type) 
         attr.default_value_ptr = &@as(Type, 0);
     }
     self.types[@backingInt(dir)] = self.types[@backingInt(dir)] ++ [_]type{Type};
-    self.attrs[@backingInt(dir)] = self.attrs[@backingInt(dir)] ++ [_]SFAttributes{attr};
+    self.attrs[@backingInt(dir)] = self.attrs[@backingInt(dir)] ++ [_]FieldAttributes{attr};
 }
 
 fn get_reserved_name(self: *Report) [:0]const u8 {

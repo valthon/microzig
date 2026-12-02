@@ -6,7 +6,7 @@ fn root_dir() []const u8 {
     return std.Io.Dir.path.dirname(@src().file) orelse unreachable;
 }
 
-const cpu = microzig.Cpu{
+const cpu = microzig.CPU{
     .name = "my_cpu",
     .source = .{
         .path = root_dir() ++ "/cpu.zig",

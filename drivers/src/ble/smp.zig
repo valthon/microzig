@@ -7,18 +7,18 @@ pub const bonds = @import("smp_bond.zig");
 const Key = crypto.Key;
 const Address = crypto.Address;
 pub const Error = error{ CryptoFailed, NoBuffer };
-pub const IoCapability = enum(u8) { display_only, display_yes_no, keyboard_only, no_input_output, keyboard_display };
+pub const IO_Capability = enum(u8) { display_only, display_yes_no, keyboard_only, no_input_output, keyboard_display };
 /// `.cancel` withdraws the `.compare` or `.input` the hook was last asked and
 /// has not answered; see `Config.io_fn`.
-pub const IoRequest = union(enum) { compare: u32, display: u32, input, cancel };
+pub const IO_Request = union(enum) { compare: u32, display: u32, input, cancel };
 /// An IO hook's answer. `.pending` means "not yet": the host keeps exchanging
 /// packets and asks again on its next poll.
-pub const IoAnswer = union(enum) { pending, accept, reject, passkey: u32 };
+pub const IO_Answer = union(enum) { pending, accept, reject, passkey: u32 };
 const Point = SMP_Crypto.Point;
 const KeyPair = SMP_Crypto.KeyPair;
 pub const Config = struct {
     crypto: SMP_Crypto,
-    io: IoCapability = .no_input_output,
+    io: IO_Capability = .no_input_output,
     require_authenticated: bool = false,
     /// The hook must not block and must not call the host. `.display` is a
     /// notification; its answer is ignored. `.compare` and `.input` are asked
@@ -35,7 +35,7 @@ pub const Config = struct {
     /// asked that request again; its answer is ignored. So a request asked
     /// after an answer or a `.cancel` is a new one.
     io_context: ?*anyopaque = null,
-    io_fn: ?*const fn (?*anyopaque, IoRequest) IoAnswer = null,
+    io_fn: ?*const fn (?*anyopaque, IO_Request) IO_Answer = null,
     store: ?bonds.Store = null,
     /// Stable local identity key. Persist it separately from peer bonds.
     irk: ?Key = null,
@@ -113,7 +113,7 @@ pub const Session = struct {
     queued: u3 = 0,
     held: Pdu = .{ .len = 0, .bytes = @splat(0) },
     /// The comparison or passkey input the IO hook has not answered yet.
-    io_request: ?IoRequest = null,
+    io_request: ?IO_Request = null,
     /// The hook has been asked `io_request`: withdrawing it sends `.cancel`.
     io_asked: bool = false,
     /// The first Passkey Entry confirm waits for the typed passkey.
@@ -837,7 +837,7 @@ pub const TestCrypto = struct {
         }
         self.job = null;
     }
-    fn io(ctx: ?*anyopaque, req: IoRequest) IoAnswer {
+    fn io(ctx: ?*anyopaque, req: IO_Request) IO_Answer {
         const self: *TestCrypto = @ptrCast(@alignCast(ctx.?));
         return switch (req) {
             .compare => |value| blk: {
@@ -905,7 +905,7 @@ test "smp: an AES provider failure aborts pairing with Unspecified Reason" {
 }
 
 test "both roles perform Just Works, Numeric Comparison and twenty passkey rounds" {
-    inline for (.{ .{ IoCapability.no_input_output, IoCapability.no_input_output }, .{ IoCapability.display_yes_no, IoCapability.keyboard_display }, .{ IoCapability.keyboard_only, IoCapability.keyboard_display }, .{ IoCapability.keyboard_display, IoCapability.keyboard_only } }) |capabilities| {
+    inline for (.{ .{ IO_Capability.no_input_output, IO_Capability.no_input_output }, .{ IO_Capability.display_yes_no, IO_Capability.keyboard_display }, .{ IO_Capability.keyboard_only, IO_Capability.keyboard_display }, .{ IO_Capability.keyboard_display, IO_Capability.keyboard_only } }) |capabilities| {
         var ca: TestCrypto = .{ .counter = 1 };
         var cb: TestCrypto = .{ .counter = 2 };
         var ac = ca.config();
@@ -1264,7 +1264,7 @@ const PatientUsers = struct {
     // A user who has not decided yet, whatever the displays show.
     hold: [2]bool = .{ false, false },
     const User = struct { users: *PatientUsers, index: u1 };
-    fn io(ctx: ?*anyopaque, req: IoRequest) IoAnswer {
+    fn io(ctx: ?*anyopaque, req: IO_Request) IO_Answer {
         const user: *User = @ptrCast(@alignCast(ctx.?));
         const self = user.users;
         const other = self.shown[1 - @as(usize, user.index)];
@@ -1288,7 +1288,7 @@ const PatientUsers = struct {
         return .accept;
     }
 };
-fn patient_pair(users: *PatientUsers, user_a: *PatientUsers.User, user_b: *PatientUsers.User, ca: *TestCrypto, cb: *TestCrypto, io_a: IoCapability, io_b: IoCapability) TestPair {
+fn patient_pair(users: *PatientUsers, user_a: *PatientUsers.User, user_b: *PatientUsers.User, ca: *TestCrypto, cb: *TestCrypto, io_a: IO_Capability, io_b: IO_Capability) TestPair {
     user_a.* = .{ .users = users, .index = 0 };
     user_b.* = .{ .users = users, .index = 1 };
     var ac = ca.config();

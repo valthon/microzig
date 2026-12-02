@@ -13,7 +13,7 @@ const DevicePeripheral = Database.DevicePeripheral;
 const EnumID = Database.EnumID;
 const StructID = Database.StructID;
 const NestedStructField = Database.NestedStructField;
-const VirtualIo = @import("virtual-io").VirtualIo;
+const Virtual_IO = @import("virtual-io").Virtual_IO;
 
 const Properties = @import("properties.zig").Properties;
 const arm = @import("arch/arm.zig");
@@ -1736,10 +1736,10 @@ const ExpectedOutput = struct {
     content: []const u8,
 };
 
-fn expect_output(expected_outputs: []const ExpectedOutput, vio: *VirtualIo) !void {
+fn expect_output(expected_outputs: []const ExpectedOutput, vio: *Virtual_IO) !void {
     try std.testing.expectEqual(expected_outputs.len, vio.total_file_count());
     for (expected_outputs) |eo| {
-        const file = try VirtualIo.root_dir.openFile(vio.io(), eo.path, .{});
+        const file = try Virtual_IO.root_dir.openFile(vio.io(), eo.path, .{});
         try std.testing.expectEqualStrings(eo.content, (try vio.file_contents(file)).items);
     }
 }
@@ -1781,10 +1781,10 @@ test "gen.peripheral instantiation" {
     var buffer: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer buffer.deinit();
 
-    var vio: VirtualIo = try .init(std.testing.allocator);
+    var vio: Virtual_IO = try .init(std.testing.allocator);
     defer vio.deinit();
 
-    try db.to_zig(vio.io(), VirtualIo.root_dir, .{});
+    try db.to_zig(vio.io(), Virtual_IO.root_dir, .{});
     try expect_output(&.{
         .{
             .path = "TEST_DEVICE.zig",
@@ -1904,10 +1904,10 @@ test "gen.peripherals with a shared type" {
     var buffer: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer buffer.deinit();
 
-    var vio: VirtualIo = try .init(std.testing.allocator);
+    var vio: Virtual_IO = try .init(std.testing.allocator);
     defer vio.deinit();
 
-    try db.to_zig(vio.io(), VirtualIo.root_dir, .{});
+    try db.to_zig(vio.io(), Virtual_IO.root_dir, .{});
     try expect_output(&.{
         .{
             .path = "TEST_DEVICE.zig",
@@ -2023,10 +2023,10 @@ test "gen.peripheral with modes" {
     var buffer: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer buffer.deinit();
 
-    var vio: VirtualIo = try .init(std.testing.allocator);
+    var vio: Virtual_IO = try .init(std.testing.allocator);
     defer vio.deinit();
 
-    try db.to_zig(vio.io(), VirtualIo.root_dir, .{});
+    try db.to_zig(vio.io(), Virtual_IO.root_dir, .{});
     try expect_output(&.{
         .{
             .path = "types.zig",
@@ -2129,10 +2129,10 @@ test "gen.peripheral with enum" {
     var buffer: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer buffer.deinit();
 
-    var vio: VirtualIo = try .init(std.testing.allocator);
+    var vio: Virtual_IO = try .init(std.testing.allocator);
     defer vio.deinit();
 
-    try db.to_zig(vio.io(), VirtualIo.root_dir, .{});
+    try db.to_zig(vio.io(), Virtual_IO.root_dir, .{});
     try expect_output(&.{
         .{
             .path = "types.zig",
@@ -2198,10 +2198,10 @@ test "gen.peripheral with enum, enum is exhausted of values" {
     var buffer: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer buffer.deinit();
 
-    var vio: VirtualIo = try .init(std.testing.allocator);
+    var vio: Virtual_IO = try .init(std.testing.allocator);
     defer vio.deinit();
 
-    try db.to_zig(vio.io(), VirtualIo.root_dir, .{});
+    try db.to_zig(vio.io(), Virtual_IO.root_dir, .{});
     try expect_output(&.{
         .{
             .path = "types.zig",
@@ -2273,10 +2273,10 @@ test "gen.field with named enum" {
     var buffer: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer buffer.deinit();
 
-    var vio: VirtualIo = try .init(std.testing.allocator);
+    var vio: Virtual_IO = try .init(std.testing.allocator);
     defer vio.deinit();
 
-    try db.to_zig(vio.io(), VirtualIo.root_dir, .{});
+    try db.to_zig(vio.io(), Virtual_IO.root_dir, .{});
     try expect_output(&.{
         .{
             .path = "types.zig",
@@ -2354,10 +2354,10 @@ test "gen.field with named enum and named default" {
     var buffer: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer buffer.deinit();
 
-    var vio: VirtualIo = try .init(std.testing.allocator);
+    var vio: Virtual_IO = try .init(std.testing.allocator);
     defer vio.deinit();
 
-    try db.to_zig(vio.io(), VirtualIo.root_dir, .{});
+    try db.to_zig(vio.io(), Virtual_IO.root_dir, .{});
     try expect_output(&.{
         .{
             .path = "types.zig",
@@ -2435,10 +2435,10 @@ test "gen.field with named enum and unnamed default" {
     var buffer: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer buffer.deinit();
 
-    var vio: VirtualIo = try .init(std.testing.allocator);
+    var vio: Virtual_IO = try .init(std.testing.allocator);
     defer vio.deinit();
 
-    try db.to_zig(vio.io(), VirtualIo.root_dir, .{});
+    try db.to_zig(vio.io(), Virtual_IO.root_dir, .{});
     try expect_output(&.{
         .{
             .path = "types.zig",
@@ -2513,10 +2513,10 @@ test "gen.field with anonymous enum" {
     var buffer: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer buffer.deinit();
 
-    var vio: VirtualIo = try .init(std.testing.allocator);
+    var vio: Virtual_IO = try .init(std.testing.allocator);
     defer vio.deinit();
 
-    try db.to_zig(vio.io(), VirtualIo.root_dir, .{});
+    try db.to_zig(vio.io(), Virtual_IO.root_dir, .{});
     try expect_output(&.{
         .{
             .path = "types.zig",
@@ -2591,10 +2591,10 @@ test "gen.field with anonymous enum and default" {
     var buffer: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer buffer.deinit();
 
-    var vio: VirtualIo = try .init(std.testing.allocator);
+    var vio: Virtual_IO = try .init(std.testing.allocator);
     defer vio.deinit();
 
-    try db.to_zig(vio.io(), VirtualIo.root_dir, .{});
+    try db.to_zig(vio.io(), Virtual_IO.root_dir, .{});
     try expect_output(&.{
         .{
             .path = "types.zig",
@@ -2676,10 +2676,10 @@ test "gen.namespaced register groups" {
     var buffer: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer buffer.deinit();
 
-    var vio: VirtualIo = try .init(std.testing.allocator);
+    var vio: Virtual_IO = try .init(std.testing.allocator);
     defer vio.deinit();
 
-    try db.to_zig(vio.io(), VirtualIo.root_dir, .{});
+    try db.to_zig(vio.io(), Virtual_IO.root_dir, .{});
     try expect_output(&.{
         .{
             .path = "ATmega328P.zig",
@@ -2789,10 +2789,10 @@ test "gen.peripheral with reserved register" {
     var buffer: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer buffer.deinit();
 
-    var vio: VirtualIo = try .init(std.testing.allocator);
+    var vio: Virtual_IO = try .init(std.testing.allocator);
     defer vio.deinit();
 
-    try db.to_zig(vio.io(), VirtualIo.root_dir, .{});
+    try db.to_zig(vio.io(), Virtual_IO.root_dir, .{});
     try expect_output(&.{
         .{
             .path = "ATmega328P.zig",
@@ -2892,10 +2892,10 @@ test "gen.peripheral with count" {
     var buffer: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer buffer.deinit();
 
-    var vio: VirtualIo = try .init(std.testing.allocator);
+    var vio: Virtual_IO = try .init(std.testing.allocator);
     defer vio.deinit();
 
-    try db.to_zig(vio.io(), VirtualIo.root_dir, .{});
+    try db.to_zig(vio.io(), Virtual_IO.root_dir, .{});
     try expect_output(&.{
         .{
             .path = "ATmega328P.zig",
@@ -2996,10 +2996,10 @@ test "gen.peripheral with count, padding required" {
     var buffer: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer buffer.deinit();
 
-    var vio: VirtualIo = try .init(std.testing.allocator);
+    var vio: Virtual_IO = try .init(std.testing.allocator);
     defer vio.deinit();
 
-    try db.to_zig(vio.io(), VirtualIo.root_dir, .{});
+    try db.to_zig(vio.io(), Virtual_IO.root_dir, .{});
     try expect_output(&.{
         .{
             .path = "ATmega328P.zig",
@@ -3101,10 +3101,10 @@ test "gen.register with count" {
     var buffer: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer buffer.deinit();
 
-    var vio: VirtualIo = try .init(std.testing.allocator);
+    var vio: Virtual_IO = try .init(std.testing.allocator);
     defer vio.deinit();
 
-    try db.to_zig(vio.io(), VirtualIo.root_dir, .{});
+    try db.to_zig(vio.io(), Virtual_IO.root_dir, .{});
     try expect_output(&.{
         .{
             .path = "ATmega328P.zig",
@@ -3218,10 +3218,10 @@ test "gen.register with count and fields" {
     var buffer: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer buffer.deinit();
 
-    var vio: VirtualIo = try .init(std.testing.allocator);
+    var vio: Virtual_IO = try .init(std.testing.allocator);
     defer vio.deinit();
 
-    try db.to_zig(vio.io(), VirtualIo.root_dir, .{});
+    try db.to_zig(vio.io(), Virtual_IO.root_dir, .{});
     try expect_output(&.{
         .{
             .path = "ATmega328P.zig",
@@ -3326,10 +3326,10 @@ test "gen.field with count, width of one, offset, and padding" {
     var buffer: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer buffer.deinit();
 
-    var vio: VirtualIo = try .init(std.testing.allocator);
+    var vio: Virtual_IO = try .init(std.testing.allocator);
     defer vio.deinit();
 
-    try db.to_zig(vio.io(), VirtualIo.root_dir, .{});
+    try db.to_zig(vio.io(), Virtual_IO.root_dir, .{});
     try expect_output(&.{
         .{
             .path = "types.zig",
@@ -3399,10 +3399,10 @@ test "gen.field with count, multi-bit width, offset, and padding" {
     var buffer: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer buffer.deinit();
 
-    var vio: VirtualIo = try .init(std.testing.allocator);
+    var vio: Virtual_IO = try .init(std.testing.allocator);
     defer vio.deinit();
 
-    try db.to_zig(vio.io(), VirtualIo.root_dir, .{});
+    try db.to_zig(vio.io(), Virtual_IO.root_dir, .{});
     try expect_output(&.{
         .{
             .path = "types.zig",
@@ -3463,10 +3463,10 @@ test "gen.interrupts.avr" {
     var buffer: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer buffer.deinit();
 
-    var vio: VirtualIo = try .init(std.testing.allocator);
+    var vio: Virtual_IO = try .init(std.testing.allocator);
     defer vio.deinit();
 
-    try db.to_zig(vio.io(), VirtualIo.root_dir, .{});
+    try db.to_zig(vio.io(), Virtual_IO.root_dir, .{});
     try expect_output(&.{
         .{
             .path = "ATmega328P.zig",
@@ -3559,10 +3559,10 @@ test "gen.peripheral type with register and field" {
     var buffer: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer buffer.deinit();
 
-    var vio: VirtualIo = try .init(std.testing.allocator);
+    var vio: Virtual_IO = try .init(std.testing.allocator);
     defer vio.deinit();
 
-    try db.to_zig(vio.io(), VirtualIo.root_dir, .{});
+    try db.to_zig(vio.io(), Virtual_IO.root_dir, .{});
     try expect_output(&.{
         .{
             .path = "types.zig",
@@ -3649,10 +3649,10 @@ test "gen.name collisions in enum name cause them to be anonymous" {
     var buffer: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer buffer.deinit();
 
-    var vio: VirtualIo = try .init(std.testing.allocator);
+    var vio: Virtual_IO = try .init(std.testing.allocator);
     defer vio.deinit();
 
-    try db.to_zig(vio.io(), VirtualIo.root_dir, .{});
+    try db.to_zig(vio.io(), Virtual_IO.root_dir, .{});
     try expect_output(&.{
         .{
             .path = "types.zig",
@@ -3730,10 +3730,10 @@ test "gen.pick one enum field in value collisions" {
     var buffer: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer buffer.deinit();
 
-    var vio: VirtualIo = try .init(std.testing.allocator);
+    var vio: Virtual_IO = try .init(std.testing.allocator);
     defer vio.deinit();
 
-    try db.to_zig(vio.io(), VirtualIo.root_dir, .{});
+    try db.to_zig(vio.io(), Virtual_IO.root_dir, .{});
     try expect_output(&.{
         .{
             .path = "types.zig",
@@ -3806,10 +3806,10 @@ test "gen.pick one enum field in value collisions" {
 //    var buffer: std.Io.Writer.Allocating = .init(std.testing.allocator);
 //    defer buffer.deinit();
 //
-//    var vio: VirtualIo = try .init(std.testing.allocator);
+//    var vio: Virtual_IO = try .init(std.testing.allocator);
 //    defer vio.deinit();
 //
-//    try db.to_zig(vio.io(), VirtualIo.root_dir, .{});
+//    try db.to_zig(vio.io(), Virtual_IO.root_dir, .{});
 //    try expect_output(&.{
 //        .{
 //            .path = "types.zig",
@@ -3883,10 +3883,10 @@ test "gen.pick one enum field in value collisions" {
 //    var buffer: std.Io.Writer.Allocating = .init(std.testing.allocator);
 //    defer buffer.deinit();
 //
-//    var vio: VirtualIo = try .init(std.testing.allocator);
+//    var vio: Virtual_IO = try .init(std.testing.allocator);
 //    defer vio.deinit();
 //
-//    try db.to_zig(vio.io(), VirtualIo.root_dir, .{});
+//    try db.to_zig(vio.io(), Virtual_IO.root_dir, .{});
 //    try expect_output(&.{
 //        .{
 //            .path = "types.zig",
@@ -3961,10 +3961,10 @@ test "gen.nested struct field in a peripheral" {
     var buffer: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer buffer.deinit();
 
-    var vio: VirtualIo = try .init(std.testing.allocator);
+    var vio: Virtual_IO = try .init(std.testing.allocator);
     defer vio.deinit();
 
-    try db.to_zig(vio.io(), VirtualIo.root_dir, .{});
+    try db.to_zig(vio.io(), Virtual_IO.root_dir, .{});
     try expect_output(&.{
         .{
             .path = "types.zig",
@@ -4046,10 +4046,10 @@ test "gen.nested struct field in a peripheral that has a named type" {
     var buffer: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer buffer.deinit();
 
-    var vio: VirtualIo = try .init(std.testing.allocator);
+    var vio: Virtual_IO = try .init(std.testing.allocator);
     defer vio.deinit();
 
-    try db.to_zig(vio.io(), VirtualIo.root_dir, .{});
+    try db.to_zig(vio.io(), Virtual_IO.root_dir, .{});
     try expect_output(&.{
         .{
             .path = "types.zig",
@@ -4131,10 +4131,10 @@ test "gen.nested struct field in a peripheral with offset" {
     var buffer: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer buffer.deinit();
 
-    var vio: VirtualIo = try .init(std.testing.allocator);
+    var vio: Virtual_IO = try .init(std.testing.allocator);
     defer vio.deinit();
 
-    try db.to_zig(vio.io(), VirtualIo.root_dir, .{});
+    try db.to_zig(vio.io(), Virtual_IO.root_dir, .{});
     try expect_output(&.{
         .{
             .path = "types.zig",
@@ -4223,10 +4223,10 @@ test "gen.nested struct field in nested struct field" {
     var buffer: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer buffer.deinit();
 
-    var vio: VirtualIo = try .init(std.testing.allocator);
+    var vio: Virtual_IO = try .init(std.testing.allocator);
     defer vio.deinit();
 
-    try db.to_zig(vio.io(), VirtualIo.root_dir, .{});
+    try db.to_zig(vio.io(), Virtual_IO.root_dir, .{});
     try expect_output(&.{
         .{
             .path = "types.zig",
@@ -4325,10 +4325,10 @@ test "gen.nested struct field next to register" {
     var buffer: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer buffer.deinit();
 
-    var vio: VirtualIo = try .init(std.testing.allocator);
+    var vio: Virtual_IO = try .init(std.testing.allocator);
     defer vio.deinit();
 
-    try db.to_zig(vio.io(), VirtualIo.root_dir, .{});
+    try db.to_zig(vio.io(), Virtual_IO.root_dir, .{});
     try expect_output(&.{
         .{
             .path = "types.zig",
@@ -4420,10 +4420,10 @@ test "gen.nested struct field with count next to register" {
         .offset_bytes = 0x20,
     });
 
-    var vio: VirtualIo = try .init(std.testing.allocator);
+    var vio: Virtual_IO = try .init(std.testing.allocator);
     defer vio.deinit();
 
-    try db.to_zig(vio.io(), VirtualIo.root_dir, .{});
+    try db.to_zig(vio.io(), Virtual_IO.root_dir, .{});
     try expect_output(&.{
         .{
             .path = "types.zig",

@@ -121,7 +121,7 @@ fn diagnostics() void {
 /// exchanging packets while the operator looks at the other board. A
 /// withdrawn request prints `io cancel`.
 var console: connection_policy.Console = .{};
-fn user_io(_: ?*anyopaque, request: smp.IoRequest) smp.IoAnswer {
+fn user_io(_: ?*anyopaque, request: smp.IO_Request) smp.IO_Answer {
     switch (request) {
         .display => |value| {
             std.log.info("SELFTEST ble_smp io display={d:0>6}", .{value});
@@ -138,7 +138,7 @@ fn user_io(_: ?*anyopaque, request: smp.IoRequest) smp.IoAnswer {
     console.refill(hal.usb_serial_jtag.read);
     while (console.line()) |line| {
         const reply = connection_policy.parse_reply(line);
-        const answer: ?smp.IoAnswer = switch (request) {
+        const answer: ?smp.IO_Answer = switch (request) {
             .compare => switch (reply) {
                 .yes => .accept,
                 .no => .reject,
@@ -277,7 +277,7 @@ fn run(allocator: std.mem.Allocator) !void {
         .store = adapter.interface(),
         .irk = irk,
         .io = switch (connection_policy.capability(method, central)) {
-            inline else => |capability| @field(smp.IoCapability, @tagName(capability)),
+            inline else => |capability| @field(smp.IO_Capability, @tagName(capability)),
         },
         .require_authenticated = authenticated,
         .io_fn = if (authenticated) user_io else null,

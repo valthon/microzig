@@ -1,7 +1,7 @@
 const std = @import("std");
 const Translator = @import("translate_c").Translator;
 
-pub const FreeRTOS_Port = enum {
+pub const PortName = enum {
     RP2040,
     RP2350_ARM,
     RP2350_RISCV,
@@ -25,14 +25,14 @@ const SourceSet = struct {
     include_dirs: []const []const u8 = &.{},
 };
 
-const CMacro = struct {
+const C_Macro = struct {
     name: []const u8,
     value: []const u8,
 };
 
 /// Everything needed to build one FreeRTOS port.
 const Port = struct {
-    id: FreeRTOS_Port,
+    id: PortName,
     description: []const u8,
     chip: Chip,
     /// FreeRTOS port implementation (e.g. from FreeRTOS-Kernel or a community-supported port repo).
@@ -41,13 +41,13 @@ const Port = struct {
     shims: SourceSet = .{},
     /// Local include directories that must shadow others when running translate-c.
     translate_c_include_dirs: []const []const u8 = &.{},
-    c_macros: []const CMacro = &.{},
+    c_macros: []const C_Macro = &.{},
     /// Hook for adding external dependencies (SDKs, vendor headers, ...) required by the port.
     /// It is called with the module that all port sources are compiled into.
     configure_external: ?*const fn (b: *std.Build, mod: *std.Build.Module, port: Port) void = null,
 };
 
-const pico_c_macros = [_]CMacro{
+const pico_c_macros = [_]C_Macro{
     // TODO: USE addConfigHeader instead?
     .{ .name = "configSMP_SPINLOCK_0", .value = "PICO_SPINLOCK_ID_OS1" },
     .{ .name = "configSMP_SPINLOCK_1", .value = "PICO_SPINLOCK_ID_OS2" },
@@ -81,7 +81,7 @@ const ports = [_]Port{
             },
         },
         .c_macros = &pico_c_macros,
-        .configure_external = configurePicoSDK,
+        .configure_external = configure_pico_sdk,
     },
     .{
         .id = .RP2350_ARM,
@@ -106,24 +106,24 @@ const ports = [_]Port{
         // Must come before the Pico SDK include dirs so it shadows the SDK's pico/platform.h
         .translate_c_include_dirs = &.{"translate_c_shims/rp2350"},
         .c_macros = &pico_c_macros,
-        .configure_external = configurePicoSDK,
+        .configure_external = configure_pico_sdk,
     },
 };
 
-fn findPort(id: FreeRTOS_Port) Port {
+fn find_port(id: PortName) Port {
     for (ports) |port| {
         if (port.id == id) return port;
     }
     @panic("Right now only RP2040 and RP2350_ARM ports are supported");
 }
 
-fn sourceSetRoot(b: *std.Build, set: SourceSet) std.Build.LazyPath {
+fn source_set_root(b: *std.Build, set: SourceSet) std.Build.LazyPath {
     const base = if (set.dependency) |name| b.dependency(name, .{}).path(".") else b.path(".");
     return base.path(b, set.root);
 }
 
-fn addSourceSet(b: *std.Build, mod: *std.Build.Module, set: SourceSet) void {
-    const root = sourceSetRoot(b, set);
+fn add_source_set(b: *std.Build, mod: *std.Build.Module, set: SourceSet) void {
+    const root = source_set_root(b, set);
 
     if (set.files.len > 0) {
         mod.addCSourceFiles(.{
@@ -138,12 +138,12 @@ fn addSourceSet(b: *std.Build, mod: *std.Build.Module, set: SourceSet) void {
     }
 }
 
-fn configurePicoSDK(b: *std.Build, mod: *std.Build.Module, port: Port) void {
+fn configure_pico_sdk(b: *std.Build, mod: *std.Build.Module, port: Port) void {
     const picosdk_dep = b.dependency("picosdk", .{});
-    addPicoSDKIncludeDirs(b, mod, picosdk_dep, port.chip);
+    add_pico_sdk_include_dirs(b, mod, picosdk_dep, port.chip);
 }
 
-const FreeRTOS_Config = struct {
+const Config = struct {
     // Scheduler related
     configUSE_IDLE_HOOK: bool = false,
     configUSE_TICK_HOOK: bool = false,
@@ -157,18 +157,18 @@ pub fn build(b: *std.Build) void {
 
     // Configurable options
     const port_name = b.option(
-        FreeRTOS_Port,
+        PortName,
         "port_name",
         "FreeRTOS port to use",
     ) orelse .RP2040;
 
-    const port = findPort(port_name);
+    const port = find_port(port_name);
 
     const cfg_idle_hook = b.option(bool, "idle_hook", "Enable FreeRTOS idle hook") orelse false;
     const cfg_tick_hook = b.option(bool, "tick_hook", "Enable FreeRTOS tick hook") orelse false;
 
     // In future this config might be validated against port-specific capabilities
-    const config = FreeRTOS_Config{
+    const config = Config{
         .configUSE_IDLE_HOOK = cfg_idle_hook,
         .configUSE_TICK_HOOK = cfg_tick_hook,
     };
@@ -207,11 +207,11 @@ pub fn build(b: *std.Build) void {
     freertos_lib.addIncludePath(freertos_kernel_dep.path("include"));
 
     // FreeRTOS port-specific files and include paths
-    addSourceSet(b, freertos_lib, port.port_sources);
+    add_source_set(b, freertos_lib, port.port_sources);
 
     // Port shims: partial re-implementations of SDK/platform functions that the
     // FreeRTOS port references but MicroZig does not provide.
-    addSourceSet(b, freertos_lib, port.shims);
+    add_source_set(b, freertos_lib, port.shims);
 
     // External dependencies required by the port (e.g. Pico SDK)
     if (port.configure_external) |configure| {
@@ -283,7 +283,7 @@ const files = [_][]const u8{
     "portable/MemMang/heap_1.c",
 };
 
-fn addPicoSDKIncludeDirs(
+fn add_pico_sdk_include_dirs(
     b: *std.Build,
     mod: *std.Build.Module,
     pico_sdk: *std.Build.Dependency,

@@ -14,7 +14,7 @@ protocol: ClassCode.Protocol(),
 itf_string: []const u8 = "",
 poll_interval: u8,
 country_code: usb.descriptor.HID.CountryCode = .NotSupported,
-report: usb.HID_report.Finalized,
+report: usb.HID_Report.Finalized,
 /// Monotonic time for the keyboard's idle rate. Defaults to the HAL clock when available.
 clock_us: ?Clock = default_clock(),
 
@@ -41,13 +41,13 @@ pub const Descriptor = extern struct {
     ep_in: desc.Endpoint,
 };
 
-fn has_boot_keyboard_layout(report: usb.HID_report.Finalized) bool {
-    const boot_report = usb.HID_report.Finalized.boot_keyboard;
+fn has_boot_keyboard_layout(report: usb.HID_Report.Finalized) bool {
+    const boot_report = usb.HID_Report.Finalized.boot_keyboard;
     return @sizeOf(report.in) == @sizeOf(boot_report.in) and @sizeOf(report.out) == @sizeOf(boot_report.out) and
         std.mem.eql(u8, report.descriptor, boot_report.descriptor);
 }
 
-fn validate_boot_options(comptime self: Driver, comptime runtime_report: usb.HID_report.Finalized) void {
+fn validate_boot_options(comptime self: Driver, comptime runtime_report: usb.HID_Report.Finalized) void {
     if (self.subclass != .Boot) return;
     if (self.protocol != .Boot)
         @compileError("HID Boot subclass requires the keyboard interface protocol");
@@ -58,7 +58,7 @@ fn validate_boot_options(comptime self: Driver, comptime runtime_report: usb.HID
 }
 
 /// HID driver with an IN and OUT endpoint.
-pub fn Runtime(report: usb.HID_report.Finalized) type {
+pub fn Runtime(report: usb.HID_Report.Finalized) type {
     const boot_layout = has_boot_keyboard_layout(report);
     const output_reports = comptime report.output_reports();
     return struct {
@@ -387,15 +387,15 @@ pub fn driver_info(
     alloc: *usb.DescriptorAllocator,
 ) usb.DriverInfo(Descriptor) {
     comptime self.validate_boot_options(self.report);
-    const HidRuntime = Runtime(self.report);
+    const HID_Runtime = Runtime(self.report);
     const out_packet_size = @min(
-        @max(@sizeOf(self.report.out), HidRuntime.class_data_len),
+        @max(@sizeOf(self.report.out), HID_Runtime.class_data_len),
         device_capabilities.max_packet_size,
     );
     assert(@sizeOf(self.report.in) <= device_capabilities.max_packet_size);
     return .{
         .Alloc = [device_capabilities.max_packet_size]u8,
-        .Runtime = HidRuntime,
+        .Runtime = HID_Runtime,
         .descriptor = .{
             .interface = .{
                 .interface_number = alloc.next_itf(),
