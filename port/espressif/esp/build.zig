@@ -3,6 +3,7 @@ const Import = std.Build.Module.Import;
 const microzig = @import("microzig/build-internals");
 
 const Self = @This();
+const h2_runtime_rom = "ld/esp32_h2/runtime_rom.ld";
 
 chips: struct {
     esp32_c3: *const microzig.Target,
@@ -267,6 +268,7 @@ pub fn init(dep: *std.Build.Dependency) ?Self {
                     // the same unified IROM/DROM and IRAM/DRAM layout as C6.
                     b.path("ld/esp32_c6/image_boot_sections.ld"),
                     b.path("ld/esp32_h2/rom_functions.ld"),
+                    b.path(h2_runtime_rom),
                 },
             ),
         },
@@ -383,19 +385,6 @@ pub fn init(dep: *std.Build.Dependency) ?Self {
     };
 }
 
-/// The target's linker settings with the H2 ROM routines the BLE callbacks call from RAM
-/// appended to its script, or as its script when it has none.
-fn with_ble_rom(target: *const microzig.Target) microzig.LinkerScript {
-    const b = target.dep.builder;
-    const rom = b.path("ld/esp32_h2/ble_rom.ld");
-    var script = target.linker_script;
-    script.file = if (target.linker_script.file) |file|
-        generate_linker_script(target.dep, "ble.ld", &.{ file, rom })
-    else
-        rom;
-    return script;
-}
-
 /// Add the pinned controller and baseband archives to an H2 BLE image.
 pub fn with_ble(_: Self, target: *const microzig.Target) *const microzig.Target {
     if (!std.mem.eql(u8, target.chip.name, "ESP32-H2"))
@@ -423,7 +412,6 @@ pub fn with_ble(_: Self, target: *const microzig.Target) *const microzig.Target 
     return target.derive(.{
         .chip = chip,
         .hal = hal,
-        .linker_script = with_ble_rom(target),
     });
 }
 

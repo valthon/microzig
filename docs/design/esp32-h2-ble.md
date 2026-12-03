@@ -83,9 +83,11 @@ H2 BLE is opt-in, both in the build and at comptime. The design deliberately lea
 ## Invariants
 
 - Every non-radio image (C3, C6 and H2), and every H2 image without `radios.ble` (the portable
-  802.15.4 images included), keeps the same flash payload as the base build. The app
-  descriptor's ELF digest and the image checksums derived from it may vary with ELF metadata.
-  C3 and C6 radio images may change.
+  802.15.4 images included), keeps the same flash payload as the base build, except where a
+  shared change says otherwise: the
+  H2 ROM routine mapping
+  changes H2 images that call those routines. The app descriptor's ELF digest and the image
+  checksums derived from it may vary with ELF metadata. C3 and C6 radio images may change.
 - No file in the H2 BLE import closure imports `hal/radio.zig`, the `hal/radio/` files
   `osi.zig`, `timer.zig`, `wifi.zig`, `coex.zig` and `bluetooth.zig`, or the `esp-wifi-driver`
   module. The closure follows every relative `@import` string from `esp32_h2_bluetooth.zig`,
@@ -238,7 +240,7 @@ flash cache.
 | `os_memblock_get`, `os_memblock_put` and their helpers | `bt/porting/mem/os_mempool.c` `MEMPOOL_IRAM_ATTR` |
 | The `assert`, `random` and `reset_modem` hooks | Both `bt.c` files: `osi_assert_wrapper`, `osi_random_wrapper`, `esp_reset_modem` |
 | The SYSTIMER reads and waits those callbacks make, inlined (`systimer.Unit.*_resident`) | `esp_timer` and `esp_random`, which IDF keeps in IRAM |
-| On H2, the 64-bit division routines and `memset`, from ROM (`ld/esp32_h2/ble_rom.ld`) | `esp_rom/esp32h2/ld/esp32h2.rom.libgcc.ld` and `esp32h2.rom.libc.ld`; C6 images already link the ROM copies |
+| The 64-bit division routines, `memcpy`, `memmove` and `memset`, from ROM in every C6 and H2 image | `esp_rom/esp32h2/ld/esp32h2.rom.libgcc.ld`, `esp32h2.rom.libc.ld`, `esp32h2.rom.libc-suboptimal_for_misaligned_mem.ld` |
 
 Three kinds of call leave RAM: into `hal.rtos`, into the application's allocator when NPL
 creates or frees an event, and into a cold function named `fail` or `fail_*` that only
@@ -408,8 +410,10 @@ stays rejected.
 - `os_mempool_*`, `os_memblock_*`, `os_ext_mempool_register_cb`: the core's `os_mempool` exports.
 - `malloc`, `free`, `__assert_func`: strong exports of the `blob_osi` functions from the H2
   module. On the C6 they stay weak exports in `osi.export_symbols`.
-- `memcpy`, `memmove`, `memset`, `memcmp`, `strlen`, `__divdi3`, `__udivdi3`, `__umoddi3`,
-  `__popcountsi2`, and the soft-float helpers that `libprintf.a` needs: compiler_rt.
+- `memcpy`, `memmove`, `memset` and the signed and unsigned 64-bit division and remainder
+  helpers: ROM bindings from `ld/esp32_h2/runtime_rom.ld`.
+- `memcmp`, `strlen`, `__popcountsi2`, and the soft-float helpers that `libprintf.a`
+  needs: compiler_rt.
 - `strcmp`, `strncmp` (`esp32h2.rom.libc-suboptimal_for_misaligned_mem.ld`), `abs`
   (`esp32h2.rom.libc.ld`), `ets_printf` and `rom_gpio_matrix_out` (`esp32h2.rom.ld`), and
   `esp_rom_gpio_connect_out_signal` (`esp32h2.rom.api.ld`): PROVIDE lines in
