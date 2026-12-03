@@ -623,6 +623,21 @@ bootloader enables the analog I²C master before using it. The H2 IDF restart
 path pulses `PCR_MODEM_CONF` without the C6 modem syscon and lpcon reset
 sequence. The H2 flash driver uses the ROM software system reset.
 
+Build `-Doptimize=ReleaseSmall -Dexample=selftest_restart` in
+`examples/espressif/esp`. Flash `esp32_c6_selftest_restart` with the ESP-IDF
+second-stage bootloader using the normal image-boot layout. Start from power-on
+or an RTC-watchdog reset from download mode, and keep a USB Serial/JTAG monitor
+open across the automatic restart. No external wiring or host action is needed
+between boots. The first boot prints
+a marker stored in LP SRAM and calls restart with a running RTC watchdog.
+The second boot reports `SELFTEST restart DONE pass=1 fail=0` only if main
+runs again with the marker intact and software CPU reset cause `0x0c`
+(ESP32-C6 TRM v1.2 §8.1.1 and Table 8.1-1). An unexpected boot, including RTC
+watchdog recovery, reports `SELFTEST restart DONE pass=0 fail=1`. On silicon
+revision v0.0 the test does not run and reports `DONE pass=0 fail=0`: erratum
+RES-7080 makes the reset cause after an RTC watchdog reset unreliable there.
+Hardware evidence is pending a bench run.
+
 ### I2C master peer self-test
 
 `selftest_i2c` on C3 and C6 expects `SELFTEST i2c DONE pass=8 fail=0`:

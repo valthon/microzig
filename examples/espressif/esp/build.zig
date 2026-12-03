@@ -488,6 +488,7 @@ pub fn build(b: *std.Build) void {
         .{ .name = "selftest_rng", .file = "src/selftest_rng.zig", .chips = &.{.esp32_h2} },
         .{ .chips = &.{ .esp32_c3, .esp32_c6, .esp32_h2 }, .name = "selftest_timers", .file = "src/selftest_timers.zig" },
         .{ .chips = &.{ .esp32_c3, .esp32_c6, .esp32_h2 }, .name = "selftest_rwdt", .file = "src/selftest_rwdt.zig", .features = .{ .flashless = false } },
+        .{ .chips = &.{.esp32_c6}, .name = "selftest_restart", .file = "src/selftest_restart.zig", .features = .{ .image_boot_only = true } },
         .{ .name = "selftest_usj_log", .file = "src/selftest_usj_log.zig", .chips = &.{ .esp32_c3, .esp32_c6, .esp32_h2 } },
         .{ .chips = &.{ .esp32_c3, .esp32_c6, .esp32_h2 }, .name = "selftest_usj", .file = "src/selftest_usj.zig" },
         .{ .chips = &.{ .esp32_c3, .esp32_c6, .esp32_h2 }, .name = "rtt_log", .file = "src/rtt_log.zig" },
