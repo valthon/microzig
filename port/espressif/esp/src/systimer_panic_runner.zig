@@ -12,9 +12,16 @@ pub fn check_systimer_panic(message: []const u8, _: ?usize) noreturn {
     std.process.exit(if (verify()) 0 else 1);
 }
 
-pub fn main() void {
+/// The test to run: the suffix given as the first argument, or the `State.read` case.
+pub fn main(init: std.process.Init.Minimal) void {
+    // Windows decodes its command line into a buffer.
+    var buffer: [4096]u8 = undefined;
+    var fixed: std.heap.FixedBufferAllocator = .init(&buffer);
+    var args = init.args.iterateAllocator(fixed.allocator()) catch std.process.exit(6);
+    _ = args.skip();
+    const suffix = args.next() orelse "SYSTIMER first timeout panics";
     for (builtin.test_functions) |test_fn| {
-        if (!std.mem.endsWith(u8, test_fn.name, "SYSTIMER first timeout panics")) continue;
+        if (!std.mem.endsWith(u8, test_fn.name, suffix)) continue;
         test_fn.func() catch std.process.exit(4);
         std.process.exit(2);
     }

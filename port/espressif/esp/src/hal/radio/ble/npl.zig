@@ -53,7 +53,7 @@ pub const State = struct {
 
     // The worker samples even with no armed callouts, so each observation
     // is less than one native counter period after the previous one.
-    fn observe_clock(self: *State, raw: u52) u64 {
+    fn observe_clock(self: *State, raw: u52) linksection(".ram_text") u64 {
         self.clock +%= raw -% @as(u52, @truncate(self.clock));
         return self.clock;
     }
@@ -74,30 +74,45 @@ pub const State = struct {
 };
 // The controller blob is a process-wide singleton; only ABI trampolines use this.
 var active: *State = undefined;
-fn alloc(comptime T: type) *T {
+// IDF v6.1.1 builds the NPL callbacks the controller reaches from its IRAM code with
+// `IRAM_ATTR` (porting/npl/freertos/src/npl_os_freertos.c), so they and their helpers here
+// are in `.ram_text`; the init and deinit callbacks IDF leaves in flash stay there. Three
+// kinds of call leave RAM: into `hal.rtos` (#148), into the application's allocator to
+// create or free an event, and into `fail` on a fatal error, as IDF's IRAM callbacks leave
+// through `assert`. Scheduler calls are made with `.never_inline`, so the scheduler's own
+// constants and panics stay behind that call. `zig build test-ble-ram -Doptimize=ReleaseSmall`
+// in examples/espressif/esp checks linked images for any other path to flash.
+
+/// The only way out of a RAM callback on a fatal error: the call carries no flash constant.
+noinline fn fail(comptime message: []const u8) noreturn {
+    @branchHint(.cold);
+    @panic(message);
+}
+/// Runs from flash: it calls the application's allocator.
+noinline fn alloc(comptime T: type) *T {
     return active.allocator.create(T) catch @panic("BLE NPL allocation failed");
 }
-fn object(comptime T: type, h: *Handle) *T {
-    return optional_object(T, h) orelse @panic("BLE NPL object not initialized");
+fn object(comptime T: type, h: *Handle) linksection(".ram_text") *T {
+    return optional_object(T, h) orelse fail("BLE NPL object not initialized");
 }
-fn optional_object(comptime T: type, h: *Handle) ?*T {
+fn optional_object(comptime T: type, h: *Handle) linksection(".ram_text") ?*T {
     return @ptrCast(@alignCast(h.ptr));
 }
-fn duration_ms(ms: u32) rtos.Duration {
+fn duration_ms(ms: u32) linksection(".ram_text") rtos.Duration {
     return .from_ms_at_least(ms);
 }
 
-fn timeout(ms: u32) rtos.Timeout {
+fn timeout(ms: u32) linksection(".ram_text") rtos.Timeout {
     return switch (ms) {
         0 => .non_blocking,
         0xffffffff => .never,
         else => .{ .after = duration_ms(ms) },
     };
 }
-fn started() callconv(.c) bool {
+fn started() linksection(".ram_text") callconv(.c) bool {
     return rtos.is_initialized();
 }
-pub fn current_task() callconv(.c) ?*anyopaque {
+pub fn current_task() linksection(".ram_text") callconv(.c) ?*anyopaque {
     const task = rtos.get_current_task();
     return task.ble.handle orelse task;
 }
@@ -118,19 +133,19 @@ fn eventq_deinit(h: *Handle) callconv(.c) void {
     active.allocator.destroy(q);
     h.ptr = null;
 }
-fn eventq_get(h: *Handle, ms: u32) callconv(.c) ?*Handle {
-    if (ms != 0) rtos.require_task_context();
+fn eventq_get(h: *Handle, ms: u32) linksection(".ram_text") callconv(.c) ?*Handle {
+    if (ms != 0 and rtos.in_isr()) fail("RTOS operation requires task context");
     const q = object(EventQueue, h);
     const cs = cs_enter();
     defer cs.leave();
-    return eventq_get_until(q, .init(timeout(ms)), rtos.Semaphore.take_until);
+    return eventq_get_until(q, @call(.never_inline, rtos.ResolvedTimeout.init, .{timeout(ms)}), rtos.Semaphore.take_until);
 }
 
 fn eventq_get_until(
     q: *EventQueue,
     deadline: rtos.ResolvedTimeout,
     comptime wait: fn (*rtos.Semaphore, rtos.ResolvedTimeout) rtos.TimeoutError!void,
-) ?*Handle {
+) linksection(".ram_text") ?*Handle {
     while (true) {
         if (q.head) |ev| {
             q.head = ev.next;
@@ -140,22 +155,22 @@ fn eventq_get_until(
             return ev.handle;
         }
         if (deadline == .non_blocking) return null;
-        wait(&q.wake, deadline) catch return null;
+        @call(.never_inline, wait, .{ &q.wake, deadline }) catch return null;
         // The wake may have succeeded before expiry, and time can advance
         // before the queue retries its predicate.
-        _ = deadline.tick() catch {
+        _ = @call(.never_inline, rtos.ResolvedTimeout.tick, .{deadline}) catch {
             if (q.head != null) {
                 // This waiter took the notification but leaves its event queued.
                 var hptw = false;
-                q.wake.give_from_isr(&hptw);
-                if (hptw) rtos.yield_from_isr();
+                @call(.never_inline, rtos.Semaphore.give_from_isr, .{ &q.wake, &hptw });
+                if (hptw) @call(.never_inline, rtos.yield_from_isr, .{});
             }
             return null;
         };
     }
 }
 
-fn put(h: *Handle, eh: *Handle, front: bool) void {
+fn put(h: *Handle, eh: *Handle, front: bool) linksection(".ram_text") void {
     const q = object(EventQueue, h);
     const ev = object(Event, eh);
     const cs = cs_enter();
@@ -172,16 +187,16 @@ fn put(h: *Handle, eh: *Handle, front: bool) void {
         q.tail = ev;
     }
     var hptw = false;
-    q.wake.give_from_isr(&hptw);
-    if (hptw) rtos.yield_from_isr();
+    @call(.never_inline, rtos.Semaphore.give_from_isr, .{ &q.wake, &hptw });
+    if (hptw) @call(.never_inline, rtos.yield_from_isr, .{});
 }
-fn eventq_put(h: *Handle, ev: *Handle) callconv(.c) void {
+fn eventq_put(h: *Handle, ev: *Handle) linksection(".ram_text") callconv(.c) void {
     put(h, ev, false);
 }
-fn eventq_front(h: *Handle, ev: *Handle) callconv(.c) void {
+fn eventq_front(h: *Handle, ev: *Handle) linksection(".ram_text") callconv(.c) void {
     put(h, ev, true);
 }
-fn eventq_remove(h: *Handle, eh: *Handle) callconv(.c) void {
+fn eventq_remove(h: *Handle, eh: *Handle) linksection(".ram_text") callconv(.c) void {
     const q = object(EventQueue, h);
     const ev = object(Event, eh);
     const cs = cs_enter();
@@ -201,15 +216,15 @@ fn eventq_remove(h: *Handle, eh: *Handle) callconv(.c) void {
         it = &item.next;
     }
 }
-fn event_run(h: *Handle) callconv(.c) void {
+fn event_run(h: *Handle) linksection(".ram_text") callconv(.c) void {
     object(Event, h).callback(h);
 }
-fn eventq_empty(h: *Handle) callconv(.c) bool {
+fn eventq_empty(h: *Handle) linksection(".ram_text") callconv(.c) bool {
     const cs = cs_enter();
     defer cs.leave();
     return object(EventQueue, h).head == null;
 }
-fn event_init(h: *Handle, callback: Callback, arg: ?*anyopaque) callconv(.c) void {
+fn event_init(h: *Handle, callback: Callback, arg: ?*anyopaque) linksection(".ram_text") callconv(.c) void {
     // The blob can initialize an event again, and can pass uninitialized
     // storage. Test ownership by the handle address, never its old contents.
     const cs = cs_enter();
@@ -225,12 +240,12 @@ fn event_init(h: *Handle, callback: Callback, arg: ?*anyopaque) callconv(.c) voi
     const ev = alloc(Event);
     install_event(ev, h, callback, arg);
 }
-fn install_event(ev: *Event, h: *Handle, callback: Callback, arg: ?*anyopaque) void {
+fn install_event(ev: *Event, h: *Handle, callback: Callback, arg: ?*anyopaque) linksection(".ram_text") void {
     ev.* = .{ .callback = callback, .arg = arg, .handle = h, .allocation_next = active.events };
     active.events = ev;
     h.ptr = ev;
 }
-fn event_deinit(h: *Handle) callconv(.c) void {
+fn event_deinit(h: *Handle) linksection(".ram_text") callconv(.c) void {
     if (h.ptr == null) return;
     const cs = cs_enter();
     defer cs.leave();
@@ -247,7 +262,7 @@ fn event_deinit(h: *Handle) callconv(.c) void {
     active.allocator.destroy(ev);
     h.ptr = null;
 }
-fn event_reset(h: *Handle) callconv(.c) void {
+fn event_reset(h: *Handle) linksection(".ram_text") callconv(.c) void {
     const cs = cs_enter();
     defer cs.leave();
     const ev = object(Event, h);
@@ -256,17 +271,17 @@ fn event_reset(h: *Handle) callconv(.c) void {
         eventq_remove(&qh, h);
     }
 }
-fn event_queued(h: *Handle) callconv(.c) bool {
+fn event_queued(h: *Handle) linksection(".ram_text") callconv(.c) bool {
     const cs = cs_enter();
     defer cs.leave();
     return object(Event, h).queue != null;
 }
-fn event_arg(h: *Handle) callconv(.c) ?*anyopaque {
+fn event_arg(h: *Handle) linksection(".ram_text") callconv(.c) ?*anyopaque {
     const cs = cs_enter();
     defer cs.leave();
     return object(Event, h).arg;
 }
-fn event_set_arg(h: *Handle, arg: ?*anyopaque) callconv(.c) void {
+fn event_set_arg(h: *Handle, arg: ?*anyopaque) linksection(".ram_text") callconv(.c) void {
     const cs = cs_enter();
     defer cs.leave();
     object(Event, h).arg = arg;
@@ -287,11 +302,11 @@ fn mutex_deinit(h: *Handle) callconv(.c) c_int {
     h.ptr = null;
     return 0;
 }
-fn mutex_pend(h: *Handle, ms: u32) callconv(.c) c_int {
+fn mutex_pend(h: *Handle, ms: u32) linksection(".ram_text") callconv(.c) c_int {
     const m = optional_object(Mutex, h) orelse return invalid_param;
     if (rtos.in_isr()) {
-        if (ms != 0) @panic("BLE NPL blocking mutex pend in ISR");
-        m.base.lock_with_timeout(.non_blocking) catch return timed_out;
+        if (ms != 0) fail("BLE NPL blocking mutex pend in ISR");
+        @call(.never_inline, rtos.Mutex.lock_with_timeout, .{ &m.base, timeout(0) }) catch return timed_out;
         return 0;
     }
     const task = rtos.get_current_task();
@@ -303,23 +318,23 @@ fn mutex_pend(h: *Handle, ms: u32) callconv(.c) c_int {
             return 0;
         }
     }
-    m.base.lock_with_timeout(timeout(ms)) catch return timed_out;
+    @call(.never_inline, rtos.Mutex.lock_with_timeout, .{ &m.base, timeout(ms) }) catch return timed_out;
     const cs = cs_enter();
     defer cs.leave();
     m.owner = task;
     m.depth = 1;
     return 0;
 }
-fn mutex_release(h: *Handle) callconv(.c) c_int {
+fn mutex_release(h: *Handle) linksection(".ram_text") callconv(.c) c_int {
     const m = optional_object(Mutex, h) orelse return invalid_param;
-    if (rtos.in_isr()) return if (m.base.try_unlock_from_isr()) 0 else bad_mutex;
+    if (rtos.in_isr()) return if (@call(.never_inline, rtos.Mutex.try_unlock_from_isr, .{&m.base})) 0 else bad_mutex;
     const cs = cs_enter();
     defer cs.leave();
     if (m.owner != rtos.get_current_task() or m.depth == 0) return bad_mutex;
     m.depth -= 1;
     if (m.depth == 0) {
         m.owner = null;
-        m.base.unlock();
+        @call(.never_inline, rtos.Mutex.unlock, .{&m.base});
     }
     return 0;
 }
@@ -338,27 +353,27 @@ fn sem_deinit(h: *Handle) callconv(.c) c_int {
     h.ptr = null;
     return 0;
 }
-fn sem_pend(h: *Handle, ms: u32) callconv(.c) c_int {
+fn sem_pend(h: *Handle, ms: u32) linksection(".ram_text") callconv(.c) c_int {
     const s = optional_object(rtos.Semaphore, h) orelse return invalid_param;
     if (rtos.in_isr()) {
-        if (ms != 0) @panic("BLE NPL blocking semaphore pend in ISR");
-        return if (s.take_from_isr()) 0 else timed_out;
+        if (ms != 0) fail("BLE NPL blocking semaphore pend in ISR");
+        return if (@call(.never_inline, rtos.Semaphore.take_from_isr, .{s})) 0 else timed_out;
     }
-    s.take_with_timeout(timeout(ms)) catch return timed_out;
+    @call(.never_inline, rtos.Semaphore.take_with_timeout, .{ s, timeout(ms) }) catch return timed_out;
     return 0;
 }
-fn sem_release(h: *Handle) callconv(.c) c_int {
+fn sem_release(h: *Handle) linksection(".ram_text") callconv(.c) c_int {
     const s = optional_object(rtos.Semaphore, h) orelse return invalid_param;
     const cs = cs_enter();
     defer cs.leave();
     // npl_freertos_sem_release asserts on a failed give.
-    if (s.current_value == s.max_value) @panic("BLE NPL semaphore is full");
+    if (s.current_value == s.max_value) fail("BLE NPL semaphore is full");
     var hptw = false;
-    s.give_from_isr(&hptw);
-    if (hptw) rtos.yield_from_isr();
+    @call(.never_inline, rtos.Semaphore.give_from_isr, .{ s, &hptw });
+    if (hptw) @call(.never_inline, rtos.yield_from_isr, .{});
     return 0;
 }
-fn sem_count(h: *Handle) callconv(.c) u16 {
+fn sem_count(h: *Handle) linksection(".ram_text") callconv(.c) u16 {
     const cs = cs_enter();
     defer cs.leave();
     return @intCast(object(rtos.Semaphore, h).current_value);
@@ -400,10 +415,10 @@ fn callout_init(h: *Handle, q: ?*Handle, cb: Callback, arg: ?*anyopaque) callcon
     h.ptr = co;
     return 0;
 }
-fn callout_reset(h: *Handle, ms: u32) callconv(.c) c_int {
+fn callout_reset(h: *Handle, ms: u32) linksection(".ram_text") callconv(.c) c_int {
     return reset_callout(h, ms, clock_ticks);
 }
-fn reset_callout(h: *Handle, ms: u32, comptime now: anytype) c_int {
+fn reset_callout(h: *Handle, ms: u32, comptime now: anytype) linksection(".ram_text") c_int {
     // npl_freertos_callout_reset maps invalid timer arguments to INVALID_PARAM.
     // The 32-bit millisecond ABI queries use signed deltas.
     if (ms > 0x7fffffff) return invalid_param;
@@ -417,7 +432,7 @@ fn reset_callout(h: *Handle, ms: u32, comptime now: anytype) c_int {
     co.deadline = active.observe_clock(now()) +% (@as(u64, @max(ms, 1)) * ticks_per_ms + 1);
     return 0;
 }
-fn callout_stop(h: *Handle) callconv(.c) void {
+fn callout_stop(h: *Handle) linksection(".ram_text") callconv(.c) void {
     const cs = cs_enter();
     defer cs.leave();
     if (h.ptr == null) return; // IDF permits stop on a zeroed callout.
@@ -448,33 +463,33 @@ fn callout_deinit(h: *Handle) callconv(.c) void {
         active.allocator.destroy(co);
     }
 }
-fn callout_mem_reset(h: *Handle) callconv(.c) void {
+fn callout_mem_reset(h: *Handle) linksection(".ram_text") callconv(.c) void {
     event_reset(&object(Callout, h).event);
 }
-fn callout_active(h: *Handle) callconv(.c) bool {
+fn callout_active(h: *Handle) linksection(".ram_text") callconv(.c) bool {
     const cs = cs_enter();
     defer cs.leave();
     return object(Callout, h).deadline != null;
 }
-fn callout_ticks(h: *Handle) callconv(.c) u32 {
+fn callout_ticks(h: *Handle) linksection(".ram_text") callconv(.c) u32 {
     const cs = cs_enter();
     defer cs.leave();
     const end = object(Callout, h).deadline orelse return 0;
     return expiry_ms(end);
 }
-fn callout_remaining(h: *Handle, now: u32) callconv(.c) u32 {
+fn callout_remaining(h: *Handle, now: u32) linksection(".ram_text") callconv(.c) u32 {
     const cs = cs_enter();
     defer cs.leave();
     const end = object(Callout, h).deadline orelse return 0;
     const delta: i32 = @bitCast(expiry_ms(end) -% now);
     return if (delta > 0) @intCast(delta) else 0;
 }
-fn callout_arg(h: *Handle, arg: ?*anyopaque) callconv(.c) void {
+fn callout_arg(h: *Handle, arg: ?*anyopaque) linksection(".ram_text") callconv(.c) void {
     event_set_arg(&object(Callout, h).event, arg);
 }
 // The ABI reports the nominal expiry in milliseconds, as IDF v6.1.1
 // npl_os_freertos.c:1239–1308 does. Dispatch uses the padded native deadline.
-fn expiry_ms(end: u64) u32 {
+fn expiry_ms(end: u64) linksection(".ram_text") u32 {
     return @truncate((end -% 1) / ticks_per_ms);
 }
 
@@ -483,41 +498,41 @@ fn callout_expired(now: u64, end: u64) bool {
 }
 
 /// Caller holds the interrupt mask across the hardware snapshot.
-fn clock_ticks() u52 {
+fn clock_ticks() linksection(".ram_text") u52 {
     if (callbacks.host_test) {
         if (@hasDecl(microzig, "ble_scheduler_test")) return microzig.radio_test.npl_clock_ticks;
         return 0;
     }
-    return systimer.Unit.unit0.read();
+    return systimer.Unit.unit0.read_resident();
 }
 
-fn time_get() callconv(.c) u32 {
+fn time_get() linksection(".ram_text") callconv(.c) u32 {
     const cs = cs_enter();
     defer cs.leave();
     return @truncate(active.observe_clock(clock_ticks()) / ticks_per_ms);
 }
-fn time_convert(n: u32, out: *u32) callconv(.c) c_int {
+fn time_convert(n: u32, out: *u32) linksection(".ram_text") callconv(.c) c_int {
     out.* = n;
     return 0;
 }
-fn time_identity(n: u32) callconv(.c) u32 {
+fn time_identity(n: u32) linksection(".ram_text") callconv(.c) u32 {
     return n;
 }
-fn time_delay(ms: u32) callconv(.c) void {
-    rtos.sleep(duration_ms(ms));
+fn time_delay(ms: u32) linksection(".ram_text") callconv(.c) void {
+    @call(.never_inline, rtos.sleep, .{duration_ms(ms)});
 }
-fn critical_enter() callconv(.c) u32 {
+fn critical_enter() linksection(".ram_text") callconv(.c) u32 {
     const enabled = microzig.cpu.interrupt.globally_enabled();
     microzig.cpu.interrupt.disable_interrupts();
     return @intFromBool(enabled);
 }
-fn critical_exit(enabled: u32) callconv(.c) void {
+fn critical_exit(enabled: u32) linksection(".ram_text") callconv(.c) void {
     if (enabled != 0) microzig.cpu.interrupt.enable_interrupts();
 }
-fn time_forever() callconv(.c) u32 {
+fn time_forever() linksection(".ram_text") callconv(.c) u32 {
     return 0xffffffff;
 }
-fn in_critical() callconv(.c) u8 {
+fn in_critical() linksection(".ram_text") callconv(.c) u8 {
     return @intFromBool(!microzig.cpu.interrupt.globally_enabled());
 }
 // A positive delay lets other tasks run even when a tick exceeds 1 ms.
@@ -612,7 +627,10 @@ pub const Funcs = extern struct {
     p_ble_npl_hw_is_in_critical: @TypeOf(&in_critical) = &in_critical,
     p_ble_npl_eventq_put_to_front: @TypeOf(&eventq_front) = &eventq_front,
 };
-pub const funcs: Funcs = .{};
+/// The controller keeps this pointer and reads the table on every call, from IRAM code
+/// included, so the table is in RAM: IDF v6.1.1 copies `npl_funcs_ro` into internal RAM
+/// (`npl_freertos_funcs_init`). `.dram1` is IDF's `DRAM_ATTR` section.
+pub const funcs: Funcs linksection(".dram1.ble_npl_funcs") = .{};
 
 fn no_op_event(_: *Handle) callconv(.c) void {}
 

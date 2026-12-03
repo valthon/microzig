@@ -95,6 +95,33 @@ pub const State = struct {
             std.debug.panic("SYSTIMER {t} snapshot timed out", .{unit});
     }
 
+    /// `read` for code in RAM, inlined into the caller. The same steps as `synthetic` and
+    /// `finish`, without the optional temporaries the compiler would copy from flash
+    /// constants. A failed first snapshot calls `fail`.
+    pub inline fn read_resident(self: *State, comptime interrupt: type, io: anytype, comptime fail: fn () noreturn) u52 {
+        {
+            const cs = interrupt.enter_critical_section();
+            defer cs.leave();
+            if (self.failed) return @call(.always_inline, advance, .{self});
+        }
+        var value: u52 = 0;
+        const valid = if (try_read(io)) |snapshot_value| valid: {
+            value = snapshot_value;
+            break :valid true;
+        } else |_| false;
+        {
+            const cs = interrupt.enter_critical_section();
+            defer cs.leave();
+            if (self.failed) return @call(.always_inline, advance, .{self});
+            if (valid) {
+                self.last = @max(self.last, value);
+                return value;
+            }
+            self.failed = true;
+        }
+        fail();
+    }
+
     pub fn read_or_fallback(self: *State, comptime interrupt: type, io: anytype) u52 {
         if (self.synthetic(interrupt)) |value| return value;
         return self.finish(interrupt, try_read(io), true).?;

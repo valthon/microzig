@@ -224,6 +224,42 @@ The hook return values on both chips follow these IDF v6.1.1 sources.
 | NPL callouts | H2 follows the asserting pool paths in `npl_os_freertos.c:1014–1021` and `:255–266`. C6 coexistence retains the controller shim's return of `BLE_NPL_ENOMEM` (`nimble_npl.h:36`) for either allocation and rolls back a partial allocation. MicroZig serves callouts from its existing worker without creating a timer for each callout. `npl_freertos_callout_reset` maps invalid timer arguments to `BLE_NPL_INVALID_PARAM`. MicroZig uses this result for delays outside its signed millisecond range. Inactive or expired callout queries return zero as applicable. |
 | Other NPL hooks | `npl_os_freertos.c` `npl_funcs_ro` leaves the optional ISR setter null and returns scheduler state, task ID, milliseconds or interrupt state. The ESP timer conversions are 32-bit millisecond identities and succeed for the full input range. |
 
+#### Callbacks in RAM
+
+The controller calls its porting callbacks from code it links into `.iram1`, and it keeps
+pointers to the NPL and `ExtFuncs` tables, reading them on every call. On both chips the core
+places these as IDF v6.1.1 does, so a callback never fetches code or constants through the
+flash cache.
+
+| Placed in RAM | IDF v6.1.1 source |
+| --- | --- |
+| The NPL table and the `ExtFuncs` table (`.dram1`) | `npl_os_freertos.c` `npl_freertos_funcs_init` copies `npl_funcs_ro` into internal RAM; both `bt.c` files' `ext_funcs_ro` is writable data |
+| Every NPL callback except the queue, mutex, semaphore and callout init and deinit callbacks (`.ram_text`) | `npl_os_freertos.c` `IRAM_ATTR` |
+| `os_memblock_get`, `os_memblock_put` and their helpers | `bt/porting/mem/os_mempool.c` `MEMPOOL_IRAM_ATTR` |
+| The `assert`, `random` and `reset_modem` hooks | Both `bt.c` files: `osi_assert_wrapper`, `osi_random_wrapper`, `esp_reset_modem` |
+| The SYSTIMER reads and waits those callbacks make, inlined (`systimer.Unit.*_resident`) | `esp_timer` and `esp_random`, which IDF keeps in IRAM |
+| On H2, the 64-bit division routines and `memset`, from ROM (`ld/esp32_h2/ble_rom.ld`) | `esp_rom/esp32h2/ld/esp32h2.rom.libgcc.ld` and `esp32h2.rom.libc.ld`; C6 images already link the ROM copies |
+
+Three kinds of call leave RAM: into `hal.rtos`, into the application's allocator when NPL
+creates or frees an event, and into a cold function named `fail` or `fail_*` that only
+panics, as IDF's IRAM callbacks leave through `assert`. Code in RAM avoids aggregate
+temporaries the compiler would copy from flash constants, and makes its scheduler calls with
+`.never_inline` so the scheduler's constants and panics stay behind the call.
+
+The checked images are linked with `--emit-relocs`, which changes only the order in which the
+linker places `.eh_frame` and `.eh_frame_hdr`. `zig build test-ble-ram -Doptimize=ReleaseSmall`
+in `examples/espressif/esp`, which the ReleaseSmall build also runs, reads a C6 BLE, a C6 Wi-Fi
++ BLE and an H2 BLE image. From the table roots it follows every retained relocation through
+the port's code and data in RAM, plus the direct calls the assembler resolved inside
+`.ram_text`, and fails on any reference into flash other than a call into one of those exits.
+It also fails on a `lui` without a relocation whose value, plus a 12-bit offset, could reach
+flash, and on a relocation type it does not know. The standalone step fails unless it runs in
+ReleaseSmall with at least one checked image selected. Because a flash address fails where the
+code first forms it, how the value later moves (a branch join, a tail call, a stack spill) does
+not matter. Linked fixtures with the same tables check that a clean image passes and that each
+of those shapes, a RAM pointer to flash and a call into flash, fails. Debug and ReleaseSafe
+images keep safety panics whose messages are in flash, so the check covers ReleaseSmall images.
+
 The create hook requires output storage. The C6 and H2 pinned IDF v6.1 `libble_app.a`
 callers `r_ble_controller_enable` and `r_ble_log_async_init` pass addresses for their handles.
 The hook prepares the task off the ready queue, then registers its stack probe and publishes

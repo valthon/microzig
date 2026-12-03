@@ -86,7 +86,7 @@ const Chip = struct {
         abi.bt_bb_v2_init_cmplx(1);
     }
 
-    pub fn reset_modem(opts: u8, start: u8) callconv(.c) void {
+    pub fn reset_modem(opts: u8, start: u8) linksection(".ram_text") callconv(.c) void {
         reset_on_start(ModemReset{}, opts, start);
     }
 };
@@ -215,7 +215,7 @@ const Modem = struct {
     }
 };
 
-fn reset_on_start(hw: anytype, opts: u8, start: u8) void {
+fn reset_on_start(hw: anytype, opts: u8, start: u8) linksection(".ram_text") void {
     if (opts == 5 and start != 0) hw.pulse();
 }
 

@@ -121,6 +121,39 @@ pub const Unit = enum(u1) {
         return self.wait_ticks(try self.try_read_serialized(), ticks);
     }
 
+    /// `delay_ticks` for code in RAM (`.ram_text`), inlined into the caller.
+    pub inline fn delay_ticks_resident(self: Unit, ticks: u32) error{Timeout}!void {
+        if (ticks == 0) return;
+        var start: u52 = 0;
+        if (!self.read_serialized_resident(&start)) return error.Timeout;
+        return self.wait_ticks_resident(start, ticks);
+    }
+
+    /// `wait_ticks` for code in RAM, inlined into the caller: the same wait as `wait_until`,
+    /// with each snapshot held in a scalar rather than an error-union temporary, which the
+    /// compiler would copy from a flash constant.
+    pub inline fn wait_ticks_resident(self: Unit, start: u52, ticks: u32) error{Timeout}!void {
+        if (ticks == 0) return;
+        for (0..ticks) |_| {
+            var now: u52 = 0;
+            if (!self.read_serialized_resident(&now)) return error.Timeout;
+            if (now -% start >= ticks) return;
+        }
+        return error.Timeout;
+    }
+
+    /// `try_read` for code in RAM, inlined into the caller.
+    pub inline fn try_read_resident(self: Unit) error{Timeout}!u52 {
+        return @call(.always_inline, try_read, .{self});
+    }
+
+    inline fn read_serialized_resident(self: Unit, out: *u52) bool {
+        const cs = microzig.interrupt.enter_critical_section();
+        defer cs.leave();
+        out.* = @call(.always_inline, try_read, .{self}) catch return false;
+        return true;
+    }
+
     fn try_read_serialized(self: Unit) error{Timeout}!u52 {
         const cs = microzig.interrupt.enter_critical_section();
         defer cs.leave();
@@ -148,6 +181,23 @@ pub const Unit = enum(u1) {
         return switch (self) {
             inline else => |selected| read_states[@backingInt(selected)].read(microzig.interrupt, Counter(selected){}, selected),
         };
+    }
+
+    /// `read` inlined into its caller, for code in RAM (`.ram_text`). A failed first snapshot
+    /// leaves RAM only to panic, through `fail_snapshot`.
+    pub inline fn read_resident(self: Unit) u52 {
+        return switch (self) {
+            inline else => |selected| read_states[@backingInt(selected)].read_resident(microzig.interrupt, Counter(selected){}, fail_snapshot(selected)),
+        };
+    }
+
+    fn fail_snapshot(comptime selected: Unit) fn () noreturn {
+        return struct {
+            noinline fn fail() noreturn {
+                @branchHint(.cold);
+                std.debug.panic("SYSTIMER {t} snapshot timed out", .{selected});
+            }
+        }.fail;
     }
 };
 

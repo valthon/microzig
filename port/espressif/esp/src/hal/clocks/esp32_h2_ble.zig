@@ -14,6 +14,12 @@ pub fn is_pinned() bool {
 }
 
 /// The controller hook reads these rates after the pin is published.
-pub fn apb_frequency() u32 {
-    return (frequencies orelse @panic("ESP32-H2 BLE clocks are not pinned")).apb_clk_freq;
+/// Inline: the controller's random hook calls this from RAM.
+pub inline fn apb_frequency() u32 {
+    return (frequencies orelse fail_unpinned()).apb_clk_freq;
+}
+
+noinline fn fail_unpinned() noreturn {
+    @branchHint(.cold);
+    @panic("ESP32-H2 BLE clocks are not pinned");
 }
