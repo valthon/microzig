@@ -28,7 +28,8 @@ var attached: std.atomic.Value(?*SharedHeap) = .init(null);
 // Host tests only (`TestRoute`): an allocator that takes the route's place.
 var test_override: if (host_test) ?Allocator else void = if (host_test) null else {};
 
-fn route() ?Allocator {
+/// The BLE RAM hooks use this directly to avoid the failing allocator.
+pub fn route() ?Allocator {
     if (host_test) if (test_override) |test_allocator| return test_allocator;
     const heap = attached.load(.acquire) orelse return null;
     return heap.heap.allocator();

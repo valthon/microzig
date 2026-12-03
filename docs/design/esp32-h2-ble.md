@@ -3,11 +3,11 @@
 Covers: port/espressif/esp/src/hal.zig, port/espressif/esp/src/hal/rng.zig, port/espressif/esp/src/hal/clocks/esp32_h2.zig,
 port/espressif/esp/src/hal/radio/esp32_h2.zig, port/espressif/esp/src/hal/radio/esp32_h2_clock_gates.zig, port/espressif/esp/src/hal/clocks/esp32_h2_ble.zig,
 port/espressif/esp/src/hal/radio/esp32_h2_bluetooth.zig,
-port/espressif/esp/src/hal/radio/bluetooth.zig, port/espressif/esp/src/hal/radio/ble/,
-port/espressif/esp/src/hal/radio/blob_osi.zig, port/espressif/esp/src/hal/radio/osi.zig,
+port/espressif/esp/src/hal/radio.zig, port/espressif/esp/src/hal/radio/bluetooth.zig, port/espressif/esp/src/hal/radio/ble/,
+port/espressif/esp/src/hal/radio/blob_osi.zig, port/espressif/esp/src/hal/radio/shared_heap.zig, port/espressif/esp/src/hal/radio/osi.zig,
 port/espressif/esp/src/hal/radio/callback_context.zig,
 port/espressif/esp/src/hal/analog/esp32_c6.zig, port/espressif/esp/build.zig,
-port/espressif/esp/ld/esp32_h2/, port/espressif/esp/patches/esp32_h2_ble.zon, port/espressif/esp/src/hal/systimer.zig, port/espressif/esp/src/hal/sleep_h2.zig, examples/espressif/esp/build.zig
+port/espressif/esp/ld/ble_heap.ld, port/espressif/esp/ld/esp32_h2/, port/espressif/esp/patches/esp32_h2_ble.zon, port/espressif/esp/src/hal/systimer.zig, port/espressif/esp/src/hal/sleep_h2.zig, examples/espressif/esp/build.zig
 
 ## Purpose
 
@@ -16,7 +16,7 @@ glue in `bluetooth.zig` is split into a chip-independent core, which both chips 
 per-chip module. The H2 module brings up the controller without the Wi-Fi common init in
 `radio.zig`.
 
-H2 BLE is opt-in, both in the build and at comptime. The design deliberately leaves out:
+BLE on both chips requires the build-level `with_ble` target and the comptime radio option. The design deliberately leaves out:
 
 - BLE + IEEE 802.15.4 coexistence on H2, which is not trivial (see Spec rules);
 - modem sleep, light sleep and deep sleep in H2 BLE images;
@@ -75,17 +75,17 @@ H2 BLE is opt-in, both in the build and at comptime. The design deliberately lea
   the last data-register read in its critical section (see Spec rules).
 - `hal.zig`: the H2 gate admits `ble` alone. It still rejects `wifi`, and `ble` together with
   `ieee802154`.
-- `build.zig`: `with_ble(target)`, an H2-only derived target that adds the
-  `esp-h2-ble-archives` module (`libble_app.a`, `libbtbb.a`); the H2 `Config` layout test; and
-  the H2 import-closure check.
+- `build.zig`: `with_ble(target)` derives a C6 HP-core or H2 image-boot target with a RAM-resident heap.
+  `with_ble_layout(target, layout)` derives the same BLE target for a custom linker script.
+  On H2 it also adds the `esp-h2-ble-archives` module (`libble_app.a`, `libbtbb.a`).
 - `ld/esp32_h2/rom_functions.ld`: PROVIDE lines from the IDF v6.1.1 `esp32h2.rom*.ld` scripts.
 
 ## Invariants
 
 - Every non-radio image (C3, C6 and H2), and every H2 image without `radios.ble` (the portable
   802.15.4 images included), keeps the same flash payload as the base build, except where a
-  shared change says otherwise: the
-  H2 ROM routine mapping
+  shared change says otherwise: the scheduler's RAM placement ([esp-rtos.md](esp-rtos.md)
+  invariant 11) changes every image that links `hal.rtos`, and the H2 ROM routine mapping
   changes H2 images that call those routines. The app descriptor's ELF digest and the image
   checksums derived from it may vary with ELF metadata. C3 and C6 radio images may change.
 - No file in the H2 BLE import closure imports `hal/radio.zig`, the `hal/radio/` files
@@ -158,7 +158,8 @@ Ownership:
 | `queue` | `push` (controller task or ISR) | `receive` (one consumer task) | `rtos.Queue` |
 | `overflow` | `push`, including ACL failure | `receive` | same critical section as enqueue |
 | `npl_state` | `start` | NPL hooks | `npl.zig` |
-| `blob_osi.gpa` | `radio.init` (C6), `prepare` (H2) | `malloc`, `free`, task hooks | written before the hooks are registered |
+| NPL event pool (free list and blocks) | `start` (task) creates it; `event_init`, `event_deinit`, `callout_init`, `callout_deinit` and the callout worker take and return blocks (any context) | the same functions | critical section in `os_memblock_get` and `os_memblock_put` |
+| `blob_osi.gpa` | `radio.init` (C6), `prepare` (H2) | C6 BLE admission, `malloc`, `free`, task hooks | C6 BLE admission and radio init/deinit share the radio init lock. H2 assigns the supplied allocator during preparation. BLE registers its hooks after publication. |
 | BLE task handles, live and retired lists, stack probe | task hooks, NPL callout worker | task hooks, stack probe, NPL callout worker | scheduler critical section for publication, list changes, detach, and the stack scan |
 | RNG last-read time (H2) and controller timing failure count | `random_u32_spaced` (any context), the sampler (timestamp only) | both RNG paths and `ble_spacing_timeouts` | critical section |
 | Callout deadline and queued expiry | NPL caller and worker | NPL caller and worker | critical section shared by reset, stop and expiry enqueue |
@@ -192,9 +193,15 @@ Entry points x phases. "ISR" means `callback_context.in_isr()`.
 
 Before checking the singleton, `start` rejects ISR calls with `WouldBlock` and checks for
 `RtosNotInitialized`. After the scheduler is initialized, a marked C6 coexistence callback
-also gets `WouldBlock`. The chip adapter checks its
-clock configuration and, on C6 with coexistence, its attached shared heap. A failed
-admission leaves the controller claim and both instances untouched.
+also gets `WouldBlock`. The chip adapter checks its clock configuration. Before claiming an
+idle controller, `start` requires the supplied allocator and the effective blob allocator
+to have their vtable and `alloc`, `resize` and `free` entries in internal RAM. The effective
+allocator on C6 is the attached heap in coexistence, the published allocator of an existing
+exclusive radio owner, or the supplied allocator when acquiring the first exclusive reference.
+C6 holds the radio init lock from before it reads the route until it acquires the reference.
+The same lock protects init and deinit, including publication and release of the first owner's
+allocator. `AllocatorNotResident` leaves the controller idle and preserves the radio reference
+count. H2 uses the supplied allocator and publishes it before registering hooks.
 
 The `ExtFuncs` hooks are registered in `starting`, so they are never called in `idle`. IDF marks
 the `reset_modem`, `assert` and `random` wrappers `IRAM_ATTR` (IDF v6.1.1
@@ -230,36 +237,105 @@ The hook return values on both chips follow these IDF v6.1.1 sources.
 
 The controller calls its porting callbacks from code it links into `.iram1`, and it keeps
 pointers to the NPL and `ExtFuncs` tables, reading them on every call. On both chips the core
-places these as IDF v6.1.1 does, so a callback never fetches code or constants through the
-flash cache.
+uses IDF v6.1.1's placement for the tables and the callbacks below.
 
 | Placed in RAM | IDF v6.1.1 source |
 | --- | --- |
 | The NPL table and the `ExtFuncs` table (`.dram1`) | `npl_os_freertos.c` `npl_freertos_funcs_init` copies `npl_funcs_ro` into internal RAM; both `bt.c` files' `ext_funcs_ro` is writable data |
 | Every NPL callback except the queue, mutex, semaphore and callout init and deinit callbacks (`.ram_text`) | `npl_os_freertos.c` `IRAM_ATTR` |
+| The NPL event pool: every NPL event, a callout's included, comes from an `os_mempool` of `evt_count` events, where `r_ble_get_npl_element_info` reports `evt_count` for the controller configuration | `npl_os_freertos.c` `npl_freertos_mempool_init` with `OS_MEM_ALLOC`, and `npl_freertos_callout_init`, which initializes the callout's event from that pool; `BLE_HOST_EV_COUNT` is 0 without the NimBLE host |
+| The scheduler code those callbacks call | `components/freertos/linker.lf`; see [esp-rtos.md](esp-rtos.md) invariant 11 |
 | `os_memblock_get`, `os_memblock_put` and their helpers | `bt/porting/mem/os_mempool.c` `MEMPOOL_IRAM_ATTR` |
 | The `assert`, `random` and `reset_modem` hooks | Both `bt.c` files: `osi_assert_wrapper`, `osi_random_wrapper`, `esp_reset_modem` |
 | The SYSTIMER reads and waits those callbacks make, inlined (`systimer.Unit.*_resident`) | `esp_timer` and `esp_random`, which IDF keeps in IRAM |
-| The 64-bit division routines, `memcpy`, `memmove` and `memset`, from ROM in every C6 and H2 image | `esp_rom/esp32h2/ld/esp32h2.rom.libgcc.ld`, `esp32h2.rom.libc.ld`, `esp32h2.rom.libc-suboptimal_for_misaligned_mem.ld` |
+| The 64-bit division routines, `memcpy`, `memmove` and `memset`, from ROM in every C6 and H2 image | `esp_rom/esp32h2/ld/esp32h2.rom.libgcc.ld`, `esp32h2.rom.libc.ld`, `esp32h2.rom.libc-suboptimal_for_misaligned_mem.ld`; see [esp-rtos.md](esp-rtos.md) table 7 |
 
-Three kinds of call leave RAM: into `hal.rtos`, into the application's allocator when NPL
-creates or frees an event, and into a cold function named `fail` or `fail_*` that only
-panics, as IDF's IRAM callbacks leave through `assert`. Code in RAM avoids aggregate
-temporaries the compiler would copy from flash constants, and makes its scheduler calls with
-`.never_inline` so the scheduler's constants and panics stay behind the call.
+The port's cache-off callbacks exit to flash on fatal errors through cold
+`fail` or `fail_*` functions, as IDF's IRAM callbacks leave through `assert`.
+Code in RAM avoids aggregate temporaries that would be copied from flash.
+
+After `configure` builds the configuration, the core queries `r_ble_get_npl_element_info`
+and allocates the pool from the allocator passed to `start`, before it initializes the
+controller. IDF's `esp_bt_controller_init` also sizes the pool before controller init, though
+it does so before enabling the BLE clocks. `event_init` keeps finding an existing event
+by handle address, since the blob can pass uninitialized storage. An event the blob abandons
+without `event_deinit` stays taken, so the pool turns that leak into exhaustion. Exhaustion in
+`event_init` panics, as IDF's `BLE_LL_ASSERT(event)` does. In `callout_init` it keeps the
+existing per-chip outcome of a failed event allocation: H2 panics, and C6 returns
+`BLE_NPL_ENOMEM` after releasing the callout.
+
+For [#150](https://github.com/valthon/microzig/issues/150), the `ExtFuncs`
+`malloc` and `free` hooks run from RAM. Their inlined size-prefix operations are
+shared with `blob_osi`, whose Wi-Fi callbacks keep their ordinary placement and logging.
+The BLE hooks reject ISR callers and return null on allocation failure without logging.
+IDF v6.1.1 leaves its hook entry points `bt_osi_mem_malloc_internal` and
+`bt_osi_mem_free_internal` in flash (`bt/porting/mem/bt_osi_mem.c`) and keeps the
+underlying heap in IRAM (`HEAP_IRAM_ATTR` and `components/heap/linker.lf`).
+
+The `with_ble` layouts keep the standard `microzig.Allocator` vtable,
+its entries, the chunk helpers, the interrupt mutex methods and LLVM's merged
+constant pool used by the allocator in internal RAM. Image boot uses
+`ld/ble_heap.ld`. C6 direct boot places the heap sections at the start of the
+contiguous RAM range copied by startup. C6 flashless loads all text and read-only
+data into RAM. For a custom script, set the derived target's `linker_script`
+before calling `with_ble_layout(target, .image_boot)`. On C6, use `.direct_boot`
+or `.flashless` for scripts that follow those stock layouts. The helper preserves
+the target's linker generation settings and supplies default
+`__ble_heap_ram_start` and `__ble_heap_ram_end` symbols for every layout. They
+span `IRAM`, through the end of `DRAM` on flashless C6.
+
+Custom C6 direct-boot scripts follow `direct_boot_sections.ld`. Declare
+`PROVIDE(_ble_heap_size = 0)` and use that size to place `.ram_text` and `.data`
+after the BLE prefix at their RAM and load addresses. Startup copies the
+entire initialized span from `microzig_data_load_start` to
+`[microzig_data_start, microzig_data_end)`. The fragment places its sections
+at the start of the copy, which can follow padding in flash.
+
+The mutex state lives in
+the allocator instance. The core allocator's explicit invariant panics form
+their literal arguments in registers and call the panic handler directly.
+Custom allocators must keep their state, backing memory and complete cache-off
+paths resident. `AllocatorNotResident` checks the vtable and entry addresses in every
+build mode. The linked-image cache-off guarantee for the standard allocator and BLE hooks
+applies to ReleaseSmall. Debug and other modes can emit calls or safety checks in flash even
+when the allocator passes the address check.
+Callout, queue, mutex and semaphore init still use the allocator passed to `start`.
 
 The checked images are linked with `--emit-relocs`, which changes only the order in which the
-linker places `.eh_frame` and `.eh_frame_hdr`. `zig build test-ble-ram -Doptimize=ReleaseSmall`
-in `examples/espressif/esp`, which the ReleaseSmall build also runs, reads a C6 BLE, a C6 Wi-Fi
-+ BLE and an H2 BLE image. From the table roots it follows every retained relocation through
-the port's code and data in RAM, plus the direct calls the assembler resolved inside
-`.ram_text`, and fails on any reference into flash other than a call into one of those exits.
-It also fails on a `lui` without a relocation whose value, plus a 12-bit offset, could reach
-flash, and on a relocation type it does not know. The standalone step fails unless it runs in
-ReleaseSmall with at least one checked image selected. Because a flash address fails where the
-code first forms it, how the value later moves (a branch join, a tail call, a stack spill) does
-not matter. Linked fixtures with the same tables check that a clean image passes and that each
-of those shapes, a RAM pointer to flash and a call into flash, fails. Debug and ReleaseSafe
+linker places `.eh_frame` and `.eh_frame_hdr`. `zig build test-ram-placement -Doptimize=ReleaseSmall`
+in `examples/espressif/esp`, which the ReleaseSmall build also runs, reads C6 BLE
+scan images for all three boot layouts, a C6 Wi-Fi + BLE image and an H2 BLE image.
+For direct boot it checks that every nonempty, allocated RAM section with file
+contents lies entirely inside the startup copy destination. This includes both
+BLE heap sections, `.ram_text`, `.data` and any custom initialized RAM section.
+The checker uses the ELF load segments to verify that each section's load and
+RAM offsets from the start of the copy agree. The flash source is relative to
+the C6 direct-boot mapping at `0x42000000`. [ESP32-C6 TRM v1.2 §5.3.3.1](https://documentation.espressif.com/esp32-c6_technical_reference_manual_en.pdf#page=172)
+
+From the table roots it follows every retained relocation through
+linked code and data in RAM, the scheduler's included, plus direct branches and
+address loads resolved by the assembler. It requires every populated NPL slot and
+the five RAM hooks in the ExtFuncs table, and checks the standard allocator's
+vtable and all four entries as roots. It rejects unsupported relocations, addresses
+outside linked RAM and ROM, and flash references outside documented panic paths.
+For direct core allocator panics, it uses relocations for the literal address and
+the immediate call to the panic handler, and checks the argument instructions
+between them. The trap vector's interrupt-stack setup uses a local assembly
+symbol and the paired stack address relocations. It fails on literal flash pointers in
+initialized RAM data, follows a literal pointer into another linked symbol, at its
+start or inside it, as it follows a relocated one (conservatively: a number that only
+falls in such a symbol is followed too, which can report an access that cannot happen,
+never miss one), and fails on a `lui` whose address, plus a
+12-bit offset, could reach flash. The threat model is code Zig/LLVM emits from in-bounds Zig and the
+pinned controller blobs. The walk does not trace accesses outside the object
+named by a relocation, addresses built by shifts or arithmetic beyond LUI/AUIPC
+pairs, packed unaligned literal pointers, fallthrough past the end of a function,
+or addresses supplied at runtime. The standalone step fails unless it runs in
+ReleaseSmall with at least one checked image selected. A flash address caught at
+formation still fails if the value later moves through a branch join, a tail call,
+or a stack spill. Linked fixtures with the same tables check that a clean image passes and that each
+of those shapes, a RAM pointer to flash, a call into flash and a heap function
+calling flash, fails. Debug and ReleaseSafe
 images keep safety panics whose messages are in flash, so the check covers ReleaseSmall images.
 
 The create hook requires output storage. The C6 and H2 pinned IDF v6.1 `libble_app.a`
@@ -347,13 +423,14 @@ The core runs these steps in this order.
 
 | Step | C6 | H2 |
 | --- | --- | --- |
-| Admission before the claim | Reject ISR with `WouldBlock`, require an initialized RTOS, reject marked coexistence callbacks with `WouldBlock`, then check the shared heap in coexistence and the CPU clock under the claim's interrupt mask | Reject ISR with `WouldBlock`, require an initialized RTOS, then validate and pin the CPU and APB profile under the same interrupt mask as the claim |
-| `prepare` (after the claim; a failure enters `failed`) | `radio.init` | select TEE for modem master M4, verify readback (`ModemAccessDenied` on failure), and set `blob_osi.gpa` in one critical section. Then take one `rng.ble_random_u32` sample to enable and settle the RNG before the hooks are registered. |
+| Admission before the claim | Reject ISR and marked coexistence callbacks with `WouldBlock` and require an initialized RTOS. Check the CPU clock under the claim's interrupt mask. Under the radio init lock, check the supplied allocator and the effective heap, which can belong to an existing exclusive C6 owner or be the coexistence shared heap. `AllocatorNotResident` leaves the controller unclaimed and the radio reference count intact. Retry once both allocators are resident. | Reject ISR with `WouldBlock` and require an initialized RTOS. Check the supplied allocator and validate and pin the CPU and APB profile under the claim's interrupt mask. `AllocatorNotResident` leaves the controller unclaimed. Retry with a resident allocator. |
+| `prepare` (after the claim; a failure enters `failed`) | Acquire the radio reference while still holding the radio init lock. | select TEE for modem master M4, verify readback (`ModemAccessDenied` on failure), and set `blob_osi.gpa` in one critical section. Then take one `rng.ble_random_u32` sample to enable and settle the RNG before the hooks are registered. |
 | CPU check | PCR PLL root / 3, 160 MHz (C6 TRM §8.2.4.1, cited in `bluetooth.zig`) | `clocks.read_frequencies()` reports 48, 64 or 96 MHz (IDF v6.1.1 `esp_system/port/soc/esp32h2/Kconfig.cpu`, non-FPGA choices) and APB at least 16 MHz. The floor keeps the 1536-cycle wait from IDF v6.1.1 `esp_hw_support/hw_random.c` within the 100 us wait budget after adding the SYSTIMER phase allowance of one tenth of the default 1 ms tick in `rtos.Options`. Other rates return `InvalidCpuClock`. |
 | `clocks_on` | MODEM_SYSCON and MODEM_LPCON gates | `esp32_h2_clock_gates.apply` with one BLE user, then `CLK_MODEM_SEC_EN`, `ECB`, `CCM`, `BAH`, `BLE_TIMER_EN`, `BLE_TIMER_APB_EN` directly |
 | MAC reset | `RST_BTMAC`, `RST_BTMAC_APB`, `RST_BLE_TIMER`, `RST_MODEM_SEC` | pulse BT MAC, BT MAC APB, and BLE timer in order, then the modem security resets together with `ECB`, `CCM` and `BAH` (IDF `modem_clock.c` BT `mac_reset` and `modem_syscon_ll.h`) |
 | LP timer | MODEM_LPCON `LP_TIMER_CONF`, XTAL, divider by revision | RC32K workaround (below), then `LP_SEL_XTAL` and `LP_BLETIMER_DIV_NUM` 319 |
 | `configure` | common fields, `main_xtal_freq` 40, `version_num` = revision, `cpu_freq_mhz` 160 | common fields, `main_xtal_freq` 32, `cpu_freq_mhz` = the measured CPU MHz |
+| NPL event pool | `r_ble_get_npl_element_info` on the configuration, then allocate `evt_count` events | same |
 | `coex_init` | `coex_init` in a coex image | none; `CoexFuncs` are no-ops |
 | `public_address` | STA MAC + 2, reversed | eFuse base MAC (`efuse_h2.read_mac`), reversed (IDF `Kconfig.mac`, `mac_addr.c`: BT uses the base MAC on H2) |
 | `phy_on` | `phy_enable`, `bt_bb_v2_init_cmplx(1)`; in a coex image the shared PHY modem | `register_chipv7_phy(null, null, .full)`, `bt_bb_v2_init_cmplx(1)` (IDF `phy_init_esp32hxx.c` `esp_phy_enable`, `btbb_init.c`) |
@@ -411,7 +488,8 @@ stays rejected.
 - `malloc`, `free`, `__assert_func`: strong exports of the `blob_osi` functions from the H2
   module. On the C6 they stay weak exports in `osi.export_symbols`.
 - `memcpy`, `memmove`, `memset` and the signed and unsigned 64-bit division and remainder
-  helpers: ROM bindings from `ld/esp32_h2/runtime_rom.ld`.
+  helpers: ROM bindings from `ld/esp32_h2/runtime_rom.ld`. Both the stock H2 target and
+  `with_ble_layout` include this file so an older custom script can still resolve these calls to ROM.
 - `memcmp`, `strlen`, `__popcountsi2`, and the soft-float helpers that `libprintf.a`
   needs: compiler_rt.
 - `strcmp`, `strncmp` (`esp32h2.rom.libc-suboptimal_for_misaligned_mem.ld`), `abs`
@@ -424,9 +502,11 @@ stays rejected.
 The SMP self-test uses NVS through `hal.flash`. H2 BLE uses the image-boot path, so its flash
 range check omits the weak `microzig_data_load_start` reference used for direct boot.
 
-The HAL imports `esp-h2-ble-archives` as soon as the H2 BLE option is selected, so a BLE
-image on the stock H2 target fails to compile with a missing-module error. `with_ble` on any
-other target is a build error.
+Selecting BLE on a stock target fails to compile. The HAL requires the `with_ble`
+import on C6 and the `esp-h2-ble-archives` import on H2. The build helper accepts
+C6 image-boot (including XIAO C6), direct-boot and flashless targets, and H2 image-boot targets.
+It selects placement using the stock linker layout, which derived targets may
+keep while selecting a different output format.
 
 ## Prior art
 
@@ -469,6 +549,10 @@ other target is a build error.
   rollback; and the RNG interleaving, stall and fallback
   cases. The BLE task tests schedule deletion at
   publication and detach and verify deferred reclamation after self-delete.
+- NPL event pool: host tests cover exhaustion in `event_init` (panic) and in `callout_init`
+  on each chip, re-initialization of a live handle without taking a block, and callout
+  deinit returning the event. Hardware runs on C6 and H2 report the pool's lowest free
+  count after scanning, connecting and the coexistence self-test.
 - Import closure: a build step in `port/espressif/esp` walks the relative `@import` strings
   from `esp32_h2_bluetooth.zig` and fails on any file the Invariants name. The checker uses
   slash-separated paths for the forbidden-file and visited sets, and a host test covers
@@ -510,12 +594,14 @@ other target is a build error.
 - C6 regression after the core split: `selftest_ble_hci`, `selftest_ble_smp` and
   `selftest_coex_wifi_ble` on an ESP32-C6, and `selftest_wifi_lifecycle` on each chip whose
   Wi-Fi images changed.
-- Examples: `selftest_ble_hci` and `selftest_ble_smp` add `esp32_h2` through `with_ble`. Their
+- Examples: `selftest_ble_hci` and `selftest_ble_smp` use `with_ble` on both chips. Their
   sources register `hal.radio.interrupt_handler` on `interrupt30`, which is `unsupported` on
   H2, so that registration becomes chip-conditional and H2 uses `hal.radio.ble_interrupt_handler` for BLE on `interrupt29`. Both use the
-  scheduler on `interrupt31`. The
-  default H2 clock (96 MHz) passes the CPU check. `ble_scan`, `ble_peripheral` and
-  `ble_central` follow once the self-tests pass.
+  scheduler on `interrupt31`. The default H2 clock (96 MHz) passes the CPU check.
+  The C6 scan, peripheral, central and coexistence examples also use `with_ble`.
+- The host admission tests cover `AllocatorNotResident` before claim, including an existing
+  C6 radio owner. The rejected start leaves the owner able to release its only reference
+  and the controller able to retry. The C6 negative build checks for the missing `with_ble` import.
 
 ## Open questions
 

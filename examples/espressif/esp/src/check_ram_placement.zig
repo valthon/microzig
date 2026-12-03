@@ -1,0 +1,939 @@
+//! Check that linked ESP scheduler functions and BLE controller callbacks and tables are
+//! in RAM and reach flash only through the cold panic functions.
+//!
+//! The image is linked with `--emit-relocs`, so every address the linker resolved stays
+//! recorded against the instruction or data word that uses it. From the roots the check
+//! follows those relocations through the linked functions and data objects in RAM that they
+//! reach, and fails on any that resolves into flash other than a call into a documented
+//! exit or a literal argument formed immediately before a core heap panic. Other flash
+//! addresses fail where the code first forms them, however they are later used. A `lui` with no relocation whose value, plus any
+//! 12-bit offset, could reach flash (a numeric address) fails as well, as does a relocation
+//! type the check does not know. The walk also checks literal pointers in initialized
+//! RAM data and decodes direct branches and AUIPC pairs resolved by the assembler.
+//! The threat model is code emitted by Zig/LLVM from in-bounds Zig and the pinned
+//! controller blobs. The walk does not trace accesses past the object named by a
+//! relocation, addresses built by shifts or arithmetic beyond LUI/AUIPC pairs,
+//! packed unaligned literal pointers, fallthrough past a function's declared end,
+//! or addresses supplied at runtime.
+//! For C6 direct boot, also check that startup copies every initialized RAM section.
+const std = @import("std");
+const elf = std.elf;
+
+const npl_slots = @import("ble_ram_layout.zig").npl_slots;
+
+/// `abi.ExtFuncs` words for the RAM hooks. IDF v6.1.1 marks assert, random and
+/// reset_modem IRAM_ATTR. MicroZig also keeps the allocator hooks resident.
+const ext_ram_hooks = .{
+    .{ 3, ".hook_malloc" },
+    .{ 4, ".hook_free" },
+    .{ 7, ".controller_assert" },
+    .{ 8, ".random" },
+    .{ 11, ".reset_modem" },
+};
+const ext_words = 13;
+const ext_magic = 0xa5a5a5a5;
+/// Global entry points the controller imports (bt/porting/mem/os_mempool.c MEMPOOL_IRAM_ATTR).
+const mempool_roots = [_][]const u8{ "os_memblock_get", "os_memblock_put" };
+
+const Section = struct { name: []const u8, addr: u32, size: u32, offset: u32, flash: bool, bits: bool, code: bool };
+const Symbol = struct { name: []const u8, addr: u32, size: u32, function: bool = false, executable: bool = false };
+const Relocation = struct { site: u32, target: u32, kind: u32, stack_end: bool };
+const StartupCopy = struct {
+    load_start: ?u32 = null,
+    ram_start: ?u32 = null,
+    ram_end: ?u32 = null,
+};
+
+/// RISC-V relocation types (psABI): the ones that point at what an instruction or data word
+/// uses, and the ones that only annotate another relocation or the linker's own work.
+const reference_kinds = [_]u32{
+    1, // R_RISCV_32
+    16, // R_RISCV_BRANCH
+    17, // R_RISCV_JAL
+    18, // R_RISCV_CALL
+    19, // R_RISCV_CALL_PLT
+    23, // R_RISCV_PCREL_HI20
+    26, // R_RISCV_HI20
+    27, // R_RISCV_LO12_I
+    28, // R_RISCV_LO12_S
+    44, // R_RISCV_RVC_BRANCH
+    45, // R_RISCV_RVC_JUMP
+};
+
+const Image = struct {
+    bytes: []const u8,
+    header: elf.Header,
+    sections: []const Section,
+    /// Function and data symbols with a size, sorted by address; aliases share an address.
+    symbols: []const Symbol,
+    interrupt_stack_setup: ?u32,
+    startup_copy: StartupCopy,
+
+    /// Relocations against allocated sections, sorted by site.
+    relocations: []const Relocation,
+
+    fn section_at(image: Image, addr: u32) ?Section {
+        for (image.sections) |section|
+            if (addr >= section.addr and addr - section.addr < section.size) return section;
+        return null;
+    }
+
+    /// Any flash in [low, high].
+    fn flash_within(image: Image, low: u32, high: u32) bool {
+        if ((low < 0x3c80_0000 and high >= 0x3c00_0000) or
+            (low < 0x4300_0000 and high >= 0x4200_0000)) return true;
+        for (image.sections) |section| {
+            if (!section.flash) continue;
+            if (low <= section.addr + section.size - 1 and section.addr <= high) return true;
+        }
+        return false;
+    }
+
+    fn in_flash(image: Image, addr: u32) bool {
+        return flash_address(addr) or if (image.section_at(addr)) |section| section.flash else false;
+    }
+
+    /// Every symbol that contains `addr`.
+    fn symbols_at(image: Image, arena: std.mem.Allocator, addr: u32) ![]const Symbol {
+        var out: std.ArrayList(Symbol) = .empty;
+        const last = std.sort.upperBound(Symbol, image.symbols, addr, struct {
+            fn order(key: u32, symbol: Symbol) std.math.Order {
+                return std.math.order(key, symbol.addr);
+            }
+        }.order);
+        var i = last;
+        // Symbols and aliases may overlap. Keep all containing extents.
+        while (i > 0) {
+            i -= 1;
+            const symbol = image.symbols[i];
+            if (addr - symbol.addr < symbol.size) try out.append(arena, symbol);
+        }
+        return out.items;
+    }
+
+    fn named(image: Image, name: []const u8) ?Symbol {
+        for (image.symbols) |symbol| if (symbol.function and std.mem.eql(u8, symbol.name, name)) return symbol;
+        return null;
+    }
+
+    fn read(image: Image, addr: u32, len: usize) ?[]const u8 {
+        const section = image.section_at(addr) orelse return null;
+        if (!section.bits or addr - section.addr + len > section.size) return null;
+        return image.bytes[section.offset + (addr - section.addr) ..][0..len];
+    }
+
+    fn word(image: Image, addr: u32) ?u32 {
+        const raw = image.read(addr, 4) orelse return null;
+        return std.mem.readInt(u32, raw[0..4], .little);
+    }
+
+    fn relocations_in(image: Image, start: u32, len: u32) []const Relocation {
+        const order = struct {
+            fn order(key: u32, relocation: Relocation) std.math.Order {
+                return std.math.order(key, relocation.site);
+            }
+        }.order;
+        const first = std.sort.lowerBound(Relocation, image.relocations, start, order);
+        const last = std.sort.lowerBound(Relocation, image.relocations, start +% len, order);
+        return image.relocations[first..@max(first, last)];
+    }
+
+    /// The end of the code or data that starts at `addr` and has no symbol of its own (a
+    /// jump table or anonymous constant): the next symbol or the section's end.
+    fn extent(image: Image, addr: u32) u32 {
+        const section = image.section_at(addr) orelse return 0;
+        var end = section.addr + section.size;
+        for (image.symbols) |symbol| if (symbol.addr > addr and symbol.addr < end) {
+            end = symbol.addr;
+        };
+        return end - addr;
+    }
+};
+
+const Mode = enum { scheduler, scheduler_and_ble, ble_only };
+
+pub fn main(init: std.process.Init) !void {
+    const arena = init.arena.allocator();
+    const args = try init.minimal.args.toSlice(arena);
+    if (args.len < 2) return error.ExpectedElfPath;
+    var options = args[2..];
+    var mode: Mode = .scheduler;
+    if (options.len != 0) {
+        if (std.mem.eql(u8, options[0], "--ble")) {
+            mode = .scheduler_and_ble;
+            options = options[1..];
+        } else if (std.mem.eql(u8, options[0], "--ble-only")) {
+            mode = .ble_only;
+            options = options[1..];
+        }
+    }
+    const direct_boot_copy = options.len != 0 and std.mem.eql(u8, options[0], "--direct-boot-copy");
+    if (direct_boot_copy) {
+        if (mode == .scheduler) return error.ExpectedBleMode;
+        options = options[1..];
+    }
+    if (options.len != 0 and (options.len < 2 or !std.mem.eql(u8, options[0], "--require")))
+        return error.UnknownOption;
+    if (mode == .ble_only and options.len != 0) {
+        std.log.err("--require cannot be used with --ble-only", .{});
+        return error.InvalidOptionCombination;
+    }
+    const required = if (options.len == 0) options else options[1..];
+    const bytes = try std.Io.Dir.cwd().readFileAlloc(init.io, args[1], arena, .limited(64 * 1024 * 1024));
+    const failures = try check(arena, bytes, mode, direct_boot_copy, required);
+    if (failures != 0) {
+        std.log.err("{s}: {d} RAM placement failures", .{ args[1], failures });
+        return error.RamPlacementFailed;
+    }
+}
+
+/// The number of placement failures in a linked image.
+fn check(arena: std.mem.Allocator, bytes: []const u8, mode: Mode, direct_boot_copy: bool, required: []const [:0]const u8) !usize {
+    const image = try load(arena, bytes);
+    var failures: usize = 0;
+    var roots: std.ArrayList(Symbol) = .empty;
+    if (mode != .ble_only) try add_scheduler_roots(arena, image, &roots, &failures);
+    if (mode != .scheduler) try add_ble_roots(arena, image, &roots, &failures);
+    if (direct_boot_copy) failures += try check_startup_copy(image);
+    failures += check_required(image, required);
+    failures += try walk(arena, image, roots.items);
+    return failures;
+}
+
+fn check_startup_copy(image: Image) !usize {
+    const mapped_start = image.startup_copy.load_start orelse return error.MissingStartupCopySource;
+    const ram_start = image.startup_copy.ram_start orelse return error.MissingStartupCopyStart;
+    const ram_end = image.startup_copy.ram_end orelse return error.MissingStartupCopyEnd;
+    // ESP32-C6 TRM v1.2 §5.3.3.1 describes the flash address range.
+    // Direct boot maps flash offset zero at the start of that range.
+    const flash_base = 0x4200_0000;
+    if (ram_end <= ram_start or mapped_start < flash_base or
+        @as(u64, mapped_start) + (ram_end - ram_start) > 0x4300_0000)
+        return error.InvalidStartupCopyRange;
+    const load_start = mapped_start - flash_base;
+
+    var failures: usize = 0;
+    for ([_][]const u8{ ".ram.ble_heap.text", ".ram.ble_heap.rodata" }) |name| {
+        for (image.sections) |section| {
+            if (direct_boot_copy_section(section) and std.mem.eql(u8, name, section.name)) break;
+        } else {
+            std.log.err("missing initialized direct-boot RAM section {s}", .{name});
+            failures += 1;
+        }
+    }
+    for (image.sections) |section| {
+        if (!direct_boot_copy_section(section)) continue;
+        if (section.addr < ram_start or @as(u64, section.addr) + section.size > ram_end) {
+            std.log.err("{s} is outside the direct-boot startup copy destination", .{section.name});
+            failures += 1;
+            continue;
+        }
+        const expected = @as(u64, load_start) + (section.addr - ram_start);
+        const actual = try section_load_address(image, section);
+        if (actual != expected) {
+            std.log.err("{s} has direct-boot load address {?x}, expected 0x{x} from the startup copy", .{ section.name, actual, expected });
+            failures += 1;
+        }
+    }
+    return failures;
+}
+
+fn direct_boot_copy_section(section: Section) bool {
+    // ESP32-C6 TRM v1.2 §3.3 lists the HP and LP SRAM ranges. Identify RAM by
+    // VMA so a custom output section is checked even if no BLE root reaches it.
+    const end = @as(u64, section.addr) + section.size;
+    return section.bits and ((section.addr < 0x4088_0000 and end > 0x4080_0000) or
+        (section.addr < 0x5000_4000 and end > 0x5000_0000));
+}
+
+fn section_load_address(image: Image, section: Section) !?u64 {
+    var address: ?u64 = null;
+    var it = image.header.iterateProgramHeadersBuffer(image.bytes);
+    while (try it.next()) |segment| {
+        if (segment.type != .LOAD or section.addr < segment.vaddr) continue;
+        const offset = section.addr - segment.vaddr;
+        if (offset + section.size > @min(segment.filesz, segment.memsz) or
+            segment.offset + offset != section.offset) continue;
+        const candidate = segment.paddr + offset;
+        if (address != null and address.? != candidate) return error.AmbiguousSectionLoadAddress;
+        address = candidate;
+    }
+    return address;
+}
+
+fn load(arena: std.mem.Allocator, bytes: []const u8) !Image {
+    var reader = std.Io.Reader.fixed(bytes);
+    const header = try elf.Header.read(&reader);
+    if (header.is_64 or header.machine != .RISCV or header.endian != .little) return error.ExpectedRiscv32Elf;
+
+    var headers: std.ArrayList(elf.Elf64_Shdr) = .empty;
+    var it = header.iterateSectionHeadersBuffer(bytes);
+    while (try it.next()) |shdr| try headers.append(arena, shdr);
+    const shstr = headers.items[header.shstrndx];
+    const section_names = bytes[@intCast(shstr.sh_offset)..][0..@intCast(shstr.sh_size)];
+
+    var sections: std.ArrayList(Section) = .empty;
+    var symbols: std.ArrayList(Symbol) = .empty;
+    var interrupt_stack_setup: ?u32 = null;
+    var startup_copy: StartupCopy = .{};
+    var names: []const u8 = &.{};
+    var table: []const elf.Elf32.Sym = &.{};
+    for (headers.items) |shdr| {
+        if (shdr.sh_flags & elf.SHF_ALLOC != 0 and shdr.sh_size != 0) {
+            const name = std.mem.sliceTo(section_names[shdr.sh_name..], 0);
+            try sections.append(arena, .{
+                .name = name,
+                .addr = @intCast(shdr.sh_addr),
+                .size = @intCast(shdr.sh_size),
+                .offset = @intCast(shdr.sh_offset),
+                .flash = std.mem.startsWith(u8, name, ".flash"),
+                .bits = shdr.sh_type != elf.SHT_NOBITS,
+                .code = shdr.sh_flags & elf.SHF_EXECINSTR != 0,
+            });
+        }
+        if (shdr.sh_type != elf.SHT_SYMTAB) continue;
+        const strings = headers.items[shdr.sh_link];
+        names = bytes[@intCast(strings.sh_offset)..][0..@intCast(strings.sh_size)];
+        table = try read_array(arena, elf.Elf32.Sym, bytes, shdr);
+        for (table) |symbol| {
+            if (symbol.shndx == elf.SHN_UNDEF) continue;
+            const name = std.mem.sliceTo(names[symbol.name..], 0);
+            if (std.mem.eql(u8, name, "esp_rtos_interrupt_stack_setup")) interrupt_stack_setup = symbol.value;
+            if (std.mem.eql(u8, name, "microzig_data_load_start")) startup_copy.load_start = symbol.value;
+            if (std.mem.eql(u8, name, "microzig_data_start")) startup_copy.ram_start = symbol.value;
+            if (std.mem.eql(u8, name, "microzig_data_end")) startup_copy.ram_end = symbol.value;
+            const function = symbol.info.type == .FUNC;
+            const executable = symbol.shndx < headers.items.len and
+                headers.items[symbol.shndx].sh_flags & elf.SHF_EXECINSTR != 0;
+            const scheduler = std.mem.startsWith(u8, name, scheduler_prefix) and (function or executable);
+            if (!scheduler and (symbol.size == 0 or (!function and symbol.info.type != .OBJECT))) continue;
+            try symbols.append(arena, .{
+                .name = name,
+                .addr = symbol.value,
+                .size = symbol.size,
+                .function = function,
+                .executable = executable,
+            });
+        }
+    }
+    if (symbols.items.len == 0) return error.MissingSymbols;
+
+    var relocations: std.ArrayList(Relocation) = .empty;
+    for (headers.items) |shdr| {
+        if (shdr.sh_type != elf.SHT_RELA) continue;
+        if (headers.items[shdr.sh_info].sh_flags & elf.SHF_ALLOC == 0) continue;
+        for (try read_array(arena, elf.Elf32.Rela, bytes, shdr)) |rela| {
+            const info: u32 = @bitCast(rela.info);
+            const index = info >> 8;
+            if (index >= table.len) return error.BadRelocation;
+            const symbol = table[index];
+            try relocations.append(arena, .{
+                .site = rela.offset,
+                .target = symbol.value +% @as(u32, @bitCast(rela.addend)),
+                .kind = info & 0xff,
+                .stack_end = symbol.info.type == .OBJECT and symbol.size != 0 and rela.addend == symbol.size and
+                    std.mem.eql(u8, std.mem.sliceTo(names[symbol.name..], 0), "esp_riscv.interrupt_stack"),
+            });
+        }
+    }
+    if (relocations.items.len == 0) return error.MissingRelocations; // linked without --emit-relocs
+
+    std.mem.sort(Symbol, symbols.items, {}, struct {
+        fn less(_: void, a: Symbol, b: Symbol) bool {
+            return a.addr < b.addr;
+        }
+    }.less);
+    std.mem.sort(Relocation, relocations.items, {}, struct {
+        fn less(_: void, a: Relocation, b: Relocation) bool {
+            return a.site < b.site;
+        }
+    }.less);
+    return .{
+        .bytes = bytes,
+        .header = header,
+        .sections = sections.items,
+        .symbols = symbols.items,
+        .interrupt_stack_setup = interrupt_stack_setup,
+        .startup_copy = startup_copy,
+        .relocations = relocations.items,
+    };
+}
+
+fn read_array(arena: std.mem.Allocator, comptime T: type, bytes: []const u8, shdr: elf.Elf64_Shdr) ![]const T {
+    const count: usize = @intCast(shdr.sh_size / @sizeOf(T));
+    const out = try arena.alloc(T, count);
+    var reader = std.Io.Reader.fixed(bytes[@intCast(shdr.sh_offset)..][0..@intCast(shdr.sh_size)]);
+    for (out) |*item| item.* = try reader.takeStruct(T, .little);
+    return out;
+}
+
+fn find_object(image: Image, comptime prefix: []const u8, comptime suffix: []const u8) !Symbol {
+    var found: ?Symbol = null;
+    for (image.symbols) |object| {
+        if (object.function) continue;
+        if (!std.mem.startsWith(u8, object.name, prefix) or !std.mem.endsWith(u8, object.name, suffix)) continue;
+        if (found != null) return error.DuplicateTable;
+        found = object;
+    }
+    return found orelse {
+        std.log.err("missing table {s}*{s}", .{ prefix, suffix });
+        return error.MissingTable;
+    };
+}
+
+/// A function that starts at `addr` whose name, or one of its aliases', satisfies `predicate`.
+fn starting_at(image: Image, addr: u32, predicate: anytype) ?Symbol {
+    var i = std.sort.lowerBound(Symbol, image.symbols, addr, struct {
+        fn order(key: u32, symbol: Symbol) std.math.Order {
+            return std.math.order(key, symbol.addr);
+        }
+    }.order);
+    while (i < image.symbols.len and image.symbols[i].addr == addr) : (i += 1) {
+        if (image.symbols[i].function and image.symbols[i].size != 0 and predicate.matches(image.symbols[i].name)) return image.symbols[i];
+    }
+    return null;
+}
+
+const Name = struct {
+    name: []const u8,
+    fn matches(p: Name, name: []const u8) bool {
+        return std.mem.eql(u8, name, p.name);
+    }
+};
+
+const Suffix = struct {
+    suffix: []const u8,
+    fn matches(p: Suffix, name: []const u8) bool {
+        return std.mem.startsWith(u8, name, "hal.radio.") and std.mem.endsWith(u8, name, p.suffix);
+    }
+};
+
+const AnyFunction = struct {
+    fn matches(_: AnyFunction, _: []const u8) bool {
+        return true;
+    }
+};
+
+const Exit = struct {
+    fn matches(_: Exit, name: []const u8) bool {
+        return allowed_exit(name);
+    }
+};
+
+fn add_ble_roots(arena: std.mem.Allocator, image: Image, roots: *std.ArrayList(Symbol), failures: *usize) !void {
+    const npl = try find_object(image, "hal.radio.ble.npl.funcs", "");
+    const ext = try find_object(image, "hal.radio.ble.controller.", ".ext_funcs");
+    const heap = try find_object(image, "allocator.vtable", "");
+    for ([_]Symbol{ npl, ext, heap }) |table| {
+        const section = image.section_at(table.addr) orelse return error.UnknownRootSection;
+        if (!ram_section(section) or section.code or image.read(table.addr, table.size) == null)
+            return error.UnknownRootSection;
+    }
+
+    if (npl.size != npl_slots.len * 4) return error.UnexpectedNplLayout;
+    for (npl_slots, 0..) |maybe_slot, index| {
+        const target = image.word(npl.addr + @as(u32, @intCast(index)) * 4) orelse return error.UnreadableTable;
+        const slot = maybe_slot orelse {
+            if (target != 0) return error.UnexpectedNplCallback;
+            continue;
+        };
+        const name = try std.fmt.allocPrint(arena, "hal.radio.ble.npl.{s}", .{slot.name});
+        const callback = starting_at(image, target, Name{ .name = name }) orelse {
+            std.log.err("NPL slot {d} requires {s}, found address 0x{x}", .{ index, name, target });
+            return error.MissingNplCallback;
+        };
+        if (slot.ram) try add_root(arena, image, roots, callback, failures);
+    }
+
+    if (ext.size != ext_words * 4 or image.word(ext.addr + (ext_words - 1) * 4) != ext_magic)
+        return error.UnexpectedExtFuncsLayout;
+    inline for (ext_ram_hooks) |hook| {
+        const index, const suffix = hook;
+        const target = image.word(ext.addr + index * 4) orelse return error.UnreadableTable;
+        try add_root(arena, image, roots, starting_at(image, target, Suffix{ .suffix = suffix }) orelse
+            return error.MissingExtCallback, failures);
+    }
+
+    // std.mem.Allocator.VTable has four pointer-sized entries on RV32.
+    if (heap.size != 4 * 4) return error.UnexpectedAllocatorVTableLayout;
+    try roots.append(arena, heap);
+    for (0..4) |index| {
+        const target = image.word(heap.addr + @as(u32, @intCast(index)) * 4) orelse return error.UnreadableTable;
+        const entry = starting_at(image, target, AnyFunction{}) orelse return error.MissingAllocatorCallback;
+        try add_root(arena, image, roots, entry, failures);
+    }
+
+    for (mempool_roots) |name| {
+        const function = image.named(name) orelse {
+            std.log.err("missing {s}", .{name});
+            return error.MissingCallback;
+        };
+        try add_root(arena, image, roots, function, failures);
+    }
+}
+
+const scheduler_prefix = "hal.rtos.";
+
+fn scheduler_lifecycle(name: []const u8) bool {
+    if (!std.mem.startsWith(u8, name, scheduler_prefix)) return false;
+    const method = function_name(name[scheduler_prefix.len..]);
+    return one_of(method, &.{
+        "init",             "init_scheduler",       "join",                         "detach_task",       "RTOS_State.detach_task",
+        "free_exited_task", "wait_and_free",        "change_priority",              "set_base_priority", "log_task_info",
+        "Context.format",   "reserve_phy_priority", "require_application_priority", "spawn",
+    });
+}
+
+fn add_scheduler_roots(arena: std.mem.Allocator, image: Image, roots: *std.ArrayList(Symbol), failures: *usize) !void {
+    var found = false;
+    const before = failures.*;
+    for (image.symbols) |symbol| {
+        if (!std.mem.startsWith(u8, symbol.name, scheduler_prefix)) continue;
+        if (symbol.executable and !symbol.function) {
+            std.log.err("scheduler code symbol {s} has no function type", .{symbol.name});
+            failures.* += 1;
+            continue;
+        }
+        if (!symbol.function) continue;
+        if (symbol.size == 0) {
+            std.log.err("scheduler function {s} has no function extent", .{symbol.name});
+            failures.* += 1;
+            continue;
+        }
+        if (scheduler_lifecycle(symbol.name) or allowed_exit(symbol.name)) continue;
+        found = true;
+        const section = image.section_at(symbol.addr);
+        if (section == null or !ram_section(section.?) or !section.?.code or
+            !one_of(section.?.name, &.{ ".ram.text", ".ram_text" }) or image.read(symbol.addr, symbol.size) == null)
+        {
+            std.log.err("scheduler function {s} is outside RAM text at 0x{x}", .{ symbol.name, symbol.addr });
+            failures.* += 1;
+            continue;
+        }
+        try roots.append(arena, symbol);
+    }
+    if (!found and failures.* == before) return error.MissingSchedulerRoots;
+}
+
+fn check_required(image: Image, required: []const [:0]const u8) usize {
+    var missing: usize = 0;
+    for (required) |name| {
+        for (image.symbols) |symbol| {
+            if (symbol.function and symbol.size != 0 and symbol.executable and
+                matches_required(function_name(symbol.name), name)) break;
+        } else {
+            std.log.err("missing required scheduler entry point {s}", .{name});
+            missing += 1;
+        }
+    }
+    return missing;
+}
+
+fn matches_required(actual: []const u8, expected: []const u8) bool {
+    if (std.mem.eql(u8, actual, expected)) return true;
+    // The selected ready queue and the trap vector are anonymous structs. Zig
+    // appends a compilation-dependent index to their type names.
+    const stem = std.mem.find(u8, actual, "__struct_") orelse return false;
+    const suffix = actual[stem + "__struct_".len ..];
+    const dot = std.mem.findScalar(u8, suffix, '.') orelse return false;
+    if (!decimal(suffix[0..dot])) return false;
+    return std.mem.startsWith(u8, expected, actual[0..stem]) and
+        std.mem.eql(u8, expected[stem..], suffix[dot..]);
+}
+
+fn decimal(s: []const u8) bool {
+    if (s.len == 0) return false;
+    for (s) |c| if (!std.ascii.isDigit(c)) return false;
+    return true;
+}
+
+fn add_root(arena: std.mem.Allocator, image: Image, roots: *std.ArrayList(Symbol), function: Symbol, failures: *usize) !void {
+    const section = image.section_at(function.addr);
+    if (section == null or !ram_section(section.?) or !section.?.code or
+        image.read(function.addr, function.size) == null)
+    {
+        std.log.err("callback {s} is outside RAM code at 0x{x}", .{ function.name, function.addr });
+        failures.* += 1;
+        return;
+    }
+    try roots.append(arena, function);
+}
+
+fn one_of(name: []const u8, comptime list: []const []const u8) bool {
+    for (list) |entry| if (std.mem.eql(u8, name, entry)) return true;
+    return false;
+}
+
+/// Zig suffixes specialized functions with a decimal index.
+fn function_name(name: []const u8) []const u8 {
+    const start = std.mem.find(u8, name, "__func_") orelse return name;
+    if (!decimal(name[start + "__func_".len ..])) return name;
+    return name[0..start];
+}
+
+/// A cold panic function is the only documented way out of RAM.
+fn allowed_exit(name: []const u8) bool {
+    const base = function_name(name);
+    return one_of(base, &.{
+        "hal.rtos.fail",
+        "hal.radio.ble.npl.fail",
+        "hal.clocks.esp32_h2_ble.fail_unpinned",
+    }) or (std.mem.startsWith(u8, base, "hal.radio.ble.controller.Core(") and
+        (std.mem.endsWith(u8, base, ").fail_assertion") or std.mem.endsWith(u8, base, ").fail"))) or
+        (std.mem.startsWith(u8, base, "hal.systimer.Unit.fail_snapshot__struct_") and
+            std.mem.endsWith(u8, base, ".fail"));
+}
+
+// ESP image-boot memory regions in the port's build.zig. Check the address as
+// well as the section name, so an orphan section in IROM cannot look resident.
+fn flash_address(addr: u32) bool {
+    return (addr >= 0x3c00_0000 and addr < 0x3c80_0000) or
+        (addr >= 0x4200_0000 and addr < 0x4300_0000);
+}
+
+fn ram_section(section: Section) bool {
+    const addr = section.addr;
+    const end = @as(u64, addr) + section.size;
+    const in_sram = (addr >= 0x4038_0000 and end <= 0x403c_e400) or
+        (addr >= 0x3fc8_0000 and end <= 0x3fcc_e400) or
+        (addr >= 0x4080_0000 and end <= 0x4086_e610);
+    return in_sram and !section.flash and one_of(section.name, &.{
+        ".ram.text",             ".ram_text",               ".ram.text.wifi",     ".data",                ".data.wifi", ".bss",
+        ".ram.ieee802154.const", ".ram.ieee802154.helpers", ".ram.ble_heap.text", ".ram.ble_heap.rodata",
+    });
+}
+
+fn rom_address(addr: u32) bool {
+    // The ESP32-C3/C6/H2 ROM function ranges used by the port linker scripts.
+    return addr >= 0x4000_0000 and addr < 0x4008_0000;
+}
+
+/// Permit only the scheduler vector's `la sp, interrupt_stack_end`. A load
+/// through the same address still references whatever follows the stack.
+fn vector_stack_setup(image: Image, item: Symbol, high: Relocation) bool {
+    // A second reference to the end of the stack is an ordinary edge.
+    const setup = image.interrupt_stack_setup orelse return false;
+    if (!high.stack_end or high.kind != 23 or high.site != setup or
+        !matches_required(item.name, "hal.rtos.interrupt_handler.handler_fn")) return false;
+    const upper = image.word(high.site) orelse return false;
+    const lower = image.word(high.site + 4) orelse return false;
+    return upper & 0xfff == 0x117 and lower & 0xfffff == 0x10113; // auipc sp; addi sp, sp
+}
+
+const EdgeKind = enum { address, branch, call };
+
+fn relocated_edge(kind: u32) EdgeKind {
+    return switch (kind) {
+        16, 17, 44, 45 => .branch, // BRANCH, JAL, RVC_BRANCH, RVC_JUMP
+        18, 19 => .call, // CALL, CALL_PLT
+        else => .address,
+    };
+}
+
+fn one_of_kind(kind: u32, comptime list: []const u32) bool {
+    return std.mem.findScalar(u32, list, kind) != null;
+}
+
+const CorePanic = struct {
+    fn matches(_: CorePanic, name: []const u8) bool {
+        return std.mem.startsWith(u8, name, "microzig.panic__struct_") and
+            std.mem.endsWith(u8, name, ".panic_fn");
+    }
+};
+
+/// Core uses @panic directly. Recognize the literal argument and direct call
+/// together so a heap load, or any other call to flash, still fails the walk.
+fn core_heap_panic(image: Image, item: Symbol, site: u32, target: u32, kind: EdgeKind) bool {
+    const name = function_name(item.name);
+    const message = if (std.mem.eql(u8, name, "allocator.do_free"))
+        "free - address is not in range"
+    else if (std.mem.eql(u8, name, "allocator.Chunk.unlink"))
+        "unlink - Chunk is not free"
+    else if (std.mem.eql(u8, name, "interrupt.CriticalSectionMutex.lock"))
+        "mutex already locked"
+    else
+        return false;
+
+    // Start at the literal's relocation. Require the two argument registers
+    // to be set up immediately before the relocated call, with no intervening
+    // instructions that could consume the flash pointer.
+    for (image.relocations_in(item.addr, item.size)) |high| {
+        if (high.kind != 26) continue; // R_RISCV_HI20
+        const upper = image.word(high.site) orelse continue;
+        const low_site = high.site + @sizeOf(u32);
+        const lower = image.word(low_site) orelse continue;
+        if (upper & 0xfff != 0x537 or lower & 0xfffff != 0x50513) continue;
+        for (image.relocations_in(low_site, 1)) |low| {
+            if (low.kind == 27 and low.target == high.target) break; // R_RISCV_LO12_I
+        } else continue;
+        if (!std.mem.eql(u8, image.read(high.target, message.len) orelse continue, message)) continue;
+
+        const length_site = low_site + @sizeOf(u32);
+        const length = image.read(length_site, 2) orelse continue;
+        const half = std.mem.readInt(u16, length[0..2], .little);
+        const width: u32 = if (half & 3 != 3) blk: {
+            if (half != 0x4581 | (@as(u16, @intCast(message.len)) << 2)) continue; // c.li a1
+            break :blk 2;
+        } else blk: {
+            if (image.word(length_site) != 0x593 | (@as(u32, @intCast(message.len)) << 20)) continue; // addi a1, zero
+            break :blk 4;
+        };
+        const call_site = length_site + width;
+        if (call_site >= item.addr + item.size) continue;
+        for (image.relocations_in(call_site, 1)) |call| {
+            if (relocated_edge(call.kind) != .call or starting_at(image, call.target, CorePanic{}) == null) continue;
+            if (kind == .call and site == call.site and target == call.target) return true;
+            if (kind == .address and (site == high.site or site == low_site) and target == high.target) return true;
+        }
+    }
+    return false;
+}
+
+/// Follow both relocated and assembler-resolved edges under the same rules.
+fn follow(arena: std.mem.Allocator, image: Image, queue: *std.ArrayList(Symbol), item: Symbol, site: u32, target: u32, kind: EdgeKind) !usize {
+    if (image.in_flash(target)) {
+        if (core_heap_panic(image, item, site, target, kind)) return 0;
+        if (kind == .call and starting_at(image, target, Exit{}) != null) {
+            if (image.section_at(target)) |section| {
+                if (section.code) return 0;
+            }
+        }
+        const what = try image.symbols_at(arena, target);
+        std.log.err("{s} at 0x{x} references flash 0x{x} ({s})", .{
+            item.name, site, target, if (what.len != 0) what[0].name else "data",
+        });
+        return 1;
+    }
+    const section = image.section_at(target) orelse {
+        if (rom_address(target)) return 0;
+        std.log.err("{s} at 0x{x} references unknown address 0x{x}", .{ item.name, site, target });
+        return 1;
+    };
+    if (!ram_section(section)) {
+        std.log.err("{s} at 0x{x} references unknown section {s}", .{ item.name, site, section.name });
+        return 1;
+    }
+    const containing = try image.symbols_at(arena, target);
+    if (kind != .address or (item.function and section.code)) {
+        const n = queue.items.len;
+        for (containing) |symbol| {
+            if (symbol.function and section.code) try queue.append(arena, symbol);
+        }
+        if (queue.items.len != n) return 0;
+        std.log.err("{s} at 0x{x} targets 0x{x} without a containing executable function", .{ item.name, site, target });
+        return 1;
+    }
+    if (containing.len == 0) {
+        try queue.append(arena, .{ .name = item.name, .addr = target, .size = image.extent(target) });
+    } else {
+        for (containing) |symbol| try queue.append(arena, symbol);
+    }
+
+    return 0;
+}
+
+fn walk(arena: std.mem.Allocator, image: Image, roots: []const Symbol) !usize {
+    var failures: usize = 0;
+    // Aliases can differ in extent or symbol type. An earlier visit of a
+    // shorter alias must not hide relocations in the rest of the object.
+    var seen: std.AutoHashMapUnmanaged(struct { u32, u32, bool }, void) = .empty;
+    var queue: std.ArrayList(Symbol) = .empty;
+    try queue.appendSlice(arena, roots);
+    while (queue.pop()) |item| {
+        if ((try seen.getOrPut(arena, .{ item.addr, item.size, item.function })).found_existing) continue;
+        if (item.function and (!(image.section_at(item.addr) orelse return error.UnknownRootSection).code or
+            image.read(item.addr, item.size) == null))
+        {
+            std.log.err("reachable function {s} lacks readable executable bytes", .{item.name});
+            failures += 1;
+            continue;
+        }
+        for (image.relocations_in(item.addr, item.size)) |relocation| {
+            const reference = switch (relocation.kind) {
+                24, 25 => blk: { // R_RISCV_PCREL_LO12_I/S
+                    for (image.relocations_in(relocation.target, 1)) |high| {
+                        if (high.kind == 23) break :blk high;
+                    }
+                    std.log.err("{s} at 0x{x} has an unpaired PC-relative relocation", .{ item.name, relocation.site });
+                    failures += 1;
+                    continue;
+                },
+                43, 51 => continue, // R_RISCV_ALIGN, R_RISCV_RELAX
+                else => relocation,
+            };
+            if (!one_of_kind(reference.kind, &reference_kinds)) {
+                std.log.err("{s}: relocation type {d} at 0x{x} is not one the check knows", .{ item.name, relocation.kind, relocation.site });
+                failures += 1;
+                continue;
+            }
+            if ((relocation.site == reference.site or
+                (relocation.kind == 24 and relocation.site == reference.site + 4)) and
+                vector_stack_setup(image, item, reference)) continue;
+            failures += try follow(arena, image, &queue, item, relocation.site, reference.target, relocated_edge(reference.kind));
+        }
+        failures += if (item.function) numeric_flash_addresses(image, item) else try literal_pointers(arena, image, &queue, item);
+        for (try same_section_targets(arena, image, item)) |edge| {
+            failures += try follow(arena, image, &queue, item, edge.site, edge.target, edge.kind);
+        }
+    }
+    return failures;
+}
+
+fn sext(value: u32, comptime bits: u5) u32 {
+    const shift: u5 = 32 - @as(u6, bits);
+    return @bitCast(@as(i32, @bitCast(value << shift)) >> shift);
+}
+
+/// Calls and address loads the assembler resolved inside one section, which leave no
+/// relocation: `jal`, `c.j`, `c.jal`, and `auipc` followed by `jalr`, `addi` or a load on the
+/// same register. Functions placed together in `.ram_text` call each other this way.
+const Edge = struct { site: u32, target: u32, kind: EdgeKind };
+const Low = struct { offset: u32, kind: EdgeKind = .address };
+
+/// Decode the instruction that supplies the low part of an unrelocated AUIPC.
+fn pc_relative_low(code: []const u8, rd: u32) ?Low {
+    if (code.len < 2) return null;
+    const half: u32 = std.mem.readInt(u16, code[0..2], .little);
+    switch (half & 3) {
+        0 => {
+            const op = half >> 13;
+            if ((op == 2 or op == 6) and ((half >> 7) & 7) + 8 == rd) // c.lw or c.sw
+                return .{ .offset = ((half >> 10) & 7) << 3 | ((half >> 6) & 1) << 2 | ((half >> 5) & 1) << 6 };
+        },
+        1 => if (half >> 13 == 0 and (half >> 7) & 31 == rd) { // c.addi
+            return .{ .offset = sext(((half >> 12) & 1) << 5 | ((half >> 2) & 31), 6) };
+        },
+        2 => {
+            if (half & 0xe07f == 0x8002 and (half >> 7) & 31 == rd) return .{ .offset = 0, .kind = .branch }; // c.jr or c.jalr
+            if (rd == 2 and half >> 13 == 2) // c.lwsp
+                return .{ .offset = ((half >> 12) & 1) << 5 | ((half >> 4) & 7) << 2 | ((half >> 2) & 3) << 6 };
+            if (rd == 2 and half >> 13 == 6) // c.swsp
+                return .{ .offset = ((half >> 9) & 0xf) << 2 | ((half >> 7) & 3) << 6 };
+        },
+        3 => {
+            if (code.len < 4) return null;
+            const word = std.mem.readInt(u32, code[0..4], .little);
+            if ((word >> 15) & 31 != rd) return null;
+            const opcode = word & 0x7f;
+            if (opcode == 0x67) return .{ .offset = sext(word >> 20, 12), .kind = .branch };
+            if (opcode == 0x03 or (opcode == 0x13 and (word >> 12) & 7 == 0))
+                return .{ .offset = sext(word >> 20, 12) };
+            if (opcode == 0x23) return .{ .offset = sext((word >> 25) << 5 | ((word >> 7) & 31), 12) };
+        },
+        else => unreachable,
+    }
+    return null;
+}
+
+fn same_section_targets(arena: std.mem.Allocator, image: Image, item: Symbol) ![]const Edge {
+    const section = image.section_at(item.addr) orelse return &.{};
+    if (!item.function or !section.code) return &.{};
+    const code = image.read(item.addr, item.size) orelse return &.{};
+    var targets: std.ArrayList(Edge) = .empty;
+    var at: u32 = 0;
+    while (at + 2 <= code.len) {
+        const pc = item.addr + at;
+        const relocated = has_address_relocation(image, pc);
+        const half: u32 = std.mem.readInt(u16, code[at..][0..2], .little);
+        if (half & 3 != 3) {
+            const funct3 = half >> 13;
+            if (!relocated and half & 3 == 1 and (funct3 == 1 or funct3 == 5)) {
+                const imm = ((half >> 12) & 1) << 11 | ((half >> 11) & 1) << 4 | ((half >> 9) & 3) << 8 |
+                    ((half >> 8) & 1) << 10 | ((half >> 7) & 1) << 6 | ((half >> 6) & 1) << 7 |
+                    ((half >> 3) & 7) << 1 | ((half >> 2) & 1) << 5;
+                try targets.append(arena, .{ .site = pc, .target = pc +% sext(imm, 12), .kind = .branch });
+            } else if (!relocated and half & 3 == 1 and (funct3 == 6 or funct3 == 7)) {
+                const imm = ((half >> 12) & 1) << 8 | ((half >> 10) & 3) << 3 |
+                    ((half >> 5) & 3) << 6 | ((half >> 3) & 3) << 1 | ((half >> 2) & 1) << 5;
+                try targets.append(arena, .{ .site = pc, .target = pc +% sext(imm, 9), .kind = .branch });
+            }
+            at += 2;
+            continue;
+        }
+        if (at + 4 > code.len) break;
+        const insn = std.mem.readInt(u32, code[at..][0..4], .little);
+        if (relocated) {
+            at += 4;
+            continue;
+        }
+        if (insn & 0x7f == 0x6f) {
+            const imm = (insn >> 31) << 20 | ((insn >> 21) & 0x3ff) << 1 | ((insn >> 20) & 1) << 11 | ((insn >> 12) & 0xff) << 12;
+            try targets.append(arena, .{ .site = pc, .target = pc +% sext(imm, 21), .kind = .branch });
+        } else if (insn & 0x7f == 0x63) {
+            const imm = (insn >> 31) << 12 | ((insn >> 25) & 0x3f) << 5 |
+                ((insn >> 8) & 0xf) << 1 | ((insn >> 7) & 1) << 11;
+            try targets.append(arena, .{ .site = pc, .target = pc +% sext(imm, 13), .kind = .branch });
+        } else if (insn & 0x7f == 0x17) {
+            const rd = (insn >> 7) & 31;
+            if (rd != 0) {
+                const low = pc_relative_low(code[at + 4 ..], rd) orelse {
+                    std.log.err("{s} at 0x{x} has an unresolved AUIPC", .{ item.name, pc });
+                    return error.UnresolvedPcRelativeAddress;
+                };
+                try targets.append(arena, .{ .site = pc, .target = pc +% (insn & 0xfffff000) +% low.offset, .kind = low.kind });
+            }
+        }
+        at += 4;
+    }
+    return targets.items;
+}
+
+/// A `lui` that loads the upper bits of a flash address without a relocation: an address
+/// written as a number, which the relocation walk cannot see.
+fn numeric_flash_addresses(image: Image, item: Symbol) usize {
+    const section = image.section_at(item.addr) orelse return 0;
+    if (!item.function or !section.code or section.flash) return 0;
+    const code = image.read(item.addr, item.size) orelse return 0;
+    var failures: usize = 0;
+    var at: u32 = 0;
+    while (at + 2 <= code.len) {
+        if (code[at] & 3 != 3) {
+            at += 2;
+            continue;
+        }
+        if (at + 4 > code.len) break;
+        const insn = std.mem.readInt(u32, code[at..][0..4], .little);
+        // The signed 12-bit offset of the `addi`, load, store or `jalr` that completes the
+        // address reaches 2 KiB either side of the `lui` value.
+        const upper = insn & 0xfffff000;
+        if (insn & 0x7f == 0x37 and image.flash_within(upper -% 0x800, upper +% 0x7ff) and
+            !has_address_relocation(image, item.addr + at))
+        {
+            std.log.err("{s} at 0x{x} forms an address within 2 KiB of flash from 0x{x} as a number", .{ item.name, item.addr + at, upper });
+            failures += 1;
+        }
+        at += 4;
+    }
+    return failures;
+}
+
+/// A pointer written as an integer in initialized data carries no relocation. One into flash
+/// fails; one to the start or the inside of any linked symbol is followed like a relocated
+/// pointer, and the walk's visited set stops a symbol from being walked twice.
+fn literal_pointers(arena: std.mem.Allocator, image: Image, queue: *std.ArrayList(Symbol), item: Symbol) !usize {
+    const bytes = image.read(item.addr, item.size) orelse return 0;
+    var failures: usize = 0;
+    var offset = (4 - item.addr % 4) % 4;
+    while (offset + 4 <= bytes.len) : (offset += 4) {
+        const site = item.addr + offset;
+        const target = std.mem.readInt(u32, bytes[offset..][0..4], .little);
+        if (has_address_relocation(image, site)) continue;
+        if (image.in_flash(target)) {
+            std.log.err("{s} at 0x{x} contains literal flash pointer 0x{x}", .{ item.name, site, target });
+            failures += 1;
+        } else if ((try image.symbols_at(arena, target)).len != 0) {
+            // A number inside another linked symbol, at its start or within it, is followed
+            // like a relocated pointer to that address.
+            failures += try follow(arena, image, queue, item, site, target, .address);
+        }
+    }
+    return failures;
+}
+
+fn has_address_relocation(image: Image, site: u32) bool {
+    for (image.relocations_in(site, 1)) |relocation| {
+        if (one_of_kind(relocation.kind, &reference_kinds) or relocation.kind == 24 or relocation.kind == 25)
+            return true;
+    }
+    return false;
+}

@@ -22,12 +22,10 @@ SECTIONS
     *(.text.hal.radio.ieee802154_frame.power_index*)
     *(.text.hal.systimer.Unit.read*)
     *(.text.hal.systimer.Alarm.*)
-    *(.text.hal.rtos.DoublyLinkedList.* .text.hal.rtos.ReadyPriorityQueue* .text.hal.rtos.ReadyTaskConstraint.*)
     /* Debug emits out-of-line queue and tick helpers from the standard library. */
     *(.text.enums.EnumArray?hal.rtos.Priority* .text.enums.EnumSet?hal.rtos.Priority* .text.enums.EnumIndexer?hal.rtos.Priority*)
     *(.text.bit_set.Integer* .text.mem.swap* .text.debug.assert*)
-    *(.text.__zig_is_named_enum_value_*hal.rtos.ReadyTaskConstraint*
-      .text.__zig_is_named_enum_value_*hal.radio.ieee802154.portable_core.*
+    *(.text.__zig_is_named_enum_value_*hal.radio.ieee802154.portable_core.*
       .text.__zig_is_named_enum_value_*base.IEEE802154_Radio.Event*
       .text.__zig_is_named_enum_value_interrupt_encoding.Interrupt*)
     *(.text.hal.system.esp32_c6.CPU_Interrupt.* .text.hal.system.esp32_h2.CPU_Interrupt.*)

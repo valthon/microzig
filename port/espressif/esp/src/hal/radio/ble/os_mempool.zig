@@ -3,8 +3,8 @@
 //! which IDF builds from components/bt/porting/mem/os_mempool.c (v6.1). A controller-only build
 //! defines `MYNEWT_VAL(x)` as 0 (porting/include/mem_api.h), so there is no poison, guard,
 //! runtime allocation or block reuse, and the structures have no `mp_alloc_blocks` field
-//! (porting/include/os/os_mempool.h). The blob owns every pool and block; this file only links
-//! them, under the same critical section NPL gives the blob.
+//! (porting/include/os/os_mempool.h). The blob and NPL own their pools and blocks; this file links them under
+//! the same critical section NPL gives the blob.
 const std = @import("std");
 const microzig = @import("microzig");
 const cs_enter = microzig.interrupt.enter_critical_section;

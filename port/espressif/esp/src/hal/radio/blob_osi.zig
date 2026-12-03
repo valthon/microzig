@@ -49,19 +49,29 @@ pub fn __assert_func(
     }
 }
 
+pub const allocation_alignment: std.mem.Alignment = .@"8";
+const prefix_size = allocation_alignment.toByteUnits();
+
+pub inline fn prefixed_len(len: usize) ?usize {
+    if (len == 0) return null;
+    return std.math.add(usize, prefix_size, len) catch null;
+}
+
+pub inline fn store_prefix(buf: [*]u8, len: usize) *anyopaque {
+    const stored_len: *usize = @ptrCast(@alignCast(buf));
+    stored_len.* = len;
+    return @ptrFromInt(@intFromPtr(buf) + prefix_size);
+}
+
 pub fn malloc(len: usize) callconv(.c) ?*anyopaque {
     log.debug("malloc {}", .{len});
 
-    if (len == 0) return null;
-    const alloc_len = std.math.add(usize, 8, len) catch return null;
-    const buf = callback_allocator().rawAlloc(alloc_len, .@"8", @returnAddress()) orelse {
+    const alloc_len = prefixed_len(len) orelse return null;
+    const buf = callback_allocator().rawAlloc(alloc_len, allocation_alignment, @returnAddress()) orelse {
         log.warn("failed to allocate memory: {}", .{len});
         return null;
     };
-
-    const stored_len: *usize = @ptrCast(@alignCast(buf));
-    stored_len.* = len;
-    return @ptrFromInt(@intFromPtr(buf) + 8);
+    return store_prefix(buf, len);
 }
 
 pub fn calloc(number: usize, size: usize) callconv(.c) ?*anyopaque {
@@ -73,16 +83,18 @@ pub fn calloc(number: usize, size: usize) callconv(.c) ?*anyopaque {
     return null;
 }
 
+pub inline fn prefixed_buffer(ptr: *anyopaque) []u8 {
+    const buf_ptr: [*]u8 = @ptrFromInt(@intFromPtr(ptr) - prefix_size);
+    const buf_len: *usize = @ptrCast(@alignCast(buf_ptr));
+    return buf_ptr[0 .. prefix_size + buf_len.*];
+}
+
 pub fn free(ptr: ?*anyopaque) callconv(.c) void {
     log.debug("free {?}", .{ptr});
 
-    // NOTE: The wifi driver calls this function with null sometimes. Just
-    // ignore it.
+    // The Wi-Fi driver sometimes frees null.
     if (ptr == null) return;
-
-    const buf_ptr: [*]u8 = @ptrFromInt(@intFromPtr(ptr) - 8);
-    const buf_len: *usize = @ptrCast(@alignCast(buf_ptr));
-    callback_allocator().rawFree(buf_ptr[0 .. 8 + buf_len.*], .@"8", @returnAddress());
+    callback_allocator().rawFree(prefixed_buffer(ptr.?), allocation_alignment, @returnAddress());
 }
 
 fn task_wrapper(

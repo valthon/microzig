@@ -59,6 +59,7 @@ comptime {
         const radios = microzig.options.hal.radio.radios;
         if (compatibility.chip != .esp32_h2) {
             radios.validate();
+            if (compatibility.chip == .esp32_c6 and radios.ble) _ = @import("with_ble");
         } else if (radios.ble and radios.ieee802154) {
             @compileError("ESP32-H2 BLE and IEEE 802.15.4 cannot be selected together");
         } else if (radios.wifi or (radios.ieee802154 and !@hasDecl(microzig.hal.radio, "Portable802154"))) {

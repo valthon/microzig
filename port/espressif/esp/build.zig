@@ -385,15 +385,79 @@ pub fn init(dep: *std.Build.Dependency) ?Self {
     };
 }
 
-/// Add the pinned controller and baseband archives to an H2 BLE image.
-pub fn with_ble(_: Self, target: *const microzig.Target) *const microzig.Target {
-    if (!std.mem.eql(u8, target.chip.name, "ESP32-H2"))
-        @panic("with_ble requires an ESP32-H2 target");
-    var hal = target.hal.?;
-    const b = target.dep.builder;
+/// Keep the BLE heap resident on C6 HP-core targets and H2 image-boot targets.
+/// On H2, also link the controller and baseband archives.
+pub fn with_ble(self: Self, target: *const microzig.Target) *const microzig.Target {
+    return self.derive_ble_target(target, null);
+}
+
+pub const BleBootLayout = enum { image_boot, direct_boot, flashless };
+
+/// Enable BLE with a custom linker script that follows the selected boot layout.
+/// H2 supports only image boot. The layout must match the target's startup code.
+pub fn with_ble_layout(self: Self, target: *const microzig.Target, layout: BleBootLayout) *const microzig.Target {
+    return self.derive_ble_target(target, layout);
+}
+
+fn derive_ble_target(self: Self, target: *const microzig.Target, explicit_layout: ?BleBootLayout) *const microzig.Target {
+    const is_h2 = std.mem.eql(u8, target.chip.name, "ESP32-H2");
+    if (!is_h2 and !std.mem.eql(u8, target.chip.name, "ESP32-C6"))
+        @panic("with_ble requires an ESP32-C6 or ESP32-H2 target");
+    const cpu = target.cpu orelse @panic("with_ble requires an ESP CPU");
+    if (!std.mem.eql(u8, cpu.name, "esp_riscv"))
+        @panic("with_ble requires the ESP HP core");
+
+    var hal = target.hal orelse @panic("with_ble requires an ESP HAL");
     for (hal.imports) |entry| {
         if (std.mem.eql(u8, entry.name, "esp-h2-ieee802154-archives"))
             @panic("with_ble cannot be combined with with_portable_ieee802154");
+    }
+    // Derived targets share the port's generated linker script, even when
+    // they change the preferred output format or add a board definition.
+    const image_boot = if (is_h2) self.chips.esp32_h2 else self.chips.esp32_c6;
+    const layout: BleBootLayout = explicit_layout orelse if (uses_boot_layout(target, image_boot))
+        .image_boot
+    else if (!is_h2 and uses_boot_layout(target, self.chips.esp32_c6_direct_boot))
+        .direct_boot
+    else if (!is_h2 and uses_boot_layout(target, self.chips.esp32_c6_flashless))
+        .flashless
+    else
+        @panic("with_ble could not detect the boot layout; use with_ble_layout(target, layout) for a custom linker script");
+    if (is_h2 and layout != .image_boot)
+        @panic("with_ble_layout supports only .image_boot on ESP32-H2");
+
+    const dep = target.dep;
+    const b = dep.builder;
+    var linker_script = target.linker_script;
+    const script_file = linker_script.file orelse @panic("BLE requires a target linker script");
+    const bounds = b.path("ld/ble_heap_bounds.ld");
+    linker_script.file = switch (layout) {
+        .image_boot => blk: {
+            const inputs = [_]std.Build.LazyPath{
+                // Older H2 scripts relied on the BLE helper to supply these aliases.
+                b.path(h2_runtime_rom),
+                b.path("ld/ble_heap.ld"),
+                script_file,
+                bounds,
+            };
+            break :blk generate_linker_script(dep, "ble_heap.ld", if (is_h2 and explicit_layout != null) &inputs else inputs[1..]);
+        },
+        .direct_boot => generate_linker_script(dep, "ble_heap.ld", &.{
+            b.path("ld/esp32_c6/direct_boot_ble_heap.ld"), script_file, bounds,
+        }),
+        // The flashless loader already puts all text and rodata into RAM.
+        .flashless => generate_linker_script(dep, "ble_heap.ld", &.{ script_file, b.path("ld/esp32_c6/flashless_ble_heap_bounds.ld") }),
+    };
+
+    if (!is_h2) {
+        const marker = b.createModule(.{
+            .root_source_file = b.addWriteFiles().add("with_ble.zig", ""),
+        });
+        hal.imports = std.mem.concat(b.allocator, Import, &.{
+            hal.imports,
+            &.{.{ .name = "with_ble", .module = marker }},
+        }) catch @panic("OOM");
+        return target.derive(.{ .hal = hal, .linker_script = linker_script });
     }
     const sys = b.lazyDependency("esp-wifi-sys", .{}).?;
     const archives = b.createModule(.{
@@ -412,19 +476,29 @@ pub fn with_ble(_: Self, target: *const microzig.Target) *const microzig.Target 
     return target.derive(.{
         .chip = chip,
         .hal = hal,
+        .linker_script = linker_script,
     });
 }
 
+fn uses_boot_layout(target: *const microzig.Target, stock: *const microzig.Target) bool {
+    const script = target.linker_script.file orelse return false;
+    return target.ram_image == stock.ram_image and
+        target.linker_script.generate == .memory_regions and
+        script == .generated and script.generated.index == stock.linker_script.file.?.generated.index and
+        script.generated.up == 0 and script.generated.sub_path.len == 0;
+}
+
 /// Preserve cache-off execution for a C6 or H2 image-boot application opting into
-/// the portable 802.15.4 MAC. Derive from the chip or XIAO image-boot target.
+/// the portable 802.15.4 MAC. Custom scripts must follow the image-boot layout.
 pub fn with_portable_ieee802154(_: Self, target: *const microzig.Target) *const microzig.Target {
     const dep = target.dep;
     var hal = target.hal.?;
     var cpu = target.cpu.?;
     var chip = target.chip;
     const b = dep.builder;
+    const is_h2 = std.mem.eql(u8, chip.name, "ESP32-H2");
     hal.root_source_file = portable_radio_hal_source(b);
-    if (std.mem.eql(u8, chip.name, "ESP32-H2")) {
+    if (is_h2) {
         for (hal.imports) |entry| {
             if (std.mem.eql(u8, entry.name, "esp-h2-ble-archives"))
                 @panic("with_portable_ieee802154 cannot be combined with with_ble");
@@ -443,17 +517,20 @@ pub fn with_portable_ieee802154(_: Self, target: *const microzig.Target) *const 
             .{ .name = "esp-h2-ieee802154-archives", .module = btbb },
         } }) catch @panic("OOM");
     }
+    var linker_script = target.linker_script;
+    // Fragments supply the sections and rely on MicroZig for the memory map.
+    if (linker_script.generate != .none) linker_script.generate = .memory_regions;
+    const inputs = [_]std.Build.LazyPath{
+        b.path(h2_runtime_rom),
+        b.path("ld/esp32_c6/ieee802154_portable.ld"),
+        linker_script.file orelse @panic("with_portable_ieee802154 requires a target linker script"),
+    };
+    linker_script.file = generate_linker_script(dep, "ieee802154_portable.ld", if (is_h2) &inputs else inputs[1..]);
     return target.derive(.{
         .cpu = cpu,
         .chip = chip,
         .hal = hal,
-        .linker_script = .{
-            .generate = .memory_regions,
-            .file = generate_linker_script(dep, "ieee802154_portable.ld", &.{
-                dep.builder.path("ld/esp32_c6/ieee802154_portable.ld"),
-                target.linker_script.file.?,
-            }),
-        },
+        .linker_script = linker_script,
     });
 }
 
@@ -647,7 +724,7 @@ pub fn build(b: *std.Build) void {
                 .root_source_file = b.path("src/hal/interrupt_encoding.zig"),
             }));
             test_step.dependOn(&b.addRunArtifact(unit_tests).step);
-            if (radios == .wifi_disabled or radios == .ble_only or radios == .portable_phy) continue;
+            if (radios == .wifi_disabled or radios == .portable_phy) continue;
 
             // Run expected panics and the debug logging probe in isolated processes.
             const RadioProbe = [2][]const u8;
@@ -658,9 +735,13 @@ pub fn build(b: *std.Build) void {
                 .{ "fails after the interfaces stopped", "Wi-Fi stop failed after the interfaces stopped" },
                 .{ "installed Wi-Fi ISR give and yield request deferred dispatch", "" },
                 .{ "timer setfn panics when allocation fails", "radio timer_setfn: out of memory" },
+                .{ "BLE-only NPL event init panics when the event pool is exhausted", "BLE NPL event pool exhausted" },
             } else if (radios == .h2_ble_only) &.{
                 .{ "H2 callout init panics when the callout allocation fails", "BLE NPL allocation failed" },
-                .{ "H2 callout init panics when the nested event allocation fails", "BLE NPL allocation failed" },
+                .{ "BLE-only NPL event init panics when the event pool is exhausted", "BLE NPL event pool exhausted" },
+                .{ "BLE-only NPL callout init handles event pool exhaustion", "BLE NPL event pool exhausted" },
+            } else if (radios == .ble_only) &.{
+                .{ "BLE-only NPL event init panics when the event pool is exhausted", "BLE NPL event pool exhausted" },
             } else &.{
                 .{ "timer worker cannot release its own final reference", "radio timer worker cannot release its own final reference" },
                 .{ "installed Wi-Fi ISR give and yield request deferred dispatch", "" },

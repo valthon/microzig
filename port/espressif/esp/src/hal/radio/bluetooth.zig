@@ -25,6 +25,8 @@ pub const SecurityProvider = controller.SecurityProvider;
 const Chip = struct {
     pub const InitError = radio.InitError || error{ InvalidCpuClock, ControllerFailed };
     pub const Admission = void;
+    pub const RadioInitError = radio.InitError;
+    pub const init_radio = radio.init_ble;
     pub const Config = c.esp_bt_controller_config_t;
     extern fn r_ble_controller_init(*Config) c_int;
     pub const controller_init = r_ble_controller_init;
@@ -40,7 +42,6 @@ const Chip = struct {
     }
 
     pub fn admit() InitError!Admission {
-        if (radio.coex_enabled) _ = try @import("shared_heap.zig").allocator();
         // C6 TRM §8.2.4.1: PLL root / 3, no extra HS divider or
         // 120 MHz force. This must match cfg.cpu_freq_mhz.
         const cpu = p.PCR.CPU_FREQ_CONF.read();
@@ -49,10 +50,6 @@ const Chip = struct {
     }
 
     pub fn pin_admission(_: Admission) void {}
-
-    pub fn prepare(allocator: std.mem.Allocator, _: void) InitError!void {
-        try radio.init(allocator);
-    }
 
     pub fn configure(cfg: *Config, _: void) void {
         cfg.rtc_freq = lp_timer_hz;
@@ -308,4 +305,8 @@ test "C6 controller interrupt sources" {
 
 test "BLE controller admission by phase and context" {
     try Core.test_admission({});
+}
+
+test "BLE-only residency rejection preserves the existing radio owner and leaves start retryable" {
+    try Core.test_effective_allocator(radio);
 }

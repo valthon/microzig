@@ -39,7 +39,8 @@ pub const Options = struct {
     wifi: wifi.Options = .{},
 };
 
-var coex_init_mutex: if (callbacks.host_test) microzig.radio_test.Mutex else @import("rtos.zig").Mutex = .{};
+const serialize_init = coex_enabled or (compatibility.chip == .esp32_c6 and microzig.options.hal.radio.radios.ble);
+var radio_init_mutex: if (callbacks.host_test) microzig.radio_test.Mutex else @import("rtos.zig").Mutex = .{};
 var refcount: std.atomic.Value(usize) = .init(0);
 
 pub const InitError = Allocator.Error || error{ CpuClockNotPll, SlowClockCalibrationTimeout } ||
@@ -73,8 +74,8 @@ pub const AttachError = error{ SharedHeapAlreadyAttached, WouldBlock };
 pub fn attach_shared_heap(heap: *SharedHeap) AttachError!void {
     if (!coex_enabled) @compileError("attach_shared_heap requires a coexistence radio selection; single-radio inits take their allocator");
     if (callbacks.active()) return error.WouldBlock;
-    coex_init_mutex.lock();
-    defer coex_init_mutex.unlock();
+    radio_init_mutex.lock();
+    defer radio_init_mutex.unlock();
     try shared_heap.attach(heap);
 }
 
@@ -83,6 +84,33 @@ pub fn attach_shared_heap(heap: *SharedHeap) AttachError!void {
 /// that `init` has one signature in every radio selection; single-radio
 /// images allocate from it.
 pub fn init(session_allocator: Allocator) InitError!void {
+    return init_radio(session_allocator, false);
+}
+
+/// Take the BLE radio reference only after the controller accepts the effective
+/// allocator. Both steps run under the same lock as radio init and deinit.
+pub fn init_ble(
+    session_allocator: Allocator,
+    context: anytype,
+    comptime ClaimError: type,
+    comptime claim: fn (@TypeOf(context), InitError!Allocator) ClaimError!void,
+) (InitError || ClaimError)!void {
+    comptime assert(serialize_init and microzig.options.hal.radio.radios.ble);
+    if (coex_enabled and callbacks.active()) return error.WouldBlock;
+    radio_init_mutex.lock();
+    defer radio_init_mutex.unlock();
+
+    const effective_allocator = if (coex_enabled)
+        shared_heap.allocator()
+    else if (refcount.load(.monotonic) == 0)
+        session_allocator
+    else
+        osi.callback_allocator();
+    try claim(context, effective_allocator);
+    try init_radio(session_allocator, true);
+}
+
+inline fn init_radio(session_allocator: Allocator, comptime already_locked: bool) InitError!void {
     if (coex_enabled and callbacks.active()) return error.WouldBlock;
     {
         // C6 TRM v1.2 §8.2.4.4: Wi-Fi requires the PLL CPU clock source.
@@ -105,8 +133,8 @@ pub fn init(session_allocator: Allocator) InitError!void {
             }
         }
     }
-    if (coex_enabled) coex_init_mutex.lock();
-    defer if (coex_enabled) coex_init_mutex.unlock();
+    if (serialize_init and !already_locked) radio_init_mutex.lock();
+    defer if (serialize_init and !already_locked) radio_init_mutex.unlock();
     const gpa = if (coex_enabled) try shared_heap.allocator() else session_allocator;
     if (refcount.rmw(.Add, 1, .monotonic) > 0) {
         return;
@@ -162,8 +190,8 @@ pub fn init(session_allocator: Allocator) InitError!void {
 
 pub fn deinit() if (coex_enabled) error{WouldBlock}!void else void {
     if (coex_enabled and callbacks.active()) return error.WouldBlock;
-    if (coex_enabled) coex_init_mutex.lock();
-    defer if (coex_enabled) coex_init_mutex.unlock();
+    if (serialize_init) radio_init_mutex.lock();
+    defer if (serialize_init) radio_init_mutex.unlock();
     const prev_count = refcount.rmw(.Sub, 1, .monotonic);
     assert(prev_count != 0);
     if (prev_count != 1) {

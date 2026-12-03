@@ -175,6 +175,10 @@ pub const interrupt = struct {
             return .{ .reg = chip_specific.source_status() };
         }
 
+        pub inline fn init_resident() Status {
+            return .{ .reg = @call(.always_inline, chip_specific.source_status, .{}) };
+        }
+
         pub fn is_set(status: Status, source: Source) bool {
             return status.reg & (@as(chip_specific.SourceStatus, 1) << @backingInt(source)) != 0;
         }

@@ -2858,27 +2858,64 @@ lifecycle from **ESP-IDF v6.1**, `components/bt/controller/esp32c6/{bt,ble}.c`,
 with NPL backed by `hal.rtos`, linking `libble_app.a`, `libbtbb.a` and `libphy.a`
 from the radio libraries (see "Radio libraries"). Its configuration ABI is
 `0x20260123` and its extension-function ABI `0x20250825`. The controller's
-advertising fast-path code (`.adv_fast_execute_code_iram1`) runs from flash and
-its `.high_perf_code_iram1` from RAM, as ESP-IDF's `linker_esp_ble_controller.lf`
-places them by default. No BLE ROM overrides are added.
+advertising fast-path code (`.adv_fast_execute_code_iram1`) runs from flash on
+flash targets. Its `.high_perf_code_iram1` runs from RAM, matching the defaults
+in ESP-IDF's `linker_esp_ble_controller.lf`.
 
-Select `hal.radio.radios = .{ .wifi = false, .ble = true }`, enable the RTOS and interrupt stack, and register
+Derive the target with `mb.ports.esp.with_ble(mb.ports.esp.chips.esp32_c6)`
+or pass the XIAO C6, `esp32_c6_direct_boot` or `esp32_c6_flashless` target to
+`with_ble`. Select
+`hal.radio.radios = .{ .wifi = false, .ble = true }`, enable the RTOS and interrupt stack, and register
 `bluetooth.interrupt_handler` on interrupt 29, plus the existing radio and RTOS
 handlers. This mode rejects `Wifi.init` at compile time; for Wi-Fi and BLE
 together select `.{ .wifi = true, .ble = true }` (see the radio selection above).
 Wi-Fi's default configuration and PHY lifecycle are unchanged.
-Use a 160 MHz PLL CPU / 40 MHz crystal and C6 image-boot target. Startup
+Use a 160 MHz PLL CPU / 40 MHz crystal. Startup
 rejects other CPU clocks. MicroZig defaults to 80 MHz; these examples explicitly
 apply a compile-time `hal.clocks.Config.init_comptime(160_000_000)` through their
 `init` override.
 
-The controller and allocator must stay at stable addresses for the whole boot.
-The controller is a singleton with one connection. There is no shutdown/restart
-API; a failed startup requires reboot. In a BLE-only image the controller
-tasks, NPL objects and the `ble_phy` PHY tracking task use the supplied
-allocator for this boot lifetime. In a coexistence image only the NPL state
-does: the controller tasks and the shared PHY timer node, which does the PHY
-tracking, live on the shared heap, and no `ble_phy` task is spawned. NPL
+`with_ble(target)` detects the stock linker layouts. For a custom script,
+derive the target with your `linker_script` and pass it to
+`mb.ports.esp.with_ble_layout(target, .image_boot)` before calling `add_firmware`.
+C6 also accepts `.direct_boot` and `.flashless`. Keep the script compatible
+with the target's startup code and the selected stock layout. A complete script
+that declares its own memory regions uses `.generate = .none`.
+The helper supplies `__ble_heap_ram_start` and `__ble_heap_ram_end` unless the
+script defines them. The defaults cover `IRAM`, through the end of `DRAM` for
+flashless C6. H2 image boot also gets the runtime ROM aliases from the helper.
+
+For direct boot, follow `ld/esp32_c6/direct_boot_sections.ld`. Declare
+`PROVIDE(_ble_heap_size = 0)` and reserve that many bytes before `.ram_text`
+and `.data` in RAM and in the flash payload. Startup copies the whole
+initialized span from `microzig_data_load_start` to the range
+`[microzig_data_start, microzig_data_end)`. The layout may pad the flash
+payload before the copy source. The ReleaseSmall RAM placement check verifies
+the BLE sections against the linked direct-boot image's copy range and load
+addresses.
+
+The portable IEEE 802.15.4 helper generates memory regions for custom image-boot
+fragments. Set `.generate = .none` when supplying a complete script.
+
+On C6 and H2, `with_ble` places the controller allocation hooks and the standard
+`microzig.Allocator` heap code, vtable and constant pool in internal RAM. Direct
+boot copies the heap inputs with the rest of the initialized RAM image. Flashless
+loads all code and read-only data into RAM. The controller and allocator
+must stay at stable addresses for the whole boot. A custom allocator must keep its
+state, storage and cache-off paths resident. `Controller.start` returns
+`AllocatorNotResident` if the vtable or an `alloc`, `resize` or `free` entry of the
+supplied allocator, the coexistence shared heap, or an existing exclusive C6
+radio owner's allocator falls outside internal RAM. The rejection leaves the controller
+unclaimed. Retry with a resident supplied allocator and a resident effective radio
+heap. An existing exclusive C6 radio owner must release its reference before a
+different allocator can become the radio heap.
+
+The controller is a singleton with one connection and has no shutdown API.
+Startup failures after the claim require reboot. NPL state uses the supplied
+allocator. In a BLE-only image, the controller tasks use the effective radio
+allocator and the `ble_phy` PHY tracking task uses the supplied allocator. In
+coexistence, the controller tasks and the shared PHY timer node use the shared heap.
+The shared timer handles PHY tracking. NPL
 callouts use millisecond resolution; modem sleep remains disabled. The Zig
 host implements LE Secure Connections and bonding as described below. The
 controller's LP timer runs at 100 kHz; as in IDF's `bt.c` (612-628) its
