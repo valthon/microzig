@@ -30,7 +30,7 @@ comptime {
 }
 
 // used as event flag to keep IRQ handler fast
-var event: ?gpio.IrqTrigger = null;
+var event: ?gpio.IRQ_Trigger = null;
 
 /// GPIO IRQ callback defined here.
 /// It will iterate through all pins/ events that are triggered
@@ -38,7 +38,7 @@ var event: ?gpio.IrqTrigger = null;
 /// Added to .ram_text section so it always executes quickly from RAM (vs Flash)
 /// only sets the last one to event flag (others would be dropped if there are multiple)
 fn callback_alt() linksection(".ram_text") callconv(.c) void {
-    var iter = gpio.IrqEventIter{};
+    var iter = gpio.IRQ_EventIter{};
     while (iter.next()) |e| {
         event = e;
     }
@@ -54,7 +54,7 @@ pub fn main() !void {
     button.set_function(.sio);
     button.set_direction(.in);
     button.set_pull(.up);
-    button.set_irq_enabled(gpio.IrqEvents{ .fall = 1, .rise = 1 }, true);
+    button.set_irq_enabled(gpio.IRQ_Events{ .fall = 1, .rise = 1 }, true);
     microzig.interrupt.enable(.IO_IRQ_BANK0);
 
     // Setup uart for logging and fast reset to bootloader

@@ -17,7 +17,7 @@ pub const chip = struct {
 
     pub const types = struct {
         pub const peripherals = struct {
-            pub const DMA1 = DmaRegisters;
+            pub const DMA1 = DMA_Registers;
         };
     };
 };
@@ -59,13 +59,13 @@ pub const interrupt = struct {
 
 const Word = Mmio(u32);
 
-const DmaConfig = Mmio(packed struct(u32) {
+const DMA_Config = Mmio(packed struct(u32) {
     EN: u1 = 0,
     reserved_1: u4 = 0,
     CIRC: u1 = 0,
     reserved_6: u26 = 0,
 });
-const DmaRegisters = struct {
+const DMA_Registers = struct {
     // WCH CH32F/V20x_V30x_V31x RM §11.3.1–2, DMAx_INTFR and DMAx_INTFCR.
     // Tests inject hardware status directly into INTFR.
     INTFR: Mmio(packed struct(u32) {
@@ -79,16 +79,16 @@ const DmaRegisters = struct {
         padding_28: u4 = 0,
     }) = .{ .raw = 0 },
     INTFCR: Word = .{ .raw = 0 },
-    CFGR1: DmaConfig = .{ .raw = 0 },
+    CFGR1: DMA_Config = .{ .raw = 0 },
     CNTR1: Word = .{ .raw = 0 },
     PADDR1: Word = .{ .raw = 0 },
     MADDR1: Word = .{ .raw = 0 },
-    CFGR7: DmaConfig = .{ .raw = 0 },
+    CFGR7: DMA_Config = .{ .raw = 0 },
     CNTR7: Word = .{ .raw = 0 },
     PADDR7: Word = .{ .raw = 0 },
     MADDR7: Word = .{ .raw = 0 },
 };
-var dma1: DmaRegisters = .{};
+var dma1: DMA_Registers = .{};
 
 const ConfigRegister = struct {
     raw: u32 = 0,
@@ -100,7 +100,7 @@ const ConfigRegister = struct {
     }
 };
 
-const GpioPort = struct {
+const GPIO_Port = struct {
     CFGLR: ConfigRegister = .{},
     CFGHR: ConfigRegister = .{},
     INDR: Word = .{ .raw = 0 },
@@ -108,7 +108,7 @@ const GpioPort = struct {
     BSHR: Word = .{ .raw = 0 },
     BCR: Word = .{ .raw = 0 },
 };
-var gpio_ports: [4]GpioPort = @splat(.{});
+var gpio_ports: [4]GPIO_Port = @splat(.{});
 
 var rcc: struct { APB1PCENR: Word = .{ .raw = 0 } } = .{};
 var pfic: struct {

@@ -21,7 +21,7 @@ const util = @import("./common/util.zig");
 //temporary solution
 pub const default_interrupts = util.load_timer_interrupt(time.TIM_handler);
 
-pub var Reset_Reason: rcc.ResetReason = .POR_or_PDR;
+pub var reset_reason: rcc.ResetReason = .POR_or_PDR;
 pub fn init() void {
-    Reset_Reason = rcc.get_reset_reason();
+    reset_reason = rcc.get_reset_reason();
 }

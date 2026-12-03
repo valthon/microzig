@@ -4,14 +4,14 @@ const assert = std.debug.assert;
 const microzig = @import("microzig");
 const mdf = microzig.drivers;
 const peripherals = microzig.chip.peripherals;
-const UART0_reg = peripherals.UART0;
-const UART1_reg = peripherals.UART1;
+const uart0_reg = peripherals.UART0;
+const uart1_reg = peripherals.UART1;
 
 const clocks = @import("clocks.zig");
 const dma = @import("dma.zig");
 const time = @import("time.zig");
 
-const UartRegs = microzig.chip.types.peripherals.UART0;
+const UART_Regs = microzig.chip.types.peripherals.UART0;
 
 pub const BaudrateDivider = microzig.utilities.IntFracDiv(16, 6);
 
@@ -247,10 +247,10 @@ pub const UART = enum(u1) {
         };
     }
 
-    pub inline fn get_regs(uart: UART) *volatile UartRegs {
+    pub inline fn get_regs(uart: UART) *volatile UART_Regs {
         return switch (@backingInt(uart)) {
-            0 => UART0_reg,
-            1 => UART1_reg,
+            0 => uart0_reg,
+            1 => uart1_reg,
         };
     }
 

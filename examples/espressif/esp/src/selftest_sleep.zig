@@ -723,7 +723,7 @@ fn counted(i: usize) bool {
 
 var usb_lost_note = false;
 
-const UsbProbe = struct {
+const USB_Probe = struct {
     frame_before: u32,
     frame_after: u32,
     wait_us: u64,
@@ -731,7 +731,7 @@ const UsbProbe = struct {
     cdc_in: bool,
 };
 
-fn probe_usb() UsbProbe {
+fn probe_usb() USB_Probe {
     // Fresh post-wake/attach samples; a stale SOF interrupt cannot pass.
     // No IRQ enable/handler or W1C acknowledgement needed (§30.6 reg 30.8).
     const frame_before = USB.FRAM_NUM.read().SOF_FRAME_INDEX;

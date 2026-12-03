@@ -13,8 +13,8 @@ const time = microzig.drivers.time;
 
 const DatagramDevice = drivers.DatagramDevice;
 const Digital_IO = drivers.Digital_IO;
-const I2CError = drivers.I2C_Device.Error;
-const I2CAddress = drivers.I2C_Device.Address;
+const I2C_Error = drivers.I2C_Device.Error;
+const I2C_Address = drivers.I2C_Device.Address;
 
 ///
 /// A datagram device attached to an I²C bus.
@@ -28,7 +28,7 @@ pub const I2C_DatagramDevice = struct {
     bus: hal.i2c.I2C,
 
     /// The address of our I²C device.
-    address: I2CAddress,
+    address: I2C_Address,
 
     /// Default timeout duration
     timeout: ?mdf.time.Duration = null,
@@ -179,48 +179,48 @@ pub const I2C_Device = struct {
         };
     }
 
-    pub fn write(dev: I2C_Device, address: I2CAddress, buf: []const u8) I2CError!void {
+    pub fn write(dev: I2C_Device, address: I2C_Address, buf: []const u8) I2C_Error!void {
         return dev.bus.write_blocking(address, buf, dev.timeout) catch |err| switch (err) {
-            error.BusStuck, error.Overrun => I2CError.UnknownAbort,
+            error.BusStuck, error.Overrun => I2C_Error.UnknownAbort,
             else => |e| e,
         };
     }
 
-    pub fn writev(dev: I2C_Device, address: I2CAddress, chunks: []const []const u8) I2CError!void {
+    pub fn writev(dev: I2C_Device, address: I2C_Address, chunks: []const []const u8) I2C_Error!void {
         return dev.bus.writev_blocking(address, chunks, dev.timeout) catch |err| switch (err) {
-            error.BusStuck, error.Overrun => I2CError.UnknownAbort,
+            error.BusStuck, error.Overrun => I2C_Error.UnknownAbort,
             else => |e| e,
         };
     }
 
-    pub fn read(dev: I2C_Device, address: I2CAddress, buf: []u8) I2CError!usize {
+    pub fn read(dev: I2C_Device, address: I2C_Address, buf: []u8) I2C_Error!usize {
         dev.bus.read_blocking(address, buf, dev.timeout) catch |err| return switch (err) {
-            error.BusStuck, error.Overrun => I2CError.UnknownAbort,
+            error.BusStuck, error.Overrun => I2C_Error.UnknownAbort,
             else => |e| e,
         };
         return buf.len;
     }
 
-    pub fn readv(dev: I2C_Device, address: I2CAddress, chunks: []const []u8) I2CError!usize {
+    pub fn readv(dev: I2C_Device, address: I2C_Address, chunks: []const []u8) I2C_Error!usize {
         dev.bus.readv_blocking(address, chunks, dev.timeout) catch |err| return switch (err) {
-            error.BusStuck, error.Overrun => I2CError.UnknownAbort,
+            error.BusStuck, error.Overrun => I2C_Error.UnknownAbort,
             else => |e| e,
         };
         return microzig.utilities.SliceVector([]u8).init(chunks).size();
     }
 
-    pub fn write_then_read(dev: I2C_Device, address: I2CAddress, src: []const u8, dst: []u8) I2CError!void {
+    pub fn write_then_read(dev: I2C_Device, address: I2C_Address, src: []const u8, dst: []u8) I2C_Error!void {
         return dev.writev_then_readv(address, &.{src}, &.{dst});
     }
 
     pub fn writev_then_readv(
         dev: I2C_Device,
-        address: I2CAddress,
+        address: I2C_Address,
         write_chunks: []const []const u8,
         read_chunks: []const []u8,
-    ) I2CError!void {
+    ) I2C_Error!void {
         return dev.bus.writev_then_readv_blocking(address, write_chunks, read_chunks, dev.timeout) catch |err| switch (err) {
-            error.BusStuck, error.Overrun => I2CError.UnknownAbort,
+            error.BusStuck, error.Overrun => I2C_Error.UnknownAbort,
             else => |e| e,
         };
     }
@@ -231,22 +231,22 @@ pub const I2C_Device = struct {
         .writev_then_readv_fn = writev_then_readv_fn,
     };
 
-    fn writev_fn(dd: *anyopaque, address: I2CAddress, chunks: []const []const u8) I2CError!void {
+    fn writev_fn(dd: *anyopaque, address: I2C_Address, chunks: []const []const u8) I2C_Error!void {
         const dev: *I2C_Device = @ptrCast(@alignCast(dd));
         return dev.writev(address, chunks);
     }
 
-    fn readv_fn(dd: *anyopaque, address: I2CAddress, chunks: []const []u8) I2CError!usize {
+    fn readv_fn(dd: *anyopaque, address: I2C_Address, chunks: []const []u8) I2C_Error!usize {
         const dev: *I2C_Device = @ptrCast(@alignCast(dd));
         return dev.readv(address, chunks);
     }
 
     fn writev_then_readv_fn(
         dd: *anyopaque,
-        address: I2CAddress,
+        address: I2C_Address,
         write_chunks: []const []const u8,
         read_chunks: []const []u8,
-    ) I2CError!void {
+    ) I2C_Error!void {
         const dev: *I2C_Device = @ptrCast(@alignCast(dd));
         return dev.writev_then_readv(address, write_chunks, read_chunks);
     }
@@ -293,7 +293,7 @@ pub const SPI_Device = struct {
         active_level: Digital_IO.State = .low,
     };
 
-    const DmaState = struct {
+    const DMA_State = struct {
         bytes: [64]u8 align(4) = undefined,
         pending_bus: ?hal.spim.SPIM = null,
     };
@@ -303,7 +303,7 @@ pub const SPI_Device = struct {
     /// Default transfer timeout. Null waits indefinitely.
     timeout: ?time.Duration = null,
     // Internal to the erased slots. EasyDMA can retain bytes after a call.
-    _dma: DmaState = .{},
+    _dma: DMA_State = .{},
 
     pub fn init(bus: hal.spim.SPIM, maybe_chip_select: ?ChipSelect) SPI_Device {
         if (maybe_chip_select) |cs|

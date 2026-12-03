@@ -115,7 +115,7 @@ Rule 3 spans, all held under a caller's section today and given the precondition
 `MODEM_LPCON`/`MODEM_SYSCON.CLK_CONF_POWER_ST`, `PCR.MODEM_APB_CONF`, `I2C_ANA_MST.ANA_CONF1`;
 callers in `sleep_c6.zig` and `clocks/sleep_c6.zig:Saved.restore`),
 `clocks/sleep_c6.zig:calibrate` (`PCR.TIMERGROUP0_CONF`; callers in `sleep_c6.zig`), `usb_serial_jtag.zig:Disconnect` (`INT_ENA`, `CONF0`; callers `reconnect` and
-the sleep paths), `wdt.zig:C6SleepGuard`. `analog/esp32_c6.zig:write_mask` holds its own section.
+the sleep paths), `wdt.zig:C6_SleepGuard`. `analog/esp32_c6.zig:write_mask` holds its own section.
 
 Caller-owned: the slow-clock calibration sequence on `TIMG0.RTCCALICFG*`, run by
 `analog/esp32_c6.zig:calibrate_slow_clock` during radio init and by sleep entry. Radio init sets

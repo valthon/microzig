@@ -2,7 +2,7 @@ const std = @import("std");
 const Archive = @import("Archive.zig");
 const Manifest = @import("Manifest.zig");
 
-const Io = std.Io;
+const IO = std.Io;
 const Allocator = std.mem.Allocator;
 
 /// A test fixture defining a package to hash.
@@ -19,7 +19,7 @@ const TestFile = struct {
 };
 
 /// Compute the CRC32 checksum of a package name to build a valid fingerprint.
-fn fingerprintFor(name: []const u8, id: u32) u64 {
+fn fingerprint_for(name: []const u8, id: u32) u64 {
     const crc = std.hash.Crc32.hash(name);
     // packed struct(u64) { id: u32, checksum: u32 } => checksum in high bits
     return (@as(u64, crc) << 32) | @as(u64, id);
@@ -27,9 +27,9 @@ fn fingerprintFor(name: []const u8, id: u32) u64 {
 
 /// Creates a temporary directory with the given files, returning the path.
 /// Caller must clean up the directory.
-fn createTempPackage(
+fn create_temp_package(
     allocator: Allocator,
-    io: Io,
+    io: IO,
     test_dir_name: []const u8,
     files: []const TestFile,
 ) ![]const u8 {
@@ -62,12 +62,12 @@ fn createTempPackage(
 
 /// Builds an Archive from the given package files and computes the hash,
 /// then compares with `zig fetch` on the equivalent tarball.
-fn verifyHashMatches(
+fn verify_hash_matches(
     allocator: Allocator,
-    io: Io,
+    io: IO,
     pkg: TestPackage,
 ) !void {
-    const tmp_path = try createTempPackage(allocator, io, pkg.name, pkg.files);
+    const tmp_path = try create_temp_package(allocator, io, pkg.name, pkg.files);
     defer {
         std.Io.Dir.cwd().deleteTree(io, tmp_path) catch {};
         allocator.free(tmp_path);
@@ -214,19 +214,19 @@ fn verifyHashMatches(
 }
 
 /// Sets up a real Io.Threaded instance for tests that need process spawning.
-fn runHashTest(pkg: TestPackage) !void {
+fn run_hash_test(pkg: TestPackage) !void {
     const gpa = std.testing.allocator;
-    var threaded = Io.Threaded.init(gpa, .{});
+    var threaded = IO.Threaded.init(gpa, .{});
     defer threaded.deinit();
     const io = threaded.io();
-    try verifyHashMatches(gpa, io, pkg);
+    try verify_hash_matches(gpa, io, pkg);
 }
 
 test "hash matches zig fetch: simple package" {
-    try runHashTest(.{
+    try run_hash_test(.{
         .name = "simple_pkg",
         .version = "0.1.0",
-        .fingerprint = fingerprintFor("simple_pkg", 0x12345678),
+        .fingerprint = fingerprint_for("simple_pkg", 0x12345678),
         .files = &.{
             .{ .path = "build.zig", .content = "pub fn build(b: *std.Build) void {}\n" },
             .{ .path = "src/main.zig", .content = "pub fn main() void {}\n" },
@@ -235,10 +235,10 @@ test "hash matches zig fetch: simple package" {
 }
 
 test "hash matches zig fetch: single file" {
-    try runHashTest(.{
+    try run_hash_test(.{
         .name = "single_file",
         .version = "1.0.0",
-        .fingerprint = fingerprintFor("single_file", 0xdeadbeef),
+        .fingerprint = fingerprint_for("single_file", 0xdeadbeef),
         .files = &.{
             .{ .path = "README.md", .content = "# Single File Package\n\nHello!\n" },
         },
@@ -246,10 +246,10 @@ test "hash matches zig fetch: single file" {
 }
 
 test "hash matches zig fetch: nested directories" {
-    try runHashTest(.{
+    try run_hash_test(.{
         .name = "nested_pkg",
         .version = "2.3.1",
-        .fingerprint = fingerprintFor("nested_pkg", 0xcafebabe),
+        .fingerprint = fingerprint_for("nested_pkg", 0xcafebabe),
         .files = &.{
             .{ .path = "build.zig", .content = "const std = @import(\"std\");\npub fn build(b: *std.Build) void {}\n" },
             .{ .path = "src/root.zig", .content = "pub const root = 1;\n" },
@@ -262,10 +262,10 @@ test "hash matches zig fetch: nested directories" {
 test "hash matches zig fetch: binary content" {
     // Include some binary-like content with null bytes and high bytes
     const binary_content = [_]u8{ 0x00, 0x01, 0x02, 0xFF, 0xFE, 0x00, 0x42, 0x7F };
-    try runHashTest(.{
+    try run_hash_test(.{
         .name = "binary_pkg",
         .version = "0.0.1",
-        .fingerprint = fingerprintFor("binary_pkg", 0x00000001),
+        .fingerprint = fingerprint_for("binary_pkg", 0x00000001),
         .files = &.{
             .{ .path = "build.zig", .content = "pub fn build(b: *std.Build) void {}\n" },
             .{ .path = "data.bin", .content = &binary_content },
@@ -274,10 +274,10 @@ test "hash matches zig fetch: binary content" {
 }
 
 test "hash matches zig fetch: empty files" {
-    try runHashTest(.{
+    try run_hash_test(.{
         .name = "empty_pkg",
         .version = "0.1.0",
-        .fingerprint = fingerprintFor("empty_pkg", 0xaaaaaaaa),
+        .fingerprint = fingerprint_for("empty_pkg", 0xaaaaaaaa),
         .files = &.{
             .{ .path = "build.zig", .content = "" },
             .{ .path = "empty.txt", .content = "" },

@@ -12,7 +12,7 @@ const Duration = microzig.drivers.time.Duration;
 const usb_ll = stm32.usb.usb_ll;
 const descriptor = microzig.core.usb.descriptor;
 
-const EpControl = usb_ll.EpControl;
+const EP_Control = usb_ll.EP_Control;
 
 pub const panic = microzig.panic;
 pub const std_options = microzig.std_options(.{});
@@ -159,7 +159,7 @@ fn get_string(index: usize) []const u8 {
 }
 
 //TODO port USB driver from RPxxxx USB HAL
-fn get_descriptor(setup: []const u8, epc: EpControl) void {
+fn get_descriptor(setup: []const u8, epc: EP_Control) void {
     const descriptor_type = setup[3];
     const descriptor_length: u16 = @as(u16, setup[6]) | (@as(u16, setup[7]) << 8);
 
@@ -178,12 +178,12 @@ fn get_descriptor(setup: []const u8, epc: EpControl) void {
     epc.USB_send(buffer[0..length], .force_data1) catch unreachable;
 }
 
-fn set_addr(receive_addr: u7, epc: EpControl) void {
+fn set_addr(receive_addr: u7, epc: EP_Control) void {
     device_addr = receive_addr;
     epc.ZLP(.force_data1) catch unreachable;
 }
 
-fn ep0_setup(epc: EpControl, _: ?*anyopaque) void {
+fn ep0_setup(epc: EP_Control, _: ?*anyopaque) void {
     device_addr = null;
     const setup = epc.read_buffer(&EP0_RX_BUFFER) catch unreachable;
     if (setup.len == 0) {
@@ -204,11 +204,11 @@ fn ep0_setup(epc: EpControl, _: ?*anyopaque) void {
     }
 }
 
-fn ep0_rx(epc: EpControl, _: ?*anyopaque) void {
+fn ep0_rx(epc: EP_Control, _: ?*anyopaque) void {
     epc.set_status(.RX, .Valid, .no_change) catch unreachable;
 }
 
-fn ep0_tx(epc: EpControl, _: ?*anyopaque) void {
+fn ep0_tx(epc: EP_Control, _: ?*anyopaque) void {
     if (device_addr) |addr| {
         device_addr = null;
         usb_ll.set_addr(addr);
@@ -216,7 +216,7 @@ fn ep0_tx(epc: EpControl, _: ?*anyopaque) void {
     epc.set_status(.RX, .Valid, .no_change) catch unreachable;
 }
 
-fn ep1_tx(epc: EpControl, _: ?*anyopaque) void {
+fn ep1_tx(epc: EP_Control, _: ?*anyopaque) void {
     to_report = false;
     epc.set_status(.TX, .Nak, .no_change) catch unreachable;
 }
@@ -255,7 +255,7 @@ fn bus_reset(_: ?*anyopaque) void {
     usb_ll.default_reset_handler();
 }
 
-const USB_conf = usb_ll.Config{
+const usb_conf = usb_ll.Config{
     .endpoints = &.{ endpoint0, endpoint1 },
     .RX_buffer = &USB_RX_BUFFER,
     .reset_callback = bus_reset,
@@ -272,7 +272,7 @@ fn report(keys: []const u8) void {
 
         std.mem.copyForwards(u8, hid_send[3..], keys[0..len]);
         to_report = true;
-        EpControl.EPC1.USB_send(&hid_send, .no_change) catch unreachable;
+        EP_Control.EPC1.USB_send(&hid_send, .no_change) catch unreachable;
         return;
     }
 }
@@ -300,7 +300,7 @@ pub fn main() !void {
     const led = gpio.Pin.from_port(.B, 2);
 
     //NOTE: the stm32f103 does not have an internal 1.5k pull-up resistor for USB, you must add one externally
-    usb_ll.usb_init(USB_conf, Duration.from_ms(25));
+    usb_ll.usb_init(usb_conf, Duration.from_ms(25));
     led.set_output_mode(.general_purpose_push_pull, .max_50MHz);
     while (true) {
         time.sleep_ms(1000);
@@ -318,7 +318,7 @@ pub fn main() !void {
 
 test "HID retires pending state on SETUP, completion and reset" {
     const host = microzig.testing_usb;
-    try host.start(USB_conf);
+    try host.start(usb_conf);
     defer host.stop();
 
     usb_ll.set_addr(0);

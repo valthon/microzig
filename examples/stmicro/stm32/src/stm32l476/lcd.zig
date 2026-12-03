@@ -24,7 +24,7 @@ pub fn init() void {
 
 pub fn main() !void {
     const hello = "Hello World !";
-    var lcd = board.Lcd.init();
+    var lcd = board.LCD.init();
     var step: usize = 0;
 
     while (true) {
@@ -32,7 +32,7 @@ pub fn main() !void {
 
         for (0..6) |index| {
             const char = hello[(index + step) % (hello.len)];
-            lcd.add_digit(index, board.Lcd.ASCII_MAP[char]);
+            lcd.add_digit(index, board.LCD.ASCII_MAP[char]);
         }
         lcd.flush();
 

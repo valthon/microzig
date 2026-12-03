@@ -366,14 +366,14 @@ pub const Watchdog = struct {
 
 //NOTE: before making any write to the CR2 bit, it is necessary to check if the write will change the current value of the register
 //otherwise, it will result in an accidental trigger
-pub const AdvancedADC = struct {
+pub const Advanced_ADC = struct {
     regs: *volatile ADC_Perihperal,
     adc_num: usize,
 
     //==========ADC init functions===========
 
     ///enable the ADC and optionally calibrate it.
-    pub fn enable(self: *const AdvancedADC, calib: bool) void {
+    pub fn enable(self: *const Advanced_ADC, calib: bool) void {
         const regs = self.regs;
         if (regs.CR2.read().ADON == 0) {
             regs.CR2.modify(.{ .ADON = 1 }); //enable ADC
@@ -390,7 +390,7 @@ pub const AdvancedADC = struct {
     ///disable the ADC.
     ///
     /// NOTE: This will not reset the ADC config, it will just put ADC in power down mode.
-    pub fn disable(self: *const AdvancedADC) void {
+    pub fn disable(self: *const Advanced_ADC) void {
         const regs = self.regs;
         regs.CR2.modify(.{ .ADON = 0 }); //disable ADC
     }
@@ -398,7 +398,7 @@ pub const AdvancedADC = struct {
     ///clear all ADC configuration registers
     ///
     /// NOTE: this is also put the ADC in power down mode.
-    pub fn clear_config(self: *const AdvancedADC) void {
+    pub fn clear_config(self: *const Advanced_ADC) void {
         const regs = self.regs;
         regs.CR2.raw = 0; //force reset
         regs.CR1.raw = 0; //force reset
@@ -412,7 +412,7 @@ pub const AdvancedADC = struct {
     ///calibrate the ADC and return the calibration data.
     ///
     /// NOTE: This function should be called after the ADC is enabled.
-    pub fn calibrate(self: *const AdvancedADC) u16 {
+    pub fn calibrate(self: *const Advanced_ADC) u16 {
         const regs = self.regs;
         regs.CR2.modify(.{ .CAL = 1 }); //start calibration
 
@@ -427,7 +427,7 @@ pub const AdvancedADC = struct {
     ///re-calibrate the ADC and return the calibration data.
     ///
     /// NOTE: This function should be called after the ADC is enabled.
-    pub fn reset_calibration(self: *const AdvancedADC) u16 {
+    pub fn reset_calibration(self: *const Advanced_ADC) u16 {
         const regs = self.regs;
         regs.CR2.modify(.{ .RTSCAL = 1 }); //reset calibration
         //wait for reset to finish
@@ -440,24 +440,24 @@ pub const AdvancedADC = struct {
 
     ///enable the temperature sensor and Vrefint.
     ///NOTE: This function should be called after the ADC is enabled.
-    pub fn enable_reftemp(self: *const AdvancedADC) void {
+    pub fn enable_reftemp(self: *const Advanced_ADC) void {
         const regs = self.regs;
         regs.CR2.modify(.{ .TSVREFE = 1 }); //enable temperature sensor and Vrefint
         //wait for Vrefint and temperature sensor to stabilize
         time.sleep_us(STAB_VREFE_TIME);
     }
 
-    pub fn set_data_alignment(self: *const AdvancedADC, @"align": Alignment) void {
+    pub fn set_data_alignment(self: *const Advanced_ADC, @"align": Alignment) void {
         const regs = self.regs;
         regs.CR2.modify(.{ .ALIGN = @backingInt(@"align") }); //set data alignment
     }
 
-    pub fn read_flags(self: *const AdvancedADC) Flags {
+    pub fn read_flags(self: *const Advanced_ADC) Flags {
         const val: u5 = @truncate(self.regs.SR.raw);
         return @bitCast(val);
     }
 
-    pub fn clear_flags(self: *const AdvancedADC, flags: Flags) void {
+    pub fn clear_flags(self: *const Advanced_ADC, flags: Flags) void {
         const val: u5 = @bitCast(flags);
         self.regs.SR.raw &= ~val;
     }
@@ -467,7 +467,7 @@ pub const AdvancedADC = struct {
     ///set the regular group configuration.
     ///
     /// NOTE: DO NOT CALL THIS FUNCTION IF DUALMODE IS ENABLED!
-    pub fn configure_regular(self: *const AdvancedADC, config: RegularConfig) RegularConfigError!void {
+    pub fn configure_regular(self: *const Advanced_ADC, config: RegularConfig) RegularConfigError!void {
         const regs = self.regs;
 
         switch (config.mode) {
@@ -497,7 +497,7 @@ pub const AdvancedADC = struct {
             });
     }
 
-    pub fn set_regular_seq(self: *const AdvancedADC, seq: Sequence, continuous: bool) RegularConfigError!void {
+    pub fn set_regular_seq(self: *const Advanced_ADC, seq: Sequence, continuous: bool) RegularConfigError!void {
         const regs = self.regs;
         const len = seq.seq.len;
         const cr2_state = regs.CR2.read();
@@ -525,7 +525,7 @@ pub const AdvancedADC = struct {
         }
     }
 
-    pub fn set_regular_discontinuous(self: *const AdvancedADC, disc: Discontinuous) RegularConfigError!void {
+    pub fn set_regular_discontinuous(self: *const Advanced_ADC, disc: Discontinuous) RegularConfigError!void {
         const regs = self.regs;
         //in this API length starts from 1 instead of 0
         if (disc.length == 0) {
@@ -560,7 +560,7 @@ pub const AdvancedADC = struct {
     ///set sample rate for a specific channel.
     ///
     /// NOTE: DO NOT USE THIS FUNCTION IF DUAL MODE IS ENABLED!
-    pub fn set_channel_sample_rate(self: *const AdvancedADC, channel: u5, sample_rate: SampleRate) void {
+    pub fn set_channel_sample_rate(self: *const Advanced_ADC, channel: u5, sample_rate: SampleRate) void {
         if (channel > 18) return; //invalid channel, do nothing
         const regs = self.regs;
         const smpr_index = if (channel < 10) channel else channel - 10;
@@ -576,7 +576,7 @@ pub const AdvancedADC = struct {
     ///set sample rate for a specific channels.
     ///
     /// NOTE: DO NOT USE THIS FUNCTION IF DUAL MODE IS ENABLED!
-    pub fn set_multiple_channels_sample_rate(self: *const AdvancedADC, sample_rates: []const SampleRate) void {
+    pub fn set_multiple_channels_sample_rate(self: *const Advanced_ADC, sample_rates: []const SampleRate) void {
         const len = @min(sample_rates.len, 18);
         for (0..len, sample_rates) |i, rate| {
             self.set_channel_sample_rate(@intCast(i), rate);
@@ -588,7 +588,7 @@ pub const AdvancedADC = struct {
     /// only the first 16 sequence elements are used, the rest are ignored.
     ///
     /// NOTE: DO NOT USE THIS FUNCTION IF DUAL MODE IS ENABLED!
-    pub fn load_sequence(self: *const AdvancedADC, sequence: []const u5) void {
+    pub fn load_sequence(self: *const Advanced_ADC, sequence: []const u5) void {
         const regs = self.regs;
         const len = @min(16, sequence.len);
         const to_load = sequence[0..len];
@@ -609,7 +609,7 @@ pub const AdvancedADC = struct {
     // ========== ADC Regular conversion Util functions ===========
 
     ///start conversion, if software trigger is not enabled, this will do nothing
-    pub fn software_trigger(self: *const AdvancedADC) void {
+    pub fn software_trigger(self: *const Advanced_ADC) void {
         const regs = self.regs;
         regs.SR.modify(.{
             .EOC = 0,
@@ -618,7 +618,7 @@ pub const AdvancedADC = struct {
         regs.CR2.modify(.{ .SWSTART = 1 });
     }
 
-    pub fn set_DMA(self: *const AdvancedADC, set: bool) void {
+    pub fn set_DMA(self: *const Advanced_ADC, set: bool) void {
         const regs = self.regs;
         const val: u1 = @intFromBool(set);
         if (regs.CR2.read().DMA != val) {
@@ -626,12 +626,12 @@ pub const AdvancedADC = struct {
         }
     }
 
-    pub fn set_interrupt(self: *const AdvancedADC, set: bool) void {
+    pub fn set_interrupt(self: *const Advanced_ADC, set: bool) void {
         const regs = self.regs;
         regs.CR1.modify(.{ .EOCIE = @as(u1, @intFromBool(set)) });
     }
 
-    pub fn set_trigger(self: *const AdvancedADC, trigger: RegularTrigger) void {
+    pub fn set_trigger(self: *const Advanced_ADC, trigger: RegularTrigger) void {
         const regs = self.regs;
         const trig_sel: u3 = @backingInt(trigger);
         const cr2 = regs.CR2.read();
@@ -646,7 +646,7 @@ pub const AdvancedADC = struct {
     //========== ADC Injected conversion read functions ===========
 
     ///start conversion for the injected group, if software trigger is not enabled, this will do nothing
-    pub fn software_injected_trigger(self: *const AdvancedADC) void {
+    pub fn software_injected_trigger(self: *const Advanced_ADC) void {
         const regs = self.regs;
         regs.SR.modify(.{
             .JEOC = 0,
@@ -659,12 +659,12 @@ pub const AdvancedADC = struct {
     /// this value can be negative if offssets are set.
     ///
     ///NOTE: in dual mode the secondary data is read from the secondary ADC registers
-    pub fn read_injected_data(self: *const AdvancedADC, index: u2) i16 {
+    pub fn read_injected_data(self: *const Advanced_ADC, index: u2) i16 {
         const regs = self.regs;
         return @bitCast(regs.JDR[index].read().JDATA);
     }
 
-    pub fn set_injected_offsets(self: *const AdvancedADC, offsets: InjectedOffsets) void {
+    pub fn set_injected_offsets(self: *const Advanced_ADC, offsets: InjectedOffsets) void {
         const regs = self.regs;
         regs.JOFR[0].modify(.{ .JOFFSET = offsets.SEQ1 });
         regs.JOFR[1].modify(.{ .JOFFSET = offsets.SEQ2 });
@@ -675,7 +675,7 @@ pub const AdvancedADC = struct {
     ///set the injected group configuration.
     ///
     /// NOTE: DO NOT CALL THIS FUNCTION IF DUALMODE IS ENABLED!
-    pub fn configure_injected(self: *const AdvancedADC, config: InjectedConfig) RegularConfigError!void {
+    pub fn configure_injected(self: *const Advanced_ADC, config: InjectedConfig) RegularConfigError!void {
         const regs = self.regs;
         var trig: u1 = 1;
 
@@ -706,7 +706,7 @@ pub const AdvancedADC = struct {
         regs.CR1.modify(.{ .JEOCIE = @as(u1, if (config.interrupt) 1 else 0) });
     }
 
-    pub fn set_injected_auto(self: *const AdvancedADC, seq: Sequence) RegularConfigError!void {
+    pub fn set_injected_auto(self: *const Advanced_ADC, seq: Sequence) RegularConfigError!void {
         const regs = self.regs;
         if (seq.seq.len == 0) {
             return RegularConfigError.InvalidSequence;
@@ -728,7 +728,7 @@ pub const AdvancedADC = struct {
         regs.CR1.modify(.{ .JAUTO = 1 }); //enable auto injected mode
     }
 
-    pub fn set_injected_seq(self: *const AdvancedADC, seq: Sequence) RegularConfigError!void {
+    pub fn set_injected_seq(self: *const Advanced_ADC, seq: Sequence) RegularConfigError!void {
         const regs = self.regs;
         if (seq.seq.len == 0) {
             return RegularConfigError.InvalidSequence;
@@ -750,7 +750,7 @@ pub const AdvancedADC = struct {
         }
     }
 
-    pub fn set_injected_discontinuous(self: *const AdvancedADC, disc: Discontinuous) RegularConfigError!void {
+    pub fn set_injected_discontinuous(self: *const Advanced_ADC, disc: Discontinuous) RegularConfigError!void {
         const regs = self.regs;
         //in this API length starts from 1 instead of 0
         if (disc.length == 0) {
@@ -778,7 +778,7 @@ pub const AdvancedADC = struct {
         }
     }
 
-    pub fn load_injected_sequence(self: *const AdvancedADC, sequence: []const u5) void {
+    pub fn load_injected_sequence(self: *const Advanced_ADC, sequence: []const u5) void {
         const regs = self.regs;
         if (sequence.len == 0) return; //do nothing
         const len = @min(4, sequence.len);
@@ -802,7 +802,7 @@ pub const AdvancedADC = struct {
     ///DO NOT USE THIS FUNCTION IF AUTO INJECTED MODE IS ENABLED!
     ///
     /// auto injected mode uses internal trigger, so this function will block the auto injected mode.
-    pub fn set_injected_trigger(self: *const AdvancedADC, trigger: InjectedTrigger) void {
+    pub fn set_injected_trigger(self: *const Advanced_ADC, trigger: InjectedTrigger) void {
         const regs = self.regs;
         const trig_sel: u3 = @backingInt(trigger);
         if (regs.CR2.read().JEXTSEL != trig_sel) {
@@ -818,7 +818,7 @@ pub const AdvancedADC = struct {
     ///configure the ADC for dual mode. this function can only be called for ADC1
     ///
     /// NOTE: This function will not enable the ADC secondary, you need to call the `enable` function manually.
-    pub fn configure_dual_mode(self: *const AdvancedADC, config: DualModeSelection) DualConfigError!void {
+    pub fn configure_dual_mode(self: *const Advanced_ADC, config: DualModeSelection) DualConfigError!void {
         if (self.adc_num == 2 or !@hasDecl(periferals, "ADC2")) {
             return DualConfigError.ADC2NotSupported;
         }
@@ -826,7 +826,7 @@ pub const AdvancedADC = struct {
             return DualConfigError.InvalidADC; //only ADC1 and ADC2 can be used in dual mode
         }
         const adc1 = self;
-        const adc2 = AdvancedADC.init(.ADC2);
+        const adc2 = Advanced_ADC.init(.ADC2);
 
         adc1.set_indedpended(); //dual mode need to be set to independent mode before any configuration
         switch (config) {
@@ -871,11 +871,11 @@ pub const AdvancedADC = struct {
     ///disable the dual mode. This function can only be called for ADC1 and will do nothing for other ADCs.
     ///
     /// NOTE: this function will not disable the Primary/Secondary ADC or clear configuration.
-    pub fn set_indedpended(adc1: *const AdvancedADC) void {
+    pub fn set_indedpended(adc1: *const Advanced_ADC) void {
         adc1.regs.CR1.modify(.{ .DUALMOD = .Independent }); //set independent mode
     }
 
-    pub fn set_regular_simultaneous(adc1: *const AdvancedADC, adc2: *const AdvancedADC, config: SimultaneousRegular) DualConfigError!void {
+    pub fn set_regular_simultaneous(adc1: *const Advanced_ADC, adc2: *const Advanced_ADC, config: SimultaneousRegular) DualConfigError!void {
         try check_regular_simultaneous(adc1, adc2, config);
         const primary_seq = config.primary_seq;
         const secondary_seq = config.secondary_seq;
@@ -925,7 +925,7 @@ pub const AdvancedADC = struct {
         }
     }
 
-    pub fn set_injected_simultaneous(adc1: *const AdvancedADC, adc2: *const AdvancedADC, config: SimultaneousInjected) DualConfigError!void {
+    pub fn set_injected_simultaneous(adc1: *const Advanced_ADC, adc2: *const Advanced_ADC, config: SimultaneousInjected) DualConfigError!void {
         try check_injected_simultaneous(adc1, adc2, config);
         const primary_seq = config.primary_seq;
         const secondary_seq = config.secondary_seq;
@@ -961,7 +961,7 @@ pub const AdvancedADC = struct {
         }
     }
 
-    pub fn set_interleaved(adc1: *const AdvancedADC, adc2: *const AdvancedADC, config: Interleaved, fast: bool) DualConfigError!void {
+    pub fn set_interleaved(adc1: *const Advanced_ADC, adc2: *const Advanced_ADC, config: Interleaved, fast: bool) DualConfigError!void {
         try check_interleaved(adc1, adc2, config, fast);
         const mode = blk: {
             if (config.continuous and fast) {
@@ -996,7 +996,7 @@ pub const AdvancedADC = struct {
         }) catch unreachable;
     }
 
-    fn check_regular_simultaneous(adc1: *const AdvancedADC, adc2: *const AdvancedADC, config: SimultaneousRegular) DualConfigError!void {
+    fn check_regular_simultaneous(adc1: *const Advanced_ADC, adc2: *const Advanced_ADC, config: SimultaneousRegular) DualConfigError!void {
         if (adc1.adc_num != 1 or adc2.adc_num != 2) {
             return DualConfigError.InvalidADC; //only ADC1 and ADC2 can be used in dual mode
         }
@@ -1023,7 +1023,7 @@ pub const AdvancedADC = struct {
         }
     }
 
-    fn check_injected_simultaneous(adc1: *const AdvancedADC, adc2: *const AdvancedADC, config: SimultaneousInjected) DualConfigError!void {
+    fn check_injected_simultaneous(adc1: *const Advanced_ADC, adc2: *const Advanced_ADC, config: SimultaneousInjected) DualConfigError!void {
         if (adc1.adc_num != 1 or adc2.adc_num != 2) {
             return DualConfigError.InvalidADC; //only ADC1 and ADC2 can be used in dual mode
         }
@@ -1050,7 +1050,7 @@ pub const AdvancedADC = struct {
         }
     }
 
-    fn check_interleaved(adc1: *const AdvancedADC, adc2: *const AdvancedADC, config: Interleaved, fast: bool) DualConfigError!void {
+    fn check_interleaved(adc1: *const Advanced_ADC, adc2: *const Advanced_ADC, config: Interleaved, fast: bool) DualConfigError!void {
         if (adc1.adc_num != 1 or adc2.adc_num != 2) {
             return DualConfigError.InvalidADC; //only ADC1 and ADC2 can be used in dual mode
         }
@@ -1063,7 +1063,7 @@ pub const AdvancedADC = struct {
 
     //========== WTG functions =============
 
-    pub fn configure_watchdog(self: *const AdvancedADC, config: Watchdog) void {
+    pub fn configure_watchdog(self: *const Advanced_ADC, config: Watchdog) void {
         const regs = self.regs;
         const int_bit: u1 = @intFromBool(config.interrupt);
         var single: u1 = 0;
@@ -1111,7 +1111,7 @@ pub const AdvancedADC = struct {
         regs.LTR.modify(.{ .LT = config.low_treshold });
     }
 
-    pub fn init(comptime adc: Instance) AdvancedADC {
+    pub fn init(comptime adc: Instance) Advanced_ADC {
         return .{
             .regs = enums.get_regs(ADC_Perihperal, adc),
             .adc_num = @backingInt(adc),

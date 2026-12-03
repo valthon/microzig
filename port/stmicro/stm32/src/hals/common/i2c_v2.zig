@@ -11,7 +11,7 @@ const drivers = microzig.drivers.base;
 
 pub const Address = drivers.I2C_Device.Address;
 const InterfaceError = drivers.I2C_Device.InterfaceError;
-const I2CError = drivers.I2C_Device.Error;
+const I2C_Error = drivers.I2C_Device.Error;
 
 pub const ConfigError = error{
     PCLKUnderflow,
@@ -19,7 +19,7 @@ pub const ConfigError = error{
 };
 
 // 100Khz for now
-const TimingSpec_Standard = .{
+const timing_spec_standard = .{
     .t_low = 4.7,
     .t_high = 4.0,
     .t_rise = 1.0,
@@ -68,7 +68,7 @@ const I2C = struct {
     }
 
     fn compute_hold_time(t_presc: f32) ConfigError!u4 {
-        const real_sdadel = (TimingSpec_Standard.t_fall + TimingSpec_Standard.t_min_vd_ack - TimingSpec_Standard.t_max_af) / t_presc;
+        const real_sdadel = (timing_spec_standard.t_fall + timing_spec_standard.t_min_vd_ack - timing_spec_standard.t_max_af) / t_presc;
         if (real_sdadel > 15.0) {
             std.log.info("Hold time is too short consider lowering the i2cclk frequency", .{});
             return ConfigError.PCLKOverflow;
@@ -79,7 +79,7 @@ const I2C = struct {
     }
 
     fn compute_setup_time(t_presc: f32) ConfigError!u4 {
-        const real_scdel = (TimingSpec_Standard.t_rise + TimingSpec_Standard.t_su_dat) / t_presc;
+        const real_scdel = (timing_spec_standard.t_rise + timing_spec_standard.t_su_dat) / t_presc;
         if (real_scdel > 15.0) {
             std.log.info("Setup time is too short consider lowering the i2cclk frequency", .{});
             return ConfigError.PCLKOverflow;
@@ -90,7 +90,7 @@ const I2C = struct {
     }
 
     fn compute_low_time(t_presc: f32) ConfigError!u8 {
-        const real_scll = ((TimingSpec_Standard.t_low - TimingSpec_Standard.t_min_af - 2 * t_presc) / t_presc) - 1;
+        const real_scll = ((timing_spec_standard.t_low - timing_spec_standard.t_min_af - 2 * t_presc) / t_presc) - 1;
         if (real_scll > 256.0) {
             std.log.info("Clock low time is too short consider lowering the i2cclk frequency", .{});
             return ConfigError.PCLKOverflow;
@@ -99,7 +99,7 @@ const I2C = struct {
     }
 
     fn compute_high_time(t_presc: f32) ConfigError!u8 {
-        const real_sclh = ((TimingSpec_Standard.t_high - TimingSpec_Standard.t_min_af - 2 * t_presc) / t_presc) - 1;
+        const real_sclh = ((timing_spec_standard.t_high - timing_spec_standard.t_min_af - 2 * t_presc) / t_presc) - 1;
         if (real_sclh > 256.0) {
             std.log.info("Clock high time is too short consider lowering the i2cclk frequency", .{});
             return ConfigError.PCLKOverflow;
@@ -107,7 +107,7 @@ const I2C = struct {
         return @as(u8, @intFromFloat(@round(real_sclh)));
     }
 
-    fn prepare(i2c: *const I2C) I2CError!void {
+    fn prepare(i2c: *const I2C) I2C_Error!void {
         const control = i2c.regs.CR2.read();
         if (i2c.regs.CR1.read().PE == 0 or control.START == 1 or control.STOP == 1)
             return error.UnknownAbort;
@@ -128,7 +128,7 @@ const I2C = struct {
         regs.CR1.modify(.{ .PE = 1 });
     }
 
-    pub fn read_blocking(i2c: *const I2C, addr: Address, chunks: []u8) I2CError!void {
+    pub fn read_blocking(i2c: *const I2C, addr: Address, chunks: []u8) I2C_Error!void {
         const count = std.math.cast(u8, chunks.len) orelse return error.BufferOverrun;
         try i2c.prepare();
         const regs = i2c.regs;
@@ -150,7 +150,7 @@ const I2C = struct {
         try wait_for_status(regs, microzig.config.chip_name, .stop, &deadline, now_us);
     }
 
-    fn write_blocking_intern(i2c: *const I2C, addr: Address, comptime restart: bool, chunks: []const u8) I2CError!void {
+    fn write_blocking_intern(i2c: *const I2C, addr: Address, comptime restart: bool, chunks: []const u8) I2C_Error!void {
         const count = std.math.cast(u8, chunks.len) orelse return error.BufferOverrun;
         try i2c.prepare();
         const regs = i2c.regs;
@@ -173,11 +173,11 @@ const I2C = struct {
         try wait_for_status(regs, microzig.config.chip_name, if (restart) .restart else .stop, &deadline, now_us);
     }
 
-    pub fn write_blocking_restart(i2c: *const I2C, address: Address, data: []const u8) I2CError!void {
+    pub fn write_blocking_restart(i2c: *const I2C, address: Address, data: []const u8) I2C_Error!void {
         return i2c.write_blocking_intern(address, true, data);
     }
 
-    pub fn write_blocking(i2c: *const I2C, address: Address, data: []const u8) I2CError!void {
+    pub fn write_blocking(i2c: *const I2C, address: Address, data: []const u8) I2C_Error!void {
         return i2c.write_blocking_intern(address, false, data);
     }
 
@@ -293,7 +293,7 @@ fn spurious_controller_berr(comptime chip_name: []const u8) bool {
 // RM0316 §28.4.9 and RM0351 §39.4.9, I2C master mode. NACK can suppress
 // TXIS/TC or coincide with STOPF. AUTOEND can set STOPF before software
 // reads the final RXDR, so only the final RX byte may accept both flags.
-fn wait_for_status(regs: anytype, comptime chip_name: []const u8, phase: Phase, deadline: *PollDeadline, comptime clock: fn () u64) I2CError!void {
+fn wait_for_status(regs: anytype, comptime chip_name: []const u8, phase: Phase, deadline: *PollDeadline, comptime clock: fn () u64) I2C_Error!void {
     while (true) {
         const status = regs.ISR.read();
         if (deadline.expired(clock())) return error.Timeout;
@@ -390,7 +390,7 @@ test "I2C v2 polls handle errors, unexpected STOP, and both forms of timeout" {
         }
     };
     for (std.enums.values(Phase)) |phase| {
-        const Case = struct { status: Status, expected: I2CError };
+        const Case = struct { status: Status, expected: I2C_Error };
         const cases: []const Case = &.{
             .{ .status = std.mem.zeroInit(Status, .{ .NACKF = 1, .STOPF = 1 }), .expected = error.NoAcknowledge },
             .{ .status = std.mem.zeroInit(Status, .{ .BERR = 1 }), .expected = error.UnknownAbort },
@@ -492,7 +492,7 @@ test "I2C v2 waits past BERR and still handles terminal flags on affected parts"
             return if (clear.BERRCF == 0) std.mem.zeroInit(Status, .{ .BERR = 1 }) else self.status;
         }
 
-        fn wait(self: *@This(), comptime chip_name: []const u8, phase: Phase) I2CError!void {
+        fn wait(self: *@This(), comptime chip_name: []const u8, phase: Phase) I2C_Error!void {
             const Clock = struct {
                 fn now() u64 {
                     return 1;

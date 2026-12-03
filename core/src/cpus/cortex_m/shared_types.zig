@@ -2,7 +2,7 @@
 //! This file contains types shared between different CPUs
 //!
 
-pub const CpuFlags = struct {
+pub const CPU_Flags = struct {
     has_hard_fault: bool = true,
     has_bus_fault: bool,
     has_usage_fault: bool,

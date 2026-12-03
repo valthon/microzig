@@ -9,7 +9,7 @@ const chip = microzig.chip;
 // LED-4: P1.23
 
 const conn = chip.peripherals.PINCONNECT;
-const gpio: *volatile [5]PatchedGpio = @ptrCast(@alignCast(chip.peripherals.GPIO));
+const gpio: *volatile [5]Patched_GPIO = @ptrCast(@alignCast(chip.peripherals.GPIO));
 
 const led_mask = [4]u32{
     (1 << 18),
@@ -48,7 +48,7 @@ pub fn main() !void {
     }
 }
 
-const PatchedGpio = extern struct {
+const Patched_GPIO = extern struct {
     dir: u32, // 0x2009 C000
     __padding0: u32, // 0x2009 C004
     __padding1: u32, // 0x2009 C008
@@ -59,7 +59,7 @@ const PatchedGpio = extern struct {
     pin_clr: u32, // 0x2009 C01C
 
     comptime {
-        std.debug.assert(@sizeOf(PatchedGpio) == 0x20);
+        std.debug.assert(@sizeOf(Patched_GPIO) == 0x20);
     }
 };
 

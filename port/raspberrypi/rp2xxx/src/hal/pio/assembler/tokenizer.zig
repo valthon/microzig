@@ -1277,7 +1277,7 @@ pub fn Token(comptime chip: Chip) type {
                 mov: Mov,
                 movtorx: if (chip == .RP2350) MovToRx else noreturn,
                 movfromrx: if (chip == .RP2350) MovFromRx else noreturn,
-                irq: Irq,
+                irq: IRQ,
                 set: Set,
             };
 
@@ -1415,7 +1415,7 @@ pub fn Token(comptime chip: Chip) type {
                 idx: Value,
             };
 
-            pub const Irq = switch (chip) {
+            pub const IRQ = switch (chip) {
                 .RP2040 => struct {
                     clear: bool,
                     wait: bool,
@@ -2264,7 +2264,7 @@ test "tokenize.instr.irq.relnext" {
         .clear = false,
         .wait = false,
         .num = 2,
-        .idxmode = @backingInt(Token(.RP2350).Instruction.Irq.IdxMode.next),
+        .idxmode = @backingInt(Token(.RP2350).Instruction.IRQ.IdxMode.next),
     }, tokens.get(0));
 }
 

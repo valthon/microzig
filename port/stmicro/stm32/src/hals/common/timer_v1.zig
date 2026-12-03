@@ -19,7 +19,7 @@ const OCM = microzig.chip.types.peripherals.timer_v1.OCM; //OCM stands for Outpu
 
 pub const Instances = enums.TIMGP16_Type;
 
-pub const ARRModes = enum(u1) {
+pub const ARR_Modes = enum(u1) {
     immediate, //ARR is not buffered, counter will update ARR immediately
     buffered, //ARR is buffered, counter will only update ARR on update event
 };
@@ -107,7 +107,7 @@ pub const CCR = union(enum) {
     compare: Compare,
 };
 ///capture/compare configuration
-pub const CCConfig = struct {
+pub const CC_Config = struct {
     ch_mode: CCR,
     polarity: Polarity = .high,
     channel_interrupt_enable: bool = false, //if true, the selected channel will generate an interrupt on event
@@ -137,7 +137,7 @@ pub const SyncModeConfig = struct {
 pub const TimerGenealConfig = struct {
     prescaler: u16 = 0, //prescaler value, 0 means no prescaler
     auto_reload: u16 = std.math.maxInt(u16),
-    auto_reload_mode: ARRModes = .buffered, //auto-reload mode, buffered or immediate
+    auto_reload_mode: ARR_Modes = .buffered, //auto-reload mode, buffered or immediate
     counter_mode: CounterMode = .up,
     one_pulse_mode: bool = false, //if true, timer will stop after one pulse
     event_source: URS = .CounterOnly, //update request source
@@ -151,7 +151,7 @@ pub const TimerGenealConfig = struct {
     sync_config: ?SyncModeConfig = null,
 };
 
-///General Purpose Timer (GPTimer) driver for STM32F1xx series,
+///General Purpose Timer (GP_Timer) driver for STM32F1xx series,
 ///
 ///This driver provides a low-level interface for the  16bits general-purpose timers.
 ///but, it does provide a high-level API for basic counter mode and PWM mode.
@@ -164,25 +164,25 @@ pub const TimerGenealConfig = struct {
 ///- DMA support for update and compare events.
 ///- Interrupt support for update and compare events.
 ///- DMA burst support for update and compare events (TODO).
-pub const GPTimer = struct {
+pub const GP_Timer = struct {
     regs: *volatile TIM_GP16,
     //=============== Modes ================
-    pub fn init(comptime instance: Instances) GPTimer {
+    pub fn init(comptime instance: Instances) GP_Timer {
         return .{ .regs = enums.get_regs(TIM_GP16, instance) };
     }
 
     ///Get high-level timer API for the Basic counter mode.
-    pub fn into_counter_mode(self: *const GPTimer) Counter {
+    pub fn into_counter_mode(self: *const GP_Timer) Counter {
         return Counter{ .gptimer = self };
     }
 
-    pub fn into_pwm_mode(self: *const GPTimer) PWM {
+    pub fn into_pwm_mode(self: *const GP_Timer) PWM {
         return PWM{ .gptimer = self };
     }
 
     //=============Timer low level functions=============
 
-    pub fn timer_general_config(self: *const GPTimer, config: TimerGenealConfig) void {
+    pub fn timer_general_config(self: *const GP_Timer, config: TimerGenealConfig) void {
         const regs = self.regs;
         //disable timer before configuring
         self.clear_configs();
@@ -216,7 +216,7 @@ pub const GPTimer = struct {
     }
 
     ///This function clears all control registers of the timer.
-    pub fn clear_all_control_registers(self: *const GPTimer) void {
+    pub fn clear_all_control_registers(self: *const GP_Timer) void {
         const regs = self.regs;
         regs.CR1.raw = 0;
         regs.CR2.raw = 0;
@@ -233,64 +233,64 @@ pub const GPTimer = struct {
     }
 
     ///clear only CR1 and CR2 registers
-    pub fn clear_configs(self: *const GPTimer) void {
+    pub fn clear_configs(self: *const GP_Timer) void {
         self.regs.CR1.raw = 0;
         self.regs.CR2.raw = 0;
         self.regs.SMCR.raw = 0;
     }
     // ============ Timer control functions ============
-    pub inline fn start(self: *const GPTimer) void {
+    pub inline fn start(self: *const GP_Timer) void {
         self.regs.CR1.modify(.{ .CEN = 1 });
     }
 
-    pub inline fn stop(self: *const GPTimer) void {
+    pub inline fn stop(self: *const GP_Timer) void {
         self.regs.CR1.modify(.{ .CEN = 0 });
     }
 
-    pub inline fn is_running(self: *const GPTimer) bool {
+    pub inline fn is_running(self: *const GP_Timer) bool {
         return self.regs.CR1.read().CEN == 1;
     }
 
-    pub fn reset(self: *const GPTimer) void {
+    pub fn reset(self: *const GP_Timer) void {
         self.regs.CR1.modify(.{ .CEN = 0 });
         self.regs.SR.raw = 0;
         self.regs.EGR.modify(.{ .UG = 1 });
         self.regs.CR1.modify(.{ .CEN = 1 });
     }
 
-    pub inline fn set_cdk(self: *const GPTimer, ckd: CKD) void {
+    pub inline fn set_cdk(self: *const GP_Timer, ckd: CKD) void {
         self.regs.CR1.modify(.{ .CKD = ckd });
     }
 
-    pub inline fn get_counter(self: *const GPTimer) u16 {
+    pub inline fn get_counter(self: *const GP_Timer) u16 {
         return self.regs.CNT.read().CNT;
     }
 
-    pub inline fn set_counter(self: *const GPTimer, value: u16) void {
+    pub inline fn set_counter(self: *const GP_Timer, value: u16) void {
         self.regs.CNT.modify(.{ .CNT = value });
     }
 
-    pub inline fn get_prescaler(self: *const GPTimer) u32 {
+    pub inline fn get_prescaler(self: *const GP_Timer) u32 {
         return self.regs.PSC;
     }
 
-    pub inline fn set_prescaler(self: *const GPTimer, value: u32) void {
+    pub inline fn set_prescaler(self: *const GP_Timer, value: u32) void {
         self.regs.PSC = value;
     }
 
-    pub inline fn get_auto_reload(self: *const GPTimer) u16 {
+    pub inline fn get_auto_reload(self: *const GP_Timer) u16 {
         return self.regs.ARR.read().ARR;
     }
 
-    pub inline fn set_auto_reload(self: *const GPTimer, value: u16) void {
+    pub inline fn set_auto_reload(self: *const GP_Timer, value: u16) void {
         self.regs.ARR.modify(.{ .ARR = value });
     }
 
-    pub inline fn set_auto_relaod_mode(self: *const GPTimer, mode: ARRModes) void {
+    pub inline fn set_auto_relaod_mode(self: *const GP_Timer, mode: ARR_Modes) void {
         self.regs.CR1.modify(.{ .ARPE = @backingInt(mode) });
     }
 
-    pub fn set_counter_mode(self: *const GPTimer, mode: CounterMode) void {
+    pub fn set_counter_mode(self: *const GP_Timer, mode: CounterMode) void {
         const regs = self.regs;
         regs.CR1.modify(.{ .CMS = CMS.EdgeAligned });
         switch (mode) {
@@ -302,35 +302,35 @@ pub const GPTimer = struct {
         }
     }
 
-    pub inline fn set_one_pulse(self: *const GPTimer, set: bool) void {
+    pub inline fn set_one_pulse(self: *const GP_Timer, set: bool) void {
         self.regs.CR1.modify(.{ .OPM = @as(u1, @intFromBool(set)) });
     }
 
-    pub inline fn set_update_request_source(self: *const GPTimer, source: URS) void {
+    pub inline fn set_update_request_source(self: *const GP_Timer, source: URS) void {
         self.regs.CR1.modify(.{ .URS = source });
     }
 
-    pub inline fn set_update_event(self: *const GPTimer, set: bool) void {
+    pub inline fn set_update_event(self: *const GP_Timer, set: bool) void {
         self.regs.CR1.modify(.{ .UDIS = @as(u1, @intFromBool(!set)) });
     }
 
-    pub inline fn set_interrupt(self: *const GPTimer, set: bool) void {
+    pub inline fn set_interrupt(self: *const GP_Timer, set: bool) void {
         self.regs.DIER.modify(.{ .TIE = @as(u1, @intFromBool(set)) });
     }
 
-    pub inline fn set_dma_request(self: *const GPTimer, set: bool) void {
+    pub inline fn set_dma_request(self: *const GP_Timer, set: bool) void {
         self.regs.DIER.modify(.{ .TDE = @as(u1, @intFromBool(set)) });
     }
 
-    pub inline fn set_update_interrupt(self: *const GPTimer, set: bool) void {
+    pub inline fn set_update_interrupt(self: *const GP_Timer, set: bool) void {
         self.regs.DIER.modify(.{ .UIE = @as(u1, @intFromBool(set)) });
     }
 
-    pub inline fn set_update_dma_request(self: *const GPTimer, set: bool) void {
+    pub inline fn set_update_dma_request(self: *const GP_Timer, set: bool) void {
         self.regs.DIER.modify(.{ .UDE = @as(u1, @intFromBool(set)) });
     }
 
-    pub fn get_interrupt_flags(self: *const GPTimer) InterruptFlags {
+    pub fn get_interrupt_flags(self: *const GP_Timer) InterruptFlags {
         const sr = self.regs.SR.read();
         return InterruptFlags{
             .update = (sr.UIF == 1),
@@ -342,7 +342,7 @@ pub const GPTimer = struct {
         };
     }
 
-    pub fn clear_interrupts(self: *const GPTimer) void {
+    pub fn clear_interrupts(self: *const GP_Timer) void {
         self.regs.SR.modify(.{
             .UIF = 0,
             .@"CCIF[0]" = 0,
@@ -353,11 +353,11 @@ pub const GPTimer = struct {
         });
     }
 
-    pub inline fn set_channels_dma_trigger(self: *const GPTimer, ccds: CCDS) void {
+    pub inline fn set_channels_dma_trigger(self: *const GP_Timer, ccds: CCDS) void {
         self.regs.CR2.modify(.{ .CCDS = ccds });
     }
 
-    pub fn set_channel_interrupt(self: *const GPTimer, channel: u2, set: bool) void {
+    pub fn set_channel_interrupt(self: *const GP_Timer, channel: u2, set: bool) void {
         const regs = self.regs;
         if (set) {
             regs.DIER.raw |= @as(u32, 0b1) << (@as(u5, channel) + 1); //CCxIE bits
@@ -366,7 +366,7 @@ pub const GPTimer = struct {
         }
     }
 
-    pub fn set_channel_dma_request(self: *const GPTimer, channel: u2, set: bool) void {
+    pub fn set_channel_dma_request(self: *const GP_Timer, channel: u2, set: bool) void {
         const regs = self.regs;
         if (set) {
             regs.DIER.raw |= @as(u32, 0b1) << (@as(u5, channel) + 9); //CCxDE bits
@@ -375,16 +375,16 @@ pub const GPTimer = struct {
         }
     }
 
-    pub inline fn software_update(self: *const GPTimer) void {
+    pub inline fn software_update(self: *const GP_Timer) void {
         self.regs.EGR.modify(.{ .UG = 1 });
     }
 
-    pub inline fn clear_update_interrupt_flag(self: *const GPTimer) void {
+    pub inline fn clear_update_interrupt_flag(self: *const GP_Timer) void {
         self.regs.SR.raw = 0;
     }
 
     //=============== sync mode Functions ================
-    pub fn config_sync_mode(self: *const GPTimer, config: SyncModeConfig) void {
+    pub fn config_sync_mode(self: *const GP_Timer, config: SyncModeConfig) void {
         self.regs.SMCR.modify(.{
             .ETP = config.ext_trig_polarity,
             .ECE = @as(u1, @intFromBool(config.ext_clock_mode2)),
@@ -397,15 +397,15 @@ pub const GPTimer = struct {
     }
 
     //=============== Compare/Capture Functions ============
-    pub inline fn load_ccr(self: *const GPTimer, channel: u2, value: u16) void {
+    pub inline fn load_ccr(self: *const GP_Timer, channel: u2, value: u16) void {
         self.regs.CCR[channel].modify(.{ .CCR = value });
     }
 
-    pub inline fn read_ccr(self: *const GPTimer, channel: u2) u16 {
+    pub inline fn read_ccr(self: *const GP_Timer, channel: u2) u16 {
         return self.regs.CCR[channel].read().CCR;
     }
 
-    pub fn set_channel(self: *const GPTimer, channel: u2, set: bool) void {
+    pub fn set_channel(self: *const GP_Timer, channel: u2, set: bool) void {
         const regs = self.regs;
         if (set) {
             regs.CCER.raw |= @as(u32, 0b1) << (@as(u5, channel) * 4); //CCxE bits
@@ -414,7 +414,7 @@ pub const GPTimer = struct {
         }
     }
 
-    pub fn set_polarity(self: *const GPTimer, channel: u2, polarity: Polarity) void {
+    pub fn set_polarity(self: *const GP_Timer, channel: u2, polarity: Polarity) void {
         const regs = self.regs;
         const offset: u5 = @as(u5, channel) * 4 + 1; //CCxP bits offset
 
@@ -428,7 +428,7 @@ pub const GPTimer = struct {
         }
     }
 
-    pub fn configure_ccr(self: *const GPTimer, channel: u2, config: CCConfig) void {
+    pub fn configure_ccr(self: *const GP_Timer, channel: u2, config: CC_Config) void {
         switch (config.ch_mode) {
             .capture => |capture| {
                 self.configure_input(channel, capture);
@@ -443,7 +443,7 @@ pub const GPTimer = struct {
         self.set_channel_dma_request(channel, config.channel_dma_request_enable);
     }
 
-    pub fn configure_output(self: *const GPTimer, channel: u2, config: Compare) void {
+    pub fn configure_output(self: *const GP_Timer, channel: u2, config: Compare) void {
         const regs = self.regs;
         const CCMR = if (channel < 2) &regs.CCMR_Input[0] else &regs.CCMR_Input[1];
         const offset: u5 = if (channel % 2 == 0) 0 else 8;
@@ -473,7 +473,7 @@ pub const GPTimer = struct {
         }
     }
 
-    pub fn configure_input(self: *const GPTimer, channel: u2, config: Capture) void {
+    pub fn configure_input(self: *const GP_Timer, channel: u2, config: Capture) void {
         const regs = self.regs;
         const CCMR = if (channel < 2) &regs.CCMR_Input[0] else &regs.CCMR_Input[1];
         const ccs: CCMR_Input_CCS = @fromBackingInt(@backingInt(config.mode));
@@ -496,9 +496,9 @@ pub const GPTimer = struct {
 
 //============ Counter mode ============
 
-///High level API for the Basic Counter Mode of the GPTimer.
+///High level API for the Basic Counter Mode of the GP_Timer.
 pub const Counter = struct {
-    gptimer: *const GPTimer,
+    gptimer: *const GP_Timer,
 
     //timer configuration
     pub inline fn configure(self: *const Counter, config: TimerGenealConfig) void {
@@ -533,7 +533,7 @@ pub const Counter = struct {
     }
 };
 
-pub const PWMChConfig = struct {
+pub const PWM_ChConfig = struct {
     polarity: Polarity = .high, //output polarity, high means active high, low means active low
     invert: bool = false, //switch between PWM mode 1 and mode 2, mode1: normal PWM, mode2: invertded PWM period.
     clear_enable: bool = false, //if true, the output will be cleared on ETRF high level
@@ -542,9 +542,9 @@ pub const PWMChConfig = struct {
     channel_dma_request_enable: bool = false, //if true, the timer will generate a DMA request on channel event
 };
 
-//high-level API for the PWM mode of the GPTimer.
+//high-level API for the PWM mode of the GP_Timer.
 pub const PWM = struct {
-    gptimer: *const GPTimer,
+    gptimer: *const GP_Timer,
 
     pub inline fn configure(self: *const PWM, config: TimerGenealConfig) void {
         const timer = self.gptimer;
@@ -553,7 +553,7 @@ pub const PWM = struct {
     }
 
     ///This function configures the output channel for PWM mode.
-    pub fn configure_channel(self: *const PWM, channel: u2, config: PWMChConfig) void {
+    pub fn configure_channel(self: *const PWM, channel: u2, config: PWM_ChConfig) void {
         const timer = self.gptimer;
         timer.configure_ccr(channel, .{
             .ch_mode = .{

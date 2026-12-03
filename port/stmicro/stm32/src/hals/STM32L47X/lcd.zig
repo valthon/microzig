@@ -44,14 +44,14 @@ pub fn enable_lcd() void {
     });
 }
 
-pub const LcdRam = struct {
+pub const LCD_Data = struct {
     com0: u44 = 0,
     com1: u44 = 0,
     com2: u44 = 0,
     com3: u44 = 0,
 };
 
-pub fn load_data(data: LcdRam) void {
+pub fn load_data(data: LCD_Data) void {
     while (LCD.SR.read().UDR == 1) {}
     ram.COM0L.modify(.{ .SEG0T31 = @as(u32, @truncate(data.com0)) });
     ram.COM0H.modify(.{ .SEG32T44 = @as(u12, @truncate(data.com0 >> 32)) });

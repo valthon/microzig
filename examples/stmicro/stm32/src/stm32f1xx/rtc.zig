@@ -76,7 +76,7 @@ pub fn main() !void {
 }
 
 fn fresh_start() bool {
-    const power_down: bool = hal.Reset_Reason == .POR_or_PDR;
+    const power_down: bool = hal.reset_reason == .POR_or_PDR;
     rcc.enable_clock(.PWR);
     rcc.enable_clock(.BKP);
     const data: u32 = (@as(u32, bkp.BackupData1[1].data) << 16) | bkp.BackupData1[0].data;

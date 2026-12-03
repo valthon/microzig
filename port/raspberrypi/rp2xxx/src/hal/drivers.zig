@@ -14,8 +14,8 @@ const time = microzig.drivers.time;
 const DatagramDevice = drivers.DatagramDevice;
 const Digital_IO = drivers.Digital_IO;
 const ClockDevice = drivers.ClockDevice;
-const I2CError = drivers.I2C_Device.Error;
-const I2CAddress = drivers.I2C_Device.Address;
+const I2C_Error = drivers.I2C_Device.Error;
+const I2C_Address = drivers.I2C_Device.Address;
 
 ///
 /// A datagram device attached to an I²C bus.
@@ -29,12 +29,12 @@ pub const I2C_DatagramDevice = struct {
     bus: hal.i2c.I2C,
 
     /// The address of our I²C device.
-    address: I2CAddress,
+    address: I2C_Address,
 
     /// Default timeout duration
     timeout: ?mdf.time.Duration = null,
 
-    pub fn init(bus: hal.i2c.I2C, address: I2CAddress, timeout: ?mdf.time.Duration) I2C_DatagramDevice {
+    pub fn init(bus: hal.i2c.I2C, address: I2C_Address, timeout: ?mdf.time.Duration) I2C_DatagramDevice {
         return .{
             .bus = bus,
             .address = address,
@@ -177,48 +177,48 @@ pub const I2C_Device = struct {
         };
     }
 
-    pub fn write(dev: I2C_Device, address: I2CAddress, buf: []const u8) I2CError!void {
+    pub fn write(dev: I2C_Device, address: I2C_Address, buf: []const u8) I2C_Error!void {
         return dev.bus.write_blocking(address, buf, dev.timeout) catch |err| switch (err) {
-            error.TxFifoFlushed => I2CError.UnknownAbort,
+            error.TxFifoFlushed => I2C_Error.UnknownAbort,
             else => |e| e,
         };
     }
 
-    pub fn writev(dev: I2C_Device, address: I2CAddress, chunks: []const []const u8) I2CError!void {
+    pub fn writev(dev: I2C_Device, address: I2C_Address, chunks: []const []const u8) I2C_Error!void {
         return dev.bus.writev_blocking(address, chunks, dev.timeout) catch |err| switch (err) {
-            error.TxFifoFlushed => I2CError.UnknownAbort,
+            error.TxFifoFlushed => I2C_Error.UnknownAbort,
             else => |e| e,
         };
     }
 
-    pub fn read(dev: I2C_Device, address: I2CAddress, buf: []u8) I2CError!usize {
+    pub fn read(dev: I2C_Device, address: I2C_Address, buf: []u8) I2C_Error!usize {
         dev.bus.read_blocking(address, buf, dev.timeout) catch |err| return switch (err) {
-            error.TxFifoFlushed => I2CError.UnknownAbort,
+            error.TxFifoFlushed => I2C_Error.UnknownAbort,
             else => |e| e,
         };
         return buf.len;
     }
 
-    pub fn readv(dev: I2C_Device, address: I2CAddress, chunks: []const []u8) I2CError!usize {
+    pub fn readv(dev: I2C_Device, address: I2C_Address, chunks: []const []u8) I2C_Error!usize {
         dev.bus.readv_blocking(address, chunks, dev.timeout) catch |err| return switch (err) {
-            error.TxFifoFlushed => I2CError.UnknownAbort,
+            error.TxFifoFlushed => I2C_Error.UnknownAbort,
             else => |e| e,
         };
         return microzig.utilities.SliceVector([]u8).init(chunks).size();
     }
 
-    pub fn write_then_read(dev: I2C_Device, address: I2CAddress, src: []const u8, dst: []u8) I2CError!void {
+    pub fn write_then_read(dev: I2C_Device, address: I2C_Address, src: []const u8, dst: []u8) I2C_Error!void {
         return dev.writev_then_readv(address, &.{src}, &.{dst});
     }
 
     pub fn writev_then_readv(
         dev: I2C_Device,
-        address: I2CAddress,
+        address: I2C_Address,
         write_chunks: []const []const u8,
         read_chunks: []const []u8,
-    ) I2CError!void {
+    ) I2C_Error!void {
         return dev.bus.writev_then_readv_blocking(address, write_chunks, read_chunks, dev.timeout) catch |err| switch (err) {
-            error.TxFifoFlushed => I2CError.UnknownAbort,
+            error.TxFifoFlushed => I2C_Error.UnknownAbort,
             else => |e| e,
         };
     }
@@ -229,22 +229,22 @@ pub const I2C_Device = struct {
         .writev_then_readv_fn = writev_then_readv_fn,
     };
 
-    fn writev_fn(dd: *anyopaque, address: I2CAddress, chunks: []const []const u8) I2CError!void {
+    fn writev_fn(dd: *anyopaque, address: I2C_Address, chunks: []const []const u8) I2C_Error!void {
         const dev: *I2C_Device = @ptrCast(@alignCast(dd));
         return dev.writev(address, chunks);
     }
 
-    fn readv_fn(dd: *anyopaque, address: I2CAddress, chunks: []const []u8) I2CError!usize {
+    fn readv_fn(dd: *anyopaque, address: I2C_Address, chunks: []const []u8) I2C_Error!usize {
         const dev: *I2C_Device = @ptrCast(@alignCast(dd));
         return dev.readv(address, chunks);
     }
 
     fn writev_then_readv_fn(
         dd: *anyopaque,
-        address: I2CAddress,
+        address: I2C_Address,
         write_chunks: []const []const u8,
         read_chunks: []const []u8,
-    ) I2CError!void {
+    ) I2C_Error!void {
         const dev: *I2C_Device = @ptrCast(@alignCast(dd));
         return dev.writev_then_readv(address, write_chunks, read_chunks);
     }
@@ -469,13 +469,13 @@ const CYW43_SPI = microzig.drivers.wireless.CYW43_SPI;
 const CYW43_Bus = microzig.drivers.wireless.CYW43_Bus;
 const CYW43_Runner = microzig.drivers.wireless.CYW43_Runner;
 
-pub const CYW43_Pio_Device_Config = struct {
+pub const CYW43_PIO_DeviceConfig = struct {
     spi: hal.cyw49_pio_spi.CYW43_PIO_SPI_Config,
     pwr_pin: hal.gpio.Pin,
 };
 
 // TODO: CYW43 top level struct just for testing purpose (please redesign)
-pub const CYW43_Pio_Device = struct {
+pub const CYW43_PIO_Device = struct {
     const Self = @This();
     pwr_pin: GPIO_Device = undefined,
     cyw43_pio_spi: CYW43_PIO_SPI = undefined,
@@ -483,7 +483,7 @@ pub const CYW43_Pio_Device = struct {
     cyw43_bus: CYW43_Bus = undefined,
     cyw43_runner: CYW43_Runner = undefined,
 
-    pub fn init(self: *Self, config: CYW43_Pio_Device_Config) !void {
+    pub fn init(self: *Self, config: CYW43_PIO_DeviceConfig) !void {
         std.log.info("before gpio init", .{});
 
         self.cyw43_pio_spi = try hal.cyw49_pio_spi.init(config.spi);
@@ -513,19 +513,19 @@ pub const WiFi = struct {
     pub const send = Chip.send_zc;
     pub const ready = Chip.ready;
 
-    const Spi = @import("cyw43439_pio_spi.zig");
+    const SPI = @import("cyw43439_pio_spi.zig");
     pub const Options = struct {
         handle_irq: bool = false,
         country: Chip.InitOptions.Country = .{},
     };
 
-    spi: ?Spi = null,
+    spi: ?SPI = null,
     chip: Chip = .{}, // cyw43 chip interface
     handle_irq: bool = false,
 
     pub fn init(self: *Self, opt: Options) !*Chip {
         if (self.spi != null) return error.WiFiAlreadyInitialized;
-        self.spi = try Spi.init(.{});
+        self.spi = try SPI.init(.{});
         self.handle_irq = opt.handle_irq;
         try self.chip.init(
             .{
@@ -599,7 +599,7 @@ pub const WiFi = struct {
     }
 
     // Returns true if this is source of interrupt
-    pub fn disable_irq_if(self: *Self, trg: hal.gpio.IrqTrigger) bool {
+    pub fn disable_irq_if(self: *Self, trg: hal.gpio.IRQ_Trigger) bool {
         const spi = self.spi orelse return false;
         if (trg.pin == spi.pins.io and trg.events.high == 1) {
             self.set_irq_enabled(false);
@@ -619,7 +619,7 @@ pub const WiFi = struct {
         return events.high == 1;
     }
 
-    fn irq_enabled_events(pin: hal.gpio.Pin) hal.gpio.IrqEvents {
+    fn irq_enabled_events(pin: hal.gpio.Pin) hal.gpio.IRQ_Events {
         const core_num = microzig.hal.get_cpu_id();
         const IO_BANK0 = microzig.chip.peripherals.IO_BANK0;
         const ints_base: [*]volatile u32 = switch (core_num) {
@@ -628,7 +628,7 @@ pub const WiFi = struct {
         };
         const pin_num = @backingInt(pin);
         const bits: u4 = @truncate(ints_base[pin_num >> 3] & 0xF);
-        const events: hal.gpio.IrqEvents = @bitCast(bits);
+        const events: hal.gpio.IRQ_Events = @bitCast(bits);
         return events;
     }
 };

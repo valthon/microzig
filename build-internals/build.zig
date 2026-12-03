@@ -31,7 +31,7 @@ pub const Target = struct {
     zig_target: std.Target.Query,
 
     /// (optional) If set, overrides the default cpu module that microzig provides.
-    cpu: ?Cpu = null,
+    cpu: ?CPU = null,
 
     /// The chip this target uses.
     chip: Chip,
@@ -78,7 +78,7 @@ pub const Target = struct {
     pub const DeriveOptions = struct {
         preferred_binary_format: ?BinaryFormat = null,
         zig_target: ?std.Target.Query = null,
-        cpu: ?Cpu = null,
+        cpu: ?CPU = null,
         chip: ?Chip = null,
         single_threaded: ?bool = null,
         bundle_ubsan_rt: ?bool = null,
@@ -113,7 +113,7 @@ pub const Target = struct {
 };
 
 /// Defines a cpu.
-pub const Cpu = struct {
+pub const CPU = struct {
     /// Name of the cpu.
     name: []const u8,
 

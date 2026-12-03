@@ -17,7 +17,7 @@ const dma = hal.dma;
 const I2C1 = microzig.chip.peripherals.I2C1;
 const I2C2 = microzig.chip.peripherals.I2C2;
 
-const I2cRegs = microzig.chip.types.peripherals.I2C1;
+const I2C_Regs = microzig.chip.types.peripherals.I2C1;
 
 pub const Address = drivers.I2C_Device.Address;
 pub const AddressError = drivers.I2C_Device.Address.Error;
@@ -50,7 +50,7 @@ pub const Config = struct {
     /// DMA configuration for I2C transfers (optional)
     /// When configured, enables DMA for transfers >= threshold bytes
     /// Smaller transfers automatically use polling mode
-    pub const DmaConfig = struct {
+    pub const DMA_Config = struct {
         tx_channel: dma.Channel,
         rx_channel: dma.Channel,
         priority: dma.Priority = .Medium,
@@ -67,7 +67,7 @@ pub const Config = struct {
 
     /// Optional DMA configuration - null means polling-only mode
     /// Example: .dma = .{ .tx_channel = .Ch6, .rx_channel = .Ch7 }
-    dma: ?DmaConfig = null,
+    dma: ?DMA_Config = null,
 };
 
 pub const DutyCycle = enum {
@@ -109,7 +109,7 @@ pub const I2C = enum(u1) {
 
     const poll_limit = 100_000;
 
-    pub inline fn get_regs(i2c: I2C) *volatile I2cRegs {
+    pub inline fn get_regs(i2c: I2C) *volatile I2C_Regs {
         return switch (@backingInt(i2c)) {
             0 => I2C1,
             1 => I2C2,

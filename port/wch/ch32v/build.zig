@@ -1,18 +1,18 @@
 const std = @import("std");
 const microzig = @import("microzig/build-internals");
-const CpuName = @import("src/cpus/main.zig").CpuName;
+const CPU_Name = @import("src/cpus/main.zig").CPU_Name;
 
 // Technical reference manuals:
 // 003: https://ch32-riscv-ug.github.io/CH32V003/datasheet_en/CH32V003RM.PDF
 // 20x, 30x, 31x: https://static.chipdip.ru/lib/820/DOC059820997.pdf
 const Self = @This();
 
-const KiB = 1024;
+const kib = 1024;
 
 const BaseChip = struct {
     name: []const u8,
     cpu_features: std.Target.Cpu.Feature.Set,
-    cpu_name: CpuName,
+    cpu_name: CPU_Name,
     cpu_file: std.Build.LazyPath,
     hal_file: std.Build.LazyPath,
     svd: std.Build.LazyPath,
@@ -147,17 +147,17 @@ pub fn init(dep: *std.Build.Dependency) ?Self {
         .svd = b.path("src/chips/ch32v30x.svd"),
     };
 
-    const chip_ch32v003x4 = chip_ch32v003_base.create(dep, 16 * KiB, 2 * KiB);
-    const chip_ch32v103x6 = chip_ch32v103_base.create(dep, 32 * KiB, 10 * KiB);
-    const chip_ch32v103x8 = chip_ch32v103_base.create(dep, 64 * KiB, 20 * KiB);
-    const chip_ch32v203x6 = chip_ch32v20x_base.create(dep, 32 * KiB, 10 * KiB);
-    const chip_ch32v203x8 = chip_ch32v20x_base.create(dep, 64 * KiB, 20 * KiB);
-    const chip_ch32v203xb = chip_ch32v20x_base.create(dep, 128 * KiB, 64 * KiB);
-    const chip_ch32v208xb = chip_ch32v20x_base.create(dep, 128 * KiB, 64 * KiB);
-    const chip_ch32v303xb = chip_ch32v30x_base.create(dep, 128 * KiB, 32 * KiB);
-    const chip_ch32v303xc = chip_ch32v30x_base.create(dep, 256 * KiB, 64 * KiB);
-    const chip_ch32v305xb = chip_ch32v30x_base.create(dep, 128 * KiB, 32 * KiB);
-    const chip_ch32v307xc = chip_ch32v30x_base.create(dep, 256 * KiB, 64 * KiB);
+    const chip_ch32v003x4 = chip_ch32v003_base.create(dep, 16 * kib, 2 * kib);
+    const chip_ch32v103x6 = chip_ch32v103_base.create(dep, 32 * kib, 10 * kib);
+    const chip_ch32v103x8 = chip_ch32v103_base.create(dep, 64 * kib, 20 * kib);
+    const chip_ch32v203x6 = chip_ch32v20x_base.create(dep, 32 * kib, 10 * kib);
+    const chip_ch32v203x8 = chip_ch32v20x_base.create(dep, 64 * kib, 20 * kib);
+    const chip_ch32v203xb = chip_ch32v20x_base.create(dep, 128 * kib, 64 * kib);
+    const chip_ch32v208xb = chip_ch32v20x_base.create(dep, 128 * kib, 64 * kib);
+    const chip_ch32v303xb = chip_ch32v30x_base.create(dep, 128 * kib, 32 * kib);
+    const chip_ch32v303xc = chip_ch32v30x_base.create(dep, 256 * kib, 64 * kib);
+    const chip_ch32v305xb = chip_ch32v30x_base.create(dep, 128 * kib, 32 * kib);
+    const chip_ch32v307xc = chip_ch32v30x_base.create(dep, 256 * kib, 64 * kib);
 
     const board_ch32v003f4p6_r0_1v1 = chip_ch32v003x4.derive(.{
         .board = .{

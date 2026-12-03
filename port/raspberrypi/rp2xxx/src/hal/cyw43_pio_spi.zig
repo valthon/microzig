@@ -36,7 +36,7 @@ const cyw43spi_program = blk: {
 };
 
 pub const CYW43_PIO_SPI_Config = struct {
-    pio: hal.pio.Pio,
+    pio: hal.pio.PIO,
     cs_pin: hal.gpio.Pin,
     io_pin: hal.gpio.Pin,
     clk_pin: hal.gpio.Pin,
@@ -103,7 +103,7 @@ pub fn init(config: CYW43_PIO_SPI_Config) !CYW43_PIO_SPI {
 pub const CYW43_PIO_SPI = struct {
     const Self = @This();
 
-    pio: hal.pio.Pio,
+    pio: hal.pio.PIO,
     sm: hal.pio.StateMachine,
     offset: u5,
     cs_pin: hal.gpio.Pin,

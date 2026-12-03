@@ -29,7 +29,7 @@ pub const rcc_medium_speed: rcc.Config = .{
     },
 };
 
-pub const uart_logger = hal.uart.UARTLogger(.USART1);
+pub const uart_logger = hal.uart.UART_Logger(.USART1);
 
 pub const leds_config = (hal.pins.GlobalConfiguration{
     .GPIOE = .{

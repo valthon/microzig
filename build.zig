@@ -5,7 +5,7 @@ const assert = std.debug.assert;
 
 const internals = @import("build-internals");
 pub const Target = internals.Target;
-pub const Cpu = internals.Cpu;
+pub const CPU = internals.CPU;
 pub const Chip = internals.Chip;
 pub const HardwareAbstractionLayer = internals.HardwareAbstractionLayer;
 pub const Board = internals.Board;
@@ -259,7 +259,7 @@ pub fn MicroBuild(port_select: PortSelect) type {
             zig_target: ?std.Target.Query = null,
 
             /// If set, overrides the `cpu` property of the target.
-            cpu: ?Cpu = null,
+            cpu: ?CPU = null,
 
             /// If set, overrides the `hal` property of the target.
             hal: ?HardwareAbstractionLayer = null,
@@ -737,7 +737,7 @@ pub fn MicroBuild(port_select: PortSelect) type {
             }
         };
 
-        fn get_default_cpu(mb: *Self, target: std.Target) Cpu {
+        fn get_default_cpu(mb: *Self, target: std.Target) CPU {
             if (std.mem.eql(u8, target.cpu.model.name, "avr5")) {
                 return .{
                     .name = "avr5",

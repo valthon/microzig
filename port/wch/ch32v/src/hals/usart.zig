@@ -13,7 +13,7 @@ const USART1 = microzig.chip.peripherals.USART1;
 const USART2 = microzig.chip.peripherals.USART2;
 const USART3 = microzig.chip.peripherals.USART3;
 
-const UsartRegs = microzig.chip.types.peripherals.USART1;
+const USART_Regs = microzig.chip.types.peripherals.USART1;
 
 pub const WordBits = enum {
     eight,
@@ -129,7 +129,7 @@ pub const USART = enum(u2) {
     USART3 = 2,
     _,
 
-    pub const USART_With_Timeout = struct {
+    pub const USART_WithTimeout = struct {
         instance: USART,
         deadline: mdf.time.Deadline,
     };
@@ -212,7 +212,7 @@ pub const USART = enum(u2) {
         };
     }
 
-    pub inline fn get_regs(usart: USART) *volatile UsartRegs {
+    pub inline fn get_regs(usart: USART) *volatile USART_Regs {
         return switch (@backingInt(usart)) {
             0 => USART1,
             1 => USART2,
@@ -464,7 +464,7 @@ pub const USART = enum(u2) {
     }
 
     /// Wraps read_blocking() for use as a GenericReader
-    fn generic_reader_fn(usart: USART_With_Timeout, buffer: []u8) ReceiveError!usize {
+    fn generic_reader_fn(usart: USART_WithTimeout, buffer: []u8) ReceiveError!usize {
         try usart.instance.read_blocking(buffer, usart.deadline);
         return buffer.len;
     }

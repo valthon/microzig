@@ -44,7 +44,7 @@ comptime {
     compatibility.require_esp32_c3("light sleep");
 }
 
-pub const GpioWake = struct {
+pub const GPIO_Wake = struct {
     pin: u5,
     level: u1,
 };
@@ -72,7 +72,7 @@ pub const Step = enum(u8) {
     restore_usb = 0x92,
 };
 
-pub const UsbPolicy = enum {
+pub const USB_Policy = enum {
     /// Keep the existing allow_usb_loss behavior (reject active USB by default).
     unchanged,
     /// Discard pending transfers, detach for >=10 ms, reattach after clocks return.
@@ -95,7 +95,7 @@ pub const UsbPolicy = enum {
 };
 
 pub const Config = struct {
-    usb_policy: UsbPolicy = .unchanged,
+    usb_policy: USB_Policy = .unchanged,
     /// Bus reset wait and caller-owned attachment history for
     /// .disconnect_and_reenumerate; pass the same .attachment to every sleep.
     usb_reattach: usb_serial_jtag.ReattachOptions = .{},
@@ -116,7 +116,7 @@ pub const Config = struct {
     timer_ticks: ?u48 = null,
     /// Configure the pad's input, pull and SLP_SEL before calling. No edge is
     /// required: a level already asserted can wake the chip (§5.10.1, §9.4.3).
-    gpio: ?GpioWake = null,
+    gpio: ?GPIO_Wake = null,
 
     fn mark(self: Config, step: Step) void {
         if (self.trace) |trace| trace(step);
@@ -134,7 +134,7 @@ pub const Diagnostics = struct {
     wake: u17 = 0,
     reject: u18 = 0,
     interrupt_raw: u32 = 0,
-    /// null when no bus reset wait ran (see UsbPolicy.disconnect_and_reenumerate).
+    /// null when no bus reset wait ran (see USB_Policy.disconnect_and_reenumerate).
     usb_bus_reset: ?bool = null,
 };
 

@@ -22,7 +22,7 @@ const version: enum {
 const I2C0 = peripherals.TWI0;
 const I2C1 = peripherals.TWI1;
 
-const I2cRegs = microzig.chip.types.peripherals.TWI0;
+const I2C_Regs = microzig.chip.types.peripherals.TWI0;
 
 const Config = struct {
     scl_pin: gpio.Pin,
@@ -45,7 +45,7 @@ pub fn num(n: u1) I2C {
 pub const I2C = enum(u1) {
     _,
 
-    fn get_regs(i2c: I2C) *volatile I2cRegs {
+    fn get_regs(i2c: I2C) *volatile I2C_Regs {
         return switch (@backingInt(i2c)) {
             0 => I2C0,
             1 => I2C1,
@@ -234,8 +234,8 @@ pub const I2C = enum(u1) {
     }
 
     // TODO: Could move the check into read/write and remove this struct
-    pub const Allow_Reserved = enum { allow_general, allow_reserved, dont_allow_reserved };
-    fn set_address(i2c: I2C, addr: Address, allow_reserved: Allow_Reserved) Error!void {
+    pub const AllowReserved = enum { allow_general, allow_reserved, dont_allow_reserved };
+    fn set_address(i2c: I2C, addr: Address, allow_reserved: AllowReserved) Error!void {
         try hal.wait_for_shared_dma(@backingInt(i2c));
         if (allow_reserved == .dont_allow_reserved)
             addr.check_reserved() catch return Error.IllegalAddress

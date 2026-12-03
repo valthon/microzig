@@ -3,14 +3,14 @@ const microzig = @import("microzig/build-internals");
 
 const Self = @This();
 
-const KiB = 1024;
+const kib = 1024;
 
 pub fn build(b: *std.Build) void {
     _ = b.step("test", "");
 }
 
 pub const v5f_image_offset: u64 = 0x10000;
-pub const flash_size: u64 = 960 * KiB;
+pub const flash_size: u64 = 960 * kib;
 
 chips: struct {
     ch32h417_v3f: *const microzig.Target,
@@ -85,12 +85,12 @@ pub fn init(dep: *std.Build.Dependency) ?Self {
     // TODO: Combine loader files. These two .ld files have a lot in common.
     const chip_v3f = create_core(dep, "qingkev3f", dep.path("src/cpus/qingkev3f.zig"), dep.path("src/chips/ch32h417_v3f.ld"), &.{
         .{ .name = "FLASH", .tag = .flash, .offset = 0x0000_0000, .length = v5f_image_offset, .access = .rx },
-        .{ .name = "SRAM", .tag = .ram, .offset = 0x2010_0000, .length = 512 * KiB, .access = .rwx },
+        .{ .name = "SRAM", .tag = .ram, .offset = 0x2010_0000, .length = 512 * kib, .access = .rwx },
     });
     const chip_v5f = create_core(dep, "qingkev5f", dep.path("src/cpus/qingkev5f.zig"), dep.path("src/chips/ch32h417_v5f.ld"), &.{
         .{ .name = "FLASH", .tag = .flash, .offset = v5f_image_offset, .length = flash_size - v5f_image_offset, .access = .rx },
-        .{ .name = "DTCM", .tag = .ram, .offset = 0x200C_0000, .length = 256 * KiB, .access = .rw },
-        .{ .name = "ITCM", .tag = .ram, .offset = 0x200A_0000, .length = 128 * KiB, .access = .rwx },
+        .{ .name = "DTCM", .tag = .ram, .offset = 0x200C_0000, .length = 256 * kib, .access = .rw },
+        .{ .name = "ITCM", .tag = .ram, .offset = 0x200A_0000, .length = 128 * kib, .access = .rwx },
     });
 
     const merge_exe = b.addExecutable(.{

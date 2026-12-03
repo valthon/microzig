@@ -66,7 +66,7 @@ pub fn main() void {
 fn run() !void {
     const case = take();
     const boot = sleep.wake_cause();
-    const recovery = hal.wdt.H2SleepGuard.take_recovery();
+    const recovery = hal.wdt.H2_SleepGuard.take_recovery();
     hal.rom.delay_us(1_500_000);
     var attachment: usj.Attachment = .{};
     _ = usj.wait_for_host(.from_ms(500), &attachment);
@@ -124,7 +124,7 @@ fn run() !void {
             // sleep guard marker once and report no deep wake.
             if (boot.reset != .rtc_watchdog or recovery == null or recovery.?.milestone != @backingInt(sleep.RestoreStage.requested))
                 return error.ExpectedUnexpectedReset;
-            if (hal.wdt.H2SleepGuard.take_recovery() != null) return error.GuardConsumedTwice;
+            if (hal.wdt.H2_SleepGuard.take_recovery() != null) return error.GuardConsumedTwice;
             return app_reset(.after_unexpected_reset, periods);
         },
         .after_unexpected_reset => {
@@ -215,7 +215,7 @@ fn retire_guard(case: Case, periods: Periods, attachment: *usj.Attachment) !void
         .light_wake => if ((try result).raw != 16) return error.ExpectedTimerWake,
         else => unreachable,
     }
-    if (hal.wdt.H2SleepGuard.take_recovery() != null) return error.GuardNotRetired;
+    if (hal.wdt.H2_SleepGuard.take_recovery() != null) return error.GuardNotRetired;
 
     return app_reset(case, periods);
 }

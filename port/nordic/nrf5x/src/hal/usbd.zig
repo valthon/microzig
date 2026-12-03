@@ -1921,7 +1921,7 @@ test "Nordic CDC delivers an ACKed OUT packet after clear on an unhalted endpoin
 
 test "Nordic HID OUT clear retires a packet pending when SETUP is dispatched" {
     const report = comptime blk: {
-        var builder: usb.HID_report = .generic_desktop;
+        var builder: usb.HID_Report = .generic_desktop;
         builder.add_raw(.local_usage_enum(.{ .generic_desktop = .keyboard }));
         builder.add_raw(.{ .main_collection = .Application });
         builder.add_raw(.{ .global_report_id = 1 });

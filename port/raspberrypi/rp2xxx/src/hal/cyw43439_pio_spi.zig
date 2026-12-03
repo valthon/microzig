@@ -34,14 +34,14 @@ fn pin_num(pin: hal.gpio.Pin) u5 {
 
 const Self = @This();
 
-pio: hal.pio.Pio,
+pio: hal.pio.PIO,
 sm: hal.pio.StateMachine,
 offset: u5,
 channel: ?hal.dma.Channel = null, // current dma channel
 pins: Pins,
 
 pub const Config = struct {
-    pio: hal.pio.Pio = hal.pio.num(0),
+    pio: hal.pio.PIO = hal.pio.num(0),
     pins: Pins = .{},
 };
 

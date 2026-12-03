@@ -1,14 +1,14 @@
 //! IDF v5.5.1 esp_coex/include/private/esp_coexist_adapter.h:16-52.
 const std = @import("std");
 const Handle = ?*anyopaque;
-const IsrSemaphoreFn = *const fn (Handle, ?*i32) callconv(.c) i32;
+const ISR_SemaphoreFn = *const fn (Handle, ?*i32) callconv(.c) i32;
 pub const Adapter = extern struct {
     version: i32 = 2,
     task_yield_from_isr: *const fn () callconv(.c) void,
     semphr_create: *const fn (u32, u32) callconv(.c) Handle,
     semphr_delete: *const fn (Handle) callconv(.c) void,
-    semphr_take_from_isr: IsrSemaphoreFn,
-    semphr_give_from_isr: IsrSemaphoreFn,
+    semphr_take_from_isr: ISR_SemaphoreFn,
+    semphr_give_from_isr: ISR_SemaphoreFn,
     semphr_take: *const fn (Handle, u32) callconv(.c) i32,
     semphr_give: *const fn (Handle) callconv(.c) i32,
     is_in_isr: *const fn () callconv(.c) c_int,

@@ -8,7 +8,7 @@ const Duration = microzig.drivers.time.Duration;
 const Deadline = microzig.drivers.time.Deadline;
 
 const USB = microzig.chip.peripherals.USB;
-const USBTypes = microzig.chip.types.peripherals.usb_v1;
+const USB_Types = microzig.chip.types.peripherals.usb_v1;
 
 const InitError = error{
     UsbAlreadyEnabled,
@@ -17,7 +17,7 @@ const InitError = error{
     EndpointTaken,
     ConfigError,
     BadEP0,
-} || PMA.Config.Error || PMA.BTABLEError;
+} || PMA.Config.Error || PMA.BTABLE_Error;
 
 const EndpointError = error{
     UninitEndpoint,
@@ -26,7 +26,7 @@ const EndpointError = error{
     TransBufferOVF,
 };
 
-const UsbError = error{UsbNotInit} || EndpointError;
+const USB_Error = error{UsbNotInit} || EndpointError;
 const StatusDir = enum {
     RX,
     TX,
@@ -38,17 +38,17 @@ pub const PID = enum {
     endpoint_ctr,
 };
 
-const EP_CALLBACK = *const fn (EpControl, ?*anyopaque) void;
+const EP_CALLBACK = *const fn (EP_Control, ?*anyopaque) void;
 
 pub const Endpoint = struct {
     //configs
-    ep_control: EpControl,
+    ep_control: EP_Control,
     endpoint: u4,
-    ep_type: USBTypes.EP_TYPE,
-    tx_reset_state: USBTypes.STAT = .Disabled,
+    ep_type: USB_Types.EP_TYPE,
+    tx_reset_state: USB_Types.STAT = .Disabled,
     tx_buffer_size: usize,
-    rx_reset_state: USBTypes.STAT = .Disabled,
-    rx_buffer_size: PMA.RX_size,
+    rx_reset_state: USB_Types.STAT = .Disabled,
+    rx_buffer_size: PMA.RX_Size,
     /// Descriptor maximum for this direction. Either field also sets the other on a control pipe.
     tx_max_packet_size: ?u16 = null,
     rx_max_packet_size: ?u16 = null,
@@ -134,7 +134,7 @@ pub const Endpoint = struct {
     }
 };
 
-pub const EpControl = enum {
+pub const EP_Control = enum {
     EPC0,
     EPC1,
     EPC2,
@@ -144,20 +144,20 @@ pub const EpControl = enum {
     EPC6,
     EPC7,
 
-    fn check_ep(ep: EpControl) EndpointError!usize {
+    fn check_ep(ep: EP_Control) EndpointError!usize {
         const ep_num: usize = @backingInt(ep);
         if (endpoints[ep_num] == null) {
             return error.UninitEndpoint;
         }
         return ep_num;
     }
-    pub fn set_status(ep: EpControl, dir: StatusDir, status: USBTypes.STAT, pid: PID) EndpointError!void {
+    pub fn set_status(ep: EP_Control, dir: StatusDir, status: USB_Types.STAT, pid: PID) EndpointError!void {
         const ep_num: usize = try ep.check_ep();
         if (status == .Valid and !endpoints[ep_num].?.has_packet_buffer(dir)) return error.InsufficientPacketBuffer;
         change_status(dir, status, pid, ep_num);
     }
 
-    pub fn read_buffer(ep: EpControl, buffer: []u8) EndpointError![]const u8 {
+    pub fn read_buffer(ep: EP_Control, buffer: []u8) EndpointError![]const u8 {
         const ep_num: usize = try ep.check_ep();
         const endpoint = endpoints[ep_num].?;
         if (!endpoint.has_packet_buffer(.RX)) return error.InsufficientPacketBuffer;
@@ -167,7 +167,7 @@ pub const EpControl = enum {
         return PMA.RX_to_buffer(buffer, ep_num);
     }
 
-    pub fn write_buffer(ep: EpControl, buffer: []const u8) EndpointError!void {
+    pub fn write_buffer(ep: EP_Control, buffer: []const u8) EndpointError!void {
         const ep_num: usize = try ep.check_ep();
         const endpoint = endpoints[ep_num].?;
         if (!endpoint.has_packet_buffer(.TX)) return error.InsufficientPacketBuffer;
@@ -178,19 +178,19 @@ pub const EpControl = enum {
     }
 
     //write to buffer and enable TX
-    pub fn USB_send(ep: EpControl, buffer: []const u8, pid: PID) UsbError!void {
+    pub fn USB_send(ep: EP_Control, buffer: []const u8, pid: PID) USB_Error!void {
         if (!init) return error.UsbNotInit;
         try ep.write_buffer(buffer);
         change_status(.TX, .Valid, pid, @backingInt(ep));
     }
 
-    pub inline fn ZLP(ep: EpControl, pid: PID) UsbError!void {
+    pub inline fn ZLP(ep: EP_Control, pid: PID) USB_Error!void {
         return USB_send(ep, &[_]u8{}, pid);
     }
 
     /// Read a completed packet and rearm RX. An oversized packet is discarded
     /// and reported as RecvBufferOVF after rearming.
-    pub fn USB_read(ep: EpControl, next: PID) UsbError![]const u8 {
+    pub fn USB_read(ep: EP_Control, next: PID) USB_Error![]const u8 {
         if (!init) return error.UsbNotInit;
         const ep_num = @backingInt(ep);
         const recv = ep.read_buffer(iner_RX_buffer) catch |err| {
@@ -202,10 +202,10 @@ pub const EpControl = enum {
     }
 };
 
-const UsbErrorStatus = struct {}; //TODO
+const USB_ErrorStatus = struct {}; //TODO
 
 const ResetCallback = *const fn (?*anyopaque) void;
-const ErrorCallback = *const fn (UsbErrorStatus, ?*anyopaque) void;
+const ErrorCallback = *const fn (USB_ErrorStatus, ?*anyopaque) void;
 
 pub const Config = struct {
     endpoints: []const Endpoint,
@@ -404,27 +404,27 @@ fn inner_init(config: Config, layout: PMA.Layout, startup: Duration) void {
     interrupt.enable(.USB_LP_CAN1_RX0);
 }
 
-fn change_rx_status(status: USBTypes.STAT, pid: PID, EPC: usize) void {
+fn change_rx_status(status: USB_Types.STAT, pid: PID, EPC: usize) void {
     const current = USB.EPR[EPC].read();
     const valid: u2 = @as(u2, @backingInt(current.STAT_RX)) ^ @as(u2, @backingInt(status));
-    const DTOG_val = switch (pid) {
+    const dtog_val = switch (pid) {
         .no_change, .endpoint_ctr => @as(u1, 0),
         .force_data0 => current.DTOG_RX,
         .force_data1 => current.DTOG_RX ^ @as(u1, 1),
     };
     USB.EPR[EPC].modify(.{
-        .STAT_RX = @as(USBTypes.STAT, @fromBackingInt(valid)),
-        .DTOG_RX = DTOG_val,
+        .STAT_RX = @as(USB_Types.STAT, @fromBackingInt(valid)),
+        .DTOG_RX = dtog_val,
         .CTR_RX = 1,
         .CTR_TX = 1,
-        .STAT_TX = @as(USBTypes.STAT, @fromBackingInt(0)),
+        .STAT_TX = @as(USB_Types.STAT, @fromBackingInt(0)),
         .DTOG_TX = 0,
     });
 }
 
-fn change_tx_status(status: USBTypes.STAT, pid: PID, EPC: usize) void {
+fn change_tx_status(status: USB_Types.STAT, pid: PID, EPC: usize) void {
     const current = USB.EPR[EPC].read();
-    const DTOG_val = switch (pid) {
+    const dtog_val = switch (pid) {
         .no_change, .endpoint_ctr => @as(u1, 0),
         .force_data0 => current.DTOG_TX,
         .force_data1 => current.DTOG_TX ^ @as(u1, 1),
@@ -433,19 +433,19 @@ fn change_tx_status(status: USBTypes.STAT, pid: PID, EPC: usize) void {
     const valid: u2 = @as(u2, @backingInt(current.STAT_TX)) ^ @as(u2, @backingInt(status));
 
     USB.EPR[EPC].modify(.{
-        .STAT_TX = @as(USBTypes.STAT, @fromBackingInt(valid)),
-        .DTOG_TX = DTOG_val,
+        .STAT_TX = @as(USB_Types.STAT, @fromBackingInt(valid)),
+        .DTOG_TX = dtog_val,
         .CTR_RX = 1,
         .CTR_TX = 1,
-        .STAT_RX = @as(USBTypes.STAT, @fromBackingInt(0)),
+        .STAT_RX = @as(USB_Types.STAT, @fromBackingInt(0)),
         .DTOG_RX = 0,
     });
 }
 
-fn change_status(dir: StatusDir, status: USBTypes.STAT, pid: PID, EPC: usize) void {
+fn change_status(dir: StatusDir, status: USB_Types.STAT, pid: PID, EPC: usize) void {
     const endpoint = &endpoints[EPC].?;
 
-    const call: *const fn (USBTypes.STAT, PID, usize) void = switch (dir) {
+    const call: *const fn (USB_Types.STAT, PID, usize) void = switch (dir) {
         .RX => change_rx_status,
         .TX => change_tx_status,
     };
@@ -459,7 +459,7 @@ fn change_status(dir: StatusDir, status: USBTypes.STAT, pid: PID, EPC: usize) vo
     call(status, new_pid, EPC);
 }
 
-pub fn get_epc_from_ep(ep: usize) ?EpControl {
+pub fn get_epc_from_ep(ep: usize) ?EP_Control {
     for (endpoints) |eps| {
         if (eps) |valid| {
             if (valid.endpoint == ep) return valid.ep_control;
@@ -579,9 +579,9 @@ test "get_epc_from_ep finds configured endpoints and rejects missing ones" {
         .rx_buffer_size = .{ .block_qtd = 0 },
     };
 
-    try std.testing.expectEqual(EpControl.EPC3, get_epc_from_ep(3).?);
-    try std.testing.expectEqual(@as(?EpControl, null), get_epc_from_ep(2));
-    try std.testing.expectEqual(@as(?EpControl, null), get_epc_from_ep(16));
+    try std.testing.expectEqual(EP_Control.EPC3, get_epc_from_ep(3).?);
+    try std.testing.expectEqual(@as(?EP_Control, null), get_epc_from_ep(2));
+    try std.testing.expectEqual(@as(?EP_Control, null), get_epc_from_ep(16));
 }
 
 test "runtime USB init rejects invalid configurations before accessing hardware" {
@@ -651,13 +651,13 @@ test "SETUP acknowledges stale TX before dispatch and delivers only SETUP" {
         tx: bool = false,
         ctr_at_setup: u1 = 1,
 
-        fn on_setup(_: EpControl, ctx: ?*anyopaque) void {
+        fn on_setup(_: EP_Control, ctx: ?*anyopaque) void {
             const trace: *@This() = @ptrCast(@alignCast(ctx.?));
             trace.setup = true;
             trace.ctr_at_setup = USB.EPR[0].read().CTR_TX;
         }
 
-        fn on_tx(_: EpControl, ctx: ?*anyopaque) void {
+        fn on_tx(_: EP_Control, ctx: ?*anyopaque) void {
             const trace: *@This() = @ptrCast(@alignCast(ctx.?));
             trace.tx = true;
         }
@@ -850,23 +850,23 @@ test "runtime USB init validates declared packet sizes and PMA buffer mode" {
     const epr = USB.EPR[1].raw;
     const pma = host.pma_words;
     const packet: [10]u8 = @splat(0x42);
-    try std.testing.expectError(error.TransBufferOVF, EpControl.EPC1.USB_send(&packet, .force_data1));
+    try std.testing.expectError(error.TransBufferOVF, EP_Control.EPC1.USB_send(&packet, .force_data1));
     try std.testing.expectEqual(epr, USB.EPR[1].raw);
     try std.testing.expectEqual(pma, host.pma_words);
 
     // EP1 RX count reports ten bytes, which fit the rounded allocation but exceed MPS.
     USB.EPR[1].modify(.{ .STAT_RX = .Nak });
     host.pma_words[7] |= 10;
-    try std.testing.expectError(error.RecvBufferOVF, EpControl.EPC1.USB_read(.force_data1));
+    try std.testing.expectError(error.RecvBufferOVF, EP_Control.EPC1.USB_read(.force_data1));
     try std.testing.expectEqual(untouched_rx, rx);
     // RAM captures the toggle-on-write bits that change NAK to Valid on hardware.
-    try std.testing.expectEqual(@backingInt(USBTypes.STAT.Nak) ^ @backingInt(USBTypes.STAT.Valid), @backingInt(USB.EPR[1].read().STAT_RX));
+    try std.testing.expectEqual(@backingInt(USB_Types.STAT.Nak) ^ @backingInt(USB_Types.STAT.Valid), @backingInt(USB.EPR[1].read().STAT_RX));
     try std.testing.expectEqual(PID.force_data1, endpoints[1].?.get_pid(.RX));
     host.pma_words[7] = (host.pma_words[7] & ~@as(u32, 0x3ff)) | 9;
-    try std.testing.expectEqual(@as(usize, 9), (try EpControl.EPC1.USB_read(.no_change)).len);
+    try std.testing.expectEqual(@as(usize, 9), (try EP_Control.EPC1.USB_read(.no_change)).len);
 
-    try EpControl.EPC1.USB_send(packet[0..9], .force_data1);
-    try EpControl.EPC1.set_status(.RX, .Valid, .force_data1);
+    try EP_Control.EPC1.USB_send(packet[0..9], .force_data1);
+    try EP_Control.EPC1.set_status(.RX, .Valid, .force_data1);
 }
 
 test "undeclared control maximum uses both packet allocations" {
@@ -885,13 +885,13 @@ test "undeclared control maximum uses both packet allocations" {
     };
     try usb_runtime_init(.{ .endpoints = &configs, .RX_buffer = &rx }, .from_us(0));
     const packet: [16]u8 = @splat(0x42);
-    try std.testing.expectError(error.TransBufferOVF, EpControl.EPC0.USB_send(&packet, .no_change));
-    try EpControl.EPC0.USB_send(packet[0..8], .no_change);
+    try std.testing.expectError(error.TransBufferOVF, EP_Control.EPC0.USB_send(&packet, .no_change));
+    try EP_Control.EPC0.USB_send(packet[0..8], .no_change);
 
     host.pma_words[7] |= 33;
-    try std.testing.expectError(error.RecvBufferOVF, EpControl.EPC1.read_buffer(&rx));
+    try std.testing.expectError(error.RecvBufferOVF, EP_Control.EPC1.read_buffer(&rx));
     host.pma_words[7] = (host.pma_words[7] & ~@as(u32, 0x3ff)) | 32;
-    try std.testing.expectEqual(@as(usize, 32), (try EpControl.EPC1.read_buffer(&rx)).len);
+    try std.testing.expectEqual(@as(usize, 32), (try EP_Control.EPC1.read_buffer(&rx)).len);
 }
 
 test "undeclared bulk maxima round down independently" {
@@ -911,13 +911,13 @@ test "undeclared bulk maxima round down independently" {
     };
     try usb_runtime_init(.{ .endpoints = &configs, .RX_buffer = &rx }, .from_us(0));
     const packet: [10]u8 = @splat(0x42);
-    try std.testing.expectError(error.TransBufferOVF, EpControl.EPC1.USB_send(&packet, .no_change));
-    try EpControl.EPC1.USB_send(packet[0..8], .no_change);
+    try std.testing.expectError(error.TransBufferOVF, EP_Control.EPC1.USB_send(&packet, .no_change));
+    try EP_Control.EPC1.USB_send(packet[0..8], .no_change);
 
     host.pma_words[7] |= 10;
-    try std.testing.expectError(error.RecvBufferOVF, EpControl.EPC1.read_buffer(&rx));
+    try std.testing.expectError(error.RecvBufferOVF, EP_Control.EPC1.read_buffer(&rx));
     host.pma_words[11] |= 16;
-    try std.testing.expectEqual(@as(usize, 16), (try EpControl.EPC2.read_buffer(&rx)).len);
+    try std.testing.expectEqual(@as(usize, 16), (try EP_Control.EPC2.read_buffer(&rx)).len);
 }
 
 test "active interrupt directions require positive packet maxima" {
@@ -958,19 +958,19 @@ test "runtime USB I/O cannot arm unallocated directions" {
     const rx_epr = USB.EPR[1].raw;
     const tx_epr = USB.EPR[2].raw;
     const pma = host.pma_words;
-    try std.testing.expectError(error.InsufficientPacketBuffer, EpControl.EPC1.set_status(.RX, .Valid, .force_data1));
-    try std.testing.expectError(error.InsufficientPacketBuffer, EpControl.EPC1.USB_read(.force_data1));
-    try std.testing.expectError(error.InsufficientPacketBuffer, EpControl.EPC2.set_status(.TX, .Valid, .force_data1));
-    try std.testing.expectError(error.InsufficientPacketBuffer, EpControl.EPC2.USB_send(&.{}, .force_data1));
-    try std.testing.expectError(error.InsufficientPacketBuffer, EpControl.EPC2.ZLP(.force_data1));
+    try std.testing.expectError(error.InsufficientPacketBuffer, EP_Control.EPC1.set_status(.RX, .Valid, .force_data1));
+    try std.testing.expectError(error.InsufficientPacketBuffer, EP_Control.EPC1.USB_read(.force_data1));
+    try std.testing.expectError(error.InsufficientPacketBuffer, EP_Control.EPC2.set_status(.TX, .Valid, .force_data1));
+    try std.testing.expectError(error.InsufficientPacketBuffer, EP_Control.EPC2.USB_send(&.{}, .force_data1));
+    try std.testing.expectError(error.InsufficientPacketBuffer, EP_Control.EPC2.ZLP(.force_data1));
     try std.testing.expectEqual(rx_epr, USB.EPR[1].raw);
     try std.testing.expectEqual(tx_epr, USB.EPR[2].raw);
     try std.testing.expectEqual(PID.force_data0, endpoints[1].?.get_pid(.RX));
     try std.testing.expectEqual(PID.force_data0, endpoints[2].?.get_pid(.TX));
     try std.testing.expectEqual(pma, host.pma_words);
 
-    try EpControl.EPC1.ZLP(.force_data1);
-    try std.testing.expectEqual(@as(usize, 0), (try EpControl.EPC2.USB_read(.force_data1)).len);
+    try EP_Control.EPC1.ZLP(.force_data1);
+    try std.testing.expectEqual(@as(usize, 0), (try EP_Control.EPC2.USB_read(.force_data1)).len);
 }
 
 test "PMA overflow leaves the controller and endpoint state untouched" {
@@ -1013,7 +1013,7 @@ test "PMA overflow leaves the controller and endpoint state untouched" {
     }, .from_us(0)));
     try std.testing.expectEqual(cntr, USB.CNTR.raw);
     try std.testing.expectEqual(istr, USB.ISTR.raw);
-    try std.testing.expectEqual(@as(?EpControl, null), get_epc_from_ep(0));
+    try std.testing.expectEqual(@as(?EP_Control, null), get_epc_from_ep(0));
     try std.testing.expect(!init);
 }
 
@@ -1063,7 +1063,7 @@ test "PMA layout reserves all descriptors and rounds packet buffers" {
     try std.testing.expectEqual(@as(u32, 0), host.pma_words[26]); // EP6 has no RX allocation.
     try std.testing.expectEqual(@as(u32, 0), host.pma_words[28]); // EP7 has no TX allocation.
     try std.testing.expectEqual(@as(u32, 0), host.pma_words[30]); // EP7 has no RX allocation.
-    try EpControl.EPC6.write_buffer(&.{0x42});
+    try EP_Control.EPC6.write_buffer(&.{0x42});
     try std.testing.expectEqual(@as(u32, 0x42), host.pma_words[255]);
 }
 
@@ -1106,5 +1106,5 @@ test "a second runtime initialization leaves the active endpoint table intact" {
     usb_init(.{ .endpoints = &.{ep0}, .RX_buffer = &CompileTimeConfig.rx_buffer }, .from_us(0));
     try std.testing.expectEqual(istr, USB.ISTR.raw);
     try std.testing.expectEqual(pma, host.pma_words);
-    try std.testing.expectEqual(EpControl.EPC1, get_epc_from_ep(1).?);
+    try std.testing.expectEqual(EP_Control.EPC1, get_epc_from_ep(1).?);
 }

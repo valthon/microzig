@@ -37,7 +37,7 @@ pub fn set_scratch(comptime chip: Chip, pio: anytype, sm: anytype, destination: 
 }
 
 // Model the documented OSR/PULL behavior, including PULL's autopull barrier.
-fn TestPio(comptime chip: Chip) type {
+fn Test_PIO(comptime chip: Chip) type {
     return struct {
         const Self = @This();
         const ShiftCtrl = struct {
@@ -114,7 +114,7 @@ test "set scratch replaces full or empty OSR with either autopull setting" {
         for ([_]u1{ 0, 1 }) |autopull| {
             for ([_]bool{ false, true }) |empty| {
                 inline for (.{ Scratch.x, Scratch.y }) |dest| {
-                    var pio: TestPio(chip) = .{ .regs = .{ .shiftctrl = .{ .AUTOPULL = autopull } }, .shift_count = if (empty) 32 else 0 };
+                    var pio: Test_PIO(chip) = .{ .regs = .{ .shiftctrl = .{ .AUTOPULL = autopull } }, .shift_count = if (empty) 32 else 0 };
                     set_scratch(chip, &pio, @as(u2, 0), dest, 0x12345678);
                     try std.testing.expectEqual(@as(u32, 0x12345678), if (dest == .x) pio.x else pio.y);
                     try std.testing.expectEqual(@as(u32, 0), pio.osr);
@@ -130,7 +130,7 @@ test "set scratch replaces full or empty OSR with either autopull setting" {
 test "scratch initialization followed by FIFO output sends the command word" {
     inline for (.{ Chip.RP2040, Chip.RP2350 }) |chip| {
         for ([_]u6{ 0, 32 }) |initial_shift_count| {
-            var pio: TestPio(chip) = .{
+            var pio: Test_PIO(chip) = .{
                 .regs = .{ .shiftctrl = .{ .AUTOPULL = 1 } },
                 .shift_count = initial_shift_count,
             };

@@ -7,15 +7,15 @@ const gpio = stm32.gpio;
 const time = stm32.time;
 const Duration = microzig.drivers.time.Duration;
 
-const I2c = stm32.i2c;
+const i2c_hal = stm32.i2c;
 
 const uart = stm32.uart.UART.init(.USART1);
 const TX = gpio.Pin.from_port(.A, 9);
 
-const i2c = I2c.I2C.init(.I2C2);
+const i2c = i2c_hal.I2C.init(.I2C2);
 const SCL = gpio.Pin.from_port(.B, 10);
 const SDA = gpio.Pin.from_port(.B, 11);
-const config = I2c.Config{
+const config = i2c_hal.Config{
     .pclk = 8_000_000,
     .speed = 100_000,
     .mode = .standard,
@@ -64,7 +64,7 @@ pub fn main() !void {
     while (true) {
         std.log.info("starting i2c scan:", .{});
         for (1..127) |val| {
-            const addr = I2c.Address.new(@intCast(val));
+            const addr = i2c_hal.Address.new(@intCast(val));
             i2c.write_blocking(addr, &[_]u8{0}, Duration.from_ms(100)) catch |err| {
                 if (err == error.UnrecoverableError) {
                     i2c.apply(config);

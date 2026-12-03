@@ -3,7 +3,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 
 const Allocator = std.mem.Allocator;
-const Io = std.Io;
+const IO = std.Io;
 const log = std.log.scoped(.vio);
 
 pub fn ResultID(T: type) type {
@@ -23,15 +23,15 @@ pub const Dir = struct {
         root = 0x100,
         _,
 
-        pub fn from_std(dir: Io.Dir) !ID {
+        pub fn from_std(dir: IO.Dir) !ID {
             return from_handle(ID, dir.handle);
         }
 
-        pub fn to_std(id: ID) Io.Dir {
+        pub fn to_std(id: ID) IO.Dir {
             return .{ .handle = to_handle(id) };
         }
 
-        pub fn get(id: ID, vio: *const VirtualIo) !*Dir {
+        pub fn get(id: ID, vio: *const Virtual_IO) !*Dir {
             const node = vio.nodes.getPtr(@backingInt(id)) orelse
                 return error.Unexpected;
             return switch (node.*) {
@@ -43,7 +43,7 @@ pub const Dir = struct {
 
     inner: std.StringHashMapUnmanaged(Node.ID) = .empty,
 
-    pub fn open(parent: *Dir, vio: *const VirtualIo, sub_path: []const u8, T: type) !ResultID(T) {
+    pub fn open(parent: *Dir, vio: *const Virtual_IO, sub_path: []const u8, T: type) !ResultID(T) {
         var dir = parent;
         var path_tail = sub_path;
         while (std.mem.findScalar(u8, path_tail, '/')) |idx| {
@@ -68,7 +68,7 @@ pub const Dir = struct {
         return @fromBackingInt(id);
     }
 
-    pub fn create(dir: *Dir, vio: *VirtualIo, name: []const u8, T: type) !ResultID(T) {
+    pub fn create(dir: *Dir, vio: *Virtual_IO, name: []const u8, T: type) !ResultID(T) {
         if (std.mem.findScalar(u8, name, '/') != null) {
             log.err("name includes '/': '{s}'", .{name});
             return error.BadPathName;
@@ -105,18 +105,18 @@ pub const File = struct {
     pub const ID = enum(Node.ID) {
         _,
 
-        pub fn from_std(file: Io.File) !ID {
+        pub fn from_std(file: IO.File) !ID {
             return from_handle(ID, file.handle);
         }
 
-        pub fn to_std(id: ID) Io.File {
+        pub fn to_std(id: ID) IO.File {
             return .{
                 .handle = to_handle(id),
                 .flags = .{ .nonblocking = false },
             };
         }
 
-        pub fn get(id: ID, vio: *const VirtualIo) !*File {
+        pub fn get(id: ID, vio: *const Virtual_IO) !*File {
             const node = vio.nodes.getPtr(@backingInt(id)) orelse
                 return error.Unexpected;
             return switch (node.*) {
@@ -129,12 +129,12 @@ pub const File = struct {
     inner: std.ArrayList(u8) = .empty,
 
     pub fn write_streaming(
-        vio: *const VirtualIo,
-        op: Io.Operation.FileWriteStreaming,
-    ) Io.Operation.FileWriteStreaming.Result {
+        vio: *const Virtual_IO,
+        op: IO.Operation.FileWriteStreaming,
+    ) IO.Operation.FileWriteStreaming.Result {
         const file = (try File.ID.from_std(op.file)).get(vio) catch
             return error.Unexpected;
-        var allocating: Io.Writer.Allocating = .fromArrayList(vio.gpa, &file.inner);
+        var allocating: IO.Writer.Allocating = .fromArrayList(vio.gpa, &file.inner);
         defer file.inner = allocating.toArrayList();
         return allocating.writer.writeSplatHeader(op.header, op.data, op.splat) catch
             error.NoSpaceLeft;
@@ -163,8 +163,8 @@ pub const Node = union(enum) {
 };
 
 const VTable = struct {
-    fn operate(userdata: ?*anyopaque, op: Io.Operation) Io.Cancelable!Io.Operation.Result {
-        const vio: *VirtualIo = @ptrCast(@alignCast(userdata.?));
+    fn operate(userdata: ?*anyopaque, op: IO.Operation) IO.Cancelable!IO.Operation.Result {
+        const vio: *Virtual_IO = @ptrCast(@alignCast(userdata.?));
         return switch (op) {
             .file_write_streaming => |write_op| .{
                 .file_write_streaming = File.write_streaming(vio, write_op),
@@ -180,48 +180,48 @@ const VTable = struct {
 
     fn create_dir_path_open(
         userdata: ?*anyopaque,
-        dir: Io.Dir,
+        dir: IO.Dir,
         sub_path: []const u8,
-        _: Io.Dir.Permissions,
-        _: Io.Dir.OpenOptions,
-    ) Io.Dir.CreateDirPathOpenError!Io.Dir {
-        const vio: *VirtualIo = @ptrCast(@alignCast(userdata.?));
+        _: IO.Dir.Permissions,
+        _: IO.Dir.OpenOptions,
+    ) IO.Dir.CreateDirPathOpenError!IO.Dir {
+        const vio: *Virtual_IO = @ptrCast(@alignCast(userdata.?));
         const parent = try (try Dir.ID.from_std(dir)).get(vio);
         return (try parent.create(vio, sub_path, Dir)).to_std();
     }
 
-    fn dir_close(_: ?*anyopaque, _: []const Io.Dir) void {}
+    fn dir_close(_: ?*anyopaque, _: []const IO.Dir) void {}
 
     fn dir_create_file(
         userdata: ?*anyopaque,
-        dir: Io.Dir,
+        dir: IO.Dir,
         sub_path: []const u8,
-        _: Io.Dir.CreateFileOptions,
-    ) Io.File.OpenError!Io.File {
-        const vio: *VirtualIo = @ptrCast(@alignCast(userdata.?));
+        _: IO.Dir.CreateFileOptions,
+    ) IO.File.OpenError!IO.File {
+        const vio: *Virtual_IO = @ptrCast(@alignCast(userdata.?));
         const parent = try (try Dir.ID.from_std(dir)).get(vio);
         return (try parent.create(vio, sub_path, File)).to_std();
     }
 
     fn dir_open_file(
         userdata: ?*anyopaque,
-        dir: Io.Dir,
+        dir: IO.Dir,
         sub_path: []const u8,
-        _: Io.Dir.OpenFileOptions,
-    ) Io.File.OpenError!Io.File {
-        const vio: *VirtualIo = @ptrCast(@alignCast(userdata.?));
+        _: IO.Dir.OpenFileOptions,
+    ) IO.File.OpenError!IO.File {
+        const vio: *Virtual_IO = @ptrCast(@alignCast(userdata.?));
         const parent = try (try Dir.ID.from_std(dir)).get(vio);
         return (try parent.open(vio, sub_path, File)).to_std();
     }
 
-    fn file_close(_: ?*anyopaque, _: []const Io.File) void {}
+    fn file_close(_: ?*anyopaque, _: []const IO.File) void {}
 };
 
-pub const VirtualIo = struct {
+pub const Virtual_IO = struct {
     pub const root_dir = Dir.ID.root.to_std();
 
-    pub const vtable: *const Io.VTable = blk: {
-        var ret = Io.failing.vtable.*;
+    pub const vtable: *const IO.VTable = blk: {
+        var ret = IO.failing.vtable.*;
         ret.operate = VTable.operate;
         ret.dirCreateDirPathOpen = VTable.create_dir_path_open;
         ret.dirClose = VTable.dir_close;
@@ -237,12 +237,12 @@ pub const VirtualIo = struct {
     nodes: Node.Map,
     last_id: Node.ID,
 
-    pub fn io(vio: *VirtualIo) Io {
+    pub fn io(vio: *Virtual_IO) IO {
         return .{ .userdata = vio, .vtable = vtable };
     }
 
-    pub fn init(gpa: Allocator) !VirtualIo {
-        var ret: VirtualIo = .{
+    pub fn init(gpa: Allocator) !Virtual_IO {
+        var ret: Virtual_IO = .{
             .gpa = gpa,
             .nodes = .empty,
             .last_id = @backingInt(Dir.ID.root),
@@ -251,13 +251,13 @@ pub const VirtualIo = struct {
         return ret;
     }
 
-    pub fn deinit(vio: *VirtualIo) void {
+    pub fn deinit(vio: *Virtual_IO) void {
         for (vio.nodes.values()) |*node|
             node.destroy(vio.gpa);
         vio.nodes.deinit(vio.gpa);
     }
 
-    pub fn total_file_count(vio: *const VirtualIo) usize {
+    pub fn total_file_count(vio: *const Virtual_IO) usize {
         var ret: usize = 0;
         var it = vio.nodes.iterator();
         while (it.next()) |entry| {
@@ -267,7 +267,7 @@ pub const VirtualIo = struct {
         return ret;
     }
 
-    pub fn file_contents(vio: *const VirtualIo, file: Io.File) !*std.ArrayList(u8) {
+    pub fn file_contents(vio: *const Virtual_IO, file: IO.File) !*std.ArrayList(u8) {
         return &(try (try File.ID.from_std(file)).get(vio)).inner;
     }
 };

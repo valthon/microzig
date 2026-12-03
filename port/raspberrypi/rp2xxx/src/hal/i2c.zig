@@ -21,9 +21,9 @@ const hw = @import("hw.zig");
 
 pub const slave = @import("i2c_slave.zig");
 
-const I2cRegs = microzig.chip.types.peripherals.I2C0;
-const DataCommand = @FieldType(I2cRegs, "IC_DATA_CMD").underlying_type;
-const AbortSource = @FieldType(I2cRegs, "IC_TX_ABRT_SOURCE").underlying_type;
+const I2C_Regs = microzig.chip.types.peripherals.I2C0;
+const DataCommand = @FieldType(I2C_Regs, "IC_DATA_CMD").underlying_type;
+const AbortSource = @FieldType(I2C_Regs, "IC_TX_ABRT_SOURCE").underlying_type;
 
 pub const Config = struct {
     clock_config: clocks.config.Global,
@@ -185,7 +185,7 @@ pub const instance = struct {
 pub const I2C = enum(u1) {
     _,
 
-    pub inline fn get_regs(i2c: I2C) *volatile I2cRegs {
+    pub inline fn get_regs(i2c: I2C) *volatile I2C_Regs {
         if (use_fake_registers) return &test_registers[@backingInt(i2c)];
         return switch (@backingInt(i2c)) {
             0 => I2C0,
@@ -292,8 +292,8 @@ pub const I2C = enum(u1) {
     }
 
     // TODO: Could move the check into read/write and remove this struct
-    pub const Allow_Reserved = enum { allow_general, allow_reserved, dont_allow_reserved };
-    fn set_address(i2c: I2C, addr: Address, allow_reserved: Allow_Reserved) Error!void {
+    pub const AllowReserved = enum { allow_general, allow_reserved, dont_allow_reserved };
+    fn set_address(i2c: I2C, addr: Address, allow_reserved: AllowReserved) Error!void {
         if (allow_reserved == .dont_allow_reserved)
             addr.check_reserved() catch return Error.IllegalAddress
         else if (allow_reserved == .allow_general)
@@ -416,7 +416,7 @@ pub const I2C = enum(u1) {
         // for RESET_DONE before accessing its registers again.
         if (use_fake_registers) {
             i2c.test_state().resets += 1;
-            regs.* = std.mem.zeroes(I2cRegs);
+            regs.* = std.mem.zeroes(I2C_Regs);
             // Nonzero reset values exercised by the recovery tests.
             regs.IC_INTR_MASK.write_raw(0x8ff);
             regs.IC_ACK_GENERAL_CALL.write_raw(1);
@@ -540,7 +540,7 @@ pub const I2C = enum(u1) {
         write_chunks: []const []const u8,
         read_chunks: []const []u8,
         timeout: ?mdf.time.Duration,
-        empty_address_policy: Allow_Reserved,
+        empty_address_policy: AllowReserved,
     ) Error!void {
         if (!use_fake_registers and !resets.reset_done(i2c.reset_mask())) return error.Timeout;
         const write_vec = microzig.utilities.SliceVector([]const u8).init(write_chunks);
@@ -695,7 +695,7 @@ inline fn transfer_now() mdf.time.Absolute {
 }
 
 var test_clock_us: u64 = 0;
-var test_registers: [2]I2cRegs = undefined;
+var test_registers: [2]I2C_Regs = undefined;
 var test_transfers: [2]TestTransfer = @splat(.{});
 
 const TestTransfer = struct {
@@ -751,7 +751,7 @@ test "I2C combined transfer with an empty read queues STOP on the final write" {
     if (!use_fake_registers) return error.SkipZigTest;
     const i2c: I2C = @fromBackingInt(0);
     const regs = i2c.get_regs();
-    regs.* = std.mem.zeroes(I2cRegs);
+    regs.* = std.mem.zeroes(I2C_Regs);
     regs.IC_CON.modify_one("IC_RESTART_EN", .ENABLED);
     regs.IC_STATUS.modify_one("TFE", .EMPTY);
     // RAM-backed registers expose the completed status sample and retain the last command.
@@ -768,7 +768,7 @@ test "I2C combined transfer returns Timeout when the write drains without STOP" 
     if (!use_fake_registers) return error.SkipZigTest;
     const i2c: I2C = @fromBackingInt(0);
     const regs = i2c.get_regs();
-    regs.* = std.mem.zeroes(I2cRegs);
+    regs.* = std.mem.zeroes(I2C_Regs);
     regs.IC_STATUS.modify_one("TFE", .EMPTY);
     regs.IC_RAW_INTR_STAT.modify_one("TX_EMPTY", .ACTIVE);
 
@@ -779,7 +779,7 @@ test "I2C combined transfer permits General Call only for a standalone write" {
     if (!use_fake_registers) return error.SkipZigTest;
     const i2c: I2C = @fromBackingInt(0);
     const regs = i2c.get_regs();
-    regs.* = std.mem.zeroes(I2cRegs);
+    regs.* = std.mem.zeroes(I2C_Regs);
     regs.IC_STATUS.modify_one("TFE", .EMPTY);
     regs.IC_RAW_INTR_STAT.modify(.{ .TX_EMPTY = .ACTIVE, .STOP_DET = .ACTIVE });
 
@@ -813,7 +813,7 @@ test "I2C General Call address NACK takes precedence over a flushed TX FIFO" {
     if (!use_fake_registers) return error.SkipZigTest;
     const i2c: I2C = @fromBackingInt(0);
     const regs = i2c.get_regs();
-    regs.* = std.mem.zeroes(I2cRegs);
+    regs.* = std.mem.zeroes(I2C_Regs);
     regs.IC_STATUS.modify_one("TFE", .EMPTY);
     regs.IC_RAW_INTR_STAT.modify(.{ .TX_EMPTY = .ACTIVE, .STOP_DET = .ACTIVE });
     var general_call_nack = regs.IC_TX_ABRT_SOURCE.read();
@@ -834,7 +834,7 @@ test "I2C combined transfer leaves the write STOP queued as its last command whe
     if (!use_fake_registers) return error.SkipZigTest;
     const i2c: I2C = @fromBackingInt(0);
     const regs = i2c.get_regs();
-    regs.* = std.mem.zeroes(I2cRegs);
+    regs.* = std.mem.zeroes(I2C_Regs);
     regs.IC_CON.modify_one("IC_RESTART_EN", .DISABLED);
     regs.IC_STATUS.modify_one("TFE", .EMPTY);
     regs.IC_RAW_INTR_STAT.modify(.{ .TX_EMPTY = .ACTIVE, .STOP_DET = .ACTIVE });
@@ -854,7 +854,7 @@ test "I2C ready FIFO space cannot submit commands at expiry" {
     if (!use_fake_registers) return error.SkipZigTest;
     const i2c: I2C = @fromBackingInt(0);
     const regs = i2c.get_regs();
-    regs.* = std.mem.zeroes(I2cRegs);
+    regs.* = std.mem.zeroes(I2C_Regs);
     const before = regs.IC_DATA_CMD.read();
     const addr: Address = @fromBackingInt(0x42);
     var byte: [1]u8 = .{0xff};
@@ -868,7 +868,7 @@ test "I2C ready TX and RX events cannot complete their waits at expiry" {
     if (!use_fake_registers) return error.SkipZigTest;
     const i2c: I2C = @fromBackingInt(0);
     const regs = i2c.get_regs();
-    regs.* = std.mem.zeroes(I2cRegs);
+    regs.* = std.mem.zeroes(I2C_Regs);
     regs.IC_RAW_INTR_STAT.modify_one("TX_EMPTY", .ACTIVE);
     regs.IC_RXFLR.modify_one("RXFLR", 1);
     i2c.test_state().* = .{};
@@ -891,7 +891,7 @@ test "I2C timeout aborts an open write before STOP or repeated START is queued" 
     const state = i2c.test_state();
     const addr: Address = @fromBackingInt(0x42);
     for ([_]bool{ false, true }) |combined| {
-        regs.* = std.mem.zeroes(I2cRegs);
+        regs.* = std.mem.zeroes(I2C_Regs);
         regs.IC_STATUS.modify(.{ .MST_ACTIVITY = .ACTIVE, .TFE = .EMPTY });
         state.* = .{ .abort_at = 3 };
         if (combined) {
@@ -916,7 +916,7 @@ test "I2C timeout acknowledges a pending NACK before the next address" {
     if (!use_fake_registers) return error.SkipZigTest;
     const i2c: I2C = @fromBackingInt(0);
     const regs = i2c.get_regs();
-    regs.* = std.mem.zeroes(I2cRegs);
+    regs.* = std.mem.zeroes(I2C_Regs);
     regs.IC_STATUS.modify_one("MST_ACTIVITY", .ACTIVE);
     var nack = regs.IC_TX_ABRT_SOURCE.read();
     nack.ABRT_7B_ADDR_NOACK = .ACTIVE;
@@ -937,7 +937,7 @@ test "I2C reset observed past the recovery deadline permits a retry" {
     if (!use_fake_registers) return error.SkipZigTest;
     const i2c: I2C = @fromBackingInt(0);
     const regs = i2c.get_regs();
-    regs.* = std.mem.zeroes(I2cRegs);
+    regs.* = std.mem.zeroes(I2C_Regs);
     regs.IC_STATUS.modify_one("MST_ACTIVITY", .ACTIVE);
     regs.IC_CON.modify_one("IC_RESTART_EN", .ENABLED);
     regs.IC_FS_SCL_LCNT.modify_one("IC_FS_SCL_LCNT", 123);
@@ -963,7 +963,7 @@ test "I2C abort completed by the final recovery sample preserves interrupt confi
     if (!use_fake_registers) return error.SkipZigTest;
     const i2c: I2C = @fromBackingInt(0);
     const regs = i2c.get_regs();
-    regs.* = std.mem.zeroes(I2cRegs);
+    regs.* = std.mem.zeroes(I2C_Regs);
     regs.IC_STATUS.modify_one("MST_ACTIVITY", .ACTIVE);
     regs.IC_INTR_MASK.modify_one("M_STOP_DET", .DISABLED);
     const state = i2c.test_state();
@@ -981,7 +981,7 @@ test "I2C abort timeout restores caller register settings after reset" {
     if (!use_fake_registers) return error.SkipZigTest;
     const i2c: I2C = @fromBackingInt(0);
     const regs = i2c.get_regs();
-    regs.* = std.mem.zeroes(I2cRegs);
+    regs.* = std.mem.zeroes(I2C_Regs);
     regs.IC_STATUS.modify_one("MST_ACTIVITY", .ACTIVE);
     const state = i2c.test_state();
     state.* = .{ .abort_stalls = true };

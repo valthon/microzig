@@ -69,7 +69,7 @@ pub const ChipFile = struct {
             name: []const u8,
             address: u32,
             registers: ?Registers = null,
-            rcc: ?Rcc = null,
+            rcc: ?RCC = null,
             pins: ?[]const Pin = null,
             interrupts: ?[]const Peripheral.Interrupt = null,
             dma_channels: ?[]const Peripheral.DMA_Channel = null,
@@ -80,7 +80,7 @@ pub const ChipFile = struct {
                 block: []const u8,
             };
 
-            pub const Rcc = struct {
+            pub const RCC = struct {
                 bus_clock: []const u8,
                 kernel_clock: std.json.Value,
                 enable: Field,
@@ -662,14 +662,14 @@ fn get_parent(gpa: std.mem.Allocator, json_data: *std.json.Value, child_full_nam
 /// fieldsets inherit their "fields"
 /// This picks the appropriate item based on its name.
 fn get_section(child_full_name: []const u8) []const u8 {
-    const Item_t = struct {
+    const Item = struct {
         data_type: []const u8,
         section: []const u8,
     };
 
-    const items = [_]Item_t{
-        Item_t{ .data_type = "block", .section = "items" },
-        Item_t{ .data_type = "fieldset", .section = "fields" },
+    const items = [_]Item{
+        Item{ .data_type = "block", .section = "items" },
+        Item{ .data_type = "fieldset", .section = "fields" },
     };
 
     //Get Family name eg Block, Fieldset

@@ -669,13 +669,13 @@ pub fn IntFracDiv(int_bits: comptime_int, frac_bits: comptime_int) type {
     return packed struct(FixedPoint) {
         pub const Int = @Int(.unsigned, int_bits);
         pub const Frac = @Int(.unsigned, frac_bits);
-        pub const FixedP = FixedPoint;
+        pub const Fixed = FixedPoint;
 
         frac: Frac,
         int: Int,
 
         /// Writes upper bits to int and lower bits to frac
-        pub fn from_fixedp(fixedp: FixedP) !@This() {
+        pub fn from_fixedp(fixedp: Fixed) !@This() {
             const ret: @This() = @bitCast(fixedp);
             return if (ret.int > 0) ret else error.DividerTooSmall;
         }
@@ -700,7 +700,7 @@ pub fn IntFracDiv(int_bits: comptime_int, frac_bits: comptime_int) type {
         }
 
         /// Useful for ratio comparisons
-        pub fn to_fixedp(self: @This()) FixedP {
+        pub fn to_fixedp(self: @This()) Fixed {
             return @bitCast(self);
         }
 
@@ -709,8 +709,8 @@ pub fn IntFracDiv(int_bits: comptime_int, frac_bits: comptime_int) type {
             if (@typeInfo(Float) != .float and @typeInfo(Float) != .comptime_float)
                 @compileError("Expected return type to be a float, got " ++ @typeName(Float));
 
-            const int_shifted = @shlExact(@as(FixedP, self.int), frac_bits);
-            const combined = int_shifted | @as(FixedP, self.frac);
+            const int_shifted = @shlExact(@as(Fixed, self.int), frac_bits);
+            const combined = int_shifted | @as(Fixed, self.frac);
 
             return @as(Float, @floatFromInt(combined)) / (1 << frac_bits);
         }

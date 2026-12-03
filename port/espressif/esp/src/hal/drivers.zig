@@ -12,8 +12,8 @@ const time = microzig.drivers.time;
 const DatagramDevice = drivers.DatagramDevice;
 const Digital_IO = drivers.Digital_IO;
 const ClockDevice = drivers.ClockDevice;
-const I2CError = drivers.I2C_Device.Error;
-const I2CAddress = drivers.I2C_Device.Address;
+const I2C_Error = drivers.I2C_Device.Error;
+const I2C_Address = drivers.I2C_Device.Address;
 
 ///
 /// A datagram device attached to an I²C bus.
@@ -135,69 +135,69 @@ pub const I2C_Device = struct {
         };
     }
 
-    pub fn write(dev: I2C_Device, address: I2CAddress, buf: []const u8) I2CError!void {
+    pub fn write(dev: I2C_Device, address: I2C_Address, buf: []const u8) I2C_Error!void {
         return dev.bus.write_blocking(address, buf, dev.timeout) catch |err| switch (err) {
-            error.FifoExceeded => I2CError.UnknownAbort,
-            error.ArbitrationLost => I2CError.UnknownAbort,
-            error.ExecutionIncomplete => I2CError.UnknownAbort,
-            error.CommandNumberExceeded => I2CError.UnknownAbort,
+            error.FifoExceeded => I2C_Error.UnknownAbort,
+            error.ArbitrationLost => I2C_Error.UnknownAbort,
+            error.ExecutionIncomplete => I2C_Error.UnknownAbort,
+            error.CommandNumberExceeded => I2C_Error.UnknownAbort,
             else => |e| e,
         };
     }
 
-    pub fn writev(dev: I2C_Device, address: I2CAddress, chunks: []const []const u8) I2CError!void {
+    pub fn writev(dev: I2C_Device, address: I2C_Address, chunks: []const []const u8) I2C_Error!void {
         return dev.bus.writev_blocking(address, chunks, dev.timeout) catch |err| switch (err) {
-            error.FifoExceeded => I2CError.UnknownAbort,
-            error.ArbitrationLost => I2CError.UnknownAbort,
-            error.ExecutionIncomplete => I2CError.UnknownAbort,
-            error.CommandNumberExceeded => I2CError.UnknownAbort,
+            error.FifoExceeded => I2C_Error.UnknownAbort,
+            error.ArbitrationLost => I2C_Error.UnknownAbort,
+            error.ExecutionIncomplete => I2C_Error.UnknownAbort,
+            error.CommandNumberExceeded => I2C_Error.UnknownAbort,
             else => |e| e,
         };
     }
 
-    pub fn read(dev: I2C_Device, address: I2CAddress, buf: []u8) I2CError!usize {
+    pub fn read(dev: I2C_Device, address: I2C_Address, buf: []u8) I2C_Error!usize {
         dev.bus.read_blocking(address, buf, dev.timeout) catch |err| return switch (err) {
-            error.FifoExceeded => I2CError.UnknownAbort,
-            error.ArbitrationLost => I2CError.UnknownAbort,
-            error.ExecutionIncomplete => I2CError.UnknownAbort,
-            error.CommandNumberExceeded => I2CError.UnknownAbort,
+            error.FifoExceeded => I2C_Error.UnknownAbort,
+            error.ArbitrationLost => I2C_Error.UnknownAbort,
+            error.ExecutionIncomplete => I2C_Error.UnknownAbort,
+            error.CommandNumberExceeded => I2C_Error.UnknownAbort,
             else => |e| e,
         };
         return buf.len;
     }
 
-    pub fn readv(dev: I2C_Device, address: I2CAddress, chunks: []const []u8) I2CError!usize {
+    pub fn readv(dev: I2C_Device, address: I2C_Address, chunks: []const []u8) I2C_Error!usize {
         dev.bus.readv_blocking(address, chunks, dev.timeout) catch |err| return switch (err) {
-            error.FifoExceeded => I2CError.UnknownAbort,
-            error.ArbitrationLost => I2CError.UnknownAbort,
-            error.ExecutionIncomplete => I2CError.UnknownAbort,
-            error.CommandNumberExceeded => I2CError.UnknownAbort,
+            error.FifoExceeded => I2C_Error.UnknownAbort,
+            error.ArbitrationLost => I2C_Error.UnknownAbort,
+            error.ExecutionIncomplete => I2C_Error.UnknownAbort,
+            error.CommandNumberExceeded => I2C_Error.UnknownAbort,
             else => |e| e,
         };
         return microzig.utilities.SliceVector([]u8).init(chunks).size();
     }
 
-    pub fn write_then_read(dev: I2C_Device, address: I2CAddress, src: []const u8, dst: []u8) I2CError!void {
+    pub fn write_then_read(dev: I2C_Device, address: I2C_Address, src: []const u8, dst: []u8) I2C_Error!void {
         dev.bus.write_then_read_blocking(address, src, dst, dev.timeout) catch |err| return switch (err) {
-            error.FifoExceeded => I2CError.UnknownAbort,
-            error.ArbitrationLost => I2CError.UnknownAbort,
-            error.ExecutionIncomplete => I2CError.UnknownAbort,
-            error.CommandNumberExceeded => I2CError.UnknownAbort,
+            error.FifoExceeded => I2C_Error.UnknownAbort,
+            error.ArbitrationLost => I2C_Error.UnknownAbort,
+            error.ExecutionIncomplete => I2C_Error.UnknownAbort,
+            error.CommandNumberExceeded => I2C_Error.UnknownAbort,
             else => |e| e,
         };
     }
 
     pub fn writev_then_readv(
         dev: I2C_Device,
-        address: I2CAddress,
+        address: I2C_Address,
         write_chunks: []const []const u8,
         read_chunks: []const []u8,
-    ) I2CError!void {
+    ) I2C_Error!void {
         dev.bus.writev_then_readv_blocking(address, write_chunks, read_chunks, dev.timeout) catch |err| return switch (err) {
-            error.FifoExceeded => I2CError.UnknownAbort,
-            error.ArbitrationLost => I2CError.UnknownAbort,
-            error.ExecutionIncomplete => I2CError.UnknownAbort,
-            error.CommandNumberExceeded => I2CError.UnknownAbort,
+            error.FifoExceeded => I2C_Error.UnknownAbort,
+            error.ArbitrationLost => I2C_Error.UnknownAbort,
+            error.ExecutionIncomplete => I2C_Error.UnknownAbort,
+            error.CommandNumberExceeded => I2C_Error.UnknownAbort,
             else => |e| e,
         };
     }
@@ -208,22 +208,22 @@ pub const I2C_Device = struct {
         .writev_then_readv_fn = writev_then_readv_fn,
     };
 
-    fn writev_fn(dd: *anyopaque, address: I2CAddress, chunks: []const []const u8) I2CError!void {
+    fn writev_fn(dd: *anyopaque, address: I2C_Address, chunks: []const []const u8) I2C_Error!void {
         const dev: *I2C_Device = @ptrCast(@alignCast(dd));
         return dev.writev(address, chunks);
     }
 
-    fn readv_fn(dd: *anyopaque, address: I2CAddress, chunks: []const []u8) I2CError!usize {
+    fn readv_fn(dd: *anyopaque, address: I2C_Address, chunks: []const []u8) I2C_Error!usize {
         const dev: *I2C_Device = @ptrCast(@alignCast(dd));
         return dev.readv(address, chunks);
     }
 
     fn writev_then_readv_fn(
         dd: *anyopaque,
-        address: I2CAddress,
+        address: I2C_Address,
         write_chunks: []const []const u8,
         read_chunks: []const []u8,
-    ) I2CError!void {
+    ) I2C_Error!void {
         const dev: *I2C_Device = @ptrCast(@alignCast(dd));
         return dev.writev_then_readv(address, write_chunks, read_chunks);
     }

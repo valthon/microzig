@@ -104,7 +104,7 @@ const magic: u32 = 0xc6deed10;
 pub fn main() void {
     // Capture boot evidence before any sleep setup or pad reconfiguration.
     const boot = sleep.wake_cause();
-    const recovery = hal.wdt.C6SleepGuard.take_recovery();
+    const recovery = hal.wdt.C6_SleepGuard.take_recovery();
     if (stage == 10 and (retained[0] == magic or boot.reset == .deep_sleep)) {
         const pending = retained[0] == magic and retained[1] == ~magic and
             retained[2] == 4 and retained[3] == ~@as(u32, 4);

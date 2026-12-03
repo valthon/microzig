@@ -303,7 +303,7 @@ never import port code ([ARCHITECTURE.md](../../ARCHITECTURE.md)).
 
 **`WiFi.restart(opt)` recovers the chip.** `cyw43439_pio_spi.zig:power_cycle` stops the state
 machine, sets CLK and DATA as outputs driven low through the state machine, drives CS high, then
-drives WL_ON low for 50 ms and high for 250 ms. `Spi.init` calls it after loading the program.
+drives WL_ON low for 50 ms and high for 250 ms. `SPI.init` calls it after loading the program.
 The next transfer re-enables the state machine in `prep`.
 
 1. The driver aborts any running scan. In station mode it attempts the station leave
@@ -320,9 +320,9 @@ initialization. The station leave can advance the request ID and TX sequence, re
 credit, re-arm the IRQ, and change the cached backplane window during F2 discard recovery.
 Station events dispatched by the leave still count. A later initialization error leaves
 the AP lifecycle reset. Retry recovery with
-`WiFi.restart`. `WiFi.spi` starts null and is set once `Spi.init` succeeds. A restart while it is
+`WiFi.restart`. `WiFi.spi` starts null and is set once `SPI.init` succeeds. A restart while it is
 null returns `WiFiNotInitialized`. A second port `init` after a claim returns
-`WiFiAlreadyInitialized`, including after chip initialization fails. `Spi.init` releases its
+`WiFiAlreadyInitialized`, including after chip initialization fails. `SPI.init` releases its
 claims on PIO setup failure so the initial call can be retried.
 
 **First initialization constructs fresh state.** `Cyw43439.init` accepts undefined driver
@@ -338,7 +338,7 @@ clocks up blocks `restart` forever (open question 11).
 | Port or driver with this chip | Recovery |
 | --- | --- |
 | rp2xxx `hal.drivers.WiFi` (`Cyw43439`) | `WiFi.restart` |
-| rp2xxx `hal.cyw43` and `hal.drivers.CYW43_Pio_Device`, on the older `drivers/src/wireless/cyw43/` driver | its bus cycles WL_ON in `cyw43/bus.zig:init` |
+| rp2xxx `hal.cyw43` and `hal.drivers.CYW43_PIO_Device`, on the older `drivers/src/wireless/cyw43/` driver | its bus cycles WL_ON in `cyw43/bus.zig:init` |
 
 No other port in the tree drives this chip.
 
@@ -439,7 +439,7 @@ the mode inverses.
 | `response_wait` | Station leave, AP setup and AP teardown install the AP wait. Their `defer` restores the default wait. | `response_poll` | one foreground context |
 | Driver state on init and restart | First init assigns defaults before I/O. Restart aborts the scan before the callback and replaces the defaults after power cycling succeeds, preserving the bus pointer and the aborted outcome. | | one foreground context |
 | `Cyw43439` `bus`, `wifi`, `mac` | `Cyw43439.init` assigns defaults before `Bus.init`. Restart resets them after the power-cycle callback succeeds. Both read the MAC after firmware setup. | driver I/O and caller access to the MAC | one foreground context |
-| `WiFi.spi` (`?Spi`, null until claimed), `WiFi.handle_irq` | `WiFi.init` (claims once); `WiFi.restart` (`handle_irq` only) | `WiFi.restart`, the SPI vtable, the interrupt helpers | one foreground context |
+| `WiFi.spi` (`?SPI`, null until claimed), `WiFi.handle_irq` | `WiFi.init` (claims once); `WiFi.restart` (`handle_irq` only) | `WiFi.restart`, the SPI vtable, the interrupt helpers | one foreground context |
 
 `begin` sets `role` and sets `join_state` to `.joining` so `read` keeps re-arming the interrupt
 while the chip answers. It aborts the scan and reads no packets. From `station`, the leave helper

@@ -476,7 +476,7 @@ fn add_i2c_host_imports(b: *std.Build, tests: *std.Build.Module) !bool {
     return true;
 }
 
-const BootROM = union(enum) {
+const Boot_ROM = union(enum) {
     at25sf128a,
     generic_03h,
     is25lp080,
@@ -487,7 +487,7 @@ const BootROM = union(enum) {
     legacy,
 };
 
-fn get_bootrom(b: *std.Build, target: *const microzig.Target, rom: BootROM) std.Build.LazyPath {
+fn get_bootrom(b: *std.Build, target: *const microzig.Target, rom: Boot_ROM) std.Build.LazyPath {
     var zig_target = target.zig_target;
     zig_target.abi = .eabi;
 

@@ -2,7 +2,7 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const assert = std.debug.assert;
 const json = std.json;
-const Io = std.Io;
+const IO = std.Io;
 
 const Manifest = @import("Manifest.zig");
 const Archive = @import("Archive.zig");
@@ -274,7 +274,7 @@ pub fn main(init: std.process.Init) !void {
     }
 }
 
-fn get_minimum_zig_version(allocator: Allocator, io: Io) ![]u8 {
+fn get_minimum_zig_version(allocator: Allocator, io: IO) ![]u8 {
     const result = try std.process.run(allocator, io, .{
         .argv = &.{ "zig", "env" },
     });

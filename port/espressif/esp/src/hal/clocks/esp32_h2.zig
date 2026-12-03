@@ -28,7 +28,7 @@ const Dividers = struct {
     ahb: u8,
     apb: u8,
 
-    fn frequencies(div: Dividers, source: CpuClockSource) ValidationError!Frequencies {
+    fn frequencies(div: Dividers, source: CPU_ClockSource) ValidationError!Frequencies {
         try validate_cpu_ahb(source, div.cpu, div.ahb);
         try validate_apb(div.apb);
         const root = source_frequency(source);
@@ -40,7 +40,7 @@ const Dividers = struct {
         };
     }
 
-    fn validate_cpu_ahb(source: CpuClockSource, cpu: u8, ahb: u8) ValidationError!void {
+    fn validate_cpu_ahb(source: CPU_ClockSource, cpu: u8, ahb: u8) ValidationError!void {
         const cpu_div = @as(u32, cpu) + 1;
         const ahb_div = @as(u32, ahb) + 1;
         const default_ahb_div = default_ahb_divider(source, cpu_div) orelse return error.InvalidCpuClockFrequency;
@@ -64,7 +64,7 @@ const Dividers = struct {
     }
 };
 
-pub const CpuClockSource = enum(u2) {
+pub const CPU_ClockSource = enum(u2) {
     xtal = 0,
     pll = 1,
     flash_pll = 3,
@@ -80,7 +80,7 @@ pub const Config = struct {
     // ESP-IDF v6.1.1 esp_system/port/soc/esp32h2/Kconfig.cpu.
     pub const default: Config = .init_comptime(pll_clk_freq);
 
-    cpu_clk_source: CpuClockSource,
+    cpu_clk_source: CPU_ClockSource,
     cpu_clk_freq: u32,
     ahb_clk_freq: u32,
     apb_clk_freq: u32,
@@ -99,7 +99,7 @@ pub const Config = struct {
         return init(cpu_clk_freq) catch @compileError(std.fmt.comptimePrint("Invalid ESP32-H2 CPU clock frequency: {}", .{cpu_clk_freq}));
     }
 
-    pub fn init_from_cpu_clock_source(source: CpuClockSource, cpu_clk_freq: u32) clocks.Error!Config {
+    pub fn init_from_cpu_clock_source(source: CPU_ClockSource, cpu_clk_freq: u32) clocks.Error!Config {
         const root = source_frequency(source);
         const cpu = encode_divider(root, cpu_clk_freq) orelse return error.InvalidCpuClockFrequency;
         const ahb_div = default_ahb_divider(source, @as(u32, cpu) + 1) orelse return error.InvalidCpuClockFrequency;
@@ -162,7 +162,7 @@ fn encode_divider(input: u32, output: u32) ?u8 {
     return std.math.cast(u8, input / output - 1);
 }
 
-fn default_ahb_divider(source: CpuClockSource, cpu_div: u32) ?u32 {
+fn default_ahb_divider(source: CPU_ClockSource, cpu_div: u32) ?u32 {
     return switch (source) {
         // ESP32-H2 SVD PCR_CPU_DIV_NUM lists the XTAL CPU dividers.
         .xtal => switch (cpu_div) {
@@ -180,7 +180,7 @@ fn default_ahb_divider(source: CpuClockSource, cpu_div: u32) ?u32 {
     };
 }
 
-fn source_frequency(source: CpuClockSource) u32 {
+fn source_frequency(source: CPU_ClockSource) u32 {
     return switch (source) {
         .xtal => xtal_clk_freq,
         .pll => pll_clk_freq,
@@ -204,7 +204,7 @@ pub fn read_frequencies() ?Frequencies {
 
 fn decode_frequencies(source_select: u2, div: Dividers, apb_decrease_div: u8) ?Frequencies {
     if (apb_decrease_div != 0) return null;
-    const source = std.enums.fromInt(CpuClockSource, source_select) orelse return null;
+    const source = std.enums.fromInt(CPU_ClockSource, source_select) orelse return null;
     return div.frequencies(source) catch null;
 }
 
@@ -238,7 +238,7 @@ test "H2 clock configuration validates every rate and encodes requested APB divi
 
 test "H2 rejects in-field but unsupported dividers in configuration and readback" {
     const cases = [_]struct {
-        source: CpuClockSource,
+        source: CPU_ClockSource,
         cpu_hz: u32,
         ahb_div: u8,
         invalid_cpu_div: u8,

@@ -1,12 +1,12 @@
 const bus = @import("bus.zig");
 const isa = @import("isa");
 
-pub const Cpu = @import("Cpu.zig");
+pub const CPU = @import("Cpu.zig");
 
 pub const Flash = bus.Flash;
 pub const IO = bus.IO;
 pub const Bus = bus.Bus;
-pub const IOBus = bus.IOBus;
+pub const IO_Bus = bus.IO_Bus;
 
 pub const FixedSizeMemory = bus.FixedSizeMemory;
 

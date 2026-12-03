@@ -3,7 +3,7 @@ const usb = @import("../usb.zig");
 
 const assert = std.debug.assert;
 const descriptor = usb.descriptor;
-const SFAttributes = std.lang.Type.Struct.FieldAttributes;
+const FieldAttributes = std.lang.Type.Struct.FieldAttributes;
 
 pub const Options = struct {
     attributes: descriptor.Configuration.Attributes,
@@ -48,7 +48,7 @@ pub fn Configuration(
 
             // Descriptor
             var desc_field_types: [driver_names.len]type = undefined;
-            var desc_field_attrs: [driver_names.len]SFAttributes = undefined;
+            var desc_field_attrs: [driver_names.len]FieldAttributes = undefined;
 
             // EndpointHandlers
             var ep_handler_types: [2][16]type = @splat(@splat(void));
@@ -56,7 +56,7 @@ pub fn Configuration(
 
             // DriverAlloc
             var driver_alloc_types: [driver_names.len]type = undefined;
-            var driver_alloc_attrs: [driver_names.len]SFAttributes = undefined;
+            var driver_alloc_attrs: [driver_names.len]FieldAttributes = undefined;
 
             for (
                 driver_names,

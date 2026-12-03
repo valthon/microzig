@@ -3,7 +3,7 @@
 const microzig = @import("microzig");
 const rp2xxx = microzig.hal;
 const gpio = rp2xxx.gpio;
-const Pio = rp2xxx.pio.Pio;
+const PIO = rp2xxx.pio.PIO;
 
 const squarewave_program = blk: {
     @setEvalBranchQuota(3000);
@@ -23,7 +23,7 @@ const squarewave_program = blk: {
 };
 
 // Pick a PIO block; main claims an available state machine.
-const pio: Pio = rp2xxx.pio.num(0);
+const pio: PIO = rp2xxx.pio.num(0);
 const pin = gpio.num(2);
 
 pub const panic = microzig.panic;

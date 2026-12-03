@@ -63,7 +63,7 @@ pub fn init(dep: *std.Build.Dependency) ?Self {
     const riscv32_common_dep = b.dependency("microzig/modules/riscv32-common", .{});
     const riscv32_common_mod = riscv32_common_dep.module("riscv32-common");
     const rtt = b.dependency("microzig/modules/rtt", .{}).module("rtt");
-    const esp_cpu_imports: EspCpuImports = .{
+    const esp_cpu_imports: ESP_CPU_Imports = .{
         .riscv32_common = riscv32_common_mod,
         .rtt = rtt,
         .shared_registers = shared_registers,
@@ -1021,13 +1021,13 @@ const BootMode = enum {
 
 /// The imports of `src/cpus/esp_riscv.zig`, shared by every HP-core target so that a chip
 /// cannot miss one; only `cpu-config` differs per chip.
-const EspCpuImports = struct {
+const ESP_CPU_Imports = struct {
     riscv32_common: *std.Build.Module,
     rtt: *std.Build.Module,
     shared_registers: *std.Build.Module,
     interrupt_encoding: *std.Build.Module,
 
-    fn for_chip(self: EspCpuImports, b: *std.Build, chip: Chip, boot_mode: BootMode) []const Import {
+    fn for_chip(self: ESP_CPU_Imports, b: *std.Build, chip: Chip, boot_mode: BootMode) []const Import {
         return b.allocator.dupe(Import, &.{
             .{ .name = "cpu-config", .module = get_cpu_config(b, chip, boot_mode) },
             .{ .name = "riscv32-common", .module = self.riscv32_common },

@@ -72,8 +72,8 @@ jobs:
           exit $rc
 
   # MicroZig's own naming linter. Naming is style-class (NO_SLOP.md §5), and
-  # it has known false positives (C-ABI exports such as `vTaskDelay`), so this
-  # job only WARNS and never fails the PR.
+  # its suggestions are heuristic (it skips `export`/`extern` functions, whose
+  # names are C symbols), so this job only WARNS and never fails the PR.
   naming:
     name: Naming suggestions
     runs-on: ubuntu-latest

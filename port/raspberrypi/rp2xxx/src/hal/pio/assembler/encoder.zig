@@ -896,7 +896,7 @@ pub fn Instruction(comptime chip: Chip) type {
             mov: Mov,
             movtorx: MovToRx,
             movfromrx: MovFromRx,
-            irq: Irq,
+            irq: IRQ,
             set: Set,
         };
 
@@ -952,7 +952,7 @@ pub fn Instruction(comptime chip: Chip) type {
             destination: Token(chip).Instruction.Mov.Destination,
         };
 
-        pub const Irq = switch (chip) {
+        pub const IRQ = switch (chip) {
             .RP2040 => packed struct(u8) {
                 index: u5,
                 wait: u1,

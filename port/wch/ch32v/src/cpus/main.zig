@@ -9,13 +9,13 @@ const PFIC = peripherals.PFIC;
 
 pub const cpu_frequency = cpu_impl.cpu_frequency;
 
-pub const CpuName = enum {
+pub const CPU_Name = enum {
     @"qingkev2-rv32ec",
     @"qingkev3-rv32imac",
     @"qingkev4-rv32imac",
     @"qingkev4-rv32imacf",
 };
-pub const cpu_name: CpuName = std.meta.stringToEnum(CpuName, microzig.config.cpu_name) orelse @compileError("Unknown CPU name: " ++ microzig.config.cpu_name);
+pub const cpu_name: CPU_Name = std.meta.stringToEnum(CPU_Name, microzig.config.cpu_name) orelse @compileError("Unknown CPU name: " ++ microzig.config.cpu_name);
 
 // Interrupt
 

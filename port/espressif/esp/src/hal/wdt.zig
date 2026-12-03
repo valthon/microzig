@@ -228,8 +228,8 @@ pub fn disable_at_boot() void {
 /// action 4 resets PMU and RTC as well as HP, unlike a core-only reset.
 /// §8.1.1 preserves internal memory on system reset, including this LP marker.
 /// The caller holds the interrupt critical section until finish().
-pub const C6SleepGuard = SleepGuard(.esp32_c6);
-pub const H2SleepGuard = SleepGuard(.esp32_h2);
+pub const C6_SleepGuard = SleepGuard(.esp32_c6);
+pub const H2_SleepGuard = SleepGuard(.esp32_h2);
 
 fn SleepGuard(comptime variant: @import("compatibility.zig").Chip) type {
     return struct {

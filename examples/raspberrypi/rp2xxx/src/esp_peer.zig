@@ -98,7 +98,7 @@ comptime {
 }
 var mode: protocol.Mode = .idle;
 var bank: protocol.Bank = .c6;
-var phase: protocol.UartPhase = .{};
+var phase: protocol.UART_Phase = .{};
 var parity_reported = false;
 var previous: protocol.Replay = .{};
 // The largest frame is 32768 PARL edges; the sender's clock runs on until

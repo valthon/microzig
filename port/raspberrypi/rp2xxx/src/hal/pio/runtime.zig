@@ -3,14 +3,14 @@ const std = @import("std");
 const Chip = @import("../chip.zig").Chip;
 const assembler = @import("assembler.zig");
 
-pub const IrqStatus = struct { flag: u3, block: enum { this, prev, next } = .this };
+pub const IRQ_Status = struct { flag: u3, block: enum { this, prev, next } = .this };
 pub fn StatusFor(comptime chip: Chip) type {
-    return if (chip == .RP2040) union(enum) { tx_level: u4, rx_level: u4 } else union(enum) { tx_level: u4, rx_level: u4, irq: IrqStatus };
+    return if (chip == .RP2040) union(enum) { tx_level: u4, rx_level: u4 } else union(enum) { tx_level: u4, rx_level: u4, irq: IRQ_Status };
 }
 pub const Status = StatusFor(.RP2350);
 
 /// 50DS §11.7, SMx_EXECCTRL.STATUS_N.
-pub fn status_n(irq: IrqStatus) u5 {
+pub fn status_n(irq: IRQ_Status) u5 {
     return @as(u5, irq.flag) + @as(u5, switch (irq.block) {
         .this => 0,
         .prev => 8,
@@ -391,13 +391,13 @@ test "every exec override is applied, including explicit false and zero" {
 }
 
 /// 50DS §11.7 GPIOBASE: the 32-pin window is independent of the package.
-pub const GpioBase = enum(u5) { gpio0 = 0, gpio16 = 16 };
-pub fn pin_index(base: GpioBase, pin: u32) error{InvalidPin}!u5 {
+pub const GPIO_Base = enum(u5) { gpio0 = 0, gpio16 = 16 };
+pub fn pin_index(base: GPIO_Base, pin: u32) error{InvalidPin}!u5 {
     const first: u32 = @backingInt(base);
     if (pin < first or pin >= first + 32 or pin >= 48) return error.InvalidPin;
     return @intCast(pin - first);
 }
-pub fn gpio_compatible(base: GpioBase, ranges: u3) bool {
+pub fn gpio_compatible(base: GPIO_Base, ranges: u3) bool {
     return ranges & @as(u3, if (base == .gpio0) 4 else 1) == 0;
 }
 pub fn validate_gpio_base(used: u32, claimed: u4) error{ InstructionMemoryInUse, StateMachinesClaimed }!void {
@@ -407,7 +407,7 @@ pub fn validate_gpio_base(used: u32, claimed: u4) error{ InstructionMemoryInUse,
     if (claimed != 0) return error.StateMachinesClaimed;
 }
 /// 50DS §11.4.3; pico-sdk 2.1.1 pio.c:165–172. Only absolute WAIT GPIO.
-pub fn fixup_wait_gpio(instruction: u16, base: GpioBase) u16 {
+pub fn fixup_wait_gpio(instruction: u16, base: GPIO_Base) u16 {
     return instruction ^ @as(u16, if (instruction & 0xe060 == 0x2000) @backingInt(base) else 0);
 }
 pub fn gpio_range_mask(base: u6, count: u6) error{InvalidPin}!u3 {
@@ -416,17 +416,17 @@ pub fn gpio_range_mask(base: u6, count: u6) error{InvalidPin}!u3 {
     for (base..@as(u7, base) + count) |pin| ranges |= @as(u3, 1) << @as(u2, @intCast(pin / 16));
     return ranges;
 }
-pub const BlockResources = struct { base: GpioBase, used: u32, claimed: u4, offset: ?u5 };
-pub const GpioSelection = struct { block: u2, base: GpioBase, sm: StateMachine, offset: u5 };
+pub const BlockResources = struct { base: GPIO_Base, used: u32, claimed: u4, offset: ?u5 };
+pub const GPIO_Selection = struct { block: u2, base: GPIO_Base, sm: StateMachine, offset: u5 };
 /// Prefer a compatible current base; change it only with no memory used or SMs claimed.
-pub fn select_gpio_program(blocks: [3]BlockResources, used_ranges: u3, pin: u6, count: u6) !GpioSelection {
+pub fn select_gpio_program(blocks: [3]BlockResources, used_ranges: u3, pin: u6, count: u6) !GPIO_Selection {
     const ranges = used_ranges | try gpio_range_mask(pin, count);
     for (blocks, 0..) |block, i| {
         const sm = first_unused(block.claimed) catch continue;
         const offset = block.offset orelse continue;
         if (gpio_compatible(block.base, ranges)) return .{ .block = @intCast(i), .base = block.base, .sm = sm, .offset = offset };
         validate_gpio_base(block.used, block.claimed) catch continue;
-        const other: GpioBase = if (block.base == .gpio0) .gpio16 else .gpio0;
+        const other: GPIO_Base = if (block.base == .gpio0) .gpio16 else .gpio0;
         if (gpio_compatible(other, ranges)) return .{ .block = @intCast(i), .base = other, .sm = sm, .offset = offset };
     }
     return error.NoSpace;
@@ -463,7 +463,7 @@ pub fn cross_ctrl(block: u2, masks: BlockMasks, enabled: u4, action: CrossContro
     };
 }
 
-pub fn valid_pin_mask(base: GpioBase, mask: u32, has_rp2350b: bool) bool {
+pub fn valid_pin_mask(base: GPIO_Base, mask: u32, has_rp2350b: bool) bool {
     const count: u6 = if (has_rp2350b) 32 else if (base == .gpio0) 30 else 14;
     return @as(u64, mask) >> count == 0;
 }
@@ -472,7 +472,7 @@ test "RP2350 interrupt routes and IRQ status encodings" {
     for (4..8) |flag| try std.testing.expectEqual(@as(u32, 1) << @as(u5, @intCast(8 + flag)), try interrupt_mask(.RP2350, .{ .flag = @intCast(flag) }));
     inline for (.{ .this, .prev, .next }, .{ 0, 8, 16 }) |block, base| {
         for (0..8) |flag| {
-            const irq: IrqStatus = .{ .flag = @intCast(flag), .block = block };
+            const irq: IRQ_Status = .{ .flag = @intCast(flag), .block = block };
             try std.testing.expectEqual(@as(u5, @intCast(base + flag)), status_n(irq));
         }
     }
@@ -511,7 +511,7 @@ test "GPIO windows, package masks and real assembled WAIT fixup" {
 
 test "GPIO program selection respects ranges, occupied memory, claims and space" {
     var blocks: [3]BlockResources = @splat(.{ .base = .gpio0, .used = 0, .claimed = 0, .offset = 2 });
-    try std.testing.expectEqual(GpioSelection{ .block = 0, .base = .gpio16, .sm = .sm0, .offset = 2 }, try select_gpio_program(blocks, 4, 32, 16));
+    try std.testing.expectEqual(GPIO_Selection{ .block = 0, .base = .gpio16, .sm = .sm0, .offset = 2 }, try select_gpio_program(blocks, 4, 32, 16));
     blocks[0].used = 1;
     blocks[1].claimed = 15;
     try std.testing.expectEqual(@as(u2, 2), (try select_gpio_program(blocks, 4, 32, 1)).block);
@@ -561,7 +561,7 @@ test "cross-PIO control words for all target blocks and actions" {
 }
 
 /// Check WAIT's absolute pins as well as the assembler's coarse 16-pin ranges.
-pub fn validate_program_gpio(program: assembler.Program, base: GpioBase, has_rp2350b: bool) error{InvalidPin}!void {
+pub fn validate_program_gpio(program: assembler.Program, base: GPIO_Base, has_rp2350b: bool) error{InvalidPin}!void {
     if (!gpio_compatible(base, program.used_gpio_ranges)) return error.InvalidPin;
     const limit: u32 = if (has_rp2350b) 48 else 30;
     for (program.instructions) |instruction| {
@@ -614,12 +614,12 @@ test "GPIO program selection preserves the window of an SM driven by injected in
     var blocks: [3]BlockResources = @splat(.{ .base = .gpio0, .used = 0, .claimed = 0, .offset = 0 });
     // SM0 can have a configured pin mapping even though no program is loaded.
     blocks[0].claimed = 1;
-    try std.testing.expectEqual(GpioSelection{ .block = 1, .base = .gpio16, .sm = .sm0, .offset = 0 }, try select_gpio_program(blocks, 0, 32, 1));
+    try std.testing.expectEqual(GPIO_Selection{ .block = 1, .base = .gpio16, .sm = .sm0, .offset = 0 }, try select_gpio_program(blocks, 0, 32, 1));
     blocks[1].claimed = 1;
     blocks[2].claimed = 1;
     try std.testing.expectError(error.NoSpace, select_gpio_program(blocks, 0, 32, 1));
     // Sharing a block remains valid if its existing window is compatible.
-    try std.testing.expectEqual(GpioSelection{ .block = 0, .base = .gpio0, .sm = .sm1, .offset = 0 }, try select_gpio_program(blocks, 0, 16, 1));
+    try std.testing.expectEqual(GPIO_Selection{ .block = 0, .base = .gpio0, .sm = .sm1, .offset = 0 }, try select_gpio_program(blocks, 0, 16, 1));
     // The same guard applies when changing back from base 16 to base 0.
     for (&blocks) |*block| block.base = .gpio16;
     try std.testing.expectError(error.NoSpace, select_gpio_program(blocks, 0, 0, 1));

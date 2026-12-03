@@ -2,7 +2,7 @@ const std = @import("std");
 const args_parser = @import("args");
 const builtin = @import("builtin");
 
-const CliOptions = struct {
+const CLI_Options = struct {
     help: bool = false,
     device: ?[]const u8 = null,
     wait: bool = false,
@@ -42,7 +42,7 @@ pub fn main() !u8 {
 
     const allocator = arena.allocator();
 
-    var cli = args_parser.parseForCurrentProcess(CliOptions, allocator, .print) catch return 1;
+    var cli = args_parser.parseForCurrentProcess(CLI_Options, allocator, .print) catch return 1;
     defer cli.deinit();
 
     if (cli.options.help) {

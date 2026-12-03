@@ -4,7 +4,7 @@ const microzig = @import("microzig");
 const mmio = microzig.mmio;
 const shared = @import("shared_types.zig");
 
-pub const cpu_flags: shared.CpuFlags = .{
+pub const cpu_flags: shared.CPU_Flags = .{
     .has_bus_fault = true,
     .has_mem_manage_fault = true,
     .has_usage_fault = true,

@@ -361,7 +361,7 @@ value on every supported part.
   rejects any other reset action in the cut stages. Prior art: flash boot
   protection itself; ESP-IDF v6.1.1 `esp_panic_handler_enable_rtc_wdt`
   (`components/esp_system/panic.c`), which uses the same stage-0 action; and
-  `hal.wdt.C6SleepGuard`. `selftest_rwdt` keeps a core reset because its 2 s
+  `hal.wdt.C6_SleepGuard`. `selftest_rwdt` keeps a core reset because its 2 s
   hold outlasts the boot to `disable_at_boot`. Any RWDT system reset, such as
   one from a host tool, therefore resumes a journal with a pending cut.
 - The XIAO starts the watchdog before the selected operation. Its minimum

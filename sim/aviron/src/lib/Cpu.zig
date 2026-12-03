@@ -6,9 +6,9 @@ const hexdump_util = @import("util/hexdump.zig");
 const Flash = bus.Flash;
 const IO = bus.IO;
 const DataBus = bus.DataBus;
-const IOBus = bus.IOBus;
+const IO_Bus = bus.IO_Bus;
 
-const Cpu = @This();
+const CPU = @This();
 
 pub const CodeModel = enum(u24) {
     /// 16 bit program counter
@@ -56,10 +56,10 @@ trace: bool = false,
 // Device:
 code_model: CodeModel,
 instruction_set: InstructionSet,
-sio: SpecialIoRegisters,
+sio: Special_IO_Registers,
 flash: Flash,
 data: DataBus,
-io: IOBus,
+io: IO_Bus,
 sram_base: u16 = 0,
 sram_size: u16 = 0,
 
@@ -71,7 +71,7 @@ instr_count: u64 = 0,
 
 instr_effect: InstructionEffect = .none,
 
-pub fn reset(cpu: *Cpu) void {
+pub fn reset(cpu: *CPU) void {
     cpu.pc = 0;
     cpu.regs = @splat(0);
     cpu.sreg = @bitCast(@as(u8, 0));
@@ -87,7 +87,7 @@ pub const RunResult = enum {
     program_exit,
 };
 
-pub fn dump_system_state(cpu: *Cpu) void {
+pub fn dump_system_state(cpu: *CPU) void {
     // Dump complete system state
     std.debug.print("\n=== SYSTEM STATE DUMP ===\n", .{});
     std.debug.print("PC: 0x{X:0>4}\n", .{cpu.pc});
@@ -120,7 +120,7 @@ pub fn dump_system_state(cpu: *Cpu) void {
     std.debug.print("=== END DUMP ===\n", .{});
 }
 
-pub fn run(cpu: *Cpu, mileage: ?u64, breakpoint: ?u24) RunError!RunResult {
+pub fn run(cpu: *CPU, mileage: ?u64, breakpoint: ?u24) RunError!RunResult {
     var rest_gas = mileage;
 
     while (true) {
@@ -223,18 +223,18 @@ pub fn run(cpu: *Cpu, mileage: ?u64, breakpoint: ?u24) RunError!RunResult {
     }
 }
 
-fn shift_program_counter(cpu: *Cpu, by: i12) void {
+fn shift_program_counter(cpu: *CPU, by: i12) void {
     cpu.pc = @intCast(@as(i32, @intCast(cpu.pc)) + by);
 }
 
-fn fetch_code(cpu: *Cpu) !u16 {
+fn fetch_code(cpu: *CPU) !u16 {
     const value = try cpu.flash.read(cpu.pc);
     cpu.pc +%= 1; // increment with wraparound
     cpu.pc &= @backingInt(cpu.code_model); // then wrap to lower bit size
     return value;
 }
 
-fn push(cpu: *Cpu, val: u8) !void {
+fn push(cpu: *CPU, val: u8) !void {
     // AVR PUSH: Write to [SP] first, then decrement SP
     // SP points to the first unused location
     const sp = cpu.get_sp();
@@ -242,14 +242,14 @@ fn push(cpu: *Cpu, val: u8) !void {
     cpu.set_sp(sp -% 1);
 }
 
-fn pop(cpu: *Cpu) !u8 {
+fn pop(cpu: *CPU) !u8 {
     // AVR POP: Increment SP first, then read from [SP]
     const sp = cpu.get_sp() +% 1;
     cpu.set_sp(sp);
     return try cpu.data.read(sp);
 }
 
-fn push_code_loc(cpu: *Cpu, val: u24) !void {
+fn push_code_loc(cpu: *CPU, val: u24) !void {
     const pc: u24 = val;
     const mask: u24 = @backingInt(cpu.code_model);
 
@@ -266,7 +266,7 @@ fn push_code_loc(cpu: *Cpu, val: u24) !void {
     }
 }
 
-fn pop_code_loc(cpu: *Cpu) !u24 {
+fn pop_code_loc(cpu: *CPU) !u24 {
     const mask = @backingInt(cpu.code_model);
 
     var pc: u24 = 0;
@@ -293,7 +293,7 @@ const WideReg = enum(u8) {
 
 const IndexRegReadMode = enum { eind, ramp, raw };
 
-fn read_wide_reg(cpu: *Cpu, comptime reg: WideReg, comptime mode: IndexRegReadMode) u24 {
+fn read_wide_reg(cpu: *CPU, comptime reg: WideReg, comptime mode: IndexRegReadMode) u24 {
     return compose24(
         switch (mode) {
             .raw => 0,
@@ -311,7 +311,7 @@ fn read_wide_reg(cpu: *Cpu, comptime reg: WideReg, comptime mode: IndexRegReadMo
 
 const IndexRegWriteMode = enum { raw, ramp };
 
-fn write_wide_reg(cpu: *Cpu, reg: WideReg, value: u24, comptime mode: IndexRegWriteMode) void {
+fn write_wide_reg(cpu: *CPU, reg: WideReg, value: u24, comptime mode: IndexRegWriteMode) void {
     const parts = decompose24(value);
     cpu.regs[reg.base() + 0] = parts[0];
     cpu.regs[reg.base() + 1] = parts[1];
@@ -330,7 +330,7 @@ const instructions = struct {
     /// MOV – Copy Register
     /// This instruction makes a copy of one register into another. The source register Rr is left unchanged, while
     /// the destination register Rd is loaded with a copy of Rr.
-    inline fn mov(cpu: *Cpu, info: isa.opinfo.d5r5) !void {
+    inline fn mov(cpu: *CPU, info: isa.opinfo.d5r5) !void {
         // Rd ← Rr
         cpu.regs[info.d.num()] = cpu.regs[info.r.num()];
     }
@@ -339,7 +339,7 @@ const instructions = struct {
     /// This instruction makes a copy of one register pair into another register pair. The source register pair Rr
     /// +1:Rr is left unchanged, while the destination register pair Rd+1:Rd is loaded with a copy of Rr + 1:Rr.
     /// This instruction is not available in all devices. Refer to the device specific instruction set summary.
-    inline fn movw(cpu: *Cpu, info: isa.opinfo.D4R4) !void {
+    inline fn movw(cpu: *CPU, info: isa.opinfo.D4R4) !void {
         // d ∈ {0,2,...,30}, r ∈ {0,2,...,30
         const Rd = info.D.num();
         const Rr = info.R.num();
@@ -351,7 +351,7 @@ const instructions = struct {
 
     /// SWAP – Swap Nibbles
     /// Swaps high and low nibbles in a register.
-    inline fn swap(cpu: *Cpu, info: isa.opinfo.d5) !void {
+    inline fn swap(cpu: *CPU, info: isa.opinfo.d5) !void {
         const Nibbles = packed struct(u8) { low: u4, high: u4 };
 
         // R(7:4) ← Rd(3:0), R(3:0) ← Rd(7:4)
@@ -363,7 +363,7 @@ const instructions = struct {
     // ALU Bitwise:
 
     const LogicOp = enum { @"and", @"or", xor };
-    inline fn perform_logic(cpu: *Cpu, d: u5, rhs: u8, comptime op: LogicOp) !void {
+    inline fn perform_logic(cpu: *CPU, d: u5, rhs: u8, comptime op: LogicOp) !void {
         const src = cpu.regs[d];
         const res = switch (op) {
             .@"and" => src & rhs,
@@ -381,7 +381,7 @@ const instructions = struct {
     /// AND – Logical AND
     /// Performs the logical AND between the contents of register Rd and register Rr, and places the result in the
     /// destination register Rd.
-    inline fn @"and"(cpu: *Cpu, info: isa.opinfo.d5r5) !void {
+    inline fn @"and"(cpu: *CPU, info: isa.opinfo.d5r5) !void {
         // Rd ← Rd • Rr
         return perform_logic(cpu, info.d.num(), cpu.regs[info.r.num()], .@"and");
     }
@@ -389,7 +389,7 @@ const instructions = struct {
     /// EOR – Exclusive OR
     /// Performs the logical EOR between the contents of register Rd and register Rr and places the result in the
     /// destination register Rd.
-    inline fn eor(cpu: *Cpu, info: isa.opinfo.d5r5) !void {
+    inline fn eor(cpu: *CPU, info: isa.opinfo.d5r5) !void {
         // Rd ← Rd
         return perform_logic(cpu, info.d.num(), cpu.regs[info.r.num()], .xor);
     }
@@ -397,7 +397,7 @@ const instructions = struct {
     /// OR – Logical OR
     /// Performs the logical OR between the contents of register Rd and register Rr, and places the result in the
     /// destination register Rd.
-    inline fn @"or"(cpu: *Cpu, info: isa.opinfo.d5r5) !void {
+    inline fn @"or"(cpu: *CPU, info: isa.opinfo.d5r5) !void {
         // Rd ← Rd v Rr
         return perform_logic(cpu, info.d.num(), cpu.regs[info.r.num()], .@"or");
     }
@@ -405,7 +405,7 @@ const instructions = struct {
     /// ANDI – Logical AND with Immediate
     /// Performs the logical AND between the contents of register Rd and a constant, and places the result in the
     /// destination register Rd.
-    inline fn andi(cpu: *Cpu, info: isa.opinfo.d4k8) !void {
+    inline fn andi(cpu: *CPU, info: isa.opinfo.d4k8) !void {
         // Rd ← Rd • K
         return perform_logic(cpu, info.d.num(), info.k, .@"and");
     }
@@ -413,7 +413,7 @@ const instructions = struct {
     /// ORI – Logical OR with Immediate
     /// Performs the logical OR between the contents of register Rd and a constant, and places the result in the
     /// destination register Rd
-    inline fn ori(cpu: *Cpu, info: isa.opinfo.d4k8) !void {
+    inline fn ori(cpu: *CPU, info: isa.opinfo.d4k8) !void {
         // Rd ← Rd v K
         return perform_logic(cpu, info.d.num(), info.k, .@"or");
     }
@@ -426,7 +426,7 @@ const instructions = struct {
     /// loop counter in multiple-precision computations.
     /// When operating on unsigned numbers, only BREQ and BRNE branches can be expected to perform
     /// consistently. When operating on two’s complement values, all signed branches are available.
-    inline fn inc(cpu: *Cpu, info: isa.opinfo.d5) !void {
+    inline fn inc(cpu: *CPU, info: isa.opinfo.d5) !void {
         // Rd ← Rd + 1
 
         const src = cpu.regs[info.d.num()];
@@ -447,7 +447,7 @@ const instructions = struct {
     /// loop counter in multiple-precision computations.
     /// When operating on unsigned values, only BREQ and BRNE branches can be expected to perform
     /// consistently. When operating on two’s complement values, all signed branches are available.
-    inline fn dec(cpu: *Cpu, info: isa.opinfo.d5) !void {
+    inline fn dec(cpu: *CPU, info: isa.opinfo.d5) !void {
         // Rd ← Rd - 1
 
         const src = cpu.regs[info.d.num()];
@@ -461,7 +461,7 @@ const instructions = struct {
         cpu.sreg.s = (cpu.sreg.n != cpu.sreg.v);
     }
 
-    inline fn generic_add(cpu: *Cpu, info: isa.opinfo.d5r5, c: bool) !void {
+    inline fn generic_add(cpu: *CPU, info: isa.opinfo.d5r5, c: bool) !void {
         const lhs = cpu.regs[info.d.num()];
         const Rd: Bits8 = @bitCast(lhs);
         const rhs = cpu.regs[info.r.num()];
@@ -482,14 +482,14 @@ const instructions = struct {
 
     /// ADD – Add without Carry
     /// Adds two registers without the C Flag and places the result in the destination register Rd.
-    inline fn add(cpu: *Cpu, info: isa.opinfo.d5r5) !void {
+    inline fn add(cpu: *CPU, info: isa.opinfo.d5r5) !void {
         // Rd ← Rd + Rr
         return generic_add(cpu, info, false);
     }
 
     /// ADC – Add with Carry
     /// Adds two registers and the contents of the C Flag and places the result in the destination register Rd.
-    inline fn adc(cpu: *Cpu, info: isa.opinfo.d5r5) !void {
+    inline fn adc(cpu: *CPU, info: isa.opinfo.d5r5) !void {
         // Rd ← Rd + Rr + C
         return generic_add(cpu, info, cpu.sreg.c);
     }
@@ -506,7 +506,7 @@ const instructions = struct {
         const cpc: SubCpConfig = .{ .zero = .clear_only, .writeback = false, .carry = true, .flip = false };
         const neg: SubCpConfig = .{ .zero = .replace, .writeback = true, .carry = false, .flip = true };
     };
-    inline fn generic_sub_cp(cpu: *Cpu, d: isa.Register, _rhs: u8, comptime conf: SubCpConfig) !void {
+    inline fn generic_sub_cp(cpu: *CPU, d: isa.Register, _rhs: u8, comptime conf: SubCpConfig) !void {
         const lhs: u8 = if (conf.flip) _rhs else cpu.regs[d.num()];
         const rhs: u8 = if (conf.flip) cpu.regs[d.num()] else _rhs;
         const Rd: Bits8 = @bitCast(lhs);
@@ -554,7 +554,7 @@ const instructions = struct {
 
     /// SUB – Subtract Without Carry
     /// Subtracts two registers and places the result in the destination register Rd.
-    inline fn sub(cpu: *Cpu, info: isa.opinfo.d5r5) !void {
+    inline fn sub(cpu: *CPU, info: isa.opinfo.d5r5) !void {
         // Rd ← Rd - Rr
         return generic_sub_cp(cpu, info.d, cpu.regs[info.r.num()], SubCpConfig.sub);
     }
@@ -562,14 +562,14 @@ const instructions = struct {
     /// SUBI – Subtract Immediate
     /// Subtracts a register and a constant, and places the result in the destination register Rd. This instruction is
     /// working on Register R16 to R31 and is very well suited for operations on the X, Y, and Z-pointers.
-    inline fn subi(cpu: *Cpu, info: isa.opinfo.d4k8) !void {
+    inline fn subi(cpu: *CPU, info: isa.opinfo.d4k8) !void {
         // Rd ← Rd - K
         return generic_sub_cp(cpu, info.d.reg(), info.k, SubCpConfig.sub);
     }
 
     /// SBC – Subtract with Carry
     /// Subtracts two registers and subtracts with the C Flag, and places the result in the destination register Rd.
-    inline fn sbc(cpu: *Cpu, info: isa.opinfo.d5r5) !void {
+    inline fn sbc(cpu: *CPU, info: isa.opinfo.d5r5) !void {
         // Rd ← Rd - Rr - C
         return generic_sub_cp(cpu, info.d, cpu.regs[info.r.num()], SubCpConfig.sbc);
     }
@@ -577,21 +577,21 @@ const instructions = struct {
     /// SBCI – Subtract Immediate with Carry SBI
     /// Subtracts a constant from a register and subtracts with the C Flag, and places the result in the destination
     /// register Rd.
-    inline fn sbci(cpu: *Cpu, info: isa.opinfo.d4k8) !void {
+    inline fn sbci(cpu: *CPU, info: isa.opinfo.d4k8) !void {
         // Rd ← Rd - K - C
         return generic_sub_cp(cpu, info.d.reg(), info.k, SubCpConfig.sbc);
     }
 
     /// NEG – Two’s Complement
     /// Replaces the contents of register Rd with its two’s complement; the value $80 is left unchanged.
-    inline fn neg(cpu: *Cpu, info: isa.opinfo.d5) !void {
+    inline fn neg(cpu: *CPU, info: isa.opinfo.d5) !void {
         // Rd ← $00 - Rd
         return generic_sub_cp(cpu, info.d, 0x00, SubCpConfig.neg);
     }
 
     /// COM – One’s Complement
     /// This instruction performs a One’s Complement of register Rd.
-    inline fn com(cpu: *Cpu, info: isa.opinfo.d5) !void {
+    inline fn com(cpu: *CPU, info: isa.opinfo.d5) !void {
         // Rd ← $FF - Rd
         const src = cpu.regs[info.d.num()];
 
@@ -609,21 +609,21 @@ const instructions = struct {
     // Multiplier ALU Arithmetic:
 
     /// TODO!
-    inline fn fmul(cpu: *Cpu, info: isa.opinfo.d3r3) !void {
+    inline fn fmul(cpu: *CPU, info: isa.opinfo.d3r3) !void {
         _ = cpu;
         std.debug.print("fmul {}\n", .{info});
         @panic("fmul not implemented yet!");
     }
 
     /// TODO!
-    inline fn fmuls(cpu: *Cpu, info: isa.opinfo.d3r3) !void {
+    inline fn fmuls(cpu: *CPU, info: isa.opinfo.d3r3) !void {
         _ = cpu;
         std.debug.print("fmuls {}\n", .{info});
         @panic("fmuls not implemented yet!");
     }
 
     /// TODO!
-    inline fn fmulsu(cpu: *Cpu, info: isa.opinfo.d3r3) !void {
+    inline fn fmulsu(cpu: *CPU, info: isa.opinfo.d3r3) !void {
         _ = cpu;
         std.debug.print("fmulsu {}\n", .{info});
         @panic("fmulsu not implemented yet!");
@@ -634,7 +634,7 @@ const instructions = struct {
         Rhs: type,
         Result: type,
     };
-    inline fn generic_mul(cpu: *Cpu, d: isa.Register, r: isa.Register, comptime config: MulConfig) !void {
+    inline fn generic_mul(cpu: *CPU, d: isa.Register, r: isa.Register, comptime config: MulConfig) !void {
         // R1:R0 ← Rd × Rr
         const lhs_raw: u8 = cpu.regs[d.num()];
         const rhs_raw: u8 = cpu.regs[r.num()];
@@ -663,7 +663,7 @@ const instructions = struct {
     /// multiplier is selected from R0 or R1 the result will overwrite those after multiplication.
     ///
     /// This instruction is not available in all devices. Refer to the device specific instruction set summary.
-    inline fn mul(cpu: *Cpu, info: isa.opinfo.d5r5) !void {
+    inline fn mul(cpu: *CPU, info: isa.opinfo.d5r5) !void {
         // R1:R0 ← Rd × Rr (unsigned ← unsigned × unsigned)
         return generic_mul(cpu, info.d.reg(), info.r.reg(), .{
             .Result = u16,
@@ -678,7 +678,7 @@ const instructions = struct {
     /// product is placed in R1 (high byte) and R0 (low byte).
     ///
     /// This instruction is not available in all devices. Refer to the device specific instruction set summary.
-    inline fn muls(cpu: *Cpu, info: isa.opinfo.d4r4) !void {
+    inline fn muls(cpu: *CPU, info: isa.opinfo.d4r4) !void {
         // R1:R0 ← Rd × Rr (signed ← signed × signed)
         return generic_mul(cpu, info.d.reg(), info.r.reg(), .{
             .Result = i16,
@@ -695,7 +695,7 @@ const instructions = struct {
     /// the multiplier Rr is unsigned. The 16-bit signed product is placed in R1 (high byte) and R0 (low byte).
     ///
     /// This instruction is not available in all devices. Refer to the device specific instruction set summary.
-    inline fn mulsu(cpu: *Cpu, info: isa.opinfo.d3r3) !void {
+    inline fn mulsu(cpu: *CPU, info: isa.opinfo.d3r3) !void {
         // R1:R0 ← Rd × Rr (signed ← signed × unsigned)
         return generic_mul(cpu, info.d.reg(), info.r.reg(), .{
             .Result = i16,
@@ -714,7 +714,7 @@ const instructions = struct {
     /// registers.
     ///
     /// This instruction is not available in all devices. Refer to the device specific instruction set summary.
-    inline fn adiw(cpu: *Cpu, info: isa.opinfo.d2k6) !void {
+    inline fn adiw(cpu: *CPU, info: isa.opinfo.d2k6) !void {
         // Rd+1:Rd ← Rd+1:Rd + K
 
         const base = register_pairs_4[info.d];
@@ -739,7 +739,7 @@ const instructions = struct {
     /// instruction operates on the upper four register pairs, and is well suited for operations on the Pointer
     /// Registers.
     /// This instruction is not available in all devices. Refer to the device specific instruction set summary.
-    inline fn sbiw(cpu: *Cpu, info: isa.opinfo.d2k6) !void {
+    inline fn sbiw(cpu: *CPU, info: isa.opinfo.d2k6) !void {
         // Rd+1:Rd ← Rd+1:Rd - K
 
         const base = register_pairs_4[info.d];
@@ -764,7 +764,7 @@ const instructions = struct {
     const ShiftConfig = struct {
         msb: enum { sticky, carry, zero },
     };
-    inline fn generic_shift(cpu: *Cpu, info: isa.opinfo.d5, comptime conf: ShiftConfig) !void {
+    inline fn generic_shift(cpu: *CPU, info: isa.opinfo.d5, comptime conf: ShiftConfig) !void {
         const src: u8 = cpu.regs[info.d.num()];
 
         const msb: u8 = switch (conf.msb) {
@@ -798,14 +798,14 @@ const instructions = struct {
     /// Shifts all bits in Rd one place to the right. Bit 7 is held constant. Bit 0 is loaded into the C Flag of the
     /// SREG. This operation effectively divides a signed value by two without changing its sign. The Carry Flag
     /// can be used to round the result.
-    inline fn asr(cpu: *Cpu, info: isa.opinfo.d5) !void {
+    inline fn asr(cpu: *CPU, info: isa.opinfo.d5) !void {
         return generic_shift(cpu, info, .{ .msb = .sticky });
     }
 
     /// LSR – Logical Shift Right
     /// Shifts all bits in Rd one place to the right. Bit 7 is cleared. Bit 0 is loaded into the C Flag of the SREG.
     /// This operation effectively divides an unsigned value by two. The C Flag can be used to round the result.
-    inline fn lsr(cpu: *Cpu, info: isa.opinfo.d5) !void {
+    inline fn lsr(cpu: *CPU, info: isa.opinfo.d5) !void {
         return generic_shift(cpu, info, .{ .msb = .zero });
     }
 
@@ -814,7 +814,7 @@ const instructions = struct {
     /// Flag. This operation, combined with ASR, effectively divides multi-byte signed values by two. Combined
     /// with LSR it effectively divides multi-byte unsigned values by two. The Carry Flag can be used to round the
     /// result.
-    inline fn ror(cpu: *Cpu, info: isa.opinfo.d5) !void {
+    inline fn ror(cpu: *CPU, info: isa.opinfo.d5) !void {
         return generic_shift(cpu, info, .{ .msb = .carry });
     }
 
@@ -825,14 +825,14 @@ const instructions = struct {
 
     /// OUT – Store Register to I/O Location
     /// Stores data from register Rr in the Register File to I/O Space (Ports, Timers, Configuration Registers, etc.).
-    inline fn out(cpu: *Cpu, info: isa.opinfo.a6r5) !void {
+    inline fn out(cpu: *CPU, info: isa.opinfo.a6r5) !void {
         // I/O(A) ← Rr
         cpu.io.write(info.a, 0xFF, cpu.regs[info.r.num()]);
     }
 
     /// IN - Load an I/O Location to Register
     /// Loads data from the I/O Space (Ports, Timers, Configuration Registers, etc.) into register Rd in the Register File.
-    inline fn in(cpu: *Cpu, info: isa.opinfo.a6d5) !void {
+    inline fn in(cpu: *CPU, info: isa.opinfo.a6d5) !void {
         // Rd ← I/O(A)
         cpu.regs[info.d.num()] = cpu.io.read(info.a);
     }
@@ -840,14 +840,14 @@ const instructions = struct {
     /// CBI – Clear Bit in I/O Register
     /// Clears a specified bit in an I/O register. This instruction operates on the lower 32 I/O registers –
     /// addresses 0-31.
-    inline fn cbi(cpu: *Cpu, info: isa.opinfo.a5b3) !void {
+    inline fn cbi(cpu: *CPU, info: isa.opinfo.a5b3) !void {
         // I/O(A,b) ← 0
         cpu.io.write(info.a, info.b.mask(), 0x00);
     }
 
     /// SBI – Set Bit in I/O Register
     /// Sets a specified bit in an I/O Register. This instruction operates on the lower 32 I/O Registers – addresses 0-31.
-    inline fn sbi(cpu: *Cpu, info: isa.opinfo.a5b3) !void {
+    inline fn sbi(cpu: *CPU, info: isa.opinfo.a5b3) !void {
         // I/O(A,b) ← 1
         cpu.io.write(info.a, info.b.mask(), 0xFF);
     }
@@ -858,7 +858,7 @@ const instructions = struct {
     /// Conditional relative branch. Tests a single bit in SREG and branches relatively to PC if the bit is cleared.
     /// This instruction branches relatively to PC in either direction (PC - 63 ≤ destination ≤ PC + 64). Parameter
     /// k is the offset from PC and is represented in two’s complement form.
-    inline fn brbc(cpu: *Cpu, info: isa.opinfo.k7s3) !void {
+    inline fn brbc(cpu: *CPU, info: isa.opinfo.k7s3) !void {
         // If SREG(s) = 0 then PC ← PC + k + 1, else PC ← PC + 1
         const pc_offset: i7 = @bitCast(info.k);
         if (!cpu.sreg.read_bit(info.s)) {
@@ -870,7 +870,7 @@ const instructions = struct {
     /// Conditional relative branch. Tests a single bit in SREG and branches relatively to PC if the bit is set. This
     /// instruction branches relatively to PC in either direction (PC - 63 ≤ destination ≤ PC + 64). Parameter k is
     /// the offset from PC and is represented in two’s complement form.
-    inline fn brbs(cpu: *Cpu, bits: isa.opinfo.k7s3) !void {
+    inline fn brbs(cpu: *CPU, bits: isa.opinfo.k7s3) !void {
         // If SREG(s) = 1 then PC ← PC + k + 1, else PC ← PC + 1
 
         const pc_offset: i7 = @bitCast(bits.k);
@@ -882,7 +882,7 @@ const instructions = struct {
     /// SBIC – Skip if Bit in I/O Register is Cleared
     /// This instruction tests a single bit in an I/O Register and skips the next instruction if the bit is cleared. This
     /// instruction operates on the lower 32 I/O Registers – addresses 0-31.
-    inline fn sbic(cpu: *Cpu, info: isa.opinfo.a5b3) !void {
+    inline fn sbic(cpu: *CPU, info: isa.opinfo.a5b3) !void {
         // If I/O(A,b) = 0 then PC ← PC + 2 (or 3) else PC ← PC + 1
         const val = cpu.io.read(info.a);
         if ((val & info.b.mask()) == 0) {
@@ -893,7 +893,7 @@ const instructions = struct {
     /// SBIS – Skip if Bit in I/O Register is Set
     /// This instruction tests a single bit in an I/O Register and skips the next instruction if the bit is set. This
     /// instruction operates on the lower 32 I/O Registers – addresses 0-31.
-    inline fn sbis(cpu: *Cpu, info: isa.opinfo.a5b3) !void {
+    inline fn sbis(cpu: *CPU, info: isa.opinfo.a5b3) !void {
         // If I/O(A,b) = 1 then PC ← PC + 2 (or 3) else PC ← PC + 1
         const val = cpu.io.read(info.a);
         if ((val & info.b.mask()) != 0) {
@@ -903,7 +903,7 @@ const instructions = struct {
 
     /// SBRC – Skip if Bit in Register is Cleared
     /// This instruction tests a single bit in a register and skips the next instruction if the bit is cleared.
-    inline fn sbrc(cpu: *Cpu, info: isa.opinfo.b3r5) !void {
+    inline fn sbrc(cpu: *CPU, info: isa.opinfo.b3r5) !void {
         // If Rr(b) = 0 then PC ← PC + 2 (or 3) else PC ← PC + 1
         const val = cpu.regs[info.r.num()];
         if ((val & info.b.mask()) == 0) {
@@ -913,7 +913,7 @@ const instructions = struct {
 
     /// SBRS – Skip if Bit in Register is Set
     /// This instruction tests a single bit in a register and skips the next instruction if the bit is set.
-    inline fn sbrs(cpu: *Cpu, info: isa.opinfo.b3r5) !void {
+    inline fn sbrs(cpu: *CPU, info: isa.opinfo.b3r5) !void {
         // If Rr(b) = 1 then PC ← PC + 2 (or 3) else PC ← PC + 1
         const val = cpu.regs[info.r.num()];
         if ((val & info.b.mask()) != 0) {
@@ -922,7 +922,7 @@ const instructions = struct {
     }
 
     /// This instruction performs a compare between two registers Rd and Rr, and skips the next instruction if Rd = Rr.
-    inline fn cpse(cpu: *Cpu, info: isa.opinfo.d5r5) !void {
+    inline fn cpse(cpu: *CPU, info: isa.opinfo.d5r5) !void {
         // If Rd = Rr then PC ← PC + 2 (or 3) else PC ← PC + 1
 
         const Rd = cpu.regs[info.d.num()];
@@ -939,7 +939,7 @@ const instructions = struct {
     /// This instruction is not available in all devices. Refer to the device specific instruction set summary.
     ///
     /// NOTE: 32 bit instruction!
-    inline fn jmp(cpu: *Cpu, info: isa.opinfo.k6) !void {
+    inline fn jmp(cpu: *CPU, info: isa.opinfo.k6) !void {
         // PC ← k
         const ext = try cpu.fetch_code();
         cpu.pc = (@as(u24, info.k) << 16) | ext;
@@ -949,7 +949,7 @@ const instructions = struct {
     /// Relative jump to an address within PC - 2K +1 and PC + 2K (words). For AVR microcontrollers with
     /// Program memory not exceeding 4K words (8KB) this instruction can address the entire memory from
     /// every address location. See also JMP.
-    inline fn rjmp(cpu: *Cpu, bits: isa.opinfo.k12) !void {
+    inline fn rjmp(cpu: *CPU, bits: isa.opinfo.k12) !void {
         const offset = @as(i12, @bitCast(bits.k));
         // Detect infinite loop pattern (rjmp .-2, which is rjmp with k=-1)
         // This is commonly used in __stop_program after main returns
@@ -965,7 +965,7 @@ const instructions = struct {
     /// after the RCALL) is stored onto the Stack. See also CALL. For AVR microcontrollers with Program
     /// memory not exceeding 4K words (8KB) this instruction can address the entire memory from every
     /// address location. The Stack Pointer uses a post-decrement scheme during RCALL.
-    inline fn rcall(cpu: *Cpu, info: isa.opinfo.k12) !void {
+    inline fn rcall(cpu: *CPU, info: isa.opinfo.k12) !void {
         // PC ← PC + k + 1
         try cpu.push_code_loc(cpu.pc); // PC already points to the next instruction
         try rjmp(cpu, info);
@@ -974,7 +974,7 @@ const instructions = struct {
     /// RET – Return from Subroutine
     /// Returns from subroutine. The return address is loaded from the STACK. The Stack Pointer uses a pre-
     /// increment scheme during RET.
-    inline fn ret(cpu: *Cpu) !void {
+    inline fn ret(cpu: *CPU) !void {
         // PC(15:0) ← STACK Devices with 16-bit PC, 128KB Program memory maximum.
         // PC(21:0) ← STACK Devices with 22-bit PC, 8MB Program memory maximum.
         cpu.pc = try cpu.pop_code_loc();
@@ -985,7 +985,7 @@ const instructions = struct {
     /// Note that the Status Register is not automatically stored when entering an interrupt routine, and it is not
     /// restored when returning from an interrupt routine. This must be handled by the application program. The
     /// Stack Pointer uses a pre-increment scheme during RETI.
-    inline fn reti(cpu: *Cpu) !void {
+    inline fn reti(cpu: *CPU) !void {
         // PC(15:0) ← STACK Devices with 16-bit PC, 128KB Program memory maximum.
         // PC(21:0) ← STACK Devices with 22-bit PC, 8MB Program memory maximum.
         cpu.pc = try cpu.pop_code_loc();
@@ -999,7 +999,7 @@ const instructions = struct {
     /// This instruction is not available in all devices. Refer to the device specific instruction set summary.
     ///
     /// NOTE: 32 bit instruction!
-    inline fn call(cpu: *Cpu, info: isa.opinfo.k6) !void {
+    inline fn call(cpu: *CPU, info: isa.opinfo.k6) !void {
         const ext = try cpu.fetch_code();
         try cpu.push_code_loc(cpu.pc); // PC already points to the next instruction
         cpu.pc = (@as(u24, info.k) << 16) | ext;
@@ -1011,7 +1011,7 @@ const instructions = struct {
     /// scheme during CALL.
     ///
     /// This instruction is not available in all devices. Refer to the device specific instruction set summary.
-    inline fn icall(cpu: *Cpu) !void {
+    inline fn icall(cpu: *CPU) !void {
         // PC(15:0) ← Z(15:0)
         // PC(21:16) ← 0
         try cpu.push_code_loc(cpu.pc); // PC already points to the next instruction
@@ -1023,7 +1023,7 @@ const instructions = struct {
     /// pointer Register is 16 bits wide and allows jump within the lowest 64K words (128KB) section of Program
     /// memory.
     /// This instruction is not available in all devices. Refer to the device specific instruction set summary.
-    inline fn ijmp(cpu: *Cpu) !void {
+    inline fn ijmp(cpu: *CPU) !void {
         // PC(15:0) ← Z(15:0)
         // PC(21:16) ← 0
         cpu.pc = cpu.read_wide_reg(.z, .raw);
@@ -1034,7 +1034,7 @@ const instructions = struct {
     /// Register in the I/O space. This instruction allows for indirect calls to the entire 4M (words) Program
     /// memory space. See also ICALL. The Stack Pointer uses a post-decrement scheme during EICALL.
     /// This instruction is not available in all devices. Refer to the device specific instruction set summary.
-    inline fn eicall(cpu: *Cpu) !void {
+    inline fn eicall(cpu: *CPU) !void {
         // PC(15:0) ← Z(15:0)
         // PC(21:16) ← EIND
         try cpu.push_code_loc(cpu.pc); // PC already points to the next instruction
@@ -1046,7 +1046,7 @@ const instructions = struct {
     /// EIND Register in the I/O space. This instruction allows for indirect jumps to the entire 4M (words)
     /// Program memory space. See also IJMP.
     /// This instruction is not available in all devices. Refer to the device specific instruction set summary.
-    inline fn eijmp(cpu: *Cpu) !void {
+    inline fn eijmp(cpu: *CPU) !void {
         // PC(15:0) ← Z(15:0)
         // PC(21:16) ← EIND
         cpu.pc = cpu.read_wide_reg(.z, .eind);
@@ -1057,7 +1057,7 @@ const instructions = struct {
     /// This instruction performs a compare between two registers Rd and Rr.
     /// None of the registers are changed.
     /// All conditional branches can be used after this instruction.
-    inline fn cp(cpu: *Cpu, info: isa.opinfo.d5r5) !void {
+    inline fn cp(cpu: *CPU, info: isa.opinfo.d5r5) !void {
         // (1) Rd - Rr
         return generic_sub_cp(cpu, info.d, cpu.regs[info.r.num()], SubCpConfig.cp);
     }
@@ -1066,7 +1066,7 @@ const instructions = struct {
     /// previous carry.
     /// None of the registers are changed.
     /// All conditional branches can be used after this instruction.
-    inline fn cpc(cpu: *Cpu, info: isa.opinfo.d5r5) !void {
+    inline fn cpc(cpu: *CPU, info: isa.opinfo.d5r5) !void {
         // (1) Rd - Rr - C
         return generic_sub_cp(cpu, info.d, cpu.regs[info.r.num()], SubCpConfig.cpc);
     }
@@ -1074,7 +1074,7 @@ const instructions = struct {
     /// This instruction performs a compare between register Rd and a constant.
     /// The register is not changed.
     /// All conditional branches can be used after this instruction.
-    inline fn cpi(cpu: *Cpu, info: isa.opinfo.d4k8) !void {
+    inline fn cpi(cpu: *CPU, info: isa.opinfo.d4k8) !void {
         // (1) Rd - K
         return generic_sub_cp(cpu, info.d.reg(), info.k, SubCpConfig.cp);
     }
@@ -1083,7 +1083,7 @@ const instructions = struct {
 
     /// LDI – Load Immediate
     /// Loads an 8-bit constant directly to register 16 to 31.
-    inline fn ldi(cpu: *Cpu, bits: isa.opinfo.d4k8) !void {
+    inline fn ldi(cpu: *CPU, bits: isa.opinfo.d4k8) !void {
         // Rd ← K
         cpu.regs[bits.d.num()] = bits.k;
     }
@@ -1095,7 +1095,7 @@ const instructions = struct {
     /// 64KB data space, the RAMPZ in register in the I/O area has to be changed.
     /// The Z-pointer Register is left unchanged by the operation. This instruction is especially suited for writing/
     /// reading status bits stored in SRAM.
-    inline fn xch(cpu: *Cpu, info: isa.opinfo.r5) !void {
+    inline fn xch(cpu: *CPU, info: isa.opinfo.r5) !void {
         // (Z) ← Rd, Rd ← (Z)
         const z = cpu.read_wide_reg(.z, .ramp);
 
@@ -1114,7 +1114,7 @@ const instructions = struct {
     /// status bits stored in SRAM.
     ///
     /// (Z) ← ($FF – Rd) • (Z), Rd ← (Z)
-    inline fn lac(cpu: *Cpu, info: isa.opinfo.r5) !void {
+    inline fn lac(cpu: *CPU, info: isa.opinfo.r5) !void {
         // (Z) ← ($FF – Rd) • (Z), Rd ← (Z)
         const z = cpu.read_wide_reg(.z, .ramp);
 
@@ -1133,7 +1133,7 @@ const instructions = struct {
     /// 64KB data space, the RAMPZ in register in the I/O area has to be changed.
     /// The Z-pointer Register is left unchanged by the operation. This instruction is especially suited for setting
     /// status bits stored in SRAM.
-    inline fn las(cpu: *Cpu, info: isa.opinfo.r5) !void {
+    inline fn las(cpu: *CPU, info: isa.opinfo.r5) !void {
         // (Z) ← Rd v (Z), Rd ← (Z)
         const z = cpu.read_wide_reg(.z, .ramp);
 
@@ -1151,7 +1151,7 @@ const instructions = struct {
     /// 64KB data space, the RAMPZ in register in the I/O area has to be changed.
     /// The Z-pointer Register is left unchanged by the operation. This instruction is especially suited for
     /// changing status bits stored in SRAM.
-    inline fn lat(cpu: *Cpu, info: isa.opinfo.r5) !void {
+    inline fn lat(cpu: *CPU, info: isa.opinfo.r5) !void {
         // (Z) ← Rd ⊕ (Z), Rd ← (Z)
         const z = cpu.read_wide_reg(.z, .ramp);
 
@@ -1173,7 +1173,7 @@ const instructions = struct {
     /// This instruction is not available in all devices. Refer to the device specific instruction set summary.
     ///
     /// NOTE: 32 bit instruction!
-    inline fn lds(cpu: *Cpu, info: isa.opinfo.d5) !void {
+    inline fn lds(cpu: *CPU, info: isa.opinfo.d5) !void {
         // Rd ← (k)
         const addr = cpu.extend_direct_address(try cpu.fetch_code());
         cpu.regs[info.d.num()] = try cpu.data.read(addr);
@@ -1185,7 +1185,7 @@ const instructions = struct {
         wb: IndexRegWriteMode,
         rd: IndexRegReadMode,
     };
-    inline fn compute_and_mutate_index(cpu: *Cpu, comptime wr: WideReg, q: u6, comptime config: IndexOpConfig) u24 {
+    inline fn compute_and_mutate_index(cpu: *CPU, comptime wr: WideReg, q: u6, comptime config: IndexOpConfig) u24 {
         const raw = cpu.read_wide_reg(wr, config.rd);
         const address = switch (config.op) {
             .none => raw,
@@ -1203,7 +1203,7 @@ const instructions = struct {
         return address;
     }
 
-    inline fn generic_indexed_load(cpu: *Cpu, comptime wr: WideReg, d: isa.Register, q: u6, comptime mode: IndexOpMode) !void {
+    inline fn generic_indexed_load(cpu: *CPU, comptime wr: WideReg, d: isa.Register, q: u6, comptime mode: IndexOpMode) !void {
         const address = compute_and_mutate_index(cpu, wr, q, .{
             .op = mode,
             .rd = .ramp,
@@ -1213,19 +1213,19 @@ const instructions = struct {
     }
 
     /// LD – Load Indirect from Data Space to Register using Index X
-    inline fn ldx_i(cpu: *Cpu, info: isa.opinfo.d5) !void {
+    inline fn ldx_i(cpu: *CPU, info: isa.opinfo.d5) !void {
         // Rd ← (X)
         try generic_indexed_load(cpu, .x, info.d, 0, .none);
     }
 
     /// LD – Load Indirect from Data Space to Register using Index X
-    inline fn ldx_ii(cpu: *Cpu, info: isa.opinfo.d5) !void {
+    inline fn ldx_ii(cpu: *CPU, info: isa.opinfo.d5) !void {
         // Rd ← (X) X ← X + 1
         try generic_indexed_load(cpu, .x, info.d, 0, .post_incr);
     }
 
     /// LD – Load Indirect from Data Space to Register using Index X
-    inline fn ldx_iii(cpu: *Cpu, info: isa.opinfo.d5) !void {
+    inline fn ldx_iii(cpu: *CPU, info: isa.opinfo.d5) !void {
         // X ← X - 1 Rd ← (X)
         try generic_indexed_load(cpu, .x, info.d, 0, .pre_decr);
     }
@@ -1233,19 +1233,19 @@ const instructions = struct {
     // ldy_i is equivalent to ldy_iv with q=0
 
     /// LD (LDD) – Load Indirect from Data Space to Register using Index Y
-    inline fn ldy_ii(cpu: *Cpu, info: isa.opinfo.d5) !void {
+    inline fn ldy_ii(cpu: *CPU, info: isa.opinfo.d5) !void {
         // Rd ← (Y), Y ← Y + 1
         try generic_indexed_load(cpu, .y, info.d, 0, .post_incr);
     }
 
     /// LD (LDD) – Load Indirect from Data Space to Register using Index Y
-    inline fn ldy_iii(cpu: *Cpu, info: isa.opinfo.d5) !void {
+    inline fn ldy_iii(cpu: *CPU, info: isa.opinfo.d5) !void {
         // Y ← Y - 1, Rd ← (Y)
         try generic_indexed_load(cpu, .y, info.d, 0, .pre_decr);
     }
 
     /// LD (LDD) – Load Indirect from Data Space to Register using Index Y
-    inline fn ldy_iv(cpu: *Cpu, info: isa.opinfo.d5q6) !void {
+    inline fn ldy_iv(cpu: *CPU, info: isa.opinfo.d5q6) !void {
         // Rd ← (Y+q)
         try generic_indexed_load(cpu, .y, info.d, info.q, .displace);
     }
@@ -1253,19 +1253,19 @@ const instructions = struct {
     // ldz_i is equivalent to ldz_iv with q=0
 
     /// LD (LDD) – Load Indirect From Data Space to Register using Index Z
-    inline fn ldz_ii(cpu: *Cpu, info: isa.opinfo.d5) !void {
+    inline fn ldz_ii(cpu: *CPU, info: isa.opinfo.d5) !void {
         // Rd ← (Z), Z ← Z + 1
         try generic_indexed_load(cpu, .z, info.d, 0, .post_incr);
     }
 
     /// LD (LDD) – Load Indirect From Data Space to Register using Index Z
-    inline fn ldz_iii(cpu: *Cpu, info: isa.opinfo.d5) !void {
+    inline fn ldz_iii(cpu: *CPU, info: isa.opinfo.d5) !void {
         // Z ← Z - 1, Rd ← (Z)
         try generic_indexed_load(cpu, .z, info.d, 0, .pre_decr);
     }
 
     /// LD (LDD) – Load Indirect From Data Space to Register using Index Z
-    inline fn ldz_iv(cpu: *Cpu, info: isa.opinfo.d5q6) !void {
+    inline fn ldz_iv(cpu: *CPU, info: isa.opinfo.d5q6) !void {
         // Rd ← (Z+q)
         try generic_indexed_load(cpu, .z, info.d, info.q, .displace);
     }
@@ -1300,7 +1300,7 @@ const instructions = struct {
     /// The result of these combinations is undefined:
     /// ELPM r30, Z+
     /// ELPM r31, Z+
-    inline fn generic_lpm(cpu: *Cpu, d: isa.Register, mode: IndexOpMode, size: enum { regular, extended }) !void {
+    inline fn generic_lpm(cpu: *CPU, d: isa.Register, mode: IndexOpMode, size: enum { regular, extended }) !void {
         const addr = compute_and_mutate_index(cpu, .z, 0, .{
             .op = mode,
             .wb = switch (size) {
@@ -1319,32 +1319,32 @@ const instructions = struct {
             @truncate(word >> 0);
     }
 
-    inline fn lpm_i(cpu: *Cpu) !void {
+    inline fn lpm_i(cpu: *CPU) !void {
         // R0 ← (Z)
         try generic_lpm(cpu, .r0, .none, .regular);
     }
 
-    inline fn lpm_ii(cpu: *Cpu, info: isa.opinfo.d5) !void {
+    inline fn lpm_ii(cpu: *CPU, info: isa.opinfo.d5) !void {
         // Rd ← (Z)
         try generic_lpm(cpu, info.d, .none, .regular);
     }
 
-    inline fn lpm_iii(cpu: *Cpu, info: isa.opinfo.d5) !void {
+    inline fn lpm_iii(cpu: *CPU, info: isa.opinfo.d5) !void {
         // Rd ← (Z) Z ← Z + 1
         try generic_lpm(cpu, info.d, .post_incr, .regular);
     }
 
-    inline fn elpm_i(cpu: *Cpu) !void {
+    inline fn elpm_i(cpu: *CPU) !void {
         // R0 ← (RAMPZ:Z)
         try generic_lpm(cpu, .r0, .none, .extended);
     }
 
-    inline fn elpm_ii(cpu: *Cpu, info: isa.opinfo.d5) !void {
+    inline fn elpm_ii(cpu: *CPU, info: isa.opinfo.d5) !void {
         // Rd ← (RAMPZ:Z)
         try generic_lpm(cpu, info.d, .none, .extended);
     }
 
-    inline fn elpm_iii(cpu: *Cpu, info: isa.opinfo.d5) !void {
+    inline fn elpm_iii(cpu: *CPU, info: isa.opinfo.d5) !void {
         // Rd ← (RAMPZ:Z), (RAMPZ:Z) ← (RAMPZ:Z) + 1
         try generic_lpm(cpu, info.d, .post_incr, .extended);
     }
@@ -1353,14 +1353,14 @@ const instructions = struct {
     /// This instruction loads register Rd with a byte from the STACK. The Stack Pointer is pre-incremented by 1
     /// before the POP.
     /// This instruction is not available in all devices. Refer to the device specific instruction set summary.
-    inline fn pop(cpu: *Cpu, info: isa.opinfo.d5) !void {
+    inline fn pop(cpu: *CPU, info: isa.opinfo.d5) !void {
         // Rd ← STACK
         cpu.regs[info.d.num()] = try cpu.pop();
     }
 
     // Stores:
 
-    inline fn generic_indexed_store(cpu: *Cpu, comptime wr: WideReg, r: isa.Register, q: u6, comptime mode: IndexOpMode) !void {
+    inline fn generic_indexed_store(cpu: *CPU, comptime wr: WideReg, r: isa.Register, q: u6, comptime mode: IndexOpMode) !void {
         const address = compute_and_mutate_index(cpu, wr, q, .{
             .op = mode,
             .rd = .ramp,
@@ -1370,19 +1370,19 @@ const instructions = struct {
     }
 
     /// ST – Store Indirect From Register to Data Space using Index X
-    inline fn stx_i(cpu: *Cpu, info: isa.opinfo.r5) !void {
+    inline fn stx_i(cpu: *CPU, info: isa.opinfo.r5) !void {
         // (X) ← Rr
         try generic_indexed_store(cpu, .x, info.r, 0, .none);
     }
 
     /// ST – Store Indirect From Register to Data Space using Index X
-    inline fn stx_ii(cpu: *Cpu, info: isa.opinfo.r5) !void {
+    inline fn stx_ii(cpu: *CPU, info: isa.opinfo.r5) !void {
         // (X) ← Rr, X ← X+1
         try generic_indexed_store(cpu, .x, info.r, 0, .post_incr);
     }
 
     /// ST – Store Indirect From Register to Data Space using Index X
-    inline fn stx_iii(cpu: *Cpu, info: isa.opinfo.r5) !void {
+    inline fn stx_iii(cpu: *CPU, info: isa.opinfo.r5) !void {
         // (iii) X ← X - 1, (X) ← Rr
         try generic_indexed_store(cpu, .x, info.r, 0, .pre_decr);
     }
@@ -1390,19 +1390,19 @@ const instructions = struct {
     // sty_i is sty_iv with q=0
 
     /// ST (STD) – Store Indirect From Register to Data Space using Index Y
-    inline fn sty_ii(cpu: *Cpu, info: isa.opinfo.r5) !void {
+    inline fn sty_ii(cpu: *CPU, info: isa.opinfo.r5) !void {
         // (Y) ← Rr, Y ← Y+1
         try generic_indexed_store(cpu, .y, info.r, 0, .post_incr);
     }
 
     /// ST (STD) – Store Indirect From Register to Data Space using Index Y
-    inline fn sty_iii(cpu: *Cpu, info: isa.opinfo.r5) !void {
+    inline fn sty_iii(cpu: *CPU, info: isa.opinfo.r5) !void {
         // (iii) Y ← Y - 1, (Y) ← Rr
         try generic_indexed_store(cpu, .y, info.r, 0, .pre_decr);
     }
 
     /// ST (STD) – Store Indirect From Register to Data Space using Index Y
-    inline fn sty_iv(cpu: *Cpu, info: isa.opinfo.q6r5) !void {
+    inline fn sty_iv(cpu: *CPU, info: isa.opinfo.q6r5) !void {
         // (iv) (Y+q) ← Rr
         try generic_indexed_store(cpu, .y, info.r, info.q, .displace);
     }
@@ -1410,19 +1410,19 @@ const instructions = struct {
     // stz_i is stz_iv with q=0
 
     /// ST (STD) – Store Indirect From Register to Data Space using Index Z
-    inline fn stz_ii(cpu: *Cpu, info: isa.opinfo.r5) !void {
+    inline fn stz_ii(cpu: *CPU, info: isa.opinfo.r5) !void {
         // (Z) ← Rr, Z ← Z+1
         try generic_indexed_store(cpu, .z, info.r, 0, .post_incr);
     }
 
     /// ST (STD) – Store Indirect From Register to Data Space using Index Z
-    inline fn stz_iii(cpu: *Cpu, info: isa.opinfo.r5) !void {
+    inline fn stz_iii(cpu: *CPU, info: isa.opinfo.r5) !void {
         // (iii) Z ← Z - 1, (Z) ← Rr
         try generic_indexed_store(cpu, .z, info.r, 0, .pre_decr);
     }
 
     /// ST (STD) – Store Indirect From Register to Data Space using Index Z
-    inline fn stz_iv(cpu: *Cpu, info: isa.opinfo.q6r5) !void {
+    inline fn stz_iv(cpu: *CPU, info: isa.opinfo.q6r5) !void {
         // (iv) (Z+q) ← Rr
         try generic_indexed_store(cpu, .z, info.r, info.q, .displace);
     }
@@ -1443,7 +1443,7 @@ const instructions = struct {
     /// **NOTE:** 1. R1 determines the instruction high byte, and R0 determines the instruction low byte.
     ///
     ///! TODO! (implement much later, we don't really need it for emulating everything except bootloaders)
-    inline fn spm_i(cpu: *Cpu) !void {
+    inline fn spm_i(cpu: *CPU) !void {
         _ = cpu;
         @panic("spm (i) is not supported.");
     }
@@ -1461,7 +1461,7 @@ const instructions = struct {
     /// **NOTE:** 1. R1 determines the instruction high byte, and R0 determines the instruction low byte.
     ///
     ///! TODO! (implement much later, we don't really need it for emulating everything except bootloaders)
-    inline fn spm_ii(cpu: *Cpu) !void {
+    inline fn spm_ii(cpu: *CPU) !void {
         _ = cpu;
         @panic("spm #2 is not supported.");
     }
@@ -1478,7 +1478,7 @@ const instructions = struct {
     /// This instruction is not available in all devices. Refer to the device specific instruction set summary.
     ///
     /// NOTE: 32 bit instruction!
-    inline fn sts(cpu: *Cpu, info: isa.opinfo.d5) !void {
+    inline fn sts(cpu: *CPU, info: isa.opinfo.d5) !void {
         // (k) ← Rr
         const addr = cpu.extend_direct_address(try cpu.fetch_code());
         try cpu.data.write(addr, cpu.regs[info.d.num()]);
@@ -1488,7 +1488,7 @@ const instructions = struct {
     /// This instruction stores the contents of register Rr on the STACK. The Stack Pointer is post-decremented
     /// by 1 after the PUSH.
     /// This instruction is not available in all devices. Refer to the device specific instruction set summary.
-    inline fn push(cpu: *Cpu, info: isa.opinfo.d5) !void {
+    inline fn push(cpu: *CPU, info: isa.opinfo.d5) !void {
         // STACK ← Rr
         try cpu.push(cpu.regs[info.d.num()]);
     }
@@ -1497,28 +1497,28 @@ const instructions = struct {
 
     /// BCLR – Bit Clear in SREG
     /// Clears a single Flag in SREG.
-    inline fn bclr(cpu: *Cpu, info: isa.opinfo.s3) !void {
+    inline fn bclr(cpu: *CPU, info: isa.opinfo.s3) !void {
         // SREG(s) ← 0
         cpu.sreg.write_bit(info.s, false);
     }
 
     /// BSET – Bit Set in SREG
     /// Sets a single Flag or bit in SREG.
-    inline fn bset(cpu: *Cpu, info: isa.opinfo.s3) !void {
+    inline fn bset(cpu: *CPU, info: isa.opinfo.s3) !void {
         // SREG(s) ← 1
         cpu.sreg.write_bit(info.s, true);
     }
 
     /// BLD – Bit Load from the T Flag in SREG to a Bit in Register
     /// Copies the T Flag in the SREG (Status Register) to bit b in register Rd.
-    inline fn bld(cpu: *Cpu, info: isa.opinfo.b3d5) !void {
+    inline fn bld(cpu: *CPU, info: isa.opinfo.b3d5) !void {
         // Rd(b) ← T
         change_bit(&cpu.regs[info.d.num()], info.b.num(), cpu.sreg.t);
     }
 
     /// BST – Bit Store from Bit in Register to T Flag in SREG
     /// Stores bit b from Rd to the T Flag in SREG (Status Register).
-    inline fn bst(cpu: *Cpu, info: isa.opinfo.b3d5) !void {
+    inline fn bst(cpu: *CPU, info: isa.opinfo.b3d5) !void {
         // T ← Rd(b)
         cpu.sreg.t = (cpu.regs[info.d.num()] & info.b.mask()) != 0;
     }
@@ -1532,7 +1532,7 @@ const instructions = struct {
     /// If any Lock bits are set, or either the JTAGEN or OCDEN Fuses are unprogrammed, the CPU will treat
     /// the BREAK instruction as a NOP and will not enter the Stopped mode.
     /// This instruction is not available in all devices. Refer to the device specific instruction set summary.
-    inline fn @"break"(cpu: *Cpu) !void {
+    inline fn @"break"(cpu: *CPU) !void {
         // On-chip Debug system break.
         cpu.instr_effect = .breakpoint;
     }
@@ -1554,7 +1554,7 @@ const instructions = struct {
     /// does not affect the result in the final ciphertext or plaintext, but reduces the execution time.
     ///
     /// TODO! (Not necessarily required for implementation, very weird use case)
-    inline fn des(cpu: *Cpu, info: isa.opinfo.k4) !void {
+    inline fn des(cpu: *CPU, info: isa.opinfo.k4) !void {
         _ = cpu;
         _ = info;
         @panic("TODO: Implement DES instruction!");
@@ -1562,13 +1562,13 @@ const instructions = struct {
 
     /// NOP – No Operation
     /// This instruction performs a single cycle No Operation.
-    inline fn nop(cpu: *Cpu) !void {
+    inline fn nop(cpu: *CPU) !void {
         _ = cpu;
     }
 
     /// SLEEP
     /// This instruction sets the circuit in sleep mode defined by the MCU Control Register.
-    inline fn sleep(cpu: *Cpu) !void {
+    inline fn sleep(cpu: *CPU) !void {
         // Refer to the device documentation for detailed description of SLEEP usage.
         cpu.instr_effect = .sleep;
     }
@@ -1576,7 +1576,7 @@ const instructions = struct {
     /// WDR – Watchdog Reset
     /// This instruction resets the Watchdog Timer. This instruction must be executed within a limited time given
     /// by the WD prescaler. See the Watchdog Timer hardware specification.
-    inline fn wdr(cpu: *Cpu) !void {
+    inline fn wdr(cpu: *CPU) !void {
         // WD timer restart.
         cpu.instr_effect = .watchdog_reset;
     }
@@ -1671,7 +1671,7 @@ inline fn change_bit(dst: *u8, bit: u3, val: bool) void {
     }
 }
 
-pub const SpecialIoRegisters = struct {
+pub const Special_IO_Registers = struct {
     /// Register concatenated with the X-registers enabling indirect addressing of the whole data
     /// space on MCUs with more than 64KB data space, and constant data fetch on MCUs with more than
     /// 64KB program space.
@@ -1701,21 +1701,21 @@ pub const SpecialIoRegisters = struct {
     sreg: IO.Address,
 };
 
-fn extend_direct_address(cpu: *Cpu, value: u16) u24 {
+fn extend_direct_address(cpu: *CPU, value: u16) u24 {
     return value | if (cpu.sio.ramp_d) |ramp_d|
         @as(u24, cpu.io.read(ramp_d)) << 16
     else
         0;
 }
 
-fn get_sp(cpu: *Cpu) u16 {
+fn get_sp(cpu: *CPU) u16 {
     const lo = cpu.io.read(cpu.sio.sp_l);
     const hi = cpu.io.read(cpu.sio.sp_h);
 
     return (@as(u16, hi) << 8) | lo;
 }
 
-fn set_sp(cpu: *Cpu, value: u16) void {
+fn set_sp(cpu: *CPU, value: u16) void {
     const lo: u8 = @truncate(value >> 0);
     const hi: u8 = @truncate(value >> 8);
     cpu.io.write(cpu.sio.sp_l, 0xFF, lo);
@@ -1777,7 +1777,7 @@ fn format_instruction(inst: isa.Instruction, writer: *std.Io.Writer) !void {
     }
 }
 
-test "Cpu: invalid instruction decode returns InvalidInstruction" {
+test "CPU: invalid instruction decode returns InvalidInstruction" {
     const testing = std.testing;
 
     // Create flash with invalid instruction data
@@ -1795,7 +1795,7 @@ test "Cpu: invalid instruction decode returns InvalidInstruction" {
     const data_bus = sram_storage.bus();
 
     // Create CPU with minimal configuration
-    var cpu = Cpu{
+    var cpu = CPU{
         .code_model = .code16,
         .instruction_set = .avr2,
         .sio = .{
@@ -1810,7 +1810,7 @@ test "Cpu: invalid instruction decode returns InvalidInstruction" {
         },
         .flash = flash,
         .data = data_bus,
-        .io = bus.IOBus{
+        .io = bus.IO_Bus{
             .ctx = @constCast(&io),
             .vtable = @constCast(&io.vtable),
         },

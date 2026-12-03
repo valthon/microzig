@@ -1,14 +1,14 @@
 const std = @import("std");
 const microzig = @import("microzig");
 const peripherals = microzig.chip.peripherals;
-const SPI0_reg = peripherals.SPI0;
-const SPI1_reg = peripherals.SPI1;
+const spi0_reg = peripherals.SPI0;
+const spi1_reg = peripherals.SPI1;
 
 const clocks = @import("clocks.zig");
 const dma = @import("dma.zig");
 const hw = @import("hw.zig");
 
-const SpiRegs = microzig.chip.types.peripherals.SPI0;
+const SPI_Regs = microzig.chip.types.peripherals.SPI0;
 
 pub const FrameFormat = union(enum) {
     pub const Motorola = struct {
@@ -84,10 +84,10 @@ pub const ConfigError = error{
 pub const SPI = enum(u1) {
     _,
 
-    pub inline fn get_regs(spi: SPI) *volatile SpiRegs {
+    pub inline fn get_regs(spi: SPI) *volatile SPI_Regs {
         return switch (@backingInt(spi)) {
-            0 => SPI0_reg,
-            1 => SPI1_reg,
+            0 => spi0_reg,
+            1 => spi1_reg,
         };
     }
 

@@ -9,7 +9,7 @@ pub fn panic(message: []const u8, _: ?*std.lang.StackTrace, _: ?usize) noreturn 
 
 pub const std_options = microzig.std_options(.{
     .log_level = .debug,
-    .logFn = mspm0.Uart.log,
+    .logFn = mspm0.UART.log,
 });
 
 comptime {
@@ -22,11 +22,11 @@ pub fn main() void {
     { // init logger
         const uart_tx = mspm0.gpio.num(.gpioa, 27);
         uart_tx.set_function(5);
-        const uart = mspm0.Uart.num(0);
+        const uart = mspm0.UART.num(0);
         uart.configure(.{
             .clk = .{ .div = .from_float(3.0) },
         });
-        mspm0.Uart.init_logger(uart);
+        mspm0.UART.init_logger(uart);
     }
 
     const led = mspm0.gpio.num(.gpioa, 22);

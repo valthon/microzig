@@ -69,7 +69,7 @@ const ISTR_SUSP: u16 = 1 << 11;
 const ISTR_ERR: u16 = 1 << 13;
 const ISTR_PMAOVR: u16 = 1 << 14;
 
-const EpType = enum(u2) { bulk = 0, control = 1, iso = 2, interrupt = 3 };
+const EP_Type = enum(u2) { bulk = 0, control = 1, iso = 2, interrupt = 3 };
 const Stat = enum(u2) { disabled = 0b00, stall = 0b01, nak = 0b10, valid = 0b11 };
 
 /// ISTR helper (field names differ between chips: RST vs RESET)
@@ -166,7 +166,7 @@ const Epr = struct {
     }
 
     /// Configure an endpoint: set EA, EP_TYPE, clear toggles, set initial status.
-    fn configure(ep: u4, ep_type: EpType, s_tx: Stat, s_rx: Stat) void {
+    fn configure(ep: u4, ep_type: EP_Type, s_tx: Stat, s_rx: Stat) void {
         // First write: set EA, EP_TYPE, clear everything else
         const base: u16 = (@as(u16, ep) & ea_mask) | (@as(u16, @backingInt(ep_type)) << 9) | ctr_tx | ctr_rx;
         write(ep, base);
@@ -683,7 +683,7 @@ pub fn Polled(comptime setup: Setup, comptime cfg: Config) type {
                 }
 
                 // Determine EP type
-                const ep_type: EpType = switch (desc.attributes.transfer_type) {
+                const ep_type: EP_Type = switch (desc.attributes.transfer_type) {
                     .Control => .control,
                     .Isochronous => .iso,
                     .Bulk => .bulk,

@@ -48,7 +48,7 @@ var guarded_rx: [10008]u8 align(4) = undefined;
 var out: [3]gdma.Descriptor = undefined;
 var input: [3]gdma.Descriptor = undefined;
 
-const TestError = hal.spi.SPI.DmaError || error{ EchoMismatch, GuardCorruption, TimingOutOfRange, DependencyFailed };
+const TestError = hal.spi.SPI.DMA_Error || error{ EchoMismatch, GuardCorruption, TimingOutOfRange, DependencyFailed };
 const Result = struct {
     elapsed_us: u64 = 0,
     failure: ?TestError = null,

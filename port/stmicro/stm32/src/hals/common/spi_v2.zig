@@ -214,7 +214,7 @@ test "blocking SPI transfers toggle a supplied GPIO only in software NSS mode" {
             }
         };
     };
-    const FakeGPIO = struct {
+    const Fake_GPIO = struct {
         writes: [2]Digital_IO.State = undefined,
         count: usize = 0,
 
@@ -234,8 +234,8 @@ test "blocking SPI transfers toggle a supplied GPIO only in software NSS mode" {
 
     for ([_]u1{ 0, 1 }) |ssm| {
         const expected: []const Digital_IO.State = if (ssm == 1) &.{ .low, .high } else &.{};
-        var gpio: FakeGPIO = .{};
-        var pin: Digital_IO = .{ .ptr = &gpio, .vtable = &FakeGPIO.vtable };
+        var gpio: Fake_GPIO = .{};
+        var pin: Digital_IO = .{ .ptr = &gpio, .vtable = &Fake_GPIO.vtable };
         var regs: Peripheral = .{ .SR = .{ .rx_after = std.math.maxInt(usize) } };
         regs.CR1.modify(.{ .SSM = ssm });
         const spi: Spi(Peripheral) = .{ .instance = undefined, .spi = &regs, .nss = &pin };

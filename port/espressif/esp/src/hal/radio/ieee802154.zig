@@ -228,7 +228,7 @@ pub const Radio = struct {
             }
             self.receiving = false;
         }
-        var io: RxIo = .{ .device = self };
+        var io: Rx_IO = .{ .device = self };
         // A request the ACK generator refused got no ACK: return why. For
         // the incoming-security refusals (policy, counter 0xffffffff, key,
         // sender, MIC length) that is the error the check below returns.
@@ -305,7 +305,7 @@ pub const Radio = struct {
         self.last_tx_abort = null;
         configure_mac(self.config);
         mac.CTRL_CFG.modify(.{ .HW_AUTO_ACK_RX_EN = @intFromBool(frame[0] & 0x20 != 0), .PROMISCUOUS_MODE = 0 });
-        var io: TxIo = .{ .device = self, .frame = frame };
+        var io: Tx_IO = .{ .device = self, .frame = frame };
         return frames.tx.transmit(&io, self.config.tx, use_cca);
     }
 
@@ -326,7 +326,7 @@ pub const Radio = struct {
         mac.ACK_TIMEOUT.modify(.{ .ACK_TIMEOUT = self.config.tx.hardware_wait_symbols(frame_version) });
         command(if (use_cca) .cca_tx_start else .tx_start);
         defer self.stop();
-        var io: TxCompletionIo = .{ .device = self, .frame = frame };
+        var io: TxCompletion_IO = .{ .device = self, .frame = frame };
         return frames.tx.wait_for_completion(&io, ack, self.config.tx.completion_wait_symbols(frame_version));
     }
 
@@ -390,15 +390,15 @@ pub const Radio = struct {
     }
 };
 
-const TxCompletionIo = struct {
+const TxCompletion_IO = struct {
     device: *Radio,
     frame: []const u8,
 
-    pub fn now(_: *TxCompletionIo) u64 {
+    pub fn now(_: *TxCompletion_IO) u64 {
         return time.get_time_since_boot().to_us();
     }
 
-    pub fn poll(self: *TxCompletionIo) frames.tx.Events {
+    pub fn poll(self: *TxCompletion_IO) frames.tx.Events {
         const events = mac.EVENT_STATUS.read().EVENT_STATUS;
         const reason = mac.TX_STATUS.read().TX_ABORT_STATUS;
         self.device.last_events |= events;
@@ -411,24 +411,24 @@ const TxCompletionIo = struct {
         };
     }
 
-    pub fn end_tx(_: *TxCompletionIo) void {
+    pub fn end_tx(_: *TxCompletion_IO) void {
         // IDF v5.5.1 dev.c event_end_process/isr_handle_tx_done disables
         // transmit security before entering RX_ACK, including M=0 frames.
         mac.SEC_CTRL.modify(.{ .SEC_EN = 0 });
     }
 
-    pub fn mark_sent(self: *TxCompletionIo) void {
+    pub fn mark_sent(self: *TxCompletion_IO) void {
         self.device.last_tx_attempts += 1;
     }
 
-    pub fn validate_ack(self: *TxCompletionIo) error{InvalidFrame}!void {
+    pub fn validate_ack(self: *TxCompletion_IO) error{InvalidFrame}!void {
         self.check_ack() catch |err| {
             self.device.last_ack_error = err;
             return error.InvalidFrame;
         };
     }
 
-    fn check_ack(self: *TxCompletionIo) Error!void {
+    fn check_ack(self: *TxCompletion_IO) Error!void {
         asm volatile ("fence iorw, iorw" ::: .{ .memory = true });
         const len = dma_load(&self.device.rx_dma, 0) & 0x7f;
         if (len < 5 or len > 127) return error.InvalidFrame;
@@ -460,27 +460,27 @@ const TxCompletionIo = struct {
         self.device.last_ack = ack;
     }
 
-    pub fn spin(_: *TxCompletionIo) void {
+    pub fn spin(_: *TxCompletion_IO) void {
         std.atomic.spinLoopHint();
     }
 };
 
-const TxIo = struct {
+const Tx_IO = struct {
     device: *Radio,
     frame: []const u8,
 
-    pub fn random(_: *TxIo) u32 {
+    pub fn random(_: *Tx_IO) u32 {
         // IDF v5.5.1 esp_openthread_radio.c:790-794 supplies entropy through
         // esp_fill_random; esp_hw_support/hw_random.c:55-104 reads the C6 RNG.
         // Our HAL uses that peripheral directly (C6 TRM v1.2 §§26.3-26.4).
         return rng.random_u32();
     }
 
-    pub fn wait(_: *TxIo, us: u32) void {
+    pub fn wait(_: *Tx_IO, us: u32) void {
         time.sleep_us(us);
     }
 
-    pub fn attempt(self: *TxIo, use_cca: bool) Error!TxResult {
+    pub fn attempt(self: *Tx_IO, use_cca: bool) Error!TxResult {
         const result = try self.device.transmit_once(self.frame, use_cca);
         // stop() can reset a stuck MAC in transmit_once's defer. Never retry
         // or report success with that reset configuration.
@@ -489,21 +489,21 @@ const TxIo = struct {
     }
 };
 
-const RxIo = struct {
+const Rx_IO = struct {
     device: *Radio,
 
-    pub fn now(_: *RxIo) u64 {
+    pub fn now(_: *Rx_IO) u64 {
         return time.get_time_since_boot().to_us();
     }
 
-    pub fn start(self: *RxIo) void {
+    pub fn start(self: *Rx_IO) void {
         // IDF enable_rx re-arms the buffer before every RX_START, including
         // the next_operation path after a recoverable RX abort.
         mac.RXDMA_ADDR.write(.{ .RXDMA_ADDR = @intFromPtr(&self.device.rx_dma) });
         command(.rx_start);
     }
 
-    pub fn poll(self: *RxIo) rx.Events {
+    pub fn poll(self: *Rx_IO) rx.Events {
         const cs = microzig.interrupt.enter_critical_section();
         defer cs.leave();
         service_events(self.device);
@@ -519,25 +519,25 @@ const RxIo = struct {
         };
     }
 
-    pub fn load(self: *RxIo, index: usize) u8 {
+    pub fn load(self: *Rx_IO, index: usize) u8 {
         return dma_load(&self.device.rx_dma, index);
     }
 
-    pub fn auto_ack(self: *RxIo) bool {
+    pub fn auto_ack(self: *Rx_IO) bool {
         return self.device.config.auto_ack and !self.device.config.promiscuous;
     }
 
-    pub fn enhanced_ack(self: *RxIo) bool {
+    pub fn enhanced_ack(self: *Rx_IO) bool {
         return self.device.config.enhanced_ack;
     }
 
-    pub fn set_pending(_: *RxIo) void {
+    pub fn set_pending(_: *Rx_IO) void {
         // IDF configures pending on RX_DONE before ACK_TX_DONE. This raw
         // driver has no indirect-data pending table.
         mac.ACK_FRAME_PENDING_EN.modify(.{ .ACK_FRAME_PENDING_EN = 0 });
     }
 
-    pub fn spin(_: *RxIo) void {
+    pub fn spin(_: *Rx_IO) void {
         std.atomic.spinLoopHint();
     }
 };

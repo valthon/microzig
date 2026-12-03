@@ -3,7 +3,7 @@ files: std.array_hash_map.String(File) = .{},
 const Archive = @This();
 const std = @import("std");
 const Allocator = std.mem.Allocator;
-const Io = std.Io;
+const IO = std.Io;
 const assert = std.debug.assert;
 pub const Algo = std.crypto.hash.sha2.Sha256;
 pub const max_len = 32 + 1 + 32 + 1 + (32 + 32 + 200) / 6;
@@ -71,7 +71,7 @@ const Dir = std.Io.Dir;
 // TODO: thread pool it
 pub fn read_from_fs(
     allocator: Allocator,
-    io: Io,
+    io: IO,
     root_dir: Dir,
     paths: std.array_hash_map.String(Manifest.PathOrigin),
 ) !Archive {

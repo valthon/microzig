@@ -247,7 +247,7 @@ pub const fs = struct {
         InvalidFile,
     };
 
-    pub const FType = enum {
+    pub const FileType = enum {
         FIle,
         Device,
     };
@@ -271,7 +271,7 @@ pub const fs = struct {
         path_len: usize,
     };
 
-    pub const RWFile = extern struct {
+    pub const RW_File = extern struct {
         file: File,
         buf: [*]u8,
         buf_len: usize,
@@ -301,7 +301,7 @@ pub const fs = struct {
         };
 
         fn writefn(ctx: File, data: []const u8) std.Io.Writer.Error!usize {
-            const w_file = RWFile{
+            const w_file = RW_File{
                 .file = ctx,
                 .buf = @constCast(data.ptr),
                 .buf_len = data.len,
@@ -312,7 +312,7 @@ pub const fs = struct {
         }
 
         fn readfn(ctx: File, out: []u8) std.Io.Reader.Error!usize {
-            var r_file = RWFile{
+            var r_file = RW_File{
                 .file = ctx,
                 .buf = out.ptr,
                 .buf_len = out.len,
@@ -388,10 +388,10 @@ pub const fs = struct {
 
         //util Functions
 
-        pub fn get_type(file: File) FileError!FType {
+        pub fn get_type(file: File) FileError!FileType {
             return switch (sys_istty(&file)) {
-                0 => FType.FIle,
-                1 => FType.Device,
+                0 => FileType.FIle,
+                1 => FileType.Device,
                 else => FileError.InvalidFile,
             };
         }
@@ -496,11 +496,11 @@ pub inline fn sys_close(file: *const fs.File) isize {
     return call(.SYS_CLOSE, file);
 }
 
-pub inline fn sys_write(file: *const fs.RWFile) isize {
+pub inline fn sys_write(file: *const fs.RW_File) isize {
     return call(.SYS_WRITE, file);
 }
 
-pub inline fn sys_read(file: *fs.RWFile) isize {
+pub inline fn sys_read(file: *fs.RW_File) isize {
     return call(.SYS_READ, file);
 }
 

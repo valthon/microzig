@@ -1,13 +1,13 @@
 const std = @import("std");
-const Io = std.Io;
+const IO = std.Io;
 
 /// Reads lines one by one from in_stream and outputs them with annotated
 /// addresses to out_stream. Returns after it reaches the end of the stream.
 pub fn annotate(
     gpa: std.mem.Allocator,
-    io: Io,
-    in_stream: *Io.Reader,
-    terminal: *Io.Terminal,
+    io: IO,
+    in_stream: *IO.Reader,
+    terminal: *IO.Terminal,
     elf_file: *std.debug.ElfFile,
 ) !void {
     while (true) {
@@ -28,9 +28,9 @@ pub fn annotate(
 
 fn output_line(
     gpa: std.mem.Allocator,
-    io: Io,
+    io: IO,
     line: []const u8,
-    terminal: *Io.Terminal,
+    terminal: *IO.Terminal,
     elf_file: *std.debug.ElfFile,
 ) !void {
     try terminal.writer.writeAll(line);
@@ -67,7 +67,7 @@ fn output_line(
 }
 
 fn output_location_info(
-    terminal: *Io.Terminal,
+    terminal: *IO.Terminal,
     address: u64,
     symbol_name: []const u8,
     src_loc: std.debug.SourceLocation,
@@ -93,8 +93,8 @@ fn output_location_info(
 }
 
 fn output_source_line(
-    io: Io,
-    terminal: *Io.Terminal,
+    io: IO,
+    terminal: *IO.Terminal,
     src_loc: std.debug.SourceLocation,
 ) !void {
     var file = std.Io.Dir.cwd().openFile(io, src_loc.file_name, .{}) catch return;

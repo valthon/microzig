@@ -643,10 +643,10 @@ pub const startup_logic = struct {
     comptime {
         if (@hasDecl(core, "cpu_flags")) {
             const flags = core.cpu_flags;
-            if ((flags.has_hard_fault and !@hasField(VectorTable, HardFault_name)) or
-                (flags.has_bus_fault and !@hasField(VectorTable, BusFault_name)) or
-                (flags.has_mem_manage_fault and !@hasField(VectorTable, MemManageFault_name)) or
-                (flags.has_usage_fault and !@hasField(VectorTable, UsageFault_name)))
+            if ((flags.has_hard_fault and !@hasField(VectorTable, hard_fault_name)) or
+                (flags.has_bus_fault and !@hasField(VectorTable, bus_fault_name)) or
+                (flags.has_mem_manage_fault and !@hasField(VectorTable, mem_manage_fault_name)) or
+                (flags.has_usage_fault and !@hasField(VectorTable, usage_fault_name)))
                 @compileError("The CPU configures a fault vector, but it is not present in the VectorTable type!");
         }
     }
@@ -725,20 +725,20 @@ pub const startup_logic = struct {
         return ReleaseExceptionHandler;
     }
 
-    const IrqHandlerFn = *const fn () callconv(.c) void;
+    const IRQ_HandlerFn = *const fn () callconv(.c) void;
 
-    fn debug_exception_handler(comptime name: []const u8) IrqHandlerFn {
+    fn debug_exception_handler(comptime name: []const u8) IRQ_HandlerFn {
         // Only use verbose fault handlers on cores that have the required registers
         const has_hfsr = @hasField(types.peripherals.SystemControlBlock, "HFSR");
         const has_cfsr = @hasField(types.peripherals.SystemControlBlock, "CFSR");
 
-        if (comptime std.mem.eql(u8, name, HardFault_name) and has_hfsr)
+        if (comptime std.mem.eql(u8, name, hard_fault_name) and has_hfsr)
             return debug.hard_fault_handler;
-        if (comptime std.mem.eql(u8, name, BusFault_name) and has_cfsr)
+        if (comptime std.mem.eql(u8, name, bus_fault_name) and has_cfsr)
             return debug.bus_fault_handler;
-        if (comptime std.mem.eql(u8, name, MemManageFault_name))
+        if (comptime std.mem.eql(u8, name, mem_manage_fault_name))
             return debug.mem_manage_fault_handler;
-        if (comptime std.mem.eql(u8, name, UsageFault_name) and has_cfsr)
+        if (comptime std.mem.eql(u8, name, usage_fault_name) and has_cfsr)
             return debug.usage_fault_handler;
 
         return struct {
@@ -754,10 +754,10 @@ pub const startup_logic = struct {
         }
     };
 
-    const HardFault_name = "HardFault";
-    const BusFault_name = "BusFault";
-    const MemManageFault_name = "MemManageFault";
-    const UsageFault_name = "UsageFault";
+    const hard_fault_name = "HardFault";
+    const bus_fault_name = "BusFault";
+    const mem_manage_fault_name = "MemManageFault";
+    const usage_fault_name = "UsageFault";
 };
 
 /// Implements several mechanisms to easy debugging with Cortex-M cpus.

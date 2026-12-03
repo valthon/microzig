@@ -41,7 +41,7 @@ fn run_with_mcu(
     var spaces = try aviron.mcu.build_spaces(gpa, mcu_config, sram_bus, io_data_bus);
     defer spaces.deinit(gpa);
 
-    var cpu = aviron.Cpu{
+    var cpu = aviron.CPU{
         .trace = options.trace,
 
         .flash = flash_mem,
@@ -241,7 +241,7 @@ const IO = struct {
     scratch_regs: [16]u8 = @splat(0),
 
     sp: u16,
-    sreg: *aviron.Cpu.SREG,
+    sreg: *aviron.CPU.SREG,
 
     // RAMP registers for extended addressing (used by larger MCUs like ATmega2560)
     ramp_x: u8 = 0,
@@ -254,14 +254,14 @@ const IO = struct {
     exit_code: ?u8 = null,
 
     const aviron_module = @import("aviron");
-    const IOBusType = aviron_module.IOBus;
+    const IO_BusType = aviron_module.IO_Bus;
     const DataBusType = aviron_module.Bus(.{ .address_type = u24 });
 
     pub fn bus(self: *IO) DataBusType {
         return .{ .ctx = self, .vtable = &data_bus_vtable };
     }
 
-    pub fn io_bus(self: *IO) IOBusType {
+    pub fn io_bus(self: *IO) IO_BusType {
         return .{ .ctx = self, .vtable = &io_bus_vtable };
     }
 
@@ -271,7 +271,7 @@ const IO = struct {
         .check_exit = dev_check_exit,
     };
 
-    const io_bus_vtable = IOBusType.VTable{
+    const io_bus_vtable = IO_BusType.VTable{
         .read = dev_read,
         .write = dev_write_masked,
         .check_exit = dev_check_exit,
@@ -319,7 +319,7 @@ const IO = struct {
         return dev_read(ctx, @intCast(addr));
     }
 
-    fn dev_read(ctx: *anyopaque, addr: IOBusType.Address) u8 {
+    fn dev_read(ctx: *anyopaque, addr: IO_BusType.Address) u8 {
         const bus_io: *IO = @ptrCast(@alignCast(ctx));
         const reg: Register = @fromBackingInt(@as(aviron.IO.Address, @intCast(addr)));
         return switch (reg) {
@@ -369,7 +369,7 @@ const IO = struct {
         dev_write_masked(ctx, @intCast(addr), 0xFF, value);
     }
 
-    fn dev_write_masked(ctx: *anyopaque, addr: IOBusType.Address, mask: u8, value: u8) void {
+    fn dev_write_masked(ctx: *anyopaque, addr: IO_BusType.Address, mask: u8, value: u8) void {
         const bus_io: *IO = @ptrCast(@alignCast(ctx));
         const reg: Register = @fromBackingInt(@as(aviron.IO.Address, @intCast(addr)));
         switch (reg) {

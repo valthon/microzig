@@ -140,7 +140,7 @@ test "reject foreign GATT declarations and Generic Attribute service value" {
 
 /// The pairing method a two-board run exercises; both images use the same one.
 pub const Method = enum { just_works, numeric_comparison, passkey_peripheral_input, passkey_central_input };
-/// Names of `smp.IoCapability` values (this module stays host-testable).
+/// Names of `smp.IO_Capability` values (this module stays host-testable).
 pub const Capability = enum { display_only, display_yes_no, keyboard_only, no_input_output };
 /// Core v5.4 Vol 3 Part H §2.3.5.1 Table 2.8 selects the intended method from
 /// these pairs once MITM is requested.
@@ -224,7 +224,7 @@ pub const Console = struct {
     pub fn answered(self: *Console) void {
         self.prompted = false;
     }
-    /// The request was withdrawn (`smp.IoRequest.cancel`): forget its prompt,
+    /// The request was withdrawn (`smp.IO_Request.cancel`): forget its prompt,
     /// the partial line and buffered bytes, and drain up to 64 bytes the
     /// console already holds. Only bytes already received are discarded; bytes
     /// still in flight or typed after `io cancel` are read by the next request.

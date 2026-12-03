@@ -201,7 +201,7 @@ pub fn main() void {
     const delay = marker[3];
     marker[0] = 0;
     marker[1] = 0;
-    const guard = hal.wdt.H2SleepGuard.take_recovery();
+    const guard = hal.wdt.H2_SleepGuard.take_recovery();
     hal.rom.delay_us(1_500_000);
     if (stage == 1 and guard != null) {
         console.check_usb() catch |err| fail(err);

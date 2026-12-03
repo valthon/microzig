@@ -5,10 +5,10 @@ const Duration = microzig.drivers.time.Duration;
 
 const DatagramDevice = drivers.DatagramDevice;
 
-const I2CError = drivers.I2C_Device.Error;
-// TODO: The STM HAL still has its own I2CAddress type, since it supports 10 bit addresses. For now
+const I2C_Error = drivers.I2C_Device.Error;
+// TODO: The STM HAL still has its own I2C_Address type, since it supports 10 bit addresses. For now
 // we will paper over it, but we should unify them.
-const I2CAddress = drivers.I2C_Device.Address;
+const I2C_Address = drivers.I2C_Device.Address;
 
 pub const I2C_DatagramDevice = struct {
     pub const ConnectError = DatagramDevice.ConnectError;
@@ -134,86 +134,86 @@ pub const I2C_Device = struct {
         };
     }
 
-    pub fn write(dev: I2C_Device, address: I2CAddress, buf: []const u8, timeout: ?Duration) I2CError!void {
+    pub fn write(dev: I2C_Device, address: I2C_Address, buf: []const u8, timeout: ?Duration) I2C_Error!void {
         return dev.bus.write_blocking(.from_generic(address), buf, timeout) catch |err| switch (err) {
-            error.TxFifoFlushed => I2CError.UnknownAbort,
+            error.TxFifoFlushed => I2C_Error.UnknownAbort,
             else => |e| e,
         };
     }
 
-    pub fn writev(dev: I2C_Device, address: I2CAddress, chunks: []const []const u8, timeout: ?Duration) I2CError!void {
+    pub fn writev(dev: I2C_Device, address: I2C_Address, chunks: []const []const u8, timeout: ?Duration) I2C_Error!void {
         return dev.bus.writev_blocking(.from_generic(address), chunks, timeout) catch |err| switch (err) {
-            I2C.Error.ArbitrationLoss => I2CError.UnknownAbort,
-            I2C.Error.BusError => I2CError.UnknownAbort,
-            I2C.Error.BusTimeout => I2CError.Timeout,
-            I2C.Error.Timeout => I2CError.Timeout,
+            I2C.Error.ArbitrationLoss => I2C_Error.UnknownAbort,
+            I2C.Error.BusError => I2C_Error.UnknownAbort,
+            I2C.Error.BusTimeout => I2C_Error.Timeout,
+            I2C.Error.Timeout => I2C_Error.Timeout,
             I2C.Error.UnrecoverableError => {
                 dev.bus.runtime_apply(dev.config) catch {};
-                return I2CError.UnknownAbort;
+                return I2C_Error.UnknownAbort;
             },
             else => |e| e,
         };
     }
 
-    pub fn read(dev: I2C_Device, address: I2CAddress, buf: []u8, timeout: ?Duration) I2CError!usize {
+    pub fn read(dev: I2C_Device, address: I2C_Address, buf: []u8, timeout: ?Duration) I2C_Error!usize {
         dev.bus.read_blocking(.from_generic(address), buf, timeout) catch |err| switch (err) {
-            I2C.Error.ArbitrationLoss => return I2CError.UnknownAbort,
-            I2C.Error.BusError => return I2CError.UnknownAbort,
-            I2C.Error.BusTimeout => return I2CError.Timeout,
+            I2C.Error.ArbitrationLoss => return I2C_Error.UnknownAbort,
+            I2C.Error.BusError => return I2C_Error.UnknownAbort,
+            I2C.Error.BusTimeout => return I2C_Error.Timeout,
             I2C.Error.UnrecoverableError => {
                 dev.bus.runtime_apply(dev.config) catch {};
-                return I2CError.UnknownAbort;
+                return I2C_Error.UnknownAbort;
             },
             else => |e| e,
         };
         return buf.len;
     }
 
-    pub fn readv(dev: I2C_Device, address: I2CAddress, chunks: []const []u8, timeout: ?Duration) I2CError!usize {
+    pub fn readv(dev: I2C_Device, address: I2C_Address, chunks: []const []u8, timeout: ?Duration) I2C_Error!usize {
         dev.bus.readv_blocking(.from_generic(address), chunks, timeout) catch |err| switch (err) {
-            I2C.Error.ArbitrationLoss => return I2CError.UnknownAbort,
-            I2C.Error.BusError => return I2CError.UnknownAbort,
-            I2C.Error.BusTimeout => return I2CError.Timeout,
+            I2C.Error.ArbitrationLoss => return I2C_Error.UnknownAbort,
+            I2C.Error.BusError => return I2C_Error.UnknownAbort,
+            I2C.Error.BusTimeout => return I2C_Error.Timeout,
             I2C.Error.UnrecoverableError => {
                 dev.bus.runtime_apply(dev.config) catch {};
-                return I2CError.UnknownAbort;
+                return I2C_Error.UnknownAbort;
             },
             else => |e| return e,
         };
         return microzig.utilities.SliceVector([]u8).init(chunks).size();
     }
 
-    pub fn write_then_read(dev: I2C_Device, address: I2CAddress, src: []const u8, dst: []u8, timeout: ?Duration) I2CError!void {
+    pub fn write_then_read(dev: I2C_Device, address: I2C_Address, src: []const u8, dst: []u8, timeout: ?Duration) I2C_Error!void {
         return dev.writev_then_readv(address, &.{src}, &.{dst}, timeout);
     }
 
     pub fn writev_then_readv(
         dev: I2C_Device,
-        address: I2CAddress,
+        address: I2C_Address,
         write_chunks: []const []const u8,
         read_chunks: []const []u8,
         timeout: ?Duration,
-    ) I2CError!void {
+    ) I2C_Error!void {
         // TODO: Should be a deadline since the timeout is doubled with two calls
         dev.bus.writev_blocking(.from_generic(address), write_chunks, timeout) catch |err| switch (err) {
-            I2C.Error.ArbitrationLoss => return I2CError.UnknownAbort,
-            I2C.Error.BusError => return I2CError.UnknownAbort,
-            I2C.Error.BusTimeout => return I2CError.Timeout,
-            I2C.Error.Timeout => return I2CError.Timeout,
+            I2C.Error.ArbitrationLoss => return I2C_Error.UnknownAbort,
+            I2C.Error.BusError => return I2C_Error.UnknownAbort,
+            I2C.Error.BusTimeout => return I2C_Error.Timeout,
+            I2C.Error.Timeout => return I2C_Error.Timeout,
             I2C.Error.UnrecoverableError => {
                 dev.bus.runtime_apply(dev.config) catch {};
-                return I2CError.UnknownAbort;
+                return I2C_Error.UnknownAbort;
             },
             else => |e| return e,
         };
         dev.bus.readv_blocking(.from_generic(address), read_chunks, timeout) catch |err| return switch (err) {
-            I2C.Error.ArbitrationLoss => return I2CError.UnknownAbort,
-            I2C.Error.BusError => return I2CError.UnknownAbort,
-            I2C.Error.BusTimeout => return I2CError.Timeout,
-            I2C.Error.Timeout => return I2CError.Timeout,
+            I2C.Error.ArbitrationLoss => return I2C_Error.UnknownAbort,
+            I2C.Error.BusError => return I2C_Error.UnknownAbort,
+            I2C.Error.BusTimeout => return I2C_Error.Timeout,
+            I2C.Error.Timeout => return I2C_Error.Timeout,
             I2C.Error.UnrecoverableError => {
                 dev.bus.runtime_apply(dev.config) catch {};
-                return I2CError.UnknownAbort;
+                return I2C_Error.UnknownAbort;
             },
             else => |e| e,
         };
@@ -225,22 +225,22 @@ pub const I2C_Device = struct {
         .writev_then_readv_fn = writev_then_readv_fn,
     };
 
-    fn writev_fn(dd: *anyopaque, address: I2CAddress, chunks: []const []const u8) I2CError!void {
+    fn writev_fn(dd: *anyopaque, address: I2C_Address, chunks: []const []const u8) I2C_Error!void {
         const dev: *I2C_Device = @ptrCast(@alignCast(dd));
         return dev.writev(address, chunks, dev.timeout);
     }
 
-    fn readv_fn(dd: *anyopaque, address: I2CAddress, chunks: []const []u8) I2CError!usize {
+    fn readv_fn(dd: *anyopaque, address: I2C_Address, chunks: []const []u8) I2C_Error!usize {
         const dev: *I2C_Device = @ptrCast(@alignCast(dd));
         return dev.readv(address, chunks, dev.timeout);
     }
 
     fn writev_then_readv_fn(
         dd: *anyopaque,
-        address: I2CAddress,
+        address: I2C_Address,
         write_chunks: []const []const u8,
         read_chunks: []const []u8,
-    ) I2CError!void {
+    ) I2C_Error!void {
         const dev: *I2C_Device = @ptrCast(@alignCast(dd));
         return dev.writev_then_readv(address, write_chunks, read_chunks, dev.timeout);
     }

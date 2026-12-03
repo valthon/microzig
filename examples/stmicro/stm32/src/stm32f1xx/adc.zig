@@ -10,8 +10,8 @@ const gpio = stm32.gpio;
 const TX = gpio.Pin.from_port(.A, 9);
 
 const ADC = microzig.hal.adc.ADC;
-const ADC_pin1 = gpio.Pin.from_port(.A, 1);
-const ADC_pin2 = gpio.Pin.from_port(.A, 2);
+const adc_pin1 = gpio.Pin.from_port(.A, 1);
+const adc_pin2 = gpio.Pin.from_port(.A, 2);
 
 const v25 = 1.43;
 const avg_slope = 0.0043; //4.3mV/°C
@@ -42,8 +42,8 @@ pub fn main() !void {
     var adc_out_buf: [10]u16 = undefined;
 
     TX.set_output_mode(.alternate_function_push_pull, .max_50MHz);
-    ADC_pin1.set_input_mode(.analog);
-    ADC_pin2.set_input_mode(.analog);
+    adc_pin1.set_input_mode(.analog);
+    adc_pin2.set_input_mode(.analog);
 
     try uart.apply_runtime(.{
         .clock_speed = rcc.get_clock(.USART1),
@@ -56,7 +56,7 @@ pub fn main() !void {
     adc.set_channel_sample_rate(17, .@"239.5");
     adc.set_channel_sample_rate(1, .@"13.5");
     adc.set_channel_sample_rate(2, .@"13.5");
-    adc.load_sequence(&.{ 16, 17, 1, 2 }); //CH16: CPU temp, CH17: Vref, CH1: ADC_pin1, CH2: ADC_pin2
+    adc.load_sequence(&.{ 16, 17, 1, 2 }); //CH16: CPU temp, CH17: Vref, CH1: adc_pin1, CH2: adc_pin2
     std.log.info("start ADC scan", .{});
     while (true) {
         const adc_buf: []const u16 = try adc.read_multiple_channels(&adc_out_buf);

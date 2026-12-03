@@ -11,7 +11,7 @@ pub const drivers = struct {
     pub const EchoExample = @import("usb/drivers/EchoExample.zig");
     pub const HID_Interrupt = @import("usb/drivers/HID.zig");
 };
-pub const HID_report = @import("usb/HID_report.zig");
+pub const HID_Report = @import("usb/HID_report.zig");
 pub const types = @import("usb/types.zig");
 pub const endpoint_buffer = @import("usb/endpoint_buffer.zig");
 pub const ControlRequest = @import("usb/ControlRequest.zig");
@@ -1309,18 +1309,18 @@ fn test_data_request(request: u8, length: u16) types.SetupPacket {
     };
 }
 
-const TestHidController = DeviceController(test_options(), &.{test_configuration(.{
+const Test_HID_Controller = DeviceController(test_options(), &.{test_configuration(.{
     .hid = drivers.HID_Interrupt{
         .subclass = .Boot,
         .protocol = .Boot,
         .poll_interval = 1,
-        .report = HID_report.Finalized.boot_keyboard,
+        .report = HID_Report.Finalized.boot_keyboard,
         .clock_us = TestDevice.read_time_us,
     },
 })});
 
 test "the controller's HID runtime can be passed to a helper using the public type" {
-    const Keyboard = drivers.HID_Interrupt.Runtime(HID_report.Finalized.boot_keyboard);
+    const Keyboard = drivers.HID_Interrupt.Runtime(HID_Report.Finalized.boot_keyboard);
     const helpers = struct {
         fn send_key(hid: *Keyboard) bool {
             var input = std.mem.zeroes(Keyboard.ReportIn);
@@ -1330,14 +1330,14 @@ test "the controller's HID runtime can be passed to a helper using the public ty
     };
 
     var dev: TestDevice = .{};
-    var ctl: TestHidController = .init;
+    var ctl: Test_HID_Controller = .init;
     ctl.on_setup_req(&dev.interface, &test_set_configuration(1));
     try std.testing.expect(helpers.send_key(&ctl.drivers().?.hid));
 }
 
 fn test_hid_request(
     dev: *TestDevice,
-    ctl: *TestHidController,
+    ctl: *Test_HID_Controller,
     request: u8,
     direction: types.Dir,
     value: u16,
@@ -1352,7 +1352,7 @@ fn test_hid_request(
 
 test "boot keyboard selects and reports the protocol and accepts a control LED report" {
     var dev: TestDevice = .{ .interface = .{ .vtable = &TestDevice.vtable_control_out } };
-    var ctl: TestHidController = .init;
+    var ctl: Test_HID_Controller = .init;
     ctl.on_setup_req(&dev.interface, &test_set_configuration(1));
     const hid = &ctl.drivers().?.hid;
 
@@ -1367,7 +1367,7 @@ test "boot keyboard selects and reports the protocol and accepts a control LED r
     input.keys[0] = .a;
     try std.testing.expect(hid.send_report(&input));
     try std.testing.expectEqualSlices(u8, &.{ 0, 0, 4, 0, 0, 0, 0, 0 }, dev.last_written_data[0..dev.last_written_len]);
-    ctl.on_buffer(&dev.interface, comptime TestHidController.config_descriptor.drv.hid.ep_in.endpoint);
+    ctl.on_buffer(&dev.interface, comptime Test_HID_Controller.config_descriptor.drv.hid.ep_in.endpoint);
 
     const before_report = dev.written;
     test_hid_request(&dev, &ctl, 0x09, .out, 0x0200, 1); // SET_REPORT(Output)
@@ -1397,7 +1397,7 @@ test "boot keyboard selects and reports the protocol and accepts a control LED r
     try std.testing.expectEqualSlices(u8, &.{0x02}, dev.last_written_data[0..dev.last_written_len]);
 
     dev.rx_packet = &.{0x01}; // Num Lock through interrupt OUT
-    ctl.on_buffer(&dev.interface, comptime TestHidController.config_descriptor.drv.hid.ep_out.endpoint);
+    ctl.on_buffer(&dev.interface, comptime Test_HID_Controller.config_descriptor.drv.hid.ep_out.endpoint);
     const interrupt_output = hid.receive_report() orelse return error.MissingReport;
     try std.testing.expect(interrupt_output.led.num_lock);
     try std.testing.expect(!interrupt_output.led.caps_lock);
@@ -1425,10 +1425,10 @@ test "boot keyboard selects and reports the protocol and accepts a control LED r
 
 test "boot keyboard preserves its LED report after malformed interrupt OUT packets" {
     var dev: TestDevice = .{};
-    var ctl: TestHidController = .init;
+    var ctl: Test_HID_Controller = .init;
     ctl.on_setup_req(&dev.interface, &test_set_configuration(1));
     const hid = &ctl.drivers().?.hid;
-    const out_ep = comptime TestHidController.config_descriptor.drv.hid.ep_out.endpoint;
+    const out_ep = comptime Test_HID_Controller.config_descriptor.drv.hid.ep_out.endpoint;
 
     dev.rx_packet = &.{0x02}; // A valid Caps Lock report is waiting for the application.
     ctl.on_buffer(&dev.interface, out_ep);
@@ -1449,10 +1449,10 @@ test "boot keyboard preserves its LED report after malformed interrupt OUT packe
 
 test "boot keyboard applies the requested idle duration to unchanged input" {
     var dev: TestDevice = .{};
-    var ctl: TestHidController = .init;
+    var ctl: Test_HID_Controller = .init;
     ctl.on_setup_req(&dev.interface, &test_set_configuration(1));
     const hid = &ctl.drivers().?.hid;
-    const in_ep = comptime TestHidController.config_descriptor.drv.hid.ep_in.endpoint;
+    const in_ep = comptime Test_HID_Controller.config_descriptor.drv.hid.ep_in.endpoint;
     var input = std.mem.zeroes(@TypeOf(hid.*).ReportIn);
 
     test_hid_request(&dev, &ctl, 0x02, .in, 0, 1); // GET_IDLE
@@ -1489,10 +1489,10 @@ test "boot keyboard applies the requested idle duration to unchanged input" {
 
 test "boot keyboard GET_REPORT sees a key release while interrupt IN is busy" {
     var dev: TestDevice = .{};
-    var ctl: TestHidController = .init;
+    var ctl: Test_HID_Controller = .init;
     ctl.on_setup_req(&dev.interface, &test_set_configuration(1));
     const hid = &ctl.drivers().?.hid;
-    const in_ep = comptime TestHidController.config_descriptor.drv.hid.ep_in.endpoint;
+    const in_ep = comptime Test_HID_Controller.config_descriptor.drv.hid.ep_in.endpoint;
     var input = std.mem.zeroes(@TypeOf(hid.*).ReportIn);
     input.keys[0] = .a;
     try std.testing.expect(hid.send_report(&input));
@@ -1515,7 +1515,7 @@ test "boot keyboard GET_REPORT sees a key release while interrupt IN is busy" {
 
 test "boot keyboard stalls invalid class requests at SETUP" {
     var dev: TestDevice = .{ .interface = .{ .vtable = &TestDevice.vtable_control_out } };
-    var ctl: TestHidController = .init;
+    var ctl: Test_HID_Controller = .init;
     ctl.on_setup_req(&dev.interface, &test_set_configuration(1));
     const cases: []const struct { request: u8, direction: types.Dir, value: u16, length: u16 } = &.{
         .{ .request = 0x0b, .direction = .out, .value = 2, .length = 0 },
@@ -1533,7 +1533,7 @@ test "boot keyboard stalls invalid class requests at SETUP" {
 
 test "boot keyboard on a legacy HAL acknowledges SET_REPORT and accepts LEDs on interrupt OUT" {
     var dev: TestDevice = .{};
-    var ctl: TestHidController = .init;
+    var ctl: Test_HID_Controller = .init;
     ctl.on_setup_req(&dev.interface, &test_set_configuration(1));
     const hid = &ctl.drivers().?.hid;
     const written = dev.written;
@@ -1548,7 +1548,7 @@ test "boot keyboard on a legacy HAL acknowledges SET_REPORT and accepts LEDs on 
     try std.testing.expect(hid.receive_report() == null);
 
     dev.rx_packet = &.{0x02}; // Caps Lock
-    ctl.on_buffer(&dev.interface, comptime TestHidController.config_descriptor.drv.hid.ep_out.endpoint);
+    ctl.on_buffer(&dev.interface, comptime Test_HID_Controller.config_descriptor.drv.hid.ep_out.endpoint);
     try std.testing.expectEqual(listened + 1, dev.listened);
     const output = hid.receive_report() orelse return error.MissingReport;
     try std.testing.expect(output.led.caps_lock);
@@ -1561,7 +1561,7 @@ test "boot keyboard on a legacy HAL acknowledges SET_REPORT and accepts LEDs on 
 
 test "HID send reports a refused or partial write and waits only for queued bytes" {
     var dev: TestDevice = .{};
-    var ctl: TestHidController = .init;
+    var ctl: Test_HID_Controller = .init;
     ctl.on_setup_req(&dev.interface, &test_set_configuration(1));
     const hid = &ctl.drivers().?.hid;
     const HID = @TypeOf(hid.*);
@@ -1582,13 +1582,13 @@ test "HID send reports a refused or partial write and waits only for queued byte
     try std.testing.expect(!hid.send_report(&report));
     try std.testing.expectEqual(written, dev.written);
 
-    ctl.on_buffer(&dev.interface, comptime TestHidController.config_descriptor.drv.hid.ep_in.endpoint);
+    ctl.on_buffer(&dev.interface, comptime Test_HID_Controller.config_descriptor.drv.hid.ep_in.endpoint);
     try std.testing.expect(hid.send_report(&report));
     try std.testing.expectEqualSlices(u8, std.mem.asBytes(&report), dev.last_written_data[0..dev.last_written_len]);
 }
 
-const TestReportHidController = blk: {
-    var builder: HID_report = .generic_desktop;
+const TestReport_HID_Controller = blk: {
+    var builder: HID_Report = .generic_desktop;
     builder.add_raw(.local_usage_enum(.{ .generic_desktop = .keyboard }));
     builder.add_raw(.{ .main_collection = .Application });
     builder.add_data_dynamic("modifiers", u8, .keyboard, .lctrl, 8, .in);
@@ -1604,7 +1604,7 @@ const TestReportHidController = blk: {
     })});
 };
 
-fn test_hid_control_output(dev: *TestDevice, ctl: *TestReportHidController, packet: []const u8) !void {
+fn test_hid_control_output(dev: *TestDevice, ctl: *TestReport_HID_Controller, packet: []const u8) !void {
     const written = dev.written;
     var setup = test_data_request(0x09, 2); // SET_REPORT(Output)
     setup.value = .from(0x0200);
@@ -1622,12 +1622,12 @@ fn test_hid_control_output(dev: *TestDevice, ctl: *TestReportHidController, pack
 }
 
 test "HID output keeps only the latest valid report in either callback order" {
-    const ep_out = comptime TestReportHidController.config_descriptor.drv.hid.ep_out.endpoint;
+    const ep_out = comptime TestReport_HID_Controller.config_descriptor.drv.hid.ep_out.endpoint;
     const interrupt: []const u8 = &.{ 0x01, 0x00 };
     const control: []const u8 = &.{ 0x02, 0x00 };
     for ([_]bool{ true, false }) |interrupt_first| {
         var dev: TestDevice = .{ .interface = .{ .vtable = &TestDevice.vtable_control_out } };
-        var ctl: TestReportHidController = .init;
+        var ctl: TestReport_HID_Controller = .init;
         ctl.on_setup_req(&dev.interface, &test_set_configuration(1));
         const hid = &ctl.drivers().?.hid;
         if (!interrupt_first) try test_hid_control_output(&dev, &ctl, control);
@@ -1644,7 +1644,7 @@ test "HID output keeps only the latest valid report in either callback order" {
 test "HID accepts numbered SET_REPORT on both HAL paths" {
     const WireReport = extern struct { id: u8, payload: [3]u8 };
     const Controller = comptime blk: {
-        var builder: HID_report = .generic_desktop;
+        var builder: HID_Report = .generic_desktop;
         builder.add_raw(.local_usage_enum(.{ .generic_desktop = .keyboard }));
         builder.add_raw(.{ .main_collection = .Application });
         builder.add_raw(.{ .global_report_id = 1 });
@@ -1742,9 +1742,9 @@ test "HID accepts numbered SET_REPORT on both HAL paths" {
 }
 
 test "HID receive drops a short report and rearms for the next one" {
-    const ep_out = comptime TestReportHidController.config_descriptor.drv.hid.ep_out.endpoint;
+    const ep_out = comptime TestReport_HID_Controller.config_descriptor.drv.hid.ep_out.endpoint;
     var dev: TestDevice = .{};
-    var ctl: TestReportHidController = .init;
+    var ctl: TestReport_HID_Controller = .init;
     ctl.on_setup_req(&dev.interface, &test_set_configuration(1));
     const hid = &ctl.drivers().?.hid;
 
@@ -1768,7 +1768,7 @@ test "HID receive drops a short report and rearms for the next one" {
 
 test "numbered HID interrupt OUT fits the wire report at open and rearm" {
     const options: drivers.HID_Interrupt = comptime blk: {
-        var builder: HID_report = .generic_desktop;
+        var builder: HID_Report = .generic_desktop;
         builder.add_raw(.local_usage_enum(.{ .generic_desktop = .keyboard }));
         builder.add_raw(.{ .main_collection = .Application });
         builder.add_raw(.{ .global_report_id = 1 });
@@ -1856,7 +1856,7 @@ test "boot keyboard accepts byte arrays with the built-in descriptor" {
         .protocol = .Boot,
         .poll_interval = 1,
         .report = .{
-            .descriptor = HID_report.Finalized.boot_keyboard.descriptor,
+            .descriptor = HID_Report.Finalized.boot_keyboard.descriptor,
             .in = [8]u8,
             .out = [1]u8,
         },
@@ -1880,7 +1880,7 @@ test "boot keyboard accepts byte arrays with the built-in descriptor" {
 }
 
 const test_large_hid_options: drivers.HID_Interrupt = blk: {
-    var builder: HID_report = .generic_desktop;
+    var builder: HID_Report = .generic_desktop;
     builder.add_raw(.local_usage_enum(.{ .generic_desktop = .keyboard }));
     builder.add_raw(.{ .main_collection = .Application });
     builder.add_raw(.{ .global_report_id = 1 });
@@ -2047,7 +2047,7 @@ test "HID sizes interrupt OUT descriptors and arms from HAL packet capabilities"
 test "HID advertises and sends a 65-byte input report on a 512-byte HAL" {
     const WireInput = extern struct { id: u8, keys: [64]u8 };
     const hid_options: drivers.HID_Interrupt = comptime blk: {
-        var builder: HID_report = .generic_desktop;
+        var builder: HID_Report = .generic_desktop;
         builder.add_raw(.local_usage_enum(.{ .generic_desktop = .keyboard }));
         builder.add_raw(.{ .main_collection = .Application });
         builder.add_raw(.{ .global_report_id = 1 });
@@ -2089,7 +2089,7 @@ test "HID advertises and sends a 65-byte input report on a 512-byte HAL" {
 
 test "input-only HID keeps the reserved OUT endpoint size from its supplied type" {
     const options: drivers.HID_Interrupt = comptime blk: {
-        var builder: HID_report = .generic_desktop;
+        var builder: HID_Report = .generic_desktop;
         builder.add_raw(.local_usage_enum(.{ .generic_desktop = .keyboard }));
         builder.add_raw(.{ .main_collection = .Application });
         builder.add_data_dynamic("modifiers", u8, .keyboard, .lctrl, 8, .in);

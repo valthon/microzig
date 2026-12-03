@@ -19,15 +19,15 @@ pub const pll_clk_freq: u32 = 480_000_000;
 /// The AHB clock, and with it the APB clock, is fixed to 40 MHz while the cpu runs off the pll.
 pub const pll_apb_clk_freq: u32 = 40_000_000;
 
-pub const CpuClockSource = union(enum) {
+pub const CPU_ClockSource = union(enum) {
     pub const PllClock = struct {
-        pub const CpuFreq = enum {
+        pub const CPU_Freq = enum {
             @"80mhz",
             @"120mhz",
             @"160mhz",
 
             /// Divider from the 480 MHz pll to this cpu frequency.
-            fn divider(cpu_freq: CpuFreq) u32 {
+            fn divider(cpu_freq: CPU_Freq) u32 {
                 return switch (cpu_freq) {
                     .@"80mhz" => 6,
                     .@"120mhz" => 4,
@@ -35,12 +35,12 @@ pub const CpuClockSource = union(enum) {
                 };
             }
 
-            fn freq(cpu_freq: CpuFreq) u32 {
+            fn freq(cpu_freq: CPU_Freq) u32 {
                 return pll_clk_freq / cpu_freq.divider();
             }
         };
 
-        cpu_freq: CpuFreq,
+        cpu_freq: CPU_Freq,
     };
 
     pll_clk: PllClock,
@@ -52,14 +52,14 @@ pub const Config = struct {
     /// Default clock config.
     pub const default: Config = .init_comptime(80_000_000);
 
-    cpu_clk_source: CpuClockSource,
+    cpu_clk_source: CPU_ClockSource,
 
     cpu_clk_freq: u32,
     apb_clk_freq: u32,
 
     /// Initializes a clock config for this cpu frequency.
     pub fn init(cpu_clk_freq: u32) clocks.Error!Config {
-        const cpu_clk_source: CpuClockSource = if (cpu_clk_freq <= xtal_clk_freq and cpu_clk_freq != 0) blk: {
+        const cpu_clk_source: CPU_ClockSource = if (cpu_clk_freq <= xtal_clk_freq and cpu_clk_freq != 0) blk: {
             const quotient = xtal_clk_freq / cpu_clk_freq;
             if (quotient > 32) return error.InvalidCpuClockFrequency;
             const div: u10 = @intCast(quotient);
@@ -99,7 +99,7 @@ pub const Config = struct {
     }
 
     /// Initializes a clock config from a cpu clock source.
-    pub fn init_from_cpu_clock_source(cpu_clk_source: CpuClockSource) Config {
+    pub fn init_from_cpu_clock_source(cpu_clk_source: CPU_ClockSource) Config {
         const cpu_clk_freq: u32 = switch (cpu_clk_source) {
             .pll_clk => |pll_clk| pll_clk.cpu_freq.freq(),
             .xtal_clk => |div| xtal_clk_freq / div,
@@ -149,7 +149,7 @@ pub fn init_lp_fast() void {
     rom.functions.ets_delay_us(3);
 }
 
-fn switch_to_pll(cpu_freq: CpuClockSource.PllClock.CpuFreq) void {
+fn switch_to_pll(cpu_freq: CPU_ClockSource.PllClock.CPU_Freq) void {
     const div = cpu_freq.divider();
 
     // C6 TRM v1.2 §8.2.4.1, Table 8.2-2: CPU must be an integer multiple of
