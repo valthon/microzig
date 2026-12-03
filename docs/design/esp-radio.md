@@ -97,8 +97,8 @@ rejects negative dimensions.
 Pass an initialized, aligned, writable `u32` wake flag to
 `port/espressif/esp/src/hal/radio/osi.zig:queue_send_from_isr`, which ORs the result into it.
 Task queue operations and semaphore take use zero ticks to probe and the blocking sentinel to
-wait indefinitely. BLE's void NPL event and event-queue init hooks panic on exhaustion. Coex NPL
-callout init can return `ENOMEM` for either object allocation. Wi-Fi event-group and NVS slots panic.
+wait indefinitely. BLE's void NPL event and event-queue init hooks panic on exhaustion. C6 NPL
+callout init, BLE-only and coexistence, returns `ENOMEM` for either object allocation. Wi-Fi event-group and NVS slots panic.
 The C6 Wi-Fi modem-sleep retention hooks are unimplemented.
 
 ### Protocols
@@ -215,7 +215,7 @@ The ESP port's `test` step (`port/espressif/esp/build.zig:build`) runs these hos
 - “public Wi-Fi deinit completes when StaStop calls public init” checks common lifecycle refusal from a Wi-Fi callback. “public Wi-Fi stop hands every stop step the reserved ioctl” checks the coex stop allocation. `hal-host-wifi_only` runs “single-radio adapter runs before driver init and releases the radio on failure”. All three are in `radio/wifi.zig`. See the [Wi-Fi evidence](esp-wifi-handle.md#evidence) for the other handle and cleanup tests.
 - “a driver deinit without heap for its ioctl stays pending and is retried” and “a deleted blob task is freed into the callback route, the PP task only by teardown” in `radio/osi.zig` check deinit allocation and worker reclamation.
 - The separate ESP-NOW host test artifact runs “ownership, start requirement, init rollback, and late callback after deinit”, “delayed completion prevents teardown and reuse until the old send completes”, “ESP-NOW rejects lifecycle re-entry before changing ownership” and “a Wi-Fi + BLE selection runs ESP-NOW over Wi-Fi” in `radio/espnow_session.zig`. These tests exercise the wrapper and leave Wi-Fi ordering and vendor API exclusivity to callers.
-- “C6 coexistence callout init returns ENOMEM and rolls back either allocation failure” in `radio/ble/npl.zig` covers rollback and retry. There is no direct test for void-hook exhaustion.
+- “C6 BLE-only and coexistence callout init returns ENOMEM and rolls back either allocation failure” in `radio/ble/npl.zig` covers rollback and retry in both C6 images. There is no direct test for void-hook exhaustion.
 - The port records both start orders and Wi-Fi cycling under a live BLE link with
   `selftest_coex_wifi_ble` on Super Mini ESP32-C6. [Port README](../../port/espressif/esp/README.md)
 - The host verifies PHY hook nesting with and without an outer critical section. The
