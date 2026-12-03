@@ -378,13 +378,7 @@ fn sem_count(h: *Handle) linksection(".ram_text") callconv(.c) u16 {
     defer cs.leave();
     return @intCast(object(rtos.Semaphore, h).current_value);
 }
-const CalloutAllocation = enum { h2, c6_coex, c6_ble_only };
-const callout_allocation: CalloutAllocation = if (@import("../../compatibility.zig").chip == .esp32_h2)
-    .h2
-else if (microzig.options.hal.radio.radios.coexistence())
-    .c6_coex
-else
-    .c6_ble_only;
+const is_h2 = @import("../../compatibility.zig").chip == .esp32_h2;
 
 fn callout_init(h: *Handle, q: ?*Handle, cb: Callback, arg: ?*anyopaque) callconv(.c) c_int {
     const cs = cs_enter();
@@ -397,16 +391,17 @@ fn callout_init(h: *Handle, q: ?*Handle, cb: Callback, arg: ?*anyopaque) callcon
         return 0;
     }
     // H2 uses the asserting pool paths in IDF v6.1.1 npl_os_freertos.c
-    // lines 1014–1021 and 255–266. C6 coexistence keeps its fallible
-    // controller shim, using BLE_NPL_ENOMEM from nimble_npl.h line 36.
+    // lines 1014–1021 and 255–266. C6 returns BLE_NPL_ENOMEM (nimble_npl.h
+    // line 36) for either allocation and rolls back the callout, where IDF
+    // returns -1 for the callout and asserts on the nested event.
     const co = active.allocator.create(Callout) catch {
-        if (callout_allocation == .h2) @panic("BLE NPL allocation failed");
+        if (is_h2) @panic("BLE NPL allocation failed");
         return no_memory;
     };
     co.* = .{ .handle = h, .event = .{ .ptr = null }, .queue = q };
     const ev = active.allocator.create(Event) catch {
         active.allocator.destroy(co);
-        if (callout_allocation != .c6_coex) @panic("BLE NPL allocation failed");
+        if (is_h2) @panic("BLE NPL allocation failed");
         return no_memory;
     };
     install_event(ev, &co.event, cb, arg);
@@ -661,8 +656,9 @@ test "callout init and deinit own both allocations" {
     try probe_callout_allocation(std.math.maxInt(usize), 0, callout_init);
 }
 
-test "C6 coexistence callout init returns ENOMEM and rolls back either allocation failure" {
-    if (callout_allocation != .c6_coex) return error.SkipZigTest;
+// The name matches the BLE-only C6 host filter but not the H2 one.
+test "C6 BLE-only and coexistence callout init returns ENOMEM and rolls back either allocation failure" {
+    if (is_h2) return error.SkipZigTest;
     try probe_callout_allocation(0, no_memory, callout_init);
     try probe_callout_allocation(1, no_memory, callout_init);
 }
@@ -757,7 +753,7 @@ test "BLE-only NPL stop after queued expiry cancels that event" {
 }
 
 test "H2 BLE-only NPL rounds positive delays and waits at 100 Hz" {
-    if (!@hasDecl(microzig, "ble_scheduler_test") or callout_allocation != .h2)
+    if (!@hasDecl(microzig, "ble_scheduler_test") or !is_h2)
         return error.SkipZigTest;
     const expect = std.testing.expectEqual;
     try expect(100, rtos.Duration.tick_hz);
