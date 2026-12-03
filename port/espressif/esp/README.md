@@ -598,6 +598,31 @@ heap region minus a 16 KiB stack reserve (`core/src/allocator.zig`, `heap` and
 Lifecycle evidence is under "Wi-Fi station and RTOS"; NVS evidence is under
 "NVS board self-test".
 
+### ESP32-C6 software restart
+
+`hal.system.restart()` restarts an ESP32-C6 through ROM and never returns.
+It follows the ESP-IDF v6.1.1 C6 `esp_restart_noos()` and
+`esp_system_reset_modules_on_exit()` sequence. It masks interrupts, arms the
+RTC watchdog for about one second across flash boot, disables both main
+watchdogs, and switches to RAM before disabling the instruction cache. It
+drains enabled UARTs, restores the modem syscon and lpcon defaults, pulses
+the PCR module resets, then switches the CPU to undivided XTAL with BBPLL
+left running and calls `esp_rom_software_reset_cpu(0)`. The RTC watchdog
+uses the RTC-domain system reset directly as the fallback. The backstop is the
+watchdog's flash-boot protection (TRM v1.2 §15.2.2.4), as in ESP-IDF: the
+second-stage bootloader clears it, and a boot from ROM download mode has none.
+As in ESP-IDF, the UART drain before the reset is unbounded: a UART stalled
+by hardware flow control can hold `restart()` indefinitely.
+
+MicroZig's C6 startup gates and resets MODEM_APB. Restart restores its APB
+access and the analog I²C master clock used by the ESP-IDF v6.1 bootloader's
+`regi2c_enable_block()` check. See [issue #157](https://github.com/valthon/microzig/issues/157).
+The H2 is unaffected by the startup gating in #157. Its MicroZig startup
+leaves the modem clock and reset state alone, and the ESP-IDF v6.1.1 H2
+bootloader enables the analog I²C master before using it. The H2 IDF restart
+path pulses `PCR_MODEM_CONF` without the C6 modem syscon and lpcon reset
+sequence. The H2 flash driver uses the ROM software system reset.
+
 ### I2C master peer self-test
 
 `selftest_i2c` on C3 and C6 expects `SELFTEST i2c DONE pass=8 fail=0`:
