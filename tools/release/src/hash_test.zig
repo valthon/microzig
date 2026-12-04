@@ -3,7 +3,6 @@ const Archive = @import("Archive.zig");
 const Manifest = @import("Manifest.zig");
 
 const IO = std.Io;
-const Allocator = std.mem.Allocator;
 
 /// A test fixture defining a package to hash.
 const TestPackage = struct {
@@ -25,67 +24,41 @@ fn fingerprint_for(name: []const u8, id: u32) u64 {
     return (@as(u64, crc) << 32) | @as(u64, id);
 }
 
-/// Creates a temporary directory with the given files, returning the path.
-/// Caller must clean up the directory.
-fn create_temp_package(
-    allocator: Allocator,
-    io: IO,
-    test_dir_name: []const u8,
-    files: []const TestFile,
-) ![]const u8 {
-    const tmp_path = try allocator.print("/tmp/release-test-{s}", .{test_dir_name});
-    // Clean up any leftover
-    std.Io.Dir.cwd().deleteTree(io, tmp_path) catch {};
-    _ = try std.Io.Dir.cwd().createDirPathOpen(io, tmp_path, .{});
-
-    var pkg_dir = try std.Io.Dir.cwd().openDir(io, tmp_path, .{});
-    defer pkg_dir.close(io);
-
+/// Writes the package files into `dir`, creating parent directories as needed.
+fn write_package_files(io: IO, dir: IO.Dir, files: []const TestFile) !void {
     for (files) |f| {
-        // Create parent directories if needed
-        if (std.Io.Dir.path.dirname(f.path)) |dirname| {
-            pkg_dir.createDirPath(io, dirname) catch |err| switch (err) {
-                error.PathAlreadyExists => {},
-                else => return err,
-            };
-        }
-        const file = try pkg_dir.createFile(io, f.path, .{});
-        defer file.close(io);
-        var write_buf: [4096]u8 = undefined;
-        var writer = file.writer(io, &write_buf);
-        try writer.interface.writeAll(f.content);
-        try writer.interface.flush();
+        if (IO.Dir.path.dirname(f.path)) |dirname| try dir.createDirPath(io, dirname);
+        try dir.writeFile(io, .{ .sub_path = f.path, .data = f.content });
     }
-
-    return tmp_path;
 }
 
 /// Builds an Archive from the given package files and computes the hash,
 /// then compares with `zig fetch` on the equivalent tarball.
-fn verify_hash_matches(
-    allocator: Allocator,
-    io: IO,
-    pkg: TestPackage,
-) !void {
-    const tmp_path = try create_temp_package(allocator, io, pkg.name, pkg.files);
-    defer {
-        std.Io.Dir.cwd().deleteTree(io, tmp_path) catch {};
-        allocator.free(tmp_path);
-    }
+///
+/// Uses the test runner's `std.testing.io`, which carries the process
+/// environment, so the child `zig fetch` inherits it and resolves the same
+/// cache directories as the caller. Scratch files live in a
+/// `std.testing.tmpDir`, so the test does not depend on a POSIX `/tmp`.
+fn run_hash_test(pkg: TestPackage) !void {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var pkg_dir = try tmp.dir.createDirPathOpen(io, "pkg", .{});
+    defer pkg_dir.close(io);
+    try write_package_files(io, pkg_dir, pkg.files);
 
     // Build the paths map for Archive.read_from_fs
     var paths: std.array_hash_map.String(Manifest.PathOrigin) = .empty;
     defer paths.deinit(allocator);
+    defer for (paths.keys()) |k| allocator.free(k);
     for (pkg.files) |f| {
-        try paths.put(allocator, try allocator.dupe(u8, f.path), .in_filesystem);
+        const key = try allocator.dupe(u8, f.path);
+        errdefer allocator.free(key);
+        try paths.put(allocator, key, .in_filesystem);
     }
-    defer {
-        for (paths.keys()) |k| allocator.free(k);
-    }
-
-    // Read the archive from the filesystem
-    var pkg_dir = try std.Io.Dir.cwd().openDir(io, tmp_path, .{});
-    defer pkg_dir.close(io);
 
     var archive = try Archive.read_from_fs(allocator, io, pkg_dir, paths);
     defer archive.deinit(allocator);
@@ -100,49 +73,18 @@ fn verify_hash_matches(
     const release_hash = try archive.hash(allocator, name, semver, id);
     defer allocator.free(release_hash);
 
-    // Create the tar.gz for zig fetch
+    // Write the tar.gz that `zig fetch` will hash, and pass it by absolute
+    // path so the argument is unambiguously a local file, not a URL.
     const tar_gz = try archive.to_tar_gz(allocator);
     defer allocator.free(tar_gz);
-
-    // Write tar.gz to a temp file
-    const tar_gz_path = try allocator.print("/tmp/release-test-{s}.tar.gz", .{pkg.name});
-    defer {
-        std.Io.Dir.cwd().deleteFile(io, tar_gz_path) catch {};
-        allocator.free(tar_gz_path);
-    }
-    {
-        const file = try std.Io.Dir.cwd().createFile(io, tar_gz_path, .{});
-        defer file.close(io);
-        var write_buf: [4096]u8 = undefined;
-        var writer = file.writer(io, &write_buf);
-        try writer.interface.writeAll(tar_gz);
-        try writer.interface.flush();
-    }
-
-    // Build an environment map from the current process environment so that
-    // the child `zig fetch` can resolve its cache directory.
-    var env_map: std.process.Environ.Map = blk: {
-        if (@hasDecl(std.process.Environ.Block, "use_global")) {
-            break :blk try std.process.Environ.createMap(.{ .block = .global }, allocator);
-        }
-        // PosixBlock: build from std.c.environ
-        var m = std.process.Environ.Map.init(allocator);
-        errdefer m.deinit();
-        const env_ptr: [*:null]const ?[*:0]const u8 = @ptrCast(std.c.environ);
-        var i: usize = 0;
-        while (env_ptr[i]) |entry| : (i += 1) {
-            const entry_str = std.mem.span(entry);
-            const eq_pos = std.mem.findScalar(u8, entry_str, '=') orelse continue;
-            try m.put(entry_str[0..eq_pos], entry_str[eq_pos + 1 ..]);
-        }
-        break :blk m;
-    };
-    defer env_map.deinit();
+    const tar_gz_name = "pkg.tar.gz";
+    try tmp.dir.writeFile(io, .{ .sub_path = tar_gz_name, .data = tar_gz });
+    const tar_gz_path = try tmp.dir.realPathFileAlloc(io, tar_gz_name, allocator);
+    defer allocator.free(tar_gz_path);
 
     // Run `zig fetch` to get the reference hash
     const result = std.process.run(allocator, io, .{
         .argv = &.{ "zig", "fetch", tar_gz_path },
-        .environ_map = &env_map,
     }) catch |err| {
         std.debug.print("Failed to run zig fetch: {}\n", .{err});
         return err;
@@ -211,15 +153,6 @@ fn verify_hash_matches(
         });
         return err;
     };
-}
-
-/// Sets up a real Io.Threaded instance for tests that need process spawning.
-fn run_hash_test(pkg: TestPackage) !void {
-    const gpa = std.testing.allocator;
-    var threaded = IO.Threaded.init(gpa, .{});
-    defer threaded.deinit();
-    const io = threaded.io();
-    try verify_hash_matches(gpa, io, pkg);
 }
 
 test "hash matches zig fetch: simple package" {
