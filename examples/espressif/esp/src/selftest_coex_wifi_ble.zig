@@ -231,13 +231,18 @@ fn report_loop() noreturn {
         std.log.info("COEX semaphore task_calls={d} from_isr_calls={d}", .{ stats.task_calls, stats.from_isr_calls });
         if (finished) print_summary();
         std.log.info("COEX order={s}", .{order});
+        const pool = controller.npl_event_pool_low_water();
+        std.log.info("COEX NPL event pool lowest free={d} capacity={d}", .{ pool.lowest_free, pool.capacity });
         std.log.info("SELFTEST {s} DONE pass={d} fail={d} void={d}", .{ suite, passed, checks - passed, @intFromBool(void_run) });
         rtos.sleep(.from_ms_at_least(3000));
     }
 }
 
 pub fn main() void {
-    var heap = microzig.Allocator.init_with_heap(160 * 1024) catch |err| {
+    // The scheduler runs from RAM, leaving less application heap for the
+    // 8 KiB task stack and radio allocations. Reserve 152 KiB for the main
+    // stack to leave room for both.
+    var heap = microzig.Allocator.init_with_heap(152 * 1024) catch |err| {
         fail("heap", err);
         report_loop();
     };

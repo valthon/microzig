@@ -350,8 +350,10 @@ fn peer_advertisement(context: ?*anyopaque, ad: *const radio.bluetooth.host.Adve
 }
 pub fn main() void {
     run_limit = deadline(55000);
-    // The BLE controller's storage comes from the same heap in the coex build.
-    var heap = microzig.Allocator.init_with_heap(if (coex) 160 * 1024 else 65536) catch |err| finish(err);
+    // The coexistence radio heap holds the controller's 8 KiB task stack.
+    // The RAM-resident scheduler further reduces the application heap, so
+    // reserve 152 KiB for the main stack to leave room for BLE NPL allocations.
+    var heap = microzig.Allocator.init_with_heap(if (coex) 152 * 1024 else 65536) catch |err| finish(err);
     if (coex) {
         radio_heap = radio.SharedHeap.init(&radio_heap_buffer) catch |err| finish(err);
         radio.attach_shared_heap(&radio_heap) catch |err| finish(err);

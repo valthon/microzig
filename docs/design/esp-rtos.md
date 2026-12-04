@@ -127,6 +127,33 @@ not do SMP, tickless idle or stack-overflow detection. Long waits and SYSTIMER w
     matching FreeRTOS `xTickCount` while ticks are pending. Finite waits retain one absolute
     deadline and compute remaining time with interrupts masked. Sleep insertion uses that
     remaining duration and the same serviced count, so both select the same deadline and epoch.
+11. **The scheduler itself runs from RAM.** In ReleaseSmall images, every
+    scheduler function except the lifecycle functions in table 7 is linked into `.ram_text`,
+    in every image that links `hal.rtos`. That covers the tick and dispatch path, every
+    synchronization operation and the queue and list helpers they share. These functions
+    fetch no code or constant from flash: no jump table, no anonymous aggregate, no panic
+    message, no compiler-rt or libc routine outside ROM. A panic leaves through a cold
+    function named `fail` or `fail_*`, which forms its message in flash. The scheduler masks
+    interrupts and sets the dispatch interrupt pending through port-local helpers in
+    `rtos.zig` that are `inline` or in `.ram_text`, not through the out-of-line helpers in
+    `core/` and `modules/riscv32-common`, which other ports share. Debug and ReleaseSafe
+    images keep safety panics whose messages are in flash. Other optimize modes are not
+    checked.
+
+    The invariant bounds what the scheduler fetches, not what runs after it. A dispatch can
+    switch to a task whose code is in flash. In images without the portable 802.15.4 MAC, the
+    flash cache is turned off only inside `hal.flash` and light sleep entry (`sleep_c6.zig`,
+    `sleep_h2.zig`), both with every interrupt masked, so neither a tick nor an ISR wake can
+    dispatch while it is off. The portable images keep their cache-off dispatch guard, which
+    `portable_radio_hal_source` in `port/espressif/esp/build.zig` adds.
+
+    ESP-IDF v6.1.1 keeps in internal RAM the `FromISR` functions, the list insertion and
+    removal they use, `xTaskGetSchedulerState`, the tick and the context switch, and leaves
+    task-context FreeRTOS calls in flash (`components/freertos/linker.lf`,
+    `FREERTOS_IN_IRAM=n`). MicroZig also keeps its task-context synchronization calls in RAM,
+    because one timed operation serves both contexts: an ISR or RAM code may call
+    `lock_with_timeout`, `take_with_timeout`, a queue `put` or `get`, or
+    `Signal.wait_with_timeout` with `.non_blocking`.
 
 ## Design tables
 
@@ -255,6 +282,41 @@ checks serviced ticks and deferred dispatch separately.
 
 Not a standard implementation; the API comments in `rtos.zig` are the contract.
 
+### 7. Placement
+
+| Code | Section | ESP-IDF v6.1.1 counterpart (`components/freertos/linker.lf`) |
+| --- | --- | --- |
+| Tick interrupt, dispatch, `select_next`, `yield_from_isr`, `idle` | `.ram_vectors`, `.ram_text` | `xTaskIncrementTick`, `vTaskSwitchContext`, `vPortYieldFromISR`, `portasm` |
+| `make_ready`, `clear_wait`, `require_unowned_task` and the priority recomputation | `.ram_text` | `xTaskRemoveFromEventList`, `prvResetNextTaskUnblockTime` |
+| `ReadyPriorityQueue`, `ReadyTaskConstraint`, `DoublyLinkedList`, `PriorityWaitQueue` | `.ram_text` | `list.c` `vListInsertEnd`, `uxListRemove` |
+| `Semaphore`, `Mutex`, `MutexState`, `acquire_mutex`, `release_mutex`, `TypeErasedQueue`, `Queue(T)`, `Signal(T)`: every method, `*_from_isr` and timed forms alike | `.ram_text` | `queue.c` `FromISR` functions and their copy helpers (RAM); `xQueueSemaphoreTake`, `xQueueGenericSend`, `xQueueReceive` (flash) |
+| `sleep`, `yield`, `yield_inner`, `get_current_task`, `in_isr`, `is_initialized`, `now_ticks`, `Duration`, `ResolvedTimeout` | `.ram_text` or inlined into the caller | `xTaskGetTickCount`, `xTaskGetTickCountFromISR`, `xTaskGetSchedulerState`, `xPortInIsrContext` |
+| Lifecycle: `init`, `init_scheduler`, `spawn`, `join`, `rtos.detach_task`, `RTOS_State.detach_task`, `free_exited_task`, `wait_and_free`, `change_priority`, `set_base_priority`, `log_task_info`, `Context.format`, `task_prepare.prepare_task`; in portable images `reserve_phy_priority` and `require_application_priority` | flash | `xTaskCreate*`, `vTaskDelete`, `vTaskPrioritySet` (flash) |
+
+Lifecycle functions run in task context with the flash cache on. These functions
+may call the allocator and other RAM functions. The RAM scheduler paths do not
+call them. BLE images use `with_ble` to place the standard allocator separately
+for controller allocation callbacks. See [Callbacks in RAM](esp32-h2-ble.md#callbacks-in-ram).
+
+H2 images map the ROM's 64-bit division routines and `memcpy`, `memmove` and `memset`, as C3
+and C6 images already do. The addresses come from IDF v6.1.1 `esp32h2.rom.libgcc.ld`,
+`esp32h2.rom.libc.ld` and `esp32h2.rom.libc-suboptimal_for_misaligned_mem.ld`. IDF links the
+first two by default; it links the third only with `LIBC_OPTIMIZED_MISALIGNED_ACCESS` off and
+otherwise uses IRAM copies of `memcpy` and `memmove`. MicroZig takes the ROM copies, as its C6
+port already does. `ld/esp32_h2/ble_rom.ld`, which added a subset for BLE images only, goes.
+H2 images whose code uses those routines change; C3 and C6 images do not.
+
+The portable 802.15.4 linker script drops its `DoublyLinkedList`, `ReadyPriorityQueue` and
+`ReadyTaskConstraint` patterns, which the source now places. It keeps the lines for standard-library helpers that Debug builds emit out of line,
+and the core and CPU helpers, which other portable code calls too.
+
+Switches in RAM functions are written so that LLVM emits no jump table (ranges and `if`
+chains over the few states), aggregate constants become scalars, and `@panic` becomes a
+call to a `fail` function. Internally, the wait loops pass a scalar remaining
+duration with dedicated values for expiry and no deadline. The public
+`ResolvedTimeout.tick` converts it to the optional-duration error union inline.
+The placement check proves each image it reads.
+
 ## Prior art
 
 - FreeRTOS-Kernel V11.3.3 `tasks.c`, which ESP-IDF v6.1.1 `components/freertos` builds on:
@@ -306,6 +368,16 @@ Not a standard implementation; the API comments in `rtos.zig` are the contract.
   queued, and regular and recursive mutexes held by the same task.
 - Invariant 9: the host test of the generated portable scheduler checks that a PHY task
   retains its reserved priority after releasing a mutex it was waiting on.
+- Invariant 11: `zig build test-ram-placement -Doptimize=ReleaseSmall` in
+  `examples/espressif/esp` reads `selftest_rtos` on C3, C6 and H2, a portable 802.15.4 image
+  and the checked BLE images. In each image it walks every scheduler function in table 7
+  except the lifecycle functions, and fails on a reference into flash other than a call to a
+  `fail` function, or on a non-lifecycle scheduler function linked outside RAM text.
+  Every selected firmware image must provide scheduler roots. The walk follows
+  linked RAM symbols regardless of spelling. The interrupt stack's end address
+  is allowed at the trap vector's stack setup site. The ReleaseSmall build of the examples runs it too. Functions an image does not instantiate are not checked
+  there, so a link-only image that references every public scheduler method on each chip is
+  among those read. Each link-only image must retain its named entry points.
 - Invariant 10: host tests inject several elapsed periods, a duplicate counter sample, and counter
   and sleep-list rollover. A pending gap before semaphore registration checks that the deadline
   uses serviced time. Conversion tests cover 400 Hz, 1 kHz, 2 kHz and 3 kHz.

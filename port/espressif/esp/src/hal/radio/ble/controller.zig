@@ -7,6 +7,7 @@ const security_hardware = @import("smp_hardware.zig");
 const rtos = @import("../../rtos.zig");
 const rng = @import("../../rng.zig");
 const blob_osi = @import("../blob_osi.zig");
+const shared_heap = @import("../shared_heap.zig");
 const callbacks = @import("../callback_context.zig");
 const host_test = callbacks.host_test;
 const paint_stack: ?u8 = if (host_test and !@hasDecl(microzig, "ble_scheduler_test")) null else microzig.options.hal.rtos.paint_stack_byte;
@@ -39,9 +40,31 @@ pub fn supports_source(allowlist: []const c_int, source: c_int) bool {
     return std.mem.indexOfScalar(c_int, allowlist, source) != null;
 }
 
+extern const __ble_heap_ram_start: u8;
+extern const __ble_heap_ram_end: u8;
+
+const RAM_Range = struct {
+    start: usize,
+    end: usize,
+
+    fn contains(ram: RAM_Range, address: usize, size: usize) bool {
+        return address >= ram.start and address < ram.end and size <= ram.end - address;
+    }
+};
+
+noinline fn check_allocator_residency(allocator: std.mem.Allocator, ram: RAM_Range) error{AllocatorNotResident}!void {
+    const table = allocator.vtable;
+    if (!ram.contains(@intFromPtr(table), @sizeOf(std.mem.Allocator.VTable)))
+        return error.AllocatorNotResident;
+    if (!ram.contains(@intFromPtr(table.alloc), 1) or
+        !ram.contains(@intFromPtr(table.resize), 1) or
+        !ram.contains(@intFromPtr(table.free), 1))
+        return error.AllocatorNotResident;
+}
+
 pub fn Core(comptime Chip: type) type {
     return struct {
-        pub const Error = Chip.InitError || std.mem.Allocator.Error || error{ WouldBlock, RtosNotInitialized, AlreadyStarted, InvalidCpuClock, ControllerFailed, NotEnabled, InvalidPacket, NoBuffer, TransportFailed, ReceiveOverflow, Timeout };
+        pub const Error = Chip.InitError || std.mem.Allocator.Error || error{ WouldBlock, RtosNotInitialized, AlreadyStarted, AllocatorNotResident, InvalidCpuClock, ControllerFailed, NotEnabled, InvalidPacket, NoBuffer, TransportFailed, ReceiveOverflow, Timeout };
         const ISR = struct {
             source: microzig.cpu.interrupt.Source,
             callback: *const fn (?*anyopaque) callconv(.c) void,
@@ -76,6 +99,10 @@ pub fn Core(comptime Chip: type) type {
 
             /// Start from task context after RTOS initialization. Admission
             /// failures are retryable. A failure after the claim requires reboot.
+            /// AllocatorNotResident checks the vtable and its alloc, resize and free
+            /// entries. ReleaseSmall linked-image checks cover the standard heap's
+            /// full cache-off path. Custom allocators must keep that path, their
+            /// state and their storage in internal RAM.
             pub fn start(self: *Controller, allocator: std.mem.Allocator) Error!void {
                 comptime {
                     @export(&blob_putchar, .{ .name = "_putchar" });
@@ -85,15 +112,27 @@ pub fn Core(comptime Chip: type) type {
                     Chip.export_symbols();
                     microzig.cpu.interrupt.expect_handler(.interrupt29, interrupt_handler);
                 }
-                const admission = try self.admit_and_claim(allocator, Chip.admit, Chip.pin_admission);
+                const ram: RAM_Range = .{
+                    .start = @intFromPtr(&__ble_heap_ram_start),
+                    .end = @intFromPtr(&__ble_heap_ram_end),
+                };
+                const admission = try self.prepare_start(
+                    allocator,
+                    ram,
+                    Chip.admit,
+                    Chip.pin_admission,
+                    if (@hasDecl(Chip, "init_radio")) null else Chip.prepare,
+                );
                 errdefer @atomicStore(Phase, &self.phase, .failed, .release);
-                try Chip.prepare(allocator, admission);
                 try self.npl_state.start(Chip.callout_priority, reap_tasks);
                 try checked(abi.esp_register_ext_funcs(&ext_funcs));
                 try checked(abi.esp_register_npl_funcs(&npl.funcs));
                 try Chip.clocks_on();
                 var cfg = common_config(Chip.Config);
                 Chip.configure(&cfg, admission);
+                var counts: abi.NplCountInfo = .{};
+                try checked(abi.r_ble_get_npl_element_info(&cfg, &counts));
+                try self.npl_state.init_event_pool(counts.evt_count);
                 try checked(abi.ble_osi_coex_funcs_register(&Chip.coex_funcs));
                 try Chip.coex_init();
                 try checked(abi.esp_ble_register_bb_funcs());
@@ -135,11 +174,13 @@ pub fn Core(comptime Chip: type) type {
                 @atomicStore(bool, &keys_enabled, true, .release);
             }
 
-            fn admit_and_claim(
+            fn prepare_start(
                 self: *Controller,
                 allocator: std.mem.Allocator,
+                ram: ?RAM_Range,
                 comptime admit: fn () Chip.InitError!Chip.Admission,
                 comptime pin_admission: fn (Chip.Admission) void,
+                comptime prepare: ?fn (std.mem.Allocator, Chip.Admission) Chip.InitError!void,
             ) Error!Chip.Admission {
                 const initialized = rtos.is_initialized();
                 // Resolving the marked callback context needs a current task.
@@ -147,12 +188,53 @@ pub fn Core(comptime Chip: type) type {
                     return error.WouldBlock;
                 if (!initialized) return error.RtosNotInitialized;
 
+                if (prepare) |prepare_chip| {
+                    const admission = try self.admit_and_claim(allocator, allocator, ram, admit, pin_admission);
+                    errdefer @atomicStore(Phase, &self.phase, .failed, .release);
+                    try prepare_chip(allocator, admission);
+                    return admission;
+                }
+
+                // The C6 radio owns the lock across allocator selection,
+                // admission and acquisition of the radio reference.
+                const Claim = struct {
+                    controller: *Controller,
+                    allocator: std.mem.Allocator,
+                    ram: ?RAM_Range,
+                    claimed: bool = false,
+
+                    fn run(claim: *@This(), effective: Chip.RadioInitError!std.mem.Allocator) Error!void {
+                        try claim.controller.admit_and_claim(claim.allocator, effective, claim.ram, admit, pin_admission);
+                        claim.claimed = true;
+                    }
+                };
+                var claim: Claim = .{ .controller = self, .allocator = allocator, .ram = ram };
+                errdefer if (claim.claimed) @atomicStore(Phase, &self.phase, .failed, .release);
+                try Chip.init_radio(allocator, &claim, Error, Claim.run);
+            }
+
+            fn admit_and_claim(
+                self: *Controller,
+                allocator: std.mem.Allocator,
+                effective: Chip.InitError!std.mem.Allocator,
+                ram: ?RAM_Range,
+                comptime admit: fn () Chip.InitError!Chip.Admission,
+                comptime pin_admission: fn (Chip.Admission) void,
+            ) Error!Chip.Admission {
                 // Clock configuration takes this same mask. Validate and pin
                 // the profile without allowing a clock change before claim.
                 const cs = cs_enter();
                 defer cs.leave();
+                // A missing coexistence shared heap is reported before admission, as
+                // radio init reported it before the residency check existed.
+                const blob_allocator = try effective;
                 const admission = try admit();
                 if (active != null) return error.AlreadyStarted;
+                if (ram) |range| {
+                    try check_allocator_residency(allocator, range);
+                    if (blob_allocator.vtable != allocator.vtable)
+                        try check_allocator_residency(blob_allocator, range);
+                }
                 pin_admission(admission);
                 self.queue = .init(&self.storage);
                 self.npl_state = .{ .allocator = allocator };
@@ -176,6 +258,16 @@ pub fn Core(comptime Chip: type) type {
                     if (byte != paint) break i;
                 } else task.stack.len;
                 return .{ .used = task.stack.len - first_used, .capacity = task.stack.len };
+            }
+
+            /// The NPL event pool's capacity and the fewest free events it has had since start;
+            /// both are zero before `start` creates the pool.
+            pub fn npl_event_pool_low_water(self: *const Controller) struct { lowest_free: u16, capacity: u16 } {
+                const cs = cs_enter();
+                defer cs.leave();
+                if (@atomicLoad(Phase, &self.phase, .acquire) == .idle) return .{ .lowest_free = 0, .capacity = 0 };
+                const pool = &self.npl_state.event_pool;
+                return .{ .lowest_free = pool.min_free, .capacity = pool.num_blocks };
             }
 
             /// HCI command without an H4 type byte; the transport copies it.
@@ -325,6 +417,7 @@ pub fn Core(comptime Chip: type) type {
                     std.debug.assert(active == null);
                     pins += 1;
                 }
+                fn prepare(_: std.mem.Allocator, _: Chip.Admission) Chip.InitError!void {}
             };
             const expect = std.testing.expectEqual;
             const expect_error = std.testing.expectError;
@@ -343,16 +436,16 @@ pub fn Core(comptime Chip: type) type {
                 if (coex_enabled) {
                     const scope = callbacks.Scope.enter();
                     defer scope.leave();
-                    try expect_error(error.RtosNotInitialized, candidate.admit_and_claim(alloc, Probe.admit, Probe.pin));
+                    try expect_error(error.RtosNotInitialized, candidate.prepare_start(alloc, null, Probe.admit, Probe.pin, Probe.prepare));
                 }
                 {
                     microzig.radio_test.in_isr = true;
                     defer microzig.radio_test.in_isr = false;
-                    try expect_error(error.WouldBlock, candidate.admit_and_claim(alloc, Probe.admit, Probe.pin));
+                    try expect_error(error.WouldBlock, candidate.prepare_start(alloc, null, Probe.admit, Probe.pin, Probe.prepare));
                     try expect_error(error.WouldBlock, owner.check_phase(true));
                     try expect_error(error.WouldBlock, owner.check_phase(false));
                 }
-                try expect_error(error.RtosNotInitialized, candidate.admit_and_claim(alloc, Probe.admit, Probe.pin));
+                try expect_error(error.RtosNotInitialized, candidate.prepare_start(alloc, null, Probe.admit, Probe.pin, Probe.prepare));
                 try expect(prior, active);
                 try expect(.idle, candidate.phase);
 
@@ -361,25 +454,39 @@ pub fn Core(comptime Chip: type) type {
                 if (coex_enabled) {
                     const scope = callbacks.Scope.enter();
                     defer scope.leave();
-                    try expect_error(error.WouldBlock, candidate.admit_and_claim(alloc, Probe.admit, Probe.pin));
+                    try expect_error(error.WouldBlock, candidate.prepare_start(alloc, null, Probe.admit, Probe.pin, Probe.prepare));
                 }
-                try expect_error(error.InvalidCpuClock, candidate.admit_and_claim(alloc, Probe.admit, Probe.pin));
+                try expect_error(error.InvalidCpuClock, candidate.prepare_start(alloc, null, Probe.admit, Probe.pin, Probe.prepare));
                 if (coex_enabled) {
                     Probe.failure = error.SharedHeapNotAttached;
-                    try expect_error(error.SharedHeapNotAttached, candidate.admit_and_claim(alloc, Probe.admit, Probe.pin));
+                    try expect_error(error.SharedHeapNotAttached, candidate.prepare_start(alloc, null, Probe.admit, Probe.pin, Probe.prepare));
                 }
                 try expect(prior, active);
                 try expect(.idle, candidate.phase);
                 try expect(0, Probe.pins);
                 Probe.failure = null;
                 if (prior == null) {
-                    try expect(admitted, try candidate.admit_and_claim(alloc, Probe.admit, Probe.pin));
+                    try expect_error(error.AllocatorNotResident, candidate.prepare_start(alloc, .{ .start = 0, .end = 0 }, Probe.admit, Probe.pin, Probe.prepare));
+                    try expect(prior, active);
+                    try expect(.idle, candidate.phase);
+                    try expect(0, Probe.pins);
+                    if (coex_enabled) {
+                        var route: shared_heap.TestRoute = .{};
+                        route.install(.{ .ptr = alloc.ptr, .vtable = @ptrFromInt(@alignOf(std.mem.Allocator.VTable)) });
+                        defer route.restore();
+                        const ram: RAM_Range = .{ .start = 4096, .end = std.math.maxInt(usize) };
+                        try expect_error(error.AllocatorNotResident, candidate.prepare_start(alloc, ram, Probe.admit, Probe.pin, null));
+                        try expect(prior, active);
+                        try expect(.idle, candidate.phase);
+                        try expect(0, Probe.pins);
+                    }
+                    try expect(admitted, try candidate.prepare_start(alloc, null, Probe.admit, Probe.pin, Probe.prepare));
                     try expect(&candidate, active);
                     try expect(.starting, candidate.phase);
                     try expect(1, Probe.pins);
                     candidate.phase = .idle;
                 } else {
-                    try expect_error(error.AlreadyStarted, candidate.admit_and_claim(alloc, Probe.admit, Probe.pin));
+                    try expect_error(error.AlreadyStarted, candidate.prepare_start(alloc, null, Probe.admit, Probe.pin, Probe.prepare));
                     try expect(prior, active);
                     try expect(0, Probe.pins);
                 }
@@ -393,6 +500,44 @@ pub fn Core(comptime Chip: type) type {
                 else
                     try expect_error(error.NotEnabled, owner.check_phase(true));
             }
+        }
+
+        pub fn test_effective_allocator(comptime Radio: type) !void {
+            if (coex_enabled or !@hasDecl(microzig, "ble_scheduler_test")) return error.SkipZigTest;
+            const Probe = struct {
+                fn admit() Chip.InitError!Chip.Admission {}
+                fn pin(_: Chip.Admission) void {}
+            };
+            const allocator = std.testing.allocator;
+            var vtable = allocator.vtable.*;
+            vtable.resize = @ptrFromInt(2);
+            const previous: std.mem.Allocator = .{ .ptr = allocator.ptr, .vtable = &vtable };
+            const ram: RAM_Range = .{ .start = 4096, .end = std.math.maxInt(usize) };
+            var candidate: Controller = .{};
+            const initialized = rtos.TestScheduler.swap_initialized(true);
+            defer _ = rtos.TestScheduler.swap_initialized(initialized);
+            defer active = null;
+
+            {
+                try Radio.init(previous);
+                defer Radio.deinit();
+                try std.testing.expectError(error.AllocatorNotResident, candidate.prepare_start(
+                    allocator,
+                    ram,
+                    Probe.admit,
+                    Probe.pin,
+                    null,
+                ));
+                try std.testing.expectEqual(Phase.idle, candidate.phase);
+                try std.testing.expect(active == null);
+            }
+
+            // The first owner's single release must leave no reference behind.
+            // Otherwise the retry would still see the rejected vtable.
+            _ = try candidate.prepare_start(allocator, ram, Probe.admit, Probe.pin, null);
+            defer Radio.deinit();
+            try std.testing.expectEqual(Phase.starting, candidate.phase);
+            try std.testing.expect(active == &candidate);
         }
 
         pub fn test_scheduler() !void {
@@ -695,18 +840,36 @@ pub fn Core(comptime Chip: type) type {
             }
         }.handler };
 
-        fn require_task() void {
-            if (callbacks.in_isr()) @panic("BLE controller called a task-only hook from an ISR");
+        noinline fn fail(comptime message: []const u8) noreturn {
+            @branchHint(.cold);
+            @panic(message);
         }
 
-        fn hook_malloc(len: usize) callconv(.c) ?*anyopaque {
-            require_task();
-            return blob_osi.malloc(len);
+        inline fn require_task() void {
+            if (@call(.always_inline, callbacks.in_isr, .{}))
+                fail("BLE controller called a task-only hook from an ISR");
         }
 
-        fn hook_free(ptr: ?*anyopaque) callconv(.c) void {
+        inline fn hook_allocator() std.mem.Allocator {
+            // Admission requires an attached, resident shared heap before the
+            // callbacks are registered. The route cannot change afterward.
+            return if (coex_enabled)
+                @call(.always_inline, shared_heap.route, .{}) orelse fail("BLE shared heap not attached")
+            else
+                blob_osi.callback_allocator();
+        }
+
+        fn hook_malloc(len: usize) linksection(".ram_text") callconv(.c) ?*anyopaque {
             require_task();
-            blob_osi.free(ptr);
+            const alloc_len = blob_osi.prefixed_len(len) orelse return null;
+            const buf = hook_allocator().rawAlloc(alloc_len, blob_osi.allocation_alignment, @returnAddress()) orelse return null;
+            return blob_osi.store_prefix(buf, len);
+        }
+
+        fn hook_free(ptr: ?*anyopaque) linksection(".ram_text") callconv(.c) void {
+            require_task();
+            if (ptr == null) return;
+            hook_allocator().rawFree(blob_osi.prefixed_buffer(ptr.?), blob_osi.allocation_alignment, @returnAddress());
         }
 
         fn hook_task_create(entry: ?*anyopaque, name: [*c]const u8, stack: u32, arg: ?*anyopaque, priority: u32, handle: ?*anyopaque, _: u32) callconv(.c) i32 {
@@ -869,4 +1032,17 @@ fn common_config(comptime Config: type) Config {
     // added in v6.1 stay 0, their Kconfig defaults.
     cfg.priority_level_cfg = 1 << 4 | 1 << 2;
     return cfg;
+}
+
+test "BLE admission checks each allocator entry used by the controller" {
+    const allocator = std.testing.allocator;
+    var vtable = allocator.vtable.*;
+    const ram: RAM_Range = .{ .start = 4096, .end = std.math.maxInt(usize) };
+    const candidate: std.mem.Allocator = .{ .ptr = allocator.ptr, .vtable = &vtable };
+    try check_allocator_residency(candidate, ram);
+    inline for (.{ "alloc", "resize", "free" }) |entry| {
+        @field(vtable, entry) = @ptrFromInt(2);
+        try std.testing.expectError(error.AllocatorNotResident, check_allocator_residency(candidate, ram));
+        vtable = allocator.vtable.*;
+    }
 }

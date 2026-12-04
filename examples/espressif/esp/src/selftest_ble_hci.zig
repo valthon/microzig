@@ -54,6 +54,8 @@ pub fn main() !void {
     check_advertising(&controller) catch done(passed, 1);
     passed += 1;
     std.log.info("SELFTEST ble_hci advertising: PASS", .{});
+    const pool = controller.npl_event_pool_low_water();
+    std.log.info("SELFTEST ble_hci NPL event pool lowest free: {d} / {d}", .{ pool.lowest_free, pool.capacity });
     if (is_h2) {
         if (controller.stack_high_water()) |used| {
             std.log.info("SELFTEST ble_hci controller stack high-water mark: {d} / {d} bytes", .{ used.used, used.capacity });

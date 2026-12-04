@@ -1,4 +1,6 @@
 //! Hardware-free MicroZig configuration for the BLE-only OSI scheduler test.
+const std = @import("std");
+
 pub const config = .{ .chip_name = @import("test-ble-options").chip_name };
 pub const ble_scheduler_test = {};
 pub const drivers = @import("drivers");
@@ -22,6 +24,18 @@ pub const options = .{ .hal = .{
 } };
 
 pub const radio_test = struct {
+    pub const Mutex = struct {
+        inner: std.Io.Mutex = .init,
+
+        pub fn lock(self: *@This()) void {
+            self.inner.lockUncancelable(std.testing.io);
+        }
+
+        pub fn unlock(self: *@This()) void {
+            self.inner.unlock(std.testing.io);
+        }
+    };
+    pub var clock_source: u2 = 1;
     pub var in_isr = false;
     pub var on_unmask: ?*const fn () void = null;
     pub var npl_clock_ticks: u52 = 0;

@@ -9,6 +9,16 @@ pub const Mbuf = extern struct {
     next: ?*Mbuf,
 };
 pub const PacketHeader = extern struct { len: u16, flags: u16, next: ?*anyopaque };
+/// ESP-IDF v6.1.1 porting/npl/freertos/include/nimble/npl_freertos.h. Both IDF `bt.c` files
+/// zero it before `r_ble_get_npl_element_info`, so a query starts from zero here too.
+pub const NplCountInfo = extern struct {
+    evt_count: u16 = 0,
+    evtq_count: u16 = 0,
+    co_count: u16 = 0,
+    sem_count: u16 = 0,
+    mutex_count: u16 = 0,
+};
+pub extern fn r_ble_get_npl_element_info(*anyopaque, *NplCountInfo) c_int;
 pub extern fn esp_register_ext_funcs(*const ExtFuncs) c_int;
 pub extern fn esp_register_npl_funcs(*const anyopaque) c_int;
 pub extern fn ble_osi_coex_funcs_register(*const CoexFuncs) c_int;

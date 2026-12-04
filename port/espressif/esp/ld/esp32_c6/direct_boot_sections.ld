@@ -29,7 +29,8 @@ SECTIONS
 
   _drom_size = . - _drom_start;
 
-  .ram_text ORIGIN(IRAM) : AT(_irom_size + _drom_size)
+  PROVIDE(_ble_heap_size = 0);
+  .ram_text (ORIGIN(IRAM) + _ble_heap_size) : AT(_irom_size + _drom_size + _ble_heap_size)
   {
     . = ALIGN(16);
     microzig_ram_text_start = .;
@@ -53,14 +54,13 @@ SECTIONS
     microzig_ram_text_end = .;
   } > IRAM
 
-  . = ALIGN(16);
-  _iram_size = . - microzig_ram_text_start;
+  _iram_size = _ble_heap_size + SIZEOF(.ram_text);
 
   _dram_start = ORIGIN(DRAM) + _iram_size;
   .data _dram_start : AT(_irom_size + _drom_size + _iram_size)
   {
     . = ALIGN(16);
-    /* put microzig_data_start right before .ram_text */
+    /* The startup copy begins at the first RAM byte, including any BLE sections. */
     microzig_data_start = . - _iram_size;
     *(.sdata*)
     *(.data*)

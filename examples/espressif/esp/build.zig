@@ -236,6 +236,111 @@ pub fn build(b: *std.Build) void {
     stock_ble.exe.expect_errors = .{ .contains = "no module named 'esp-h2-ble-archives' available within module 'hal'" };
     test_step.dependOn(&stock_ble.exe.step);
 
+    const stock_c6_ble = mb.add_firmware(.{
+        .name = "c6-ble-without-opt-in",
+        .target = mb.ports.esp.chips.esp32_c6,
+        .optimize = .ReleaseSmall,
+        .root_source_file = stock_ble_source,
+    });
+    stock_c6_ble.exe.expect_errors = .{ .contains = "no module named 'with_ble' available within module 'hal'" };
+    test_step.dependOn(&stock_c6_ble.exe.step);
+
+    // The preferred artifact format can change without changing the boot layout.
+    const esp = mb.ports.esp;
+    for ([_]struct { name: []const u8, target: *const microzig.Target }{
+        .{ .name = "image", .target = esp.chips.esp32_c6.derive(.{ .preferred_binary_format = .binary }) },
+        .{ .name = "direct-elf", .target = esp.chips.esp32_c6_direct_boot.derive(.{ .preferred_binary_format = .elf }) },
+        .{ .name = "direct-esp", .target = esp.chips.esp32_c6_direct_boot.derive(.{
+            .preferred_binary_format = esp.chips.esp32_c6.preferred_binary_format,
+        }) },
+        .{ .name = "flashless", .target = esp.chips.esp32_c6_flashless.derive(.{ .preferred_binary_format = .elf }) },
+    }) |probe_target| {
+        const fw = mb.add_firmware(.{
+            .name = b.fmt("c6-ble-layout-{s}", .{probe_target.name}),
+            .target = esp.with_ble(probe_target.target),
+            .optimize = .ReleaseSmall,
+            .root_source_file = b.path("src/ble_scan.zig"),
+        });
+        add_ble_options(b, fw, ble_scan_seconds, ble_peer_name);
+        add_antenna_option(b, fw, antenna);
+        fw.exe.getEmittedBin().addStepDependencies(test_step);
+    }
+
+    // Build with copies of the older section layouts and their shared ROM files.
+    for ([_]struct { stock: TargetEnum, layout: @TypeOf(esp).BleBootLayout }{
+        .{ .stock = .esp32_h2, .layout = .image_boot },
+        .{ .stock = .esp32_c6, .layout = .image_boot },
+        .{ .stock = .esp32_c6_direct_boot, .layout = .direct_boot },
+        .{ .stock = .esp32_c6_flashless, .layout = .flashless },
+    }) |probe| {
+        const stock = probe.stock.get_target_desc(mb).target;
+        const legacy = b.addRunArtifact(stock.dep.artifact("cat"));
+        legacy.addFileArg(switch (probe.layout) {
+            .image_boot => b.path("src/legacy_ble_layout/image_boot_sections.ld"),
+            .direct_boot => b.path("src/legacy_ble_layout/direct_boot_sections.ld"),
+            .flashless => b.path("src/legacy_ble_layout/flashless_sections.ld"),
+        });
+        if (probe.stock == .esp32_h2) {
+            legacy.addFileArg(mz_dep.path("port/espressif/esp/ld/esp32_h2/rom_functions.ld"));
+        } else {
+            for ([_][]const u8{
+                "rom_functions.ld",
+                "esp32c6.rom.libc.ld",
+                "esp32c6.rom.libc-suboptimal_for_misaligned_mem.ld",
+                "radio_rom_functions.ld",
+            }) |rom| legacy.addFileArg(mz_dep.path(b.fmt("port/espressif/esp/ld/esp32_c6/{s}", .{rom})));
+        }
+        const legacy_script = mb.add_firmware(.{
+            .name = b.fmt("{s}-legacy-script", .{@tagName(probe.stock)}),
+            .target = stock.derive(.{ .linker_script = .{
+                .generate = .memory_regions,
+                .file = legacy.addOutputFileArg("legacy.ld"),
+            } }),
+            .optimize = .ReleaseSmall,
+            .root_source_file = b.path("src/selftest_ble_hci.zig"),
+        }).exe.linker_script.?;
+        const custom = stock.derive(.{
+            .linker_script = .{
+                .generate = .none,
+                .file = legacy_script,
+                .assert_microzig_main = false, // The complete script already has the assertion.
+            },
+        });
+        const ble = mb.add_firmware(.{
+            .name = b.fmt("{s}-custom-script-ble-hci", .{@tagName(probe.stock)}),
+            .target = esp.with_ble_layout(custom, probe.layout),
+            .optimize = .ReleaseSmall,
+            .root_source_file = b.path("src/selftest_ble_hci.zig"),
+        });
+        if (probe.layout == .direct_boot) {
+            // This older layout places .ram_text at the start of SRAM.
+            ble.exe.expect_errors = .{ .contains = "C6 direct-boot BLE requires the script to reserve _ble_heap_size before .ram_text and .data in the startup copy" };
+            _ = ble.exe.getEmittedBin(); // Exercise the linker rather than a compile-only probe.
+            test_step.dependOn(&ble.exe.step);
+        } else {
+            ble.exe.getEmittedBin().addStepDependencies(test_step);
+        }
+
+        if (probe.layout == .image_boot) {
+            const fragment_only = stock.derive(.{
+                .linker_script = .{ .file = b.addWriteFiles().addCopyFile(stock.linker_script.file.?, "fragment.ld") },
+            });
+            for ([_]struct { name: []const u8, target: *const microzig.Target }{
+                .{ .name = "complete", .target = custom },
+                .{ .name = "fragment", .target = fragment_only },
+            }) |script| {
+                const portable = mb.add_firmware(.{
+                    .name = b.fmt("{s}-custom-{s}-ieee802154", .{ @tagName(probe.stock), script.name }),
+                    .target = esp.with_portable_ieee802154(script.target),
+                    .optimize = .ReleaseSmall,
+                    .root_source_file = b.path("src/selftest_ieee802154_iface.zig"),
+                });
+                add_antenna_option(b, portable, antenna);
+                portable.exe.getEmittedBin().addStepDependencies(test_step);
+            }
+        }
+    }
+
     const stock_ble_rng_source = h2_negative_sources.add("h2_ble_rng_without_ble.zig",
         \\const microzig = @import("microzig");
         \\comptime { microzig.export_startup(); }
@@ -509,16 +614,16 @@ pub fn build(b: *std.Build) void {
             .flashless = false,
             .lwip = true,
         } },
-        .{ .name = "selftest_ble_hci", .file = "src/selftest_ble_hci.zig", .chips = &.{ .esp32_c6, .esp32_h2 }, .h2_ble = true, .features = .{ .image_boot_only = true } },
-        .{ .name = "selftest_ble_gate_peer", .file = "src/selftest_ble_gate_peer.zig", .chips = &.{.esp32_c6}, .features = .{ .image_boot_only = true } },
-        .{ .name = "selftest_ble_smp", .file = "src/selftest_ble_smp.zig", .chips = &.{ .esp32_c6, .esp32_h2 }, .h2_ble = true, .features = .{ .image_boot_only = true } },
-        .{ .name = "ble_scan", .file = "src/ble_scan.zig", .chips = &.{.esp32_c6}, .ble_options = true, .features = .{ .image_boot_only = true } },
-        .{ .name = "ble_peripheral", .file = "src/ble_peripheral.zig", .chips = &.{.esp32_c6}, .ble_options = true, .features = .{ .image_boot_only = true } },
-        .{ .name = "ble_central", .file = "src/ble_central.zig", .chips = &.{.esp32_c6}, .ble_options = true, .features = .{ .image_boot_only = true } },
+        .{ .name = "selftest_ble_hci", .file = "src/selftest_ble_hci.zig", .chips = &.{ .esp32_c6, .esp32_h2 }, .ble = true, .features = .{ .image_boot_only = true } },
+        .{ .ble = true, .name = "selftest_ble_gate_peer", .file = "src/selftest_ble_gate_peer.zig", .chips = &.{.esp32_c6}, .features = .{ .image_boot_only = true } },
+        .{ .name = "selftest_ble_smp", .file = "src/selftest_ble_smp.zig", .chips = &.{ .esp32_c6, .esp32_h2 }, .ble = true, .features = .{ .image_boot_only = true } },
+        .{ .ble = true, .name = "ble_scan", .file = "src/ble_scan.zig", .chips = &.{.esp32_c6}, .ble_options = true },
+        .{ .ble = true, .name = "ble_peripheral", .file = "src/ble_peripheral.zig", .chips = &.{.esp32_c6}, .ble_options = true, .features = .{ .image_boot_only = true } },
+        .{ .ble = true, .name = "ble_central", .file = "src/ble_central.zig", .chips = &.{.esp32_c6}, .ble_options = true, .features = .{ .image_boot_only = true } },
         // Wi-Fi + BLE coexistence; its BLE peer is the XIAO ESP32-C6 build below.
-        .{ .name = "selftest_coex_wifi_ble", .file = "src/selftest_coex_wifi_ble.zig", .chips = &.{.esp32_c6}, .wifi_options = true, .features = .{ .image_boot_only = true, .flashless = false, .lwip = true } },
+        .{ .ble = true, .name = "selftest_coex_wifi_ble", .file = "src/selftest_coex_wifi_ble.zig", .chips = &.{.esp32_c6}, .wifi_options = true, .features = .{ .image_boot_only = true, .flashless = false, .lwip = true } },
         // ESP-NOW with BLE advertising in a Wi-Fi + BLE image; flash it on both boards.
-        .{ .name = "selftest_espnow_coex", .file = "src/selftest_espnow.zig", .chips = &.{.esp32_c6}, .xiao_board = true, .antenna_option = true, .features = .{ .image_boot_only = true } },
+        .{ .ble = true, .name = "selftest_espnow_coex", .file = "src/selftest_espnow.zig", .chips = &.{.esp32_c6}, .xiao_board = true, .antenna_option = true, .features = .{ .image_boot_only = true } },
     };
 
     const board_examples: []const BoardExample = &.{
@@ -530,11 +635,11 @@ pub fn build(b: *std.Build) void {
         },
         .{ .name = "selftest_i2c", .file = "src/selftest_i2c.zig", .prefix = "xiao_esp32_c6", .target = mb.ports.esp.boards.seeedstudio.xiao_esp32_c6 },
         // The radio examples again, for the XIAO ESP32-C6's rf switch (see ble_bench.run).
-        .{ .name = "ble_scan", .file = "src/ble_scan.zig", .prefix = "xiao_esp32_c6", .target = mb.ports.esp.boards.seeedstudio.xiao_esp32_c6, .ble_options = true },
-        .{ .name = "ble_peripheral", .file = "src/ble_peripheral.zig", .prefix = "xiao_esp32_c6", .target = mb.ports.esp.boards.seeedstudio.xiao_esp32_c6, .ble_options = true },
-        .{ .name = "ble_central", .file = "src/ble_central.zig", .prefix = "xiao_esp32_c6", .target = mb.ports.esp.boards.seeedstudio.xiao_esp32_c6, .ble_options = true },
-        .{ .name = "selftest_coex_ble_peer", .file = "src/selftest_coex_ble_peer.zig", .prefix = "xiao_esp32_c6", .target = mb.ports.esp.boards.seeedstudio.xiao_esp32_c6, .antenna_option = true },
-        .{ .name = "coex_ble_central", .file = "src/coex_ble_central.zig", .prefix = "xiao_esp32_c6", .target = mb.ports.esp.boards.seeedstudio.xiao_esp32_c6, .antenna_option = true },
+        .{ .ble = true, .name = "ble_scan", .file = "src/ble_scan.zig", .prefix = "xiao_esp32_c6", .target = mb.ports.esp.boards.seeedstudio.xiao_esp32_c6, .ble_options = true },
+        .{ .ble = true, .name = "ble_peripheral", .file = "src/ble_peripheral.zig", .prefix = "xiao_esp32_c6", .target = mb.ports.esp.boards.seeedstudio.xiao_esp32_c6, .ble_options = true },
+        .{ .ble = true, .name = "ble_central", .file = "src/ble_central.zig", .prefix = "xiao_esp32_c6", .target = mb.ports.esp.boards.seeedstudio.xiao_esp32_c6, .ble_options = true },
+        .{ .ble = true, .name = "selftest_coex_ble_peer", .file = "src/selftest_coex_ble_peer.zig", .prefix = "xiao_esp32_c6", .target = mb.ports.esp.boards.seeedstudio.xiao_esp32_c6, .antenna_option = true },
+        .{ .ble = true, .name = "coex_ble_central", .file = "src/coex_ble_central.zig", .prefix = "xiao_esp32_c6", .target = mb.ports.esp.boards.seeedstudio.xiao_esp32_c6, .antenna_option = true },
     };
 
     const flash_table_writes = b.addWriteFiles();
@@ -551,21 +656,19 @@ pub fn build(b: *std.Build) void {
     flash_reservation_tests.root_module.addAnonymousImport("flash_test_partition_table", .{ .root_source_file = flash_table_file });
     test_step.dependOn(&b.addRunArtifact(flash_reservation_tests).step);
 
-    // The BLE controller calls the NPL, mempool and hook callbacks from its IRAM code. Check
-    // that one C6 BLE, one C6 Wi-Fi + BLE and one H2 BLE image keep them, their tables and
-    // everything they reach in RAM. ReleaseSmall only: Debug and ReleaseSafe add safety
-    // panics whose messages are in flash.
-    const ble_ram_step = b.step("test-ble-ram", "Check BLE images for controller callbacks that reach flash");
-    const ble_ram_checker = b.addExecutable(.{
-        .name = "check-ble-ram-callbacks",
+    // Check the scheduler and BLE controller callback paths in linked firmware.
+    // Debug and ReleaseSafe add safety panics whose messages are in flash.
+    const ram_placement_step = b.step("test-ram-placement", "Check scheduler and BLE RAM code in linked firmware");
+    const ram_placement_checker = b.addExecutable(.{
+        .name = "check-ram-placement",
         .root_module = b.createModule(.{
-            .root_source_file = b.path("src/check_ble_ram_callbacks.zig"),
+            .root_source_file = b.path("src/check_ram_placement.zig"),
             .target = b.graph.host,
         }),
     });
-    // Linked fixtures with the same tables: the check must pass the clean one and reject each
-    // way of reaching flash.
+    // Linked fixtures exercise the RAM closure and direct-boot startup copy.
     const Case = @import("src/ble_ram_fixture/case.zig").Case;
+    const ble_ram_layout = b.createModule(.{ .root_source_file = b.path("src/ble_ram_layout.zig") });
     const fixture_target = b.resolveTargetQuery(.{
         .cpu_arch = .riscv32,
         .cpu_model = .{ .explicit = &std.Target.riscv.cpu.generic_rv32 },
@@ -585,17 +688,55 @@ pub fn build(b: *std.Build) void {
             }),
         });
         fixture.root_module.addOptions("fixture_options", options);
+        fixture.root_module.addImport("ble_ram_layout", ble_ram_layout);
         fixture.entry = .disabled;
         fixture.link_emit_relocs = true;
-        fixture.setLinkerScript(b.path("src/ble_ram_fixture/fixture.ld"));
-        const run = b.addRunArtifact(ble_ram_checker);
+        const direct_boot_override: ?[]const u8 = switch (case) {
+            .clean_direct_boot_copy => "",
+            .wrong_direct_boot_copy => "fixture_flash_vma_shift = 0x100;\n",
+            .truncated_direct_boot_copy => "fixture_copy_end = ADDR(.ram_text);\n",
+            .extra_ram_outside_copy => "fixture_copy_end = ADDR(.extra_ram);\n",
+            .extra_ram_wrong_load => "fixture_extra_load_shift = 4;\n",
+            else => null,
+        };
+        if (direct_boot_override) |override| {
+            const layout = b.path("src/ble_ram_fixture/direct_boot.ld");
+            if (override.len == 0) {
+                fixture.setLinkerScript(layout);
+            } else {
+                const script = b.addRunArtifact(esp.chips.esp32_c6.dep.artifact("cat"));
+                script.addFileArg(b.addWriteFiles().add("override.ld", override));
+                script.addFileArg(layout);
+                fixture.setLinkerScript(script.addOutputFileArg("fixture.ld"));
+            }
+        } else {
+            fixture.setLinkerScript(b.path("src/ble_ram_fixture/fixture.ld"));
+        }
+        const run = b.addRunArtifact(ram_placement_checker);
         run.addFileArg(fixture.getEmittedBin());
-        run.expectExitCode(if (case == .clean) 0 else 1);
+        run.addArg(if (case.requires_scheduler()) "--ble" else "--ble-only");
+        if (direct_boot_override != null) run.addArg("--direct-boot-copy");
+        if (case == .required_root_missing) run.addArgs(&.{ "--require", "hal.rtos.sleep" });
+        if (case.diagnostic()) |diagnostic| {
+            run.expectStdErrMatch(diagnostic);
+            if (case == .truncated_direct_boot_copy)
+                run.expectStdErrMatch(".data is outside the direct-boot startup copy destination");
+            run.expectExitCode(1);
+        } else run.expectExitCode(0);
         test_step.dependOn(&run.step);
-        ble_ram_step.dependOn(&run.step);
+        ram_placement_step.dependOn(&run.step);
+        if (case == .scheduler_flash) {
+            const invalid_options = b.addRunArtifact(ram_placement_checker);
+            invalid_options.addFileArg(fixture.getEmittedBin());
+            invalid_options.addArgs(&.{ "--ble-only", "--require", "hal.rtos.get_current_task" });
+            invalid_options.expectStdErrMatch("--require cannot be used with --ble-only");
+            invalid_options.expectExitCode(1);
+            test_step.dependOn(&invalid_options.step);
+            ram_placement_step.dependOn(&invalid_options.step);
+        }
     }
 
-    var ble_ram_images: usize = 0;
+    var ram_placement_images: usize = 0;
     for (examples) |example| {
         // If we specify example, only select the ones that match
         if (maybe_example) |selected_example|
@@ -603,9 +744,13 @@ pub fn build(b: *std.Build) void {
                 continue;
 
         for (std.enums.values(TargetEnum)) |target_enum| {
+            const c6_ble_scan = target_enum.chip() == .esp32_c6 and std.mem.eql(u8, example.name, "ble_scan");
             if (target_enum == .xiao_esp32_c6 and !example.xiao_board)
                 continue;
             if (example.features.image_boot_only and !target_enum.is_image_boot())
+                continue;
+            // Cover the alternate BLE scan layouts in the same mode as the placement check.
+            if (c6_ble_scan and !target_enum.is_image_boot() and optimize != .small)
                 continue;
             // C6 lwIP images need flash capacity for the Wi-Fi blobs and TCP/IP stack;
             // build the image-boot target, excluding direct-boot and RAM-only variants.
@@ -629,7 +774,7 @@ pub fn build(b: *std.Build) void {
                 .name = b.fmt("{s}_{s}", .{ target_desc.prefix, example.name }),
                 .target = if (example.portable_ieee802154)
                     mb.ports.esp.with_portable_ieee802154(target_desc.target)
-                else if (example.h2_ble and target_enum.chip() == .esp32_h2)
+                else if (example.ble)
                     mb.ports.esp.with_ble(target_desc.target)
                 else
                     target_desc.target,
@@ -637,7 +782,7 @@ pub fn build(b: *std.Build) void {
                 .root_source_file = b.path(example.file),
             });
 
-            if (example.h2_ble and target_enum.chip() == .esp32_h2)
+            if (example.ble and target_enum.chip() == .esp32_h2)
                 fw.exe.getEmittedBin().addStepDependencies(h2_ble_link);
 
             if (std.mem.eql(u8, example.name, "selftest_wifi_phy_i2c") and target_enum == .esp32_c3) {
@@ -654,19 +799,23 @@ pub fn build(b: *std.Build) void {
                 test_step.dependOn(&check.step);
             }
 
-            const ble_ram_image = switch (target_enum) {
-                .esp32_c6 => std.mem.eql(u8, example.name, "ble_scan") or
-                    std.mem.eql(u8, example.name, "selftest_coex_wifi_ble"),
+            const ble_ram_image = c6_ble_scan or switch (target_enum) {
+                .esp32_c6 => std.mem.eql(u8, example.name, "selftest_coex_wifi_ble"),
                 .esp32_h2 => std.mem.eql(u8, example.name, "selftest_ble_hci"),
                 else => false,
             };
-            if (ble_ram_image and optimize == .small) {
-                ble_ram_images += 1;
+            const scheduler_image = (target_enum == .esp32_c3 or target_enum == .esp32_c6 or target_enum == .esp32_h2) and
+                std.mem.eql(u8, example.name, "selftest_rtos");
+            const portable_image = target_enum == .esp32_c6 and std.mem.eql(u8, example.name, "selftest_ieee802154");
+            if ((ble_ram_image or scheduler_image or portable_image) and optimize == .small) {
+                ram_placement_images += 1;
                 fw.exe.root_module.strip = false;
                 fw.exe.link_emit_relocs = true;
-                const check = b.addRunArtifact(ble_ram_checker);
+                const check = b.addRunArtifact(ram_placement_checker);
                 check.addFileArg(fw.exe.getEmittedBin());
-                ble_ram_step.dependOn(&check.step);
+                if (ble_ram_image) check.addArg("--ble");
+                if (c6_ble_scan and target_enum == .esp32_c6_direct_boot) check.addArg("--direct-boot-copy");
+                ram_placement_step.dependOn(&check.step);
                 b.getInstallStep().dependOn(&check.step);
             }
 
@@ -832,11 +981,50 @@ pub fn build(b: *std.Build) void {
         }
     }
 
+    if (optimize == .small and (maybe_example == null or ram_placement_images != 0)) {
+        for ([_]TargetEnum{ .esp32_c3, .esp32_c6, .esp32_h2 }) |target_enum| {
+            const target_desc = target_enum.get_target_desc(mb);
+            const fw = mb.add_firmware(.{
+                .name = b.fmt("{s}_rtos_link_only", .{target_desc.prefix}),
+                .target = target_desc.target,
+                .optimize = optimize,
+                .root_source_file = b.path("src/rtos_link_only.zig"),
+            });
+            fw.exe.root_module.strip = false;
+            fw.exe.link_emit_relocs = true;
+            const check = b.addRunArtifact(ram_placement_checker);
+            check.addFileArg(fw.exe.getEmittedBin());
+            check.addArgs(&.{ "--require", "rtos_link_only.spawn_task" });
+            // Public methods materialized by the link-only image. Its two
+            // wrappers cover the inline operations and instantiate spawn.
+            for ([_][]const u8{
+                "init",                         "is_initialized",                "get_current_task",            "join",                           "detach_task",
+                "free_exited_task",             "wait_and_free",                 "change_priority",             "log_task_info",                  "require_unowned_task",
+                "make_ready",                   "sleep",                         "yield_from_isr",              "acquire_mutex",                  "release_mutex",
+                "inline_entry_points",          "interrupt_handler.handler_fn",  "TickFrequency.from_hz",       "TickFrequency.from_khz",         "RTOS_State.detach_task",
+                "Context.format",               "ReadyTaskConstraint.check",     "ReadyPriorityQueue.pop",      "ReadyPriorityQueue.put",         "ReadyPriorityQueue.remove",
+                "DoublyLinkedList.append",      "DoublyLinkedList.prepend",      "DoublyLinkedList.pop_first",  "DoublyLinkedList.insert_before", "DoublyLinkedList.remove",
+                "Duration.from_us",             "Duration.from_ms",              "Duration.from_us_at_least",   "Duration.from_ms_at_least",      "PriorityWaitQueue.wait",
+                "PriorityWaitQueue.wake_one",   "PriorityWaitQueue.wake_all",    "ResolvedTimeout.init",        "ResolvedTimeout.after_at",       "MutexState.is_idle",
+                "Mutex.is_idle",                "Mutex.lock",                    "Mutex.lock_with_timeout",     "Mutex.unlock",                   "Mutex.try_unlock_from_isr",
+                "Semaphore.init",               "Semaphore.take",                "Semaphore.take_with_timeout", "Semaphore.take_until",           "Semaphore.take_from_isr",
+                "Semaphore.give",               "Semaphore.try_give",            "Semaphore.give_from_isr",     "TypeErasedQueue.init",           "TypeErasedQueue.put",
+                "TypeErasedQueue.put_from_isr", "TypeErasedQueue.put_front",     "TypeErasedQueue.get",         "Queue(u32).init",                "Queue(u32).put",
+                "Queue(u32).put_from_isr",      "Queue(u32).put_all",            "Queue(u32).put_one",          "Queue(u32).put_one_from_isr",    "Queue(u32).get",
+                "Queue(u32).get_one",           "Queue(u32).capacity",           "Signal(u32).put",             "Signal(u32).put_from_isr",       "Signal(u32).clear",
+                "Signal(u32).wait",             "Signal(u32).wait_with_timeout",
+            }) |entry| check.addArg(b.fmt("hal.rtos.{s}", .{entry}));
+            if (target_enum != .esp32_c3) check.addArg("hal.rtos.ReadyPriorityQueue.max_ready_priority");
+            ram_placement_step.dependOn(&check.step);
+            b.getInstallStep().dependOn(&check.step);
+        }
+    }
+
     // The standalone step must check firmware, not only the fixtures.
     if (optimize != .small) {
-        ble_ram_step.dependOn(&b.addFail("test-ble-ram checks firmware only with -Doptimize=ReleaseSmall").step);
-    } else if (ble_ram_images == 0) {
-        ble_ram_step.dependOn(&b.addFail("test-ble-ram: -Dexample selected none of the checked BLE images").step);
+        ram_placement_step.dependOn(&b.addFail("test-ram-placement checks firmware only with -Doptimize=ReleaseSmall").step);
+    } else if (ram_placement_images == 0) {
+        ram_placement_step.dependOn(&b.addFail("test-ram-placement: -Dexample selected none of the checked images").step);
     }
 
     for (board_examples) |example| {
@@ -847,7 +1035,7 @@ pub fn build(b: *std.Build) void {
 
         const fw = mb.add_firmware(.{
             .name = b.fmt("{s}_{s}", .{ example.prefix, example.name }),
-            .target = example.target,
+            .target = if (example.ble) mb.ports.esp.with_ble(example.target) else example.target,
             .optimize = optimize,
             .root_source_file = b.path(example.file),
         });
@@ -866,6 +1054,7 @@ const BoardExample = struct {
     /// Prefixed to the installed firmware name.
     prefix: []const u8,
     target: *const microzig.Target,
+    ble: bool = false,
     /// Receives `-Dble_scan_seconds` and `-Dble_peer_name` as module `ble_options`,
     /// and `-Dantenna` as module `antenna_options`.
     ble_options: bool = false,
@@ -996,7 +1185,7 @@ const Example = struct {
     ble_options: bool = false,
     /// Builds the opt-in portable IEEE 802.15.4 driver into the image.
     portable_ieee802154: bool = false,
-    h2_ble: bool = false,
+    ble: bool = false,
     /// Receives `-Dantenna` as module `antenna_options`.
     antenna_option: bool = false,
     lp_image: ?LpImage = null,

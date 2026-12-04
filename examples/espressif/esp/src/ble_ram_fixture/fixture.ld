@@ -10,6 +10,10 @@ SECTIONS
 {
   .flash.rodata : { KEEP(*(.flash.rodata*)) *(.rodata*) *(.srodata*) } > IROM
   .flash.text : { *(.text*) } > IROM
-  .ram.text : { KEEP(*(.ram_text)) } > IRAM
+  .ram.text : { KEEP(*(.ram_text.decoded)) KEEP(*(.ram_text)) } > IRAM
+  .unexpected : { KEEP(*(.unexpected)) } > IRAM
+  .orphan_irom : { KEEP(*(.orphan_irom)) } > IROM
   .data : { KEEP(*(.dram1*)) *(.data*) *(.sdata*) *(.bss*) *(.sbss*) } > IRAM
+  /* A fixed address, so a fixture can hold it as a number without a relocation. */
+  .data.wifi 0x4080f000 : { KEEP(*(.literal_chain)) } > IRAM
 }
