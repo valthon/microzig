@@ -33,6 +33,15 @@ pub const peripheral_reset_clear = chip_specific.peripheral_reset_clear;
 /// Enable clocks and release peripherals from reset.
 pub const enable_clocks_and_release_reset = chip_specific.enable_clocks_and_release_reset;
 
+/// Restarts an ESP32-C6 through ROM, as ESP-IDF's esp_restart_noos() does.
+/// The RTC watchdog backstop is its flash-boot protection (TRM v1.2 §15.2.2.4),
+/// so it covers SPI flash boot; a boot from ROM download mode has none.
+pub fn restart() noreturn {
+    if (compatibility.chip != .esp32_c6)
+        @compileError("hal.system.restart is supported only on ESP32-C6");
+    @import("system/restart_c6.zig").restart();
+}
+
 /// Software triggered interrupts routed from the cpu back into the interrupt matrix.
 pub const CPU_Interrupt = chip_specific.CPU_Interrupt;
 
