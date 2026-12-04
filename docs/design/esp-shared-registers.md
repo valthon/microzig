@@ -26,7 +26,8 @@ other bits belong to the same owner), whose owner serialises its own calls.
   `Counter` (per-access asm register IO, rule 8), `Unit.try_read` (bounded snapshot, may fail), `Unit.read` and `Unit.read_or_fallback` (rule 6),
   `Alarm.set_enabled` (`CONF`), `Alarm.set_interrupt_enabled` (`INT_ENA`),
   `Alarm.clear_interrupt` (`INT_CLR`).
-- `hal/time.zig`: `get_time_since_boot` and `sleep_us` use unit 0 through `Unit.read`. Fatal diagnostics use `get_time_since_boot_for_panic`.
+- `hal/time.zig`: `get_time_since_boot` and `sleep_us` use unit 0 through `Unit.read_extended`
+  (rule 9). Fatal diagnostics use `get_time_since_boot_for_panic`, through the extended fallback read.
 - `hal/system/esp32_c3.zig`: helpers over the shared `SYSTEM.PERIP_CLK_ENx` / `PERIP_RST_ENx`
   words. `hal/system/esp32_c6.zig:write_bit`: the per-peripheral `PCR` registers.
 
@@ -56,8 +57,8 @@ other bits belong to the same owner), whose owner serialises its own calls.
    for a stable snapshot. An exhausted loop or equal snapshots (rule 7) retries with
    a new pair. Exhausting the pair budget returns `error.Timeout`. Worst case is
    `2 × reissue_limit × (3 × poll_limit + 1)` register reads and `2 × reissue_limit` writes.
-6. `Unit.read() u52` returns the hardware snapshot on success and saves `last = max(last, value)`
-   as the panic-clock seed. `Unit.write` resets the seed to the loaded value. On the first
+6. `Unit.read() u52` returns the hardware snapshot on success and folds it into `last`
+   (rule 9), which also seeds the panic clock. `Unit.write` resets the seed to the loaded value. On the first
    `error.Timeout`, `Unit.read` records the failure and panics naming the unit. Later reads
    return and store `last` plus one microsecond's worth of ticks, wrapping at 52 bits.
    `Unit.read_or_fallback` records the first timeout and advances the synthetic count immediately.
@@ -81,6 +82,38 @@ other bits belong to the same owner), whose owner serialises its own calls.
    hart is doing (Evidence). Inside these blocks no live value sits in a0 and each
    address lives in t0 only for the access it serves. Code between and around the
    blocks may use a0 (Debug builds do).
+9. **Wrap-extended timeline.** The synthetic state of rule 6 also holds a revolution count.
+   Every successful `Unit.read`, `Unit.read_resident`, `Unit.read_or_fallback` and
+   `Unit.read_extended` folds its sample `v` under the state's critical section;
+   `read_resident` inlines the same fold so it stays in RAM (ESP scheduler invariant 11). The
+   first fold after boot seeds: `last` becomes `v` with no comparison, and a
+   `seeded` flag records it. A later fold measures `d = v -% last` modulo 2^52. If `d < 2^51`
+   the sample is current: `v < last` starts a new revolution, and `last` becomes `v`.
+   Otherwise the sample is older than `last`, taken before a preempting reader folded a newer
+   one: it belongs to its own revolution, the previous one when `v > last`, computed with
+   saturating subtraction so revolution 0 stays 0, and it leaves `last` and the revolution
+   unchanged. While `failed` is set (rule 6), the synthetic count is the only fold. A synthetic advance
+   (rule 6) that wraps `last` also starts a new revolution. `Unit.read_extended() u64` returns
+   `revolution × 2^52 + v`, the panic-clock fallback returns the same form, and `hal.time`
+   divides by `ticks_per_us`. With the read rate below, time since boot keeps increasing across a wrap, for 2^64
+   counter ticks (over 36,000 years at 16 MHz). `Unit.read` and `Unit.try_read` still return
+   the raw 52-bit count for callers that subtract modulo 2^52. `Unit.write` resets `last` to
+   the loaded value, marks the state seeded, keeps the revolution and leaves `failed` as it is: a caller that loads
+   unit 0 owns the meaning of the result.
+
+   The window holds if successive folds are less than 2^51 counter ticks apart (about 4.46
+   years at 16 MHz) and every reader folds its sample within that time of taking it. Every
+   `hal.time` read folds. RTOS images also fold from the tick ISR at least once a day
+   ([ESP scheduler invariant 10](esp-rtos.md#invariants)) once `hal.time` has been read once, so
+   they need no further reader. An image
+   without the RTOS must read `hal.time` at least once per window; one that reads less often
+   classifies the late sample as stale, and a stale sample never moves `last`. Its own value
+   can still be right (revolution 0, no wrap since the last fold), but the next wrap can then
+   go uncounted, so time since boot moves backward and a deadline made before the wrap can
+   stall; after that the timeline stays one revolution behind for good.
+   `hal.time.get_time_since_boot` states this requirement in its API comment.
+   The USB logger's elapsed-time arithmetic in the
+   48-bit microsecond domain (rule 6) sees the same low bits as before, so it is unchanged.
 
 ## Design tables
 
@@ -96,7 +129,7 @@ other bits belong to the same owner), whose owner serialises its own calls.
 | `SYSTIMER.INT_ENA` | alarms 0-2 | `Alarm.set_interrupt_enabled` | section (rule 1) |
 | `SYSTIMER.INT_CLR`, `UNITn_OP` | alarms / unit n | `clear_interrupt` (RTOS tick ISR), `Unit.try_read` | `.write` (rule 4). Freshness uses two latches (rule 7). |
 | `SYSTIMER.UNITn_LOAD*`, unit disable | unit n | `Unit.write`, `Unit.apply(.disabled)` | caller-owned: changing unit n while another context reads it breaks rule 7; `hal.time` never changes unit 0 after `init` |
-| SYSTIMER synthetic state | unit n | `Unit.read`, `Unit.read_or_fallback`; `Unit.write` resets the seed | section (rule 6) |
+| SYSTIMER synthetic state and revolution count | unit n | `Unit.read`, `Unit.read_resident`, `Unit.read_or_fallback`, `Unit.read_extended`, the RTOS tick ISR's timeline fold (unit 0, rule 9); `Unit.write` resets the seed | section (rules 6 and 9) |
 | C3 `SYSTEM.PERIP_CLK_EN0/1`, `PERIP_RST_EN0/1` | every peripheral | `system` helpers from every peripheral's init; `usb_serial_jtag.zig` directly (already inside a section) | one section per helper call covering both words; `peripheral_reset` holds one section for set and clear (rule 2) |
 | C3 `SYSTEM.CPU_PERI_CLK_EN`, `CPU_PERI_RST_EN` | dedicated GPIO, assist-debug | `dedicated_gpio.zig` | section |
 | C6 `PCR.*_CONF` with several writers (on the H2, `write_bit` and `Unit.apply` are the writers today): `TIMERGROUPn_CONF` (timer, `clocks/sleep_c6.zig`), `MODEM_APB_CONF` (analog, `pmu_analog_c6.zig`), `SYSTIMER_FUNC_CLK_CONF` (each `Unit.apply`), `PARL_IO_CONF` (`parl_io.zig`), `TSENS_CLK_CONF` (temperature), `SARADC_CONF` (ADC, temperature, sleep, `write_bit`), `AES_CONF`/`DS_CONF` (`radio/ieee802154/ack_aes.zig`, from the ACK ISR) | one peripheral, several modules | `write_bit` and direct `.modify` | section in `write_bit` (and `peripheral_reset`'s pulse), and at each direct writer not already inside one |
@@ -146,6 +179,7 @@ request clears VALUE_VALID while pending. A dropped request can leave it asserte
 | `Unit.apply(.disabled)` or `Unit.write` from another context | caller-owned (ownership table) | caller-owned |
 | light sleep while a reader is preempted | lost latch consumes a retry | same if the latch is lost or the count stays equal |
 | fatal diagnostics read the clock | bounded read until the first timeout, then advance the synthetic count (rule 6) | same |
+| a preempting reader folds a newer sample before this one folds | n/a | the older sample keeps its own revolution and does not move `last` (rule 9) |
 
 ### Entry points
 
@@ -155,7 +189,9 @@ none returns `Busy`. The SYSTIMER read entry points wait for at most rule 5's re
 The latch protocol preserves the caller's interrupt state. The read wrappers mask only to
 access the synthetic clock state. A caller holding a section can extend its mask by the full
 read time.
-`Unit.read` keeps its signature for the existing callers.
+`Unit.read` keeps its signature for the existing callers. `Unit.read_extended` and the
+extended fallback read are new; `hal.time` is their caller. The RTOS tick ISR folds unit 0
+through a resident, non-panicking entry that uses `try_read` (rule 9).
 
 ### Timing budget
 
@@ -166,6 +202,8 @@ read time.
 | `try_read` worst case (rule 5) | 176.4 µs at 160 MHz (C3/C6), 352.8 µs at their 80 MHz default, and 294 µs at 96 MHz (H2), under the per-access assumption below | this design: the longest it may extend a caller's critical section | choosing `poll_limit`, `reissue_limit` |
 | `poll_limit`, `reissue_limit` | 32 and 3 | 32 is more than 10× the largest poll count `selftest_shared_regs` measured on the C3 and C6 at 160 MHz, from flash and from RAM. The worst case is 582 reads plus 6 writes. The timing estimate assumes 48 CPU cycles per access including loop overhead. The per-access cost is unmeasured | `Unit.try_read` |
 | new critical sections | reads, writes and bit arithmetic only | rule 1 | every guarded update |
+| fold window | 2^51 counter ticks, about 4.46 years at 16 MHz; the 52-bit count wraps after about 8.92 years | arithmetic | rule 9 |
+| RTOS timeline fold | `timeline_refresh_ticks` is the largest power of two whose product with the rounded RTOS alarm period is at most one day in SYSTIMER counter ticks. The ISR takes at most one `try_read` per interval or catch-up that crosses a boundary. | rule 9 and [ESP scheduler invariant 10](esp-rtos.md#invariants) | tick ISR |
 
 ## Prior art
 
@@ -185,6 +223,22 @@ read time.
   and `INT_ENA`; `read_count` takes no lock and polls unbounded. Its CPU interrupt enable and
   type updates (`interrupt/riscv/basic.rs`, `plic.rs`, also reached at run time through
   `enable_direct` and `CpuInterrupt::enable`/`set_kind`) are unguarded.
+- Wrap extension (rule 9): ESP-IDF v6.1.1 `esp_timer_impl_get_time`
+  (`components/esp_timer/src/esp_timer_impl_systimer.c`) converts the raw 52-bit count to
+  microseconds with no extension, so its clock also falls back to zero at the wrap. Zephyr
+  v4.5.0 `drivers/timer/esp32_sys_timer.c` declares `TIMER_CORE_COUNTER_WIDTH 52`, and
+  `drivers/timer/system_timer_generic.h` masks every counter delta to that width, accumulates
+  it into a 64-bit tick count, and keeps successive announcements within half the counter
+  span. Linux v7.3 `kernel/time/sched_clock.c` folds masked deltas into a 64-bit epoch and
+  re-arms `sched_clock_poll` before the counter can wrap. Rule 9 uses the same masked delta
+  and half-span window; the RTOS tick ISR plays the role of the periodic poll.
+- In this tree, two radio paths already extend unit 0 for their own domain and stay as they
+  are. `radio/ble/npl.zig:State.observe_clock` keeps a per-controller `u64` baseline in the
+  BLE callout worker, which samples unit 0 at least once per poll, and its host tests drive
+  that baseline directly. `radio/ieee802154/portable_core.zig:PublicClock.sample` extends in
+  the 48-bit microsecond domain from one producer context and returns `error.AmbiguousSample`
+  for a delta outside the half span, because there a stale sample is a fault. Rule 9 serves
+  many concurrent readers, so a stale sample is expected there and keeps its own revolution.
 
 ## Shared patterns
 
@@ -205,6 +259,12 @@ read time.
   snapshot after a newer one, plus rollover and reload; `systimer_panic_runner.zig` checks the
   first-timeout panic and the synthetic count inside the panic handler; the USB logger suite checks
   a stalled panic write still times out and an uninitialized SYSTIMER still allows a full panic message.
+- Rule 9: host tests fold samples across the 2^52 wrap through the real `State` and check the
+  first fold seeds above 2^51 without a revolution, the extended count keeps increasing,
+  a late fold beyond the window at revolution 0 with no wrap in between returns its own time, that a stale sample folded after a newer one (on either side
+  of the wrap) returns its own revolution without moving `last`, that a synthetic advance
+  across the wrap carries, and that `hal.time`'s microseconds and the BLE and radio-timer
+  millisecond clocks keep increasing across the wrap.
 - Rule 8: `systimer.zig:Counter.request`, `Counter.wait_valid` and
   `Counter.snapshot` each use one asm block. Cross-target builds compile these blocks
   and hardware runs exercise the wait timing.

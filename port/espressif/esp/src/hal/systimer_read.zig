@@ -57,26 +57,49 @@ inline fn snapshot(io: anytype) ?u52 {
 
 pub const State = struct {
     failed: bool = false,
+    seeded: bool = false,
+    refresh_enabled: bool = false,
+    revolution: u12 = 0,
     last: u52 = 0,
 
-    fn advance(self: *State) u52 {
-        self.last +%= ticks_per_us;
-        return self.last;
+    inline fn extended(revolution: u12, value: u52) u64 {
+        return (@as(u64, revolution) << 52) | value;
     }
 
-    fn synthetic(self: *State, comptime interrupt: type) ?u52 {
+    inline fn fold(self: *State, value: u52) u64 {
+        if (!self.seeded) {
+            self.seeded = true;
+        } else if (value -% self.last >= 1 << 51) {
+            // A preempting reader can fold a newer latch first.
+            const revolution = self.revolution -| @intFromBool(value > self.last);
+            return extended(revolution, value);
+        } else {
+            self.revolution +|= @intFromBool(value < self.last);
+        }
+        self.last = value;
+        return extended(self.revolution, value);
+    }
+
+    inline fn advance(self: *State) u64 {
+        const previous = self.last;
+        self.last +%= ticks_per_us;
+        self.revolution +|= @intFromBool(self.last < previous);
+        return extended(self.revolution, self.last);
+    }
+
+    fn synthetic(self: *State, comptime interrupt: type) ?u64 {
         const cs = interrupt.enter_critical_section();
         defer cs.leave();
         return if (self.failed) self.advance() else null;
     }
 
-    fn finish(self: *State, comptime interrupt: type, result: error{Timeout}!u52, fallback: bool) ?u52 {
+    fn finish(self: *State, comptime interrupt: type, result: error{Timeout}!u52, comptime fallback: bool, comptime enable_refresh: bool) ?u64 {
         const cs = interrupt.enter_critical_section();
         defer cs.leave();
         if (self.failed) return self.advance();
         if (result) |value| {
-            self.last = @max(self.last, value);
-            return value;
+            if (enable_refresh) self.refresh_enabled = true;
+            return self.fold(value);
         } else |_| {
             self.failed = true;
             return if (fallback) self.advance() else null;
@@ -87,11 +110,20 @@ pub const State = struct {
         const cs = interrupt.enter_critical_section();
         defer cs.leave();
         self.last = value;
+        self.seeded = true;
     }
 
     pub fn read(self: *State, comptime interrupt: type, io: anytype, unit: anytype) u52 {
+        return @truncate(self.read_clock(interrupt, io, unit, false));
+    }
+
+    pub fn read_extended(self: *State, comptime interrupt: type, io: anytype, unit: anytype) u64 {
+        return self.read_clock(interrupt, io, unit, true);
+    }
+
+    fn read_clock(self: *State, comptime interrupt: type, io: anytype, unit: anytype, comptime enable_refresh: bool) u64 {
         if (self.synthetic(interrupt)) |value| return value;
-        return self.finish(interrupt, try_read(io), false) orelse
+        return self.finish(interrupt, try_read(io), false, enable_refresh) orelse
             std.debug.panic("SYSTIMER {t} snapshot timed out", .{unit});
     }
 
@@ -102,7 +134,7 @@ pub const State = struct {
         {
             const cs = interrupt.enter_critical_section();
             defer cs.leave();
-            if (self.failed) return @call(.always_inline, advance, .{self});
+            if (self.failed) return @truncate(self.advance());
         }
         var value: u52 = 0;
         const valid = if (try_read(io)) |snapshot_value| valid: {
@@ -112,9 +144,9 @@ pub const State = struct {
         {
             const cs = interrupt.enter_critical_section();
             defer cs.leave();
-            if (self.failed) return @call(.always_inline, advance, .{self});
+            if (self.failed) return @truncate(self.advance());
             if (valid) {
-                self.last = @max(self.last, value);
+                _ = self.fold(value);
                 return value;
             }
             self.failed = true;
@@ -123,7 +155,19 @@ pub const State = struct {
     }
 
     pub fn read_or_fallback(self: *State, comptime interrupt: type, io: anytype) u52 {
+        if (self.synthetic(interrupt)) |value| return @truncate(value);
+        return @truncate(self.finish(interrupt, try_read(io), true, false).?);
+    }
+
+    pub fn read_extended_or_fallback(self: *State, comptime interrupt: type, io: anytype) u64 {
         if (self.synthetic(interrupt)) |value| return value;
-        return self.finish(interrupt, try_read(io), true).?;
+        return self.finish(interrupt, try_read(io), true, true).?;
+    }
+
+    /// The tick ISR holds its scheduler critical section across this refresh.
+    pub inline fn refresh(self: *State, io: anytype) void {
+        if (!self.refresh_enabled or self.failed) return;
+        const value = try_read(io) catch return;
+        _ = self.fold(value);
     }
 };

@@ -819,7 +819,7 @@ test "H2 BLE-only NPL rounds positive delays and waits at 100 Hz" {
     try expect(429_496_731, duration_ms(0xffffffff).to_ticks());
 
     const Sleep = struct {
-        var ticks: u32 = 0;
+        var ticks: u64 = 0;
         fn record(duration: rtos.Duration) void {
             ticks = duration.to_ticks();
         }

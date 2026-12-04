@@ -90,8 +90,8 @@ pub fn Core(comptime Chip: type) type {
             /// Adapt this controller to the allocation-free Zig host.
             pub fn transport(self: *Controller) HCI_Transport {
                 return .{ .ptr = self, .vtable = &.{
-                    .send_command_fn = host_command,
-                    .send_acl_fn = host_acl,
+                    .send_command_fn = if (host_test) host_tx_unavailable else host_command,
+                    .send_acl_fn = if (host_test) host_tx_unavailable else host_acl,
                     .receive_fn = host_receive,
                     .now_ms_fn = host_now,
                 } };
@@ -315,6 +315,10 @@ pub fn Core(comptime Chip: type) type {
                 return self.overflow;
             }
         };
+
+        fn host_tx_unavailable(_: *anyopaque, _: []const u8) HCI_Transport.Error!void {
+            return error.TransportFailed;
+        }
 
         fn host_command(context: *anyopaque, data: []const u8) HCI_Transport.Error!void {
             const self: *Controller = @ptrCast(@alignCast(context));
@@ -960,6 +964,26 @@ pub fn Core(comptime Chip: type) type {
 
 fn receive_timeout(ms: u32) rtos.Timeout {
     return if (ms == 0) .non_blocking else .{ .after = .from_ms_at_least(ms) };
+}
+
+test "BLE controller transport milliseconds advance across SYSTIMER rollover" {
+    if (!@hasDecl(microzig, "ble_scheduler_test")) return error.SkipZigTest;
+    const TestCore = Core(struct {
+        pub const InitError = error{};
+    });
+    const systimer = @import("../../systimer.zig");
+    const timeline = systimer.TestTimeline;
+    timeline.reset();
+    defer timeline.reset();
+
+    var controller: TestCore.Controller = .{};
+    const transport = controller.transport();
+    const wrap: u64 = 1 << 52;
+    const ticks_per_ms = 1_000 * systimer.ticks_per_us();
+    timeline.set_samples(@intCast(wrap - ticks_per_ms - 1), 1);
+    try std.testing.expectEqual(wrap / ticks_per_ms - 1, transport.now_ms());
+    timeline.set_samples(0, ticks_per_ms);
+    try std.testing.expectEqual(wrap / ticks_per_ms + 1, transport.now_ms());
 }
 
 test "H2 BLE controller receive preserves an explicit poll and covers the tick phase" {

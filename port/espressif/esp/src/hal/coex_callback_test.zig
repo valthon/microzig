@@ -94,7 +94,7 @@ const Scheduler = struct {
     var wake_tick: u32 = 0;
 
     fn sleep(interval: Duration) void {
-        wake_tick = tick + interval.to_ticks();
+        wake_tick = tick +| interval.to_slice_ticks();
     }
 
     fn millisecond_poll(comptime sleep_fn: fn (Duration) void) void {

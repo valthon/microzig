@@ -146,8 +146,7 @@ export fn sys_arch_mbox_fetch(ptr: *c.sys_mbox_t, element_ptr: *MailboxElement, 
     element_ptr.* = mailbox.get_one(if (timeout != 0) .{ .after = .from_ms(timeout) } else .never) catch {
         return c.SYS_ARCH_TIMEOUT;
     };
-    // returns waiting time in ms
-    return @intCast(esp.time.get_time_since_boot().diff(now).to_us() / 1_000);
+    return wait_ms(esp.time.get_time_since_boot().diff(now).to_us());
 }
 
 export fn sys_arch_mbox_tryfetch(ptr: *c.sys_mbox_t, element_ptr: *MailboxElement) u32 {
@@ -183,8 +182,17 @@ export fn sys_arch_sem_wait(ptr: *c.sys_sem_t, timeout: u32) u32 {
     sem.take_with_timeout(if (timeout != 0) .{ .after = .from_ms(timeout) } else .never) catch {
         return c.SYS_ARCH_TIMEOUT;
     };
-    // returns waiting time in ms
-    return @intCast(esp.time.get_time_since_boot().diff(now).to_us() / 1_000);
+    return wait_ms(esp.time.get_time_since_boot().diff(now).to_us());
+}
+
+fn wait_ms(elapsed_us: u64) u32 {
+    return @intCast(@min(elapsed_us / 1_000, c.SYS_ARCH_TIMEOUT - 1));
+}
+
+test "lwIP elapsed wait never encodes the timeout sentinel" {
+    const cap = c.SYS_ARCH_TIMEOUT - 1;
+    try std.testing.expectEqual(cap - 1, wait_ms(@as(u64, cap - 1) * 1_000));
+    try std.testing.expectEqual(cap, wait_ms(std.math.maxInt(u60)));
 }
 
 export fn sys_sem_valid(ptr: *c.sys_sem_t) c_int {

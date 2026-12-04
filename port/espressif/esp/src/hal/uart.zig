@@ -100,7 +100,7 @@ pub const UART = struct {
     /// Enqueues every byte. Use flush_blocking to wait for the final stop bit.
     /// null timeout explicitly requests an unbounded wait, as in hal.i2c.
     pub fn write_blocking(self: UART, bytes: []const u8, timeout: ?mtime.Duration) error{Timeout}!void {
-        try self.write_deadline(bytes, mtime.Deadline.init_relative(time.get_time_since_boot(), timeout));
+        try self.write_deadline(bytes, time.deadline_from(time.get_time_since_boot(), timeout));
     }
 
     pub fn write_deadline(self: UART, bytes: []const u8, deadline: mtime.Deadline) error{Timeout}!void {
@@ -112,7 +112,7 @@ pub const UART = struct {
     }
 
     pub fn read_blocking(self: UART, bytes: []u8, timeout: ?mtime.Duration) Error!void {
-        try self.read_deadline(bytes, mtime.Deadline.init_relative(time.get_time_since_boot(), timeout));
+        try self.read_deadline(bytes, time.deadline_from(time.get_time_since_boot(), timeout));
     }
 
     pub fn read_deadline(self: UART, bytes: []u8, deadline: mtime.Deadline) Error!void {
@@ -131,7 +131,7 @@ pub const UART = struct {
     }
 
     pub fn flush_blocking(self: UART, timeout: ?mtime.Duration) error{Timeout}!void {
-        const deadline = mtime.Deadline.init_relative(time.get_time_since_boot(), timeout);
+        const deadline = time.deadline_from(time.get_time_since_boot(), timeout);
         while (!self.is_tx_idle())
             try check_deadline(deadline);
     }
@@ -169,7 +169,7 @@ pub const Stream = struct {
 
     fn writev(ctx: *anyopaque, chunks: []const []const u8) StreamDevice.WriteError!usize {
         const self: *Stream = @ptrCast(@alignCast(ctx));
-        const deadline = mtime.Deadline.init_relative(time.get_time_since_boot(), self.timeout);
+        const deadline = time.deadline_from(time.get_time_since_boot(), self.timeout);
         var count: usize = 0;
         for (chunks) |chunk| {
             try self.uart.write_deadline(chunk, deadline);
@@ -180,7 +180,7 @@ pub const Stream = struct {
 
     fn readv(ctx: *anyopaque, chunks: [][]u8) StreamDevice.ReadError!usize {
         const self: *Stream = @ptrCast(@alignCast(ctx));
-        const deadline = mtime.Deadline.init_relative(time.get_time_since_boot(), self.timeout);
+        const deadline = time.deadline_from(time.get_time_since_boot(), self.timeout);
         var count: usize = 0;
         for (chunks) |chunk| {
             if (chunk.len == 0) continue;

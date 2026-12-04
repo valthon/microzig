@@ -49,7 +49,7 @@ fn inline_entry_points(queue: *rtos.ReadyPriorityQueue) linksection(".ram_text")
     const remaining = rtos.ResolvedTimeout.after_at(ticks, .from_ticks(1)).tick() catch unreachable;
     asm volatile (""
         :
-        : [remaining] "r" (if (remaining) |value| value.to_ticks() else 0),
+        : [remaining] "r" (if (remaining) |value| value.to_slice_ticks() else 0),
     );
     rtos.yield_from_cs(.reschedule);
 }

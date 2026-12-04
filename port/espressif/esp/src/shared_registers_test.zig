@@ -304,7 +304,7 @@ fn read_with(comptime resident: bool, state: *counter.State, io: anytype, compti
 
 const Unit = enum { unit0, unit1 };
 
-test "SYSTIMER returns the snapshot and keeps the highest panic seed" {
+test "SYSTIMER returns a stale snapshot without moving the panic seed" {
     inline for (.{ false, true }) |resident| {
         var state: counter.State = .{};
         var io: Counter = .{ .mode = .valid };
@@ -323,7 +323,8 @@ test "SYSTIMER returns a rolled-over snapshot and a load resets the panic seed" 
         try std.testing.expectEqual(last_tick, read_with(resident, &state, &io, .unit0));
         io.value = last_tick;
         try std.testing.expectEqual(0, read_with(resident, &state, &io, .unit0));
-        try std.testing.expectEqual(std.math.maxInt(u52), state.last);
+        try std.testing.expectEqual(0, state.last);
+        try std.testing.expectEqual(1, state.revolution);
 
         io.value = 32;
         state.reset_last(Interrupt, io.value);
@@ -331,11 +332,57 @@ test "SYSTIMER returns a rolled-over snapshot and a load resets the panic seed" 
         io.value += 6;
         try std.testing.expectEqual(39, read_with(resident, &state, &io, .unit0));
         try std.testing.expectEqual(39, state.last);
+        try std.testing.expectEqual(1, state.revolution);
     }
 }
 
+test "SYSTIMER extended clock seeds above half span and assigns stale samples to their own revolution" {
+    const wrap: u64 = 1 << 52;
+    var state: counter.State = .{};
+    var io: Counter = .{ .mode = .valid };
+    const Read = struct {
+        fn sample(s: *counter.State, fake: *Counter, value: u52) u64 {
+            fake.* = .{ .mode = .valid, .value = value -% 1 };
+            return s.read_extended(Interrupt, fake, Unit.unit0);
+        }
+    };
+
+    try std.testing.expectEqual(wrap - 10, Read.sample(&state, &io, std.math.maxInt(u52) - 9));
+    try std.testing.expect(state.seeded);
+    try std.testing.expectEqual(0, state.revolution);
+    try std.testing.expectEqual(wrap + 8, Read.sample(&state, &io, 8));
+    try std.testing.expectEqual(wrap - 2, Read.sample(&state, &io, std.math.maxInt(u52) - 1));
+    try std.testing.expectEqual(wrap + 5, Read.sample(&state, &io, 5));
+    try std.testing.expectEqual(8, state.last);
+    try std.testing.expectEqual(1, state.revolution);
+
+    state = .{};
+    try std.testing.expectEqual(10, Read.sample(&state, &io, 10));
+    const late = (wrap / 2) + 10;
+    try std.testing.expectEqual(late, Read.sample(&state, &io, late));
+    try std.testing.expectEqual(10, state.last);
+    try std.testing.expectEqual(0, state.revolution);
+}
+
+test "SYSTIMER extended fallback carries across wrap and a reload preserves failure" {
+    const wrap: u64 = 1 << 52;
+    var state: counter.State = .{};
+    state.reset_last(Interrupt, @intCast(wrap - counter.ticks_per_us));
+    var io: Counter = .{ .mode = .never_valid };
+    try std.testing.expectEqual(wrap, state.read_extended_or_fallback(Interrupt, &io));
+    try std.testing.expect(state.failed);
+    state.reset_last(Interrupt, 32);
+    try std.testing.expectEqual(wrap + 32 + counter.ticks_per_us, state.read_extended_or_fallback(Interrupt, &io));
+    try std.testing.expectEqual(counter.reissue_limit, io.requests);
+
+    state.revolution = std.math.maxInt(u12);
+    state.reset_last(Interrupt, @intCast(wrap - counter.ticks_per_us));
+    _ = state.read_extended_or_fallback(Interrupt, &io);
+    try std.testing.expectEqual(std.math.maxInt(u12), state.revolution);
+}
+
 var panic_counter: Counter = .{ .mode = .never_valid };
-var panic_state: counter.State = .{ .last = std.math.maxInt(u52) - counter.ticks_per_us };
+var panic_state: counter.State = .{ .seeded = true, .last = std.math.maxInt(u52) - counter.ticks_per_us };
 
 fn verify_panic_reads(comptime resident: bool) fn () bool {
     return struct {

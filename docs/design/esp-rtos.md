@@ -8,8 +8,11 @@ A single-core, priority-preemptive scheduler for the RISC-V ESP chips (C3, C6, H
 application tasks and the radio blobs' worker tasks (Wi-Fi, BLE, 802.15.4) and offers the blocking
 primitives they use: `sleep`, `Mutex`, `Semaphore`, `Queue`, `Signal`, `join`. A SYSTIMER
 periodic alarm drives the tick. A software interrupt requests dispatch from an ISR or a task with interrupts already masked. It does
-not do SMP, tickless idle or stack-overflow detection. Long waits and SYSTIMER wrap are
-[#142](https://github.com/valthon/microzig/issues/142).
+not do SMP, tickless idle or stack-overflow detection. A `u32` count of seconds, milliseconds or
+microseconds converts to ticks without saturation at any tick rate, and a finite `sleep`,
+`Mutex`, `Semaphore`, `Queue` or `Signal` wait keeps that converted deadline across sleep
+slices until it is met or the wait is satisfied; the single-shot primitives take at most one
+slice. Invariant 10 gives the rounding bounds.
 
 ## Code map
 
@@ -109,8 +112,36 @@ not do SMP, tickless idle or stack-overflow detection. Long waits and SYSTIMER w
    `reserve_phy_priority` sets the reserved base above `Priority.highest` through
    `set_base_priority`. It survives mutex release and can be donated to other tasks.
    Spawn and public priority changes enforce the application range.
-10. **Durations.** Conversions use the tick rate in Hz with a 64-bit intermediate and saturate at
-    `maxInt(u32)` ticks. For unsaturated conversions, let `T` be the nominal tick period. With
+10. **Durations.** `Duration` counts ticks in a `u64`. Conversions from a `u32` count of
+    seconds (`from_s`), milliseconds or microseconds use the tick rate in Hz with a 64-bit
+    intermediate and are exact: the largest product, `maxInt(u32)` × 99,999 Hz, is below 2^49,
+    and the largest result, `maxInt(u32)` s at 99,999 Hz, is below 2^49 ticks, so no conversion
+    saturates. Callers that scale a count before converting do it in the conversion, not in
+    `u32`: `hal.time.sleep_ms` multiplies in `u64`, and the blob OSI `sleep(seconds)` uses
+    `from_s`. `ResolvedTimeout.after_at` adds a duration to the serviced count
+    with saturation and clamps the sum below the `non_blocking` and `never` sentinels. The
+    clamp is unreachable in practice: the serviced count needs millions of years of uptime at
+    the highest tick rate to come near it, and it still yields a finite deadline.
+
+    The sleep queues keep a `u32` expiry and two epochs, so one sleep request, a *slice*, lasts
+    at most `maxInt(u32)` ticks. `ResolvedTimeout.remaining` returns the ticks left, capped at
+    one slice, and every `Duration` is capped at one slice before it becomes a `RemainingWait`,
+    whose `expired` and `forever` sentinels lie just above that range; no conversion into
+    `RemainingWait` or a slice truncates. Every finite wait (`sleep`, `Mutex`, `Semaphore`, `Queue`, `Signal`) keeps its
+    absolute `u64` deadline, re-reads it after each wake (invariant 4) and sleeps another slice
+    until the deadline passes, so its total length does not depend on the slice size. Callers
+    of `ResolvedTimeout.tick` get one slice and loop the same way. The single-shot primitives
+    take at most one slice: `YieldAction.sleep` clamps a longer `Duration` to one slice, and
+    `PriorityWaitQueue.wait` returns after a wake, its timeout or one slice, whichever comes
+    first. Its return is a hint like any wake; a caller with a longer deadline loops on a
+    `ResolvedTimeout`. Interfaces with a narrower tick type saturate at their own type's
+    largest finite value: the blob OSI `task_ms_to_tick` returns `i32` ticks, capped at
+    `maxInt(i32)`, below the `OSI_FUNCS_TIME_BLOCKING` sentinel. Every consumer that narrows
+    `to_ticks()` (the blob OSI, `select_next`, `coex_callback_test.zig`, and the
+    `rtos_link_only.zig` asm operand, which cannot hold a `u64` on RV32) takes one slice or its
+    own type's cap, never a truncation.
+
+    Let `T` be the nominal tick period. With
     tick service current at registration and expiry serviced on time, rounding down
     (`from_ms`/`from_us`) gives an expiry in (request − 2T, request]. Rounding up and adding a
     tick for phase (`from_ms_at_least`/`from_us_at_least`) gives an expiry in
@@ -127,6 +158,23 @@ not do SMP, tickless idle or stack-overflow detection. Long waits and SYSTIMER w
     matching FreeRTOS `xTickCount` while ticks are pending. Finite waits retain one absolute
     deadline and compute remaining time with interrupts masked. Sleep insertion uses that
     remaining duration and the same serviced count, so both select the same deadline and epoch.
+
+    The tick ISR also keeps `hal.time`'s wrap-extended timeline current
+    ([shared registers rule 9](esp-shared-registers.md#invariants)). When servicing moves the
+    count across a multiple of `timeline_refresh_ticks`, the ISR takes one bounded unit 0
+    snapshot with `try_read` and folds it into the timeline. At compile time, choose the largest
+    power of two whose product with the rounded `alarm_period` is at most `86400 × systimer_hz`
+    counter ticks. The boundary test uses the 64-bit serviced count, because the interval
+    reaches 2^32 ticks at 49,767 Hz and above. A successful extended `hal.time` read,
+    including the extended panic-fallback read,
+    enables refresh. Raw reads and unit loads can seed the fold without enabling refresh.
+    The ISR never folds while the synthetic fallback is active (shared registers rule 6), so a real
+    sample cannot overwrite the synthetic count. A failed snapshot is skipped without
+    recording a failure or panicking: the refresh is a background keep-alive, and a unit that
+    stays broken still panics at the next `hal.time` read, which is where shared registers rule 6 reports it.
+    The check is one comparison per serviced interrupt; the snapshot runs at most once per
+    interval, plus once per catch-up that crosses a boundary. The tick ISR already takes one
+    unit 1 `try_read` per tick with the same worst case, so this adds no new latency class.
 11. **The scheduler itself runs from RAM.** In ReleaseSmall images, every
     scheduler function except the lifecycle functions in table 7 is linked into `.ram_text`,
     in every image that links `hal.rtos`. That covers the tick and dispatch path, every
@@ -182,6 +230,7 @@ the array slot it is on, so it stays correct across the swap.
 | `ready_queue`, `sleep_queues`, role pointers | foreground, tick ISR | both | critical section |
 | `current_ticks`, `overflow_count` (serviced time) | `service_ticks` | `now_ticks`, `service_ticks` | critical section |
 | `last_tick_target` | init, `service_ticks` | `service_ticks` | critical section |
+| unit 0 timeline state (`last`, revolution, `seeded`, `failed`, refresh eligibility) | SYSTIMER read wrappers, unit loads, tick ISR fold. Only successful extended reads enable refresh. | same | critical section ([shared registers rule 9](esp-shared-registers.md#invariants)) |
 | `current_task` | dispatch | anyone | critical section to write; a task reading its own entry needs none |
 | `task.priority`, `task.base_priority` | `set_base_priority`, the inheritance recomputation | dispatch, wait queues, inheritance | critical section |
 | `task.owned_mutexes`, `MutexState.owner`, `MutexState.next_owned` | `acquire_mutex`, `release_mutex` | inheritance, lock and task teardown paths | critical section |
@@ -266,9 +315,12 @@ the operation can request a software interrupt for dispatch after the handler re
 | alarm period | `round(systimer_hz / tick_hz)` SYSTIMER ticks; at most half a SYSTIMER tick of error per RTOS tick | arithmetic | `init` |
 | Round down, `from_ms(t)` / `from_us(t)` | `floor(t / T)` ticks. With current tick service, expiry is in (t − 2T, t]. With service behind by `B` of complete periods, the nominal delay can shorten by up to `B`, down to immediate expiry at catch-up. | FreeRTOS `pdMS_TO_TICKS` and serviced `xTickCount` | blob OSI, applications |
 | Round up and pad, `from_ms_at_least(t)` / `from_us_at_least(t)` | Zero for `t = 0`, otherwise `ceil(t / T) + 1` ticks. With current tick service, expiry is in [t, t + 2T]. With service behind by `B`, the same backlog can shorten the nominal delay by up to `B`. Recheck a native deadline for a wall-clock minimum. | DRIVER_DESIGN.md §5 and serviced `xTickCount` | settle times, deadlines |
-| longest finite wait | `maxInt(u32)` ticks | #142 | `ResolvedTimeout` |
+| longest converted wait | `maxInt(u32)` s, ms or µs, below 2^49 ticks at any tick rate; no saturation | arithmetic; Zephyr v4.5.0 `CONFIG_TIMEOUT_64BIT` (default y) and `k_ms_to_ticks_ceil64` | `Duration` |
+| longest finite deadline | `maxInt(u64) − 2` serviced ticks | arithmetic | `ResolvedTimeout.after_at` |
+| sleep slice | at most `maxInt(u32)` ticks per sleep-queue insertion; finite waits loop on the absolute deadline | FreeRTOS-Kernel V11.3.3 `xTaskCheckForTimeOut` re-arms a wait from its `TimeOut_t` | `ResolvedTimeout.remaining`, `select_next` |
+| `timeline_refresh_ticks` | largest power of two whose product with the rounded `alarm_period` is at most `86400 × systimer_hz` counter ticks, far inside the 2^51-count window of shared registers rule 9 | this design | tick ISR |
 
-Here `T` is the nominal tick period. These ranges assume unsaturated conversions and timely
+Here `T` is the nominal tick period. These ranges assume timely
 expiry service. Add the alarm period rounding error to the bounds. A late interrupt or a
 higher-priority ready task can delay resumption beyond the expiry.
 
@@ -290,7 +342,7 @@ Not a standard implementation; the API comments in `rtos.zig` are the contract.
 | `make_ready`, `clear_wait`, `require_unowned_task` and the priority recomputation | `.ram_text` | `xTaskRemoveFromEventList`, `prvResetNextTaskUnblockTime` |
 | `ReadyPriorityQueue`, `ReadyTaskConstraint`, `DoublyLinkedList`, `PriorityWaitQueue` | `.ram_text` | `list.c` `vListInsertEnd`, `uxListRemove` |
 | `Semaphore`, `Mutex`, `MutexState`, `acquire_mutex`, `release_mutex`, `TypeErasedQueue`, `Queue(T)`, `Signal(T)`: every method, `*_from_isr` and timed forms alike | `.ram_text` | `queue.c` `FromISR` functions and their copy helpers (RAM); `xQueueSemaphoreTake`, `xQueueGenericSend`, `xQueueReceive` (flash) |
-| `sleep`, `yield`, `yield_inner`, `get_current_task`, `in_isr`, `is_initialized`, `now_ticks`, `Duration`, `ResolvedTimeout` | `.ram_text` or inlined into the caller | `xTaskGetTickCount`, `xTaskGetTickCountFromISR`, `xTaskGetSchedulerState`, `xPortInIsrContext` |
+| `sleep`, `yield`, `yield_inner`, `get_current_task`, `in_isr`, `is_initialized`, `now_ticks`, `Duration`, `ResolvedTimeout`, the tick ISR's unit 0 timeline fold | `.ram_text` or inlined into the caller | `xTaskGetTickCount`, `xTaskGetTickCountFromISR`, `xTaskGetSchedulerState`, `xPortInIsrContext` |
 | Lifecycle: `init`, `init_scheduler`, `spawn`, `join`, `rtos.detach_task`, `RTOS_State.detach_task`, `free_exited_task`, `wait_and_free`, `change_priority`, `set_base_priority`, `log_task_info`, `Context.format`, `task_prepare.prepare_task`; in portable images `reserve_phy_priority` and `require_application_priority` | flash | `xTaskCreate*`, `vTaskDelete`, `vTaskPrioritySet` (flash) |
 
 Lifecycle functions run in task context with the flash cache on. These functions
@@ -329,6 +381,15 @@ The placement check proves each image it reads.
   that detached it, and the claim makes that ownership checkable.
 - ESP-IDF v6.1.1 RISC-V `vPortYield` pends a software interrupt and waits for it only outside
   a critical section. [FreeRTOS RISC-V port](https://github.com/espressif/esp-idf/blob/v6.1.1/components/freertos/FreeRTOS-Kernel/portable/riscv/port.c)
+- Long waits (invariant 10): FreeRTOS-Kernel V11.3.3 `pdMS_TO_TICKS` (`include/projdefs.h`)
+  computes in 64 bits and casts to `TickType_t`, so on a 32-bit tick type a long request wraps
+  silently, and `portMAX_DELAY` means forever. ESP-IDF v6.1.1 ships FreeRTOS V10.5.1
+  (`components/freertos/FreeRTOS-Kernel/include/freertos/task.h`), whose `pdMS_TO_TICKS`
+  multiplies in `TickType_t`, so with its 32-bit tick a long request already overflows in the
+  multiply. Zephyr v4.5.0 stores timeouts in 64 bits by default (`CONFIG_TIMEOUT_64BIT`,
+  `kernel/Kconfig`) with `k_ms_to_ticks_ceil64` conversions. MicroZig follows Zephyr for the
+  duration type and keeps FreeRTOS's 32-bit sleep queues, re-arming slices from one absolute
+  deadline as `xTaskCheckForTimeOut` re-arms a wait from its `TimeOut_t`.
 - POSIX `pthread_join`: joining twice is undefined there; here a second joiner panics.
 - In this tree: `osi.zig`/`blob_osi.zig` map by-handle task deletion onto `detach_task` and
   `free_exited_task`. The Wi-Fi PP worker normally exits on its own after acknowledging the
@@ -380,7 +441,18 @@ The placement check proves each image it reads.
   among those read. Each link-only image must retain its named entry points.
 - Invariant 10: host tests inject several elapsed periods, a duplicate counter sample, and counter
   and sleep-list rollover. A pending gap before semaphore registration checks that the deadline
-  uses serviced time. Conversion tests cover 400 Hz, 1 kHz, 2 kHz and 3 kHz.
+  uses serviced time. Conversion tests cover 400 Hz, 1 kHz, 2 kHz and 3 kHz, including
+  `maxInt(u32)` s, ms and µs without saturation, `hal.time.sleep_ms` and the blob OSI
+  `sleep` beyond the old `u32` products, and `task_ms_to_tick` at its `i32` cap. Durations of
+  exactly 2^32 and 2^32 + 1 ticks passed to `PriorityWaitQueue.wait` and `yield(.sleep)` take
+  one slice and neither assert nor wait forever. Long-wait tests start the serviced count just
+  below a `u32` boundary and check that `sleep`, a semaphore take and a `Signal` wait longer
+  than one slice re-arm after each slice and return no earlier than their deadline, and that a
+  wake inside a later slice still ends the wait. A timeline-refresh test checks the tick
+  services one snapshot per `timeline_refresh_ticks` crossing, none before `hal.time`'s first
+  sample, none while the synthetic fallback is active, and that a skipped failed snapshot does not disable the refresh: no retry before the
+  next crossing, and a snapshot again at that crossing.
+  The RAM placement check covers the fold through the existing tick-path symbols.
 - Hardware: `selftest_rtos` and `selftest_rtos_3khz` exercise timeout and ISR wake, batched queue
   progress, claim lifetime, detaching unowned registered waiters, spurious sleep wakes, and
   mutex inheritance, deferred wake and tick catch-up on interrupt restore. On the first failure the image reports it and parks with
@@ -388,6 +460,5 @@ The placement check proves each image it reads.
 
 ## Open questions
 
-- Long finite waits and SYSTIMER wrap: [#142](https://github.com/valthon/microzig/issues/142).
 - A task that exits with no joiner and no retained handle stays allocated; FreeRTOS frees it from
   the idle task. Whether MicroZig should record the allocator at spawn and reap such tasks.
