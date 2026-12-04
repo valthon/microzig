@@ -8,7 +8,9 @@ Run `scripts/image_compare.sh BASE HEAD` with the repository's pinned Zig on
 `PATH`, or set `ZIG` to its executable. The script runs the full
 `zig build -Doptimize=ReleaseSmall` in `examples/nordic/nrf5x` and
 `examples/espressif/esp` at both commits. Each build installs into a fresh
-directory. The script compares the SHA-256 of installed firmware files by name
+directory, and both commits build in a local cache of their own, so a
+`ZIG_LOCAL_CACHE_DIR` shared with other builds is neither used nor changed.
+The script compares the SHA-256 of installed firmware files by name
 and prints a reason for each skipped radio image. ELF files are compared after
 `llvm-objcopy --strip-all` (set `LLVM_OBJCOPY` if it is not on `PATH`), so a
 change that only moves debug information or symbols does not count; the flashed

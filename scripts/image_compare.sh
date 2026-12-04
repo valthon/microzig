@@ -76,6 +76,12 @@ trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 export TMPDIR=$scratch
+# Both sides build in a cache that nothing else writes. Host tools such as regz and translate-c do
+# not build byte for byte the same twice, the code they generate goes to a cache directory named
+# after the tool's bytes, and the ELF's debug information records that directory. In a shared
+# cache, a cache trim or another build that rebuilds a tool between the two sides changes every
+# ESP image, which embeds the ELF's hash, while the stripped ELFs still match.
+export ZIG_LOCAL_CACHE_DIR=$scratch/cache
 
 build_suite() {
     local side=$1 suite=$2 prefix=$scratch/$1/$2 firmware=$scratch/$1/$2/firmware
