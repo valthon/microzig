@@ -113,10 +113,14 @@ pub const Archive = struct {
                 std.log.debug("segment: {}", .{prog_hdr});
                 if (holds_elf_headers(&header, prog_hdr.offset, prog_hdr.filesz))
                     return error.ElfHeadersInSegment;
+                // Only the bytes the file holds. The rest of the memory size is .bss, which
+                // the startup code zeroes; the file bytes past `filesz` belong to other
+                // sections (symbols, debug info). picotool's elf2uf2 maps the same
+                // `min(filesz, memsz)` bytes.
                 try segments.append(self.allocator, .{
                     .addr = @as(u32, @intCast(prog_hdr.paddr)),
                     .file_offset = @as(u32, @intCast(prog_hdr.offset)),
-                    .size = @as(u32, @intCast(prog_hdr.memsz)),
+                    .size = @as(u32, @intCast(@min(prog_hdr.filesz, prog_hdr.memsz))),
                 });
             };
 
@@ -599,7 +603,8 @@ test "File tracking - long path" {
 
 /// A 32-bit little-endian ELF file of 0x100 bytes whose program header table, right after
 /// the ELF header, has `segments` as LOAD segments. Byte n of the file past the headers is n.
-fn test_elf(comptime segments: []const struct { offset: u32, paddr: u32, size: u32 }) [0x100]u8 {
+/// A segment's memory size is `size` unless `memsz` is given.
+fn test_elf(comptime segments: []const struct { offset: u32, paddr: u32, size: u32, memsz: ?u32 = null }) [0x100]u8 {
     var elf: [0x100]u8 = undefined;
     for (&elf, 0..) |*byte, n| byte.* = @intCast(n);
     const ehsize = @sizeOf(std.elf.Elf32.Ehdr);
@@ -620,7 +625,7 @@ fn test_elf(comptime segments: []const struct { offset: u32, paddr: u32, size: u
         std.mem.writeInt(u32, phdr[0x08..0x0c], segment.paddr, .little); // p_vaddr
         std.mem.writeInt(u32, phdr[0x0c..0x10], segment.paddr, .little); // p_paddr
         std.mem.writeInt(u32, phdr[0x10..0x14], segment.size, .little); // p_filesz
-        std.mem.writeInt(u32, phdr[0x14..0x18], segment.size, .little); // p_memsz
+        std.mem.writeInt(u32, phdr[0x14..0x18], segment.memsz orelse segment.size, .little); // p_memsz
         std.mem.writeInt(u32, phdr[0x18..0x1c], 4, .little); // p_flags: R
         std.mem.writeInt(u32, phdr[0x1c..0x20], 4, .little); // p_align
     }
@@ -662,6 +667,22 @@ test "add_elf - a segment of firmware" {
     try std.testing.expectEqual(1, archive.blocks.items.len);
     try std.testing.expectEqual(0x26000, archive.blocks.items[0].target_addr);
     try std.testing.expectEqualSlices(u8, elf[0x80..0x90], archive.blocks.items[0].data[0..0x10]);
+}
+
+// A RAM image's data segment ends in .bss: the memory size runs past the file size. The
+// file bytes after the segment are other sections, and stay out of the image.
+test "add_elf - a segment whose memory size is larger than its file size" {
+    var archive = Archive.init(std.testing.allocator, std.testing.io);
+    defer archive.deinit();
+
+    const elf = comptime test_elf(&.{.{ .offset = 0x80, .paddr = 0x20000600, .size = 0x18, .memsz = 0x7fa00 }});
+    try add_test_elf(&archive, "test_bss.elf", &elf);
+
+    try std.testing.expectEqual(1, archive.blocks.items.len);
+    const block = archive.blocks.items[0];
+    try std.testing.expectEqual(0x20000600, block.target_addr);
+    try std.testing.expectEqualSlices(u8, elf[0x80..0x98], block.data[0..0x18]);
+    try std.testing.expect(std.mem.allEqual(u8, block.data[0x18..], 0));
 }
 
 // What a linker with 64 KiB pages makes of firmware that starts at 0x26000: the ELF header
