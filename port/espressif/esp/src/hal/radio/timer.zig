@@ -7,7 +7,8 @@ const microzig = @import("microzig");
 const time = microzig.drivers.time;
 
 const rtos = @import("../rtos.zig");
-const get_time_since_boot = @import("../time.zig").get_time_since_boot;
+const hal_time = @import("../time.zig");
+const get_time_since_boot = hal_time.get_time_since_boot;
 
 const log = std.log.scoped(.esp_radio_timer);
 
@@ -177,7 +178,7 @@ pub fn arm(
         if (test_arm_clock) |clock| clock() else .from_us(0)
     else
         get_time_since_boot();
-    tim.deadline = time.Deadline.init_relative(now, dispatch_interval(interval)).timeout;
+    tim.deadline = hal_time.deadline_from(now, dispatch_interval(interval)).timeout;
     tim.periodic = if (repeat) interval else null;
     if (!host_test or test_reload) {
         // Publish the deadline and its reload together so the worker
@@ -449,6 +450,34 @@ test "timer arm preserves the full millisecond ABI range" {
     const node = find(&key).?;
     try std.testing.expectEqual(@as(u64, 4_294_967_295_000), node.deadline.?.to_us());
     try std.testing.expectEqual(node.deadline.?.to_us(), node.periodic.?.to_us());
+}
+
+test "radio timer millisecond arms keep their phase across SYSTIMER rollover" {
+    if (!host_test) return error.SkipZigTest;
+    const systimer = @import("../systimer.zig");
+    const timeline = systimer.TestTimeline;
+    timeline.reset();
+    defer timeline.reset();
+    test_arm_clock = get_time_since_boot;
+    defer test_arm_clock = null;
+    const gpa = std.testing.allocator;
+    defer deinit(gpa);
+    const noop = struct {
+        fn run(_: ?*anyopaque) callconv(.c) void {}
+    }.run;
+    var key: c.ets_timer = std.mem.zeroes(c.ets_timer);
+    try setfn(gpa, &key, noop, null);
+    defer done(gpa, &key);
+
+    const wrap: u64 = 1 << 52;
+    const wrap_us = wrap / systimer.ticks_per_us();
+    timeline.set_samples(@intCast(wrap - systimer.ticks_per_us() - 1), 1);
+    @import("osi.zig").timer_arm(&key, 1, false);
+    const before = find(&key).?.deadline.?.to_us();
+    try std.testing.expectEqual(wrap_us + 999, before);
+    timeline.set_samples(0, systimer.ticks_per_us());
+    @import("osi.zig").timer_arm(&key, 1, false);
+    try std.testing.expectEqual(before + 2, find(&key).?.deadline.?.to_us());
 }
 
 test "legacy ISR timer slots reuse the registered handle until deregistration" {

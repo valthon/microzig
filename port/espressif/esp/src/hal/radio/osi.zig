@@ -102,8 +102,37 @@ pub fn gettimeofday(tv: ?*c.timeval, _: ?*anyopaque) callconv(.c) i32 {
 }
 
 pub fn sleep(time_sec: c_uint) callconv(.c) c_int {
-    rtos.sleep(.from_us(time_sec * 1_000_000));
+    rtos.sleep(.from_s(time_sec));
     return 0;
+}
+
+test "OSI sleep converts seconds past the old u32 microsecond limit" {
+    if (!callback_context.host_test) return error.SkipZigTest;
+    const seconds = 5000;
+    const ticks = seconds * rtos.Duration.tick_hz;
+    const Wake = struct {
+        fn run(context: *anyopaque, action: rtos.YieldAction) void {
+            const task: *rtos.Task = @ptrCast(@alignCast(context));
+            assert(action == .sleep and action.sleep.to_ticks() == ticks);
+            rtos.TestScheduler.advance(ticks - 1);
+            assert(task.state == .sleep_queue_0);
+            rtos.TestScheduler.tick();
+            rtos.TestScheduler.yield_current(.reschedule);
+        }
+    };
+    var caller: rtos.Task = .{ .context = undefined, .stack = &.{}, .priority = .highest };
+    var driver: rtos.Task = .{ .context = undefined, .stack = &.{}, .priority = .lowest };
+    rtos.TestScheduler.init(&caller);
+    {
+        const cs = rtos.enter_critical_section();
+        defer cs.leave();
+        var hptw = false;
+        rtos.make_ready(&driver, &hptw);
+    }
+    rtos.TestScheduler.on_switch = .{ .context = &caller, .run = Wake.run };
+    defer rtos.TestScheduler.on_switch = null;
+    try std.testing.expectEqual(0, sleep(seconds));
+    try std.testing.expect(!rtos.TestScheduler.has_sleepers());
 }
 
 pub fn usleep(time_us: u32) callconv(.c) c_int {
@@ -1010,7 +1039,15 @@ pub fn task_delay(tick: u32) callconv(.c) void {
 }
 
 pub fn task_ms_to_tick(ms: u32) callconv(.c) i32 {
-    return @intCast(rtos.Duration.from_ms(ms).to_ticks());
+    return @intCast(@min(rtos.Duration.from_ms(ms).to_ticks(), std.math.maxInt(i32)));
+}
+
+test "OSI task_ms_to_tick caps finite waits at i32 max" {
+    if (rtos.Duration.tick_hz != 1000) return error.SkipZigTest;
+    const cap = std.math.maxInt(i32);
+    try std.testing.expectEqual(cap - 1, task_ms_to_tick(cap - 1));
+    try std.testing.expectEqual(cap, task_ms_to_tick(cap));
+    try std.testing.expectEqual(cap, task_ms_to_tick(std.math.maxInt(u32)));
 }
 
 pub fn task_get_current_task() callconv(.c) ?*anyopaque {
@@ -1608,7 +1645,19 @@ pub fn log_writev(_: c_uint, _: [*c]const u8, fmt: [*c]const u8, va_list: c.va_l
 }
 
 pub fn log_timestamp() callconv(.c) u32 {
-    return @truncate(get_time_since_boot().to_us() * 1_000);
+    const micros: u32 = @truncate(get_time_since_boot().to_us());
+    return micros *% 1_000;
+}
+
+test "OSI log timestamp keeps the low 32 bits beyond the u64 nanosecond range" {
+    if (!callback_context.host_test) return error.SkipZigTest;
+    const systimer = @import("../systimer.zig");
+    const timeline = systimer.TestTimeline;
+    timeline.reset();
+    defer timeline.reset();
+    const micros = std.math.maxInt(u64) / 1_000 + 1;
+    timeline.seed_ticks(micros * @as(u64, systimer.ticks_per_us()));
+    try std.testing.expectEqual(@as(u32, @truncate(@as(u128, micros) * 1_000)), log_timestamp());
 }
 
 pub const malloc_internal = malloc;

@@ -388,7 +388,7 @@ pub const SPI = enum(u2) {
         if (write_buffer.len == 0 or write_buffer.len > fifo_byte_len or
             write_buffer.len != read_buffer.len) return error.InvalidLength;
         if (@field(self.register("CMD").read(), register_name("USR")) != 0) return error.Busy;
-        const deadline = mtime.Deadline.init_relative(time.get_time_since_boot(), timeout);
+        const deadline = time.deadline_from(time.get_time_since_boot(), timeout);
         errdefer system.peripheral_reset(.{ .spi2 = true });
         const write_vec: SliceVector([]const u8) = .init(&.{write_buffer});
         var write_iter = write_vec.iterator();
@@ -456,7 +456,7 @@ pub const SPI = enum(u2) {
         }
         const out: []gdma.Descriptor = if (tx) |b| try gdma.prepare(buffers.tx_descriptors, b, .tx) else &.{};
         const input: []gdma.Descriptor = if (rx) |b| try gdma.prepare(buffers.rx_descriptors, b, .rx) else &.{};
-        const deadline = mtime.Deadline.init_relative(time.get_time_since_boot(), timeout);
+        const deadline = time.deadline_from(time.get_time_since_boot(), timeout);
         gdma.reset();
         defer gdma.reset();
         errdefer system.peripheral_reset(.{ .spi2 = true });

@@ -618,7 +618,7 @@ pub const I2C = struct {
     }
 
     pub fn readv_blocking(self: I2C, addr: Address, chunks: []const []u8, timeout: ?mdf.time.Duration) !void {
-        const deadline = mdf.time.Deadline.init_relative(time.get_time_since_boot(), timeout);
+        const deadline = time.deadline_from(time.get_time_since_boot(), timeout);
         return self.readv_operation_blocking(addr, chunks, deadline);
     }
 
@@ -691,7 +691,7 @@ pub const I2C = struct {
     }
 
     pub fn writev_blocking(self: I2C, addr: Address, chunks: []const []const u8, timeout: ?mdf.time.Duration) Error!void {
-        const deadline = mdf.time.Deadline.init_relative(time.get_time_since_boot(), timeout);
+        const deadline = time.deadline_from(time.get_time_since_boot(), timeout);
         return self.writev_operation_blocking(addr, chunks, true, true, deadline);
     }
 
@@ -707,7 +707,7 @@ pub const I2C = struct {
         read_chunks: []const []u8,
         timeout: ?mdf.time.Duration,
     ) Error!void {
-        const deadline = mdf.time.Deadline.init_relative(time.get_time_since_boot(), timeout);
+        const deadline = time.deadline_from(time.get_time_since_boot(), timeout);
         const has_reads = microzig.utilities.SliceVector([]u8).init(read_chunks).size() != 0;
         // Validate before starting: reserved addresses cannot be read.
         if (has_reads) addr.check_reserved() catch return Error.TargetAddressReserved;

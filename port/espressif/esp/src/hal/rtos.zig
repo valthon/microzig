@@ -187,11 +187,18 @@ pub const RTOS_State = struct {
 // System Timer features: ESP32-C3 TRM §10.2, ESP32-C6 TRM §13.2,
 // ESP32-H2 TRM §12.2. Round in counter ticks, not microseconds.
 const tick_counter: systimer.Unit = .unit1;
-const alarm_period: u26 = blk: {
-    const systimer_hz = systimer.ticks_per_us() * 1_000_000;
-    const tick_hz = Duration.tick_hz;
-    break :blk @intCast((systimer_hz + tick_hz / 2) / tick_hz);
-};
+const systimer_hz = systimer.ticks_per_us() * 1_000_000;
+const alarm_period = rounded_alarm_period(Duration.tick_hz);
+const systimer_ticks_per_day: u64 = @as(u64, systimer_hz) * 86_400;
+const timeline_refresh_ticks = refresh_interval(alarm_period);
+
+fn rounded_alarm_period(tick_hz: u32) u26 {
+    return @intCast((systimer_hz + tick_hz / 2) / tick_hz);
+}
+
+fn refresh_interval(period: u26) u64 {
+    return @as(u64, 1) << std.math.log2_int(u64, systimer_ticks_per_day / period);
+}
 
 /// Automatically called inside hal startup sequence if it the rtos is enabled
 /// in hal options.
@@ -262,7 +269,7 @@ pub const TestScheduler = struct {
         context: *anyopaque,
         run: *const fn (*anyopaque, YieldAction) void,
     };
-    var on_switch: ?SwitchHook = null;
+    pub var on_switch: ?SwitchHook = null;
     var counter: u52 = 0;
     pub var switch_pending = false;
 
@@ -290,6 +297,10 @@ pub const TestScheduler = struct {
 
     pub fn tick() void {
         tick_at(rtos_state.last_tick_target +% alarm_period);
+    }
+
+    pub fn advance(ticks: u52) void {
+        tick_at(rtos_state.last_tick_target +% (ticks *% alarm_period));
     }
 
     fn tick_at(sample: u52) void {
@@ -708,7 +719,7 @@ pub inline fn yield_from_cs(action: YieldAction) void {
 }
 
 inline fn yield_inner(action: YieldAction) TaskSwitch {
-    const ticks = if (action == .sleep) action.sleep.to_ticks() else 0;
+    const ticks = if (action == .sleep) action.sleep.to_slice_ticks() else 0;
     return select_next(action, ticks);
 }
 
@@ -1056,7 +1067,8 @@ fn service_ticks(counter: u52) linksection(".ram_text") bool {
     if (distance < alarm_period) return false;
     const elapsed, const fraction = divide_tick_distance(distance);
     rtos_state.last_tick_target = counter -% fraction;
-    const ticks = now_ticks() +% elapsed;
+    const previous = now_ticks();
+    const ticks = previous +% elapsed;
     const epoch: u32 = @truncate(ticks >> 32);
     const wraps = epoch -% rtos_state.overflow_count;
     if (wraps != 0) {
@@ -1069,6 +1081,8 @@ fn service_ticks(counter: u52) linksection(".ram_text") bool {
     }
     rtos_state.current_ticks = @truncate(ticks);
     expire_sleepers(rtos_state.current_ticks);
+    if (ticks / timeline_refresh_ticks != previous / timeline_refresh_ticks)
+        systimer.Unit.unit0.refresh_timeline();
     return true;
 }
 
@@ -1336,10 +1350,14 @@ pub const ReadyPriorityQueue = if (ready_queue_use_buckets) struct {
     }
 };
 
-pub const Duration = enum(u32) {
+pub const Duration = enum(u64) {
     _,
 
     pub const tick_hz = @backingInt(rtos_options.tick_freq);
+
+    pub fn from_s(v: u32) linksection(".ram_text") Duration {
+        return .from_ticks(@as(u64, v) * tick_hz);
+    }
 
     pub fn from_us(v: u32) linksection(".ram_text") Duration {
         return from_units(v, tick_hz, 1_000_000, false);
@@ -1366,15 +1384,19 @@ pub const Duration = enum(u32) {
             (scaled - 1) / units_per_second + 2
         else
             scaled / units_per_second;
-        return .from_ticks(@intCast(@min(ticks, std.math.maxInt(u32))));
+        return .from_ticks(ticks);
     }
 
-    pub fn from_ticks(v: u32) linksection(".ram_text") Duration {
+    pub fn from_ticks(v: u64) linksection(".ram_text") Duration {
         return @fromBackingInt(v);
     }
 
-    pub fn to_ticks(duration: Duration) linksection(".ram_text") u32 {
+    pub fn to_ticks(duration: Duration) linksection(".ram_text") u64 {
         return @backingInt(duration);
+    }
+
+    pub inline fn to_slice_ticks(duration: Duration) u32 {
+        return @intCast(@min(duration.to_ticks(), std.math.maxInt(u32)));
     }
 };
 
@@ -1420,7 +1442,8 @@ pub const PriorityWaitQueue = struct {
         }
     }
 
-    /// Puts the task to sleep. Must execute inside a critical section.
+    /// Waits for a wake or at most one sleep slice of a finite timeout.
+    /// Must execute inside a critical section.
     pub fn wait(q: *PriorityWaitQueue, maybe_timeout_duration: ?Duration) linksection(".ram_text") void {
         q.wait_on(if (maybe_timeout_duration) |duration| .from_duration(duration) else .forever, null, 1);
     }
@@ -1505,7 +1528,7 @@ pub const ResolvedTimeout = enum(u64) {
 
     /// Interpret a relative delay at an already sampled scheduler tick.
     pub fn after_at(ticks: u64, duration: Duration) linksection(".ram_text") ResolvedTimeout {
-        return @fromBackingInt(ticks + duration.to_ticks());
+        return @fromBackingInt(@min(ticks +| duration.to_ticks(), @backingInt(ResolvedTimeout.non_blocking) - 1));
     }
 
     pub inline fn tick(resolved_timeout: ResolvedTimeout) TimeoutError!?Duration {
@@ -1520,7 +1543,7 @@ pub const ResolvedTimeout = enum(u64) {
         if (resolved_timeout == .never) return .forever;
         const ticks_left = @backingInt(resolved_timeout) -| now_ticks();
         if (ticks_left == 0) return .expired;
-        return .from_duration(.from_ticks(@truncate(ticks_left)));
+        return .from_duration(.from_ticks(ticks_left));
     }
 };
 
@@ -1532,12 +1555,12 @@ const RemainingWait = enum(u64) {
     _,
 
     inline fn from_duration(delay: Duration) RemainingWait {
-        return @fromBackingInt(delay.to_ticks());
+        return @fromBackingInt(delay.to_slice_ticks());
     }
 
     inline fn duration(wait: RemainingWait) ?Duration {
         assert(wait != .expired);
-        return if (wait == .forever) null else .from_ticks(@truncate(@backingInt(wait)));
+        return if (wait == .forever) null else .from_ticks(@backingInt(wait));
     }
 };
 
@@ -2580,7 +2603,7 @@ test "RTOS finite waits use serviced ticks while the alarm is pending" {
     try std.testing.expectEqual(.none, caller.wait);
 }
 
-test "RTOS durations use Hz with floor, phase padding and saturation" {
+test "RTOS durations use Hz with floor and phase padding" {
     for ([_]u32{ 400, 1_000, 2_000, 3_000 }, [_]u32{ 2, 5, 10, 15 }) |hz, five_ms| {
         for ([_]u32{ 1_000, 1_000_000 }) |units| {
             const five = units / 200;
@@ -2594,8 +2617,212 @@ test "RTOS durations use Hz with floor, phase padding and saturation" {
         try std.testing.expectEqual(0, Duration.from_units(1, hz, 1_000_000, false).to_ticks());
         try std.testing.expectEqual(2, Duration.from_units(1, hz, 1_000_000, true).to_ticks());
     }
-    try std.testing.expectEqual(std.math.maxInt(u32), Duration.from_units(std.math.maxInt(u32), 3_000, 1_000, false).to_ticks());
-    try std.testing.expectEqual(std.math.maxInt(u32), Duration.from_units(std.math.maxInt(u32), 3_000, 1_000, true).to_ticks());
+}
+
+test "RTOS single-shot waits cap durations that overlap the wait sentinels" {
+    if (!host_test) return error.SkipZigTest;
+    const slice = std.math.maxInt(u32);
+    const Resume = struct {
+        fn run(context: *anyopaque, action: YieldAction) void {
+            const task: *Task = @ptrCast(@alignCast(context));
+            assert(action == .sleep);
+            assert(now_ticks() == 1 and task.ticks == 0 and task.state == .sleep_queue_1);
+            TestScheduler.advance(slice - 1);
+            assert(task.state == .sleep_queue_1);
+            TestScheduler.tick();
+            TestTasks.run(task);
+        }
+    };
+    for ([_]u64{ slice + 1, slice + 2 }) |ticks| {
+        for ([_]bool{ false, true }) |queue_wait| {
+            var caller = TestTasks.task(TestTasks.high);
+            var driver = TestTasks.task(.lowest);
+            TestScheduler.init(&caller);
+            TestTasks.ready(&driver);
+            TestScheduler.tick();
+            TestScheduler.on_switch = .{ .context = &caller, .run = Resume.run };
+            defer TestScheduler.on_switch = null;
+
+            if (queue_wait) {
+                const cs = enter_critical_section();
+                defer cs.leave();
+                var queue: PriorityWaitQueue = .{};
+                queue.wait(.from_ticks(ticks));
+                try std.testing.expect(queue.list.first == null);
+            } else {
+                yield(.{ .sleep = .from_ticks(ticks) });
+            }
+            try std.testing.expect(!TestScheduler.has_sleepers());
+        }
+    }
+}
+
+test "RTOS long waits rearm slices across rollover and accept wakes in a later slice" {
+    if (!host_test) return error.SkipZigTest;
+    const slice = std.math.maxInt(u32);
+    const start = slice - 1;
+    const Operation = enum { sleep, semaphore, signal, signal_wake };
+    const Resume = struct {
+        task: *Task,
+        operation: Operation,
+        signal: *Signal(u8),
+        calls: u32 = 0,
+
+        fn run(context: *anyopaque, action: YieldAction) void {
+            const self: *@This() = @ptrCast(@alignCast(context));
+            assert(action == .sleep);
+            const last_slice = 3;
+            switch (self.calls) {
+                0 => {
+                    assert(now_ticks() == start and action.sleep.to_ticks() == slice);
+                    TestScheduler.advance(slice - 1);
+                    assert(self.task.state == .sleep_queue_1);
+                    TestScheduler.tick();
+                },
+                1 => {
+                    assert(now_ticks() == start + @as(u64, slice) and action.sleep.to_ticks() == last_slice);
+                    if (self.operation == .signal_wake) {
+                        TestScheduler.tick();
+                        const isr = TestScheduler.enter_isr();
+                        defer isr.leave();
+                        var hptw = false;
+                        self.signal.put_from_isr(42, &hptw);
+                    } else {
+                        TestScheduler.advance(@intCast(last_slice - 1));
+                        assert(self.task.state == .sleep_queue_0);
+                        TestScheduler.tick();
+                    }
+                },
+                else => unreachable,
+            }
+            self.calls += 1;
+            TestTasks.run(self.task);
+        }
+    };
+    for (std.enums.values(Operation)) |operation| {
+        var caller = TestTasks.task(TestTasks.high);
+        var driver = TestTasks.task(.lowest);
+        var sem: Semaphore = .init(0, 1);
+        var signal: Signal(u8) = .{};
+        TestScheduler.init(&caller);
+        TestTasks.ready(&driver);
+        rtos_state.current_ticks = start;
+        const delay: u64 = slice + 3;
+        const timeout: Timeout = .{ .after = .from_ticks(delay) };
+        var driver_hook: Resume = .{ .task = &caller, .operation = operation, .signal = &signal };
+        TestScheduler.on_switch = .{ .context = &driver_hook, .run = Resume.run };
+        defer TestScheduler.on_switch = null;
+        switch (operation) {
+            .sleep => sleep(timeout.after),
+            .semaphore => try std.testing.expectError(error.Timeout, sem.take_with_timeout(timeout)),
+            .signal => try std.testing.expectError(error.Timeout, signal.wait_with_timeout(timeout)),
+            .signal_wake => try std.testing.expectEqual(42, try signal.wait_with_timeout(timeout)),
+        }
+        const cs = enter_critical_section();
+        defer cs.leave();
+        const elapsed = if (operation == .signal_wake) slice + @as(u64, 1) else delay;
+        try std.testing.expectEqual(start + elapsed, now_ticks());
+        try std.testing.expectEqual(2, driver_hook.calls);
+        try std.testing.expect(!TestScheduler.has_sleepers());
+    }
+}
+
+test "RTOS finite deadline saturates below both sentinel values" {
+    if (!host_test) return error.SkipZigTest;
+    var caller = TestTasks.task(TestTasks.high);
+    TestScheduler.init(&caller);
+    const cs = enter_critical_section();
+    defer cs.leave();
+    const max = std.math.maxInt(u64);
+    const deadline = ResolvedTimeout.after_at(max - 5, .from_ticks(10));
+    try std.testing.expectEqual(max - 2, @backingInt(deadline));
+    try std.testing.expectEqual(std.math.maxInt(u32), (try deadline.tick()).?.to_ticks());
+}
+
+test "RTOS timeline refresh fits one hardware day at every supported tick rate" {
+    const counter_ticks_in_day = 24 * 60 * 60 * 1_000_000 * @as(u64, systimer.ticks_per_us());
+    for (1..100_000) |rate| {
+        const period = rounded_alarm_period(@intCast(rate));
+        const interval = refresh_interval(period);
+        const counter_ticks = interval * period;
+        try std.testing.expect(std.math.isPowerOfTwo(interval));
+        try std.testing.expect(counter_ticks <= counter_ticks_in_day);
+        try std.testing.expect(counter_ticks * 2 > counter_ticks_in_day);
+    }
+}
+
+test "RTOS timeline refresh samples once per crossing only when seeded and healthy" {
+    if (!host_test) return error.SkipZigTest;
+    const clock = @import("time.zig");
+    const timeline = systimer.TestTimeline;
+    const wrap: u64 = 1 << 52;
+    const ticks_per_us = systimer.ticks_per_us();
+    const first = (1 + @as(u64, std.math.maxInt(u32)) / timeline_refresh_ticks) * timeline_refresh_ticks;
+    var caller = TestTasks.task(TestTasks.high);
+    TestScheduler.init(&caller);
+    timeline.reset();
+    defer timeline.reset();
+    rtos_state.overflow_count = @intCast((first - 1) >> 32);
+    rtos_state.current_ticks = @truncate(first - 1);
+
+    TestScheduler.tick();
+    try std.testing.expectEqual(0, timeline.requests());
+    timeline.set_samples(@intCast(wrap - ticks_per_us - 1), 1);
+    try std.testing.expectEqual(wrap / ticks_per_us - 1, clock.get_time_since_boot().to_us());
+    TestScheduler.advance(timeline_refresh_ticks - 1);
+    try std.testing.expectEqual(2, timeline.requests());
+    timeline.set_samples(0, ticks_per_us);
+    TestScheduler.advance(2 * timeline_refresh_ticks + 1);
+    try std.testing.expectEqual(4, timeline.requests());
+    try std.testing.expectEqual(wrap / ticks_per_us + 3, clock.get_time_since_boot().to_us());
+
+    timeline.set_stopped(true);
+    const failed_requests = 6 + @import("systimer_read.zig").reissue_limit;
+    TestScheduler.advance(timeline_refresh_ticks);
+    try std.testing.expectEqual(failed_requests, timeline.requests());
+    timeline.set_stopped(false);
+    TestScheduler.tick();
+    try std.testing.expectEqual(failed_requests, timeline.requests());
+    TestScheduler.advance(timeline_refresh_ticks - 1);
+    try std.testing.expectEqual(failed_requests + 2, timeline.requests());
+
+    timeline.set_stopped(true);
+    _ = clock.get_time_since_boot_for_panic();
+    const requests = timeline.requests();
+    timeline.set_stopped(false);
+    TestScheduler.advance(timeline_refresh_ticks);
+    try std.testing.expectEqual(requests, timeline.requests());
+}
+
+test "RTOS timeline refresh is armed only by an extended clock sample" {
+    if (!host_test) return error.SkipZigTest;
+    const clock = @import("time.zig");
+    const timeline = systimer.TestTimeline;
+    const unit = systimer.Unit.unit0;
+    const Seed = enum { write, raw, resident, fallback };
+    for (std.enums.values(Seed)) |seed| {
+        var caller = TestTasks.task(TestTasks.high);
+        TestScheduler.init(&caller);
+        timeline.reset();
+        defer timeline.reset();
+        switch (seed) {
+            .write => {
+                unit.write(0);
+                timeline.set_stopped(true);
+            },
+            .raw => _ = unit.read(),
+            .resident => _ = unit.read_resident(),
+            .fallback => _ = unit.read_or_fallback(),
+        }
+        const requests = timeline.requests();
+        TestScheduler.advance(timeline_refresh_ticks);
+        try std.testing.expectEqual(requests, timeline.requests());
+
+        timeline.set_stopped(false);
+        _ = clock.get_time_since_boot_for_panic();
+        TestScheduler.advance(timeline_refresh_ticks);
+        try std.testing.expectEqual(requests + 4, timeline.requests());
+    }
 }
 
 test "RTOS batched queue progress passes to the next getter and putter" {
@@ -3336,6 +3563,7 @@ test "RTOS public duration conversions follow the configured rate" {
     if (!@hasDecl(microzig, "rtos_test_tick_hz")) return error.SkipZigTest;
     const hz = microzig.rtos_test_tick_hz;
     try std.testing.expectEqual(hz, Duration.tick_hz);
+    try std.testing.expectEqual(hz, Duration.from_s(1).to_ticks());
     try std.testing.expectEqual(hz, Duration.from_ms(1000).to_ticks());
     try std.testing.expectEqual(hz, Duration.from_us(1_000_000).to_ticks());
     try std.testing.expectEqual(hz + 1, Duration.from_ms_at_least(1000).to_ticks());
@@ -3344,6 +3572,13 @@ test "RTOS public duration conversions follow the configured rate" {
     try std.testing.expectEqual(0, Duration.from_us(0).to_ticks());
     try std.testing.expectEqual(0, Duration.from_ms_at_least(0).to_ticks());
     try std.testing.expectEqual(0, Duration.from_us_at_least(0).to_ticks());
+    const max_count = std.math.maxInt(u32);
+    const scaled = @as(u64, max_count) * hz;
+    try std.testing.expectEqual(scaled, Duration.from_s(max_count).to_ticks());
+    try std.testing.expectEqual(scaled / 1_000, Duration.from_ms(max_count).to_ticks());
+    try std.testing.expectEqual(scaled / 1_000_000, Duration.from_us(max_count).to_ticks());
+    try std.testing.expectEqual((scaled - 1) / 1_000 + 2, Duration.from_ms_at_least(max_count).to_ticks());
+    try std.testing.expectEqual((scaled - 1) / 1_000_000 + 2, Duration.from_us_at_least(max_count).to_ticks());
 }
 
 test "RTOS wait_and_free joins and reaps targets from each live state" {

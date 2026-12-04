@@ -90,6 +90,10 @@ pub const Unit = enum(u1) {
 
     /// Starts a new counter epoch. Serialize the load with all readers of this unit.
     pub fn write(self: Unit, value: u52) void {
+        if (comptime timeline_test) {
+            read_states[@backingInt(self)].reset_last(microzig.interrupt, value);
+            return;
+        }
         const LOAD: @TypeOf(&SYSTIMER.UNIT0_LOAD) = switch (self) {
             .unit0 => &SYSTIMER.UNIT0_LOAD,
             .unit1 => @ptrCast(&SYSTIMER.UNIT1_LOAD),
@@ -172,22 +176,39 @@ pub const Unit = enum(u1) {
     /// Records a failed snapshot and advances the synthetic count for panic output.
     pub fn read_or_fallback(self: Unit) u52 {
         return switch (self) {
-            inline else => |selected| read_states[@backingInt(selected)].read_or_fallback(microzig.interrupt, Counter(selected){}),
+            inline else => |selected| read_states[@backingInt(selected)].read_or_fallback(microzig.interrupt, clock_io(selected)),
         };
     }
 
     /// Panics on the first failed snapshot. Later reads advance a synthetic count.
     pub fn read(self: Unit) u52 {
         return switch (self) {
-            inline else => |selected| read_states[@backingInt(selected)].read(microzig.interrupt, Counter(selected){}, selected),
+            inline else => |selected| read_states[@backingInt(selected)].read(microzig.interrupt, clock_io(selected), selected),
         };
+    }
+
+    pub fn read_extended(self: Unit) u64 {
+        return switch (self) {
+            inline else => |selected| read_states[@backingInt(selected)].read_extended(microzig.interrupt, clock_io(selected), selected),
+        };
+    }
+
+    pub fn read_extended_or_fallback(self: Unit) u64 {
+        return switch (self) {
+            inline else => |selected| read_states[@backingInt(selected)].read_extended_or_fallback(microzig.interrupt, clock_io(selected)),
+        };
+    }
+
+    /// Called with interrupts masked by the tick ISR.
+    pub inline fn refresh_timeline(comptime self: Unit) void {
+        read_states[@backingInt(self)].refresh(clock_io(self));
     }
 
     /// `read` inlined into its caller, for code in RAM (`.ram_text`). A failed first snapshot
     /// leaves RAM only to panic, through `fail_snapshot`.
     pub inline fn read_resident(self: Unit) u52 {
         return switch (self) {
-            inline else => |selected| read_states[@backingInt(selected)].read_resident(microzig.interrupt, Counter(selected){}, fail_snapshot(selected)),
+            inline else => |selected| read_states[@backingInt(selected)].read_resident(microzig.interrupt, clock_io(selected), fail_snapshot(selected)),
         };
     }
 
@@ -198,6 +219,67 @@ pub const Unit = enum(u1) {
                 std.debug.panic("SYSTIMER {t} snapshot timed out", .{selected});
             }
         }.fail;
+    }
+};
+
+const timeline_test = @import("builtin").is_test and @hasDecl(microzig, "radio_test");
+
+inline fn clock_io(comptime selected: Unit) if (timeline_test) *TestTimeline.Fake else Counter(selected) {
+    return if (timeline_test) &TestTimeline.counter else .{};
+}
+
+/// Unit 0 input for host tests of the extended clock and the tick ISR.
+pub const TestTimeline = struct {
+    var counter: Fake = .{};
+
+    const Fake = struct {
+        next: u52 = 0,
+        step: u52 = 1,
+        stopped: bool = false,
+        requests: usize = 0,
+        latched: u52 = 0,
+
+        pub fn request(self: *Fake) void {
+            self.requests += 1;
+            self.latched = self.next;
+            self.next +%= self.step;
+        }
+
+        pub fn wait_valid(self: *Fake, _: u32) bool {
+            return !self.stopped;
+        }
+
+        pub fn snapshot(self: *Fake, _: u32) ?u52 {
+            return self.latched;
+        }
+    };
+
+    pub fn reset() void {
+        comptime std.debug.assert(timeline_test);
+        Unit.read_states[0] = .{};
+        counter = .{};
+    }
+
+    pub fn set_samples(next: u52, step: u52) void {
+        counter.next = next;
+        counter.step = step;
+    }
+
+    pub fn seed_ticks(ticks: u64) void {
+        Unit.read_states[0] = .{
+            .seeded = true,
+            .revolution = @intCast(ticks >> 52),
+            .last = @truncate(ticks),
+        };
+        set_samples(@truncate(ticks), 1);
+    }
+
+    pub fn set_stopped(stopped: bool) void {
+        counter.stopped = stopped;
+    }
+
+    pub fn requests() usize {
+        return counter.requests;
     }
 };
 

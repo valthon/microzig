@@ -166,11 +166,11 @@ const BlePhase = struct {
 const CyclePhase = struct {
     deinit_ok: bool = false,
     would_block: u32 = 0,
-    deinit_ms: u32 = 0,
+    deinit_ms: u64 = 0,
     rollback_ok: bool = false,
     reinit_ok: bool = false,
     shared_ok: bool = false,
-    rejoin_ms: u32 = 0,
+    rejoin_ms: u64 = 0,
     probe_ok: bool = false,
     /// The cycle returned before its D phase ended.
     in_phase: bool = false,
@@ -384,7 +384,7 @@ fn cycle_wifi(conn: *lwip.c.struct_netconn, phase: usize, phase_start: u64) void
         std.log.err("COEX phase={d} dhcp after re-init: {t}", .{ phase + 1, err });
         return;
     };
-    cycle.rejoin_ms = @intCast((ble_time.now_us() - rejoin_start) / 1000);
+    cycle.rejoin_ms = (ble_time.now_us() - rejoin_start) / 1000;
 
     probe_echoed.store(false, .release);
     for (0..probe_datagrams) |seq| {
@@ -424,7 +424,7 @@ fn deinit_wifi(phase: usize, cycle: *CyclePhase) bool {
         };
         break;
     }
-    cycle.deinit_ms = @intCast((ble_time.now_us() - deinit_start) / 1000);
+    cycle.deinit_ms = (ble_time.now_us() - deinit_start) / 1000;
     cycle.deinit_ok = true;
     return true;
 }

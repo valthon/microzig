@@ -280,7 +280,7 @@ pub const Disconnect = struct {
         // firmware endpoint re-arm sequence. §30.3.2 FIFO flags determine readiness.
         // No peripheral reset here: preserve the caller's interrupt configuration.
         if (!self.host_attached) return null;
-        const deadline = Deadline.init_relative(tx_clock.get_time_since_boot(), self.options.bus_reset_timeout);
+        const deadline = time.deadline_from(tx_clock.get_time_since_boot(), self.options.bus_reset_timeout);
         while (true) {
             const reset_pending = if (host_test) test_host.bus_reset_pending() else USB_SERIAL_JTAG.INT_RAW.read().USB_BUS_RESET_INT_RAW != 0;
             if (reset_pending) break;
@@ -312,7 +312,7 @@ pub const Disconnect = struct {
 pub fn wait_for_host(timeout: microzig.drivers.time.Duration, attachment: ?*Attachment) bool {
     if (USB_SERIAL_JTAG.CONF0.read().USB_PAD_ENABLE == 0) return false;
     const frame = USB_SERIAL_JTAG.FRAM_NUM.read().SOF_FRAME_INDEX;
-    const deadline = Deadline.init_relative(time.get_time_since_boot(), timeout);
+    const deadline = time.deadline_from(time.get_time_since_boot(), timeout);
     while (true) {
         const sof_advanced = USB_SERIAL_JTAG.FRAM_NUM.read().SOF_FRAME_INDEX != frame;
         const reset_pending = USB_SERIAL_JTAG.INT_RAW.read().USB_BUS_RESET_INT_RAW != 0;
@@ -533,7 +533,7 @@ pub const Writer = struct {
         const deadline: TxDeadline = if (self.panic_start_us) |start|
             .{ .panic_start_us = start }
         else
-            .{ .absolute = self.deadline orelse Deadline.init_relative(tx_clock.get_time_since_boot(), self.timeout) };
+            .{ .absolute = self.deadline orelse time.deadline_from(tx_clock.get_time_since_boot(), self.timeout) };
         self.err = null;
         const packet = bytes[0..@min(64, bytes.len)];
         write_data(packet, deadline) catch |err| return self.fail(err);
@@ -811,7 +811,7 @@ fn Logger(comptime hold_size: usize) type {
                 errdefer if (sent != 0) count_dropped();
                 while (sent < line.len) {
                     const packet = line[sent..][0..@min(64, line.len - sent)];
-                    const deadline = writer.deadline orelse Deadline.init_relative(tx_clock.get_time_since_boot(), writer.timeout);
+                    const deadline = writer.deadline orelse time.deadline_from(tx_clock.get_time_since_boot(), writer.timeout);
                     try wait_for_tx(.{ .absolute = deadline });
                     commit_packet(packet);
                     sent += packet.len;
@@ -940,7 +940,7 @@ fn Logger(comptime hold_size: usize) type {
             // elapsed-time budget, even if the synthetic SYSTIMER wraps.
             writer.panic_start_us = if (panic_mode) @truncate(tx_clock.get_time_since_boot_for_panic().to_us()) else null;
             writer.deadline = if (masked_by_caller and !panic_mode)
-                Deadline.init_relative(tx_clock.get_time_since_boot(), writer.timeout)
+                time.deadline_from(tx_clock.get_time_since_boot(), writer.timeout)
             else
                 null;
 
