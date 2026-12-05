@@ -43,22 +43,35 @@ pub const hal = struct {
 
     pub const time = struct {
         pub var detached_ms: u64 = 0;
+        /// Advances by one on every clock read, so a busy-wait on the clock ends.
+        pub var now_us: u64 = 0;
+        /// If set, runs on every clock read with the time it returns: an event during a wait.
+        pub var on_clock: ?*const fn (u64) void = null;
 
         pub fn sleep_ms(ms: u64) void {
             if (registers.SIE_CTRL.read().PULLUP_EN == 0) detached_ms += ms;
+            now_us += ms * 1_000;
         }
 
-        pub fn deadline_in_us(_: u64) Deadline {
-            return .{};
+        pub fn deadline_in_us(us: u64) Instant {
+            return .{ .us = now_us + us };
         }
 
-        pub fn get_time_since_boot() u64 {
-            return 0;
+        pub fn get_time_since_boot() Instant {
+            if (on_clock) |event| event(now_us);
+            defer now_us += 1;
+            return .{ .us = now_us };
         }
 
-        const Deadline = struct {
-            pub fn is_reached_by(_: Deadline, _: u64) bool {
-                return true;
+        const Instant = struct {
+            us: u64,
+
+            pub fn to_us(self: Instant) u64 {
+                return self.us;
+            }
+
+            pub fn is_reached_by(self: Instant, current: Instant) bool {
+                return current.us >= self.us;
             }
         };
     };
@@ -105,18 +118,38 @@ const SieStatus = struct {
     const Bits = packed struct(u32) {
         SETUP_REC: u1 = 0,
         BUS_RESET: u1 = 0,
-        reserved: u30 = 0,
+        SUSPENDED: u1 = 0,
+        RESUME: u1 = 0,
+        reserved: u28 = 0,
     };
 
     bits: Bits = .{},
+    /// The live SUSPENDED level, which an acknowledgment write leaves as it is.
+    level: u1 = 0,
+    /// The last write, for checking which causes were acknowledged.
+    ack: Bits = .{},
+    /// If set, the level changes to this value during the next write.
+    level_at_ack: ?u1 = null,
     on_read: ?*const fn () void = null,
+    /// Runs after a read has taken its snapshot: an event that follows the sample.
+    after_read: ?*const fn () void = null,
 
     pub fn read(self: *@This()) Bits {
         if (self.on_read) |on_read| on_read();
-        return self.bits;
+        var snapshot = self.bits;
+        snapshot.SUSPENDED = self.level;
+        if (self.after_read) |after_read| after_read();
+        return snapshot;
     }
 
     pub fn write(self: *@This(), mask: Bits) void {
+        if (self.level_at_ack) |level| {
+            self.level = level;
+            self.level_at_ack = null;
+        }
+        self.ack = mask;
+        if (mask.SUSPENDED != 0) registers.INTS.modify(.{ .DEV_SUSPEND = 0 });
+        if (mask.RESUME != 0) registers.INTS.modify(.{ .DEV_RESUME_FROM_HOST = 0 });
         if (mask.SETUP_REC != 0) {
             self.bits.SETUP_REC = 0;
             registers.INTS.modify(.{ .SETUP_REQ = 0 });
@@ -163,13 +196,9 @@ var dpram: extern struct {
 } align(64) = .{};
 var registers: struct {
     ADDR_ENDP: mmio.Mmio(packed struct(u32) { ADDRESS: u7 = 0, reserved: u25 = 0 }) = .{ .raw = 0 },
-    INTS: mmio.Mmio(packed struct(u32) {
-        SETUP_REQ: u1 = 0,
-        BUFF_STATUS: u1 = 0,
-        BUS_RESET: u1 = 0,
-        reserved: u29 = 0,
-    }) = .{ .raw = 0 },
+    INTS: mmio.Mmio(Interrupts) = .{ .raw = 0 },
     SIE_STATUS: SieStatus = .{},
+    SOF_RD: mmio.Mmio(packed struct(u32) { COUNT: u11 = 0, reserved: u21 = 0 }) = .{ .raw = 0 },
     BUFF_STATUS: WriteOneToClear = .{},
     EP_STALL_ARM: RawRegister = .{ .raw = 0 },
     EP_ABORT: EndpointAbort = .{},
@@ -194,15 +223,20 @@ var registers: struct {
         PULLUP_EN: u1 = 0,
         PULLDOWN_EN: u1 = 0,
         EP0_INT_1BUF: u1 = 0,
-        reserved: u29 = 0,
+        RESUME: u1 = 0,
+        reserved: u28 = 0,
     }) = .{ .raw = 0 },
-    INTE: mmio.Mmio(packed struct(u32) {
-        BUFF_STATUS: u1 = 0,
-        BUS_RESET: u1 = 0,
-        SETUP_REQ: u1 = 0,
-        reserved: u29 = 0,
-    }) = .{ .raw = 0 },
+    INTE: mmio.Mmio(Interrupts) = .{ .raw = 0 },
 } = .{};
+
+const Interrupts = packed struct(u32) {
+    SETUP_REQ: u1 = 0,
+    BUFF_STATUS: u1 = 0,
+    BUS_RESET: u1 = 0,
+    DEV_SUSPEND: u1 = 0,
+    DEV_RESUME_FROM_HOST: u1 = 0,
+    reserved: u27 = 0,
+};
 
 var sysinfo: struct {
     CHIP_ID: mmio.Mmio(packed struct(u32) {
