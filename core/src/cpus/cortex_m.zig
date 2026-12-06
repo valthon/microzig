@@ -969,6 +969,37 @@ pub const utils = switch (cortex_m) {
     else => {},
 };
 
+/// Free-running Cortex-M4 cycle counter. Leave the trace and counter enabled
+/// so users of the same timebase can measure differences without resetting it.
+pub const dwt_cycle_counter = struct {
+    // Arm CMSIS-Core(M) 6.4, CMSIS/Core/Include/core_cm4.h,
+    // groups CMSIS_DWT (CTRL and CYCCNT) and CMSIS_DCB (DEMCR).
+    const demcr: *volatile mmio.Mmio(packed struct(u32) {
+        other_low: u24,
+        TRCENA: u1,
+        other_high: u7,
+    }) = @ptrFromInt(dcb_base + 0xc);
+    const ctrl: *volatile mmio.Mmio(packed struct(u32) {
+        CYCCNTENA: u1,
+        other_low: u24,
+        NOCYCCNT: u1,
+        other_high: u6,
+    }) = @ptrFromInt(dwt_base);
+    const cyccnt: *volatile mmio.Mmio(u32) = @ptrFromInt(dwt_base + 4);
+
+    pub fn enable() error{CycleCounterUnavailable}!void {
+        comptime std.debug.assert(cortex_m == .cortex_m4);
+        if (demcr.read().TRCENA == 0) demcr.modify_one("TRCENA", 1);
+        const control = ctrl.read();
+        if (control.NOCYCCNT != 0) return error.CycleCounterUnavailable;
+        if (control.CYCCNTENA == 0) ctrl.modify_one("CYCCNTENA", 1);
+    }
+
+    pub fn read() u32 {
+        return cyccnt.raw;
+    }
+};
+
 pub const peripherals = struct {
     /// System Control Block (SCB).
     pub const scb: *volatile types.peripherals.SystemControlBlock = @ptrFromInt(scb_base);
