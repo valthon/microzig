@@ -123,6 +123,19 @@ jobs:
       - name: Run zig fmt
         run: zig fmt --check .
 
+  ieee802154-sniffer:
+    name: IEEE 802.15.4 sniffer host tests
+    strategy:
+      matrix:
+        os: ${{ fromJSON(github.event_name == 'workflow_dispatch' && '["ubuntu-latest", "windows-latest", "macos-latest"]' || '["ubuntu-latest", "windows-latest"]') }}
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.x'
+      - run: python -m unittest discover -s scripts/ieee802154_sniffer -v
+
   unit-test-network:
     needs: changes
     if: needs.changes.outputs.network == 'true'

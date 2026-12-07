@@ -29,3 +29,9 @@ scenario test.
 ## usb
 
 Useful for sanity checking firmware that exposes a USB interface.
+
+## IEEE 802.15.4 sniffer
+
+[Install and use the MicroZig sniffer](ieee802154_sniffer/README.md) to
+capture in Wireshark or write a pcapng file from the command line.
+Run the host tests with `python3 -m unittest discover -s scripts/ieee802154_sniffer -v`.
