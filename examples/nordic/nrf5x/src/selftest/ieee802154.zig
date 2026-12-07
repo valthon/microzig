@@ -678,9 +678,13 @@ fn check_peer_tx_ack(radio: Radio) void {
             return;
         };
         const acked = result.status == .acked and result.ack != null;
+        // Nominal SFD to SFD: PHR and PSDU, turnaround, then the ACK's SHR.
+        const nominal_us = (bytes.len + Radio.fcs_len + 1) * 32 + 192 + 160;
+        const ack_sfd_us = if (result.ack) |ack| ack.timestamp_us orelse 0 else 0;
+        const sfd_gap_us = ack_sfd_us -| (result.timestamp_us orelse 0);
         drain_with_faults(radio, case, &faults);
         if (acked or attempt == peer_tx_attempts) {
-            harness.check(suite, case, acked, "{s} attempts={d}/{d}", .{ @tagName(result.status), attempt, peer_tx_attempts });
+            harness.check(suite, case, acked, "{s} attempts={d}/{d} sfd_gap_us={d} nominal_us={d}", .{ @tagName(result.status), attempt, peer_tx_attempts, sfd_gap_us, nominal_us });
             return;
         }
         time.sleep_us(next_start -| time.get_time_since_boot().to_us());

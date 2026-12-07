@@ -27,6 +27,7 @@ pub const chip = struct {
         pub const RTC0 = &rtc;
         pub const RNG = &rng;
         pub const FICR = &ficr;
+        pub const EGU3 = &egu;
     };
 };
 
@@ -39,6 +40,7 @@ var slot_timer: regs.TIMER0 = std.mem.zeroes(regs.TIMER0);
 var ppi: regs.PPI = std.mem.zeroes(regs.PPI);
 var rtc: regs.RTC0 = std.mem.zeroes(regs.RTC0);
 var rng: regs.RNG = std.mem.zeroes(regs.RNG);
+var egu: regs.EGU0 = std.mem.zeroes(regs.EGU0);
 var ficr: regs.FICR = std.mem.zeroes(regs.FICR);
 
 pub const mmio = struct {
@@ -240,11 +242,11 @@ pub const hal = struct {
 
             pub fn connect(channel: Channel, event: *volatile anyopaque, task: *volatile anyopaque, fork: ?*volatile anyopaque) error{FixedChannel}!void {
                 if (@backingInt(channel) >= 20) return error.FixedChannel;
-                std.debug.assert(fork == null);
                 const route = &fx.routes[@backingInt(channel)];
                 std.debug.assert(!route.enabled);
                 route.event = @intFromPtr(event);
                 route.task = @intFromPtr(task);
+                route.fork = @intFromPtr(fork);
             }
 
             pub fn enable(channel: Channel) void {
@@ -269,6 +271,7 @@ pub const hal = struct {
 const Route = struct {
     event: usize = 0,
     task: usize = 0,
+    fork: usize = 0,
     enabled: bool = false,
 };
 
@@ -292,6 +295,7 @@ pub const Fixture = struct {
     held: std.EnumSet(HeldLatch) = .empty,
     unseen: std.EnumSet(HeldLatch) = .empty,
     disable_completed_at: ?u32 = null,
+    ppi_stopped_at: ?u32 = null,
     disable_completions: usize = 0,
     routes: [20]Route = @splat(.{}),
     ppi_disable_stuck: ?u5 = null,
@@ -333,6 +337,7 @@ pub const Fixture = struct {
     rxready_capture_stalls: bool = false,
     end_capture_stalls: bool = false,
     delayed_capture: ?Capture = null,
+    stop_capture: enum { prompt, delayed, missing } = .prompt,
     hold_end_capture: bool = false,
     held_end_capture: ?Capture = null,
     rng_retirement_stalls: bool = false,
@@ -557,16 +562,23 @@ pub const Fixture = struct {
             if (fx.rxready_capture_stalls and address == @intFromPtr(&radio.EVENTS_RXREADY)) continue;
             if (fx.end_capture_stalls and address == @intFromPtr(&radio.EVENTS_END)) continue;
             inline for (0..6) |cc| {
-                if (route.task == @intFromPtr(&timer.TASKS_CAPTURE[cc])) {
+                if (route.task == @intFromPtr(&timer.TASKS_CAPTURE[cc]) or route.fork == @intFromPtr(&timer.TASKS_CAPTURE[cc])) {
                     if (fx.hold_end_capture and address == @intFromPtr(&radio.EVENTS_END)) {
                         std.debug.assert(fx.held_end_capture == null);
                         fx.held_end_capture = .{ .cc = cc, .route = @intCast(index), .tick = fx.tick };
+                    } else if (route.task == @intFromPtr(&radio.TASKS_DISABLE) and fx.stop_capture != .prompt) {
+                        if (fx.stop_capture == .delayed)
+                            fx.delayed_capture = .{ .cc = cc, .route = @intCast(index), .tick = fx.tick };
                     } else {
                         timer.CC[cc].raw = fx.tick;
                     }
                 }
             }
             if (route.task == @intFromPtr(&radio.TASKS_TXEN)) radio.TASKS_TXEN.write_raw(1);
+            if (route.task == @intFromPtr(&radio.TASKS_DISABLE)) {
+                fx.ppi_stopped_at = fx.tick;
+                radio.TASKS_DISABLE.write_raw(1);
+            }
         }
     }
 
@@ -831,6 +843,9 @@ pub const Fixture = struct {
                 fx.on_rssi_start = null;
                 callback();
             }
+        }
+        inline for (0..16) |channel| {
+            if (address == @intFromPtr(&egu.TASKS_TRIGGER[channel])) deliver_ppi(@intFromPtr(&egu.EVENTS_TRIGGERED[channel]));
         }
         if (address == @intFromPtr(&timer.TASKS_CLEAR)) {
             fx.boot_us_base += fx.tick;
