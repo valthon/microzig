@@ -49,8 +49,13 @@ pub fn build(b: *std.Build) void {
     configure(b, tests.root_module, sources, b.graph.host, optimize, .{ .multiple = true, .commissioner = true });
     _ = add_test_microzig(b, tests.root_module, b.graph.host, optimize);
     tests.root_module.addCMacro("OPENTHREAD_CONFIG_ASSERT_ENABLE", if (optimize == .debug) "1" else "0");
+    tests.root_module.addImport("sim", b.createModule(.{
+        .root_source_file = b.path("test/sim.zig"),
+        .imports = &.{.{ .name = "microzig", .module = tests.root_module.import_table.get("microzig").? }},
+    }));
     tests.root_module.addCSourceFile(.{ .file = b.path("test/fatal.c") });
     tests.root_module.addCSourceFile(.{ .file = b.path("test/core.cpp"), .flags = cxx_flags });
+    tests.root_module.addCSourceFile(.{ .file = b.path("test/network.cpp"), .flags = cxx_flags });
 
     const radio_tests = b.addTest(.{
         .root_module = b.createModule(.{
