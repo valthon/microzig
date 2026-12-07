@@ -164,10 +164,34 @@ pub const Peer = struct {
     cccd: u16 = 0,
 };
 
+const observe_packets = wire.observe_event_time;
+pub const ConnectionObservation = struct {
+    public_peer: ?[6]u8,
+    interval: u16,
+    latency: u16,
+    supervision_timeout: u16,
+    received_us: ?u64,
+};
+
+/// Caller-owned observation storage for one host task.
+pub const Observations = struct {
+    received_us: ?u64 = null,
+    on_value_write: ?*const fn ([]const u8, ?u64) void = null,
+    on_notification: ?*const fn ([]const u8) void = null,
+    on_connection: ?*const fn (ConnectionObservation) void = null,
+    subscription_received_us: ?u64 = null,
+    public_peer: ?[6]u8 = null,
+};
+
+const ObservedTransport = struct {
+    link: HCI_Transport,
+    storage: ?*Observations = null,
+};
+
 /// All methods and callbacks run on one host task. Callbacks must not call back
 /// into the host. Controller callbacks only copy packets into the transport.
 pub const Host = struct {
-    transport: HCI_Transport,
+    transport: if (observe_packets) ObservedTransport else HCI_Transport,
     identity: Identity = .public,
     on_advertisement: ?*const fn (?*anyopaque, *const Advertisement) void = null,
     advertisement_context: ?*anyopaque = null,
@@ -237,14 +261,34 @@ pub const Host = struct {
     /// by an Error Response.
     withheld_protected: u32 = 0,
 
-    pub fn init(transport: HCI_Transport) Host {
-        return .{ .transport = transport };
+    inline fn hci(self: *const Host) HCI_Transport {
+        return if (observe_packets) self.transport.link else self.transport;
     }
+
+    fn observations(self: *const Host) ?*Observations {
+        return self.transport.storage;
+    }
+
+    pub fn init(transport: HCI_Transport) Host {
+        return .{ .transport = if (observe_packets) .{ .link = transport } else transport };
+    }
+
+    /// Keep storage at a stable address while the host uses it. Reusing it
+    /// does not rebind any transport handles from the previous session.
+    pub fn init_observing(transport: HCI_Transport, storage: *Observations) Host {
+        if (!observe_packets) @compileError("BLE observations require a root opt-in");
+        storage.received_us = null;
+        storage.subscription_received_us = null;
+        storage.public_peer = null;
+        return .{ .transport = .{ .link = transport, .storage = storage } };
+    }
+
     fn now(self: *const Host) u64 {
-        return self.transport.now_ms();
+        return self.hci().now_ms();
     }
     fn smp_clock(self: *const Host) smp.Clock {
-        return .{ .ptr = self.transport.ptr, .now_ms_fn = self.transport.vtable.now_ms_fn };
+        const transport = self.hci();
+        return .{ .ptr = transport.ptr, .now_ms_fn = transport.vtable.now_ms_fn };
     }
     fn wait(self: *Host, deadline: u64) Error!void {
         const result = try self.pass(.procedure, 0, deadline);
@@ -540,7 +584,7 @@ pub const Host = struct {
         buf[2] = @intCast(parameters.len);
         @memcpy(buf[3..][0..parameters.len], parameters);
         self.command_credits -= 1;
-        self.transport.send_command(buf[0 .. parameters.len + 3]) catch |err| {
+        self.hci().send_command(buf[0 .. parameters.len + 3]) catch |err| {
             self.command_credits += 1;
             if (err == error.Busy or err == error.Timeout) return false;
             self.pass_transport_failed = true;
@@ -609,6 +653,15 @@ pub const Host = struct {
         return response;
     }
 
+    // Bluetooth Core Vol 4 Part E §§7.8.5, 7.8.10 and 7.8.12.
+    const scan_unit_us = 625;
+    pub const advertising_interval_us = 0xa0 * scan_unit_us;
+    pub const scan_interval_us = 0x60 * scan_unit_us;
+    pub const scan_window_us = 0x30 * scan_unit_us;
+    pub const initiating_scan_us = 0x10 * scan_unit_us;
+    pub const max_connection_interval_us = @as(u32, ConnectionParameters.default.interval_max) * 1250;
+    pub const initial_supervision_us = @as(u32, ConnectionParameters.default.supervision_timeout) * 10_000;
+
     pub fn scan(self: *Host, enabled: bool) Error!void {
         if (self.polling or self.commanding) return error.Busy;
         if (enabled) try self.set_scan_parameters();
@@ -625,7 +678,7 @@ pub const Host = struct {
         }
         if (self.named_scan == .off_owed)
             _ = try self.foreground_command(0x200c, &.{ 0, 0 }, .scan_off);
-        _ = try self.command(0x200b, &.{ 1, 0x60, 0, 0x30, 0, self.identity.address_type(), 0 });
+        _ = try self.command(0x200b, &.{ 1, scan_interval_us / scan_unit_us, 0, scan_window_us / scan_unit_us, 0, self.identity.address_type(), 0 });
     }
     pub fn advertise(self: *Host, name: []const u8) Error!void {
         try self.configure_advertising(name);
@@ -649,7 +702,7 @@ pub const Host = struct {
     const AdvertisingType = enum(u8) { connectable = 0, nonconnectable = 3 };
     fn set_advertising_parameters(self: *Host, kind: AdvertisingType) Error!void {
         // 100 ms, undirected, all primary channels.
-        _ = try self.command(0x2006, &.{ 0xa0, 0, 0xa0, 0, @backingInt(kind), self.identity.address_type(), 0, 0, 0, 0, 0, 0, 0, 7, 0 });
+        _ = try self.command(0x2006, &.{ advertising_interval_us / scan_unit_us, 0, advertising_interval_us / scan_unit_us, 0, @backingInt(kind), self.identity.address_type(), 0, 0, 0, 0, 0, 0, 0, 7, 0 });
     }
     /// Change the advertised local name while advertising is disabled. Does
     /// not recreate the GATT server or change its permissions or GAP name.
@@ -767,7 +820,7 @@ pub const Host = struct {
 
     fn initiate(self: *Host, peer: Advertisement, deadline: u64, config: ConnectionParameters) Error!void {
         // Continuous 10 ms initiation scan, no filter accept list.
-        var parameters: [25]u8 = .{ 0x10, 0, 0x10, 0, 0, peer.address_type, 0, 0, 0, 0, 0, 0, self.identity.address_type(), 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+        var parameters: [25]u8 = .{ initiating_scan_us / scan_unit_us, 0, initiating_scan_us / scan_unit_us, 0, 0, peer.address_type, 0, 0, 0, 0, 0, 0, self.identity.address_type(), 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
         @memcpy(parameters[6..12], &peer.address);
         write16(parameters[13..], config.interval_min);
         write16(parameters[15..], config.interval_max);
@@ -877,7 +930,7 @@ pub const Host = struct {
     }
 
     fn receive_packet(self: *Host, receive_ms: u32, began: u64) Error!ReceiveResult {
-        var packet = self.transport.receive(receive_ms) catch |err| {
+        var packet = self.hci().receive(receive_ms) catch |err| {
             if (err == error.Timeout) return .{ .idle = began };
             self.pass_transport_failed = true;
             return err;
@@ -888,13 +941,27 @@ pub const Host = struct {
         var header: [8]u8 = @splat(0);
         const header_len = @min(packet.len, if (continuation) @as(usize, 4) else header.len);
         @memcpy(header[0..header_len], packet.bytes[0..header_len]);
-        const result = switch (packet.kind) {
+        const result = if (observe_packets) self.receive_observed(&packet) else switch (packet.kind) {
             .event => self.event(packet.data()),
             .acl => self.acl(packet.data()),
         };
         result catch |err| return if (err == error.InvalidPacket) .skipped else err;
         self.last_packet = .{ .kind = packet.kind, .len = packet.len, .header = header };
         return .packet;
+    }
+
+    fn receive_observed(self: *Host, packet: *const HCI_Transport.Packet) Error!void {
+        const observation = self.observations();
+        const previous_stamp = if (observation) |probe| probe.received_us else null;
+        if (observation) |probe| probe.received_us = packet.received_us;
+        // A nested receive restores its caller's sample.
+        defer if (observation) |probe| {
+            probe.received_us = previous_stamp;
+        };
+        return switch (packet.kind) {
+            .event => self.event(packet.data()),
+            .acl => self.acl(packet.data()),
+        };
     }
 
     fn drain(self: *Host) Error!void {
@@ -1074,6 +1141,9 @@ pub const Host = struct {
 
     fn end_link(self: *Host) void {
         self.connection = null;
+        if (wire.observe_probe_writes) if (self.observations()) |probe| {
+            probe.public_peer = null;
+        };
         self.connection_epoch +%= 1;
         std.crypto.secureZero(u8, &self.rx);
         self.rx_len = 0;
@@ -1163,6 +1233,10 @@ pub const Host = struct {
         self.last_encryption_enabled = null;
         self.peer_notify = 0;
         self.notifications = 0;
+        if (wire.observe_probe_writes) if (self.observations()) |probe| {
+            probe.public_peer = if (data[7] == 0) data[8..14].* else null;
+            observe_connection(probe, data[data.len - 7 ..][0..6]);
+        };
         if (data[7] > 1) return;
         const config = self.security_config orelse return;
         const peer = [1]u8{data[7]} ++ smp.crypto.reverse(6, data[8..14].*);
@@ -1179,6 +1253,16 @@ pub const Host = struct {
             defer std.crypto.secureZero(u8, std.mem.asBytes(&bond));
             _ = security.restore(bond);
         }
+    }
+
+    fn observe_connection(probe: *const Observations, parameters: *const [6]u8) void {
+        if (probe.on_connection) |callback| callback(.{
+            .public_peer = probe.public_peer,
+            .interval = read16(parameters[0..2]),
+            .latency = read16(parameters[2..4]),
+            .supervision_timeout = read16(parameters[4..6]),
+            .received_us = probe.received_us,
+        });
     }
 
     fn event(self: *Host, data: []const u8) Error!void {
@@ -1243,8 +1327,12 @@ pub const Host = struct {
                     1, 0x0a => try self.connection_complete(data),
                     3 => {
                         if (data.len != 12 or read16(data[4..6]) > 0x0eff) return error.InvalidPacket;
-                        if (data[3] == 0 and self.connection == read16(data[4..6]))
+                        if (data[3] == 0 and self.connection == read16(data[4..6])) {
                             self.supervision_timeout_ms = @as(u32, read16(data[10..12])) * 10;
+                            if (wire.observe_probe_writes) if (self.observations()) |probe| {
+                                observe_connection(probe, data[6..12]);
+                            };
+                        }
                     },
                     5 => {
                         if (data.len != 15) return error.InvalidPacket;
@@ -1259,7 +1347,12 @@ pub const Host = struct {
                         var reports = try wire.Reports.init(data[2..]);
                         var validation = reports;
                         while (try validation.next()) |_| {}
-                        while (try reports.next()) |ad| {
+                        while (try reports.next()) |report| {
+                            const ad = if (wire.observe_discovery) blk: {
+                                var timed = report;
+                                if (self.observations()) |probe| timed.received_us = probe.received_us;
+                                break :blk timed;
+                            } else report;
                             if (self.on_advertisement) |callback| callback(self.advertisement_context, &ad);
                             if (self.target_name) |target| {
                                 if (self.found != null or self.named_scan != .on or ad.address_type > 1 or (ad.event_type != 0 and ad.event_type != 1 and ad.event_type != 4)) continue;
@@ -1483,7 +1576,7 @@ pub const Host = struct {
             if (self.security.?.state == .timed_out) return .expired;
         }
         self.acl_credits -= 1;
-        self.transport.send_acl(data[0 .. count + 4]) catch |err| {
+        self.hci().send_acl(data[0 .. count + 4]) catch |err| {
             self.acl_credits += 1;
             if (err == error.Busy or err == error.Timeout) return .blocked;
             self.pass_transport_failed = true;
@@ -1599,6 +1692,9 @@ pub const Host = struct {
                 self.notifications +%= 1;
                 self.notification_len = @intCast(data.len - 3);
                 @memcpy(self.notification[0..self.notification_len], data[3..]);
+                if (wire.observe_discovery) if (self.observations()) |probe| {
+                    if (probe.on_notification) |observe| observe(data[3..]);
+                };
             }
             if (data[0] == 0x1d) try self.send_fixed(4, &.{0x1e});
             return;
@@ -1617,7 +1713,19 @@ pub const Host = struct {
         if (self.server) |*server| {
             const was_subscribed = server.subscribed;
             const response = server.respond(data, &out);
-            if (!was_subscribed and server.subscribed) self.last_notify_ms = self.now();
+            if (wire.observe_probe_writes) if (self.observations()) |probe| {
+                if (probe.on_value_write) |on_write| {
+                    if (data.len >= 3 and (data[0] == 0x12 or data[0] == 0x52) and
+                        read16(data[1..3]) == gatt.value_handle and server.permission_error(gatt.value_handle) == null)
+                        on_write(data[3..], probe.received_us);
+                }
+            };
+            if (!was_subscribed and server.subscribed) {
+                if (wire.observe_probe_writes) if (self.observations()) |probe| {
+                    probe.subscription_received_us = probe.received_us;
+                };
+                self.last_notify_ms = self.now();
+            }
             const disclosure = server.disclosure;
             if (response.len != 0) try self.queue_frame(4, response, .{ .permission = disclosure.permission, .refusal = if (disclosure.permission == .open) null else disclosure.refusal() }, true, 0);
         } else if (data[0] == 2 and data.len == 3 and read16(data[1..3]) >= 23) {
@@ -6196,4 +6304,106 @@ test "host: a valid new ACL start replaces a partial ATT or SMP SDU" {
         try std.testing.expectEqual(@as(u16, cid), read16(fixture.captured[6..8]));
         try std.testing.expectEqual(@as(u8, if (smp_channel) 1 else 3), fixture.captured[8]);
     }
+}
+
+test "BLE observations preserve direct assignment of the ATT callback" {
+    const Trace = struct {
+        var value: ?u8 = null;
+
+        fn packet(_: *const Host, tx: bool, pdu: []const u8) void {
+            if (!tx) value = pdu[3];
+        }
+    };
+    Trace.value = null;
+    var fixture: Fixture = .{};
+    var host = Host.init(fixture.transport());
+    host.on_att_packet = Trace.packet;
+    host.connection = 7;
+    host.peer_notify = 6;
+    try fixture.acl_response(&.{ 0x1b, 6, 0, 0xa1 }, false);
+    try host.poll(0);
+    try std.testing.expectEqual(@as(?u8, 0xa1), Trace.value);
+}
+
+test "BLE observations reuse storage without redirecting an old transport" {
+    if (!observe_packets) return error.SkipZigTest;
+    var storage: Observations = .{};
+    var previous: Fixture = .{ .command_error = error.NotEnabled };
+    var replacement: Fixture = .{};
+    const old = Host.init_observing(previous.transport(), &storage).hci();
+    const fresh = Host.init_observing(replacement.transport(), &storage).hci();
+
+    const command = &.{ 3, 0x0c, 0 };
+    try fresh.send_command(command);
+    try std.testing.expectError(error.NotEnabled, old.send_command(command));
+    try std.testing.expectError(error.Timeout, old.receive(0));
+    try std.testing.expectEqual(@as(usize, 1), replacement.commands);
+    _ = try fresh.receive(0);
+}
+
+test "BLE observations for echo peers deliver discovery timestamps and notification values" {
+    if (!wire.observe_discovery) return error.SkipZigTest;
+    const Probe = struct {
+        var value: ?u8 = null;
+
+        fn advertisement(context: ?*anyopaque, ad: *const Advertisement) void {
+            const stamp: *?u64 = @ptrCast(@alignCast(context.?));
+            stamp.* = ad.received_us;
+        }
+
+        fn notification(data: []const u8) void {
+            value = data[0];
+        }
+    };
+    Probe.value = null;
+    var fixture: Fixture = .{};
+    var stamp: ?u64 = null;
+    var observations: Observations = .{ .on_notification = Probe.notification };
+    var host = Host.init_observing(fixture.transport(), &observations);
+    host.on_advertisement = Probe.advertisement;
+    host.advertisement_context = &stamp;
+    host.connection = 7;
+    host.peer_notify = 6;
+    try fixture.enqueue(.event, &.{ 0x3e, 12, 2, 1, 0, 0, 1, 2, 3, 4, 5, 6, 0, 0xc0 });
+    fixture.queue[0].packet.received_us = 150;
+    try fixture.acl_response(&.{ 0x1b, 6, 0, 0xa1 }, false);
+    try host.poll(0);
+    try host.poll(0);
+    try std.testing.expectEqual(@as(?u64, 150), stamp);
+    try std.testing.expectEqual(@as(?u8, 0xa1), Probe.value);
+}
+
+test "BLE observations use the final fragment receipt time for ATT writes" {
+    if (!wire.observe_probe_writes) return error.SkipZigTest;
+    const Probe = struct {
+        var count: usize = 0;
+        var stamps: [2]?u64 = @splat(null);
+        var tags: [2]u8 = @splat(0);
+
+        fn write(value: []const u8, received_us: ?u64) void {
+            tags[count] = value[0];
+            stamps[count] = received_us;
+            count += 1;
+        }
+    };
+    Probe.count = 0;
+    var fixture: Fixture = .{ .capture_only = true, .capture_ack = false };
+    var observations: Observations = .{ .on_value_write = Probe.write };
+    var host = Host.init_observing(fixture.transport(), &observations);
+    host.connection = 7;
+    host.server = .{};
+    host.acl_capacity = 1;
+    try fixture.enqueue(.acl, &.{ 7, 0x20, 5, 0, 4, 0, 4, 0, 0x12 });
+    fixture.queue[0].packet.received_us = 100;
+    try fixture.enqueue(.acl, &.{ 7, 0x10, 3, 0, gatt.value_handle, 0, 0xa1 });
+    fixture.queue[1].packet.received_us = 110;
+    try fixture.enqueue(.acl, &.{ 7, 0x20, 8, 0, 4, 0, 4, 0, 0x52, gatt.value_handle, 0, 0xb2 });
+    fixture.queue[2].packet.received_us = 210;
+    try host.poll(0);
+    try std.testing.expectEqual(0, Probe.count);
+    try host.poll(0);
+    try host.poll(0);
+    try std.testing.expectEqual(2, Probe.count);
+    try std.testing.expectEqual([2]u8{ 0xa1, 0xb2 }, Probe.tags);
+    try std.testing.expectEqual([2]?u64{ 110, 210 }, Probe.stamps);
 }

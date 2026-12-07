@@ -8,13 +8,37 @@ vtable: *const VTable,
 
 pub const Error = error{ Busy, Timeout, TransportFailed, ReceiveOverflow, InvalidPacket, NoBuffer, NotEnabled };
 
+/// Applications opt in with `pub const ble_observation = .writes;` or
+/// `.echo_peer` in their root. Zig tests can set the same declaration in their runner.
+pub const Observation = enum { none, writes, echo_peer };
+pub const observation: Observation = if (@hasDecl(@import("root"), "ble_observation"))
+    @import("root").ble_observation
+else
+    .none;
+
+/// Controller receipt time, in microseconds, for the selected observations.
+pub const observe_receipt_time = observation != .none;
+pub const ReceiptTime = if (observe_receipt_time) ?u64 else void;
+
 pub const PacketKind = enum { event, acl };
-pub const Packet = struct {
+pub const Packet = if (observe_receipt_time) ObservedPacket else struct {
     kind: PacketKind,
     len: u16,
     bytes: [260]u8,
 
     pub fn data(self: *const Packet) []const u8 {
+        return self.bytes[0..self.len];
+    }
+};
+
+const ObservedPacket = struct {
+    kind: PacketKind,
+    len: u16,
+    bytes: [260]u8,
+    /// Transports without a receipt clock leave this initialized to null.
+    received_us: ?u64 = null,
+
+    pub fn data(self: *const ObservedPacket) []const u8 {
         return self.bytes[0..self.len];
     }
 };

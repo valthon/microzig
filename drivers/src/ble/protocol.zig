@@ -2,6 +2,10 @@
 const std = @import("std");
 const HCI_Transport = @import("../base/HCI_Transport.zig");
 
+pub const observe_probe_writes = HCI_Transport.observation == .writes;
+pub const observe_discovery = HCI_Transport.observation == .echo_peer;
+pub const observe_event_time = HCI_Transport.observe_receipt_time;
+pub const ReceiptTime = HCI_Transport.ReceiptTime;
 pub const Error = HCI_Transport.Error || error{
     CommandFailed,
     HardwareError,
@@ -29,7 +33,7 @@ pub fn write16(data: []u8, value: u16) void {
     std.mem.writeInt(u16, data[0..2], value, .little);
 }
 
-pub const Advertisement = struct {
+pub const Advertisement = if (observe_discovery) ObservedAdvertisement else struct {
     event_type: u8,
     address_type: u8,
     address: [6]u8,
@@ -37,6 +41,20 @@ pub const Advertisement = struct {
     len: u8,
     bytes: [31]u8,
     pub fn name(self: *const Advertisement) ?[]const u8 {
+        return local_name(self.bytes[0..self.len]);
+    }
+};
+
+const ObservedAdvertisement = struct {
+    event_type: u8,
+    address_type: u8,
+    address: [6]u8,
+    rssi: i8,
+    len: u8,
+    bytes: [31]u8,
+    received_us: ?u64 = null,
+
+    pub fn name(self: *const ObservedAdvertisement) ?[]const u8 {
         return local_name(self.bytes[0..self.len]);
     }
 };

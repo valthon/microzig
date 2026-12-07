@@ -28,4 +28,34 @@ pub fn build(b: *std.Build) void {
     const run_tests = b.addRunArtifact(test_suite);
     const test_step = b.step("test", "Run unit tests");
     test_step.dependOn(&run_tests.step);
+
+    const observation_runners = b.addWriteFiles();
+    for ([_][]const u8{ "none", "writes", "echo_peer" }) |mode| {
+        const observation_options = b.addOptions();
+        observation_options.addOption([]const u8, "mode", mode);
+        // Zig test code sees the test runner as @import("root").
+        const runner = observation_runners.add(b.fmt("ble-observation-{s}.zig", .{mode}), b.fmt(
+            \\const builtin = @import("builtin");
+            \\pub const ble_observation = .{s};
+            \\pub fn main() !void {{
+            \\    for (builtin.test_functions) |t| t.func() catch |err| switch (err) {{
+            \\        error.SkipZigTest => {{}},
+            \\        else => return err,
+            \\    }};
+            \\}}
+        , .{mode}));
+        const observation_test = b.addTest(.{
+            .name = b.fmt("ble-observation-{s}", .{mode}),
+            .root_module = b.createModule(.{
+                .root_source_file = b.path("src/ble_observation_test.zig"),
+                .target = target,
+                .optimize = optimize,
+            }),
+            .filters = &.{"BLE observations"},
+            .test_runner = .{ .path = runner, .mode = .simple },
+            .use_llvm = true,
+        });
+        observation_test.root_module.addOptions("observation_options", observation_options);
+        test_step.dependOn(&b.addRunArtifact(observation_test).step);
+    }
 }
