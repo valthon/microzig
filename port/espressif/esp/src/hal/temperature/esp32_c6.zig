@@ -14,6 +14,8 @@ pub fn init() analog.Error!void {
     {
         const cs = microzig.interrupt.enter_critical_section();
         defer cs.leave();
+        if (comptime @import("../lp_companion_config.zig").enabled)
+            @import("../lp_companion_hp.zig").require_hp_owned_lp_access();
         // C6 TRM v1.2 §8.5 register 8.33 and §39.3.3: XTAL selection
         // moved to PCR; do not reset the ADC/temperature shared registers.
         shared.modify(&PCR.SARADC_CONF, .{ .SARADC_REG_CLK_EN = 1, .SARADC_REG_RST_EN = 0 });

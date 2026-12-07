@@ -105,17 +105,21 @@ class Board:
         self.note('USER typed %r' % text)
 
 
-def wdt_reset(port):
+def wdt_reset(port, connect_mode="no_reset"):
     import esptool
-    esp = esptool.cmds.detect_chip(port, 115200, 'no_reset', False, 3)
+    esp = esptool.cmds.detect_chip(port, 115200, connect_mode, False, 3)
     # ESP32-C6 RTC watchdog (LP_WDT) registers, as hw wdt_boot3.py: unlock,
     # 2000-cycle stage 0, system reset action, enable, lock.
     cfg0, cfg1, protect = 0x600B1C00, 0x600B1C04, 0x600B1C18
-    esp.write_reg(protect, 0x50D83AA1)
-    esp.write_reg(cfg1, 2000)
-    esp.write_reg(cfg0, (1 << 31) | (5 << 28) | (1 << 8) | 2)
-    esp.write_reg(protect, 0)
-    esp._port.close()
+    try:
+        if esp.CHIP_NAME != "ESP32-C6":
+            raise ValueError("RTC watchdog start requires an ESP32-C6")
+        esp.write_reg(protect, 0x50D83AA1)
+        esp.write_reg(cfg1, 2000)
+        esp.write_reg(cfg0, (1 << 31) | (5 << 28) | (1 << 8) | 2)
+        esp.write_reg(protect, 0)
+    finally:
+        esp._port.close()
 
 
 def reset_boards(ports):

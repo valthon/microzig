@@ -188,7 +188,16 @@ const Bit = enum {
 fn write_bit(mask: PeripheralMask, comptime bit: Bit, value: u1) void {
     const cs = microzig.interrupt.enter_critical_section();
     defer cs.leave();
+    guard_etm(mask);
     write_bit_locked(mask, bit, value);
+}
+
+const companion = @import("../lp_companion_config.zig");
+
+inline fn guard_etm(mask: PeripheralMask) void {
+    if (comptime companion.enabled) {
+        if (mask.etm) @import("../lp_companion_hp.zig").require_hp_owned_lp_access();
+    }
 }
 
 fn write_bit_locked(mask: PeripheralMask, comptime bit: Bit, value: u1) void {
@@ -214,6 +223,28 @@ fn write_bit_locked(mask: PeripheralMask, comptime bit: Bit, value: u1) void {
 /// Disables most peripheral clocks and puts peripherals in the reset state to bring them to a
 /// known state.
 pub fn init() void {
+    if (comptime companion.enabled) {
+        const cs = microzig.interrupt.enter_critical_section();
+        defer cs.leave();
+        @import("../lp_companion_hp.zig").require_hp_owned_lp_access();
+        init_impl(false);
+        return;
+    }
+    init_impl(false);
+}
+
+pub fn init_companion_hp() void {
+    @import("../lp_companion_hp.zig").require_initializing();
+    init_impl(true);
+}
+
+pub fn reset_etm_cold() void {
+    @import("../lp_companion_hp.zig").require_cold_setup();
+    write_bit_locked(.{ .etm = true }, .clock_enable, 0);
+    write_bit_locked(.{ .etm = true }, .reset, 1);
+}
+
+inline fn init_impl(comptime preserve_etm: bool) void {
     if (is_h2) {
         // Keep the bootloader's USB configuration while ensuring its bus
         // clock and the IO MUX clock are enabled.
@@ -227,8 +258,10 @@ pub fn init() void {
     // reset to REE2. Region boundaries/permissions are left untouched.
     const peripherals = microzig.chip.peripherals;
     peripherals.HP_APM.FUNC_CTRL.write(.{});
-    peripherals.LP_APM0.FUNC_CTRL.write(.{});
-    peripherals.LP_APM.FUNC_CTRL.write(.{});
+    if (comptime !companion.enabled) {
+        peripherals.LP_APM0.FUNC_CTRL.write(.{});
+        peripherals.LP_APM.FUNC_CTRL.write(.{});
+    }
     // IDF soc/esp32c6/apm_defs.h APM_MASTER_MASK_ALL.
     inline for (0..32) |id| {
         if (0x03cd007f & (@as(u32, 1) << id) != 0) {
@@ -236,10 +269,18 @@ pub fn init() void {
             @field(peripherals.TEE, name ++ "_MODE_CTRL").modify_one(name ++ "_MODE", 0);
         }
     }
-    peripherals.LP_TEE.M0_MODE_CTRL.modify(.{ .M0_MODE = 0 });
+    if (comptime !companion.enabled)
+        peripherals.LP_TEE.M0_MODE_CTRL.modify(.{ .M0_MODE = 0 });
 
-    clocks_enable_clear(.all_but_keep_enabled);
-    peripheral_reset_set(.all_but_keep_enabled);
+    if (preserve_etm) {
+        var mask: PeripheralMask = .all_but_keep_enabled;
+        mask.etm = false;
+        write_bit_locked(mask, .clock_enable, 0);
+        write_bit_locked(mask, .reset, 1);
+    } else {
+        clocks_enable_clear(.all_but_keep_enabled);
+        peripheral_reset_set(.all_but_keep_enabled);
+    }
 }
 
 /// Sets the clock enable bits of the peripherals in the mask.
@@ -256,6 +297,7 @@ pub fn clocks_enable_clear(mask: PeripheralMask) void {
 pub fn peripheral_reset(mask: PeripheralMask) void {
     const cs = microzig.interrupt.enter_critical_section();
     defer cs.leave();
+    guard_etm(mask);
     write_bit_locked(mask, .reset, 1);
     write_bit_locked(mask, .reset, 0);
 }
@@ -272,6 +314,16 @@ pub fn peripheral_reset_clear(mask: PeripheralMask) void {
 
 /// Enable clocks and release peripherals from reset.
 pub fn enable_clocks_and_release_reset(mask: PeripheralMask) void {
+    if (comptime companion.enabled) {
+        if (mask.etm) {
+            const cs = microzig.interrupt.enter_critical_section();
+            defer cs.leave();
+            guard_etm(mask);
+            write_bit_locked(mask, .clock_enable, 1);
+            write_bit_locked(mask, .reset, 0);
+            return;
+        }
+    }
     clocks_enable_set(mask);
     peripheral_reset_clear(mask);
 }

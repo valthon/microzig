@@ -578,6 +578,7 @@ fn allowed_exit(name: []const u8) bool {
         "hal.rtos.fail",
         "hal.radio.ble.npl.fail",
         "hal.clocks.esp32_h2_ble.fail_unpinned",
+        "hal.lp_companion_hp.fail_lp_access",
     }) or (std.mem.startsWith(u8, base, "hal.radio.ble.controller.Core(") and
         (std.mem.endsWith(u8, base, ").fail_assertion") or std.mem.endsWith(u8, base, ").fail"))) or
         (std.mem.startsWith(u8, base, "hal.systimer.Unit.fail_snapshot__struct_") and

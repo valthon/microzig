@@ -19,9 +19,22 @@
 //! USB CDC accepts newline-terminated commands:
 //! `mode <idle|uart|spi|i2s|rmt|parl|lpuart|i2c> <c3|c6>` replies
 //! `OK mode <mode> <bank>`; select before starting the ESP self-test.
-//! `status` reports frames, bytes, line edges, errors and worst clock;
-//! request it after ESP DONE. `boot` enters ROM USB boot, `reset` reboots
+//! `status` reports frames, bytes, line edges, errors and worst clock.
+//! `lp_trial <id>` selects a fresh trial and `lp_start` starts its queued stimuli.
+//! `lp_status` returns records carrying the same ID as the ESP verdict.
+//! In lpuart mode, `lp_wake` selects 9600 baud, sends a nonmatch, raises
+//! L2 after TX drains and sends the first match after the quiet interval. At the L1 rearm
+//! marker (GPIO1, distinct from the LP UART RX line L5), the peer drops L2.
+//! `lp_closed_match` queues a match and strobe for that high marker.
+//! `lp_match` queues the second wake match for rearm and deep entry.
+//! Each completed transmission is reported with its bytes and peer times.
+//! In idle c6 mode, `lp_ext1` arms L3 for the first L0 marker.
+//! `lp_boundary` drops L2/L3 once L0 falls and raises both together at the
+//! next rising L0 marker and reports that write. `boot` enters ROM USB boot, `reset` reboots
 //! into the flash image. Host helper: pico_peer.py mode <mode> <bank>.
+//! `lp_arm gpio|pulse` in idle waits for L0 high before driving L2.
+//! `lp_arm lp_irq_gpio|lp_irq_uart` sends one stimulus per `lp_fire 1|2`.
+//! `lp_arm i2c` in i2c serves 0x40 for the first three reads and then 0x80.
 //! PASS requires no PEER FAIL, status errors=0, and ESP DONE fail=0
 //! with pass counts: uart 7, spi_dma 8, i2s 8, rmt 3, parl_io 16,
 //! lp_uart 5, lp_i2c 7. UART also requires parity_rx PASS; RMT requires
@@ -131,6 +144,27 @@ var checking_rearm = false;
 var rmt_high_since: ?u64 = null;
 const WidthVerdict = struct { seen: bool = false, first_bad: ?usize = null };
 var width_verdicts: [2]WidthVerdict = @splat(.{});
+const WakeTx = enum { nonmatch, first_match, closed_match, fresh_match };
+const wake_baud = 9600;
+const TxReport = struct { frame: [3]u8, start_us: u64, end_us: u64 };
+var wake_reports: [4]?TxReport = @splat(null);
+var wake_phase: enum { idle, queued, await_first_entry, pending_match, await_marker, gate_closed, await_rearm, rearmed, await_second_entry, done } = .idle;
+const boundary_pins = hal.gpio.mask(3 << 10);
+var boundary_phase: enum { idle, queued, await_ext1, await_ext1_ack, await_pair, done, failed } = .idle;
+var lp_trial_id: ?[32]u8 = null;
+var lp_trial_start: ?u64 = null;
+var ext1_sent = false;
+var wake_entries: [2]?u64 = @splat(null);
+var wake_marker_at: ?u64 = null;
+var wake_rearm_at: ?u64 = null;
+var wake_command_at: u64 = 0;
+var wake_closed_armed = false;
+var wake_fresh_armed = false;
+var boundary_armed = false;
+var stimulus: ?protocol.LpStimulus = null;
+var gpio_rises: [3]u64 = undefined;
+var gpio_count: usize = 0;
+var irq_tx: [2]?TxReport = @splat(null);
 
 fn now_us() u64 {
     return hal.time.get_time_since_boot().to_us();
@@ -148,8 +182,15 @@ var console_tx: [4096]u8 = undefined;
 var console_head: usize = 0;
 var console_len: usize = 0;
 fn emit(comptime fmt: []const u8, args: anytype) void {
+    emit_record(null, fmt, args);
+}
+
+fn emit_record(id: ?[32]u8, comptime fmt: []const u8, args: anytype) void {
     var buffer: [512]u8 = undefined;
-    const text = std.mem.print(&buffer, fmt ++ "\r\n", args) catch {
+    const text = (if (id) |value|
+        std.mem.print(&buffer, "LP_PEER id={s} " ++ fmt ++ " END\r\n", .{&value} ++ args)
+    else
+        std.mem.print(&buffer, fmt ++ "\r\n", args)) catch {
         errors += 1;
         return;
     };
@@ -175,7 +216,7 @@ fn service_console() void {
 }
 fn fail(reason: []const u8) void {
     errors += 1;
-    emit("PEER {s} frame: FAIL error={s}", .{ @tagName(mode), reason });
+    emit_record(lp_trial_id, "PEER {s} frame: FAIL error={s}", .{ @tagName(mode), reason });
 }
 fn pads_input() void {
     for ([_]u6{ 0, 1, 2, 3, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17 }) |n| {
@@ -447,6 +488,21 @@ fn select(new_mode: protocol.Mode, new_bank: protocol.Bank) !void {
     previous.clear();
     phase = .{};
     parity_reported = false;
+    wake_phase = .idle;
+    wake_closed_armed = false;
+    wake_fresh_armed = false;
+    boundary_armed = false;
+    wake_reports = @splat(null);
+    wake_entries = @splat(null);
+    wake_marker_at = null;
+    wake_rearm_at = null;
+    ext1_sent = false;
+    boundary_phase = .idle;
+    lp_trial_id = null;
+    lp_trial_start = null;
+    stimulus = null;
+    gpio_count = 0;
+    irq_tx = @splat(null);
     width_verdicts = @splat(.{});
     clock_available = false;
     worst_hz = 0;
@@ -501,7 +557,7 @@ fn record_hz(hz: u32, expected: u32) void {
 }
 fn clock_verdict() void {
     if (!clock_available) return;
-    emit("PEER {s} clk: {s} hz={d} expected={d} tol=1%", .{ @tagName(mode), if (protocol.clock_pass(worst_hz, expected_hz)) "PASS" else "FAIL", worst_hz, expected_hz });
+    emit_record(lp_trial_id, "PEER {s} clk: {s} hz={d} expected={d} tol=1%", .{ @tagName(mode), if (protocol.clock_pass(worst_hz, expected_hz)) "PASS" else "FAIL", worst_hz, expected_hz });
 }
 fn service_uart() !void {
     observed_edges();
@@ -540,6 +596,220 @@ fn service_uart() !void {
         try set_uart();
         try arm_uart_meter();
     }
+}
+
+fn report_wake_tx(trial: WakeTx, report: TxReport) void {
+    emit_record(lp_trial_id, "PEER lpuart {s} tx={s} baud={d} start_us={d} end_us={d}", .{
+        @tagName(trial), &report.frame, wake_baud, report.start_us, report.end_us,
+    });
+}
+
+fn transmit_lp_frame(frame: [3]u8) ?TxReport {
+    const transmitter = uart();
+    if (transmitter.is_busy()) {
+        fail("WakeTxBusy");
+        return null;
+    }
+    const start = now_us();
+    const deadline = start + 5_000;
+    for (frame) |byte| {
+        while (!transmitter.is_writeable() and now_us() < deadline) {}
+        if (!transmitter.is_writeable()) {
+            fail("WakeTxTimeout");
+            return null;
+        }
+        transmitter.get_regs().UARTDR.write_raw(byte);
+    }
+    // RP2350 datasheet §12.1 UARTFR.BUSY includes the last stop bit.
+    while (transmitter.is_busy() and now_us() < deadline) {}
+    if (transmitter.is_busy()) {
+        fail("WakeTxTimeout");
+        return null;
+    }
+    const report: TxReport = .{ .frame = frame, .start_us = start, .end_us = now_us() };
+    // Three serialized 8N1 words take 3125 us at the selected baud.
+    // Leave room for PL011 divider rounding and timer quantization.
+    if (report.end_us - report.start_us < 3_000) {
+        fail("WakeTxTooShort");
+        return null;
+    }
+    return report;
+}
+
+fn send_wake_frame(trial: WakeTx) bool {
+    const report = transmit_lp_frame(if (trial == .nonmatch) "LP?".* else "LP!".*) orelse return false;
+    switch (trial) {
+        .nonmatch => pin(2).put(1),
+        .first_match, .fresh_match => pin(0).put(1),
+        .closed_match => pin(2).put(1),
+    }
+    wake_reports[@backingInt(trial)] = report;
+    report_wake_tx(trial, report);
+    return true;
+}
+
+fn gpio_stimulus() void {
+    const output_pin = pin(2);
+    if (output_pin.read() != 0) {
+        fail("GpioNotLow");
+        return;
+    }
+    const rise = now_us();
+    output_pin.put(1);
+    hal.time.sleep_us(1000);
+    const high = output_pin.read() != 0;
+    output_pin.put(0);
+    hal.time.sleep_us(2);
+    if (!high or output_pin.read() != 0) {
+        fail("GpioPulseReadback");
+        return;
+    }
+    gpio_rises[gpio_count] = rise;
+    gpio_count += 1;
+}
+
+fn service_gpio_stimulus() void {
+    if (lp_trial_start == null) return;
+    const count: usize = switch (stimulus orelse return) {
+        .gpio => 1,
+        .pulse => 3,
+        else => return,
+    };
+    if (gpio_count == count or errors != 0) return;
+    if (gpio_count == 0) {
+        if (pin(0).read() == 0) return;
+    } else if (now_us() - gpio_rises[gpio_count - 1] < 100_000) return;
+    gpio_stimulus();
+}
+
+fn arm_stimulus(kind: protocol.LpStimulus) !bool {
+    if (lp_trial_id == null or lp_trial_start != null or stimulus != null or
+        boundary_phase != .idle or wake_phase != .idle) return false;
+    const required_mode: protocol.Mode = switch (kind) {
+        .i2c => .i2c,
+        .lp_irq_uart => .lpuart,
+        else => .idle,
+    };
+    if (mode != required_mode) return false;
+    switch (kind) {
+        .gpio, .pulse, .lp_irq_gpio => {
+            if ((kind == .gpio or kind == .pulse) and pin(0).read() != 0) return false;
+            pin(2).put(0);
+            pin(2).set_direction(.out);
+        },
+        .lp_irq_uart => try uart().apply_runtime(.{ .clock_config = hal.clock_config, .baud_rate = wake_baud }),
+        .i2c => {},
+    }
+    stimulus = kind;
+    return true;
+}
+
+fn fire_stimulus(ordinal: u8) bool {
+    if (lp_trial_start == null or errors != 0) return false;
+    const index = ordinal - 1;
+    switch (stimulus orelse return false) {
+        .lp_irq_gpio => {
+            if (gpio_count != index) return false;
+            gpio_stimulus();
+        },
+        .lp_irq_uart => {
+            if (irq_tx[index] != null or (index == 1 and irq_tx[0] == null)) return false;
+            irq_tx[index] = transmit_lp_frame("LP!".*) orelse return false;
+        },
+        else => return false,
+    }
+    return errors == 0;
+}
+
+fn service_wake_tx() void {
+    switch (wake_phase) {
+        .await_first_entry, .await_second_entry => {
+            if (now_us() - wake_command_at >= 5_000_000) {
+                fail("MissingHpDeepEntry");
+                wake_phase = .done;
+                return;
+            }
+            if (pin(3).read() == 0) return;
+            const first = wake_phase == .await_first_entry;
+            wake_entries[if (first) 0 else 1] = now_us();
+            if (!send_wake_frame(if (first) .nonmatch else .fresh_match)) {
+                wake_phase = .done;
+                return;
+            }
+            wake_phase = if (first) .pending_match else .done;
+        },
+        .pending_match => {
+            const nonmatch = wake_reports[@backingInt(WakeTx.nonmatch)].?;
+            if (now_us() - nonmatch.end_us >= 250_000) {
+                if (pin(3).read() == 0) {
+                    fail("HpExitedBeforeMatch");
+                    wake_phase = .done;
+                } else if (send_wake_frame(.first_match)) {
+                    wake_phase = .await_marker;
+                } else wake_phase = .done;
+            }
+        },
+        .await_marker => if (pin(1).read() != 0) {
+            pin(2).put(0);
+            pin(0).put(0);
+            wake_phase = .gate_closed;
+            wake_marker_at = now_us();
+            emit_record(lp_trial_id, "PEER lpuart gate_closed at_us={d}", .{wake_marker_at.?});
+        },
+        .gate_closed => if (wake_closed_armed) {
+            if (pin(1).read() == 0) {
+                fail("GateClosedMarkerLost");
+                wake_phase = .done;
+            } else {
+                wake_phase = if (send_wake_frame(.closed_match)) .await_rearm else .done;
+            }
+        },
+        .await_rearm => if (pin(1).read() == 0) {
+            pin(2).put(0);
+            wake_phase = .rearmed;
+            wake_rearm_at = now_us();
+            emit_record(lp_trial_id, "PEER lpuart rearmed at_us={d}", .{wake_rearm_at.?});
+        },
+        .rearmed => if (wake_fresh_armed) {
+            wake_command_at = now_us();
+            wake_phase = .await_second_entry;
+        },
+        else => {},
+    }
+}
+
+fn wake_command(cmd: protocol.Command) void {
+    if (mode != .lpuart) {
+        emit("ERR mode", .{});
+        return;
+    }
+    switch (cmd) {
+        .lp_wake => if (wake_phase == .idle and pin(1).read() == 0) {
+            uart().apply_runtime(.{ .clock_config = hal.clock_config, .baud_rate = wake_baud }) catch |err| {
+                fail(@errorName(err));
+                return;
+            };
+            pin(2).put(0);
+            pin(2).set_direction(.out);
+            pin(0).put(0);
+            pin(0).set_direction(.out);
+            wake_phase = .queued;
+            emit("OK lp_wake", .{});
+            return;
+        },
+        .lp_closed_match => if (wake_phase == .queued and !wake_closed_armed) {
+            wake_closed_armed = true;
+            emit("OK lp_closed_match", .{});
+            return;
+        },
+        .lp_match => if (wake_phase == .queued and wake_closed_armed and !wake_fresh_armed) {
+            wake_fresh_armed = true;
+            emit("OK lp_match", .{});
+            return;
+        },
+        else => unreachable,
+    }
+    emit("ERR wake_phase", .{});
 }
 fn serial_frame(count: usize) void {
     if (count > previous.bytes.len) {
@@ -721,6 +991,42 @@ fn service_pio() !void {
         try finish_frame(count);
     } else rmt_high_since = null;
 }
+fn boundary_readback(expected: u32) bool {
+    // RP2350 datasheet, SIO GPIO_IN and SYSCFG PROC_IN_SYNC_BYPASS.
+    // Allow the pad level to pass through the input synchronizer.
+    hal.time.sleep_us(2);
+    return boundary_pins.read() == expected;
+}
+
+fn service_boundary() void {
+    switch (boundary_phase) {
+        .await_ext1 => if (pin(0).read() != 0) {
+            pin(3).put(1);
+            if (!boundary_readback(2 << 10)) {
+                boundary_phase = .failed;
+                fail("MissingExt1Edge");
+                return;
+            }
+            ext1_sent = true;
+            boundary_phase = .await_ext1_ack;
+        },
+        .await_ext1_ack => if (pin(0).read() == 0) {
+            boundary_pins.put(0);
+            boundary_phase = .await_pair;
+        },
+        .await_pair => if (pin(0).read() != 0) {
+            microzig.chip.peripherals.SIO.GPIO_OUT_SET.raw = 3 << 10;
+            if (!boundary_readback(3 << 10)) {
+                boundary_phase = .failed;
+                fail("MissingBoundaryEdges");
+                return;
+            }
+            boundary_phase = .done;
+        },
+        else => {},
+    }
+}
+
 fn status() void {
     if (mode == .uart and parity_reported) emit("PEER uart parity_rx: PASS", .{});
     if (mode == .rmt) {
@@ -728,8 +1034,29 @@ fn status() void {
             if (verdict.seen) report_widths(items, verdict.first_bad);
         }
     }
+    if (mode == .lpuart) {
+        for (wake_entries, 1..) |entry, trial|
+            if (entry) |at| emit_record(lp_trial_id, "PEER lpuart entry{d} at_us={d}", .{ trial, at });
+        if (wake_marker_at) |at| emit_record(lp_trial_id, "PEER lpuart gate_closed at_us={d}", .{at});
+        if (wake_rearm_at) |at| emit_record(lp_trial_id, "PEER lpuart rearmed at_us={d}", .{at});
+        for (wake_reports, 0..) |report, trial| {
+            if (report) |tx| report_wake_tx(@fromBackingInt(@intCast(trial)), tx);
+        }
+    }
+    if (ext1_sent) emit_record(lp_trial_id, "PEER lp_ext1 gpio=0x08", .{});
+    if (boundary_phase == .done) emit_record(lp_trial_id, "PEER lp_boundary gpio=0x0c", .{});
+    for (gpio_rises[0..gpio_count], 1..) |rise, ordinal|
+        emit_record(lp_trial_id, "PEER lp_gpio ordinal={d} rise_us={d}", .{ ordinal, rise });
+    for (irq_tx, 1..) |tx, ordinal|
+        if (tx) |report| emit_record(lp_trial_id, "PEER lp_irq_uart ordinal={d} tx={s} baud={d} start_us={d} end_us={d}", .{
+            ordinal, &report.frame, wake_baud, report.start_us, report.end_us,
+        });
+    if (mode == .i2c) {
+        if (registers.sample_report()) |samples|
+            emit_record(lp_trial_id, "PEER lp_i2c addr=0x42 low=0x40 reads={d} high=0x80 reads={d}", .{ samples.low, samples.high });
+    }
     clock_verdict();
-    emit("PEER {s} {s} frames={d} bytes={d} edges={d},{d},{d},{d},{d},{d},{d},{d},{d},{d} errors={d} clk_hz={d}", .{
+    emit_record(lp_trial_id, "PEER {s} {s} frames={d} bytes={d} edges={d},{d},{d},{d},{d},{d},{d},{d},{d},{d} errors={d} clk_hz={d}", .{
         @tagName(mode), @tagName(bank), if (mode == .i2c) registers.frames else frames, if (mode == .i2c) registers.bytes else bytes,
         edges[0],       edges[1],       edges[2],                                       edges[3],
         edges[4],       edges[5],       edges[6],                                       edges[7],
@@ -744,9 +1071,85 @@ fn command(line: []const u8) !void {
     switch (cmd) {
         .mode => |selection| {
             try select(selection.mode, selection.bank);
-            emit("OK mode {s} {s}", .{ @tagName(mode), @tagName(bank) });
+            if (selection.acknowledgement) |id|
+                emit("\r\nOK mode idle c6 {s} END", .{&id})
+            else
+                emit("OK mode {s} {s}", .{ @tagName(mode), @tagName(bank) });
         },
-        .status => status(),
+        .status => {
+            if (lp_trial_id != null) emit("ERR paired_status_required", .{}) else status();
+        },
+        .lp_status => |request| {
+            if (lp_trial_start) |start| {
+                emit("\r\n", .{});
+                if (request) |id| emit("LP_SNAPSHOT id={s} BEGIN END", .{&id});
+                emit_record(lp_trial_id, "PEER lp_trial start_us={d}", .{start});
+                status();
+                if (request) |id| emit("LP_SNAPSHOT id={s} OK END", .{&id});
+            } else if (request) |id| {
+                emit("\r\nLP_SNAPSHOT id={s} ERR trial_not_started END", .{&id});
+            } else emit("ERR trial_not_started", .{});
+        },
+        .lp_trial => |id| {
+            if (lp_trial_id != null or bank != .c6 or (mode != .idle and mode != .lpuart and mode != .i2c)) {
+                emit("ERR trial_phase", .{});
+                return;
+            }
+            lp_trial_id = id;
+            emit("OK lp_trial {s}", .{&id});
+        },
+        .lp_start => {
+            if (lp_trial_id == null or lp_trial_start != null) {
+                emit("ERR trial_phase", .{});
+                return;
+            }
+            const start = now_us();
+            if (stimulus) |kind| {
+                if (kind == .i2c) registers.start_samples();
+            } else if (mode == .lpuart and wake_phase == .queued and wake_closed_armed and wake_fresh_armed) {
+                wake_command_at = start;
+                wake_phase = .await_first_entry;
+            } else if (mode == .idle and boundary_phase == .queued and boundary_armed) {
+                boundary_phase = .await_ext1;
+            } else {
+                emit("ERR trial_not_armed", .{});
+                return;
+            }
+            lp_trial_start = start;
+            emit("OK lp_start", .{});
+        },
+        .lp_arm => |kind| {
+            if (try arm_stimulus(kind)) emit("OK lp_arm {s}", .{@tagName(kind)}) else emit("ERR lp_arm phase_or_mode", .{});
+        },
+        .lp_fire => |ordinal| {
+            if (fire_stimulus(ordinal)) emit("OK lp_fire {d}", .{ordinal}) else emit("ERR lp_fire stimulus_or_ordinal={d}", .{ordinal});
+        },
+        .lp_wake, .lp_closed_match, .lp_match => {
+            if (lp_trial_id == null or stimulus != null) emit("ERR trial_phase", .{}) else wake_command(cmd);
+        },
+        .lp_ext1 => {
+            if (lp_trial_id == null or stimulus != null or mode != .idle or boundary_phase != .idle) {
+                emit("ERR boundary_phase", .{});
+                return;
+            }
+            pin(0).set_pull(.down);
+            if (pin(0).read() != 0) {
+                emit("ERR boundary_marker_high", .{});
+                return;
+            }
+            boundary_pins.put(0);
+            boundary_pins.set_direction(.out);
+            boundary_phase = .queued;
+            emit("OK lp_ext1", .{});
+        },
+        .lp_boundary => {
+            if (boundary_armed or boundary_phase != .queued) {
+                emit("ERR boundary_phase", .{});
+                return;
+            }
+            boundary_armed = true;
+            emit("OK lp_boundary", .{});
+        },
         .reset, .boot => {
             try stop();
             pads_input();
@@ -774,13 +1177,19 @@ pub fn main() !void {
     var next_console_us: u64 = 0;
     while (true) {
         switch (mode) {
-            .uart, .lpuart => try service_uart(),
+            .uart, .lpuart => {
+                if (stimulus != .lp_irq_uart) try service_uart();
+                if (mode == .lpuart) service_wake_tx();
+            },
             .spi, .i2s, .parl, .rmt => try service_pio(),
             .i2c => {
                 observed_edges();
                 registers.poll();
             },
-            .idle => {},
+            .idle => {
+                service_boundary();
+                service_gpio_stimulus();
+            },
         }
         // Keep USB responsive even to a continuously clocking/flooding ESP.
         // DMA owns PIO transfers; UART's 32-byte FIFO covers this cadence.

@@ -12,6 +12,7 @@ chips: struct {
     esp32_c6: *const microzig.Target,
     esp32_h2: *const microzig.Target,
     esp32_c6_lp: *const microzig.Target,
+    esp32_c6_lp_bench: *const microzig.Target,
     esp32_c6_direct_boot: *const microzig.Target,
     esp32_c6_flashless: *const microzig.Target,
 },
@@ -138,6 +139,14 @@ pub fn init(dep: *std.Build.Dependency) ?Self {
         },
     };
 
+    const c6_image_scripts = [_]std.Build.LazyPath{
+        b.path("ld/esp32_c6/image_boot_sections.ld"),
+        b.path("ld/esp32_c6/rom_functions.ld"),
+        b.path("ld/esp32_c6/esp32c6.rom.libc.ld"),
+        b.path("ld/esp32_c6/esp32c6.rom.libc-suboptimal_for_misaligned_mem.ld"),
+        b.path("ld/esp32_c6/radio_rom_functions.ld"),
+    };
+    const c6_rom_reset = b.path("ld/esp32_c6/rom_reset.ld");
     const chip_esp32_c6: microzig.Target = .{
         .dep = dep,
         .preferred_binary_format = .{ .esp = .{
@@ -192,13 +201,7 @@ pub fn init(dep: *std.Build.Dependency) ?Self {
             .file = generate_linker_script(
                 dep,
                 "final.ld",
-                &.{
-                    b.path("ld/esp32_c6/image_boot_sections.ld"),
-                    b.path("ld/esp32_c6/rom_functions.ld"),
-                    b.path("ld/esp32_c6/esp32c6.rom.libc.ld"),
-                    b.path("ld/esp32_c6/esp32c6.rom.libc-suboptimal_for_misaligned_mem.ld"),
-                    b.path("ld/esp32_c6/radio_rom_functions.ld"),
-                },
+                &(c6_image_scripts ++ .{c6_rom_reset}),
             ),
         },
     };
@@ -320,7 +323,17 @@ pub fn init(dep: *std.Build.Dependency) ?Self {
                     .name = "esp_lp_riscv",
                     .root_source_file = b.path("src/cpus/esp_lp_riscv.zig"),
                 },
-                .hal = .{ .root_source_file = b.path("src/hal_lp.zig") },
+                .hal = .{
+                    .root_source_file = b.path("src/hal_lp.zig"),
+                    .imports = b.allocator.dupe(Import, &.{.{
+                        .name = "lp-companion-panic",
+                        .module = b.createModule(.{
+                            .root_source_file = b.path("src/hal/lp_companion_panic.zig"),
+                            .optimize = .ReleaseSmall,
+                            .omit_frame_pointer = true,
+                        }),
+                    }}) catch @panic("OOM"),
+                },
                 .chip = .{
                     .name = "ESP32-C6",
                     .register_definition = chip_esp32_c6.chip.register_definition,
@@ -330,6 +343,13 @@ pub fn init(dep: *std.Build.Dependency) ?Self {
                 .linker_script = .{ .generate = .none, .file = b.path("ld/esp32_c6/lp_sections.ld") },
             }),
             .esp32_c6 = chip_esp32_c6.derive(.{}),
+            // Omit the ROM reset symbols so bench code cannot redeclare them.
+            .esp32_c6_lp_bench = chip_esp32_c6.derive(.{
+                .linker_script = .{
+                    .generate = .memory_regions,
+                    .file = generate_linker_script(dep, "lp_bench.ld", &c6_image_scripts),
+                },
+            }),
             .esp32_h2 = chip_esp32_h2.derive(.{}),
             .esp32_c6_direct_boot = chip_esp32_c6.derive(.{
                 .preferred_binary_format = .binary,
@@ -349,6 +369,7 @@ pub fn init(dep: *std.Build.Dependency) ?Self {
                             b.path("ld/esp32_c6/esp32c6.rom.libc.ld"),
                             b.path("ld/esp32_c6/esp32c6.rom.libc-suboptimal_for_misaligned_mem.ld"),
                             b.path("ld/esp32_c6/radio_rom_functions.ld"),
+                            c6_rom_reset,
                         },
                     ),
                 },
@@ -366,6 +387,7 @@ pub fn init(dep: *std.Build.Dependency) ?Self {
                             b.path("ld/esp32_c6/esp32c6.rom.libc.ld"),
                             b.path("ld/esp32_c6/esp32c6.rom.libc-suboptimal_for_misaligned_mem.ld"),
                             b.path("ld/esp32_c6/radio_rom_functions.ld"),
+                            c6_rom_reset,
                         },
                     ),
                 },
@@ -625,6 +647,14 @@ pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
 
     const test_step = b.step("test", "Run platform agnostic unit tests");
+    test_step.dependOn(&b.addRunArtifact(b.addTest(.{
+        .name = "lp-companion-abi",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/hal/lp_companion_abi.zig"),
+            .target = target,
+            .optimize = optimize,
+        }),
+    })).step);
     const shared_register_tests = b.createModule(.{
         .root_source_file = b.path("src/shared_registers_test.zig"),
         .target = target,

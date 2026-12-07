@@ -252,6 +252,12 @@ fn SleepGuard(comptime variant: @import("compatibility.zig").Chip) type {
         /// Consume before another sleep or LP firmware load. RESET_RTC is code 0x10
         /// (TRM §8.1 Table 8.1-1); code 5 with a marker is normal deep-sleep wake.
         pub fn take_recovery() ?Recovery {
+            const cs = if (comptime variant == .esp32_c6 and @import("lp_companion_config.zig").enabled)
+                microzig.interrupt.enter_critical_section()
+            else {};
+            defer if (comptime variant == .esp32_c6 and @import("lp_companion_config.zig").enabled) cs.leave();
+            if (comptime variant == .esp32_c6 and @import("lp_companion_config.zig").enabled)
+                @import("lp_companion_hp.zig").require_hp_owned_lp_access();
             if (record[2] != magic or record[3] != ~magic) return null;
             const result: Recovery = .{
                 .reset = @intCast(p.LP_CLKRST.RESET_CAUSE.read().RESET_CAUSE),
@@ -271,7 +277,12 @@ fn SleepGuard(comptime variant: @import("compatibility.zig").Chip) type {
             if (slow_period == 0) return error.InvalidTimer;
             if (reset_ticks) |ticks| {
                 const fallback = bench_ticks orelse return error.InvalidTimer;
-                if (ticks == 0 or ticks >= fallback) return error.InvalidTimer;
+                if (comptime variant == .esp32_c6 and @import("lp_companion_config.zig").enabled) {
+                    // The companion passes one deadline as both arguments.
+                    if (ticks == 0 or ticks != fallback) return error.InvalidTimer;
+                } else {
+                    if (ticks == 0 or ticks >= fallback) return error.InvalidTimer;
+                }
             }
             const rtc = p.LP_WDT;
             const enabled = rtc.CONFIG0.read().WDT_EN != 0;
@@ -422,3 +433,27 @@ fn SleepGuard(comptime variant: @import("compatibility.zig").Chip) type {
         }
     };
 }
+
+pub const CompanionApi = struct {
+    pub const CompanionBench = if (@import("lp_companion_config.zig").hp_bench)
+        struct {
+            const bench = @import("wdt/companion_bench.zig");
+            pub const recovery_ticks = bench.recovery_ticks;
+            pub const refresh = bench.refresh;
+            pub const feed = bench.feed;
+        }
+    else
+        void;
+    pub const Action = impl.Action;
+    pub const RtcAction = impl.RtcAction;
+    pub const Stage = impl.Stage;
+    pub const RtcStage = impl.RtcStage;
+    pub const Main = impl.Main;
+    pub const Rtc = impl.Rtc;
+    pub const Super = impl.Super;
+    pub const C6_SleepGuard = struct {
+        pub const Recovery = impl.C6_SleepGuard.Recovery;
+        pub const take_recovery = impl.C6_SleepGuard.take_recovery;
+    };
+};
+const impl = @This();

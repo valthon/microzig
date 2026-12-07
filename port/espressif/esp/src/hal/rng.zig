@@ -46,6 +46,7 @@ pub fn random_u32() u32 {
             break :blk forcing_on;
         },
         .esp32_c6 => blk: {
+            guard_c6_rng();
             // C6 TRM v1.2 §8.4, LP_CLKRST_LP_CLK_PO_EN_REG; §26.3.
             // RC_FAST stays powered in active mode; ungate its LP output
             // and the RNG clock. ADC entropy remains the caller's responsibility.
@@ -552,6 +553,7 @@ pub fn random_u32_spaced() linksection(".ram_text") u32 {
 fn sample_c6_ble(comptime controller_hook: bool) linksection(".ram_text") if (controller_hook) u32 else error{Timeout}!u32 {
     const cs = microzig.interrupt.enter_critical_section();
     defer cs.leave();
+    guard_c6_rng();
     // Same C6 RNG gates and minimum one microsecond as random_u32.
     // C6 TRM v1.2 §§8.4, 26.3; retain two microseconds of spacing.
     peripherals.LP_CLKRST.LP_CLK_PO_EN.modify(.{ .FOSC_OEN = 1, .RNG_OEN = 1 });
@@ -746,4 +748,9 @@ test "H2 task sampling rechecks its deadline when the BLE hook reads RNG" {
     try std.testing.expectEqual(1, model.yields);
     try std.testing.expectEqual(before_contention + 9 * spacing, model.hook_sample);
     try std.testing.expectEqual(before_contention + 10 * spacing, after_contention);
+}
+
+inline fn guard_c6_rng() void {
+    if (comptime @import("lp_companion_config.zig").enabled)
+        @import("lp_companion_hp.zig").require_hp_owned_lp_access();
 }

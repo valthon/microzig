@@ -5,6 +5,8 @@ pub const esp_image = @import("esp_image");
 const microzig = @import("microzig");
 
 pub const lp_core = unported("lp_core", if (compatibility.chip == .esp32_c6) @import("hal/lp_core.zig") else void);
+pub const lp_companion_enabled = @import("hal/lp_companion_config.zig").enabled;
+pub const lp_companion = if (lp_companion_enabled) @import("hal/lp_companion_hp.zig").Api else void;
 
 pub const cache = @import("hal/cache.zig");
 pub const adc = @import("hal/adc.zig");
@@ -42,7 +44,7 @@ pub const spi = @import("hal/spi.zig");
 pub const system = @import("hal/system.zig");
 pub const systimer = @import("hal/systimer.zig");
 pub const timer = @import("hal/timer.zig");
-pub const wdt = @import("hal/wdt.zig");
+pub const wdt = if (lp_companion_enabled) @import("hal/wdt.zig").CompanionApi else @import("hal/wdt.zig");
 pub const time = @import("hal/time.zig");
 pub const temperature = @import("hal/temperature.zig");
 pub const twai = @import("hal/twai.zig");
@@ -57,6 +59,12 @@ fn unported(comptime name: []const u8, comptime module: type) type {
 comptime {
     if (!builtin.is_test) {
         const radios = microzig.options.hal.radio.radios;
+        if (lp_companion_enabled) {
+            if (compatibility.chip != .esp32_c6 or microzig.config.ram_image)
+                @compileError("ESP32-C6 LP companion requires a C6 flash image");
+            @import("hal/lp_companion_config.zig").validate();
+            @import("hal/lp_companion_hp.zig").export_cpu_hooks();
+        }
         if (compatibility.chip != .esp32_h2) {
             radios.validate();
             if (compatibility.chip == .esp32_c6 and radios.ble) _ = @import("with_ble");
@@ -106,6 +114,8 @@ pub const HAL_Options = struct {
     /// On C6 and H2, disable retained EXT1 selection and release its pad holds at startup.
     /// Disable when the application manages retained wake pads itself.
     release_ext1_holds_at_startup: bool = true,
+    lp_companion_descriptor: ?@import("hal/lp_companion_abi.zig").Descriptor = null,
+    lp_companion_image: []const u8 = &.{},
 };
 
 /// Clock config applied by the default `init()` function of the hal.
@@ -118,6 +128,10 @@ pub fn init() void {
 /// Allows you to easily swap the clock config while using the recommended init sequence. To be used
 /// with a custom `init()` function.
 pub fn init_sequence(clock_cfg: clocks.Config) void {
+    if (comptime lp_companion_enabled) {
+        @import("hal/lp_companion_hp.zig").init_sequence(clock_cfg);
+        return;
+    }
     cache.init();
 
     wdt.disable_at_boot();
@@ -237,7 +251,7 @@ pub const etm = @import("hal/etm.zig");
 
 pub const mcpwm = @import("hal/mcpwm.zig");
 
-pub const lp_io = unported("lp_io", if (compatibility.chip == .esp32_c6) @import("hal/lp_io.zig") else void);
+pub const lp_io = unported("lp_io", if (compatibility.chip == .esp32_c6) if (lp_companion_enabled) @import("hal/lp_io.zig").CompanionApi else @import("hal/lp_io.zig") else void);
 
 pub const lp_timer = switch (compatibility.chip) {
     .esp32_c3 => unported("lp_timer", void),
@@ -245,9 +259,9 @@ pub const lp_timer = switch (compatibility.chip) {
     .esp32_h2 => @import("hal/lp_timer_h2.zig"),
 };
 
-pub const lp_uart = unported("lp_uart", if (compatibility.chip == .esp32_c6) @import("hal/lp_uart.zig") else void);
+pub const lp_uart = unported("lp_uart", if (compatibility.chip == .esp32_c6) if (lp_companion_enabled) @import("hal/lp_uart.zig").CompanionApi else @import("hal/lp_uart.zig") else void);
 
-pub const lp_i2c = unported("lp_i2c", if (compatibility.chip == .esp32_c6) @import("hal/lp_i2c.zig") else void);
+pub const lp_i2c = unported("lp_i2c", if (compatibility.chip == .esp32_c6) if (lp_companion_enabled) @import("hal/lp_i2c.zig").CompanionApi else @import("hal/lp_i2c.zig") else void);
 
 pub const sha = @import("hal/sha.zig");
 

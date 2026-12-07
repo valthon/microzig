@@ -145,3 +145,74 @@ const crypto_resets = .{
 inline fn set_resets(comptime resets: anytype, comptime value: u1) void {
     inline for (resets) |entry| @field(pcr, entry[0]).modify_one(entry[1], value);
 }
+
+/// The one LP SRAM word the bench reset writes: its trigger tag.
+/// Fixed here so the bench reset cannot be pointed at a register.
+pub const companion_bench_reset_marker: *volatile u32 = @ptrFromInt(0x5000_3ff8);
+
+/// Runs with interrupts masked by the bench transaction. The marker is in LP
+/// SRAM and can be written after the cache has been disabled.
+pub noinline fn reset_companion_bench(trigger: u32) linksection(".ram_text") noreturn {
+    if (comptime !@import("../lp_companion_config.zig").hp_bench)
+        @compileError("reset_companion_bench requires a C6 companion bench");
+
+    const bench = @import("../wdt/companion_bench.zig");
+    bench.refresh();
+    // Mirror application restart preparation without exposing its raw
+    // reset path. This sequence runs with the cache disabled.
+    // IDF esp_restart_noos() disables ICache before resetting MSPI.
+    _ = Cache_Disable_ICache();
+
+    // IDF esp_system_reset_modules_on_exit() drains the enabled HP UARTs
+    // before reset. As there, the ROM wait is unbounded: a UART stalled by
+    // hardware flow control can hold restart indefinitely.
+    const uart0 = pcr.UART0_CONF.read();
+    if (uart0.UART0_CLK_EN != 0 and uart0.UART0_RST_EN == 0) esp_rom_output_tx_wait_idle(0);
+    const uart1 = pcr.UART1_CONF.read();
+    if (uart1.UART1_CLK_EN != 0 and uart1.UART1_RST_EN == 0) esp_rom_output_tx_wait_idle(1);
+
+    // Restore APB access first because MicroZig startup gates and resets
+    // it. IDF modem_{syscon,lpcon}_ll_reset_all() pulses these reset bits.
+    pcr.MODEM_APB_CONF.modify(.{ .MODEM_APB_CLK_EN = 1, .MODEM_RST_EN = 0 });
+    p.MODEM_SYSCON.MODEM_RST_CONF.write_raw(0xffffffff);
+    p.MODEM_SYSCON.MODEM_RST_CONF.write_raw(0);
+    p.MODEM_LPCON.RST_CONF.write_raw(0xf);
+    p.MODEM_LPCON.RST_CONF.write_raw(0);
+
+    // IDF esp_system_reset_modules_on_exit(): keep REGDMA in reset until
+    // the crypto group and RSA are ready.
+    set_resets(exit_resets, 1);
+    pcr.REGDMA_CONF.modify(.{ .REGDMA_RST_EN = 1 });
+    set_resets(exit_resets, 0);
+    set_resets(crypto_resets, 1);
+    set_resets(crypto_resets, 0);
+    pcr.ECC_PD_CTRL.modify(.{ .ECC_MEM_FORCE_PD = 0 });
+    pcr.RSA_CONF.modify(.{ .RSA_RST_EN = 1 });
+    pcr.RSA_CONF.modify(.{ .RSA_RST_EN = 0 });
+    pcr.REGDMA_CONF.modify(.{ .REGDMA_RST_EN = 0 });
+
+    // IDF restores UART0's source clock for ROM. Likewise, the C6
+    // bootloader's regi2c_enable_block() needs the modem analog I2C gate.
+    pcr.UART0_SCLK_CONF.modify(.{ .UART0_SCLK_EN = 1 });
+    p.MODEM_LPCON.CLK_CONF.modify(.{ .CLK_I2C_MST_EN = 1 });
+
+    // IDF rtc_clk_cpu_set_to_default_config(): select undivided XTAL and
+    // keep BBPLL powered for USB Serial/JTAG. Increase CPU before AHB if
+    // already on divided XTAL, maintaining the bus ratio (TRM §8.2.4.1).
+    pcr.CPU_FREQ_CONF.modify(.{ .CPU_LS_DIV_NUM = 0 });
+    pcr.AHB_FREQ_CONF.modify(.{ .AHB_LS_DIV_NUM = 0 });
+    pcr.SYSCLK_CONF.modify(.{ .SOC_CLK_SEL = 0 });
+    rom.ets_update_cpu_frequency(clocks.xtal_clk_freq / 1_000_000);
+    asm volatile ("fence iorw, iorw" ::: .{ .memory = true });
+
+    companion_bench_reset_marker.* = trigger;
+    asm volatile ("fence iorw, iorw" ::: .{ .memory = true });
+    bench.feed_while_masked();
+    asm volatile ("fence iorw, iorw" ::: .{ .memory = true });
+    // ESP-IDF v6.1.1 esp32c6.rom.ld. The bench linker script omits these
+    // symbols, so only this guarded entry can name the reset addresses.
+    const reset: *const fn (c_int) callconv(.c) void = @ptrFromInt(0x4000_0094);
+    reset(0);
+    // A ROM return leaves the cache disabled. Let the live RWDT recover.
+    while (true) asm volatile ("nop");
+}

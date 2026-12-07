@@ -10,7 +10,7 @@ pub fn init() void {
     chip_specific.init();
     switch (compatibility.chip) {
         .esp32_c3 => {},
-        .esp32_c6 => @import("clocks/esp32_c6.zig").init_lp_fast(),
+        .esp32_c6 => if (!@import("lp_companion_config.zig").enabled) @import("clocks/esp32_c6.zig").init_lp_fast(),
         .esp32_h2 => @import("clocks/sleep_h2.zig").init_lp_fast(),
     }
 }
@@ -39,8 +39,19 @@ pub const enable_clocks_and_release_reset = chip_specific.enable_clocks_and_rele
 pub fn restart() noreturn {
     if (compatibility.chip != .esp32_c6)
         @compileError("hal.system.restart is supported only on ESP32-C6");
+    if (comptime @import("lp_companion_config.zig").hp_bench)
+        @compileError("companion bench must use reset_companion_bench");
     @import("system/restart_c6.zig").restart();
 }
+
+pub const reset_companion_bench = if (@import("lp_companion_config.zig").hp_bench)
+    @import("system/restart_c6.zig").reset_companion_bench
+else
+    @compileError("reset_companion_bench requires a C6 companion bench");
+pub const companion_bench_reset_marker = if (@import("lp_companion_config.zig").hp_bench)
+    @import("system/restart_c6.zig").companion_bench_reset_marker
+else
+    @compileError("companion_bench_reset_marker requires a C6 companion bench");
 
 /// Software triggered interrupts routed from the cpu back into the interrupt matrix.
 pub const CPU_Interrupt = chip_specific.CPU_Interrupt;

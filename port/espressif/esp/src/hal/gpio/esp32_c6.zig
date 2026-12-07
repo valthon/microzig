@@ -248,10 +248,20 @@ fn reg(comptime T: type, first: anytype, index: usize) *volatile T {
 }
 
 pub fn io_mux(pin: u5) *volatile IO_Mux {
+    if (comptime companion) @compileError("ESP32-C6 LP companion requires guarded GPIO access");
+    return mux_reg(pin);
+}
+
+fn mux_reg(pin: u5) *volatile IO_Mux {
     return reg(IO_Mux, &IO_MUX.GPIO0, pin);
 }
 
 pub fn pin_cfg(pin: u5) *volatile PinCfg {
+    if (comptime companion) @compileError("ESP32-C6 LP companion requires guarded GPIO access");
+    return pin_reg(pin);
+}
+
+fn pin_reg(pin: u5) *volatile PinCfg {
     return reg(PinCfg, &GPIO.PIN0, pin);
 }
 
@@ -277,6 +287,7 @@ fn select_hp_mux(pin: u5) void {
     };
     const cs = microzig.interrupt.enter_critical_section();
     defer cs.leave();
+    guard_pad(pin);
     const mux = peripherals.LP_AON.GPIO_MUX.read();
     peripherals.LP_AON.GPIO_MUX.modify(.{ .SEL = mux.SEL & ~(@as(u8, 1) << channel) });
 }
@@ -289,8 +300,11 @@ pub fn set_mux(pin: u5, options: struct {
     function: u3,
     input_filter_enable: bool,
 }) void {
+    const cs = if (companion) microzig.interrupt.enter_critical_section() else {};
+    defer if (companion) cs.leave();
+    guard_pad(pin);
     select_hp_mux(pin);
-    io_mux(pin).modify(.{
+    mux_reg(pin).modify(.{
         .SLP_SEL = 0,
         .FUN_WPD = @intFromBool(options.pull_down),
         .FUN_WPU = @intFromBool(options.pull_up),
@@ -302,38 +316,55 @@ pub fn set_mux(pin: u5, options: struct {
 }
 
 pub fn set_pull(pin: u5, pull_down: bool, pull_up: bool) void {
-    io_mux(pin).modify(.{
+    const cs = if (companion) microzig.interrupt.enter_critical_section() else {};
+    defer if (companion) cs.leave();
+    guard_pad(pin);
+    mux_reg(pin).modify(.{
         .FUN_WPD = @intFromBool(pull_down),
         .FUN_WPU = @intFromBool(pull_up),
     });
 }
 
 pub fn set_drive_strength(pin: u5, value: u2) void {
-    io_mux(pin).modify(.{ .FUN_DRV = value });
+    const cs = if (companion) microzig.interrupt.enter_critical_section() else {};
+    defer if (companion) cs.leave();
+    guard_pad(pin);
+    mux_reg(pin).modify(.{ .FUN_DRV = value });
 }
 
 pub fn set_input_enabled(pin: u5, enable: bool) void {
-    io_mux(pin).modify(.{ .FUN_IE = @intFromBool(enable) });
+    const cs = if (companion) microzig.interrupt.enter_critical_section() else {};
+    defer if (companion) cs.leave();
+    guard_pad(pin);
+    mux_reg(pin).modify(.{ .FUN_IE = @intFromBool(enable) });
 }
 
 pub fn get_input_enabled(pin: u5) bool {
-    return io_mux(pin).read().FUN_IE == 1;
+    guard_pad(pin);
+    return mux_reg(pin).read().FUN_IE == 1;
 }
 
 pub fn set_input_filter_enabled(pin: u5, enable: bool) void {
-    io_mux(pin).modify(.{ .FILTER_EN = @intFromBool(enable) });
+    const cs = if (companion) microzig.interrupt.enter_critical_section() else {};
+    defer if (companion) cs.leave();
+    guard_pad(pin);
+    mux_reg(pin).modify(.{ .FILTER_EN = @intFromBool(enable) });
 }
 
 pub fn set_open_drain(pin: u5, open_drain: bool) void {
     const cs = microzig.interrupt.enter_critical_section();
     defer cs.leave();
-    pin_cfg(pin).modify(.{ .PAD_DRIVER = @intFromBool(open_drain) });
+    guard_pad(pin);
+    pin_reg(pin).modify(.{ .PAD_DRIVER = @intFromBool(open_drain) });
 }
 
 // Preserve the inversion bits, as Pin.apply did before the chip split. The C6
 // also keeps its output-enable selection; the H2 selects GPIO_ENABLE. Complete
 // peripheral routing is configured separately.
 pub fn select_gpio_output(pin: u5) void {
+    const cs = if (companion) microzig.interrupt.enter_critical_section() else {};
+    defer if (companion) cs.leave();
+    guard_pad(pin);
     select_hp_mux(pin);
     if (is_h2) {
         // ESP32-H2 TRM v1.2 §6.5: select GPIO_ENABLE as the output enable source.
@@ -352,6 +383,9 @@ pub fn set_output_signal(pin: u5, options: struct {
     output_enable_signal_controlled_by_peripheral: bool = false,
     invert_output_enable_signal: bool = false,
 }) void {
+    const cs = if (companion) microzig.interrupt.enter_critical_section() else {};
+    defer if (companion) cs.leave();
+    guard_pad(pin);
     select_hp_mux(pin);
     func_out_sel(pin).write(.{
         .FUNC_OUT_SEL = options.signal,
@@ -363,19 +397,29 @@ pub fn set_output_signal(pin: u5, options: struct {
 }
 
 pub fn get_output_routing(pin: u5) u32 {
+    guard_pad(pin);
     return func_out_sel(pin).raw;
 }
 
 pub fn set_output_routing(pin: u5, raw: u32) void {
+    const cs = if (companion) microzig.interrupt.enter_critical_section() else {};
+    defer if (companion) cs.leave();
+    guard_pad(pin);
     select_hp_mux(pin);
     func_out_sel(pin).write_raw(raw);
 }
 
 pub fn set_output_invert(pin: u5, invert: bool) void {
+    const cs = if (companion) microzig.interrupt.enter_critical_section() else {};
+    defer if (companion) cs.leave();
+    guard_pad(pin);
     func_out_sel(pin).modify(.{ .FUNC_OUT_INV_SEL = @intFromBool(invert) });
 }
 
 pub fn set_input_signal(signal: u8, pin: u5, invert: bool) void {
+    const cs = if (companion) microzig.interrupt.enter_critical_section() else {};
+    defer if (companion) cs.leave();
+    guard_pad(pin);
     select_hp_mux(pin);
     func_in_sel(signal).write(.{
         .FUNC0_IN_SEL = pin,
@@ -401,6 +445,9 @@ pub fn set_input_signal_invert(signal: u8, invert: bool) void {
 }
 
 pub fn set_output_enabled(pin: u5, enable: bool) void {
+    const cs = if (companion) microzig.interrupt.enter_critical_section() else {};
+    defer if (companion) cs.leave();
+    guard_pad(pin);
     if (enable) {
         GPIO.ENABLE_W1TS.write(.{ .ENABLE_W1TS = @as(RegMask, 1) << pin });
     } else {
@@ -409,6 +456,9 @@ pub fn set_output_enabled(pin: u5, enable: bool) void {
 }
 
 pub fn put(pin: u5, level: u1) void {
+    const cs = if (companion) microzig.interrupt.enter_critical_section() else {};
+    defer if (companion) cs.leave();
+    guard_pad(pin);
     switch (level) {
         0 => GPIO.OUT_W1TC.write(.{ .OUT_W1TC = @as(RegMask, 1) << pin }),
         1 => GPIO.OUT_W1TS.write(.{ .OUT_W1TS = @as(RegMask, 1) << pin }),
@@ -416,6 +466,7 @@ pub fn put(pin: u5, level: u1) void {
 }
 
 pub fn read(pin: u5) u1 {
+    guard_pad(pin);
     return @intCast((GPIO.IN.raw >> pin) & 1);
 }
 
@@ -434,21 +485,34 @@ test "drive strength encoding for every C6 GPIO" {
 pub fn set_interrupt_type(pin: u5, event: u3) void {
     const cs = microzig.interrupt.enter_critical_section();
     defer cs.leave();
-    pin_cfg(pin).modify(.{ .INT_TYPE = event });
+    guard_pad(pin);
+    pin_reg(pin).modify(.{ .INT_TYPE = event });
 }
 
 pub fn set_interrupt_enabled(pin: u5, enable: bool) void {
     const cs = microzig.interrupt.enter_critical_section();
     defer cs.leave();
+    guard_pad(pin);
     // INT_ENA bit 0 is the maskable route; leave the NMI route untouched.
-    const old = pin_cfg(pin).read().INT_ENA;
-    pin_cfg(pin).modify(.{ .INT_ENA = (old & ~@as(u5, 1)) | @as(u5, @intFromBool(enable)) });
+    const old = pin_reg(pin).read().INT_ENA;
+    pin_reg(pin).modify(.{ .INT_ENA = (old & ~@as(u5, 1)) | @as(u5, @intFromBool(enable)) });
 }
 
 pub fn interrupt_status(pin: u5) bool {
+    guard_pad(pin);
     return (GPIO.STATUS.read().INTERRUPT & (@as(RegMask, 1) << pin)) != 0;
 }
 
 pub fn clear_interrupt(pin: u5) void {
+    const cs = if (companion) microzig.interrupt.enter_critical_section() else {};
+    defer if (companion) cs.leave();
+    guard_pad(pin);
     GPIO.STATUS_W1TC.write(.{ .STATUS_W1TC = @as(RegMask, 1) << pin });
+}
+
+const companion = !is_h2 and @import("../lp_companion_config.zig").enabled;
+
+inline fn guard_pad(pin: u5) void {
+    if (comptime companion)
+        @import("../lp_companion_hp.zig").require_pad_access(pin);
 }

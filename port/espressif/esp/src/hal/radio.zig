@@ -113,6 +113,11 @@ pub fn init_ble(
 inline fn init_radio(session_allocator: Allocator, comptime already_locked: bool) InitError!void {
     if (coex_enabled and callbacks.active()) return error.WouldBlock;
     {
+        const companion = @import("lp_companion_config.zig");
+        const cs = if (companion.enabled) microzig.interrupt.enter_critical_section() else {};
+        defer if (companion.enabled) cs.leave();
+        if (comptime companion.enabled)
+            @import("lp_companion_hp.zig").require_hp_owned_lp_access();
         // C6 TRM v1.2 §8.2.4.4: Wi-Fi requires the PLL CPU clock source.
         // Read hardware so custom hal.init_sequence clock configurations are checked too.
         const source = if (callbacks.host_test) microzig.radio_test.clock_source else switch (compatibility.chip) {
@@ -155,6 +160,8 @@ inline fn init_radio(session_allocator: Allocator, comptime already_locked: bool
         const cs = microzig.interrupt.enter_critical_section();
         defer cs.leave();
 
+        if (comptime @import("lp_companion_config.zig").enabled)
+            @import("lp_companion_hp.zig").require_hp_owned_lp_access();
         if (compatibility.chip == .esp32_c6) clocks_c6.set_radio_calibrating(true);
         enable_wifi_power_domain_and_init_clocks();
         // phy_mem_init(); // only sets some global variable on esp32c3

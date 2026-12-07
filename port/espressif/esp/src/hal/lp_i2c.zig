@@ -6,6 +6,8 @@ const microzig = @import("microzig");
 const io = @import("lp_io.zig");
 const p = microzig.chip.peripherals;
 const i = p.LP_I2C0;
+const companion = @import("lp_companion_config.zig");
+const CycleStart = if (companion.enabled) u32 else void;
 pub const Error = error{ InvalidTiming, InvalidLength, Nack, ArbitrationLost, Timeout, Fifo };
 pub const Config = struct {
     source_hz: u32,
@@ -16,6 +18,17 @@ pub const Config = struct {
 };
 
 pub fn apply(config: Config) Error!void {
+    if (comptime companion.enabled) @compileError("ESP32-C6 LP companion owns I2C configuration");
+    return apply_impl(config);
+}
+
+pub fn apply_cold(config: Config) error{InvalidTiming}!void {
+    if (comptime !companion.enabled or companion.is_lp) @compileError("LP cold I2C setup is HP-only");
+    @import("lp_companion_hp.zig").require_cold_setup();
+    return apply_impl(config);
+}
+
+inline fn apply_impl(config: Config) error{InvalidTiming}!void {
     if (config.bus_hz == 0 or config.bus_hz > 400000) return error.InvalidTiming;
     const half = config.source_hz / config.bus_hz / 2;
     // LP has no HP PCR prescaler. Bound all 9-bit timings and 7-bit wait.
@@ -25,8 +38,9 @@ pub fn apply(config: Config) Error!void {
     const cs = microzig.interrupt.enter_critical_section();
     defer cs.leave();
     // SCL first, high before routing SDA, as in IDF lp_i2c_set_pin.
-    io.apply(7, .{ .function = .peripheral, .output = true, .open_drain = true, .initial_level = 1, .pull = if (config.internal_pullups) .up else .none });
-    io.apply(6, .{ .function = .peripheral, .output = true, .open_drain = true, .initial_level = 1, .pull = if (config.internal_pullups) .up else .none });
+    const apply_pad = if (companion.enabled) io.apply_cold else io.apply;
+    apply_pad(7, .{ .function = .peripheral, .output = true, .open_drain = true, .initial_level = 1, .pull = if (config.internal_pullups) .up else .none });
+    apply_pad(6, .{ .function = .peripheral, .output = true, .open_drain = true, .initial_level = 1, .pull = if (config.internal_pullups) .up else .none });
     p.LP_PERI.CLK_EN.modify(.{ .LP_EXT_I2C_CK_EN = 1 });
     p.LP_PERI.RESET_EN.modify(.{ .LP_EXT_I2C_RESET_EN = 1 });
     p.LP_PERI.RESET_EN.modify(.{ .LP_EXT_I2C_RESET_EN = 0 });
@@ -73,26 +87,36 @@ pub fn probe(address: u7, poll_limit: u32) Error!void {
 
 /// One START/address/data/STOP transaction, up to 15 data bytes (16-byte FIFO).
 pub fn write(address: u7, data: []const u8, poll_limit: u32) Error!void {
+    if (comptime companion.enabled and (!companion.is_lp or !companion.descriptor.i2c))
+        @compileError("ESP32-C6 LP I2C transfers require the LP I2C descriptor");
     if (data.len > 15) return error.InvalidLength;
+    if (companion.enabled and poll_limit >= 0x80000000) return error.Timeout;
     const cs = microzig.interrupt.enter_critical_section();
     defer cs.leave();
-    try prepare(poll_limit);
+    if (comptime companion.enabled) @import("lp_companion_lp.zig").require_running();
+    const start = if (companion.enabled) microzig.hal.lp_companion.cycles() else {};
+    try prepare(poll_limit, start);
     errdefer reset();
     i.I2C_DATA.write(.{ .I2C_FIFO_RDATA = @as(u8, address) << 1 });
     for (data) |byte| i.I2C_DATA.write(.{ .I2C_FIFO_RDATA = byte });
     command(0, .{ .opcode = .restart });
     command(1, .{ .opcode = .write, .byte_count = @intCast(data.len + 1), .ack_check = true });
     command(2, .{ .opcode = .stop });
-    try execute(poll_limit);
+    try execute(poll_limit, start);
 }
 
 /// One START/address/read/STOP transaction, 1–16 bytes, last byte NACKed.
 /// Combined write/read with a repeated START is not implemented.
 pub fn read(address: u7, data: []u8, poll_limit: u32) Error!void {
+    if (comptime companion.enabled and (!companion.is_lp or !companion.descriptor.i2c))
+        @compileError("ESP32-C6 LP I2C transfers require the LP I2C descriptor");
     if (data.len == 0 or data.len > 16) return error.InvalidLength;
+    if (companion.enabled and poll_limit >= 0x80000000) return error.Timeout;
     const cs = microzig.interrupt.enter_critical_section();
     defer cs.leave();
-    try prepare(poll_limit);
+    if (comptime companion.enabled) @import("lp_companion_lp.zig").require_running();
+    const start = if (companion.enabled) microzig.hal.lp_companion.cycles() else {};
+    try prepare(poll_limit, start);
     errdefer reset();
     i.I2C_DATA.write(.{ .I2C_FIFO_RDATA = (@as(u8, address) << 1) | 1 });
     command(0, .{ .opcode = .restart });
@@ -105,7 +129,7 @@ pub fn read(address: u7, data: []u8, poll_limit: u32) Error!void {
         command(2, .{ .opcode = .read, .byte_count = 1, .ack_value = 1 });
         command(3, .{ .opcode = .stop });
     }
-    try execute(poll_limit);
+    try execute(poll_limit, start);
     if (i.I2C_SR.read().I2C_RXFIFO_CNT != data.len) return error.Fifo;
     for (data) |*byte| byte.* = i.I2C_DATA.read().I2C_FIFO_RDATA;
 }
@@ -114,12 +138,11 @@ fn reset() void {
     // TRM §29.4.4/29.11.1: reset SCL FSM after a failed transaction.
     i.I2C_CTR.modify(.{ .I2C_TRANS_START = 0, .I2C_FSM_RST = 1 });
 }
-fn prepare(poll_limit: u32) Error!void {
+fn prepare(poll_limit: u32, start: CycleStart) Error!void {
     reset();
     var left = poll_limit;
     while (i.I2C_CTR.read().I2C_FSM_RST != 0) {
-        if (left == 0) return error.Timeout;
-        left -= 1;
+        if (expired(&left, start)) return error.Timeout;
     }
     i.I2C_FIFO_CONF.modify(.{ .I2C_RX_FIFO_RST = 1, .I2C_TX_FIFO_RST = 1 });
     i.I2C_FIFO_CONF.modify(.{ .I2C_RX_FIFO_RST = 0, .I2C_TX_FIFO_RST = 0 });
@@ -130,21 +153,21 @@ fn prepare(poll_limit: u32) Error!void {
 /// completion when the budget permits, but preserve the known NACK on expiry.
 /// Prior hardware observation: resetting during STOP can leave a completion
 /// that skips the next address (TXFIFO_CNT=1). execute rejects that completion.
-fn finish_nack(poll_limit: u32) Error {
+fn finish_nack(poll_limit: u32, start: CycleStart) Error {
     var left = poll_limit;
     while (i.I2C_INT_RAW.read().I2C_TRANS_COMPLETE_INT_RAW == 0) {
-        if (left == 0) return error.Nack;
-        left -= 1;
+        if (expired(&left, start)) return error.Nack;
     }
     return error.Nack;
 }
-fn execute(poll_limit: u32) Error!void {
+fn execute(poll_limit: u32, start: CycleStart) Error!void {
+    if (companion.enabled and microzig.hal.lp_companion.cycles() -% start >= poll_limit) return error.Timeout;
     i.I2C_CTR.modify(.{ .I2C_CONF_UPGATE = 1 });
     i.I2C_CTR.modify(.{ .I2C_TRANS_START = 1 });
     var left = poll_limit;
     while (true) {
         const status = i.I2C_INT_RAW.read();
-        if (status.I2C_NACK_INT_RAW != 0) return finish_nack(left);
+        if (status.I2C_NACK_INT_RAW != 0) return finish_nack(left, start);
         if (status.I2C_ARBITRATION_LOST_INT_RAW != 0) return error.ArbitrationLost;
         if (status.I2C_TIME_OUT_INT_RAW != 0 or status.I2C_SCL_ST_TO_INT_RAW != 0 or status.I2C_SCL_MAIN_ST_TO_INT_RAW != 0) return error.Timeout;
         if (status.I2C_TXFIFO_OVF_INT_RAW != 0 or status.I2C_RXFIFO_OVF_INT_RAW != 0 or status.I2C_MST_TXFIFO_UDF_INT_RAW != 0 or status.I2C_RXFIFO_UDF_INT_RAW != 0) return error.Fifo;
@@ -154,7 +177,24 @@ fn execute(poll_limit: u32) Error!void {
             if (i.I2C_SR.read().I2C_TXFIFO_CNT != 0) return error.Fifo;
             return;
         }
-        if (left == 0) return error.Timeout;
-        left -= 1;
+        if (expired(&left, start)) return error.Timeout;
     }
 }
+
+inline fn expired(left: *u32, start: CycleStart) bool {
+    if (comptime companion.enabled) return microzig.hal.lp_companion.cycles() -% start >= left.*;
+    if (left.* == 0) return true;
+    left.* -= 1;
+    return false;
+}
+
+const impl = @This();
+
+pub const CompanionApi = struct {
+    pub const Error = impl.Error;
+    pub const Config = impl.Config;
+    pub const apply = impl.apply;
+    pub const probe = impl.probe;
+    pub const write = impl.write;
+    pub const read = impl.read;
+};

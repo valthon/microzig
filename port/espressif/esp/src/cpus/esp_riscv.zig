@@ -16,6 +16,8 @@ const chip_specific = switch (cpu_config.chip) {
 };
 
 const interrupt_stack_options = microzig.options.cpu.interrupt_stack;
+const root = @import("root");
+const lp_companion_enabled = @hasDecl(root, "lp_deep_companion") and root.lp_deep_companion;
 
 pub const CPU_Options = struct {
     /// If not enabled, interrupts will use same stack. Otherwise, the
@@ -254,10 +256,18 @@ pub const startup_logic = struct {
 
     fn _start_c() callconv(.c) noreturn {
         interrupt.disable_interrupts();
+        if (comptime lp_companion_enabled and @hasDecl(root, "lp_companion_bench_watchdog") and root.lp_companion_bench_watchdog)
+            lp_companion_bench_arm_watchdog();
 
         switch (cpu_config.boot_mode) {
             .direct => microzig.utilities.initialize_system_memories(.all),
             .image => microzig.utilities.initialize_system_memories(.bss_only),
+        }
+
+        if (comptime lp_companion_enabled) {
+            if (cpu_config.chip != .esp32_c6 or cpu_config.boot_mode != .image or microzig.config.ram_image)
+                @compileError("ESP32-C6 LP companion requires a C6 flash image boot");
+            lp_companion_capture_boot();
         }
 
         init_interrupts();
@@ -339,7 +349,12 @@ fn _vector_table() align(256) linksection(".ram_vectors") callconv(.naked) void 
         var interrupt_c_stubs_asm: []const u8 = "";
 
         for (@typeInfo(InterruptOptions).@"struct".field_names) |field_name| {
-            const handler: InterruptHandler = @field(microzig.options.interrupts, field_name) orelse .{ .c = &unhandled };
+            const configured = @field(microzig.options.interrupts, field_name);
+            const handler: InterruptHandler = if (lp_companion_enabled and std.mem.eql(u8, field_name, "interrupt31")) companion_irq: {
+                if (configured != null)
+                    @compileError("ESP32-C6 LP companion reserves HP interrupt 31");
+                break :companion_irq .{ .c = &companion_hp_irq };
+            } else configured orelse .{ .c = &unhandled };
             switch (handler) {
                 .naked => |naked_handler| {
                     @export(naked_handler, .{
@@ -595,3 +610,11 @@ pub const csr = struct {
 
     pub const Csr = riscv32_common.csr.Csr;
 };
+
+extern fn lp_companion_bench_arm_watchdog() void;
+extern fn lp_companion_capture_boot() void;
+extern fn lp_companion_hp_irq(*TrapFrame) void;
+
+fn companion_hp_irq(frame: *TrapFrame) callconv(.c) void {
+    lp_companion_hp_irq(frame);
+}

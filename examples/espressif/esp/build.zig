@@ -492,6 +492,103 @@ pub fn build(b: *std.Build) void {
         mb.install_firmware(lp, .{ .format = .elf });
     }
 
+    const lp_refusals = b.step("test-lp-deep", "Check ESP32-C6 companion compile-time refusals");
+    test_step.dependOn(lp_refusals);
+    for (std.enums.values(LpDeepRefusal)) |refusal| {
+        const settings = b.addOptions();
+        settings.addOption(LpDeepRefusal, "refusal", refusal);
+        settings.addOption(bool, "hp_bench", refusal.hp_bench());
+        settings.addOption(bool, "lp", refusal == .local_irq or refusal == .lp_halt or refusal == .lp_i2c_probe);
+        const fw = mb.add_firmware(.{
+            .name = b.fmt("lp_deep_refuse_{s}", .{@tagName(refusal)}),
+            .target = switch (refusal) {
+                .direct_boot => mb.ports.esp.chips.esp32_c6_direct_boot,
+                .local_irq, .lp_halt, .lp_i2c_probe => mb.ports.esp.chips.esp32_c6_lp,
+                else => if (refusal.hp_bench()) mb.ports.esp.chips.esp32_c6_lp_bench else mb.ports.esp.chips.esp32_c6,
+            },
+            .optimize = .ReleaseSmall,
+            .root_source_file = b.path("src/lp_deep_refusals.zig"),
+        });
+        fw.exe.root_module.addOptions("lp_deep_refusal", settings);
+        // A ROM extern resolves only when the fixture emits a linked ELF.
+        switch (refusal) {
+            .bench_rom_cpu, .bench_rom_system => _ = fw.exe.getEmittedBin(),
+            else => {},
+        }
+        fw.exe.expect_errors = .{ .contains = switch (refusal) {
+            .overlap => "ESP32-C6 LP companion pads overlap",
+            .missing_descriptor => "ESP32-C6 LP companion requires a descriptor",
+            .direct_boot => "ESP32-C6 LP companion requires a C6 flash image boot",
+            .manual_ext1 => "ESP32-C6 LP companion requires startup EXT1 hold release",
+            .legacy_config => "expected type 'hal.sleep_c6.CompanionConfig', found 'hal.sleep_c6.Config'",
+            .light_sleep => "ESP32-C6 LP companion does not support HP light sleep",
+            .raw_load => "ESP32-C6 LP companion startup owns image loading",
+            .mailbox => "ESP32-C6 LP companion requires directional mailbox access",
+            .local_irq => "ESP32-C6 LP companion service owns local IRQ delivery",
+            .lp_halt => "ESP32-C6 LP companion uses guarded interrupt wait or PMU sleep",
+            .lp_i2c_probe => "ESP32-C6 LP I2C transfers require the LP I2C descriptor",
+            .bench_watchdog_disable => "companion bench must preserve its RTC watchdog deadline",
+            .bench_app_restart => "companion bench must use reset_companion_bench",
+            .bench_raw_sleep => "companion bench must use enter_companion_bench_deep_sleep",
+            .bench_sleep_request => "'request_sleep' is not marked 'pub'",
+            .bench_rom_cpu => "undefined symbol: esp_rom_software_reset_cpu",
+            .bench_rom_system => "undefined symbol: esp_rom_software_reset_system",
+        } };
+        lp_refusals.dependOn(&fw.exe.step);
+    }
+
+    const lp_journal_tests = b.addTest(.{ .root_module = b.createModule(.{
+        .root_source_file = b.path("src/lp_bench_journal.zig"),
+        .target = b.graph.host,
+    }) });
+    test_step.dependOn(&b.addRunArtifact(lp_journal_tests).step);
+
+    const lp_entry_check = b.addExecutable(.{
+        .name = "check-lp-companion-entry",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/check_lp_companion_entry.zig"),
+            .target = b.graph.host,
+        }),
+    });
+    test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = lp_entry_check.root_module })).step);
+
+    // Cover both wait paths even when the host tests run in Debug.
+    for ([_]LpDeepVariant{ .timer_irq, .timer_pmu }) |variant| {
+        const fixture_settings = b.addOptions();
+        fixture_settings.addOption(LpDeepVariant, "variant", variant);
+        const name = b.fmt("esp32_c6_lp_entry_fixture_{s}", .{@tagName(variant)});
+        const lp_entry_fixture = add_lp_companion(b, mb, name, .ReleaseSmall, fixture_settings);
+        const check_fixture = b.addRunArtifact(lp_entry_check);
+        check_fixture.addFileArg(lp_entry_fixture.exe.getEmittedBin());
+        test_step.dependOn(&check_fixture.step);
+    }
+
+    var includes_companion = false;
+    for (std.enums.values(LpDeepVariant)) |variant| {
+        const name = b.fmt("selftest_lp_deep_{s}", .{@tagName(variant)});
+        if (maybe_example) |selected| {
+            if (std.mem.indexOf(u8, name, selected) == null) continue;
+        }
+        includes_companion = true;
+        const settings = b.addOptions();
+        settings.addOption(LpDeepVariant, "variant", variant);
+        // The LP UART PMU Debug image overlaps the reserved LP stack.
+        // Optimize that LP image while keeping safety checks and the HP image in Debug.
+        const lp_optimize: std.builtin.OptimizeMode = if (variant == .uart_pmu and optimize == .debug) .safe else optimize;
+        const lp = add_lp_companion(b, mb, b.fmt("esp32_c6_lp_deep_{s}", .{@tagName(variant)}), lp_optimize, settings);
+        const check_entry = b.addRunArtifact(lp_entry_check);
+        check_entry.addFileArg(lp.exe.getEmittedBin());
+        if (variant == .stop_faulted) check_entry.addArg("--check-injected-trap");
+        b.getInstallStep().dependOn(&check_entry.step);
+        mb.install_firmware(lp, .{});
+        mb.install_firmware(lp, .{ .format = .elf });
+
+        const hp = add_hp_companion(b, mb, b.fmt("esp32_c6_{s}", .{name}), optimize, settings, lp);
+        mb.install_firmware(hp, .{});
+        mb.install_firmware(hp, .{ .format = .elf });
+    }
+    if (includes_companion) b.getInstallStep().dependOn(lp_refusals);
+
     const h2_ble_link = b.step("test-h2-ble-link", "Link the ESP32-H2 HCI and SMP self-tests");
     test_step.dependOn(h2_ble_link);
 
@@ -1194,6 +1291,44 @@ const Example = struct {
     chips: []const Chip = &.{ .esp32_c3, .esp32_c6 },
 };
 
+fn add_lp_companion(
+    b: *std.Build,
+    mb: *MicroBuild,
+    name: []const u8,
+    optimize: std.builtin.OptimizeMode,
+    settings: *std.Build.Step.Options,
+) *MicroBuild.Firmware {
+    const lp = mb.add_firmware(.{
+        .name = name,
+        .target = mb.ports.esp.chips.esp32_c6_lp,
+        .optimize = optimize,
+        .root_source_file = b.path("src/lp_deep_companion.zig"),
+    });
+    // Error return traces cannot be reported through the retained fault record.
+    lp.exe.root_module.error_tracing = false;
+    lp.exe.root_module.addOptions("lp_deep_options", settings);
+    return lp;
+}
+
+fn add_hp_companion(
+    b: *std.Build,
+    mb: *MicroBuild,
+    name: []const u8,
+    optimize: std.builtin.OptimizeMode,
+    settings: *std.Build.Step.Options,
+    lp: *MicroBuild.Firmware,
+) *MicroBuild.Firmware {
+    const hp = mb.add_firmware(.{
+        .name = name,
+        .target = mb.ports.esp.chips.esp32_c6_lp_bench,
+        .optimize = optimize,
+        .root_source_file = b.path("src/selftest_lp_deep.zig"),
+    });
+    hp.exe.root_module.addOptions("lp_deep_options", settings);
+    hp.exe.root_module.addAnonymousImport("lp_image", .{ .root_source_file = lp.get_emitted_bin(.binary) });
+    return hp;
+}
+
 fn add_ble_options(b: *std.Build, fw: *MicroBuild.Firmware, scan_seconds: u32, peer_name: []const u8) void {
     const options = b.addOptions();
     options.addOption(u32, "scan_seconds", scan_seconds);
@@ -1225,3 +1360,78 @@ fn parse_mac(text: []const u8) ?u48 {
 }
 
 const LpImage = enum { counter, timer, uart, i2c, irq, sleep };
+const LpDeepRefusal = enum {
+    overlap,
+    missing_descriptor,
+    direct_boot,
+    manual_ext1,
+    legacy_config,
+    light_sleep,
+    raw_load,
+    mailbox,
+    local_irq,
+    lp_halt,
+    lp_i2c_probe,
+    bench_watchdog_disable,
+    bench_app_restart,
+    bench_raw_sleep,
+    bench_sleep_request,
+    bench_rom_cpu,
+    bench_rom_system,
+
+    pub fn hp_bench(self: LpDeepRefusal) bool {
+        return switch (self) {
+            .bench_watchdog_disable, .bench_app_restart, .bench_raw_sleep, .bench_sleep_request, .bench_rom_cpu, .bench_rom_system => true,
+            else => false,
+        };
+    }
+};
+const LpDeepVariant = enum(u6) {
+    timer_irq,
+    timer_pmu,
+    // Preserve the retained journal tags of the remaining images.
+    result_before_request = 3,
+    result_at_request,
+    trap_before_check,
+    trap_after_check,
+    independent_wake,
+    uart_irq,
+    uart_pmu,
+    uart_calibration_timeout = 11,
+    ocode_snapshot_timeout,
+    gpio,
+    pulse,
+    i2c,
+    trap,
+    panic,
+    safety_panic,
+    unhandled_irq,
+    unowned_source,
+    fault_before_deadline,
+    fault_after_deadline,
+    hp_irq_awake_both,
+    hp_irq_awake_masked,
+    hp_irq_attach_both,
+    hp_irq_attach_masked,
+    hp_irq_rollback_both,
+    hp_irq_rollback_masked,
+    lp_irq_kick,
+    lp_irq_uart,
+    lp_irq_gpio,
+    lp_irq_timer,
+    debug_irq_attached,
+    debug_pmu_attached,
+    debug_attached,
+    debug_detached,
+    attach,
+    mismatch,
+    stop_interrupted,
+    power_cycle,
+    stop_running,
+    stop_waiting,
+    stop_pmu,
+    stop_pmu_race,
+    stop_pmu_race_wake,
+    stop_faulted,
+    recovery_canary,
+};

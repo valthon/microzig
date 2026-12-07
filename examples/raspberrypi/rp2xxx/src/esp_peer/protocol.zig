@@ -2,9 +2,21 @@
 const std = @import("std");
 pub const Mode = enum { idle, uart, spi, i2s, rmt, parl, lpuart, i2c };
 pub const Bank = enum { c3, c6 };
+pub const LpStimulus = enum { gpio, pulse, i2c, lp_irq_uart, lp_irq_gpio };
+
 pub const Command = union(enum) {
-    mode: struct { mode: Mode, bank: Bank },
+    mode: struct { mode: Mode, bank: Bank, acknowledgement: ?[32]u8 = null },
     status,
+    lp_status: ?[32]u8,
+    lp_start,
+    lp_trial: [32]u8,
+    lp_wake,
+    lp_closed_match,
+    lp_match,
+    lp_ext1,
+    lp_boundary,
+    lp_arm: LpStimulus,
+    lp_fire: u8,
     reset,
     boot,
 };
@@ -15,10 +27,35 @@ pub fn parse(line: []const u8) error{InvalidCommand}!Command {
         const mode = std.meta.stringToEnum(Mode, words.next() orelse return error.InvalidCommand) orelse return error.InvalidCommand;
         const bank = std.meta.stringToEnum(Bank, words.next() orelse return error.InvalidCommand) orelse return error.InvalidCommand;
         if (bank == .c3 and (mode == .parl or mode == .lpuart or mode == .i2c)) return error.InvalidCommand;
-        break :blk .{ .mode = .{ .mode = mode, .bank = bank } };
-    } else if (std.mem.eql(u8, verb, "status")) .status else if (std.mem.eql(u8, verb, "reset")) .reset else if (std.mem.eql(u8, verb, "boot")) .boot else return error.InvalidCommand;
+        const ack = if (words.next()) |word| try parse_id(word) else null;
+        if (ack != null and (mode != .idle or bank != .c6)) return error.InvalidCommand;
+        break :blk .{ .mode = .{ .mode = mode, .bank = bank, .acknowledgement = ack } };
+    } else if (std.mem.eql(u8, verb, "lp_arm"))
+        .{ .lp_arm = std.meta.stringToEnum(LpStimulus, words.next() orelse return error.InvalidCommand) orelse return error.InvalidCommand }
+    else if (std.mem.eql(u8, verb, "lp_fire")) blk: {
+        const ordinal = words.next() orelse return error.InvalidCommand;
+        if (ordinal.len != 1 or (ordinal[0] != '1' and ordinal[0] != '2')) return error.InvalidCommand;
+        break :blk .{ .lp_fire = ordinal[0] - '0' };
+    } else if (std.mem.eql(u8, verb, "lp_trial")) .{
+        .lp_trial = try parse_id(words.next() orelse return error.InvalidCommand),
+    } else if (std.mem.eql(u8, verb, "lp_status")) .{
+        .lp_status = if (words.next()) |word| try parse_id(word) else null,
+    } else blk: {
+        inline for (.{ .status, .lp_start, .lp_wake, .lp_closed_match, .lp_match, .lp_ext1, .lp_boundary, .reset, .boot }) |tag| {
+            if (std.mem.eql(u8, verb, @tagName(tag))) break :blk @unionInit(Command, @tagName(tag), {});
+        }
+        return error.InvalidCommand;
+    };
     if (words.next() != null) return error.InvalidCommand;
     return cmd;
+}
+
+fn parse_id(id: []const u8) error{InvalidCommand}![32]u8 {
+    if (id.len != 32) return error.InvalidCommand;
+    for (id) |byte| {
+        if (!std.ascii.isDigit(byte) and (byte < 'a' or byte > 'f')) return error.InvalidCommand;
+    }
+    return id[0..32].*;
 }
 pub const UART_Phase = struct {
     phase: enum { p0, p1, p2 } = .p0,
@@ -151,6 +188,12 @@ test "strict command grammar and bank availability" {
     const t = std.testing;
     try t.expectEqual(Mode.spi, (try parse("mode spi c3\r")).mode.mode);
     try t.expectEqual(Command.status, try parse("status"));
+    try t.expectEqual(Command.lp_wake, try parse("lp_wake"));
+    try t.expectEqual(Command.lp_closed_match, try parse("lp_closed_match"));
+    try t.expectEqual(Command.lp_match, try parse("lp_match"));
+    try t.expectEqual(Command.lp_ext1, try parse("lp_ext1"));
+    try t.expectEqual(Command.lp_boundary, try parse("lp_boundary"));
+    try t.expectError(error.InvalidCommand, parse("lp_wake extra"));
     for ([_][]const u8{ "", "status extra", "mode spi", "mode spi c3 extra", "mode bad c6", "mode parl c3", "reset now" }) |line|
         try t.expectError(error.InvalidCommand, parse(line));
 }
@@ -217,4 +260,21 @@ test "clock meter detects common-mode 10 percent clock errors" {
     try std.testing.expectEqual(@as(u64, 4800), nominal);
     try std.testing.expect(clock_pass(@intCast(150_000_000 * @as(u64, 32) / nominal), 1_000_000));
     try std.testing.expect(!clock_pass(@intCast(150_000_000 * @as(u64, 32) / meter_cycles((4364 - 98) / 2)), 1_000_000));
+}
+
+test "paired status and trial ID command" {
+    const id = "0123456789abcdef0123456789abcdef";
+    try std.testing.expectEqual(Command{ .lp_trial = id.* }, try parse("lp_trial " ++ id));
+    try std.testing.expectEqual(Command{ .lp_status = null }, try parse("lp_status"));
+    try std.testing.expectEqual(Command{ .lp_status = id.* }, try parse("lp_status " ++ id));
+    try std.testing.expectEqual(Command{ .mode = .{ .mode = .idle, .bank = .c6, .acknowledgement = id.* } }, try parse("mode idle c6 " ++ id));
+    try std.testing.expectEqual(Command.lp_start, try parse("lp_start"));
+    try std.testing.expectEqual(Command{ .lp_arm = .pulse }, try parse("lp_arm pulse"));
+    try std.testing.expectEqual(Command{ .lp_fire = 2 }, try parse("lp_fire 2"));
+    try std.testing.expectError(error.InvalidCommand, parse("lp_arm uart"));
+    try std.testing.expectError(error.InvalidCommand, parse("lp_fire 0"));
+    try std.testing.expectError(error.InvalidCommand, parse("lp_fire 3"));
+    try std.testing.expectError(error.InvalidCommand, parse("lp_trial"));
+    try std.testing.expectError(error.InvalidCommand, parse("lp_trial " ++ id ++ " extra"));
+    try std.testing.expectError(error.InvalidCommand, parse("lp_trial 0123456789abcdef0123456789abcdeF"));
 }

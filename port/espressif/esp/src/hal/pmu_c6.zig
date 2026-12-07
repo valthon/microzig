@@ -11,6 +11,8 @@ pub const idf_reference = @import("pmu_c6_idf.zig");
 /// SRAM, not MMIO. LP firmware/loaders must leave these 16 bytes alone.
 pub const milestone_address = 0x5000_3fe0;
 pub inline fn milestone(byte: u8, address: usize) void {
+    // Companion startup may be inspecting an unknown retained image.
+    if (comptime @hasDecl(microzig, "options") and @import("lp_companion_config.zig").enabled) return;
     const record: *volatile [4]u32 = @ptrFromInt(milestone_address);
     record[1] = @intCast(address);
     record[0] = byte;
@@ -311,6 +313,60 @@ pub fn init_plan(cal: Calibration) Plan {
 
 pub const SleepDomains = idf_reference.SleepDomains;
 
+fn lp_policy_mask(r: Row) u32 {
+    if (r.reg == @as(@TypeOf(r.reg), @ptrCast(&pmu.SLP_WAKEUP_CNTL3))) {
+        const bits: @TypeOf(pmu.SLP_WAKEUP_CNTL3.read()) = @bitCast(@as(u32, 0));
+        var mask = bits;
+        mask.LP_MIN_SLP_VAL = 0xff;
+        return @bitCast(mask);
+    }
+    if (r.reg == @as(@TypeOf(r.reg), @ptrCast(&pmu.SLP_WAKEUP_CNTL5))) {
+        var mask: @TypeOf(pmu.SLP_WAKEUP_CNTL5.read()) = @bitCast(@as(u32, 0));
+        mask.LP_ANA_WAIT_TARGET = 0xff;
+        return @bitCast(mask);
+    }
+    if (std.mem.startsWith(u8, r.name, "LP_SLEEP_") or
+        std.mem.startsWith(u8, r.name, "HP_SLEEP_LP_") or
+        std.mem.eql(u8, r.name, "POWER_PD_LPPERI_CNTL") or
+        std.mem.eql(u8, r.name, "POWER_WAIT_TIMER1")) return 0xffffffff;
+    return 0;
+}
+
+pub fn apply_companion_row(r: Row, comptime lp: bool) void {
+    const lp_mask = lp_policy_mask(r);
+    const mask = r.mask & (if (lp) lp_mask else ~lp_mask);
+    if (mask == 0) return;
+    r.reg.write_raw(if (mask == 0xffffffff) r.value else (r.reg.raw & ~mask) | (r.value & mask));
+}
+
+pub fn validate_companion_clock(periods: @import("clocks/sleep_c6.zig").Periods) error{UnsupportedClock}!void {
+    _ = try sleep_plan_for_clock(Calibration.read(), periods, true, false, .{ .lp_core = true });
+}
+
+pub fn apply_companion_cold(periods: @import("clocks/sleep_c6.zig").Periods, power_on: bool) error{ UnsupportedClock, Timeout }!void {
+    @import("lp_companion_hp.zig").require_cold_setup();
+    const cal = Calibration.read();
+    const xtal32k = p.LP_CLKRST.LP_CLK_CONF.read().SLOW_CLK_SEL == 1;
+    const deep = try sleep_plan_for_clock(cal, periods, true, false, .{ .lp_core = true, .slow_source = @intFromBool(xtal32k) });
+    // Apply the normal defaults in order before installing the companion's
+    // retained LP sleep policy. No LP client has started yet.
+    init_plan(cal).apply(0x30);
+    // IDF v6.1.1 pmu_init.c:216–231 applies o-code after both power
+    // tables and the force defaults, before installing a sleep policy.
+    if (power_on) try @import("pmu_analog_c6.zig").ocode_init(periods.slow);
+    for (deep.rows[0..deep.len]) |r| {
+        if (!std.mem.eql(u8, r.name, "LP_SLEEP_LP_DIG_POWER") and
+            !std.mem.eql(u8, r.name, "LP_SLEEP_BIAS") and
+            !std.mem.eql(u8, r.name, "LP_SLEEP_LP_REGULATOR0")) apply_companion_row(r, true);
+    }
+    // IDF v6.1.1 pmu_param.c:352–366 and pmu_sleep.c:283–334:
+    // retain LP memory and peripherals, with RC_FAST active in LP sleep.
+    pmu.LP_SLEEP_LP_DIG_POWER.write(.{ .LP_SLEEP_LP_MEM_DSLP = 0, .LP_SLEEP_PD_LP_PERI_PD_EN = 0 });
+    pmu.LP_SLEEP_BIAS.modify(.{ .LP_SLEEP_XPD_BIAS = 1, .LP_SLEEP_DBG_ATTEN = 0, .LP_SLEEP_PD_CUR = 0, .SLEEP = 0 });
+    pmu.LP_SLEEP_LP_REGULATOR0.modify(.{ .LP_SLEEP_LP_REGULATOR_SLP_XPD = 0, .LP_SLEEP_LP_REGULATOR_XPD = 1, .LP_SLEEP_LP_REGULATOR_DBIAS = cal.lp });
+    p.LP_CLKRST.LP_CLK_EN.modify(.{ .FAST_ORI_GATE = 1 });
+}
+
 pub fn sleep_plan(cal: Calibration, periods: @import("clocks/sleep_c6.zig").Periods, deep: bool, domains: SleepDomains) error{UnsupportedClock}!Plan {
     return sleep_plan_for_clock(cal, periods, deep, p.LP_CLKRST.LP_CLK_CONF.read().FAST_CLK_SEL != 0, domains);
 }
@@ -351,7 +407,8 @@ pub fn sleep_plan_for_clock(cal: Calibration, periods: @import("clocks/sleep_c6.
     // pmu_sleep.c:244–279,308–326; pmu_param.h:349–399.
     // XTAL-kept light sleep selects active biases, not the 0.6/0.7 V codes.
     plan.modify(pmu, "HP_SLEEP_BIAS", .{ .HP_SLEEP_DBG_ATTEN = @as(u4, 0), .HP_SLEEP_PD_CUR = @intFromBool(!keep_xtal), .SLEEP = @intFromBool(!keep_xtal) }, idf_reference.sleep_word("HP_SLEEP_BIAS", cal.idf, periods.slow, periods.fast, deep, domains).value);
-    plan.modify(pmu, "HP_SLEEP_HP_REGULATOR0", .{ .HP_SLEEP_HP_REGULATOR_XPD = @intFromBool(!deep), .HP_SLEEP_HP_REGULATOR_DBIAS = if (!deep and keep_fast) cal.hp else if (deep) @as(u5, 0) else @as(u5, 1) }, idf_reference.sleep_word("HP_SLEEP_HP_REGULATOR0", cal.idf, periods.slow, periods.fast, deep, domains).value);
+    const companion_bias = comptime @hasDecl(microzig, "options") and @import("lp_companion_config.zig").enabled;
+    plan.modify(pmu, "HP_SLEEP_HP_REGULATOR0", .{ .HP_SLEEP_HP_REGULATOR_XPD = @intFromBool(!deep), .HP_SLEEP_HP_REGULATOR_DBIAS = if (companion_bias or (!deep and keep_fast)) cal.hp else if (deep) @as(u5, 0) else @as(u5, 1) }, idf_reference.sleep_word("HP_SLEEP_HP_REGULATOR0", cal.idf, periods.slow, periods.fast, deep, domains).value);
     plan.add(row(pmu, "HP_SLEEP_HP_REGULATOR1", .{ .HP_SLEEP_HP_REGULATOR_DRV_B = 0 }, 0, false));
     plan.modify(pmu, "LP_SLEEP_BIAS", .{ .LP_SLEEP_DBG_ATTEN = if (deep) cal.deep_dbg else @as(u4, 0), .LP_SLEEP_PD_CUR = @intFromBool(!keep_xtal), .SLEEP = @intFromBool(!keep_xtal) }, idf_reference.sleep_word("LP_SLEEP_BIAS", cal.idf, periods.slow, periods.fast, deep, domains).value);
     plan.modify(pmu, "LP_SLEEP_LP_REGULATOR0", .{ .LP_SLEEP_LP_REGULATOR_SLP_XPD = @as(u1, 0), .LP_SLEEP_LP_REGULATOR_XPD = @as(u1, 1), .LP_SLEEP_LP_REGULATOR_SLP_DBIAS = @as(u4, 0), .LP_SLEEP_LP_REGULATOR_DBIAS = if (deep) cal.deep_lp else if (keep_fast) cal.lp else @as(u5, 12) }, idf_reference.sleep_word("LP_SLEEP_LP_REGULATOR0", cal.idf, periods.slow, periods.fast, deep, domains).value);
