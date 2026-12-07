@@ -72,9 +72,20 @@ pub fn build(b: *std.Build) void {
     add_abi(b, radio_tests.root_module);
     radio_tests.root_module.addCSourceFile(.{ .file = b.path("test/fatal.c") });
 
+    const sim_tests = b.addTest(.{
+        .name = "sim-radio-tests",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("test/sim_tests.zig"),
+            .target = b.graph.host,
+            .optimize = optimize,
+        }),
+    });
+    _ = add_test_microzig(b, sim_tests.root_module, b.graph.host, optimize);
+
     const test_step = b.step("test", "Run host tests");
     test_step.dependOn(&b.addRunArtifact(tests).step);
     test_step.dependOn(&b.addRunArtifact(radio_tests).step);
+    test_step.dependOn(&b.addRunArtifact(sim_tests).step);
 
     const check = b.step("check", "Link both Thread roles on Thumb and RV32");
     for ([_]std.Target.Query{
