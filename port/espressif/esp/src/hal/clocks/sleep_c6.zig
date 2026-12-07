@@ -8,6 +8,7 @@ const clocks = @import("esp32_c6.zig");
 const diag = @import("../pmu_c6.zig");
 const analog = @import("../pmu_analog_c6.zig");
 const rom = microzig.hal.rom.functions;
+const companion = @import("../lp_companion_config.zig");
 
 pub const Saved = struct {
     sys: @TypeOf(p.PCR.SYSCLK_CONF.read()),
@@ -84,6 +85,8 @@ pub fn calibrate() error{Timeout}!Periods {
     const to_hp = p.LP_CLKRST.CLK_TO_HP.read();
     const tick = p.PCR.CTRL_TICK_CONF.read();
     const target = p.PCR.CTRL_32K_CONF.read();
+    const config0 = if (companion.enabled) p.TIMG0.RTCCALICFG.read() else {};
+    const config2 = if (companion.enabled) p.TIMG0.RTCCALICFG2.read() else {};
     defer {
         diag.milestone(0x25, @intFromPtr(&p.LP_CLKRST.CLK_TO_HP));
         p.LP_CLKRST.CLK_TO_HP.write(to_hp);
@@ -91,6 +94,12 @@ pub fn calibrate() error{Timeout}!Periods {
         p.PCR.CTRL_TICK_CONF.write(tick);
         diag.milestone(0x29, @intFromPtr(&p.PCR.CTRL_32K_CONF));
         p.PCR.CTRL_32K_CONF.write(target);
+        if (comptime companion.enabled) {
+            p.TIMG0.RTCCALICFG2.write(config2);
+            var restored = config0;
+            restored.RTC_CALI_START = 0;
+            p.TIMG0.RTCCALICFG.write(restored);
+        }
     }
     // rtc_time.c:67–110: route the selected oscillator to calibration.
     diag.milestone(0x26, @intFromPtr(&p.LP_CLKRST.CLK_TO_HP));
@@ -109,7 +118,7 @@ pub fn calibrate() error{Timeout}!Periods {
     p.PCR.CTRL_TICK_CONF.modify(.{ .FOSC_TICK_NUM = 255, .TICK_ENABLE = @intFromBool(eco1) });
     const fast = try measure(1, if (eco1) 2048 >> 5 else 2048, eco1);
     // TRM §12.4.2.5: HP PMU waits count LP_FAST, not always RC_FAST.
-    const selected_fast = if (p.LP_CLKRST.LP_CLK_CONF.read().FAST_CLK_SEL == 0)
+    const selected_fast = if (companion.enabled or p.LP_CLKRST.LP_CLK_CONF.read().FAST_CLK_SEL == 0)
         fast
     else
         @as(u32, @intCast((@as(u64, 1_000_000) << 19) / (clocks.xtal_clk_freq / 2)));
@@ -140,7 +149,8 @@ fn measure(select: u2, cycles: u15, divided_fast: bool) error{Timeout}!u32 {
     diag.milestone(0x29, @intFromPtr(&t.RTCCALICFG));
     t.RTCCALICFG.modify(.{ .RTC_CALI_START = 1 });
     defer t.RTCCALICFG.modify(.{ .RTC_CALI_START = 0 });
-    for (0..4_000_000) |_| {
+    const polls = if (companion.enabled and companion.bench_has("force_calibration_timeout") and select == 1) @as(u32, 0) else 4_000_000;
+    for (0..polls) |_| {
         if (t.RTCCALICFG2.read().RTC_CALI_TIMEOUT != 0) return error.Timeout;
         if (t.RTCCALICFG.read().RTC_CALI_RDY != 0) {
             var xtal: u64 = t.RTCCALICFG1.read().RTC_CALI_VALUE;

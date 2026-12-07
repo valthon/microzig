@@ -6,6 +6,7 @@ const std = @import("std");
 const microzig = @import("microzig");
 const gpio = @import("gpio.zig");
 const system = @import("system.zig");
+const companion = @import("lp_companion_config.zig");
 const is_h2 = @import("compatibility.zig").chip == .esp32_h2;
 comptime {
     if (@import("compatibility.zig").chip == .esp32_c3) @compileError("ETM requires ESP32-C6 or ESP32-H2");
@@ -14,6 +15,9 @@ const ETM = microzig.chip.peripherals.SOC_ETM;
 const GPIO_SD = microzig.chip.peripherals.GPIO_SD;
 
 pub fn apply() void {
+    const guard = if (companion.enabled) microzig.interrupt.enter_critical_section() else {};
+    defer if (companion.enabled) guard.leave();
+    if (comptime companion.enabled) @import("lp_companion_hp.zig").require_hp_owned_lp_access();
     if (is_h2) {
         // ESP-IDF v6.1.1 hal/esp32h2/include/hal/etm_ll.h.
         const pcr = microzig.chip.peripherals.PCR;
@@ -42,6 +46,13 @@ pub const Action = enum(u8) { set = 1, clear = 9, toggle = 17 };
 /// Configure one of eight GPIO event sources. Pad input must be enabled.
 /// Disable any matrix channels consuming this source before rebinding it.
 pub fn gpio_event(comptime index: u3, pin: gpio.Pin, edge: Edge) Event {
+    const cs = if (companion.enabled) microzig.interrupt.enter_critical_section() else {};
+    defer if (companion.enabled) cs.leave();
+    if (comptime companion.enabled) {
+        const hp = @import("lp_companion_hp.zig");
+        hp.require_hp_owned_lp_access();
+        hp.require_pad_access(@backingInt(pin));
+    }
     const reg = &@field(GPIO_SD, std.fmt.comptimePrint("ETM_EVENT_CH{d}_CFG", .{index}));
     reg.modify(.{ .ETM_CH0_EVENT_EN = 0 });
     reg.write(.{ .ETM_CH0_EVENT_SEL = @backingInt(pin), .ETM_CH0_EVENT_EN = 1 });
@@ -56,6 +67,11 @@ pub fn gpio_task(comptime pin: u5, index: u3, action: Action, enabled: bool) Tas
     const reg = &@field(GPIO_SD, std.fmt.comptimePrint("ETM_TASK_P{d}_CFG", .{pin / 4}));
     const cs = microzig.interrupt.enter_critical_section();
     defer cs.leave();
+    if (comptime companion.enabled) {
+        const hp = @import("lp_companion_hp.zig");
+        hp.require_hp_owned_lp_access();
+        hp.require_pad_access(pin);
+    }
     var value = reg.read();
     @field(value, std.fmt.comptimePrint("ETM_TASK_GPIO{d}_EN", .{pin})) = @intFromBool(enabled);
     @field(value, std.fmt.comptimePrint("ETM_TASK_GPIO{d}_SEL", .{pin})) = index;
@@ -119,18 +135,32 @@ pub const Channel = enum(u6) {
     channel48 = 48,
     channel49 = 49,
 
+    // §11.4: event/task register pairs have an eight-byte stride.
+    const Registers = extern struct { event: @TypeOf(ETM.CH0_EVT_ID), task: @TypeOf(ETM.CH0_TASK_ID) };
+    const routes: *volatile [50]Registers = @ptrCast(&ETM.CH0_EVT_ID);
+
     /// Disables the route before replacing IDs. Call enable(true) to arm it.
     pub fn apply(self: Channel, event: Event, task: Task) error{InvalidId}!void {
-        if (@backingInt(event) == 0 or @backingInt(task) == 0) return error.InvalidId;
+        if (@backingInt(event) == 0 or @backingInt(task) == 0 or
+            (companion.enabled and task == .lp_cpu_wake)) return error.InvalidId;
+        const cs = if (companion.enabled) microzig.interrupt.enter_critical_section() else {};
+        defer if (companion.enabled) cs.leave();
+        if (comptime companion.enabled) @import("lp_companion_hp.zig").require_hp_owned_lp_access();
         self.enable(false);
-        // §11.4: event/task register pairs have an eight-byte stride.
-        const Registers = extern struct { event: @TypeOf(ETM.CH0_EVT_ID), task: @TypeOf(ETM.CH0_TASK_ID) };
-        const routes: *volatile [50]Registers = @ptrCast(&ETM.CH0_EVT_ID);
         routes[@backingInt(self)].event.write_raw(@backingInt(event));
         routes[@backingInt(self)].task.write_raw(@backingInt(task));
     }
 
     pub fn enable(self: Channel, enabled: bool) void {
+        const cs = if (companion.enabled) microzig.interrupt.enter_critical_section() else {};
+        defer if (companion.enabled) cs.leave();
+        if (comptime companion.enabled) {
+            @import("lp_companion_hp.zig").require_hp_owned_lp_access();
+            // Validate the actual route too. Enabling an existing channel
+            // need not have gone through apply() on this boot.
+            if (enabled and routes[@backingInt(self)].task.read().CH0_TASK_ID == @backingInt(Task.lp_cpu_wake))
+                @panic("ESP32-C6 LP companion does not permit ETM wake");
+        }
         const n = @backingInt(self);
         // SET/CLR are write-one commands (§11.3.5); never read-modify-write.
         const mask = @as(u32, 1) << @as(u5, @truncate(n));

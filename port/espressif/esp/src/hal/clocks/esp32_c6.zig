@@ -143,6 +143,8 @@ pub const Config = struct {
 /// need a live LP_FAST source when XTAL is powered down. Match IDF v6.0.2
 /// esp_system/port/soc/esp32c6/clk.c:55–56 and v5.5.1 rtc_clk.c:90–95,127–130.
 pub fn init_lp_fast() void {
+    if (comptime @import("../lp_companion_config.zig").enabled)
+        @import("../lp_companion_hp.zig").require_cold_setup();
     PMU.HP_SLEEP_LP_CK_POWER.modify(.{ .HP_SLEEP_XPD_FOSC_CLK = 1 });
     rom.functions.ets_delay_us(50);
     peripherals.LP_CLKRST.LP_CLK_CONF.modify(.{ .FAST_CLK_SEL = 0 });

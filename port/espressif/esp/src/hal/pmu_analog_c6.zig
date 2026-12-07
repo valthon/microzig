@@ -8,6 +8,7 @@ const microzig = @import("microzig");
 const p = microzig.chip.peripherals;
 const master = p.I2C_ANA_MST;
 const diagnostic = @import("pmu_c6.zig");
+const companion = @import("lp_companion_config.zig");
 pub const Error = error{Timeout};
 
 pub const Bus = struct {
@@ -149,11 +150,11 @@ pub fn calibrate_pll() Error!void {
     return error.Timeout;
 }
 
-/// pmu_init.c:222–225, ocode_init.c:20–97. Power-on only; eFuse encoding
+/// pmu_init.c:228–231, ocode_init.c:20–97. Power-on only; eFuse encoding
 /// version >=1 has a burned o-code. Unburned parts use bounded calibration.
 pub fn ocode_init(slow_period: u32) Error!void {
     const version = p.EFUSE.RD_MAC_SPI_SYS_3.raw;
-    if (((version >> 30) & 3) * 100 + ((version >> 27) & 7) >= 1) {
+    if (!force_ocode_timeout and ((version >> 30) & 3) * 100 + ((version >> 27) & 7) >= 1) {
         const bus = Bus.begin();
         defer bus.end();
         // efuse_ll.h:129–132, efuse_struct.h:670–673; lp_bias.h:53–59.
@@ -163,6 +164,7 @@ pub fn ocode_init(slow_period: u32) Error!void {
         return;
     }
     const clock = @import("clocks/sleep_c6.zig").Saved.capture();
+    if (comptime companion.enabled) companion.bench("before_ocode_clock_switch", .{});
     clock.to_xtal();
     diagnostic.milestone(0x17, @intFromPtr(&p.PMU.IMM_HP_CK_POWER));
     p.PMU.IMM_HP_CK_POWER.write(.{ .TIE_LOW_GLOBAL_BBPLL_ICG = 1 });
@@ -178,14 +180,25 @@ fn calibrate_ocode(period: u32) Error!void {
     try write_mask(0x61, 0, 1, 0);
     try write_mask(0x61, 0, 1, 1);
     const limit = @import("clocks/sleep_c6.zig").Periods.cycles(period, 10_000);
-    const timer = @import("lp_timer.zig");
+
     diagnostic.milestone(0x18, @intFromPtr(&p.LP_TIMER.UPDATE));
-    const start = timer.now();
+    const rtc = @import("lp_timer.zig");
+    const start = if (companion.enabled) try ocode_rtc_now() else rtc.now();
     // Bound the poll even if LP time is stopped.
     for (0..100_000) |_| {
         if ((try read_byte(0x61, 3)) & 9 == 9) return;
         diagnostic.milestone(0x18, @intFromPtr(&p.LP_TIMER.UPDATE));
-        if (timer.now() -% start >= limit) return error.Timeout;
+        const now = if (companion.enabled) try ocode_rtc_now() else rtc.now();
+        if (now -% start >= limit) return error.Timeout;
     }
     return error.Timeout;
+}
+
+const force_ocode_timeout = companion.enabled and companion.bench_has("on_ocode_snapshot_timeout");
+
+inline fn ocode_rtc_now() error{Timeout}!u48 {
+    return @import("lp_companion_rtc.zig").try_now(false, force_ocode_timeout) catch |err| {
+        companion.bench("on_ocode_snapshot_timeout", .{});
+        return err;
+    };
 }

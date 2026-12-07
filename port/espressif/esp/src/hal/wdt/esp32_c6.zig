@@ -8,6 +8,11 @@ const key = 0x50d83aa1;
 // C6 TRM v1.2 §15.6, register 15.9: SWD uses the common WDT key.
 const swd_key = key;
 
+inline fn guard_lp_watchdogs() void {
+    if (comptime @import("../lp_companion_config.zig").enabled)
+        @import("../lp_companion_hp.zig").require_hp_owned_lp_access();
+}
+
 pub const Rtc = struct {
     /// The default HAL init sequence calls this after clock/time initialization,
     /// before starting USB users, to recover USJ after RWDT core reset (0x09,
@@ -29,8 +34,11 @@ pub const Rtc = struct {
 
     /// RWDT uses RTC_SLOW_CLK directly and has no configuration-update latch.
     pub fn configure(stages: [4]RtcStage) void {
+        if (comptime @import("../lp_companion_config.zig").hp_bench)
+            @compileError("companion bench must preserve its RTC watchdog deadline");
         const cs = microzig.interrupt.enter_critical_section();
         defer cs.leave();
+        guard_lp_watchdogs();
         const protection = shared.unlock(&rtc.WPROTECT, key);
         defer protection.lock();
         shared.modify(&rtc.CONFIG0, .{ .WDT_EN = 0, .WDT_FLASHBOOT_MOD_EN = 0 });
@@ -57,14 +65,22 @@ pub const Rtc = struct {
     pub fn feed() void {
         const cs = microzig.interrupt.enter_critical_section();
         defer cs.leave();
+        guard_lp_watchdogs();
         const protection = shared.unlock(&rtc.WPROTECT, key);
         defer protection.lock();
         rtc.FEED.write(.{ .RTC_WDT_FEED = 1 });
     }
 
     pub fn disable() void {
+        disable_impl(false);
+    }
+
+    inline fn disable_impl(comptime startup: bool) void {
+        if (comptime @import("../lp_companion_config.zig").hp_bench)
+            @compileError("companion bench must preserve its RTC watchdog deadline");
         const cs = microzig.interrupt.enter_critical_section();
         defer cs.leave();
+        if (!startup) guard_lp_watchdogs();
         const protection = shared.unlock(&rtc.WPROTECT, key);
         defer protection.lock();
         rtc.CONFIG0.write_raw(0);
@@ -75,14 +91,20 @@ pub const Super = struct {
     pub fn feed() void {
         const cs = microzig.interrupt.enter_critical_section();
         defer cs.leave();
+        guard_lp_watchdogs();
         const protection = shared.unlock(&rtc.SWD_WPROTECT, swd_key);
         defer protection.lock();
         shared.modify(&rtc.SWD_CONFIG, .{ .SWD_FEED = 1 });
     }
 
     pub fn disable() void {
+        disable_impl(false);
+    }
+
+    inline fn disable_impl(comptime startup: bool) void {
         const cs = microzig.interrupt.enter_critical_section();
         defer cs.leave();
+        if (!startup) guard_lp_watchdogs();
         const protection = shared.unlock(&rtc.SWD_WPROTECT, swd_key);
         defer protection.lock();
         shared.modify(&rtc.SWD_CONFIG, .{ .SWD_DISABLE = 1 });
@@ -101,8 +123,10 @@ pub fn disable_at_boot() void {
         r.WDTCONFIG0.write_raw(0);
         shared.modify(&r.WDTCONFIG0, .{ .WDT_CONF_UPDATE_EN = 1 });
     }
-    Rtc.disable();
-    Super.disable();
+    if (comptime !@import("../lp_companion_config.zig").enabled) {
+        Rtc.disable();
+        Super.disable();
+    }
 }
 
 pub fn configure_main(group: timer.Group, use_xtal: bool, stages: [4]wdt.Stage) void {
@@ -122,4 +146,12 @@ pub fn configure_main(group: timer.Group, use_xtal: bool, stages: [4]wdt.Stage) 
         .WDT_FLASHBOOT_MOD_EN = 0,
         .WDT_PROCPU_RESET_EN = 1,
     });
+}
+
+/// Called only by classified companion startup while HP holds its critical section.
+pub fn disable_lp_at_startup() void {
+    @import("../lp_companion_hp.zig").require_watchdog_startup();
+    if (comptime !@import("../lp_companion_config.zig").hp_bench)
+        Rtc.disable_impl(true);
+    Super.disable_impl(true);
 }

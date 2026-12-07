@@ -20,6 +20,8 @@ const setup = @import("pmu_c6.zig");
 const sleep_clock = @import("clocks/sleep_c6.zig");
 const pmu_analog = @import("pmu_analog_c6.zig");
 const wdt = @import("wdt.zig");
+const companion = @import("lp_companion_config.zig");
+const companion_hp = @import("lp_companion_hp.zig");
 
 // First-sleep initialization is serialized by the enclosing critical section.
 // No application or LP firmware may subsequently reconfigure these PMU tables.
@@ -81,6 +83,18 @@ pub const Config = struct {
         if (self.trace) |trace| trace(step);
     }
 };
+pub const CompanionConfig = struct {
+    usb_policy: USB_Policy = .unchanged,
+    usb_reattach: usb.ReattachOptions = .{},
+    allow_usb_loss: bool = false,
+    /// Independent RTC-watchdog system-reset deadline in LP_SLOW_CLK ticks.
+    bench_reset_ticks: ?u48 = null,
+    trace: ?*const fn (Step) void = null,
+    diagnostics: ?*Diagnostics = null,
+    timer_ticks: ?u48 = null,
+    gpio: ?GPIO_Wake = null,
+    ext1: ?Ext1Wake = null,
+};
 pub const WakeCause = struct {
     timer: bool,
     gpio: bool,
@@ -98,7 +112,7 @@ pub const Diagnostics = struct {
 };
 pub const ResetReason = enum(u5) { deep_sleep = 5, _ };
 pub const BootCause = struct { reset: ResetReason, wake: WakeCause };
-pub const Error = error{
+const LegacyError = error{
     InvalidTimer,
     TimerExpired,
     InvalidPin,
@@ -113,6 +127,7 @@ pub const Error = error{
     UnexpectedWake,
     WatchdogActive,
 };
+pub const Error = if (companion.enabled) LegacyError || @import("lp_companion_hp.zig").Error else LegacyError;
 
 fn decode(raw: u32) WakeCause {
     return .{
@@ -132,6 +147,19 @@ fn decode(raw: u32) WakeCause {
 /// Reading the cause does not release pad holds or clear status. Default HAL
 /// startup calls release_ext1_holds_at_startup() before application code.
 pub fn wake_cause() BootCause {
+    if (comptime companion.enabled) {
+        const evidence = microzig.hal.lp_companion.boot();
+        const wake = evidence.cause;
+        return .{ .reset = @fromBackingInt(evidence.reset), .wake = .{
+            .timer = wake.timer,
+            .gpio = wake.gpio or wake.ext1,
+            .gpio_pins = wake.gpio_pins,
+            .uart0 = wake.uart0,
+            .uart1 = wake.uart1,
+            .lp_core = wake.software or wake.trap,
+            .raw = wake.raw,
+        } };
+    }
     const cs = microzig.interrupt.enter_critical_section();
     defer cs.leave();
     const reset: ResetReason = @fromBackingInt(@intCast(p.LP_CLKRST.RESET_CAUSE.read().RESET_CAUSE));
@@ -149,6 +177,7 @@ pub fn wake_cause() BootCause {
 /// of reset cause. With HAL_Options.release_ext1_holds_at_startup=false,
 /// call manually before reconfiguring retained wake pads. Serialize with LP users.
 pub fn release_ext1_holds_at_startup() void {
+    if (comptime companion.enabled) @compileError("ESP32-C6 LP companion startup owns EXT1 hold release");
     const cs = microzig.interrupt.enter_critical_section();
     defer cs.leave();
     const pins = aon.EXT_WAKEUP_CNTL.read().EXT_WAKEUP_SEL;
@@ -167,6 +196,7 @@ pub fn rtc_ticks() u48 {
 /// Pad settings and the clock gate are restored before return, also on error.
 /// IDF sleep_modes.c:2046–2060; TRM §§7.7,7.9,12.4.2.4.
 pub fn enter_light_sleep(config: Config) Error!WakeCause {
+    if (comptime companion.enabled) @compileError("ESP32-C6 LP companion does not support HP light sleep");
     return enter(config, false);
 }
 
@@ -179,8 +209,27 @@ pub fn enter_light_sleep(config: Config) Error!WakeCause {
 /// Default HAL startup releases these holds on reboot, before application code.
 /// Errors release holds and restore pad/clock settings here.
 /// IDF sleep_modes.c:2037–2081, sleep_gpio.c:188–201; TRM §§7.7,7.9,12.4.2.4.
-pub fn enter_deep_sleep(config: Config) Error!noreturn {
+pub fn enter_deep_sleep(config: if (companion.enabled) CompanionConfig else Config) Error!noreturn {
+    if (comptime companion.hp_bench)
+        @compileError("companion bench must use enter_companion_bench_deep_sleep");
+    if (comptime companion.enabled) return enter_companion(config);
     _ = try enter(config, true);
+    return error.UnexpectedWake;
+}
+
+pub fn enter_companion_bench_deep_sleep(config: CompanionConfig) Error!noreturn {
+    if (comptime !companion.hp_bench)
+        @compileError("enter_companion_bench_deep_sleep requires a C6 companion bench");
+    if (config.usb_policy != .unchanged) return error.InvalidWakeConfig;
+    return enter_companion(config);
+}
+
+inline fn enter_companion(config: CompanionConfig) Error!noreturn {
+    var legacy: Config = .{ .lp_core = true };
+    inline for (@typeInfo(CompanionConfig).@"struct".field_names) |name|
+        @field(legacy, name) = @field(config, name);
+    legacy.bench_recovery = config.bench_reset_ticks != null;
+    _ = try enter(legacy, true);
     return error.UnexpectedWake;
 }
 
@@ -201,16 +250,33 @@ fn enter(config: Config, deep: bool) Error!WakeCause {
         .{ .pins = @as(u8, 1) << @as(u3, @intCast(gpio.pin)), .levels = @as(u8, gpio.level) << @as(u3, @intCast(gpio.pin)) }
     else
         .{ .pins = 0, .levels = 0 };
+    const watchdog_only = comptime companion.enabled and companion.bench_has("watchdog_only");
     const sources: u31 = @as(u31, if (config.timer_ticks != null) 0x10 else 0) |
         @as(u31, if (ext1.pins != 0) 2 else 0) |
         @as(u31, if (config.uart0) 0x40 else 0) |
         @as(u31, if (config.uart1) 0x80 else 0) |
-        @as(u31, if (config.lp_core) 0x800 else 0);
-    if (sources == 0) return error.NoWakeSource;
-    if (config.bench_recovery and config.timer_ticks == null) return error.InvalidTimer;
+        @as(u31, if (watchdog_only) 0 else if (companion.enabled) 0x1800 else if (config.lp_core) 0x800 else 0);
+    if (watchdog_only) {
+        if (!deep or sources != 0 or config.bench_reset_ticks == null) return error.InvalidWakeConfig;
+    } else if (sources == 0) return error.NoWakeSource;
+    if (comptime !companion.enabled) {
+        if (config.bench_recovery and config.timer_ticks == null) return error.InvalidTimer;
+    }
 
     const cs = microzig.interrupt.enter_critical_section();
     defer cs.leave();
+    const companion_periods = if (companion.enabled) blk: {
+        if (ext1.pins & ~companion.descriptor.ext1 != 0) return error.ResourceOwned;
+        // The isolated bench trial leaves LP asleep without an armed
+        // detector until after this HP-only wake. Ordinary PMU companions
+        // cannot promise target-0 attribution if LP independently sleeps.
+        const timer_pmu_target0_test = comptime companion.bench_has("timer_pmu_target0_test") and
+            @import("root").lp_companion_bench.timer_pmu_target0_test;
+        if (companion.descriptor.pmu_sleep and config.timer_ticks != null and !timer_pmu_target0_test)
+            return error.InvalidWakeConfig;
+        break :blk try companion_hp.begin_sleep();
+    } else {};
+    defer if (companion.enabled) companion_hp.finish_sleep();
     if (analog.sleep_blocked()) return error.RadioActive;
     if (p.PCR.SYSCLK_CONF.read().SOC_CLK_SEL > 1) return error.UnsupportedClock;
     if ((config.uart0 and p.UART0.SLEEP_CONF2.read().WK_MODE_SEL != 0) or
@@ -225,39 +291,63 @@ fn enter(config: Config, deep: bool) Error!WakeCause {
     // Reject before regulator handoff or USB detachment. TRM §12.4.2.5.
     if ((deep or config.power_down_xtal) and p.LP_CLKRST.LP_CLK_CONF.read().FAST_CLK_SEL != 0)
         return error.UnsupportedClock;
-    if (config.bench_reset_ticks) |ticks| {
-        if (!config.bench_recovery or ticks == 0 or ticks >= config.timer_ticks.?) return error.InvalidTimer;
+    if (comptime companion.hp_bench) {
+        const ticks = config.bench_reset_ticks orelse return error.InvalidTimer;
+        if (ticks == 0 or ticks > 0xffff_ffff or (config.timer_ticks orelse 0) >= ticks)
+            return error.InvalidTimer;
+        try @import("wdt/companion_bench.zig").refresh_for_sleep(@intCast(ticks));
     }
-    const sleep_start = rtc_ticks();
+    if (config.bench_reset_ticks) |ticks| {
+        if (comptime companion.enabled) {
+            if (ticks == 0) return error.InvalidTimer;
+        } else {
+            if (!config.bench_recovery or ticks == 0 or ticks >= config.timer_ticks.?) return error.InvalidTimer;
+        }
+    }
+    const sleep_start = if (companion.enabled) try @import("lp_companion_rtc.zig").try_now(false, false) else rtc_ticks();
     const cal = setup.Calibration.read();
     var measured: ?sleep_clock.Periods = null;
-    if (!initialized) {
-        try pmu_analog.give_regulators_to_pmu();
+    if (!initialized and (!companion.enabled or companion_hp.boot().classification != .cold)) {
+        if (comptime !companion.enabled) try pmu_analog.give_regulators_to_pmu();
         const plan = setup.init_plan(cal);
-        plan.apply(0x30);
-        const periods = try sleep_clock.calibrate();
-        if (p.LP_CLKRST.RESET_CAUSE.read().RESET_CAUSE == 1)
-            try pmu_analog.ocode_init(periods.slow);
-        measured = periods;
+        if (comptime companion.enabled) {
+            for (plan.rows[0..plan.len]) |r| setup.apply_companion_row(r, false);
+        } else {
+            plan.apply(0x30);
+            const periods = try sleep_clock.calibrate();
+            if (p.LP_CLKRST.RESET_CAUSE.read().RESET_CAUSE == 1)
+                try pmu_analog.ocode_init(periods.slow);
+            measured = periods;
+        }
         initialized = true;
     }
-    const periods = measured orelse try sleep_clock.calibrate();
+    const periods = if (companion.enabled) companion_periods else measured orelse try sleep_clock.calibrate();
     // IDF timer_wakeup_prepare anchors the alarm to the API entry snapshot,
     // rather than adding the requested interval after PMU setup.
     const target = if (config.timer_ticks) |ticks| sleep_start +% ticks else null;
     const clock = sleep_clock.Saved.capture();
-    config.mark(.usb);
-    const detached = if (config.usb_policy == .disconnect_and_reenumerate) usb.Disconnect.begin(config.usb_reattach) else null;
+    if (comptime !watchdog_only) config.mark(.usb);
+    const detached = if (comptime companion.hp_bench or watchdog_only) null else if (config.usb_policy == .disconnect_and_reenumerate)
+        usb.Disconnect.begin(config.usb_reattach)
+    else
+        null;
     defer if (detached) |connection| {
         config.mark(.restore_usb);
         const reset = connection.finish();
         if (config.diagnostics) |d| d.usb_bus_reset = reset;
     };
 
-    // USB host reenumeration has its own potentially longer timeout. Keep
-    // RWDT around hardware entry/exit, then disarm before waiting for a host.
-    const guard = try wdt.C6_SleepGuard.begin(periods.slow, if (config.bench_recovery) config.timer_ticks else null, config.bench_reset_ticks);
-    defer guard.finish();
+    // The bench already owns a live RWDT across entry, rollback and USB.
+    // Other images retain the temporary guard around hardware entry/exit.
+    const guard = if (comptime companion.hp_bench) {} else if (comptime companion.enabled)
+        try wdt.C6_SleepGuard.begin(periods.slow, config.bench_reset_ticks, config.bench_reset_ticks)
+    else
+        try wdt.C6_SleepGuard.begin(periods.slow, if (config.bench_recovery) config.timer_ticks else null, config.bench_reset_ticks);
+    defer if (comptime !companion.hp_bench) guard.finish();
+    if (comptime watchdog_only) {
+        // Offer the canary START under the shorter reset deadline.
+        config.mark(.usb);
+    }
     const ext_saved = aon.EXT_WAKEUP_CNTL.read();
     config.mark(.saved);
     defer {
@@ -303,11 +393,15 @@ fn enter_on_xtal(config: Config, deep: bool, cal: setup.Calibration, periods: sl
         .lp_core = config.lp_core,
         .slow_source = p.LP_CLKRST.LP_CLK_CONF.read().SLOW_CLK_SEL,
     });
-    for (plan.rows[0..plan.len]) |r| {
+    const rows = plan.rows[0..plan.len];
+    for (rows) |r| {
         if (@import("std").mem.eql(u8, r.name, "HP_SLEEP_HP_CK_POWER")) config.mark(.clocks);
         if (@import("std").mem.eql(u8, r.name, "HP_SLEEP_BIAS")) config.mark(.bias);
         setup.milestone(0x31, @intFromPtr(r.reg));
-        r.reg.write_raw(if (r.mask == 0xffffffff) r.value else (r.reg.raw & ~r.mask) | r.value);
+        if (comptime companion.enabled)
+            setup.apply_companion_row(r, false)
+        else
+            r.reg.write_raw(if (r.mask == 0xffffffff) r.value else (r.reg.raw & ~r.mask) | r.value);
     }
     if (config.bench_recovery)
         pmu.HP_SLEEP_HP_SYS_CNTL.modify(.{ .HP_SLEEP_DIG_PAUSE_WDT = 0 });
@@ -315,12 +409,12 @@ fn enter_on_xtal(config: Config, deep: bool, cal: setup.Calibration, periods: sl
         pmu.HP_SLEEP_HP_SYS_CNTL.modify(.{ .HP_SLEEP_DIG_PAUSE_WDT = 1 });
     config.mark(.gpio);
     const io_clock = p.LP_PERI.CLK_EN.read().LP_IO_CK_EN;
-    defer if (ext1.pins != 0) {
+    defer if (!companion.enabled and ext1.pins != 0) {
         // Restore the independent gate: rtc_io_ll.h:59–65; TRM §8.2.4
         // (TRM v1.2 omits LPPERI_CLK_EN; the field follows IDF).
         p.LP_PERI.CLK_EN.modify(.{ .LP_IO_CK_EN = io_clock });
     };
-    if (ext1.pins != 0) {
+    if (!companion.enabled and ext1.pins != 0) {
         // IDF components/hal/esp32c6/include/hal/rtc_io_ll.h:59–65,
         // sleep_modes.c:2046–2049; TRM §8.2.4 (independent LP clock gate).
         p.LP_PERI.CLK_EN.modify(.{ .LP_IO_CK_EN = 1 });
@@ -339,25 +433,30 @@ fn enter_on_xtal(config: Config, deep: bool, cal: setup.Calibration, periods: sl
         }
     }
     defer if (ext1.pins != 0) {
-        disable_ext1();
+        if (!companion.enabled) disable_ext1();
         // Restore configuration before unholding; same LP IO fields cited above.
         inline for (lp_pad_names, 0..) |name, pin| {
             if (ext1.pins & (@as(u8, 1) << pin) != 0)
                 @field(p.LP_IO, name).write_raw(pads[pin]);
         }
         release_ext1_holds(ext1.pins);
+        if (companion.enabled) disable_ext1();
     };
     const gpio = gpio_plan(ext1);
     gpio.apply(0x32);
-    if (ext1.pins != 0 and deep and !config.lp_core) {
+    if (ext1.pins != 0 and deep and (companion.enabled or !config.lp_core)) {
         // IDF sleep_modes.c:2056–2060; C6 rtc_io_ll.h:271–274;
         // TRM §7.9, register 12.60. Match the LP peripheral power policy
         // (IDF port/esp32c6/private_include/pmu_param.h:305–308).
         // Deliberately select before holding, reversing IDF v5.5.1's order:
         // startup cleanup can find held pads if preparation is interrupted.
+        if (comptime companion.enabled) @import("lp_companion_shared.zig").fence();
         aon.GPIO_HOLD0.modify(.{ .GPIO_HOLD0 = aon.GPIO_HOLD0.read().GPIO_HOLD0 | ext1.pins });
     }
     config.mark(.timer);
+    if (comptime companion.enabled and companion.bench_has("reset_injection_failed")) {
+        if (@import("root").lp_companion_bench.reset_injection_failed()) return error.Rejected;
+    }
     const alarm = alarm_plan(target);
     alarm.apply(0x33);
     defer {
@@ -365,14 +464,26 @@ fn enter_on_xtal(config: Config, deep: bool, cal: setup.Calibration, periods: sl
         cleanup.apply(0x34);
     }
     if (target) |deadline| {
-        const remaining = deadline -% rtc_ticks();
+        const remaining = deadline -% (if (companion.enabled) try @import("lp_companion_rtc.zig").try_now(false, false) else rtc_ticks());
         if (remaining < 4 or remaining >= (@as(u48, 1) << 47)) return error.TimerExpired;
     }
     // IDF arms the alarm before pmu_sleep_start enables/clears PMU sources.
     const wake = wake_plan(deep, sources);
     wake.apply(0x32);
     config.mark(.request);
-    const outcome = request_sleep(deep);
+    if (comptime companion.enabled) {
+        const pending = pmu.INT_RAW.read();
+        companion.bench("on_final_sleep_check", .{@as(u32, @bitCast(pending))});
+        if (pending.LP_CPU_EXC_INT_RAW != 0 or pending.SW_INT_RAW != 0) {
+            if (config.diagnostics) |d| d.interrupt_raw = @bitCast(pending);
+            return error.Rejected;
+        }
+        companion.bench("after_final_trap_check", .{});
+    }
+    const outcome = if (comptime companion.hp_bench)
+        try request_sleep(deep, @intCast(config.bench_reset_ticks.?))
+    else
+        request_sleep(deep, {});
     if (config.diagnostics) |d| {
         d.wake = pmu.SLP_WAKEUP_STATUS0.read().WAKEUP_CAUSE;
         d.reject = pmu.SLP_WAKEUP_STATUS1.read().REJECT_CAUSE;
@@ -459,7 +570,7 @@ fn release_ext1_holds(pins: u8) void {
 }
 // sleep_modes.c:861–893,895–897,968–970: only light sleep suspends cache.
 // No trace callbacks or flash data references while cache is disabled.
-noinline fn request_sleep(deep: bool) linksection(".ram_text") Outcome {
+noinline fn request_sleep(deep: bool, ticks: if (companion.hp_bench) u32 else void) linksection(".ram_text") (if (companion.hp_bench) Error!Outcome else Outcome) {
     const rom = microzig.hal.rom.functions;
     setup.milestone(0x40, 0);
     const autoload = if (!deep) rom.Cache_Suspend_ICache() else 0;
@@ -468,6 +579,9 @@ noinline fn request_sleep(deep: bool) linksection(".ram_text") Outcome {
         if (!deep) rom.Cache_Resume_ICache(autoload);
     }
     setup.milestone(0x41, @intFromPtr(&pmu.SLP_WAKEUP_CNTL0));
+    if (comptime companion.enabled) companion.bench("before_sleep_request", .{});
+    if (comptime companion.hp_bench)
+        try @import("wdt/companion_bench.zig").refresh_for_sleep(ticks);
     pmu.SLP_WAKEUP_CNTL0.write(.{ .SLEEP_REQ = 1 });
     var wake = false;
     var reject = false;
@@ -502,9 +616,18 @@ fn gpio_plan(ext1: Ext1Wake) setup.Plan {
 fn wake_plan(deep: bool, sources: u31) setup.Plan {
     var plan: setup.Plan = .{};
     // lp_aon_ll_inform_wakeup_type: STORE9 bit 0. No optional wake stub.
-    plan.modify(aon, "STORE9", .{ .LP_AON_STORE9 = (aon.STORE9.raw & ~@as(u32, 1)) | @intFromBool(deep) }, (aon.STORE9.raw & 0xfffffffe) | @as(u32, @intFromBool(deep)));
-    plan.modify(pmu, "SLP_WAKEUP_CNTL2", .{ .WAKEUP_ENA = @as(u32, sources) }, sources);
-    plan.modify(pmu, "SLP_WAKEUP_CNTL1", .{ .SLP_REJECT_EN = @as(u1, 1), .SLEEP_REJECT_ENA = sources }, 0x80000000 | @as(u32, sources));
+    if (!companion.enabled)
+        plan.modify(aon, "STORE9", .{ .LP_AON_STORE9 = (aon.STORE9.raw & ~@as(u32, 1)) | @intFromBool(deep) }, (aon.STORE9.raw & 0xfffffffe) | @as(u32, @intFromBool(deep)));
+    if (comptime companion.enabled and companion.bench_has("watchdog_only")) {
+        // The recovery canary must be reset by RWDT with all PMU wake and
+        // reject sources disabled. TRM v1.2 §§12.4.2.2, 15.2.2.
+        plan.modify(pmu, "SLP_WAKEUP_CNTL2", .{ .WAKEUP_ENA = @as(u32, 0) }, 0x7fff_ffff);
+        plan.modify(pmu, "SLP_WAKEUP_CNTL1", .{ .SLP_REJECT_EN = @as(u1, 0), .SLEEP_REJECT_ENA = @as(u32, 0) }, 0xffff_ffff);
+    } else {
+        plan.modify(pmu, "SLP_WAKEUP_CNTL2", .{ .WAKEUP_ENA = @as(u32, sources) }, sources);
+        const reject = if (companion.enabled) sources & ~@as(u31, 0x1000) else sources;
+        plan.modify(pmu, "SLP_WAKEUP_CNTL1", .{ .SLP_REJECT_EN = @as(u1, 1), .SLEEP_REJECT_ENA = reject }, 0x80000000 | @as(u32, reject));
+    }
     plan.add(setup.row(pmu, "HP_INT_CLR", .{ .LP_CPU_EXC_INT_CLR = 0, .SDIO_IDLE_INT_CLR = 0, .SW_INT_CLR = 0, .SOC_SLEEP_REJECT_INT_CLR = 1, .SOC_WAKEUP_INT_CLR = 1 }, 0xc0000000, true));
     plan.add(setup.row(pmu, "SLP_WAKEUP_CNTL4", .{ .SLP_REJECT_CAUSE_CLR = 1 }, 0x80000000, true));
     return plan;
@@ -543,6 +666,7 @@ pub const RegisterProbe = struct {
 /// Target deadlines are illustrative (100 ms / 2 s from the sampled count).
 /// Run before any radio initialization or LP snapshot/calibration client.
 pub fn probe_registers(visitor: *const fn (RegisterProbe) void) Error!void {
+    if (comptime companion.enabled) @compileError("ESP32-C6 LP companion does not permit the legacy register probe");
     const cs = microzig.interrupt.enter_critical_section();
     defer cs.leave();
     if (analog.sleep_blocked()) return error.RadioActive;

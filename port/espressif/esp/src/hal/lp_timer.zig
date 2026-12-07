@@ -3,10 +3,12 @@
 //! Target 0, the RTC slow clock source and its calibration are left alone.
 const microzig = @import("microzig");
 const t = microzig.chip.peripherals.LP_TIMER;
+const companion = @import("lp_companion_config.zig");
 
 /// Snapshot count in LP_SLOW_CLK ticks, not microseconds. Sequence follows
 /// ESP-IDF rtc_timer_ll_get_cycle_count(0). Other snapshot users must serialize.
 pub fn now() u48 {
+    if (comptime companion.enabled) return @import("lp_companion_rtc.zig").now(true);
     const cs = microzig.interrupt.enter_critical_section();
     defer cs.leave();
     t.UPDATE.modify(.{ .MAIN_TIMER_UPDATE = 1 });
@@ -16,16 +18,27 @@ pub fn now() u48 {
 }
 
 pub fn pending() bool {
+    if (comptime companion.enabled) {
+        if (!companion.is_lp or !companion.descriptor.target1)
+            @compileError("ESP32-C6 LP companion target 1 requires LP ownership");
+        @import("lp_companion_lp.zig").require_running();
+    }
     return t.LP_INT_RAW.read().MAIN_TIMER_LP_INT_RAW != 0;
 }
 
 pub fn acknowledge() void {
+    if (comptime companion.enabled) @compileError("ESP32-C6 LP companion service owns target 1 acknowledgement");
     t.LP_INT_CLR.write(.{ .MAIN_TIMER_LP_INT_CLR = 1 });
 }
 
 /// One shot; LP must rearm before each halt for periodic reset/wake operation.
 /// The caller must allow enough ticks for its work and the PMU sleep flow.
-pub fn arm_after(ticks: u47) error{InvalidInterval}!void {
+pub fn arm_after(ticks: u47) (if (companion.enabled) error{ InvalidInterval, Timeout } else error{InvalidInterval})!void {
+    if (comptime companion.enabled) {
+        if (!companion.is_lp or !companion.descriptor.target1)
+            @compileError("ESP32-C6 LP companion target 1 requires LP ownership");
+        return microzig.hal.lp_companion.arm_after(ticks);
+    }
     if (ticks < 8) return error.InvalidInterval;
     const cs = microzig.interrupt.enter_critical_section();
     defer cs.leave();
@@ -39,6 +52,11 @@ pub fn arm_after(ticks: u47) error{InvalidInterval}!void {
 }
 
 pub fn disable() void {
+    if (comptime companion.enabled) {
+        if (!companion.is_lp or !companion.descriptor.target1)
+            @compileError("ESP32-C6 LP companion target 1 requires LP ownership");
+        return microzig.hal.lp_companion.disable_timer();
+    }
     const cs = microzig.interrupt.enter_critical_section();
     defer cs.leave();
     @import("lp_timer_park.zig").park();

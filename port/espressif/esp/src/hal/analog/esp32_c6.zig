@@ -7,11 +7,18 @@ const microzig = @import("microzig");
 const peripherals = microzig.chip.peripherals;
 const is_h2 = @import("../compatibility.zig").chip == .esp32_h2;
 const master = peripherals.I2C_ANA_MST;
+const companion = @import("../lp_companion_config.zig");
+
+inline fn guard_lp_clocks() void {
+    if (comptime companion.enabled) @import("../lp_companion_hp.zig").require_hp_owned_lp_access();
+}
+
 pub const Error = error{ Timeout, VerificationFailed };
 
 pub fn enable() void {
     const cs = microzig.interrupt.enter_critical_section();
     defer cs.leave();
+    guard_lp_clocks();
     if (is_h2) {
         // ESP-IDF v6.1.1 soc/esp32h2/register/soc/pcr_reg.h,
         // esp_hal_regi2c/esp32h2/include/hal/regi2c_ctrl_ll.h and
@@ -56,6 +63,7 @@ pub fn enable() void {
 
 /// Caller holds the interrupt guard used for modem gate updates.
 pub fn apply_h2_phy_clocks(phy_active: bool) void {
+    if (comptime companion.enabled) @compileError("H2 PHY clocks are unavailable in C6 LP companion builds");
     const enabled: u1 = @intFromBool(phy_active or analog_clock_owned);
     shared.modify(&peripherals.MODEM_SYSCON.CLK_CONF1, .{ .CLK_FE_APB_EN = enabled, .CLK_FE_32M_EN = enabled });
     shared.modify(&peripherals.MODEM_LPCON.CLK_CONF, .{ .CLK_I2C_MST_EN = enabled });
@@ -64,6 +72,7 @@ pub fn apply_h2_phy_clocks(phy_active: bool) void {
 pub fn write_mask(reg: u8, comptime msb: u3, comptime lsb: u3, value: u8) Error!void {
     const cs = microzig.interrupt.enter_critical_section();
     defer cs.leave();
+    guard_lp_clocks();
     // Select SAR for readback while masking other analog slaves, as in IDF.
     // Restore the mask so unrelated analog clients keep their configuration.
     if (is_h2) try wait_h2_idle();
@@ -159,6 +168,7 @@ const icg_nogating_active_modem: u4 = icg_nogating_active | icg_nogating_modem;
 pub fn radio_init() void {
     const cs = microzig.interrupt.enter_critical_section();
     defer cs.leave();
+    guard_lp_clocks();
     // C6 TRM v1.2 §8.5, PCR_MODEM_APB_CONF: system.init reset this domain.
     shared.modify(&peripherals.PCR.MODEM_APB_CONF, .{ .MODEM_APB_CLK_EN = 1, .MODEM_RST_EN = 0 });
     // Let the PMU state machine control the Wi-Fi power domain (no forced power down / isolation).
@@ -224,6 +234,9 @@ var clock_users: ClockUsers = .{};
 
 // Caller holds the same critical section as the private gate updates.
 pub fn shared_clocks_set_enabled(comptime owner: ClockUsers.Owner, enabled: bool) void {
+    const cs = if (companion.enabled) microzig.interrupt.enter_critical_section() else {};
+    defer if (companion.enabled) cs.leave();
+    guard_lp_clocks();
     clock_users.update(owner, enabled);
     shared.modify(&MODEM_SYSCON.CLK_CONF1, .{ .CLK_BT_APB_EN = clock_users.bt(), .CLK_BT_EN = clock_users.bt() });
     shared.modify(&MODEM_LPCON.CLK_CONF, .{ .CLK_COEX_EN = clock_users.coex() });
@@ -236,6 +249,7 @@ pub fn shared_clocks_set_enabled(comptime owner: ClockUsers.Owner, enabled: bool
 pub fn ieee802154_clocks_set_enabled(enabled: bool) void {
     const cs = microzig.interrupt.enter_critical_section();
     defer cs.leave();
+    guard_lp_clocks();
     if (coex_enabled) {
         shared_clocks_set_enabled(.ieee802154, enabled);
         const en = @intFromBool(clock_users.ieee802154 != 0);
@@ -284,6 +298,7 @@ pub fn wifi_set_inited(inited: bool) void {
 pub fn wifi_clocks_set_enabled(enabled: bool) void {
     const cs = microzig.interrupt.enter_critical_section();
     defer cs.leave();
+    guard_lp_clocks();
     if (coex_enabled) shared_clocks_set_enabled(.wifi, enabled);
     if (enabled) {
         wifi_clock_refs += 1;
@@ -307,6 +322,7 @@ pub fn wifi_clocks_set_enabled(enabled: bool) void {
 pub fn calibration_clocks_set_enabled(enabled: bool) void {
     const cs = microzig.interrupt.enter_critical_section();
     defer cs.leave();
+    guard_lp_clocks();
     if (coex_enabled and !enabled and clock_users.calibration == 0) return;
     bb_clocks_set_enabled(enabled);
     if (coex_enabled) return shared_clocks_set_enabled(.calibration, enabled);
@@ -347,6 +363,7 @@ fn bb_clocks_set_enabled(enabled: bool) void {
 pub fn phy_clocks_set_enabled(enabled: bool) void {
     const cs = microzig.interrupt.enter_critical_section();
     defer cs.leave();
+    guard_lp_clocks();
     if (enabled) {
         phy_clock_refs += 1;
         if (phy_clock_refs != 1) return;
@@ -371,6 +388,9 @@ pub fn phy_clocks_set_enabled(enabled: bool) void {
 /// C6 TRM v1.2 §14.3.6 and registers 14.18–14.20 (RTC calibration), §8.3.2.
 /// Algorithm/timeout threshold: IDF v6.0.2 esp_hw_support/port/esp32c6/rtc_time.c.
 pub fn calibrate_slow_clock() error{SlowClockCalibrationTimeout}!void {
+    const cs = if (companion.enabled) microzig.interrupt.enter_critical_section() else {};
+    defer if (companion.enabled) cs.leave();
+    guard_lp_clocks();
     const timg = peripherals.TIMG0;
     const time = @import("../time.zig");
     const clocks = @import("../clocks.zig");

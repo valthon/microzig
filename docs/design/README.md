@@ -65,6 +65,7 @@ Sections, in order (leave out a section that does not apply; never leave a headi
 | [ESP Wi-Fi handle](esp-wifi-handle.md) | Wi-Fi ownership, lifecycle and vendor event routing |
 | [ESP USB Serial/JTAG logger](usb_serial_jtag_logger.md) | logger queue, reattach hold, and replay |
 | [ESP32-H2 sleep and low-power support](esp32h2-sleep.md) | PMU sleep, wake sources, LP timer, RTC watchdog, and USB recovery |
+| [ESP32-C6 LP core across deep sleep](esp32c6-lp-core.md) | Independent LP execution, boot attach, deep wake and retained results and faults |
 | [ESP radio stack and coexistence](esp-radio.md) | common radio lifetime, coexistence adapter, blob OS interface |
 | [USB device stack](usb-device.md) | portable USB device core, controller ports, and class drivers |
 | [Network and lwIP](network.md) | lwIP build, Ethernet netifs, buffer ownership and execution context |

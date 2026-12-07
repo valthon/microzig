@@ -1795,8 +1795,18 @@ Results on the C3 rev v0.4, 2026-11-20, OLED reporter, one run each:
 
 ### C6 light sleep and deep sleep
 
+The opt-in LP companion uses `enter_deep_sleep(CompanionConfig)` on a C6 flash image.
+It retains the LP CPU, SRAM, RC_FAST and the configured LP peripherals across HP deep
+sleep. HP deep wake can report LP software and LP trap together. Target 0 and disjoint
+EXT1 pads are available with the interrupt-wait profile. The LP PMU-sleep profile reserves
+HP wake for the companion because an LP PMU transition can clear other HP causes.
+HP light sleep, legacy `Config`, HP UART wake, and deep entry with a debugger attached
+or a debug-resume LP image are refused. Companion power and wake policy uses ESP-IDF
+v6.1.1. Cold startup owns the LP power rows and regulator handoff. HP entry and rollback
+preserve those rows. See the [LP companion design](../../../docs/design/esp32c6-lp-core.md).
+
 `hal.clocks.sleep` selects the C6 PMU implementation; the C3 code is unchanged.
-The reference is **ESP-IDF v5.5.1** (the radio libraries were v5.5.1 when it was written). `pmu_c6.zig` cites the
+The standalone sleep reference is **ESP-IDF v5.5.1** (the radio libraries were v5.5.1 when it was written). `pmu_c6.zig` cites the
 source file/line for each table group and the TRM v1.2 ch. 12 section documenting its fields.
 The v6.0.2 checkout serves only as a comparison (its optional PVT startup is not imported).
 
@@ -2187,6 +2197,177 @@ only the registers at 0x190 and 0x250 to CH1 and CH2 after loading. It leaves ad
 and the vendored input unchanged; expected-name checks detect incompatible vendor updates.
 
 ## ESP32-C6 LP core
+
+### Deep-sleep companion
+
+Declare `pub const lp_deep_companion = true` at both image roots. On the HP flash
+application, embed the generated LP raw binary as `microzig_options.hal.lp_companion_image`.
+On the LP image, use `pub const panic = microzig.hal.lp_companion.panic`.
+Set `microzig_options.hal.lp_companion_descriptor`
+to the same descriptor in both images. See the paired `selftest_lp_deep` sources under
+[`examples/espressif/esp`](../../../examples/espressif/esp/).
+
+Call HP `lp_companion.startup_result()` before using the companion. On a cold LP domain,
+startup validates the paired binary and sets up the clocks, pads and wake detectors before
+launch. A matched HP-only or deep-sleep reset reattaches. An unknown image returns
+`LpResetRequired` and requires a power cycle. On silicon revision v0.0 the reset cause is
+unreliable (erratum RES-7080), so the companion never reattaches there: every boot other than
+power-on or brown-out returns `LpResetRequired`. The `selftest_lp_deep` expectations below are
+for v0.1 and later; on v0.0 the cases that reattach after a deep wake or an HP reset fail. Read `lp_companion.boot()` for the captured
+cause and raw evidence, `drain()` for the next result, and `fault()` for the first fault.
+`kick(value)` updates the HP input word. LP handles `events()`, calls `publish()` when the
+result slot is free, completes IRQ service, then calls `wait()`. Doorbells may coalesce.
+`stop()` masks every LP wake source and requests LP PMU sleep asynchronously.
+The LP domain must reset before reuse. See the [stop design](../../../docs/design/esp32c6-lp-core.md#cold-load-and-retained-boot).
+
+HP owns LP setup. The descriptor reserves GPIO0–7 resources, the fixed UART and I²C pads,
+and target 1. The build rejects overlapping claims, raw LP core and mailbox operations,
+manual startup EXT1 release, and undeclared LP transfers. HP configuration of LP-owned
+pads is refused. LP UART and I²C use calibrated RC_FAST, which this profile refuses on
+silicon revision v0.0. UART and I²C transfer deadlines use LP cycles in companion images.
+The optional fault UART writes hex words on GPIO5 after the retained fault is published.
+
+#### Bench self-tests
+
+Build `-Doptimize=ReleaseSmall -Dexample=selftest_lp_deep_<variant>` and flash the HP
+`esp32_c6_selftest_lp_deep_<variant>.bin`. Use the USB Serial/JTAG console for results.
+Start each variant from a cold LP domain and set a bounded external deadline.
+Use an RTC-watchdog start from download mode unless the table specifies otherwise.
+Use a power-on reset for the o-code case. Reopen the ESP console on every USB disconnect and
+keep reading through the first complete terminal report. The firmware retransmits the
+same terminal report. Count repeated copies as one verdict.
+Keep peer signals at 3.3 V with a common ground. Evidence for these variants is pending a bench run.
+
+Run `selftest_lp_deep_recovery_canary` first on one revision v0.1 or later device.
+Use the bench operator's runner. It must open the console on initial boot and reopen
+it on every USB re-enumeration. The firmware offers `LP_RECOVERY START id=<id>`
+before sleep and repeats that same ID in the recovery report. Count repeated copies
+with the same ID as one START, including across USB reconnects. The runner must stop
+after observing `LP_RECOVERY RECOVERED` and the canary's `DONE` line. It must report
+failure and stop if a second distinct START ID arrives before `RECOVERED`, or if the
+external deadline expires. `LP_RECOVERY start_usb=timeout` records a pre-sleep USB
+write timeout. A pass requires the replayed
+`LP_RECOVERY setup=deep_sleep wake=none deadline=rtc_watchdog`,
+`LP_RECOVERY reset=0x10 boot=cold entered=1`, and
+`SELFTEST lp_deep_recovery_canary DONE pass=1 fail=0`.
+
+##### Scripted bench runs
+
+Use native Windows Python with `pyserial` and esptool 5. From the repository root,
+set these PowerShell variables to the ports Windows lists for the devices:
+
+```powershell
+$bench = 'examples/espressif/esp/tools/bench/pico_peer.py'
+$esp = '<ESP USB Serial/JTAG COM port>'
+$pico = '<running Pico peer COM port>'
+$mp = '<Pico MicroPython COM port>'
+$uf2 = 'examples/raspberrypi/rp2xxx/zig-out/firmware/pico2_w_ram_esp_peer.uf2'
+```
+
+Build the Pico image in `examples/raspberrypi/rp2xxx` with
+`zig build -Doptimize=ReleaseSmall -Dexample=esp_peer`. Build the selected ESP
+image as above. Flash it at the application offset `0x10000`, keeping the board's
+ESP-IDF bootloader and partition table, and leave the chip in ROM download
+mode. For example, with `$image` set to the built ESP binary:
+
+```powershell
+python -m esptool --chip esp32c6 --port $esp --before default-reset --after no-reset --no-stub write-flash 0x10000 $image
+```
+
+Release BOOT after entering download mode if you used the button. Close any
+other serial monitor. Run the selected command from the table. On the first
+wired run, replace `--peer-port $pico` with
+`--micropython-port $mp --uf2 $uf2` to load the RAM UF2 from a Pico running
+MicroPython. The runner prints the newly enumerated peer port for use as
+`$pico` in later runs. It returns the peer to idle on completion, failure or
+Ctrl+C, releasing the driven pins and disabling the I²C target.
+
+For wired cases, connect C6 GPIO0–7 to GP8–15 one-to-one as listed in
+[the peer source](../../../examples/raspberrypi/rp2xxx/src/esp_peer.zig), or
+connect just the listed subset. Connect GND and power each device from its
+own USB. Add only the resistors listed for the selected case. The runner
+arms the peer, starts the ESP with the RTC watchdog, and gives both devices a
+fresh trial ID. It reopens the ESP console after USB drops and follows COM
+renumbering when Windows reports the same USB serial number. The ID, exact
+ESP result, Pico stimulus reports and zero Pico errors must agree. Each
+`STIMULUS` prompt carries the trial ID and ends in `END`. Replays of the same ordinal cause one
+stimulus. The ESP allows 30 seconds for the ID and a separate 30 seconds for
+each LP IRQ stimulus. For I²C, the ESP
+checks the NACK at `0x55`, a low sample that leaves HP asleep, and the final
+`0x80` wake. The Pico reports reads served at both values.
+
+For the three debugger cases, connect only the ESP's native USB Serial/JTAG
+port and leave GPIO10 free. Use `probe-rs list` once to verify the built-in
+ESP USB-JTAG probe is visible, then let that command exit. Keep just the
+device under test connected over ESP USB-JTAG. Use Espressif's OpenOCD on PATH,
+or pass `--openocd` with its executable path. After flashing as above, run the
+matching table command. The runner starts the ESP with the RTC watchdog and
+starts the following OpenOCD session while firmware waits before LP startup:
+
+```powershell
+openocd -f board/esp32c6-builtin.cfg -c 'gdb_port disabled; tcl_port disabled; telnet_port disabled' -c 'foreach target [target names] { $target configure -event halted {} }' -c init
+```
+
+The runner owns that session through DONE. Watch for OpenOCD to discover the
+ESP32-C6 TAP and examine the target. The firmware checks that the debug module
+is active and checks the behavior named in the table, which the runner verifies
+through the exact DONE line. Use the Espressif [built-in USB-JTAG setup guide][c6-usb-jtag]
+if Windows cannot see the JTAG interface.
+
+For power-on cases, disconnect the Pico and any other possible power source
+from the ESP. After flashing, run the table command and follow its replug
+prompt. For `power_cycle`, use a 10 kΩ resistor from GPIO3 to GND so the pad is
+low during setup and free to drive high after reset. Leave GPIO18 open at
+first, using the firmware's internal pull-down. When the runner reports
+`SELFTEST lp_deep_power_cycle POWER_CYCLE END`, unplug ESP USB power, jumper GPIO18
+to the ESP's 3.3 V pin, and reconnect USB. Leave that jumper in place through
+DONE. For both power-on cases, wait a few seconds before reconnecting USB.
+The firmware replies to a fresh challenge with the verdict, reset cause and
+RTC count from the same boot. The runner requires reset cause `0x01` and
+uses the RTC count to verify the boot started after the prompt
+(TRM v1.2 Table 8.1-1 and §12.4.3).
+
+In the wired rows, the verdict begins with `LP_TRIAL id=<id>` and ends with
+`END` on the same line as the result shown. Commands use the PowerShell
+variables above.
+
+| Variant | Wiring | Command | Expected DONE | Bench action or firmware check |
+| --- | --- | --- | --- | --- |
+| `uart_irq` | GPIO0–5 ↔ GP8–13. 4.7 kΩ from GPIO1 to GND. | `python $bench run-lp-deep uart_irq --esp-port $esp --peer-port $pico` | `SELFTEST lp_deep_uart_irq DONE pass=3 fail=0` | Pico sends the nonmatch and three matches at 9600 8N1 using the entry and rearm witnesses. |
+| `uart_pmu` | GPIO0–5 ↔ GP8–13. 4.7 kΩ from GPIO1 to GND. | `python $bench run-lp-deep uart_pmu --esp-port $esp --peer-port $pico` | `SELFTEST lp_deep_uart_pmu DONE pass=3 fail=0` | Same Pico sequence with the LP PMU profile. |
+| `independent_wake` | GPIO0 ↔ GP8, GPIO2 ↔ GP10, GPIO3 ↔ GP11. 4.7 kΩ from GPIO0 to GND. | `python $bench run-lp-deep independent_wake --esp-port $esp --peer-port $pico` | `SELFTEST lp_deep_independent_wake DONE pass=3 fail=0 outcome=<rejected\|woke> cause=0x<2\|800\|802> gpio_captures=1` | Pico drives GPIO3 alone, then GPIO2/3 together, at successive GPIO0 witnesses. |
+| `gpio` | GPIO0 ↔ GP8, GPIO2 ↔ GP10. 4.7 kΩ from GPIO0 to GND. | `python $bench run-lp-deep gpio --esp-port $esp --peer-port $pico` | `SELFTEST lp_deep_gpio DONE pass=1 fail=0` | Pico drives one rising edge after the GPIO0 deep-entry witness. |
+| `pulse` | GPIO0 ↔ GP8, GPIO2 ↔ GP10. 4.7 kΩ from GPIO0 to GND. | `python $bench run-lp-deep pulse --esp-port $esp --peer-port $pico` | `SELFTEST lp_deep_pulse DONE pass=1 fail=0` | Pico starts three pulses at the GPIO0 witness, with rises at least 100 ms apart. |
+| `i2c` | GPIO6 (SDA) ↔ GP14, GPIO7 (SCL) ↔ GP15. One 4.7 kΩ pull-up per line to Pico 3.3 V. | `python $bench run-lp-deep i2c --esp-port $esp --peer-port $pico` | `SELFTEST lp_deep_i2c DONE pass=2 fail=0` | Pico serves `0x40` then `0x80` at `0x42`. Leave `0x55` unassigned. |
+| `lp_irq_uart` | GPIO4 RX ← GP12 TX. | `python $bench run-lp-deep lp_irq_uart --esp-port $esp --peer-port $pico` | `SELFTEST lp_deep_lp_irq_uart DONE pass=1 fail=0` | Pico sends `LP!` at 9600 8N1 for each of ordinals 1 and 2. |
+| `lp_irq_gpio` | GPIO2 ← GP10. | `python $bench run-lp-deep lp_irq_gpio --esp-port $esp --peer-port $pico` | `SELFTEST lp_deep_lp_irq_gpio DONE pass=1 fail=0` | Pico pulses GPIO2 high and returns it low for each of ordinals 1 and 2. |
+| `debug_attached` | ESP USB only. Leave GPIO10 free. | `python $bench run-lp-deep debug_attached --esp-port $esp` | `SELFTEST lp_deep_debug_attached DONE pass=2 fail=0` | LP continues after its kick and refuses stop and HP deep sleep while attached. |
+| `debug_irq_attached` | ESP USB only. | `python $bench run-lp-deep debug_irq_attached --esp-port $esp` | `SELFTEST lp_deep_debug_irq_attached DONE pass=1 fail=0` | Two target-1 IRQ trials capture and rearm. |
+| `debug_pmu_attached` | ESP USB only. Leave GPIO10 free. | `python $bench run-lp-deep debug_pmu_attached --esp-port $esp` | `SELFTEST lp_deep_debug_pmu_attached DONE pass=1 fail=0` | Each target-1 compare restarts LP in the ordinary PMU profile. |
+| `ocode_snapshot_timeout` | ESP USB only. | `python $bench run-lp-deep ocode_snapshot_timeout --esp-port $esp` | `SELFTEST lp_deep_ocode_snapshot_timeout DONE pass=1 fail=0` | Replug once at the runner prompt. Firmware verifies clock restoration and startup refusal. |
+| `power_cycle` | ESP USB, GPIO3 pulled low as above, GPIO18 initially open. | `python $bench run-lp-deep power_cycle --esp-port $esp` | `SELFTEST lp_deep_power_cycle DONE pass=1 fail=0` | Set the GPIO18 jumper during the one replug after `POWER_CYCLE`. Firmware verifies release of the former EXT1 pad. |
+
+[c6-usb-jtag]: https://docs.espressif.com/projects/esp-idf/en/stable/esp32c6/api-guides/jtag-debugging/configure-builtin-jtag.html
+
+##### Hands-free variants
+
+Each listed name is a separate `<variant>`. Expect
+`SELFTEST lp_deep_<variant> DONE pass=<pass> fail=0` using the pass value below.
+
+| Variant | Pass | Stimulus and wiring |
+| --- | --- | --- |
+| `recovery_canary` | 1 | No wiring. The RTC watchdog resets the system from deep sleep with all wake sources disabled. |
+| `timer_irq`, `timer_pmu` | 3 each | No external wiring. Target 1 drives work. The IRQ case repeats HP deep wake and resets HP only. The PMU case requires the target-0 wake bit before LP requests sleep, at the target-1 restart and on HP afterward. A separate software-wake cycle checks STORE9 `0x1001`, decoded bit 11 and backup retirement at the next publication. |
+| `result_before_request`, `result_at_request`, `trap_before_check`, `trap_after_check` | 1 each | No external wiring. Each build injects at its named sleep-entry boundary. The late-trap build first verifies HP acceptance and defers the software doorbell. |
+| `uart_calibration_timeout` | 1 | No UART stimulus. Use revision v0.1 or later. |
+| `trap`, `panic`, `unhandled_irq`, `unowned_source`, `fault_before_deadline`, `fault_after_deadline` | 1 each | No stimulus wiring. Optionally monitor GPIO5 at 9600 8N1 for the `unhandled_irq` fault dump. |
+| `hp_irq_awake_both`, `hp_irq_awake_masked`, `hp_irq_attach_both`, `hp_irq_attach_masked`, `hp_irq_rollback_both`, `hp_irq_rollback_masked` | 1 each | No wiring. The paired firmware injects both HP source-13 causes at the indicated phase. |
+| `lp_irq_kick`, `lp_irq_timer` | 1 each | No wiring. Firmware injects each source twice with a foreground drain and rearm in between. |
+| `debug_detached` | 1 | Start with the debugger detached. Leave GPIO10 free for the internal ETM task witness. |
+| `attach`, `mismatch`, `stop_interrupted` | 1 each | Leave GPIO3 low for the EXT1 preparation cases. The test reboots HP while preserving the LP domain. |
+| `stop_running`, `stop_waiting`, `stop_pmu`, `stop_faulted` | 1 each | Leave GPIO10 free for the internal ETM witness. Each build stops immediately in the named phase, verifies that a hardware kick cannot restart LP, and checks its retained records. The faulted image traps at the LP PMU sleep boundary. |
+
+### Standalone LP images
 
 `chips.esp32_c6_lp` builds RV32IMAC raw binaries for the 16 KiB LP SRAM
 (TRM v1.2 §§3.3, 3.7.1). The reset entry is at 0x50000080; the vector

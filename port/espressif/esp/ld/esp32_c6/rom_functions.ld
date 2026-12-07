@@ -43,9 +43,6 @@ PROVIDE ( esp_rom_md5_init   = MD5Init );
 PROVIDE ( esp_rom_md5_update = MD5Update );
 PROVIDE ( esp_rom_md5_final  = MD5Final );
 
-PROVIDE ( esp_rom_software_reset_system = software_reset );
-PROVIDE ( esp_rom_software_reset_cpu    = software_reset_cpu );
-
 PROVIDE ( esp_rom_printf   = ets_printf );
 PROVIDE ( esp_rom_install_uart_printf = ets_install_uart_printf );
 PROVIDE ( esp_rom_delay_us = ets_delay_us );
@@ -114,8 +111,6 @@ ets_write_char_uart = 0x40000080;
 uart_tx_switch = 0x40000084;
 roundup2 = 0x40000088;
 multofup = 0x4000008c;
-software_reset = 0x40000090;
-software_reset_cpu = 0x40000094;
 ets_clk_assist_debug_clock_enable = 0x40000098;
 clear_super_wdt_reset_flag = 0x4000009c;
 disable_default_watchdog = 0x400000a0;

@@ -115,6 +115,11 @@ pub const Adc1 = struct {
     pub fn read(self: *const Adc1, channel: Channel, config: Config) analog.Error!Sample {
         const cs = microzig.interrupt.enter_critical_section();
         defer cs.leave();
+        if (comptime !is_h2 and @import("../lp_companion_config.zig").enabled) {
+            const companion = @import("../lp_companion_hp.zig");
+            companion.require_hp_owned_lp_access();
+            companion.require_pad_access(@backingInt(channel));
+        }
         defer {
             ADC.ONETIME_SAMPLE.modify(.{ .SARADC_ONETIME_START = 0, .SARADC1_ONETIME_SAMPLE = 0 });
             ADC.INT_CLR.write(.{ .APB_SARADC1_DONE_INT_CLR = 1 });

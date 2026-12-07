@@ -92,6 +92,8 @@ const Chip = struct {
     pub fn clocks_on() error{}!void {
         const cs = cs_enter();
         defer cs.leave();
+        if (comptime @import("../lp_companion_config.zig").enabled)
+            @import("../lp_companion_hp.zig").require_hp_owned_lp_access();
         shared.modify(&p.MODEM_SYSCON.CLK_CONF, .{
             .CLK_MODEM_SEC_EN = 1,
             .CLK_MODEM_SEC_ECB_EN = 1,
