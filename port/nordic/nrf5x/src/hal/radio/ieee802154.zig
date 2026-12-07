@@ -3723,6 +3723,12 @@ pub const Radio = struct {
         return phr - Interface.fcs_len;
     }
 
+    /// RXCRC holds the first bit on air in its most significant bit, while
+    /// IEEE 802.15.4-2006 §7.2.1.9 sends each FCS octet least significant bit first.
+    fn fcs_octets(rx_crc: u16) [Interface.fcs_len]u8 {
+        return @bitCast(std.mem.nativeToLittle(u16, @bitReverse(rx_crc)));
+    }
+
     /// The finished RX, read in place: `bytes` aliases the DMA buffer and is
     /// valid until the buffer is reused for the next RX or an ACK.
     fn received_frame(self: *Radio, channel: u8, deliver_bad_fcs: bool, end: u32) ?Interface.RxFrame {
@@ -3733,10 +3739,9 @@ pub const Radio = struct {
         if (!@import("builtin").is_test) asm volatile ("dmb" ::: .{ .memory = true });
         const length = self.packet[0];
         const length_without_fcs = psdu_payload_len(length) orelse return null;
-        const crc: u16 = @truncate(radio.RXCRC.read().RXCRC);
         return .{
             .bytes = self.packet[1..][0..length_without_fcs],
-            .fcs = .{ @truncate(crc), @truncate(crc >> 8) },
+            .fcs = fcs_octets(@truncate(radio.RXCRC.read().RXCRC)),
             .fcs_ok = fcs_ok,
             .channel = channel,
             .rssi = if (radio.EVENTS_ADDRESS.raw != 0)
@@ -5792,6 +5797,11 @@ test "ED maximum compare fits and the next duration is rejected" {
     try std.testing.expectEqual(@as(?u32, 2), ed_sample_count(129));
     try std.testing.expectEqual(@as(?u32, max_ed_samples), ed_sample_count(largest));
     try std.testing.expectEqual(@as(?u32, null), ed_sample_count(largest + 1));
+}
+
+test "RXCRC converts to the FCS octets on air" {
+    // Register value the nRF52840 reported for the PSDU 41 88 00 34 12 ff ff 01 00 00 01 2d 2f.
+    try std.testing.expectEqual([2]u8{ 0x2d, 0x2f }, Radio.fcs_octets(0xb4f4));
 }
 
 test "FCS and promiscuous policy determine RX delivery and ACK suppression" {
