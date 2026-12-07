@@ -30,17 +30,18 @@ pub fn arm_after(ticks: u47) error{InvalidInterval}!void {
     const cs = microzig.interrupt.enter_critical_section();
     defer cs.leave();
     const target = now() +% @as(u48, ticks);
-    t.TAR1_HIGH.modify(.{ .MAIN_TIMER_TAR_EN1 = 0 });
-    acknowledge();
     t.TAR1_LOW.write(.{ .MAIN_TIMER_TAR_LOW1 = @truncate(target) });
     t.TAR1_HIGH.write(.{ .MAIN_TIMER_TAR_HIGH1 = @truncate(target >> 32), .MAIN_TIMER_TAR_EN1 = 1 });
+    asm volatile ("fence iorw, iorw" ::: .{ .memory = true });
+    // The old compare stays live until that write replaces it.
+    acknowledge();
     t.LP_INT_ENA.modify(.{ .MAIN_TIMER_LP_INT_ENA = 1 });
 }
 
 pub fn disable() void {
     const cs = microzig.interrupt.enter_critical_section();
     defer cs.leave();
-    t.TAR1_HIGH.modify(.{ .MAIN_TIMER_TAR_EN1 = 0 });
+    @import("lp_timer_park.zig").park();
     t.LP_INT_ENA.modify(.{ .MAIN_TIMER_LP_INT_ENA = 0 });
     acknowledge();
 }
