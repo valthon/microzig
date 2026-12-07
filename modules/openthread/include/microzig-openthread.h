@@ -1,0 +1,26 @@
+// The OpenThread C API an application sees as `openthread.c`.
+#include <openthread/instance.h>
+#include <openthread/dataset.h>
+#include <openthread/commissioner.h>
+#include <openthread/dataset_ftd.h>
+#include <openthread/dns_client.h>
+#include <openthread/link_metrics.h>
+#include <openthread/icmp6.h>
+#include <openthread/ip6.h>
+#include <openthread/joiner.h>
+#include <openthread/link.h>
+#include <openthread/ping_sender.h>
+#include <openthread/srp_client.h>
+#include <openthread/tasklet.h>
+#include <openthread/thread.h>
+#include <openthread/thread_ftd.h>
+#include <openthread/udp.h>
+#include <openthread/platform/alarm-micro.h>
+#include <openthread/platform/alarm-milli.h>
+#include <openthread/platform/crypto.h>
+#include <openthread/platform/entropy.h>
+#include <openthread/platform/logging.h>
+#include <openthread/platform/misc.h>
+#include <openthread/platform/radio.h>
+#include <openthread/platform/settings.h>
+#include "abi-layout.h"

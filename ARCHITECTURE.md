@@ -146,10 +146,10 @@ _sim/aviron/_ is an AVR instruction-level simulator for testing AVR firmware wit
 ## IEEE 802.15.4, Thread and Zigbee
 
 A port driver implements `drivers.base.IEEE802154_Radio`. That interface is the
-hardware boundary for future libraries in `modules/`. An OpenThread wrapper can
-implement `otPlatRadio*` over it for on-device minimal and full Thread devices
-(MTD and FTD), or for a radio coprocessor (RCP) running Spinel with the Thread
-stack on the host. A Zigbee stack can use the same interface for end devices,
+hardware boundary for protocol stacks in `modules/`. `modules/openthread`
+implements `otPlatRadio*` over it for on-device minimal and full Thread devices
+(MTD and FTD). A radio coprocessor (RCP) running Spinel, with the Thread stack on
+the host, can do the same. A Zigbee stack can use the same interface for end devices,
 routers and coordinators. The XIAO nRF52840 Sense sniffer streams pcapng over USB CDC.
 
 The OpenThread wrapper polls one `tx_started` event per on-air attempt,
@@ -158,8 +158,8 @@ including offloaded retries. For each event it sets
 calling `otPlatRadioTxStarted` on the OpenThread thread. It handles the final
 result separately through `tx_done`.
 
-If a driver leaves `ack_timeout` false, the adapter gets `.sent` when an
-attempt finishes and matches ordinary RX ACK events on the transmit channel
+The OpenThread wrapper requires `ack_timeout`. Another stack on a driver that
+leaves it false gets `.sent` when an attempt finishes and matches ordinary RX ACK events on the transmit channel
 under a software deadline. Driver-managed retries require driver-managed
 ACK matching and timeouts.
 
@@ -171,15 +171,15 @@ ACK matching and timeouts.
 | OpenThread RCP with Spinel | The functions required by the host's Thread role. The wrapper reports the radio's capabilities to the host. |
 | Sniffer | Promiscuous RX with channel changes, optional bad-FCS delivery, received FCS, monotonic timestamps, RSSI and LQI. |
 
-Enhanced ACKs and TX security offload have reserved capability bits. Their
-API and OpenThread mappings will be defined alongside the first implementations.
-No Thread or Zigbee stack or OpenThread wrapper is implemented yet.
+Thread 1.4 also needs secured enhanced ACKs and TX security offload. See the
+[enhanced MAC](docs/design/ieee802154-enhanced.md) and [Thread](docs/design/openthread.md)
+designs. No Zigbee stack is implemented yet.
 The port-agnostic sniffer in `drivers/src/ieee802154/` consumes the radio
 interface and exposes a pcapng byte stream for the application to transport.
 See the [sniffer design](docs/design/ieee802154-sniffer.md).
 
 The BLE host lives in `drivers/src/ble/` because it is MicroZig's own protocol stack and the ESP
-HAL re-exports it. `modules/` houses separate packages, such as a future OpenThread wrapper.
+HAL re-exports it. `modules/` houses separate packages, such as the OpenThread wrapper.
 The BLE host uses `HCI_Transport` and `SMP_Crypto` to reach each port.
 
 ## Build Flow: SVD to `blink`

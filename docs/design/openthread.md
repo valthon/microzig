@@ -1,4 +1,4 @@
-# Thread over OpenThread (design)
+# Thread over OpenThread
 
 Covers: modules/openthread/, drivers/src/base/IEEE802154_Radio.zig, drivers/src/kv_store.zig, modules/foundation-libc/
 
@@ -13,8 +13,6 @@ files that role needs depend on nothing else in the package.
 
 It is not a border router, and it does not go through lwIP: OpenThread carries its own IPv6, UDP,
 CoAP, DNS and SRP. nRF52840 comes first, then ESP32-H2. Nothing in the package names a chip.
-
-This is a design. The code does not exist yet.
 
 ## Decisions
 
@@ -48,16 +46,16 @@ EC-JPAKE code is tested against that. GitHub's archive omits submodules, so each
 
 ### 3. Thread 1.4 from the start
 
-Every build reports Thread 1.4, the version OpenThread implements. The radio drivers are not ready
-for it. They ACK IEEE 802.15.4-2006 frames; the nRF driver drops 2015 frames and the ESP driver sends
-no secured enhanced ACK. A node that reports 1.2 or later invites such frames: its CSL children, and
-neighbours probing link metrics, send them (`message_framer.cpp:PrepareMacHeaders`, gated by
-`mle.cpp:IsCslSupported` on the parent's version).
+Every build reports Thread 1.4, the version OpenThread implements. A node that reports 1.2 or later
+invites IEEE 802.15.4-2015 frames: its CSL children, and neighbours probing link metrics, send them
+(`message_framer.cpp:PrepareMacHeaders`, gated by `mle.cpp:IsCslSupported` on the parent's version).
 
 So a chip ships Thread only once its driver has enhanced ACK with security, and timed transmit and
-receive. `Node.init` refuses a radio without them. That driver work gets its own design, because it
-changes interrupt-owned turnaround code ([step 1](#implementation-steps)). Reporting 1.1 would let a
-node ship on today's drivers, but without CSL and link metrics.
+receive. `Node.init` refuses a radio without them. The nRF52840 driver has them when built with
+`ieee802154_enhanced`; the ESP driver sends no secured enhanced ACK. That driver work has its own design,
+[ieee802154-enhanced.md](ieee802154-enhanced.md). Its consumer trace says how each 1.4 platform call
+maps to the radio; the tables below say when. Reporting 1.1 would let a
+node ship without them, but also without CSL and link metrics.
 
 ### 4. One context, no RTOS
 
@@ -73,7 +71,7 @@ gives no useful hook for: EC-JPAKE's curve arithmetic, and SHA-256 inside HMAC a
 
 | Operation | Use | nRF52840 | ESP32-H2, C6 |
 | --- | --- | --- | --- |
-| AES-128 block | MAC and MLE security on every frame | ECB (new `hal.ecb`; `mpsl_ecb` with BLE) | `hal.aes` |
+| AES-128 block | MAC and MLE security on every frame | ECB (`hal.ecb`; `mpsl_ecb` with BLE) | `hal.aes` |
 | SHA-256 | key derivation | Mbed TLS | `hal.sha`, extended from one-shot to streaming |
 | P-256 multiply | joining (EC-JPAKE), SRP keys | Mbed TLS | `hal.ecc` |
 
@@ -83,14 +81,14 @@ operations are rare in Thread, so the CryptoCell is an [open question](#open-que
 
 ## Code map
 
-Planned files in `modules/openthread/`:
+Files in `modules/openthread/`:
 
 - `build.zig`: the role option; compiles the C++ core and Mbed TLS.
 - `src/radio.zig:Adapter`: `otPlatRadio*` over `IEEE802154_Radio`. Shared with the RCP.
 - `src/alarm.zig`: millisecond and microsecond alarms over `ClockDevice`. Shared with the RCP.
 - `src/settings.zig`: `otPlatSettings*` over a key-value store.
 - `src/crypto.zig`, `src/platform.zig`: crypto hooks; entropy, logging, reset.
-- `src/core.cpp`: the calls into OpenThread's core that its C API lacks ("Stored before spent").
+- `src/shim.cpp`: the calls into OpenThread's core that its C API lacks ("Stored before spent").
 - `src/root.zig:Node`: lifecycle, `process`, and the translated OpenThread C API as `c`.
 - `include/openthread-core-microzig-config.h`: every OpenThread option we set.
 
@@ -100,10 +98,10 @@ functions OpenThread and Mbed TLS call.
 ```zig
 var node: openthread.Node(.{ .Settings = MyStore }) = undefined;
 try node.init(.{
-    .radio = radio, .clock = clock, .settings = &store,
+    .radio = radio, .clock = clock, .flash = flash,
     .entropy = fill_random, .eui64 = eui64, .aes = encrypt_block, .fatal = reset,
 });
-// node.c.otDatasetSetActiveTlvs(node.instance, ...), otIp6SetEnabled, otThreadSetEnabled
+// openthread.c.otDatasetSetActiveTlvs(node.instance, ...), otIp6SetEnabled, otThreadSetEnabled
 while (true) node.process(); // or sleep until `wake` or `next_deadline`
 ```
 
@@ -124,7 +122,7 @@ while (true) node.process(); // or sleep until `wake` or `next_deadline`
   in place and wants the FCS appended, and the interface's slice dies at the next `poll`. Transmit
   storage is the adapter's and stays valid through `TxDone`.
 - **Shadow settings.** The adapter keeps every radio setting OpenThread last requested, so it can
-  replay them after a fault. A setting the radio rejected as invalid is not kept.
+  replay them after a fault. A setting the radio rejected is not kept.
 - **Old or new.** A power cut leaves each setting at its old or new value (the
   [store's guarantee](kv-store.md)).
 - **Stored before spent.** With `transmit_security` the radio picks frame counters, and OpenThread
@@ -142,13 +140,17 @@ while (true) node.process(); // or sleep until `wake` or `next_deadline`
     then the radio keeps the old keys and their counters, `SetMacFrameCounterIfLarger` raises the held
     counter, and a transmit is staged. Storing inside `SetMacKey` would be too early: OpenThread saves a
     new network key only after that call, so a cut would leave the old key with restarted counters.
+    The radio can report an old key's counter after that, and a new network key can have the same key
+    index, so OpenThread would count it as the new key's. `process` therefore raises the radio to
+    OpenThread's counter after each report.
   - **No wrap.** `Mle::Store` adds the margin in 32 bits, so near the end it would store a small counter
     under the same key. Every reservation, at boot or later, reaches `otPlatSettingsSet` as `NetworkInfo`,
     so that call checks both its MAC and its MLE counter. One below the margin has wrapped, since even a
     reset counter is stored as the margin: nothing is written, and it is `fatal`. The margin is therefore
     fixed at build, and an application must not call `otThreadSetStoreFrameCounterAhead`.
-- **Entropy is cryptographic.** `otPlatEntropyGet` uses the chip's hardware RNG and returns an error
-  when it fails. It never falls back to a PRNG: network keys come from it.
+- **Entropy is cryptographic.** `otPlatEntropyGet` uses the chip's hardware RNG and calls `fatal`
+  when it fails, since OpenThread ignores that error in places. It never falls back to a PRNG: network
+  keys come from it.
 
 ## Design tables
 
@@ -205,6 +207,7 @@ platform error.
 | held keys and their counter | `SetMacFrameCounter`, `SetMacKey`, `SetMacFrameCounterIfLarger` while held; cleared by `process` | `process`, pump | none |
 | alarm deadlines | `otPlatAlarm*` | `process` | none |
 | `draining` | `process` | pump | none |
+| `first_counter` (the next key's first counter) | `SetMacFrameCounter`; `SetMacFrameCounterIfLarger` while held | `SetMacKey` | none |
 
 `pump` is the one function that starts radio work: a staged transmit or scan, or an `unapplied`
 receive or sleep. An `otPlat*` call runs it before returning unless `draining`; then `process` runs
@@ -216,7 +219,7 @@ from `process`, as OpenThread asserts that `Transmit` succeeds from a legal stat
 
 **The radio refuses for a reason other than Busy.** It faulted and `process` has not yet recovered
 it. OpenThread asserts on most errors, so the call succeeds: `Receive` and `Sleep` stay `unapplied`, a
-setter is kept in `shadow`, `EnergyScan` ends as `EnergyScanDone(RSSI_INVALID)` from `process`.
+setter other than power or CCA threshold is kept in `shadow`, `EnergyScan` ends as `EnergyScanDone(RSSI_INVALID)` from `process`.
 `Enable` goes to `fatal`.
 
 ### 3. Events × phases
@@ -230,13 +233,21 @@ setter is kept in `shadow`, `EnergyScan` ends as `EnergyScanDone(RSSI_INVALID)` 
 | `energy_scan_done`, `energy_scan_failed` | drop | impossible | impossible | impossible | to `resume`, then `EnergyScanDone` (peak, or RSSI_INVALID) |
 | `cca_done` | never requested | | | | |
 | `fault` | note; `Enable` decides | recover | recover, then pump | drain its `tx_done` first, then recover | drain its terminal first, then recover |
-| staging deadline | n/a | n/a | to `receive` on the frame's channel, `unapplied`, then `TxDone(CHANNEL_ACCESS_FAILURE)`; or to `resume`, then `EnergyScanDone(RSSI_INVALID)` | n/a | n/a |
+| staging deadline | n/a | n/a | to `receive` on the frame's channel, `unapplied`, then `TxDone(CHANNEL_ACCESS_FAILURE)`, or `TxDone(ABORT)` if timed; or to `resume`, then `EnergyScanDone(RSSI_INVALID)` | n/a | n/a |
 
 "Impossible" is a logged assertion in a safe build and a drop otherwise.
 
 `tx_done` maps `sent` and `acked` to NONE, `no_ack` to NO_ACK, `channel_access_failure` to
-CHANNEL_ACCESS_FAILURE, `aborted` and `failed` to ABORT. A null timestamp becomes zero, never the
-previous frame's.
+CHANNEL_ACCESS_FAILURE, `aborted`, `failed` and `missed` to ABORT. A null timestamp becomes zero,
+never the previous frame's. A `sent_header` is copied over the frame's own header, and
+`mIsHeaderUpdated` set, before the callback.
+
+An `rx` with `ack_security` is marked `mAckedWithSecEnhAck` with that counter even if `ack_sent` is
+false, because a withheld ACK has spent it and OpenThread takes the counter from nowhere else. A sleepy
+child then also counts that frame as a sync with its parent. The next one corrects it, as after an ACK
+the parent missed.
+
+A timed frame waiting for its launch is in `tx`, and the radio still receives.
 
 `Disable` polls to null, drops results and counts faults, and `Enable` does so again first, so no result
 crosses into the next enabled lifetime.
@@ -257,8 +268,11 @@ tests to read.
 | `Receive` | INVALID_STATE | run | run (retune) | INVALID_STATE | INVALID_STATE |
 | `Transmit` | INVALID_STATE | run (sleep-to-TX) | run | INVALID_STATE | INVALID_STATE |
 | `EnergyScan` | INVALID_STATE | run | run | BUSY | BUSY |
+| `ReceiveAt` | INVALID_STATE | run | run | run | run |
+| `SetMacKey`, frame counters, CSL and probing | run | run | run | run | run |
 | `GetRssi` | RSSI_INVALID | RSSI_INVALID | sample, retrying for up to 1 ms; RSSI_INVALID on failure | RSSI_INVALID | RSSI_INVALID |
-| address, PAN, power and source-match setters | shadow | shadow, apply | shadow, apply | shadow, apply | shadow, apply |
+| address, PAN and source-match setters | shadow | shadow, apply | shadow, apply | shadow, apply | shadow, apply |
+| power and CCA threshold setters | apply, shadow if accepted | same | same | same | same |
 | getters | run | run | run | run | run |
 | `Node.process` | run; drops results | run | run | run | run |
 | `Node.deinit` | run | `Busy` | `Busy` | `Busy` | `Busy` |
@@ -272,11 +286,31 @@ receiver has settled.
 `EnergyScan` takes milliseconds as u16; the interface takes microseconds as u32. A radio without
 the capability reports none, and OpenThread samples `GetRssi` itself.
 
+`ReceiveAt` passes straight to the radio, which ranks its window below every other operation, so it
+has no phase here and `GetState` stays Sleep through it. `InvalidArgument` is INVALID_ARGS, any other
+refusal FAILED: OpenThread logs it and
+schedules the next window. A fault cancels windows, and the adapter does not replay them, since they
+would be in the past.
+
+Keys, counters, CSL and probing survive a fault in the radio, so they are not in `shadow`. The
+alternate short address is. Those calls work in every state, so an error other than the probing
+table's `NoSpace` (NO_BUFS) and `NotFound` (NOT_FOUND) is a defect: installing
+keys calls `fatal`, the others return FAILED.
+
+Only the radio knows which powers and CCA thresholds it has, so those setters reach it in every state,
+disabled included. `InvalidArgument` is INVALID_ARGS, `Unsupported` NOT_IMPLEMENTED, and any other
+refusal, such as a fault, FAILED.
+
+A frame's `OT_RADIO_POWER_INVALID` means the configured power.
+
+A 32-bit radio time `t` is the 64-bit time nearest to `now_us` whose low half is `t`.
+
 `init` requires a radio with ACK timeout, retries, CSMA backoff, sleep-to-TX, RX-on-when-idle and
-source match, and the 1.4 capabilities. The adapter reports the first four to
-OpenThread, and energy scan if present. Step 1's design says how the 1.4 capabilities map. Until it
-lands these tables cover everything but them: `ReceiveAt`, timed transmit, CSL, link metrics and
-per-frame security have no cells yet. FEM, coexistence, region and calibrated power always return
+source match, enhanced ACK, receive-after-transmit, transmit security, and timed transmit and receive,
+and every optional call those and Thread need, so that a missing one, such as `clock_accuracy`, is not
+found only when a sleepy child starts CSL. The adapter reports
+the first four to OpenThread with the last three and per-frame power, and energy scan and the
+alternate short address if present. FEM, coexistence, region and calibrated power always return
 NOT_IMPLEMENTED. Diagnostics are compiled out. The supported and preferred channel masks are 11 to 26 unless the application narrows them.
 
 Source-match `NoSpace` is NO_BUFS and `NotFound` is NO_ADDRESS. OpenThread answers NO_BUFS by marking
@@ -338,7 +372,10 @@ reset.
 | `radio.h` `otPlatRadioGetRssi` | invalid outside Receive | each phase; consecutive channel hops |
 | `radio.h` data poll | radio off again when polled data never comes | poll, pending ACK, silence |
 | `radio.h` state diagram | Transmit ends in Receive | a beacon that arrives before `process` drains `tx_done` is delivered, scanning from sleep and from another channel; the radio is off after `Enable` |
-| "Stored before spent" | no counter used twice under one key | power cut after the first secured frame of each of several boots, after the first under a rotated key, and at every write of a network-key change; a secured ACK between `SetMacFrameCounter(0)` and `SetMacKey`, and between `SetMacKey` and `process`, takes the old key's next counter |
+| `radio.h` `mIsHeaderUpdated` | a retry the stack resubmits goes out as `keep_counter`, and the header sent comes back even then | a secured frame that gets no ACK, sent again; the radio spends a fresh counter |
+| `radio.h` `mTxDelay` | never sent early or late; a missed time ends as ABORT | launch in the past, launch across the 32-bit wrap |
+| `radio.h` `otPlatRadioReceiveAt` | Sleep keeps a window, Disable cancels it | the radio calls each makes |
+| "Stored before spent" | no counter used twice under one key | power cut after the first secured frame of each of several boots, after the first under a rotated key, and at every write of a network-key change; a secured ACK between `SetMacFrameCounter(0)` and `SetMacKey`, and between `SetMacKey` and `process`, takes the old key's next counter; a withheld ACK's counter is never used again |
 | "No wrap" | a wrapped reservation is never stored | the MAC counter, then the MLE counter, at the last value whose reservation fits and one past it, restored at boot and reached at run time: past it `fatal` runs, flash is unchanged, no frame leaves, and the next boot ends the same way |
 | Settings errors | no frame leaves after a failed write | fail the counter reservation, assertions on and off: `fatal` runs, and after a reboot no counter repeats |
 | `settings.h` | `Set` and `Add` never share a key; order is free | random calls against a model |
@@ -352,8 +389,7 @@ reset.
 | Zigbee, #53 | none | shares only `IEEE802154_Radio`, and cannot share a radio with a running node |
 
 The [radio interface trace](ieee802154.md#openthread) lists every `otPlatRadio*` function against the
-interface. Step 1 adds the contracts Thread 1.4
-needs, and changes the CSL and timing rows there.
+interface, and the [enhanced trace](ieee802154-enhanced.md#7-consumer-trace) those Thread 1.4 adds.
 
 ## Test plan
 
@@ -361,7 +397,7 @@ needs, and changes the CSL and timing rows there.
 | --- | --- | --- |
 | Host unit | `Adapter` over a scripted radio: every cell of tables 3 and 4, re-entrant callbacks, every entry point between a fault and its recovery | the tables |
 | Host unit | `settings.zig` over the store's flash model, cut at every write | table 6, old or new |
-| Host network | several OpenThread instances over an in-memory radio and virtual time: form, join, ping, sleepy child, leader loss | the platform layer against the real stack, in CI |
+| Host network | several OpenThread instances over an in-memory radio and virtual time: form, join by dataset and by joiner, ping, sleepy child, CSL child, link-metrics probes, key rotation, leader loss, reboot | the platform layer against the real stack, in CI |
 | Build | FTD and MTD for nRF52840 and H2; `image_compare.sh` on everything else | size, opt-in |
 | Hardware | nRF52840 as the device under test, ESP-IDF's `ot_cli` on an ESP32-H2 or C6 as the reference | the list below |
 
@@ -392,7 +428,7 @@ Each is one PR that stands on its own.
    this doc's tables (timed receive, CSL, link metrics). Then the nRF52840 driver.
 2. **Package.** Module, build, libc additions, adapter, settings, host tests with the in-memory
    network. It needs step 1's design, not its driver, so the two can overlap.
-3. **nRF52840.** `hal.ecb`, the EUI-64, an `ot_cli`-style example, the hardware run. Meets #50's
+3. **nRF52840.** The EUI-64, an `ot_cli`-style example, the hardware run. Meets #50's
    acceptance list.
 4. **ESP32-H2** (and C6 from the same source): the radio contracts of step 1, AES, SHA-256 and P-256
    hardware, example, hardware run.
