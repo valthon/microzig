@@ -3,7 +3,13 @@
 
 #include "foundation/builtins.h"
 
+#ifdef __cplusplus
+extern "C" {
+#endif
 extern FOUNDATION_LIBC_NORETURN void foundation_libc_assert(char const * assertion, char const * file, unsigned line);
+#ifdef __cplusplus
+}
+#endif
 
 #if FOUNDATION_LIBC_ASSERT == FOUNDATION_LIBC_ASSERT_DEFAULT
 

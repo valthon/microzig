@@ -30,6 +30,12 @@
 /// NOTE: This function must never return, because otherwise, the undefined
 ///       behaviour will be actually undefined!
 ///
+#ifdef __cplusplus
+extern "C" {
+#endif
 void foundation_libc_panic_handler(char const * msg_ptr, size_t msg_len);
+#ifdef __cplusplus
+}
+#endif
 
 #endif
