@@ -236,6 +236,7 @@ pub const Mac = struct {
             .rx_reason = self.rx_reason,
             .tx_reason = self.tx_reason,
             .rx_owned = guard_rx orelse self.rx_active,
+            .rx_receiving = self.rx_active,
             .rx_dma_finished = self.rx_finished,
             .peer_dma_finished = self.peer_finished,
             .peer_active = peer_active,
@@ -696,6 +697,10 @@ pub const Mac = struct {
                     switch (latch.latch) {
                         .rx_abort => {
                             self.rx_reason = latch.reason;
+                            switch (latch.reason) {
+                                2...6, 8, 9 => self.rx_active = false,
+                                else => {},
+                            }
                             if (latch.reason == 16 or latch.reason == 18) {
                                 if (self.ack_count != 0 and self.acks[self.ack_count - 1].arm == self.arm)
                                     self.acks[self.ack_count - 1].lost = true;

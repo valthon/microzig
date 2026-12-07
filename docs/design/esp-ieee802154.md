@@ -132,9 +132,12 @@ come from ESP-IDF v6.1.1 `ieee802154_common_ll.h`. The vendor paths are in
 A data RX retirement can also see TX_ACK_STOP after software releases a busy
 arm without an ACK obligation when hardware auto-ACK is enabled. RX_DONE with
 finished DMA or ACK_TX_DONE can establish this retirement path even when a
-co-latched data reject suppresses delivery and ACK credit. Accept
-this commanded abort after verified STOP with no successor SFD or END, and
-keep the DMA pin through the final snapshot and stale clear. For an active
+co-latched reject that retires the arm suppresses delivery and ACK credit. Accept
+this commanded abort or a classified ACK timeout or coexistence loss after
+verified STOP with no successor SFD or END, and keep the DMA pin through the final snapshot and stale clear. After a data
+reject that retires the arm, such as reason 7, a late RX_DONE can precede STOP. Accept
+reason 17 with that RX_DONE and no new SFD or ACK_TX_DONE, and drop the frame:
+its ACK was stopped, so the sender retries. For an active
 data arm whose first RX_DONE is in the final snapshot, reason 17 requires a
 classified ACK obligation. C6 can latch TX_ACK_STOP while waiting for software
 to generate the enhanced ACK, as observed in req-023 `B-c6test-close-test.log`
@@ -389,23 +392,24 @@ settlement. A current-attempt matching ACK_RX_DONE is sufficient without an RX S
 (ESP-IDF v6.1.1 `esp_ieee802154_dev.c:isr_handle_ack_rx_done`). In that case publish a null
 ACK timestamp. Clear both peer latches before arming each attempt.
 
-- **Data RX (R/B).** Reasons 2–9 reject the arm. A live RX_STOP (1) also rejects it before
-  DMA attribution. The H2 filter trace in req-018 sampled reason 1 on the malformed
-  probe before any STOP command. ESP-IDF v6.1.1
-  `esp_ieee802154_dev.c:isr_handle_rx_phase_rx_abort` treats RX_STOP as a no-op.
-  If an earlier SFD is recorded and a fresh SFD accompanies RX_DONE or ACK_TX_DONE,
-  a live reject cannot identify the earlier completion. Fault before discarding the
-  latches or attributing DMA. Otherwise suppress delivery and ACK credit from the
-  companion latches. On a busy auto-ACK arm, retain completion evidence for STOP
-  validation and hold its DMA lease until retirement. Release the reservation
-  and resume only a live continuation. Commanded RX STOP retires
-  an unfinished reception without a result and preserves a valid END already earned.
-  An unknown reason faults. The live RX_STOP rule applies only before an ACK is owed.
-  Cases: `live data RX_STOP rejects malformed reception and rearms`,
-  `a successor data reject cannot discard an earlier completion`, `precedence/data_reject`,
-  `precedence/data_stop_end`, `precedence/data_fault`. The reject case includes legacy
-  `ieee802154_rx.zig` test “filtered frame then valid frame completes within original receive window”.
-- **Our ACK (R/B → A, A).** A data reject suppresses that frame's ACK evidence. After accepted
+- **Data RX (R/B).** Before STOP, reasons 2–6, 8 and 9 without an END or ACK
+  terminal release frame ownership while retaining the RX command, DMA, reserved
+  slot and continuation timer. Clear the saved SFD and cancel the RX terminal
+  timer. Settings, transmit, sleep, channel changes and parking use their normal
+  unowned-arm paths. The settings generation pin, expired response arm and
+  exhausted CSMA backoff keep quiet handoff work pending across a Busy guard.
+  Retry on a fresh unowned sample. If the guard sees a reject without an END
+  or ACK terminal, proceed to STOP even if the earlier RX state sample showed
+  an active reception. If the guard consumes a pending CSMA slot, rearm the
+  slot for the next service unless the handoff cancels TX. A verified STOP
+  snapshot leaves the continuation latch for service or cancellation.
+  Reason 7 retires the arm
+  because the MAC needs RX_START after grant loss. Preserve existing handling for
+  uncommanded RX_STOP (1), unknown reasons and own-ACK reasons. Once STOP is
+  issued, use the retirement rules with the departing arm's DMA pinned.
+  The diagnostic retention path can consume the arm's slot for tagged CRC or
+  coex evidence and retire the arm before reserving another slot.
+- **Our ACK (R/B → A, A).** Use the co-latch table below for data rejects. After accepted
   RX, ACK timeout or coex abort defeats co-latched ACK_TX_DONE and publishes the frame with flags
   clear. An ACK-security error faults in portable mode. Quiet RX commitment excludes a
   STOP that interrupts an owed ACK.
@@ -428,19 +432,36 @@ ACK timestamp. Clear both peer latches before arming each attempt.
   For a retained sender producer, classify both abort sources in the final read and
   preserve published results. A peer TX_ABORT reason goes to the ACK rule after valid TX_DONE. Cases: `precedence/tx_cca_abort`, `precedence/tx_stop_end`, `precedence/tx_fault`.
 - **ACK candidate (C/T settlement, W).** Reasons 2–6, 8 and 9 reject the candidate and suppress its
-  co-latched ACK_RX_DONE. A CRC-good but nonmatching DMA candidate also rejects. If MAC status
-  still shows ACK RX active, retain the original wait. If it ended on rejection, resolve no-ACK.
+  co-latched ACK_RX_DONE. A CRC-good but nonmatching DMA candidate also rejects. For a
+  hardware reject, keep the original wait for the matching ACK or timeout. For a
+  nonmatching ACK_RX_DONE without a reject reason, resolve no-ACK if ACK RX ended.
   MAC timeout resolves no-ACK unless valid matching ACK_RX_DONE also proves completion, following
   vendor ISR ordering. Commanded ACK RX STOP preserves an earned match or resolves no-ACK
   without retry. Coex break under exclusive ownership, other unexpected aborts and unreadable
   producer state fault. Once valid TX_DONE establishes sender ACK wait, a fault or
   unexpected abort in C/T or W terminates no_ack unless a valid matching ACK survives
-  precedence. An earned match yields acked. Neither fault outcome retries. Cases: `precedence/peer_reject_active`, `precedence/peer_reject_terminal`,
+  precedence. An earned match yields acked. Neither fault outcome retries. Cases: `precedence/peer_reject_active`, `precedence/peer_reject_inactive_sample`,
   `precedence/peer_timeout_done`, `precedence/peer_stop_done`, `precedence/peer_fault`.
 - **Measurement (M).** ED_ABORT or ED_COEX_REJECT ends with Aborted and suppresses ED_DONE.
   Commanded ED STOP preserves an earned result or publishes Aborted. Unknown or uncommanded
   STOP reasons fault. Cases: `precedence/ed_abort`, `precedence/ed_stop_done`,
   `precedence/ed_fault`. Standalone CCA uses the same rule.
+
+For ordinary data rejects before STOP, reconcile co-latched evidence before clearing it.
+
+| Co-latched evidence in R/B | Result |
+| --- | --- |
+| Reject with neither RX_END nor ACK_TX_DONE | Discard any co-latched SFD and its watchdog. Keep the arm unclaimed and accept a subsequent END. |
+| RX_RESTART + RX_END with finished DMA, no ACK_TX_DONE, no active reception and no competing SFD | Validate and deliver with the END-based timestamp. Settle a later ACK terminal normally. If filter, CRC or DMA validation fails, retire the arm and account for any hardware ACK while retiring. |
+| Other reject + RX_END, or any reject + ACK_TX_DONE | Release the arm and preserve the retirement evidence for STOP. Suppress delivery and ACK credit. Tagged diagnostics can retain eligible CRC-rejected DMA. A fresh SFD after a saved SFD with a co-latched END or ACK terminal is the existing ambiguity fault. |
+
+ESP-IDF v6.1.1 masks ordinary RX and peer ACK RX rejects in
+`esp_ieee802154_dev.c:ieee802154_mac_init` and restores the ordinary RX mask in
+`next_operation` after timed RX. The C6 and H2 LL share the reason codes and
+interrupt-mask helpers in `ieee802154_common_ll.h`. The peer path enables
+RX_ACK_TIMEOUT and leaves the per-candidate aborts to the test path in
+`isr_handle_tx_abort`. The portable driver keeps the reject interrupts for
+ownership and diagnostics while retaining the existing hardware ACK wait.
 
 | Event | D | I | R | B | A | C | T | W | M | Cleared |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
@@ -1025,9 +1046,10 @@ peer ACK co-latched with ACK timeout still qualifies as an earned terminal.
 Chained CCA_BUSY and CCA_FAILED in service
 or the verified STOP snapshot complete with no TX start and earn no STOP
 coverage. A natural RX rejection or ED/CCA abort also earns no STOP coverage.
-Attribute RX evidence to the arm that latched the probe's SFD. C6 can retire a
-previous RX arm on RX_RESTART before the probe arrives, and an RX_RESTART on
-the probe arm earns no timing coverage. For own-ACK trials,
+Attribute RX evidence to the arm that latched the probe's SFD. RX_RESTART can
+clear frame ownership within the same arm. A probe that ends with RX_RESTART latched
+is delivered and scored normally; one whose evidence was discarded earns no
+timing coverage. For own-ACK trials,
 derive RX delivery from RX_DONE and verify ACK flags separately. A request with
 its first RX_DONE in the verified STOP snapshot and a commanded RX or ACK abort
 can be delivered with both flags clear before any Pending or Notify write.

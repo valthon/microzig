@@ -78,7 +78,7 @@ pub const CompareTrial = struct {
 };
 
 pub const Bench = struct {
-    samples: [384]TraceSample = undefined,
+    samples: [768]TraceSample = undefined,
     len: usize = 0,
     lost: usize = 0,
     capture: bool = true,
@@ -270,6 +270,7 @@ pub fn Executor(comptime wake: system.CPU_Interrupt, comptime instrumented: bool
                 .rx_reason = if (bits.rx_abort) rx.RX_ABORT_STATUS else 0,
                 .tx_reason = if (bits.tx_abort) tx.TX_ABORT_STATUS else 0,
                 .rx_owned = rx_owned,
+                .rx_receiving = rx.RX_STATE > receive_sfd,
                 // A TX or chained CCA still in progress can enter peer RX
                 // before EVENT_STATUS reports TX_DONE in this snapshot.
                 .peer_active = !quiescent,

@@ -538,6 +538,7 @@ fn close(suite: []const u8, radio: Interface, device: *Driver, trace_totals: *Tr
     radio.set_promiscuous(false);
     std.log.info("CLOSE send h to peer, then c to this board", .{});
     if ((read_decimal(20_000_000, 'c') orelse 0) != 'c') return error.PeerSetupTimeout;
+    try wait_clear_channel(suite, radio, device);
     const chain = frame(1, 3, 0x41, false, .{ 'C', 'L' });
     const chain_tx = try send(radio, &chain, true);
     var chain_arm: ?u32 = null;
@@ -676,8 +677,13 @@ fn close_trial(suite: []const u8, radio: Interface, device: *Driver, producer: C
     bench.retain_own_ack_latch = producer.owes_ack();
     defer bench.retain_own_ack_latch = false;
     const bytes = frame(1, 3, 0x60 + @as(u8, @intCast(index)), producer == .peer, .{ 'C', 'L' });
+    if (producer == .tx_sfd) try wait_clear_channel(suite, radio, device);
 
     const rx_arm = if (producer == .rx or producer.owes_ack()) blk: {
+        // Another device's frame can end a trial before its own probe is
+        // sent. Let that probe pass with the receiver off, so that the next
+        // trial does not receive it.
+        pause_ms(250);
         try radio.receive(channel);
         std.log.info("CLOSE producer={s} delay_us={d} send {c} to peer now", .{
             @tagName(producer), delay, @as(u8, if (producer == .rx) 's' else if (producer == .enhanced_own_ack) 'e' else 'a'),
@@ -730,6 +736,7 @@ fn close_trial(suite: []const u8, radio: Interface, device: *Driver, producer: C
     const close_id = bench.trace_close;
     const mask = producer.terminal();
     const rx_done_mask = CloseProducer.rx.terminal();
+    const own_ack_done_mask = CloseProducer.own_ack.terminal();
     var evidence: close_sweep.Evidence = .{};
     var stop_raw: ?u13 = null;
     var saw_retired = false;
@@ -759,9 +766,12 @@ fn close_trial(suite: []const u8, radio: Interface, device: *Driver, producer: C
             evidence.note_aborts(rx_abort, tx_abort, final);
             const rx_reason = rx_abort orelse 0;
             const tx_reason = tx_abort orelse 0;
-            const rejected = (rx_reason >= 2 and rx_reason <= 9) or (!final and rx_reason == 1);
-            rx_rejected = rx_rejected or rejected;
-            if (!final and !rejected and entry.raw & rx_done_mask != 0) service_rx_done = true;
+            const rx_ended = entry.raw & rx_done_mask != 0;
+            // The frame that ends with RX_RESTART (9) latched is the one the MAC restarted for.
+            const restarted = !final and rx_reason == 9 and rx_ended and entry.raw & own_ack_done_mask == 0;
+            const rejected = !restarted and ((rx_reason >= 2 and rx_reason <= 9) or (!final and rx_reason == 1));
+            rx_rejected = rejected or (rx_rejected and !rx_ended);
+            if (!final and !rejected and rx_ended) service_rx_done = true;
             if (producer == .tx_sfd and assessment == null) assessment = close_sweep.CcaTerminal.from_reason(tx_reason);
             if (producer.owes_ack() and !rejected and ack_terminal == null)
                 ack_terminal = close_sweep.AckTerminal.from_snapshot(entry.raw & mask != 0, rx_reason);
@@ -936,11 +946,42 @@ fn close_trial(suite: []const u8, radio: Interface, device: *Driver, producer: C
     return result;
 }
 
+/// Other transmitters make CCA-gated trials inconclusive. A CCA that stays
+/// busy on a channel this reports as quiet still fails the sweep.
+fn wait_clear_channel(suite: []const u8, radio: Interface, device: *Driver) !void {
+    const threshold = try radio.get_cca_threshold();
+    const deadline = radio.now_us() + 10_000_000;
+    var busy: usize = 0;
+    var loudest: i8 = std.math.minInt(i8);
+    while (true) {
+        const peak = try radio.energy_scan_blocking(channel, 128, 20_000, null);
+        if (peak < threshold) break;
+        busy += 1;
+        loudest = @max(loudest, peak);
+        if (radio.now_us() >= deadline) {
+            check(suite, "clear_channel", false, "busy_scans={d} peak_dbm={d} threshold_dbm={d}", .{ busy, loudest, threshold });
+            break;
+        }
+        reset_trace(device);
+        pause_ms(1);
+    }
+    if (busy != 0) std.log.info("CLOSE channel busy_scans={d} peak_dbm={d}", .{ busy, loudest });
+    reset_trace(device);
+}
+
 fn close_received_frame(radio: Interface, device: *Driver, delay: u32) !u32 {
     for (0..500) |_| {
         const cs = microzig.interrupt.enter_critical_section();
         defer cs.leave();
         if (radio.state() == .disabled) return error.Aborted;
+        // The interrupt handler can consume an SFD between polls.
+        var samples = std.mem.reverseIterator(device.bench().trace());
+        while (samples.next()) |sample| {
+            if (sample.point != .rx_sfd or sample.arm != device.bench().trace_arm) continue;
+            hal.time.sleep_us(delay -| (radio.now_us() -| sample.us));
+            try radio.sleep();
+            return sample.arm;
+        }
         if (device.bench_bracket_sfd(true, 0, 20_000)) |bracket| {
             hal.time.sleep_us(delay);
             try radio.sleep();
