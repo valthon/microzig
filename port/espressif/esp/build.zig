@@ -74,6 +74,8 @@ pub fn init(dep: *std.Build.Dependency) ?Self {
 
     const esp_image_dep = b.dependency("microzig/tools/esp-image", .{});
     const esp_image_mod = esp_image_dep.module("esp_image");
+    // ESP-IDF partitions_singleapp.csv. Custom layouts can supply their app slot size.
+    const factory_partition_size = 1024 * 1024;
 
     const esp_wifi_sys_dep = b.lazyDependency("esp-wifi-sys", .{}) orelse return null;
     const esp_wifi_driver_mod = make_esp_wifi_driver_module(b, esp_wifi_sys_dep, "esp32c3", esp32_c3_zig_target);
@@ -84,6 +86,7 @@ pub fn init(dep: *std.Build.Dependency) ?Self {
         .dep = dep,
         .preferred_binary_format = .{ .esp = .{
             .chip_id = .esp32_c3,
+            .app_partition_size = factory_partition_size,
             .flash_mode = .dio,
             .flash_size = .@"4mb",
             .flash_freq = .@"40m",
@@ -152,6 +155,7 @@ pub fn init(dep: *std.Build.Dependency) ?Self {
         .preferred_binary_format = .{ .esp = .{
             .chip_id = .esp32_c6,
             .flash_mode = .dio,
+            .app_partition_size = factory_partition_size,
             .flash_size = .@"4mb",
             .flash_freq = .@"40m",
         } },
@@ -222,6 +226,7 @@ pub fn init(dep: *std.Build.Dependency) ?Self {
             .esp = .{
                 .chip_id = .esp32_h2,
                 .flash_mode = .dio,
+                .app_partition_size = factory_partition_size,
                 .flash_size = .@"2mb",
                 // ESP-IDF v6.1.1 bootloader_support/include/esp_app_format.h:
                 // code 0 divides the H2 flash clock source by two.
