@@ -1,0 +1,28 @@
+.{
+    .name = .openthread,
+    .version = "0.0.0",
+    .fingerprint = 0xf0a58019e53212db,
+    .paths = .{
+        "README.md",
+        "build.zig",
+        "build.zig.zon",
+        "include",
+        "src",
+        "test",
+    },
+    .dependencies = .{
+        .openthread = .{
+            .url = "https://github.com/openthread/openthread/archive/refs/tags/v2026.12.0.tar.gz",
+            .hash = "N-V-__8AAJjIwAFLGd5F16r010ZODXZVNezztlRSM1pPsF3P",
+            .lazy = true,
+        },
+        // The release OpenThread's third_party/mbedtls submodule pins.
+        .mbedtls = .{
+            .url = "https://github.com/Mbed-TLS/mbedtls/archive/refs/tags/mbedtls-3.6.8.tar.gz",
+            .hash = "N-V-__8AAJiVmgK8m52FlgB-3nQfNv4JiOPOA4rdnbtfFuq8",
+            .lazy = true,
+        },
+        .drivers = .{ .path = "../../drivers" },
+        .foundationlibc = .{ .path = "../foundation-libc" },
+    },
+}

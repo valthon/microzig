@@ -1,6 +1,9 @@
 #ifndef _FOUNDATION_LIBC_MATH_H_
 #define _FOUNDATION_LIBC_MATH_H_
 
+#ifdef __cplusplus
+extern "C" {
+#endif
 typedef float  float_t;
 typedef double double_t;
 
@@ -217,5 +220,8 @@ long double   fmal(long double x, long double y, long double z);
 #define islessequal(x, y)
 #define islessgreater(x, y)
 #define isunordered(x, y)
+#ifdef __cplusplus
+}
+#endif
 
 #endif

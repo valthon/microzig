@@ -19,6 +19,7 @@ jobs:
       printer: ${{ steps.paths.outputs.printer }}
       stm32: ${{ steps.paths.outputs.stm32 }}
       network: ${{ steps.paths.outputs.network }}
+      openthread: ${{ steps.paths.outputs.openthread }}
       build: ${{ steps.paths.outputs.build }}
     steps:
       - name: Checkout
@@ -56,6 +57,7 @@ jobs:
           printer=$all
           stm32=$all
           network=$all
+          openthread=$all
           build=$all
           if [[ "$all" == false ]]; then
             while IFS= read -r -d '' path; do
@@ -70,6 +72,7 @@ jobs:
                   printer=true
                   stm32=true
                   network=true
+                  openthread=true
                   build=true
                   ;;
               esac
@@ -96,6 +99,7 @@ jobs:
                 modules/network/*|modules/lwip/*|modules/foundation-libc/*) network=true ;;
               esac
               case "$path" in
+                drivers/*) openthread=true ;;
                 tools/*) build=true ;;
               esac
             done < "$RUNNER_TEMP/changed-paths"
@@ -109,6 +113,7 @@ jobs:
             echo "printer=$printer"
             echo "stm32=$stm32"
             echo "network=$network"
+            echo "openthread=$openthread"
             echo "build=$build"
           } >> "$GITHUB_OUTPUT"
 
@@ -149,6 +154,26 @@ jobs:
       - name: Unit Test Network
         run: zig build test
         working-directory: modules/network
+
+  test-openthread:
+    needs: changes
+    if: needs.changes.outputs.openthread == 'true'
+    name: Test and link OpenThread
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+      - name: Setup Zig
+        uses: mlugg/setup-zig@v2
+      - name: Check libc formatting
+        run: zig build test
+        working-directory: modules/foundation-libc
+      - name: Test the OpenThread platform
+        run: zig build test -j4
+        working-directory: modules/openthread
+      - name: Link both roles on Thumb and RV32
+        run: zig build check -j4
+        working-directory: modules/openthread
 
   unit-test-regz:
     needs: changes

@@ -27,6 +27,7 @@ pub fn build(b: *std.Build) void {
         }),
     });
 
+    libc.root_module.addCSourceFile(.{ .file = b.path("src/printf.c"), .flags = &.{"-ffreestanding"} });
     libc.root_module.addIncludePath(b.path("include"));
     for (header_files) |header_name|
         libc.installHeader(
@@ -37,6 +38,27 @@ pub fn build(b: *std.Build) void {
     libc.installHeadersDirectory(b.path("include/foundation"), "foundation", .{});
 
     b.installArtifact(libc);
+    if (!b.isRoot()) return;
+
+    const test_module = b.createModule(.{
+        .target = b.graph.host,
+        .optimize = .safe,
+        .link_libc = true,
+    });
+    test_module.addCSourceFile(.{ .file = b.path("src/printf_test.c") });
+    test_module.addCSourceFile(.{
+        .file = b.path("src/printf.c"),
+        .flags = &.{ "-Dsnprintf=foundation_snprintf", "-Dvsnprintf=foundation_vsnprintf" },
+    });
+    const tests = b.addExecutable(.{ .name = "foundation-printf-test", .root_module = test_module });
+    const string_tests = b.addTest(.{ .root_module = b.createModule(.{
+        .root_source_file = b.path("src/modules/string.zig"),
+        .target = b.graph.host,
+        .optimize = .safe,
+    }) });
+    const test_step = b.step("test", "Run host tests");
+    test_step.dependOn(&b.addRunArtifact(tests).step);
+    test_step.dependOn(&b.addRunArtifact(string_tests).step);
 }
 
 const header_files = [_][]const u8{
@@ -50,6 +72,7 @@ const header_files = [_][]const u8{
     "stdlib.h",
     "string.h",
     "tgmath.h",
+    "time.h",
     "uchar.h",
     "foundation/libc.h",
 };

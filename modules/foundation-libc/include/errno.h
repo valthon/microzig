@@ -7,6 +7,12 @@
 
 #define errno (*__get_errno())
 
+#ifdef __cplusplus
+extern "C" {
+#endif
 int * __get_errno(void);
+#ifdef __cplusplus
+}
+#endif
 
 #endif

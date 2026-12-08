@@ -1,0 +1,82 @@
+# OpenThread
+
+The module builds the OpenThread core and its pinned Mbed TLS dependency. Select
+`ftd` for a device that can route or lead the network, or `mtd` for a minimal
+end device. Both builds configure Thread 1.4.
+
+Declare the OpenThread package as a lazy dependency in your application's
+`build.zig.zon`. When building a Thread application, request the dependency
+with the firmware target and optimization mode.
+
+```zig
+const thread = b.dependencyLazy("openthread", .{
+    .target = firmware_target,
+    .optimize = optimize,
+    .role = .ftd,
+}) catch return;
+firmware.add_app_import("openthread", thread.module("openthread"), .{
+    .depend_on_microzig = true,
+});
+```
+
+Provide a radio that implements the enhanced IEEE 802.15.4 contract and
+`set_accept_unaddressed`, a `ClockDevice`, a stable EUI-64, and a hardware
+entropy source. Use `openthread.settings.Key` and
+`openthread.settings.store_options(Flash, sector_count, config)` to configure
+your key-value store type. Pass that type and the same settings config to
+`Node`. The node owns the settings store and opens it on the supplied flash.
+
+```zig
+var node: openthread.Node(.{ .Settings = Store, .settings_config = config }) = undefined;
+try node.init(.{
+    .radio = radio,
+    .clock = clock,
+    .flash = flash,
+    .entropy = fill_random,
+    .eui64 = eui64,
+    .fatal = handle_fatal,
+});
+```
+
+The fatal callback takes an `openthread.FatalCause` and does not return. The
+node disables the radio before reporting a radio, store, exhausted-counter, entropy, assertion,
+or reset-request failure. Adding a setting to a full store returns
+`OT_ERROR_NO_BUFS`. You can supply an AES-128 block function through the
+optional `aes` field. Mbed TLS provides AES in software by default.
+
+Keep the node and flash backend at stable addresses. Run the OpenThread APIs
+and `node.process()` in one foreground context. Set the active dataset and enable
+IPv6 and Thread through `openthread.c`. Use `openthread.abi` for C structures
+with bitfields. Process pending work when `node.wake()` reports it, or when
+`node.next_deadline()` is reached on the supplied clock. The application's
+sleep entry must handle notifications racing with sleep. To release a node,
+disable Thread, IPv6, and the link before calling `node.deinit()`.
+
+A router holds up to 10 children; `max_children` changes that, and the settings store grows with
+it. Set `commissioner = true` on a device that admits joiners.
+
+Host builds can set `multiple_instances = true` to run up to three instances
+in the same foreground context. Before calling the C API directly, enter the
+node's scope with `const scope = node.enter();` and `defer scope.leave();`.
+
+On a POSIX host, run `zig build test` with OpenThread assertions enabled and
+`zig build test -Doptimize=ReleaseFast` with them disabled. Run
+`zig build check` for the freestanding ReleaseSmall link checks.
+
+## Distribution
+
+OpenThread v2026.12.0 is licensed under BSD-3-Clause. Its Mbed TLS 3.6.8
+dependency is used under Apache-2.0. When distributing firmware, reproduce the
+OpenThread copyright, conditions, and disclaimer in the product documentation
+or accompanying materials. Include the Mbed TLS Apache-2.0 license and
+applicable attribution notices. Retain notices in source distributions and
+identify any modified files as required by the applicable license.
+[OpenThread license](https://github.com/openthread/openthread/blob/v2026.12.0/LICENSE)
+[Mbed TLS license](https://github.com/Mbed-TLS/mbedtls/blob/mbedtls-3.6.8/LICENSE)
+
+The OpenThread notice reserves patent and other rights that its source license
+does not grant. The Thread Group states that membership is required to ship
+Thread technology. Shipping a product requires its own assessment of those
+rights and of the Thread Group's certification and trademark requirements.
+This package makes no certification claim and uses no Thread certification
+mark. [OpenThread notice](https://github.com/openthread/openthread/blob/v2026.12.0/NOTICE)
