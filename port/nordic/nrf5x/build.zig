@@ -576,13 +576,23 @@ fn add_radio_tests(b: *std.Build, test_step: *std.Build.Step, optimize: std.buil
     }
     generate.addFileArg2(nrfx.path("bsp/stable/mdk/nrf52/nrf52840/nrf52840.svd"), .{});
 
-    const radio_interface = b.createModule(.{
-        .root_source_file = b.path("../../../drivers/src/base/IEEE802154_Radio.zig"),
+    const radio_drivers = b.createModule(.{
+        .root_source_file = b.path("../../../drivers/src/root.zig"),
         .target = b.graph.host,
     });
-    for ([_]bool{ false, true }) |coex| {
+    const config = b.addOptions();
+    config.addOption(bool, "asserts", true);
+    radio_drivers.addOptions("config", config);
+    for ([_]struct { coex: bool, enhanced: bool }{
+        .{ .coex = false, .enhanced = false },
+        .{ .coex = true, .enhanced = false },
+        .{ .coex = false, .enhanced = true },
+        .{ .coex = true, .enhanced = true },
+    }) |profile| {
+        const coex = profile.coex;
         const options = b.addOptions();
         options.addOption(bool, "coex", coex);
+        options.addOption(bool, "enhanced", profile.enhanced);
         const bindings = b.createModule(.{
             .root_source_file = b.path("src/hal/radio/ieee802154_coex_fake.zig"),
             .target = b.graph.host,
@@ -591,7 +601,7 @@ fn add_radio_tests(b: *std.Build, test_step: *std.Build.Step, optimize: std.buil
             .root_source_file = b.path("src/radio_test_microzig.zig"),
             .target = b.graph.host,
             .imports = &.{
-                .{ .name = "radio_interface", .module = radio_interface },
+                .{ .name = "radio_drivers", .module = radio_drivers },
                 .{ .name = "radio_test_options", .module = options.createModule() },
                 .{ .name = "nrf5x_build_options", .module = hal_build_options(b, false) },
                 .{ .name = "fake_mpsl", .module = bindings },
@@ -615,7 +625,7 @@ fn add_radio_tests(b: *std.Build, test_step: *std.Build.Step, optimize: std.buil
                     .{ .name = "nrf_sdc", .module = bindings },
                 },
             }),
-            .filters = if (coex) &.{"coex driver:"} else &.{},
+            .filters = if (coex) &.{ "coex driver:", "enhanced coex:" } else &.{},
         });
         const run = b.addRunArtifact(tests);
         if (coex) run.stdio = .inherit;

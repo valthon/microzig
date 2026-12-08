@@ -1,6 +1,7 @@
 //! Timing and state shared by the timeslot callback and foreground pump.
 const std = @import("std");
 const phy = @import("ieee802154_phy.zig");
+const enhanced = @import("microzig").options.hal.ieee802154_enhanced;
 
 pub const Priority = enum { ble_first, escalate_starved };
 pub const Hfclk = enum { xtal_guaranteed, no_guarantee };
@@ -28,7 +29,12 @@ pub const Phase = enum(u32) {
 };
 
 // Bench peaks and allowances are in the coexistence design's timing budget.
-pub const mask_max_us = 275;
+// The enhanced resolver can run CCM* under the mask. Table 5 allows
+// twenty ECB blocks at 18 µs each. The remaining allowance covers packet
+// handling, header fingerprinting and digest comparison. Payload hashing
+// runs before taking the mask.
+const crypto_mask_us = 450;
+pub const mask_max_us = 275 + if (enhanced) crypto_mask_us else 0;
 pub const timer_entry_us = 225;
 const start_entry_us = 10;
 const start_work_us = 140;
@@ -57,7 +63,10 @@ pub const min_extension_slack_us = 87;
 pub const setup_us = mask_max_us;
 pub const service_us = mask_max_us + timer_entry_us + extension_processing_us;
 pub const tx_overhead_us = setup_us + 2 * service_us;
-pub const ack_us = 544 + service_us;
+pub const enhanced_ack_psdu = 64;
+const legacy_ack_psdu = 5;
+pub const ack_us = 544 + service_us +
+    if (enhanced) (enhanced_ack_psdu - legacy_ack_psdu) * 32 else 0;
 pub const measurement_air_us = 168;
 pub const measurement_us = setup_us + measurement_air_us + service_us;
 pub const rssi_ready_us = setup_us + 4;

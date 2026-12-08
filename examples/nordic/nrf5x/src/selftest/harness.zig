@@ -100,9 +100,12 @@ pub fn finish(suite: []const u8) noreturn {
     mark(3);
     append_done(suite);
     mark(4);
-    nrf.clocks.hfxo.start();
+    if (!microzig.options.hal.ble) nrf.clocks.hfxo.start();
     mark(5);
-    usb_device = .init();
+    usb_device = if (microzig.options.hal.ble)
+        USBD.init() catch @panic("USB HFCLK unavailable")
+    else
+        .init();
     mark(6);
     serve(true, null, null, {});
 }

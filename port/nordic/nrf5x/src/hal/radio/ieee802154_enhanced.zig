@@ -1,0 +1,293 @@
+//! Key ownership and packet preparation for the opt-in 802.15.4 MAC.
+const std = @import("std");
+const microzig = @import("microzig");
+const codec = microzig.drivers.ieee802154;
+const Interface = microzig.drivers.base.IEEE802154_Radio;
+const Sha256 = std.crypto.hash.sha2.Sha256;
+const PayloadDigest = [Sha256.digest_length]u8;
+
+pub const Key = struct {
+    bytes: [16]u8 = @splat(0),
+    next: u32 = 0,
+    has_been_current: bool = false,
+    identity: u64 = 0,
+
+    pub fn available(self: *const Key) ?u32 {
+        return if (self.next == std.math.maxInt(u32)) null else self.next;
+    }
+};
+
+pub const Keys = struct {
+    index: u8 = 0,
+    slots: [3]Key = @splat(.{}),
+    aliases: [3]u2 = .{ 0, 1, 2 },
+    latest_identity: u64 = 0,
+
+    pub fn wipe(self: *Keys) void {
+        std.crypto.secureZero(u8, std.mem.asBytes(&self.slots));
+        self.index = 0;
+    }
+
+    pub fn install(self: *Keys, incoming: *const Interface.MacKeys) Interface.Error!void {
+        if (incoming.index > 128) return error.InvalidArgument;
+        if (incoming.index == 0) {
+            self.wipe();
+            return;
+        }
+
+        var next: Keys = .{ .index = incoming.index, .latest_identity = self.latest_identity };
+        defer next.wipe();
+        const bytes = [_]*const [16]u8{ &incoming.previous, &incoming.current, &incoming.next };
+        for (bytes, 0..) |key, i| {
+            // Multiple indexes can name the same AES key. They must draw
+            // from the same counter since the key index is not in the nonce.
+            const match = for (bytes[0..i], 0..) |earlier, j| {
+                if (std.mem.eql(u8, key, earlier)) break j;
+            } else i;
+            next.aliases[i] = @intCast(match);
+            const slot = &next.slots[match];
+            if (match == i) {
+                slot.bytes = key.*;
+                slot.next = incoming.frame_counter;
+                if (self.index != 0) {
+                    for (self.aliases) |old_index| {
+                        const old = &self.slots[old_index];
+                        if (!std.mem.eql(u8, &old.bytes, key)) continue;
+                        slot.next = old.next;
+                        slot.has_been_current = old.has_been_current;
+                        slot.identity = old.identity;
+                        break;
+                    }
+                }
+            }
+            if (slot.identity == 0) {
+                next.latest_identity += 1;
+                slot.identity = next.latest_identity;
+            }
+            if (i == 1) slot.has_been_current = true;
+        }
+        self.wipe();
+        self.* = next;
+    }
+
+    pub fn lookup(self: *Keys, index: u8) ?*Key {
+        if (self.index == 0) return null;
+        const previous: u8 = if (self.index == 1) 128 else self.index - 1;
+        const next: u8 = if (self.index == 128) 1 else self.index + 1;
+        const position: usize = if (index == previous) 0 else if (index == self.index) 1 else if (index == next) 2 else return null;
+        const key = &self.slots[self.aliases[position]];
+        return if (key.has_been_current) key else null;
+    }
+
+    pub fn raise(self: *Keys, counter: u32) void {
+        if (self.lookup(self.index)) |key| key.next = @max(key.next, counter);
+    }
+};
+
+const Probe = struct { peer: Interface.Peer, metrics: Interface.LinkMetrics };
+
+const tx_history_capacity = 8;
+const TxSeal = struct {
+    key_identity: u64 = 0,
+    counter: u32 = 0,
+    header_fingerprint: u64 = 0,
+    payload_digest: PayloadDigest = @splat(0),
+};
+
+pub const State = struct {
+    keys: Keys = .{},
+    tx_history: [tx_history_capacity]TxSeal = @splat(.{}),
+    tx_history_next: usize = 0,
+    csl: ?Interface.Csl = null,
+    sample_us: u64 = 0,
+    probes: [16]?Probe = @splat(null),
+    ack_packet: [1 + codec.frame.max_ack_frame_len]u8 align(4) = undefined,
+    ack_crypto_ok: bool = true,
+    timing: Timing = .{},
+
+    pub fn record_tx_seal(self: *State, key: *const Key, counter: u32, header: []const u8, counter_offset: usize, digest: *const PayloadDigest) void {
+        const entry = &self.tx_history[self.tx_history_next];
+        entry.key_identity = key.identity;
+        entry.counter = counter;
+        entry.header_fingerprint = tx_header_fingerprint(key, header, counter_offset);
+        entry.payload_digest = digest.*;
+        self.tx_history_next = (self.tx_history_next + 1) % tx_history_capacity;
+    }
+
+    fn matches_tx_seal(self: *const State, key: *const Key, counter: u32, fingerprint: u64, digest: *const PayloadDigest) bool {
+        for (&self.tx_history) |*entry| {
+            if (entry.key_identity == key.identity and entry.counter == counter and
+                entry.header_fingerprint == fingerprint and std.mem.eql(u8, &entry.payload_digest, digest))
+                return true;
+        }
+        return false;
+    }
+
+    pub fn set_probe(self: *State, peer: Interface.Peer, metrics: Interface.LinkMetrics) Interface.Error!void {
+        const count = @popCount(@as(u8, @bitCast(metrics)) & 7);
+        if (count > 2) return error.InvalidArgument;
+        var empty: ?*?Probe = null;
+        for (&self.probes) |*entry| {
+            if (entry.*) |*probe| {
+                if (!std.mem.eql(u8, &probe.peer.extended, &peer.extended)) continue;
+                entry.* = if (count == 0) null else .{ .peer = peer, .metrics = metrics };
+                return;
+            } else if (empty == null) empty = entry;
+        }
+        if (count == 0) return error.NotFound;
+        const entry = empty orelse return error.NoSpace;
+        entry.* = .{ .peer = peer, .metrics = metrics };
+    }
+
+    pub fn probe_for(self: *const State, address: *const ?Interface.Address, rx: *const Interface.RxFrame, result: *codec.ack.Probing) ?*const codec.ack.Probing {
+        for (&self.probes) |*entry| {
+            const probe = if (entry.*) |*probe| probe else continue;
+            if (!codec.frame.peer_matches(&probe.peer, address)) continue;
+            result.* = .{
+                .peer = &probe.peer,
+                .metrics = probe.metrics,
+                .lqi = rx.lqi,
+                .rssi_dbm = rx.rssi,
+                .sensitivity_dbm = -100,
+            };
+            return result;
+        }
+        return null;
+    }
+};
+
+fn tx_header_fingerprint(key: *const Key, header: []const u8, counter_offset: usize) u64 {
+    // Hash the authenticated header around the counter.
+    var hash = std.crypto.auth.siphash.SipHash64(2, 4).init(&key.bytes);
+    defer std.crypto.secureZero(u8, std.mem.asBytes(&hash));
+    hash.update(header[0..counter_offset]);
+    hash.update(header[counter_offset + 4 ..]);
+    return hash.finalInt();
+}
+
+pub const Timing = struct {
+    launch_setup_us: ?u32 = null,
+    min_ack_margin_us: ?i32 = null,
+    /// Time to the last safe launch-arm tick, including refused attempts.
+    min_ack_arm_margin_us: ?i32 = null,
+    /// Time to the expected TXREADY tick at START arming, including misses.
+    min_ack_start_margin_us: ?i32 = null,
+    late_ack_arms: u32 = 0,
+    min_max_tx_margin_us: ?i32 = null,
+};
+
+/// Time left at `done` before DMA can read the frame's octet at `offset`.
+pub fn margin(start: u32, offset: usize, done: u32) i32 {
+    // The octet follows SHR, PHR and the octets before it. Reserve one
+    // octet's airtime for prefetch.
+    const tick = start +% (162 + 32 + @as(u32, @intCast(offset)) * 32 - 32);
+    return @bitCast(tick -% done);
+}
+
+pub const TxPlan = struct {
+    sequence: ?u8 = null,
+    possible_data_request: bool = false,
+    version_2: bool = false,
+    security: Interface.TxSecurity = .none,
+    aux: usize = 0,
+    level: u3 = 0,
+    index: u8 = 0,
+    resend_counter: ?u32 = null,
+    payload: usize = 0,
+    payload_digest: PayloadDigest = undefined,
+    mic: usize = 0,
+    csl_offset: ?usize = null,
+    sealed: [Interface.max_frame_len]u8 = undefined,
+    sealed_ok: bool = false,
+    key_identity: u64 = 0,
+    sent_header_len: usize = 0,
+
+    pub fn live_key(self: *const TxPlan, keys: *Keys) ?*Key {
+        const key = keys.lookup(self.index) orelse return null;
+        return if (key.identity == self.key_identity) key else null;
+    }
+
+    pub fn counter_at_launch(self: *const TxPlan, key: *const Key) ?u32 {
+        return self.resend_counter orelse key.available();
+    }
+
+    /// Inspect caller-owned bytes before taking the radio mask. Key binding
+    /// and resend admission happen under the mask in admit().
+    pub fn prepare(bytes: []const u8, security: Interface.TxSecurity) Interface.Error!TxPlan {
+        if (bytes.len < 2 or bytes.len > Interface.max_frame_len) return error.InvalidFrame;
+        const version_2 = bytes[1] & 0x30 == 0x20;
+        if (!version_2 and bytes.len < 3) return error.InvalidFrame;
+        const parsed = if (version_2 or security != .none or bytes[0] & 0x20 != 0)
+            codec.frame.parse(bytes) catch return error.InvalidFrame
+        else
+            return .{};
+        var plan: TxPlan = .{
+            .security = security,
+            .sequence = if (parsed.requests_ack()) parsed.sequence else null,
+            .possible_data_request = parsed.frame_type == .command and (parsed.security_enabled or
+                (!parsed.payload_ies_present and parsed.payload_offset < parsed.payload_end and bytes[parsed.payload_offset] == 4)),
+            .version_2 = version_2,
+            .payload = parsed.payload_offset,
+            .mic = parsed.payload_end,
+        };
+        if (parsed.ack_requested and plan.sequence == null and !version_2) return error.InvalidFrame;
+        if (security != .none) {
+            const aux = parsed.security orelse return error.InvalidFrame;
+            const index = aux.key_index orelse return error.InvalidFrame;
+            const counter = aux.counter orelse return error.InvalidFrame;
+            if (aux.key_mode != 1 or codec.ccm.mic_len(aux.level) == 0) return error.InvalidFrame;
+            plan.aux = parsed.auxiliary_offset;
+            plan.level = aux.level;
+            plan.index = index;
+            plan.resend_counter = if (security == .keep_counter) counter else null;
+            // A collision would allow different plaintext to reuse a
+            // nonce. Keep the full cryptographic digest.
+            Sha256.hash(bytes[plan.payload..plan.mic], &plan.payload_digest, .{});
+        }
+
+        if (security != .none or !parsed.security_enabled) {
+            var ies = parsed.header_ies;
+            while (codec.frame.next_header_ie(&ies) catch unreachable) |ie| {
+                if (ie.id == codec.frame.csl_ie_id and (ie.bytes.len == 4 or ie.bytes.len == 6)) {
+                    plan.csl_offset = @intFromPtr(ie.bytes.ptr) - @intFromPtr(bytes.ptr);
+                    break;
+                }
+            }
+        }
+        return plan;
+    }
+
+    pub fn admit(self: *TxPlan, state: *State, bytes: []const u8) Interface.Error!void {
+        if (self.security == .none) return;
+        const key = state.keys.lookup(self.index) orelse return error.InvalidFrame;
+        self.key_identity = key.identity;
+        if (self.resend_counter) |counter| {
+            const fingerprint = tx_header_fingerprint(key, bytes[0..self.payload], self.aux + 1);
+            if (state.matches_tx_seal(key, counter, fingerprint, &self.payload_digest)) {
+                self.csl_offset = null;
+                return;
+            }
+            self.resend_counter = null;
+        }
+        if (key.available() == null) return error.InvalidFrame;
+        self.security = .assign_counter;
+    }
+};
+
+const Cipher = struct {
+    key: *const [16]u8,
+    fail: if (@import("builtin").is_test) bool else void,
+
+    pub fn encrypt(self: Cipher, out: *[16]u8, input: *const [16]u8) !void {
+        if (@import("builtin").is_test) {
+            if (self.fail) return error.CipherFailed;
+            var aes = std.crypto.core.aes.Aes128.initEnc(self.key.*);
+            defer std.crypto.secureZero(u8, std.mem.asBytes(&aes));
+            aes.encrypt(out, input);
+        } else out.* = try microzig.hal.ecb.encrypt_block(self.key, input);
+    }
+};
+
+pub fn seal(key: *const Key, nonce: codec.ccm.Nonce, header: []const u8, plain: []const u8, output: []u8, tag: []u8, fail: if (@import("builtin").is_test) bool else void) !void {
+    try codec.ccm.seal(Cipher{ .key = &key.bytes, .fail = fail }, nonce, header, plain, output, tag);
+}

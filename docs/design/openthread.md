@@ -225,7 +225,6 @@ setter is kept in `shadow`, `EnergyScan` ends as `EnergyScanDone(RSSI_INVALID)` 
 | --- | --- | --- | --- | --- | --- |
 | `rx` | drop | `ReceiveDone` | `ReceiveDone`, then pump | `ReceiveDone` (frame heard during backoff) | `ReceiveDone` |
 | `rx_error` `overrun`, `aborted`, `fcs` | drop | `ReceiveDone(null)` with NO_BUFS, ABORT, FCS | same | same | same |
-| `rx_error.window_ended` | drop | step 1's design | same | same | same |
 | `tx_started` | drop | impossible | impossible | set the frame's timestamp, `TxStarted` | impossible |
 | `tx_done` | drop (`Disable` refuses in `tx`) | impossible | impossible | to `receive` on the frame's channel, `unapplied` only after `aborted`, then `TxDone` | impossible |
 | `energy_scan_done`, `energy_scan_failed` | drop | impossible | impossible | impossible | to `resume`, then `EnergyScanDone` (peak, or RSSI_INVALID) |

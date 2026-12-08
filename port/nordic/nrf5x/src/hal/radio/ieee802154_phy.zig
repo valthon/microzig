@@ -10,6 +10,13 @@ pub const rx_end_delay_us = 23;
 // follows ADDRESS by the air time of PHR and PSDU plus 22.4 µs, for any length.
 pub const tx_address_lead_us = 22;
 
+// Measured delays in the enhanced MAC design table. ADDRESS is captured
+// using the same correction as untimed TX.
+pub const timed_txen_to_sfd_us: u32 = 181 + tx_address_lead_us;
+pub const timed_rxen_to_sfd_us: u32 = 330 + tx_address_lead_us;
+pub const fast_rx_ramp_us = 41;
+pub const timed_start_to_sfd_us: u32 = 162;
+
 pub const symbol_us = 16;
 const turnaround_us = 12 * symbol_us; // IEEE 802.15.4-2006 aTurnaroundTime.
 const tx_ramp_us = 40; // PS v1.11 RADIO, Radio timing, fast ramp-up.

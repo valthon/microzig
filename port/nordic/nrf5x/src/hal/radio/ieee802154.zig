@@ -6,6 +6,9 @@ const microzig = @import("microzig");
 const ble_enabled = microzig.options.hal.ble;
 const hal = microzig.hal;
 const coex_enabled = ble_enabled and microzig.options.hal.ieee802154;
+const enhanced = microzig.options.hal.ieee802154_enhanced;
+const mac = @import("ieee802154_enhanced.zig");
+const codec = if (enhanced) microzig.drivers.ieee802154 else void;
 const coex = @import("ieee802154_coex.zig");
 const sdc = if (coex_enabled) @import("nrf_sdc") else struct {};
 const ppi = hal.ppi;
@@ -45,6 +48,12 @@ const retained_close_us = phy.sfd_to_frame_end_us(Interface.max_psdu_len) + phy.
 // IEEE 802.15.4 PPDU adds a four-octet preamble and one SFD octet
 // before PHR/PSDU. Include the RX END pipeline and bounded ramp-down.
 const settings_history_us = 5 * 2 * phy.symbol_us + retained_close_us;
+// Setup headroom from the CC1 interrupt to the CC0 launch. The self-test
+// reports the observed setup time so this provisional budget can be checked.
+const timed_launch_lead_us = 200;
+// Ask for a normal coexistence slot close enough to cover commitment,
+// without holding the radio for the entire time a TX can be pending.
+const timed_grant_lead_us = 2_000;
 const deadline_cc = 1;
 const now_cc = 2;
 const tx_sfd_cc = 3;
@@ -93,6 +102,9 @@ pub const Config = if (coex_enabled) CoexConfig else struct {
     cca_threshold: i8 = -75,
     min_be: u4 = 3,
     max_be: u4 = 5,
+    clock_accuracy_ppm: if (enhanced) u8 else void = if (enhanced) 40 else {},
+    /// Default until measured.
+    clock_uncertainty_10us: if (enhanced) u8 else void = if (enhanced) 2 else {},
 };
 
 const CoexConfig = struct {
@@ -114,6 +126,9 @@ const CoexConfig = struct {
     coex_hfclk: CoexHfclk = .xtal_guaranteed,
     csma_wait_for_slot: bool = true,
     t_defer_us: u32 = 100_000,
+    clock_accuracy_ppm: if (enhanced) u8 else void = if (enhanced) 40 else {},
+    /// Default until measured.
+    clock_uncertainty_10us: if (enhanced) u8 else void = if (enhanced) 2 else {},
 };
 
 /// IEEE 802.15.4-2006 §6.9.7 energy level corresponding to a scan result in dBm.
@@ -236,6 +251,8 @@ const Tx = struct {
     earned_terminal: ?Interface.TxStatus = null,
     // The verified sender ACK that goes with an earned acked terminal.
     earned_ack: ?Frame = null,
+    receive_after: if (enhanced) bool else void = if (enhanced) false else {},
+    plan: if (enhanced) mac.TxPlan else void = if (enhanced) .{} else {},
 
     fn charge_busy(self: *Tx, max_be: u4) bool {
         self.backoffs += 1;
@@ -257,6 +274,7 @@ const TxAttempt = struct {
     stop: enum { none, unproven, proven } = .none,
     // A capture that could have proven it failed.
     capture_missing: bool = false,
+    crypto_ok: if (enhanced) bool else void = if (enhanced) true else {},
 
     const Latches = struct { address: bool = false, phy_end: bool = false };
     const Marker = enum { address, phy_end };
@@ -294,20 +312,38 @@ const RxSettings = struct {
     pan_coordinator: bool = false,
     deliver_bad_fcs: bool = false,
     sources: SourceMatch = .{},
+    addresses: if (enhanced) struct {
+        alternate: ?u16 = null,
+        accept_unaddressed: bool = false,
+    } else void = if (enhanced) .{} else {},
 
+    const Ack = struct {
+        sequence: u8,
+        pending: bool,
+        power: i8,
+        enhanced_ack: if (enhanced) bool else void = if (enhanced) false else {},
+    };
     const Disposition = union(enum) {
         reject,
         accept,
-        ack: struct { sequence: u8, pending: bool, power: i8 },
+        ack: Ack,
     };
 
     fn classify(self: *const RxSettings, bytes: []const u8, fcs_ok: bool, ack_allowed: bool) Disposition {
         if (!fcs_ok) return if (self.deliver_bad_fcs) .accept else .reject;
         if (self.config.promiscuous) return .accept;
+        if (enhanced and self.uses_enhanced_filter(bytes)) {
+            var parsed: codec.frame.Header = undefined;
+            return self.classify_enhanced(bytes, ack_allowed, &parsed);
+        }
         const h = header.parse(bytes) catch return .reject;
         return switch (h.filter(
             self.config.pan_id,
-            self.config.short_address,
+            if (enhanced and h.destination.len == 2 and
+                self.addresses.alternate == std.mem.readInt(u16, h.destination[0..2], .little))
+                self.addresses.alternate.?
+            else
+                self.config.short_address,
             &self.config.extended_address,
             ack_allowed and self.config.auto_ack,
             self.pan_coordinator,
@@ -318,6 +354,32 @@ const RxSettings = struct {
                 .sequence = h.sequence,
                 .pending = self.sources.frame_pending(h, bytes),
                 .power = self.config.tx_power,
+            } },
+        };
+    }
+
+    fn uses_enhanced_filter(self: *const RxSettings, bytes: []const u8) bool {
+        return self.addresses.accept_unaddressed or (bytes.len >= 2 and bytes[1] & 0x30 == 0x20);
+    }
+
+    fn classify_enhanced(self: *const RxSettings, bytes: []const u8, ack_allowed: bool, parsed: *codec.frame.Header) Disposition {
+        codec.frame.parse_into(bytes, parsed) catch return .reject;
+        return switch (codec.frame.filter_header(parsed, &.{
+            .pan = self.config.pan_id,
+            .short = self.config.short_address,
+            .extended = self.config.extended_address,
+            .alternate_short = self.addresses.alternate,
+            .accept_unaddressed = self.addresses.accept_unaddressed,
+            .pan_coordinator = self.pan_coordinator,
+            .auto_ack = ack_allowed and self.config.auto_ack,
+        })) {
+            .reject => .reject,
+            .accept => .accept,
+            .ack => .{ .ack = .{
+                .sequence = parsed.sequence.?,
+                .pending = codec.frame.frame_pending(parsed, bytes, self.sources.enabled, self.sources.contains(parsed.source)),
+                .power = self.config.tx_power,
+                .enhanced_ack = parsed.version == 2,
             } },
         };
     }
@@ -925,9 +987,41 @@ pub const Radio = struct {
     // Nordic m_no_rx_buffer_notified: set when a buffer-missing arm reports
     // overrun, cleared when poll frees a FIFO slot.
     starved_reported: bool = false,
-    delivered: Frame = undefined,
+    // Keep the exact legacy field list. Auto layout can reorder equal-alignment
+    // fields even when an added field occupies zero bytes.
+    delivered: if (enhanced) EnhancedStorage else Frame = if (enhanced) .{} else undefined,
     notify: ?Interface.Notify = null,
     notify_pending: bool = false,
+
+    const Window = struct { channel: u8, start: u64, end: u64 };
+    const TimedTx = struct {
+        sfd: u64,
+        /// Null while the existing RX or ACK owns the radio.
+        launch: ?u32 = null,
+        /// True only while CC0 can deliver the hardware launch task.
+        route: bool = false,
+        coex_requested: bool = false,
+        keep_window: bool = false,
+    };
+
+    const EnhancedStorage = struct {
+        timed_tx: ?TimedTx = null,
+        window: ?Window = null,
+        next_window: ?Window = null,
+        window_arm: ?Window = null,
+        window_cutoff: ?u32 = null,
+        // Sleep suspends the configured idle policy. A scheduled window
+        // may still use the radio without restarting ordinary idle RX.
+        idle_rx_suspended: bool = false,
+        housekeeping_at: ?u32 = null,
+
+        frame: Frame = undefined,
+        header: [Interface.max_frame_len]u8 = undefined,
+        mac_state: mac.State = .{},
+        crypto_test_fail: if (is_test) bool else void = if (is_test) false else {},
+        crypto_test_hook: if (is_test) ?*const fn (*Radio, bool) void else void = if (is_test) null else {},
+        ack_build_test_hook: if (is_test) ?*const fn (*Radio) void else void = if (is_test) null else {},
+    };
 
     /// Initialize disabled. Call enable on the returned interface before use.
     /// `self` must be stationary: init installs it as the RADIO owner before
@@ -1015,6 +1109,7 @@ pub const Radio = struct {
         if (self.enabled) try self.execute_stop(true, null);
         if (self.backlog()) return error.Busy;
         if (self.quarantined) return error.HardwareFault;
+        if (enhanced) self.wipe_enhanced();
         owner = null;
     }
 
@@ -1110,7 +1205,21 @@ pub const Radio = struct {
         defer cs.leave();
         microzig.cpu.interrupt.disable(.TIMER3);
         microzig.cpu.interrupt.clear_pending(.TIMER3);
+        if (enhanced) self.wipe_enhanced();
         owner = null;
+    }
+
+    fn wipe_enhanced(self: *Radio) void {
+        self.delivered.mac_state.keys.wipe();
+        self.delivered.mac_state = .{};
+    }
+
+    /// Observed launch setup time and estimated crypto margins for the self-test.
+    pub fn enhanced_timing(self: *Radio) mac.Timing {
+        if (!enhanced) @compileError("enable ieee802154_enhanced to sample crypto timing");
+        const mask = driver_mask(.configure, false);
+        defer mask.leave();
+        return self.delivered.mac_state.timing;
     }
 
     fn coex_enable(self: *Radio) Error!void {
@@ -1208,6 +1317,8 @@ pub const Radio = struct {
     }
 
     fn coex_abort(self: *Radio, lifecycle: bool) void {
+        if (enhanced and self.operation == .tx) self.tx.receive_after = false;
+        if (enhanced and (lifecycle or self.quarantined)) self.stop_windows(true);
         switch (self.operation) {
             .idle => {},
             .tx => self.finish_tx(self.tx.earned_terminal orelse .aborted, self.tx.earned_ack),
@@ -1236,6 +1347,7 @@ pub const Radio = struct {
                 if (!retire_timer()) self.quarantined = true;
             }
         } else {
+            if (enhanced and self.timing_active()) self.refresh_timing_compare();
             self.coex_arm_agenda();
         }
         self.request_event_notification();
@@ -1256,6 +1368,7 @@ pub const Radio = struct {
             return;
         }
         self.coex_apply_denial();
+        if (enhanced and self.waiting_tx() != null) _ = self.service_timed_tx(self.timing_now(), false);
         self.coexistence().armed = true;
         self.coexistence().extension_refused = false;
         self.coex_admit();
@@ -1307,9 +1420,17 @@ pub const Radio = struct {
     }
 
     fn coex_stop_at_margin(self: *Radio) void {
+        const timed_not_started = enhanced and self.timed_route() and
+            radio.STATE.read().STATE == .Disabled and radio.EVENTS_RXREADY.raw == 0 and radio.EVENTS_TXREADY.raw == 0;
         const close = self.commit_rx_completion();
+        // A failed enhanced ACK cancellation already recorded the timeout. Teardown still
+        // revokes the producers before cycling RADIO power.
+        const stop_already_failed = enhanced and self.close_wait_failed;
+        if (enhanced) self.close_wait_failed = false;
         const fault: ?Interface.FaultReason = if (!self.revoke_producers(.stop))
             .producer_revocation
+        else if (stop_already_failed)
+            null
         else if (!self.stop_committed_radio())
             .radio_timeout
         else if (self.tx_attempt.capture_missing and !self.quarantined)
@@ -1334,7 +1455,13 @@ pub const Radio = struct {
                 // on-air deadline. An unfinished one earns no ACK.
                 self.finish_sender_ack(if (close.owned) self.reconcile_rx_end(false) else .incomplete, false);
             },
-            .tx, .tx_cca => self.coex_settle_stopped_tx(),
+            .tx, .tx_cca => {
+                if (enhanced) {
+                    self.reconcile_timed_start();
+                    if (timed_not_started) self.tx.earned_terminal = .missed;
+                }
+                self.coex_settle_stopped_tx();
+            },
             .cca, .ed => {
                 const sample = self.coex_stopped_measurement(self.phase == .ed);
                 if (sample) |result| {
@@ -1351,11 +1478,11 @@ pub const Radio = struct {
                 }
             },
             .auto_ack => {
-                const sent = wait_coex_event(&radio.EVENTS_PHYEND, coex.result_visibility_us);
-                self.pending_rx.?.metadata.ack_sent = sent;
+                const ended = wait_coex_event(&radio.EVENTS_PHYEND, coex.result_visibility_us);
+                self.pending_rx.?.metadata.ack_sent = ended and (!enhanced or self.delivered.mac_state.ack_crypto_ok);
                 const next = self.next_after_auto_ack();
                 if (!self.retire_for_transition()) return;
-                self.finish_rx_departure(next, !sent, true, next == .backoff);
+                self.finish_rx_departure(next, !ended, true, next == .backoff);
             },
             .rx, .backoff, .stopping => self.coex_settle_stopped_rx(close),
             .off => _ = self.retire_for_transition(),
@@ -1468,8 +1595,13 @@ pub const Radio = struct {
     fn coex_refresh_intent(self: *Radio) void {
         const slot = self.coexistence();
         const listening = self.idle_phase() == .rx;
-        const wanted = self.enabled and !slot.withdrawing and (self.operation != .idle or slot.continuation != .off or slot.rssi_intent != null);
-        const need = if (!slot.armed or slot.waiting_for_procedure or slot.rssi_intent != null)
+        const waiting = if (enhanced) self.waiting_tx() else null;
+        const wanted = self.enabled and !slot.withdrawing and
+            ((if (enhanced and waiting != null) waiting.?.coex_requested else self.operation != .idle) or
+                slot.continuation != .off or slot.rssi_intent != null);
+        const need = if (enhanced and waiting != null and waiting.?.coex_requested)
+            timed_grant_lead_us + timed_launch_lead_us + self.coex_need(if (self.tx.csma_ca) .tx_cca else .tx)
+        else if (!slot.armed or slot.waiting_for_procedure or slot.rssi_intent != null)
             self.coex_need(slot.continuation)
         else
             0;
@@ -1487,9 +1619,9 @@ pub const Radio = struct {
             .tx, .tx_cca => blk: {
                 const assessment: u32 = if (next == .tx_cca) coex.measurement_air_us else 0;
                 const ack: u32 = if (self.tx.sequence != null)
-                    // Only an ACK completed by the cutoff can match. Stop
-                    // any unfinished candidate at the cutoff in coexistence.
-                    ack_wait_us + phy.rx_end_delay_us
+                    // Enhanced ACKs can finish after the sender cutoff if
+                    // their SFD arrived before it.
+                    self.sender_ack_budget()
                 else
                     0;
                 break :blk coex.tx_overhead_us + assessment + 40 + (@as(u32, self.tx.len) + 8) * 32 + ack;
@@ -1587,6 +1719,7 @@ pub const Radio = struct {
         if (self.operation != .tx or slot.continuation != .tx_cca or
             !coex.csma_denial_is_busy(config.coex_priority, config.csma_wait_for_slot, slot.high_requested)) return;
         const phase = self.busy_assessment();
+        if (enhanced and phase == .rx and self.retarget_after_listening_tx()) return;
         if (phase == .rx) self.finish_tx(.channel_access_failure, null);
         slot.continuation = if (phase == .rx) self.idle_phase() else phase;
         slot.waiting_for_procedure = false;
@@ -1658,6 +1791,7 @@ pub const Radio = struct {
     fn coex_expire_operation(self: *Radio) void {
         const slot = self.coexistence();
         slot.stats.deferral_expiries +|= 1;
+        if (enhanced and self.operation == .tx and self.retarget_after_listening_tx()) return;
         switch (self.operation) {
             .tx => self.finish_tx(.channel_access_failure, null),
             .ed => self.enqueue(.{ .ed_done = error.Aborted }),
@@ -1669,6 +1803,16 @@ pub const Radio = struct {
         slot.waiting_for_procedure = false;
         if (slot.defer_at != null) self.coex_finished();
         self.coex_refresh_intent();
+    }
+
+    fn retarget_after_listening_tx(self: *Radio) bool {
+        if (!self.tx.receive_after or !self.ramped or !self.packet_rx()) return false;
+        // Keep a live listening arm on its captured channel until RX
+        // departure has delivered any frame already owned by that arm.
+        self.tx.earned_terminal = .channel_access_failure;
+        self.backoff_tick = null;
+        self.transition(.rx);
+        return true;
     }
 
     fn coex_arm_agenda(self: *Radio) void {
@@ -2160,6 +2304,12 @@ pub const Radio = struct {
         if (slot.count != 0) hal.ble.coex_reset_chip();
         slot.radio_dispatch = true;
         defer slot.radio_dispatch = false;
+        if (enhanced) if (self.waiting_tx()) |waiting| {
+            if (self.timing_now() >= self.timed_commit_time(waiting)) {
+                _ = self.resolve();
+                return;
+            }
+        };
         var end_seen = radio.EVENTS_END.raw != 0;
         if (self.coex_data_rx_arm() and radio.EVENTS_DISABLED.raw != 0 and
             !end_seen and (radio.EVENTS_ADDRESS.raw != 0 or
@@ -2202,7 +2352,8 @@ pub const Radio = struct {
                     const settings = self.rx_settings.at_end(end, self.capture_prime);
                     const channel = if (self.stopping_rx) |rx| rx.channel else self.listen_channel();
                     if (self.received_frame(channel, settings.deliver_bad_fcs, end)) |frame| {
-                        if (settings.classify(frame.bytes, frame.fcs_ok, true) == .ack and self.coex_offer_extension(.{
+                        if ((!enhanced or self.ack_fits_waiting_tx(end, coex.enhanced_ack_psdu)) and
+                            settings.classify(frame.bytes, frame.fcs_ok, true) == .ack and self.coex_offer_extension(.{
                             .length = coex.extension(deficit),
                             .purpose = .ack,
                         }, slot_now())) return;
@@ -2395,6 +2546,7 @@ pub const Radio = struct {
     // Keep captures installed while revoking new launches, as in Nordic's
     // operation_terminated_notify.
     fn execute_stop(self: *Radio, lifecycle: bool, initial_fault: ?Interface.FaultReason) Error!void {
+        if (enhanced and self.operation == .tx) self.tx.receive_after = false;
         if (coex_enabled) {
             if (!self.coexistence().armed) {
                 self.coex_abort(lifecycle);
@@ -2432,6 +2584,7 @@ pub const Radio = struct {
             if (revoked and initial_fault != .radio_timeout) self.record_fault(.radio_timeout);
             failed = true;
         }
+        if (enhanced) self.reconcile_timed_start();
         var start: ?struct { tick: ?u64 } = if (self.staged_tx_start != null) .{ .tick = self.staged_tx_start } else null;
         self.staged_tx_start = null;
         if (self.operation == .tx and (old_phase == .tx or old_phase == .tx_cca)) {
@@ -2509,6 +2662,7 @@ pub const Radio = struct {
         self.backoff_tick = null;
         self.tx_attempt = .{};
         self.phase = .off;
+        if (enhanced and seal) self.stop_windows(true);
         const irq = microzig.cpu.interrupt;
         if (seal) {
             self.enabled = false;
@@ -2519,6 +2673,7 @@ pub const Radio = struct {
         } else {
             irq.clear_pending(.RADIO);
             irq.clear_pending(.TIMER3);
+            if (enhanced and self.timing_active()) self.refresh_timing_compare();
             self.request_event_notification();
         }
         if (coex_enabled) {
@@ -2551,6 +2706,12 @@ pub const Radio = struct {
         const cs = driver_mask(.configure, true);
         defer cs.leave();
         if (owner != self) return error.InvalidState;
+        if (enhanced and self.operation == .tx and self.rx_settings.current().config.rx_on_when_idle != config.rx_on_when_idle) {
+            var validated = config;
+            validated.channel = self.rx_settings.current().config.channel;
+            try validate(validated);
+            self.tx.receive_after = false;
+        }
         try self.normal();
         if (coex_enabled) {
             var validated = config;
@@ -2603,11 +2764,32 @@ pub const Radio = struct {
         return self.rx_replacement == .rx and self.idle_phase() == .rx;
     }
 
+    fn ordinary_rx_intent(self: *const Radio) bool {
+        return self.rx_request != null or self.poll_response != null or
+            ((!enhanced or !self.delivered.idle_rx_suspended) and self.rx_settings.current().config.rx_on_when_idle);
+    }
+
+    fn windows_can_listen(self: *const Radio) bool {
+        return (self.operation == .idle or self.keeps_open_window()) and !self.ordinary_rx_intent() and
+            (!coex_enabled or self.coexistence().rssi_intent == null);
+    }
+
+    fn keeps_open_window(self: *const Radio) bool {
+        const waiting = self.waiting_tx() orelse return false;
+        return waiting.keep_window and self.delivered.window != null;
+    }
+
+    fn desired_window(self: *const Radio) ?Window {
+        return if (self.windows_can_listen()) self.delivered.window else null;
+    }
+
     fn idle_phase(self: *const Radio) Phase {
+        if (enhanced) return if (self.enabled and (self.ordinary_rx_intent() or self.desired_window() != null)) .rx else .off;
         return if (self.enabled and (self.rx_request != null or self.poll_response != null or self.rx_settings.current().config.rx_on_when_idle)) .rx else .off;
     }
 
     fn listen_channel(self: *const Radio) u8 {
+        if (enhanced) if (self.delivered.window_arm) |window| return window.channel;
         return if (self.poll_response) |response| response.channel else if (self.backoff_listening) self.tx.channel else self.rx_channel;
     }
 
@@ -2624,12 +2806,13 @@ pub const Radio = struct {
     }
 
     inline fn apply_idle_policy(self: *Radio, enabled: bool, closing: bool, start_rx_if_idle: bool) void {
+        if (enhanced and enabled and start_rx_if_idle) self.delivered.idle_rx_suspended = false;
         if (coex_enabled and !self.coexistence().armed) {
             if (closing) {
                 self.rx_request = null;
                 self.deferred_channel = null;
-                if (self.operation == .idle) self.coexistence().continuation = self.idle_phase();
-            } else if (self.enabled and enabled and start_rx_if_idle and self.operation == .idle) {
+                if (self.operation == .idle or (enhanced and self.waiting_tx() != null)) self.coexistence().continuation = self.idle_phase();
+            } else if (self.enabled and enabled and start_rx_if_idle and (self.operation == .idle or (enhanced and self.waiting_tx() != null))) {
                 self.coexistence().continuation = .rx;
             }
             self.coex_refresh_intent();
@@ -2645,8 +2828,10 @@ pub const Radio = struct {
                 pend_dispatch();
             }
         } else if (self.enabled and enabled and start_rx_if_idle) {
-            if (self.operation == .idle and self.phase == .off and self.rx_replacement == null)
+            if ((self.operation == .idle or (enhanced and self.waiting_tx() != null)) and self.phase == .off and self.rx_replacement == null)
                 self.begin_disabled(.rx);
+            // Dispatch rebinds a window's arm to idle RX.
+            if (enhanced and self.delivered.window_arm != null) pend_dispatch();
             if (self.phase == .backoff and !self.backoff_listening) {
                 self.backoff_listening = true;
                 self.start_rx(.{});
@@ -2668,7 +2853,7 @@ pub const Radio = struct {
         configure: Config,
         rx_on_when_idle: bool,
         pan_id: u16,
-        short_address: u16,
+        short_address: if (enhanced) union(enum) { primary: u16, alternate: ?u16, accept_unaddressed: bool } else u16,
         extended_address: [8]u8,
         pan_coordinator: bool,
         promiscuous: bool,
@@ -2701,7 +2886,15 @@ pub const Radio = struct {
             },
             .rx_on_when_idle => |value| settings.config.rx_on_when_idle = value,
             .pan_id => |value| settings.config.pan_id = value,
-            .short_address => |value| settings.config.short_address = value,
+            .short_address => |value| if (enhanced) {
+                switch (value) {
+                    .primary => |address| settings.config.short_address = address,
+                    .alternate => |address| settings.addresses.alternate = address,
+                    .accept_unaddressed => |accept| settings.addresses.accept_unaddressed = accept,
+                }
+            } else {
+                settings.config.short_address = value;
+            },
             .extended_address => |value| settings.config.extended_address = value,
             .pan_coordinator => |value| settings.pan_coordinator = value,
             .promiscuous => |value| settings.config.promiscuous = value,
@@ -2822,7 +3015,10 @@ pub const Radio = struct {
         while (true) {
             if (coex_enabled and self.coex_defer_radio_decision()) return error.Busy;
             if (self.operation != .idle or self.phase == .auto_ack) return error.Busy;
-            if (self.close) |close| {
+            if (enhanced and self.delivered.window_arm != null) {
+                // A window cannot refuse admission. Commit the existing RX
+                // owner below and pass the operation through its handoff.
+            } else if (self.close) |close| {
                 if (close.owned) return error.Busy;
             } else if (self.rx_reserved and radio.EVENTS_ADDRESS.raw != 0) {
                 const tick = self.address_capture() orelse {
@@ -2846,6 +3042,7 @@ pub const Radio = struct {
         self.reservation = reservation;
         if (operation == .cca) self.cca_state = self.idle_state();
         self.operation = operation;
+        if (enhanced) self.delivered.idle_rx_suspended = false;
         if (coex_enabled) self.coex_timed_intent();
     }
 
@@ -2955,17 +3152,28 @@ pub const Radio = struct {
         self.queued -= 1;
         switch (event.*) {
             .rx => |*frame| {
-                self.delivered = frame.*;
-                return .{ .rx = self.delivered.view() };
+                if (enhanced) self.delivered.frame = frame.* else self.delivered = frame.*;
+                return .{ .rx = (if (enhanced) &self.delivered.frame else &self.delivered).view() };
             },
             .rx_error => |err| return .{ .rx_error = err },
             .tx_started => |start| return .{ .tx_started = start },
             .tx_done => |*done| {
                 self.reservation.poll_terminal();
                 const ack = if (done.ack) |*frame| blk: {
-                    self.delivered = frame.*;
-                    break :blk self.delivered.view();
+                    if (enhanced) self.delivered.frame = frame.* else self.delivered = frame.*;
+                    break :blk (if (enhanced) &self.delivered.frame else &self.delivered).view();
                 } else null;
+                // The reservation preserves the TX header until this poll.
+                if (enhanced and self.tx.plan.sent_header_len != 0) {
+                    const len = self.tx.plan.sent_header_len;
+                    @memcpy(self.delivered.header[0..len], self.tx.plan.sealed[0..len]);
+                    return .{ .tx_done = .{
+                        .status = done.status,
+                        .timestamp_us = done.timestamp,
+                        .ack = ack,
+                        .sent_header = self.delivered.header[0..len],
+                    } };
+                }
                 return .{ .tx_done = .{
                     .status = done.status,
                     .timestamp_us = done.timestamp,
@@ -3015,9 +3223,299 @@ pub const Radio = struct {
         return (self.public_time +| (now -% self.public_tick)) -| (now -% capture) -| lag;
     }
 
+    fn timing_active(self: *const Radio) bool {
+        const state = &self.delivered;
+        return state.timed_tx != null or state.window != null or state.next_window != null or state.window_arm != null;
+    }
+
+    fn timing_now(self: *const Radio) u64 {
+        return self.public_time +| (counter_now() -% self.public_tick);
+    }
+
+    fn waiting_tx(self: *const Radio) ?TimedTx {
+        const timed = self.delivered.timed_tx orelse return null;
+        return if (timed.launch == null and self.tx.earned_terminal == null) timed else null;
+    }
+
+    fn timed_route(self: *const Radio) bool {
+        return if (self.delivered.timed_tx) |timed| timed.route else false;
+    }
+
+    fn timed_launch_time(self: *const Radio, timed: TimedTx) u64 {
+        return timed.sfd -| (if (self.tx.csma_ca) phy.timed_rxen_to_sfd_us else phy.timed_txen_to_sfd_us);
+    }
+
+    fn timed_commit_time(self: *const Radio, timed: TimedTx) u64 {
+        return self.timed_launch_time(timed) -| timed_launch_lead_us;
+    }
+
+    // CC1 wakes the earliest owner. Keep protocol and housekeeping deadlines
+    // in software so a pending timed TX can coexist with a response cutoff.
+    fn refresh_timing_compare(self: *Radio) void {
+        const state = &self.delivered;
+        const tick = counter_now();
+        const now = self.public_time +| (tick -% self.public_tick);
+        const half_range: u32 = (1 << 31) - 1;
+        var distance: ?u32 = null;
+        if (self.deadline) |other| {
+            distance = if (phy.tick_reached(tick, other)) 0 else other -% tick;
+        } else if (state.housekeeping_at) |housekeeping| {
+            const remaining = housekeeping -% tick;
+            distance = if (remaining <= 1 << 31) remaining else 0;
+        }
+        const window_end = if (state.window) |open| open.end else null;
+        const next_start = if (state.next_window) |next| if (self.keeps_open_window()) null else next.start else null;
+        const tx_boundary = if (self.waiting_tx()) |waiting|
+            self.timed_commit_time(waiting) -| @as(u32, if (coex_enabled and !waiting.coex_requested) timed_grant_lead_us else 0)
+        else
+            null;
+        for ([_]?u64{ window_end, next_start, tx_boundary }) |boundary| {
+            if (boundary) |at| {
+                const delay: u32 = @intCast(@min(at -| now, half_range));
+                distance = @min(distance orelse delay, delay);
+            }
+        }
+        if (distance) |delay| {
+            const compare = tick +% delay;
+            if (timer.CC[deadline_cc].raw != compare or timer.INTENSET.read().COMPARE1 != .Enabled)
+                self.program_compare(deadline_cc, compare);
+            if (delay == 0) pend_dispatch();
+        } else {
+            timer3.set_compare_interrupt(deadline_cc, false);
+            timer3.clear_compare(deadline_cc);
+        }
+    }
+
+    fn stop_windows(self: *Radio, lifecycle: bool) void {
+        const state = &self.delivered;
+        state.window = null;
+        state.window_arm = null;
+        state.window_cutoff = null;
+        if (lifecycle or (state.next_window != null and state.next_window.?.start <= self.timing_now()))
+            state.next_window = null;
+        if (lifecycle) state.idle_rx_suspended = false;
+    }
+
+    fn bind_window_arm(self: *Radio) void {
+        self.delivered.window_arm = self.desired_window();
+        self.refresh_window_cutoff();
+    }
+
+    fn refresh_window_cutoff(self: *Radio) void {
+        const state = &self.delivered;
+        const arm = state.window_arm orelse return;
+        const remaining = arm.end -| self.timing_now();
+        state.window_cutoff = if (remaining < 1 << 31)
+            self.public_tick +% @as(u32, @truncate(arm.end -% self.public_time))
+        else
+            null;
+    }
+
+    // Uses only the clock, so a deferred radio decision cannot hold it up.
+    fn advance_windows(self: *Radio, now: u64) void {
+        const state = &self.delivered;
+        if (state.window) |open| if (open.end <= now) {
+            if (self.keeps_open_window()) state.timed_tx.?.keep_window = false;
+            state.window = null;
+        };
+        if (!self.keeps_open_window()) if (state.next_window) |next| if (next.start <= now) {
+            state.next_window = null;
+            if (next.end > now) state.window = next;
+        };
+    }
+
+    fn service_windows(self: *Radio, now: u64, radio_available: bool) void {
+        const state = &self.delivered;
+        self.refresh_window_cutoff();
+        self.advance_windows(now);
+        const desired = self.desired_window();
+        if (!radio_available) {
+            if (coex_enabled and (self.operation == .idle or self.waiting_tx() != null) and self.coexistence().rssi_intent == null)
+                self.coexistence().continuation = if (desired != null or self.ordinary_rx_intent()) .rx else .off;
+            return;
+        }
+        if (self.rx_replacement != null) return;
+        if (self.phase == .off and desired != null) {
+            self.start_disabled_arm(.rx);
+        } else if (self.phase == .rx and !std.meta.eql(state.window_arm, desired)) {
+            // A frame that began in a gap between windows belongs to neither,
+            // so the arm survives only a handover without one.
+            const keep_arm = if (state.window_arm) |arm| if (desired) |next|
+                arm.channel == next.channel and next.start <= arm.end
+            else
+                false else false;
+            if (keep_arm) {
+                state.window_arm = desired;
+                self.refresh_window_cutoff();
+            } else {
+                self.transition(.rx);
+            }
+        }
+    }
+
+    fn ack_fits_waiting_tx(self: *Radio, end: u32, psdu_len: u8) bool {
+        const timed = self.waiting_tx() orelse return true;
+        const ack_end = self.timestamp(end, 0) +| (phy.ack_txen_us + phy.timed_txen_to_sfd_us +
+            phy.sfd_to_frame_end_us(psdu_len));
+        return ack_end < self.timed_commit_time(timed);
+    }
+
+    // Returns true when a due timed launch made the dispatch decision.
+    fn service_timed_tx(self: *Radio, now: u64, radio_available: bool) bool {
+        const timed = self.waiting_tx() orelse return false;
+        const commit_at = self.timed_commit_time(timed);
+        if (now < commit_at) {
+            if (coex_enabled and !timed.coex_requested and now >= commit_at -| timed_grant_lead_us) {
+                self.delivered.timed_tx.?.coex_requested = true;
+                self.coex_refresh_intent();
+            }
+            return false;
+        }
+        const launch_at = self.timed_launch_time(timed);
+        if (!radio_available or now >= launch_at or
+            (self.phase == .auto_ack and radio.EVENTS_PHYEND.raw == 0))
+        {
+            self.finish_waiting_tx(.missed, radio_available);
+            return true;
+        }
+        if (self.tx.plan.security != .none) {
+            const key = self.tx.plan.live_key(&self.delivered.mac_state.keys);
+            if (key == null or self.tx.plan.counter_at_launch(key.?) == null) {
+                self.finish_waiting_tx(.failed, radio_available);
+                return true;
+            }
+        }
+        if (self.phase == .auto_ack) self.service_auto_ack();
+        if (!self.enabled) return true;
+
+        if (self.phase == .rx or self.phase == .stopping) {
+            const close = self.commit_close();
+            if (close.fault_reason()) |reason| {
+                self.enter_fault(reason);
+                return true;
+            }
+            if (!self.quiesce_close()) return true;
+            // The old capture route remains live through DISABLED. A
+            // retained frame may have ended while its close was settling.
+            if (close.owned and self.reconcile_rx_end(false) != .incomplete) {
+                const rx = self.stopping_rx orelse RxHandoff{ .channel = self.listen_channel(), .request = self.arm_request };
+                self.deliver_completed_rx(rx.channel, rx.request, .suppress);
+                if (!self.enabled) return true;
+                self.publish_pending_rx();
+            } else if (close.owned) {
+                self.enqueue(.{ .rx_error = .aborted });
+            }
+        }
+        if (!self.retire_for_transition()) return true;
+        self.rx_replacement = null;
+        self.phase = .off;
+        self.retire_response();
+        const phase: Phase = if (self.tx.csma_ca) .tx_cca else .tx;
+        self.tx.max_backoffs = 0;
+        self.tx.be = self.rx_settings.current().config.min_be;
+        if (self.timing_now() >= launch_at or (coex_enabled and
+            coex.remaining(counter_now(), self.coexistence().read_timing().margin) <
+                (launch_at -| self.timing_now()) + self.coex_need(phase)))
+        {
+            self.finish_tx(.missed, null);
+            self.start_disabled_arm(.rx);
+            return true;
+        }
+        self.delivered.timed_tx.?.launch = self.public_tick +% @as(u32, @truncate(launch_at -% self.public_time));
+        if (coex_enabled) self.coex_timed_intent();
+        self.start_disabled_arm(phase);
+        return true;
+    }
+
+    fn finish_waiting_tx(self: *Radio, status: Interface.TxStatus, radio_available: bool) void {
+        if (radio_available and self.phase == .auto_ack) {
+            // The ACK still owns its frame and the radio. Publish that
+            // disposition first, then apply the timed TX terminal.
+            self.tx.earned_terminal = status;
+            self.service_auto_ack();
+            return;
+        }
+        const retune = radio_available and self.tx.receive_after and self.phase == .rx and
+            self.listen_channel() != self.tx.channel;
+        if (retune) {
+            const close = self.commit_close();
+            if (close.fault_reason()) |reason| {
+                self.enter_fault(reason);
+                return;
+            }
+            if (close.owned) self.stopping_rx = .{ .channel = self.listen_channel(), .request = self.arm_request };
+        }
+        self.finish_tx(status, null);
+        if (retune) {
+            self.transition(.rx);
+        } else if (self.ordinary_rx_intent() and self.phase == .off and self.rx_replacement == null) {
+            if (radio_available) self.start_disabled_arm(.rx) else if (coex_enabled) {
+                self.coexistence().continuation = .rx;
+                self.coex_refresh_intent();
+            }
+        }
+    }
+
+    fn arm_timed_launch(self: *Radio, tick: u32, use_cca: bool) void {
+        // The old owner was retired before packet setup. Clear the CC0
+        // latch with read-back before enabling the new PPI route (§6.1).
+        timer3.set_compare_interrupt(ack_launch_cc, false);
+        timer3.set_compare(ack_launch_cc, tick);
+        timer3.clear_compare(ack_launch_cc);
+        if (use_cca) {
+            ack_launch.connect(&timer.EVENTS_COMPARE[ack_launch_cc], &radio.TASKS_RXEN, null) catch unreachable;
+        } else {
+            ack_launch.connect(&timer.EVENTS_COMPARE[ack_launch_cc], &radio.TASKS_TXEN, null) catch unreachable;
+        }
+        // Reject a crossed tick before enabling the route, and check again
+        // afterwards. A CC0 event only counts if the RADIO task took effect.
+        if (!phy.tick_reached(counter_now(), tick -% coex.ack_arm_guard_us)) {
+            self.delivered.timed_tx.?.route = true;
+            self.ramped = true;
+            ack_launch.enable();
+            const armed_at = counter_now();
+            const commit_tick = tick -% timed_launch_lead_us;
+            self.delivered.mac_state.timing.launch_setup_us = armed_at -% commit_tick;
+            if (!phy.tick_reached(armed_at, tick) or radio.STATE.read().STATE != .Disabled) return;
+            // PPI delivery can trail the timer event. Give a routed task
+            // the same bounded visibility check as a capture.
+            for (0..capture_checks) |_| {
+                if (radio.STATE.read().STATE != .Disabled) return;
+            }
+        }
+        if (!self.retire_for_transition()) return;
+        self.finish_tx(.missed, null);
+        self.start_disabled_arm(.rx);
+    }
+
+    fn reconcile_timed_start(self: *Radio) void {
+        if (self.delivered.timed_tx == null or self.phase != .tx and self.phase != .tx_cca or self.tx_attempt.launched) return;
+        if (radio.EVENTS_ADDRESS.raw == 0 and radio.EVENTS_PHYEND.raw == 0) return;
+        self.tx_attempt.launched = true;
+        // The shortcut already started the frame. If the resolver did not
+        // service TXREADY, the protected bytes were never sealed.
+        self.tx_attempt.crypto_ok = self.tx.plan.security == .none and self.tx.plan.csl_offset == null;
+    }
+
+    fn release_timed_launch(self: *Radio) bool {
+        if (!self.timed_route()) return true;
+        if (!self.revoke_producers(.reuse_cc0)) {
+            self.enter_fault(.producer_revocation);
+            return false;
+        }
+        timer3.clear_compare(ack_launch_cc);
+        self.delivered.timed_tx.?.route = false;
+        return true;
+    }
+
     fn disarm_deadline(self: *Radio) void {
         self.deadline = null;
         self.housekeeping = false;
+        if (enhanced) self.delivered.housekeeping_at = null;
+        if (enhanced and self.timing_active()) {
+            self.refresh_timing_compare();
+            return;
+        }
         timer3.set_compare_interrupt(deadline_cc, false);
         timer3.clear_compare(deadline_cc);
     }
@@ -3034,7 +3532,10 @@ pub const Radio = struct {
     fn arm_at(self: *Radio, tick: u32) void {
         self.deadline = tick;
         self.housekeeping = false;
-        self.program_compare(deadline_cc, tick);
+        if (enhanced) self.delivered.housekeeping_at = null;
+        if (enhanced and self.timing_active()) {
+            self.refresh_timing_compare();
+        } else self.program_compare(deadline_cc, tick);
     }
 
     fn arm_after(self: *Radio, delay_us: u32) void {
@@ -3076,7 +3577,7 @@ pub const Radio = struct {
         if (coex_enabled and !self.coexistence().armed and self.coexistence().session.get() != .ending)
             return .{};
         const sender = self.phase == .ack_rx or self.phase == .ack_drain;
-        const cutoff = if (self.poll_response) |response| response.end_deadline else if (sender) self.sender_ack_cutoff() else null;
+        const cutoff = if (self.poll_response) |response| response.end_deadline else if (sender) self.sender_ack_cutoff() else if (enhanced) self.delivered.window_cutoff else null;
         var close = commit_boundary(&self.close, self, .{
             .buffer_missing = self.packet_rx() and !self.rx_reserved,
             .reserved = self.rx_reserved,
@@ -3188,7 +3689,8 @@ pub const Radio = struct {
             const end_enabled = end_capture.enabled();
             captures_revoked = !tx_sfd_enabled and !end_enabled;
         }
-        const cancel_ack = self.phase == .auto_ack and (mode == .stop or mode == .close);
+        const cancel_ack = (self.phase == .auto_ack or (enhanced and self.timed_route())) and
+            (mode == .stop or mode == .close);
         var cc0_revoked = true;
         if (cancel_ack or mode == .reuse_cc0 or mode == .retire) {
             ack_launch.disable();
@@ -3219,7 +3721,7 @@ pub const Radio = struct {
         var stop: Stop = .{};
         switch (radio.STATE.read().STATE) {
             .Disabled => {
-                if (!self.ramped and radio.EVENTS_READY.raw == 0 and
+                if ((!self.ramped or (enhanced and self.timed_route())) and radio.EVENTS_READY.raw == 0 and
                     radio.EVENTS_TXREADY.raw == 0 and radio.EVENTS_RXREADY.raw == 0) return true;
             },
             .RxDisable, .TxDisable => {},
@@ -3273,6 +3775,7 @@ pub const Radio = struct {
     /// ADDRESS precedes the end of the SFD, so it counts as a start only with
     /// proof that the radio got to that end. Proof, once found, stands.
     fn judge_tx_stop(self: *Radio, stop: Stop) void {
+        if (enhanced) self.reconcile_timed_start();
         const attempt = &self.tx_attempt;
         if (attempt.stop == .proven or attempt.reported) return;
         attempt.stop = .unproven;
@@ -3305,6 +3808,11 @@ pub const Radio = struct {
             timer3.compare_pending(ack_launch_cc) or phy.tick_reached(counter_now(), deadline)
         else
             false;
+        if (enhanced and self.phase == .ack_drain and self.enhanced_ack_expected() and expired) {
+            if (!self.quiesce_close()) return false;
+            if (radio.EVENTS_END.raw == 0) self.close.?.owned = false;
+            return true;
+        }
         const departing = switch (radio.STATE.read().STATE) {
             .RxDisable, .Disabled => true,
             else => false,
@@ -3370,6 +3878,11 @@ pub const Radio = struct {
         self.rx_settled = false;
         self.address_established = false;
         self.rx_ready_tick = null;
+        if (enhanced) {
+            self.delivered.window_arm = null;
+            self.delivered.window_cutoff = null;
+            if (self.delivered.timed_tx) |*timed| timed.route = false;
+        }
         self.backoff_listening = false;
         self.measurement_origin = null;
         self.measurement_result = null;
@@ -3460,7 +3973,10 @@ pub const Radio = struct {
         if (@import("builtin").is_test) microzig.Fixture.backoff_departure(.released);
         const terminal = self.earned_tx_terminal();
         if (terminal) |status| self.finish_tx(status, null);
-        if (!departs_rx and terminal == null) {
+        if ((!departs_rx and terminal == null) or
+            (enhanced and terminal != null and self.tx.receive_after and
+                !(coex_enabled and self.coexistence().session.get() != .granted)))
+        {
             self.start_disabled_arm(continuation);
             return;
         }
@@ -3514,6 +4030,13 @@ pub const Radio = struct {
             }
             const next = if (requested == .rx and slot.rssi_intent == null) self.idle_phase() else requested;
             const need = self.coex_need(next);
+            if (enhanced and (next == .tx or next == .tx_cca) and self.delivered.timed_tx != null and
+                (!slot.armed or slot.session.get() != .granted or need > left))
+            {
+                self.finish_tx(.missed, null);
+                self.start_replacement_arm(.rx, setup);
+                return;
+            }
             if (!slot.armed or slot.session.get() != .granted or
                 ((left == 0 or need > left) and next != .ack_rx and next != .ack_drain and next != .off))
             {
@@ -3528,6 +4051,7 @@ pub const Radio = struct {
         const selected = if (coex_enabled) requested else continuation;
         const next = if (selected == .rx and !(coex_enabled and self.coexistence().rssi_intent != null)) self.idle_phase() else selected;
         self.phase = next;
+        if (enhanced and next == .rx) self.bind_window_arm();
         if (coex_enabled) self.coex_arm_agenda();
         const channel = switch (next) {
             .ed, .cca => self.measurement_channel,
@@ -3772,6 +4296,10 @@ pub const Radio = struct {
                     self.housekeeping = true;
                     timer3.set_compare_interrupt(deadline_cc, true);
                 }
+                if (enhanced) {
+                    self.delivered.housekeeping_at = timer.CC[deadline_cc].raw;
+                    if (self.timing_active()) self.refresh_timing_compare();
+                }
             }
         }
         // The setup above can cross the cutoff with IRQs masked. There is
@@ -3798,6 +4326,16 @@ pub const Radio = struct {
                 return;
             }
         }
+        if (enhanced) if (self.delivered.window_cutoff) |tick| {
+            if (phy.tick_reached(counter_now(), tick)) {
+                // No RXEN has run on this arm. The due window is retired
+                // by the resolver before it selects another arm.
+                if (!self.retire_for_transition()) return;
+                self.phase = .off;
+                pend_dispatch();
+                return;
+            }
+        };
         // Nordic notify_no_rx_buffer: frames may be lost while RX listens
         // without a slot. Report once until poll frees one.
         if (!self.rx_reserved and !self.starved_reported) {
@@ -3856,10 +4394,10 @@ pub const Radio = struct {
             return;
         };
         const settings = self.rx_settings.at_end(end, self.capture_prime);
-        // Classify in place and copy only an accepted frame, before the ACK
-        // reuses the buffer, as Nordic's nrf_802154_core.c parses in place.
-        const accepted = if (self.received_frame(channel, settings.deliver_bad_fcs, end)) |rx|
-            self.accept_received_frame(&rx, settings.classify(rx.bytes, rx.fcs_ok, ack_policy != .suppress), ack_policy)
+        const accepted = if (enhanced)
+            self.deliver_enhanced_rx(channel, settings, end, ack_policy)
+        else if (self.received_frame(channel, settings.deliver_bad_fcs, end)) |rx|
+            self.accept_received_frame(&rx, settings.classify(rx.bytes, rx.fcs_ok, ack_policy != .suppress), ack_policy, {})
         else
             false;
         if (!self.enabled) return;
@@ -3890,7 +4428,7 @@ pub const Radio = struct {
     }
 
     /// Return true once the frame is queued or has a queue slot waiting for its ACK.
-    fn accept_received_frame(self: *Radio, rx: *const Interface.RxFrame, disposition: RxSettings.Disposition, comptime ack_policy: AckPolicy) bool {
+    fn accept_received_frame(self: *Radio, rx: *const Interface.RxFrame, disposition: RxSettings.Disposition, comptime ack_policy: AckPolicy, _: void) bool {
         if (disposition == .reject) return false;
 
         // Only a reserved arm owns a frame, and its FIFO slot stays free
@@ -3910,9 +4448,48 @@ pub const Radio = struct {
             }
             const ack = disposition.ack;
             self.pending_rx.?.metadata.acked_with_frame_pending = ack.pending;
-            if (self.arm_auto_ack(ack.sequence, ack.pending, ack.power)) return true;
+            const armed = self.arm_auto_ack(ack.sequence, ack.pending, ack.power);
+            if (armed) return true;
             if (!self.enabled) return false;
         }
+        return true;
+    }
+
+    inline fn deliver_enhanced_rx(self: *Radio, channel: u8, settings: *const RxSettings, end: u32, comptime ack_policy: AckPolicy) bool {
+        const received = @call(.always_inline, received_frame, .{ self, channel, settings.deliver_bad_fcs, end }) orelse return false;
+        var rx = received;
+        var parsed: codec.frame.Header = undefined;
+        const disposition = if (rx.fcs_ok and !settings.config.promiscuous and settings.uses_enhanced_filter(rx.bytes))
+            settings.classify_enhanced(rx.bytes, ack_policy != .suppress, &parsed)
+        else
+            settings.classify(rx.bytes, rx.fcs_ok, ack_policy != .suppress);
+        return self.accept_enhanced_rx(&rx, &disposition, ack_policy, &parsed, settings);
+    }
+
+    fn accept_enhanced_rx(self: *Radio, rx: *Interface.RxFrame, disposition: *const RxSettings.Disposition, comptime ack_policy: AckPolicy, parsed: *const codec.frame.Header, settings: *const RxSettings) bool {
+        if (disposition.* != .ack or !disposition.ack.enhanced_ack or ack_policy != .allow)
+            return self.accept_received_frame(rx, disposition.*, ack_policy, {});
+        // Only a reserved arm owns a frame, and its FIFO slot stays free
+        // until the frame is published or the arm retires: only the
+        // owner's frame or its abort uses that slot, and Transmit, ED and
+        // CCA count it or refuse the owner (reserve_completion). A full
+        // FIFO here is broken accounting, reported as a fault.
+        if (!self.reservation.has_rx_space(self.queued)) {
+            self.enter_fault(.event_reservation);
+            return false;
+        }
+        // The enhanced ACK has its own DMA buffer. Copy the received
+        // bytes once the launch no longer depends on this CPU.
+        rx.acked_with_frame_pending = disposition.ack.pending;
+        self.arm_enhanced_ack(&disposition.ack, parsed, rx, &settings.config.extended_address) catch |err| {
+            Frame.store(&self.pending_rx, rx);
+            self.enter_fault(switch (err) {
+                error.RetireFailed => .producer_revocation,
+                error.DisableFailed => .radio_timeout,
+            });
+            return false;
+        };
+        Frame.store(&self.pending_rx, rx);
         return true;
     }
 
@@ -3923,6 +4500,7 @@ pub const Radio = struct {
         // PS v1.11 RADIO and PPI. Schedule from captured END, allowing for
         // the END pipeline and fast ramp-up. Never arm an already late ACK.
         const end = self.read_capture(tx_sfd_cc) orelse return false;
+        if (enhanced and !self.ack_fits_waiting_tx(end, 3 + Interface.fcs_len)) return false;
         if (coex_enabled and (self.coexistence().withhold_ack or self.coexistence().session.get() != .granted or
             coex.remaining(end, self.coexistence().read_timing().margin) < coex.ack_us))
         {
@@ -3934,19 +4512,128 @@ pub const Radio = struct {
         if (!self.retire_for_transition()) return false;
         ack_launch.connect(&timer.EVENTS_COMPARE[ack_launch_cc], &radio.TASKS_TXEN, null) catch unreachable;
         self.load_packet(&.{ if (pending) 0x12 else 0x02, 0x00, sequence });
+        if (enhanced) self.delivered.mac_state.ack_crypto_ok = true;
+        return self.launch_auto_ack(tick, power, false);
+    }
+
+    inline fn launch_auto_ack(self: *Radio, tick: u32, power: i8, comptime deferred_start: bool) bool {
         set_radio_power(power);
         radio.EVENTS_PHYEND.write_raw(0);
-        radio.SHORTS.write(tx_shorts);
+        radio.SHORTS.write(if (deferred_start) .{ .PHYEND_DISABLE = .Enabled } else tx_shorts);
         timer3.set_compare(ack_launch_cc, tick);
         timer3.clear_compare(ack_launch_cc);
         radio.INTENSET.write(.{ .DISABLED = .Enabled, .PHYEND = .Enabled });
-        if (phy.tick_reached(counter_now(), tick -% coex.ack_arm_guard_us)) {
-            return false;
+        if (deferred_start) {
+            if (coex_enabled and self.coexistence().withdrawing) {
+                self.coexistence().stats.acks_withheld +|= 1;
+                return false;
+            }
+            const left: i32 = @bitCast((tick -% (coex.ack_arm_guard_us + 1)) -% counter_now());
+            if (left >= 0) {
+                self.phase = .auto_ack;
+                ack_launch.enable();
+            }
+            const timing = &self.delivered.mac_state.timing;
+            timing.min_ack_arm_margin_us = @min(timing.min_ack_arm_margin_us orelse left, left);
+            if (left < 0) timing.late_ack_arms +|= 1;
+            return left >= 0;
         }
-
+        if (phy.tick_reached(counter_now(), tick -% coex.ack_arm_guard_us)) return false;
         self.phase = .auto_ack;
         ack_launch.enable();
         return true;
+    }
+
+    fn arm_enhanced_ack(self: *Radio, ack: *const RxSettings.Ack, parsed: *const codec.frame.Header, rx: *Interface.RxFrame, extended: *const [8]u8) error{ RetireFailed, DisableFailed }!void {
+        mask_radio(.{ .END = .Enabled });
+        const end = self.read_capture(tx_sfd_cc) orelse return;
+        if (!self.ack_fits_waiting_tx(end, coex.enhanced_ack_psdu)) return;
+        if (coex_enabled and (self.coexistence().withhold_ack or self.coexistence().session.get() != .granted or
+            coex.remaining(end, self.coexistence().read_timing().margin) < coex.ack_us))
+        {
+            self.coexistence().stats.acks_withheld +|= 1;
+            return;
+        }
+        const tick = end +% phy.ack_txen_us;
+        const state = &self.delivered.mac_state;
+        const key = if (parsed.security) |aux|
+            state.keys.lookup(aux.key_index orelse return) orelse return
+        else
+            null;
+        const counter = if (key) |secure| secure.available() orelse return else null;
+        if (!self.retire_arm()) return error.RetireFailed;
+        ack_launch.connect(&timer.EVENTS_COMPARE[ack_launch_cc], &radio.TASKS_TXEN, null) catch unreachable;
+        radio.PACKETPTR.write(.{ .PACKETPTR = @truncate(@intFromPtr(&state.ack_packet)) });
+        if (!self.launch_auto_ack(tick, ack.power, true)) return;
+
+        // PS v1.11 §6.20 fast TX ramp, plus the IEEE 802.15.4 SHR and PHR.
+        const ready = tick +% 40;
+        if (is_test) if (self.delivered.ack_build_test_hook) |hook| hook(self);
+        var csl: codec.ack.Csl = undefined;
+        const csl_options = if (state.csl) |*config| blk: {
+            csl.config = config;
+            csl.sample_us = state.sample_us;
+            csl.reference_us = self.timestamp(end, 0) +| (phy.ack_txen_us + 203 + 32);
+            break :blk &csl;
+        } else null;
+        var probe: codec.ack.Probing = undefined;
+        const built = codec.ack.build(state.ack_packet[1..], parsed, &.{
+            .frame_pending = ack.pending,
+            .counter = counter,
+            .csl = csl_options,
+            .probing = state.probe_for(&parsed.source, rx, &probe),
+        }) catch return self.cancel_ack_ramp();
+        state.ack_packet[0] = @intCast(built.len + Interface.fcs_len);
+        if (key) |secure| {
+            secure.next += 1;
+            rx.ack_security = .{ .frame_counter = counter.?, .key_index = parsed.security.?.key_index.? };
+        }
+        if (!is_test) asm volatile ("dmb" ::: .{ .memory = true });
+        if (!self.arm_ack_start(ready)) return self.cancel_ack_ramp();
+        state.ack_crypto_ok = true;
+
+        if (key) |secure| {
+            const aux = parsed.security.?;
+            const bytes = state.ack_packet[1..][0..built.len];
+            state.ack_crypto_ok = self.seal_packet(secure, .{
+                .extended = extended.*,
+                .counter = counter.?,
+                .level = aux.level,
+            }, bytes[0..built.header_len], &.{}, bytes[built.header_len..], ready, true) == .sealed;
+        }
+    }
+
+    fn arm_ack_start(self: *Radio, ready: u32) bool {
+        const armed = blk: {
+            if (radio.EVENTS_TXREADY.raw != 0) break :blk false;
+            radio.SHORTS.write(tx_shorts);
+            if (radio.EVENTS_TXREADY.raw == 0) break :blk true;
+            // PS v1.11 §6.20, SHORTS and Radio states. A racing edge
+            // either took the shortcut into TX or left the radio in
+            // TXIDLE. Allow bounded visibility of the state transition.
+            // The shortcut is the sole producer of START.
+            for (0..capture_checks) |_| {
+                if (radio.STATE.read().STATE == .Tx) break :blk true;
+            }
+            break :blk false;
+        };
+        const margin: i32 = @bitCast(ready -% counter_now());
+        const timing = &self.delivered.mac_state.timing;
+        timing.min_ack_start_margin_us = @min(timing.min_ack_start_margin_us orelse margin, margin);
+        if (!armed) timing.late_ack_arms +|= 1;
+        return armed;
+    }
+
+    fn cancel_ack_ramp(self: *Radio) error{ RetireFailed, DisableFailed }!void {
+        // Stop produces DISABLED without PHYEND. The caller still owns
+        // the RX disposition and takes its ordinary departure path.
+        if (!self.revoke_producers(.stop)) return error.RetireFailed;
+        if (!self.stop_committed_radio()) {
+            self.close_wait_failed = true;
+            return error.DisableFailed;
+        }
+        // The RX arm was retired before launch. The caller owns its continuation.
+        self.phase = .off;
     }
 
     fn publish_pending_rx(self: *Radio) void {
@@ -3975,33 +4662,175 @@ pub const Radio = struct {
     }
 
     fn start_tx(self: *Radio, use_cca: bool) void {
-        self.load_packet(self.tx.bytes[0..self.tx.len]);
+        if (enhanced and self.tx.plan.security != .none) {
+            self.packet[0] = self.tx.len + Interface.fcs_len;
+            @memcpy(self.packet[1..][0..self.tx.plan.payload], self.tx.bytes[0..self.tx.plan.payload]);
+            @memset(self.packet[1..][self.tx.plan.payload..self.tx.len], 0);
+            self.set_packet();
+        } else self.load_packet(self.tx.bytes[0..self.tx.len]);
         set_radio_power(self.tx.power orelse self.rx_settings.current().config.tx_power);
         radio.EVENTS_TXREADY.write_raw(0);
         radio.EVENTS_ADDRESS.write_raw(0);
         radio.EVENTS_END.write_raw(0);
         radio.EVENTS_PHYEND.write_raw(0);
         self.prime_captures();
-        connect_capture(tx_sfd_capture, &radio.EVENTS_ADDRESS, tx_sfd_cc);
+        if (enhanced and self.delivered.timed_tx == null and (self.tx.plan.security != .none or self.tx.plan.csl_offset != null)) {
+            connect_capture(tx_sfd_capture, &radio.EVENTS_TXREADY, tx_sfd_cc);
+        } else connect_capture(tx_sfd_capture, &radio.EVENTS_ADDRESS, tx_sfd_cc);
         connect_capture(end_capture, &radio.EVENTS_PHYEND, end_cc);
         radio.INTENSET.write(.{ .TXREADY = .Enabled, .PHYEND = .Enabled });
+        const launch = if (enhanced and self.delivered.timed_tx != null) self.delivered.timed_tx.?.launch else null;
         if (use_cca) {
             self.prepare_cca();
-            connect_capture(ack_launch, &radio.EVENTS_RXREADY, ack_launch_cc);
+            if (launch == null) connect_capture(ack_launch, &radio.EVENTS_RXREADY, ack_launch_cc);
             radio.INTENSET.write(.{ .RXREADY = .Enabled, .CCAIDLE = .Enabled, .CCABUSY = .Enabled });
             radio.SHORTS.write(.{
                 .RXREADY_CCASTART = .Enabled,
                 .CCAIDLE_STOP = .Enabled,
                 .CCAIDLE_TXEN = .Enabled,
+                .TXREADY_START = if (enhanced and launch != null) .Enabled else .Disabled,
                 .CCABUSY_DISABLE = .Enabled,
                 .PHYEND_DISABLE = .Enabled,
             });
-            self.enable_rx();
+            if (launch == null) self.enable_rx();
         } else {
-            radio.SHORTS.write(.{ .PHYEND_DISABLE = .Enabled });
-            self.ramped = true;
-            radio.TASKS_TXEN.write_raw(1);
+            radio.SHORTS.write(if (enhanced and launch != null) tx_shorts else .{ .PHYEND_DISABLE = .Enabled });
+            if (launch == null) {
+                self.ramped = true;
+                radio.TASKS_TXEN.write_raw(1);
+            }
         }
+        if (enhanced) if (launch) |tick| self.arm_timed_launch(tick, use_cca);
+    }
+
+    const SealResult = enum { sealed, late, cipher_failed };
+
+    fn seal_packet(self: *Radio, key: *const mac.Key, nonce: codec.ccm.Nonce, header_bytes: []const u8, plain: []const u8, protected: []u8, start: u32, comptime ack: bool) SealResult {
+        if (is_test) if (self.delivered.crypto_test_hook) |hook| hook(self, ack);
+        const output = protected[0..plain.len];
+        const tag = protected[plain.len..];
+        mac.seal(key, nonce, header_bytes, plain, output, tag, if (is_test) self.delivered.crypto_test_fail else {}) catch return .cipher_failed;
+        if (!is_test) asm volatile ("dmb" ::: .{ .memory = true });
+        const done = counter_now();
+        const timing = &self.delivered.mac_state.timing;
+        const margin = mac.margin(start, header_bytes.len, done);
+        if (ack) {
+            timing.min_ack_margin_us = @min(timing.min_ack_margin_us orelse margin, margin);
+        } else if (self.tx.len == Interface.max_frame_len) {
+            timing.min_max_tx_margin_us = @min(timing.min_max_tx_margin_us orelse margin, margin);
+        }
+        return if (margin > 0 and radio.EVENTS_PHYEND.raw == 0) .sealed else .late;
+    }
+
+    /// True if the octets from `offset` on reached memory before DMA could read them.
+    fn written_in_time(start: u32, offset: usize) bool {
+        if (!is_test) asm volatile ("dmb" ::: .{ .memory = true });
+        return mac.margin(start, offset, counter_now()) > 0 and radio.EVENTS_PHYEND.raw == 0;
+    }
+
+    fn launch_enhanced_tx(self: *Radio) void {
+        const plan = &self.tx.plan;
+        const ready = if (self.delivered.timed_tx) |timed|
+            timed.launch.? +% ((if (self.tx.csma_ca) phy.timed_rxen_to_sfd_us else phy.timed_txen_to_sfd_us) - phy.timed_start_to_sfd_us)
+        else blk: {
+            const captured = self.read_capture(tx_sfd_cc) orelse {
+                self.enter_fault(.missing_capture);
+                return;
+            };
+            tx_sfd_capture.disable();
+            self.captures[1] = .unread;
+            timer3.set_compare(tx_sfd_cc, self.capture_prime -% 1);
+            connect_capture(tx_sfd_capture, &radio.EVENTS_ADDRESS, tx_sfd_cc);
+            break :blk captured;
+        };
+        const key = if (plan.security != .none) plan.live_key(&self.delivered.mac_state.keys) else null;
+        const counter = if (key) |secure| plan.counter_at_launch(secure) else null;
+        if (plan.security != .none and (key == null or (!plan.sealed_ok and counter == null))) {
+            self.reject_tx_launch();
+            return;
+        }
+
+        // PS v1.11 §6.20: TXREADY marks the ramp; TASKS_START starts
+        // transmission. Sample the clock next to the software START task.
+        self.tx_attempt.launched = true;
+        const start = if (self.delivered.timed_tx != null) ready else counter_now();
+        if (self.delivered.timed_tx == null) radio.TASKS_START.write_raw(1);
+        const period = if (self.delivered.mac_state.csl) |config| config.period else 0;
+        const phase = if (plan.csl_offset != null)
+            codec.ack.csl_phase(period, (if (self.delivered.timed_tx) |timed| timed.sfd else self.timestamp(start, 0) +| phy.timed_start_to_sfd_us) +| (2 * phy.symbol_us), self.delivered.mac_state.sample_us)
+        else
+            null;
+        const reuse = plan.sealed_ok and if (plan.csl_offset) |offset|
+            if (phase) |value|
+                std.mem.readInt(u16, plan.sealed[offset..][0..2], .little) == value and
+                    std.mem.readInt(u16, plan.sealed[offset + 2 ..][0..2], .little) == period
+            else
+                std.mem.eql(u8, plan.sealed[offset..][0..4], self.tx.bytes[offset..][0..4])
+        else
+            true;
+        const bytes = self.packet[1..][0..self.tx.len];
+        // The frame is already on air. DMA must find each octet written
+        // below in memory, starting with the frame counter or the CSL IE.
+        const first_written = if (plan.security != .none) plan.aux + 1 else plan.csl_offset.?;
+        if (reuse) {
+            @memcpy(bytes, plan.sealed[0..bytes.len]);
+            self.tx_attempt.crypto_ok = written_in_time(start, first_written);
+            return;
+        }
+        if (phase) |value| {
+            const offset = plan.csl_offset.?;
+            std.mem.writeInt(u16, bytes[offset..][0..2], value, .little);
+            std.mem.writeInt(u16, bytes[offset + 2 ..][0..2], period, .little);
+        }
+        if (plan.security != .none) {
+            const nonce_counter = counter orelse {
+                // A retry whose CSL header changed needs a fresh counter.
+                // Leave the protected bytes zero if the key is unavailable.
+                self.tx_attempt.crypto_ok = false;
+                return;
+            };
+            const secure = key.?;
+            const payload = plan.payload;
+            const counter_offset = plan.aux + 1;
+            const fresh = plan.resend_counter == null;
+            if (fresh) {
+                secure.next += 1;
+                plan.sent_header_len = payload;
+                std.mem.writeInt(u32, bytes[counter_offset..][0..4], nonce_counter, .little);
+            }
+            const header_ok = written_in_time(start, first_written);
+            const plain = self.tx.bytes[payload..plan.mic];
+            const sealed = self.seal_packet(secure, .{
+                .extended = self.rx_settings.current().config.extended_address,
+                .counter = nonce_counter,
+                .level = plan.level,
+            }, bytes[0..payload], plain, bytes[payload..], start, false);
+            self.tx_attempt.crypto_ok = header_ok and sealed == .sealed;
+            if (fresh and sealed != .cipher_failed)
+                self.delivered.mac_state.record_tx_seal(secure, nonce_counter, bytes[0..payload], counter_offset, &plan.payload_digest);
+            // A spent counter must be reported even if CCM* failed.
+            @memcpy(plan.sealed[0..bytes.len], bytes);
+            plan.sealed_ok = self.tx_attempt.crypto_ok;
+        } else self.tx_attempt.crypto_ok = written_in_time(start, first_written);
+    }
+
+    fn reject_tx_launch(self: *Radio) void {
+        const close = self.commit_close();
+        if (close.fault_reason()) |reason| {
+            self.enter_fault(reason);
+            return;
+        }
+        if (!self.quiesce_close()) return;
+        // A timed launch may already be on air.
+        const start = if (self.tx_marker()) |marker| self.tx_capture(marker) else null;
+        if (self.tx_attempt.capture_missing or (start == null and self.tx_marker() != null)) {
+            self.enter_fault(.missing_capture);
+            return;
+        }
+        if (start) |tick| self.report_tx_start(tick);
+        if (!self.retire_for_transition()) return;
+        self.finish_tx(.failed, null);
+        self.start_disabled_arm(.rx);
     }
 
     fn start_attempt(self: *Radio) Phase {
@@ -4051,6 +4880,20 @@ pub const Radio = struct {
     }
 
     fn finish_tx(self: *Radio, status: Interface.TxStatus, ack: ?Frame) void {
+        if (enhanced) {
+            if (self.delivered.timed_tx != null) self.delivered.idle_rx_suspended = false;
+            self.delivered.timed_tx = null;
+        }
+        if (enhanced and self.tx.receive_after) {
+            self.delivered.idle_rx_suspended = false;
+            const versions = &self.rx_settings;
+            versions.entries[versions.index(versions.count - 1)].settings.config.rx_on_when_idle = true;
+            self.rx_channel = self.tx.channel;
+            self.record_receive();
+            self.deferred_channel = null;
+            self.poll_response = null;
+            if (coex_enabled) self.coex_cancel_rssi();
+        }
         self.tx.earned_terminal = null;
         self.operation = .idle;
         if (coex_enabled) {
@@ -4064,11 +4907,22 @@ pub const Radio = struct {
         if (self.after_stop == .backoff or self.after_stop == .tx_cca) self.after_stop = .rx;
         if (self.after_auto_ack == .backoff or self.after_auto_ack == .tx_cca) self.after_auto_ack = .rx;
         self.enqueue(.{ .tx_done = .{ .status = status, .timestamp = self.tx.timestamp, .ack = ack } });
+        if (enhanced and self.tx.plan.security != .none)
+            std.crypto.secureZero(u8, self.tx.bytes[0..self.tx.len]);
         self.tx.earned_ack = null;
     }
 
+    fn enhanced_ack_expected(self: *const Radio) bool {
+        return enhanced and self.tx.plan.version_2;
+    }
+
+    inline fn sender_ack_budget(self: *const Radio) u32 {
+        return ack_wait_us + phy.rx_end_delay_us +
+            if (self.enhanced_ack_expected()) phy.sfd_to_frame_end_us(coex.enhanced_ack_psdu) else 0;
+    }
+
     fn sender_ack_cutoff(self: *const Radio) u32 {
-        return self.tx.on_air_end +% (ack_wait_us + phy.rx_end_delay_us);
+        return self.tx.on_air_end +% (ack_wait_us + if (self.enhanced_ack_expected()) @as(u32, 0) else phy.rx_end_delay_us);
     }
 
     fn handle_tx(self: *Radio) void {
@@ -4088,7 +4942,11 @@ pub const Radio = struct {
             };
             if (!self.retire_for_transition()) return;
             self.tx.on_air_end = end;
-            if (self.tx.sequence != null) {
+            if (enhanced and !self.tx_attempt.crypto_ok) {
+                if (start) |tick| self.queue_tx_start(tick);
+                self.finish_tx(.failed, null);
+                self.start_disabled_arm(.rx);
+            } else if (self.tx.sequence != null) {
                 // Anomaly 204: only switch to RX after DISABLED.
                 // Delayed service can leave no live sender ACK window.
                 self.staged_tx_start = start;
@@ -4133,7 +4991,11 @@ pub const Radio = struct {
             null;
         if (!self.retire_for_transition()) return;
         self.tx.on_air_end = end;
-        if (self.tx.sequence != null) {
+        if (enhanced and !self.tx_attempt.crypto_ok) {
+            if (start) |tick| self.queue_tx_start(tick);
+            self.finish_tx(.failed, null);
+            if (slot_ended) self.defer_rx_replacement(.rx) else self.start_disabled_arm(.rx);
+        } else if (self.tx.sequence != null) {
             self.staged_tx_start = start;
             if (slot_ended) {
                 self.publish_staged_tx_start();
@@ -4195,12 +5057,29 @@ pub const Radio = struct {
     }
 
     fn save_sender_ack(self: *Radio, end: u32) bool {
-        if (!phy.completed_before(end -% self.tx.on_air_end, ack_wait_us)) return false;
+        if (!self.sender_ack_in_time(end)) return false;
         const rx = self.received_frame(self.tx.channel, false, end) orelse return false;
-        if (header.ack_matches(rx.bytes, self.tx.sequence.?) != true) return false;
+        if (!self.sender_ack_matches(rx.bytes)) return false;
         Frame.store(&self.tx.earned_ack, &rx);
         self.tx.earned_terminal = .acked;
         return true;
+    }
+
+    inline fn sender_ack_matches(self: *Radio, bytes: []const u8) bool {
+        if (enhanced and self.enhanced_ack_expected()) {
+            const sent = codec.frame.parse(self.tx.bytes[0..self.tx.len]) catch unreachable;
+            return codec.frame.ack_matches(sent, bytes);
+        }
+        return header.ack_matches(bytes, self.tx.sequence.?) == true;
+    }
+
+    inline fn sender_ack_in_time(self: *Radio, end: u32) bool {
+        if (enhanced and self.enhanced_ack_expected()) {
+            const address = self.address_capture() orelse return false;
+            return !phy.tick_reached(address, self.sender_ack_cutoff()) and
+                end -% address <= phy.sfd_to_frame_end_us(coex.enhanced_ack_psdu) + phy.rx_end_delay_us;
+        }
+        return phy.completed_before(end -% self.tx.on_air_end, ack_wait_us);
     }
 
     fn handle_ack_rx(self: *Radio) void {
@@ -4221,9 +5100,9 @@ pub const Radio = struct {
                 self.enter_fault(.missing_capture);
                 return;
             };
-            if (phy.completed_before(end -% self.tx.on_air_end, ack_wait_us)) {
+            if (self.sender_ack_in_time(end)) {
                 if (self.received_frame(self.tx.channel, false, end)) |rx| {
-                    if (header.ack_matches(rx.bytes, self.tx.sequence.?) == true) {
+                    if (self.sender_ack_matches(rx.bytes)) {
                         var frame: ?Frame = null;
                         Frame.store(&frame, &rx);
                         const settings = self.rx_settings.at_end(end, self.capture_prime);
@@ -4238,7 +5117,7 @@ pub const Radio = struct {
                             if (!response.due(counter_now())) self.poll_response = response;
                         }
                         self.finish_tx(.acked, frame);
-                        self.defer_rx_replacement(.rx);
+                        self.resume_after_sender_ack();
                         return;
                     }
                 }
@@ -4250,7 +5129,7 @@ pub const Radio = struct {
             self.defer_rx_replacement(self.start_attempt());
         } else {
             self.finish_tx(.no_ack, null);
-            self.defer_rx_replacement(.rx);
+            self.resume_after_sender_ack();
         }
     }
 
@@ -4260,8 +5139,28 @@ pub const Radio = struct {
             self.enter_fault(reason);
             return;
         }
+        if (enhanced and self.enhanced_ack_expected() and close.owned) {
+            self.retain_enhanced_ack(close);
+            return;
+        }
         if (!self.quiesce_close()) return;
         self.finish_sender_ack(if (close.owned) self.reconcile_rx_end(false) else .incomplete, false);
+    }
+
+    fn retain_enhanced_ack(self: *Radio, close: Close) void {
+        if (!self.revoke_producers(.retain_rx)) {
+            self.enter_fault(.producer_revocation);
+            return;
+        }
+        self.phase = .ack_drain;
+        if (self.retained_close_ready()) {
+            self.consume_disabled();
+            return;
+        }
+        if (!self.enabled) return;
+        const end = close.address_tick.? +% (phy.sfd_to_frame_end_us(coex.enhanced_ack_psdu) + phy.rx_end_delay_us + 1);
+        self.close.?.watchdog = end;
+        self.program_compare(ack_launch_cc, end);
     }
 
     fn finish_sender_ack(self: *Radio, evidence: RxEnd, expect_end: bool) void {
@@ -4282,7 +5181,7 @@ pub const Radio = struct {
                     if (!response.due(counter_now())) self.poll_response = response;
                 }
                 self.finish_tx(.acked, self.tx.earned_ack);
-                self.defer_rx_replacement(.rx);
+                self.resume_after_sender_ack();
                 return;
             },
         }
@@ -4303,8 +5202,16 @@ pub const Radio = struct {
             self.defer_rx_replacement(self.start_attempt());
         } else {
             self.finish_tx(.no_ack, null);
-            self.defer_rx_replacement(.rx);
+            self.resume_after_sender_ack();
         }
+    }
+
+    inline fn resume_after_sender_ack(self: *Radio) void {
+        if (enhanced and self.tx.receive_after and
+            !(coex_enabled and self.coexistence().session.get() != .granted))
+        {
+            self.start_disabled_arm(.rx);
+        } else self.defer_rx_replacement(.rx);
     }
 
     fn next_after_auto_ack(self: *Radio) Phase {
@@ -4325,6 +5232,8 @@ pub const Radio = struct {
     fn resolve_enabled(self: *Radio) bool {
         const now = counter_now();
         if (!self.sample_clock(now)) return false;
+        const has_timing = enhanced and self.timing_active();
+        defer if (has_timing and self.enabled) self.refresh_timing_compare();
         if (coex_enabled) {
             const slot = self.coexistence();
             if (slot.h10_fault) {
@@ -4340,7 +5249,7 @@ pub const Radio = struct {
             } else if (self.deadline == null and !self.housekeeping) {
                 self.disarm_deadline();
             }
-            if (self.phase != .auto_ack and (self.close == null or self.close.?.watchdog == null)) {
+            if (self.phase != .auto_ack and (!enhanced or !self.timed_route()) and (self.close == null or self.close.?.watchdog == null)) {
                 timer3.set_compare_interrupt(ack_launch_cc, false);
                 timer3.clear_compare(ack_launch_cc);
             }
@@ -4358,6 +5267,10 @@ pub const Radio = struct {
                     self.take_slot();
                     slot.continuation = .tx_cca;
                     if (!self.rx_settings.current().config.csma_wait_for_slot) self.coex_denied();
+                }
+                if (has_timing) {
+                    _ = self.service_timed_tx(self.timing_now(), false);
+                    self.service_windows(self.timing_now(), false);
                 }
                 self.coex_refresh_intent();
                 return self.enabled;
@@ -4391,6 +5304,12 @@ pub const Radio = struct {
                 self.program_compare(temperature_cc, self.temp_deadline.?);
             }
         };
+        if (has_timing) {
+            _ = self.service_timed_tx(self.timing_now(), true);
+            if (!self.enabled) return false;
+            self.service_windows(self.timing_now(), true);
+            if (!self.enabled) return false;
+        }
         if (self.rx_replacement) |next| {
             self.rx_replacement = null;
             if (next == .rx) {
@@ -4420,6 +5339,10 @@ pub const Radio = struct {
             if (!self.enabled) return false;
             if (self.rx_replacement != null) return true;
             if (self.phase == old_phase and self.deadline == old_deadline) break;
+        }
+        if (has_timing) {
+            self.service_windows(self.timing_now(), true);
+            if (!self.enabled) return false;
         }
         if (coex_enabled and !self.coexistence().wanted and self.coexistence().session.get() == .granted)
             _ = self.coexistence().kick(.stop);
@@ -4456,12 +5379,20 @@ pub const Radio = struct {
             if (!self.service_measurement(false)) return;
         }
         if (self.phase == .tx or self.phase == .tx_cca) {
-            if (!self.tx_attempt.launched and radio.EVENTS_TXREADY.raw != 0 and radio.EVENTS_DISABLED.raw == 0) {
+            if (!self.tx_attempt.launched and radio.EVENTS_TXREADY.raw != 0 and
+                (radio.EVENTS_DISABLED.raw == 0 or (enhanced and self.delivered.timed_tx != null)))
+            {
                 mask_radio(.{ .TXREADY = .Enabled });
-                radio.EVENTS_ADDRESS.write_raw(0);
+                if (!enhanced or self.delivered.timed_tx == null) radio.EVENTS_ADDRESS.write_raw(0);
+                if (enhanced and !self.release_timed_launch()) return;
                 radio.INTENSET.write(.{ .ADDRESS = .Enabled });
-                self.tx_attempt.launched = true;
-                radio.TASKS_START.write_raw(1);
+                if (enhanced and (self.tx.plan.security != .none or self.tx.plan.csl_offset != null)) {
+                    self.launch_enhanced_tx();
+                    if (!self.tx_attempt.launched or self.quarantined) return;
+                } else {
+                    self.tx_attempt.launched = true;
+                    if (!enhanced or self.delivered.timed_tx == null) radio.TASKS_START.write_raw(1);
+                }
             }
         }
         if (on_air) {
@@ -4512,12 +5443,17 @@ pub const Radio = struct {
                 };
                 self.address_established = if (self.poll_response) |response| response.includes_address(tick) else if (self.phase == .ack_rx or self.phase == .ack_drain)
                     !phy.tick_reached(tick, self.sender_ack_cutoff())
+                else if (enhanced and self.delivered.window_cutoff != null)
+                    !phy.tick_reached(tick, self.delivered.window_cutoff.?)
                 else
                     true;
             }
         }
-        if (self.housekeeping and (timer3.compare_pending(deadline_cc) or
-            (coex_enabled and phy.tick_reached(counter_now(), timer.CC[deadline_cc].raw))))
+        if (self.housekeeping and (if (enhanced)
+            phy.tick_reached(counter_now(), self.delivered.housekeeping_at.?)
+        else
+            timer3.compare_pending(deadline_cc) or
+                (coex_enabled and phy.tick_reached(counter_now(), timer.CC[deadline_cc].raw))))
         {
             self.disarm_deadline();
             if (radio.EVENTS_ADDRESS.raw == 0) self.transition(.rx);
@@ -4536,6 +5472,10 @@ pub const Radio = struct {
                 if (close.fault_reason()) |reason| {
                     self.enter_fault(reason);
                 } else if (close.owned) {
+                    if (enhanced and self.enhanced_ack_expected()) {
+                        self.retain_enhanced_ack(close);
+                        return;
+                    }
                     if (!self.revoke_producers(.retain_rx)) {
                         self.enter_fault(.producer_revocation);
                         return;
@@ -4589,7 +5529,7 @@ pub const Radio = struct {
                     self.enter_fault(.unexpected_disabled);
                     return null;
                 }
-                self.pending_rx.?.metadata.ack_sent = true;
+                self.pending_rx.?.metadata.ack_sent = !enhanced or self.delivered.mac_state.ack_crypto_ok;
                 if (!self.retire_for_transition()) return null;
                 return self.next_after_auto_ack();
             }
@@ -4641,7 +5581,11 @@ pub const Radio = struct {
         const ed = self.phase == .ed;
         const started = if (ed) radio.EVENTS_READY.raw != 0 else radio.EVENTS_RXREADY.raw != 0;
         if (self.measurement_origin == null and started) {
-            self.measurement_origin = self.read_capture(ack_launch_cc) orelse {
+            if (enhanced and !self.release_timed_launch()) return false;
+            self.measurement_origin = (if (enhanced and self.delivered.timed_tx != null)
+                self.delivered.timed_tx.?.launch.? +% phy.fast_rx_ramp_us
+            else
+                self.read_capture(ack_launch_cc)) orelse {
                 self.enter_fault(.missing_capture);
                 return false;
             };
@@ -4832,6 +5776,12 @@ const Dispatch = struct {
             .rx_on_when_idle = true,
             .src_match = true,
             .bad_fcs_delivery = true,
+            .receive_after_transmit = enhanced,
+            .transmit_timing = enhanced,
+            .receive_timing = enhanced,
+            .enhanced_ack = enhanced,
+            .transmit_security = enhanced,
+            .alternate_short_address = enhanced,
         };
     }
 
@@ -4894,6 +5844,13 @@ const Dispatch = struct {
         const self = get(ptr);
         try self.require_enabled();
         if (coex_enabled and self.coex_defer_radio_decision()) return error.Busy;
+        if (enhanced) {
+            try self.execute_stop(false, null);
+            self.delivered.idle_rx_suspended = true;
+            self.stop_windows(false);
+            self.refresh_timing_compare();
+            return;
+        }
         return self.execute_stop(false, null);
     }
 
@@ -4907,6 +5864,7 @@ const Dispatch = struct {
         if (coex_enabled and self.coex_defer_radio_decision()) return error.Busy;
         if (coex_enabled and !self.coexistence().armed) {
             try self.normal();
+            if (enhanced) self.delivered.idle_rx_suspended = false;
             self.record_receive();
             if (self.rx_channel != channel) {
                 self.coex_cancel_rssi();
@@ -4923,7 +5881,7 @@ const Dispatch = struct {
             handoff.channel
         else
             self.rx_channel;
-        if (channel != committed_channel and (self.rx_request == null or channel != self.rx_channel)) {
+        if ((!enhanced or self.delivered.window_arm == null) and channel != committed_channel and (self.rx_request == null or channel != self.rx_channel)) {
             try self.execute_stop(false, null);
         } else {
             try self.normal();
@@ -4937,15 +5895,16 @@ const Dispatch = struct {
         }
         if (self.phase == .auto_ack) return error.Busy;
         if (self.stopping_rx) |handoff| {
-            if (handoff.channel != channel) return error.Busy;
-        } else if (self.rx_armed() and channel != self.listen_channel() and radio.EVENTS_ADDRESS.raw != 0) {
+            if ((!enhanced or self.delivered.window_arm == null) and handoff.channel != channel) return error.Busy;
+        } else if ((!enhanced or self.delivered.window_arm == null) and self.rx_armed() and channel != self.listen_channel() and radio.EVENTS_ADDRESS.raw != 0) {
             const capture = self.address_capture() orelse {
                 self.enter_fault(.missing_capture);
                 return error.Aborted;
             };
             if (self.poll_response == null or self.poll_response.?.includes_address(capture)) return error.Busy;
         }
-        const same_arm = self.phase.receiving() and channel == self.listen_channel();
+        const same_arm = self.phase.receiving() and channel == self.listen_channel() and
+            (!enhanced or self.delivered.window_arm == null);
         const bind_new = same_arm and self.poll_response == null and !self.address_latch();
         const needs_handoff = self.phase != .off and !same_arm and self.poll_response == null;
         if (needs_handoff) {
@@ -4958,6 +5917,7 @@ const Dispatch = struct {
                 self.stopping_rx = .{ .channel = self.listen_channel(), .request = self.arm_request };
         }
         const previous_channel = self.rx_channel;
+        if (enhanced) self.delivered.idle_rx_suspended = false;
         self.record_receive();
         self.deferred_channel = null;
         self.rx_channel = channel;
@@ -4979,32 +5939,77 @@ const Dispatch = struct {
     }
 
     fn transmit(ptr: *anyopaque, request: *const Interface.TxRequest) Error!void {
+        // Request bytes belong to the caller for the duration of this call.
+        // Do the payload digest before masking RADIO and TIMER3.
+        const prepared = if (enhanced) mac.TxPlan.prepare(request.bytes, request.security) else {};
         const cs = driver_mask(.transmit, true);
         defer cs.leave();
         const self = get(ptr);
         try self.require_enabled();
         try self.normal();
-        if (request.tx_at_us != null) return error.Unsupported;
+        if (!enhanced and request.tx_at_us != null) return error.Unsupported;
+        if (enhanced) if (request.tx_at_us) |sfd| {
+            if (request.max_frame_retries != 0 or sfd -| self.timing_now() > 1 << 31)
+                return error.InvalidArgument;
+        };
         if (!valid_channel(request.channel) or
-            !phy.valid_csma_backoffs(request.csma_ca, request.max_csma_backoffs) or
+            (request.tx_at_us == null and !phy.valid_csma_backoffs(request.csma_ca, request.max_csma_backoffs)) or
             request.max_frame_retries > max_frame_retries)
             return error.InvalidArgument;
         if (request.tx_power) |power| if (!valid_power(power)) return error.InvalidArgument;
         const bytes = request.bytes;
-        const ack_header = try header.tx_ack_header(bytes);
-        const retries = if (ack_header != null) request.max_frame_retries else 0;
-        try self.reserve_completion(.tx, retries);
-        self.tx = .{
-            .len = @intCast(bytes.len),
-            .sequence = if (ack_header) |h| h.sequence else null,
-            .possible_data_request = if (ack_header) |h| h.possible_data_request(bytes) else false,
-            .channel = request.channel,
-            .power = request.tx_power,
-            .csma_ca = request.csma_ca,
-            .max_backoffs = request.max_csma_backoffs,
-            .retries_left = retries,
-        };
+        if (enhanced) {
+            var plan = try prepared;
+            try plan.admit(&self.delivered.mac_state, bytes);
+            const retries = if (plan.sequence != null) request.max_frame_retries else 0;
+            if (request.tx_at_us) |sfd| {
+                if (self.operation != .idle or (self.phase == .stopping and self.after_stop != .rx and self.after_stop != .off))
+                    return error.Busy;
+                try self.reservation.reserve(.tx, self.queued + @intFromBool(self.rx_reserved or self.pending_rx != null), 0);
+                self.delivered.mac_state.timing.launch_setup_us = null;
+                self.advance_windows(self.timing_now());
+                self.delivered.timed_tx = .{ .sfd = sfd, .keep_window = self.desired_window() != null };
+                self.operation = .tx;
+            } else try self.reserve_completion(.tx, retries);
+            self.tx = .{
+                .len = @intCast(bytes.len),
+                .sequence = plan.sequence,
+                .possible_data_request = plan.possible_data_request,
+                .channel = request.channel,
+                .power = request.tx_power,
+                .csma_ca = request.csma_ca,
+                .max_backoffs = request.max_csma_backoffs,
+                .retries_left = retries,
+                .receive_after = request.receive_after,
+                .plan = plan,
+            };
+        } else {
+            const ack_header = try header.tx_ack_header(bytes);
+            const retries = if (ack_header != null) request.max_frame_retries else 0;
+            try self.reserve_completion(.tx, retries);
+            self.tx = .{
+                .len = @intCast(bytes.len),
+                .sequence = if (ack_header) |h| h.sequence else null,
+                .possible_data_request = if (ack_header) |h| h.possible_data_request(bytes) else false,
+                .channel = request.channel,
+                .power = request.tx_power,
+                .csma_ca = request.csma_ca,
+                .max_backoffs = request.max_csma_backoffs,
+                .retries_left = retries,
+            };
+        }
         @memcpy(self.tx.bytes[0..bytes.len], bytes);
+        if (enhanced and request.tx_at_us != null) {
+            if (self.timing_now() > self.timed_commit_time(self.delivered.timed_tx.?)) {
+                self.finish_waiting_tx(.missed, !coex_enabled or self.coexistence().armed);
+                if (coex_enabled) self.coex_refresh_intent();
+                return;
+            }
+            self.refresh_timing_compare();
+            if (coex_enabled) self.coex_refresh_intent();
+            _ = self.resolve();
+            return;
+        }
         const phase = self.start_attempt();
         if (coex_enabled) self.coex_retire_response() else self.retire_response();
         self.transition(phase);
@@ -5181,9 +6186,98 @@ const Dispatch = struct {
         const self = get(ptr);
         if (owner != self or (coex_enabled and self.coexistence().session.get() == .closing)) return;
         if (self.enabled and !self.resolve()) return;
-        if (coex_enabled) return self.coex_publish_settings(.{ .short_address = address }) catch return;
+        if (coex_enabled) return self.coex_publish_settings(.{ .short_address = if (enhanced) .{ .primary = address } else address }) catch return;
         self.rx_settings.edit().config.short_address = address;
         self.publish_rx_settings() catch return;
+    }
+
+    fn set_alternate_short_address(ptr: *anyopaque, address: ?u16) void {
+        const mask = driver_mask(.set_short_address, true);
+        defer mask.leave();
+        const self = get(ptr);
+        if (owner != self or (coex_enabled and self.coexistence().session.get() == .closing)) return;
+        if (self.enabled and !self.resolve()) return;
+        if (coex_enabled) return self.coex_publish_settings(.{ .short_address = .{ .alternate = address } }) catch return;
+        self.rx_settings.edit().addresses.alternate = address;
+        self.publish_rx_settings() catch return;
+    }
+
+    fn set_accept_unaddressed(ptr: *anyopaque, accept: bool) void {
+        const mask = driver_mask(.set_short_address, true);
+        defer mask.leave();
+        const self = get(ptr);
+        if (owner != self or (coex_enabled and self.coexistence().session.get() == .closing)) return;
+        if (self.enabled and !self.resolve()) return;
+        if (coex_enabled) return self.coex_publish_settings(.{ .short_address = .{ .accept_unaddressed = accept } }) catch return;
+        self.rx_settings.edit().addresses.accept_unaddressed = accept;
+        self.publish_rx_settings() catch return;
+    }
+
+    fn receive_at(ptr: *anyopaque, channel: u8, start_us: u64, duration_us: u32) Error!void {
+        const mask = driver_mask(.receive, true);
+        defer mask.leave();
+        const self = get(ptr);
+        try self.require_enabled();
+        if (duration_us != 0 and !valid_channel(channel)) return error.InvalidArgument;
+        try self.normal();
+        const timing = &self.delivered;
+        if (duration_us == 0) {
+            timing.window = null;
+            timing.next_window = null;
+            if (self.waiting_tx() != null) timing.timed_tx.?.keep_window = false;
+        } else {
+            self.advance_windows(self.timing_now());
+            timing.next_window = .{ .channel = channel, .start = start_us, .end = start_us +| duration_us };
+        }
+        self.refresh_timing_compare();
+        if (!self.resolve()) return error.Aborted;
+    }
+
+    fn set_mac_keys(ptr: *anyopaque, keys: *const Interface.MacKeys) Error!void {
+        const mask = driver_mask(.configure, false);
+        defer mask.leave();
+        const self = get(ptr);
+        if (owner != self) return error.InvalidState;
+        try self.delivered.mac_state.keys.install(keys);
+    }
+
+    fn raise_frame_counter(ptr: *anyopaque, counter: u32) void {
+        const mask = driver_mask(.configure, false);
+        defer mask.leave();
+        const self = get(ptr);
+        if (owner == self) self.delivered.mac_state.keys.raise(counter);
+    }
+
+    fn set_csl(ptr: *anyopaque, csl: ?Interface.Csl) Error!void {
+        const mask = driver_mask(.configure, false);
+        defer mask.leave();
+        const self = get(ptr);
+        if (owner != self) return error.InvalidState;
+        self.delivered.mac_state.csl = if (csl != null and csl.?.period != 0) csl else null;
+    }
+
+    fn set_csl_sample_time(ptr: *anyopaque, sample_us: u64) void {
+        const mask = driver_mask(.configure, false);
+        defer mask.leave();
+        const self = get(ptr);
+        if (owner == self) self.delivered.mac_state.sample_us = sample_us;
+    }
+
+    fn clock_accuracy(ptr: *anyopaque) Interface.ClockAccuracy {
+        const mask = driver_mask(.configure, false);
+        defer mask.leave();
+        const self = get(ptr);
+        if (owner != self) return .{ .ppm = 40, .uncertainty_10us = 2 };
+        const config = self.rx_settings.current().config;
+        return .{ .ppm = config.clock_accuracy_ppm, .uncertainty_10us = config.clock_uncertainty_10us };
+    }
+
+    fn set_ack_probing(ptr: *anyopaque, peer: Interface.Peer, metrics: Interface.LinkMetrics) Error!void {
+        const mask = driver_mask(.configure, false);
+        defer mask.leave();
+        const self = get(ptr);
+        if (owner != self) return error.InvalidState;
+        try self.delivered.mac_state.set_probe(peer, metrics);
     }
 
     fn set_extended_address(ptr: *anyopaque, address: [8]u8) void {
@@ -5244,6 +6338,7 @@ const Dispatch = struct {
         defer cs.leave();
         const self = get(ptr);
         if (owner != self) return;
+        if (enhanced and self.operation == .tx) self.tx.receive_after = false;
         try self.normal();
         if (coex_enabled) return self.coex_publish_settings(.{ .rx_on_when_idle = enabled });
         var settings = self.rx_settings.current().*;
@@ -5382,6 +6477,15 @@ const vtable: Interface.VTable = .{
     .add_src_match = Dispatch.add_src_match,
     .remove_src_match = Dispatch.remove_src_match,
     .clear_src_match = Dispatch.clear_src_match,
+    .receive_at = if (enhanced) Dispatch.receive_at else null,
+    .set_accept_unaddressed = if (enhanced) Dispatch.set_accept_unaddressed else null,
+    .set_mac_keys = if (enhanced) Dispatch.set_mac_keys else null,
+    .raise_frame_counter = if (enhanced) Dispatch.raise_frame_counter else null,
+    .set_csl = if (enhanced) Dispatch.set_csl else null,
+    .set_csl_sample_time = if (enhanced) Dispatch.set_csl_sample_time else null,
+    .clock_accuracy = if (enhanced) Dispatch.clock_accuracy else null,
+    .set_ack_probing = if (enhanced) Dispatch.set_ack_probing else null,
+    .set_alternate_short_address = if (enhanced) Dispatch.set_alternate_short_address else null,
 };
 
 const CloseContext = struct {
@@ -5986,6 +7090,7 @@ test "abandoning immediate ACK clears both metadata bits while preserving the fr
 
 test "sticky fault precedes saved teardown results and preserves old visible timestamps" {
     var self: Radio = .{ .rx_settings = undefined, .rx_channel = 11, .adjustment = 0, .random = .init(0) };
+    if (enhanced) self.tx.plan = .{};
     self.queue[0] = .{ .tx_started = .{ .timestamp_us = 123, .attempt = 1 } };
     self.queue[1] = .{ .tx_done = .{ .timestamp = 123, .status = .aborted, .ack = null } };
     self.queued = 2;
@@ -6025,6 +7130,103 @@ fn start_test_tx(iface: Interface) !void {
     microzig.Fixture.raise(&radio.EVENTS_TXREADY);
     try std.testing.expect(service_test_radio());
     try std.testing.expectEqual(@as(usize, 1), microzig.fx.start);
+}
+
+test "enhanced driver: receive-after hears a beacon before any foreground service" {
+    if (!enhanced or coex_enabled) return error.SkipZigTest;
+    var self: Radio = undefined;
+    defer owner = null;
+    const iface = try init_test_radio(&self);
+    const broadcast = [_]u8{ 0x41, 0x88, 1, 0x34, 0x12, 0xff, 0xff, 3, 0 };
+    const beacon = [_]u8{ 0, 0x80, 2, 0x34, 0x12, 1, 0 };
+    try iface.transmit(&.{ .bytes = &broadcast, .channel = 18, .csma_ca = false, .receive_after = true });
+    microzig.Fixture.raise(&radio.EVENTS_TXREADY);
+    try std.testing.expect(service_test_radio());
+    microzig.Fixture.raise(&radio.EVENTS_ADDRESS);
+    microzig.Fixture.raise(&radio.EVENTS_PHYEND);
+    try std.testing.expect(service_test_radio());
+    try std.testing.expectEqual(Phase.rx, self.phase);
+    microzig.Fixture.dispatch_ready_rx();
+    test_frame(&self, &beacon);
+    microzig.Fixture.raise(&radio.EVENTS_ADDRESS);
+    microzig.Fixture.raise(&radio.EVENTS_END);
+    try std.testing.expect(service_test_radio());
+    _ = iface.poll().?.tx_started;
+    try std.testing.expectEqual(.sent, iface.poll().?.tx_done.status);
+    const received = iface.poll().?.rx;
+    try std.testing.expectEqual(@as(u8, 18), received.channel);
+    try std.testing.expectEqualSlices(u8, &beacon, received.bytes);
+    try std.testing.expect(self.rx_settings.current().config.rx_on_when_idle);
+}
+
+test "enhanced driver: receive-after applies to sender ACK and busy CCA terminals" {
+    if (!enhanced or coex_enabled) return error.SkipZigTest;
+    for ([_]bool{ false, true }) |busy| {
+        var self: Radio = undefined;
+        defer owner = null;
+        const iface = try init_test_radio(&self);
+        try iface.transmit(&.{
+            .bytes = &test_ack_request,
+            .channel = 18,
+            .csma_ca = busy,
+            .max_csma_backoffs = 0,
+            .receive_after = true,
+        });
+        if (busy) {
+            microzig.Fixture.dispatch_ready_rx();
+            try std.testing.expect(service_test_radio());
+            microzig.Fixture.advance(self.measurement_origin.? +% ed_sample_us);
+            microzig.Fixture.raise(&radio.EVENTS_CCABUSY);
+            try std.testing.expect(service_test_radio());
+        } else {
+            microzig.Fixture.raise(&radio.EVENTS_TXREADY);
+            try std.testing.expect(service_test_radio());
+            microzig.Fixture.raise(&radio.EVENTS_ADDRESS);
+            microzig.Fixture.raise(&radio.EVENTS_PHYEND);
+            try std.testing.expect(service_test_radio());
+            try std.testing.expectEqual(Phase.ack_rx, self.phase);
+            microzig.Fixture.dispatch_ready_rx();
+            test_frame(&self, &.{ 2, 0, 1 });
+            microzig.Fixture.advance(self.tx.on_air_end +% 192);
+            microzig.Fixture.raise(&radio.EVENTS_ADDRESS);
+            microzig.Fixture.advance(self.tx.on_air_end +% 407);
+            microzig.Fixture.raise(&radio.EVENTS_END);
+            try std.testing.expect(service_test_radio());
+        }
+        try std.testing.expectEqual(Phase.rx, self.phase);
+        try std.testing.expectEqual(@as(u8, 18), self.listen_channel());
+        if (!busy) _ = iface.poll().?.tx_started;
+        try std.testing.expectEqual(if (busy) Interface.TxStatus.channel_access_failure else .acked, iface.poll().?.tx_done.status);
+    }
+}
+
+test "enhanced driver: sleep disable and either idle setting override receive-after" {
+    if (!enhanced or coex_enabled) return error.SkipZigTest;
+    for ([_]enum { sleep, disable, idle_off, idle_on }{ .sleep, .disable, .idle_off, .idle_on }) |change| {
+        var self: Radio = undefined;
+        defer owner = null;
+        const iface = try init_test_radio(&self);
+        try iface.transmit(&.{ .bytes = &test_unicast, .channel = 18, .csma_ca = false, .receive_after = true });
+        switch (change) {
+            .sleep => try iface.sleep(),
+            .disable => try iface.disable(),
+            .idle_off, .idle_on => {
+                try iface.set_rx_on_when_idle(change == .idle_on);
+                microzig.Fixture.raise(&radio.EVENTS_TXREADY);
+                try std.testing.expect(service_test_radio());
+                microzig.Fixture.raise(&radio.EVENTS_ADDRESS);
+                microzig.Fixture.raise(&radio.EVENTS_PHYEND);
+                try std.testing.expect(service_test_radio());
+                _ = iface.poll().?.tx_started;
+            },
+        }
+        try std.testing.expectEqual(@as(u8, 25), self.rx_channel);
+        try std.testing.expectEqual(change == .idle_on, self.rx_settings.current().config.rx_on_when_idle);
+        try std.testing.expectEqual(switch (change) {
+            .sleep, .disable => Interface.TxStatus.aborted,
+            .idle_off, .idle_on => .sent,
+        }, iface.poll().?.tx_done.status);
+    }
 }
 
 test "explicit stop aborts unprocessed RX END once" {
@@ -11459,13 +12661,13 @@ test "entries on a disabled owner or an unowned handle return InvalidState befor
     }
 }
 
-test "promiscuous RX delivers newer-version and reserved-type frames raw that filtered RX drops" {
+test "promiscuous RX delivers newer-version and reserved-type frames without ACKs" {
     // Both are addressed to this node with AR set: a version 2 data frame
     // and a version 0 frame of reserved type 5.
     for ([_][]const u8{
         &.{ 0x61, 0xa8, 7, 0x34, 0x12, 3, 0, 1, 0 },
         &.{ 0x65, 0x88, 7, 0x34, 0x12, 3, 0, 1, 0 },
-    }) |bytes| {
+    }, 0..) |bytes, index| {
         for ([_]bool{ false, true }) |promiscuous| {
             var self: Radio = undefined;
             defer owner = null;
@@ -11479,13 +12681,21 @@ test "promiscuous RX delivers newer-version and reserved-type frames raw that fi
             microzig.Fixture.advance(microzig.fx.tick + 400);
             microzig.Fixture.raise(&radio.EVENTS_END);
             try std.testing.expect(service_test_radio());
-            try std.testing.expect(self.phase != .auto_ack);
-            try std.testing.expect(!ack_launch.enabled());
-            if (promiscuous) {
+            if (enhanced and index == 0 and !promiscuous) {
+                try std.testing.expectEqual(Phase.auto_ack, self.phase);
+                try start_test_ack_on_air(timer.CC[ack_launch_cc].raw -% phy.ack_txen_us);
+                microzig.Fixture.raise(&radio.EVENTS_PHYEND);
+                try std.testing.expect(service_test_radio());
+                const frame = iface.poll().?.rx;
+                try std.testing.expectEqualSlices(u8, bytes, frame.bytes);
+                try std.testing.expect(frame.ack_sent);
+            } else if (promiscuous) {
+                try std.testing.expect(self.phase != .auto_ack and !ack_launch.enabled());
                 const frame = iface.poll().?.rx;
                 try std.testing.expectEqualSlices(u8, bytes, frame.bytes);
                 try std.testing.expect(!frame.ack_sent);
             } else {
+                try std.testing.expect(self.phase != .auto_ack and !ack_launch.enabled());
                 // The rejected frame leaves the one-shot request pending.
                 try std.testing.expect(self.rx_request != null);
             }
@@ -11824,7 +13034,7 @@ test "coex driver: closed owned handle stages settings and preserves its inert f
     try iface.disable();
     try std.testing.expectError(error.InvalidState, iface.sleep());
     try std.testing.expectError(error.InvalidState, iface.receive(25));
-    try std.testing.expectError(error.Unsupported, iface.receive_at(25, 0, 10));
+    try std.testing.expectError(if (enhanced) error.InvalidState else error.Unsupported, iface.receive_at(25, 0, 10));
     try std.testing.expectError(error.InvalidState, iface.transmit(&.{ .bytes = &.{}, .channel = 25 }));
     try std.testing.expectError(error.InvalidState, iface.energy_scan(25, 1));
     try std.testing.expectError(error.InvalidState, iface.cca());
@@ -12243,6 +13453,7 @@ test "coex driver: RX END can extend for ACK and publishes the frame after refus
     try std.testing.expectEqual(sdc.MPSL_TIMESLOT_SIGNAL_ACTION_EXTEND, extension.callback_action);
     try std.testing.expect(r.coexistence().extension.?.purpose == .ack);
     _ = sdc.signal(sdc.MPSL_TIMESLOT_SIGNAL_EXTEND_FAILED);
+    if (enhanced) _ = fake_end_slot();
     const rx = iface.poll().?.rx;
     try std.testing.expectEqualSlices(u8, &test_ack_request, rx.bytes);
     try std.testing.expect(!rx.ack_sent and !rx.acked_with_frame_pending);
@@ -12452,7 +13663,7 @@ test "coex driver: masked BCMATCH and END are decided by RADIO in RX and stoppin
             r.transition(.rx);
             try std.testing.expectEqual(.stopping, r.phase);
         }
-        microzig.Fixture.advance(r.coexistence().read_timing().margin -% 400);
+        microzig.Fixture.advance(r.coexistence().read_timing().margin -% (coex.mask_max_us + 125));
         const mask = CoexMask.take(.test_fixture).?;
         microzig.Fixture.raise(&radio.EVENTS_BCMATCH);
         try std.testing.expect(!microzig.Fixture.dispatch(.RADIO, fake_radio_irq));
@@ -12585,6 +13796,7 @@ fn coex_test_live_phase(r: *Radio, phase: Phase) !Interface {
             microzig.Fixture.raise(&radio.EVENTS_ADDRESS);
             try std.testing.expect(microzig.Fixture.dispatch(.RADIO, fake_radio_irq));
             if (phase == .auto_ack) {
+                if (enhanced) _ = coex_test_margin(r, coex.ack_us + coex.mask_max_us + 250);
                 microzig.Fixture.advance(microzig.fx.tick +% 200);
                 microzig.Fixture.raise(&radio.EVENTS_END);
                 try std.testing.expect(microzig.Fixture.dispatch(.RADIO, fake_radio_irq));
@@ -12642,7 +13854,7 @@ test "coex driver: live radio phases keep entry ownership under a grant" {
         try iface.clear_src_match(.short);
         try std.testing.expect(!iface.get_promiscuous());
         try std.testing.expectEqual(-80, try iface.get_cca_threshold());
-        try std.testing.expectEqual(null, iface.vtable.receive_at);
+        try std.testing.expectEqual(enhanced, iface.vtable.receive_at != null);
         _ = r.ieee802154_radio();
         _ = iface.state();
         _ = iface.capabilities();
@@ -12837,7 +14049,7 @@ test "coex driver: prior slot refusal charges each later CSMA attempt once" {
         fake_start_slot();
         r.coexistence().extension = .{ .purpose = prior, .length = coex.min_extension_us };
         _ = sdc.signal(sdc.MPSL_TIMESLOT_SIGNAL_EXTEND_FAILED);
-        r.coexistence().timing.margin = microzig.fx.tick +% 300;
+        r.coexistence().timing.margin = microzig.fx.tick +% (coex.mask_max_us + 25);
         try iface.transmit(&.{ .bytes = &test_ack_request, .channel = 25, .max_csma_backoffs = 0 });
         try std.testing.expectEqual(.channel_access_failure, iface.poll().?.tx_done.status);
         try std.testing.expectEqual(1, r.tx.backoffs);
@@ -12879,7 +14091,7 @@ test "coex driver: a refused procedure charges its next backoff in the same gran
         fake_start_slot();
         try std.testing.expectEqual(.granted, r.coexistence().session.get());
         // Leave room for one backoff but not a TX with a sender ACK window.
-        r.coexistence().timing.margin = microzig.fx.tick +% 900;
+        r.coexistence().timing.margin = microzig.fx.tick +% (coex.mask_max_us + 625);
         try iface.transmit(&.{ .bytes = &test_ack_request, .channel = 25, .max_csma_backoffs = 1 });
         try std.testing.expectEqual(.extend, std.meta.activeTag(r.coexistence().action));
         microzig.Fixture.advance_to_slot_compare(slot_kick_cc);
@@ -12999,7 +14211,7 @@ test "coex driver: RADIO callback honors the exact ACK-arm extension boundary" {
         microzig.Fixture.dispatch_ready_rx();
         test_frame(&r, &test_ack_request);
         microzig.Fixture.raise(&radio.EVENTS_ADDRESS);
-        const end = r.coexistence().read_timing().margin -% 400;
+        const end = r.coexistence().read_timing().margin -% (coex.mask_max_us + 125);
         microzig.Fixture.advance(end);
         microzig.Fixture.raise(&radio.EVENTS_END);
         microzig.fx.timer_step = 0;
@@ -14226,4 +15438,2629 @@ test "coex driver: CC0 settles completed ACK-requesting TX and busy assessment" 
         try std.testing.expectEqual(if (csma) Interface.TxStatus.channel_access_failure else .no_ack, iface.poll().?.tx_done.status);
         try std.testing.expect(iface.poll() == null);
     }
+}
+
+fn fixture_keys(index: u8, counter: u32) Interface.MacKeys {
+    return .{
+        .index = index,
+        .previous = @splat(if (index == 1) 128 else index - 1),
+        .current = @splat(index),
+        .next = @splat(if (index == 128) 1 else index + 1),
+        .frame_counter = counter,
+    };
+}
+
+fn secured_frame(index: u8, sequence: u8, request_ack: bool) [21]u8 {
+    return .{ if (request_ack) 0x69 else 0x49, 0xa8, sequence, 0x34, 0x12, 3, 0, 1, 0, 0x0d, 0, 0, 0, 0, index, 0x86, 0x43, 0, 0, 0, 0 };
+}
+
+fn fixture_launch_tx() !void {
+    microzig.Fixture.advance(microzig.fx.tick +% 50);
+    microzig.Fixture.raise(&radio.EVENTS_TXREADY);
+    try std.testing.expect(service_test_radio());
+}
+
+fn fixture_finish_tx() !void {
+    microzig.Fixture.advance(microzig.fx.tick +% 200);
+    microzig.Fixture.raise(&radio.EVENTS_ADDRESS);
+    try std.testing.expect(service_test_radio());
+    microzig.Fixture.advance(microzig.fx.tick +% 1000);
+    microzig.Fixture.raise(&radio.EVENTS_PHYEND);
+    try std.testing.expect(service_test_radio());
+}
+
+fn fixture_receive_secured(self: *Radio, iface: Interface, bytes: []const u8) !u32 {
+    try iface.receive(25);
+    microzig.Fixture.dispatch_ready_rx();
+    test_frame(self, bytes);
+    microzig.Fixture.advance(microzig.fx.tick +% 200);
+    microzig.Fixture.raise(&radio.EVENTS_ADDRESS);
+    try std.testing.expect(service_test_radio());
+    const end = microzig.fx.tick +% 800;
+    microzig.Fixture.advance(end);
+    microzig.Fixture.raise(&radio.EVENTS_END);
+    try std.testing.expect(service_test_radio());
+    return end;
+}
+
+fn fixture_check_crypto_arm(self: *Radio, ack: bool) void {
+    if (ack) {
+        std.debug.assert(self.phase == .auto_ack and ack_launch.enabled());
+        std.debug.assert(radio.SHORTS.read().TXREADY_START == .Enabled);
+        const len = self.delivered.mac_state.ack_packet[0] - Interface.fcs_len;
+        const bytes = self.delivered.mac_state.ack_packet[1..][0..len];
+        const parsed = codec.frame.parse(bytes) catch unreachable;
+        std.debug.assert(std.mem.allEqual(u8, bytes[parsed.payload_end..], 0));
+    } else {
+        std.debug.assert(self.tx_attempt.launched);
+        std.debug.assert(std.mem.allEqual(u8, self.packet[1 + self.tx.plan.payload ..][0 .. self.tx.len - self.tx.plan.payload], 0));
+    }
+}
+
+test "enhanced driver: TX zeroes DMA, seals after START and reports the header" {
+    if (!enhanced or coex_enabled) return error.SkipZigTest;
+    var self: Radio = undefined;
+    defer owner = null;
+    const iface = try init_test_radio(&self);
+    try iface.set_mac_keys(&fixture_keys(1, 47));
+    const plain = secured_frame(1, 1, false);
+    iface.set_extended_address(.{ 1, 2, 3, 4, 5, 6, 7, 8 });
+    self.delivered.crypto_test_hook = fixture_check_crypto_arm;
+    try iface.transmit(&.{ .bytes = &plain, .channel = 25, .security = .assign_counter, .csma_ca = false });
+    try std.testing.expect(std.mem.allEqual(u8, self.packet[16..22], 0));
+    try fixture_launch_tx();
+    // Known answer from OpenSSL AES-128-CCM, with the wire-order
+    // EUI-64 reversed in the nonce.
+    const expected = [_]u8{ 0x49, 0xa8, 1, 0x34, 0x12, 3, 0, 1, 0, 0x0d, 47, 0, 0, 0, 1, 0x2b, 0x20, 0xe5, 0xbe, 0x9a, 0x9e };
+    try std.testing.expectEqualSlices(u8, &expected, self.packet[1..22]);
+    try fixture_finish_tx();
+    _ = iface.poll().?.tx_started;
+    const terminal = iface.poll().?.tx_done;
+    try std.testing.expectEqual(.sent, terminal.status);
+    try std.testing.expectEqualSlices(u8, expected[0..15], terminal.sent_header.?);
+    try std.testing.expectEqual(@as(u32, 48), self.delivered.mac_state.keys.lookup(1).?.next);
+}
+
+test "enhanced driver: ACK armed before CCM carries CSL link metrics and a reported counter" {
+    if (!enhanced or coex_enabled) return error.SkipZigTest;
+    var self: Radio = undefined;
+    defer owner = null;
+    const iface = try init_test_radio(&self);
+    const extended = [8]u8{ 1, 2, 3, 4, 5, 6, 7, 8 };
+    iface.set_extended_address(extended);
+    try iface.set_mac_keys(&fixture_keys(1, 19));
+    const peer: Interface.Peer = .{ .short = 1, .extended = @splat(1) };
+    try iface.set_csl(.{ .period = 20, .peer = peer });
+    try iface.set_csl_sample_time(4_800);
+    try iface.set_ack_probing(peer, .{ .lqi = true, .rssi = true, .link_margin = false });
+    try iface.set_src_match_enabled(true);
+    try iface.add_src_match(.{ .short = 1 });
+    self.delivered.crypto_test_hook = fixture_check_crypto_arm;
+    const end = try fixture_receive_secured(&self, iface, &secured_frame(1, 7, true));
+    try std.testing.expect(self.enhanced_timing().min_ack_arm_margin_us.? >= 35);
+    const start_margin = self.enhanced_timing().min_ack_start_margin_us.?;
+    try std.testing.expect(start_margin >= 35 and start_margin <= phy.ack_txen_us + 40);
+    try std.testing.expectEqual(@as(u32, 0), self.enhanced_timing().late_ack_arms);
+    const bytes = self.delivered.mac_state.ack_packet[1..][0 .. self.delivered.mac_state.ack_packet[0] - Interface.fcs_len];
+    const parsed = try codec.frame.parse(bytes);
+    try std.testing.expectEqual(@as(?u8, 7), parsed.sequence);
+    try std.testing.expectEqual(@as(?u32, 19), parsed.security.?.counter);
+    try std.testing.expect(parsed.frame_pending);
+    var ies = parsed.header_ies;
+    const csl = (try codec.frame.next_header_ie(&ies)).?;
+    try std.testing.expectEqual(codec.frame.csl_ie_id, csl.id);
+    const reference = self.timestamp(end, 0) + phy.ack_txen_us + 203 + 32;
+    try std.testing.expectEqual(codec.ack.csl_phase(20, reference, 4_800).?, std.mem.readInt(u16, csl.bytes[0..2], .little));
+    try std.testing.expectEqual(@as(u16, 20), std.mem.readInt(u16, csl.bytes[2..4], .little));
+    const probe = (try codec.frame.next_header_ie(&ies)).?;
+    try std.testing.expectEqualSlices(u8, &.{ 0x9b, 0xb8, 0xea, 0 }, probe.bytes[0..4]);
+    var mic: [4]u8 = undefined;
+    try mac.seal(self.delivered.mac_state.keys.lookup(1).?, .{ .extended = extended, .counter = 19, .level = 5 }, bytes[0..parsed.payload_offset], &.{}, &.{}, &mic, false);
+    try std.testing.expectEqualSlices(u8, &mic, bytes[parsed.payload_end..]);
+    try start_test_ack_on_air(end);
+    microzig.Fixture.raise(&radio.EVENTS_PHYEND);
+    try std.testing.expect(service_test_radio());
+    const rx = iface.poll().?.rx;
+    try std.testing.expect(rx.ack_sent and rx.acked_with_frame_pending);
+    try std.testing.expectEqual(@as(u32, 19), rx.ack_security.?.frame_counter);
+    try std.testing.expectEqual(@as(u8, 1), rx.ack_security.?.key_index);
+}
+
+test "enhanced driver: a late ACK launch is counted and the PPI route stays off" {
+    if (!enhanced or coex_enabled) return error.SkipZigTest;
+    var self: Radio = undefined;
+    defer owner = null;
+    _ = try init_test_radio(&self);
+    const tick = Radio.counter_now() +% coex.ack_arm_guard_us;
+    try std.testing.expect(!self.launch_auto_ack(tick, 0, true));
+    const timing = self.enhanced_timing();
+    try std.testing.expect(timing.min_ack_arm_margin_us.? < 0);
+    try std.testing.expectEqual(@as(u32, 1), timing.late_ack_arms);
+    try std.testing.expect(!ack_launch.enabled());
+}
+
+fn fixture_ack_txready() void {
+    const launch = timer.CC[ack_launch_cc].raw;
+    microzig.Fixture.advance(launch +% 40);
+    if (radio.SHORTS.read().TXREADY_START == .Enabled) {
+        const state = &owner.?.delivered.mac_state;
+        const bytes = state.ack_packet[1..][0 .. state.ack_packet[0] - Interface.fcs_len];
+        const parsed = codec.frame.parse(bytes) catch unreachable;
+        const aux = parsed.security.?;
+        std.debug.assert(state.keys.lookup(aux.key_index.?).?.next == aux.counter.? + 1);
+    }
+    microzig.Fixture.raise(&radio.EVENTS_TXREADY);
+}
+
+fn fixture_ack_revoked_before_disable() void {
+    std.debug.assert(!ack_launch.enabled());
+    std.debug.assert(radio.SHORTS.read().TXREADY_START == .Disabled);
+}
+
+test "enhanced driver: TXREADY can precede or race START arming with only one START producer" {
+    if (!enhanced or coex_enabled) return error.SkipZigTest;
+    for ([_]enum { during_build, before_write, after_write, during_ramp }{
+        .during_build, .before_write, .after_write, .during_ramp,
+    }) |when| {
+        var self: Radio = undefined;
+        defer owner = null;
+        const iface = try init_test_radio(&self);
+        try iface.set_mac_keys(&fixture_keys(1, 19));
+        try iface.set_rx_on_when_idle(true);
+        self.delivered.mac_state.ack_packet[0] = 0;
+        self.delivered.ack_build_test_hook = switch (when) {
+            inline else => |edge| &struct {
+                fn build(r: *Radio) void {
+                    std.debug.assert(ack_launch.enabled());
+                    std.debug.assert(radio.SHORTS.read().TXREADY_START == .Disabled);
+                    std.debug.assert(radio.INTENSET.read().TXREADY == .Disabled);
+                    std.debug.assert(radio.EVENTS_TXREADY.raw == 0);
+                    std.debug.assert(r.delivered.mac_state.ack_packet[0] == 0);
+                    switch (edge) {
+                        .during_build => fixture_ack_txready(),
+                        .during_ramp => microzig.Fixture.advance(timer.CC[ack_launch_cc].raw +% 15),
+                        .before_write => microzig.fx.before_shorts_write = fixture_ack_txready,
+                        .after_write => microzig.fx.after_shorts_write = fixture_ack_txready,
+                    }
+                    if (edge == .during_build or edge == .before_write)
+                        microzig.fx.on_disable = fixture_ack_revoked_before_disable;
+                }
+            }.build,
+        };
+        self.delivered.crypto_test_hook = fixture_check_crypto_arm;
+        // Leave a preceding TX's latch and interrupt enabled as RX ends.
+        microzig.fx.on_rx_crc_read = &struct {
+            fn stale() void {
+                microzig.Fixture.inject_latch_only(&radio.EVENTS_TXREADY);
+                radio.INTENSET.write(.{ .TXREADY = .Enabled });
+            }
+        }.stale;
+        const bytes = secured_frame(1, 7, true);
+        const starts = microzig.fx.start_writes;
+        _ = try fixture_receive_secured(&self, iface, &bytes);
+        const sent = when == .after_write or when == .during_ramp;
+        try std.testing.expectEqual(@as(u32, 20), self.delivered.mac_state.keys.lookup(1).?.next);
+        const timing = self.enhanced_timing();
+        try std.testing.expect(timing.min_ack_arm_margin_us.? >= 35);
+        try std.testing.expectEqual(@as(u32, if (sent) 0 else 1), timing.late_ack_arms);
+        if (sent) {
+            if (when == .during_ramp) {
+                try std.testing.expect(timing.min_ack_start_margin_us.? > 0 and timing.min_ack_start_margin_us.? < 40);
+                fixture_ack_txready();
+            }
+            try std.testing.expectEqual(@as(usize, 1), microzig.fx.tx_starts);
+            microzig.Fixture.raise(&radio.EVENTS_PHYEND);
+            try std.testing.expect(service_test_radio());
+        } else {
+            try std.testing.expect(timing.min_ack_start_margin_us.? <= 0);
+            try std.testing.expectEqual(@as(usize, 0), microzig.fx.tx_starts);
+            try std.testing.expect(microzig.fx.on_disable == null);
+        }
+        try std.testing.expectEqual(starts + 1 + @intFromBool(sent), microzig.fx.start_writes);
+        try std.testing.expectEqual(@as(usize, 1), microzig.fx.tx_enables);
+        try std.testing.expect(!ack_launch.enabled());
+        const rx = iface.poll().?.rx;
+        try std.testing.expectEqualSlices(u8, &bytes, rx.bytes);
+        try std.testing.expectEqual(sent, rx.ack_sent);
+        try std.testing.expectEqualDeep(@as(@TypeOf(rx.ack_security), .{ .frame_counter = 19, .key_index = 1 }), rx.ack_security);
+        if (!sent) try std.testing.expect(!rx.acked_with_frame_pending);
+        try std.testing.expectEqual(Phase.rx, self.phase);
+        try std.testing.expect(iface.poll() == null);
+    }
+}
+
+test "enhanced driver: a build failure revokes either a pending or a fired TXEN" {
+    if (!enhanced or coex_enabled) return error.SkipZigTest;
+    for ([_]bool{ false, true }) |ramped| {
+        var self: Radio = undefined;
+        defer owner = null;
+        const iface = try init_test_radio(&self);
+        try iface.set_mac_keys(&fixture_keys(1, 19));
+        try iface.set_rx_on_when_idle(true);
+        // Inject a codec rejection after ACK classification has accepted the frame.
+        self.delivered.mac_state.probes[0] = .{
+            .peer = .{ .short = 1, .extended = @splat(1) },
+            .metrics = .{ .lqi = true, .link_margin = true, .rssi = true },
+        };
+        if (ramped) self.delivered.ack_build_test_hook = &struct {
+            fn ramp(_: *Radio) void {
+                microzig.Fixture.advance(timer.CC[ack_launch_cc].raw);
+                microzig.fx.on_disable = fixture_ack_revoked_before_disable;
+            }
+        }.ramp;
+        const end = try fixture_receive_secured(&self, iface, &secured_frame(1, 7, true));
+        try std.testing.expect(!ack_launch.enabled());
+        microzig.Fixture.advance(end +% phy.ack_txen_us +% 40);
+        try std.testing.expectEqual(@as(usize, @intFromBool(ramped)), microzig.fx.tx_enables);
+        try std.testing.expectEqual(@as(usize, 0), microzig.fx.tx_starts);
+        try std.testing.expect(microzig.fx.on_disable == null);
+        try std.testing.expectEqual(@as(u32, 19), self.delivered.mac_state.keys.lookup(1).?.next);
+        try std.testing.expect(self.enhanced_timing().min_ack_arm_margin_us != null);
+        try std.testing.expect(self.enhanced_timing().min_ack_start_margin_us == null);
+        const rx = iface.poll().?.rx;
+        try std.testing.expect(!rx.ack_sent and rx.ack_security == null);
+        try std.testing.expectEqual(Phase.rx, self.phase);
+    }
+}
+
+test "enhanced coex: withdrawal prevents arming TXEN even with time left" {
+    if (!enhanced or !coex_enabled) return error.SkipZigTest;
+    var self: Radio = undefined;
+    defer owner = null;
+    const iface = try timed_fixture_begin(&self);
+    try iface.set_mac_keys(&fixture_keys(1, 19));
+    try iface.receive(25);
+    timed_fixture_grant(&self);
+    microzig.Fixture.dispatch_ready_rx();
+    test_frame(&self, &secured_frame(1, 7, true));
+    microzig.Fixture.raise(&radio.EVENTS_ADDRESS);
+    try std.testing.expect(timed_fixture_radio());
+    self.coexistence().withdrawing = true;
+    microzig.Fixture.raise(&radio.EVENTS_END);
+    try std.testing.expect(timed_fixture_radio());
+    try std.testing.expect(!ack_launch.enabled());
+    try std.testing.expectEqual(@as(u32, 19), self.delivered.mac_state.keys.lookup(1).?.next);
+    const rx = iface.poll().?.rx;
+    try std.testing.expect(!rx.ack_sent and rx.ack_security == null);
+    try std.testing.expect(iface.poll() == null);
+}
+
+test "enhanced coex: a missed TXREADY with stuck DISABLE publishes one fault and the spent counter" {
+    if (!enhanced) return error.SkipZigTest;
+    var self: Radio = undefined;
+    defer owner = null;
+    const iface = try timed_fixture_begin(&self);
+    try iface.set_mac_keys(&fixture_keys(1, 19));
+    try iface.receive(25);
+    timed_fixture_grant(&self);
+    microzig.Fixture.dispatch_ready_rx();
+    const bytes = secured_frame(1, 7, true);
+    test_frame(&self, &bytes);
+    microzig.Fixture.raise(&radio.EVENTS_ADDRESS);
+    try std.testing.expect(timed_fixture_radio());
+    self.delivered.ack_build_test_hook = &struct {
+        fn miss(_: *Radio) void {
+            fixture_ack_txready();
+            microzig.fx.disable_stalls = true;
+            microzig.fx.on_disable = fixture_ack_revoked_before_disable;
+        }
+    }.miss;
+    const disables = microzig.fx.disables;
+    microzig.Fixture.raise(&radio.EVENTS_END);
+    try std.testing.expect(timed_fixture_radio());
+    if (coex_enabled) {
+        try std.testing.expectEqual(.TxIdle, radio.STATE.read().STATE);
+        microzig.Fixture.advance_to_slot_compare(slot_kick_cc);
+        try std.testing.expectEqual(sdc.MPSL_TIMESLOT_SIGNAL_ACTION_END, sdc.signal(sdc.MPSL_TIMESLOT_SIGNAL_TIMER0).callback_action);
+    }
+    try std.testing.expectEqual(disables + 2, microzig.fx.disables); // RX shortcut and ACK cancellation.
+    try std.testing.expectEqual(@as(usize, 0), microzig.fx.tx_starts);
+    try std.testing.expect(!ack_launch.enabled());
+    try std.testing.expect(microzig.fx.on_disable == null);
+    try std.testing.expectEqual(Interface.Fault{ .reason = .radio_timeout }, iface.poll().?.fault);
+    const rx = iface.poll().?.rx;
+    try std.testing.expectEqualSlices(u8, &bytes, rx.bytes);
+    try std.testing.expect(!rx.ack_sent and !rx.acked_with_frame_pending);
+    try std.testing.expectEqualDeep(@as(@TypeOf(rx.ack_security), .{ .frame_counter = 19, .key_index = 1 }), rx.ack_security);
+    try std.testing.expect(iface.poll() == null);
+}
+
+test "enhanced coex: stop or slot end cancels a prepared ACK before TXREADY" {
+    if (!enhanced) return error.SkipZigTest;
+    for ([_]enum { sleep, disable, slot_end }{ .sleep, .disable, .slot_end }) |stop| {
+        if (!coex_enabled and stop == .slot_end) continue;
+        for ([_]bool{ false, true }) |ramped| {
+            // Reaching the slot margin always crosses the pre-admitted TXEN tick.
+            if (!ramped and stop == .slot_end) continue;
+            var self: Radio = undefined;
+            defer owner = null;
+            const iface = try timed_fixture_begin(&self);
+            try iface.set_mac_keys(&fixture_keys(1, 19));
+            try iface.receive(25);
+            timed_fixture_grant(&self);
+            microzig.Fixture.dispatch_ready_rx();
+            test_frame(&self, &secured_frame(1, 7, true));
+            microzig.Fixture.raise(&radio.EVENTS_ADDRESS);
+            try std.testing.expect(timed_fixture_radio());
+            microzig.Fixture.raise(&radio.EVENTS_END);
+            try std.testing.expect(timed_fixture_radio());
+            try std.testing.expectEqual(Phase.auto_ack, self.phase);
+            const launch = timer.CC[ack_launch_cc].raw;
+            if (ramped) {
+                microzig.Fixture.advance(launch);
+                microzig.fx.on_disable = fixture_ack_revoked_before_disable;
+            }
+            switch (stop) {
+                .sleep => try iface.sleep(),
+                .disable => {
+                    if (coex_enabled) microzig.fx.on_kick_write = fake_schedule_kick;
+                    try iface.disable();
+                },
+                .slot_end => if (coex_enabled)
+                    try std.testing.expectEqual(sdc.MPSL_TIMESLOT_SIGNAL_ACTION_END, fake_end_slot())
+                else
+                    unreachable,
+            }
+            if (!ramped) microzig.Fixture.advance(launch +% 40);
+            try std.testing.expectEqual(@as(usize, @intFromBool(ramped)), microzig.fx.tx_enables);
+            try std.testing.expectEqual(@as(usize, 0), microzig.fx.tx_starts);
+            try std.testing.expect(!ack_launch.enabled());
+            try std.testing.expect(microzig.fx.on_disable == null);
+            const rx = iface.poll().?.rx;
+            try std.testing.expect(!rx.ack_sent and !rx.acked_with_frame_pending);
+            try std.testing.expectEqual(@as(u32, 19), rx.ack_security.?.frame_counter);
+            try std.testing.expectEqual(@as(u8, 1), rx.ack_security.?.key_index);
+            try std.testing.expect(iface.poll() == null);
+        }
+    }
+}
+
+test "enhanced driver: unknown mute exhausted and unsupported security deliver without ACK" {
+    if (!enhanced or coex_enabled) return error.SkipZigTest;
+    var self: Radio = undefined;
+    defer owner = null;
+    const iface = try init_test_radio(&self);
+    try iface.set_mac_keys(&fixture_keys(1, 5));
+    for ([_]enum { unknown, mute, exhausted, encrypt_only, key_mode }{ .unknown, .mute, .exhausted, .encrypt_only, .key_mode }) |case| {
+        var bytes = secured_frame(switch (case) {
+            .unknown => 99,
+            .mute => 2,
+            else => 1,
+        }, 1, true);
+        switch (case) {
+            .exhausted => try iface.raise_frame_counter(std.math.maxInt(u32)),
+            .encrypt_only => bytes[9] = 0x0c,
+            .key_mode => bytes[9] = 0b00001,
+            else => {},
+        }
+        _ = try fixture_receive_secured(&self, iface, &bytes);
+        const rx = iface.poll().?.rx;
+        try std.testing.expect(!rx.ack_sent and rx.ack_security == null);
+        try std.testing.expectError(error.InvalidFrame, iface.transmit(&.{
+            .bytes = &bytes,
+            .channel = 25,
+            .security = .assign_counter,
+            .csma_ca = false,
+        }));
+    }
+}
+
+test "enhanced driver: accepts enhanced ACK whose SFD is in time and END is after cutoff" {
+    if (!enhanced or coex_enabled) return error.SkipZigTest;
+    for ([_]enum { matching, wrong_source, immediate, late }{ .matching, .wrong_source, .immediate, .late }) |case| {
+        var self: Radio = undefined;
+        defer owner = null;
+        const iface = try init_test_radio(&self);
+        var request = test_ack_request;
+        request[1] = 0xa8;
+        try iface.transmit(&.{ .bytes = &request, .channel = 25, .csma_ca = false, .max_frame_retries = 0 });
+        try fixture_launch_tx();
+        try fixture_finish_tx();
+        try std.testing.expectEqual(.ack_rx, self.phase);
+        microzig.Fixture.dispatch_ready_rx();
+        microzig.fx.timer_step = 0;
+        const ack = [_]u8{ 0x42, 0x28, 1, if (case == .wrong_source) 7 else 1, 0 };
+        test_frame(&self, if (case == .immediate) &.{ 2, 0, 1 } else &ack);
+        const cutoff = self.sender_ack_cutoff();
+        microzig.Fixture.advance(if (case == .late) cutoff +% 1 else cutoff -% 20);
+        microzig.Fixture.raise(&radio.EVENTS_ADDRESS);
+        try std.testing.expect(service_test_radio());
+        microzig.Fixture.advance(cutoff +% 1);
+        _ = service_test_timer();
+        if (case != .late) {
+            try std.testing.expectEqual(.ack_drain, self.phase);
+            microzig.Fixture.advance(cutoff +% 240);
+            microzig.Fixture.raise(&radio.EVENTS_END);
+            try std.testing.expect(service_test_radio());
+        }
+        _ = iface.poll().?.tx_started;
+        try std.testing.expectEqual(if (case == .matching) Interface.TxStatus.acked else .no_ack, iface.poll().?.tx_done.status);
+    }
+}
+
+test "enhanced driver: disabled setters and alternate short address generation" {
+    if (!enhanced or coex_enabled) return error.SkipZigTest;
+    var self: Radio = undefined;
+    defer owner = null;
+    const iface = try init_test_radio(&self);
+    try iface.disable();
+    try iface.set_mac_keys(&fixture_keys(1, 15));
+    try iface.raise_frame_counter(17);
+    try iface.set_alternate_short_address(7);
+    try iface.set_csl(null);
+    try iface.set_csl_sample_time(200);
+    try std.testing.expectEqualDeep(Interface.ClockAccuracy{ .ppm = 40, .uncertainty_10us = 2 }, try iface.clock_accuracy());
+    try iface.enable();
+    var bytes = secured_frame(1, 1, false);
+    bytes[5] = 7;
+    _ = try fixture_receive_secured(&self, iface, &bytes);
+    try std.testing.expectEqualSlices(u8, &bytes, iface.poll().?.rx.bytes);
+    try std.testing.expectEqual(@as(u32, 17), self.delivered.mac_state.keys.lookup(1).?.next);
+    try iface.disable();
+    try self.deinit();
+    try std.testing.expectEqual(@as(u8, 0), self.delivered.mac_state.keys.index);
+    for (self.delivered.mac_state.keys.slots) |key| try std.testing.expect(std.mem.allEqual(u8, &key.bytes, 0));
+}
+
+test "enhanced coex: slot budget includes 64 octets for generated and expected ACKs" {
+    if (!enhanced or !coex_enabled) return error.SkipZigTest;
+    var self: Radio = undefined;
+    defer owner = null;
+    const iface = try coex_test_begin(&self, .{ .rx_on_when_idle = false });
+    try iface.set_mac_keys(&fixture_keys(1, 4));
+    const request = secured_frame(1, 1, true);
+    try iface.transmit(&.{ .bytes = &request, .channel = 25, .csma_ca = false, .security = .assign_counter });
+    const data_us: u32 = 40 + (request.len + 8) * 32;
+    try std.testing.expectEqual(@as(u32, coex.tx_overhead_us + data_us + ack_wait_us + phy.rx_end_delay_us +
+        phy.sfd_to_frame_end_us(64)), self.coex_need(.tx));
+    try std.testing.expectEqual(@as(u32, 544 + (64 - 5) * 32 + coex.service_us), coex.ack_us);
+    try std.testing.expectEqual(@as(u32, (request.len + Interface.fcs_len - 2) * 32 +
+        phy.rx_end_delay_us + coex.ack_us), coex.frame_remaining(request.len + Interface.fcs_len, true).?);
+    fake_start_slot();
+    try std.testing.expectEqual(.tx, self.phase);
+    microzig.Fixture.raise(&radio.EVENTS_TXREADY);
+    try std.testing.expect(microzig.Fixture.dispatch(.RADIO, fake_radio_irq));
+    try std.testing.expect(self.tx.plan.sealed_ok);
+    microzig.Fixture.advance(microzig.fx.tick +% 500);
+    microzig.Fixture.raise(&radio.EVENTS_PHYEND);
+    try std.testing.expect(microzig.Fixture.dispatch(.RADIO, fake_radio_irq));
+    try std.testing.expectEqual(.ack_rx, self.phase);
+    microzig.Fixture.dispatch_ready_rx();
+    microzig.fx.timer_step = 0;
+    const cutoff = self.sender_ack_cutoff();
+    test_frame(&self, &.{ 0x42, 0x28, 1, 1, 0 });
+    microzig.Fixture.advance(cutoff -% 20);
+    microzig.Fixture.raise(&radio.EVENTS_ADDRESS);
+    try std.testing.expect(microzig.Fixture.dispatch(.RADIO, fake_radio_irq));
+    microzig.Fixture.advance(cutoff);
+    try std.testing.expect(microzig.Fixture.dispatch(.TIMER3, timer_interrupt));
+    try std.testing.expectEqual(.ack_drain, self.phase);
+    microzig.Fixture.advance(cutoff +% 240);
+    microzig.Fixture.raise(&radio.EVENTS_END);
+    try std.testing.expect(microzig.Fixture.dispatch(.RADIO, fake_radio_irq));
+    _ = iface.poll().?.tx_started;
+    try std.testing.expectEqual(.acked, iface.poll().?.tx_done.status);
+}
+
+const CounterTrace = struct {
+    const Entry = struct { key: [16]u8, counter: u32, bytes: [30]u8, len: usize };
+    entries: [256]Entry = undefined,
+    count: usize = 0,
+
+    fn record(self: *CounterTrace, bytes: []const u8, key: [16]u8, duplicate: bool) !u32 {
+        const parsed = try codec.frame.parse(bytes);
+        const security = parsed.security.?;
+        const counter = security.counter.?;
+        for (self.entries[0..self.count]) |entry| {
+            if (!std.mem.eql(u8, &entry.key, &key)) continue;
+            if (entry.counter == counter) {
+                try std.testing.expect(duplicate);
+                try std.testing.expectEqualSlices(u8, entry.bytes[0..entry.len], bytes);
+                return counter;
+            }
+            if (!duplicate) try std.testing.expect(counter > entry.counter);
+        }
+        try std.testing.expect(!duplicate);
+        const entry = &self.entries[self.count];
+        entry.* = .{ .key = key, .counter = counter, .bytes = undefined, .len = bytes.len };
+        @memcpy(entry.bytes[0..bytes.len], bytes);
+        self.count += 1;
+        return counter;
+    }
+};
+
+test "enhanced driver: random TX retries ACKs counter floors and rotations preserve nonce ownership" {
+    if (!enhanced or coex_enabled) return error.SkipZigTest;
+    var self: Radio = undefined;
+    defer owner = null;
+    const iface = try init_test_radio(&self);
+    var prng = std.Random.DefaultPrng.init(0x1542015);
+    const random = prng.random();
+    iface.set_extended_address(.{ 1, 2, 3, 4, 5, 6, 7, 8 });
+    var trace: CounterTrace = .{};
+    var keys = fixture_keys(1, 5);
+    try iface.set_mac_keys(&keys);
+    var saved: ?[21]u8 = null;
+    var hits: usize = 0;
+    for (0..180) |i| {
+        switch (random.uintLessThan(u8, 5)) {
+            0 => {
+                // Return a key to the current index while retaining both identities.
+                std.mem.swap([16]u8, &keys.current, &keys.previous);
+                try iface.set_mac_keys(&keys);
+            },
+            1 => try iface.raise_frame_counter(@as(u32, @intCast(i)) + 10),
+            2 => {
+                const ack_index: u8 = if (self.delivered.mac_state.keys.lookup(128) != null and random.boolean()) 128 else 1;
+                const end = try fixture_receive_secured(&self, iface, &secured_frame(ack_index, @intCast(i), true));
+                const bytes = self.delivered.mac_state.ack_packet[1..][0 .. self.delivered.mac_state.ack_packet[0] - Interface.fcs_len];
+                const counter = try trace.record(bytes, self.delivered.mac_state.keys.lookup(ack_index).?.bytes, false);
+                try start_test_ack_on_air(end);
+                microzig.Fixture.raise(&radio.EVENTS_PHYEND);
+                try std.testing.expect(service_test_radio());
+                const rx = iface.poll().?.rx;
+                try std.testing.expect(rx.ack_sent);
+                try std.testing.expectEqual(counter, rx.ack_security.?.frame_counter);
+                try std.testing.expectEqual(ack_index, rx.ack_security.?.key_index);
+            },
+            else => |selection| {
+                const keep = random.boolean();
+                var bytes = secured_frame(1, @intCast(i), selection == 3);
+                if (keep) {
+                    if (saved != null and random.boolean()) {
+                        bytes = saved.?;
+                        if (random.boolean()) bytes[15] ^= 1;
+                    } else std.mem.writeInt(u32, bytes[10..14], random.uintLessThan(u32, 200), .little);
+                }
+                const retry = bytes[0] & 0x20 != 0;
+                const request: Interface.TxRequest = .{
+                    .bytes = &bytes,
+                    .channel = 25,
+                    .security = if (keep) .keep_counter else .assign_counter,
+                    .csma_ca = false,
+                    .max_frame_retries = @intFromBool(retry),
+                };
+                try iface.transmit(&request);
+                const replace_before_launch = random.uintLessThan(u8, 5) == 0;
+                if (replace_before_launch) {
+                    keys.previous = keys.current;
+                    keys.current[0] = @intCast(i);
+                    keys.current[15] = 0xc1;
+                    keys.frame_counter = @intCast(i + 5);
+                    try iface.set_mac_keys(&keys);
+                    try fixture_launch_tx();
+                    const done = iface.poll().?.tx_done;
+                    try std.testing.expectEqual(.failed, done.status);
+                    try std.testing.expect(done.sent_header == null);
+                    try iface.transmit(&request);
+                }
+                const live_key = self.delivered.mac_state.keys.lookup(1).?;
+                const key = live_key.bytes;
+                const floor = live_key.next;
+                try fixture_launch_tx();
+                try std.testing.expect(self.tx_attempt.crypto_ok);
+                const packet = self.packet[1..][0..bytes.len];
+                const reused = std.mem.readInt(u32, packet[10..14], .little) < floor;
+                const counter = try trace.record(packet, key, reused);
+                if (!reused) try std.testing.expectEqual(floor, counter);
+                try fixture_finish_tx();
+                const replace_before_retry = retry and random.boolean();
+                if (retry) {
+                    if (replace_before_retry) {
+                        keys.previous = keys.current;
+                        keys.current[0] = @intCast(i);
+                        keys.current[15] = 0xc2;
+                        keys.frame_counter = @intCast(i + 5);
+                        try iface.set_mac_keys(&keys);
+                    }
+                    microzig.Fixture.dispatch_ready_rx();
+                    microzig.Fixture.advance(self.sender_ack_cutoff());
+                    try std.testing.expect(service_test_timer());
+                    if (self.phase == .off) try std.testing.expect(service_test_radio());
+                    try fixture_launch_tx();
+                    if (!replace_before_retry) {
+                        try std.testing.expectEqual(counter, try trace.record(self.packet[1..][0..bytes.len], key, true));
+                        try fixture_finish_tx();
+                        microzig.Fixture.dispatch_ready_rx();
+                        microzig.Fixture.advance(self.sender_ack_cutoff());
+                        try std.testing.expect(service_test_timer());
+                    }
+                }
+                _ = iface.poll().?.tx_started;
+                if (retry and !replace_before_retry) _ = iface.poll().?.tx_started;
+                const done = iface.poll().?.tx_done;
+                try std.testing.expectEqual(if (replace_before_retry) Interface.TxStatus.failed else if (retry) Interface.TxStatus.no_ack else Interface.TxStatus.sent, done.status);
+                if (reused) {
+                    hits += 1;
+                    try std.testing.expect(done.sent_header == null);
+                } else {
+                    try std.testing.expectEqual(counter, std.mem.readInt(u32, done.sent_header.?[10..14], .little));
+                }
+                std.mem.writeInt(u32, bytes[10..14], counter, .little);
+                saved = bytes;
+            },
+        }
+    }
+    try std.testing.expect(trace.count > 50);
+    try std.testing.expect(hits > 0);
+}
+
+fn force_crypto_past_phyend(self: *Radio, ack: bool) void {
+    fixture_check_crypto_arm(self, ack);
+    if (ack) {
+        microzig.Fixture.advance(timer.CC[ack_launch_cc].raw);
+        microzig.Fixture.raise(&radio.EVENTS_TXREADY);
+    }
+    microzig.Fixture.advance(microzig.fx.tick +% 1_000);
+    microzig.Fixture.raise(&radio.EVENTS_PHYEND);
+}
+
+test "enhanced driver: PHYEND during crypto fails TX and ACK while reporting both counters" {
+    if (!enhanced or coex_enabled) return error.SkipZigTest;
+    var self: Radio = undefined;
+    defer owner = null;
+    const iface = try init_test_radio(&self);
+    try iface.set_mac_keys(&fixture_keys(1, 2));
+    self.delivered.crypto_test_hook = force_crypto_past_phyend;
+    const frame = secured_frame(1, 1, true);
+    try iface.transmit(&.{ .bytes = &frame, .channel = 25, .csma_ca = false, .security = .assign_counter, .receive_after = true });
+    try fixture_launch_tx();
+    try std.testing.expect(service_test_radio());
+    _ = iface.poll().?.tx_started;
+    const failed = iface.poll().?.tx_done;
+    try std.testing.expectEqual(.failed, failed.status);
+    try std.testing.expectEqual(@as(u32, 2), std.mem.readInt(u32, failed.sent_header.?[10..14], .little));
+    try std.testing.expect(self.rx_settings.current().config.rx_on_when_idle);
+    _ = try fixture_receive_secured(&self, iface, &frame);
+    try std.testing.expect(service_test_radio());
+    const rx = iface.poll().?.rx;
+    try std.testing.expect(!rx.ack_sent);
+    try std.testing.expectEqual(@as(u32, 3), rx.ack_security.?.frame_counter);
+}
+
+var fixture_crypto_done: i32 = 0;
+
+fn crypto_at_dma_deadline(self: *Radio, ack: bool) void {
+    microzig.fx.timer_step = 0;
+    const start = if (ack) timer.CC[ack_launch_cc].raw +% 40 else microzig.fx.tick;
+    const header_len = if (ack) blk: {
+        const state = &self.delivered.mac_state;
+        const parsed = codec.frame.parse(state.ack_packet[1..][0 .. state.ack_packet[0] - Interface.fcs_len]) catch unreachable;
+        microzig.Fixture.advance(start);
+        microzig.Fixture.raise(&radio.EVENTS_TXREADY);
+        break :blk parsed.payload_end;
+    } else self.tx.plan.payload;
+    // The first protected octet follows SHR, PHR and the header, less one octet for prefetch.
+    const deadline = start +% @as(u32, @intCast(162 + 32 * header_len));
+    microzig.Fixture.advance(deadline +% @as(u32, @bitCast(fixture_crypto_done)));
+}
+
+test "enhanced driver: sealing past the first protected octet fails TX and ACK" {
+    if (!enhanced or coex_enabled) return error.SkipZigTest;
+    for ([_]struct { done: i32, sent: bool }{ .{ .done = -1, .sent = true }, .{ .done = 0, .sent = false }, .{ .done = 10, .sent = false } }) |case| {
+        var self: Radio = undefined;
+        defer owner = null;
+        const iface = try init_test_radio(&self);
+        try iface.set_mac_keys(&fixture_keys(1, 2));
+        fixture_crypto_done = case.done;
+        self.delivered.crypto_test_hook = crypto_at_dma_deadline;
+        // START is sampled on the read before the crypto.
+        const frame = secured_frame(1, 1, false);
+        microzig.fx.timer_step = 0;
+        try iface.transmit(&.{ .bytes = &frame, .channel = 25, .csma_ca = false, .security = .assign_counter });
+        try fixture_launch_tx();
+        try std.testing.expectEqual(@as(u32, 0), radio.EVENTS_PHYEND.raw);
+        try fixture_finish_tx();
+        _ = iface.poll().?.tx_started;
+        const done = iface.poll().?.tx_done;
+        try std.testing.expectEqual(if (case.sent) Interface.TxStatus.sent else .failed, done.status);
+        try std.testing.expectEqual(@as(u32, 2), std.mem.readInt(u32, done.sent_header.?[10..14], .little));
+
+        microzig.fx.timer_step = 1;
+        _ = try fixture_receive_secured(&self, iface, &secured_frame(1, 7, true));
+        try std.testing.expectEqual(Phase.auto_ack, self.phase);
+        microzig.Fixture.raise(&radio.EVENTS_PHYEND);
+        try std.testing.expect(service_test_radio());
+        const rx = iface.poll().?.rx;
+        try std.testing.expectEqual(case.sent, rx.ack_sent);
+        try std.testing.expectEqual(@as(u32, 3), rx.ack_security.?.frame_counter);
+    }
+}
+
+fn stop_fixture_clock(_: *Radio, _: bool) void {
+    microzig.fx.timer_step = 0;
+}
+
+test "enhanced driver: a header written past its first octet's DMA read fails TX" {
+    if (!enhanced or coex_enabled) return error.SkipZigTest;
+    const csl = [_]u8{ 0x41, 0xaa, 1, 0x34, 0x12, 3, 0, 1, 0, 4, 0x0d, 0, 0, 0, 0, 0x80, 0x3f, 0x86, 0x43 };
+    const secured = secured_frame(1, 1, true);
+    for ([_]enum { counter, csl, retry }{ .counter, .csl, .retry }) |kind| {
+        for ([_]bool{ false, true }) |late| {
+            var self: Radio = undefined;
+            defer owner = null;
+            const iface = try init_test_radio(&self);
+            try iface.set_mac_keys(&fixture_keys(1, 2));
+            try iface.set_csl(.{ .period = 20, .peer = .{ .short = 3, .extended = @splat(3) } });
+            self.delivered.crypto_test_hook = stop_fixture_clock;
+            try iface.transmit(&.{
+                .bytes = if (kind == .csl) &csl else &secured,
+                .channel = 25,
+                .csma_ca = false,
+                .max_frame_retries = 1,
+                .security = if (kind == .csl) .none else .assign_counter,
+            });
+            if (kind == .retry) {
+                try fixture_launch_tx();
+                microzig.fx.timer_step = 1;
+                try fixture_finish_tx();
+                microzig.Fixture.dispatch_ready_rx();
+                microzig.Fixture.advance(self.sender_ack_cutoff());
+                try std.testing.expect(service_test_timer());
+                if (self.phase == .off) try std.testing.expect(service_test_radio());
+                self.delivered.crypto_test_hook = null;
+            }
+            // The counter's and the CSL IE's first octets are read about 0.5 ms after
+            // START, and the first protected octet after 0.6 ms.
+            if (late) microzig.fx.timer_step = 520;
+            try fixture_launch_tx();
+            microzig.fx.timer_step = 1;
+            try std.testing.expect(self.tx_attempt.launched);
+            try std.testing.expectEqual(!late, self.tx_attempt.crypto_ok);
+        }
+    }
+}
+
+test "enhanced driver: an unsecured ACK succeeds after a failed ACK seal" {
+    if (!enhanced or coex_enabled) return error.SkipZigTest;
+    var self: Radio = undefined;
+    defer owner = null;
+    const iface = try init_test_radio(&self);
+    try iface.set_mac_keys(&fixture_keys(1, 19));
+    self.delivered.crypto_test_fail = true;
+    const secured_end = try fixture_receive_secured(&self, iface, &secured_frame(1, 7, true));
+    try start_test_ack_on_air(secured_end);
+    microzig.Fixture.raise(&radio.EVENTS_PHYEND);
+    try std.testing.expect(service_test_radio());
+    const failed = iface.poll().?.rx;
+    try std.testing.expect(!failed.ack_sent);
+    try std.testing.expectEqual(@as(u32, 19), failed.ack_security.?.frame_counter);
+
+    const unsecured_end = try fixture_receive_secured(&self, iface, &.{ 0x61, 0xa8, 8, 0x34, 0x12, 3, 0, 1, 0 });
+    try start_test_ack_on_air(unsecured_end);
+    microzig.Fixture.raise(&radio.EVENTS_PHYEND);
+    try std.testing.expect(service_test_radio());
+    const rx = iface.poll().?.rx;
+    try std.testing.expect(rx.ack_sent and rx.ack_security == null);
+    try std.testing.expect(iface.poll() == null);
+}
+
+test "enhanced driver: CCA failure spends no counter and listening backoff ACK spends first" {
+    if (!enhanced or coex_enabled) return error.SkipZigTest;
+    var self: Radio = undefined;
+    defer owner = null;
+    const iface = try init_test_radio(&self);
+    try iface.set_mac_keys(&fixture_keys(1, 60));
+    const bytes = secured_frame(1, 1, false);
+    try iface.transmit(&.{
+        .bytes = &bytes,
+        .channel = 25,
+        .security = .assign_counter,
+        .max_csma_backoffs = 0,
+    });
+    microzig.Fixture.dispatch_ready_rx();
+    try std.testing.expect(service_test_radio());
+    microzig.Fixture.advance(self.measurement_origin.? +% ed_sample_us);
+    microzig.Fixture.raise(&radio.EVENTS_CCABUSY);
+    try std.testing.expect(service_test_radio());
+    const busy = iface.poll().?.tx_done;
+    try std.testing.expectEqual(.channel_access_failure, busy.status);
+    try std.testing.expect(busy.sent_header == null);
+
+    try iface.set_rx_on_when_idle(true);
+    try iface.sleep();
+    _ = seed_test_backoff(&self);
+    try iface.transmit(&.{
+        .bytes = &bytes,
+        .channel = 25,
+        .security = .assign_counter,
+        .max_csma_backoffs = 3,
+    });
+    try std.testing.expectEqual(.backoff, self.phase);
+    const slot = microzig.fx.tick +% 5_000;
+    self.backoff_tick = slot;
+    self.arm_at(slot);
+    microzig.Fixture.dispatch_ready_rx();
+    test_frame(&self, &secured_frame(1, 3, true));
+    microzig.Fixture.advance(microzig.fx.tick +% 100);
+    microzig.Fixture.raise(&radio.EVENTS_ADDRESS);
+    try std.testing.expect(service_test_radio());
+    const end = microzig.fx.tick +% 700;
+    microzig.Fixture.advance(end);
+    microzig.Fixture.raise(&radio.EVENTS_END);
+    try std.testing.expect(service_test_radio());
+    try start_test_ack_on_air(end);
+    microzig.Fixture.advance(microzig.fx.tick +% 900);
+    microzig.Fixture.raise(&radio.EVENTS_PHYEND);
+    try std.testing.expect(service_test_radio());
+    try std.testing.expect(service_test_radio());
+    microzig.Fixture.advance(slot);
+    try std.testing.expect(service_test_timer());
+    microzig.Fixture.dispatch_ready_rx();
+    try std.testing.expect(service_test_radio());
+    microzig.Fixture.raise(&radio.EVENTS_CCAIDLE);
+    try std.testing.expect(service_test_radio());
+    try fixture_launch_tx();
+    try fixture_finish_tx();
+    const received = iface.poll().?.rx;
+    try std.testing.expectEqual(@as(u32, 60), received.ack_security.?.frame_counter);
+    _ = iface.poll().?.tx_started;
+    const done = iface.poll().?.tx_done;
+    try std.testing.expectEqual(@as(u32, 61), std.mem.readInt(u32, done.sent_header.?[10..14], .little));
+}
+
+test "enhanced driver: keyed settings remain callable in each enabled phase" {
+    if (!enhanced or coex_enabled) return error.SkipZigTest;
+    var self: Radio = undefined;
+    defer owner = null;
+    const iface = try init_test_radio(&self);
+    const peer: Interface.Peer = .{ .short = 1, .extended = @splat(1) };
+    const phases = [_]Phase{ .off, .rx, .auto_ack, .backoff, .tx, .tx_cca, .ack_rx, .ack_drain, .ed, .cca, .stopping };
+    for (phases, 0..) |phase, n| {
+        self.phase = phase;
+        const before = EnableWrites.snapshot();
+        try iface.set_mac_keys(&fixture_keys(1, 0));
+        try iface.raise_frame_counter(@intCast(n));
+        try iface.set_csl(.{ .period = 15, .peer = peer });
+        try iface.set_csl_sample_time(n * 10);
+        try iface.set_ack_probing(peer, .{ .rssi = true, .lqi = false, .link_margin = false });
+        try std.testing.expectEqual(@as(u8, 40), (try iface.clock_accuracy()).ppm);
+        try std.testing.expectEqual(phase, self.phase);
+        try std.testing.expectEqual(@as(u32, @intCast(n)), self.delivered.mac_state.keys.lookup(1).?.next);
+        try before.expect_delta(0, 0);
+    }
+}
+
+test "opted-out radio leaves enhanced capabilities and callbacks absent" {
+    if (enhanced or coex_enabled) return error.SkipZigTest;
+    var self: Radio = undefined;
+    defer owner = null;
+    const iface = try init_test_radio(&self);
+    const flags = iface.capabilities();
+    try std.testing.expect(!flags.enhanced_ack and !flags.transmit_security and !flags.alternate_short_address and !flags.receive_after_transmit);
+    try std.testing.expect(iface.vtable.set_mac_keys == null and iface.vtable.raise_frame_counter == null);
+    try std.testing.expect(iface.vtable.set_csl == null and iface.vtable.set_csl_sample_time == null and iface.vtable.clock_accuracy == null);
+    try std.testing.expect(iface.vtable.set_alternate_short_address == null and iface.vtable.set_ack_probing == null);
+}
+
+test "enhanced driver: CSL retry takes a new counter and keep_counter preserves bytes" {
+    if (!enhanced or coex_enabled) return error.SkipZigTest;
+    var self: Radio = undefined;
+    defer owner = null;
+    const iface = try init_test_radio(&self);
+    try iface.set_mac_keys(&fixture_keys(1, 8));
+    try iface.set_csl(.{ .period = 20, .peer = .{ .short = 3, .extended = @splat(3) } });
+    try iface.set_csl_sample_time(4_000);
+    const plain = secured_frame(1, 1, true);
+    var bytes: [plain.len + 8]u8 = undefined;
+    bytes[0..15].* = plain[0..15].*;
+    bytes[1] |= 2;
+    bytes[15..23].* = .{ 4, 0x0d, 0, 0, 0, 0, 0x80, 0x3f };
+    bytes[23..].* = plain[15..].*;
+    try iface.transmit(&.{
+        .bytes = &bytes,
+        .channel = 25,
+        .csma_ca = false,
+        .max_frame_retries = 1,
+        .security = .assign_counter,
+    });
+    try fixture_launch_tx();
+    const first = self.packet[1..][0..bytes.len].*;
+    try std.testing.expectEqual(@as(u32, 8), std.mem.readInt(u32, first[10..14], .little));
+    try fixture_finish_tx();
+    microzig.Fixture.dispatch_ready_rx();
+    microzig.Fixture.advance(self.sender_ack_cutoff());
+    try std.testing.expect(service_test_timer());
+    if (self.phase == .off) try std.testing.expect(service_test_radio());
+    try fixture_launch_tx();
+    const second = self.packet[1..][0..bytes.len].*;
+    try std.testing.expectEqual(@as(u32, 9), std.mem.readInt(u32, second[10..14], .little));
+    try std.testing.expect(!std.mem.eql(u8, first[17..19], second[17..19]));
+    try fixture_finish_tx();
+    microzig.Fixture.dispatch_ready_rx();
+    microzig.Fixture.advance(self.sender_ack_cutoff());
+    try std.testing.expect(service_test_timer());
+    _ = iface.poll().?.tx_started;
+    _ = iface.poll().?.tx_started;
+    const done = iface.poll().?.tx_done;
+    try std.testing.expectEqualSlices(u8, second[0..23], done.sent_header.?);
+    bytes[0..23].* = second[0..23].*;
+    try iface.transmit(&.{
+        .bytes = &bytes,
+        .channel = 25,
+        .csma_ca = false,
+        .max_frame_retries = 0,
+        .security = .keep_counter,
+    });
+    try fixture_launch_tx();
+    try std.testing.expectEqualSlices(u8, &second, self.packet[1..][0..bytes.len]);
+    try iface.sleep();
+    _ = iface.poll().?.tx_done;
+    try std.testing.expectEqual(@as(u32, 10), self.delivered.mac_state.keys.lookup(1).?.next);
+}
+
+test "enhanced driver: removal wraps key indexes and aliased bytes share one counter" {
+    if (!enhanced or coex_enabled) return error.SkipZigTest;
+    var self: Radio = undefined;
+    defer owner = null;
+    const iface = try init_test_radio(&self);
+    var keys = fixture_keys(128, 10);
+    keys.next = keys.current;
+    try iface.set_mac_keys(&keys);
+    try iface.raise_frame_counter(14);
+    const end = try fixture_receive_secured(&self, iface, &secured_frame(1, 3, true));
+    try std.testing.expectEqual(@as(u32, 15), self.delivered.mac_state.keys.lookup(128).?.next);
+    try std.testing.expectEqual(@as(usize, 0), self.queued);
+    try iface.sleep();
+    const rx = iface.poll().?.rx;
+    try std.testing.expect(!rx.ack_sent);
+    try std.testing.expectEqual(@as(u32, 14), rx.ack_security.?.frame_counter);
+    try std.testing.expectEqual(@as(u8, 1), rx.ack_security.?.key_index);
+    try std.testing.expect(!phy.tick_reached(Radio.counter_now(), end +% phy.ack_txen_us));
+    keys.index = 0;
+    try iface.set_mac_keys(&keys);
+    try std.testing.expect(self.delivered.mac_state.keys.lookup(1) == null);
+    try std.testing.expect(self.delivered.mac_state.keys.lookup(128) == null);
+}
+
+test "enhanced driver: probing rejects too many metrics and preserves a full table until removal" {
+    if (!enhanced or coex_enabled) return error.SkipZigTest;
+    var self: Radio = undefined;
+    defer owner = null;
+    const iface = try init_test_radio(&self);
+    var peer: Interface.Peer = .{ .short = 32, .extended = @splat(32) };
+    const one: Interface.LinkMetrics = .{ .lqi = true, .link_margin = false, .rssi = false };
+    const none: Interface.LinkMetrics = .{ .lqi = false, .link_margin = false, .rssi = false };
+    try std.testing.expectError(error.InvalidArgument, iface.set_ack_probing(peer, .{ .lqi = true, .link_margin = true, .rssi = true }));
+    try std.testing.expectError(error.NotFound, iface.set_ack_probing(peer, none));
+    for (0..self.delivered.mac_state.probes.len) |i| {
+        const address: u8 = @intCast(i);
+        try iface.set_ack_probing(.{ .short = address, .extended = @splat(address) }, one);
+    }
+    try std.testing.expectError(error.NoSpace, iface.set_ack_probing(peer, one));
+    try iface.set_ack_probing(.{ .short = 1, .extended = @splat(1) }, none);
+    try iface.set_ack_probing(peer, one);
+    peer.short = 33;
+    try iface.set_ack_probing(peer, one);
+}
+
+test "enhanced driver: promiscuous capture and unusual version-2 addressing" {
+    if (!enhanced or coex_enabled) return error.SkipZigTest;
+    const variants = [_]struct {
+        bytes: []const u8,
+        promiscuous: bool = false,
+        delivered: bool = true,
+    }{
+        // Suppressed sequence number, two short addresses and a shared PAN.
+        .{ .bytes = &.{ 0x61, 0xa9, 0x34, 0x12, 3, 0, 1, 0 } },
+        // Ack requested, short destination, no source and no PAN.
+        .{ .bytes = &.{ 0x61, 0x28, 2, 3, 0 } },
+        .{ .bytes = &.{ 0x65, 0xa8, 2, 0x34, 0x12, 3, 0, 1, 0 }, .delivered = false },
+        .{ .bytes = &.{ 0x65, 0xa8, 2, 0x34, 0x12, 3, 0, 1, 0 }, .promiscuous = true },
+        .{ .bytes = &.{ 0x61, 0xb8, 2, 0x34, 0x12, 3, 0, 1, 0 }, .delivered = false },
+        .{ .bytes = &.{ 0x61, 0xb8, 2, 0x34, 0x12, 3, 0, 1, 0 }, .promiscuous = true },
+        // A truncated header IE cannot provide an eligible ACK.
+        .{ .bytes = &.{ 0x61, 0xaa, 2, 0x34, 0x12, 3, 0, 1, 0, 4, 0x0d }, .delivered = false },
+    };
+    for (variants) |case| {
+        var self: Radio = undefined;
+        defer owner = null;
+        const iface = try init_test_radio(&self);
+        iface.set_promiscuous(case.promiscuous);
+        _ = try fixture_receive_secured(&self, iface, case.bytes);
+        const event = iface.poll();
+        if (case.delivered) {
+            const rx = event.?.rx;
+            try std.testing.expectEqualSlices(u8, case.bytes, rx.bytes);
+            try std.testing.expect(!rx.ack_sent and rx.ack_security == null);
+        } else try std.testing.expect(event == null);
+    }
+}
+
+test "enhanced driver: replacement rejects an admitted TX and resubmission spends under the new key" {
+    if (!enhanced or coex_enabled) return error.SkipZigTest;
+    for ([_]Interface.TxSecurity{ .assign_counter, .keep_counter }) |security| {
+        var self: Radio = undefined;
+        defer owner = null;
+        const iface = try init_test_radio(&self);
+        var keys = fixture_keys(1, 5);
+        try iface.set_mac_keys(&keys);
+        var frame = secured_frame(1, 1, false);
+        try fixture_spend_tx(&self, iface, &frame, .assign_counter, 5);
+        const request: Interface.TxRequest = .{
+            .bytes = &frame,
+            .channel = 18,
+            .csma_ca = false,
+            .security = security,
+            .receive_after = true,
+        };
+        try iface.transmit(&request);
+        keys.current[0] = 9;
+        try iface.set_mac_keys(&keys);
+        try fixture_launch_tx();
+        try std.testing.expectEqual(Phase.rx, self.phase);
+        try std.testing.expectEqual(@as(u8, 18), self.listen_channel());
+        const done = iface.poll().?.tx_done;
+        try std.testing.expectEqual(.failed, done.status);
+        try std.testing.expect(done.sent_header == null);
+        try std.testing.expectEqual(@as(u32, 5), self.delivered.mac_state.keys.lookup(1).?.next);
+        var other = secured_frame(1, 2, false);
+        try fixture_spend_tx(&self, iface, &other, .assign_counter, 5);
+        try fixture_spend_tx(&self, iface, &frame, security, 6);
+    }
+}
+
+// Run through the terminal and give the caller the header it would save for a resend.
+fn fixture_spend_tx(self: *Radio, iface: Interface, frame: []u8, security: Interface.TxSecurity, expected: u32) !void {
+    try iface.transmit(&.{
+        .bytes = frame,
+        .channel = 18,
+        .csma_ca = false,
+        .max_frame_retries = 0,
+        .security = security,
+    });
+    try fixture_launch_tx();
+    try std.testing.expect(self.tx_attempt.crypto_ok);
+    try std.testing.expectEqual(expected, std.mem.readInt(u32, self.packet[11..15], .little));
+    try fixture_finish_tx();
+    if (frame[0] & 0x20 != 0) {
+        microzig.Fixture.dispatch_ready_rx();
+        microzig.Fixture.advance(self.sender_ack_cutoff());
+        try std.testing.expect(service_test_timer());
+    }
+    _ = iface.poll().?.tx_started;
+    const done = iface.poll().?.tx_done;
+    try std.testing.expectEqual(if (frame[0] & 0x20 != 0) Interface.TxStatus.no_ack else .sent, done.status);
+    const header_bytes = done.sent_header orelse return error.MissingSentHeader;
+    try std.testing.expectEqual(expected, std.mem.readInt(u32, header_bytes[10..14], .little));
+    @memcpy(frame[0..header_bytes.len], header_bytes);
+}
+
+test "enhanced driver: sleepy child resend after key rotation spends a fresh counter" {
+    if (!enhanced or coex_enabled) return error.SkipZigTest;
+    var self: Radio = undefined;
+    defer owner = null;
+    const iface = try init_test_radio(&self);
+    var keys = fixture_keys(1, 5);
+    try iface.set_mac_keys(&keys);
+    var sleepy = secured_frame(1, 1, true);
+    try fixture_spend_tx(&self, iface, &sleepy, .assign_counter, 5);
+    keys.current[0] = 9;
+    try iface.set_mac_keys(&keys);
+    var other = secured_frame(1, 2, false);
+    try fixture_spend_tx(&self, iface, &other, .assign_counter, 5);
+    try fixture_spend_tx(&self, iface, &sleepy, .keep_counter, 6);
+}
+
+test "enhanced driver: an evicted resend spends a fresh counter" {
+    if (!enhanced or coex_enabled) return error.SkipZigTest;
+    var self: Radio = undefined;
+    defer owner = null;
+    const iface = try init_test_radio(&self);
+    try iface.set_mac_keys(&fixture_keys(1, 5));
+    var frame = secured_frame(1, 1, false);
+    try fixture_spend_tx(&self, iface, &frame, .assign_counter, 5);
+    for (6..14) |counter| {
+        var other = secured_frame(1, @intCast(counter), false);
+        try fixture_spend_tx(&self, iface, &other, .assign_counter, @intCast(counter));
+    }
+    try fixture_spend_tx(&self, iface, &frame, .keep_counter, 14);
+}
+
+test "enhanced driver: changed payload cannot reuse a TX seal counter" {
+    if (!enhanced or coex_enabled) return error.SkipZigTest;
+    var self: Radio = undefined;
+    defer owner = null;
+    const iface = try init_test_radio(&self);
+    try iface.set_mac_keys(&fixture_keys(1, 5));
+    var frame = secured_frame(1, 1, false);
+    try fixture_spend_tx(&self, iface, &frame, .assign_counter, 5);
+    frame[15] ^= 1;
+    try fixture_spend_tx(&self, iface, &frame, .keep_counter, 6);
+}
+
+test "enhanced driver: even identical ACK plaintext cannot reuse an auto ACK counter" {
+    if (!enhanced or coex_enabled) return error.SkipZigTest;
+    var self: Radio = undefined;
+    defer owner = null;
+    const iface = try init_test_radio(&self);
+    try iface.set_mac_keys(&fixture_keys(1, 5));
+    const end = try fixture_receive_secured(&self, iface, &secured_frame(1, 1, true));
+    const ack_packet = self.delivered.mac_state.ack_packet;
+    const frame = ack_packet[1..][0 .. ack_packet[0] - Interface.fcs_len];
+    const offset = (try codec.frame.parse(frame)).auxiliary_offset + 1;
+    try start_test_ack_on_air(end);
+    microzig.Fixture.raise(&radio.EVENTS_PHYEND);
+    try std.testing.expect(service_test_radio());
+    try std.testing.expectEqual(@as(u32, 5), iface.poll().?.rx.ack_security.?.frame_counter);
+    try iface.transmit(&.{ .bytes = frame, .channel = 18, .csma_ca = false, .security = .keep_counter });
+    try fixture_launch_tx();
+    try std.testing.expect(self.tx_attempt.crypto_ok);
+    try std.testing.expectEqual(@as(u32, 6), std.mem.readInt(u32, self.packet[1 + offset ..][0..4], .little));
+    try fixture_finish_tx();
+    _ = iface.poll().?.tx_started;
+    const done = iface.poll().?.tx_done;
+    try std.testing.expectEqual(.sent, done.status);
+    try std.testing.expectEqual(@as(u32, 6), std.mem.readInt(u32, done.sent_header.?[offset..][0..4], .little));
+}
+
+test "enhanced driver: keep without a TX seal spends the live floor" {
+    if (!enhanced or coex_enabled) return error.SkipZigTest;
+    var self: Radio = undefined;
+    defer owner = null;
+    const iface = try init_test_radio(&self);
+    try iface.set_mac_keys(&fixture_keys(1, 7));
+    var frame = secured_frame(1, 1, true);
+
+    // A supplied counter ahead of the floor never chooses the nonce.
+    std.mem.writeInt(u32, frame[10..14], 100, .little);
+    try fixture_spend_tx(&self, iface, &frame, .keep_counter, 7);
+
+    // For a miss, the fresh counter is read at launch, after any floor raise.
+    std.mem.writeInt(u32, frame[10..14], 20, .little);
+    try iface.transmit(&.{ .bytes = &frame, .channel = 18, .csma_ca = false, .security = .keep_counter });
+    try iface.raise_frame_counter(21);
+    try fixture_launch_tx();
+    try std.testing.expect(self.tx_attempt.crypto_ok);
+    try std.testing.expectEqual(@as(u32, 21), std.mem.readInt(u32, self.packet[11..15], .little));
+    try iface.sleep();
+    try std.testing.expectEqual(@as(u32, 21), std.mem.readInt(u32, iface.poll().?.tx_done.sent_header.?[10..14], .little));
+}
+
+test "enhanced driver: configure overrides receive-after even with a terminal latched" {
+    if (!enhanced or coex_enabled) return error.SkipZigTest;
+    var self: Radio = undefined;
+    defer owner = null;
+    const iface = try init_test_radio(&self);
+    try iface.transmit(&.{ .bytes = &test_unicast, .channel = 18, .csma_ca = false, .receive_after = true });
+    try fixture_launch_tx();
+    microzig.Fixture.raise(&radio.EVENTS_PHYEND);
+    var config = self.rx_settings.current().config;
+    config.rx_on_when_idle = true;
+    try self.configure(config);
+    try std.testing.expectEqual(@as(u8, 25), self.listen_channel());
+    _ = iface.poll().?.tx_started;
+    try std.testing.expectEqual(.sent, iface.poll().?.tx_done.status);
+}
+
+test "enhanced coex: configure rejecting invalid settings preserves receive-after" {
+    if (!enhanced) return error.SkipZigTest;
+    var self: Radio = undefined;
+    defer owner = null;
+    const iface = try timed_fixture_begin(&self);
+    try iface.transmit(&.{ .bytes = &test_unicast, .channel = 18, .csma_ca = false, .receive_after = true });
+    var config = self.rx_settings.current().config;
+    config.rx_on_when_idle = !config.rx_on_when_idle;
+    config.max_be = 0;
+    try std.testing.expectError(error.InvalidArgument, self.configure(config));
+    timed_fixture_grant(&self);
+    microzig.Fixture.raise(&radio.EVENTS_TXREADY);
+    try std.testing.expect(timed_fixture_radio());
+    microzig.Fixture.advance(microzig.fx.tick +% 200);
+    microzig.Fixture.raise(&radio.EVENTS_ADDRESS);
+    try std.testing.expect(timed_fixture_radio());
+    microzig.Fixture.advance(microzig.fx.tick +% 1_000);
+    microzig.Fixture.raise(&radio.EVENTS_PHYEND);
+    try std.testing.expect(timed_fixture_radio());
+    _ = iface.poll().?.tx_started;
+    try std.testing.expectEqual(.sent, iface.poll().?.tx_done.status);
+    try std.testing.expect(self.rx_settings.current().config.rx_on_when_idle);
+    try std.testing.expectEqual(@as(u8, 18), self.listen_channel());
+}
+
+test "enhanced driver: cipher errors and cancellations report a spent counter" {
+    if (!enhanced or coex_enabled) return error.SkipZigTest;
+    for ([_]struct { fail: bool, security: Interface.TxSecurity }{
+        .{ .fail = false, .security = .assign_counter },
+        .{ .fail = false, .security = .keep_counter },
+        .{ .fail = true, .security = .assign_counter },
+    }) |case| {
+        var self: Radio = undefined;
+        defer owner = null;
+        const iface = try init_test_radio(&self);
+        try iface.set_mac_keys(&fixture_keys(1, 7));
+        self.delivered.crypto_test_fail = case.fail;
+        var frame = secured_frame(1, 1, false);
+        frame[10] = 7;
+        try iface.transmit(&.{
+            .bytes = &frame,
+            .channel = 18,
+            .csma_ca = false,
+            .security = case.security,
+            .receive_after = true,
+        });
+        try fixture_launch_tx();
+        if (case.fail) {
+            try std.testing.expect(std.mem.allEqual(u8, self.packet[16..22], 0));
+            try fixture_finish_tx();
+            _ = iface.poll().?.tx_started;
+        } else {
+            // The SFD has yet to end and no tx_started is owed.
+            microzig.Fixture.raise(&radio.EVENTS_ADDRESS);
+            try iface.sleep();
+        }
+        const done = iface.poll().?.tx_done;
+        try std.testing.expectEqual(if (case.fail) Interface.TxStatus.failed else .aborted, done.status);
+        try std.testing.expectEqual(@as(u32, 7), std.mem.readInt(u32, done.sent_header.?[10..14], .little));
+        try std.testing.expectEqual(case.fail, self.rx_settings.current().config.rx_on_when_idle);
+    }
+}
+
+test "enhanced coex: a slot margin stop reports the spent counter and resumes RX on the TX channel" {
+    if (!enhanced or !coex_enabled) return error.SkipZigTest;
+    var self: Radio = undefined;
+    defer owner = null;
+    const iface = try coex_test_begin(&self, .{ .rx_on_when_idle = false });
+    try iface.set_mac_keys(&fixture_keys(1, 7));
+    const frame = secured_frame(1, 1, false);
+    try iface.transmit(&.{
+        .bytes = &frame,
+        .channel = 18,
+        .csma_ca = false,
+        .receive_after = true,
+        .security = .assign_counter,
+    });
+    fake_start_slot();
+    microzig.Fixture.raise(&radio.EVENTS_TXREADY);
+    try std.testing.expect(microzig.Fixture.dispatch(.RADIO, fake_radio_irq));
+    try std.testing.expect(self.tx.plan.sealed_ok);
+    _ = fake_end_slot();
+    const done = iface.poll().?.tx_done;
+    try std.testing.expectEqual(.aborted, done.status);
+    try std.testing.expectEqual(@as(u32, 7), std.mem.readInt(u32, done.sent_header.?[10..14], .little));
+    try std.testing.expect(self.rx_settings.current().config.rx_on_when_idle);
+    try std.testing.expectEqual(@as(u8, 18), self.rx_channel);
+    _ = sdc.signal(sdc.MPSL_TIMESLOT_SIGNAL_SESSION_IDLE);
+    coex_service();
+    fake_start_slot();
+    try std.testing.expectEqual(Phase.rx, self.phase);
+    try std.testing.expectEqual(@as(u8, 18), self.listen_channel());
+}
+
+test "enhanced coex: a slot margin stop that cannot disable RADIO quarantines without receive-after" {
+    if (!enhanced or !coex_enabled) return error.SkipZigTest;
+    var self: Radio = undefined;
+    defer owner = null;
+    const iface = try coex_test_begin(&self, .{ .channel = 25, .rx_on_when_idle = false });
+    try iface.set_mac_keys(&fixture_keys(1, 7));
+    const frame = secured_frame(1, 1, false);
+    try iface.transmit(&.{
+        .bytes = &frame,
+        .channel = 18,
+        .csma_ca = false,
+        .receive_after = true,
+        .security = .assign_counter,
+    });
+    fake_start_slot();
+    microzig.Fixture.raise(&radio.EVENTS_TXREADY);
+    try std.testing.expect(microzig.Fixture.dispatch(.RADIO, fake_radio_irq));
+    try std.testing.expect(self.tx.plan.sealed_ok);
+    microzig.fx.disable_stalls = true;
+    try std.testing.expectEqual(sdc.MPSL_TIMESLOT_SIGNAL_ACTION_END, fake_end_slot());
+    try std.testing.expect(self.quarantined);
+    try std.testing.expectEqual(.radio_timeout, iface.poll().?.fault.reason);
+    const done = iface.poll().?.tx_done;
+    try std.testing.expectEqual(.aborted, done.status);
+    try std.testing.expectEqual(@as(u32, 7), std.mem.readInt(u32, done.sent_header.?[10..14], .little));
+    try std.testing.expect(!self.rx_settings.current().config.rx_on_when_idle);
+    try std.testing.expectEqual(@as(u8, 25), self.rx_channel);
+    try std.testing.expect(iface.poll() == null);
+}
+
+test "enhanced coex: a fault preserves an earned completion without enabling receive-after" {
+    if (!enhanced or !coex_enabled) return error.SkipZigTest;
+    var self: Radio = undefined;
+    defer owner = null;
+    const iface = try coex_test_begin(&self, .{ .channel = 25, .rx_on_when_idle = false });
+    try iface.transmit(&.{ .bytes = &test_unicast, .channel = 18, .csma_ca = false, .receive_after = true });
+    self.tx.earned_terminal = .sent;
+    self.enter_fault(.radio_timeout);
+    try std.testing.expectEqual(.radio_timeout, iface.poll().?.fault.reason);
+    try std.testing.expectEqual(.sent, iface.poll().?.tx_done.status);
+    try std.testing.expect(!self.rx_settings.current().config.rx_on_when_idle);
+    try std.testing.expectEqual(@as(u8, 25), self.rx_channel);
+}
+
+test "enhanced coex: secured auto ACK seals within a grant and reports cipher failures" {
+    if (!enhanced or !coex_enabled) return error.SkipZigTest;
+    for ([_]bool{ false, true }) |fail| {
+        var self: Radio = undefined;
+        defer owner = null;
+        const extended = [8]u8{ 1, 2, 3, 4, 5, 6, 7, 8 };
+        const iface = try coex_test_begin(&self, .{
+            .pan_id = 0x1234,
+            .short_address = 3,
+            .extended_address = extended,
+            .rx_on_when_idle = false,
+        });
+        try iface.set_mac_keys(&fixture_keys(1, 25));
+        self.delivered.crypto_test_hook = fixture_check_crypto_arm;
+        self.delivered.crypto_test_fail = fail;
+        try iface.receive(25);
+        fake_start_slot();
+        _ = coex_test_margin(&self, coex.ack_us + coex.mask_max_us + 1_000);
+        microzig.Fixture.dispatch_ready_rx();
+        test_frame(&self, &secured_frame(1, 1, true));
+        microzig.Fixture.raise(&radio.EVENTS_ADDRESS);
+        try std.testing.expect(microzig.Fixture.dispatch(.RADIO, fake_radio_irq));
+        microzig.Fixture.advance(microzig.fx.tick +% 750);
+        microzig.Fixture.raise(&radio.EVENTS_END);
+        try std.testing.expect(microzig.Fixture.dispatch(.RADIO, fake_radio_irq));
+        try std.testing.expectEqual(Phase.auto_ack, self.phase);
+        const launch = timer.CC[ack_launch_cc].raw;
+        const bytes = self.delivered.mac_state.ack_packet[1..][0 .. self.delivered.mac_state.ack_packet[0] - Interface.fcs_len];
+        const parsed = try codec.frame.parse(bytes);
+        var mic: [4]u8 = @splat(0);
+        if (!fail) try mac.seal(self.delivered.mac_state.keys.lookup(1).?, .{ .extended = extended, .counter = 25, .level = 5 }, bytes[0..parsed.payload_offset], &.{}, &.{}, &mic, false);
+        try std.testing.expectEqualSlices(u8, &mic, bytes[parsed.payload_end..]);
+        microzig.Fixture.advance(launch);
+        microzig.Fixture.raise(&radio.EVENTS_TXREADY);
+        microzig.Fixture.advance(launch +% 1_000);
+        microzig.Fixture.raise(&radio.EVENTS_PHYEND);
+        try std.testing.expect(microzig.Fixture.dispatch(.RADIO, fake_radio_irq));
+        const rx = iface.poll().?.rx;
+        try std.testing.expectEqual(!fail, rx.ack_sent);
+        try std.testing.expectEqual(@as(u32, 25), rx.ack_security.?.frame_counter);
+    }
+}
+
+fn timed_fixture_begin(self: *Radio) !Interface {
+    return if (coex_enabled)
+        coex_test_begin(self, .{ .channel = 25, .pan_id = 0x1234, .short_address = 3, .rx_on_when_idle = false })
+    else
+        init_test_radio(self);
+}
+
+fn timed_fixture_grant(self: *Radio) void {
+    if (coex_enabled) {
+        if (self.waiting_tx()) |waiting| {
+            if (!waiting.coex_requested and self.coexistence().session.get() != .requested) {
+                microzig.Fixture.advance(timer.CC[deadline_cc].raw);
+                std.debug.assert(service_test_timer());
+            }
+        }
+        coex_service();
+        fake_start_slot();
+        _ = coex_test_margin(self, 20_000);
+    }
+}
+
+fn timed_fixture_radio() bool {
+    return if (coex_enabled) microzig.Fixture.dispatch(.RADIO, fake_radio_irq) else service_test_radio();
+}
+
+fn timed_fixture_request(iface: Interface, sfd: u64, cca: bool) !void {
+    try iface.transmit(&.{
+        .bytes = &test_unicast,
+        .channel = 18,
+        .tx_at_us = sfd,
+        .csma_ca = cca,
+        .max_csma_backoffs = 255,
+        .max_frame_retries = 0,
+    });
+}
+
+test "enhanced coex: timed TX takes the launch channel only after retiring RX" {
+    if (!enhanced) return error.SkipZigTest;
+    for ([_]enum { quiet, incomplete, complete }{ .quiet, .incomplete, .complete }) |rx| {
+        for ([_]bool{ false, true }) |cca| {
+            var self: Radio = undefined;
+            defer owner = null;
+            const iface = try timed_fixture_begin(&self);
+            try iface.receive(25);
+            timed_fixture_grant(&self);
+            microzig.Fixture.dispatch_ready_rx();
+            const sfd = iface.now_us() + 3_000;
+            try timed_fixture_request(iface, sfd, cca);
+            if (coex_enabled) {
+                microzig.Fixture.advance(timer.CC[deadline_cc].raw);
+                try std.testing.expect(service_test_timer());
+            }
+            const commit = timer.CC[deadline_cc].raw;
+            const launch = commit +% timed_launch_lead_us;
+            try std.testing.expectEqual(Phase.rx, self.phase);
+            if (rx != .quiet) {
+                test_frame(&self, &test_ack_request);
+                microzig.Fixture.raise(&radio.EVENTS_ADDRESS);
+                try std.testing.expect(timed_fixture_radio());
+            }
+            microzig.Fixture.advance(commit);
+            if (rx == .complete) microzig.Fixture.raise(&radio.EVENTS_END);
+            if (rx == .complete and coex_enabled) {
+                try std.testing.expect(timed_fixture_radio());
+            } else try std.testing.expect(service_test_timer());
+            try std.testing.expectEqual(if (cca) Phase.tx_cca else Phase.tx, self.phase);
+            try std.testing.expectEqual(launch, timer.CC[ack_launch_cc].raw);
+            try std.testing.expectEqual(.Disabled, radio.STATE.read().STATE);
+            if (rx != .quiet) {
+                const event = iface.poll().?;
+                if (rx == .complete) {
+                    try std.testing.expect(!event.rx.ack_sent);
+                } else try std.testing.expectEqual(.aborted, event.rx_error);
+            }
+            microzig.Fixture.advance(launch);
+            if (cca) {
+                microzig.Fixture.advance(launch +% phy.fast_rx_ramp_us);
+                microzig.Fixture.dispatch_ready_rx();
+                try std.testing.expect(timed_fixture_radio());
+                try std.testing.expectEqual(launch +% phy.fast_rx_ramp_us, self.measurement_origin.?);
+                microzig.Fixture.advance(launch +% coex.measurement_air_us);
+                microzig.Fixture.raise(&radio.EVENTS_CCAIDLE);
+                try std.testing.expect(timed_fixture_radio());
+            }
+            microzig.Fixture.advance(launch +% if (cca) @as(u32, 190) else 41);
+            const starts = microzig.fx.start_writes;
+            microzig.Fixture.raise(&radio.EVENTS_TXREADY);
+            try std.testing.expect(timed_fixture_radio());
+            try std.testing.expectEqual(starts + 1, microzig.fx.start_writes);
+            try std.testing.expect(!ack_launch.enabled());
+            const sfd_tick = launch +% if (cca) phy.timed_rxen_to_sfd_us else phy.timed_txen_to_sfd_us;
+            microzig.Fixture.advance(sfd_tick -% phy.tx_address_lead_us);
+            microzig.Fixture.raise(&radio.EVENTS_ADDRESS);
+            microzig.Fixture.advance(sfd_tick +% phy.sfd_to_frame_end_us(test_unicast.len + Interface.fcs_len));
+            microzig.Fixture.raise(&radio.EVENTS_PHYEND);
+            try std.testing.expect(timed_fixture_radio());
+            try std.testing.expectEqual(sfd, iface.poll().?.tx_started.timestamp_us.?);
+            try std.testing.expectEqual(.sent, iface.poll().?.tx_done.status);
+        }
+    }
+}
+
+test "enhanced coex: timed requests miss past or crossed ticks and retire their route" {
+    if (!enhanced) return error.SkipZigTest;
+    for ([_]enum { past, near, crossed, no_grant }{ .past, .near, .crossed, .no_grant }) |condition| {
+        if (condition == .no_grant and !coex_enabled) continue;
+        var self: Radio = undefined;
+        defer owner = null;
+        const iface = try timed_fixture_begin(&self);
+        const now = iface.now_us();
+        const sfd = switch (condition) {
+            .past => now -| 1,
+            .near => now + 100,
+            .crossed, .no_grant => now + 3_000,
+        };
+        try timed_fixture_request(iface, sfd, false);
+        if (condition == .crossed or condition == .no_grant) {
+            if (condition == .crossed) {
+                timed_fixture_grant(&self);
+                microzig.fx.expire_on_launch_arm = timer.CC[deadline_cc].raw +% timed_launch_lead_us;
+            } else if (coex_enabled) {
+                microzig.Fixture.advance(timer.CC[deadline_cc].raw);
+                try std.testing.expect(service_test_timer());
+            }
+            microzig.Fixture.advance(timer.CC[deadline_cc].raw);
+            try std.testing.expect(service_test_timer());
+        }
+        try std.testing.expectEqual(.missed, iface.poll().?.tx_done.status);
+        try std.testing.expect(!ack_launch.enabled());
+        try std.testing.expectEqual(@as(usize, 0), microzig.fx.tx_enables);
+    }
+}
+
+test "enhanced coex: timed launch suppresses an owed ACK and leaves one already on air alone" {
+    if (!enhanced) return error.SkipZigTest;
+    for ([_]enum { fits, conflicts, on_air }{ .fits, .conflicts, .on_air }) |ack| {
+        var self: Radio = undefined;
+        defer owner = null;
+        const iface = try timed_fixture_begin(&self);
+        try iface.receive(25);
+        timed_fixture_grant(&self);
+        microzig.Fixture.dispatch_ready_rx();
+        if (ack != .on_air)
+            try timed_fixture_request(iface, iface.now_us() + if (ack == .fits) @as(u64, 3_000) else 700, false);
+        test_frame(&self, &test_ack_request);
+        microzig.Fixture.raise(&radio.EVENTS_ADDRESS);
+        try std.testing.expect(timed_fixture_radio());
+        microzig.Fixture.advance(microzig.fx.tick +% 30);
+        microzig.Fixture.raise(&radio.EVENTS_END);
+        try std.testing.expect(timed_fixture_radio());
+        if (ack == .conflicts) {
+            try std.testing.expect(!iface.poll().?.rx.ack_sent);
+            continue;
+        }
+        try std.testing.expectEqual(Phase.auto_ack, self.phase);
+        const launch = timer.CC[ack_launch_cc].raw;
+        microzig.Fixture.advance(launch);
+        microzig.Fixture.raise(&radio.EVENTS_TXREADY);
+        if (ack == .on_air) {
+            try timed_fixture_request(iface, iface.now_us() + 500, false);
+            microzig.Fixture.advance(timer.CC[deadline_cc].raw);
+            try std.testing.expect(service_test_timer());
+            try std.testing.expect(iface.poll() == null);
+            try std.testing.expectEqual(Phase.auto_ack, self.phase);
+        }
+        microzig.Fixture.raise(&radio.EVENTS_PHYEND);
+        if (ack == .fits) {
+            // Let the timed commitment dispatch see the completed ACK first.
+            const commit = self.timed_commit_time(self.waiting_tx().?);
+            microzig.Fixture.advance(self.public_tick +% @as(u32, @truncate(commit -% self.public_time)));
+        }
+        try std.testing.expect(timed_fixture_radio());
+        if (ack == .fits) try std.testing.expectEqual(Phase.tx, self.phase);
+        const received = iface.poll() orelse return error.MissingEvent;
+        try std.testing.expect(received == .rx and received.rx.ack_sent);
+        if (ack == .on_air) try std.testing.expectEqual(.missed, iface.poll().?.tx_done.status);
+    }
+}
+
+test "enhanced coex: window cutoff uses captured SFD and keeps a qualifying frame and ACK" {
+    if (!enhanced) return error.SkipZigTest;
+    for ([_]bool{ false, true }) |before| {
+        var self: Radio = undefined;
+        defer owner = null;
+        const iface = try timed_fixture_begin(&self);
+        const start = iface.now_us() + 1_000;
+        try iface.receive_at(20, start, 2_000);
+        const start_tick = timer.CC[deadline_cc].raw;
+        microzig.Fixture.advance(start_tick);
+        try std.testing.expect(service_test_timer());
+        if (coex_enabled) try std.testing.expectEqual(Phase.off, self.phase);
+        timed_fixture_grant(&self);
+        try std.testing.expectEqual(Phase.rx, self.phase);
+        try std.testing.expectEqual(@as(u8, 20), self.listen_channel());
+        microzig.Fixture.dispatch_ready_rx();
+        const cutoff = start_tick +% 2_000;
+        microzig.Fixture.advance(if (before) cutoff -% 1 else cutoff +% 1);
+        test_frame(&self, &test_ack_request);
+        microzig.Fixture.raise(&radio.EVENTS_ADDRESS);
+        try std.testing.expect(service_test_timer());
+        if (before) {
+            try std.testing.expectEqual(Phase.stopping, self.phase);
+            microzig.Fixture.advance(cutoff +% 300);
+            microzig.Fixture.raise(&radio.EVENTS_END);
+            try std.testing.expect(timed_fixture_radio());
+            try std.testing.expectEqual(Phase.auto_ack, self.phase);
+            microzig.Fixture.advance(timer.CC[ack_launch_cc].raw);
+            microzig.Fixture.raise(&radio.EVENTS_TXREADY);
+            microzig.Fixture.raise(&radio.EVENTS_PHYEND);
+            try std.testing.expect(timed_fixture_radio());
+            try std.testing.expect(iface.poll().?.rx.ack_sent);
+        }
+        try std.testing.expect(iface.poll() == null);
+        try std.testing.expectEqual(Phase.off, self.phase);
+    }
+}
+
+test "enhanced coex: window handover, cancellation, sleep and disable retain only eligible windows" {
+    if (!enhanced) return error.SkipZigTest;
+    var self: Radio = undefined;
+    defer owner = null;
+    const iface = try timed_fixture_begin(&self);
+    try iface.receive_at(20, iface.now_us(), 3_000);
+    timed_fixture_grant(&self);
+    const next = iface.now_us() + 2_000;
+    try iface.receive_at(21, next, 2_000);
+    const next_tick = timer.CC[deadline_cc].raw;
+    try std.testing.expectEqual(@as(u8, 20), self.listen_channel());
+    microzig.Fixture.advance(next_tick);
+    try std.testing.expect(service_test_timer());
+    try std.testing.expectEqual(@as(u8, 21), self.listen_channel());
+    try iface.receive_at(0, 0, 0);
+    try std.testing.expectEqual(Phase.off, self.phase);
+
+    try iface.receive_at(22, iface.now_us() + 2_000, 1_000);
+    try iface.sleep();
+    try std.testing.expect(self.delivered.next_window != null);
+    if (coex_enabled) _ = fake_end_slot();
+    try iface.disable();
+    try std.testing.expect(self.delivered.next_window == null and self.delivered.window == null);
+}
+
+fn latch_frame_past_window_cutoff() void {
+    microzig.Fixture.advance(owner.?.delivered.window_cutoff.? +% 1);
+    microzig.Fixture.raise(&radio.EVENTS_ADDRESS);
+    microzig.Fixture.advance(microzig.fx.tick +% 400);
+    microzig.Fixture.raise(&radio.EVENTS_END);
+}
+
+test "enhanced coex: a margin close keeps the open window's cutoff with a successor queued" {
+    if (!enhanced or !coex_enabled) return error.SkipZigTest;
+    var self: Radio = undefined;
+    defer owner = null;
+    const iface = try timed_fixture_begin(&self);
+    try iface.receive_at(20, iface.now_us(), 1_000);
+    timed_fixture_grant(&self);
+    microzig.Fixture.dispatch_ready_rx();
+    _ = coex_test_margin(&self, 3_000);
+    test_frame(&self, &test_unicast);
+    microzig.fx.on_after_normal = latch_frame_past_window_cutoff;
+    try iface.receive_at(21, iface.now_us() + 5_000, 1_000);
+    try std.testing.expectEqual(sdc.MPSL_TIMESLOT_SIGNAL_ACTION_END, fake_end_slot());
+    try std.testing.expect(iface.poll() == null);
+}
+
+test "enhanced coex: a queued window leaves the open one its own end" {
+    if (!enhanced) return error.SkipZigTest;
+    for ([_]u8{ 20, 21 }) |next_channel| {
+        var self: Radio = undefined;
+        defer owner = null;
+        const iface = try timed_fixture_begin(&self);
+        const start = iface.now_us();
+        try iface.receive_at(20, start, 2_000);
+        timed_fixture_grant(&self);
+        microzig.Fixture.dispatch_ready_rx();
+        try iface.receive_at(next_channel, start + 6_000, 2_000);
+        const end = timer.CC[deadline_cc].raw;
+        try std.testing.expectEqual(self.public_tick +% @as(u32, @truncate(start + 2_000 -% self.public_time)), end);
+
+        // A frame that starts in the gap is neither delivered nor ACKed,
+        // even if it arrives before the window's end is serviced.
+        microzig.Fixture.advance(end +% 1);
+        test_frame(&self, &test_ack_request);
+        microzig.Fixture.raise(&radio.EVENTS_ADDRESS);
+        try std.testing.expect(service_test_timer());
+        try std.testing.expectEqual(Phase.off, self.phase);
+        try std.testing.expect(iface.poll() == null);
+        try std.testing.expectEqual(@as(usize, 0), microzig.fx.tx_enables);
+        try std.testing.expect(self.delivered.window == null);
+
+        const enables = microzig.fx.rx_enables;
+        const next_start = timer.CC[deadline_cc].raw;
+        try std.testing.expectEqual(end +% 4_000, next_start);
+        microzig.Fixture.advance(next_start);
+        try std.testing.expect(service_test_timer());
+        if (coex_enabled and self.phase == .off) timed_fixture_grant(&self);
+        try std.testing.expectEqual(Phase.rx, self.phase);
+        try std.testing.expectEqual(enables + 1, microzig.fx.rx_enables);
+        try std.testing.expectEqual(next_channel, self.listen_channel());
+        microzig.Fixture.advance(next_start +% 2_000);
+        try std.testing.expect(service_test_timer());
+        try std.testing.expectEqual(Phase.off, self.phase);
+    }
+}
+
+test "enhanced coex: late service rejects a frame from the gap before a same-channel successor" {
+    if (!enhanced) return error.SkipZigTest;
+    // The frame's SFD, from the open window's start, and whether either window covers it.
+    for ([_]struct { sfd: u32, next_start: u64, delivered: bool }{
+        .{ .sfd = 1_999, .next_start = 4_000, .delivered = true },
+        .{ .sfd = 2_000, .next_start = 4_000, .delivered = false },
+        .{ .sfd = 3_000, .next_start = 4_000, .delivered = false },
+        .{ .sfd = 2_000, .next_start = 2_001, .delivered = false },
+        .{ .sfd = 2_000, .next_start = 2_000, .delivered = true },
+        .{ .sfd = 3_000, .next_start = 1_500, .delivered = true },
+    }) |case| {
+        for ([_]bool{ false, true }) |timer_first| {
+            for ([_]bool{ false, true }) |complete| {
+                var self: Radio = undefined;
+                defer owner = null;
+                const iface = try timed_fixture_begin(&self);
+                const start = iface.now_us();
+                try iface.receive_at(20, start, 2_000);
+                timed_fixture_grant(&self);
+                microzig.Fixture.dispatch_ready_rx();
+                try iface.receive_at(20, start + case.next_start, 4_000);
+                const start_tick = self.public_tick +% @as(u32, @truncate(start -% self.public_time));
+                microzig.Fixture.advance(start_tick +% case.sfd);
+                test_frame(&self, &test_unicast);
+                microzig.Fixture.raise(&radio.EVENTS_ADDRESS);
+                microzig.Fixture.advance(start_tick +% case.sfd +% 400);
+                if (complete) microzig.Fixture.raise(&radio.EVENTS_END);
+                // Service waits until the successor is due.
+                microzig.Fixture.advance(start_tick +% 4_200);
+                _ = if (timer_first) service_test_timer() else timed_fixture_radio();
+                _ = if (timer_first) timed_fixture_radio() else service_test_timer();
+                if (!complete and case.delivered) {
+                    microzig.Fixture.raise(&radio.EVENTS_END);
+                    try std.testing.expect(timed_fixture_radio());
+                }
+                const event = iface.poll();
+                if (case.delivered) {
+                    try std.testing.expectEqual(@as(u8, 20), (event orelse return error.MissingEvent).rx.channel);
+                } else try std.testing.expect(event == null);
+                try std.testing.expectEqual(Phase.rx, self.phase);
+                try std.testing.expectEqual(start + case.next_start + 4_000, self.delivered.window_arm.?.end);
+            }
+        }
+    }
+}
+
+test "enhanced coex: idle RX turned on during a window takes over its arm" {
+    if (!enhanced) return error.SkipZigTest;
+    for ([_]bool{ false, true }) |use_configure| {
+        var self: Radio = undefined;
+        defer owner = null;
+        const iface = try timed_fixture_begin(&self);
+        try iface.receive_at(20, iface.now_us(), 50_000);
+        timed_fixture_grant(&self);
+        microzig.Fixture.dispatch_ready_rx();
+        try std.testing.expectEqual(@as(u8, 20), self.listen_channel());
+        // Drain what the setup pended, so only the setting can pend the dispatch below.
+        while (timed_fixture_radio() or service_test_timer()) {}
+        if (use_configure) {
+            var settings = self.rx_settings.current().config;
+            settings.rx_on_when_idle = true;
+            try self.configure(settings);
+        } else try iface.set_rx_on_when_idle(true);
+        try std.testing.expect(if (coex_enabled) service_test_timer() else service_test_radio());
+        try std.testing.expectEqual(Phase.rx, self.phase);
+        try std.testing.expectEqual(@as(u8, 25), self.listen_channel());
+        try std.testing.expect(self.delivered.window_cutoff == null);
+    }
+}
+
+test "enhanced coex: a due successor survives a deferred radio decision" {
+    if (!enhanced or !coex_enabled) return error.SkipZigTest;
+    for ([_]bool{ false, true }) |timed| {
+        var self: Radio = undefined;
+        defer owner = null;
+        const iface = try timed_fixture_begin(&self);
+        const start = iface.now_us();
+        try iface.receive_at(20, start, 2_000);
+        timed_fixture_grant(&self);
+        microzig.Fixture.dispatch_ready_rx();
+        const start_tick = self.public_tick +% @as(u32, @truncate(start -% self.public_time));
+        if (timed) {
+            try iface.receive_at(21, start + 3_000, 5_000);
+            microzig.Fixture.advance(start_tick +% 1_910);
+        } else {
+            try iface.receive_at(21, start + 2_000, 3_000);
+            microzig.Fixture.advance(start_tick +% 1_910);
+        }
+        test_frame(&self, &test_unicast);
+        microzig.Fixture.raise(&radio.EVENTS_ADDRESS);
+        try std.testing.expect(timed_fixture_radio());
+        microzig.Fixture.advance(start_tick +% 2_006);
+        microzig.Fixture.inject_latch_only(&radio.EVENTS_BCMATCH);
+        if (timed) {
+            try timed_fixture_request(iface, start + 6_000, false);
+            // The ended window must not hold the successor back for the TX.
+            try std.testing.expect(!self.delivered.timed_tx.?.keep_window);
+        } else {
+            try iface.receive_at(22, start + 8_000, 3_000);
+            try std.testing.expectEqual(@as(u8, 21), (self.delivered.window orelse return error.MissingWindow).channel);
+            try std.testing.expectEqual(@as(u8, 22), self.delivered.next_window.?.channel);
+        }
+    }
+}
+
+test "enhanced coex: a successor that has already ended leaves the open window" {
+    if (!enhanced) return error.SkipZigTest;
+    var self: Radio = undefined;
+    defer owner = null;
+    const iface = try timed_fixture_begin(&self);
+    try iface.receive_at(20, iface.now_us(), 10_000);
+    timed_fixture_grant(&self);
+    microzig.Fixture.dispatch_ready_rx();
+    microzig.Fixture.advance(microzig.fx.tick +% 3_000);
+    try iface.receive_at(21, iface.now_us() - 2_000, 1_000);
+    try std.testing.expectEqual(Phase.rx, self.phase);
+    try std.testing.expectEqual(@as(u8, 20), self.listen_channel());
+    try std.testing.expect(self.delivered.next_window == null);
+}
+
+test "enhanced coex: a same-channel successor without a gap keeps RX and a frame across the boundary" {
+    if (!enhanced) return error.SkipZigTest;
+    for ([_]u64{ 1_000, 2_000 }) |next_start| {
+        var self: Radio = undefined;
+        defer owner = null;
+        const iface = try timed_fixture_begin(&self);
+        const start = iface.now_us();
+        try iface.receive_at(20, start, 2_000);
+        timed_fixture_grant(&self);
+        microzig.Fixture.dispatch_ready_rx();
+        try iface.receive_at(20, start + next_start, 4_000);
+        const handover = timer.CC[deadline_cc].raw;
+        microzig.Fixture.advance(handover +% 1);
+        test_frame(&self, &test_unicast);
+        microzig.Fixture.raise(&radio.EVENTS_ADDRESS);
+        // RADIO can be serviced before the boundary's compare.
+        try std.testing.expect(timed_fixture_radio());
+        _ = service_test_timer();
+        try std.testing.expectEqual(Phase.rx, self.phase);
+        microzig.Fixture.advance(handover +% 400);
+        microzig.Fixture.raise(&radio.EVENTS_END);
+        try std.testing.expect(timed_fixture_radio());
+        try std.testing.expectEqual(@as(u8, 20), (iface.poll() orelse return error.MissingEvent).rx.channel);
+        try std.testing.expectEqual(Phase.rx, self.phase);
+    }
+}
+
+test "enhanced coex: pending timed TX keeps a receive window closed" {
+    if (!enhanced) return error.SkipZigTest;
+    var self: Radio = undefined;
+    defer owner = null;
+    const iface = try timed_fixture_begin(&self);
+    const now = iface.now_us();
+    try timed_fixture_request(iface, now + 4_000, false);
+    timed_fixture_grant(&self);
+    const window_start = iface.now_us() + 500;
+    try iface.receive_at(20, window_start, 5_000);
+    const window_start_tick = self.public_tick +% @as(u32, @truncate(window_start -% self.public_time));
+    microzig.Fixture.advance(window_start_tick);
+    _ = service_test_timer();
+    try std.testing.expectEqual(Phase.off, self.phase);
+    try std.testing.expectEqual(@as(usize, 0), microzig.fx.rx_enables);
+    try iface.sleep();
+    try std.testing.expectEqual(.aborted, iface.poll().?.tx_done.status);
+    try std.testing.expect(self.delivered.window == null);
+}
+
+test "enhanced coex: cancelling a window while TX waits defers the next window" {
+    if (!enhanced) return error.SkipZigTest;
+    var self: Radio = undefined;
+    defer owner = null;
+    const iface = try timed_fixture_begin(&self);
+    try iface.receive_at(20, iface.now_us(), 10_000);
+    timed_fixture_grant(&self);
+    try std.testing.expectEqual(Phase.rx, self.phase);
+    try timed_fixture_request(iface, iface.now_us() + 4_000, false);
+    try iface.receive_at(0, 0, 0);
+    try iface.receive_at(21, iface.now_us(), 10_000);
+    try std.testing.expectEqual(Phase.off, self.phase);
+    try std.testing.expectEqual(@as(u8, 21), self.delivered.window.?.channel);
+}
+
+test "enhanced coex: an owned window frame hands off to untimed TX, ED or CCA" {
+    if (!enhanced) return error.SkipZigTest;
+    for ([_]Phase{ .tx, .ed, .cca }) |next| {
+        var self: Radio = undefined;
+        defer owner = null;
+        const iface = try timed_fixture_begin(&self);
+        try iface.receive_at(20, iface.now_us(), 10_000);
+        timed_fixture_grant(&self);
+        microzig.Fixture.dispatch_ready_rx();
+        test_frame(&self, &test_unicast);
+        microzig.Fixture.raise(&radio.EVENTS_ADDRESS);
+        try std.testing.expect(timed_fixture_radio());
+        switch (next) {
+            .tx => try iface.transmit(&.{ .bytes = &test_unicast, .channel = 18, .csma_ca = false }),
+            .ed => try iface.energy_scan(18, 128),
+            .cca => try iface.cca(),
+            else => unreachable,
+        }
+        try std.testing.expectEqual(Phase.stopping, self.phase);
+        microzig.Fixture.raise(&radio.EVENTS_END);
+        try std.testing.expect(timed_fixture_radio());
+        try std.testing.expectEqual(@as(u8, 20), (iface.poll() orelse return error.MissingEvent).rx.channel);
+        try std.testing.expectEqual(next, self.phase);
+    }
+}
+
+test "enhanced coex: Thread address filtering is available before enable and does not ACK unaddressed frames" {
+    if (!enhanced) return error.SkipZigTest;
+    var self: Radio = undefined;
+    defer owner = null;
+    const iface = try timed_fixture_begin(&self);
+    try iface.disable();
+    try iface.set_accept_unaddressed(true);
+    try iface.enable();
+    try iface.receive(25);
+    timed_fixture_grant(&self);
+    microzig.Fixture.dispatch_ready_rx();
+    const unaddressed = [_]u8{ 0x21, 0x80, 7, 0xaa, 0xbb, 1, 0 };
+    test_frame(&self, &unaddressed);
+    microzig.Fixture.raise(&radio.EVENTS_ADDRESS);
+    microzig.Fixture.raise(&radio.EVENTS_END);
+    try std.testing.expect(timed_fixture_radio());
+    const frame = iface.poll().?.rx;
+    try std.testing.expectEqualSlices(u8, &unaddressed, frame.bytes);
+    try std.testing.expect(!frame.ack_sent);
+}
+
+test "enhanced coex: timed CCA is attempted once and keeps its terminal after a busy assessment" {
+    if (!enhanced) return error.SkipZigTest;
+    var self: Radio = undefined;
+    defer owner = null;
+    const iface = try timed_fixture_begin(&self);
+    const sfd = iface.now_us() + 3_000;
+    try std.testing.expectError(error.InvalidArgument, iface.transmit(&.{
+        .bytes = &test_unicast,
+        .channel = 18,
+        .tx_at_us = sfd,
+    }));
+    try std.testing.expectError(error.InvalidArgument, timed_fixture_request(iface, sfd + (1 << 31), true));
+    try timed_fixture_request(iface, sfd, true);
+    try std.testing.expectError(error.Busy, iface.receive(25));
+    try std.testing.expectError(error.Busy, iface.energy_scan(25, 128));
+    try std.testing.expectError(error.Busy, iface.cca());
+    timed_fixture_grant(&self);
+    microzig.Fixture.advance(timer.CC[deadline_cc].raw);
+    try std.testing.expect(service_test_timer());
+    const launch = timer.CC[ack_launch_cc].raw;
+    microzig.Fixture.advance(launch +% phy.fast_rx_ramp_us);
+    microzig.Fixture.dispatch_ready_rx();
+    try std.testing.expect(timed_fixture_radio());
+    microzig.Fixture.advance(launch +% coex.measurement_air_us);
+    microzig.Fixture.raise(&radio.EVENTS_CCABUSY);
+    try std.testing.expect(timed_fixture_radio());
+    try std.testing.expectEqual(.channel_access_failure, iface.poll().?.tx_done.status);
+    try std.testing.expectEqual(@as(usize, 1), microzig.fx.cca_starts);
+    try std.testing.expectEqual(@as(usize, 0), microzig.fx.tx_enables);
+}
+
+test "enhanced coex: an in-progress window owner survives its successor taking over" {
+    if (!enhanced) return error.SkipZigTest;
+    var self: Radio = undefined;
+    defer owner = null;
+    const iface = try timed_fixture_begin(&self);
+    try iface.receive_at(20, iface.now_us(), 3_000);
+    timed_fixture_grant(&self);
+    microzig.Fixture.dispatch_ready_rx();
+    try iface.receive_at(21, iface.now_us() + 2_000, 3_000);
+    const handover = timer.CC[deadline_cc].raw;
+    microzig.Fixture.advance(handover -% 100);
+    test_frame(&self, &test_unicast);
+    microzig.Fixture.raise(&radio.EVENTS_ADDRESS);
+    try std.testing.expect(timed_fixture_radio());
+    microzig.Fixture.advance(handover);
+    try std.testing.expect(service_test_timer());
+    try std.testing.expectEqual(Phase.stopping, self.phase);
+    microzig.Fixture.advance(handover +% 400);
+    microzig.Fixture.raise(&radio.EVENTS_END);
+    try std.testing.expect(timed_fixture_radio());
+    try std.testing.expectEqual(@as(u8, 20), iface.poll().?.rx.channel);
+    try std.testing.expectEqual(@as(u8, 21), self.listen_channel());
+    try std.testing.expectEqual(Phase.rx, self.phase);
+}
+
+test "enhanced coex: a replaced key prevents a timed hardware launch" {
+    if (!enhanced) return error.SkipZigTest;
+    var self: Radio = undefined;
+    defer owner = null;
+    const iface = try timed_fixture_begin(&self);
+    var keys = fixture_keys(1, 7);
+    try iface.set_mac_keys(&keys);
+    try iface.transmit(&.{
+        .bytes = &secured_frame(1, 1, false),
+        .channel = 18,
+        .tx_at_us = iface.now_us() + 3_000,
+        .csma_ca = false,
+        .max_frame_retries = 0,
+        .security = .assign_counter,
+    });
+    keys.current[0] ^= 0xff;
+    try iface.set_mac_keys(&keys);
+    timed_fixture_grant(&self);
+    const commit = timer.CC[deadline_cc].raw;
+    microzig.Fixture.advance(commit);
+    try std.testing.expect(service_test_timer());
+    microzig.Fixture.advance(commit +% timed_launch_lead_us);
+    const done = iface.poll().?.tx_done;
+    try std.testing.expectEqual(.failed, done.status);
+    try std.testing.expect(done.sent_header == null);
+    try std.testing.expectEqual(@as(usize, 0), microzig.fx.tx_enables);
+}
+
+test "enhanced coex: a key replaced after a timed launch reports the start" {
+    if (!enhanced) return error.SkipZigTest;
+    for ([_]bool{ false, true }) |on_air| {
+        var self: Radio = undefined;
+        defer owner = null;
+        const iface = try timed_fixture_begin(&self);
+        var keys = fixture_keys(1, 7);
+        try iface.set_mac_keys(&keys);
+        const sfd = iface.now_us() + 3_000;
+        try iface.transmit(&.{
+            .bytes = &secured_frame(1, 1, false),
+            .channel = 18,
+            .tx_at_us = sfd,
+            .csma_ca = false,
+            .max_frame_retries = 0,
+            .security = .assign_counter,
+        });
+        timed_fixture_grant(&self);
+        microzig.Fixture.advance(timer.CC[deadline_cc].raw);
+        try std.testing.expect(service_test_timer());
+        keys.current[0] ^= 0xff;
+        try iface.set_mac_keys(&keys);
+        const launch = timer.CC[ack_launch_cc].raw;
+        microzig.fx.timer_step = 0;
+        microzig.Fixture.advance(launch +% 41);
+        microzig.Fixture.raise(&radio.EVENTS_TXREADY);
+        microzig.Fixture.advance(launch +% (phy.timed_txen_to_sfd_us - phy.tx_address_lead_us));
+        microzig.Fixture.raise(&radio.EVENTS_ADDRESS);
+        if (on_air) microzig.Fixture.advance(launch +% phy.timed_txen_to_sfd_us);
+        try std.testing.expect(timed_fixture_radio());
+        if (on_air) try std.testing.expectEqual(sfd, (iface.poll() orelse return error.MissingEvent).tx_started.timestamp_us.?);
+        const done = (iface.poll() orelse return error.MissingEvent).tx_done;
+        try std.testing.expectEqual(.failed, done.status);
+        try std.testing.expect(done.sent_header == null);
+        try std.testing.expect(iface.poll() == null);
+    }
+}
+
+test "enhanced coex: a due window waits for explicit RX and resumes after its frame" {
+    if (!enhanced) return error.SkipZigTest;
+    var self: Radio = undefined;
+    defer owner = null;
+    const iface = try timed_fixture_begin(&self);
+    try iface.receive(25);
+    timed_fixture_grant(&self);
+    microzig.Fixture.dispatch_ready_rx();
+    const start = iface.now_us() + 2_000;
+    try iface.receive_at(24, start, 2_000);
+    microzig.Fixture.advance(timer.CC[deadline_cc].raw);
+    try std.testing.expect(service_test_timer());
+    try std.testing.expectEqual(@as(u8, 25), self.listen_channel());
+    test_frame(&self, &test_unicast);
+    microzig.Fixture.raise(&radio.EVENTS_ADDRESS);
+    microzig.Fixture.advance(microzig.fx.tick +% 300);
+    microzig.Fixture.raise(&radio.EVENTS_END);
+    try std.testing.expect(timed_fixture_radio());
+    try std.testing.expectEqual(@as(u8, 25), iface.poll().?.rx.channel);
+    try std.testing.expectEqual(@as(u8, 24), self.listen_channel());
+    try std.testing.expectEqual(Phase.rx, self.phase);
+}
+
+test "enhanced coex: window registration catches a start crossed during compare setup" {
+    if (!enhanced) return error.SkipZigTest;
+    var self: Radio = undefined;
+    defer owner = null;
+    const iface = try timed_fixture_begin(&self);
+    const start = iface.now_us() + 1_000;
+    microzig.fx.expire_on_compare_arm = self.public_tick +% @as(u32, @truncate(start -% self.public_time));
+    try iface.receive_at(22, start, 2_000);
+    try std.testing.expect(microzig.fx.expire_on_compare_arm == null);
+    timed_fixture_grant(&self);
+    try std.testing.expectEqual(Phase.rx, self.phase);
+    try std.testing.expectEqual(@as(u8, 22), self.listen_channel());
+}
+
+test "enhanced driver: registering a window during END settlement preserves idle RX" {
+    if (!enhanced or coex_enabled) return error.SkipZigTest;
+    var self: Radio = undefined;
+    defer owner = null;
+    const iface = try timed_fixture_begin(&self);
+    try iface.set_rx_on_when_idle(true);
+    try std.testing.expect(self.rx_request == null);
+    microzig.Fixture.dispatch_ready_rx();
+    const start = iface.now_us() + 1_000;
+    test_frame(&self, &test_unicast);
+    microzig.Fixture.raise(&radio.EVENTS_ADDRESS);
+    microzig.Fixture.raise(&radio.EVENTS_END);
+    try iface.receive_at(20, start, 3_000);
+    microzig.Fixture.advance(timer.CC[deadline_cc].raw);
+    try std.testing.expect(service_test_timer());
+    try std.testing.expectEqual(@as(u8, 25), (iface.poll() orelse return error.MissingEvent).rx.channel);
+    try std.testing.expectEqual(@as(u8, 25), self.listen_channel());
+    try std.testing.expectEqual(Phase.rx, self.phase);
+}
+
+test "enhanced coex: timed commitment aborts an incomplete owner retained at a cutoff" {
+    if (!enhanced) return error.SkipZigTest;
+    for ([_]enum { window_submission, window_cutoff, response_cutoff }{ .window_submission, .window_cutoff, .response_cutoff }) |origin| {
+        var self: Radio = undefined;
+        defer owner = null;
+        const iface = try timed_fixture_begin(&self);
+        const window = origin != .response_cutoff;
+        if (window) {
+            try iface.receive_at(20, iface.now_us(), if (origin == .window_submission) 6_000 else 2_000);
+        } else {
+            try iface.receive(25);
+        }
+        timed_fixture_grant(&self);
+        microzig.Fixture.dispatch_ready_rx();
+        const now = iface.now_us();
+        const cutoff = if (window) timer.CC[deadline_cc].raw else microzig.fx.tick +% 1_000;
+        if (!window) {
+            self.poll_response = .{ .channel = 25, .end_deadline = cutoff };
+            self.arm_at(cutoff);
+        }
+        test_frame(&self, &test_unicast);
+        microzig.Fixture.raise(&radio.EVENTS_ADDRESS);
+        try std.testing.expect(timed_fixture_radio());
+        const arms = microzig.fx.rxen_writes;
+        try timed_fixture_request(iface, now + 3_000, false);
+        try std.testing.expectEqual(Phase.rx, self.phase);
+        try std.testing.expectEqual(arms, microzig.fx.rxen_writes);
+        if (origin != .window_submission) {
+            microzig.Fixture.advance(cutoff);
+            try std.testing.expect(service_test_timer());
+            try std.testing.expectEqual(Phase.stopping, self.phase);
+        }
+        const timed = self.waiting_tx() orelse return error.MissingTimedTx;
+        const commit = self.public_tick +% @as(u32, @truncate(self.timed_commit_time(timed) -% self.public_time));
+        microzig.Fixture.advance(commit);
+        try std.testing.expect(service_test_timer());
+        try std.testing.expectEqual(.aborted, (iface.poll() orelse return error.MissingEvent).rx_error);
+        try std.testing.expectEqual(Phase.tx, self.phase);
+        try std.testing.expect(ack_launch.enabled());
+    }
+}
+
+test "enhanced coex: receive retunes after the last frame from an ended window" {
+    if (!enhanced) return error.SkipZigTest;
+    var self: Radio = undefined;
+    defer owner = null;
+    const iface = try timed_fixture_begin(&self);
+    try iface.receive_at(20, iface.now_us(), 2_000);
+    timed_fixture_grant(&self);
+    microzig.Fixture.dispatch_ready_rx();
+    const cutoff = timer.CC[deadline_cc].raw;
+    test_frame(&self, &test_unicast);
+    microzig.Fixture.raise(&radio.EVENTS_ADDRESS);
+    try std.testing.expect(timed_fixture_radio());
+    microzig.Fixture.advance(cutoff);
+    try std.testing.expect(service_test_timer());
+    try std.testing.expectEqual(Phase.stopping, self.phase);
+    try iface.receive(21);
+    try std.testing.expectEqual(@as(u8, 20), self.listen_channel());
+    microzig.Fixture.raise(&radio.EVENTS_END);
+    try std.testing.expect(timed_fixture_radio());
+    try std.testing.expectEqual(@as(u8, 20), (iface.poll() orelse return error.MissingEvent).rx.channel);
+    try std.testing.expectEqual(@as(u8, 21), self.listen_channel());
+    try std.testing.expectEqual(Phase.rx, self.phase);
+}
+
+test "enhanced coex: the last window compare cannot trigger RX housekeeping" {
+    if (!enhanced) return error.SkipZigTest;
+    var self: Radio = undefined;
+    defer owner = null;
+    const iface = try timed_fixture_begin(&self);
+    try iface.receive(25);
+    timed_fixture_grant(&self);
+    microzig.Fixture.dispatch_ready_rx();
+    try iface.receive_at(20, iface.now_us() + 1_000, 1_000);
+    microzig.Fixture.advance(timer.CC[deadline_cc].raw);
+    try std.testing.expect(service_test_timer());
+    const before = microzig.fx.rxen_writes;
+    microzig.Fixture.advance(timer.CC[deadline_cc].raw);
+    try std.testing.expect(service_test_timer());
+    try std.testing.expect(!self.timing_active());
+    try std.testing.expectEqual(before, microzig.fx.rxen_writes);
+    try std.testing.expectEqual(@as(u8, 25), self.listen_channel());
+}
+
+test "enhanced coex: a due blocked window becomes the predecessor of a same-channel successor" {
+    if (!enhanced) return error.SkipZigTest;
+    var self: Radio = undefined;
+    defer owner = null;
+    const iface = try timed_fixture_begin(&self);
+    try iface.receive(25);
+    timed_fixture_grant(&self);
+    microzig.Fixture.dispatch_ready_rx();
+    const start = iface.now_us() + 1_000;
+    try iface.receive_at(20, start, 2_000);
+    microzig.Fixture.advance(timer.CC[deadline_cc].raw);
+    try std.testing.expect(service_test_timer());
+    try iface.receive_at(20, start + 2_000, 2_000);
+    test_frame(&self, &test_unicast);
+    microzig.Fixture.raise(&radio.EVENTS_ADDRESS);
+    microzig.Fixture.raise(&radio.EVENTS_END);
+    try std.testing.expect(timed_fixture_radio());
+    try std.testing.expectEqual(@as(u8, 25), (iface.poll() orelse return error.MissingEvent).rx.channel);
+    try std.testing.expectEqual(@as(u8, 20), self.listen_channel());
+    microzig.Fixture.dispatch_ready_rx();
+    const arms = microzig.fx.rxen_writes;
+    microzig.Fixture.advance(timer.CC[deadline_cc].raw);
+    try std.testing.expect(service_test_timer());
+    try std.testing.expectEqual(arms, microzig.fx.rxen_writes);
+    try std.testing.expectEqual(start + 4_000, self.delivered.window_arm.?.end);
+}
+
+test "enhanced coex: a receive window with a full FIFO reports overrun" {
+    if (!enhanced) return error.SkipZigTest;
+    var self: Radio = undefined;
+    defer owner = null;
+    const iface = try timed_fixture_begin(&self);
+    for (0..event_capacity) |_| self.enqueue(.{ .rx_error = .aborted });
+    try iface.receive_at(20, iface.now_us(), 2_000);
+    timed_fixture_grant(&self);
+    try std.testing.expectEqual(Phase.rx, self.phase);
+    try std.testing.expect(!self.rx_reserved);
+    try std.testing.expectEqual(@as(u32, 1), self.overrun);
+}
+
+fn cross_scheduled_window_cutoff() void {
+    microzig.Fixture.advance(owner.?.delivered.window_cutoff.?);
+}
+
+fn fault_scheduled_window_cutoff() void {
+    cross_scheduled_window_cutoff();
+    microzig.fx.shorts_stuck = true;
+}
+
+test "enhanced driver: window expiry during RX setup skips RXEN" {
+    if (!enhanced or coex_enabled) return error.SkipZigTest;
+    var self: Radio = undefined;
+    defer owner = null;
+    const iface = try timed_fixture_begin(&self);
+    microzig.fx.on_packetptr_install = cross_scheduled_window_cutoff;
+    try iface.receive_at(20, iface.now_us(), 2_000);
+    try std.testing.expect(microzig.fx.on_packetptr_install == null);
+    try std.testing.expectEqual(@as(usize, 0), microzig.fx.rxen_writes);
+    try std.testing.expectEqual(Phase.off, self.phase);
+}
+
+test "enhanced driver: resolve reports a fault retiring a window after phase service" {
+    if (!enhanced or coex_enabled) return error.SkipZigTest;
+    var self: Radio = undefined;
+    defer owner = null;
+    const iface = try timed_fixture_begin(&self);
+    try iface.receive_at(20, iface.now_us(), 2_000);
+    microzig.Fixture.dispatch_ready_rx();
+    // Advance at the housekeeping sample, after the first window service.
+    microzig.fx.on_capture = .{ .number = microzig.fx.capture_count + 5, .call = fault_scheduled_window_cutoff };
+    try std.testing.expect(!self.resolve());
+    try std.testing.expect(microzig.fx.on_capture == null);
+    try std.testing.expect(iface.fault_pending().pending);
+}
+
+test "enhanced coex: a far receive window re-arms CC1 beyond half range" {
+    if (!enhanced) return error.SkipZigTest;
+    var self: Radio = undefined;
+    defer owner = null;
+    const iface = try timed_fixture_begin(&self);
+    microzig.fx.timer_step = 0;
+    const now = iface.now_us();
+    const tick = microzig.fx.tick;
+    const distance = (1 << 31) + 1_000;
+    try iface.receive_at(20, now + distance, 2_000);
+    try std.testing.expectEqual(tick +% ((1 << 31) - 1), timer.CC[deadline_cc].raw);
+    microzig.Fixture.advance(timer.CC[deadline_cc].raw);
+    try std.testing.expect(service_test_timer());
+    try std.testing.expectEqual(Phase.off, self.phase);
+    try std.testing.expectEqual(tick +% distance, timer.CC[deadline_cc].raw);
+    microzig.Fixture.advance(timer.CC[deadline_cc].raw);
+    try std.testing.expect(service_test_timer());
+    timed_fixture_grant(&self);
+    try std.testing.expectEqual(Phase.rx, self.phase);
+    try std.testing.expectEqual(@as(u8, 20), self.listen_channel());
+}
+
+test "enhanced coex: a grant must cover the wait to launch as well as the timed attempt" {
+    if (!enhanced or !coex_enabled) return error.SkipZigTest;
+    var self: Radio = undefined;
+    defer owner = null;
+    const iface = try timed_fixture_begin(&self);
+    try timed_fixture_request(iface, iface.now_us() + 3_000, false);
+    timed_fixture_grant(&self);
+    microzig.fx.timer_step = 0;
+    const commit = timer.CC[deadline_cc].raw;
+    microzig.Fixture.advance(commit);
+    _ = coex_test_margin(&self, self.coex_need(.tx) + timed_launch_lead_us - 1);
+    try std.testing.expect(service_test_timer());
+    try std.testing.expectEqual(.missed, (iface.poll() orelse return error.MissingEvent).tx_done.status);
+    try std.testing.expect(!ack_launch.enabled());
+    try std.testing.expectEqual(@as(usize, 0), microzig.fx.txen_writes);
+}
+
+test "enhanced coex: timed TX seals the payload and authenticates CSL from the requested SFD" {
+    if (!enhanced) return error.SkipZigTest;
+    var self: Radio = undefined;
+    defer owner = null;
+    const iface = try timed_fixture_begin(&self);
+    const extended = [8]u8{ 1, 2, 3, 4, 5, 6, 7, 8 };
+    const keys = fixture_keys(1, 47);
+    try iface.set_mac_keys(&keys);
+    iface.set_extended_address(extended);
+    try iface.set_csl(.{ .period = 20, .peer = .{ .short = 3, .extended = @splat(3) } });
+    const sfd = iface.now_us() + 4_000;
+    try iface.set_csl_sample_time(sfd + 2 * phy.symbol_us + 320);
+    const plain = secured_frame(1, 1, false);
+    var frame: [plain.len + 8]u8 = undefined;
+    frame[0..15].* = plain[0..15].*;
+    frame[1] |= 2;
+    frame[15..23].* = .{ 4, 0x0d, 0, 0, 0, 0, 0x80, 0x3f };
+    frame[23..].* = plain[15..].*;
+    try iface.transmit(&.{
+        .bytes = &frame,
+        .channel = 18,
+        .tx_at_us = sfd,
+        .csma_ca = false,
+        .max_frame_retries = 0,
+        .security = .assign_counter,
+    });
+    timed_fixture_grant(&self);
+    microzig.Fixture.advance(timer.CC[deadline_cc].raw);
+    try std.testing.expect(service_test_timer());
+    try std.testing.expect(std.mem.allEqual(u8, self.packet[24..30], 0));
+    const launch = timer.CC[ack_launch_cc].raw;
+    microzig.Fixture.advance(launch +% 150);
+    const starts = microzig.fx.start_writes;
+    microzig.Fixture.raise(&radio.EVENTS_TXREADY);
+    try std.testing.expect(timed_fixture_radio());
+    try std.testing.expectEqual(starts + 1, microzig.fx.start_writes);
+    try std.testing.expect(self.tx_attempt.crypto_ok);
+    try std.testing.expectEqual(@as(u16, 2), std.mem.readInt(u16, self.packet[18..20], .little));
+    try std.testing.expectEqual(@as(u16, 20), std.mem.readInt(u16, self.packet[20..22], .little));
+    var expected = frame;
+    std.mem.writeInt(u32, expected[10..14], 47, .little);
+    expected[17..21].* = .{ 2, 0, 20, 0 };
+    const key = self.delivered.mac_state.keys.lookup(1).?;
+    try mac.seal(key, .{ .extended = extended, .counter = 47, .level = 5 }, expected[0..23], frame[23..25], expected[23..25], expected[25..29], false);
+    try std.testing.expectEqualSlices(u8, &expected, self.packet[1..30]);
+    microzig.Fixture.advance(launch +% (phy.timed_txen_to_sfd_us - phy.tx_address_lead_us));
+    microzig.Fixture.raise(&radio.EVENTS_ADDRESS);
+    microzig.Fixture.advance(launch +% 1_500);
+    microzig.Fixture.raise(&radio.EVENTS_PHYEND);
+    try std.testing.expect(timed_fixture_radio());
+    try std.testing.expectEqual(sfd, (iface.poll() orelse return error.MissingEvent).tx_started.timestamp_us.?);
+    const done = (iface.poll() orelse return error.MissingEvent).tx_done;
+    try std.testing.expectEqual(.sent, done.status);
+    try std.testing.expectEqualSlices(u8, expected[0..23], done.sent_header.?);
+}
+
+test "enhanced driver: a timed launch withholds a secured ACK that cannot fit" {
+    if (!enhanced or coex_enabled) return error.SkipZigTest;
+    for ([_]bool{ false, true }) |fits| {
+        var self: Radio = undefined;
+        defer owner = null;
+        const iface = try timed_fixture_begin(&self);
+        try iface.set_mac_keys(&fixture_keys(1, 19));
+        try iface.receive(25);
+        microzig.Fixture.dispatch_ready_rx();
+        const end_us = iface.now_us() + 100;
+        try timed_fixture_request(iface, end_us + if (fits) @as(u64, 3_000) else 1_500, false);
+        test_frame(&self, &secured_frame(1, 7, true));
+        microzig.Fixture.raise(&radio.EVENTS_ADDRESS);
+        const end = self.public_tick +% @as(u32, @truncate(end_us -% self.public_time));
+        microzig.Fixture.advance(end);
+        // The actual short secured ACK would fit either reservation.
+        try std.testing.expect(self.ack_fits_waiting_tx(end, 19));
+        microzig.Fixture.raise(&radio.EVENTS_END);
+        try std.testing.expect(timed_fixture_radio());
+        const key = self.delivered.mac_state.keys.lookup(1).?;
+        if (fits) {
+            try std.testing.expectEqual(Phase.auto_ack, self.phase);
+            try std.testing.expectEqual(@as(u32, 20), key.next);
+        } else {
+            try std.testing.expectEqual(@as(u32, 19), key.next);
+            try std.testing.expect(!ack_launch.enabled());
+            try std.testing.expect(self.enhanced_timing().min_ack_arm_margin_us == null);
+            try std.testing.expect(!(iface.poll() orelse return error.MissingEvent).rx.ack_sent);
+        }
+    }
+}
+
+test "enhanced coex: a timed launch suppresses an extension for an ACK that cannot fit" {
+    if (!enhanced or !coex_enabled) return error.SkipZigTest;
+    for ([_]bool{ false, true }) |fits| {
+        var self: Radio = undefined;
+        defer owner = null;
+        const iface = try timed_fixture_begin(&self);
+        try iface.set_mac_keys(&fixture_keys(1, 19));
+        try iface.receive(25);
+        timed_fixture_grant(&self);
+        microzig.Fixture.dispatch_ready_rx();
+        const end_us = iface.now_us() + 1_000;
+        const end = self.public_tick +% @as(u32, @truncate(end_us -% self.public_time));
+        try timed_fixture_request(iface, end_us + if (fits) @as(u64, 4_000) else 800, false);
+        _ = coex_test_margin(&self, (end -% microzig.fx.tick) + coex.mask_max_us + 125);
+        test_frame(&self, &secured_frame(1, 7, true));
+        microzig.Fixture.raise(&radio.EVENTS_ADDRESS);
+        microzig.Fixture.advance(end);
+        microzig.Fixture.raise(&radio.EVENTS_END);
+        try std.testing.expect(timed_fixture_radio());
+        const response = self.coexistence().response.callback_action;
+        if (fits) {
+            try std.testing.expectEqual(sdc.MPSL_TIMESLOT_SIGNAL_ACTION_EXTEND, response);
+        } else {
+            try std.testing.expectEqual(sdc.MPSL_TIMESLOT_SIGNAL_ACTION_NONE, response);
+            _ = coex_test_margin(&self, 20_000);
+            try std.testing.expect(!(iface.poll() orelse return error.MissingEvent).rx.ack_sent);
+        }
+    }
+}
+
+test "enhanced coex: timed and untimed TX restore the idle policy suspended by sleep" {
+    if (!enhanced) return error.SkipZigTest;
+    for ([_]bool{ false, true }) |timed| {
+        if (coex_enabled and !timed) continue;
+        var self: Radio = undefined;
+        defer owner = null;
+        const iface = try timed_fixture_begin(&self);
+        try iface.set_rx_on_when_idle(true);
+        if (coex_enabled) timed_fixture_grant(&self);
+        try std.testing.expectEqual(Phase.rx, self.phase);
+        try iface.sleep();
+        try std.testing.expectEqual(Phase.off, self.phase);
+        if (coex_enabled) {
+            try std.testing.expectEqual(sdc.MPSL_TIMESLOT_SIGNAL_ACTION_END, fake_end_slot());
+            _ = sdc.signal(sdc.MPSL_TIMESLOT_SIGNAL_SESSION_IDLE);
+            coex_service();
+        }
+        try iface.transmit(&.{
+            .bytes = &test_unicast,
+            .channel = 18,
+            .tx_at_us = if (timed) iface.now_us() + 4_000 else null,
+            .csma_ca = false,
+            .max_frame_retries = 0,
+        });
+        if (timed) {
+            try std.testing.expectEqual(Phase.off, self.phase);
+            timed_fixture_grant(&self);
+            microzig.Fixture.advance(timer.CC[deadline_cc].raw);
+            try std.testing.expect(service_test_timer());
+            microzig.Fixture.advance(timer.CC[ack_launch_cc].raw);
+        }
+        if (coex_enabled) {
+            try std.testing.expectEqual(Phase.tx, self.phase);
+            try std.testing.expectEqual(sdc.MPSL_TIMESLOT_SIGNAL_ACTION_END, fake_end_slot());
+            try std.testing.expectEqual(.aborted, (iface.poll() orelse return error.MissingEvent).tx_done.status);
+            try std.testing.expectEqual(.receive, iface.state());
+            continue;
+        }
+        try fixture_launch_tx();
+        try fixture_finish_tx();
+        try std.testing.expectEqual(Phase.rx, self.phase);
+        try std.testing.expectEqual(@as(u8, 25), self.listen_channel());
+    }
+}
+
+test "enhanced coex: the idle policy can start and stop RX while timed TX waits" {
+    if (!enhanced) return error.SkipZigTest;
+    var self: Radio = undefined;
+    defer owner = null;
+    const iface = try timed_fixture_begin(&self);
+    try timed_fixture_request(iface, iface.now_us() + 10_000, false);
+    try iface.set_rx_on_when_idle(true);
+    if (coex_enabled) {
+        coex_service();
+        fake_start_slot();
+        _ = coex_test_margin(&self, 20_000);
+    }
+    try std.testing.expectEqual(Phase.rx, self.phase);
+    try std.testing.expect(self.waiting_tx() != null);
+    try iface.set_rx_on_when_idle(false);
+    _ = iface.now_us();
+    try std.testing.expectEqual(Phase.off, self.phase);
+    try std.testing.expect(self.waiting_tx() != null);
+}
+
+fn cross_revoked_timed_launch() void {
+    microzig.Fixture.advance(timer.CC[ack_launch_cc].raw);
+}
+
+test "enhanced driver: sleep suspends idle RX even before registering a future window" {
+    if (!enhanced or coex_enabled) return error.SkipZigTest;
+    var self: Radio = undefined;
+    defer owner = null;
+    const iface = try timed_fixture_begin(&self);
+    try iface.set_rx_on_when_idle(true);
+    try iface.sleep();
+    try iface.receive_at(20, iface.now_us() + 1_000, 2_000);
+    microzig.Fixture.advance(timer.CC[deadline_cc].raw);
+    try std.testing.expect(service_test_timer());
+    try std.testing.expectEqual(Phase.rx, self.phase);
+    try std.testing.expectEqual(@as(u8, 20), self.listen_channel());
+    microzig.Fixture.advance(timer.CC[deadline_cc].raw);
+    try std.testing.expect(service_test_timer());
+    try std.testing.expectEqual(Phase.off, self.phase);
+    try iface.set_rx_on_when_idle(true);
+    try std.testing.expectEqual(Phase.rx, self.phase);
+    try std.testing.expectEqual(@as(u8, 25), self.listen_channel());
+}
+
+test "enhanced driver: a cancelled timed route cannot issue TXEN" {
+    if (!enhanced or coex_enabled) return error.SkipZigTest;
+    var self: Radio = undefined;
+    defer owner = null;
+    const iface = try timed_fixture_begin(&self);
+    try timed_fixture_request(iface, iface.now_us() + 3_000, false);
+    microzig.Fixture.advance(timer.CC[deadline_cc].raw);
+    try std.testing.expect(service_test_timer());
+    try std.testing.expect(ack_launch.enabled());
+    microzig.fx.after_shorts_write = cross_revoked_timed_launch;
+    try iface.sleep();
+    try std.testing.expect(microzig.fx.after_shorts_write == null);
+    try std.testing.expectEqual(@as(usize, 0), microzig.fx.txen_writes);
+    try std.testing.expect(!ack_launch.enabled());
+    try std.testing.expectEqual(.aborted, (iface.poll() orelse return error.MissingEvent).tx_done.status);
+}
+
+test "enhanced coex: timed TX start survives a stop or an IRQ with TXREADY and DISABLED latched" {
+    if (!enhanced) return error.SkipZigTest;
+    for ([_]bool{ false, true }) |stop| {
+        var self: Radio = undefined;
+        defer owner = null;
+        const iface = try timed_fixture_begin(&self);
+        const sfd = iface.now_us() + 3_000;
+        try timed_fixture_request(iface, sfd, false);
+        timed_fixture_grant(&self);
+        microzig.Fixture.advance(timer.CC[deadline_cc].raw);
+        try std.testing.expect(service_test_timer());
+        const launch = timer.CC[ack_launch_cc].raw;
+        microzig.Fixture.advance(launch +% 41);
+        microzig.Fixture.raise(&radio.EVENTS_TXREADY);
+        microzig.Fixture.advance(launch +% (phy.timed_txen_to_sfd_us - phy.tx_address_lead_us));
+        microzig.Fixture.raise(&radio.EVENTS_ADDRESS);
+        microzig.Fixture.advance(launch +% 1_000);
+        microzig.Fixture.raise(&radio.EVENTS_PHYEND);
+        if (stop) try iface.sleep() else try std.testing.expect(timed_fixture_radio());
+        try std.testing.expectEqual(sfd, (iface.poll() orelse return error.MissingEvent).tx_started.timestamp_us.?);
+        try std.testing.expectEqual(if (stop) Interface.TxStatus.aborted else .sent, (iface.poll() orelse return error.MissingEvent).tx_done.status);
+        try std.testing.expectEqual(@as(usize, 1), microzig.fx.start_writes);
+    }
+}
+
+test "enhanced coex: a timed miss applies receive-after on the requested TX channel" {
+    if (!enhanced) return error.SkipZigTest;
+    var self: Radio = undefined;
+    defer owner = null;
+    const iface = try timed_fixture_begin(&self);
+    try iface.receive(25);
+    timed_fixture_grant(&self);
+    microzig.Fixture.dispatch_ready_rx();
+    try iface.transmit(&.{
+        .bytes = &test_unicast,
+        .channel = 18,
+        .tx_at_us = iface.now_us(),
+        .csma_ca = false,
+        .max_frame_retries = 0,
+        .receive_after = true,
+    });
+    try std.testing.expectEqual(.missed, (iface.poll() orelse return error.MissingEvent).tx_done.status);
+    try std.testing.expectEqual(@as(u8, 18), self.listen_channel());
+    try std.testing.expectEqual(channel_frequency(18), radio.FREQUENCY.read().FREQUENCY);
+}
+
+test "enhanced driver: removing and reinstalling identical key bytes invalidates old seals" {
+    if (!enhanced or coex_enabled) return error.SkipZigTest;
+    var self: Radio = undefined;
+    defer owner = null;
+    const iface = try init_test_radio(&self);
+    var keys = fixture_keys(1, 5);
+    try iface.set_mac_keys(&keys);
+    var frame = secured_frame(1, 1, false);
+    try fixture_spend_tx(&self, iface, &frame, .assign_counter, 5);
+    var removed = keys;
+    removed.index = 0;
+    try iface.set_mac_keys(&removed);
+    keys.frame_counter = 19;
+    try iface.set_mac_keys(&keys);
+    try fixture_spend_tx(&self, iface, &frame, .keep_counter, 19);
+}
+
+test "enhanced driver: changing CSL or a later header IE takes a fresh TX counter" {
+    if (!enhanced or coex_enabled) return error.SkipZigTest;
+    for ([_]usize{ 17, 23 }) |changed| {
+        var self: Radio = undefined;
+        defer owner = null;
+        const iface = try init_test_radio(&self);
+        try iface.set_mac_keys(&fixture_keys(1, 5));
+        try iface.set_csl(.{ .period = 20, .peer = .{ .short = 3, .extended = @splat(3) } });
+        const plain = secured_frame(1, 1, false);
+        var frame: [plain.len + 11]u8 = undefined;
+        frame[0..15].* = plain[0..15].*;
+        frame[1] |= 2;
+        frame[15..26].* = .{ 4, 0x0d, 0, 0, 0, 0, 0x81, 0x0d, 0xa5, 0x80, 0x3f };
+        frame[26..].* = plain[15..].*;
+        try fixture_spend_tx(&self, iface, &frame, .keep_counter, 5);
+        // The initial miss must populate the CSL IE in the reported header.
+        try std.testing.expectEqual(@as(u16, 20), std.mem.readInt(u16, frame[19..21], .little));
+        frame[changed] ^= 1;
+        try fixture_spend_tx(&self, iface, &frame, .keep_counter, 6);
+    }
+}
+
+test "enhanced driver: a resend still matches the seal at the oldest ring entry" {
+    if (!enhanced or coex_enabled) return error.SkipZigTest;
+    var self: Radio = undefined;
+    defer owner = null;
+    const iface = try init_test_radio(&self);
+    try iface.set_mac_keys(&fixture_keys(1, 5));
+    var frame = secured_frame(1, 1, false);
+    try fixture_spend_tx(&self, iface, &frame, .assign_counter, 5);
+    const sealed = self.packet[1..22].*;
+    for (6..13) |counter| {
+        var other = secured_frame(1, @intCast(counter), false);
+        try fixture_spend_tx(&self, iface, &other, .assign_counter, @intCast(counter));
+    }
+    try iface.transmit(&.{
+        .bytes = &frame,
+        .channel = 18,
+        .csma_ca = false,
+        .max_frame_retries = 0,
+        .security = .keep_counter,
+    });
+    try fixture_launch_tx();
+    try std.testing.expectEqualSlices(u8, &sealed, self.packet[1..22]);
+    try fixture_finish_tx();
+    _ = (iface.poll() orelse return error.MissingEvent).tx_started;
+    const done = (iface.poll() orelse return error.MissingEvent).tx_done;
+    try std.testing.expectEqual(.sent, done.status);
+    try std.testing.expect(done.sent_header == null);
+    try std.testing.expectEqual(@as(u32, 13), self.delivered.mac_state.keys.lookup(1).?.next);
 }

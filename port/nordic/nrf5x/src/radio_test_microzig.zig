@@ -5,12 +5,12 @@ const std = @import("std");
 pub const config = .{ .chip_name = "nrf52840" };
 const coex = @import("radio_test_options").coex;
 const mpsl = @import("fake_mpsl");
-pub const options = .{ .hal = .{ .ieee802154 = true, .ble = coex } };
-pub const drivers = struct {
-    pub const base = struct {
-        pub const IEEE802154_Radio = @import("radio_interface");
-    };
-};
+pub const options = .{ .hal = .{
+    .ieee802154 = true,
+    .ieee802154_enhanced = @import("radio_test_options").enhanced,
+    .ble = coex,
+} };
+pub const drivers = @import("radio_drivers");
 
 pub const chip = struct {
     pub const types = @import("registers").types;
@@ -348,6 +348,7 @@ pub const Fixture = struct {
     shortcut_disable_pending: bool = false,
     before_deadline_compare_write: ?*const fn () void = null,
     expire_on_compare_arm: ?u32 = null,
+    expire_on_launch_arm: ?u32 = null,
     tick_on_ack_compare_arm: ?u32 = null,
     capture_count: usize = 0,
     on_capture: ?struct { number: usize, call: *const fn () void } = null,
@@ -356,6 +357,7 @@ pub const Fixture = struct {
     jump_tick: u32 = 0,
     timer_stops: usize = 0,
     start: usize = 0,
+    start_writes: usize = 0,
     rx_enables: usize = 0,
     tx_enables: usize = 0,
     rxen_writes: usize = 0,
@@ -579,6 +581,7 @@ pub const Fixture = struct {
                 fx.ppi_stopped_at = fx.tick;
                 radio.TASKS_DISABLE.write_raw(1);
             }
+            if (route.task == @intFromPtr(&radio.TASKS_RXEN)) radio.TASKS_RXEN.write_raw(1);
         }
     }
 
@@ -822,6 +825,7 @@ pub const Fixture = struct {
             }
         }
         if (address == @intFromPtr(&radio.TASKS_START)) {
+            fx.start_writes += 1;
             switch (hardware_state()) {
                 .TxIdle => {
                     fx.tx_starts += 1;
@@ -862,6 +866,10 @@ pub const Fixture = struct {
                 fx.tick_on_ack_compare_arm = null;
                 advance(tick);
             }
+        }
+        if (address == @intFromPtr(&timer.CC[0]) and fx.expire_on_launch_arm == value) {
+            fx.expire_on_launch_arm = null;
+            Fixture.advance(value);
         }
         if (address == @intFromPtr(&timer.CC[1]) and fx.expire_on_compare_arm == value) {
             fx.expire_on_compare_arm = null;

@@ -31,6 +31,7 @@ declare -Ar excluded=(
     ["^xiao_nrf52840_sense_ieee802154_sniffer$"]='IEEE 802.15.4 USB sniffer example'
     ["^xiao_nrf52840_sense_selftest_ieee802154$"]='IEEE 802.15.4 radio self-test'
     ["^xiao_nrf52840_sense_selftest_ieee802154_passive$"]='IEEE 802.15.4 passive radio self-test'
+    ["^xiao_nrf52840_sense_selftest_ieee802154_enhanced$"]='IEEE 802.15.4 enhanced MAC self-test'
     ["^xiao_nrf52840_sense_selftest_p256$"]='BLE P-256 crypto self-test'
     ["^xiao_nrf52840_sense_selftest_ble$"]='nRF BLE bring-up self-test'
     ["^xiao_nrf52840_sense_selftest_ble_gate$"]='nRF BLE pairing gate'
