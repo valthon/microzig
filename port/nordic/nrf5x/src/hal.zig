@@ -8,6 +8,7 @@ pub const ble = if (microzig.options.hal.ble) @import("hal/radio/ble.zig") else 
 
 pub const clocks = @import("hal/clocks.zig");
 pub const compatibility = @import("hal/compatibility.zig");
+pub const ecb = @import("hal/ecb.zig");
 pub const gpio = @import("hal/gpio.zig");
 pub const gpiote = @import("hal/gpiote.zig");
 pub const i2c = @import("hal/i2c.zig");
@@ -66,6 +67,8 @@ comptime {
 pub const HAL_Options = struct {
     /// Reserve the nRF52840 RADIO and TIMER3 interrupt vectors for the radio driver.
     ieee802154: bool = false,
+    /// Include enhanced IEEE 802.15.4 MAC support when the radio is enabled.
+    ieee802154_enhanced: bool = false,
     /// Enable BLE on a target derived with `with_ble`.
     /// Priority 0 belongs to MPSL. With both radios enabled, priority 1 belongs to TIMER3.
     ble: bool = false,
@@ -1397,6 +1400,7 @@ fn check_twi_mode_switch(comptime action: enum { apply, reset }) !void {
 test "hal tests" {
     _ = @import("usb_tests.zig");
     _ = clocks;
+    _ = ecb;
     _ = gpio;
     _ = i2c;
     _ = i2cdma;

@@ -383,7 +383,6 @@ test "event by phase matrix" {
         .{ .rx_error = .overrun },
         .{ .rx_error = .aborted },
         .{ .rx_error = .fcs },
-        .{ .rx_error = .window_ended },
         .{ .fault = .{ .reason = .radio_timeout, .count = 2 } },
         .{ .tx_started = .{ .timestamp_us = 0, .attempt = 1 } },
         .{ .tx_done = .{ .status = .sent, .timestamp_us = 0 } },

@@ -20,6 +20,8 @@ const Fake = struct {
     rx_bytes: [Radio.max_frame_len]u8 = undefined,
     tx_bytes: [Radio.max_frame_len]u8 = undefined,
     tx_len: usize = 0,
+    receive_after_supported: bool = false,
+    receive_after_requested: bool = false,
     scan_duration: u32 = 0,
     other_count: usize = 0,
     starts: [2]Radio.TxStarted = undefined,
@@ -42,8 +44,8 @@ const Fake = struct {
         return @ptrCast(@alignCast(ptr));
     }
 
-    fn capabilities(_: *anyopaque) Radio.Capabilities {
-        return .{ .energy_scan = true };
+    fn capabilities(ptr: *anyopaque) Radio.Capabilities {
+        return .{ .energy_scan = true, .receive_after_transmit = get(ptr).receive_after_supported };
     }
 
     fn now_us(ptr: *anyopaque) u64 {
@@ -87,6 +89,7 @@ const Fake = struct {
         if (!self.enabled) return error.InvalidState;
         try self.submit(.tx_done);
         self.tx_len = request.bytes.len;
+        self.receive_after_requested = request.receive_after;
         @memcpy(self.tx_bytes[0..self.tx_len], request.bytes);
         if (self.software_ack_reply) |*reply| {
             // The fake begins its turnaround at TX completion independently
@@ -595,4 +598,21 @@ test "software ACK fallback receives on the TX channel before a delayed drain" {
         try std.testing.expectEqual(@as(u8, 11), fake.channel);
         try std.testing.expect(radio.poll() == null);
     }
+}
+
+test "receive after transmit requires capability in both submission paths" {
+    var fake: Fake = .{
+        .enabled = true,
+        .after_submit = &.{.{ .tx_done = .{ .status = .sent, .timestamp_us = 9 } }},
+    };
+    const radio = fake.radio();
+    const request: Radio.TxRequest = .{ .bytes = &.{ 1, 2, 3 }, .channel = 25, .receive_after = true };
+    try std.testing.expectError(error.Unsupported, radio.transmit(&request));
+    try std.testing.expectError(error.Unsupported, radio.transmit_blocking(&request, 10, null));
+    try std.testing.expectEqual(@as(usize, 0), fake.tx_len);
+    try std.testing.expect(radio.poll() == null);
+
+    fake.receive_after_supported = true;
+    try std.testing.expectEqual(Radio.TxStatus.sent, (try radio.transmit_blocking(&request, 10, null)).status);
+    try std.testing.expect(fake.receive_after_requested);
 }

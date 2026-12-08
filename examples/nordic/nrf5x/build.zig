@@ -8,6 +8,7 @@ const MicroBuild = microzig.MicroBuild(.{
 pub fn build(b: *std.Build) void {
     const optimize = b.standardOptimizeOption(.{});
     const coex_154_only = b.option(bool, "coex-154-only", "Build the coexistence traffic workload with only IEEE 802.15.4") orelse false;
+    const enhanced_selftest_ble = b.option(bool, "enhanced-selftest-ble", "Enable BLE in the enhanced 802.15.4 self-test") orelse false;
     const maybe_example = b.option([]const u8, "example", "only build matching examples");
 
     const radio_interface = b.createModule(.{
@@ -129,6 +130,12 @@ pub fn build(b: *std.Build) void {
         .{ .target = xiao_nrf52840_sense, .name = "xiao_nrf52840_sense_ieee802154_sniffer", .file = "src/ieee802154_sniffer.zig" },
         .{ .target = xiao_nrf52840_sense, .name = "xiao_nrf52840_sense_selftest_ieee802154", .file = "src/selftest/ieee802154.zig" },
         .{ .target = xiao_nrf52840_sense, .name = "xiao_nrf52840_sense_selftest_ieee802154_passive", .file = "src/selftest/ieee802154_passive.zig" },
+        .{
+            .target = xiao_nrf52840_sense,
+            .name = "xiao_nrf52840_sense_selftest_ieee802154_enhanced",
+            .file = "src/selftest/ieee802154_enhanced.zig",
+            .with_ble = enhanced_selftest_ble,
+        },
         .{ .target = xiao_nrf52840_sense, .name = "xiao_nrf52840_sense_selftest_p256", .file = "src/selftest/p256.zig" },
         .{ .target = xiao_nrf52840_sense, .name = "xiao_nrf52840_sense_selftest_ble", .file = "src/selftest/ble.zig", .with_ble = true },
         .{ .target = xiao_nrf52840_sense, .name = "xiao_nrf52840_sense_coex", .file = "src/coex.zig", .with_ble = true },
@@ -162,6 +169,11 @@ pub fn build(b: *std.Build) void {
             const options = b.addOptions();
             options.addOption(bool, "ieee802154_only", coex_154_only);
             fw.exe.root_module.addOptions("coex_options", options);
+        }
+        if (std.mem.eql(u8, example.file, "src/selftest/ieee802154_enhanced.zig")) {
+            const options = b.addOptions();
+            options.addOption(bool, "ble", enhanced_selftest_ble);
+            fw.exe.root_module.addOptions("enhanced_options", options);
         }
         if (std.mem.endsWith(u8, example.name, "kv_store_reset")) {
             fw.exe.root_module.addImport("kv_store_reset_workload", b.createModule(.{

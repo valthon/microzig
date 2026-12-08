@@ -45,6 +45,14 @@ pub const Table = struct {
         };
     }
 
+    pub fn contains(self: *const Table, address: ?@import("microzig").drivers.base.IEEE802154_Radio.Address) bool {
+        if (!self.enabled) return false;
+        return switch (address orelse return false) {
+            .short => |short| find(&self.short, short) != null,
+            .extended => |extended| find(&self.extended, extended) != null,
+        };
+    }
+
     pub fn frame_pending(self: *const Table, h: header.Header, bytes: []const u8) bool {
         if (!h.possible_data_request(bytes)) return false;
         if (!self.enabled) return true;
