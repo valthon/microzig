@@ -294,7 +294,6 @@ fn drain(self: *Sniffer, now_us: u64) void {
                 self.totals.received +|= 1;
                 self.drop_frame();
             },
-            .window_ended => {},
         },
         .fault => |fault| self.note_fault(fault.count, now_us),
         else => {},

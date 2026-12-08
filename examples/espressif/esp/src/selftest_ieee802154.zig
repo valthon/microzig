@@ -189,7 +189,7 @@ pub fn main() void {
                 .no_ack => results.peer_no_ack += 1,
                 .channel_access_failure => results.peer_busy += 1,
                 .sent => {},
-                .failed, .aborted => results.peer_errors += 1,
+                .failed, .aborted, .missed => results.peer_errors += 1,
             }
             std.log.info("TX seq={d} ack_request={} cca={} {s} attempts={d}", .{ case.seq, case.ack, case.cca, tx_name(value), attempts });
         } else |err| {
@@ -271,6 +271,7 @@ fn tx_name(result: Interface.TxStatus) []const u8 {
         .no_ack => "NO_ACK",
         .channel_access_failure => "CCA_BUSY",
         .failed => "FAILED",
+        .missed => "MISSED",
         .aborted => "ABORTED",
     };
 }

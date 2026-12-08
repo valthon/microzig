@@ -6708,11 +6708,11 @@ test "an owner's abort without its slot at a Mode stop faults and counts" {
     microzig.Fixture.raise(&radio.EVENTS_ADDRESS);
     try std.testing.expect(service_test_radio());
     // Break the invariant: an event takes the owner's slot.
-    self.enqueue(.{ .rx_error = .window_ended });
+    self.enqueue(.{ .rx_error = .fcs });
     try iface.sleep();
     try std.testing.expectEqual(Interface.Fault{ .reason = .event_reservation }, iface.poll().?.fault);
     for (0..event_capacity - 1) |_| try std.testing.expectEqual(Interface.RxError.aborted, iface.poll().?.rx_error);
-    try std.testing.expectEqual(Interface.RxError.window_ended, iface.poll().?.rx_error);
+    try std.testing.expectEqual(Interface.RxError.fcs, iface.poll().?.rx_error);
     try expect_overrun(iface);
     try std.testing.expect(iface.poll() == null);
 }
@@ -6729,7 +6729,7 @@ test "poll retirement fault keeps the FIFO head in both poll modes" {
                 _ = seed_test_backoff(&self);
             }
             const fifo_count: usize = if (origin == .backoff) event_capacity - 2 else event_capacity;
-            self.enqueue(.{ .rx_error = .window_ended });
+            self.enqueue(.{ .rx_error = .fcs });
             for (1..fifo_count) |_| self.enqueue(.{ .rx_error = .aborted });
             switch (origin) {
                 .ordinary => try iface.receive(25),
@@ -6757,7 +6757,7 @@ test "poll retirement fault keeps the FIFO head in both poll modes" {
             try writes.expect_delta(0, 0);
             try std.testing.expectEqual(read_index, self.read_index);
             try std.testing.expectEqual(fifo_count + @intFromBool(origin == .backoff), self.queued);
-            try std.testing.expectEqual(Interface.RxError.window_ended, iface.poll().?.rx_error);
+            try std.testing.expectEqual(Interface.RxError.fcs, iface.poll().?.rx_error);
             for (1..fifo_count) |_| try std.testing.expectEqual(Interface.RxError.aborted, iface.poll().?.rx_error);
             try expect_overrun(iface);
             if (origin == .backoff) try expect_aborted_operation(iface, .tx);
@@ -6778,7 +6778,7 @@ test "poll retains FIFO head when replacement setup crosses a deadline and retir
             defer owner = null;
             const iface = try init_test_radio(&self);
             const count: usize = if (backoff) event_capacity - 2 else event_capacity;
-            self.enqueue(.{ .rx_error = .window_ended });
+            self.enqueue(.{ .rx_error = .fcs });
             for (1..count) |_| self.enqueue(.{ .rx_error = .aborted });
             if (backoff) {
                 try iface.set_rx_on_when_idle(true);
@@ -6802,7 +6802,7 @@ test "poll retains FIFO head when replacement setup crosses a deadline and retir
             if (mode == .preserve_fault) try std.testing.expect(event == null);
             const fault = if (mode == .preserve_fault) iface.poll().? else event.?;
             try std.testing.expectEqual(Interface.Fault{ .reason = .producer_revocation }, fault.fault);
-            try std.testing.expectEqual(Interface.RxError.window_ended, iface.poll().?.rx_error);
+            try std.testing.expectEqual(Interface.RxError.fcs, iface.poll().?.rx_error);
             for (1..count) |_| try std.testing.expectEqual(Interface.RxError.aborted, iface.poll().?.rx_error);
             try expect_overrun(iface);
             if (backoff) try expect_aborted_operation(iface, .tx);
@@ -11271,7 +11271,7 @@ test "an owned frame without its reserved slot faults and counts the lost abort"
     microzig.Fixture.raise(&radio.EVENTS_ADDRESS);
     try std.testing.expect(service_test_radio());
     // Break the invariant: an event takes the owner's slot.
-    self.enqueue(.{ .rx_error = .window_ended });
+    self.enqueue(.{ .rx_error = .fcs });
     try std.testing.expectEqual(event_capacity, self.queued);
     microzig.Fixture.advance(microzig.fx.tick + 400);
     microzig.Fixture.raise(&radio.EVENTS_END);
@@ -11280,7 +11280,7 @@ test "an owned frame without its reserved slot faults and counts the lost abort"
     // Both detections fault: the frame at accept and its abort at enqueue.
     try std.testing.expectEqual(Interface.Fault{ .reason = .event_reservation, .count = 2 }, iface.poll().?.fault);
     for (0..event_capacity - 1) |_| try std.testing.expectEqual(Interface.RxError.aborted, iface.poll().?.rx_error);
-    try std.testing.expectEqual(Interface.RxError.window_ended, iface.poll().?.rx_error);
+    try std.testing.expectEqual(Interface.RxError.fcs, iface.poll().?.rx_error);
     try std.testing.expectEqual(Interface.RxError.overrun, iface.poll().?.rx_error);
     try std.testing.expect(iface.poll() == null);
 }

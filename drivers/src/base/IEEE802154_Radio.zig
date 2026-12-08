@@ -25,7 +25,7 @@
 //! - end device / router / coordinator: addressing, auto-ACK, source match + frame pending,
 //!   `set_pan_coordinator` (accept frames without a destination address), CSMA, energy scan;
 //! - Thread CSL: timed TX/RX (`transmit_timing`, `receive_timing`).
-//!   Enhanced ACK and TX security capability bits are reserved for future contracts.
+//!   Enhanced ACK and TX security offload support the Thread MAC.
 //! - sniffer: `set_promiscuous(true)` (no filtering, no ACKs), `set_deliver_bad_fcs(true)`,
 //!   `RxFrame.fcs` and `fcs_ok`, `timestamp_us`, per-frame `rssi`/`lqi`, `receive(channel)` to hop;
 //! - RCP: all of the above, unchanged; the Spinel framing is a separate library.
@@ -66,11 +66,12 @@ pub const Capabilities = packed struct(u16) {
     sleep_to_tx: bool = false,
     /// `set_rx_on_when_idle` is honoured.
     rx_on_when_idle: bool = false,
-    /// Reserved for IEEE 802.15.4-2015 enhanced ACKs. Leave false until
-    /// the first implementation defines the interface contract.
+    /// Filter, deliver and ACK version-2 frames, and match enhanced ACKs on TX.
+    /// Secured replies require transmit_security and use the received level and
+    /// key index. Deliver unACKed if the key ID mode is not 1, the level is
+    /// encryption-only, the key is unknown or mute, or its counter is exhausted.
     enhanced_ack: bool = false,
-    /// Reserved for TX security offload. Leave false until the first
-    /// implementation defines the interface contract.
+    /// Supports TxRequest.security and shares each key counter with secured ACKs.
     transmit_security: bool = false,
     /// `TxRequest.tx_at_us` is honoured.
     transmit_timing: bool = false,
@@ -80,7 +81,11 @@ pub const Capabilities = packed struct(u16) {
     src_match: bool = false,
     /// `set_deliver_bad_fcs(true)` delivers frames whose FCS failed.
     bad_fcs_delivery: bool = false,
-    _reserved: u4 = 0,
+    /// A second short destination address can be configured.
+    alternate_short_address: bool = false,
+    /// `TxRequest.receive_after` is honoured.
+    receive_after_transmit: bool = false,
+    _reserved: u2 = 0,
 };
 
 pub const AddressKind = enum { short, extended };
@@ -110,10 +115,22 @@ pub const RxFrame = struct {
     ack_sent: bool = false,
     /// That ACK had the frame-pending bit set.
     acked_with_frame_pending: bool = false,
+    /// Securing an ACK spent this counter of this key, even if ack_sent is false.
+    ack_security: ?struct { frame_counter: u32, key_index: u8 } = null,
+};
+
+pub const TxSecurity = enum {
+    /// Add no security. The frame has none or is already secured.
+    none,
+    /// The driver writes the frame counter, then encrypts.
+    assign_counter,
+    /// Resend with this counter if a prior TX seal matches the key and plaintext.
+    /// Otherwise write a fresh counter and encrypt as for assign_counter.
+    keep_counter,
 };
 
 pub const TxRequest = struct {
-    /// MAC frame without FCS. The driver consumes or copies it before returning.
+    /// MAC frame without FCS. Keep it unchanged until transmit returns, having consumed or copied it.
     /// This may alias frame bytes from the last poll if submitted before polling again.
     bytes: []const u8,
     channel: u8,
@@ -124,10 +141,27 @@ pub const TxRequest = struct {
     max_csma_backoffs: u8 = 4,
     /// Retransmissions after a missing ACK (0 = one attempt).
     max_frame_retries: u8 = 3,
-    /// Start TX so the end of SFD is at this `now_us` time (`transmit_timing`). No backoff.
+    /// End of SFD at the antenna on the now_us clock. Ignore backoffs and
+    /// run one CCA if csma_ca. Retries must be zero and a time more than
+    /// 2^31 us ahead is InvalidArgument. Past or too-near times end as missed.
+    /// Until launch, continue the prior radio activity, including open receive
+    /// windows. Defer new windows and abort incomplete RX at launch. Suppress any new
+    /// ACK that cannot finish before launch. Wait for an ACK already in progress
+    /// and report missed if it finishes too late.
     tx_at_us: ?u64 = null,
     /// dBm for this frame only; null uses the configured power.
     tx_power: ?i8 = null,
+    /// For assign_counter and keep_counter, bytes contains plaintext, the key
+    /// index, and room for the MIC. The frame must use key ID mode 1 and an
+    /// authenticating level with a non-mute key, or transmit returns InvalidFrame.
+    /// With CSL enabled, fill the CSL IE when assigning a fresh counter or
+    /// sending an unsecured frame with none. Preserve it for a matched resend.
+    security: TxSecurity = .none,
+    /// On completion, enable idle RX on the TX channel from the terminal
+    /// interrupt, as if receive(channel) and set_rx_on_when_idle(true) ran.
+    /// Cancellation, a fault, or a later sleep, disable or set_rx_on_when_idle
+    /// supersedes this request. Requires receive_after_transmit.
+    receive_after: bool = false,
 };
 
 pub const TxStatus = enum {
@@ -143,6 +177,8 @@ pub const TxStatus = enum {
     aborted,
     /// The hardware failed to complete an attempt.
     failed,
+    /// tx_at_us could not be met. Nothing was sent.
+    missed,
 };
 
 pub const TxStarted = struct {
@@ -160,6 +196,9 @@ pub const TxDone = struct {
     /// End of SFD of the last on-air attempt on the `now_us` clock.
     /// Zero if no attempt reached the end of SFD. Null on the fault path.
     timestamp_us: ?u64,
+    /// MAC header for the last counter spent, even if cut before the end of SFD.
+    /// Null if no counter was spent. Valid until the next poll.
+    sent_header: ?[]const u8 = null,
 };
 
 pub const RxError = enum {
@@ -168,8 +207,6 @@ pub const RxError = enum {
     /// Frames may have been lost: RX listened, or a received result was
     /// ready, with no event slot free.
     overrun,
-    /// `receive_at` window ended with no frame.
-    window_ended,
     /// An owned frame was aborted before delivery.
     aborted,
 };
@@ -241,6 +278,27 @@ pub const Notify = struct {
     call: *const fn (?*anyopaque) void,
 };
 
+pub const MacKeys = struct {
+    /// Current key index, 1..128. Neighbouring indexes wrap within this range.
+    /// Zero removes every key.
+    index: u8,
+    previous: [16]u8,
+    current: [16]u8,
+    next: [16]u8,
+    /// First counter for a key not already installed.
+    frame_counter: u32,
+};
+
+pub const Peer = struct { short: u16, extended: [8]u8 };
+
+/// Period and the on-air phase are in units of 160 us.
+pub const Csl = struct { period: u16, peer: Peer };
+pub const LinkMetrics = packed struct(u8) { lqi: bool, link_margin: bool, rssi: bool, _: u5 = 0 };
+pub const ClockAccuracy = struct { ppm: u8, uncertainty_10us: u8 };
+
+/// More than the counters any driver spends before the stack can store the first of them.
+pub const unreported_counters = 256;
+
 pub const VTable = struct {
     capabilities: *const fn (*anyopaque) Capabilities,
     /// Monotonic clock in microseconds, shared by all frame timestamps.
@@ -262,11 +320,22 @@ pub const VTable = struct {
     /// frame and any immediate ACK for that frame.
     /// An admitted TX, ED or CCA can refuse a new receive with Busy.
     receive: *const fn (*anyopaque, channel: u8) Error!void,
+    /// Register a window for otherwise-off time. TX, scan, CCA, idle RX, a live
+    /// receive request and the post-poll response window take precedence.
+    /// Receive and ACK in full a frame whose SFD ends before the window ends.
+    /// Frame delivery leaves the window open. With an open window, queue its
+    /// successor, which takes over at its start or as soon as the in-progress
+    /// frame finishes if its start has passed. Until then the open
+    /// window keeps its own end. Without an open window, replace any pending
+    /// window. Zero duration cancels both. Sleep ends an open window and keeps
+    /// a pending one. Disable and faults cancel both. Empty windows produce no
+    /// event.
     receive_at: ?*const fn (*anyopaque, channel: u8, start_us: u64, duration_us: u32) Error!void = null,
     /// Guarantee a `tx_started` for every on-air attempt reaching the end of
     /// SFD and a `tx_done` for every accepted request. Return Busy when queue
     /// admission fails or a previous TX is active or has an unread completion.
-    /// Return Busy during an immediate ACK. Poll and retry once the ACK has finished.
+    /// Untimed TX returns Busy during an immediate ACK. Poll and retry after it finishes.
+    /// When the receive_after request applies, restart RX before publication.
     /// The TX channel applies to its attempts and ACK wait. Continuing RX uses
     /// the channel selected by `receive` when the driver owns the ACK wait.
     /// With `ack_timeout` false, complete an on-air TX with `.sent` even if
@@ -320,6 +389,29 @@ pub const VTable = struct {
     add_src_match: ?*const fn (*anyopaque, Address) Error!void = null,
     remove_src_match: ?*const fn (*anyopaque, Address) Error!void = null,
     clear_src_match: ?*const fn (*anyopaque, kind: AddressKind) void = null,
+
+    // Keys, counters, CSL and probing can be configured in any state, including
+    // disabled. They survive disable and faults. Deinit wipes them.
+    /// Replace the key trio atomically. Retain counters for already-installed key
+    /// bytes. Only keys that have been current during their installation can secure frames.
+    set_mac_keys: ?*const fn (*anyopaque, *const MacKeys) Error!void = null,
+    /// Raise the current key's counter. A lower value changes nothing.
+    /// After a restart, pass unreported_counters more than the stored value.
+    raise_frame_counter: ?*const fn (*anyopaque, u32) void = null,
+    /// Null turns CSL off.
+    set_csl: ?*const fn (*anyopaque, ?Csl) Error!void = null,
+    /// Expected time of the first MAC header symbol, on the now_us clock.
+    set_csl_sample_time: ?*const fn (*anyopaque, u64) void = null,
+    clock_accuracy: ?*const fn (*anyopaque) ClockAccuracy = null,
+    /// No metrics removes the peer. Returns NoSpace or NotFound for table errors.
+    set_ack_probing: ?*const fn (*anyopaque, Peer, LinkMetrics) Error!void = null,
+    /// Uses the same settings snapshot as set_short_address. Null removes it.
+    set_alternate_short_address: ?*const fn (*anyopaque, ?u16) void = null,
+    /// Thread's address filter. Accept data and command frames without a destination
+    /// address, never ACKing them, and check no frame's source PAN, beacons included.
+    /// A destination PAN that is present must still match. Off by default, independent
+    /// of set_pan_coordinator, and in the same settings snapshot as set_short_address.
+    set_accept_unaddressed: ?*const fn (*anyopaque, bool) void = null,
 };
 
 pub fn capabilities(self: IEEE802154_Radio) Capabilities {
@@ -360,6 +452,9 @@ pub fn receive_at(self: IEEE802154_Radio, channel: u8, start_us: u64, duration_u
 }
 
 pub fn transmit(self: IEEE802154_Radio, request: *const TxRequest) Error!void {
+    if (request.receive_after and !self.capabilities().receive_after_transmit) return error.Unsupported;
+    // A driver that ignores the request would put the plaintext on air.
+    if (request.security != .none and !self.capabilities().transmit_security) return error.Unsupported;
     return self.vtable.transmit(self.ptr, request);
 }
 
@@ -469,6 +564,46 @@ pub fn clear_src_match(self: IEEE802154_Radio, kind: AddressKind) Error!void {
     call(self.ptr, kind);
 }
 
+pub fn set_mac_keys(self: IEEE802154_Radio, keys: *const MacKeys) Error!void {
+    const call = self.vtable.set_mac_keys orelse return error.Unsupported;
+    return call(self.ptr, keys);
+}
+
+pub fn raise_frame_counter(self: IEEE802154_Radio, counter: u32) Error!void {
+    const call = self.vtable.raise_frame_counter orelse return error.Unsupported;
+    call(self.ptr, counter);
+}
+
+pub fn set_csl(self: IEEE802154_Radio, csl: ?Csl) Error!void {
+    const call = self.vtable.set_csl orelse return error.Unsupported;
+    return call(self.ptr, csl);
+}
+
+pub fn set_csl_sample_time(self: IEEE802154_Radio, sample_us: u64) Error!void {
+    const call = self.vtable.set_csl_sample_time orelse return error.Unsupported;
+    call(self.ptr, sample_us);
+}
+
+pub fn clock_accuracy(self: IEEE802154_Radio) Error!ClockAccuracy {
+    const call = self.vtable.clock_accuracy orelse return error.Unsupported;
+    return call(self.ptr);
+}
+
+pub fn set_ack_probing(self: IEEE802154_Radio, peer: Peer, metrics: LinkMetrics) Error!void {
+    const call = self.vtable.set_ack_probing orelse return error.Unsupported;
+    return call(self.ptr, peer, metrics);
+}
+
+pub fn set_alternate_short_address(self: IEEE802154_Radio, address: ?u16) Error!void {
+    const call = self.vtable.set_alternate_short_address orelse return error.Unsupported;
+    call(self.ptr, address);
+}
+
+pub fn set_accept_unaddressed(self: IEEE802154_Radio, enabled: bool) Error!void {
+    const call = self.vtable.set_accept_unaddressed orelse return error.Unsupported;
+    call(self.ptr, enabled);
+}
+
 /// Called synchronously by the blocking wrappers for unrelated events.
 /// A blocking wrapper returns when its matching event arrives. A notify-driven
 /// caller still drains any remaining events before waiting again.
@@ -499,7 +634,7 @@ pub fn transmit_blocking(self: IEEE802154_Radio, request: *const TxRequest, time
     snapshot.bytes = payload;
 
     const start = self.now_us();
-    try self.submit_blocking(self.vtable.transmit, .{ self.ptr, &snapshot }, start, timeout_us, other);
+    try self.submit_blocking(transmit, .{ self, &snapshot }, start, timeout_us, other);
     return self.wait_for(.tx_done, start, timeout_us, other);
 }
 
