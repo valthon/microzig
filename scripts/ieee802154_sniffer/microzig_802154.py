@@ -24,6 +24,7 @@ MAX_DWELL = 2**31 - 1
 POLL_INTERVAL = 0.05
 PIPE_CONNECT_TIMEOUT = 10
 PIPE_WRITE_TIMEOUT = 2
+TOOLBAR_TIMEOUT = 1  # TShark never initializes the toolbar.
 REPLY_TIMEOUT = 5
 STATS_TIMEOUT = 5
 BACKLOG_GRACE = 10
@@ -36,7 +37,13 @@ IDLE_START_ERROR = re.compile(
     rb" dropped=[0-9]+ overruns=[0-9]+ aborted=[0-9]+ faults=[0-9]+\r\n"
 )
 COUNTERS = re.compile(r"\b(?:dropped|overruns|aborted|faults)=([0-9]+)")
-CHANNEL_CONTROL, LOG_CONTROL = 0, 1
+# Wireshark checks its input against this too. Braces would end the extcap field.
+CHANNEL_RANGES = "|".join(
+    [f"1{n}(?:-(?:1[{n}-9]|2[0-6]))?" for n in range(1, 10)]
+    + [f"2{n}(?:-2[{n}-6])?" for n in range(7)]
+)
+CHANNEL_PATTERN = re.compile(rf"^\s*(?:(?:{CHANNEL_RANGES})(?:,(?=[0-9])|\s*$))+$")
+CHANNEL_CONTROL, LOG_CONTROL, RESTORE_CONTROL = range(3)
 INITIALIZED, SET, ADD, STATUS = 0, 1, 2, 6
 
 
@@ -81,33 +88,29 @@ def list_interfaces():
         print(f"interface {{value={interface_name(port)}}}{{control=3}}"
               f"{{display=MicroZig IEEE 802.15.4 ({display_port})}}")
     print(f"control {{number={CHANNEL_CONTROL}}}{{type=string}}{{display=Channels}}"
-          "{tooltip=Channel list such as 11,15,20-22}")
+          f"{{tooltip=Channel list such as 11,15,20-22}}{{validation={CHANNEL_PATTERN.pattern}}}")
     print(f"control {{number={LOG_CONTROL}}}{{type=button}}{{role=logger}}{{display=Sniffer log}}")
+    print(f"control {{number={RESTORE_CONTROL}}}{{type=button}}{{role=restore}}{{display=Reset}}"
+          "{tooltip=Clear the log, and start the next capture on the channels in the options}")
 
 
 def list_config():
     print("arg {number=0}{call=--channels}{display=Channels}{type=string}"
-          f"{{default={DEFAULT_CHANNELS}}}{{tooltip=Channel list such as 11,15,20-22}}")
+          f"{{default={DEFAULT_CHANNELS}}}{{tooltip=Channel list such as 11,15,20-22}}"
+          f"{{validation={CHANNEL_PATTERN.pattern}}}")
     print("arg {number=1}{call=--dwell}{display=Dwell (ms)}{type=integer}"
           f"{{default={DEFAULT_DWELL}}}{{range=10,{MAX_DWELL}}}")
     print("arg {number=2}{call=--bad-fcs}{display=Include bad FCS}{type=boolflag}")
 
 
 def channel_list(value):
-    parts = value.strip().split(",")
-    seen = set()
-    for part in parts:
-        if not re.fullmatch(r"[0-9]{2}(?:-[0-9]{2})?", part):
-            raise ValueError("Use channels 11–26, for example 11,15,20-22")
+    if not CHANNEL_PATTERN.fullmatch(value):
+        raise ValueError("Use channels 11–26, for example 11,15,20-22")
+    channels = {}  # Each channel once, in the order given.
+    for part in value.strip().split(","):
         first, _, last = part.partition("-")
-        low, high = int(first), int(last or first)
-        if not 11 <= low <= high <= 26:
-            raise ValueError("Use ascending channel ranges within 11–26")
-        channels = set(range(low, high + 1))
-        if seen & channels:
-            raise ValueError("List each channel only once")
-        seen.update(channels)
-    return ",".join(parts)
+        channels.update(dict.fromkeys(range(int(first), int(last or first) + 1)))
+    return ",".join(map(str, channels))
 
 
 def comments(block, offset):
@@ -210,12 +213,12 @@ class Toolbar:
                 if command == INITIALIZED:
                     self.ready = True
                     yield None
-                elif self.ready and number == CHANNEL_CONTROL and command == SET:
+                elif number == CHANNEL_CONTROL and command == SET:
                     yield body[2:].decode("utf-8", errors="replace")
 
     def set_channels(self, channels):
         if self.ready and self.sink is not None:
-            self.sink.write(control_message(CHANNEL_CONTROL, SET, channels.encode("ascii")))
+            self.sink.write(control_message(CHANNEL_CONTROL, SET, channels.encode("utf-8")))
 
     def report(self, message):
         if self.ready and self.sink is not None:
@@ -423,12 +426,63 @@ def capture(device, sink, toolbar, args, interrupted):
     requested = None
     tuning = None
     losses = ("0",) * 4
-    pending = "start"
-    reply_deadline = time.monotonic() + REPLY_TIMEOUT
-    stats_deadline = time.monotonic() + STATS_TIMEOUT
+    pending = None
+    started = False
+    late_edit = None
     quitting = False
     stop_sent = False
     serial_line_incomplete = False
+
+    def read_toolbar():
+        nonlocal requested, late_edit
+        revert = False  # The toolbar shows something else than the channels in use.
+        for selection in toolbar.read():
+            if selection is None:
+                # Wireshark first repeats an edit from before this capture.
+                if late_edit is not None:
+                    # It stays in the toolbar, so that Wireshark repeats it next time.
+                    toolbar.report(f"Capturing on {channels}. The toolbar's {late_edit} came too"
+                                   " late. Retype it to switch now.")
+                elif requested is None and pending != "tune":
+                    revert = True
+                continue
+            if not selection.strip():
+                # Cleared by the user: back to the options, also for the next capture.
+                requested = args.channels
+                revert = True
+                continue
+            try:
+                selected = channel_list(selection)
+                if started and not toolbar.ready and selected != channel_list(channels):
+                    # A repeated edit, too late: its frames would mix with the others unasked.
+                    late_edit = selection.strip()
+                    continue
+                # Kept as typed, because Wireshark forgets an edit
+                # when it is sent back any other text.
+                requested = selection
+                revert = False
+            except ValueError as error:
+                toolbar.report(str(error))
+                revert = True
+        if revert:
+            toolbar.set_channels(requested or (tuning if pending == "tune" else channels))
+
+    # A repeated edit arrives without waiting for the capture. Start on its channels.
+    toolbar_deadline = time.monotonic() + TOOLBAR_TIMEOUT
+    while toolbar.source is not None and not toolbar.ready:
+        if interrupted():
+            return
+        read_toolbar()
+        if toolbar.ready or time.monotonic() >= toolbar_deadline:
+            break
+        time.sleep(POLL_INTERVAL)
+    if requested is not None:
+        channels, requested = requested, None
+
+    started = True
+    pending = "start"
+    reply_deadline = time.monotonic() + REPLY_TIMEOUT
+    stats_deadline = time.monotonic() + STATS_TIMEOUT
 
     def send(command):
         nonlocal serial_line_incomplete
@@ -440,7 +494,7 @@ def capture(device, sink, toolbar, args, interrupted):
 
     try:
         fcs = "all" if args.bad_fcs else "good"
-        send(f"start channels={channels} dwell={args.dwell} id={capture_id}"
+        send(f"start channels={channel_list(channels)} dwell={args.dwell} id={capture_id}"
              f" time={time.time_ns() // 1000} fcs={fcs}")
         while True:
             if args.fifo and sink is not None:
@@ -452,15 +506,7 @@ def capture(device, sink, toolbar, args, interrupted):
             quitting = quitting or interrupted()
             if not quitting:
                 try:
-                    for selection in toolbar.read():
-                        if selection is None:
-                            toolbar.set_channels(channels)
-                        else:
-                            try:
-                                requested = channel_list(selection)
-                            except ValueError as error:
-                                toolbar.report(str(error))
-                                toolbar.set_channels(channels)
+                    read_toolbar()
                 except PipeClosed:
                     quitting = True
 
@@ -480,9 +526,11 @@ def capture(device, sink, toolbar, args, interrupted):
                     stop_sent = True
                 elif requested is not None:
                     tuning, requested = requested, None
-                    if tuning != channels:
+                    if channel_list(tuning) == channel_list(channels):
+                        channels = tuning  # As typed.
+                    else:
                         pending = "tune"
-                        send(f"tune channels={tuning} dwell={args.dwell}")
+                        send(f"tune channels={channel_list(tuning)} dwell={args.dwell}")
                 if pending:
                     reply_deadline = time.monotonic() + REPLY_TIMEOUT
                 elif now >= stats_deadline + grace:
@@ -529,7 +577,9 @@ def capture(device, sink, toolbar, args, interrupted):
                         routine = tag == "stats" or (tag == "ok" and args.fifo and not toolbar.ready)
                         if not routine or counters != losses:
                             toolbar.report(line)
-                        if not quitting and reply and fields[1] == "tune" and requested is None:
+                        # After a successful tune the toolbar can already hold a newer edit.
+                        failed = reply and fields[:2] == ["error", "tune"]
+                        if failed and not quitting and requested is None:
                             toolbar.set_channels(channels)
                     except PipeClosed:
                         quitting = True
@@ -597,7 +647,7 @@ def main(argv=None):
             if args.extcap_capture_filter:
                 raise CaptureError("Capture filters are unsupported. Use a Wireshark display filter.")
             try:
-                args.channels = channel_list(args.channels)
+                channel_list(args.channels)
             except ValueError as error:
                 parser.error(str(error))
             if not 10 <= args.dwell <= MAX_DWELL:

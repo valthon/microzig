@@ -157,7 +157,7 @@ class ExtcapTest(unittest.TestCase):
         result = stdout.getvalue()
         self.assertEqual(result.count("\ninterface "), 2)
         for expected in ("COM1", "COM2", "{control=3}", "{number=283}", "{role=logger}",
-                         "{call=--channels}", "{call=--dwell}", "{call=--bad-fcs}"):
+                         "{role=restore}", "{validation=^", "{call=--channels}", "{call=--dwell}", "{call=--bad-fcs}"):
             self.assertIn(expected, result)
 
     def test_missing_pyserial_hint(self):
@@ -178,8 +178,17 @@ class ExtcapTest(unittest.TestCase):
         self.assertIn("no longer attached", error)
 
     def test_channel_validation(self):
-        self.assertEqual(sniffer.channel_list(" 11,15,20-22 "), "11,15,20-22")
-        for value in ("", "23-22", "10", "27", "11-13,13", "15\nstop", "１５"):
+        self.assertEqual(sniffer.channel_list(" 11,15,20-22\n"), "11,15,20,21,22")
+        self.assertEqual(sniffer.channel_list("13,11-13,26-26"), "13,11,12,26")
+        for low in range(100):
+            for high in range(100):
+                value = f"{low}-{high}"
+                if 11 <= low <= high <= 26:
+                    sniffer.channel_list(value)
+                else:
+                    self.assertRaises(ValueError, sniffer.channel_list, value)
+        for value in ("", " ", "10", "27", "99", "15,", ",15", "15,,16", "15-", "15 16",
+                      "15\nstop", "１５"):
             with self.subTest(value=value), self.assertRaises(ValueError):
                 sniffer.channel_list(value)
 
@@ -233,7 +242,7 @@ class ExtcapTest(unittest.TestCase):
         device = FakeDevice(final_packet=PACKET)
         data = RecordingSink()
         log = BytesIO()
-        startup = (b"T\0\0\x04\0\x01" + b"12"  # Saved edit precedes Initialized.
+        startup = (b"T\0\0\x04\0\x01" + b"12"  # An earlier edit precedes Initialized.
                    + b"T\0\0\x02\0\0")
 
         def read_control():
@@ -241,8 +250,10 @@ class ExtcapTest(unittest.TestCase):
             if startup:
                 chunk, startup = startup[:5], startup[5:]
                 return chunk
-            if "tune channels=20-22 dwell=100" not in device.commands:
-                return b"T\0\0\x07\0\x01" + b"20-22"
+            if not device.commands:
+                return b""
+            if "tune channels=20,21,22 dwell=100" not in device.commands:
+                return b"T\0\0\x09\0\x01" + b" 20-22 "
             if not device.buffer:
                 return b"Q\0\0\0"
             return b""
@@ -259,10 +270,143 @@ class ExtcapTest(unittest.TestCase):
         self.assertEqual(rc, 0)
         self.assertEqual(data.getvalue(), device.capture_bytes + PACKET)
         self.assertEqual(log.getvalue().count(b"stats channel=15"), 2)  # Log and status bar.
-        self.assertIn(b"T\0\0\x07\0\x0120-22", log.getvalue())
+        # Wireshark forgets an edit when a different one comes back.
+        self.assertEqual(self.channel_sets(log), [])
+        self.assertRegex(device.commands[0], "^start channels=12 ")
         self.assertIn(b"ok stop channel=15 received=4 dropped=4", log.getvalue())
-        self.assertEqual(device.commands[1:], ["tune channels=20-22 dwell=100", "stop"])
+        self.assertEqual(device.commands[1:], ["tune channels=20,21,22 dwell=100", "stop"])
         self.assertTrue(device.closed)
+
+    @staticmethod
+    def channel_sets(log):
+        wire, sets = log.getvalue(), []
+        while wire:
+            size = int.from_bytes(wire[1:4], "big")
+            if wire[4:6] == bytes((sniffer.CHANNEL_CONTROL, sniffer.SET)):
+                sets.append(wire[6:4 + size])
+            wire = wire[4 + size:]
+        return sets
+
+    def run_toolbar(self, device, read):
+        log = BytesIO()
+        args = SimpleNamespace(channels="15", dwell=100, bad_fcs=False, fifo=None)
+        toolbar = sniffer.Toolbar(SimpleNamespace(read=read), log)
+        with redirect_stderr(StringIO()):
+            sniffer.capture(device, BytesIO(), toolbar, args, lambda: False)
+        self.log = log.getvalue()
+        return self.channel_sets(log)
+
+    def test_edits_while_a_tune_is_in_flight(self):
+        for later, after_reply, sets, tunes in (
+            # Typed in flight but read after the reply, which must not set 20 over it.
+            (b"T\0\0\x04\0\x0125", True, [b"15"], ["20", "25"]),
+            # Rejected: back to the 20 in flight.
+            (b"T\0\0\x04\0\x0199", False, [b"15", b"20"], ["20"]),
+            # Cleared: back to the options.
+            (b"T\0\0\x02\0\x01", True, [b"15", b"15"], ["20", "15"]),
+            # Rejected, but already replaced by 25 in the toolbar.
+            (b"T\0\0\x04\0\x0199" + b"T\0\0\x04\0\x0125", False, [b"15"], ["20", "25"]),
+        ):
+            with self.subTest(later=later):
+                device = FakeDevice()
+                messages = [b"T\0\0\x02\0\0", b"T\0\0\x04\0\x0120", later]
+
+                def read():
+                    in_flight = any(c.startswith("tune") for c in device.commands)
+                    due = in_flight and not (after_reply and device.buffer)
+                    if len(messages) > 1 or (messages and due):
+                        return messages.pop(0)
+                    done = not device.buffer and len(device.commands) > len(tunes)
+                    return b"Q\0\0\0" if done else b""
+
+                self.assertEqual(self.run_toolbar(device, read), sets)
+                self.assertEqual(device.commands[1:],
+                                 [f"tune channels={c} dwell=100" for c in tunes] + ["stop"])
+
+    def test_start_waits_for_the_toolbar_but_not_forever(self):
+        for messages, ready, channels, sets in (
+            ([b"", b"", b"T\0\0\x04\0\x0112", b"", b"T\0\0\x02\0\0"], True, "12", []),
+            ([b"", b"T\0\0\x02\0\0"], True, "15", [b"15"]),
+            ([], False, "15", []),
+        ):
+            with self.subTest(channels=channels, ready=ready):
+                device = FakeDevice()
+                pending = iter(messages)
+                clock = [0]
+
+                def read():
+                    return b"Q\0\0\0" if device.commands else next(pending, b"")
+
+                def sleep(seconds):
+                    clock[0] += seconds
+
+                with patch.object(sniffer.time, "monotonic", side_effect=lambda: clock[0]), \
+                     patch.object(sniffer.time, "sleep", side_effect=sleep):
+                    self.assertEqual(self.run_toolbar(device, read), sets)
+                self.assertRegex(device.commands[0], f"^start channels={channels} ")
+                self.assertEqual(device.commands[1:], ["stop"])
+                if not ready:
+                    self.assertAlmostEqual(clock[0], sniffer.TOOLBAR_TIMEOUT, delta=0.1)
+
+    def test_repeated_edit_after_start_does_not_mix_channels(self):
+        for edit, reported in ((b"12", True), (b" 15", False)):
+            for split in (False, True):
+                with self.subTest(edit=edit, split=split):
+                    device = FakeDevice()
+                    repeated, ready = bytes((ord("T"), 0, 0, 2 + len(edit), 0, 1)) + edit, b"T\0\0\x02\0\0"
+                    messages = [repeated, ready] if split else [repeated + ready]
+                    messages.append(b"T\0\0\x04\0\x0120")  # The user's own edit still tunes.
+
+                    def read():
+                        if not device.commands or device.buffer:
+                            return b""  # Until the packets on channel 15 are out.
+                        return messages.pop(0) if messages else (
+                            b"Q\0\0\0" if len(device.commands) > 1 else b"")
+
+                    with patch.object(sniffer, "TOOLBAR_TIMEOUT", 0):
+                        sets = self.run_toolbar(device, read)
+                    # Nothing that would make Wireshark forget the edit.
+                    self.assertLessEqual(set(sets), {edit})
+                    self.assertRegex(device.commands[0], "^start channels=15 ")
+                    self.assertEqual(device.commands[1:], ["tune channels=20 dwell=100", "stop"])
+                    self.assertEqual(b"Capturing on 15. The toolbar's 12 came too late" in self.log, reported)
+
+    def test_late_repeated_edit_is_repeated_to_the_next_capture(self):
+        saved = b"12"
+        for late, channels in ((True, "15"), (False, "12")):
+            device = FakeDevice()
+            repeated = b"T\0\0\x04\0\x01" + saved if saved else b""
+            messages = [repeated + b"T\0\0\x02\0\0"]
+
+            def read():
+                if messages:
+                    return b"" if late and not device.commands else messages.pop()
+                return b"Q\0\0\0" if device.commands else b""
+
+            with patch.object(sniffer, "TOOLBAR_TIMEOUT", 0 if late else 1):
+                sets = self.run_toolbar(device, read)
+            if any(value != saved for value in sets):
+                saved = None  # As Wireshark does.
+            self.assertRegex(device.commands[0], f"^start channels={channels} ")
+
+    def test_new_edit_read_with_a_late_repeated_one(self):
+        device = FakeDevice()
+        messages = [b"T\0\0\x04\0\x0112" + b"T\0\0\x02\0\0" + b"T\0\0\x04\0\x0120"]
+
+        def read():
+            if not device.commands or device.buffer:
+                return b""
+            return messages.pop() if messages else b"Q\0\0\0" if device.commands[1:] else b""
+
+        with patch.object(sniffer, "TOOLBAR_TIMEOUT", 0):
+            self.assertEqual(self.run_toolbar(device, read), [])  # Wireshark already shows 20.
+        self.assertEqual(device.commands[1:], ["tune channels=20 dwell=100", "stop"])
+
+    def test_quit_before_the_toolbar_is_ready_starts_nothing(self):
+        device = FakeDevice()
+        with self.assertRaises(sniffer.PipeClosed):
+            self.run_toolbar(device, lambda: b"Q\0\0\0")
+        self.assertEqual(device.commands, [])
 
     def test_failures_attempt_stop(self):
         cases = (
