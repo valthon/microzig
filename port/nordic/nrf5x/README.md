@@ -100,7 +100,7 @@ must leave the driver's channels alone.
 | Image | Reserved PPI channels | Free for the application |
 | --- | --- | --- |
 | No radio | none | 0–31 (28–31 use RTC0, see above) |
-| IEEE 802.15.4 only | 17–19 (the driver's captures and ACK launch) | 0–16, 20–31 |
+| IEEE 802.15.4 only | 17–19 (the driver's captures, ACK launch and TX stop) | 0–16, 20–31 |
 | BLE only | 17–31 (SoftDevice Controller and MPSL) | 0–16 |
 | BLE and IEEE 802.15.4 | 14–31 (the 802.15.4 driver moves to 14–16) | 0–13 |
 
@@ -357,7 +357,7 @@ handlers. Initialize the HAL timebase, initialize a stationary
 installs it as the owner before verifying the hardware, and if init returns
 `HardwareFault` it keeps that ownership, so the handle and its DMA storage
 must stay stationary until chip reset. Only one handle may own RADIO, TIMER3 and PPI
-channels 17–19 (14–16 when BLE is also enabled; see [PPI](#ppi)). Serialize foreground calls.
+channels 17–19 (14–16 when BLE is also enabled; see [PPI](#ppi)), and EGU3 channel 15. Serialize foreground calls.
 
 In an 802.15.4-only image, TEMP is reserved for compensation while the handle is active and
 the TIMER3 interrupt samples it, and init seeds the CSMA-CA PRNG with

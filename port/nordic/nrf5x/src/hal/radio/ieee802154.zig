@@ -34,6 +34,9 @@ const timer3: hal.timer.Timer = .timer3;
 const tx_sfd_capture: DriverChannel = @fromBackingInt(if (coex_enabled) 14 else 17);
 const end_capture: DriverChannel = @fromBackingInt(if (coex_enabled) 15 else 18);
 const ack_launch: DriverChannel = @fromBackingInt(if (coex_enabled) 16 else 19);
+// Stopping a frame on air leases the ACK route, which is free by then.
+const stop_task = &peripherals.EGU3.TASKS_TRIGGER[15];
+const stop_event = &peripherals.EGU3.EVENTS_TRIGGERED[15];
 const ack_launch_cc = 0;
 // An owned RX close leases CC0 after ADDRESS, when RXREADY has already
 // been captured and diagnostic RSSI is excluded. PS v1.11 §6.20 RADIO:
@@ -250,13 +253,17 @@ const Tx = struct {
 const TxAttempt = struct {
     launched: bool = false,
     reported: bool = false,
+    // Whether the SFD is proven to have ended before the radio stopped.
+    stop: enum { none, unproven, proven } = .none,
+    // A capture that could have proven it failed.
+    capture_missing: bool = false,
 
     const Latches = struct { address: bool = false, phy_end: bool = false };
     const Marker = enum { address, phy_end };
 
     fn marker(self: TxAttempt, latches: Latches) ?Marker {
         if (!self.launched or self.reported) return null;
-        if (latches.address) return .address;
+        if (latches.address and self.stop != .unproven) return .address;
         if (latches.phy_end) return .phy_end;
         return null;
     }
@@ -1305,6 +1312,8 @@ pub const Radio = struct {
             .producer_revocation
         else if (!self.stop_committed_radio())
             .radio_timeout
+        else if (self.tx_attempt.capture_missing and !self.quarantined)
+            .missing_capture
         else
             close.fault_reason();
         if (fault) |reason| {
@@ -1312,6 +1321,7 @@ pub const Radio = struct {
             self.quarantined = true;
         }
         if (self.quarantined) {
+            self.coex_report_untimed_tx_start();
             if (!self.retire_arm()) self.record_fault(.producer_revocation);
             return;
         }
@@ -1374,7 +1384,18 @@ pub const Radio = struct {
         if (self.retire_for_transition()) self.finish_rx_departure(next, close.owned, true, backoff);
     }
 
+    // Teardown ends a faulted TX with tx_done, and its start must come first.
+    fn coex_report_untimed_tx_start(self: *Radio) void {
+        if (self.operation != .tx) return;
+        self.judge_unstopped_tx();
+        const on_air = (self.phase == .tx or self.phase == .tx_cca) and self.tx_marker() != null;
+        if (self.staged_tx_start == null and !on_air) return;
+        self.staged_tx_start = null;
+        self.report_tx_start(null);
+    }
+
     fn coex_settle_stopped_tx(self: *Radio) void {
+        defer if (self.quarantined) self.coex_report_untimed_tx_start();
         if (self.tx_attempt.launched) {
             const end = if (radio.EVENTS_PHYEND.raw != 0)
                 self.read_capture(end_cc) orelse {
@@ -2402,6 +2423,11 @@ pub const Radio = struct {
         if (!revoked) timer.TASKS_STOP.write_raw(1);
         const stopped = revoked and !self.close_wait_failed and self.stop_committed_radio();
         self.close_wait_failed = false;
+        if (!stopped) self.judge_unstopped_tx();
+        if (self.tx_attempt.capture_missing) {
+            if (initial_fault != .missing_capture) self.record_fault(.missing_capture);
+            failed = true;
+        }
         if (!stopped) {
             if (revoked and initial_fault != .radio_timeout) self.record_fault(.radio_timeout);
             failed = true;
@@ -3189,15 +3215,83 @@ pub const Radio = struct {
     fn stop_committed_radio(self: *Radio) bool {
         // A revoked trigger can latch without firing its task. Only
         // current-arm RADIO evidence decides whether to wait.
+        const transmitting = self.phase == .tx or self.phase == .tx_cca;
+        var stop: Stop = .{};
         switch (radio.STATE.read().STATE) {
             .Disabled => {
                 if (!self.ramped and radio.EVENTS_READY.raw == 0 and
                     radio.EVENTS_TXREADY.raw == 0 and radio.EVENTS_RXREADY.raw == 0) return true;
             },
             .RxDisable, .TxDisable => {},
-            else => radio.TASKS_DISABLE.write_raw(1),
+            else => if (transmitting) {
+                stop = self.stop_and_capture();
+            } else radio.TASKS_DISABLE.write_raw(1),
         }
-        return wait_disabled();
+        const disabled = wait_disabled();
+        // Nothing can latch any more.
+        if (transmitting) self.judge_tx_stop(stop);
+        return disabled;
+    }
+
+    const Stop = struct {
+        // A tick at which the radio had not stopped yet, as late as is known.
+        not_before: ?u32 = null,
+        capture_missing: bool = false,
+    };
+
+    /// Stop a transmission. One event both stops the radio and captures the tick
+    /// (PS v1.11 §6.16 PPI, FORK), so the clock cannot advance between them.
+    fn stop_and_capture(self: *const Radio) Stop {
+        // Nothing may come between the ADDRESS check and the stop.
+        const cs = microzig.interrupt.enter_critical_section();
+        defer cs.leave();
+        if (radio.EVENTS_ADDRESS.raw == 0) {
+            // The end of the SFD is too far off to reach here, and the ACK
+            // route may still be timing the CCA.
+            radio.TASKS_DISABLE.write_raw(1);
+            return .{};
+        }
+        const before = counter_now();
+        ack_launch.disable();
+        if (!ack_launch.enabled()) {
+            timer3.set_compare(ack_launch_cc, self.capture_prime -% 1);
+            ack_launch.connect(stop_event, &radio.TASKS_DISABLE, &timer.TASKS_CAPTURE[ack_launch_cc]) catch unreachable;
+            ack_launch.enable();
+            defer ack_launch.disable();
+            stop_task.write_raw(1);
+            // RADIO's state does not show that the capture is visible.
+            for (0..capture_checks) |_| {
+                const tick = timer.CC[ack_launch_cc].read().CC;
+                if (capture_in_arm(self.capture_prime, tick, counter_now())) return .{ .not_before = tick };
+            }
+        }
+        // The route may be what failed.
+        radio.TASKS_DISABLE.write_raw(1);
+        return .{ .not_before = before, .capture_missing = true };
+    }
+
+    /// ADDRESS precedes the end of the SFD, so it counts as a start only with
+    /// proof that the radio got to that end. Proof, once found, stands.
+    fn judge_tx_stop(self: *Radio, stop: Stop) void {
+        const attempt = &self.tx_attempt;
+        if (attempt.stop == .proven or attempt.reported) return;
+        attempt.stop = .unproven;
+        if (radio.EVENTS_PHYEND.raw != 0) {
+            attempt.stop = .proven;
+        } else if (radio.EVENTS_ADDRESS.raw != 0) {
+            const end = self.tx_sfd_end();
+            if (stop.capture_missing or end == null) attempt.capture_missing = true;
+            if (stop.not_before) |tick| {
+                if (end != null and phy.tick_reached(tick, end.?)) attempt.stop = .proven;
+            }
+        }
+    }
+
+    // For a fault that keeps the radio from being stopped.
+    fn judge_unstopped_tx(self: *Radio) void {
+        if (self.phase != .tx and self.phase != .tx_cca) return;
+        const now = counter_now();
+        self.judge_tx_stop(.{ .not_before = if (radio.STATE.read().STATE == .Tx) now else null });
     }
 
     // A retained owner is allowed to finish on air. Once the arm departs
@@ -3923,11 +4017,16 @@ pub const Radio = struct {
         });
     }
 
+    fn tx_sfd_end(self: *Radio) ?u32 {
+        return (self.read_capture(tx_sfd_cc) orelse return null) +% phy.tx_address_lead_us;
+    }
+
     fn tx_capture(self: *Radio, marker: TxAttempt.Marker) ?u64 {
         const tick = (if (marker == .address) self.read_capture(tx_sfd_cc) else self.read_capture(end_cc)) orelse return null;
-        // PS v1.11 §6.20 EVENTS_ADDRESS. Nordic nrf_802154_trx uses
-        // ADDRESS as the transmitted end-of-SFD marker.
-        return self.timestamp(tick, if (marker == .address) 0 else phy.sfd_to_frame_end_us(self.tx.len + Interface.fcs_len));
+        return switch (marker) {
+            .address => self.timestamp(tick, 0) +| phy.tx_address_lead_us,
+            .phy_end => self.timestamp(tick, phy.sfd_to_frame_end_us(self.tx.len + Interface.fcs_len)),
+        };
     }
 
     fn report_tx_start(self: *Radio, timestamp_us: ?u64) void {
@@ -4329,11 +4428,20 @@ pub const Radio = struct {
                 // A close that arrived after phase service belongs to the
                 // next dispatch. Leave its start evidence for that close.
                 if (marker == .address and radio.EVENTS_PHYEND.raw == 0 and radio.EVENTS_DISABLED.raw == 0) {
+                    if (self.tx_sfd_end()) |end| {
+                        if (!phy.tick_reached(counter_now(), end)) {
+                            // ADDRESS stays latched. CC1 returns here.
+                            mask_radio(.{ .ADDRESS = .Enabled });
+                            if (self.deadline != end) self.arm_at(end);
+                            return true;
+                        }
+                    }
                     const timestamp_us = self.tx_capture(marker) orelse {
                         self.enter_fault(.missing_capture);
                         return false;
                     };
-                    if (radio.EVENTS_PHYEND.raw == 0 and radio.EVENTS_DISABLED.raw == 0)
+                    // A radio that is stopping may not have got there.
+                    if (radio.EVENTS_PHYEND.raw == 0 and radio.STATE.read().STATE == .Tx)
                         self.report_tx_start(timestamp_us);
                 }
             }
@@ -5950,6 +6058,227 @@ test "an explicit stop publishes a latched TX start before the abort even with P
     try std.testing.expect(iface.poll().?.tx_started.timestamp_us != null);
     try std.testing.expectEqual(Interface.TxStatus.aborted, iface.poll().?.tx_done.status);
     try std.testing.expect(iface.poll() == null);
+}
+
+test "ADDRESS and PHYEND give the same TX timestamp, the end of the SFD on air" {
+    for ([_]bool{ true, false }) |from_address| {
+        var self: Radio = undefined;
+        defer owner = null;
+        const iface = try init_test_radio(&self);
+        try start_test_tx(iface);
+        const address = iface.now_us();
+        const frame_us = phy.sfd_to_frame_end_us(self.tx.len + Interface.fcs_len);
+        if (from_address) {
+            microzig.Fixture.raise(&radio.EVENTS_ADDRESS);
+            microzig.Fixture.advance(microzig.fx.tick + phy.tx_address_lead_us);
+        } else {
+            microzig.Fixture.advance(microzig.fx.tick + phy.tx_address_lead_us + frame_us);
+            microzig.Fixture.raise(&radio.EVENTS_PHYEND);
+        }
+        try iface.sleep();
+        try std.testing.expectEqual(address + 22, iface.poll().?.tx_started.timestamp_us.?);
+    }
+}
+
+test "a TX start waits for the end of the SFD, and a stop before it publishes none" {
+    for ([_]bool{ false, true }) |stop| {
+        var self: Radio = undefined;
+        defer owner = null;
+        const iface = try init_test_radio(&self);
+        try start_test_tx(iface);
+        microzig.fx.timer_step = 0;
+        const address = iface.now_us();
+        const address_tick = microzig.fx.tick;
+        microzig.Fixture.raise(&radio.EVENTS_ADDRESS);
+        microzig.Fixture.advance(address_tick + phy.tx_address_lead_us / 2);
+        try std.testing.expect(service_test_radio());
+        try std.testing.expect(iface.poll() == null);
+        if (stop) {
+            try iface.sleep();
+            const done = iface.poll().?.tx_done;
+            try std.testing.expectEqual(Interface.TxStatus.aborted, done.status);
+            try std.testing.expectEqual(0, done.timestamp_us);
+        } else {
+            // ADDRESS is masked, and the timer returns at the end of the SFD.
+            try std.testing.expect(!service_test_radio());
+            try std.testing.expect(!service_test_timer());
+            microzig.Fixture.advance(address_tick + phy.tx_address_lead_us);
+            try std.testing.expect(!service_test_radio());
+            try std.testing.expect(service_test_timer());
+            try std.testing.expectEqual(address + phy.tx_address_lead_us, iface.poll().?.tx_started.timestamp_us);
+            try std.testing.expect(self.deadline == null);
+        }
+        try std.testing.expect(iface.poll() == null);
+    }
+}
+
+fn finish_sfd_before_disable() void {
+    microzig.Fixture.raise(&radio.EVENTS_ADDRESS);
+    microzig.Fixture.advance(microzig.fx.tick + phy.tx_address_lead_us);
+}
+
+test "a stop keeps the start of an SFD that ends before DISABLE" {
+    var self: Radio = undefined;
+    defer owner = null;
+    const iface = try init_test_radio(&self);
+    try start_test_tx(iface);
+    microzig.fx.on_radio_state_read = finish_sfd_before_disable;
+    try iface.sleep();
+    try std.testing.expect(iface.poll().? == .tx_started);
+    try std.testing.expectEqual(Interface.TxStatus.aborted, iface.poll().?.tx_done.status);
+    try std.testing.expect(iface.poll() == null);
+}
+
+fn reach_sfd_end_after_disable() void {
+    microzig.fx.on_capture = .{ .number = microzig.fx.capture_count + 1, .call = advance_past_sfd_end };
+}
+
+fn advance_past_sfd_end() void {
+    microzig.Fixture.advance(microzig.fx.tick + 2);
+}
+
+test "a TX stopped one tick before the end of the SFD publishes no start, however late the stop is judged" {
+    var self: Radio = undefined;
+    defer owner = null;
+    const iface = try init_test_radio(&self);
+    try start_test_tx(iface);
+    microzig.fx.timer_step = 0;
+    microzig.Fixture.raise(&radio.EVENTS_ADDRESS);
+    const address = microzig.fx.tick;
+    microzig.Fixture.advance(address + phy.tx_address_lead_us - 1);
+    microzig.fx.on_disable = reach_sfd_end_after_disable;
+    try iface.sleep();
+    try std.testing.expectEqual(@as(?u32, address + phy.tx_address_lead_us - 1), microzig.fx.disable_completed_at);
+    try std.testing.expect(microzig.fx.on_capture == null);
+    const done = iface.poll().?.tx_done;
+    try std.testing.expectEqual(Interface.TxStatus.aborted, done.status);
+    try std.testing.expectEqual(0, done.timestamp_us);
+    try std.testing.expect(iface.poll() == null);
+}
+
+test "a stopped TX has a start exactly if the radio stopped at or after the end of the SFD" {
+    var outcomes: std.EnumSet(enum { started, cut }) = .empty;
+    // The clock reaches the deadline before the stop, or after a capture it makes.
+    for (0..20) |row| {
+        const captures = row / 2;
+        var self: Radio = undefined;
+        defer owner = null;
+        const iface = try init_test_radio(&self);
+        try start_test_tx(iface);
+        microzig.fx.timer_step = 0;
+        microzig.fx.stop_capture = if (row % 2 == 0) .prompt else .delayed;
+        microzig.Fixture.raise(&radio.EVENTS_ADDRESS);
+        const end = microzig.fx.tick + phy.tx_address_lead_us;
+        microzig.Fixture.advance(if (captures == 0) end else end - 1);
+        microzig.fx.jump_tick = end;
+        microzig.fx.jump_after_capture = microzig.fx.capture_count + captures;
+        try iface.sleep();
+        const started = microzig.fx.disable_completed_at.? >= end;
+        outcomes.insert(if (started) .started else .cut);
+        if (started) try std.testing.expect((iface.poll() orelse return error.MissingEvent) == .tx_started);
+        const event = iface.poll() orelse return error.MissingEvent;
+        try std.testing.expectEqual(Interface.TxStatus.aborted, event.tx_done.status);
+        try std.testing.expectEqual(started, event.tx_done.timestamp_us != 0);
+        try std.testing.expect(!ack_launch.enabled() and microzig.fx.delayed_capture == null);
+    }
+    try std.testing.expect(outcomes.contains(.started) and outcomes.contains(.cut));
+}
+
+test "a stopped TX whose stop was not captured faults and has an untimed start" {
+    // CC0 still holds the RXREADY tick of a CCA.
+    for ([_]bool{ false, true }) |use_cca| {
+        var self: Radio = undefined;
+        defer owner = null;
+        const iface = try init_test_radio(&self);
+        if (use_cca) {
+            try iface.transmit(&.{ .bytes = &test_unicast, .channel = 25, .max_csma_backoffs = 0 });
+            microzig.Fixture.dispatch_ready_rx();
+            microzig.Fixture.raise(&radio.EVENTS_CCAIDLE);
+            microzig.Fixture.raise(&radio.EVENTS_TXREADY);
+            try std.testing.expect(service_test_radio());
+        } else try start_test_tx(iface);
+        microzig.fx.timer_step = 0;
+        microzig.fx.stop_capture = .missing;
+        microzig.Fixture.raise(&radio.EVENTS_ADDRESS);
+        microzig.Fixture.advance(microzig.fx.tick + phy.tx_address_lead_us);
+
+        try std.testing.expectError(error.HardwareFault, iface.disable());
+        try std.testing.expectEqual(.missing_capture, iface.poll().?.fault.reason);
+        try std.testing.expectEqual(null, iface.poll().?.tx_started.timestamp_us);
+        const terminal = iface.poll().?.tx_done;
+        try std.testing.expectEqual(.aborted, terminal.status);
+        try std.testing.expectEqual(null, terminal.timestamp_us);
+        try std.testing.expect(iface.poll() == null);
+    }
+}
+
+test "a stopped TX whose stop was not captured has a start only if it stopped after the end of the SFD" {
+    var outcomes: std.EnumSet(enum { started, crossed, unproven }) = .empty;
+    // The clock reaches the deadline before the stop, or after a capture it makes.
+    for (0..12) |captures| {
+        var self: Radio = undefined;
+        defer owner = null;
+        const iface = try init_test_radio(&self);
+        try start_test_tx(iface);
+        microzig.fx.timer_step = 0;
+        microzig.fx.stop_capture = .missing;
+        microzig.Fixture.raise(&radio.EVENTS_ADDRESS);
+        const end = microzig.fx.tick + phy.tx_address_lead_us;
+        microzig.Fixture.advance(if (captures == 0) end else end - 1);
+        microzig.fx.jump_tick = end;
+        microzig.fx.jump_after_capture = microzig.fx.capture_count + captures;
+
+        try std.testing.expectError(error.HardwareFault, iface.disable());
+        try std.testing.expectEqual(.missing_capture, iface.poll().?.fault.reason);
+        var event = iface.poll().?;
+        const stopped_at = microzig.fx.ppi_stopped_at.?;
+        if (event == .tx_started) {
+            try std.testing.expect(stopped_at >= end);
+            try std.testing.expectEqual(null, event.tx_started.timestamp_us);
+            outcomes.insert(.started);
+            event = iface.poll().?;
+        } else outcomes.insert(if (stopped_at < end and microzig.fx.capture_count >= microzig.fx.jump_after_capture) .crossed else .unproven);
+        try std.testing.expectEqual(.aborted, event.tx_done.status);
+        try std.testing.expectEqual(null, event.tx_done.timestamp_us);
+        try std.testing.expect(iface.poll() == null);
+    }
+    try std.testing.expect(outcomes.contains(.started) and outcomes.contains(.crossed));
+}
+
+test "a stopped TX has no start without proof that the SFD ended" {
+    for ([_]enum { address_capture, already_stopped }{ .address_capture, .already_stopped }) |missing| {
+        var self: Radio = undefined;
+        defer owner = null;
+        const iface = try init_test_radio(&self);
+        try start_test_tx(iface);
+        microzig.fx.timer_step = 0;
+        microzig.fx.ack_capture_stalls = missing == .address_capture;
+        microzig.Fixture.raise(&radio.EVENTS_ADDRESS);
+        if (missing == .already_stopped) {
+            microzig.Fixture.advance(microzig.fx.tick + phy.tx_address_lead_us - 1);
+            radio.TASKS_DISABLE.write_raw(1);
+        }
+        microzig.Fixture.advance(microzig.fx.tick + phy.tx_address_lead_us);
+
+        if (missing == .address_capture) {
+            try std.testing.expectError(error.HardwareFault, iface.disable());
+            try std.testing.expectEqual(.missing_capture, iface.poll().?.fault.reason);
+        } else try iface.disable();
+        try std.testing.expectEqual(.aborted, iface.poll().?.tx_done.status);
+        try std.testing.expect(iface.poll() == null);
+    }
+}
+
+test "a TX start whose capture was missed once stays untimed" {
+    var self: Radio = undefined;
+    defer owner = null;
+    const iface = try init_test_radio(&self);
+    try start_test_tx(iface);
+    microzig.fx.ack_capture_stalls = true;
+    microzig.Fixture.raise(&radio.EVENTS_ADDRESS);
+    try std.testing.expectEqual(null, self.tx_sfd_end());
+    timer.CC[tx_sfd_cc].raw = microzig.fx.tick;
+    try std.testing.expectEqual(null, self.tx_capture(.address));
 }
 
 test "a capture failure in Disable emits one untimed proven start and terminal" {
@@ -9782,6 +10111,7 @@ test "normal TX and measurement terminals wait for verified retirement" {
             .tx => {
                 try start_test_tx(iface);
                 microzig.Fixture.raise(&radio.EVENTS_ADDRESS);
+                microzig.Fixture.advance(microzig.fx.tick +% phy.tx_address_lead_us);
                 try std.testing.expect(service_test_radio());
                 try std.testing.expect(iface.poll().? == .tx_started);
             },
@@ -11578,10 +11908,13 @@ test "coex driver: denial bursts preserve CSMA until HIGH, then charge after pro
     try std.testing.expect(microzig.Fixture.dispatch(.RADIO, fake_radio_irq));
     microzig.Fixture.raise(&radio.EVENTS_TXREADY);
     try std.testing.expect(microzig.Fixture.dispatch(.RADIO, fake_radio_irq));
-    const sfd = microzig.fx.tick;
+    const address = microzig.fx.tick;
     microzig.Fixture.raise(&radio.EVENTS_ADDRESS);
     try std.testing.expect(microzig.Fixture.dispatch(.RADIO, fake_radio_irq));
-    try std.testing.expectEqual(sfd +% 20_000, slot.defer_at);
+    // Progress counts from the end of the SFD.
+    microzig.Fixture.advance(microzig.fx.tick +% phy.tx_address_lead_us);
+    try std.testing.expect(microzig.Fixture.dispatch(.TIMER3, timer_interrupt));
+    try std.testing.expectEqual(address +% phy.tx_address_lead_us +% 20_000, slot.defer_at);
     try std.testing.expect(slot.high_requested);
     microzig.Fixture.advance(microzig.fx.tick +% 400);
     microzig.Fixture.raise(&radio.EVENTS_PHYEND);
@@ -12736,6 +13069,7 @@ test "coex driver: on-air deferral survives ACK wait and forbids another attempt
         const admission_deadline = r.coexistence().defer_at.?;
         microzig.Fixture.advance(microzig.fx.tick +% 40);
         microzig.Fixture.raise(&radio.EVENTS_ADDRESS);
+        microzig.Fixture.advance(microzig.fx.tick +% phy.tx_address_lead_us);
         try std.testing.expect(microzig.Fixture.dispatch(.RADIO, fake_radio_irq));
         const sfd_deadline = r.coexistence().defer_at.?;
         try std.testing.expect(phy.tick_reached(sfd_deadline, admission_deadline));
@@ -13812,6 +14146,52 @@ test "coex driver: CC0 counts eligible ACKs withheld for all RX owners" {
             try std.testing.expectEqual(@intFromBool(eligible), r.coex_stats().acks_withheld);
             try std.testing.expect(iface.poll() == null);
         }
+    }
+}
+
+test "coex driver: an unreadable ADDRESS capture faults a TX once" {
+    if (!coex_enabled) return error.SkipZigTest;
+    var r: Radio = undefined;
+    defer owner = null;
+    const iface = try coex_test_begin(&r, .{ .rx_on_when_idle = false });
+    try iface.transmit(&.{ .bytes = &test_ack_request, .channel = 25, .csma_ca = false });
+    fake_start_slot();
+    microzig.Fixture.raise(&radio.EVENTS_TXREADY);
+    try std.testing.expect(microzig.Fixture.dispatch(.RADIO, fake_radio_irq));
+    microzig.fx.ack_capture_stalls = true;
+    microzig.Fixture.raise(&radio.EVENTS_ADDRESS);
+    microzig.Fixture.advance(microzig.fx.tick +% 300);
+    _ = r.tx_sfd_end();
+    r.enter_fault(.missing_capture);
+    _ = fake_end_slot();
+    try std.testing.expectEqual(Interface.Fault{ .reason = .missing_capture }, iface.poll().?.fault);
+    try std.testing.expectEqual(.aborted, iface.poll().?.tx_done.status);
+    try std.testing.expect(iface.poll() == null);
+}
+
+test "coex driver: a TX that faults on air at CC0 has an untimed start" {
+    if (!coex_enabled) return error.SkipZigTest;
+    for ([_]enum { stop_capture, address_capture, other }{ .stop_capture, .address_capture, .other }) |fault| {
+        var r: Radio = undefined;
+        defer owner = null;
+        const iface = try coex_test_begin(&r, .{ .rx_on_when_idle = false });
+        try iface.transmit(&.{ .bytes = &test_ack_request, .channel = 25, .csma_ca = false });
+        fake_start_slot();
+        microzig.Fixture.raise(&radio.EVENTS_TXREADY);
+        try std.testing.expect(microzig.Fixture.dispatch(.RADIO, fake_radio_irq));
+        microzig.fx.ack_capture_stalls = fault == .address_capture;
+        microzig.Fixture.raise(&radio.EVENTS_ADDRESS);
+        microzig.Fixture.advance(microzig.fx.tick +% 300);
+        switch (fault) {
+            .stop_capture => microzig.fx.stop_capture = .missing,
+            .address_capture => microzig.Fixture.raise(&radio.EVENTS_PHYEND),
+            .other => r.enter_fault(.radio_reset),
+        }
+        _ = fake_end_slot();
+        try std.testing.expectEqual(if (fault == .other) Interface.FaultReason.radio_reset else .missing_capture, iface.poll().?.fault.reason);
+        try std.testing.expectEqual(null, iface.poll().?.tx_started.timestamp_us);
+        try std.testing.expectEqual(.aborted, iface.poll().?.tx_done.status);
+        try std.testing.expect(iface.poll() == null);
     }
 }
 

@@ -5,6 +5,11 @@ const std = @import("std");
 // nrf_802154_trx_transmit_ack specify 23 µs for the nRF52 RX END pipeline.
 pub const rx_end_delay_us = 23;
 
+// How far TX ADDRESS precedes the end of the SFD on air. PS v1.11 §6.20
+// defines PHYEND as the last bit sent on air. Measured on an nRF52840, PHYEND
+// follows ADDRESS by the air time of PHR and PSDU plus 22.4 µs, for any length.
+pub const tx_address_lead_us = 22;
+
 pub const symbol_us = 16;
 const turnaround_us = 12 * symbol_us; // IEEE 802.15.4-2006 aTurnaroundTime.
 const tx_ramp_us = 40; // PS v1.11 RADIO, Radio timing, fast ramp-up.
