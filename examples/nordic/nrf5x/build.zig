@@ -126,6 +126,7 @@ pub fn build(b: *std.Build) void {
         .{ .target = xiao_nrf52840_sense, .name = "xiao_nrf52840_sense_selftest_storage", .file = "src/selftest/storage.zig" },
         .{ .target = xiao_nrf52840_sense, .name = "xiao_nrf52840_sense_selftest_analog", .file = "src/selftest/analog.zig" },
         .{ .target = xiao_nrf52840_sense, .name = "xiao_nrf52840_sense_selftest_sense", .file = "src/selftest/sense.zig" },
+        .{ .target = xiao_nrf52840_sense, .name = "xiao_nrf52840_sense_ieee802154_sniffer", .file = "src/ieee802154_sniffer.zig" },
         .{ .target = xiao_nrf52840_sense, .name = "xiao_nrf52840_sense_selftest_ieee802154", .file = "src/selftest/ieee802154.zig" },
         .{ .target = xiao_nrf52840_sense, .name = "xiao_nrf52840_sense_selftest_ieee802154_passive", .file = "src/selftest/ieee802154_passive.zig" },
         .{ .target = xiao_nrf52840_sense, .name = "xiao_nrf52840_sense_selftest_p256", .file = "src/selftest/p256.zig" },

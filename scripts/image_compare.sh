@@ -28,6 +28,7 @@ declare -Ar excluded=(
     ["^xiao_nrf52840_sense_selftest_coex$"]='nRF coexistence bench self-test'
     ["(^|_)coex_154_peer$"]='IEEE 802.15.4 peer for the nRF coexistence bench'
     ["(^|_)coex_ble_central$"]='BLE central for the nRF coexistence bench'
+    ["^xiao_nrf52840_sense_ieee802154_sniffer$"]='IEEE 802.15.4 USB sniffer example'
     ["^xiao_nrf52840_sense_selftest_ieee802154$"]='IEEE 802.15.4 radio self-test'
     ["^xiao_nrf52840_sense_selftest_ieee802154_passive$"]='IEEE 802.15.4 passive radio self-test'
     ["^xiao_nrf52840_sense_selftest_p256$"]='BLE P-256 crypto self-test'

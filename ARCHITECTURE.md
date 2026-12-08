@@ -150,7 +150,7 @@ hardware boundary for future libraries in `modules/`. An OpenThread wrapper can
 implement `otPlatRadio*` over it for on-device minimal and full Thread devices
 (MTD and FTD), or for a radio coprocessor (RCP) running Spinel with the Thread
 stack on the host. A Zigbee stack can use the same interface for end devices,
-routers and coordinators. A sniffer can publish pcap records over USB CDC.
+routers and coordinators. The XIAO nRF52840 Sense sniffer streams pcapng over USB CDC.
 
 The OpenThread wrapper polls one `tx_started` event per on-air attempt,
 including offloaded retries. For each event it sets
@@ -173,8 +173,10 @@ ACK matching and timeouts.
 
 Enhanced ACKs and TX security offload have reserved capability bits. Their
 API and OpenThread mappings will be defined alongside the first implementations.
-No Thread or Zigbee stack, OpenThread wrapper, or sniffer library is implemented
-yet.
+No Thread or Zigbee stack or OpenThread wrapper is implemented yet.
+The port-agnostic sniffer in `drivers/src/ieee802154/` consumes the radio
+interface and exposes a pcapng byte stream for the application to transport.
+See the [sniffer design](docs/design/ieee802154-sniffer.md).
 
 The BLE host lives in `drivers/src/ble/` because it is MicroZig's own protocol stack and the ESP
 HAL re-exports it. `modules/` houses separate packages, such as a future OpenThread wrapper.

@@ -73,6 +73,7 @@ Sections, in order (leave out a section that does not apply; never leave a headi
 | [DHCPv4 server](dhcp-server.md) | the shared access point DHCP server module and its callers |
 | [Base driver interfaces](base-interfaces.md) | portable driver contracts, HAL adapters and consumers |
 | [nRF52840 IEEE 802.15.4 radio](ieee802154.md) | portable 802.15.4 interface and nRF52840 driver |
+| [IEEE 802.15.4 sniffer](ieee802154-sniffer.md) | live Wireshark capture over any 802.15.4 radio |
 | [nRF52840 Bluetooth LE](nrf-ble.md) | SoftDevice Controller glue, MPSL ownership, shared BLE host |
 | [nRF52840 Bluetooth LE and IEEE 802.15.4 coexistence](nrf-ble-ieee802154-coex.md) | MPSL timeslots for the 802.15.4 driver, resource moves, preemption outcomes (design) |
 | [ESP shared registers and the SYSTIMER counter read](esp-shared-registers.md) | atomic updates of multi-owner ESP registers, bounded counter snapshot |
