@@ -282,12 +282,19 @@ test {
     _ = @import("wireless/cyw43439/wifi.zig");
 
     _ = ieee802154.Sniffer;
+    _ = ieee802154.frame;
+    _ = ieee802154.ack;
+    _ = ieee802154.ccm;
+
     _ = ble.host;
     _ = ble.smp;
 }
 
 pub const ieee802154 = struct {
     pub const Sniffer = @import("ieee802154/Sniffer.zig");
+    pub const frame = @import("ieee802154/frame.zig");
+    pub const ack = @import("ieee802154/ack.zig");
+    pub const ccm = @import("ieee802154/ccm.zig");
 };
 
 pub const ble = struct {
