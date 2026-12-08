@@ -29,7 +29,9 @@ installation, including any `wireshark` subdirectory shown there.
 - **Windows.** Install Python 3 with the `py` launcher and run
   `py -3 -m pip install pyserial`. Copy `microzig_802154.bat` and
   `microzig_802154.py` together to the personal extcap directory. The
-  batch launcher uses the same `py -3` interpreter.
+  batch launcher uses the same `py -3` interpreter. The sniffer needs no
+  capture driver. Without Npcap, Wireshark covers its interface list with a
+  message saying so. Click **Don't show this message again** to see the list.
 
 Plug in the board and restart Wireshark. If the interface list shows an
 installation hint for pyserial, install it into the Python that Wireshark
@@ -38,17 +40,20 @@ uses to launch the script. Close other programs that have the serial port open.
 ## Capture in Wireshark
 
 1. Open the options for **MicroZig IEEE 802.15.4** on the capture screen.
-2. Enter a channel or a list such as `11,15,20-22`. Channels are 11–26, with
-   no duplicates. The default is channel 15. The dwell time is in milliseconds
-   and defaults to 100 ms, with a minimum of 10 ms. A list with more than one
-   channel hops in the order given.
+2. Enter a channel or a list such as `11,15,20-22`. Channels are 11–26, and the
+   default is channel 15. The dwell time is in milliseconds and defaults to
+   100 ms, with a minimum of 10 ms. A list with more than one channel hops in
+   the order given.
 3. Enable **Include bad FCS** to see corrupt frames with their original FCS
    bytes. Leave it off to capture only good-FCS frames.
 4. Start capture. Type a new channel list into the interface toolbar's
    **Channels** field and press Enter to retune within the same capture.
-   The dwell setting carries over to the new list. The **Sniffer log** and
-   the status bar report losses and device errors. Stop with Wireshark's
-   normal Stop button.
+   The dwell setting carries over to the new list. Until Wireshark closes,
+   later captures use the toolbar's channels instead of the ones in the
+   options. Clear the field and press Enter to return to the options' channels,
+   or use **Reset** between captures, which also clears the log. The
+   **Sniffer log** and the status bar report losses and device errors. Stop
+   with Wireshark's normal Stop button.
 
 Use Wireshark display filters to narrow the view. This source does not
 implement capture filters. The firmware currently uses the same USB serial

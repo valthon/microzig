@@ -93,7 +93,14 @@ USB ID and serial number without opening any port; `--extcap-dlts` with 283; and
 with channels, dwell and bad-FCS options. `--capture --fifo` opens the port, sends `start`, and
 forwards section, interface and packet blocks. Statistics blocks stay in the script, which reports
 losses and errors to the toolbar log and status bar. A capture to a file keeps them. The toolbar's channel control, on
-`--extcap-control-in`, sends `tune`. On exit the script sends `stop`.
+`--extcap-control-in`, sends `tune`. Wireshark repeats a toolbar edit at the start of each later
+capture, and the script honors it over the configured channels, because the toolbar shows it. It
+waits briefly for that edit before `start`, so no frame comes from another channel; TShark never
+sends it. An edit repeated after `start` is not applied, so it cannot mix channels. It stays in the
+toolbar for the next capture, and the log reports the channels in use. Wireshark forgets an edit when
+the script sets the field to anything else, so a successful `tune` sets nothing, and Wireshark itself
+refuses invalid channels. Clearing the field, or the Reset button, returns to the configured channels.
+On exit the script sends `stop`.
 
 ## Design tables
 
@@ -186,6 +193,8 @@ may turn a frame that just ended into `rx_error.aborted`, which is noted like an
   ring drops or overruns, and existing Zigbee and Thread networks whose frames TShark decodes with a
   correct FCS. With the reader stalled, delivered plus dropped frames equal those received. Retuning
   and quitting over named pipes speaking Wireshark's control protocol work.
+- Wireshark and TShark on Windows capture live from the same board: channel options, toolbar
+  retuning, a rejected channel, stopping and restarting.
 - TShark on Linux captures live through the script, with a replayed device.
 
 ## Open questions
