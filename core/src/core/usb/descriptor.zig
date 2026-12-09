@@ -165,6 +165,18 @@ pub const String = struct {
         const encoded: []const u8 = std.mem.sliceAsBytes(std.unicode.utf8ToUtf16LeStringLiteral(string));
         return .{ .data = &[2]u8{ encoded.len + 2, @backingInt(Type.string) } ++ encoded };
     }
+
+    /// Encodes a descriptor at run time. The caller keeps the result for `data`.
+    pub fn encode_ascii(comptime len: usize, text: *const [len]u8) [2 + 2 * len]u8 {
+        var encoded: [2 + 2 * len]u8 = @splat(0);
+        encoded[0] = encoded.len;
+        encoded[1] = @backingInt(Type.string);
+        for (text, 0..) |char, i| {
+            assert(std.ascii.isAscii(char));
+            encoded[2 + 2 * i] = char;
+        }
+        return encoded;
+    }
 };
 
 /// Describes an endpoint within an interface

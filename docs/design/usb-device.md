@@ -46,6 +46,7 @@ The logger built on it is described in [usb_serial_jtag_logger.md](usb_serial_jt
   slice or `&.{""}` for a zero-length packet (ZLP). A zero return can mean acceptance or refusal.
 - **Control lifetime.** A fresh SETUP replaces pending control data and address changes.
   Retire stale EP0 packets and completions before dispatch. Suspend has no portable class callback.
+  Core sends a `runtime_serial` descriptor in place, so its bytes must not change.
 
 To add a class, supply a `driver_info` factory returning `core/src/core/usb.zig:DriverInfo`.
 Use the descriptor allocator within port limits, start with an interface or association,
