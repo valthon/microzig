@@ -45,6 +45,66 @@ test "form a network and reserve its frame counter on reboot" {
     }
 }
 
+test "the command line forms a network" {
+    var bytes: FlashBytes = @splat(0xff);
+    var flash: Flash = .{ .mem = &bytes };
+    var clock: Clock.TestDevice = .init();
+    var radio: SilentRadio = .{ .clock = &clock };
+    var node: Node = undefined;
+    try node.init(.{
+        .radio = .{ .ptr = &radio, .vtable = &SilentRadio.vtable },
+        .clock = clock.clock_device(),
+        .flash = &flash,
+        .entropy = entropy,
+        .eui64 = .{ 0x02, 0, 0, 0, 0, 0, 0, 0xab },
+        .fatal = fatal,
+    });
+    {
+        const scope = node.enter();
+        defer scope.leave();
+        ot.cli.init(node.instance, Terminal.write);
+        try Terminal.expect("eui64", "02000000000000ab\r\nDone\r\n");
+        try Terminal.expect("dataset init new", "Done\r\n");
+        try Terminal.expect("dataset networkname " ++ "nnnnnnnnnnnnnnnn", "Done\r\n");
+        // The longest dataset in hex does not fit OpenThread's default line.
+        try Terminal.expect("dataset set active " ++ zeros_hex, "Error 7: InvalidArgs\r\n");
+        try Terminal.expect("dataset commit active", "Done\r\n");
+        try Terminal.expect("ifconfig up", "Done\r\n");
+        try Terminal.expect("thread start", "Done\r\n");
+    }
+    for (0..30_000) |_| {
+        node.process();
+        clock.elapse_time(1_000);
+    }
+    {
+        const scope = node.enter();
+        defer scope.leave();
+        try Terminal.expect("state", "leader\r\nDone\r\n");
+        try Terminal.expect("networkname", "nnnnnnnnnnnnnnnn" ++ "\r\nDone\r\n");
+    }
+    try stop(&node);
+}
+
+const zeros_hex: [508]u8 = @splat('0');
+
+const Terminal = struct {
+    var screen: [1024]u8 = undefined;
+    var len: usize = 0;
+
+    fn write(text: []const u8) void {
+        @memcpy(screen[len..][0..text.len], text);
+        len += text.len;
+    }
+
+    fn expect(comptime command: []const u8, comptime reply: []const u8) !void {
+        var buffer: [command.len + 1]u8 = undefined;
+        const line = try std.fmt.bufPrintSentinel(&buffer, "{s}", .{command}, 0);
+        len = 0;
+        ot.cli.input_line(line);
+        try std.testing.expectEqualStrings(reply ++ "> ", screen[0..len]);
+    }
+};
+
 test "instance routing keeps alarms and EUI-64s separate" {
     var first_bytes: FlashBytes = @splat(0xff);
     var second_bytes: FlashBytes = @splat(0xff);

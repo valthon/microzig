@@ -225,7 +225,20 @@ const Network = struct {
 
     fn ping(self: *Network, sender: *Device, peer: *Device, size: u16) !void {
         try sender.send_ping(peer, size, 5_000);
-        try self.wait_ping(sender, peer, size, 5 * second);
+        // Outlast OpenThread's timeout, so that it is ready for another ping.
+        try self.wait_ping(sender, peer, size, 5 * second + second / 10);
+    }
+
+    /// OpenThread can lose an echo while it finds the new place in the mesh of a peer that rejoined.
+    fn ping_moved(self: *Network, sender: *Device, peer: *Device, size: u16) !void {
+        for (0..3) |_| {
+            self.ping(sender, peer, size) catch |err| switch (err) {
+                error.NoEchoReply => continue,
+                else => return err,
+            };
+            return;
+        }
+        return error.NoEchoReply;
     }
 
     fn wait_ping(self: *Network, sender: *Device, peer: *Device, size: u16, budget: u64) !void {
@@ -290,6 +303,75 @@ test "dataset join exchanges small and fragmented IPv6 echo in both directions" 
     try network.audit();
 }
 
+test "a frame outlasts more lost attempts than the radio would retry" {
+    var devices: [2]Device = undefined;
+    var network: Network = undefined;
+    network.init(&devices, 11);
+    defer network.deinit();
+    const leader = &devices[0];
+    const child = &devices[1];
+    try network.form(leader);
+    try attach(&network, child, true);
+    const before = network.medium.frames().len;
+    var sender = leader.radio.id;
+    network.medium.drop_next(12, unicast_from, &sender);
+    try network.ping(leader, child, 16);
+
+    // The receiver tells a repeat by its counter, so every attempt has the first one's.
+    var attempts: usize = 0;
+    var first: ?[]const u8 = null;
+    for (network.medium.frames()[before..]) |*frame| {
+        if (!unicast_from(&sender, frame)) continue;
+        try std.testing.expectEqualSlices(u8, first orelse frame.bytes(), frame.bytes());
+        first = frame.bytes();
+        attempts += 1;
+        if (!frame.dropped) break;
+    }
+    try std.testing.expectEqual(@as(usize, 13), attempts);
+    try network.audit();
+}
+
+test "a resent frame with a CSL phase takes a fresh counter" {
+    var devices: [2]Device = undefined;
+    var network: Network = undefined;
+    network.init(&devices, 14);
+    defer network.deinit();
+    const leader = &devices[0];
+    const child = &devices[1];
+    try network.form(leader);
+    try attach(&network, child, false);
+    {
+        const scope = child.node.enter();
+        defer scope.leave();
+        try ok(c.otLinkSetCslPeriod(child.node.instance, 160_000));
+    }
+    try network.run(5 * second);
+    const before = network.medium.frames().len;
+    var sender = child.radio.id;
+    network.medium.drop_next(3, unicast_from, &sender);
+    try network.ping(child, leader, 16);
+
+    // The phase differs with each launch, and a counter must not secure two different headers.
+    var attempts: usize = 0;
+    var last: ?u32 = null;
+    for (network.medium.frames()[before..]) |*frame| {
+        if (!unicast_from(&sender, frame)) continue;
+        const counter = frame.security.?.counter;
+        if (last) |previous| try std.testing.expect(counter > previous);
+        last = counter;
+        attempts += 1;
+        if (!frame.dropped) break;
+    }
+    try std.testing.expectEqual(@as(usize, 4), attempts);
+    try network.audit();
+}
+
+fn unicast_from(context: ?*anyopaque, frame: *const sim.AirFrame) bool {
+    const sender: *const usize = @ptrCast(@alignCast(context.?));
+    const ack_request = frame.bytes()[0] & 0x20 != 0;
+    return frame.sender == sender.* and ack_request;
+}
+
 fn attach(network: *Network, device: *Device, listening: bool) !void {
     try device.boot();
     try device.child_mode(listening);
@@ -345,11 +427,12 @@ fn joiner_done(result: c.otError, context: ?*anyopaque) callconv(.c) void {
     slot.* = result;
 }
 
+/// A router-eligible child waits a random time, at most 120 s, before it asks (Mle::kRouterSelectionJitter).
 fn attach_router(network: *Network, router: *Device) !void {
     try router.boot();
     try router.use_dataset(&network.dataset);
     try router.start();
-    try network.wait_role(router, c.OT_DEVICE_ROLE_ROUTER, 65 * second);
+    try network.wait_role(router, c.OT_DEVICE_ROLE_ROUTER, 130 * second);
 }
 
 fn disconnect(network: *Network, a: *Device, b: *Device) void {
@@ -785,13 +868,13 @@ test "child and router rejoin from flash and a surviving router replaces a lost 
     try child.discard_after_cut();
     try rejoin(&network, child, c.OT_DEVICE_ROLE_CHILD);
     try expect_eid(&child_eid, child);
-    try network.ping(leader, child, 512);
+    try network.ping_moved(leader, child, 512);
 
     const router_eid = c.otThreadGetMeshLocalEid(router.node.instance).*;
     try router.discard_after_cut();
     try rejoin(&network, router, c.OT_DEVICE_ROLE_ROUTER);
     try expect_eid(&router_eid, router);
-    try network.ping(leader, router, 512);
+    try network.ping_moved(leader, router, 512);
 
     {
         const scope = router.node.enter();
@@ -804,7 +887,7 @@ test "child and router rejoin from flash and a surviving router replaces a lost 
     try network.wait_role(child, c.OT_DEVICE_ROLE_CHILD, 150 * second);
     try rejoin(&network, leader, c.OT_DEVICE_ROLE_CHILD);
     try expect_eid(&leader_eid, leader);
-    try network.ping(router, leader, 512);
+    try network.ping_moved(router, leader, 512);
     try network.ping(leader, router, 16);
     try network.ping(child, router, 512);
     try network.audit();

@@ -128,6 +128,7 @@ pub fn build(b: *std.Build) void {
         .{ .target = xiao_nrf52840_sense, .name = "xiao_nrf52840_sense_selftest_analog", .file = "src/selftest/analog.zig" },
         .{ .target = xiao_nrf52840_sense, .name = "xiao_nrf52840_sense_selftest_sense", .file = "src/selftest/sense.zig" },
         .{ .target = xiao_nrf52840_sense, .name = "xiao_nrf52840_sense_ieee802154_sniffer", .file = "src/ieee802154_sniffer.zig" },
+        .{ .target = xiao_nrf52840_sense, .name = "xiao_nrf52840_sense_openthread_cli", .file = "src/openthread_cli.zig", .thread = true },
         .{ .target = xiao_nrf52840_sense, .name = "xiao_nrf52840_sense_selftest_ieee802154", .file = "src/selftest/ieee802154.zig" },
         .{ .target = xiao_nrf52840_sense, .name = "xiao_nrf52840_sense_selftest_ieee802154_passive", .file = "src/selftest/ieee802154_passive.zig" },
         .{
@@ -153,6 +154,9 @@ pub fn build(b: *std.Build) void {
         const check_link = example.with_ble and configure_link;
         if (!selected and !check_link) continue;
 
+        // OpenThread built for debugging does not fit the chip.
+        const fw_optimize = if (example.thread and optimize == .debug) .small else optimize;
+
         // `add_firmware` basically works like addExecutable, but takes a
         // `microzig.Target` for target instead of a `std.zig.CrossTarget`.
         //
@@ -161,7 +165,7 @@ pub fn build(b: *std.Build) void {
         const fw = mb.add_firmware(.{
             .name = example.name,
             .target = if (example.with_ble) mb.ports.nrf5x.with_ble(example.target) orelse return else example.target,
-            .optimize = optimize,
+            .optimize = fw_optimize,
             .root_source_file = b.path(example.file),
         });
 
@@ -174,6 +178,16 @@ pub fn build(b: *std.Build) void {
             const options = b.addOptions();
             options.addOption(bool, "ble", enhanced_selftest_ble);
             fw.exe.root_module.addOptions("enhanced_options", options);
+        }
+        if (example.thread) {
+            const openthread = b.dependencyLazy("openthread", .{
+                .target = fw.exe.root_module.resolved_target.?,
+                .optimize = fw_optimize,
+                .role = .ftd,
+                .commissioner = true,
+                .cli = true,
+            }) catch return;
+            fw.add_app_import("openthread", openthread.module("openthread"), .{ .depend_on_microzig = true });
         }
         if (std.mem.endsWith(u8, example.name, "kv_store_reset")) {
             fw.exe.root_module.addImport("kv_store_reset_workload", b.createModule(.{
@@ -232,6 +246,7 @@ const Example = struct {
     name: []const u8,
     file: []const u8,
     with_ble: bool = false,
+    thread: bool = false,
 };
 
 const OwnershipCase = enum {

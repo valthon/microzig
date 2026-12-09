@@ -21,6 +21,7 @@
 #define MBEDTLS_ECP_DP_SECP256R1_ENABLED
 #define MBEDTLS_ECP_NIST_OPTIM
 #define MBEDTLS_ENTROPY_C
+#define MBEDTLS_HAVE_ASM
 #define MBEDTLS_HKDF_C
 #define MBEDTLS_HMAC_DRBG_C
 #define MBEDTLS_MD_C
@@ -47,7 +48,8 @@
 #define MBEDTLS_MPI_WINDOW_SIZE 1
 #define MBEDTLS_MPI_MAX_SIZE 32
 #define MBEDTLS_ECP_WINDOW_SIZE 2
-#define MBEDTLS_ECP_FIXED_POINT_OPTIM 0
+// A table of multiples of the base point, in flash. Half of EC-JPAKE is multiplying it.
+#define MBEDTLS_ECP_FIXED_POINT_OPTIM 1
 
 // OpenThread installs its internal heap and the only entropy source.
 #define MBEDTLS_PLATFORM_C

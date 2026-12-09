@@ -988,7 +988,7 @@ test "configuration entry points and getters across phases and pending faults" {
             try expect_equal(@as(u32, 0x07ff_f800), plat.otPlatRadioGetSupportedChannelMask(instance));
             self.adapter.supported_channels = (@as(u32, 1) << 15) | 1;
             try expect_equal(@as(u32, 1) << 15, plat.otPlatRadioGetPreferredChannelMask(instance));
-            try expect_equal(@as(c.otRadioCaps, 0x06ff), plat.otPlatRadioGetCaps(instance));
+            try expect_equal(@as(c.otRadioCaps, 0x06fb), plat.otPlatRadioGetCaps(instance));
 
             plat.otPlatRadioSetPanId(instance, 0x1234);
             plat.otPlatRadioSetShortAddress(instance, 0x5678);
@@ -1163,7 +1163,7 @@ test "secured transmit bytes and counter handoff on retry and key rotation" {
     var request = self.radio.tx_request.?;
     try expect_equal(Radio.TxSecurity.assign_counter, request.security);
     try expect_equal(@as(?i8, -4), request.tx_power);
-    try expect_equal(@as(u8, 3), request.max_frame_retries);
+    try expect_equal(@as(u8, 0), request.max_frame_retries);
     try expect_equal(@as(u8, 4), request.max_csma_backoffs);
     try expect(request.csma_ca);
     try expect(request.receive_after);
@@ -1234,7 +1234,7 @@ test "capability checks require hardware RX continuation and omit optional scan"
     self.radio.caps.energy_scan = false;
     self.radio.caps.alternate_short_address = false;
     try enter(&self, .sleep);
-    try expect_equal(@as(c.otRadioCaps, 0x02fd), plat.otPlatRadioGetCaps(self.instance()));
+    try expect_equal(@as(c.otRadioCaps, 0x02f9), plat.otPlatRadioGetCaps(self.instance()));
     try expect_equal(@as(c.otError, c.OT_ERROR_NOT_IMPLEMENTED), plat.otPlatRadioEnergyScan(self.instance(), 16, 100));
 }
 

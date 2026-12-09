@@ -13,6 +13,7 @@ pub fn build(b: *std.Build) !void {
         "src/esp_peer/protocol.zig",
         "src/pio_selftest/cdc_write.zig",
         "../../wch/ch32v/src/usb_cdc.zig",
+        "../../nordic/nrf5x/src/flash_claim.zig",
         "../../nordic/nrf5x/src/usb_hid.zig",
     }) |source| {
         // Standalone release archives omit sibling examples. Run their host

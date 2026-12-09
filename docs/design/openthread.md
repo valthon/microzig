@@ -88,6 +88,8 @@ Files in `modules/openthread/`:
 - `src/alarm.zig`: millisecond and microsecond alarms over `ClockDevice`. Shared with the RCP.
 - `src/settings.zig`: `otPlatSettings*` over a key-value store.
 - `src/crypto.zig`, `src/platform.zig`: crypto hooks; entropy, logging, reset.
+- `src/cli.zig`, `src/cli.cpp`: OpenThread's command line, behind the `cli` build option.
+  `examples/nordic/nrf5x/src/openthread_cli.zig` is a node that uses it.
 - `src/shim.cpp`: the calls into OpenThread's core that its C API lacks ("Stored before spent").
 - `src/root.zig:Node`: lifecycle, `process`, and the translated OpenThread C API as `c`.
 - `include/openthread-core-microzig-config.h`: every OpenThread option we set.
@@ -305,12 +307,13 @@ A frame's `OT_RADIO_POWER_INVALID` means the configured power.
 
 A 32-bit radio time `t` is the 64-bit time nearest to `now_us` whose low half is `t`.
 
-`init` requires a radio with ACK timeout, retries, CSMA backoff, sleep-to-TX, RX-on-when-idle and
+`init` requires a radio with ACK timeout, CSMA backoff, sleep-to-TX, RX-on-when-idle and
 source match, enhanced ACK, receive-after-transmit, transmit security, and timed transmit and receive,
 and every optional call those and Thread need, so that a missing one, such as `clock_accuracy`, is not
 found only when a sleepy child starts CSL. The adapter reports
-the first four to OpenThread with the last three and per-frame power, and energy scan and the
-alternate short address if present. FEM, coexistence, region and calibrated power always return
+the first three to OpenThread with the last three and per-frame power, and energy scan and the
+alternate short address if present. It never asks the radio to retry: OpenThread retries more often,
+after random waits that grow, and on a busy channel as well as a missing ACK. FEM, coexistence, region and calibrated power always return
 NOT_IMPLEMENTED. Diagnostics are compiled out. The supported and preferred channel masks are 11 to 26 unless the application narrows them.
 
 Source-match `NoSpace` is NO_BUFS and `NotFound` is NO_ADDRESS. OpenThread answers NO_BUFS by marking
@@ -321,7 +324,8 @@ every poll pending, and so does a replay that runs out of space.
 | Quantity | Value | Source | Used in |
 | --- | --- | --- | --- |
 | Sleepy child waits for its data after polling | 100 ms | `OPENTHREAD_CONFIG_MAC_DATA_POLL_TIMEOUT` | longest gap between `process` calls on a parent, erases included |
-| nRF52840 page erase, interrupts masked | 85 ms max | PS v1.11, NVMC electrical specification | a `Set` can erase several times (the store compacts up to `sector_count - 1` sectors), so a parent on internal flash can miss a poll. Where the board has QSPI flash, settings go there: its erase does not stop the CPU |
+| nRF52840 page erase, interrupts masked | 85 ms max | PS v1.11, NVMC electrical specification | a `Set` can erase several times (the store compacts up to `sector_count - 1` sectors), so a parent on internal flash can miss a poll. Where the board has QSPI flash, settings go there: its erase does not stop the CPU. The radio driver itself rides out the erase without a fault |
+| EC-JPAKE on nRF52840 | seconds in one `process` call | measured | nothing else runs while a joiner or a commissioner computes it, so a commissioner's sleepy children miss polls and retry. The main stack stays under 8 KiB |
 | Staging deadline | 10 ms | design choice: an immediate ACK is the only wait it covers, and lasts under a millisecond. It starts after held keys are installed; past it the frame fails and the layer above retries. `next_deadline` includes it, so a sleeping application wakes | `tx_staged`, `scan_staged` |
 | Frame counter writes | one per 1000 frames | `OPENTHREAD_CONFIG_STORE_FRAME_COUNTER_AHEAD` | flash wear, erase rate |
 | Millisecond and microsecond clocks | u32, wrapping | `alarm-milli.h`, `alarm-micro.h` | deadlines compare as `now - t0 >= dt` in u32 |
@@ -464,10 +468,8 @@ Versions read: OpenThread v2026.12.0, ESP-IDF v6.1.1, Zephyr main, nrfxlib v3.4.
 
 ## Open questions
 
-- Does the nRF radio driver ride out an internal-flash page erase (85 ms, interrupts masked) while
-  receiving, or fault? Settled on hardware in step 3. If it faults, erase in partial slices.
 - `hal.nvmc` erase is refused in a BLE image, so a BLE and Thread image needs QSPI settings until it
   is not.
-- Use the CryptoCell library on nRF52840 for SHA-256 and P-256?
-- Main stack needed by EC-JPAKE, measured in step 3.
+- Use the CryptoCell library on nRF52840 for SHA-256 and P-256? It would shorten the EC-JPAKE gap in
+  table 5.
 - Mbed TLS 3.6 LTS ends in 2027. Follow OpenThread when it moves.

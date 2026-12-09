@@ -6,6 +6,7 @@ const Features = struct {
     role: Role = .ftd,
     multiple: bool = false,
     commissioner: bool = false,
+    cli: bool = false,
     max_children: u16 = 10,
 };
 
@@ -16,6 +17,7 @@ pub fn build(b: *std.Build) void {
         .role = b.option(Role, "role", "Thread device role") orelse .ftd,
         .multiple = b.option(bool, "multiple_instances", "Enable multiple instances on the host") orelse false,
         .commissioner = b.option(bool, "commissioner", "Let the device admit joiners") orelse false,
+        .cli = b.option(bool, "cli", "Include OpenThread's command line") orelse false,
         .max_children = b.option(u16, "max_children", "Children a router can hold (default: 10)") orelse 10,
     };
 
@@ -27,6 +29,7 @@ pub fn build(b: *std.Build) void {
         .upstream = upstream,
         .tls = tls,
         .core = source_list(b, upstream, "src/core/CMakeLists.txt", "COMMON_SOURCES", ".cpp"),
+        .cli = source_list(b, upstream, "src/cli/CMakeLists.txt", "COMMON_SOURCES", ".cpp"),
         .crypto = source_list(b, tls, "library/CMakeLists.txt", "src_crypto", ".c"),
         .dtls = source_list(b, tls, "library/CMakeLists.txt", "src_tls", ".c"),
     };
@@ -46,8 +49,9 @@ pub fn build(b: *std.Build) void {
             .optimize = optimize,
         }),
     });
-    configure(b, tests.root_module, sources, b.graph.host, optimize, .{ .multiple = true, .commissioner = true });
+    configure(b, tests.root_module, sources, b.graph.host, optimize, .{ .multiple = true, .commissioner = true, .cli = true });
     _ = add_test_microzig(b, tests.root_module, b.graph.host, optimize);
+    tests.root_module.addCMacro("OPENTHREAD_CONFIG_LOG_LEVEL_INIT", "OT_LOG_LEVEL_CRIT");
     tests.root_module.addCMacro("OPENTHREAD_CONFIG_ASSERT_ENABLE", if (optimize == .debug) "1" else "0");
     tests.root_module.addImport("sim", b.createModule(.{
         .root_source_file = b.path("test/sim.zig"),
@@ -92,13 +96,13 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&b.addRunArtifact(radio_tests).step);
     test_step.dependOn(&b.addRunArtifact(sim_tests).step);
 
-    const check = b.step("check", "Link both Thread roles on Thumb and RV32");
+    const check = b.step("check", "Link both Thread roles on Thumb and RV32, with and without the command line");
     for ([_]std.Target.Query{
         .{ .cpu_arch = .thumb, .cpu_model = .{ .explicit = &std.Target.arm.cpu.cortex_m4 }, .os_tag = .freestanding, .abi = .eabihf },
         .{ .cpu_arch = .riscv32, .cpu_model = .{ .explicit = &std.Target.riscv.cpu.generic_rv32 }, .cpu_features_add = std.Target.riscv.featureSet(&.{ .m, .a, .c }), .os_tag = .freestanding, .abi = .none },
     }) |query| {
         const embedded = b.resolveTargetQuery(query);
-        for ([_]Role{ .ftd, .mtd }) |check_role| {
+        for ([_]Role{ .ftd, .mtd }) |check_role| for ([_]bool{ false, true }) |cli| {
             const fixture = b.createModule(.{
                 .root_source_file = b.path("test/check.zig"),
                 .target = embedded,
@@ -110,12 +114,15 @@ pub fn build(b: *std.Build) void {
                 .target = embedded,
                 .optimize = .small,
             });
-            configure(b, ot, sources, embedded, .small, .{ .role = check_role, .commissioner = check_role == .ftd });
+            configure(b, ot, sources, embedded, .small, .{ .role = check_role, .commissioner = check_role == .ftd, .cli = cli });
+            const check_options = b.addOptions();
+            check_options.addOption(bool, "cli", cli);
+            fixture.addOptions("check_options", check_options);
             const microzig = add_test_microzig(b, ot, embedded, .small);
             fixture.addImport("openthread", ot);
             fixture.addImport("microzig", microzig);
             const exe = b.addExecutable(.{
-                .name = b.fmt("openthread-{t}-{t}", .{ query.cpu_arch.?, check_role }),
+                .name = b.fmt("openthread-{t}-{t}{s}", .{ query.cpu_arch.?, check_role, if (cli) "-cli" else "" }),
                 .root_module = fixture,
             });
             exe.entry = .{ .symbol_name = "_start" };
@@ -123,7 +130,7 @@ pub fn build(b: *std.Build) void {
             // A compile step without a requested binary can skip the linker.
             _ = exe.getEmittedBin();
             check.dependOn(&exe.step);
-        }
+        };
     }
 }
 
@@ -131,6 +138,7 @@ const Sources = struct {
     upstream: *std.Build.Dependency,
     tls: *std.Build.Dependency,
     core: []const []const u8,
+    cli: []const []const u8,
     crypto: []const []const u8,
     dtls: []const []const u8,
 };
@@ -140,6 +148,8 @@ const cxx_flags: []const []const u8 = &.{
     "-std=c++11",              "-fno-exceptions", "-fno-rtti",
     "-fno-threadsafe-statics", "-nostdinc++",     "-Werror=global-constructors",
 };
+
+const tls_flags: []const []const u8 = &.{ "-std=c11", "-ffunction-sections", "-fdata-sections" };
 
 fn configure(
     b: *std.Build,
@@ -156,6 +166,7 @@ fn configure(
     options.addOption(bool, "multiple_instances", features.multiple);
     options.addOption(Role, "role", features.role);
     options.addOption(u16, "max_children", features.max_children);
+    options.addOption(bool, "cli", features.cli);
     module.addOptions("openthread_options", options);
 
     const translate = b.addTranslateC(.{
@@ -192,14 +203,25 @@ fn configure(
         module.addCMacro("MBEDTLS_SSL_SRV_C", "1");
         module.addCMacro("MBEDTLS_SSL_COOKIE_C", "1");
     }
+    if (features.cli) module.addCMacro("MICROZIG_OPENTHREAD_CLI", "1");
     module.addCMacro("PACKAGE_NAME", "\"OPENTHREAD\"");
     module.addCMacro("PACKAGE_VERSION", "\"2026.12.0\"");
 
     module.addCSourceFiles(.{ .root = sources.upstream.path("src/core"), .files = sources.core, .flags = cxx_flags });
     module.addCSourceFile(.{ .file = b.path("src/shim.cpp"), .flags = cxx_flags });
+    if (features.cli) {
+        module.addCSourceFiles(.{ .root = sources.upstream.path("src/cli"), .files = sources.cli, .flags = cxx_flags });
+        module.addCSourceFile(.{ .file = b.path("src/cli.cpp"), .flags = cxx_flags });
+    }
     add_abi(b, module);
-    for ([_][]const []const u8{ sources.crypto, sources.dtls }) |files|
-        module.addCSourceFiles(.{ .root = sources.tls.path("library"), .files = files, .flags = &.{ "-std=c11", "-ffunction-sections", "-fdata-sections" } });
+    for ([_][]const []const u8{ sources.crypto, sources.dtls }) |files| for (files) |file| {
+        // A node runs nothing else while it computes EC-JPAKE, so its arithmetic is built for speed.
+        const hot = optimize == .small and (std.mem.startsWith(u8, file, "bignum") or std.mem.startsWith(u8, file, "ecp"));
+        module.addCSourceFile(.{
+            .file = sources.tls.path("library").path(b, file),
+            .flags = if (hot) tls_flags ++ .{"-O2"} else tls_flags,
+        });
+    };
 }
 
 fn add_abi(b: *std.Build, module: *std.Build.Module) void {

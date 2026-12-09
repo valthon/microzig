@@ -136,6 +136,24 @@ pub const ed_level = phy.ed_level;
 
 pub const Error = Interface.Error;
 
+/// The device's EUI-64, first octet first: Nordic's company ID, then the low 40 bits of the factory
+/// device ID. The same chip has this EUI-64 under nRF Connect (Zephyr's nrf5_get_eui64).
+pub fn eui64() [8]u8 {
+    const id = peripherals.FICR.DEVICEID;
+    return encode_eui64(id[0].raw, id[1].raw);
+}
+
+fn encode_eui64(id0: u32, id1: u32) [8]u8 {
+    var address: [8]u8 = .{ 0xf4, 0xce, 0x36 } ++ @as([5]u8, undefined);
+    std.mem.writeInt(u32, address[3..7], id1, .little);
+    address[7] = @truncate(id0);
+    return address;
+}
+
+test "EUI-64 matches nRF Connect's byte order" {
+    try std.testing.expectEqual([8]u8{ 0xf4, 0xce, 0x36, 0x88, 0x77, 0x66, 0x55, 0x44 }, encode_eui64(0x11223344, 0x55667788));
+}
+
 const Phase = enum {
     off,
     stopping,

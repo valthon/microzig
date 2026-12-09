@@ -9,6 +9,8 @@ const Adapter = @import("radio.zig").Adapter;
 pub const c = @import("c");
 pub const abi = @import("abi.zig");
 pub const settings = @import("settings.zig");
+/// OpenThread's command line, with the package's `cli` option.
+pub const cli = if (options.cli) @import("cli.zig") else @compileError("build the openthread package with .cli = true");
 pub const FatalCause = @import("radio.zig").FatalCause;
 
 comptime {

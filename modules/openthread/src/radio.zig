@@ -16,7 +16,6 @@ const channel_mask: u32 = 0x07ff_f800;
 const staging_us = 10_000;
 const required = Radio.Capabilities{
     .ack_timeout = true,
-    .transmit_retries = true,
     .csma_backoff = true,
     .sleep_to_tx = true,
     .rx_on_when_idle = true,
@@ -393,9 +392,10 @@ pub const Adapter = struct {
             .bytes = frame.psdu[0 .. frame.length - Radio.fcs_len],
             .channel = frame.channel,
             .csma_ca = tx.flags.csma_ca_enabled,
-            // The most the radio takes: IEEE 802.15.4-2015 Tables 85 and 86.
+            // The most the radio takes: IEEE 802.15.4-2015 Table 86.
             .max_csma_backoffs = if (timed) 0 else @min(tx.max_csma_backoffs, 5),
-            .max_frame_retries = if (timed) 0 else @min(tx.max_frame_retries, 7),
+            // OpenThread retries more often than the radio would, after longer waits, and also when the channel is busy.
+            .max_frame_retries = 0,
             .tx_at_us = if (timed) extend_time(self.radio.now_us(), tx.delay_base_time +% tx.delay) else null,
             .tx_power = if (tx.power == c.OT_RADIO_POWER_INVALID) null else tx.power,
             .security = if (tx.flags.is_security_processed or frame.psdu[0] & 0x08 == 0)
@@ -534,7 +534,7 @@ fn extend_time(now: u64, time: u32) u64 {
 
 pub export fn otPlatRadioGetCaps(instance: Instance) c.otRadioCaps {
     const caps = adapter_from(instance).radio.capabilities();
-    var result: c.otRadioCaps = c.OT_RADIO_CAPS_ACK_TIMEOUT | c.OT_RADIO_CAPS_TRANSMIT_RETRIES |
+    var result: c.otRadioCaps = c.OT_RADIO_CAPS_ACK_TIMEOUT |
         c.OT_RADIO_CAPS_CSMA_BACKOFF | c.OT_RADIO_CAPS_SLEEP_TO_TX | c.OT_RADIO_CAPS_TRANSMIT_SEC |
         c.OT_RADIO_CAPS_TRANSMIT_TIMING | c.OT_RADIO_CAPS_RECEIVE_TIMING | c.OT_RADIO_CAPS_TRANSMIT_FRAME_POWER;
     if (caps.energy_scan) result |= c.OT_RADIO_CAPS_ENERGY_SCAN;

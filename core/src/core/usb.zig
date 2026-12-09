@@ -284,8 +284,11 @@ pub const Options = struct {
     bcd_device: types.Version,
     /// String descriptor 0.
     language: descriptor.String.Language = .English,
-    /// Serial number string.
-    serial: []const u8,
+    /// Serial number string. Leave it empty for none, or with `runtime_serial`.
+    serial: []const u8 = "",
+    /// Returns the serial number's descriptor, for one known only at run time, such as a chip ID.
+    /// Called from foreground poll. The data must never change once returned.
+    runtime_serial: ?*const fn () descriptor.String = null,
     /// Largest packet length the hardware supports. Must be a power of 2 and at least 8.
     device_capabilities: DeviceCapabilities,
     /// Called from foreground poll when the bus enters suspend. Do not reenter the controller.
@@ -360,7 +363,14 @@ pub fn DeviceController(options: Options, Configurations: []const type) type {
             var strings: []const []const u8 = &.{};
             strings, const manufacturer_s = dedup_string(strings, vendor.str);
             strings, const product_s = dedup_string(strings, product.str);
-            strings, const serial_s = dedup_string(strings, options.serial);
+            if (options.runtime_serial != null and options.serial.len != 0)
+                @compileError("Set either `serial` or `runtime_serial`");
+            // `dedup_string` never returns the index of the empty string.
+            if (options.runtime_serial != null) strings = strings ++ .{""};
+            strings, const serial_s = if (options.runtime_serial != null)
+                .{ strings, strings.len }
+            else
+                dedup_string(strings, options.serial);
 
             const desc_device: descriptor.Device = .{
                 .bcd_usb = options.bcd_usb orelse options.device_capabilities.max_supported_bcd_usb,
@@ -802,7 +812,9 @@ pub fn DeviceController(options: Options, Configurations: []const type) type {
                 .device => asBytes(&device_descriptor),
                 .device_qualifier => asBytes(comptime &device_descriptor.qualifier()),
                 .configuration => asBytes(&config_descriptor),
-                .string => if (desc_idx < string_descriptors.len)
+                .string => if (options.runtime_serial != null and desc_idx == device_descriptor.serial_s)
+                    options.runtime_serial.?().data
+                else if (desc_idx < string_descriptors.len)
                     string_descriptors[desc_idx].data
                 else {
                     log.warn(
@@ -1123,6 +1135,36 @@ test "completions and interface requests without a configuration reach no driver
     ctl.on_bus_reset(&dev.interface);
     ctl.on_buffer(&dev.interface, comptime cdc.ep_in.endpoint);
     try std.testing.expect(ctl.drivers() == null);
+}
+
+test "the serial number can come from a function" {
+    const Serial = struct {
+        var data = descriptor.String.encode_ascii(4, "0000");
+        fn get() descriptor.String {
+            return .{ .data = &data };
+        }
+    };
+    const options = comptime blk: {
+        var options = test_options();
+        options.serial = "";
+        options.runtime_serial = &Serial.get;
+        break :blk options;
+    };
+    // An unnamed interface after it still has no string.
+    const Controller = DeviceController(options, &.{test_configuration(.{ .echo = drivers.EchoExample{ .itf_string = "" } })});
+    const serial_s = Controller.device_descriptor.serial_s;
+    try std.testing.expect(serial_s != 0);
+    try std.testing.expect(serial_s != Controller.device_descriptor.manufacturer_s);
+    try std.testing.expect(serial_s != Controller.device_descriptor.product_s);
+    try std.testing.expectEqual(0, Controller.config_descriptor.drv.echo.itf.interface_s);
+
+    var dev: TestDevice = .{};
+    var ctl: Controller = .init;
+    Serial.data = descriptor.String.encode_ascii(4, "1A2B");
+    ctl.on_setup_req(&dev.interface, &test_get_descriptor(0x0300 | @as(u16, serial_s), 255));
+    try std.testing.expectEqualSlices(u8, "\x0a\x031\x00A\x002\x00B\x00", dev.last_written_data[0..dev.last_written_len]);
+    ctl.on_setup_req(&dev.interface, &test_get_descriptor(0x0300 | @as(u16, Controller.device_descriptor.product_s), 255));
+    try std.testing.expectEqualSlices(u8, "\x0a\x03t\x00e\x00s\x00t\x00", dev.last_written_data[0..dev.last_written_len]);
 }
 
 fn test_get_descriptor(value: u16, length: u16) types.SetupPacket {
