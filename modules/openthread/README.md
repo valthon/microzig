@@ -55,6 +55,11 @@ disable Thread, IPv6, and the link before calling `node.deinit()`.
 A router holds up to 10 children; `max_children` changes that, and the settings store grows with
 it. Set `commissioner = true` on a device that admits joiners.
 
+`cli = true` adds OpenThread's command line. Call `openthread.cli.init(node.instance, write)` after
+`node.init`, and pass each line to `openthread.cli.input_line`. It also compiles in OpenThread's log,
+which the `log level` command controls, and the MAC filter. For a complete node, see
+`examples/nordic/nrf5x/src/openthread_cli.zig`.
+
 Host builds can set `multiple_instances = true` to run up to three instances
 in the same foreground context. Before calling the C API directly, enter the
 node's scope with `const scope = node.enter();` and `defer scope.leave();`.

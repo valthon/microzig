@@ -88,6 +88,7 @@ Files in `modules/openthread/`:
 - `src/alarm.zig`: millisecond and microsecond alarms over `ClockDevice`. Shared with the RCP.
 - `src/settings.zig`: `otPlatSettings*` over a key-value store.
 - `src/crypto.zig`, `src/platform.zig`: crypto hooks; entropy, logging, reset.
+- `src/cli.zig`, `src/cli.cpp`: OpenThread's command line, behind the `cli` build option.
 - `src/shim.cpp`: the calls into OpenThread's core that its C API lacks ("Stored before spent").
 - `src/root.zig:Node`: lifecycle, `process`, and the translated OpenThread C API as `c`.
 - `include/openthread-core-microzig-config.h`: every OpenThread option we set.
