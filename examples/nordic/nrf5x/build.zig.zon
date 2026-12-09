@@ -4,6 +4,7 @@
     .version = "0.0.0",
     .dependencies = .{
         .example_support = .{ .path = "../../shared" },
+        .openthread = .{ .path = "../../../modules/openthread" },
         .microzig = .{ .path = "../../.." },
     },
 

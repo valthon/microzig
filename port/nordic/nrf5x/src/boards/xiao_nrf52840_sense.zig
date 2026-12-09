@@ -97,6 +97,11 @@ pub const mic_edge: nrf.pdm.Edge = .LeftRising;
 /// happen, the bootloader fallback's watchdog lands the board in UF2 mode.
 pub fn reboot_to_bootloader() noreturn {
     microzig.chip.peripherals.POWER.GPREGRET.write(.{ .GPREGRET = 0x57 });
+    reset();
+}
+
+/// Resets the chip. The bootloader starts the application again.
+pub fn reset() noreturn {
     const scb = microzig.cpu.peripherals.scb;
     asm volatile ("dsb" ::: .{ .memory = true });
     scb.AIRCR.write(.{
