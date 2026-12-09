@@ -305,12 +305,13 @@ A frame's `OT_RADIO_POWER_INVALID` means the configured power.
 
 A 32-bit radio time `t` is the 64-bit time nearest to `now_us` whose low half is `t`.
 
-`init` requires a radio with ACK timeout, retries, CSMA backoff, sleep-to-TX, RX-on-when-idle and
+`init` requires a radio with ACK timeout, CSMA backoff, sleep-to-TX, RX-on-when-idle and
 source match, enhanced ACK, receive-after-transmit, transmit security, and timed transmit and receive,
 and every optional call those and Thread need, so that a missing one, such as `clock_accuracy`, is not
 found only when a sleepy child starts CSL. The adapter reports
-the first four to OpenThread with the last three and per-frame power, and energy scan and the
-alternate short address if present. FEM, coexistence, region and calibrated power always return
+the first three to OpenThread with the last three and per-frame power, and energy scan and the
+alternate short address if present. It never asks the radio to retry: OpenThread retries more often,
+after random waits that grow, and on a busy channel as well as a missing ACK. FEM, coexistence, region and calibrated power always return
 NOT_IMPLEMENTED. Diagnostics are compiled out. The supported and preferred channel masks are 11 to 26 unless the application narrows them.
 
 Source-match `NoSpace` is NO_BUFS and `NotFound` is NO_ADDRESS. OpenThread answers NO_BUFS by marking
