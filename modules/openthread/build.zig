@@ -141,6 +141,8 @@ const cxx_flags: []const []const u8 = &.{
     "-fno-threadsafe-statics", "-nostdinc++",     "-Werror=global-constructors",
 };
 
+const tls_flags: []const []const u8 = &.{ "-std=c11", "-ffunction-sections", "-fdata-sections" };
+
 fn configure(
     b: *std.Build,
     module: *std.Build.Module,
@@ -198,8 +200,14 @@ fn configure(
     module.addCSourceFiles(.{ .root = sources.upstream.path("src/core"), .files = sources.core, .flags = cxx_flags });
     module.addCSourceFile(.{ .file = b.path("src/shim.cpp"), .flags = cxx_flags });
     add_abi(b, module);
-    for ([_][]const []const u8{ sources.crypto, sources.dtls }) |files|
-        module.addCSourceFiles(.{ .root = sources.tls.path("library"), .files = files, .flags = &.{ "-std=c11", "-ffunction-sections", "-fdata-sections" } });
+    for ([_][]const []const u8{ sources.crypto, sources.dtls }) |files| for (files) |file| {
+        // A node runs nothing else while it computes EC-JPAKE, so its arithmetic is built for speed.
+        const hot = optimize == .small and (std.mem.startsWith(u8, file, "bignum") or std.mem.startsWith(u8, file, "ecp"));
+        module.addCSourceFile(.{
+            .file = sources.tls.path("library").path(b, file),
+            .flags = if (hot) tls_flags ++ .{"-O2"} else tls_flags,
+        });
+    };
 }
 
 fn add_abi(b: *std.Build, module: *std.Build.Module) void {
