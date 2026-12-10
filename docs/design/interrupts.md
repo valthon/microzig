@@ -61,6 +61,11 @@ Applications use priorities 2–7.
 - ESP C3/C6 critical sections restore the previous interrupt state and can be nested.
   The [ESP shared register design](esp-shared-registers.md) lists the register transactions
   and the spans where callers must keep interrupts masked.
+- An image can instrument selected sections through `critical_sections(site)`. Hooks
+  can use an enum-indexed site (`record_site`) or the legacy return-address form (`record`).
+  For an indexed site the core samples after masking and records the elapsed cycles before
+  restoring interrupts, so the reading excludes the mask and restore instructions and the
+  recording overhead. The legacy form samples before masking and records after restoring.
 - A HAL that owns a vector declares it: `hal.default_interrupts` on Cortex-M and WCH installs the
   HAL's handler (and an app override is a compile error); `expect_handler` on ESP makes a missing
   app handler a compile error. Exceptions today: ESP 802.15.4 checks its ACK handler in
