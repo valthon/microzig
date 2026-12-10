@@ -61,12 +61,23 @@ pub const Control = struct {
     /// A control write was stalled. Nothing else is triggered for it.
     stalled: bool = false,
 
+    /// What a request the port refused holds: no request, and `stalled`, so every method
+    /// returns `.none`. The port has stalled it, and it is not dispatched to the controller
+    /// (docs/design/usb-device.md, "Nordic EP0 action racing a new SETUP", "A refused
+    /// request").
+    pub const refused: Control = .{ .answered = true, .stalled = true };
+
     /// A SETUP packet arrived. It ends the transfer before it, finished or not.
+    ///
+    /// SET_ADDRESS gets no data stage whatever its wLength: the peripheral handles the
+    /// transfer, and software initiates nothing for it (6.35.9, Note). Every method that
+    /// returns an action returns `.none` for it.
     pub fn setup(self: *Control, packet: Setup) void {
+        const set_address = is_set_address(packet.request_type, packet.request);
         self.* = .{
             .direction = if (packet.request_type & 0x80 != 0) .in else .out,
-            .remaining = packet.length,
-            .set_address = is_set_address(packet),
+            .remaining = if (set_address) 0 else packet.length,
+            .set_address = set_address,
             .set_configuration = is_set_configuration(packet),
         };
     }
@@ -109,6 +120,7 @@ pub const Control = struct {
     /// The stall is the answer the request gets, also when the packet was the first:
     /// `setup_handled` has nothing to add to it.
     pub fn in_failed(self: *Control) Action {
+        if (self.stalled or self.set_address) return .none;
         self.answered = true;
         self.remaining = 0;
         self.in_last = false;
@@ -131,7 +143,7 @@ pub const Control = struct {
     /// anomaly 199, Workaround). A timeout quarantines the HAL and suppresses all tasks,
     /// including the task this returns.
     pub fn in_done(self: *Control) Action {
-        if (!self.in_last) return .none;
+        if (!self.in_last or self.set_address) return .none;
         self.in_last = false;
         return .status;
     }
@@ -220,6 +232,7 @@ pub const Control = struct {
     /// The data stage ends with the last byte of wLength or with a packet shorter than the
     /// endpoint's maximum; until then the next packet is let through.
     pub fn out_packet(self: *Control, len: u16, max_packet_size: u16) Action {
+        if (self.stalled or self.set_address) return .none;
         self.remaining = if (len < max_packet_size) 0 else self.remaining -| len;
         return if (self.remaining == 0) .status else .rcvout;
     }
@@ -230,6 +243,7 @@ pub const Control = struct {
     /// (in both data and status stages) through the EP0STALL task" (6.35.9). The controller
     /// is not told of the packet, and whatever it says later triggers nothing.
     pub fn out_failed(self: *Control) Action {
+        if (self.stalled or self.set_address) return .none;
         self.remaining = 0;
         self.stalled = true;
         return .stall;
@@ -237,9 +251,20 @@ pub const Control = struct {
 };
 
 /// Whether a SETUP packet is SET_ADDRESS: a standard request to the device, host to device
-/// (bmRequestType 0x00), with bRequest 5.
-fn is_set_address(packet: Setup) bool {
-    return packet.request_type == 0x00 and packet.request == 0x05;
+/// (bmRequestType 0x00), with bRequest 5. Takes those two fields alone, so that `usbd.zig` can
+/// tell a latched SET_ADDRESS from two register reads.
+pub fn is_set_address(request_type: u8, request: u8) bool {
+    return request_type == 0x00 and request == 0x05;
+}
+
+/// Whether a request other than SET_ADDRESS is served even though it may have taken over a
+/// status task written for the request before it: it has no data stage (wLength 0).
+/// Completing its status stage is the answer the controller gives such a request when it
+/// accepts it, so a status stage the old task let through gave it nothing it would not have
+/// had (docs/design/usb-device.md, "Nordic EP0 action racing a new SETUP", Decision, step 3).
+/// SET_ADDRESS is left to the peripheral after any task, before this is asked.
+pub fn served_after_status(packet: Setup) bool {
+    return packet.length == 0;
 }
 
 /// Whether a SETUP packet is SET_CONFIGURATION: a standard request to the device, host to
@@ -464,6 +489,21 @@ test "SET_ADDRESS gets neither a status stage nor a stall" {
     ep0.setup(set_address);
     try std.testing.expectEqual(Action.none, ep0.setup_handled());
 
+    // A wLength that is not 0 opens no data stage: no packet is let in or taken out, and
+    // nothing the controller or the bus does gets a task written.
+    ep0.setup(.{ .request_type = 0x00, .request = 5, .length = 1 });
+    try std.testing.expect(!ep0.out_data_stage());
+    try std.testing.expect(!ep0.in_data_stage());
+    try std.testing.expectEqual(Action.none, ep0.listen());
+    try std.testing.expectEqual(Action.none, ep0.out_packet(1, 64));
+    try std.testing.expectEqual(Action.none, ep0.out_handled());
+    try std.testing.expectEqual(Action.none, ep0.out_failed());
+    try std.testing.expectEqual(Action.none, ep0.ack());
+    ep0.in_packet(1, 64);
+    try std.testing.expectEqual(Action.none, ep0.in_done());
+    try std.testing.expectEqual(Action.none, ep0.in_failed());
+    try std.testing.expectEqual(Action.none, ep0.setup_handled());
+
     // Only the standard request to the device is SET_ADDRESS: not request 5 of a class, not
     // SET_CONFIGURATION (9), and not request 5 in the other direction. Each of those gets
     // its status stage, also right after a SET_ADDRESS.
@@ -645,4 +685,38 @@ test "a SETUP packet ends a control write the controller was listening for" {
     try std.testing.expectEqual(Action.none, ep0.out_handled());
     ep0.in_packet(18, 64);
     try std.testing.expectEqual(Action.status, ep0.in_done());
+}
+
+test "a refused request answers nothing" {
+    var ep0: Control = .refused;
+    try std.testing.expectEqual(Action.none, ep0.setup_handled());
+    try std.testing.expectEqual(Action.none, ep0.ack());
+    try std.testing.expectEqual(Action.none, ep0.listen());
+    try std.testing.expectEqual(Action.none, ep0.in_done());
+    try std.testing.expectEqual(Action.none, ep0.in_failed());
+    try std.testing.expectEqual(Action.none, ep0.out_handled());
+    try std.testing.expectEqual(Action.none, ep0.out_packet(7, 64));
+    try std.testing.expectEqual(Action.none, ep0.out_failed());
+    try std.testing.expect(!ep0.configured());
+    try std.testing.expect(!ep0.in_data_stage());
+    try std.testing.expect(!ep0.out_data_stage());
+    try std.testing.expect(!ep0.out_take());
+
+    // The next SETUP packet starts afresh.
+    ep0.setup(get_descriptor(255));
+    try std.testing.expectEqual(Action.stall, ep0.setup_handled());
+}
+
+test "only a request without data is served after a status task" {
+    try std.testing.expect(served_after_status(set_line_coding(0)));
+    try std.testing.expect(served_after_status(.{ .request_type = 0x00, .request = 9, .length = 0 }));
+    try std.testing.expect(!served_after_status(set_line_coding(7)));
+    try std.testing.expect(!served_after_status(get_descriptor(18)));
+}
+
+test "SET_ADDRESS is told by bmRequestType and bRequest alone" {
+    try std.testing.expect(is_set_address(0x00, 5));
+    try std.testing.expect(!is_set_address(0x80, 5));
+    try std.testing.expect(!is_set_address(0x00, 9));
+    try std.testing.expect(!is_set_address(0x21, 5));
 }

@@ -97,6 +97,25 @@ const EASYDMA_WAIT_TURNS: u32 = 1 << 20;
 /// out: it does not call `leave_low_power`.
 const WAKE_WAIT_TURNS: u32 = 1 << 20;
 
+/// How long an EP0 action is watched for a new SETUP after it takes effect, in DWT cycles and
+/// at most as many loop turns: 4 us at 64 MHz. A SETUP can take over a task written shortly
+/// before EVENTS_EP0SETUP reads set, and the bench saw every such SETUP within a poll of this
+/// length (docs/design/usb-device.md, "Nordic EP0 action racing a new SETUP", EP0 action
+/// timing budget, and CF in EP0 race bench).
+const ep0_confirm_cycles: u32 = 256;
+
+/// How long the watch of an EP0 IN load waits for ENDEPIN[0] with PRIMASK set before it goes
+/// on unmasked: 16 us at 64 MHz (same section, timing budget). An 8-byte EP0 IN EasyDMA took
+/// 214 cycles on the bench; a 64-byte one is not measured.
+const ep0_dma_masked_cycles: u32 = 1024;
+
+/// The site under which `USBD.ep0_mask` enters its section. In a BLE image it is a member of
+/// `hal/radio/ble.zig:CriticalSectionSite`, so the self-test reports it beside the BLE glue's
+/// sites; without BLE no image times critical sections.
+const ep0_section_site = if (ble_enabled) microzig.hal.ble.CriticalSectionSite.usbd_ep0 else .usbd_ep0;
+const Ep0Sections = microzig.interrupt.critical_sections(ep0_section_site);
+const Ep0Section = @TypeOf(Ep0Sections.enter_critical_section());
+
 // EVENTCAUSE (nRF52840 PS v1.1, 6.35.13.25); every bit is cleared by writing 1 to it.
 const CAUSE_SUSPEND: u32 = 1 << 8;
 const CAUSE_RESUME: u32 = 1 << 9;
@@ -158,6 +177,12 @@ pub const USBD = struct {
     eps_out: [NUM_EP]EP_Config = @splat(.{}),
     /// Where the control transfer on endpoint 0 stands.
     control: ep0.Control = .{},
+    /// A confirm saw a SETUP after an EP0 action and stalled it: the request it latched may
+    /// have taken over the action, so `poll` stalls it again and does not dispatch it, unless
+    /// the request `poll` reads is SET_ADDRESS. Set only by a confirm (`ep0_watch`), never for
+    /// a SET_ADDRESS; cleared by `poll`'s SETUP branch and by
+    /// `reset_endpoint_state` (reset, detach, enable). Foreground only.
+    refused: bool = false,
     /// The length of the packet of a control write's data stage that `poll` copied into
     /// `bufs_out[0]` and told the controller of.
     control_out_len: u32 = 0,
@@ -252,6 +277,9 @@ pub const USBD = struct {
             peripherals.USBD.EPOUT[i].MAXCNT.write_raw(0);
         }
         cpu.interrupt.clear_pending(.USBD);
+        // The EP0 confirm waits count DWT cycles. They are bounded in loop turns as well, so
+        // a counter that cannot be enabled only makes them end by turns.
+        suspend_io.enable_counter() catch {};
         return .{
             .interface = .{ .vtable = &vtable },
         };
@@ -423,28 +451,40 @@ pub const USBD = struct {
                     // trigger on_buffer for the next transfer.
                     peripherals.USBD.EVENTS_EP0DATADONE.write_raw(0);
 
-                    const setup: usb.types.SetupPacket = .{
-                        .request_type = @bitCast(@as(u8, @intCast(peripherals.USBD.BMREQUESTTYPE.raw))),
-                        .request = @intCast(peripherals.USBD.BREQUEST.raw),
-                        .value = .from(@as(u16, @intCast(peripherals.USBD.WVALUEH.raw)) << 8 | @as(u16, @intCast(peripherals.USBD.WVALUEL.raw))),
-                        .index = .from(@as(u16, @intCast(peripherals.USBD.WINDEXH.raw)) << 8 | @as(u16, @intCast(peripherals.USBD.WINDEXL.raw))),
-                        .length = .from(@as(u16, @intCast(peripherals.USBD.WLENGTHH.raw)) << 8 | @as(u16, @intCast(peripherals.USBD.WLENGTHL.raw))),
-                    };
+                    const setup = read_setup();
                     if (builtin.is_test) testing.after_register_access(.setup_snapshot);
-                    // A newer SETUP can replace those registers while we read them.
+                    // A confirm saw this SETUP, or one that this one replaced, after an EP0
+                    // action, and stalled it. Its request may have taken over that action, and
+                    // the host saw it fail, so it is not dispatched: its side effects would be
+                    // ones the host does not know of (docs/design/usb-device.md, "Nordic EP0
+                    // action racing a new SETUP", "A refused request").
+                    //
+                    // A confirm never refuses SET_ADDRESS, but one can replace the refused
+                    // request before this read. It is dispatched all the same: the peripheral
+                    // answers it by itself, whatever the port refused before it, and software
+                    // shall not process it "other than updating its state machine" (nRF52840
+                    // PS v1.11 §6.35.9, Note), which is the controller's.
+                    const refused = self.refused and !ep0.is_set_address(@bitCast(setup.request_type), setup.request);
+                    self.refused = false;
+                    if (refused) self.control = .refused;
+                    // A newer SETUP can replace those registers while we read them. It did
+                    // not meet the action that was refused, and the next poll dispatches it.
                     if (ep0_superseded()) return;
-                    self.control.setup(.{
-                        .request_type = @bitCast(setup.request_type),
-                        .request = setup.request,
-                        .length = setup.length.native(),
-                    });
-                    self.opened_in = 0;
-                    self.opened_out = 0;
-                    controller.on_setup_req(&self.interface, &setup);
-                    // Leave the event for the reset path and skip the old reply and completions.
-                    if (self.dma.faulted or peripherals.USBD.EVENTS_USBRESET.raw != 0) return;
-                    // The controller answers a request before it returns, or not at all.
-                    self.ep0_trigger(self.control.setup_handled());
+                    if (refused) {
+                        // Stall it again, so that a request that replaced the refused one is
+                        // not left NAKing until the host gives up; a new SETUP overrides an EP0
+                        // stall (nRF52840 PS v1.11 §6.35.8, Note).
+                        self.ep0_trigger(.stall);
+                    } else {
+                        self.control.setup(ep0_setup(&setup));
+                        self.opened_in = 0;
+                        self.opened_out = 0;
+                        controller.on_setup_req(&self.interface, &setup);
+                        // Leave the event for the reset path and skip the old reply and completions.
+                        if (self.dma.faulted or peripherals.USBD.EVENTS_USBRESET.raw != 0) return;
+                        // The controller answers a request before it returns, or not at all.
+                        self.ep0_trigger(self.control.setup_handled());
+                    }
 
                     // The host selected a configuration, or none (value 0). The controller
                     // opened the endpoints of the one it selected and has no word for those
@@ -893,6 +933,9 @@ pub const USBD = struct {
         self.eps_in = @splat(.{});
         self.eps_out = @splat(.{});
         self.control = .{};
+        // The request after a reset is a new SETUP, which does not inherit an old task
+        // (docs/design/usb-device.md, "Nordic EP0 action racing a new SETUP").
+        self.refused = false;
         self.control_out_len = 0;
         self.out_len = @splat(0);
         self.in_busy = @splat(false);
@@ -935,7 +978,8 @@ pub const USBD = struct {
     /// On timeout quarantine the instance, its buffers and the workaround until system
     /// reset. Returning an error must not make a possibly active DMA's buffer reusable.
     fn run_easydma(self: *Self, dir: usb.types.Dir, i: u4) bool {
-        var io: DMA_IO = .{ .dir = dir, .i = i };
+        var io: DMA_IO = .{ .dev = self, .dir = dir, .i = i };
+        defer io.unmask();
         if (!self.dma.run(&io) or io.skipped) return false;
         // A task that was issued owns EasyDMA through END, even if the transfer
         // is now stale. Leave the event for poll and drop the obsolete result.
@@ -943,9 +987,29 @@ pub const USBD = struct {
     }
 
     const DMA_IO = struct {
+        dev: *Self,
         dir: usb.types.Dir,
         i: u4,
         skipped: bool = false,
+        /// EP0 IN only: the masked section that the guard, the write and the confirm run in,
+        /// while it is held.
+        section: ?Ep0Section = null,
+        /// EP0 IN only: the confirm still watches for a SETUP. A SETUP sighting, stalled or
+        /// left to `poll`, or a USBRESET sighting ends the watch; the wait for ENDEPIN[0] goes
+        /// on.
+        watching: bool = false,
+
+        fn ep0_in(io: *const @This()) bool {
+            return io.i == 0 and io.dir == .in;
+        }
+        /// Leaves the section if it is held. `run_easydma` defers it, so every path leaves;
+        /// the masked bound and `end` call it earlier, for the timing.
+        fn unmask(io: *@This()) void {
+            if (io.section) |section| {
+                io.section = null;
+                ep0_unmask(section);
+            }
+        }
 
         pub fn begin(_: *@This()) void {
             errata.dma_begin();
@@ -954,12 +1018,21 @@ pub const USBD = struct {
         pub fn start(io: *@This()) void {
             // Check after the anomaly 199 pre-DMA write as well as PTR, MAXCNT
             // and the END clear. STARTEPIN0 captures that buffer for USB traffic
-            // (nRF52840 PS v1.8, §6.35.9.1 and §6.35.13.1).
+            // (nRF52840 PS v1.11, §6.35.8, Tasks).
+            if (io.ep0_in()) {
+                // An EP0 IN load is guarded, written and confirmed with PRIMASK set: the
+                // IN data is exposed to a new SETUP from the start of the EasyDMA (DMAa in
+                // docs/design/usb-device.md, EP0 race bench).
+                io.section = ep0_mask();
+                io.skipped = !ep0_task(&peripherals.USBD.TASKS_STARTEPIN[0]);
+                io.watching = !io.skipped;
+                return;
+            }
             if (io.i == 0) {
-                io.skipped = !switch (io.dir) {
-                    .in => ep0_task(&peripherals.USBD.TASKS_STARTEPIN[0]),
-                    .out => ep0_task(&peripherals.USBD.TASKS_STARTEPOUT[0]),
-                };
+                // EP0 OUT keeps the guard alone: the copy only moves a received packet to
+                // RAM, and for OUT "it is up to software to allow the next transaction over
+                // USB" (§6.35.8, Tasks). The post-DMA check drops a superseded result.
+                io.skipped = !ep0_task(&peripherals.USBD.TASKS_STARTEPOUT[0]);
                 return;
             }
             suspend_io.start_dma(io.dir, io.i);
@@ -967,13 +1040,136 @@ pub const USBD = struct {
         pub fn wait(io: *@This()) bool {
             // With no task issued there is no END to wait for. The workaround
             // can be cleared immediately because no DMA owns the channel.
-            return io.skipped or wait_easydma(io.dir, io.i);
+            if (io.skipped) return true;
+            if (io.ep0_in()) return io.dev.wait_ep0_in(io);
+            return wait_easydma(io.dir, io.i);
         }
-        pub fn end(_: *@This()) void {
+        pub fn end(io: *@This()) void {
             errata.dma_end();
             if (builtin.is_test) testing.after_register_access(.dma_end);
+            if (io.ep0_in() and io.watching) {
+                // The IN transaction is armed at ENDEPIN[0] (§6.35.8, Tasks): watch for
+                // `ep0_confirm_cycles` after it, masked again if the END came unmasked.
+                if (io.section == null) io.section = ep0_mask();
+                io.dev.ep0_confirm(false);
+            }
+            io.unmask();
         }
     };
+
+    /// The wait for ENDEPIN[0] after an EP0 IN load, which is also its confirm until the END
+    /// (docs/design/usb-device.md, "Nordic EP0 action racing a new SETUP", Decision, step 3).
+    /// Each turn looks for a SETUP while the watch lasts, through `ep0_watch`, which writes the
+    /// STALL at first sight where one is due, with the anomaly 199 workaround still applied
+    /// (nRF52840 Revision 3 Errata, anomaly 199), and then for the END. With PRIMASK set for at
+    /// most `ep0_dma_masked_cycles` cycles and as many turns; then the section is left and the wait
+    /// goes on as `wait_easydma`'s does, to `EASYDMA_WAIT_TURNS`, where `ep0_watch` enters the
+    /// section again only for a SETUP it sees, to check it and write the STALL. A task already
+    /// issued keeps EasyDMA through END (§6.35.8, Events), so a SETUP sighting, with or without a
+    /// STALL, or a reset ends only the watch.
+    fn wait_ep0_in(self: *Self, io: *DMA_IO) bool {
+        const start = suspend_io.cycles();
+        var turns: u32 = 0;
+        while (turns < EASYDMA_WAIT_TURNS) : (turns += 1) {
+            if (builtin.is_test) testing.after_register_access(.ep0_confirm_turn);
+            if (io.watching and self.ep0_watch(false, io.section != null) != .clear) io.watching = false;
+            if (peripherals.USBD.EVENTS_ENDEPIN[0].raw != 0) {
+                peripherals.USBD.EVENTS_ENDEPIN[0].write_raw(0);
+                if (builtin.is_test) testing.after_register_access(.ep0_in_end);
+                return true;
+            }
+            if (io.section != null and (turns + 1 >= ep0_dma_masked_cycles or
+                suspend_io.cycles() -% start >= ep0_dma_masked_cycles)) io.unmask();
+        }
+        return false;
+    }
+
+    /// Enters the masked section of an EP0 action, through the timed wrapper so that a BLE
+    /// image's self-test reports it (`ep0_section_site`). Not inlined: every EP0 section is
+    /// then entered from one return address, and the self-test counts one site.
+    noinline fn ep0_mask() Ep0Section {
+        return Ep0Sections.enter_critical_section();
+    }
+
+    fn ep0_unmask(section: Ep0Section) void {
+        section.leave();
+        if (builtin.is_test) testing.after_register_access(.ep0_section_left);
+    }
+
+    const Watch = enum { clear, setup, reset };
+
+    /// One look for a SETUP or a reset during a confirm. On a SETUP, TASKS_EP0STALL is
+    /// written at once and the request is refused (`refused`), with two exceptions, which
+    /// `poll` then dispatches as any other request: SET_ADDRESS, after any task, and a request
+    /// without a data stage after EP0STATUS (`ep0.served_after_status`). The SETUP registers
+    /// are valid once EP0SETUP is set (nRF52840 PS v1.11, §6.35.8, Events). A reset alone only
+    /// ends the watch: the request after it is a new SETUP. Neither event is cleared here;
+    /// `poll` owns both.
+    ///
+    /// `masked` tells whether the caller holds the EP0 section. If it does not (the unmasked
+    /// part of `wait_ep0_in`), the section is entered once EP0SETUP reads set, so that the
+    /// reads of the latched request and the STALL write run with PRIMASK set: no interrupt
+    /// can come between the check and the write and let a SET_ADDRESS replace the request
+    /// there.
+    fn ep0_watch(self: *Self, status_task: bool, masked: bool) Watch {
+        if (peripherals.USBD.EVENTS_EP0SETUP.raw != 0) {
+            const section: ?Ep0Section = if (masked) null else ep0_mask();
+            defer if (section) |held| ep0_unmask(held);
+            // "The USBD peripheral handles the SetAddress transfer by itself. As a
+            // consequence, the software shall not process this command other than updating
+            // its state machine [...], nor initiate a status stage" (§6.35.9, Note): no task
+            // is written for it, whatever task it may have taken over. Only the two registers
+            // that name it are read, so that any other STALL is still written at once
+            // (design step 3); the rest are read for a status task only.
+            if (latched_set_address()) return .setup;
+            if (status_task and ep0.served_after_status(ep0_setup(&read_setup()))) return .setup;
+            if (builtin.is_test) testing.after_register_access(.ep0_request_checked);
+            peripherals.USBD.TASKS_EP0STALL.write_raw(1);
+            self.refused = true;
+            return .setup;
+        }
+        if (peripherals.USBD.EVENTS_USBRESET.raw != 0) return .reset;
+        return .clear;
+    }
+
+    /// Step 3 of the decision for an action that takes effect when it is written, or for an
+    /// EP0 IN load after its ENDEPIN[0]: watch for `ep0_confirm_cycles` cycles, and at most as
+    /// many turns, so that a stopped counter cannot hold PRIMASK for longer.
+    fn ep0_confirm(self: *Self, status_task: bool) void {
+        const start = suspend_io.cycles();
+        var turns: u32 = 0;
+        while (turns < ep0_confirm_cycles) : (turns += 1) {
+            if (builtin.is_test) testing.after_register_access(.ep0_confirm_turn);
+            if (self.ep0_watch(status_task, true) != .clear) return;
+            if (suspend_io.cycles() -% start >= ep0_confirm_cycles) break;
+        }
+    }
+
+    fn read_setup() usb.types.SetupPacket {
+        return .{
+            .request_type = @bitCast(@as(u8, @intCast(peripherals.USBD.BMREQUESTTYPE.raw))),
+            .request = @intCast(peripherals.USBD.BREQUEST.raw),
+            .value = .from(@as(u16, @intCast(peripherals.USBD.WVALUEH.raw)) << 8 | @as(u16, @intCast(peripherals.USBD.WVALUEL.raw))),
+            .index = .from(@as(u16, @intCast(peripherals.USBD.WINDEXH.raw)) << 8 | @as(u16, @intCast(peripherals.USBD.WINDEXL.raw))),
+            .length = .from(@as(u16, @intCast(peripherals.USBD.WLENGTHH.raw)) << 8 | @as(u16, @intCast(peripherals.USBD.WLENGTHL.raw))),
+        };
+    }
+
+    /// Whether the latched SETUP is SET_ADDRESS, from BMREQUESTTYPE and BREQUEST.
+    fn latched_set_address() bool {
+        return ep0.is_set_address(
+            @intCast(peripherals.USBD.BMREQUESTTYPE.raw),
+            @intCast(peripherals.USBD.BREQUEST.raw),
+        );
+    }
+
+    fn ep0_setup(setup: *const usb.types.SetupPacket) ep0.Setup {
+        return .{
+            .request_type = @bitCast(setup.request_type),
+            .request = setup.request,
+            .length = setup.length.native(),
+        };
+    }
 
     /// Mask the USBD notification IRQ while manipulating endpoint ownership. Foreground
     /// callers restore its previous enable state; the ISR only signals foreground work.
@@ -1002,28 +1198,43 @@ pub const USBD = struct {
         return pending;
     }
 
-    /// Like TinyUSB's nrf5x DCD (ep0_superseded and dma_dispatch_isr), give a
+    /// The guard: like TinyUSB's nrf5x DCD (ep0_superseded and dma_dispatch_isr), give a
     /// latched SETUP priority over an old EP0 action. Only foreground clears the
     /// event here, so there is no deferred action for a prior software generation.
     /// Select the task before the checks and read USBRESET last. nRF52840 PS
-    /// v1.8 (§6.35.9 and §6.35.13.1, .3, .5–.7, .10, .19) specifies separate
-    /// event and task registers and describes no atomic check-and-trigger.
-    /// Either event can still latch between its final read and the task write.
+    /// v1.11 (§§6.35.9, 6.35.13) specifies separate event and task registers and
+    /// describes no atomic check-and-trigger. Either event can still latch between its
+    /// final read and the task write, and a SETUP can take over a task written shortly
+    /// before EVENTS_EP0SETUP reads set: the confirm after the write handles both, except
+    /// for EP0 OUT (see `DMA_IO.start`).
     inline fn ep0_task(task: anytype) bool {
         if (ep0_superseded()) return false;
+        if (builtin.is_test) testing.after_register_access(.ep0_guard_passed);
         task.write_raw(1);
         if (builtin.is_test) testing.after_register_access(.ep0_task_write);
         return true;
     }
 
+    /// Guards, writes and confirms an EP0 stage task with PRIMASK set, and stalls a SETUP that
+    /// appears after the write (docs/design/usb-device.md, "Nordic EP0 action racing a new
+    /// SETUP", Decision, steps 1 to 4). The guard cannot see a SETUP that takes over the task
+    /// shortly before EVENTS_EP0SETUP reads set (K1 in that section's bench); the confirm sees
+    /// it after the write.
     fn ep0_trigger(self: *Self, action: ep0.Action) void {
         if (self.dma.faulted) return;
         switch (action) {
             .none => {},
-            .rcvout => _ = ep0_task(&peripherals.USBD.TASKS_EP0RCVOUT),
-            .status => _ = ep0_task(&peripherals.USBD.TASKS_EP0STATUS),
-            .stall => _ = ep0_task(&peripherals.USBD.TASKS_EP0STALL),
+            .rcvout => self.ep0_stage(&peripherals.USBD.TASKS_EP0RCVOUT, false),
+            .status => self.ep0_stage(&peripherals.USBD.TASKS_EP0STATUS, true),
+            .stall => self.ep0_stage(&peripherals.USBD.TASKS_EP0STALL, false),
         }
+    }
+
+    fn ep0_stage(self: *Self, task: anytype, status_task: bool) void {
+        const section = ep0_mask();
+        defer ep0_unmask(section);
+        if (!ep0_task(task)) return;
+        self.ep0_confirm(status_task);
     }
 
     /// Copies the packet that OUT endpoint `i` holds into `bufs_out[i]` and returns its
@@ -1479,7 +1690,18 @@ pub const testing = if (builtin.is_test) struct {
         dma_begin,
         dma_end,
         setup_snapshot,
+        /// After the guard of an EP0 task has passed, before the task is written.
+        ep0_guard_passed,
         ep0_task_write,
+        /// Before each turn of an EP0 confirm's reads (`ep0_confirm`, `wait_ep0_in`).
+        ep0_confirm_turn,
+        /// After a confirm has read the latched request and found it is to be stalled, before
+        /// the TASKS_EP0STALL write (`ep0_watch`).
+        ep0_request_checked,
+        /// After `wait_ep0_in` has seen and cleared ENDEPIN[0].
+        ep0_in_end,
+        /// After an EP0 action has left its masked section.
+        ep0_section_left,
         out_irq_restored,
         enable_prepared,
         enable_workaround_completed,
@@ -2671,6 +2893,13 @@ test "EP0 DMA reaches END but rejects both directions after SETUP or reset" {
             }
             try std.testing.expectEqual(1, case.event.raw);
             try std.testing.expect(!dev.dma.faulted);
+            // An EP0 IN load is confirmed: a SETUP seen after its write is stalled and
+            // refused, a reset only ends the watch. EP0 OUT keeps the guard alone.
+            const stalled = dir == .in and case.event == &regs.EVENTS_EP0SETUP;
+            try std.testing.expectEqual(@as(usize, @intFromBool(stalled)), io.ep0_stall_writes);
+            try std.testing.expectEqual(io.ep0_stall_writes, io.ep0_stall_writes_masked);
+            try std.testing.expectEqual(stalled, dev.refused);
+            try std.testing.expect(!io.masked);
         }
     }
 }
@@ -2796,7 +3025,805 @@ test "poll withholds the EP0 IN callback if SETUP arrives after the status task"
     try std.testing.expectEqual(1, regs.TASKS_EP0STATUS.raw);
     try std.testing.expectEqual(1, regs.EVENTS_EP0SETUP.raw);
     try std.testing.expectEqual(0, ctl.in_packets);
+    // The latched request has no data stage and is not SET_ADDRESS: whether or not it took
+    // the status task, the confirm leaves it to be served.
+    try std.testing.expectEqual(0, microzig.testing_io.ep0_stall_writes);
+    try std.testing.expect(!dev.refused);
     dev.poll(&ctl);
     try std.testing.expectEqual(@as(?u8, 0x43), ctl.last_request);
     try std.testing.expectEqual(0, ctl.in_packets);
+}
+
+/// Places a SETUP or a reset at one boundary of an EP0 action, through
+/// `testing.on_register_access`, and records where the confirm stood. The tests below stop
+/// the cycle counter, so the confirm waits end by turns.
+const Ep0Race = struct {
+    const Event = enum { setup, reset };
+    const Boundary = enum {
+        none,
+        /// Before the guard's reads (for an EP0 IN load: at the anomaly 199 pre-DMA write).
+        before_guard,
+        /// After the guard, before the task is written.
+        guard_passed,
+        /// Right after the task write.
+        task_write,
+        /// At turn `at_turn` of the confirm's reads (for EP0 IN: of the END wait and the
+        /// confirm after END together).
+        confirm,
+        /// Right after `wait_ep0_in` has seen ENDEPIN[0].
+        in_end,
+        /// After the action has left its masked section.
+        after_confirm,
+    };
+
+    var boundary: Boundary = .none;
+    var event: Event = .setup;
+    var at_turn: usize = 0;
+    /// The SETUP registers the event latches, if it is a SETUP.
+    var latch: ep0.Setup = .{ .request_type = 0x80, .request = 6, .length = 18 };
+    /// A request without a data stage, and not SET_ADDRESS: SET_CONFIGURATION. Only a status
+    /// task leaves it to be served (`ep0.served_after_status`).
+    const no_data: ep0.Setup = .{ .request_type = 0x00, .request = 9, .length = 0 };
+    /// SET_ADDRESS, which the peripheral answers by itself after any task.
+    const set_address: ep0.Setup = .{ .request_type = 0x00, .request = 5, .length = 0 };
+    /// The turn at which the mock's EP0 IN EasyDMA ends; 0 for never.
+    var end_at_turn: usize = 0;
+    var turns: usize = 0;
+    var turns_at_end: ?usize = null;
+    var turns_at_unmask: ?usize = null;
+    var stalls_at_dma_end: ?usize = null;
+    var fired = false;
+    /// Whether PRIMASK was set when the confirm had checked the latched request and was about
+    /// to write the STALL (`ep0_request_checked`); null if it never got there.
+    var masked_at_check: ?bool = null;
+    /// Models an interrupt between that check and the STALL write: one can run there only with
+    /// PRIMASK clear, and while it runs a SET_ADDRESS replaces the latched request.
+    var set_address_in_interrupt = false;
+
+    fn arm(b: Boundary, e: Event) void {
+        boundary = b;
+        event = e;
+        at_turn = 0;
+        latch = .{ .request_type = 0x80, .request = 6, .length = 18 };
+        end_at_turn = 0;
+        turns = 0;
+        turns_at_end = null;
+        turns_at_unmask = null;
+        stalls_at_dma_end = null;
+        fired = false;
+        masked_at_check = null;
+        set_address_in_interrupt = false;
+        testing.on_register_access = hook;
+    }
+
+    fn fire() void {
+        if (fired) return;
+        fired = true;
+        const regs = peripherals.USBD;
+        switch (event) {
+            .setup => {
+                regs.BMREQUESTTYPE.raw = latch.request_type;
+                regs.BREQUEST.raw = latch.request;
+                regs.WLENGTHL.raw = latch.length & 0xff;
+                regs.WLENGTHH.raw = latch.length >> 8;
+                regs.EVENTS_EP0SETUP.raw = 1;
+            },
+            .reset => regs.EVENTS_USBRESET.raw = 1,
+        }
+    }
+
+    fn hook(access: testing.RegisterAccess) void {
+        switch (access) {
+            .ep0_confirm_turn => {
+                turns += 1;
+                if (end_at_turn != 0 and turns == end_at_turn) peripherals.USBD.EVENTS_ENDEPIN[0].raw = 1;
+                if (boundary == .confirm and turns == at_turn) fire();
+            },
+            .ep0_in_end => {
+                turns_at_end = turns;
+                if (boundary == .in_end) fire();
+            },
+            .ep0_section_left => {
+                if (turns_at_unmask == null) turns_at_unmask = turns;
+                if (boundary == .after_confirm) fire();
+            },
+            .dma_begin => if (boundary == .before_guard) fire(),
+            .dma_end => stalls_at_dma_end = microzig.testing_io.ep0_stall_writes,
+            .ep0_guard_passed => if (boundary == .guard_passed) fire(),
+            .ep0_task_write => if (boundary == .task_write) fire(),
+            .ep0_request_checked => {
+                const masked = microzig.testing_io.masked;
+                if (masked_at_check == null) masked_at_check = masked;
+                if (set_address_in_interrupt and !masked) {
+                    peripherals.USBD.BMREQUESTTYPE.raw = set_address.request_type;
+                    peripherals.USBD.BREQUEST.raw = set_address.request;
+                    peripherals.USBD.WLENGTHL.raw = 0;
+                    peripherals.USBD.WLENGTHH.raw = 0;
+                }
+            },
+            else => {},
+        }
+    }
+
+    /// A clean device for one case, with the counter stopped.
+    fn start() USBD {
+        suspend_io.reset();
+        suspend_io.counter_running = false;
+        return .{ .interface = .{ .vtable = &USBD.vtable }, .power = .connected };
+    }
+};
+
+test "EP0 stage task stalls a SETUP that appears during its confirm" {
+    const regs = peripherals.USBD;
+    const io = microzig.testing_io;
+    defer suspend_io.reset();
+    defer testing.on_register_access = null;
+    const confirm_turn = ep0_confirm_cycles / 2;
+    for ([_]ep0.Action{ .rcvout, .status, .stall }) |action| {
+        for ([_]Ep0Race.Event{ .setup, .reset }) |event| {
+            for ([_]bool{ false, true }) |no_data| {
+                for ([_]Ep0Race.Boundary{ .before_guard, .guard_passed, .task_write, .confirm, .after_confirm }) |boundary| {
+                    var dev = Ep0Race.start();
+                    Ep0Race.arm(boundary, event);
+                    Ep0Race.at_turn = confirm_turn;
+                    if (no_data) Ep0Race.latch = Ep0Race.no_data;
+                    if (boundary == .before_guard) Ep0Race.fire();
+                    dev.ep0_trigger(action);
+
+                    const written = boundary != .before_guard;
+                    // A SETUP seen after the write is stalled at once and refused; a reset, or
+                    // a SETUP after the confirm, is left to the next guard and to poll. Only the
+                    // status task leaves a no-data request to be served.
+                    const served = action == .status and no_data;
+                    const stalled = written and event == .setup and boundary != .after_confirm and !served;
+                    switch (action) {
+                        .rcvout => try std.testing.expectEqual(@intFromBool(written), regs.TASKS_EP0RCVOUT.raw),
+                        .status => try std.testing.expectEqual(@intFromBool(written), regs.TASKS_EP0STATUS.raw),
+                        else => {},
+                    }
+                    const task_stalls: usize = @intFromBool(action == .stall and written);
+                    try std.testing.expectEqual(task_stalls + @intFromBool(stalled), io.ep0_stall_writes);
+                    try std.testing.expectEqual(io.ep0_stall_writes, io.ep0_stall_writes_masked);
+                    try std.testing.expectEqual(stalled, dev.refused);
+                    try std.testing.expectEqual(@as(usize, switch (boundary) {
+                        .before_guard => 0,
+                        .guard_passed, .task_write => 1,
+                        .confirm => confirm_turn,
+                        else => ep0_confirm_cycles,
+                    }), Ep0Race.turns);
+                    // Poll owns both events.
+                    switch (event) {
+                        .setup => try std.testing.expectEqual(1, regs.EVENTS_EP0SETUP.raw),
+                        .reset => try std.testing.expectEqual(1, regs.EVENTS_USBRESET.raw),
+                    }
+                    try std.testing.expect(!io.masked);
+                    try std.testing.expectEqual(1, io.sections);
+                }
+            }
+        }
+    }
+}
+
+test "EP0 status confirm stalls a request with a data stage that appears during it" {
+    const io = microzig.testing_io;
+    defer suspend_io.reset();
+    defer testing.on_register_access = null;
+    const cases = [_]struct { latch: ep0.Setup, served: bool }{
+        // GET_DESCRIPTOR and a class control write: the status task gave them no data stage.
+        .{ .latch = .{ .request_type = 0x80, .request = 6, .length = 18 }, .served = false },
+        .{ .latch = .{ .request_type = 0x21, .request = 0x20, .length = 7 }, .served = false },
+        // SET_CONFIGURATION, a request without data: its status stage is its answer.
+        .{ .latch = .{ .request_type = 0x00, .request = 9, .length = 0 }, .served = true },
+    };
+    for (cases) |case| {
+        var dev = Ep0Race.start();
+        Ep0Race.arm(.task_write, .setup);
+        Ep0Race.latch = case.latch;
+        dev.ep0_trigger(.status);
+        try std.testing.expectEqual(1, peripherals.USBD.TASKS_EP0STATUS.raw);
+        try std.testing.expectEqual(@as(usize, @intFromBool(!case.served)), io.ep0_stall_writes);
+        try std.testing.expectEqual(!case.served, dev.refused);
+        try std.testing.expectEqual(1, Ep0Race.turns);
+        try std.testing.expect(!io.masked);
+    }
+}
+
+test "EP0 IN load stalls a SETUP that appears during its EasyDMA or confirm" {
+    const regs = peripherals.USBD;
+    const io = microzig.testing_io;
+    defer suspend_io.reset();
+    defer testing.on_register_access = null;
+    const end_turn = 50;
+    const cases = [_]struct { boundary: Ep0Race.Boundary, at_turn: usize = 0 }{
+        .{ .boundary = .before_guard },
+        .{ .boundary = .guard_passed },
+        .{ .boundary = .task_write },
+        // During the EasyDMA, and after ENDEPIN[0] inside the confirm.
+        .{ .boundary = .confirm, .at_turn = end_turn / 5 },
+        .{ .boundary = .in_end },
+        .{ .boundary = .confirm, .at_turn = end_turn + ep0_confirm_cycles / 2 },
+        .{ .boundary = .after_confirm },
+    };
+    for ([_]Ep0Race.Event{ .setup, .reset }) |event| {
+        for ([_]bool{ false, true }) |no_data| {
+            for (cases) |case| {
+                var dev = Ep0Race.start();
+                dev.control.setup(.{ .request_type = 0x80, .request = 6, .length = 255 });
+                Ep0Race.arm(case.boundary, event);
+                Ep0Race.at_turn = case.at_turn;
+                Ep0Race.end_at_turn = end_turn;
+                // A no-data request is stalled as any other: the exception is the status task's.
+                if (no_data) Ep0Race.latch = Ep0Race.no_data;
+
+                // Every case ends with the event latched, so the post-DMA check drops the load.
+                try std.testing.expectEqual(0, USBD.ep_writev(&dev.interface, .ep0, &.{"packet"}));
+                try std.testing.expectEqual(255, dev.control.remaining);
+                try std.testing.expect(!dev.dma.faulted);
+
+                const written = case.boundary != .before_guard;
+                try std.testing.expectEqual(@intFromBool(written), regs.TASKS_STARTEPIN[0].raw);
+                const stalled = written and event == .setup and case.boundary != .after_confirm;
+                try std.testing.expectEqual(@as(usize, @intFromBool(stalled)), io.ep0_stall_writes);
+                try std.testing.expectEqual(io.ep0_stall_writes, io.ep0_stall_writes_masked);
+                try std.testing.expectEqual(stalled, dev.refused);
+                // A STALL during the EasyDMA comes before `errata.dma_end`, with the anomaly 199
+                // workaround still applied; one after ENDEPIN[0] comes after it.
+                const before_end = stalled and (case.boundary != .in_end and
+                    !(case.boundary == .confirm and case.at_turn > end_turn));
+                try std.testing.expectEqual(@as(?usize, @intFromBool(before_end)), Ep0Race.stalls_at_dma_end);
+
+                if (written) {
+                    // A STALL or a reset before ENDEPIN[0] ends only the watch: the END wait goes
+                    // on, and no confirm follows it.
+                    try std.testing.expectEqual(@as(?usize, end_turn), Ep0Race.turns_at_end);
+                    try std.testing.expectEqual(@as(usize, switch (case.boundary) {
+                        .guard_passed, .task_write => end_turn,
+                        .confirm => @max(case.at_turn, end_turn),
+                        .in_end => end_turn + 1,
+                        else => end_turn + ep0_confirm_cycles,
+                    }), Ep0Race.turns);
+                } else {
+                    try std.testing.expectEqual(0, Ep0Race.turns);
+                }
+                try std.testing.expect(!io.masked);
+                try std.testing.expectEqual(1, io.sections);
+            }
+        }
+    }
+}
+
+test "EP0 IN load leaves PRIMASK after its masked bound and goes on watching unmasked" {
+    const regs = peripherals.USBD;
+    const io = microzig.testing_io;
+    defer suspend_io.reset();
+    defer testing.on_register_access = null;
+    const log_level = testing.quiet_expected_warnings();
+    defer std.testing.log_level = log_level;
+    const late_end = ep0_dma_masked_cycles + 500;
+
+    // A SETUP after the masked bound: checked and stalled in a section entered again for it,
+    // then the END wait goes on unmasked.
+    {
+        var dev = Ep0Race.start();
+        dev.control.setup(.{ .request_type = 0x80, .request = 6, .length = 255 });
+        Ep0Race.arm(.confirm, .setup);
+        Ep0Race.at_turn = ep0_dma_masked_cycles + 100;
+        Ep0Race.end_at_turn = late_end;
+        try std.testing.expectEqual(0, USBD.ep_writev(&dev.interface, .ep0, &.{"packet"}));
+        try std.testing.expectEqual(@as(?usize, ep0_dma_masked_cycles), Ep0Race.turns_at_unmask);
+        try std.testing.expectEqual(1, io.ep0_stall_writes);
+        try std.testing.expectEqual(1, io.ep0_stall_writes_masked);
+        try std.testing.expectEqual(@as(?bool, true), Ep0Race.masked_at_check);
+        try std.testing.expect(dev.refused);
+        try std.testing.expectEqual(late_end, Ep0Race.turns);
+        try std.testing.expectEqual(2, io.sections);
+        try std.testing.expect(!io.masked);
+    }
+
+    // No SETUP: the END comes unmasked, and a masked confirm follows it.
+    {
+        var dev = Ep0Race.start();
+        dev.control.setup(.{ .request_type = 0x80, .request = 6, .length = 255 });
+        Ep0Race.arm(.none, .setup);
+        Ep0Race.end_at_turn = late_end;
+        try std.testing.expectEqual(6, USBD.ep_writev(&dev.interface, .ep0, &.{"packet"}));
+        try std.testing.expectEqual(late_end + ep0_confirm_cycles, Ep0Race.turns);
+        try std.testing.expectEqual(2, io.sections);
+        try std.testing.expectEqual(0, io.ep0_stall_writes);
+        try std.testing.expect(!dev.refused);
+        try std.testing.expect(!io.masked);
+    }
+
+    // No END at all: quarantined as before, with the section left.
+    {
+        var dev = Ep0Race.start();
+        dev.control.setup(.{ .request_type = 0x80, .request = 6, .length = 255 });
+        Ep0Race.arm(.none, .setup);
+        try std.testing.expectEqual(0, USBD.ep_writev(&dev.interface, .ep0, &.{"packet"}));
+        try std.testing.expect(dev.dma.faulted);
+        try std.testing.expectEqual(@as(?usize, null), Ep0Race.stalls_at_dma_end);
+        try std.testing.expectEqual(EASYDMA_WAIT_TURNS, Ep0Race.turns);
+        try std.testing.expectEqual(1, io.sections);
+        try std.testing.expect(!io.masked);
+        try std.testing.expectEqual(1, regs.TASKS_STARTEPIN[0].raw);
+    }
+}
+
+test "every EP0 confirm checks a latched request and writes its STALL with PRIMASK set" {
+    const io = microzig.testing_io;
+    defer suspend_io.reset();
+    defer testing.on_register_access = null;
+    const log_level = testing.quiet_expected_warnings();
+    defer std.testing.log_level = log_level;
+    const Case = struct { stage: bool = false, at_turn: usize = 0, end_at_turn: usize = 50, sections: usize = 1 };
+    const cases = [_]Case{
+        // An EP0 IN load: after its masked bound, where the wait runs unmasked; within the
+        // bound; and in the confirm after ENDEPIN[0].
+        .{ .at_turn = ep0_dma_masked_cycles + 100, .end_at_turn = ep0_dma_masked_cycles + 500, .sections = 2 },
+        .{ .at_turn = 10 },
+        .{ .at_turn = 50 + ep0_confirm_cycles / 2 },
+        // A stage task's confirm.
+        .{ .stage = true },
+    };
+    for (cases) |case| {
+        var dev = Ep0Race.start();
+        Ep0Race.arm(if (case.stage) .task_write else .confirm, .setup);
+        Ep0Race.at_turn = case.at_turn;
+        Ep0Race.end_at_turn = case.end_at_turn;
+        // An interrupt between the check and the write would let a SET_ADDRESS replace the
+        // request the check found to be stalled.
+        Ep0Race.set_address_in_interrupt = true;
+        if (case.stage) {
+            dev.ep0_trigger(.rcvout);
+        } else {
+            dev.control.setup(.{ .request_type = 0x80, .request = 6, .length = 255 });
+            try std.testing.expectEqual(0, USBD.ep_writev(&dev.interface, .ep0, &.{"packet"}));
+        }
+        try std.testing.expectEqual(@as(?bool, true), Ep0Race.masked_at_check);
+        try std.testing.expectEqual(1, io.ep0_stall_writes);
+        try std.testing.expectEqual(1, io.ep0_stall_writes_masked);
+        try std.testing.expectEqual(0, io.ep0_stall_writes_on_set_address);
+        try std.testing.expect(dev.refused);
+        try std.testing.expectEqual(case.sections, io.sections);
+        try std.testing.expect(!io.masked);
+    }
+}
+
+test "EP0 confirm waits end by cycles, and by turns when the cycle counter stops" {
+    const io = microzig.testing_io;
+    defer suspend_io.reset();
+    defer testing.on_register_access = null;
+    for ([_]bool{ true, false }) |running| {
+        var dev = Ep0Race.start();
+        suspend_io.counter_running = running;
+        Ep0Race.arm(.none, .setup);
+        dev.ep0_trigger(.status);
+        // The mock's counter advances far more than `ep0_confirm_cycles` per read.
+        try std.testing.expectEqual(if (running) 1 else ep0_confirm_cycles, Ep0Race.turns);
+
+        dev = Ep0Race.start();
+        suspend_io.counter_running = running;
+        dev.control.setup(.{ .request_type = 0x80, .request = 6, .length = 255 });
+        Ep0Race.arm(.none, .setup);
+        Ep0Race.end_at_turn = 5;
+        try std.testing.expectEqual(6, USBD.ep_writev(&dev.interface, .ep0, &.{"packet"}));
+        // A running counter ends the masked part after one turn, so the END comes
+        // unmasked and a masked confirm follows it.
+        try std.testing.expectEqual(@as(?usize, if (running) 1 else 5 + ep0_confirm_cycles), Ep0Race.turns_at_unmask);
+        try std.testing.expectEqual(if (running) 6 else 5 + ep0_confirm_cycles, Ep0Race.turns);
+        try std.testing.expectEqual(@as(usize, if (running) 2 else 1), io.sections);
+        try std.testing.expect(!io.masked);
+    }
+}
+
+test "EP0 OUT copy keeps dropping a superseded result without a STALL" {
+    const io = microzig.testing_io;
+    defer suspend_io.reset();
+    defer testing.on_register_access = null;
+    for ([_]Ep0Race.Event{ .setup, .reset }) |event| {
+        for ([_]Ep0Race.Boundary{ .guard_passed, .task_write }) |boundary| {
+            var dev = Ep0Race.start();
+            io.dma_ready = true;
+            io.out_packet = "abc";
+            peripherals.USBD.SIZE.EPOUT[0].raw = 3;
+            Ep0Race.arm(boundary, event);
+            try std.testing.expectEqual(null, dev.easydma_out(0));
+            try std.testing.expectEqual(1, peripherals.USBD.TASKS_STARTEPOUT[0].raw);
+            try std.testing.expectEqual(0, io.ep0_stall_writes);
+            try std.testing.expect(!dev.refused);
+            try std.testing.expectEqual(0, io.sections);
+            try std.testing.expectEqual(0, Ep0Race.turns);
+        }
+    }
+}
+
+test "poll refuses the request that took over a task and dispatches the next" {
+    const regs = peripherals.USBD;
+    const io = microzig.testing_io;
+    defer suspend_io.reset();
+    defer testing.on_register_access = null;
+    var dev = Ep0Race.start();
+    dev.control = .{ .direction = .in, .in_last = true };
+    var ctl: testing.Ep0Recorder = .{};
+
+    // The host took the last packet of A; B, a control read, latches after the status task.
+    regs.EVENTS_EP0DATADONE.raw = 1;
+    Ep0Race.arm(.task_write, .setup);
+    Ep0Race.latch = .{ .request_type = 0x80, .request = 0x43, .length = 18 };
+    dev.poll(&ctl);
+    testing.on_register_access = null;
+    try std.testing.expectEqual(1, regs.TASKS_EP0STATUS.raw);
+    try std.testing.expectEqual(1, io.ep0_stall_writes);
+    try std.testing.expect(dev.refused);
+    try std.testing.expectEqual(0, ctl.in_packets);
+
+    // A stage the stale task let through is dropped with B.
+    regs.EVENTS_EP0DATADONE.raw = 1;
+    regs.TASKS_EP0STATUS.raw = 0;
+    dev.poll(&ctl);
+    try std.testing.expectEqual(null, ctl.last_request);
+    try std.testing.expect(!dev.refused);
+    try std.testing.expectEqual(ep0.Control.refused, dev.control);
+    try std.testing.expectEqual(0, regs.EVENTS_EP0SETUP.raw);
+    try std.testing.expectEqual(0, regs.EVENTS_EP0DATADONE.raw);
+    try std.testing.expectEqual(0, ctl.in_packets);
+    try std.testing.expectEqual(2, io.ep0_stall_writes);
+    // Nothing answers B afterwards.
+    dev.interface.ep_ack(.ep0);
+    try std.testing.expectEqual(0, regs.TASKS_EP0STATUS.raw);
+
+    // C is dispatched as usual.
+    regs.BMREQUESTTYPE.raw = 0;
+    regs.BREQUEST.raw = 0x44;
+    regs.WLENGTHL.raw = 0;
+    regs.EVENTS_EP0SETUP.raw = 1;
+    dev.poll(&ctl);
+    try std.testing.expectEqual(@as(?u8, 0x44), ctl.last_request);
+    try std.testing.expect(!dev.refused);
+    try std.testing.expect(!io.masked);
+}
+
+test "poll stalls the latched request when it refuses" {
+    const regs = peripherals.USBD;
+    const io = microzig.testing_io;
+    defer suspend_io.reset();
+    defer testing.on_register_access = null;
+    var dev = Ep0Race.start();
+    var ctl: testing.Ep0Recorder = .{};
+
+    // C replaced the refused B before poll came, and D latches during the STALL's own
+    // confirm: D is refused in turn.
+    dev.refused = true;
+    regs.BMREQUESTTYPE.raw = 0x80;
+    regs.BREQUEST.raw = 0x45;
+    regs.WLENGTHL.raw = 18;
+    regs.EVENTS_EP0SETUP.raw = 1;
+    Ep0Race.arm(.confirm, .setup);
+    Ep0Race.at_turn = 3;
+    Ep0Race.latch = .{ .request_type = 0x80, .request = 0x46, .length = 18 };
+    dev.poll(&ctl);
+    testing.on_register_access = null;
+    try std.testing.expectEqual(null, ctl.last_request);
+    try std.testing.expectEqual(2, io.ep0_stall_writes);
+    try std.testing.expectEqual(2, io.ep0_stall_writes_masked);
+    try std.testing.expect(dev.refused);
+    try std.testing.expectEqual(1, regs.EVENTS_EP0SETUP.raw);
+
+    dev.poll(&ctl);
+    try std.testing.expectEqual(null, ctl.last_request);
+    try std.testing.expectEqual(3, io.ep0_stall_writes);
+    try std.testing.expect(!dev.refused);
+
+    regs.BREQUEST.raw = 0x47;
+    regs.EVENTS_EP0SETUP.raw = 1;
+    dev.poll(&ctl);
+    try std.testing.expectEqual(@as(?u8, 0x47), ctl.last_request);
+    try std.testing.expect(!io.masked);
+}
+
+test "poll ends a refusal when a newer SETUP supersedes the refused one, and dispatches it" {
+    const regs = peripherals.USBD;
+    const io = microzig.testing_io;
+    const Inject = struct {
+        fn setup(access: testing.RegisterAccess) void {
+            if (access != .setup_snapshot) return;
+            regs.BMREQUESTTYPE.raw = 0x80;
+            regs.BREQUEST.raw = 0x48;
+            regs.EVENTS_EP0SETUP.raw = 1;
+        }
+    };
+    defer suspend_io.reset();
+    defer testing.on_register_access = null;
+    var dev = Ep0Race.start();
+    var ctl: testing.Ep0Recorder = .{};
+
+    // B was refused; C latches while poll reads B's snapshot. C did not meet the refused
+    // action: it is neither stalled nor refused.
+    dev.refused = true;
+    regs.BMREQUESTTYPE.raw = 0x80;
+    regs.BREQUEST.raw = 0x45;
+    regs.WLENGTHL.raw = 18;
+    regs.EVENTS_EP0SETUP.raw = 1;
+    testing.on_register_access = Inject.setup;
+    dev.poll(&ctl);
+    testing.on_register_access = null;
+    try std.testing.expectEqual(null, ctl.last_request);
+    try std.testing.expectEqual(0, io.ep0_stall_writes);
+    try std.testing.expect(!dev.refused);
+    try std.testing.expectEqual(1, regs.EVENTS_EP0SETUP.raw);
+
+    dev.poll(&ctl);
+    try std.testing.expectEqual(@as(?u8, 0x48), ctl.last_request);
+    try std.testing.expect(!dev.refused);
+    try std.testing.expect(!io.masked);
+}
+
+/// A SET_ADDRESS latches at `boundary` of a stage task's confirm: no EP0STALL beyond the
+/// stall task itself, no refusal, and the next poll dispatches it to core and writes nothing.
+fn expect_stage_leaves_set_address(action: ep0.Action) !void {
+    const regs = peripherals.USBD;
+    const io = microzig.testing_io;
+    defer suspend_io.reset();
+    defer testing.on_register_access = null;
+    const confirm_turn = ep0_confirm_cycles / 2;
+    for ([_]Ep0Race.Boundary{ .task_write, .confirm }) |boundary| {
+        var dev = Ep0Race.start();
+        var ctl: testing.Ep0Recorder = .{};
+        Ep0Race.arm(boundary, .setup);
+        Ep0Race.at_turn = confirm_turn;
+        Ep0Race.latch = Ep0Race.set_address;
+        dev.ep0_trigger(action);
+        testing.on_register_access = null;
+
+        // The SETUP ends the watch, and the only EP0STALL is the stall task itself.
+        const task_stalls: usize = @intFromBool(action == .stall);
+        try std.testing.expectEqual(task_stalls, io.ep0_stall_writes);
+        try std.testing.expect(!dev.refused);
+        try std.testing.expectEqual(@as(usize, if (boundary == .task_write) 1 else confirm_turn), Ep0Race.turns);
+        try std.testing.expectEqual(1, regs.EVENTS_EP0SETUP.raw);
+
+        dev.poll(&ctl);
+        try std.testing.expectEqual(@as(?u8, 5), ctl.last_request);
+        try std.testing.expect(dev.control.set_address);
+        try std.testing.expect(!dev.refused);
+        try std.testing.expectEqual(task_stalls, io.ep0_stall_writes);
+        try std.testing.expectEqual(@intFromBool(action == .status), regs.TASKS_EP0STATUS.raw);
+        try std.testing.expectEqual(@intFromBool(action == .rcvout), regs.TASKS_EP0RCVOUT.raw);
+        try std.testing.expectEqual(1, io.sections);
+        try std.testing.expect(!io.masked);
+    }
+}
+
+test "EP0STATUS confirm leaves a SET_ADDRESS to the peripheral, and poll dispatches it" {
+    try expect_stage_leaves_set_address(.status);
+}
+
+test "EP0RCVOUT confirm leaves a SET_ADDRESS to the peripheral, and poll dispatches it" {
+    try expect_stage_leaves_set_address(.rcvout);
+}
+
+test "EP0STALL confirm leaves a SET_ADDRESS to the peripheral, and poll dispatches it" {
+    try expect_stage_leaves_set_address(.stall);
+}
+
+const SetAddressInCase = struct { boundary: Ep0Race.Boundary, at_turn: usize = 0, end_at_turn: usize = 50 };
+
+/// A SET_ADDRESS latches during an EP0 IN load: no EP0STALL, masked or not, no refusal, and
+/// the next poll dispatches it to core and writes nothing.
+fn expect_in_load_leaves_set_address(cases: []const SetAddressInCase) !void {
+    const regs = peripherals.USBD;
+    const io = microzig.testing_io;
+    defer suspend_io.reset();
+    defer testing.on_register_access = null;
+    const log_level = testing.quiet_expected_warnings();
+    defer std.testing.log_level = log_level;
+    for (cases) |case| {
+        var dev = Ep0Race.start();
+        var ctl: testing.Ep0Recorder = .{};
+        dev.control.setup(.{ .request_type = 0x80, .request = 6, .length = 255 });
+        Ep0Race.arm(case.boundary, .setup);
+        Ep0Race.at_turn = case.at_turn;
+        Ep0Race.end_at_turn = case.end_at_turn;
+        Ep0Race.latch = Ep0Race.set_address;
+
+        // The post-DMA check drops the load, as for any SETUP.
+        try std.testing.expectEqual(0, USBD.ep_writev(&dev.interface, .ep0, &.{"packet"}));
+        testing.on_register_access = null;
+        try std.testing.expect(!dev.dma.faulted);
+        try std.testing.expectEqual(1, regs.TASKS_STARTEPIN[0].raw);
+        try std.testing.expectEqual(0, io.ep0_stall_writes);
+        try std.testing.expect(!dev.refused);
+        try std.testing.expectEqual(@as(?usize, case.end_at_turn), Ep0Race.turns_at_end);
+        try std.testing.expect(!io.masked);
+
+        dev.poll(&ctl);
+        try std.testing.expectEqual(@as(?u8, 5), ctl.last_request);
+        try std.testing.expect(dev.control.set_address);
+        try std.testing.expect(!dev.refused);
+        try std.testing.expectEqual(0, io.ep0_stall_writes);
+        try std.testing.expectEqual(0, regs.TASKS_EP0STATUS.raw);
+        try std.testing.expect(!io.masked);
+    }
+}
+
+test "EP0 IN load leaves a SET_ADDRESS to the peripheral during its EasyDMA" {
+    try expect_in_load_leaves_set_address(&.{
+        .{ .boundary = .task_write },
+        // Masked.
+        .{ .boundary = .confirm, .at_turn = 10 },
+        // After the masked bound, unmasked.
+        .{ .boundary = .confirm, .at_turn = ep0_dma_masked_cycles + 100, .end_at_turn = ep0_dma_masked_cycles + 500 },
+    });
+}
+
+test "EP0 IN load leaves a SET_ADDRESS to the peripheral after END" {
+    try expect_in_load_leaves_set_address(&.{
+        // At ENDEPIN[0], and inside the confirm after it.
+        .{ .boundary = .in_end },
+        .{ .boundary = .confirm, .at_turn = 50 + ep0_confirm_cycles / 2 },
+    });
+}
+
+test "poll dispatches a SET_ADDRESS that replaced a refused request" {
+    const regs = peripherals.USBD;
+    const io = microzig.testing_io;
+    defer suspend_io.reset();
+    var dev = Ep0Race.start();
+    var ctl: testing.Ep0Recorder = .{};
+    // A confirm refused B, and SET_ADDRESS replaced B before poll came.
+    dev.refused = true;
+    regs.BMREQUESTTYPE.raw = 0x00;
+    regs.BREQUEST.raw = 5;
+    regs.WVALUEL.raw = 7;
+    regs.EVENTS_EP0SETUP.raw = 1;
+    dev.poll(&ctl);
+    try std.testing.expectEqual(@as(?u8, 5), ctl.last_request);
+    try std.testing.expect(!dev.refused);
+    try std.testing.expect(dev.control.set_address);
+    try std.testing.expectEqual(0, io.ep0_stall_writes);
+    try std.testing.expectEqual(0, regs.TASKS_EP0STATUS.raw);
+    try std.testing.expectEqual(0, io.sections);
+}
+
+test "a SET_ADDRESS with wLength 1 gets no EP0 task for an EP0DATADONE" {
+    const regs = peripherals.USBD;
+    const io = microzig.testing_io;
+    defer suspend_io.reset();
+    var dev = Ep0Race.start();
+    io.dma_ready = true;
+    io.out_packet = "\x01";
+    var ctl: testing.Ep0Recorder = .{};
+    regs.BMREQUESTTYPE.raw = 0x00;
+    regs.BREQUEST.raw = 5;
+    regs.WLENGTHL.raw = 1;
+    regs.EVENTS_EP0SETUP.raw = 1;
+    dev.poll(&ctl);
+    try std.testing.expectEqual(@as(?u8, 5), ctl.last_request);
+    try std.testing.expect(dev.control.set_address);
+
+    // The peripheral handles the transfer: nothing is taken out of the endpoint, and no
+    // stage is let through or stalled.
+    regs.SIZE.EPOUT[0].raw = 1;
+    regs.EVENTS_EP0DATADONE.raw = 1;
+    dev.poll(&ctl);
+    try std.testing.expectEqual(0, regs.EVENTS_EP0DATADONE.raw);
+    try std.testing.expectEqual(0, regs.TASKS_STARTEPOUT[0].raw);
+    try std.testing.expectEqual(0, regs.TASKS_EP0STATUS.raw);
+    try std.testing.expectEqual(0, regs.TASKS_EP0RCVOUT.raw);
+    try std.testing.expectEqual(0, io.ep0_stall_writes);
+    try std.testing.expectEqual(0, ctl.out_packets);
+    try std.testing.expect(!dev.refused);
+}
+
+test "a confirm stalls and refuses request 5 of a class or vendor" {
+    const io = microzig.testing_io;
+    defer suspend_io.reset();
+    defer testing.on_register_access = null;
+    // Only bmRequestType 0x00 makes bRequest 5 SET_ADDRESS. A non-status task, so that no
+    // request is served for want of a data stage.
+    for ([_]u8{ 0x21, 0x40 }) |request_type| {
+        var dev = Ep0Race.start();
+        Ep0Race.arm(.task_write, .setup);
+        Ep0Race.latch = .{ .request_type = request_type, .request = 5, .length = 0 };
+        dev.ep0_trigger(.rcvout);
+        testing.on_register_access = null;
+        try std.testing.expectEqual(1, io.ep0_stall_writes);
+        try std.testing.expect(dev.refused);
+    }
+}
+
+test "poll refuses a latched request that is not SET_ADDRESS" {
+    const regs = peripherals.USBD;
+    const io = microzig.testing_io;
+    defer suspend_io.reset();
+    // SET_CONFIGURATION (0x00, 9) and request 5 of a class (0x21, 5) are refused and stalled
+    // like any request but SET_ADDRESS (0x00, 5).
+    const cases = [_]struct { request_type: u8, request: u8 }{
+        .{ .request_type = 0x00, .request = 9 },
+        .{ .request_type = 0x21, .request = 5 },
+    };
+    for (cases) |case| {
+        var dev = Ep0Race.start();
+        var ctl: testing.Ep0Recorder = .{};
+        dev.refused = true;
+        regs.BMREQUESTTYPE.raw = case.request_type;
+        regs.BREQUEST.raw = case.request;
+        regs.WVALUEL.raw = 1;
+        regs.EVENTS_EP0SETUP.raw = 1;
+        dev.poll(&ctl);
+        try std.testing.expectEqual(null, ctl.last_request);
+        try std.testing.expectEqual(ep0.Control.refused, dev.control);
+        try std.testing.expectEqual(1, io.ep0_stall_writes);
+        try std.testing.expect(!dev.refused);
+    }
+}
+
+test "a refused request after SET_CONFIGURATION leaves configured() and the endpoint switch intact" {
+    const regs = peripherals.USBD;
+    const io = microzig.testing_io;
+    defer suspend_io.reset();
+    defer testing.on_register_access = null;
+    var accepted: [2]u32 = undefined;
+    for ([_]bool{ false, true }, &accepted) |taken_over, *enabled| {
+        var dev = Ep0Race.start();
+        var ctl: testing.ConfigurationController = .init;
+        // Endpoints an earlier configuration left enabled.
+        regs.EPINEN.raw = 0xff;
+        regs.EPOUTEN.raw = 0xff;
+        regs.BREQUEST.raw = @backingInt(usb.types.SetupRequest.set_configuration);
+        regs.WVALUEL.raw = 1;
+        regs.EVENTS_EP0SETUP.raw = 1;
+        // A control read latches after the status task of SET_CONFIGURATION.
+        Ep0Race.arm(if (taken_over) .task_write else .none, .setup);
+        dev.poll(&ctl);
+        testing.on_register_access = null;
+        try std.testing.expect(ctl.drivers() != null);
+        try std.testing.expectEqual(1, regs.TASKS_EP0STATUS.raw);
+        try std.testing.expectEqual(taken_over, dev.refused);
+        try std.testing.expectEqual(@as(usize, @intFromBool(taken_over)), io.ep0_stall_writes);
+        try std.testing.expect(regs.EPINEN.raw != 0xff);
+        try std.testing.expect(regs.EPOUTEN.raw != 0xff);
+        enabled.* = regs.EPINEN.raw << 8 | regs.EPOUTEN.raw;
+    }
+    try std.testing.expectEqual(accepted[0], accepted[1]);
+}
+
+test "reset, detach and enable clear a refusal" {
+    const regs = peripherals.USBD;
+    defer suspend_io.reset();
+    defer power_regs.* = .{};
+    var ctl: testing.Ep0Recorder = .{};
+
+    var dev = Ep0Race.start();
+    dev.refused = true;
+    regs.EVENTS_USBRESET.raw = 1;
+    dev.poll(&ctl);
+    try std.testing.expectEqual(1, ctl.resets);
+    try std.testing.expect(!dev.refused);
+
+    dev = Ep0Race.start();
+    dev.refused = true;
+    power_regs.EVENTS_USBREMOVED.raw = 1;
+    dev.poll(&ctl);
+    try std.testing.expectEqual(.detached, dev.power);
+    try std.testing.expect(!dev.refused);
+
+    dev = Ep0Race.start();
+    dev.power = .enabling;
+    dev.refused = true;
+    regs.EVENTCAUSE.raw = CAUSE_READY;
+    dev.poll(&ctl);
+    try std.testing.expectEqual(.waiting_pwrrdy, dev.power);
+    try std.testing.expect(!dev.refused);
+}
+
+test "init enables the cycle counter and ignores a failure to" {
+    defer suspend_io.reset();
+    suspend_io.reset();
+    suspend_io.counter_available = false;
+    _ = USBD.init();
+    try std.testing.expect(!suspend_io.counter_enabled);
+    suspend_io.counter_available = true;
+    _ = USBD.init();
+    try std.testing.expect(suspend_io.counter_enabled);
 }

@@ -147,7 +147,7 @@ USBFS and USBHS leave EP0 OUT able to ACK a retried control-read status packet a
 | STM32F103 startup | Configure and enable the USB clock and start HAL time before `usb_init` or `usb_runtime_init`, as both examples do with `time.init_timer(.TIM2)`. A positive startup delay cannot expire while `port/stmicro/stm32/src/hals/STM32F103/time.zig:get_time_since_boot` returns zero for an uninitialized source. Provide the external D+ pull-up required by both STM32F103 examples. |
 | Nordic DMA and wake | `port/nordic/nrf5x/src/hal/usbd.zig:USBD` bounds wake and EasyDMA waits in iterations. An EasyDMA timeout quarantines the instance until system reset. |
 | Boot keyboard idle rate | HID 1.11 §7.2.4 uses 4 ms steps up to 1,020 ms and recommends 500 ms at initialization. The driver measures from foreground IN completion dispatch using the HAL monotonic clock or the configured `clock_us` callback. Dispatch latency contributes to the interval observed on the bus. Service the input path each poll. |
-| Nordic EP0 tasks and callbacks | Poll owns the control transfer. Read reset, SETUP, then reset again before issuing a task or publishing the result. Check the OUT result again after EasyDMA returns and restores the IRQ, before marking the packet available to core. A superseded action leaves the event for poll. A task already issued retains DMA ownership through END. |
+| Nordic EP0 tasks and callbacks | Poll owns the control transfer. Read reset, SETUP, then reset again before issuing a task or publishing the result. Check the OUT result again after EasyDMA returns and restores the IRQ, before marking the packet available to core. A superseded action leaves the event for poll. A task already issued retains DMA ownership through END. Each stage task and EP0 IN load is confirmed under PRIMASK for `ep0_confirm_cycles` (EP0 IN: through ENDEPIN[0], masked for at most `ep0_dma_masked_cycles`); see [Nordic EP0 action racing a new SETUP](#nordic-ep0-action-racing-a-new-setup). |
 
 ### Spec rules
 
@@ -934,6 +934,234 @@ maintainer's decision.
 | H7 | Pico 2 W (RP2350), XIAO RP2040, XIAO nRF52840 | Remote wakeup the host ignores (remote wakeup not armed on the host side): no `on_resume` (on Nordic: no EVENTS_SOF from the device's own drive; a SOF here returns the Nordic `waking` rule to design); record what the controller latches during and after its own drive (level, causes, and on Nordic when SUSPEND latches relative to the drive's end) and whether the port returns to `suspended`. On Nordic check the stale SUSPEND is cleared before the drive, then delay poll past the post-drive wait to verify a newly latched SUSPEND survives that wait. If the port returns to `suspended`, a later `remote_wakeup` reaches the hardware again. Result with the Windows host: passed on all three boards. The host never armed remote wakeup and the device drove resume anyway (core alone would refuse with `error.NotEnabledByHost`). Each forced drive returns success, the port goes from `waking` back to `suspended`, and no `on_resume` arrives until the host itself resumes the device. rp2xxx: SUSPENDED reads 0 during the device's own K and reads 1 again about the spec's 3 ms after the K ends, the port returns to `suspended`, and a second call drives again. Nordic: no EVENTS_SOF after the device's own drive, SUSPEND latches again after the drive, the port returns to `suspended`, and a second call reaches the hardware. INTEN.SOF reads 1 while `waking`, 0 after the return to `suspended` and 0 after the host's later resume. The stale-SUSPEND and delayed-poll cases rest on host tests. Host difference: on the Linux host a drive on a suspend the host had not armed is not ignored; the host resumes the device (presumably the hub reflects the resume; every board got one `on_resume` per forced drive there), so this test needs a host like the Windows one. |
 | H9 | Pico 2 W (RP2350), XIAO RP2040, XIAO nRF52840 | Repeated host suspend/resume cycles, with and without CDC traffic: one `on_suspend` and one `on_resume` per cycle, counted on the device. On Nordic also record the time from the last SOF to SUSPEND, and whether a class write's ForceNormal during suspend latches a SUSPEND. Observe VBUS detach and re-attach with pending events and confirm the next attachment starts clean. In an IRQ-driven loop, exercise success and refusal with the USBD IRQ masked and enabled on entry. Check pending causes before and after the tail read, delivery on unmask, and at most one empty poll when no cause remains. Check actual INTEN.SOF while waking, after resume or detach, after injecting DMA quarantine, and when a ForceNormal timeout retains low power. Result: one `on_suspend` and one `on_resume` per cycle, with and without CDC traffic, on all three boards with the Windows host, and without CDC traffic on all three with the Linux host (with traffic on, the Linux host did not suspend the device). On the XIAO nRF52840 the cycles also give one pair per cycle on both hosts with the USBD NVIC line unmasked; no USBD interrupt fired in those runs, because neither the HAL nor the test firmware sets an INTEN bit outside `waking`, so they are polled cycles. Nordic DMA quarantine injected while suspended: INTEN.SOF stays clear, `signal_resume` returns `error.Timeout`, and recovery works. Nordic time from the last SOF to SUSPEND: about the spec's 3 ms, as the Suspend timing budget assumes. Nordic INTEN.SOF: 1 while `waking`, 0 after the resume and 0 after an ignored wakeup returns to `suspended`. Nordic notification tail in the IRQ-driven loop, for successful wakeups with the USBD IRQ masked and with it enabled on entry: no cause is pending after the tail's read, so the tail pends nothing; a USBD IRQ that becomes pending while masked is taken on unmask; and each wakeup is followed by at most one empty poll. The only other empty poll comes when the loop first unmasks the line, before any wakeup, for a USBD interrupt already pending at that point. Refusal under the IRQ-driven loop was exercised only as core's `error.NotEnabledByHost`, which returns before the port, and no hardware run found a cause pending at the tail's read; those cases rest on host tests. A cable replug with VBUS held up by the board's supply reads as a suspend, then a resume and a bus reset on re-plug, and the re-enumeration after it is clean: one `on_suspend`, one `on_resume`, then the host's resets and enumeration on the same attachment (VBUS never dropped). Not exercised: whether a class write's ForceNormal during suspend latches a SUSPEND, because the class writes issued during suspend were refused with the IN endpoint busy. Nordic VBUS detach and re-attach, with the chip powered separately and a RESUME cause latched across the detach: the port reports the detach, the stale cause is cleared before the new attachment connects, and the host enumerates the device again. Clearing INTEN.SOF on a detach while `waking` rests on host tests. The ForceNormal timeout case rests on host tests only. |
 
+## Nordic EP0 action racing a new SETUP
+
+The nRF5x port answers each stage of a control transfer by writing a task: TASKS_EP0RCVOUT,
+TASKS_EP0STATUS or TASKS_EP0STALL, or TASKS_STARTEPIN[0] / TASKS_STARTEPOUT[0] for EP0 data. Before
+each write it reads USBRESET, EP0SETUP and USBRESET again (`ep0_superseded`) and drops the action
+if either is set. A SETUP that the host sends after abandoning transfer A can still meet a task
+chosen for A. The nRF52840 PS v1.11 gives separate event and task registers and no atomic
+check-and-trigger (§§6.35.9, 6.35.13), and the bench measurements below show a second gap: a new
+SETUP takes over a task written shortly before EVENTS_EP0SETUP reads set, so no read before the
+write can see it. This section designs what the port does instead.
+
+### What the hardware does
+
+The PS's statements, and what the bench measured where the PS is silent. The bench is the probe
+under [EP0 race bench](#ep0-race-bench): a XIAO nRF52840 on one Linux host's full-speed hub,
+answering EP0 on raw registers. Each bench row ran a few dozen times.
+
+| Question | PS v1.11 | Bench |
+| --- | --- | --- |
+| Does a task written before a SETUP carry over to it? | Not stated. After a SETUP the controller NAKs IN and OUT "until the software has finished decoding the command [...] and prepared for the next stage" (§6.35.9). | No, for EP0STATUS and for STARTEPIN[0] with its ENDEPIN[0] done, written either with EP0 idle or for a transfer the host had abandoned (K2, SA): B gets no answer. |
+| Can a SETUP take over a task written before EVENTS_EP0SETUP reads set? | Not stated. | Yes. EP0STATUS written in a loop until the event reads set completes a no-data B every time (K1). With writes spaced further apart, B completes in a fraction of runs that falls as 1/period; fraction times period puts the width of that interval at roughly one microsecond (K1 sweep, EP0STATUS only). |
+| Does a SETUP that takes over a task become visible soon after the write? | Not stated. | Yes for the confirm sequence below: one EP0STATUS per period, then EP0SETUP polled for 256 cycles and EP0STALL written at first sight. B never completed; every SETUP that was not seen within the poll was seen at the next guard, and then B got no answer (CF). |
+| What do the tasks do to the request that owns them? | EP0STATUS "Allows status stage" (§6.35.13.20), EP0RCVOUT "Allows OUT data stage" (§6.35.13.19), EP0STALL "Stalls data and status stage" (§6.35.13.21); for IN, "a transaction over USB gets automatically triggered when the EasyDMA transfer is complete" (§6.35.8). | Controls confirm each (C0a–C0e). |
+| What happens to IN data whose EasyDMA is running when the SETUP arrives? | Not stated. | The host reads it as B's data (DMAa). |
+| Can a STALL written after a stale task still win? | The §6.35.8 Note ("the effect of the stalling control endpoint 0 may be overridden by hardware, in particular when a new SETUP token is received") concerns the next SETUP. | Yes on this host, up to the longest delay tried: EP0STATUS then EP0STALL up to 32 us later (D), STARTEPIN[0] then EP0STALL up to 32 us after ENDEPIN[0] (DI), or EP0STALL written during the EasyDMA (DMAb): the host sees STALL and no EP0DATADONE latches. With the STALL 1 ms later the stale task reaches B: D1000 completes it, and in DI1000 its data stage passes (EP0DATADONE latches) before the late STALL ends it. |
+| Does the device recover? | A new SETUP overrides an EP0 stall (§6.35.8, Note). | Yes: after every case the next GET_DESCRIPTOR(device) is answered correctly (K4). |
+
+The capture interval was measured for EP0STATUS only, and the STALL result holds for this host:
+its first data transaction after a SETUP ended (EP0DATADONE) no sooner than about 44 us after the
+SETUP was seen, and the token that starts it comes earlier, so D32's delay is near this host's
+edge, not a margin. A host that sends its token before the STALL can take the stale answer. Both
+are open questions.
+
+### Decision
+
+Software cannot prevent the race or see it before the write, but it can see it soon after. So
+every EP0 stage task and every EP0 IN load is **guarded, written and confirmed, and overridden
+with a STALL if a SETUP appears**:
+
+1. With PRIMASK set (through `microzig.interrupt.critical_sections` with a new site,
+   `usbd_ep0`, added to `hal/radio/ble.zig:CriticalSectionSite`, so a BLE image's self-test
+   reports the section's length beside the BLE glue's sites), **guard** as today: drop the action if USBRESET or EP0SETUP is
+   set.
+2. **Write** the task.
+3. **Confirm**: poll EP0SETUP and USBRESET for `ep0_confirm_cycles` after the point where the
+   action takes effect; on the first EP0SETUP, write TASKS_EP0STALL at once and set `refused`. On
+   USBRESET alone, stop polling: poll's reset path runs next, and the request after a reset is a
+   new SETUP, which does not inherit the task (first row). **Two exceptions,** read from the
+   latched SETUP's registers (valid once EP0SETUP is set, §6.35.8), in which the confirm writes
+   no STALL and does not set `refused`, and poll dispatches the request as today. First, after
+   any task, SET_ADDRESS: "The USBD peripheral handles the SetAddress transfer by itself. As a
+   consequence, the software shall not process this command other than updating its state
+   machine [...], nor initiate a status stage" (§6.35.9, Note), so the port writes no task for
+   it, whatever its wLength (`ep0.Control.setup` gives it no data stage), and core updates its
+   state. Only BMREQUESTTYPE and BREQUEST are read for this check, so any other STALL is still
+   written at once; bRequest 5 with any other bmRequestType is not SET_ADDRESS. Second, when
+   the confirmed task is EP0STATUS and the latched request has wLength 0. Whether or not that
+   request took the status task, completing its status stage is the answer core gives a no-data
+   request it accepts (K1 shows the taken-over status completes it); and a later EP0STATUS from
+   core does not carry over (K2a, SA). The cost is a no-data request that core would have
+   stalled but the host already saw succeed; today's code has the same cost. For EP0STATUS,
+   EP0RCVOUT and EP0STALL the action takes effect at the write. For STARTEPIN[0] it takes
+   effect at ENDEPIN[0] (§6.35.8), and the IN data is exposed from the start of the EasyDMA (DMAa), so the poll runs from the
+   write, through ENDEPIN[0], to `ep0_confirm_cycles` after it. A STALL during the EasyDMA is
+   written with the anomaly 199 workaround still applied (nRF52840 Revision 3 Errata, anomaly
+   199, as `errata.dma_begin` applies it); DMAb wrote it the same way. `errata.dma_end` follows
+   ENDEPIN[0] as today. After a SETUP or a USBRESET sighting during the EasyDMA, the port stops
+   watching for SETUP but still waits for ENDEPIN[0] (masked up to the bound below, then
+   unmasked), then calls `errata.dma_end`, and quarantines on timeout as today: a task already
+   issued keeps EasyDMA through END (§6.35.8, one transfer at a time).
+4. Leave the critical section.
+
+The EasyDMA wait can run to the quarantine timeout, which must not happen with PRIMASK set. So the
+masked poll for STARTEPIN[0] lasts at most `ep0_dma_masked_cycles`; if ENDEPIN[0] has not come by
+then, the section ends and the same wait (`usbd.zig:USBD.wait_ep0_in`) goes on unmasked to
+`wait_easydma`'s quarantine bound, checking EP0SETUP on each turn. When EP0SETUP reads set there,
+the port enters the section again (the same `usbd_ep0` site), reads the latched request for the
+SET_ADDRESS exception and writes the STALL inside it, then leaves it: no interrupt can come
+between that check and the write, in which a SET_ADDRESS could replace the request and be stalled.
+Turns that see no SETUP stay unmasked. Preemption in that unmasked part only delays the STALL,
+and the bench shows a STALL 32 us late still winning on this host.
+
+STARTEPOUT[0] keeps today's handling: the copy only moves a received packet to RAM, and for OUT
+"it is up to software to allow the next transaction over USB" (§6.35.8). A SETUP during it is
+dropped by the post-DMA check and dispatched normally.
+
+The waits count DWT cycles and also stop after that many loop turns, as `signal_resume`'s waits
+do, so a counter that does not run still waits at least that many CPU cycles and at most that many
+turns, never hanging with PRIMASK set; with the counter stopped the masked time is that many turns
+of a few register reads each, longer than the cycle bound. `USBD.init` enables the counter and
+ignores a failure to do so: the turn bounds then govern.
+
+**A refused request.** `refused` is set only by a confirm that saw EP0SETUP for a request other
+than SET_ADDRESS, and that SETUP stays latched until poll's SETUP branch clears it, so every EP0
+action in between is already dropped by the guard. Poll's SETUP branch, finding `refused`, clears
+EP0SETUP and EP0DATADONE as today, clears `refused`, sets `Control` to an inert state (no request,
+`stalled`, so every method returns `.none`), and does not dispatch the request to core. It
+then writes EP0STALL through steps 1 to 4, so a later request C that replaced the one that took
+over the task is not left NAKing until the host times out; only that confirm can set `refused`
+again. The exception is a SET_ADDRESS that replaced the refused request before poll read the SETUP
+registers: poll clears `refused` and dispatches it as today, and nothing is written for it. The
+peripheral answers it by itself whatever the port refused before it, and updating its state
+machine is all software does for it (§6.35.9, Note); in this HAL that state is core's.
+
+The request is not dispatched because the host saw it fail, so its side effects (a
+SET_CONFIGURATION, or a CLEAR_FEATURE(ENDPOINT_HALT) that resets the device's data toggle and not
+the host's) would leave the device in a state the host does not know of. If a host takes a stale
+EP0STATUS before the STALL, the request is a no-data one and is served by the exceptions in step
+3: SET_ADDRESS after any task, any other no-data request after a status task (see Open questions);
+for a request with a data stage the stale status permits no data, so there is nothing for such a
+host to take but the STALL. For STARTEPIN[0] and EP0RCVOUT, a host faster than the STALL can take
+the stale data or have its first OUT packet accepted; that request then fails at the host without
+being applied on the device, and the host sees the failure. That host timing is an open question.
+
+What this gives the issue's "Expected", as the maintainer accepted it (a refused request fails
+with STALL and the device answers the next one correctly): a request that takes over an old data,
+OUT-stage or STALL task fails with STALL instead of taking the old answer; one that takes over an
+old status task is served when it has no data stage; and SET_ADDRESS, which the peripheral
+answers by itself, is served after any task. The port cannot tell a takeover from a SETUP
+that merely arrived during the confirm, so some refused requests were never taken over (in CF,
+roughly half of the SETUPs seen in the poll came later than the takeover interval); each of those
+fails once and the next is answered.
+
+**Rejected alternatives.**
+
+- *Re-read once right after the write* (the first draft): a SETUP that took over the task can
+  become visible after that read.
+- *Dispatch the refused request and suppress only the port's answer*: side effects the host
+  believes did not happen, above.
+- *Dispatch every request a stale task could not have answered wrongly*: adopted only for a
+  status task and a no-data request (step 3). For the other tasks the stale task can have given a
+  wrong data stage or an early stall, and the port cannot tell whether the host has seen it.
+  SET_ADDRESS is dispatched after any task for another reason: software may not answer it.
+- *A PPI gate* (a channel group that EVENTS_EP0SETUP disables, gating an EGU-to-task channel): it
+  would close on the same event and miss the same interval (an inference, not measured), and it
+  takes PPI channels that MPSL images also need.
+- *Do nothing more* (TinyUSB, nrfx): a stale answer reaches the host.
+
+### EP0 action phases
+
+| Phase | Hardware doing | Entered by | Left by | Owner |
+| --- | --- | --- | --- | --- |
+| `idle` | NAKing, or finishing the current stage | SETUP dispatch, the end of a confirm | an action is chosen | foreground |
+| `guarded` | as `idle` | the critical section is entered | a set event (action dropped, section left) or the write | foreground, PRIMASK set |
+| `confirming` | acting on the task for whichever request owns it; for STARTEPIN[0], copying then arming IN | the write | EP0SETUP seen (STALL, `refused`; or nothing for SET_ADDRESS, and for EP0STATUS with a no-data request), USBRESET seen, the poll ending, or (STARTEPIN[0]) `ep0_dma_masked_cycles` passing without ENDEPIN[0]. For STARTEPIN[0], a SETUP or a USBRESET sighting before ENDEPIN[0] ends only the SETUP watch: the END wait goes on, masked to the bound, then in `dma_unmasked` | foreground, PRIMASK set |
+| `dma_unmasked` | EasyDMA still running | the masked poll ending without ENDEPIN[0] | ENDEPIN[0] (then `errata.dma_end`, and a masked confirm unless the SETUP watch already ended), EP0SETUP seen (STALL and `refused`, or nothing for SET_ADDRESS, decided and written in a critical section entered for it; then the END wait goes on without the SETUP watch), or the quarantine timeout as today | foreground; PRIMASK set from a SETUP sighting through its STALL write |
+| `refused` | stalled, unless a newer SETUP overrode the stall | a confirm saw EP0SETUP for a request other than SET_ADDRESS | poll's SETUP branch, or any path that reinitializes the port (reset, detach, enable) | foreground |
+
+### EP0 action ownership
+
+| Field | Written by | Read by | Guard |
+| --- | --- | --- | --- |
+| `refused` (port state, beside `control`) | a confirm (set, never for SET_ADDRESS); poll's SETUP branch, reset branch, detach and the enabling path (clear) | poll's SETUP branch | foreground only; no ISR touches it |
+| `control` (`ep0.Control`) | as today; poll's SETUP branch reinitializes it with no request when it refuses | as today | foreground only |
+| EVENTS_EP0SETUP, EVENTS_USBRESET | hardware (set); poll (clear) | the guard, the confirm, poll | the confirm never clears them: poll owns both, as today |
+| DWT CYCCNT | `USBD.init` (enable); free-running | the confirm wait, `signal_resume` | none needed |
+
+### EP0 action events × phases
+
+| Event | `idle` | `guarded` | `confirming` | `dma_unmasked` | `refused` | Cleared |
+| --- | --- | --- | --- | --- | --- | --- |
+| EP0SETUP visible | poll dispatches | action dropped | STALL, `refused` (SET_ADDRESS, or EP0STATUS with a no-data request: nothing, poll dispatches); STARTEPIN[0]: the END wait goes on | STALL, `refused` (SET_ADDRESS: nothing, poll dispatches); the END wait goes on | poll consumes it, STALLs, no dispatch; a SET_ADDRESS that replaced the refused request: dispatched, nothing written | by poll, as today |
+| SETUP takes over the task before it is visible | n/a | n/a: no write yet | becomes visible during the poll (CF): as above | the data goes to it unless the STALL comes first: as above | n/a: the guard drops actions while EP0SETUP is latched | n/a |
+| USBRESET | poll's reset path | action dropped | poll stops (STARTEPIN[0]: the END wait goes on); reset path next | the post-DMA check drops the result; reset path next | reset path clears `refused` | by poll, as today |
+| EP0DATADONE (a stage the stale task let through) | poll handles it for the current request | n/a | left latched | left latched | the EP0DATADONE branch is skipped while EP0SETUP is latched (`usbd.zig:USBD.poll`); poll's SETUP branch clears it | by poll's SETUP branch, as today |
+| ENDEPIN[0] | n/a | n/a | the confirm poll goes on for `ep0_confirm_cycles` | a masked confirm follows | n/a | by `wait_ep0_in`, as `wait_easydma` does for the other endpoints |
+
+### EP0 action entry points × phases
+
+`guarded`, `confirming` and `dma_unmasked` happen inside one foreground call, so no entry point can
+start in them: every cell there is "unreachable (inside a foreground call)". In `refused`,
+EP0SETUP is latched, so every EP0 action is dropped by its guard.
+
+| Call | `idle` | `refused` |
+| --- | --- | --- |
+| `ep0_trigger` (rcvout, status, stall) | guard, write, confirm | dropped by the guard |
+| `ep_writev(.ep0)` / `load_in` | guard, STARTEPIN[0], confirm through ENDEPIN[0] | dropped by the guard; returns 0 |
+| `ep_listen(.ep0)` | as today | dropped by the guard |
+| `ep_readv(.ep0)` / `ep0_take` | as today | as today: no packet is reported while EP0SETUP is latched |
+| `easydma_out(0)` | as today | not reached: the EP0DATADONE branch is skipped |
+| `poll`, SETUP branch | dispatch | consume, clear `refused`, STALL, no dispatch; SET_ADDRESS: dispatch, nothing written |
+| `poll`, EP0DATADONE branch | as today | skipped while EP0SETUP is latched |
+| `poll`, reset branch; detach; enable | as today | as today, and `refused` cleared |
+| `ep_set_stall`, `ep_open`, `ep_close_all` | as today (data endpoints) | as today; `control.configured()` is not affected by `refused`, so a SET_CONFIGURATION whose status task a later SETUP took over still closes the old endpoints after core opened the new ones |
+| `signal_resume` | as today | as today: EP0 is not involved |
+
+### EP0 action timing budget
+
+| Quantity | Value | Source | Used in |
+| --- | --- | --- | --- |
+| CPU clock | 64 MHz | nRF52840 PS v1.11 §4.1.3.1 | cycles to time |
+| Width of the interval in which a SETUP takes over a task before EVENTS_EP0SETUP reads set | roughly one microsecond | bench (K1 sweep), EP0STATUS only | why a confirm is needed |
+| `ep0_confirm_cycles` | 256 cycles: 4 us | design; CF ran a poll of EP0SETUP alone over this window (the port's poll also reads USBRESET, the turn bound and, for IN, ENDEPIN[0]) and no request completed | the confirm |
+| `ep0_dma_masked_cycles` | 1,024 cycles: 16 us | design; an 8-byte EP0 IN EasyDMA took 214 cycles on the bench, a 64-byte one is not measured | the masked part of the STARTEPIN[0] confirm |
+| Longest PRIMASK section added | `ep0_dma_masked_cycles` plus `ep0_confirm_cycles` plus a few register accesses (20 us), for an EP0 IN load; `ep0_confirm_cycles` plus a few accesses for a stage task | design | MPSL latency: reported by the BLE self-test through `critical_sections`; `docs/design/nrf-ble.md` (Critical sections) |
+| Host's first data transaction after SETUP | ended no sooner than about 44 us after the SETUP was seen on the bench host; its token starts earlier (not measured) | bench (C0b, C0e EP0DATADONE) | why the STALL wins there; D32 is near that edge; not guaranteed for other hosts |
+
+### EP0 action spec rules
+
+| Clause | Rule | Host test |
+| --- | --- | --- |
+| USB 2.0 §5.5.5 | A new SETUP ends the old transfer: no task chosen for A may answer B. | "EP0 stage task stalls a SETUP that appears during its confirm", "EP0 IN load stalls a SETUP that appears during its EasyDMA or confirm" |
+| USB 2.0 §5.5.5 | The request after a refused one is served. | "poll refuses the request that took over a task and dispatches the next" |
+| USB 2.0 §8.5.3.4; nRF52840 PS v1.11 §6.35.8 Note | An EP0 STALL lasts until the next SETUP; a SETUP that replaced the refused one is stalled, not left NAKing. | "poll stalls the latched request when it refuses" |
+| nRF52840 PS v1.11 §6.35.9 Note | Software writes no EP0 task for SET_ADDRESS, whatever its wLength, and only updates core's state: a SET_ADDRESS seen during a confirm, or one that replaced a refused request, is neither stalled nor refused, and poll dispatches it; an EP0DATADONE after it gets no STARTEPOUT[0], EP0RCVOUT or EP0STATUS. Only bmRequestType 0x00 with bRequest 5 is SET_ADDRESS: any other request is stalled and refused as above. | "EP0STATUS confirm leaves a SET_ADDRESS to the peripheral, and poll dispatches it", "EP0RCVOUT confirm leaves a SET_ADDRESS to the peripheral, and poll dispatches it", "EP0STALL confirm leaves a SET_ADDRESS to the peripheral, and poll dispatches it", "EP0 IN load leaves a SET_ADDRESS to the peripheral during its EasyDMA", "EP0 IN load leaves a SET_ADDRESS to the peripheral after END", "every EP0 confirm checks a latched request and writes its STALL with PRIMASK set", "poll dispatches a SET_ADDRESS that replaced a refused request", "a SET_ADDRESS with wLength 1 gets no EP0 task for an EP0DATADONE", "a confirm stalls and refuses request 5 of a class or vendor", "poll refuses a latched request that is not SET_ADDRESS" |
+| nRF52840 PS v1.11 §6.35.8 | An IN transaction is armed when the EasyDMA ends; OUT needs a further task. | "EP0 OUT copy keeps dropping a superseded result without a STALL" |
+| nRF52840 PS v1.11 §6.35.9 (status stage) | A no-data request that may have taken a stale status task is served, not refused. | "poll withholds the EP0 IN callback if SETUP arrives after the status task" (existing; its later request is a no-data one and is still dispatched), and "EP0 status confirm stalls a request with a data stage that appears during it" |
+| USB 2.0 §9.4.7 | A SET_CONFIGURATION whose status task a later SETUP took over still closes the old endpoints. | "a refused request after SET_CONFIGURATION leaves configured() and the endpoint switch intact" |
+
+### EP0 race bench
+
+`examples/nordic/nrf5x/src/usbd_ep0_probe.zig` is a test-only example that, after the CDC console
+command `raw`, answers EP0 on raw registers; `scripts/usb/usbd_ep0_probe.py` drives it from a Linux
+host and prints each case's outcomes.
+
+| Id | Device does | Host sees |
+| --- | --- | --- |
+| C0a–C0e | answers B with status, with marker bytes, with STALL, not at all, or receives 8 OUT bytes and answers | ok, the marker, STALL, timeout, ok with the bytes matched: each outcome reachable |
+| K1 | EP0STATUS in a tight loop until EP0SETUP reads set; no answer | B completes |
+| K1 sweep | as K1, writes 2 to 100 us apart | B completes in a fraction that falls as 1/period |
+| K2, SA | one EP0STATUS or STARTEPIN[0] long before B, with EP0 idle or for an abandoned request A | B times out |
+| K3 | on seeing B: EP0STATUS, STARTEPIN[0] or EP0RCVOUT, then EP0STALL | STALL, no EP0DATADONE |
+| CF | the confirm sequence of this design, one write per 2 to 10 us period | STALL or timeout, never ok |
+| D, DI | EP0STATUS, or STARTEPIN[0] to ENDEPIN[0], then EP0STALL after 0.5 to 32 us; controls with the STALL much later | STALL, no EP0DATADONE; in the controls the stale task reaches B (D1000 completes; DI1000 passes its data stage, then STALL) |
+| DMAa, DMAb | STARTEPIN[0] back to back until EP0SETUP reads set; DMAb writes EP0STALL on sight | DMAa: the marker; DMAb: STALL |
+| K4 | after every case, GET_DESCRIPTOR(device) | the correct descriptor |
+| H10 (after implementation) | the `usb_cdc` example on the patched driver: enumeration, CDC echo, `uf2` reboot | as before |
+
 ## Prior art
 
 - Upstream issue #1144 for halt; upstream PR #1138 (`zeg-no-ai/usb-suspend`) for the suspend interface.
@@ -953,8 +1181,11 @@ maintainer's decision.
   (`ep0_superseded`, `dma_dispatch_isr`, and `dcd_edpt_stall`). Foreground owns both the
   event and the actions, so the port needs no ISR-to-foreground SETUP tag. The nRF52840 PS v1.8
   (§§6.35.9, 6.35.13.1, 6.35.13.3, 6.35.13.5–7, 6.35.13.10 and 6.35.13.19) describes
-  separate event and task registers and provides no atomic check-and-trigger. Either event
-  can still latch between its final read and the task write.
+  separate event and task registers and provides no atomic check-and-trigger. TinyUSB leaves
+  the remaining window open ("Not caught: a SETUP landing between this check and the EP0 task");
+  this port confirms each action afterwards ([Nordic EP0 action racing a new
+  SETUP](#nordic-ep0-action-racing-a-new-setup)). nrfx's `nrfx_usbd_setup_clear`,
+  `nrfx_usbd_setup_stall` and `nrfx_usbd_setup_data_clear` write the task with no check.
   [TinyUSB nrf5x DCD](https://github.com/hathach/tinyusb/blob/master/src/portable/nordic/nrf5x/dcd_nrf5x.c)
   · [nRF52840 Product Specification v1.8](https://docs-be.nordicsemi.com/bundle/nRF52840_PS_v1.8/raw/resource/enus/nRF52840_PS_v1.8.pdf)
   · [nRF52840 Revision 3 Errata, anomaly 199](https://docs.nordicsemi.com/r/bundle/errata_nrf52840_rev3/page/err/nrf52840/rev3/latest/anomaly_840_199.html)
@@ -989,6 +1220,7 @@ Run `zig build test` in each package. `core/build.zig:build` reaches USB via `co
 - **`port/nordic/nrf5x/`** checks DMA release and timeout in `port/nordic/nrf5x/src/hal/usbd/dma.zig` with "completed EasyDMA releases the workaround and allows the next transfer" and "EasyDMA timeout retains workaround and quarantines subsequent transfers".
 - **`port/nordic/nrf5x/`** checks EP0 in `port/nordic/nrf5x/src/hal/usbd/ep0.zig` with "a control read gets its status stage when the host has taken the last packet", "a control write whose data the controller refuses is stalled" and "SET_ADDRESS gets neither a status stage nor a stall".
 - **`port/nordic/nrf5x/`** checks EP0 OUT listen and termination in `port/nordic/nrf5x/src/hal/usbd/ep0.zig` with "a control write the controller listens for runs packet by packet" and "a control write's data stage runs until wLength or a short packet".
+- **`port/nordic/nrf5x/`** checks the EP0 race handling in `port/nordic/nrf5x/src/hal/usbd.zig` with the tests in [EP0 action spec rules](#ep0-action-spec-rules), and with "EP0 IN load leaves PRIMASK after its masked bound and goes on watching unmasked", "EP0 confirm waits end by cycles, and by turns when the cycle counter stops", "reset, detach and enable clear a refusal" and "init enables the cycle counter and ignores a failure to"; and in `port/nordic/nrf5x/src/hal/usbd/ep0.zig` with "a refused request answers nothing", "only a request without data is served after a status task" and "SET_ADDRESS is told by bmRequestType and bRequest alone".
 - **`port/raspberrypi/rp2xxx/`** models OUT clear and rearm in `port/raspberrypi/rp2xxx/src/hal/usb.zig` and checks that rejected configuration requests preserve the active generation and halt, while reselection retires both. Run `zig build test` from the port directory to load the MMIO fixture and USB core.
 - **`port/wch/ch32v/`** checks wrong-toggle OUT in `port/wch/ch32v/src/usb_tests.zig` with "USBFS EP0 discards retransmitted OUT without advancing state" and "USBHS EP0 discards retransmitted OUT without advancing state".
 - **`port/wch/ch32v/`** checks USBFS reset priority in `port/wch/ch32v/src/hals/usbfs.zig`.
@@ -1068,8 +1300,7 @@ Run `zig build test` in each package. `core/build.zig:build` reaches USB via `co
 - `port/raspberrypi/rp2xxx/src/hal/usb.zig:Polled.BufferWithdrawal.begin_abort` skips the abort handshake on RP2040 B0/B1 even with AVAILABLE set, so `core/src/core/usb/endpoint_buffer.zig:withdraw` rewrites buffer control and clears completion without hardware confirmation of ownership.
 - `port/raspberrypi/rp2xxx/src/hal/usb.zig:Polled.ep_writev`, `port/wch/ch32v/src/hals/usbfs.zig:Polled.ep_writev` and `port/wch/ch32v/src/hals/usbhs.zig:Polled.ep_writev` cap writes by buffer capacity, which can exceed the advertised packet size. ([#65](https://github.com/valthon/microzig/issues/65))
 - `port/raspberrypi/rp2xxx/src/hal/usb.zig:Polled.poll` orders co-latched events using a reset interval cited to TinyUSB without a datasheet section. Its reset branch leaves EP0 buffer retirement to the next SETUP.
-- `port/nordic/nrf5x/src/hal/usbd.zig:USBD.ep0_trigger` can issue an old transfer's task if a new SETUP arrives after the guard. ([#132](https://github.com/valthon/microzig/issues/132))
-- `port/nordic/nrf5x/src/hal/usbd.zig:USBD.load_in` can arm old EP0 IN data if SETUP arrives between its check and `TASKS_STARTEPIN`. ([#132](https://github.com/valthon/microzig/issues/132))
+- Nordic EP0 race: the interval in which a new SETUP takes over a task was measured for EP0STATUS only, on one nRF52840; nRF52833 is not measured. A STALL written after a stale task won on the one bench host, whose first data transaction ended no sooner than about 44 us after the SETUP; a faster host can take the stale answer (a stale EP0STATUS gives a request with a data stage no data, and a no-data request is served). The port writes no task for a SET_ADDRESS that latches during a confirm and dispatches it; what a stale task (EP0STATUS, EP0RCVOUT, EP0STALL or an EP0 IN load) does to a SET_ADDRESS that took it over, beside the peripheral's own answer, is not measured. The confirm reads BMREQUESTTYPE and BREQUEST (`latched_set_address`), and for the status exception the whole SETUP (`read_setup`), one register at a time: a SETUP that replaces the latched one between two reads can give a torn request, such as (0x00, 5) from two different SETUPs, which skips a STALL; this is not handled. Likewise, the check of the latched request and the STALL write are adjacent register accesses with PRIMASK set, but not one access: a SET_ADDRESS that replaces the request between them is stalled. No interrupt can widen that gap; it is not handled, and what such a STALL does to the peripheral's own answer to SET_ADDRESS is not measured. The copy time of a 64-byte EP0 IN EasyDMA is not measured. ([#132](https://github.com/valthon/microzig/issues/132))
 - `port/stmicro/stm32/src/hals/STM32F103/usb_internals/usb_ll.zig:inner_init` waits for RESET without a deadline.
 - No available host produces a SOF-only resume, a resume K held for 100 ms, or SOFs timed inside the
   device's idle guard or post-drive wait (the Linux host's hub times resume signalling). The resume

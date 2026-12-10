@@ -49,7 +49,8 @@ pub const critical_section_timing = struct {
     }
 
     // The instrumented sites in this image are the foreground Ble.init and
-    // Ble.service call sites. Report reads happen after capture stops.
+    // Ble.service call sites and the USBD EP0 actions (`usbd_ep0`). Report reads
+    // happen after capture stops.
     pub fn record(name: ble.CriticalSectionSite, address: usize, elapsed: u32) void {
         if (!capture_sections) return;
         for (&sites) |*site| {
