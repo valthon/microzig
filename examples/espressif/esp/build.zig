@@ -589,6 +589,40 @@ pub fn build(b: *std.Build) void {
     }
     if (includes_companion) b.getInstallStep().dependOn(lp_refusals);
 
+    // An LP companion in a portable IEEE 802.15.4 image, waiting in WFI or PMU sleep.
+    for ([_]bool{ false, true }) |pmu_sleep| {
+        const suffix = if (pmu_sleep) "_pmu" else "";
+        const name = b.fmt("selftest_lp_ieee802154{s}", .{suffix});
+        if (maybe_example) |selected| {
+            if (std.mem.indexOf(u8, name, selected) == null) continue;
+        }
+        const settings = b.addOptions();
+        settings.addOption(bool, "pmu_sleep", pmu_sleep);
+        const lp = mb.add_firmware(.{
+            .name = b.fmt("esp32_c6_lp_echo_companion{s}", .{suffix}),
+            .target = mb.ports.esp.chips.esp32_c6_lp,
+            .optimize = optimize,
+            .root_source_file = b.path("src/lp_echo_companion.zig"),
+        });
+        lp.exe.root_module.error_tracing = false;
+        lp.exe.root_module.addOptions("lp_echo_options", settings);
+        const check_entry = b.addRunArtifact(lp_entry_check);
+        check_entry.addFileArg(lp.exe.getEmittedBin());
+        b.getInstallStep().dependOn(&check_entry.step);
+        mb.install_firmware(lp, .{});
+        mb.install_firmware(lp, .{ .format = .elf });
+        const hp = mb.add_firmware(.{
+            .name = b.fmt("esp32_c6_{s}", .{name}),
+            .target = mb.ports.esp.with_portable_ieee802154(mb.ports.esp.chips.esp32_c6),
+            .optimize = optimize,
+            .root_source_file = b.path("src/selftest_lp_ieee802154.zig"),
+        });
+        hp.exe.root_module.addOptions("lp_echo_options", settings);
+        hp.exe.root_module.addAnonymousImport("lp_image", .{ .root_source_file = lp.get_emitted_bin(.binary) });
+        mb.install_firmware(hp, .{});
+        mb.install_firmware(hp, .{ .format = .elf });
+    }
+
     const h2_ble_link = b.step("test-h2-ble-link", "Link the ESP32-H2 HCI and SMP self-tests");
     test_step.dependOn(h2_ble_link);
 

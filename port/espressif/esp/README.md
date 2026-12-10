@@ -2227,6 +2227,11 @@ pads is refused. LP UART and I²C use calibrated RC_FAST, which this profile ref
 silicon revision v0.0. UART and I²C transfer deadlines use LP cycles in companion images.
 The optional fault UART writes hex words on GPIO5 after the retained fault is published.
 
+A companion can run beside the HP radios. The modem's LP interrupt (bit 4 of
+`LPPERI.INTERRUPT_SOURCE`) is not a companion source: it ends an interrupt wait early but
+never faults the companion. `selftest_lp_ieee802154` and `selftest_lp_ieee802154_pmu` run a
+companion beside the portable 802.15.4 driver and need no peer.
+
 #### Bench self-tests
 
 Build `-Doptimize=ReleaseSmall -Dexample=selftest_lp_deep_<variant>` and flash the HP
