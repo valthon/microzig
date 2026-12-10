@@ -24,6 +24,8 @@ same state machine after its separate chip bring-up.
   Portable image-boot targets use `with_portable_ieee802154` to place ISR helpers
   and compiler-generated constant data in internal RAM. An application hook
   that runs with cache disabled must also keep its code and context in RAM.
+  Their HAL declares every top-level name of the shared HAL, so features such as the C6 LP
+  companion work unchanged. A missing one fails the build.
 - Portable mode uses a reducer and MMIO executor. Reuse clock/reset, register protocol and pure
   frame/header/ACK helpers where the legacy fixtures keep passing unchanged. The reducer takes
   state, calls, hardware evidence, timer events and entropy, and emits state changes and register

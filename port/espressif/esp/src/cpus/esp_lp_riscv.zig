@@ -8,6 +8,11 @@ const companion_enabled = @hasDecl(root, "lp_deep_companion") and root.lp_deep_c
 const bench_trace = if (@hasDecl(root, "lp_companion_bench_trace")) root.lp_companion_bench_trace else struct {};
 
 pub const InterruptOptions = struct {
+    /// Receives `LPPERI.INTERRUPT_SOURCE`. Bit 4 (modem) can be asserted by
+    /// HP radio activity whether or not the LP image uses it, and stays
+    /// asserted until HP services the radio, so the handler can be re-entered
+    /// until then. Check the bits the image owns rather than treating any
+    /// call as its own event.
     handler: ?*const fn (sources: u8) callconv(.c) void = null,
     exception: ?*const fn (cause: u32, pc: u32) callconv(.c) noreturn = null,
 };

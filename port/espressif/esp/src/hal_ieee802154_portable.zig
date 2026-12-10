@@ -4,6 +4,9 @@ const common = @import("hal.zig");
 
 pub const esp_image = common.esp_image;
 pub const lp_core = common.lp_core;
+pub const lp_companion_enabled = common.lp_companion_enabled;
+pub const lp_companion = common.lp_companion;
+pub const sleep = common.sleep;
 pub const cache = common.cache;
 pub const adc = common.adc;
 pub const clocks = common.clocks;
@@ -107,6 +110,12 @@ pub const radio = struct {
 };
 
 comptime {
+    // HAL code reads its own declarations through `microzig.hal`, so this
+    // HAL must declare every one the shared HAL does.
+    for (std.meta.declarations(common)) |name| {
+        if (!@hasDecl(@This(), name))
+            @compileError("portable IEEE 802.15.4 HAL does not declare hal." ++ name);
+    }
     if (!@hasDecl(@import("root"), "esp_ieee802154_portable"))
         @compileError("declare esp_ieee802154_portable in the image root to use the portable C6 target");
 }

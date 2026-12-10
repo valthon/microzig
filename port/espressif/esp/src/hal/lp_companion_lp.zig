@@ -164,13 +164,17 @@ const irq_io: u6 = 1 << 0;
 const irq_uart: u6 = 1 << 2;
 const irq_timer: u6 = 1 << 3;
 const irq_pmu: u6 = 1 << 5;
+/// Bit 4 is the modem's LP interrupt, which 802.15.4 activity on HP was
+/// measured to assert. The companion owns nothing behind it, so it is
+/// ignored like IDF v6.1.1 `lp_core_interrupt.c` does.
+const irq_modem: u6 = 1 << 4;
 const owned_irq: u6 = irq_pmu |
     @as(u6, if (edges != 0) irq_io else 0) |
     @as(u6, if (uart_match) irq_uart else 0) |
     @as(u6, if (descriptor.target1) irq_timer else 0);
 
 fn irq_status() u6 {
-    return p.LP_PERI.INTERRUPT_SOURCE.read().LP_INTERRUPT_SOURCE;
+    return p.LP_PERI.INTERRUPT_SOURCE.read().LP_INTERRUPT_SOURCE & ~irq_modem;
 }
 
 const kick_bit: u32 = 1 << 31;
