@@ -375,7 +375,7 @@ for these plans are kept in retained SRAM. Entry, re-entry and rollback leave th
 memory, clock, bias and regulator values in place. [TRM §§12.4.2.3–7][trm]
 [IDF `pmu_init.c:88–96,122–133,228–231`, `pmu_sleep.c:283–334`][idf-pmu]
 
-IRQ 30 decodes `LPPERI.INTERRUPT_SOURCE` and samples enabled peripheral status. Clear
+IRQ 30 decodes `LPPERI.INTERRUPT_SOURCE` without bit 4 (modem) and samples enabled peripheral status. Clear
 `mie[30]` on entry and leave it clear across `mret`. Vector dispatch and foreground polling
 classify and capture from the same GPIO, UART, PMU and timer samples. An unowned assertion,
 including an enabled timer overflow, enters terminal capture before any sampled latch is
@@ -387,9 +387,12 @@ After writing the PMU sleep strobe, keep retiring instructions during the config
 interval, following IDF's running loop after its strobe. If an interrupt prevents a reset-mode PMU stall, the continuation services the enabled
 interrupt. Debug continuation checks the raw latches before
 restoring global interrupt delivery. After service, `service_complete()` re-enables IRQ 30.
+A vector that captures nothing, from a modem assertion, also leaves IRQ 30 masked until the
+next `service_complete()` or wait; foreground polling still sees every owned latch.
 For WFI, mask global MIE,
-enable `mie[30]`, and check the aggregate delivery status in `LPPERI.INTERRUPT_SOURCE` so
-unowned pending sources cannot be overlooked. Execute WFI only if none are pending. After
+enable `mie[30]`, and check the aggregate delivery status in `LPPERI.INTERRUPT_SOURCE`, without
+bit 4, so unowned pending sources cannot be overlooked. Execute WFI only if none are pending.
+A modem assertion still ends WFI, because all LP sources share IRQ 30. After
 WFI or a pending check hit, restore global MIE briefly if it was enabled at entry. This
 gives an enabled pending IRQ its vector before foreground polling. Then mask IRQ 30,
 reconcile remaining latches and restore the caller's global MIE.
@@ -401,7 +404,8 @@ reconcile remaining latches and restore the caller's global MIE.
 | LP UART | 2 / 1 | Capture an open-window match, mask match IRQ, close the UART gate, then W1C the UART match | Drain RX while closed. After HP consumption and latch clear, W1C stale status, open the gate, fence and W1C again with the match IRQ masked. Fence before arming the IRQ. The second W1C starts acceptance. A PMU wake with no fresh match falls back to WFI. |
 | LP IO | 0 / 2 | Capture selected latch and levels, then W1C only captured pins | Process captured edges before restoring IRQ 30. Same-pin edges before the clear coalesce. The status latch needs `LP_IO.DATE.CLK_EN`, which HP sets at cold launch. [IDF `rtcio_ll_intr_enable`][idf-rtcio] |
 | LP timer | 3 / 4 | Capture the sampled compare, disable its interrupt, then W1C only that latch | Preserve a due expiry. Program the new target against a fresh count, then clear the latch, because the old compare stays live until it is replaced. |
-| Unowned source | 1 for LP I²C, 4 for modem, or an undeclared subsource of an owned aggregate bit | IRQ delivery stays masked through terminal fault. Neither source is selected for PMU wake. | No rearm. |
+| Modem | 4 / none | Not sampled, captured or cleared. The SVD names it `modem_lp_int`, and IDF v6.1.1 gives it no LP handler. Measured with `selftest_lp_ieee802154` and the 802.15.4 radio only: it asserts around each transmission, stays asserted while HP holds off the radio interrupt, and was not seen while the radio was closed. [TRM §3.10 register 3.28][trm] [SVD `LPPERI.INTERRUPT_SOURCE`][svd] [IDF `lp_core_interrupt.c:74–81`][idf-lp-intr] | None. An assertion ends an interrupt wait; the foreground rescans and waits again, so a companion in interrupt wait does not idle while an HP radio event waits for service. A PMU-sleep companion that takes an interrupt wait instead of PMU sleep, such as one whose result is unconsumed before HP's wake cause is retained, rescans the same way. Bit 4 does not block PMU sleep: once HP consumed the echo result, the companion reached PMU sleep with the bit asserted. It is not a PMU wake source, so a sleeping companion stays asleep. |
+| Unowned source | 1 for LP I²C, or an undeclared subsource of an owned aggregate bit | IRQ delivery stays masked through terminal fault. It is not selected for PMU wake. | No rearm. |
 
 UART detector builds reserve the normal result slot for matches and declare target 1.
 While the match is outstanding, LP uses WFI with a bounded target-1 rescan interval and
@@ -441,6 +445,7 @@ separate LP module reset.
 | HP kick or consumption | Rescan durable words after clearing kick | IRQ returns to rescan | Bit 0 restarts or resumes and rescans | No reply |
 | UART/IO/target 1 | Capture then mask/clear | IRQ 30 remains masked until service | Enabled source resumes service at startup | No application delivery |
 | Event at LP sleep boundary | Check raw enabled sources under local mask before WFI or PMU request | Pending IRQ exits wait | Enabled PMU latch wakes. Capture before clear | Ignore |
+| Modem assertion (bit 4) | Vector captures nothing; IRQ 30 stays masked until service | Ends the wait; foreground rescans and waits again | Not a wake source | Ignored |
 | Trap, panic or unhandled IRQ | Capture terminally | Capture on entry or exit if a fault occurs | Dispatch only on execution | Preserve first fault |
 | HP reset, reject or independent HP wake | LP keeps running | Stay in wait absent own IRQ | Remain asleep absent own wake source | Preserve records |
 | HP stop | Mask wake and request PMU sleep | Same | Same, resubmit sleep after a transient wake | Same, retain fault |
@@ -524,6 +529,7 @@ their infallible types. [TRM §§12.4.3, 12.10.3][trm] [IDF `rtc_timer_ll.h:35�
 | HP stop remask | Wait for the five-instruction LP window using the retained calibrated RC_FAST period and the pipeline, bus and clock allowances above. Then clear wake selection and resubmit sleep. | TRM v1.2 §§3.9.2, 8.2.4.2, 12.4.2.5, 14.3.6. The ELF checker pins the instruction sequence. |
 | Canary START and sleep entry | Start replay writes for up to 1.5 s under the 450,000-slow-tick RWDT deadline. Each write gets 100 ms and is followed by a 250 ms retry interval. A write timeout is retained and sleep entry proceeds. Signal LP at the PMU request so its entry witness uses its full cycle budget. | Replay timing is bench policy. TRM v1.2 §§8.2.3, 15.2.2. |
 | Fault read or result service | SYSTIMER deadline after software or trap notification. Incomplete fault returns unavailable. An incomplete result remains pending for a later doorbell or a direct scan. No acknowledgement wait. | Foreground policy. |
+| Modem assertion while LP is in interrupt wait | Unbounded by LP: each pass ends WFI at once, so the companion runs without idling until HP services the radio event. HP interrupt latency is the bound. Owned events are still serviced on every pass. The same holds for a PMU-sleep companion whenever it takes an interrupt wait. Bit 4 does not stop it from reaching PMU sleep, and it stays asleep because bit 4 is not a wake source. | Measured with `selftest_lp_ieee802154`. The companion can mask only `mie[30]`, which all LP sources share. |
 | LP idle and I/O | WFI/PMU idle is a phase, with no synchronous peer wait. Applications needing a finite rescan arm target 1 with HP kick enabled. If HP is unavailable the slot stays busy and accumulation can continue. I/O and optional dump use an absolute wrap-safe LP `mcycle` deadline below `2^31` cycles, independent of peer doorbells. | TRM §§3.2.2, 3.9, 27.4, 29.4–6. |
 
 | Rule | Check |
@@ -749,6 +755,8 @@ cause before LP sleep and falls back to STORE9 when the live cause is zero.
 [idf-rtc]: https://github.com/espressif/esp-idf/blob/v6.1.1/components/esp_hal_rtc_timer/esp32c6/include/hal/rtc_timer_ll.h#L117-L123
 [idf-rwdt]: https://github.com/espressif/esp-idf/blob/v6.1.1/components/esp_system/test_apps/esp_system_unity_tests/main/test_reset_reason.c#L271-L296
 [idf-rtcio]: https://github.com/espressif/esp-idf/blob/v6.1.1/components/esp_hal_gpio/esp32c6/include/hal/rtc_io_ll.h
+[idf-lp-intr]: https://github.com/espressif/esp-idf/blob/v6.1.1/components/ulp/lp_core/lp_core/lp_core_interrupt.c#L74-L81
+[svd]: ../../port/espressif/esp/src/chips/ESP32-C6.svd
 [idf-gpio]: https://github.com/espressif/esp-idf/blob/v6.1.1/examples/system/ulp/lp_core/gpio_wakeup/main/lp_core_gpio_wake_up_example_main.c#L51-L81
 [idf-gpio-lp]: https://github.com/espressif/esp-idf/blob/v6.1.1/examples/system/ulp/lp_core/gpio_wakeup/main/ulp/main.c#L13-L16
 [store9]: https://github.com/espressif/esp-idf/blob/v6.1.1/components/hal/esp32c6/include/hal/lp_aon_ll.h#L75-L105

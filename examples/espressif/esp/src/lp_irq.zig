@@ -8,7 +8,8 @@ comptime {
     microzig.export_startup();
 }
 fn handle(sources: u8) callconv(.c) void {
-    // PMU is bit 5 of LPPERI_INTERRUPT_SOURCE; no other sources are enabled.
+    // PMU is bit 5 of LPPERI_INTERRUPT_SOURCE. This image enables no other
+    // source, and no HP radio runs beside it to pulse the modem bit.
     const hit = sources & (1 << 5) != 0 and pmu.LP_INT_RAW.read().HP_SW_TRIGGER_INT_RAW != 0;
     lp.acknowledge_hp_wake();
     pmu.LP_INT_ENA.modify(.{ .HP_SW_TRIGGER_INT_ENA = 0 });
