@@ -1,3 +1,4 @@
+const Cutoff = @import("ieee802154_coex.zig").Cutoff;
 const std = @import("std");
 const assert = std.debug.assert;
 const Allocator = std.mem.Allocator;
@@ -81,20 +82,24 @@ pub fn deinit(gpa: Allocator) void {
     var retired = blk: {
         mutex.lock();
         defer mutex.unlock();
-        // Invalidate ISR lookups before freeing nodes. Blob keys may
-        // have been reclaimed by their owners already.
-        {
-            const cs = enter_critical_section();
-            defer cs.leave();
-            generation += 1;
-        }
-        cursor = null;
-        const list = registrations;
-        registrations = .{};
-        break :blk list;
+        break :blk detach_timers();
     };
     while (retired.popFirst()) |node|
         gpa.destroy(timer_from_node(node));
+}
+
+const pair_selected = @import("ieee802154_admission.zig").selected;
+const coex_clock = @import("ieee802154_coex.zig");
+const fatal = @import("coex_fatal.zig");
+
+inline fn lock_mutation() void {
+    if (pair_selected and !host_test) {
+        if (coex_clock.parked_cutoff()) |cutoff| {
+            coex_clock.lock_before(&mutex, cutoff) catch fatal.panic("shared radio timer mutation lock timed out");
+            return;
+        }
+    }
+    mutex.lock();
 }
 
 pub fn setfn(
@@ -105,7 +110,7 @@ pub fn setfn(
 ) !void {
     require_lifecycle_context();
     {
-        mutex.lock();
+        lock_mutation();
         defer mutex.unlock();
         const existing = blk: {
             const cs = enter_critical_section();
@@ -125,11 +130,18 @@ pub fn require_lifecycle_context() void {
     if (callback_context.in_isr()) @panic("radio timer registration and deletion require task context");
 }
 
-pub fn setfn_reserved(node: *Timer, ets_timer: *c.ets_timer, callback: CallbackFn, arg: ?*anyopaque) void {
+pub fn setfn_coex_reserved(reservation: anytype, ets_timer: *c.ets_timer, callback: CallbackFn, arg: ?*anyopaque) void {
     require_lifecycle_context();
-    mutex.lock();
+    lock_mutation();
     defer mutex.unlock();
     // Pre-init runs once per timer worker. The new timer is disarmed.
+    insert(reservation.take_timer(), ets_timer, callback, arg);
+}
+
+pub fn setfn_reserved(node: *Timer, ets_timer: *c.ets_timer, callback: CallbackFn, arg: ?*anyopaque) void {
+    require_lifecycle_context();
+    lock_mutation();
+    defer mutex.unlock();
     insert(node, ets_timer, callback, arg);
 }
 
@@ -167,15 +179,20 @@ pub fn arm(
     ets_timer: *c.ets_timer,
     duration: time.Duration,
     repeat: bool,
-) void {
+) linksection(if (pair_selected) ".iram1.esp154" else ".text.hal.radio.timer.arm") void {
     const interval: time.Duration = if (repeat) .from_us(@max(duration.to_us(), 1)) else duration;
     const enabled = rtos.interrupts_enabled();
     const cs = enter_critical_section();
     defer cs.leave();
 
-    const tim = find(ets_timer) orelse return;
+    const found = if (pair_selected) @call(.always_inline, find, .{ets_timer}) else find(ets_timer);
+    const tim = found orelse {
+        return;
+    };
     const now: time.Absolute = if (host_test)
         if (test_arm_clock) |clock| clock() else .from_us(0)
+    else if (pair_selected)
+        hal_time.get_time_for_paired_timer()
     else
         get_time_since_boot();
     tim.deadline = hal_time.deadline_from(now, dispatch_interval(interval)).timeout;
@@ -189,24 +206,26 @@ pub fn arm(
     }
 }
 
-pub fn disarm(ets_timer: *c.ets_timer) void {
+// ESP-IDF v6.1.1 ets_timer_legacy.c allows disarm/done on an uninitialized timer.
+pub fn disarm(ets_timer: *c.ets_timer) linksection(if (pair_selected) ".iram1.esp154" else ".text.hal.radio.timer.disarm") void {
     const cs = enter_critical_section();
     defer cs.leave();
 
-    if (find(ets_timer)) |tim| tim.deadline = null;
+    const found = if (pair_selected) @call(.always_inline, find, .{ets_timer}) else find(ets_timer);
+    if (found) |tim| tim.deadline = null;
 }
 
 pub fn done(gpa: std.mem.Allocator, ets_timer: *c.ets_timer) void {
     require_lifecycle_context();
     const timer = blk: {
-        mutex.lock();
+        lock_mutation();
         defer mutex.unlock();
         const node = unpublish(ets_timer) orelse break :blk null;
         if (cursor == &node.node) cursor = node.node.next;
         registrations.remove(&node.node);
         break :blk node;
     };
-    if (timer) |node| gpa.destroy(node) else log.warn("done: timer not found based on ets_timer", .{});
+    if (timer) |node| gpa.destroy(node) else if (!pair_selected) log.warn("done: timer not found based on ets_timer", .{});
 }
 
 fn unpublish(key: *c.ets_timer) ?*Timer {
@@ -266,6 +285,7 @@ fn run_scan(comptime clock: fn () time.Absolute, signal: anytype, tick_hz: u32) 
             const callback = blk: {
                 const cs = enter_critical_section();
                 defer cs.leave();
+                if (pair_selected and exit_flag.load(.monotonic)) break :blk null;
                 const deadline = timer.deadline orelse break :blk null;
                 const now = clock();
                 if (deadline.to_us() > now.to_us()) break :blk null;
@@ -1019,4 +1039,114 @@ test "timer worker cannot release its own final reference" {
 // in the foreground. Keep the stock worker priority for legacy images.
 pub fn prioritize_phy_worker() void {
     rtos.reserve_phy_priority(timer_task.?);
+}
+
+pub fn reopen_for_test() void {
+    const cs = enter_critical_section();
+    defer cs.leave();
+    exit_flag.store(false, .monotonic);
+}
+
+pub fn close_pair_locked() void {
+    exit_flag.store(true, .monotonic);
+}
+
+pub var test_pair_join_timeout = false;
+
+pub fn join_for_pair_retirement(cutoff: Cutoff) void {
+    const root = @import("root");
+    const inject = @import("../radio.zig").bench_fault == .join and root.esp_coex_fault_armed;
+    const test_stall = host_test and test_pair_join_timeout;
+    const task = timer_task;
+    if (task != null and task == callback_context.current_task())
+        fatal.panic("radio timer worker cannot release its own final reference");
+    // Leave the worker asleep for the bench. An already exited worker must
+    // still be observed as exited.
+    if (!host_test and !inject) reload_semaphore.give();
+    if (task == null and !test_stall) return;
+    while (true) {
+        {
+            const cs = enter_critical_section();
+            defer cs.leave();
+            const sampled = coex_clock.release_now();
+            const exited = if (task) |worker| worker.state == .exited else false;
+            const injected_expiry = (inject or test_stall) and !exited and sampled.before(cutoff);
+            const now = if (injected_expiry) cutoff else sampled;
+            if (!now.before(cutoff)) {
+                if (exited) fatal.panic("common release cutoff expired");
+                if (@import("../radio.zig").bench_fault == .join and injected_expiry)
+                    root.esp_coex_fault_reached = true;
+                fatal.panic(fatal.join_timeout);
+            }
+            if (exited) return;
+        }
+        rtos.sleep(.from_ticks(1));
+    }
+}
+
+pub fn reclaim_retired_pair(gpa: Allocator, cutoff: Cutoff) void {
+    if (host_test) {
+        mutex.lock();
+    } else coex_clock.lock_for_release(&mutex, cutoff, "common release timer lock timed out");
+    var retired = detach_timers();
+    mutex.unlock();
+    if (timer_task) |task| {
+        rtos.free_exited_task(gpa, task);
+        timer_task = null;
+    }
+    while (retired.popFirst()) |node|
+        gpa.destroy(timer_from_node(node));
+}
+
+inline fn detach_timers() std.SinglyLinkedList {
+    // Invalidate ISR lookups before freeing nodes. Blob keys may
+    // have been reclaimed by their owners already.
+    {
+        const cs = enter_critical_section();
+        defer cs.leave();
+        generation += 1;
+    }
+    cursor = null;
+    const retired = registrations;
+    registrations = .{};
+    return retired;
+}
+
+test "paired final close lets only the selected worker callback finish" {
+    if (!@import("radios.zig").host_pair_fixture) return error.SkipZigTest;
+    const Fixture = struct {
+        var calls: usize = 0;
+        fn close(_: ?*anyopaque) callconv(.c) void {
+            {
+                const cs = enter_critical_section();
+                defer cs.leave();
+                close_pair_locked();
+            }
+            calls += 1;
+        }
+
+        fn second(_: ?*anyopaque) callconv(.c) void {
+            calls += 1;
+        }
+    };
+    var task: rtos.Task = .{ .context = undefined, .stack = &.{}, .priority = .lowest };
+    rtos.TestScheduler.init(&task);
+    callback_context.host_current = &task;
+    defer callback_context.host_current = null;
+    reopen_for_test();
+    defer reopen_for_test();
+    const gpa = std.testing.allocator;
+    defer deinit(gpa);
+    var first = std.mem.zeroes(c.ets_timer);
+    var second = std.mem.zeroes(c.ets_timer);
+    try setfn(gpa, &second, Fixture.second, null);
+    try setfn(gpa, &first, Fixture.close, null);
+    arm(&first, .from_us(1), false);
+    arm(&second, .from_us(1), false);
+    TestScheduler.now = 1;
+    var scheduler: TestScheduler = .{};
+    run_scan(TestScheduler.clock, &scheduler, 1000);
+    run_scan(TestScheduler.clock, &scheduler, 1000);
+    try std.testing.expectEqual(1, Fixture.calls);
+    try std.testing.expect(find(&second).?.deadline != null);
 }

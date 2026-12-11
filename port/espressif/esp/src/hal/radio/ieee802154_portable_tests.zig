@@ -1,5 +1,8 @@
 test {
+    _ = @import("ieee802154/portable_coex_counters.zig");
+    _ = @import("ieee802154/portable_echo_breaks.zig");
     _ = @import("ieee802154/portable_core.zig");
+    _ = @import("ieee802154/portable_coex_recovery.zig");
     _ = @import("ieee802154/portable_matrix.zig");
     _ = @import("ieee802154/wire/tests.zig");
 }

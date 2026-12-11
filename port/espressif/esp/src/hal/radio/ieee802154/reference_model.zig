@@ -803,7 +803,7 @@ pub const Model = struct {
         self.release_rx(closing);
     }
 
-    fn receive_evidence(self: *Model, evidence: Evidence, closing: bool, faulting: bool) ?Radio.FaultReason {
+    fn receive_evidence(self: *Model, evidence: Evidence, closing: bool, stopped: bool, faulting: bool) ?Radio.FaultReason {
         const rx = &self.reception.?;
         const bits = evidence.bits;
         var reason = if (bits.contains(.rx_abort)) evidence.rx_reason else null;
@@ -855,8 +855,8 @@ pub const Model = struct {
                     if (reason == 17 and closing) {
                         const completed = bits.contains(.our_ack);
                         if (ack.autonomous) {
-                            if (!self.stop_verified and !completed) return .producer_revocation;
-                        } else if (!self.stop_verified or completed) return .producer_revocation;
+                            if (!stopped and !completed) return .producer_revocation;
+                        } else if (!stopped or completed) return .producer_revocation;
                     }
                     if (!closing and !faulting and !bits.contains(.our_ack) and reason != 16 and reason != 17 and reason != 18) {
                         self.bound(self.now +% (192 + 4256 + 320));
@@ -1021,7 +1021,7 @@ pub const Model = struct {
             bits.contains(.peer_sfd) or bits.contains(.peer_ack);
     }
 
-    fn sender_evidence(self: *Model, evidence: Evidence, peer_active: bool, closing: bool, faulting: bool, sealing: bool, purpose: ?Close) ?Radio.FaultReason {
+    fn sender_evidence(self: *Model, evidence: Evidence, peer_active: bool, closing: bool, stopped: bool, faulting: bool, sealing: bool, purpose: ?Close) ?Radio.FaultReason {
         const tx = &self.sender.?;
         const bits = evidence.bits;
         const reason = if (bits.contains(.tx_abort)) evidence.tx_reason else null;
@@ -1082,7 +1082,8 @@ pub const Model = struct {
             return null;
         }
         const reject_reason = if (reason) |code| (code >= 2 and code <= 6) or code == 8 or code == 9 else false;
-        const commanded_tx_stop = closing and !peer_phase and reason == 17;
+        const commanded_tx_stop = closing and reason == 17 and
+            (!peer_phase or (purpose == .peer_timeout and stopped));
         const expected_reason = reason == null or commanded_tx_stop or (closing and reason == 1) or reason == 16 or reject_reason;
         if (!expected_reason) return .producer_revocation;
         if (bits.contains(.peer_ack) and !reject_reason) if (self.air.peer) |candidate| {
@@ -1128,11 +1129,11 @@ pub const Model = struct {
         self.deadline = null;
     }
 
-    fn completions(self: *Model, evidence: Evidence, peer_active: bool, closing: bool, faulting: bool, sealing: bool, purpose: ?Close) ?Radio.FaultReason {
+    fn completions(self: *Model, evidence: Evidence, peer_active: bool, closing: bool, stopped: bool, faulting: bool, sealing: bool, purpose: ?Close) ?Radio.FaultReason {
         if ((self.armed == .R or self.armed == .B or self.armed == .A) and self.reception != null)
-            return self.receive_evidence(evidence, closing, faulting);
+            return self.receive_evidence(evidence, closing, stopped, faulting);
         if (self.armed == .C or self.armed == .T or self.armed == .W)
-            return self.sender_evidence(evidence, peer_active, closing, faulting, sealing, purpose);
+            return self.sender_evidence(evidence, peer_active, closing, stopped, faulting, sealing, purpose);
         if (self.armed == .M) {
             if (evidence.bits.contains(.rx_abort)) switch (evidence.rx_reason) {
                 24, 26 => {
@@ -1227,10 +1228,10 @@ pub const Model = struct {
                 .ambiguous;
             self.publish_rx(disposition);
             break :blk .radio_timeout;
-        } else if (closing and self.retirement != null and self.invalid_retired_reason(self.retirement.?, sampled, !faulting))
+        } else if (closing and self.retirement != null and self.invalid_retired_reason(self.retirement.?, sampled, !faulting, purpose))
             .producer_revocation
         else
-            self.completions(sampled, process.peer_active, closing, faulting or self.failure != null, sealing, purpose);
+            self.completions(sampled, process.peer_active, closing, closing and !faulting, faulting or self.failure != null, sealing, purpose);
         if (closing and reason == null and self.sender != null) {
             if (self.armed == .W and !self.retry_after_retirement) {
                 const retry = purpose == .peer_timeout and !faulting and self.failure == null;
@@ -1383,7 +1384,7 @@ pub const Model = struct {
         };
     }
 
-    fn invalid_retired_reason(self: *const Model, stop: Stop, evidence: Evidence, verified: bool) bool {
+    fn invalid_retired_reason(self: *const Model, stop: Stop, evidence: Evidence, verified: bool, purpose: ?Close) bool {
         if (stop == .cca_tx and self.sender != null and self.sender.?.cca_outcome != null) return false;
         return switch (stop) {
             .rx => evidence.bits.contains(.rx_abort) and !(evidence.rx_reason >= 1 and evidence.rx_reason <= 9) and
@@ -1399,7 +1400,8 @@ pub const Model = struct {
                     stop == .tx or self.cca_conflicts(evidence.bits)))),
             .peer => evidence.bits.contains(.rx_abort) or (evidence.bits.contains(.tx_abort) and
                 !((evidence.tx_reason >= 1 and evidence.tx_reason <= 6) or evidence.tx_reason == 8 or
-                    evidence.tx_reason == 9 or evidence.tx_reason == 16)),
+                    evidence.tx_reason == 9 or evidence.tx_reason == 16 or
+                    (evidence.tx_reason == 17 and verified and self.armed == .W and purpose == .peer_timeout))),
             .scan, .cca => evidence.bits.contains(.rx_abort) and !(evidence.rx_reason >= 24 and evidence.rx_reason <= 26),
         };
     }
@@ -1466,15 +1468,16 @@ pub const Model = struct {
         // Table 5 reserves 64 µs of the 192 µs total before the service sample.
         const command_late = producer == .own_ack and self.now -% self.ack_service_at >= 192 - 64;
         self.reach(.status);
-        self.emit(.{ .waited = self.stop_verified });
-        if (self.stop_verified) {
+        const verified = self.stop_verified;
+        self.emit(.{ .waited = verified });
+        if (verified) {
             self.stop_air_ack();
             self.air.rx_binding = null;
         }
         self.reach(.snapshot);
         const process = self.sample_process();
         self.emit(.snapshot);
-        self.service(process, true, !self.stop_verified or command_late, true, purpose);
+        self.service(process, true, !verified or command_late, true, purpose);
         if (self.dispatch_fault) return false;
         self.retirement = null;
         self.retiring_rx_unowed_ack = false;
@@ -1889,6 +1892,7 @@ test "reference failed STOP settles earned matching ACK ahead of isolation" {
         .{ .at = .status, .stimulus = .{ .reset_verified = false } },
         .{ .at = .status, .stimulus = .tx_end },
         .{ .at = .status, .stimulus = .{ .peer_end = .{ .bytes = &.{ 2, 0, 7 } } } },
+        .{ .at = .snapshot, .stimulus = .{ .stop_verified = true } },
         visible(.snapshot, .tx_end),
         visible(.snapshot, .peer_ack),
     });

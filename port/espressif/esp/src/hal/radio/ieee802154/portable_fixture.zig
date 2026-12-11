@@ -303,7 +303,8 @@ pub const Mac = struct {
                     self.waiting_for_retirement = !self.reset_verified;
                     self.latched = .{};
                 },
-                .stop => {
+                .stop => |stop| {
+                    if (stop.issued_at) |issued_at| issued_at.* = self.clock();
                     if (self.stop_progress != .idle) self.read_while_stopping = true;
                     self.stop_progress = .issued;
                     self.waiting_for_retirement = true;
@@ -474,7 +475,7 @@ pub const Mac = struct {
                 },
                 .credits = reservation.credits,
             } },
-            .stop => |stop| .{ .stop = switch (stop) {
+            .stop => |stop| .{ .stop = switch (stop.producer) {
                 inline else => |command| @field(ref.Stop, @tagName(command)),
             } },
             .publish_result => |result| .{ .publish_result = result },

@@ -26,8 +26,8 @@ slice. Invariant 10 gives the rounding bounds.
 - `rtos.zig:Duration`, `ResolvedTimeout`: time conversions.
 - `task_prepare.zig:prepare_task`: allocates `Task`, argument tuple and stack in one block.
 - `osi.zig:RecursiveMutex`: the blob's recursive mutex, which inherits through the same primitives.
-- `build.zig:portable_radio_hal_source`: rewrites anchors in `rtos.zig` for the portable 802.15.4
-  image (reserved PHY priority, cache-off guard). The anchors it uses are listed under Invariant 9.
+- `rtos.zig:portable_phy`: enables the reserved PHY priority and cache-off dispatch guard
+  for portable 802.15.4 targets.
 
 ## Invariants
 
@@ -105,13 +105,14 @@ slice. Invariant 10 gives the rounding bounds.
    least one tick can rotate equal-priority tasks or consume the cooperative-switch
    suppression flag. Software-only dispatch and a duplicate alarm sample can switch
    only to a strictly higher-priority task.
-9. **Portable-image anchors.** `build.zig` edits `rtos.zig` at the `Priority` tag type, the
-   `highest` constant, the `spawn` priority assert, the head of `pub fn change_priority`, the
-   "if there is a higher priority task ready" comment in `dispatch_from_interrupt` and the
-   `yield_inner(action)` line in `yield_from_cs`. Each anchor occurs exactly once.
-   `reserve_phy_priority` sets the reserved base above `Priority.highest` through
-   `set_base_priority`. It survives mutex release and can be donated to other tasks.
-   Spawn and public priority changes enforce the application range.
+9. **Portable PHY priority.** The portable target enables one scheduler priority above
+   `Priority.highest`. `reserve_phy_priority` sets that base through `set_base_priority`.
+   It survives mutex release and can be donated to other tasks. Spawn and public priority
+   changes enforce the application range. Only the ESP32-C6 IEEE 802.15.4 coexistence
+   target uses the parked restart cutoff. It uses the ordinary scheduler deadlines
+   and bounds each wait slice by the live hardware cutoff. When that set includes
+   BLE, the serialized lifecycle contributes a temporary floor to the owner's
+   effective priority alongside mutex inheritance.
 10. **Durations.** `Duration` counts ticks in a `u64`. Conversions from a `u32` count of
     seconds (`from_s`), milliseconds or microseconds use the tick rate in Hz with a 64-bit
     intermediate and are exact: the largest product, `maxInt(u32)` × 99,999 Hz, is below 2^49,
@@ -192,8 +193,7 @@ slice. Invariant 10 gives the rounding bounds.
     switch to a task whose code is in flash. In images without the portable 802.15.4 MAC, the
     flash cache is turned off only inside `hal.flash` and light sleep entry (`sleep_c6.zig`,
     `sleep_h2.zig`), both with every interrupt masked, so neither a tick nor an ISR wake can
-    dispatch while it is off. The portable images keep their cache-off dispatch guard, which
-    `portable_radio_hal_source` in `port/espressif/esp/build.zig` adds.
+    dispatch while it is off. The scheduler uses a cache-off dispatch guard in portable images.
 
     ESP-IDF v6.1.1 keeps in internal RAM the `FromISR` functions, the list insertion and
     removal they use, `xTaskGetSchedulerState`, the tick and the context switch, and leaves

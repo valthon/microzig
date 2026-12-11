@@ -68,6 +68,7 @@ const Image = struct {
     symbols: []const Symbol,
     interrupt_stack_setup: ?u32,
     startup_copy: StartupCopy,
+    rom_coex_adapter_pointer: ?u32,
 
     /// Relocations against allocated sections, sorted by site.
     relocations: []const Relocation,
@@ -172,6 +173,10 @@ pub fn main(init: std.process.Init) !void {
         if (mode == .scheduler) return error.ExpectedBleMode;
         options = options[1..];
     }
+    const wifi_table = options.len != 0 and std.mem.eql(u8, options[0], "--wifi-table");
+    if (wifi_table) options = options[1..];
+    const fault_trap = options.len != 0 and std.mem.eql(u8, options[0], "--fault-trap");
+    if (fault_trap) options = options[1..];
     if (options.len != 0 and (options.len < 2 or !std.mem.eql(u8, options[0], "--require")))
         return error.UnknownOption;
     if (mode == .ble_only and options.len != 0) {
@@ -180,7 +185,7 @@ pub fn main(init: std.process.Init) !void {
     }
     const required = if (options.len == 0) options else options[1..];
     const bytes = try std.Io.Dir.cwd().readFileAlloc(init.io, args[1], arena, .limited(64 * 1024 * 1024));
-    const failures = try check(arena, bytes, mode, direct_boot_copy, required);
+    const failures = try check(arena, bytes, mode, direct_boot_copy, required, wifi_table, fault_trap);
     if (failures != 0) {
         std.log.err("{s}: {d} RAM placement failures", .{ args[1], failures });
         return error.RamPlacementFailed;
@@ -188,12 +193,17 @@ pub fn main(init: std.process.Init) !void {
 }
 
 /// The number of placement failures in a linked image.
-fn check(arena: std.mem.Allocator, bytes: []const u8, mode: Mode, direct_boot_copy: bool, required: []const [:0]const u8) !usize {
+fn check(arena: std.mem.Allocator, bytes: []const u8, mode: Mode, direct_boot_copy: bool, required: []const [:0]const u8, wifi_table: bool, fault_trap: bool) !usize {
     const image = try load(arena, bytes);
     var failures: usize = 0;
     var roots: std.ArrayList(Symbol) = .empty;
     if (mode != .ble_only) try add_scheduler_roots(arena, image, &roots, &failures);
     if (mode != .scheduler) try add_ble_roots(arena, image, &roots, &failures);
+    try add_radio_table_roots(arena, image, &roots, &failures, mode, wifi_table);
+    if (fault_trap) {
+        const handler = image.named("coex_ieee802154.trap_handler") orelse return error.MissingFaultTrapHandler;
+        try add_root(arena, image, &roots, handler, &failures);
+    }
     if (direct_boot_copy) failures += try check_startup_copy(image);
     failures += check_required(image, required);
     failures += try walk(arena, image, roots.items);
@@ -276,6 +286,7 @@ fn load(arena: std.mem.Allocator, bytes: []const u8) !Image {
     var symbols: std.ArrayList(Symbol) = .empty;
     var interrupt_stack_setup: ?u32 = null;
     var startup_copy: StartupCopy = .{};
+    var rom_coex_adapter_pointer: ?u32 = null;
     var names: []const u8 = &.{};
     var table: []const elf.Elf32.Sym = &.{};
     for (headers.items) |shdr| {
@@ -302,11 +313,18 @@ fn load(arena: std.mem.Allocator, bytes: []const u8) !Image {
             if (std.mem.eql(u8, name, "microzig_data_load_start")) startup_copy.load_start = symbol.value;
             if (std.mem.eql(u8, name, "microzig_data_start")) startup_copy.ram_start = symbol.value;
             if (std.mem.eql(u8, name, "microzig_data_end")) startup_copy.ram_end = symbol.value;
+            // C6 ROM ABI data, outside the linked SRAM sections.
+            if (symbol.shndx == elf.SHN_ABS and symbol.value == 0x4087ffb4 and
+                std.mem.eql(u8, name, "g_coa_funcs_p")) rom_coex_adapter_pointer = symbol.value;
             const function = symbol.info.type == .FUNC;
             const executable = symbol.shndx < headers.items.len and
                 headers.items[symbol.shndx].sh_flags & elf.SHF_EXECINSTR != 0;
             const scheduler = std.mem.startsWith(u8, name, scheduler_prefix) and (function or executable);
-            if (!scheduler and (symbol.size == 0 or (!function and symbol.info.type != .OBJECT))) continue;
+            // The blob assembler leaves zero-sized labels on its jump tables.
+            const data_label = symbol.size == 0 and symbol.info.type == .NOTYPE and
+                std.mem.startsWith(u8, name, ".L") and !executable and symbol.shndx < headers.items.len and
+                headers.items[symbol.shndx].sh_flags & elf.SHF_ALLOC != 0;
+            if (!scheduler and !data_label and (symbol.size == 0 or (!function and symbol.info.type != .OBJECT))) continue;
             try symbols.append(arena, .{
                 .name = name,
                 .addr = symbol.value,
@@ -355,6 +373,7 @@ fn load(arena: std.mem.Allocator, bytes: []const u8) !Image {
         .symbols = symbols.items,
         .interrupt_stack_setup = interrupt_stack_setup,
         .startup_copy = startup_copy,
+        .rom_coex_adapter_pointer = rom_coex_adapter_pointer,
         .relocations = relocations.items,
     };
 }
@@ -415,20 +434,126 @@ const AnyFunction = struct {
 };
 
 const Exit = struct {
-    fn matches(_: Exit, name: []const u8) bool {
+    paired: bool,
+
+    fn matches(exit: Exit, name: []const u8) bool {
+        const base = function_name(name);
+        if (exit.paired and (one_of(base, &.{ "hal.rtos.fail", "hal.radio.ble.npl.fail" }) or
+            std.mem.startsWith(u8, base, "hal.systimer.Unit.fail_snapshot"))) return false;
         return allowed_exit(name);
     }
 };
 
-fn add_ble_roots(arena: std.mem.Allocator, image: Image, roots: *std.ArrayList(Symbol), failures: *usize) !void {
-    const npl = try find_object(image, "hal.radio.ble.npl.funcs", "");
-    const ext = try find_object(image, "hal.radio.ble.controller.", ".ext_funcs");
-    const heap = try find_object(image, "allocator.vtable", "");
-    for ([_]Symbol{ npl, ext, heap }) |table| {
-        const section = image.section_at(table.addr) orelse return error.UnknownRootSection;
-        if (!ram_section(section) or section.code or image.read(table.addr, table.size) == null)
-            return error.UnknownRootSection;
+fn add_radio_table_roots(arena: std.mem.Allocator, image: Image, roots: *std.ArrayList(Symbol), failures: *usize, mode: Mode, wifi_table: bool) !void {
+    const paired = paired_image(image);
+    if (paired) {
+        _ = try find_object(image, "hal.radio.coex.adapter", "");
+        if (mode != .scheduler) _ = try find_object(image, "hal.radio.bluetooth_coex.coex_funcs", "");
+        try add_root(arena, image, roots, image.named("hal.radio.coex_fatal.panic") orelse return error.MissingRadioFaultReporter, failures);
     }
+    if (wifi_table) _ = try find_object(image, "g_wifi_osi_funcs", "");
+    for (image.symbols) |table| {
+        if (table.function) continue;
+        if (std.mem.eql(u8, table.name, "g_wifi_osi_funcs")) {
+            try require_ram_table(image, table);
+            // ESP-IDF v6.1 Wi-Fi OS adapter v9: version, callbacks, magic.
+            if (table.size < 8 or table.size % 4 != 0 or image.word(table.addr) != 9 or
+                image.word(table.addr + table.size - 4) != 0xdeadbeaf)
+                return error.UnexpectedWifiAdapterLayout;
+            // Pinned wifi_log uses this slot to decide whether it can
+            // enter the variadic logging path with the cache disabled.
+            if (paired and (table.size <= 84 * 4 or image.word(table.addr + 84 * 4) != 0)) {
+                std.log.err("paired Wi-Fi OS adapter slot 84 (_log_writev) must be null", .{});
+                failures.* += 1;
+            }
+            if (paired) {
+                inline for (.{
+                    .{ 45, "hal.radio.osi.pair_esp_event_post" },
+                    .{ 83, "hal.radio.osi.pair_log_write" },
+                }) |guard| {
+                    const slot, const name = guard;
+                    const target = image.word(table.addr + slot * 4) orelse return error.UnreadableTable;
+                    const symbol = starting_at(image, target, Name{ .name = name });
+                    if (symbol) |entry| {
+                        try add_root(arena, image, roots, entry, failures);
+                    } else {
+                        std.log.err("{s} slot {d} requires resident guard {s}, found 0x{x}", .{ table.name, slot, name, target });
+                        failures.* += 1;
+                    }
+                }
+            }
+            // Resolve the installed addresses and walk every cache-off slot.
+            try resolve_slots(arena, image, roots, failures, table, 1, table.size / 4 - 1, if (paired) &.{ 7, 10, 11, 12, 15, 16, 25, 26, 30, 40, 43, 56, 57, 60, 66, 86, 87, 88, 89, 90, 91, 92, 93, 100, 102, 103, 105, 106, 107, 108 } else &.{});
+        } else if (std.mem.eql(u8, table.name, "hal.radio.coex.adapter")) {
+            try require_ram_table(image, table);
+            if (table.size != 20 * 4 or image.word(table.addr) != 2 or image.word(table.addr + 19 * 4) != 0xdeadbeaf)
+                return error.UnexpectedCoexAdapterLayout;
+            try resolve_slots(arena, image, roots, failures, table, 1, 19, if (paired) &.{ 1, 4, 5, 6, 7, 8, 11 } else &.{});
+        } else if (std.mem.startsWith(u8, table.name, "hal.radio.") and
+            (std.mem.endsWith(u8, table.name, ".coex_funcs") or std.mem.eql(u8, table.name, "hal.radio.coex.ble_status_funcs")))
+        {
+            try require_ram_table(image, table);
+            if (table.size != 6 * 4 or image.word(table.addr) != 0xfadebead or image.word(table.addr + 4) != 0x10006)
+                return error.UnexpectedBleCoexLayout;
+            try resolve_slots(arena, image, roots, failures, table, 2, 6, if (paired) &.{ 4, 5 } else &.{});
+        }
+    }
+}
+
+fn resolve_slots(
+    arena: std.mem.Allocator,
+    image: Image,
+    roots: *std.ArrayList(Symbol),
+    failures: *usize,
+    table: Symbol,
+    first: u32,
+    end: u32,
+    ram_closure: []const u32,
+) !void {
+    for (first..end) |index| {
+        const slot: u32 = @intCast(index);
+        const target = image.word(table.addr + slot * 4) orelse return error.UnreadableTable;
+        const walk_slot = std.mem.indexOfScalar(u32, ram_closure, slot) != null;
+        if (target == 0 and !walk_slot) continue;
+        if (!walk_slot and rom_address(target)) continue;
+        const callback = starting_at(image, target, AnyFunction{}) orelse {
+            std.log.err("{s} slot {d} is not a linked callback at 0x{x}", .{ table.name, slot, target });
+            failures.* += 1;
+            continue;
+        };
+        if (walk_slot and !is_ram_code(image, callback)) {
+            std.log.err("{s} slot {d} callback {s} is outside RAM code at 0x{x}", .{ table.name, slot, callback.name, callback.addr });
+            failures.* += 1;
+        } else if (walk_slot) {
+            try roots.append(arena, callback);
+        }
+    }
+}
+
+fn paired_image(image: Image) bool {
+    for (image.sections) |section| {
+        if (std.mem.eql(u8, section.name, ".ram.ieee802154.coex")) return true;
+    }
+    return false;
+}
+
+fn require_ram_table(image: Image, table: Symbol) !void {
+    const section = image.section_at(table.addr) orelse return error.UnknownRootSection;
+    if (!ram_section(section) or section.code or image.read(table.addr, table.size) == null) {
+        std.log.err("vendor table {s} is outside readable RAM data at 0x{x}", .{ table.name, table.addr });
+        return error.UnknownRootSection;
+    }
+}
+
+fn add_ble_roots(arena: std.mem.Allocator, image: Image, roots: *std.ArrayList(Symbol), failures: *usize) !void {
+    const paired = paired_image(image);
+    const npl = try find_object(image, "hal.radio.ble.npl.funcs", "");
+    const pair = for (image.symbols) |symbol| {
+        if (std.mem.eql(u8, symbol.name, "hal.radio.bluetooth_coex.ext_funcs")) break @as(?Symbol, symbol);
+    } else null;
+    const ext = pair orelse try find_object(image, "hal.radio.ble.controller.", ".ext_funcs");
+    const heap = try find_object(image, "allocator.vtable", "");
+    for ([_]Symbol{ npl, ext, heap }) |table| try require_ram_table(image, table);
 
     if (npl.size != npl_slots.len * 4) return error.UnexpectedNplLayout;
     for (npl_slots, 0..) |maybe_slot, index| {
@@ -447,10 +572,24 @@ fn add_ble_roots(arena: std.mem.Allocator, image: Image, roots: *std.ArrayList(S
 
     if (ext.size != ext_words * 4 or image.word(ext.addr + (ext_words - 1) * 4) != ext_magic)
         return error.UnexpectedExtFuncsLayout;
+    if (paired) {
+        try resolve_slots(arena, image, roots, failures, ext, 1, ext_words - 1, &.{});
+        // The registration site names itself independently of its callbacks.
+        const has_retirement = image.named("esp154_hci_retirement") != null;
+        inline for (.{ "receive", "drop" }) |route| {
+            const event = image.named("esp154_hci_" ++ route ++ "_event");
+            const acl = image.named("esp154_hci_" ++ route ++ "_acl");
+            if (std.mem.eql(u8, route, "receive") or has_retirement or event != null or acl != null) {
+                try add_root(arena, image, roots, event orelse return error.MissingHciCallback, failures);
+                try add_root(arena, image, roots, acl orelse return error.MissingHciCallback, failures);
+            }
+        }
+    }
     inline for (ext_ram_hooks) |hook| {
-        const index, const suffix = hook;
+        const index, const stock_suffix = hook;
+        const suffix = if (pair != null and index == 11) ".reset_pair_modem" else stock_suffix;
         const target = image.word(ext.addr + index * 4) orelse return error.UnreadableTable;
-        try add_root(arena, image, roots, starting_at(image, target, Suffix{ .suffix = suffix }) orelse
+        try add_root(arena, image, roots, (starting_at(image, target, Suffix{ .suffix = suffix })) orelse
             return error.MissingExtCallback, failures);
     }
 
@@ -461,6 +600,13 @@ fn add_ble_roots(arena: std.mem.Allocator, image: Image, roots: *std.ArrayList(S
         const target = image.word(heap.addr + @as(u32, @intCast(index)) * 4) orelse return error.UnreadableTable;
         const entry = starting_at(image, target, AnyFunction{}) orelse return error.MissingAllocatorCallback;
         try add_root(arena, image, roots, entry, failures);
+    }
+
+    if (pair != null) {
+        const startup_heap = try find_object(image, "hal.radio.ble.startup_memory.", ".startup_vtable");
+        try require_ram_table(image, startup_heap);
+        if (startup_heap.size != heap.size) return error.UnexpectedAllocatorVTableLayout;
+        try resolve_slots(arena, image, roots, failures, startup_heap, 0, 4, &.{ 0, 1, 2, 3 });
     }
 
     for (mempool_roots) |name| {
@@ -478,9 +624,10 @@ fn scheduler_lifecycle(name: []const u8) bool {
     if (!std.mem.startsWith(u8, name, scheduler_prefix)) return false;
     const method = function_name(name[scheduler_prefix.len..]);
     return one_of(method, &.{
-        "init",             "init_scheduler",       "join",                         "detach_task",       "RTOS_State.detach_task",
-        "free_exited_task", "wait_and_free",        "change_priority",              "set_base_priority", "log_task_info",
-        "Context.format",   "reserve_phy_priority", "require_application_priority", "spawn",
+        "init",                         "init_scheduler",       "join",                         "detach_task",       "RTOS_State.detach_task",
+        "free_exited_task",             "wait_and_free",        "change_priority",              "set_base_priority", "log_task_info",
+        "Context.format",               "reserve_phy_priority", "require_application_priority", "spawn",             "begin_lifecycle_priority_floor",
+        "end_lifecycle_priority_floor",
     });
 }
 
@@ -547,6 +694,11 @@ fn decimal(s: []const u8) bool {
     return true;
 }
 
+fn is_ram_code(image: Image, function: Symbol) bool {
+    const section = image.section_at(function.addr) orelse return false;
+    return ram_section(section) and section.code and image.read(function.addr, function.size) != null;
+}
+
 fn add_root(arena: std.mem.Allocator, image: Image, roots: *std.ArrayList(Symbol), function: Symbol, failures: *usize) !void {
     const section = image.section_at(function.addr);
     if (section == null or !ram_section(section.?) or !section.?.code or
@@ -599,8 +751,8 @@ fn ram_section(section: Section) bool {
         (addr >= 0x3fc8_0000 and end <= 0x3fcc_e400) or
         (addr >= 0x4080_0000 and end <= 0x4086_e610);
     return in_sram and !section.flash and one_of(section.name, &.{
-        ".ram.text",             ".ram_text",               ".ram.text.wifi",     ".data",                ".data.wifi", ".bss",
-        ".ram.ieee802154.const", ".ram.ieee802154.helpers", ".ram.ble_heap.text", ".ram.ble_heap.rodata",
+        ".ram.text",            ".ram_text",                  ".ram.text.wifi",        ".data",                   ".data.wifi",         ".bss",
+        ".ram.ieee802154.coex", ".ram.ieee802154.rtos_fault", ".ram.ieee802154.const", ".ram.ieee802154.helpers", ".ram.ble_heap.text", ".ram.ble_heap.rodata",
     });
 }
 
@@ -690,23 +842,45 @@ fn core_heap_panic(image: Image, item: Symbol, site: u32, target: u32, kind: Edg
     return false;
 }
 
+// The entry and the ISR side of these dispatchers are resident. The
+// C6 blob posts events from its task and skips variadic logging cache-off.
+fn is_task_branch(caller: []const u8, targets: []const Symbol) bool {
+    for (targets) |target| {
+        const name = function_name(target.name);
+        if (std.mem.eql(u8, caller, "hal.radio.osi.pair_queue_send") and
+            std.mem.eql(u8, name, "hal.radio.osi.queue_send")) return true;
+        if (std.mem.eql(u8, caller, "hal.radio.osi.pair_esp_event_post") and
+            std.mem.eql(u8, name, "hal.radio.osi.esp_event_post")) return true;
+        if (std.mem.eql(u8, caller, "hal.radio.osi.pair_log_write") and
+            std.mem.eql(u8, name, "hal.radio.osi.syslog")) return true;
+        if (std.mem.startsWith(u8, name, "hal.radio.coex.SemaphoreCallbacks(") and
+            ((std.mem.eql(u8, caller, "hal.radio.coex.PairSemaphoreSlots.take") and std.mem.endsWith(u8, name, ").take")) or
+                (one_of(caller, &.{ "hal.radio.coex.PairSemaphoreSlots.give", "hal.radio.coex.pair_wifi_semphr_give" }) and
+                    std.mem.endsWith(u8, name, ").give")))) return true;
+    }
+    return false;
+}
+
 /// Follow both relocated and assembler-resolved edges under the same rules.
 fn follow(arena: std.mem.Allocator, image: Image, queue: *std.ArrayList(Symbol), item: Symbol, site: u32, target: u32, kind: EdgeKind) !usize {
     if (image.in_flash(target)) {
+        // Core heap corruption still fails closed through a CPU exception
+        // and reset with cache off. Exempt only the verified panic edge.
         if (core_heap_panic(image, item, site, target, kind)) return 0;
-        if (kind == .call and starting_at(image, target, Exit{}) != null) {
+        if (kind == .call and starting_at(image, target, Exit{ .paired = paired_image(image) }) != null) {
             if (image.section_at(target)) |section| {
                 if (section.code) return 0;
             }
         }
         const what = try image.symbols_at(arena, target);
+        if (kind != .address and is_task_branch(item.name, what)) return 0;
         std.log.err("{s} at 0x{x} references flash 0x{x} ({s})", .{
             item.name, site, target, if (what.len != 0) what[0].name else "data",
         });
         return 1;
     }
     const section = image.section_at(target) orelse {
-        if (rom_address(target)) return 0;
+        if (rom_address(target) or (kind == .address and target == image.rom_coex_adapter_pointer)) return 0;
         std.log.err("{s} at 0x{x} references unknown address 0x{x}", .{ item.name, site, target });
         return 1;
     };
@@ -727,7 +901,12 @@ fn follow(arena: std.mem.Allocator, image: Image, queue: *std.ArrayList(Symbol),
     if (containing.len == 0) {
         try queue.append(arena, .{ .name = item.name, .addr = target, .size = image.extent(target) });
     } else {
-        for (containing) |symbol| try queue.append(arena, symbol);
+        for (containing) |symbol| {
+            // LLVM's aggregate alias spans unrelated globals. The sized
+            // field symbol names the storage actually addressed by this edge.
+            if (containing.len > 1 and std.mem.startsWith(u8, symbol.name, ".L_MergedGlobals")) continue;
+            try queue.append(arena, symbol);
+        }
     }
 
     return 0;
@@ -913,6 +1092,13 @@ fn numeric_flash_addresses(image: Image, item: Symbol) usize {
 /// pointer, and the walk's visited set stops a symbol from being walked twice.
 fn literal_pointers(arena: std.mem.Allocator, image: Image, queue: *std.ArrayList(Symbol), item: Symbol) !usize {
     const bytes = image.read(item.addr, item.size) orelse return 0;
+    // The Zig compiler emits fault messages as anonymous sentinel strings.
+    // Text such as "io B" can otherwise decode as an aligned flash pointer.
+    if (std.mem.startsWith(u8, item.name, "__anon_") and bytes.len > 8 and bytes[bytes.len - 1] == 0) {
+        for (bytes[0 .. bytes.len - 1]) |byte| {
+            if (!std.ascii.isPrint(byte)) break;
+        } else return 0;
+    }
     var failures: usize = 0;
     var offset = (4 - item.addr % 4) % 4;
     while (offset + 4 <= bytes.len) : (offset += 4) {
@@ -937,4 +1123,26 @@ fn has_address_relocation(image: Image, site: u32) bool {
             return true;
     }
     return false;
+}
+
+test "installed hook address must resolve to executable RAM" {
+    const target = 0x4080_0000;
+    var sections = [_]Section{.{ .name = ".ram.text", .addr = target, .size = 4, .offset = 0, .flash = false, .bits = true, .code = true }};
+    var callbacks = [_]Symbol{.{ .name = "example_hook", .addr = target, .size = 4, .function = true, .executable = true }};
+    const image: Image = .{
+        .bytes = &.{ 0, 0, 0, 0 },
+        .header = undefined,
+        .sections = &sections,
+        .symbols = &callbacks,
+        .interrupt_stack_setup = null,
+        .startup_copy = .{},
+        .rom_coex_adapter_pointer = null,
+        .relocations = &.{},
+    };
+    try std.testing.expect(is_ram_code(image, starting_at(image, target, AnyFunction{}).?));
+    sections[0].name = ".flash.text";
+    sections[0].addr = 0x4200_0020;
+    sections[0].flash = true;
+    callbacks[0].addr = sections[0].addr;
+    try std.testing.expect(!is_ram_code(image, starting_at(image, sections[0].addr, AnyFunction{}).?));
 }

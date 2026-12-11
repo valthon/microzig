@@ -212,6 +212,14 @@ pub const Unit = enum(u1) {
         };
     }
 
+    pub inline fn read_raw_resident(comptime self: Unit, comptime fail: fn () noreturn) u52 {
+        return read_states[@backingInt(self)].read_resident(microzig.interrupt, clock_io(self), fail);
+    }
+
+    pub inline fn read_extended_resident(comptime self: Unit, comptime fail: fn () noreturn) u64 {
+        return read_states[@backingInt(self)].read_extended_resident(microzig.interrupt, clock_io(self), fail);
+    }
+
     fn fail_snapshot(comptime selected: Unit) fn () noreturn {
         return struct {
             noinline fn fail() noreturn {

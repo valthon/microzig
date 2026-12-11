@@ -2211,7 +2211,7 @@ test "late TX_DONE leaves a full watchdog budget for peer ACK wait" {
     }
 }
 
-test "H2 software peer timeout settles one final snapshot before reusing DMA" {
+test "software peer timeout settles one final snapshot before reusing DMA" {
     const End = enum { no_ack, retry, ack_at_stop, unverified_stop, cancel };
     for (std.enums.values(End)) |end| {
         var scenario: Scenario = .{};
@@ -2249,7 +2249,23 @@ test "H2 software peer timeout settles one final snapshot before reusing DMA" {
     }
 }
 
-test "H2 Pending ACK at peer expiry opens RX only after automatic verified STOP" {
+test "software peer timeout accepts TX_STOP only with verified retirement" {
+    for ([_]bool{ true, false }) |verified| {
+        var scenario: Scenario = .{};
+        try scenario.setup(.W);
+        scenario.ideal.software_peer_timeout = true;
+        scenario.mac.software_peer_timeout = true;
+        try scenario.step(null, &.{
+            at(.read, .{ .time = 1984 }),
+            at(.read, .{ .quiescent = false }),
+            at(.status, .{ .stop_verified = verified }),
+            reason(.status, .tx_abort, 17),
+        });
+        try std.testing.expectEqual(if (verified) null else @as(?Radio.FaultReason, .producer_revocation), scenario.ideal.sticky.reason);
+    }
+}
+
+test "Pending ACK at software peer expiry opens RX only after automatic verified STOP" {
     const ClosePath = enum { automatic, cancel, failed_stop };
     for (std.enums.values(ClosePath)) |path| {
         var scenario: Scenario = .{};
@@ -2276,6 +2292,9 @@ test "H2 Pending ACK at peer expiry opens RX only after automatic verified STOP"
             try std.testing.expectEqualSlices(u8, &data, scenario.ideal.ledger()[2].event.rx.bytes);
             try scenario.step(null, &.{at(.read, .{ .time = 101984 })});
             try std.testing.expectEqual(Phase.I, scenario.ideal.phase());
+            try scenario.step(.{ .poll = .drain }, &.{});
+            try scenario.step(.{ .poll = .drain }, &.{});
+            try std.testing.expectEqual(@as(?u64, 101984), scenario.mac.state.queue.observed.result.pending_until);
         }
         try std.testing.expectEqual(@as(?u8, null), scenario.mac.state.response);
         try std.testing.expect(scenario.mac.bindings.rx == null);
@@ -3704,7 +3723,7 @@ test "physical and stale latch orders at the final guard and DMA launch" {
 
 test "fixture refuses final snapshot until the STOP status wait has returned" {
     var fixture_mac: fixture.Mac = .{};
-    fixture_mac.apply(&fixture_mac.state, &.{.{ .stop = .tx }});
+    fixture_mac.apply(&fixture_mac.state, &.{.{ .stop = .{ .producer = .tx } }});
     const early = fixture_mac.read(&fixture_mac.state, .final);
     try std.testing.expectEqual(Radio.FaultReason.producer_revocation, early.failure.?);
     try std.testing.expectError(error.ReadDuringStop, fixture_mac.validate_registers());

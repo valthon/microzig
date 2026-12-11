@@ -1,16 +1,22 @@
 //! C6 ABI from IDF v5.5.1 esp_coex/include/private/esp_coexist_adapter.h:16-52.
 //! Declare the versioned interface here because esp-wifi-sys also ships older headers.
+const fatal = @import("coex_fatal.zig");
 const std = @import("std");
 const microzig = @import("microzig");
+const Cutoff = @import("ieee802154_coex.zig").Cutoff;
 const timer = @import("timer.zig");
 const abi = @import("coex_abi.zig");
 const osi = @import("osi.zig");
 const rtos = @import("../rtos.zig");
+const pair = @import("ieee802154_coex.zig");
+const pair_trace = @import("ieee802154_coex_trace.zig");
+const analog = @import("../analog/esp32_c6.zig");
+const lpcon = microzig.chip.peripherals.MODEM_LPCON;
 
 const Handle = ?*anyopaque;
 const Adapter = abi.Adapter;
 
-pub const ble_status_funcs: @import("ble/abi.zig").CoexFuncs = .{
+pub const ble_status_funcs: @import("ble/abi.zig").CoexFuncs linksection(".dram1.ble_coex_funcs") = .{
     .set = osi.coex_schm_status_bit_set,
     .clear = osi.coex_schm_status_bit_clear,
 };
@@ -19,6 +25,8 @@ pub extern fn coex_status_get(bitmap: u8) u32;
 pub extern fn coex_schm_get_phase_by_idx(index: c_int) ?*anyopaque;
 extern fn esp_coex_adapter_register(*Adapter) c_int;
 extern fn coex_pre_init() c_int;
+extern fn coex_enable() c_int;
+extern fn coex_disable() void;
 
 pub const SemaphoreSlots = SemaphoreCallbacks(rtos, microzig.interrupt.enter_critical_section, osi.semphr_take);
 
@@ -34,14 +42,14 @@ var adapter: Adapter = .{
     .task_yield_from_isr = osi.task_yield_from_isr,
     .semphr_create = storage_callbacks.semphr_create,
     .semphr_delete = storage_callbacks.semphr_delete,
-    .semphr_take_from_isr = SemaphoreSlots.take_from_isr,
-    .semphr_give_from_isr = SemaphoreSlots.give_from_isr,
-    .semphr_take = SemaphoreSlots.take,
-    .semphr_give = SemaphoreSlots.give,
+    .semphr_take_from_isr = if (pair_selected) PairSemaphoreSlots.take_from_isr else SemaphoreSlots.take_from_isr,
+    .semphr_give_from_isr = if (pair_selected) PairSemaphoreSlots.give_from_isr else SemaphoreSlots.give_from_isr,
+    .semphr_take = if (pair_selected) PairSemaphoreSlots.take else SemaphoreSlots.take,
+    .semphr_give = if (pair_selected) PairSemaphoreSlots.give else SemaphoreSlots.give,
     .is_in_isr = is_in_isr,
     .malloc_internal = storage_callbacks.malloc_internal,
     .free = storage_callbacks.free,
-    .esp_timer_get_time = osi.esp_timer_get_time,
+    .esp_timer_get_time = if (pair_selected) pair.time_us else osi.esp_timer_get_time,
     .env_is_chip = osi.env_is_chip,
     .timer_disarm = TimerSlots.disarm,
     .timer_done = TimerSlots.done,
@@ -100,16 +108,38 @@ fn keep_semaphore(_: Handle) callconv(.c) void {
 /// coex_schm_deinit (done +0x10); and coex_schm_init (setfn +0x72), reached
 /// only from coex_core_pre_init.
 pub const TimerSlots = TimerCallbacks(rtos, struct {
-    pub const disarm = osi.timer_disarm;
-    pub const done = osi.timer_done;
-    pub const arm_us = osi.timer_arm_us;
+    pub const disarm = if (pair_selected) pair_disarm else osi.timer_disarm;
+    pub const done = if (pair_selected) pair_done else osi.timer_done;
+    pub const arm_us = if (pair_selected) pair_arm else osi.timer_arm_us;
 
     // coex_schm_init+0x6a..0x7a passes the static key coex_schm_env+0x20
     // on every pre-init. Only timer_list holds the arena node, until timer.deinit.
     pub fn setfn(key: Handle, callback: Handle, arg: Handle) callconv(.c) void {
-        timer.setfn_reserved(startup.take_timer(), @ptrCast(@alignCast(key)), @ptrCast(@alignCast(callback)), arg);
+        if (pair_selected) {
+            if (!enter_pair_timer()) return;
+            defer pair_timer_mutex.unlock();
+            timer.setfn_coex_reserved(&startup, @ptrCast(@alignCast(key)), @ptrCast(@alignCast(callback)), arg);
+        } else timer.setfn_reserved(startup.take_timer(), @ptrCast(@alignCast(key)), @ptrCast(@alignCast(callback)), arg);
     }
 });
+
+fn pair_disarm(key: Handle) callconv(.c) void {
+    if (!enter_pair_timer()) return;
+    defer pair_timer_mutex.unlock();
+    osi.timer_disarm(key);
+}
+
+fn pair_done(key: Handle) callconv(.c) void {
+    if (!enter_pair_timer()) return;
+    defer pair_timer_mutex.unlock();
+    osi.timer_done(key);
+}
+
+fn pair_arm(key: Handle, us: u32, repeat: bool) callconv(.c) void {
+    if (!enter_pair_timer()) return;
+    defer pair_timer_mutex.unlock();
+    osi.timer_arm_us(key, us, repeat);
+}
 
 pub fn TimerCallbacks(comptime Kernel: type, comptime Target: type) type {
     return struct {
@@ -142,7 +172,256 @@ pub fn TimerCallbacks(comptime Kernel: type, comptime Target: type) type {
 /// `gpa` backs the coex timer node, which stays on the radio timer list
 /// until `timer.deinit`: the attached heap, as for every radio timer node.
 pub fn init(gpa: std.mem.Allocator) !void {
+    if (pair_selected) {
+        comptime abi.verify_c6_headers(@import("esp-wifi-driver"));
+        saved_clock = lpcon.COEX_LP_CLK_CONF.read();
+        pair_clock_owned = true;
+        if (!analog.arbiter_clock(true)) return error.CoexPreInitFailed;
+        if (register_bench and fail_before_pre_init) {
+            fail_before_pre_init = false;
+            bench_pre_init_clock = @bitCast(saved_clock);
+            return error.CoexPreInitFailed;
+        }
+        try startup.start(gpa, &adapter, esp_coex_adapter_register, pair_pre_init);
+        return;
+    }
     try startup.start(gpa, &adapter, esp_coex_adapter_register, coex_pre_init);
+}
+
+const root = @import("root");
+const register_bench = @hasDecl(root, "esp_ieee802154_register_bench") and root.esp_ieee802154_register_bench;
+pub var fail_before_pre_init = false;
+pub var bench_pre_init_clock: ?u32 = null;
+
+var saved_clock: @TypeOf(lpcon.COEX_LP_CLK_CONF.read()) = undefined;
+var pair_clock_owned = false;
+var pair_timer_mutex: rtos.Mutex = .{};
+var pair_timer_submissions = false;
+pub var test_pair_bad_readback = false;
+
+fn lock_pair_timer() error{Timeout}!void {
+    if (vendor_wait_cutoff()) |cutoff| return pair.lock_before(&pair_timer_mutex, cutoff);
+    pair_timer_mutex.lock();
+}
+
+fn enter_pair_timer() bool {
+    lock_pair_timer() catch @panic("shared radio adapter timer lock timed out");
+    if (pair_timer_submissions) return true;
+    pair_timer_mutex.unlock();
+    return false;
+}
+
+fn pair_pre_init() c_int {
+    {
+        lock_pair_timer() catch @panic("shared radio pre-init timer lock timed out");
+        defer pair_timer_mutex.unlock();
+        pair_timer_submissions = true;
+    }
+    return checked_pre_init(PairStartupHardware{});
+}
+
+const PairStartupHardware = struct {
+    fn gates(_: PairStartupHardware) u32 {
+        return lpcon.CLK_CONF.raw;
+    }
+
+    fn pre_init(_: PairStartupHardware) c_int {
+        return coex_pre_init();
+    }
+
+    fn repair_gate(_: PairStartupHardware) bool {
+        return analog.arbiter_clock(true);
+    }
+
+    fn verify_ready(_: PairStartupHardware) bool {
+        // The hardware pre-init selects XTAL / 50 for env_is_chip.
+        return lpcon.COEX_LP_CLK_CONF.raw & 0xffff == 0x314 and pair.table_ready() and timers_inactive();
+    }
+};
+
+fn checked_pre_init(hw: anytype) c_int {
+    const other_gates = hw.gates() & 0xd;
+    const rc = hw.pre_init();
+    if (!hw.repair_gate() or hw.gates() & 0xd != other_gates) return -1;
+    if (rc == 0 and !hw.verify_ready()) return -1;
+    return rc;
+}
+
+pub fn retire_pair(gpa: std.mem.Allocator, cutoff: ?Cutoff) void {
+    const now = pair.release_now();
+    const deadline = earlier_cutoff(cutoff, now.add(50_000 * 16)).?;
+    pair.require_release_time(deadline);
+    timer.join_for_pair_retirement(deadline);
+    pair.lock_for_release(&pair_timer_mutex, deadline, "common release adapter timer lock timed out");
+    const ran_pre_init = pair_timer_submissions;
+    pair_timer_submissions = false;
+    pair_timer_mutex.unlock();
+    timer.reclaim_retired_pair(gpa, deadline);
+    if (@import("callback_context.zig").host_test) {
+        verify_saved_clock(0, @intFromBool(test_pair_bad_readback));
+    } else if (pair_clock_owned) {
+        verify_pair_retirement(ran_pre_init, deadline);
+        return;
+    }
+    pair.require_release_time(deadline);
+}
+
+fn verify_pair_retirement(ran_pre_init: bool, deadline: Cutoff) void {
+    const cs = microzig.interrupt.enter_critical_section();
+    defer cs.leave();
+    pair.require_release_time(deadline);
+    if (lpcon.CLK_CONF.read().CLK_COEX_EN == 0) fatal.panic("common release arbiter gate readback failed");
+    if (ran_pre_init and !stop_owned_timers()) fatal.panic("common release hardware timer retirement failed");
+    const before = if (pair_trace.enabled) lpcon.COEX_LP_CLK_CONF.raw else 0;
+    @import("shared-registers").modify(&lpcon.COEX_LP_CLK_CONF, .{
+        .CLK_COEX_LP_SEL_OSC_SLOW = saved_clock.CLK_COEX_LP_SEL_OSC_SLOW,
+        .CLK_COEX_LP_SEL_OSC_FAST = saved_clock.CLK_COEX_LP_SEL_OSC_FAST,
+        .CLK_COEX_LP_SEL_XTAL = saved_clock.CLK_COEX_LP_SEL_XTAL,
+        .CLK_COEX_LP_SEL_XTAL32K = saved_clock.CLK_COEX_LP_SEL_XTAL32K,
+        .CLK_COEX_LP_DIV_NUM = saved_clock.CLK_COEX_LP_DIV_NUM,
+    });
+    pair_trace.record(.arbiter_clock, &lpcon.COEX_LP_CLK_CONF, 0xffff, before);
+    const expected: u32 = @bitCast(saved_clock);
+    const actual = lpcon.COEX_LP_CLK_CONF.raw;
+    verify_saved_clock(expected, actual);
+    pair.require_release_time(deadline);
+    if (!analog.arbiter_clock(false)) fatal.panic("common release arbiter gate readback failed");
+    pair.require_release_time(deadline);
+    if (@import("../radio.zig").bench_fault == .readback and root.esp_coex_fault_armed) {
+        root.esp_coex_fault_reached = true;
+        verify_saved_clock(expected, actual ^ 1);
+    }
+    pair_clock_owned = false;
+}
+
+fn verify_saved_clock(expected: u32, actual: u32) void {
+    if (actual & 0xffff != expected & 0xffff) fatal.panic(fatal.clock_readback);
+}
+
+fn stop_owned_timers() bool {
+    if (votes.active.count() != 0) return false;
+    // coex_core_timer_idx_get uses indices 0..4 in the pinned archive.
+    for (0..5) |index| {
+        const enable: *volatile microzig.mmio.Mmio(u32) = @ptrFromInt(0x600af408 + 16 * index);
+        const cancel: *volatile microzig.mmio.Mmio(u32) = @ptrFromInt(0x600af40c + 16 * index);
+        const before_enable = if (pair_trace.enabled) enable.read() else 0;
+        const before_cancel = if (pair_trace.enabled) cancel.read() else 0;
+        pair.coex_hw_timer_disable(@intCast(index));
+        if (pair_trace.enabled) asm volatile ("fence iorw, iorw" ::: .{ .memory = true });
+        pair_trace.record(.timer_retirement, enable, 1, before_enable);
+        pair_trace.record(.timer_retirement, cancel, 1, before_cancel);
+    }
+    asm volatile ("fence iorw, iorw" ::: .{ .memory = true });
+    return timers_inactive();
+}
+
+fn timers_inactive() bool {
+    for (0..5) |index| {
+        const enable: *volatile microzig.mmio.Mmio(u32) = @ptrFromInt(0x600af408 + 16 * index);
+        if (enable.read() & 1 != 0) return false;
+    }
+    return true;
+}
+
+var vote_mutex: rtos.Mutex = .{};
+var votes: pair.Votes = .{};
+
+pub fn pair_enable(protocol: pair.Protocol) c_int {
+    return pair_enable_before(protocol, null);
+}
+
+const VoteEnableDeadline = struct {
+    cutoff: Cutoff,
+    injected: bool,
+
+    pub inline fn remaining_ticks(self: VoteEnableDeadline) error{Timeout}!u32 {
+        const now = pair.lifecycle_now() catch fatal.panic("shared radio vote deadline clock unavailable");
+        return pair.whole_ticks_before(now, self.cutoff, rtos.Duration.tick_hz) catch {
+            if (@import("../radio.zig").bench_fault == .live and self.injected)
+                root.esp_coex_fault_reached = true;
+            return error.Timeout;
+        };
+    }
+};
+
+pub fn pair_enable_before(protocol: pair.Protocol, cutoff: ?Cutoff) c_int {
+    const deadline = earlier_cutoff(cutoff, pair.parked_cutoff());
+    if (deadline) |end| {
+        const injected = @import("../radio.zig").bench_fault == .live and protocol == .wifi and cutoff == end and root.esp_coex_fault_armed;
+        rtos.lock_until(&vote_mutex, .never, VoteEnableDeadline{ .cutoff = end, .injected = injected }) catch fatal.panic(fatal.vote_timeout);
+        set_vote_wait(.{ .owner = rtos.get_current_task(), .cutoff = end });
+    } else vote_mutex.lock();
+    defer vote_mutex.unlock();
+    defer if (deadline != null) set_vote_wait(null);
+    return votes.enable(protocol, enable_vote);
+}
+
+pub fn pair_disable(protocol: pair.Protocol) void {
+    pair_disable_before(protocol, null);
+}
+
+// The vote mutex serializes this scope. Callback deadlines belong to the
+// task retiring the vote and can be nested inside a radio park.
+var vote_wait: ?struct { owner: *rtos.Task, cutoff: Cutoff } = null;
+
+fn earlier_cutoff(first: ?Cutoff, second: ?Cutoff) ?Cutoff {
+    const a = first orelse return second;
+    const b = second orelse return a;
+    return if (a.before(b)) a else b;
+}
+
+pub fn vendor_wait_cutoff() ?Cutoff {
+    const park = pair.parked_cutoff();
+    const cs = microzig.interrupt.enter_critical_section();
+    defer cs.leave();
+    const wait = vote_wait orelse return park;
+    if (rtos.in_isr() or wait.owner != rtos.get_current_task()) return park;
+    return earlier_cutoff(park, wait.cutoff);
+}
+
+pub fn pair_disable_before(protocol: pair.Protocol, cutoff: ?Cutoff) void {
+    const deadline = earlier_cutoff(cutoff, pair.parked_cutoff());
+    if (deadline) |end| {
+        pair.lock_before(&vote_mutex, end) catch @panic("shared radio vote disable lock timed out");
+        set_vote_wait(.{ .owner = rtos.get_current_task(), .cutoff = end });
+    } else vote_mutex.lock();
+    defer vote_mutex.unlock();
+    defer if (deadline != null) set_vote_wait(null);
+
+    votes.disable(protocol, disable_vote);
+}
+
+fn set_vote_wait(wait: @TypeOf(vote_wait)) void {
+    const cs = microzig.interrupt.enter_critical_section();
+    defer cs.leave();
+    vote_wait = wait;
+}
+
+fn check_vote_cutoff(comptime message: []const u8) void {
+    const end = vendor_wait_cutoff() orelse return;
+    const now = pair.lifecycle_now() catch @panic("shared radio vote deadline clock unavailable");
+    if (!now.before(end)) @panic(message);
+}
+
+fn enable_vote() c_int {
+    check_vote_cutoff("shared radio vote enable timed out");
+    const result = coex_enable();
+    check_vote_cutoff("shared radio vote enable timed out");
+    return result;
+}
+
+fn disable_vote() bool {
+    check_vote_cutoff("shared radio vote disable timed out");
+    if (!@import("callback_context.zig").host_test) coex_disable();
+    check_vote_cutoff("shared radio vote disable timed out");
+    return true;
+}
+
+test "vote retirement inherits the earlier wrapping cutoff" {
+    try std.testing.expectEqual(@as(?Cutoff, null), earlier_cutoff(null, null));
+    try std.testing.expectEqual(@as(?Cutoff, @fromBackingInt(200)), earlier_cutoff(null, @fromBackingInt(200)));
+    try std.testing.expectEqual(@as(?Cutoff, @fromBackingInt(100)), earlier_cutoff(@fromBackingInt(100), @fromBackingInt(200)));
+    try std.testing.expectEqual(@as(?Cutoff, @fromBackingInt(std.math.maxInt(u52))), earlier_cutoff(@fromBackingInt(100), @fromBackingInt(std.math.maxInt(u52))));
 }
 
 fn is_in_isr() callconv(.c) c_int {
@@ -205,11 +484,44 @@ fn SemaphoreCallbacks(comptime Kernel: type, comptime enter: anytype, comptime t
     };
 }
 
+const PairSemaphoreSlots = struct {
+    fn take(handle: Handle, ticks: u32) linksection(".iram1.esp154") callconv(.c) i32 {
+        if (rtos.in_isr()) {
+            if (ticks != 0) @import("coex_fatal.zig").panic("coex blocking semaphore take in ISR");
+            return take_from_isr(handle, null);
+        }
+        return @call(.never_inline, SemaphoreSlots.take, .{ handle, ticks });
+    }
+
+    fn give(handle: Handle) linksection(".iram1.esp154") callconv(.c) i32 {
+        if (rtos.in_isr()) @import("coex_fatal.zig").panic("coex task semaphore give in ISR");
+        return @call(.never_inline, SemaphoreSlots.give, .{handle});
+    }
+
+    noinline fn take_from_isr(handle: Handle, woken: ?*i32) linksection(".iram1.esp154") callconv(.c) i32 {
+        return SemaphoreSlots.take_from_isr(handle, woken);
+    }
+
+    noinline fn give_from_isr(handle: Handle, woken: ?*i32) linksection(".iram1.esp154") callconv(.c) i32 {
+        return SemaphoreSlots.give_from_isr(handle, woken);
+    }
+};
+
 /// The Wi-Fi table has no wake out-parameter, so request dispatch here.
 pub fn wifi_semphr_give(handle: Handle) callconv(.c) i32 {
     if (!rtos.in_isr()) return SemaphoreSlots.give(handle);
     var woken: i32 = 0;
     const result = SemaphoreSlots.give_from_isr(handle, &woken);
+    if (woken != 0) rtos.yield_from_isr();
+    return result;
+}
+
+pub const pair_wifi_semphr_take = PairSemaphoreSlots.take;
+
+pub fn pair_wifi_semphr_give(handle: Handle) linksection(".iram1.esp154") callconv(.c) i32 {
+    if (!rtos.in_isr()) return @call(.never_inline, SemaphoreSlots.give, .{handle});
+    var woken: i32 = 0;
+    const result = PairSemaphoreSlots.give_from_isr(handle, &woken);
     if (woken != 0) rtos.yield_from_isr();
     return result;
 }
@@ -231,11 +543,95 @@ var btbb: @import("shared_clocks.zig").Btbb = .{};
 pub fn btbb_enable(print_version: u32) void {
     btbb_mutex.lock();
     defer btbb_mutex.unlock();
-    btbb.enable(print_version, @import("ble/abi.zig").bt_bb_v2_init_cmplx);
+    btbb.enable(print_version, if (pair_selected) init_pair_btbb else @import("ble/abi.zig").bt_bb_v2_init_cmplx);
+}
+
+pub fn btbb_enable_parked(park: anytype) pair.ParkTimingError!void {
+    try pair.lock_while_parked(&btbb_mutex, park);
+    defer btbb_mutex.unlock();
+    btbb.enable(0, init_pair_btbb);
+}
+
+fn init_pair_btbb(print_version: u32) void {
+    @import("c6-ieee802154-coex-abi").bt_bb_v2_init_cmplx(@intCast(print_version));
+}
+
+const BtbbRestore = enum { leased, standalone };
+
+pub fn restore_parked_btbb(park: anytype, mode: BtbbRestore) (pair.ParkTimingError || error{BtbbProofFailed})!void {
+    try pair.lock_while_parked(&btbb_mutex, park);
+    defer btbb_mutex.unlock();
+    if (mode == .standalone) {
+        if (btbb.refs != 0) {
+            _ = restore_mismatch("standalone BTBB refs", 0, btbb.refs);
+            return error.BtbbProofFailed;
+        }
+    } else if (btbb.refs == 0) {
+        _ = restore_mismatch("live BTBB refs nonzero", 1, 0);
+        return error.BtbbProofFailed;
+    }
+    if (!restore_btbb_locked(mode == .standalone)) return error.BtbbProofFailed;
+}
+
+fn restore_btbb_locked(standalone: bool) bool {
+    const before = if (pair_trace.enabled) btbb_word(0x600a08fc) else 0;
+    init_pair_btbb(0);
+    asm volatile ("fence iorw, iorw" ::: .{ .memory = true });
+    // The blob writes bits 15:8, but C6 has returned bit 15 clear after
+    // both standalone resets. Record that bit separately from the proved field.
+    if (pair_trace.enabled) {
+        pair.record_btbb_readback(before, btbb_word(0x600a08fc));
+    }
+    const timing = microzig.chip.peripherals.IEEE802154;
+    const word = btbb_word(0x600a2010);
+    const field_mask: u32 = if (standalone) 0x00007f00 else 0x0000ff00;
+    return verify_btbb_word(0x600a08fc, field_mask, 0x0000c800 & field_mask) and
+        verify_btbb_word(0x600a2014, 0x00ff0000, 0x000c0000) and
+        verify_btbb_word(0x600a200c, 0x00000f80, 0x00000100) and
+        verify_btbb_word(0x600a2008, 0x007e0000, 0) and
+        verify_btbb_word(0x600a2018, 0x0000ffff, 0x0000280a) and
+        verify_btbb_word(0x600a20b8, 0x7ffffe00, (23 << 23) | ((43 << 12) - 0x200)) and
+        (btbb_timing_valid(word) or restore_mismatch("0x600a2010 (24 or 44 timing)", (24 << 24) | (24 << 5), word & 0xffe01ffc)) and
+        verify_btbb_field("TXON_DELAY", 0x23, timing.TXON_DELAY.read().TXON_DELAY) and
+        verify_btbb_field("TXOFF_DELAY", 0, timing.TXOFF_DELAY.read().TXOFF_DELAY) and
+        verify_btbb_field("RXON_DELAY", 0x32, timing.RXON_DELAY.read().RXON_DELAY) and
+        verify_btbb_field("TXRX_SWITCH_DELAY", 0x7f, timing.TXRX_SWITCH_DELAY.read().TXRX_SWITCH_DELAY);
+}
+
+inline fn verify_btbb_field(check: []const u8, expected: u32, actual: u32) bool {
+    return actual == expected or restore_mismatch(check, expected, actual);
+}
+
+fn verify_btbb_word(address: usize, mask: u32, expected: u32) bool {
+    const actual = btbb_word(address) & mask;
+    if (actual == expected) return true;
+    pair.record_park_failure(.{ .step = "restore_btbb_locked", .address = address, .mask = mask, .expected = expected, .actual = actual });
+    return false;
+}
+
+noinline fn restore_mismatch(check: []const u8, expected: u32, actual: u32) bool {
+    pair.record_park_failure(.{ .step = check, .expected = expected, .actual = actual });
+    return false;
+}
+
+fn btbb_timing_valid(word: u32) bool {
+    const configured = word & 0xffe01ffc;
+    return configured == ((24 << 24) | (24 << 5)) or configured == ((24 << 24) | (44 << 5));
+}
+
+fn btbb_word(address: usize) u32 {
+    const register: *volatile microzig.mmio.Mmio(u32) = @ptrFromInt(address);
+    return register.read();
 }
 
 pub fn btbb_disable() void {
     btbb_mutex.lock();
+    defer btbb_mutex.unlock();
+    btbb.disable();
+}
+
+pub fn btbb_disable_parked(cutoff: Cutoff) error{Timeout}!void {
+    try pair.lock_before(&btbb_mutex, cutoff);
     defer btbb_mutex.unlock();
     btbb.disable();
 }
@@ -483,6 +879,9 @@ test "core ISR slots report a wake and ordinary scheme slots forward the task ti
     try expect(1, table.semphr_give_from_isr(&lock, &woken));
     try expect(1, woken);
     try expect(0, table.semphr_give_from_isr(&lock, &woken));
+    try expect(1, table.semphr_take_from_isr(&lock, &woken));
+    try expect(0, table.semphr_take_from_isr(&lock, &woken));
+    try expect(1, table.semphr_give_from_isr(&lock, &woken));
     try expect(0, lock.task_gives);
     try expect(0, Kernel.task_take_calls);
 
@@ -492,6 +891,47 @@ test "core ISR slots report a wake and ordinary scheme slots forward the task ti
     try expect(1, Kernel.task_take_calls);
     try expect(1, table.semphr_give(&lock));
     try expect(1, lock.task_gives);
+}
+
+const pair_selected = @import("ieee802154_admission.zig").selected;
+
+test "pair pre-init repairs the gate before validating the table or returning a rollback" {
+    const Hw = struct {
+        gate_bits: u32 = 0xf,
+        vendor_result: c_int = 0,
+        can_repair: bool = true,
+        table_ready: bool = true,
+        verify_count: u8 = 0,
+
+        fn gates(self: *@This()) u32 {
+            return self.gate_bits;
+        }
+        fn pre_init(self: *@This()) c_int {
+            self.gate_bits &= ~@as(u32, 2);
+            return self.vendor_result;
+        }
+        fn repair_gate(self: *@This()) bool {
+            if (self.can_repair) self.gate_bits |= 2;
+            return self.can_repair;
+        }
+        fn verify_ready(self: *@This()) bool {
+            self.verify_count += 1;
+            return self.gate_bits & 2 != 0 and self.table_ready;
+        }
+    };
+    var ok: Hw = .{};
+    try std.testing.expectEqual(0, checked_pre_init(&ok));
+    try std.testing.expectEqual(0xf, ok.gate_bits);
+    try std.testing.expectEqual(1, ok.verify_count);
+    var failed: Hw = .{ .vendor_result = -2 };
+    try std.testing.expectEqual(-2, checked_pre_init(&failed));
+    try std.testing.expectEqual(0xf, failed.gate_bits);
+    try std.testing.expectEqual(0, failed.verify_count);
+    var sealed: Hw = .{ .can_repair = false };
+    try std.testing.expectEqual(-1, checked_pre_init(&sealed));
+    try std.testing.expectEqual(0, sealed.verify_count);
+    var missing_table: Hw = .{ .table_ready = false };
+    try std.testing.expectEqual(-1, checked_pre_init(&missing_table));
 }
 
 test "C6 coexistence ISR slots take available semaphores without blocking" {

@@ -288,6 +288,7 @@ pub fn build(b: *std.Build) void {
                 "esp32c6.rom.libc.ld",
                 "esp32c6.rom.libc-suboptimal_for_misaligned_mem.ld",
                 "radio_rom_functions.ld",
+                "radio_rom_shared_functions.ld",
             }) |rom| legacy.addFileArg(mz_dep.path(b.fmt("port/espressif/esp/ld/esp32_c6/{s}", .{rom})));
         }
         const legacy_script = mb.add_firmware(.{
@@ -422,21 +423,115 @@ pub fn build(b: *std.Build) void {
         shared_api_probe.exe.getEmittedBin().addStepDependencies(test_step);
     }
 
-    // Compile the coex callbacks with the C6 register map and blob declarations.
-    // A test object can instantiate all paths without installing a multi-radio image.
-    const probe_path = b.path("src/coex_compile_test.zig");
-    const probe = mb.add_firmware(.{
-        .name = "coex-compile-test",
-        .target = mb.ports.esp.chips.esp32_c6,
-        .root_source_file = b.addWriteFiles().add("compile_root.zig", ""),
-        .optimize = .ReleaseSmall,
-    });
-    const probe_test = b.addTest(.{
-        .root_module = probe.exe.root_module,
-        .test_runner = .{ .path = probe_path, .mode = .simple },
-        .emit_object = true,
-    });
-    test_step.dependOn(&probe_test.step);
+    const pair_step = b.step("test-coex-ieee802154", "Link portable coexistence images and check rejected selections");
+    test_step.dependOn(pair_step);
+    const unobserved_coex_source = b.addWriteFiles().add("coex_unobserved.zig",
+        \\const std = @import("std");
+        \\const microzig = @import("microzig");
+        \\const hal = microzig.hal;
+        \\const radio = hal.radio;
+        \\const selected = @import("probe_options");
+        \\pub const panic = std.debug.no_panic;
+        \\pub const std_options = microzig.std_options(.{});
+        \\pub const esp_ieee802154_portable: radio.Portable802154 = .{ .wake = .cpu_interrupt_1 };
+        \\pub const microzig_options: microzig.Options = .{
+        \\    .cpu = .{ .interrupt_stack = .{ .enable = true, .size = 8192 } },
+        \\    .interrupts = .{
+        \\        .interrupt28 = if (selected.ble) radio.bluetooth.interrupt_handler else hal.rtos.interrupt_handler,
+        \\        .interrupt29 = radio.ieee802154_portable.interrupt_handler,
+        \\        .interrupt30 = radio.interrupt_handler,
+        \\        .interrupt31 = if (selected.ble) hal.rtos.interrupt_handler else null,
+        \\    },
+        \\    .hal = .{
+        \\        .rtos = .{ .enable = true, .interrupt = if (selected.ble) .interrupt31 else .interrupt28 },
+        \\        .radio = .{ .radios = .{ .wifi = selected.wifi, .ble = selected.ble, .ieee802154 = true } },
+        \\    },
+        \\};
+        \\comptime { _ = microzig.export_startup(); }
+        \\var controller: radio.bluetooth.Controller = .{};
+        \\var wifi: radio.wifi.Wifi = .{};
+        \\var mac: radio.ieee802154_portable.Radio = .{};
+        \\var storage: [112 * 1024]u8 align(16) = undefined;
+        \\var heap: radio.SharedHeap = undefined;
+        \\const clock_config: hal.clocks.Config = .init_comptime(160_000_000);
+        \\pub fn init() void {
+        \\    hal.init_sequence(clock_config);
+        \\}
+        \\pub fn main() !void {
+        \\    heap = try .init(&storage);
+        \\    try radio.attach_shared_heap(&heap);
+        \\    const allocator = heap.heap.allocator();
+        \\    if (selected.wifi) {
+        \\        try wifi.init(allocator, .{});
+        \\        try wifi.apply(.{ .sta = .{ .ssid = "fixture" } });
+        \\        try wifi.start();
+        \\    }
+        \\    if (selected.ble) {
+        \\        try controller.start(allocator);
+        \\        var host = radio.bluetooth.host.Host.init(controller.transport());
+        \\        try host.initialize();
+        \\    }
+        \\    try mac.init(allocator);
+        \\    try mac.ieee802154_radio().enable();
+        \\    try mac.ieee802154_radio().receive(15);
+        \\}
+    );
+    const pair_target = esp.with_portable_ieee802154_coex(esp.chips.esp32_c6);
+    for ([_]struct { name: []const u8, wifi: bool, ble: bool }{
+        .{ .name = "coex-wifi-rtos-slot28", .wifi = true, .ble = false },
+        .{ .name = "coex-ble-unobserved", .wifi = false, .ble = true },
+        .{ .name = "coex-triple-unobserved", .wifi = true, .ble = true },
+    }) |selection| {
+        const probe = mb.add_firmware(.{
+            .name = selection.name,
+            .target = pair_target,
+            .optimize = .ReleaseSmall,
+            .root_source_file = unobserved_coex_source,
+        });
+        const probe_options = b.addOptions();
+        probe_options.addOption(bool, "wifi", selection.wifi);
+        probe_options.addOption(bool, "ble", selection.ble);
+        probe.exe.root_module.addOptions("probe_options", probe_options);
+        probe.exe.getEmittedBin().addStepDependencies(pair_step);
+    }
+    const needs_coex_layout = "select the portable IEEE 802.15.4 coexistence target";
+    const needs_c6 = "radio coexistence requires ESP32-C6";
+    const h2_unported = "Radio drivers are not ported to ESP32-H2";
+    const rejected = .{
+        .{ "legacy-wifi-154", esp.chips.esp32_c6, true, false, true, needs_coex_layout },
+        .{ "legacy-ble-154", esp.chips.esp32_c6, false, true, true, needs_coex_layout },
+        .{ "legacy-triple", esp.chips.esp32_c6, true, true, true, needs_coex_layout },
+        .{ "standalone-layout-with-coex", esp.with_portable_ieee802154(esp.chips.esp32_c6), true, true, true, needs_coex_layout },
+        .{ "standalone-layout-with-wifi-154", esp.with_portable_ieee802154(esp.chips.esp32_c6), true, false, true, needs_coex_layout },
+        .{ "standalone-layout-with-ble-154", esp.with_portable_ieee802154(esp.chips.esp32_c6), false, true, true, needs_coex_layout },
+        .{ "coex-layout-with-single-radio", esp.with_portable_ieee802154_coex(esp.chips.esp32_c6), false, false, true, "requires an IEEE 802.15.4 coexistence selection" },
+        .{ "c3-wifi-ble", esp.chips.esp32_c3, true, true, false, needs_c6 },
+        .{ "c3-wifi-154", esp.chips.esp32_c3, true, false, true, needs_c6 },
+        .{ "c3-ble-154", esp.chips.esp32_c3, false, true, true, needs_c6 },
+        .{ "c3-triple", esp.chips.esp32_c3, true, true, true, needs_c6 },
+        .{ "h2-wifi-ble", esp.chips.esp32_h2, true, true, false, h2_unported },
+        .{ "h2-wifi-154", esp.chips.esp32_h2, true, false, true, h2_unported },
+        .{ "h2-triple", esp.chips.esp32_h2, true, true, true, "ESP32-H2 BLE and IEEE 802.15.4 cannot be selected together" },
+    };
+    inline for (rejected) |case| {
+        const source = b.addWriteFiles().add(b.fmt("{s}.zig", .{case[0]}), b.fmt(
+            \\const microzig = @import("microzig");
+            \\pub const panic = microzig.panic;
+            \\pub const std_options = microzig.std_options(.{{}});
+            \\pub const esp_ieee802154_portable = .{{ .wake = .cpu_interrupt_1 }};
+            \\pub const microzig_options: microzig.Options = .{{ .hal = .{{ .radio = .{{ .radios = .{{ .wifi = {}, .ble = {}, .ieee802154 = {} }} }} }} }};
+            \\comptime {{ _ = microzig.export_startup(); }}
+            \\pub fn main() void {{}}
+        , .{ case[2], case[3], case[4] }));
+        const probe = mb.add_firmware(.{
+            .name = case[0],
+            .target = case[1],
+            .root_source_file = source,
+            .optimize = .ReleaseSmall,
+        });
+        probe.exe.expect_errors = .{ .contains = case[5] };
+        pair_step.dependOn(&probe.exe.step);
+    }
 
     const mixed_driver = mb.add_firmware(.{
         .name = "mixed-ieee802154-driver",
@@ -807,7 +902,9 @@ pub fn build(b: *std.Build) void {
         .cpu_features_add = std.Target.riscv.featureSet(&.{ .a, .c, .m }),
         .os_tag = .freestanding,
     });
+    @TypeOf(esp).paired_ram_fixtures(b, b.path("src"), ram_placement_checker, &.{ test_step, ram_placement_step });
     for (std.enums.values(Case)) |case| {
+        if (case == .wifi_arbitration_flash or case == .wifi_table_flash or case == .missing_hci_drop_aliases) continue;
         const options = b.addOptions();
         options.addOption(Case, "case", case);
         const fixture = b.addExecutable(.{

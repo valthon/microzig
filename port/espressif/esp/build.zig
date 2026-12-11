@@ -148,14 +148,15 @@ pub fn init(dep: *std.Build.Dependency) ?Self {
         b.path("ld/esp32_c6/esp32c6.rom.libc.ld"),
         b.path("ld/esp32_c6/esp32c6.rom.libc-suboptimal_for_misaligned_mem.ld"),
         b.path("ld/esp32_c6/radio_rom_functions.ld"),
+        b.path("ld/esp32_c6/radio_rom_shared_functions.ld"),
     };
     const c6_rom_reset = b.path("ld/esp32_c6/rom_reset.ld");
     const chip_esp32_c6: microzig.Target = .{
         .dep = dep,
         .preferred_binary_format = .{ .esp = .{
             .chip_id = .esp32_c6,
-            .flash_mode = .dio,
             .app_partition_size = factory_partition_size,
+            .flash_mode = .dio,
             .flash_size = .@"4mb",
             .flash_freq = .@"40m",
         } },
@@ -225,8 +226,8 @@ pub fn init(dep: *std.Build.Dependency) ?Self {
         .preferred_binary_format = .{
             .esp = .{
                 .chip_id = .esp32_h2,
-                .flash_mode = .dio,
                 .app_partition_size = factory_partition_size,
+                .flash_mode = .dio,
                 .flash_size = .@"2mb",
                 // ESP-IDF v6.1.1 bootloader_support/include/esp_app_format.h:
                 // code 0 divides the H2 flash clock source by two.
@@ -374,6 +375,7 @@ pub fn init(dep: *std.Build.Dependency) ?Self {
                             b.path("ld/esp32_c6/esp32c6.rom.libc.ld"),
                             b.path("ld/esp32_c6/esp32c6.rom.libc-suboptimal_for_misaligned_mem.ld"),
                             b.path("ld/esp32_c6/radio_rom_functions.ld"),
+                            b.path("ld/esp32_c6/radio_rom_shared_functions.ld"),
                             c6_rom_reset,
                         },
                     ),
@@ -392,6 +394,7 @@ pub fn init(dep: *std.Build.Dependency) ?Self {
                             b.path("ld/esp32_c6/esp32c6.rom.libc.ld"),
                             b.path("ld/esp32_c6/esp32c6.rom.libc-suboptimal_for_misaligned_mem.ld"),
                             b.path("ld/esp32_c6/radio_rom_functions.ld"),
+                            b.path("ld/esp32_c6/radio_rom_shared_functions.ld"),
                             c6_rom_reset,
                         },
                     ),
@@ -517,20 +520,46 @@ fn uses_boot_layout(target: *const microzig.Target, stock: *const microzig.Targe
 
 /// Preserve cache-off execution for a C6 or H2 image-boot application opting into
 /// the portable 802.15.4 MAC. Custom scripts must follow the image-boot layout.
-pub fn with_portable_ieee802154(_: Self, target: *const microzig.Target) *const microzig.Target {
+pub fn with_portable_ieee802154(self: Self, target: *const microzig.Target) *const microzig.Target {
+    return self.portable_target(target, false);
+}
+
+/// Use the cache-off layout and archive ABI of portable C6 coexistence.
+/// The firmware's radio options select the protocols.
+pub fn with_portable_ieee802154_coex(self: Self, target: *const microzig.Target) *const microzig.Target {
+    if (target != self.chips.esp32_c6 and target != self.boards.seeedstudio.xiao_esp32_c6)
+        @panic("IEEE 802.15.4 coexistence requires ESP32-C6 image boot");
+    return self.with_ble_layout(self.portable_target(target, true), .image_boot);
+}
+
+fn portable_target(_: Self, target: *const microzig.Target, coexistence: bool) *const microzig.Target {
     const dep = target.dep;
     var hal = target.hal.?;
-    var cpu = target.cpu.?;
     var chip = target.chip;
     const b = dep.builder;
     const is_h2 = std.mem.eql(u8, chip.name, "ESP32-H2");
-    hal.root_source_file = portable_radio_hal_source(b);
+    hal.root_source_file = b.path("src/hal_ieee802154_portable.zig");
+    const options = b.addOptions();
+    options.addOption(bool, "coexistence", coexistence);
+    hal.imports = std.mem.concat(b.allocator, Import, &.{ hal.imports, &.{
+        .{ .name = "portable-radio-options", .module = options.createModule() },
+    } }) catch @panic("OOM");
+    if (coexistence) {
+        const signatures = b.addTranslateC(.{
+            .root_source_file = b.path("src/hal/radio/c6_ieee802154_coex_abi.h"),
+            .target = b.resolveTargetQuery(target.zig_target),
+            .optimize = .Debug,
+            .link_libc = false,
+        });
+        hal.imports = std.mem.concat(b.allocator, Import, &.{
+            hal.imports, &.{.{ .name = "c6-ieee802154-coex-abi", .module = signatures.createModule() }},
+        }) catch @panic("OOM");
+    }
     if (is_h2) {
         for (hal.imports) |entry| {
             if (std.mem.eql(u8, entry.name, "esp-h2-ble-archives"))
                 @panic("with_portable_ieee802154 cannot be combined with with_ble");
         }
-        cpu.root_source_file = h2_portable_cpu_source(b);
         chip.patch_files = std.mem.concat(b.allocator, std.Build.LazyPath, &.{ chip.patch_files, &.{
             b.path("patches/esp32_h2_ieee802154.zon"),
         } }) catch @panic("OOM");
@@ -540,7 +569,7 @@ pub fn with_portable_ieee802154(_: Self, target: *const microzig.Target) *const 
             .target = b.resolveTargetQuery(target.zig_target),
         });
         btbb.addObjectFile(sys.path("esp-wifi-sys-esp32h2/libs/libbtbb.a"));
-        hal.imports = std.mem.concat(b.allocator, Import, &.{ target.hal.?.imports, &.{
+        hal.imports = std.mem.concat(b.allocator, Import, &.{ hal.imports, &.{
             .{ .name = "esp-h2-ieee802154-archives", .module = btbb },
         } }) catch @panic("OOM");
     }
@@ -550,101 +579,77 @@ pub fn with_portable_ieee802154(_: Self, target: *const microzig.Target) *const 
     const inputs = [_]std.Build.LazyPath{
         b.path(h2_runtime_rom),
         b.path("ld/esp32_c6/ieee802154_portable.ld"),
+        b.path("ld/esp32_c6/ieee802154_portable_helpers.ld"),
         linker_script.file orelse @panic("with_portable_ieee802154 requires a target linker script"),
     };
-    linker_script.file = generate_linker_script(dep, "ieee802154_portable.ld", if (is_h2) &inputs else inputs[1..]);
+    linker_script.file = generate_linker_script(dep, "ieee802154_portable.ld", if (coexistence) &.{
+        b.path("ld/esp32_c6/ieee802154_coex.ld"),
+        // Claim the compiler's cold panic sections before the flash wildcard.
+        b.addWriteFiles().add("ieee802154_rtos_fault.ld",
+            \\SECTIONS {
+            \\    .ram.ieee802154.rtos_fault : ALIGN(4) {
+            \\        *(.text.hal.rtos.fail .text.hal.rtos.fail__func_* .text.unlikely.hal.rtos.fail__func_*)
+            \\    } > IRAM
+            \\}
+            \\
+        ),
+        b.path("ld/esp32_c6/ieee802154_coex_portable.ld"),
+        b.path("ld/esp32_c6/ieee802154_portable_helpers.ld"),
+        b.path("ld/esp32_c6/ieee802154_coex_rom_functions.ld"),
+        b.path("ld/esp32_c6/image_boot_sections.ld"),
+        b.path("ld/esp32_c6/rom_functions.ld"),
+        b.path("ld/esp32_c6/rom_reset.ld"),
+        b.path("ld/esp32_c6/esp32c6.rom.libc.ld"),
+        b.path("ld/esp32_c6/esp32c6.rom.libc-suboptimal_for_misaligned_mem.ld"),
+        b.path("ld/esp32_c6/radio_rom_shared_functions.ld"),
+    } else if (is_h2) &inputs else inputs[1..]);
     return target.derive(.{
-        .cpu = cpu,
         .chip = chip,
         .hal = hal,
         .linker_script = linker_script,
     });
 }
 
-fn replace_source(b: *std.Build, source: []const u8, old: []const u8, new: []const u8) []const u8 {
-    if (std.mem.count(u8, source, old) != 1) @panic("expected one portable target source anchor");
-    return std.mem.replaceOwned(u8, b.allocator, source, old, new) catch @panic("OOM");
-}
-
-/// The derived HAL shares the scheduler's implementation, with a cache-off
-/// dispatch guard and one extra priority above the application's range.
-/// Keep the stock source paths and ELF symbol numbering for other images.
-fn portable_radio_hal_source(b: *std.Build) std.Build.LazyPath {
-    const edits = [_][2][]const u8{
-        .{ "enum(@Int(.unsigned, rtos_options.priority_bits))", "enum(scheduler_priority_type)" },
-        .{ "std.math.maxInt(@typeInfo(@This()).@\"enum\".tag_type)", "std.math.maxInt(@Int(.unsigned, rtos_options.priority_bits))" },
-        .{ "    assert(options.priority != .idle);", "    assert(options.priority != .idle);\n    require_application_priority(options.priority);" },
-        .{
-            "pub fn change_priority(task: *Task, new_priority: Priority) void {",
-            \\const phy_priority: Priority = @fromBackingInt(@backingInt(Priority.highest) + 1);
-            \\
-            \\fn require_application_priority(priority: Priority) void {
-            \\    if (@backingInt(priority) > @backingInt(Priority.highest))
-            \\        @panic("priority is reserved by the portable PHY scheduler");
-            \\}
-            \\
-            \\pub fn reserve_phy_priority(task: *Task) void {
-            \\    const cs = enter_critical_section();
-            \\    defer cs.leave();
-            \\    set_base_priority(task, phy_priority);
-            \\    yield_from_isr();
-            \\}
-            \\
-            \\pub fn change_priority(task: *Task, new_priority: Priority) void {
-            \\    require_application_priority(new_priority);
-        },
-        .{
-            "    // if there is a higher priority task ready switch to it",
-            \\    // Leave expired tasks ready and return to the cache owner.
-            \\    // The next tick can dispatch them once flash is accessible.
-            \\    if (!host_test and cache_off()) return;
-            \\
-            \\    // if there is a higher priority task ready switch to it
-        },
-        .{
-            "    const current_task, const next_task = yield_inner(action);",
-            \\    if (cache_off()) {
-            \\        // A cache-off owner must restore flash before blocking.
-            \\        if (action != .reschedule) @trap();
-            \\        return;
-            \\    }
-            \\    const current_task, const next_task = yield_inner(action);
-        },
-    };
-    var scheduler: []const u8 = @embedFile("src/hal/rtos.zig");
-    for (edits) |edit| scheduler = replace_source(b, scheduler, edit[0], edit[1]);
-    scheduler = std.mem.concat(b.allocator, u8, &.{
-        scheduler,
-        \\
-        \\const cache_off = @import("rtos_cache_off.zig").cache_off;
-        \\const scheduler_priority_type = blk: {
-        \\    const application_bits = rtos_options.priority_bits;
-        \\    if (application_bits == 0) @compileError("the portable scheduler requires at least one application priority bit");
-        \\    break :blk @Int(.unsigned, @as(u6, application_bits) + 1);
-        \\};
-        \\
-    }) catch @panic("OOM");
-
-    const files = b.addWriteFiles();
-    _ = files.addCopyDirectory(b.path("src/hal"), "hal", .{ .exclude_extensions = &.{"rtos.zig"} });
-    _ = files.add("hal/rtos.zig", scheduler);
-    _ = files.addCopyFile(b.path("src/hal.zig"), "hal.zig");
-    return files.addCopyFile(b.path("src/hal_ieee802154_portable.zig"), "hal_ieee802154_portable.zig");
-}
-
-/// Only portable H2 needs a private vector for its PHY scheduler. Resolve
-/// those vectors on the derived CPU source so stock builds keep their ELF
-/// symbol numbering and therefore their packaged digest.
-fn h2_portable_cpu_source(b: *std.Build) std.Build.LazyPath {
-    var source: []const u8 = @embedFile("src/cpus/esp_riscv.zig");
-    for ([_][]const u8{ "@tagName(int)", "field_name" }) |name| {
-        const stock = b.fmt("@field(microzig.options.interrupts, {s})", .{name});
-        const private = b.fmt("microzig.hal.interrupt_at({s})", .{name});
-        source = replace_source(b, source, stock, private);
+/// Link the portable coexistence negative fixtures for both the port and examples suites.
+pub fn paired_ram_fixtures(b: *std.Build, src: std.Build.LazyPath, checker: *std.Build.Step.Compile, steps: []const *std.Build.Step) void {
+    const target = b.resolveTargetQuery(.{
+        .cpu_arch = .riscv32,
+        .cpu_model = .{ .explicit = &std.Target.riscv.cpu.generic_rv32 },
+        .cpu_features_add = std.Target.riscv.featureSet(&.{ .a, .c, .m }),
+        .os_tag = .freestanding,
+    });
+    const layout = b.createModule(.{ .root_source_file = src.path(b, "ble_ram_layout.zig") });
+    const case_api = b.createModule(.{ .root_source_file = src.path(b, "ble_ram_fixture/case.zig") });
+    for ([_][]const u8{ "wifi_arbitration_flash", "wifi_table_flash", "missing_hci_drop_aliases" }, [_][]const u8{
+        "5 RAM placement failures",
+        "vendor table g_wifi_osi_funcs is outside readable RAM data",
+        "MissingHciCallback",
+    }) |case, diagnostic| {
+        const options = b.addWriteFiles().add("options.zig", b.fmt("pub const case = @import(\"case\").Case.{s};", .{case}));
+        const fixture = b.addExecutable(.{
+            .name = b.fmt("ble-ram-fixture-{s}", .{case}),
+            .root_module = b.createModule(.{
+                .root_source_file = src.path(b, "ble_ram_fixture/fixture.zig"),
+                .target = target,
+                .optimize = .ReleaseSmall,
+                .strip = false,
+            }),
+        });
+        fixture.root_module.addImport("fixture_options", b.createModule(.{
+            .root_source_file = options,
+            .imports = &.{.{ .name = "case", .module = case_api }},
+        }));
+        fixture.root_module.addImport("ble_ram_layout", layout);
+        fixture.entry = .disabled;
+        fixture.link_emit_relocs = true;
+        fixture.setLinkerScript(src.path(b, "ble_ram_fixture/fixture.ld"));
+        const run = b.addRunArtifact(checker);
+        run.addFileArg(fixture.getEmittedBin());
+        if (std.mem.eql(u8, case, "missing_hci_drop_aliases")) run.addArg("--ble-only");
+        run.expectStdErrMatch(diagnostic);
+        run.expectExitCode(1);
+        for (steps) |step| step.dependOn(&run.step);
     }
-    const files = b.addWriteFiles();
-    _ = files.addCopyDirectory(b.path("src/cpus/esp_riscv"), "esp_riscv", .{});
-    return files.add("esp_riscv.zig", source);
 }
 
 pub fn build(b: *std.Build) void {
@@ -652,6 +657,15 @@ pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
 
     const test_step = b.step("test", "Run platform agnostic unit tests");
+    const example_src = b.path("../../../examples/espressif/esp/src");
+    const ram_checker = b.addExecutable(.{
+        .name = "check-ram-placement",
+        .root_module = b.createModule(.{
+            .root_source_file = example_src.path(b, "check_ram_placement.zig"),
+            .target = b.graph.host,
+        }),
+    });
+    paired_ram_fixtures(b, example_src, ram_checker, &.{test_step});
     test_step.dependOn(&b.addRunArtifact(b.addTest(.{
         .name = "lp-companion-abi",
         .root_module = b.createModule(.{
@@ -702,7 +716,10 @@ pub fn build(b: *std.Build) void {
         test_step.dependOn(&h2_layout.step);
 
         const headers = wifi_headers(b, sys, "esp32c6", target);
-        const HostRadios = enum { coex, portable_phy, wifi_disabled, wifi_only, ble_only, h2_ble_only };
+        const pair_options = b.createModule(.{
+            .root_source_file = b.path("src/hal/radio/pair_lifecycle_host_options.zig"),
+        });
+        const HostRadios = enum { coex, paired_lifecycle, portable_phy, wifi_disabled, wifi_only, ble_only, h2_ble_only };
         for (std.enums.values(HostRadios)) |radios| {
             const ble_only = radios == .ble_only or radios == .h2_ble_only;
             const host_microzig = b.createModule(.{
@@ -717,26 +734,30 @@ pub fn build(b: *std.Build) void {
                 options.addOption(u32, "tick_hz", if (radios == .h2_ble_only) 100 else 1000);
                 host_microzig.addOptions("test-ble-options", options);
             } else {
-                const options = b.addOptions();
-                options.addOption(bool, "wifi", radios != .wifi_disabled);
-                options.addOption(bool, "coex", radios != .wifi_only);
-                host_microzig.addOptions("test-radio-options", options);
+                if (radios == .paired_lifecycle) {
+                    host_microzig.addImport("test-radio-options", pair_options);
+                } else {
+                    const options = b.addOptions();
+                    options.addOption(bool, "wifi", radios != .wifi_disabled);
+                    options.addOption(bool, "coex", radios != .wifi_only);
+                    options.addOption(bool, "portable_phy", radios == .portable_phy);
+                    host_microzig.addOptions("test-radio-options", options);
+                }
                 host_microzig.addImport("core-allocator", b.createModule(.{ .root_source_file = b.path("../../../core/src/allocator.zig") }));
             }
-            host_microzig.addImport("drivers", b.createModule(.{ .root_source_file = b.path("../../../drivers/src/root.zig") }));
+            const host_drivers = b.createModule(.{ .root_source_file = b.path("../../../drivers/src/root.zig") });
+            host_microzig.addImport("drivers", host_drivers);
             const unit_tests = b.addTest(.{
                 .name = b.fmt("hal-host-{s}", .{@tagName(radios)}),
                 .root_module = b.createModule(.{
-                    .root_source_file = if (radios == .portable_phy)
-                        portable_radio_hal_source(b).dirname().path(b, "hal.zig")
-                    else
-                        b.path("src/hal.zig"),
+                    .root_source_file = b.path("src/hal.zig"),
                     .target = target,
                     .optimize = optimize,
                 }),
                 .filters = switch (radios) {
                     .coex => &.{},
-                    .portable_phy => &.{"portable PHY exact inheritance"},
+                    .paired_lifecycle => &.{ "Wi-Fi init with an incumbent", "paired final release", "paired final close", "paired lifecycle waits", "paired park admission", "paired RF lock rejects an expired cutoff" },
+                    .portable_phy => &.{ "portable PHY exact inheritance", "a lifecycle priority floor", "absolute wait enrollment" },
                     .wifi_disabled => &.{"public Wi-Fi init validates options before acquiring a session"},
                     .wifi_only => &.{
                         "hal.radio.wifi.test.",
@@ -755,6 +776,10 @@ pub fn build(b: *std.Build) void {
             }));
             unit_tests.root_module.addImport("microzig", host_microzig);
             unit_tests.root_module.addImport("esp-wifi-driver", headers);
+            if (radios == .paired_lifecycle) {
+                unit_tests.root_module.addImport("portable-host-options", pair_options);
+                unit_tests.root_module.addImport("drivers", host_drivers);
+            }
             unit_tests.root_module.addImport("interrupt-encoding", b.createModule(.{
                 .root_source_file = b.path("src/hal/interrupt_encoding.zig"),
             }));
@@ -771,6 +796,15 @@ pub fn build(b: *std.Build) void {
                 .{ "installed Wi-Fi ISR give and yield request deferred dispatch", "" },
                 .{ "timer setfn panics when allocation fails", "radio timer_setfn: out of memory" },
                 .{ "BLE-only NPL event init panics when the event pool is exhausted", "BLE NPL event pool exhausted" },
+            } else if (radios == .paired_lifecycle) &.{
+                .{ "paired restore panics when local recovery cannot rearm RX", "shared radio 802.15.4 rearm failed" },
+                .{ "paired park settlement panics after unverified local recovery", "shared radio 802.15.4 park retirement failed" },
+                .{ "paired final timer join timeout panics", "common release timer worker join timed out" },
+                .{ "paired final clock readback mismatch panics", "common release clock readback mismatch" },
+                .{ "paired final release cutoff panics", "common release cutoff expired" },
+                .{ "paired release lock names the expired cutoff even if free", "common release cutoff expired" },
+                .{ "paired release cutoff with an incumbent panics", "common release cutoff expired" },
+                .{ "paired arbitration semaphore deadline panics with a live reference", "shared radio arbitration semaphore timed out" },
             } else if (radios == .h2_ble_only) &.{
                 .{ "H2 callout init panics when the callout allocation fails", "BLE NPL allocation failed" },
                 .{ "BLE-only NPL event init panics when the event pool is exhausted", "BLE NPL event pool exhausted" },
@@ -864,8 +898,10 @@ pub fn build(b: *std.Build) void {
         test_step.dependOn(&b.addRunArtifact(scheduler_tests).step);
     }
     for ([_][]const u8{
+        "src/hal/radio/coex_lifecycle_mailbox.zig",
+        "src/hal/radio/coex_reset_transaction.zig",
+        "src/hal/radio/ble/session.zig",
         "src/hal/radio/ieee802154/reference_model.zig",
-        "src/hal/radio/ieee802154_portable_tests.zig",
     }) |path| {
         const radio_tests = b.addTest(.{
             .root_module = b.createModule(.{
@@ -878,6 +914,31 @@ pub fn build(b: *std.Build) void {
             .root_source_file = b.path("../../../drivers/src/root.zig"),
         }));
         test_step.dependOn(&b.addRunArtifact(radio_tests).step);
+    }
+
+    const portable_configs = [_]struct { name: []const u8, is_h2: bool, coex: bool, filters: []const []const u8 }{
+        .{ .name = "portable-c6-coex", .is_h2 = false, .coex = true, .filters = &.{} },
+        .{ .name = "portable-c6", .is_h2 = false, .coex = false, .filters = &.{ "standalone C6 peer watchdog", "peer watchdog close" } },
+        .{ .name = "portable-h2", .is_h2 = true, .coex = false, .filters = &.{ "H2 peer watchdog settles", "peer watchdog close" } },
+    };
+    for (portable_configs) |config| {
+        const options = b.addOptions();
+        options.addOption(bool, "is_h2", config.is_h2);
+        options.addOption(bool, "coex", config.coex);
+        const portable_tests = b.addTest(.{
+            .name = config.name,
+            .root_module = b.createModule(.{
+                .root_source_file = b.path("src/hal/radio/ieee802154_portable_tests.zig"),
+                .target = target,
+                .optimize = optimize,
+            }),
+            .filters = config.filters,
+        });
+        portable_tests.root_module.addOptions("portable-host-options", options);
+        portable_tests.root_module.addImport("drivers", b.createModule(.{
+            .root_source_file = b.path("../../../drivers/src/root.zig"),
+        }));
+        test_step.dependOn(&b.addRunArtifact(portable_tests).step);
     }
 
     const h2_ble_import_checker = b.createModule(.{
@@ -925,31 +986,18 @@ pub fn build(b: *std.Build) void {
 
     const selections = b.addWriteFiles();
     const radios = b.createModule(.{ .root_source_file = b.path("src/hal/radio/radios.zig") });
-    for ([_][]const u8{
-        ".{ .wifi = false }",
-        ".{ .ieee802154 = true }",
-        ".{ .wifi = false, .ble = true, .ieee802154 = true }",
-        ".{ .ble = true, .ieee802154 = true }",
-    }, [_][]const u8{
-        "hal.radio.radios requires one selected radio",
-        "hal.radio.radios: wifi + ieee802154 together is not supported; the only supported multi-radio selection is wifi + ble",
-        "hal.radio.radios: ble + ieee802154 together is not supported; the only supported multi-radio selection is wifi + ble",
-        "hal.radio.radios: wifi + ble + ieee802154 together is not supported; the only supported multi-radio selection is wifi + ble",
-    }, 0..) |selection, expected, index| {
-        const invalid = b.addObject(.{
-            .name = "invalid-radio-selection",
-            .root_module = b.createModule(.{
-                .root_source_file = selections.add(b.fmt("selection-{d}.zig", .{index}), b.fmt(
-                    "comptime {{ @import(\"radios\").Radios.validate({s}); }}",
-                    .{selection},
-                )),
-                .target = b.graph.host,
-            }),
-        });
-        invalid.root_module.addImport("radios", radios);
-        invalid.expect_errors = .{ .contains = expected };
-        test_step.dependOn(&invalid.step);
-    }
+    const empty_selection = b.addObject(.{
+        .name = "invalid-radio-selection",
+        .root_module = b.createModule(.{
+            .root_source_file = selections.add("empty-selection.zig",
+                \\comptime { @import("radios").Radios.validate(.{ .wifi = false }); }
+            ),
+            .target = b.graph.host,
+        }),
+    });
+    empty_selection.root_module.addImport("radios", radios);
+    empty_selection.expect_errors = .{ .contains = "hal.radio.radios requires one selected radio" };
+    test_step.dependOn(&empty_selection.step);
 
     const nvs_crash_tests = b.addTest(.{
         .root_module = b.createModule(.{

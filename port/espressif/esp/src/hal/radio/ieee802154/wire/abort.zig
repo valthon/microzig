@@ -2,6 +2,8 @@
 pub const Arm = enum { data, own_ack, sender, peer, measurement };
 pub const Disposition = enum { listen, reject, stopped, lost_ack, timeout, busy, failed, aborted, fault };
 pub const tx_ack_stop = 17;
+pub const tx_stop = 17;
+pub const crc_error = 3;
 pub const rx_restart = 9;
 
 pub fn classify(arm: Arm, reason: u8, stop_issued: bool) linksection(".iram1.esp154") Disposition {
@@ -18,7 +20,7 @@ pub fn classify(arm: Arm, reason: u8, stop_issued: bool) linksection(".iram1.esp
             else => .fault,
         },
         .sender => switch (reason) {
-            17 => if (stop_issued) .stopped else .fault,
+            tx_stop => if (stop_issued) .stopped else .fault,
             24 => .failed,
             25 => .busy,
             else => .fault,

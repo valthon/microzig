@@ -76,6 +76,72 @@ fn reset_modem_hook() linksection(".ram_text") callconv(.c) void {}
 fn memblock_get() linksection(".ram_text") callconv(.c) void {}
 fn memblock_put() linksection(".ram_text") callconv(.c) void {}
 
+const wifi_fixture = options.case == .wifi_arbitration_flash or options.case == .wifi_table_flash;
+const arbitration_slots = .{ 100, 102, 103, 105, 106 };
+
+const Word = extern union { word: u32, callback: Callback };
+const wifi_osi: [110]Word linksection(if (options.case == .wifi_table_flash) ".flash.rodata.fixture_wifi" else ".dram1.fixture_wifi") = table: {
+    var entries: [110]Word = @splat(.{ .callback = event_ram });
+    entries[0] = .{ .word = 9 };
+    entries[84] = .{ .word = 0 };
+    entries[109] = .{ .word = 0xdeadbeaf };
+    for (arbitration_slots) |slot| entries[slot] = .{ .callback = arbitration(slot) };
+    break :table entries;
+};
+const coex_osi: [20]Word linksection(".dram1.fixture_coex") = table: {
+    var entries: [20]Word = @splat(.{ .callback = event_ram });
+    entries[0] = .{ .word = 2 };
+    entries[19] = .{ .word = 0xdeadbeaf };
+    break :table entries;
+};
+const ble_scheme: [6]Word linksection(".dram1.fixture_scheme") = .{
+    .{ .word = 0xfadebead },    .{ .word = 0x10006 },       .{ .word = 0 }, .{ .word = 0 },
+    .{ .callback = event_ram }, .{ .callback = event_ram },
+};
+
+fn arbitration(comptime slot: u8) Callback {
+    return &struct {
+        fn run() linksection(".ram_text") callconv(.c) void {
+            sink = in_flash() +% slot;
+        }
+    }.run;
+}
+
+fn fault_reporter() linksection(".ram.ieee802154.coex") callconv(.c) void {}
+
+fn discard_event() linksection(".ram_text") callconv(.c) void {
+    sink = in_flash();
+}
+
+fn discard_acl() linksection(".ram_text") callconv(.c) void {
+    sink = in_flash() +% 1;
+}
+
+var installed_hci: [2]Callback = undefined;
+
+fn register_retirement() linksection(".ram_text") callconv(.c) void {
+    @as(*volatile [2]Callback, &installed_hci).* = .{ discard_event, discard_acl };
+}
+
+comptime {
+    if (wifi_fixture or options.case == .missing_hci_drop_aliases) {
+        @export(&fault_reporter, .{ .name = "hal.radio.coex_fatal.panic" });
+        @export(&coex_osi, .{ .name = "hal.radio.coex.adapter" });
+    }
+    if (wifi_fixture) {
+        @export(&event_ram, .{ .name = "hal.rtos.is_initialized" });
+        @export(&event_ram, .{ .name = "hal.radio.osi.pair_esp_event_post" });
+        @export(&event_ram, .{ .name = "hal.radio.osi.pair_log_write" });
+        @export(&wifi_osi, .{ .name = "g_wifi_osi_funcs" });
+    }
+    if (options.case == .missing_hci_drop_aliases) {
+        @export(&ble_scheme, .{ .name = "hal.radio.bluetooth_coex.coex_funcs" });
+        @export(&event_ram, .{ .name = "esp154_hci_receive_event" });
+        @export(&event_ram, .{ .name = "esp154_hci_receive_acl" });
+        @export(&register_retirement, .{ .name = "esp154_hci_retirement" });
+    }
+}
+
 fn event_ram() linksection(".ram_text") callconv(.c) void {}
 const npl_funcs: [npl_slots.len]?Callback linksection(".dram1.fixture_npl") = table: {
     var table: [npl_slots.len]?Callback = @splat(null);

@@ -6,8 +6,10 @@ const h2_phy = h2.blobs;
 const c6_clocks = @import("../../analog/esp32_c6.zig");
 const c6_phy = @import("../osi.zig");
 const rf_binding = @import("portable_rf_binding.zig");
+const coex = @import("../coex.zig");
 
 pub const is_h2 = @import("../../compatibility.zig").chip == .esp32_h2;
+pub const pair = !is_h2 and @import("../ieee802154_admission.zig").selected;
 pub const registers = if (is_h2) microzig.chip.peripherals.IEEE802154_MAC else microzig.chip.peripherals.IEEE802154;
 pub const Opcode = @TypeOf(registers.COMMAND.read().OPCODE);
 pub const has_crc_injection = !is_h2; // No TEST_CONTROL definition in the H2 IDF MAC header.
@@ -39,14 +41,22 @@ fn h2_clocks(enabled: bool) void {
 const C6_Rf = struct {
     pub fn start(_: *C6_Rf, _: rf_binding.NoHardware) error{HardwareFault}!i8 {
         c6_clocks.ieee802154_clocks_set_enabled(true);
-        c6_phy.phy_enable();
-        bt_bb_v2_init_cmplx(0);
-        c6_clocks.ieee802154_mac_reset();
+        if (pair) {
+            c6_phy.phy_modem_enable(.ieee802154);
+            coex.btbb_enable(0);
+        } else {
+            c6_phy.phy_enable();
+            bt_bb_v2_init_cmplx(0);
+        }
+        if (!pair) c6_clocks.ieee802154_mac_reset();
         return 0;
     }
 
     pub fn stop(_: *const C6_Rf, _: rf_binding.NoHardware) void {
-        c6_phy.phy_disable();
+        if (pair) {
+            c6_phy.phy_modem_disable(.ieee802154);
+            coex.btbb_disable();
+        } else c6_phy.phy_disable();
         c6_clocks.ieee802154_clocks_set_enabled(false);
     }
 };

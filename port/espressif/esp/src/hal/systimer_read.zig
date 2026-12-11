@@ -13,9 +13,13 @@ pub const ticks_per_us: u52 = 16;
 /// C3 TRM v1.4 §10.5.1 and C6 TRM v1.2 §13.5.1 prescribe the handshake.
 /// The hardware IO groups the request and each poll loop into asm blocks (rule 8).
 pub inline fn try_read(io: anytype) error{Timeout}!u52 {
-    for (0..reissue_limit) |_| {
-        const first = latch(io) orelse continue;
-        const second = latch(io) orelse continue;
+    return try_read_bounded(io, reissue_limit, poll_limit, poll_limit);
+}
+
+pub inline fn try_read_bounded(io: anytype, comptime pairs: usize, comptime polls: usize, comptime reads: usize) error{Timeout}!u52 {
+    for (0..pairs) |_| {
+        const first = latch(io, polls, reads) orelse continue;
+        const second = latch(io, polls, reads) orelse continue;
         // A dropped UPDATE can leave VALID set but cannot change VALUE.
         // An accepted predecessor clears VALID while pending, so the first
         // stable valid snapshot drains or supersedes it. A different second
@@ -27,26 +31,26 @@ pub inline fn try_read(io: anytype) error{Timeout}!u52 {
     return error.Timeout;
 }
 
-inline fn latch(io: anytype) ?u52 {
+inline fn latch(io: anytype, comptime polls: usize, comptime reads: usize) ?u52 {
     io.request();
-    if (!wait_valid(io)) return null;
-    return snapshot(io);
+    if (!wait_valid(io, polls)) return null;
+    return snapshot(io, reads);
 }
 
 /// Polls VALUE_VALID after writing UPDATE.
-inline fn wait_valid(io: anytype) bool {
-    if (std.meta.hasMethod(@TypeOf(io), "wait_valid")) return io.wait_valid(poll_limit);
-    for (0..poll_limit) |_| {
+inline fn wait_valid(io: anytype, comptime polls: usize) bool {
+    if (std.meta.hasMethod(@TypeOf(io), "wait_valid")) return io.wait_valid(polls);
+    for (0..polls) |_| {
         if (io.valid()) return true;
     }
     return false;
 }
 
-/// Reads LO, HI, LO until the two LO reads agree, at most `poll_limit` times.
-inline fn snapshot(io: anytype) ?u52 {
-    if (std.meta.hasMethod(@TypeOf(io), "snapshot")) return io.snapshot(poll_limit);
+/// Reads LO, HI, LO until the two LO reads agree, at most `reads` times.
+inline fn snapshot(io: anytype, comptime reads: usize) ?u52 {
+    if (std.meta.hasMethod(@TypeOf(io), "snapshot")) return io.snapshot(reads);
     var lo = io.low();
-    for (0..poll_limit) |_| {
+    for (0..reads) |_| {
         const hi = io.high();
         const next_lo = io.low();
         if (lo == next_lo) return (@as(u52, hi) << 32) | lo;
@@ -127,14 +131,22 @@ pub const State = struct {
             std.debug.panic("SYSTIMER {t} snapshot timed out", .{unit});
     }
 
-    /// `read` for code in RAM, inlined into the caller. The same steps as `synthetic` and
+    pub inline fn read_resident(self: *State, comptime interrupt: type, io: anytype, comptime fail: fn () noreturn) u52 {
+        return self.resident_snapshot(interrupt, io, fail, false);
+    }
+
+    pub inline fn read_extended_resident(self: *State, comptime interrupt: type, io: anytype, comptime fail: fn () noreturn) u64 {
+        return self.resident_snapshot(interrupt, io, fail, true);
+    }
+
+    /// Snapshot for code in RAM, inlined into the caller. The same steps as `synthetic` and
     /// `finish`, without the optional temporaries the compiler would copy from flash
     /// constants. A failed first snapshot calls `fail`.
-    pub inline fn read_resident(self: *State, comptime interrupt: type, io: anytype, comptime fail: fn () noreturn) u52 {
+    inline fn resident_snapshot(self: *State, comptime interrupt: type, io: anytype, comptime fail: fn () noreturn, comptime full: bool) if (full) u64 else u52 {
         {
             const cs = interrupt.enter_critical_section();
             defer cs.leave();
-            if (self.failed) return @truncate(self.advance());
+            if (self.failed) return if (full) self.advance() else @truncate(self.advance());
         }
         var value: u52 = 0;
         const valid = if (try_read(io)) |snapshot_value| valid: {
@@ -144,10 +156,11 @@ pub const State = struct {
         {
             const cs = interrupt.enter_critical_section();
             defer cs.leave();
-            if (self.failed) return @truncate(self.advance());
+            if (self.failed) return if (full) self.advance() else @truncate(self.advance());
             if (valid) {
-                _ = self.fold(value);
-                return value;
+                if (full) self.refresh_enabled = true;
+                const ticks = self.fold(value);
+                return if (full) ticks else value;
             }
             self.failed = true;
         }
