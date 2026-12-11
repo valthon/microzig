@@ -90,6 +90,7 @@ pub fn build(b: *std.Build) void {
         "src/bench_close_sweep.zig",
         "src/bench_cca_occupied.zig",
         "src/bench_timing_verdict.zig",
+        "src/usj_hold_loss.zig",
     }) |path| {
         const oracle_tests = b.addTest(.{ .root_module = b.createModule(.{
             .root_source_file = b.path(path),
@@ -761,6 +762,15 @@ pub fn build(b: *std.Build) void {
         .{ .chips = &.{ .esp32_c3, .esp32_c6, .esp32_h2 }, .name = "selftest_timers", .file = "src/selftest_timers.zig" },
         .{ .chips = &.{ .esp32_c3, .esp32_c6, .esp32_h2 }, .name = "selftest_rwdt", .file = "src/selftest_rwdt.zig", .features = .{ .flashless = false } },
         .{ .chips = &.{.esp32_c6}, .name = "selftest_restart", .file = "src/selftest_restart.zig", .features = .{ .image_boot_only = true } },
+        .{ .name = "selftest_usj_hold_product", .file = "src/selftest_usj_hold_product.zig", .chips = &.{ .esp32_c3, .esp32_c6, .esp32_h2 }, .features = .{ .image_boot_only = true } },
+        .{ .name = "selftest_usj_hold_product_zero", .file = "src/selftest_usj_hold_product.zig", .chips = &.{ .esp32_c3, .esp32_c6, .esp32_h2 }, .features = .{ .image_boot_only = true } },
+        .{ .name = "selftest_usj_hold_service", .file = "src/selftest_usj_hold.zig", .chips = &.{ .esp32_c3, .esp32_c6, .esp32_h2 } },
+        .{ .name = "selftest_usj_hold_timing_service", .file = "src/selftest_usj_hold.zig", .chips = &.{ .esp32_c3, .esp32_c6, .esp32_h2 } },
+        .{ .name = "selftest_usj_hold_call", .file = "src/selftest_usj_hold.zig", .chips = &.{ .esp32_c3, .esp32_c6, .esp32_h2 } },
+        .{ .name = "selftest_usj_hold_zero", .file = "src/selftest_usj_hold.zig", .chips = &.{ .esp32_c3, .esp32_c6, .esp32_h2 }, .xiao_board = true },
+        .{ .name = "selftest_usj_hold_overflow_service", .file = "src/selftest_usj_hold.zig", .chips = &.{ .esp32_c3, .esp32_c6, .esp32_h2 } },
+        .{ .name = "selftest_usj_hold_overflow_timing_service", .file = "src/selftest_usj_hold.zig", .chips = &.{ .esp32_c3, .esp32_c6, .esp32_h2 } },
+        .{ .name = "selftest_usj_hold_overflow_call", .file = "src/selftest_usj_hold.zig", .chips = &.{ .esp32_c3, .esp32_c6, .esp32_h2 } },
         .{ .name = "selftest_usj_log", .file = "src/selftest_usj_log.zig", .chips = &.{ .esp32_c3, .esp32_c6, .esp32_h2 } },
         .{ .chips = &.{ .esp32_c3, .esp32_c6, .esp32_h2 }, .name = "selftest_usj", .file = "src/selftest_usj.zig" },
         .{ .chips = &.{ .esp32_c3, .esp32_c6, .esp32_h2 }, .name = "rtt_log", .file = "src/rtt_log.zig" },
@@ -826,7 +836,7 @@ pub fn build(b: *std.Build) void {
 
     // Check the scheduler and BLE controller callback paths in linked firmware.
     // Debug and ReleaseSafe add safety panics whose messages are in flash.
-    const ram_placement_step = b.step("test-ram-placement", "Check scheduler and BLE RAM code in linked firmware");
+    const ram_placement_step = b.step("test-ram-placement", "Check scheduler, BLE and USB logger RAM code in linked firmware");
     const ram_placement_checker = b.addExecutable(.{
         .name = "check-ram-placement",
         .root_module = b.createModule(.{
@@ -975,16 +985,37 @@ pub fn build(b: *std.Build) void {
             const scheduler_image = (target_enum == .esp32_c3 or target_enum == .esp32_c6 or target_enum == .esp32_h2) and
                 std.mem.eql(u8, example.name, "selftest_rtos");
             const portable_image = target_enum == .esp32_c6 and std.mem.eql(u8, example.name, "selftest_ieee802154");
-            if ((ble_ram_image or scheduler_image or portable_image) and optimize == .small) {
+            const portable_clock_image = std.mem.eql(u8, example.name, "selftest_ieee802154_iface");
+            const usj_product = std.mem.eql(u8, example.name, "selftest_usj_hold_product");
+            const usj_product_zero = std.mem.eql(u8, example.name, "selftest_usj_hold_product_zero");
+            const usj_zero = usj_product_zero or std.mem.eql(u8, example.name, "selftest_usj_hold_zero");
+            const usj_zero_image = usj_zero and (target_enum == .esp32_c3 or target_enum == .esp32_c6 or target_enum == .esp32_h2);
+            if ((ble_ram_image or scheduler_image or portable_image or portable_clock_image or usj_product or usj_zero_image) and optimize == .small) {
                 ram_placement_images += 1;
                 fw.exe.root_module.strip = false;
                 fw.exe.link_emit_relocs = true;
                 const check = b.addRunArtifact(ram_placement_checker);
                 check.addFileArg(fw.exe.getEmittedBin());
                 if (ble_ram_image) check.addArg("--ble");
+                if (portable_clock_image) check.addArg("--clock");
+                if (usj_product or usj_zero_image) {
+                    check.addArg("--usj");
+                    if (target_enum == .esp32_c3) check.addArg("--usj-c3");
+                    if (usj_zero_image) check.addArg("--zero-hold");
+                }
                 if (c6_ble_scan and target_enum == .esp32_c6_direct_boot) check.addArg("--direct-boot-copy");
                 ram_placement_step.dependOn(&check.step);
                 b.getInstallStep().dependOn(&check.step);
+            }
+
+            if (std.mem.startsWith(u8, example.name, "selftest_usj_hold_")) {
+                const options = b.addOptions();
+                options.addOption(bool, "service_mode", std.mem.endsWith(u8, example.name, "_service") or usj_product);
+                options.addOption(bool, "zero_hold", usj_zero);
+                options.addOption(bool, "product_zero", usj_product_zero);
+                options.addOption(bool, "timing_only", std.mem.endsWith(u8, example.name, "_timing_service"));
+                options.addOption(bool, "overflow", std.mem.startsWith(u8, example.name, "selftest_usj_hold_overflow_"));
+                fw.exe.root_module.addOptions("usj_hold_options", options);
             }
 
             if (std.mem.endsWith(u8, example.name, "kv_store_reset")) {
