@@ -19,6 +19,11 @@ const interrupt_stack_options = microzig.options.cpu.interrupt_stack;
 const root = @import("root");
 const lp_companion_enabled = @hasDecl(root, "lp_deep_companion") and root.lp_deep_companion;
 
+const usb_serial_jtag = if (microzig.config.has_hal and @hasDecl(microzig.hal, "usb_serial_jtag"))
+    microzig.hal.usb_serial_jtag
+else
+    struct {};
+
 pub const CPU_Options = struct {
     /// If not enabled, interrupts will use same stack. Otherwise, the
     /// interrupt handler will switch to a custom stack after pushing the
@@ -63,12 +68,12 @@ pub const InterruptOptions = microzig.utilities.GenerateInterruptOptions(&.{
 pub const interrupt = struct {
     pub const globally_enabled = riscv32_common.interrupt.globally_enabled;
 
-    pub fn enable_interrupts() void {
+    pub inline fn enable_interrupts() void {
         fence();
         csr.mstatus.set(.{ .mie = 1 });
     }
 
-    pub fn disable_interrupts() void {
+    pub inline fn disable_interrupts() void {
         csr.mstatus.clear(.{ .mie = 1 });
         fence();
     }
@@ -108,6 +113,8 @@ pub const interrupt = struct {
 
         _,
     };
+
+    pub const dispatch_priority: Priority = .lowest;
 
     /// Sets the priority of an interrupt. Interrupts with priorities zero or less than the priority
     /// threshold value in are masked.
@@ -348,9 +355,17 @@ fn _vector_table() align(256) linksection(".ram_vectors") callconv(.naked) void 
         var interrupt_jump_asm: []const u8 = "";
         var interrupt_c_stubs_asm: []const u8 = "";
 
+        const usj_slot = if (@hasDecl(usb_serial_jtag, "interrupt_slot") and @hasDecl(usb_serial_jtag, "interrupt_handler")) usb_serial_jtag.interrupt_slot else null;
         for (@typeInfo(InterruptOptions).@"struct".field_names) |field_name| {
             const configured = @field(microzig.options.interrupts, field_name);
-            const handler: InterruptHandler = if (lp_companion_enabled and std.mem.eql(u8, field_name, "interrupt31")) companion_irq: {
+            const handler: InterruptHandler = if (usj_slot != null and std.mem.eql(u8, field_name, @tagName(usj_slot.?))) usj_irq: {
+                if (configured != null or (lp_companion_enabled and usj_slot.? == .interrupt31))
+                    @compileError("usb_serial_jtag_log_interrupt conflicts with an installed handler");
+                if ((cpu_config.chip == .esp32_c6 or cpu_config.chip == .esp32_h2) and
+                    !chip_specific.is_peripheral_interrupt(@backingInt(usj_slot.?)))
+                    @compileError("usb_serial_jtag_log_interrupt requires a peripheral interrupt slot");
+                break :usj_irq .{ .c = &usb_serial_jtag.interrupt_handler };
+            } else if (lp_companion_enabled and std.mem.eql(u8, field_name, "interrupt31")) companion_irq: {
                 if (configured != null)
                     @compileError("ESP32-C6 LP companion reserves HP interrupt 31");
                 break :companion_irq .{ .c = &companion_hp_irq };
@@ -465,7 +480,8 @@ fn _vector_table() align(256) linksection(".ram_vectors") callconv(.naked) void 
 /// before the first diagnostic, including diagnostics preceding @panic.
 pub fn prepare_panic() void {
     interrupt.disable_interrupts();
-    if (microzig.config.has_hal) microzig.hal.usb_serial_jtag.logger.prepare_panic();
+    if (@hasDecl(usb_serial_jtag, "logger") and @hasDecl(usb_serial_jtag.logger, "prepare_panic"))
+        usb_serial_jtag.logger.prepare_panic();
 }
 
 fn unhandled(_: *TrapFrame) linksection(".ram_text") callconv(.c) void {

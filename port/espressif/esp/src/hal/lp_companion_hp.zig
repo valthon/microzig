@@ -114,6 +114,7 @@ pub fn init_sequence(clock: microzig.hal.clocks.Config) void {
     }
     if (microzig.options.hal.recover_usb_at_startup)
         microzig.hal.wdt.Rtc.recover_usb_at_startup();
+    microzig.hal.usb_serial_jtag.init_interrupt();
     if (microzig.options.hal.rtos.enable)
         microzig.hal.rtos.init();
 }

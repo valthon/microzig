@@ -355,12 +355,16 @@ fn offer_console(bytes: []const u8, window_ms: u32, retained_timeout: ?*volatile
         if (end.is_reached_by(now)) return;
         if (keep_alive) watchdog.feed();
         const left_ms = end.diff(now).to_us() / 1000;
-        if (usb.write_blocking(bytes, deadline(@intCast(@min(left_ms, 100))))) |_| {} else |_| {
-            if (retained_timeout) |record| {
-                record.* = 1;
-                profile.fence();
-            }
-        }
+        _ = usb.write_blocking(bytes, deadline(@intCast(@min(left_ms, 100)))) catch |err| switch (err) {
+            error.Busy => 0, // Retry within the same delivery window.
+            error.Timeout => timed_out: {
+                if (retained_timeout) |record| {
+                    record.* = 1;
+                    profile.fence();
+                }
+                break :timed_out 0;
+            },
+        };
         const after = hal.time.get_time_since_boot();
         if (end.is_reached_by(after)) return;
         hal.time.sleep_ms(@intCast(@min(end.diff(after).to_us() / 1000, 250)));

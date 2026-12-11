@@ -898,9 +898,13 @@ reuse each fail comparison.
 Run the `wire/*` families and portable wrapper fixtures. Keep the legacy host fixtures and
 security self-test in the legacy build. Keep compiling the coexistence test object from the
 examples test target. Declare `esp_ieee802154_portable` in the image root to select
-the portable driver and derive the target for its internal-RAM layout. On the stock C6
-target, an unused declaration compiles and has no effect. The declaration makes
-access to the legacy driver a compile error. The derived target requires the
+the portable driver and derive the target for its internal-RAM layout. The declaration
+also defaults the USB Serial/JTAG logger to zero hold and immediate writes while
+held replay is qualified against the radio IRQ entry budget. Other images default
+to 2048 bytes. Set `microzig_options.hal.usb_serial_jtag_log_hold_size` to a positive
+size to opt back into holding. On the stock C6 target, an unused declaration
+compiles without selecting the portable RAM layout. The declaration makes access
+to the legacy driver a compile error. The derived target requires the
 declaration and rejects legacy access. An image without the declaration uses the
 stock target and existing radio options. Inspect
 ReleaseSmall ISR copies and compare opted-out images as above. Use the C6 portable raw self-test

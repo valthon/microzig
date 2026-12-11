@@ -200,10 +200,13 @@ fn refresh_interval(period: u26) u64 {
     return @as(u64, 1) << std.math.log2_int(u64, systimer_ticks_per_day / period);
 }
 
-/// Automatically called inside hal startup sequence if it the rtos is enabled
-/// in hal options.
+/// Starts the RTOS and reserves its configured software interrupt. HAL startup
+/// calls this automatically when enabled. Applications may also call it explicitly.
 pub fn init() void {
     comptime {
+        if (@import("usb_serial_jtag.zig").interrupt_slot != null and
+            microzig.options.hal.usb_serial_jtag_log_pend == rtos_options.cpu_interrupt)
+            @compileError("usb_serial_jtag_log_pend conflicts with the scheduler software interrupt");
         if (!microzig.options.cpu.interrupt_stack.enable)
             @compileError("rtos requires the interrupt stack cpu option to be enabled");
         microzig.cpu.interrupt.expect_handler(rtos_options.interrupt, interrupt_handler);
@@ -243,7 +246,7 @@ pub fn init() void {
     microzig.cpu.interrupt.map(rtos_options.systimer_alarm.interrupt_source(), rtos_options.interrupt);
 
     microzig.cpu.interrupt.set_type(rtos_options.interrupt, .level);
-    microzig.cpu.interrupt.set_priority(rtos_options.interrupt, .lowest);
+    microzig.cpu.interrupt.set_priority(rtos_options.interrupt, microzig.cpu.interrupt.dispatch_priority);
     initialized = true;
     microzig.cpu.interrupt.enable(rtos_options.interrupt);
 }

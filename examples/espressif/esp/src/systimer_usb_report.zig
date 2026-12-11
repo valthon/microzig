@@ -1,6 +1,7 @@
 //! Bounded USB Serial/JTAG reporting for tests of the SYSTIMER clock.
 const std = @import("std");
-const usb_serial_jtag = @import("microzig").hal.usb_serial_jtag;
+const microzig = @import("microzig");
+const usb_serial_jtag = microzig.hal.usb_serial_jtag;
 var boot_tx_checked = false;
 
 // The caller owns USB TX. Share one poll budget across all packets in a line,
@@ -11,6 +12,8 @@ pub fn log(comptime name: []const u8, comptime format: []const u8, args: anytype
     // Start on a fresh line even if the previous attempt delivered a fragment.
     const line = std.mem.print(&buffer, "\r\n" ++ format ++ "\r\n", args) catch
         ("\r\nSELFTEST " ++ name ++ " report: FAIL formatting overflow\r\n");
+    if (microzig.options.hal.usb_serial_jtag_log_hold_size != 0)
+        @compileError("clock-independent USB diagnostics require logger holding disabled");
     write_line(usb_serial_jtag, &boot_tx_checked, line);
 }
 

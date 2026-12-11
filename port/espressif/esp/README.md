@@ -393,8 +393,10 @@ then send its own.
 Both waits leave the writer free so masked calls can append without waiting
 or touching the FIFO. An idle logger retains any pending lines until logging
 resumes. Set `microzig_options.hal.usb_serial_jtag_log_hold_size` to
-configure the RAM budget (2048 bytes by default, including line lengths).
-Zero restores immediate writes.
+configure the RAM budget, including line lengths. The default is 2048 bytes.
+Images declaring `esp_ieee802154_portable` default to zero for immediate writes
+while held replay is qualified against the radio IRQ entry budget. Set the
+option to a positive size to enable holding in a portable radio image.
 See the [USB Serial/JTAG logger design](../../../docs/design/usb_serial_jtag_logger.md) for the hold and replay state machine.
 
 In the earlier Windows diagnostic on ESP32-C3 and C6, delayed empty commits
@@ -511,9 +513,10 @@ tokens NAKed, so a writer that only waits for DATA_FREE never sends again.
 On a C6 booted by the RTC watchdog it read 0 before `hal.init` in 30 of 68 boots, and one
 WR_DONE let the host read the buffer and set DATA_FREE again. Repeating
 WR_DONE on a flushed packet the host had not read changed neither the
-delivered log nor its order (C6, 24 runs). The driver therefore writes
-WR_DONE when a wait times out, on every line dropped while stalled, and once
-before the first write after boot. A host that reads the buffer between the
+delivered log nor its order (C6, 24 runs). The driver can re-commit a still-full
+buffer on a stall or before the first write after boot. When a caller-supplied
+TX deadline expires, the next authorized writer checks for a full buffer and
+can re-commit within its own deadline. A host that reads the buffer between the
 DATA_FREE read and WR_DONE receives a zero-length packet, which CDC ACM
 ignores. The boot-time release is included in the tested XIAO ESP32-C6 logger above
 (the packet-bounded drain change does not touch it).

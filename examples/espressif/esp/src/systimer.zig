@@ -37,6 +37,8 @@ fn bounded_log(
 }
 
 pub const microzig_options: microzig.Options = .{
+    // All targets can report a failed SYSTIMER through the raw fallback.
+    .hal = .{ .usb_serial_jtag_log_hold_size = 0 },
     .interrupts = .{
         .interrupt1 = .{ .c = timer_interrupt },
     },

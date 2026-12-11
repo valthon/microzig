@@ -757,6 +757,8 @@ fn probe_usb() USB_Probe {
     var queued = false;
     while (hal.time.get_time_since_boot().to_us() -% cdc_start < 10_000_000) {
         heartbeat();
+        hal.usb_serial_jtag.lock_tx(hal.time.deadline_from(hal.time.get_time_since_boot(), .from_ms(2))) catch continue;
+        defer hal.usb_serial_jtag.unlock_tx();
         if (hal.usb_serial_jtag.tx_fifo_full()) continue;
         if (!queued) {
             for ("USJ IN probe\r\n") |byte| hal.usb_serial_jtag.tx_fifo_write(byte);
@@ -887,7 +889,10 @@ fn exchange(line: []const u8, expected: []const u8) bool {
         if (now -% start >= 10_000_000) return false;
         heartbeat();
         const due = if (sent_us) |sent| now -% sent >= 1_000_000 else true;
-        if (due and !usj.tx_fifo_full()) {
+        if (due) send: {
+            usj.lock_tx(hal.time.deadline_from(hal.time.get_time_since_boot(), .from_ms(2))) catch break :send;
+            defer usj.unlock_tx();
+            if (usj.tx_fifo_full()) break :send;
             for (line) |byte| usj.tx_fifo_write(byte);
             usj.tx_fifo_flush();
             sent_us = now;
@@ -932,7 +937,7 @@ fn stage_six() noreturn {
         // Bytes from an earlier connection must not satisfy this phase's checks.
         while (usj.rx_fifo_available()) _ = usj.rx_fifo_read();
         const conf_before = USB.CONF0.raw;
-        const interrupts_before = USB.INT_ENA.raw;
+        const interrupts_before = (USB.INT_ENA.raw & ~hal.usb_serial_jtag.logger_interrupt_mask);
         if (ms == 0) {
             results[base + 1].passed = usj.reconnect(reattach) orelse false;
             results[base].passed = true;
@@ -971,7 +976,7 @@ fn stage_six() noreturn {
         // must not satisfy this phase's cdc_out.
         while (usj.rx_fifo_available()) _ = usj.rx_fifo_read();
         results[base].passed = results[base].passed and USB.CONF0.raw == conf_before and
-            USB.INT_ENA.raw == interrupts_before;
+            (USB.INT_ENA.raw & ~hal.usb_serial_jtag.logger_interrupt_mask) == interrupts_before;
         // OUT: the exact string, matched anywhere in what arrives.
         progress(0xe4);
         results[base + 3].passed = receive("USJ?");

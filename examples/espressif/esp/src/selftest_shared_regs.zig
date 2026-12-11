@@ -20,6 +20,7 @@ pub const std_options = microzig.std_options(.{
     .logFn = log,
 });
 pub const microzig_options: microzig.Options = .{
+    .hal = .{ .usb_serial_jtag_log_hold_size = 0 },
     .interrupts = .{
         .interrupt1 = .{ .c = software_isr },
         .interrupt2 = .{ .c = producer_isr },
