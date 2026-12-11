@@ -1959,7 +1959,7 @@ fn watchdog(suite: []const u8, radio: Interface, device: *Driver) !void {
     const requesting = frame(1, 3, 0x46, true, .{ 'W', 'D' });
     const peer = send(radio, &requesting, false);
     const peer_budget = 864 + 320;
-    if (is_h2) {
+    {
         const elapsed = measure(device, .tx_done, .retired);
         const stop_us = measure(device, .stop_command, .retired);
         const no_ack = if (peer) |done| done.status == .no_ack else |_| false;
@@ -1967,8 +1967,6 @@ fn watchdog(suite: []const u8, radio: Interface, device: *Driver) !void {
         check(suite, "missing_peer_ack", no_ack and !pending.pending and elapsed != null and
             elapsed.? >= peer_budget - 64 and elapsed.? <= peer_budget + 320 and stop_us != null and stop_us.? <= 10_000, "us={d} limit={d} stop_us={?d} fault={} no_ack={}", .{ elapsed orelse 0, peer_budget + 320, stop_us, pending.pending, no_ack });
         dump_trace(suite, device.bench());
-    } else {
-        verify_watchdog(suite, radio, device, "missing_peer_ack", if (peer) |_| false else |err| err == error.Aborted, .tx_done, peer_budget, radio.fault_pending());
     }
     try radio.enable();
 
