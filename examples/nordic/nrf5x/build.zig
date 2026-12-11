@@ -120,6 +120,8 @@ pub fn build(b: *std.Build) void {
         .{ .target = xiao_nrf52840_sense, .name = "xiao_nrf52840_sense_blinky", .file = "src/blinky.zig" },
         .{ .target = xiao_nrf52840_sense, .name = "xiao_nrf52840_sense_usb_cdc", .file = "src/usb_cdc.zig" },
         .{ .target = xiao_nrf52840_sense, .name = "xiao_nrf52840_sense_probe", .file = "src/xiao_probe.zig" },
+        // Bench probe for the EP0 task / SETUP race; run with scripts/usb/usbd_ep0_probe.py.
+        .{ .target = xiao_nrf52840_sense, .name = "xiao_nrf52840_sense_usbd_ep0_probe", .file = "src/usbd_ep0_probe.zig" },
         .{ .target = xiao_nrf52840_sense, .name = "xiao_nrf52840_sense_selftest_harness", .file = "src/selftest/harness_check.zig" },
         .{ .target = xiao_nrf52840_sense, .name = "xiao_nrf52840_sense_selftest_harness_min", .file = "src/selftest/harness_min.zig" },
         .{ .target = xiao_nrf52840_sense, .name = "xiao_nrf52840_sense_fallback_hang", .file = "src/selftest/fallback_hang.zig" },

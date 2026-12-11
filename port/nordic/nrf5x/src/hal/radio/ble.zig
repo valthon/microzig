@@ -19,7 +19,14 @@ var owner: ?*Ble = null;
 
 pub const LowFrequencyClock = enum { crystal, rc };
 pub const EntropyEvent = entropy.Event;
-pub const CriticalSectionSite = enum { init_claim_owner, init_failure_cleanup, service_pending_timestamp };
+/// The instrumented critical sections of a BLE image: the BLE glue's own, and `usbd_ep0`, the
+/// USBD port's EP0 guard, write and confirm (`hal/usbd.zig:USBD.ep0_mask`).
+pub const CriticalSectionSite = enum {
+    init_claim_owner,
+    init_failure_cleanup,
+    service_pending_timestamp,
+    usbd_ep0,
+};
 pub const LowPriorityStats = struct {
     longest_gap_us: u64 = 0,
     handled: u64 = 0,

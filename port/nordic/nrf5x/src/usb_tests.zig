@@ -115,6 +115,9 @@ const CountingController = struct {
 fn connected() USBD {
     bus_io.reset();
     var dev: USBD = .init();
+    // `init` enables the counter for the EP0 confirm waits; these tests check that
+    // `signal_resume` enables it itself.
+    bus_io.counter_enabled = false;
     dev.power = .connected;
     return dev;
 }

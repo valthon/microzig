@@ -716,7 +716,8 @@ The layout as implemented; a change to a name here changes this doc in the same 
   `cpsid` can disrupt timing. Neither Nordic document publishes a bound. This design keeps PRIMASK
   and refuses the one known long section (`hal.nvmc`, which spans a page erase). The self-test
   reports the longest masked interval, measured with the DWT cycle counter, at the instrumented
-  sites: the BLE glue's own critical sections in `Ble.init` and `Ble.service`. Sections elsewhere
+  sites: the BLE glue's own critical sections in `Ble.init` and `Ble.service`, and the USBD EP0
+  actions' (`usbd_ep0`, `docs/design/usb-device.md`, "Nordic EP0 action racing a new SETUP"). Sections elsewhere
   in the HAL or the application are not instrumented, so the report does not bound them. It
   reports each instrumented call site with the
   number of sections it entered and its longest; an instrumented site with none is reported as

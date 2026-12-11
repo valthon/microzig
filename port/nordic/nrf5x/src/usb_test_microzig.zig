@@ -15,6 +15,26 @@ pub const hal = struct {
         }
     };
 };
+/// The masked section of `hal/usbd.zig`'s EP0 actions. `testing_io.masked` tells a test
+/// whether the port holds it; sections do not nest.
+pub const interrupt = struct {
+    pub const Section = struct {
+        pub fn leave(_: Section) void {
+            if (!testing_io.masked) @panic("left a critical section that was not entered");
+            testing_io.masked = false;
+        }
+    };
+    pub fn critical_sections(comptime _: anytype) type {
+        return struct {
+            pub fn enter_critical_section() Section {
+                if (testing_io.masked) @panic("critical sections do not nest here");
+                testing_io.masked = true;
+                testing_io.sections += 1;
+                return .{};
+            }
+        };
+    }
+};
 pub const cpu = struct {
     pub fn executing_isr() bool {
         return testing_io.in_isr;
@@ -56,6 +76,15 @@ pub const testing_io = struct {
     pub var toggle_at_stall_write: u32 = 0;
     pub var out_size_at_stall_write: u32 = 0;
     pub var force_normal_writes_at_stall: usize = 0;
+    /// A critical section is held, and how many were entered since `reset`.
+    pub var masked = false;
+    pub var sections: usize = 0;
+    /// Writes to TASKS_EP0STALL, and how many of them were made in a critical section.
+    pub var ep0_stall_writes: usize = 0;
+    pub var ep0_stall_writes_masked: usize = 0;
+    /// Writes to TASKS_EP0STALL made while the SETUP registers held SET_ADDRESS (bmRequestType
+    /// 0x00, bRequest 5).
+    pub var ep0_stall_writes_on_set_address: usize = 0;
     pub fn reset() void {
         out_packet = "";
         in_len = 0;
@@ -72,6 +101,11 @@ pub const testing_io = struct {
         toggle_at_stall_write = 0;
         out_size_at_stall_write = 0;
         force_normal_writes_at_stall = 0;
+        masked = false;
+        sections = 0;
+        ep0_stall_writes = 0;
+        ep0_stall_writes_masked = 0;
+        ep0_stall_writes_on_set_address = 0;
         usbd = .{};
         power = .{};
     }
@@ -79,7 +113,7 @@ pub const testing_io = struct {
 const Register = extern struct {
     raw: u32 = 0,
     full_value: usize = 0,
-    kind: enum(u8) { normal, lowpower, cause, out_task, in_task, stall } = .normal,
+    kind: enum(u8) { normal, lowpower, cause, out_task, in_task, stall, ep0_stall } = .normal,
     pub fn write_raw(self: *Register, value: anytype) void {
         const v: u32 = @truncate(@as(u64, value));
         if (self == &usbd.ENABLE and v == 0 and testing_io.defer_usbd_disable) return;
@@ -104,6 +138,11 @@ const Register = extern struct {
                     usbd.EVENTS_ENDEPIN[i].raw = 1;
                 }
             }
+        }
+        if (self.kind == .ep0_stall) {
+            testing_io.ep0_stall_writes += 1;
+            if (testing_io.masked) testing_io.ep0_stall_writes_masked += 1;
+            if (usbd.BMREQUESTTYPE.raw == 0 and usbd.BREQUEST.raw == 5) testing_io.ep0_stall_writes_on_set_address += 1;
         }
         if (self.kind == .stall) {
             const ep = v & 0x7;
@@ -163,7 +202,7 @@ const Usbd = extern struct {
     SHORTS: Register = .{},
     SIZE: extern struct { EPOUT: [8]Register = @splat(.{}) } = .{},
     TASKS_EP0RCVOUT: Register = .{},
-    TASKS_EP0STALL: Register = .{},
+    TASKS_EP0STALL: Register = .{ .kind = .ep0_stall },
     TASKS_EP0STATUS: Register = .{},
     TASKS_STARTEPIN: [8]Register = @splat(.{ .kind = .in_task }),
     TASKS_STARTEPOUT: [8]Register = @splat(.{ .kind = .out_task }),
