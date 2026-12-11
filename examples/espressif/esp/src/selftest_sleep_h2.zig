@@ -174,13 +174,16 @@ fn boot_test(periods: Periods, attachment: *usj.Attachment) !void {
         config.timer_ticks = Periods.cycles(periods.slow, 10_000_000);
         config.bench = .{ .reset_ticks = Periods.cycles(periods.slow, 3_000_000) };
     }
+    std.log.info("SELFTEST {s} reset expected", .{test_name});
+    usj.logger.flush(hal.time.deadline_from(hal.time.get_time_since_boot(), .from_ms(150))) catch {
+        // Keep the reset or sleep test bounded with no host reading.
+    };
     const start = sleep.rtc_ticks();
     marker[2] = @truncate(start);
     marker[3] = @truncate(config.timer_ticks.?);
     marker[0] = tag;
     marker[1] = ~tag;
     asm volatile ("fence iorw, iorw" ::: .{ .memory = true });
-    std.log.info("SELFTEST {s} reset expected", .{test_name});
     // Disconnect requires interrupts masked from begin() through finish().
     const usb_cs = microzig.interrupt.enter_critical_section();
     const usb = usj.Disconnect.begin(.{ .attachment = attachment });

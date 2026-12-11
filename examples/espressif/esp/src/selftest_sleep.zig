@@ -395,6 +395,9 @@ fn arm_watchdog(ticks_per_second: u32, force_download: bool) void {
     RTC.WDTWPROTECT.write(.{ .WDT_WKEY = 0x50d83aa1 });
     RTC.WDTCONFIG0.modify(.{ .WDT_PAUSE_IN_SLP = 0, .WDT_CHIP_RESET_EN = 0 });
     RTC.WDTWPROTECT.write(.{ .WDT_WKEY = 0 });
+    hal.usb_serial_jtag.logger.flush(hal.time.deadline_from(hal.time.get_time_since_boot(), .from_ms(150))) catch {
+        // Keep the reset or sleep test bounded with no host reading.
+    };
     hal.wdt.Rtc.configure(.{
         .{ .timeout = @max(1, ticks_per_second * 3 >> shift), .action = .reset_core },
         .{ .timeout = ticks_per_second * 2, .action = .reset_core },
@@ -554,6 +557,9 @@ pub fn main() void {
             slow_hz,                                                              RTC.WDTCONFIG0.raw, RTC.WDTCONFIG1.raw, RTC.WDTCONFIG2.raw,
             microzig.chip.peripherals.EFUSE.RD_REPEAT_DATA1.read().WDT_DELAY_SEL,
         });
+        hal.usb_serial_jtag.logger.flush(hal.time.deadline_from(hal.time.get_time_since_boot(), .from_ms(150))) catch {
+            // The armed watchdog still resets if the console is closed.
+        };
         report_delay(300);
         // Keep USB pads attached: C3 retains its connection through RWDT reset.
         // The TRM guarantees USJ is not affected by SRST (v1.4 §30.3.4).

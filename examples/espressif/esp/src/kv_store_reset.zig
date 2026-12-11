@@ -40,6 +40,9 @@ const Board = struct {
         // §12.2.2.2, C6 TRM v1.2 §15.2.2.2).
         const hold = @max(1, (slow_hz * delay_us / 1_000_000) >> hold_shift);
         if (hold > std.math.maxInt(u32)) return error.InvalidWatchdogHold;
+        hal.usb_serial_jtag.logger.flush(hal.time.deadline_from(hal.time.get_time_since_boot(), .from_ms(150))) catch {
+            // Keep the reset or sleep test bounded with no host reading.
+        };
         hal.wdt.Rtc.configure(cut_stages(@intCast(hold)));
     }
 

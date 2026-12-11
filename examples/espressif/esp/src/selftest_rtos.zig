@@ -99,14 +99,16 @@ fn send_interrupt(action: Wake) !void {
 }
 
 fn fail(comptime name: []const u8) noreturn {
-    // Stop dispatch and keep the scenario's stack and arena live. The USB
-    // logger needs an unmasked caller to flush any buffered boot output.
+    // Stop dispatch and keep the scenario's stack and arena live. Leave
+    // USB service available until the failure report has drained.
     microzig.interrupt.disable_interrupts();
     irq.disable(.interrupt31);
     irq.disable(.interrupt1);
     microzig.interrupt.enable_interrupts();
     std.log.info("SELFTEST rtos {s}: FAIL", .{name});
     std.log.info("SELFTEST rtos: DONE fail=1", .{});
+    const deadline = hal.time.deadline_from(hal.time.get_time_since_boot(), .from_ms(150));
+    hal.usb_serial_jtag.logger.flush(deadline) catch {};
     microzig.interrupt.disable_interrupts();
     while (true) asm volatile ("wfi");
 }

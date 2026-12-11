@@ -36,6 +36,9 @@ fn run() !void {
             lp.acknowledge(&token) != error.BootDrainFailed or
             lp.disable(&token) != error.BootDrainFailed)
             return error.OwnedAfterBootFailure;
+        hal.usb_serial_jtag.logger.flush(hal.time.deadline_from(hal.time.get_time_since_boot(), .from_ms(150))) catch {
+            // Keep the reset or sleep test bounded with no host reading.
+        };
         if (sleep.enter_light_sleep(.{ .timer_ticks = 512 }) != error.BootDrainFailed or
             sleep.enter_deep_sleep(.{ .timer_ticks = 512 }) != error.BootDrainFailed or
             sleep.enter_light_sleep(.{ .digital_gpio = .{ .pin = 10, .level = 1 } }) != error.BootDrainFailed or

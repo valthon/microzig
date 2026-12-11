@@ -211,6 +211,9 @@ fn watchdog_test(hz: u48, attachment: *usj.Attachment) noreturn {
     var result: Result = .{ .name = "rwdt_timer_fallback" };
     // No deliberate hang: the independent LP alarm wakes after 10 s if the
     // watchdog fails to reset at 3 s. XTAL remains powered in both PMU tables.
+    hal.usb_serial_jtag.logger.flush(hal.time.deadline_from(hal.time.get_time_since_boot(), .from_ms(150))) catch {
+        // Keep the reset or sleep test bounded with no host reading.
+    };
     _ = sleep.enter_light_sleep(.{
         .timer_ticks = hz * 10,
         .bench_recovery = true,
@@ -289,6 +292,9 @@ fn deep_test() noreturn {
     const hz = ticks_per_second();
     if (hz == 0) report(&.{.{ .name = "slow_clock", .ok = false }});
     // This build is restricted to esp32_c6 image boot, never load_ram.
+    hal.usb_serial_jtag.logger.flush(hal.time.deadline_from(hal.time.get_time_since_boot(), .from_ms(150))) catch {
+        // Keep the reset or sleep test bounded with no host reading.
+    };
     sleep.enter_deep_sleep(.{ .bench_recovery = true, .timer_ticks = hz * 2, .usb_policy = .disconnect_and_reenumerate, .trace = trace }) catch |err| {
         retained[0] = 0;
         report(&.{.{ .name = "deep_sleep_entry", .err = err }});

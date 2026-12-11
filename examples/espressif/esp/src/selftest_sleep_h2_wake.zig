@@ -142,6 +142,7 @@ fn run() !void {
     try light_pin(periods, &attachment, true, 1, 0);
     try light_pin(periods, &attachment, true, 0, 1);
 
+    flush_logs();
     try drive(1);
     p.GPIO.STATUS_W1TS.write(.{ .STATUS_W1TS = foreign_bit });
     if (sleep.enter_light_sleep(.{
@@ -285,9 +286,16 @@ fn cancel_if_returned() bool {
     return false;
 }
 
+fn flush_logs() void {
+    usj.logger.flush(hal.time.deadline_from(hal.time.get_time_since_boot(), .from_ms(150))) catch {
+        // Keep the reset or sleep test bounded with no host reading.
+    };
+}
+
 fn warm_ext1(phase: Phase) !void {
     try drive(1);
     reset_on = if (phase == .ext1_selector) .selector else .hold;
+    flush_logs();
     _ = sleep.enter_light_sleep(.{
         .gpio = .{ .pin = pin, .level = 1 },
         .bench = .{ .ext1_checkpoint = &ext1_reset_hook, .before_request = &cancel_if_returned },
@@ -301,6 +309,7 @@ fn warm_ext1(phase: Phase) !void {
 fn deep_ext1(periods: Periods, attachment: *usj.Attachment) !void {
     try drive(1);
     std.log.info("SELFTEST {s} DEEP EXT1", .{test_name});
+    flush_logs();
     // Disconnect requires interrupts masked from begin() through finish().
     const usb_cs = microzig.interrupt.enter_critical_section();
     const usb = usj.Disconnect.begin(.{ .attachment = attachment });

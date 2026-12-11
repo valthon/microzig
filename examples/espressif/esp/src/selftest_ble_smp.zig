@@ -589,5 +589,8 @@ fn reset() noreturn {
     // The C6 and H2 ROM aliases are in their respective rom_functions.ld.
     // Software reset reloads the image after the NVS checkpoint.
     hal.rtos.sleep(.from_ms_at_least(200));
+    hal.usb_serial_jtag.logger.flush(hal.time.deadline_from(hal.time.get_time_since_boot(), .from_ms(150))) catch {
+        // Keep the reset or sleep test bounded with no host reading.
+    };
     esp_rom_software_reset_system();
 }
