@@ -1073,6 +1073,23 @@ event attribution and the relevant adverse bound for deadline checks.
 Air-to-air intervals use the observer's hardware timestamps directly.
 The observer reports the capture over USB CDC.
 
+The logger co-run brackets the local SFD latch without logger traffic on
+reference trials. It assumes that the delay from the air SFD to the local latch
+is the same for frames in a direction. Each interrupt-serviced logging trial
+needs a valid same-direction reference on either side. Adding the outward-rounded
+lower bound on signed air elapsed time to a reference's latch lower bound gives
+a lower bound on the logging trial's pending time. Subtract each pending-time
+bound from the logging service stamp and use the larger entry bound. The
+verdict checks each entry bound plus the clock guard against the allowance.
+A negative bound from either reference makes the run unqualified.
+The pair check compares consecutive valid references in each direction
+against one another. Logging trials never enter this check. The elapsed latch
+interval must overlap the elapsed air interval mapped through the rate band
+and widened by the clock guard. The pair's tolerance includes both latch
+bracket widths, the mapped rate-band width, and the guard. The direction
+reports the largest pair tolerance as `max_reference_tolerance_us`. An
+interval gap larger than the guard disqualifies the run.
+
 The turnaround tests qualify ACK preamble spacing and sweep the separate
 legacy Pending and enhanced Notify cutoffs. The peer request has a distinct
 DSN from the test board's trigger. Take the FCS end from the peer request.
