@@ -259,13 +259,13 @@ const air_frame_capacity = 96;
 const AirFrame = struct { us: u64, dsn: u8, fc: u16, source: u16, len: usize, fcs_ok: bool, cca_trial: bool };
 const AirReply = struct { probe: SyncProbe, stamps: [SyncProbe.copies]SyncProbe.ReplyStamps };
 
-fn report_air_capture(start: AirReply, finish: ?AirReply, frames: []const AirFrame, dropped: usize, faults: usize, reporter: anytype) void {
+fn report_air_capture(start: AirReply, finish: ?AirReply, frames: []const AirFrame, dropped: usize, faults: usize, hfxo_running: bool, reporter: anytype) void {
     start.probe.report(start.stamps, reporter);
     if (finish) |reply| reply.probe.report(reply.stamps, reporter);
     for (frames) |f| {
         reporter.check(suite, "air", true, "sfd_us={d} dsn={d} fc={x} src={d} mac_bytes={d} fcs_ok={} cca_trial={}", .{ f.us, f.dsn, f.fc, f.source, f.len, f.fcs_ok, f.cca_trial });
     }
-    reporter.check(suite, "air_observer", finish != null and frames.len != 0 and dropped == 0 and faults == 0, "nonce={d} complete={} frames={d} dropped={d} faults={d}", .{ start.probe.nonce, finish != null, frames.len, dropped, faults });
+    reporter.check(suite, "air_observer", finish != null and frames.len != 0 and dropped == 0 and faults == 0 and hfxo_running, "nonce={d} complete={} frames={d} dropped={d} faults={d} hfxo_running={}", .{ start.probe.nonce, finish != null, frames.len, dropped, faults, hfxo_running });
 }
 
 test "a maximum-width full air capture fits its verdict and nonce in the USB report" {
@@ -299,11 +299,16 @@ test "a maximum-width full air capture fits its verdict and nonce in the USB rep
         .fcs_ok = false,
         .cca_trial = false,
     });
-    report_air_capture(reply, reply, &frames, 0, 0, &reporter);
+    report_air_capture(reply, reply, &frames, 0, 0, true, &reporter);
     try std.testing.expect(!reporter.failed);
-    try std.testing.expect(std.mem.endsWith(u8, reporter.writer.buffered(), "SELFTEST ieee802154 air_observer: PASS nonce=4294967295 complete=true frames=96 dropped=0 faults=0\r\n"));
+    try std.testing.expect(std.mem.endsWith(u8, reporter.writer.buffered(), "SELFTEST ieee802154 air_observer: PASS nonce=4294967295 complete=true frames=96 dropped=0 faults=0 hfxo_running=true\r\n"));
     // Allow for the harness's DONE line and any teardown diagnostics.
     try std.testing.expect(reporter.writer.end + 512 <= buffer.len);
+
+    reporter.writer = .fixed(&buffer);
+    report_air_capture(reply, reply, &frames, 0, 0, false, &reporter);
+    try std.testing.expect(!reporter.failed);
+    try std.testing.expect(std.mem.endsWith(u8, reporter.writer.buffered(), "SELFTEST ieee802154 air_observer: FAIL nonce=4294967295 complete=true frames=96 dropped=0 faults=0 hfxo_running=false\r\n"));
 }
 
 fn observe_air(radio: Radio, start: SyncProbe) !noreturn {
@@ -357,7 +362,10 @@ fn observe_air(radio: Radio, start: SyncProbe) !noreturn {
             else => {},
         }
     }
-    report_air_capture(.{ .probe = start, .stamps = start_reply }, finish, frames[0..count], dropped, faults, harness);
+    // nRF52840 Product Specification, CLOCK > HFCLK controller > HFCLKSTAT.
+    const hfclk = microzig.chip.peripherals.CLOCK.HFCLKSTAT.read();
+    const hfxo_running = hfclk.SRC == .Xtal and hfclk.STATE == .Running;
+    report_air_capture(.{ .probe = start, .stamps = start_reply }, finish, frames[0..count], dropped, faults, hfxo_running, harness);
     try sleep_when_ready(radio);
     try deinit_when_ready(radio);
     harness.finish(suite);

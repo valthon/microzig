@@ -1046,15 +1046,32 @@ before sending the successor. Require a matching ACK on a fresh arm. A clean
 `no_ack` gets one logged retry with a fresh DSN and arm. A matching retry ACK
 passes the successor check and is counted on the sweep line.
 
-The nRF52840 IEEE 802.15.4 self-test starts an air capture on the nonce-bearing
-start probe. At the start and end, the ESP sends a request and the nRF sends
-six numbered reply and timestamp-follow-up pairs. The ESP listens for the
-whole burst, selects the tightest complete pair with the matching nonce and
-DSN, and bounds the clock translation from its pre-command time and reply
-SFD service time. C6 RX_RESTART or a missing frame can erase a pair without
-invalidating the exchange. Bounds interpolate across the observed short trial,
-assuming constant relative clock rate. Air-to-air intervals use the nRF's
-hardware timestamps directly. The observer reports the capture over USB CDC.
+The observer starts an air capture on the nonce-bearing opening probe. Each
+exchange sends a burst of numbered replies and timestamp follow-ups. The test
+radio selects the tightest complete pair with the matching nonce and DSN.
+A missed frame can erase a pair without invalidating the exchange.
+
+The request's pre-command stamp bounds its air SFD from below and the reply's
+IRQ service stamp bounds its air SFD from above. Over the short trial the
+conversion assumes a constant relative clock rate. The gap from opening
+service to closing launch bounds that rate from below. Each launch and later
+reply service bound it from above. The conversion intersects the causal interval
+with the ratio of the opposing crystal limits and rejects an empty
+intersection. Both timestamp clocks use the crystals that reference their
+carriers. Use the O-QPSK transmit centre-frequency tolerance in IEEE Std
+802.15.4-2011 §10.3.9. The request launch stamps and observer request SFDs
+provide a separate rate check against the crystal band widened by the measured
+command bracket and timestamp guard over the reference span. The observer
+reports whether HFCLKSTAT still showed a running crystal at capture end and
+requires it for capture qualification.
+
+The conversion projects both exchanges using the intersected interval and
+rounds outwards. Differences in launch or IRQ service delay can widen the causal
+interval. The crystal band constrains rate and leaves launch and service
+uncertainty in the offset bounds. Use overlap with the local timing window for
+event attribution and the relevant adverse bound for deadline checks.
+Air-to-air intervals use the observer's hardware timestamps directly.
+The observer reports the capture over USB CDC.
 
 The turnaround tests qualify ACK preamble spacing and sweep the separate
 legacy Pending and enhanced Notify cutoffs. The peer request has a distinct
@@ -1083,8 +1100,10 @@ masked latch with service from slot 29 against the entry allowance.
 It abandons and rearms a candidate after a recoverable abort before SFD,
 during frame completion, or when a successor frame is delivered instead.
 It verifies that a higher-priority ISR actually delayed loaded samples,
-requires the mapped SFD to overlap the latch bracket, and records
-post-load IRQ entry separately. The longest mask and competing ISR
+requires the mapped SFD interval to overlap the latch bracket with its
+visibility allowance, and records post-load IRQ entry from the local mask
+release and attributed same-arm service stamp. With no attributable stock
+service stamp, the bench reports no stock entry. The longest mask and competing ISR
 combinations can exhaust the entry allowance before the radio ISR can run.
 Trials with a measured service interval on the bracketed arm report stress
 when the entire fixture interval exceeds the allowance. A fixture interval

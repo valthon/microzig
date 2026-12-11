@@ -1025,7 +1025,7 @@ fn turnaround(suite: []const u8, radio: Interface, device: *Driver) !void {
     dump_trace(suite, device.bench());
     try radio.sleep();
     const reference_end = try exchange_air_clock(radio, device, air_finish_dsn, nonce);
-    const air = try AirClock.init(reference_start, reference_end);
+    const air = try init_air_clock(suite, reference_start, reference_end);
     try require_observer_capture(suite, nonce);
     try check_ack_setup_cutoff(suite, air, "legacy_pending", &probes[0]);
     try check_ack_setup_cutoff(suite, air, "enhanced_notify", &probes[1]);
@@ -1096,7 +1096,7 @@ fn check_peer_ack_air(suite: []const u8, case: []const u8, air: AirClock, dsn: u
     const request_sfd = air.map(observed.request_sfd) orelse return error.AirReferenceRange;
     const turnaround_us = observed.ack_start_from_request_end() orelse 0;
     check(suite, case, matched and observed.ack_bytes == expected and tx_sfd != null and
-        request_sfd.lower <= tx_sfd.? + 1 and tx_sfd.? <= request_sfd.upper + 64 and
+        request_sfd.service_possible(tx_sfd.?, 1, 64) and
         turnaround_us >= 190 and turnaround_us <= 208, "dsn={d} ack_mac_bytes={d} matched={} air_turnaround_us={d}", .{ dsn, observed.ack_bytes, matched, turnaround_us });
 }
 
@@ -1166,7 +1166,7 @@ fn check_ack_setup_cutoff(suite: []const u8, air: AirClock, case: []const u8, sa
             missing = true;
             continue;
         }
-        if (write.rx_done_us + 1 < fcs.?.lower or write.rx_done_us > fcs.?.upper + 64 or preamble_nrf <= fcs_nrf)
+        if (!fcs.?.service_possible(write.rx_done_us, 1, 64) or preamble_nrf <= fcs_nrf)
             return error.AirReferenceRange;
         const interval = preamble_nrf -| fcs_nrf;
         // The C6 air capture shows 199–200 µs at zero injected delay.
@@ -1338,7 +1338,7 @@ fn ramp(suite: []const u8, radio: Interface, device: *Driver, quiet: bool) !void
     const bytes = frame(1, 3, 0x42, false, .{ 'R', 'P' });
     const tx = try send(radio, &bytes, false);
     const reference_end = try exchange_air_clock(radio, device, air_finish_dsn, nonce);
-    const air = try AirClock.init(reference_start, reference_end);
+    const air = try init_air_clock(suite, reference_start, reference_end);
     try require_observer_capture(suite, nonce);
     std.log.info("OBSERVE {s} tx_ramp enter nRF SFD for test DSN 66", .{suite});
     const stamp = read_decimal(120_000_000, null) orelse return error.AirEvidenceMissing;
@@ -1359,7 +1359,7 @@ fn ramp(suite: []const u8, radio: Interface, device: *Driver, quiet: bool) !void
         const sample = observed[dsn].?;
         const translated = air.map(nrf) orelse return error.AirReferenceRange;
         const preamble = translated.lower -| 160;
-        check(suite, "initial_rx_ready", sample.start <= preamble and sample.sfd >= translated.lower and sample.sfd <= translated.upper + 64, "initial_arm={d} received_arm={d} dsn={d} rx_command_us={d} preamble_lower_us={d}", .{ early.arm, sample.arm, dsn, sample.start, preamble });
+        check(suite, "initial_rx_ready", sample.start <= preamble and translated.service_possible(sample.sfd, 0, 64), "initial_arm={d} received_arm={d} dsn={d} rx_command_us={d} preamble_lower_us={d}", .{ early.arm, sample.arm, dsn, sample.start, preamble });
     } else std.log.info("SELFTEST {s} initial_rx_ready UNQUALIFIED arm={d} first_peer_dsn=missing", .{ suite, early.arm });
 
     for (pair_kinds, &minimum_spacing) |kind, *minimum| {
@@ -1375,8 +1375,8 @@ fn ramp(suite: []const u8, radio: Interface, device: *Driver, quiet: bool) !void
             if (terminal == 0 or preamble == 0) continue;
             const terminal_air = air.map(terminal) orelse continue;
             const preamble_air = air.map(preamble) orelse continue;
-            const attributed = predecessor.terminal >= terminal_air.lower and predecessor.terminal <= terminal_air.upper + 64 and
-                successor.sfd >= preamble_air.lower + 160 and successor.sfd <= preamble_air.upper + 160 + 64 and
+            const attributed = terminal_air.service_possible(predecessor.terminal, 0, 64) and
+                successor.sfd >= 160 and preamble_air.service_possible(successor.sfd - 160, 0, 64) and
                 successor.start >= predecessor.terminal and successor.start <= preamble_air.lower;
             timing_verdict.RearmPair.consider(&best, .{
                 .successor_dsn = second,
@@ -1492,7 +1492,7 @@ fn cca_ed(suite: []const u8, radio: Interface, device: *Driver) !void {
     const peak_time = peak_scan.duration();
     while (radio.now_us() < ed_quiet_again) pause_ms(1);
     const air_end = try exchange_air_clock(radio, device, air_finish_dsn, nonce);
-    const air = try AirClock.init(air_start, air_end);
+    const air = try init_air_clock(suite, air_start, air_end);
     try require_observer_capture(suite, nonce);
     log_scan_window("quiet", quiet);
     const bursts = try check_scan_bursts(suite, peak_scan, gap_scan, air);
@@ -1555,7 +1555,7 @@ fn cca_ed(suite: []const u8, radio: Interface, device: *Driver) !void {
     }
     while (radio.now_us() < quiet_again) pause_ms(1);
     const cca_air_end = try exchange_air_clock(radio, device, air_finish_dsn, cca_nonce);
-    const cca_air = try AirClock.init(cca_air_start, cca_air_end);
+    const cca_air = try init_air_clock(suite, cca_air_start, cca_air_end);
     try require_observer_capture(suite, cca_nonce);
     try check_occupied_cca(suite, &occupied, cca_air);
     try check_chained_cca(suite, &trials, cca_air);
@@ -1830,7 +1830,7 @@ fn check_chained_cca(suite: []const u8, trials: []const CcaTrial, air: AirClock)
                 arm.transition.lower >= arm.launch_upper + 128 and arm.transition.upper >= arm.transition.lower and
                 arm.slot != null and arm.launch_upper >= arm.slot.? and handoff.? <= 320;
             const air_valid = switch (outcome) {
-                .clear => if (mapped_sfd) |air_sfd| air_sfd.lower <= arm.transition.upper + 1 and air_sfd.upper >= arm.transition.lower else false,
+                .clear => if (mapped_sfd) |air_sfd| air_sfd.overlaps(.{ .lower = arm.transition.lower, .upper = arm.transition.upper +| 1 }) else false,
                 .busy => if (mapped_sfd) |air_sfd| air_sfd.lower > arm.transition.upper else matches == 0,
                 .unknown => false,
             };
@@ -2097,15 +2097,8 @@ fn watch_rx(suite: []const u8, radio: Interface, device: *Driver, ack: bool) !vo
     try radio.enable();
 }
 
-// See nRF selftest/ieee802154.zig for the AS/AR/AT exchange. The nRF
-// timestamps both SFDs with its own hardware. ESP's pre-command time is
-// a lower bound, and its RX service time is an upper bound.
-const AirReference = struct {
-    nrf_rx: u64,
-    nrf_tx: u64,
-    local_before_tx: u64,
-    local_rx_service: u64,
-};
+const AirReference = timing_verdict.AirReference;
+const AirClock = timing_verdict.AirClock;
 
 fn exchange_air_clock(radio: Interface, device: *Driver, dsn: u8, nonce: u32) !AirReference {
     const capture = device.bench();
@@ -2120,11 +2113,20 @@ fn exchange_air_clock(radio: Interface, device: *Driver, dsn: u8, nonce: u32) !A
     const before_submission = radio.now_us();
     const sent = try send(radio, &request, false);
     const tx_returned = radio.now_us();
-    const local_before_tx = for (capture.trace()[trace_index..]) |entry| {
-        if (entry.point == .tx_before_launch) break entry.us;
-    } else before_submission;
     var miss: AirMiss = .{ .dsn = dsn, .nonce = nonce, .state_at_limit = radio.state(), .tx_status = sent.status, .tx_us = tx_returned - before_submission };
     if (sent.status != .sent) return miss.report("as_not_sent");
+    const local_before_tx, const tx_command_span_us = blk: {
+        const cs = microzig.interrupt.enter_critical_section();
+        defer cs.leave();
+        const trace = capture.trace()[trace_index..];
+        const before = for (trace) |entry| {
+            if (entry.point == .tx_before_launch) break entry;
+        } else return error.AirReferenceRange;
+        const after = for (trace) |entry| {
+            if (entry.point == .tx_launch and entry.arm == before.arm and entry.us >= before.us) break entry.us;
+        } else return error.AirReferenceRange;
+        break :blk .{ before.us, after - before.us };
+    };
     try radio.receive(channel);
     miss.rx_armed_us = radio.now_us() - tx_returned;
     miss.state_after_arm = radio.state();
@@ -2168,15 +2170,21 @@ fn exchange_air_clock(radio: Interface, device: *Driver, dsn: u8, nonce: u32) !A
             if (width < best_width) {
                 best_width = width;
                 best_copy = copy;
-                best = .{ .nrf_rx = nrf_rx, .nrf_tx = nrf_tx, .local_before_tx = local_before_tx, .local_rx_service = service };
+                best = .{
+                    .nrf_rx = nrf_rx,
+                    .nrf_tx = nrf_tx,
+                    .local_before_tx = local_before_tx,
+                    .local_rx_service = service,
+                    .tx_command_span_us = tx_command_span_us,
+                };
             }
         }
     }
     if (best) |reference| {
         try radio.sleep();
         while (poll_with_fault_log(radio)) |pending| if (pending == .fault) return error.HardwareFault;
-        std.log.info("AIR_REFERENCE dsn={d} nonce={d} esp_before_tx={d} nrf_rx_sfd={d} nrf_tx_sfd={d} esp_rx_service={d} copy={d}", .{
-            dsn, nonce, local_before_tx, reference.nrf_rx, reference.nrf_tx, reference.local_rx_service, best_copy,
+        std.log.info("AIR_REFERENCE dsn={d} nonce={d} esp_before_tx={d} nrf_rx_sfd={d} nrf_tx_sfd={d} esp_rx_service={d} copy={d} tx_command_span_us={d}", .{
+            dsn, nonce, local_before_tx, reference.nrf_rx, reference.nrf_tx, reference.local_rx_service, best_copy, tx_command_span_us,
         });
         return reference;
     }
@@ -2231,31 +2239,11 @@ const AirMiss = struct {
     }
 };
 
-const AirClock = struct {
-    start: AirReference,
-    finish: AirReference,
-
-    fn init(start: AirReference, finish: AirReference) !AirClock {
-        if (finish.nrf_rx <= start.nrf_tx or finish.nrf_tx <= finish.nrf_rx or
-            finish.local_before_tx <= start.local_rx_service or
-            finish.local_rx_service - start.local_before_tx > 10_000_000 or
-            finish.nrf_tx - start.nrf_rx > 10_000_000)
-            return error.AirReferenceRange;
-        return .{ .start = start, .finish = finish };
-    }
-
-    // Interpolate the two causality bounds separately over a short trial
-    // at constant relative clock rate. This does not assume symmetric delay.
-    fn map(self: AirClock, stamp: u64) ?Interval {
-        if (stamp < self.start.nrf_tx or stamp > self.finish.nrf_rx) return null;
-        const lower = self.start.local_before_tx + (stamp - self.start.nrf_rx) *
-            (self.finish.local_before_tx - self.start.local_before_tx) / (self.finish.nrf_rx - self.start.nrf_rx);
-        const upper = self.start.local_rx_service + (stamp - self.start.nrf_tx) *
-            (self.finish.local_rx_service - self.start.local_rx_service) / (self.finish.nrf_tx - self.start.nrf_tx) + 2;
-        if (upper < lower) return null;
-        return .{ .lower = lower, .upper = upper };
-    }
-};
+fn init_air_clock(suite: []const u8, start: AirReference, finish: AirReference) !AirClock {
+    const air = try AirClock.init(start, finish);
+    std.log.info("AIR_CLOCK {s} service_minus_tx_rate_ppb={d}", .{ suite, air.service_rate_disagreement_ppb() });
+    return air;
+}
 
 const air_start_dsn = 0xf0;
 const air_finish_dsn = 0xf1;
@@ -2263,8 +2251,9 @@ const observer_timeout = 120_000_000;
 
 fn require_observer_capture(suite: []const u8, nonce: u32) !void {
     std.log.info("OBSERVE {s} enter nonce from a PASS air_observer report", .{suite});
-    if ((read_decimal(observer_timeout, null) orelse return error.AirEvidenceMissing) != nonce)
-        return error.AirReferenceMissing;
+    // The observer only issues PASS when its crystal was running at capture end.
+    if ((read_decimal(observer_timeout, null) orelse return error.AirReferenceRange) != nonce)
+        return error.AirReferenceRange;
 }
 
 const SfdObservation = struct {
@@ -2323,7 +2312,7 @@ fn sfd(suite: []const u8, radio: Interface, device: *Driver) !void {
     }
     check(suite, "sfd_trace", trace_ok, "trials={d}", .{samples.len});
     const finish = try exchange_air_clock(radio, device, air_finish_dsn, nonce);
-    const air_clock = try AirClock.init(start, finish);
+    const air_clock = try init_air_clock(suite, start, finish);
     try require_observer_capture(suite, nonce);
     for (samples) |sample| {
         const bracket = sample.bracket;
@@ -2341,7 +2330,7 @@ fn sfd(suite: []const u8, radio: Interface, device: *Driver) !void {
             load.upper >= load.lower + load_us else true;
         const setup_valid = load_ok and bracket.mask_end_us >= bracket.upper_us + sample.width;
         const setup = Interval{ .lower = load_end -| bracket.upper_us, .upper = load_end -| bracket.lower_us };
-        const attributed = if (air) |mapped| mapped.upper >= bracket.lower_us and mapped.lower <= bracket.upper_us + 2 else false;
+        const attributed = if (air) |mapped| mapped.overlaps(.{ .lower = bracket.lower_us, .upper = bracket.upper_us +| 2 }) else false;
         const service: ?u64 = if (sample.service_us) |stamp|
             if (sample.same_arm and stamp >= load_end) stamp else null
         else
@@ -2352,9 +2341,9 @@ fn sfd(suite: []const u8, radio: Interface, device: *Driver) !void {
             null;
         const verdict = timing_verdict.sfd(setup, latch_lag, setup_valid, attributed, sample.acked, air_acks);
         std.log.info("SELFTEST {s} sfd_service {t} dir={s} dsn={d} arm={d} hold_us={d} load_us={d}..{d} setup_us={d}..{d} post_load_entry_us={?d} latch_to_service_us={?d}..{?d} air_sfd_us={?d}..{?d} service_us={?d} attributed={} acked={} air_acks={d}", .{
-            suite,                                     verdict,                                   direction,                                sample.dsn,        bracket.arm,                                      sample.width,
-            if (sample.load) |load| load.lower else 0, if (sample.load) |load| load.upper else 0, setup.lower,                              setup.upper,       if (service) |stamp| stamp -| load_end else null, if (latch_lag) |lag| lag.lower else null,
-            if (latch_lag) |lag| lag.upper else null,  if (air) |mapped| mapped.lower else null,  if (air) |mapped| mapped.upper else null, sample.service_us, attributed,                                       sample.acked,
+            suite,                                     verdict,                                   direction,                                sample.dsn,        bracket.arm,                                                                                          sample.width,
+            if (sample.load) |load| load.lower else 0, if (sample.load) |load| load.upper else 0, setup.lower,                              setup.upper,       if (attributed and sample.load == null) (if (service) |stamp| stamp -| load_end else null) else null, if (latch_lag) |lag| lag.lower else null,
+            if (latch_lag) |lag| lag.upper else null,  if (air) |mapped| mapped.lower else null,  if (air) |mapped| mapped.upper else null, sample.service_us, attributed,                                                                                           sample.acked,
             air_acks,
         });
     }
