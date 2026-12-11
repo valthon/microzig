@@ -236,6 +236,7 @@ pub const Mac = struct {
             .rx_reason = self.rx_reason,
             .tx_reason = self.tx_reason,
             .rx_owned = guard_rx orelse self.rx_active,
+            .rx_receiving = self.rx_active,
             .rx_dma_finished = self.rx_finished,
             .peer_dma_finished = self.peer_finished,
             .peer_active = peer_active,
@@ -302,7 +303,8 @@ pub const Mac = struct {
                     self.waiting_for_retirement = !self.reset_verified;
                     self.latched = .{};
                 },
-                .stop => {
+                .stop => |stop| {
+                    if (stop.issued_at) |issued_at| issued_at.* = self.clock();
                     if (self.stop_progress != .idle) self.read_while_stopping = true;
                     self.stop_progress = .issued;
                     self.waiting_for_retirement = true;
@@ -473,7 +475,7 @@ pub const Mac = struct {
                 },
                 .credits = reservation.credits,
             } },
-            .stop => |stop| .{ .stop = switch (stop) {
+            .stop => |stop| .{ .stop = switch (stop.producer) {
                 inline else => |command| @field(ref.Stop, @tagName(command)),
             } },
             .publish_result => |result| .{ .publish_result = result },
@@ -696,6 +698,10 @@ pub const Mac = struct {
                     switch (latch.latch) {
                         .rx_abort => {
                             self.rx_reason = latch.reason;
+                            switch (latch.reason) {
+                                2...6, 8, 9 => self.rx_active = false,
+                                else => {},
+                            }
                             if (latch.reason == 16 or latch.reason == 18) {
                                 if (self.ack_count != 0 and self.acks[self.ack_count - 1].arm == self.arm)
                                     self.acks[self.ack_count - 1].lost = true;

@@ -22,6 +22,8 @@ pub const radio_test = struct {
 
 const radio = @import("hal-under-test").radio;
 const radio_options = @import("test-radio-options");
+pub const pair_lifecycle_fixture = @hasDecl(radio_options, "pair_lifecycle_fixture") and radio_options.pair_lifecycle_fixture;
+pub const portable_phy_test = if (@hasDecl(radio_options, "portable_phy")) radio_options.portable_phy else false;
 
 // The host application has a configured listener. Individual probes can
 // temporarily replace it without changing the HAL's dispatch path.
@@ -35,9 +37,19 @@ fn on_wifi_event(event: radio.wifi.Event) void {
     wifi_listener(event);
 }
 
+pub var observed_wifi_packets: usize = 0;
+
+fn on_wifi_rx(comptime _: radio.wifi.Interface, _: []const u8) void {
+    observed_wifi_packets += 1;
+}
+
+fn on_wifi_tx(_: radio.wifi.Interface, _: []const u8, _: bool) void {
+    observed_wifi_packets += 1;
+}
+
 pub const options = .{ .hal = .{
     .radio = .{
-        .wifi = radio.wifi.Options{ .on_event = on_wifi_event },
+        .wifi = radio.wifi.Options{ .on_event = on_wifi_event, .on_packet_received = on_wifi_rx, .on_packet_transmitted = on_wifi_tx },
         .radios = radio.Radios{ .wifi = radio_options.wifi, .ble = radio_options.coex, .ieee802154 = radio_options.coex },
     },
     .rtos = .{

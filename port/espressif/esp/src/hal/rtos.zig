@@ -70,8 +70,11 @@ inline fn set_dispatch_pending(pending: bool) void {
     }
 }
 
+const paired_radio = @import("radio/radios.zig").ieee802154_coex_selected;
+
 noinline fn fail(comptime message: []const u8) noreturn {
     @branchHint(.cold);
+    if (comptime paired_radio) @import("radio/coex_fatal.zig").panic(message);
     @panic(message);
 }
 
@@ -112,12 +115,18 @@ pub const Options = struct {
     ready_queue_force_no_buckets: bool = false,
 };
 
-pub const Priority = enum(@Int(.unsigned, rtos_options.priority_bits)) {
+const portable_phy = if (host_test) @hasDecl(microzig, "portable_phy_test") and microzig.portable_phy_test else @hasDecl(microzig, "hal") and @hasDecl(microzig.hal, "Portable") and microzig.hal.Portable;
+const cache_off = @import("rtos_cache_off.zig").cache_off;
+
+pub const Priority = enum(@Int(.unsigned, if (portable_phy) @as(u6, rtos_options.priority_bits) + 1 else rtos_options.priority_bits)) {
     idle = 0,
     lowest = 1,
     _,
 
-    pub const highest: @This() = @fromBackingInt(std.math.maxInt(@typeInfo(@This()).@"enum".tag_type));
+    pub const highest: @This() = @fromBackingInt(std.math.maxInt(if (portable_phy)
+        @Int(.unsigned, rtos_options.priority_bits)
+    else
+        @typeInfo(@This()).@"enum".tag_type));
 };
 
 const ready_queue_use_buckets = !rtos_options.ready_queue_force_no_buckets and @bitSizeOf(@typeInfo(Priority).@"enum".tag_type) <= 5;
@@ -295,6 +304,11 @@ pub const TestScheduler = struct {
         return .{ .previous = previous };
     }
 
+    pub fn timer_ticks() u52 {
+        comptime assert(host_test);
+        return counter;
+    }
+
     pub fn tick() void {
         tick_at(rtos_state.last_tick_target +% alarm_period);
     }
@@ -394,7 +408,14 @@ pub fn spawn(
 ) !*Task {
     require_task_context();
     assert(options.priority != .idle);
+    if (comptime portable_phy) require_application_priority(options.priority);
     const task = try task_prepare.prepare_task(gpa, function, args, options);
+    if (comptime paired_radio or portable_phy) {
+        start_prepared(task);
+        return task;
+    }
+
+    // Keep publication in the ordinary spawn path.
     const enabled = interrupts_enabled();
     const cs = enter_critical_section();
     defer cs.leave();
@@ -404,6 +425,20 @@ pub fn spawn(
     reschedule_if_needed(hptw, enabled);
 
     return task;
+}
+
+/// Publish a task previously allocated with task_prepare.
+pub fn start_prepared(task: *Task) linksection(".ram_text") void {
+    require_task_context();
+    assert(task.state == .none and task.priority != .idle);
+    if (comptime portable_phy) require_application_priority(task.priority);
+    const enabled = interrupts_enabled();
+    const cs = enter_critical_section();
+    defer cs.leave();
+
+    var hptw = false;
+    make_ready(task, &hptw);
+    reschedule_if_needed(hptw, enabled);
 }
 
 /// Wait for a task to finish and free its memory. The allocator must be the
@@ -533,6 +568,7 @@ pub fn make_ready(task: *Task, hptw: *bool) linksection(".ram_text") void {
 }
 
 pub fn change_priority(task: *Task, new_priority: Priority) void {
+    if (comptime portable_phy) require_application_priority(new_priority);
     const enabled = interrupts_enabled();
     const cs = enter_critical_section();
     defer cs.leave();
@@ -578,6 +614,10 @@ fn wait_cycle_entry(start: *Task) linksection(".ram_text") ?*Task {
 
 fn inherited_priority(task: *const Task, excluding: ?*const Task) linksection(".ram_text") Priority {
     var priority = task.base_priority orelse task.priority;
+    if (comptime priority_floor_enabled) if (priority_floor) |floor| {
+        if (floor.task == task)
+            priority = @fromBackingInt(@max(@backingInt(priority), @backingInt(floor.minimum)));
+    };
     var held = task.owned_mutexes;
     while (held) |mutex| : (held = mutex.next_owned) {
         if (mutex.wait_queue.first_priority(excluding)) |donation| {
@@ -655,14 +695,21 @@ pub inline fn reschedule_if_needed(needed: bool, enabled: bool) void {
 
 /// Acquire either kind of mutex inside a critical section.
 pub fn acquire_mutex(mutex: *MutexState, timeout: ResolvedTimeout, enabled: bool) linksection(".ram_text") TimeoutError!void {
+    return acquire_mutex_before(mutex, timeout, enabled, {});
+}
+
+inline fn acquire_mutex_before(mutex: *MutexState, timeout: ResolvedTimeout, enabled: bool, cutoff: anytype) TimeoutError!void {
     require_task_context();
     assert_in_cs();
     const caller = get_current_task();
-    var remaining = timeout.remaining();
+    var remaining = if (@TypeOf(cutoff) == void) timeout.remaining() else wait_budget(timeout, cutoff, mutex.owner == null);
+    if (@TypeOf(cutoff) != void and mutex.owner == null) {
+        _ = try cutoff.remaining_ticks();
+    }
     while (mutex.owner != null) {
         if (remaining == .expired) return error.Timeout;
         mutex.wait_queue.wait_on(remaining, mutex, 1);
-        remaining = timeout.remaining();
+        remaining = if (@TypeOf(cutoff) == void) timeout.remaining() else wait_budget(timeout, cutoff, mutex.owner == null);
         if (remaining == .expired) {
             if (mutex.owner == null) {
                 var hptw = false;
@@ -714,6 +761,13 @@ pub inline fn yield_from_cs(action: YieldAction) void {
     require_task_context();
     if (host_test) return TestScheduler.switch_tasks(action);
     if (host_scheduler) fail("host RTOS cannot switch stacks");
+    if (comptime portable_phy) {
+        // Only the cache owner can restore flash.
+        if (cache_off()) {
+            if (action != .reschedule) @trap();
+            return;
+        }
+    }
     const current_task, const next_task = yield_inner(action);
     context_switch(&current_task.context, &next_task.context);
 }
@@ -1023,6 +1077,11 @@ fn interrupt_handler_c(context: *Context) linksection(".ram_vectors") callconv(.
 fn dispatch_from_interrupt(context: *Context, tick_serviced: bool) linksection(".ram_text") void {
     assert_in_cs();
     const current_task = rtos_state.current_task;
+
+    // Service the tick while flash is inaccessible and leave ready tasks queued.
+    if (comptime portable_phy and !host_test) {
+        if (cache_off()) return;
+    }
 
     // if there is a higher priority task ready switch to it
     var strictly_higher = true;
@@ -1698,12 +1757,16 @@ pub const Semaphore = struct {
     }
 
     fn take_resolved(sem: *Semaphore, resolved_timeout: ResolvedTimeout, enabled: bool, comptime allow_immediate: bool) linksection(".ram_text") TimeoutError!void {
-        var remaining = resolved_timeout.remaining();
+        return sem.take_resolved_before(resolved_timeout, enabled, allow_immediate, {});
+    }
+
+    inline fn take_resolved_before(sem: *Semaphore, resolved_timeout: ResolvedTimeout, enabled: bool, comptime allow_immediate: bool, cutoff: anytype) TimeoutError!void {
+        var remaining = if (@TypeOf(cutoff) == void) resolved_timeout.remaining() else wait_budget(resolved_timeout, cutoff, sem.current_value != 0);
         if (!allow_immediate and remaining == .expired) return error.Timeout;
         while (sem.current_value == 0) {
             if (remaining == .expired) return error.Timeout;
             sem.wait_queue.wait_on(remaining, null, 1);
-            remaining = resolved_timeout.remaining();
+            remaining = if (@TypeOf(cutoff) == void) resolved_timeout.remaining() else wait_budget(resolved_timeout, cutoff, sem.current_value != 0);
             if (remaining == .expired) {
                 if (sem.current_value != 0) {
                     var hptw = false;
@@ -3290,8 +3353,7 @@ test "RTOS exact inheritance drops external donations from a mutex wait cycle" {
 }
 
 test "portable PHY exact inheritance keeps its reserved base through mutex handoff and release" {
-    const self = @This();
-    if (!host_test or !@hasDecl(self, "reserve_phy_priority")) return error.SkipZigTest;
+    if (!host_test or !portable_phy) return error.SkipZigTest;
     var owner = TestTasks.task(.lowest);
     var phy = TestTasks.task(.lowest);
     var other = TestTasks.task(.lowest);
@@ -3305,9 +3367,8 @@ test "portable PHY exact inheritance keeps its reserved base through mutex hando
     park_mutex_waiter(&first, &phy_waiter, .wait);
     park_mutex_waiter(&second, &other_waiter, .wait);
     change_priority(&other, TestTasks.middle);
-    @field(self, "reserve_phy_priority")(&phy);
-    const reserved: Priority = @fromBackingInt(@backingInt(Priority.highest) + 1);
-    try std.testing.expectEqual(reserved, owner.priority);
+    reserve_phy_priority(&phy);
+    try std.testing.expectEqual(phy_priority, owner.priority);
     {
         const cs = enter_critical_section();
         defer cs.leave();
@@ -3317,7 +3378,7 @@ test "portable PHY exact inheritance keeps its reserved base through mutex hando
     TestTasks.run(&phy);
     first.lock();
     first.unlock();
-    try std.testing.expectEqual(reserved, phy.priority);
+    try std.testing.expectEqual(phy_priority, phy.priority);
 }
 
 test "RTOS a mutex waiter's priority change updates the owner's inherited priority" {
@@ -4118,4 +4179,140 @@ test "RTOS task wakes pend dispatch until the outer critical section leaves" {
         try std.testing.expectEqual(&peer, get_current_task());
         try std.testing.expectEqual(peer.context, Dispatch.context);
     }
+}
+
+const phy_priority: Priority = @fromBackingInt(@backingInt(Priority.highest) + 1);
+
+// Inline: RAM-placed callers must reach the panic handler directly.
+inline fn require_application_priority(priority: Priority) void {
+    if (@backingInt(priority) > @backingInt(Priority.highest))
+        @panic("priority is reserved by the portable PHY scheduler");
+}
+
+pub fn reserve_phy_priority(task: *Task) void {
+    const cs = enter_critical_section();
+    defer cs.leave();
+    set_base_priority(task, phy_priority);
+    yield_from_isr();
+}
+
+const priority_floor_enabled = host_test or (radios.ble and paired_radio);
+var priority_floor: ?PriorityFloor = null;
+
+const PriorityFloor = struct {
+    task: *Task,
+    minimum: Priority,
+};
+
+/// The serialized radio lifecycle contributes a floor alongside the task's
+/// base and any donations from waiters on its mutexes.
+pub fn begin_lifecycle_priority_floor() void {
+    const cs = enter_critical_section();
+    defer cs.leave();
+    assert(priority_floor == null);
+    const task = get_current_task();
+    const minimum: Priority = @fromBackingInt(@backingInt(Priority.lowest) + @intFromBool(Priority.lowest != Priority.highest));
+    priority_floor = .{ .task = task, .minimum = minimum };
+    recompute_effective_priority(task);
+}
+
+pub fn end_lifecycle_priority_floor() void {
+    const cs = enter_critical_section();
+    defer cs.leave();
+    const floor = priority_floor.?;
+    assert(floor.task == get_current_task());
+    priority_floor = null;
+    recompute_effective_priority(floor.task);
+}
+
+test "a lifecycle priority floor preserves a mutex boost that arrives during restart" {
+    var owner: Task = .{ .context = undefined, .stack = &.{}, .priority = .lowest };
+    TestScheduler.init(&owner);
+    var mutex: Mutex = .{};
+    mutex.lock();
+    begin_lifecycle_priority_floor();
+    const minimum = owner.priority;
+    try std.testing.expect(@backingInt(minimum) > @backingInt(Priority.lowest));
+    var donor: Task = .{ .context = undefined, .stack = &.{}, .priority = Priority.highest };
+    var waiter: PriorityWaitQueue.Waiter = .{ .task = &donor };
+    {
+        const cs = enter_critical_section();
+        defer cs.leave();
+        park_mutex_waiter(&mutex, &waiter, .wait);
+    }
+    end_lifecycle_priority_floor();
+    try std.testing.expectEqual(Priority.highest, owner.priority);
+    begin_lifecycle_priority_floor();
+    {
+        const cs = enter_critical_section();
+        defer cs.leave();
+        var wake = false;
+        make_ready(&donor, &wake);
+    }
+    try std.testing.expectEqual(minimum, owner.priority);
+    end_lifecycle_priority_floor();
+    try std.testing.expectEqual(Priority.lowest, owner.priority);
+    detach_task(&donor);
+    mutex.unlock();
+}
+
+pub fn lock_until(mutex: *Mutex, timeout: Timeout, deadline: anytype) linksection(".ram_text") TimeoutError!void {
+    const enabled = interrupts_enabled();
+    const cs = enter_critical_section();
+    defer cs.leave();
+    if (mutex.interrupt_owner != null) fail("Mutex was left locked by an ISR");
+    if (mutex.state.owner == get_current_task()) fail("Mutex cannot be locked recursively");
+    try acquire_mutex_before(&mutex.state, .init(timeout), enabled, deadline);
+}
+
+pub fn take_with_cutoff(sem: *Semaphore, timeout: Timeout, deadline: anytype) linksection(".ram_text") TimeoutError!void {
+    const enabled = interrupts_enabled();
+    const cs = enter_critical_section();
+    defer cs.leave();
+    return take_until_guarded(sem, .init(timeout), deadline, enabled);
+}
+
+pub fn take_before(sem: *Semaphore, timeout: ResolvedTimeout, deadline: anytype) linksection(".ram_text") TimeoutError!void {
+    const enabled = interrupts_enabled();
+    const cs = enter_critical_section();
+    defer cs.leave();
+    return take_until_guarded(sem, timeout, deadline, enabled);
+}
+
+fn take_until_guarded(sem: *Semaphore, timeout: ResolvedTimeout, deadline: anytype, enabled: bool) linksection(".ram_text") TimeoutError!void {
+    if (timeout == .non_blocking) {
+        _ = try deadline.remaining_ticks();
+        if (!sem.take_from_isr()) return error.Timeout;
+        return;
+    }
+    require_task_context();
+    return sem.take_resolved_before(timeout, enabled, false, deadline);
+}
+
+/// Bound each scheduler slice by the live radio cutoff without changing the
+/// caller's resolved scheduler deadline.
+inline fn wait_budget(timeout: ResolvedTimeout, cutoff: anytype, ready: bool) RemainingWait {
+    const requested = timeout.remaining();
+    if (@TypeOf(cutoff) == void or requested == .expired) return requested;
+    const remaining = cutoff.remaining_ticks() catch return .expired;
+    if (remaining == 0 and !ready) return .expired;
+    return @fromBackingInt(@intCast(@min(@backingInt(requested), remaining)));
+}
+
+test "absolute wait enrollment recomputes the budget after each wake" {
+    const Cutoff = struct {
+        ticks: ?u32,
+
+        pub fn remaining_ticks(self: @This()) TimeoutError!u32 {
+            return self.ticks orelse error.Timeout;
+        }
+    };
+    var caller: Task = .{ .context = undefined, .stack = &.{}, .priority = .lowest };
+    TestScheduler.init(&caller);
+    const cs = enter_critical_section();
+    defer cs.leave();
+    try std.testing.expectEqual(@as(u64, 5), @backingInt(wait_budget(.never, Cutoff{ .ticks = 5 }, false)));
+    try std.testing.expectEqual(@as(u64, 1), @backingInt(wait_budget(.never, Cutoff{ .ticks = 1 }, false)));
+    try std.testing.expectEqual(RemainingWait.expired, wait_budget(.never, Cutoff{ .ticks = 0 }, false));
+    try std.testing.expectEqual(RemainingWait.expired, wait_budget(.never, Cutoff{ .ticks = null }, true));
 }

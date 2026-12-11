@@ -1,3 +1,4 @@
+const Cutoff = @import("ieee802154_coex.zig").Cutoff;
 const shared = @import("shared-registers");
 const std = @import("std");
 const assert = std.debug.assert;
@@ -150,7 +151,7 @@ pub var WIFI_EVENT: c.esp_event_base_t = "WIFI_EVENT";
 /// 80-byte buffer, strip trailing whitespace and call this (esp-wireless-drivers-3rdparty
 /// helper_project/main/printf/printf.c).
 pub fn esp_radio_printf(tag: [*:0]const u8, s: [*:0]const u8) callconv(.c) void {
-    log.debug("{s}: {s}", .{ tag, s });
+    if (!pair_selected) log.debug("{s}: {s}", .{ tag, s });
 }
 
 /// Referenced by the C6 PHY blob for debug output; dropped, like esp-radio does by default.
@@ -175,6 +176,8 @@ pub fn esp_fill_random(buf: [*c]u8, len: usize) callconv(.c) void {
 
 /// Some are weaklinks which can be overriten.
 pub fn export_symbols() void {
+    if (pair_selected)
+        @export(&@import("../temperature/esp32_c6_coex.zig").phy_set_tsens_power, .{ .name = "phy_set_tsens_power" });
     @export(&strcasecmp, .{ .name = "strcasecmp", .linkage = .weak });
     @export(&strlen, .{ .name = "strlen", .linkage = .weak });
     @export(&strnlen, .{ .name = "strnlen", .linkage = .weak });
@@ -200,7 +203,7 @@ pub fn export_symbols() void {
         @export(&putchar, .{ .name = "putchar", .linkage = .weak });
         @export(&rtc_clk_xtal_freq_get, .{ .name = "rtc_clk_xtal_freq_get", .linkage = .weak });
     }
-    @export(&esp_event_post, .{ .name = "esp_event_post" });
+    @export(if (pair_selected) &pair_esp_event_post else &esp_event_post, .{ .name = "esp_event_post" });
 }
 
 // ----- end of exports -----
@@ -252,10 +255,152 @@ pub fn ints_on(mask: u32) callconv(.c) void {
     log.debug("ints_on {}", .{mask});
 
     if (mask == 2) {
-        microzig.cpu.interrupt.enable(radio_interrupt);
+        if (pair_selected) {
+            const cs = enter_critical_section();
+            defer cs.leave();
+            if (!wifi_init_fenced()) microzig.cpu.interrupt.enable(radio_interrupt);
+        } else {
+            microzig.cpu.interrupt.enable(radio_interrupt);
+        }
     } else {
         @panic("ints_on: not implemented");
     }
+}
+
+// Counts admitted calls until the application callback has returned. All
+// transitions use the same IRQ mask on C6, including callbacks from the ISR.
+const WifiProducers = struct {
+    fenced: bool = false,
+    active: usize = 0,
+
+    fn enter(self: *WifiProducers) bool {
+        if (self.fenced) return false;
+        self.active += 1;
+        return true;
+    }
+
+    fn leave(self: *WifiProducers) void {
+        self.active -= 1;
+    }
+
+    fn drained(self: WifiProducers) bool {
+        return self.fenced and self.active == 0;
+    }
+};
+var wifi_producers: WifiProducers = .{};
+
+pub fn wifi_init_fenced() linksection(".iram1.esp154") bool {
+    const cs = enter_critical_section();
+    defer cs.leave();
+    return wifi_producers.fenced;
+}
+
+pub const WifiProducer = struct {
+    callback: callback_context.Scope,
+
+    pub fn enter() ?WifiProducer {
+        const cs = enter_critical_section();
+        defer cs.leave();
+        if (!wifi_producers.enter()) return null;
+        return .{ .callback = .enter() };
+    }
+
+    pub fn leave(self: WifiProducer) void {
+        const cs = enter_critical_section();
+        defer cs.leave();
+        self.callback.leave();
+        wifi_producers.leave();
+    }
+};
+
+fn seal_wifi_producers() bool {
+    const cs = enter_critical_section();
+    defer cs.leave();
+    wifi_producers.fenced = true;
+    if (wifi_test_host) return true;
+    microzig.cpu.interrupt.disable(radio_interrupt);
+    return !microzig.cpu.interrupt.is_enabled(radio_interrupt);
+}
+
+/// The Wi-Fi owner has verified teardown and holds the IRQ mask. Leave
+/// the hardware route disabled until the replacement driver calls ints_on.
+pub fn reopen_wifi_producers_locked() void {
+    std.debug.assert(wifi_producers.drained());
+    wifi_producers.fenced = false;
+}
+
+const wifi_drain_us = 50_000;
+// The C6 stop ioctl permits 500 TX-drain retries 10 ms apart. Include
+// time for the PP task's synchronous ioctls and scheduler rounding.
+const wifi_vendor_stop_us = 6_000_000;
+
+pub fn wifi_drain_deadline() ?Cutoff {
+    return wifi_deadline_after(wifi_drain_us);
+}
+
+fn wifi_deadline_after(budget_us: u52) ?Cutoff {
+    const now = @import("ieee802154_coex.zig").lifecycle_now() catch return null;
+    return now.add(budget_us * 16);
+}
+
+fn wifi_drain_in_time(deadline: ?Cutoff) bool {
+    const end = deadline orelse return false;
+    const now = @import("ieee802154_coex.zig").lifecycle_now() catch return false;
+    return now.before(end);
+}
+
+fn check_wifi_drain(deadline: ?Cutoff) void {
+    if (wifi_drain_in_time(deadline)) return;
+    @panic("shared radio Wi-Fi teardown deadline expired");
+}
+
+fn wifi_drain_wait(deadline: ?Cutoff) bool {
+    if (!wifi_drain_in_time(deadline)) return false;
+    rtos.sleep(.from_ticks(1));
+    return wifi_drain_in_time(deadline);
+}
+
+pub fn fence_failed_wifi_init(deadline: ?Cutoff) void {
+    if (callback_context.host_test) {
+        const cs = enter_critical_section();
+        defer cs.leave();
+        wifi_producers.fenced = true;
+        if (!wifi_producers.drained()) @panic("shared radio Wi-Fi rollback producers did not drain");
+        return;
+    }
+    if (!seal_wifi_producers()) @panic("shared radio Wi-Fi interrupt mask readback failed");
+    while (true) {
+        {
+            const cs = enter_critical_section();
+            defer cs.leave();
+            const drained = wifi_producers.drained();
+            if (!wifi_drain_in_time(deadline)) {
+                if (!drained) @panic("shared radio Wi-Fi rollback producers did not drain");
+                @panic("shared radio Wi-Fi rollback cutoff expired");
+            }
+            if (drained) return;
+        }
+        rtos.sleep(.from_ticks(1));
+    }
+}
+
+pub fn test_wifi_fence(fenced: bool) void {
+    if (!callback_context.host_test) @compileError("host test only");
+    wifi_producers.fenced = fenced;
+}
+
+test "Wi-Fi fence waits for both previously admitted producers" {
+    var producers: WifiProducers = .{};
+    try std.testing.expect(producers.enter());
+    try std.testing.expect(producers.enter());
+    producers.fenced = true;
+    try std.testing.expect(!producers.enter());
+    try std.testing.expect(!producers.drained());
+    producers.leave();
+    try std.testing.expect(!producers.drained());
+    producers.leave();
+    try std.testing.expect(producers.drained());
+    try std.testing.expect(!producers.enter());
 }
 
 pub fn ints_off(mask: u32) callconv(.c) void {
@@ -283,7 +428,7 @@ pub fn spin_lock_delete(ptr: ?*anyopaque) callconv(.c) void {
 }
 
 pub fn wifi_int_disable(mux_ptr: ?*anyopaque) callconv(.c) u32 {
-    log.debug("wifi_int_disable {?}", .{mux_ptr});
+    if (!pair_selected) log.debug("wifi_int_disable {?}", .{mux_ptr});
 
     const ints_enabled = microzig.cpu.interrupt.globally_enabled();
     if (ints_enabled) {
@@ -293,7 +438,7 @@ pub fn wifi_int_disable(mux_ptr: ?*anyopaque) callconv(.c) u32 {
 }
 
 pub fn wifi_int_restore(mux_ptr: ?*anyopaque, state: u32) callconv(.c) void {
-    log.debug("wifi_int_restore {?} {}", .{ mux_ptr, state });
+    if (!pair_selected) log.debug("wifi_int_restore {?} {}", .{ mux_ptr, state });
 
     // check if interrupts were enabled before.
     if (state != 0) {
@@ -342,6 +487,17 @@ pub fn semphr_take(ptr: ?*anyopaque, tick: u32) callconv(.c) i32 {
         c.OSI_FUNCS_TIME_BLOCKING => .never,
         else => |ticks| .{ .after = .from_ticks(ticks) },
     };
+    if (pair_selected) {
+        const clock = @import("ieee802154_coex.zig");
+        if (coex.vendor_wait_cutoff()) |cutoff| {
+            rtos.take_with_cutoff(sem, timeout, clock.WaitDeadline{ .cutoff = cutoff }) catch {
+                if (tick != 0 or (clock.park_wait_ticks(cutoff) catch null) == null)
+                    @import("coex_fatal.zig").panic("shared radio arbitration semaphore timed out");
+                return 0;
+            };
+            return 1;
+        }
+    }
     sem.take_with_timeout(timeout) catch {
         log.debug(">>>> return from semaphore take with timeout: {*}", .{sem});
         return 0;
@@ -594,6 +750,16 @@ pub fn queue_send(ptr: ?*anyopaque, item_ptr: ?*anyopaque, block_time_tick: u32)
     return 1;
 }
 
+pub fn pair_queue_send(ptr: ?*anyopaque, item: ?*anyopaque, ticks: u32) callconv(.c) i32 {
+    if (callback_context.in_isr()) {
+        var woken: u32 = 0;
+        const count = queue_send_from_isr(ptr, item, &woken);
+        if (woken != 0) task_yield_from_isr();
+        return count;
+    }
+    return queue_send(ptr, item, ticks);
+}
+
 pub fn queue_send_from_isr(ptr: ?*anyopaque, item_ptr: ?*anyopaque, _hptw: ?*anyopaque) callconv(.c) i32 {
     const queue: *QueueWrapper = @ptrCast(@alignCast(ptr));
     const item: [*]const u8 = @ptrCast(@alignCast(item_ptr));
@@ -642,7 +808,7 @@ pub fn queue_recv(ptr: ?*anyopaque, item_ptr: ?*anyopaque, block_time_tick: u32)
 }
 
 pub fn queue_msg_waiting(ptr: ?*anyopaque) callconv(.c) u32 {
-    log.debug("queue_msg_waiting {?}", .{ptr});
+    if (!pair_selected) log.debug("queue_msg_waiting {?}", .{ptr});
 
     const queue: *QueueWrapper = @ptrCast(@alignCast(ptr));
     return @intCast(@divExact(queue.inner.len, queue.item_len));
@@ -763,7 +929,7 @@ pub fn task_delete(handle: ?*anyopaque) callconv(.c) void {
 // hardware running, where a second stop returns success at +0x1d6 without
 // stopping it. Neither can be repaired, so both panic. WifiShutdown.stop
 // hands the three allocations the reserved ioctl, so they cannot fail.
-pub fn stop_driver(backend: anytype) @import("wifi_status.zig").Error!void {
+pub fn stop_driver(backend: anytype) wifi.InternalError!void {
     const was_started = backend.driver_started();
     const result = backend.stop();
     if (!was_started) return result;
@@ -827,6 +993,11 @@ pub const DisconnectGate = struct {
         while (self.state.load(.acquire) != closed) wait();
     }
 
+    pub fn close_before(self: *DisconnectGate, deadline: anytype, comptime wait: fn (@TypeOf(deadline)) bool) error{Timeout}!void {
+        _ = self.state.fetchOr(closed, .acquire);
+        while (self.state.load(.acquire) != closed) if (!wait(deadline)) return error.Timeout;
+    }
+
     pub fn open(self: *DisconnectGate) void {
         _ = self.state.fetchAnd(~closed, .release);
     }
@@ -834,19 +1005,21 @@ pub const DisconnectGate = struct {
 
 pub var disconnect_gate: DisconnectGate = .{};
 
-test "DisconnectGate.close waits for the disconnects already inside" {
+test "DisconnectGate.close_before waits for the disconnects already inside" {
     const T = struct {
         var gate: DisconnectGate = .{};
         var waits: u32 = 0;
         // Each wait lets one disconnect inside return.
-        fn wait() void {
+        fn wait(deadline: u64) bool {
+            if (waits == deadline) return false;
             waits += 1;
             gate.leave();
+            return true;
         }
     };
 
     // Nothing inside: close does not wait.
-    T.gate.close(T.wait);
+    try T.gate.close_before(@as(u64, 2), T.wait);
     try std.testing.expectEqual(0, T.waits);
     try std.testing.expect(!T.gate.enter());
     T.gate.open();
@@ -854,7 +1027,7 @@ test "DisconnectGate.close waits for the disconnects already inside" {
     // Two disconnects inside: close waits until both have left.
     try std.testing.expect(T.gate.enter());
     try std.testing.expect(T.gate.enter());
-    T.gate.close(T.wait);
+    try T.gate.close_before(@as(u64, 2), T.wait);
     try std.testing.expectEqual(2, T.waits);
     try std.testing.expectEqual(DisconnectGate.closed, T.gate.state.load(.monotonic));
 
@@ -867,16 +1040,23 @@ test "DisconnectGate.close waits for the disconnects already inside" {
     try std.testing.expect(T.gate.enter());
     T.gate.leave();
     try std.testing.expectEqual(0, T.gate.state.load(.monotonic));
-}
 
-fn wait_one_tick() void {
-    rtos.sleep(.from_ticks(1));
+    try std.testing.expect(T.gate.enter());
+    try std.testing.expectError(error.Timeout, T.gate.close_before(@as(u64, 2), T.wait));
+    try std.testing.expect(!T.gate.enter());
+    T.gate.leave();
+    try std.testing.expectEqual(DisconnectGate.closed, T.gate.state.load(.monotonic));
+    T.gate.open();
 }
 
 // Host lifecycle tests run on one thread, so no disconnect is ever inside.
 const wifi_test_host = @import("callback_context.zig").host_test;
-fn no_wait() void {
+fn no_wait(_: ?Cutoff) bool {
     unreachable;
+}
+
+fn wait_one_tick() void {
+    rtos.sleep(.from_ticks(1));
 }
 
 // C3/C6 libpp.a: pp_delete_task+0x24..0x42 falls back to
@@ -911,23 +1091,29 @@ pub const WifiShutdown = struct {
 
     /// A failed step stays pending. A driver deinit the PP queue rejected
     /// returns WouldBlock; the caller retries.
-    pub fn deinit(self: *WifiShutdown, caller: *rtos.Task, backend: anytype) wifi.InternalError!void {
+    pub fn deinit(self: *WifiShutdown, caller: *rtos.Task, backend: anytype, inherited: ?Cutoff) wifi.InternalError!void {
         if (self.stage == .off) return;
         if (self.stage == .running) self.stage = .stop;
 
         if (self.stage == .stop) {
-            try self.stop(caller, backend);
+            try self.stop(caller, backend, inherited);
             self.stage = .supplicant;
         }
+        const deadline = if (pair_selected) inherited orelse wifi_drain_deadline() else null;
+        if (pair_selected) check_wifi_drain(deadline);
         if (self.stage == .supplicant) {
             // IDF v5.5.1 esp_wpa_main.c:529-538 destroys local state, then
             // returns the result of unregistering the WPA callbacks.
             self.stage = .unregister;
-            try backend.deinit_supplicant();
+            const result = backend.deinit_supplicant();
+            if (pair_selected) check_wifi_drain(deadline);
+            try result;
             self.stage = .driver;
         }
         if (self.stage == .unregister) {
-            try backend.unregister_wpa();
+            const result = backend.unregister_wpa();
+            if (pair_selected) check_wifi_drain(deadline);
+            try result;
             self.stage = .driver;
         }
         if (self.stage == .driver) {
@@ -935,14 +1121,18 @@ pub const WifiShutdown = struct {
             // initialized state when ieee80211_ioctl+0x14e..0x18e cannot post
             // the deinit to the PP task. Keep ownership for retry.
             // ESP_ERR_WIFI_NOT_INIT (+0x6e..0x7e) leaves no driver to release.
-            backend.deinit_driver() catch |err| switch (err) {
+            const result = backend.deinit_driver();
+            if (pair_selected) check_wifi_drain(deadline);
+            result catch |err| switch (err) {
                 error.WifiPost => return error.WouldBlock,
                 error.WifiNotInitialized => {},
                 else => return err,
             };
             self.stage = .release;
         }
-        self.join_worker(backend);
+        if (pair_selected or (wifi_test_host and coex_enabled)) {
+            try self.join_pair_worker(backend, deadline);
+        } else self.join_worker(backend);
         backend.release();
         self.* = .{};
     }
@@ -969,14 +1159,51 @@ pub const WifiShutdown = struct {
         self.worker = null;
     }
 
+    fn join_pair_worker(self: *WifiShutdown, backend: anytype, deadline: ?Cutoff) wifi.InternalError!void {
+        if (wifi_test_host) {
+            if (self.worker) |task| backend.join(task);
+        }
+        while (wifi_test_host or wifi_drain_in_time(deadline)) {
+            const retired = blk: {
+                const cs = enter_critical_section();
+                defer cs.leave();
+                break :blk (self.worker == null or self.worker.?.state == .exited) and wifi_producers.active == 0;
+            };
+            if (retired and (wifi_test_host or wifi_drain_in_time(deadline))) {
+                if (self.worker) |task| rtos.free_exited_task(callback_allocator(), task);
+                self.worker = null;
+                return;
+            }
+            if (wifi_test_host or !wifi_drain_wait(deadline)) break;
+        }
+        // The driver has stopped. A retry can finish joining the PP task
+        // and draining callbacks with its producer admission held closed.
+        if (!seal_wifi_producers()) @panic("shared radio Wi-Fi interrupt mask readback failed");
+        return error.Timeout;
+    }
+
     /// Stops the driver with the caller owning the reserved ioctl and with
     /// public disconnects held off. See `stop_driver`.
-    pub fn stop(self: *WifiShutdown, caller: *rtos.Task, backend: anytype) wifi.InternalError!void {
+    pub fn stop(self: *WifiShutdown, caller: *rtos.Task, backend: anytype, inherited: ?Cutoff) wifi.InternalError!void {
         self.owner = caller;
         defer self.owner = null;
-        disconnect_gate.close(if (wifi_test_host) no_wait else wait_one_tick);
+        if (pair_selected or wifi_test_host) {
+            const deadline: ?Cutoff = if (wifi_test_host) null else inherited orelse wifi_drain_deadline();
+            disconnect_gate.close_before(deadline, if (wifi_test_host) no_wait else wifi_drain_wait) catch {
+                disconnect_gate.open();
+                return error.Timeout;
+            };
+        } else disconnect_gate.close(wait_one_tick);
         defer disconnect_gate.open();
-        try stop_driver(backend);
+        const stop_deadline = if (pair_selected) inherited orelse wifi_deadline_after(wifi_vendor_stop_us) else null;
+        if (pair_selected) check_wifi_drain(stop_deadline);
+        const result = stop_driver(backend);
+        if (pair_selected) check_wifi_drain(stop_deadline);
+        try result;
+        if (pair_selected) {
+            const deadline = inherited orelse wifi_drain_deadline() orelse @panic("shared radio Wi-Fi vote cutoff clock unavailable");
+            coex.pair_disable_before(.wifi, deadline);
+        }
         // ieee80211_ioctl+0x1c4 frees each synchronous ioctl before it returns.
         if (self.ioctl_in_use) @panic("Wi-Fi stop finished with its ioctl buffer still reserved");
     }
@@ -1075,6 +1302,16 @@ pub fn esp_event_post(
     }
     wifi.on_event_post(id, data, data_size);
     return 0;
+}
+
+pub fn pair_esp_event_post(
+    base: [*c]const u8,
+    id: i32,
+    data: ?*anyopaque,
+    data_size: usize,
+    ticks_to_wait: u32,
+) linksection(".iram1.esp154") callconv(.c) i32 {
+    return @call(.never_inline, esp_event_post, .{ base, id, data, data_size, ticks_to_wait });
 }
 
 pub fn get_free_heap_size() callconv(.c) void {
@@ -1316,7 +1553,10 @@ const phy = struct {
         if (coex_enabled) {
             // phy_common.c:104-110 phy_track_pll_timer_callback. With no modem
             // enabled a dequeued callback finds nothing to track.
-            if (modems.track(get_time_since_boot().to_us())) |groups| phy_param_track_tot(groups.wifi, groups.bt_154);
+            if (modems.track(get_time_since_boot().to_us())) |groups| {
+                phy_param_track_tot(groups.wifi, groups.bt_154);
+                if (pair_selected) @import("../temperature/esp32_c6_coex.zig").restore_after_phy();
+            }
             return;
         }
         // A callback already dequeued when disarmed must not access a closed PHY.
@@ -1360,8 +1600,8 @@ const phy = struct {
     // esp_phy_enable/esp_phy_disable (308-415) do with per-modem flags.
     var modems: phy_modems.State = .{};
 
-    fn enable_modem(modem: phy_modems.Modem) void {
-        mutex.lock();
+    fn enable_modem(modem: phy_modems.Modem, cutoff: ?Cutoff) void {
+        if (pair_selected and cutoff != null) phy_temperature_lock_before(cutoff.?) else mutex.lock();
         defer mutex.unlock();
         if (modems.enable(modem)) {
             clocks_phy_set_enabled(true);
@@ -1382,12 +1622,13 @@ const phy = struct {
         }
         // phy_init.c:369-370: track immediately when a group is overdue.
         if (modems.track_if_due(get_time_since_boot().to_us())) |groups| phy_param_track_tot(groups.wifi, groups.bt_154);
+        if (pair_selected) @import("../temperature/esp32_c6_coex.zig").restore_after_phy();
         // esp_adapter.c:558-562 sets the Wi-Fi enable after esp_phy_enable.
         if (modem == .wifi) phy_wifi_enable_set(1);
     }
 
-    fn disable_modem(modem: phy_modems.Modem) void {
-        mutex.lock();
+    fn disable_modem(modem: phy_modems.Modem, cutoff: ?Cutoff) void {
+        if (pair_selected and cutoff != null) phy_temperature_lock_before(cutoff.?) else mutex.lock();
         defer mutex.unlock();
         // esp_adapter.c:564-568 clears the Wi-Fi enable before esp_phy_disable.
         if (modem == .wifi) phy_wifi_enable_set(0);
@@ -1396,7 +1637,10 @@ const phy = struct {
         phy_close_rf();
         phy_xpd_tsens();
         // IDF v6.1 phy_init.c esp_phy_disable, before the common clocks stop.
-        phy_wait_freq_hw_hop_done();
+        if (pair_selected) {
+            @import("../temperature/esp32_c6_coex.zig").restore_after_phy();
+            if (!retire_frequency_hop()) @panic("shared radio PHY frequency-hop retirement readback failed");
+        } else phy_wait_freq_hw_hop_done();
         clocks_phy_set_enabled(false);
     }
 
@@ -1418,29 +1662,77 @@ const phy = struct {
     }
 };
 
+extern fn freq_module_resetn() void;
+
+fn retire_frequency_hop() bool {
+    // Pinned C6 libphy phy_hw_freq.o:phy_wait_freq_set_busy. Use the
+    // hardware timeout with a bounded SYSTIMER fallback for a stalled
+    // modem counter (ESP32-C6 TRM, System Timer, Counter Read).
+    // IDF rv_utils_get_cycle_count uses PCCR on C6, where mcycle traps.
+    const readiness: *volatile microzig.mmio.Mmio(u32) = @ptrFromInt(0x600a00cc);
+    const counter: *volatile microzig.mmio.Mmio(u32) = @ptrFromInt(0x600ad000);
+    const started = counter.read();
+    const clock = @import("ieee802154_coex.zig").public_ticks;
+    const systimer_start = clock() catch null;
+    for (0..4096) |_| {
+        if (readiness.read() & 0x100 != 0) return true;
+        if (counter.read() -% started > 1000) break;
+        const first = systimer_start orelse break;
+        const now = clock() catch break;
+        if (now -% first >= 500 * 16) break;
+    }
+    freq_module_resetn();
+    asm volatile ("fence iorw, iorw" ::: .{ .memory = true });
+    return readiness.read() & 0x100 != 0;
+}
+
+pub fn phy_temperature_lock() void {
+    phy.mutex.lock();
+}
+
+pub fn phy_temperature_lock_before(cutoff: Cutoff) void {
+    @import("ieee802154_coex.zig").lock_before(&phy.mutex, cutoff) catch @panic("shared radio PHY lock timed out");
+}
+
+pub fn phy_bt_enable_before(cutoff: Cutoff) void {
+    phy.enable_modem(.bt, cutoff);
+}
+
+pub fn phy_bt_disable_before(cutoff: Cutoff) void {
+    phy.disable_modem(.bt, cutoff);
+}
+
+pub fn phy_temperature_unlock() void {
+    phy.mutex.unlock();
+}
+
 /// Preallocate the PLL timer before the blob can enable the PHY.
 pub fn phy_timer_init(allocator: std.mem.Allocator) std.mem.Allocator.Error!void {
     try timer.setfn(allocator, &phy.tracking_timer, phy.track, null);
 }
 
 pub fn phy_disable() callconv(.c) void {
-    if (coex_enabled) phy.disable_modem(.wifi) else phy.disable();
+    if (coex_enabled) {
+        phy.disable_modem(.wifi, null);
+    } else phy.disable();
 }
 
 pub fn phy_enable() callconv(.c) void {
-    if (coex_enabled) phy.enable_modem(.wifi) else phy.enable();
+    if (coex_enabled) {
+        phy.enable_modem(.wifi, null);
+    } else phy.enable();
 }
 
 /// The shared PHY for the BLE controller and 802.15.4 in coexistence images.
 /// The Wi-Fi driver enables its modem through `phy_enable`.
 pub fn phy_modem_enable(comptime modem: phy_modems.Modem) void {
     comptime assert(coex_enabled and modem != .wifi);
-    phy.enable_modem(modem);
+    phy.enable_modem(modem, null);
 }
 
 pub fn phy_modem_disable(comptime modem: phy_modems.Modem) void {
     comptime assert(coex_enabled and modem != .wifi);
-    phy.disable_modem(modem);
+    phy.disable_modem(modem, null);
 }
 
 pub fn phy_update_country_info(country: [*c]const u8) callconv(.c) c_int {
@@ -1463,14 +1755,14 @@ pub fn read_mac(mac: [*c]u8, typ: c_uint) callconv(.c) c_int {
 }
 
 pub fn timer_arm(ets_timer_ptr: ?*anyopaque, ms: u32, repeat: bool) callconv(.c) void {
-    if (!rtos.in_isr()) log.debug("timer_arm {?} {} {}", .{ ets_timer_ptr, ms, repeat });
+    if (!pair_selected and !rtos.in_isr()) log.debug("timer_arm {?} {} {}", .{ ets_timer_ptr, ms, repeat });
 
     const ets_timer: *c.ets_timer = @ptrCast(@alignCast(ets_timer_ptr));
     timer.arm(ets_timer, .from_ms(ms), repeat);
 }
 
 pub fn timer_disarm(ets_timer_ptr: ?*anyopaque) callconv(.c) void {
-    if (!rtos.in_isr()) log.debug("timer_disarm {?}", .{ets_timer_ptr});
+    if (!pair_selected and !rtos.in_isr()) log.debug("timer_disarm {?}", .{ets_timer_ptr});
 
     const ets_timer: *c.ets_timer = @ptrCast(@alignCast(ets_timer_ptr));
     timer.disarm(ets_timer);
@@ -1478,7 +1770,7 @@ pub fn timer_disarm(ets_timer_ptr: ?*anyopaque) callconv(.c) void {
 
 pub fn timer_done(ets_timer_ptr: ?*anyopaque) callconv(.c) void {
     timer.require_lifecycle_context();
-    log.debug("timer_done {?}", .{ets_timer_ptr});
+    if (!pair_selected) log.debug("timer_done {?}", .{ets_timer_ptr});
 
     const ets_timer: *c.ets_timer = @ptrCast(@alignCast(ets_timer_ptr));
     timer.done(callback_allocator(), ets_timer);
@@ -1486,7 +1778,7 @@ pub fn timer_done(ets_timer_ptr: ?*anyopaque) callconv(.c) void {
 
 pub fn timer_setfn(ets_timer_ptr: ?*anyopaque, callback_ptr: ?*anyopaque, arg: ?*anyopaque) callconv(.c) void {
     timer.require_lifecycle_context();
-    log.debug("timer_setfn {?} {?} {?}", .{ ets_timer_ptr, callback_ptr, arg });
+    if (!pair_selected) log.debug("timer_setfn {?} {?} {?}", .{ ets_timer_ptr, callback_ptr, arg });
 
     const ets_timer: *c.ets_timer = @ptrCast(@alignCast(ets_timer_ptr));
     const callback: timer.CallbackFn = @ptrCast(@alignCast(callback_ptr));
@@ -1495,7 +1787,7 @@ pub fn timer_setfn(ets_timer_ptr: ?*anyopaque, callback_ptr: ?*anyopaque, arg: ?
 }
 
 pub fn timer_arm_us(ets_timer_ptr: ?*anyopaque, us: u32, repeat: bool) callconv(.c) void {
-    if (!rtos.in_isr()) log.debug("timer_arm_us {?} {} {}", .{ ets_timer_ptr, us, repeat });
+    if (!pair_selected and !rtos.in_isr()) log.debug("timer_arm_us {?} {} {}", .{ ets_timer_ptr, us, repeat });
 
     const ets_timer: *c.ets_timer = @ptrCast(@alignCast(ets_timer_ptr));
     timer.arm(ets_timer, .from_us(us), repeat);
@@ -1640,6 +1932,10 @@ pub fn log_write(_: c_uint, _: [*c]const u8, fmt: [*c]const u8, ...) callconv(.c
     syslog(fmt, @cVaStart());
 }
 
+pub fn pair_log_write(_: c_uint, _: [*c]const u8, fmt: [*c]const u8, ...) linksection(".iram1.esp154") callconv(.c) void {
+    @call(.never_inline, syslog, .{ fmt, @cVaStart() });
+}
+
 pub fn log_writev(_: c_uint, _: [*c]const u8, fmt: [*c]const u8, va_list: c.va_list) callconv(.c) void {
     syslog(fmt, @ptrCast(va_list));
 }
@@ -1703,6 +1999,93 @@ var wifi_queue: QueueWrapper = undefined;
 extern var s_pp_task_create_sem: ?*anyopaque;
 extern var xphyQueue: ?*anyopaque;
 pub const WifiPpSlots = PpDeleteCallbacks(&s_pp_task_create_sem, &xphyQueue);
+
+pub const PairWifiSlots = struct {
+    pub fn create_sem(max: u32, initial: u32) callconv(.c) ?*anyopaque {
+        return semphr_create(max, initial);
+    }
+
+    pub fn delete_sem(ptr: ?*anyopaque) callconv(.c) void {
+        if (callback_context.host_test) semphr_delete(ptr) else WifiPpSlots.delete_sem(ptr);
+    }
+
+    pub fn thread_sem() callconv(.c) ?*anyopaque {
+        return wifi_thread_semphr_get();
+    }
+
+    pub fn alloc(len: usize) linksection(".iram1.esp154") callconv(.c) ?*anyopaque {
+        return alloc_bytes(len);
+    }
+
+    pub fn realloc(ptr: ?*anyopaque, len: usize) linksection(".iram1.esp154") callconv(.c) ?*anyopaque {
+        // realloc(ptr, 0) is a free. Other forms start a new allocation.
+        const allocator = @import("shared_heap.zig").route() orelse return null;
+        const old = ptr orelse return blob_osi.malloc_from(allocator, len, @returnAddress());
+        if (len != 0) {
+            const new = blob_osi.malloc_from(allocator, len, @returnAddress()) orelse return null;
+            const old_len: *const usize = @ptrFromInt(@intFromPtr(old) - blob_osi.allocation_alignment.toByteUnits());
+            const copy_len = @min(old_len.*, len);
+            @memcpy(@as([*]u8, @ptrCast(new))[0..copy_len], @as([*]const u8, @ptrCast(old))[0..copy_len]);
+            blob_osi.free_to(allocator, old, @returnAddress());
+            return new;
+        }
+        blob_osi.free_to(allocator, old, @returnAddress());
+        return null;
+    }
+
+    pub fn alloc_array(count: usize, size: usize) linksection(".iram1.esp154") callconv(.c) ?*anyopaque {
+        const len = std.math.mul(usize, count, size) catch return null;
+        return alloc_zeroed(len);
+    }
+
+    pub fn alloc_zeroed(len: usize) linksection(".iram1.esp154") callconv(.c) ?*anyopaque {
+        return zeroed_bytes(len);
+    }
+
+    pub fn alloc_ioctl(len: usize) linksection(".iram1.esp154") callconv(.c) ?*anyopaque {
+        return reserved_ioctl(len) orelse alloc_bytes(len);
+    }
+
+    pub fn alloc_zeroed_ioctl(len: usize) linksection(".iram1.esp154") callconv(.c) ?*anyopaque {
+        return reserved_ioctl(len) orelse zeroed_bytes(len);
+    }
+
+    inline fn alloc_bytes(len: usize) ?*anyopaque {
+        const allocator = @import("shared_heap.zig").route() orelse return null;
+        return blob_osi.malloc_from(allocator, len, @returnAddress());
+    }
+
+    inline fn zeroed_bytes(len: usize) ?*anyopaque {
+        const ptr = alloc_bytes(len) orelse return null;
+        @memset(@as([*]u8, @ptrCast(ptr))[0..len], 0);
+        return ptr;
+    }
+
+    inline fn reserved_ioctl(len: usize) ?*anyopaque {
+        if (rtos.in_isr()) return null;
+        return @call(.always_inline, WifiShutdown.reserve_ioctl, .{ &wifi_shutdown, rtos.get_current_task(), len });
+    }
+
+    pub fn release(ptr: ?*anyopaque) callconv(.c) void {
+        wifi_shutdown_free(ptr);
+    }
+
+    pub fn arm(timer_ptr: ?*anyopaque, ms: u32, repeat: bool) linksection(".iram1.esp154") callconv(.c) void {
+        @call(.always_inline, timer_arm, .{ timer_ptr, ms, repeat });
+    }
+
+    pub fn arm_us(timer_ptr: ?*anyopaque, us: u32, repeat: bool) linksection(".iram1.esp154") callconv(.c) void {
+        @call(.always_inline, timer_arm_us, .{ timer_ptr, us, repeat });
+    }
+
+    pub fn time_us() linksection(".iram1.esp154") callconv(.c) i64 {
+        return @intCast(@import("../time.zig").get_time_for_paired_timer().to_us());
+    }
+
+    pub fn disarm(timer_ptr: ?*anyopaque) linksection(".iram1.esp154") callconv(.c) void {
+        @call(.always_inline, timer_disarm, .{timer_ptr});
+    }
+};
 
 fn PpDeleteCallbacks(comptime create_sem: *?*anyopaque, comptime phy_queue: *?*anyopaque) type {
     return struct {
@@ -1796,17 +2179,18 @@ pub fn coex_deinit() callconv(.c) void {
 pub fn coex_enable() callconv(.c) c_int {
     log.debug("coex_enable", .{});
 
+    if (pair_selected) return coex.pair_enable(.wifi);
     return if (coex_enabled) c.coex_enable() else 0;
 }
 
 pub fn coex_disable() callconv(.c) void {
     log.debug("coex_disable", .{});
 
-    if (coex_enabled) c.coex_disable();
+    if (coex_enabled and !pair_selected) c.coex_disable();
 }
 
 pub fn coex_status_get() callconv(.c) u32 {
-    log.debug("coex_status_get", .{});
+    if (!pair_selected) log.debug("coex_status_get", .{});
 
     return if (coex_enabled) coex.coex_status_get(1) else 0;
 }
@@ -1820,13 +2204,13 @@ pub fn coex_wifi_request(
     latency: u32,
     duration: u32,
 ) callconv(.c) c_int {
-    log.debug("coex_wifi_request", .{});
+    if (!pair_selected) log.debug("coex_wifi_request", .{});
 
     return if (coex_enabled) c.coex_wifi_request(event, latency, duration) else 0;
 }
 
 pub fn coex_wifi_release(event: u32) callconv(.c) c_int {
-    log.debug("coex_wifi_release", .{});
+    if (!pair_selected) log.debug("coex_wifi_release", .{});
 
     return if (coex_enabled) c.coex_wifi_release(event) else 0;
 }
@@ -1841,13 +2225,13 @@ pub fn coex_wifi_channel_set(
 }
 
 pub fn coex_event_duration_get(event: u32, duration: [*c]u32) callconv(.c) c_int {
-    log.debug("coex_event_duration_get", .{});
+    if (!pair_selected) log.debug("coex_event_duration_get", .{});
 
     return if (coex_enabled) c.coex_event_duration_get(event, duration) else 0;
 }
 
 pub fn coex_pti_get(event: u32, pti: [*c]u8) callconv(.c) c_int {
-    log.debug("coex_pti_get", .{});
+    if (!pair_selected) log.debug("coex_pti_get", .{});
 
     return if (coex_enabled) c.coex_pti_get(event, pti) else 0;
 }
@@ -1862,6 +2246,14 @@ pub fn coex_schm_status_bit_set(@"type": u32, status: u32) callconv(.c) void {
     if (!coex_enabled) log.debug("coex_schm_status_bit_set", .{});
 
     if (coex_enabled) c.coex_schm_status_bit_set(@"type", status);
+}
+
+pub fn pair_schm_status_bit_clear(kind: u32, status: u32) linksection(".iram1.esp154") callconv(.c) void {
+    c.coex_schm_status_bit_clear(kind, status);
+}
+
+pub fn pair_schm_status_bit_set(kind: u32, status: u32) linksection(".iram1.esp154") callconv(.c) void {
+    c.coex_schm_status_bit_set(kind, status);
 }
 
 pub fn coex_schm_interval_set(interval: u32) callconv(.c) c_int {
@@ -2256,7 +2648,7 @@ const TeardownBackend = struct {
         try wifi.c_err(self.deinit_result);
     }
 
-    fn join(self: *@This(), task: *rtos.Task) void {
+    pub fn join(self: *@This(), task: *rtos.Task) void {
         task.state = .exited;
         self.joined = task;
     }
@@ -2286,12 +2678,12 @@ test "a failed deinit ioctl can be posted after the packet worker drains its que
     var backend: TeardownBackend = .{ .shutdown = &shutdown, .caller = &caller, .queue = .initBuffer(&buffer) };
     shutdown.record_worker(worker);
     backend.queue.appendAssumeCapacity(0);
-    try std.testing.expectError(error.WouldBlock, shutdown.deinit(&caller, &backend));
+    try std.testing.expectError(error.WouldBlock, shutdown.deinit(&caller, &backend, null));
     try std.testing.expect(backend.driver_initialized and backend.joined == null and !backend.released);
     try std.testing.expect(shutdown.stage == .driver and shutdown.worker == worker);
     try std.testing.expect(shutdown.owner == null and !shutdown.ioctl_in_use);
     try std.testing.expectEqual(0, backend.queue.pop().?);
-    try shutdown.deinit(&caller, &backend);
+    try shutdown.deinit(&caller, &backend, null);
     try std.testing.expect(!backend.driver_initialized and backend.joined == worker and backend.released);
     try std.testing.expect(shutdown.stage == .off and shutdown.worker == null);
     try std.testing.expect(backend.stops == 1 and backend.stop_reserved and backend.supplicant_deinits == 1);
@@ -2308,11 +2700,11 @@ test "a driver deinit without heap for its ioctl stays pending and is retried" {
     var buffer: [1]u8 = undefined;
     var backend: TeardownBackend = .{ .shutdown = &shutdown, .caller = &caller, .queue = .initBuffer(&buffer), .no_heap = true };
     shutdown.record_worker(worker);
-    try std.testing.expectError(error.OutOfMemory, shutdown.deinit(&caller, &backend));
+    try std.testing.expectError(error.OutOfMemory, shutdown.deinit(&caller, &backend, null));
     try std.testing.expect(backend.driver_initialized and backend.joined == null and !backend.released);
     try std.testing.expect(shutdown.stage == .driver and shutdown.worker == worker);
     backend.no_heap = false;
-    try shutdown.deinit(&caller, &backend);
+    try shutdown.deinit(&caller, &backend, null);
     try std.testing.expect(!backend.driver_initialized and backend.joined == worker and backend.released);
     try std.testing.expect(shutdown.stage == .off and backend.stops == 1 and backend.supplicant_deinits == 1);
 }
@@ -2328,11 +2720,13 @@ test "a driver deinit answered with NOT_INIT joins and frees the PP task" {
     var buffer: [1]u8 = undefined;
     var backend: TeardownBackend = .{ .shutdown = &shutdown, .caller = &caller, .queue = .initBuffer(&buffer), .deinit_result = 0x3001 };
     shutdown.record_worker(worker);
-    try shutdown.deinit(&caller, &backend);
+    try shutdown.deinit(&caller, &backend, null);
     try std.testing.expect(backend.joined == worker and backend.released);
     try std.testing.expect(shutdown.stage == .off and shutdown.worker == null);
     try std.testing.expectEqual(accounting.allocated_bytes, accounting.freed_bytes);
 }
+
+const pair_selected = @import("ieee802154_admission.zig").selected;
 
 test "OSI callbacks take and receive immediately in ISR context" {
     const isr = rtos.TestScheduler.enter_isr();

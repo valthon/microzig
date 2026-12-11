@@ -2,6 +2,7 @@
 //! and legacy namespace are unchanged in all other targets.
 const common = @import("hal.zig");
 
+pub const Portable = true;
 pub const esp_image = common.esp_image;
 pub const lp_core = common.lp_core;
 pub const lp_companion_enabled = common.lp_companion_enabled;
@@ -35,7 +36,12 @@ pub const timer = common.timer;
 pub const wdt = common.wdt;
 pub const time = common.time;
 pub const twai = common.twai;
-pub const temperature = common.temperature;
+pub const temperature = if (ieee802154_coex_layout) struct {
+    const impl = @import("hal/temperature/esp32_c6_coex.zig");
+    pub const init = impl.init;
+    pub const read_celsius = impl.read_celsius;
+} else common.temperature;
+pub const ieee802154_coex_layout = @import("portable-radio-options").coexistence;
 pub const uart = common.uart;
 pub const usb_serial_jtag = common.usb_serial_jtag;
 pub const HAL_Options = if (compatibility.chip == .esp32_h2) opts: {
@@ -92,7 +98,10 @@ pub const radio = struct {
     pub const ieee802154_portable = @import("hal/radio/ieee802154/portable.zig");
     pub const Portable802154 = ieee802154_portable.Options;
 
-    pub const bluetooth = common.radio.bluetooth;
+    pub const bluetooth = if (ieee802154_coex_layout)
+        @import("hal/radio/bluetooth_coex.zig")
+    else
+        common.radio.bluetooth;
     pub const espnow = common.radio.espnow;
     pub const wifi = common.radio.wifi;
     pub const Radios = common.radio.Radios;
@@ -116,6 +125,8 @@ comptime {
         if (!@hasDecl(@This(), name))
             @compileError("portable IEEE 802.15.4 HAL does not declare hal." ++ name);
     }
+    if (ieee802154_coex_layout and !microzig.options.hal.radio.radios.ieee802154_coexistence())
+        @compileError("the portable IEEE 802.15.4 coexistence target requires an IEEE 802.15.4 coexistence selection");
     if (!@hasDecl(@import("root"), "esp_ieee802154_portable"))
         @compileError("declare esp_ieee802154_portable in the image root to use the portable C6 target");
 }

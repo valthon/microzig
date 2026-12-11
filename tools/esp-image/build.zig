@@ -14,6 +14,7 @@ pub const Options = struct {
     flash_freq: ?FlashFreq = null,
     flash_mode: ?FlashMode = null,
     flash_size: ?FlashSize = null,
+    app_partition_size: ?u32 = null,
     flash_mmu_page_size: ?Flash_MMU_PageSize = null,
     use_segments: ?bool = null,
 };
@@ -44,6 +45,9 @@ pub fn from_elf(dep: *std.Build.Dependency, elf_file: std.Build.LazyPath, option
 
     if (options.flash_size) |flash_size|
         run.addArg(b.fmt("--flash_size={s}", .{@tagName(flash_size)}));
+
+    if (options.app_partition_size) |size|
+        run.addArg(b.fmt("--app_partition_size={d}", .{size}));
 
     if (options.use_segments) |use_segments| {
         if (use_segments)

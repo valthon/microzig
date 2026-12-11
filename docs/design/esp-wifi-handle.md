@@ -72,6 +72,11 @@ released the driver returns `WifiNotInitialized` (`Wifi.begin_stop`).
 `init` resets every field when it claims a free handle (`Wifi.claim_init`), after validating its
 options and refusing a handle whose earlier calls have not all returned (`WifiSessionBusy`).
 
+In C6 portable coexistence, init keeps an incumbent 802.15.4 receiver armed.
+If final common retirement fails, the resident reporter names the failed step
+and halts. See the
+[shared radio lifecycle](esp-ieee802154-coex.md#shared-lifecycle-faults).
+
 ### Events × phases
 
 | Event | Free | Any owned phase |

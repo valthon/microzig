@@ -238,8 +238,8 @@ pub fn shared_clocks_set_enabled(comptime owner: ClockUsers.Owner, enabled: bool
     defer if (companion.enabled) cs.leave();
     guard_lp_clocks();
     clock_users.update(owner, enabled);
-    shared.modify(&MODEM_SYSCON.CLK_CONF1, .{ .CLK_BT_APB_EN = clock_users.bt(), .CLK_BT_EN = clock_users.bt() });
-    shared.modify(&MODEM_LPCON.CLK_CONF, .{ .CLK_COEX_EN = clock_users.coex() });
+    shared.modify(&MODEM_SYSCON.CLK_CONF1, .{ .CLK_BT_APB_EN = shared_bt_gate(), .CLK_BT_EN = shared_bt_gate() });
+    shared.modify(&MODEM_LPCON.CLK_CONF, .{ .CLK_COEX_EN = if (pair_selected) pair_clocks.arbiter_gate(clock_users) else clock_users.coex() });
     shared.modify(&MODEM_SYSCON.CLK_CONF, .{ .CLK_ETM_EN = clock_users.etm() });
 }
 
@@ -252,7 +252,7 @@ pub fn ieee802154_clocks_set_enabled(enabled: bool) void {
     guard_lp_clocks();
     if (coex_enabled) {
         shared_clocks_set_enabled(.ieee802154, enabled);
-        const en = @intFromBool(clock_users.ieee802154 != 0);
+        const en = if (pair_selected) pair_clocks.zb_gate(clock_users) else @intFromBool(clock_users.ieee802154 != 0);
         shared.modify(&MODEM_SYSCON.CLK_CONF, .{ .CLK_ZB_APB_EN = en, .CLK_ZB_MAC_EN = en });
         return;
     }
@@ -277,7 +277,7 @@ pub fn ieee802154_mac_reset() void {
 pub fn sleep_blocked() bool {
     const cs = microzig.interrupt.enter_critical_section();
     defer cs.leave();
-    if (coex_enabled and clock_users.coex() != 0) return true;
+    if (coex_enabled and (if (pair_selected) pair_clocks.arbiter_gate(clock_users) else clock_users.coex()) != 0) return true;
     return radio_calibrating or wifi_inited or ieee802154_clocks_owned or wifi_clock_refs != 0 or bb_clock_refs != 0 or phy_clock_refs != 0;
 }
 
@@ -427,4 +427,24 @@ pub fn calibrate_slow_clock() error{SlowClockCalibrationTimeout}!void {
 /// RTC slow clock period in microseconds with 12 fractional bits.
 pub fn slowclk_cal() u32 {
     return slowclk_period >> (19 - 12);
+}
+
+const pair_selected = @hasDecl(microzig, "hal") and @hasDecl(microzig.hal, "ieee802154_coex_layout") and
+    microzig.hal.ieee802154_coex_layout and microzig.options.hal.radio.radios.ieee802154_coexistence();
+const pair_clocks = @import("../radio/ieee802154_coex_clocks.zig");
+
+pub fn arbiter_clock(enabled: bool) bool {
+    return pair_clocks.set_arbiter(&clock_users, enabled);
+}
+
+pub fn temporary_zb_clock(enabled: bool) linksection(".iram1.esp154") ?pair_clocks.ZbGateProof {
+    return pair_clocks.set_temporary_zb(&clock_users, enabled);
+}
+
+pub fn temporary_reset_clocks(enabled: bool) bool {
+    return pair_clocks.set_temporary_reset(&clock_users, enabled);
+}
+
+inline fn shared_bt_gate() u1 {
+    return if (pair_selected) pair_clocks.bt_gate(clock_users) else clock_users.bt();
 }

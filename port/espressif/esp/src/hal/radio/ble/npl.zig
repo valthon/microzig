@@ -2,6 +2,7 @@
 //! Blob objects contain one opaque pointer, as in nimble_npl_os.h.
 const std = @import("std");
 const microzig = @import("microzig");
+const Cutoff = @import("../coex_cutoff.zig").Cutoff;
 const rtos = @import("../../rtos.zig");
 const os_mempool = @import("os_mempool.zig");
 const systimer = @import("../../systimer.zig");
@@ -48,6 +49,7 @@ const Mutex = struct {
 /// All NPL allocations use the allocator explicitly passed to start().
 pub const State = struct {
     allocator: std.mem.Allocator,
+    hook_allocator: ?std.mem.Allocator = null,
     callouts: ?*Callout = null,
     events: ?*Event = null,
     event_pool: os_mempool.Mempool = std.mem.zeroes(os_mempool.Mempool),
@@ -63,9 +65,13 @@ pub const State = struct {
         self.event_blocks = blocks;
     }
 
-    fn deinit_event_pool_for_test(self: *State) void {
+    pub fn deinit_event_pool(self: *State) void {
         std.debug.assert(self.event_pool.num_free == self.event_pool.num_blocks);
-        _ = os_mempool.unregister(&self.event_pool);
+        {
+            const cs = cs_enter();
+            defer cs.leave();
+            _ = os_mempool.unregister(&self.event_pool);
+        }
         self.allocator.free(self.event_blocks);
     }
 
@@ -76,22 +82,77 @@ pub const State = struct {
         return self.clock;
     }
 
-    pub fn start(self: *State, priority: rtos.Priority, comptime between_polls: fn (*State) void) std.mem.Allocator.Error!void {
+    pub fn prepare_worker(self: *State, priority: rtos.Priority, comptime between_polls: fn (*State) void) std.mem.Allocator.Error!*rtos.Task {
         const Worker = struct {
             fn run(state: *State) void {
                 service(state, between_polls);
             }
         };
-        active = self;
-        _ = try rtos.spawn(self.allocator, Worker.run, .{self}, .{
+        return @import("../task_prepare.zig").prepare_task(self.allocator, Worker.run, .{self}, .{
             .name = "ble_callout",
             .priority = priority,
             .stack_size = 2048,
         });
     }
+
+    pub fn start_prepared(self: *State, task: *rtos.Task) void {
+        if (pair_selected) retirement = .{ .task = task };
+        active = self;
+        rtos.start_prepared(task);
+    }
+
+    pub fn start(self: *State, priority: rtos.Priority, comptime between_polls: fn (*State) void) std.mem.Allocator.Error!void {
+        const task = try self.prepare_worker(priority, between_polls);
+        self.start_prepared(task);
+    }
+
+    pub inline fn begin_retirement(_: *State) void {
+        const cs = cs_enter();
+        defer cs.leave();
+        retirement.open = false;
+    }
+
+    pub fn wake_retirement_worker(_: *State) void {
+        retirement.wake.give();
+    }
+
+    pub fn worker_quiet(_: *State) bool {
+        const cs = cs_enter();
+        defer cs.leave();
+        return retirement.running_calls == 0;
+    }
+
+    pub fn finish_retirement(self: *State, cutoff: Cutoff, keep_pool: bool) bool {
+        const task = retirement.task orelse return false;
+        {
+            const cs = cs_enter();
+            defer cs.leave();
+            if (self.events != null or self.callouts != null or task.state != .exited) return false;
+            const now = Park.lifecycle_now() catch fail("BLE NPL retirement clock unavailable");
+            if (!now.before(cutoff)) return false;
+            retirement.task = null;
+        }
+        if (self.event_pool.num_free != self.event_pool.num_blocks)
+            fail("BLE NPL event pool still owns live events after retirement");
+        if (!keep_pool) self.deinit_event_pool();
+        rtos.free_exited_task(self.allocator, task);
+        return true;
+    }
 };
 // The controller blob is a process-wide singleton; only ABI trampolines use this.
 var active: *State = undefined;
+inline fn callback_allocator() std.mem.Allocator {
+    return active.hook_allocator orelse active.allocator;
+}
+
+// The ABI dispatches one controller's NPL work at a time. This state is
+// cleared only when a new controller acquires that route.
+var retirement: struct {
+    task: ?*rtos.Task = null,
+    open: bool = true,
+    running_calls: usize = 0,
+    wake: rtos.Semaphore = .init(0, 1),
+} = .{};
 // IDF v6.1.1 builds the NPL callbacks the controller reaches from its IRAM code with
 // `IRAM_ATTR` (porting/npl/freertos/src/npl_os_freertos.c), so they and their helpers here
 // are in `.ram_text`; the init and deinit callbacks IDF leaves in flash stay there.
@@ -99,17 +160,19 @@ var active: *State = undefined;
 // error. `zig build test-ram-placement -Doptimize=ReleaseSmall` in
 // examples/espressif/esp checks linked images for any other path to flash.
 
-/// The only way out of a RAM callback on a fatal error: the call carries no flash constant.
-noinline fn fail(comptime message: []const u8) noreturn {
+/// The call carries no flash constant. Portable coexistence also keeps the handler in RAM.
+noinline fn fail(comptime message: [:0]const u8) linksection(if (pair_selected) ".iram1.esp154" else ".text.hal.radio.ble.npl.fail") noreturn {
     @branchHint(.cold);
+    if (pair_selected) @import("../coex_fatal.zig").panic(message);
     @panic(message);
 }
 /// Runs from flash: it calls the application's allocator.
 noinline fn alloc(comptime T: type) *T {
-    return active.allocator.create(T) catch @panic("BLE NPL allocation failed");
+    return callback_allocator().create(T) catch @panic("BLE NPL allocation failed");
 }
 fn object(comptime T: type, h: *Handle) linksection(".ram_text") *T {
-    return optional_object(T, h) orelse fail("BLE NPL object not initialized");
+    return optional_object(T, h) orelse
+        fail("BLE NPL object not initialized");
 }
 fn optional_object(comptime T: type, h: *Handle) linksection(".ram_text") ?*T {
     return @ptrCast(@alignCast(h.ptr));
@@ -146,7 +209,7 @@ fn eventq_deinit(h: *Handle) callconv(.c) void {
         ev.queue = null;
         ev.next = null;
     }
-    active.allocator.destroy(q);
+    callback_allocator().destroy(q);
     h.ptr = null;
 }
 fn eventq_get(h: *Handle, ms: u32) linksection(".ram_text") callconv(.c) ?*Handle {
@@ -154,15 +217,20 @@ fn eventq_get(h: *Handle, ms: u32) linksection(".ram_text") callconv(.c) ?*Handl
     const q = object(EventQueue, h);
     const cs = cs_enter();
     defer cs.leave();
-    return eventq_get_until(q, @call(.never_inline, rtos.ResolvedTimeout.init, .{timeout(ms)}), rtos.Semaphore.take_until);
+    return eventq_get_until(q, @call(.never_inline, rtos.ResolvedTimeout.init, .{timeout(ms)}), rtos.Semaphore.take_until, if (pair_selected) Park.parked_cutoff() else {});
 }
 
 fn eventq_get_until(
     q: *EventQueue,
     deadline: rtos.ResolvedTimeout,
     comptime wait: fn (*rtos.Semaphore, rtos.ResolvedTimeout) rtos.TimeoutError!void,
+    cutoff: if (pair_selected) ?Cutoff else void,
 ) linksection(".ram_text") ?*Handle {
     while (true) {
+        if (pair_selected) if (cutoff) |end| {
+            const clock = Park;
+            _ = (clock.WaitDeadline{ .cutoff = end }).remaining_ticks() catch return null;
+        };
         if (q.head) |ev| {
             q.head = ev.next;
             if (q.head == null) q.tail = null;
@@ -171,7 +239,12 @@ fn eventq_get_until(
             return ev.handle;
         }
         if (deadline == .non_blocking) return null;
-        @call(.never_inline, wait, .{ &q.wake, deadline }) catch return null;
+        if (pair_selected and cutoff != null) {
+            const clock = Park;
+            @call(.never_inline, rtos.take_before, .{ &q.wake, deadline, clock.WaitDeadline{ .cutoff = cutoff.? } }) catch return null;
+        } else {
+            @call(.never_inline, wait, .{ &q.wake, deadline }) catch return null;
+        }
         // The wake may have succeeded before expiry, and time can advance
         // before the queue retries its predicate.
         _ = deadline.tick() catch {
@@ -191,7 +264,7 @@ fn put(h: *Handle, eh: *Handle, front: bool) linksection(".ram_text") void {
     const ev = object(Event, eh);
     const cs = cs_enter();
     defer cs.leave();
-    if (ev.queue != null) return;
+    if ((pair_selected and !retirement.open) or ev.queue != null) return;
     ev.queue = q;
     if (front) {
         ev.next = q.head;
@@ -233,6 +306,17 @@ fn eventq_remove(h: *Handle, eh: *Handle) linksection(".ram_text") callconv(.c) 
     }
 }
 fn event_run(h: *Handle) linksection(".ram_text") callconv(.c) void {
+    if (pair_selected) {
+        const cs = cs_enter();
+        defer cs.leave();
+        if (!retirement.open) return;
+        retirement.running_calls += 1;
+    }
+    defer if (pair_selected) {
+        const cs = cs_enter();
+        defer cs.leave();
+        retirement.running_calls -= 1;
+    };
     object(Event, h).callback(h);
 }
 fn eventq_empty(h: *Handle) linksection(".ram_text") callconv(.c) bool {
@@ -307,7 +391,7 @@ fn event_set_arg(h: *Handle, arg: ?*anyopaque) linksection(".ram_text") callconv
 }
 fn mutex_init(h: *Handle) callconv(.c) c_int {
     // npl_freertos_mutex_init reports INVALID_PARAM on object allocation failure.
-    const m = active.allocator.create(Mutex) catch return invalid_param;
+    const m = callback_allocator().create(Mutex) catch return invalid_param;
     m.* = .{};
     h.ptr = m;
     return 0;
@@ -317,7 +401,7 @@ fn mutex_deinit(h: *Handle) callconv(.c) c_int {
     defer cs.leave();
     const m = optional_object(Mutex, h) orelse return invalid_param;
     if (!m.base.is_idle()) return bad_mutex;
-    active.allocator.destroy(m);
+    callback_allocator().destroy(m);
     h.ptr = null;
     return 0;
 }
@@ -333,11 +417,20 @@ fn mutex_pend(h: *Handle, ms: u32) linksection(".ram_text") callconv(.c) c_int {
         const cs = cs_enter();
         defer cs.leave();
         if (m.owner == task) {
+            if (pair_selected) {
+                const clock = Park;
+                if (clock.parked_cutoff()) |cutoff| _ = clock.park_wait_ticks(cutoff) catch return 6;
+            }
             m.depth += 1;
             return 0;
         }
     }
-    @call(.never_inline, rtos.Mutex.lock_with_timeout, .{ &m.base, timeout(ms) }) catch return timed_out;
+    if (pair_selected) {
+        const clock = Park;
+        if (clock.parked_cutoff()) |cutoff| {
+            @call(.never_inline, rtos.lock_until, .{ &m.base, timeout(ms), clock.WaitDeadline{ .cutoff = cutoff } }) catch return timed_out;
+        } else @call(.never_inline, rtos.Mutex.lock_with_timeout, .{ &m.base, timeout(ms) }) catch return timed_out;
+    } else @call(.never_inline, rtos.Mutex.lock_with_timeout, .{ &m.base, timeout(ms) }) catch return timed_out;
     const cs = cs_enter();
     defer cs.leave();
     m.owner = task;
@@ -361,14 +454,14 @@ fn sem_init(h: *Handle, n: u16) callconv(.c) c_int {
     // npl_freertos_sem_init reports INVALID_PARAM on object allocation
     // failure and asserts if the counting semaphore cannot be created.
     if (n > max_sem_count) @panic("BLE NPL semaphore initial count exceeds maximum");
-    const s = active.allocator.create(rtos.Semaphore) catch return invalid_param;
+    const s = callback_allocator().create(rtos.Semaphore) catch return invalid_param;
     s.* = .init(n, max_sem_count);
     h.ptr = s;
     return 0;
 }
 fn sem_deinit(h: *Handle) callconv(.c) c_int {
     const s = optional_object(rtos.Semaphore, h) orelse return invalid_param;
-    active.allocator.destroy(s);
+    callback_allocator().destroy(s);
     h.ptr = null;
     return 0;
 }
@@ -377,6 +470,13 @@ fn sem_pend(h: *Handle, ms: u32) linksection(".ram_text") callconv(.c) c_int {
     if (rtos.in_isr()) {
         if (ms != 0) fail("BLE NPL blocking semaphore pend in ISR");
         return if (@call(.never_inline, rtos.Semaphore.take_from_isr, .{s})) 0 else timed_out;
+    }
+    if (pair_selected) {
+        const clock = Park;
+        if (clock.parked_cutoff()) |cutoff| {
+            @call(.never_inline, rtos.take_with_cutoff, .{ s, timeout(ms), clock.WaitDeadline{ .cutoff = cutoff } }) catch return timed_out;
+            return 0;
+        }
     }
     @call(.never_inline, rtos.Semaphore.take_with_timeout, .{ s, timeout(ms) }) catch return timed_out;
     return 0;
@@ -413,13 +513,13 @@ fn callout_init(h: *Handle, q: ?*Handle, cb: Callback, arg: ?*anyopaque) callcon
     // lines 1014–1021 and 255–266. C6 returns BLE_NPL_ENOMEM (nimble_npl.h
     // line 36) for either allocation and rolls back the callout, where IDF
     // returns -1 for the callout and asserts on the nested event.
-    const co = active.allocator.create(Callout) catch {
+    const co = callback_allocator().create(Callout) catch {
         if (is_h2) @panic("BLE NPL allocation failed");
         return no_memory;
     };
     co.* = .{ .handle = h, .event = .{ .ptr = null }, .queue = q };
     const ev = take_event() orelse {
-        active.allocator.destroy(co);
+        callback_allocator().destroy(co);
         if (is_h2) fail("BLE NPL event pool exhausted");
         return no_memory;
     };
@@ -438,6 +538,7 @@ fn reset_callout(h: *Handle, ms: u32, comptime now: anytype) linksection(".ram_t
     if (ms > 0x7fffffff) return invalid_param;
     const cs = cs_enter();
     defer cs.leave();
+    if (pair_selected and !retirement.open) return invalid_param;
     const co = object(Callout, h);
     // IDF v6.1.1 npl_os_freertos.c:1154–1191 removes pending expiry on reset.
     event_reset(&co.event);
@@ -474,7 +575,7 @@ fn callout_deinit(h: *Handle) callconv(.c) void {
         co.destroy_pending = true;
     } else {
         event_deinit(&co.event);
-        active.allocator.destroy(co);
+        callback_allocator().destroy(co);
     }
 }
 fn callout_mem_reset(h: *Handle) linksection(".ram_text") callconv(.c) void {
@@ -517,7 +618,12 @@ fn clock_ticks() linksection(".ram_text") u52 {
         if (@hasDecl(microzig, "ble_scheduler_test")) return microzig.radio_test.npl_clock_ticks;
         return 0;
     }
+    if (pair_selected) return systimer.Unit.unit0.read_raw_resident(fail_clock);
     return systimer.Unit.unit0.read_resident();
+}
+
+fn fail_clock() linksection(".iram1.esp154") noreturn {
+    @import("../coex_fatal.zig").panic("BLE NPL SYSTIMER snapshot failed");
 }
 
 fn time_get() linksection(".ram_text") callconv(.c) u32 {
@@ -533,7 +639,17 @@ fn time_identity(n: u32) linksection(".ram_text") callconv(.c) u32 {
     return n;
 }
 fn time_delay(ms: u32) linksection(".ram_text") callconv(.c) void {
-    @call(.never_inline, rtos.sleep, .{duration_ms(ms)});
+    const duration = duration_ms(ms);
+    if (pair_selected) {
+        const clock = Park;
+        if (clock.parked_cutoff()) |cutoff| {
+            const ticks = clock.park_wait_ticks(cutoff) catch 0;
+            if (ticks == 0 or ticks < duration.to_ticks()) {
+                fail("shared radio BLE NPL delay exceeds reset deadline");
+            }
+        }
+    }
+    @call(.never_inline, rtos.sleep, .{duration});
 }
 fn critical_enter() linksection(".ram_text") callconv(.c) u32 {
     const enabled = microzig.cpu.interrupt.globally_enabled();
@@ -563,6 +679,7 @@ fn service(state: *State, comptime between_polls: fn (*State) void) void {
             const direct = blk: {
                 const cs = cs_enter();
                 defer cs.leave();
+                if (pair_selected and !retirement.open) return;
                 const now = state.observe_clock(clock_ticks());
                 var it = state.callouts;
                 while (it) |co| : (it = co.next) {
@@ -574,6 +691,7 @@ fn service(state: *State, comptime between_polls: fn (*State) void) void {
                         break :blk @as(?*Callout, null);
                     }
                     co.running = true;
+                    if (pair_selected) retirement.running_calls += 1;
                     break :blk @as(?*Callout, co);
                 }
                 break;
@@ -583,13 +701,20 @@ fn service(state: *State, comptime between_polls: fn (*State) void) void {
                 const cs = cs_enter();
                 defer cs.leave();
                 co.running = false;
+                if (pair_selected) retirement.running_calls -= 1;
                 if (co.destroy_pending) {
                     event_deinit(&co.event);
-                    active.allocator.destroy(co);
+                    callback_allocator().destroy(co);
                 }
             }
         }
-        wait_for_next_poll(rtos.sleep);
+        if (pair_selected) {
+            // Stop can wake an idle worker immediately. A concurrent stop
+            // before registration leaves the semaphore available.
+            retirement.wake.take_with_timeout(.{ .after = .from_ticks(1) }) catch |err| switch (err) {
+                error.Timeout => {},
+            };
+        } else wait_for_next_poll(rtos.sleep);
     }
 }
 
@@ -648,10 +773,24 @@ pub const funcs: Funcs linksection(".dram1.ble_npl_funcs") = .{};
 
 fn no_op_event(_: *Handle) callconv(.c) void {}
 
+test "BLE-only NPL worker allocation failure preserves the active route" {
+    const Worker = struct {
+        fn between_polls(_: *State) void {}
+    };
+    var incumbent: State = .{ .allocator = std.testing.allocator };
+    var rejected: State = .{ .allocator = .failing };
+    const previous_context = active;
+    active = &incumbent;
+    defer active = previous_context;
+
+    try std.testing.expectError(error.OutOfMemory, rejected.start(.lowest, Worker.between_polls));
+    try std.testing.expectEqual(&incumbent, active);
+}
+
 test "BLE-only NPL event re-init finds the live handle and callout deinit returns its event" {
     var state: State = .{ .allocator = std.testing.allocator };
     try state.init_event_pool(1);
-    defer state.deinit_event_pool_for_test();
+    defer state.deinit_event_pool();
     const previous_context = active;
     active = &state;
     defer active = previous_context;
@@ -689,7 +828,7 @@ test "BLE-only NPL callout init handles event pool exhaustion" {
         return error.SkipZigTest;
     var state: State = .{ .allocator = std.testing.allocator };
     try state.init_event_pool(0);
-    defer state.deinit_event_pool_for_test();
+    defer state.deinit_event_pool();
     const previous_context = active;
     active = &state;
     defer active = previous_context;
@@ -699,6 +838,10 @@ test "BLE-only NPL callout init handles event pool exhaustion" {
     try std.testing.expectEqual(null, state.callouts);
     try std.testing.expectEqual(null, state.events);
 }
+
+// H2 does not depend on the C6 reset coordinator.
+const pair_selected = @import("../radios.zig").ieee802154_coex_selected;
+const Park = if (pair_selected) microzig.hal.radio.bluetooth.NplPark else void;
 
 // The name matches the BLE-only C6 host filter but not the H2 one.
 test "C6 BLE-only and coexistence callout init returns ENOMEM when callout allocation fails" {
@@ -724,7 +867,7 @@ fn check_queued_expiry(comptime reset: bool) !void {
     const expect = std.testing.expectEqual;
     var state: State = .{ .allocator = std.testing.allocator };
     try state.init_event_pool(1);
-    defer state.deinit_event_pool_for_test();
+    defer state.deinit_event_pool();
     const previous_context = active;
     active = &state;
     defer active = previous_context;
@@ -786,9 +929,9 @@ test "BLE-only NPL event queue leaves a late event queued after a successful wak
 
     const cs = cs_enter();
     defer cs.leave();
-    try std.testing.expectEqual(null, eventq_get_until(&q, Model.expected, Model.wait));
+    try std.testing.expectEqual(null, eventq_get_until(&q, Model.expected, Model.wait, {}));
     try std.testing.expect(q.head == &event and q.tail == &event);
-    try std.testing.expectEqual(&handle, eventq_get_until(&q, .non_blocking, Model.wait).?);
+    try std.testing.expectEqual(&handle, eventq_get_until(&q, .non_blocking, Model.wait, {}).?);
 }
 
 test "BLE-only NPL reset after queued expiry cancels that event" {
@@ -838,7 +981,7 @@ test "BLE-only NPL callout waits the full interval across timer boundaries" {
     };
     var state: State = .{ .allocator = std.testing.allocator };
     try state.init_event_pool(1);
-    defer state.deinit_event_pool_for_test();
+    defer state.deinit_event_pool();
     const previous_context = active;
     active = &state;
     defer active = previous_context;
@@ -861,7 +1004,7 @@ test "BLE-only NPL callout queries use a continuous millisecond clock across tim
     const expect = std.testing.expectEqual;
     var state: State = .{ .allocator = std.testing.allocator };
     try state.init_event_pool(1);
-    defer state.deinit_event_pool_for_test();
+    defer state.deinit_event_pool();
     active = &state;
     defer active = undefined;
     const clock = &microzig.radio_test.npl_clock_ticks;

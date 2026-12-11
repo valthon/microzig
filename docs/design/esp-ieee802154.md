@@ -1,6 +1,6 @@
 # ESP32-C6/H2 IEEE 802.15.4 radio
 
-Covers: drivers/src/base/IEEE802154_Radio.zig, drivers/src/base/ieee802154_radio_tests.zig, port/espressif/esp/src/hal/radio.zig, port/espressif/esp/src/hal/radio/, port/espressif/esp/src/hal/analog/esp32_c6.zig, port/espressif/esp/src/hal/systimer.zig, port/espressif/esp/src/hal/system/esp32_c6.zig, port/espressif/esp/src/cpus/esp_riscv/esp32_c6.zig, examples/espressif/esp/src/selftest_ieee802154.zig, examples/espressif/esp/src/selftest_ieee802154_sec.zig, examples/espressif/esp/src/coex_compile_test.zig, examples/espressif/esp/src/selftest_ieee802154_iface.zig, examples/espressif/esp/src/ieee802154_bench.zig, examples/espressif/esp/build.zig
+Covers: drivers/src/base/IEEE802154_Radio.zig, drivers/src/base/ieee802154_radio_tests.zig, port/espressif/esp/src/hal/radio.zig, port/espressif/esp/src/hal/radio/, port/espressif/esp/src/hal/analog/esp32_c6.zig, port/espressif/esp/src/hal/systimer.zig, port/espressif/esp/src/hal/system/esp32_c6.zig, port/espressif/esp/src/cpus/esp_riscv/esp32_c6.zig, examples/espressif/esp/src/selftest_ieee802154.zig, examples/espressif/esp/src/selftest_ieee802154_sec.zig, examples/espressif/esp/src/selftest_ieee802154_iface.zig, examples/espressif/esp/src/ieee802154_bench.zig, examples/espressif/esp/build.zig
 
 ## Purpose
 
@@ -8,9 +8,11 @@ Implement [the portable radio contract](ieee802154.md#interface-guarantees) for 
 ([#49](https://github.com/valthon/microzig/issues/49)). Build and validate C6 first. H2 uses the
 same state machine after its separate chip bring-up.
 
-- C6 Wi-Fi/BLE coexistence ([#40](https://github.com/valthon/microzig/issues/40)) is out of scope.
-  Keep the compile-time combination rejection. If an existing RF owner prevents acquisition, return
-  Busy before touching MAC, clocks or PHY, and launch no RX, TX or ACK.
+- The [C6 coexistence delta](esp-ieee802154-coex.md) governs candidate and qualified
+  portable pair and triple images for [#40](https://github.com/valthon/microzig/issues/40).
+  Production admits each set after independent hardware qualification. Legacy
+  coexistence remains excluded. For exclusive operation, an incumbent RF owner
+  prevents acquisition before any MAC, clock or PHY change or launch.
 - OpenThread adapter internals ([#50](https://github.com/valthon/microzig/issues/50)) are out of scope.
 - Retrofitting the harness to the nRF52840 driver is out of scope.
 
@@ -22,7 +24,8 @@ same state machine after its separate chip bring-up.
   `ieee802154/portable_mac.zig:Executor` supplies shared MMIO and timer evidence.
   `ieee802154/portable_variant.zig` selects the MAC bank, PHY lifecycle and power encoding.
   Portable image-boot targets use `with_portable_ieee802154` to place ISR helpers
-  and compiler-generated constant data in internal RAM. An application hook
+  and compiler-generated constant data in internal RAM. C6 coexistence uses
+  `with_portable_ieee802154_coex` for its linker layout and ABI. An application hook
   that runs with cache disabled must also keep its code and context in RAM.
   Their HAL declares every top-level name of the shared HAL, so features such as the C6 LP
   companion work unchanged. A missing one fails the build.
@@ -32,9 +35,14 @@ same state machine after its separate chip bring-up.
   actions. Foreground and ISR use the same executor. The reducer imports no chip, blob or MMIO.
 - Migrate `selftest_ieee802154` to the portable API. Keep its peer, antenna and boot-test presets.
   Keep the security self-test in legacy mode.
-- `examples/espressif/esp/src/coex_compile_test.zig` explicitly selects legacy mode and still
-  instantiates the legacy `Radio.init` and `Radio.deinit` alongside Wi-Fi and BLE. Allow that
-  combination only in the existing compile-only test object. Production firmware rejects it.
+- The linked portable coexistence tests and selection failure probes run
+  under `test-coex-ieee802154` in the ESP examples. Legacy stays single-radio.
+
+Portable applications can opt into probe evidence by declaring
+`pub const esp_ieee802154_probe_peer = {};` in the firmware root module.
+This enables `Radio.probe_diagnostics`, including per-poll observations
+and cumulative CRC rejection counts. A rejected frame's bytes remain
+borrowed until the next poll.
 
 ## Invariants
 
@@ -43,9 +51,12 @@ same state machine after its separate chip bring-up.
   explicitly installs one level-triggered handler in slot 29. Map ZB_MAC and one image-selected
   `system.CPU_Interrupt` source to that slot on Enable. The software source pends work and wakes.
   Use `expect_handler` and reject resource collisions at comptime. An opted-out image has no
-  802.15.4 vector binding, handler, timer state or new blob reference. Compare loadable ELF sections and final flash bytes with the base
-  under identical toolchain, build options and paths. Compare symbols and slot disassembly for
-  non-802.15.4 C6 and H2 images, including C6 Wi-Fi/BLE, and C3 as a control.
+  802.15.4 vector binding, handler, timer state or new blob reference. Compare loadable ELF
+  sections and final flash bytes with the base at identical build paths, with the same toolchain
+  and options. Require exact ELF and flash identity for images without radio code. For stock
+  radio images, compare loadable sections and allow the ELF hash, checksum and digest in the ESP
+  image to reflect debug changes. Compare symbols and slot disassembly for the C6, H2 and C3
+  controls.
 - Use one stationary handle and a masked singleton route. Follow the portable [consumer
   trace](ieee802154.md#7-interface-consumer-trace), [contract across consumers](ieee802154.md#contract-across-consumers),
   [Overrun report](ieee802154.md#3-events--phases) and [Sticky fault](ieee802154.md#lifecycle-result-paths).
@@ -126,15 +137,18 @@ come from ESP-IDF v6.1.1 `ieee802154_common_ll.h`. The vendor paths are in
 | Data RX before our ACK or after ACK_TX_DONE, ACK timeout (16) or ACK coex abort (18) | RX_ABORT, RX_STOP (1) | `stop_rx`. The C6/nRF52840 interop trace confirms RX_STOP after ACK_TX_DONE. |
 | Our ACK in flight | RX_ABORT, TX_ACK_STOP (17) | `stop_tx_ack` |
 | Chained CCA or sender TX | TX_ABORT, TX_STOP (17) | `stop_tx_cca` delegates to `stop_tx` because TX may already have started. CCA_FAILED (24) and CCA_BUSY (25) are assessment outcomes. |
-| Peer ACK RX after ACK-requesting TX_DONE | TX_ABORT, RX_ACK_STOP (1) | `isr_handle_tx_done` advances to RX_ACK, handled by `stop_rx_ack`. Final settlement can observe TX_DONE and RX_ACK_STOP together. |
+| Peer ACK RX after ACK-requesting TX_DONE | TX_ABORT, RX_ACK_STOP (1) or TX_STOP (17) after verified peer watchdog STOP | `isr_handle_tx_done` advances to RX_ACK, handled by `stop_rx_ack`. The MAC can report sender STOP after software entered W. This applies to the software peer watchdog on H2 and C6. A valid co-latched ACK still earns completion. |
 | Standalone ED or CCA | RX_ABORT, ED_STOP (25) | `stop_ed`, `stop_cca` |
 
 A data RX retirement can also see TX_ACK_STOP after software releases a busy
 arm without an ACK obligation when hardware auto-ACK is enabled. RX_DONE with
 finished DMA or ACK_TX_DONE can establish this retirement path even when a
-co-latched data reject suppresses delivery and ACK credit. Accept
-this commanded abort after verified STOP with no successor SFD or END, and
-keep the DMA pin through the final snapshot and stale clear. For an active
+co-latched reject that retires the arm suppresses delivery and ACK credit. Accept
+this commanded abort or a classified ACK timeout or coexistence loss after
+verified STOP with no successor SFD or END, and keep the DMA pin through the final snapshot and stale clear. After a data
+reject that retires the arm, such as reason 7, a late RX_DONE can precede STOP. Accept
+reason 17 with that RX_DONE and no new SFD or ACK_TX_DONE, and drop the frame:
+its ACK was stopped, so the sender retries. For an active
 data arm whose first RX_DONE is in the final snapshot, reason 17 requires a
 classified ACK obligation. C6 can latch TX_ACK_STOP while waiting for software
 to generate the enhanced ACK, as observed in req-023 `B-c6test-close-test.log`
@@ -389,23 +403,24 @@ settlement. A current-attempt matching ACK_RX_DONE is sufficient without an RX S
 (ESP-IDF v6.1.1 `esp_ieee802154_dev.c:isr_handle_ack_rx_done`). In that case publish a null
 ACK timestamp. Clear both peer latches before arming each attempt.
 
-- **Data RX (R/B).** Reasons 2–9 reject the arm. A live RX_STOP (1) also rejects it before
-  DMA attribution. The H2 filter trace in req-018 sampled reason 1 on the malformed
-  probe before any STOP command. ESP-IDF v6.1.1
-  `esp_ieee802154_dev.c:isr_handle_rx_phase_rx_abort` treats RX_STOP as a no-op.
-  If an earlier SFD is recorded and a fresh SFD accompanies RX_DONE or ACK_TX_DONE,
-  a live reject cannot identify the earlier completion. Fault before discarding the
-  latches or attributing DMA. Otherwise suppress delivery and ACK credit from the
-  companion latches. On a busy auto-ACK arm, retain completion evidence for STOP
-  validation and hold its DMA lease until retirement. Release the reservation
-  and resume only a live continuation. Commanded RX STOP retires
-  an unfinished reception without a result and preserves a valid END already earned.
-  An unknown reason faults. The live RX_STOP rule applies only before an ACK is owed.
-  Cases: `live data RX_STOP rejects malformed reception and rearms`,
-  `a successor data reject cannot discard an earlier completion`, `precedence/data_reject`,
-  `precedence/data_stop_end`, `precedence/data_fault`. The reject case includes legacy
-  `ieee802154_rx.zig` test “filtered frame then valid frame completes within original receive window”.
-- **Our ACK (R/B → A, A).** A data reject suppresses that frame's ACK evidence. After accepted
+- **Data RX (R/B).** Before STOP, reasons 2–6, 8 and 9 without an END or ACK
+  terminal release frame ownership while retaining the RX command, DMA, reserved
+  slot and continuation timer. Clear the saved SFD and cancel the RX terminal
+  timer. Settings, transmit, sleep, channel changes and parking use their normal
+  unowned-arm paths. The settings generation pin, expired response arm and
+  exhausted CSMA backoff keep quiet handoff work pending across a Busy guard.
+  Retry on a fresh unowned sample. If the guard sees a reject without an END
+  or ACK terminal, proceed to STOP even if the earlier RX state sample showed
+  an active reception. If the guard consumes a pending CSMA slot, rearm the
+  slot for the next service unless the handoff cancels TX. A verified STOP
+  snapshot leaves the continuation latch for service or cancellation.
+  Reason 7 retires the arm
+  because the MAC needs RX_START after grant loss. Preserve existing handling for
+  uncommanded RX_STOP (1), unknown reasons and own-ACK reasons. Once STOP is
+  issued, use the retirement rules with the departing arm's DMA pinned.
+  The diagnostic retention path can consume the arm's slot for tagged CRC or
+  coex evidence and retire the arm before reserving another slot.
+- **Our ACK (R/B → A, A).** Use the co-latch table below for data rejects. After accepted
   RX, ACK timeout or coex abort defeats co-latched ACK_TX_DONE and publishes the frame with flags
   clear. An ACK-security error faults in portable mode. Quiet RX commitment excludes a
   STOP that interrupts an owed ACK.
@@ -428,19 +443,36 @@ ACK timestamp. Clear both peer latches before arming each attempt.
   For a retained sender producer, classify both abort sources in the final read and
   preserve published results. A peer TX_ABORT reason goes to the ACK rule after valid TX_DONE. Cases: `precedence/tx_cca_abort`, `precedence/tx_stop_end`, `precedence/tx_fault`.
 - **ACK candidate (C/T settlement, W).** Reasons 2–6, 8 and 9 reject the candidate and suppress its
-  co-latched ACK_RX_DONE. A CRC-good but nonmatching DMA candidate also rejects. If MAC status
-  still shows ACK RX active, retain the original wait. If it ended on rejection, resolve no-ACK.
+  co-latched ACK_RX_DONE. A CRC-good but nonmatching DMA candidate also rejects. For a
+  hardware reject, keep the original wait for the matching ACK or timeout. For a
+  nonmatching ACK_RX_DONE without a reject reason, resolve no-ACK if ACK RX ended.
   MAC timeout resolves no-ACK unless valid matching ACK_RX_DONE also proves completion, following
   vendor ISR ordering. Commanded ACK RX STOP preserves an earned match or resolves no-ACK
   without retry. Coex break under exclusive ownership, other unexpected aborts and unreadable
   producer state fault. Once valid TX_DONE establishes sender ACK wait, a fault or
   unexpected abort in C/T or W terminates no_ack unless a valid matching ACK survives
-  precedence. An earned match yields acked. Neither fault outcome retries. Cases: `precedence/peer_reject_active`, `precedence/peer_reject_terminal`,
+  precedence. An earned match yields acked. Neither fault outcome retries. Cases: `precedence/peer_reject_active`, `precedence/peer_reject_inactive_sample`,
   `precedence/peer_timeout_done`, `precedence/peer_stop_done`, `precedence/peer_fault`.
 - **Measurement (M).** ED_ABORT or ED_COEX_REJECT ends with Aborted and suppresses ED_DONE.
   Commanded ED STOP preserves an earned result or publishes Aborted. Unknown or uncommanded
   STOP reasons fault. Cases: `precedence/ed_abort`, `precedence/ed_stop_done`,
   `precedence/ed_fault`. Standalone CCA uses the same rule.
+
+For ordinary data rejects before STOP, reconcile co-latched evidence before clearing it.
+
+| Co-latched evidence in R/B | Result |
+| --- | --- |
+| Reject with neither RX_END nor ACK_TX_DONE | Discard any co-latched SFD and its watchdog. Keep the arm unclaimed and accept a subsequent END. |
+| RX_RESTART + RX_END with finished DMA, no ACK_TX_DONE, no active reception and no competing SFD | Validate and deliver with the END-based timestamp. Settle a later ACK terminal normally. If filter, CRC or DMA validation fails, retire the arm and account for any hardware ACK while retiring. |
+| Other reject + RX_END, or any reject + ACK_TX_DONE | Release the arm and preserve the retirement evidence for STOP. Suppress delivery and ACK credit. Tagged diagnostics can retain eligible CRC-rejected DMA. A fresh SFD after a saved SFD with a co-latched END or ACK terminal is the existing ambiguity fault. |
+
+ESP-IDF v6.1.1 masks ordinary RX and peer ACK RX rejects in
+`esp_ieee802154_dev.c:ieee802154_mac_init` and restores the ordinary RX mask in
+`next_operation` after timed RX. The C6 and H2 LL share the reason codes and
+interrupt-mask helpers in `ieee802154_common_ll.h`. The peer path enables
+RX_ACK_TIMEOUT and leaves the per-candidate aborts to the test path in
+`isr_handle_tx_abort`. The portable driver keeps the reject interrupts for
+ownership and diagnostics while retaining the existing hardware ACK wait.
 
 | Event | D | I | R | B | A | C | T | W | M | Cleared |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
@@ -454,7 +486,7 @@ ACK timestamp. Clear both peer latches before arming each attempt.
 | TX_ABORT with reason | Stale (`E/tx_abort/D`) | Stale (`E/tx_abort/I`) | Stale (`E/tx_abort/R`) | Stale (`E/tx_abort/B`) | Stale (`E/tx_abort/A`) | Sender or peer precedence by reason (`E/tx_abort/C`) | Sender or peer precedence by reason (`E/tx_abort/T`) | Apply peer candidate precedence (`E/tx_abort/W`) | Stale (`E/tx_abort/M`) | W1C after classification, including rejected companion latches |
 | ED_DONE | Stale (`E/ed_end/D`) | Stale (`E/ed_end/I`) | Stale (`E/ed_end/R`) | Stale (`E/ed_end/B`) | Stale (`E/ed_end/A`) | Disabled for chained CCA; MAC owns launch (`E/ed_end/C`) | Stale (`E/ed_end/T`) | Stale (`E/ed_end/W`) | Measurement precedence; publish peak or clear (`E/ed_end/M`) | After reading peak/clear; before another assessment |
 | MAC TIMER0 compare | Stale (`E/deadline/D`) | Stale (`E/deadline/I`) | Expire response; finish owned frame or close quiet RX (`E/deadline/R`) | Assess current owner; charge busy or start CCA (`E/deadline/B`) | Expire response or charge busy; finish ACK (`E/deadline/A`) | Stale (`E/deadline/C`) | Stale (`E/deadline/T`) | Stale; MAC owns sender wait (`E/deadline/W`) | Stale (`E/deadline/M`) | Mask, acknowledge and clear old role before arming next |
-| MAC TIMER1 terminal deadline | Ignore isolated timer (`E/watchdog/D`) | Stale (`E/watchdog/I`) | Fault missing owned RX terminal (`E/watchdog/R`) | Fault missing owned RX terminal (`E/watchdog/B`) | Fault missing ACK terminal (`E/watchdog/A`) | Fault missing assessment or TX progress; apply ACK-wait result if reached (`E/watchdog/C`) | Fault missing TX terminal; apply ACK-wait result if reached (`E/watchdog/T`) | H2 retires a missing ACK outcome through STOP. C6 faults. Settle any earned match first (`E/watchdog/W`) | Fault missing measurement terminal (`E/watchdog/M`) | Settle surviving completions first; clear retired role before rearm |
+| MAC TIMER1 terminal deadline | Ignore isolated timer (`E/watchdog/D`) | Stale (`E/watchdog/I`) | Fault missing owned RX terminal (`E/watchdog/R`) | Fault missing owned RX terminal (`E/watchdog/B`) | Fault missing ACK terminal (`E/watchdog/A`) | Fault missing assessment or TX progress; apply ACK-wait result if reached (`E/watchdog/C`) | Fault missing TX terminal; apply ACK-wait result if reached (`E/watchdog/T`) | Retire a missing ACK outcome through verified STOP. Resolve no-ACK or retry after retirement. Settle any earned match first (`E/watchdog/W`) | Fault missing measurement terminal (`E/watchdog/M`) | Settle surviving completions first; clear retired role before rearm |
 | Latch at foreground handoff | Isolate stale IRQ (`E/boundary/D`) | Verify retirement and clear stale bits before launch (`E/boundary/I`) | Apply quiet commitment, then reconcile STOP snapshot (`E/boundary/R`) | Apply quiet commitment or charge busy assessment (`E/boundary/B`) | Service ACK; Busy for disruptive admission (`E/boundary/A`) | Settle CCA and TX/peer evidence after STOP (`E/boundary/C`) | Settle TX/peer evidence after STOP (`E/boundary/T`) | Settle old ACK outcome after STOP (`E/boundary/W`) | Settle measurement after STOP (`E/boundary/M`) | Clear consumed snapshot bits, then clear stale bits before rearm |
 | Software work/wake | Ignore isolated source (`E/wake/D`) | Resolve then notify (`E/wake/I`) | Resolve then notify (`E/wake/R`) | Resolve then notify (`E/wake/B`) | Resolve then notify (`E/wake/A`) | Resolve then notify (`E/wake/C`) | Resolve then notify (`E/wake/T`) | Resolve then notify (`E/wake/W`) | Resolve then notify (`E/wake/M`) | Save logical wake before clearing software source; consume at delivery |
 
@@ -476,6 +508,19 @@ from ESP-IDF v6.1.1 `esp_ieee802154_dev.c:ieee802154_rx_frame_info_update`.
 ### 4. Entry points × phases
 
 GAP-close and GAP-watchdog qualify the bounded Close and lifecycle calls.
+The table gives base results. In C6 portable coexistence images apply the
+[coexistence entry guards](esp-ieee802154-coex.md#4-entry-points--phases) first.
+Concrete Init/Deinit return `WouldBlock` from a callback or ISR. Portable Enable/Disable
+return `Busy`. A shared-release refusal precedes Close and leaves all state and
+leases intact. BLE controller start/stop and shared reset may enter with the
+portable MAC live or asleep. The [shared reset transaction](esp-ieee802154-coex.md#shared-reset-transaction)
+fences launches, drains owed ACKs, settles results and verifies retirement before
+reset. Park settlement differs from cancellation by retaining the earned
+Pending window and its original cutoff, deferred Receive, unconsumed explicit
+Receive and active idle-RX request independently of policy. Apply ordinary
+window expiry before reopening any RX. Restore BTBB and ZB policy before
+reopening service. Quarantine blocks the reset. After a TX break, Close
+includes separate verified recovery retirement under the existing deadline.
 `F/x/y` selects call row `x` under phase `y`. A grouped row expands to every named call.
 `Run` includes ownership checks and synchronous settlement where the call changes hardware.
 Admission queries see the settled phase, including A entered in the prologue. Unowned handles
@@ -592,7 +637,7 @@ Use TIMER1 for these waits. Program it before issuing a producer command, or whe
 SFD/END evidence for the next wait. Clear the previous role before rearming. Keep the RX or ACK deadline while its phase drains.
 Switch to the STOP role only when issuing STOP.
 Use surviving terminal evidence before an expired compare. With no terminal at the deadline,
-record a sticky fault and retire the operation, except for H2 peer ACK timeout below.
+record a sticky fault and retire the operation, except for the H2 and coexistence C6 peer ACK timeout below.
 TIMER1 remains off in enabled idle and quiet
 RX. Both MAC timers and SYSTIMER are assumed to advance while used.
 
@@ -610,7 +655,8 @@ A co-latched transition retires only the old compare role. Arm only the survivin
 | Our ACK in A | Accepted RX_DONE before v2 notify; legacy auto-ACK already enabled. | 192 µs + at most 4256 µs ACK airtime + G | Fault if no ACK terminal; publish reserved RX with verified flags |
 | CCA→TX in C | Before CCA_TX_START | 256 µs launch lead + 4256 µs maximum PPDU airtime + G | Fault if no valid TX_DONE or classified CCA abort within the assessment and transmission bound. A missing TX SFD cannot fault a transmission within that bound |
 | Data TX in T | Before direct TX_START or on CCA TX SFD replay | From launch: (98 µs direct or 256 µs chained lead) + PPDU airtime + G | Fault if no TX_DONE or classified abort |
-| ACK wait in W | On TX_DONE replay | From first serviced TX_DONE: MAC ACK wait + G | H2 issues STOP, settles its final snapshot and treats verified retirement without a match as no ACK. C6 faults on missing MAC outcome. A candidate never extends the bound |
+| ACK wait in W | On TX_DONE replay | From first serviced TX_DONE: MAC ACK wait + G | Issue STOP and settle its final snapshot. Verified retirement without a match earns no ACK or a retry. A candidate never extends the bound |
+| Peer watchdog during Close | Keep any observed expiry. Otherwise sample immediately before the STOP write against the original compare | MAC TIMER1 and SYSTIMER service clock | Preserve a valid co-latched ACK on verified STOP. Sleep, Disable and Deinit suppress retry and new receive admission |
 | ED/CCA in M | Before ED_START | 146 µs + (ED duration or 128 µs CCA) + G | Fault if no ED_DONE or classified abort |
 | Synchronous STOP | Before STOP | 10 ms, the in-tree legacy `Radio.stop` budget | Wait on process flags before the only event snapshot. Settle complete evidence and finished DMA even on timeout. Quiet RX also meets the fast commitment bound. Fault if retirement fails. GAP-close |
 | Reset verification | At reset escalation after failure | Check readback immediately in ISR. In synchronous FG allow at most 10 ms on SYSTIMER | Isolate IRQ sources. Quarantine if DMA retirement or isolation cannot be verified |
@@ -672,7 +718,7 @@ Use the v5.5.1 equivalents to verify the actual blob ABI on C6.
 
 ### PHY tracking and teardown
 
-The RF lease runs the default BT/802.15.4 tracking group through
+For standalone 802.15.4, the RF lease runs the default BT/802.15.4 tracking group through
 `phy_param_track_tot(false, true)`. ESP-IDF v6.1.1
 `esp_phy/src/phy_common.c:phy_track_pll_internal` uses this call for
 temperature-driven RFPLL and TX power correction. The tracker checks for
@@ -683,9 +729,17 @@ tracking call performs temperature sampling and RF adjustments in task
 context. Portable images reserve a scheduler priority above every
 application priority, including when `priority_bits = 1`. Mutex inheritance
 can temporarily lend that priority to the task holding the PHY lock.
-The derived H2 CPU image resolves the private scheduler vector from the
-shared CPU source. Stock builds keep their ELF symbol numbering and
-their packaged digests.
+The H2 portable image-boot configuration adds the scheduler's private vector
+through the shared CPU source.
+
+In a [C6 portable coexistence image](esp-ieee802154-coex.md#invariants), the first common
+reference starts the worker at the same reserved priority and allocates the
+disarmed timer. The first active PHY modem arms tracking. The worker passes
+the live Wi-Fi flag and the live BT/802.15.4 group to `phy_param_track_tot`.
+Portable Enable adds its flag. Disable clears only its flag after verified
+retirement, and only the last active modem disarms tracking and closes RF.
+Portable Deinit releases its common reference. Only final common release joins
+the worker and frees its nodes.
 
 The portable scheduler interrupt, its queue operations and its constants
 are RAM-resident. A tick still accounts for time and wakes expired tasks
@@ -697,7 +751,7 @@ ESP-IDF v6.1.1 `soc/{esp32c6,esp32h2}/register/soc/extmem_reg.h`.
 The rev0 ROM implementations of `Cache_Disable_ICache` and
 `Cache_Suspend_ICache` set both `CACHE_L1_CACHE_SHUT_BUS` bits.
 
-| Phase | C6 | H2 |
+| Phase | Standalone C6 | Standalone H2 |
 | --- | --- | --- |
 | Init, RF off | The common radio allocates a disarmed PHY timer. | Allocate the disarmed tracking task from the caller's allocator. The portable HAL initializes the scheduler on CPU slot 31 with SYSTIMER alarm 0 and CPU software source 0. These are reserved by this image target. |
 | Enable, first RF lease | Calibrate or wake under the existing PHY mutex, then start the common timer. The portable timer worker preempts the foreground. | Give modem master M4 DMA access before calibration or wake in the owner task, then arm the tracking worker. Its mutex guards the deadline and vendor tracking call. |
@@ -711,17 +765,17 @@ without IDF's default NVS calibration reuse because this radio has no
 calibration storage policy. The lease does not install modem retention links
 or antenna switching because this driver retains RF in Sleep and does not
 expose IDF's antenna configuration. Debug temperature overrides and usage
-recording are off by default in IDF. The pinned C6 and H2 archives lack the
-v6.1.1 bounded `phy_wait_freq_hw_hop_done` ABI. Their older
-`wait_freq_set_busy` can spin without a timeout. Release relies on verified
-MAC retirement and the pinned PHY close sequence.
+recording are off by default in IDF. The pinned C6
+`phy_wait_freq_hw_hop_done` forwards to `phy_wait_freq_set_busy`.
+Do not infer a bounded wait from the entry point's name. Release relies on
+verified MAC retirement and the pinned PHY close sequence.
 
 ### C6 and H2 backend
 
 Paths below are under ESP-IDF v6.1.1 `components/`. Only the backend selects these values,
 interrupt routes, calibration, clock/PHY lifecycle and register definitions. Use generated
-MMIO and port patches for missing metadata. Both targets retain the pinned v5.5.1 PHY ABI
-and archives already packaged by the port. The H2 portable target adds its matching BTBB
+MMIO and port patches for missing metadata. Keep each target's PHY ABI and
+archives already packaged by the port. The H2 portable target adds its matching BTBB
 archive only when selected. H2 hardware qualification is pending.
 
 | Item | C6 | H2 | Vendor source |
@@ -897,9 +951,12 @@ reuse each fail comparison.
   TIMER1 compare before, at and after the terminal boundary. Check one fault, the owed results
   and no early DMA reuse. A quiet idle handle arms no terminal deadline.
 
-Run the `wire/*` families and portable wrapper fixtures. Keep the legacy host fixtures and
-security self-test in the legacy build. Keep compiling the coexistence test object from the
-examples test target. Declare `esp_ieee802154_portable` in the image root to select
+Run the `wire/*` families and portable wrapper fixtures. The legacy build retains
+its host fixtures and security self-test. The linked portable C6 pair and triple
+images exercise production selection. Compile-failure probes cover legacy coexistence,
+layout mismatch and unsupported targets.
+Use the [coexistence qualification and byte-identity checks](esp-ieee802154-coex.md#evidence).
+Declare `esp_ieee802154_portable` in the image root to select
 the portable driver and derive the target for its internal-RAM layout. On the stock C6
 target, an unused declaration compiles and has no effect. The declaration makes
 access to the legacy driver a compile error. The derived target requires the
@@ -973,16 +1030,15 @@ Expect no `CLOSE_MATRIX fault` and both ESP runs to reach DONE.
 
 Run `bench_watchdog` in roles `t` and `p` to qualify the sender watchdog. For
 `missing_peer_ack`, check the 1184 µs budget from the `tx_done` trace point
-(864 µs MAC wait plus the 320 µs service guard). H2 must return `no_ack` after
-verified STOP with no fault. C6 still checks watchdog reset.
+(864 µs MAC wait plus the 320 µs service guard). Both chips must return
+`no_ack` after verified STOP with no fault. Other missing terminals still use fault recovery.
 
 The H2 peer capture in req-021 shows TX_DONE for DSN 133 and TX_PROC still
 active in W at the compare, with neither ACK_RX_DONE nor TX_ABORT. The
 passive capture shows data TX and no ACK. ESP-IDF v6.1.1
 `components/ieee802154/driver/esp_ieee802154_dev.c:isr_handle_tx_done`
 arms a software timeout in production mode, and
-`ieee802154_rx_ack_timeout_callback` reports NO_ACK. The portable H2 fallback
-uses the existing bounded STOP and the protocol wait above. A matching terminal
+`ieee802154_rx_ack_timeout_callback` reports NO_ACK. The portable fallback on both chips uses bounded STOP and the protocol wait above. A matching terminal
 in the final read still wins. With idle RX disabled, a matching Pending ACK to
 a Data Request opens the 100 ms response window after automatic verified STOP.
 Cancellation and failed STOP suppress that window. Retry starts only after verified retirement and
@@ -1025,9 +1081,10 @@ peer ACK co-latched with ACK timeout still qualifies as an earned terminal.
 Chained CCA_BUSY and CCA_FAILED in service
 or the verified STOP snapshot complete with no TX start and earn no STOP
 coverage. A natural RX rejection or ED/CCA abort also earns no STOP coverage.
-Attribute RX evidence to the arm that latched the probe's SFD. C6 can retire a
-previous RX arm on RX_RESTART before the probe arrives, and an RX_RESTART on
-the probe arm earns no timing coverage. For own-ACK trials,
+Attribute RX evidence to the arm that latched the probe's SFD. RX_RESTART can
+clear frame ownership within the same arm. A probe that ends with RX_RESTART latched
+is delivered and scored normally; one whose evidence was discarded earns no
+timing coverage. For own-ACK trials,
 derive RX delivery from RX_DONE and verify ACK flags separately. A request with
 its first RX_DONE in the verified STOP snapshot and a commanded RX or ACK abort
 can be delivered with both flags clear before any Pending or Notify write.
@@ -1111,6 +1168,14 @@ outcomes, at least one busy arm and zero duplicates. Internal
 chained assessment duration and exact preamble ordering remain open.
 The quiet STOP budget starts before the initial guard reads and runs through the first MAC process readback that
 verifies retirement.
+
+The coexistence bench reads diagnostic metadata from the last polled result.
+The TX terminal keeps any original Pending cutoff and its recorded MAC cause.
+An opt-in RX diagnostic can retain completed rejected DMA for independent
+identity checking by the caller. It borrows the frame until the next poll.
+The cutoff query keeps the producer armed and considers event backlog,
+owned RX and ACK settlement, and the RX abort latch. See
+[coexistence qualification](esp-ieee802154-coex.md#qualification-inputs-and-scoring).
 
 ## Open questions
 

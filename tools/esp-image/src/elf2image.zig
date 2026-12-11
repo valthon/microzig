@@ -27,6 +27,7 @@ const CLI_Args = struct {
     flash_freq: ?FlashFreq = null,
     flash_mode: ?FlashMode = null,
     flash_size: ?FlashSize = null,
+    app_partition_size: ?u32 = null,
     flash_mmu_page_size: ?Flash_MMU_PageSize = null,
     segments: bool = false,
 
@@ -42,6 +43,7 @@ const CLI_Args = struct {
         \\--flash_freq=<FlashFreq>                   SPI Flash frequency (H2: 16m, 32m, 64m)
         \\--flash_mode=<FlashMode>                   SPI Flash mode
         \\--flash_size=<FlashSize>                   SPI Flash size in megabytes
+        \\--app_partition_size=<u32>                 Maximum packaged app size in bytes
         \\--flash_mmu-page_size=<FlashMMU_PageSize>  Flash MMU page size
         \\--segments                                 Use program headers instead of section headers
         \\<str>
@@ -229,6 +231,17 @@ pub fn main(init: std.process.Init) !void {
         }
     }
 
+    if (cli_args.app_partition_size) |capacity| {
+        const body_size = esp_image.IMAGE_HEADER_LEN + segment_data.written().len;
+        const size = image_size(body_size, !cli_args.no_digest);
+        check_partition_size(size, capacity) catch |err| {
+            std.log.err("ESP app image is {d} bytes, exceeding its {d}-byte partition by {d} bytes", .{
+                size, capacity, size - capacity,
+            });
+            return err;
+        };
+    }
+
     const output_file = try std.Io.Dir.cwd().createFile(io, output_path, .{});
     defer output_file.close(io);
     var output_file_writer = output_file.writer(io, &.{});
@@ -269,6 +282,22 @@ pub fn main(init: std.process.Init) !void {
         try output_file_writer.interface.writeAll(&sha256_hasher.hasher.finalResult());
         try output_file_writer.interface.flush();
     }
+}
+
+fn image_size(body_size: usize, digest: bool) usize {
+    const through_checksum = std.mem.alignForward(usize, body_size + 1, 16);
+    return through_checksum + if (digest) @as(usize, Sha256.digest_length) else 0;
+}
+
+fn check_partition_size(size: usize, capacity: u32) error{AppPartitionOverflow}!void {
+    if (size > capacity) return error.AppPartitionOverflow;
+}
+
+test "app partition limit includes checksum alignment and optional digest" {
+    const capacity = 0x100000;
+    try check_partition_size(image_size(capacity - 1, false), capacity);
+    try check_partition_size(image_size(capacity - 33, true), capacity);
+    try std.testing.expectError(error.AppPartitionOverflow, check_partition_size(image_size(capacity - 32, true), capacity));
 }
 
 /// Merges address-sorted segments on their real lengths, then pads each to a

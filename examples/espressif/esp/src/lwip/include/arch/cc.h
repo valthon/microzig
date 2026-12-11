@@ -15,13 +15,15 @@ extern void lwip_diag(const char *msg, const char *file, int line);
 
 #define LWIP_ASSERT_CORE_LOCKED()   do { lwip_assert_core_locked(); } while (0)
 
+/* __FILE_NAME__ keeps the build path out of the image: these strings sit in
+ * RAM when 802.15.4 runs beside Wi-Fi, so a longer path costs boot stack. */
 #define LWIP_PLATFORM_DIAG(x)                                                  \
     do {                                                                       \
-        lwip_diag((msg), __FILE__, __LINE__);                                  \
+        lwip_diag((msg), __FILE_NAME__, __LINE__);                             \
     } while (0)
 #define LWIP_PLATFORM_ASSERT(msg)                                              \
     do {                                                                       \
-        lwip_assert((msg), __FILE__, __LINE__);                                \
+        lwip_assert((msg), __FILE_NAME__, __LINE__);                           \
     } while (0)
 
 #define BYTE_ORDER LITTLE_ENDIAN

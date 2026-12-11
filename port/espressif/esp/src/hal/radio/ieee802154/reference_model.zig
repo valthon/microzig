@@ -220,6 +220,7 @@ const Reception = struct {
     channel: u8,
     request: ?u32,
     settings: Settings,
+    generation: u32,
     saved: ?Radio.RxFrame = null,
     stamp: ?u64 = null,
     air_ack: ?usize = null,
@@ -311,6 +312,7 @@ pub const Model = struct {
     terminal_busy: bool = false,
     closing_snapshot: bool = false,
     retiring_rx_unowed_ack: bool = false,
+    retiring_rx_rejected: bool = false,
     reset_verified: bool = true,
     failure: ?Radio.FaultReason = null,
     sticky: Radio.FaultPending = .{},
@@ -507,6 +509,10 @@ pub const Model = struct {
                         switch (latch.latch) {
                             .rx_abort => {
                                 self.evidence.rx_reason = latch.reason;
+                                switch (latch.reason) {
+                                    2...6, 8, 9 => self.air.receiving = false,
+                                    else => {},
+                                }
                                 if (latch.reason == 16 or latch.reason == 18) self.stop_air_ack();
                             },
                             .tx_abort => self.evidence.tx_reason = latch.reason,
@@ -713,6 +719,7 @@ pub const Model = struct {
             .channel = channel,
             .request = if (origin == .ordinary and self.request != null) self.request.?.id else null,
             .settings = self.settings,
+            .generation = self.generation,
         };
         self.emit(.{ .dma_rx = slot });
         self.reach(.dma);
@@ -774,30 +781,65 @@ pub const Model = struct {
         self.deadline = null;
     }
 
-    fn receive_evidence(self: *Model, evidence: Evidence, closing: bool, faulting: bool) ?Radio.FaultReason {
+    fn ordinary_reject(reason: u8) bool {
+        return switch (reason) {
+            2...6, 8, 9 => true,
+            else => false,
+        };
+    }
+
+    fn frame_reject_only(evidence: Evidence) bool {
+        const bits = evidence.bits;
+        return bits.contains(.rx_abort) and ordinary_reject(evidence.rx_reason) and
+            !bits.contains(.rx_end) and !bits.contains(.our_ack);
+    }
+
+    fn drop_rejected_rx(self: *Model, bits: Bits, closing: bool) void {
+        if (!closing and self.terminal_busy and !self.reception.?.settings.promiscuous) {
+            self.retiring_rx_rejected = true;
+            if ((bits.contains(.rx_end) and self.air.rx != null) or bits.contains(.our_ack))
+                self.retiring_rx_unowed_ack = true;
+        }
+        self.release_rx(closing);
+    }
+
+    fn receive_evidence(self: *Model, evidence: Evidence, closing: bool, stopped: bool, faulting: bool) ?Radio.FaultReason {
         const rx = &self.reception.?;
         const bits = evidence.bits;
-        const reason = if (bits.contains(.rx_abort)) evidence.rx_reason else null;
+        var reason = if (bits.contains(.rx_abort)) evidence.rx_reason else null;
         const ack_phase = self.armed == .A;
         if (!ack_phase) {
-            if ((!closing and reason == 1) or (reason != null and reason.? >= 2 and reason.? <= 9)) {
-                if (!closing and self.terminal_busy and !rx.settings.promiscuous and
-                    ((bits.contains(.rx_end) and self.air.rx != null) or bits.contains(.our_ack)))
-                    self.retiring_rx_unowed_ack = true;
-                self.release_rx(closing);
+            if (!closing and frame_reject_only(evidence)) {
+                rx.stamp = null;
+                self.deadline = null;
+                return null;
+            }
+            const restart_end = !closing and reason == 9 and bits.contains(.rx_end) and
+                self.air.rx != null and !self.air.receiving and !bits.contains(.our_ack) and
+                (rx.stamp == null or !bits.contains(.rx_sfd));
+            if (restart_end) {
+                rx.stamp = null;
+                self.deadline = null;
+                reason = null;
+            } else if ((!closing and reason == 1) or (reason != null and reason.? >= 2 and reason.? <= 9)) {
+                self.drop_rejected_rx(bits, closing);
                 return null;
             }
             const invalid_abort = if (reason) |value|
                 !(closing and value == 1) and value != 16 and value != 18 and value != 17
             else
                 false;
-            if (bits.contains(.rx_sfd)) rx.stamp = rx.stamp orelse self.now;
+            if (!restart_end and bits.contains(.rx_sfd)) rx.stamp = rx.stamp orelse self.now;
             if (self.air.receiving and self.deadline == null and !closing and !faulting and !bits.contains(.rx_end))
                 self.bound(self.now +% (4096 + 320));
             if (bits.contains(.rx_end)) if (self.air.rx) |air_frame| {
                 var frame = air_frame;
                 frame.bytes = air_frame.rx_dma_bytes orelse air_frame.bytes;
                 const reception = mac.receive(&rx.settings, frame.bytes, frame.crc and frame.channel == rx.channel);
+                if (restart_end and !reception.accepted) {
+                    self.drop_rejected_rx(bits, closing);
+                    return null;
+                }
                 if (self.terminal_busy and !rx.settings.promiscuous and reception.ack == null)
                     self.retiring_rx_unowed_ack = true;
                 if (!reception.accepted) {
@@ -813,8 +855,8 @@ pub const Model = struct {
                     if (reason == 17 and closing) {
                         const completed = bits.contains(.our_ack);
                         if (ack.autonomous) {
-                            if (!self.stop_verified and !completed) return .producer_revocation;
-                        } else if (!self.stop_verified or completed) return .producer_revocation;
+                            if (!stopped and !completed) return .producer_revocation;
+                        } else if (!stopped or completed) return .producer_revocation;
                     }
                     if (!closing and !faulting and !bits.contains(.our_ack) and reason != 16 and reason != 17 and reason != 18) {
                         self.bound(self.now +% (192 + 4256 + 320));
@@ -979,7 +1021,7 @@ pub const Model = struct {
             bits.contains(.peer_sfd) or bits.contains(.peer_ack);
     }
 
-    fn sender_evidence(self: *Model, evidence: Evidence, peer_active: bool, closing: bool, faulting: bool, sealing: bool, purpose: ?Close) ?Radio.FaultReason {
+    fn sender_evidence(self: *Model, evidence: Evidence, peer_active: bool, closing: bool, stopped: bool, faulting: bool, sealing: bool, purpose: ?Close) ?Radio.FaultReason {
         const tx = &self.sender.?;
         const bits = evidence.bits;
         const reason = if (bits.contains(.tx_abort)) evidence.tx_reason else null;
@@ -1040,7 +1082,8 @@ pub const Model = struct {
             return null;
         }
         const reject_reason = if (reason) |code| (code >= 2 and code <= 6) or code == 8 or code == 9 else false;
-        const commanded_tx_stop = closing and !peer_phase and reason == 17;
+        const commanded_tx_stop = closing and reason == 17 and
+            (!peer_phase or (purpose == .peer_timeout and stopped));
         const expected_reason = reason == null or commanded_tx_stop or (closing and reason == 1) or reason == 16 or reject_reason;
         if (!expected_reason) return .producer_revocation;
         if (bits.contains(.peer_ack) and !reject_reason) if (self.air.peer) |candidate| {
@@ -1060,7 +1103,7 @@ pub const Model = struct {
             }
         };
         if (!closing) {
-            if (reason == 16 or (!peer_active and (reject_reason or bits.contains(.peer_ack)))) {
+            if (reason == 16 or (!peer_active and !reject_reason and bits.contains(.peer_ack))) {
                 if (!faulting) self.no_ack(!sealing);
             } else {
                 if (reject_reason or bits.contains(.peer_ack)) tx.stamp = null;
@@ -1086,11 +1129,11 @@ pub const Model = struct {
         self.deadline = null;
     }
 
-    fn completions(self: *Model, evidence: Evidence, peer_active: bool, closing: bool, faulting: bool, sealing: bool, purpose: ?Close) ?Radio.FaultReason {
+    fn completions(self: *Model, evidence: Evidence, peer_active: bool, closing: bool, stopped: bool, faulting: bool, sealing: bool, purpose: ?Close) ?Radio.FaultReason {
         if ((self.armed == .R or self.armed == .B or self.armed == .A) and self.reception != null)
-            return self.receive_evidence(evidence, closing, faulting);
+            return self.receive_evidence(evidence, closing, stopped, faulting);
         if (self.armed == .C or self.armed == .T or self.armed == .W)
-            return self.sender_evidence(evidence, peer_active, closing, faulting, sealing, purpose);
+            return self.sender_evidence(evidence, peer_active, closing, stopped, faulting, sealing, purpose);
         if (self.armed == .M) {
             if (evidence.bits.contains(.rx_abort)) switch (evidence.rx_reason) {
                 24, 26 => {
@@ -1124,7 +1167,12 @@ pub const Model = struct {
     }
 
     fn service(self: *Model, process: Process, closing: bool, faulting: bool, sealing: bool, purpose: ?Close) void {
-        const sampled = self.evidence;
+        var sampled = self.evidence;
+        const preserve_deadline = closing and !faulting and
+            (self.window != null or (self.sender != null and self.sender.?.slot != null));
+        if (preserve_deadline) sampled.bits.remove(.deadline);
+        const guard = !closing and purpose == .quiet;
+        const slot_generation = self.compare_generation[0];
         const obligation_before = self.obligation_count;
         defer if (!closing and process.quiescent and !self.dispatch_fault) {
             self.tx_dma_live = false;
@@ -1139,7 +1187,8 @@ pub const Model = struct {
         const producer = self.stop_producer();
         self.terminal_busy = !closing and !process.quiescent;
         self.closing_snapshot = closing;
-        self.evidence = .{};
+        const keep_deadline = preserve_deadline and self.evidence.bits.contains(.deadline);
+        self.evidence = if (keep_deadline) .{ .bits = bits_of(&.{.deadline}), .compare = sampled.compare } else .{};
         if (sampled.bits.contains(.wake)) {
             self.wake = self.wake or self.pending;
             self.wake_serviced = true;
@@ -1148,7 +1197,10 @@ pub const Model = struct {
         const when = self.deadline;
         const generation = self.compare_generation[1];
         const watchdog_due = if (when) |deadline| self.due(deadline, sampled, .terminal) else false;
-        const had_rx = self.air.receiving or self.armed == .A or sampled.bits.contains(.rx_sfd) or sampled.bits.contains(.rx_end);
+        const keep_arm = !closing and frame_reject_only(sampled);
+        const receiving = if (guard) process.receiving and !keep_arm else self.air.receiving;
+        const had_rx = receiving or self.armed == .A or
+            (!keep_arm and (sampled.bits.contains(.rx_sfd) or sampled.bits.contains(.rx_end)));
         const clearing = self.obligation_count;
         self.emit(.{ .clear = .{} });
         const successor = sampled.bits.contains(.rx_sfd) or sampled.bits.contains(.rx_end);
@@ -1158,7 +1210,7 @@ pub const Model = struct {
         const rx_rejected = sampled.bits.contains(.rx_abort) and sampled.rx_reason >= 2 and sampled.rx_reason <= 9;
         const live_reject = !closing and sampled.bits.contains(.rx_abort) and sampled.rx_reason >= 1 and sampled.rx_reason <= 9;
         const unsaved_successor = if (self.reception) |rx|
-            (phase_before == .R or phase_before == .B) and rx.stamp != null and sampled.bits.contains(.rx_sfd) and
+            !keep_arm and (phase_before == .R or phase_before == .B) and rx.stamp != null and sampled.bits.contains(.rx_sfd) and
                 (if (live_reject) sampled.bits.contains(.rx_end) or completion else sampled.bits.contains(.rx_end) and
                     (completion or loss or ack_stop or (self.terminal_busy and !rx_rejected and !rx.settings.promiscuous)))
         else
@@ -1176,10 +1228,10 @@ pub const Model = struct {
                 .ambiguous;
             self.publish_rx(disposition);
             break :blk .radio_timeout;
-        } else if (closing and self.retirement != null and self.invalid_retired_reason(self.retirement.?, sampled, !faulting))
+        } else if (closing and self.retirement != null and self.invalid_retired_reason(self.retirement.?, sampled, !faulting, purpose))
             .producer_revocation
         else
-            self.completions(sampled, process.peer_active, closing, faulting or self.failure != null, sealing, purpose);
+            self.completions(sampled, process.peer_active, closing, closing and !faulting, faulting or self.failure != null, sealing, purpose);
         if (closing and reason == null and self.sender != null) {
             if (self.armed == .W and !self.retry_after_retirement) {
                 const retry = purpose == .peer_timeout and !faulting and self.failure == null;
@@ -1205,6 +1257,7 @@ pub const Model = struct {
         }
         self.terminal_busy = false;
         const consumed = sampled.bits.unionWith(sampled.stale);
+        const sampled_at = self.now;
         self.reach_prefix(if (closing) .after_snapshot else .after_read, clearing);
         self.reach_prefix(.clear, clearing);
         // W1C for the shared RX SFD register applies to both semantic roles.
@@ -1231,23 +1284,50 @@ pub const Model = struct {
             self.record_fault(.radio_timeout);
             return;
         }
+        var response_close = false;
         if (self.window) |window| {
             if (self.due(window.until, sampled, .continuation)) {
                 self.retire_window(true);
-                if (self.reception != null and !self.air.receiving and self.armed == .R and
-                    self.reception.?.origin == .response) _ = self.close(.quiet);
+                if (self.reception != null and !had_rx and self.armed == .R and
+                    self.reception.?.origin == .response and !sealing)
+                {
+                    response_close = true;
+                    _ = self.close(.quiet);
+                }
             }
         }
-        if (sealing) return;
+        // A guard settles the slot against its own sample, before the clear.
+        const settled_at = self.now;
+        if (guard) self.now = sampled_at;
         if (self.sender) |tx| if (tx.slot) |slot| {
-            if (self.due(slot, sampled, .continuation)) {
-                if (had_rx or self.armed == .A or self.air.receiving or
+            if ((!sealing or guard) and self.compare_generation[0] == slot_generation and self.due(slot, sampled, .continuation)) {
+                self.sender.?.slot = null;
+                if (guard) {
+                    if (had_rx) {
+                        self.charge_busy(true);
+                    } else {
+                        self.sender.?.slot = self.now +% 1;
+                        self.compare_generation[0] +%= 1;
+                        self.evidence.bits.remove(.deadline);
+                        self.emit(.{ .slot = self.sender.?.slot.? });
+                    }
+                } else if (had_rx or self.armed == .A or self.air.receiving or
                     (self.reception != null and !self.close(.quiet)))
                 {
                     if (self.sender != null) self.charge_busy(true);
                 } else self.start_tx();
             }
         };
+        if (guard) self.now = settled_at;
+        if (sealing) return;
+        if (!response_close and (self.armed == .R or self.armed == .B)) {
+            if (self.reception) |rx| {
+                const expired_response = rx.origin == .response and self.window == null;
+                if (rx.stamp == null and (keep_arm or !self.air.receiving) and
+                    (rx.generation != self.generation or expired_response or self.exhausted))
+                    _ = self.close(.quiet);
+            }
+        }
     }
 
     fn record_fault(self: *Model, reason: Radio.FaultReason) void {
@@ -1256,6 +1336,7 @@ pub const Model = struct {
         self.closing_snapshot = false;
         self.retirement = null;
         self.retiring_rx_unowed_ack = false;
+        self.retiring_rx_rejected = false;
         self.retry_after_retirement = false;
         if (!self.sticky.pending) self.sticky = .{ .pending = true, .reason = reason };
         self.sticky.count +|= 1;
@@ -1303,12 +1384,15 @@ pub const Model = struct {
         };
     }
 
-    fn invalid_retired_reason(self: *const Model, stop: Stop, evidence: Evidence, verified: bool) bool {
+    fn invalid_retired_reason(self: *const Model, stop: Stop, evidence: Evidence, verified: bool, purpose: ?Close) bool {
         if (stop == .cca_tx and self.sender != null and self.sender.?.cca_outcome != null) return false;
         return switch (stop) {
             .rx => evidence.bits.contains(.rx_abort) and !(evidence.rx_reason >= 1 and evidence.rx_reason <= 9) and
-                !(verified and evidence.rx_reason == 17 and self.retiring_rx_unowed_ack and
-                    !evidence.bits.contains(.rx_sfd) and !evidence.bits.contains(.rx_end)),
+                !(verified and !evidence.bits.contains(.rx_sfd) and
+                    if (evidence.bits.contains(.rx_end))
+                        evidence.rx_reason == 17 and self.retiring_rx_rejected and !evidence.bits.contains(.our_ack)
+                    else
+                        self.retiring_rx_unowed_ack and evidence.rx_reason >= 16 and evidence.rx_reason <= 18),
             .own_ack => evidence.bits.contains(.rx_abort) and !(evidence.rx_reason == 1 or
                 (evidence.rx_reason >= 16 and evidence.rx_reason <= 18)),
             .cca_tx, .tx => evidence.bits.contains(.rx_abort) or (evidence.bits.contains(.tx_abort) and
@@ -1316,7 +1400,8 @@ pub const Model = struct {
                     stop == .tx or self.cca_conflicts(evidence.bits)))),
             .peer => evidence.bits.contains(.rx_abort) or (evidence.bits.contains(.tx_abort) and
                 !((evidence.tx_reason >= 1 and evidence.tx_reason <= 6) or evidence.tx_reason == 8 or
-                    evidence.tx_reason == 9 or evidence.tx_reason == 16)),
+                    evidence.tx_reason == 9 or evidence.tx_reason == 16 or
+                    (evidence.tx_reason == 17 and verified and self.armed == .W and purpose == .peer_timeout))),
             .scan, .cca => evidence.bits.contains(.rx_abort) and !(evidence.rx_reason >= 24 and evidence.rx_reason <= 26),
         };
     }
@@ -1344,9 +1429,10 @@ pub const Model = struct {
             const exchange = self.evidence.bits.contains(.rx_end) or self.evidence.bits.contains(.our_ack) or
                 (quiet and (process.receiving or self.evidence.bits.contains(.rx_sfd)));
             if (exchange or self.failure != null or self.evidence.bits.contains(.rx_abort)) {
-                self.service(process, false, false, true, null);
+                const keep_arm = frame_reject_only(self.evidence);
+                self.service(process, false, false, true, purpose);
                 if (self.dispatch_fault) return false;
-                guard_busy = quiet and exchange;
+                guard_busy = quiet and exchange and !keep_arm;
                 if (self.retirement) |retiring| {
                     producer = retiring;
                 } else {
@@ -1382,18 +1468,20 @@ pub const Model = struct {
         // Table 5 reserves 64 µs of the 192 µs total before the service sample.
         const command_late = producer == .own_ack and self.now -% self.ack_service_at >= 192 - 64;
         self.reach(.status);
-        self.emit(.{ .waited = self.stop_verified });
-        if (self.stop_verified) {
+        const verified = self.stop_verified;
+        self.emit(.{ .waited = verified });
+        if (verified) {
             self.stop_air_ack();
             self.air.rx_binding = null;
         }
         self.reach(.snapshot);
         const process = self.sample_process();
         self.emit(.snapshot);
-        self.service(process, true, !self.stop_verified or command_late, true, purpose);
+        self.service(process, true, !verified or command_late, true, purpose);
         if (self.dispatch_fault) return false;
         self.retirement = null;
         self.retiring_rx_unowed_ack = false;
+        self.retiring_rx_rejected = false;
         if (self.reception != null) {
             if (self.reception.?.saved != null) {
                 self.record_fault(.producer_revocation);
@@ -1677,14 +1765,13 @@ pub const Model = struct {
                 if (self.window) |*window| window.deferred = null;
             } else self.idle_started = self.enabled;
         }
+        self.generation +%= 1;
         self.continue_rx();
         if (self.dispatch_fault) {
             self.settings = previous;
+            self.generation -%= 1;
             if (setting.typed()) return error.Aborted;
-        } else {
-            self.generation +%= 1;
-            self.emit(.publish_settings);
-        }
+        } else self.emit(.publish_settings);
     }
 
     fn poll(self: *Model, mode: Radio.PollMode) ?Radio.Event {
@@ -1805,6 +1892,7 @@ test "reference failed STOP settles earned matching ACK ahead of isolation" {
         .{ .at = .status, .stimulus = .{ .reset_verified = false } },
         .{ .at = .status, .stimulus = .tx_end },
         .{ .at = .status, .stimulus = .{ .peer_end = .{ .bytes = &.{ 2, 0, 7 } } } },
+        .{ .at = .snapshot, .stimulus = .{ .stop_verified = true } },
         visible(.snapshot, .tx_end),
         visible(.snapshot, .peer_ack),
     });

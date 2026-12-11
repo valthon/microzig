@@ -10,7 +10,7 @@ The controller registers the shared blob allocation and task hooks directly. The
 wraps those task primitives to retain its PP worker during teardown.
 
 The C3 and C6 radio HAL connects vendor libraries to MicroZig's RTOS and keeps the timer worker
-live while a radio holds a reference. In C6 Wi-Fi + BLE images the HAL installs the coexistence
+live while a radio holds a reference. In C6 coexistence images the HAL installs the
 adapter for the vendor RF arbiter. The IEEE 802.15.4 MAC has its own state machine.
 
 ## Code map
@@ -27,15 +27,30 @@ adapter for the vendor RF arbiter. The IEEE 802.15.4 MAC has its own state machi
 
 ## Invariants
 
-**Select the image first.** Validation accepts one radio or Wi-Fi + BLE. Wi-Fi is the default and
-supplies ESP-NOW. The BLE controller and IEEE 802.15.4 HAL are C6-only. The 802.15.4 coexistence
-branches have no supported image selection.
+**Select the image first.** Wi-Fi is the default and supplies ESP-NOW.
+ESP32-C6 supports Wi-Fi + BLE, Wi-Fi + portable 802.15.4, BLE + portable
+802.15.4 and Wi-Fi + BLE + portable 802.15.4. Set the protocol flags in
+`microzig_options.hal.radio.radios`. The [C6 portable coexistence
+design](esp-ieee802154-coex.md#invariants) specifies the image-boot linker
+layout, root opt-in and IRQ routes for a set that includes 802.15.4.
+Standalone portable 802.15.4 also supports H2.
 
 **Acquire from a task.** Enable the RTOS and install the radio handler. Each acquire checks for
 the PLL CPU clock (C6 TRM v1.2 §8.2.4.4, as cited at `port/espressif/esp/src/hal/radio.zig:init`).
 The first starts the timer worker, installs a reserved PHY timer, sets up power and clocks, maps
 interrupts and calibrates the slow clock on C6. Coex startup registers the adapter and reserves
 its scheme timer before calling pre-init, whose synchronous `setfn` takes the reservation.
+In a portable 802.15.4 coexistence image the common owner also acquires the arbiter clock before
+pre-init and verifies the vote after the blob returns. It keeps the gate through
+startup rollback, all nonfinal releases and final timer retirement. The shared worker
+uses the portable PHY's above-application priority from first acquire.
+Each active protocol holds a separate scheme vote. Wi-Fi and BLE stops drop
+only their own votes after producer retirement. The common radio owns a scoped
+reset permit after each affected producer has been verified parked. The reset hook
+rereads parked MAC evidence and checks the permit cutoff immediately before the
+pulse. The portable lease and vote survive verified restore and rearm. A fault
+after BLE closes HCI seals its timer, worker and IRQ dispatch and retains backing
+state still reachable by admitted work.
 
 **Keep the allocation route live.** In coexistence, call
 `port/espressif/esp/src/hal/radio.zig:attach_shared_heap` once before init. Keep the heap handle
@@ -67,6 +82,8 @@ tracking and closes the PHY. Wi-Fi and BT/802.15.4 have separate tracking timest
 coexistence clock counts for Wi-Fi, BLE, 802.15.4 and calibration in the same critical section
 that applies the gates (`port/espressif/esp/src/hal/analog/esp32_c6.zig:shared_clocks_set_enabled`).
 The coexistence BT baseband has its own mutex and runs blob init on the first acquire.
+Portable coexistence also restores BTBB under that mutex after an invalidating
+reset, including with a live baseband reference.
 
 **Keep timer keys and callback arguments live.** Register a stable key from a task before arming
 and keep it stable while registered. The blob's void registration hook panics if it cannot allocate
@@ -80,6 +97,38 @@ In a coexistence image they must also not wait for work that takes the common li
 work that only acquires a reference: final release holds `coex_init_mutex` while it joins the timer
 worker (`port/espressif/esp/src/hal/radio.zig:deinit`), so a callback waiting on a task blocked in
 `radio.init` deadlocks teardown.
+In a portable coexistence image, the final decrement closes worker dispatch
+under the same interrupt mask that selects a timer callback. The selected
+callback may finish using the ordinary hooks. The owner joins the worker
+before reclaiming storage. Shared faults fail-stop, including a failed final
+join, readback or cutoff. The resident reporter names the failing step on the
+ROM UART. ESP-IDF v6.1.1 asserts on required PHY clocks
+(`components/esp_phy/src/phy_init.c:294`), modem clock reference counts
+(`components/esp_hw_support/modem/modem_clock.c:63–70`), and BLE controller
+invariants (`components/bt/controller/esp32c6/bt.c:572–579`).
+
+Lifecycle cutoffs use typed SYSTIMER UNIT0 instants. The RTOS converts the
+remaining duration to whole scheduler ticks at wait enrollment.
+Wi-Fi init leaves an incumbent 802.15.4 receiver armed. If Wi-Fi init fails
+and unwind needs retry, retain the Wi-Fi owner for cleanup and close
+Wi-Fi interrupt dispatch, event delivery and TX/RX callbacks. After verified
+fencing, the owner can retry teardown and reopen startup
+and producer admission together on success. The replacement driver enables the
+Wi-Fi IRQ through normal startup. A failed interrupt-mask readback panics. Fenced RX callbacks still release
+their vendor receive buffers. Check the operational state and enter the
+disconnect gate in one interrupt-masked operation. An ordinary C6 Wi-Fi stop
+allows six seconds for the synchronous vendor stop and keeps separate drain
+deadlines for closing the disconnect gate and dropping the coexistence vote.
+The vote deadline covers mutex acquisition, the pinned archive's synchronous
+disable and its semaphore and timer-lock callbacks. The callbacks use the
+earlier of that task's vote deadline and any enclosing park cutoff. The RTOS
+samples absolute time with interrupts masked at wait enrollment and on each
+retry before a new wait. Expiry panics with the shared arbitration fault named.
+The pinned C6 `libnet80211.a:esp_wifi_stop` can wait through 500 TX-drain
+retries with a 10 ms delay per retry. Deinit still bounds worker retirement
+separately. Startup and its rollback hold no 802.15.4 park. Rollback uses the
+teardown budgets when it begins. An overdue synchronous teardown after mutation
+panics before reclaiming worker storage.
 
 **Respect the ABI at the adapter boundary.** Pass a non-returning C entry point and a non-null,
 aligned, writable `usize` handle slot to both task-create hooks
@@ -106,6 +155,26 @@ The C6 Wi-Fi modem-sleep retention hooks are unimplemented.
 **Wi-Fi** takes a common reference before driver init and calls the blob's coex init in a
 coexistence image. Both selections install the OSI table and boot locks before driver init
 (`port/espressif/esp/src/hal/radio/wifi.zig:install_boot_locks`). The blob calls the PHY and clock hooks.
+In IEEE 802.15.4 coexistence, failed init and teardown bound the drain of admitted callbacks,
+disconnects, and the packet worker. A retryable drain timeout fences producers and keeps
+their backing state so teardown can resume. `WouldBlock` permits a retry from
+task context. `WifiRollbackPending` directs the owner to retry cleanup through
+Deinit. An RF transition lock timeout before the vendor stop also permits a
+retry. A parked reset checks the same cutoff before acquisition,
+vendor setup, restoration, and release.
+
+For IEEE 802.15.4 coexistence, timed TX and public disconnect check that
+the driver is running inside the same critical section as admission. If
+driver deinit has completed but worker or producer retirement times out,
+keep the worker and radio reference for retry. Close event, TX-done, AP
+receive and station receive admission and mask the Wi-Fi interrupt. The
+owner can retry the join with those routes closed. Reopen admission only
+after verified teardown. A failed interrupt-mask readback panics.
+
+BLE controller assertions can run from link-layer RX with the flash cache
+disabled. The assertion target masks interrupts and halts in IRAM without
+entering the general exception handler.
+
 Coex Wi-Fi reserves the eloop timer and mutex before supplicant init and an ioctl for stop.
 Driver deinit can still fail to allocate its own ioctl. The [ESP Wi-Fi handle](esp-wifi-handle.md)
 describes packet worker cleanup before common release.
@@ -121,27 +190,45 @@ checking the singleton claim. The C6 clock check follows C6 TRM §8.2.4.1. After
 acquires a common reference before
 starting NPL and enabling controller clocks. In coexistence it registers status callbacks before
 coex init, then initializes the controller and stack. It enables the BT PHY modem, baseband and coex
-before enabling the stack and controller. The higher-priority coex NPL callout worker must block
-for at least one RTOS tick between polls so startup can resume after spawn. BLE-only uses a private
+before enabling the stack and controller. The C6 portable coexistence link keeps the BLE extended
+mempool get and put callbacks and their silent OSI allocation slots in IRAM. The
+link-layer IRQ can reach those slots through the controller's `r_ext_funcs_p`
+table. The slots use the resident shared-heap vtable and allocator closure with
+the C6 interrupt-masking mutex. The higher-priority coex NPL callout worker must block
+for at least one RTOS tick between polls so startup can resume after spawn.
+Failure before the worker is created drops the provisional common reference
+and restores an incumbent portable park. BLE-only uses a private
 PHY and tracking task. Keep the controller and allocator live and stationary for the boot. BLE
-holds its reference for the boot because it has no shutdown API. A failure after claim requires reboot.
+holds its reference for the boot in the current public lifecycle. Outside portable
+coexistence, a failed start after claiming the singleton requires reboot. Portable
+coexistence defines an internal controller stop and rollback path for
+qualification. The [BLE retirement contract](esp-ieee802154-coex.md#ble-controller-retirement)
+closes command, ACL and receive admission before disable, wakes blocked receivers,
+and drains HCI, IRQ, NPL and BLE scheme callbacks before backing state is freed.
+The common scheme stays live for Wi-Fi and 802.15.4. Verified rollback or restart
+publishes a fresh HCI session. Failure after HCI close panics.
 On H2, BLE startup verifies that modem bus master M4 is in TEE mode so the MAC can access
 SRAM. BLE holds that mode for the boot. See [ESP32-H2 BLE](esp32-h2-ble.md) for the
 ownership and source references. The C6 and H2 reset hooks pulse BT MAC and BT baseband
 together, with the coex timer armed first on C6 when coex is enabled.
 
-**IEEE 802.15.4** acquires the common layer before clocks, PHY, baseband and MAC setup. Serialize calls
-on one task and keep the handle and DMA buffers stationary through teardown. Teardown stops and
-resets the MAC before releasing PHY, clocks and the common reference (`port/espressif/esp/src/hal/radio/ieee802154.zig:Radio`).
+**IEEE 802.15.4** serializes calls on one task and keeps the handle and DMA buffers
+stationary through teardown. The legacy C6 single-radio `ieee802154.zig:Radio`
+stops and resets the MAC before releasing PHY, clocks and the common reference.
+The [portable MAC](esp-ieee802154.md#4-entry-points--phases) verifies Close and
+isolation, using reset for fault recovery. In a [C6 portable coexistence image](esp-ieee802154-coex.md#invariants),
+Disable withdraws only 802.15.4's status, vote and RF lease. Deinit releases its
+common reference after Close. Shared PHY tracking and the timer worker survive
+while their respective modem or common owners remain.
 
 ## Design tables
 
 | Phase | Owners and transitions |
 | --- | --- |
 | No references | The first acquire starts common setup. |
-| Starting | A failure drops the reference and joins any worker it started. Earlier clock and interrupt setup is left in place. |
-| In use | Wi-Fi and 802.15.4 release their own references at teardown. Call `radio.deinit` only for a reference you acquired directly. Later acquires and nonfinal releases leave the worker running. |
-| Final release | The releasing task sets the atomic exit flag and gives the reload semaphore to wake a worker waiting on it. During an overdue timer sleep the worker checks the flag when the sleep ends at the next RTOS tick. If a callback is running, the worker checks the flag when the callback returns. The releasing task joins the worker, then frees it and the timer nodes through the original route. |
+| Starting | A failure drops the provisional reference and joins any worker it started. Earlier common platform clock and interrupt setup stays in place. A portable coexistence image verifies rollback retirement before dropping the arbiter vote. Failed retirement panics. |
+| In use | Wi-Fi and 802.15.4 release their own references at teardown. Verified internal BLE stop also releases its own reference in portable coexistence. Call `radio.deinit` only for a reference you acquired directly. Later acquires and nonfinal releases leave the worker running. |
+| Final release | The releasing task sets the atomic exit flag and gives the reload semaphore to wake a worker waiting on it. During an overdue timer sleep the worker checks the flag when the sleep ends at the next RTOS tick. If a callback is running, the worker checks the flag when the callback returns. The releasing task joins the worker, then frees it and the timer nodes through the original route. A portable coexistence image verifies final arbiter retirement before dropping its common gate. |
 
 The coex init mutex serializes heap attachment, acquire and release. Timer handles store the registered node pointer
 and generation in the words reserved by the legacy timer ABI. A guarded generation
@@ -154,7 +241,12 @@ slots. Coex Wi-Fi selects the ISR slots for zero-tick take and give during an in
 
 | Entry or event | Context and contract |
 | --- | --- |
-| Heap attach, common acquire and release, and BLE start | In coexistence they return `WouldBlock` in ISRs or callbacks marked by `port/espressif/esp/src/hal/radio/callback_context.zig:Scope`. BLE checks the context even when its singleton is already claimed. Defer these calls to an application task. ESP-NOW init and deinit return `Busy` in these contexts. |
+| Heap attach, common acquire and release, and BLE start or internal stop | In coexistence they return `WouldBlock` in ISRs or callbacks marked by `port/espressif/esp/src/hal/radio/callback_context.zig:Scope`. BLE checks the context even when its singleton is already claimed. Defer these calls to an application task. ESP-NOW init and deinit return `Busy` in these contexts. |
+| Portable 802.15.4 coexistence lifecycle | Concrete portable `Radio.init` and `Radio.deinit` return `WouldBlock` from a callback or ISR. Portable vtable Enable and Disable return `Busy` there. Refusals precede settlement, hardware writes and release. Deinit preflights common release before touching the MAC. |
+| Cold Wi-Fi init and start in portable coexistence | Task context. Reuse the common lease and keep the portable MAC armed. No shared reset permit is granted. |
+| BLE controller start or stop, or shared reset in portable coexistence | Task context. Use the [shared reset transaction](esp-ieee802154-coex.md#shared-reset-transaction). A live portable producer parks and verifies retirement with its leases held. Only the scoped permit authorizes a shared pulse. Restore and verify affected hardware before launch. A terminal shared failure panics. |
+| Final common release in portable coexistence | Close timer dispatch under the selection mask and join the worker before reclaiming. A failed join, readback or cutoff panics with the failed step named. |
+| Portable coexistence BLE HCI and callbacks | Command, ACL and receive require the current running HCI session. Close wakes blocked receivers and drains admitted calls. The BLE IRQ, NPL and scheme routes have separate shutdown fences and reopen only with verified current backing state. See [BLE controller retirement](esp-ieee802154-coex.md#ble-controller-retirement). |
 | Coex task semaphore slots | They panic on ISR entry. Take forwards the timeout and give returns 0 when full. |
 | Coex ISR semaphore slots | Take polls and ignores its wake pointer. Give returns 0 when full and sets the optional wake flag on a higher-priority wake. |
 | Coex scheme timer slots | They panic on ISR entry. Scheme `setfn` requires the pre-init reservation. |
@@ -204,9 +296,12 @@ handoff, including the ESP-NOW session.
 
 ## Evidence
 
+The [portable coexistence evidence](esp-ieee802154-coex.md#evidence) adds
+live reset, restore and vote checks for the portable pairs and triple.
+
 The ESP port's `test` step (`port/espressif/esp/build.zig:build`) runs these host checks. Paths starting with `radio/` are relative to `port/espressif/esp/src/hal/`.
 
-- `hal-host-coex` imports the shared tests via the HAL. Selection is checked by “each single radio is accepted and Wi-Fi is the default” and “Wi-Fi + BLE is the supported coexistence set” in `radio/radios.zig`. The `invalid-radio-selection` builds check rejected selections.
+- `hal-host-coex` imports the shared tests via the HAL. Selection is checked by “each single radio is accepted and Wi-Fi is the default” and “each C6 pair and the triple are accepted” in `radio/radios.zig`. The `invalid-radio-selection` probe rejects the empty set. The examples' `test-coex-ieee802154` step checks the target and layout restrictions.
 - Common lifetime, allocation and entry guards are checked by “coexistence radio allocations come from the shared heap and survive release of the first radio owner”, “a coexistence radio init before attach_shared_heap returns SharedHeapNotAttached and acquires nothing”, “attach_shared_heap attaches once; a second attach is rejected and keeps the first heap” and “host radio rejects interrupt entry and a non-PLL clock before acquiring resources” in `port/espressif/esp/src/hal/radio.zig`.
 - “deinit returns every node to the allocator it is given” in `radio/timer.zig` checks list reclamation. “high priority repeating 500 us timer lets a lower priority task run” in `radio/coex_timer_wait.zig` models the shared wait policy. The timer worker tests cover phase-preserving repeat rearm, deadlines crossed during callbacks, self-rearming and cross-rearming one-shots, task and ISR arms behind the cursor, registration during a callback, removal during a callback, and exit between callbacks.
 - “first enable powers on and only the last modem's disable powers off”, “tracking groups Wi-Fi apart from BT and 802.15.4 with separate stamps” and “802.15.4 shares the BT tracking group” in `radio/phy_modems.zig` check bookkeeping. “calibration and 802.15.4 release only their own references” and “baseband init runs only on transition from zero users” in `radio/shared_clocks.zig` check the counter rules.

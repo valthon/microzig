@@ -3,6 +3,7 @@
 //! covers the interrupt matrix and SYSTIMER, but leaves the MAC to vendor code.
 const std = @import("std");
 const microzig = @import("microzig");
+const Cutoff = @import("../ieee802154_coex.zig").Cutoff;
 const core = @import("portable_core.zig");
 const timing = @import("portable_timing.zig");
 const trace_types = @import("portable_trace.zig");
@@ -20,8 +21,42 @@ extern fn ieee802154_txon_delay_set() void;
 extern fn bt_bb_get_cur_rx_info() u32;
 
 pub const slot: microzig.cpu.Interrupt = .interrupt29;
+const coex = @import("../ieee802154_coex.zig");
+const pair_enabled = variant.pair;
+const bench_diagnostics = pair_enabled and coex.bench_diagnostics;
+const root = @import("root");
+const echo_breaks = @import("portable_echo_breaks.zig");
+pub const observe_echo_windows = pair_enabled and @hasDecl(root, "esp_ieee802154_echo_windows") and root.esp_ieee802154_echo_windows;
+pub const EchoOffer = echo_breaks.Offer;
+const ResetMode = if (pair_enabled) enum { recovery, parked, cold } else void;
+
+const CoexState = struct {
+    parked: bool = false,
+    park_cutoff: ?u64 = null,
+    park_fault_saved: if (bench_diagnostics) bool else void = if (bench_diagnostics) false else {},
+    restore_cutoff: ?Cutoff = null,
+    response_start_expired: bool = false,
+    park_bench: if (bench_shared_reset) struct {
+        owed: bool = false,
+        refusals: u3 = 0,
+        delay_us: u32 = 0,
+    } else void = if (bench_shared_reset) .{} else {},
+    pti: u9 = 0,
+    break_cutoff: ?u64 = null,
+    pre_stop_cutoff: u64 = 0,
+    grants: coex.GrantCounts = .{},
+    mac_proof: ?coex.MacProof = null,
+    diagnostics: if (bench_diagnostics) coex.Diagnostics else void = if (bench_diagnostics) .{} else {},
+    raw_counters: [5]u16 = @splat(0),
+    // Valid length, sequence-present ACK frame, with hardware-generated FCS.
+    recovery_dma: [8]u8 align(4) = .{ 5, 2, 0, 0, 0, 0, 0, 0 },
+};
 const rx_ramp_us = 146; // dev.h:IEEE802154_RX_RAMPUP_TIME_US; GAP-ramp.
-const aborted_by_crc = 3;
+pub const CrcRejects = struct {
+    data: u32 = 0,
+    peer_ack: u32 = 0,
+};
+const aborted_by_crc = core.crc_error;
 const receive_sfd = 1; // common_ll.h:IEEE802154_RX_STATUS_RECEIVE_SFD.
 
 inline fn rssi_ready(process: @TypeOf(mac.TXRX_STATUS.read()), elapsed_us: u64) bool {
@@ -78,7 +113,7 @@ pub const CompareTrial = struct {
 };
 
 pub const Bench = struct {
-    samples: [384]TraceSample = undefined,
+    samples: [768]TraceSample = undefined,
     len: usize = 0,
     lost: usize = 0,
     capture: bool = true,
@@ -139,6 +174,14 @@ pub fn Executor(comptime wake: system.CPU_Interrupt, comptime instrumented: bool
         clock_fault: bool = false,
         startup_fault: bool = false,
         bench: if (instrumented) Bench else void = if (instrumented) .{} else {},
+        crc_rejects: if (@import("portable_queue.zig").observe_probes) CrcRejects else void =
+            if (@import("portable_queue.zig").observe_probes) .{} else {},
+        coexistence: if (pair_enabled) CoexState else void = if (pair_enabled) .{} else {},
+        echo_windows: if (observe_echo_windows) echo_breaks.Windows else void = if (observe_echo_windows) .{} else {},
+        bench_break: if (register_bench) ?core.Read else void = if (register_bench) null else {},
+        bench_force_launch: if (register_bench) bool else void = if (register_bench) false else {},
+        bench_hook_ccm: if (register_bench) ?u32 else void = if (register_bench) null else {},
+        bench_reset_failure: if (admission_bench) bool else void = if (admission_bench) false else {},
 
         pub fn rf_started(self: *Self, offset: i8, lease: *const variant.NativeRf.Lease) void {
             self.rssi_offset = offset;
@@ -155,24 +198,275 @@ pub fn Executor(comptime wake: system.CPU_Interrupt, comptime instrumented: bool
             }
         }
 
-        pub fn configure_enabled_mac(_: *Self) void {
+        pub fn configure_enabled_mac(self: *Self) void {
             // Reapply the timing and initial PIB before every fresh Enable,
             // including after reset with the PHY lease still held.
             ieee802154_txon_delay_set();
-            mac.COEX_PTI.modify(.{ .COEX_PTI = 3, .COEX_ACK_PTI = 3 });
+            if (pair_enabled) {
+                const reset_pti = mac.COEX_PTI.read();
+                self.coexistence.raw_counters = read_coex_counters();
+                coex.ack_middle();
+                fence();
+                const ack_pti = mac.COEX_PTI.read();
+                var expected_ack = reset_pti;
+                expected_ack.COEX_ACK_PTI = 8;
+                if (!self.prove(.configure_ack_pti, pti_bits(expected_ack), pti_bits(ack_pti))) {
+                    self.startup_fault = true;
+                    return;
+                }
+                self.coexistence.pti = @truncate(mac.COEX_PTI.raw);
+                if (!self.set_pti(.idle) or !self.prove(.txon_delay, 0x23, mac.TXON_DELAY.read().TXON_DELAY) or
+                    !self.prove(.txoff_delay, 0, mac.TXOFF_DELAY.read().TXOFF_DELAY) or
+                    !self.prove(.rxon_delay, 0x32, mac.RXON_DELAY.read().RXON_DELAY) or
+                    !self.prove(.txrx_switch_delay, 0x7f, mac.TXRX_SWITCH_DELAY.read().TXRX_SWITCH_DELAY))
+                    self.startup_fault = true;
+            } else mac.COEX_PTI.modify(.{ .COEX_PTI = 3, .COEX_ACK_PTI = 3 });
             mac.SEC_CTRL.modify(.{ .SEC_EN = 0 });
+        }
+
+        fn pti_bits(value: @TypeOf(mac.COEX_PTI.read())) u9 {
+            return @truncate(@as(u32, @bitCast(value)));
+        }
+
+        inline fn set_pti(self: *Self, scene: coex.PtiScene) bool {
+            coex.txrx_scene(scene);
+            // coexist_core.o .dram1.2 entries 0x29..0x2c.
+            const expected: u9 = (self.coexistence.pti & 0x100) | 0x80 | switch (scene) {
+                .middle => 8,
+                .low => 3,
+                .idle => 1,
+            };
+            if (!self.prove(.configure_scene_pti, expected, @as(u9, @truncate(mac.COEX_PTI.raw)))) return false;
+            self.coexistence.pti = expected;
+            return true;
+        }
+
+        inline fn prove(self: *Self, check: @FieldType(coex.MacProof, "check"), expected: u32, actual: u32) bool {
+            if (actual == expected) return true;
+            self.save_proof(.{ .check = check, .expected = expected, .actual = actual });
+            return false;
+        }
+
+        pub fn normalize_cold_events(self: *Self) bool {
+            const gates = MacClocks.open();
+            defer gates.restore();
+            if (prepare_cold_park(wake.source())) |failure| {
+                self.save_proof(failure);
+                return false;
+            }
+            return self.prove(.park_event_en, 0, mac.EVENT_EN.read().EVENT_EN);
+        }
+
+        pub fn pair_ready(self: *Self) bool {
+            const process = mac.TXRX_STATUS.read();
+            return !self.startup_fault and self.prove(.park_txrx_status, 0, process_bits(process)) and self.isolation_verified();
+        }
+
+        pub fn pair_retired(self: *Self) bool {
+            return self.isolation_verified() and stopped(mac.TXRX_STATUS.read()) and
+                mac.EVENT_STATUS.read().EVENT_STATUS & 0x1cff == 0;
+        }
+
+        const register_bench = pair_enabled and @hasDecl(root, "esp_ieee802154_register_bench") and root.esp_ieee802154_register_bench;
+        const admission_bench = pair_enabled and @hasDecl(root, "esp_ieee802154_admission_bench") and root.esp_ieee802154_admission_bench;
+
+        pub const coex_recovery = pair_enabled;
+
+        pub inline fn note_coex_loss(self: *Self, source: coex.Loss, at: u64) void {
+            self.coexistence.grants.latches[@backingInt(source)] +|= 1;
+            if (observe_echo_windows and !self.clock_fault and (source == .data or source == .own_ack))
+                self.echo_windows.record_break(at);
+        }
+
+        pub inline fn sample_coex_counters(self: *Self) void {
+            const counters = read_coex_counters();
+            const clear_counters = @import("portable_coex_counters.zig").fold(
+                &self.coexistence.raw_counters,
+                &self.coexistence.grants.hardware,
+                counters,
+            );
+            if (clear_counters != 0) {
+                mac.ERROR_CNT_CLEAR.raw = clear_counters;
+                fence();
+            }
+        }
+
+        inline fn read_coex_counters() [5]u16 {
+            return .{
+                mac.RX_ABORT_COEX_CNT.read().RX_ABORT_COEX_CNT,
+                mac.TX_ACK_ABORT_COEX_CNT.read().TX_ACK_ABORT_COEX_CNT,
+                mac.RX_ACK_ABORT_COEX_CNT.read().RX_ACK_ABORT_COEX_CNT,
+                mac.TX_BREAK_COEX_CNT.read().TX_BREAK_COEX_CNT,
+                mac.ED_SCAN_COEX_CNT.read().ED_SCAN_COEX_CNT,
+            };
+        }
+
+        pub inline fn note_coex_stop_cutoff(self: *Self, cutoff: u64) void {
+            self.coexistence.pre_stop_cutoff = cutoff;
+        }
+
+        pub inline fn note_coex_break(self: *Self, cutoff: ?u64) void {
+            if (self.coexistence.break_cutoff == null) self.coexistence.break_cutoff = cutoff orelse self.coexistence.pre_stop_cutoff;
+        }
+
+        pub fn recover_coex_break(self: *Self, state: *core.State, stop_cutoff: u64, closing: bool) linksection(".iram1.esp154") bool {
+            const cutoff = self.coexistence.break_cutoff orelse return true;
+            self.coexistence.break_cutoff = null;
+            if (self.recover_break(state, cutoff, stop_cutoff, closing)) return true;
+            if (bench_diagnostics) self.coexistence.diagnostics.recovery_fault +|= 1;
+            return false;
+        }
+
+        fn recover_break(self: *Self, state: *core.State, cutoff: u64, stop_cutoff: u64, closing: bool) linksection(".iram1.esp154") bool {
+            // Keep the remaining service time in the original budgets. The
+            // hook can still perform its STOP after the local clock times out.
+            if (!stopped(mac.TXRX_STATUS.read())) return false;
+            const saved = self.coexistence.pti;
+            if (@as(u9, @truncate(mac.COEX_PTI.raw)) != saved) return false;
+
+            self.arm_mask = .{};
+            self.update_event_enable();
+            auto_ack(false, false);
+            mac.SEC_CTRL.modify(.{ .SEC_EN = 0 });
+            acknowledge(@bitCast(@as(u13, 0x1cff)));
+            mac.TXDMA_ADDR.write(.{ .TXDMA_ADDR = @intFromPtr(&self.coexistence.recovery_dma) });
+            state.arm +%= 1;
+            mac.COEX_PTI.modify_one("CLOSE_RF_SEL", 0);
+            fence();
+            if (@as(u9, @truncate(mac.COEX_PTI.raw)) != saved & 0xff) return false;
+            const now = self.clock();
+            const budget_us = 128;
+            if (self.clock_fault or @as(i64, @bitCast(cutoff -% now)) < budget_us or
+                @as(i64, @bitCast(stop_cutoff -% now)) < budget_us)
+            {
+                mac.COEX_PTI.modify_one("CLOSE_RF_SEL", @truncate(saved >> 8));
+                return false;
+            }
+            // Pinned libcoexist.a:hal_ieee802154_coex_break_notify bypasses
+            // COMMAND entirely when bit 18 in this status word is set.
+            if (register_bench) self.bench_hook_ccm = mac.TX_CCM_SCHEDULE_STATUS.raw;
+            const result = coex.run_break(register_bench, register_bench and self.bench_force_launch);
+            if (bench_diagnostics) {
+                if (result.launched) self.coexistence.diagnostics.recovery_launch +|= 1 else self.coexistence.diagnostics.recovery_bypass +|= 1;
+            }
+            const verified = @import("portable_coex_recovery.zig").retire(
+                RecoveryHardware{ .executor = self, .state = state },
+                saved,
+                cutoff,
+                stop_cutoff,
+                result.clock_ok,
+            );
+            if (bench_diagnostics and verified) {
+                const bit: u2 = (@as(u2, @truncate(saved >> 8)) << 1) | @intFromBool(result.launched);
+                self.coexistence.diagnostics.recovery_cases[@intFromBool(closing)] |= @as(u4, 1) << bit;
+            }
+            return verified;
+        }
+
+        const RecoveryHardware = struct {
+            executor: *Self,
+            state: *core.State,
+
+            pub inline fn wait_inactive(self: @This(), deadline: u64) bool {
+                return self.executor.wait_stop(self.state, deadline);
+            }
+
+            pub inline fn policy(_: @This()) u9 {
+                return @truncate(mac.COEX_PTI.raw);
+            }
+
+            pub inline fn restore_policy(_: @This(), close_rf: u1) void {
+                mac.COEX_PTI.modify_one("CLOSE_RF_SEL", close_rf);
+                fence();
+            }
+
+            pub inline fn sample(self: @This()) @import("portable_coex_recovery.zig").Latches {
+                const latches = event_register.sample_latches(mac, self.executor, fence);
+                return .{ .raw = latches.raw, .tx_reason = latches.tx.TX_ABORT_STATUS, .now = latches.now };
+            }
+
+            pub inline fn clear(_: @This(), raw: u13) void {
+                acknowledge(@bitCast(raw & @as(u13, 0x1cff)));
+            }
+
+            pub inline fn inactive(_: @This()) bool {
+                return stopped(mac.TXRX_STATUS.read());
+            }
+
+            pub inline fn in_time(self: @This(), cutoff: u64) bool {
+                return !self.executor.reached(cutoff);
+            }
+        };
+
+        pub fn bench_coex_policy(self: *Self, close_rf: u1) bool {
+            if (!stopped(mac.TXRX_STATUS.read())) return false;
+            const expected = (self.coexistence.pti & 0xff) | (@as(u9, close_rf) << 8);
+            mac.COEX_PTI.modify_one("CLOSE_RF_SEL", close_rf);
+            if (!self.prove(.configure_scene_pti, expected, @as(u9, @truncate(mac.COEX_PTI.raw)))) return false;
+            self.coexistence.pti = expected;
+            return true;
         }
 
         pub fn rf_stopping(self: *Self) void {
             if (variant.is_h2) self.phy_tracker.disarm();
         }
 
+        pub fn note_crc_reject(self: *Self, kind: enum { data, peer_ack }) linksection(".iram1.esp154") void {
+            switch (kind) {
+                .data => self.crc_rejects.data +|= 1,
+                .peer_ack => self.crc_rejects.peer_ack +|= 1,
+            }
+        }
+
+        pub fn note_settlement_fault(self: *Self, phase: core.Phase, mode: core.Settlement, close: ?core.Close, evidence: *const core.Evidence) linksection(".iram1.esp154") void {
+            if (!bench_diagnostics) return;
+            const diag = &self.coexistence.diagnostics;
+            if (diag.settlement_fault != null) return;
+            diag.settlement_fault = .{
+                .phase = phase,
+                .mode = mode,
+                .close = close,
+                .arm = evidence.arm,
+                .mac = diag.mac_sample,
+                .rx_reason = evidence.rx_reason,
+                .tx_reason = evidence.tx_reason,
+                .abort_delta = if (phase == .C or phase == .T or phase == .W)
+                    diag.peer_abort.delta(evidence.arm, @truncate(mac.RX_ACK_ABORT_COEX_CNT.raw))
+                else
+                    null,
+            };
+        }
+
+        pub fn note_peer_expiry(self: *Self, arm: u32, now: u64, target: u64) linksection(".iram1.esp154") void {
+            if (!bench_diagnostics) return;
+            const diag = &self.coexistence.diagnostics;
+            diag.peer_expiries +|= 1;
+            if (diag.first_peer_expiry == null) diag.first_peer_expiry = .{
+                .arm = arm,
+                .now = now,
+                .target = target,
+                .mac = diag.mac_sample,
+                .pti = mac.COEX_PTI.raw,
+                .ack_timeout = mac.ACK_TIMEOUT.read().ACK_TIMEOUT,
+                .abort_delta = diag.peer_abort.delta(arm, @truncate(mac.RX_ACK_ABORT_COEX_CNT.raw)),
+            };
+        }
+
         pub fn clock(self: *Self) linksection(".iram1.esp154") u64 {
-            const ticks = @call(.always_inline, microzig.hal.systimer.Unit.read, .{.unit0});
+            const ticks = if (pair_enabled) coex.public_ticks() catch {
+                self.clock_fault = true;
+                return self.public_clock.now_us;
+            } else @call(.always_inline, microzig.hal.systimer.Unit.read, .{.unit0});
             return self.public_clock.sample(ticks) catch {
                 self.clock_fault = true;
                 return self.public_clock.now_us;
             };
+        }
+
+        pub inline fn sample_park(self: *Self) error{HardwareFault}!core.ParkSample {
+            const us = self.clock();
+            if (self.clock_fault) return error.HardwareFault;
+            return .{ .us = us, .unit0 = self.public_clock.last.? };
         }
 
         pub fn read(self: *Self, state: *core.State, kind: core.Read) linksection(".iram1.esp154") core.Evidence {
@@ -200,6 +494,9 @@ pub fn Executor(comptime wake: system.CPU_Interrupt, comptime instrumented: bool
             const rx = snapshot.rx;
             const tx = snapshot.tx;
             const now = snapshot.now;
+            if (bench_diagnostics) self.coexistence.diagnostics.mac_sample = .{
+                @bitCast(process), latched, @bitCast(rx), @bitCast(tx),
+            };
             const events = self.visible_events(latched);
             const ed = mac.ED_SCAN_CFG.read();
             const rx_owned = (guard_rx orelse rx.RX_STATE) > receive_sfd or
@@ -252,7 +549,13 @@ pub fn Executor(comptime wake: system.CPU_Interrupt, comptime instrumented: bool
                 if (time_guard and (rx_owned or bits.rx_sfd or bits.rx_end or bits.rx_abort or bits.our_ack))
                     self.bench.quiet_guard_start = null;
             }
-            const settled = self.read_rssi and (state.phase == .R or state.phase == .B) and
+            const injected_break = register_bench and self.bench_break == kind;
+            if (injected_break) {
+                self.bench_break = null;
+                bits.tx_abort = true;
+            }
+            const settled = self.read_rssi and (!pair_enabled or !bits.rx_abort or rx.RX_ABORT_STATUS != 7) and
+                (state.phase == .R or state.phase == .B) and
                 rssi_ready(process, now -% self.rx_started_at);
             if (instrumented and self.bench.inspect_rssi and self.read_rssi) {
                 self.bench.last_rssi = .{
@@ -268,12 +571,13 @@ pub fn Executor(comptime wake: system.CPU_Interrupt, comptime instrumented: bool
                 .arm = state.arm,
                 .bits = bits,
                 .rx_reason = if (bits.rx_abort) rx.RX_ABORT_STATUS else 0,
-                .tx_reason = if (bits.tx_abort) tx.TX_ABORT_STATUS else 0,
+                .tx_reason = if (injected_break) 18 else if (bits.tx_abort) tx.TX_ABORT_STATUS else 0,
                 .rx_owned = rx_owned,
+                .rx_receiving = rx.RX_STATE > receive_sfd,
                 // A TX or chained CCA still in progress can enter peer RX
                 // before EVENT_STATUS reports TX_DONE in this snapshot.
                 .peer_active = !quiescent,
-                .software_peer_timeout = variant.is_h2,
+                .software_peer_timeout = true,
                 .settled = settled,
                 .rssi = if (settled) @bitCast(@as(u8, @truncate(bt_bb_get_cur_rx_info()))) else 0,
                 .crc_good = !(bits.rx_abort and rx.RX_ABORT_STATUS == aborted_by_crc) and
@@ -290,15 +594,132 @@ pub fn Executor(comptime wake: system.CPU_Interrupt, comptime instrumented: bool
                 .peer_dma_finished = bits.peer_ack,
                 .timer0 = self.timer_generation[0],
                 .timer1 = self.timer_generation[1],
-                .failure = if (self.clock_fault) .clock_stalled else null,
+                .failure = if (self.clock_fault) .clock_stalled else if (pair_enabled and self.startup_fault) .producer_revocation else null,
                 .peak = @as(i8, @bitCast(ed.ED_RSS)) +| self.rssi_offset,
                 .clear = ed.CCA_BUSY == 0,
             };
         }
 
+        pub inline fn is_parked(self: *const Self) bool {
+            return pair_enabled and self.coexistence.parked;
+        }
+
+        pub inline fn set_parked(self: *Self, parked: bool) void {
+            self.coexistence.parked = parked;
+        }
+
+        pub inline fn set_park_deadline(self: *Self, deadline: ?u64) void {
+            self.coexistence.park_cutoff = deadline;
+        }
+
+        pub inline fn park_deadline(self: *const Self) ?u64 {
+            return self.coexistence.park_cutoff;
+        }
+
+        /// The final quiet guard and STOP share one commitment window
+        /// with the inactive readback.
+        pub fn park_rx_stop(self: *Self, cutoff: u64) linksection(".iram1.esp154") ?u64 {
+            if (bench_shared_reset and self.coexistence.park_bench.refusals != 0) {
+                self.coexistence.park_bench.refusals -= 1;
+                if (bench_diagnostics) self.coexistence.diagnostics.park_guard_deferrals +|= 1;
+                return null;
+            }
+            if (bench_shared_reset and self.coexistence.park_bench.delay_us != 0) {
+                const delay = self.coexistence.park_bench.delay_us;
+                self.coexistence.park_bench.delay_us = 0;
+                const injected_cutoff = self.clock() +% delay;
+                while (!self.reached(injected_cutoff) and !self.reached(cutoff)) {
+                    const status = mac.EVENT_STATUS.read().EVENT_STATUS;
+                    if ((@as(Events, @bitCast(status))).rx_end) break;
+                }
+            }
+            const commitment_cutoff = self.clock() +% 40;
+            const deadline = if (transaction.before(u64, cutoff, commitment_cutoff)) cutoff else commitment_cutoff;
+            const rx = mac.RX_STATUS.read();
+            const process = mac.TXRX_STATUS.read();
+            fence();
+            const events: Events = @bitCast(mac.EVENT_STATUS.read().EVENT_STATUS);
+            if (rx.RX_STATE > receive_sfd or process.TX_PROC != 0 or events.rx_sfd or events.rx_end or events.own_ack or self.reached(deadline)) {
+                if (bench_diagnostics) self.coexistence.diagnostics.park_guard_deferrals +|= 1;
+                return null;
+            }
+            command(.stop);
+            return deadline;
+        }
+
+        // The same receive and ACK ownership boundary as the quiet park
+        // guard. Observation leaves the current producer armed.
+        pub fn probe_rx_in_flight(_: *const Self) bool {
+            const rx = mac.RX_STATUS.read();
+            const process = mac.TXRX_STATUS.read();
+            fence();
+            const events: Events = @bitCast(mac.EVENT_STATUS.read().EVENT_STATUS);
+            return rx.RX_STATE > receive_sfd or process.TX_PROC != 0 or events.has_rx_settlement();
+        }
+
+        pub fn wait_park_progress(self: *Self, deadline: u64) linksection(".iram1.esp154") void {
+            while (!self.reached(deadline)) {
+                const events: Events = @bitCast(mac.EVENT_STATUS.read().EVENT_STATUS);
+                if (events.rx_end or events.own_ack or events.rx_abort) return;
+            }
+        }
+
+        pub fn park_retired(self: *Self) linksection(".iram1.esp154") bool {
+            const gates = MacClocks.open();
+            defer gates.restore();
+            if (!MacClocks.available()) return self.prove(.mac_clocks, MacClocks.mask, modem.CLK_CONF.raw & MacClocks.mask);
+            const isolated = self.isolation_verified();
+            const sample = self.capture_park_evidence();
+            const process: @TypeOf(mac.TXRX_STATUS.read()) = @bitCast(sample.process);
+            return self.prove(.park_txrx_status, 0, process_bits(process)) and self.prove(.park_event_status, 0, sample.events) and isolated;
+        }
+
+        fn capture_park_evidence(self: *Self) ParkSample {
+            self.sample_coex_counters();
+            const sample = park_sample();
+            if (bench_diagnostics and !sample.quiet() and !self.coexistence.park_fault_saved) {
+                self.coexistence.park_fault_saved = true;
+                self.coexistence.diagnostics.park_process = sample.process;
+                self.coexistence.diagnostics.park_packet_latches = sample.events;
+            }
+            return sample;
+        }
+
+        pub inline fn rearm_failed(self: *Self) bool {
+            return pair_enabled and self.startup_fault;
+        }
+
+        pub inline fn take_expired_response_start(self: *Self) bool {
+            if (!pair_enabled) return false;
+            const expired = self.coexistence.response_start_expired;
+            self.coexistence.response_start_expired = false;
+            return expired;
+        }
+
+        fn restore_in_time(self: *Self) bool {
+            const cutoff = self.coexistence.restore_cutoff orelse return true;
+            const now = coex.lifecycle_now() catch return self.prove(.cutoff, 1, 0);
+            return self.prove(.cutoff, 1, @intFromBool(now.before(cutoff)));
+        }
+
+        const StopWait = struct {
+            executor: *Self,
+
+            pub inline fn inactive(_: StopWait) bool {
+                return stopped(mac.TXRX_STATUS.read());
+            }
+
+            pub inline fn reached(self: StopWait, cutoff: u64) bool {
+                return self.executor.reached(cutoff);
+            }
+        };
+
         pub fn wait_stop(self: *Self, _: *core.State, deadline: u64) linksection(".iram1.esp154") bool {
+            if (pair_enabled and !instrumented)
+                return transaction.wait_inactive(StopWait{ .executor = self }, deadline);
             while (true) {
                 const process = mac.TXRX_STATUS.read();
+                if (pair_enabled and self.reached(deadline)) return false;
                 if (stopped(process) and !(instrumented and self.bench.force_stop_timeout)) {
                     if (instrumented) {
                         const now = self.clock();
@@ -325,13 +746,21 @@ pub fn Executor(comptime wake: system.CPU_Interrupt, comptime instrumented: bool
             }
         }
 
+        inline fn issue_stop(self: *Self, issued_at: ?*u64) void {
+            // Only peer STOP needs a clock sample. Read it immediately before
+            // writing the command, with the caller's interrupt mask still held.
+            const before = if (issued_at != null) self.clock() else 0;
+            command(.stop);
+            if (issued_at) |sample| sample.* = before;
+        }
+
         pub fn apply(self: *Self, state: *core.State, actions: []const core.Action) linksection(".iram1.esp154") void {
             if (instrumented) self.bench.trace_arm = state.arm;
             var pending_compare: ?CompareTrial = null;
             for (actions) |*action| switch (action.*) {
                 .acquire => self.acquire(),
                 .isolate => self.isolate(),
-                .reset => self.reset(state),
+                .reset => self.reset(state, if (pair_enabled) .recovery else {}),
                 .clear => |bits| self.clear(bits),
                 .clear_stale => {
                     if (instrumented) {
@@ -362,10 +791,27 @@ pub fn Executor(comptime wake: system.CPU_Interrupt, comptime instrumented: bool
                     mac.TXDMA_ADDR.write(.{ .TXDMA_ADDR = @intFromPtr(&state.outgoing_ack) });
                 },
                 .fence => fence(),
-                .configure_rx => |config| configure_rx(config),
+                .configure_rx => |config| {
+                    configure_rx(config);
+                    if (pair_enabled and !verify_rx(self, config)) self.startup_fault = true;
+                },
                 .rx_start => {
+                    if (pair_enabled and (self.startup_fault or !self.set_pti(.low) or !self.restore_in_time())) {
+                        self.startup_fault = true;
+                        continue;
+                    }
                     self.enhanced_ack = false;
                     self.rx_started_at = self.clock();
+                    if (pair_enabled) {
+                        if (self.clock_fault) {
+                            self.startup_fault = true;
+                            continue;
+                        }
+                        if (state.response_start_expired(self.rx_started_at)) {
+                            self.coexistence.response_start_expired = true;
+                            continue;
+                        }
+                    }
                     command(.rx_start);
                     if (instrumented and self.bench.inspect_rssi and self.bench.early_rssi == null) {
                         const process = mac.TXRX_STATUS.read();
@@ -380,30 +826,35 @@ pub fn Executor(comptime wake: system.CPU_Interrupt, comptime instrumented: bool
                     }
                     self.trace_now(.rx_start);
                 },
-                .stop => {
+                .stop => |stop| {
                     if (instrumented and self.bench.quiet_guard_start == null) {
                         self.bench_delay(self.bench.delay_before_stop_us);
-                        // Keep the clocks and trace writes outside the event-read-to-command interval.
                         const before = self.clock();
                         const raw = mac.EVENT_STATUS.read().EVENT_STATUS;
-                        command(.stop);
+                        self.issue_stop(stop.issued_at);
                         const after = self.clock();
                         self.trace_raw(.stop, before, 0, 0, raw, 0, 0);
                         self.trace(.stop_command, after, mac.TX_STATUS.read().TX_STATE, mac.TXRX_STATUS.read().TX_PROC);
-                    } else command(.stop);
+                    } else self.issue_stop(stop.issued_at);
                 },
                 .pending_bit => |pending| {
+                    if (pair_enabled and self.startup_fault) continue;
                     if (instrumented) self.bench_delay(self.bench.ack_write_delay_us);
                     mac.ACK_FRAME_PENDING_EN.modify(.{ .ACK_FRAME_PENDING_EN = @intFromBool(pending) });
                     if (instrumented) self.trace_ack_write(state, .legacy_pending);
                 },
                 .notify_enhanced_ack => {
+                    if (pair_enabled and self.startup_fault) continue;
                     if (instrumented) self.bench_delay(self.bench.ack_write_delay_us);
                     self.enhanced_ack = true;
                     mac.ENHANCE_ACK_CFG.write(.{ .TX_ENH_ACK_GENERATE_DONE_NOTIFY = 1 });
                     if (instrumented) self.trace_ack_write(state, .enhanced_notify);
                 },
                 .tx_start => |config| {
+                    if (pair_enabled and (self.startup_fault or !self.set_pti(.low))) {
+                        self.startup_fault = true;
+                        continue;
+                    }
                     channel(config.channel);
                     auto_ack(false, config.ack_wait_us != 0);
                     mac.TX_POWER.modify(.{ .TX_POWER = variant.power_index(config.power) });
@@ -423,6 +874,10 @@ pub fn Executor(comptime wake: system.CPU_Interrupt, comptime instrumented: bool
                         self.assessment_inactive()
                     else
                         null;
+                    if (bench_diagnostics) self.coexistence.diagnostics.peer_abort = .{
+                        .arm = state.arm,
+                        .baseline = if (config.ack_wait_us != 0) @truncate(mac.RX_ACK_ABORT_COEX_CNT.raw) else null,
+                    };
                     command(if (config.chained) .cca_tx_start else .tx_start);
                     if (inactive) |lower| {
                         self.inspect_assessment(timing.cca_us, lower, true);
@@ -431,6 +886,10 @@ pub fn Executor(comptime wake: system.CPU_Interrupt, comptime instrumented: bool
                     }
                 },
                 .ed_start => |config| {
+                    if (pair_enabled and (self.startup_fault or !self.set_pti(.low))) {
+                        self.startup_fault = true;
+                        continue;
+                    }
                     channel(config.channel);
                     auto_ack(false, false);
                     assessment(config.threshold, .energy);
@@ -449,6 +908,10 @@ pub fn Executor(comptime wake: system.CPU_Interrupt, comptime instrumented: bool
                 },
                 .timer_stop => |timer| self.stop_timer(timer),
                 .timer_arm => |timer| {
+                    if (pair_enabled and (self.startup_fault or !self.restore_in_time())) {
+                        self.startup_fault = true;
+                        continue;
+                    }
                     var target = state.now +% timer.delay;
                     if (instrumented and timer.timer == .continuation and
                         state.timers[@backingInt(core.Timer.continuation)].role == .slot)
@@ -470,10 +933,20 @@ pub fn Executor(comptime wake: system.CPU_Interrupt, comptime instrumented: bool
                     self.wake_pending = true;
                     self.update_wake();
                 },
-                .deliver_wake => if (state.notify) |notify| notify.call(notify.context),
-                .reserve_rx, .reserve_operation, .rx_starved, .release_rx, .publish_result, .publish_settings => {},
+                .deliver_wake => if (state.notification()) |notify| notify.call(notify.context),
+                .publish_result => |result| {
+                    if (observe_echo_windows and result == .tx_done) {
+                        if (self.clock_fault) self.echo_windows.pending = null else self.echo_windows.start(state.now);
+                    }
+                },
+                .reserve_rx, .reserve_operation, .rx_starved, .release_rx, .publish_settings => {},
             };
             if (instrumented) if (pending_compare) |trial| self.inspect_compare(trial);
+            if (pair_enabled and self.routed and (state.phase == .I or state.phase == .R or state.phase == .B) and
+                state.data == null and self.coexistence.break_cutoff == null and self.coexistence.pti & 0xf != 1 and stopped(mac.TXRX_STATUS.read()))
+            {
+                if (!self.set_pti(.idle)) self.startup_fault = true;
+            }
         }
 
         fn acquire(self: *Self) linksection(".iram1.esp154") void {
@@ -494,9 +967,30 @@ pub fn Executor(comptime wake: system.CPU_Interrupt, comptime instrumented: bool
             @call(.always_inline, irq.map, .{ wake.source(), slot });
             @call(.always_inline, irq.enable, .{slot});
             self.routed = true;
-            self.startup_fault = !stopped(mac.TXRX_STATUS.read()) or
-                irq.get_mapped_interrupt(.zb_mac) != slot or
-                irq.get_mapped_interrupt(wake.source()) != slot or !irq.is_enabled(slot);
+            if (pair_enabled) {
+                fence();
+                if (!self.prove(.acquire_txrx_status, 0, process_bits(mac.TXRX_STATUS.read())) or
+                    !self.prove_active_route() or
+                    !self.prove(.acquire_event_en, 0, mac.EVENT_EN.read().EVENT_EN) or
+                    !self.prove(.acquire_cpu_type, @backingInt(@TypeOf(irq.get_type(slot)).level), @backingInt(irq.get_type(slot))) or
+                    !self.prove(.acquire_cpu_priority, @backingInt(@TypeOf(irq.get_priority(slot)).highest), @backingInt(irq.get_priority(slot))) or
+                    !self.restore_in_time())
+                    self.startup_fault = true;
+            } else {
+                self.startup_fault = !stopped(mac.TXRX_STATUS.read()) or
+                    irq.get_mapped_interrupt(.zb_mac) != slot or
+                    irq.get_mapped_interrupt(wake.source()) != slot or !irq.is_enabled(slot);
+            }
+        }
+
+        inline fn prove_active_route(self: *Self) bool {
+            const expected = @backingInt(slot);
+            const zb = irq.get_mapped_interrupt(.zb_mac);
+            const wake_route = irq.get_mapped_interrupt(wake.source());
+            const enabled = irq.is_enabled(slot);
+            return self.prove(.active_zb_route, expected, if (zb) |number| @backingInt(number) else 0) and
+                self.prove(.active_wake_route, expected, if (wake_route) |number| @backingInt(number) else 0) and
+                self.prove(.active_cpu_enabled, 1, @intFromBool(enabled));
         }
 
         // A D-phase handle may have released RF and gated the MAC bus.
@@ -504,6 +998,10 @@ pub fn Executor(comptime wake: system.CPU_Interrupt, comptime instrumented: bool
         const MacClocks = struct {
             apb: u1,
             mac: u1,
+
+            const Fields = @TypeOf(modem.CLK_CONF.read());
+            const mask = @as(u32, 1) << @bitOffsetOf(Fields, "CLK_ZB_APB_EN") |
+                @as(u32, 1) << @bitOffsetOf(Fields, "CLK_ZB_MAC_EN");
 
             inline fn open() MacClocks {
                 const saved = modem.CLK_CONF.read();
@@ -525,6 +1023,10 @@ pub fn Executor(comptime wake: system.CPU_Interrupt, comptime instrumented: bool
             }
         };
 
+        inline fn save_proof(self: *Self, failure: coex.MacProof) void {
+            if (self.coexistence.mac_proof == null) self.coexistence.mac_proof = failure;
+        }
+
         fn isolate(self: *Self) linksection(".iram1.esp154") void {
             const gates = MacClocks.open();
             defer gates.restore();
@@ -545,29 +1047,107 @@ pub fn Executor(comptime wake: system.CPU_Interrupt, comptime instrumented: bool
                 irq.get_mapped_interrupt(.zb_mac) != null or irq.get_mapped_interrupt(wake.source()) != null;
             const pending = irq.Status.init();
             self.routed = route_live or irq.is_pending(slot) or pending.is_set(.zb_mac) or pending.is_set(wake.source());
+            if (pair_enabled and self.routed) {
+                if (bench_diagnostics) {
+                    const flags: packed struct(u8) {
+                        mac_gates_off: bool,
+                        events_enabled: bool,
+                        slot_enabled: bool,
+                        slot_pending: bool,
+                        mac_mapped: bool,
+                        mac_pending: bool,
+                        wake_mapped: bool,
+                        wake_pending: bool,
+                    } = .{
+                        .mac_gates_off = !MacClocks.available(),
+                        .events_enabled = MacClocks.available() and mac.EVENT_EN.read().EVENT_EN != 0,
+                        .slot_enabled = irq.is_enabled(slot),
+                        .slot_pending = irq.is_pending(slot),
+                        .mac_mapped = irq.get_mapped_interrupt(.zb_mac) != null,
+                        .mac_pending = pending.is_set(.zb_mac),
+                        .wake_mapped = irq.get_mapped_interrupt(wake.source()) != null,
+                        .wake_pending = pending.is_set(wake.source()),
+                    };
+                    self.coexistence.diagnostics.isolate_fault = @bitCast(flags);
+                }
+                if (park_route_fault(wake.source(), true)) |failure| self.save_proof(failure);
+            }
             return !self.routed;
         }
 
-        fn reset(self: *Self, state: *core.State) linksection(".iram1.esp154") void {
+        pub fn pair_reset(self: *Self, state: *core.State, cold: bool) bool {
+            if (state.quarantined) return false;
+            state.recovering = true;
+            self.reset(state, if (cold) .cold else .parked);
+            return !state.quarantined;
+        }
+
+        fn reset(self: *Self, state: *core.State, mode: ResetMode) linksection(".iram1.esp154") void {
+            if (pair_enabled) {
+                self.coexistence.break_cutoff = null;
+            }
             const gates = MacClocks.open();
             defer gates.restore();
-            if (!MacClocks.available()) return state.reset_result(false);
+            if (!MacClocks.available()) {
+                if (pair_enabled) _ = self.prove(.mac_clocks, MacClocks.mask, modem.CLK_CONF.raw & MacClocks.mask);
+                return state.reset_result(false);
+            }
+            if (bench_diagnostics and state.lifecycle.first_timeout != null and self.coexistence.diagnostics.timeout_hardware == null) {
+                const p = microzig.chip.peripherals;
+                self.coexistence.diagnostics.timeout_hardware = .{
+                    .mac = self.coexistence.diagnostics.mac_sample,
+                    .dma = .{ mac.RXDMA_ADDR.raw, mac.TXDMA_ADDR.raw },
+                    .m4_mode = p.TEE.M4_MODE_CTRL.read().M4_MODE,
+                    .hp_apm = p.HP_APM.FUNC_CTRL.raw,
+                    .lp_apm0 = p.LP_APM0.FUNC_CTRL.raw,
+                    .lp_apm = p.LP_APM.FUNC_CTRL.raw,
+                };
+            }
             if (instrumented and variant.is_h2 and self.bench.diagnose) self.sample_h2_dma_fault();
             self.trace_now(.reset);
             // IDF modem_clock_module_mac_reset. A failed assertion, process
             // check or isolation readback quarantines DMA.
+            if (pair_enabled) {
+                if (mode != .recovery) {
+                    if (mode == .cold) {
+                        if (prepare_cold_park(wake.source())) |failure| {
+                            self.save_proof(failure);
+                            return state.reset_result(false);
+                        }
+                    }
+                    if (!self.park_retired() or !self.restore_in_time()) return state.reset_result(false);
+                } else _ = self.capture_park_evidence();
+                if (mode != .recovery) self.sample_coex_counters();
+            }
             modem.MODEM_RST_CONF.modify(.{ .RST_ZBMAC = 1 });
             fence();
             const asserted = modem.MODEM_RST_CONF.read().RST_ZBMAC != 0;
             modem.MODEM_RST_CONF.modify(.{ .RST_ZBMAC = 0 });
             fence();
+            if (pair_enabled) {
+                if (!self.prove(.reset_assert, 1, @intFromBool(asserted)) or
+                    !self.prove(.reset_release, 0, modem.MODEM_RST_CONF.read().RST_ZBMAC))
+                    return state.reset_result(false);
+            }
             self.isolate();
             const isolated = self.isolation_verified();
             const released = modem.MODEM_RST_CONF.read().RST_ZBMAC == 0;
-            const idle = stopped(mac.TXRX_STATUS.read());
-            const verified = asserted and released and idle and isolated and !(instrumented and self.bench.force_reset_unverified);
+            const status = mac.TXRX_STATUS.read();
+            const idle = if (pair_enabled) self.prove(.park_txrx_status, 0, process_bits(status)) else stopped(status);
+            const genuine = asserted and released and idle and isolated and !(instrumented and self.bench.force_reset_unverified) and
+                (!pair_enabled or self.restore_in_time());
+            const injected = admission_bench and self.bench_reset_failure;
+            // The quarantine bench's verdict counts only a failure this
+            // injection decided, not a genuine reset fault.
+            if (comptime admission_bench and @hasDecl(@import("root"), "esp_coex_expected_fatal")) {
+                if (injected and genuine) @import("root").esp_coex_fault_reached = true;
+            }
+            const verified = genuine and !injected;
             if (instrumented) self.trace_now(if (verified) .reset_verified else .reset_unverified);
             state.reset_result(verified);
+            if (pair_enabled and asserted and released) {
+                self.coexistence.raw_counters = read_coex_counters();
+            }
         }
 
         fn sample_h2_dma_fault(self: *Self) linksection(".iram1.esp154") void {
@@ -788,8 +1368,17 @@ pub fn Executor(comptime wake: system.CPU_Interrupt, comptime instrumented: bool
                 raw = event_register.mask_retained_ack(raw, self.bench.retained_own_ack);
             }
             mac.EVENT_EN.write(.{ .EVENT_EN = raw });
-            mac.RX_ABORT_INTR_CTRL.write(.{ .RX_ABORT_INTR_CTRL = if (self.arm_mask.rx_abort) 0x7fff_ffff else 0 });
+            const rx_mask: u31 = if (self.arm_mask.rx_abort) 0x7fff_ffff else 0;
+            mac.RX_ABORT_INTR_CTRL.write(.{ .RX_ABORT_INTR_CTRL = rx_mask });
             mac.TX_ABORT_INTERRUPT_CONTROL.write(.{ .TX_ABORT_INTERRUPT_CONTROL = if (self.arm_mask.tx_abort) 0x7fff_ffff else 0 });
+            if (pair_enabled and self.routed) {
+                fence();
+                if (!self.prove(.arm_event_en, raw, mac.EVENT_EN.read().EVENT_EN) or
+                    !self.prove(.arm_rx_abort_intr_ctrl, rx_mask, mac.RX_ABORT_INTR_CTRL.read().RX_ABORT_INTR_CTRL) or
+                    !self.prove(.arm_tx_abort_interrupt_control, if (self.arm_mask.tx_abort) 0x7fff_ffff else 0, mac.TX_ABORT_INTERRUPT_CONTROL.read().TX_ABORT_INTERRUPT_CONTROL) or
+                    !self.prove_active_route() or !self.restore_in_time())
+                    self.startup_fault = true;
+            }
         }
 
         fn stop_timer(self: *Self, timer: core.Timer) linksection(".iram1.esp154") void {
@@ -823,6 +1412,7 @@ pub fn Executor(comptime wake: system.CPU_Interrupt, comptime instrumented: bool
                 self.timer_mask.watchdog = true;
             }
             self.update_event_enable();
+            if (pair_enabled and self.startup_fault) return;
             command(if (first) .timer0_start else .timer1_start);
         }
 
@@ -916,8 +1506,12 @@ inline fn acknowledge(events: Events) void {
     if (raw != 0) mac.EVENT_STATUS.write(.{ .EVENT_STATUS = raw });
 }
 
+inline fn channel_hop(ch: u8) u7 {
+    return @intCast((ch - 11) * 5 + 3);
+}
+
 inline fn channel(ch: u8) void {
-    mac.CHANNEL.modify(.{ .HOP = @as(u7, @intCast((ch - 11) * 5 + 3)) });
+    mac.CHANNEL.modify(.{ .HOP = channel_hop(ch) });
 }
 
 inline fn auto_ack(tx: bool, rx: bool) void {
@@ -938,7 +1532,9 @@ inline fn assessment(threshold: i8, mode: core.CcaMode) void {
     });
 }
 
-inline fn configure_rx(config: @FieldType(core.Action, "configure_rx")) void {
+const RxConfig = @FieldType(core.Action, "configure_rx");
+
+inline fn configure_rx(config: RxConfig) void {
     const filter = config.filter;
     channel(config.channel);
     mac.TX_POWER.modify(.{ .TX_POWER = variant.power_index(config.ack_power) });
@@ -947,18 +1543,48 @@ inline fn configure_rx(config: @FieldType(core.Action, "configure_rx")) void {
     mac.INF0_EXTEND_ADDR0.write(.{ .MAC_INF0_EXTEND_ADDR0 = std.mem.readInt(u32, filter.extended[0..4], .little) });
     mac.INF0_EXTEND_ADDR1.write(.{ .MAC_INF0_EXTEND_ADDR1 = std.mem.readInt(u32, filter.extended[4..8], .little) });
     mac.ACK_FRAME_PENDING_EN.modify(.{ .ACK_FRAME_PENDING_EN = 0 });
-    mac.CTRL_CFG.modify(.{
+    mac.CTRL_CFG.modify(rx_control(config));
+}
+
+inline fn rx_control(config: RxConfig) struct {
+    HW_AUTO_ACK_TX_EN: u1,
+    HW_ENHANCE_ACK_TX_EN: u1,
+    HW_AUTO_ACK_RX_EN: u1 = 0,
+    PAN_COORDINATOR: u1,
+    PROMISCUOUS_MODE: u1,
+    AUTOPEND_ENHANCE: u1 = 0,
+    MAC_INF0_ENABLE: u1 = 1,
+    MAC_INF1_ENABLE: u1 = 0,
+    MAC_INF2_ENABLE: u1 = 0,
+    MAC_INF3_ENABLE: u1 = 0,
+} {
+    return .{
         .HW_AUTO_ACK_TX_EN = @intFromBool(config.auto_ack),
         .HW_ENHANCE_ACK_TX_EN = @intFromBool(config.auto_ack),
-        .HW_AUTO_ACK_RX_EN = 0,
-        .PAN_COORDINATOR = @intFromBool(filter.coordinator),
-        .PROMISCUOUS_MODE = @intFromBool(filter.promiscuous),
-        .AUTOPEND_ENHANCE = 0,
-        .MAC_INF0_ENABLE = 1,
-        .MAC_INF1_ENABLE = 0,
-        .MAC_INF2_ENABLE = 0,
-        .MAC_INF3_ENABLE = 0,
-    });
+        .PAN_COORDINATOR = @intFromBool(config.filter.coordinator),
+        .PROMISCUOUS_MODE = @intFromBool(config.filter.promiscuous),
+    };
+}
+
+inline fn verify_rx(executor: anytype, config: RxConfig) bool {
+    const filter = config.filter;
+    const ctrl = rx_control(config);
+    const Fields = @TypeOf(mac.CTRL_CFG.read());
+    var mask: Fields = @bitCast(@as(u32, 0));
+    var expected = mask;
+    inline for (@typeInfo(@TypeOf(ctrl)).@"struct".field_names) |field| {
+        @field(mask, field) = ~@as(@FieldType(Fields, field), 0);
+        @field(expected, field) = @field(ctrl, field);
+    }
+    fence();
+    return executor.prove(.rx_channel, channel_hop(config.channel), mac.CHANNEL.read().HOP) and
+        executor.prove(.rx_ack_power, variant.power_index(config.ack_power), mac.TX_POWER.read().TX_POWER) and
+        executor.prove(.rx_pan, filter.pan, mac.INF0_PAN_ID.read().MAC_INF0_PAN_ID) and
+        executor.prove(.rx_short, filter.short, mac.INF0_SHORT_ADDR.read().MAC_INF0_SHORT_ADDR) and
+        executor.prove(.rx_extended_lo, std.mem.readInt(u32, filter.extended[0..4], .little), mac.INF0_EXTEND_ADDR0.read().MAC_INF0_EXTEND_ADDR0) and
+        executor.prove(.rx_extended_hi, std.mem.readInt(u32, filter.extended[4..8], .little), mac.INF0_EXTEND_ADDR1.read().MAC_INF0_EXTEND_ADDR1) and
+        executor.prove(.rx_ack_pending, 0, mac.ACK_FRAME_PENDING_EN.read().ACK_FRAME_PENDING_EN) and
+        executor.prove(.rx_control, @bitCast(expected), mac.CTRL_CFG.raw & @as(u32, @bitCast(mask)));
 }
 
 /// Bench peer only. Add one vendor-defined header IE and HT2 to an
@@ -977,3 +1603,93 @@ inline fn pad_ack(dma: *[128]u8) void {
     dma[descriptor_at + 4] = 0x5e;
     dma[termination_at..][0..4].* = .{ 0x80, 0x3f, 0, 0 };
 }
+
+const transaction = @import("../coex_reset_transaction.zig");
+
+const ParkSample = struct {
+    process: u32,
+    events: u13,
+
+    fn quiet(self: ParkSample) bool {
+        return stopped(@bitCast(self.process)) and self.events == 0;
+    }
+};
+
+inline fn park_sample() ParkSample {
+    fence();
+    return .{
+        .process = @bitCast(mac.TXRX_STATUS.read()),
+        .events = mac.EVENT_STATUS.read().EVENT_STATUS,
+    };
+}
+
+fn process_bits(status: @TypeOf(mac.TXRX_STATUS.read())) u32 {
+    const Fields = @TypeOf(status);
+    const mask = @as(u32, 1) << @bitOffsetOf(Fields, "RX_PROC") |
+        @as(u32, 1) << @bitOffsetOf(Fields, "TX_PROC") |
+        @as(u32, 1) << @bitOffsetOf(Fields, "ED_PROC") |
+        @as(u32, 1) << @bitOffsetOf(Fields, "ED_TRIGGER_TX_PROC");
+    return @as(u32, @bitCast(status)) & mask;
+}
+
+const ColdMac = struct {
+    wake_source: ?irq.Source,
+    fault: ?coex.MacProof = null,
+
+    pub inline fn idle(self: *ColdMac) bool {
+        self.fault = park_route_fault(self.wake_source, false) orelse park_sample_fault();
+        return self.fault == null;
+    }
+
+    pub inline fn mask_events(_: *ColdMac) void {
+        mac.EVENT_EN.write(.{ .EVENT_EN = 0 });
+        fence();
+    }
+};
+
+pub fn prepare_cold_park(wake_source: ?irq.Source) linksection(".iram1.esp154") ?coex.MacProof {
+    var cold: ColdMac = .{ .wake_source = wake_source };
+    _ = transaction.mask_cold_mac(&cold);
+    return cold.fault;
+}
+
+// Only the caller may open the ZB clock gates, including for a disabled
+// handle. There is no software wake route to retire without a live handle.
+pub fn unowned_park_fault() linksection(".iram1.esp154") ?coex.MacProof {
+    return park_route_fault(null, true) orelse park_sample_fault();
+}
+
+fn park_route_fault(wake_source: ?irq.Source, check_event_en: bool) ?coex.MacProof {
+    const clocks = modem.CLK_CONF.read();
+    if (clocks.CLK_ZB_APB_EN == 0 or clocks.CLK_ZB_MAC_EN == 0) {
+        const actual = @as(u2, clocks.CLK_ZB_APB_EN) << 1 | clocks.CLK_ZB_MAC_EN;
+        return .{ .check = .mac_clocks, .expected = 3, .actual = actual };
+    }
+    if (check_event_en) {
+        const event_en = mac.EVENT_EN.read().EVENT_EN;
+        if (event_en != 0) return .{ .check = .park_event_en, .expected = 0, .actual = event_en };
+    }
+    if (irq.is_enabled(slot)) return .{ .check = .park_cpu_enabled, .expected = 0, .actual = 1 };
+    if (irq.is_pending(slot)) return .{ .check = .park_cpu_pending, .expected = 0, .actual = 1 };
+    if (irq.get_mapped_interrupt(.zb_mac)) |mapped|
+        return .{ .check = .park_zb_route, .expected = 0, .actual = @backingInt(mapped) };
+    const status = irq.Status.init();
+    if (check_event_en and status.is_set(.zb_mac)) return .{ .check = .park_zb_pending, .expected = 0, .actual = 1 };
+    if (wake_source) |source| {
+        if (irq.get_mapped_interrupt(source)) |mapped|
+            return .{ .check = .park_wake_route, .expected = 0, .actual = @backingInt(mapped) };
+        if (status.is_set(source)) return .{ .check = .park_wake_pending, .expected = 0, .actual = 1 };
+    }
+    return null;
+}
+
+fn park_sample_fault() linksection(".iram1.esp154") ?coex.MacProof {
+    const sample = park_sample();
+    const process = process_bits(@bitCast(sample.process));
+    if (process != 0) return .{ .check = .park_txrx_status, .expected = 0, .actual = process };
+    if (sample.events != 0) return .{ .check = .park_event_status, .expected = 0, .actual = sample.events };
+    return null;
+}
+
+const bench_root = @import("root");
+const bench_shared_reset = pair_enabled and @hasDecl(bench_root, "esp_ieee802154_shared_reset_bench") and bench_root.esp_ieee802154_shared_reset_bench;

@@ -33,6 +33,12 @@ pub const Events = packed struct(u13) {
     tx_sfd: bool = false,
     rx_sfd: bool = false,
 
+    pub fn has_rx_settlement(self: Events) bool {
+        // An abort alone can recur on a listening arm without a frame.
+        // Ownership and DMA completion are checked separately.
+        return self.rx_sfd or self.rx_end or self.own_ack;
+    }
+
     pub fn encode(bits: Bits) Events {
         return .{
             .tx_end = bits.tx_end,
@@ -153,4 +159,10 @@ test "C6 EVENT_EN matches the phase table and admits autonomous terminals" {
         const raw: u13 = @bitCast(Events.encode(case[0]));
         try std.testing.expectEqual(@as(u13, case[1]), raw);
     }
+}
+
+test "cutoff settlement distinguishes a bare reject from a completed rejected frame" {
+    try std.testing.expect(!(Events{}).has_rx_settlement());
+    try std.testing.expect(!(Events{ .rx_abort = true }).has_rx_settlement());
+    try std.testing.expect((Events{ .rx_abort = true, .rx_end = true }).has_rx_settlement());
 }

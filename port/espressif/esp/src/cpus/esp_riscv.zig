@@ -187,7 +187,7 @@ pub const interrupt = struct {
     };
 
     pub fn expect_handler(comptime int: Interrupt, comptime expected_handler: InterruptHandler) void {
-        const actual_handler = @field(microzig.options.interrupts, @tagName(int));
+        const actual_handler = interrupt_at(@tagName(int));
         if (!std.meta.eql(actual_handler, expected_handler))
             @compileError(std.fmt.comptimePrint("interrupt {t} not set to the expected handler", .{int}));
     }
@@ -349,7 +349,7 @@ fn _vector_table() align(256) linksection(".ram_vectors") callconv(.naked) void 
         var interrupt_c_stubs_asm: []const u8 = "";
 
         for (@typeInfo(InterruptOptions).@"struct".field_names) |field_name| {
-            const configured = @field(microzig.options.interrupts, field_name);
+            const configured = interrupt_at(field_name);
             const handler: InterruptHandler = if (lp_companion_enabled and std.mem.eql(u8, field_name, "interrupt31")) companion_irq: {
                 if (configured != null)
                     @compileError("ESP32-C6 LP companion reserves HP interrupt 31");
@@ -610,6 +610,12 @@ pub const csr = struct {
 
     pub const Csr = riscv32_common.csr.Csr;
 };
+
+fn interrupt_at(comptime name: []const u8) ?InterruptHandler {
+    if (@hasDecl(microzig.hal, "interrupt_at") and microzig.hal.compatibility.chip == .esp32_h2)
+        return microzig.hal.interrupt_at(name);
+    return @field(microzig.options.interrupts, name);
+}
 
 extern fn lp_companion_bench_arm_watchdog() void;
 extern fn lp_companion_capture_boot() void;

@@ -1,3 +1,5 @@
+const fatal = @import("radio/coex_fatal.zig");
+const Cutoff = @import("radio/ieee802154_coex.zig").Cutoff;
 /// ESP Wi-Fi drivers integration.
 ///
 /// Based on https://github.com/esp-rs/esp-hal/tree/main/esp-radio.
@@ -40,11 +42,14 @@ pub const Options = struct {
 };
 
 const serialize_init = coex_enabled or (compatibility.chip == .esp32_c6 and microzig.options.hal.radio.radios.ble);
+const pair_selected = @import("radio/ieee802154_admission.zig").selected;
+const init_mutex = if (pair_selected) &@import("radio/ieee802154_admission.zig").mutex else &radio_init_mutex;
+const coex_clock = @import("radio/ieee802154_coex.zig");
 var radio_init_mutex: if (callbacks.host_test) microzig.radio_test.Mutex else @import("rtos.zig").Mutex = .{};
 var refcount: std.atomic.Value(usize) = .init(0);
-
 pub const InitError = Allocator.Error || error{ CpuClockNotPll, SlowClockCalibrationTimeout } ||
-    (if (coex_enabled) (@import("radio/coex_abi.zig").InitError || error{ WouldBlock, SharedHeapNotAttached }) else error{});
+    (if (coex_enabled) (@import("radio/coex_abi.zig").InitError || error{ WouldBlock, SharedHeapNotAttached }) else error{}) ||
+    (if (pair_selected) error{ Busy, Timeout } else error{});
 
 const shared_heap = @import("radio/shared_heap.zig");
 
@@ -74,8 +79,8 @@ pub const AttachError = error{ SharedHeapAlreadyAttached, WouldBlock };
 pub fn attach_shared_heap(heap: *SharedHeap) AttachError!void {
     if (!coex_enabled) @compileError("attach_shared_heap requires a coexistence radio selection; single-radio inits take their allocator");
     if (callbacks.active()) return error.WouldBlock;
-    radio_init_mutex.lock();
-    defer radio_init_mutex.unlock();
+    init_mutex.lock();
+    defer init_mutex.unlock();
     try shared_heap.attach(heap);
 }
 
@@ -97,8 +102,8 @@ pub fn init_ble(
 ) (InitError || ClaimError)!void {
     comptime assert(serialize_init and microzig.options.hal.radio.radios.ble);
     if (coex_enabled and callbacks.active()) return error.WouldBlock;
-    radio_init_mutex.lock();
-    defer radio_init_mutex.unlock();
+    try lock_init(if (pair_selected) coex_clock.parked_cutoff() else null);
+    defer init_mutex.unlock();
 
     const effective_allocator = if (coex_enabled)
         shared_heap.allocator()
@@ -108,6 +113,13 @@ pub fn init_ble(
         osi.callback_allocator();
     try claim(context, effective_allocator);
     try init_radio(session_allocator, true);
+}
+
+inline fn lock_init(cutoff: ?Cutoff) InitError!void {
+    if (pair_selected and !callbacks.host_test) {
+        if (cutoff) |end| return coex_clock.lock_before(init_mutex, end);
+    }
+    init_mutex.lock();
 }
 
 inline fn init_radio(session_allocator: Allocator, comptime already_locked: bool) InitError!void {
@@ -138,23 +150,25 @@ inline fn init_radio(session_allocator: Allocator, comptime already_locked: bool
             }
         }
     }
-    if (serialize_init and !already_locked) radio_init_mutex.lock();
-    defer if (serialize_init and !already_locked) radio_init_mutex.unlock();
+    const cutoff = if (pair_selected) coex_clock.parked_cutoff() else null;
+    if (serialize_init and !already_locked) try lock_init(cutoff);
+    defer if (serialize_init and !already_locked) init_mutex.unlock();
     const gpa = if (coex_enabled) try shared_heap.allocator() else session_allocator;
-    if (refcount.rmw(.Add, 1, .monotonic) > 0) {
-        return;
-    }
-
+    const previous = refcount.rmw(.Add, 1, .monotonic);
+    if (previous > 0) return;
     errdefer _ = refcount.rmw(.Sub, 1, .monotonic);
+
     if (callbacks.host_test) {
         try HostResources.start(gpa);
+        if (pair_selected) timer.reopen_for_test();
         if (!coex_enabled) @import("radio/blob_osi.zig").gpa = gpa;
         return;
     }
     const radio_interrupt = microzig.options.hal.radio.interrupt;
     try timer.init(gpa);
-    errdefer timer.deinit(gpa);
-    try osi.phy_timer_init(gpa);
+    errdefer if (!pair_selected) timer.deinit(gpa);
+    if (pair_selected) try finish_start_step(osi.phy_timer_init(gpa), gpa, cutoff) else try osi.phy_timer_init(gpa);
+    if (pair_selected) timer.prioritize_phy_worker();
 
     {
         const cs = microzig.interrupt.enter_critical_section();
@@ -176,13 +190,23 @@ inline fn init_radio(session_allocator: Allocator, comptime already_locked: bool
     }
 
     if (compatibility.chip == .esp32_c6) {
-        defer clocks_c6.set_radio_calibrating(false);
-        try clocks_c6.calibrate_slow_clock();
+        if (pair_selected) {
+            const calibrated = calibrated: {
+                defer clocks_c6.set_radio_calibrating(false);
+                break :calibrated clocks_c6.calibrate_slow_clock();
+            };
+            try finish_start_step(calibrated, gpa, cutoff);
+        } else {
+            defer clocks_c6.set_radio_calibrating(false);
+            try clocks_c6.calibrate_slow_clock();
+        }
     }
 
-    if (coex_enabled) try @import("radio/coex.zig").init(gpa);
+    if (pair_selected) {
+        try finish_start_step(@import("radio/coex.zig").init(gpa), gpa, cutoff);
+    } else if (coex_enabled) try @import("radio/coex.zig").init(gpa);
 
-    log.debug("initialization complete", .{});
+    if (cutoff == null) log.debug("initialization complete", .{});
 
     const internal_wifi_log_level = switch (builtin.mode) {
         .Debug => c.WIFI_LOG_VERBOSE,
@@ -191,14 +215,28 @@ inline fn init_radio(session_allocator: Allocator, comptime already_locked: bool
     // BLE-only images leave the Wi-Fi blob's log level alone.
     const radios = microzig.options.hal.radio.radios;
     if (!radios.ble or radios.wifi) wifi.c_err(c.esp_wifi_internal_set_log_level(internal_wifi_log_level)) catch {
-        log.warn("failed to set wifi internal log level", .{});
+        if (pair_selected and cutoff != null) {
+            coex_clock.record_park_failure(.{ .step = "Wi-Fi internal log level" });
+        } else log.warn("failed to set wifi internal log level", .{});
     };
 }
 
-pub fn deinit() if (coex_enabled) error{WouldBlock}!void else void {
+// First-owner startup failed before the reference was published.
+inline fn finish_start_step(result: InitError!void, gpa: Allocator, cutoff: ?Cutoff) InitError!void {
+    result catch |err| {
+        close_pair();
+        retire_common(gpa, cutoff);
+        return err;
+    };
+}
+
+pub const DeinitError = error{WouldBlock};
+
+pub fn deinit() if (coex_enabled) DeinitError!void else void {
     if (coex_enabled and callbacks.active()) return error.WouldBlock;
-    if (serialize_init) radio_init_mutex.lock();
-    defer if (serialize_init) radio_init_mutex.unlock();
+    if (serialize_init) init_mutex.lock();
+    defer if (serialize_init) init_mutex.unlock();
+    if (pair_selected) return release_pair(null);
     const prev_count = refcount.rmw(.Sub, 1, .monotonic);
     assert(prev_count != 0);
     if (prev_count != 1) {
@@ -210,6 +248,69 @@ pub fn deinit() if (coex_enabled) error{WouldBlock}!void else void {
     const gpa = osi.callback_allocator();
     if (callbacks.host_test) HostResources.stop(gpa);
     timer.deinit(gpa);
+}
+
+pub fn deinit_verified() void {
+    deinit() catch @panic("radio release was admitted from a callback");
+}
+
+pub fn deinit_parked(cutoff: Cutoff) void {
+    if (callbacks.active()) @panic("radio release was admitted from a callback");
+    if (callbacks.host_test) {
+        init_mutex.lock();
+    } else coex_clock.lock_for_release(init_mutex, cutoff, "common release lock timed out");
+    defer init_mutex.unlock();
+    release_pair(cutoff);
+}
+
+fn release_pair(cutoff: ?Cutoff) void {
+    {
+        const cs = microzig.interrupt.enter_critical_section();
+        defer cs.leave();
+        if (cutoff) |end| coex_clock.require_release_time(end);
+        const previous = refcount.rmw(.Sub, 1, .monotonic);
+        assert(previous != 0);
+        if (previous != 1) return;
+        timer.close_pair_locked();
+    }
+    retire_common(osi.callback_allocator(), cutoff);
+}
+
+fn close_pair() void {
+    const cs = microzig.interrupt.enter_critical_section();
+    defer cs.leave();
+    timer.close_pair_locked();
+}
+
+fn retire_common(gpa: Allocator, cutoff: ?Cutoff) void {
+    @import("radio/coex.zig").retire_pair(gpa, cutoff);
+    if (callbacks.host_test) HostResources.stop(gpa);
+}
+
+pub const bench_fault = if (@hasDecl(@import("root"), "esp_coex_fault"))
+    @import("root").esp_coex_fault
+else
+    .off;
+
+pub fn bench_fail_live_vote() void {
+    if (bench_fault != .live) @compileError("select the live coexistence fault bench");
+    const expired = coex_clock.lifecycle_now() catch @panic("fault bench could not read lifecycle clock");
+    const cs = microzig.interrupt.enter_critical_section();
+    defer cs.leave();
+    @import("root").esp_coex_fault_armed = true;
+    _ = @import("radio/coex.zig").pair_enable_before(.wifi, expired);
+}
+
+/// Panic handler `call` for a bench that provokes a HAL `@panic`: reports the
+/// message through the shared-radio fail-stop, which is safe from RAM code.
+pub fn bench_report_panic(message: []const u8, _: ?usize) linksection(".ram_text") noreturn {
+    if (!@hasDecl(@import("root"), "esp_coex_expected_fatal")) @compileError("declare esp_coex_expected_fatal");
+    fatal.panic(message);
+}
+
+pub fn bench_unexpected_trap() linksection(".ram_text") noreturn {
+    if (bench_fault == .off) @compileError("select a coexistence fault bench");
+    fatal.panic("unexpected CPU trap");
 }
 
 /// Semaphore slot counters for a coexistence image. `task_calls` counts
@@ -301,6 +402,10 @@ fn enable_wifi_power_domain_and_init_clocks_c3() void {
 pub const interrupt_handler: microzig.cpu.InterruptHandler = .{
     .c = struct {
         fn handler_fn(_: *TrapFrame) linksection(".ram_text") callconv(.c) void {
+            if (pair_selected and osi.wifi_init_fenced()) {
+                microzig.cpu.interrupt.disable(microzig.options.hal.radio.interrupt);
+                return;
+            }
             const status: microzig.cpu.interrupt.Status = .init();
             if (status.is_set(.wifi_mac) or status.is_set(.wifi_pwr)) {
                 if (osi.wifi_interrupt_handler) |handler| {
@@ -314,10 +419,12 @@ pub const interrupt_handler: microzig.cpu.InterruptHandler = .{
 };
 
 test {
+    if (selection.host_pair_fixture) _ = @import("radio/ieee802154/portable_core.zig");
     _ = wifi;
     _ = osi;
     _ = phy_i2c;
     _ = @import("radio/ble/npl.zig");
+    _ = @import("radio/ble/startup_memory.zig");
     _ = @import("radio/ble/os_mempool.zig");
     _ = @import("radio/coex.zig");
     _ = @import("radio/coex_abi.zig");
@@ -445,4 +552,60 @@ test "host radio rejects interrupt entry and a non-PLL clock before acquiring re
     hw.in_isr = false;
     try std.testing.expectError(error.CpuClockNotPll, init(std.testing.failing_allocator));
     try std.testing.expect(refcount.load(.monotonic) == 0 and HostResources.live == null);
+}
+
+test "paired final timer join timeout panics" {
+    if (!selection.host_pair_fixture or !@hasDecl(@import("root"), "stop_panic_runner")) return error.SkipZigTest;
+    try init_final_release_probe();
+    timer.test_pair_join_timeout = true;
+    try deinit();
+}
+
+test "paired final clock readback mismatch panics" {
+    if (!selection.host_pair_fixture or !@hasDecl(@import("root"), "stop_panic_runner")) return error.SkipZigTest;
+    try init_final_release_probe();
+    @import("radio/coex.zig").test_pair_bad_readback = true;
+    try deinit();
+}
+
+fn init_final_release_probe() !void {
+    @import("radio/host_test_heap.zig").attach();
+    const Fixture = struct {
+        var task: @import("rtos.zig").Task = .{ .context = undefined, .stack = &.{}, .priority = .lowest };
+    };
+    @import("rtos.zig").TestScheduler.init(&Fixture.task);
+    try init(.failing);
+}
+
+test "paired arbitration semaphore deadline panics with a live reference" {
+    if (!selection.host_pair_fixture or !@hasDecl(@import("root"), "stop_panic_runner")) return error.SkipZigTest;
+    @import("radio/host_test_heap.zig").attach();
+    const rtos = @import("rtos.zig");
+    var task: rtos.Task = .{ .context = undefined, .stack = &.{}, .priority = .lowest };
+    rtos.TestScheduler.init(&task);
+    callbacks.host_current = &task;
+    try init(.failing);
+    coex_clock.begin_park_wait(try coex_clock.lifecycle_now());
+    var semaphore: rtos.Semaphore = .init(0, 1);
+    _ = osi.semphr_take(&semaphore, c.OSI_FUNCS_TIME_BLOCKING);
+}
+
+test "paired final release cutoff panics" {
+    if (!selection.host_pair_fixture or !@hasDecl(@import("root"), "stop_panic_runner")) return error.SkipZigTest;
+    try init_final_release_probe();
+    deinit_parked(try coex_clock.lifecycle_now());
+}
+
+test "paired release cutoff with an incumbent panics" {
+    if (!selection.host_pair_fixture or !@hasDecl(@import("root"), "stop_panic_runner")) return error.SkipZigTest;
+    try init_final_release_probe();
+    try init(.failing);
+    deinit_parked(try coex_clock.lifecycle_now());
+}
+
+test "paired release lock names the expired cutoff even if free" {
+    if (!selection.host_pair_fixture or !@hasDecl(@import("root"), "stop_panic_runner")) return error.SkipZigTest;
+    try init_final_release_probe();
+    var mutex: @import("rtos.zig").Mutex = .{};
+    coex_clock.lock_for_release(&mutex, try coex_clock.lifecycle_now(), "common release test lock timed out");
 }

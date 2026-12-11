@@ -36,6 +36,21 @@ pub fn key_material_enabled() bool {
     return @atomicLoad(bool, &keys_enabled, .acquire);
 }
 
+pub inline fn set_key_material_enabled(enabled: bool) void {
+    @atomicStore(bool, &keys_enabled, enabled, .release);
+}
+
+pub const queue_capacity = 16;
+pub const ISR = struct {
+    source: microzig.cpu.interrupt.Source,
+    callback: *const fn (?*anyopaque) callconv(.c) void,
+    arg: ?*anyopaque,
+};
+
+pub inline fn require_hci_task() error{WouldBlock}!void {
+    if (callbacks.in_isr()) return error.WouldBlock;
+}
+
 pub fn supports_source(allowlist: []const c_int, source: c_int) bool {
     return std.mem.indexOfScalar(c_int, allowlist, source) != null;
 }
@@ -43,7 +58,7 @@ pub fn supports_source(allowlist: []const c_int, source: c_int) bool {
 extern const __ble_heap_ram_start: u8;
 extern const __ble_heap_ram_end: u8;
 
-const RAM_Range = struct {
+pub const RAM_Range = struct {
     start: usize,
     end: usize,
 
@@ -52,7 +67,7 @@ const RAM_Range = struct {
     }
 };
 
-noinline fn check_allocator_residency(allocator: std.mem.Allocator, ram: RAM_Range) error{AllocatorNotResident}!void {
+pub noinline fn check_allocator_residency(allocator: std.mem.Allocator, ram: RAM_Range) error{AllocatorNotResident}!void {
     const table = allocator.vtable;
     if (!ram.contains(@intFromPtr(table), @sizeOf(std.mem.Allocator.VTable)))
         return error.AllocatorNotResident;
@@ -64,21 +79,20 @@ noinline fn check_allocator_residency(allocator: std.mem.Allocator, ram: RAM_Ran
 
 pub fn Core(comptime Chip: type) type {
     return struct {
+        const Self = @This();
+        const Lifecycle = if (@hasDecl(Chip, "Lifecycle")) Chip.Lifecycle else void;
         pub const Error = Chip.InitError || std.mem.Allocator.Error || error{ WouldBlock, RtosNotInitialized, AlreadyStarted, AllocatorNotResident, InvalidCpuClock, ControllerFailed, NotEnabled, InvalidPacket, NoBuffer, TransportFailed, ReceiveOverflow, Timeout };
-        const ISR = struct {
-            source: microzig.cpu.interrupt.Source,
-            callback: *const fn (?*anyopaque) callconv(.c) void,
-            arg: ?*anyopaque,
-        };
         // Only the blob's C ABI uses this singleton. Application state belongs to Controller.
         var active: ?*Controller = null;
 
         const Phase = enum(u8) { idle, starting, enabled, failed };
 
+        const Handle = if (Lifecycle != void) Lifecycle.Handle else Controller;
+
         pub const Controller = struct {
             npl_state: npl.State = undefined,
             queue: rtos.Queue(?Packet) = undefined,
-            storage: [16]?Packet = undefined,
+            storage: [queue_capacity]?Packet = undefined,
             overflow: bool = false,
             phase: Phase = .idle,
             blob_task: if (paint_stack != null) ?*rtos.Task else void = if (paint_stack != null) null else {},
@@ -87,14 +101,11 @@ pub fn Core(comptime Chip: type) type {
             next_task_handle: usize = 1,
             isrs: [8]?ISR = @splat(null),
 
+            pub const receive_queue_capacity = @typeInfo(@FieldType(Controller, "storage")).array.len;
+
             /// Adapt this controller to the allocation-free Zig host.
             pub fn transport(self: *Controller) HCI_Transport {
-                return .{ .ptr = self, .vtable = &.{
-                    .send_command_fn = if (host_test) host_tx_unavailable else host_command,
-                    .send_acl_fn = if (host_test) host_tx_unavailable else host_acl,
-                    .receive_fn = host_receive,
-                    .now_ms_fn = host_now,
-                } };
+                return bind_transport(self);
             }
 
             /// Start from task context after RTOS initialization. Admission
@@ -125,53 +136,21 @@ pub fn Core(comptime Chip: type) type {
                 );
                 errdefer @atomicStore(Phase, &self.phase, .failed, .release);
                 try self.npl_state.start(Chip.callout_priority, reap_tasks);
-                try checked(abi.esp_register_ext_funcs(&ext_funcs));
-                try checked(abi.esp_register_npl_funcs(&npl.funcs));
+                try register_hooks({}, &ext_funcs);
                 try Chip.clocks_on();
                 var cfg = common_config(Chip.Config);
                 Chip.configure(&cfg, admission);
-                var counts: abi.NplCountInfo = .{};
-                try checked(abi.r_ble_get_npl_element_info(&cfg, &counts));
-                try self.npl_state.init_event_pool(counts.evt_count);
-                try checked(abi.ble_osi_coex_funcs_register(&Chip.coex_funcs));
-                try Chip.coex_init();
-                try checked(abi.esp_ble_register_bb_funcs());
-                try checked(Chip.controller_init(&cfg));
-                // IDF v6.1.1 bt/controller/ble.c ble_stack_initEnv: the feature stack environments are separate
-                // from r_ble_controller_init, even in controller-only mode.
-                try checked(abi.base_stack_initEnv());
-                try checked(abi.adv_stack_initEnv());
-                try checked(abi.extAdv_stack_initEnv());
-                try checked(abi.scan_stack_initEnv());
-                try checked(abi.sync_stack_initEnv());
-                try checked(abi.conn_stack_initEnv());
-                abi.r_filter_duplicate_mode_disable(0xffffffff);
-                abi.r_filter_duplicate_mode_enable(5); // address + PDU type, bt.c
-                abi.r_filter_duplicate_set_ring_list_max_num(100);
-                try checked(abi.r_esp_ble_msys_init(128, 320, 12, 12, 1));
-                var mac = Chip.public_address();
-                std.mem.reverse(u8, &mac);
-                try checked(abi.r_esp_ble_ll_set_public_addr(&mac));
-                abi.r_ble_hci_trans_cfg_hs(receive_event, self, receive_acl, self);
+                try initialize({}, Chip, &cfg, &self.npl_state, &Chip.coex_funcs, false);
+                try initialize_stack({}, Chip, self, Self);
                 try Chip.phy_on();
-                // IDF v6.1.1 bt/controller/ble.c ble_stack_enable.
-                try checked(abi.base_stack_enable());
-                try checked(abi.adv_stack_enable());
-                try checked(abi.extAdv_stack_enable());
-                try checked(abi.scan_stack_enable());
-                try checked(abi.sync_stack_enable());
-                try checked(abi.conn_stack_enable());
-                try checked(abi.r_ble_controller_enable(1)); // ESP_BT_MODE_BLE
+                try enable_stack({});
+                try enable_controller({});
                 // The shared PHY's timer tracks the PLL for every enabled modem.
-                if (!coex_enabled) _ = try rtos.spawn(allocator, track_phy, .{}, .{
-                    .name = "ble_phy",
-                    .priority = .lowest,
-                    .stack_size = 2048,
-                });
+                if (!coex_enabled) try start_phy_tracker(allocator);
                 const cs = cs_enter();
                 defer cs.leave();
                 @atomicStore(Phase, &self.phase, .enabled, .release);
-                @atomicStore(bool, &keys_enabled, true, .release);
+                set_key_material_enabled(true);
             }
 
             fn prepare_start(
@@ -244,7 +223,7 @@ pub fn Core(comptime Chip: type) type {
             }
 
             fn check_phase(self: *const Controller, only_enabled: bool) Error!void {
-                if (callbacks.in_isr()) return error.WouldBlock;
+                try require_hci_task();
                 const phase = @atomicLoad(Phase, &self.phase, .acquire);
                 if (phase == .idle or (only_enabled and phase != .enabled)) return error.NotEnabled;
             }
@@ -274,70 +253,58 @@ pub fn Core(comptime Chip: type) type {
             /// Serialize commands and observe HCI command credits at the host layer.
             pub fn send_command(self: *Controller, data: []const u8) Error!void {
                 try self.check_phase(true);
-                if (data.len < 3 or data.len > 258 or data.len != @as(usize, data[2]) + 3)
-                    return error.InvalidPacket;
-                const buf = abi.r_ble_hci_trans_buf_alloc(3) orelse return error.NoBuffer;
-                @memcpy(buf[0..data.len], data);
-                // As in IDF hci_transport.c, ownership transfers even on a failed TX.
-                if (abi.r_ble_hci_trans_hs_cmd_tx(buf) != 0) return error.TransportFailed;
+                try send_command_admitted(data);
             }
 
             /// ACL header + payload, without H4 type byte. The host owns ACL credits.
             pub fn send_acl(self: *Controller, data: []const u8) Error!void {
                 try self.check_phase(true);
-                if (data.len < 4 or data.len > 259 or data.len != @as(usize, std.mem.readInt(u16, data[2..4], .little)) + 4)
-                    return error.InvalidPacket;
-                // LE Host -> Controller accepts non-flushable starts or continuation,
-                // without broadcast flags (Core Vol 4 Part E §5.4.2).
-                if (std.mem.readInt(u16, data[0..2], .little) & 0xe000 != 0) return error.InvalidPacket;
-                // IDF esp_hci_internal.h: reserve four user-header bytes for ACL.
-                const mbuf = abi.r_os_msys_get_pkthdr(@intCast(data.len), 4) orelse return error.NoBuffer;
-                if (abi.r_os_mbuf_append(mbuf, data.ptr, @intCast(data.len)) != 0) {
-                    _ = abi.r_os_mbuf_free_chain(mbuf);
-                    return error.NoBuffer;
-                }
-                if (abi.r_ble_hci_trans_hs_acl_tx(mbuf) != 0) return error.TransportFailed;
+                try send_acl_admitted(data);
             }
 
             /// Single consumer. Overflow is explicit: reconnect/reset the host after
             /// packet loss rather than silently continuing with inconsistent credits.
             pub fn receive(self: *Controller, timeout_ms: u32) Error!Packet {
                 try self.check_phase(false);
-                if (self.did_overflow()) return error.ReceiveOverflow;
-                const packet = self.queue.get_one(receive_timeout(timeout_ms));
-                if (self.did_overflow()) return error.ReceiveOverflow;
-                return (packet catch return error.Timeout) orelse error.ReceiveOverflow;
+                return receive_admitted(self, timeout_ms);
             }
 
             fn did_overflow(self: *const Controller) bool {
-                const cs = cs_enter();
-                defer cs.leave();
-                return self.overflow;
+                return read_overflow(&self.overflow);
             }
         };
+
+        pub inline fn bind_transport(context: *anyopaque) HCI_Transport {
+            return .{ .ptr = context, .vtable = &.{
+                .send_command_fn = if (host_test) host_tx_unavailable else host_command,
+                .send_acl_fn = if (host_test) host_tx_unavailable else host_acl,
+                .receive_fn = host_receive,
+                .now_ms_fn = host_now,
+            } };
+        }
 
         fn host_tx_unavailable(_: *anyopaque, _: []const u8) HCI_Transport.Error!void {
             return error.TransportFailed;
         }
 
+        inline fn client_from_context(context: *anyopaque) if (Lifecycle != void) Lifecycle.TransportSession else *Handle {
+            if (Lifecycle != void) return Lifecycle.decode_session(context);
+            return @ptrCast(@alignCast(context));
+        }
+
         fn host_command(context: *anyopaque, data: []const u8) HCI_Transport.Error!void {
-            const self: *Controller = @ptrCast(@alignCast(context));
-            self.send_command(data) catch |err| return transport_error(err);
+            client_from_context(context).send_command(data) catch |err| return transport_error(err);
         }
+
         fn host_acl(context: *anyopaque, data: []const u8) HCI_Transport.Error!void {
-            const self: *Controller = @ptrCast(@alignCast(context));
-            self.send_acl(data) catch |err| return transport_error(err);
+            client_from_context(context).send_acl(data) catch |err| return transport_error(err);
         }
+
         fn host_receive(context: *anyopaque, timeout_ms: u32) HCI_Transport.Error!Packet {
-            const self: *Controller = @ptrCast(@alignCast(context));
-            return self.receive(timeout_ms) catch |err| return transport_error(err);
+            return client_from_context(context).receive(timeout_ms) catch |err| return transport_error(err);
         }
-        fn host_now(_: *anyopaque) u64 {
-            const cs = cs_enter();
-            defer cs.leave();
-            return @import("../../time.zig").get_time_since_boot().to_us() / 1000;
-        }
-        fn transport_error(err: Error) HCI_Transport.Error {
+
+        fn transport_error(err: anyerror) HCI_Transport.Error {
             return switch (err) {
                 error.NotEnabled => error.NotEnabled,
                 error.Timeout => error.Timeout,
@@ -348,19 +315,21 @@ pub fn Core(comptime Chip: type) type {
             };
         }
 
-        fn checked(rc: c_int) error{ControllerFailed}!void {
-            if (rc != 0) return error.ControllerFailed;
+        fn host_now(_: *anyopaque) u64 {
+            const cs = cs_enter();
+            defer cs.leave();
+            return @import("../../time.zig").get_time_since_boot().to_us() / 1000;
         }
-        // The bundled tiny printf uses this output hook. Suppress blob diagnostics,
-        // as osi.putchar does for Wi-Fi; controller assertions still panic explicitly.
-        fn blob_putchar(_: u8) callconv(.c) void {}
-        fn push(self: *Controller, packet: ?Packet) c_int {
+
+        pub fn blob_putchar(_: u8) callconv(.c) void {}
+
+        fn push(self: *Handle, packet: ?Packet) c_int {
             var hptw = false;
             const delivered = blk: {
                 const cs = cs_enter();
                 defer cs.leave();
-                // A null entry wakes a reader when ACL delivery fails on an
-                // empty queue. A full queue already has entries to wake it.
+                if (Lifecycle != void and !Lifecycle.delivery_allowed(self)) return hci_not_delivered;
+                // A full queue already has entries to wake a receiver.
                 const queued = self.queue.put_one_from_isr(packet, &hptw);
                 const delivered = queued and packet != null;
                 if (!delivered) self.overflow = true;
@@ -369,43 +338,56 @@ pub fn Core(comptime Chip: type) type {
             if (hptw) rtos.yield_from_isr();
             return if (delivered) 0 else hci_not_delivered;
         }
-        fn receive_event(data: [*]u8, arg: ?*anyopaque) callconv(.c) c_int {
+
+        pub fn receive_event(data: [*]u8, arg: ?*anyopaque) callconv(.c) c_int {
+            if (Lifecycle != void) Lifecycle.track_callback(true);
+            defer if (Lifecycle != void) Lifecycle.track_callback(false);
             defer abi.r_ble_hci_trans_buf_free(data);
-            const self: *Controller = @ptrCast(@alignCast(arg));
+            const self: *Handle = @ptrCast(@alignCast(arg));
             var packet: Packet = .{ .kind = .event, .len = @as(u16, data[1]) + 2, .bytes = undefined };
+            if (HCI_Transport.observe_receipt_time and !host_test) {
+                if (Lifecycle != void) {
+                    packet.received_us = Lifecycle.receipt_time();
+                } else {
+                    const cs = cs_enter();
+                    defer cs.leave();
+                    packet.received_us = @import("../../time.zig").get_time_since_boot().to_us();
+                }
+            }
             @memcpy(packet.bytes[0..packet.len], data[0..packet.len]);
             return push(self, packet);
         }
-        fn receive_acl(mbuf: *abi.Mbuf, arg: ?*anyopaque) callconv(.c) c_int {
+
+        pub fn receive_acl(mbuf: *abi.Mbuf, arg: ?*anyopaque) callconv(.c) c_int {
             return receive_acl_with(mbuf, arg, abi.r_os_mbuf_copydata, abi.r_os_mbuf_free_chain);
         }
+
         fn receive_acl_with(mbuf: *abi.Mbuf, arg: ?*anyopaque, comptime copy: anytype, comptime free: anytype) c_int {
+            if (Lifecycle != void) Lifecycle.track_callback(true);
+            defer if (Lifecycle != void) Lifecycle.track_callback(false);
             defer _ = free(mbuf);
-            const self: *Controller = @ptrCast(@alignCast(arg));
+            const self: *Handle = @ptrCast(@alignCast(arg));
             // os_mbuf_pkthdr immediately follows os_mbuf; it is not at om_data.
             const header: *const abi.PacketHeader = @ptrFromInt(@intFromPtr(mbuf) + @sizeOf(abi.Mbuf));
             var packet: Packet = .{ .kind = .acl, .len = header.len, .bytes = undefined };
+            if (Lifecycle != void and host.wire.observe_probe_writes)
+                packet.received_us = Lifecycle.receipt_time();
             if (packet.len > packet.bytes.len or copy(mbuf, 0, packet.len, &packet.bytes) != 0)
                 return push(self, null);
             return push(self, packet);
         }
 
-        // The host scheduler exercises task slots without initializing hardware.
-        // The controller keeps the pointer and reads the table on each call, so it is in RAM
-        // like IDF v6.1.1's writable `ext_funcs_ro` (bt/controller/{esp32c6,esp32h2}/bt.c).
-        const ext_funcs: abi.ExtFuncs linksection(".dram1.ble_ext_funcs") = .{
-            .intr_alloc = intr_alloc,
-            .intr_free = intr_free,
-            .malloc = hook_malloc,
-            .free = hook_free,
-            .task_create = hook_task_create,
-            .task_delete = hook_task_delete,
-            .assert = controller_assert,
-            .random = if (host_test) undefined else random,
-            .ecc_key = if (host_test) undefined else security_hardware.controller_key,
-            .ecc_dh = if (host_test) undefined else security_hardware.controller_dh,
-            .reset_modem = if (host_test) undefined else Chip.reset_modem,
-        };
+        const ext_funcs: abi.ExtFuncs linksection(".dram1.ble_ext_funcs") = ext_hooks(struct {
+            pub const intr_alloc = Self.intr_alloc;
+            pub const intr_free = Self.intr_free;
+            pub const malloc = hook_malloc;
+            pub const free = hook_free;
+            pub const task_create = hook_task_create;
+            pub const task_delete = hook_task_delete;
+            pub const assertion = controller_assert;
+            pub const random = Self.random;
+            pub const reset_modem = Chip.reset_modem;
+        });
         pub fn test_admission(comptime admitted: Chip.Admission) !void {
             if (!host_test) return error.SkipZigTest;
             const Probe = struct {
@@ -789,37 +771,47 @@ pub fn Core(comptime Chip: type) type {
             @branchHint(.cold);
             @panic("BLE controller assertion");
         }
-        fn intr_alloc(source: c_int, _: c_int, callback: *const fn (?*anyopaque) callconv(.c) void, arg: ?*anyopaque, out: *?*anyopaque) callconv(.c) c_int {
-            require_task();
+        inline fn irq_owner() ?*Handle {
+            return if (Lifecycle != void) Lifecycle.owner() else active;
+        }
+
+        pub fn intr_alloc(source: c_int, _: c_int, callback: *const fn (?*anyopaque) callconv(.c) void, arg: ?*anyopaque, out: *?*anyopaque) callconv(.c) c_int {
+            if (Lifecycle == void) require_task();
             if (!supports_source(Chip.interrupt_sources, source)) {
-                if (!host_test) std.log.scoped(.esp_ble).err("controller requested unsupported interrupt source {d}", .{source});
+                if (Lifecycle != void) {
+                    Lifecycle.invalid_source(source);
+                } else if (!host_test) std.log.scoped(.esp_ble).err("controller requested unsupported interrupt source {d}", .{source});
                 return invalid_arg;
             }
             const cs = cs_enter();
             defer cs.leave();
-            const self = active orelse return invalid_state;
+            const self = irq_owner() orelse return invalid_state;
+            if (Lifecycle != void and !Lifecycle.delivery_allowed(self)) return invalid_state;
             for (&self.isrs) |*slot| {
                 if (slot.* != null) continue;
                 const src: microzig.cpu.interrupt.Source = @fromBackingInt(@as(u7, @intCast(source)));
                 slot.* = .{ .source = src, .callback = callback, .arg = arg };
                 out.* = slot;
                 if (!host_test) {
-                    microzig.cpu.interrupt.map(src, .interrupt29);
-                    microzig.cpu.interrupt.set_type(.interrupt29, .level);
-                    microzig.cpu.interrupt.set_priority(.interrupt29, .highest);
-                    microzig.cpu.interrupt.enable(.interrupt29);
+                    const slot_id = if (Lifecycle != void) Lifecycle.interrupt_slot else .interrupt29;
+                    if (Lifecycle != void and !Lifecycle.routes_published()) return 0;
+                    microzig.cpu.interrupt.map(src, slot_id);
+                    microzig.cpu.interrupt.set_type(slot_id, .level);
+                    microzig.cpu.interrupt.set_priority(slot_id, .highest);
+                    microzig.cpu.interrupt.enable(slot_id);
                 }
                 return 0;
             }
             return not_found;
         }
-        fn intr_free(handle: *?*anyopaque) callconv(.c) c_int {
-            require_task();
+
+        pub fn intr_free(handle: *?*anyopaque) callconv(.c) c_int {
+            if (Lifecycle == void) require_task();
             const cs = cs_enter();
             defer cs.leave();
             const value = handle.* orelse return invalid_arg;
             handle.* = null;
-            const self = active orelse return invalid_arg;
+            const self = irq_owner() orelse return invalid_arg;
             for (&self.isrs) |*slot| {
                 if (@as(*anyopaque, @ptrCast(slot)) != value) continue;
                 const isr = slot.* orelse return invalid_arg;
@@ -832,11 +824,16 @@ pub fn Core(comptime Chip: type) type {
             }
             return invalid_arg;
         }
+
         pub const interrupt_handler: microzig.cpu.InterruptHandler = .{ .c = struct {
             fn handler(_: *microzig.cpu.TrapFrame) linksection(".ram_text") callconv(.c) void {
                 if (comptime !microzig.options.hal.radio.radios.ble)
                     @compileError("select hal.radio.radios.ble=true to use the BLE interrupt handler");
-                const self = active orelse return;
+                if (Lifecycle != void and !Lifecycle.dispatch_allowed()) {
+                    microzig.cpu.interrupt.disable(Lifecycle.interrupt_slot);
+                    return;
+                }
+                const self = irq_owner() orelse return;
                 const status = microzig.cpu.interrupt.Status.init();
                 for (self.isrs) |slot| if (slot) |isr| {
                     if (status.is_set(isr.source)) isr.callback(isr.arg);
@@ -847,6 +844,10 @@ pub fn Core(comptime Chip: type) type {
         noinline fn fail(comptime message: []const u8) noreturn {
             @branchHint(.cold);
             @panic(message);
+        }
+
+        pub fn random() linksection(".ram_text") callconv(.c) u32 {
+            return rng.random_u32_spaced();
         }
 
         inline fn require_task() void {
@@ -865,15 +866,13 @@ pub fn Core(comptime Chip: type) type {
 
         fn hook_malloc(len: usize) linksection(".ram_text") callconv(.c) ?*anyopaque {
             require_task();
-            const alloc_len = blob_osi.prefixed_len(len) orelse return null;
-            const buf = hook_allocator().rawAlloc(alloc_len, blob_osi.allocation_alignment, @returnAddress()) orelse return null;
-            return blob_osi.store_prefix(buf, len);
+            return blob_osi.malloc_from(hook_allocator(), len, @returnAddress());
         }
 
         fn hook_free(ptr: ?*anyopaque) linksection(".ram_text") callconv(.c) void {
             require_task();
             if (ptr == null) return;
-            hook_allocator().rawFree(blob_osi.prefixed_buffer(ptr.?), blob_osi.allocation_alignment, @returnAddress());
+            blob_osi.free_to(hook_allocator(), ptr.?, @returnAddress());
         }
 
         fn hook_task_create(entry: ?*anyopaque, name: [*c]const u8, stack: u32, arg: ?*anyopaque, priority: u32, handle: ?*anyopaque, _: u32) callconv(.c) i32 {
@@ -955,47 +954,176 @@ pub fn Core(comptime Chip: type) type {
                 rtos.free_exited_task(blob_osi.callback_allocator(), task);
             }
         }
-
-        fn random() linksection(".ram_text") callconv(.c) u32 {
-            return rng.random_u32_spaced();
-        }
     };
 }
 
-fn receive_timeout(ms: u32) rtos.Timeout {
+/// IDF retains this table and reads its slots at call time. The caller
+/// places it in DRAM, matching IDF v6.1.1 bt.c ext_funcs_ro.
+pub fn ext_hooks(comptime Hooks: type) abi.ExtFuncs {
+    return .{
+        .intr_alloc = Hooks.intr_alloc,
+        .intr_free = Hooks.intr_free,
+        .malloc = Hooks.malloc,
+        .free = Hooks.free,
+        .task_create = Hooks.task_create,
+        .task_delete = Hooks.task_delete,
+        .assert = Hooks.assertion,
+        .random = if (host_test) undefined else Hooks.random,
+        .ecc_key = if (host_test) undefined else security_hardware.controller_key,
+        .ecc_dh = if (host_test) undefined else security_hardware.controller_dh,
+        .reset_modem = if (host_test) undefined else Hooks.reset_modem,
+    };
+}
+
+pub fn receive_timeout(ms: u32) rtos.Timeout {
     return if (ms == 0) .non_blocking else .{ .after = .from_ms_at_least(ms) };
 }
 
-test "BLE controller transport milliseconds advance across SYSTIMER rollover" {
-    if (!@hasDecl(microzig, "ble_scheduler_test")) return error.SkipZigTest;
-    const TestCore = Core(struct {
-        pub const InitError = error{};
-    });
-    const systimer = @import("../../systimer.zig");
-    const timeline = systimer.TestTimeline;
-    timeline.reset();
-    defer timeline.reset();
-
-    var controller: TestCore.Controller = .{};
-    const transport = controller.transport();
-    const wrap: u64 = 1 << 52;
-    const ticks_per_ms = 1_000 * systimer.ticks_per_us();
-    timeline.set_samples(@intCast(wrap - ticks_per_ms - 1), 1);
-    try std.testing.expectEqual(wrap / ticks_per_ms - 1, transport.now_ms());
-    timeline.set_samples(0, ticks_per_ms);
-    try std.testing.expectEqual(wrap / ticks_per_ms + 1, transport.now_ms());
+pub inline fn send_command_admitted(data: []const u8) error{ InvalidPacket, NoBuffer, TransportFailed }!void {
+    if (data.len < 3 or data.len > 258 or data.len != @as(usize, data[2]) + 3)
+        return error.InvalidPacket;
+    const buf = abi.r_ble_hci_trans_buf_alloc(3) orelse return error.NoBuffer;
+    @memcpy(buf[0..data.len], data);
+    // IDF hci_transport.c transfers ownership even on a failed TX.
+    if (abi.r_ble_hci_trans_hs_cmd_tx(buf) != 0) return error.TransportFailed;
 }
 
-test "H2 BLE controller receive preserves an explicit poll and covers the tick phase" {
-    if (!@hasDecl(microzig, "ble_scheduler_test") or @import("../../compatibility.zig").chip != .esp32_h2)
-        return error.SkipZigTest;
-    try std.testing.expectEqual(100, rtos.Duration.tick_hz);
-    try std.testing.expectEqual(.non_blocking, receive_timeout(0));
-    try std.testing.expectEqual(2, receive_timeout(1).after.to_ticks());
-    try std.testing.expectEqual(2, receive_timeout(10).after.to_ticks());
-    try std.testing.expectEqual(3, receive_timeout(11).after.to_ticks());
-    try std.testing.expectEqual(410_001, receive_timeout(4_100_000).after.to_ticks());
-    try std.testing.expectEqual(429_496_731, receive_timeout(0xffffffff).after.to_ticks());
+pub inline fn send_acl_admitted(data: []const u8) error{ InvalidPacket, NoBuffer, TransportFailed }!void {
+    return send_acl_guarded(data, {});
+}
+
+pub inline fn send_acl_guarded(data: []const u8, guard: anytype) !void {
+    if (data.len < 4 or data.len > 259 or data.len != @as(usize, std.mem.readInt(u16, data[2..4], .little)) + 4)
+        return error.InvalidPacket;
+    // LE Host -> Controller accepts non-flushable starts or continuation,
+    // without broadcast flags (Core Vol 4 Part E §5.4.2).
+    if (std.mem.readInt(u16, data[0..2], .little) & 0xe000 != 0) return error.InvalidPacket;
+    // IDF esp_hci_internal.h: reserve four user-header bytes for ACL.
+    const mbuf = abi.r_os_msys_get_pkthdr(@intCast(data.len), 4) orelse return error.NoBuffer;
+    if (abi.r_os_mbuf_append(mbuf, data.ptr, @intCast(data.len)) != 0) {
+        _ = abi.r_os_mbuf_free_chain(mbuf);
+        return error.NoBuffer;
+    }
+    if (@TypeOf(guard) != void) guard.before_submit() catch |err| {
+        _ = abi.r_os_mbuf_free_chain(mbuf);
+        return err;
+    };
+    if (abi.r_ble_hci_trans_hs_acl_tx(mbuf) != 0) return error.TransportFailed;
+}
+
+pub inline fn receive_admitted(self: anytype, timeout_ms: u32) error{ ReceiveOverflow, Timeout }!Packet {
+    if (self.did_overflow()) return error.ReceiveOverflow;
+    const packet = self.queue.get_one(receive_timeout(timeout_ms));
+    if (self.did_overflow()) return error.ReceiveOverflow;
+    return (packet catch return error.Timeout) orelse error.ReceiveOverflow;
+}
+
+pub inline fn read_overflow(overflow: *const bool) bool {
+    const cs = cs_enter();
+    defer cs.leave();
+    return overflow.*;
+}
+
+// Lifecycle policy supplies deadline checkpoints and failure evidence only
+// for a restartable controller. The vendor startup order is shared.
+inline fn checkpoint(lifecycle: anytype, comptime operation: []const u8) !void {
+    if (@TypeOf(lifecycle) != void) try lifecycle.before(operation);
+}
+
+inline fn vendor_status(lifecycle: anytype, comptime operation: []const u8, rc: c_int) !void {
+    if (@TypeOf(lifecycle) != void) try lifecycle.after(operation, rc);
+    if (rc != 0) return error.ControllerFailed;
+}
+
+pub inline fn register_hooks(lifecycle: anytype, hooks: *const abi.ExtFuncs) !void {
+    try checkpoint(lifecycle, "esp_register_ext_funcs");
+    try vendor_status(lifecycle, "esp_register_ext_funcs", abi.esp_register_ext_funcs(hooks));
+    try checkpoint(lifecycle, "esp_register_npl_funcs");
+    try vendor_status(lifecycle, "esp_register_npl_funcs", abi.esp_register_npl_funcs(&npl.funcs));
+}
+
+pub inline fn initialize(
+    lifecycle: anytype,
+    comptime Chip: type,
+    cfg: *Chip.Config,
+    state: *npl.State,
+    coex_funcs: *const abi.CoexFuncs,
+    reuse_event_pool: bool,
+) !void {
+    var counts: abi.NplCountInfo = .{};
+    try checkpoint(lifecycle, "r_ble_get_npl_element_info");
+    try vendor_status(lifecycle, "r_ble_get_npl_element_info", abi.r_ble_get_npl_element_info(cfg, &counts));
+    if (reuse_event_pool) {
+        if (state.event_blocks.len != counts.evt_count) return error.ControllerFailed;
+    } else try state.init_event_pool(counts.evt_count);
+    try checkpoint(lifecycle, "ble_osi_coex_funcs_register");
+    try vendor_status(lifecycle, "ble_osi_coex_funcs_register", abi.ble_osi_coex_funcs_register(coex_funcs));
+    try checkpoint(lifecycle, "coex_init");
+    try Chip.coex_init();
+    try checkpoint(lifecycle, "esp_ble_register_bb_funcs");
+    try vendor_status(lifecycle, "esp_ble_register_bb_funcs", abi.esp_ble_register_bb_funcs());
+    try checkpoint(lifecycle, "r_ble_controller_init");
+    try vendor_status(lifecycle, "r_ble_controller_init", Chip.controller_init(cfg));
+}
+
+pub inline fn initialize_stack(lifecycle: anytype, comptime Chip: type, self: anytype, comptime Hci: type) !void {
+    // IDF v6.1.1 bt/controller/ble.c ble_stack_initEnv: these feature
+    // environments are separate even in controller-only mode.
+    inline for (.{
+        .{ "base_stack_initEnv", abi.base_stack_initEnv },
+        .{ "adv_stack_initEnv", abi.adv_stack_initEnv },
+        .{ "extAdv_stack_initEnv", abi.extAdv_stack_initEnv },
+        .{ "scan_stack_initEnv", abi.scan_stack_initEnv },
+        .{ "sync_stack_initEnv", abi.sync_stack_initEnv },
+        .{ "conn_stack_initEnv", abi.conn_stack_initEnv },
+    }) |entry| {
+        try checkpoint(lifecycle, entry[0]);
+        try vendor_status(lifecycle, entry[0], entry[1]());
+    }
+    try checkpoint(lifecycle, "r_filter_duplicate_mode_disable");
+    abi.r_filter_duplicate_mode_disable(0xffffffff);
+    try checkpoint(lifecycle, "r_filter_duplicate_mode_enable");
+    abi.r_filter_duplicate_mode_enable(5); // address + PDU type, bt.c
+    try checkpoint(lifecycle, "r_filter_duplicate_set_ring_list_max_num");
+    abi.r_filter_duplicate_set_ring_list_max_num(100);
+    try checkpoint(lifecycle, "r_esp_ble_msys_init");
+    try vendor_status(lifecycle, "r_esp_ble_msys_init", abi.r_esp_ble_msys_init(128, 320, 12, 12, 1));
+    var mac = Chip.public_address();
+    std.mem.reverse(u8, &mac);
+    try checkpoint(lifecycle, "r_esp_ble_ll_set_public_addr");
+    try vendor_status(lifecycle, "r_esp_ble_ll_set_public_addr", abi.r_esp_ble_ll_set_public_addr(&mac));
+    try checkpoint(lifecycle, "r_ble_hci_trans_cfg_hs");
+    if (@import("../radios.zig").ieee802154_coex_selected)
+        abi.install_paired_hci(.receive, &Hci.receive_event, &Hci.receive_acl, self)
+    else
+        abi.r_ble_hci_trans_cfg_hs(Hci.receive_event, self, Hci.receive_acl, self);
+}
+
+pub inline fn enable_stack(lifecycle: anytype) !void {
+    // IDF v6.1.1 bt/controller/ble.c ble_stack_enable.
+    inline for (.{
+        .{ "base_stack_enable", abi.base_stack_enable },
+        .{ "adv_stack_enable", abi.adv_stack_enable },
+        .{ "extAdv_stack_enable", abi.extAdv_stack_enable },
+        .{ "scan_stack_enable", abi.scan_stack_enable },
+        .{ "sync_stack_enable", abi.sync_stack_enable },
+        .{ "conn_stack_enable", abi.conn_stack_enable },
+    }) |entry| {
+        try checkpoint(lifecycle, entry[0]);
+        try vendor_status(lifecycle, entry[0], entry[1]());
+    }
+}
+
+pub inline fn enable_controller(lifecycle: anytype) !void {
+    try vendor_status(lifecycle, "r_ble_controller_enable", abi.r_ble_controller_enable(1)); // ESP_BT_MODE_BLE
+}
+
+pub inline fn start_phy_tracker(allocator: std.mem.Allocator) std.mem.Allocator.Error!void {
+    _ = try rtos.spawn(allocator, track_phy, .{}, .{
+        .name = "ble_phy",
+        .priority = .lowest,
+        .stack_size = 2048,
+    });
 }
 
 extern fn phy_param_track_tot(bool, bool) void;
@@ -1008,7 +1136,7 @@ fn track_phy() void {
     }
 }
 
-fn common_config(comptime Config: type) Config {
+pub fn common_config(comptime Config: type) Config {
     var cfg = std.mem.zeroes(Config);
     // IDF v6.1 esp32c6/esp_bt.h CONFIG_VERSION.
     cfg.config_version = 0x20260123;

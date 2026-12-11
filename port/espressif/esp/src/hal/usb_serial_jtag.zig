@@ -415,6 +415,22 @@ const TxWait = struct {
     }
 };
 
+/// Like TxWait, on the clock that still runs if SYSTIMER has stopped.
+const DiagnosticWait = struct {
+    start_us: u48,
+    timeout: microzig.drivers.time.Duration,
+
+    pub fn full(_: *DiagnosticWait) bool {
+        return tx_fifo_full();
+    }
+    pub fn expired(self: *DiagnosticWait) bool {
+        return @as(u48, @truncate(tx_clock.get_time_since_boot_for_panic().to_us())) -% self.start_us >= self.timeout.to_us();
+    }
+    pub fn release_stuck(_: *DiagnosticWait) void {
+        release_stuck_tx();
+    }
+};
+
 fn wait_for_tx(deadline: TxDeadline) error{Timeout}!void {
     var wait: TxWait = .{ .deadline = deadline };
     try log_state.wait_for_tx(&wait);
@@ -987,7 +1003,77 @@ fn Logger(comptime hold_size: usize) type {
                 drop_line();
             };
         }
+
+        /// Send a buffered diagnostic after the operation under test. Report
+        /// delivery backpressure to the caller, using its whole-write deadline.
+        pub fn write_diagnostic(line: []const u8, timeout: microzig.drivers.time.Duration) error{ Busy, Timeout }!void {
+            {
+                const cs = log_interrupt.enter_critical_section();
+                defer cs.leave();
+                if (state.busy) return error.Busy;
+                _ = state.claim();
+            }
+            defer {
+                const cs = log_interrupt.enter_critical_section();
+                defer cs.leave();
+                state.release();
+            }
+            if (panic_mode) {
+                var wait: DiagnosticWait = .{
+                    .start_us = @truncate(tx_clock.get_time_since_boot_for_panic().to_us()),
+                    .timeout = timeout,
+                };
+                release_stuck_tx_at_boot();
+                try log_state.wait_for_tx(&wait);
+                var rest = line;
+                while (true) {
+                    const packet = rest[0..@min(64, rest.len)];
+                    commit_packet(packet);
+                    try log_state.wait_for_tx(&wait);
+                    rest = rest[packet.len..];
+                    // A short packet, empty after a full one, ends the transfer.
+                    if (packet.len < 64) break;
+                }
+            } else {
+                _ = try write_blocking(line, Deadline.init_relative(tx_clock.get_time_since_boot(), timeout));
+            }
+        }
     };
+}
+
+test "buffered diagnostic waits past the normal logger packet timeout" {
+    if (!host_test) return error.SkipZigTest;
+    reset_test_logger();
+    test_host.latency_us = 3_000;
+    const line = "COEX BLE park step=finished\r\n";
+    try logger.write_diagnostic(line, .from_ms(10));
+    try std.testing.expectEqualStrings(line, test_host.output());
+    try std.testing.expect(!logger.state.busy);
+}
+
+test "panic diagnostic waits past the normal logger packet timeout" {
+    if (!host_test) return error.SkipZigTest;
+    reset_test_logger();
+    defer reset_test_logger();
+    logger.prepare_panic();
+    test_host.latency_us = 3_000;
+    const line = "COEX BLE park step=finished\r\n";
+    try logger.write_diagnostic(line, .from_ms(30));
+    try std.testing.expectEqualStrings(line, test_host.output());
+    try std.testing.expect(!logger.state.busy);
+}
+
+test "checked panic diagnostic can continue after host backpressure" {
+    if (!host_test) return error.SkipZigTest;
+    reset_test_logger();
+    defer reset_test_logger();
+    logger.prepare_panic();
+    test_host.set_reading(false);
+    try std.testing.expectError(error.Timeout, logger.write_diagnostic("first\r\n", .from_ms(30)));
+    try std.testing.expect(!logger.state.busy);
+    test_host.set_reading(true);
+    try logger.write_diagnostic("later\r\n", .from_ms(30));
+    try std.testing.expect(std.mem.indexOf(u8, test_host.output(), "later\r\n") != null);
 }
 
 test "logger strings crossing the line buffer keep their fields" {

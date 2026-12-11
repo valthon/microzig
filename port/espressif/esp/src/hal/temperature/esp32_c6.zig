@@ -19,17 +19,30 @@ pub fn init() analog.Error!void {
         // C6 TRM v1.2 §8.5 register 8.33 and §39.3.3: XTAL selection
         // moved to PCR; do not reset the ADC/temperature shared registers.
         shared.modify(&PCR.SARADC_CONF, .{ .SARADC_REG_CLK_EN = 1, .SARADC_REG_RST_EN = 0 });
-        shared.modify(&PCR.TSENS_CLK_CONF, .{ .TSENS_CLK_EN = 1, .TSENS_RST_EN = 0, .TSENS_CLK_SEL = 1 });
+        try configure_locked(true);
+    }
+    settle();
+}
+
+pub inline fn configure_locked(comptime first_power_up: bool) analog.Error!void {
+    shared.modify(&PCR.TSENS_CLK_CONF, .{ .TSENS_CLK_EN = 1, .TSENS_RST_EN = 0, .TSENS_CLK_SEL = 1 });
+    if (first_power_up) {
         analog.enable();
         ADC.APB_TSENS_CTRL.modify(.{ .TSENS_PU = 0 });
-        // ESP-IDF v5.4 temperature_sensor_ll_set_range and
-        // temperature_sensor_periph.c temperature_sensor_attributes:
-        // DAC code 15 selects offset 0 (-10..80 °C). Analog field from
-        // soc/esp32c6/include/soc/regi2c_saradc.h (Apache-2.0).
-        try analog.write_mask(6, 3, 0, 15);
-        ADC.TSENS_CTRL2.modify(.{ .TSENS_XPD_WAIT = 2 });
-        ADC.APB_TSENS_CTRL.modify(.{ .TSENS_CLK_DIV = 6, .TSENS_IN_INV = 0, .TSENS_PU = 1 });
+        try set_range();
     }
+    ADC.TSENS_CTRL2.modify(.{ .TSENS_XPD_WAIT = 2 });
+    ADC.APB_TSENS_CTRL.modify(.{ .TSENS_CLK_DIV = 6, .TSENS_IN_INV = 0, .TSENS_PU = 1 });
+    if (!first_power_up) try set_range();
+}
+
+inline fn set_range() analog.Error!void {
+    // ESP-IDF v5.4 temperature_sensor_ll_set_range and
+    // temperature_sensor_periph.c temperature_sensor_attributes.
+    try analog.write_mask(6, 3, 0, 15);
+}
+
+pub inline fn settle() void {
     // C6 TRM v1.2 §39.3.3 asks for settling after XPD_WAIT. Allow 10 ms before
     // reading; there is no ready bit. XTAL avoids RC_FAST frequency drift.
     time.sleep_ms(10);

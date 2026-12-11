@@ -2044,7 +2044,7 @@ test "live data RX_STOP rejects malformed reception and rearms" {
     }
 }
 
-test "a successor data reject cannot discard an earlier completion" {
+test "a retiring data reject faults on an ambiguous earlier completion" {
     const Terminal = enum { rx_end, ack_done, both };
     for ([_]Phase{ .R, .B }) |phase| for (1..10) |code| for (std.enums.values(Terminal)) |terminal| {
         var scenario: Scenario = .{};
@@ -2174,7 +2174,11 @@ fn peer_precedence(which: enum { active, ended, timeout, stop, fault }) !void {
             at(point, .{ .peer_active = which != .ended }), reason(point, .tx_abort, code),
         };
         try scenario.step(if (which == .stop) .sleep else null, script[if (phase == .W) @as(usize, 2) else 0..]);
-        if (which == .active) try scenario.step(null, &.{ peer(.read, &ack, 11), latch(.read, .peer_ack) });
+        if (which == .active or which == .ended) {
+            try std.testing.expectEqual(Phase.W, scenario.ideal.phase());
+            try scenario.step(null, &.{ peer(.read, &ack, 11), latch(.read, .peer_ack) });
+            try std.testing.expectEqual(Radio.TxStatus.acked, scenario.ideal.ledger()[1].event.tx_done.status);
+        }
     }
 }
 
@@ -2182,7 +2186,7 @@ test "precedence/peer_reject_active" {
     try peer_precedence(.active);
 }
 
-test "precedence/peer_reject_terminal" {
+test "precedence/peer_reject_inactive_sample" {
     try peer_precedence(.ended);
 }
 
@@ -2207,7 +2211,7 @@ test "late TX_DONE leaves a full watchdog budget for peer ACK wait" {
     }
 }
 
-test "H2 software peer timeout settles one final snapshot before reusing DMA" {
+test "software peer timeout settles one final snapshot before reusing DMA" {
     const End = enum { no_ack, retry, ack_at_stop, unverified_stop, cancel };
     for (std.enums.values(End)) |end| {
         var scenario: Scenario = .{};
@@ -2245,7 +2249,23 @@ test "H2 software peer timeout settles one final snapshot before reusing DMA" {
     }
 }
 
-test "H2 Pending ACK at peer expiry opens RX only after automatic verified STOP" {
+test "software peer timeout accepts TX_STOP only with verified retirement" {
+    for ([_]bool{ true, false }) |verified| {
+        var scenario: Scenario = .{};
+        try scenario.setup(.W);
+        scenario.ideal.software_peer_timeout = true;
+        scenario.mac.software_peer_timeout = true;
+        try scenario.step(null, &.{
+            at(.read, .{ .time = 1984 }),
+            at(.read, .{ .quiescent = false }),
+            at(.status, .{ .stop_verified = verified }),
+            reason(.status, .tx_abort, 17),
+        });
+        try std.testing.expectEqual(if (verified) null else @as(?Radio.FaultReason, .producer_revocation), scenario.ideal.sticky.reason);
+    }
+}
+
+test "Pending ACK at software peer expiry opens RX only after automatic verified STOP" {
     const ClosePath = enum { automatic, cancel, failed_stop };
     for (std.enums.values(ClosePath)) |path| {
         var scenario: Scenario = .{};
@@ -2272,6 +2292,9 @@ test "H2 Pending ACK at peer expiry opens RX only after automatic verified STOP"
             try std.testing.expectEqualSlices(u8, &data, scenario.ideal.ledger()[2].event.rx.bytes);
             try scenario.step(null, &.{at(.read, .{ .time = 101984 })});
             try std.testing.expectEqual(Phase.I, scenario.ideal.phase());
+            try scenario.step(.{ .poll = .drain }, &.{});
+            try scenario.step(.{ .poll = .drain }, &.{});
+            try std.testing.expectEqual(@as(?u64, 101984), scenario.mac.state.queue.observed.result.pending_until);
         }
         try std.testing.expectEqual(@as(?u8, null), scenario.mac.state.response);
         try std.testing.expect(scenario.mac.bindings.rx == null);
@@ -2740,33 +2763,294 @@ test "interleave/TX_ACK_STOP requires verified retirement of a classified auto-A
     };
 }
 
-test "interleave/C6 RX_RESTART co-latched with RX_DONE retires at TX_ACK_STOP" {
-    const probe = [_]u8{ 0x61, 0x88, 0xa3, 0x34, 0x12, 1, 0, 3, 0, 'P', 'R' };
+test "RX_RESTART preserves the listening arm and ACKs the successor" {
+    for ([_]Phase{ .R, .B }) |phase| for ([_]bool{ false, true }) |coalesced| {
+        var scenario: Scenario = .{};
+        try scenario.setup(phase);
+        const arm = scenario.mac.state.arm;
+        const slot = scenario.mac.state.data.?.slot;
+        try scenario.step(null, &.{ at(.read, .rx_sfd), latch(.read, .rx_sfd) });
+        const completion = .{ packet(.read, &requesting, 11), latch(.read, .rx_end) };
+        const restart = .{ at(.read, .{ .quiescent = false }), reason(.read, .rx_abort, 9) };
+        if (coalesced) {
+            try scenario.step(null, &(restart ++ completion));
+        } else {
+            try scenario.step(null, &restart);
+            try std.testing.expectEqual(slot, scenario.mac.state.data.?.slot);
+            try scenario.step(null, &completion);
+        }
+        try std.testing.expectEqual(arm, scenario.mac.state.arm);
+        try std.testing.expectEqual(Phase.A, scenario.ideal.phase());
+        for (scenario.mac.trace[0..scenario.mac.trace_len]) |action| try std.testing.expect(action != .stop);
+        try scenario.step(null, &.{ at(.read, .own_ack), latch(.read, .our_ack) });
+        const event = (try scenario.dispatch(.{ .poll = .drain }, &.{})).event.?;
+        try std.testing.expectEqualSlices(u8, &requesting, event.rx.bytes);
+        try std.testing.expect(event.rx.ack_sent);
+    };
+}
+
+test "co-latched noise SFD and reject leave no RX watchdog or ownership" {
+    for ([_]u8{ 2, 3, 4, 5, 6, 8, 9 }) |code| {
+        var scenario: Scenario = .{};
+        try scenario.setup(.R);
+        const arm = scenario.mac.state.arm;
+        try scenario.step(null, &.{ at(.read, .rx_sfd), latch(.read, .rx_sfd) });
+        const target = scenario.mac.state.timers[@backingInt(core.Timer.terminal)].target;
+        try scenario.step(null, &.{
+            at(.read, .{ .quiescent = false }), latch(.read, .rx_sfd),
+            reason(.read, .rx_abort, code),
+        });
+        try std.testing.expectEqual(arm, scenario.mac.state.arm);
+        try std.testing.expect(scenario.mac.state.timers[@backingInt(core.Timer.terminal)].role == null);
+        for (scenario.mac.trace[0..scenario.mac.trace_len]) |action| try std.testing.expect(action != .stop);
+        try scenario.step(null, &.{at(.read, .{ .time = target + 1 })});
+        try std.testing.expectEqual(@as(?Radio.FaultReason, null), scenario.ideal.sticky.reason);
+        try scenario.step(null, &.{ packet(.read, &data, 11), latch(.read, .rx_end) });
+        try std.testing.expectEqualSlices(u8, &data, scenario.ideal.ledger()[0].event.rx.bytes);
+    }
+}
+
+test "reason 7 retires a rejected arm even if the successor ends before STOP" {
+    for ([_]bool{ true, false }) |verified| {
+        var scenario: Scenario = .{};
+        try scenario.setup(.R);
+        const arm = scenario.mac.state.arm;
+        try scenario.step(null, &.{
+            at(.read, .{ .quiescent = false }),  reason(.read, .rx_abort, 7),
+            packet(.stop, &requesting, 11),      latch(.stop, .rx_end),
+            at(.status, .{ .quiescent = true }), at(.status, .{ .stop_verified = verified }),
+            reason(.snapshot, .rx_abort, 17),
+        });
+        try std.testing.expectEqual(if (verified) null else @as(?Radio.FaultReason, .producer_revocation), scenario.ideal.sticky.reason);
+        if (verified) {
+            try std.testing.expect(scenario.mac.state.arm != arm);
+            try std.testing.expectEqual(Phase.R, scenario.ideal.phase());
+            try std.testing.expectEqual(@as(usize, 0), scenario.ideal.ledger().len);
+        }
+    }
+}
+
+test "reject releases an owned RX for settings, TX and sleep" {
+    for ([_]Call{ .{ .setting = .{ .power = 7 } }, tx(&data, 11, false, 0), .sleep, .{ .receive = 12 } }) |call| {
+        var scenario: Scenario = .{};
+        try scenario.setup(.R);
+        try scenario.step(null, &.{ at(.read, .rx_sfd), latch(.read, .rx_sfd) });
+        try std.testing.expectEqual(reference.Reply.ok, try scenario.dispatch(call, &.{
+            at(.read, .{ .quiescent = false }), reason(.read, .rx_abort, 9),
+            at(.stop, .stop_abort),
+        }));
+        var stops: usize = 0;
+        for (scenario.mac.trace[0..scenario.mac.trace_len]) |action| {
+            if (action == .stop) stops += 1;
+        }
+        try std.testing.expectEqual(@as(usize, 1), stops);
+        switch (call) {
+            .setting => try std.testing.expectEqual(@as(i8, 7), scenario.mac.state.settings().power),
+            .tx => try std.testing.expectEqual(Phase.T, scenario.ideal.phase()),
+            .sleep => try std.testing.expectEqual(Phase.I, scenario.ideal.phase()),
+            .receive => try std.testing.expectEqual(@as(u8, 12), scenario.mac.channel),
+            else => unreachable,
+        }
+    }
+}
+
+test "reject at the backoff deadline leaves the slot available for TX" {
+    var scenario: Scenario = .{};
+    try scenario.setup(.B);
+    try scenario.step(null, &.{ at(.read, .rx_sfd), latch(.read, .rx_sfd) });
+    const slot = scenario.mac.state.timers[@backingInt(core.Timer.continuation)].target;
+    try scenario.step(null, &.{
+        at(.read, .{ .time = slot }), reason(.read, .rx_abort, 9),
+        at(.stop, .stop_abort),
+    });
+    try std.testing.expectEqual(Phase.C, scenario.ideal.phase());
+}
+
+test "service handoff preserves a backoff slot consumed by its guard" {
+    var scenario: Scenario = .{};
+    try scenario.setup(.B);
+    try scenario.step(null, &.{ at(.read, .rx_sfd), latch(.read, .rx_sfd) });
+    try scenario.step(.{ .setting = .{ .short = 2 } }, &.{});
+    const slot = scenario.mac.state.timers[@backingInt(core.Timer.continuation)].target;
+    try scenario.step(null, &.{
+        reason(.read, .rx_abort, 9),
+        at(.guard, .{ .time = slot }),
+        reason(.guard, .rx_abort, 9),
+        latch(.guard, .deadline),
+        at(.stop, .stop_abort),
+    });
+    try scenario.step(null, &.{at(.read, .{ .time = slot +% 1 })});
+    try std.testing.expectEqual(Phase.C, scenario.ideal.phase());
+    try std.testing.expectEqual(@as(usize, 0), scenario.mac.software_busy_slots);
+}
+
+test "foreground settings handoff preserves a backoff slot consumed by its guard" {
+    var scenario: Scenario = .{};
+    try scenario.setup(.B);
+    const slot = scenario.mac.state.timers[@backingInt(core.Timer.continuation)].target;
+    try scenario.step(.{ .setting = .{ .short = 2 } }, &.{
+        at(.guard, .{ .time = slot }),
+        reason(.guard, .rx_abort, 9),
+        latch(.guard, .deadline),
+        at(.stop, .stop_abort),
+    });
+    try std.testing.expectEqual(@as(u16, 2), scenario.mac.filter.short);
+    try scenario.step(null, &.{at(.read, .{ .time = slot +% 1 })});
+    try std.testing.expectEqual(Phase.C, scenario.ideal.phase());
+    try std.testing.expectEqual(@as(usize, 0), scenario.mac.software_busy_slots);
+}
+
+test "the final STOP snapshot leaves the backoff compare for service" {
+    var scenario: Scenario = .{};
+    try scenario.setup(.B);
+    const slot = scenario.mac.state.timers[@backingInt(core.Timer.continuation)].target;
+    try scenario.step(.{ .setting = .{ .short = 2 } }, &.{
+        at(.stop, .stop_abort),
+        at(.snapshot, .{ .time = slot }),
+        latch(.snapshot, .deadline),
+    });
+    try std.testing.expect(scenario.mac.latched.deadline);
+    try scenario.step(null, &.{});
+    try std.testing.expectEqual(Phase.C, scenario.ideal.phase());
+}
+
+test "reject releases an exhausted backoff waiting for frame ownership" {
     var scenario: Scenario = .{};
     try scenario.setup(.I);
-    try scenario.step(.{ .receive = 25 }, &.{});
-    const slept = try scenario.dispatch(.sleep, &.{
-        at(.read, .{ .time = 21_327_804 }),
+    try scenario.step(tx(&data, 11, true, 1), &.{});
+    try scenario.step(null, &.{ at(.read, .rx_sfd), latch(.read, .rx_sfd), latch(.read, .deadline) });
+    try scenario.step(null, &.{latch(.read, .deadline)});
+    try std.testing.expectEqual(@as(usize, 2), scenario.mac.software_busy_slots);
+    try scenario.step(null, &.{ reason(.read, .rx_abort, 9), at(.stop, .stop_abort) });
+    const terminal = try scenario.dispatch(.{ .poll = .drain }, &.{});
+    try std.testing.expectEqual(.channel_access_failure, terminal.event.?.tx_done.status);
+    try std.testing.expectEqual(@as(usize, 2), scenario.mac.software_busy_slots);
+}
+
+test "settings deferred behind an owned RX take effect after reject" {
+    var scenario: Scenario = .{};
+    try scenario.setup(.R);
+    const arm = scenario.mac.state.arm;
+    try scenario.step(null, &.{ at(.read, .rx_sfd), latch(.read, .rx_sfd) });
+    try scenario.step(.{ .setting = .{ .short = 2 } }, &.{});
+    try std.testing.expectEqual(arm, scenario.mac.state.arm);
+    try scenario.step(null, &.{ reason(.read, .rx_abort, 9), at(.stop, .stop_abort) });
+    try std.testing.expect(scenario.mac.state.arm != arm);
+    try scenario.step(null, &.{ packet(.read, &data, 11), latch(.read, .rx_end) });
+    try std.testing.expectEqual(@as(usize, 0), scenario.ideal.ledger().len);
+}
+
+test "deferred settings apply when a quiet guard samples RX before its reject" {
+    var scenario: Scenario = .{};
+    try scenario.setup(.R);
+    const arm = scenario.mac.state.arm;
+    try scenario.step(null, &.{ at(.read, .rx_sfd), latch(.read, .rx_sfd) });
+    try scenario.step(.{ .setting = .{ .short = 2 } }, &.{});
+    try scenario.step(null, &.{
+        reason(.read, .rx_abort, 9),
+        at(.guard, .rx_sfd),
+        latch(.guard, .rx_sfd),
+        reason(.before_events, .rx_abort, 9),
+        at(.stop, .stop_abort),
+    });
+    try std.testing.expect(scenario.mac.state.arm != arm);
+    try std.testing.expectEqual(@as(u16, 2), scenario.mac.state.settings().filter.short);
+    try std.testing.expectEqual(@as(u16, 2), scenario.mac.filter.short);
+}
+
+test "an expired response arm retires when its quiet guard consumes a reject" {
+    var scenario: Scenario = .{};
+    try start_response(&scenario);
+    try scenario.step(.{ .receive = 11 }, &.{});
+    const arm = scenario.mac.state.arm;
+    const cutoff = scenario.mac.state.timers[@backingInt(core.Timer.continuation)].target;
+    try scenario.step(null, &.{
+        at(.read, .{ .time = cutoff }),
+        latch(.read, .deadline),
+        at(.guard, .rx_sfd),
+        latch(.guard, .rx_sfd),
+        reason(.before_events, .rx_abort, 9),
+        at(.stop, .stop_abort),
+    });
+    try std.testing.expect(scenario.mac.state.arm != arm);
+    try std.testing.expectEqual(.ordinary, scenario.mac.state.data.?.origin);
+    try std.testing.expectEqual(@as(u8, 11), scenario.mac.channel);
+}
+
+test "an expired response arm retires when its last owned frame is rejected" {
+    var scenario: Scenario = .{};
+    try start_response(&scenario);
+    try scenario.step(.{ .receive = 12 }, &.{});
+    const arm = scenario.mac.state.arm;
+    try scenario.step(null, &.{ at(.read, .rx_sfd), latch(.read, .rx_sfd) });
+    try scenario.step(null, &.{latch(.read, .deadline)});
+    try std.testing.expectEqual(arm, scenario.mac.state.arm);
+    try scenario.step(null, &.{ reason(.read, .rx_abort, 9), at(.stop, .stop_abort) });
+    try std.testing.expect(scenario.mac.state.arm != arm);
+    try std.testing.expect(scenario.mac.state.data.?.origin == .ordinary);
+    try std.testing.expectEqual(@as(u8, 12), scenario.mac.state.data.?.channel);
+}
+
+test "restart does not credit a co-latched ACK to the next completed DMA" {
+    var scenario: Scenario = .{};
+    try scenario.setup(.R);
+    const arm = scenario.mac.state.arm;
+    var next = requesting;
+    next[2] +%= 1;
+    try scenario.step(null, &.{
         at(.read, .{ .quiescent = false }),
         at(.read, .rx_sfd),
-        packet(.read, &probe, 25),
         latch(.read, .rx_sfd),
+        packet(.read, &requesting, 11),
         latch(.read, .rx_end),
+        at(.read, .own_ack),
+        latch(.read, .our_ack),
         reason(.read, .rx_abort, 9),
-        at(.stop, .{ .time = 21_327_873 }),
-        at(.status, .{ .quiescent = true }),
-        at(.snapshot, .{ .time = 21_327_891 }),
-        reason(.snapshot, .rx_abort, 17),
+        at(.read, .rx_sfd),
+        latch(.read, .rx_sfd),
+        packet(.read, &next, 11),
+        latch(.read, .rx_end),
+        at(.stop, .stop_abort),
     });
-    try std.testing.expectEqual(reference.Reply.ok, slept);
-    try std.testing.expectEqual(@as(?Radio.FaultReason, null), scenario.mac.state.queue.fault.reason);
-    try std.testing.expectEqual(@as(?Radio.Event, null), (try scenario.dispatch(.{ .poll = .drain }, &.{})).event);
-    try scenario.step(.{ .receive = 25 }, &.{});
+    try std.testing.expect(scenario.mac.state.arm != arm);
+    try std.testing.expectEqual(@as(usize, 0), scenario.ideal.ledger().len);
+    try std.testing.expect(scenario.mac.acks[0].done and !scenario.mac.acks[1].done);
+    try std.testing.expectEqual(@as(?Radio.FaultReason, null), scenario.ideal.sticky.reason);
+}
+
+test "discarded restart END retires any outstanding ACK without credit" {
+    for ([_]bool{ false, true }) |receiving| for ([_]u8{ 0, 16, 17, 18 }) |terminal| {
+        var scenario: Scenario = .{};
+        try scenario.setup(.R);
+        const arm = scenario.mac.state.arm;
+        var wrong_receiver = requesting;
+        wrong_receiver[5] = 2;
+        const overwritten = at(.read, .{ .rx_end = .{ .bytes = &requesting, .rx_dma_bytes = &wrong_receiver } });
+        const overrun: []const Input = if (receiving) &.{at(.read, .rx_sfd)} else &.{};
+        const ack_terminal: []const Input = if (terminal == 0)
+            &.{ at(.status, .own_ack), latch(.status, .our_ack) }
+        else
+            &.{reason(.snapshot, .rx_abort, terminal)};
+        var script: [7]Input = undefined;
+        script[0..4].* = .{
+            at(.read, .{ .quiescent = false }),
+            if (receiving) packet(.read, &requesting, 11) else overwritten,
+            latch(.read, .rx_end),
+            reason(.read, .rx_abort, 9),
+        };
+        @memcpy(script[4..][0..overrun.len], overrun);
+        @memcpy(script[4 + overrun.len ..][0..ack_terminal.len], ack_terminal);
+        try scenario.step(null, script[0 .. 4 + overrun.len + ack_terminal.len]);
+        try std.testing.expect(scenario.mac.state.arm != arm);
+        try std.testing.expectEqual(@as(usize, 1), scenario.mac.ack_count);
+        try std.testing.expectEqual(@as(usize, 0), scenario.ideal.ledger().len);
+        try std.testing.expectEqual(@as(?Radio.FaultReason, null), scenario.ideal.sticky.reason);
+    };
 }
 
 test "interleave/busy data rejects retain the hardware ACK retirement path" {
     const Terminal = enum { rx_end, ack_done, both };
-    for ([_]Phase{ .R, .B }) |phase| for (1..10) |code| for (std.enums.values(Terminal)) |terminal| {
+    for ([_]Phase{ .R, .B }) |phase| for ([_]u8{ 1, 7 }) |code| for (std.enums.values(Terminal)) |terminal| {
         var scenario: Scenario = .{};
         try scenario.setup(phase);
         const completion: []const Input = switch (terminal) {
@@ -3439,7 +3723,7 @@ test "physical and stale latch orders at the final guard and DMA launch" {
 
 test "fixture refuses final snapshot until the STOP status wait has returned" {
     var fixture_mac: fixture.Mac = .{};
-    fixture_mac.apply(&fixture_mac.state, &.{.{ .stop = .tx }});
+    fixture_mac.apply(&fixture_mac.state, &.{.{ .stop = .{ .producer = .tx } }});
     const early = fixture_mac.read(&fixture_mac.state, .final);
     try std.testing.expectEqual(Radio.FaultReason.producer_revocation, early.failure.?);
     try std.testing.expectError(error.ReadDuringStop, fixture_mac.validate_registers());
