@@ -395,6 +395,9 @@ fn arm_watchdog(ticks_per_second: u32, force_download: bool) void {
     RTC.WDTWPROTECT.write(.{ .WDT_WKEY = 0x50d83aa1 });
     RTC.WDTCONFIG0.modify(.{ .WDT_PAUSE_IN_SLP = 0, .WDT_CHIP_RESET_EN = 0 });
     RTC.WDTWPROTECT.write(.{ .WDT_WKEY = 0 });
+    hal.usb_serial_jtag.logger.flush(hal.time.deadline_from(hal.time.get_time_since_boot(), .from_ms(150))) catch {
+        // Keep the reset or sleep test bounded with no host reading.
+    };
     hal.wdt.Rtc.configure(.{
         .{ .timeout = @max(1, ticks_per_second * 3 >> shift), .action = .reset_core },
         .{ .timeout = ticks_per_second * 2, .action = .reset_core },
@@ -554,6 +557,9 @@ pub fn main() void {
             slow_hz,                                                              RTC.WDTCONFIG0.raw, RTC.WDTCONFIG1.raw, RTC.WDTCONFIG2.raw,
             microzig.chip.peripherals.EFUSE.RD_REPEAT_DATA1.read().WDT_DELAY_SEL,
         });
+        hal.usb_serial_jtag.logger.flush(hal.time.deadline_from(hal.time.get_time_since_boot(), .from_ms(150))) catch {
+            // The armed watchdog still resets if the console is closed.
+        };
         report_delay(300);
         // Keep USB pads attached: C3 retains its connection through RWDT reset.
         // The TRM guarantees USJ is not affected by SRST (v1.4 §30.3.4).
@@ -757,6 +763,8 @@ fn probe_usb() USB_Probe {
     var queued = false;
     while (hal.time.get_time_since_boot().to_us() -% cdc_start < 10_000_000) {
         heartbeat();
+        hal.usb_serial_jtag.lock_tx(hal.time.deadline_from(hal.time.get_time_since_boot(), .from_ms(2))) catch continue;
+        defer hal.usb_serial_jtag.unlock_tx();
         if (hal.usb_serial_jtag.tx_fifo_full()) continue;
         if (!queued) {
             for ("USJ IN probe\r\n") |byte| hal.usb_serial_jtag.tx_fifo_write(byte);
@@ -887,7 +895,10 @@ fn exchange(line: []const u8, expected: []const u8) bool {
         if (now -% start >= 10_000_000) return false;
         heartbeat();
         const due = if (sent_us) |sent| now -% sent >= 1_000_000 else true;
-        if (due and !usj.tx_fifo_full()) {
+        if (due) send: {
+            usj.lock_tx(hal.time.deadline_from(hal.time.get_time_since_boot(), .from_ms(2))) catch break :send;
+            defer usj.unlock_tx();
+            if (usj.tx_fifo_full()) break :send;
             for (line) |byte| usj.tx_fifo_write(byte);
             usj.tx_fifo_flush();
             sent_us = now;
@@ -932,7 +943,7 @@ fn stage_six() noreturn {
         // Bytes from an earlier connection must not satisfy this phase's checks.
         while (usj.rx_fifo_available()) _ = usj.rx_fifo_read();
         const conf_before = USB.CONF0.raw;
-        const interrupts_before = USB.INT_ENA.raw;
+        const interrupts_before = (USB.INT_ENA.raw & ~hal.usb_serial_jtag.logger_interrupt_mask);
         if (ms == 0) {
             results[base + 1].passed = usj.reconnect(reattach) orelse false;
             results[base].passed = true;
@@ -971,7 +982,7 @@ fn stage_six() noreturn {
         // must not satisfy this phase's cdc_out.
         while (usj.rx_fifo_available()) _ = usj.rx_fifo_read();
         results[base].passed = results[base].passed and USB.CONF0.raw == conf_before and
-            USB.INT_ENA.raw == interrupts_before;
+            (USB.INT_ENA.raw & ~hal.usb_serial_jtag.logger_interrupt_mask) == interrupts_before;
         // OUT: the exact string, matched anywhere in what arrives.
         progress(0xe4);
         results[base + 3].passed = receive("USJ?");

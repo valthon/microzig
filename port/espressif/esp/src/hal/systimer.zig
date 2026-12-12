@@ -189,13 +189,13 @@ pub const Unit = enum(u1) {
 
     pub fn read_extended(self: Unit) u64 {
         return switch (self) {
-            inline else => |selected| read_states[@backingInt(selected)].read_extended(microzig.interrupt, clock_io(selected), selected),
+            inline else => |selected| read_states[@backingInt(selected)].read_extended(microzig.interrupt, clock_io(selected), fail_snapshot(selected), false, false),
         };
     }
 
     pub fn read_extended_or_fallback(self: Unit) u64 {
         return switch (self) {
-            inline else => |selected| read_states[@backingInt(selected)].read_extended_or_fallback(microzig.interrupt, clock_io(selected)),
+            inline else => |selected| read_states[@backingInt(selected)].read_extended(microzig.interrupt, clock_io(selected), fail_snapshot(selected), true, false),
         };
     }
 
@@ -210,6 +210,16 @@ pub const Unit = enum(u1) {
         return switch (self) {
             inline else => |selected| read_states[@backingInt(selected)].read_resident(microzig.interrupt, clock_io(selected), fail_snapshot(selected)),
         };
+    }
+
+    pub inline fn read_extended_resident(comptime self: Unit) u64 {
+        return read_states[@backingInt(self)].read_extended(microzig.interrupt, clock_io(self), fail_snapshot(self), false, true);
+    }
+
+    /// Short snapshot attempt for a deadline whose final check must share
+    /// the caller's critical section with the action it guards.
+    pub inline fn try_read_extended_masked(comptime self: Unit, stats: anytype, out: *u64) bool {
+        return read_states[@backingInt(self)].try_read_extended_masked(stats, clock_io(self), out);
     }
 
     fn fail_snapshot(comptime selected: Unit) fn () noreturn {
@@ -340,7 +350,13 @@ pub fn Counter(comptime selected: Unit) type {
         }
 
         /// Polls VALUE_VALID with a0 free and a fresh immediate address per read.
-        pub inline fn wait_valid(_: Self, comptime limit: u32) bool {
+        pub inline fn wait_valid(self: Self, comptime limit: u32) bool {
+            return self.poll_valid(limit, false) != 0;
+        }
+
+        /// Returns zero on exhaustion, otherwise the poll number when counting
+        /// is enabled or one when only the VALID result is needed.
+        pub inline fn poll_valid(_: Self, comptime limit: u32, comptime count: bool) u32 {
             comptime std.debug.assert(limit > 0);
             return asm volatile (
                 \\ li t2, %[limit]
@@ -354,13 +370,19 @@ pub fn Counter(comptime selected: Unit) type {
                 \\ li %[ok], 0
                 \\ j 3f
                 \\ 2:
+            ++ "\n" ++ (if (count)
+                \\ neg %[ok], t2
+                \\ addi %[ok], %[ok], %[limit_plus_one]
+            else
                 \\ li %[ok], 1
+            ) ++ "\n" ++
                 \\ 3:
                 : [ok] "=r" (-> u32),
                 : [address] "i" (@intFromPtr(op)),
                   [limit] "i" (limit),
                   [shift] "i" (valid_shift),
-                : .{ .x5 = true, .x6 = true, .x7 = true, .x10 = true, .memory = true }) != 0;
+                  [limit_plus_one] "i" (if (count) limit + 1 else 0),
+                : .{ .x5 = true, .x6 = true, .x7 = true, .x10 = true, .memory = true });
         }
 
         /// Reads LO, HI, LO until the two LO reads agree, up to `limit` times,

@@ -28,6 +28,9 @@ extern fn esp_rom_software_reset_cpu(cpu: c_int) callconv(.c) void;
 extern fn esp_rom_software_reset_system() callconv(.c) void;
 
 pub fn main() void {
+    if (options.hp_bench) hal.usb_serial_jtag.logger.flush(hal.time.deadline_from(hal.time.get_time_since_boot(), .from_ms(150))) catch {
+        // Keep the reset or sleep test bounded with no host reading.
+    };
     switch (options.refusal) {
         .legacy_config => hal.sleep.enter_deep_sleep(hal.sleep.Config{ .lp_core = false }) catch @panic("sleep refused"),
         .light_sleep => _ = hal.sleep.enter_light_sleep(.{}) catch @panic("sleep refused"),

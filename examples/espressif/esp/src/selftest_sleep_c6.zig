@@ -211,6 +211,9 @@ fn watchdog_test(hz: u48, attachment: *usj.Attachment) noreturn {
     var result: Result = .{ .name = "rwdt_timer_fallback" };
     // No deliberate hang: the independent LP alarm wakes after 10 s if the
     // watchdog fails to reset at 3 s. XTAL remains powered in both PMU tables.
+    hal.usb_serial_jtag.logger.flush(hal.time.deadline_from(hal.time.get_time_since_boot(), .from_ms(150))) catch {
+        // Keep the reset or sleep test bounded with no host reading.
+    };
     _ = sleep.enter_light_sleep(.{
         .timer_ticks = hz * 10,
         .bench_recovery = true,
@@ -289,6 +292,9 @@ fn deep_test() noreturn {
     const hz = ticks_per_second();
     if (hz == 0) report(&.{.{ .name = "slow_clock", .ok = false }});
     // This build is restricted to esp32_c6 image boot, never load_ram.
+    hal.usb_serial_jtag.logger.flush(hal.time.deadline_from(hal.time.get_time_since_boot(), .from_ms(150))) catch {
+        // Keep the reset or sleep test bounded with no host reading.
+    };
     sleep.enter_deep_sleep(.{ .bench_recovery = true, .timer_ticks = hz * 2, .usb_policy = .disconnect_and_reenumerate, .trace = trace }) catch |err| {
         retained[0] = 0;
         report(&.{.{ .name = "deep_sleep_entry", .err = err }});
@@ -302,7 +308,10 @@ fn receive(expected: []const u8, line: ?[]const u8) bool {
         const now = hal.time.get_time_since_boot().to_us();
         if (line) |bytes| {
             const due = if (sent) |last| now -% last >= 1_000_000 else true;
-            if (due and !usj.tx_fifo_full()) {
+            if (due) send: {
+                usj.lock_tx(hal.time.deadline_from(hal.time.get_time_since_boot(), .from_ms(2))) catch break :send;
+                defer usj.unlock_tx();
+                if (usj.tx_fifo_full()) break :send;
                 for (bytes) |byte| usj.tx_fifo_write(byte);
                 usj.tx_fifo_flush();
                 sent = now;
@@ -329,7 +338,7 @@ fn usb_test(hz: u48, host: bool, attachment: *usj.Attachment) noreturn {
         const base = 1 + phase * 4;
         drain();
         const conf = p.USB_DEVICE.CONF0.raw;
-        const ena = p.USB_DEVICE.INT_ENA.raw;
+        const ena = (p.USB_DEVICE.INT_ENA.raw & ~usj.logger_interrupt_mask);
         if (ms == 0) {
             const reset = usj.reconnect(.{ .attachment = attachment });
             results[base] = .{ .name = "reconnect", .ok = true };
@@ -338,7 +347,7 @@ fn usb_test(hz: u48, host: bool, attachment: *usj.Attachment) noreturn {
             results[base] = timer_check(ms, hz, attachment);
             results[base + 1] = .{ .name = "bus_reset", .ok = results[base].diagnostics.usb_bus_reset orelse false };
         }
-        results[base].ok = results[base].ok and conf == p.USB_DEVICE.CONF0.raw and ena == p.USB_DEVICE.INT_ENA.raw;
+        results[base].ok = results[base].ok and conf == p.USB_DEVICE.CONF0.raw and ena == (p.USB_DEVICE.INT_ENA.raw & ~usj.logger_interrupt_mask);
         drain();
         results[base + 3] = .{ .name = "cdc_out", .ok = receive("USJ?", null) };
         var nonce_line: [24]u8 = undefined;

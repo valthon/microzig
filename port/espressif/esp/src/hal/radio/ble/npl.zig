@@ -278,7 +278,7 @@ fn event_deinit(h: *Handle) linksection(".ram_text") callconv(.c) void {
         }
         it = &item.allocation_next;
     }
-    if (os_mempool.memblock_put(&active.event_pool, ev) != 0) fail("invalid BLE NPL event returned to pool");
+    if (os_mempool.memblock_put(&active.event_pool, ev) != 0) fail("invalid event returned to the NPL pool");
     h.ptr = null;
 }
 fn event_reset(h: *Handle) linksection(".ram_text") callconv(.c) void {

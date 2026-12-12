@@ -100,17 +100,20 @@ pub const HAL_Options = struct {
     /// Recover USB Serial/JTAG at startup after RWDT core reset on C6 or watchdog reset on H2.
     /// Disable when the application manages USB recovery itself.
     recover_usb_at_startup: bool = true,
-    /// RAM reserved for complete USB Serial/JTAG log lines on C3 and C6.
-    /// The first unmasked call probes immediately at boot. After HAL reattach
-    /// it probes once 100 ms have elapsed. An unmasked probe poll waits up to
-    /// 2 ms for drain. A TX timeout also holds later lines, with no polling
-    /// for drain on later calls. In either hold, unmasked calls re-commit a
-    /// pending packet at 500 ms intervals and replay after observing drain
-    /// and waiting 100 ms to settle.
-    /// The logger also uses this space to preserve a formatted line if its
-    /// send times out before the first commit. Oversized lines stream directly.
-    /// Set to zero for immediate writes.
-    usb_serial_jtag_log_hold_size: usize = 2048,
+    /// RAM reserved for complete USB Serial/JTAG log lines, including their lengths.
+    /// Defaults to 2048 bytes. Images declaring esp_ieee802154_portable default
+    /// to zero (immediate writes) while held replay is qualified against the radio
+    /// IRQ entry budget. Set a positive size to opt back into holding.
+    usb_serial_jtag_log_hold_size: usize = if (@hasDecl(@import("root"), "esp_ieee802154_portable")) 0 else 2048,
+    /// CPU slot for held log replay. Null leaves replay to log calls and flush.
+    /// Ignored when holding is disabled. Service mode owns all USB INT_ENA bits
+    /// and the .usb_device source mapping. Application USB interrupts are unsupported.
+    /// Log calls can return before delivery. Flush the logger before reset or sleep.
+    usb_serial_jtag_log_interrupt: ?@import("interrupt-encoding").Interrupt = .interrupt27,
+    /// FROM_CPU source reserved for the USB logger service slot.
+    usb_serial_jtag_log_pend: system.CPU_Interrupt = .cpu_interrupt_3,
+    /// Instrumentation for the USB logger self-test. The normal logger has no trace.
+    usb_serial_jtag_bench: ?type = null,
     /// On C6 and H2, disable retained EXT1 selection and release its pad holds at startup.
     /// Disable when the application manages retained wake pads itself.
     release_ext1_holds_at_startup: bool = true,
@@ -154,6 +157,9 @@ pub fn init_sequence(clock_cfg: clocks.Config) void {
     // It also keeps its USB connection through RWDT core reset.
     if (comptime compatibility.chip != .esp32_c3 and microzig.options.hal.recover_usb_at_startup)
         wdt.Rtc.recover_usb_at_startup();
+
+    if (comptime compatibility.chip == .esp32_c3 or compatibility.chip == .esp32_c6 or compatibility.chip == .esp32_h2)
+        usb_serial_jtag.init_interrupt();
 
     if (microzig.options.hal.rtos.enable)
         rtos.init();

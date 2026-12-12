@@ -117,6 +117,9 @@ pub fn main() void {
     asm volatile ("fence iorw, iorw");
     // ESP-IDF v6.1.1 esp_system/port/soc/esp32h2/system_internal.c
     // configures digital core reset first and RTC-domain reset as fallback.
+    hal.usb_serial_jtag.logger.flush(hal.time.deadline_from(hal.time.get_time_since_boot(), .from_ms(150))) catch {
+        // Keep the reset or sleep test bounded with no host reading.
+    };
     const armed_at = if (is_h2) rtc_ticks() else 0;
     hal.wdt.Rtc.configure(.{
         .{ .timeout = @intCast(hold), .action = .reset_core },

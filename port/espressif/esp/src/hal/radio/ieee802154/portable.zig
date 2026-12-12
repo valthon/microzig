@@ -72,8 +72,13 @@ fn irq_entry(_: *microzig.cpu.TrapFrame) linksection(".ram_text") callconv(.c) v
     // Slot 29 has highest priority and the ESP RISC-V trampoline keeps MIE masked.
     const self = owner orelse return;
     if (!self.executor.routed) return;
+    if (@hasDecl(@import("root"), "esp_ieee802154_usj_overlap"))
+        self.executor.bench.usj_overlap = @import("root").esp_ieee802154_usj_overlap();
     self.executor.set_dispatch_origin(.slot29);
-    defer self.executor.set_dispatch_origin(.foreground);
+    defer {
+        self.executor.set_dispatch_origin(.foreground);
+        if (@hasDecl(@import("root"), "esp_ieee802154_usj_overlap")) self.executor.bench.usj_overlap = false;
+    }
     self.state.dispatch_interrupt(&self.executor);
 }
 

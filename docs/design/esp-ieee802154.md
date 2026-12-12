@@ -900,9 +900,13 @@ reuse each fail comparison.
 Run the `wire/*` families and portable wrapper fixtures. Keep the legacy host fixtures and
 security self-test in the legacy build. Keep compiling the coexistence test object from the
 examples test target. Declare `esp_ieee802154_portable` in the image root to select
-the portable driver and derive the target for its internal-RAM layout. On the stock C6
-target, an unused declaration compiles and has no effect. The declaration makes
-access to the legacy driver a compile error. The derived target requires the
+the portable driver and derive the target for its internal-RAM layout. The declaration
+also defaults the USB Serial/JTAG logger to zero hold and immediate writes while
+held replay is qualified against the radio IRQ entry budget. Other images default
+to 2048 bytes. Set `microzig_options.hal.usb_serial_jtag_log_hold_size` to a positive
+size to opt back into holding. On the stock C6 target, an unused declaration
+compiles without selecting the portable RAM layout. The declaration makes access
+to the legacy driver a compile error. The derived target requires the
 declaration and rejects legacy access. An image without the declaration uses the
 stock target and existing radio options. Inspect
 ReleaseSmall ISR copies and compare opted-out images as above. Use the C6 portable raw self-test
@@ -1044,15 +1048,49 @@ before sending the successor. Require a matching ACK on a fresh arm. A clean
 `no_ack` gets one logged retry with a fresh DSN and arm. A matching retry ACK
 passes the successor check and is counted on the sweep line.
 
-The nRF52840 IEEE 802.15.4 self-test starts an air capture on the nonce-bearing
-start probe. At the start and end, the ESP sends a request and the nRF sends
-six numbered reply and timestamp-follow-up pairs. The ESP listens for the
-whole burst, selects the tightest complete pair with the matching nonce and
-DSN, and bounds the clock translation from its pre-command time and reply
-SFD service time. C6 RX_RESTART or a missing frame can erase a pair without
-invalidating the exchange. Bounds interpolate across the observed short trial,
-assuming constant relative clock rate. Air-to-air intervals use the nRF's
-hardware timestamps directly. The observer reports the capture over USB CDC.
+The observer starts an air capture on the nonce-bearing opening probe. Each
+exchange sends a burst of numbered replies and timestamp follow-ups. The test
+radio selects the tightest complete pair with the matching nonce and DSN.
+A missed frame can erase a pair without invalidating the exchange.
+
+The request's pre-command stamp bounds its air SFD from below and the reply's
+IRQ service stamp bounds its air SFD from above. Over the short trial the
+conversion assumes a constant relative clock rate. The gap from opening
+service to closing launch bounds that rate from below. Each launch and later
+reply service bound it from above. The conversion intersects the causal interval
+with the ratio of the opposing crystal limits and rejects an empty
+intersection. Both timestamp clocks use the crystals that reference their
+carriers. Use the O-QPSK transmit centre-frequency tolerance in IEEE Std
+802.15.4-2011 §10.3.9. The request launch stamps and observer request SFDs
+provide a separate rate check against the crystal band widened by the measured
+command bracket and timestamp guard over the reference span. The observer
+reports whether HFCLKSTAT still showed a running crystal at capture end and
+requires it for capture qualification.
+
+The conversion projects both exchanges using the intersected interval and
+rounds outwards. Differences in launch or IRQ service delay can widen the causal
+interval. The crystal band constrains rate and leaves launch and service
+uncertainty in the offset bounds. Use overlap with the local timing window for
+event attribution and the relevant adverse bound for deadline checks.
+Air-to-air intervals use the observer's hardware timestamps directly.
+The observer reports the capture over USB CDC.
+
+The logger co-run brackets the local SFD latch without logger traffic on
+reference trials. It assumes that the delay from the air SFD to the local latch
+is the same for frames in a direction. Each interrupt-serviced logging trial
+needs a valid same-direction reference on either side. Adding the outward-rounded
+lower bound on signed air elapsed time to a reference's latch lower bound gives
+a lower bound on the logging trial's pending time. Subtract each pending-time
+bound from the logging service stamp and use the larger entry bound. The
+verdict checks each entry bound plus the clock guard against the allowance.
+A negative bound from either reference makes the run unqualified.
+The pair check compares consecutive valid references in each direction
+against one another. Logging trials never enter this check. The elapsed latch
+interval must overlap the elapsed air interval mapped through the rate band
+and widened by the clock guard. The pair's tolerance includes both latch
+bracket widths, the mapped rate-band width, and the guard. The direction
+reports the largest pair tolerance as `max_reference_tolerance_us`. An
+interval gap larger than the guard disqualifies the run.
 
 The turnaround tests qualify ACK preamble spacing and sweep the separate
 legacy Pending and enhanced Notify cutoffs. The peer request has a distinct
@@ -1081,8 +1119,10 @@ masked latch with service from slot 29 against the entry allowance.
 It abandons and rearms a candidate after a recoverable abort before SFD,
 during frame completion, or when a successor frame is delivered instead.
 It verifies that a higher-priority ISR actually delayed loaded samples,
-requires the mapped SFD to overlap the latch bracket, and records
-post-load IRQ entry separately. The longest mask and competing ISR
+requires the mapped SFD interval to overlap the latch bracket with its
+visibility allowance, and records post-load IRQ entry from the local mask
+release and attributed same-arm service stamp. With no attributable stock
+service stamp, the bench reports no stock entry. The longest mask and competing ISR
 combinations can exhaust the entry allowance before the radio ISR can run.
 Trials with a measured service interval on the bracketed arm report stress
 when the entire fixture interval exceeds the allowance. A fixture interval

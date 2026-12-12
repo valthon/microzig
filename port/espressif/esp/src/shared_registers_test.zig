@@ -336,6 +336,10 @@ test "SYSTIMER returns a rolled-over snapshot and a load resets the panic seed" 
     }
 }
 
+fn unexpected_snapshot_failure() noreturn {
+    @panic("unexpected SYSTIMER snapshot failure");
+}
+
 test "SYSTIMER extended clock seeds above half span and assigns stale samples to their own revolution" {
     const wrap: u64 = 1 << 52;
     var state: counter.State = .{};
@@ -343,7 +347,7 @@ test "SYSTIMER extended clock seeds above half span and assigns stale samples to
     const Read = struct {
         fn sample(s: *counter.State, fake: *Counter, value: u52) u64 {
             fake.* = .{ .mode = .valid, .value = value -% 1 };
-            return s.read_extended(Interrupt, fake, Unit.unit0);
+            return s.read_extended(Interrupt, fake, unexpected_snapshot_failure, false, false);
         }
     };
 
@@ -369,15 +373,15 @@ test "SYSTIMER extended fallback carries across wrap and a reload preserves fail
     var state: counter.State = .{};
     state.reset_last(Interrupt, @intCast(wrap - counter.ticks_per_us));
     var io: Counter = .{ .mode = .never_valid };
-    try std.testing.expectEqual(wrap, state.read_extended_or_fallback(Interrupt, &io));
+    try std.testing.expectEqual(wrap, state.read_extended(Interrupt, &io, unexpected_snapshot_failure, true, false));
     try std.testing.expect(state.failed);
     state.reset_last(Interrupt, 32);
-    try std.testing.expectEqual(wrap + 32 + counter.ticks_per_us, state.read_extended_or_fallback(Interrupt, &io));
+    try std.testing.expectEqual(wrap + 32 + counter.ticks_per_us, state.read_extended(Interrupt, &io, unexpected_snapshot_failure, true, false));
     try std.testing.expectEqual(counter.reissue_limit, io.requests);
 
     state.revolution = std.math.maxInt(u12);
     state.reset_last(Interrupt, @intCast(wrap - counter.ticks_per_us));
-    _ = state.read_extended_or_fallback(Interrupt, &io);
+    _ = state.read_extended(Interrupt, &io, unexpected_snapshot_failure, true, false);
     try std.testing.expectEqual(std.math.maxInt(u12), state.revolution);
 }
 

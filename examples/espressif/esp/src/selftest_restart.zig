@@ -54,6 +54,9 @@ pub fn main() void {
         // Two seconds exceeds restart's nominal one-second HOLD, while
         // 2^20 raw cycles with eFuse scaling leaves ample time before
         // the old core reset (C6 TRM v1.2 §15.2.2.2).
+        hal.usb_serial_jtag.logger.flush(hal.time.deadline_from(hal.time.get_time_since_boot(), .from_ms(150))) catch {
+            // Keep the reset or sleep test bounded with no host reading.
+        };
         hal.wdt.Rtc.configure(.{
             .{ .timeout = 1 << 20, .action = .reset_core },
             .{ .timeout = 0 },

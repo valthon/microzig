@@ -35,4 +35,6 @@ pub fn main() !void {
 
         std.log.info("I2C device found at address {X}.", .{addr});
     }
+    const deadline = esp.time.deadline_from(esp.time.get_time_since_boot(), .from_ms(150));
+    usb_serial_jtag.logger.flush(deadline) catch {};
 }

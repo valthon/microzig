@@ -134,6 +134,7 @@ fn run() !void {
 }
 
 fn stale_reset(case: Case) !void {
+    flush_logs();
     var token: lp.Token = .{};
     try lp.arm_after(&token, 512);
     for (0..1000) |_| {
@@ -163,6 +164,7 @@ fn timer_return(periods: Periods, attachment: *usj.Attachment) !void {
 fn pll_reset(periods: Periods, attachment: *usj.Attachment) !void {
     std.log.info("SELFTEST sleep_h2_recovery injecting PLL timeout", .{});
     mark(.pll_timeout);
+    flush_logs();
     // Disconnect requires interrupts masked from begin() through finish().
     const usb_cs = microzig.interrupt.enter_critical_section();
     const usb = usj.Disconnect.begin(.{ .attachment = attachment });
@@ -197,6 +199,7 @@ fn retire_guard(case: Case, periods: Periods, attachment: *usj.Attachment) !void
         try set_pin();
         config.gpio = .{ .pin = pin, .level = 1 };
     }
+    if (case == .deep_reject) flush_logs();
     // Disconnect requires interrupts masked from begin() through finish().
     const usb_cs = microzig.interrupt.enter_critical_section();
     const usb = usj.Disconnect.begin(.{ .attachment = attachment });
@@ -220,12 +223,19 @@ fn retire_guard(case: Case, periods: Periods, attachment: *usj.Attachment) !void
     return app_reset(case, periods);
 }
 
+fn flush_logs() void {
+    usj.logger.flush(hal.time.deadline_from(hal.time.get_time_since_boot(), .from_ms(150))) catch {
+        // Keep the reset or sleep test bounded with no host reading.
+    };
+}
+
 fn app_reset(case: Case, periods: Periods) !void {
     mark(case);
     // Separate application RWDT at 500 ms. Its recovery must have no sleep
     // marker. Raw stage-0 hold uses the eFuse scale (H2 TRM §14.2.2).
     const shift = @as(u5, p.EFUSE.RD_REPEAT_DATA1.read().WDT_DELAY_SEL) + 1;
     const hold = Periods.cycles(periods.slow, 500_000) >> shift;
+    flush_logs();
     hal.wdt.Rtc.configure(.{
         .{ .timeout = hold, .action = .reset_system },
         .{ .timeout = 0 },
@@ -239,6 +249,7 @@ fn app_reset(case: Case, periods: Periods) !void {
 
 fn unexpected_reset(periods: Periods, attachment: *usj.Attachment) !void {
     mark(.unexpected_reset);
+    flush_logs();
     // Disconnect requires interrupts masked from begin() through finish().
     const usb_cs = microzig.interrupt.enter_critical_section();
     const usb = usj.Disconnect.begin(.{ .attachment = attachment });

@@ -67,6 +67,7 @@ const SnapshotTrace = struct {
 pub const TraceSample = struct {
     origin: DispatchOrigin,
     quiet: bool,
+    usj_overlap: bool = false,
     point: TracePoint,
     us: u64,
     tx_state: u4,

@@ -13,7 +13,10 @@ fn drain_input() void {
 fn receive(expected: []const u8, prompt: []const u8) bool {
     var matched: usize = 0;
     for (0..10_000) |ms| {
-        if (ms % 1000 == 0 and !usj.tx_fifo_full()) {
+        if (ms % 1000 == 0) send: {
+            usj.lock_tx(hal.time.deadline_from(hal.time.get_time_since_boot(), .from_ms(2))) catch break :send;
+            defer usj.unlock_tx();
+            if (usj.tx_fifo_full()) break :send;
             for (prompt) |byte| usj.tx_fifo_write(byte);
             usj.tx_fifo_flush();
         }

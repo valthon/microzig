@@ -21,7 +21,7 @@ var bench_device: Driver = .{};
 
 pub const portable_options: hal.radio.Portable802154 = .{ .wake = .cpu_interrupt_1, .instrumented = true };
 
-pub const Kind = enum { close, turnaround, ramp, cca_ed, watchdog, sfd_service_latency };
+pub const Kind = enum { close, turnaround, ramp, cca_ed, watchdog, sfd_service_latency, sfd_service_latency_usj };
 
 pub fn options() microzig.Options {
     return .{
@@ -163,6 +163,7 @@ fn run(comptime kind: Kind, suite: []const u8) !void {
         .cca_ed => try cca_ed(suite, radio, &bench_device),
         .watchdog => try watchdog(suite, radio, &bench_device),
         .sfd_service_latency => try sfd(suite, radio, &bench_device),
+        .sfd_service_latency_usj => try sfd_usj(suite, radio, &bench_device),
     }
     if (kind != .watchdog or !bench_device.bench().force_reset_unverified) try radio.disable();
     const capture = bench_device.bench();
@@ -243,9 +244,10 @@ test "x retires the CCA ED flood and h leaves a close peer available for ACKs" {
 }
 
 fn run_peer(comptime kind: Kind, radio: Interface, device: *Driver) !void {
+    if (kind == .sfd_service_latency_usj) return run_usj_peer(radio, device);
     try radio.receive(channel);
     std.log.info("PEER ready channel=25 pan=0x1234 short=0x0003", .{});
-    var dsn: u8 = 0x50;
+    var dsn: u8 = timing_verdict.UsjSchedule.first_peer_dsn;
     var filter_left: u8 = 0;
     var filter_base: u8 = 0;
     var quiet = kind == .watchdog or kind == .cca_ed;
@@ -384,6 +386,42 @@ fn run_peer(comptime kind: Kind, radio: Interface, device: *Driver) !void {
         // Keep the current attempt and its preceding receive interval on failure.
         if (kind == .close and sent_probe) reset_trace(device);
         pause_ms(if (kind == .cca_ed) 12 else 30);
+    }
+}
+
+fn run_usj_peer(radio: Interface, device: *Driver) !void {
+    try radio.receive(channel);
+    std.log.info("PEER ready channel=25 pan=0x1234 short=0x0003", .{});
+    var nonce: ?u32 = null;
+    var next_probe_us: u64 = 0;
+    var dsn = timing_verdict.UsjSchedule.first_peer_dsn;
+    while (true) {
+        while (poll_with_fault_log(radio)) |event| switch (event) {
+            .fault => return error.HardwareFault,
+            .rx => |rx| {
+                const start = frame(1, 0xffff, air_start_dsn, false, .{ 'A', 'S' });
+                const finish = frame(1, 0xffff, air_finish_dsn, false, .{ 'A', 'S' });
+                if (!rx.fcs_ok or rx.bytes.len != start.len + @sizeOf(u32)) continue;
+                const tag = std.mem.readInt(u32, rx.bytes[start.len..][0..@sizeOf(u32)], .little);
+                if (nonce == null and std.mem.eql(u8, rx.bytes[0..start.len], &start)) {
+                    nonce = tag;
+                    // Let the observer complete its opening reply burst.
+                    next_probe_us = (try usj_now(radio, device)) + air_exchange_us;
+                } else if (nonce == tag and std.mem.eql(u8, rx.bytes[0..finish.len], &finish)) {
+                    return;
+                }
+            },
+            else => {},
+        };
+        if (try usj_now(radio, device) < next_probe_us or nonce == null) continue;
+        const probe = frame(3, 1, dsn, true, .{ 'P', 'R' });
+        const launched = try usj_now(radio, device);
+        _ = send(radio, &probe, false) catch |err| switch (err) {
+            error.Busy => continue,
+            else => return err,
+        };
+        next_probe_us = launched + timing_verdict.UsjSchedule.peer_period_us;
+        dsn = timing_verdict.UsjSchedule.next_peer_dsn(dsn);
     }
 }
 
@@ -1025,7 +1063,7 @@ fn turnaround(suite: []const u8, radio: Interface, device: *Driver) !void {
     dump_trace(suite, device.bench());
     try radio.sleep();
     const reference_end = try exchange_air_clock(radio, device, air_finish_dsn, nonce);
-    const air = try AirClock.init(reference_start, reference_end);
+    const air = try init_air_clock(suite, reference_start, reference_end);
     try require_observer_capture(suite, nonce);
     try check_ack_setup_cutoff(suite, air, "legacy_pending", &probes[0]);
     try check_ack_setup_cutoff(suite, air, "enhanced_notify", &probes[1]);
@@ -1096,7 +1134,7 @@ fn check_peer_ack_air(suite: []const u8, case: []const u8, air: AirClock, dsn: u
     const request_sfd = air.map(observed.request_sfd) orelse return error.AirReferenceRange;
     const turnaround_us = observed.ack_start_from_request_end() orelse 0;
     check(suite, case, matched and observed.ack_bytes == expected and tx_sfd != null and
-        request_sfd.lower <= tx_sfd.? + 1 and tx_sfd.? <= request_sfd.upper + 64 and
+        request_sfd.service_possible(tx_sfd.?, 1, 64) and
         turnaround_us >= 190 and turnaround_us <= 208, "dsn={d} ack_mac_bytes={d} matched={} air_turnaround_us={d}", .{ dsn, observed.ack_bytes, matched, turnaround_us });
 }
 
@@ -1166,7 +1204,7 @@ fn check_ack_setup_cutoff(suite: []const u8, air: AirClock, case: []const u8, sa
             missing = true;
             continue;
         }
-        if (write.rx_done_us + 1 < fcs.?.lower or write.rx_done_us > fcs.?.upper + 64 or preamble_nrf <= fcs_nrf)
+        if (!fcs.?.service_possible(write.rx_done_us, 1, 64) or preamble_nrf <= fcs_nrf)
             return error.AirReferenceRange;
         const interval = preamble_nrf -| fcs_nrf;
         // The C6 air capture shows 199–200 µs at zero injected delay.
@@ -1338,7 +1376,7 @@ fn ramp(suite: []const u8, radio: Interface, device: *Driver, quiet: bool) !void
     const bytes = frame(1, 3, 0x42, false, .{ 'R', 'P' });
     const tx = try send(radio, &bytes, false);
     const reference_end = try exchange_air_clock(radio, device, air_finish_dsn, nonce);
-    const air = try AirClock.init(reference_start, reference_end);
+    const air = try init_air_clock(suite, reference_start, reference_end);
     try require_observer_capture(suite, nonce);
     std.log.info("OBSERVE {s} tx_ramp enter nRF SFD for test DSN 66", .{suite});
     const stamp = read_decimal(120_000_000, null) orelse return error.AirEvidenceMissing;
@@ -1359,7 +1397,7 @@ fn ramp(suite: []const u8, radio: Interface, device: *Driver, quiet: bool) !void
         const sample = observed[dsn].?;
         const translated = air.map(nrf) orelse return error.AirReferenceRange;
         const preamble = translated.lower -| 160;
-        check(suite, "initial_rx_ready", sample.start <= preamble and sample.sfd >= translated.lower and sample.sfd <= translated.upper + 64, "initial_arm={d} received_arm={d} dsn={d} rx_command_us={d} preamble_lower_us={d}", .{ early.arm, sample.arm, dsn, sample.start, preamble });
+        check(suite, "initial_rx_ready", sample.start <= preamble and translated.service_possible(sample.sfd, 0, 64), "initial_arm={d} received_arm={d} dsn={d} rx_command_us={d} preamble_lower_us={d}", .{ early.arm, sample.arm, dsn, sample.start, preamble });
     } else std.log.info("SELFTEST {s} initial_rx_ready UNQUALIFIED arm={d} first_peer_dsn=missing", .{ suite, early.arm });
 
     for (pair_kinds, &minimum_spacing) |kind, *minimum| {
@@ -1375,8 +1413,8 @@ fn ramp(suite: []const u8, radio: Interface, device: *Driver, quiet: bool) !void
             if (terminal == 0 or preamble == 0) continue;
             const terminal_air = air.map(terminal) orelse continue;
             const preamble_air = air.map(preamble) orelse continue;
-            const attributed = predecessor.terminal >= terminal_air.lower and predecessor.terminal <= terminal_air.upper + 64 and
-                successor.sfd >= preamble_air.lower + 160 and successor.sfd <= preamble_air.upper + 160 + 64 and
+            const attributed = terminal_air.service_possible(predecessor.terminal, 0, 64) and
+                successor.sfd >= 160 and preamble_air.service_possible(successor.sfd - 160, 0, 64) and
                 successor.start >= predecessor.terminal and successor.start <= preamble_air.lower;
             timing_verdict.RearmPair.consider(&best, .{
                 .successor_dsn = second,
@@ -1492,7 +1530,7 @@ fn cca_ed(suite: []const u8, radio: Interface, device: *Driver) !void {
     const peak_time = peak_scan.duration();
     while (radio.now_us() < ed_quiet_again) pause_ms(1);
     const air_end = try exchange_air_clock(radio, device, air_finish_dsn, nonce);
-    const air = try AirClock.init(air_start, air_end);
+    const air = try init_air_clock(suite, air_start, air_end);
     try require_observer_capture(suite, nonce);
     log_scan_window("quiet", quiet);
     const bursts = try check_scan_bursts(suite, peak_scan, gap_scan, air);
@@ -1555,7 +1593,7 @@ fn cca_ed(suite: []const u8, radio: Interface, device: *Driver) !void {
     }
     while (radio.now_us() < quiet_again) pause_ms(1);
     const cca_air_end = try exchange_air_clock(radio, device, air_finish_dsn, cca_nonce);
-    const cca_air = try AirClock.init(cca_air_start, cca_air_end);
+    const cca_air = try init_air_clock(suite, cca_air_start, cca_air_end);
     try require_observer_capture(suite, cca_nonce);
     try check_occupied_cca(suite, &occupied, cca_air);
     try check_chained_cca(suite, &trials, cca_air);
@@ -1830,7 +1868,7 @@ fn check_chained_cca(suite: []const u8, trials: []const CcaTrial, air: AirClock)
                 arm.transition.lower >= arm.launch_upper + 128 and arm.transition.upper >= arm.transition.lower and
                 arm.slot != null and arm.launch_upper >= arm.slot.? and handoff.? <= 320;
             const air_valid = switch (outcome) {
-                .clear => if (mapped_sfd) |air_sfd| air_sfd.lower <= arm.transition.upper + 1 and air_sfd.upper >= arm.transition.lower else false,
+                .clear => if (mapped_sfd) |air_sfd| air_sfd.overlaps(.{ .lower = arm.transition.lower, .upper = arm.transition.upper +| 1 }) else false,
                 .busy => if (mapped_sfd) |air_sfd| air_sfd.lower > arm.transition.upper else matches == 0,
                 .unknown => false,
             };
@@ -2097,40 +2135,48 @@ fn watch_rx(suite: []const u8, radio: Interface, device: *Driver, ack: bool) !vo
     try radio.enable();
 }
 
-// See nRF selftest/ieee802154.zig for the AS/AR/AT exchange. The nRF
-// timestamps both SFDs with its own hardware. ESP's pre-command time is
-// a lower bound, and its RX service time is an upper bound.
-const AirReference = struct {
-    nrf_rx: u64,
-    nrf_tx: u64,
-    local_before_tx: u64,
-    local_rx_service: u64,
-};
+const AirReference = timing_verdict.AirReference;
+const AirClock = timing_verdict.AirClock;
+
+const air_exchange_us = 70_000;
 
 fn exchange_air_clock(radio: Interface, device: *Driver, dsn: u8, nonce: u32) !AirReference {
+    return exchange_air_clock_impl(radio, device, dsn, nonce, false);
+}
+
+fn exchange_air_clock_impl(radio: Interface, device: *Driver, dsn: u8, nonce: u32, comptime keep_rx: bool) !AirReference {
     const capture = device.bench();
     const diagnose = capture.diagnose;
     capture.diagnose = !is_h2;
     defer capture.diagnose = diagnose;
-    try radio.sleep();
+    if (!keep_rx) try radio.sleep();
     var request: [15]u8 = undefined;
     request[0..11].* = frame(1, 0xffff, dsn, false, .{ 'A', 'S' });
     std.mem.writeInt(u32, request[11..15], nonce, .little);
     const trace_index = capture.len;
-    const before_submission = radio.now_us();
+    const before_submission = if (keep_rx) try usj_now(radio, device) else radio.now_us();
     const sent = try send(radio, &request, false);
-    const tx_returned = radio.now_us();
-    const local_before_tx = for (capture.trace()[trace_index..]) |entry| {
-        if (entry.point == .tx_before_launch) break entry.us;
-    } else before_submission;
+    const tx_returned = if (keep_rx) try usj_now(radio, device) else radio.now_us();
     var miss: AirMiss = .{ .dsn = dsn, .nonce = nonce, .state_at_limit = radio.state(), .tx_status = sent.status, .tx_us = tx_returned - before_submission };
     if (sent.status != .sent) return miss.report("as_not_sent");
-    try radio.receive(channel);
+    const local_before_tx, const tx_command_span_us = blk: {
+        const cs = microzig.interrupt.enter_critical_section();
+        defer cs.leave();
+        const trace = capture.trace()[trace_index..];
+        const before = for (trace) |entry| {
+            if (entry.point == .tx_before_launch) break entry;
+        } else return error.AirReferenceRange;
+        const after = for (trace) |entry| {
+            if (entry.point == .tx_launch and entry.arm == before.arm and entry.us >= before.us) break entry.us;
+        } else return error.AirReferenceRange;
+        break :blk .{ before.us, after - before.us };
+    };
+    if (!keep_rx) try radio.receive(channel);
     miss.rx_armed_us = radio.now_us() - tx_returned;
     miss.state_after_arm = radio.state();
     // Stay in RX for the complete burst so the observer is listening again
     // before we emit the first trial frame. Never cross-match two copies.
-    const limit = local_before_tx + 70_000;
+    const limit = local_before_tx + air_exchange_us;
     var ar_service: [6]?u64 = @splat(null);
     var best: ?AirReference = null;
     var best_copy: usize = 0;
@@ -2138,7 +2184,7 @@ fn exchange_air_clock(radio: Interface, device: *Driver, dsn: u8, nonce: u32) !A
     var saw_at_without_ar = false;
     var saw_ar = false;
     const reply = frame(4, 1, dsn, false, .{ 'A', 'R' });
-    while (radio.now_us() < limit) {
+    while (if (keep_rx) try usj_now(radio, device) < limit else radio.now_us() < limit) {
         const event = poll_with_fault_log(radio) orelse continue;
         miss.record(radio.now_us() - local_before_tx, event);
         if (event == .fault) return error.HardwareFault;
@@ -2168,15 +2214,21 @@ fn exchange_air_clock(radio: Interface, device: *Driver, dsn: u8, nonce: u32) !A
             if (width < best_width) {
                 best_width = width;
                 best_copy = copy;
-                best = .{ .nrf_rx = nrf_rx, .nrf_tx = nrf_tx, .local_before_tx = local_before_tx, .local_rx_service = service };
+                best = .{
+                    .nrf_rx = nrf_rx,
+                    .nrf_tx = nrf_tx,
+                    .local_before_tx = local_before_tx,
+                    .local_rx_service = service,
+                    .tx_command_span_us = tx_command_span_us,
+                };
             }
         }
     }
     if (best) |reference| {
-        try radio.sleep();
+        if (!keep_rx) try radio.sleep();
         while (poll_with_fault_log(radio)) |pending| if (pending == .fault) return error.HardwareFault;
-        std.log.info("AIR_REFERENCE dsn={d} nonce={d} esp_before_tx={d} nrf_rx_sfd={d} nrf_tx_sfd={d} esp_rx_service={d} copy={d}", .{
-            dsn, nonce, local_before_tx, reference.nrf_rx, reference.nrf_tx, reference.local_rx_service, best_copy,
+        std.log.info("AIR_REFERENCE dsn={d} nonce={d} esp_before_tx={d} nrf_rx_sfd={d} nrf_tx_sfd={d} esp_rx_service={d} copy={d} tx_command_span_us={d}", .{
+            dsn, nonce, local_before_tx, reference.nrf_rx, reference.nrf_tx, reference.local_rx_service, best_copy, tx_command_span_us,
         });
         return reference;
     }
@@ -2231,31 +2283,11 @@ const AirMiss = struct {
     }
 };
 
-const AirClock = struct {
-    start: AirReference,
-    finish: AirReference,
-
-    fn init(start: AirReference, finish: AirReference) !AirClock {
-        if (finish.nrf_rx <= start.nrf_tx or finish.nrf_tx <= finish.nrf_rx or
-            finish.local_before_tx <= start.local_rx_service or
-            finish.local_rx_service - start.local_before_tx > 10_000_000 or
-            finish.nrf_tx - start.nrf_rx > 10_000_000)
-            return error.AirReferenceRange;
-        return .{ .start = start, .finish = finish };
-    }
-
-    // Interpolate the two causality bounds separately over a short trial
-    // at constant relative clock rate. This does not assume symmetric delay.
-    fn map(self: AirClock, stamp: u64) ?Interval {
-        if (stamp < self.start.nrf_tx or stamp > self.finish.nrf_rx) return null;
-        const lower = self.start.local_before_tx + (stamp - self.start.nrf_rx) *
-            (self.finish.local_before_tx - self.start.local_before_tx) / (self.finish.nrf_rx - self.start.nrf_rx);
-        const upper = self.start.local_rx_service + (stamp - self.start.nrf_tx) *
-            (self.finish.local_rx_service - self.start.local_rx_service) / (self.finish.nrf_tx - self.start.nrf_tx) + 2;
-        if (upper < lower) return null;
-        return .{ .lower = lower, .upper = upper };
-    }
-};
+fn init_air_clock(suite: []const u8, start: AirReference, finish: AirReference) !AirClock {
+    const air = try AirClock.init(start, finish);
+    std.log.info("AIR_CLOCK {s} service_minus_tx_rate_ppb={d}", .{ suite, air.service_rate_disagreement_ppb() });
+    return air;
+}
 
 const air_start_dsn = 0xf0;
 const air_finish_dsn = 0xf1;
@@ -2263,8 +2295,9 @@ const observer_timeout = 120_000_000;
 
 fn require_observer_capture(suite: []const u8, nonce: u32) !void {
     std.log.info("OBSERVE {s} enter nonce from a PASS air_observer report", .{suite});
-    if ((read_decimal(observer_timeout, null) orelse return error.AirEvidenceMissing) != nonce)
-        return error.AirReferenceMissing;
+    // The observer only issues PASS when its crystal was running at capture end.
+    if ((read_decimal(observer_timeout, null) orelse return error.AirReferenceRange) != nonce)
+        return error.AirReferenceRange;
 }
 
 const SfdObservation = struct {
@@ -2323,8 +2356,9 @@ fn sfd(suite: []const u8, radio: Interface, device: *Driver) !void {
     }
     check(suite, "sfd_trace", trace_ok, "trials={d}", .{samples.len});
     const finish = try exchange_air_clock(radio, device, air_finish_dsn, nonce);
-    const air_clock = try AirClock.init(start, finish);
+    const air_clock = try init_air_clock(suite, start, finish);
     try require_observer_capture(suite, nonce);
+    var stock_entry_us: ?u64 = null;
     for (samples) |sample| {
         const bracket = sample.bracket;
         const direction = if (sample.receive) "rx" else "tx";
@@ -2341,24 +2375,480 @@ fn sfd(suite: []const u8, radio: Interface, device: *Driver) !void {
             load.upper >= load.lower + load_us else true;
         const setup_valid = load_ok and bracket.mask_end_us >= bracket.upper_us + sample.width;
         const setup = Interval{ .lower = load_end -| bracket.upper_us, .upper = load_end -| bracket.lower_us };
-        const attributed = if (air) |mapped| mapped.upper >= bracket.lower_us and mapped.lower <= bracket.upper_us + 2 else false;
+        const attributed = if (air) |mapped| mapped.overlaps(.{ .lower = bracket.lower_us, .upper = bracket.upper_us +| 2 }) else false;
         const service: ?u64 = if (sample.service_us) |stamp|
             if (sample.same_arm and stamp >= load_end) stamp else null
         else
             null;
+        // Only an attributed same-arm IRQ can bound stock entry.
+        if (sample.load == null and attributed) if (service) |stamp| {
+            stock_entry_us = @max(stock_entry_us orelse 0, stamp - load_end);
+        };
         const latch_lag: ?Interval = if (service) |stamp|
             .{ .lower = stamp -| bracket.upper_us, .upper = stamp -| bracket.lower_us }
         else
             null;
         const verdict = timing_verdict.sfd(setup, latch_lag, setup_valid, attributed, sample.acked, air_acks);
         std.log.info("SELFTEST {s} sfd_service {t} dir={s} dsn={d} arm={d} hold_us={d} load_us={d}..{d} setup_us={d}..{d} post_load_entry_us={?d} latch_to_service_us={?d}..{?d} air_sfd_us={?d}..{?d} service_us={?d} attributed={} acked={} air_acks={d}", .{
-            suite,                                     verdict,                                   direction,                                sample.dsn,        bracket.arm,                                      sample.width,
-            if (sample.load) |load| load.lower else 0, if (sample.load) |load| load.upper else 0, setup.lower,                              setup.upper,       if (service) |stamp| stamp -| load_end else null, if (latch_lag) |lag| lag.lower else null,
-            if (latch_lag) |lag| lag.upper else null,  if (air) |mapped| mapped.lower else null,  if (air) |mapped| mapped.upper else null, sample.service_us, attributed,                                       sample.acked,
+            suite,                                     verdict,                                   direction,                                sample.dsn,        bracket.arm,                                                                                          sample.width,
+            if (sample.load) |load| load.lower else 0, if (sample.load) |load| load.upper else 0, setup.lower,                              setup.upper,       if (attributed and sample.load == null) (if (service) |stamp| stamp -| load_end else null) else null, if (latch_lag) |lag| lag.lower else null,
+            if (latch_lag) |lag| lag.upper else null,  if (air) |mapped| mapped.lower else null,  if (air) |mapped| mapped.upper else null, sample.service_us, attributed,                                                                                           sample.acked,
             air_acks,
         });
     }
+    std.log.info("SELFTEST {s} stock_entry post_load_entry_us={?d}", .{ suite, stock_entry_us });
 }
+
+const UsjTraffic = struct {
+    runs: usize = 0,
+    packets: usize = 0,
+    publishes: usize = 0,
+};
+
+var usj_traffic: UsjTraffic = .{};
+
+pub const UsjTiming = struct {
+    pub fn begin_handler() usize {
+        usj_traffic.runs += 1;
+        return 0;
+    }
+
+    pub fn end_handler(_: usize) void {}
+
+    pub fn commit() void {
+        usj_traffic.packets += 1;
+    }
+
+    pub fn publish() void {
+        usj_traffic.publishes += 1;
+    }
+};
+
+pub fn sfd_usj_options() microzig.Options {
+    var config = sfd_options();
+    config.hal.usb_serial_jtag_log_hold_size = 2048;
+    config.hal.usb_serial_jtag_log_interrupt = usj_slot;
+    config.hal.usb_serial_jtag_bench = struct {
+        pub const Timing = UsjTiming;
+    };
+    return config;
+}
+
+const UsjTrial = struct {
+    receive: bool,
+    logging: bool,
+    dsn: u8,
+    trace: portable.TraceSample,
+    traffic: UsjTraffic,
+    kind: timing_verdict.UsjTrialKind,
+    acknowledged: bool,
+    release_us: ?u64,
+    latch: ?Interval,
+    reading: ?i64 = null,
+};
+
+const UsjSchedule = timing_verdict.UsjSchedule;
+const usj_slot: microzig.cpu.Interrupt = .interrupt27;
+
+fn check_usj_clock(device: *Driver) error{ClockStalled}!void {
+    const cs = microzig.interrupt.enter_critical_section();
+    defer cs.leave();
+    // The executor latches this fault before poll or an IRQ can report it.
+    if (device.executor.clock_fault) return error.ClockStalled;
+}
+
+fn usj_now(radio: Interface, device: *Driver) error{ClockStalled}!u64 {
+    const now = radio.now_us();
+    try check_usj_clock(device);
+    return now;
+}
+
+const UsjReceiver = struct {
+    radio: Interface,
+    device: *Driver,
+    peer_sfd_us: ?u64 = null,
+
+    pub fn now_us(self: *const UsjReceiver) !u64 {
+        return usj_now(self.radio, self.device);
+    }
+
+    pub fn flush(_: *const UsjReceiver, timeout_us: u64) !void {
+        const limit = hal.time.deadline_from(hal.time.get_time_since_boot(), .from_us(timeout_us));
+        try hal.usb_serial_jtag.logger.flush(limit);
+    }
+
+    pub fn sample_replay(self: *const UsjReceiver) !?u64 {
+        const irq = microzig.cpu.interrupt;
+        irq.disable(usj_slot);
+        errdefer irq.enable(usj_slot);
+        const before = traffic_snapshot();
+        queue_usj_replay();
+        const release = try self.now_us();
+        irq.enable(usj_slot);
+        const deadline = release + UsjSchedule.tx_trial_us;
+        while (try self.now_us() < deadline) {
+            if (traffic_snapshot().packets != before.packets) return (try self.now_us()) - release;
+        }
+        return null;
+    }
+
+    pub fn drain_rx(self: *UsjReceiver) !void {
+        while (poll_with_fault_log(self.radio)) |event| switch (event) {
+            .rx => |rx| _ = self.observe_peer(rx),
+            .fault => return error.HardwareFault,
+            else => {},
+        };
+    }
+
+    fn observe_peer(self: *UsjReceiver, rx: Interface.RxFrame) bool {
+        if (rx.bytes.len != 11 or !std.mem.eql(u8, rx.bytes[7..11], &.{ 3, 0, 'P', 'R' })) return false;
+        if (rx.fcs_ok and rx.ack_sent) {
+            if (rx.timestamp_us) |stamp| self.peer_sfd_us = stamp;
+        }
+        return true;
+    }
+};
+
+fn traffic_snapshot() UsjTraffic {
+    const cs = microzig.interrupt.enter_critical_section();
+    defer cs.leave();
+    return usj_traffic;
+}
+
+fn saw_slot29_sfd(device: *Driver, point: TracePoint, started: u64, scanned: *usize) bool {
+    const cs = microzig.interrupt.enter_critical_section();
+    defer cs.leave();
+    const trace = device.bench().trace();
+    for (trace[scanned.*..]) |entry| {
+        if (entry.point == point and entry.origin == .slot29 and entry.us >= started) return true;
+    }
+    scanned.* = trace.len;
+    return false;
+}
+
+fn queue_usj_replay() void {
+    // The first replay run has a full packet to stage.
+    std.log.info("USB replay at SFD ............................................................", .{});
+}
+
+fn release_usj_slot(radio: Interface) u64 {
+    // Stamp the enable before the pending USB handler can run.
+    const cs = microzig.interrupt.enter_critical_section();
+    defer cs.leave();
+    microzig.cpu.interrupt.enable(usj_slot);
+    return radio.now_us();
+}
+
+fn usj_tx_launch_stamp(device: *Driver, arm: ?u32) ?u64 {
+    const cs = microzig.interrupt.enter_critical_section();
+    defer cs.leave();
+    for (device.bench().trace()) |entry| {
+        if (entry.point == .tx_launch and (arm == null or entry.arm == arm.?)) return entry.us;
+    }
+    return null;
+}
+
+fn bracket_usj_rx(device: *Driver) !?portable.SfdBracket {
+    const cs = microzig.interrupt.enter_critical_section();
+    defer cs.leave();
+    // RX is already armed. A latch that could have been set on the first
+    // read has no known lower bound on this arm.
+    const captured = device.bench_bracket_sfd(true, 0, 45_000);
+    try check_usj_clock(device);
+    const bracket = captured orelse return null;
+    return if (bracket.lower_us > bracket.mask_start_us) bracket else null;
+}
+
+fn collect_usj_trial(rx_io: *UsjReceiver, device: *Driver, trial: UsjSchedule.Trial, rx_since_us: u64, reference_tx_min_us: *?u64, release_to_commit_us: u64) !?UsjTrial {
+    const radio = rx_io.radio;
+    UsjSchedule.prepare_trial(rx_io, trial, rx_since_us) catch |err| switch (err) {
+        // A reference that cannot be prepared is discarded. A logging trial
+        // that loses its neighbour then reports UNQUALIFIED.
+        error.PeerSlotMissing, error.Timeout => if (!trial.logging) return null else return err,
+        else => return err,
+    };
+    reset_trace(device);
+    const before = traffic_snapshot();
+    const receive = trial.direction == .rx;
+    if (receive and trial.logging) {
+        // Keep a backlog for host-driven replay while waiting for the peer.
+        for (0..16) |line| {
+            std.log.info("USB replay before radio arm {d} ............................................................", .{line});
+        }
+    }
+    const started = try rx_io.now_us();
+    const point: TracePoint = if (receive) .rx_sfd else .tx_sfd;
+    const end = started + if (receive) 2 * UsjSchedule.peer_period_us else UsjSchedule.tx_trial_us;
+    var bracket: ?portable.SfdBracket = null;
+    var reference_launch: ?u64 = null;
+    const release_us: ?u64 = blk: {
+        const dsn = trial.tx_dsn orelse {
+            if (!trial.logging) bracket = try bracket_usj_rx(device);
+            break :blk null;
+        };
+        const message = frame(1, 3, dsn, true, .{ 'S', 'U' });
+        const request: Interface.TxRequest = .{ .bytes = &message, .channel = channel, .csma_ca = false };
+        if (!trial.logging) {
+            if (!UsjSchedule.in_tx_slot(try rx_io.now_us(), rx_io.peer_sfd_us)) return null;
+            const captured = arm_and_bracket(radio, device, &request, 0, 1_500, false);
+            try check_usj_clock(device);
+            bracket = captured catch |err| switch (err) {
+                error.BenchTerminalMissing => null,
+                error.Busy, error.UnexpectedBenchEvent => return null,
+                else => return err,
+            };
+            if (bracket) |sample| reference_launch = usj_tx_launch_stamp(device, sample.arm);
+            break :blk null;
+        }
+        const irq = microzig.cpu.interrupt;
+        irq.disable(usj_slot);
+        errdefer irq.enable(usj_slot);
+        queue_usj_replay();
+        if (!UsjSchedule.in_tx_slot(try rx_io.now_us(), rx_io.peer_sfd_us)) return error.PeerSlotMissed;
+        try radio.transmit(&request);
+        const launch = usj_tx_launch_stamp(device, null) orelse return error.BenchTerminalMissing;
+        if (reference_tx_min_us.*) |latch_interval_us| {
+            const target = UsjSchedule.tx_release_target(launch, latch_interval_us, release_to_commit_us);
+            const until = @min(target, end);
+            // If the target has passed, the first clock read falls through.
+            while (try rx_io.now_us() < until) {}
+            break :blk release_usj_slot(radio);
+        }
+        irq.enable(usj_slot);
+        break :blk null;
+    };
+
+    var scanned: usize = 0;
+    // Poll can consume pending radio status in foreground. Give slot 29
+    // first chance at SFD while keeping the logger loaded in logging trials.
+    while (true) {
+        const now = try rx_io.now_us();
+        if (now >= end or saw_slot29_sfd(device, point, started, &scanned)) break;
+        if (trial.logging) std.log.info("USB replay during radio timing trial {d}", .{now});
+    }
+
+    var actual_dsn: u8 = undefined;
+    var stamp: ?u64 = null;
+    // Drain even at the deadline so a queued foreground terminal can be classified.
+    const acknowledged = terminal: while (true) {
+        while (poll_with_fault_log(radio)) |event| switch (event) {
+            .rx => |rx| if (receive) {
+                if (!rx_io.observe_peer(rx) or (rx.timestamp_us orelse 0) < started) continue;
+                actual_dsn = rx.bytes[2];
+                stamp = rx.timestamp_us;
+                break :terminal rx.ack_sent and (trial.logging or rx.fcs_ok);
+            },
+            .tx_done => |tx| if (!receive) {
+                actual_dsn = trial.tx_dsn.?;
+                stamp = tx.timestamp_us;
+                break :terminal tx.status == .acked and if (tx.ack) |ack|
+                    ack.fcs_ok and ack.bytes.len == 3 and ack.bytes[2] == actual_dsn
+                else
+                    false;
+            },
+            .fault => return error.HardwareFault,
+            else => {},
+        };
+        const now = try rx_io.now_us();
+        if (now >= end) {
+            if (!trial.logging) return null;
+            return error.Timeout;
+        }
+        if (trial.logging) std.log.info("USB replay during radio timing trial {d}", .{now});
+    };
+    try check_usj_clock(device);
+    const after = traffic_snapshot();
+    const trace, const trace_lost = blk: {
+        const cs = microzig.interrupt.enter_critical_section();
+        defer cs.leave();
+        const lost = device.bench().lost != 0;
+        if (trial.logging and lost) return error.AirEvidenceMissing;
+        for (device.bench().trace()) |entry| {
+            if (entry.point == point and entry.us == stamp) break :blk .{ entry, lost };
+        }
+        if (!trial.logging) return null;
+        return error.BenchTerminalMissing;
+    };
+    const traffic: UsjTraffic = .{
+        .runs = after.runs - before.runs,
+        .packets = after.packets - before.packets,
+        .publishes = after.publishes - before.publishes,
+    };
+    var kind = timing_verdict.usj_trial_kind(trace.origin == .slot29, trial.logging, trace.usj_overlap, traffic.packets != 0, traffic.publishes != 0);
+    const latch: ?Interval = if (bracket) |sample|
+        if (kind == .reference and acknowledged and !trace_lost and (receive or reference_launch != null) and
+            sfds_match(device, sample, point, stamp))
+            .{ .lower = sample.lower_us, .upper = sample.upper_us }
+        else
+            null
+    else
+        null;
+    if (kind == .reference and latch == null) kind = .unqualified;
+    if (latch) |interval| {
+        if (reference_launch) |launch| {
+            const elapsed = interval.lower -| launch;
+            reference_tx_min_us.* = @min(reference_tx_min_us.* orelse elapsed, elapsed);
+        }
+    }
+    return .{
+        .receive = receive,
+        .logging = trial.logging,
+        .dsn = actual_dsn,
+        .trace = trace,
+        .traffic = traffic,
+        .kind = kind,
+        .acknowledged = acknowledged,
+        .release_us = release_us,
+        .latch = latch,
+    };
+}
+
+fn sfd_usj(suite: []const u8, radio: Interface, device: *Driver) !void {
+    // The idle RX request survives each TX and rearms automatically at its
+    // terminal. A TX trial has half a peer period to retire, followed by
+    // at least one peer period of listening before the next transmission.
+    try radio.receive(channel);
+    var rx_io: UsjReceiver = .{ .radio = radio, .device = device };
+    // Calibration publishes and drains real replay traffic before the air exchange.
+    const release_to_commit_us = try UsjSchedule.calibrate_replay(&rx_io);
+    const nonce: u32 = @truncate(try rx_io.now_us());
+    const start = try exchange_air_clock_impl(radio, device, air_start_dsn, nonce, true);
+    const Schedule = UsjSchedule;
+    var schedule: Schedule = .{};
+    var reference_tx_min_us: ?u64 = null;
+    var storage: [Schedule.max_trials]UsjTrial = undefined;
+    var count: usize = 0;
+    var rx_since_us = try rx_io.now_us();
+    while (schedule.next()) |planned| {
+        const result = try collect_usj_trial(&rx_io, device, planned, rx_since_us, &reference_tx_min_us, release_to_commit_us);
+        if (planned.direction == .tx) rx_since_us = try rx_io.now_us();
+        const trial = result orelse continue;
+        schedule.record(planned, trial.kind);
+        storage[count] = trial;
+        count += 1;
+    }
+    const trials = storage[0..count];
+    try Schedule.flush_receiving(&rx_io);
+    try Schedule.await_tx_slot(&rx_io, rx_since_us);
+    // The trial traces are saved. Leave room to trace the closing exchange
+    // even if a stalled flush let many peer frames through.
+    reset_trace(device);
+    const finish = try exchange_air_clock_impl(radio, device, air_finish_dsn, nonce, true);
+    {
+        const cs = microzig.interrupt.enter_critical_section();
+        defer cs.leave();
+        // Freeze the closing capture for main's trace check. Frames during
+        // the operator prompts must not overwrite or add to its evidence.
+        device.bench().capture = false;
+    }
+    const air_clock = try init_air_clock(suite, start, finish);
+    try require_observer_capture(suite, nonce);
+    var samples: [Schedule.max_trials]timing_verdict.UsjSample = undefined;
+    const trial_samples = samples[0..count];
+    for (trials, trial_samples) |*trial, *sample| {
+        sample.* = .{ .direction = if (trial.receive) .rx else .tx };
+        if (trial.kind == .foreground) continue;
+        const dir = if (trial.receive) "rx" else "tx";
+        std.log.info("OBSERVE {s} dir={s} dsn={d} mask_start_us=- mask_end_us=- latch_us=- service_us={d} enter_nrf_sfd_us", .{
+            suite, dir, trial.dsn, trial.trace.us,
+        });
+        const stamp = read_decimal_impl(observer_timeout, null, true);
+        std.log.info("OBSERVE {s} dir={s} dsn={d} enter nRF matching ACK count", .{ suite, dir, trial.dsn });
+        const acks = read_decimal_impl(observer_timeout, null, true);
+        if (trial.logging) {
+            if (!trial.acknowledged or acks != 1) return error.AirEvidenceMissing;
+            const air_stamp = stamp orelse return error.AirEvidenceMissing;
+            const mapped = air_clock.map(air_stamp) orelse return error.AirEvidenceMissing;
+            if (trial.trace.us < mapped.lower) return error.AirEvidenceMissing;
+            sample.stamp = .{ .air_us = air_stamp, .local_us = trial.trace.us };
+            trial.reading = @as(i64, @intCast(trial.trace.us)) - @as(i64, @intCast(mapped.upper));
+        } else {
+            sample.reference = timing_verdict.UsjReference.qualify(air_clock, trial.latch, stamp, acks, clock_guard_us);
+            if (sample.reference == null) trial.kind = .unqualified;
+        }
+    }
+    var worst: ?i64 = null;
+    var entry_bounds: [2]?i64 = @splat(null);
+    var missing_neighbour = false;
+    var negative_entry_bound = false;
+    var reference_checks: [2]?timing_verdict.UsjReferenceCheck = @splat(null);
+    for ([_]bool{ true, false }, schedule.overlaps, 0..) |receive, overlaps, direction| {
+        const dir = if (receive) "rx" else "tx";
+        var traffic: UsjTraffic = .{};
+        var foreground: usize = 0;
+        for (trials) |trial| {
+            if (trial.receive != receive) continue;
+            if (trial.logging) {
+                traffic.runs += trial.traffic.runs;
+                traffic.packets += trial.traffic.packets;
+                traffic.publishes += trial.traffic.publishes;
+            }
+            if (trial.kind == .foreground) foreground += 1;
+        }
+        const reference_check = timing_verdict.usj_check_references(air_clock, trial_samples, if (receive) .rx else .tx, clock_guard_us);
+        reference_checks[direction] = reference_check;
+        const entry_bound = &entry_bounds[direction];
+        for (trials, 0..) |trial, index| {
+            if (trial.receive != receive) continue;
+            const judges_logging = trial.kind.judges_logging(trial.logging);
+            const bound: ?timing_verdict.UsjComparison = if (judges_logging)
+                timing_verdict.usj_compare(air_clock, trial_samples, index) catch blk: {
+                    missing_neighbour = true;
+                    break :blk null;
+                }
+            else
+                null;
+            const negative = if (bound) |entry| entry.min_entry_bound_us < 0 else false;
+            if (negative) negative_entry_bound = true;
+            if (bound) |entry| entry_bound.* = @max(entry_bound.* orelse entry.upper_us, entry.upper_us);
+            const release_before_sfd_us = if (trial.release_us) |us|
+                @as(i64, @intCast(trial.trace.us)) - @as(i64, @intCast(us))
+            else
+                null;
+            std.log.info("USJ_TRIAL dir={s} dsn={d} logging={} overlap={} reading_us={?d} entry_bound_us={?d} min_entry_bound_us={?d} latch_us={?d}..{?d} origin={t} classification={t} release_before_sfd_us={?d} max_neighbour_air_span_us={?d} max_rate_uncertainty_us={?d}", .{
+                dir,
+                trial.dsn,
+                trial.logging,
+                trial.trace.usj_overlap,
+                trial.reading,
+                if (bound) |entry| entry.upper_us else null,
+                if (bound) |entry| entry.min_entry_bound_us else null,
+                if (trial.latch) |latch| latch.lower else null,
+                if (trial.latch) |latch| latch.upper else null,
+                trial.trace.origin,
+                if (judges_logging and (bound == null or negative)) timing_verdict.UsjTrialKind.unqualified else trial.kind,
+                release_before_sfd_us,
+                if (bound) |entry| entry.air_span_us else null,
+                if (bound) |entry| entry.rate_uncertainty_us else null,
+            });
+        }
+        if (entry_bound.*) |value| worst = @max(worst orelse value, value);
+        std.log.info("USJ_DIRECTION dir={s} overlaps={d} handler_runs={d} committed_packets={d} thread_publishes={d} max_entry_bound_us={?d} max_reference_latch_disagreement_us={?d} max_reference_tolerance_us={?d} foreground_trials={d}", .{
+            dir,
+            overlaps,
+            traffic.runs,
+            traffic.packets,
+            traffic.publishes,
+            entry_bound.*,
+            if (reference_check) |result| result.max_gap_us else null,
+            if (reference_check) |result| result.max_tolerance_us else null,
+            foreground,
+        });
+    }
+    const rx_overlaps, const tx_overlaps = schedule.overlaps;
+    std.log.info("USJ_SITTING dir=rx overlaps={d}", .{rx_overlaps});
+    if (timing_verdict.usj_disqualification(reference_checks, missing_neighbour, negative_entry_bound, entry_bounds, clock_guard_us)) |reason| {
+        std.log.info("SELFTEST {s} usj_overlap UNQUALIFIED reason={t}", .{ suite, reason });
+        return error.AirEvidenceMissing;
+    }
+    const pass = timing_verdict.usj_overlap(tx_overlaps, entry_budget_us, entry_bounds, clock_guard_us);
+    check(suite, "usj_overlap", pass, "max_entry_bound_us={?d} allowance_us={d} clock_guard_us={d}", .{
+        worst, entry_budget_us, clock_guard_us,
+    });
+}
+
+const entry_budget_us = 64;
+const clock_guard_us = 2;
 
 fn sample_rx_sfd(radio: Interface, device: *Driver, width: u32, load: bool) !SfdObservation {
     for (0..4) |_| {
@@ -2396,14 +2886,20 @@ fn sample_rx_sfd(radio: Interface, device: *Driver, width: u32, load: bool) !Sfd
 fn recover_sfd_rx(radio: Interface, device: *Driver, width: u32, load: bool) !bool {
     // Settle the raw latch after unmasking before inspecting or closing the arm.
     while (poll_with_fault_log(radio)) |event| if (event == .fault) return error.HardwareFault;
-    const initial_arm = for (device.bench().trace()) |entry| {
-        if (entry.point == .rx_start) break entry.arm;
-    } else return false;
-    const reason = for (device.bench().trace()) |entry| {
-        // ESP-IDF ieee802154_common_ll.h data RX reject reasons 2 through 9.
-        if (entry.arm == initial_arm and entry.point == .service and entry.raw & (1 << 4) != 0 and
-            entry.rx_reason >= 2 and entry.rx_reason <= 9) break entry.rx_reason;
-    } else return false;
+    const initial_arm, const reason = blk: {
+        const cs = microzig.interrupt.enter_critical_section();
+        defer cs.leave();
+        const trace = device.bench().trace();
+        const arm = for (trace) |entry| {
+            if (entry.point == .rx_start) break entry.arm;
+        } else return false;
+        for (trace) |entry| {
+            // ESP-IDF ieee802154_common_ll.h data RX reject reasons 2 through 9.
+            if (entry.arm == arm and entry.point == .service and entry.raw & (1 << 4) != 0 and
+                entry.rx_reason >= 2 and entry.rx_reason <= 9) break :blk .{ arm, entry.rx_reason };
+        }
+        return false;
+    };
     std.log.info("SFD_RX_RETRY arm={d} reason={d} hold_us={d} load={}", .{ initial_arm, reason, width, load });
     try radio.sleep();
     while (poll_with_fault_log(radio)) |event| if (event == .fault) return error.HardwareFault;
@@ -2441,6 +2937,7 @@ fn arm_and_bracket(radio: Interface, device: *Driver, tx: ?*const Interface.TxRe
     if (device.queued_event_count() != 0) return error.UnexpectedBenchEvent;
     const mask_start = radio.now_us();
     if (tx) |request| try radio.transmit(request) else try radio.receive(channel);
+    // A null bracket can also mean a clock fault or an RX abort.
     var sample = device.bench_bracket_sfd(tx == null, width, timeout) orelse return error.BenchTerminalMissing;
     if (sample.lower_us == sample.mask_start_us) sample.lower_us = mask_start;
     sample.mask_start_us = mask_start;
@@ -2508,6 +3005,10 @@ fn observer(suite: []const u8, case: []const u8, unit: []const u8, lo: u64, hi: 
 }
 
 fn read_decimal(max_us: u64, command: ?u8) ?u64 {
+    return read_decimal_impl(max_us, command, false);
+}
+
+fn read_decimal_impl(max_us: u64, command: ?u8, comptime consume_invalid_line: bool) ?u64 {
     const deadline = hal.time.get_time_since_boot().to_us() + max_us;
     var line: [24]u8 = undefined;
     var count: usize = 0;
@@ -2520,10 +3021,14 @@ fn read_decimal(max_us: u64, command: ?u8) ?u64 {
         if (command) |wanted| {
             if (byte == wanted) return byte;
         } else if (byte == '\r' or byte == '\n') {
+            if (count > line.len) return null;
             if (count != 0) return std.fmt.parseInt(u64, line[0..count], 10) catch null;
         } else if (count < line.len) {
             line[count] = byte;
             count += 1;
+        } else if (consume_invalid_line) {
+            // Finish the malformed response before issuing the next prompt.
+            count = line.len + 1;
         } else return null;
     }
     return null;
@@ -2532,7 +3037,7 @@ fn read_decimal(max_us: u64, command: ?u8) ?u64 {
 fn observer_checks(comptime kind: Kind, suite: []const u8) void {
     switch (kind) {
         .close => observer(suite, "air_ack_ownership", "ack_mismatches", 0, 0),
-        .turnaround, .ramp, .cca_ed, .sfd_service_latency => {},
+        .turnaround, .ramp, .cca_ed, .sfd_service_latency, .sfd_service_latency_usj => {},
         .watchdog => observer(suite, "air_tx_probe", "frames", 1, 1),
     }
 }

@@ -154,15 +154,19 @@ pub const CriticalSectionMutex = struct {
 /// Keep the regular entry points intact, including their debug metadata, for
 /// firmware formats that embed a hash of the full ELF.
 pub fn critical_sections(comptime site: anytype) type {
-    return if (@hasDecl(@import("root"), "critical_section_timing")) TimedCriticalSections(site) else @This();
+    const root = @import("root");
+    if (!@hasDecl(root, "critical_section_timing")) return @This();
+    const hook = root.critical_section_timing;
+    return if (@hasDecl(hook, "record_site"))
+        TimedCriticalSections(site, hook, @This())
+    else
+        LegacyTimedCriticalSections(site, hook);
 }
 
 const enter_untimed_section = enter_critical_section;
 
-fn TimedCriticalSections(comptime site: anytype) type {
+fn LegacyTimedCriticalSections(comptime site: anytype, comptime hook: type) type {
     return struct {
-        const hook = @import("root").critical_section_timing;
-
         const Section = struct {
             section: CriticalSection,
             address: usize,
@@ -185,4 +189,73 @@ fn TimedCriticalSections(comptime site: anytype) type {
             return .{ .section = section, .address = address, .start = start };
         }
     };
+}
+
+fn TimedCriticalSections(comptime site: anytype, comptime hook: type, comptime interrupts: type) type {
+    return struct {
+        const Section = struct {
+            section: interrupts.CriticalSection,
+            start: u32,
+
+            pub inline fn leave(self: @This()) void {
+                asm volatile ("" ::: .{ .memory = true });
+                const elapsed = hook.cycles() -% self.start;
+                hook.record_site(site, elapsed, self.section.enable_on_leave);
+                @call(.always_inline, interrupts.CriticalSection.leave, .{self.section});
+            }
+        };
+
+        pub inline fn enter_critical_section() Section {
+            const section = @call(.always_inline, interrupts.enter_critical_section, .{});
+            const start = hook.cycles();
+            // A counter read need not order the section's memory accesses.
+            asm volatile ("" ::: .{ .memory = true });
+            return .{ .section = section, .start = start };
+        }
+    };
+}
+
+test "indexed critical sections sample and record before restoring the mask" {
+    const testing = @import("std").testing;
+    const Site = enum { outer, inner };
+    const Fake = struct {
+        var enabled = true;
+        var counter: u32 = 0;
+        var lengths: [2]u32 = @splat(0);
+        var restores: [2]bool = @splat(false);
+
+        const CriticalSection = struct {
+            enable_on_leave: bool,
+
+            fn leave(self: @This()) void {
+                enabled = self.enable_on_leave;
+            }
+        };
+
+        fn enter_critical_section() @This().CriticalSection {
+            const previous = enabled;
+            enabled = false;
+            return .{ .enable_on_leave = previous };
+        }
+
+        fn cycles() u32 {
+            testing.expect(!enabled) catch unreachable;
+            counter +%= 1;
+            return counter;
+        }
+
+        pub fn record_site(comptime site: Site, elapsed: u32, restore: bool) void {
+            testing.expect(!enabled) catch unreachable;
+            lengths[@backingInt(site)] = elapsed;
+            restores[@backingInt(site)] = restore;
+        }
+    };
+    const outer = TimedCriticalSections(Site.outer, Fake, Fake).enter_critical_section();
+    const inner = TimedCriticalSections(Site.inner, Fake, Fake).enter_critical_section();
+    inner.leave();
+    try testing.expect(!Fake.enabled);
+    outer.leave();
+    try testing.expect(Fake.enabled);
+    try testing.expectEqual([2]u32{ 3, 1 }, Fake.lengths);
+    try testing.expectEqual([2]bool{ true, false }, Fake.restores);
 }

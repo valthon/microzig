@@ -1,6 +1,6 @@
 # Interrupt handling and ISR routing
 
-Covers: core/src/interrupt.zig, core/src/microzig.zig, core/src/utilities.zig, core/src/cpus/cortex_m.zig, port/espressif/esp/src/cpus/esp_riscv.zig, port/espressif/esp/src/cpus/esp_riscv/esp32_c6.zig, port/espressif/esp/src/hal/interrupt_encoding.zig, port/espressif/esp/src/hal/rtos.zig, port/espressif/esp/src/hal/radio.zig, port/espressif/esp/src/hal/radio/, port/raspberrypi/rp2xxx/src/cpus/hazard3.zig, port/raspberrypi/rp2xxx/src/cpus/hazard3_irq_array.zig, port/wch/ch32v/src/cpus/main.zig, port/nordic/nrf5x/src/hal/usbd.zig, port/nordic/nrf5x/src/usb_test_microzig.zig, port/stmicro/stm32/src/hals/common/systick.zig, port/nordic/nrf5x/src/hal.zig, port/nordic/nrf5x/src/hal/radio/ble.zig, port/nordic/nrf5x/src/hal/radio/ble/
+Covers: core/src/interrupt.zig, core/src/microzig.zig, core/src/utilities.zig, core/src/cpus/cortex_m.zig, port/espressif/esp/src/cpus/esp_riscv.zig, port/espressif/esp/src/cpus/esp_riscv/esp32_c6.zig, port/espressif/esp/src/hal/interrupt_encoding.zig, port/espressif/esp/src/hal/rtos.zig, port/espressif/esp/src/hal/radio.zig, port/espressif/esp/src/hal/radio/, port/raspberrypi/rp2xxx/src/cpus/hazard3.zig, port/raspberrypi/rp2xxx/src/cpus/hazard3_irq_array.zig, port/wch/ch32v/src/cpus/main.zig, port/nordic/nrf5x/src/hal/usbd.zig, port/nordic/nrf5x/src/usb_test_microzig.zig, port/stmicro/stm32/src/hals/common/systick.zig, port/nordic/nrf5x/src/hal.zig, port/nordic/nrf5x/src/hal/radio/ble.zig, port/nordic/nrf5x/src/hal/radio/ble/, port/espressif/esp/src/hal/system/esp32_c3.zig, port/espressif/esp/src/hal/system/esp32_c6.zig
 
 ## Purpose
 
@@ -35,7 +35,21 @@ purpose. It does not cover RTOS scheduling (`hal/rtos.zig`) or the radio blobs' 
   `set_priority` (`zero` masks, `lowest = 1`, `highest = 15`) plus a threshold; `_handle_interrupt`
   nests by raising the threshold. HAL vectors are not merged: the app installs the HAL's handler,
   and `expect_handler` checks it at compile time where a HAL calls it (`rtos.zig`, `radio.zig`,
-  `radio/bluetooth.zig`).
+  `radio/bluetooth.zig`). One exception: with the LP companion enabled, `_vector_table` installs
+  the companion's handler in slot 31 itself and makes an app handler there a compile error.
+  The [USB Serial/JTAG logger](usb_serial_jtag_logger.md#modes) installs its service handler
+  in the configured HAL slot, shared by the USJ source and a FROM_CPU software interrupt. An
+  application handler or the LP companion in the same slot is a compile error. The ESP startup
+  tests link the vector table for C3, C6 and H2 with the HAL disabled and with a minimal
+  replacement HAL that omits USB Serial/JTAG.
+- ESP FROM_CPU software interrupts (`hal/system.zig:CPU_Interrupt`, four per chip) are raised by
+  `set_pending(true)` and stay asserted until software clears them (C3 TRM v1.4 §16.3.3, register
+  16.13; the C6 and H2 documents describe the register only as R/W). Users: the RTOS dispatch
+  (`rtos.Options.cpu_interrupt`, default `.cpu_interrupt_0`), the H2 portable HAL's PHY
+  scheduler on that same source, the portable 802.15.4 wake (`esp_ieee802154_portable.wake`, chosen by the image) and the USB
+  Serial/JTAG logger's pend (`usb_serial_jtag_log_pend`, default `.cpu_interrupt_3`). A
+  collision is a compile error. Public `rtos.init` also checks the logger's reservation when
+  automatic RTOS startup is disabled.
 - `port/raspberrypi/rp2xxx/src/cpus/hazard3.zig`: peripheral IRQs use core `Handler`; exceptions
   and core interrupts use Hazard3's own `InterruptHandler`. Enable, pending, force and priority
   state live in Hazard3's windowed CSR arrays; `hazard3_irq_array.zig` maps an IRQ number to its
@@ -58,9 +72,23 @@ Applications use priorities 2–7.
   vector at run time documents it at the write.
 - A critical section is `const cs = enter_critical_section(); defer cs.leave();` with nothing
   between ([`NO_SLOP.md`](../../NO_SLOP.md) §2.3).
-- ESP C3/C6 critical sections restore the previous interrupt state and can be nested.
+- ESP C3/C6/H2 critical sections restore the previous interrupt state and can be nested. They
+  clear `mstatus.MIE` (`interrupt.zig:enter_critical_section` →
+  `esp_riscv.zig:interrupt.disable_interrupts`), masking every interrupt on the HP hart.
+  `esp_riscv.zig:_handle_interrupt` re-enables `MIE` with a raised threshold before calling a
+  handler below priority 15, so a handler body that must not be preempted takes its own critical
+  section.
   The [ESP shared register design](esp-shared-registers.md) lists the register transactions
   and the spans where callers must keep interrupts masked.
+- The [USB Serial/JTAG service body](usb_serial_jtag_logger.md#service-mode-contexts) runs at
+  the same lowest priority as ESP RTOS dispatch. A higher-priority handler can preempt it
+  outside its short global sections. A publisher pends the software source after its stores,
+  and the handler acknowledges the source before sampling the published state.
+- An image can instrument selected sections through `critical_sections(site)`. Hooks
+  can use an enum-indexed site (`record_site`) or the legacy return-address form (`record`).
+  For an indexed site the core samples after masking and records the elapsed cycles before
+  restoring interrupts, so the reading excludes the mask and restore instructions and the
+  recording overhead. The legacy form samples before masking and records after restoring.
 - A HAL that owns a vector declares it: `hal.default_interrupts` on Cortex-M and WCH installs the
   HAL's handler (and an app override is a compile error); `expect_handler` on ESP makes a missing
   app handler a compile error. Exceptions today: ESP 802.15.4 checks its ACK handler in
@@ -103,6 +131,7 @@ a new one.
 | SWI5 coalesces notifications into a pending flag. Foreground `Ble.service` clears the flag and runs MPSL low-priority work. | nRF BLE `hal/radio/ble.zig` | Vendor interrupt signals foreground work. |
 | RNG IRQ fills a ring in the handle. At capacity it drops the incoming byte and stops the RNG. Foreground draws drain the ring and restart the RNG. | nRF BLE `hal/radio/ble/entropy.zig` | The controller and pairing provider draw entropy in foreground. |
 | Direct callbacks in the posting task | ESP Wi-Fi `radio/wifi.zig` | the Wi-Fi task was observed posting station events. Schedule teardown from an application task after the callback returns. |
+| Producers append to a ring and pend a software interrupt; one body, run to completion only in the lowest-priority handler, owns logger latch, enable and FIFO operations while service owns TX; other contexts defer requests to it, and critical sections cover only the state they share | ESP [USB Serial/JTAG logger](usb_serial_jtag_logger.md#service-mode) | foreground producers and an interrupt would otherwise share ownership of the hardware; progress is needed with no foreground call |
 
 The ESP-NOW ring drops the newest frame and counts it. The ESP BLE queue latches an overflow
 error. A new queue states its overflow policy too.
@@ -120,9 +149,10 @@ error. A new queue states its overflow policy too.
   executable; it makes `mscratch` read non-zero (so `rtos.in_isr()` is true) and makes
   `enter_critical_section` unreachable, so a probed path that takes one traps.
 
-None injects a hardware event *between* two steps of a foreground call. That is the gap the
-interleaving harness planned for the ESP 802.15.4 interface driver fills
-([#49 comment](https://github.com/valthon/microzig/issues/49#issuecomment-7225170964)).
+- ESP USB Serial/JTAG: `usb_serial_jtag/test_host.zig` models latches that set while disabled
+  and the software pend. It dispatches the handler when an enabled latch or the pend is
+  deliverable and can run a synchronous caller between handler entry and its critical section.
+  It can also preempt a producer and inject a reset during a FIFO transaction.
 
 ## Evidence
 
@@ -143,8 +173,9 @@ interleaving harness planned for the ESP 802.15.4 interface driver fills
 - Handler value shapes differ by CPU (core `extern union`; ESP `union(enum)` with a `*TrapFrame`
   argument; Hazard3's own union for core interrupts; WCH a bare function pointer), so
   `.interrupts = .{ .X = h }` is not portable.
-- HAL-owned vectors: Cortex-M and WCH merge `default_interrupts`; ESP uses `expect_handler`;
-  Hazard3 consults neither. One convention would let drivers move between ports.
+- HAL-owned vectors: Cortex-M and WCH merge `default_interrupts`. ESP uses `expect_handler`
+  for RTOS and radio, and installs the LP companion and USB Serial/JTAG logger handlers in
+  `_vector_table`. Hazard3 consults neither. One convention would let drivers move between ports.
 - The core facade has no `set_priority`, and `is_enabled` is a `@compileError` stub although the
   CPUs implement it; drivers call `microzig.cpu.interrupt` directly. Priority enums run in
   opposite directions (Cortex-M `highest = 0`, ESP and Hazard3 `highest = 15`).

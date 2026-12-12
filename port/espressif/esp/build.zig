@@ -765,6 +765,7 @@ pub fn build(b: *std.Build) void {
                 .{ "fails after the interfaces stopped", "Wi-Fi stop failed after the interfaces stopped" },
                 .{ "installed Wi-Fi ISR give and yield request deferred dispatch", "" },
                 .{ "timer setfn panics when allocation fails", "radio timer_setfn: out of memory" },
+                .{ "public raw TX honors the claim and rejects a nested blocking write", "" },
                 .{ "BLE-only NPL event init panics when the event pool is exhausted", "BLE NPL event pool exhausted" },
             } else if (radios == .h2_ble_only) &.{
                 .{ "H2 callout init panics when the callout allocation fails", "BLE NPL allocation failed" },
@@ -779,9 +780,12 @@ pub fn build(b: *std.Build) void {
             };
             const scheduler_probe = "RTOS invalid scheduler entry points panic";
             const timer_probe = "legacy ISR timer slots reject registration and deletion";
-            const probe_filters = b.allocator.alloc([]const u8, probes.len + @as(usize, if (radios == .coex) 2 else 0)) catch @panic("out of memory");
+            const raw_tx_probe = "public raw TX without lock_tx rejects the caller";
+            const usj_activation_probe = "interrupt activation rejects a live call-driven transfer";
+            const usj_recovery_test = "held bounded raw TX recovers a previous timeout within the next deadline";
+            const probe_filters = b.allocator.alloc([]const u8, probes.len + @as(usize, if (radios == .coex) 5 else 0)) catch @panic("out of memory");
             for (probes, probe_filters[0..probes.len]) |probe, *filter| filter.* = probe[0];
-            if (radios == .coex) probe_filters[probes.len..][0..2].* = .{ scheduler_probe, timer_probe };
+            if (radios == .coex) probe_filters[probes.len..][0..5].* = .{ scheduler_probe, timer_probe, raw_tx_probe, usj_activation_probe, usj_recovery_test };
             const probe_tests = b.addTest(.{
                 .name = b.fmt("radio-probes-{s}", .{@tagName(radios)}),
                 .root_module = unit_tests.root_module,
@@ -794,6 +798,24 @@ pub fn build(b: *std.Build) void {
                 test_step.dependOn(&run.step);
             }
             if (radios == .coex) {
+                for ([_][]const u8{ "claimed", "inflight", "probe-wait", "settle-wait", "disconnect" }) |case| {
+                    const run = b.addRunArtifact(probe_tests);
+                    run.addArgs(&.{ usj_activation_probe, "USB Serial/JTAG service activation requires a quiescent logger", case });
+                    test_step.dependOn(&run.step);
+                }
+                for ([_][]const u8{ "byte", "flush", "writer-drain", "writer-flush", "writer-zlp" }) |call| {
+                    for ([_][]const u8{ "", "service-" }) |prefix| {
+                        const run = b.addRunArtifact(probe_tests);
+                        run.addArgs(&.{ raw_tx_probe, "USB Serial/JTAG raw TX requires lock_tx", b.fmt("{s}{s}", .{ prefix, call }) });
+                        test_step.dependOn(&run.step);
+                    }
+                }
+                // The public logger holds lines only in this binary. An empty message expects success.
+                for ([_][]const u8{ "call-driven", "service" }) |scenario| {
+                    const run = b.addRunArtifact(probe_tests);
+                    run.addArgs(&.{ usj_recovery_test, "", scenario });
+                    test_step.dependOn(&run.step);
+                }
                 for ([_][]const u8{ "setfn", "done" }) |call| {
                     const run = b.addRunArtifact(probe_tests);
                     run.addArgs(&.{ timer_probe, "radio timer registration and deletion require task context", call });

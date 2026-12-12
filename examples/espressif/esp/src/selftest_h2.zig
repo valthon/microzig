@@ -7,6 +7,8 @@ const csr = microzig.cpu.csr;
 pub const panic = microzig.panic;
 pub const std_options = microzig.std_options(.{});
 pub const microzig_options: microzig.Options = .{
+    // The raw verdict sender must work even when SYSTIMER failed.
+    .hal = .{ .usb_serial_jtag_log_hold_size = 0 },
     .interrupts = .{ .interrupt10 = .{ .c = gpio_interrupt } },
 };
 comptime {

@@ -1,4 +1,4 @@
-//! Check that linked ESP scheduler functions and BLE controller callbacks and tables are
+//! Check that linked ESP scheduler functions and BLE controller callbacks and tables, and USB logger sections, are
 //! in RAM and reach flash only through the cold panic functions.
 //!
 //! The image is linked with `--emit-relocs`, so every address the linker resolved stays
@@ -16,6 +16,10 @@
 //! packed unaligned literal pointers, fallthrough past a function's declared end,
 //! or addresses supplied at runtime.
 //! For C6 direct boot, also check that startup copies every initialized RAM section.
+//! In --clock mode, check only that the shared extended clock sections are in
+//! RAM and their call and data references stay there, except for the fatal exit.
+//! Scan unrelated maskers only in USB logger modes. Use --verbose after the
+//! mode flags to report allowlist entries that matched no mask in the image.
 const std = @import("std");
 const elf = std.elf;
 
@@ -150,7 +154,7 @@ const Image = struct {
     }
 };
 
-const Mode = enum { scheduler, scheduler_and_ble, ble_only };
+const Mode = enum { scheduler, scheduler_and_ble, ble_only, clock, usj, usj_c3, usj_zero, usj_zero_c3 };
 
 pub fn main(init: std.process.Init) !void {
     const arena = init.arena.allocator();
@@ -167,11 +171,29 @@ pub fn main(init: std.process.Init) !void {
             options = options[1..];
         }
     }
+    if (options.len != 0 and std.mem.eql(u8, options[0], "--clock")) {
+        mode = .clock;
+        options = options[1..];
+    }
+    if (options.len != 0 and std.mem.eql(u8, options[0], "--usj")) {
+        mode = .usj;
+        options = options[1..];
+        if (options.len != 0 and std.mem.eql(u8, options[0], "--usj-c3")) {
+            mode = .usj_c3;
+            options = options[1..];
+        }
+        if (options.len != 0 and std.mem.eql(u8, options[0], "--zero-hold")) {
+            mode = if (mode == .usj_c3) .usj_zero_c3 else .usj_zero;
+            options = options[1..];
+        }
+    }
     const direct_boot_copy = options.len != 0 and std.mem.eql(u8, options[0], "--direct-boot-copy");
     if (direct_boot_copy) {
         if (mode == .scheduler) return error.ExpectedBleMode;
         options = options[1..];
     }
+    const verbose = options.len != 0 and std.mem.eql(u8, options[0], "--verbose");
+    if (verbose) options = options[1..];
     if (options.len != 0 and (options.len < 2 or !std.mem.eql(u8, options[0], "--require")))
         return error.UnknownOption;
     if (mode == .ble_only and options.len != 0) {
@@ -180,7 +202,7 @@ pub fn main(init: std.process.Init) !void {
     }
     const required = if (options.len == 0) options else options[1..];
     const bytes = try std.Io.Dir.cwd().readFileAlloc(init.io, args[1], arena, .limited(64 * 1024 * 1024));
-    const failures = try check(arena, bytes, mode, direct_boot_copy, required);
+    const failures = try check(arena, bytes, mode, direct_boot_copy, required, verbose);
     if (failures != 0) {
         std.log.err("{s}: {d} RAM placement failures", .{ args[1], failures });
         return error.RamPlacementFailed;
@@ -188,15 +210,31 @@ pub fn main(init: std.process.Init) !void {
 }
 
 /// The number of placement failures in a linked image.
-fn check(arena: std.mem.Allocator, bytes: []const u8, mode: Mode, direct_boot_copy: bool, required: []const [:0]const u8) !usize {
+fn check(arena: std.mem.Allocator, bytes: []const u8, mode: Mode, direct_boot_copy: bool, required: []const [:0]const u8, verbose: bool) !usize {
     const image = try load(arena, bytes);
     var failures: usize = 0;
     var roots: std.ArrayList(Symbol) = .empty;
-    if (mode != .ble_only) try add_scheduler_roots(arena, image, &roots, &failures);
-    if (mode != .scheduler) try add_ble_roots(arena, image, &roots, &failures);
+    switch (mode) {
+        .scheduler => try add_scheduler_roots(arena, image, &roots, &failures),
+        .scheduler_and_ble => {
+            try add_scheduler_roots(arena, image, &roots, &failures);
+            try add_ble_roots(arena, image, &roots, &failures);
+        },
+        .ble_only => try add_ble_roots(arena, image, &roots, &failures),
+        .clock => failures += try add_clock_roots(arena, image, &roots),
+        .usj, .usj_c3, .usj_zero, .usj_zero_c3 => {
+            try add_usj_roots(arena, image, &roots, &failures, mode);
+            failures += try add_clock_roots(arena, image, &roots);
+            failures += try check_budgeted_masks(arena, image, &roots, mode, verbose);
+        },
+    }
     if (direct_boot_copy) failures += try check_startup_copy(image);
     failures += check_required(image, required);
-    failures += try walk(arena, image, roots.items);
+    const budgeted = switch (mode) {
+        .clock, .usj, .usj_c3, .usj_zero, .usj_zero_c3 => true,
+        else => false,
+    };
+    failures += try walk(arena, image, roots.items, budgeted);
     return failures;
 }
 
@@ -415,8 +453,10 @@ const AnyFunction = struct {
 };
 
 const Exit = struct {
-    fn matches(_: Exit, name: []const u8) bool {
-        return allowed_exit(name);
+    budgeted: bool,
+
+    fn matches(exit: Exit, name: []const u8) bool {
+        return if (exit.budgeted) clock_panic(name) else allowed_exit(name);
     }
 };
 
@@ -515,6 +555,194 @@ fn add_scheduler_roots(arena: std.mem.Allocator, image: Image, roots: *std.Array
     if (!found and failures.* == before) return error.MissingSchedulerRoots;
 }
 
+fn add_usj_roots(arena: std.mem.Allocator, image: Image, roots: *std.ArrayList(Symbol), failures: *usize, mode: Mode) !void {
+    const service = [_][]const u8{
+        "service_now",  "producer_claim",  "producer_space",    "producer_publish",
+        "service_owed", "request_raw",     "raw_status",        "release_raw",
+        "raw_granted",  "sample_service",  "retire_shared",     "line_progress",
+        "apply_raw",    "publish_service", "service_note_host", "publish_hold",
+        "pend",
+    };
+    const zero = [_][]const u8{
+        "service_now",            "fold_call_reset",         "call_note_host",    "recover_raw",
+        "zero_boot_recover",      "zero_raw_packet",         "commit_guarded",    "poll_guarded",
+        "timeout_guarded",        "start_hold_zero",         "mark_dropped",      "release",
+        "call_raw_flush",         "try_claim",               "claim_log",         "drop_if_stalled",
+        "confirm_guarded_report", "finish_log",              "sample_disconnect", "detach_zero",
+        "attach_zero",            "restore_zero_interrupts",
+    };
+    const required: []const []const u8 = switch (mode) {
+        .usj => &service,
+        .usj_c3 => &(service ++ .{ "hold_applied", "reset_pads_service", "attach_service" }),
+        .usj_zero => &zero,
+        .usj_zero_c3 => &(zero ++ .{ "reset_pads_zero", "attach_pads_zero" }),
+        else => unreachable,
+    };
+    for (required) |name| {
+        var found = false;
+        for (image.symbols) |symbol| {
+            if (!symbol.function or symbol.size == 0) continue;
+            const base = function_name(symbol.name);
+            if (!std.mem.startsWith(u8, base, "hal.usb_serial_jtag.")) continue;
+            const dot = std.mem.findScalarLast(u8, base, '.') orelse continue;
+            if (!std.mem.eql(u8, base[dot + 1 ..], name)) continue;
+            try add_root(arena, image, roots, symbol, failures);
+            found = true;
+        }
+        if (!found) {
+            std.log.err("missing USB logger section {s}", .{name});
+            failures.* += 1;
+        }
+    }
+}
+
+fn add_clock_roots(arena: std.mem.Allocator, image: Image, roots: *std.ArrayList(Symbol)) !usize {
+    var failures: usize = 0;
+    for ([_][]const u8{
+        "hal.systimer_read.State.extended_synthetic",
+        "hal.systimer_read.State.extended_finish",
+    }) |name| {
+        var found = false;
+        for (image.symbols) |symbol| {
+            if (!symbol.function or !symbol.executable or symbol.size == 0) continue;
+            if (!std.mem.eql(u8, function_name(symbol.name), name)) continue;
+            found = true;
+            try add_mask_root(arena, image, roots, symbol, &failures);
+        }
+        if (!found) {
+            std.log.err("missing shared extended clock section {s}", .{name});
+            failures += 1;
+        }
+    }
+    return failures;
+}
+
+/// Scan every function so a mask inlined into an app or HAL caller still
+/// needs a RAM entry. Walk the whole function from each budgeted masker,
+/// including its direct callees, as a conservative check of the masked paths.
+fn check_budgeted_masks(arena: std.mem.Allocator, image: Image, roots: *std.ArrayList(Symbol), mode: Mode, verbose: bool) !usize {
+    var failures: usize = 0;
+    const held = mode == .usj or mode == .usj_c3;
+    var shared_used: [shared_maskers.len]bool = @splat(false);
+    var held_used: [held_maskers.len]bool = @splat(false);
+    var write_bit_used = false;
+    for (image.symbols) |symbol| {
+        if (!symbol.function or !symbol.executable or symbol.size == 0) continue;
+        const code = image.read(symbol.addr, symbol.size) orelse return error.UnreadableFunction;
+        if (!clears_mie(code)) continue;
+        const name = function_name(symbol.name);
+        if (record_match(name, &shared_maskers, &shared_used)) continue;
+        if (std.mem.startsWith(u8, name, "hal.system.") and std.mem.endsWith(u8, name, ".write_bit")) {
+            write_bit_used = true;
+            continue;
+        }
+        if (held and std.mem.startsWith(u8, name, "hal.usb_serial_jtag.")) {
+            const dot = std.mem.findScalarLast(u8, name, '.') orelse unreachable;
+            if (record_match(name[dot + 1 ..], &held_maskers, &held_used)) continue;
+        }
+        try add_mask_root(arena, image, roots, symbol, &failures);
+    }
+    if (verbose) {
+        for (shared_maskers, shared_used) |name, used| if (!used) report_unused(name);
+        if (!write_bit_used) report_unused("hal.system.*.write_bit");
+        if (held) for (held_maskers, held_used) |name, used| if (!used) report_unused(name);
+    }
+    return failures;
+}
+
+fn add_mask_root(arena: std.mem.Allocator, image: Image, roots: *std.ArrayList(Symbol), symbol: Symbol, failures: *usize) !void {
+    if (!in_ram_text(image, symbol)) {
+        std.log.err("{s} can clear mstatus.MIE outside RAM text", .{symbol.name});
+        failures.* += 1;
+        return;
+    }
+    try roots.append(arena, symbol);
+}
+
+fn record_match(name: []const u8, entries: []const []const u8, used: []bool) bool {
+    for (entries, used) |entry, *matched| {
+        if (!std.mem.eql(u8, name, entry)) continue;
+        matched.* = true;
+        return true;
+    }
+    return false;
+}
+
+fn report_unused(name: []const u8) void {
+    // The logger images differ by chip and instrumentation.
+    std.debug.print("unused interrupt mask allowlist entry: {s}\n", .{name});
+}
+
+const shared_maskers = [_][]const u8{
+    // Boot, panic, trap return and interrupt setup.
+    "esp_riscv.startup_logic._start_c",
+    "esp_riscv.prepare_panic",
+    "esp_riscv._handle_interrupt",
+    "_handle_interrupt",
+    "microzig.hang",
+    "esp_riscv.init_interrupts",
+    "esp_riscv.interrupt.disable",
+    "esp_riscv.interrupt.enable",
+    "esp_riscv.interrupt.set_type",
+    "hal.usb_serial_jtag.init_interrupt",
+    // Peripheral setup.
+    "hal.rom.regi2c_write",
+    "hal.rom.regi2c_write_mask",
+    "hal.system.esp32_c6.enable_clocks_and_release_reset",
+    // The self-test's own initialization and diagnostic masks.
+    "selftest_usj_hold.init",
+    "selftest_usj_hold.probe_adjacency",
+    "selftest_usj_hold.measure_edge",
+    "selftest_usj_hold.measure_masks",
+    "selftest_usj_hold.mark_interrupt_stack",
+    "selftest_usj_hold.snapshot_runs",
+    "selftest_usj_hold.set_pads",
+    "selftest_usj_hold.reset_delta",
+    "selftest_usj_hold.snapshot_sites",
+    "selftest_usj_hold.snapshot_irq_stats",
+};
+
+// Call-driven holding fallback, including C3 destructive re-enumeration.
+const held_maskers = [_][]const u8{
+    "fold_call_reset",        "reset_pads_held",          "attach_held",        "call_note_host",      "reconnect_held",
+    "recover_raw",            "recover_held_raw_at_boot", "commit_held_packet", "check_held_raw",      "commit_guarded",
+    "poll_guarded",           "timeout_guarded",          "start_hold_held",    "reserve_call_driven", "end_call_driven",
+    "count_dropped",          "mark_dropped",             "append_line",        "compact",             "release",
+    "wait_for_hold_step",     "replay",                   "recover_timeout",    "call_raw_flush",      "try_claim",
+    "lock_tx_held",           "unlock_tx_held",           "flush_held",         "claim_log",           "drop_if_stalled",
+    "confirm_guarded_report", "finish_log",
+};
+
+fn in_ram_text(image: Image, function: Symbol) bool {
+    const section = image.section_at(function.addr) orelse return false;
+    return section.code and ram_section(section) and one_of(section.name, &.{ ".ram.text", ".ram_text" });
+}
+
+fn clears_mie(code: []const u8) bool {
+    var at: usize = 0;
+    while (at + 2 <= code.len) {
+        const half = std.mem.readInt(u16, code[at..][0..2], .little);
+        if (half & 3 != 3) {
+            at += 2;
+            continue;
+        }
+        if (at + 4 > code.len) break;
+        const word = std.mem.readInt(u32, code[at..][0..4], .little);
+        at += 4;
+        if (word & 0xfff0007f != 0x30000073) continue; // mstatus CSR
+        const source = (word >> 15) & 31;
+        const masks = switch ((word >> 12) & 7) {
+            1 => true, // CSRRW can replace MIE with zero.
+            3 => source != 0, // CSRRC with a register mask.
+            5 => source & 8 == 0, // CSRRWI without MIE.
+            7 => source & 8 != 0, // CSRRCI with MIE.
+            else => false,
+        };
+        if (masks) return true;
+    }
+    return false;
+}
+
 fn check_required(image: Image, required: []const [:0]const u8) usize {
     var missing: usize = 0;
     for (required) |name| {
@@ -581,8 +809,13 @@ fn allowed_exit(name: []const u8) bool {
         "hal.lp_companion_hp.fail_lp_access",
     }) or (std.mem.startsWith(u8, base, "hal.radio.ble.controller.Core(") and
         (std.mem.endsWith(u8, base, ").fail_assertion") or std.mem.endsWith(u8, base, ").fail"))) or
-        (std.mem.startsWith(u8, base, "hal.systimer.Unit.fail_snapshot__struct_") and
-            std.mem.endsWith(u8, base, ".fail"));
+        clock_panic(name);
+}
+
+fn clock_panic(name: []const u8) bool {
+    const base = function_name(name);
+    return std.mem.startsWith(u8, base, "hal.systimer.Unit.fail_snapshot__struct_") and
+        std.mem.endsWith(u8, base, ".fail");
 }
 
 // ESP image-boot memory regions in the port's build.zig. Check the address as
@@ -691,10 +924,10 @@ fn core_heap_panic(image: Image, item: Symbol, site: u32, target: u32, kind: Edg
 }
 
 /// Follow both relocated and assembler-resolved edges under the same rules.
-fn follow(arena: std.mem.Allocator, image: Image, queue: *std.ArrayList(Symbol), item: Symbol, site: u32, target: u32, kind: EdgeKind) !usize {
+fn follow(arena: std.mem.Allocator, image: Image, queue: *std.ArrayList(Symbol), item: Symbol, site: u32, target: u32, kind: EdgeKind, budgeted: bool) !usize {
     if (image.in_flash(target)) {
-        if (core_heap_panic(image, item, site, target, kind)) return 0;
-        if (kind == .call and starting_at(image, target, Exit{}) != null) {
+        if (!budgeted and core_heap_panic(image, item, site, target, kind)) return 0;
+        if (kind == .call and starting_at(image, target, Exit{ .budgeted = budgeted }) != null) {
             if (image.section_at(target)) |section| {
                 if (section.code) return 0;
             }
@@ -733,7 +966,7 @@ fn follow(arena: std.mem.Allocator, image: Image, queue: *std.ArrayList(Symbol),
     return 0;
 }
 
-fn walk(arena: std.mem.Allocator, image: Image, roots: []const Symbol) !usize {
+fn walk(arena: std.mem.Allocator, image: Image, roots: []const Symbol, budgeted: bool) !usize {
     var failures: usize = 0;
     // Aliases can differ in extent or symbol type. An earlier visit of a
     // shorter alias must not hide relocations in the rest of the object.
@@ -770,11 +1003,11 @@ fn walk(arena: std.mem.Allocator, image: Image, roots: []const Symbol) !usize {
             if ((relocation.site == reference.site or
                 (relocation.kind == 24 and relocation.site == reference.site + 4)) and
                 vector_stack_setup(image, item, reference)) continue;
-            failures += try follow(arena, image, &queue, item, relocation.site, reference.target, relocated_edge(reference.kind));
+            failures += try follow(arena, image, &queue, item, relocation.site, reference.target, relocated_edge(reference.kind), budgeted);
         }
-        failures += if (item.function) numeric_flash_addresses(image, item) else try literal_pointers(arena, image, &queue, item);
-        for (try same_section_targets(arena, image, item)) |edge| {
-            failures += try follow(arena, image, &queue, item, edge.site, edge.target, edge.kind);
+        failures += if (item.function) numeric_flash_addresses(image, item) else try literal_pointers(arena, image, &queue, item, budgeted);
+        for (try same_section_targets(arena, image, item, budgeted)) |edge| {
+            failures += try follow(arena, image, &queue, item, edge.site, edge.target, edge.kind, budgeted);
         }
     }
     return failures;
@@ -826,17 +1059,24 @@ fn pc_relative_low(code: []const u8, rd: u32) ?Low {
     return null;
 }
 
-fn same_section_targets(arena: std.mem.Allocator, image: Image, item: Symbol) ![]const Edge {
+fn same_section_targets(arena: std.mem.Allocator, image: Image, item: Symbol, budgeted: bool) ![]const Edge {
     const section = image.section_at(item.addr) orelse return &.{};
     if (!item.function or !section.code) return &.{};
     const code = image.read(item.addr, item.size) orelse return &.{};
     var targets: std.ArrayList(Edge) = .empty;
     var at: u32 = 0;
+    var direct_jump_at: ?u32 = null;
     while (at + 2 <= code.len) {
         const pc = item.addr + at;
         const relocated = has_address_relocation(image, pc);
         const half: u32 = std.mem.readInt(u16, code[at..][0..2], .little);
         if (half & 3 != 3) {
+            if (budgeted and half & 0xe07f == 0x8002 and
+                (half >> 7) & 31 != 0 and half != 0x8082 and direct_jump_at != pc and !relocated)
+            {
+                std.log.err("{s} at 0x{x} has an unresolved compressed indirect jump", .{ item.name, pc });
+                return error.UnresolvedIndirectJump;
+            }
             const funct3 = half >> 13;
             if (!relocated and half & 3 == 1 and (funct3 == 1 or funct3 == 5)) {
                 const imm = ((half >> 12) & 1) << 11 | ((half >> 11) & 1) << 4 | ((half >> 9) & 3) << 8 |
@@ -853,7 +1093,14 @@ fn same_section_targets(arena: std.mem.Allocator, image: Image, item: Symbol) ![
         }
         if (at + 4 > code.len) break;
         const insn = std.mem.readInt(u32, code[at..][0..4], .little);
+        if (budgeted and insn & 0x707f == 0x67 and insn != 0x8067 and direct_jump_at != pc and !relocated) {
+            std.log.err("{s} at 0x{x} has an unresolved indirect jump", .{ item.name, pc });
+            return error.UnresolvedIndirectJump;
+        }
         if (relocated) {
+            for (image.relocations_in(pc, 1)) |relocation| {
+                if (relocated_edge(relocation.kind) == .call) direct_jump_at = pc + 4;
+            }
             at += 4;
             continue;
         }
@@ -871,6 +1118,7 @@ fn same_section_targets(arena: std.mem.Allocator, image: Image, item: Symbol) ![
                     std.log.err("{s} at 0x{x} has an unresolved AUIPC", .{ item.name, pc });
                     return error.UnresolvedPcRelativeAddress;
                 };
+                if (low.kind == .branch) direct_jump_at = pc + 4;
                 try targets.append(arena, .{ .site = pc, .target = pc +% (insn & 0xfffff000) +% low.offset, .kind = low.kind });
             }
         }
@@ -911,7 +1159,7 @@ fn numeric_flash_addresses(image: Image, item: Symbol) usize {
 /// A pointer written as an integer in initialized data carries no relocation. One into flash
 /// fails; one to the start or the inside of any linked symbol is followed like a relocated
 /// pointer, and the walk's visited set stops a symbol from being walked twice.
-fn literal_pointers(arena: std.mem.Allocator, image: Image, queue: *std.ArrayList(Symbol), item: Symbol) !usize {
+fn literal_pointers(arena: std.mem.Allocator, image: Image, queue: *std.ArrayList(Symbol), item: Symbol, budgeted: bool) !usize {
     const bytes = image.read(item.addr, item.size) orelse return 0;
     var failures: usize = 0;
     var offset = (4 - item.addr % 4) % 4;
@@ -925,7 +1173,7 @@ fn literal_pointers(arena: std.mem.Allocator, image: Image, queue: *std.ArrayLis
         } else if ((try image.symbols_at(arena, target)).len != 0) {
             // A number inside another linked symbol, at its start or within it, is followed
             // like a relocated pointer to that address.
-            failures += try follow(arena, image, queue, item, site, target, .address);
+            failures += try follow(arena, image, queue, item, site, target, .address, budgeted);
         }
     }
     return failures;

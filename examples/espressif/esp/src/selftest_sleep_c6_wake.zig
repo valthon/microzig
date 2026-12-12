@@ -182,6 +182,9 @@ fn deep_gpio_test(hz: u48) noreturn {
     retained[2] = 4;
     retained[3] = ~@as(u32, 4);
     retained[0] = magic;
+    hal.usb_serial_jtag.logger.flush(hal.time.deadline_from(hal.time.get_time_since_boot(), .from_ms(150))) catch {
+        // Keep the reset or sleep test bounded with no host reading.
+    };
     sleep.enter_deep_sleep(.{
         .ext1 = .{ .pins = 4, .levels = 0 },
         .timer_ticks = hz * 30,

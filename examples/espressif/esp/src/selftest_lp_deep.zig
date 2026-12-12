@@ -355,12 +355,16 @@ fn offer_console(bytes: []const u8, window_ms: u32, retained_timeout: ?*volatile
         if (end.is_reached_by(now)) return;
         if (keep_alive) watchdog.feed();
         const left_ms = end.diff(now).to_us() / 1000;
-        if (usb.write_blocking(bytes, deadline(@intCast(@min(left_ms, 100))))) |_| {} else |_| {
-            if (retained_timeout) |record| {
-                record.* = 1;
-                profile.fence();
-            }
-        }
+        _ = usb.write_blocking(bytes, deadline(@intCast(@min(left_ms, 100)))) catch |err| switch (err) {
+            error.Busy => 0, // Retry within the same delivery window.
+            error.Timeout => timed_out: {
+                if (retained_timeout) |record| {
+                    record.* = 1;
+                    profile.fence();
+                }
+                break :timed_out 0;
+            },
+        };
         const after = hal.time.get_time_since_boot();
         if (end.is_reached_by(after)) return;
         hal.time.sleep_ms(@intCast(@min(end.diff(after).to_us() / 1000, 250)));
@@ -1718,6 +1722,9 @@ fn sleep(comptime config: hal.sleep.CompanionConfig) (hal.sleep.Error || error{B
         guarded.trace = trace;
         break :blk checked_sleep_config(guarded) catch |err| @compileError(@errorName(err));
     };
+    hal.usb_serial_jtag.logger.flush(hal.time.deadline_from(hal.time.get_time_since_boot(), .from_ms(150))) catch {
+        // Keep the reset or sleep test bounded with no host reading.
+    };
     return hal.sleep.enter_companion_bench_deep_sleep(selected) catch |err| {
         watchdog.refresh();
         record_transition(.running);
@@ -1868,6 +1875,9 @@ fn reset_hp() !noreturn {
     try boot_journal.check_reset_budget(reset_attempts);
     if (p.USB_DEVICE.CONF0.read().USB_PAD_ENABLE != 1 or p.USB_DEVICE.CONF0.read().PAD_PULL_OVERRIDE != 0)
         return error.UsbDetachedBeforeReset;
+    usb.logger.flush(deadline(150)) catch {
+        // Keep the reset test bounded with no host reading.
+    };
     const cs = microzig.interrupt.enter_critical_section();
     defer cs.leave();
     watchdog.refresh();
