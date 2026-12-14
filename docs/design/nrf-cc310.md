@@ -21,8 +21,10 @@ Planned files are marked (planned).
   point runs in (power, `IMR`, bounded waits, fault reset, exit sequence); the `in_call` flag;
   `Driver(.{ .wait_bound = …, .opcode_wait_bound = … })`, which returns the entry points with other
   wait bounds for test images (`opcode_wait_bound` defaults to `wait_bound`), `hal.cc310` exposing the entry points of `Driver(.{})` (Timing budget);
-  with `cc310_trng`, also `trng_wait_bound`, `trng_start_turns`, `trng_max_discards` and
-  `top_up_budget` (Entropy, Timing model).
+  with `cc310_trng`, also `trng_wait_bound`, `trng_start_turns`, `trng_max_discards`,
+  `trng_step_costs` and `top_up_budget` (Entropy, Timing model). A comptime assert in `Driver`
+  rejects a `top_up_budget` below the opening reservation q + m + C_up + C_start + R, through the
+  predicate `top_up_budget_fits`, which a host test checks at its boundary (Spec rules).
 - `port/nordic/nrf5x/src/hal/cc310/pka.zig` (planned): PKA register map, opcodes, SRAM load and
   read-back, over a comptime `Backend` (the CC_PKA registers on the target, a recording emulator
   on the host).
@@ -33,7 +35,11 @@ Planned files are marked (planned).
 - `port/nordic/nrf5x/src/hal/cc310/trng.zig` (planned): the TRNG under the HAL option `cc310_trng`
   (Entropy): the collection start and harvest that `call` runs, the SP 800-90B health tests, the
   32-byte harvest buffer, `mix`, `health`, and with `.collect` the entry points `top_up` and
-  `xor_fill`. Not referenced, so not analysed, with `.off`.
+  `xor_fill`. Also `StepCosts`, the step constants C_up, C_start, C_turn, C_harvest, C_off, C_exit,
+  C_mix and the margin m of Timing model in whole µs, and its default `step_costs`, which
+  `Driver`'s `trng_step_costs` overrides: provisional values, marked as such, until the calibration
+  pass (Test plan) replaces them with its results; `.collect` is not offered before that. Not
+  referenced, so not analysed, with `.off`.
 - `port/nordic/nrf5x/src/hal.zig`: the HAL option `cc310_trng` (`.off`, `.harvest`, `.collect`;
   default `.off`), beside `cc310_p256`.
 - `port/nordic/nrf5x/src/hal/radio/ble/cc310_job.zig` (planned): `Job` and its own `Unit` enum, the
@@ -89,7 +95,8 @@ Planned files are marked (planned).
   points `top_up` and `xor_fill` have one; P-256 units, the OpenThread hooks and `hash.block` have
   none and read no clock. Before each step a TRNG entry point checks that the step and the
   shutdown it leaves pending fit before the deadline, and starts no step that does not. A started
-  step runs to its end and to that shutdown; no time check guards a single register access.
+  step runs to its end and to that shutdown; no time check sits between the register accesses of
+  one step (a sample-wait turn is a step of its own: one check, then its one `RNG_ISR` read).
   Time spent in preempting handlers is outside the driver's budget.
 - Only the hardware discards a collection: an `RNG_ISR` error bit, or `SAMPLE_CNT` not read back
   within `trng_start_turns` turns. A deadline or a wait cap that ends a sample wait makes the
@@ -99,7 +106,8 @@ Planned files are marked (planned).
 - The CC310 is touched only from the foreground context that runs BLE `service` and OpenThread
   `process`; no ISR enters the driver (debug assert on IPSR).
 - `CC_HOST_RGF.IMR` masks every source; the `CRYPTOCELL` vector (IRQ 42) keeps the default
-  handler. Completion is polled. Every wait is bounded (Timing budget) and, once past its bound,
+  handler. Completion is polled. Every wait is bounded (Timing budget; in a `top_up` or `xor_fill`
+  bracket the power-up wait by C_up, Timing model) and, once past its bound,
   reads its status once more before it gives up, so time spent in a preempting handler cannot turn
   a finished operation into a fault. A wait still not done after that re-read, or a DMA bus error,
   resets the engine in use (and, for HASH, the DIN DMA and its FIFO), runs the exit sequence and
@@ -167,9 +175,9 @@ a constant-time table select and one addition, four doublings between windows, t
 to affine coordinates. The additions and doublings use the same complete formulas (Renes,
 Costello and Batina 2015, Algorithm 4 for addition and Algorithm 6 for doubling, a = −3), issued
 as PKA opcodes: `MODMUL` followed by `AND` with the N-mask (TF-M `cc3xx_pka.c:1315-1334`),
-`MODADD`, `MODSUB`. The conversion uses z⁻¹ = z^(p−2), one `MODEXP` with the public exponent
-p − 2, as TF-M inverts modulo a prime (`cc3xx_pka.c:1421-1433`), or a fixed `MODMUL` chain under
-the inversion fallback below. Coordinates are kept in normal
+`MODADD`, `MODSUB`. The conversion uses z⁻¹ = z^(p−2) by the fixed square-and-multiply chain of
+`MODMUL` and `AND` over the public exponent p − 2 (Inversion, below), not TF-M's single `MODEXP`
+(`cc3xx_pka.c:1421-1433`). Coordinates are kept in normal
 (not Montgomery) form, as 32-bit little-endian words, the PKA's SRAM order.
 
 The table and the accumulator live in RAM in the job, as today. Each unit loads what it needs into
@@ -196,25 +204,27 @@ The units (`cc310_job.Unit`):
 | `table` | one Algorithm 6 doubling (even multiple) or one Algorithm 4 addition (odd multiple), building 2·P to 15·P | 0 (comptime table in flash) | 14 |
 | `add` | CPU select of the window's multiple from the RAM table, then one Algorithm 4 addition | 64 | 64 |
 | `dbl` | one Algorithm 6 doubling | 252 | 252 |
-| `invert` | `MODEXP` z^(p−2); with the inversion fallback, one part of the chain | 1, or the fallback's unit count | same |
+| `invert` | one fixed part of the z^(p−2) `MODMUL` and `AND` chain (Inversion, below) | `invert_units`, a comptime count | same |
 | `encode` | x·z⁻¹ and y·z⁻¹ (two `MODMUL`), read back, big-endian bytes | 1 | 1 |
-| total | | 319 (320 after a rejected candidate), plus short draw steps; the fallback adds its `invert` units less one | 332, plus the same |
+| total | | 318 + `invert_units` (one more after a rejected candidate), plus short draw steps | 331 + `invert_units`, plus the same |
 
 Per-unit bound: the 1 ms target of nrf-ble.md's slice budget, for every kind, as for the software
 job. `selftest_p256` and the BLE gate measure each kind's worst time.
 
-Inversion fallback: the one inversion in `cc310/p256.zig`, which both the BLE `invert` unit and
-the OpenThread `normalize_jac` hook (so also `normalize_jac_many`) call, is one `MODEXP`. Its work
-is set by the public exponent, and no source gives its time. If `cc310_timing` (which can measure
-it past the production bound, Timing budget) reads the whole `invert` unit (loading z, the
-`MODEXP` and the read-back) over the BLE gate's step threshold of 1 ms − 32 µs ([nrf-ble.md](nrf-ble.md),
-Gate thresholds), the inversion becomes the
-square-and-multiply chain over p − 2 that `p256_job` runs (255 squarings and 127 multiplications,
-each a `MODMUL` and `AND`), for both consumers at once: the BLE job splits the chain over a
-comptime number of `invert` units, so the sequence stays the same for every scalar; the OpenThread
-hook runs the whole chain in one call, since Mbed TLS cannot split a hook, and each of its waits is
-one `MODMUL` or `AND`, which every BLE unit already needs well inside the bound. Only the hook's call time grows, which the OT multiplication hold row
-counts.
+Inversion: the one inversion in `cc310/p256.zig`, which both the BLE `invert` unit and the
+OpenThread `normalize_jac` hook (so also `normalize_jac_many`) call, is the square-and-multiply
+chain over p − 2 that `p256_job` runs (255 squarings and 127 multiplications, each a `MODMUL` and
+`AND`). This is the build's only inversion, not a switch. The design first planned one `MODEXP`,
+whose time no source gives, with this chain as the fallback if the whole `MODEXP` `invert` unit
+(loading z, the `MODEXP` and the read-back) read over the BLE gate's step threshold of
+1 ms − 32 µs ([nrf-ble.md](nrf-ble.md), Gate thresholds). `cc310_timing` on the XIAO nRF52840,
+built with the test wait bound so it could measure the unit (Timing budget), read it over that
+threshold, which selected the chain for both consumers (Timing budget, Inversion row). The BLE job
+splits the chain over `invert_units` units, a comptime count that keeps each under the step
+threshold, so the sequence stays the same for every scalar; the OpenThread hook runs the whole
+chain in one call, since Mbed TLS cannot split a hook, and each of its waits is one `MODMUL` or
+`AND`, which every BLE unit already needs well inside the bound. The hook's call time is the
+chain's, which the OT multiplication hold row counts. `MODEXP` is not used.
 
 Before `invert` the job checks the accumulator's z (read back into RAM) for zero with
 `std.crypto.timing_safe.eql`, as `p256_job` calls `rejectIdentity`: the outcome is public (only a
@@ -248,12 +258,12 @@ What the trace cannot show is the PKA's own opcode timing:
 
 - `MODINV` (0x15) is not used. TF-M marks it undocumented in the TRM (`cc3xx_pka.c:93`), and
   nothing published gives its timing; the design assumes (unverified) that its length depends on
-  the operand, as an extended-GCD inversion's does. Inversion is `MODEXP` by the public p − 2, or
-  the fixed `MODMUL` chain over p − 2 under the inversion fallback.
+  the operand, as an extended-GCD inversion's does. Inversion is the fixed `MODMUL` and `AND`
+  chain over the public p − 2 (BLE P-256 on the PKA, Inversion); `MODEXP` is not used either.
 - `PKA_STATUS` ALU flags (`ALU_OUT_ZERO`, `ALU_SIGN_OUT`, `ALU_CARRY`, …) are never read, so no
   branch takes a flag. TF-M's addition branches on `ALU_OUT_ZERO` (`cc3xx_ec_weierstrass.c:561`)
   and on Z = 0; the complete formulas need neither.
-- What remains is whether `MODMUL`, `MODADD`, `MODSUB`, `AND` and `MODEXP` take the same time for
+- What remains is whether `MODMUL`, `MODADD`, `MODSUB` and `AND` take the same time for
   every operand value (a modular add may or may not subtract p; a Barrett reduction may or may not
   correct). Neither the PS nor TF-M says. The CPU sees this through the number of `PKA_DONE`
   polls. Settled on the bench by the `cc310_timing` self-test (no radio stack running, so no MPSL
@@ -415,7 +425,7 @@ Consumers (OpenThread v2026.12.0, Mbed TLS 3.6.8):
 | BLE key-pair `draw` (the 32-byte scalar candidate) | pool `take_whole` | pool bytes, then `trng.mix`: up to 32 harvested bytes XORed in, before the scalar checks | same; the application's `top_up` calls refill the buffer between draws | fewer or no bytes mixed; the draw goes on with pool bytes, as today | `.harvest`: nothing mixed; `.collect`: `CryptoFailed` |
 | BLE `random_fn` (pairing nonces, passkey samples) | pool `take` | same as the draw | same | same | same |
 | SDC `rand_poll` | pool | unchanged | unchanged | — | — |
-| OT `Owner.entropy` via `otPlatEntropyGet`: the CTR_DRBG seed (entropy, then nonce: two `mbedtls_entropy_func` calls, `ctr_drbg.c:469-476`), each reseed after `MBEDTLS_CTR_DRBG_RESEED_INTERVAL` requests (`ctr_drbg.c:632`), each call gathering `MBEDTLS_ENTROPY_MAX_GATHER` bytes from the one source (`entropy.c:203-220`, `crypto_platform_mbedtls.cpp:536-566`). OpenThread's non-crypto PRNG seed does not reach it directly: in FTD and MTD builds, the only ones this tree makes (`modules/openthread/build.zig:195-196`), it comes from `Random::Crypto::Fill`, the CTR_DRBG (`random.cpp:57-59`); `otPlatEntropyGet` seeds it only in builds that are neither (`:61`) | the application's function fills from `hal.rng` or `hal.ble.random_bytes` | the same function then calls `trng.mix(buffer)` | the same function then calls `trng.xor_fill(buffer, deadline)` | `.harvest`: as the draw. `.collect`: `xor_fill` collects until the buffer is covered; at the deadline `error.Timeout`, mapped to `EntropyUnavailable` | `.harvest`: nothing mixed; `.collect`: `error.TrngFailed`, mapped to `EntropyUnavailable`, which OpenThread treats as fatal (`platform.zig:8`, `radio.fail(.entropy)`), as an RNG timeout is today |
+| OT `Owner.entropy` via `otPlatEntropyGet`: the CTR_DRBG seed (entropy, then nonce: two `mbedtls_entropy_func` calls, `ctr_drbg.c:469-476`), each reseed after `MBEDTLS_CTR_DRBG_RESEED_INTERVAL` requests (`ctr_drbg.c:632`), each call gathering `MBEDTLS_ENTROPY_MAX_GATHER` bytes from the one source (`entropy.c:203-220`, `crypto_platform_mbedtls.cpp:536-566`). OpenThread's non-crypto PRNG seed does not reach it directly: in FTD and MTD builds, the only ones this tree makes (`modules/openthread/build.zig:195-196`), it comes from `Random::Crypto::Fill`, the CTR_DRBG (`random.cpp:57-59`); `otPlatEntropyGet` seeds it only in builds that are neither (`:61`) | the application's function fills from `hal.rng` or `hal.ble.random_bytes` | the same function then calls `trng.mix(buffer)` | the same function then calls `trng.xor_fill(buffer, deadline)` | `.harvest`: as the draw. `.collect`: `xor_fill` collects until the buffer is covered; at the deadline `error.Timeout`, a block that never signs on `error.HardwareFault`, and `error.Busy` (unreachable: `f_rng` runs outside every hook), each mapped to `EntropyUnavailable` | `.harvest`: nothing mixed; `.collect`: `error.TrngFailed`, mapped to `EntropyUnavailable`, which OpenThread treats as fatal (`platform.zig:8`, `radio.fail(.entropy)`), as an RNG timeout is today |
 
 `modules/openthread` is unchanged: `Owner.entropy` keeps its type, and the application composes the
 RNG fill with `mix` or `xor_fill`. Where the TRNG is most valuable is the long-lived secret, the
@@ -431,9 +441,11 @@ kind stays in the set only if its limit still holds with the harvest added: a BL
 worst gate step with `.harvest` reads at most 1 ms − 32 µs, and the OT multiplication hold with
 `.harvest` stays under its limit (Timing budget). This is the only place the harvest's cost is
 fitted: at run time a P-256 or HASH bracket reads no clock, and whether it starts a collection
-depends only on its kind, the buffer's fill and the latch (Timing model). The bench build starts
-with all candidate kinds and uses provisional collection parameters so the controller can
-measure each kind before selecting the final set.
+depends only on its kind, the buffer's fill and the latch (Timing model). The selection run starts
+with all candidate kinds and provisional collection parameters, and reports each kind's harvest
+figures with their sample counts; a kind with no ready read-out over the run is excluded, not
+failed. Only the run of the final set is held to the sample rule, and only for the figures its
+kinds can produce (Test plan).
 
 Collection inside a bracket, after `HOST_SIGNATURE`, when the harvest buffer is not full and no
 failure is latched (both public):
@@ -545,13 +557,24 @@ any other.
 - `top_up()`: returns `error.TrngFailed` at once when a failure is latched, and returns at once when
   the buffer is full. Otherwise one bracket with D = the entry reading + `top_up_budget`. A
   collection not ready returns `error.NotReady`; a hardware discard also returns `error.NotReady`,
-  or `error.TrngFailed` if it set the latch; a block that never signs on returns
-  `error.HardwareFault`. The application calls it from its loop, beside `service`, while it wants
-  the buffer full, so a whole `top_up` call is held to the BLE slice like a unit: the default
-  `top_up_budget` is 1 ms − 2 × 32 µs = 936 µs, so that its own work, which ends before D, reads at
-  most the step threshold of 1 ms − 32 µs ([nrf-ble.md](nrf-ble.md), Gate thresholds). Its sample
-  window is what the budget leaves after the fixed steps (Timing model); if the measured
-  collection time exceeds that window, `top_up` never yields, and the throughput row says so.
+  or `error.TrngFailed` if it set the latch; a block that never signs on within C_up returns
+  `error.HardwareFault` (Timing model, 7); `error.Busy` is unreachable from the loop, since no
+  call is open there. The application calls it from its loop, beside `service`, while it wants
+  the buffer full: on `NotReady` it calls again later, on `TrngFailed` it stops (the latch holds
+  until reset, and the BLE draws then fail as in the consumer table), on `HardwareFault` it may
+  call again, and the next call starts with a fresh power-up. A whole `top_up` call is held to the
+  BLE slice like a unit: a gate reading of a call can exceed its true time by one quantum q, so
+  own work plus the preemption P in the call must stay within 1 ms − 2q for the reading to stay at
+  most the step threshold of 1 ms − 32 µs ([nrf-ble.md](nrf-ble.md), Gate thresholds). The default
+  `top_up_budget` is 500 µs, half the slice, as the slice is half the `service` target; it leaves
+  an allowance A_P = 1 ms − 2q − `top_up_budget` = 436 µs for P. A_P is a design choice: MPSL's
+  handler time per connection event is unpublished (unverified), and the beside-BLE run (Test
+  plan) is what tests it. A comptime assert keeps `top_up_budget` at or above the opening
+  reservation (Timing model), so the opening check cannot fail. Its sample window is what the
+  budget leaves after the fixed steps (W_top, Timing model): when a collection's time T_col is at
+  most W_top − C_turn, every call that opens a bracket and is not preempted yields, unless the
+  hardware discards the collection; preemption shortens the window by its length; above that
+  T_col, a call may or may not yield, and the throughput row reports the share that do.
 - `xor_fill(out, deadline)`: returns `error.TrngFailed` when a failure is latched, before or during
   the fill. Its first step is the XOR of harvested bytes into `out`, started only if it fits before
   `deadline`; otherwise it returns `error.Timeout` with `out` unchanged. Then it runs one bracket
@@ -561,7 +584,8 @@ any other.
   rest zeroed and dropped, as in step 3. It returns success once `out` is covered, whatever
   `hal.time` reads by then: the work was started before the deadline (Timing model). When a start
   check fails with `out` not covered it returns `error.Timeout` with a prefix XORed, as
-  `hal.rng.fill` returns a prefix. It blocks the foreground, so in the BLE and Thread image it
+  `hal.rng.fill` returns a prefix; a block that never signs on within C_up returns
+  `error.HardwareFault`, also with the prefix so far. It blocks the foreground, so in the BLE and Thread image it
   counts toward the hold limit (Timing budget). OpenThread reaches it from `f_rng`, which runs
   between hooks, never inside one, so `in_call` is clear; were it not, `Busy` maps to
   `EntropyUnavailable`.
@@ -590,27 +614,30 @@ it; failing a call whose deadline passed during its last step turns finished wor
 The driver therefore splits its work into steps with bounded costs and decides only whether to
 start each one.
 
-1. Steps. Each step's cost is a measured worst with nothing preempting it (constants below). A
-   started step runs to its end, and so does the shutdown it leaves pending; nothing inside a step
-   reads the clock, and no single register access is guarded by a time check.
+1. Steps. Each step's cost is the bench's worst with nothing preempting it, in whole µs (constants
+   below), except C_up, which is a bound the call enforces (7). A started step runs to its end,
+   and so does the shutdown it leaves pending; nothing inside a step reads the clock, and no time
+   check sits between the register accesses of one step. A sample-wait turn is one step: its check,
+   then its one `RNG_ISR` read.
 2. Start check. Only `top_up` and `xor_fill` have a deadline D, a `hal.time` absolute. Before a step
-   S they read `hal.time` once (reading r) and start S only if r + q + c(S) + c(pending) ≤ D, where
-   q = 32 µs is the reading quantum (a reading can fall short of the true time by up to q,
-   [nrf-ble.md](nrf-ble.md), Timing budget) and c(pending) is the shutdown that must still run
-   after S. A step that does not fit is not started, and the call goes to the shutdown already
-   reserved.
+   S they read `hal.time` once (reading r) and start S only if r + q + m + c(S) + c(pending) ≤ D,
+   where q = 32 µs is the reading quantum (a reading can fall short of the true time by up to q,
+   [nrf-ble.md](nrf-ble.md), Timing budget), m is the margin below, and c(pending) is the shutdown
+   that must still run after S. A step that does not fit is not started, and the call goes to the
+   shutdown already reserved.
 3. What the bound says. With P the time spent in preempting handlers after the last start check
    that passed, the call's own work ends before D and the call returns before D + P. Preemption
    before that check does not extend the call: the readings include it, so it shortens the sample
    wait. P is outside the driver's budget and is not bounded by it; `hal.time` and `CYCCNT` both
    count it, so the BLE gate's step readings include it, as they do for every P-256 unit
-   ([nrf-ble.md](nrf-ble.md), Slice budget).
-4. No deadline elsewhere. P-256 units, the OpenThread hooks (`normalize_jac` under the inversion
-   fallback included) and `hash.block` have no deadline and no time check. Their cost is their fixed
-   opcode or DMA sequence: a BLE unit kind is held to the slice by its size, checked on the gate
-   (nrf-ble.md's split rule), and the hooks' time goes into the OT multiplication hold. Their waits
-   keep the hang detector (`wait_bound` and one re-read, Timing budget), which tells a hung engine
-   from a slow one and is never a time budget.
+   ([nrf-ble.md](nrf-ble.md), Slice budget). The bound holds as far as the constants hold: each is
+   a bench worst (Test plan), and m covers only the paths named below.
+4. No deadline elsewhere. P-256 units, the OpenThread hooks (`normalize_jac` with its whole
+   inversion chain included) and `hash.block` have no deadline and no time check. Their cost is
+   their fixed opcode or DMA sequence: a BLE unit kind is held to the slice by its size, checked on
+   the gate (nrf-ble.md's split rule), and the hooks' time goes into the OT multiplication hold.
+   Their waits keep the hang detector (`wait_bound` and one re-read, Timing budget), which tells a
+   hung engine from a slow one and is never a time budget.
 5. Supplemental harvest. In a P-256 or HASH bracket the harvest's cost was fitted at comptime, when
    the bench chose the harvesting kinds (Entropy). At run time the collection starts when the kind
    harvests, the buffer has room and no failure is latched; at the exit, after the operation has
@@ -619,46 +646,76 @@ start each one.
 6. Discards. A start check or `trng_wait_bound` that ends a sample wait leaves the collection not
    ready. Only an `RNG_ISR` error bit or a start read-back miss (counted in turns, step 1 of
    Entropy) is a hardware discard and counts toward `trng_max_discards`.
-7. Faults. Power-up is the one step whose worst differs from its measured cost: a block that never
-   signs on is detected only after `wait_bound` and the re-read. That call returns
-   `error.HardwareFault` and may end up to `wait_bound` (1 ms) after D. Every other path keeps the
-   bound in 3.
+7. Power-up and faults. In a `top_up` or `xor_fill` bracket the `HOST_SIGNATURE` wait's bound is
+   C_up, not `wait_bound`: it gives up when C_up, less its re-read and the `IMR` write, has passed
+   in `CYCCNT` cycles since `ENABLE = 1`, re-reads once, and a block still not signed on is a
+   fault. The fault exit (the exit sequence; no engine and no collection was started) fits inside
+   R, which the opening check reserved, so a power-up that is slow, hung or preempted keeps the
+   bound in 3, and the call returns `error.HardwareFault`. C_up is twice the bench's slowest
+   power-up span, plus the re-read and the `IMR` write (design choice), so a healthy power-up
+   slower than every sample still fits, and only one past twice the slowest faults. The power-up
+   is the only wait in these brackets: the start read-back is a fixed number of turns and the
+   sample wait is start-checked. Without `CYCCNT` the power-up wait ends by loop turns, which
+   bound no time from above, so there the bound in 3 holds only for a power-up within C_up; the
+   board has the counter (`cc310_timing` reads it on the XIAO nRF52840 and fails without it).
 
-One clock: start checks read `hal.time`, the clock of the caller's deadline and of the BLE gate.
-`CYCCNT` stays the hang detector's counter in the waits it already bounds, and nothing else.
+One clock for decisions: start checks read `hal.time`, the clock of the caller's deadline and of
+the BLE gate. `CYCCNT` is the hang detector's counter in the waits it bounds, including the
+power-up bound in 7, and the bench's instrument for the constants below; no start check reads it.
 
-Constants, each the worst over the bench run with no radio stack running, measured from the
-reading that made the start check (Test plan):
+Constants: each is the worst over the bench's calibration pass with no radio stack running (Test
+plan), measured in DWT `CYCCNT` cycles at 64 MHz, since `hal.time`, at q, cannot resolve them,
+from a `CYCCNT` read taken just before the `hal.time` read that made the start check (so the
+reading and its compare are inside the constant) to the step's last access, and rounded up to
+whole µs. `trng.step_costs` holds them (Code map), and the calibration pass fails if a measurement
+exceeds the value held.
 
 | Symbol | Interval it spans |
 | --- | --- |
-| C_up | `ENABLE = 1` through the `HOST_SIGNATURE` read that matches and the `IMR` write |
+| C_up | the bound of 7: `ENABLE = 1` through the `HOST_SIGNATURE` wait at its bound, its re-read and the `IMR` write; set from the bench's slowest span from `ENABLE = 1` to the `HOST_SIGNATURE` read that matches |
 | C_start | `RNG_CLK = 1` through `NOISE_SOURCE = 1`, with the start read-back taken at `trng_start_turns` turns: the measured writes plus `trng_start_turns` times the measured cost of one read-back turn, since the board cannot force a miss |
 | C_turn | one sample-wait turn: a `hal.time` reading, the compare and one `RNG_ISR` read |
 | C_harvest | after a ready turn: six `EHR_DATA` reads, the health tests over 192 bits, and the append (`top_up`) or the XOR of up to 24 bytes into `out` and the append of the rest (`xor_fill`) |
 | C_off | `NOISE_SOURCE = 0`, the `AUTOCORR_ERR` check and, when set, its RNG reset and clock restore, `RNG_ICR`, `RNG_CLK = 0` |
 | C_exit | `ICR`, `ENABLE = 0` |
 | C_mix | `xor_fill`'s first step: the XOR of up to 32 harvested bytes into `out` |
-| C_kind | a P-256 or HASH bracket of one kind, `call` entry to return, with and without the harvest |
+| m | margin, added once to every start check: 8 µs (512 cycles), a design choice, for what the calibration pass cannot sample: C_off's `AUTOCORR_ERR` reset and clock restore (the autocorrelation test is bypassed, so no bench collection sets the bit), C_harvest's latch path, which zeroes the buffer, and instruction-cache refills after a preempting handler has evicted a step's code, which land in the step, not in P. These paths are not measured; that m covers them is unverified |
+| C_kind | a P-256 or HASH bracket of one kind, `call` entry to return, with and without the harvest; no start check uses it |
 
 With R = C_off + C_exit, the shutdown every TRNG step leaves pending:
 
-| Step | Start check: r + q + … ≤ D | If the check fails |
+| Step | Start check: r + q + m + … ≤ D | If the check fails |
 | --- | --- | --- |
 | `xor_fill`'s first XOR | C_mix | `error.Timeout`, `out` unchanged |
-| open a bracket: power-up and the TRNG start | C_up + C_start + R | `xor_fill`: `error.Timeout` with the prefix so far; `top_up` cannot fail it (below) |
+| open a bracket: power-up and the TRNG start | C_up + C_start + R | `xor_fill`: `error.Timeout` with the prefix so far; `top_up`: cannot fail (below) |
 | one sample-wait turn | C_turn + C_harvest + R | no more turns: not ready, then R |
 | read-out after a ready turn, or discard after an error bit | none: the turn's check reserved it | — |
-| shutdown R | none: every check reserved it | — |
+| shutdown R, or the power-up fault exit | none: every check reserved R | — |
+
+`top_up`'s opening check uses the entry reading r₀ that set D = r₀ + `top_up_budget`, so it passes
+exactly when `top_up_budget` ≥ q + m + C_up + C_start + R. Both sides are comptime, so `Driver`
+asserts it through `top_up_budget_fits`, and a budget below the sum, or constants that outgrow
+it, do not compile (Code map, Spec rules).
+
+`top_up`'s sample window. The entry reading r₀ can fall short of the true entry time by up to q,
+so `NOISE_SOURCE = 1` happens by true time r₀ + q + C_up + C_start. A turn whose reading is taken
+at true time t passes for sure when t ≤ D − q − m − C_turn − C_harvest − R. With no preemption,
+the window from `NOISE_SOURCE = 1` to the latest turn sure to pass is therefore at least
+
+W_top = `top_up_budget` − 2q − m − C_up − C_start − C_turn − C_harvest − R,
+
+and the call reads a ready bit when a collection's time T_col ≤ W_top − C_turn (the bit can set
+just after a turn read it). A call with a T_col above that may still yield, when its readings lag
+less than q; nothing is promised for it. Preemption during the window shortens it by its length.
 
 Worst case per entry point:
 
-| Entry point | Deadline | Own work, no preemption, every path but `HardwareFault` | Return, with preemption P | `HardwareFault` path |
+| Entry point | Deadline | Own work, no preemption | Return, with preemption P | `HardwareFault` path |
 | --- | --- | --- | --- | --- |
-| `top_up` | entry reading + `top_up_budget` (936 µs) | under `top_up_budget`. Its sample window, from `NOISE_SOURCE = 1` to the latest turn a start check can pass, is at least W_top = `top_up_budget` − q − C_up − C_start − C_turn − C_harvest − R, and it yields when a collection's time T_col ≤ W_top − C_turn (the ready bit can set just after a turn read it). Its opening check uses the entry reading that set D, and the bench checks `top_up_budget` ≥ q + C_up + C_start + R, so that check always passes | before D + P | up to `wait_bound` (1 ms) more |
+| `top_up` | entry reading + `top_up_budget` (default 500 µs) | under `top_up_budget`; a call that opens a bracket yields when T_col ≤ W_top − C_turn, unless the hardware discards the collection (above) | before D + P | as every other path (7): before D + P |
 | `xor_fill` | the caller's | ends before the deadline; one collection per bracket, each bracket's sample window as long as the deadline leaves | before the deadline + P | same |
 | BLE unit | none | C_kind, with the harvest when the kind harvests; read on the gate at most 1 ms − 32 µs | C_kind + P; the gate's step reading includes P | `wait_bound` per wait that faults, plus the fault reset |
-| OT hook, `hash.block` | none | C_kind; `normalize_jac` under the inversion fallback runs its whole chain, with no ceiling | C_kind + P | same |
+| OT hook, `hash.block` | none | C_kind; `normalize_jac` runs the whole inversion chain, with no ceiling | C_kind + P | same |
 
 ### Phases
 
@@ -679,7 +736,7 @@ Worst case per entry point:
 | `in_call` | `hal.cc310` | — | foreground only |
 | CRYPTOCELL interrupt | none (masked) | — | — |
 | `hal.time` | read by `top_up` and `xor_fill` for their start checks (Timing model), never by a P-256 or HASH bracket | every other reader; the driver never writes it | read only |
-| DWT `CYCCNT` | read by `hal.cc310` for wait bounds through core's `cpu.dwt_cycle_counter` (`core/src/cpus/cortex_m.zig`): `enable()` on entry to `call` (sets `TRCENA` and `CYCCNTENA` if off, leaves them on), then `read()` | debuggers, profilers and `hal.usbd` use the same free-running counter | never written or reset; `enable()` returning `error.CycleCounterUnavailable` (`NOCYCCNT`) makes the waits end by loop turns alone (Timing budget), as `hal.usbd` does (`usbd.zig:280-282`) |
+| DWT `CYCCNT` | read by `hal.cc310` for wait bounds (the power-up bound C_up in a `top_up` or `xor_fill` bracket included), and by the bench self-tests for the step constants (Timing model), through core's `cpu.dwt_cycle_counter` (`core/src/cpus/cortex_m.zig`): `enable()` on entry to `call` (sets `TRCENA` and `CYCCNTENA` if off, leaves them on), then `read()` | debuggers, profilers and `hal.usbd` use the same free-running counter | never written or reset; `enable()` returning `error.CycleCounterUnavailable` (`NOCYCCNT`) makes the waits end by loop turns alone (Timing budget), as `hal.usbd` does (`usbd.zig:280-282`); the TRNG power-up bound then holds only for a power-up within C_up (Timing model, 7) |
 | RAM staging block (64 bytes) | `hal.cc310.hash`, inside one `call` | — | foreground only |
 | ECB | MPSL in BLE images, `hal.ecb` otherwise | unchanged | — |
 | RNG peripheral | BLE entropy pool (`entropy.zig`), or `hal.rng` | unchanged: the SDC reaches it only through `rand_poll`; MPSL does not reserve it (`mpsl.rst`) | — |
@@ -709,8 +766,8 @@ collection in progress.
 | `SAMPLE_CNT` not read back within `trng_start_turns` | — | — | — | — | — | no collection: a hardware discard, as CRNGT; the bracket's own operation goes on; not a wait past its bound, never a Fault | — |
 | `RNG_ISR.DMA_DONE_INT` | — | — | — | — | — | cannot set: the RNG DMA is not used | `RNG_ICR` |
 | no `EHR_VALID_INT` at a P-256 or HASH bracket's exit | — | — | — | — | — | not ready: dropped and counted, no wait | — |
-| a wait passes its bound (cycles, or loop turns) | — | (`HOST_SIGNATURE`) re-read once: done → go on; not done → Fault | re-read `PKA_DONE` or `PKA_PIPE` once: done → go on; not done → Fault | re-read `MEM_TO_DIN_INT`, `AHB_ERR_INT` and `HASH_BUSY` once: done → go on; `AHB_ERR` or not done → Fault | `PKA_DONE` after `PKA_SW_RESET`, re-read once: not done → skip to the exit sequence | not this row: the sample wait in `top_up` and `xor_fill` has no hang bound and no re-read (next rows). The start read-back is not a bounded wait (its own row) | — |
-| a start check fails (`top_up`, `xor_fill` only; Timing model) | the opening check: no bracket is opened; `xor_fill` returns `error.Timeout` (`top_up`'s cannot fail) | — (P-256 and HASH brackets make no start check) | — | — | — | the sample wait ends: not ready, counted as not ready, never a discard, never a Fault; then the shutdown; `top_up` returns `error.NotReady`, `xor_fill` goes on to its next opening check | — |
+| a wait passes its bound (cycles, or loop turns) | — | (`HOST_SIGNATURE`; in a `top_up` or `xor_fill` bracket its bound is C_up, Timing model) re-read once: done → go on; not done → Fault | re-read `PKA_DONE` or `PKA_PIPE` once: done → go on; not done → Fault | re-read `MEM_TO_DIN_INT`, `AHB_ERR_INT` and `HASH_BUSY` once: done → go on; `AHB_ERR` or not done → Fault | `PKA_DONE` after `PKA_SW_RESET`, re-read once: not done → skip to the exit sequence | not this row: the sample wait in `top_up` and `xor_fill` has no hang bound and no re-read (next rows). The start read-back is not a bounded wait (its own row) | — |
+| a start check fails (`top_up`, `xor_fill` only; Timing model) | the opening check: no bracket is opened; `xor_fill` returns `error.Timeout` (`top_up`'s cannot fail: `Driver`'s comptime assert, Timing model) | — (P-256 and HASH brackets make no start check) | — | — | — | the sample wait ends: not ready, counted as not ready, never a discard, never a Fault; then the shutdown; `top_up` returns `error.NotReady`, `xor_fill` goes on to its next opening check | — |
 | `trng_wait_bound` turns pass in a sample wait | — | — | — | — | — | as a failed start check: not ready, then the shutdown; `xor_fill` goes on to the next bracket while a start check passes | — |
 | a preempting handler runs | — | the current step is delayed and runs to its end; no check is made; a wait's re-read keeps a finished operation from becoming a Fault | same | same | same | the current step (the start read-back included) is delayed and runs to its end; the next start check sees the time and may end the sample wait: not ready, never a discard | — |
 | CRYPTOCELL interrupt | masked | masked | masked | masked | masked | masked (`RNG_IMR` all masked as well) | — |
@@ -738,8 +795,8 @@ error, nor empty a FIFO holding part of the failed block.
 | `add_mixed` | same | run (same) | `Busy` | `Busy` | `Busy` | `Busy` | `Busy` |
 | `normalize_jac` (also once per point for `normalize_jac_many`) | same | run (same) | `Busy` | `Busy` | `Busy` | `Busy` | `Busy` |
 | `hash.block` | `mbedtls_internal_sha256_process` | run (same) | `Busy` | `Busy` | `Busy` | `Busy` | `Busy` |
-| `trng.top_up` (`.collect`) | the application's loop | run: one bracket with D = entry + `top_up_budget`, start-checked steps, own work ending before D (Timing model); returns at once when the buffer is full, `TrngFailed` when a failure is latched | `Busy` | `Busy` | `Busy` | `Busy` | `Busy` |
-| `trng.xor_fill` (`.collect`) | the application's `Owner.entropy`, from `otPlatEntropyGet` (the Mbed TLS entropy poll for the CTR_DRBG) | run: the first XOR if it fits, then one bracket per collection while `out` is not covered and the opening check passes; success once covered, `Timeout` when a check fails first, `TrngFailed` when latched | `Busy` | `Busy` | `Busy` | `Busy` | `Busy` |
+| `trng.top_up` (`.collect`) | the application's loop | run: one bracket with D = entry + `top_up_budget`, start-checked steps, own work ending before D (Timing model); returns success with a harvest, or at once when the buffer is full; `NotReady` (not ready, or a hardware discard), `TrngFailed` when a failure is latched or this collection latched one, `HardwareFault` when power-up passes C_up (Entropy, `.collect` entry points) | `Busy` | `Busy` | `Busy` | `Busy` | `Busy` |
+| `trng.xor_fill` (`.collect`) | the application's `Owner.entropy`, from `otPlatEntropyGet` (the Mbed TLS entropy poll for the CTR_DRBG) | run: the first XOR if it fits, then one bracket per collection while `out` is not covered and the opening check passes; success once covered, `Timeout` when a check fails first, `TrngFailed` when latched, `HardwareFault` when power-up passes C_up | `Busy` | `Busy` | `Busy` | `Busy` | `Busy` |
 | `trng.mix` | `crypto.zig` draws; the application's `Owner.entropy` | run (RAM only, no `call`) | run | run | run | run | run |
 | `trng.health` | the application, the self-test | run (RAM only) | run | run | run | run | run |
 | `grp_capable`, `ecp_init`, `ecp_free` (glue) | Mbed TLS | run (no hardware) | run | run | run | run | run |
@@ -750,22 +807,23 @@ error, nor empty a FIFO holding part of the failed block.
 | --- | --- | --- | --- |
 | CPU clock | 64 MHz | nRF52840 PS, CPU, Electrical specification (CPU performance) | wait bounds in DWT cycles |
 | BLE unit, every kind | target 1 ms | [nrf-ble.md](nrf-ble.md), Slice budget | unit sizes; `selftest_p256` and the BLE gate report each kind's worst |
-| Any single wait (`HOST_SIGNATURE`, `PKA_DONE`, `PKA_PIPE`, `MEM_TO_DIN_INT`, `HASH_BUSY`, the PKA reset) | `Driver(.{}).wait_bound` = 64 000: the wait gives up when 64 000 `CYCCNT` cycles (1 ms) have passed or after 64 000 loop turns, whichever comes first, then re-reads its status once (Invariants). A turn is a volatile load, a compare and a branch, so no fewer than three cycles (`usbd.zig:84-92` reasons the same way), and the turn bound alone, used when `CYCCNT` is unavailable, is never under 1 ms | derived: no wait may outlast the unit it is part of; the measured worst opcode and power-up times are recorded beside it. `CYCCNT` also counts time spent in preempting handlers (MPSL, USB; nrf-ble.md's gate figures include it), so the bound is a hang detector, not a timing check; the re-read keeps a preempted wait whose operation finished from becoming a Fault. The TRNG sample wait is not one of these waits (Timing model) | Fault |
-| Wait bound in test images | `cc310_timing`: `Driver(.{ .wait_bound = 64_000_000 })`, 1 s, so an opcode over 1 ms (such as a slow `MODEXP`) is measured, not faulted; the forced-fault test: `.opcode_wait_bound = 0`, which applies to the opcode waits (`PKA_DONE`, `PKA_PIPE`, `MEM_TO_DIN_INT`, `HASH_BUSY`) only, while the power-up and reset waits keep `wait_bound`, so the fault the test sees is the opcode wait's | design choice | `cc310_timing`; the fault test in the test plan |
-| OT hook call (`double_jac`, `add_mixed`, `normalize_jac`, `hash.block`) | target 1 ms each, measured; `normalize_jac` longer with the inversion fallback (BLE P-256 on the PKA). No ceiling is enforced at run time on any of them (Timing model) | same derivation | per-call time in the `cc310_timing` self-test; the OT multiplication hold |
+| Any single wait (`HOST_SIGNATURE`, `PKA_DONE`, `PKA_PIPE`, `MEM_TO_DIN_INT`, `HASH_BUSY`, the PKA reset) | `Driver(.{}).wait_bound` = 64 000, except the `HOST_SIGNATURE` wait of a `top_up` or `xor_fill` bracket, whose bound is C_up (Timing model, 7): the wait gives up when 64 000 `CYCCNT` cycles (1 ms) have passed or after 64 000 loop turns, whichever comes first, then re-reads its status once (Invariants). A turn is a volatile load, a compare and a branch, so no fewer than three cycles (`usbd.zig:84-92` reasons the same way), and the turn bound alone, used when `CYCCNT` is unavailable, is never under 1 ms | derived: no wait may outlast the unit it is part of; the measured worst opcode and power-up times are recorded beside it. `CYCCNT` also counts time spent in preempting handlers (MPSL, USB; nrf-ble.md's gate figures include it), so the bound is a hang detector, not a timing check; the re-read keeps a preempted wait whose operation finished from becoming a Fault. The TRNG sample wait is not one of these waits (Timing model) | Fault |
+| Wait bound in test images | `cc310_timing`: `Driver(.{ .wait_bound = 64_000_000 })`, 1 s, so an operation over 1 ms (the `MODEXP` inversion the design first planned, a `normalize_jac` call) is measured, not faulted; the forced-fault test: `.opcode_wait_bound = 0`, which applies to the opcode waits (`PKA_DONE`, `PKA_PIPE`, `MEM_TO_DIN_INT`, `HASH_BUSY`) only, while the power-up and reset waits keep `wait_bound`, so the fault the test sees is the opcode wait's | design choice | `cc310_timing`; the fault test in the test plan |
+| OT hook call (`double_jac`, `add_mixed`, `normalize_jac`, `hash.block`) | target 1 ms each, measured; `normalize_jac` longer, since it runs the whole inversion chain (BLE P-256 on the PKA, Inversion). No ceiling is enforced at run time on any of them (Timing model) | same derivation | per-call time in the `cc310_timing` self-test; the OT multiplication hold |
+| Inversion method | the `MODMUL` and `AND` square-and-multiply chain over p − 2, for the BLE `invert` units and the `normalize_jac` hook; `MODEXP` not used. Decided by `cc310_timing` on the XIAO nRF52840: the whole `MODEXP` `invert` unit read over the BLE gate's step threshold of 1 ms − 32 µs | `cc310_timing` self-test, the deciding measurement; the threshold from [nrf-ble.md](nrf-ble.md), Gate thresholds | BLE P-256 on the PKA (Inversion); `invert_units` |
 | OT multiplication hold (one `mbedtls_ecp_mul` or `_muladd`) | the per-operation double, add and normalize hook counts reported by `cc310_kat` times the measured per-hook time, plus Mbed TLS's software between hooks | derivation; measured on the board | the coexistence pass criterion below |
 | Longest foreground hold in the BLE and Thread image during an EC-JPAKE join | below 200 ms | design reading of `mpsl.h`'s "a few hundred ms", the hard limit [nrf-ble.md](nrf-ble.md) takes (Latency target); software today holds seconds ([openthread.md](openthread.md) timing row) | test plan; over the limit → decision 7 |
-| `ENABLE` power-up to the first register access | measured (`HOST_SIGNATURE` poll count) | the PS CRYPTOCELL chapter gives no figure | the first wait's bound |
+| `ENABLE` power-up to the first register access | measured (`HOST_SIGNATURE` poll count, and the span in `CYCCNT` cycles) | the PS CRYPTOCELL chapter gives no figure | the first wait's bound; C_up, twice the slowest span (Timing model, 7) |
 | SHA-256 block | faster than software including power-up and the staging copy, or decision 3 leaves it off | to be measured | decision 3 |
 | TRNG start read-back | at most `trng_start_turns` = 8 turns (two register writes and a read each); the turns taken are measured. Not a wait past a bound: a miss drops the collection, never the operation. One step: never cut short by a time check, so a miss is the hardware's | design choice over the 4-cycle `RNG_SW_RESET` (SVD); `cc310_trng` self-test | Harvest cost inside a bracket; hardware discards |
 | TRNG collection (192 bits) | to be measured per `ROSC_LEN` and `SAMPLE_CNT` over the bench sweep; at least 192 × `SAMPLE_CNT` CPU cycles if each sample gives one raw bit (unverified) | `cc310_trng` self-test; SVD `SAMPLE_CNT`; the PS gives no figure | the choice of `ROSC_LEN` and `SAMPLE_CNT`; the harvesting kinds; `trng_wait_bound` |
 | TRNG hardware-discard rate | to be measured per parameter set over the sweep: the share of collections discarded by CRNGT, the other hardware bits or a start miss, and whether `WATCHDOG_INT` ever sets with `RNG_WATCHDOG_VAL` at 0 | `cc310_trng` self-test | `trng_max_discards` (Health tests) |
-| TRNG throughput | to be filled from the bench: bytes per second of `xor_fill` with the chosen parameters, with and without the startup test, and the share of each bracket kind's brackets that harvest under `.harvest` | `cc310_trng` self-test | `.collect`'s powered time per byte; whether `top_up` can yield (T_col ≤ W_top − C_turn, Timing model); the OT entropy deadline the application passes |
-| Harvest cost inside a bracket | per bracket kind, three figures with their sample counts: C_start, the exit read-out when ready (`RNG_ISR` read and C_harvest), the exit when not ready (`RNG_ISR` read); plus C_off. Every BLE unit kind in the harvesting set stays under the step threshold of 1 ms − 32 µs | `cc310_timing` with `.harvest` (Test plan) | the harvesting set, chosen at comptime (Entropy) |
-| TRNG step constants | C_up, C_start, C_turn, C_harvest, C_off, C_exit, C_mix (Timing model): each the worst over the bench run with no radio stack running, from the reading that made the start check | `cc310_trng` self-test, calibration pass | the start checks; W_top; the check `top_up_budget` ≥ q + C_up + C_start + R |
+| TRNG throughput | to be filled from the bench: bytes per second of `xor_fill` with the chosen parameters, with and without the startup test, and the share of each bracket kind's brackets that harvest under `.harvest` | `cc310_trng` self-test | `.collect`'s powered time per byte; whether every unpreempted `top_up` yields (T_col ≤ W_top − C_turn, Timing model), and the share of `top_up` calls that yield; the OT entropy deadline the application passes |
+| Harvest cost inside a bracket | per bracket kind, three figures with their sample counts: C_start, the exit read-out when ready (`RNG_ISR` read and C_harvest), the exit when not ready (`RNG_ISR` read); plus C_off. A kind whose brackets are all shorter than a collection has no ready read-out and is excluded from the set; a kind whose brackets all outlast the slowest collection has no not-ready exit, which is the `RNG_ISR` read the ready exit starts with, so its ready figure bounds it. Every BLE unit kind in the harvesting set stays under the step threshold of 1 ms − 32 µs | `cc310_timing` with `.harvest` (Test plan) | the harvesting set, chosen at comptime (Entropy) |
+| TRNG step constants | C_up, C_start, C_turn, C_harvest, C_off, C_exit, C_mix (Timing model): each the worst over the calibration pass with no radio stack running, in DWT `CYCCNT` cycles at 64 MHz from a `CYCCNT` read just before the `hal.time` read that made the start check, rounded up to whole µs; C_up is twice the slowest power-up span plus its re-read and `IMR` write. Margin m = 8 µs, a design choice for the paths the bench cannot sample (Timing model); that it covers them is unverified. Held in `trng.step_costs`, provisional until the calibration pass | `cc310_trng` self-test, calibration pass; m: design choice | the start checks; W_top; `Driver`'s comptime assert `top_up_budget` ≥ q + m + C_up + C_start + R |
 | Preemption P | outside the driver's budget and not bounded by it: MPSL's handler time per connection event is unpublished (unverified, [nrf-ble.md](nrf-ble.md)). A call returns before D + P, P being the handler time after its last passing start check | Timing model | stated; the gate's readings include it |
 | `trng_wait_bound` | turns per sample wait: covers the sweep's slowest valid collection at the chosen parameters, so it only ends a wait whose clock has stopped | `cc310_trng` sweep | the sample wait |
-| `top_up` call | own work under `top_up_budget` = 1 ms − 2 × 32 µs = 936 µs, so it reads at most the step threshold of 1 ms − 32 µs; returns before D + P; yields when T_col ≤ W_top − C_turn (Timing model) | derivation from the slice budget and gate thresholds ([nrf-ble.md](nrf-ble.md)) and the constants row | BLE slice budget: its gate reading, P included, is checked as a unit's is; a reading over the threshold lowers `top_up_budget` by the excess |
+| `top_up` call | own work under `top_up_budget`, default 500 µs, half the slice; returns before D + P; every unpreempted call that opens a bracket yields when T_col ≤ W_top − C_turn (Timing model). A gate reading can exceed the true time by q, so the reading stays at most the step threshold of 1 ms − 32 µs while own work plus P stays within 1 ms − 2q: the default leaves a preemption allowance A_P = 1 ms − 2q − `top_up_budget` = 436 µs | derivation from the slice budget and gate thresholds ([nrf-ble.md](nrf-ble.md)) and the constants row; A_P is a design choice, since MPSL's handler time per connection event is unpublished (unverified) | BLE slice budget: its gate reading, P included, is checked as a unit's is, in the beside-BLE run. A reading over the threshold fails that run and goes to David with the reading and the call's path; `top_up_budget` changes only by a decision recorded here, never by subtracting one run's excess |
 | `xor_fill` call | own work ends before the caller's deadline; returns before the deadline + P (Timing model); the throughput row gives the time a request takes | derivation from the throughput row | the hold limit of the BLE and Thread image (above) |
 | Opcode timing, per opcode used on secret data | |t| < 4.5 between fixed and random operands | dudect (Reparaz, Balasch, Verbauwhede 2017) | Constant time |
 | Flash | the driver's own code; with the BLE backend, the software P-256 tables become dead and drop out | measured by size diff against the opt-out image | — |
@@ -800,9 +858,11 @@ error, nor empty a FIFO holding part of the failed block.
 | `EHR_DATA` read only after `EHR_VALID_INT`, with no error bit | SVD `RNG_ISR`, `TRNG_VALID` | harvest | host: emulator with ready, not ready and each error bit |
 | CRNGT active; von Neumann and autocorrelation bypassed; `AUTOCORR_ERR` cleared only by an RNG reset | TF-M SP 800-90B mode (`cc3xx_noise_source.c:416-420`); SVD `TRNG_DEBUG`, `RNG_ICR` | collection start | host: register trace |
 | Startup test before first use; repetition count and adaptive proportion tests on every collected bit, cutoffs from α = 2⁻⁴⁰ and H = 0.5 | NIST SP 800-90B §4.3, §4.4.1, §4.4.2; TF-M `cc3xx_entropy.c` | `trng.zig` | host: `cc310 trng: health tests fire at their cutoffs` (runs one bit short of and at each cutoff, windows at both thresholds, the cutoffs recomputed from the formulas), and `cc310 trng: no byte is used before startup or after a failure`; board: raw samples through the SP 800-90B assessment tool estimate at least H |
-| A deadline is start-by: a step starts only if r + q + c(step) + c(pending shutdown) ≤ D; a started step and its shutdown run to their end; only `top_up` and `xor_fill` check | this design (Timing model); DRIVER_DESIGN §5 | `top_up`, `xor_fill`, the bracket they share | host: `cc310 trng: start checks bound own work`, over an emulator whose clock advances by a per-access cost and by preemption injected at each access in turn: with none injected, the last register write of every call comes before D; with preemption injected after the last passing check, the call's result is the same as without it (success stays success) and it returns by D + P; after a failed check the only accesses are the reserved shutdown |
-| `xor_fill` succeeds once `out` is covered, whatever the clock reads by then; with the first XOR not fitting it returns `Timeout` and leaves `out` unchanged | this design (Timing model, Entropy) | `xor_fill` | host: a request covered by the buffer with the clock past D − q − C_mix returns `Timeout`, `out` unchanged and the buffer kept; preemption injected during the last read-out still returns success |
-| P-256 and HASH brackets read no clock and fail on no deadline; the harvest cannot fail or alter their operation | this design (Timing model, Invariants) | `call`, `trng.zig` harvest | host: the emulator clock jumps by more than 1 ms at every access of a BLE unit, each hook (`normalize_jac` under the inversion fallback included) and `hash.block`, with `.off` and with `.harvest` and the TRNG ready, not ready and raising each error bit: every result is correct, no `HardwareFault`, and `hash.block`'s state equals the software compression's |
+| A deadline is start-by: a step starts only if r + q + m + c(step) + c(pending shutdown) ≤ D; a started step and its shutdown run to their end; only `top_up` and `xor_fill` check | this design (Timing model); DRIVER_DESIGN §5 | `top_up`, `xor_fill`, the bracket they share | host: `cc310 trng: start checks bound own work`, over an emulator whose clock advances by a per-access cost and by preemption injected at each access in turn: with none injected, the last register write of every call comes before D; with preemption injected after the last passing check, the call's result is the same as without it (success stays success) and it returns by D + P; after a failed check the only accesses are the reserved shutdown |
+| `top_up` is rejected at comptime when `top_up_budget` < q + m + C_up + C_start + R, so its opening check cannot fail | DRIVER_DESIGN §5 (reject arguments the budget cannot serve); this design (Timing model) | `Driver`'s comptime assert through `top_up_budget_fits` | host: `cc310 trng: top_up_budget_fits at its boundary` (the predicate holds at the sum and fails one µs below it, for the default `step_costs` and for a test set), and a `top_up` built at the sum passes its opening check with the entry reading at its worst lag |
+| In a `top_up` or `xor_fill` bracket the power-up wait ends within C_up; a block that does not sign on is a fault that keeps the bound | this design (Timing model, 7) | `call`'s power-up wait in TRNG brackets | host: `cc310 trng: power-up is bounded by C_up`: the emulator matches `HOST_SIGNATURE` just before the bound and between the bound and the re-read (both succeed), or never (`HardwareFault`, the exit sequence written, the last access before D); with `CYCCNT` unavailable the wait ends by turns |
+| `xor_fill` succeeds once `out` is covered, whatever the clock reads by then; with the first XOR not fitting it returns `Timeout` and leaves `out` unchanged | this design (Timing model, Entropy) | `xor_fill` | host: a request covered by the buffer with the clock past D − q − m − C_mix returns `Timeout`, `out` unchanged and the buffer kept; preemption injected during the last read-out still returns success |
+| P-256 and HASH brackets read no clock and fail on no deadline; the harvest cannot fail or alter their operation | this design (Timing model, Invariants) | `call`, `trng.zig` harvest | host: the emulator's `hal.time` jumps by more than 1 ms at every access (its `CYCCNT` advances by the per-access cost only, so the hang detector sees no hang) of a BLE unit, each hook (`normalize_jac` with its whole inversion chain included) and `hash.block`, with `.off` and with `.harvest` and the TRNG ready, not ready and raising each error bit: every result is correct, no `HardwareFault`, and `hash.block`'s state equals the software compression's |
 | No secret-dependent branch in the harvest or the health tests | this design (Entropy, Constant time) | `trng.zig` | host: the trace tests run with the emulator's TRNG on fixed ready patterns; board: `cc310_timing` with `.harvest` |
 
 ## Same bytes
@@ -834,10 +894,24 @@ Rules every bench self-test below follows, so that a figure means what its row s
 
 - Interval. Every reported figure names the first and last event it spans and the workload it ran
   under, and prints its sample count beside it. A figure with no samples fails the test, never
-  passes it: a check that measured nothing is not a pass.
+  passes it: a check that measured nothing is not a pass. The rule holds for the figures the run's
+  configuration can produce; a figure it cannot produce (a ready read-out for a kind whose brackets
+  are all shorter than a collection, a not-ready exit for one whose brackets all outlast the
+  slowest collection) is printed as such with its sample count and the reason, and the test's row
+  says which figures a run is held to.
+- Results reach the host. Every self-test image waits for the host to open its USB serial port
+  (DTR set) before it runs or prints, so no result is printed into a closed port; a run whose host
+  side closes and reopens the port gets the summary printed again. On the first bench run,
+  `cc310_kat` results printed before the host opened the port were lost.
+- Failure detail. A check that fails prints what it observed, the limit or expected value it
+  compared with, and which comparison failed (for a call, the error it returned and the step it
+  was in); a bare FAIL is a defect of the test. The first bench run's `cc310_fault` follow-up
+  check failed with no detail.
 - Own cost against wall time. A constant of Timing model is measured with no radio stack running,
-  so no handler preempts it; a check that includes preemption (the BLE gate, `top_up` beside BLE)
-  reads `hal.time` around the whole call, as the gate does, and says so.
+  so no handler preempts it, in DWT `CYCCNT` cycles at 64 MHz from a `CYCCNT` read just before the
+  `hal.time` read that made its start check (Timing model, Constants): `hal.time`, with its 32 µs
+  quantum, cannot resolve them. A check that includes preemption (the BLE gate, `top_up` beside
+  BLE) reads `hal.time` around the whole call, as the gate does, and says so.
 - Counters per interval. A counter reported for an interval (BLE activity, harvest counts) is read
   and cleared once at the interval's start and read once at its end, by the one reader; a figure is
   never the difference of two clearing reads, nor of reads taken over other intervals.
@@ -862,6 +936,13 @@ The tests:
   from flash and from RAM); P-256 point multiply and ECDH (NIST CAVP ECC CDH, P-256); ECDSA sign and
   verify (RFC 6979 A.2.5, CAVP SigVer); the Bluetooth Core Vol 3 Part H P-256 sample data through
   the SMP provider; `mbedtls_ecp_self_test` and `mbedtls_ecjpake_self_test` with the hooks on.
+  On the first bench run, with the `MODEXP` inversion, the point-arithmetic checks failed while
+  the SHA-256 consumers passed, and the image reported no `normalize_jac` call. Hypothesis
+  (unverified): the `MODEXP` wait outlasts the production `wait_bound`, so every normalization
+  faulted and Mbed TLS got `HW_ACCEL_FAILED`. The rerun under the `MODMUL` chain must confirm it:
+  it prints each hook's call and fault counts, passes only with `normalize_jac` calls counted and
+  no hook fault, and, if a point-arithmetic check still fails, prints the first failing hook call
+  and its error, and the cause stays open.
 - Hardware against software (rules above): one image runs each operation both ways on random
   inputs from the entropy pool, compares the bytes, and reports DWT cycle counts for SHA-256
   compression, HMAC and HKDF, ECDH, point multiplication, muladd, and ECDSA signing and
@@ -869,14 +950,22 @@ The tests:
   are rejected on both paths. The KAT image also counts the point hooks inside one `ecp_mul` and
   one `ecp_muladd` (the OT multiplication hold row).
 - `cc310_timing` (built with the 1 s test bound, Timing budget): the opcode t-tests and per-unit
-  timing of Constant time, and the time of the whole `invert` unit (load z, `MODEXP` z^(p−2),
-  read-back), which decides the inversion fallback. It passes when every opcode used on secret data stays under the threshold, every BLE
-  unit kind stays under the BLE gate's step threshold of 1 ms − 32 µs, and every hook call stays under 1 ms, except `normalize_jac` under the
-  inversion fallback, whose time goes into the OT multiplication hold.
+  timing of Constant time, every `invert` unit of the `MODMUL` chain among them. Its measurement of
+  the whole `MODEXP` `invert` unit (load z, `MODEXP` z^(p−2), read-back) decided the inversion
+  method on the XIAO nRF52840 (Timing budget, Inversion method), and the test no longer runs it.
+  It passes when every opcode used on secret data stays under the threshold, every BLE unit kind
+  stays under the BLE gate's step threshold of 1 ms − 32 µs, and every hook call stays under
+  1 ms, except `normalize_jac`, which runs the whole chain and whose time goes into the OT
+  multiplication hold.
 - `ENABLE` reads 0 after every operation; a forced wait-bound failure (`.opcode_wait_bound = 0`, on
-  the longest opcode the build uses: `MODEXP`, or a `MODMUL` with the inversion fallback; the test fails if the call does not fault, since the re-read could find a
-  short opcode done) leaves the block off, and the next operation, run through `hal.cc310` with the
-  production bounds, is correct. The `AHB_ERR` path is
+  a `MODMUL`, the longest opcode the build uses; the test fails if the call does not fault, since
+  the re-read could find the opcode done: an interrupt between the opcode's start and the re-read
+  can let it finish, which gives a spurious failure, never a false pass) leaves the block off, and
+  the next operation, run through `hal.cc310` with the production bounds, is correct; that check
+  prints the operation, its error or the bytes it got against the expected ones. On the first bench
+  run that follow-up failed while the fault itself was seen. Hypothesis (unverified): the forced
+  fault hit a `MODEXP` that outlasts the bound of the `PKA_SW_RESET` wait. The `MODMUL` chain removes that case; the rerun, with the failure detail
+  above, settles it. The `AHB_ERR` path is
   tested on the host emulator (Spec rules) only: neither the SVD nor TF-M says whether a DMA read
   from outside SRAM (flash, say) raises `AHB_ERR_INT`, so a board test built on that premise would
   rest on an unverified assumption.
@@ -898,21 +987,30 @@ The tests:
   slowest valid T_col sets `trng_wait_bound`. Raw collections (no health test, no XOR) are written
   out over USB serial and run through NIST's SP 800-90B entropy assessment tool (non-IID track);
   pass: its min-entropy estimate is at least the H the cutoffs assume.
-- TRNG calibration, same image, chosen parameters, no radio stack: the constants C_up, C_start,
-  C_turn, C_harvest, C_off, C_exit and C_mix of Timing model, each over its named interval, from
-  `xor_fill` calls whose deadline is long enough for every bracket to reach a ready read-out; it
-  fails if any constant has no sample, and checks `top_up_budget` ≥ q + C_up + C_start + R. It then
-  reports W_top and whether T_col ≤ W_top − C_turn, the startup test's time, and the throughput of
-  `xor_fill` (bytes per second, with and without the startup test).
+- TRNG calibration, same image, chosen parameters, no radio stack: the constants C_start, C_turn,
+  C_harvest, C_off, C_exit and C_mix of Timing model and the power-up span C_up is set from, each
+  over its named interval, in `CYCCNT` cycles from the deciding `hal.time` read (rules above), from
+  `xor_fill` calls whose deadline is long enough for every bracket to reach a ready read-out. It
+  fails if any constant has no sample or exceeds the value `trng.step_costs` holds, and prints the
+  values to put there; the comptime assert then checks `top_up_budget` ≥ q + m + C_up + C_start + R
+  in every build. It then reports W_top and whether T_col ≤ W_top − C_turn, the startup test's
+  time, and the throughput of `xor_fill` (bytes per second, with and without the startup test).
 - TRNG beside BLE, image `_ble`: a central connected to `CC310 TRNG` with link traffic through the
   whole pass; BLE activity counted over exactly the pass (counter rule above), and the pass fails
   if it counted none. Every `top_up` call's `hal.time` reading, P included, is at most
-  1 ms − 32 µs. When the calibration says T_col ≤ W_top − C_turn, the pass also fails unless some
-  `top_up` returned a harvest, since then the long path was not exercised. `ENABLE` reads 0 after
+  1 ms − 32 µs: with the default `top_up_budget` this tests the preemption allowance A_P (Timing
+  budget, `top_up` call), and a reading over it fails the run, printing the reading, the call's
+  path (harvest, not ready, discard) and its result. When the calibration says
+  T_col ≤ W_top − C_turn, the pass also fails unless some `top_up` returned a harvest, since then
+  the long path was not exercised. It reports the share of `top_up` calls that harvested. `ENABLE` reads 0 after
   every `top_up` and `xor_fill`, and `health()` shows no latch over the run.
-- Harvest cost and yield under `.harvest`: `cc310_timing` reports, per bracket kind, C_kind with and
-  without the harvest and the harvest's three parts (Timing budget, Harvest cost), and fails when a
-  kind in the harvesting set has no ready read-out measured; `selftest_p256`, the BLE gate and the
+- Harvest cost and yield under `.harvest`, in two runs. The selection run builds with every
+  candidate kind and reports, per kind, C_kind with and without the harvest and the harvest's three
+  parts with their sample counts (Timing budget, Harvest cost); it fails on no missing figure, and
+  a kind with no ready read-out is excluded from the set. The final set's run is held to the
+  Interval rule for C_start and the ready read-out of every kind in the set, and fails when one
+  has no sample; a kind's not-ready exit is reported with its count, which may be none, as the
+  Harvest cost row explains; `selftest_p256`, the BLE gate and the
   OpenThread KAT report yield per kind (rules above). The results choose the harvesting set and fill
   the TRNG rows of Timing budget, and Evidence records them, as David asked.
 - TRNG failure handling on the board, two images, since one image has one `cc310_trng` value: each
@@ -952,7 +1050,7 @@ FIPS 186-3 collection, as carried in Go's ECDSA tests.
 | --- | --- | --- | --- | --- |
 | nrfxlib `crypto/` (`nrf_cc310_platform`, `_mbedcrypto`, `_bl`) | Nordic 5-Clause; clause 5 forbids disassembly | the vendor driver | ABI facts from `nm` and build attributes only | see the route table |
 | Zephyr `entropy_cc3xx` and `nrf_security` (sdk-nrf) | Nordic 5-Clause glue | CTR-DRBG entropy; PSA driver selection | the single-priority rule (`CC3XX_ATOMIC_LOCK` Kconfig, unverified) as one-context reasoning | Zephyr links the PSA library through an Oberon core this tree does not have |
-| TF-M `tf-psa-crypto-drivers`, `vendor/arm/cc3xx/low_level_driver` | BSD-3-Clause | register-level AES, hash, PKA, EC, ECDSA, ECDH, TRNG, with `CC3XX_CONFIG_HW_VERSION_CC310` branches (PKA SRAM size, no HMAC XOR, DMA masks) | opcode numbers and encoding (`cc3xx_pka.c:76-100`, `:645-754`), `MODMUL` then `AND` N-mask, inversion by `MODEXP` p − 2, `PKA_L` setup, the P-256 Barrett tag, clear-before-trigger for DMA; for the TRNG, the start and finish sequences, the SP 800-90B mode (CRNGT on, von Neumann and autocorrelation bypassed), the startup test's length, the repetition and proportion tests with their cutoff formulas, the clear of `RNG_ICR` while the RNG clock is on, and a bound on hardware-test retries, here as a consecutive-discard latch (`cc3xx_noise_source.c`, `cc3xx_entropy.c`) | its scalar multiplication (`cc3xx_ec_weierstrass.c:708-857`, a signed two-bit window over ±P, ±2P, ±4P) is not constant time on the CPU: the loop length follows the padded scalar's bit size (`:768`), the window picks a PKA register by the secret index (`:794`), and its addition branches on `ALU_OUT_ZERO` (`:561`) and on Z = 0 (`:502`); its DPA options add scalar blinding, splitting and a random Z. It is blocking and remaps registers; it never checks `AHB_ERR`. Its CC310 EC path's test coverage is unverified. Its TRNG waits without a time bound (the `SAMPLE_CNT` read-back, the sample wait up to a retry count), retries a failed health test with other oscillator parameters, branches per bit in the repetition test, and writes a `SOP_SEL` bit the nRF52840 SVD does not have |
+| TF-M `tf-psa-crypto-drivers`, `vendor/arm/cc3xx/low_level_driver` | BSD-3-Clause | register-level AES, hash, PKA, EC, ECDSA, ECDH, TRNG, with `CC3XX_CONFIG_HW_VERSION_CC310` branches (PKA SRAM size, no HMAC XOR, DMA masks) | opcode numbers and encoding (`cc3xx_pka.c:76-100`, `:645-754`), `MODMUL` then `AND` N-mask, `PKA_L` setup, the P-256 Barrett tag, clear-before-trigger for DMA; for the TRNG, the start and finish sequences, the SP 800-90B mode (CRNGT on, von Neumann and autocorrelation bypassed), the startup test's length, the repetition and proportion tests with their cutoff formulas, the clear of `RNG_ICR` while the RNG clock is on, and a bound on hardware-test retries, here as a consecutive-discard latch (`cc3xx_noise_source.c`, `cc3xx_entropy.c`) | its scalar multiplication (`cc3xx_ec_weierstrass.c:708-857`, a signed two-bit window over ±P, ±2P, ±4P) is not constant time on the CPU: the loop length follows the padded scalar's bit size (`:768`), the window picks a PKA register by the secret index (`:794`), and its addition branches on `ALU_OUT_ZERO` (`:561`) and on Z = 0 (`:502`); its DPA options add scalar blinding, splitting and a random Z. It inverts by one `MODEXP` with p − 2 (`cc3xx_pka.c:1421-1433`), which on the board reads over the BLE step threshold, so this driver uses a `MODMUL` chain (BLE P-256 on the PKA, Inversion). It is blocking and remaps registers; it never checks `AHB_ERR`. Its CC310 EC path's test coverage is unverified. Its TRNG waits without a time bound (the `SAMPLE_CNT` read-back, the sample wait up to a retry count), retries a failed health test with other oscillator parameters, branches per bit in the repetition test, and writes a `SOP_SEL` bit the nRF52840 SVD does not have |
 | Mbed TLS ALT and PSA driver wrappers | Apache-2.0 | the hook points | `SHA256_PROCESS_ALT`, `ECP_INTERNAL_ALT` with run-time `grp_capable` fallback; its a = −3 Jacobian doubling | PSA wrappers need a PSA core |
 | OpenThread PR #2628 (nRF52840 CryptoCell) | BSD-3 glue over a closed SDK library | AES, whole-module `ECP_ALT` and SHA-256 ALT | the choice of SHA-256 and ECP as the worthwhile targets (unverified) | the library it used is gone; whole-module `ECP_ALT` drops the software fallback |
 | Adafruit_nRFCrypto | MIT wrapper over a hard-float blob | Arduino hash, HMAC, random, ECC | nothing | hard-float only (unverified) |
@@ -969,7 +1067,10 @@ FIPS 186-3 collection, as carried in Go's ECDSA tests.
 
 ## Evidence
 
-- Design only; the tests in the plan above become this section's entries when the driver lands.
+- Inversion method: `cc310_timing` on the XIAO nRF52840 read the whole `MODEXP` `invert` unit over
+  the BLE gate's step threshold, which selected the `MODMUL` chain (Timing budget, Inversion
+  method).
+- The other tests in the plan above become this section's entries when the driver lands.
 
 ## Open questions
 
