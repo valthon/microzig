@@ -5,7 +5,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
-from pio_hwtest import CYW43_BOARD, CYW43_TEST, EXPECTED, SELFTEST_SRC, cmd_run, table_names, verdict
+from pio_hwtest import CYW43_BOARD, CYW43_TEST, EXPECTED, SELFTEST_SRC, SHA_BOARD, SHA_SELFTEST_SRC, cmd_run, table_names, verdict
 
 
 def transcript(board):
@@ -156,6 +156,23 @@ class VerdictTests(unittest.TestCase):
         self.assertEqual(len(names), len(set(names)))
         self.assertEqual(len(names), EXPECTED[next(iter(EXPECTED))][2])
 
+    def test_sha256_requires_the_selected_architecture_and_all_cases(self):
+        cases = table_names(SHA_SELFTEST_SRC)
+        self.assertTrue(cases)
+        for arch in ("arm", "riscv"):
+            with self.subTest(arch=arch):
+                board = f"BOARD {SHA_BOARD} chip=RP2350 package=RP2350A arch={arch} suite=sha256"
+                lines = [board] + [f"TEST {case} PASS ok" for case in cases]
+                lines.append(f"SUMMARY pass={len(cases)} fail=0 skip=0 board={SHA_BOARD}")
+                self.assertEqual(verdict(lines, cases, arch), (0, []))
+                self.assertEqual(verdict(lines[:-2] + lines[-1:], cases, arch)[0], 1)
+                self.assertEqual(verdict(lines, None, arch)[0], 1)
+                wrong_arch = "arm" if arch == "riscv" else "riscv"
+                self.assertEqual(verdict(lines, cases, wrong_arch)[0], 1)
+                lines[1] = lines[1].replace(" PASS ", " SKIP ")
+                consistent_summary(lines, SHA_BOARD)
+                self.assertEqual(verdict(lines, cases, arch)[0], 1)
+
 
 class TableNamesTests(unittest.TestCase):
     def test_missing_file(self):
@@ -189,7 +206,7 @@ class SavedLogTests(unittest.TestCase):
         for table in (names, None):
             with self.subTest(checked=table is not None), tempfile.TemporaryDirectory() as directory:
                 log = Path(directory) / "run.log"
-                args = SimpleNamespace(log=log, timeout=60)
+                args = SimpleNamespace(log=log, timeout=60, sha256=None)
                 with patch("pio_hwtest.open_port", return_value=MagicMock(port="test-port")), \
                         patch("pio_hwtest.read_lines", side_effect=[lines[:1], lines[1:]]), \
                         patch("pio_hwtest.table_names", return_value=table), \

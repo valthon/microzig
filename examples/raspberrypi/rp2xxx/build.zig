@@ -104,6 +104,10 @@ pub fn build(b: *std.Build) !void {
         },
     });
 
+    const pico2_w_riscv = raspberrypi.pico2_riscv.derive(.{ .board = pico2_w.board });
+    const cdc_write = b.createModule(.{ .root_source_file = b.path("src/pio_selftest/cdc_write.zig") });
+    const sha256_imports: []const std.Build.Module.Import = &.{.{ .name = "cdc_write", .module = cdc_write }};
+
     const pizero_rp2350_ram = raspberrypi.pico2_arm_flashless.derive(.{
         .board = .{
             .name = "Waveshare RP2350-PiZero (ram image)",
@@ -146,6 +150,9 @@ pub fn build(b: *std.Build) !void {
         .{ .target = raspberrypi.pico2_riscv_flashless, .name = "pico2_riscv_flashless_blinky", .file = "src/blinky.zig" },
         .{ .target = raspberrypi.pico2_arm_flashless, .name = "pico2_arm_flashless_system-timer", .file = "src/system_timer.zig" },
         .{ .target = raspberrypi.pico2_riscv_flashless, .name = "pico2_riscv_flashless_system-timer", .file = "src/system_timer.zig" },
+
+        .{ .target = pico2_w, .name = "pico2_arm_sha256_selftest", .file = "src/rp2350_only/sha256_selftest.zig", .imports = sha256_imports },
+        .{ .target = pico2_w_riscv, .name = "pico2_riscv_sha256_selftest", .file = "src/rp2350_only/sha256_selftest.zig", .imports = sha256_imports },
 
         .{ .target = raspberrypi.pico2_arm, .name = "pico2_arm_random_data", .file = "src/rp2350_only/random_data.zig" },
         .{ .target = raspberrypi.pico2_riscv, .name = "pico2_riscv_random_data", .file = "src/rp2350_only/random_data.zig" },

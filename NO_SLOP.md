@@ -57,12 +57,12 @@ A violation here is almost always a real defect, not a style nit.
 
 Interrupts are the hidden concurrency in firmware. Every piece of state touched from both an ISR and the main loop (or from both cores, on multicore parts) is shared state.
 
-- **Rule:** shared state is protected by a critical section (`microzig.interrupt.enter_critical_section()`), a `microzig.interrupt.Mutex`, or an atomic. Pick one and make it visible at the access site.
+- **Rule:** shared state is protected by a critical section (`microzig.interrupt.enter_critical_section()`), a `microzig.interrupt.Mutex`, an atomic, or a hardware lock claimed without blocking. Pick a mechanism for each piece of shared state and make it visible at the access site. A critical section masks interrupts on the local core only: state the other core also touches needs atomics, a hardware lock, or a `Mutex` the HAL makes multicore-safe (the RP2xxx one takes a spinlock). Writers may serialize on a lock while lock-free readers check the same fields with atomics; the writers then also use atomic stores on those fields, as the RP2350 SHA-256 lease does.
 - **Flag:** a `CriticalSection` without `defer cs.leave()` **immediately after** `enter_critical_section()`. A missed `leave()` on an early return or error path leaves interrupts disabled forever. That is the firmware version of a leak, and it hangs the device. (`leave()` restores the *previous* state, so nesting is safe; skipping it is not.)
 - **Flag:** `Mmio.modify()` on a register that an ISR also modifies, without a critical section. `modify()` is read, change, write. An interrupt between the read and the write loses the ISR's update.
 - **Flag:** a multi-byte variable (a `u64` tick count, a struct) read in the main loop while an ISR writes it, with no protection. On a 32-bit core that read can tear.
 - **Flag:** blocking work inside an ISR: busy-wait sleeps, `std.log` to a slow UART, flash erase, unbounded loops. ISRs do the minimum and hand off.
-- **Flag:** a lock taken in the main loop that an ISR also takes. If the ISR fires while the main loop holds it, the device deadlocks.
+- **Flag:** a lock taken in the main loop that an ISR also takes and waits for. If the ISR fires while the main loop holds it, the device deadlocks. A non-blocking claim that returns `Busy` (a hardware lock try-claim) cannot deadlock and is allowed.
 
 A driver whose state machine runs in an ISR has a second kind of race: between *states*, not variables. These are designed out up front with the tables in [`DRIVER_DESIGN.md`](DRIVER_DESIGN.md); review checks for them:
 
@@ -76,7 +76,7 @@ A driver whose state machine runs in an ISR has a second kind of race: between *
 ### 2.4 Explicit allocators — and usually, no allocation at all
 
 - **Rule:** most firmware should not allocate at runtime. Prefer static buffers, caller-provided buffers, and comptime-sized arrays. When allocation is genuinely needed, the function **takes an `Allocator` parameter**. There are no hidden allocations.
-- **Flag:** library code (`core/`, `drivers/`, a port's HAL) that reaches for a global or file-scope allocator. `ARCHITECTURE.md`: *No global mutable state in libraries. Embedded code uses explicit initialization and passed handles.*
+- **Flag:** library code (`core/`, `drivers/`, a port's HAL) that reaches for a global or file-scope allocator. `ARCHITECTURE.md`: global allocators are never covered by its exceptions to the no-global-state rule.
 - **Flag:** an allocation whose free is not paired with `defer`/`errdefer` immediately after it, or a missing `errdefer` on a partial-construction path.
 - **Ownership:** every allocator-taking function is one of: **self-freeing** (frees all scratch; only the return value escapes), **owned-result** (caller calls `deinit`), or **caller-buffer** (takes a `[]u8`, allocates nothing). Caller-buffer is preferred on-target. A function that allocates scratch and relies on the caller passing an arena is a leak under any other allocator.
 - **Host tools** (`tools/`: `regz`, `uf2`, `esp-image`, the linter) run on a desktop. They allocate normally, but the same ownership rules apply, and their tests should use `std.testing.allocator` directly, with leak detection on (an arena wrapped around it hides leaks).
@@ -126,8 +126,11 @@ These are what keep MicroZig portable. A change that breaks one is a design defe
   routing pointer for a singleton peripheral. Explicit initialization, a stationary
   caller-owned handle holding queues and operation state, second-owner rejection, and
   teardown that prevents old completions reaching a new owner are required. ESP-NOW
-  and IEEE 802.15.4 radio callbacks use this pattern. Global allocators and general
-  library state remain prohibited.
+  and IEEE 802.15.4 radio callbacks use this pattern. Chip-specific HAL code may also keep
+  global state for a hardware component that exists exactly once on the MCU, limited to state
+  that tracks or owns that component, and may assume the chip's fixed instance counts;
+  portable and client code handles the count of whichever chip it runs on
+  (`ARCHITECTURE.md`). Global allocators and general library state remain prohibited.
 - **Memory regions are the port's responsibility.** Core and drivers don't assume a memory layout.
 
 ---
@@ -140,7 +143,7 @@ Weigh these as strong preferences; a violation is a smell, not always a bug.
 - **Write for the reader.** Register setup should read like the datasheet sequence it implements. Name the fields; avoid magic masks and shifts when the generated register type has named fields.
 - **Communicate intent precisely.** Prefer narrow types (`u4` for a 4-bit field, an `enum` for a mode) over `u32`-for-everything.
 - **Reduce what one must remember.** Flag invariants maintained across distant code with nothing local to signal them, such as "this must be called before the clock is changed."
-- **No dead or speculative generality.** Unused parameters, one-caller abstractions, configuration knobs nothing uses.
+- **No dead or speculative generality.** Unused parameters, one-caller abstractions, configuration knobs nothing uses, and chip-specific HAL code generalized to N instances of a block the chip has a fixed count of. Portable and client code still handles N (§3).
 - **Doc comments are accurate.** A doc comment that describes behaviour the code doesn't implement is a bug-class finding, not a nit.
 
 ### Performance and footprint
@@ -209,13 +212,13 @@ This fork disagrees with banning the tool and agrees with the bar. What that mea
 - [ ] No `modify()` on write-1-to-clear / read-to-clear registers
 - [ ] No hand edits to generated register code; corrections are patches
 - [ ] State shared with an ISR or the other core is protected; `defer cs.leave()` directly after `enter_critical_section()`
-- [ ] No blocking work in ISRs; no lock shared between ISR and main loop
+- [ ] No blocking work in ISRs; no lock that an ISR waits for while the main loop can hold it
 - [ ] State machines shared between foreground and an ISR or the hardware match their reviewed design tables (`DRIVER_DESIGN.md`): latched events reconciled on every transition, every entry point checked against every phase, deadlines from hardware timestamps
 - [ ] Every hardware wait is bounded, or cites the datasheet guarantee
 - [ ] No runtime allocation on-target without reason; allocating fns take an `Allocator` and pair alloc/free
 - [ ] No ignored or swallowed errors; hardware failures are errors, not `unreachable`
 - [ ] Precise error sets; no reachable `unreachable`
-- [ ] Architectural invariants hold (drivers port-agnostic, core port-agnostic, no global mutable state in libraries)
+- [ ] Architectural invariants hold (drivers port-agnostic, core port-agnostic, no global mutable state in libraries beyond the `ARCHITECTURE.md` exceptions)
 - [ ] Evidence class stated: built / unit-tested / ran on hardware
 
 **Readability/idiom — suggest (don't block):**

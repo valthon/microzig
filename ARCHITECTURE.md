@@ -239,7 +239,18 @@ conversion step (e.g. to _uf2_ or _bin_) and copies the result to _zig-out/firmw
   and operation state; a second owner is rejected, and teardown must prevent outstanding
   completions from reaching a subsequent owner. This is not an exception for global
   allocators or general library state. ESP Wi-Fi, ESP-NOW, IEEE 802.15.4, and nRF BLE use this
-  context-free singleton routing pattern.
+  context-free singleton routing pattern. Chip-specific HAL code may also keep global state for
+  a hardware component that exists exactly once on the MCU (an engine, a lock, a power
+  controller, a core): such hardware is a singleton, so state that tracks or owns it is too. The
+  state describes that component only (ownership, configuration, progress), is reset at boot, and
+  is guarded the way the hardware is shared: a hardware lock or atomics, or a critical section
+  where only one core touches it (a critical section masks the local core's interrupts only). The
+  RP2350 SHA-256 lease uses this exception: its runtime writers hold a hardware lock (boot-time
+  initialization writes it before any user exists), and a stale copy checks ownership through
+  atomic reads of the same fields without taking it. The exception is for chip-specific HAL code
+  only, and that code may hard-code the chip's fixed instance counts instead of generalizing to N
+  (the RP2040 HAL can assume exactly two PIO blocks). Portable and client code still handles N, because
+  it may run on a sibling chip with a different count (the RP2350 has three PIO blocks).
 - **Memory regions are the port's responsibility.** Core and drivers don't assume any particular
   memory layout.
 

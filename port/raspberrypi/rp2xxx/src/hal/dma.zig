@@ -105,6 +105,55 @@ pub const Channel = enum(u4) {
         return &regs[@backingInt(chan)];
     }
 
+    pub const Control = @TypeOf(DMA.CH0_CTRL_TRIG).underlying_type;
+
+    /// Replace CTRL without triggering a transfer or reading back W1C bits.
+    pub fn write_control(chan: Channel, control: Control) void {
+        chan.get_regs().al1_ctrl.write(control);
+    }
+
+    pub fn clear_dreq_credits(chan: Channel) void {
+        // DMA debug registers are absent from the SVD. Both datasheets put
+        // CHn_DBG_CTDREQ at DMA + 0x800 + 0x40*n (RP2350 Table 1301).
+        const counter: *volatile microzig.mmio.Mmio(u32) =
+            @ptrFromInt(@intFromPtr(DMA) + 0x800 + 0x40 * @as(usize, @backingInt(chan)));
+        counter.write_raw(0);
+    }
+
+    pub fn clear_interrupt(chan: Channel) void {
+        DMA.INTR.write_raw(chan.mask());
+    }
+
+    /// Stop accepting requests and wait for in-flight transfers to retire.
+    /// Call from privileged execution, in the Secure state on RP2350.
+    /// The caller must mask this channel on every DMA IRQ line and synchronize
+    /// with its handlers on both cores before calling. An in-flight transfer
+    /// (RP2040-E13) or abort (RP2350 §12.6.7.1) can raise a completion IRQ.
+    /// After success, the caller acknowledges raw INTR with clear_interrupt
+    /// before restoring routing. On Timeout the caller keeps ownership and
+    /// leaves routing masked until a retry succeeds.
+    ///
+    /// Routing is a caller precondition. IRQ registers have independent
+    /// access permissions on RP2350 (§12.6.6.2).
+    pub fn abort(chan: Channel) error{Timeout}!void {
+        // RP2350 §12.6.8.3 and E5: disable chaining, then wait for both
+        // CHAN_ABORT and BUSY before clearing any spurious interrupt.
+        var control = chan.get_regs().ctrl_trig.read();
+        control.EN = 0;
+        control.CHAIN_TO = @backingInt(chan);
+        control.READ_ERROR = 0;
+        control.WRITE_ERROR = 0;
+        control.AHB_ERROR = 0;
+        control.BUSY = 0;
+        chan.write_control(control);
+        DMA.CHAN_ABORT.write_raw(chan.mask());
+        for (0..10_000) |_| {
+            if (DMA.CHAN_ABORT.read().CHAN_ABORT & chan.mask() == 0 and !chan.is_busy())
+                return;
+        }
+        return error.Timeout;
+    }
+
     pub const TransferConfig = struct {
         trigger: bool = true,
         data_size: DataSize,
