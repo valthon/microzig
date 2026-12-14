@@ -17,8 +17,8 @@ Planned files are marked (planned).
 
 - `port/nordic/nrf5x/src/hal/cc310.zig` (planned): `call`, the one power bracket every entry
   point runs in (power, `IMR`, bounded waits, fault reset, exit sequence); the `in_call` flag;
-  `Driver(.{ .wait_bound = … })`, which returns the entry points with another wait bound for test
-  images, `hal.cc310` itself being `Driver(.{})` (Timing budget).
+  `Driver(.{ .wait_bound = …, .opcode_wait_bound = … })`, which returns the entry points with other
+  wait bounds for test images (`opcode_wait_bound` defaults to `wait_bound`), `hal.cc310` itself being `Driver(.{})` (Timing budget).
 - `port/nordic/nrf5x/src/hal/cc310/pka.zig` (planned): PKA register map, opcodes, SRAM load and
   read-back, over a comptime `Backend` (the CC_PKA registers on the target, a recording emulator
   on the host).
@@ -164,7 +164,9 @@ job. `selftest_p256` and the BLE gate measure each kind's worst time.
 Inversion fallback: the one inversion in `cc310/p256.zig`, which both the BLE `invert` unit and
 the OpenThread `normalize_jac` hook (so also `normalize_jac_many`) call, is one `MODEXP`. Its work
 is set by the public exponent, and no source gives its time. If `cc310_timing` (which can measure
-it past the production bound, Timing budget) reads it over 1 ms, the inversion becomes the
+it past the production bound, Timing budget) reads the whole `invert` unit (loading z, the
+`MODEXP` and the read-back) over the BLE gate's step threshold of 1 ms − 32 µs ([nrf-ble.md](nrf-ble.md),
+Gate thresholds), the inversion becomes the
 square-and-multiply chain over p − 2 that `p256_job` runs (255 squarings and 127 multiplications,
 each a `MODMUL` and `AND`), for both consumers at once: the BLE job splits the chain over a
 comptime number of `invert` units, so the sequence stays the same for every scalar; the OpenThread
@@ -289,7 +291,7 @@ pub const Init = if (options.sha256_hook) InitSha256 else InitBase;
 ```
 
 A `comptime` block beside them checks, from `@typeInfo`, that `InitSha256` is `InitBase`'s fields
-(names, types, and whether each has a default) followed by `sha256_block` with no default, so the
+(names, types, whether each has a default, and the default values) followed by `sha256_block` with no default, so the
 two cannot drift. `Owner`'s two fields keep no default in either branch: `Node.init` is the only
 place that builds an `Owner`, and it sets `.p256 = args.p256` and `.sha256_block = if
 (options.sha256_hook) args.sha256_block else {}`; the branch not taken is not analysed, so
@@ -404,7 +406,7 @@ error, nor empty a FIFO holding part of the failed block.
 | CPU clock | 64 MHz | nRF52840 PS, CPU, Electrical specification (CPU performance) | wait bounds in DWT cycles |
 | BLE unit, every kind | target 1 ms | [nrf-ble.md](nrf-ble.md), Slice budget | unit sizes; `selftest_p256` and the BLE gate report each kind's worst |
 | Any single wait (`HOST_SIGNATURE`, `PKA_DONE`, `PKA_PIPE`, `MEM_TO_DIN_INT`, `HASH_BUSY`, the PKA reset) | `Driver(.{}).wait_bound` = 64 000: the wait gives up when 64 000 `CYCCNT` cycles (1 ms) have passed or after 64 000 loop turns, whichever comes first, then re-reads its status once (Invariants). A turn is a volatile load, a compare and a branch, so no fewer than three cycles (`usbd.zig:84-92` reasons the same way), and the turn bound alone, used when `CYCCNT` is unavailable, is never under 1 ms | derived: no wait may outlast the unit it is part of; the measured worst opcode and power-up times are recorded beside it. `CYCCNT` also counts time spent in preempting handlers (MPSL, USB; nrf-ble.md's gate figures include it), so the bound is a hang detector, not a timing check; the re-read keeps a preempted wait whose operation finished from becoming a Fault | Fault |
-| Wait bound in test images | `cc310_timing`: `Driver(.{ .wait_bound = 64_000_000 })`, 1 s, so an opcode over 1 ms (such as a slow `MODEXP`) is measured, not faulted; the forced-fault test: `.wait_bound = 0` | design choice | `cc310_timing`; the fault test in the test plan |
+| Wait bound in test images | `cc310_timing`: `Driver(.{ .wait_bound = 64_000_000 })`, 1 s, so an opcode over 1 ms (such as a slow `MODEXP`) is measured, not faulted; the forced-fault test: `.opcode_wait_bound = 0`, which applies to the opcode waits (`PKA_DONE`, `PKA_PIPE`, `MEM_TO_DIN_INT`, `HASH_BUSY`) only, while the power-up and reset waits keep `wait_bound`, so the fault the test sees is the opcode wait's | design choice | `cc310_timing`; the fault test in the test plan |
 | OT hook call (`double_jac`, `add_mixed`, `normalize_jac`, `hash.block`) | target 1 ms each, measured; `normalize_jac` longer with the inversion fallback (BLE P-256 on the PKA) | same derivation | per-call time in the `cc310_timing` self-test |
 | OT multiplication hold (one `mbedtls_ecp_mul` or `_muladd`) | the hook counts (Mbed TLS's `dbl_count` and `add_count` with `MBEDTLS_SELF_TEST`, read on the host for this config) times the measured per-hook time, plus Mbed TLS's software between hooks | derivation; measured on the board | the coexistence pass criterion below |
 | Longest foreground hold in the BLE and Thread image during an EC-JPAKE join | below 200 ms | design reading of `mpsl.h`'s "a few hundred ms", the hard limit [nrf-ble.md](nrf-ble.md) takes (Latency target); software today holds seconds ([openthread.md](openthread.md) timing row) | test plan; over the limit → decision 7 |
@@ -472,9 +474,9 @@ for the BLE work.
 - `cc310_timing` (built with the 1 s test bound, Timing budget): the opcode t-tests and per-unit
   timing of Constant time, and the time of one `MODEXP` z^(p−2), which decides the inversion
   fallback. It passes when every opcode used on secret data stays under the threshold, every BLE
-  unit kind stays under 1 ms, and every hook call does too, except `normalize_jac` under the
+  unit kind stays under the BLE gate's step threshold of 1 ms − 32 µs, and every hook call stays under 1 ms, except `normalize_jac` under the
   inversion fallback, whose time goes into the OT multiplication hold.
-- `ENABLE` reads 0 after every operation; a forced wait-bound failure (`.wait_bound = 0`, on
+- `ENABLE` reads 0 after every operation; a forced wait-bound failure (`.opcode_wait_bound = 0`, on
   the longest opcode the build uses: `MODEXP`, or a `MODMUL` with the inversion fallback; the test fails if the call does not fault, since the re-read could find a
   short opcode done) leaves the block off and the next operation correct. The `AHB_ERR` path is
   tested on the host emulator (Spec rules) only: neither the SVD nor TF-M says whether a DMA read
