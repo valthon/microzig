@@ -1,0 +1,20 @@
+.{
+    .name = .zigbee,
+    .fingerprint = 0x47a940f957b80b60,
+    .version = "0.0.0",
+    .paths = .{ "build.zig", "build.zig.zon", "include", "src" },
+    .dependencies = .{
+        .sdk = .{
+            .url = "https://github.com/espressif/esp-zigbee-sdk/archive/2e3040ef9ee4400b49c7b909fcc3842d8a5955b8.tar.gz",
+            .hash = "N-V-__8AAKa5Bw2vUPILTNk8xw0NuBtUJUH4au-NP2n2mJt_",
+            .lazy = true,
+        },
+        .mbedtls = .{
+            .url = "https://github.com/Mbed-TLS/mbedtls/archive/refs/tags/mbedtls-3.6.8.tar.gz",
+            .hash = "N-V-__8AAJiVmgK8m52FlgB-3nQfNv4JiOPOA4rdnbtfFuq8",
+            .lazy = true,
+        },
+        .drivers = .{ .path = "../../drivers" },
+        .foundation_libc = .{ .path = "../foundation-libc" },
+    },
+}
