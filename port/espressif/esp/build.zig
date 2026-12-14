@@ -1109,6 +1109,18 @@ pub fn build(b: *std.Build) void {
     });
     test_step.dependOn(&b.addRunArtifact(rng_tests).step);
 
+    const ecc_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/hal/ecc.zig"),
+            .target = target,
+            .optimize = optimize,
+        }),
+    });
+    ecc_tests.root_module.addImport("microzig", b.createModule(.{
+        .root_source_file = b.path("src/hal/test_ecc_h2_microzig.zig"),
+    }));
+    test_step.dependOn(&b.addRunArtifact(ecc_tests).step);
+
     const gdma_tests = b.addTest(.{
         .root_module = b.createModule(.{
             .root_source_file = b.path("src/hal/gdma.zig"),

@@ -29,11 +29,25 @@ fn generator(comptime curve: ecc.Curve) ecc.Point(curve) {
 fn same(comptime curve: ecc.Curve, a: ecc.Point(curve), b: ecc.Point(curve)) bool {
     return std.mem.eql(u8, &a.x, &b.x) and std.mem.eql(u8, &a.y, &b.y);
 }
+
+fn expect_unsupported_revision() bool {
+    if (comptime hal.compatibility.chip != .esp32_h2) return false;
+    const rev = hal.efuse.revision();
+    return rev.major == 0 or (rev.major == 1 and rev.minor < 2);
+}
+
 fn check_multiply(comptime curve: ecc.Curve, scalar_value: @Int(.unsigned, curve.byte_length() * 8), expected: ecc.Point(curve)) !bool {
     var scalar: [curve.byte_length()]u8 = undefined;
     std.mem.writeInt(@TypeOf(scalar_value), &scalar, scalar_value, .big);
     const actual = try ecc.multiply(curve, scalar, generator(curve));
-    return same(curve, actual, expected) and try ecc.verify(curve, actual);
+    if (!same(curve, actual, expected) or !try ecc.verify(curve, actual)) return false;
+    if (curve != .p256) return true;
+    if (ecc.multiply_constant_latency(.p256, scalar, generator(.p256))) |secure| {
+        return !expect_unsupported_revision() and same(.p256, actual, secure);
+    } else |err| {
+        if (err != error.UnsupportedRevision) return err;
+        return expect_unsupported_revision();
+    }
 }
 fn check_verification(comptime curve: ecc.Curve) !bool {
     const zero: [curve.byte_length()]u8 = @splat(0);
@@ -46,6 +60,12 @@ fn check_verification(comptime curve: ecc.Curve) !bool {
     scalar[scalar.len - 1] = 2;
     if (ecc.multiply(curve, scalar, invalid)) |_| return false else |err| {
         if (err != error.InvalidPoint) return err;
+    }
+    if (curve == .p256) {
+        if (ecc.multiply_constant_latency(.p256, scalar, invalid)) |_| return false else |err| {
+            const expected = if (expect_unsupported_revision()) error.UnsupportedRevision else error.InvalidPoint;
+            if (err != expected) return err;
+        }
     }
     if (ecc.multiply(curve, zero, g)) |_| return false else |err| {
         if (err != error.InvalidScalar) return err;
