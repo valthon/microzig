@@ -17,6 +17,9 @@ package directly and supply their own netif and RTOS glue.
 - `modules/network/build.zig:add_network_module` (called from `build`) links foundation libc and sizes the internal lwIP heap
   and packet buffer (pbuf) pool at build time. MTU counts IP bytes. Size the pool buffer
   for the Ethernet header, driver headroom and any extra receive storage.
+  `ip_reass_max_pbufs` limits how many buffers each IP version may retain for reassembly.
+  Reserve space for both versions plus normal RX and TX. `tcp_queue_ooseq` controls whether
+  TCP holds out-of-order segments in the pool, and defaults to lwIP's setting.
 - `modules/network/src/include/lwipopts.h:NO_SYS` selects the bare-metal raw API and
   disables sockets and netconn. `modules/network/src/include/arch/cc.h:sys_now` aliases the
   clock to `lwip_sys_now`. Pico supplies the clock and RNG in
@@ -40,6 +43,11 @@ let the interface supply its embedded DHCP state. The wrapper has no teardown AP
 so reserve these objects for the registered lifetime and treat initialization as one-time.
 `Interface.ready` reports an up netif with link up and either an IPv4 address or a
 valid IPv6 address outside link-local scope.
+
+`Interface.Options.checksum_offload` delegates selected IPv4 header and TCP checksum operations
+to that interface's link. The options default to software generation and verification, including
+UDP and ICMP. lwIP's TCP flags cover both IP versions, so a link that offloads TCP takes
+responsibility for IPv4 and IPv6.
 
 Run raw API calls, RX, TX and timers in one foreground context. From a callback,
 defer `Interface.poll` and `Interface.tick` until the current stack call returns.
@@ -123,7 +131,7 @@ Ethernet header to the IP parser.
 | Receive | Finish all writes, including DMA, and release the borrowed pool buffer before `recv` returns, including on error. | Copy the borrowed vendor frame into a pool pbuf before returning. |
 | Frame range | Return `head` and `len` for the Ethernet bytes within the supplied slice. | Start the pbuf payload at the Ethernet header. |
 | Empty or down | Return zero length if empty and set link state even then, since it defaults to up. | Drop RX until the netif is published and on allocation failure. |
-| Drain | Zero length or `next_packet_available = false` ends the poll, and a frame with true or null triggers another receive. | `port/espressif/esp/src/hal/radio/wifi.zig:recv_cb_sta` and `port/espressif/esp/src/hal/radio/wifi.zig:recv_cb_ap` free the vendor buffer after the callback returns. |
+| Drain | Zero length or `next_packet_available = false` ends the poll. A driver can end a batch with false while more frames are queued. A frame with true or null triggers another receive. | `port/espressif/esp/src/hal/radio/wifi.zig:recv_cb_sta` and `port/espressif/esp/src/hal/radio/wifi.zig:recv_cb_ap` free the vendor buffer after the callback returns. |
 | Link state | The receive result drives link up and down. | The application task reports link changes through netifapi. |
 | Input | `Interface.poll` adjusts the pbuf and passes the frame to the stack. | Call the registered input function with the copy. |
 | Ownership | The wrapper frees the pbuf on empty RX, driver error, invalid range or rejected input. Successful input transfers ownership to lwIP. | lwIP takes the pbuf on successful input, and the adapter frees it on copy or input error. |
@@ -212,7 +220,8 @@ For RX, the wrapper checks that `head` and `len` describe a frame within the sup
 - The ESP port README records station DHCP and TCP echo between an ESP32-C3 and a XIAO ESP32-C6
   in both roles. Build the images in `examples/espressif/esp/` with `-Dexample=selftest_wifi_softap_echo` and `-Dexample=softap`.
   [ESP Wi-Fi self-tests](../../port/espressif/esp/README.md#wi-fi-station-and-rtos)
-- The network host tests check TCP send limits against the compiled lwIP configuration.
+- The network host tests check TCP send limits against the compiled lwIP configuration and
+  the exact software checksum mask for each offload option and isolation between interfaces.
 - The network host tests check that RX driver errors and invalid frame ranges return the
   pbuf to the pool.
 - The network host tests check that TX returns the caller's pbuf unchanged and hands the

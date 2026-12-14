@@ -624,3 +624,35 @@ test "a send whose output fails is queued once and sent later" {
     try server.conn.close();
     try loop.pump();
 }
+
+test "each checksum offload flag applies independently and stays local to its netif" {
+    var first_link: TestLink = .{};
+    var second_link: TestLink = .{};
+    var software: net.Interface = .{ .link = second_link.link() };
+    try software.init(test_mac, no_ipv4);
+    defer lwip.netif_remove(&software.netif);
+
+    const defaults: u16 = lwip.NETIF_CHECKSUM_ENABLE_ALL;
+    const Case = struct { options: net.Interface.Options.ChecksumOffload, mask: u16 };
+    for ([_]Case{
+        .{ .options = .{ .generate_ipv4 = true }, .mask = lwip.NETIF_CHECKSUM_GEN_IP },
+        .{ .options = .{ .generate_tcp = true }, .mask = lwip.NETIF_CHECKSUM_GEN_TCP },
+        .{ .options = .{ .check_ipv4 = true }, .mask = lwip.NETIF_CHECKSUM_CHECK_IP },
+        .{ .options = .{ .check_tcp = true }, .mask = lwip.NETIF_CHECKSUM_CHECK_TCP },
+        .{ .options = .{
+            .generate_ipv4 = true,
+            .generate_tcp = true,
+            .check_ipv4 = true,
+            .check_tcp = true,
+        }, .mask = lwip.NETIF_CHECKSUM_GEN_IP | lwip.NETIF_CHECKSUM_GEN_TCP |
+            lwip.NETIF_CHECKSUM_CHECK_IP | lwip.NETIF_CHECKSUM_CHECK_TCP },
+    }) |case| {
+        var offloaded: net.Interface = .{ .link = first_link.link() };
+        var options = no_ipv4;
+        options.checksum_offload = case.options;
+        try offloaded.init(test_mac, options);
+        defer lwip.netif_remove(&offloaded.netif);
+        try testing.expectEqual(defaults & ~case.mask, offloaded.netif.chksum_flags);
+        try testing.expectEqual(defaults, software.netif.chksum_flags);
+    }
+}

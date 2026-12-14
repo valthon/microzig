@@ -29,6 +29,8 @@ pub const RecvResponse = struct {
     head: usize = 0,
     len: usize = 0,
     link_state: LinkState = .up,
+    /// False ends the current poll, including when the driver's batch budget
+    /// is spent. True or null lets the caller try to receive another frame.
     next_packet_available: ?bool = null,
 };
 
