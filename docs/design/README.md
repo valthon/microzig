@@ -82,3 +82,4 @@ Sections, in order (leave out a section that does not apply; never leave a headi
 | [ESP32-C6/H2 IEEE 802.15.4 radio](esp-ieee802154.md) | portable radio implementation design, ESP MAC backend and harness |
 | [ESP32-H2 BLE controller](esp32-h2-ble.md) | Shared C6/H2 BLE controller core and the H2 opt-in |
 | [Thread over OpenThread](openthread.md) | OpenThread platform layer over the 802.15.4 interface |
+| [WCH CH32V ADC, timers, flash, watchdogs, RTC and CAN](ch32v-peripherals.md) | CH32V20x/V30x/V103 HAL drivers for issue #189, family differences, USBD and CAN sharing (design) |
