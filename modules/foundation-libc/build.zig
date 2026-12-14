@@ -5,6 +5,7 @@ pub fn build(b: *std.Build) void {
     const optimize = b.standardOptimizeOption(.{});
 
     const single_threaded = b.option(bool, "single_threaded", "Create a single-threaded libc implementation (default: false)") orelse false;
+    const newlib_compat = b.option(bool, "newlib_compat", "Build the separate newlib compatibility library") orelse false;
 
     const translate_c = b.addTranslateC(.{
         .root_source_file = b.path("include/foundation/libc.h"),
@@ -38,6 +39,19 @@ pub fn build(b: *std.Build) void {
     libc.installHeadersDirectory(b.path("include/foundation"), "foundation", .{});
 
     b.installArtifact(libc);
+    if (newlib_compat) {
+        const compat = b.addLibrary(.{
+            .name = "foundation-newlib",
+            .root_module = b.createModule(.{
+                .root_source_file = b.path("src/modules/newlib.zig"),
+                .target = target,
+                .optimize = optimize,
+                .single_threaded = single_threaded,
+            }),
+        });
+        compat.installHeader(b.path("include/newlib.h"), "foundation/newlib.h");
+        b.installArtifact(compat);
+    }
     if (!b.isRoot()) return;
 
     const test_module = b.createModule(.{
@@ -51,14 +65,16 @@ pub fn build(b: *std.Build) void {
         .flags = &.{ "-Dsnprintf=foundation_snprintf", "-Dvsnprintf=foundation_vsnprintf" },
     });
     const tests = b.addExecutable(.{ .name = "foundation-printf-test", .root_module = test_module });
-    const string_tests = b.addTest(.{ .root_module = b.createModule(.{
-        .root_source_file = b.path("src/modules/string.zig"),
-        .target = b.graph.host,
-        .optimize = .safe,
-    }) });
     const test_step = b.step("test", "Run host tests");
     test_step.dependOn(&b.addRunArtifact(tests).step);
-    test_step.dependOn(&b.addRunArtifact(string_tests).step);
+    for ([_][]const u8{ "string", "newlib" }) |name| {
+        const zig_tests = b.addTest(.{ .root_module = b.createModule(.{
+            .root_source_file = b.path(b.fmt("src/modules/{s}.zig", .{name})),
+            .target = b.graph.host,
+            .optimize = .safe,
+        }) });
+        test_step.dependOn(&b.addRunArtifact(zig_tests).step);
+    }
 }
 
 const header_files = [_][]const u8{
