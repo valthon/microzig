@@ -217,8 +217,8 @@ fn fill_random(buffer: []u8) error{EntropyUnavailable}!void {
     nrf.rng.fill(buffer, .enabled, deadline) catch return error.EntropyUnavailable;
 }
 
-fn encrypt_block(key: *const [16]u8, input: *const [16]u8, output: *[16]u8) void {
-    output.* = nrf.ecb.encrypt_block(key, input) catch @panic("AES hardware failed");
+fn encrypt_block(key: *const [16]u8, input: *const [16]u8, output: *[16]u8) !void {
+    output.* = try nrf.ecb.encrypt_block(key, input);
 }
 
 fn fatal(cause: openthread.FatalCause) noreturn {

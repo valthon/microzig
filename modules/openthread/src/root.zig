@@ -6,6 +6,8 @@ const routing = @import("owner.zig");
 const alarm = @import("alarm.zig");
 const Adapter = @import("radio.zig").Adapter;
 
+pub const Crypto = @import("crypto_hooks.zig").Crypto;
+
 pub const c = @import("c");
 pub const abi = @import("abi.zig");
 pub const settings = @import("settings.zig");
@@ -18,6 +20,7 @@ comptime {
     _ = abi;
     _ = @import("platform.zig");
     _ = @import("crypto.zig");
+    _ = @import("crypto_hooks.zig");
     _ = @import("radio.zig");
 }
 
@@ -41,6 +44,7 @@ pub fn Node(comptime config: struct { Settings: type, settings_config: settings.
             entropy: routing.Entropy,
             eui64: [8]u8,
             aes: ?routing.Aes = null,
+            sar_entropy: ?routing.SarEntropy = null,
             fatal: *const fn (FatalCause) noreturn,
         };
 
@@ -74,10 +78,16 @@ pub fn Node(comptime config: struct { Settings: type, settings_config: settings.
             errdefer routing.detach(&self.owner);
             const scope = self.enter();
             defer scope.leave();
-            self.instance = if (options.multiple_instances)
-                c.otInstanceInitMultiple(@intCast(slot)) orelse return error.InstanceInitializationFailed
-            else
-                c.otInstanceInitSingle() orelse return error.InstanceInitializationFailed;
+            self.instance = instance: {
+                if (args.sar_entropy) |switch_source| _ = switch_source(true);
+                defer if (args.sar_entropy) |switch_source| {
+                    _ = switch_source(false);
+                };
+                break :instance (if (options.multiple_instances)
+                    c.otInstanceInitMultiple(@intCast(slot))
+                else
+                    c.otInstanceInitSingle()) orelse return error.InstanceInitializationFailed;
+            };
             self.owner.instance = self.instance;
             // The radio starts past the restored counter, so reserve past that before any traffic.
             routing.store(self.instance);

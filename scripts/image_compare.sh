@@ -24,6 +24,7 @@ objcopy=$(command -v "${LLVM_OBJCOPY:-llvm-objcopy}") || fail "llvm-objcopy not 
 
 # Patterns match installed image stems. ESP names carry a chip or board prefix.
 declare -Ar excluded=(
+    ["^xiao_nrf52840_sense_openthread_cli$"]='fallible Thread AES hook with software fallback'
     ["(^|_)selftest_sha$"]='streaming SHA-256 accelerator self-test'
     ["(^|_)selftest_ecc$"]='P-256 security mode self-test'
     ["(^|_)selftest_rng$"]='SAR entropy source self-test'

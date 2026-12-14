@@ -6,7 +6,8 @@ const Adapter = @import("radio.zig").Adapter;
 const ClockDevice = @import("microzig").drivers.base.ClockDevice;
 
 pub const Entropy = *const fn (buffer: []u8) error{EntropyUnavailable}!void;
-pub const Aes = *const fn (key: *const [16]u8, input: *const [16]u8, output: *[16]u8) void;
+pub const Aes = *const fn (key: *const [16]u8, input: *const [16]u8, output: *[16]u8) anyerror!void;
+pub const SarEntropy = *const fn (on: bool) bool;
 
 pub const Settings = struct {
     ptr: *anyopaque,

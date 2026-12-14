@@ -3,6 +3,8 @@ const std = @import("std");
 pub const Role = enum { ftd, mtd };
 
 const Features = struct {
+    sha256_block: bool = false,
+    p256_multiply: bool = false,
     role: Role = .ftd,
     multiple: bool = false,
     commissioner: bool = false,
@@ -14,6 +16,8 @@ pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
     const features: Features = .{
+        .sha256_block = b.option(bool, "sha256_block", "Use the image's Crypto SHA-256 block hook") orelse false,
+        .p256_multiply = b.option(bool, "p256_multiply", "Use the image's Crypto P-256 multiplication hook") orelse false,
         .role = b.option(Role, "role", "Thread device role") orelse .ftd,
         .multiple = b.option(bool, "multiple_instances", "Enable multiple instances on the host") orelse false,
         .commissioner = b.option(bool, "commissioner", "Let the device admit joiners") orelse false,
@@ -49,7 +53,7 @@ pub fn build(b: *std.Build) void {
             .optimize = optimize,
         }),
     });
-    configure(b, tests.root_module, sources, b.graph.host, optimize, .{ .multiple = true, .commissioner = true, .cli = true });
+    configure(b, tests.root_module, sources, b.graph.host, optimize, .{ .multiple = true, .commissioner = true, .cli = true, .sha256_block = true, .p256_multiply = true });
     _ = add_test_microzig(b, tests.root_module, b.graph.host, optimize);
     tests.root_module.addCMacro("OPENTHREAD_CONFIG_LOG_LEVEL_INIT", "OT_LOG_LEVEL_CRIT");
     tests.root_module.addCMacro("OPENTHREAD_CONFIG_ASSERT_ENABLE", if (optimize == .debug) "1" else "0");
@@ -57,6 +61,8 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("test/sim.zig"),
         .imports = &.{.{ .name = "microzig", .module = tests.root_module.import_table.get("microzig").? }},
     }));
+    tests.root_module.addCMacro("MBEDTLS_ECP_DP_SECP192R1_ENABLED", "1");
+    tests.root_module.addCSourceFile(.{ .file = b.path("test/crypto.c"), .flags = tls_flags });
     tests.root_module.addCSourceFile(.{ .file = b.path("test/fatal.c") });
     tests.root_module.addCSourceFile(.{ .file = b.path("test/core.cpp"), .flags = cxx_flags });
     tests.root_module.addCSourceFile(.{ .file = b.path("test/network.cpp"), .flags = cxx_flags });
@@ -167,6 +173,8 @@ fn configure(
     options.addOption(Role, "role", features.role);
     options.addOption(u16, "max_children", features.max_children);
     options.addOption(bool, "cli", features.cli);
+    options.addOption(bool, "sha256_block", features.sha256_block);
+    options.addOption(bool, "p256_multiply", features.p256_multiply);
     module.addOptions("openthread_options", options);
 
     const translate = b.addTranslateC(.{
@@ -214,12 +222,23 @@ fn configure(
         module.addCSourceFile(.{ .file = b.path("src/cli.cpp"), .flags = cxx_flags });
     }
     add_abi(b, module);
+    if (features.sha256_block) {
+        module.addCMacro("MBEDTLS_SHA256_PROCESS_ALT", "1");
+        module.addCSourceFile(.{ .file = b.path("src/sha256_alt.c"), .flags = tls_flags });
+    }
+    if (features.p256_multiply)
+        module.addCSourceFile(.{ .file = b.path("src/ecp_alt.c"), .flags = tls_flags });
     for ([_][]const []const u8{ sources.crypto, sources.dtls }) |files| for (files) |file| {
         // A node runs nothing else while it computes EC-JPAKE, so its arithmetic is built for speed.
         const hot = optimize == .small and (std.mem.startsWith(u8, file, "bignum") or std.mem.startsWith(u8, file, "ecp"));
+        const flags = if (hot) tls_flags ++ .{"-O2"} else tls_flags;
+        const ecp_flags: []const []const u8 = if (features.p256_multiply and std.mem.eql(u8, file, "ecp.c"))
+            &.{ "-include", b.root.joinString(b.allocator, "include/ecp-microzig-renames.h") catch @panic("out of memory") }
+        else
+            &.{};
         module.addCSourceFile(.{
             .file = sources.tls.path("library").path(b, file),
-            .flags = if (hot) tls_flags ++ .{"-O2"} else tls_flags,
+            .flags = std.mem.concat(b.allocator, []const u8, &.{ flags, ecp_flags }) catch @panic("out of memory"),
         });
     };
 }
