@@ -38,12 +38,15 @@ Planned files are marked (planned).
   `xor_fill`. Also `StepCosts`, the step constants C_up, C_start, C_turn, C_harvest, C_off, C_exit,
   C_mix and the margin m of Timing model in whole µs, and its default `step_costs`, which
   `Driver`'s `trng_step_costs` overrides: provisional values, marked as such, until the calibration
-  pass (Test plan) replaces them with its results; `.collect` is not offered before that. Not
-  referenced, so not analysed, with `.off`.
+  pass (Test plan) replaces them with its results. `StepCosts` carries a `provisional` flag, true in
+  the default until calibration replaces it; `Driver` with `.collect` and provisional costs is a
+  compile error unless its `calibrating` parameter is true, which only the calibration bench image
+  sets, so no application builds `.collect` on provisional costs. Not referenced, so not analysed,
+  with `.off`.
 - `port/nordic/nrf5x/src/hal.zig`: the HAL option `cc310_trng` (`.off`, `.harvest`, `.collect`;
   default `.off`), beside `cc310_p256`.
 - `port/nordic/nrf5x/src/hal/radio/ble/cc310_job.zig` (planned): `Job` and its own `Unit` enum, the
-  CC310 counterpart of `p256_job.zig`.
+  CC310 counterpart of `p256_job.zig`, and the comptime `invert_units` (Inversion).
 - `port/nordic/nrf5x/src/hal/radio/ble/crypto.zig:ProviderWith`: SMP provider; picks `p256_job` or
   `cc310_job` at comptime from the HAL option `cc310_p256`, and exports `Unit` as the chosen
   backend's `Unit`. With `cc310_trng` other than `.off`, its draws (the key-pair `draw` and
@@ -220,8 +223,10 @@ whose time no source gives, with this chain as the fallback if the whole `MODEXP
 1 ms − 32 µs ([nrf-ble.md](nrf-ble.md), Gate thresholds). `cc310_timing` on the XIAO nRF52840,
 built with the test wait bound so it could measure the unit (Timing budget), read it over that
 threshold, which selected the chain for both consumers (Timing budget, Inversion row). The BLE job
-splits the chain over `invert_units` units, a comptime count that keeps each under the step
-threshold, so the sequence stays the same for every scalar; the OpenThread hook runs the whole
+splits the chain over `invert_units` units, a comptime count in `cc310_job.zig` that keeps each
+under the step threshold: the least count, splitting the 382 `MODMUL` and `AND` pairs as evenly as
+whole pairs allow, whose largest `invert` unit reads at most 1 ms − 32 µs in `selftest_p256` and
+the BLE gate; the count is recorded with the self-test and board that chose it, so the sequence stays the same for every scalar; the OpenThread hook runs the whole
 chain in one call, since Mbed TLS cannot split a hook, and each of its waits is one `MODMUL` or
 `AND`, which every BLE unit already needs well inside the bound. The hook's call time is the
 chain's, which the OT multiplication hold row counts. `MODEXP` is not used.
@@ -672,7 +677,7 @@ exceeds the value held.
 
 | Symbol | Interval it spans |
 | --- | --- |
-| C_up | the bound of 7: `ENABLE = 1` through the `HOST_SIGNATURE` wait at its bound, its re-read and the `IMR` write; set from the bench's slowest span from `ENABLE = 1` to the `HOST_SIGNATURE` read that matches |
+| C_up | from the `CYCCNT` read before the opening check's `hal.time` reading, through the compare, `call` entry, `in_call`, the counter enable and `ENABLE = 1` (the measured opening path), then the bound of 7: the `HOST_SIGNATURE` wait at its bound, timed from `ENABLE = 1`, its re-read and the `IMR` write; the bound is set from the bench's slowest span from `ENABLE = 1` to the `HOST_SIGNATURE` read that matches |
 | C_start | `RNG_CLK = 1` through `NOISE_SOURCE = 1`, with the start read-back taken at `trng_start_turns` turns: the measured writes plus `trng_start_turns` times the measured cost of one read-back turn, since the board cannot force a miss |
 | C_turn | one sample-wait turn: a `hal.time` reading, the compare and one `RNG_ISR` read |
 | C_harvest | after a ready turn: six `EHR_DATA` reads, the health tests over 192 bits, and the append (`top_up`) or the XOR of up to 24 bytes into `out` and the append of the rest (`xor_fill`) |
