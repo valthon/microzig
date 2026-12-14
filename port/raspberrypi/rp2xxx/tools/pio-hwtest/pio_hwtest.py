@@ -209,6 +209,9 @@ CYW43_TEST = "cyw43_init_mac_led_scan"
 # The firmware's test table, when this runner sits in its MicroZig checkout.
 SELFTEST_SRC = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "..", "..", "..",
                             "examples", "raspberrypi", "rp2xxx", "src", "pio_selftest", "selftest.zig")
+SHA_SELFTEST_SRC = os.path.join(os.path.dirname(os.path.dirname(SELFTEST_SRC)),
+                               "rp2350_only", "sha256_selftest.zig")
+SHA_BOARD = "Raspberry Pi Pico 2 W"
 
 
 def table_names(path=SELFTEST_SRC):
@@ -227,7 +230,7 @@ def table_names(path=SELFTEST_SRC):
     return re.findall(r'\.name = "([A-Za-z0-9_]+)"', table)
 
 
-def verdict(lines, names=None):
+def verdict(lines, names=None, sha_arch=None):
     """(exit code, problems) for one run's lines: 0 only for a complete run
     with the expected test count, no FAIL and no SKIP beyond the board's own.
     With names (the firmware's test table), the TEST lines must be exactly those."""
@@ -240,7 +243,16 @@ def verdict(lines, names=None):
     summary = next((l for l in lines if l.startswith(SUMMARY)), None)
     problems = [f"FAIL: {' '.join(t)}" for t in tests if len(t) > 2 and t[2] == "FAIL"]
     problems += [f"unknown outcome: {' '.join(t)}" for t, o in zip(tests, outcomes) if o not in ("PASS", "FAIL", "SKIP")]
-    if board_name not in EXPECTED:
+    if sha_arch is not None:
+        fields = dict(w.split("=", 1) for w in (board or "").split() if "=" in w)
+        if (board_name, chip, package, fields.get("suite"), fields.get("arch")) != (
+                SHA_BOARD, "RP2350", "RP2350A", "sha256", sha_arch):
+            problems.append(f"expected Pico 2 W SHA256 {sha_arch} firmware (got {board!r})")
+        if not names:
+            problems.append("SHA256 test table unavailable")
+        if outcomes.count("SKIP") != 0:
+            problems.append("SHA256 suite must run every test")
+    elif board_name not in EXPECTED:
         problems.append(f"no BOARD line with a known board (got {board!r})")
     else:
         expected_chip, expected_package, count, skips = EXPECTED[board_name]
@@ -250,7 +262,7 @@ def verdict(lines, names=None):
             problems.append(f"{len(tests)} TEST lines, want {count} on {board_name}")
         if outcomes.count("SKIP") != skips:
             problems.append(f"{outcomes.count('SKIP')} SKIP, want {skips} on {board_name}")
-    if board_name in EXPECTED:
+    if sha_arch is None and board_name in EXPECTED:
         cyw43_outcome = "PASS" if board_name == CYW43_BOARD else "SKIP"
         cyw43 = [t for t in tests if len(t) > 1 and t[1] == CYW43_TEST]
         if len(cyw43) != 1:
@@ -290,17 +302,18 @@ def cmd_run(args):
         ser.close()
     except Exception:
         pass
-    table = table_names()
-    source = os.path.abspath(SELFTEST_SRC)
+    source = os.path.abspath(SHA_SELFTEST_SRC if args.sha256 else SELFTEST_SRC)
+    table = table_names(source)
     name_check = (f"# test names checked against {source}" if table is not None else
                   f"# test names not checked: no table available at {source}")
     print(name_check)
     stamp = time.strftime("%Y-%m-%dT%H:%M:%S")
     with open(args.log, "w", newline="\n") as f:
-        f.write(f"# pio self-test {stamp} port={ser.port}\n")
+        suite = f"sha256 {args.sha256}" if args.sha256 else "pio"
+        f.write(f"# {suite} self-test {stamp} port={ser.port}\n")
         f.write(name_check + "\n")
         f.write("\n".join(lines) + "\n")
-    rc, problems = verdict(lines, table)
+    rc, problems = verdict(lines, table, args.sha256)
     tests = [l for l in lines if l.startswith("TEST ")]
     print(f"log {args.log}: {len(tests)} tests, exit {rc}")
     for p in problems:
@@ -333,6 +346,7 @@ def main():
         p.set_defaults(run=fn)
     sub.choices["run"].add_argument("--log", required=True)
     sub.choices["run"].add_argument("--timeout", type=float, default=60)
+    sub.choices["run"].add_argument("--sha256", choices=("arm", "riscv"), help="expect the Pico 2 W SHA256 image for this architecture")
     sub.choices["send"].add_argument("--cmd", required=True)
     sub.choices["send"].add_argument("--listen", type=float, default=1.5)
     args = ap.parse_args()

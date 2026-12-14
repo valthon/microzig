@@ -187,3 +187,22 @@ booted from a partition, the boot ROM maps the partition at 0x10000000 and
 limits the mapping to its size (RP2350 Datasheet §5.1.19), and the image
 reports `ImageNotIdentityMapped` or `NotIdentityMapped` instead of reading
 scratch.
+
+## RP2350 SHA-256 self-test
+
+Build from `examples/raspberrypi/rp2xxx` with
+`zig build -Dexample=sha256 -Doptimize=ReleaseSmall`. The
+`pico2_arm_sha256_selftest.uf2` and `pico2_riscv_sha256_selftest.uf2` images
+install in `zig-out/firmware`. Both are flash images because the test reads
+message buffers from XIP flash. Save the Pico 2 W's existing firmware before
+loading either image in BOOTSEL.
+
+From this port directory, run
+`tools/pio-hwtest/run.sh run --sha256 arm --log sha256-arm.log` on WSL with the
+Arm image loaded. Use `--sha256 riscv` and a separate log for the RISC-V image.
+The runner checks the test table and architecture. The log includes the TRNG
+seed, reset poll count, throughput for software, CPU and all three DMA widths,
+and the first measured length at which DMA beats each CPU path.
+
+See the [driver design](../../../docs/design/rp2350-sha256.md) for the SHA256
+lease, DMA source lifetime and the std-compatible hash API.
