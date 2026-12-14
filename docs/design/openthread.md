@@ -75,9 +75,9 @@ gives no useful hook for: EC-JPAKE's curve arithmetic, and SHA-256 inside HMAC a
 | SHA-256 | key derivation | Mbed TLS | `hal.sha`, extended from one-shot to streaming |
 | P-256 multiply | joining (EC-JPAKE), SRP keys | Mbed TLS | `hal.ecc` |
 
-On nRF52840 the CryptoCell would also do SHA-256 and P-256, but its only driver is Nordic's closed
-library (Nordic 5-Clause, the licence of the SoftDevice Controller this port already links). Both
-operations are rare in Thread, so the CryptoCell is an [open question](#open-questions).
+On nRF52840 the CryptoCell can also do SHA-256 and P-256. Nordic's current library for it is a
+PSA driver that OpenThread's Mbed TLS cannot host, so [nrf-cc310.md](nrf-cc310.md) designs a
+register-level driver under the Mbed TLS hooks, as an opt-in.
 
 ## Code map
 
@@ -470,6 +470,4 @@ Versions read: OpenThread v2026.12.0, ESP-IDF v6.1.1, Zephyr main, nrfxlib v3.4.
 
 - `hal.nvmc` erase is refused in a BLE image, so a BLE and Thread image needs QSPI settings until it
   is not.
-- Use the CryptoCell library on nRF52840 for SHA-256 and P-256? It would shorten the EC-JPAKE gap in
-  table 5.
 - Mbed TLS 3.6 LTS ends in 2027. Follow OpenThread when it moves.

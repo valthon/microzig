@@ -82,3 +82,4 @@ Sections, in order (leave out a section that does not apply; never leave a headi
 | [ESP32-C6/H2 IEEE 802.15.4 radio](esp-ieee802154.md) | portable radio implementation design, ESP MAC backend and harness |
 | [ESP32-H2 BLE controller](esp32-h2-ble.md) | Shared C6/H2 BLE controller core and the H2 opt-in |
 | [Thread over OpenThread](openthread.md) | OpenThread platform layer over the 802.15.4 interface |
+| [nRF52840 CryptoCell CC310](nrf-cc310.md) | register-level P-256 and SHA-256 for BLE SMP and OpenThread, comptime opt-in (design) |
