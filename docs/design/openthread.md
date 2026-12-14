@@ -72,8 +72,8 @@ gives no useful hook for: EC-JPAKE's curve arithmetic, and SHA-256 inside HMAC a
 | Operation | Use | nRF52840 | ESP32-H2, C6 |
 | --- | --- | --- | --- |
 | AES-128 block | MAC and MLE security on every frame | ECB (`hal.ecb`; `mpsl_ecb` with BLE) | `hal.aes` |
-| SHA-256 | key derivation | Mbed TLS | `hal.sha`, extended from one-shot to streaming |
-| P-256 multiply | joining (EC-JPAKE), SRP keys | Mbed TLS | `hal.ecc` |
+| SHA-256 | key derivation | Mbed TLS, or CC310 HASH with the `sha256_hook` option ([nrf-cc310.md](nrf-cc310.md)) | `hal.sha`, extended from one-shot to streaming |
+| P-256 multiply | joining (EC-JPAKE), SRP keys | Mbed TLS, or CC310 PKA with the `p256_hooks` option ([nrf-cc310.md](nrf-cc310.md)) | `hal.ecc` |
 
 On nRF52840 the CryptoCell can also do SHA-256 and P-256. Nordic's current library for it is a
 PSA driver that OpenThread's Mbed TLS cannot host, so [nrf-cc310.md](nrf-cc310.md) designs a

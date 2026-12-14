@@ -1,49 +1,64 @@
 # nRF52840 CryptoCell CC310 (design)
 
-Covers: port/nordic/nrf5x/build.zig, port/nordic/nrf5x/build.zig.zon, port/nordic/nrf5x/src/hal/radio/ble/crypto.zig, port/nordic/nrf5x/src/hal/radio/ble/p256_job.zig, modules/openthread/src/crypto.zig, modules/openthread/src/owner.zig, modules/openthread/include/mbedtls-microzig-config.h, docs/design/openthread.md
+Covers: port/nordic/nrf5x/build.zig, port/nordic/nrf5x/build.zig.zon, port/nordic/nrf5x/src/hal/cc310.zig, port/nordic/nrf5x/src/hal/cc310/, port/nordic/nrf5x/src/hal/radio/ble/crypto.zig, port/nordic/nrf5x/src/hal/radio/ble/p256_job.zig, port/nordic/nrf5x/src/hal/radio/ble/cc310_job.zig, examples/nordic/nrf5x/src/selftest/p256.zig, modules/openthread/build.zig, modules/openthread/src/crypto.zig, modules/openthread/src/owner.zig, modules/openthread/src/root.zig, modules/openthread/include/mbedtls-microzig-config.h, docs/design/openthread.md
 
 ## Purpose
 
 A register-level driver for the Arm CryptoCell 310 on the nRF52840, written in Zig, used for
 P-256 point arithmetic and SHA-256. Its two consumers are the BLE SMP crypto provider (LESC key
 pair and DH key) and OpenThread's Mbed TLS (EC-JPAKE, ECDSA, SHA-256 under HMAC and HKDF).
-It is a comptime opt-in: an image that does not ask for it builds to the same bytes as before.
-It does not link Nordic's `nrf_cc310_*` libraries, does not take over AES (ECB already does it),
-and does not replace the RNG peripheral as the entropy source. Issue #187.
+It is a comptime opt-in per consumer: an image that does not ask for it builds to the same bytes as
+before. It does not link Nordic's `nrf_cc310_*` libraries, does not take over AES (ECB already does
+it), and does not replace the RNG peripheral as the entropy source. Issue #187.
 
 ## Code map
 
 Planned files are marked (planned).
 
-- `port/nordic/nrf5x/src/hal/cc310.zig` (planned): the handle, power (`ENABLE`), polled waits,
-  fault reset.
-- `port/nordic/nrf5x/src/hal/cc310/pka.zig` (planned): PKA SRAM layout, opcodes, modular
-  arithmetic, P-256 point add, double, normalize and on-curve check.
+- `port/nordic/nrf5x/src/hal/cc310.zig` (planned): `call`, the one power bracket every entry
+  point runs in (power, `IMR`, bounded waits, fault reset, exit sequence); the `in_call` flag.
+- `port/nordic/nrf5x/src/hal/cc310/pka.zig` (planned): PKA register map, opcodes, SRAM load and
+  read-back, over a comptime `Backend` (the CC_PKA registers on the target, a recording emulator
+  on the host).
+- `port/nordic/nrf5x/src/hal/cc310/p256.zig` (planned): P-256 field constants (p, the Barrett tag,
+  the N-mask, b) and the point formulas below as fixed PKA opcode sequences.
 - `port/nordic/nrf5x/src/hal/cc310/hash.zig` (planned): one SHA-256 compression per call over a
   RAM staging block.
-- `port/nordic/nrf5x/src/hal/radio/ble/crypto.zig:ProviderWith`: SMP provider; gains a P-256
-  backend chosen at comptime.
-- `port/nordic/nrf5x/src/hal/radio/ble/p256_job.zig:Job`: the sliced software P-256 job; the
-  CC310 job keeps its `Unit` shape so the slice budget and `last_unit` stay as they are.
-- `modules/openthread/src/owner.zig:Owner`: gains optional `p256` and `sha256_block` hooks next
-  to `aes` and `entropy`.
-- `modules/openthread/include/mbedtls-microzig-config.h`: the ALT defines, behind the module's
-  build option.
+- `port/nordic/nrf5x/src/hal/radio/ble/cc310_job.zig` (planned): `Job` and its own `Unit` enum, the
+  CC310 counterpart of `p256_job.zig`.
+- `port/nordic/nrf5x/src/hal/radio/ble/crypto.zig:ProviderWith`: SMP provider; picks `p256_job` or
+  `cc310_job` at comptime from the HAL option `cc310_p256`, and exports `Unit` as the chosen
+  backend's `Unit`.
+- `examples/nordic/nrf5x/src/selftest/p256.zig:UnitTimes`: indexes by `std.EnumArray(Unit, …)` and
+  prints every `std.enums.values(Unit)`, as `ble_gate.zig` already does, instead of naming the
+  software job's unit kinds.
+- `modules/openthread/src/owner.zig:Owner`: gains `p256` and `sha256_block` fields whose types are
+  `void` unless the module's build options turn them on (Interfaces).
+- `modules/openthread/src/crypto.zig`: under the options, exports the Mbed TLS ALT entry points
+  that convert between `mbedtls_mpi` and bytes and call the `Owner` hooks.
+- `modules/openthread/include/mbedtls-microzig-config.h`: the ALT defines, each behind a `-D` the
+  module's build adds only when its option is on.
 
 ## Invariants
 
-- No CC310 state survives a return to the main loop: every entry point enables the CC310, does
-  its work, clears `RNG_ICR` then `ICR`, writes `ENABLE = 0`, and returns. The PKA SRAM is
-  scratch for one call (one BLE unit, or one Mbed TLS multiplication between
-  `mbedtls_internal_ecp_init` and `_free`).
+- One power bracket per driver call. Every entry point runs inside `cc310.call`: it writes
+  `ENABLE = 1`, does its work, and leaves through the exit sequence (clear `RNG_ICR`, then `ICR`,
+  then `ENABLE = 0`) on success and on every error. No CC310 state, PKA SRAM included, is relied on
+  across two calls: each call loads every register and operand it uses.
+- No driver call calls out of the driver: no callback, no entropy, no Mbed TLS function, no
+  `f_rng` runs while the CC310 is on. So no path re-enters the driver. `call` checks this anyway:
+  it returns `error.Busy` when `in_call` is set.
 - The CC310 is touched only from the foreground context that runs BLE `service` and OpenThread
   `process`; no ISR enters the driver (debug assert on IPSR).
 - `CC_HOST_RGF.IMR` masks every source; the `CRYPTOCELL` vector (IRQ 42) keeps the default
-  handler. Completion is polled, and every poll has a bound; a missed bound resets the engine,
-  disables the block and returns an error.
+  handler. Completion is polled. Every wait is bounded (Timing budget); a missed bound or a DMA
+  bus error resets the engine in use, runs the exit sequence and returns `error.HardwareFault`.
 - DMA sources and destinations are in SRAM; data from flash goes through a RAM staging buffer.
+- No secret-dependent branch, memory index or PKA register index in the BLE job or the point
+  hooks, and no read of `PKA_STATUS` ALU flags and no `MODINV` or `DIV` opcode in either
+  (Constant time).
 - A peer's public key is checked on the curve before any multiplication with it.
-- An image without the opt-in is byte-identical to one built from the commit before the driver.
+- An image without an opt-in is byte-identical to one built from the commit before the driver.
 
 ## Design tables
 
@@ -54,7 +69,7 @@ Planned files are marked (planned).
 | `nrf_cc310_mbedcrypto` (PSA driver) | hash, MAC, AEAD, cipher, ECDH-secret | built against Oberon PSA Crypto (its changelog); needs `psa_driver_wrapper_hash_*` as external symbols, which Mbed TLS 3.6 has as static inline; OpenThread's Mbed TLS has no PSA core; the key-generation, sign and agreement entry points its headers declare are not in the archive; functions that take `psa_key_attributes_t` read a struct layout that cannot be checked, because the licence forbids disassembly |
 | `nrf_cc310_mbedcrypto` legacy ALT | none | removed from the distribution with its ALT headers (changelog, 0.9.22) |
 | `nrf_cc310_platform` alone | TRNG, CTR/HMAC-DRBG, one-shot SHA-256 | nothing for P-256; one-shot SHA-256 does not fit Mbed TLS's streaming hash; blocking calls |
-| `nrf_cc310_bl` | streaming SHA-256, ECDSA verify | no sign, no point multiply; its Kconfig says it uses FPU registers, so it needs a hard-float image |
+| `nrf_cc310_bl` | streaming SHA-256, ECDSA verify | no sign and no point multiply, so neither consumer's P-256 work. A soft-float build exists (`lib/cortex-m4/soft-float/`); its Kconfig `select FPU` ("uses floating point registers", `crypto/Kconfig`) means the image must enable the FPU, not use the hard-float ABI |
 | **Register-level Zig driver** | everything the PKA, HASH and TRNG engines do | chosen: the PKA runs one opcode per register write, so a multiplication splits into units that fit the BLE slice budget, which a blocking library call cannot; no blob, no ABI or licence coupling |
 
 Float ABI: the driver is Zig compiled for the image's own target. Were a Nordic library linked
@@ -62,129 +77,371 @@ Float ABI: the driver is Zig compiled for the image's own target. Were a Nordic 
 `short-wchar`: its attributes (`Tag_ABI_enum_size: small`, 4-byte `wchar_t`, no VFP arguments)
 match the soft-float MPSL and SDC archives the port links in `with_ble`.
 
+Registers: the nRF52840 SVD (MDK 8.70) describes `CRYPTOCELL`, `CC_PKA`, `CC_HASH`, `CC_HOST_RGF`,
+`CC_CTL`, `CC_MISC`, `CC_DIN` and `CC_RNG`, so the driver uses the generated register code and
+needs no SVD patch. The SVD gives fields, not semantics: opcode numbers, the `PKA_L` and
+`MEMORY_MAP` use and the Barrett tag come from TF-M's BSD driver (Prior art), cited where used.
+
 ### Operations and consumers
 
 | Operation | Consumer | Today | With the opt-in | Hook point | Why |
 | --- | --- | --- | --- | --- | --- |
 | AES-128 block | OT frame and MLE security; BLE `e`, `ah`, `c1`, CMAC for `f4`–`f6` | ECB (`Owner.aes`; `mpsl_ecb` with BLE) | unchanged | — | ECB is already hardware and owned by MPSL in BLE images; CC310 AES needs DMA and power-up for one block |
-| AES-CCM, AES-CMAC | OT frames, DTLS, PSKc | Mbed TLS over the AES block (frames) or `AES_C` (DTLS) | unchanged | — | short messages; the block cipher is the cost and it is already hardware for frames |
-| SHA-256 | OT key derivation, DTLS, ECDSA hashing | Mbed TLS software | CC310 HASH, one compression per call | `MBEDTLS_SHA256_PROCESS_ALT` → `Owner.sha256_block` | every SHA-256 user in Mbed TLS (HMAC, HKDF, HMAC_DRBG, DTLS) goes through it; enabled only if measured faster (decision 3) |
-| HMAC-SHA256, HKDF | OT key derivation, PBKDF2 | Mbed TLS | follows SHA-256 | — | CC310 HMAC only saves the pad XOR, done in software on CC310 anyway (TF-M driver) |
-| P-256 point arithmetic | OT EC-JPAKE, ECDSA sign and verify (SRP) | Mbed TLS software (`ECP_NIST_OPTIM`) | CC310 PKA | `MBEDTLS_ECP_INTERNAL_ALT` with `DOUBLE_JAC`, `ADD_MIXED`, `NORMALIZE_JAC(_MANY)`, `RANDOMIZE_JAC`; no `ECP_NO_FALLBACK` | the EC-JPAKE gap in [openthread.md](openthread.md) table 5; `grp_capable` returns false when the hook is null or the curve is not secp256r1, so software stays the fallback |
-| P-256 key pair and DH | BLE SMP LESC | `p256_job.zig` software units | CC310 PKA units of the same `Unit` shape | `ble/crypto.zig` P-256 backend | keeps the slice budget of [nrf-ble.md](nrf-ble.md) with fewer, shorter units |
-| Random | BLE SMP, OT `Owner.entropy`, CTR_DRBG seed | RNG peripheral (BLE entropy pool; `hal.rng` without BLE) | unchanged | — | one entropy owner already exists; the CC310 TRNG would hold `ENABLE` on and block System ON IDLE while it samples (decision 4) |
+| AES-CCM, AES-CMAC | OT frames, DTLS, PSKc (PBKDF2 with AES-CMAC-PRF-128) | Mbed TLS over the AES block (frames) or `AES_C` (DTLS) | unchanged | — | short messages; the block cipher is the cost and it is already hardware for frames |
+| SHA-256 | OT key derivation, DTLS, ECDSA hashing, the CTR_DRBG entropy accumulator | Mbed TLS software | CC310 HASH, one compression per call | `MBEDTLS_SHA256_PROCESS_ALT` → `Owner.sha256_block` | every SHA-256 user in Mbed TLS goes through it; enabled only if measured faster (decision 3) |
+| HMAC-SHA256, HKDF | OT key derivation | Mbed TLS | follows SHA-256 | — | CC310 HMAC only saves the pad XOR, done in software on CC310 anyway (TF-M driver) |
+| P-256 point arithmetic | OT EC-JPAKE, ECDSA sign and verify (SRP) | Mbed TLS software (`ECP_NIST_OPTIM`) | CC310 PKA | `MBEDTLS_ECP_INTERNAL_ALT` with `DOUBLE_JAC`, `ADD_MIXED`, `NORMALIZE_JAC`, `NORMALIZE_JAC_MANY`; no `RANDOMIZE_JAC`, no `ECP_NO_FALLBACK` | the EC-JPAKE gap in [openthread.md](openthread.md) table 5; `grp_capable` returns false when the hook is null or the curve is not secp256r1, so software stays the fallback |
+| P-256 key pair and DH | BLE SMP LESC | `p256_job.zig` software units | `cc310_job.zig`, PKA units of its own `Unit` enum | `ble/crypto.zig` P-256 backend | the same algorithm and slice budget as [nrf-ble.md](nrf-ble.md), with the field arithmetic on the PKA |
+| Random | BLE SMP, OT `Owner.entropy`, CTR_DRBG seed | RNG peripheral (BLE entropy pool; `hal.rng` without BLE) | unchanged | — | one entropy owner already exists; the CC310 TRNG would hold `ENABLE` on, and the device does not enter System ON IDLE until CRYPTOCELL is disabled (decision 4) |
 
 ECDSA keeps `MBEDTLS_ECDSA_DETERMINISTIC`; no `ECDSA_*_ALT`, since the point hooks already carry
 the cost, and Mbed TLS's config documentation warns that `ECDSA_SIGN_ALT` with the deterministic
 option uses the HMAC-DRBG as its RNG. `ECP_INTERNAL_ALT` rules out `MBEDTLS_ECP_RESTARTABLE`
 (`check_config.h`); OpenThread does not use restartable ECP, and its EC-JPAKE has no restartable
-API, so the OpenThread multiplication stays one blocking call, made shorter, not bounded.
+API, so an OpenThread multiplication stays one blocking call made of many bounded hook calls
+(Timing budget).
+
+`RANDOMIZE_JAC` stays in software: it is the one replaceable function that takes `f_rng`, and
+OpenThread's `f_rng` reaches the CTR_DRBG, whose reseed runs the entropy accumulator's SHA-256,
+that is the SHA-256 hook. Kept in Mbed TLS, `f_rng` runs between hook calls, never inside one, and
+no hook takes an `f_rng`. Its cost is a few field multiplications per scalar multiplication.
+
+### BLE P-256 on the PKA
+
+`cc310_job.zig` runs the algorithm `p256_job.zig` runs ([nrf-ble.md](nrf-ble.md), P-256 is
+sliced): a table of the multiples 0·P to 15·P, the scalar's 64 four-bit windows from the top, each
+a constant-time table select and one addition, four doublings between windows, then a conversion
+to affine coordinates. The additions and doublings use the same complete formulas (Renes,
+Costello and Batina 2015, Algorithm 4 for addition and Algorithm 6 for doubling, a = −3), issued
+as PKA opcodes: `MODMUL` followed by `AND` with the N-mask (TF-M `cc3xx_pka.c:1315-1334`),
+`MODADD`, `MODSUB`. The conversion uses z⁻¹ = z^(p−2), one `MODEXP` with the public exponent
+p − 2, as TF-M inverts modulo a prime (`cc3xx_pka.c:1421-1433`). Coordinates are kept in normal
+(not Montgomery) form, as 32-bit little-endian words, the PKA's SRAM order.
+
+The table and the accumulator live in RAM in the job, as today. Each unit loads what it needs into
+the PKA, runs a fixed opcode sequence, reads the result back and leaves the bracket. The window's
+multiple is selected on the CPU, from the RAM table, by `select_window`'s method (read all fifteen
+non-identity entries, keep one under a branch-free mask), so the PKA never sees a secret index.
+
+PKA layout: the modulus p in register 0, its Barrett tag in 1 and the N-mask in 2 (TF-M's
+`CC3XX_PKA_REG_N`, `_NP`, `_N_MASK`), the temporaries T0 and T1 in 30 and 31, operands and
+intermediates in 3 to 29. With TF-M's register size for a 256-bit modulus (32 bytes plus 9 of
+overflow, padded to the 8-byte PKA word: 48 bytes) the 32 registers use 1.5 kB of the 4 kB PKA
+SRAM, so `MEMORY_MAP` is a comptime table written once per call and never remapped (TF-M remaps,
+`cc3xx_pka.c:145-170`). The Barrett tag for p is TF-M's `secp_256_r1.barrett_tag`
+(`cc3xx_ec_curve_data.c:79-89`); a host test checks its leading words against TF-M's `calc_Np`
+formula (⌊2^(n+71) / p⌋ for an n-bit p, `cc3xx_pka.c:511-545`). `PKA_L[0]` holds the modulus
+bits, `PKA_L[1]` the register bits (`cc3xx_pka.c:172-200`, `:551-570`).
+
+The units (`cc310_job.Unit`):
+
+| Unit | Work | Key pair | DH |
+| --- | --- | --- | --- |
+| `draw` | as in `p256_job`: take 32 bytes from the entropy pool and run the scalar checks; CPU only, the CC310 stays off | 1, or 2 after a rejected candidate, plus any steps that found too few bytes | 0 |
+| `table` | one Algorithm 6 doubling (even multiple) or one Algorithm 4 addition (odd multiple), building 2·P to 15·P | 0 (comptime table in flash) | 14 |
+| `add` | CPU select of the window's multiple from the RAM table, then one Algorithm 4 addition | 64 | 64 |
+| `dbl` | one Algorithm 6 doubling | 252 | 252 |
+| `invert` | `MODEXP` z^(p−2) | 1 | 1 |
+| `encode` | x·z⁻¹ and y·z⁻¹ (two `MODMUL`), read back, big-endian bytes | 1 | 1 |
+| total | | 319 (320 after a rejected candidate), plus short draw steps | 332 |
+
+Per-unit bound: the 1 ms target of nrf-ble.md's slice budget, for every kind, as for the software
+job. `selftest_p256` and the BLE gate measure each kind's worst time. If `invert` (one opcode
+whose work is set by the public exponent) measures over the bound, it becomes a fixed
+number of `invert` units of a square-and-multiply chain over p − 2, as in `p256_job`; the count is
+a comptime constant, so the sequence stays the same for every scalar.
+
+Before `invert` the job checks the accumulator's z (read back into RAM) for zero with
+`std.crypto.timing_safe.eql`, as `p256_job` calls `rejectIdentity`: the outcome is public (only a
+zero scalar modulo n gives the identity with a validated point).
+
+What changes for the existing consumers: `crypto.zig` exports `Unit` from the chosen backend, so
+`last_unit()` returns `cc310_job.Unit` in a CC310 image. `ble_gate.zig` already takes `Unit` from
+`last_unit()`'s type and prints `std.enums.values(Unit)` (lines 15, 78, 267, 663): unchanged.
+`selftest/p256.zig` sizes its arrays by `@backingInt(Unit.encode) + 1` and prints the software
+kinds by name (lines 52-70); it moves to `std.EnumArray(Unit, …)` and a loop over the enum's
+values, which works for both backends. `crypto.zig`'s host test "last_unit names each unit kind
+in sequence" stays with the software backend; `cc310_job` has its own.
+
+### Constant time
+
+Scope: execution time as seen from the CPU, as in [nrf-ble.md](nrf-ble.md) (Constant time). Power
+and EM side channels are out of scope; neither backend blinds the scalar or randomizes Z.
+
+BLE job, spec rule: once the scalar is drawn, the sequence of units, and within each unit the
+sequence of PKA opcode words (register numbers included), `MEMORY_MAP` writes, PKA SRAM addresses
+written and read, and which PKA registers are polled (not how often), is the same for every
+scalar; it depends only on whether the point is the base point. The window is read at a position
+the unit counter fixes; the select reads every entry. Enforced by the host test `cc310_job: every scalar runs the same unit
+and opcode trace`, the counterpart of `p256_job.zig:328`: the job runs over the recording PKA
+emulator for the software test's scalar set and its edge scalars, on the base point and on a peer
+point, and the test asserts that the traces are equal within each job kind, that no trace reads
+`PKA_STATUS` and that none contains `MODINV` or `DIV`. The emulator computes each opcode's result
+in software, so the same test checks the result against `P256.mul`.
+
+What the trace cannot show is the PKA's own opcode timing:
+
+- `MODINV` (0x15) is not used. TF-M marks it undocumented in the TRM (`cc3xx_pka.c:93`), and
+  nothing published gives its timing; the design assumes (unverified) that its length depends on
+  the operand, as an extended-GCD inversion's does. Inversion is `MODEXP` by the public p − 2.
+- `PKA_STATUS` ALU flags (`ALU_OUT_ZERO`, `ALU_SIGN_OUT`, `ALU_CARRY`, …) are never read, so no
+  branch takes a flag. TF-M's addition branches on `ALU_OUT_ZERO` (`cc3xx_ec_weierstrass.c:561`)
+  and on Z = 0; the complete formulas need neither.
+- What remains is whether `MODMUL`, `MODADD`, `MODSUB`, `AND` and `MODEXP` take the same time for
+  every operand value (a modular add may or may not subtract p; a Barrett reduction may or may not
+  correct). Neither the PS nor TF-M says. The CPU sees this through the number of `PKA_DONE`
+  polls. Settled on the bench by the `cc310_timing` self-test: for each opcode, DWT cycle counts
+  over two operand classes, fixed (0, 1, p − 1, operands whose sum is just below and just above p)
+  against uniformly random, interleaved, compared with Welch's t-test at dudect's threshold
+  |t| < 4.5 (Reparaz, Balasch and Verbauwhede 2017), plus each unit kind timed over random
+  scalars. An opcode that fails is not used on secret data; if that leaves no formula, the BLE
+  backend is not built and the result goes to David.
+
+OpenThread hooks, spec rule: `double_jac`, `add_mixed`, `normalize_jac` and `normalize_jac_many`
+each run one fixed opcode sequence for every input that reaches it, with no `PKA_STATUS` read and
+no `MODINV` or `DIV`, so Mbed TLS's comb keeps the regularity it relies on: every step is one
+doubling and one mixed addition (`ecp.c:2076-2088`), with the secret-dependent select
+(`ecp_select_comb`) and conditional negation (`ecp_safe_invert_jac`) left in Mbed TLS. The hooks'
+branches are the ones Mbed TLS's software takes in the same function, on the same values, with the
+same functions: P.Z = 0 and Q.Z ∈ {0, 1} (`ecp.c:1607-1627`), and a zero result. Mbed TLS argues
+these cannot occur inside the comb (`ecp.c` comment above `ecp_add_mixed`); in `ecp_muladd` they
+are reached with public points, except EC-JPAKE's K = Xp + (−x2·s)·Xp2 (`ecjpake.c:746`), where a
+zero or equal operand needs the peer to know the secret. Software's other special-case branch, on
+H = 0 for P = ±Q (`ecp.c:1637`), is a secret-dependent branch in principle; the hook removes it by
+using the complete mixed addition. Conversion between `mbedtls_mpi` and 32 bytes takes time that
+depends on the MPI's limb count, not its value (`bignum_core.c:292-329`). Enforced by the host
+test `cc310 p256: hook traces are input-independent` (hook sequences over the emulator, for
+random and edge inputs) and by the `cc310_timing` self-test above.
+
+### Interfaces (OpenThread hooks)
+
+`modules/openthread` cannot import port code, so the hooks use structural types only (arrays,
+error sets), as `Owner.aes` does, and the application passes the port's functions in
+`Node.Init`.
+
+```zig
+// modules/openthread/src/owner.zig
+pub const HookError = error{HardwareFault};
+/// Jacobian (X, Y, Z), big-endian, each coordinate below p.
+pub const Jacobian = [3][32]u8;
+/// Affine (x, y), big-endian, each below p.
+pub const Affine = [2][32]u8;
+pub const P256 = struct {
+    /// r = 2p. Any p, the point at infinity (Z = 0) included.
+    double_jac: *const fn (r: *Jacobian, p: *const Jacobian) HookError!void,
+    /// r = p + q for p not at infinity. Complete: p = q and p = −q (r gets Z = 0).
+    add_mixed: *const fn (r: *Jacobian, p: *const Jacobian, q: *const Affine) HookError!void,
+    /// p with Z ≠ 0 becomes (x, y, 1).
+    normalize_jac: *const fn (p: *Jacobian) HookError!void,
+};
+/// One SHA-256 compression of `block` into `state` (FIPS 180-4 §6.2.2, no padding).
+pub const Sha256Block = *const fn (state: *[8]u32, block: *const [64]u8) HookError!void;
+
+pub const Owner = struct {
+    // ... existing fields ...
+    p256: if (options.p256_hooks) ?P256 else void,
+    sha256_block: if (options.sha256_hook) Sha256Block else void,
+};
+```
+
+`Node.Init` gains `p256: if (options.p256_hooks) ?P256 else void = if (options.p256_hooks) null
+else {}` and `sha256_block: if (options.sha256_hook) Sha256Block else void`, with no default when
+the option is on, so an image that turns the option on and passes no hook does not compile.
+
+The port's side is `hal.cc310.p256.double_jac`, `.add_mixed`, `.normalize_jac` and
+`hal.cc310.hash.block`, declared with the same parameter and error types, which the application
+puts in `Node.Init`. The CC310 is one peripheral and its handle a singleton, so the hooks take no
+context pointer.
+
+Consumer trace (Mbed TLS → hooks), `modules/openthread/src/crypto.zig`:
+
+| Mbed TLS call (`ecp.c`) | Glue does | Hook | Returns |
+| --- | --- | --- | --- |
+| `mbedtls_internal_ecp_grp_capable(grp)` | `grp->id == MBEDTLS_ECP_DP_SECP256R1` and `owner.current().p256 != null` | none | 1 or 0; 0 sends every call below to software |
+| `mbedtls_internal_ecp_init(grp)` | nothing; touches no hardware | none | 0 |
+| `mbedtls_internal_ecp_free(grp)` | nothing; touches no hardware, so it is correct after a hook faulted and the block is already off | none | — |
+| `_double_jac(grp, R, P)` | write P's coordinates to bytes, call, read R; a result with Z = 0 becomes `mbedtls_ecp_set_zero(R)`, as below | `double_jac` | 0, or `HW_ACCEL_FAILED` |
+| `_add_mixed(grp, R, P, Q)` | the checks software does first, with the same functions (`ecp.c:1607-1627`): `MPI_ECP_VALID(Q->Z)` else `BAD_INPUT_DATA`; P.Z = 0 → `mbedtls_ecp_copy(R, Q)`; Q.Z = 0 → copy P; Q.Z ≠ 1 → `BAD_INPUT_DATA`; then convert, call, read R; a result with Z = 0 becomes `mbedtls_ecp_set_zero(R)` (X = 1, Y = 1, Z = 0, `ecp.c:641-646`), the bytes software leaves for the point at infinity | `add_mixed` | 0, `BAD_INPUT_DATA`, or `HW_ACCEL_FAILED` |
+| `_normalize_jac(grp, pt)` | reached only with Z ≠ 0 (`ecp.c:1313`) | `normalize_jac` | 0, or `HW_ACCEL_FAILED` |
+| `_normalize_jac_many(grp, T, T_size)` | reached only with T_size ≥ 2 (`ecp.c:1361-1362`); a point with Z = 0 is not filtered, so the glue checks every Z first and returns the error software's `mbedtls_mpi_gcd_modinv_odd` gives for a zero product; then `normalize_jac` per point (one bracket each: T_size inversions instead of one, with `MBEDTLS_ECP_WINDOW_SIZE` 2 keeping T_size small) | `normalize_jac` × T_size | 0, software's error, or `HW_ACCEL_FAILED` |
+| `mbedtls_internal_sha256_process(ctx, data)` | `ctx->state` in, `data` in, `ctx->state` out | `sha256_block` | 0, or `HW_ACCEL_FAILED` |
+
+- Correlation: every hook is synchronous; there is nothing to correlate.
+- Buffer lifetime: the glue reads every input coordinate into its own bytes before it writes any
+  output, so R may alias P or Q, as Mbed TLS allows (`ecp.c`, comment above `ecp_add_mixed`). The
+  hooks keep no pointer after they return.
+- Unavailable: a null `p256` makes `grp_capable` return 0 and Mbed TLS runs its software path,
+  which stays compiled (no `ECP_NO_FALLBACK`). There is no null `sha256_block`: with
+  `SHA256_PROCESS_ALT` Mbed TLS compiles no software compression (`sha256.c:301`, `:459`, `:632`),
+  so the field is non-optional under its option.
+- Faults: `HardwareFault` maps to `MBEDTLS_ERR_PLATFORM_HW_ACCEL_FAILED` (`error.h:103`); the
+  operation fails, with no software retry (decision 5). In BLE, `HardwareFault` and `Busy` map to
+  `SMP_Crypto` `CryptoFailed`.
+- Same meaning: `Jacobian` is Mbed TLS's (x = X/Z², y = Y/Z³); `add_mixed` converts P to
+  homogeneous (XZ, Y, Z³), runs the complete mixed addition (Renes, Costello and Batina 2015,
+  Algorithm 5, a = −3) with q as (x, y, 1), and converts back (X'Z', Y'Z'², Z'). `double_jac` runs
+  the a = −3 Jacobian doubling software runs (`ecp.c:1503-1545`); it has no exception on P-256
+  (Z = 0 gives Z3 = 0; a prime-order curve has no point with Y = 0).
 
 ### Phases
 
-| Phase | Entered by | Left by | Hardware state |
-| --- | --- | --- | --- |
-| Off | reset; every entry point's return | an entry point | `ENABLE = 0`; System ON IDLE allowed |
-| Powered | entry point writes `ENABLE = 1`, masks `IMR` | an engine start; the exit sequence | clocks on, engines idle |
-| Busy | an AES, HASH or PKA start | completion bit polled (`IRR` source or PKA status) | engine running; PKA SRAM blocked to the CPU while the PKA runs |
-| Fault | a poll bound passes | `PKA_SW_RESET`, then the exit sequence | engine state unknown |
+| Phase | Hardware doing | Entered by | Left by | Owner of the transition |
+| --- | --- | --- | --- | --- |
+| Off | `ENABLE = 0`; System ON IDLE allowed | reset; the exit sequence | `call` writes `ENABLE = 1` | foreground |
+| Powered | block on, `IMR` all masked, the engine's clock on (`CC_MISC.PKA_CLK` or `HASH_CLK` and `DMA_CLK`), engine idle | `HOST_SIGNATURE` reads its reset value 0x20E00000 (SVD) after `ENABLE = 1` | an opcode or DMA start; the exit sequence | foreground |
+| Busy (PKA) | PKA running; PKA SRAM blocked to the CPU (PS, CRYPTOCELL, Internal memories) | an opcode write | `PKA_DONE` reads 1 | foreground (polls) |
+| Busy (HASH) | DMA feeding the block, HASH compressing | the `CC_DIN` length write | `MEM_TO_DIN_INT` and `HASH_BUSY = 0` | foreground (polls) |
+| Fault | engine state unknown | a wait passes its bound; `AHB_ERR_INT` | `PKA_SW_RESET` (PKA) or `HASH_SW_RESET` (HASH, DMA), then the exit sequence; what `HASH_SW_RESET` resets is known only from the SVD field name (unverified), and the DMA has no reset of its own, so correctness rests on the next call reloading everything (below) | foreground |
 
 ### Ownership
 
-| Resource | Owner | Others |
-| --- | --- | --- |
-| CRYPTOCELL `ENABLE`, `CC_*` registers, PKA SRAM | the `hal.cc310` handle, during one entry-point call | nobody; MPSL does not reserve the CryptoCell (`mpsl.rst`, reserved resources) |
-| CRYPTOCELL interrupt | none (masked) | — |
-| ECB | MPSL in BLE images, `hal.ecb` otherwise | unchanged |
-| RNG peripheral | BLE entropy pool, or `hal.rng` | unchanged |
-| BLE job coordinates between units | the BLE provider, in RAM | the PKA is reloaded each unit, so an OpenThread multiplication between two BLE units cannot corrupt the job |
+| Resource | Owner | Others | Guard |
+| --- | --- | --- | --- |
+| CRYPTOCELL `ENABLE`, `CC_*` registers, PKA SRAM | `hal.cc310`, inside one `call` | nobody; MPSL's reserved peripherals do not include the CryptoCell (`mpsl.rst`) | one foreground context |
+| `in_call` | `hal.cc310` | — | foreground only |
+| CRYPTOCELL interrupt | none (masked) | — | — |
+| DWT `CYCCNT` | read by `hal.cc310` for wait bounds; enabled (`DEMCR.TRCENA`, `DWT_CTRL.CYCCNTENA`) on entry if off | debuggers and profilers may read it | read-only use |
+| RAM staging block (64 bytes) | `hal.cc310.hash`, inside one `call` | — | foreground only |
+| ECB | MPSL in BLE images, `hal.ecb` otherwise | unchanged | — |
+| RNG peripheral | BLE entropy pool, or `hal.rng` | unchanged | — |
+| BLE job table, accumulator and scalar | the BLE provider, in RAM | the PKA holds a copy only inside one unit, so an OpenThread call between two BLE units cannot corrupt the job | foreground only |
+| Mbed TLS points (`mbedtls_mpi`) | Mbed TLS | the glue copies them in and out within one hook call | foreground only |
 
 ### Events × phases
 
-| Event | Off | Powered | Busy | Fault |
-| --- | --- | --- | --- | --- |
-| entry point | power up | impossible (one context, no nesting) | impossible | impossible |
-| completion bit | — | — | to Powered | — |
-| poll bound passes | — | — | to Fault | — |
-| CRYPTOCELL interrupt | masked | masked | masked | masked |
-| BLE `service` or OT `process` wants the CC310 | starts its own call | cannot happen: the call has not returned | cannot happen | cannot happen |
-| system reset | Off | Off (`ENABLE` resets to 0) | Off | Off |
+| Event | Off | Powered | Busy (PKA) | Busy (HASH) | Fault | Cleared |
+| --- | --- | --- | --- | --- | --- | --- |
+| `PKA_DONE` = 1 (status, not latched) | — | — | to Powered; next opcode or SRAM access | — | after `PKA_SW_RESET`: reset done | not latched |
+| `PKA_PIPE` ready (status) | — | — | next opcode may be written | — | — | not latched |
+| `IRR.PKA_INT` | cannot latch (off) | latches on PKA completion; masked, never read | same | — | same | `ICR` in the exit sequence; a stale bit is harmless because nothing waits on it |
+| `IRR.MEM_TO_DIN_INT` | — | — | — | DMA input done: wait for `HASH_BUSY = 0` | — | written to `ICR` before the DMA length write that starts the block (TF-M clears before each trigger, `cc3xx_dma.c:177-178`), and again in the exit sequence |
+| `IRR.AHB_ERR_INT` (DMA bus error) | — | — | — | to Fault at once | already in Fault | before the DMA length write, with `MEM_TO_DIN`; in the exit sequence |
+| `HASH_BUSY` = 0 (status) | — | — | — | after `MEM_TO_DIN_INT`: read `HASH_H`, to Powered | — | not latched |
+| `IRR` DMA bits not used (`SRAM_TO_DIN`, `DOUT_TO_SRAM`, `DOUT_TO_MEM`) | — | masked, ignored | ignored | ignored | ignored | `ICR` in the exit sequence |
+| `IRR.RNG_INT` | cannot latch | the RNG is never clocked, so cannot latch | same | same | same | `RNG_ICR`, then `ICR`, in the exit sequence (PS power gating); whether the `RNG_ICR` write lands with the RNG clock off is unverified and harmless either way |
+| a wait passes its bound | — | (`HOST_SIGNATURE`) to Fault | to Fault | to Fault | the reset's own wait: skip to the exit sequence | — |
+| CRYPTOCELL interrupt | masked | masked | masked | masked | masked | — |
+| an ISR | does not enter the driver (IPSR assert) | same | same | same | same | — |
+| system reset | Off | Off (`ENABLE` resets to 0) | Off | Off | Off | — |
 
-### Entry points
+Correctness after a fault never depends on what `ENABLE = 0` resets (the PS does not say; it says
+session keys are retained until CRYPTOCELL is disabled): every call starts the PKA with
+`PKA_SW_RESET` and loads every register it uses, and every hash call loads `HASH_H` and the mode
+before its block.
 
-| Entry point | Caller | Bound |
-| --- | --- | --- |
-| `pka.unit(job)` (BLE) | `ble/crypto.zig` step, from `service` | one unit inside the [nrf-ble.md](nrf-ble.md) slice budget; to be measured |
-| `ecp_init` / point hooks / `ecp_free` (OT) | Mbed TLS inside `process` | one multiplication; to be measured |
-| `hash.block(state, block)` | `mbedtls_internal_sha256_process` | one 64-byte block |
+### Entry points × phases
+
+`call` is the only way in; every row below is one `call`. "Busy" means `call` returns
+`error.Busy` because `in_call` is set; by the invariants no path does this, and the host test
+`cc310: nested call returns Busy and leaves the block on` checks the guard itself.
+
+| Entry point | Caller | Off | Powered | Busy (PKA) | Busy (HASH) | Fault |
+| --- | --- | --- | --- | --- | --- | --- |
+| `cc310_job` unit `table`, `add`, `dbl`, `invert`, `encode` | `ble/crypto.zig` step, from `service` | run | `Busy` | `Busy` | `Busy` | `Busy` |
+| `cc310_job` unit `draw` | same | run (CPU only, no `call`) | run | run | run | run |
+| `double_jac` | Mbed TLS, inside `process` or an `ot*` call | run | `Busy` | `Busy` | `Busy` | `Busy` |
+| `add_mixed` | same | run | `Busy` | `Busy` | `Busy` | `Busy` |
+| `normalize_jac` (also once per point for `normalize_jac_many`) | same | run | `Busy` | `Busy` | `Busy` | `Busy` |
+| `hash.block` | `mbedtls_internal_sha256_process` | run | `Busy` | `Busy` | `Busy` | `Busy` |
+| `grp_capable`, `ecp_init`, `ecp_free` (glue) | Mbed TLS | run (no hardware) | run | run | run | run |
 
 ### Timing and size budget
 
-| Item | Budget | Source |
-| --- | --- | --- |
-| BLE P-256 unit | inside the slice of [nrf-ble.md](nrf-ble.md) (one unit per `service` turn) | nrf-ble.md; per-unit time to be measured |
-| BLE key pair and DH end to end | shorter than the software job | to be measured |
-| OT EC-JPAKE round | shorter than software | to be measured; no Nordic table for CC310 P-256 was found, and a forum figure for CC312 is not used |
-| SHA-256 block | faster than software including power-up and staging copy, or decision 3 leaves it off | to be measured |
-| `ENABLE` power-up to first register write | to be measured | PS, CRYPTOCELL, Power and clock |
-| Flash | the driver's own code; with the BLE backend, the software P-256 tables become dead and drop out | measured by size diff against the opt-out image; the Nordic archives it replaces are tens of KB each |
-| RAM | one staging block and the BLE job coordinates; the PKA's 4 kB SRAM is inside the peripheral | PS, CRYPTOCELL, Internal memories |
+| Item | Value | Source | Used in |
+| --- | --- | --- | --- |
+| CPU clock | 64 MHz | nRF52840 PS, CPU, Electrical specification (CPU performance) | wait bounds in DWT cycles |
+| BLE unit, every kind | target 1 ms | [nrf-ble.md](nrf-ble.md), Slice budget | unit sizes; `selftest_p256` and the BLE gate report each kind's worst |
+| Any single wait (`HOST_SIGNATURE`, `PKA_DONE`, `PKA_PIPE`, `MEM_TO_DIN_INT`, `HASH_BUSY`, a reset) | bound 1 ms (64 000 `CYCCNT` cycles) | derived: no wait may outlast the unit it is part of; the measured worst opcode and power-up times are recorded beside it | Fault |
+| OT hook call (`double_jac`, `add_mixed`, `normalize_jac`, `hash.block`) | target 1 ms each, measured | same derivation | per-call time in the `cc310_timing` self-test |
+| OT multiplication hold (one `mbedtls_ecp_mul` or `_muladd`) | the hook counts (Mbed TLS's `dbl_count` and `add_count` with `MBEDTLS_SELF_TEST`, read on the host for this config) times the measured per-hook time, plus Mbed TLS's software between hooks | derivation; measured on the board | the coexistence pass criterion below |
+| Longest foreground hold in the BLE and Thread image during an EC-JPAKE join | below 200 ms | design reading of `mpsl.h`'s "a few hundred ms", the hard limit [nrf-ble.md](nrf-ble.md) takes (Latency target); software today holds seconds ([openthread.md](openthread.md) timing row) | test plan; over the limit → decision 7 |
+| `ENABLE` power-up to the first register access | measured (`HOST_SIGNATURE` poll count) | the PS CRYPTOCELL chapter gives no figure | the first wait's bound |
+| SHA-256 block | faster than software including power-up and the staging copy, or decision 3 leaves it off | to be measured | decision 3 |
+| Opcode timing, per opcode used on secret data | |t| < 4.5 between fixed and random operands | dudect (Reparaz, Balasch, Verbauwhede 2017) | Constant time |
+| Flash | the driver's own code; with the BLE backend, the software P-256 tables become dead and drop out | measured by size diff against the opt-out image | — |
+| RAM | the 64-byte staging block, the BLE job's table and accumulator (as today); the PKA's 4 kB SRAM is inside the peripheral | nRF52840 PS, CRYPTOCELL, Internal memories | — |
 
 ### Spec rules
 
-| Rule | Source | Where |
-| --- | --- | --- |
-| DMA reaches SRAM only, not flash or QSPI | nRF52840 PS, CRYPTOCELL, DMA | staging buffer |
-| Clear `RNG_ICR` before `ICR`, then `ENABLE = 0`; System ON IDLE waits for `ENABLE = 0` | nRF52840 PS, CRYPTOCELL, Power and clock and Interrupt handling | exit sequence |
-| PKA SRAM is not accessible while the PKA runs | nRF52840 PS, CRYPTOCELL, Internal memories | poll before every SRAM read |
-| SHA-256 padding and length are the caller's (Mbed TLS) | FIPS 180-4 §5.1 | `hash.block` only compresses |
-| Public key validation before use | SEC 1 v2 §3.2.2; Bluetooth Core Vol 3 Part H §2.3.5.6.1 | BLE DH and `ecp_check_pubkey` |
-| Deterministic ECDSA | RFC 6979 | unchanged, Mbed TLS |
-| HMAC, HKDF | RFC 2104, RFC 5869 | unchanged, over SHA-256 |
-| CCM, CMAC | NIST SP 800-38C, SP 800-38B | unchanged |
-| Entropy source | NIST SP 800-90B (CC310 TRNG claims it, PS feature list) | only if decision 4 changes |
+| Rule | Source | Where | Test |
+| --- | --- | --- | --- |
+| DMA reaches SRAM only, not flash or QSPI | nRF52840 PS, CRYPTOCELL, Direct memory access (DMA) | `hash.block` copies every block into the staging buffer | host: `cc310 hash: DMA source is the staging block`; board: KAT from a flash constant |
+| Power gating: no pending task, clear `RNG_ICR` and `ICR`, then `ENABLE = 0`; `RNG_ICR` before `ICR`; System ON IDLE waits for CRYPTOCELL to be disabled | nRF52840 PS, CRYPTOCELL, Usage, Power gating, Interrupt handling | exit sequence, on every path | host: `cc310: every exit path writes RNG_ICR, ICR, ENABLE = 0 in order`; board: `ENABLE` reads 0 after each operation |
+| PKA SRAM is blocked while the PKA runs | nRF52840 PS, CRYPTOCELL, Internal memories | wait for `PKA_DONE` before every SRAM read or write | host: emulator rejects an SRAM access while busy |
+| Clear a latched event before the action that sets it | DRIVER_DESIGN §3 | `MEM_TO_DIN` and `AHB_ERR` in `ICR` before the DMA start | host: register-trace order |
+| A DMA bus error fails the call | SVD `CC_HOST_RGF.IRR.AHB_ERR_INT` (bit 8) | poll `MEM_TO_DIN_INT` or `AHB_ERR_INT` | host: emulator raises `AHB_ERR`; `HardwareFault`, block off |
+| SHA-256 compression only; padding and length are Mbed TLS's | FIPS 180-4 §5.1, §6.2.2 | `hash.block` | board: CAVP SHA-256 byte vectors through Mbed TLS |
+| Complete addition and doubling, a = −3 | Renes, Costello, Batina 2015, Algorithms 4, 5, 6 | `cc310/p256.zig` | host: emulator results against `P256.add`, `P256.dbl` for random, equal, opposite and identity operands |
+| P + 0 = P, 0 + Q = Q, P + P = 2P, P + (−P) = 0 in Mbed TLS's encoding (zero is X = 1, Y = 1, Z = 0) | `ecp.c:641-646`, `:1607-1640` | `add_mixed` glue and hook | host: `openthread crypto: add_mixed hook matches software` (same Mbed TLS build, null hook against a fake hook over `std.crypto`) for each case, with R aliasing P and Q |
+| Q.Z ∉ {0, 1}, or Q.Z with no limbs → `BAD_INPUT_DATA` | `ecp.c:1607-1627` | `add_mixed` glue | host: same test |
+| `normalize_jac` never sees Z = 0; `normalize_jac_many` never sees T_size < 2 but may see a zero point, and then fails as software does | `ecp.c:1313`, `:1361-1362` | glue | host: zero point in T, error equal to software's |
+| `free` after a faulted hook is safe | `ecp.c:2650-2653`, `:2858-2861`; the ALT contract (`ecp.c:34-58`) | `ecp_free` touches no hardware | host: fault injected in a hook, then `mbedtls_ecp_mul` returns `HW_ACCEL_FAILED` and the next call succeeds |
+| Constant time: fixed unit and opcode trace, no flag reads, no `MODINV`/`DIV` | this design (Constant time) | `cc310_job`, `cc310/p256.zig` | host: `cc310_job: every scalar runs the same unit and opcode trace`, `cc310 p256: hook traces are input-independent`; board: `cc310_timing` |
+| Public key validation before use | SEC 1 v2 §3.2.2; Bluetooth Core Vol 3 Part H §2.3.5.6.1 | BLE `start_dh` (`P256.fromSerializedAffineCoordinates`); Mbed TLS `ecp_check_pubkey` | host: off-curve and zero peer keys rejected on both backends |
+| Deterministic ECDSA | RFC 6979 | unchanged, Mbed TLS | board: RFC 6979 A.2.5 |
+| HMAC, HKDF | RFC 2104, RFC 5869 | unchanged, over SHA-256 | board: through Mbed TLS self-tests |
+| CCM, CMAC | NIST SP 800-38C, SP 800-38B | unchanged | — |
+| Entropy source | NIST SP 800-90B (the PS feature list says the CC310 TRNG complies) | only if decision 4 changes | — |
 
 ## Same bytes
 
-The opt-in is comptime and separate per consumer, the `with_ble` pattern in
-`port/nordic/nrf5x/build.zig`: the BLE provider picks the CC310 backend from a HAL option, and the
-OpenThread module adds the ALT defines and their C entry points only under its build option.
-Without either, no CC310 symbol is referenced, so lazy analysis leaves the driver out.
+The opt-ins are comptime and separate per consumer, the `with_ble` pattern in
+`port/nordic/nrf5x/build.zig`:
+
+- BLE: the HAL option `cc310_p256` (default off) makes `crypto.zig` import `cc310_job.zig`;
+  otherwise it imports `p256_job.zig` as today, and nothing references `hal.cc310`, so lazy
+  analysis leaves the driver out.
+- OpenThread: the module options `p256_hooks` and `sha256_hook` (default off). Off, `Owner.p256`,
+  `Owner.sha256_block` and their `Node.Init` fields are `void` (zero-size, no code), the ALT
+  `-D` flags are not passed to the Mbed TLS compile, and `crypto.zig` exports no
+  `mbedtls_internal_*` symbol (the exports sit in a `comptime` block under the options). So
+  `Owner` (embedded in `Node`, built in `Node.init`) has the layout it has today.
+
 `scripts/image_compare.sh BASE HEAD` over every `examples/nordic/nrf5x` image proves it, as it did
 for the BLE work.
 
 ## Test plan (Seeed XIAO nRF52840)
 
-- Known answers on the board, per operation: SHA-256 (NIST CAVP SHA byte vectors, short and long);
-  P-256 point multiply and ECDH (NIST CAVP ECC CDH, P-256); ECDSA sign and verify (RFC 6979 A.2.5,
-  CAVP SigVer); the Bluetooth Core Vol 3 Part H P-256 sample data through the SMP provider;
-  `mbedtls_ecp_self_test` and `mbedtls_ecjpake_self_test` with the hooks on.
+- Host: the emulator-based tests named in Spec rules and Constant time; the Barrett-tag check;
+  the OpenThread glue tests (special cases, aliasing, null hook, fault, zero point in
+  `normalize_jac_many`) against Mbed TLS's software path in the same build.
+- Known answers on the board, per operation: SHA-256 (NIST CAVP SHA byte vectors, short and long,
+  from flash and from RAM); P-256 point multiply and ECDH (NIST CAVP ECC CDH, P-256); ECDSA sign and
+  verify (RFC 6979 A.2.5, CAVP SigVer); the Bluetooth Core Vol 3 Part H P-256 sample data through
+  the SMP provider; `mbedtls_ecp_self_test` and `mbedtls_ecjpake_self_test` with the hooks on.
 - Hardware against software: one image runs each operation both ways on random inputs from the
   entropy pool, compares the bytes, and reports DWT cycle counts; this decides decision 3 and
   fills the timing rows above. Off-curve and zero inputs are rejected on both paths.
-- `ENABLE` reads 0 after every operation; a forced poll-bound failure leaves the block off and
-  the next operation correct.
-- The existing `selftest/p256.zig` and BLE gate run with the CC310 backend: LESC pairing with
-  the ESP peer completes and the per-unit time stays inside the slice.
-- An OpenThread joiner with the hooks joins a commissioner (EC-JPAKE over DTLS), and SRP
-  registers (ECDSA); then the BLE and Thread coexistence image pairs and joins in one run.
+- `cc310_timing`: the opcode t-tests and per-unit timing of Constant time; it passes when every
+  opcode used on secret data stays under the threshold and every unit kind and hook call stays
+  under 1 ms.
+- `ENABLE` reads 0 after every operation; a forced wait-bound failure (bound set to zero in a test
+  build) and an `AHB_ERR` (DMA from an address outside SRAM, in a test build) each leave the block
+  off and the next operation correct.
+- `selftest_p256` and the BLE gate with the CC310 backend: LESC pairing with the ESP peer completes
+  and every unit kind's worst time stays inside the slice.
+- An OpenThread joiner with the hooks joins a commissioner (EC-JPAKE over DTLS), and SRP registers
+  (ECDSA). Then the BLE and Thread coexistence image joins while a BLE connection is open; pass:
+  the join completes, the BLE connection stays up, and the longest foreground hold during the join
+  is below 200 ms (Timing budget).
 
 ## Prior art
 
 | Source | Licence | What it solves | Reused | Why this differs |
 | --- | --- | --- | --- | --- |
 | nrfxlib `crypto/` (`nrf_cc310_platform`, `_mbedcrypto`, `_bl`) | Nordic 5-Clause; clause 5 forbids disassembly | the vendor driver | ABI facts from `nm` and build attributes only | see the route table |
-| Zephyr `entropy_cc3xx` and `nrf_security` (sdk-nrf) | Nordic 5-Clause glue | CTR-DRBG entropy; PSA driver selection | the single-priority rule (`CC3XX_ATOMIC_LOCK` Kconfig) as one-context reasoning | Zephyr links the PSA library through an Oberon core this tree does not have |
-| TF-M `tf-psa-crypto-drivers`, `vendor/arm/cc3xx/low_level_driver` | BSD-3-Clause | register-level AES, hash, PKA, EC, ECDSA, ECDH, TRNG, with `CC3XX_CONFIG_HW_VERSION_CC310` branches (PKA SRAM size, no HMAC XOR, DMA masks) | the reference for register sequences and opcode use | blocking C calls; this driver splits the PKA work into units; its CC310 EC path's test coverage is unverified |
-| Mbed TLS ALT and PSA driver wrappers | Apache-2.0 | the hook points | `SHA256_PROCESS_ALT`, `ECP_INTERNAL_ALT` with run-time `grp_capable` fallback | PSA wrappers need a PSA core |
-| OpenThread PR #2628 (nRF52840 CryptoCell) | BSD-3 glue over a closed SDK library | AES, whole-module `ECP_ALT` and SHA-256 ALT | the choice of SHA-256 and ECP as the worthwhile targets | the library it used is gone; whole-module `ECP_ALT` drops the software fallback |
-| Adafruit_nRFCrypto | MIT wrapper over a hard-float blob | Arduino hash, HMAC, random, ECC | nothing | hard-float only |
-| `ble/p256_job.zig`, `ble/crypto.zig` | this tree | sliced P-256 under MPSL timing | the `Unit` shape, the slice budget and the provider interface | the arithmetic moves to the PKA |
+| Zephyr `entropy_cc3xx` and `nrf_security` (sdk-nrf) | Nordic 5-Clause glue | CTR-DRBG entropy; PSA driver selection | the single-priority rule (`CC3XX_ATOMIC_LOCK` Kconfig, unverified) as one-context reasoning | Zephyr links the PSA library through an Oberon core this tree does not have |
+| TF-M `tf-psa-crypto-drivers`, `vendor/arm/cc3xx/low_level_driver` | BSD-3-Clause | register-level AES, hash, PKA, EC, ECDSA, ECDH, TRNG, with `CC3XX_CONFIG_HW_VERSION_CC310` branches (PKA SRAM size, no HMAC XOR, DMA masks) | opcode numbers and encoding (`cc3xx_pka.c:76-100`, `:645-754`), `MODMUL` then `AND` N-mask, inversion by `MODEXP` p − 2, `PKA_L` setup, the P-256 Barrett tag, clear-before-trigger for DMA | its scalar multiplication (`cc3xx_ec_weierstrass.c:708-857`, a signed two-bit window over ±P, ±2P, ±4P) is not constant time on the CPU: the loop length follows the padded scalar's bit size (`:768`), the window picks a PKA register by the secret index (`:794`), and its addition branches on `ALU_OUT_ZERO` (`:561`) and on Z = 0 (`:502`); its DPA options add scalar blinding, splitting and a random Z. It is blocking and remaps registers; it never checks `AHB_ERR`. Its CC310 EC path's test coverage is unverified |
+| Mbed TLS ALT and PSA driver wrappers | Apache-2.0 | the hook points | `SHA256_PROCESS_ALT`, `ECP_INTERNAL_ALT` with run-time `grp_capable` fallback; its a = −3 Jacobian doubling | PSA wrappers need a PSA core |
+| OpenThread PR #2628 (nRF52840 CryptoCell) | BSD-3 glue over a closed SDK library | AES, whole-module `ECP_ALT` and SHA-256 ALT | the choice of SHA-256 and ECP as the worthwhile targets (unverified) | the library it used is gone; whole-module `ECP_ALT` drops the software fallback |
+| Adafruit_nRFCrypto | MIT wrapper over a hard-float blob | Arduino hash, HMAC, random, ECC | nothing | hard-float only (unverified) |
+| `ble/p256_job.zig`, `ble/crypto.zig` | this tree | sliced P-256 under MPSL timing | the algorithm, the select, the complete formulas, the draw, the slice budget, the constant-time test's shape, the provider interface | the field arithmetic moves to the PKA; units are whole point operations |
 | `hal/rng.zig`, `ble/entropy.zig` | this tree | the entropy owner | kept as the only entropy source | — |
 
 ## Shared patterns
 
-- [nrf-ble.md](nrf-ble.md): the single foreground context, the slice budget, MPSL's resources.
+- [nrf-ble.md](nrf-ble.md): the single foreground context, the slice budget, the constant-time
+  rule, MPSL's resources and latency limit.
 - [openthread.md](openthread.md): `Owner` hooks and the hardware-crypto table.
 - [interrupts.md](interrupts.md): vector tables and default handlers; this driver installs none.
 
@@ -197,8 +454,9 @@ for the BLE work.
 Decisions for David, each with a recommendation:
 
 1. **Route.** Recommended: the register-level Zig driver. Alternatives: compile TF-M's BSD C
-   driver as a dependency (less new code, but blocking calls and no slicing), or link
-   `nrf_cc310_platform` for TRNG and DRBG only (does not reach P-256).
+   driver as a dependency (less new code, but blocking calls, no slicing, and the CPU-visible
+   branches in Constant time), or link `nrf_cc310_platform` for TRNG and DRBG only (does not reach
+   P-256).
 2. **Mbed TLS hook for P-256.** Recommended: `ECP_INTERNAL_ALT` (point hooks, software fallback
    kept). Alternative: whole-module `ECP_ALT` as in OpenThread PR #2628.
 3. **SHA-256 on CC310.** Recommended: build the hook, enable it only if the hardware-against-software
@@ -210,3 +468,8 @@ Decisions for David, each with a recommendation:
 6. **nrfxlib v3.4.3.** Its `crypto/` change is documentation only (binaries identical to v3.4.2);
    the rest is MPSL front-end-module libraries. This design links no nrfxlib crypto, so it does not
    need the bump. Recommended: move the port's pin in a separate port-maintenance PR.
+7. **EC-JPAKE in the BLE and Thread image, if the hold stays over the limit.** The hooks shorten
+   one multiplication but cannot split it: `ECP_RESTARTABLE` is excluded by `ECP_INTERNAL_ALT`.
+   If the coexistence test measures a hold above 200 ms, the choices are: the application starts a
+   join only with no BLE connection open (recommended: no new code, and joining is rare), or a
+   restartable multiplication outside Mbed TLS (a new OpenThread crypto hook; large).
