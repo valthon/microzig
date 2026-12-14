@@ -86,6 +86,9 @@ pub const Runtime = struct {
     device: *usb.DeviceInterface,
     descriptor: *const Descriptor,
     line_coding: LineCoding align(4),
+    /// DTR from the host's last SET_CONTROL_LINE_STATE (CDC PSTN 1.2, §6.3.12, wValue D0).
+    /// Serial programs usually set it when they open the port and clear it when they close it.
+    dtr: bool,
     notifi_ready: std.atomic.Value(bool),
 
     rx_data: []u8,
@@ -183,6 +186,7 @@ pub const Runtime = struct {
             .device = device,
             .descriptor = descriptor,
             .line_coding = .init,
+            .dtr = false,
             .notifi_ready = .init(true),
 
             // `init` provides a data buffer, which we split in half for rx and tx data.
@@ -216,7 +220,10 @@ pub const Runtime = struct {
         return switch (mgmt_request) {
             .SetLineCoding => if (setup.length.native() == class_data_len) usb.ack else usb.nak,
             .GetLineCoding => std.mem.asBytes(&self.line_coding),
-            .SetControlLineState => usb.ack,
+            .SetControlLineState => blk: {
+                self.dtr = setup.value.native() & 1 != 0;
+                break :blk usb.ack;
+            },
             .SendBreak => usb.ack,
             else => usb.nak,
         };
@@ -360,6 +367,23 @@ test "GET_LINE_CODING replies with the 7-byte line coding structure" {
         &.{ 0x00, 0xC2, 0x01, 0x00, 0, 0, 8 },
         cdc.class_request(&setup).?,
     );
+}
+
+test "SET_CONTROL_LINE_STATE records DTR from wValue bit 0" {
+    var cdc: Runtime = undefined;
+    cdc.dtr = false;
+    var setup: usb.types.SetupPacket = .{
+        .request_type = .{ .recipient = .interface, .type = .class, .direction = .out },
+        .request = @backingInt(ManagementRequestType.SetControlLineState),
+        .value = .from(0b11), // DTR and RTS
+        .index = .from(0),
+        .length = .from(0),
+    };
+    try std.testing.expect(cdc.class_request(&setup) != null);
+    try std.testing.expect(cdc.dtr);
+    setup.value = .from(0b10); // RTS only
+    try std.testing.expect(cdc.class_request(&setup) != null);
+    try std.testing.expect(!cdc.dtr);
 }
 
 /// Models a HAL with one outstanding IN packet and a host bulk read whose length
