@@ -71,6 +71,12 @@ pub const PolledClock = struct {
         return .{ .ticks_per_ms = microzig.hal.clocks.get_freqs().hclk / 1000 };
     }
 
+    pub fn now_us(self: PolledClock) u64 {
+        const ticks = read_stk_cnt();
+        const ms = ticks / self.ticks_per_ms;
+        return ms * 1000 + (ticks % self.ticks_per_ms) * 1000 / self.ticks_per_ms;
+    }
+
     pub fn now_ms(self: PolledClock) u64 {
         return read_stk_cnt() / self.ticks_per_ms;
     }

@@ -30,6 +30,10 @@ RM is the WCH CH32F/V20x_V30x_V31x Reference Manual V2.5, EVT is `openwch/ch32v3
   It counts and drops lines when the queue fills.
   IPv4 and IPv6 reassembly can each keep three of the twelve pool buffers. The example disables
   out-of-order TCP queuing so six buffers remain outside the reassembly budget for RX and TX.
+- `examples/wch/ch32v/src/sd_ethernet.zig`: reuses the TCP echo and polls the same network interface
+  while the SD driver waits. SD read-back comparisons and failures share the console with Ethernet stats.
+- `examples/wch/ch32v/src/net/usb_console.zig`: optional USB CDC logging for both examples.
+  With `-Dusb_console=true`, the poll hook services USB while SD is busy.
 
 ## Invariants
 
@@ -47,8 +51,8 @@ RM is the WCH CH32F/V20x_V30x_V31x Reference Manual V2.5, EVT is `openwch/ch32v3
   A frame returned by DMA that spans descriptors, has ES, has a checksum error (FT set and
   IPHCE or PCE set, RM Table 27-18), or does not fit the caller's buffer is dropped and counted.
 - `DMASR` is cleared with raw writes of the flags just handled; a read-modify-write would clear all of them.
-- `init`
-  enables `ETHMACEN`, `ETHMACTXEN` and `ETHMACRXEN`. The link-change interrupt is enabled in `DMAIER`
+- `init` returns `PinsInUse` if SDIO owns PC8/PC9 (`SDIOEN` set and `ETHMACEN` clear, RM Table 10-44).
+  Otherwise it enables `ETHMACEN`, `ETHMACTXEN` and `ETHMACRXEN`. The link-change interrupt is enabled in `DMAIER`
   so that `PLS` latches, and stays disabled in the interrupt controller.
 - `MACCR.PR` is set, connecting the PHY's 50 ohm resistors. Pair and polarity "automatic" is the value EVT
   writes (`PHY_PN_SWITCH_AUTO`), which the RM calls reserved.
@@ -177,7 +181,7 @@ open can still be queued when it closes.
 
 | Call | `off` | `negotiating` | `up` | `cooldown` | `recovering` |
 | --- | --- | --- | --- | --- | --- |
-| `init` | run | `AlreadyInitialized` | `AlreadyInitialized` | `AlreadyInitialized` | `AlreadyInitialized` |
+| `init` | run, or `PinsInUse` if SDIO holds PC8/PC9 | `AlreadyInitialized` | `AlreadyInitialized` | `AlreadyInitialized` | `AlreadyInitialized` |
 | `deinit` | no-op | run | run | run | run |
 | `recv` | `InternalError` | step link, no frame, link down | step link, return a frame or none, link up | step link, no frame, link down | run a step, no frame, link up |
 | `send` | `InternalError` | `LinkDown` | run; `OutOfMemory` if the TX ring is full or frame is outside 14–1514 bytes; `InternalError` for malformed IP | `LinkDown` | `OutOfMemory` |

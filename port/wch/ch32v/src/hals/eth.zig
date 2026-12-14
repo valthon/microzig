@@ -137,12 +137,15 @@ pub const Ethernet = struct {
         stop_timeouts: u32 = 0,
     };
 
-    pub const InitError = error{ AlreadyInitialized, UnsupportedClock, ClockInUse, Timeout, InvalidMac };
+    pub const InitError = error{ AlreadyInitialized, UnsupportedClock, ClockInUse, Timeout, InvalidMac, PinsInUse };
 
     /// Keep this handle stationary, and use one handle for the peripheral.
     /// Call from a single foreground context with a running PolledClock.
     pub fn init(self: *Ethernet, clock: PolledClock, address: [6]u8) InitError!void {
         if (self.phase != .off) return error.AlreadyInitialized;
+        // RM Table 10-44: enabling ETHMAC moves the SDIO D0/D1 pair.
+        const ahb = rcc.AHBPCENR.read();
+        if (ahb.SDIOEN != 0 and ahb.ETHMACEN == 0) return error.PinsInUse;
         if (address[0] & 1 != 0 or std.mem.allEqual(u8, &address, 0)) return error.InvalidMac;
         if (clocks.get_freqs().hclk < 50_000_000 or rcc.CTLR.read().HSERDY == 0)
             return error.UnsupportedClock;

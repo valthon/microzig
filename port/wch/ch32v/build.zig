@@ -292,6 +292,7 @@ pub fn build(b: *std.Build) void {
 
     for ([_][]const u8{
         "src/hals/pllmul.zig",
+        "src/hals/sdio_params.zig",
         "src/hals/eth/link_machine.zig",
         "src/hals/eth/ring.zig",
         "src/hals/eth/checksum.zig",

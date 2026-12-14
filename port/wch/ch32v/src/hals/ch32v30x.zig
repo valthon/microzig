@@ -1,10 +1,12 @@
 const microzig = @import("microzig");
 pub const d8c = @import("variant").d8c;
+pub const sdio = if (@import("variant").ethernet) @import("sdio.zig") else void;
 pub const eth = if (@import("variant").ethernet) @import("eth.zig") else void;
 pub const pins = @import("pins.zig");
 pub const gpio = @import("gpio.zig");
 pub const clocks = @import("clocks.zig");
 pub const time = @import("time.zig");
+pub const dma = @import("dma.zig");
 pub const i2c = @import("i2c.zig");
 pub const usart = @import("usart.zig");
 pub const usb = @import("usbhs.zig");
