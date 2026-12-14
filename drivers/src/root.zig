@@ -220,6 +220,11 @@ pub const time = struct {
     }
 };
 
+pub const storage = struct {
+    pub const sd_card = @import("storage/sd_card.zig");
+    pub const SD_Card = sd_card.SD_Card;
+};
+
 pub const kv_store = @import("kv_store.zig");
 
 pub const DateTime = @import("base/DateTime.zig");
@@ -229,6 +234,8 @@ pub const base = struct {
     pub const StreamDevice = @import("base/StreamDevice.zig");
     pub const Digital_IO = @import("base/Digital_IO.zig");
     pub const ClockDevice = @import("base/ClockDevice.zig");
+    pub const BlockDevice = @import("base/BlockDevice.zig");
+    pub const SD_Host = @import("base/SD_Host.zig");
     pub const BlockMemory = @import("base/BlockMemory.zig");
     pub const IEEE802154_Radio = @import("base/IEEE802154_Radio.zig");
     pub const I2C_Device = @import("base/I2C_Device.zig");
@@ -267,6 +274,7 @@ test {
     _ = time;
     _ = DateTime;
     _ = kv_store;
+    _ = storage.sd_card;
 
     _ = base.DatagramDevice;
     _ = base.StreamDevice;
