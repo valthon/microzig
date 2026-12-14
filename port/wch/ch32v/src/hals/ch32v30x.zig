@@ -1,4 +1,5 @@
 const microzig = @import("microzig");
+pub const d8c = @import("variant").d8c;
 pub const pins = @import("pins.zig");
 pub const gpio = @import("gpio.zig");
 pub const clocks = @import("clocks.zig");
