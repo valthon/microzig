@@ -357,6 +357,24 @@ pub fn build(b: *std.Build) void {
         }
     }
 
+    const portable_sar_source = h2_negative_sources.add("h2_portable_sar.zig",
+        \\const microzig = @import("microzig");
+        \\pub const rng_sar_entropy = true;
+        \\pub const microzig_options: microzig.Options = .{
+        \\    .hal = .{ .radio = .{ .radios = .{ .ieee802154 = true } } },
+        \\};
+        \\comptime { microzig.export_startup(); }
+        \\pub fn main() void {}
+    );
+    const portable_sar = mb.add_firmware(.{
+        .name = "h2-portable-sar",
+        .target = mb.ports.esp.with_portable_ieee802154(mb.ports.esp.chips.esp32_h2),
+        .optimize = .ReleaseSmall,
+        .root_source_file = portable_sar_source,
+    });
+    portable_sar.exe.expect_errors = .{ .contains = "rng_sar_entropy with H2 portable IEEE 802.15.4 requires the RF hold from OpenThread step 2" };
+    test_step.dependOn(&portable_sar.exe.step);
+
     const stock_ble_rng_source = h2_negative_sources.add("h2_ble_rng_without_ble.zig",
         \\const microzig = @import("microzig");
         \\comptime { microzig.export_startup(); }
@@ -793,7 +811,7 @@ pub fn build(b: *std.Build) void {
         .{ .chips = &.{ .esp32_c3, .esp32_c6 }, .name = "selftest_shared_regs", .file = "src/selftest_shared_regs.zig" },
         .{ .chips = &.{ .esp32_c3, .esp32_c6, .esp32_h2 }, .name = "debug_attach_probe", .file = "src/debug_attach_probe.zig" },
         .{ .name = "selftest_temperature", .file = "src/selftest_temperature.zig", .chips = &.{.esp32_h2} },
-        .{ .name = "selftest_rng", .file = "src/selftest_rng.zig", .chips = &.{.esp32_h2} },
+        .{ .name = "selftest_rng", .file = "src/selftest_rng.zig", .chips = &.{ .esp32_c6, .esp32_h2 } },
         .{ .chips = &.{ .esp32_c3, .esp32_c6, .esp32_h2 }, .name = "selftest_timers", .file = "src/selftest_timers.zig" },
         .{ .chips = &.{ .esp32_c3, .esp32_c6, .esp32_h2 }, .name = "selftest_rwdt", .file = "src/selftest_rwdt.zig", .features = .{ .flashless = false } },
         .{ .chips = &.{.esp32_c6}, .name = "selftest_restart", .file = "src/selftest_restart.zig", .features = .{ .image_boot_only = true } },

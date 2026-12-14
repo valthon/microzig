@@ -1100,6 +1100,17 @@ pub fn build(b: *std.Build) void {
     });
     test_step.dependOn(&b.addRunArtifact(c6_interrupt_tests).step);
 
+    const phy_source_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/hal/source_check_phy_test.zig"),
+            .target = b.graph.host,
+            .optimize = optimize,
+        }),
+    });
+    const run_phy_source_tests = b.addRunArtifact(phy_source_tests);
+    run_phy_source_tests.setCwd(b.path("."));
+    test_step.dependOn(&run_phy_source_tests.step);
+
     const rng_tests = b.addTest(.{
         .root_module = b.createModule(.{
             .root_source_file = b.path("src/hal/rng.zig"),
@@ -1108,6 +1119,34 @@ pub fn build(b: *std.Build) void {
         }),
     });
     test_step.dependOn(&b.addRunArtifact(rng_tests).step);
+
+    for ([_][]const u8{ "ESP32-C6", "ESP32-H2" }) |chip_name| {
+        const sar_options = b.addOptions();
+        sar_options.addOption([]const u8, "chip_name", chip_name);
+        const sar_host = b.createModule(.{ .root_source_file = b.path("src/hal/test_sar_microzig.zig") });
+        sar_host.addOptions("sar-test-options", sar_options);
+        const sar_tests = b.createModule(.{
+            .root_source_file = b.path("src/hal/test_rng_sar.zig"),
+            .target = target,
+            .optimize = optimize,
+        });
+        sar_tests.addImport("microzig", sar_host);
+        test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = sar_tests })).step);
+
+        const panic_tests = b.addTest(.{
+            .root_module = sar_tests,
+            .test_runner = .{ .path = b.path("src/hal/test_sar_panic_runner.zig"), .mode = .simple },
+        });
+        for ([_][]const u8{
+            "SAR explicit stop reports the failed source clear after cleanup",
+            "SAR RF hold reports the failed calibration clear after cleanup",
+            "ADC initialization succeeds after later SAR writes confirm the bus drained",
+        }) |test_name| {
+            const run = b.addRunArtifact(panic_tests);
+            run.addArg(test_name);
+            test_step.dependOn(&run.step);
+        }
+    }
 
     const ecc_tests = b.addTest(.{
         .root_module = b.createModule(.{

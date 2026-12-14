@@ -428,3 +428,50 @@ pub fn calibrate_slow_clock() error{SlowClockCalibrationTimeout}!void {
 pub fn slowclk_cal() u32 {
     return slowclk_period >> (19 - 12);
 }
+
+pub const FallibleWriteError = Error || error{DrainTimeout};
+
+/// SAR entropy owns recovery across the sequence of writes. Report an
+/// undrained transfer or failed restoration so it can still clean up.
+pub fn write_mask_fallible(reg: u8, comptime msb: u3, comptime lsb: u3, value: u8) FallibleWriteError!void {
+    const cs = microzig.interrupt.enter_critical_section();
+    defer cs.leave();
+    guard_lp_clocks();
+    if (is_h2) wait_h2_idle() catch return error.DrainTimeout;
+    const saved = master.ANA_CONF1.read();
+    defer master.ANA_CONF1.write(saved);
+    shared.modify(&master.ANA_CONF1, .{ .READ_MASK = 0xfffdff });
+    if (master.ANA_CONF2.read().SAR_MST_SEL != 0) {
+        try update_fallible("I2C0_CTRL", reg, msb, lsb, value);
+    } else {
+        try update_fallible("I2C1_CTRL", reg, msb, lsb, value);
+    }
+}
+
+fn drain_sar_transfer(comptime name: []const u8) error{DrainTimeout}!void {
+    const idle = if (is_h2) wait_h2_idle() else wait_idle(name);
+    idle catch return error.DrainTimeout;
+}
+
+fn update_fallible(comptime name: []const u8, reg: u8, comptime msb: u3, comptime lsb: u3, value: u8) FallibleWriteError!void {
+    const old = read_register(name, reg) catch |err| {
+        try drain_sar_transfer(name);
+        return err;
+    };
+    const mask: u8 = @intCast(((@as(u16, 1) << (@as(u4, msb) - lsb + 1)) - 1) << lsb);
+    const data = (old & ~mask) | ((value << lsb) & mask);
+    write_verified(name, reg, data, mask) catch |err| {
+        try drain_sar_transfer(name);
+        if (is_h2) {
+            write_verified(name, reg, old, mask) catch {
+                try drain_sar_transfer(name);
+                const restored = read_register(name, reg) catch {
+                    try drain_sar_transfer(name);
+                    return error.VerificationFailed;
+                };
+                if (restored & mask != old & mask) return error.VerificationFailed;
+            };
+        }
+        return err;
+    };
+}

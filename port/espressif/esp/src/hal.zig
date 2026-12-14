@@ -31,11 +31,13 @@ pub const ledc = switch (compatibility.chip) {
 };
 pub const radio = if (compatibility.chip == .esp32_h2) @import("hal/radio/esp32_h2.zig") else @import("hal/radio.zig");
 pub const rng = struct {
-    const impl = @import("hal/rng.zig");
-    pub const random_u32 = impl.random_u32;
-    pub const read = impl.read;
+    pub const random_u32 = rng_impl.random_u32;
+    pub const read = rng_impl.read;
     /// Number of controller RNG timing failures, wrapping at 32 bits.
-    pub const ble_spacing_timeouts = impl.ble_spacing_timeouts;
+    pub const ble_spacing_timeouts = rng_impl.ble_spacing_timeouts;
+    pub const sar_entropy = rng_impl.sar_entropy;
+    pub const sar_entropy_ready = rng_impl.sar_entropy_ready;
+    pub const random_u32_checked = rng_impl.random_u32_checked;
 };
 pub const rmt = @import("hal/rmt.zig");
 pub const rom = @import("hal/rom.zig");
@@ -50,12 +52,10 @@ pub const temperature = @import("hal/temperature.zig");
 pub const twai = @import("hal/twai.zig");
 pub const uart = @import("hal/uart.zig");
 pub const usb_serial_jtag = @import("hal/usb_serial_jtag.zig");
-
 fn unported(comptime name: []const u8, comptime module: type) type {
     compatibility.require_not_esp32_h2("hal." ++ name);
     return module;
 }
-
 comptime {
     if (!builtin.is_test) {
         const radios = microzig.options.hal.radio.radios;
@@ -276,3 +276,5 @@ pub const aes = @import("hal/aes.zig");
 pub const rsa = @import("hal/rsa.zig");
 
 pub const ecc = @import("hal/ecc.zig");
+
+const rng_impl = @import("hal/rng.zig");

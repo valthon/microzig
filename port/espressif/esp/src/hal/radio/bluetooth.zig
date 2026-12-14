@@ -12,7 +12,7 @@ const osi = @import("osi.zig");
 const analog = @import("../analog/esp32_c6.zig");
 const p = microzig.chip.peripherals;
 const cs_enter = microzig.interrupt.enter_critical_section;
-
+const rng = @import("../rng.zig");
 const Core = controller.Core(Chip);
 pub const Controller = Core.Controller;
 pub const Error = Core.Error;
@@ -198,10 +198,10 @@ const CoexModemHw = struct {
         modem_reset.pulse(&p.MODEM_SYSCON.MODEM_RST_CONF);
     }
 };
-
 extern fn phy_init_param_set(u8) void;
 extern fn phy_bbpll_en_usb(bool) void;
 fn phy_enable() void {
+    if (comptime rng.sar_option_enabled()) rng.hold_rf(.c6_ble);
     analog.phy_clocks_set_enabled(true);
     analog.calibration_clocks_set_enabled(true);
     defer {
