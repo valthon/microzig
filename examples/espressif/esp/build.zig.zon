@@ -8,6 +8,7 @@
         .lwip = .{ .path = "../../../modules/lwip" },
         .foundation_libc = .{ .path = "../../../modules/foundation-libc" },
         .dhcp_server = .{ .path = "../../../modules/dhcp-server" },
+        .zigbee = .{ .path = "../../../modules/zigbee", .lazy = true },
     },
     .paths = .{
         "README.md",
