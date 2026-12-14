@@ -16,10 +16,14 @@ serial/jtag port is the USB-C connector itself.
 
 ## How to flash the image onto the device
 
+The commands use [esptool](https://github.com/espressif/esptool) v5 (`pip install esptool`).
+Its default `--before default-reset` enters download mode and `--after hard-reset` starts the
+image when it is done.
+
 - esp image
 
 ```sh
-esptool.py --chip esp32c3 --baud 460800 --before default_reset --after hard_reset write_flash \
+esptool --chip esp32c3 --baud 460800 write-flash \
         0x0 bootloader.bin 0x8000 partition_table.bin 0x10000 zig-out/firmware/esp32_c3_blinky.bin
 ```
 NOTE: you have to provide a [bootloader](https://docs.espressif.com/projects/esp-idf/en/stable/esp32c3/api-guides/bootloader.html) and a [partition table](https://docs.espressif.com/projects/esp-idf/en/stable/esp32c3/api-guides/partition-tables.html).
@@ -27,20 +31,37 @@ NOTE: you have to provide a [bootloader](https://docs.espressif.com/projects/esp
 - [direct boot image](https://github.com/espressif/esp32c3-direct-boot-example)
 
 ```sh
-esptool.py --chip esp32c3 --baud 460800 --before default_reset --after hard_reset write_flash 0x0 \
+esptool --chip esp32c3 --baud 460800 write-flash 0x0 \
     zig-out/firmware/esp32_c3_direct_boot_blinky.bin
 ```
 
 - flashless image
 
 ```sh
-esptool.py --chip esp32c3 --baud 460800 --no-stub load_ram zig-out/firmware/esp32_c3_flashless_blinky.bin
+esptool --chip esp32c3 --baud 460800 --no-stub load-ram zig-out/firmware/esp32_c3_flashless_blinky.bin
 ```
 
 For the esp32c6, and for the XIAO ESP32C6 board example, the commands are the same with
 `--chip esp32c6` and the matching firmware name, for example:
 
 ```sh
-esptool.py --chip esp32c6 --baud 460800 --before default_reset --after hard_reset write_flash 0x0 \
+esptool --chip esp32c6 --baud 460800 write-flash 0x0 \
     zig-out/firmware/esp32_c6_direct_boot_blinky.bin
 ```
+
+On the esp32c6, esptool's hard reset is an RTS pulse on the USB Serial/JTAG port: a core reset
+that does not re-sample the strapping pins, and the port stays connected. If an esp32c6
+application stays silent after flashing, press the board's reset (EN) button or power-cycle it.
+esptool does not offer its `--after watchdog-reset` on the esp32c6, because its
+[troubleshooting guide](https://docs.espressif.com/projects/esptool/en/latest/esp32c6/troubleshooting.html#watchdog-reset-limitations)
+says that reset can freeze the chip until a power cycle. Where nobody can reach the board,
+`scripts/esp32c6_watchdog_boot.py` does that RTC watchdog chip reset anyway. The port should
+re-enumerate. If it does not come back and the application keeps USB Serial/JTAG on, the chip
+may have frozen; power-cycle it:
+
+```sh
+python scripts/esp32c6_watchdog_boot.py COM12
+```
+
+The script enters download mode first; pass `--before no-reset` if the chip is already in it,
+for example after `esptool --chip esp32c6 --after no-reset write-flash ...`.

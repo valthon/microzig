@@ -1,7 +1,8 @@
 //! Flash the matching ReleaseSmall bench image on each ESP board at the
 //! application partition (0x10000 on the C6 bench). Log both USB Serial/JTAG consoles.
-//! On the C6 pair use USB-JTAG reset for the XIAO and wdt_reset.py for the
-//! Super Mini, then reopen the re-enumerated ports. After reset, send `p`
+//! On the C6 pair use USB-JTAG reset for the XIAO and
+//! ../scripts/esp32c6_watchdog_boot.py for the Super Mini, then reopen the
+//! re-enumerated ports. After reset, send `p`
 //! to the peer (short 0x0003) within 15 s and wait for `PEER ready`. Send
 //! `t` to the test board (short 0x0001) within its own 15 s role window.
 //! Both roles use channel 25 and PAN 0x1234.
