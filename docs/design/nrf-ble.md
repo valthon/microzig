@@ -42,7 +42,7 @@ The layout as implemented; a change to a name here changes this doc in the same 
 | `port/nordic/nrf5x/src/hal/radio/ble/hci_command.zig` | Pure: validate an HCI command packet, call the matching `sdc_hci_cmd_*` through a function table, encode Command Complete or Command Status. |
 | `port/nordic/nrf5x/src/hal/radio/ble/memory.zig` | Pure: comptime pool bound for the role configuration. |
 | `port/nordic/nrf5x/src/hal/radio/ble/entropy.zig` | The entropy pool (Entropy pool): `start`, the RNG interrupt handler that fills the ring, the foreground `take` with its deadline, which serves `rand_poll` and the provider's `random_fn`, and the non-blocking whole-draw take the key-pair job uses. The ring arithmetic is a pure function with host tests. |
-| `port/nordic/nrf5x/src/hal/radio/ble/crypto.zig` | `SMP_Crypto` for the nRF: randomness from the pool; the key-pair job's draw (non-blocking, with its own entropy deadline) and the DH job's point validation; one `p256_job.zig` unit per `step_fn`; `encrypt_fn` through MPSL's `mpsl_ecb_block_encrypt_extended` on the ECB peripheral, from the provider's own RAM staging (contract below). Holds one job at a time in the caller-owned provider. `last_unit` (port-side, not part of `SMP_Crypto`) names the kind of unit the last `step_fn` ran (`draw` also when the draw found too few bytes), for the gate's wrapper. |
+| `port/nordic/nrf5x/src/hal/radio/ble/crypto.zig` | `SMP_Crypto` for the nRF: randomness from the pool; the key-pair job's draw (non-blocking, with its own entropy deadline) and the DH job's point validation; one unit of the P-256 job per `step_fn`, the job being `p256_job.zig`, or `cc310_job.zig` on the CryptoCell with the HAL option `cc310_p256` (designed in [nrf-cc310.md](nrf-cc310.md), not built yet), and `Unit` the chosen job's unit enum; `encrypt_fn` through MPSL's `mpsl_ecb_block_encrypt_extended` on the ECB peripheral, from the provider's own RAM staging (contract below). Holds one job at a time in the caller-owned provider. `last_unit` (port-side, not part of `SMP_Crypto`) names the kind of unit the last `step_fn` ran (`draw` also when the draw found too few bytes), for the gate's wrapper. |
 | `port/nordic/nrf5x/src/hal/radio/ble/p256_job.zig` | Pure: the sliced, constant-time P-256 scalar multiplication built on `std.crypto.ecc.P256`'s public declarations, with host tests against `P256.mul` (P-256 is sliced). |
 | `port/nordic/nrf5x/src/hal/time.zig:time_ready`, `read_unchecked` | `time_ready` is pure: whether a `hal.time` call may proceed, from the BLE option and whether the RTC has started; the panic below is its false branch. `get_time_since_boot`, through which every public `hal.time` call reads the clock, checks it and then calls `read_unchecked`, the HAL-internal reader without the check, which the SWI5 handler uses (Execution context). |
 | `port/nordic/nrf5x/src/hal/rng.zig` | `fill` is a compile error in a BLE image: the RNG belongs to `entropy.zig` (Resource ownership). |
@@ -51,7 +51,7 @@ The layout as implemented; a change to a name here changes this doc in the same 
 | `scripts/image_compare.sh` | Builds every non-radio nRF and ESP example at two commits and compares image hashes (Off means unchanged). |
 | `examples/nordic/nrf5x/src/selftest/ble.zig` | The nRF BLE self-test for the XIAO nRF52840 Sense advertises and accepts a connection, scans for and connects to a peer, and reports the measurements listed under Evidence. It reports the `provider_aes_vectors` check separately from `provider_draws`. Its link is the undefined-symbol gate. Built from `examples/nordic/nrf5x/build.zig` on a `with_ble` target. |
 | `examples/nordic/nrf5x/src/selftest/ble_gate.zig`, `examples/espressif/esp/src/selftest_ble_gate_peer.zig` | The pairing gate's two images (Gate): the nRF side, and the ESP32-C6 peer that drives each run's traffic. The peer builds from `examples/espressif/esp/build.zig`. The nRF side wraps the crypto provider, to time each `step_fn` call with its unit kind and each job's wall time, and forwards `encrypt_fn`, timing each call (report only); it reads `Ble.low_priority_stats()` once when the connection completes and once at the app's own `disconnect` (or at the reported Disconnection Complete, if the link drops first), so the low-priority figures cover the whole connection (Gate). For the control repetition the provider wrapper runs a whole job in one `step_fn` call. |
-| `examples/nordic/nrf5x/src/selftest/p256.zig` | `selftest_p256`: the one-shot P-256 times, and the sliced job's result against `std` and the worst time of each unit kind, the key-pair job's draw included (P-256 is sliced). |
+| `examples/nordic/nrf5x/src/selftest/p256.zig` | `selftest_p256`: the one-shot P-256 times, and the sliced job's result against `std` and the worst time of each unit kind, the key-pair job's draw included (P-256 is sliced). With the CryptoCell backend ([nrf-cc310.md](nrf-cc310.md), BLE P-256 on the PKA, not built yet) it indexes its arrays by `std.EnumArray(Unit, …)` and prints every `std.enums.values(Unit)` of the chosen job's `Unit`, so the same code reports either job's unit kinds. |
 
 ## Invariants
 
@@ -285,6 +285,12 @@ The layout as implemented; a change to a name here changes this doc in the same 
     | total | | 414 (415 after a rejected candidate), plus short draw steps | 434 |
 
     `last_unit`, the self-test and the gate report the two halves under their separate unit names.
+
+    With the HAL option `cc310_p256` the job is `cc310_job.zig` instead: the same algorithm, slice
+    budget and unit order, with the field arithmetic on the CryptoCell's PKA and its own `Unit`
+    enum, whose units are whole point operations (no `_finish` halves); its unit table is in
+    [nrf-cc310.md](nrf-cc310.md) (BLE P-256 on the PKA). `last_unit`, the self-test and the gate
+    name units from the chosen job's `Unit`.
 
     The key-pair job's draw is its own unit, the job's first, so no arithmetic unit's time includes
     it and the split rule (Slice budget) applies to it like any other kind; the steps of a draw that
@@ -1681,7 +1687,7 @@ the Session's hold in the last two rows.
 | `reply` (one encoded event) | `send_command` | `receive` | foreground only |
 | `hfclk_requests` (count) | `hfclk_request` and `hfclk_release` | same | foreground only; the first request calls `_src_request`, the last release calls `_src_release` |
 | `pool` | SDC after `sdc_enable` | SDC | owned by the SDC for the boot |
-| provider job (`crypto.zig`: kind, `p256_job.zig` state, scalar, draw deadline, last unit kind; on the C6, `smp_hardware.zig`'s `Provider`: kind, private key, peer point) | `start_fn`, `step_fn`, `cancel_fn` | `step_fn`; `last_unit` (nRF) | foreground only; one job at a time, in the caller-owned provider on both ports; wiped when it ends, fails or is cancelled |
+| provider job (`crypto.zig`: kind, `p256_job.zig` state (`cc310_job.zig` with `cc310_p256`), scalar, draw deadline, last unit kind; on the C6, `smp_hardware.zig`'s `Provider`: kind, private key, peer point) | `start_fn`, `step_fn`, `cancel_fn` | `step_fn`; `last_unit` (nRF) | foreground only; one job at a time, in the caller-owned provider on both ports; wiped when it ends, fails or is cancelled |
 | `Session.held` (host, one PDU) | `receive` while the Session is in `key_pair` or `dhkey` (hold); the job's end (replay and clear); `erase_secrets` (wipe) | the replay | foreground only; at most one PDU |
 
 The host's operation fields (Host operation ownership), all in `Host` or its Session, all
