@@ -472,13 +472,14 @@ for the BLE work.
   entropy pool, compares the bytes, and reports DWT cycle counts; this decides decision 3 and
   fills the timing rows above. Off-curve and zero inputs are rejected on both paths.
 - `cc310_timing` (built with the 1 s test bound, Timing budget): the opcode t-tests and per-unit
-  timing of Constant time, and the time of one `MODEXP` z^(p−2), which decides the inversion
-  fallback. It passes when every opcode used on secret data stays under the threshold, every BLE
+  timing of Constant time, and the time of the whole `invert` unit (load z, `MODEXP` z^(p−2),
+  read-back), which decides the inversion fallback. It passes when every opcode used on secret data stays under the threshold, every BLE
   unit kind stays under the BLE gate's step threshold of 1 ms − 32 µs, and every hook call stays under 1 ms, except `normalize_jac` under the
   inversion fallback, whose time goes into the OT multiplication hold.
 - `ENABLE` reads 0 after every operation; a forced wait-bound failure (`.opcode_wait_bound = 0`, on
   the longest opcode the build uses: `MODEXP`, or a `MODMUL` with the inversion fallback; the test fails if the call does not fault, since the re-read could find a
-  short opcode done) leaves the block off and the next operation correct. The `AHB_ERR` path is
+  short opcode done) leaves the block off, and the next operation, run through `hal.cc310` with the
+  production bounds, is correct. The `AHB_ERR` path is
   tested on the host emulator (Spec rules) only: neither the SVD nor TF-M says whether a DMA read
   from outside SRAM (flash, say) raises `AHB_ERR_INT`, so a board test built on that premise would
   rest on an unverified assumption.
