@@ -32,6 +32,7 @@ pub const rtc = switch (compatibility.chip) {
     .RP2040 => @import("hal/rtc.zig"),
     .RP2350 => @import("hal/always_on_timer.zig"),
 };
+pub const sha256 = @import("hal/sha256.zig");
 pub const spi = @import("hal/spi.zig");
 pub const system_timer = @import("hal/system_timer.zig");
 pub const i2c = @import("hal/i2c.zig");
@@ -102,6 +103,9 @@ pub fn init_sequence(comptime clock_cfg: clocks.config.Global) void {
     for (0..32) |i| {
         multicore.Spinlock.init(@as(u5, @intCast(i))).unlock();
     }
+
+    // Boot lock 0 is Secure-only: a Non-secure image never touches it.
+    if (sha256.engine_available) sha256.init_lease();
 
     // Reset all peripherals to put system into a known state, - except
     // for QSPI pads and the XIP IO bank, as this is fatal if running from
@@ -190,4 +194,5 @@ test "hal tests" {
     _ = i2c;
     _ = uart;
     _ = mutex;
+    _ = sha256;
 }
