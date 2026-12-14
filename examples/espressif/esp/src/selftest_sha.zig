@@ -21,6 +21,14 @@ fn collect(report: *Report) std.Io.Writer.Error!void {
         break :blk bytes;
     };
     @setEvalBranchQuota(100_000);
+    if (hal.compatibility.chip != .esp32_c3) {
+        inline for (.{ 0, 55, 56, 63, 64, 65, 127, 128, 129, 183 }) |len| {
+            var expected: [32]u8 = undefined;
+            std.crypto.hash.sha2.Sha256.hash(data[0..len], &expected, .{});
+            const ok = if (stream(data[0..len])) |digest| std.mem.eql(u8, &expected, &digest) else |_| false;
+            try report.record("sha256_stream_{d}", .{len}, ok);
+        }
+    }
     inline for (.{ hal.sha.Algorithm.sha1, hal.sha.Algorithm.sha224, hal.sha.Algorithm.sha256 }) |algorithm| {
         const Software = switch (algorithm) {
             .sha1 => std.crypto.hash.Sha1,
@@ -38,4 +46,27 @@ fn collect(report: *Report) std.Io.Writer.Error!void {
             try report.record("{s}_{d}", .{ @tagName(algorithm), input.len }, ok);
         }
     }
+}
+
+fn stream(data: []const u8) error{Timeout}![32]u8 {
+    var state = std.crypto.hash.sha2.Sha256.init(.{}).s;
+    var rest = data;
+    while (rest.len >= 64) : (rest = rest[64..]) {
+        try hal.sha.sha256_block(&state, rest[0..64]);
+        // Interleave an unrelated operation before resuming.
+        var other: [20]u8 = undefined;
+        hal.sha.hash(.sha1, "interleaved", &other) catch return error.Timeout;
+    }
+    var tail: [64]u8 = @splat(0);
+    @memcpy(tail[0..rest.len], rest);
+    tail[rest.len] = 0x80;
+    if (rest.len >= 56) {
+        try hal.sha.sha256_block(&state, &tail);
+        tail = @splat(0);
+    }
+    std.mem.writeInt(u64, tail[56..64], @as(u64, data.len) * 8, .big);
+    try hal.sha.sha256_block(&state, &tail);
+    var digest: [32]u8 = undefined;
+    for (state, 0..) |word, i| std.mem.writeInt(u32, digest[i * 4 ..][0..4], word, .big);
+    return digest;
 }

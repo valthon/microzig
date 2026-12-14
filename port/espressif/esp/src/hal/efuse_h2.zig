@@ -19,3 +19,10 @@ pub fn read_mac() [6]u8 {
     @import("std").mem.writeInt(u48, &bytes, mac, .big);
     return bytes;
 }
+
+/// ESP-IDF v6.1.1 esp_hw_support/mac_addr.c, ESP_MAC_IEEE802154.
+pub fn read_eui64() [8]u8 {
+    const mac = read_mac();
+    const ext = EFUSE.RD_MAC_SYS_1.read().MAC_EXT;
+    return mac[0..3].* ++ [2]u8{ @truncate(ext >> 8), @truncate(ext) } ++ mac[3..6].*;
+}

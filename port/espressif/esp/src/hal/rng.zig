@@ -109,7 +109,7 @@ fn random_h2(sampler: anytype) u32 {
     if (@hasDecl(root, "h2_rng_selftest_ticket"))
         root.h2_rng_selftest_ticket(tickets.is_served(ticket));
     while (!tickets.is_served(ticket)) sampler.wait_for_turn();
-    if (comptime @TypeOf(sampler) == H2_Sampler and shared_with_ble())
+    if (comptime (@TypeOf(sampler) == H2_Sampler or @TypeOf(sampler) == CheckedH2Sampler) and shared_with_ble())
         return sample_h2_with_hook(sampler, &H2_Sampler.last) catch @panic("H2 RNG: sampling timed out");
     return sample_h2(sampler);
 }
@@ -753,4 +753,260 @@ test "H2 task sampling rechecks its deadline when the BLE hook reads RNG" {
 inline fn guard_c6_rng() void {
     if (comptime @import("lp_companion_config.zig").enabled)
         @import("lp_companion_hp.zig").require_hp_owned_lp_access();
+}
+
+pub const Check = *const fn () bool;
+
+/// Read once at the normal spacing and reject the word if either check
+/// fails. The foreground caller decides when to retry or change sources.
+pub fn random_u32_checked(check: Check) ?u32 {
+    comptime require_sar_option();
+    if (compatibility.chip == .esp32_h2) {
+        var accepted = false;
+        const word = random_h2(CheckedH2Sampler{ .check = check, .accepted = &accepted });
+        return if (accepted) word else null;
+    }
+    const cs = microzig.interrupt.enter_critical_section();
+    defer cs.leave();
+    guard_c6_rng();
+    // Same clock gates and spacing as the C6 path of random_u32.
+    peripherals.LP_CLKRST.LP_CLK_PO_EN.modify(.{ .FOSC_OEN = 1, .RNG_OEN = 1 });
+    time.sleep_us(2);
+    return checked_sample(check, C6_Word{});
+}
+
+const C6_Word = struct {
+    fn sample(_: C6_Word) u32 {
+        return peripherals.RNG.DATA;
+    }
+};
+
+inline fn checked_sample(check: Check, sampler: anytype) ?u32 {
+    const before = check();
+    const value = sampler.sample();
+    const after = check();
+    return if (before and after) value else null;
+}
+
+// The checked sampler shares the underlying clocks, ticket queue and sample
+// history. Only the read inside the existing critical section is decorated.
+const CheckedH2Sampler = struct {
+    check: Check,
+    accepted: *bool,
+
+    fn ticket_queue(_: CheckedH2Sampler) *SampleTickets {
+        return H2_Sampler.ticket_queue(.{});
+    }
+
+    fn wait_for_turn(_: CheckedH2Sampler) void {
+        H2_Sampler.wait_for_turn(.{});
+    }
+
+    fn last_sample(_: CheckedH2Sampler) ?H2_Sample {
+        return H2_Sampler.last_sample(.{});
+    }
+
+    fn publish_sample(_: CheckedH2Sampler, value: H2_Sample) void {
+        H2_Sampler.publish_sample(.{}, value);
+    }
+
+    fn enter_critical_section(_: CheckedH2Sampler) microzig.interrupt.CriticalSection {
+        return H2_Sampler.enter_critical_section(.{});
+    }
+
+    fn enable_clocks(_: CheckedH2Sampler) bool {
+        return H2_Sampler.enable_clocks(.{});
+    }
+
+    fn clock_generation(_: CheckedH2Sampler) u32 {
+        return H2_Sampler.clock_generation(.{});
+    }
+
+    fn apb_hz(_: CheckedH2Sampler) u32 {
+        return H2_Sampler.apb_hz(.{});
+    }
+
+    fn now_us(_: CheckedH2Sampler) u48 {
+        return H2_Sampler.now_us(.{});
+    }
+
+    fn wait_spacing(_: CheckedH2Sampler, start: u48, duration: u32) void {
+        H2_Sampler.wait_spacing(.{}, start, duration);
+    }
+
+    fn spacing_timeouts(_: CheckedH2Sampler) u32 {
+        return H2_Sampler.spacing_timeouts(.{});
+    }
+
+    fn yield_after_contention(_: CheckedH2Sampler) void {
+        H2_Sampler.yield_after_contention(.{});
+    }
+
+    fn now_ticks(_: CheckedH2Sampler) error{Timeout}!u52 {
+        return H2_Sampler.now_ticks(.{});
+    }
+
+    fn wait_ticks(_: CheckedH2Sampler, start: u52, duration: u32) error{Timeout}!void {
+        return H2_Sampler.wait_ticks(.{}, start, duration);
+    }
+
+    fn sample(sampler: CheckedH2Sampler) u32 {
+        const value = checked_sample(sampler.check, H2_Sampler{});
+        sampler.accepted.* = value != null;
+        // The existing sampling loop still publishes the time of a rejected
+        // read. Only random_u32_checked can expose this return value.
+        return value orelse 0;
+    }
+};
+
+pub const RfUser = enum(u2) { osi, c6_ble, h2_ieee802154, h2_ble };
+const sar = @import("analog/sar_entropy.zig");
+const sar_test = @import("builtin").is_test and @hasDecl(microzig, "sar_test");
+
+pub fn sar_option_enabled() bool {
+    const root = @import("root");
+    return @hasDecl(root, "rng_sar_entropy") and root.rng_sar_entropy;
+}
+
+fn require_sar_option() void {
+    if (comptime sar_test) return;
+    if (!sar_option_enabled() or compatibility.chip == .esp32_c3)
+        @compileError("enable the ESP HAL rng_sar_entropy option on ESP32-C6 or ESP32-H2");
+    if (!@hasDecl(@import("root"), "microzig_options"))
+        @compileError("rng_sar_entropy requires explicit microzig_options in the image root");
+}
+
+const SarState = struct {
+    rf: std.EnumSet(RfUser) = .{},
+    started: ?u52 = null,
+    adc_reserved: bool = false,
+    cleanup_pending: bool = false,
+
+    fn ready(state: SarState, now: u52, settle: u52) bool {
+        const start = state.started orelse return false;
+        return state.rf.count() == 0 and now -% start >= settle;
+    }
+};
+
+var sar_state: SarState = .{};
+
+fn sar_settle_ticks() u52 {
+    // At least one cycle of the ESP-IDF bootloader RNG SAR trigger: 200
+    // cycles at XTAL / 15, including margin for initial conversion.
+    // C6 TRM v1.2 §26.3 and H2 TRM v1.2 §27.3.
+    return 200 * systimer.ticks_per_us();
+}
+
+/// Start or stop the SAR source. False on refusal, setup failure, or disable.
+pub fn sar_entropy(on: bool) bool {
+    comptime require_sar_option();
+    const cs = microzig.interrupt.enter_critical_section();
+    defer cs.leave();
+    if (!on) {
+        disable_sar();
+        return false;
+    }
+    if (sar_state.rf.count() != 0 or sar_state.adc_reserved) return false;
+    if (sar_state.started != null) return true;
+    sar_state.started = start_sar() catch {
+        // Calibration is set again on the next SAR setup or ADC reading.
+        // Keep guarding ADC and RF if the source or the bus may still be active.
+        sar_state.cleanup_pending = sar.disable().needs_retry();
+        return false;
+    };
+    sar_state.cleanup_pending = false;
+    return true;
+}
+
+fn start_sar() !u52 {
+    try sar.enable();
+    return sar_timestamp();
+}
+
+fn sar_timestamp() error{Timeout}!u52 {
+    if (comptime sar_test) return microzig.sar_test.timestamp();
+    return systimer.Unit.unit0.try_read();
+}
+
+fn disable_sar() void {
+    if (sar_state.started == null and !sar_state.cleanup_pending) return;
+    sar.disable().panic_on_failure();
+    sar_state.started = null;
+    sar_state.cleanup_pending = false;
+}
+
+/// Call with interrupts masked, as in random_u32_checked.
+pub fn sar_entropy_ready() bool {
+    comptime require_sar_option();
+    return sar_state.ready(sar_timestamp() catch return false, sar_settle_ticks());
+}
+
+/// True while SAR entropy owns the ADC or its analog writes still need cleanup.
+/// ADC caller holds the same interrupt guard for its entire operation.
+pub fn sar_entropy_active() bool {
+    comptime require_sar_option();
+    return sar_state.started != null or sar_state.cleanup_pending;
+}
+
+/// Adc1 has no deinit and retains its configuration for this boot.
+/// Called with interrupts masked at the end of successful ADC init.
+pub fn reserve_sar_for_adc() void {
+    comptime require_sar_option();
+    sar_state.adc_reserved = true;
+}
+
+pub fn hold_rf(user: RfUser) void {
+    comptime require_sar_option();
+    const cs = microzig.interrupt.enter_critical_section();
+    defer cs.leave();
+    disable_sar();
+    sar_state.rf.insert(user);
+}
+
+pub fn release_rf(user: RfUser) void {
+    comptime require_sar_option();
+    const cs = microzig.interrupt.enter_critical_section();
+    defer cs.leave();
+    sar_state.rf.remove(user);
+}
+
+test "checked reads discard a word if either check fails" {
+    const Model = struct {
+        var stage: u8 = 0;
+        var before: bool = false;
+        var after: bool = false;
+        fn check() bool {
+            stage += 1;
+            return switch (stage) {
+                1 => before,
+                3 => after,
+                else => @panic("check and read are out of order"),
+            };
+        }
+        fn sample(_: @This()) u32 {
+            std.debug.assert(stage == 1);
+            stage += 1;
+            return 42;
+        }
+    };
+    for ([_]bool{ false, true }) |before| {
+        for ([_]bool{ false, true }) |after| {
+            Model.stage = 0;
+            Model.before = before;
+            Model.after = after;
+            try std.testing.expectEqual(if (before and after) @as(?u32, 42) else null, checked_sample(Model.check, Model{}));
+            try std.testing.expectEqual(3, Model.stage);
+        }
+    }
+}
+
+test "SAR check covers settle time, RF holds, and rollover" {
+    var state: SarState = .{ .started = std.math.maxInt(u52) - 2 };
+    try std.testing.expect(!state.ready(1, 5));
+    try std.testing.expect(state.ready(2, 5));
+    state.rf.insert(.osi);
+    try std.testing.expect(!state.ready(3, 5));
+    state.rf.remove(.osi);
+    state.started = null;
+    try std.testing.expect(!state.ready(3, 5));
 }

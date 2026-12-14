@@ -28,29 +28,8 @@ pub fn hash(algorithm: Algorithm, input: []const u8, output: []u8) Error!void {
     if (output.len != algorithm.digest_length()) return error.InvalidOutput;
     const cs = microzig.interrupt.enter_critical_section();
     defer cs.leave();
-    if (is_h2) {
-        // ESP-IDF v6.1.1 components/esp_hal_security/esp32h2/include/hal/sha_ll.h:
-        // Clock and reset the engine, then release the parent resets that hold it in reset.
-        PCR.SHA_CONF.modify_one("SHA_CLK_EN", 1);
-        PCR.SHA_CONF.modify_one("SHA_RST_EN", 1);
-        PCR.SHA_CONF.modify_one("SHA_RST_EN", 0);
-        PCR.DS_CONF.modify_one("DS_RST_EN", 0);
-        PCR.HMAC_CONF.modify_one("HMAC_RST_EN", 0);
-        PCR.ECDSA_CONF.modify_one("ECDSA_RST_EN", 0);
-    } else {
-        system.enable_clocks_and_release_reset(.{ .crypto_sha = true });
-        // ESP-IDF sha_ll_reset_register: these parent reset lines also hold SHA in reset.
-        system.peripheral_reset_clear(.{ .crypto_ds = true, .crypto_hmac = true });
-        system.peripheral_reset(.{ .crypto_sha = true });
-    }
-    defer {
-        if (is_h2) {
-            PCR.SHA_CONF.modify_one("SHA_RST_EN", 1);
-            PCR.SHA_CONF.modify_one("SHA_CLK_EN", 0);
-        } else {
-            system.peripheral_reset(.{ .crypto_sha = true });
-        }
-    }
+    start_engine();
+    defer reset_engine();
     SHA.MODE.write(.{ .MODE = @backingInt(algorithm) });
     var offset: usize = 0;
     var first = true;
@@ -84,4 +63,52 @@ fn block(data: *const [64]u8, first: bool) Error!void {
         if (SHA.BUSY.read().STATE == 0) return;
     }
     return error.Timeout;
+}
+
+/// Process one unpadded SHA-256 block over the eight numerical FIPS 180-4
+/// chaining words. State is updated only after the accelerator succeeds.
+/// C6 and H2 TRM v1.2 §23.4.2.1, interleaved calculation.
+pub fn sha256_block(state: *[8]u32, data: *const [64]u8) error{Timeout}!void {
+    const cs = microzig.interrupt.enter_critical_section();
+    defer cs.leave();
+    start_engine();
+    defer reset_engine();
+    SHA.MODE.write(.{ .MODE = @backingInt(Algorithm.sha256) });
+    inline for (0..8) |i| {
+        @field(CPU, "H" ++ std.fmt.comptimePrint("{d}", .{i})).write(.{ .VALUE = @byteSwap(state[i]) });
+    }
+    block(data, false) catch |err| switch (err) {
+        error.Timeout => return error.Timeout,
+        error.InvalidOutput => unreachable, // block never handles the output buffer.
+    };
+    inline for (0..8) |i| {
+        state[i] = @byteSwap(@field(CPU, "H" ++ std.fmt.comptimePrint("{d}", .{i})).read().VALUE);
+    }
+}
+
+inline fn start_engine() void {
+    if (is_h2) {
+        // ESP-IDF v6.1.1 components/esp_hal_security/esp32h2/include/hal/sha_ll.h:
+        // Clock and reset the engine, then release the parent resets that hold it in reset.
+        PCR.SHA_CONF.modify_one("SHA_CLK_EN", 1);
+        PCR.SHA_CONF.modify_one("SHA_RST_EN", 1);
+        PCR.SHA_CONF.modify_one("SHA_RST_EN", 0);
+        PCR.DS_CONF.modify_one("DS_RST_EN", 0);
+        PCR.HMAC_CONF.modify_one("HMAC_RST_EN", 0);
+        PCR.ECDSA_CONF.modify_one("ECDSA_RST_EN", 0);
+    } else {
+        system.enable_clocks_and_release_reset(.{ .crypto_sha = true });
+        // ESP-IDF sha_ll_reset_register: these parent reset lines also hold SHA in reset.
+        system.peripheral_reset_clear(.{ .crypto_ds = true, .crypto_hmac = true });
+        system.peripheral_reset(.{ .crypto_sha = true });
+    }
+}
+
+inline fn reset_engine() void {
+    if (is_h2) {
+        PCR.SHA_CONF.modify_one("SHA_RST_EN", 1);
+        PCR.SHA_CONF.modify_one("SHA_CLK_EN", 0);
+    } else {
+        system.peripheral_reset(.{ .crypto_sha = true });
+    }
 }

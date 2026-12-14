@@ -51,18 +51,34 @@ fn canonical(comptime curve: Curve, point: Point(curve)) bool {
 /// False for noncanonical coordinates and off-curve points. Hardware faults are errors.
 pub fn verify(comptime curve: Curve, point: Point(curve)) Error!bool {
     if (!canonical(curve, point)) return false;
-    return (try calculate(curve, point, null)).valid;
+    return (try calculate(curve, point, null, false)).valid;
 }
 
 /// Scalar is unsigned big endian, 1 <= scalar < group order. Uses hardware
 /// verify-then-multiply mode; off-curve inputs never produce a returned point.
 pub fn multiply(comptime curve: Curve, scalar: [curve.byte_length()]u8, point: Point(curve)) Error!Point(curve) {
+    return multiply_mode(curve, scalar, point, false);
+}
+
+// The C6 has no security mode (C6 TRM v1.2 §20.7). Keep its selection in
+// one place until the decision about accelerating secret scalars is final.
+const c6_allow_secret_scalars = true;
+
+/// Uses H2's constant-latency accelerator mode on wafer revision 1.2 and later.
+/// Earlier H2 revisions return error.UnsupportedRevision for software fallback.
+/// C6 multiplication has variable latency.
+pub fn multiply_constant_latency(comptime curve: Curve, scalar: [curve.byte_length()]u8, point: Point(curve)) (Error || error{UnsupportedRevision})!Point(curve) {
+    if (chip == .esp32_h2) try require_h2_security_mode() else if (!c6_allow_secret_scalars) return error.Busy;
+    return multiply_mode(curve, scalar, point, chip == .esp32_h2);
+}
+
+inline fn multiply_mode(comptime curve: Curve, scalar: [curve.byte_length()]u8, point: Point(curve), comptime secure: bool) Error!Point(curve) {
     const n = order(curve);
     var nonzero: u8 = 0;
     for (scalar) |b| nonzero |= b;
     if (nonzero == 0 or std.mem.order(u8, &scalar, &n) != .lt) return error.InvalidScalar;
     if (!canonical(curve, point)) return error.InvalidPoint;
-    const result = try calculate(curve, point, scalar);
+    const result = try calculate(curve, point, scalar, secure);
     if (!result.valid) return error.InvalidPoint;
     return result.point;
 }
@@ -88,7 +104,7 @@ fn release() void {
     defer cs.leave();
     owned = false;
 }
-fn calculate(comptime curve: Curve, point: Point(curve), scalar: ?[curve.byte_length()]u8) Error!Result(curve) {
+fn calculate(comptime curve: Curve, point: Point(curve), scalar: ?[curve.byte_length()]u8, comptime secure: bool) Error!Result(curve) {
     try acquire();
     defer release();
     if (chip == .esp32_h2) {
@@ -126,6 +142,8 @@ fn calculate(comptime curve: Curve, point: Point(curve), scalar: ?[curve.byte_le
         .KEY_LENGTH = @backingInt(curve),
         .WORK_MODE = if (scalar != null) 3 else 2,
         .MEM_CLOCK_GATE_FORCE_ON = 1,
+        // H2 TRM v1.2 §20.4.3. The C6 field is reserved and stays zero.
+        .SECURITY_MODE = @intFromBool(secure),
         .START = 1,
     });
     for (0..10_000_000) |_| {
@@ -155,4 +173,24 @@ fn read_operand(comptime curve: Curve, comptime bank: []const u8) [curve.byte_le
         std.mem.writeInt(u32, bytes[curve.byte_length() - (i + 1) * 4 ..][0..4], value, .big);
     }
     return bytes;
+}
+
+fn require_h2_security_mode() error{UnsupportedRevision}!void {
+    // ESP-IDF v6.1.1 esp32h2/include/hal/ecc_ll.h enables the bit at rev >= 102.
+    const rev = @import("efuse_h2.zig").revision();
+    if (rev.major == 0 or (rev.major == 1 and rev.minor < 2)) return error.UnsupportedRevision;
+}
+
+test "ECC security mode requires H2 wafer revision 1.2 or later" {
+    const revision_register = microzig.chip.peripherals.EFUSE.RD_MAC_SYS_3;
+    revision_register.set(0, 7);
+    try std.testing.expectError(error.UnsupportedRevision, require_h2_security_mode());
+    revision_register.set(1, 1);
+    try std.testing.expectError(error.UnsupportedRevision, require_h2_security_mode());
+    revision_register.set(1, 2);
+    try require_h2_security_mode();
+    revision_register.set(1, 3);
+    try require_h2_security_mode();
+    revision_register.set(2, 0);
+    try require_h2_security_mode();
 }

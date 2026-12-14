@@ -38,7 +38,9 @@ export fn otPlatCryptoAesEncrypt(raw: ?*c.otCryptoContext, input: *const [16]u8,
     if (owner.current().aes) |encrypt| {
         const key = key_storage(context) orelse return c.OT_ERROR_INVALID_ARGS;
         const block = input.*;
-        encrypt(key, &block, output);
+        encrypt(key, &block, output) catch {
+            std.crypto.core.aes.Aes128.initEnc(key.*).encrypt(output, &block);
+        };
         return c.OT_ERROR_NONE;
     }
     return microzig_ot_aes_encrypt(context, input, output);

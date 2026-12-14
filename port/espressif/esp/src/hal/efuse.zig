@@ -203,3 +203,10 @@ test "ADC v1 sign magnitude voltage and init code boundaries" {
     try expect(@as(u12, 2511), decode_adc_calibration(0, 0x1ff, 400).reference_code);
     try expect(@as(u12, 1489), decode_adc_calibration(0, 0x3ff, 400).reference_code);
 }
+
+/// ESP-IDF v6.1.1 esp_hw_support/mac_addr.c, ESP_MAC_IEEE802154.
+pub fn read_eui64() [8]u8 {
+    const mac = read_mac();
+    const ext = read(Item{ .block = 1, .bit_offset = 48, .bit_length = 16 });
+    return mac[0..3].* ++ [2]u8{ @truncate(ext >> 8), @truncate(ext) } ++ mac[3..6].*;
+}

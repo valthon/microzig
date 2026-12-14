@@ -117,14 +117,17 @@ test "instance routing keeps alarms and EUI-64s separate" {
     var second_radio: SilentRadio = .{ .clock = &second_clock };
     var first: Node = undefined;
     var second: Node = undefined;
+    sar_draws = 0;
     try first.init(.{
         .radio = .{ .ptr = &first_radio, .vtable = &SilentRadio.vtable },
         .clock = first_clock.clock_device(),
         .flash = &first_flash,
-        .entropy = entropy,
+        .entropy = sar_checked_entropy,
+        .sar_entropy = switch_sar,
         .eui64 = .{ 0x02, 0, 0, 0, 0, 0, 0, 1 },
         .fatal = fatal,
     });
+    defer stop(&first) catch @panic("failed to stop first test node");
     try second.init(.{
         .radio = .{ .ptr = &second_radio, .vtable = &SilentRadio.vtable },
         .clock = second_clock.clock_device(),
@@ -134,12 +137,19 @@ test "instance routing keeps alarms and EUI-64s separate" {
         .aes = hardware_aes,
         .fatal = fatal,
     });
+    defer stop(&second) catch @panic("failed to stop second test node");
     try std.testing.expect(first.instance != second.instance);
+    try std.testing.expect(!sar_on);
+    try std.testing.expect(sar_draws != 0);
     const calls = hardware_aes_calls;
     try check_aes(&first);
     try std.testing.expectEqual(calls, hardware_aes_calls);
     try check_aes(&second);
     try std.testing.expectEqual(calls + 1, hardware_aes_calls);
+    fail_aes = true;
+    defer fail_aes = false;
+    try check_aes(&second);
+    try std.testing.expectEqual(calls + 2, hardware_aes_calls);
     var eui64: [8]u8 = undefined;
     c.otPlatRadioGetIeeeEui64(second.instance, &eui64);
     try std.testing.expectEqual(2, eui64[7]);
@@ -154,8 +164,6 @@ test "instance routing keeps alarms and EUI-64s separate" {
     try std.testing.expect(first.wake());
     c.otPlatAlarmMicroStop(first.instance);
     c.otPlatAlarmMilliStop(second.instance);
-    try stop(&first);
-    try stop(&second);
 }
 
 fn form_network(node: *Node, clock: *Clock.TestDevice) !void {
@@ -215,13 +223,28 @@ fn check_aes(node: *Node) !void {
 }
 
 var hardware_aes_calls: usize = 0;
+var fail_aes = false;
 
-fn hardware_aes(key: *const [16]u8, input: *const [16]u8, output: *[16]u8) void {
+fn hardware_aes(key: *const [16]u8, input: *const [16]u8, output: *[16]u8) error{Timeout}!void {
     hardware_aes_calls += 1;
+    if (fail_aes) return error.Timeout;
     std.crypto.core.aes.Aes128.initEnc(key.*).encrypt(output, input);
 }
 
 var entropy_seed: u64 = 0;
+var sar_on = false;
+var sar_draws: usize = 0;
+
+fn switch_sar(on: bool) bool {
+    sar_on = on;
+    return sar_on;
+}
+
+fn sar_checked_entropy(bytes: []u8) error{EntropyUnavailable}!void {
+    if (!sar_on) return error.EntropyUnavailable;
+    sar_draws += 1;
+    return entropy(bytes);
+}
 
 fn entropy(bytes: []u8) error{EntropyUnavailable}!void {
     entropy_seed +%= 1;

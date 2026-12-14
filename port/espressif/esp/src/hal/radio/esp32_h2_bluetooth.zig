@@ -81,7 +81,7 @@ const Chip = struct {
     }
 
     pub fn phy_on() InitError!void {
-        // IDF v6.1.1 phy_init_esp32hxx.c esp_phy_enable and btbb_init.c.
+        if (comptime rng.sar_option_enabled()) rng.hold_rf(.h2_ble); // IDF v6.1.1 phy_init_esp32hxx.c esp_phy_enable and btbb_init.c.
         _ = blobs.register_chipv7_phy(null, null, .full);
         abi.bt_bb_v2_init_cmplx(1);
     }

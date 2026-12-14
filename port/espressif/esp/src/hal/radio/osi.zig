@@ -1328,7 +1328,7 @@ const phy = struct {
     fn enable() void {
         mutex.lock();
         defer mutex.unlock();
-
+        if (comptime rng.sar_option_enabled()) rng.hold_rf(.osi);
         if (ref_count == 0) {
             clocks_phy_set_enabled(true);
             if (compatibility.chip == .esp32_c6) clocks_c6.calibration_clocks_set_enabled(true);
@@ -1365,8 +1365,8 @@ const phy = struct {
         defer mutex.unlock();
         if (modems.enable(modem)) {
             clocks_phy_set_enabled(true);
-            // IDF v6.1 phy_init.c esp_phy_enable: phy_module_enable opens the
-            // calibration clocks for every modem (periph_ctrl.c).
+            // IDF v6.1 phy_init.c opens the calibration clocks for every modem.
+            if (comptime rng.sar_option_enabled()) rng.hold_rf(.osi);
             clocks_c6.calibration_clocks_set_enabled(true);
             if (calibrated) {
                 phy_wakeup_init();
@@ -1395,8 +1395,8 @@ const phy = struct {
         timer.disarm(&tracking_timer);
         phy_close_rf();
         phy_xpd_tsens();
-        // IDF v6.1 phy_init.c esp_phy_disable, before the common clocks stop.
-        phy_wait_freq_hw_hop_done();
+        defer if (comptime rng.sar_option_enabled()) rng.release_rf(.osi);
+        phy_wait_freq_hw_hop_done(); // IDF v6.1 phy_init.c esp_phy_disable, before the common clocks stop.
         clocks_phy_set_enabled(false);
     }
 
@@ -1412,8 +1412,8 @@ const phy = struct {
         timer.disarm(&tracking_timer);
         phy_close_rf();
         phy_xpd_tsens();
-        // IDF v6.1 phy_init.c esp_phy_disable, before the common clocks stop.
-        phy_wait_freq_hw_hop_done();
+        defer if (comptime rng.sar_option_enabled()) rng.release_rf(.osi);
+        phy_wait_freq_hw_hop_done(); // IDF v6.1 phy_init.c esp_phy_disable, before the common clocks stop.
         clocks_phy_set_enabled(false);
     }
 };

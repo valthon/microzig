@@ -8,8 +8,8 @@ pub const Attenuation = impl.Attenuation;
 pub const BitWidth = impl.BitWidth;
 pub const Config = impl.Config;
 pub const Sample = impl.Sample;
-pub const Adc1 = impl.Adc1;
-pub const Error = if (@hasDecl(impl, "Error")) impl.Error else error{Timeout};
+pub const Adc1 = if (@hasDecl(@import("root"), "microzig_options") and @hasDecl(@import("root"), "rng_sar_entropy") and @import("root").rng_sar_entropy) @import("adc/entropy_guard.zig").Adc1 else impl.Adc1;
+pub const Error = if (@hasDecl(@import("root"), "microzig_options") and @hasDecl(@import("root"), "rng_sar_entropy") and @import("root").rng_sar_entropy) @import("adc/entropy_guard.zig").Error else if (@hasDecl(impl, "Error")) impl.Error else error{Timeout};
 
 test {
     _ = impl;
