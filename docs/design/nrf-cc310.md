@@ -652,12 +652,14 @@ start each one.
    ready. Only an `RNG_ISR` error bit or a start read-back miss (counted in turns, step 1 of
    Entropy) is a hardware discard and counts toward `trng_max_discards`.
 7. Power-up and faults. In a `top_up` or `xor_fill` bracket the `HOST_SIGNATURE` wait's bound is
-   C_up, not `wait_bound`: it gives up when C_up, less its re-read and the `IMR` write, has passed
-   in `CYCCNT` cycles since `ENABLE = 1`, re-reads once, and a block still not signed on is a
+   derived from C_up, not `wait_bound`: it gives up when C_up less the opening path, its re-read and
+   the `IMR` write (that is, twice the bench's slowest power-up span) has passed in `CYCCNT` cycles
+   since `ENABLE = 1`, re-reads once, and a block still not signed on is a
    fault. The fault exit (the exit sequence; no engine and no collection was started) fits inside
    R, which the opening check reserved, so a power-up that is slow, hung or preempted keeps the
-   bound in 3, and the call returns `error.HardwareFault`. C_up is twice the bench's slowest
-   power-up span, plus the re-read and the `IMR` write (design choice), so a healthy power-up
+   bound in 3, and the call returns `error.HardwareFault`. C_up is the measured opening path (from
+   the `CYCCNT` read before the opening check's reading through `ENABLE = 1`), plus twice the
+   bench's slowest power-up span, plus the re-read and the `IMR` write (design choice), so a healthy power-up
    slower than every sample still fits, and only one past twice the slowest faults. The power-up
    is the only wait in these brackets: the start read-back is a fixed number of turns and the
    sample wait is start-checked. Without `CYCCNT` the power-up wait ends by loop turns, which
@@ -671,7 +673,8 @@ power-up bound in 7, and the bench's instrument for the constants below; no star
 Constants: each is the worst over the bench's calibration pass with no radio stack running (Test
 plan), measured in DWT `CYCCNT` cycles at 64 MHz, since `hal.time`, at q, cannot resolve them,
 from a `CYCCNT` read taken just before the `hal.time` read that made the start check (so the
-reading and its compare are inside the constant) to the step's last access, and rounded up to
+reading and its compare are inside the constant) to the next step's first access (so the code
+between two steps belongs to the earlier one), and rounded up to
 whole µs. `trng.step_costs` holds them (Code map), and the calibration pass fails if a measurement
 exceeds the value held.
 
@@ -818,7 +821,7 @@ error, nor empty a FIFO holding part of the failed block.
 | Inversion method | the `MODMUL` and `AND` square-and-multiply chain over p − 2, for the BLE `invert` units and the `normalize_jac` hook; `MODEXP` not used. Decided by `cc310_timing` on the XIAO nRF52840: the whole `MODEXP` `invert` unit read over the BLE gate's step threshold of 1 ms − 32 µs | `cc310_timing` self-test, the deciding measurement; the threshold from [nrf-ble.md](nrf-ble.md), Gate thresholds | BLE P-256 on the PKA (Inversion); `invert_units` |
 | OT multiplication hold (one `mbedtls_ecp_mul` or `_muladd`) | the per-operation double, add and normalize hook counts reported by `cc310_kat` times the measured per-hook time, plus Mbed TLS's software between hooks | derivation; measured on the board | the coexistence pass criterion below |
 | Longest foreground hold in the BLE and Thread image during an EC-JPAKE join | below 200 ms | design reading of `mpsl.h`'s "a few hundred ms", the hard limit [nrf-ble.md](nrf-ble.md) takes (Latency target); software today holds seconds ([openthread.md](openthread.md) timing row) | test plan; over the limit → decision 7 |
-| `ENABLE` power-up to the first register access | measured (`HOST_SIGNATURE` poll count, and the span in `CYCCNT` cycles) | the PS CRYPTOCELL chapter gives no figure | the first wait's bound; C_up, twice the slowest span (Timing model, 7) |
+| `ENABLE` power-up to the first register access | measured (`HOST_SIGNATURE` poll count, and the span in `CYCCNT` cycles) | the PS CRYPTOCELL chapter gives no figure | the first wait's bound; C_up, the opening path plus twice the slowest span plus the re-read and the `IMR` write (Timing model, 7) |
 | SHA-256 block | faster than software including power-up and the staging copy, or decision 3 leaves it off | to be measured | decision 3 |
 | TRNG start read-back | at most `trng_start_turns` = 8 turns (two register writes and a read each); the turns taken are measured. Not a wait past a bound: a miss drops the collection, never the operation. One step: never cut short by a time check, so a miss is the hardware's | design choice over the 4-cycle `RNG_SW_RESET` (SVD); `cc310_trng` self-test | Harvest cost inside a bracket; hardware discards |
 | TRNG collection (192 bits) | to be measured per `ROSC_LEN` and `SAMPLE_CNT` over the bench sweep; at least 192 × `SAMPLE_CNT` CPU cycles if each sample gives one raw bit (unverified) | `cc310_trng` self-test; SVD `SAMPLE_CNT`; the PS gives no figure | the choice of `ROSC_LEN` and `SAMPLE_CNT`; the harvesting kinds; `trng_wait_bound` |
@@ -865,7 +868,7 @@ error, nor empty a FIFO holding part of the failed block.
 | Startup test before first use; repetition count and adaptive proportion tests on every collected bit, cutoffs from α = 2⁻⁴⁰ and H = 0.5 | NIST SP 800-90B §4.3, §4.4.1, §4.4.2; TF-M `cc3xx_entropy.c` | `trng.zig` | host: `cc310 trng: health tests fire at their cutoffs` (runs one bit short of and at each cutoff, windows at both thresholds, the cutoffs recomputed from the formulas), and `cc310 trng: no byte is used before startup or after a failure`; board: raw samples through the SP 800-90B assessment tool estimate at least H |
 | A deadline is start-by: a step starts only if r + q + m + c(step) + c(pending shutdown) ≤ D; a started step and its shutdown run to their end; only `top_up` and `xor_fill` check | this design (Timing model); DRIVER_DESIGN §5 | `top_up`, `xor_fill`, the bracket they share | host: `cc310 trng: start checks bound own work`, over an emulator whose clock advances by a per-access cost and by preemption injected at each access in turn: with none injected, the last register write of every call comes before D; with preemption injected after the last passing check, the call's result is the same as without it (success stays success) and it returns by D + P; after a failed check the only accesses are the reserved shutdown |
 | `top_up` is rejected at comptime when `top_up_budget` < q + m + C_up + C_start + R, so its opening check cannot fail | DRIVER_DESIGN §5 (reject arguments the budget cannot serve); this design (Timing model) | `Driver`'s comptime assert through `top_up_budget_fits` | host: `cc310 trng: top_up_budget_fits at its boundary` (the predicate holds at the sum and fails one µs below it, for the default `step_costs` and for a test set), and a `top_up` built at the sum passes its opening check with the entry reading at its worst lag |
-| In a `top_up` or `xor_fill` bracket the power-up wait ends within C_up; a block that does not sign on is a fault that keeps the bound | this design (Timing model, 7) | `call`'s power-up wait in TRNG brackets | host: `cc310 trng: power-up is bounded by C_up`: the emulator matches `HOST_SIGNATURE` just before the bound and between the bound and the re-read (both succeed), or never (`HardwareFault`, the exit sequence written, the last access before D); with `CYCCNT` unavailable the wait ends by turns |
+| In a `top_up` or `xor_fill` bracket the power-up wait ends within C_up; a block that does not sign on is a fault that keeps the bound | this design (Timing model, 7) | `call`'s power-up wait in TRNG brackets | host: `cc310 trng: power-up is bounded by C_up`: the emulator charges a cost for the opening path and matches `HOST_SIGNATURE` just before the bound and between the bound and the re-read (both succeed), or never (`HardwareFault`, the exit sequence written, the last access before D); with `CYCCNT` unavailable the wait ends by turns |
 | `xor_fill` succeeds once `out` is covered, whatever the clock reads by then; with the first XOR not fitting it returns `Timeout` and leaves `out` unchanged | this design (Timing model, Entropy) | `xor_fill` | host: a request covered by the buffer with the clock past D − q − m − C_mix returns `Timeout`, `out` unchanged and the buffer kept; preemption injected during the last read-out still returns success |
 | P-256 and HASH brackets read no clock and fail on no deadline; the harvest cannot fail or alter their operation | this design (Timing model, Invariants) | `call`, `trng.zig` harvest | host: the emulator's `hal.time` jumps by more than 1 ms at every access (its `CYCCNT` advances by the per-access cost only, so the hang detector sees no hang) of a BLE unit, each hook (`normalize_jac` with its whole inversion chain included) and `hash.block`, with `.off` and with `.harvest` and the TRNG ready, not ready and raising each error bit: every result is correct, no `HardwareFault`, and `hash.block`'s state equals the software compression's |
 | No secret-dependent branch in the harvest or the health tests | this design (Entropy, Constant time) | `trng.zig` | host: the trace tests run with the emulator's TRNG on fixed ready patterns; board: `cc310_timing` with `.harvest` |
@@ -993,7 +996,8 @@ The tests:
   out over USB serial and run through NIST's SP 800-90B entropy assessment tool (non-IID track);
   pass: its min-entropy estimate is at least the H the cutoffs assume.
 - TRNG calibration, same image, chosen parameters, no radio stack: the constants C_start, C_turn,
-  C_harvest, C_off, C_exit and C_mix of Timing model and the power-up span C_up is set from, each
+  C_harvest, C_off, C_exit and C_mix of Timing model, and the opening path and the power-up span
+  C_up is set from, each
   over its named interval, in `CYCCNT` cycles from the deciding `hal.time` read (rules above), from
   `xor_fill` calls whose deadline is long enough for every bracket to reach a ready read-out. It
   fails if any constant has no sample or exceeds the value `trng.step_costs` holds, and prints the
