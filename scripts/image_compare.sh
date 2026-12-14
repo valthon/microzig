@@ -24,6 +24,8 @@ objcopy=$(command -v "${LLVM_OBJCOPY:-llvm-objcopy}") || fail "llvm-objcopy not 
 
 # Patterns match installed image stems. ESP names carry a chip or board prefix.
 declare -Ar excluded=(
+    ["(^|_)selftest_sha$"]='streaming SHA-256 accelerator self-test'
+    ["^((esp32_c6|esp32_h2|xiao_esp32_c6)_bench_sfd_service_latency_usj|esp32_c6_selftest_lp_ieee802154(_pmu)?)$"]='portable 802.15.4 build copies the whole HAL tree into a content-addressed path recorded in DWARF'
     ["^xiao_nrf52840_sense_coex$"]='nRF BLE and IEEE 802.15.4 coexistence example'
     ["^xiao_nrf52840_sense_selftest_coex$"]='nRF coexistence bench self-test'
     ["(^|_)coex_154_peer$"]='IEEE 802.15.4 peer for the nRF coexistence bench'
