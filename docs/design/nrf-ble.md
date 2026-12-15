@@ -564,9 +564,11 @@ The layout as implemented; a change to a name here changes this doc in the same 
     alone; the rest of a pass, the AES work of Session entry calls included, is covered by the
     gap check only.
 
-    A repetition passes when the pairing completes and the only Disconnection Complete has reason
-    0x16, Connection Terminated by Local Host (Core v6.2 Vol 1 Part F §2.22), from the app's own
-    `disconnect`, and its window passes: the window counted at least one pend (otherwise its gap
+    A repetition passes when the pairing completes and the only Disconnection Complete follows the
+    app's own accepted `disconnect` with reason 0x16, Connection Terminated by Local Host (Core
+    v6.2 Vol 1 Part F §2.22), or 0x22, LL Response Timeout, which the controller reports instead
+    when the termination ends on its timer because the peer's acknowledgement never arrived (Vol 4
+    Part E §7.1.6; the window has closed by then), and its window passes: the window counted at least one pend (otherwise its gap
     says nothing, and the gate fails naming the repetition), and its longest gap reads at most
     2 ms − 32 µs. Over the ten repetitions, every `step_fn` call reads at most 1 ms − 32 µs. Both
     are `hal.time` readings, which can fall short of the true time by one reading quantum (Timing
