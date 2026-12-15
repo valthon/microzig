@@ -1,6 +1,6 @@
 # ESP32-C6 IEEE 802.15.4 coexistence
 
-Covers: port/espressif/esp/build.zig, port/espressif/esp/ld/esp32_c6/, port/espressif/esp/src/hal/radio.zig, port/espressif/esp/src/hal/radio/, port/espressif/esp/src/hal/temperature/esp32_c6_coex.zig, examples/espressif/esp/build.zig, examples/espressif/esp/scripts/check_standalone_154_identity.py, examples/espressif/esp/src/
+Covers: port/espressif/esp/build.zig, port/espressif/esp/ld/esp32_c6/, port/espressif/esp/src/hal/radio.zig, port/espressif/esp/src/hal/radio/, port/espressif/esp/src/hal/temperature/esp32_c6_coex.zig, examples/espressif/esp/build.zig, examples/espressif/esp/scripts/check_standalone_154_identity.py, examples/espressif/esp/scripts/coex_wifi_control.py, examples/espressif/esp/src/
 
 ## Purpose
 
@@ -32,6 +32,10 @@ triple. The hardware qualification below evaluates the supported workload profil
   `osi.zig:pair_schm_status_bit_set/clear` forwarders. Use
   `ieee802154_admission.zig` for service and serialization and the ordinary
   portable Sleep, Enable and idle-RX settings paths.
+- `examples/espressif/esp/scripts/coex_wifi_control.py` judges a qualification
+  session's unexplained Wi-Fi echo loss against its interleaved Wi-Fi-only
+  control from the bench logs, under
+  [Wi-Fi echo loss against a Wi-Fi-only control](#wi-fi-echo-loss-against-a-wi-fi-only-control).
 
 ## Invariants
 
@@ -1342,6 +1346,9 @@ probability 1.40 × 10⁻⁴. A triple session at the stop rule's 15 pairs runs
 75 such intervals (five per attempt), so it fails falsely with probability
 1 − (1 − 1.40 × 10⁻⁴)⁷⁵ ≈ 0.010. The figure grows by about 7 × 10⁻⁴ for
 each further pair the stop rule runs.
+A failed coexistence attempt in a pair after the stopping pair still fails the
+session ([script](#wi-fi-echo-loss-against-a-wi-fi-only-control)), so those
+pairs add to the figure as well.
 The gap limit follows from the run limit at the longest spacing with the poll
 allowance, and adds no check of its own unless polling runs later than the
 allowance. Each lost offer still needs its sequence-specific cause (a
@@ -2969,6 +2976,58 @@ a percent. The minimum applies to both arms because a small control widens the
 uncertainty of its rate, and both tests then pass large losses: against a control
 of a few hundred offers, coexistence can lose several percent and pass.
 
+**Script.** `examples/espressif/esp/scripts/coex_wifi_control.py` computes the
+verdict from the bench's DUT logs. The firmware cannot, since one attempt never
+sees the control. Its input is a manifest of `pair,arm,log` rows in run order,
+with `arm` either `coex` or `control`.
+
+| Step | Rule |
+| --- | --- |
+| Final verdict | The last `SELFTEST <suite> DONE run=<run>` line, printed by `main`, or `SELFTEST <suite> FAIL run=<run> error=<reason>`, printed by `report_failed` from `main` or the trap handler. A log with neither, or with a second `BOOT` line, has no final verdict |
+| Attempt outcome | A coexistence attempt with `FAIL` or no final verdict makes the session FAIL. A control attempt with `FAIL` or no final verdict voids its pair. A `DONE` attempt is complete |
+| Complete attempt | Exactly one `COEX wifi_echo_tally`. Its counts must match the attempt's per-sequence Wi-Fi outcome lines and `loss_evidence` lines, `longest_unexplained_run` must match a recount and stay below 10, and every line's run tag must be the tally's |
+| Session | Every coexistence log carries one run tag and every control log another, different one. Coexistence logs are `contended` and control logs `wifi_only`. The configuration comes from the tally's `isolation`, `start_order` and `ieee802154_first`. Every complete attempt has the same `scheduled`. Every occurrence of a pair number has one configuration, and the complete pairs cover every configuration. Each occurrence follows its pair number's order, and every occurrence of a pair number but the last is void |
+| Determinism | Count, per sequence position, the complete coexistence and control attempts up to the stopping pair that lost it with `cause=unknown`, and flag the positions under the determinism check. A flag makes the session FAIL |
+| Stop | Rates use the complete pairs up to the stop rule's stopping pair. Later pairs are reported as ignored, but a failed coexistence attempt among them still makes the session FAIL. Without the stop rule met, or at the fourth void pair, the verdict is INCOMPLETE |
+
+A breach of the complete-attempt or session checks is malformed input, not a
+verdict. The script prints the pairs used, voided and ignored, the configuration
+of each, both arms' counts and rates, `π₀`, `p_R`, `z` and `p_D`, each flagged or
+shared position with both arms' counts, then one line:
+
+```
+WIFI-CONTROL verdict=<PASS|FAIL|INCOMPLETE> reason=<rate|determinism|attempt|sample|voids|none> pairs=<n> void=<n> ignored=<n> coex=<k_x>/<n_x> control=<k_c>/<n_c> p_R=<p> p_D=<p>
+```
+
+It exits 0 on PASS, 1 on FAIL, 2 on INCOMPLETE and 3, with a message and no
+verdict line, on malformed input, a usage error or an internal error. `--help`
+prints the usage and exits 0 with no verdict line, so a caller reads PASS from
+the verdict line, not from the exit status alone. It uses
+the Python standard library only, and `test_coex_wifi_control.py` beside it holds
+its host tests.
+
+**Bench request.** For each qualified image that offers Wi-Fi echoes:
+
+1. Build, from one commit with the same options, one coexistence image per
+   configuration with one `-Dcoex_run` tag, and one control
+   with `-Dcoex_isolation=wifi_only` and a second tag. Build the peers once for
+   the session: the `softap` UDP peer with `-Dcoex_wifi_echo=true`, the
+   802.15.4 peer from `bench_turnaround` with `-Dcoex_154_peer=true`, which
+   takes its tag from the frames, and for the triple the BLE peer
+   `selftest_coex_ble_peer` with `-Dcoex_ble_echo=true` and the coexistence
+   tag.
+2. In one sitting with the coexistence bench unchanged, run pairs in the rotation
+   and order above until the stop rule holds or the fourth pair is void. Rerun a
+   void pair next under its own pair number, order and configuration. Keep every
+   DUT log, and the AP log for diagnosis.
+3. Run the script over the session manifest. The request reports the per-attempt
+   results, including each attempt's 802.15.4 and BLE accounting, and the
+   script's verdict line.
+
+The PR's hardware evidence names, per image, the number of complete, void and
+ignored pairs, the verdict line, and that every coexistence attempt passed its
+per-attempt rules.
+
 **Prior art.**
 
 | Existing | Reused | Differs |
@@ -2980,6 +3039,7 @@ of a few hundred offers, coexistence can lose several percent and pass.
 | `-Dcoex_isolation=wifi_only` for isolated characterization (Evidence) | The control build | Runs the contended Wi-Fi offer schedule and is scored |
 | Interleaved comparison under Hardware characterization, and the interleaved build comparisons of the bench requests | Interleaving and matched bench | Now a qualification verdict with alternating order, not a characterization |
 | `ResetTrafficWindow.retained_unknown` in the shared-reset bench | Nothing | Stays strict: its retained offers prove continuity across a reset |
+| `check_standalone_154_identity.py` and `usj_hold.py` with `test_usj_hold.py` | Script location, standard-library-only rule, `unittest` host tests | None |
 
 ## Implementation and bench notes
 
