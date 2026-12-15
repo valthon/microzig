@@ -64,6 +64,7 @@ pub const Evidence = struct {
     rx_reason: u8 = 0,
     tx_reason: u8 = 0,
     rx_owned: bool = false,
+    rx_receiving: bool = false,
     peer_active: ?bool = true,
     software_peer_timeout: bool = false,
     settled: bool = false,
@@ -287,6 +288,7 @@ pub const State = struct {
     retiring: ?Stop = null,
     retiring_data: ?u8 = null,
     retiring_rx_unowed_ack: bool = false,
+    retiring_rx_rejected: bool = false,
     retiring_peer: ?u8 = null,
     tx_dma_live: bool = false,
     own_ack_dma_live: bool = false,
@@ -511,6 +513,26 @@ pub const State = struct {
             self.timer_stop(out, .terminal);
     }
 
+    fn unclaim_rx(self: *State, out: *Actions) linksection(".iram1.esp154") void {
+        self.data.?.owned = false;
+        self.data.?.sfd = null;
+        self.finish_wait(out);
+    }
+
+    fn reject_without_completion(bits: Bits, reason: u8) linksection(".iram1.esp154") bool {
+        return bits.rx_abort and !bits.rx_end and !bits.our_ack and abort.classify(.data, reason, false) == .listen;
+    }
+
+    fn reject_data(self: *State, out: *Actions, bits: Bits, evidence: *const Evidence, stopped: bool) linksection(".iram1.esp154") void {
+        if (!stopped and self.checking_retirement and !self.arm_settings().filter.promiscuous) {
+            self.retiring_rx_rejected = true;
+            if ((bits.rx_end and evidence.rx_dma_finished) or bits.our_ack)
+                self.retiring_rx_unowed_ack = true;
+        }
+        self.release_data(out, false);
+        return self.finish_wait(out);
+    }
+
     fn finish_data(self: *State, out: *Actions, bits: Bits, evidence: *const Evidence, mode: Settlement) linksection(".iram1.esp154") void {
         if (self.data == null) return;
         const stopped = mode == .stopped or mode == .uncertain;
@@ -518,16 +540,17 @@ pub const State = struct {
         const ack_stop = reason == abort.tx_ack_stop;
         const own_reason = reason >= 16 and reason <= 19;
         const disposition = if (bits.rx_abort and !own_reason) abort.classify(.data, reason, stopped) else null;
-        if (disposition == .reject or (!stopped and reason == 1)) {
-            // The reject wins for delivery. A companion completion can still
-            // expose the hardware ACK path when STOP retires this RX arm.
-            if (!stopped and self.checking_retirement and !self.arm_settings().filter.promiscuous and
-                ((bits.rx_end and evidence.rx_dma_finished) or bits.our_ack))
-                self.retiring_rx_unowed_ack = true;
-            self.release_data(out, false);
-            return self.finish_wait(out);
-        }
-        if (bits.rx_sfd or evidence.rx_owned or (bits.rx_end and evidence.rx_dma_finished))
+        const keep_listening = disposition == .listen;
+        // A later SFD after an observed one can straddle END. The receive
+        // DMA and ACK latch then need not describe the same frame.
+        const competing_sfd = self.data.?.sfd != null and bits.rx_sfd;
+        const restart_end = keep_listening and reason == abort.rx_restart and bits.rx_end and !bits.our_ack and
+            evidence.rx_dma_finished and !evidence.rx_receiving and !competing_sfd;
+        if (reject_without_completion(bits, reason) and keep_listening) return self.unclaim_rx(out);
+        if ((keep_listening and !restart_end) or disposition == .reject or (!stopped and reason == 1))
+            return self.reject_data(out, bits, evidence, stopped);
+        if (restart_end) self.unclaim_rx(out);
+        if (!restart_end and (bits.rx_sfd or evidence.rx_owned or (bits.rx_end and evidence.rx_dma_finished)))
             self.claim_rx(out, if (bits.rx_sfd) self.now else null, !stopped and !bits.rx_end and !bits.rx_abort and !bits.our_ack and evidence.failure == null);
         if (!bits.rx_end or !evidence.rx_dma_finished) {
             if (disposition == .fault or own_reason or bits.our_ack) self.fault(out, .producer_revocation);
@@ -540,6 +563,7 @@ pub const State = struct {
             null;
         const filter = self.arm_settings().filter;
         const reception = if (frame) |f| wire.receive(filter, f.bytes, evidence.crc_good) else wire.Reception{};
+        if (restart_end and !reception.deliver) return self.reject_data(out, bits, evidence, stopped);
         // Only a classified RX_DONE on an auto-ACK arm can leave an
         // autonomous ACK to retire without a software ACK obligation.
         if (!stopped and self.checking_retirement and !filter.promiscuous and reception.ack == .none)
@@ -822,8 +846,9 @@ pub const State = struct {
             }
         }
         if (stopped or deferred_fault.* != null) return;
-        if (evidence.peer_active == null) return self.fault(out, .producer_revocation);
-        if (peer_disposition == .timeout or peer_disposition == .stopped or !evidence.peer_active.?) {
+        const keep_waiting = peer_disposition == .reject;
+        if (!keep_waiting and evidence.peer_active == null) return self.fault(out, .producer_revocation);
+        if (!keep_waiting and (peer_disposition == .timeout or peer_disposition == .stopped or !evidence.peer_active.?)) {
             self.no_ack(out, mode == .live and peer_disposition != .stopped);
         } else {
             self.tx.?.peer_sfd = null;
@@ -893,6 +918,7 @@ pub const State = struct {
         self.checking_retirement = false;
         self.retiring = null;
         self.retiring_rx_unowed_ack = false;
+        self.retiring_rx_rejected = false;
         self.retry_transmit = false;
         if (self.retiring_data) |slot| self.queue.slots[slot] = .quarantined;
         if (self.retiring_peer) |slot| self.queue.slots[slot] = .quarantined;
@@ -995,6 +1021,10 @@ pub const State = struct {
         defer self.reopen(before, backlog);
         const terminal = self.timers[@backingInt(Timer.terminal)];
         const deadline = self.timers[@backingInt(Timer.continuation)];
+        // A verified STOP leaves continuation work to service
+        // or to the caller that cancels it. Preserve its wake if it is still armed.
+        const preserve_continuation = deadline.role != null and
+            mode == .stopped;
         const watchdog_due = self.expired(.terminal, evidence.bits.watchdog, evidence.timer1);
         const deadline_due = self.expired(.continuation, evidence.bits.deadline, evidence.timer0);
         const live_evidence = evidence.arm == self.arm;
@@ -1029,7 +1059,9 @@ pub const State = struct {
                     deferred_fault = .producer_revocation;
             }
         }
-        const data_busy = self.rx_owner() or (live_evidence and evidence.rx_owned) or bits.rx_sfd or bits.rx_end or old_phase == .A;
+        const listen_reject = !final and reject_without_completion(bits, evidence.rx_reason);
+        const data_busy = ((live_evidence and evidence.rx_owned) or old_phase == .A or
+            (!listen_reject and (self.rx_owner() or bits.rx_sfd or bits.rx_end)));
         const ack_loss = bits.rx_abort and (evidence.rx_reason == 16 or evidence.rx_reason == 18);
         const ack_stop = bits.rx_abort and evidence.rx_reason == abort.tx_ack_stop;
         if (live_evidence) switch (old_phase) {
@@ -1039,16 +1071,15 @@ pub const State = struct {
                     // RX_DONE and an ACK terminal makes this DMA ambiguous.
                     // Before STOP, even a frame without an ACK terminal
                     // could seed the unowed-ACK retirement marker here.
-                    const rx_rejected = bits.rx_abort and abort.classify(.data, evidence.rx_reason, false) == .reject;
+                    const disposition = if (bits.rx_abort) abort.classify(.data, evidence.rx_reason, false) else null;
+                    const rx_rejected = disposition == .reject or disposition == .listen;
                     const may_retire_unowed_ack = !final and !rx_rejected and self.checking_retirement and !self.arm_settings().filter.promiscuous;
-                    const live_reject = !final and bits.rx_abort and (rx_rejected or evidence.rx_reason == 1);
-                    // A successor's reject must not erase an earlier
-                    // completion whose DMA or ACK we can no longer attribute.
-                    const ambiguous = if (live_reject)
+                    const retiring_reject = !final and bits.rx_abort and (rx_rejected or evidence.rx_reason == 1);
+                    const ambiguous = if (retiring_reject)
                         bits.rx_end or bits.our_ack
                     else
                         bits.rx_end and (bits.our_ack or ack_loss or ack_stop or may_retire_unowed_ack);
-                    if (data.sfd != null and bits.rx_sfd and ambiguous) {
+                    if (!listen_reject and data.sfd != null and bits.rx_sfd and ambiguous) {
                         self.fault(out, .radio_timeout);
                         break :data_rx;
                     }
@@ -1100,7 +1131,9 @@ pub const State = struct {
         }
         var clear_mask: u16 = @bitCast(evidence.bits);
         for (evidence.retired) |retired| clear_mask |= @bitCast(retired.bits);
-        out.items[clear_at] = .{ .clear = @bitCast(clear_mask) };
+        var clear: Bits = @bitCast(clear_mask);
+        if (preserve_continuation) clear.deadline = false;
+        out.items[clear_at] = .{ .clear = clear };
         if (self.phase == .D) return .none;
         if (deferred_fault) |reason| {
             self.fault(out, reason);
@@ -1166,6 +1199,15 @@ pub const State = struct {
                 .fault => {},
             },
         };
+        if (rearm and progress != .response_expired and (self.phase == .R or self.phase == .B)) {
+            if (self.data) |data| {
+                // Pending work survives a guard that sampled a frame as busy.
+                const expired_response = data.origin == .response and self.response == null;
+                if (!data.owned and (data.settings_pin != self.settings_index or expired_response or self.backoff_exhausted)) {
+                    if (self.handoff(executor, out, .quiet) == .fault) return;
+                }
+            }
+        }
         if (rearm) self.resume_listening(executor, out) else self.flush(executor, out);
     }
 
@@ -1178,6 +1220,12 @@ pub const State = struct {
         // data abort suppresses delivery. Keep the departing DMA pinned.
         if (stop == .rx and verified and self.retiring_rx_unowed_ack and evidence.bits.rx_abort and
             !evidence.bits.rx_sfd and !evidence.bits.rx_end and
+            (evidence.rx_reason == abort.tx_ack_stop or abort.classify(.own_ack, evidence.rx_reason, true) == .lost_ack))
+            return false;
+        // The frame after a rejected one can finish before STOP. Software has
+        // released the arm, so the stopped ACK leaves its sender to retry.
+        if (stop == .rx and verified and self.retiring_rx_rejected and evidence.bits.rx_abort and
+            evidence.bits.rx_end and !evidence.bits.rx_sfd and !evidence.bits.our_ack and
             evidence.rx_reason == abort.tx_ack_stop)
             return false;
         const arm: abort.Arm = switch (stop) {
@@ -1219,16 +1267,23 @@ pub const State = struct {
         var stop_target = executor.clock() +% stop_budget;
         const departure = self.phase;
         if (self.retiring == null and self.data != null and self.phase != .A) {
-            const guard_evidence = executor.read(self, .guard);
+            var guard_evidence = executor.read(self, .guard);
             const bits = guard_evidence.bits;
             const live = guard_evidence.arm == self.arm;
+            const rejected = live and reject_without_completion(bits, guard_evidence.rx_reason);
             const exchange = live and (bits.rx_end or bits.our_ack or
                 (quiet and (guard_evidence.rx_owned or bits.rx_sfd)));
             if (guard_evidence.failure != null or exchange or (live and bits.rx_abort)) {
-                _ = self.settle(executor, &guard_evidence, out, .drain, null);
+                // The ownership sample preceded the reject latch.
+                if (rejected) guard_evidence.rx_owned = false;
+                const progress = self.settle(executor, &guard_evidence, out, .drain, null);
+                // A caller launching TX has already consumed the slot.
+                if (progress == .slot and self.tx != null and close != .cancel)
+                    self.timer_arm(out, .continuation, .slot, 1);
                 self.flush(executor, out);
                 if (self.dispatch_fault) return .fault;
-                guard_busy = quiet and exchange;
+                const busy = exchange and !rejected;
+                guard_busy = quiet and busy;
                 if (self.retiring) |retiring| {
                     producer = retiring;
                 } else {
@@ -1283,6 +1338,7 @@ pub const State = struct {
         self.flush(executor, out);
         self.retiring = null;
         self.retiring_rx_unowed_ack = false;
+        self.retiring_rx_rejected = false;
         if (self.retiring_data) |slot| {
             self.queue.slots[slot] = .free;
             out.add(.{ .release_rx = slot });
