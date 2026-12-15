@@ -260,6 +260,7 @@ fn Controller(comptime Backend: type) type {
             const self = from_context(ctx);
             if (self.phase != .enabled) return error.NotEnabled;
             var packet: HCI_Transport.Packet = undefined;
+            if (HCI_Transport.observe_receipt_time) packet.received_us = null;
             if (self.reply) |reply| {
                 self.reply = null;
                 packet.kind = .event;
@@ -1036,9 +1037,11 @@ test "ble: reply slot is returned before sdc_hci_get" {
     try link.send_command(&.{ 0x03, 0x0c, 0 });
     try std.testing.expectError(error.Busy, link.send_command(&.{ 0x03, 0x0c, 0 }));
     const reply = try link.receive(0);
+    if (HCI_Transport.observe_receipt_time) try std.testing.expectEqual(null, reply.received_us);
     try std.testing.expectEqualSlices(u8, &.{ 0x0e, 4, 1, 3, 0x0c, 0 }, reply.data());
     try std.testing.expectEqualDeep(@as([]const Fake.Call, &.{.dispatch}), Fake.trace());
     const queued = try link.receive(0);
+    if (HCI_Transport.observe_receipt_time) try std.testing.expectEqual(null, queued.received_us);
     try std.testing.expectEqualSlices(u8, &.{ 0xff, 0 }, queued.data());
     try std.testing.expectError(error.Timeout, link.receive(0));
 }
