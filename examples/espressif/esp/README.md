@@ -28,6 +28,18 @@ esptool --chip esp32c3 --baud 460800 write-flash \
 ```
 NOTE: you have to provide a [bootloader](https://docs.espressif.com/projects/esp-idf/en/stable/esp32c3/api-guides/bootloader.html) and a [partition table](https://docs.espressif.com/projects/esp-idf/en/stable/esp32c3/api-guides/partition-tables.html).
 
+The build packages esp images for the factory app slot of ESP-IDF's single-app partition
+table (`partitions_singleapp.csv`) and fails an image that does not fit it. Some images do
+not fit that slot, for example Debug builds of the Wi-Fi and BLE coexistence self-tests.
+With a partition table whose app slot is larger, pass the slot size in decimal bytes, here
+2 MiB:
+
+```sh
+zig build -Dexample=selftest_coex_wifi_ble -Dapp_partition_size=2097152
+```
+
+The build still fails an image that does not fit the slot you give.
+
 - [direct boot image](https://github.com/espressif/esp32c3-direct-boot-example)
 
 ```sh

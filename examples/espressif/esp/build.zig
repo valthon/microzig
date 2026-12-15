@@ -12,6 +12,8 @@ pub fn build(b: *std.Build) void {
     const optimize = b.standardOptimizeOption(.{});
     const sleep_report = b.option(enum { oled, beacon }, "sleep_report", "C3 sleep reporter on GPIO5/6 (default oled)") orelse .oled;
     const maybe_example = b.option([]const u8, "example", "only build matching examples");
+    const app_partition_size = b.option(u32, "app_partition_size", "App slot size in bytes for ESP image-boot images, from a custom partition table (default: the ESP-IDF single-app factory slot)");
+    if (app_partition_size == 0) std.process.fatal("-Dapp_partition_size must be nonzero", .{});
     const nvs_test_table_offset = b.option(u32, "nvs-test-table-offset", "active bootloader partition-table offset for the H2 destructive NVS self-test");
     const flash_test_table_offset = b.option(u32, "flash-test-table-offset", "active bootloader partition-table offset for the destructive flash self-test");
     const h2_flash_test_table_offset = b.option(u32, "h2-flash-test-table-offset", "H2 override for the flash self-test partition-table offset");
@@ -577,7 +579,7 @@ pub fn build(b: *std.Build) void {
             .root_source_file = b.path(b.fmt("src/lp_{s}.zig", .{@tagName(image)})),
         });
         lp_images[@backingInt(image)] = lp;
-        mb.install_firmware(lp, .{});
+        install_image(mb, lp, app_partition_size);
         mb.install_firmware(lp, .{ .format = .elf });
     }
 
@@ -669,11 +671,11 @@ pub fn build(b: *std.Build) void {
         check_entry.addFileArg(lp.exe.getEmittedBin());
         if (variant == .stop_faulted) check_entry.addArg("--check-injected-trap");
         b.getInstallStep().dependOn(&check_entry.step);
-        mb.install_firmware(lp, .{});
+        install_image(mb, lp, app_partition_size);
         mb.install_firmware(lp, .{ .format = .elf });
 
         const hp = add_hp_companion(b, mb, b.fmt("esp32_c6_{s}", .{name}), optimize, settings, lp);
-        mb.install_firmware(hp, .{});
+        install_image(mb, hp, app_partition_size);
         mb.install_firmware(hp, .{ .format = .elf });
     }
     if (includes_companion) b.getInstallStep().dependOn(lp_refusals);
@@ -698,7 +700,7 @@ pub fn build(b: *std.Build) void {
         const check_entry = b.addRunArtifact(lp_entry_check);
         check_entry.addFileArg(lp.exe.getEmittedBin());
         b.getInstallStep().dependOn(&check_entry.step);
-        mb.install_firmware(lp, .{});
+        install_image(mb, lp, app_partition_size);
         mb.install_firmware(lp, .{ .format = .elf });
         const hp = mb.add_firmware(.{
             .name = b.fmt("esp32_c6_{s}", .{name}),
@@ -708,7 +710,7 @@ pub fn build(b: *std.Build) void {
         });
         hp.exe.root_module.addOptions("lp_echo_options", settings);
         hp.exe.root_module.addAnonymousImport("lp_image", .{ .root_source_file = lp.get_emitted_bin(.binary) });
-        mb.install_firmware(hp, .{});
+        install_image(mb, hp, app_partition_size);
         mb.install_firmware(hp, .{ .format = .elf });
     }
 
@@ -1012,6 +1014,11 @@ pub fn build(b: *std.Build) void {
                 .optimize = optimize,
                 .root_source_file = b.path(example.file),
             });
+            // ReleaseSmall does not unwind on target (panic traces walk frame
+            // pointers, and a trap report prints raw addresses for offline ELF
+            // lookup), so leave the app partition for code.
+            if (std.mem.eql(u8, example.name, "selftest_coex_wifi_ble") and optimize == .small)
+                fw.exe.root_module.unwind_tables = .none;
 
             if (example.ble and target_enum.chip() == .esp32_h2)
                 fw.exe.getEmittedBin().addStepDependencies(h2_ble_link);
@@ -1226,7 +1233,7 @@ pub fn build(b: *std.Build) void {
             // and allows installing the firmware as a typical firmware file.
             //
             // This will also install into `$prefix/firmware` instead of `$prefix/bin`.
-            mb.install_firmware(fw, .{});
+            install_image(mb, fw, app_partition_size);
 
             // For debugging, we also always install the firmware as an ELF file
             mb.install_firmware(fw, .{ .format = .elf });
@@ -1294,7 +1301,7 @@ pub fn build(b: *std.Build) void {
         if (example.ble_options) add_ble_options(b, fw, ble_scan_seconds, ble_peer_name);
         if (example.ble_options or example.antenna_option) add_antenna_option(b, fw, antenna);
 
-        mb.install_firmware(fw, .{});
+        install_image(mb, fw, app_partition_size);
         mb.install_firmware(fw, .{ .format = .elf });
     }
 }
@@ -1444,6 +1451,15 @@ const Example = struct {
     /// Chips whose peripherals and board assumptions this example supports.
     chips: []const Chip = &.{ .esp32_c3, .esp32_c6 },
 };
+
+/// Install `fw` in its preferred format. With -Dapp_partition_size, an ESP app
+/// image is packaged for that slot size; other formats have no app slot.
+fn install_image(mb: *MicroBuild, fw: *MicroBuild.Firmware, app_partition_size: ?u32) void {
+    const size = app_partition_size orelse return mb.install_firmware(fw, .{});
+    const format = fw.target.preferred_binary_format orelse return mb.install_firmware(fw, .{});
+    if (format != .esp) return mb.install_firmware(fw, .{});
+    mb.install_firmware(fw, .{ .format = mb.ports.esp.with_app_partition_size(fw.target, size).preferred_binary_format });
+}
 
 fn add_lp_companion(
     b: *std.Build,

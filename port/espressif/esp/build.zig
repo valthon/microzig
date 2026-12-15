@@ -5,6 +5,11 @@ const microzig = @import("microzig/build-internals");
 const Self = @This();
 const h2_runtime_rom = "ld/esp32_h2/runtime_rom.ld";
 
+/// The factory app slot of ESP-IDF's partitions_singleapp.csv, which the
+/// image-boot targets package for. elf2image fails a build whose image does
+/// not fit. Use with_app_partition_size for another slot size.
+pub const default_app_partition_size: u32 = 1024 * 1024;
+
 chips: struct {
     esp32_c3: *const microzig.Target,
     esp32_c3_direct_boot: *const microzig.Target,
@@ -84,6 +89,7 @@ pub fn init(dep: *std.Build.Dependency) ?Self {
         .dep = dep,
         .preferred_binary_format = .{ .esp = .{
             .chip_id = .esp32_c3,
+            .app_partition_size = default_app_partition_size,
             .flash_mode = .dio,
             .flash_size = .@"4mb",
             .flash_freq = .@"40m",
@@ -151,6 +157,7 @@ pub fn init(dep: *std.Build.Dependency) ?Self {
         .dep = dep,
         .preferred_binary_format = .{ .esp = .{
             .chip_id = .esp32_c6,
+            .app_partition_size = default_app_partition_size,
             .flash_mode = .dio,
             .flash_size = .@"4mb",
             .flash_freq = .@"40m",
@@ -221,6 +228,7 @@ pub fn init(dep: *std.Build.Dependency) ?Self {
         .preferred_binary_format = .{
             .esp = .{
                 .chip_id = .esp32_h2,
+                .app_partition_size = default_app_partition_size,
                 .flash_mode = .dio,
                 .flash_size = .@"2mb",
                 // ESP-IDF v6.1.1 bootloader_support/include/esp_app_format.h:
@@ -405,6 +413,22 @@ pub fn init(dep: *std.Build.Dependency) ?Self {
             },
         },
     };
+}
+
+/// Package images of an image-boot target for an app slot of `size` bytes,
+/// as a custom partition table defines it. elf2image still fails a build
+/// whose image does not fit the slot. Apply it last, to the target that
+/// with_ble or with_portable_ieee802154(_coex) returned, since those helpers
+/// recognize the port's own targets.
+pub fn with_app_partition_size(_: Self, target: *const microzig.Target, size: u32) *const microzig.Target {
+    if (size == 0) @panic("with_app_partition_size requires a nonzero slot size");
+    var format = target.preferred_binary_format orelse
+        @panic("with_app_partition_size requires an ESP image-boot target");
+    switch (format) {
+        .esp => |*options| options.app_partition_size = size,
+        else => @panic("with_app_partition_size requires an ESP image-boot target"),
+    }
+    return target.derive(.{ .preferred_binary_format = format });
 }
 
 /// Keep the BLE heap resident on C6 HP-core targets and H2 image-boot targets.

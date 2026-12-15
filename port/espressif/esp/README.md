@@ -21,6 +21,23 @@ efuse/MAC reads and RNG. On the C6, peripheral interrupts are routed by the inte
 (INTERRUPT_CORE0) to the CPU-local machine-mode PLIC (`PLIC_MX`), which holds their enable, type,
 priority and threshold; INTPRI is used only for the four CPU software interrupts.
 
+### App slot size
+
+The image-boot targets (`esp32_c3`, `esp32_c6`, `esp32_h2` and boards derived from them)
+package for the factory app slot of ESP-IDF's `partitions_singleapp.csv`
+(`default_app_partition_size` in `build.zig`), and the build fails an image that does not
+fit it. For a partition table with a different app slot, derive the target last, after
+`with_ble` or `with_portable_ieee802154(_coex)`:
+
+```zig
+const target = mb.ports.esp.with_app_partition_size(
+    mb.ports.esp.with_portable_ieee802154_coex(mb.ports.esp.chips.esp32_c6),
+    2 * 1024 * 1024,
+);
+```
+
+The build then fails an image that does not fit the given slot.
+
 ## ESP32-H2
 
 Hardware references for this port are [ESP-IDF v6.1.1](https://github.com/espressif/esp-idf/tree/v6.1.1),
