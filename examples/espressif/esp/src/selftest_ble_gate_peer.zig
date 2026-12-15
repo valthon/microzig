@@ -1,11 +1,13 @@
-//! Super Mini ESP32-C6 peer for the nRF pairing gate. The default is run 1;
-//! build with -Dble_gate_peer_central=true for run 2.
+//! ESP32-C6 peer for the nRF pairing gate: the XIAO ESP32-C6 build
+//! (xiao_esp32_c6_selftest_ble_gate_peer) or the bare-chip build for a Super Mini.
+//! The default is run 1; build with -Dble_gate_peer_central=true for run 2.
 const std = @import("std");
 const microzig = @import("microzig");
 const hal = microzig.hal;
 const ble = hal.radio.bluetooth;
 const Host = ble.host.Host;
 const central = @import("ble_gate_options").central;
+const antenna = @import("antenna_options").antenna;
 
 pub const panic = microzig.panic;
 pub const std_options = microzig.std_options(.{
@@ -49,6 +51,11 @@ var host: Host = undefined;
 var links: u32 = 0;
 
 pub fn main() !void {
+    // The XIAO ESP32-C6 leaves its rf switch unpowered at reset (board antenna docs).
+    if (microzig.config.has_board) {
+        if (@hasDecl(microzig.board, "antenna"))
+            microzig.board.antenna.apply(@field(microzig.board.antenna.Selection, @tagName(antenna)));
+    }
     var heap = try microzig.Allocator.init_with_heap(160 * 1024);
     try controller.start(heap.allocator());
     host = .init(controller.transport());
