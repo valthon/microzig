@@ -846,7 +846,7 @@ pub fn build(b: *std.Build) void {
             .lwip = true,
         } },
         .{ .name = "selftest_ble_hci", .file = "src/selftest_ble_hci.zig", .chips = &.{ .esp32_c6, .esp32_h2 }, .ble = true, .features = .{ .image_boot_only = true } },
-        .{ .ble = true, .name = "selftest_ble_gate_peer", .file = "src/selftest_ble_gate_peer.zig", .chips = &.{.esp32_c6}, .features = .{ .image_boot_only = true } },
+        .{ .ble = true, .name = "selftest_ble_gate_peer", .file = "src/selftest_ble_gate_peer.zig", .chips = &.{.esp32_c6}, .xiao_board = true, .antenna_option = true, .features = .{ .image_boot_only = true } },
         .{ .name = "selftest_ble_smp", .file = "src/selftest_ble_smp.zig", .chips = &.{ .esp32_c6, .esp32_h2 }, .ble = true, .features = .{ .image_boot_only = true } },
         .{ .ble = true, .name = "ble_scan", .file = "src/ble_scan.zig", .chips = &.{.esp32_c6}, .ble_options = true },
         .{ .ble = true, .name = "ble_peripheral", .file = "src/ble_peripheral.zig", .chips = &.{.esp32_c6}, .ble_options = true, .features = .{ .image_boot_only = true } },

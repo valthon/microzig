@@ -478,8 +478,12 @@ The layout as implemented; a change to a name here changes this doc in the same 
     happens to a link when that target is missed, so the gate does not test that; it shows the
     target is met under conditions where a stalled foreground would cost the link. It runs between
     the XIAO nRF52840 Sense (`selftest/ble_gate.zig`) and an ESP32-C6 peer
-    (`selftest_ble_gate_peer.zig`), with the shortest baseline (BCV) interval, 7.5 ms (Core v6.2
-    Vol 6 Part B §4.5.1; shorter values belong to the Shorter Connection Intervals feature, §4.6.50,
+    (`selftest_ble_gate_peer.zig`; its XIAO ESP32-C6 build powers the board's rf switch). The peer
+    sits next to the nRF: with the peer a few metres away, attempts often ended with 0x3E
+    (Connection Failed to be Established, Core v6.2 Vol 6 Part B §4.5), the peer logged no
+    accepted link on those attempts, and runs hit the void limit below on those pre-SMP 0x3E
+    disconnects. The gate
+    runs with the shortest baseline (BCV) interval, 7.5 ms (Core v6.2 Vol 6 Part B §4.5.1; shorter values belong to the Shorter Connection Intervals feature, §4.6.50,
     `SDC_MEM_SHORTER_CONNECTION_INTERVALS` in `sdc.h`, which is not enabled), latency 0, the
     shortest supervision timeout, 100 ms (§4.5.2), so any stall that costs the link shows as a
     disconnection, and ACL traffic from the peer throughout the pairing. Both sides run this host,
