@@ -579,7 +579,8 @@ handlers or other USB users. SYSTIMER must be running for the reconnect's
 bounded waits and detach delay. Applications managing USB themselves can set
 `microzig_options.hal.recover_usb_at_startup = false` to omit the call;
 the public helper remains available for manual use after clock/time setup and
-before USB users start. C3 compiles out this call: it retains its USB connection
+before USB users and radios start; called while a radio is live it panics,
+since the reconnect refuses then. C3 compiles out this call: it retains its USB connection
 through RWDT core reset. C3 TRM v1.4 §30.3.4 states that USJ is not affected by
 SRST. On C6, the helper handles RWDT core reset (0x09, TRM v1.2 Table 8.1-1),
 after which USJ loses its connection, using the 10 ms soft disconnect/reconnect
@@ -805,11 +806,17 @@ NO_ACK, terminal busy CCA, and early success/error paths are host unit-tested.
 Host completion tests also cover an ACK latched while the task is descheduled
 across the deadline and an expired ACK window without a completion event.
 
-The radio selection is `hal.radio.radios`. Wi-Fi defaults to true, BLE and
-IEEE 802.15.4 to false. Set one flag, or `.{ .wifi = true, .ble = true }` on the
-C6 for Wi-Fi + BLE coexistence. Every other multi-radio selection is a compile
-error naming the radios. `hal.radio.wifi` configures
-Wi-Fi and `hal.radio.interrupt` selects the interrupt line.
+The radio selection is `microzig_options.hal.radio.radios`. Wi-Fi defaults
+to true, BLE and IEEE 802.15.4 to false. ESP32-C6 supports Wi-Fi + BLE,
+Wi-Fi + portable IEEE 802.15.4, BLE + portable IEEE 802.15.4 and all three
+together. Set only the flags for the protocols you use. Coexistence with
+802.15.4 requires the `with_portable_ieee802154_coex` image-boot target and
+the root `esp_ieee802154_portable` declaration. Use interrupt 29 for the
+portable MAC and interrupt 28 for BLE in such an image. See the
+[portable coexistence design](../../../docs/design/esp-ieee802154-coex.md#invariants)
+for the supported workloads and resource requirements.
+`hal.radio.wifi` configures Wi-Fi and `hal.radio.interrupt` selects the
+common radio interrupt line.
 The C6 coexistence adapter provides shared clock and baseband ownership,
 and higher-priority radio timer and BLE callout tasks for coexistence.
 
@@ -1432,7 +1439,8 @@ library; `radio/ble/os_mempool.zig`) and the PHY enable/disable sequence
 zero default, so a struct that grows compiles silently: `radio/wifi.zig`
 checks the hand-written `wifi_config_t` layouts against the sizes and offsets
 GCC computes for those headers. The ROM linker scripts
-(`ld/esp32_c3/rom_functions.ld`, `ld/esp32_c6/radio_rom_functions.ld`) follow
+(`ld/esp32_c3/rom_functions.ld` and the C6 `radio_rom_functions.ld` and
+`radio_rom_shared_functions.ld` fragments) follow
 v6.1's `esp_rom` scripts: a ROM function that the libraries replace stays
 unbound, so the library's version links.
 
@@ -1761,6 +1769,15 @@ so the endpoints stay dead after wake. `Config` selects how USB is handled:
   skips its wait, every later one skips. With no host counted, or with the pads disabled by the
   application (left untouched), the wait is skipped and the field stays null. The host must reopen
   its port. `usb_serial_jtag.reconnect()` does the same without sleeping.
+  On the C6, `reconnect()` and `Disconnect.begin()` return `error.RadioActive`
+  without touching USB while a radio is live, as sleep entry does: `Disconnect.begin()`
+  and a `reconnect()` with holding enabled run their waits (up to 3 ms of SOF
+  sampling, the 10 ms detach hold and the bus-reset wait) with interrupts masked,
+  which would stall every radio interrupt far beyond the radio masked-interval
+  allowance ([USB Serial/JTAG logger](../../../docs/design/usb_serial_jtag_logger.md#masked-interval-budget)).
+  With holding enabled the check runs under the same interrupt mask as the waits. At hold size
+  zero `reconnect()` checks once on entry and then waits at the caller's interrupt level. Other
+  chips never return this error.
 
 Limitation of `.disconnect_and_reenumerate`: the first sleep after power-up, or after the host
 attaches, counts no host that is still in its attach debounce (no SOF, no pending reset, empty

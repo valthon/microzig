@@ -208,7 +208,9 @@ fn serve_link() ble.host.Error!void {
 /// still owns a command or the link ended inside the disconnect call.
 fn retire_link() !void {
     const limit = transport.now_ms() + 3000;
-    while (host.connection != null and transport.now_ms() < limit) {
+    while (host.connection != null) {
+        // Give up only after a poll that started at or after the limit.
+        const polled_at = transport.now_ms();
         host.disconnect() catch |err| switch (err) {
             error.Busy, error.NoConnection, error.Disconnected => {},
             else => return err,
@@ -217,6 +219,7 @@ fn retire_link() !void {
             error.Timeout, error.Disconnected => {},
             else => return err,
         };
+        if (polled_at >= limit) break;
     }
     if (host.connection != null) return error.LinkCleanupTimeout;
 }

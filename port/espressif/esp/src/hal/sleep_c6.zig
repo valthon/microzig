@@ -328,7 +328,7 @@ fn enter(config: Config, deep: bool) Error!WakeCause {
     const clock = sleep_clock.Saved.capture();
     if (comptime !watchdog_only) config.mark(.usb);
     const detached = if (comptime companion.hp_bench or watchdog_only) null else if (config.usb_policy == .disconnect_and_reenumerate)
-        usb.Disconnect.begin(config.usb_reattach)
+        try usb.Disconnect.begin(config.usb_reattach)
     else
         null;
     defer if (detached) |connection| {

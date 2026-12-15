@@ -19,6 +19,14 @@ pub fn get_time_since_boot() time.Absolute {
     return @fromBackingInt(get_time());
 }
 
+pub noinline fn get_time_for_paired_timer() linksection(".iram1.esp154") time.Absolute {
+    return .from_us(systimer.Unit.unit0.read_extended_resident(paired_clock_failure) / systimer.ticks_per_us());
+}
+
+fn paired_clock_failure() linksection(".iram1.esp154") noreturn {
+    @import("radio/coex_fatal.zig").panic("Wi-Fi timer SYSTIMER snapshot failed");
+}
+
 /// Clock for fatal diagnostics, including panics before time initialization.
 pub fn get_time_since_boot_for_panic() time.Absolute {
     return .from_us(systimer.unit(0).read_extended_or_fallback() / systimer.ticks_per_us());

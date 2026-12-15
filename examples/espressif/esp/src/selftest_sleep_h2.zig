@@ -97,7 +97,7 @@ fn light_test(periods: Periods, attachment: *usj.Attachment, us: u32) !void {
 
     // Disconnect requires interrupts masked from begin() through finish().
     const usb_cs = microzig.interrupt.enter_critical_section();
-    const usb = usj.Disconnect.begin(.{ .attachment = attachment });
+    const usb = usj.Disconnect.begin(.{ .attachment = attachment }) catch |err| switch (err) {};
     const result = sleep.enter_light_sleep(.{ .timer_ticks = delay, .bench = .{ .watchdog_runs = true }, .diagnostics = &d });
     const reset = usb.finish();
     usb_cs.leave();
@@ -143,7 +143,7 @@ fn reject_test(periods: Periods, attachment: *usj.Attachment) !void {
     std.log.info("SELFTEST {s} reject hz={d}", .{ test_name, before.frequencies.cpu_clk_freq });
     // Disconnect requires interrupts masked from begin() through finish().
     const usb_cs = microzig.interrupt.enter_critical_section();
-    const usb = usj.Disconnect.begin(.{ .attachment = attachment });
+    const usb = usj.Disconnect.begin(.{ .attachment = attachment }) catch |err| switch (err) {};
     const result = sleep.enter_light_sleep(.{
         .timer_ticks = Periods.cycles(periods.slow, 500_000),
         .digital_gpio = .{ .pin = driven_pin, .level = 1 },
@@ -186,7 +186,7 @@ fn boot_test(periods: Periods, attachment: *usj.Attachment) !void {
     asm volatile ("fence iorw, iorw" ::: .{ .memory = true });
     // Disconnect requires interrupts masked from begin() through finish().
     const usb_cs = microzig.interrupt.enter_critical_section();
-    const usb = usj.Disconnect.begin(.{ .attachment = attachment });
+    const usb = usj.Disconnect.begin(.{ .attachment = attachment }) catch |err| switch (err) {};
     const result = if (stage == 2) sleep.enter_deep_sleep(config) else sleep.enter_light_sleep(config);
     marker[0] = 0;
     marker[1] = 0;

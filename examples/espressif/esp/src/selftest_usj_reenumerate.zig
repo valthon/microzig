@@ -48,7 +48,7 @@ pub fn main() void {
             // Give the host time to read: on the bench, lines logged just
             // before a detach were sometimes missing from the capture.
             hal.time.sleep_ms(200);
-            _ = usj.reconnect(.{});
+            _ = usj.reconnect(.{}) catch @panic("reconnect refused: a radio is live");
         }
         for (0..125) |_| {
             seq += 1;

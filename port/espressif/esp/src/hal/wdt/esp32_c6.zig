@@ -24,12 +24,15 @@ pub const Rtc = struct {
     /// Use CONF0's independent pull override and pad controls (§32.7 reg 32.3)
     /// through the existing soft reconnect, including its 10 ms detach.
     /// This discards pending transfers; the host must follow re-enumeration.
+    /// No radio can be live this early. A call made after a radio started
+    /// panics, since reconnect refuses to detach then (RadioError).
     pub fn recover_usb_at_startup() void {
         switch (microzig.chip.peripherals.LP_CLKRST.RESET_CAUSE.read().RESET_CAUSE) {
             0x09 => {},
             else => return,
         }
-        _ = @import("../usb_serial_jtag.zig").reconnect(.{});
+        _ = @import("../usb_serial_jtag.zig").reconnect(.{}) catch
+            @panic("USB recovery at startup refused: a radio is live");
     }
 
     /// RWDT uses RTC_SLOW_CLK directly and has no configuration-update latch.

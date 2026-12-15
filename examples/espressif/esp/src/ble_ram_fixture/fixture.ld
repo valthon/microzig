@@ -10,6 +10,7 @@ SECTIONS
 {
   .flash.rodata : { KEEP(*(.flash.rodata*)) *(.rodata*) *(.srodata*) } > IROM
   .flash.text : { *(.text*) } > IROM
+  .ram.ieee802154.coex : { KEEP(*(.ram.ieee802154.coex)) } > IRAM
   .ram.text : { KEEP(*(.ram_text.decoded)) KEEP(*(.ram_text)) } > IRAM
   .unexpected : { KEEP(*(.unexpected)) } > IRAM
   .orphan_irom : { KEEP(*(.orphan_irom)) } > IROM

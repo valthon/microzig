@@ -67,10 +67,60 @@ released the driver returns `WifiNotInitialized` (`Wifi.begin_stop`).
 | `stop_lock` | `stop`, `deinit` | RTOS mutex, 5 s wait |
 | `lifecycle_active` | coexistence lifecycle calls and `init` | atomic |
 | `sta_state`, `ap_state`, `sta_disconnects` | `on_event_post` | atomics, under the routing critical section |
-| `sta_connecting` | accepted `connect` (set, unless a stop gave up waiting for it), station events (clear) | atomic, both under a critical section |
+| `sta_connecting` | accepted `connect` on the Wi-Fi task in pause images, on return in other images. Station events clear it | atomic, under a critical section |
+| `connect_attempt` in pause images | Wi-Fi task at connect dispatch and completion, terminal station events | owner critical section |
 
 `init` resets every field when it claims a free handle (`Wifi.claim_init`), after validating its
 options and refusing a handle whose earlier calls have not all returned (`WifiSessionBusy`).
+
+In C6 portable coexistence, init keeps an incumbent 802.15.4 receiver armed.
+The [association pause](esp-ieee802154-coex.md#wi-fi-association-pause)
+uses the `CONNECTING` scheme bit from the Wi-Fi OS adapter in those
+images, independently of the handle's `sta_connecting` flag. The port
+also requests pause before the connect handler can start scanning. The pause
+build submits the same synchronous C6 connect ioctl with a port callback
+around the vendor handler. That callback reads station state on the Wi-Fi
+task, after any older queued station transitions. It issues a pause request
+for an idle or disconnected station with no pending connect or live
+episode. A still-pinned claim from an ended episode permits the request.
+An immediate vendor error ends only that call's request. A
+`StaDisconnected` or `StaStop` event ends the current episode for the
+installed session. This gives AP-only and null mode changes the same
+association cleanup as station shutdown.
+Blob-internal retries use the scheme adapter.
+
+Each dispatched connect uses the current processing generation. Nested
+dispatch in the same generation shares it. StaConnected, StaDisconnected,
+and StaStop retire the generation before clearing the pending flag. An
+accepted handler sets the flag while its generation is current and no stop
+has given up on the call. The caller remains counted until the ioctl
+returns.
+The pause ignores the blob's internal scan clears until CONNECTING is
+asserted in the episode.
+The Wi-Fi scheme entries observe status for as long as the handle is
+installed, before forwarding the original call through the shared vendor
+adapter. At successful
+`WifiShutdown.stop` completion, after driver stop and Wi-Fi vote removal,
+record a stop observation when `StaStop` has yet to do so and wake
+admission to settle the pause. The
+existing ioctl ownership check completes verification. Stop leaves the
+handle and PP worker installed and needs no additional producer fence.
+If an association pause fault has transferred its MAC pin to RF cleanup,
+stop waits for admission cleanup before verified completion, outside the
+interrupt mask and RF transition lock. A stop already inside its admitted
+RF lock scope leaves that scope before waiting.
+Stop invalidates the previous CONNECTING sequence even if the vendor bit
+stays asserted. A subsequent set on the same handle, including after warm
+restart, starts a fresh sequence without a new session publication.
+Only successful Deinit or completed rollback that removes the handle ends
+the pause session. Retain any verified stop observation through teardown
+retry. A failed stop creates no verified stop observation.
+In images without the portable 802.15.4 MAC the hook sites compile out all
+pause observations and signaling. Wi-Fi OSI forwards every vendor scheme
+status call unchanged.
+If final common retirement fails, the resident reporter names the failed step
+and halts. See the
+[shared radio lifecycle](esp-ieee802154-coex.md#shared-lifecycle-faults).
 
 ### Events × phases
 

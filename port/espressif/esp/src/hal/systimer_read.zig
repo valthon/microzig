@@ -14,9 +14,13 @@ pub const ticks_per_us: u52 = 16;
 /// SYSTIMER.UNIT0_OP UPDATE and VALUE_VALID fields describe the handshake.
 /// The hardware IO groups the request and each poll loop into asm blocks (rule 8).
 pub inline fn try_read(io: anytype) error{Timeout}!u52 {
-    for (0..reissue_limit) |_| {
-        const first = latch(io, poll_limit) orelse continue;
-        const second = latch(io, poll_limit) orelse continue;
+    return try_read_bounded(io, reissue_limit, poll_limit, poll_limit);
+}
+
+pub inline fn try_read_bounded(io: anytype, comptime pairs: usize, comptime polls: u32, comptime reads: u32) error{Timeout}!u52 {
+    for (0..pairs) |_| {
+        const first = latch(io, polls, reads) orelse continue;
+        const second = latch(io, polls, reads) orelse continue;
         // A dropped UPDATE can leave VALID set but cannot change VALUE.
         // An accepted predecessor clears VALID while pending, so the first
         // stable valid snapshot drains or supersedes it. A different second
@@ -28,26 +32,26 @@ pub inline fn try_read(io: anytype) error{Timeout}!u52 {
     return error.Timeout;
 }
 
-inline fn latch(io: anytype, comptime limit: u32) ?u52 {
+inline fn latch(io: anytype, comptime polls: u32, comptime reads: u32) ?u52 {
     io.request();
-    if (!wait_valid(io, limit)) return null;
-    return snapshot(io, limit);
+    if (!wait_valid(io, polls)) return null;
+    return snapshot(io, reads);
 }
 
 /// Polls VALUE_VALID after writing UPDATE.
-inline fn wait_valid(io: anytype, comptime limit: u32) bool {
-    if (std.meta.hasMethod(@TypeOf(io), "wait_valid")) return io.wait_valid(limit);
-    for (0..limit) |_| {
+inline fn wait_valid(io: anytype, comptime polls: u32) bool {
+    if (std.meta.hasMethod(@TypeOf(io), "wait_valid")) return io.wait_valid(polls);
+    for (0..polls) |_| {
         if (io.valid()) return true;
     }
     return false;
 }
 
-/// Reads LO, HI, LO until the two LO reads agree, at most `limit` times.
-inline fn snapshot(io: anytype, comptime limit: u32) ?u52 {
-    if (std.meta.hasMethod(@TypeOf(io), "snapshot")) return io.snapshot(limit);
+/// Reads LO, HI, LO until the two LO reads agree, at most `reads` times.
+inline fn snapshot(io: anytype, comptime reads: u32) ?u52 {
+    if (std.meta.hasMethod(@TypeOf(io), "snapshot")) return io.snapshot(reads);
     var lo = io.low();
-    for (0..limit) |_| {
+    for (0..reads) |_| {
         const hi = io.high();
         const next_lo = io.low();
         if (lo == next_lo) return (@as(u52, hi) << 32) | lo;

@@ -341,8 +341,8 @@ fn usb_test(hz: u48, host: bool, attachment: *usj.Attachment) noreturn {
         const ena = (p.USB_DEVICE.INT_ENA.raw & ~usj.logger_interrupt_mask);
         if (ms == 0) {
             const reset = usj.reconnect(.{ .attachment = attachment });
-            results[base] = .{ .name = "reconnect", .ok = true };
-            results[base + 1] = .{ .name = "bus_reset", .ok = reset orelse false };
+            results[base] = .{ .name = "reconnect", .ok = if (reset) |_| true else |_| false };
+            results[base + 1] = .{ .name = "bus_reset", .ok = (reset catch null) orelse false };
         } else {
             results[base] = timer_check(ms, hz, attachment);
             results[base + 1] = .{ .name = "bus_reset", .ok = results[base].diagnostics.usb_bus_reset orelse false };

@@ -17,6 +17,8 @@ extern void lwip_diag(const char *msg, const char *file, int line);
 
 /* __FILE_NAME__ keeps the build path out of the image, so its size does not
  * depend on where it was built.
+ * These strings sit in RAM when 802.15.4 runs beside Wi-Fi, where a longer
+ * path would also cost boot stack.
  */
 #define LWIP_PLATFORM_DIAG(x)                                                  \
     do {                                                                       \

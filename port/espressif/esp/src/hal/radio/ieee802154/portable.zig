@@ -2,12 +2,16 @@
 //! are serialized by the owning task. The masked route also serves slot 29.
 const std = @import("std");
 const microzig = @import("microzig");
+const Cutoff = @import("../ieee802154_coex.zig").Cutoff;
 const common = @import("../../radio.zig");
 const core = @import("portable_core.zig");
 const mac = @import("portable_mac.zig");
 const trace = @import("portable_trace.zig");
 const lifecycle = @import("portable_lifecycle.zig");
 const variant = @import("portable_variant.zig");
+const pause = @import("../ieee802154_pause.zig");
+const callbacks = @import("../callback_context.zig");
+const pair_admission = @import("../ieee802154_admission.zig");
 pub const has_crc_injection = variant.has_crc_injection;
 pub const CompareTrial = mac.CompareTrial;
 pub const TraceSample = trace.TraceSample;
@@ -16,6 +20,14 @@ pub const TracePoint = trace.TracePoint;
 pub const CcaCharges = trace.CcaCharges;
 pub const FilterProbe = mac.FilterProbe;
 pub const SfdBracket = mac.SfdBracket;
+pub const BenchK = mac.BenchK;
+pub const k_budget_us = @import("portable_coex_recovery.zig").k_budget_us;
+pub const rx_hold_us = core.rx_hold_us;
+/// The shared reset bench's owed stimulus wait record.
+pub const OwedWait = core.OwedWait;
+pub const park_lost_to_hold = core.park_lost_to_hold;
+/// Indexes `GrantCounts` from `Radio.coex_grant_counts`.
+pub const CoexLoss = @import("../ieee802154_coex.zig").Loss;
 
 const Interface = microzig.drivers.base.IEEE802154_Radio;
 const irq = microzig.cpu.interrupt;
@@ -86,6 +98,7 @@ pub const Radio = struct {
     state: core.State = .{},
     executor: Executor = .{},
     rf: Lifecycle.Rf = .{},
+    enrolled: if (variant.pair) bool else void = if (variant.pair) false else {},
 
     pub const InitError = if (variant.is_h2) Interface.Error || std.mem.Allocator.Error else Interface.Error || common.InitError;
 
@@ -108,31 +121,43 @@ pub const Radio = struct {
                 @compileError("portable IEEE 802.15.4 wake collides with the H2 PHY scheduler");
             if (!variant.is_h2 and rtos.enable and (rtos.interrupt == mac.slot or rtos.cpu_interrupt == option.wake))
                 @compileError("portable IEEE 802.15.4 IRQ resources collide with RTOS");
+            if (variant.pair) {
+                const common_slot = microzig.options.hal.radio.interrupt;
+                const ble = microzig.options.hal.radio.radios.ble;
+                if (common_slot == rtos.interrupt or (ble and (common_slot == .interrupt28 or rtos.interrupt == .interrupt28)))
+                    @compileError("IEEE 802.15.4 coexistence IRQ resource collision");
+                irq.expect_handler(rtos.interrupt, @import("../../rtos.zig").interrupt_handler);
+            }
         }
+        if (variant.pair and @import("../callback_context.zig").active()) return error.WouldBlock;
         {
             const cs = microzig.interrupt.enter_critical_section();
             defer cs.leave();
             if (owner != null or releasing) return error.Busy;
             self.executor = .{};
             self.rf = .{};
+            if (variant.pair) self.enrolled = false;
             try as_void(self.dispatch_locked(.{ .init = true }));
             owner = self;
+            if (variant.pair) pair_admission.set_owner_locked(@import("../callback_context.zig").current_task());
         }
         errdefer {
             const cs = microzig.interrupt.enter_critical_section();
             defer cs.leave();
             self.state.installed = false;
             owner = null;
+            if (variant.pair) pair_admission.set_owner_locked(null);
         }
         if (variant.is_h2) {
             try self.executor.phy_tracker.init(allocator);
         } else {
             try common.init(allocator);
-            @import("../timer.zig").prioritize_phy_worker();
+            if (!variant.pair) @import("../timer.zig").prioritize_phy_worker();
         }
     }
 
-    pub fn deinit(self: *Radio) Interface.Error!void {
+    pub fn deinit(self: *Radio) (Interface.Error || if (variant.pair) error{WouldBlock} else error{})!void {
+        if (variant.pair) return self.deinit_pair();
         errdefer self.release_idle_rf();
         {
             const cs = microzig.interrupt.enter_critical_section();
@@ -151,14 +176,449 @@ pub const Radio = struct {
         releasing = false;
     }
 
+    fn deinit_pair(self: *Radio) (Interface.Error || error{WouldBlock})!void {
+        const client = if (comptime pause.selected) !callbacks.active() else false;
+        if (client) pause.begin_client();
+        defer if (client) pause.end_client();
+        return core.release_pair(PairRelease{ .radio = self });
+    }
+
+    const PairRelease = struct {
+        radio: *Radio,
+
+        pub fn admit(_: PairRelease) error{WouldBlock}!pair_admission.Release {
+            return pair_admission.admit_release();
+        }
+
+        pub fn close(self: PairRelease) Interface.Error!bool {
+            const cs = microzig.interrupt.enter_critical_section();
+            defer cs.leave();
+            if (comptime pause.selected) pause.wait_for_cleanup_locked();
+            if (owner != self.radio) return false;
+            if (pair_admission.transition_pending()) return error.Busy;
+            if (comptime pause.selected) {
+                try self.radio.retire_client_locked(.deinit);
+            } else {
+                try as_void(self.radio.dispatch_locked(.deinit));
+            }
+            return true;
+        }
+
+        pub fn clean_rf(self: PairRelease) void {
+            self.radio.release_idle_rf();
+        }
+
+        pub fn quarantined(self: PairRelease) bool {
+            if (!self.radio.state.quarantined) return false;
+            self.radio.state.installed = true;
+            return true;
+        }
+
+        pub fn commit(_: PairRelease, permit: pair_admission.Release) void {
+            permit.commit();
+            const cs = microzig.interrupt.enter_critical_section();
+            defer cs.leave();
+            owner = null;
+            pair_admission.set_owner_locked(null);
+        }
+    };
+
+    pub const PeerPark = struct {
+        radio: ?*Radio = null,
+        /// The qualification budget's end: lateness is measured from it.
+        cutoff: Cutoff,
+        /// Past this the parked transaction stops the chip.
+        backstop: Cutoff,
+
+        pub const Completion = struct { ticks: u52, cutoff: u52 };
+
+        pub fn finish(self: PeerPark, changed: bool) ?Completion {
+            return self.finish_with(changed, {});
+        }
+
+        /// Publish a peer's producers under the same mask as MAC restore.
+        pub fn finish_with(self: PeerPark, changed: bool, publisher: anytype) ?Completion {
+            const cs = microzig.interrupt.enter_critical_section();
+            defer cs.leave();
+            bench_mask_spin(false);
+            const handle = self.radio orelse {
+                reset_transaction.finish_cold(self, publisher);
+                return null;
+            };
+            defer handle.state.end_peer_park();
+            _ = self.finish_sample("PeerPark.finish.entry");
+            handle.executor.coexistence.restore_backstop = self.backstop;
+            defer handle.executor.coexistence.restore_backstop = null;
+            if (changed) {
+                if (!handle.executor.pair_reset(&handle.state, false)) {
+                    if (handle.executor.restore_backstop_passed()) @panic("shared radio 802.15.4 reset backstop passed");
+                    @panic("shared radio 802.15.4 reset readback failed");
+                }
+                _ = self.finish_sample("PeerPark.finish.reset");
+                handle.executor.configure_enabled_mac();
+                if (!handle.executor.pair_ready()) @panic("shared radio 802.15.4 configuration readback failed");
+            }
+            _ = reset_transaction.authorize(self) catch |err| switch (err) {
+                error.ParkBackstop => @panic("shared radio 802.15.4 rearm backstop passed"),
+                error.ParkProofFailed, error.ClockUnavailable => @panic("shared radio 802.15.4 restore proof failed"),
+            };
+            handle.state.restore_peer_park(&handle.executor);
+            if (@TypeOf(publisher) != void) publisher.publish(self);
+            return .{ .ticks = @backingInt(self.finish_sample("PeerPark.finish.rearm")), .cutoff = @backingInt(self.cutoff) };
+        }
+
+        fn finish_sample(self: PeerPark, comptime step: []const u8) Cutoff {
+            return reset_transaction.final_sample(self, step);
+        }
+
+        // The caller holds the IRQ mask and supplies ZB clocks when there is
+        // no live owner. A failed observation leaves the latches untouched.
+        pub fn observe_parked(self: PeerPark) linksection(".iram1.esp154") bool {
+            if (self.radio) |handle| return !handle.state.quarantined and handle.executor.is_parked() and handle.executor.park_retired();
+            return @import("portable_mac.zig").unowned_park_fault() == null;
+        }
+
+        // Used once for a cold reset, after its temporary bus clocks are readable.
+        pub fn prepare_cold(self: PeerPark) linksection(".iram1.esp154") ?coex_diagnostics_types.MacProof {
+            return if (self.radio == null) @import("portable_mac.zig").prepare_cold_park(null) else null;
+        }
+
+        pub fn retirement_fault(self: PeerPark) linksection(".iram1.esp154") ?coex_diagnostics_types.MacProof {
+            if (self.radio) |handle| return handle.executor.coexistence.mac_proof;
+            return @import("portable_mac.zig").unowned_park_fault();
+        }
+
+        pub fn in_time(self: PeerPark) linksection(".iram1.esp154") bool {
+            _ = self.sample_before() catch return false;
+            return true;
+        }
+
+        /// Past the budget a sample records its lateness; past the backstop it fails.
+        pub fn sample_before(self: PeerPark) linksection(".iram1.esp154") error{ ClockUnavailable, ParkBackstop }!Cutoff {
+            const cs = microzig.interrupt.enter_critical_section();
+            defer cs.leave();
+            const park_clock = @import("../ieee802154_coex.zig");
+            const now = park_clock.lifecycle_now() catch return error.ClockUnavailable;
+            if (now.before(self.cutoff)) return now;
+            self.record_cutoff_at(@backingInt(now));
+            return park_clock.check_park_sample(now, self.cutoff, self.backstop);
+        }
+
+        // Caller holds the interrupt mask.
+        fn record_cutoff_at(self: PeerPark, now: u52) linksection(".iram1.esp154") void {
+            if (!coex_diagnostics_types.bench_diagnostics) return;
+            if (self.radio orelse owner) |handle| {
+                const sample = handle.executor.public_clock.sample(now) catch return;
+                const delta: i52 = @bitCast(@backingInt(self.cutoff) -% now);
+                const target = sample +% @as(u64, @bitCast(@as(i64, @divTrunc(delta, 16))));
+                handle.state.note_park_cutoff(sample, target);
+            } else if (unowned_park_timeout == null) {
+                unowned_park_timeout = .{ .site = .park_cutoff, .phase = .D, .role = null, .arm = 0, .now = now / 16, .target = @backingInt(self.cutoff) / 16 };
+            }
+        }
+
+        pub fn bound_unowned_reset(self: PeerPark) linksection(".iram1.esp154") error{HardwareFault}!PeerPark {
+            if (self.radio != null) return self;
+            const now = @import("../ieee802154_coex.zig").lifecycle_now() catch return error.HardwareFault;
+            return .{ .cutoff = now.add(ParkBudget.ordinary.ticks()), .backstop = reset_transaction.park_backstop(now) };
+        }
+    };
+
+    var unowned_park_timeout: ?core.Timeout = null;
+
+    /// Shared reset bench: spin under the mask in every parked reset, standing
+    /// in for masked HAL work that delays it. The image root selects the
+    /// length and whether the spin runs just before every pulse is authorized
+    /// (twice in a BLE start) or once at the start of `PeerPark.finish_with`,
+    /// after the pulse.
+    pub inline fn bench_mask_spin(comptime before_pulse: bool) void {
+        if (comptime !bench_shared_reset) return;
+        const us: u32 = if (@hasDecl(root, "esp_ieee802154_park_inject_mask_us")) root.esp_ieee802154_park_inject_mask_us else 0;
+        const at_pulse = @hasDecl(root, "esp_ieee802154_park_inject_before_pulse") and root.esp_ieee802154_park_inject_before_pulse;
+        if (comptime us == 0 or at_pulse != before_pulse) return;
+        const cs = microzig.interrupt.enter_critical_section();
+        defer cs.leave();
+        const clock = @import("../ieee802154_coex.zig");
+        const end = (clock.lifecycle_now() catch return).add(@as(u52, us) * 16);
+        while ((clock.lifecycle_now() catch return).before(end)) {}
+    }
+
+    /// Parked resets that ran past their budget since boot, and the largest
+    /// lateness of any, in SYSTIMER ticks (1/16 µs).
+    pub const park_overrun_snapshot = @import("../ieee802154_coex.zig").park_overrun_snapshot;
+
+    pub const ParkBudget = reset_transaction.ParkBudget;
+
+    pub fn park_for_peer(budget: ParkBudget) error{Busy}!PeerPark {
+        const cs = microzig.interrupt.enter_critical_section();
+        defer cs.leave();
+        // Bench park stimuli serve one park: one left unconsumed, by a
+        // retired producer or an early return, never reaches the next.
+        defer if (bench_shared_reset) if (owner) |handle| {
+            handle.executor.coexistence.park_bench = .{};
+        };
+        if (comptime pause.selected) {
+            if (!callbacks.active()) pause.wait_for_cleanup_locked();
+        }
+        if (!pair_admission.transition_pending()) return error.Busy;
+        const candidate = owner;
+        const needs_park = if (candidate) |handle| try handle.state.needs_peer_park(handle.rf.enabled) else false;
+        const clock = @import("../ieee802154_coex.zig").lifecycle_now;
+        const started = clock() catch @import("../coex_fatal.zig").panic("shared radio 802.15.4 park clock failed");
+        const cutoff = started.add(ParkBudget.ordinary.ticks());
+        if (!needs_park) {
+            if (coex_diagnostics_types.bench_diagnostics and candidate == null) unowned_park_timeout = null;
+            return .{ .cutoff = cutoff, .backstop = reset_transaction.park_backstop(started) };
+        }
+        const handle = candidate.?;
+        handle.state.begin_peer_park();
+        errdefer handle.state.end_peer_park();
+        if (bench_shared_reset and handle.executor.coexistence.park_bench.owed) {
+            handle.executor.coexistence.park_bench.owed = false;
+            const stimulus_deadline = (handle.executor.public_clock.sample(@backingInt(started)) catch @import("../coex_fatal.zig").panic("shared radio 802.15.4 park clock sample failed")) +% 6_000;
+            const wait = handle.state.bench_wait_owed_ack(&handle.executor, stimulus_deadline);
+            if (handle.executor.clock_fault) @import("../coex_fatal.zig").panic("shared radio 802.15.4 park clock failed");
+            handle.state.require_peer_retirement();
+            const diagnostics = &handle.executor.coexistence.diagnostics;
+            diagnostics.park_owed_waits +|= 1;
+            diagnostics.park_owed_wait = wait;
+            if (handle.state.phase == .D) return error.Busy;
+            // A stimulus that never makes its ACK owed parks like any other
+            // reset. The bench reads the wait record to judge the attempt.
+            if (handle.state.phase == .A) diagnostics.park_owed_entries +|= 1;
+        }
+        const park_start = handle.executor.clock();
+        if (bench_shared_reset) handle.executor.coexistence.diagnostics.park_start_us = park_start;
+        const deadline = park_start +% core.park_settlement_us;
+        const parked_at = handle.state.park(&handle.executor, deadline) catch |err| {
+            if (handle.executor.clock_fault) @panic("shared radio 802.15.4 park clock failed");
+            // Settlement may have handled a local MAC fault before the peer
+            // touched shared hardware. Foreground still owns RF cleanup.
+            handle.state.require_peer_retirement();
+            if (err == error.Busy or handle.state.phase == .D) return error.Busy;
+            @panic("shared radio 802.15.4 park retirement failed");
+        };
+        if (handle.executor.clock_fault) @panic("shared radio 802.15.4 park clock failed");
+        return .{ .radio = handle, .cutoff = parked_at.add(budget.ticks()), .backstop = reset_transaction.park_backstop(parked_at) };
+    }
+
+    pub fn bench_park_stimulus(self: *Radio, already_owed: bool) void {
+        if (!bench_shared_reset) @compileError("select the shared reset bench");
+        const cs = microzig.interrupt.enter_critical_section();
+        defer cs.leave();
+        self.executor.coexistence.park_bench.owed = already_owed;
+        self.executor.coexistence.park_bench.delay_us = if (already_owed) 0 else 6_000;
+    }
+
+    pub fn bench_exhaust_park(self: *Radio) void {
+        if (!bench_shared_reset) @compileError("select the shared reset bench");
+        const cs = microzig.interrupt.enter_critical_section();
+        defer cs.leave();
+        self.executor.coexistence.park_bench.refusals = 5;
+    }
+
+    /// The reset bench samples this with the same mask as its Wi-Fi boundaries.
+    pub fn bench_rx_ready(self: *const Radio, channel: u8) bool {
+        if (!bench_shared_reset) @compileError("select the shared reset bench");
+        return self.executor.routed and self.state.phase == .R and
+            (if (self.state.data) |arm| arm.channel == channel else false);
+    }
+
+    pub const bench_fail_live_vote = common.bench_fail_live_vote;
+    pub const bench_unexpected_trap = common.bench_unexpected_trap;
+    pub const bench_report_panic = common.bench_report_panic;
+    pub const shared_reset = if (variant.pair) @import("../ieee802154_shared_reset.zig").standalone else void;
+    pub const shared_reset_timed = if (variant.pair) @import("../ieee802154_shared_reset.zig").standalone_timed else void;
+
+    pub const bench_shared_reset_observed = if (variant.pair and bench_shared_reset) @import("../ieee802154_shared_reset.zig").standalone_observed else void;
+
+    /// Service requests queued by another task while this handle owns the radio.
+    pub fn service_coex_lifecycle(_: *Radio) void {
+        if (!variant.pair) @compileError("select an IEEE 802.15.4 coexistence set");
+        pair_admission.service_owner();
+    }
+
     pub fn ieee802154_radio(self: *Radio) Interface {
         return .{ .ptr = self, .vtable = &vtable };
     }
 
+    /// Optional probe evidence. Standalone firmware opts in with
+    /// `pub const esp_ieee802154_probe_peer = {};` in its root module.
+    pub const probe_diagnostics = if (@import("portable_queue.zig").observe_probes) struct {
+        /// Publish tagged rejection evidence to the diagnostic consumer.
+        pub fn enable_data_reject_observation(self: *Radio) void {
+            const cs = microzig.interrupt.enter_critical_section();
+            defer cs.leave();
+            self.state.queue.observed.retain_rejects = true;
+        }
+
+        /// Evidence associated with the result returned by the last poll.
+        /// A rejected frame's bytes are borrowed until the next poll.
+        pub const Observation = @import("portable_queue.zig").Observation;
+
+        pub fn last_observation(self: *const Radio) Observation {
+            const cs = microzig.interrupt.enter_critical_section();
+            defer cs.leave();
+            return self.state.queue.observed.result;
+        }
+
+        /// Counts CRC aborts on data RX and on the TX peer-ACK producer.
+        pub fn crc_reject_counts(self: *Radio) mac.CrcRejects {
+            const cs = microzig.interrupt.enter_critical_section();
+            defer cs.leave();
+            return self.executor.crc_rejects;
+        }
+    } else void;
+
+    pub fn transmit_for_echo(self: *Radio, request: *const Interface.TxRequest, offer: mac.EchoOffer) Interface.Error!void {
+        if (!mac.observe_echo_windows) @compileError("select coexistence echo evidence");
+        return self.submit_tx(request, true, offer);
+    }
+
+    pub fn echo_break_seen(self: *const Radio, sequence: u8) bool {
+        if (!mac.observe_echo_windows) @compileError("select coexistence echo evidence");
+        const cs = microzig.interrupt.enter_critical_section();
+        defer cs.leave();
+        return self.executor.echo_windows.has_break(sequence);
+    }
+
+    /// Leave the current producer armed while checking cutoff settlement.
+    pub fn probe_settling(self: *const Radio) bool {
+        if (!@import("portable_queue.zig").observe_probes) @compileError("select portable probe observations");
+        const cs = microzig.interrupt.enter_critical_section();
+        defer cs.leave();
+        return self.state.probe_settling() or
+            (self.rf.enabled and self.executor.routed and !self.state.quarantined and self.executor.probe_rx_in_flight());
+    }
+
     pub fn queued_event_count(self: *Radio) usize {
+        if (!option.instrumented and !coex_diagnostics_types.bench_diagnostics) @compileError("select portable bench diagnostics");
         const cs = microzig.interrupt.enter_critical_section();
         defer cs.leave();
         return self.state.queue.len;
+    }
+
+    /// Read the cumulative grant-loss evidence without enabling bench instrumentation.
+    pub fn coex_grant_counts(self: *Radio) coex_diagnostics_types.GrantCounts {
+        if (!variant.pair) @compileError("select an IEEE 802.15.4 coexistence set");
+        const cs = microzig.interrupt.enter_critical_section();
+        defer cs.leave();
+        if (self.rf.enabled and self.executor.routed and !self.state.quarantined) self.executor.sample_coex_counters();
+        return self.executor.coexistence.grants;
+    }
+
+    pub fn coex_mac_proof(self: *const Radio) ?coex_diagnostics_types.MacProof {
+        if (!variant.pair) @compileError("select an IEEE 802.15.4 coexistence set");
+        const cs = microzig.interrupt.enter_critical_section();
+        defer cs.leave();
+        return self.executor.coexistence.mac_proof;
+    }
+
+    pub fn coex_diagnostics(self: *Radio) @import("../ieee802154_coex.zig").Diagnostics {
+        if (!variant.pair or !coex_diagnostics_types.bench_diagnostics) @compileError("select coexistence bench diagnostics");
+        const cs = microzig.interrupt.enter_critical_section();
+        defer cs.leave();
+        var diagnostics = self.executor.coexistence.diagnostics;
+        diagnostics.timeout = self.state.lifecycle.first_timeout;
+        diagnostics.park_timeout = self.state.lifecycle.timeout orelse unowned_park_timeout;
+        diagnostics.stop_timeout = self.state.lifecycle.stop_timeout;
+        return diagnostics;
+    }
+
+    pub fn bench_coex_policy(self: *Radio, close_rf: u1) Interface.Error!void {
+        if (!variant.pair or !@hasDecl(root, "esp_ieee802154_register_bench") or !root.esp_ieee802154_register_bench)
+            @compileError("select the IEEE 802.15.4 register ownership bench");
+        const cs = microzig.interrupt.enter_critical_section();
+        defer cs.leave();
+        if (!self.executor.routed or self.state.phase != .I) return error.Busy;
+        if (!self.executor.bench_coex_policy(close_rf)) return error.HardwareFault;
+    }
+
+    pub const RegisterTrace = @import("../ieee802154_coex_trace.zig");
+
+    pub fn bench_drain_registers(output: *[64]RegisterTrace.Entry) RegisterTrace.Report {
+        if (!variant.pair or !RegisterTrace.enabled) @compileError("select the IEEE 802.15.4 register ownership bench");
+        const cs = microzig.interrupt.enter_critical_section();
+        defer cs.leave();
+        return RegisterTrace.drain(output);
+    }
+
+    pub fn bench_fail_before_pre_init() void {
+        if (!variant.pair or !@hasDecl(root, "esp_ieee802154_register_bench") or !root.esp_ieee802154_register_bench)
+            @compileError("select the IEEE 802.15.4 register ownership bench");
+        const coex = @import("../coex.zig");
+        coex.bench_pre_init_clock = null;
+        coex.fail_before_pre_init = true;
+    }
+
+    pub fn bench_pre_init_clock() ?u32 {
+        if (!variant.pair or !@hasDecl(root, "esp_ieee802154_register_bench") or !root.esp_ieee802154_register_bench)
+            @compileError("select the IEEE 802.15.4 register ownership bench");
+        return @import("../coex.zig").bench_pre_init_clock;
+    }
+
+    pub fn bench_fail_reset_readback(self: *Radio) void {
+        if (!variant.pair or !@hasDecl(root, "esp_ieee802154_admission_bench") or !root.esp_ieee802154_admission_bench)
+            @compileError("select the IEEE 802.15.4 startup admission bench");
+        self.executor.bench_reset_failure = true;
+    }
+
+    /// `cache_off` suspends the instruction cache around K. `k_entry_offset_us`
+    /// delays K entry until that many microseconds before the settled
+    /// frame's terminal (negative: after it); `landed_us` is where it landed.
+    /// `tx_pti` is the TX/RX scene read right after the launch.
+    pub fn bench_coex_break(
+        self: *Radio,
+        request: *const Interface.TxRequest,
+        closing: bool,
+        force_launch: bool,
+        cache_off: bool,
+        k_entry_offset_us: ?i32,
+    ) Interface.Error!struct { idle: u32, tx: u32, tx_pti: u9, hook: ?u32, landed_us: ?i32 } {
+        if (!variant.pair or !@hasDecl(root, "esp_ieee802154_register_bench") or !root.esp_ieee802154_register_bench)
+            @compileError("select the IEEE 802.15.4 register ownership bench");
+        const cs = microzig.interrupt.enter_critical_section();
+        defer cs.leave();
+        const ccm = &variant.registers.TX_CCM_SCHEDULE_STATUS;
+        const idle = ccm.raw;
+        try self.transmit(request);
+        const tx = ccm.raw;
+        const tx_pti: u9 = @truncate(variant.registers.COEX_PTI.raw);
+        self.executor.bench_hook_ccm = null;
+        self.executor.bench_break = if (closing) .final else .service;
+        self.executor.bench_force_launch = force_launch;
+        self.executor.bench_cache_off = cache_off;
+        self.executor.bench_k_offset_us = k_entry_offset_us;
+        self.executor.bench_k.landed_us = null;
+        defer {
+            self.executor.bench_break = null;
+            self.executor.bench_force_launch = false;
+            self.executor.bench_cache_off = false;
+            self.executor.bench_k_offset_us = null;
+        }
+        var event: ?Interface.Event = null;
+        try as_void(self.state.dispatch(&self.executor, if (closing) &.sleep else null, &event));
+        return .{ .idle = idle, .tx = tx, .tx_pti = tx_pti, .hook = self.executor.bench_hook_ccm, .landed_us = self.executor.bench_k.landed_us };
+    }
+
+    /// Request receive from a quiet radio and read the TX/RX scene the arm
+    /// wrote, masked so that no break, hold or completion rewrites it first.
+    pub fn bench_receive_pti(self: *Radio, channel: u8) Interface.Error!u9 {
+        if (!variant.pair or !@hasDecl(root, "esp_ieee802154_register_bench") or !root.esp_ieee802154_register_bench)
+            @compileError("select the IEEE 802.15.4 register ownership bench");
+        const cs = microzig.interrupt.enter_critical_section();
+        defer cs.leave();
+        try as_void(self.dispatch(.{ .receive = channel }));
+        return @truncate(variant.registers.COEX_PTI.raw);
+    }
+
+    /// K run time per [closing][hook launched][cache off] cell.
+    pub fn bench_coex_k(self: *Radio) mac.BenchK {
+        if (!variant.pair or !@hasDecl(root, "esp_ieee802154_register_bench") or !root.esp_ieee802154_register_bench)
+            @compileError("select the IEEE 802.15.4 register ownership bench");
+        const cs = microzig.interrupt.enter_critical_section();
+        defer cs.leave();
+        return self.executor.bench_k;
     }
 
     /// Bench-only storage. Inspect trace data while masked or after Disable.
@@ -174,9 +634,209 @@ pub const Radio = struct {
         return self.executor.bracket_sfd(receive, hold_us, timeout_us);
     }
 
-    const release_idle_rf = Lifecycle.release_idle_rf;
+    const release_idle_rf = if (variant.pair) release_pair_rf else Lifecycle.release_idle_rf;
+
+    fn release_pair_rf(self: *Radio) void {
+        self.release_pair_rf_owned(false);
+    }
+
+    inline fn release_pair_rf_owned(self: *Radio, comptime admission_cleanup: bool) void {
+        if (callbacks.active()) return;
+        {
+            const cs = microzig.interrupt.enter_critical_section();
+            defer cs.leave();
+            if (self.state.phase != .D or self.state.quarantined or !self.rf.enabled) return;
+            if (comptime pause.selected and !admission_cleanup) {
+                if (pause.cleanup_owned_locked(self)) return;
+            }
+        }
+        pair_admission.rf_transition.lock();
+        defer if (comptime pause.selected) pair_admission.unlock_rf_transition() else pair_admission.rf_transition.unlock();
+        {
+            const cs = microzig.interrupt.enter_critical_section();
+            defer cs.leave();
+            if (self.state.phase != .D or self.state.quarantined or !self.rf.enabled) return;
+            if (comptime pause.selected and !admission_cleanup) {
+                if (pause.cleanup_owned_locked(self)) return;
+            }
+            if (!self.executor.pair_retired()) @panic("shared radio 802.15.4 MAC retirement readback failed");
+            self.executor.sample_coex_counters();
+        }
+        const coex = @import("../coex.zig");
+        if (self.enrolled) {
+            @import("../ieee802154_coex.zig").esp_coex_ieee802154_status_disable();
+            coex.pair_disable(.ieee802154);
+            self.enrolled = false;
+        }
+        {
+            const cs = microzig.interrupt.enter_critical_section();
+            defer cs.leave();
+            if (!self.executor.pair_retired()) @panic("shared radio 802.15.4 MAC retirement readback failed");
+        }
+        self.rf.lease.stop(.{});
+        self.rf.enabled = false;
+        pair_admission.finish_portable();
+    }
+
+    fn enable_pair(ptr: *anyopaque) Interface.Error!void {
+        if (callbacks.active()) return error.Busy;
+        const self: *Radio = @ptrCast(@alignCast(ptr));
+        if (comptime pause.selected) pause.begin_client();
+        defer if (comptime pause.selected) pause.end_client();
+        {
+            const cs = microzig.interrupt.enter_critical_section();
+            defer cs.leave();
+            if (comptime pause.selected) pause.wait_for_cleanup_locked();
+            if (!self.state.installed) return error.InvalidState;
+            if (pair_admission.transition_pending()) return error.Busy;
+            if (self.state.phase != .D) return as_void(self.dispatch_locked(.{ .enable = true }));
+            if (self.state.quarantined) return error.HardwareFault;
+            if (irq.get_mapped_interrupt(.zb_mac) != null or
+                irq.get_mapped_interrupt(option.wake.source()) != null or irq.is_enabled(mac.slot))
+                return error.Busy;
+        }
+        try pair_admission.start_portable();
+        defer self.release_idle_rf();
+        const offset = self.rf.lease.start(.{}) catch |err| {
+            pair_admission.finish_portable();
+            return err;
+        };
+        self.rf.enabled = true;
+        self.executor.rf_started(offset, &self.rf.lease);
+        {
+            const cs = microzig.interrupt.enter_critical_section();
+            defer cs.leave();
+            self.executor.startup_fault = false;
+            if (!self.executor.pair_reset(&self.state, true) or !self.executor.pair_ready())
+                @panic("shared radio 802.15.4 startup reset readback failed");
+            self.executor.configure_enabled_mac();
+            if (!self.executor.pair_ready()) @panic("shared radio 802.15.4 startup configuration readback failed");
+        }
+        const rc = @import("../coex.zig").pair_enable(.ieee802154);
+        if (rc != 0) {
+            std.log.err("COEX enable_pair pair_enable(.ieee802154) rc={d}", .{rc});
+            return error.HardwareFault;
+        }
+        @import("../ieee802154_coex.zig").esp_coex_ieee802154_status_enable();
+        self.enrolled = true;
+
+        const cs = microzig.interrupt.enter_critical_section();
+        defer cs.leave();
+        if (!self.executor.park_retired()) @panic("shared radio 802.15.4 startup retirement readback failed");
+        return as_void(self.dispatch_locked(.{ .enable = true }));
+    }
+
+    fn disable_pair(ptr: *anyopaque) Interface.Error!void {
+        if (callbacks.active()) return error.Busy;
+        const self: *Radio = @ptrCast(@alignCast(ptr));
+        if (comptime pause.selected) pause.begin_client();
+        defer if (comptime pause.selected) pause.end_client();
+        errdefer self.release_idle_rf();
+        {
+            const cs = microzig.interrupt.enter_critical_section();
+            defer cs.leave();
+            if (comptime pause.selected) pause.wait_for_cleanup_locked();
+            if (pair_admission.transition_pending()) return error.Busy;
+            if (comptime pause.selected) {
+                try self.retire_client_locked(.disable);
+            } else {
+                try as_void(self.dispatch_locked(.disable));
+            }
+        }
+        self.release_idle_rf();
+        if (self.state.quarantined) return error.HardwareFault;
+    }
+
+    fn retire_client_locked(self: *Radio, call: core.Call) Interface.Error!void {
+        const reply = self.dispatch_locked(call);
+        if (self.state.phase == .D) pause.retire_client_locked(self);
+        try as_void(reply);
+    }
+
+    pub fn coex_pause_status(self: *const Radio) pause.Status {
+        if (!pause.selected) return .{};
+        const cs = microzig.interrupt.enter_critical_section();
+        defer cs.leave();
+        return pause.status_locked(self);
+    }
+
+    pub fn bench_pause_begin(self: *const Radio) void {
+        if (!pause.selected) return;
+        const cs = microzig.interrupt.enter_critical_section();
+        defer cs.leave();
+        if (owner == self) pause.bench_trace_begin_locked();
+    }
+
+    pub fn bench_pause_trace(self: *const Radio) pause.Trace {
+        if (!pause.selected) return .{};
+        const cs = microzig.interrupt.enter_critical_section();
+        defer cs.leave();
+        return if (owner == self) pause.bench_trace_locked() else .{};
+    }
+
+    pub fn bench_pause_take_recovery(self: *const Radio) ?bool {
+        if (!pause.selected) return null;
+        const cs = microzig.interrupt.enter_critical_section();
+        defer cs.leave();
+        return if (owner == self) pause.bench_trace_take_recovery_locked() else null;
+    }
+
+    pub inline fn pause_incumbent_locked() ?*Radio {
+        return owner;
+    }
+
+    pub fn pause_eligible_locked(self: *const Radio) bool {
+        return self.state.installed and self.state.phase != .D and !self.state.quarantined and self.rf.enabled;
+    }
+
+    pub fn pause_idle_locked(self: *const Radio) bool {
+        return self.state.settings().idle and self.state.idle_requested;
+    }
+
+    pub fn pause_notify_locked(self: *const Radio) linksection(".iram1.esp154") void {
+        if (self.state.notification()) |notify| {
+            const callback = callbacks.Scope.enter();
+            defer callback.leave();
+            notify.call(notify.context);
+        }
+    }
+
+    pub fn pause_sleep_locked(self: *Radio) void {
+        as_void(self.settle_locked(.sleep)) catch {
+            if (!pause.cleanup_owned_locked(self)) @import("../coex_fatal.zig").panic("association pause Sleep failed");
+        };
+    }
+
+    pub fn pause_resume_locked(self: *Radio, idle: bool) void {
+        as_void(self.settle_locked(.{ .enable = true })) catch {
+            if (!pause.cleanup_owned_locked(self)) @import("../coex_fatal.zig").panic("association pause Enable failed");
+            return;
+        };
+        if (idle) as_void(self.settle_locked(.{ .setting = .{ .idle = true } })) catch {
+            if (!pause.cleanup_owned_locked(self)) @import("../coex_fatal.zig").panic("association pause idle RX restore failed");
+        };
+    }
+
+    pub fn pause_cleanup_rf(self: *Radio) void {
+        self.release_pair_rf_owned(true);
+    }
+
+    /// Invoked by the production executor before applying a reset action.
+    pub fn pause_fault_locked(state: *core.State) linksection(".iram1.esp154") void {
+        pause.fault_locked(@alignCast(@fieldParentPtr("state", state)));
+    }
 
     fn dispatch_locked(self: *Radio, call: core.Call) core.Reply {
+        if (comptime pause.selected) return self.dispatch_pause_locked(call);
+        var unused: ?Interface.Event = null;
+        return self.state.dispatch(&self.executor, &call, &unused);
+    }
+
+    fn dispatch_pause_locked(self: *Radio, call: core.Call) core.Reply {
+        return self.state.dispatch_association_locked(&self.executor, call, pause.held_state_locked(self), pause.status_locked(self).episode != null);
+    }
+
+    fn settle_locked(self: *Radio, call: core.Call) core.Reply {
         var unused: ?Interface.Event = null;
         return self.state.dispatch(&self.executor, &call, &unused);
     }
@@ -188,27 +848,53 @@ pub const Radio = struct {
     }
 
     fn dispatch(self: *Radio, call: core.Call) core.Reply {
+        if (comptime pause.selected) return self.dispatch_pause(call);
         defer self.release_idle_rf();
         const cs = microzig.interrupt.enter_critical_section();
         defer cs.leave();
         return self.dispatch_locked(call);
     }
 
+    fn dispatch_pause(self: *Radio, call: core.Call) core.Reply {
+        const client = (call == .sleep or (call == .setting and call.setting == .idle and !call.setting.idle)) and
+            !callbacks.active();
+        if (client) pause.begin_client();
+        defer if (client) pause.end_client();
+        defer self.release_idle_rf();
+        const cs = microzig.interrupt.enter_critical_section();
+        defer cs.leave();
+        if (client) pause.wait_for_cleanup_locked();
+        return self.dispatch_locked(call);
+    }
+
     fn transmit(self: *Radio, request: *const Interface.TxRequest) Interface.Error!void {
-        const vacant = blk: {
+        return self.submit_tx(request, false, {});
+    }
+
+    inline fn submit_tx(self: *Radio, request: *const Interface.TxRequest, comptime observe_echo: bool, offer: if (observe_echo) mac.EchoOffer else void) Interface.Error!void {
+        {
             const cs = microzig.interrupt.enter_critical_section();
             defer cs.leave();
             if (self.state.phase == .D) return error.InvalidState;
-            break :blk self.state.can_stage_tx();
-        };
+            if (comptime pause.selected) {
+                if (pause.held_locked(self)) {
+                    if (request.tx_at_us != null) return error.Unsupported;
+                    return error.Busy;
+                }
+            }
+            try self.state.check_tx_staging(variant.pair and self.executor.is_parked());
+        }
         // The only writer of this staging slot is this task. With no
         // admitted TX the ISR can't hand it to DMA before the reducer commits.
-        const len = if (vacant) self.state.copy_tx(request.bytes) catch 255 else 255;
-        const entropy = if (vacant and request.csma_ca and request.max_csma_backoffs != 0)
+        // An oversized frame is not copied; dispatch reports it after its
+        // phase checks.
+        const copied: ?u8 = self.state.copy_tx(request.bytes) catch null;
+        const len = copied orelse 255;
+        const entropy = if (copied != null and request.csma_ca and request.max_csma_backoffs != 0)
             variant.entropy()
         else
             1;
-        return as_void(self.dispatch(.{ .tx = .{
+        const call: core.Call = .{ .tx = .{
             .len = len,
             .channel = request.channel,
             .cca = request.csma_ca,
@@ -217,10 +903,21 @@ pub const Radio = struct {
             .timed = request.tx_at_us != null,
             .power = if (request.tx_power) |dbm| variant.effective_power(dbm) else null,
             .entropy = entropy,
-        } }));
+        } };
+        if (observe_echo) {
+            defer self.release_idle_rf();
+            const cs = microzig.interrupt.enter_critical_section();
+            defer cs.leave();
+            try as_void(self.dispatch_locked(call));
+            // The admitted TX cannot service its terminal under this mask.
+            self.executor.echo_windows.admit(offer);
+            return;
+        }
+        return as_void(self.dispatch(call));
     }
 
     fn poll(self: *Radio, mode: Interface.PollMode) ?Interface.Event {
+        if (variant.pair) self.service_coex_lifecycle();
         defer self.release_idle_rf();
         const cs = microzig.interrupt.enter_critical_section();
         defer cs.leave();
@@ -291,13 +988,18 @@ fn typed_setter(comptime tag: std.meta.Tag(core.Setting)) *const fn (*anyopaque,
     }.run;
 }
 
+const LifecycleEntry = if (variant.pair) struct {
+    const enable = Radio.enable_pair;
+    const disable = Radio.disable_pair;
+} else Lifecycle;
+
 const vtable: Interface.VTable = .{
     .capabilities = Adapter.capabilities,
     .now_us = Adapter.now_us,
     .state = Adapter.state,
     .receive_sensitivity = Adapter.sensitivity,
-    .enable = Lifecycle.enable,
-    .disable = Lifecycle.disable,
+    .enable = LifecycleEntry.enable,
+    .disable = LifecycleEntry.disable,
     .sleep = effect(.sleep),
     .receive = Adapter.receive,
     .transmit = Adapter.transmit,
@@ -371,3 +1073,7 @@ const Adapter = struct {
         return as_sample(from(ptr).observe(.get_cca_threshold));
     }
 };
+
+const coex_diagnostics_types = @import("../ieee802154_coex.zig");
+const reset_transaction = @import("../coex_reset_transaction.zig");
+const bench_shared_reset = variant.pair and @hasDecl(root, "esp_ieee802154_shared_reset_bench") and root.esp_ieee802154_shared_reset_bench;

@@ -14,7 +14,9 @@
 #define LWIP_IPV4 1
 #define LWIP_IPV6 1
 #define LWIP_UDP 1
+#ifndef LWIP_TCP
 #define LWIP_TCP 1
+#endif
 #define LWIP_DHCP 1
 #define LWIP_IGMP LWIP_IPV4
 #define LWIP_ICMP LWIP_IPV4

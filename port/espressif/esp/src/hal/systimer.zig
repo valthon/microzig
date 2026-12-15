@@ -212,8 +212,15 @@ pub const Unit = enum(u1) {
         };
     }
 
-    pub inline fn read_extended_resident(comptime self: Unit) u64 {
-        return read_states[@backingInt(self)].read_extended(microzig.interrupt, clock_io(self), fail_snapshot(self), false, true);
+    /// `read_resident` for a comptime unit with a caller-chosen failure path.
+    pub inline fn read_raw_resident(comptime self: Unit, comptime fail: fn () noreturn) u52 {
+        return read_states[@backingInt(self)].read_resident(microzig.interrupt, clock_io(self), fail);
+    }
+
+    /// `read_extended` inlined into its caller, for code in RAM. A failed first snapshot
+    /// calls `fail`, or panics through `fail_snapshot` when `fail` is null.
+    pub inline fn read_extended_resident(comptime self: Unit, comptime fail: ?fn () noreturn) u64 {
+        return read_states[@backingInt(self)].read_extended(microzig.interrupt, clock_io(self), fail orelse fail_snapshot(self), false, true);
     }
 
     /// Short snapshot attempt for a deadline whose final check must share

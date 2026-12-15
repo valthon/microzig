@@ -497,9 +497,11 @@ state in which one runs.
 ### 12. Coexistence on the C6
 
 Thread runs through #169's coexistence adapter (`with_portable_ieee802154_coex`). Timed operations
-add two priority scenes, TX-at and RX-at, set above ordinary TX and RX, as ESP-IDF's default
-(`components/ieee802154/driver/esp_ieee802154_util.c`, `txrx_at` MIDDLE). MIDDLE is one of the
-three fixed inputs the coexistence doc already passes (for ACKs), so no new PTI value is added;
+add two priority scenes, TX-at and RX-at, at MIDDLE as ESP-IDF's default
+(`components/ieee802154/driver/esp_ieee802154_util.c`, `txrx_at` MIDDLE). RX-at sits above
+ordinary RX (LOW). Ordinary TX already launches at MIDDLE under the coexistence doc's fair
+time-sharing rule (a departure from ESP-IDF's LOW), so TX-at matches it. MIDDLE is one of the
+three fixed inputs the coexistence doc already passes (for ACKs and TX launches), so no new PTI value is added;
 the PTI row of table 3 says when each is written. Between the launch stage and the TIMER0 overflow
 the MAC runs no operation (RX is retired), so a coexistence break (TX_ABORT 18) in a timed C or T
 ends an operation the MAC started: it follows #169's break rules as for an untimed one, is never
@@ -507,6 +509,23 @@ ends an operation the MAC started: it follows #169's break rules as for an untim
 grant listens for what remains of it, as ieee802154-enhanced.md table 2 says. The load limits of
 #159 (GAP-load) bound what a router can promise under Wi-Fi traffic; this design does not change
 them.
+
+With a Wi-Fi station connected, ordinary RX follows the coexistence doc's
+[fair time-sharing](esp-ieee802154-coex.md#fair-time-sharing-with-a-connected-station) Rule 2: a
+frame that overlaps the Wi-Fi slot (51.2 ms of each 102.4 ms period with BLE stopped, a measured
+window of similar length with BLE running) may be lost, and the MAC reports no event for it. What
+Thread on a C6 gets, with OpenThread v2026.12.0's defaults (`src/core/config/mac.h`,
+`config/child_supervision.h`, `thread/mle.hpp`, `mac/data_poll_sender.cpp`):
+
+| Traffic the C6 receives | Sender's recovery | What Thread gets |
+| --- | --- | --- |
+| Acknowledged unicast from an OpenThread sender: data, MLE, a child's data poll | Up to 15 MAC retries (`OPENTHREAD_CONFIG_MAC_DEFAULT_MAX_FRAME_RETRIES_DIRECT`). After each missing ACK the sender waits a random 0 to 2^be − 1 periods of 320 µs, `be` rising from 0 to 5 (`OPENTHREAD_CONFIG_MAC_ADD_DELAY_ON_NO_ACK_ERROR_BEFORE_RETRY`), then runs CSMA-CA | Those delays alone average 53.76 ms and reach 107.52 ms over 15 retries, so the 16 attempts usually span more than the slot and one lands outside it. They all fall in one slot only when the random delays stay near zero: 16 attempts at the 1664 µs minimum spacing cover 26.6 ms. A frame lost that way recovers only above the MAC |
+| The same from a sender with the IEEE default `macMaxFrameRetries` (3) and no added delay | Four attempts that can cover as little as 6.7 ms | All four can fall in one slot. Recovers only above the MAC |
+| MLE unicast | MLE retransmission after `kUnicastRetxDelay` (1000 ms) | Each retry moves about 24 ms earlier in the period, so the window is left within three retries; each attempt also has the MAC retries above. Recovers |
+| Broadcast (MLE advertisements, multicast data) | No MAC retry | Lost in the slot. MLE advertisements recur on the Trickle timer; multicast data relies on its application |
+| Downlink to a C6 sleepy child after its data poll | The child's poll is a TX at MIDDLE; its ACK (W) is MIDDLE. The parent sends the pending frame once per poll (`OPENTHREAD_CONFIG_MAC_DEFAULT_MAX_FRAME_RETRIES_INDIRECT` 0), for at most 4 polls (`OPENTHREAD_CONFIG_MAC_MAX_TX_ATTEMPTS_INDIRECT_POLLS`). A child that hears no frame within `OPENTHREAD_CONFIG_MAC_DATA_POLL_TIMEOUT` (100 ms) polls again at once, up to 5 times (`kQuickPollsAfterTimeout`) | The quick polls are about 100 ms apart, close to the 102.4 ms period, so each response lands only a few ms of phase from the last. All four attempts can fall in one window, and the parent then drops the frame; it recovers only above the MAC. GAP-timeshare |
+| Child supervision | The parent sends a supervision message after 129 s without traffic (`OPENTHREAD_CONFIG_CHILD_SUPERVISION_INTERVAL`); the child times out after 190 s (`..._CHECK_TIMEOUT`) | Many polls and retries fit in that span, so a slot loss alone does not detach a child |
+| CSL receive windows (C6 as a CSL receiver) | Timed RX-at at MIDDLE, above ordinary RX. The CSL sender tries at most 4 windows (`kMaxCslTriggeredTxAttempts`) | A CSL period is a whole number of 160 µs units, and 640 units are exactly 102.4 ms. A period at or near a multiple of the scheme period keeps every window at one phase. Whether the arbiter grants RX-at MIDDLE inside the Wi-Fi slot is unmeasured. GAP-timeshare |
 
 ### 13. Address filter
 
@@ -658,7 +677,7 @@ unchanged.
 | AES block `Timeout` in Resolve's levels 1–3 seal (`ack_aes.zig`) | impossible (Resolve seals only at an ACK build or launch command) | impossible | impossible | impossible | launch stage: `failed` before any command; return | impossible | withhold the ACK; deliver with `ack_sent` false; counter reported | untimed launch command: `failed` before any command; return | as C | impossible | impossible | impossible |
 | ED_DONE, or RX_ABORT (reason ED_ABORT or ED_COEX_REJECT), of the entropy arm | impossible (the arm runs in M) | impossible | impossible | impossible | impossible | impossible | impossible | impossible | impossible | impossible | the words whose per-read check passed are kept; any still missing are read on a new arm (after a coexistence refusal with no deadline, after ED_ABORT within the retry deadline). Then back to the phase the arm came from | impossible (K follows a TX break, never an ED; an ED refusal ends M as Aborted) |
 | TX_ABORT 18, coex break (C6) | coex | coex | coex | coex R cell | coex cell of the underlying phase | coex | coex | timed or untimed: coex Break TX and K; a timed one is never `missed` (proposal 12), its counter spent and reported | as C | coex | coex | coex |
-| PTI at an arm (C6) | no writes | RX-AT MIDDLE before a window's RX_START | LOW (coex); RX-AT MIDDLE when retuning into Rw | RX-AT MIDDLE kept to window end | no change until the launch stage, which writes TX-AT MIDDLE before enabling the TIMER0 route | LOW (coex) | ACK MIDDLE (coex) | timed: TX-AT MIDDLE before the route; untimed: LOW (coex) | as C | coex | coex | coex K rule; restore the saved scene |
+| PTI at an arm (C6) | no writes | RX-AT MIDDLE before a window's RX_START | LOW (coex); RX-AT MIDDLE when retuning into Rw | RX-AT MIDDLE kept to window end | no change until the launch stage, which writes TX-AT MIDDLE before enabling the TIMER0 route | LOW (coex) | ACK MIDDLE (coex) | timed: TX-AT MIDDLE before the route; untimed: MIDDLE (coex) | as C | coex | coex | coex K rule; restore the saved scene |
 | Deadline latched at a foreground handoff | stale; clear | Resolve services it before the call's commitment | as I | as I | as I: the launch may have happened, and the call then sees C or T | as I | as I | as I | as I | as I | as I | after K retires |
 
 ### 4. Entry points × phases
@@ -863,6 +882,11 @@ is a hardware self-test):
 - GAP-csl: CSL phase error for untimed TX and for ACKs, reported as uncertainty.
 - GAP-filter: destinationless data and command frames from a foreign PAN reach Resolve.
 - GAP-erase: radio service during a settings erase, with and without the threshold change.
+- GAP-timeshare (C6 with a Wi-Fi station connected): whether a sleepy child's downlink survives
+  the quick-poll cadence (about 100 ms, near the 102.4 ms period) through the Wi-Fi slot, and
+  whether the arbiter grants RX-at MIDDLE CSL windows inside the slot, at CSL periods that are and
+  are not near a multiple of 102.4 ms. If either loses every attempt, the C6 port needs a remedy
+  (for example poll or CSL period jitter), decided then.
 - GAP-rng: whether the RNG output carries noise with the radio in phase I (portable Sleep), in R,
   in the entropy arm, with the SAR source, and with Wi-Fi or BLE holding RF on the C6, on both
   chips. The test must fail its negative control (D with no source, which the TRMs call

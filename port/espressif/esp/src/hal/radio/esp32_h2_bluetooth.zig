@@ -71,7 +71,7 @@ const Chip = struct {
         cfg.cpu_freq_mhz = @intCast(freq.cpu_clk_freq / 1_000_000);
     }
 
-    pub const coex_funcs: abi.CoexFuncs = .{ .set = no_coex, .clear = no_coex };
+    pub const coex_funcs: abi.CoexFuncs linksection(".dram1.ble_coex_funcs") = .{ .set = no_coex, .clear = no_coex };
     fn no_coex(_: u32, _: u32) callconv(.c) void {}
     pub fn coex_init() InitError!void {}
 

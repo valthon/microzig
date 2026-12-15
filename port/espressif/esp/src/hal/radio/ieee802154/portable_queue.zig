@@ -4,10 +4,28 @@ else
     @import("microzig").drivers.base.IEEE802154_Radio;
 
 pub const Operation = enum { tx, scan, cca };
+pub const observe_probes = @import("builtin").is_test or
+    @hasDecl(@import("root"), "esp_ieee802154_probe_peer") or
+    @hasDecl(@import("root"), "esp_ieee802154_coex_bench");
+const ObservationDescriptor = struct {
+    at: ?u64 = null,
+    cause: ?Observation.Cause = null,
+    rejected_len: u8 = 0,
+};
+
+pub const Observation = struct {
+    pub const Cause = enum(u8) { cca_failed, tx_coex, peer_ack_crc, peer_ack_coex, own_ack_abort, own_ack_coex, data_coex, data_crc, peer_ack_watchdog };
+    pub const Rejection = struct { bytes: []const u8, timestamp_us: ?u64 };
+    pending_until: ?u64 = null,
+    cause: ?Cause = null,
+    rejected_frame: ?Rejection = null,
+};
+
 pub const Descriptor = struct {
     event: Radio.Event,
     slot: ?u8 = null,
     terminal: ?Operation = null,
+    observation: if (observe_probes) ObservationDescriptor else void = if (observe_probes) .{} else {},
 };
 
 pub const Queue = struct {
@@ -24,6 +42,10 @@ pub const Queue = struct {
     peer: [2][128]u8 align(4) = undefined,
     slots: [19]Slot = @splat(.free),
     borrowed: ?u8 = null,
+    observed: if (observe_probes) struct {
+        result: Observation = .{},
+        retain_rejects: bool = false,
+    } else void = if (observe_probes) .{} else {},
     fault: Radio.FaultPending = .{},
     overrun_position: ?u8 = null,
     overrun_count: u32 = 0,
@@ -84,7 +106,9 @@ pub const Queue = struct {
 
     pub fn invalidate_new_timestamps(self: *Queue) linksection(".iram1.esp154") void {
         for (self.len -| self.published..self.len) |offset| {
-            const event = &self.fifo[self.index(offset)].event;
+            const item = &self.fifo[self.index(offset)];
+            if (observe_probes) item.observation = .{};
+            const event = &item.event;
             switch (event.*) {
                 .rx => |*rx| rx.timestamp_us = null,
                 .tx_started => |*started| started.timestamp_us = null,
@@ -97,12 +121,17 @@ pub const Queue = struct {
         }
     }
 
+    pub fn last_observation(self: *Queue) linksection(".iram1.esp154") *ObservationDescriptor {
+        return &self.fifo[self.index(self.len - 1)].observation;
+    }
+
     pub fn push(self: *Queue, slot: ?u8, operation: ?Operation) linksection(".iram1.esp154") *Radio.Event {
         if (slot) |id| self.slots[id] = .queued;
         const tail = self.index(self.len);
         const descriptor = &self.fifo[tail];
         descriptor.slot = slot;
         descriptor.terminal = operation;
+        if (observe_probes) descriptor.observation = .{};
         self.len += 1;
         self.published += 1;
         return &descriptor.event;
@@ -127,6 +156,7 @@ pub const Queue = struct {
 
     pub fn poll(self: *Queue, preserve: bool, enabled: bool, result: *?Radio.Event) linksection(".iram1.esp154") void {
         result.* = null;
+        if (observe_probes) self.observed.result = .{};
         self.release_borrow();
         if (preserve and (!enabled or self.fault.pending)) return;
         if (self.fault.pending) {
@@ -143,6 +173,18 @@ pub const Queue = struct {
         if (self.len == 0) return;
         const item = &self.fifo[self.head];
         result.* = item.event;
+        if (observe_probes) {
+            const detail = item.observation;
+            self.observed.result.cause = detail.cause;
+            if (detail.rejected_len != 0) {
+                self.observed.result.rejected_frame = .{
+                    .bytes = self.bytes(item.slot.?)[0..detail.rejected_len],
+                    .timestamp_us = detail.at,
+                };
+            } else if (item.event == .tx_done) {
+                self.observed.result.pending_until = detail.at;
+            }
+        }
         if (item.terminal) |operation| self.credits[@backingInt(operation)] = null;
         if (item.slot) |slot| {
             self.borrowed = slot;

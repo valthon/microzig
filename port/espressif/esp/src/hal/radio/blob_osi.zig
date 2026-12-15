@@ -97,6 +97,16 @@ pub fn free(ptr: ?*anyopaque) callconv(.c) void {
     callback_allocator().rawFree(prefixed_buffer(ptr.?), allocation_alignment, @returnAddress());
 }
 
+pub inline fn malloc_from(allocator: std.mem.Allocator, len: usize, caller: usize) ?*anyopaque {
+    const alloc_len = prefixed_len(len) orelse return null;
+    const buf = allocator.rawAlloc(alloc_len, allocation_alignment, caller) orelse return null;
+    return store_prefix(buf, len);
+}
+
+pub inline fn free_to(allocator: std.mem.Allocator, ptr: *anyopaque, caller: usize) void {
+    allocator.rawFree(prefixed_buffer(ptr), allocation_alignment, caller);
+}
+
 fn task_wrapper(
     task_entry: *const fn (param: ?*anyopaque) callconv(.c) noreturn,
     param: ?*anyopaque,
@@ -112,13 +122,25 @@ pub fn spawn_task(
     prio: u32,
     comptime start_suspended: bool,
 ) ?*rtos.Task {
+    return spawn_task_from(callback_allocator(), task_func, name, stack_depth, param, prio, start_suspended);
+}
+
+pub inline fn spawn_task_from(
+    allocator: std.mem.Allocator,
+    task_func: ?*anyopaque,
+    name: [*c]const u8,
+    stack_depth: u32,
+    param: ?*anyopaque,
+    prio: u32,
+    comptime start_suspended: bool,
+) ?*rtos.Task {
     if (stack_depth == 0) return null;
     const debug_stack_extra = if (builtin.mode == .debug) 6000 else 0;
     const stack_size = std.math.add(u32, stack_depth, debug_stack_extra) catch return null;
     const task_entry: *const fn (param: ?*anyopaque) callconv(.c) noreturn = @ptrCast(@alignCast(task_func));
     const priority: rtos.Priority = @fromBackingInt(@truncate(prio));
     const schedule = if (start_suspended) @import("task_prepare.zig").prepare_task else rtos.spawn;
-    const task: *rtos.Task = schedule(callback_allocator(), task_wrapper, .{ task_entry, param }, .{
+    const task: *rtos.Task = schedule(allocator, task_wrapper, .{ task_entry, param }, .{
         .name = std.mem.span(name),
         .priority = if (start_suspended and priority == .idle) .lowest else priority,
         .stack_size = stack_size,

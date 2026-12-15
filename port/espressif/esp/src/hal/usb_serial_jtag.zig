@@ -181,7 +181,7 @@ inline fn leave_section(cs: anytype) void {
 noinline fn service_now() linksection(".ram_text") Absolute {
     if (host_test) return test_host.get_time_since_boot();
     const systimer = @import("systimer.zig");
-    return .from_us((comptime systimer.unit(0)).read_extended_resident() / systimer.ticks_per_us());
+    return .from_us((comptime systimer.unit(0)).read_extended_resident(null) / systimer.ticks_per_us());
 }
 
 /// The radio timing probe samples this at handler entry.
@@ -503,9 +503,13 @@ pub const Disconnect = struct {
     /// sampling is skipped when one of the first two already holds. A host
     /// that suspended the bus counts as absent unless the history holds, and
     /// a host still in its attach debounce counts as absent (see Attachment).
-    /// The caller must keep interrupts masked through finish().
-    pub fn begin(options: ReattachOptions) Disconnect {
+    /// The caller must keep interrupts masked through finish(). On the C6,
+    /// returns error.RadioActive before touching USB while a radio lifecycle
+    /// is live (see RadioError); the check runs under the caller's mask, so
+    /// none can start before finish() returns.
+    pub fn begin(options: ReattachOptions) RadioError!Disconnect {
         if (!host_test) std.debug.assert(!microzig.interrupt.globally_enabled());
+        try check_radio_idle();
         if (zero_hold) return begin_zero(options);
         var saved: Disconnect = .{
             .conf0 = if (host_test) .{ .USB_PAD_ENABLE = @intFromBool(test_host.pads_enabled) } else USB_SERIAL_JTAG.CONF0.read(),
@@ -760,12 +764,21 @@ fn frame_index() u11 {
 /// Returns bus-reset evidence (null: pads disabled or no host counted, see
 /// Disconnect.begin), not proof of enumeration or working IN/OUT.
 /// Requires active USB clocks and SYSTIMER. Serialize against other USB users.
-/// At hold size zero this wrapper leaves interrupts at the caller's level during
-/// the SOF, detach hold and reset waits. ISR-side USB users and ISR logging can
-/// run during those waits. Quiesce them if they use the FIFO or change the USB
-/// configuration, and keep any shared attachment record serialized.
-pub fn reconnect(options: ReattachOptions) ?bool {
+/// On the C6, returns error.RadioActive without touching USB while a radio
+/// lifecycle is live, as sleep entry does (see RadioError).
+/// With holding enabled this wrapper masks interrupts through the SOF sample,
+/// the detach hold and the reset wait, and checks for a radio under the same
+/// mask, so no radio lifecycle starts during the wait.
+/// At hold size zero this wrapper checks for a radio once, then leaves
+/// interrupts at the caller's level during the SOF, detach hold and reset
+/// waits. A radio lifecycle that another task starts during them is not
+/// refused; the waits then delay it as any busy task at the caller's priority
+/// would. ISR-side USB users and ISR logging can run during those waits.
+/// Quiesce them if they use the FIFO or change the USB configuration, and keep
+/// any shared attachment record serialized.
+pub fn reconnect(options: ReattachOptions) RadioError!?bool {
     if (zero_hold) {
+        try check_radio_idle();
         const disconnected = Disconnect.begin_zero(options);
         if (disconnected.conf0.USB_PAD_ENABLE == 0) return null;
         return disconnected.finish_zero();
@@ -773,11 +786,41 @@ pub fn reconnect(options: ReattachOptions) ?bool {
     return reconnect_held(options);
 }
 
-noinline fn reconnect_held(options: ReattachOptions) ?bool {
+noinline fn reconnect_held(options: ReattachOptions) RadioError!?bool {
     const cs = log_interrupt.enter_critical_section();
     defer cs.leave();
-    const disconnected = Disconnect.begin(options);
+    // begin() checks for a radio under this mask, which lasts through finish().
+    const disconnected = try Disconnect.begin(options);
     return disconnected.finish();
+}
+
+/// error.RadioActive: a USB detach was refused because a radio lifecycle is
+/// live. Only the C6 refuses. A detach with holding enabled masks interrupts
+/// through its SOF sampling, detach hold and bus reset wait, which stalls
+/// every radio interrupt far beyond the radio masked-interval allowance
+/// (docs/design/usb_serial_jtag_logger.md, masked-interval budget). The check is
+/// analog.sleep_blocked(), the one sleep entry uses. It holds from radio
+/// initialization through final release, including the shared coexistence
+/// arbiter reference that every parked reset runs under. Other chips have no
+/// such check and the set is empty there.
+pub const RadioError = if (host_test)
+    error{RadioActive}
+else if (@import("compatibility.zig").chip == .esp32_c6)
+    error{RadioActive}
+else
+    error{};
+
+/// Held callers hold an interrupt mask from this check through their waits,
+/// so that no radio lifecycle can start in between. The check masks briefly
+/// itself, so zero-hold images place it in RAM like their other maskers.
+noinline fn check_radio_idle() linksection(call_text) RadioError!void {
+    if (host_test) {
+        test_host.radio_checked_masked = test_host.caller_masked();
+        if (test_host.radio_active) return error.RadioActive;
+        return;
+    }
+    if (comptime @import("compatibility.zig").chip != .esp32_c6) return;
+    if (@import("analog/esp32_c6.zig").sleep_blocked()) return error.RadioActive;
 }
 
 // EP1/EP1_CONF FIFO registers: C3 TRM v1.4 §30.6 registers 30.1/30.6,
@@ -904,6 +947,22 @@ const TxWait = struct {
         logger.prepare_raw_commit();
         release_stuck_tx();
         logger.note_raw_commit();
+    }
+};
+
+/// Like TxWait, on the clock that still runs if SYSTIMER has stopped.
+const DiagnosticWait = struct {
+    start_us: u48,
+    timeout: microzig.drivers.time.Duration,
+
+    pub fn full(_: *DiagnosticWait) bool {
+        return tx_fifo_full();
+    }
+    pub fn expired(self: *DiagnosticWait) bool {
+        return @as(u48, @truncate(tx_clock.get_time_since_boot_for_panic().to_us())) -% self.start_us >= self.timeout.to_us();
+    }
+    pub fn release_stuck(_: *DiagnosticWait) void {
+        release_stuck_tx();
     }
 };
 
@@ -3055,7 +3114,87 @@ fn Logger(comptime hold_size: usize, comptime loss_trace: ?type) type {
             };
             finish_log(&guard, sequence);
         }
+
+        /// Send a buffered diagnostic after the operation under test. Report
+        /// delivery backpressure to the caller, using its whole-write deadline.
+        pub fn write_diagnostic(line: []const u8, timeout: microzig.drivers.time.Duration) error{ Busy, Timeout }!void {
+            if (!panic_mode) {
+                const deadline = Deadline.init_relative(tx_clock.get_time_since_boot(), timeout);
+                // A held logger excludes the raw write through lock_tx, which
+                // replays held lines first. Without holding, claim the writer here.
+                if (hold_enabled) {
+                    _ = try @This().write_blocking(line, deadline);
+                    return;
+                }
+                if (!try_claim()) return error.Busy;
+                defer release();
+                _ = try @This().write_blocking(line, deadline);
+                return;
+            }
+            {
+                const cs = log_interrupt.enter_critical_section();
+                defer cs.leave();
+                if (state.busy) return error.Busy;
+                _ = state.claim();
+            }
+            defer {
+                const cs = log_interrupt.enter_critical_section();
+                defer cs.leave();
+                state.release();
+            }
+            var wait: DiagnosticWait = .{
+                .start_us = @truncate(tx_clock.get_time_since_boot_for_panic().to_us()),
+                .timeout = timeout,
+            };
+            const deadline: TxDeadline = .{ .panic_start_us = wait.start_us };
+            try release_stuck_tx_at_boot(deadline);
+            try log_state.wait_for_tx(&wait);
+            var rest = line;
+            while (true) {
+                const packet = rest[0..@min(64, rest.len)];
+                try commit_packet(packet, deadline);
+                try log_state.wait_for_tx(&wait);
+                rest = rest[packet.len..];
+                // A short packet, empty after a full one, ends the transfer.
+                if (packet.len < 64) break;
+            }
+        }
     };
+}
+
+test "buffered diagnostic waits past the normal logger packet timeout" {
+    if (!host_test) return error.SkipZigTest;
+    reset_test_logger();
+    test_host.latency_us = 3_000;
+    const line = "COEX BLE park step=finished\r\n";
+    try logger.write_diagnostic(line, .from_ms(10));
+    try std.testing.expectEqualStrings(line, test_host.output());
+    try std.testing.expect(!logger.state.busy);
+}
+
+test "panic diagnostic waits past the normal logger packet timeout" {
+    if (!host_test) return error.SkipZigTest;
+    reset_test_logger();
+    defer reset_test_logger();
+    logger.prepare_panic();
+    test_host.latency_us = 3_000;
+    const line = "COEX BLE park step=finished\r\n";
+    try logger.write_diagnostic(line, .from_ms(30));
+    try std.testing.expectEqualStrings(line, test_host.output());
+    try std.testing.expect(!logger.state.busy);
+}
+
+test "checked panic diagnostic can continue after host backpressure" {
+    if (!host_test) return error.SkipZigTest;
+    reset_test_logger();
+    defer reset_test_logger();
+    logger.prepare_panic();
+    test_host.set_reading(false);
+    try std.testing.expectError(error.Timeout, logger.write_diagnostic("first\r\n", .from_ms(30)));
+    try std.testing.expect(!logger.state.busy);
+    test_host.set_reading(true);
+    try logger.write_diagnostic("later\r\n", .from_ms(30));
+    try std.testing.expect(std.mem.indexOf(u8, test_host.output(), "later\r\n") != null);
 }
 
 test "logger strings crossing the line buffer keep their fields" {
@@ -4923,7 +5062,7 @@ test "Disconnect with the pads disabled leaves INT_ENA untouched" {
     test_host.pads_enabled = false;
     const application_bit: u32 = 1 << 2;
     set_int_ena(application_bit);
-    const disconnected = Disconnect.begin(.{});
+    const disconnected = try Disconnect.begin(.{});
     try std.testing.expectEqual(null, disconnected.finish());
     try std.testing.expectEqual(application_bit, int_ena());
 }
@@ -4933,11 +5072,68 @@ test "Disconnect counts a reset the logger folded as pending" {
     test_host.bus_reset();
     fold_bus_reset();
     try std.testing.expectEqual(0, int_raw() & reset);
-    const disconnected = Disconnect.begin(.{});
+    const disconnected = try Disconnect.begin(.{});
     try std.testing.expect(disconnected.host_attached);
     test_host.bus_reset_at_us = test_host.clock_us() + 10_000;
     try std.testing.expectEqual(true, disconnected.finish().?);
     try std.testing.expectEqual(2, bus_reset.count);
+}
+
+test "reconnect refuses a live radio under its own mask and touches nothing" {
+    reset_held_test_logger();
+    const application_bit: u32 = 1 << 2;
+    set_int_ena(application_bit);
+    test_host.radio_active = true;
+    try std.testing.expectError(error.RadioActive, reconnect(.{}));
+    try std.testing.expectEqual(true, test_host.radio_checked_masked.?);
+    try std.testing.expect(test_host.pads_enabled);
+    try std.testing.expectEqual(application_bit, int_ena());
+    try std.testing.expect(!test_host.globally_masked());
+    // Once the radio is released, the same call detaches and reattaches.
+    test_host.radio_active = false;
+    test_host.radio_checked_masked = null;
+    test_host.bus_reset();
+    test_host.bus_reset_at_us = test_host.clock_us() + 10_000;
+    try std.testing.expectEqual(true, (try reconnect(.{})).?);
+    try std.testing.expectEqual(true, test_host.radio_checked_masked.?);
+    try std.testing.expectEqual(application_bit, int_ena());
+}
+
+test "Disconnect.begin refuses a live radio under the caller's mask" {
+    reset_held_test_logger();
+    const application_bit: u32 = 1 << 2;
+    set_int_ena(application_bit);
+    test_host.masked = true;
+    defer test_host.masked = false;
+    test_host.radio_active = true;
+    try std.testing.expectError(error.RadioActive, Disconnect.begin(.{}));
+    try std.testing.expectEqual(true, test_host.radio_checked_masked.?);
+    try std.testing.expect(test_host.pads_enabled);
+    try std.testing.expectEqual(application_bit, int_ena());
+}
+
+test "a radio start due during a held reconnect runs only after its waits" {
+    reset_held_test_logger();
+    const Start = struct {
+        var pads_at_start: ?bool = null;
+
+        fn run() void {
+            pads_at_start = test_host.pads_enabled;
+            test_host.radio_active = true;
+        }
+    };
+    Start.pads_at_start = null;
+    test_host.bus_reset();
+    const due = test_host.clock_us() + 1;
+    test_host.preemption = .{ .at_us = due, .run = &Start.run };
+    test_host.bus_reset_at_us = test_host.clock_us() + 10_000;
+    try std.testing.expectEqual(true, (try reconnect(.{})).?);
+    // The start fell due inside the masked waits and did not run there.
+    try std.testing.expect(test_host.clock_us() > due);
+    try std.testing.expectEqual(null, Start.pads_at_start);
+    test_host.advance(0);
+    try std.testing.expectEqual(true, Start.pads_at_start.?);
+    try std.testing.expectError(error.RadioActive, reconnect(.{}));
 }
 
 test "a reset at final loss report drain keeps its count owed" {
@@ -5097,7 +5293,7 @@ test "interrupt activation rejects a live call-driven transfer" {
     } else if (std.mem.eql(u8, root.scenario, "disconnect")) {
         test_host.masked = true;
         set_int_ena(sof);
-        const disconnected = Disconnect.begin(.{});
+        const disconnected = try Disconnect.begin(.{});
         try std.testing.expect(!test_host.pads_enabled);
         try std.testing.expectEqual(0, int_ena());
         init_interrupt();
@@ -5203,7 +5399,7 @@ test "wait_for_host and Attachment use the folded reset count" {
     try std.testing.expect(attachment.reset_seen);
 
     const options: ReattachOptions = .{ .attachment = &attachment, .bus_reset_timeout = .from_ms(1) };
-    const disconnected = Disconnect.begin(options);
+    const disconnected = try Disconnect.begin(options);
     test_host.bus_reset_at_us = test_host.clock_us() + 500;
     try std.testing.expectEqual(true, disconnected.finish().?);
     try std.testing.expectEqual(2, bus_reset.count);
@@ -5211,10 +5407,10 @@ test "wait_for_host and Attachment use the folded reset count" {
 
     // The next detach marks the earlier reset. Without a new one its wait
     // times out, and the attachment history no longer counts the host.
-    try std.testing.expectEqual(false, Disconnect.begin(options).finish().?);
+    try std.testing.expectEqual(false, (try Disconnect.begin(options)).finish().?);
     try std.testing.expect(!attachment.reset_seen);
     try std.testing.expect(!wait_for_host(.from_ms(1), &attachment));
-    try std.testing.expect(!Disconnect.begin(options).host_attached);
+    try std.testing.expect(!(try Disconnect.begin(options)).host_attached);
 }
 
 test "pending phases disable SOF after the closed-port blind retries" {
@@ -6191,7 +6387,7 @@ test "the begin and finish round trip leaves INT_ENA as the last run wrote it" {
     reset_held_test_logger();
     try ready_service();
     test_host.masked = true;
-    const disconnected = Disconnect.begin(.{});
+    const disconnected = try Disconnect.begin(.{});
     HeldTestLogger.log(.info, .default, "BETWEEN BEGIN AND FINISH", .{});
     fold_bus_reset();
     try std.testing.expectEqual(reset, int_ena());
@@ -6210,7 +6406,7 @@ test "the begin and finish round trip restores nonzero application bits" {
     reset_held_test_logger();
     const application_bits = sof | (1 << 2);
     set_int_ena(application_bits);
-    const disconnected = Disconnect.begin(.{});
+    const disconnected = try Disconnect.begin(.{});
     try std.testing.expectEqual(0, int_ena());
     test_host.bus_reset_at_us = test_host.clock_us() + 1000;
     try std.testing.expectEqual(true, disconnected.finish().?);
@@ -7710,7 +7906,7 @@ test "detach and reconnect defer the hold from a masked caller or a preempting h
             const previous = HeldTestLogger.irq_state.hold_applied;
             const runs = test_host.handler_service_runs;
             if (reconnecting) {
-                _ = reconnect(.{});
+                _ = reconnect(.{}) catch @panic("no radio is live in this test");
             } else {
                 const detached = Reenumeration.detach_and_reset();
                 std.debug.assert(!test_host.pads_enabled);

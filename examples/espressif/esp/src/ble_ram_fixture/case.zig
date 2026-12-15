@@ -12,6 +12,8 @@ pub const Case = enum {
     data_pointer,
     /// A call into a flash function that is not a documented exit.
     flash_call,
+    wifi_arbitration_flash,
+    wifi_table_flash,
     /// The allocator vtable leads to a heap function that calls flash.
     heap_flash_call,
     /// A `lui` past the end of flash whose load offset reaches back into it.
@@ -31,6 +33,7 @@ pub const Case = enum {
     overlapping_alias,
     missing_npl_callback,
     missing_ext_callback,
+    missing_hci_drop_aliases,
     numeric_with_annotation,
     unsupported_got,
     unresolved_auipc,
@@ -55,6 +58,8 @@ pub const Case = enum {
 
     pub fn requires_scheduler(case: Case) bool {
         return switch (case) {
+            .wifi_arbitration_flash,
+            .wifi_table_flash,
             .scheduler_flash,
             .scheduler_lifecycle_call,
             .scheduler_missing,
@@ -85,6 +90,7 @@ pub const Case = enum {
             .data_pointer,
             .flash_call,
             .heap_flash_call,
+            .wifi_arbitration_flash,
             .scheduler_lifecycle_call,
             .adjacent_object,
             .unqualified_object,
@@ -98,8 +104,10 @@ pub const Case = enum {
             .numeric_address, .numeric_with_annotation, .numeric_flash_gap => "forms an address within 2 KiB of flash",
             .scheduler_flash => "is outside RAM text",
             .scheduler_missing => "MissingSchedulerRoots",
+            .wifi_table_flash => "vendor table g_wifi_osi_funcs is outside readable RAM data",
             .missing_npl_callback => "MissingNplCallback",
             .missing_ext_callback => "MissingExtCallback",
+            .missing_hci_drop_aliases => "MissingHciCallback",
             .unknown_section => "references unknown section",
             .unknown_address => "references unknown address",
             .unsupported_got => "relocation type 20",
