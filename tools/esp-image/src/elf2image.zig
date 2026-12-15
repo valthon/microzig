@@ -65,6 +65,10 @@ pub fn main(init: std.process.Init) !void {
 
     const elf_path = if (positionals.len > 0) positionals[0] else return error.MissingInputFile;
     const output_path = cli_args.output orelse return error.MissingOutputFile;
+    try convert(io, gpa, .cwd(), cli_args, elf_path, output_path);
+}
+
+fn convert(io: std.Io, gpa: std.mem.Allocator, dir: std.Io.Dir, cli_args: CLI_Args, elf_path: []const u8, output_path: []const u8) !void {
     const chip_id = cli_args.chip_id orelse return error.MissingChipId;
     const chip = chips.get(chip_id) orelse {
         std.log.err("support for chip `{s}` is not implemented yet", .{@tagName(chip_id)});
@@ -93,7 +97,7 @@ pub fn main(init: std.process.Init) !void {
         }
     }
 
-    const elf_file = try std.Io.Dir.cwd().openFile(io, elf_path, .{});
+    const elf_file = try dir.openFile(io, elf_path, .{});
     defer elf_file.close(io);
 
     var elf_file_reader = elf_file.reader(io, &elf_file_reader_buf);
@@ -101,6 +105,7 @@ pub fn main(init: std.process.Init) !void {
     {
         var hashing: std.Io.Writer.Hashing(std.crypto.hash.sha2.Sha256) = .init(&elf_file_hashing_buf);
         _ = try elf_file_reader.interface.streamRemaining(&hashing.writer);
+        try hashing.writer.flush();
         hashing.hasher.final(&elf_file_hash);
         try elf_file_reader.seekTo(0);
     }
@@ -242,7 +247,7 @@ pub fn main(init: std.process.Init) !void {
         };
     }
 
-    const output_file = try std.Io.Dir.cwd().createFile(io, output_path, .{});
+    const output_file = try dir.createFile(io, output_path, .{});
     defer output_file.close(io);
     var output_file_writer = output_file.writer(io, &.{});
 
@@ -291,6 +296,67 @@ fn image_size(body_size: usize, digest: bool) usize {
 
 fn check_partition_size(size: usize, capacity: u32) error{AppPartitionOverflow}!void {
     if (size > capacity) return error.AppPartitionOverflow;
+}
+
+test "app descriptor hashes the whole ELF including an incomplete writer buffer" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const app_offset = esp_image.IMAGE_HEADER_LEN + esp_image.SEGMENT_HEADER_LEN;
+    const address = 0x42000000 + app_offset;
+    const Ehdr = std.elf.Elf32.Ehdr;
+    const Phdr = std.elf.Elf32.Phdr;
+    // Leave a partial write after filling both buffers on the first read.
+    var elf: [elf_file_reader_buf.len + elf_file_hashing_buf.len + 24]u8 = undefined;
+    var writer: std.Io.Writer = .fixed(&elf);
+    try writer.writeStruct(Ehdr{
+        .ident = .{ .class = .@"32", .data = .@"2LSB", .version = 1, .osabi = .NONE, .abiversion = 0 },
+        .type = .EXEC,
+        .machine = .RISCV,
+        .version = 1,
+        .entry = address,
+        .phoff = @sizeOf(Ehdr),
+        .shoff = 0,
+        .flags = .{ .int = 0 },
+        .ehsize = @sizeOf(Ehdr),
+        .phentsize = @sizeOf(Phdr),
+        .phnum = 1,
+        .shentsize = 0,
+        .shnum = 0,
+        .shstrndx = 0,
+    }, .little);
+    try writer.writeStruct(Phdr{
+        .type = .LOAD,
+        .offset = @sizeOf(Ehdr) + @sizeOf(Phdr),
+        .vaddr = address,
+        .paddr = address,
+        .filesz = @sizeOf(esp_image.AppDesc),
+        .memsz = @sizeOf(esp_image.AppDesc),
+        .flags = .{ .R = true },
+        .@"align" = 4,
+    }, .little);
+    try writer.writeStruct(esp_image.AppDesc{}, .little);
+    try writer.splatByteAll(0x5a, elf.len - writer.end);
+    try tmp.dir.writeFile(io, .{ .sub_path = "app.elf", .data = &elf });
+
+    try convert(io, gpa, tmp.dir, .{
+        .chip_id = .esp32_c6,
+        .flash_freq = .@"40m",
+        .flash_mode = .dio,
+        .flash_size = .@"4mb",
+        .segments = true,
+    }, "app.elf", "app.bin");
+
+    const image = try tmp.dir.readFileAlloc(io, "app.bin", gpa, .limited(1024));
+    defer gpa.free(image);
+    var reader: std.Io.Reader = .fixed(image[app_offset..]);
+    const app_desc = try reader.takeStruct(esp_image.AppDesc, .little);
+    try std.testing.expectEqual(esp_image.AppDesc.MAGIC, app_desc.magic);
+    var expected: [Sha256.digest_length]u8 = undefined;
+    Sha256.hash(&elf, &expected, .{});
+    try std.testing.expectEqualSlices(u8, &expected, &app_desc.app_elf_sha256);
 }
 
 test "app partition limit includes checksum alignment and optional digest" {
