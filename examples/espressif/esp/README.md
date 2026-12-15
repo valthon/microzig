@@ -14,6 +14,27 @@ Most examples build for both the esp32c3 and the esp32c6; the `chips` field of e
 pick the pads of your own board. On a Seeed XIAO ESP32C6 the user led sits on GPIO15 and the usb
 serial/jtag port is the USB-C connector itself.
 
+## Verify standalone 802.15.4 image identity
+
+From this directory, check that a committed change leaves the standalone 802.15.4
+images byte-identical to its parent:
+
+```sh
+zig build test-standalone-154-identity -Dstandalone_identity_base=HEAD~1
+```
+
+The checked images are the ReleaseSmall images of every example marked
+`portable_ieee802154` or `legacy_ieee802154` in `build.zig`, on each board target
+it is built for, and the HP images of `selftest_lp_ieee802154` and
+`selftest_lp_ieee802154_pmu`. Images with a coexistence set are left out, since
+coexistence changes them on purpose. With `-Dexample`, only the matching
+examples are checked.
+
+Supply a commit, branch or tag as `-Dstandalone_identity_base`. The check builds
+that revision and `HEAD` in a scratch worktree, compares loadable ELF bytes and
+flash payloads, and verifies and accounts for the ELF-derived flash fields. An
+image that either revision does not build fails the check.
+
 ## How to flash the image onto the device
 
 The commands use [esptool](https://github.com/espressif/esptool) v5 (`pip install esptool`).

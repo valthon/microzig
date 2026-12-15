@@ -83,6 +83,22 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
     }) });
     const test_step = b.step("test", "Run ESP example tests");
+    const standalone_identity = b.step("test-standalone-154-identity", "Verify standalone 802.15.4 image identity against a chosen base");
+    const standalone_identity_base = b.option([]const u8, "standalone_identity_base", "Base Git revision for the standalone 802.15.4 identity gate (required for this step)");
+    const standalone_identity_historical = b.option([]const u8, "standalone_identity_historical", "Also compare this historical revision in the standalone 802.15.4 identity gate");
+    // The loops that install standalone 802.15.4 images add `--example` and `--image` arguments.
+    const standalone_identity_check: ?*std.Build.Step.Run = if (standalone_identity_base) |base| blk: {
+        const check = b.addSystemCommand(&.{"python3"});
+        check.addFileArg(b.path("scripts/check_standalone_154_identity.py"));
+        check.addArgs(&.{ "--zig", b.graph.zig_exe, "--base", base });
+        if (standalone_identity_historical) |revision|
+            check.addArgs(&.{ "--historical", revision });
+        standalone_identity.dependOn(&check.step);
+        break :blk check;
+    } else blk: {
+        standalone_identity.dependOn(&b.addFail("test-standalone-154-identity requires -Dstandalone_identity_base=<rev>").step);
+        break :blk null;
+    };
     const qualification_tests = b.addTest(.{
         .root_module = b.createModule(.{
             .root_source_file = b.path("src/coex_qualification.zig"),
@@ -820,6 +836,9 @@ pub fn build(b: *std.Build) void {
         if (maybe_example) |selected| {
             if (std.mem.indexOf(u8, name, selected) == null) continue;
         }
+        const hp_name = b.fmt("esp32_c6_{s}", .{name});
+        if (standalone_identity_check) |check|
+            check.addArgs(&.{ "--example", name, "--image", hp_name });
         const settings = b.addOptions();
         settings.addOption(bool, "pmu_sleep", pmu_sleep);
         const lp = mb.add_firmware(.{
@@ -836,7 +855,7 @@ pub fn build(b: *std.Build) void {
         install_image(mb, lp, app_partition_size);
         mb.install_firmware(lp, .{ .format = .elf });
         const hp = mb.add_firmware(.{
-            .name = b.fmt("esp32_c6_{s}", .{name}),
+            .name = hp_name,
             .target = mb.ports.esp.with_portable_ieee802154(mb.ports.esp.chips.esp32_c6),
             .optimize = optimize,
             .root_source_file = b.path("src/selftest_lp_ieee802154.zig"),
@@ -860,7 +879,7 @@ pub fn build(b: *std.Build) void {
         .{ .name = "kv_store_reset", .file = "src/kv_store_reset.zig", .chips = &.{ .esp32_c3, .esp32_c6 }, .features = .{ .image_boot_only = true } },
         .{ .name = "selftest_espnow", .file = "src/selftest_espnow.zig", .chips = &.{ .esp32_c3, .esp32_c6 }, .xiao_board = true, .antenna_option = true, .features = .{ .image_boot_only = true } },
         .{ .name = "compile_wifi", .xiao_board = true, .antenna_option = true, .file = "src/compile_wifi.zig", .chips = &.{ .esp32_c3, .esp32_c6 }, .features = .{ .image_boot_only = true } },
-        .{ .name = "selftest_ieee802154_sec", .file = "src/selftest_ieee802154_sec.zig", .chips = &.{.esp32_c6}, .features = .{ .image_boot_only = true } },
+        .{ .name = "selftest_ieee802154_sec", .file = "src/selftest_ieee802154_sec.zig", .chips = &.{.esp32_c6}, .legacy_ieee802154 = true, .features = .{ .image_boot_only = true } },
         .{ .name = "selftest_ieee802154", .file = "src/selftest_ieee802154.zig", .chips = &.{.esp32_c6}, .xiao_board = true, .antenna_option = true, .portable_ieee802154 = true, .features = .{ .image_boot_only = true } },
         .{ .name = "selftest_ieee802154_iface", .file = "src/selftest_ieee802154_iface.zig", .chips = &.{ .esp32_c6, .esp32_h2 }, .xiao_board = true, .antenna_option = true, .portable_ieee802154 = true, .features = .{ .image_boot_only = true } },
         .{ .name = "selftest_ieee802154_backoff", .file = "src/selftest_ieee802154_backoff.zig", .chips = &.{ .esp32_c6, .esp32_h2 }, .xiao_board = true, .antenna_option = true, .portable_ieee802154 = true, .features = .{ .image_boot_only = true } },
@@ -1140,6 +1159,12 @@ pub fn build(b: *std.Build) void {
                 continue;
 
             const target_desc = target_enum.get_target_desc(mb);
+            // Coexistence examples select neither driver flag: coexistence changes them on purpose.
+            // The rules above that depend on the build mode skip no such example.
+            if (standalone_identity_check) |check| {
+                if (example.portable_ieee802154 or example.legacy_ieee802154)
+                    check.addArgs(&.{ "--example", example.name, "--image", b.fmt("{s}_{s}", .{ target_desc.prefix, example.name }) });
+            }
             const fault_image = target_enum == .esp32_c6 and coex_fault != .off and
                 std.mem.eql(u8, example.name, "selftest_coex_wifi_ble_ieee802154");
             const release_fault_image = fault_image and (coex_fault == .join or coex_fault == .readback);
@@ -1694,6 +1719,9 @@ const Example = struct {
     ble_options: bool = false,
     /// Builds the opt-in portable IEEE 802.15.4 driver into the image.
     portable_ieee802154: bool = false,
+    /// The root selects the legacy IEEE 802.15.4 driver without coexistence.
+    /// The standalone identity check compares these images.
+    legacy_ieee802154: bool = false,
     coex_peer: ?CoexPeer = null,
     ble: bool = false,
     /// Receives `-Dantenna` as module `antenna_options`.

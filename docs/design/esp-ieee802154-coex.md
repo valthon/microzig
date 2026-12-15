@@ -1,6 +1,6 @@
 # ESP32-C6 IEEE 802.15.4 coexistence
 
-Covers: port/espressif/esp/build.zig, port/espressif/esp/ld/esp32_c6/, port/espressif/esp/src/hal/radio.zig, port/espressif/esp/src/hal/radio/, port/espressif/esp/src/hal/temperature/esp32_c6_coex.zig, examples/espressif/esp/build.zig, examples/espressif/esp/src/
+Covers: port/espressif/esp/build.zig, port/espressif/esp/ld/esp32_c6/, port/espressif/esp/src/hal/radio.zig, port/espressif/esp/src/hal/radio/, port/espressif/esp/src/hal/temperature/esp32_c6_coex.zig, examples/espressif/esp/build.zig, examples/espressif/esp/scripts/check_standalone_154_identity.py, examples/espressif/esp/src/
 
 ## Purpose
 
@@ -2299,6 +2299,26 @@ against their inputs and require all other flash bytes to match. Standalone port
 images include the peer watchdog correction for a verified STOP that reports
 TX_STOP after software has already processed TX_DONE. Compare symbols and slot
 disassembly for unexpected routes, blob changes or coexistence storage.
+
+From `examples/espressif/esp`, the standalone 802.15.4 check compares the
+802.15.4-only part of that enumeration with the change's parent:
+
+```sh
+zig build test-standalone-154-identity -Dstandalone_identity_base=HEAD~1
+```
+
+It builds ReleaseSmall and compares every image the examples build installs
+for an example marked `portable_ieee802154` or `legacy_ieee802154` in
+`examples/espressif/esp/build.zig`, on each board target it is built for, and
+the HP images of `selftest_lp_ieee802154` and `selftest_lp_ieee802154_pmu`. The
+loops that install those images add them to the step, so `-Dexample` narrows it
+like any other step. Images with a coexistence set are excluded, since coexistence
+changes them on purpose. The other images in the enumeration above (non-radio,
+Wi-Fi, BLE and Wi-Fi+BLE, and the non-802.15.4 C3 and H2 controls) and the link fixtures of
+`zig build test` are not part of this step. The base can be any Git revision
+that builds every listed image; an image either revision does not build fails
+the step. The step compares loadable ELF sections and flash payloads,
+accounting for the verified ELF SHA-256 and its derived fields.
 
 **Hardware characterization.** For an interleaved comparison with ESP-IDF v6.1.1,
 use matched hardware, peer traffic, channels and start order. Retain the measured
