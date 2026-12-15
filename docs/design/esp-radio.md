@@ -43,6 +43,13 @@ and backing buffer stationary and dedicated for the boot. The heap backs the tim
 timer nodes, Wi-Fi eloop reservations and heap-backed OSI allocations for both radios. BLE NPL uses
 the controller allocator. Before attach, a valid common init returns `SharedHeapNotAttached` and OSI
 allocations fail. A second attach from a task returns `SharedHeapAlreadyAttached` and keeps the first heap.
+The shared heap is a two-level segregated-fit (TLSF) heap with an 8-byte granule. Allocation and free
+take constant time under its interrupt guard. Its code and vtable are placed in RAM with the BLE heap sections.
+`Tlsf.usage` returns the pool size and the peak of bytes outside free blocks after any completed allocation
+or resize. The heap counts that peak itself, because init writes its sentinel into the buffer's last word.
+Its buffer may be at most 256 KiB (`SharedHeap.max_buffer_len`), the top of the pool range for which
+ESP-IDF's TLSF picks 16 second-level classes; a longer buffer makes `SharedHeap.init` return
+`BufferTooLarge`. The control block's first level is sized for that maximum at compile time.
 In single-radio images, serialize common acquire and release and keep the first acquire's
 allocator and storage live through final release. Later acquires reuse that allocator.
 
@@ -165,7 +172,8 @@ slots. Coex Wi-Fi selects the ISR slots for zero-tick take and give during an in
 | Wi-Fi semaphore give | Gives in task or ISR context, returns 0 when full, and requests deferred dispatch on a higher-priority ISR wake. IDF v6.1.1 uses the task give wrapper for this slot. |
 | Wi-Fi legacy timers | Arm (ms or µs) and disarm can run in a task or an ISR, matching the IDF legacy timer start and stop paths. Setfn and done require task context. |
 | Wi-Fi ISR context query | Reports the RTOS interrupt context, including false from tasks. |
-| Timer deadline | The worker visits the unsorted registration list under its mutex. Each dispatched node records the generation, which advances only after the worker blocks or sleeps. The worker releases the mutex around each callback, then resumes from the next unvisited registration. Repeats advance by whole periods from the prior deadline and coalesce periods already missed at selection. Explicit rearm replaces the deadline. After dispatch, the worker reads all armed deadlines under the list mutex and per-node interrupt guards. If a due node has yet to dispatch in the current generation, the worker rescans immediately with the same generation. If all due nodes already dispatched in that generation, it sleeps one RTOS tick. Otherwise it waits on the reload semaphore until the next deadline. |
+| OSI random | C3/C6: reads are spaced at least 1 µs plus one SYSTIMER tick from the previous read by any caller, including the clock-gate enable (C6 TRM v1.2 §26.3; C3 TRM v1.4 §24.3). The wait runs with interrupts enabled. The ownership guard, the gate check, the register read and the shared timestamp update run under one short guard. |
+| Timer deadline | Arm publishes the deadline and pushes the node onto a pending stack under one interrupt guard. The worker drains the stack under its mutex into a list ordered by deadline, outside any interrupt guard, and dispatches from its head. Each dispatched node records the generation, which advances only after the worker blocks or sleeps. The worker releases the mutex around each callback and drains again after it. Repeats advance by whole periods from the prior deadline and coalesce periods already missed at selection. Explicit rearm replaces the deadline. The worker never blocks while a node it has drained is due and has not dispatched in the generation. Before blocking, under the same guard as the block, it rechecks the head against the clock read under that guard and dispatches it if due, then checks the pending stack, rounds the wait up to a scheduler tick, and publishes the earliest instant that tick can begin. An arm gives the reload semaphore only while the worker waits, and only for a deadline already due or earlier than that instant. If all due nodes already dispatched in the generation, or arms keep arriving at two consecutive checks with no dispatch between them, the worker sleeps one RTOS tick. |
 | Wakes with interrupts masked | The semaphore, queue, mutex and timer reload paths pend the scheduler interrupt when they wake a higher-priority task inside an outer critical section. Dispatch can occur after the outer section restores interrupts. |
 | Finite radio waits | BLE NPL event retrieval keeps the original scheduler deadline through the semaphore wait and rechecks expiry before consuming a woken event. The timer worker and H2 PHY tracker anchor their rounded waits to the scheduler tick sampled alongside their native clock. They recheck the native deadline before dispatch or tracking. |
 
@@ -173,14 +181,15 @@ slots. Coex Wi-Fi selects the ISR slots for zero-tick take and give during an in
 | --- | --- |
 | Unregistered or prior generation | The handle lookup misses. A task can allocate and publish a registration under the timer mutex. |
 | Registered, disarmed | Arm publishes a deadline and period in a short critical section. |
-| Armed | Arm replaces the deadline and period. Disarm clears the deadline. The worker claims a due callback and clears or advances the deadline under the same critical section. |
-| Callback selected | The mutex is released before dispatch. Task deletion can advance the worker cursor before freeing its node. The callback and argument were copied at selection. |
+| Armed | Arm replaces the deadline and period. Disarm clears the deadline. The worker claims a due callback and clears or advances the deadline under the same critical section. Disarm leaves a stale ordered entry, which the worker drops at selection. It costs at most one early wake. |
+| Callback selected | The mutex is released before dispatch. Task deletion takes the node off the pending stack and the worker lists before freeing it. The callback and argument were copied at selection. |
 | Deregistered | A task clears the handle under the interrupt guard, unlinks the node under the mutex and frees it. |
 
 | Timing quantity | Bound and source |
 | --- | --- |
-| Arm and disarm under the interrupt guard | Constant work per handle. Arm snapshots the native clock and updates one node. Its reload give can wake one worker. Disarm clears one deadline. |
-| Worker walk | Linear in registered nodes per dispatch walk and deadline rescan. A collection that finds a due node not yet dispatched in the current generation always rescans first. Otherwise a reload posted during collection triggers one retry, and if another reload invalidates the retry, the worker sleeps one tick before collecting again. The interrupt guard covers one node at a time. List changes and traversal use the task mutex. Each selected callback runs outside both guards. |
+| Arm and disarm under the interrupt guard | Constant work per handle, with no loop over timers. Arm reads the native clock once, updates one node and pushes it. It gives the reload semaphore at most once per worker wait, only when its deadline is due or precedes the waiting worker's committed tick. Disarm clears one deadline and never wakes the worker. |
+| Worker walk | No walk over registrations. Each drained node costs one guarded read and one unguarded ordered insert, linear in ordered nodes. Each selection step and the commit cost one guarded constant step. Callbacks run outside both guards. A wait costs at most one extra wake from tick rounding. |
+| Timer wait rounding | The worker waits until the first scheduler tick whose count covers the deadline from the tick sampled with the native clock. The wait ends less than one tick before or after the deadline; an early end costs one more one-tick wait. |
 | Delayed tick service | The tick ISR catches up from its dedicated periodic counter. Radio timers use the native microsecond clock for callback deadlines and the serviced scheduler count for the reload wait. See [ESP RTOS timing](esp-rtos.md#5-timing-budget). |
 
 ## Prior art
@@ -193,6 +202,13 @@ slots. Coex Wi-Fi selects the ISR slots for zero-tick take and give during an in
   also keeps its timer pointer in that field.
 - ESP-IDF v6.1.1 `timer_process_alarm` advances periodic alarms from their prior deadline.
   [`components/esp_timer/src/esp_timer.c`](https://github.com/espressif/esp-idf/blob/v6.1.1/components/esp_timer/src/esp_timer.c)
+- The same file keeps armed timers in a list ordered by deadline. Insertion programs the alarm
+  only for a new head (`esp_timer.c:394–419`), and removal only when it takes the head
+  (`:423–437`). The alarm ISR wakes the dispatch task only when a task-dispatched alarm is due
+  (`:579–582`). The radio timer worker drains a pending stack into such a list, so an arm under
+  the interrupt guard stays constant.
+- ESP-IDF v6.1.1 `components/heap/multi_heap.c:216` allocates through TLSF
+  (`components/heap/tlsf/`). The shared radio heap uses the same two-level segregated fit.
 
 The HAL credits esp-rs esp-radio. The coex layout and PHY bookkeeping follow IDF v5.5.1 as cited
 at `port/espressif/esp/src/hal/radio/coex_abi.zig:Adapter` and `port/espressif/esp/src/hal/radio/phy_modems.zig:State`.
@@ -208,7 +224,7 @@ The ESP port's `test` step (`port/espressif/esp/build.zig:build`) runs these hos
 
 - `hal-host-coex` imports the shared tests via the HAL. Selection is checked by “each single radio is accepted and Wi-Fi is the default” and “Wi-Fi + BLE is the supported coexistence set” in `radio/radios.zig`. The `invalid-radio-selection` builds check rejected selections.
 - Common lifetime, allocation and entry guards are checked by “coexistence radio allocations come from the shared heap and survive release of the first radio owner”, “a coexistence radio init before attach_shared_heap returns SharedHeapNotAttached and acquires nothing”, “attach_shared_heap attaches once; a second attach is rejected and keeps the first heap” and “host radio rejects interrupt entry and a non-PLL clock before acquiring resources” in `port/espressif/esp/src/hal/radio.zig`.
-- “deinit returns every node to the allocator it is given” in `radio/timer.zig` checks list reclamation. “high priority repeating 500 us timer lets a lower priority task run” in `radio/coex_timer_wait.zig` models the shared wait policy. The timer worker tests cover phase-preserving repeat rearm, deadlines crossed during callbacks, self-rearming and cross-rearming one-shots, task and ISR arms behind the cursor, registration during a callback, removal during a callback, and exit between callbacks.
+- “deinit returns every node to the allocator it is given” in `radio/timer.zig` checks list reclamation. “high priority repeating 500 us timer lets a lower priority task run” in `radio/coex_timer_wait.zig` models the shared wait policy. The timer worker tests cover phase-preserving repeat rearm, deadlines crossed during callbacks, self-rearming and cross-rearming one-shots, arms during a callback, a later arm that does not wake the waiting worker, an earlier or due arm that does, an arm during the fairness sleep, registration during a callback, removal during a callback, exit between selection and commit, disarm of the committed head, and masked work that does not grow with the registration count.
 - “first enable powers on and only the last modem's disable powers off”, “tracking groups Wi-Fi apart from BT and 802.15.4 with separate stamps” and “802.15.4 shares the BT tracking group” in `radio/phy_modems.zig` check bookkeeping. “calibration and 802.15.4 release only their own references” and “baseband init runs only on transition from zero users” in `radio/shared_clocks.zig` check the counter rules.
 - The legacy timer ISR tests exercise millisecond and microsecond arm, disarm, and task-only registration and deletion. The Wi-Fi semaphore tests cover a full semaphore and deferred dispatch after an ISR wakes a higher-priority task.
 - `coex-layout` compiles the adapter layout assertions for RV32. `coex-callback-test` checks silent status/yield, task semaphore panics, the timer guards with a stub target, and BLE start resuming after spawn in a 100 Hz scheduler model where a one-millisecond wait would round down to zero. “core ISR slots report a wake and ordinary scheme slots forward the task timeout” and “coex and Wi-Fi retain boot locks and ROM callbacks across fresh radio arenas” in `radio/coex.zig` check slot behavior and boot storage with fakes, including core semaphore reuse after failed pre-init.

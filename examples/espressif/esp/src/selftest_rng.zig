@@ -41,7 +41,10 @@ pub fn main() void {
     const off_before = hal.rng.random_u32_checked(hal.rng.sar_entropy_ready) == null;
     const enabled = hal.rng.sar_entropy(true);
     const adc_busy = enabled and if (hal.adc.Adc1.init()) |_| false else |err| err == error.Busy;
-    hal.time.sleep_us(200);
+    // One microsecond past the 200 µs SAR settle: sleep_us truncates its
+    // start to whole microseconds, so a 200 µs sleep can end up to 15
+    // SYSTIMER ticks short of sar_entropy_ready.
+    hal.time.sleep_us(201);
     const on = hal.rng.random_u32_checked(hal.rng.sar_entropy_ready) != null;
     _ = hal.rng.sar_entropy(false);
     const off_after = hal.rng.random_u32_checked(hal.rng.sar_entropy_ready) == null;

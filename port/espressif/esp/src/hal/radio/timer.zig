@@ -14,12 +14,24 @@ const log = std.log.scoped(.esp_radio_timer);
 
 pub const CallbackFn = *const fn (?*anyopaque) callconv(.c) void;
 
+/// Where the worker keeps a node. Worker lists are guarded by the timer mutex
+/// alone and never read under the interrupt guard.
+const Place = enum(u2) { none, ordered, deferred };
+
 pub const Timer = struct {
     callback: CallbackFn,
     arg: ?*anyopaque,
+    // Interrupt guard: arm, disarm, setfn on an existing node, worker selection.
     deadline: ?time.Absolute = null,
     periodic: ?time.Duration = null,
+    // Interrupt guard: arm sets and links, the drain clears.
+    queued: bool = false,
+    pending_next: ?*Timer = null,
+    // Timer mutex.
     dispatched_generation: u64 = 0,
+    place: Place = .none,
+    order_key: u64 = 0,
+    order_link: std.DoublyLinkedList.Node = .{},
     node: std.SinglyLinkedList.Node = .{},
 };
 
@@ -30,16 +42,27 @@ const initialized_cookie = 0x12121212;
 var generation: u32 = 1;
 var registrations: std.SinglyLinkedList = .{};
 var mutex: if (host_test) microzig.radio_test.Mutex else rtos.Mutex = .{};
-// The worker cursor points to the next unvisited registration.
-var cursor: ?*std.SinglyLinkedList.Node = null;
+
+// Interrupt guard. Arm pushes onto the pending stack (LIFO); the worker
+// detaches it whole. The worker publishes that it waits on its committed tick
+// and the earliest instant that tick can begin; arm clears the flag when it gives.
+var pending: ?*Timer = null;
+var worker_waiting: bool = false;
+var committed_floor_us: u64 = std.math.maxInt(u64);
+
+// Timer mutex. `ordered` is ascending by key; equal keys keep arm order.
+// `deferred` holds nodes already dispatched in this generation and due again.
+var ordered: std.DoublyLinkedList = .{};
+var deferred: std.DoublyLinkedList = .{};
 var dispatch_generation: u64 = 1;
+var empty_commits: u1 = 0;
 
 var timer_task: ?*rtos.Task = null;
 var exit_flag: std.atomic.Value(bool) = .init(false);
 var reload_semaphore: rtos.Semaphore = .init(0, 1);
 const enter_critical_section = microzig.interrupt.enter_critical_section;
 
-const Deadlines = @import("coex_timer_wait.zig").Deadlines;
+const wait_policy = @import("coex_timer_wait.zig");
 const coex_enabled = @import("../radio.zig").coex_enabled;
 const callback_context = @import("callback_context.zig");
 const host_test = callback_context.host_test;
@@ -81,20 +104,14 @@ pub fn deinit(gpa: Allocator) void {
     var retired = blk: {
         mutex.lock();
         defer mutex.unlock();
-        // Invalidate ISR lookups before freeing nodes. Blob keys may
-        // have been reclaimed by their owners already.
-        {
-            const cs = enter_critical_section();
-            defer cs.leave();
-            generation += 1;
-        }
-        cursor = null;
-        const list = registrations;
-        registrations = .{};
-        break :blk list;
+        break :blk detach_timers();
     };
     while (retired.popFirst()) |node|
         gpa.destroy(timer_from_node(node));
+}
+
+inline fn lock_mutation() void {
+    mutex.lock();
 }
 
 pub fn setfn(
@@ -104,21 +121,20 @@ pub fn setfn(
     arg: ?*anyopaque,
 ) !void {
     require_lifecycle_context();
-    {
-        mutex.lock();
-        defer mutex.unlock();
-        const existing = blk: {
-            const cs = enter_critical_section();
-            defer cs.leave();
-            const timer = find(ets_timer) orelse break :blk false;
-            timer.callback = callback;
-            timer.arg = arg;
-            timer.deadline = null;
-            break :blk true;
-        };
-        if (!existing) insert(try gpa.create(Timer), ets_timer, callback, arg);
-    }
-    if (!host_test) reload_semaphore.give();
+    lock_mutation();
+    defer mutex.unlock();
+    const existing = blk: {
+        const cs = enter_critical_section();
+        defer cs.leave();
+        const timer = find(ets_timer) orelse break :blk false;
+        timer.callback = callback;
+        timer.arg = arg;
+        // A disarmed node needs no worker pass: its ordered entry is
+        // dropped as stale at selection.
+        timer.deadline = null;
+        break :blk true;
+    };
+    if (!existing) insert(try gpa.create(Timer), ets_timer, callback, arg);
 }
 
 pub fn require_lifecycle_context() void {
@@ -127,7 +143,7 @@ pub fn require_lifecycle_context() void {
 
 pub fn setfn_reserved(node: *Timer, ets_timer: *c.ets_timer, callback: CallbackFn, arg: ?*anyopaque) void {
     require_lifecycle_context();
-    mutex.lock();
+    lock_mutation();
     defer mutex.unlock();
     // Pre-init runs once per timer worker. The new timer is disarmed.
     insert(node, ets_timer, callback, arg);
@@ -159,10 +175,20 @@ fn find(key: *const c.ets_timer) ?*Timer {
     return @ptrCast(@alignCast(key.priv));
 }
 
-var test_reload = false;
 var test_arm_clock: if (host_test) ?*const fn () time.Absolute else void =
     if (host_test) null else {};
 
+/// Host tests: node visits under the interrupt guard, to show that masked
+/// work per operation does not grow with the number of registrations.
+var test_masked_visits: if (host_test) usize else void = if (host_test) 0 else {};
+
+inline fn visit_masked() void {
+    if (host_test) test_masked_visits += 1;
+}
+
+/// Constant work under the guard: one node update, one push, and at most one
+/// give. The give wakes the worker only while it waits on its committed tick,
+/// and only for a deadline already due or ahead of that tick.
 pub fn arm(
     ets_timer: *c.ets_timer,
     duration: time.Duration,
@@ -174,35 +200,49 @@ pub fn arm(
     defer cs.leave();
 
     const tim = find(ets_timer) orelse return;
+    visit_masked();
     const now: time.Absolute = if (host_test)
         if (test_arm_clock) |clock| clock() else .from_us(0)
     else
         get_time_since_boot();
-    tim.deadline = hal_time.deadline_from(now, dispatch_interval(interval)).timeout;
+    const deadline = hal_time.deadline_from(now, dispatch_interval(interval)).timeout;
+    tim.deadline = deadline;
     tim.periodic = if (repeat) interval else null;
-    if (!host_test or test_reload) {
-        // Publish the deadline and its reload together so the worker
-        // can validate a deadline rescan before committing to sleep.
+    if (!tim.queued) {
+        tim.queued = true;
+        tim.pending_next = pending;
+        pending = tim;
+    }
+    if (worker_waiting and (deadline.to_us() <= now.to_us() or deadline.to_us() < committed_floor_us)) {
+        worker_waiting = false;
         var hptw = false;
         reload_semaphore.give_from_isr(&hptw);
         rtos.reschedule_if_needed(hptw, enabled);
     }
 }
 
+// Disarm never wakes the worker: a stale ordered entry costs at most one early wake.
 pub fn disarm(ets_timer: *c.ets_timer) void {
     const cs = enter_critical_section();
     defer cs.leave();
 
-    if (find(ets_timer)) |tim| tim.deadline = null;
+    const found = find(ets_timer);
+    if (found) |tim| {
+        visit_masked();
+        tim.deadline = null;
+    }
 }
 
 pub fn done(gpa: std.mem.Allocator, ets_timer: *c.ets_timer) void {
     require_lifecycle_context();
     const timer = blk: {
-        mutex.lock();
+        lock_mutation();
         defer mutex.unlock();
         const node = unpublish(ets_timer) orelse break :blk null;
-        if (cursor == &node.node) cursor = node.node.next;
+        // No arm can find the node now. Take it off the pending stack and the
+        // worker lists before the free.
+        drain();
+        unplace(node);
         registrations.remove(&node.node);
         break :blk node;
     };
@@ -249,82 +289,218 @@ fn dispatch_interval(interval: time.Duration) time.Duration {
 }
 
 fn task_fn() void {
-    while (!exit_flag.load(.monotonic))
-        run_scan(get_time_since_boot, WorkerWait{}, rtos.Duration.tick_hz);
+    while (run_pass(get_time_since_boot, WorkerWait{}, rtos.Duration.tick_hz)) {}
 }
 
-fn run_scan(comptime clock: fn () time.Absolute, signal: anytype, tick_hz: u32) void {
-    {
+/// Host tests: run at each worker phase, to inject events there.
+const TestPhase = enum { draining, selecting, committing };
+var test_phase_hook: if (host_test) ?*const fn (TestPhase) void else void = if (host_test) null else {};
+
+inline fn at_phase(phase: TestPhase) void {
+    if (host_test) if (test_phase_hook) |hook| hook(phase);
+}
+
+/// One worker pass: drain, select and dispatch, then commit, until the
+/// worker waits, sleeps one tick or exits. Returns false when it exits.
+/// The mutex is held from the start of the pass until the commit releases it
+/// inside the interrupt guard that also blocks.
+fn run_pass(comptime clock: fn () time.Absolute, signal: anytype, tick_hz: u32) bool {
+    mutex.lock();
+    var drain_next = true;
+    while (true) {
+        if (drain_next) drain();
+        switch (select(clock)) {
+            .exit => {
+                mutex.unlock();
+                return false;
+            },
+            .dispatched => {
+                drain_next = true;
+                continue;
+            },
+            .idle => {},
+        }
+
+        at_phase(.committing);
+        const head_key: ?u64 = if (ordered.first) |link| timer_from_link(link).order_key else null;
+        const any_deferred = deferred.first != null;
+        // One guard, held through the block, with the mutex still held.
+        const cs = enter_critical_section();
+        if (exit_flag.load(.monotonic)) {
+            mutex.unlock();
+            cs.leave();
+            return false;
+        }
+        const now = clock().to_us();
+        // The head became due since selection: never sleep on known due work.
+        if (head_key) |key| if (key <= now) {
+            cs.leave();
+            drain_next = false;
+            continue;
+        };
+        const pushed = pending != null;
+        if (pushed and empty_commits == 0) {
+            empty_commits = 1;
+            cs.leave();
+            drain_next = true;
+            continue;
+        }
+        if (pushed or any_deferred) {
+            // A second non-empty commit with nothing dispatched between, or
+            // only nodes already dispatched in this generation are due.
+            mutex.unlock();
+            signal.sleep_one_tick();
+            cs.leave();
+            mutex.lock();
+            dispatch_generation += 1;
+            empty_commits = 0;
+            while (deferred.popFirst()) |link| {
+                const timer = timer_from_link(link);
+                timer.place = .none;
+                place(timer, timer.order_key);
+            }
+            mutex.unlock();
+            return true;
+        }
+        _ = signal.take_reload();
+        const ticks = signal.now_ticks();
+        const wait = wait_policy.round(head_key, now, tick_hz);
+        committed_floor_us = wait.floor_us;
+        worker_waiting = true;
+        mutex.unlock();
+        signal.take_until(if (wait.delay_ticks) |delay| signal.resolve_at(ticks, delay) else .never) catch {};
+        worker_waiting = false;
+        cs.leave();
         mutex.lock();
-        defer mutex.unlock();
-        cursor = registrations.first;
-        while (!exit_flag.load(.monotonic)) {
-            const node = cursor orelse break;
-            cursor = node.next;
-            const timer = timer_from_node(node);
-            if (timer.dispatched_generation == dispatch_generation) continue;
-            const callback = blk: {
-                const cs = enter_critical_section();
-                defer cs.leave();
-                const deadline = timer.deadline orelse break :blk null;
-                const now = clock();
-                if (deadline.to_us() > now.to_us()) break :blk null;
-                advance(timer, deadline, now);
-                timer.dispatched_generation = dispatch_generation;
-                break :blk .{ timer.callback, timer.arg };
-            };
-            if (callback) |selected| {
+        dispatch_generation += 1;
+        empty_commits = 0;
+        mutex.unlock();
+        return true;
+    }
+}
+
+/// Move the pending stack into `ordered`, in arm order. Per node, one short
+/// guard reads the deadline and clears `queued`; the insert runs unguarded.
+fn drain() void {
+    var stack = blk: {
+        const cs = enter_critical_section();
+        defer cs.leave();
+        const head = pending;
+        pending = null;
+        break :blk head;
+    };
+    at_phase(.draining);
+    // Detached nodes stay queued, so no arm writes their links: reverse the
+    // stack to arm order without the guard.
+    var fifo: ?*Timer = null;
+    while (stack) |timer| {
+        stack = timer.pending_next;
+        timer.pending_next = fifo;
+        fifo = timer;
+    }
+    while (fifo) |timer| {
+        const next, const deadline = blk: {
+            const cs = enter_critical_section();
+            defer cs.leave();
+            visit_masked();
+            const next = timer.pending_next;
+            timer.pending_next = null;
+            timer.queued = false;
+            break :blk .{ next, timer.deadline };
+        };
+        fifo = next;
+        place(timer, if (deadline) |value| value.to_us() else null);
+    }
+}
+
+fn unplace(timer: *Timer) void {
+    switch (timer.place) {
+        .none => {},
+        .ordered => ordered.remove(&timer.order_link),
+        .deferred => deferred.remove(&timer.order_link),
+    }
+    timer.place = .none;
+}
+
+/// Insert by key after every equal key, or leave the node out for no deadline.
+fn place(timer: *Timer, key: ?u64) void {
+    unplace(timer);
+    timer.order_key = key orelse return;
+    timer.place = .ordered;
+    var it = ordered.last;
+    while (it) |link| : (it = link.prev) {
+        if (timer_from_link(link).order_key <= timer.order_key) {
+            ordered.insertAfter(link, &timer.order_link);
+            return;
+        }
+    }
+    ordered.prepend(&timer.order_link);
+}
+
+const Selection = enum { exit, dispatched, idle };
+
+/// Take the head of `ordered`, one short guard per step. Returns after one
+/// callback, at exit, or when the head is not due.
+fn select(comptime clock: fn () time.Absolute) Selection {
+    while (true) {
+        at_phase(.selecting);
+        const head = if (ordered.first) |link| timer_from_link(link) else null;
+        const Step = union(enum) {
+            exit,
+            idle,
+            stale: ?u64,
+            deferred,
+            claim: struct { CallbackFn, ?*anyopaque, ?u64 },
+        };
+        const step: Step = blk: {
+            const cs = enter_critical_section();
+            defer cs.leave();
+            if (exit_flag.load(.monotonic)) break :blk .exit;
+            const timer = head orelse break :blk .idle;
+            visit_masked();
+            const deadline = timer.deadline orelse break :blk .{ .stale = null };
+            if (deadline.to_us() != timer.order_key) break :blk .{ .stale = deadline.to_us() };
+            const now = clock();
+            if (deadline.to_us() > now.to_us()) break :blk .idle;
+            if (timer.dispatched_generation == dispatch_generation) break :blk .deferred;
+            advance(timer, deadline, now);
+            timer.dispatched_generation = dispatch_generation;
+            break :blk .{ .claim = .{ timer.callback, timer.arg, if (timer.deadline) |next| next.to_us() else null } };
+        };
+        switch (step) {
+            .exit => return .exit,
+            .idle => return .idle,
+            .stale => |key| place(head.?, key),
+            .deferred => {
+                const timer = head.?;
+                unplace(timer);
+                timer.place = .deferred;
+                deferred.append(&timer.order_link);
+            },
+            .claim => |claim| {
+                // Re-key a repeat, unlink a one-shot. The worker does not touch
+                // the claimed node after the unlock: `done` may free it.
+                place(head.?, claim[2]);
+                empty_commits = 0;
                 mutex.unlock();
                 {
                     const scope = callback_context.Scope.enter();
                     defer scope.leave();
-                    selected[0](selected[1]);
+                    claim[0](claim[1]);
                 }
                 mutex.lock();
-            }
+                return .dispatched;
+            },
         }
     }
-
-    // Retry one stale snapshot. Repeated reloads must let the worker
-    // block even if interrupts keep invalidating the collected deadlines.
-    for (0..2) |attempt| {
-        if (exit_flag.load(.monotonic)) return;
-        _ = signal.take_reload();
-        const next = collect_deadlines();
-        const cs = enter_critical_section();
-        defer cs.leave();
-        if (exit_flag.load(.monotonic)) return;
-        // Due work that has not run in this generation goes to a rescan
-        // first, whatever reloads arrived during the collection.
-        if (next.pending) |pending| if (pending <= clock().to_us()) return;
-        if (signal.take_reload()) {
-            if (attempt == 0) continue;
-            signal.sleep_one_tick();
-        } else if (!next.wait(signal, clock().to_us(), signal.now_ticks(), tick_hz)) {
-            return;
-        }
-        dispatch_generation += 1;
-        return;
-    }
-}
-
-fn collect_deadlines() Deadlines {
-    mutex.lock();
-    defer mutex.unlock();
-    var next: Deadlines = .{};
-    var it = registrations.first;
-    while (it) |node| : (it = node.next) {
-        const timer = timer_from_node(node);
-        const cs = enter_critical_section();
-        defer cs.leave();
-        if (timer.deadline) |deadline|
-            next.include(deadline.to_us(), timer.dispatched_generation == dispatch_generation);
-    }
-    return next;
 }
 
 fn timer_from_node(node: *std.SinglyLinkedList.Node) *Timer {
     return @alignCast(@fieldParentPtr("node", node));
+}
+
+fn timer_from_link(link: *std.DoublyLinkedList.Node) *Timer {
+    return @alignCast(@fieldParentPtr("order_link", link));
 }
 
 fn advance(timer: *Timer, deadline: time.Absolute, now: time.Absolute) void {
@@ -378,7 +554,7 @@ test "radio timers have no armed slot ceiling" {
     }
     var scheduler: TestScheduler = .{};
     TestScheduler.now = keys.len;
-    run_scan(TestScheduler.clock, &scheduler, 1000);
+    _ = run_pass(TestScheduler.clock, &scheduler, 1000);
     for (&keys) |*key| try std.testing.expectEqual(null, find(key).?.deadline);
 }
 
@@ -405,7 +581,7 @@ test "legacy millisecond and microsecond rearm replace the alarm before pending 
             attempted = true;
             TestScheduler.now = 60;
             var scheduler: TestScheduler = .{};
-            run_scan(TestScheduler.clock, &scheduler, 1000);
+            _ = run_pass(TestScheduler.clock, &scheduler, 1000);
         }
 
         fn dispatch_callback(_: ?*anyopaque) callconv(.c) void {
@@ -431,7 +607,7 @@ test "legacy millisecond and microsecond rearm replace the alarm before pending 
         try std.testing.expectEqual(1050, find(&key).?.deadline.?.to_us());
         TestScheduler.now = 1050;
         var scheduler: TestScheduler = .{};
-        run_scan(TestScheduler.clock, &scheduler, 1000);
+        _ = run_pass(TestScheduler.clock, &scheduler, 1000);
         try std.testing.expect(Interleave.selected);
     }
 }
@@ -562,7 +738,7 @@ test "a late repeat advances to the next period on its original phase" {
         try std.testing.expectEqual(interval, timer.deadline.?.to_us());
         TestScheduler.now = 27;
         var scheduler: TestScheduler = .{};
-        run_scan(TestScheduler.clock, &scheduler, 1000);
+        _ = run_pass(TestScheduler.clock, &scheduler, 1000);
         try std.testing.expectEqual(27 / interval * interval + interval, timer.deadline.?.to_us());
     }
 }
@@ -573,26 +749,27 @@ const TestScheduler = struct {
 
     sleeps: usize = 0,
     waits: usize = 0,
+    reload_takes: usize = 0,
     deadline: rtos.ResolvedTimeout = .never,
-    reload_checks: usize = 0,
-    continuous_reloads: bool = false,
+    /// Run with the worker blocked: inside the wait, or inside the one-tick sleep.
+    on_wait: ?*const fn () void = null,
+    on_sleep: ?*const fn () void = null,
+    /// End a wait at the start of its tick, as the scheduler would.
+    wake_at_deadline: bool = false,
 
     fn clock() time.Absolute {
         return .from_us(now);
     }
 
     pub fn take_reload(self: *@This()) bool {
-        if (self.continuous_reloads) {
-            self.reload_checks += 1;
-            // Model an ISR posting a reload after each collection starts.
-            return self.reload_checks % 2 == 0;
-        }
-        return test_reload and reload_semaphore.take_from_isr();
+        self.reload_takes += 1;
+        return reload_semaphore.take_from_isr();
     }
 
     pub fn sleep_one_tick(self: *@This()) void {
         self.sleeps += 1;
-        now += tick_us;
+        if (self.on_sleep) |hook| hook();
+        now = (now / tick_us + 1) * tick_us;
     }
 
     pub fn now_ticks(_: *@This()) u64 {
@@ -604,21 +781,45 @@ const TestScheduler = struct {
     }
 
     pub fn take_until(self: *@This(), deadline: rtos.ResolvedTimeout) rtos.TimeoutError!void {
-        // Model a pending reload: a semaphore take alone would not block.
         self.waits += 1;
         self.deadline = deadline;
+        if (self.on_wait) |hook| hook();
+        if (self.wake_at_deadline and deadline != .never)
+            now = @max(now, @backingInt(deadline) * tick_us);
     }
 };
 
-test "timer worker rescans when a deadline passes during the walk" {
-    const Callbacks = struct {
-        var count: usize = 0;
-        fn one_shot(_: ?*anyopaque) callconv(.c) void {
-            count += 1;
-        }
-    };
+const TestCount = struct {
+    var calls: usize = 0;
+    var sleeps_at_call: usize = 0;
+    var scheduler: ?*TestScheduler = null;
+
+    fn run(_: ?*anyopaque) callconv(.c) void {
+        calls += 1;
+        if (scheduler) |s| sleeps_at_call = s.sleeps;
+    }
+
+    fn reset() void {
+        calls = 0;
+        sleeps_at_call = 0;
+        scheduler = null;
+    }
+};
+
+fn noop_callback(_: ?*anyopaque) callconv(.c) void {}
+
+/// Return the worker globals that tests change to their idle values.
+fn reset_worker_for_test() void {
+    reload_semaphore = .init(0, 1);
+    test_phase_hook = null;
+    test_arm_clock = null;
+    exit_flag.store(false, .monotonic);
+    TestCount.reset();
+}
+
+test "timer worker dispatches a head that becomes due between selection and commit" {
     const SlowClock = struct {
-        // Each sample is later than the last, as if the walk took 600 us.
+        // Each sample is later than the last, as if each step took 600 us.
         fn clock() time.Absolute {
             const sample = TestScheduler.now;
             TestScheduler.now += 600;
@@ -627,24 +828,23 @@ test "timer worker rescans when a deadline passes during the walk" {
     };
     const gpa = std.testing.allocator;
     defer deinit(gpa);
+    defer reset_worker_for_test();
+    reset_worker_for_test();
     var key = std.mem.zeroes(c.ets_timer);
-    try setfn(gpa, &key, Callbacks.one_shot, null);
-    const timer = find(&key).?;
-    timer.deadline = .from_us(500);
+    try setfn(gpa, &key, TestCount.run, null);
+    TestScheduler.now = 0;
+    arm(&key, .from_us(500), false);
 
     var scheduler: TestScheduler = .{};
-    TestScheduler.now = 0;
-    Callbacks.count = 0;
-    run_scan(SlowClock.clock, &scheduler, 1000);
-    // The deadline passed during the walk, so the worker returns to scan
-    // again instead of blocking until a later tick.
-    try std.testing.expectEqual(@as(usize, 0), scheduler.waits);
-    try std.testing.expectEqual(@as(usize, 0), scheduler.sleeps);
-    run_scan(SlowClock.clock, &scheduler, 1000);
-    try std.testing.expectEqual(@as(usize, 1), Callbacks.count);
+    // Selection samples 0, the commit samples 600: the commit returns to
+    // selection, which dispatches before any wait.
+    try std.testing.expect(run_pass(SlowClock.clock, &scheduler, 1000));
+    try std.testing.expectEqual(1, TestCount.calls);
+    try std.testing.expectEqual(0, scheduler.sleeps);
+    try std.testing.expectEqual(rtos.ResolvedTimeout.never, scheduler.deadline);
 }
 
-test "timer worker rescans due one-shots and blocks between overdue repeats" {
+test "timer worker dispatches a one-shot due during a repeat and blocks between overdue repeats" {
     const Callbacks = struct {
         var count: usize = 0;
         fn slow_callback(_: ?*anyopaque) callconv(.c) void {
@@ -660,6 +860,7 @@ test "timer worker rescans due one-shots and blocks between overdue repeats" {
     for ([_]u64{ 0, Scheduler.tick_us }) |period| {
         const gpa = std.testing.allocator;
         defer deinit(gpa);
+        reset_worker_for_test();
         var repeat_key: c.ets_timer = std.mem.zeroes(c.ets_timer);
         var once_key: c.ets_timer = std.mem.zeroes(c.ets_timer);
         var scheduler: Scheduler = .{};
@@ -672,18 +873,14 @@ test "timer worker rescans due one-shots and blocks between overdue repeats" {
         arm(&once_key, .from_us(2 * Scheduler.tick_us), false);
 
         if (period == 0) {
-            run_scan(Scheduler.clock, &scheduler, 1_000_000 / Scheduler.tick_us);
+            try std.testing.expect(run_pass(Scheduler.clock, &scheduler, 1_000_000 / Scheduler.tick_us));
             try std.testing.expectEqual(1, @backingInt(scheduler.deadline));
             scheduler.waits = 0;
         }
         Scheduler.now = @max(period, 1);
-        run_scan(Scheduler.clock, &scheduler, 1_000_000 / Scheduler.tick_us);
-        // The one-shot became due during the repeat and must trigger a rescan.
-        try std.testing.expectEqual(1, Callbacks.count);
-        try std.testing.expectEqual(0, scheduler.sleeps);
-        try std.testing.expectEqual(0, scheduler.waits);
-
-        run_scan(Scheduler.clock, &scheduler, 1_000_000 / Scheduler.tick_us);
+        try std.testing.expect(run_pass(Scheduler.clock, &scheduler, 1_000_000 / Scheduler.tick_us));
+        // The one-shot became due during the repeat: it runs in the same
+        // pass, and the overdue repeat then waits one tick for the next generation.
         try std.testing.expectEqual(2, Callbacks.count);
         try std.testing.expectEqual(1, scheduler.sleeps);
         try std.testing.expectEqual(0, scheduler.waits);
@@ -716,6 +913,7 @@ fn check_repeat_after_one_shot(rearms: usize) !void {
     };
     const gpa = std.testing.allocator;
     defer deinit(gpa);
+    reset_worker_for_test();
     var callbacks: Callbacks = .{ .rearms_left = rearms };
     var repeat_key: c.ets_timer = std.mem.zeroes(c.ets_timer);
     try setfn(gpa, &repeat_key, Callbacks.repeat, &callbacks);
@@ -725,13 +923,13 @@ fn check_repeat_after_one_shot(rearms: usize) !void {
     var scheduler: TestScheduler = .{};
     TestScheduler.now = 0;
 
-    run_scan(TestScheduler.clock, &scheduler, 1_000_000 / TestScheduler.tick_us);
+    _ = run_pass(TestScheduler.clock, &scheduler, 1_000_000 / TestScheduler.tick_us);
     try std.testing.expectEqual(@as(?u64, 2 * TestScheduler.tick_us), callbacks.repeat_at);
     try std.testing.expectEqual(1, callbacks.one_shot_runs);
     try std.testing.expectEqual(@as(usize, @intFromBool(rearms > 0)), scheduler.sleeps);
 
     if (rearms > 0) {
-        run_scan(TestScheduler.clock, &scheduler, 1_000_000 / TestScheduler.tick_us);
+        _ = run_pass(TestScheduler.clock, &scheduler, 1_000_000 / TestScheduler.tick_us);
         try std.testing.expectEqual(@as(?u64, 5 * TestScheduler.tick_us), callbacks.repeat_at);
         try std.testing.expectEqual(2, callbacks.one_shot_runs);
         try std.testing.expectEqual(2, scheduler.sleeps);
@@ -747,7 +945,7 @@ test "timer worker dispatches repeats alongside a self-rearming one-shot" {
 }
 
 test "timer deadline rescan finds new due arms ahead of the fairness sleep" {
-    const Source = enum { behind_cursor, isr, prepend };
+    const Source = enum { task, isr, prepend };
     const Callbacks = struct {
         source: Source,
         target: c.ets_timer = std.mem.zeroes(c.ets_timer),
@@ -779,29 +977,23 @@ test "timer deadline rescan finds new due arms ahead of the fairness sleep" {
     const gpa = std.testing.allocator;
     for (std.enums.values(Source)) |source| {
         defer deinit(gpa);
+        reset_worker_for_test();
         var callbacks: Callbacks = .{ .source = source };
         var repeat_key = std.mem.zeroes(c.ets_timer);
         try setfn(gpa, &repeat_key, Callbacks.repeat, &callbacks);
         if (source != .prepend) try setfn(gpa, &callbacks.target, Callbacks.one_shot, &callbacks);
         arm(&repeat_key, .from_us(1), true);
-        reload_semaphore = .init(0, 1);
-        defer reload_semaphore = .init(0, 1);
-        test_reload = true;
-        defer test_reload = false;
         TestScheduler.now = 1;
         var scheduler: TestScheduler = .{};
 
-        run_scan(TestScheduler.clock, &scheduler, 1000);
+        // Arms made during a callback are drained and dispatched in the same
+        // wake, ahead of the fairness sleep for the overdue repeat.
+        _ = run_pass(TestScheduler.clock, &scheduler, 1000);
         try std.testing.expectEqual(1, callbacks.repeats);
-        try std.testing.expectEqual(0, callbacks.one_shots);
-        try std.testing.expectEqual(0, scheduler.sleeps);
-        try std.testing.expectEqual(0, scheduler.waits);
-
-        run_scan(TestScheduler.clock, &scheduler, 1000);
         try std.testing.expectEqual(1, callbacks.one_shots);
-        try std.testing.expectEqual(1, callbacks.repeats);
         try std.testing.expectEqual(1, scheduler.sleeps);
         try std.testing.expectEqual(0, scheduler.waits);
+        try std.testing.expectEqual(0, reload_semaphore.current_value);
     }
 }
 
@@ -819,32 +1011,24 @@ test "a three-timer immediate rearm cycle blocks after dispatching each timer on
     };
     const gpa = std.testing.allocator;
     defer deinit(gpa);
+    reset_worker_for_test();
     var first: OneShot = undefined;
     var second: OneShot = .{ .peer = &first.key };
     var third: OneShot = .{ .peer = &second.key };
     first = .{ .peer = &third.key };
-    // List order is A, B, C. Dispatch follows A to C to B to A.
+    // Dispatch follows A to C to B to A.
     try setfn(gpa, &third.key, OneShot.run, &third);
     try setfn(gpa, &second.key, OneShot.run, &second);
     try setfn(gpa, &first.key, OneShot.run, &first);
-    reload_semaphore = .init(0, 1);
-    defer reload_semaphore = .init(0, 1);
-    test_reload = true;
-    defer test_reload = false;
     arm(&first.key, .from_us(0), false);
     TestScheduler.now = 0;
 
     var scheduler: TestScheduler = .{};
     for (1..4) |pass| {
         const before = TestScheduler.now;
-        run_scan(TestScheduler.clock, &scheduler, 1000);
+        _ = run_pass(TestScheduler.clock, &scheduler, 1000);
         try std.testing.expectEqual(pass, first.calls);
         try std.testing.expectEqual(pass, third.calls);
-        try std.testing.expectEqual(pass - 1, second.calls);
-        try std.testing.expectEqual(before, TestScheduler.now);
-
-        run_scan(TestScheduler.clock, &scheduler, 1000);
-        try std.testing.expectEqual(pass, first.calls);
         try std.testing.expectEqual(pass, second.calls);
         try std.testing.expectEqual(pass, scheduler.sleeps);
         try std.testing.expectEqual(before + TestScheduler.tick_us, TestScheduler.now);
@@ -852,60 +1036,559 @@ test "a three-timer immediate rearm cycle blocks after dispatching each timer on
     try std.testing.expectEqual(0, scheduler.waits);
 }
 
-test "timer worker bounds consecutive deadline collection retries under ISR reloads" {
-    var scheduler: TestScheduler = .{ .continuous_reloads = true };
+test "timer worker sleeps once under an arm before every commit" {
+    const Storm = struct {
+        var key: c.ets_timer = std.mem.zeroes(c.ets_timer);
+        fn push(phase: TestPhase) void {
+            if (phase == .committing) arm(&key, .from_us(1_000_000), false);
+        }
+    };
+    const gpa = std.testing.allocator;
+    defer deinit(gpa);
+    defer reset_worker_for_test();
+    reset_worker_for_test();
+    Storm.key = std.mem.zeroes(c.ets_timer);
+    try setfn(gpa, &Storm.key, noop_callback, null);
+    test_phase_hook = Storm.push;
+    var scheduler: TestScheduler = .{};
     TestScheduler.now = 0;
-    run_scan(TestScheduler.clock, &scheduler, 1000);
-    try std.testing.expectEqual(4, scheduler.reload_checks);
+    try std.testing.expect(run_pass(TestScheduler.clock, &scheduler, 1000));
+    try std.testing.expectEqual(0, scheduler.reload_takes);
     try std.testing.expectEqual(1, scheduler.sleeps);
     try std.testing.expectEqual(0, scheduler.waits);
     try std.testing.expectEqual(TestScheduler.tick_us, TestScheduler.now);
 }
 
-test "timer worker claims a due one-shot behind its cursor before reload retries" {
-    const Timers = struct {
-        var one_shot: c.ets_timer = std.mem.zeroes(c.ets_timer);
-        var repeat: c.ets_timer = std.mem.zeroes(c.ets_timer);
-        var one_shot_calls: usize = 0;
-        var repeat_calls: usize = 0;
-
-        fn fire_one_shot(_: ?*anyopaque) callconv(.c) void {
-            one_shot_calls += 1;
-        }
-
-        fn fire_repeat(_: ?*anyopaque) callconv(.c) void {
-            repeat_calls += 1;
-            // Arm a timer the walk has already passed.
-            arm(&one_shot, .from_us(0), false);
+test "an arm storm dispatches every drained due node before its one sleep" {
+    const Storm = struct {
+        var key: c.ets_timer = std.mem.zeroes(c.ets_timer);
+        fn push(phase: TestPhase) void {
+            if (phase == .committing) arm(&key, .from_us(1_000_000), false);
         }
     };
     const gpa = std.testing.allocator;
     defer deinit(gpa);
-    Timers.one_shot = std.mem.zeroes(c.ets_timer);
-    Timers.repeat = std.mem.zeroes(c.ets_timer);
-    Timers.one_shot_calls = 0;
-    Timers.repeat_calls = 0;
-    // Registration prepends: the list order is one_shot, then repeat.
-    try setfn(gpa, &Timers.repeat, Timers.fire_repeat, null);
-    try setfn(gpa, &Timers.one_shot, Timers.fire_one_shot, null);
+    defer reset_worker_for_test();
+    reset_worker_for_test();
+    Storm.key = std.mem.zeroes(c.ets_timer);
+    try setfn(gpa, &Storm.key, noop_callback, null);
+    var keys: [3]c.ets_timer = @splat(std.mem.zeroes(c.ets_timer));
+    var scheduler: TestScheduler = .{};
+    TestCount.scheduler = &scheduler;
+    for (&keys) |*key| {
+        try setfn(gpa, key, TestCount.run, null);
+        arm(key, .from_us(0), false);
+    }
+    test_phase_hook = Storm.push;
     TestScheduler.now = 0;
-    // Due at the first scan; after it the repeat is due again one period later.
-    arm(&Timers.repeat, .from_us(1), true);
-    TestScheduler.now = 5;
+    const generation_before = dispatch_generation;
+    try std.testing.expect(run_pass(TestScheduler.clock, &scheduler, 1000));
+    try std.testing.expectEqual(3, TestCount.calls);
+    try std.testing.expectEqual(0, TestCount.sleeps_at_call);
+    try std.testing.expectEqual(1, scheduler.sleeps);
+    try std.testing.expectEqual(generation_before + 1, dispatch_generation);
+    for (&keys) |*key| try std.testing.expectEqual(generation_before, find(key).?.dispatched_generation);
+}
 
-    // An ISR posts reloads during both deadline collections.
-    var scheduler: TestScheduler = .{ .continuous_reloads = true };
-    run_scan(TestScheduler.clock, &scheduler, 1000);
-    try std.testing.expectEqual(1, Timers.repeat_calls);
-    try std.testing.expectEqual(0, Timers.one_shot_calls);
+test "timer worker exits at the commit when exit is set after selection" {
+    const Exit = struct {
+        fn request(phase: TestPhase) void {
+            if (phase == .committing) exit_flag.store(true, .monotonic);
+        }
+    };
+    const gpa = std.testing.allocator;
+    defer deinit(gpa);
+    defer reset_worker_for_test();
+    reset_worker_for_test();
+    var key = std.mem.zeroes(c.ets_timer);
+    try setfn(gpa, &key, TestCount.run, null);
+    TestScheduler.now = 0;
+    arm(&key, .from_us(5000), false);
+    test_phase_hook = Exit.request;
+    var scheduler: TestScheduler = .{};
+    try std.testing.expect(!run_pass(TestScheduler.clock, &scheduler, 1000));
+    try std.testing.expectEqual(0, scheduler.waits);
     try std.testing.expectEqual(0, scheduler.sleeps);
+    try std.testing.expectEqual(0, TestCount.calls);
+    try std.testing.expect(!worker_waiting);
+}
 
-    // The rescan keeps the generation: the one-shot runs before the
-    // overdue repeat can run a second time, although it is due again.
-    TestScheduler.now = 6;
-    run_scan(TestScheduler.clock, &scheduler, 1000);
-    try std.testing.expectEqual(1, Timers.one_shot_calls);
-    try std.testing.expectEqual(1, Timers.repeat_calls);
+test "a head due at a second non-empty commit dispatches without a sleep" {
+    const Storm = struct {
+        var key: c.ets_timer = std.mem.zeroes(c.ets_timer);
+        var commits: usize = 0;
+        var empty_at_second: u1 = 0;
+        fn push(phase: TestPhase) void {
+            if (phase != .committing) return;
+            commits += 1;
+            arm(&key, .from_us(1_000_000), false);
+            if (commits == 2) {
+                empty_at_second = empty_commits;
+                // The head's key passes between selection and this commit.
+                TestScheduler.now = 600;
+            }
+        }
+    };
+    const gpa = std.testing.allocator;
+    defer deinit(gpa);
+    defer reset_worker_for_test();
+    reset_worker_for_test();
+    Storm.key = std.mem.zeroes(c.ets_timer);
+    Storm.commits = 0;
+    try setfn(gpa, &Storm.key, noop_callback, null);
+    var key = std.mem.zeroes(c.ets_timer);
+    try setfn(gpa, &key, TestCount.run, null);
+    TestScheduler.now = 0;
+    arm(&key, .from_us(500), false);
+    var scheduler: TestScheduler = .{};
+    TestCount.scheduler = &scheduler;
+    test_phase_hook = Storm.push;
+    try std.testing.expect(run_pass(TestScheduler.clock, &scheduler, 1000));
+    try std.testing.expectEqual(1, Storm.empty_at_second);
+    try std.testing.expectEqual(1, TestCount.calls);
+    try std.testing.expectEqual(0, TestCount.sleeps_at_call);
+}
+
+test "an arm in the committed tick gives nothing and dispatches at that tick" {
+    const Late = struct {
+        var key: c.ets_timer = std.mem.zeroes(c.ets_timer);
+        var value: u32 = 99;
+        var waiting = false;
+        fn arm_inside() void {
+            // Committed key 5100 at n0 = 100: W = 5, floor 4100.
+            arm(&key, .from_us(4500), false);
+            value = reload_semaphore.current_value;
+            waiting = worker_waiting;
+        }
+    };
+    const gpa = std.testing.allocator;
+    defer deinit(gpa);
+    defer reset_worker_for_test();
+    reset_worker_for_test();
+    test_arm_clock = TestScheduler.clock;
+    var head = std.mem.zeroes(c.ets_timer);
+    Late.key = std.mem.zeroes(c.ets_timer);
+    try setfn(gpa, &head, noop_callback, null);
+    try setfn(gpa, &Late.key, TestCount.run, null);
+    TestScheduler.now = 100;
+    arm(&head, .from_us(5000), false);
+    var scheduler: TestScheduler = .{ .on_wait = Late.arm_inside, .wake_at_deadline = true };
+    try std.testing.expect(run_pass(TestScheduler.clock, &scheduler, 1000));
+    try std.testing.expectEqual(5, @backingInt(scheduler.deadline));
+    try std.testing.expectEqual(4100, committed_floor_us);
+    try std.testing.expectEqual(0, Late.value);
+    try std.testing.expect(Late.waiting);
+    // Served at tick W (5000 us), before the head's own key.
+    scheduler.on_wait = null;
+    scheduler.wake_at_deadline = false;
+    try std.testing.expect(run_pass(TestScheduler.clock, &scheduler, 1000));
+    try std.testing.expectEqual(1, TestCount.calls);
+    try std.testing.expectEqual(5000, TestScheduler.now);
+}
+
+test "an arm ahead of the committed tick gives once and a second arm gives nothing" {
+    const Early = struct {
+        var first: c.ets_timer = std.mem.zeroes(c.ets_timer);
+        var second: c.ets_timer = std.mem.zeroes(c.ets_timer);
+        var after_first: u32 = 99;
+        var waiting_after_first = true;
+        var after_second: u32 = 99;
+        fn arm_inside() void {
+            arm(&first, .from_us(1000), false);
+            after_first = reload_semaphore.current_value;
+            waiting_after_first = worker_waiting;
+            arm(&second, .from_us(500), false);
+            after_second = reload_semaphore.current_value;
+        }
+    };
+    const gpa = std.testing.allocator;
+    defer deinit(gpa);
+    defer reset_worker_for_test();
+    reset_worker_for_test();
+    test_arm_clock = TestScheduler.clock;
+    var head = std.mem.zeroes(c.ets_timer);
+    Early.first = std.mem.zeroes(c.ets_timer);
+    Early.second = std.mem.zeroes(c.ets_timer);
+    try setfn(gpa, &head, noop_callback, null);
+    try setfn(gpa, &Early.first, noop_callback, null);
+    try setfn(gpa, &Early.second, noop_callback, null);
+    TestScheduler.now = 100;
+    arm(&head, .from_us(5000), false);
+    var scheduler: TestScheduler = .{ .on_wait = Early.arm_inside };
+    try std.testing.expect(run_pass(TestScheduler.clock, &scheduler, 1000));
+    try std.testing.expectEqual(1, Early.after_first);
+    try std.testing.expect(!Early.waiting_after_first);
+    try std.testing.expectEqual(1, Early.after_second);
+    // The next commit takes the stale give before it blocks again.
+    scheduler.on_wait = null;
+    try std.testing.expect(run_pass(TestScheduler.clock, &scheduler, 1000));
+    try std.testing.expectEqual(0, reload_semaphore.current_value);
+}
+
+test "a due arm wakes a worker whose committed head is overdue" {
+    const Due = struct {
+        var key: c.ets_timer = std.mem.zeroes(c.ets_timer);
+        var value: u32 = 99;
+        fn arm_inside() void {
+            // The committed head (5100) is already overdue.
+            TestScheduler.now = 6000;
+            arm(&key, .from_us(0), false);
+            value = reload_semaphore.current_value;
+        }
+    };
+    const gpa = std.testing.allocator;
+    defer deinit(gpa);
+    defer reset_worker_for_test();
+    reset_worker_for_test();
+    test_arm_clock = TestScheduler.clock;
+    var head = std.mem.zeroes(c.ets_timer);
+    Due.key = std.mem.zeroes(c.ets_timer);
+    try setfn(gpa, &head, noop_callback, null);
+    try setfn(gpa, &Due.key, noop_callback, null);
+    TestScheduler.now = 100;
+    arm(&head, .from_us(5000), false);
+    var scheduler: TestScheduler = .{ .on_wait = Due.arm_inside };
+    try std.testing.expect(run_pass(TestScheduler.clock, &scheduler, 1000));
+    try std.testing.expectEqual(1, Due.value);
+}
+
+test "arms while the worker drains, selects or runs a callback never give" {
+    const Running = struct {
+        var keys: [4]c.ets_timer = @splat(std.mem.zeroes(c.ets_timer));
+        var armed: [4]bool = @splat(false);
+        var gave = false;
+        fn arm_once(i: usize) void {
+            if (armed[i]) return;
+            armed[i] = true;
+            arm(&keys[i], .from_us(0), false);
+            if (reload_semaphore.current_value != 0 or worker_waiting) gave = true;
+        }
+        fn at(phase: TestPhase) void {
+            arm_once(@backingInt(phase));
+        }
+        fn callback(_: ?*anyopaque) callconv(.c) void {
+            TestCount.calls += 1;
+            arm_once(3);
+        }
+    };
+    const gpa = std.testing.allocator;
+    defer deinit(gpa);
+    defer reset_worker_for_test();
+    reset_worker_for_test();
+    Running.keys = @splat(std.mem.zeroes(c.ets_timer));
+    Running.armed = @splat(false);
+    Running.gave = false;
+    // Phases draining, selecting and committing arm keys 0-2; the callback arms key 3.
+    for (Running.keys[0..3]) |*key| try setfn(gpa, key, TestCount.run, null);
+    try setfn(gpa, &Running.keys[3], TestCount.run, null);
+    var trigger = std.mem.zeroes(c.ets_timer);
+    try setfn(gpa, &trigger, Running.callback, null);
+    // A committed wait from an earlier pass must not leak into these phases.
+    worker_waiting = false;
+    committed_floor_us = std.math.maxInt(u64);
+    TestScheduler.now = 0;
+    arm(&trigger, .from_us(0), false);
+    test_phase_hook = Running.at;
+    var scheduler: TestScheduler = .{};
+    try std.testing.expect(run_pass(TestScheduler.clock, &scheduler, 1000));
+    try std.testing.expect(!Running.gave);
+    try std.testing.expectEqual(0, reload_semaphore.current_value);
+    // Every arm is drained and dispatched in the same wake.
+    try std.testing.expectEqual(5, TestCount.calls);
+}
+
+test "an arm during the fairness sleep gives nothing and dispatches after the tick" {
+    const Sleeping = struct {
+        var key: c.ets_timer = std.mem.zeroes(c.ets_timer);
+        var self_key: c.ets_timer = std.mem.zeroes(c.ets_timer);
+        var value: u32 = 99;
+        fn arm_inside() void {
+            arm(&key, .from_us(0), false);
+            value = reload_semaphore.current_value;
+        }
+        fn rearm(_: ?*anyopaque) callconv(.c) void {
+            arm(&self_key, .from_us(0), false);
+        }
+    };
+    const gpa = std.testing.allocator;
+    defer deinit(gpa);
+    defer reset_worker_for_test();
+    reset_worker_for_test();
+    Sleeping.key = std.mem.zeroes(c.ets_timer);
+    Sleeping.self_key = std.mem.zeroes(c.ets_timer);
+    try setfn(gpa, &Sleeping.self_key, Sleeping.rearm, null);
+    try setfn(gpa, &Sleeping.key, TestCount.run, null);
+    TestScheduler.now = 0;
+    arm(&Sleeping.self_key, .from_us(0), false);
+    var scheduler: TestScheduler = .{ .on_sleep = Sleeping.arm_inside };
+    try std.testing.expect(run_pass(TestScheduler.clock, &scheduler, 1000));
+    try std.testing.expectEqual(1, scheduler.sleeps);
+    try std.testing.expectEqual(0, Sleeping.value);
+    try std.testing.expectEqual(0, TestCount.calls);
+    scheduler.on_sleep = null;
+    try std.testing.expect(run_pass(TestScheduler.clock, &scheduler, 1000));
+    try std.testing.expectEqual(1, TestCount.calls);
+}
+
+test "a self-rearming immediate one-shot dispatches once per generation" {
+    const SelfArm = struct {
+        var key: c.ets_timer = std.mem.zeroes(c.ets_timer);
+        var calls: usize = 0;
+        fn run(_: ?*anyopaque) callconv(.c) void {
+            calls += 1;
+            arm(&key, .from_us(0), false);
+        }
+    };
+    const gpa = std.testing.allocator;
+    defer deinit(gpa);
+    defer reset_worker_for_test();
+    reset_worker_for_test();
+    SelfArm.key = std.mem.zeroes(c.ets_timer);
+    SelfArm.calls = 0;
+    try setfn(gpa, &SelfArm.key, SelfArm.run, null);
+    TestScheduler.now = 0;
+    arm(&SelfArm.key, .from_us(0), false);
+    var scheduler: TestScheduler = .{};
+    for (1..4) |pass| {
+        const generation_before = dispatch_generation;
+        try std.testing.expect(run_pass(TestScheduler.clock, &scheduler, 1000));
+        try std.testing.expectEqual(pass, SelfArm.calls);
+        try std.testing.expectEqual(pass, scheduler.sleeps);
+        try std.testing.expectEqual(generation_before + 1, dispatch_generation);
+    }
+    try std.testing.expectEqual(0, scheduler.waits);
+}
+
+test "disarming the committed head costs one early wake and no dispatch" {
+    const Disarm = struct {
+        var head: c.ets_timer = std.mem.zeroes(c.ets_timer);
+        fn inside() void {
+            disarm(&head);
+        }
+    };
+    const gpa = std.testing.allocator;
+    defer deinit(gpa);
+    defer reset_worker_for_test();
+    reset_worker_for_test();
+    test_arm_clock = TestScheduler.clock;
+    Disarm.head = std.mem.zeroes(c.ets_timer);
+    try setfn(gpa, &Disarm.head, TestCount.run, null);
+    TestScheduler.now = 0;
+    arm(&Disarm.head, .from_us(5000), false);
+    var scheduler: TestScheduler = .{ .on_wait = Disarm.inside, .wake_at_deadline = true };
+    try std.testing.expect(run_pass(TestScheduler.clock, &scheduler, 1000));
+    try std.testing.expectEqual(0, reload_semaphore.current_value);
+    scheduler.on_wait = null;
+    // The early wake drops the stale entry and waits with no deadline.
+    try std.testing.expect(run_pass(TestScheduler.clock, &scheduler, 1000));
+    try std.testing.expectEqual(0, TestCount.calls);
+    try std.testing.expectEqual(2, scheduler.waits);
+    try std.testing.expectEqual(rtos.ResolvedTimeout.never, scheduler.deadline);
+    try std.testing.expect(ordered.first == null);
+}
+
+test "a later rearm of the committed head gives nothing and costs one early wake" {
+    const Rearm = struct {
+        var head: c.ets_timer = std.mem.zeroes(c.ets_timer);
+        var value: u32 = 99;
+        fn inside() void {
+            arm(&head, .from_us(9000), false);
+            value = reload_semaphore.current_value;
+        }
+    };
+    const gpa = std.testing.allocator;
+    defer deinit(gpa);
+    defer reset_worker_for_test();
+    reset_worker_for_test();
+    test_arm_clock = TestScheduler.clock;
+    Rearm.head = std.mem.zeroes(c.ets_timer);
+    try setfn(gpa, &Rearm.head, TestCount.run, null);
+    TestScheduler.now = 0;
+    arm(&Rearm.head, .from_us(5000), false);
+    var scheduler: TestScheduler = .{ .on_wait = Rearm.inside, .wake_at_deadline = true };
+    try std.testing.expect(run_pass(TestScheduler.clock, &scheduler, 1000));
+    try std.testing.expectEqual(0, Rearm.value);
+    scheduler.on_wait = null;
+    try std.testing.expect(run_pass(TestScheduler.clock, &scheduler, 1000));
+    try std.testing.expectEqual(0, TestCount.calls);
+    try std.testing.expectEqual(9, @backingInt(scheduler.deadline));
+    try std.testing.expect(run_pass(TestScheduler.clock, &scheduler, 1000));
+    try std.testing.expectEqual(1, TestCount.calls);
+}
+
+test "setfn and done run while the worker waits or sleeps, without a give" {
+    const Lifecycle = struct {
+        var existing: c.ets_timer = std.mem.zeroes(c.ets_timer);
+        var fresh: c.ets_timer = std.mem.zeroes(c.ets_timer);
+        var removed: c.ets_timer = std.mem.zeroes(c.ets_timer);
+        var gave = false;
+        var waiting = false;
+        fn inside() void {
+            const waiting_before = worker_waiting;
+            setfn(std.testing.allocator, &existing, noop_callback, null) catch unreachable;
+            setfn(std.testing.allocator, &fresh, noop_callback, null) catch unreachable;
+            done(std.testing.allocator, &removed);
+            if (reload_semaphore.current_value != 0) gave = true;
+            waiting = waiting_before and worker_waiting;
+        }
+    };
+    const gpa = std.testing.allocator;
+    for ([_]bool{ false, true }) |sleeping| {
+        defer deinit(gpa);
+        defer reset_worker_for_test();
+        reset_worker_for_test();
+        Lifecycle.existing = std.mem.zeroes(c.ets_timer);
+        Lifecycle.fresh = std.mem.zeroes(c.ets_timer);
+        Lifecycle.removed = std.mem.zeroes(c.ets_timer);
+        Lifecycle.gave = false;
+        test_arm_clock = TestScheduler.clock;
+        try setfn(gpa, &Lifecycle.existing, TestCount.run, null);
+        try setfn(gpa, &Lifecycle.removed, TestCount.run, null);
+        TestScheduler.now = 0;
+        arm(&Lifecycle.existing, .from_us(5000), false);
+        // `removed` is queued on the pending stack when `done` runs.
+        var self_key = std.mem.zeroes(c.ets_timer);
+        const SelfArm = struct {
+            var key: *c.ets_timer = undefined;
+            fn run(_: ?*anyopaque) callconv(.c) void {
+                arm(key, .from_us(0), false);
+            }
+        };
+        SelfArm.key = &self_key;
+        try setfn(gpa, &self_key, SelfArm.run, null);
+        var scheduler: TestScheduler = .{};
+        if (sleeping) {
+            arm(&self_key, .from_us(0), false);
+            scheduler.on_sleep = Lifecycle.inside;
+        } else {
+            arm(&Lifecycle.removed, .from_us(7000), false);
+            scheduler.on_wait = Lifecycle.inside;
+        }
+        try std.testing.expect(run_pass(TestScheduler.clock, &scheduler, 1000));
+        try std.testing.expectEqual(@as(usize, @intFromBool(sleeping)), scheduler.sleeps);
+        try std.testing.expect(!Lifecycle.gave);
+        try std.testing.expectEqual(!sleeping, Lifecycle.waiting);
+        try std.testing.expectEqual(null, find(&Lifecycle.removed));
+        try std.testing.expectEqual(null, find(&Lifecycle.existing).?.deadline);
+        try std.testing.expect(find(&Lifecycle.fresh) != null);
+        scheduler.on_wait = null;
+        scheduler.on_sleep = null;
+        disarm(&self_key);
+        try std.testing.expect(run_pass(TestScheduler.clock, &scheduler, 1000));
+        try std.testing.expectEqual(0, TestCount.calls);
+        done(gpa, &Lifecycle.fresh);
+    }
+}
+
+test "done takes a queued node off the pending stack before the free" {
+    const gpa = std.testing.allocator;
+    defer deinit(gpa);
+    defer reset_worker_for_test();
+    reset_worker_for_test();
+    var key = std.mem.zeroes(c.ets_timer);
+    try setfn(gpa, &key, TestCount.run, null);
+    arm(&key, .from_us(0), false);
+    try std.testing.expect(pending != null);
+    done(gpa, &key);
+    try std.testing.expectEqual(null, pending);
+    try std.testing.expect(ordered.first == null);
+    var scheduler: TestScheduler = .{};
+    try std.testing.expect(run_pass(TestScheduler.clock, &scheduler, 1000));
+    try std.testing.expectEqual(0, TestCount.calls);
+}
+
+test "done on a deferred node during another node's callback" {
+    const Deferred = struct {
+        var self_key: c.ets_timer = std.mem.zeroes(c.ets_timer);
+        var placed: Place = .none;
+        fn rearm(_: ?*anyopaque) callconv(.c) void {
+            arm(&self_key, .from_us(0), false);
+        }
+        fn remove(_: ?*anyopaque) callconv(.c) void {
+            placed = find(&self_key).?.place;
+            done(std.testing.allocator, &self_key);
+        }
+    };
+    const gpa = std.testing.allocator;
+    defer deinit(gpa);
+    defer reset_worker_for_test();
+    reset_worker_for_test();
+    Deferred.self_key = std.mem.zeroes(c.ets_timer);
+    try setfn(gpa, &Deferred.self_key, Deferred.rearm, null);
+    var remover = std.mem.zeroes(c.ets_timer);
+    try setfn(gpa, &remover, Deferred.remove, null);
+    TestScheduler.now = 0;
+    arm(&Deferred.self_key, .from_us(0), false);
+    // Due after the self-rearming node has gone to `deferred`.
+    TestScheduler.now = 1;
+    test_arm_clock = TestScheduler.clock;
+    arm(&remover, .from_us(0), false);
+    test_arm_clock = null;
+    var scheduler: TestScheduler = .{};
+    try std.testing.expect(run_pass(TestScheduler.clock, &scheduler, 1000));
+    try std.testing.expectEqual(Place.deferred, Deferred.placed);
+    try std.testing.expect(deferred.first == null);
+    try std.testing.expectEqual(0, scheduler.sleeps);
+    try std.testing.expectEqual(null, find(&Deferred.self_key));
+}
+
+test "masked work per timer operation does not grow with registrations" {
+    const gpa = std.testing.allocator;
+    const Costs = struct { arm: usize, disarm: usize, drain_step: usize, pass: usize };
+    var reference: ?Costs = null;
+    for ([_]usize{ 1, 8, 64 }) |count| {
+        for ([_]enum { none, half, all }{ .none, .half, .all }) |armed| {
+            defer deinit(gpa);
+            defer reset_worker_for_test();
+            reset_worker_for_test();
+            const keys = try gpa.alloc(c.ets_timer, count + 1);
+            defer gpa.free(keys);
+            @memset(keys, std.mem.zeroes(c.ets_timer));
+            for (keys) |*key| try setfn(gpa, key, TestCount.run, null);
+            const armed_count = switch (armed) {
+                .none => 0,
+                .half => count / 2,
+                .all => count,
+            };
+            TestScheduler.now = 0;
+            for (keys[0..armed_count], 0..) |*key, i| arm(key, .from_us(1_000_000 + i), false);
+            var scheduler: TestScheduler = .{};
+            mutex.lock();
+            drain();
+            mutex.unlock();
+
+            const probe = &keys[count];
+            // The masked part of arm touches only the armed node.
+            const snapshot = try gpa.alloc(Timer, count);
+            defer gpa.free(snapshot);
+            for (keys[0..count], snapshot) |*key, *copy| @memcpy(std.mem.asBytes(copy), std.mem.asBytes(find(key).?));
+            var before = test_masked_visits;
+            arm(probe, .from_us(500_000), false);
+            const arm_cost = test_masked_visits - before;
+            for (keys[0..count], snapshot) |*key, copy|
+                try std.testing.expect(std.mem.eql(u8, std.mem.asBytes(find(key).?), std.mem.asBytes(&copy)));
+
+            before = test_masked_visits;
+            mutex.lock();
+            drain();
+            mutex.unlock();
+            const drain_cost = test_masked_visits - before;
+
+            before = test_masked_visits;
+            disarm(probe);
+            const disarm_cost = test_masked_visits - before;
+
+            // One pass: one drained node, one selection step, the commit.
+            arm(probe, .from_us(400_000), false);
+            before = test_masked_visits;
+            try std.testing.expect(run_pass(TestScheduler.clock, &scheduler, 1000));
+            const pass_cost = test_masked_visits - before;
+
+            const costs: Costs = .{ .arm = arm_cost, .disarm = disarm_cost, .drain_step = drain_cost, .pass = pass_cost };
+            if (reference) |expected| try std.testing.expectEqual(expected, costs) else reference = costs;
+            try std.testing.expectEqual(0, TestCount.calls);
+        }
+    }
 }
 
 test "timer worker stops between callbacks when exit is requested" {
@@ -927,13 +1610,14 @@ test "timer worker stops between callbacks when exit is requested" {
     var later_key: c.ets_timer = std.mem.zeroes(c.ets_timer);
     var exit_key: c.ets_timer = std.mem.zeroes(c.ets_timer);
     try setfn(gpa, &later_key, Callbacks.record, &later_ran);
-    arm(&later_key, .from_us(0), false);
     try setfn(gpa, &exit_key, Callbacks.request_exit, null);
+    // Equal deadlines dispatch in arm order.
     arm(&exit_key, .from_us(0), false);
+    arm(&later_key, .from_us(0), false);
     var scheduler: TestScheduler = .{};
     TestScheduler.now = 0;
 
-    run_scan(TestScheduler.clock, &scheduler, 1_000_000 / TestScheduler.tick_us);
+    try std.testing.expect(!run_pass(TestScheduler.clock, &scheduler, 1_000_000 / TestScheduler.tick_us));
     try std.testing.expect(exit_flag.load(.monotonic));
     try std.testing.expect(!later_ran);
     try std.testing.expectEqual(0, scheduler.sleeps);
@@ -958,8 +1642,10 @@ test "timer arm defers its reload wake while the caller masks interrupts" {
     defer reload_semaphore = .init(0, 1);
     rtos.make_ready(&worker, &hptw);
     rtos.TestScheduler.park(&reload_semaphore.wait_queue, &waiter);
-    test_reload = true;
-    defer test_reload = false;
+    // The worker waits on a committed tick that begins after this deadline.
+    worker_waiting = true;
+    committed_floor_us = std.math.maxInt(u64);
+    defer worker_waiting = false;
     defer rtos.TestScheduler.switch_pending = false;
 
     const outer = enter_critical_section();
@@ -968,6 +1654,7 @@ test "timer arm defers its reload wake while the caller masks interrupts" {
     try std.testing.expectEqual(&caller, rtos.get_current_task());
     try std.testing.expectEqual(.ready, worker.state);
     try std.testing.expect(rtos.TestScheduler.switch_pending);
+    try std.testing.expect(!worker_waiting);
 }
 
 test "timer walk survives a callback deleting itself and the next registration" {
@@ -998,11 +1685,12 @@ test "timer walk survives a callback deleting itself and the next registration" 
     try setfn(gpa, &last, Callbacks.record, &callbacks);
     try setfn(gpa, &callbacks.next, Callbacks.unexpected, null);
     try setfn(gpa, &callbacks.first, Callbacks.remove, &callbacks);
-    for ([_]*c.ets_timer{ &last, &callbacks.next, &callbacks.first }) |key|
+    // Equal deadlines dispatch in arm order.
+    for ([_]*c.ets_timer{ &callbacks.first, &callbacks.next, &last }) |key|
         arm(key, .from_us(0), false);
     TestScheduler.now = 0;
     var scheduler: TestScheduler = .{};
-    run_scan(TestScheduler.clock, &scheduler, 1000);
+    _ = run_pass(TestScheduler.clock, &scheduler, 1000);
     try std.testing.expect(callbacks.ran);
     try std.testing.expectEqual(null, find(&callbacks.first));
     try std.testing.expectEqual(null, find(&callbacks.next));
@@ -1019,4 +1707,24 @@ test "timer worker cannot release its own final reference" {
 // in the foreground. Keep the stock worker priority for legacy images.
 pub fn prioritize_phy_worker() void {
     rtos.reserve_phy_priority(timer_task.?);
+}
+
+inline fn detach_timers() std.SinglyLinkedList {
+    // Invalidate ISR lookups before freeing nodes. Blob keys may
+    // have been reclaimed by their owners already.
+    {
+        const cs = enter_critical_section();
+        defer cs.leave();
+        generation += 1;
+        // An arm after exit may have pushed a node that is freed next.
+        pending = null;
+        worker_waiting = false;
+        committed_floor_us = std.math.maxInt(u64);
+    }
+    ordered = .{};
+    deferred = .{};
+    empty_commits = 0;
+    const retired = registrations;
+    registrations = .{};
+    return retired;
 }

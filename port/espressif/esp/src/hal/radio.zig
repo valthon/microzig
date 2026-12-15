@@ -322,6 +322,7 @@ test {
     _ = @import("radio/coex.zig");
     _ = @import("radio/coex_abi.zig");
     _ = @import("radio/coex_timer_wait.zig");
+    _ = @import("radio/tlsf.zig");
     _ = @import("radio/phy_modems.zig");
     _ = @import("radio/radios.zig");
     _ = @import("radio/shared_clocks.zig");
@@ -378,6 +379,8 @@ test "coexistence radio allocations come from the shared heap and survive releas
     const before_release = host_test_heap.heap.heap.free_heap();
     try deinit();
     try std.testing.expect(refcount.load(.monotonic) == 0 and host_test_heap.heap.heap.free_heap() >= before_release + 4096 + @sizeOf(timer.Timer));
+    // No shared-heap caller asks for more than the TLSF granule's 8-byte alignment.
+    try std.testing.expectEqual(@as(usize, 0), host_test_heap.heap.heap.over_aligned_requests);
 }
 
 // Runs with the process heap detached whatever the test order, and restores it.

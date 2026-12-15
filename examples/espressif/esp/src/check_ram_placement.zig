@@ -406,6 +406,13 @@ fn read_array(arena: std.mem.Allocator, comptime T: type, bytes: []const u8, shd
 }
 
 fn find_object(image: Image, comptime prefix: []const u8, comptime suffix: []const u8) !Symbol {
+    return try find_optional_object(image, prefix, suffix) orelse {
+        std.log.err("missing table {s}*{s}", .{ prefix, suffix });
+        return error.MissingTable;
+    };
+}
+
+fn find_optional_object(image: Image, comptime prefix: []const u8, comptime suffix: []const u8) !?Symbol {
     var found: ?Symbol = null;
     for (image.symbols) |object| {
         if (object.function) continue;
@@ -413,10 +420,7 @@ fn find_object(image: Image, comptime prefix: []const u8, comptime suffix: []con
         if (found != null) return error.DuplicateTable;
         found = object;
     }
-    return found orelse {
-        std.log.err("missing table {s}*{s}", .{ prefix, suffix });
-        return error.MissingTable;
-    };
+    return found;
 }
 
 /// A function that starts at `addr` whose name, or one of its aliases', satisfies `predicate`.
@@ -460,15 +464,26 @@ const Exit = struct {
     }
 };
 
+const allocator_vtable_size = 4 * 4;
+
+fn require_ram_table(image: Image, table: Symbol) !void {
+    const section = image.section_at(table.addr) orelse return error.UnknownRootSection;
+    if (!ram_section(section) or section.code or image.read(table.addr, table.size) == null) {
+        std.log.err("vendor table {s} is outside readable RAM data at 0x{x}", .{ table.name, table.addr });
+        return error.UnknownRootSection;
+    }
+}
+
 fn add_ble_roots(arena: std.mem.Allocator, image: Image, roots: *std.ArrayList(Symbol), failures: *usize) !void {
     const npl = try find_object(image, "hal.radio.ble.npl.funcs", "");
     const ext = try find_object(image, "hal.radio.ble.controller.", ".ext_funcs");
-    const heap = try find_object(image, "allocator.vtable", "");
-    for ([_]Symbol{ npl, ext, heap }) |table| {
-        const section = image.section_at(table.addr) orelse return error.UnknownRootSection;
-        if (!ram_section(section) or section.code or image.read(table.addr, table.size) == null)
-            return error.UnknownRootSection;
+    const tlsf_heap = try find_optional_object(image, "hal.radio.tlsf.", ".vtable");
+    const core_heap = try find_optional_object(image, "allocator.vtable", "");
+    if (core_heap == null) {
+        std.log.err("missing table allocator.vtable", .{});
+        return error.MissingTable;
     }
+    for ([_]Symbol{ npl, ext }) |table| try require_ram_table(image, table);
 
     if (npl.size != npl_slots.len * 4) return error.UnexpectedNplLayout;
     for (npl_slots, 0..) |maybe_slot, index| {
@@ -494,13 +509,17 @@ fn add_ble_roots(arena: std.mem.Allocator, image: Image, roots: *std.ArrayList(S
             return error.MissingExtCallback, failures);
     }
 
-    // std.mem.Allocator.VTable has four pointer-sized entries on RV32.
-    if (heap.size != 4 * 4) return error.UnexpectedAllocatorVTableLayout;
-    try roots.append(arena, heap);
-    for (0..4) |index| {
-        const target = image.word(heap.addr + @as(u32, @intCast(index)) * 4) orelse return error.UnreadableTable;
-        const entry = starting_at(image, target, AnyFunction{}) orelse return error.MissingAllocatorCallback;
-        try add_root(arena, image, roots, entry, failures);
+    for ([_]?Symbol{ tlsf_heap, core_heap }) |maybe_heap| {
+        const heap = maybe_heap orelse continue;
+        try require_ram_table(image, heap);
+        // std.mem.Allocator.VTable has four pointer-sized entries on RV32.
+        if (heap.size != allocator_vtable_size) return error.UnexpectedAllocatorVTableLayout;
+        try roots.append(arena, heap);
+        for (0..4) |index| {
+            const target = image.word(heap.addr + @as(u32, @intCast(index)) * 4) orelse return error.UnreadableTable;
+            const entry = starting_at(image, target, AnyFunction{}) orelse return error.MissingAllocatorCallback;
+            try add_root(arena, image, roots, entry, failures);
+        }
     }
 
     for (mempool_roots) |name| {

@@ -5,7 +5,11 @@
 #define SYS_LIGHTWEIGHT_PROT    1
 
 #define LWIP_TCPIP_CORE_LOCKING 1
-#define LWIP_TCPIP_CORE_LOCKING_INPUT 1
+/* RX goes through the tcpip thread's mailbox, ESP-IDF's default input path
+ * (CONFIG_LWIP_TCPIP_CORE_LOCKING_INPUT n): the Wi-Fi task only queues the
+ * packet and never waits on the core lock. The thread's priority (2, from
+ * sys_thread_new) and TCPIP_MBOX_SIZE (16) stay below IDF's 18 and 32. */
+#define LWIP_TCPIP_CORE_LOCKING_INPUT 0
 
 #define LWIP_IPV4 1
 #define LWIP_IPV6 1

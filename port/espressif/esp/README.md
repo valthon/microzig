@@ -835,9 +835,13 @@ try wifi.init(gpa, .{});
 try controller.start(gpa);
 ```
 
-`SharedHeap.init(buffer: []u8) error{BufferTooSmall}!SharedHeap` lays a
-`microzig.Allocator` over the buffer; that allocator serializes with
-`microzig.interrupt.Mutex`, so Wi-Fi and BLE can allocate from it concurrently.
+`SharedHeap.init(buffer: []u8) error{ BufferTooSmall, BufferTooLarge }!SharedHeap`
+lays a two-level segregated-fit (TLSF) heap over the buffer. Allocation and free
+take constant time under `microzig.interrupt.Mutex`, so Wi-Fi and BLE can
+allocate from it concurrently. The buffer may be at most
+`SharedHeap.max_buffer_len` (256 KiB): a longer one returns
+`error.BufferTooLarge`, and one too short for a single block returns
+`error.BufferTooSmall`.
 `attach_shared_heap(heap: *SharedHeap) error{ SharedHeapAlreadyAttached, WouldBlock }!void`
 stores a pointer to the handle. The buffer and the handle must stay valid,
 unmoved and otherwise unused for the rest of the boot: the blobs keep
