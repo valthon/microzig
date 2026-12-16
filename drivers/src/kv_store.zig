@@ -206,6 +206,21 @@ pub fn Store(comptime Flash: type, comptime Key: type, comptime options: Options
             return value;
         }
 
+        /// Visit each live value once, in unspecified order. The callback
+        /// may use the value only for the duration of the call and must not
+        /// call back into this store. A buffer of max_value_len bytes fits all values.
+        pub fn visit(self: *Self, buffer: []u8, context: anytype, comptime visitor: anytype) !void {
+            try self.ensure_open();
+            var walk: LiveWalk = .{};
+            while (try walk.next(self)) |entry| {
+                const len = entry.item.len - key_size;
+                if (buffer.len < len) return error.BufferTooSmall;
+                const value = buffer[0..len];
+                try self.read_bytes(@as(usize, entry.item.offset) + header_stride + key_size, value);
+                try visitor(context, std.mem.bytesToValue(Key, &entry.key), value);
+            }
+        }
+
         pub fn store(self: *Self, key: Key, value: []const u8) StoreError!void {
             if (value.len == 0) return error.EmptyValue;
             if (value.len > max_value_len) return error.ValueTooLong;
@@ -215,7 +230,7 @@ pub fn Store(comptime Flash: type, comptime Key: type, comptime options: Options
             const old_stride = if (old) |item| item.stride() else 0;
             const size = item_stride(key_size + value.len);
             if (size > capacity - (self.live_bytes - old_stride)) return error.NoSpace;
-            try self.append(bytes, value, old);
+            try self.append(bytes, value, if (old) |item| item.len else null);
         }
 
         pub fn store_as(self: *Self, key: Key, value: anytype) StoreError!void {
@@ -230,7 +245,26 @@ pub fn Store(comptime Flash: type, comptime Key: type, comptime options: Options
             try self.ensure_open();
             const bytes = std.mem.asBytes(&key);
             const old = (try self.find(bytes, null)) orelse return;
-            if (old.value_len() != 0) try self.append(bytes, &.{}, old);
+            if (old.value_len() != 0) try self.append(bytes, &.{}, old.len);
+        }
+
+        /// Remove live keys selected by a stable predicate. The predicate
+        /// must not call back into this store. Each removal commits separately.
+        pub fn remove_where(self: *Self, context: anytype, comptime matches: fn (@TypeOf(context), Key) bool) RemoveError!usize {
+            try self.ensure_open();
+            var removed: usize = 0;
+            var walk: LiveWalk = .{};
+            while (try walk.next(self)) |entry| {
+                if (!matches(context, std.mem.bytesToValue(Key, &entry.key))) continue;
+                const seq = self.ring.seq;
+                try self.append(&entry.key, &.{}, entry.item.len);
+                removed += 1;
+                // A compaction can move unvisited records into the new active
+                // sector. Restart from there. Committed tombstones mask keys
+                // already removed.
+                if (self.ring.seq != seq) walk = .{};
+            }
+            return removed;
         }
 
         pub fn purge(self: *Self) PurgeError!void {
@@ -400,14 +434,15 @@ pub fn Store(comptime Flash: type, comptime Key: type, comptime options: Options
             len: u16,
         };
 
+        const LiveEntry = struct { key: KeyBytes, item: LiveItem };
+
         const LiveCursor = struct {
-            const Entry = struct { key: KeyBytes, item: LiveItem };
             // Bound the stack cost even for large keys. An oversized sector
             // falls back to checking each item against newer positions.
             // At least one entry, so keys too large for the 2 KiB table still compile.
-            const limit = @max(1, @min(128, 2048 / @sizeOf(Entry), (erase_size - items_start) / item_stride(key_size)));
+            const limit = @max(1, @min(128, 2048 / @sizeOf(LiveEntry), (erase_size - items_start) / item_stride(key_size)));
 
-            entries: [limit]Entry = undefined,
+            entries: [limit]LiveEntry = undefined,
             count: usize = 0,
             fallback: ?Cursor = null,
 
@@ -453,18 +488,34 @@ pub fn Store(comptime Flash: type, comptime Key: type, comptime options: Options
                 }
             }
 
-            fn next(live: *LiveCursor, self: *Self) FlashError!?LiveItem {
+            fn next(live: *LiveCursor, self: *Self) FlashError!?LiveEntry {
                 if (live.fallback) |*cursor| {
                     var key: KeyBytes = undefined;
                     while (try cursor.next(self, &key)) |item| {
                         if (try self.valid_item(item) and try self.find(&key, item) == null)
-                            return .{ .offset = @intCast(item.offset), .len = @intCast(item.len) };
+                            return .{ .key = key, .item = .{ .offset = @intCast(item.offset), .len = @intCast(item.len) } };
                     }
                     return null;
                 }
                 if (live.count == 0) return null;
                 live.count -= 1;
-                return live.entries[live.count].item;
+                return live.entries[live.count];
+            }
+        };
+
+        const LiveWalk = struct {
+            live: LiveCursor = .{},
+            next_back: usize = 0,
+
+            fn next(walk: *LiveWalk, self: *Self) FlashError!?LiveEntry {
+                while (true) {
+                    while (try walk.live.next(self)) |entry| {
+                        if (entry.item.len != key_size) return entry;
+                    }
+                    if (walk.next_back > self.ring.data_count) return null;
+                    try walk.live.load(self, walk.next_back);
+                    walk.next_back += 1;
+                }
             }
         };
 
@@ -473,7 +524,7 @@ pub fn Store(comptime Flash: type, comptime Key: type, comptime options: Options
             var live: LiveCursor = .{};
             for (0..self.ring.data_count + 1) |back| {
                 try live.load(self, back);
-                while (try live.next(self)) |item| total += item_stride(item.len);
+                while (try live.next(self)) |entry| total += item_stride(entry.item.len);
             }
             return total;
         }
@@ -529,7 +580,7 @@ pub fn Store(comptime Flash: type, comptime Key: type, comptime options: Options
             return count == expected_zeros and crc.final() == item.crc;
         }
 
-        fn append(self: *Self, key: *const KeyBytes, value: []const u8, old: ?Item) (FlashError || error{Corrupt})!void {
+        fn append(self: *Self, key: *const KeyBytes, value: []const u8, old_len: ?usize) (FlashError || error{Corrupt})!void {
             const size = item_stride(key_size + value.len);
             var compactions: usize = 0;
             while (self.full or size > sector_end(self.ring.active) - self.append_offset) : (compactions += 1) {
@@ -537,13 +588,13 @@ pub fn Store(comptime Flash: type, comptime Key: type, comptime options: Options
                 try self.compact();
             }
             // A compaction can drop the previous tombstone for this key.
-            const previous = if (compactions != 0 and old != null and old.?.value_len() == 0)
-                try self.find(key, null)
-            else
-                old;
+            var previous_len = old_len;
+            if (compactions != 0 and old_len == key_size) {
+                previous_len = if (try self.find(key, null)) |item| item.len else null;
+            }
             try self.write_item(self.append_offset, key, value);
             self.append_offset += size;
-            if (previous) |item| self.live_bytes -= item.stride();
+            if (previous_len) |len| self.live_bytes -= item_stride(len);
             self.live_bytes += size;
         }
 
@@ -598,7 +649,8 @@ pub fn Store(comptime Flash: type, comptime Key: type, comptime options: Options
             if (reclaim) {
                 var live: LiveCursor = .{};
                 try live.load(self, self.ring.data_count);
-                while (try live.next(self)) |item| {
+                while (try live.next(self)) |entry| {
+                    const item = entry.item;
                     const stride = item_stride(item.len);
                     if (item.len == key_size) {
                         dropped += stride;
@@ -1334,6 +1386,92 @@ test "live key table overflow" {
     try testing.expectEqual(@as(?u8, null), try s.fetch_as(1, u8));
     for (2..S.LiveCursor.limit + 1) |key|
         try testing.expectEqual(@as(?u8, @intCast(key)), try s.fetch_as(@intCast(key), u8));
+}
+
+test "visit reports only live values after a torn update" {
+    const F = TestFlash(4, 4, 128);
+    const S = Store(*F, u8, .{ .sector_count = 3, .max_value_len = 4 });
+    var image: [3 * F.erase_size]u8 = @splat(0xff);
+    var flash: F = .{ .mem = &image };
+    var s: S = .{};
+    try s.init(&flash);
+    try s.store_as(1, @as(u32, 10));
+    try s.store_as(2, @as(u32, 20));
+    try s.store_as(3, @as(u32, 30));
+    try s.store_as(1, @as(u32, 11));
+    try s.store_as(1, @as(u32, 12));
+    try s.remove(2);
+    try s.store_as(4, @as(u32, 40));
+    try testing.expectEqual(@as(usize, 1), s.ring.data_count);
+
+    // Program the update header and first body unit, then cut before the
+    // final unit that commits it.
+    flash.arm(5, .{ .cut = .none }, 0);
+    try testing.expectError(error.PowerLoss, s.store_as(3, @as(u32, 31)));
+    flash.disarm();
+    try s.init(&flash);
+    flash.disarm();
+
+    var seen: [5]?u32 = @splat(null);
+    var buffer: [4]u8 = undefined;
+    try s.visit(&buffer, &seen, struct {
+        fn record(values: *[5]?u32, key: u8, value: []const u8) !void {
+            try testing.expect(key < values.len);
+            try testing.expectEqual(null, values[key]);
+            try testing.expectEqual(@as(usize, 4), value.len);
+            values[key] = std.mem.bytesToValue(u32, value[0..4]);
+        }
+    }.record);
+    try testing.expectEqual([5]?u32{ null, 12, null, 30, 40 }, seen);
+    try testing.expectEqual(@as(usize, 0), flash.mutations);
+}
+
+test "remove_where resumes after cuts and compaction" {
+    const F = TestFlash(4, 4, 128);
+    const S = Store(*F, u8, .{ .sector_count = 3, .max_value_len = 4 });
+    const matches = struct {
+        fn even(_: void, key: u8) bool {
+            return key % 2 == 0;
+        }
+    }.even;
+    var image: [3 * F.erase_size]u8 = @splat(0xff);
+    var flash: F = .{ .mem = &image };
+    var s: S = .{};
+    try s.init(&flash);
+    for (0..6) |key| try s.store_as(@intCast(key), @as(u32, @intCast(key + 10)));
+    try s.store_as(5, @as(u32, 20));
+    try s.store_as(5, @as(u32, 25));
+    const original = image;
+    const seq = s.ring.seq;
+    flash.disarm();
+    try testing.expectEqual(@as(usize, 3), try s.remove_where({}, matches));
+    try testing.expect(s.ring.seq > seq);
+    const writes = flash.mutations;
+
+    for (0..writes) |cut| {
+        image = original;
+        try s.init(&flash);
+        flash.arm(cut, .{ .cut = .seeded }, 12);
+        try testing.expectError(error.PowerLoss, s.remove_where({}, matches));
+        flash.disarm();
+        try s.init(&flash);
+        var remaining: usize = 0;
+        for (0..6) |index| {
+            const key: u8 = @intCast(index);
+            const value = try s.fetch_as(key, u32);
+            if (matches({}, key)) {
+                if (value) |old| {
+                    try testing.expectEqual(@as(u32, key) + 10, old);
+                    remaining += 1;
+                }
+            } else {
+                try testing.expectEqual(@as(?u32, if (key == 5) 25 else @as(u32, key) + 10), value);
+            }
+        }
+        try testing.expectEqual(remaining, try s.remove_where({}, matches));
+        try testing.expectEqual(@as(usize, 0), try s.remove_where({}, matches));
+        try testing.expect(!flash.dirty_program);
+    }
 }
 
 test "sequence maximum rejects compaction before writing" {
