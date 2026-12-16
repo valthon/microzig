@@ -1,5 +1,6 @@
 const microzig = @import("microzig");
 pub const d8c = @import("variant").d8c;
+pub const eth = if (@import("variant").ethernet) @import("eth.zig") else void;
 pub const pins = @import("pins.zig");
 pub const gpio = @import("gpio.zig");
 pub const clocks = @import("clocks.zig");

@@ -40,6 +40,7 @@ const peripheral = enum {
     DMA2,
     USBHS,
     USBOTG,
+    Ethernet,
 
     // APB2 peripherals
     USART1,
@@ -67,6 +68,7 @@ pub fn enable_peripheral_clock(p: peripheral) void {
         .DMA2 => RCC.AHBPCENR.modify(.{ .DMA2EN = 1 }),
         .USBHS => RCC.AHBPCENR.modify(.{ .USBHS_EN = 1 }),
         .USBOTG => RCC.AHBPCENR.modify(.{ .OTG_EN = 1 }),
+        .Ethernet => RCC.AHBPCENR.modify(.{ .ETHMACEN = 1, .ETHMACTXEN = 1, .ETHMACRXEN = 1 }),
 
         // APB2 peripherals (high-speed bus)
         .USART1 => RCC.APB2PCENR.modify(.{ .USART1EN = 1 }),

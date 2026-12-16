@@ -82,6 +82,7 @@ Sections, in order (leave out a section that does not apply; never leave a headi
 | [ESP32-C6/H2 IEEE 802.15.4 radio](esp-ieee802154.md) | portable radio implementation design, ESP MAC backend and harness |
 | [ESP32-C6 IEEE 802.15.4 coexistence](esp-ieee802154-coex.md) | selecting portable MAC coexistence with Wi-Fi, BLE or both, live shared reset and hardware qualification |
 | [ESP32-H2 BLE controller](esp32-h2-ble.md) | Shared C6/H2 BLE controller core and the H2 opt-in |
+| [CH32V307 Ethernet](ch32v307-ethernet.md) | built-in MAC and 10BASE-T PHY as a network link (design) |
 | [Thread over OpenThread](openthread.md) | OpenThread platform layer over the 802.15.4 interface |
 | [RP2350 SHA-256 accelerator](rp2350-sha256.md) | engine lease, CPU and DMA feed, std-shaped hash type (design) |
 | [Thread on the ESP32-C6 and ESP32-H2](esp-openthread.md) | Thread 1.4 radio contracts on the ESP MAC, crypto accelerators, entropy, examples (design) |

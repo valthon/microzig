@@ -3,6 +3,7 @@
     .fingerprint = 0xf3835605e670e568,
     .version = "0.0.0",
     .dependencies = .{
+        .net = .{ .path = "../../../modules/network" },
         .microzig = .{ .path = "../../.." },
     },
 

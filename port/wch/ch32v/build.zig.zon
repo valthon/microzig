@@ -3,6 +3,7 @@
     .version = "0.0.0",
     .fingerprint = 0x8915ccee5ae76972,
     .dependencies = .{
+        .link = .{ .path = "../../../modules/network/link" },
         .@"microzig/build-internals" = .{ .path = "../../../build-internals" },
         .@"microzig/modules/riscv32-common" = .{ .path = "../../../modules/riscv32-common" },
     },
@@ -11,6 +12,7 @@
         "build.zig",
         "build.zig.zon",
         "src",
+        "patches",
         "test",
     },
 }

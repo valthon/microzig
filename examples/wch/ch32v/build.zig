@@ -7,7 +7,14 @@ const MicroBuild = microzig.MicroBuild(.{
 
 pub fn build(b: *std.Build) void {
     const optimize = b.standardOptimizeOption(.{});
+    const usb_console = b.option(bool, "usb_console", "log from the YD board storage and Ethernet examples on USB instead of USART1") orelse false;
     const maybe_example = b.option([]const u8, "example", "only build matching examples");
+
+    const uart_tests = b.addTest(.{ .root_module = b.createModule(.{
+        .root_source_file = b.path("src/net/uart_log_queue.zig"),
+        .target = b.graph.host,
+    }) });
+    b.step("test", "Run CH32V example host tests").dependOn(&b.addRunArtifact(uart_tests).step);
 
     const mz_dep = b.dependency("microzig", .{});
     const mb = MicroBuild.init(b, mz_dep) orelse return;
@@ -56,6 +63,13 @@ pub fn build(b: *std.Build) void {
         .{ .target = mb.ports.ch32v.boards.ch32v203.lana_tny, .name = "lana_tny_spi_flash_w25q", .file = "src/spi_flash_w25q.zig" },
         .{ .target = mb.ports.ch32v.boards.ch32v203.lana_tny, .name = "lana_tny_sharp_niceview", .file = "src/sharp_niceview.zig" },
 
+        .{
+            .target = mb.ports.ch32v.boards.ch32v307.yd_ch32v307vct6,
+            .name = "yd_ch32v307vct6_ethernet_echo",
+            .file = "src/net/ethernet_echo.zig",
+            .network = true,
+        },
+
         // CH32V30x
         .{ .target = mb.ports.ch32v.chips.ch32v303xb, .name = "empty_ch32v303", .file = "src/empty.zig" },
         .{ .target = mb.ports.ch32v.chips.ch32v303xb, .name = "blinky_ch32v303", .file = "src/blinky.zig" },
@@ -83,6 +97,22 @@ pub fn build(b: *std.Build) void {
             .root_source_file = b.path(example.file),
         });
 
+        if (example.network) {
+            const net = b.dependency("net", .{
+                .target = b.resolveTargetQuery(fw.target.zig_target),
+                .optimize = optimize,
+                .mem_size = @as(usize, 12 * 1024),
+                .pbuf_pool_size = @as(usize, 12),
+                // IPv4 and IPv6 reassembly can each retain three buffers.
+                .ip_reass_max_pbufs = @as(u16, 3),
+                .tcp_queue_ooseq = false,
+            });
+            fw.exe.root_module.addImport("net", net.module("net"));
+            const config = b.addOptions();
+            config.addOption(bool, "usb_console", usb_console);
+            fw.exe.root_module.addOptions("config", config);
+        }
+
         // `install_firmware()` is the MicroZig pendant to `Build.installArtifact()`
         // and allows installing the firmware as a typical firmware file.
         //
@@ -109,4 +139,5 @@ const Example = struct {
     target: *const microzig.Target,
     name: []const u8,
     file: []const u8,
+    network: bool = false,
 };
