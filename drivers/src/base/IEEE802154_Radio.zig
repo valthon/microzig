@@ -52,6 +52,9 @@ pub const fcs_len = 2;
 /// Largest MAC frame without FCS.
 pub const max_frame_len = max_psdu_len - fcs_len;
 
+/// Longest scan duration guaranteed by every driver with `energy_scan` support.
+pub const max_portable_scan_us: u32 = 65_535;
+
 pub const Capabilities = packed struct(u16) {
     /// `energy_scan` is implemented.
     energy_scan: bool = false,
@@ -345,6 +348,7 @@ pub const VTable = struct {
     /// deadline. It can submit the retry after polling `tx_done`, or change
     /// RX state with `receive` or `sleep`.
     transmit: *const fn (*anyopaque, request: *const TxRequest) Error!void,
+    /// Support durations from 1 through `max_portable_scan_us`. Longer durations are driver-specific.
     /// Return Busy until the prior scan result is polled or the immediate ACK finishes.
     /// Poll and retry Busy. Slot starvation reports `energy_scan_failed` with `Aborted`.
     energy_scan: ?*const fn (*anyopaque, channel: u8, duration_us: u32) Error!void = null,
@@ -458,6 +462,7 @@ pub fn transmit(self: IEEE802154_Radio, request: *const TxRequest) Error!void {
     return self.vtable.transmit(self.ptr, request);
 }
 
+/// Start one scan. Durations from 1 through `max_portable_scan_us` are portable.
 pub fn energy_scan(self: IEEE802154_Radio, channel: u8, duration_us: u32) Error!void {
     const call = self.vtable.energy_scan orelse return error.Unsupported;
     return call(self.ptr, channel, duration_us);
