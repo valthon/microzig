@@ -33,6 +33,12 @@ pub const Events = packed struct(u13) {
     tx_sfd: bool = false,
     rx_sfd: bool = false,
 
+    pub fn has_rx_settlement(self: Events) bool {
+        // An abort alone can recur on a listening arm without a frame.
+        // Ownership and DMA completion are checked separately.
+        return self.rx_sfd or self.rx_end or self.own_ack;
+    }
+
     pub fn encode(bits: Bits) Events {
         return .{
             .tx_end = bits.tx_end,
@@ -65,6 +71,13 @@ pub const Events = packed struct(u13) {
         };
     }
 };
+
+/// RX_ABORT_INTR_CTRL enables abort reason n at bit n - 1. A routed RX abort
+/// enables every reason, including coexistence break 7: the C6 RX path stays
+/// deaf after a break until software restarts it.
+pub inline fn rx_abort_reasons(routed: bool) u31 {
+    return if (routed) 0x7fff_ffff else 0;
+}
 
 /// An injected ACK latch must stay observable in raw snapshots without
 /// asserting the level IRQ or being replayed as a new ACK.
@@ -153,4 +166,10 @@ test "C6 EVENT_EN matches the phase table and admits autonomous terminals" {
         const raw: u13 = @bitCast(Events.encode(case[0]));
         try std.testing.expectEqual(@as(u13, case[1]), raw);
     }
+}
+
+test "cutoff settlement distinguishes a bare reject from a completed rejected frame" {
+    try std.testing.expect(!(Events{}).has_rx_settlement());
+    try std.testing.expect(!(Events{ .rx_abort = true }).has_rx_settlement());
+    try std.testing.expect((Events{ .rx_abort = true, .rx_end = true }).has_rx_settlement());
 }

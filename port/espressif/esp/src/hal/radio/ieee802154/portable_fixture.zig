@@ -104,8 +104,15 @@ pub const Mac = struct {
         self.script = script;
         self.reach(.mask);
         var event: ?Radio.Event = null;
-        const call = if (input) |c| self.translate(c) else null;
-        const reply = self.state.dispatch(self, if (call) |*c| c else null, &event);
+        // portable.zig:submit_tx refuses a TX in its first masked section,
+        // before staging or dispatch, when the radio is disabled or the
+        // staging slot is held.
+        const refused: ?Radio.Error = if (input) |c| self.tx_refusal(c) else null;
+        const call = if (refused != null) null else if (input) |c| self.translate(c) else null;
+        const reply: core.Reply = if (refused) |err|
+            .{ .failure = err }
+        else
+            self.state.dispatch(self, if (call) |*c| c else null, &event);
         if (input != null and input.? == .init and reply == .ok) {
             self.arm = 0;
             self.channel = 11;
@@ -147,6 +154,13 @@ pub const Mac = struct {
 
     fn notify(_: ?*anyopaque) void {}
 
+    fn tx_refusal(self: *const Mac, call: ref.Call) ?Radio.Error {
+        if (call != .tx) return null;
+        if (self.state.phase == .D) return error.InvalidState;
+        self.state.check_tx_staging(false) catch |err| return err;
+        return null;
+    }
+
     fn translate(self: *Mac, call: ref.Call) core.Call {
         return switch (call) {
             .init => |v| .{ .init = v },
@@ -158,7 +172,7 @@ pub const Mac = struct {
             .receive => |v| .{ .receive = v },
             .receive_at => .receive_at,
             .tx => |tx| .{ .tx = .{
-                .len = self.state.stage_tx(tx.bytes) catch @intCast(@min(tx.bytes.len, 255)),
+                .len = self.state.copy_tx(tx.bytes) catch 255,
                 .channel = tx.channel,
                 .cca = tx.csma_ca,
                 .max_backoffs = tx.max_csma_backoffs,
@@ -236,6 +250,7 @@ pub const Mac = struct {
             .rx_reason = self.rx_reason,
             .tx_reason = self.tx_reason,
             .rx_owned = guard_rx orelse self.rx_active,
+            .rx_receiving = self.rx_active,
             .rx_dma_finished = self.rx_finished,
             .peer_dma_finished = self.peer_finished,
             .peer_active = peer_active,
@@ -302,7 +317,8 @@ pub const Mac = struct {
                     self.waiting_for_retirement = !self.reset_verified;
                     self.latched = .{};
                 },
-                .stop => {
+                .stop => |stop| {
+                    if (stop.issued_at) |issued_at| issued_at.* = self.clock();
                     if (self.stop_progress != .idle) self.read_while_stopping = true;
                     self.stop_progress = .issued;
                     self.waiting_for_retirement = true;
@@ -473,7 +489,7 @@ pub const Mac = struct {
                 },
                 .credits = reservation.credits,
             } },
-            .stop => |stop| .{ .stop = switch (stop) {
+            .stop => |stop| .{ .stop = switch (stop.producer) {
                 inline else => |command| @field(ref.Stop, @tagName(command)),
             } },
             .publish_result => |result| .{ .publish_result = result },
@@ -696,6 +712,10 @@ pub const Mac = struct {
                     switch (latch.latch) {
                         .rx_abort => {
                             self.rx_reason = latch.reason;
+                            switch (latch.reason) {
+                                2...6, 8, 9 => self.rx_active = false,
+                                else => {},
+                            }
                             if (latch.reason == 16 or latch.reason == 18) {
                                 if (self.ack_count != 0 and self.acks[self.ack_count - 1].arm == self.arm)
                                     self.acks[self.ack_count - 1].lost = true;

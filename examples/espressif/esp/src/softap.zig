@@ -15,6 +15,7 @@ const usb_serial_jtag = hal.usb_serial_jtag;
 
 const options = @import("softap_options");
 const dhcp = @import("dhcp_server");
+const ProbeFailure = @import("coex_qualification.zig").NetworkFailure;
 // Stations the access point admits (`max_connections`).
 const max_stations = 4;
 // A lease ends only by its holder's own message or by expiry, so a station that leaves without
@@ -107,6 +108,7 @@ pub fn main() !void {
         lwip.c.tcpip_input,
     ));
     try start_dhcp();
+    if (options.coex_wifi_echo) try start_coex_echo(&ip);
     try wifi.apply(.{ .ap = .{
         .ssid = options.ssid,
         .password = options.password,
@@ -221,6 +223,38 @@ fn start_dhcp() !void {
     try lwip.c_err(lwip.c.udp_bind(pcb, &any, dhcp.server_port));
     lwip.c.udp_bind_netif(pcb, &ap_netif);
     lwip.c.udp_recv(pcb, dhcp_receive, null);
+}
+
+fn start_coex_echo(ip: *const lwip.c.ip_addr_t) !void {
+    const c = lwip.c;
+    c.LOCK_TCPIP_CORE();
+    defer c.UNLOCK_TCPIP_CORE();
+    const pcb = c.udp_new_ip_type(c.IPADDR_TYPE_V4) orelse return error.OutOfMemory;
+    errdefer c.udp_remove(pcb);
+    try lwip.c_err(c.udp_bind(pcb, ip, 7));
+    c.udp_bind_netif(pcb, &ap_netif);
+    c.udp_recv(pcb, coex_echo, null);
+}
+
+fn coex_echo(_: ?*anyopaque, pcb: [*c]lwip.c.udp_pcb, packet: [*c]lwip.c.pbuf, address: [*c]const lwip.c.ip_addr_t, port: u16) callconv(.c) void {
+    const c = lwip.c;
+    defer _ = c.pbuf_free(packet);
+    var probe: [4]u8 = undefined;
+    if (packet.*.tot_len != probe.len or c.pbuf_copy_partial(packet, &probe, probe.len, 0) != probe.len or
+        probe[0] != 'C' or probe[1] != 'Z' or probe[2] == 0) return;
+    const dest = address.*;
+    lwip.c_err(c.udp_sendto(pcb, packet, &dest, port)) catch |err| {
+        std.log.warn("COEX UDP peer run={d} seq={d} echo_error={t}", .{ probe[2], probe[3], err });
+        const evidence = ProbeFailure.udp_echo_send.encode(probe[2], probe[3]);
+        const out = c.pbuf_alloc(c.PBUF_TRANSPORT, evidence.len, c.PBUF_RAM) orelse return;
+        defer _ = c.pbuf_free(out);
+        lwip.c_err(c.pbuf_take(out, &evidence, evidence.len)) catch |copy_err| {
+            std.log.warn("COEX UDP peer evidence buffer error={t}", .{copy_err});
+            return;
+        };
+        lwip.c_err(c.udp_sendto(pcb, out, &dest, port)) catch |send_err|
+            std.log.warn("COEX UDP peer evidence send error={t}", .{send_err});
+    };
 }
 
 fn dhcp_receive(_: ?*anyopaque, pcb: [*c]lwip.c.udp_pcb, p: [*c]lwip.c.pbuf, _: [*c]const lwip.c.ip_addr_t, port: u16) callconv(.c) void {

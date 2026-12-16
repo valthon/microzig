@@ -80,7 +80,7 @@ fn run() !void {
 
     const current = case.?;
     if (boot.reset == .cpu_software)
-        _ = usj.reconnect(.{ .attachment = &attachment });
+        _ = usj.reconnect(.{ .attachment = &attachment }) catch |err| switch (err) {};
     try console.check_usb();
     const pending = p.LP_TIMER.INT_RAW.read().SOC_WAKEUP_INT_RAW != 0;
     std.log.info("SELFTEST sleep_h2_recovery case={s} reset=0x{x} wake=0x{x} early_alarm={} pending={} guard={?}", .{
@@ -152,7 +152,7 @@ fn timer_return(periods: Periods, attachment: *usj.Attachment) !void {
     const ticks = Periods.cycles(periods.slow, 100_000);
     // Disconnect requires interrupts masked from begin() through finish().
     const usb_cs = microzig.interrupt.enter_critical_section();
-    const usb = usj.Disconnect.begin(.{ .attachment = attachment });
+    const usb = usj.Disconnect.begin(.{ .attachment = attachment }) catch |err| switch (err) {};
     const result = sleep.enter_light_sleep(.{ .timer_ticks = ticks, .diagnostics = &d });
     _ = usb.finish();
     usb_cs.leave();
@@ -167,7 +167,7 @@ fn pll_reset(periods: Periods, attachment: *usj.Attachment) !void {
     flush_logs();
     // Disconnect requires interrupts masked from begin() through finish().
     const usb_cs = microzig.interrupt.enter_critical_section();
-    const usb = usj.Disconnect.begin(.{ .attachment = attachment });
+    const usb = usj.Disconnect.begin(.{ .attachment = attachment }) catch |err| switch (err) {};
     const result = sleep.enter_light_sleep(.{
         .timer_ticks = Periods.cycles(periods.slow, 100_000),
         .bench = .{ .watchdog_runs = true, .force_pll_timeout = true },
@@ -202,7 +202,7 @@ fn retire_guard(case: Case, periods: Periods, attachment: *usj.Attachment) !void
     if (case == .deep_reject) flush_logs();
     // Disconnect requires interrupts masked from begin() through finish().
     const usb_cs = microzig.interrupt.enter_critical_section();
-    const usb = usj.Disconnect.begin(.{ .attachment = attachment });
+    const usb = usj.Disconnect.begin(.{ .attachment = attachment }) catch |err| switch (err) {};
     const result: sleep.Error!sleep.WakeCause = if (case == .deep_reject) blk: {
         mark(.deep_reject);
         const err = sleep.enter_deep_sleep(config) catch |err| err;
@@ -252,7 +252,7 @@ fn unexpected_reset(periods: Periods, attachment: *usj.Attachment) !void {
     flush_logs();
     // Disconnect requires interrupts masked from begin() through finish().
     const usb_cs = microzig.interrupt.enter_critical_section();
-    const usb = usj.Disconnect.begin(.{ .attachment = attachment });
+    const usb = usj.Disconnect.begin(.{ .attachment = attachment }) catch |err| switch (err) {};
     const result = sleep.enter_deep_sleep(.{
         .timer_ticks = Periods.cycles(periods.slow, 10_000_000),
         .bench = .{ .reset_ticks = Periods.cycles(periods.slow, 500_000) },

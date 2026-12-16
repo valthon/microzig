@@ -21,6 +21,23 @@ efuse/MAC reads and RNG. On the C6, peripheral interrupts are routed by the inte
 (INTERRUPT_CORE0) to the CPU-local machine-mode PLIC (`PLIC_MX`), which holds their enable, type,
 priority and threshold; INTPRI is used only for the four CPU software interrupts.
 
+### App slot size
+
+The image-boot targets (`esp32_c3`, `esp32_c6`, `esp32_h2` and boards derived from them)
+package for the factory app slot of ESP-IDF's `partitions_singleapp.csv`
+(`default_app_partition_size` in `build.zig`), and the build fails an image that does not
+fit it. For a partition table with a different app slot, derive the target last, after
+`with_ble` or `with_portable_ieee802154(_coex)`:
+
+```zig
+const target = mb.ports.esp.with_app_partition_size(
+    mb.ports.esp.with_portable_ieee802154_coex(mb.ports.esp.chips.esp32_c6),
+    2 * 1024 * 1024,
+);
+```
+
+The build then fails an image that does not fit the given slot.
+
 ## ESP32-H2
 
 Hardware references for this port are [ESP-IDF v6.1.1](https://github.com/espressif/esp-idf/tree/v6.1.1),
@@ -562,7 +579,8 @@ handlers or other USB users. SYSTIMER must be running for the reconnect's
 bounded waits and detach delay. Applications managing USB themselves can set
 `microzig_options.hal.recover_usb_at_startup = false` to omit the call;
 the public helper remains available for manual use after clock/time setup and
-before USB users start. C3 compiles out this call: it retains its USB connection
+before USB users and radios start; called while a radio is live it panics,
+since the reconnect refuses then. C3 compiles out this call: it retains its USB connection
 through RWDT core reset. C3 TRM v1.4 §30.3.4 states that USJ is not affected by
 SRST. On C6, the helper handles RWDT core reset (0x09, TRM v1.2 Table 8.1-1),
 after which USJ loses its connection, using the 10 ms soft disconnect/reconnect
@@ -788,11 +806,17 @@ NO_ACK, terminal busy CCA, and early success/error paths are host unit-tested.
 Host completion tests also cover an ACK latched while the task is descheduled
 across the deadline and an expired ACK window without a completion event.
 
-The radio selection is `hal.radio.radios`. Wi-Fi defaults to true, BLE and
-IEEE 802.15.4 to false. Set one flag, or `.{ .wifi = true, .ble = true }` on the
-C6 for Wi-Fi + BLE coexistence. Every other multi-radio selection is a compile
-error naming the radios. `hal.radio.wifi` configures
-Wi-Fi and `hal.radio.interrupt` selects the interrupt line.
+The radio selection is `microzig_options.hal.radio.radios`. Wi-Fi defaults
+to true, BLE and IEEE 802.15.4 to false. ESP32-C6 supports Wi-Fi + BLE,
+Wi-Fi + portable IEEE 802.15.4, BLE + portable IEEE 802.15.4 and all three
+together. Set only the flags for the protocols you use. Coexistence with
+802.15.4 requires the `with_portable_ieee802154_coex` image-boot target and
+the root `esp_ieee802154_portable` declaration. Use interrupt 29 for the
+portable MAC and interrupt 28 for BLE in such an image. See the
+[portable coexistence design](../../../docs/design/esp-ieee802154-coex.md#invariants)
+for the supported workloads and resource requirements.
+`hal.radio.wifi` configures Wi-Fi and `hal.radio.interrupt` selects the
+common radio interrupt line.
 The C6 coexistence adapter provides shared clock and baseband ownership,
 and higher-priority radio timer and BLE callout tasks for coexistence.
 
@@ -818,9 +842,13 @@ try wifi.init(gpa, .{});
 try controller.start(gpa);
 ```
 
-`SharedHeap.init(buffer: []u8) error{BufferTooSmall}!SharedHeap` lays a
-`microzig.Allocator` over the buffer; that allocator serializes with
-`microzig.interrupt.Mutex`, so Wi-Fi and BLE can allocate from it concurrently.
+`SharedHeap.init(buffer: []u8) error{ BufferTooSmall, BufferTooLarge }!SharedHeap`
+lays a two-level segregated-fit (TLSF) heap over the buffer. Allocation and free
+take constant time under `microzig.interrupt.Mutex`, so Wi-Fi and BLE can
+allocate from it concurrently. The buffer may be at most
+`SharedHeap.max_buffer_len` (256 KiB): a longer one returns
+`error.BufferTooLarge`, and one too short for a single block returns
+`error.BufferTooSmall`.
 `attach_shared_heap(heap: *SharedHeap) error{ SharedHeapAlreadyAttached, WouldBlock }!void`
 stores a pointer to the handle. The buffer and the handle must stay valid,
 unmoved and otherwise unused for the rest of the boot: the blobs keep
@@ -1411,7 +1439,8 @@ library; `radio/ble/os_mempool.zig`) and the PHY enable/disable sequence
 zero default, so a struct that grows compiles silently: `radio/wifi.zig`
 checks the hand-written `wifi_config_t` layouts against the sizes and offsets
 GCC computes for those headers. The ROM linker scripts
-(`ld/esp32_c3/rom_functions.ld`, `ld/esp32_c6/radio_rom_functions.ld`) follow
+(`ld/esp32_c3/rom_functions.ld` and the C6 `radio_rom_functions.ld` and
+`radio_rom_shared_functions.ld` fragments) follow
 v6.1's `esp_rom` scripts: a ROM function that the libraries replace stays
 unbound, so the library's version links.
 
@@ -1740,6 +1769,15 @@ so the endpoints stay dead after wake. `Config` selects how USB is handled:
   skips its wait, every later one skips. With no host counted, or with the pads disabled by the
   application (left untouched), the wait is skipped and the field stays null. The host must reopen
   its port. `usb_serial_jtag.reconnect()` does the same without sleeping.
+  On the C6, `reconnect()` and `Disconnect.begin()` return `error.RadioActive`
+  without touching USB while a radio is live, as sleep entry does: `Disconnect.begin()`
+  and a `reconnect()` with holding enabled run their waits (up to 3 ms of SOF
+  sampling, the 10 ms detach hold and the bus-reset wait) with interrupts masked,
+  which would stall every radio interrupt far beyond the radio masked-interval
+  allowance ([USB Serial/JTAG logger](../../../docs/design/usb_serial_jtag_logger.md#masked-interval-budget)).
+  With holding enabled the check runs under the same interrupt mask as the waits. At hold size
+  zero `reconnect()` checks once on entry and then waits at the caller's interrupt level. Other
+  chips never return this error.
 
 Limitation of `.disconnect_and_reenumerate`: the first sleep after power-up, or after the host
 attaches, counts no host that is still in its attach debounce (no SOF, no pending reset, empty

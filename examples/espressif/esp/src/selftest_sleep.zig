@@ -945,7 +945,7 @@ fn stage_six() noreturn {
         const conf_before = USB.CONF0.raw;
         const interrupts_before = (USB.INT_ENA.raw & ~hal.usb_serial_jtag.logger_interrupt_mask);
         if (ms == 0) {
-            results[base + 1].passed = usj.reconnect(reattach) orelse false;
+            results[base + 1].passed = (usj.reconnect(reattach) catch |err| switch (err) {}) orelse false;
             results[base].passed = true;
         } else if (calibrated) {
             const ticks: u48 = @intCast(@as(u64, rtc_elapsed) * ms * 1000 / sys_us);

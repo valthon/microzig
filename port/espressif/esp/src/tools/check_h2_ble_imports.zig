@@ -32,6 +32,8 @@ const Check = struct {
         "radio/wifi.zig",
         "radio/coex.zig",
         "radio/bluetooth.zig",
+        "radio/bluetooth_coex.zig",
+        "radio/ble/esp32_c6.zig",
     };
 
     fn is_forbidden(relative: []const u8) bool {

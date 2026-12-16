@@ -69,12 +69,15 @@ fn run() !void {
     var report_at = next + 5_000_000;
     std.log.info("COEX_154_PEER ready channel={d} pan=0x{x} period_us={d}", .{ bench.channel, bench.pan, period_us });
     while (counts.faults == 0 and !counts.bad_terminal) {
+        // Read the clock before the drain, so a preemption after it cannot
+        // turn a terminal published before the deadline into a miss.
+        const drained_at = radio.now_us();
         while (radio.poll()) |ev| counts.event(ev);
         if (counts.faults != 0 or counts.bad_terminal) break;
-        const now = radio.now_us();
         if (counts.tx_deadline) |deadline| {
-            if (now >= deadline) return error.TxDidNotTerminate;
+            if (drained_at >= deadline) return error.TxDidNotTerminate;
         }
+        const now = radio.now_us();
         if (now >= next) {
             // Retry a refused offer within its tick and keep the clock
             // anchored to the schedule. Missed offers never enter TX totals.

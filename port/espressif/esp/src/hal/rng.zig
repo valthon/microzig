@@ -24,57 +24,130 @@ const shared = @import("shared-registers");
 /// C3 TRM v1.4 §24.3 caps reads at 1 MHz.
 pub fn random_u32() u32 {
     if (compatibility.chip == .esp32_h2) return random_h2(H2_Sampler{});
-
-    const cs = microzig.interrupt.enter_critical_section();
-    defer cs.leave();
-
-    const enabling = switch (compatibility.chip) {
-        .esp32_h2 => unreachable,
-        .esp32_c3 => blk: {
-            const RTC_CNTL = microzig.chip.peripherals.RTC_CNTL;
-            const clock = RTC_CNTL.CLK_CONF.read();
-            const forcing_on = clock.ENB_CK8M != 0 or clock.CK8M_FORCE_PD != 0 or clock.CK8M_FORCE_PU == 0;
-
-            // C3 TRM sections 24.4 and 9.8, RTC_CNTL_CLK_CONF_REG. The SVD uses CK8M
-            // names for FOSC; DIG_CLK8M_EN is the TRM's DIG_FOSC_EN (bit 10).
-            RTC_CNTL.CLK_CONF.modify(.{
-                .ENB_CK8M = 0,
-                .CK8M_FORCE_PD = 0,
-                .CK8M_FORCE_PU = 1,
-                .DIG_CLK8M_EN = 1,
-            });
-            break :blk forcing_on;
-        },
-        .esp32_c6 => blk: {
-            guard_c6_rng();
-            // C6 TRM v1.2 §8.4, LP_CLKRST_LP_CLK_PO_EN_REG; §26.3.
-            // RC_FAST stays powered in active mode; ungate its LP output
-            // and the RNG clock. ADC entropy remains the caller's responsibility.
-            microzig.chip.peripherals.LP_CLKRST.LP_CLK_PO_EN.modify(.{
-                .FOSC_OEN = 1,
-                .RNG_OEN = 1,
-            });
-            // The oscillator is not powered up here, only its output ungated.
-            break :blk false;
-        },
-    };
-
-    // C3 TRM section 24.4 recommends an ADC source for maximum entropy; it does not
-    // require an ADC when RC_FAST is enabled. Section 24.3 calls 1 MHz advisable.
-    // Neither specifies a direct-enable settling interval. FOSC_WAIT (9.8,
-    // TIMER1) configures the PMU's wait in RTC slow cycles, not a fixed delay
-    // for this software sequence. Allow 50 us when first forcing RC_FAST on;
-    // this is a software startup allowance, not a TRM-specified minimum.
-    if (enabling)
-        time.sleep_us(50);
-
-    // sleep_us truncates the initial timestamp to microseconds. Waiting for two
-    // timestamp increments guarantees at least one full microsecond before each
-    // read, including the first. Keep interrupts masked through the read so a
-    // nested caller cannot consume the accumulated entropy during this wait.
-    time.sleep_us(2);
-    return peripherals.RNG.DATA;
+    return random_spaced(C3C6_Sampler{});
 }
+
+/// The low 32 bits of SYSTIMER unit 0 at the last C3/C6 RNG read or clock-gate
+/// change, by any caller. Written only under the mask. A 32-bit word, because
+/// the spin reads it unmasked while the BLE hook may write it from an
+/// interrupt: an aligned 32-bit load cannot tear. It wraps every 268 s at
+/// 16 MHz, which can only make an old stamp look recent: one extra wait.
+var last_read_ticks: u32 = 0;
+
+/// C6 TRM v1.2 §26.3 and C3 TRM v1.4 §24.3 advise at most 1 MHz with SAR ADC
+/// noise (5 MHz with the radio ADC); keep the stricter 1 us, plus one tick for
+/// the phase of the first sampled tick. IDF's hw_random.c spaces reads by its
+/// own test rate instead, which is not a TRM rule.
+fn c3c6_spacing() u32 {
+    return @intCast(systimer.ticks_per_us() + 1);
+}
+
+/// Spin unmasked until the spacing since the last read by any caller has
+/// passed, then in one short masked step: the LP guard, the clock-gate test
+/// (a modify restamps and spins again), the spacing recheck, the read and the
+/// stamp. A nested reader between the spin and the mask sends the caller back
+/// to the spin, so no two reads are closer than the spacing.
+fn random_spaced(sampler: anytype) u32 {
+    const spacing = c3c6_spacing();
+    while (true) {
+        while (sampler.now_ticks() -% @atomicLoad(u32, sampler.stamp(), .monotonic) < spacing) {}
+        const cs = sampler.enter_critical_section();
+        defer cs.leave();
+        sampler.guard();
+        if (sampler.gate_closed()) |forcing_on| {
+            sampler.open_gate();
+            // C3 TRM sections 24.4 and 9.8 specify no direct-enable settling
+            // interval. Allow 50 us when first forcing RC_FAST on; this is a
+            // software startup allowance, not a TRM minimum.
+            if (forcing_on) sampler.settle();
+            @atomicStore(u32, sampler.stamp(), sampler.now_ticks(), .monotonic);
+            continue;
+        }
+        const now = sampler.now_ticks();
+        if (now -% @atomicLoad(u32, sampler.stamp(), .monotonic) < spacing) continue;
+        const value = sampler.read_data();
+        @atomicStore(u32, sampler.stamp(), now, .monotonic);
+        return value;
+    }
+}
+
+/// C3 TRM sections 24.4 and 9.8, RTC_CNTL_CLK_CONF_REG. The SVD uses CK8M names
+/// for FOSC; DIG_CLK8M_EN is the TRM's DIG_FOSC_EN (bit 10), clear at reset and
+/// left clear by light sleep (sleep.zig). CK8M_FORCE_PU keeps RC_FAST on through
+/// Light-sleep and Deep-sleep (C3 TRM v1.4 section 9.3, xpd_rc_oscilator).
+const c3_gate_open = .{ .ENB_CK8M = 0, .CK8M_FORCE_PD = 0, .CK8M_FORCE_PU = 1, .DIG_CLK8M_EN = 1 };
+/// C6 TRM v1.2 §8.4, LP_CLKRST_LP_CLK_PO_EN_REG; both gates are open from reset.
+/// RC_FAST stays powered in active mode; this ungates its LP output and the RNG
+/// clock. ADC entropy remains the caller's responsibility.
+const c6_gate_open = .{ .FOSC_OEN = 1, .RNG_OEN = 1 };
+
+/// Whether any field the gate modify writes differs from its target, so the
+/// test is false exactly when the modify would change nothing.
+inline fn gate_differs(value: anytype, comptime target: anytype) bool {
+    inline for (@typeInfo(@TypeOf(target)).@"struct".field_names) |name| {
+        if (@field(value, name) != @field(target, name)) return true;
+    }
+    return false;
+}
+
+inline fn c3_gate_closed(clock: anytype) ?bool {
+    if (!gate_differs(clock, c3_gate_open)) return null;
+    // The 50 us allowance keys on the three oscillator fields.
+    return clock.ENB_CK8M != 0 or clock.CK8M_FORCE_PD != 0 or clock.CK8M_FORCE_PU == 0;
+}
+
+inline fn c6_gate_closed(gates: anytype) ?bool {
+    return if (gate_differs(gates, c6_gate_open)) false else null;
+}
+
+const C3C6_Sampler = struct {
+    inline fn enter_critical_section(_: C3C6_Sampler) microzig.interrupt.CriticalSection {
+        return microzig.interrupt.enter_critical_section();
+    }
+
+    inline fn guard(_: C3C6_Sampler) void {
+        if (compatibility.chip == .esp32_c6) guard_c6_rng();
+    }
+
+    inline fn stamp(_: C3C6_Sampler) *u32 {
+        return &last_read_ticks;
+    }
+
+    fn now_ticks(_: C3C6_Sampler) u32 {
+        return @truncate(systimer.unit(0).read());
+    }
+
+    /// For RAM code: an inlined snapshot that can time out.
+    inline fn try_now_ticks(_: C3C6_Sampler) error{Timeout}!u32 {
+        return @truncate(try systimer.Unit.unit0.try_read_resident());
+    }
+
+    /// Null when every field the gate modify writes already holds its value;
+    /// otherwise whether C3 is first forcing RC_FAST on.
+    inline fn gate_closed(_: C3C6_Sampler) ?bool {
+        return switch (compatibility.chip) {
+            .esp32_c3 => c3_gate_closed(peripherals.RTC_CNTL.CLK_CONF.read()),
+            .esp32_c6 => c6_gate_closed(peripherals.LP_CLKRST.LP_CLK_PO_EN.read()),
+            .esp32_h2 => unreachable,
+        };
+    }
+
+    inline fn open_gate(_: C3C6_Sampler) void {
+        switch (compatibility.chip) {
+            .esp32_c3 => peripherals.RTC_CNTL.CLK_CONF.modify(c3_gate_open),
+            .esp32_c6 => peripherals.LP_CLKRST.LP_CLK_PO_EN.modify(c6_gate_open),
+            .esp32_h2 => unreachable,
+        }
+    }
+
+    fn settle(_: C3C6_Sampler) void {
+        time.sleep_us(50);
+    }
+
+    inline fn read_data(_: C3C6_Sampler) u32 {
+        return peripherals.RNG.DATA;
+    }
+};
 
 const H2_Sample = struct {
     // SYSTIMER has 52 bits at 16 ticks/us. Use its native rollover in microseconds.
@@ -551,18 +624,41 @@ pub fn random_u32_spaced() linksection(".ram_text") u32 {
 }
 
 fn sample_c6_ble(comptime controller_hook: bool) linksection(".ram_text") if (controller_hook) u32 else error{Timeout}!u32 {
-    const cs = microzig.interrupt.enter_critical_section();
+    return sample_hook(C3C6_Sampler{}, controller_hook, &controller_spacing_timeouts);
+}
+
+/// The C6 BLE read, already masked (controller hook) or masked here (task):
+/// the guard, the gate test (a modify restamps), a masked wait until the
+/// spacing from the shared stamp, the read and the stamp. At most `spacing`
+/// snapshots are waited; on a timeout the hook still reads once and counts
+/// it, and the task returns `error.Timeout`.
+fn sample_hook(sampler: anytype, comptime controller_hook: bool, timeouts: *u32) linksection(".ram_text") if (controller_hook) u32 else error{Timeout}!u32 {
+    const cs = sampler.enter_critical_section();
     defer cs.leave();
-    guard_c6_rng();
-    // Same C6 RNG gates and minimum one microsecond as random_u32.
-    // C6 TRM v1.2 §§8.4, 26.3; retain two microseconds of spacing.
-    peripherals.LP_CLKRST.LP_CLK_PO_EN.modify(.{ .FOSC_OEN = 1, .RNG_OEN = 1 });
-    const timer = systimer.Unit.unit0;
-    timer.delay_ticks_resident(comptime 2 * systimer.ticks_per_us() + 1) catch {
-        if (!controller_hook) return error.Timeout;
-        controller_spacing_timeouts +%= 1;
+    sampler.guard();
+    const spacing = c3c6_spacing();
+    const spaced: ?u32 = spaced: {
+        var now = sampler.try_now_ticks() catch break :spaced null;
+        if (sampler.gate_closed() != null) {
+            sampler.open_gate();
+            @atomicStore(u32, sampler.stamp(), now, .monotonic);
+        }
+        const last = @atomicLoad(u32, sampler.stamp(), .monotonic);
+        var waited: u32 = 0;
+        while (now -% last < spacing) : (waited += 1) {
+            if (waited == spacing) break :spaced null;
+            now = sampler.try_now_ticks() catch break :spaced null;
+        }
+        break :spaced now;
     };
-    return peripherals.RNG.DATA;
+    const now = spaced orelse {
+        if (!controller_hook) return error.Timeout;
+        timeouts.* +%= 1;
+        return sampler.read_data();
+    };
+    const value = sampler.read_data();
+    @atomicStore(u32, sampler.stamp(), now, .monotonic);
+    return value;
 }
 
 fn sample_spaced_h2(sampler: anytype, latest: *?SharedSample, apb_hz: u32, timeouts: *u32) linksection(".ram_text") u32 {
@@ -750,6 +846,229 @@ test "H2 task sampling rechecks its deadline when the BLE hook reads RNG" {
     try std.testing.expectEqual(before_contention + 10 * spacing, after_contention);
 }
 
+/// A C3/C6 sampler model: a fake SYSTIMER that advances one tick per read,
+/// fake gate registers, a guard that asserts the mask, and a BLE hook that
+/// can run during the task's unmasked spin or between its spin and its mask.
+const SpacedModel = struct {
+    const Self = @This();
+    const C3Clock = struct { ENB_CK8M: u1 = 1, CK8M_FORCE_PD: u1 = 0, CK8M_FORCE_PU: u1 = 0, DIG_CLK8M_EN: u1 = 0 };
+    const C6Gates = struct { FOSC_OEN: u1 = 1, RNG_OEN: u1 = 1 };
+
+    c3: bool = false,
+    clock: C3Clock = .{},
+    gates: C6Gates = .{},
+    now: u32 = 1000,
+    stamp_word: u32 = 0,
+    masked: bool = false,
+    guarded: bool = false,
+    reads: [16]u32 = undefined,
+    read_count: usize = 0,
+    modifies: usize = 0,
+    last_modify: ?u32 = null,
+    settles: usize = 0,
+    hook_in_spin: usize = 0,
+    hook_before_mask: usize = 0,
+    hook_timeouts: u32 = 0,
+
+    const Section = struct {
+        model: *Self,
+        fn leave(cs: Section) void {
+            cs.model.masked = false;
+            cs.model.guarded = false;
+        }
+    };
+
+    fn enter_critical_section(model: *Self) Section {
+        std.debug.assert(!model.masked);
+        if (model.hook_before_mask != 0) {
+            model.hook_before_mask -= 1;
+            _ = sample_hook(model, true, &model.hook_timeouts);
+        }
+        model.masked = true;
+        return .{ .model = model };
+    }
+
+    fn guard(model: *Self) void {
+        std.debug.assert(model.masked);
+        model.guarded = true;
+    }
+
+    fn require_lp_access(model: *Self) void {
+        std.debug.assert(model.masked and model.guarded);
+    }
+
+    fn stamp(model: *Self) *u32 {
+        return &model.stamp_word;
+    }
+
+    fn now_ticks(model: *Self) u32 {
+        if (!model.masked and model.hook_in_spin != 0) {
+            model.hook_in_spin -= 1;
+            _ = sample_hook(model, true, &model.hook_timeouts);
+        }
+        model.now +%= 1;
+        return model.now;
+    }
+
+    fn try_now_ticks(model: *Self) error{Timeout}!u32 {
+        std.debug.assert(model.masked);
+        model.now +%= 1;
+        return model.now;
+    }
+
+    fn gate_closed(model: *Self) ?bool {
+        model.require_lp_access();
+        return if (model.c3) c3_gate_closed(model.clock) else c6_gate_closed(model.gates);
+    }
+
+    fn open_gate(model: *Self) void {
+        model.require_lp_access();
+        model.modifies += 1;
+        model.last_modify = model.now;
+        if (model.c3) {
+            inline for (@typeInfo(@TypeOf(c3_gate_open)).@"struct".field_names) |name| @field(model.clock, name) = @field(c3_gate_open, name);
+        } else {
+            inline for (@typeInfo(@TypeOf(c6_gate_open)).@"struct".field_names) |name| @field(model.gates, name) = @field(c6_gate_open, name);
+        }
+    }
+
+    fn settle(model: *Self) void {
+        std.debug.assert(model.masked);
+        model.settles += 1;
+        model.now +%= 50 * 16;
+    }
+
+    fn read_data(model: *Self) u32 {
+        model.require_lp_access();
+        const spacing = c3c6_spacing();
+        if (model.read_count != 0)
+            std.debug.assert(model.now -% model.reads[model.read_count - 1] >= spacing);
+        if (model.last_modify) |at| std.debug.assert(model.now -% at >= spacing);
+        model.reads[model.read_count] = model.now;
+        model.read_count += 1;
+        return model.now;
+    }
+};
+
+test "C3/C6 RNG reads are spaced across callers, including a hook between the spin and the mask" {
+    var model: SpacedModel = .{};
+    _ = random_spaced(&model);
+    model.hook_before_mask = 1;
+    _ = random_spaced(&model);
+    _ = random_spaced(&model);
+    try std.testing.expectEqual(4, model.read_count);
+    for (model.reads[1..model.read_count], model.reads[0 .. model.read_count - 1]) |later, earlier|
+        try std.testing.expect(later -% earlier >= c3c6_spacing());
+    try std.testing.expectEqual(0, model.modifies);
+    try std.testing.expectEqual(0, model.hook_timeouts);
+}
+
+test "C3/C6 RNG: a hook read during the unmasked spin extends the spin" {
+    var model: SpacedModel = .{};
+    const first = random_spaced(&model);
+    model.hook_in_spin = 3;
+    const next = random_spaced(&model);
+    try std.testing.expectEqual(5, model.read_count);
+    // The task read follows the last hook read by at least the spacing.
+    try std.testing.expect(next -% model.reads[3] >= c3c6_spacing());
+    try std.testing.expect(next -% first >= 4 * c3c6_spacing());
+    try std.testing.expectEqual(next, model.stamp_word);
+}
+
+test "C3/C6 RNG gate modify runs exactly when a field it writes differs, and restamps" {
+    // C6: each of the two gate fields.
+    for ([_]SpacedModel.C6Gates{ .{}, .{ .FOSC_OEN = 0 }, .{ .RNG_OEN = 0 }, .{ .FOSC_OEN = 0, .RNG_OEN = 0 } }, 0..) |gates, index| {
+        var model: SpacedModel = .{ .gates = gates, .stamp_word = 0 };
+        _ = random_spaced(&model);
+        try std.testing.expectEqual(@as(usize, if (index == 0) 0 else 1), model.modifies);
+        try std.testing.expectEqual(0, model.settles);
+    }
+    // C3: all sixteen states of the four fields; the 50 us allowance only
+    // when the three oscillator fields are not yet forced on.
+    for (0..16) |bits| {
+        const clock: SpacedModel.C3Clock = .{
+            .ENB_CK8M = @truncate(bits),
+            .CK8M_FORCE_PD = @truncate(bits >> 1),
+            .CK8M_FORCE_PU = @truncate(bits >> 2),
+            .DIG_CLK8M_EN = @truncate(bits >> 3),
+        };
+        var model: SpacedModel = .{ .c3 = true, .clock = clock };
+        _ = random_spaced(&model);
+        const open = clock.ENB_CK8M == 0 and clock.CK8M_FORCE_PD == 0 and clock.CK8M_FORCE_PU == 1;
+        try std.testing.expectEqual(@as(usize, if (open and clock.DIG_CLK8M_EN == 1) 0 else 1), model.modifies);
+        try std.testing.expectEqual(@as(usize, if (open) 0 else 1), model.settles);
+        // read_data asserted the read is at least the spacing after the modify.
+        try std.testing.expectEqual(1, model.read_count);
+    }
+}
+
+test "C3 RNG: FORCE_PU set with DIG_CLK8M_EN clear takes the modify and the restamp before the read" {
+    var model: SpacedModel = .{ .c3 = true, .clock = .{ .ENB_CK8M = 0, .CK8M_FORCE_PU = 1, .DIG_CLK8M_EN = 0 }, .stamp_word = 0 };
+    const value = random_spaced(&model);
+    try std.testing.expectEqual(1, model.modifies);
+    try std.testing.expectEqual(0, model.settles);
+    try std.testing.expectEqual(1, model.clock.DIG_CLK8M_EN);
+    try std.testing.expect(value -% model.last_modify.? >= c3c6_spacing());
+}
+
+test "C3/C6 RNG spacing holds across the 32-bit stamp wrap" {
+    var model: SpacedModel = .{ .now = std.math.maxInt(u32) - 5 };
+    model.stamp_word = model.now;
+    const first = random_spaced(&model);
+    try std.testing.expect(first < 100);
+    try std.testing.expect(first -% (std.math.maxInt(u32) - 5) >= c3c6_spacing());
+    const second = random_spaced(&model);
+    try std.testing.expect(second -% first >= c3c6_spacing());
+}
+
+test "C6 BLE hook and random_u32 share the timestamp" {
+    var model: SpacedModel = .{};
+    const task = random_spaced(&model);
+    model.masked = false;
+    const hook = blk: {
+        // The controller calls the hook with interrupts already masked; the
+        // model masks inside sample_hook.
+        break :blk sample_hook(&model, true, &model.hook_timeouts);
+    };
+    try std.testing.expect(hook -% task >= c3c6_spacing());
+    try std.testing.expectEqual(hook, model.stamp_word);
+    const after = random_spaced(&model);
+    try std.testing.expect(after -% hook >= c3c6_spacing());
+    // A closed gate in the hook: modify, restamp, then the full spacing.
+    model.gates = .{ .RNG_OEN = 0 };
+    const gated = try sample_hook(&model, false, &model.hook_timeouts);
+    try std.testing.expectEqual(1, model.modifies);
+    try std.testing.expect(gated -% model.last_modify.? >= c3c6_spacing());
+    try std.testing.expectEqual(0, model.hook_timeouts);
+}
+
+test "C6 checked reads share the spacing and a rejected read still restamps" {
+    const Checks = struct {
+        var model: *SpacedModel = undefined;
+        var result = true;
+        var calls: usize = 0;
+        fn check() bool {
+            std.debug.assert(model.masked);
+            calls += 1;
+            return result;
+        }
+    };
+    var model: SpacedModel = .{};
+    Checks.model = &model;
+    var accepted = false;
+    const first = random_spaced(CheckedSpaced(*SpacedModel){ .inner = &model, .check = Checks.check, .accepted = &accepted });
+    try std.testing.expect(accepted);
+    try std.testing.expectEqual(2, Checks.calls);
+    try std.testing.expectEqual(first, model.stamp_word);
+    Checks.result = false;
+    _ = random_spaced(CheckedSpaced(*SpacedModel){ .inner = &model, .check = Checks.check, .accepted = &accepted });
+    try std.testing.expect(!accepted);
+    try std.testing.expectEqual(model.reads[1], model.stamp_word);
+    // read_data asserts that every read follows the previous one by the spacing.
+    _ = random_spaced(&model);
+    try std.testing.expectEqual(3, model.read_count);
+}
+
 inline fn guard_c6_rng() void {
     if (comptime @import("lp_companion_config.zig").enabled)
         @import("lp_companion_hp.zig").require_hp_owned_lp_access();
@@ -761,25 +1080,54 @@ pub const Check = *const fn () bool;
 /// fails. The foreground caller decides when to retry or change sources.
 pub fn random_u32_checked(check: Check) ?u32 {
     comptime require_sar_option();
-    if (compatibility.chip == .esp32_h2) {
-        var accepted = false;
-        const word = random_h2(CheckedH2Sampler{ .check = check, .accepted = &accepted });
-        return if (accepted) word else null;
-    }
-    const cs = microzig.interrupt.enter_critical_section();
-    defer cs.leave();
-    guard_c6_rng();
-    // Same clock gates and spacing as the C6 path of random_u32.
-    peripherals.LP_CLKRST.LP_CLK_PO_EN.modify(.{ .FOSC_OEN = 1, .RNG_OEN = 1 });
-    time.sleep_us(2);
-    return checked_sample(check, C6_Word{});
+    var accepted = false;
+    const word = if (compatibility.chip == .esp32_h2)
+        random_h2(CheckedH2Sampler{ .check = check, .accepted = &accepted })
+    else
+        random_spaced(CheckedSpaced(C3C6_Sampler){ .inner = .{}, .check = check, .accepted = &accepted });
+    return if (accepted) word else null;
 }
 
-const C6_Word = struct {
-    fn sample(_: C6_Word) u32 {
-        return peripherals.RNG.DATA;
-    }
-};
+/// The C6 path of random_u32 with the checks around its masked read. A
+/// rejected read still restamps, so the next read by any caller is spaced.
+fn CheckedSpaced(comptime Inner: type) type {
+    return struct {
+        const Self = @This();
+        inner: Inner,
+        check: Check,
+        accepted: *bool,
+
+        fn enter_critical_section(self: Self) @TypeOf(self.inner.enter_critical_section()) {
+            return self.inner.enter_critical_section();
+        }
+        fn guard(self: Self) void {
+            self.inner.guard();
+        }
+        fn stamp(self: Self) *u32 {
+            return self.inner.stamp();
+        }
+        fn now_ticks(self: Self) u32 {
+            return self.inner.now_ticks();
+        }
+        fn gate_closed(self: Self) ?bool {
+            return self.inner.gate_closed();
+        }
+        fn open_gate(self: Self) void {
+            self.inner.open_gate();
+        }
+        fn settle(self: Self) void {
+            self.inner.settle();
+        }
+        fn sample(self: Self) u32 {
+            return self.inner.read_data();
+        }
+        fn read_data(self: Self) u32 {
+            const value = checked_sample(self.check, self);
+            self.accepted.* = value != null;
+            return value orelse 0;
+        }
+    };
+}
 
 inline fn checked_sample(check: Check, sampler: anytype) ?u32 {
     const before = check();

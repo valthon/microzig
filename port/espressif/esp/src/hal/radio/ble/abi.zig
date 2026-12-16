@@ -1,5 +1,14 @@
 //! ESP-IDF v6.1.1 components/bt/controller/{esp32c6,esp32h2} and porting/transport.
 //! Keep this ABI paired with the pinned radio libraries (port README, "Radio libraries").
+// A controller failure may be raised while flash is inaccessible.
+pub inline fn halt_cache_off() noreturn {
+    asm volatile (
+        \\csrci mstatus, 8
+        \\1: j 1b
+    );
+    unreachable;
+}
+
 pub const Mbuf = extern struct {
     data: [*]u8,
     flags: u8,
@@ -26,6 +35,15 @@ pub extern fn esp_ble_register_bb_funcs() c_int;
 pub extern fn r_ble_controller_enable(u8) c_int;
 pub extern fn r_esp_ble_ll_set_public_addr([*]const u8) c_int;
 pub extern fn r_esp_ble_msys_init(u16, u16, u16, u16, u8) c_int;
+/// Name the exact runtime-registered targets for the linked placement audit.
+pub inline fn install_paired_hci(comptime route: enum { receive, drop }, comptime event: anytype, comptime acl: anytype, context: ?*anyopaque) void {
+    comptime {
+        @export(event, .{ .name = "esp154_hci_" ++ @tagName(route) ++ "_event" });
+        @export(acl, .{ .name = "esp154_hci_" ++ @tagName(route) ++ "_acl" });
+    }
+    r_ble_hci_trans_cfg_hs(event, context, acl, context);
+}
+
 pub extern fn r_ble_hci_trans_cfg_hs(*const fn ([*]u8, ?*anyopaque) callconv(.c) c_int, ?*anyopaque, *const fn (*Mbuf, ?*anyopaque) callconv(.c) c_int, ?*anyopaque) void;
 pub extern fn r_ble_hci_trans_buf_alloc(c_int) ?[*]u8;
 pub extern fn r_ble_hci_trans_buf_free([*]u8) void;

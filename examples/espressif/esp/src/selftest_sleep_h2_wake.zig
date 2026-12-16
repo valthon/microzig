@@ -76,7 +76,7 @@ fn run() !void {
     _ = usj.wait_for_host(.from_ms(500), &attachment);
 
     if (phase) |returned| {
-        if (returned != .ext1_deep) _ = usj.reconnect(.{ .attachment = &attachment });
+        if (returned != .ext1_deep) _ = usj.reconnect(.{ .attachment = &attachment }) catch |err| switch (err) {};
         try console.check_usb();
         std.log.info("SELFTEST {s} phase={s} reset=0x{x} wake=0x{x} pre_ext=0x{x} pre_holds=0x{x} early_gpio=0x{x} late_gpio=0x{x}", .{
             test_name,                 @tagName(returned), @backingInt(boot.reset), boot.wake.raw,
@@ -193,7 +193,7 @@ fn light_pin(periods: Periods, attachment: *usj.Attachment, ext: bool, level: u1
     const fallback = Periods.cycles(periods.slow, 500_000);
     // Disconnect requires interrupts masked from begin() through finish().
     const usb_cs = microzig.interrupt.enter_critical_section();
-    const usb = usj.Disconnect.begin(.{ .attachment = attachment });
+    const usb = usj.Disconnect.begin(.{ .attachment = attachment }) catch |err| switch (err) {};
     const before = p.PMU.SLP_WAKEUP_STATUS0.read().WAKEUP_CAUSE;
     const result = sleep.enter_light_sleep(.{
         .timer_ticks = fallback,
@@ -312,7 +312,7 @@ fn deep_ext1(periods: Periods, attachment: *usj.Attachment) !void {
     flush_logs();
     // Disconnect requires interrupts masked from begin() through finish().
     const usb_cs = microzig.interrupt.enter_critical_section();
-    const usb = usj.Disconnect.begin(.{ .attachment = attachment });
+    const usb = usj.Disconnect.begin(.{ .attachment = attachment }) catch |err| switch (err) {};
     before_deep_wake.* = p.PMU.SLP_WAKEUP_STATUS0.read().WAKEUP_CAUSE;
     mark(.ext1_deep, @truncate(sleep.rtc_ticks()));
     const result = sleep.enter_deep_sleep(.{

@@ -19,6 +19,10 @@ pub var after_recommit: ?*const fn () void = null;
 pub var after_commit: ?*const fn () void = null;
 pub var after_drain: ?*const fn () void = null;
 pub var pads_enabled = true;
+/// A live radio lifecycle, as analog.sleep_blocked() reports it on the C6.
+pub var radio_active = false;
+/// Whether the caller was masked at the last radio check.
+pub var radio_checked_masked: ?bool = null;
 pub var after_status: ?*const fn () void = null;
 pub var after_clear: ?*const fn (u32) void = null;
 pub var after_unmask: ?*const fn () void = null;
@@ -94,6 +98,8 @@ pub fn reset() void {
     after_commit = null;
     after_drain = null;
     pads_enabled = true;
+    radio_active = false;
+    radio_checked_masked = null;
     after_status = null;
     after_byte = null;
     before_service_write = null;

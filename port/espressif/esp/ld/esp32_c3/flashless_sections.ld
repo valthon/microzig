@@ -57,5 +57,8 @@ SECTIONS
     microzig_heap_end   = .;
   } > DRAM
 
+  /* The HP boot stack descends from microzig_heap_end. Leave room above static RAM. */
+  ASSERT(microzig_heap_end >= microzig_heap_start + 12K, "ESP HP image requires at least 12 KiB for the boot stack")
+
   PROVIDE(__global_pointer$ = microzig_data_start + 0x800);
 }

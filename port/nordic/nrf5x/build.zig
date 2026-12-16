@@ -420,21 +420,28 @@ fn add_ble_host_tests(b: *std.Build, test_step: *std.Build.Step, optimize: std.b
         .root_source_file = b.path("src/hal/radio/ble/host_microzig.zig"),
         .imports = &.{.{ .name = "drivers", .module = host_drivers }},
     });
+    const glue = b.createModule(.{
+        .root_source_file = b.path("src/hal.zig"),
+        .target = b.graph.host,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "microzig", .module = host_microzig },
+            .{ .name = "nrf5x_build_options", .module = hal_build_options(b, false) },
+        },
+    });
     const glue_tests = b.addRunArtifact(b.addTest(.{
         .name = "ble_glue",
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("src/hal.zig"),
-            .target = b.graph.host,
-            .optimize = optimize,
-            .imports = &.{
-                .{ .name = "microzig", .module = host_microzig },
-                .{ .name = "nrf5x_build_options", .module = hal_build_options(b, false) },
-            },
-        }),
+        .root_module = glue,
         .filters = &.{ "ble:", "identity:", "ppi:" },
     }));
     glue_tests.stdio = .inherit;
     test_step.dependOn(&glue_tests.step);
+    test_step.dependOn(&b.addRunArtifact(b.addTest(.{
+        .name = "ble_glue_observing",
+        .root_module = glue,
+        .filters = &.{"ble: reply slot is returned before sdc_hci_get"},
+        .test_runner = .{ .path = b.path("src/hal/radio/ble/observation_test_runner.zig"), .mode = .simple },
+    })).step);
 
     const hci = b.createModule(.{
         .root_source_file = b.path("src/hal/radio/ble/hci_command.zig"),

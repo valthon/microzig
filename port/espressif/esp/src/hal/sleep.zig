@@ -182,7 +182,7 @@ pub fn enter_light_sleep(config: Config) Error!WakeCause {
         (40_000_000 / (@as(u32, sysclk.PRE_DIV_CNT) + 1)) / 1_000_000
     else if (SYSTEM.CPU_PER_CONF.read().CPUPERIOD_SEL == 0) 80 else 160;
     const disconnected = if (config.usb_policy == .disconnect_and_reenumerate)
-        usb_serial_jtag.Disconnect.begin(config.usb_reattach)
+        try usb_serial_jtag.Disconnect.begin(config.usb_reattach)
     else
         null;
     // Registered before clock/power restoration defers: reconnect runs last,

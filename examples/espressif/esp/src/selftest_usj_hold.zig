@@ -362,7 +362,7 @@ fn exercise_detach() void {
         hal.time.sleep_ms(100);
         detached.attach();
     } else {
-        _ = usj.reconnect(.{});
+        _ = usj.reconnect(.{}) catch @panic("reconnect refused: a radio is live");
     }
     std.log.info("USJ REATTACHED", .{});
 }
@@ -384,7 +384,7 @@ fn zero_no_reader() bool {
     const timed_out = if (usj.write_blocking("USJ RAW NO READER", deadline(250))) |_| false else |err| err == error.Timeout;
     if (hal.compatibility.chip == .esp32_c3) detached.attach() else _ = reattach(saved);
     // Exercise the short pad-transition sections with host waits between them.
-    _ = usj.reconnect(.{ .bus_reset_timeout = .from_ms(250) });
+    _ = usj.reconnect(.{ .bus_reset_timeout = .from_ms(250) }) catch @panic("reconnect refused: a radio is live");
     return timed_out;
 }
 

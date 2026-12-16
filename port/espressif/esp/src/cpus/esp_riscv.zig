@@ -194,7 +194,7 @@ pub const interrupt = struct {
     };
 
     pub fn expect_handler(comptime int: Interrupt, comptime expected_handler: InterruptHandler) void {
-        const actual_handler = @field(microzig.options.interrupts, @tagName(int));
+        const actual_handler = interrupt_at(@tagName(int));
         if (!std.meta.eql(actual_handler, expected_handler))
             @compileError(std.fmt.comptimePrint("interrupt {t} not set to the expected handler", .{int}));
     }
@@ -357,7 +357,7 @@ fn _vector_table() align(256) linksection(".ram_vectors") callconv(.naked) void 
 
         const usj_slot = if (@hasDecl(usb_serial_jtag, "interrupt_slot") and @hasDecl(usb_serial_jtag, "interrupt_handler")) usb_serial_jtag.interrupt_slot else null;
         for (@typeInfo(InterruptOptions).@"struct".field_names) |field_name| {
-            const configured = @field(microzig.options.interrupts, field_name);
+            const configured = interrupt_at(field_name);
             const handler: InterruptHandler = if (usj_slot != null and std.mem.eql(u8, field_name, @tagName(usj_slot.?))) usj_irq: {
                 if (configured != null or (lp_companion_enabled and usj_slot.? == .interrupt31))
                     @compileError("usb_serial_jtag_log_interrupt conflicts with an installed handler");
@@ -626,6 +626,12 @@ pub const csr = struct {
 
     pub const Csr = riscv32_common.csr.Csr;
 };
+
+fn interrupt_at(comptime name: []const u8) ?InterruptHandler {
+    if (microzig.config.has_hal and @hasDecl(microzig.hal, "interrupt_at") and microzig.hal.compatibility.chip == .esp32_h2)
+        return microzig.hal.interrupt_at(name);
+    return @field(microzig.options.interrupts, name);
+}
 
 extern fn lp_companion_bench_arm_watchdog() void;
 extern fn lp_companion_capture_boot() void;

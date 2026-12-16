@@ -11,14 +11,23 @@
 //! reaches it through this file, which `hal.radio` does not export.
 const std = @import("std");
 const Allocator = std.mem.Allocator;
-const microzig = @import("microzig");
+const tlsf = @import("tlsf.zig");
+const Tlsf = tlsf.Tlsf;
 const host_test = @import("callback_context.zig").host_test;
 
+/// A TLSF heap (`tlsf.zig`): constant time per allocation and free under its
+/// interrupt guard, because the BLE link-layer IRQ allocates through it.
 pub const SharedHeap = struct {
-    heap: microzig.Allocator,
+    heap: Tlsf,
 
-    pub fn init(buffer: []u8) microzig.Allocator.Error!SharedHeap {
-        return .{ .heap = try .init_with_buffer(buffer) };
+    /// The largest buffer `init` accepts.
+    pub const max_buffer_len = tlsf.max_buffer_len;
+
+    /// A heap over `buffer`. A buffer longer than `max_buffer_len` (256 KiB)
+    /// returns `error.BufferTooLarge`; one too short for a single block
+    /// returns `error.BufferTooSmall`.
+    pub fn init(buffer: []u8) tlsf.Error!SharedHeap {
+        return .{ .heap = try .init(buffer) };
     }
 };
 

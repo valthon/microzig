@@ -376,7 +376,7 @@ pub fn main() void {
     hal.system.enable_clocks_and_release_reset(.{ .usb_device = true });
     p.USB_DEVICE.CONF0.modify(.{ .PHY_SEL = 0, .PAD_PULL_OVERRIDE = 0, .USB_PAD_ENABLE = 1 });
     if (boot_decision != .fresh) {
-        _ = usb.reconnect(.{});
+        _ = usb.reconnect(.{}) catch @panic("reconnect refused: a radio is live");
     }
 
     const result: anyerror!u8 = if (boot_decision.runs_test()) run_test: {

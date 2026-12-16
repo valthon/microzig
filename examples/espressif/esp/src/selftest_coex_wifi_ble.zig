@@ -239,10 +239,10 @@ fn report_loop() noreturn {
 }
 
 pub fn main() void {
-    // The scheduler runs from RAM, leaving less application heap for the
-    // 8 KiB task stack and radio allocations. Reserve 152 KiB for the main
-    // stack to leave room for both.
-    var heap = microzig.Allocator.init_with_heap(152 * 1024) catch |err| {
+    // The scheduler and the shared radio heap's allocator run from RAM,
+    // leaving less application heap for the 8 KiB task stack and radio
+    // allocations. Reserve 144 KiB for the main stack to leave room for both.
+    var heap = microzig.Allocator.init_with_heap(144 * 1024) catch |err| {
         fail("heap", err);
         report_loop();
     };
