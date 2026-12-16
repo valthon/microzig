@@ -328,7 +328,7 @@ every poll pending, and so does a replay that runs out of space.
 | EC-JPAKE on nRF52840 | seconds in one `process` call | measured | nothing else runs while a joiner or a commissioner computes it, so a commissioner's sleepy children miss polls and retry. The main stack stays under 8 KiB |
 | Staging deadline | 10 ms | design choice: an immediate ACK is the only wait it covers, and lasts under a millisecond. It starts after held keys are installed; past it the frame fails and the layer above retries. `next_deadline` includes it, so a sleeping application wakes | `tx_staged`, `scan_staged` |
 | Frame counter writes | one per 1000 frames | `OPENTHREAD_CONFIG_STORE_FRAME_COUNTER_AHEAD` | flash wear, erase rate |
-| Millisecond and microsecond clocks | u32, wrapping | `alarm-milli.h`, `alarm-micro.h` | deadlines compare as `now - t0 >= dt` in u32 |
+| Millisecond and microsecond clocks | u32, wrapping | `alarm-milli.h`, `alarm-micro.h` | `StartAt` places `t0` within half the u32 range of now and stores an absolute 64-bit deadline; an alarm fires once now reaches it, however late it is serviced |
 | Radio time | `IEEE802154_Radio.now_us` | [ieee802154.md](ieee802154.md) | `otPlatRadioGetNow`, frame timestamps |
 
 Turnaround (ACKs, frame pending) belongs to the radio driver and has no row here.

@@ -12,8 +12,12 @@ const Kind = enum(u1) {
         };
     }
 
+    fn ticks(kind: Kind, us: u64) u64 {
+        return us / kind.tick_us();
+    }
+
     fn now(kind: Kind, us: u64) u32 {
-        return @truncate(us / kind.tick_us());
+        return @truncate(kind.ticks(us));
     }
 };
 
@@ -21,7 +25,7 @@ pub fn process(node: *owner.Owner, instance: *c.otInstance) void {
     inline for (.{ Kind.milli, Kind.micro }) |kind| {
         const index = @backingInt(kind);
         if (node.alarms[index]) |alarm| {
-            if (alarm.remaining(kind.now(node.now_us())) == 0) {
+            if (alarm.remaining(kind.ticks(node.now_us())) == 0) {
                 node.alarms[index] = null;
                 switch (kind) {
                     .milli => c.otPlatAlarmMilliFired(instance),
@@ -37,8 +41,8 @@ pub fn next_deadline(node: *const owner.Owner, now: u64) ?u64 {
     inline for (.{ Kind.milli, Kind.micro }) |kind| {
         if (node.alarms[@backingInt(kind)]) |alarm| {
             const tick = kind.tick_us();
-            const remaining = alarm.remaining(kind.now(now));
-            const deadline = if (remaining == 0) now else (now - now % tick) +| (@as(u64, remaining) * tick);
+            const remaining = alarm.remaining(kind.ticks(now));
+            const deadline = if (remaining == 0) now else (now - now % tick) +| (remaining *| tick);
             earliest = @min(earliest orelse deadline, deadline);
         }
     }
@@ -54,11 +58,13 @@ export fn otPlatAlarmMicroGetNow() u32 {
 }
 
 export fn otPlatAlarmMilliStartAt(instance: *c.otInstance, start: u32, duration: u32) void {
-    owner.from(instance).alarms[@backingInt(Kind.milli)] = .{ .start = start, .duration = duration };
+    const node = owner.from(instance);
+    node.alarms[@backingInt(Kind.milli)] = .arm(Kind.milli.ticks(node.now_us()), start, duration);
 }
 
 export fn otPlatAlarmMicroStartAt(instance: *c.otInstance, start: u32, duration: u32) void {
-    owner.from(instance).alarms[@backingInt(Kind.micro)] = .{ .start = start, .duration = duration };
+    const node = owner.from(instance);
+    node.alarms[@backingInt(Kind.micro)] = .arm(Kind.micro.ticks(node.now_us()), start, duration);
 }
 
 export fn otPlatAlarmMilliStop(instance: *c.otInstance) void {
