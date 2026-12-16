@@ -162,6 +162,19 @@ test "instance routing keeps alarms and EUI-64s separate" {
     try std.testing.expectEqual(@as(?u64, 2000), second.next_deadline());
     first_clock.elapse_time(32);
     try std.testing.expect(first.wake());
+    // A reference time ahead of now: fires at start + duration, not at once.
+    c.otPlatAlarmMicroStartAt(first.instance, 0x10 + 100, 50);
+    try std.testing.expectEqual(@as(?u64, 0x100000010 + 150), first.next_deadline());
+    first_clock.elapse_time(149);
+    try std.testing.expectEqual(@as(?u64, 0x100000010 + 150), first.next_deadline());
+    first_clock.elapse_time(1);
+    try std.testing.expectEqual(@as(?u64, 0x100000010 + 150), first.next_deadline());
+    // The longest duration the contract allows, serviced one tick late,
+    // is due rather than postponed.
+    c.otPlatAlarmMicroStartAt(first.instance, 0x10 + 150, 0x7fffffff);
+    try std.testing.expectEqual(@as(?u64, 0x100000010 + 150 + 0x7fffffff), first.next_deadline());
+    first_clock.elapse_time(0x80000000);
+    try std.testing.expectEqual(@as(?u64, 0x100000010 + 150 + 0x80000000), first.next_deadline());
     c.otPlatAlarmMicroStop(first.instance);
     c.otPlatAlarmMilliStop(second.instance);
 }

@@ -36,11 +36,21 @@ pub const Owner = struct {
 };
 
 pub const Alarm = struct {
-    start: u32,
-    duration: u32,
+    /// Absolute deadline in alarm ticks since boot.
+    deadline: u64,
 
-    pub fn remaining(self: Alarm, now: u32) u32 {
-        return self.duration -| (now -% self.start);
+    /// OpenThread `alarm-milli.h`/`alarm-micro.h`: fire `duration` ticks
+    /// after `start`, a 32-bit time that may lie behind or ahead of now. The
+    /// start is placed once, at arming, within half the counter range of
+    /// `now` (ticks since boot), as OpenThread's own time comparisons do.
+    pub fn arm(now: u64, start: u32, duration: u32) Alarm {
+        const offset: i32 = @bitCast(start -% @as(u32, @truncate(now)));
+        const target = @as(i128, now) + offset + duration;
+        return .{ .deadline = @intCast(@max(target, 0)) };
+    }
+
+    pub fn remaining(self: Alarm, now: u64) u64 {
+        return self.deadline -| now;
     }
 };
 
