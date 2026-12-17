@@ -2098,10 +2098,7 @@ pub const State = struct {
         if (!same_arm) {
             switch (self.handoff(executor, out, .quiet)) {
                 .retired => {},
-                .busy => {
-                    self.resume_listening(executor, out);
-                    return error.Busy;
-                },
+                .busy => return self.refuse_busy(executor, out),
                 .fault => return error.Aborted,
             }
             self.retire_window(out, false);
@@ -2120,16 +2117,10 @@ pub const State = struct {
         if (self.queue.available(false) < credits) return error.Busy;
         switch (self.handoff(executor, out, .quiet)) {
             .retired => {},
-            .busy => {
-                self.resume_listening(executor, out);
-                return error.Busy;
-            },
+            .busy => return self.refuse_busy(executor, out),
             .fault => return error.Aborted,
         }
-        if (!self.queue.reserve(operation, credits, false)) {
-            self.resume_listening(executor, out);
-            return error.Busy;
-        }
+        if (!self.queue.reserve(operation, credits, false)) return self.refuse_busy(executor, out);
         // The admitted producer replaces an RX break hold. Its continuation
         // listens again with no new hold.
         self.retire_hold(out);
@@ -2184,6 +2175,16 @@ pub const State = struct {
         self.settings_index = candidate;
         self.applying_settings = null;
         out.add(.publish_settings);
+    }
+
+    /// Refuse a call as Busy after its handoff STOP retired RX. Listening
+    /// resumes first, and a restart that fails its start check makes the
+    /// refusal Aborted.
+    fn refuse_busy(self: *State, executor: anytype, out: *Actions) Radio.Error {
+        const arm = self.arm;
+        self.resume_listening(executor, out);
+        if (self.arm != arm) self.verify_start(executor, out);
+        return if (self.dispatch_fault) error.Aborted else error.Busy;
     }
 
     fn verify_start(self: *State, executor: anytype, out: *Actions) void {
@@ -2566,6 +2567,7 @@ pub const TestMac = struct {
     rx_starts: u32 = 0,
     rx_start_mask: Bits = .{},
     startup_failure: ?Radio.FaultReason = null,
+    guard: ?Evidence = null,
     /// Data RX losses the arbiter counter would latch.
     data_losses: u32 = 0,
     /// Parks that retired an RX break hold.
@@ -2711,7 +2713,11 @@ pub const TestMac = struct {
                 self.final_reads += 1;
                 break :blk self.final;
             },
-            .guard => Evidence{},
+            .guard => blk: {
+                const sample = self.guard orelse Evidence{};
+                self.guard = null;
+                break :blk sample;
+            },
             .startup => Evidence{ .failure = self.startup_failure },
         };
         evidence.now = self.now;
@@ -4371,4 +4377,30 @@ test "park holds queued notifications through isolation and the last restore clo
     state.end_peer_park();
     try std.testing.expectEqual(1, observer.calls);
     try std.testing.expect(!(try mac.sample_park()).unit0.before(cutoff));
+}
+
+test "Busy after a handoff STOP becomes Aborted when the restored RX fails its start check" {
+    const bytes = [_]u8{ 1, 8, 7, 0x34, 0x12, 1, 0 };
+    const Refused = enum { receive, scan, cca, tx };
+    inline for ([_]Refused{ .receive, .scan, .cca, .tx }) |operation| {
+        var state: State = .{ .installed = true, .phase = .I };
+        var mac: TestMac = .{ .now = 100 };
+        var event: ?Radio.Event = null;
+        state.generations[0].filter = .{ .pan = 0x1234, .short = 1 };
+        try std.testing.expectEqual(Reply.ok, state.dispatch(&mac, &.{ .receive = 11 }, &event));
+        const rx_starts = mac.rx_starts;
+        state.rx_dma[0] = bytes.len + Radio.fcs_len;
+        @memcpy(state.rx_dma[1..][0..bytes.len], &bytes);
+        mac.guard = .{ .bits = .{ .rx_end = true }, .quiescent = false };
+        mac.startup_failure = .producer_revocation;
+        const call: Call = switch (operation) {
+            .receive => .{ .receive = 12 },
+            .scan => .{ .scan = .{ .channel = 11, .duration = 100 } },
+            .cca => .cca,
+            .tx => .{ .tx = .{ .len = try state.stage_tx(&bytes), .channel = 11, .cca = true, .max_backoffs = 1, .retries = 0 } },
+        };
+        try std.testing.expectEqual(Reply{ .failure = error.Aborted }, state.dispatch(&mac, &call, &event));
+        try std.testing.expectEqual(rx_starts + 1, mac.rx_starts);
+        try std.testing.expect(state.dispatch_fault);
+    }
 }
