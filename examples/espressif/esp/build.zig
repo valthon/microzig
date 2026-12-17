@@ -1445,11 +1445,11 @@ pub fn build(b: *std.Build) void {
                     .single_threaded = true,
                 });
 
-                // The triple bench only sends UDP probes. Omit its unused
-                // TCP stack to keep both policies in the factory app slot.
+                // The triple bench uses DHCP and sends UDP probes to numeric
+                // IPv4 addresses. Omit TCP, DNS and IPv6 to fit the factory slot.
                 var c_macros: std.ArrayList([]const u8) = .empty;
                 if (use_coex_wifi and use_coex_ble)
-                    c_macros.append(b.allocator, "LWIP_TCP=0") catch @panic("OOM");
+                    c_macros.appendSlice(b.allocator, &.{ "LWIP_TCP=0", "LWIP_DNS=0", "LWIP_IPV6=0" }) catch @panic("OOM");
                 // Keep both endpoints of a one-second window at the 100 ms scoring cadence.
                 if (wifi_pair and !shared_reset_bench)
                     c_macros.appendSlice(b.allocator, &.{ "ARP_QUEUEING=1", "ARP_QUEUE_LEN=11" }) catch @panic("OOM");
