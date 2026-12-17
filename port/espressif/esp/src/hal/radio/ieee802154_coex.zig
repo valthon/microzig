@@ -219,7 +219,12 @@ const BreakClock = struct {
     inline fn sample(self: *BreakClock, now: ?i64) i64 {
         if (self.active) {
             if (self.first) |base| {
-                if (self.failed or self.polls == break_poll_limit or now == null or now.? < self.last) {
+                if (self.failed) return base +% 4;
+                if (self.polls >= break_poll_limit) {
+                    self.polls = break_poll_limit + 1;
+                    return base +% 4;
+                }
+                if (now == null or now.? < self.last) {
                     self.failed = true;
                     return base +% 4;
                 }
@@ -233,6 +238,13 @@ const BreakClock = struct {
         return self.last;
     }
 };
+
+const BreakStatus = enum { ready, clock_fault, entry_mismatch, poll_budget };
+
+fn break_status(sampled: BreakClock) BreakStatus {
+    if (sampled.failed) return .clock_fault;
+    return if (sampled.polls > break_poll_limit) .poll_budget else .ready;
+}
 
 var clock: BreakClock = .{};
 
@@ -716,16 +728,16 @@ pub fn lock_while_parked(mutex: *rtos.Mutex, park: anytype) ParkTimingError!void
 pub fn time_us() linksection(".iram1.esp154") callconv(.c) i64 {
     const cs = microzig.interrupt.enter_critical_section();
     defer cs.leave();
-    if (clock.active and (clock.failed or clock.polls == break_poll_limit)) return clock.sample(null);
+    if (clock.active and (clock.failed or clock.polls >= break_poll_limit)) return clock.sample(null);
     return clock.sample(if (counter_ticks()) |ticks| @intCast(ticks / 16) else null);
 }
 
-pub fn run_break(comptime bench_enabled: bool, force_launch: bool) linksection(".iram1.esp154") struct { clock_ok: bool, launched: bool } {
+pub fn run_break(comptime bench_enabled: bool, force_launch: bool) linksection(".iram1.esp154") struct { status: BreakStatus, launched: bool } {
     clock = .{ .active = true, .last = clock.last };
     if (bench_enabled and force_launch) {
         if (!bench_launch_entry_matches()) {
             clock.active = false;
-            return .{ .clock_ok = false, .launched = false };
+            return .{ .status = .entry_mismatch, .launched = false };
         }
         comptime @export(&bench_launch_entry, .{ .name = "esp154_bench_launch_entry" });
         esp154_bench_launch_entry();
@@ -733,7 +745,7 @@ pub fn run_break(comptime bench_enabled: bool, force_launch: bool) linksection("
         c.esp_coex_ieee802154_coex_break_notify();
     }
     clock.active = false;
-    return .{ .clock_ok = !clock.failed, .launched = clock.first != null };
+    return .{ .status = break_status(clock), .launched = clock.first != null };
 }
 
 extern const hal_ieee802154_coex_break_notify: [10]u16;
@@ -794,7 +806,7 @@ test "break clock exits through the blob STOP path on invalid or stalled samples
     var stalled: BreakClock = .{ .active = true };
     for (0..break_poll_limit) |_| try std.testing.expectEqual(90, stalled.sample(90));
     try std.testing.expectEqual(94, stalled.sample(90));
-    try std.testing.expect(stalled.failed);
+    try std.testing.expectEqual(.poll_budget, break_status(stalled));
     stalled.active = false;
     try std.testing.expectEqual(91, stalled.sample(91));
 }
@@ -817,4 +829,17 @@ test "fresh K aborts earn no completion and a post-hook PPDU fails verification"
     try std.testing.expect(!valid_recovery_latches(0x20, 7));
     try std.testing.expect(!valid_recovery_latches(0x21, 18));
     try std.testing.expect(!valid_recovery_latches(0x800, 0));
+}
+
+test "K poll exhaustion is distinct from a snapshot failure" {
+    for ([_]bool{ false, true }) |advancing| {
+        var scripted: BreakClock = .{ .active = true };
+        for (0..break_poll_limit + 1) |i| _ = scripted.sample(if (advancing) @intCast(90 + i) else 90);
+        try std.testing.expectEqual(.poll_budget, break_status(scripted));
+    }
+
+    var invalid: BreakClock = .{ .active = true };
+    _ = invalid.sample(90);
+    _ = invalid.sample(89);
+    try std.testing.expectEqual(.clock_fault, break_status(invalid));
 }

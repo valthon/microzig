@@ -4,11 +4,12 @@ const Radio = @import("drivers").base.IEEE802154_Radio;
 const core = @import("portable_core.zig");
 const ref = @import("reference_model.zig");
 const header = @import("header.zig");
+const enhanced_mac = @import("portable_enhanced.zig");
 
 pub const Ack = struct {
     arm: u32,
     slot: u8,
-    bytes: [12]u8 = @splat(0),
+    bytes: [ref.max_ack_frame_len]u8 = @splat(0),
     len: u8,
     autonomous: bool,
     power: i8,
@@ -50,6 +51,7 @@ pub const Mac = struct {
     peak: i8 = 0,
     clear: bool = false,
     rssi: ?i8 = null,
+    rssi_offset: i8 = 0,
     pending_bit: ?bool = null,
     ack_power: i8 = 0,
     crc: bool = true,
@@ -201,7 +203,11 @@ pub const Mac = struct {
                 .pan => |v| .{ .pan = v },
                 .short => |v| .{ .short = v },
                 .extended => |v| .{ .extended = v },
-                .coordinator => |v| .{ .coordinator = v },
+                .coordinator => |v| .{ .coordinator = if (core.enhanced) .{ .enabled = v } else v },
+                .accept_unaddressed => |v| if (core.enhanced)
+                    .{ .coordinator = .{ .enabled = v, .accept_unaddressed = true } }
+                else
+                    unreachable,
                 .promiscuous => |v| .{ .promiscuous = v },
                 .idle => |v| .{ .idle = v },
                 .power => |v| .{ .power = v },
@@ -295,9 +301,47 @@ pub const Mac = struct {
         return true;
     }
 
+    pub fn clear_security(_: *Mac) void {}
+
+    pub fn wipe_security(_: *Mac) bool {
+        return true;
+    }
+
+    pub fn security_disabled(_: *Mac) bool {
+        return true;
+    }
+
+    pub fn frame_readback_fence(_: *Mac, _: []u8) void {}
+
+    pub fn launch_tx_command(self: *Mac, _: bool, target: ?u64) enhanced_mac.TxCommand {
+        if (target) |command_us| {
+            if (enhanced_mac.command_late(self.now, command_us)) return .late;
+            self.now = @max(self.now, command_us);
+        }
+        return .issued;
+    }
+
+    pub fn seal_frame(_: *Mac, _: *const [16]u8, _: [8]u8, _: u3, _: u32, _: []u8, _: usize, _: usize) bool {
+        // The ledger compares header octets. The engine writes the MIC on air.
+        return true;
+    }
+
     pub fn apply(self: *Mac, state: *core.State, actions: []const core.Action) void {
         for (actions) |original| {
             const action = if (self.launch_mutation) |mutation| mutate_launch(original, mutation) orelse continue else original;
+            if (comptime core.enhanced) switch (action) {
+                .notify_enhanced_ack => if (!state.prepare_ack(self) or
+                    !enhanced_mac.ack_on_time(@import("portable-host-options").is_h2, state.now, self.now))
+                {
+                    state.lifecycle.security_results.ack_withheld = true;
+                    continue;
+                },
+                .tx_start => if (!state.launch_prepared_tx(self)) {
+                    state.lifecycle.security_results.tx_refused = true;
+                    continue;
+                },
+                else => {},
+            };
             if (action != .clear and action != .clear_stale) self.record_action(state, action);
             switch (action) {
                 .install_rx_dma, .install_tx_dma, .install_peer_dma, .install_own_ack_dma => if (self.modem_dma_mode) |mode| {
@@ -430,6 +474,9 @@ pub const Mac = struct {
                     if (!self.event_mask.ed_end or !self.event_mask.rx_abort) self.missing_route = true;
                     self.channel = ed.channel;
                     self.next_arm(.M);
+                    if (comptime core.entropy_enabled) if (state.measurement.?.entropy) |*arm| {
+                        arm.started = self.now;
+                    };
                     self.reach(.arm);
                 },
                 .notify_enhanced_ack => {
@@ -716,7 +763,7 @@ pub const Mac = struct {
                                 2...6, 8, 9 => self.rx_active = false,
                                 else => {},
                             }
-                            if (latch.reason == 16 or latch.reason == 18) {
+                            if (latch.reason == 16 or latch.reason == 18 or (core.enhanced and latch.reason == 19 and self.ack_index != null)) {
                                 if (self.ack_count != 0 and self.acks[self.ack_count - 1].arm == self.arm)
                                     self.acks[self.ack_count - 1].lost = true;
                                 self.ack_index = null;

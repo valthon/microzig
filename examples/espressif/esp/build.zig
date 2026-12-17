@@ -644,6 +644,78 @@ pub fn build(b: *std.Build) void {
     missing_marker.exe.expect_errors = .{ .contains = "declare esp_ieee802154_portable in the image root to use the portable C6 target" };
     test_step.dependOn(&missing_marker.exe.step);
 
+    const ram_placement_checker = b.addExecutable(.{
+        .name = "check-ram-placement",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/check_ram_placement.zig"),
+            .target = b.graph.host,
+        }),
+    });
+    const enhanced_probe = b.addWriteFiles().add("portable_step2_probe.zig",
+        \\const std = @import("std");
+        \\const microzig = @import("microzig");
+        \\const probe = @import("probe");
+        \\const portable = microzig.hal.radio.ieee802154_portable;
+        \\pub const panic = microzig.panic;
+        \\pub const std_options = microzig.std_options(.{});
+        \\const h2 = microzig.hal.compatibility.chip == .esp32_h2;
+        \\pub const rng_sar_entropy = true;
+        \\pub const ieee802154_enhanced = probe.enhanced;
+        \\pub const esp_ieee802154_portable: microzig.hal.radio.Portable802154 = .{ .wake = .cpu_interrupt_1 };
+        \\pub const microzig_options: microzig.Options = .{
+        \\    .interrupts = .{
+        \\        .interrupt29 = portable.interrupt_handler,
+        \\        .interrupt30 = if (h2) null else microzig.hal.radio.interrupt_handler,
+        \\        .interrupt31 = if (h2) null else microzig.hal.rtos.interrupt_handler,
+        \\    },
+        \\    .cpu = .{ .interrupt_stack = .{ .enable = true, .size = 8192 } },
+        \\    .hal = .{
+        \\        .rtos = .{ .enable = !h2 },
+        \\        .radio = .{ .radios = .{ .wifi = false, .ieee802154 = true } },
+        \\    },
+        \\};
+        \\comptime { _ = microzig.export_startup(); }
+        \\var storage: [32 * 1024]u8 = undefined;
+        \\var device: portable.Radio = .{};
+        \\pub fn main() void {
+        \\    var heap = std.heap.FixedBufferAllocator.init(&storage);
+        \\    device.init(heap.allocator()) catch @panic("radio init");
+        \\    var seed: [32]u8 = undefined;
+        \\    device.entropy_fill(&seed) catch @panic("no entropy");
+        \\    const radio = device.ieee802154_radio();
+        \\    if (radio.capabilities().enhanced_ack != probe.enhanced) @panic("enhanced option");
+        \\    if (probe.enhanced) radio.set_accept_unaddressed(true) catch @panic("address filter");
+        \\    radio.enable() catch @panic("radio enable");
+        \\    radio.receive(11) catch @panic("radio receive");
+        \\    while (true) _ = radio.poll();
+        \\}
+    );
+    const step2_firmware = b.step("test-portable-step2", "Build portable enhanced and entropy-only firmware");
+    test_step.dependOn(step2_firmware);
+    for ([_]struct { name: []const u8, h2: bool, enhanced: bool }{
+        .{ .name = "portable-c6-enhanced-probe", .h2 = false, .enhanced = true },
+        .{ .name = "portable-h2-enhanced-probe", .h2 = true, .enhanced = true },
+        .{ .name = "portable-h2-entropy-probe", .h2 = true, .enhanced = false },
+    }) |case| {
+        const fixture = mb.add_firmware(.{
+            .name = case.name,
+            .target = esp.with_portable_ieee802154(if (case.h2) esp.chips.esp32_h2 else esp.chips.esp32_c6),
+            .root_source_file = enhanced_probe,
+            .optimize = .ReleaseSmall,
+        });
+        const options = b.addOptions();
+        options.addOption(bool, "enhanced", case.enhanced);
+        fixture.exe.root_module.addOptions("probe", options);
+        if (case.enhanced) {
+            fixture.exe.link_emit_relocs = true;
+            fixture.exe.root_module.strip = false;
+            const check = b.addRunArtifact(ram_placement_checker);
+            check.addFileArg(fixture.exe.getEmittedBin());
+            check.addArg("--esp154");
+            step2_firmware.dependOn(&check.step);
+        } else fixture.exe.getEmittedBin().addStepDependencies(step2_firmware);
+    }
+
     const usj_pend_source = b.addWriteFiles().add("usj_pend_probe.zig",
         \\const microzig = @import("microzig");
         \\const probe = @import("usj_pend_probe_options");
@@ -1034,13 +1106,6 @@ pub fn build(b: *std.Build) void {
     // Check the scheduler and BLE controller callback paths in linked firmware.
     // Debug and ReleaseSafe add safety panics whose messages are in flash.
     const ram_placement_step = b.step("test-ram-placement", "Check scheduler, BLE and USB logger RAM code in linked firmware");
-    const ram_placement_checker = b.addExecutable(.{
-        .name = "check-ram-placement",
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("src/check_ram_placement.zig"),
-            .target = b.graph.host,
-        }),
-    });
     // Linked fixtures exercise the RAM closure and direct-boot startup copy.
     const Case = @import("src/ble_ram_fixture/case.zig").Case;
     const ble_ram_layout = b.createModule(.{ .root_source_file = b.path("src/ble_ram_layout.zig") });

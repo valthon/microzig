@@ -123,6 +123,24 @@
                 .{ .name = "SEC_EN", .offset_bits = 0, .size_bits = 1 },
                 .{ .name = "SEC_PAYLOAD_OFFSET", .offset_bits = 8, .size_bits = 7 },
             } },
+            .{ .name = "SEC_EXTEND_ADDRESS0", .offset_bytes = 0x12c, .size_bits = 32, .access = .read_write, .fields = .{
+                .{ .name = "SEC_EXTEND_ADDRESS0", .offset_bits = 0, .size_bits = 32 },
+            } },
+            .{ .name = "SEC_EXTEND_ADDRESS1", .offset_bytes = 0x130, .size_bits = 32, .access = .read_write, .fields = .{
+                .{ .name = "SEC_EXTEND_ADDRESS1", .offset_bits = 0, .size_bits = 32 },
+            } },
+            .{ .name = "SEC_KEY0", .offset_bytes = 0x134, .size_bits = 32, .access = .read_write, .fields = .{
+                .{ .name = "SEC_KEY0", .offset_bits = 0, .size_bits = 32 },
+            } },
+            .{ .name = "SEC_KEY1", .offset_bytes = 0x138, .size_bits = 32, .access = .read_write, .fields = .{
+                .{ .name = "SEC_KEY1", .offset_bits = 0, .size_bits = 32 },
+            } },
+            .{ .name = "SEC_KEY2", .offset_bytes = 0x13c, .size_bits = 32, .access = .read_write, .fields = .{
+                .{ .name = "SEC_KEY2", .offset_bits = 0, .size_bits = 32 },
+            } },
+            .{ .name = "SEC_KEY3", .offset_bytes = 0x140, .size_bits = 32, .access = .read_write, .fields = .{
+                .{ .name = "SEC_KEY3", .offset_bits = 0, .size_bits = 32 },
+            } },
             .{ .name = "DEBUG_SEL_CFG0", .offset_bytes = 0x184, .size_bits = 32, .access = .read_write, .fields = .{
                 .{ .name = "DEBUG_FIELD0_SEL", .offset_bits = 0, .size_bits = 5 },
                 .{ .name = "DEBUG_FIELD1_SEL", .offset_bits = 8, .size_bits = 5 },

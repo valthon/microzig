@@ -1289,6 +1289,12 @@ pub fn sar_entropy_ready() bool {
     return sar_state.ready(sar_timestamp() catch return false, sar_settle_ticks());
 }
 
+/// The caller holds the same mask as sar_entropy_ready.
+pub fn sar_entropy_running() bool {
+    comptime require_sar_option();
+    return sar_state.started != null;
+}
+
 /// True while SAR entropy owns the ADC or its analog writes still need cleanup.
 /// ADC caller holds the same interrupt guard for its entire operation.
 pub fn sar_entropy_active() bool {

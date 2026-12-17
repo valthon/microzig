@@ -13,7 +13,7 @@ pub const pair = !is_h2 and @import("../ieee802154_admission.zig").selected;
 pub const registers = if (is_h2) microzig.chip.peripherals.IEEE802154_MAC else microzig.chip.peripherals.IEEE802154;
 pub const Opcode = @TypeOf(registers.COMMAND.read().OPCODE);
 pub const has_crc_injection = !is_h2; // No TEST_CONTROL definition in the H2 IDF MAC header.
-pub const sensitivity_dbm: i8 = if (is_h2) -102 else -104; // H2 datasheet §6.2.2 and C6 §6.3.2.
+pub const sensitivity_dbm: i8 = @import("portable_rx_metrics.zig").sensitivity(is_h2);
 
 pub const NativeRf = rf_binding.Binding(is_h2, H2_Hardware, C6_Rf);
 

@@ -7,14 +7,35 @@ const microzig = @import("microzig");
 const system = @import("../../system.zig");
 const security = @import("security.zig");
 const aes = microzig.chip.peripherals.AES;
+const is_h2 = @import("../../compatibility.zig").chip == .esp32_h2;
+const c6 = @import("../../system/esp32_c6.zig");
 const key_names = .{ "KEY_0", "KEY_1", "KEY_2", "KEY_3", "KEY_4", "KEY_5", "KEY_6", "KEY_7" };
 
 pub const Cipher = struct {
     pub fn init(key: [16]u8) Cipher {
-        system.enable_clocks_and_release_reset(.{ .crypto_aes = true });
-        // Same DS reset dependency as hal.aes / IDF aes_ll_reset_register.
-        system.peripheral_reset_clear(.{ .crypto_ds = true });
-        system.peripheral_reset(.{ .crypto_aes = true });
+        return init_cipher(key, false);
+    }
+
+    pub fn init_resident(key: [16]u8) Cipher {
+        return init_cipher(key, true);
+    }
+
+    inline fn init_cipher(key: [16]u8, comptime resident: bool) Cipher {
+        if (is_h2) {
+            // ESP-IDF v6.1.1 esp32h2/include/hal/aes_ll.h.
+            const pcr = microzig.chip.peripherals.PCR;
+            pcr.AES_CONF.modify_one("AES_CLK_EN", 1);
+            pcr.AES_CONF.modify_one("AES_RST_EN", 1);
+            pcr.AES_CONF.modify_one("AES_RST_EN", 0);
+            pcr.DS_CONF.modify_one("DS_RST_EN", 0);
+        } else if (resident) {
+            c6.enable_ack_aes_locked();
+        } else {
+            system.enable_clocks_and_release_reset(.{ .crypto_aes = true });
+            // Same DS reset dependency as hal.aes / IDF aes_ll_reset_register.
+            system.peripheral_reset_clear(.{ .crypto_ds = true });
+            system.peripheral_reset(.{ .crypto_aes = true });
+        }
         aes.DMA_ENABLE.write(.{ .DMA_ENABLE = 0 });
         aes.MODE.write(.{ .MODE = 0 });
         inline for (key_names, 0..) |name, i| {
@@ -24,8 +45,22 @@ pub const Cipher = struct {
     }
 
     pub fn deinit(_: Cipher) void {
+        deinit_cipher(false);
+    }
+
+    pub fn deinit_resident(_: Cipher) void {
+        deinit_cipher(true);
+    }
+
+    inline fn deinit_cipher(comptime resident: bool) void {
         inline for (key_names) |name| @field(aes, name).raw = 0;
-        system.peripheral_reset(.{ .crypto_aes = true });
+        if (is_h2) {
+            const pcr = microzig.chip.peripherals.PCR;
+            pcr.AES_CONF.modify_one("AES_RST_EN", 1);
+            pcr.AES_CONF.modify_one("AES_CLK_EN", 0);
+        } else if (resident) {
+            c6.reset_ack_aes_locked();
+        } else system.peripheral_reset(.{ .crypto_aes = true });
     }
 
     pub fn encrypt(_: Cipher, output: *[16]u8, input: *const [16]u8) security.Error!void {

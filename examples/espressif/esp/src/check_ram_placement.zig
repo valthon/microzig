@@ -18,6 +18,9 @@
 //! For C6 direct boot, also check that startup copies every initialized RAM section.
 //! In --clock mode, check only that the shared extended clock sections are in
 //! RAM and their call and data references stay there, except for the fatal exit.
+//! In --esp154 mode, check the linked slot-29 handler and its TX launch closure
+//! with no exceptions for flash references. Runtime Notify targets are outside
+//! the relocation graph.
 //! Scan unrelated maskers only in USB logger modes. Use --verbose after the
 //! mode flags to report allowlist entries that matched no mask in the image.
 const std = @import("std");
@@ -155,7 +158,8 @@ const Image = struct {
     }
 };
 
-const Mode = enum { scheduler, scheduler_and_ble, ble_only, clock, usj, usj_c3, usj_zero, usj_zero_c3 };
+const WalkPolicy = enum { general, budgeted, esp154 };
+const Mode = enum { scheduler, scheduler_and_ble, ble_only, clock, esp154, usj, usj_c3, usj_zero, usj_zero_c3 };
 
 pub fn main(init: std.process.Init) !void {
     const arena = init.arena.allocator();
@@ -180,6 +184,10 @@ pub fn main(init: std.process.Init) !void {
     }
     if (options.len != 0 and std.mem.eql(u8, options[0], "--clock")) {
         mode = .clock;
+        options = options[1..];
+    }
+    if (options.len != 0 and std.mem.eql(u8, options[0], "--esp154")) {
+        mode = .esp154;
         options = options[1..];
     }
     if (options.len != 0 and std.mem.eql(u8, options[0], "--usj")) {
@@ -233,6 +241,10 @@ fn check(arena: std.mem.Allocator, bytes: []const u8, mode: Mode, shared_heap: b
         },
         .ble_only => try add_ble_roots(arena, image, &roots, &failures, shared_heap),
         .clock => failures += try add_clock_roots(arena, image, &roots),
+        .esp154 => {
+            const entry = image.named("hal.radio.ieee802154.portable.irq_entry") orelse return error.MissingEsp154Interrupt;
+            try add_root(arena, image, &roots, entry, &failures);
+        },
         .usj, .usj_c3, .usj_zero, .usj_zero_c3 => {
             try add_usj_roots(arena, image, &roots, &failures, mode);
             failures += try add_clock_roots(arena, image, &roots);
@@ -246,11 +258,12 @@ fn check(arena: std.mem.Allocator, bytes: []const u8, mode: Mode, shared_heap: b
     }
     if (direct_boot_copy) failures += try check_startup_copy(image);
     failures += check_required(image, required);
-    const budgeted = switch (mode) {
-        .clock, .usj, .usj_c3, .usj_zero, .usj_zero_c3 => true,
-        else => false,
+    const policy: WalkPolicy = switch (mode) {
+        .clock, .usj, .usj_c3, .usj_zero, .usj_zero_c3 => .budgeted,
+        .esp154 => .esp154,
+        else => .general,
     };
-    failures += try walk(arena, image, roots.items, budgeted);
+    failures += try walk(arena, image, roots.items, policy);
     return failures;
 }
 
@@ -1124,18 +1137,18 @@ fn is_task_branch(caller: []const u8, targets: []const Symbol) bool {
 }
 
 /// Follow both relocated and assembler-resolved edges under the same rules.
-fn follow(arena: std.mem.Allocator, image: Image, queue: *std.ArrayList(Symbol), item: Symbol, site: u32, target: u32, kind: EdgeKind, budgeted: bool) !usize {
+fn follow(arena: std.mem.Allocator, image: Image, queue: *std.ArrayList(Symbol), item: Symbol, site: u32, target: u32, kind: EdgeKind, policy: WalkPolicy) !usize {
     if (image.in_flash(target)) {
         // Core heap corruption still fails closed through a CPU exception
         // and reset with cache off. Exempt only the verified panic edge.
-        if (!budgeted and core_heap_panic(image, item, site, target, kind)) return 0;
-        if (kind == .call and starting_at(image, target, Exit{ .budgeted = budgeted, .paired = paired_image(image) }) != null) {
+        if (policy == .general and core_heap_panic(image, item, site, target, kind)) return 0;
+        if (policy != .esp154 and kind == .call and starting_at(image, target, Exit{ .budgeted = policy == .budgeted, .paired = paired_image(image) }) != null) {
             if (image.section_at(target)) |section| {
                 if (section.code) return 0;
             }
         }
         const what = try image.symbols_at(arena, target);
-        if (kind != .address and is_task_branch(item.name, what)) return 0;
+        if (policy != .esp154 and kind != .address and is_task_branch(item.name, what)) return 0;
         std.log.err("{s} at 0x{x} references flash 0x{x} ({s})", .{
             item.name, site, target, if (what.len != 0) what[0].name else "data",
         });
@@ -1174,7 +1187,7 @@ fn follow(arena: std.mem.Allocator, image: Image, queue: *std.ArrayList(Symbol),
     return 0;
 }
 
-fn walk(arena: std.mem.Allocator, image: Image, roots: []const Symbol, budgeted: bool) !usize {
+fn walk(arena: std.mem.Allocator, image: Image, roots: []const Symbol, policy: WalkPolicy) !usize {
     var failures: usize = 0;
     // Aliases can differ in extent or symbol type. An earlier visit of a
     // shorter alias must not hide relocations in the rest of the object.
@@ -1211,11 +1224,11 @@ fn walk(arena: std.mem.Allocator, image: Image, roots: []const Symbol, budgeted:
             if ((relocation.site == reference.site or
                 (relocation.kind == 24 and relocation.site == reference.site + 4)) and
                 vector_stack_setup(image, item, reference)) continue;
-            failures += try follow(arena, image, &queue, item, relocation.site, reference.target, relocated_edge(reference.kind), budgeted);
+            failures += try follow(arena, image, &queue, item, relocation.site, reference.target, relocated_edge(reference.kind), policy);
         }
-        failures += if (item.function) numeric_flash_addresses(image, item) else try literal_pointers(arena, image, &queue, item, budgeted);
-        for (try same_section_targets(arena, image, item, budgeted)) |edge| {
-            failures += try follow(arena, image, &queue, item, edge.site, edge.target, edge.kind, budgeted);
+        failures += if (item.function) numeric_flash_addresses(image, item) else try literal_pointers(arena, image, &queue, item, policy);
+        for (try same_section_targets(arena, image, item, policy == .budgeted)) |edge| {
+            failures += try follow(arena, image, &queue, item, edge.site, edge.target, edge.kind, policy);
         }
     }
     return failures;
@@ -1367,7 +1380,7 @@ fn numeric_flash_addresses(image: Image, item: Symbol) usize {
 /// A pointer written as an integer in initialized data carries no relocation. One into flash
 /// fails; one to the start or the inside of any linked symbol is followed like a relocated
 /// pointer, and the walk's visited set stops a symbol from being walked twice.
-fn literal_pointers(arena: std.mem.Allocator, image: Image, queue: *std.ArrayList(Symbol), item: Symbol, budgeted: bool) !usize {
+fn literal_pointers(arena: std.mem.Allocator, image: Image, queue: *std.ArrayList(Symbol), item: Symbol, policy: WalkPolicy) !usize {
     const bytes = image.read(item.addr, item.size) orelse return 0;
     // The Zig compiler emits fault messages as anonymous sentinel strings.
     // Text such as "io B" can otherwise decode as an aligned flash pointer.
@@ -1388,7 +1401,7 @@ fn literal_pointers(arena: std.mem.Allocator, image: Image, queue: *std.ArrayLis
         } else if ((try image.symbols_at(arena, target)).len != 0) {
             // A number inside another linked symbol, at its start or within it, is followed
             // like a relocated pointer to that address.
-            failures += try follow(arena, image, queue, item, site, target, .address, budgeted);
+            failures += try follow(arena, image, queue, item, site, target, .address, policy);
         }
     }
     return failures;
