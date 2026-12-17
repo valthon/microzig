@@ -1,7 +1,7 @@
 //!
-//! DMA HAL for the CH32V chip family (CH32V20x)
+//! DMA HAL for the CH32V chip family
 //!
-//! Reference: CH32V20x Reference Manual, DMA (Chapter 11)
+//! Reference: CH32F/V20x_V30x_V31x Reference Manual, DMA (Chapter 11)
 //!
 //!
 const std = @import("std");
@@ -12,9 +12,7 @@ const hal = microzig.hal;
 const DMA1 = microzig.chip.peripherals.DMA1;
 const DMA_Regs = microzig.chip.types.peripherals.DMA1;
 
-// TODO: There are two DMA peripherals and a different number of channels
-// available. Further, some registers are shared between channels e.g. INTR and
-// INTFR.
+// Both controllers share the layout for channels 1–7 (RM §11.3).
 pub const Regs = extern struct {
     INTFR: *volatile @FieldType(DMA_Regs, "INTFR"),
     INTFCR: *volatile @FieldType(DMA_Regs, "INTFCR"),
@@ -41,9 +39,7 @@ pub const TransferConfig = struct {
 };
 pub const DataSize = enum(u2) { Byte = 0, HalfWord = 1, Word = 2 };
 
-// TODO: CH32V30x has DMA2 with 11 channels - will need refactoring to support
-// For now, CH32V203 only has DMA1 with 7 channels
-pub const Channel = enum(u3) {
+pub const Channel = enum(u4) {
     Ch1 = 1,
     Ch2 = 2,
     Ch3 = 3,
@@ -52,22 +48,38 @@ pub const Channel = enum(u3) {
     Ch6 = 6,
     Ch7 = 7,
 
-    /// Get the register pointers for a specific DMA channel
-    /// Currently supports DMA1 channels 1-7 only (CH32V203)
+    Dma2Ch1 = 9,
+    Dma2Ch2 = 10,
+    Dma2Ch3 = 11,
+    Dma2Ch4 = 12,
+    Dma2Ch5 = 13,
+    Dma2Ch6 = 14,
+    Dma2Ch7 = 15,
+
+    fn number(comptime chan: Channel) u3 {
+        return @truncate(@backingInt(chan));
+    }
+
+    fn is_dma2(comptime chan: Channel) bool {
+        return @backingInt(chan) >= 8;
+    }
+
+    /// DMA2 channels 8–11 have separate flag registers and are outside this API.
     pub inline fn get_regs(comptime chan: Channel) Regs {
-        const chan_num = @backingInt(chan);
+        const controller = if (comptime chan.is_dma2()) microzig.chip.peripherals.DMA2 else DMA1;
+        const chan_num = comptime chan.number();
         const cfgr_name = std.fmt.comptimePrint("CFGR{d}", .{chan_num});
         const cntr_name = std.fmt.comptimePrint("CNTR{d}", .{chan_num});
         const paddr_name = std.fmt.comptimePrint("PADDR{d}", .{chan_num});
         const maddr_name = std.fmt.comptimePrint("MADDR{d}", .{chan_num});
 
         return .{
-            .INTFR = &DMA1.INTFR, // Shared across all channels
-            .INTFCR = &DMA1.INTFCR, // Shared across all channels
-            .CFGR = @ptrCast(&@field(DMA1, cfgr_name)),
-            .CNTR = @ptrCast(&@field(DMA1, cntr_name)),
-            .PADDR = @ptrCast(&@field(DMA1, paddr_name)),
-            .MADDR = @ptrCast(&@field(DMA1, maddr_name)),
+            .INTFR = @ptrCast(&controller.INTFR), // Shared across all channels
+            .INTFCR = @ptrCast(&controller.INTFCR), // Shared across all channels
+            .CFGR = @ptrCast(&@field(controller, cfgr_name)),
+            .CNTR = @ptrCast(&@field(controller, cntr_name)),
+            .PADDR = @ptrCast(&@field(controller, paddr_name)),
+            .MADDR = @ptrCast(&@field(controller, maddr_name)),
         };
     }
 
@@ -130,16 +142,16 @@ pub const Channel = enum(u3) {
 
         const regs = chan.get_regs();
 
-        // Enable DMA1 clock
+        // Enable the selected controller clock
         // NOTE: Maybe this should be done explicitly by the client, outside of this hal?
-        hal.clocks.enable_peripheral_clock(.DMA1);
+        hal.clocks.enable_peripheral_clock(if (chan.is_dma2()) .DMA2 else .DMA1);
 
         // Disable channel before reconfiguration
         regs.CFGR.modify(.{ .EN = 0 });
 
         // Clear all interrupt flags for this channel. There are four interrupts per channel, so we
         // shift by 4 * (channel - 1). Channel enum is 1-indexed, so subtract 1 for bit position.
-        const flag_shift: u5 = (@as(u5, @backingInt(chan)) - 1) * 4;
+        const flag_shift: u5 = (@as(u5, chan.number()) - 1) * 4;
         regs.INTFCR.write_raw(@as(u32, 0b1111) << flag_shift);
 
         // NOTE: DIR bit affects transfer direction even in MEM2MEM mode (undocumented behavior):
@@ -197,7 +209,7 @@ pub const Channel = enum(u3) {
         if (cfg.CIRC == 1) return true;
 
         // In normal mode, check if transfer is complete
-        const flag_shift: u5 = (@as(u5, @backingInt(chan)) - 1) * 4;
+        const flag_shift: u5 = (@as(u5, chan.number()) - 1) * 4;
         const tcif_bit: u5 = flag_shift + 1;
         const tcif_mask: u32 = @as(u32, 1) << tcif_bit;
         const tcif = (regs.INTFR.raw & tcif_mask) != 0;
@@ -217,7 +229,7 @@ pub const Channel = enum(u3) {
         // CH32F/V20x_V30x_V31x RM §11.3.1 and §11.3.3: a transfer error
         // sets TEIF and clears EN.
         const idle = !chan.is_busy();
-        const flag_shift: u5 = (@as(u5, @backingInt(chan)) - 1) * 4;
+        const flag_shift: u5 = (@as(u5, chan.number()) - 1) * 4;
         const teif_bit: u5 = flag_shift + 3;
         if (chan.get_regs().INTFR.raw & (@as(u32, 1) << teif_bit) != 0)
             return error.DmaTransferFailed;
@@ -253,7 +265,7 @@ pub const Channel = enum(u3) {
     /// This flag is set after each cycle in circular mode, or once in normal mode
     pub fn has_completed_cycle(comptime chan: Channel) bool {
         const regs = chan.get_regs();
-        const flag_shift: u5 = (@as(u5, @backingInt(chan)) - 1) * 4;
+        const flag_shift: u5 = (@as(u5, chan.number()) - 1) * 4;
         const tcif_bit: u5 = flag_shift + 1;
         const tcif_mask: u32 = @as(u32, 1) << tcif_bit;
         return (regs.INTFR.raw & tcif_mask) != 0;
@@ -262,7 +274,7 @@ pub const Channel = enum(u3) {
     /// Clear the transfer complete flag (useful in circular mode to detect next cycle)
     pub fn clear_complete_flag(comptime chan: Channel) void {
         const regs = chan.get_regs();
-        const flag_shift: u5 = (@as(u5, @backingInt(chan)) - 1) * 4;
+        const flag_shift: u5 = (@as(u5, chan.number()) - 1) * 4;
         regs.INTFCR.write_raw(@as(u32, 0b0010) << flag_shift); // Clear only TCIF
     }
 

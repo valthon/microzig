@@ -1,0 +1,32 @@
+// CHIPID is documented by EVT DBGMCU_GetCHIPID. The MAC occupies the six
+// bytes at UNI ID 1 (RM §31.2 and EVT WCHNET_GetMacAddr).
+.{
+    .{ .add_peripheral = .{
+        .device_name = "CH32V30x",
+        .name = "DEVICE_SIGNATURE",
+        .base_address = 0x1ffff704,
+        .registers = .{
+            .{
+                .name = "CHIPID",
+                .offset_bytes = 0,
+                .size_bits = 32,
+                .access = .read_only,
+                .fields = .{.{ .name = "VALUE", .offset_bits = 0, .size_bits = 32 }},
+            },
+            .{
+                .name = "UNIID1",
+                .offset_bytes = 0xe4,
+                .size_bits = 32,
+                .access = .read_only,
+                .fields = .{.{ .name = "VALUE", .offset_bits = 0, .size_bits = 32 }},
+            },
+            .{
+                .name = "UNIID2",
+                .offset_bytes = 0xe8,
+                .size_bits = 32,
+                .access = .read_only,
+                .fields = .{.{ .name = "VALUE", .offset_bits = 0, .size_bits = 32 }},
+            },
+        },
+    } },
+}

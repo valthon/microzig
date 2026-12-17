@@ -1,13 +1,26 @@
 const std = @import("std");
 const microzig = @import("microzig");
 
+const DataPins = enum { auto, pc8_pc9, pb14_pb15 };
+
 const MicroBuild = microzig.MicroBuild(.{
     .ch32v = true,
 });
 
 pub fn build(b: *std.Build) void {
     const optimize = b.standardOptimizeOption(.{});
+    const usb_console = b.option(bool, "usb_console", "log from the YD board storage and Ethernet examples on USB instead of USART1") orelse false;
     const maybe_example = b.option([]const u8, "example", "only build matching examples");
+
+    const data_pins = b.option(DataPins, "data_pins", "SD card D0/D1 route") orelse .auto;
+    const raw_test = b.option(bool, "raw_test", "Write and restore the final two SD blocks (destructive)") orelse false;
+    const exfat = b.option(bool, "exfat", "Enable exFAT in the SD card example") orelse false;
+
+    const uart_tests = b.addTest(.{ .root_module = b.createModule(.{
+        .root_source_file = b.path("src/net/uart_log_queue.zig"),
+        .target = b.graph.host,
+    }) });
+    b.step("test", "Run CH32V example host tests").dependOn(&b.addRunArtifact(uart_tests).step);
 
     const mz_dep = b.dependency("microzig", .{});
     const mb = MicroBuild.init(b, mz_dep) orelse return;
@@ -56,6 +69,26 @@ pub fn build(b: *std.Build) void {
         .{ .target = mb.ports.ch32v.boards.ch32v203.lana_tny, .name = "lana_tny_spi_flash_w25q", .file = "src/spi_flash_w25q.zig" },
         .{ .target = mb.ports.ch32v.boards.ch32v203.lana_tny, .name = "lana_tny_sharp_niceview", .file = "src/sharp_niceview.zig" },
 
+        .{
+            .target = mb.ports.ch32v.boards.ch32v307.yd_ch32v307vct6,
+            .name = "yd_ch32v307vct6_ethernet_echo",
+            .file = "src/net/ethernet_echo.zig",
+            .network = true,
+        },
+
+        .{
+            .target = mb.ports.ch32v.boards.ch32v307.yd_ch32v307vct6,
+            .name = "yd_ch32v307vct6_sd_card",
+            .file = "src/sd_card.zig",
+            .fat = true,
+        },
+        .{
+            .target = mb.ports.ch32v.boards.ch32v307.yd_ch32v307vct6,
+            .name = "yd_ch32v307vct6_sd_ethernet",
+            .file = "src/sd_ethernet.zig",
+            .network = true,
+        },
+
         // CH32V30x
         .{ .target = mb.ports.ch32v.chips.ch32v303xb, .name = "empty_ch32v303", .file = "src/empty.zig" },
         .{ .target = mb.ports.ch32v.chips.ch32v303xb, .name = "blinky_ch32v303", .file = "src/blinky.zig" },
@@ -83,6 +116,33 @@ pub fn build(b: *std.Build) void {
             .root_source_file = b.path(example.file),
         });
 
+        if (example.fat) {
+            const fatfs = b.lazyDependency("fatfs", .{}) orelse continue;
+            const options = b.addOptions();
+            options.addOption(DataPins, "data_pins", data_pins);
+            options.addOption(bool, "raw_test", raw_test);
+            options.addOption(bool, "usb_console", usb_console);
+            fw.exe.root_module.addOptions("sd_options", options);
+            const target = b.resolveTargetQuery(fw.target.zig_target);
+            fw.exe.root_module.addImport("fatfs", add_fatfs(b, fatfs, target, optimize, exfat));
+        }
+
+        if (example.network) {
+            const net = b.dependency("net", .{
+                .target = b.resolveTargetQuery(fw.target.zig_target),
+                .optimize = optimize,
+                .mem_size = @as(usize, 12 * 1024),
+                .pbuf_pool_size = @as(usize, 12),
+                // IPv4 and IPv6 reassembly can each retain three buffers.
+                .ip_reass_max_pbufs = @as(u16, 3),
+                .tcp_queue_ooseq = false,
+            });
+            fw.exe.root_module.addImport("net", net.module("net"));
+            const config = b.addOptions();
+            config.addOption(bool, "usb_console", usb_console);
+            fw.exe.root_module.addOptions("config", config);
+        }
+
         // `install_firmware()` is the MicroZig pendant to `Build.installArtifact()`
         // and allows installing the firmware as a typical firmware file.
         //
@@ -109,4 +169,60 @@ const Example = struct {
     target: *const microzig.Target,
     name: []const u8,
     file: []const u8,
+    network: bool = false,
+    fat: bool = false,
 };
+
+fn add_fatfs(
+    b: *std.Build,
+    dep: *std.Build.Dependency,
+    target: std.Build.ResolvedTarget,
+    optimize: std.builtin.Optimize,
+    exfat: bool,
+) *std.Build.Module {
+    const config = b.addConfigHeader(.{ .style = .blank, .include_path = "ffconf.h" }, .{
+        .FFCONF_DEF = 80386,
+        .FF_FS_READONLY = 0,
+        .FF_FS_RPATH = 0,
+        .FF_MULTI_PARTITION = 0,
+        .FF_LFN_UNICODE = 0,
+        .FF_USE_LABEL = 0,
+        .FF_CODE_PAGE = 437,
+        .FF_VOLUMES = 1,
+        .FF_MIN_SS = 512,
+        .FF_MAX_SS = 512,
+        .FF_FS_TINY = 1,
+        .FF_FS_NORTC = 1,
+        .FF_NORTC_MON = 1,
+        .FF_NORTC_MDAY = 1,
+        .FF_NORTC_YEAR = 2025,
+        // Use the stack for long-name work areas. exFAT requires LFN and uses
+        // the wider LBA type for GPT and the full SDXC sector count.
+        .FF_USE_LFN = @as(u8, if (exfat) 2 else 0),
+        .FF_MAX_LFN = 255,
+        .FF_LFN_BUF = 255,
+        .FF_SFN_BUF = 12,
+        .FF_FS_EXFAT = exfat,
+        .FF_LBA64 = exfat,
+        .FF_MIN_GPT = 0x10000000,
+    });
+    const source = dep.path("source");
+    const bindings = b.addTranslateC(.{
+        .root_source_file = source.path(b, "diskio.h"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = false,
+    });
+    bindings.addConfigHeader(config);
+    const mod = bindings.createModule();
+    mod.addConfigHeader(config);
+    mod.addCSourceFile(.{ .file = source.path(b, "ff.c"), .flags = &.{"-std=c99"} });
+    if (exfat) mod.addCSourceFile(.{ .file = source.path(b, "ffunicode.c"), .flags = &.{"-std=c99"} });
+    const libc = b.dependency("foundationlibc", .{
+        .target = target,
+        .optimize = optimize,
+        .single_threaded = true,
+    });
+    mod.linkLibrary(libc.artifact("foundation"));
+    return mod;
+}

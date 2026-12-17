@@ -16,6 +16,9 @@ const BaseChip = struct {
     cpu_file: std.Build.LazyPath,
     hal_file: std.Build.LazyPath,
     svd: std.Build.LazyPath,
+    ch32v30x: bool = false,
+    d8c: bool = false,
+    ethernet: bool = false,
 
     fn create(self: BaseChip, dep: *std.Build.Dependency, flash_size: u64, ram_size: u64) *microzig.Target {
         const b = dep.builder;
@@ -43,7 +46,12 @@ const BaseChip = struct {
             .preferred_binary_format = .binary,
             .zig_target = std.Target.Query{
                 .cpu_arch = .riscv32,
-                .cpu_model = .{ .explicit = &std.Target.riscv.cpu.generic },
+                .cpu_model = .{
+                    .explicit = if (self.ethernet)
+                        &std.Target.riscv.cpu.generic_rv32 // LLVM CPU name for the Ethernet example's C sources.
+                    else
+                        &std.Target.riscv.cpu.generic,
+                },
                 .cpu_features_add = self.cpu_features,
                 .os_tag = .freestanding,
                 .abi = .eabi,
@@ -56,6 +64,10 @@ const BaseChip = struct {
             .chip = .{
                 .name = self.name,
                 .memory_regions = mem_alloc,
+                .patch_files = if (self.ethernet)
+                    b.allocator.dupe(std.Build.LazyPath, &.{b.path("patches/ch32v307.zon")}) catch @panic("out of memory")
+                else
+                    &.{},
                 .register_definition = .{
                     .svd = self.svd,
                 },
@@ -65,6 +77,15 @@ const BaseChip = struct {
             },
         };
 
+        if (self.ch32v30x) {
+            const options = b.addOptions();
+            options.addOption(bool, "d8c", self.d8c);
+            options.addOption(bool, "ethernet", self.ethernet);
+            const imports = b.allocator.alloc(std.Build.Module.Import, if (self.ethernet) 2 else 1) catch @panic("out of memory");
+            imports[0] = .{ .name = "variant", .module = options.createModule() };
+            if (self.ethernet) imports[1] = .{ .name = "link", .module = b.dependency("link", .{}).module("link") };
+            ret.hal.?.imports = imports;
+        }
         return ret;
     }
 };
@@ -105,6 +126,7 @@ boards: struct {
     },
     ch32v307: struct {
         ch32v307v_r1_1v0: *const microzig.Target,
+        yd_ch32v307vct6: *const microzig.Target,
     },
 },
 
@@ -145,6 +167,7 @@ pub fn init(dep: *std.Build.Dependency) ?Self {
         .cpu_file = b.path("src/cpus/qingkev4-rv32imacf.zig"),
         .hal_file = b.path("src/hals/ch32v30x.zig"),
         .svd = b.path("src/chips/ch32v30x.svd"),
+        .ch32v30x = true,
     };
 
     const chip_ch32v003x4 = chip_ch32v003_base.create(dep, 16 * kib, 2 * kib);
@@ -156,8 +179,11 @@ pub fn init(dep: *std.Build.Dependency) ?Self {
     const chip_ch32v208xb = chip_ch32v20x_base.create(dep, 128 * kib, 64 * kib);
     const chip_ch32v303xb = chip_ch32v30x_base.create(dep, 128 * kib, 32 * kib);
     const chip_ch32v303xc = chip_ch32v30x_base.create(dep, 256 * kib, 64 * kib);
-    const chip_ch32v305xb = chip_ch32v30x_base.create(dep, 128 * kib, 32 * kib);
-    const chip_ch32v307xc = chip_ch32v30x_base.create(dep, 256 * kib, 64 * kib);
+    var d8c = chip_ch32v30x_base;
+    d8c.d8c = true;
+    const chip_ch32v305xb = d8c.create(dep, 128 * kib, 32 * kib);
+    d8c.ethernet = true;
+    const chip_ch32v307xc = d8c.create(dep, 256 * kib, 64 * kib);
 
     const board_ch32v003f4p6_r0_1v1 = chip_ch32v003x4.derive(.{
         .board = .{
@@ -196,6 +222,14 @@ pub fn init(dep: *std.Build.Dependency) ?Self {
             .name = "WCH CH32V307V-R1-1V0",
             .url = "https://github.com/openwch/ch32v307/tree/main/SCHPCB/CH32V307V-R1-1v0",
             .root_source_file = b.path("src/boards/CH32V307V-R1-1v0.zig"),
+        },
+    });
+
+    const board_yd_ch32v307vct6 = chip_ch32v307xc.derive(.{
+        .board = .{
+            .name = "YD-CH32V307VCT6",
+            .url = "https://riscv.org/blog/yd-ch32v307vct6-risc-v-mcu-board-comes-with-ethernet-and-plenty-of-i-os-jean-luc-aufranc-cnx-software/",
+            .root_source_file = b.path("src/boards/YD_CH32V307VCT6.zig"),
         },
     });
 
@@ -247,6 +281,7 @@ pub fn init(dep: *std.Build.Dependency) ?Self {
             },
             .ch32v307 = .{
                 .ch32v307v_r1_1v0 = board_ch32v307v_r1_1v0,
+                .yd_ch32v307vct6 = board_yd_ch32v307vct6,
             },
         },
     };
@@ -254,6 +289,20 @@ pub fn init(dep: *std.Build.Dependency) ?Self {
 
 pub fn build(b: *std.Build) void {
     const test_step = b.step("test", "Run platform agnostic unit tests");
+
+    for ([_][]const u8{
+        "src/hals/pllmul.zig",
+        "src/hals/sdio_params.zig",
+        "src/hals/eth/link_machine.zig",
+        "src/hals/eth/ring.zig",
+        "src/hals/eth/checksum.zig",
+    }) |source| {
+        const tests = b.addTest(.{ .root_module = b.createModule(.{
+            .root_source_file = b.path(source),
+            .target = b.graph.host,
+        }) });
+        test_step.dependOn(&b.addRunArtifact(tests).step);
+    }
 
     const core = b.createModule(.{
         .root_source_file = b.path("../../../core/src/microzig.zig"),

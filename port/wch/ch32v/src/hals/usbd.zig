@@ -400,7 +400,8 @@ pub fn Polled(comptime setup: Setup, comptime cfg: Config) type {
             // PMA is word-addressed (u16); round up to even to keep alignment.
             const aligned = (alloc_size + 1) & ~@as(u16, 1);
             const addr = self.pma_next;
-            assert(addr + aligned <= Pma.size);
+            // Checked in every build: an offset past `Pma.size` is outside the packet memory.
+            if (addr + aligned > Pma.size) @panic("USBD packet memory too small for the opened endpoints");
             self.pma_next += aligned;
             return addr;
         }

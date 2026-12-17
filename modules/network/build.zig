@@ -31,21 +31,28 @@ pub fn build(b: *std.Build) void {
         "The size of each packet buffer in the pool",
     ) orelse mtu + ethernet_header + pbuf_header_length;
 
+    const ip_reass_max_pbufs = b.option(u16, "ip_reass_max_pbufs", "Maximum retained fragments in the pbuf pool for each IP version");
+    const tcp_queue_ooseq = b.option(bool, "tcp_queue_ooseq", "Queue out-of-order TCP segments");
+
     _ = add_network_module(b, "net", target, optimize, .{
         .mem_size = mem_size,
         .pbuf_pool_size = pbuf_pool_size,
         .mtu = mtu,
         .pbuf_length = pbuf_length,
         .pbuf_header_length = pbuf_header_length,
+        .ip_reass_max_pbufs = ip_reass_max_pbufs,
+        .tcp_queue_ooseq = tcp_queue_ooseq,
     });
 
     // Exercise the link driver's reserved prefix on the host as well.
     const host_net = add_network_module(b, null, b.graph.host, optimize, .{
-        .mem_size = 16 * 1024,
-        .pbuf_pool_size = 32,
+        .mem_size = mem_size,
+        .pbuf_pool_size = pbuf_pool_size,
         .mtu = 1500,
         .pbuf_length = 1540,
         .pbuf_header_length = 22,
+        .ip_reass_max_pbufs = ip_reass_max_pbufs,
+        .tcp_queue_ooseq = tcp_queue_ooseq,
     });
     const tests = b.addTest(.{
         .root_module = b.createModule(.{
@@ -66,6 +73,8 @@ const Settings = struct {
     mtu: u16,
     pbuf_length: u16,
     pbuf_header_length: u16,
+    ip_reass_max_pbufs: ?u16,
+    tcp_queue_ooseq: ?bool,
 };
 
 fn add_network_module(
@@ -88,24 +97,37 @@ fn add_network_module(
         .single_threaded = true,
     });
 
+    var c_macros: std.ArrayList([]const u8) = .empty;
+    c_macros.appendSlice(b.allocator, &.{
+        // Align for both DMA words and pointers stored by lwIP.
+        b.fmt("MEM_ALIGNMENT={d}", .{@max(4, target.result.ptrBitWidth() / 8)}),
+        // IPv6 reassembly overlays a pointer on the 8-byte fragment header
+        // unless the header is copied aside.
+        b.fmt("IPV6_FRAG_COPYHEADER={d}", .{@intFromBool(target.result.ptrBitWidth() > 32)}),
+        b.fmt("MEM_SIZE={d}", .{settings.mem_size}),
+        b.fmt("PBUF_POOL_SIZE={d}", .{settings.pbuf_pool_size}),
+        b.fmt("PBUF_LINK_HLEN={d}", .{ethernet_header}),
+        b.fmt("PBUF_POOL_BUFSIZE={d}", .{pbuf_length}),
+        b.fmt("PBUF_LINK_ENCAPSULATION_HLEN={d}", .{pbuf_header_length}),
+        // Reserve 40 bytes for IPv6 and 20 for TCP.
+        b.fmt("TCP_MSS={d}", .{mtu - 40 - 20}),
+    }) catch @panic("out of memory");
+    if (settings.ip_reass_max_pbufs) |limit| {
+        c_macros.appendSlice(b.allocator, &.{
+            b.fmt("IP_REASS_MAX_PBUFS={d}", .{limit}),
+            // lwIP requires that its reassembly descriptor pool fit this cap.
+            b.fmt("MEMP_NUM_REASSDATA={d}", .{@min(5, limit)}),
+        }) catch @panic("out of memory");
+    }
+    if (settings.tcp_queue_ooseq) |enabled| {
+        c_macros.append(b.allocator, b.fmt("TCP_QUEUE_OOSEQ={d}", .{@intFromBool(enabled)})) catch @panic("out of memory");
+    }
+
     const lwip_dep = b.dependency("lwip", .{
         .target = target,
         .optimize = optimize,
         .include_dir = b.path("src/include"),
-        .c_macros = &[_][]const u8{
-            // Align for both DMA words and pointers stored by lwIP.
-            b.fmt("MEM_ALIGNMENT={d}", .{@max(4, target.result.ptrBitWidth() / 8)}),
-            // IPv6 reassembly overlays a pointer on the 8-byte fragment header
-            // unless the header is copied aside.
-            b.fmt("IPV6_FRAG_COPYHEADER={d}", .{@intFromBool(target.result.ptrBitWidth() > 32)}),
-            b.fmt("MEM_SIZE={d}", .{settings.mem_size}),
-            b.fmt("PBUF_POOL_SIZE={d}", .{settings.pbuf_pool_size}),
-            b.fmt("PBUF_LINK_HLEN={d}", .{ethernet_header}),
-            b.fmt("PBUF_POOL_BUFSIZE={d}", .{pbuf_length}),
-            b.fmt("PBUF_LINK_ENCAPSULATION_HLEN={d}", .{pbuf_header_length}),
-            // Reserve 40 bytes for IPv6 and 20 for TCP.
-            b.fmt("TCP_MSS={d}", .{mtu - 40 - 20}),
-        },
+        .c_macros = c_macros.items,
     });
 
     const lwip = lwip_dep.module("lwip");

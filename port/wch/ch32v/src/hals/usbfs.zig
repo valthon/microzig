@@ -259,7 +259,9 @@ pub fn Polled(comptime _: Setup, comptime cfg: Config) type {
 
         // TODO: replace with fixedbuffer allocator?
         fn endpoint_alloc(self: *Self, size: usize) []align(4) u8 {
-            assert(self.buffer_pool.len >= size);
+            // Checked in every build: past the pool, the endpoint's DMA would write over
+            // whatever the linker placed after this device.
+            if (self.buffer_pool.len < size) @panic("USBFS buffer_bytes too small for the opened endpoints");
             const out = self.buffer_pool[0..size];
             self.buffer_pool = @alignCast(self.buffer_pool[size..]);
             return out;

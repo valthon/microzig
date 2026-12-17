@@ -61,6 +61,27 @@ fn init_delay_counter() void {
     PFIC.STK_CNTH.raw = 0;
 }
 
+/// A SysTick clock for foreground-only firmware. Initialize once after the
+/// final clock switch. Do not also initialize the TIM2 boot clock.
+pub const PolledClock = struct {
+    ticks_per_ms: u32,
+
+    pub fn init() PolledClock {
+        init_delay_counter();
+        return .{ .ticks_per_ms = microzig.hal.clocks.get_freqs().hclk / 1000 };
+    }
+
+    pub fn now_us(self: PolledClock) u64 {
+        const ticks = read_stk_cnt();
+        const ms = ticks / self.ticks_per_ms;
+        return ms * 1000 + (ticks % self.ticks_per_ms) * 1000 / self.ticks_per_ms;
+    }
+
+    pub fn now_ms(self: PolledClock) u64 {
+        return read_stk_cnt() / self.ticks_per_ms;
+    }
+};
+
 /// Start the TIM2 boot clock and the free-running SysTick delay counter.
 /// Boot time stays monotonic across reinitialization. TIM2 ticks between a
 /// system clock switch and this call are scaled at the old rate, which can

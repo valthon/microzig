@@ -1,6 +1,6 @@
 # Base driver interfaces
 
-Covers: drivers/build.zig, drivers/src/root.zig, drivers/src/base/, drivers/src/display/, drivers/src/input/, drivers/src/io_expander/, drivers/src/led/ws2812.zig, drivers/src/sensor/, drivers/src/stepper/, drivers/src/wireless/cyw43/bus.zig, drivers/src/wireless/nrf24l01.zig, port/espressif/esp/src/hal/drivers.zig, port/espressif/esp/src/hal/i2c.zig, port/espressif/esp/src/hal/spi.zig, port/espressif/esp/src/hal/uart.zig, port/microchip/atmega/src/hals/atmega328p/drivers.zig, port/microchip/atmega/src/hals/atmega328p/time.zig, port/nordic/nrf5x/src/hal/drivers.zig, port/nordic/nrf5x/src/hal/i2c.zig, port/nordic/nrf5x/src/hal/i2cdma.zig, port/nordic/nrf5x/src/hal/spim.zig, port/nordic/nrf5x/src/hal/time.zig, port/nxp/mcx/src/mcxn947/hal/flexcomm/LP_I2C.zig, port/raspberrypi/rp2xxx/src/hal/drivers.zig, port/raspberrypi/rp2xxx/src/hal/i2c.zig, port/raspberrypi/rp2xxx/src/hal/spi.zig, port/stmicro/stm32/src/hals/STM32F103/drivers.zig, port/stmicro/stm32/src/hals/STM32F103/i2c.zig, port/stmicro/stm32/src/hals/common/i2c_v2.zig, port/stmicro/stm32/src/hals/common/pins_v2.zig, port/stmicro/stm32/src/hals/common/spi_v2.zig, port/stmicro/stm32/src/hals/common/systick_timer.zig, port/stmicro/stm32/src/hals/common/systick.zig, port/wch/ch32v/src/hals/drivers.zig, port/wch/ch32v/src/hals/gpio.zig, port/wch/ch32v/src/hals/i2c.zig, port/wch/ch32v/src/hals/spi.zig, port/wch/ch32v/src/hals/dma.zig, port/wch/ch32v/src/hals/time.zig, port/wch/ch32v/src/chips/, examples/espressif/esp/build.zig, examples/espressif/esp/src/selftest_i2c.zig, examples/espressif/esp/src/selftest_uart.zig, port/espressif/esp/README.md, examples/nordic/nrf5x/src/selftest/sense.zig, examples/nxp/mcx/src/lp_i2c.zig, examples/raspberrypi/rp2xxx/src/rp2350_only/always_on_timer.zig, drivers/src/ble/, port/espressif/esp/src/hal/radio/bluetooth.zig, port/nordic/nrf5x/src/hal/radio/ble.zig, port/nordic/nrf5x/src/hal/radio/ble/
+Covers: drivers/src/storage/sd_card.zig, drivers/build.zig, drivers/src/root.zig, drivers/src/base/, drivers/src/display/, drivers/src/input/, drivers/src/io_expander/, drivers/src/led/ws2812.zig, drivers/src/sensor/, drivers/src/stepper/, drivers/src/wireless/cyw43/bus.zig, drivers/src/wireless/nrf24l01.zig, port/espressif/esp/src/hal/drivers.zig, port/espressif/esp/src/hal/i2c.zig, port/espressif/esp/src/hal/spi.zig, port/espressif/esp/src/hal/uart.zig, port/microchip/atmega/src/hals/atmega328p/drivers.zig, port/microchip/atmega/src/hals/atmega328p/time.zig, port/nordic/nrf5x/src/hal/drivers.zig, port/nordic/nrf5x/src/hal/i2c.zig, port/nordic/nrf5x/src/hal/i2cdma.zig, port/nordic/nrf5x/src/hal/spim.zig, port/nordic/nrf5x/src/hal/time.zig, port/nxp/mcx/src/mcxn947/hal/flexcomm/LP_I2C.zig, port/raspberrypi/rp2xxx/src/hal/drivers.zig, port/raspberrypi/rp2xxx/src/hal/i2c.zig, port/raspberrypi/rp2xxx/src/hal/spi.zig, port/stmicro/stm32/src/hals/STM32F103/drivers.zig, port/stmicro/stm32/src/hals/STM32F103/i2c.zig, port/stmicro/stm32/src/hals/common/i2c_v2.zig, port/stmicro/stm32/src/hals/common/pins_v2.zig, port/stmicro/stm32/src/hals/common/spi_v2.zig, port/stmicro/stm32/src/hals/common/systick_timer.zig, port/stmicro/stm32/src/hals/common/systick.zig, port/wch/ch32v/src/hals/drivers.zig, port/wch/ch32v/src/hals/gpio.zig, port/wch/ch32v/src/hals/i2c.zig, port/wch/ch32v/src/hals/spi.zig, port/wch/ch32v/src/hals/dma.zig, port/wch/ch32v/src/hals/time.zig, port/wch/ch32v/src/chips/, examples/espressif/esp/build.zig, examples/espressif/esp/src/selftest_i2c.zig, examples/espressif/esp/src/selftest_uart.zig, port/espressif/esp/README.md, examples/nordic/nrf5x/src/selftest/sense.zig, examples/nxp/mcx/src/lp_i2c.zig, examples/raspberrypi/rp2xxx/src/rp2350_only/always_on_timer.zig, drivers/src/ble/, port/espressif/esp/src/hal/radio/bluetooth.zig, port/nordic/nrf5x/src/hal/radio/ble.zig, port/nordic/nrf5x/src/hal/radio/ble/
 
 ## Purpose
 
@@ -11,6 +11,8 @@ The application configures the concrete device and lends a handle to the consume
 
 - `drivers/src/root.zig:base` exports the runtime device types. Some consumers also accept concrete adapters.
 - `drivers/src/root.zig:DateTime` exports the calendar value, and `drivers/src/root.zig:time` supplies monotonic types.
+- `drivers/src/base/BlockDevice.zig` supplies a whole-block handle, first implemented by
+  `drivers/src/storage/sd_card.zig:SD_Card.block_device`.
 - `drivers/src/base/HCI_Transport.zig` and `drivers/src/base/SMP_Crypto.zig` define the controller
   and pairing-provider boundaries for `drivers/src/ble/host.zig` and `drivers/src/ble/smp.zig`.
 
@@ -25,6 +27,12 @@ and their vectors on every return, including errors. Use adapter-owned storage f
 that outlives the call. Serialize unguarded shared buses and staging storage, and reserve
 the bus from selection through deselection. Check the adapter's timeout scope and ISR rules.
 
+- `drivers/src/base/BlockDevice.zig:VTable` requires whole-block reads and writes, a durability
+  barrier and a block count. Indices and counts are 64-bit, and a logical block is 512 bytes.
+  Buffers may have any alignment and must hold whole blocks. An empty request may start at
+  the end of the medium. The handle borrows buffers until return. A failed write may have
+  modified the medium, and a failed read may have modified the buffer. The SD adapter
+  reports `Busy` on reentry through its poll hook and `NotInitialized` outside its usable lifetime.
 - `drivers/src/base/BlockMemory.zig:VTable` has optional write enable and disable hooks
   that default to no-ops. Absent data or sector-size slots return `Unsupported`.
   `write` checks capacity and write support before erasing the indexed sector.
@@ -254,6 +262,7 @@ A hardware abort ends a STOP wait even if no STOP was observed.
 
 | Interface | Consumer | Calls and obligations |
 | --- | --- | --- |
+| BlockDevice | Planned FatFs and USB mass storage adapters | Read and write logical blocks, get capacity with `block_count` and flush accepted writes with `sync`. The application owns initialization. |
 | BlockMemory | Local test only | It enables writes, checks overrun and reads by byte offset. |
 | ClockDevice | A4988, DRV8825 and ULN2003 | They read time and delay between steps. |
 | ClockDevice | nRF24L01 and WS2812 | They use sleeps and poll deadlines for sends or the spacing between writes. |
@@ -288,6 +297,9 @@ A hardware abort ends a STOP wait even if no STOP was observed.
 
 - CYW43439 ioctl response alignment uses "parse response from unaligned bytes" in
   `drivers/src/wireless/cyw43439/ioctl.zig`.
+- The SD simulator exercises the `BlockDevice` adapter through
+  "block device validation and transfer splitting", "addressing by capacity" and "write waits for programming".
+  [SD card design](ch32v307-sd-card.md)
 - Block size and enable gates use "TestDevice" in `drivers/src/base/BlockMemory.zig`.
 - A missing write slot leaves the sector unerased, as checked by "write without a write slot does not erase"
   in `drivers/src/base/BlockMemory.zig`.

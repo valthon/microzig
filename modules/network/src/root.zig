@@ -36,6 +36,25 @@ pub const Interface = struct {
 
     pub const Options = struct {
         fixed: ?Fixed = null,
+        checksum_offload: ChecksumOffload = .{},
+
+        /// Each enabled field entrusts that checksum to this netif's Link.
+        /// TCP flags apply to both IP versions.
+        pub const ChecksumOffload = struct {
+            generate_ipv4: bool = false,
+            generate_tcp: bool = false,
+            check_ipv4: bool = false,
+            check_tcp: bool = false,
+
+            fn software_flags(self: ChecksumOffload) u16 {
+                var flags: u16 = lwip.NETIF_CHECKSUM_ENABLE_ALL;
+                if (self.generate_ipv4) flags &= ~@as(u16, lwip.NETIF_CHECKSUM_GEN_IP);
+                if (self.generate_tcp) flags &= ~@as(u16, lwip.NETIF_CHECKSUM_GEN_TCP);
+                if (self.check_ipv4) flags &= ~@as(u16, lwip.NETIF_CHECKSUM_CHECK_IP);
+                if (self.check_tcp) flags &= ~@as(u16, lwip.NETIF_CHECKSUM_CHECK_TCP);
+                return flags;
+            }
+        };
 
         pub const Fixed = struct {
             ip: lwip.ip4_addr,
@@ -84,6 +103,7 @@ pub const Interface = struct {
 
         errdefer lwip.netif_remove(netif);
 
+        netif.chksum_flags = opt.checksum_offload.software_flags();
         std.mem.copyForwards(u8, &netif.hwaddr, &mac);
         lwip.netif_create_ip6_linklocal_address(netif, 1);
         netif.ip6_autoconfig_enabled = 1;

@@ -2,6 +2,8 @@ const microzig = @import("microzig");
 
 const RCC = microzig.chip.peripherals.RCC;
 const EXTEND = microzig.chip.peripherals.EXTEND;
+const pll = @import("pllmul.zig");
+const pll_table: pll.Table = if (@hasDecl(microzig.hal, "d8c") and microzig.hal.d8c) .d8c else .standard;
 
 pub const GPIO_Block = enum {
     A,
@@ -38,6 +40,7 @@ const peripheral = enum {
     DMA2,
     USBHS,
     USBOTG,
+    Ethernet,
 
     // APB2 peripherals
     USART1,
@@ -65,6 +68,7 @@ pub fn enable_peripheral_clock(p: peripheral) void {
         .DMA2 => RCC.AHBPCENR.modify(.{ .DMA2EN = 1 }),
         .USBHS => RCC.AHBPCENR.modify(.{ .USBHS_EN = 1 }),
         .USBOTG => RCC.AHBPCENR.modify(.{ .OTG_EN = 1 }),
+        .Ethernet => RCC.AHBPCENR.modify(.{ .ETHMACEN = 1, .ETHMACTXEN = 1, .ETHMACRXEN = 1 }),
 
         // APB2 peripherals (high-speed bus)
         .USART1 => RCC.APB2PCENR.modify(.{ .USART1EN = 1 }),
@@ -109,7 +113,8 @@ pub const Config = struct {
     source: ClockSource,
     /// Target CPU frequency in Hz
     target_frequency: u32,
-    /// HSE crystal/oscillator frequency (required if source == .hse)
+    /// HSE crystal frequency (required with HSE). Must match the board's
+    /// declaration when the board declares one.
     hse_frequency: ?u32 = null,
 };
 
@@ -137,11 +142,14 @@ fn validate_config(comptime config: Config) void {
     // Validate supported target frequencies for HSE
     if (config.source == .hse) {
         const hse_freq = config.hse_frequency.?;
+        if (board_hse_frequency()) |declared| if (hse_freq != declared)
+            @compileError("hse_frequency must match the board clock declaration");
         if (config.target_frequency != hse_freq and
             config.target_frequency != 48_000_000 and
+            config.target_frequency != 96_000_000 and
             config.target_frequency != 144_000_000)
         {
-            @compileError("Unsupported target_frequency for HSE. Supported: HSE frequency directly, or 48 MHz with PLL");
+            @compileError("Unsupported target_frequency for HSE. Supported: HSE frequency directly, or 48, 96 or 144 MHz with PLL");
         }
     }
 }
@@ -153,7 +161,10 @@ pub fn init(comptime config: Config) void {
 
     switch (config.source) {
         .hsi => init_from_hsi(config.target_frequency),
-        .hse => init_from_hse(config.hse_frequency.?, config.target_frequency),
+        .hse => {
+            init_from_hse(config.hse_frequency.?, config.target_frequency);
+            hse_hz = config.hse_frequency.?;
+        },
     }
 }
 
@@ -191,7 +202,7 @@ fn init_from_hsi(target_freq: u32) void {
             .PPRE1 = 4, // APB1 prescaler = 2 (divide by 2)
             .PLLSRC = 0, // PLL source = HSI
             .PLLXTPRE = 0, // HSE divider for PLL = no division (unused for HSI)
-            .PLLMUL = 4, // PLL multiplier = 6 (value 4 = 6x)
+            .PLLMUL = comptime pll_table.encode(12).?,
         });
 
         // Enable PLL
@@ -217,7 +228,7 @@ fn init_from_hsi(target_freq: u32) void {
             .PPRE1 = 0, // APB1 prescaler = 1 (no division)
             .PLLSRC = 0, // PLL source = HSI
             .PLLXTPRE = 0, // HSE divider (unused)
-            .PLLMUL = 4, // PLL multiplier = 6 (value 4 = 6x)
+            .PLLMUL = comptime pll_table.encode(12).?,
         });
 
         // Enable PLL
@@ -238,60 +249,47 @@ fn init_from_hsi(target_freq: u32) void {
 
 /// Initialize clocks from HSE to reach target frequency
 /// Assumes hse_freq and target_freq have been validated at compile time
-fn init_from_hse(hse_freq: u32, target_freq: u32) void {
-    // Enable HSE
+fn init_from_hse(comptime hse_freq: u32, comptime target_freq: u32) void {
     RCC.CTLR.modify(.{ .HSEON = 1 });
+    wait_for_clock(&RCC.CTLR, "HSERDY", 1);
 
-    // Wait for HSE to be ready
-    while (RCC.CTLR.read().HSERDY == 0) {}
-
-    // If target matches HSE exactly, use HSE directly
     if (target_freq == hse_freq) {
-        RCC.CFGR0.modify(.{ .SW = 1 }); // SW = 1 means HSE
-        while (RCC.CFGR0.read().SWS != 1) {}
+        RCC.CFGR0.modify(.{ .SW = 1 });
+        wait_for_clock(&RCC.CFGR0, "SWS", 1);
         return;
     }
 
-    // Use PLL to reach 48 MHz from HSE
-    // Common case: 8 MHz HSE -> 48 MHz (6x multiplier)
-    // TODO: We don't actually ensure that HSE is 8MHz. Fix this.
-    if (target_freq == 48_000_000) {
-        RCC.CFGR0.modify(.{
-            .HPRE = 0, // AHB prescaler = 1
-            .PPRE2 = 0, // APB2 prescaler = 1
-            .PPRE1 = 4, // APB1 prescaler = 2
-            .PLLSRC = 1, // PLL source = HSE
-            .PLLXTPRE = 0, // HSE not divided before PLL
-            .PLLMUL = 4, // PLL multiplier = 6
-        });
+    const multiplier = comptime blk: {
+        if (hse_freq == 0 or target_freq * 2 % hse_freq != 0 or target_freq * 2 / hse_freq > 36)
+            @compileError("Unsupported HSE to PLL ratio");
+        break :blk pll_table.encode(target_freq * 2 / hse_freq) orelse
+            @compileError("Unsupported HSE to PLL ratio");
+    };
+    if (pll_table == .d8c)
+        RCC.CFGR2.modify(.{ .PREDIV1 = 0, .PREDIV1SRC = 0 });
+    RCC.CFGR0.modify(.{
+        .HPRE = 0,
+        .PPRE2 = 0,
+        .PPRE1 = 4, // APB1 /2
+        .PLLSRC = 1,
+        .PLLXTPRE = 0,
+        .PLLMUL = multiplier,
+    });
 
-        // Enable PLL
-        RCC.CTLR.modify(.{ .PLLON = 1 });
-        while (RCC.CTLR.read().PLLRDY == 0) {}
+    RCC.CTLR.modify(.{ .PLLON = 1 });
+    wait_for_clock(&RCC.CTLR, "PLLRDY", 1);
+    RCC.CFGR0.modify(.{ .SW = 2 });
+    wait_for_clock(&RCC.CFGR0, "SWS", 2);
+}
 
-        // Select PLL as system clock
-        RCC.CFGR0.modify(.{ .SW = 2 });
-        while (RCC.CFGR0.read().SWS != 2) {}
-    } else if (target_freq == 144_000_000) {
-        RCC.CFGR0.modify(.{
-            .HPRE = 0, // AHB prescaler = 1
-            .PPRE2 = 0, // APB2 prescaler = 1
-            .PPRE1 = 4, // APB1 prescaler = 2
-            .PLLSRC = 1, // PLL source = HSE
-            .PLLXTPRE = 0, // HSE not divided before PLL
-            .PLLMUL = 15, // PLL multiplier = 18
-        });
-
-        // Enable PLL
-        RCC.CTLR.modify(.{ .PLLON = 1 });
-        while (RCC.CTLR.read().PLLRDY == 0) {}
-
-        // Select PLL as system clock
-        RCC.CFGR0.modify(.{ .SW = 2 });
-        while (RCC.CFGR0.read().SWS != 2) {}
-    } else {
-        unreachable; // Should be caught by compile-time validation
+fn wait_for_clock(register: anytype, comptime field: []const u8, value: u2) void {
+    // The early clock setup has no timebase. Even at 144 MHz this poll
+    // count allows over 6 ms, past the 4 ms HSE startup and 200 us PLL
+    // lock maxima in the CH32V307 datasheet V3.9 Tables 4-12 and 4-16.
+    for (0..1_000_000) |_| {
+        if (@field(register.read(), field) == value) return;
     }
+    @panic("RCC failed to reach " ++ field);
 }
 
 // ============================================================================
@@ -318,16 +316,18 @@ fn get_hsi_value() u32 {
     return microzig.hal.hsi_frequency;
 }
 
-/// Get HSE oscillator frequency from board configuration
-fn get_hse_value() u32 {
-    // Try to get from board's clock config
-    if (microzig.config.has_board and @hasDecl(microzig.board, "clock_config")) {
-        if (microzig.board.clock_config.hse_frequency) |freq| {
-            return freq;
-        }
-    }
-    // Default fallback (though this shouldn't be used if board uses HSE)
-    return 8_000_000;
+fn board_hse_frequency() ?u32 {
+    if (microzig.config.has_board and @hasDecl(microzig.board, "clock_config"))
+        return microzig.board.clock_config.hse_frequency;
+    return null;
+}
+
+/// `init` records an HSE configuration. Before that, the board's declaration or 8 MHz.
+var hse_hz: u32 = board_hse_frequency() orelse 8_000_000;
+
+/// Frequency used for clock readback and HSE peripherals.
+pub fn hse_frequency() u32 {
+    return hse_hz;
 }
 
 /// Get the current clock frequencies by reading RCC registers
@@ -337,7 +337,7 @@ pub fn get_freqs() ClockSpeeds {
 
     // Get actual oscillator frequencies from chip/board config
     const HSI_VALUE = get_hsi_value();
-    const HSE_VALUE = get_hse_value();
+    const HSE_VALUE = hse_frequency();
 
     // Determine system clock source from SWS (System Clock Switch Status)
     const sws = RCC.CFGR0.read().SWS;
@@ -357,32 +357,17 @@ pub fn get_freqs() ClockSpeeds {
             const pllmul_bits = cfgr0.PLLMUL;
             const pllsrc = cfgr0.PLLSRC;
 
-            // PLL multiplication factor: PLLMUL bits + 2
-            // Special case: if result is 17, it's actually 18
-            var pllmul: u32 = @as(u32, pllmul_bits) + 2;
-            if (pllmul == 17) pllmul = 18;
-
-            if (pllsrc == 0) {
-                // PLL source is HSI
-                const hsipre = EXTEND.EXTEND_CTR.read().HSIPRE;
-                if (hsipre == 1) {
-                    // HSI not divided
-                    sysclk = HSI_VALUE * pllmul;
-                } else {
-                    // HSI divided by 2
-                    sysclk = (HSI_VALUE >> 1) * pllmul;
-                }
-            } else {
-                // PLL source is HSE
-                const pllxtpre = cfgr0.PLLXTPRE;
-                if (pllxtpre == 1) {
-                    // HSE divided by 2 before PLL
-                    sysclk = (HSE_VALUE >> 1) * pllmul;
-                } else {
-                    // HSE not divided
-                    sysclk = HSE_VALUE * pllmul;
-                }
-            }
+            const input: u32 = if (pllsrc == 0)
+                HSI_VALUE >> @as(u5, 1 - EXTEND.EXTEND_CTR.read().HSIPRE)
+            else if (pll_table == .d8c) blk: {
+                // On D8C the low bit of PREDIV1 aliases PLLXTPRE (RM §3.4).
+                const cfgr2 = RCC.CFGR2.read();
+                const prediv1: u32 = @as(u32, cfgr2.PREDIV1) + 1;
+                if (cfgr2.PREDIV1SRC == 0) break :blk HSE_VALUE / prediv1;
+                const prediv2: u32 = @as(u32, cfgr2.PREDIV2) + 1;
+                break :blk @intCast(@as(u64, HSE_VALUE) * pll.pll23_twice[cfgr2.PLL2MUL] / (2 * prediv2 * prediv1));
+            } else HSE_VALUE >> cfgr0.PLLXTPRE;
+            sysclk = pll_table.scale(input, pllmul_bits);
         },
         else => {
             // Default to HSI
