@@ -1194,6 +1194,8 @@ pub fn build(b: *std.Build) void {
     });
     const run_phy_source_tests = b.addRunArtifact(phy_source_tests);
     run_phy_source_tests.setCwd(b.path("."));
+    // It reads src/hal at run time, so a cached pass would hide a source change.
+    run_phy_source_tests.has_side_effects = true;
     test_step.dependOn(&run_phy_source_tests.step);
 
     const rng_tests = b.addTest(.{

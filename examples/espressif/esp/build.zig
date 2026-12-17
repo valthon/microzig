@@ -411,24 +411,6 @@ pub fn build(b: *std.Build) void {
         }
     }
 
-    const portable_sar_source = h2_negative_sources.add("h2_portable_sar.zig",
-        \\const microzig = @import("microzig");
-        \\pub const rng_sar_entropy = true;
-        \\pub const microzig_options: microzig.Options = .{
-        \\    .hal = .{ .radio = .{ .radios = .{ .ieee802154 = true } } },
-        \\};
-        \\comptime { microzig.export_startup(); }
-        \\pub fn main() void {}
-    );
-    const portable_sar = mb.add_firmware(.{
-        .name = "h2-portable-sar",
-        .target = mb.ports.esp.with_portable_ieee802154(mb.ports.esp.chips.esp32_h2),
-        .optimize = .ReleaseSmall,
-        .root_source_file = portable_sar_source,
-    });
-    portable_sar.exe.expect_errors = .{ .contains = "rng_sar_entropy with H2 portable IEEE 802.15.4 requires the RF hold from OpenThread step 2" };
-    test_step.dependOn(&portable_sar.exe.step);
-
     const stock_ble_rng_source = h2_negative_sources.add("h2_ble_rng_without_ble.zig",
         \\const microzig = @import("microzig");
         \\comptime { microzig.export_startup(); }

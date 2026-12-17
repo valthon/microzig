@@ -131,8 +131,3 @@ comptime {
     if (!@hasDecl(@import("root"), "esp_ieee802154_portable"))
         @compileError("declare esp_ieee802154_portable in the image root to use the portable C6 target");
 }
-
-comptime {
-    if (!@import("builtin").is_test and compatibility.chip == .esp32_h2 and @import("hal/rng.zig").sar_option_enabled())
-        @compileError("rng_sar_entropy with H2 portable IEEE 802.15.4 requires the RF hold from OpenThread step 2");
-}

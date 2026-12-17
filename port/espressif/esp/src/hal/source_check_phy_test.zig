@@ -32,6 +32,18 @@ const Calls = struct {
     }
 };
 
+/// The name token of a call's function, plain or a field access.
+fn callee_token(tree: *const Ast, node: Ast.Node.Index) ?Ast.TokenIndex {
+    var buffer: [1]Ast.Node.Index = undefined;
+    const call = tree.fullCall(&buffer, node) orelse return null;
+    const callee = call.ast.fn_expr;
+    return switch (tree.nodeTag(callee)) {
+        .identifier => tree.nodeMainToken(callee),
+        .field_access => tree.nodeData(callee).node_and_token[1],
+        else => null,
+    };
+}
+
 fn check(source: [:0]const u8) !?usize {
     const allocator = testing.allocator;
     var tree = try Ast.parse(allocator, source, .{});
@@ -53,14 +65,7 @@ fn check(source: [:0]const u8) !?usize {
     }
 
     for (0..tree.nodes.len) |i| {
-        var buffer: [1]Ast.Node.Index = undefined;
-        const call = tree.fullCall(&buffer, @fromBackingInt(@intCast(i))) orelse continue;
-        const callee = call.ast.fn_expr;
-        const name_token = switch (tree.nodeTag(callee)) {
-            .identifier => tree.nodeMainToken(callee),
-            .field_access => tree.nodeData(callee).node_and_token[1],
-            else => continue,
-        };
+        const name_token = callee_token(&tree, @fromBackingInt(@intCast(i))) orelse continue;
         const name = tree.tokenSlice(name_token);
         if (!std.mem.eql(u8, name, "hold_rf") and !std.mem.eql(u8, name, "release_rf") and
             !std.mem.eql(u8, name, "register_chipv7_phy") and !std.mem.eql(u8, name, "phy_wakeup_init") and
@@ -83,6 +88,36 @@ fn check(source: [:0]const u8) !?usize {
     return null;
 }
 
+/// The SAR option may add RF hold bookkeeping and nothing else, so a PHY
+/// path runs the same calls in both builds. Returns the line of the first
+/// other call made under `if (comptime rng.sar_option_enabled())`.
+fn check_option_guards(source: [:0]const u8) !?usize {
+    const allocator = testing.allocator;
+    var tree = try Ast.parse(allocator, source, .{});
+    defer tree.deinit(allocator);
+    if (tree.errors.len != 0) return error.InvalidZig;
+
+    for (0..tree.nodes.len) |i| {
+        const node: Ast.Node.Index = @fromBackingInt(@intCast(i));
+        const guard = tree.fullIf(node) orelse continue;
+        const condition = guard.ast.cond_expr;
+        if (tree.nodeTag(condition) != .@"comptime") continue;
+        const option = callee_token(&tree, tree.nodeData(condition).node) orelse continue;
+        if (!std.mem.eql(u8, tree.tokenSlice(option), "sar_option_enabled")) continue;
+        const first = tree.firstToken(guard.ast.then_expr);
+        const last = tree.lastToken(guard.ast.then_expr);
+        for (0..tree.nodes.len) |j| {
+            const inner: Ast.Node.Index = @fromBackingInt(@intCast(j));
+            const token = callee_token(&tree, inner) orelse continue;
+            if (token < first or token > last) continue;
+            const name = tree.tokenSlice(token);
+            if (std.mem.eql(u8, name, "hold_rf") or std.mem.eql(u8, name, "release_rf")) continue;
+            return 1 + std.mem.countScalar(u8, source[0..tree.tokenStart(token)], '\n');
+        }
+    }
+    return null;
+}
+
 test "PHY bring-up and close have RF holds" {
     const io = testing.io;
     const allocator = testing.allocator;
@@ -97,12 +132,14 @@ test "PHY bring-up and close have RF holds" {
         defer allocator.free(bytes);
         const source = try allocator.dupeSentinel(u8, bytes, 0);
         defer allocator.free(source);
-        const line = try check(source) orelse continue;
-        // Step 2 adds the H2 portable RF holds on top of #169 and removes this exemption.
-        if (std.mem.eql(u8, file.path, "radio" ++ std.fs.path.sep_str ++ "ieee802154" ++ std.fs.path.sep_str ++ "portable_variant.zig"))
-            continue;
-        std.debug.print("src/hal/{s}:{d}: PHY call lacks its RF hold or release\n", .{ file.path, line });
-        failed = true;
+        if (try check(source)) |line| {
+            std.debug.print("src/hal/{s}:{d}: PHY call lacks its RF hold or release\n", .{ file.path, line });
+            failed = true;
+        }
+        if (try check_option_guards(source)) |line| {
+            std.debug.print("src/hal/{s}:{d}: the SAR option guards more than an RF hold or release\n", .{ file.path, line });
+            failed = true;
+        }
     }
     try testing.expect(!failed);
 }
@@ -118,5 +155,18 @@ test "PHY check rejects missing and misplaced calls" {
     ));
     try testing.expectEqual(@as(?usize, 1), try check(
         \\fn close() void { rng.release_rf(.osi); phy_close_rf(); }
+    ));
+}
+
+test "SAR option check accepts only hold bookkeeping under the guard" {
+    try testing.expectEqual(null, try check_option_guards(
+        \\fn open() void { if (comptime rng.sar_option_enabled()) rng.hold_rf(.osi); vendor.register_chipv7_phy(); }
+        \\fn close() void { phy_close_rf(); defer if (comptime rng.sar_option_enabled()) rng.release_rf(.osi); }
+        \\fn other() void { if (!rng.sar_option_enabled()) phy_close_rf(); }
+    ));
+    try testing.expectEqual(@as(?usize, 2), try check_option_guards(
+        \\fn open() void {
+        \\    errdefer if (comptime rng.sar_option_enabled()) (Hardware{}).close_rf();
+        \\}
     ));
 }
