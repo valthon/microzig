@@ -75,7 +75,7 @@ jobs:
     - name: Checkout
       uses: actions/checkout@v7
     - name: Setup Zig
-      uses: mlugg/setup-zig@v2
+      uses: valthon/setup-zig@7177c1e0cada39a7894cd55e94cc04043027119d # v2.2.1-node24
 
     - name: Fetch dependencies
       uses: ./.github/actions/fetch-deps
@@ -162,7 +162,7 @@ jobs:
     - name: Checkout
       uses: actions/checkout@v7
     - name: Setup Zig
-      uses: mlugg/setup-zig@v2
+      uses: valthon/setup-zig@7177c1e0cada39a7894cd55e94cc04043027119d # v2.2.1-node24
 
     - name: Fetch dependencies
       uses: ./.github/actions/fetch-deps

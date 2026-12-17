@@ -40,7 +40,7 @@ jobs:
 
       - name: Setup Zig
         if: steps.changed.outputs.zig == 'true'
-        uses: mlugg/setup-zig@v2
+        uses: valthon/setup-zig@7177c1e0cada39a7894cd55e94cc04043027119d # v2.2.1-node24
 
       - name: Build zigimports (pinned)
         if: steps.changed.outputs.zig == 'true'
@@ -98,7 +98,7 @@ jobs:
 
       - name: Setup Zig
         if: steps.changed.outputs.zig == 'true'
-        uses: mlugg/setup-zig@v2
+        uses: valthon/setup-zig@7177c1e0cada39a7894cd55e94cc04043027119d # v2.2.1-node24
 
       - name: Build linter
         if: steps.changed.outputs.zig == 'true'

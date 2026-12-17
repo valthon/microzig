@@ -124,7 +124,7 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v7
       - name: Setup Zig
-        uses: mlugg/setup-zig@v2
+        uses: valthon/setup-zig@7177c1e0cada39a7894cd55e94cc04043027119d # v2.2.1-node24
       - name: Run zig fmt
         run: zig fmt --check .
 
@@ -150,7 +150,7 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v7
       - name: Setup Zig
-        uses: mlugg/setup-zig@v2
+        uses: valthon/setup-zig@7177c1e0cada39a7894cd55e94cc04043027119d # v2.2.1-node24
       - name: Unit Test Network
         run: zig build test
         working-directory: modules/network
@@ -164,7 +164,7 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v7
       - name: Setup Zig
-        uses: mlugg/setup-zig@v2
+        uses: valthon/setup-zig@7177c1e0cada39a7894cd55e94cc04043027119d # v2.2.1-node24
       - name: Check libc formatting
         run: zig build test
         working-directory: modules/foundation-libc
@@ -190,7 +190,7 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v7
       - name: Setup Zig
-        uses: mlugg/setup-zig@v2
+        uses: valthon/setup-zig@7177c1e0cada39a7894cd55e94cc04043027119d # v2.2.1-node24
       - name: Fetch dependencies
         uses: ./.github/actions/fetch-deps
         with:
@@ -212,7 +212,7 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v7
       - name: Setup Zig
-        uses: mlugg/setup-zig@v2
+        uses: valthon/setup-zig@7177c1e0cada39a7894cd55e94cc04043027119d # v2.2.1-node24
       - name: Unit Test UF2
         run: zig build test
         working-directory: tools/uf2
@@ -230,7 +230,7 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v7
       - name: Setup Zig
-        uses: mlugg/setup-zig@v2
+        uses: valthon/setup-zig@7177c1e0cada39a7894cd55e94cc04043027119d # v2.2.1-node24
       - name: Unit Test ESP Image
         run: zig build test
         working-directory: tools/esp-image
@@ -247,7 +247,7 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v7
       - name: Setup Zig
-        uses: mlugg/setup-zig@v2
+        uses: valthon/setup-zig@7177c1e0cada39a7894cd55e94cc04043027119d # v2.2.1-node24
       # The hash-compatibility tests run `zig fetch` from PATH.
       - name: Unit Test Release
         run: zig build test
@@ -262,7 +262,7 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v7
       - name: Setup Zig
-        uses: mlugg/setup-zig@v2
+        uses: valthon/setup-zig@7177c1e0cada39a7894cd55e94cc04043027119d # v2.2.1-node24
       - name: Unit Test RTT
         run: zig build test
         working-directory: modules/rtt
@@ -280,7 +280,7 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v7
       - name: Setup Zig
-        uses: mlugg/setup-zig@v2
+        uses: valthon/setup-zig@7177c1e0cada39a7894cd55e94cc04043027119d # v2.2.1-node24
       - name: Build Printer
         run: zig build
         working-directory: tools/printer
@@ -297,7 +297,7 @@ jobs:
       - name: Checkout code
         uses: actions/checkout@v7
       - name: Setup Zig
-        uses: mlugg/setup-zig@v2
+        uses: valthon/setup-zig@7177c1e0cada39a7894cd55e94cc04043027119d # v2.2.1-node24
       - name: Fetch dependencies
         uses: ./.github/actions/fetch-deps
         with:
@@ -331,7 +331,7 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v7
       - name: Setup Zig
-        uses: mlugg/setup-zig@v2
+        uses: valthon/setup-zig@7177c1e0cada39a7894cd55e94cc04043027119d # v2.2.1-node24
       - name: Fetch dependencies
         uses: ./.github/actions/fetch-deps
         with:
