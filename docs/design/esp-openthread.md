@@ -450,8 +450,8 @@ state in which one runs.
   Keeping the flag separate preserves the default HAL options type in firmware DWARF.
   With the flag set, `hal.adc` refuses the SAR ADC while the entropy source is on. Otherwise that
   check and the `hold_rf` and `release_rf` calls are not compiled, so images that do not set it
-  are unchanged. The entropy arm and `entropy_fill` are compiled only when both
-  `ieee802154_enhanced` and `rng_sar_entropy` are set.
+  are unchanged. On the portable driver, `rng_sar_entropy` also enables the entropy arm and
+  `entropy_fill` independently of `ieee802154_enhanced`, including in a Zigbee image.
 
 ### 11. EUI-64, settings, alarms, logging, context
 
@@ -529,12 +529,14 @@ Thread on a C6 gets, with OpenThread v2026.12.0's defaults (`src/core/config/mac
 
 ### 13. Address filter
 
-`set_accept_unaddressed` is required by the module. The portable driver admits destinationless
-frames only from its own PAN, through `PAN_COORDINATOR` (esp-ieee802154.md, "Capability
-decisions"), while the contract also accepts them from any source PAN (ieee802154-enhanced.md).
-Whether the MAC filter can admit them is unverified; GAP-filter tests it, and if it cannot,
-`enhanced_ack` stays false until the design is revisited. `alternate_short_address` is reported
-false, so the call stays null; ESP-IDF has no alternate short address either.
+`set_accept_unaddressed` is required by the module. It enables the MAC's `PAN_COORDINATOR` setting
+and tells the software filter to admit destinationless data and command frames from any source PAN
+without ACKing them. The filter still checks a destination PAN when present. This software setting
+is independent of `set_pan_coordinator`, whose own-PAN rule still applies when
+`set_accept_unaddressed` is off. Step 2 advertises `enhanced_ack` with the enhanced opt-in. Step 4
+measures whether the hardware admits these frames and clears the bit if GAP-filter fails.
+`alternate_short_address` is reported false, so the call stays null; ESP-IDF has no alternate short
+address either.
 
 ### 14. Opt-in and examples
 
@@ -542,8 +544,8 @@ false, so the call stays null; ESP-IDF has no alternate short address either.
   valid only with the portable driver. Off, the capability bits stay false, the new state and code
   are not referenced, and images are unchanged byte for byte. The crypto hooks are reached only
   through `modules/openthread`; the SAR entropy helper and the flash threshold have their own
-  options, and the entropy arm needs both `ieee802154_enhanced` and `rng_sar_entropy` (proposals
-  10, 11).
+  options. The portable entropy arm and `entropy_fill` compile with `rng_sar_entropy` alone
+  (proposal 10).
 - `examples/espressif/esp/src/openthread_cli.zig`: one source for both chips, built FTD and MTD for
   each, using the module's `cli` and the lazy dependency as the nRF example does.
 - `scripts/image_compare.sh` proves the opt-in for each step (Implementation steps).
@@ -710,15 +712,16 @@ applies the new phase's cell. A starved R holds no owned frame, so it is quiet a
 
 ### 5. Timing budget
 
-Values from esp-ieee802154.md table 5 are not repeated. Every GAP row is measured on both chips
-before the capability bit it gates is reported true.
+Values from esp-ieee802154.md table 5 are not repeated. Step 2 advertises the enhanced ACK and TX
+security bits with the enhanced opt-in. Step 4 measures their GAP rows on both chips and clears
+each capability bit whose qualification fails.
 
 | Quantity | Value | Source | Used in |
 | --- | --- | --- | --- |
 | Turnaround | 192 µs | IEEE 802.15.4-2015 aTurnaroundTime | ACK budget, ACK CSL reference |
 | SHR, PHR | 160 µs, 32 µs | IEEE 802.15.4-2015 O-QPSK PHY | ACK SFD estimate |
 | END to service sample, `E` | 64 µs design allowance, the post-ACK ISR entry allowance (`ack_stop_irq_entry_budget_us`) applied to RX_DONE | esp-ieee802154.md table 5; `bench_sfd_service_latency` qualifies it for masks up to its tested length | ACK budget check |
-| ACK budget `B` | `192 µs − setup lead − guard` | esp-ieee802154.md table 5, "Immediate ACK and Pending"; its RX_DONE lag term is inside `E` here, so it is not subtracted again | notify only if `(now − service sample) + E ≤ B` |
+| ACK budget `B` | `192 µs − setup lead − guard`; provisional setup lead 48 µs and guard 16 µs on both chips, giving `B = 128 µs` | esp-ieee802154.md table 5, "Immediate ACK and Pending"; GAP-enhack qualifies the lead and guard. `E` already includes RX_DONE lag | notify only if `(now − service sample) + E ≤ B` |
 | Enhanced ACK build, seal setup, notify | GAP-enhack | measured | must fit `B` |
 | MIC-only ACK, AES blocks | GAP-enhack | measured; C6 TRM v1.2 §19.4 | the same budget; over it, levels 1–3 are withheld |
 | Foreground masked sections this design adds: `hal.aes.crypt` per OpenThread block (clock, reset, key load, one block), `hal.sha` per block, an entropy read on either path (check, one word, check) | GAP-mask | measured | each must stay within the mask length `bench_sfd_service_latency` qualifies, or that bench is extended to it before `E` is relied on |
@@ -799,9 +802,13 @@ Each is one PR, after this design's review.
    Step 1 rejects H2 portable 802.15.4 with `rng_sar_entropy` and exempts only its PHY file from the source check until step 2.
 2. **Shared key slots, secured enhanced ACK and TX security** on #169's driver: the key-slot hoist
    (it changes the nRF52840 images built with `ieee802154_enhanced`: the Thread example and the
-   enhanced self-test, whose host tests and hardware runs are repeated), `enhanced_ack` and
-   `transmit_security` true, the entropy arm and `entropy_fill`. The legacy driver is not
-   touched. Step 2 adds the H2 portable RF hold and release and removes the build guard and source-check exemption. Gate: `image_compare.sh` unchanged for every other image.
+   enhanced self-test, whose host tests and hardware runs are repeated), `set_accept_unaddressed`,
+   and `enhanced_ack` and `transmit_security` true with `ieee802154_enhanced`. Step 4 measures
+   GAP-filter, GAP-enhack and GAP-launch and clears the corresponding capability if qualification
+   fails. The entropy arm and `entropy_fill` compile with `rng_sar_entropy` alone, which the host
+   tests cover. Step 2 also adds the H2 portable RF hold and release and removes its build guard
+   and source-check exemption. The legacy driver is unchanged. Gate: `image_compare.sh` unchanged
+   for every other image.
 3. **Timed TX and receive windows**: radio deadline, Q, TIMER0 launch route;
    `transmit_timing` and `receive_timing` true; coexistence scenes on the C6. Gate as step 2.
 4. **Examples and hardware run**, GAP-rng among them, and the flash threshold option if David
@@ -870,8 +877,8 @@ David's decisions:
 - **H2 with BLE.** Thread beside BLE on the H2 (Matter commissioning) needs the portable driver to
   combine with `with_ble`, which neither main nor #169 does. A separate issue?
 
-Measurements before the capability bits are true, and GAP-rng before the example ships (each GAP
-is a hardware self-test):
+Step 4 capability qualification and GAP-rng before the example ships (each GAP is a hardware
+self-test):
 
 - GAP-enhack: build, seal and notify time against `B`; the MAC's behavior on a late notify.
 - GAP-launch: command to end of SFD, direct and CCA→TX, the start skew `S` and the launch-command

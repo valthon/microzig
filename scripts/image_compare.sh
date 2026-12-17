@@ -24,7 +24,7 @@ objcopy=$(command -v "${LLVM_OBJCOPY:-llvm-objcopy}") || fail "llvm-objcopy not 
 
 # Patterns match installed image stems. ESP names carry a chip or board prefix.
 declare -Ar excluded=(
-    ["^xiao_nrf52840_sense_openthread_cli$"]='fallible Thread AES hook with software fallback'
+    ["^xiao_nrf52840_sense_openthread_cli$"]='enhanced MAC uses shared key slots, seal history and probing'
     ["(^|_)selftest_sha$"]='streaming SHA-256 accelerator self-test'
     ["(^|_)selftest_ecc$"]='P-256 security mode self-test'
     ["(^|_)selftest_rng$"]='SAR entropy source self-test'
@@ -36,7 +36,7 @@ declare -Ar excluded=(
     ["^xiao_nrf52840_sense_ieee802154_sniffer$"]='IEEE 802.15.4 USB sniffer example'
     ["^xiao_nrf52840_sense_selftest_ieee802154$"]='IEEE 802.15.4 radio self-test'
     ["^xiao_nrf52840_sense_selftest_ieee802154_passive$"]='IEEE 802.15.4 passive radio self-test'
-    ["^xiao_nrf52840_sense_selftest_ieee802154_enhanced$"]='IEEE 802.15.4 enhanced MAC self-test'
+    ["^xiao_nrf52840_sense_selftest_ieee802154_enhanced$"]='enhanced MAC self-test uses shared key slots, seal history and probing'
     ["^xiao_nrf52840_sense_selftest_p256$"]='BLE P-256 crypto self-test'
     ["^xiao_nrf52840_sense_selftest_ble$"]='nRF BLE bring-up self-test'
     ["^xiao_nrf52840_sense_selftest_ble_gate$"]='nRF BLE pairing gate'
