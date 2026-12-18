@@ -30,6 +30,7 @@ declare -Ar excluded=(
     ["(^|_)selftest_ecc$"]='P-256 security mode self-test'
     ["(^|_)selftest_rng$"]='SAR entropy source self-test'
     ["^((esp32_c6|esp32_h2|xiao_esp32_c6)_bench_sfd_service_latency_usj|esp32_c6_selftest_lp_ieee802154(_pmu)?)$"]='portable 802.15.4 build copies the whole HAL tree into a content-addressed path recorded in DWARF'
+    ["(^|_)zigbee_"]='Zigbee package example or self-test'
     ["^xiao_nrf52840_sense_coex$"]='nRF BLE and IEEE 802.15.4 coexistence example'
     ["^xiao_nrf52840_sense_selftest_coex$"]='nRF coexistence bench self-test'
     ["(^|_)coex_154_peer$"]='IEEE 802.15.4 peer for the nRF coexistence bench'

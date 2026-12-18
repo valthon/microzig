@@ -1,0 +1,102 @@
+const std = @import("std");
+
+pub const Role = enum { zczr, zed };
+pub const Chip = enum { esp32h2, esp32c6 };
+const sdk_component = "components/esp-zigbee-lib";
+
+pub fn build(b: *std.Build) void {
+    const target = b.standardTargetOptions(.{});
+    const optimize = b.standardOptimizeOption(.{});
+    const role = b.option(Role, "role", "Zigbee device role") orelse .zczr;
+    const chip = b.option(Chip, "chip", "ESP Zigbee archive target");
+
+    // Request both lazy dependencies on the same build graph pass.
+    const sdk_result = b.dependencyLazy("sdk", .{});
+    const tls_result = b.dependencyLazy("mbedtls", .{});
+    const sdk = sdk_result catch return;
+    const tls = tls_result catch return;
+    const driver_module = b.dependency("drivers", .{ .asserts = false, .optimize = optimize }).module("drivers");
+
+    if (chip) |selected| {
+        const foundation = b.dependency("foundation_libc", .{
+            .target = target,
+            .optimize = optimize,
+            .single_threaded = true,
+            .newlib_compat = true,
+        });
+        const module = b.addModule("zigbee", .{
+            .root_source_file = b.path("src/root.zig"),
+            .target = target,
+            .optimize = optimize,
+        });
+        setup(b, module, sdk, tls, driver_module, true);
+        module.addIncludePath(foundation.path("include"));
+        module.linkLibrary(foundation.artifact("foundation"));
+        module.linkLibrary(foundation.artifact("foundation-newlib"));
+        module.addObjectFile(sdk.path(b.fmt(sdk_component ++ "/lib/{s}/libesp-zigbee-core.{s}.release.a", .{ @tagName(selected), @tagName(role) })));
+        module.addCSourceFiles(.{ .files = &.{ "src/abi.c", "src/platform.c", "src/crypto_core_test.c" }, .flags = &.{"-ffreestanding"} });
+    }
+    if (!b.isRoot()) return;
+
+    const host = b.graph.host;
+    const tests = b.addTest(.{
+        .use_llvm = true,
+        .use_lld = true,
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/tests.zig"),
+            .target = host,
+            .optimize = optimize,
+            .link_libc = true,
+        }),
+    });
+    tests.link_gc_sections = true;
+    tests.root_module.addCSourceFile(.{ .file = b.path("src/test_callback.c") });
+    const host_drivers = b.dependency("drivers", .{ .target = host, .optimize = optimize }).module("drivers");
+    setup(b, tests.root_module, sdk, tls, host_drivers, false);
+    b.step("test", "Run Zigbee platform host tests").dependOn(&b.addRunArtifact(tests).step);
+}
+
+fn setup(
+    b: *std.Build,
+    module: *std.Build.Module,
+    sdk: *std.Build.Dependency,
+    tls: *std.Build.Dependency,
+    drivers: *std.Build.Module,
+    freestanding: bool,
+) void {
+    const headers = sdk.path(sdk_component ++ "/include");
+    const translate = b.addTranslateC(.{
+        .root_source_file = b.path("include/zigbee.h"),
+        .target = module.resolved_target.?,
+        .optimize = module.optimize.?,
+        .link_libc = false,
+    });
+    translate.addIncludePath(headers);
+    module.addImport("c", translate.createModule());
+    module.addImport("drivers", drivers);
+    module.addIncludePath(headers);
+    module.addIncludePath(b.path("include"));
+    module.addIncludePath(tls.path("include"));
+    module.addIncludePath(tls.path("library"));
+    module.addCMacro("MBEDTLS_CONFIG_FILE", "\"zigbee-mbedtls-config.h\"");
+    module.addCSourceFiles(.{ .files = &.{ "src/aes_alt.c", "src/crypto_vectors.c" } });
+    module.addCSourceFiles(.{
+        .root = tls.path("library"),
+        .files = &tls_sources,
+        .flags = if (freestanding)
+            &.{ "-ffreestanding", "-ffunction-sections", "-fdata-sections" }
+        else
+            &.{ "-ffunction-sections", "-fdata-sections" },
+    });
+}
+
+const tls_sources = [_][]const u8{
+    "aes.c",               "bignum.c",            "bignum_core.c",
+    "bignum_mod.c",        "bignum_mod_raw.c",    "ccm.c",
+    "cipher.c",            "cipher_wrap.c",       "constant_time.c",
+    "ecp.c",               "ecp_curves.c",        "md.c",
+    "platform_util.c",     "psa_crypto.c",        "psa_crypto_aead.c",
+    "psa_crypto_cipher.c", "psa_crypto_ecp.c",    "psa_crypto_hash.c",
+    "psa_crypto_mac.c",    "psa_crypto_random.c", "psa_crypto_slot_management.c",
+    "psa_util.c",          "sha256.c",
+};

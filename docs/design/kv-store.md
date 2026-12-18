@@ -152,7 +152,7 @@ ensure the region is empty.
 | Field | Written by | Read by | Guard |
 | --- | --- | --- | --- |
 | `state` (`closed`, `failed`, `stale`, `open`) | `init`, `format`, any call on error | every call | single owner |
-| `ring` (active, seq, data count), `append_offset`, `full`, `live_bytes` | `init`, `format`, `store`, `remove`, `purge` | every call | single owner |
+| `ring` (active, seq, data count), `append_offset`, `full`, `live_bytes` | `init`, `format`, `store`, `remove`, `remove_where`, `purge` | every call | single owner |
 | `scratch` (256-byte unit buffer) | every flash access | the same call | single owner; never held across calls |
 | `flash` | `init`, `format` (each takes the backend) | every call | single owner; the backend guards the hardware |
 
@@ -186,8 +186,10 @@ in it leaves the first committed.
 | `init` | run | run | run | run |
 | `format` | run; ends `open` | run; ends `open` | run; ends `open` | run; ends `open` |
 | `fetch`, `fetch_as` | `NotOpen` | `NotOpen` | reopen (which may erase the reserved sector), then run | run; no flash writes |
+| `visit` | `NotOpen` | `NotOpen` | reopen, then run | call the visitor once per live value |
 | `store`, `store_as` with valid value length | `NotOpen` | `NotOpen` | reopen, then run | capacity check (`NoSpace` with no flash writes); compact if `full` or out of room; append |
 | `remove` | `NotOpen` | `NotOpen` | reopen, then run | key present: as `store`, never `NoSpace`; absent or removed: no write |
+| `remove_where` | `NotOpen` | `NotOpen` | reopen, then run | append a tombstone for each live key that matches |
 | `purge` | `NotOpen` | `NotOpen` | reopen, then run | compact `sector_count - 1` times |
 
 `fetch` returns `null` for an absent key and `BufferTooSmall` for a short buffer; `fetch_as`
@@ -195,6 +197,17 @@ returns `LengthMismatch` unless the stored length is `@sizeOf(T)`. A zero-size v
 over `max_value_len` is a compile error for `store_as`. `store` returns `EmptyValue` or
 `ValueTooLong` for those lengths. For typed reads, callers
 choose a type for which the stored bytes are a valid native representation.
+
+`visit` yields the newest valid value for each key in unspecified order. A valid newer
+tombstone hides older values. A torn item does not hide an older valid item. The value slice
+borrows the caller's buffer until the visitor returns. A short buffer or visitor error stops
+the walk. The visitor and the `remove_where` predicate run in the store's owning context and
+must not reenter the store. The predicate returns the same answer for a given key throughout
+the call.
+
+`remove_where` returns the number of keys removed. Each tombstone commits independently
+using the same append path as `remove`. After an error or cut, any committed removals remain
+in effect and the caller can retry the predicate after reopening.
 
 ### Compaction and capacity
 
@@ -239,6 +252,10 @@ fits, accounting reads scale with the item count times the number of eligible se
 Compaction uses the same table for its source, with reads linear in the item count. If the
 table overflows, each item in that source must be checked against newer items, so init and
 compaction can still take quadratic reads in the item count. Init also reads all sector markers.
+`visit` uses this same traversal plus one value read per live item. `remove_where` uses the
+record lengths from the traversal to account for tombstones without another key lookup. If
+an append compacts the log, the walk restarts because compaction may move records it has yet
+to visit.
 A `store` is one append, plus at most
 `sector_count - 1` compactions, each with an erase and up to a sector's worth of copies. A
 compaction can also erase a reserved sector a cut left dirty. In a ring
@@ -254,6 +271,7 @@ rows before their backends claim numbers.
 | BLE bonds for the nRF52840 host | planned; the host is not in the tree | Like `port/espressif/esp/src/hal/radio/ble/smp_bond.zig:Nvs`: one key holds the 384-byte bond table; `load` is `fetch` (`null` is an empty table); `save` and `remove` store the edited table, then `purge` in place of NVS purge mode. The store reopens itself after a flash error, so `StorageFailed` is transient. |
 | RP2xxx settings | example `pico2_w_kv_store_reset` | `fetch_as` and `store_as` of fixed-size records |
 | ESP portable settings | examples `esp32_c3_kv_store_reset` and `esp32_c6_kv_store_reset` | as RP2xxx, on a dedicated data partition |
+| Zigbee datasets | `modules/zigbee/src/datasets.zig` | rebuild the dense slot index with `visit` and match the dataset key with `remove_where` |
 
 `store` keeps no reference to caller buffers. Offsets are region-relative and `0xFF` is the erased
 value on every supported part.
@@ -310,6 +328,8 @@ value on every supported part.
     every mutation of a store that needs successive compactions.
   - `init and compacting store read counts` bounds backend reads on wrapped rings.
     `live key table overflow` checks accounting and compaction when the scan falls back.
+  - `visit reports only live values after a torn update` covers superseded records and tombstones.
+    `remove_where resumes after cuts and compaction` cuts each mutation and retries on reopen.
   - `invalid store arguments leave stale flash untouched` checks length validation before
     recovery. `keys reject nested pointer fields` checks the key representation constraint.
   - `torn item with a matching CRC` and `verify program and erase`: reject a CRC collision from a

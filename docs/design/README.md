@@ -87,3 +87,5 @@ Sections, in order (leave out a section that does not apply; never leave a headi
 | [Thread over OpenThread](openthread.md) | OpenThread platform layer over the 802.15.4 interface |
 | [RP2350 SHA-256 accelerator](rp2350-sha256.md) | engine lease, CPU and DMA feed, std-shaped hash type (design) |
 | [Thread on the ESP32-C6 and ESP32-H2](esp-openthread.md) | Thread 1.4 radio contracts on the ESP MAC, crypto accelerators, entropy, examples (design) |
+| [Zigbee stack choice](zigbee.md) | candidate stacks, licences and porting surface for Zigbee (proposal) |
+| [Zigbee on ESP](zigbee-esp.md) | ESP Zigbee package over the 802.15.4 interface and the pending hardware integration |

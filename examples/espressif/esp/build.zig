@@ -1624,6 +1624,52 @@ pub fn build(b: *std.Build) void {
                 @tagName(coex_isolation), selected,
             });
     }
+    add_zigbee_examples(b, mb, optimize, maybe_example, app_partition_size);
+}
+
+const ZigbeeChip = enum { esp32h2, esp32c6 };
+const ZigbeeRole = enum { zczr, zed };
+
+fn add_zigbee_examples(
+    b: *std.Build,
+    mb: *MicroBuild,
+    optimize: std.builtin.OptimizeMode,
+    selected: ?[]const u8,
+    app_partition_size: ?u32,
+) void {
+    const ZigbeeExample = struct { name: []const u8, role: ZigbeeRole };
+    const zigbee_examples = [_]ZigbeeExample{
+        .{ .name = "zigbee_coordinator", .role = .zczr },
+        .{ .name = "zigbee_end_device", .role = .zed },
+        .{ .name = "zigbee_crypto_selftest", .role = .zczr },
+    };
+    for (zigbee_examples) |example| {
+        if (selected) |name| if (std.mem.indexOf(u8, example.name, name) == null) continue;
+        for ([_]TargetEnum{ .esp32_h2, .esp32_c6 }, [_]ZigbeeChip{ .esp32h2, .esp32c6 }) |chip, sdk_chip| {
+            const desc = chip.get_target_desc(mb);
+            const target = b.resolveTargetQuery(desc.target.zig_target);
+            const dependency = b.dependencyLazy("zigbee", .{
+                .target = target,
+                .optimize = optimize,
+                .chip = sdk_chip,
+                .role = example.role,
+            }) catch continue;
+            const fw = mb.add_firmware(.{
+                .name = b.fmt("{s}_{s}", .{ desc.prefix, example.name }),
+                .target = desc.target,
+                .optimize = optimize,
+                .root_source_file = b.path(b.fmt("src/{s}.zig", .{example.name})),
+            });
+            fw.exe.use_llvm = true;
+            fw.exe.use_lld = true;
+            fw.exe.link_gc_sections = true;
+            fw.exe.root_module.addImport("zigbee", dependency.module("zigbee"));
+            if (!std.mem.eql(u8, example.name, "zigbee_crypto_selftest"))
+                fw.exe.root_module.addCSourceFile(.{ .file = b.path("src/zigbee_board_setup.c") });
+            install_image(mb, fw, app_partition_size);
+            mb.install_firmware(fw, .{ .format = .elf });
+        }
+    }
 }
 
 /// An example written against one specific board instead of a bare chip.
