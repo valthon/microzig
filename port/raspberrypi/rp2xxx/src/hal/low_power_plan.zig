@@ -623,6 +623,17 @@ test "RP2350 sleep keeps both domains of the TIMER tick generator" {
     try std.testing.expectEqual(tick_domains | (1 << 20), rp2350_timer_keep(1));
 }
 
+pub fn arm_boot_needs_sleep_sync(boot_type: u8) bool {
+    // RP2350 §5.2.4.1 and §5.4.8.17. Ignore the chained-image flag.
+    return boot_type & 0x7f == 4;
+}
+
+test "flash-update boot synchronizes Arm sleep before programming sleep gates" {
+    try std.testing.expect(arm_boot_needs_sleep_sync(4));
+    try std.testing.expect(arm_boot_needs_sleep_sync(0x84));
+    try std.testing.expect(!arm_boot_needs_sleep_sync(0));
+}
+
 test "RP2040 bench watchdog budget survives CDC reconnect after RTC sleep" {
     const time = @import("watchdog_time.zig");
     const ctrl: u32 = 0x470f4240;

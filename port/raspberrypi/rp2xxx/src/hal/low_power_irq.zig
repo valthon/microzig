@@ -31,6 +31,49 @@ pub const wic_wait_us = 1000;
 
 pub const Snapshot = if (arm) ArmSnapshot else Hazard3Snapshot;
 
+/// Synchronize the Cortex-M33 sleep handshake left by the ROM flash-update
+/// reboot. See Pico SDK 2.3.1 runtime_init_rp2350_sleep_fix and RP2350
+/// §5.2.4.1 (FLASH_UPDATE) and §6.5.2 (system clock request handshake).
+pub fn sync_arm_sleep_after_flash_update() void {
+    if (!use_eppb) return;
+    const rom = microzig.hal.rom;
+    const lookup = rom.lookup_function(.get_sys_info) orelse return;
+    const get_sys_info: *const rom.signatures.get_sys_info = @ptrCast(@alignCast(lookup));
+    var info: [5]u32 = undefined;
+    if (get_sys_info(&info, info.len, 0x40) != info.len or info[0] != 0x40) return;
+    if (!plan.arm_boot_needs_sleep_sync(@truncate(info[1] >> 8))) return;
+
+    const cs = microzig.interrupt.enter_critical_section();
+    defer cs.leave();
+    // RP2350 Table 95, software-only IRQs 46–51. Borrow a clean slot and
+    // preserve the pending state of every other interrupt.
+    const available = (@as(u32, 0x3f) << (46 - 32)) & ~nvic.ISPR[1];
+    if (available == 0) return;
+    const bit = @as(u32, 1) << @as(u5, @intCast(@ctz(available)));
+    const enables = [2]u32{ nvic.ISER[0], nvic.ISER[1] };
+    nvic.ICER[0] = 0xffff_ffff;
+    nvic.ICER[1] = 0xffff_ffff;
+    nvic.ISER[1] = bit;
+    pend_and_wait(bit, &nvic.ISPR[1]);
+    nvic.ICPR[1] = bit;
+    nvic.ICER[1] = bit;
+    nvic.ISER[0] = enables[0];
+    nvic.ISER[1] = enables[1];
+}
+
+// The SDK uses one fetch word for these two Thumb instructions. Executing
+// from SRAM also avoids depending on XIP while the request is synchronized.
+noinline fn pend_and_wait(bit: u32, pending_register: *volatile u32) linksection(".ram_text") void {
+    asm volatile (
+        \\ .p2align 2
+        \\ str.n r0, [r1]
+        \\ wfi
+        :
+        : [bit] "{r0}" (bit),
+          [pending] "{r1}" (pending_register),
+        : .{ .memory = true });
+}
+
 const ArmSnapshot = struct {
     enables: [if (rp2040) 1 else 2]u32,
     sleepdeep: ?u1 = null,
