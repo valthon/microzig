@@ -67,7 +67,7 @@ pub fn start_monitored(allocator: std.mem.Allocator, observer: ?Observer, after_
         errdefer c.udp_remove(socket);
         var ip: c.ip_addr_t = std.mem.zeroes(c.ip_addr_t);
         const endpoint = try qualification.Endpoint.parse(pair_options.wifi_peer orelse "192.168.4.1:7");
-        ip.u_addr.ip4.addr = @bitCast(endpoint.ip);
+        c.ip_2_ip4(&ip).addr = @bitCast(endpoint.ip);
         try lwip.c_err(c.udp_connect(socket, &ip, endpoint.port));
         c.udp_bind_netif(socket, &netif);
         c.udp_recv(socket, receive_probe, null);
@@ -364,11 +364,11 @@ fn neighbor_ready(probe: PendingProbe) bool {
 /// The echo peer's next hop, or null when its address needs no neighbor.
 /// Under the TCP/IP core lock.
 fn next_hop() ?*const c.ip4_addr_t {
-    const destination = &socket.remote_ip.u_addr.ip4;
+    const destination = c.ip_2_ip4(&socket.remote_ip);
     const octets: [4]u8 = @bitCast(destination.addr);
     if (octets[0] & 0xf0 == 0xe0 or c.ip4_addr_isbroadcast_u32(destination.addr, &netif) != 0) return null;
-    const on_subnet = (destination.addr ^ netif.ip_addr.u_addr.ip4.addr) & netif.netmask.u_addr.ip4.addr == 0;
-    return if (on_subnet or (octets[0] == 169 and octets[1] == 254)) destination else &netif.gw.u_addr.ip4;
+    const on_subnet = (destination.addr ^ c.ip_2_ip4(&netif.ip_addr).addr) & c.ip_2_ip4(&netif.netmask).addr == 0;
+    return if (on_subnet or (octets[0] == 169 and octets[1] == 254)) destination else c.ip_2_ip4(&netif.gw);
 }
 
 fn neighbor_known(hop: *const c.ip4_addr_t) bool {
@@ -440,7 +440,7 @@ fn netif_init(ptr: [*c]c.netif) callconv(.c) c.err_t {
     @memcpy(&nif.name, "w0");
     nif.linkoutput = output;
     nif.output = c.etharp_output;
-    nif.output_ip6 = c.ethip6_output;
+    if (c.LWIP_IPV6 != 0) nif.output_ip6 = c.ethip6_output;
     nif.mtu = 1500;
     nif.flags = c.NETIF_FLAG_BROADCAST | c.NETIF_FLAG_ETHARP | c.NETIF_FLAG_ETHERNET;
     @memcpy(&nif.hwaddr, &radio.read_mac(.sta));
@@ -452,7 +452,7 @@ fn netif_init(ptr: [*c]c.netif) callconv(.c) c.err_t {
 }
 
 fn status_changed(nif: [*c]c.netif) callconv(.c) void {
-    if (nif[0].ip_addr.u_addr.ip4.addr != 0) record_completion(.dhcp, true);
+    if (c.ip_2_ip4(&nif[0].ip_addr).addr != 0) record_completion(.dhcp, true);
 }
 
 fn output(_: [*c]c.netif, pbuf: [*c]c.pbuf) callconv(.c) c.err_t {

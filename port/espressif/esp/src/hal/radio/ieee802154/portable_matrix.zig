@@ -111,6 +111,8 @@ const Scenario = struct {
         try std.testing.expectEqual(model.settings.short, settings.filter.short);
         try std.testing.expectEqual(model.settings.extended, settings.filter.extended);
         try std.testing.expectEqual(model.settings.coordinator, settings.filter.coordinator);
+        if (comptime core.enhanced)
+            try std.testing.expectEqual(model.settings.accept_unaddressed, settings.filter.accept_unaddressed);
         try std.testing.expectEqual(model.settings.promiscuous, settings.filter.promiscuous);
         try std.testing.expectEqual(model.settings.idle, settings.idle);
         try std.testing.expectEqual(model.settings.power, settings.power);
@@ -2105,6 +2107,58 @@ test "precedence/own_ack_abort" {
     };
 }
 
+test "entropy draw stops at an occupied IRQ route even if it appears during calibration" {
+    const entropy = @import("portable_entropy.zig");
+    const Source = struct {
+        endpoint: *H2_Endpoint,
+        enable_calls: usize = 0,
+
+        pub fn fill_from_sar(_: @This(), output: []u8) []u8 {
+            return output;
+        }
+
+        pub fn enable_entropy_rf(self: *@This()) entropy.EnableError!void {
+            self.enable_calls += 1;
+            // Bound the regression on the old code, which would keep retrying.
+            if (self.enable_calls > 1) return error.HardwareFault;
+            H2_Endpoint.Adapter.enable_checked(self.endpoint) catch |err| switch (err) {
+                error.Busy, error.RouteOccupied => |enable_error| return enable_error,
+                else => return error.HardwareFault,
+            };
+        }
+
+        pub fn disable_entropy_rf(self: @This()) bool {
+            H2_Endpoint.Adapter.disable(self.endpoint) catch return false;
+            return true;
+        }
+
+        pub fn arm_status(_: @This(), _: bool) error{Busy}!?entropy.End {
+            return .complete;
+        }
+
+        pub fn wait_busy(_: *@This()) bool {
+            return true;
+        }
+        pub fn read_arm_word(_: @This()) ?u32 {
+            return null;
+        }
+    };
+
+    for ([_]bool{ false, true }) |during_calibration| {
+        var endpoint: H2_Endpoint = .{};
+        try endpoint.setup();
+        endpoint.hardware.route_occupied = !during_calibration;
+        endpoint.hardware.occupy_on_calibration = during_calibration;
+        var source: Source = .{ .endpoint = &endpoint };
+        var output: [4]u8 = @splat(0);
+        try std.testing.expect(!entropy.fill(&source, &output, true));
+        try std.testing.expectEqual(1, source.enable_calls);
+        try std.testing.expectEqual(.D, endpoint.state.phase);
+        try std.testing.expect(!endpoint.tracker and !endpoint.rf.enabled);
+        try std.testing.expectEqual(@as(u32, 0x1237), endpoint.hardware.TEE.M4_MODE_CTRL.raw);
+    }
+}
+
 test "precedence/own_ack_stop_verified" {
     for ([_]Phase{ .R, .B }) |phase| for ([_]bool{ false, true }) |verified| {
         for ([_]u8{ 1, 17 }) |code| {
@@ -2249,7 +2303,7 @@ test "software peer timeout settles one final snapshot before reusing DMA" {
     }
 }
 
-test "software peer timeout accepts TX_STOP only with verified retirement" {
+test "software peer timeout settles TX_STOP as its STOP's abort, and an unverified STOP times out" {
     for ([_]bool{ true, false }) |verified| {
         var scenario: Scenario = .{};
         try scenario.setup(.W);
@@ -2261,7 +2315,8 @@ test "software peer timeout accepts TX_STOP only with verified retirement" {
             at(.status, .{ .stop_verified = verified }),
             reason(.status, .tx_abort, 17),
         });
-        try std.testing.expectEqual(if (verified) null else @as(?Radio.FaultReason, .producer_revocation), scenario.ideal.sticky.reason);
+        try std.testing.expectEqual(if (verified) null else @as(?Radio.FaultReason, .radio_timeout), scenario.ideal.sticky.reason);
+        if (!verified) try std.testing.expectEqual(Radio.FaultReason.radio_timeout, scenario.mac.state.queue.fault.reason);
     }
 }
 
@@ -2608,6 +2663,16 @@ test "interleave/public_clock_wrap" {
     try std.testing.expectEqual(modulus + 4, try clock.sample(64));
 }
 
+test "public clock detects repeated stalled snapshots and accepts renewed progress" {
+    var clock: core.PublicClock = .{};
+    for (0..core.PublicClock.stall_reads) |_| {
+        try std.testing.expectEqual(3, try clock.sample(48));
+    }
+    try std.testing.expectError(error.Stalled, clock.sample(48));
+    try std.testing.expectError(error.Stalled, clock.sample(48));
+    try std.testing.expectEqual(4, try clock.sample(64));
+}
+
 test "interleave/commit_settles_expiry_before_all_operation_admissions" {
     for ([_]Point{ .decision, .guard }) |point| for ([_]Call{
         .cca, .{ .scan = .{ .channel = 18, .duration = 400 } }, tx(&data, 14, false, 0),
@@ -2712,29 +2777,40 @@ test "interleave/retune_rejects_an_exchange_at_the_final_guard" {
 }
 
 test "interleave/retire an autonomous ACK after software rejects RX DMA" {
-    var scenario: Scenario = .{};
-    try scenario.setup(.I);
-    try scenario.step(.{ .receive = 25 }, &.{});
-    try scenario.step(null, &.{ at(.read, .rx_sfd), latch(.read, .rx_sfd) });
-    const retune = try scenario.dispatch(.{ .receive = 26 }, &.{});
-    try std.testing.expectEqual(error.Busy, retune.failure);
+    for ([_]bool{ true, false }) |verified| {
+        var scenario: Scenario = .{};
+        try scenario.setup(.I);
+        try scenario.step(.{ .receive = 25 }, &.{});
+        try scenario.step(null, &.{ at(.read, .rx_sfd), latch(.read, .rx_sfd) });
+        const retune = try scenario.dispatch(.{ .receive = 26 }, &.{});
+        try std.testing.expectEqual(error.Busy, retune.failure);
 
-    const frame = [_]u8{ 0x61, 0x88, 7, 0x34, 0x12, 1, 0, 3, 0, 'P', 'R' };
-    const drain = try scenario.dispatch(.{ .poll = .drain }, &.{
-        at(.read, .{ .rx_end = .{ .bytes = &frame, .rx_dma_bytes = &.{}, .channel = 25 } }),
-        latch(.read, .rx_end),
-        at(.read, .{ .quiescent = false }),
-        at(.stop, .stop_abort),
-        at(.status, .{ .quiescent = true }),
-    });
-    try std.testing.expectEqual(@as(?Radio.Event, null), drain.event);
-    try std.testing.expectEqual(@as(usize, 1), scenario.mac.ack_count);
-    try std.testing.expect(scenario.mac.acks[0].lost);
-    try scenario.step(.{ .receive = 26 }, &.{});
+        const frame = [_]u8{ 0x61, 0x88, 7, 0x34, 0x12, 1, 0, 3, 0, 'P', 'R' };
+        const drain = try scenario.dispatch(.{ .poll = .drain }, &.{
+            at(.read, .{ .rx_end = .{ .bytes = &frame, .rx_dma_bytes = &.{}, .channel = 25 } }),
+            latch(.read, .rx_end),
+            at(.read, .{ .quiescent = false }),
+            at(.stop, .stop_abort),
+            at(.status, .{ .quiescent = true }),
+            at(.status, .{ .stop_verified = verified }),
+        });
+        if (!verified) {
+            // The stopped ACK is this STOP's own abort. What failed is
+            // verifying that the MAC retired.
+            try std.testing.expect(drain.event != null and drain.event.? == .fault);
+            try std.testing.expectEqual(Radio.FaultReason.radio_timeout, drain.event.?.fault.reason);
+            try std.testing.expectEqual(@as(u32, 1), drain.event.?.fault.count);
+            continue;
+        }
+        try std.testing.expectEqual(@as(?Radio.Event, null), drain.event);
+        try std.testing.expectEqual(@as(usize, 1), scenario.mac.ack_count);
+        try std.testing.expect(scenario.mac.acks[0].lost);
+        try scenario.step(.{ .receive = 26 }, &.{});
+    }
 }
 
-test "interleave/TX_ACK_STOP requires verified retirement of a classified auto-ACK RX_DONE" {
-    const Case = enum { reject_abort, promiscuous, unverified, successor, enhanced_unverified };
+test "interleave/TX_ACK_STOP requires a classified auto-ACK RX_DONE, and an unverified STOP times out" {
+    const Case = enum { reject_abort, promiscuous, unverified, successor, enhanced_unverified, enhanced_completed };
     const enhanced = [_]u8{ 0x21, 0x28, 7, 0x34, 0x12, 1, 0 };
     for ([_]Phase{ .R, .B }) |phase| for (std.enums.values(Case)) |case| {
         var scenario: Scenario = .{};
@@ -2760,9 +2836,21 @@ test "interleave/TX_ACK_STOP requires verified retirement of a classified auto-A
                 packet(.status, &enhanced, 11),           latch(.status, .rx_end),
                 at(.status, .{ .stop_verified = false }), reason(.snapshot, .rx_abort, 17),
             },
+            // ACK_TX_DONE for an enhanced ACK that software never launched.
+            .enhanced_completed => &.{
+                packet(.status, &enhanced, 11), latch(.status, .rx_end),
+                latch(.status, .our_ack),       reason(.snapshot, .rx_abort, 17),
+            },
         };
         try std.testing.expectEqual(reference.Reply{ .failure = error.Aborted }, try scenario.dispatch(.sleep, script));
-        try std.testing.expectEqual(Radio.FaultReason.producer_revocation, scenario.mac.state.queue.fault.reason);
+        // Reason 17 is this STOP's own abort. An unverified STOP reports
+        // the retirement it could not verify, not a revocation.
+        const expected: Radio.FaultReason = switch (case) {
+            .unverified, .enhanced_unverified => .radio_timeout,
+            else => .producer_revocation,
+        };
+        try std.testing.expectEqual(expected, scenario.mac.state.queue.fault.reason);
+        try std.testing.expectEqual(@as(u32, 1), scenario.mac.state.queue.fault.count);
     };
 }
 
@@ -2824,7 +2912,8 @@ test "reason 7 retires a rejected arm even if the successor ends before STOP" {
             at(.status, .{ .quiescent = true }), at(.status, .{ .stop_verified = verified }),
             reason(.snapshot, .rx_abort, 17),
         });
-        try std.testing.expectEqual(if (verified) null else @as(?Radio.FaultReason, .producer_revocation), scenario.ideal.sticky.reason);
+        try std.testing.expectEqual(if (verified) null else @as(?Radio.FaultReason, .radio_timeout), scenario.ideal.sticky.reason);
+        if (!verified) try std.testing.expectEqual(Radio.FaultReason.radio_timeout, scenario.mac.state.queue.fault.reason);
         if (verified) {
             try std.testing.expect(scenario.mac.state.arm != arm);
             try std.testing.expectEqual(Phase.R, scenario.ideal.phase());
@@ -4788,5 +4877,160 @@ test "sender phases retain live RX abort routing through the peer wait" {
         try std.testing.expect(scenario.mac.event_mask.rx_abort);
         try scenario.step(null, &.{reason(.read, .rx_abort, 7)});
         try std.testing.expectEqual(Radio.FaultReason.producer_revocation, scenario.mac.state.queue.fault.reason);
+    }
+}
+
+const step2_request = [_]u8{ 0x61, 0xa9, 0x34, 0x12, 1, 0, 2, 0 };
+const step2_secured_request = [_]u8{ 0x69, 0xa9, 0x34, 0x12, 1, 0, 2, 0, 0x0d, 0, 0, 0, 0, 1, 0, 0, 0, 0 };
+const step2_keys: Radio.MacKeys = .{
+    .index = 1,
+    .previous = @splat(1),
+    .current = @splat(2),
+    .next = @splat(3),
+    .frame_counter = 9,
+};
+
+test "step 2 ESP enhanced ACK IEs survive peer matching with and without security" {
+    if (!core.enhanced) return error.SkipZigTest;
+    for ([_][]const u8{ &step2_request, &step2_secured_request }) |request| {
+        const secured = request[0] & 8 != 0;
+        for (1..4) |ies| {
+            var receiver: Scenario = .{};
+            try receiver.setup(.I);
+            const address = Radio.Peer{ .short = 2, .extended = @splat(0x22) };
+            const security = &receiver.mac.state.lifecycle.security;
+            var expected_ies: [13]u8 = undefined;
+            var len: usize = 0;
+            if (ies & 1 != 0) {
+                security.csl = .{ .period = 8, .peer = address };
+                // With the fixture's clock and sample both at zero, the
+                // ACK's first header symbol at 384 us leaves six CSL units.
+                expected_ies[0..6].* = .{ 4, 0x0d, 6, 0, 8, 0 };
+                len = 6;
+            }
+            if (ies & 2 != 0) {
+                try security.set_probe(address, .{ .lqi = true, .link_margin = false, .rssi = false });
+                expected_ies[len..][0..7].* = .{ 5, 0, 0x9b, 0xb8, 0xea, 0, 100 };
+                len += 7;
+            }
+            receiver.ideal.settings.ack_ies = expected_ies[0..len];
+            if (secured) {
+                try security.keys.install(&step2_keys);
+                receiver.ideal.settings.ack_security = .{ .key_index = 1, .counter = 9 };
+            }
+            try receiver.step(.{ .receive = 11 }, &.{});
+            try receiver.step(null, &.{ packet(.read, request, 11), latch(.read, .rx_end) });
+            const generated = &receiver.mac.acks[0];
+            const bytes = generated.bytes[0..generated.len];
+            try receiver.step(null, &.{ at(.read, .own_ack), latch(.read, .our_ack) });
+            const received = (try receiver.dispatch(.{ .poll = .drain }, &.{})).event.?.rx;
+            try std.testing.expect(received.ack_sent);
+
+            // Also accept the implicit end permitted for a header-only ACK
+            // from a peer, including before an opaque MIC.
+            const term = bytes.len - (if (secured) @as(usize, 6) else 2);
+            var implicit: [reference.max_ack_frame_len]u8 = undefined;
+            @memcpy(implicit[0..term], bytes[0..term]);
+            @memcpy(implicit[term..][0 .. bytes.len - term - 2], bytes[term + 2 ..]);
+            for ([_][]const u8{ bytes, implicit[0 .. bytes.len - 2] }) |reply| {
+                var sender: Scenario = .{};
+                try sender.setup(.I);
+                try sender.step(tx(request, 11, false, 0), &.{});
+                try sender.step(null, &.{ at(.read, .{ .time = 800 }), at(.read, .tx_end), latch(.read, .tx_end) });
+                try sender.step(null, &.{ peer(.read, reply, 11), latch(.read, .peer_ack) });
+                const started = (try sender.dispatch(.{ .poll = .drain }, &.{})).event.?;
+                try std.testing.expect(started == .tx_started);
+                const result = (try sender.dispatch(.{ .poll = .drain }, &.{})).event.?.tx_done;
+                try std.testing.expectEqual(.acked, result.status);
+                try std.testing.expectEqualSlices(u8, reply, result.ack.?.bytes);
+            }
+        }
+    }
+}
+
+test "step 2 RX_ABORT 19 settles in R and B and preserves counters after Notify" {
+    if (!core.enhanced) return error.SkipZigTest;
+    for ([_]Phase{ .R, .B }) |phase| {
+        for ([_]bool{ false, true }) |notified| {
+            var scenario: Scenario = .{};
+            try scenario.setup(.I);
+            try scenario.mac.state.lifecycle.security.keys.install(&step2_keys);
+            scenario.ideal.settings.ack_security = .{ .key_index = 1, .counter = 9 };
+            if (phase == .B) {
+                try scenario.step(tx(&requesting, 11, true, 2), &.{});
+            } else {
+                try scenario.step(.{ .receive = 11 }, &.{});
+            }
+            const end = [_]Input{ packet(.read, &step2_secured_request, 11), latch(.read, .rx_end) };
+            const failed = [_]Input{reason(.read, .rx_abort, 19)};
+            if (notified) {
+                try scenario.step(null, &end);
+                try scenario.step(null, &failed);
+            } else {
+                try scenario.step(null, &(end ++ failed));
+            }
+            const result = (try scenario.dispatch(.{ .poll = .drain }, &.{})).event.?.rx;
+            try std.testing.expect(!result.ack_sent);
+            try std.testing.expectEqual(if (notified) @as(?u32, 9) else null, if (result.ack_security) |seal| seal.frame_counter else null);
+            try std.testing.expectEqual(@intFromBool(notified), scenario.mac.ack_count);
+            try std.testing.expectEqual(if (notified) @as(u32, 10) else 9, scenario.mac.state.lifecycle.security.keys.lookup(1).?.next);
+        }
+    }
+}
+
+test "step 2 the oracle withholds a secured enhanced ACK when no key is installed" {
+    if (!core.enhanced) return error.SkipZigTest;
+    var scenario: Scenario = .{};
+    try scenario.setup(.R);
+    try scenario.step(null, &.{
+        packet(.read, &step2_secured_request, 11), latch(.read, .rx_end),
+    });
+    const result = (try scenario.dispatch(.{ .poll = .drain }, &.{})).event.?.rx;
+    try std.testing.expect(!result.ack_sent);
+    try std.testing.expectEqual(null, result.ack_security);
+    try std.testing.expectEqual(0, scenario.mac.ack_count);
+}
+
+test "step 2 reference matrix agrees on accept-unaddressed for data commands and beacons" {
+    if (!core.enhanced) return error.SkipZigTest;
+    for ([_]bool{ false, true }) |accept| {
+        for ([_]u16{ 0x1234, 0x4321, 0xffff }) |pan| {
+            for ([_]u8{ 0, 1, 3 }) |kind| {
+                var scenario: Scenario = .{};
+                try scenario.setup(.I);
+                try scenario.step(.{ .setting = .{ .coordinator = true } }, &.{});
+                try scenario.step(.{ .setting = .{ .accept_unaddressed = accept } }, &.{});
+                try scenario.step(.{ .receive = 11 }, &.{});
+                try std.testing.expect(scenario.mac.filter.coordinator);
+                // Legacy beacon and v2 data and command, all with source PAN
+                // and address, and no destination address.
+                const bytes = [_]u8{ kind, if (kind == 0) 0x80 else 0xa0, 9, @truncate(pan), @truncate(pan >> 8), 2, 0, 4 };
+                try scenario.step(null, &.{ packet(.read, &bytes, 11), latch(.read, .rx_end) });
+                const result = (try scenario.dispatch(.{ .poll = .drain }, &.{})).event;
+                try std.testing.expectEqual(accept or pan == 0x1234, result != null);
+                if (result) |event| try std.testing.expect(!event.rx.ack_sent);
+            }
+        }
+    }
+}
+
+test "round 5 the ESP ledger and wire filter agree on implicit secured CSL and level zero" {
+    if (!core.enhanced) return error.SkipZigTest;
+    const implicit = [_]u8{ 0x69, 0xaa, 9, 0x34, 0x12, 1, 0, 2, 0, 0x0d, 0, 0, 0, 0, 1, 4, 0x0d, 5, 0, 8, 0, 0, 0, 0, 0 };
+    for ([_]bool{ false, true }) |level_zero| {
+        var request = implicit;
+        if (level_zero) request[9] = 8;
+        const wire_bytes = if (level_zero) request[0..21] else &request;
+        var scenario: Scenario = .{};
+        try scenario.setup(.I);
+        try scenario.mac.state.lifecycle.security.keys.install(&step2_keys);
+        scenario.ideal.settings.ack_security = .{ .key_index = 1, .counter = 9 };
+        try scenario.step(.{ .receive = 11 }, &.{});
+        try scenario.step(null, &.{ packet(.read, wire_bytes, 11), latch(.read, .rx_end) });
+        if (!level_zero) try scenario.step(null, &.{ at(.read, .own_ack), latch(.read, .our_ack) });
+        const event = (try scenario.dispatch(.{ .poll = .drain }, &.{})).event;
+        try std.testing.expectEqual(!level_zero, event != null);
+        if (event) |result| try std.testing.expect(result.rx.ack_sent);
+        try std.testing.expectEqual(@intFromBool(!level_zero), scenario.mac.ack_count);
     }
 }

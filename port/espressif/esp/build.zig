@@ -942,6 +942,9 @@ pub fn build(b: *std.Build) void {
         });
         test_step.dependOn(&b.addRunArtifact(scheduler_tests).step);
     }
+    const reference_options = b.addOptions();
+    reference_options.addOption(bool, "enhanced", false);
+    reference_options.addOption(bool, "is_h2", false);
     for ([_][]const u8{
         "src/hal/radio/coex_lifecycle_mailbox.zig",
         "src/hal/radio/coex_reset_transaction.zig",
@@ -958,18 +961,31 @@ pub fn build(b: *std.Build) void {
         radio_tests.root_module.addImport("drivers", b.createModule(.{
             .root_source_file = b.path("../../../drivers/src/root.zig"),
         }));
+        radio_tests.root_module.addOptions("portable-host-options", reference_options);
         test_step.dependOn(&b.addRunArtifact(radio_tests).step);
     }
 
-    const portable_configs = [_]struct { name: []const u8, is_h2: bool, coex: bool, filters: []const []const u8 }{
+    const portable_configs = [_]struct {
+        name: []const u8,
+        is_h2: bool,
+        coex: bool,
+        filters: []const []const u8,
+        enhanced: bool = false,
+        entropy: bool = false,
+    }{
         .{ .name = "portable-c6-coex", .is_h2 = false, .coex = true, .filters = &.{} },
         .{ .name = "portable-c6", .is_h2 = false, .coex = false, .filters = &.{ "standalone C6 peer watchdog", "peer watchdog close" } },
         .{ .name = "portable-h2", .is_h2 = true, .coex = false, .filters = &.{ "H2 peer watchdog settles", "peer watchdog close" } },
+        .{ .name = "portable-c6-enhanced", .is_h2 = false, .coex = true, .enhanced = true, .entropy = true, .filters = &.{} },
+        .{ .name = "portable-h2-enhanced", .is_h2 = true, .coex = false, .enhanced = true, .filters = &.{} },
+        .{ .name = "portable-h2-entropy-only", .is_h2 = true, .coex = false, .entropy = true, .filters = &.{} },
     };
     for (portable_configs) |config| {
         const options = b.addOptions();
         options.addOption(bool, "is_h2", config.is_h2);
         options.addOption(bool, "coex", config.coex);
+        options.addOption(bool, "enhanced", config.enhanced);
+        options.addOption(bool, "entropy", config.entropy);
         const portable_tests = b.addTest(.{
             .name = config.name,
             .root_module = b.createModule(.{
@@ -1194,6 +1210,8 @@ pub fn build(b: *std.Build) void {
     });
     const run_phy_source_tests = b.addRunArtifact(phy_source_tests);
     run_phy_source_tests.setCwd(b.path("."));
+    // It reads src/hal at run time, so a cached pass would hide a source change.
+    run_phy_source_tests.has_side_effects = true;
     test_step.dependOn(&run_phy_source_tests.step);
 
     const rng_tests = b.addTest(.{

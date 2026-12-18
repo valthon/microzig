@@ -79,7 +79,10 @@ and seals it:
 Then Resolve signals generation done, and the MAC times the ACK. This is how the legacy in-tree
 driver (`port/espressif/esp/src/hal/radio/ieee802154.zig:arm_enhanced_ack`, `configure_security`)
 and ESP-IDF v6.1.1 (`components/ieee802154/driver/esp_ieee802154_dev.c:isr_handle_rx_done`,
-`components/openthread/src/port/esp_openthread_radio.c:ot_radio_enh_ack_generator`) do it.
+`components/openthread/src/port/esp_openthread_radio.c:ot_radio_enh_ack_generator`) do it. The
+shared builder appends Header Termination 2 to ESP ACKs carrying CSL or probing IEs. ESP peer
+matching also accepts the implicit end of a header-only ACK at the MIC boundary, as allowed by
+IEEE 802.15.4-2020 Table 7-6.
 
 The ESP MAC times a version-2 ACK from the generation-done signal (esp-ieee802154.md table 5,
 "Immediate ACK and Pending"), so "ACK before crypto" from
@@ -94,13 +97,16 @@ the notify, Resolve checks `(now − service sample) + E ≤ 192 µs − setup l
 immediate-ACK budget with its RX_DONE lag term replaced by `E`, not subtracted a second time; the
 right-hand side is `B`. Past it, the notify is withheld, the frame is
 delivered with `ack_sent` false, and a counter already taken is still reported in
-`ack_security`. Whether the MAC sends a late notify's ACK late or drops it is not documented;
+`ack_security`. Resolve still verifies STOP for the unnotified producer using the ordinary STOP
+budget. The post-ACK STOP bound starts at an on-air ACK terminal. Whether the MAC sends a late
+notify's ACK late or drops it is not documented;
 GAP-enhack measures it, and the design does not rely on either.
 
 The engine's own refusal is reachable once it is on: RX_ABORT reason 19
 (`ENHACK_SECURITY_ERROR`, `ieee802154_common_ll.h`) means the ACK did not go out. The frame is
 delivered with `ack_sent` false and the counter reported as spent (table 3). The portable driver
-faults on this reason today because it never enables the engine; this design replaces that cell.
+faults on this reason without a matching enhanced ACK obligation. When RX_DONE and reason 19 are
+co-latched, the accepted frame settles unACKed before any notify or counter take.
 
 ### 3. Key slots, seal history and probing move to `drivers/`
 
@@ -137,16 +143,29 @@ command, under the mask:
 The engine takes the level, key-id mode and counter-suppression flag from the frame's auxiliary
 security header, not from a register: `security_ctrl` holds only `tx_security_en` and
 `security_offset` (ESP-IDF v6.1.1 `soc/esp32c6/register/soc/ieee802154_struct.h`, same fields on
-the H2). So the check before the command is in two parts: the registers read back as written (key,
-address, enable, offset; all read-write in the C6 SVD), and Resolve re-parses the staged header it
-just wrote and confirms key-id mode 1, an authenticating level, the counter it took, and no
-counter suppression. Either check failing ends the attempt as `failed` before any command, with the
-counter returned under proposal 3's rule.
+the H2). Resolve reads back the registers as written (key, address, enable and offset, all
+read-write in the C6 SVD). With `ieee802154_enhanced` enabled, TX, CCA→TX, retries and
+software-built enhanced ACKs prepare the intended bytes outside DMA. The same staging helper copies them, fences and compares every
+byte in the DMA buffer, including the length, auxiliary security header, CSL phase and
+period, CPU-written MIC and FCS placeholders. A mismatch ends TX as `failed` before the
+command, with the counter returned under proposal 3's rule. For an enhanced ACK, a mismatch
+withholds Notify and the reserved ACK counter stays spent.
+
+Every clear of `tx_security_en` is read back: before sealing, after a refused TX or withheld
+ACK, at TX and ACK retirement, when RX retires, at MAC configuration and acquisition, in the
+coexistence break hook, and in the Deinit wipe. An engine that still reads enabled could seal or
+decrypt the next frame, so a failed clear faults the radio with `producer_revocation` (Deinit
+returns HardwareFault, the break hook reports failure, and startup reports a fault) and nothing
+rearms RX until a reset has run. A refused TX or withheld ACK whose clear fails ends with that
+fault, not with the TX `failed` or the ACK-less RX alone.
 
 A busy CCA returns the counter under the same rule. The portable driver's phase C holds the
 receiver from the command to the CCA result, so no ACK can take a later counter in between; a
 raise or key change still can, and the rule covers it. A retry reuses the counter and bytes; a frame
-with a CSL IE takes a fresh counter, as ieee802154-enhanced.md decision 3 says. ESP-IDF sets the
+with a CSL IE takes a fresh counter, as ieee802154-enhanced.md decision 3 says. Each launch
+derives the phase and period from the current configuration. If CSL was disabled before launch,
+ESP refuses a frame carrying a driver-managed CSL IE, including a matched resend whose
+authenticated schedule cannot be edited. ESP-IDF sets the
 counter at submission and leaves CCA to the chained command (`esp_openthread_radio.c`,
 `otPlatRadioTransmit`); this design moves it to the command so counters go out in launch order.
 
@@ -164,7 +183,17 @@ reads it. ESP-IDF rewrites it in the TX SFD interrupt (`esp_openthread_radio.c:o
 racing the DMA; this design computes it before the command instead:
 
 - timed TX: from `tx_at_us`, which is the SFD by contract;
-- untimed TX: from the command time plus the launch offset GAP-launch measures (direct or CCA→TX);
+- untimed TX: plan command time `T = now + tx_preparation_lead_us` and use the SFD following
+  that command plus the PHR. The lead is provisionally 64 µs, based on the usable enhanced ACK
+  service window. GAP-launch must qualify it together with the quiet-slot and command-to-SFD
+  budgets. Prepare, seal and verify before issuing TX or CCA→TX at `T`. One clock read can step
+  over `T`, so the command counts as on time up to `tx_command_late_tolerance_us` (2 µs) past it;
+  the wait for `T` ends by the clock. A stopped clock or a sample that falls behind the
+  preparation interval latches `clock_stalled`. Resolve returns any reserved counter,
+  publishes the fault and TX terminal, and isolates the radio without restarting RX. If preparation
+  misses `T`, plan a fresh `T` and repeat the write, seal and read-back once with the same counter
+  reservation. If that misses too, refuse the launch and apply proposal 3's counter-return rule.
+  Each on-air retry uses the same procedure with a new counter when it updates CSL;
 - enhanced ACK: from the received frame's END estimate plus the turnaround and the SHR.
 
 The ESP MAC has no hardware SFD or END capture (esp-ieee802154.md table 5), so the last two carry
@@ -442,16 +471,35 @@ state in which one runs.
   with no deadline. A node whose arbiter never grants 802.15.4 cannot send or receive Thread
   frames either, so waiting loses nothing the radio would not already lose, while `fatal` would
   reset the node whenever Wi-Fi or BLE traffic outlasted the retry deadline.
-- **Unavailable.** The hook returns `EntropyUnavailable` only when arms keep ending for other
-  reasons (ED_ABORT, a fault) until the draw's retry deadline (table 5). The module then calls
-  `fatal` (openthread.md). It never returns pseudo-random bytes.
 - **Opt-in.** Set `pub const rng_sar_entropy = true;` alongside the image root's
   `microzig_options` declaration. The latter can be `.{}` when the image needs no other options.
   Keeping the flag separate preserves the default HAL options type in firmware DWARF.
   With the flag set, `hal.adc` refuses the SAR ADC while the entropy source is on. Otherwise that
   check and the `hold_rf` and `release_rf` calls are not compiled, so images that do not set it
-  are unchanged. The entropy arm and `entropy_fill` are compiled only when both
-  `ieee802154_enhanced` and `rng_sar_entropy` are set.
+  are unchanged. On the portable driver, `rng_sar_entropy` also enables the entropy arm and
+  `entropy_fill` independently of `ieee802154_enhanced`, including in a Zigbee image.
+
+A draw keeps its counted words, a charge in µs, and `borrowed` (whether the draw itself took the RF lease; tracked per lease taken, not once at entry).
+
+| Outcome | Charge | Next |
+|---|---|---|
+| Admission Busy: an owner wait (table 4 "wait" cells), the association pause held, a shared-reset park; or Enable Busy because a shared-reset or coexistence transition is pending, or because interrupts are still being unmapped after isolation | none | sleep one scheduler tick, then retry admission or Enable. The context that ends the Busy (Resolve, the `radio_admission` worker, or another task, such as one starting Wi-Fi or BLE) runs during the sleep whatever its priority, so the retries end when that context finishes. Without a running scheduler no other task exists (Wi-Fi and BLE need it), only interrupts end the Busy, and the retry repeats at once. In an interrupt nothing that ends the Busy can run: release any borrowed lease, then `EntropyUnavailable` at once |
+| Enable Busy because a radio callback scope is active (the draw runs inside a callback with the driver in D, at entry or after a fault) | — | release any borrowed lease, then `EntropyUnavailable` at once: the callback scope cannot end while the draw runs, so waiting would never finish |
+| Enable finds the MAC or wake IRQ route occupied by another owner at admission, after RF preparation or after coexistence enrollment | — | cancel any enrollment and release any borrowed lease without changing the other owner's route, then `EntropyUnavailable` at once |
+| ED_DONE | reset to 0 if the arm added a word, else none | a new arm if words are missing |
+| RX_ABORT reason ED_ABORT | the arm's programmed duration, unless the arm added a word (then reset to 0) | a new arm |
+| RX_ABORT reason ED_COEX_REJECT | none, no deadline | a new arm |
+| STOP by the driver's own Sleep or park (association pause, shared reset) | none: a coexistence action | a new arm after the pause or park ends |
+| Fault at any site: admission handoff, startup verification, Resolve during the arm (watchdog, unknown reason), or while waiting on an owner | `duration_us` (the programmed ED duration), also when the fault came before any arm was programmed (admission handoff, owner wait); reset to 0 instead if this arm added a word | the driver is in D: apply table 4's D cell again. Read SAR if RF is not held; else Enable as a borrowed lease (Busy: see the Enable Busy rows above; HardwareFault or quarantine: `EntropyUnavailable` at once, as openthread.md's Recover calls `fatal` when `enable` fails). The draw never polls the fault queue; the sticky fault survives Enable for the adapter's `process` |
+| Charge reaches `retry_us` | — | release any borrowed lease (Disable), then `EntropyUnavailable` |
+| End of draw | — | If the draw borrowed a lease, at entry or after a fault, Disable it; the driver is then in D, which the adapter's Recover expects. A draw that borrowed none leaves the phase as it found it. If that Disable fails, the counted words stand and the draw succeeds if complete; the sticky fault reaches the adapter's `process` |
+
+An outcome reported by the call that admits the arm counts exactly as one reported later.
+
+Implementation note: the arm's end distinguishes ED_DONE, ED_ABORT, ED_COEX_REJECT, a driver STOP (pause or park) and a fault; a STOP must not collapse into an abort.
+
+The SAR path (`fill_from_sar`) gives up its own source after `retry_us` of foreground time
+and falls through to the arms. That never fails the draw by itself.
 
 ### 11. EUI-64, settings, alarms, logging, context
 
@@ -529,21 +577,23 @@ Thread on a C6 gets, with OpenThread v2026.12.0's defaults (`src/core/config/mac
 
 ### 13. Address filter
 
-`set_accept_unaddressed` is required by the module. The portable driver admits destinationless
-frames only from its own PAN, through `PAN_COORDINATOR` (esp-ieee802154.md, "Capability
-decisions"), while the contract also accepts them from any source PAN (ieee802154-enhanced.md).
-Whether the MAC filter can admit them is unverified; GAP-filter tests it, and if it cannot,
-`enhanced_ack` stays false until the design is revisited. `alternate_short_address` is reported
-false, so the call stays null; ESP-IDF has no alternate short address either.
+`set_accept_unaddressed` is required by the module. It enables the MAC's `PAN_COORDINATOR` setting
+and tells the software filter to admit destinationless data and command frames from any source PAN
+without ACKing them. The filter still checks a destination PAN when present. This software setting
+is independent of `set_pan_coordinator`, whose own-PAN rule still applies when
+`set_accept_unaddressed` is off. Step 2 advertises `enhanced_ack` with the enhanced opt-in. Step 4
+measures whether the hardware admits these frames and clears the bit if GAP-filter fails.
+`alternate_short_address` is reported false, so the call stays null; ESP-IDF has no alternate short
+address either.
 
 ### 14. Opt-in and examples
 
-- `HAL_Options.ieee802154_enhanced` on the ESP port, as on nRF52840 (`port/nordic/nrf5x/src/hal.zig`),
-  valid only with the portable driver. Off, the capability bits stay false, the new state and code
+- `pub const ieee802154_enhanced = true;` in the ESP image root enables the portable MAC extensions.
+  Like `rng_sar_entropy`, the root declaration preserves the default HAL options type. Off, the capability bits stay false, the new state and code
   are not referenced, and images are unchanged byte for byte. The crypto hooks are reached only
   through `modules/openthread`; the SAR entropy helper and the flash threshold have their own
-  options, and the entropy arm needs both `ieee802154_enhanced` and `rng_sar_entropy` (proposals
-  10, 11).
+  options. The portable entropy arm and `entropy_fill` compile with `rng_sar_entropy` alone
+  (proposal 10).
 - `examples/espressif/esp/src/openthread_cli.zig`: one source for both chips, built FTD and MTD for
   each, using the module's `cli` and the lazy dependency as the nRF example does.
 - `scripts/image_compare.sh` proves the opt-in for each step (Implementation steps).
@@ -634,7 +684,7 @@ the MAC is in I, R, Rw or A. "Base" in a cell means the base table's cell for th
 | Rw, R with an open window | RX on the window channel | Radio deadline at window start | Window end (an SFD before it owns the frame to END and its ACK), or any operation R yields to | Resolve |
 | A, enhanced | Resolve builds the ACK, seals or configures the engine, signals done; MAC sends | Eligible version-2 RX_DONE | ACK done, withheld, engine refusal (reason 19), or the base ACK failures | Resolve |
 | C, T, timed | TIMER0 overflow starts CCA→TX or TX through the MAC route | Launch stage of Q | As untimed; busy CCA is `channel_access_failure` | Resolve |
-| M, entropy arm | ED on the current channel, result discarded; the foreground reads the RNG during it, and a word counts only if its per-read check passes (proposal 10) | `entropy_fill` where table 4 admits it (from D with the RF lease taken for it) | ED_DONE, or RX_ABORT with reason ED_ABORT or ED_COEX_REJECT: the words already counted are kept, and a new arm reads any still missing. Then the phase it came from (D releases the lease) | FG admits, reads and checks; Resolve services the terminal |
+| M, entropy arm | ED on the current channel, result discarded; the foreground reads the RNG during it, and a word counts only if its per-read check passes (proposal 10) | `entropy_fill` where table 4 admits it (from D with the RF lease taken for it) | ED_DONE, ED_ABORT, ED_COEX_REJECT, driver STOP, or fault. Keep checked words and use proposal 10's outcome table. After a fault reapply the D cell | FG admits, reads and checks; Resolve services the terminal |
 | W, version 2 | As base | As base | As base; match against the version-2 rules | Resolve |
 
 ### 2. Ownership
@@ -643,9 +693,10 @@ the MAC is in I, R, Rw or A. "Base" in a cell means the base table's cell for th
 | --- | --- | --- | --- |
 | Key slots, counters | `set_mac_keys`, `raise_frame_counter`; Resolve takes counters and returns them under proposal 3's rule | Resolve at ACK build and launch command | mask; a trio is replaced whole |
 | CSL period, peer, sample time | setters | Resolve | mask |
-| Probing table | `set_ack_probing` | Resolve at ACK build | mask |
+| MAC state at successful Deinit | Resolve wipes key material and clears counters, seal history, CSL and probing after producer retirement and confirmed isolation, including zero write and read-back of all four MAC key registers. When that read-back or the `tx_security_en` clear fails, Deinit still writes the zeros and wipes the RAM keys, then faults with `producer_revocation` and returns HardwareFault | next Init | mask |
+| Probing table | `set_ack_probing` | Resolve at ACK build, using the received frame's calibrated RSSI and the chip's advertised sensitivity | mask |
 | TX seal history, sent header | Resolve at the launch command | `transmit` admission, `poll` | mask; SHA-256 digest computed in FG before the mask |
-| MAC security engine registers | Resolve only | MAC on air | mask; read back before the command |
+| MAC security engine registers | Resolve only | MAC on air | mask; read back before the command; every `tx_security_en` clear read back, a failed clear faults |
 | AES block | `hal.aes` (FG: OpenThread, BLE SMP); Resolve (levels 1–3 ACK and TX) | same | each user masks for its whole use and loads its own key |
 | SHA block | `hal.sha` (FG only) | FG | mask per block; state lives in the caller's context |
 | ECC block | `hal.ecc` (FG only) | FG | owner flag; a second caller gets `Busy` and the software path; interrupts stay enabled while it computes |
@@ -655,7 +706,7 @@ the MAC is in I, R, Rw or A. "Base" in a cell means the base table's cell for th
 | Windows (current, next) | `receive_at`; Resolve retires | Resolve | mask; absolute µs |
 | SAR ADC entropy source | `hal.rng.sar_entropy`: `Node.init` on (only with RF not held) and off; `entropy_fill` on and off around one draw in D; `hal.rng.hold_rf` off | `entropy_fill` | mask: the on switch shares a masked section with the RF-held check; each word's read shares one with its checks (source on, RF not held, settle time passed); with `rng_sar_entropy`, `hal.adc` refuses the SAR ADC while the source is on |
 | RF holds (one per PHY user) | `hal.rng.hold_rf` first in every PHY bring-up function, `hal.rng.release_rf` after the paired close (proposal 10) | `sar_entropy(true)`, the SAR read check | mask: a hold is set in the same masked section that switches the SAR source off, before the user's first regi2c or PHY-blob access, and never gates a clock a PHY or `hal.adc` holds; the port's source check enforces the call sites |
-| Entropy arm, its start time | `entropy_fill` admits it and records the start at the ED command; Resolve services its terminal | `entropy_fill`'s per-read check | as `energy_scan` (base); one foreground context, so no other call runs during a draw; the check reads the phase, the clock and EVENT_STATUS in the word's masked read section |
+| Entropy arm, its start time | `entropy_fill` admits it and records the start at the ED command; Resolve services its terminal | `entropy_fill`'s per-read check | as `energy_scan` (base); one foreground context, with the association pause permitted to STOP an arm from an interrupt; the check reads the phase, the clock and EVENT_STATUS in the word's masked read section |
 | Crypto hooks | build options, once per image | Mbed TLS, the module | comptime |
 
 ### 3. Events × phases
@@ -672,10 +723,10 @@ unchanged.
 | TIMER0 overflow | base | base | base (response cutoff role) | base R cell | base cell of the underlying phase; the launch role is not armed before the launch stage | base (backoff role) | base | timed: MAC has started CCA→TX; await SFD as untimed. Untimed: base | timed: MAC has started TX; await SFD as untimed. Untimed: base | base | base | base K rule |
 | Busy CCA | base (stale) | base (stale) | base (stale) | base R cell | impossible (no CCA before launch) | base | base | timed: return, `channel_access_failure`, no backoff. Untimed: return, then base | impossible | base | base | base K rule |
 | TX_ABORT 19, `TX_SECURITY_ERROR` | stale | stale | stale | stale | stale | stale | stale | `failed`, no retry; counter spent and reported, never returned; reason kept | as C | fault: the engine has no work after TX_DONE | stale | fault: base K rule for a foreign reason |
-| RX_ABORT 19, `ENHACK_SECURITY_ERROR` | stale | stale | only co-latched with own ACK after RX END: as A | as R | as the underlying phase | as R | ACK not sent: deliver with `ack_sent` false, counter reported spent; engine off; no fault | base RX_ABORT fault | base RX_ABORT fault | base RX_ABORT fault | base RX_ABORT fault | fault |
-| Engine read-back or header re-parse mismatch | impossible (engine programmed only at a launch command or ACK build) | impossible | impossible | impossible | launch stage: `failed` before any command; return | impossible | withhold the ACK; deliver with `ack_sent` false; counter reported | untimed launch command: `failed`; return | as C | impossible | impossible | impossible |
+| RX_ABORT 19, `ENHACK_SECURITY_ERROR` | stale | stale | co-latched with a completed ACK-eligible v2 RX_DONE: as A; otherwise fault | as R | as the underlying phase | as R | ACK not sent: deliver with `ack_sent` false, any counter already taken reported spent; engine off after retirement; no fault | base RX_ABORT fault | base RX_ABORT fault | base RX_ABORT fault | base RX_ABORT fault | fault |
+| Engine or DMA read-back mismatch | impossible (engine programmed only at a launch command or ACK build) | impossible | impossible | impossible | launch stage: `failed` before any command; return | impossible | withhold the ACK; deliver with `ack_sent` false; counter reported | untimed launch command: `failed`; return | as C | impossible | impossible | impossible |
 | AES block `Timeout` in Resolve's levels 1–3 seal (`ack_aes.zig`) | impossible (Resolve seals only at an ACK build or launch command) | impossible | impossible | impossible | launch stage: `failed` before any command; return | impossible | withhold the ACK; deliver with `ack_sent` false; counter reported | untimed launch command: `failed` before any command; return | as C | impossible | impossible | impossible |
-| ED_DONE, or RX_ABORT (reason ED_ABORT or ED_COEX_REJECT), of the entropy arm | impossible (the arm runs in M) | impossible | impossible | impossible | impossible | impossible | impossible | impossible | impossible | impossible | the words whose per-read check passed are kept; any still missing are read on a new arm (after a coexistence refusal with no deadline, after ED_ABORT within the retry deadline). Then back to the phase the arm came from | impossible (K follows a TX break, never an ED; an ED refusal ends M as Aborted) |
+| ED_DONE, or RX_ABORT (reason ED_ABORT or ED_COEX_REJECT), of the entropy arm | impossible (the arm runs in M) | impossible | impossible | impossible | impossible | impossible | impossible | impossible | impossible | impossible | keep the checked words and use proposal 10's outcome table. Driver STOP ends the arm without charge. A fault re-applies the D cell | impossible (K follows a TX break, never an ED; an ED refusal ends M as Aborted) |
 | TX_ABORT 18, coex break (C6) | coex | coex | coex | coex R cell | coex cell of the underlying phase | coex | coex | timed or untimed: coex Break TX and K; a timed one is never `missed` (proposal 12), its counter spent and reported | as C | coex | coex | coex |
 | PTI at an arm (C6) | no writes | RX-AT MIDDLE before a window's RX_START | LOW (coex); RX-AT MIDDLE when retuning into Rw | RX-AT MIDDLE kept to window end | no change until the launch stage, which writes TX-AT MIDDLE before enabling the TIMER0 route | LOW (coex) | ACK MIDDLE (coex) | timed: TX-AT MIDDLE before the route; untimed: MIDDLE (coex) | as C | coex | coex | coex K rule; restore the saved scene |
 | Deadline latched at a foreground handoff | stale; clear | Resolve services it before the call's commitment | as I | as I | as I: the launch may have happened, and the call then sees C or T | as I | as I | as I | as I | as I | as I | after K retires |
@@ -703,26 +754,32 @@ unchanged.
 | `set_alternate_short_address`, `set_deliver_bad_fcs` (null) | Unsupported | Unsupported | Unsupported | Unsupported | Unsupported | Unsupported | Unsupported | Unsupported | Unsupported | Unsupported | Unsupported | Unsupported |
 | blocking wrappers | base | base | base | run; the wrapped call's Rw cell applies | run; the wrapped call's Q cell applies, Busy retried to the deadline | base | base | base | base | base | base | base |
 
-In the `entropy_fill` row, "wait" means the foreground polls until Resolve leaves the phase, which
+In the `entropy_fill` row, "wait" means the foreground polls, sleeping a scheduler tick between polls
+(proposal 10; with no running scheduler the poll repeats at once, and in an interrupt the draw gives
+up with `EntropyUnavailable`, as the draw-outcome table's Busy row says), until Resolve leaves the
+phase, which
 each such phase does without foreground work within a bound (B: the CSMA budget; Rw: the window
 length; Q: the stage lead and the TX; the others: the terminal watchdog, table 7), and then
-applies the new phase's cell. A starved R holds no owned frame, so it is quiet and runs the arm.
+applies the new phase's cell. The draw has one foreground context. The association pause can
+STOP its arm from an interrupt, as described in proposal 10. A starved R holds no owned frame,
+so it is quiet and runs the arm.
 
 ### 5. Timing budget
 
-Values from esp-ieee802154.md table 5 are not repeated. Every GAP row is measured on both chips
-before the capability bit it gates is reported true.
+Values from esp-ieee802154.md table 5 are not repeated. Step 2 advertises the enhanced ACK and TX
+security bits with the enhanced opt-in. Step 4 measures their GAP rows on both chips and clears
+each capability bit whose qualification fails.
 
 | Quantity | Value | Source | Used in |
 | --- | --- | --- | --- |
 | Turnaround | 192 µs | IEEE 802.15.4-2015 aTurnaroundTime | ACK budget, ACK CSL reference |
 | SHR, PHR | 160 µs, 32 µs | IEEE 802.15.4-2015 O-QPSK PHY | ACK SFD estimate |
 | END to service sample, `E` | 64 µs design allowance, the post-ACK ISR entry allowance (`ack_stop_irq_entry_budget_us`) applied to RX_DONE | esp-ieee802154.md table 5; `bench_sfd_service_latency` qualifies it for masks up to its tested length | ACK budget check |
-| ACK budget `B` | `192 µs − setup lead − guard` | esp-ieee802154.md table 5, "Immediate ACK and Pending"; its RX_DONE lag term is inside `E` here, so it is not subtracted again | notify only if `(now − service sample) + E ≤ B` |
+| ACK budget `B` | `192 µs − setup lead − guard`; provisional setup lead 48 µs and guard 16 µs on both chips, giving `B = 128 µs` | esp-ieee802154.md table 5, "Immediate ACK and Pending"; GAP-enhack qualifies the lead and guard. `E` already includes RX_DONE lag | notify only if `(now − service sample) + E ≤ B` |
 | Enhanced ACK build, seal setup, notify | GAP-enhack | measured | must fit `B` |
 | MIC-only ACK, AES blocks | GAP-enhack | measured; C6 TRM v1.2 §19.4 | the same budget; over it, levels 1–3 are withheld |
 | Foreground masked sections this design adds: `hal.aes.crypt` per OpenThread block (clock, reset, key load, one block), `hal.sha` per block, an entropy read on either path (check, one word, check) | GAP-mask | measured | each must stay within the mask length `bench_sfd_service_latency` qualifies, or that bench is extended to it before `E` is relied on |
-| Launch-command work in Resolve: counter, CSL IE, engine setup and read-back, header re-parse; levels 1–3 CPU MIC over the frame | GAP-launch, GAP-mic | measured | untimed: must fit the quiet-slot budget (esp-ieee802154.md table 5, "CSMA backoff and CCA"); timed: part of the stage lead. Over it, `transmit_security` stays false |
+| Launch-command work in Resolve: counter, CSL IE, engine setup and read-back, DMA copy and read-back; levels 1–3 CPU MIC over the frame; for a CSL launch, the masked wait for `T` (up to `tx_preparation_lead_us`, 64 µs, about twice that when a miss reseals, plus the sealing of each pass) | GAP-launch, GAP-mic | measured | untimed: must fit the quiet-slot budget (esp-ieee802154.md table 5, "CSMA backoff and CCA"); timed: part of the stage lead. The whole masked section, a CSL launch's wait included, must stay within the mask length `bench_sfd_service_latency` qualifies (proposal 2's condition on `E`), or that bench is extended to it first. Step 4 clears `transmit_security` if a budget is exceeded |
 | Command to end of SFD, direct and CCA→TX (launch offset) | GAP-launch | vendor leads TX 98 µs and CCA→TX 256 µs are provisional (esp-ieee802154.md table 5). ESP-IDF subtracts only the lead from the end-of-SFD time (`ieee802154_transmit_at`); whether that lead includes the SHR is unverified | launch tick, untimed CSL phase |
 | TIMER0 start skew `S` | design bound on the masked span from the clock read to the TIMER0 start write | design choice; GAP-launch checks it | timed launch lateness; the skew check of proposal 6 |
 | Stage lead | a design constant ≥ masked service latency + launch-command work + `S` | design choice; checked by GAP-launch | far stage |
@@ -732,18 +789,19 @@ before the capability bit it gates is reported true.
 | Clock accuracy | SYSTIMER runs from the main crystal (C6 TRM v1.2 §13, H2 TRM v1.2 §12); ppm from the module's crystal tolerance | board crystal; ESP-IDF Kconfig `OPENTHREAD_CSL_ACCURACY` default | `clock_accuracy` |
 | RNG word spacing | `hal.rng`'s spacing, unchanged: on the C6 one shared stamp spaces every read; on the C6 and the H2 the spacing waits run unmasked, so only the read and its checks share a masked section | `hal/rng.zig`; C6 TRM v1.2 §26.3 (5 MHz with the high-speed ADC, 1 MHz with the SAR ADC), H2 TRM v1.2 §27.3 (2 bits per SAR sampling cycle, typically 66 kHz); ESP-IDF v6.1.1 `esp_hw_support/hw_random.c` reads slower still | `entropy_fill` |
 | SAR settle | design constant from the switch-on to the first word that counts, at least one SAR sampling cycle | design choice; C6 TRM v1.2 §26.3, H2 TRM v1.2 §27.3; GAP-rng | the SAR read check |
-| Entropy arm length, retry deadline | ED duration ≥ RX ramp + the draw's words at that spacing + guard, so a draw that is not preempted needs one arm; retry deadline a design constant, not applied to coexistence refusals | design choice; GAP-rng | `entropy_fill`; past the deadline, `EntropyUnavailable` |
+| Entropy arm length, retry deadline | ED duration ≥ RX ramp + the draw's words at that spacing + guard, so a draw that is not preempted needs one arm; each ED_ABORT or fault without a checked word charges the programmed ED duration, including a fault before admission; a checked word resets the charge; owner waits, driver STOP, scheduling gaps, coexistence refusals and normal ED_DONE add no charge | design choice; GAP-rng | `entropy_fill`; at `retry_us` charged, `EntropyUnavailable` |
 | Flash sector erase with masked interrupts | the flash part's datasheet value | flash datasheet; GAP-erase | openthread.md table 5 poll timeout |
 
 `hal.ecc` computes with interrupts enabled (`hal/ecc.zig`), so it adds no masked section.
 
 ### 6. Spec rules
 
-The rules of ieee802154-enhanced.md table 6 apply unchanged, with the same host tests, through the
-shared `drivers/src/ieee802154/` code. ESP additions:
+The shared code and host tests apply the rules of ieee802154-enhanced.md table 6. For ACK
+correlation, ESP keeps #169's rule of a sequence number or a version-2 source address.
 
 | Source | Rule | Host test |
 | --- | --- | --- |
+| IEEE 802.15.4-2020 §§7.5.6.4, 7.2.1.1.4 | ESP ACKs an eligible v2 request with a sequence number or a source address | `ESP enhanced ACK correlates by sequence or source address with and without security` |
 | IEEE 802.15.4-2015 §9.3 | The engine (levels 5–7) and the CPU seal (levels 1–3) produce the Annex C vectors | known-answer tests on both paths; GAP-mic on air for every level |
 | OpenThread `radio.h`, `mTxDelay` | `tx_at_us` is the end of the SFD; never early, late by at most `S`; `missed` only when nothing started | launch in the past, on the wrap, just inside the stage lead, and a skew-check failure with and without the TIMER0 latch |
 | OpenThread `radio.h`, `otPlatRadioReceiveAt` | a window never delays or refuses another operation | windows against every phase in the reference model |
@@ -799,9 +857,13 @@ Each is one PR, after this design's review.
    Step 1 rejects H2 portable 802.15.4 with `rng_sar_entropy` and exempts only its PHY file from the source check until step 2.
 2. **Shared key slots, secured enhanced ACK and TX security** on #169's driver: the key-slot hoist
    (it changes the nRF52840 images built with `ieee802154_enhanced`: the Thread example and the
-   enhanced self-test, whose host tests and hardware runs are repeated), `enhanced_ack` and
-   `transmit_security` true, the entropy arm and `entropy_fill`. The legacy driver is not
-   touched. Step 2 adds the H2 portable RF hold and release and removes the build guard and source-check exemption. Gate: `image_compare.sh` unchanged for every other image.
+   enhanced self-test, whose host tests and hardware runs are repeated), `set_accept_unaddressed`,
+   and `enhanced_ack` and `transmit_security` true with `ieee802154_enhanced`. Step 4 measures
+   GAP-filter, GAP-enhack and GAP-launch and clears the corresponding capability if qualification
+   fails. The entropy arm and `entropy_fill` compile with `rng_sar_entropy` alone, which the host
+   tests cover. Step 2 also adds the H2 portable RF hold and release and removes its build guard
+   and source-check exemption. The legacy driver is unchanged. Gate: `image_compare.sh` unchanged
+   for every other image.
 3. **Timed TX and receive windows**: radio deadline, Q, TIMER0 launch route;
    `transmit_timing` and `receive_timing` true; coexistence scenes on the C6. Gate as step 2.
 4. **Examples and hardware run**, GAP-rng among them, and the flash threshold option if David
@@ -870,8 +932,8 @@ David's decisions:
 - **H2 with BLE.** Thread beside BLE on the H2 (Matter commissioning) needs the portable driver to
   combine with `with_ble`, which neither main nor #169 does. A separate issue?
 
-Measurements before the capability bits are true, and GAP-rng before the example ships (each GAP
-is a hardware self-test):
+Step 4 capability qualification and GAP-rng before the example ships (each GAP is a hardware
+self-test):
 
 - GAP-enhack: build, seal and notify time against `B`; the MAC's behavior on a late notify.
 - GAP-launch: command to end of SFD, direct and CCA→TX, the start skew `S` and the launch-command

@@ -12,7 +12,9 @@
 #define LWIP_TCPIP_CORE_LOCKING_INPUT 0
 
 #define LWIP_IPV4 1
+#ifndef LWIP_IPV6
 #define LWIP_IPV6 1
+#endif
 #define LWIP_UDP 1
 #ifndef LWIP_TCP
 #define LWIP_TCP 1
@@ -20,7 +22,9 @@
 #define LWIP_DHCP 1
 #define LWIP_IGMP LWIP_IPV4
 #define LWIP_ICMP LWIP_IPV4
+#ifndef LWIP_DNS
 #define LWIP_DNS LWIP_UDP
+#endif
 #define LWIP_MDNS_RESPONDER LWIP_UDP
 
 #define MEM_LIBC_MALLOC         1

@@ -36,6 +36,14 @@ fn address_len(mode: u8) usize {
 }
 
 pub fn parse(bytes: []const u8) Error!Header {
+    return parse_header(bytes, null);
+}
+
+pub fn parse_implicit_ies(bytes: []const u8, implicit_end: *bool) Error!Header {
+    return parse_header(bytes, implicit_end);
+}
+
+inline fn parse_header(bytes: []const u8, implicit_end: ?*bool) Error!Header {
     if (bytes.len < 2 or bytes.len > 125) return error.InvalidFrame;
     const version: u2 = @truncate(bytes[1] >> 4);
     if (version == 0 and bytes[0] & 8 != 0) return error.UnsupportedFrame;
@@ -62,7 +70,13 @@ pub fn parse(bytes: []const u8) Error!Header {
         if (version < 2 and bytes[0] & 7 == 0 and a.level >= 4) return error.UnsupportedFrame;
         offset += a.size();
     }
-    if (bytes[1] & 2 != 0) offset = try header_ies_end(bytes, offset);
+    if (bytes[1] & 2 != 0) {
+        if (implicit_end) |implicit| {
+            const mic = if (aux) |a| security.mic_len(a.level) else 0;
+            if (offset + mic > bytes.len) return error.InvalidFrame;
+            offset = try scan_header_ies(bytes[0 .. bytes.len - mic], offset, implicit);
+        } else offset = try header_ies_end(bytes, offset);
+    }
     // Legacy command identifier stays clear/authenticated (IDF frame.c:285–287).
     if (version < 2 and bytes[0] & 7 == 3 and aux != null) _ = try take(bytes, &offset, 1);
     return .{ .version = version, .sequence = seq, .destination = destination, .source = source, .destination_pan = dst_pan, .source_pan = src_pan, .auxiliary_offset = aux_offset, .auxiliary = aux, .payload_offset = offset };
@@ -70,8 +84,20 @@ pub fn parse(bytes: []const u8) Error!Header {
 
 /// Header IE list must terminate explicitly (HT1/HT2, zero length).
 pub fn header_ies_end(bytes: []const u8, start: usize) Error!usize {
+    return scan_header_ies(bytes, start, null);
+}
+
+inline fn scan_header_ies(bytes: []const u8, start: usize, implicit_end: ?*bool) Error!usize {
     var offset = start;
     while (true) {
+        // IEEE 802.15.4-2020 §7.4.2.1 permits a header-only list to
+        // end at the payload boundary, before any security MIC.
+        if (implicit_end) |implicit| {
+            if (offset == bytes.len and offset != start) {
+                implicit.* = true;
+                return offset;
+            }
+        }
         const descriptor = std.mem.readInt(u16, (try take(bytes, &offset, 2))[0..2], .little);
         if (descriptor & 0x8000 != 0) return error.InvalidFrame;
         const id = descriptor >> 7 & 0xff;

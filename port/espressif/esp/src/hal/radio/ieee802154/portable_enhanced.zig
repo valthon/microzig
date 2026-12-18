@@ -1,0 +1,314 @@
+//! Secured ACK and TX preparation under the portable MAC mask.
+const std = @import("std");
+const is_test = @import("builtin").is_test;
+
+pub const enabled = if (is_test)
+    @hasDecl(@import("portable-host-options"), "enhanced") and @import("portable-host-options").enhanced
+else
+    @hasDecl(@import("root"), "ieee802154_enhanced") and @import("root").ieee802154_enhanced;
+
+pub const codec = if (is_test) @import("drivers").ieee802154 else @import("microzig").drivers.ieee802154;
+const Radio = if (is_test) @import("drivers").base.IEEE802154_Radio else @import("microzig").drivers.base.IEEE802154_Radio;
+const keys = codec.keys;
+
+const AckTiming = struct {
+    setup_lead_us: u32,
+    guard_us: u32,
+
+    pub fn budget(self: AckTiming) u32 {
+        return 192 - self.setup_lead_us - self.guard_us;
+    }
+};
+
+// Provisional for each chip until GAP-enhack qualifies setup lead and guard.
+const c6_ack_timing: AckTiming = .{ .setup_lead_us = 48, .guard_us = 16 };
+const h2_ack_timing: AckTiming = .{ .setup_lead_us = 48, .guard_us = 16 };
+pub const irq_entry_allowance_us = 64;
+
+pub fn ack_timing(comptime is_h2: bool) AckTiming {
+    return if (is_h2) h2_ack_timing else c6_ack_timing;
+}
+
+pub fn ack_on_time(comptime is_h2: bool, sample: u64, now: u64) bool {
+    return (now -% sample) +| irq_entry_allowance_us <= ack_timing(is_h2).budget();
+}
+
+pub const Tx = struct {
+    taken: ?keys.TakenCounter = null,
+    counter: ?u32 = null,
+    sealed: bool = false,
+};
+
+pub const Results = struct {
+    ack_withheld: bool = false,
+    ack_never_launched: bool = false,
+    tx_refused: bool = false,
+    abort_reason: ?u5 = null,
+    index: u1 = 0,
+    len: usize = 0,
+    headers: [2][Radio.max_frame_len]u8 = undefined,
+
+    pub fn begin(self: *Results) void {
+        // The next TX cannot be admitted until the last terminal was polled.
+        // Its header can still be borrowed until the next poll.
+        self.index ^= 1;
+        self.len = 0;
+        self.abort_reason = null;
+    }
+
+    pub fn record(self: *Results, bytes: []const u8) void {
+        @memcpy(self.headers[self.index][0..bytes.len], bytes);
+        self.len = bytes.len;
+    }
+
+    pub fn header(self: *const Results) ?[]const u8 {
+        return if (self.len != 0) self.headers[self.index][0..self.len] else null;
+    }
+};
+
+pub const Seal = enum { unsecured, mic, engine };
+
+pub fn prepare_ack(
+    state: *keys.State,
+    executor: anytype,
+    dma: *[128]u8,
+    rx: *Radio.RxFrame,
+    extended: [8]u8,
+    sensitivity_dbm: i8,
+    pending: bool,
+    sample: u64,
+) linksection(".iram1.esp154") ?Seal {
+    const request = codec.frame.parse(rx.bytes) catch return null;
+    const key = if (request.security) |aux|
+        state.keys.lookup(aux.key_index orelse return null) orelse return null
+    else
+        null;
+    const counter = if (key) |slot| slot.available() orelse return null else null;
+    var probing: codec.ack.Probing = undefined;
+    const csl = if (state.csl) |*config| codec.ack.Csl{
+        .config = config,
+        .sample_us = state.sample_us,
+        // END service sample plus turnaround, SHR and PHR.
+        .reference_us = sample +% (192 + 160 + 32),
+    } else null;
+    var staged: [codec.frame.max_ack_frame_len + 1 + Radio.fcs_len]u8 = undefined;
+    const ack = codec.ack.build_with_correlation(.esp, staged[1 .. staged.len - Radio.fcs_len], &request, &.{
+        .frame_pending = pending,
+        .counter = counter,
+        .csl = if (csl != null) &csl.? else null,
+        .probing = state.probe_for(&request.source, rx, sensitivity_dbm, &probing),
+    }) catch return null;
+    staged[0] = @intCast(ack.len + Radio.fcs_len);
+    @memset(staged[ack.len + 1 ..][0..Radio.fcs_len], 0);
+    executor.clear_security();
+    if (!executor.security_disabled()) return null;
+    const seal: Seal = if (key) |slot| seal: {
+        // Build succeeded and nothing can change the key under the mask.
+        const taken = slot.take().?;
+        const aux = request.security.?;
+        rx.ack_security = .{ .frame_counter = taken.counter, .key_index = aux.key_index.? };
+        const bytes = staged[1..][0..ack.len];
+        if (!executor.seal_frame(&slot.bytes, extended, aux.level, taken.counter, bytes, ack.header_len, ack.header_len))
+            return null;
+        break :seal if (aux.level >= 5) .engine else .mic;
+    } else .unsecured;
+    return if (stage_and_verify(executor, dma, staged[0 .. @as(usize, staged[0]) + 1])) seal else null;
+}
+
+/// Keep the intended bytes outside DMA, including the length and FCS
+/// placeholders. The fence precedes reads of the actual transmit buffer.
+pub fn stage_and_verify(executor: anytype, dma: *[128]u8, staged: []const u8) linksection(".iram1.esp154") bool {
+    const actual = dma[0..staged.len];
+    @memcpy(actual, staged);
+    executor.frame_readback_fence(actual);
+    const readback: []const volatile u8 = actual;
+    for (readback, staged) |observed, expected| {
+        if (observed != expected) return false;
+    }
+    return true;
+}
+
+// Provisional for GAP-launch. Start with the 64 µs service window for
+// analogous enhanced ACK preparation. Two leads fit inside one 320 µs
+// backoff slot before allowing for IRQ entry, STOP and MAC setup.
+pub const tx_preparation_lead_us = 64;
+pub const TxCommand = enum { issued, late, fault };
+/// A command issued this far past its planned time still counts as on
+/// time. One clock read can straddle a microsecond edge, so the first
+/// sample at or past the target may already be one past it. The SFD then
+/// follows the CSL phase written into the frame by at most this much, a
+/// small part of the 160 µs CSL phase unit.
+pub const tx_command_late_tolerance_us = 2;
+/// Consecutive reads of one microsecond before a timed launch treats the
+/// clock as stopped. Neither chip's CPU runs above 160 MHz and a clock
+/// read takes several cycles, so a running clock changes well within 160
+/// reads. This bound never ends a wait for a running clock, however fast
+/// it reads; the target time ends that wait.
+pub const tx_command_stall_reads = 1024;
+
+pub fn command_late(now: u64, command_us: u64) bool {
+    return @as(i64, @bitCast(now -% command_us)) > tx_command_late_tolerance_us;
+}
+
+/// Wait for a timed launch's command time. `clock.read()` returns null on
+/// a clock fault. `.issued` means issue the command now.
+pub fn await_tx_command(clock: anytype, command_us: u64) linksection(".iram1.esp154") TxCommand {
+    var previous: ?u64 = null;
+    var unchanged: u32 = 0;
+    while (true) {
+        const observed = clock.read() orelse return .fault;
+        if (command_late(observed, command_us)) return .late;
+        const delta: i64 = @bitCast(observed -% command_us);
+        if (delta >= 0) return .issued;
+        // The target was planned one lead after an earlier read, so a
+        // sample farther ahead of it means the clock went back.
+        if (delta < -@as(i64, tx_preparation_lead_us)) return .fault;
+        if (previous == observed) {
+            unchanged += 1;
+            if (unchanged == tx_command_stall_reads) return .fault;
+        } else {
+            previous = observed;
+            unchanged = 0;
+        }
+    }
+}
+
+pub fn await_launch_clock(executor: anytype, command_us: u64) linksection(".iram1.esp154") TxCommand {
+    const Clock = struct {
+        executor: @TypeOf(executor),
+
+        pub inline fn read(sampler: @This()) ?u64 {
+            const now = sampler.executor.clock();
+            return if (sampler.executor.clock_fault) null else now;
+        }
+    };
+    const result = await_tx_command(Clock{ .executor = executor }, command_us);
+    if (result == .fault) executor.latch_clock_fault();
+    return result;
+}
+
+pub fn tx_csl_reference(command_us: u64, chained: bool) u64 {
+    // Provisional command-to-SFD leads (GAP-launch), plus the PHR.
+    const sfd_lead: u32 = if (chained) 256 else 98;
+    return command_us +% (sfd_lead + 32);
+}
+
+pub fn launch_tx(
+    state: *keys.State,
+    executor: anytype,
+    attempt: *Tx,
+    plan: *const keys.TxPlan,
+    dma: *[128]u8,
+    staged: []u8,
+    extended: [8]u8,
+    chained: bool,
+) linksection(".iram1.esp154") bool {
+    const bytes = staged[1 .. staged.len - Radio.fcs_len];
+    attempt.sealed = false;
+    const csl = if (plan.csl_offset != null) state.csl orelse return false else null;
+    if (csl != null and csl.?.period == 0) return false;
+    // A matched resend cannot edit its authenticated header. Refuse it
+    // if that header still advertises a schedule that has been disabled.
+    if (plan.resend_counter != null and (state.csl == null or state.csl.?.period == 0)) {
+        const header = codec.frame.parse(bytes) catch return false;
+        var ies = header.header_ies;
+        while (codec.frame.next_header_ie(&ies) catch return false) |ie| {
+            if (ie.id == codec.frame.csl_ie_id and (ie.bytes.len == 4 or ie.bytes.len == 6)) return false;
+        }
+    }
+
+    const key = if (plan.security != .none) plan.live_key(&state.keys) orelse return false else null;
+    // No command has occurred between preparations for one launch. Keep
+    // the reservation through one reseal and return it if both miss.
+    var counter = plan.resend_counter orelse if (csl == null) attempt.counter else null;
+    for (0..2) |_| {
+        executor.clear_security();
+        if (!executor.security_disabled()) return false;
+        const target = if (csl != null) executor.clock() +% tx_preparation_lead_us else null;
+        if (csl) |config| {
+            const phase = codec.ack.csl_phase(config.period, tx_csl_reference(target.?, chained), state.sample_us).?;
+            const field = bytes[plan.csl_offset.?..][0..4];
+            std.mem.writeInt(u16, field[0..2], phase, .little);
+            std.mem.writeInt(u16, field[2..4], config.period, .little);
+        }
+        if (key) |slot| {
+            if (counter == null) {
+                const taken = slot.take() orelse return false;
+                attempt.taken = taken;
+                attempt.counter = taken.counter;
+                counter = taken.counter;
+            }
+            std.mem.writeInt(u32, bytes[plan.aux + 1 ..][0..4], counter.?, .little);
+            if (!executor.seal_frame(&slot.bytes, extended, plan.level, counter.?, bytes, plan.payload, plan.mic))
+                return false;
+        }
+
+        if (!stage_and_verify(executor, dma, staged)) return false;
+        switch (executor.launch_tx_command(chained, target)) {
+            .issued => {
+                attempt.sealed = key != null;
+                return true;
+            },
+            .late => continue,
+            .fault => return false,
+        }
+    }
+    return false;
+}
+
+const ScriptedClock = struct {
+    start: u64,
+    reads_per_us: u64 = 1,
+    skip_after: ?u64 = null,
+    skip_us: u64 = 0,
+    stop_at: ?u64 = null,
+    fault_at: ?u64 = null,
+    reads: u64 = 0,
+
+    fn read(self: *ScriptedClock) ?u64 {
+        defer self.reads += 1;
+        var now = self.start + self.reads / self.reads_per_us;
+        if (self.stop_at) |stop| now = @min(now, stop);
+        if (self.skip_after) |edge| if (now > edge) {
+            now += self.skip_us;
+        };
+        if (self.fault_at) |fault| if (now >= fault) return null;
+        return now;
+    }
+};
+
+test "a timed TX command issues when a clock sample steps over its microsecond" {
+    const target: u64 = 1_000;
+    var skips: ScriptedClock = .{ .start = target - 3, .skip_after = target - 1, .skip_us = 1 };
+    try std.testing.expectEqual(TxCommand.issued, await_tx_command(&skips, target));
+    var tolerated: ScriptedClock = .{ .start = target - 3, .skip_after = target - 1, .skip_us = tx_command_late_tolerance_us };
+    try std.testing.expectEqual(TxCommand.issued, await_tx_command(&tolerated, target));
+    var late: ScriptedClock = .{ .start = target - 3, .skip_after = target - 1, .skip_us = tx_command_late_tolerance_us + 1 };
+    try std.testing.expectEqual(TxCommand.late, await_tx_command(&late, target));
+    try std.testing.expect(!command_late(target + tx_command_late_tolerance_us, target));
+    try std.testing.expect(command_late(target + tx_command_late_tolerance_us + 1, target));
+}
+
+test "a timed TX command wait is bounded by time, not by how fast the clock reads" {
+    const target: u64 = 1_000;
+    const lead = tx_preparation_lead_us;
+    // A 160 MHz core reading a register-backed clock in a handful of cycles.
+    var fast: ScriptedClock = .{ .start = target - lead, .reads_per_us = 40 };
+    try std.testing.expectEqual(TxCommand.issued, await_tx_command(&fast, target));
+    var stopped: ScriptedClock = .{ .start = target - lead, .stop_at = target - 10 };
+    try std.testing.expectEqual(TxCommand.fault, await_tx_command(&stopped, target));
+    var faulted: ScriptedClock = .{ .start = target - lead, .fault_at = target - 1 };
+    try std.testing.expectEqual(TxCommand.fault, await_tx_command(&faulted, target));
+    var behind: ScriptedClock = .{ .start = target - lead - 1 };
+    try std.testing.expectEqual(TxCommand.fault, await_tx_command(&behind, target));
+}
+
+test "enhanced ACK deadline includes entry latency and permits equality" {
+    inline for (.{ false, true }) |h2| {
+        const sample: u64 = std.math.maxInt(u64) - 15;
+        const latest = sample +% @as(u64, ack_timing(h2).budget() - irq_entry_allowance_us);
+        try std.testing.expect(ack_on_time(h2, sample, latest -% 1));
+        try std.testing.expect(ack_on_time(h2, sample, latest));
+        try std.testing.expect(!ack_on_time(h2, sample, latest +% 1));
+    }
+}

@@ -357,3 +357,16 @@ pub const CPU_Interrupt = enum {
         });
     }
 };
+
+/// Start AES for the portable MAC with the slot-29 mask already held.
+pub fn enable_ack_aes_locked() linksection(".iram1.esp154") void {
+    @call(.always_inline, write_bit_locked, .{ @as(PeripheralMask, .{ .crypto_aes = true }), .clock_enable, 1 });
+    @call(.always_inline, write_bit_locked, .{ @as(PeripheralMask, .{ .crypto_aes = true }), .reset, 0 });
+    @call(.always_inline, write_bit_locked, .{ @as(PeripheralMask, .{ .crypto_ds = true }), .reset, 0 });
+    reset_ack_aes_locked();
+}
+
+pub fn reset_ack_aes_locked() linksection(".iram1.esp154") void {
+    @call(.always_inline, write_bit_locked, .{ @as(PeripheralMask, .{ .crypto_aes = true }), .reset, 1 });
+    @call(.always_inline, write_bit_locked, .{ @as(PeripheralMask, .{ .crypto_aes = true }), .reset, 0 });
+}

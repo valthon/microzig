@@ -212,6 +212,10 @@ the radio is enabled.
 
 **Keys and the rest.** Keys, counters, CSL and probing may be set in any state, disabled included.
 They survive `disable` and faults, and `deinit` wipes them.
+The nRF and ESP portable MACs use the same key slots, seal history and probing table in
+`drivers/src/ieee802154/keys.zig`. An ESP chained CCA can reserve a counter before the channel is
+assessed. An unused counter goes back only when the key identity is still live and its next
+counter still equals the taken counter plus one. The nRF takes its TX counter at launch.
 
 ## Invariants
 

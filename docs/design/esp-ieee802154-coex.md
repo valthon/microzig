@@ -2168,6 +2168,11 @@ Pass only the fixed, checked IDLE, LOW and MIDDLE inputs. The invalid-enum path
 in the pinned `coex_ieee802154_pti_get` logs, so prove it unreachable from both PTI
 setters at every coexistence call site.
 
+K's recovery PSDU is written only at initialization, into its own static slot,
+with security disabled and no ACK requested. Its bytes must remain unchanged
+after initialization. Enhanced read-back applies to bytes Resolve writes at
+launch. It does not apply to the K recovery slot.
+
 Replace the portable coexistence adapter's `esp_timer_get_time` slot with an IRAM C-ABI callback
 that samples SYSTIMER unit 0 directly using bounded coherent reads and returns
 boot-relative integer microseconds in the existing epoch. It reaches no logger,
@@ -2178,7 +2183,10 @@ baseline and latch a fault. On the next poll after failure, or when the budget i
 exhausted, return the baseline plus four microseconds. This makes the pinned poll
 execute STOP and restore PTI. Keep that sentinel local to K. It must never feed public
 timestamps or scheme timers. Establish the call cap from an audited per-call cycle
-bound and table 5 slack. Failure goes through post-call isolation before release.
+bound and table 5 slack. Failure goes through post-call isolation before release. Poll exhaustion is
+a K overrun if the public clock still advances. See the
+[public-clock rule](esp-ieee802154.md#clock-fault-rule) for the post-overrun
+clock check and fault publication.
 
 Audit reachability in each linked pair and triple image, including Debug and ReleaseSmall.
 Roots are the entire masked portable executor and ISR, its helpers and indirect

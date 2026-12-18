@@ -2,6 +2,7 @@
 const std = @import("std");
 const header = @import("../header.zig");
 const crc = std.hash.crc.@"CRC-16/KERMIT";
+const enhanced = @import("../portable_enhanced.zig").enabled;
 
 pub const Filter = struct {
     pan: u16 = 0xffff,
@@ -9,6 +10,7 @@ pub const Filter = struct {
     extended: [8]u8 = @splat(0),
     coordinator: bool = false,
     promiscuous: bool = false,
+    accept_unaddressed: if (enhanced) bool else void = if (enhanced) false else {},
 };
 
 pub const Ack = enum { none, legacy, enhanced };
@@ -43,12 +45,16 @@ pub fn fcs(bytes: []const u8) [2]u8 {
 const Parsed = struct { fields: header.Header, payload_start: usize, payload_end: usize };
 
 fn parse(bytes: []const u8) linksection(".iram1.esp154") !Parsed {
-    const h = try header.parse(bytes);
+    var implicit_end = false;
+    const h = if (comptime enhanced)
+        try header.parse_implicit_ies(bytes, &implicit_end)
+    else
+        try header.parse(bytes);
     const mic = if (h.auxiliary) |aux| header.security.mic_len(aux.level) else 0;
     if (h.payload_offset + mic > bytes.len) return error.InvalidFrame;
     const end = bytes.len - mic;
     var payload_start = h.payload_offset;
-    if (bytes[1] & 2 != 0) {
+    if (bytes[1] & 2 != 0 and !(enhanced and implicit_end)) {
         // For legacy secured commands payload_offset also skips the command ID,
         // but only version 2 can carry IEs.
         const terminator = std.mem.readInt(u16, bytes[h.payload_offset - 2 ..][0..2], .little);
@@ -111,7 +117,13 @@ pub fn receive(filter: Filter, bytes: []const u8, crc_good: bool) linksection(".
     if (kind == 2) return .{};
     if (kind == 0 and h.version < 2) {
         const pan = h.source_pan orelse return .{};
-        return .{ .deliver = h.destination.len == 0 and (filter.pan == 0xffff or pan == filter.pan) };
+        return .{ .deliver = h.destination.len == 0 and (filter.pan == 0xffff or pan == filter.pan or (enhanced and filter.accept_unaddressed)) };
+    }
+    if (enhanced and filter.accept_unaddressed) {
+        if (h.destination_pan) |pan| {
+            if (pan != filter.pan and pan != 0xffff and !(kind == 0 and filter.pan == 0xffff)) return .{};
+        }
+        if (h.destination.len == 0 or kind == 0) return .{ .deliver = true };
     }
     if (h.destination.len == 0) {
         const pan = h.source_pan orelse h.destination_pan;
@@ -133,7 +145,7 @@ pub fn receive(filter: Filter, bytes: []const u8, crc_good: bool) linksection(".
         .none
     else if (h.version < 2)
         .legacy
-    else if (h.auxiliary == null)
+    else if (enhanced or h.auxiliary == null)
         .enhanced
     else
         .none;

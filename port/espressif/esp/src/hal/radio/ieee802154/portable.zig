@@ -5,6 +5,9 @@ const microzig = @import("microzig");
 const Cutoff = @import("../ieee802154_coex.zig").Cutoff;
 const common = @import("../../radio.zig");
 const core = @import("portable_core.zig");
+const enhanced_mac = @import("portable_enhanced.zig");
+const entropy = @import("portable_entropy.zig");
+const rng = @import("../../rng.zig");
 const mac = @import("portable_mac.zig");
 const trace = @import("portable_trace.zig");
 const lifecycle = @import("portable_lifecycle.zig");
@@ -35,6 +38,8 @@ const rtos = microzig.options.hal.rtos;
 pub const Options = struct {
     wake: @import("../../system/esp32_c6.zig").CPU_Interrupt,
     instrumented: bool = false,
+    // ESP-IDF v6.1.1 OPENTHREAD_CSL_ACCURACY and CSL_UNCERTAIN defaults.
+    clock_accuracy: Interface.ClockAccuracy = .{ .ppm = 50, .uncertainty_10us = 50 },
 };
 
 const root = @import("root");
@@ -70,6 +75,58 @@ const Lifecycle = lifecycle.Adapter(Radio, struct {
 
     pub fn rf_stopping(self: *Radio) void {
         self.executor.rf_stopping();
+    }
+
+    pub fn claim_pair(_: *Radio) error{Busy}!void {
+        try pair_admission.start_portable();
+    }
+
+    pub fn start_pair_rf(self: *Radio) error{HardwareFault}!i8 {
+        return self.rf.lease.start(.{});
+    }
+
+    pub fn abort_pair_startup(self: *Radio) void {
+        // Startup never acquired the IRQs. Release the vote and RF lease
+        // without testing, masking or unmapping a foreign route.
+        if (!self.rf.enabled) return pair_admission.finish_portable();
+        pair_admission.rf_transition.lock();
+        defer if (comptime pause.selected) pair_admission.unlock_rf_transition() else pair_admission.rf_transition.unlock();
+        self.unenroll_pair();
+        self.stop_pair_rf();
+        pair_admission.finish_portable();
+    }
+
+    pub fn release_pair_idle(self: *Radio) void {
+        self.release_pair_rf();
+    }
+
+    pub fn prepare_pair_mac_locked(self: *Radio) error{HardwareFault}!void {
+        self.executor.startup_fault = false;
+        const reset = self.executor.pair_reset(&self.state, true);
+        // An earlier clock fault does not explain this reset's readback.
+        if (reset == .clock_stalled) return error.HardwareFault;
+        if (reset != .verified or !self.executor.pair_ready())
+            @panic("shared radio 802.15.4 startup reset readback failed");
+        self.executor.configure_enabled_mac();
+        if (!self.executor.pair_ready()) @panic("shared radio 802.15.4 startup configuration readback failed");
+    }
+
+    pub fn enroll_pair(self: *Radio) error{HardwareFault}!void {
+        const rc = @import("../coex.zig").pair_enable(.ieee802154);
+        if (rc != 0) {
+            std.log.err("COEX enable_pair pair_enable(.ieee802154) rc={d}", .{rc});
+            return error.HardwareFault;
+        }
+        @import("../ieee802154_coex.zig").esp_coex_ieee802154_status_enable();
+        self.enrolled = true;
+    }
+
+    pub fn verify_pair_retired_locked(self: *Radio) error{HardwareFault}!void {
+        if (!self.executor.park_retired()) @panic("shared radio 802.15.4 startup retirement readback failed");
+    }
+
+    pub fn enable_pair_mac_locked(self: *Radio) Interface.Error!void {
+        return as_void(self.dispatch_locked(.{ .enable = true }));
     }
 });
 
@@ -250,9 +307,13 @@ pub const Radio = struct {
             handle.executor.coexistence.restore_backstop = self.backstop;
             defer handle.executor.coexistence.restore_backstop = null;
             if (changed) {
-                if (!handle.executor.pair_reset(&handle.state, false)) {
-                    if (handle.executor.restore_backstop_passed()) @panic("shared radio 802.15.4 reset backstop passed");
-                    @panic("shared radio 802.15.4 reset readback failed");
+                switch (handle.executor.pair_reset(&handle.state, false)) {
+                    .verified => {},
+                    .clock_stalled => @panic("shared radio 802.15.4 restore reset clock failed"),
+                    .unverified => {
+                        if (handle.executor.restore_backstop_passed()) @panic("shared radio 802.15.4 reset backstop passed");
+                        @panic("shared radio 802.15.4 reset readback failed");
+                    },
                 }
                 _ = self.finish_sample("PeerPark.finish.reset");
                 handle.executor.configure_enabled_mac();
@@ -308,7 +369,9 @@ pub const Radio = struct {
         fn record_cutoff_at(self: PeerPark, now: u52) linksection(".iram1.esp154") void {
             if (!coex_diagnostics_types.bench_diagnostics) return;
             if (self.radio orelse owner) |handle| {
-                const sample = handle.executor.public_clock.sample(now) catch return;
+                // The coex proof can run with cache off. Keep this
+                // diagnostic in the same raw epoch as its cutoff.
+                const sample = now / 16;
                 const delta: i52 = @bitCast(@backingInt(self.cutoff) -% now);
                 const target = sample +% @as(u64, @bitCast(@as(i64, @divTrunc(delta, 16))));
                 handle.state.note_park_cutoff(sample, target);
@@ -349,6 +412,12 @@ pub const Radio = struct {
 
     pub const ParkBudget = reset_transaction.ParkBudget;
 
+    fn require_park_clock(self: *Radio, comptime step: []const u8) void {
+        if (!self.executor.clock_fault) return;
+        self.state.finish_clock_observation(&self.executor);
+        @import("../coex_fatal.zig").panic("shared radio 802.15.4 park clock failed at " ++ step);
+    }
+
     pub fn park_for_peer(budget: ParkBudget) error{Busy}!PeerPark {
         const cs = microzig.interrupt.enter_critical_section();
         defer cs.leave();
@@ -375,9 +444,10 @@ pub const Radio = struct {
         errdefer handle.state.end_peer_park();
         if (bench_shared_reset and handle.executor.coexistence.park_bench.owed) {
             handle.executor.coexistence.park_bench.owed = false;
-            const stimulus_deadline = (handle.executor.public_clock.sample(@backingInt(started)) catch @import("../coex_fatal.zig").panic("shared radio 802.15.4 park clock sample failed")) +% 6_000;
+            const stimulus_deadline = handle.executor.extend_clock(@backingInt(started)) +% 6_000;
+            handle.require_park_clock("stimulus entry");
             const wait = handle.state.bench_wait_owed_ack(&handle.executor, stimulus_deadline);
-            if (handle.executor.clock_fault) @import("../coex_fatal.zig").panic("shared radio 802.15.4 park clock failed");
+            handle.require_park_clock("stimulus wait");
             handle.state.require_peer_retirement();
             const diagnostics = &handle.executor.coexistence.diagnostics;
             diagnostics.park_owed_waits +|= 1;
@@ -388,17 +458,18 @@ pub const Radio = struct {
             if (handle.state.phase == .A) diagnostics.park_owed_entries +|= 1;
         }
         const park_start = handle.executor.clock();
+        handle.require_park_clock("settlement entry");
         if (bench_shared_reset) handle.executor.coexistence.diagnostics.park_start_us = park_start;
         const deadline = park_start +% core.park_settlement_us;
         const parked_at = handle.state.park(&handle.executor, deadline) catch |err| {
-            if (handle.executor.clock_fault) @panic("shared radio 802.15.4 park clock failed");
+            handle.require_park_clock("settlement");
             // Settlement may have handled a local MAC fault before the peer
             // touched shared hardware. Foreground still owns RF cleanup.
             handle.state.require_peer_retirement();
             if (err == error.Busy or handle.state.phase == .D) return error.Busy;
             @panic("shared radio 802.15.4 park retirement failed");
         };
-        if (handle.executor.clock_fault) @panic("shared radio 802.15.4 park clock failed");
+        handle.require_park_clock("settlement exit");
         return .{ .radio = handle, .cutoff = parked_at.add(budget.ticks()), .backstop = reset_transaction.park_backstop(parked_at) };
     }
 
@@ -519,9 +590,9 @@ pub const Radio = struct {
         const cs = microzig.interrupt.enter_critical_section();
         defer cs.leave();
         var diagnostics = self.executor.coexistence.diagnostics;
-        diagnostics.timeout = self.state.lifecycle.first_timeout;
-        diagnostics.park_timeout = self.state.lifecycle.timeout orelse unowned_park_timeout;
-        diagnostics.stop_timeout = self.state.lifecycle.stop_timeout;
+        diagnostics.timeout = self.state.lifecycle_state().first_timeout;
+        diagnostics.park_timeout = self.state.lifecycle_state().timeout orelse unowned_park_timeout;
+        diagnostics.stop_timeout = self.state.lifecycle_state().stop_timeout;
         return diagnostics;
     }
 
@@ -631,7 +702,9 @@ pub const Radio = struct {
     pub fn bench_bracket_sfd(self: *Radio, receive: bool, hold_us: u32, timeout_us: u32) ?SfdBracket {
         const cs = microzig.interrupt.enter_critical_section();
         defer cs.leave();
-        return self.executor.bracket_sfd(receive, hold_us, timeout_us);
+        const result = self.executor.bracket_sfd(receive, hold_us, timeout_us);
+        self.state.finish_clock_observation(&self.executor);
+        return if (self.executor.clock_fault) null else result;
     }
 
     const release_idle_rf = if (variant.pair) release_pair_rf else Lifecycle.release_idle_rf;
@@ -662,25 +735,38 @@ pub const Radio = struct {
             if (!self.executor.pair_retired()) @panic("shared radio 802.15.4 MAC retirement readback failed");
             self.executor.sample_coex_counters();
         }
+        self.unenroll_pair();
+        {
+            const cs = microzig.interrupt.enter_critical_section();
+            defer cs.leave();
+            if (!self.executor.pair_retired()) @panic("shared radio 802.15.4 MAC retirement readback failed");
+        }
+        self.stop_pair_rf();
+        pair_admission.finish_portable();
+    }
+
+    fn unenroll_pair(self: *Radio) void {
         const coex = @import("../coex.zig");
         if (self.enrolled) {
             @import("../ieee802154_coex.zig").esp_coex_ieee802154_status_disable();
             coex.pair_disable(.ieee802154);
             self.enrolled = false;
         }
-        {
-            const cs = microzig.interrupt.enter_critical_section();
-            defer cs.leave();
-            if (!self.executor.pair_retired()) @panic("shared radio 802.15.4 MAC retirement readback failed");
-        }
+    }
+
+    fn stop_pair_rf(self: *Radio) void {
+        self.executor.rf_stopping();
         self.rf.lease.stop(.{});
         self.rf.enabled = false;
-        pair_admission.finish_portable();
     }
 
     fn enable_pair(ptr: *anyopaque) Interface.Error!void {
-        if (callbacks.active()) return error.Busy;
         const self: *Radio = @ptrCast(@alignCast(ptr));
+        return lifecycle.public_enable(self.enable_pair_checked());
+    }
+
+    fn enable_pair_checked(self: *Radio) lifecycle.EnableError!void {
+        if (callbacks.active()) return error.CallbackBusy;
         if (comptime pause.selected) pause.begin_client();
         defer if (comptime pause.selected) pause.end_client();
         {
@@ -691,39 +777,9 @@ pub const Radio = struct {
             if (pair_admission.transition_pending()) return error.Busy;
             if (self.state.phase != .D) return as_void(self.dispatch_locked(.{ .enable = true }));
             if (self.state.quarantined) return error.HardwareFault;
-            if (irq.get_mapped_interrupt(.zb_mac) != null or
-                irq.get_mapped_interrupt(option.wake.source()) != null or irq.is_enabled(mac.slot))
-                return error.Busy;
+            try Lifecycle.check_route(self);
         }
-        try pair_admission.start_portable();
-        defer self.release_idle_rf();
-        const offset = self.rf.lease.start(.{}) catch |err| {
-            pair_admission.finish_portable();
-            return err;
-        };
-        self.rf.enabled = true;
-        self.executor.rf_started(offset, &self.rf.lease);
-        {
-            const cs = microzig.interrupt.enter_critical_section();
-            defer cs.leave();
-            self.executor.startup_fault = false;
-            if (!self.executor.pair_reset(&self.state, true) or !self.executor.pair_ready())
-                @panic("shared radio 802.15.4 startup reset readback failed");
-            self.executor.configure_enabled_mac();
-            if (!self.executor.pair_ready()) @panic("shared radio 802.15.4 startup configuration readback failed");
-        }
-        const rc = @import("../coex.zig").pair_enable(.ieee802154);
-        if (rc != 0) {
-            std.log.err("COEX enable_pair pair_enable(.ieee802154) rc={d}", .{rc});
-            return error.HardwareFault;
-        }
-        @import("../ieee802154_coex.zig").esp_coex_ieee802154_status_enable();
-        self.enrolled = true;
-
-        const cs = microzig.interrupt.enter_critical_section();
-        defer cs.leave();
-        if (!self.executor.park_retired()) @panic("shared radio 802.15.4 startup retirement readback failed");
-        return as_void(self.dispatch_locked(.{ .enable = true }));
+        return Lifecycle.enable_pair_startup(self);
     }
 
     fn disable_pair(ptr: *anyopaque) Interface.Error!void {
@@ -808,7 +864,11 @@ pub const Radio = struct {
     }
 
     pub fn pause_resume_locked(self: *Radio, idle: bool) void {
-        as_void(self.settle_locked(.{ .enable = true })) catch {
+        const result = if (self.state.phase == .D and self.executor.clock_fault)
+            error.HardwareFault
+        else
+            as_void(self.settle_locked(.{ .enable = true }));
+        result catch {
             if (!pause.cleanup_owned_locked(self)) @import("../coex_fatal.zig").panic("association pause Enable failed");
             return;
         };
@@ -867,6 +927,114 @@ pub const Radio = struct {
         return self.dispatch_locked(call);
     }
 
+    /// Draw bytes only while the SAR source or this radio's internal ED arm
+    /// supplies noise. Call from the task that owns this stationary handle.
+    pub fn entropy_fill(self: *Radio, output: []u8) error{EntropyUnavailable}!void {
+        if (!core.entropy_enabled) @compileError("entropy_fill requires rng_sar_entropy");
+        if (output.len == 0) return;
+        const disabled = self.begin_entropy_draw() orelse return error.EntropyUnavailable;
+        defer {
+            const cs = microzig.interrupt.enter_critical_section();
+            defer cs.leave();
+            self.state.lifecycle.entropy_drawing = false;
+            _ = self.state.take_entropy_end();
+        }
+        if (!entropy.fill(self, output, disabled)) return error.EntropyUnavailable;
+    }
+
+    fn begin_entropy_draw(self: *Radio) ?bool {
+        const cs = microzig.interrupt.enter_critical_section();
+        defer cs.leave();
+        if (owner != self or self.state.lifecycle.entropy_drawing) return null;
+        self.state.lifecycle.entropy_drawing = true;
+        _ = self.state.take_entropy_end();
+        return self.state.phase == .D;
+    }
+
+    pub fn enable_entropy_rf(self: *Radio) entropy.EnableError!void {
+        const result = if (variant.pair) self.enable_pair_checked() else Lifecycle.enable_checked(self);
+        result catch |err| switch (err) {
+            error.Busy, error.CallbackBusy, error.RouteOccupied => |reason| return reason,
+            else => return error.HardwareFault,
+        };
+    }
+
+    pub fn disable_entropy_rf(self: *Radio) bool {
+        self.ieee802154_radio().disable() catch return false;
+        return true;
+    }
+
+    /// Sleep a tick, as `hal.rng` does on contention, so a task that holds
+    /// a peer start runs whatever its priority. Before the scheduler starts
+    /// no other task exists, and interrupts end the remaining Busy causes.
+    /// In an interrupt nothing that ends a Busy can run.
+    pub fn wait_busy(_: *Radio) bool {
+        if (callbacks.in_isr()) return false;
+        const scheduler = @import("../../rtos.zig");
+        if (scheduler.is_initialized()) scheduler.sleep(.from_ticks(1));
+        return true;
+    }
+
+    pub fn fill_from_sar(self: *Radio, output: []u8) []u8 {
+        const start = self.entropy_time() orelse return output;
+        const already_running = sar_running();
+        if (!already_running and !rng.sar_entropy(true)) return output;
+        defer if (!already_running) {
+            _ = rng.sar_entropy(false);
+        };
+        var remaining = output;
+        while (remaining.len != 0 and sar_running()) {
+            if (rng.random_u32_checked(rng.sar_entropy_ready)) |word|
+                remaining = entropy.put_word(remaining, word);
+            if ((self.entropy_time() orelse break) -% start >= entropy.retry_us) break;
+        }
+        return remaining;
+    }
+
+    fn sar_running() bool {
+        const cs = microzig.interrupt.enter_critical_section();
+        defer cs.leave();
+        return rng.sar_entropy_running();
+    }
+
+    fn arm_word_ready() bool {
+        const self = owner orelse return false;
+        const ready = self.executor.entropy_word_ready(&self.state);
+        self.state.finish_clock_observation(&self.executor);
+        return ready;
+    }
+
+    pub fn entropy_time(self: *Radio) ?u64 {
+        const cs = microzig.interrupt.enter_critical_section();
+        defer cs.leave();
+        if (owner != self) return null;
+        const now = self.executor.clock();
+        self.state.finish_clock_observation(&self.executor);
+        return if (self.executor.clock_fault) null else now;
+    }
+
+    pub fn arm_status(self: *Radio, start: bool) Interface.Error!?entropy.End {
+        defer self.release_idle_rf();
+        const cs = microzig.interrupt.enter_critical_section();
+        defer cs.leave();
+        if (owner != self) return error.InvalidState;
+        if (self.state.take_entropy_end()) |terminal| return terminal;
+        const reply = if (start)
+            self.dispatch_locked(.{ .scan = .{ .channel = 0, .duration = entropy.duration_us, .entropy = true } })
+        else blk: {
+            if (comptime pause.selected) {
+                if (pause.held_locked(self)) return error.Busy;
+            }
+            var unused: ?Interface.Event = null;
+            break :blk self.state.dispatch(&self.executor, null, &unused);
+        };
+        return self.state.entropy_outcome(reply);
+    }
+
+    pub fn read_arm_word(_: *Radio) ?u32 {
+        return rng.random_u32_checked(arm_word_ready);
+    }
+
     fn transmit(self: *Radio, request: *const Interface.TxRequest) Interface.Error!void {
         return self.submit_tx(request, false, {});
     }
@@ -890,7 +1058,8 @@ pub const Radio = struct {
         // phase checks.
         const copied: ?u8 = self.state.copy_tx(request.bytes) catch null;
         const len = copied orelse 255;
-        const entropy = if (copied != null and request.csma_ca and request.max_csma_backoffs != 0)
+        const security = if (comptime core.enhanced) try enhanced_mac.codec.keys.TxPlan.prepare(request.bytes, request.security) else {};
+        const csma_entropy = if (copied != null and request.csma_ca and request.max_csma_backoffs != 0)
             variant.entropy()
         else
             1;
@@ -902,7 +1071,8 @@ pub const Radio = struct {
             .retries = request.max_frame_retries,
             .timed = request.tx_at_us != null,
             .power = if (request.tx_power) |dbm| variant.effective_power(dbm) else null,
-            .entropy = entropy,
+            .entropy = csma_entropy,
+            .security = security,
         } };
         if (observe_echo) {
             defer self.release_idle_rf();
@@ -927,9 +1097,11 @@ pub const Radio = struct {
         // IDF v6.1.1 esp_ieee802154_dev.c:ieee802154_rx_frame_info_update
         // compensates the DMA metadata. Keep the reducer's raw frame view shared.
         if (variant.is_h2) if (event) |*result| switch (result.*) {
-            .rx => |*frame| frame.rssi +|= self.executor.rssi_offset,
+            .rx => |*frame| if (!core.enhanced) {
+                frame.rssi = self.executor.calibrated_rssi(frame.rssi);
+            },
             .tx_done => |*done| if (done.ack) |*ack| {
-                ack.rssi +|= self.executor.rssi_offset;
+                ack.rssi = self.executor.calibrated_rssi(ack.rssi);
             },
             else => {},
         };
@@ -1012,7 +1184,7 @@ const vtable: Interface.VTable = .{
     .set_pan_id = setter(.pan),
     .set_short_address = setter(.short),
     .set_extended_address = setter(.extended),
-    .set_pan_coordinator = setter(.coordinator),
+    .set_pan_coordinator = if (core.enhanced) Adapter.set_coordinator else setter(.coordinator),
     .set_promiscuous = setter(.promiscuous),
     .get_promiscuous = Adapter.promiscuous,
     .set_rx_on_when_idle = typed_setter(.idle),
@@ -1024,9 +1196,66 @@ const vtable: Interface.VTable = .{
     .add_src_match = typed_setter(.match_add),
     .remove_src_match = typed_setter(.match_remove),
     .clear_src_match = setter(.match_clear),
+    .set_mac_keys = if (core.enhanced) Adapter.set_mac_keys else null,
+    .raise_frame_counter = if (core.enhanced) Adapter.raise_frame_counter else null,
+    .set_csl = if (core.enhanced) Adapter.set_csl else null,
+    .set_csl_sample_time = if (core.enhanced) Adapter.set_csl_sample_time else null,
+    .clock_accuracy = if (core.enhanced) Adapter.clock_accuracy else null,
+    .set_ack_probing = if (core.enhanced) Adapter.set_ack_probing else null,
+    .set_accept_unaddressed = if (core.enhanced) Adapter.set_accept_unaddressed else null,
 };
 
 const Adapter = struct {
+    fn set_coordinator(ptr: *anyopaque, enabled: bool) void {
+        _ = from(ptr).dispatch(.{ .setting = .{ .coordinator = .{ .enabled = enabled } } });
+    }
+
+    fn set_accept_unaddressed(ptr: *anyopaque, enabled: bool) void {
+        _ = from(ptr).dispatch(.{ .setting = .{ .coordinator = .{ .enabled = enabled, .accept_unaddressed = true } } });
+    }
+
+    fn set_mac_keys(ptr: *anyopaque, keys: *const Interface.MacKeys) Interface.Error!void {
+        const cs = microzig.interrupt.enter_critical_section();
+        defer cs.leave();
+        const self = from(ptr);
+        if (owner != self) return error.InvalidState;
+        try self.state.lifecycle.security.keys.install(keys);
+    }
+
+    fn raise_frame_counter(ptr: *anyopaque, counter: u32) void {
+        const cs = microzig.interrupt.enter_critical_section();
+        defer cs.leave();
+        const self = from(ptr);
+        if (owner == self) self.state.lifecycle.security.keys.raise(counter);
+    }
+
+    fn set_csl(ptr: *anyopaque, csl: ?Interface.Csl) Interface.Error!void {
+        const cs = microzig.interrupt.enter_critical_section();
+        defer cs.leave();
+        const self = from(ptr);
+        if (owner != self) return error.InvalidState;
+        self.state.lifecycle.security.csl = if (csl != null and csl.?.period != 0) csl else null;
+    }
+
+    fn set_csl_sample_time(ptr: *anyopaque, sample: u64) void {
+        const cs = microzig.interrupt.enter_critical_section();
+        defer cs.leave();
+        const self = from(ptr);
+        if (owner == self) self.state.lifecycle.security.sample_us = sample;
+    }
+
+    fn clock_accuracy(_: *anyopaque) Interface.ClockAccuracy {
+        return option.clock_accuracy;
+    }
+
+    fn set_ack_probing(ptr: *anyopaque, peer: Interface.Peer, metrics: Interface.LinkMetrics) Interface.Error!void {
+        const cs = microzig.interrupt.enter_critical_section();
+        defer cs.leave();
+        const self = from(ptr);
+        if (owner != self) return error.InvalidState;
+        try self.state.lifecycle.security.set_probe(peer, metrics);
+    }
+
     fn capabilities(_: *anyopaque) Interface.Capabilities {
         return core.State.capabilities;
     }

@@ -32,6 +32,29 @@ pub inline fn retire(hw: anytype, saved: u9, deadline: u64, hook_clock_ok: bool)
         hook_clock_ok and before(latches.now, deadline) and hw.in_time(deadline);
 }
 
+/// A hook that consumed its poll budget already overran K. Distinguish
+/// that outcome from failure of the clock before reporting the fault.
+pub noinline fn probe_overrun_clock(executor: anytype) linksection(".iram1.esp154") void {
+    if (executor.clock_fault) return;
+    _ = executor.clock();
+    const before_ticks = executor.public_clock.last;
+    for (0..@TypeOf(executor.public_clock).stall_reads) |_| {
+        if (executor.clock_fault) return;
+        _ = executor.clock();
+        if (executor.public_clock.last != before_ticks) return;
+    }
+}
+
+/// Latch a failed hook clock, and probe an exhausted poll budget before
+/// reporting it as a K overrun.
+pub inline fn settle_hook_clock(executor: anytype, status: anytype) void {
+    switch (status) {
+        .clock_fault => executor.latch_clock_fault(),
+        .poll_budget => probe_overrun_clock(executor),
+        else => {},
+    }
+}
+
 inline fn before(now: u64, deadline: u64) bool {
     return @as(i64, @bitCast(now -% deadline)) < 0;
 }

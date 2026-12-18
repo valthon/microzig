@@ -1228,7 +1228,7 @@ pub const Radio = struct {
     }
 
     fn wipe_enhanced(self: *Radio) void {
-        self.delivered.mac_state.keys.wipe();
+        self.delivered.mac_state.shared.keys.wipe();
         self.delivered.mac_state = .{};
     }
 
@@ -3397,7 +3397,7 @@ pub const Radio = struct {
             return true;
         }
         if (self.tx.plan.security != .none) {
-            const key = self.tx.plan.live_key(&self.delivered.mac_state.keys);
+            const key = self.tx.plan.live_key(&self.delivered.mac_state.shared.keys);
             if (key == null or self.tx.plan.counter_at_launch(key.?) == null) {
                 self.finish_waiting_tx(.failed, radio_available);
                 return true;
@@ -4575,7 +4575,7 @@ pub const Radio = struct {
         const tick = end +% phy.ack_txen_us;
         const state = &self.delivered.mac_state;
         const key = if (parsed.security) |aux|
-            state.keys.lookup(aux.key_index orelse return) orelse return
+            state.shared.keys.lookup(aux.key_index orelse return) orelse return
         else
             null;
         const counter = if (key) |secure| secure.available() orelse return else null;
@@ -4588,9 +4588,9 @@ pub const Radio = struct {
         const ready = tick +% 40;
         if (is_test) if (self.delivered.ack_build_test_hook) |hook| hook(self);
         var csl: codec.ack.Csl = undefined;
-        const csl_options = if (state.csl) |*config| blk: {
+        const csl_options = if (state.shared.csl) |*config| blk: {
             csl.config = config;
-            csl.sample_us = state.sample_us;
+            csl.sample_us = state.shared.sample_us;
             csl.reference_us = self.timestamp(end, 0) +| (phy.ack_txen_us + 203 + 32);
             break :blk &csl;
         } else null;
@@ -4599,7 +4599,7 @@ pub const Radio = struct {
             .frame_pending = ack.pending,
             .counter = counter,
             .csl = csl_options,
-            .probing = state.probe_for(&parsed.source, rx, &probe),
+            .probing = state.shared.probe_for(&parsed.source, rx, -100, &probe),
         }) catch return self.cancel_ack_ramp();
         state.ack_packet[0] = @intCast(built.len + Interface.fcs_len);
         if (key) |secure| {
@@ -4761,7 +4761,7 @@ pub const Radio = struct {
             connect_capture(tx_sfd_capture, &radio.EVENTS_ADDRESS, tx_sfd_cc);
             break :blk captured;
         };
-        const key = if (plan.security != .none) plan.live_key(&self.delivered.mac_state.keys) else null;
+        const key = if (plan.security != .none) plan.live_key(&self.delivered.mac_state.shared.keys) else null;
         const counter = if (key) |secure| plan.counter_at_launch(secure) else null;
         if (plan.security != .none and (key == null or (!plan.sealed_ok and counter == null))) {
             self.reject_tx_launch();
@@ -4773,9 +4773,9 @@ pub const Radio = struct {
         self.tx_attempt.launched = true;
         const start = if (self.delivered.timed_tx != null) ready else counter_now();
         if (self.delivered.timed_tx == null) radio.TASKS_START.write_raw(1);
-        const period = if (self.delivered.mac_state.csl) |config| config.period else 0;
+        const period = if (self.delivered.mac_state.shared.csl) |config| config.period else 0;
         const phase = if (plan.csl_offset != null)
-            codec.ack.csl_phase(period, (if (self.delivered.timed_tx) |timed| timed.sfd else self.timestamp(start, 0) +| phy.timed_start_to_sfd_us) +| (2 * phy.symbol_us), self.delivered.mac_state.sample_us)
+            codec.ack.csl_phase(period, (if (self.delivered.timed_tx) |timed| timed.sfd else self.timestamp(start, 0) +| phy.timed_start_to_sfd_us) +| (2 * phy.symbol_us), self.delivered.mac_state.shared.sample_us)
         else
             null;
         const reuse = plan.sealed_ok and if (plan.csl_offset) |offset|
@@ -4825,7 +4825,7 @@ pub const Radio = struct {
             }, bytes[0..payload], plain, bytes[payload..], start, false);
             self.tx_attempt.crypto_ok = header_ok and sealed == .sealed;
             if (fresh and sealed != .cipher_failed)
-                self.delivered.mac_state.record_tx_seal(secure, nonce_counter, bytes[0..payload], counter_offset, &plan.payload_digest);
+                self.delivered.mac_state.shared.record_tx_seal(secure, nonce_counter, bytes[0..payload], counter_offset, &plan.payload_digest);
             // A spent counter must be reported even if CCM* failed.
             @memcpy(plan.sealed[0..bytes.len], bytes);
             plan.sealed_ok = self.tx_attempt.crypto_ok;
@@ -5978,7 +5978,7 @@ const Dispatch = struct {
         const bytes = request.bytes;
         if (enhanced) {
             var plan = try prepared;
-            try plan.admit(&self.delivered.mac_state, bytes);
+            try plan.admit(&self.delivered.mac_state.shared, bytes);
             const retries = if (plan.sequence != null) request.max_frame_retries else 0;
             if (request.tx_at_us) |sfd| {
                 if (self.operation != .idle or (self.phase == .stopping and self.after_stop != .rx and self.after_stop != .off))
@@ -6256,14 +6256,14 @@ const Dispatch = struct {
         defer mask.leave();
         const self = get(ptr);
         if (owner != self) return error.InvalidState;
-        try self.delivered.mac_state.keys.install(keys);
+        try self.delivered.mac_state.shared.keys.install(keys);
     }
 
     fn raise_frame_counter(ptr: *anyopaque, counter: u32) void {
         const mask = driver_mask(.configure, false);
         defer mask.leave();
         const self = get(ptr);
-        if (owner == self) self.delivered.mac_state.keys.raise(counter);
+        if (owner == self) self.delivered.mac_state.shared.keys.raise(counter);
     }
 
     fn set_csl(ptr: *anyopaque, csl: ?Interface.Csl) Error!void {
@@ -6271,14 +6271,14 @@ const Dispatch = struct {
         defer mask.leave();
         const self = get(ptr);
         if (owner != self) return error.InvalidState;
-        self.delivered.mac_state.csl = if (csl != null and csl.?.period != 0) csl else null;
+        self.delivered.mac_state.shared.csl = if (csl != null and csl.?.period != 0) csl else null;
     }
 
     fn set_csl_sample_time(ptr: *anyopaque, sample_us: u64) void {
         const mask = driver_mask(.configure, false);
         defer mask.leave();
         const self = get(ptr);
-        if (owner == self) self.delivered.mac_state.sample_us = sample_us;
+        if (owner == self) self.delivered.mac_state.shared.sample_us = sample_us;
     }
 
     fn clock_accuracy(ptr: *anyopaque) Interface.ClockAccuracy {
@@ -6295,7 +6295,7 @@ const Dispatch = struct {
         defer mask.leave();
         const self = get(ptr);
         if (owner != self) return error.InvalidState;
-        try self.delivered.mac_state.set_probe(peer, metrics);
+        try self.delivered.mac_state.shared.set_probe(peer, metrics);
     }
 
     fn set_extended_address(ptr: *anyopaque, address: [8]u8) void {
@@ -15536,7 +15536,7 @@ test "enhanced driver: TX zeroes DMA, seals after START and reports the header" 
     const terminal = iface.poll().?.tx_done;
     try std.testing.expectEqual(.sent, terminal.status);
     try std.testing.expectEqualSlices(u8, expected[0..15], terminal.sent_header.?);
-    try std.testing.expectEqual(@as(u32, 48), self.delivered.mac_state.keys.lookup(1).?.next);
+    try std.testing.expectEqual(@as(u32, 48), self.delivered.mac_state.shared.keys.lookup(1).?.next);
 }
 
 test "enhanced driver: ACK armed before CCM carries CSL link metrics and a reported counter" {
@@ -15573,7 +15573,7 @@ test "enhanced driver: ACK armed before CCM carries CSL link metrics and a repor
     const probe = (try codec.frame.next_header_ie(&ies)).?;
     try std.testing.expectEqualSlices(u8, &.{ 0x9b, 0xb8, 0xea, 0 }, probe.bytes[0..4]);
     var mic: [4]u8 = undefined;
-    try mac.seal(self.delivered.mac_state.keys.lookup(1).?, .{ .extended = extended, .counter = 19, .level = 5 }, bytes[0..parsed.payload_offset], &.{}, &.{}, &mic, false);
+    try mac.seal(self.delivered.mac_state.shared.keys.lookup(1).?, .{ .extended = extended, .counter = 19, .level = 5 }, bytes[0..parsed.payload_offset], &.{}, &.{}, &mic, false);
     try std.testing.expectEqualSlices(u8, &mic, bytes[parsed.payload_end..]);
     try start_test_ack_on_air(end);
     microzig.Fixture.raise(&radio.EVENTS_PHYEND);
@@ -15605,7 +15605,7 @@ fn fixture_ack_txready() void {
         const bytes = state.ack_packet[1..][0 .. state.ack_packet[0] - Interface.fcs_len];
         const parsed = codec.frame.parse(bytes) catch unreachable;
         const aux = parsed.security.?;
-        std.debug.assert(state.keys.lookup(aux.key_index.?).?.next == aux.counter.? + 1);
+        std.debug.assert(state.shared.keys.lookup(aux.key_index.?).?.next == aux.counter.? + 1);
     }
     microzig.Fixture.raise(&radio.EVENTS_TXREADY);
 }
@@ -15657,7 +15657,7 @@ test "enhanced driver: TXREADY can precede or race START arming with only one ST
         const starts = microzig.fx.start_writes;
         _ = try fixture_receive_secured(&self, iface, &bytes);
         const sent = when == .after_write or when == .during_ramp;
-        try std.testing.expectEqual(@as(u32, 20), self.delivered.mac_state.keys.lookup(1).?.next);
+        try std.testing.expectEqual(@as(u32, 20), self.delivered.mac_state.shared.keys.lookup(1).?.next);
         const timing = self.enhanced_timing();
         try std.testing.expect(timing.min_ack_arm_margin_us.? >= 35);
         try std.testing.expectEqual(@as(u32, if (sent) 0 else 1), timing.late_ack_arms);
@@ -15696,7 +15696,7 @@ test "enhanced driver: a build failure revokes either a pending or a fired TXEN"
         try iface.set_mac_keys(&fixture_keys(1, 19));
         try iface.set_rx_on_when_idle(true);
         // Inject a codec rejection after ACK classification has accepted the frame.
-        self.delivered.mac_state.probes[0] = .{
+        self.delivered.mac_state.shared.probes[0] = .{
             .peer = .{ .short = 1, .extended = @splat(1) },
             .metrics = .{ .lqi = true, .link_margin = true, .rssi = true },
         };
@@ -15712,7 +15712,7 @@ test "enhanced driver: a build failure revokes either a pending or a fired TXEN"
         try std.testing.expectEqual(@as(usize, @intFromBool(ramped)), microzig.fx.tx_enables);
         try std.testing.expectEqual(@as(usize, 0), microzig.fx.tx_starts);
         try std.testing.expect(microzig.fx.on_disable == null);
-        try std.testing.expectEqual(@as(u32, 19), self.delivered.mac_state.keys.lookup(1).?.next);
+        try std.testing.expectEqual(@as(u32, 19), self.delivered.mac_state.shared.keys.lookup(1).?.next);
         try std.testing.expect(self.enhanced_timing().min_ack_arm_margin_us != null);
         try std.testing.expect(self.enhanced_timing().min_ack_start_margin_us == null);
         const rx = iface.poll().?.rx;
@@ -15737,7 +15737,7 @@ test "enhanced coex: withdrawal prevents arming TXEN even with time left" {
     microzig.Fixture.raise(&radio.EVENTS_END);
     try std.testing.expect(timed_fixture_radio());
     try std.testing.expect(!ack_launch.enabled());
-    try std.testing.expectEqual(@as(u32, 19), self.delivered.mac_state.keys.lookup(1).?.next);
+    try std.testing.expectEqual(@as(u32, 19), self.delivered.mac_state.shared.keys.lookup(1).?.next);
     const rx = iface.poll().?.rx;
     try std.testing.expect(!rx.ack_sent and rx.ack_security == null);
     try std.testing.expect(iface.poll() == null);
@@ -15913,11 +15913,11 @@ test "enhanced driver: disabled setters and alternate short address generation" 
     bytes[5] = 7;
     _ = try fixture_receive_secured(&self, iface, &bytes);
     try std.testing.expectEqualSlices(u8, &bytes, iface.poll().?.rx.bytes);
-    try std.testing.expectEqual(@as(u32, 17), self.delivered.mac_state.keys.lookup(1).?.next);
+    try std.testing.expectEqual(@as(u32, 17), self.delivered.mac_state.shared.keys.lookup(1).?.next);
     try iface.disable();
     try self.deinit();
-    try std.testing.expectEqual(@as(u8, 0), self.delivered.mac_state.keys.index);
-    for (self.delivered.mac_state.keys.slots) |key| try std.testing.expect(std.mem.allEqual(u8, &key.bytes, 0));
+    try std.testing.expectEqual(@as(u8, 0), self.delivered.mac_state.shared.keys.index);
+    for (self.delivered.mac_state.shared.keys.slots) |key| try std.testing.expect(std.mem.allEqual(u8, &key.bytes, 0));
 }
 
 test "enhanced coex: slot budget includes 64 octets for generated and expected ACKs" {
@@ -16009,10 +16009,10 @@ test "enhanced driver: random TX retries ACKs counter floors and rotations prese
             },
             1 => try iface.raise_frame_counter(@as(u32, @intCast(i)) + 10),
             2 => {
-                const ack_index: u8 = if (self.delivered.mac_state.keys.lookup(128) != null and random.boolean()) 128 else 1;
+                const ack_index: u8 = if (self.delivered.mac_state.shared.keys.lookup(128) != null and random.boolean()) 128 else 1;
                 const end = try fixture_receive_secured(&self, iface, &secured_frame(ack_index, @intCast(i), true));
                 const bytes = self.delivered.mac_state.ack_packet[1..][0 .. self.delivered.mac_state.ack_packet[0] - Interface.fcs_len];
-                const counter = try trace.record(bytes, self.delivered.mac_state.keys.lookup(ack_index).?.bytes, false);
+                const counter = try trace.record(bytes, self.delivered.mac_state.shared.keys.lookup(ack_index).?.bytes, false);
                 try start_test_ack_on_air(end);
                 microzig.Fixture.raise(&radio.EVENTS_PHYEND);
                 try std.testing.expect(service_test_radio());
@@ -16052,7 +16052,7 @@ test "enhanced driver: random TX retries ACKs counter floors and rotations prese
                     try std.testing.expect(done.sent_header == null);
                     try iface.transmit(&request);
                 }
-                const live_key = self.delivered.mac_state.keys.lookup(1).?;
+                const live_key = self.delivered.mac_state.shared.keys.lookup(1).?;
                 const key = live_key.bytes;
                 const floor = live_key.next;
                 try fixture_launch_tx();
@@ -16334,7 +16334,7 @@ test "enhanced driver: keyed settings remain callable in each enabled phase" {
         try iface.set_ack_probing(peer, .{ .rssi = true, .lqi = false, .link_margin = false });
         try std.testing.expectEqual(@as(u8, 40), (try iface.clock_accuracy()).ppm);
         try std.testing.expectEqual(phase, self.phase);
-        try std.testing.expectEqual(@as(u32, @intCast(n)), self.delivered.mac_state.keys.lookup(1).?.next);
+        try std.testing.expectEqual(@as(u32, @intCast(n)), self.delivered.mac_state.shared.keys.lookup(1).?.next);
         try before.expect_delta(0, 0);
     }
 }
@@ -16404,7 +16404,7 @@ test "enhanced driver: CSL retry takes a new counter and keep_counter preserves 
     try std.testing.expectEqualSlices(u8, &second, self.packet[1..][0..bytes.len]);
     try iface.sleep();
     _ = iface.poll().?.tx_done;
-    try std.testing.expectEqual(@as(u32, 10), self.delivered.mac_state.keys.lookup(1).?.next);
+    try std.testing.expectEqual(@as(u32, 10), self.delivered.mac_state.shared.keys.lookup(1).?.next);
 }
 
 test "enhanced driver: removal wraps key indexes and aliased bytes share one counter" {
@@ -16417,7 +16417,7 @@ test "enhanced driver: removal wraps key indexes and aliased bytes share one cou
     try iface.set_mac_keys(&keys);
     try iface.raise_frame_counter(14);
     const end = try fixture_receive_secured(&self, iface, &secured_frame(1, 3, true));
-    try std.testing.expectEqual(@as(u32, 15), self.delivered.mac_state.keys.lookup(128).?.next);
+    try std.testing.expectEqual(@as(u32, 15), self.delivered.mac_state.shared.keys.lookup(128).?.next);
     try std.testing.expectEqual(@as(usize, 0), self.queued);
     try iface.sleep();
     const rx = iface.poll().?.rx;
@@ -16427,8 +16427,8 @@ test "enhanced driver: removal wraps key indexes and aliased bytes share one cou
     try std.testing.expect(!phy.tick_reached(Radio.counter_now(), end +% phy.ack_txen_us));
     keys.index = 0;
     try iface.set_mac_keys(&keys);
-    try std.testing.expect(self.delivered.mac_state.keys.lookup(1) == null);
-    try std.testing.expect(self.delivered.mac_state.keys.lookup(128) == null);
+    try std.testing.expect(self.delivered.mac_state.shared.keys.lookup(1) == null);
+    try std.testing.expect(self.delivered.mac_state.shared.keys.lookup(128) == null);
 }
 
 test "enhanced driver: probing rejects too many metrics and preserves a full table until removal" {
@@ -16441,7 +16441,7 @@ test "enhanced driver: probing rejects too many metrics and preserves a full tab
     const none: Interface.LinkMetrics = .{ .lqi = false, .link_margin = false, .rssi = false };
     try std.testing.expectError(error.InvalidArgument, iface.set_ack_probing(peer, .{ .lqi = true, .link_margin = true, .rssi = true }));
     try std.testing.expectError(error.NotFound, iface.set_ack_probing(peer, none));
-    for (0..self.delivered.mac_state.probes.len) |i| {
+    for (0..self.delivered.mac_state.shared.probes.len) |i| {
         const address: u8 = @intCast(i);
         try iface.set_ack_probing(.{ .short = address, .extended = @splat(address) }, one);
     }
@@ -16511,7 +16511,7 @@ test "enhanced driver: replacement rejects an admitted TX and resubmission spend
         const done = iface.poll().?.tx_done;
         try std.testing.expectEqual(.failed, done.status);
         try std.testing.expect(done.sent_header == null);
-        try std.testing.expectEqual(@as(u32, 5), self.delivered.mac_state.keys.lookup(1).?.next);
+        try std.testing.expectEqual(@as(u32, 5), self.delivered.mac_state.shared.keys.lookup(1).?.next);
         var other = secured_frame(1, 2, false);
         try fixture_spend_tx(&self, iface, &other, .assign_counter, 5);
         try fixture_spend_tx(&self, iface, &frame, security, 6);
@@ -16819,7 +16819,7 @@ test "enhanced coex: secured auto ACK seals within a grant and reports cipher fa
         const bytes = self.delivered.mac_state.ack_packet[1..][0 .. self.delivered.mac_state.ack_packet[0] - Interface.fcs_len];
         const parsed = try codec.frame.parse(bytes);
         var mic: [4]u8 = @splat(0);
-        if (!fail) try mac.seal(self.delivered.mac_state.keys.lookup(1).?, .{ .extended = extended, .counter = 25, .level = 5 }, bytes[0..parsed.payload_offset], &.{}, &.{}, &mic, false);
+        if (!fail) try mac.seal(self.delivered.mac_state.shared.keys.lookup(1).?, .{ .extended = extended, .counter = 25, .level = 5 }, bytes[0..parsed.payload_offset], &.{}, &.{}, &mic, false);
         try std.testing.expectEqualSlices(u8, &mic, bytes[parsed.payload_end..]);
         microzig.Fixture.advance(launch);
         microzig.Fixture.raise(&radio.EVENTS_TXREADY);
@@ -17786,7 +17786,7 @@ test "enhanced coex: timed TX seals the payload and authenticates CSL from the r
     var expected = frame;
     std.mem.writeInt(u32, expected[10..14], 47, .little);
     expected[17..21].* = .{ 2, 0, 20, 0 };
-    const key = self.delivered.mac_state.keys.lookup(1).?;
+    const key = self.delivered.mac_state.shared.keys.lookup(1).?;
     try mac.seal(key, .{ .extended = extended, .counter = 47, .level = 5 }, expected[0..23], frame[23..25], expected[23..25], expected[25..29], false);
     try std.testing.expectEqualSlices(u8, &expected, self.packet[1..30]);
     microzig.Fixture.advance(launch +% (phy.timed_txen_to_sfd_us - phy.tx_address_lead_us));
@@ -17819,7 +17819,7 @@ test "enhanced driver: a timed launch withholds a secured ACK that cannot fit" {
         try std.testing.expect(self.ack_fits_waiting_tx(end, 19));
         microzig.Fixture.raise(&radio.EVENTS_END);
         try std.testing.expect(timed_fixture_radio());
-        const key = self.delivered.mac_state.keys.lookup(1).?;
+        const key = self.delivered.mac_state.shared.keys.lookup(1).?;
         if (fits) {
             try std.testing.expectEqual(Phase.auto_ack, self.phase);
             try std.testing.expectEqual(@as(u32, 20), key.next);
@@ -18080,5 +18080,5 @@ test "enhanced driver: a resend still matches the seal at the oldest ring entry"
     const done = (iface.poll() orelse return error.MissingEvent).tx_done;
     try std.testing.expectEqual(.sent, done.status);
     try std.testing.expect(done.sent_header == null);
-    try std.testing.expectEqual(@as(u32, 13), self.delivered.mac_state.keys.lookup(1).?.next);
+    try std.testing.expectEqual(@as(u32, 13), self.delivered.mac_state.shared.keys.lookup(1).?.next);
 }

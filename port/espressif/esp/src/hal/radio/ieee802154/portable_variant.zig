@@ -13,7 +13,7 @@ pub const pair = !is_h2 and @import("../ieee802154_admission.zig").selected;
 pub const registers = if (is_h2) microzig.chip.peripherals.IEEE802154_MAC else microzig.chip.peripherals.IEEE802154;
 pub const Opcode = @TypeOf(registers.COMMAND.read().OPCODE);
 pub const has_crc_injection = !is_h2; // No TEST_CONTROL definition in the H2 IDF MAC header.
-pub const sensitivity_dbm: i8 = if (is_h2) -102 else -104; // H2 datasheet §6.2.2 and C6 §6.3.2.
+pub const sensitivity_dbm: i8 = @import("portable_rx_metrics.zig").sensitivity(is_h2);
 
 pub const NativeRf = rf_binding.Binding(is_h2, H2_Hardware, C6_Rf);
 
@@ -73,6 +73,8 @@ const H2_Hardware = struct {
     // ESP-IDF v6.1.1 esp_phy/src/phy_init_esp32hxx.c:esp_phy_enable.
     // The MAC lease holds the BT BB/APB gates required during calibration.
     pub fn calibrate(_: H2_Hardware) error{HardwareFault}!void {
+        if (comptime rng.sar_option_enabled()) rng.hold_rf(.h2_ieee802154);
+        errdefer if (comptime rng.sar_option_enabled()) rng.release_rf(.h2_ieee802154);
         if (h2_phy.register_chipv7_phy(null, null, .full) != 0)
             return error.HardwareFault;
     }
@@ -82,6 +84,7 @@ const H2_Hardware = struct {
     }
 
     pub fn wake(_: H2_Hardware) void {
+        if (comptime rng.sar_option_enabled()) rng.hold_rf(.h2_ieee802154);
         phy_wakeup_init();
     }
 
@@ -104,8 +107,11 @@ const H2_Hardware = struct {
         // esp_phy/src/phy_init_esp32hxx.c:esp_phy_disable for the linked v5.5.1 PHY.
         phy_close_rf();
         phy_xpd_tsens();
+        if (comptime rng.sar_option_enabled()) rng.release_rf(.h2_ieee802154);
     }
 };
+
+const rng = @import("../../rng.zig");
 
 const h2_min_power = -24;
 const max_power = 20;

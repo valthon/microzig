@@ -2,6 +2,8 @@
 //! PAN fields follow IEEE 802.15.4-2020 §7.2.1 and the version 2 PAN table.
 const std = @import("std");
 const Radio = @import("drivers").base.IEEE802154_Radio;
+const enhanced = @import("portable_enhanced.zig").enabled;
+pub const max_ack_frame_len = 62;
 
 pub const Header = struct {
     kind: u3,
@@ -12,6 +14,8 @@ pub const Header = struct {
     destination_pan: ?u16,
     source_pan: ?u16,
     security: bool,
+    security_level: u3,
+    key_index: ?u8,
     ack: bool,
     pending: bool,
     request: enum { no, possible, known },
@@ -78,6 +82,8 @@ fn read(bytes: []const u8) error{ Truncated, Malformed }!Header {
     const source = try cursor.take(lengths[src]);
 
     var encrypted = false;
+    var security_level: u3 = 0;
+    var key_index: ?u8 = null;
     if (secured) {
         const security = (try cursor.take(1))[0];
         const mic = [4]usize{ 0, 4, 8, 16 };
@@ -85,14 +91,18 @@ fn read(bytes: []const u8) error{ Truncated, Malformed }!Header {
         encrypted = security & 4 != 0;
         if (encrypted and kind == 0 and version < 2) return error.Malformed;
         if (security & 0xe0 != 0 or security & 7 == 0) return error.Malformed;
-        _ = try cursor.take(4 + key_id[security >> 3 & 3]);
+        security_level = @truncate(security);
+        const aux_tail = try cursor.take(4 + key_id[security >> 3 & 3]);
+        if (aux_tail.len == 5) key_index = aux_tail[4];
         const tail = mic[security & 3];
         if (cursor.rest.len < tail) return error.Truncated;
         cursor.rest = cursor.rest[0 .. cursor.rest.len - tail];
     }
     if (ie) {
         var payload_ies = false;
+        var saw_ie = false;
         while (true) {
+            if (enhanced and saw_ie and cursor.rest.len == 0) break;
             const descriptor = le16(try cursor.take(2));
             if (descriptor & 0x8000 != 0) return error.Malformed;
             const id = descriptor >> 7;
@@ -103,6 +113,7 @@ fn read(bytes: []const u8) error{ Truncated, Malformed }!Header {
                 break;
             }
             _ = try cursor.take(length);
+            saw_ie = true;
         }
         while (payload_ies) {
             const descriptor = le16(try cursor.take(2));
@@ -124,6 +135,8 @@ fn read(bytes: []const u8) error{ Truncated, Malformed }!Header {
         .destination_pan = destination_pan,
         .source_pan = source_pan,
         .security = secured,
+        .security_level = security_level,
+        .key_index = key_index,
         .ack = control & 0x20 != 0,
         .pending = control & 0x10 != 0,
         .request = if (kind != 3) .no else if (cursor.rest.len == 0)
@@ -137,11 +150,18 @@ fn read(bytes: []const u8) error{ Truncated, Malformed }!Header {
     };
 }
 
+pub const AckSecurity = struct { key_index: u8, counter: u32 };
+
 pub const Settings = struct {
+    ack_security: ?AckSecurity = null,
+    // Expected header IE octets excluding HT2. The air fixtures supply
+    // independently chosen IE values to compare against the driver.
+    ack_ies: []const u8 = &.{},
     pan: u16 = 0xffff,
     short: u16 = 0xffff,
     extended: [8]u8 = @splat(0),
     coordinator: bool = false,
+    accept_unaddressed: bool = false,
     promiscuous: bool = false,
     idle: bool = true,
     power: i8 = 0,
@@ -153,7 +173,10 @@ pub const Settings = struct {
         if (frame.kind == 2) return false;
         if (frame.kind == 0 and frame.version < 2)
             return frame.destination.len == 0 and frame.source_pan != null and
-                (self.pan == 0xffff or frame.source_pan == self.pan);
+                (self.pan == 0xffff or frame.source_pan == self.pan or self.accept_unaddressed);
+        if (self.accept_unaddressed and (frame.destination.len == 0 or frame.kind == 0))
+            return frame.destination_pan == null or frame.destination_pan == self.pan or
+                frame.destination_pan == 0xffff or (frame.kind == 0 and self.pan == 0xffff);
         if (frame.destination.len == 0) {
             const pan = frame.source_pan orelse frame.destination_pan;
             return (frame.kind == 0 and self.pan == 0xffff) or
@@ -180,20 +203,31 @@ pub const Settings = struct {
 };
 
 pub const Ack = struct {
-    bytes: [12]u8 = @splat(0),
+    bytes: [max_ack_frame_len]u8 = @splat(0),
     len: u8 = 0,
     pending: bool = false,
     autonomous: bool,
 };
 
-pub const Reception = struct { accepted: bool = false, ack: ?Ack = null };
+pub const Reception = struct {
+    accepted: bool = false,
+    ack: ?Ack = null,
+    // The radio has an enhanced ACK obligation, but no suitable key or MIC.
+    withhold: bool = false,
+};
 
 pub fn receive(settings: *const Settings, bytes: []const u8, crc_good: bool) Reception {
     if (!crc_good or bytes.len > Radio.max_frame_len) return .{};
     if (settings.promiscuous) return .{ .accepted = true };
     const frame = decode(bytes) orelse return .{};
     if (!settings.accepts(frame)) return .{};
-    if (!frame.can_ack() or (frame.version == 2 and frame.security)) return .{ .accepted = true };
+    if (!frame.can_ack()) return .{ .accepted = true };
+    const needs_security = frame.version == 2 and frame.security;
+    const security = if (needs_security) settings.ack_security else null;
+    if (needs_security and !enhanced) return .{ .accepted = true };
+    if (needs_security and (security == null or security.?.key_index != frame.key_index or
+        security.?.counter == 0xffffffff or frame.security_level & 3 == 0))
+        return .{ .accepted = true, .withhold = true };
     const pending = settings.pending(frame);
     var ack = Ack{ .pending = pending, .autonomous = frame.version < 2 };
     ack.bytes[0] = if (pending) 0x12 else 2;
@@ -212,6 +246,21 @@ pub fn receive(settings: *const Settings, bytes: []const u8, crc_good: bool) Rec
         @memcpy(ack.bytes[ack.len..][0..frame.source.len], frame.source);
         ack.len += @intCast(frame.source.len);
     }
+    if (security) |seal| {
+        ack.bytes[0] |= 8;
+        ack.bytes[ack.len] = 8 | @as(u8, frame.security_level);
+        std.mem.writeInt(u32, ack.bytes[ack.len + 1 ..][0..4], seal.counter, .little);
+        ack.bytes[ack.len + 5] = seal.key_index;
+        ack.len += 6;
+    }
+    if (!ack.autonomous and settings.ack_ies.len != 0) {
+        ack.bytes[1] |= 2;
+        @memcpy(ack.bytes[ack.len..][0..settings.ack_ies.len], settings.ack_ies);
+        ack.len += @intCast(settings.ack_ies.len);
+        ack.bytes[ack.len..][0..2].* = .{ 0x80, 0x3f };
+        ack.len += 2;
+    }
+    if (security != null) ack.len += (@as([4]u8, .{ 0, 4, 8, 16 }))[frame.security_level & 3];
     return .{ .accepted = true, .ack = ack };
 }
 
@@ -239,7 +288,7 @@ test "reference frame resolves local broadcast PAN and builds an addressed enhan
     const legacy = receive(&settings, &.{ 0x21, 0x08, 9, 0xff, 0xff, 1, 0 }, true);
     try std.testing.expect(legacy.ack.?.autonomous);
     try std.testing.expectEqualSlices(u8, &.{ 2, 0, 9 }, legacy.ack.?.bytes[0..3]);
-    const enhanced = receive(&settings, &.{ 0x61, 0xa9, 0x34, 0x12, 1, 0, 2, 0 }, true);
-    try std.testing.expect(!enhanced.ack.?.autonomous);
-    try std.testing.expectEqualSlices(u8, &.{ 2, 0x29, 0x34, 0x12, 2, 0 }, enhanced.ack.?.bytes[0..6]);
+    const reply = receive(&settings, &.{ 0x61, 0xa9, 0x34, 0x12, 1, 0, 2, 0 }, true);
+    try std.testing.expect(!reply.ack.?.autonomous);
+    try std.testing.expectEqualSlices(u8, &.{ 2, 0x29, 0x34, 0x12, 2, 0 }, reply.ack.?.bytes[0..6]);
 }

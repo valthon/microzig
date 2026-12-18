@@ -95,7 +95,7 @@ test "wire/ack_identity_and_deadline" {
 test "wire/secured_and_ie" {
     const enhanced_request = [_]u8{ 0x21, 0x28, 7, 0x34, 0x12, 1, 0 };
     const secured = [_]u8{ 0x29, 0x28, 7, 0x34, 0x12, 1, 0, 1, 0, 0, 0, 0, 0x11, 0x22, 0x33, 0x44 };
-    try equal(frame.Reception{ .deliver = true }, frame.receive(filter, &secured, true));
+    try equal(frame.Reception{ .deliver = true, .ack = if (@import("../portable_enhanced.zig").enabled) .enhanced else .none }, frame.receive(filter, &secured, true));
     try expect(!frame.receive(filter, secured[0 .. secured.len - 1], true).deliver);
     try expect(frame.match_ack(&enhanced_request, &.{ 0x02, 0x22, 7, 0x80, 0x3f }, true));
     try expect(frame.match_ack(&enhanced_request, &.{ 0x02, 0x22, 7, 0, 0x3f, 0, 0xf8 }, true));
@@ -146,4 +146,40 @@ test "wire/ack_eligibility rejects unassigned, broadcast and beacon requests" {
     with_extended.extended = extended[5..13].*;
     try frame.validate_tx(&extended);
     try equal(frame.Ack.legacy, frame.receive(with_extended, &extended, true).ack);
+}
+
+test "step 2 enhanced address filter ignores source PAN for destinationless data and commands" {
+    if (!@import("../portable_enhanced.zig").enabled) return error.SkipZigTest;
+    const reference = @import("../reference_frame.zig");
+    for ([_]u8{ 1, 3 }) |kind| {
+        for ([_]u16{ 0x1234, 0x5678, 0xffff }) |pan| {
+            for ([_]bool{ false, true }) |accept| {
+                const config: frame.Filter = .{
+                    .pan = 0x1234,
+                    .coordinator = true,
+                    .accept_unaddressed = accept,
+                };
+                const bytes = [_]u8{ kind | 0x20, 0xa0, 7, @truncate(pan), @truncate(pan >> 8), 1, 0, 4 };
+                const result = frame.receive(config, &bytes, true);
+                const model = reference.receive(&.{
+                    .pan = config.pan,
+                    .coordinator = config.coordinator,
+                    .accept_unaddressed = accept,
+                }, &bytes, true);
+                try equal(model.accepted, result.deliver);
+                try equal(model.ack == null, result.ack == .none);
+                try equal(accept or pan == config.pan, result.deliver);
+                try equal(frame.Ack.none, result.ack);
+            }
+        }
+    }
+}
+
+test "round 5 implicit IE end permits secured CSL through TX RX and ACK correlation" {
+    if (!@import("../portable_enhanced.zig").enabled) return error.SkipZigTest;
+    const secured_csl = [_]u8{ 0x69, 0xaa, 9, 0x34, 0x12, 1, 0, 2, 0, 0x0d, 0, 0, 0, 0, 1, 4, 0x0d, 5, 0, 8, 0, 0x80, 0x3f, 0, 0 };
+    try frame.validate_tx(&secured_csl);
+    try equal(.enhanced, frame.receive(.{ .pan = 0x1234, .short = 1 }, &secured_csl, true).ack);
+    try expect(frame.match_ack(&secured_csl, &.{ 2, 0x20, 9 }, true));
+    try std.testing.expectError(error.InvalidFrame, frame.validate_tx(secured_csl[0 .. secured_csl.len - 3]));
 }
