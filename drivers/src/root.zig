@@ -229,7 +229,13 @@ pub const kv_store = @import("kv_store.zig");
 
 pub const DateTime = @import("base/DateTime.zig");
 
+pub const imu = struct {
+    pub const Mount = @import("imu/mount.zig").Mount;
+    pub const TimeSync = @import("imu/time_sync.zig").TimeSync;
+};
+
 pub const base = struct {
+    pub const IMU = @import("base/IMU.zig");
     pub const DatagramDevice = @import("base/DatagramDevice.zig");
     pub const StreamDevice = @import("base/StreamDevice.zig");
     pub const Digital_IO = @import("base/Digital_IO.zig");
@@ -244,6 +250,9 @@ pub const base = struct {
 };
 
 test {
+    _ = base.IMU;
+    _ = imu.Mount;
+    _ = imu.TimeSync;
     _ = display.sh1106;
     _ = display.ssd1306;
     _ = display.st77xx;
