@@ -34,6 +34,12 @@ pub fn build(b: *std.Build) void {
     }) });
     test_step.dependOn(&b.addRunArtifact(coex_checks).step);
 
+    const imu_tests = b.addTest(.{ .root_module = b.createModule(.{
+        .root_source_file = b.path("../../../drivers/src/base/IMU.zig"),
+        .target = b.graph.host,
+    }) });
+    test_step.dependOn(&b.addRunArtifact(imu_tests).step);
+
     const mz_dep = b.dependency("microzig", .{});
     const mb = MicroBuild.init(b, mz_dep) orelse return;
 
@@ -119,6 +125,7 @@ pub fn build(b: *std.Build) void {
         // UF2 images for the flash behind the board's SoftDevice S140 v7, at 0x27000.
         .{ .target = xiao_nrf52840_sense, .name = "xiao_nrf52840_sense_blinky", .file = "src/blinky.zig" },
         .{ .target = xiao_nrf52840_sense, .name = "xiao_nrf52840_sense_usb_cdc", .file = "src/usb_cdc.zig" },
+        .{ .target = xiao_nrf52840_sense, .name = "xiao_nrf52840_sense_imu_stream", .file = "src/imu_stream.zig" },
         .{ .target = xiao_nrf52840_sense, .name = "xiao_nrf52840_sense_probe", .file = "src/xiao_probe.zig" },
         // Bench probe for the EP0 task / SETUP race; run with scripts/usb/usbd_ep0_probe.py.
         .{ .target = xiao_nrf52840_sense, .name = "xiao_nrf52840_sense_usbd_ep0_probe", .file = "src/usbd_ep0_probe.zig" },
@@ -198,10 +205,20 @@ pub fn build(b: *std.Build) void {
             }));
         }
 
-        fw.exe.root_module.addImport("cdc_console", b.createModule(.{
+        const cdc_console = b.createModule(.{
             .root_source_file = b.path("src/cdc_console.zig"),
             .imports = &.{.{ .name = "microzig", .module = fw.core_mod }},
-        }));
+        });
+        fw.exe.root_module.addImport("cdc_console", cdc_console);
+        if (std.mem.eql(u8, example.file, "src/selftest/sense.zig")) {
+            fw.exe.root_module.addImport("imu_stream", b.createModule(.{
+                .root_source_file = b.path("src/imu_stream.zig"),
+                .imports = &.{
+                    .{ .name = "microzig", .module = fw.core_mod },
+                    .{ .name = "cdc_console", .module = cdc_console },
+                },
+            }));
+        }
         if (std.mem.eql(u8, example.file, "src/selftest/p256.zig")) {
             // Keep MPSL off for the timing image. Zig assigns the originals to
             // the HAL module even with BLE disabled, so give their standalone

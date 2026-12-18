@@ -97,6 +97,11 @@ pub fn log(comptime fmt: []const u8, args: anytype) void {
 
 /// Appends the DONE line, then serves the report over USB CDC forever.
 pub fn finish(suite: []const u8) noreturn {
+    finish_with_rerun(suite, null);
+}
+
+/// Bring up USB after the report is complete, recording each startup stage.
+pub fn finish_with_rerun(suite: []const u8, comptime rerun: ?fn () anyerror!void) noreturn {
     mark(3);
     append_done(suite);
     mark(4);
@@ -107,7 +112,7 @@ pub fn finish(suite: []const u8) noreturn {
     else
         .init();
     mark(6);
-    serve(true, null, null, {});
+    serve(suite, true, null, rerun, {});
 }
 
 /// Stream live test output over CDC. The stream supplies one nonblocking
@@ -118,7 +123,7 @@ pub fn serve_stream(stream: anytype) noreturn {
     mark(5);
     usb_device = .init();
     mark(6);
-    serve(true, null, null, stream);
+    serve("", true, null, null, stream);
 }
 
 pub fn finish_started(
@@ -127,7 +132,7 @@ pub fn finish_started(
     comptime rerun: fn () anyerror!void,
 ) noreturn {
     append_done(suite);
-    serve(false, before_uf2, rerun, {});
+    serve(suite, false, before_uf2, rerun, {});
 }
 
 fn append_done(suite: []const u8) void {
@@ -135,6 +140,7 @@ fn append_done(suite: []const u8) void {
 }
 
 fn serve(
+    suite: []const u8,
     comptime mark_progress: bool,
     comptime before_uf2: ?fn () void,
     comptime rerun: ?fn () anyerror!void,
@@ -179,7 +185,7 @@ fn serve(
             const command = std.mem.trim(u8, line, " ");
             if (rerun) |hook| {
                 if (std.mem.eql(u8, command, "rerun")) hook() catch |err|
-                    log("KV reset rerun failed: {s}", .{@errorName(err)});
+                    log("SELFTEST {s} rerun failed: {s}", .{ suite, @errorName(err) });
             }
             if (@hasDecl(board, "reboot_to_bootloader") and std.mem.eql(u8, command, "uf2")) {
                 if (before_uf2) |hook| hook();
