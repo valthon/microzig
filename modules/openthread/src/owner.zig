@@ -5,6 +5,8 @@ const std = @import("std");
 const Adapter = @import("radio.zig").Adapter;
 const ClockDevice = @import("microzig").drivers.base.ClockDevice;
 
+pub const is_rcp = options.role == .rcp;
+
 pub const Entropy = *const fn (buffer: []u8) error{EntropyUnavailable}!void;
 pub const Aes = *const fn (key: *const [16]u8, input: *const [16]u8, output: *[16]u8) anyerror!void;
 pub const SarEntropy = *const fn (on: bool) bool;
@@ -22,8 +24,8 @@ pub const Owner = struct {
     radio: *Adapter,
     clock: ClockDevice,
     entropy: Entropy,
-    aes: ?Aes,
-    settings: Settings,
+    aes: if (is_rcp) Aes else ?Aes,
+    settings: if (is_rcp) void else Settings,
     instance: ?*c.otInstance = null,
     next: ?*Owner = null,
     slot: u3 = 0,

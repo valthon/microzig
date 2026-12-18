@@ -88,7 +88,10 @@ pub const Runtime = struct {
     line_coding: LineCoding align(4),
     /// DTR from the host's last SET_CONTROL_LINE_STATE (CDC PSTN 1.2, §6.3.12, wValue D0).
     /// Serial programs usually set it when they open the port and clear it when they close it.
+    /// Starts low when configured.
     dtr: bool,
+    dtr_drop_count: u32,
+    saved_dtr_drop_count: ?*u32,
     notifi_ready: std.atomic.Value(bool),
 
     rx_data: []u8,
@@ -103,6 +106,16 @@ pub const Runtime = struct {
     /// (USB 2.0, 5.8.3). Foreground writes can cancel this when more data is queued;
     /// the completion handler claims it before submitting the terminating ZLP.
     tx_zlp_pending: std.atomic.Value(bool),
+
+    /// Wrapping count of high-to-low DTR requests over this controller's lifetime.
+    pub fn dtr_drops(self: *const Runtime) u32 {
+        return self.dtr_drop_count;
+    }
+
+    /// No buffered bytes, USB IN packet or terminating ZLP are outstanding.
+    pub fn tx_idle(self: *const Runtime) bool {
+        return self.tx_end == 0 and self.tx_ready.load(.seq_cst);
+    }
 
     pub fn available(self: *@This()) usb.types.PacketLength {
         return self.rx_end - self.rx_seek;
@@ -125,6 +138,13 @@ pub const Runtime = struct {
         }
 
         return len;
+    }
+
+    /// Drop unread bytes and the OUT packet already waiting at the endpoint.
+    pub fn discard_rx(self: *@This()) void {
+        self.rx_seek = self.rx_end;
+        _ = self.read(&.{});
+        self.rx_seek = self.rx_end;
     }
 
     pub fn write(self: *@This(), data: []const u8) usize {
@@ -187,6 +207,8 @@ pub const Runtime = struct {
             .descriptor = descriptor,
             .line_coding = .init,
             .dtr = false,
+            .dtr_drop_count = 0,
+            .saved_dtr_drop_count = null,
             .notifi_ready = .init(true),
 
             // `init` provides a data buffer, which we split in half for rx and tx data.
@@ -201,6 +223,16 @@ pub const Runtime = struct {
             .tx_zlp_pending = .init(false),
         };
         device.ep_listen(descriptor.ep_out.endpoint.num, @intCast(self.rx_data.len));
+    }
+
+    pub fn initial_alloc(comptime Alloc: type) Alloc {
+        return .{ .dtr_drops = 0, .buffers = undefined };
+    }
+
+    pub fn init_with_alloc(self: *Runtime, driver: Driver, descriptor: *const Descriptor, device: *usb.DeviceInterface, alloc: anytype) void {
+        self.init(driver, descriptor, device, &alloc.buffers);
+        self.saved_dtr_drop_count = &alloc.dtr_drops;
+        self.dtr_drop_count = alloc.dtr_drops;
     }
 
     // These field names are matched (at comptime) to the field names in the descriptor returned from
@@ -221,7 +253,12 @@ pub const Runtime = struct {
             .SetLineCoding => if (setup.length.native() == class_data_len) usb.ack else usb.nak,
             .GetLineCoding => std.mem.asBytes(&self.line_coding),
             .SetControlLineState => blk: {
-                self.dtr = setup.value.native() & 1 != 0;
+                const level = setup.value.native() & 1 != 0;
+                if (self.dtr and !level) {
+                    self.dtr_drop_count +%= 1;
+                    if (self.saved_dtr_drop_count) |count| count.* = self.dtr_drop_count;
+                }
+                self.dtr = level;
                 break :blk usb.ack;
             },
             .SendBreak => usb.ack,
@@ -291,7 +328,10 @@ pub fn driver_info(
     const itf_data = alloc.next_itf();
     return .{
         .Runtime = Runtime,
-        .Alloc = [2 * device_capabilities.max_packet_size]u8,
+        .Alloc = struct {
+            dtr_drops: u32,
+            buffers: [2 * device_capabilities.max_packet_size]u8,
+        },
         .descriptor = .{
             .itf_assoc = .{
                 .first_interface = itf_notifi,
@@ -372,6 +412,8 @@ test "GET_LINE_CODING replies with the 7-byte line coding structure" {
 test "SET_CONTROL_LINE_STATE records DTR from wValue bit 0" {
     var cdc: Runtime = undefined;
     cdc.dtr = false;
+    cdc.dtr_drop_count = 0;
+    cdc.saved_dtr_drop_count = null;
     var setup: usb.types.SetupPacket = .{
         .request_type = .{ .recipient = .interface, .type = .class, .direction = .out },
         .request = @backingInt(ManagementRequestType.SetControlLineState),
@@ -398,6 +440,7 @@ const TestDevice = struct {
     received: [2048]u8 = undefined,
     received_len: usize = 0,
     delivered_len: usize = 0,
+    out: []const u8 = &.{},
 
     const vtable: usb.DeviceInterface.VTable = .{
         .ep_writev = ep_writev,
@@ -422,8 +465,12 @@ const TestDevice = struct {
         return @intCast(len);
     }
 
-    fn ep_readv(_: *usb.DeviceInterface, _: usb.types.Endpoint.Num, _: []const []u8) usb.types.PacketLength {
-        return 0;
+    fn ep_readv(itf: *usb.DeviceInterface, _: usb.types.Endpoint.Num, data: []const []u8) usb.types.PacketLength {
+        const self: *TestDevice = @fieldParentPtr("interface", itf);
+        const len = self.out.len;
+        @memcpy(data[0][0..len], self.out);
+        self.out = &.{};
+        return @intCast(len);
     }
     fn ep_listen(_: *usb.DeviceInterface, _: usb.types.Endpoint.Num, _: usb.types.PacketLength) void {}
     fn ep_open(_: *usb.DeviceInterface, _: *const usb.descriptor.Endpoint) void {}
@@ -447,6 +494,67 @@ fn test_descriptor(comptime packet_size: usb.types.PacketLength) Descriptor {
         var alloc: usb.DescriptorAllocator = .init(false, &.{});
         break :blk (Driver{}).driver_info(.{ .max_packet_size0 = 64, .max_packet_size = packet_size }, &alloc).descriptor;
     };
+}
+
+test "CDC reports DTR level and counts drops between reads" {
+    const desc = test_descriptor(64);
+    var storage: [128]u8 = undefined;
+    var dev: TestDevice = .{ .max_packet_size = 64 };
+    var cdc: CDC = undefined;
+    cdc.init(.{}, &desc, &dev.interface, &storage);
+    try std.testing.expect(!cdc.dtr);
+    try std.testing.expectEqual(0, cdc.dtr_drops());
+
+    var setup: usb.types.SetupPacket = .{
+        .request_type = .{ .recipient = .interface, .type = .class, .direction = .out },
+        .request = @backingInt(ManagementRequestType.SetControlLineState),
+        .index = .from(0),
+        .length = .from(0),
+        .value = .from(1),
+    };
+    try std.testing.expectEqual(usb.ack, cdc.class_request(&setup));
+    try std.testing.expect(cdc.dtr);
+    try std.testing.expectEqual(0, cdc.dtr_drops());
+
+    // RTS alone drops DTR. Repeated low requests do not count again.
+    for ([_]u16{ 2, 0, 3 }) |value| {
+        setup.value = .from(value);
+        try std.testing.expectEqual(usb.ack, cdc.class_request(&setup));
+    }
+    try std.testing.expect(cdc.dtr);
+    try std.testing.expectEqual(1, cdc.dtr_drops());
+    try std.testing.expectEqual(1, cdc.dtr_drops());
+
+    cdc.dtr_drop_count = std.math.maxInt(u32);
+    setup.value = .from(0);
+    try std.testing.expectEqual(usb.ack, cdc.class_request(&setup));
+    try std.testing.expect(!cdc.dtr);
+    try std.testing.expectEqual(0, cdc.dtr_drops());
+}
+
+test "CDC discard drops the unread buffer and pending OUT packet" {
+    const desc = test_descriptor(64);
+    var storage: [128]u8 = undefined;
+    var dev: TestDevice = .{ .max_packet_size = 64, .out = "old buffer" };
+    var cdc: CDC = undefined;
+    cdc.init(.{}, &desc, &dev.interface, &storage);
+
+    const ep = desc.ep_out.endpoint.num;
+    var bytes: [16]u8 = undefined;
+    cdc.on_rx(ep);
+    try std.testing.expectEqual(0, cdc.read(&bytes));
+    try std.testing.expectEqual(1, cdc.read(bytes[0..1]));
+    dev.out = "pending";
+    cdc.on_rx(ep);
+    cdc.discard_rx();
+    try std.testing.expectEqual(0, cdc.available());
+    try std.testing.expectEqual(0, cdc.read(&bytes));
+
+    dev.out = "new session";
+    cdc.on_rx(ep);
+    try std.testing.expectEqual(0, cdc.read(&bytes));
+    const len = cdc.read(&bytes);
+    try std.testing.expectEqualStrings("new session", bytes[0..len]);
 }
 
 test "full CDC packets terminate with a ZLP before making the endpoint writable" {

@@ -382,9 +382,21 @@ pub fn build(b: *std.Build) void {
     const unit_tests_run = b.addRunArtifact(unit_tests);
     const test_step = b.step("test", "Run platform agnostic unit tests");
     test_step.dependOn(&unit_tests_run.step);
-    add_radio_tests(b, test_step, optimize);
+    const test_spinel = b.option(bool, "test-spinel", "Configure the host fixtures that depend on OpenThread") orelse false;
+    const spinel_step = if (test_spinel) b.step("test-spinel", "Run Nordic host Spinel fixtures") else null;
+    add_radio_tests(b, test_step, optimize, spinel_step);
 
     if (b.pkg_hash.len == 0) {
+        // Zig configures package graphs before selecting steps. Resolve
+        // OpenThread in a child build only when the host test step runs.
+        if (!test_spinel) {
+            const spinel = b.addSystemCommand(&.{
+                b.graph.zig_exe,                                "build", "test-spinel", "-Dtest-spinel=true",
+                b.fmt("-Doptimize={s}", .{@tagName(optimize)}),
+            });
+            spinel.setCwd(b.path(""));
+            test_step.dependOn(&spinel.step);
+        }
         add_ble_host_tests(b, test_step, optimize);
         const bindings_test = b.step("test-ble-bindings", "Check the translated nRF52840 BLE bindings");
         // Zig selects steps after configuring the build graph. An explicit option
@@ -571,7 +583,7 @@ fn add_ble_bindings_test(b: *std.Build, test_step: *std.Build.Step) void {
     test_step.dependOn(&tests.step);
 }
 
-fn add_radio_tests(b: *std.Build, test_step: *std.Build.Step, optimize: std.builtin.OptimizeMode) void {
+fn add_radio_tests(b: *std.Build, test_step: *std.Build.Step, optimize: std.builtin.OptimizeMode, spinel_step: ?*std.Build.Step) void {
     const nrfx = b.dependencyLazy("nrfx", .{}) catch return;
     const regz = b.dependencyLazy("regz", .{ .optimize = .safe }) catch return;
     const generate = b.addRunArtifact(regz.artifact("regz"));
@@ -583,6 +595,10 @@ fn add_radio_tests(b: *std.Build, test_step: *std.Build.Step, optimize: std.buil
     }
     generate.addFileArg2(nrfx.path("bsp/stable/mdk/nrf52/nrf52840/nrf52840.svd"), .{});
 
+    const receive_contract = b.createModule(.{
+        .root_source_file = b.path("../../../modules/openthread/test/receive_contract.zig"),
+        .target = b.graph.host,
+    });
     const radio_drivers = b.createModule(.{
         .root_source_file = b.path("../../../drivers/src/root.zig"),
         .target = b.graph.host,
@@ -622,20 +638,52 @@ fn add_radio_tests(b: *std.Build, test_step: *std.Build.Step, optimize: std.buil
         core.addImport("registers", fixture_registers);
         fixture_registers.addImport("microzig", core);
         core.addImport("microzig", core);
+        const fixture = b.createModule(.{
+            .root_source_file = b.path("src/hal/radio/ieee802154.zig"),
+            .target = b.graph.host,
+            .optimize = optimize,
+            .imports = &.{
+                .{ .name = "microzig", .module = core },
+                .{ .name = "receive_contract", .module = receive_contract },
+                .{ .name = "nrf_sdc", .module = bindings },
+            },
+        });
         const tests = b.addTest(.{
-            .root_module = b.createModule(.{
-                .root_source_file = b.path("src/hal/radio/ieee802154.zig"),
-                .target = b.graph.host,
-                .optimize = optimize,
-                .imports = &.{
-                    .{ .name = "microzig", .module = core },
-                    .{ .name = "nrf_sdc", .module = bindings },
-                },
-            }),
+            .root_module = fixture,
             .filters = if (coex) &.{ "coex driver:", "enhanced coex:" } else &.{},
         });
         const run = b.addRunArtifact(tests);
         if (coex) run.stdio = .inherit;
         test_step.dependOn(&run.step);
+        if (profile.enhanced) if (spinel_step) |step| {
+            const ot_dep = b.dependencyLazy("openthread", .{
+                .role = .rcp,
+                .target = b.graph.host,
+                .optimize = optimize,
+                .test_profile = @as(u8, if (coex) 2 else 1),
+            }) catch return;
+            const ot = ot_dep.module("openthread");
+            ot.addImport("microzig", core);
+            const uart_fixture = b.createModule(.{
+                .root_source_file = b.path("../../../examples/nordic/nrf5x/src/openthread_rcp_uart.zig"),
+                .target = b.graph.host,
+            });
+            const contract_test = b.addTest(.{
+                .root_module = b.createModule(.{
+                    .root_source_file = ot_dep.path("test/rcp_tests.zig"),
+                    .target = b.graph.host,
+                    .optimize = optimize,
+                    .imports = &.{
+                        .{ .name = "openthread", .module = ot },
+                        .{ .name = "microzig", .module = core },
+                        .{ .name = "nordic_fixture", .module = fixture },
+                        .{ .name = "uart_fixture", .module = uart_fixture },
+                        .{ .name = "receive_contract", .module = receive_contract },
+                    },
+                }),
+                .filters = &.{"Nordic Spinel fault and session traces"},
+            });
+            step.dependOn(&b.addRunArtifact(contract_test).step);
+        };
     }
 }

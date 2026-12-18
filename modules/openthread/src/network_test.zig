@@ -574,6 +574,37 @@ test "active scan queues a beacon before the application next calls process" {
     try network.audit();
 }
 
+test "node active scan dwells on the scan channel after exhausting hardware CCA" {
+    var devices: [1]Device = undefined;
+    var network: Network = undefined;
+    network.init(&devices, 15);
+    defer network.deinit();
+    const scanner = &devices[0];
+    try scanner.boot();
+    try scanner.ipv6();
+    try network.run(1000);
+    const old_channel = 15;
+    const scan_channel = 18;
+    try scanner.radio.radio().receive(old_channel);
+
+    // Set CCA to the simulator's noise floor to exhaust every assessment.
+    try scanner.radio.radio().set_cca_threshold(-105);
+    var scan: Scan = .{ .pan = 0x1234 };
+    {
+        const scope = scanner.node.enter();
+        defer scope.leave();
+        c.otLinkSetMaxFrameRetriesDirect(scanner.node.instance, 0);
+        try ok(abi.otLinkActiveScan(scanner.node.instance, @as(u32, 1) << scan_channel, 100, Scan.callback, &scan));
+    }
+    try network.run(45_000);
+    try std.testing.expect(!scan.done);
+    try std.testing.expectEqual(null, scanner.radio.tx);
+    try std.testing.expectEqual(@as(usize, 0), network.medium.frames().len);
+    try std.testing.expectEqual(@as(?u8, scan_channel), scanner.radio.tuned_channel());
+    try network.run(150_000);
+    try std.testing.expect(scan.done);
+}
+
 test "late process and an in-flight radio fault leave a working link" {
     var devices: [2]Device = undefined;
     var network: Network = undefined;

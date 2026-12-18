@@ -4,7 +4,7 @@
     .version = "0.0.0",
     .dependencies = .{
         .example_support = .{ .path = "../../shared" },
-        .openthread = .{ .path = "../../../modules/openthread" },
+        .openthread = .{ .path = "../../../modules/openthread", .lazy = true },
         .microzig = .{ .path = "../../.." },
     },
 
@@ -13,5 +13,6 @@
         "build.zig",
         "build.zig.zon",
         "src",
+        "test_no_openthread.sh",
     },
 }

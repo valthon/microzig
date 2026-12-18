@@ -218,11 +218,19 @@ Hardware handles SET_ADDRESS and its status (nRF52840 PS v1.1 §6.35.9, as cited
 
 | Class | OUT and IN readiness | Interface requests |
 | --- | --- | --- |
-| `core/src/core/usb/drivers/CDC.zig:Runtime` | Init listens and starts IN ready. A terminating ZLP holds IN busy until completion. | SET_LINE_CODING requires seven bytes at SETUP and validates the delivered length in `class_data`. |
+| `core/src/core/usb/drivers/CDC.zig:Runtime` | Init listens and starts IN ready. A terminating ZLP holds IN busy until completion. | SET_LINE_CODING requires seven bytes at SETUP and validates the delivered length in `class_data`. SET_CONTROL_LINE_STATE records DTR from bit 0 of wValue. |
 | `core/src/core/usb/drivers/HID.zig:Runtime` | Init listens and starts IN ready. The driver reads at device packet capacity, rearms OUT after each read and publishes only complete reports of the advertised wire length. | Serves HID and report descriptors and accepts SET_REPORT(Output). Control output reaches `receive_report` on HALs with `control_out_data`. |
 | `core/src/core/usb/drivers/HID.zig:Runtime.send_report` | A refused nonempty write leaves IN ready. An accepted packet holds IN busy through completion, and `send_report` succeeds only when all report bytes were queued. | |
 | `core/src/core/usb/drivers/EchoExample.zig:Runtime` | Init listens and starts IN ready. The OUT handler reads into the allocated packet buffer and rearms at the advertised packet size. It echoes when IN is ready. | Accepts interface requests without a data hook. |
 | `port/raspberrypi/rp2xxx/src/hal/usb.zig:ResetDriver` | Interface only. | Request 0x01 enters BOOTSEL with the selected activity GPIO and interface disable mask (RP2040 datasheet §2.8.3.1.5, RP2350 datasheet §5.4.8.24). A class/interface OUT request 0x02 with no data arms an EP0 IN status packet. The vendor/interface form is also accepted for compatibility. Completing the status packet triggers the normal flash boot path (RP2040 datasheet §2.8.1.1–2.8.1.2 and §4.7 WATCHDOG CTRL, RP2350 datasheet §5.4.8.24). |
+
+CDC starts each configuration with DTR low. The `dtr` field holds the current level.
+`dtr_drops()` returns the controller-owned wrapping count of high-to-low requests, which
+survives configuration changes, bus reset and VBUS detach for the lifetime of the controller.
+The Nordic port's `get_configuration_generation()` tracks configuration replacement separately.
+Suspend and resume preserve the level and
+count. `tx_idle()` reports that no data packet, terminating ZLP or class-buffered bytes
+are outstanding.
 
 The top-level reset class works with every RP2xxx `Polled(config)` configuration, including
 wrapped device interfaces. `Polled.init` registers the single USBCTRL flash-reset hook. Pass

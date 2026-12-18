@@ -26,6 +26,10 @@ test "CDC IN survives wake timeout and completes after host resume" {
     try @import("hal/usbd.zig").testing.cdc_in_wake_timeout();
 }
 
+test "Nordic VBUS detach preserves the CDC DTR drop count" {
+    try usbd.testing.dtr_across_detach();
+}
+
 test "reselecting the active USB configuration invalidates the previous CDC lifetime" {
     try @import("hal/usbd.zig").testing.configuration_reselection();
 }

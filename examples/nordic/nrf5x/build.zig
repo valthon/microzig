@@ -9,6 +9,7 @@ pub fn build(b: *std.Build) void {
     const optimize = b.standardOptimizeOption(.{});
     const coex_154_only = b.option(bool, "coex-154-only", "Build the coexistence traffic workload with only IEEE 802.15.4") orelse false;
     const enhanced_selftest_ble = b.option(bool, "enhanced-selftest-ble", "Enable BLE in the enhanced 802.15.4 self-test") orelse false;
+    const rcp_uart = b.option(bool, "rcp-uart", "Use UARTE instead of USB CDC for the OpenThread RCP") orelse false;
     const maybe_example = b.option([]const u8, "example", "only build matching examples");
 
     const radio_interface = b.createModule(.{
@@ -22,6 +23,19 @@ pub fn build(b: *std.Build) void {
     }) });
     const test_step = b.step("test", "Run host tests, firmware compile-error checks and the application HAL compile test");
     test_step.dependOn(&b.addRunArtifact(selftest).step);
+    if (b.graph.host.result.os.tag == .linux) {
+        const offline = b.addSystemCommand(&.{"bash"});
+        offline.addFileArg(b.path("test_no_openthread.sh"));
+        offline.addArg(b.graph.zig_exe);
+        offline.setCwd(b.path(""));
+        test_step.dependOn(&offline.step);
+    }
+
+    const rcp_uart_tests = b.addTest(.{ .root_module = b.createModule(.{
+        .root_source_file = b.path("src/openthread_rcp_uart.zig"),
+        .target = b.graph.host,
+    }) });
+    test_step.dependOn(&b.addRunArtifact(rcp_uart_tests).step);
     const gate_tests = b.addTest(.{ .root_module = b.createModule(.{
         .root_source_file = b.path("src/selftest/ble_gate_window.zig"),
         .target = b.graph.host,
@@ -131,6 +145,7 @@ pub fn build(b: *std.Build) void {
         .{ .target = xiao_nrf52840_sense, .name = "xiao_nrf52840_sense_selftest_sense", .file = "src/selftest/sense.zig" },
         .{ .target = xiao_nrf52840_sense, .name = "xiao_nrf52840_sense_ieee802154_sniffer", .file = "src/ieee802154_sniffer.zig" },
         .{ .target = xiao_nrf52840_sense, .name = "xiao_nrf52840_sense_openthread_cli", .file = "src/openthread_cli.zig", .thread = true },
+        .{ .target = xiao_nrf52840_sense, .name = "xiao_nrf52840_sense_openthread_rcp", .file = "src/openthread_rcp.zig" },
         .{ .target = xiao_nrf52840_sense, .name = "xiao_nrf52840_sense_selftest_ieee802154", .file = "src/selftest/ieee802154.zig" },
         .{ .target = xiao_nrf52840_sense, .name = "xiao_nrf52840_sense_selftest_ieee802154_passive", .file = "src/selftest/ieee802154_passive.zig" },
         .{
@@ -152,6 +167,8 @@ pub fn build(b: *std.Build) void {
     };
 
     for (available_examples) |example| {
+        const is_rcp = std.mem.endsWith(u8, example.name, "openthread_rcp");
+        if (is_rcp and maybe_example == null and !rcp_uart) continue;
         const selected = if (maybe_example) |pattern| std.mem.containsAtLeast(u8, example.name, 1, pattern) else true;
         const check_link = example.with_ble and configure_link;
         if (!selected and !check_link) continue;
@@ -190,6 +207,17 @@ pub fn build(b: *std.Build) void {
                 .cli = true,
             }) catch return;
             fw.add_app_import("openthread", openthread.module("openthread"), .{ .depend_on_microzig = true });
+        }
+        if (is_rcp) {
+            const openthread = b.dependencyLazy("openthread", .{
+                .target = fw.exe.root_module.resolved_target.?,
+                .optimize = fw_optimize,
+                .role = .rcp,
+            }) catch return;
+            fw.add_app_import("openthread", openthread.module("openthread"), .{ .depend_on_microzig = true });
+            const options = b.addOptions();
+            options.addOption(bool, "uart", rcp_uart);
+            fw.exe.root_module.addOptions("rcp_options", options);
         }
         if (std.mem.endsWith(u8, example.name, "kv_store_reset")) {
             fw.exe.root_module.addImport("kv_store_reset_workload", b.createModule(.{

@@ -16,7 +16,7 @@ fn key_storage(context: *c.otCryptoContext) ?*[16]u8 {
 
 export fn otPlatCryptoAesInit(raw: ?*c.otCryptoContext) c.otError {
     const context = raw orelse return c.OT_ERROR_INVALID_ARGS;
-    if (owner.current().aes == null) return microzig_ot_aes_init(context);
+    if (!owner.is_rcp and owner.current().aes == null) return microzig_ot_aes_init(context);
     const key = key_storage(context) orelse return c.OT_ERROR_INVALID_ARGS;
     @memset(key, 0);
     return c.OT_ERROR_NONE;
@@ -27,7 +27,7 @@ export fn otPlatCryptoAesSetKey(raw: ?*c.otCryptoContext, input: ?*const c.otCry
     const key = input orelse return c.OT_ERROR_INVALID_ARGS;
     if (key.mKeyLength != 16 or key.mKey == null) return c.OT_ERROR_INVALID_ARGS;
     const bytes: *const [16]u8 = key.mKey[0..16];
-    if (owner.current().aes == null) return microzig_ot_aes_set_key(context, bytes);
+    if (!owner.is_rcp and owner.current().aes == null) return microzig_ot_aes_set_key(context, bytes);
     const storage = key_storage(context) orelse return c.OT_ERROR_INVALID_ARGS;
     storage.* = bytes.*;
     return c.OT_ERROR_NONE;
@@ -35,20 +35,20 @@ export fn otPlatCryptoAesSetKey(raw: ?*c.otCryptoContext, input: ?*const c.otCry
 
 export fn otPlatCryptoAesEncrypt(raw: ?*c.otCryptoContext, input: *const [16]u8, output: *[16]u8) c.otError {
     const context = raw orelse return c.OT_ERROR_INVALID_ARGS;
-    if (owner.current().aes) |encrypt| {
-        const key = key_storage(context) orelse return c.OT_ERROR_INVALID_ARGS;
-        const block = input.*;
-        encrypt(key, &block, output) catch {
-            std.crypto.core.aes.Aes128.initEnc(key.*).encrypt(output, &block);
-        };
-        return c.OT_ERROR_NONE;
-    }
-    return microzig_ot_aes_encrypt(context, input, output);
+    const aes = owner.current().aes;
+    const encrypt = if (owner.is_rcp) aes else aes orelse
+        return microzig_ot_aes_encrypt(context, input, output);
+    const key = key_storage(context) orelse return c.OT_ERROR_INVALID_ARGS;
+    const block = input.*;
+    encrypt(key, &block, output) catch {
+        std.crypto.core.aes.Aes128.initEnc(key.*).encrypt(output, &block);
+    };
+    return c.OT_ERROR_NONE;
 }
 
 export fn otPlatCryptoAesFree(raw: ?*c.otCryptoContext) c.otError {
     const context = raw orelse return c.OT_ERROR_INVALID_ARGS;
-    if (owner.current().aes == null) return microzig_ot_aes_free(context);
+    if (!owner.is_rcp and owner.current().aes == null) return microzig_ot_aes_free(context);
     const key = key_storage(context) orelse return c.OT_ERROR_INVALID_ARGS;
     std.crypto.secureZero(u8, key);
     return c.OT_ERROR_NONE;

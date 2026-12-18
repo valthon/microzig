@@ -1,6 +1,6 @@
 const std = @import("std");
 
-pub const Role = enum { ftd, mtd };
+pub const Role = enum { ftd, mtd, rcp };
 
 const Features = struct {
     sha256_block: bool = false,
@@ -13,6 +13,7 @@ const Features = struct {
 };
 
 pub fn build(b: *std.Build) void {
+    const fixture_profile = b.option(u8, "test_profile", "Isolate each Nordic host fixture module") orelse 0;
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
     const features: Features = .{
@@ -25,24 +26,28 @@ pub fn build(b: *std.Build) void {
         .max_children = b.option(u16, "max_children", "Children a router can hold (default: 10)") orelse 10,
     };
 
-    const upstream_result = b.dependencyLazy("openthread", .{});
-    const tls_result = b.dependencyLazy("mbedtls", .{});
-    const upstream = upstream_result catch return;
-    const tls = tls_result catch return;
-    const sources: Sources = .{
-        .upstream = upstream,
-        .tls = tls,
-        .core = source_list(b, upstream, "src/core/CMakeLists.txt", "COMMON_SOURCES", ".cpp"),
-        .cli = source_list(b, upstream, "src/cli/CMakeLists.txt", "COMMON_SOURCES", ".cpp"),
-        .crypto = source_list(b, tls, "library/CMakeLists.txt", "src_crypto", ".c"),
-        .dtls = source_list(b, tls, "library/CMakeLists.txt", "src_tls", ".c"),
-    };
-
+    const upstream = b.dependencyLazy("openthread", .{}) catch return;
     const module = b.addModule("openthread", .{
         .root_source_file = b.path("src/root.zig"),
         .target = target,
         .optimize = optimize,
     });
+    if (features.role == .rcp) {
+        if (features.multiple or features.cli or features.commissioner)
+            @panic("RCP supports one instance and has no CLI or commissioner");
+        configure_rcp(b, module, upstream, target, optimize);
+        if (fixture_profile != 0) module.addCMacro("OPENTHREAD_CONFIG_ASSERT_ENABLE", "1");
+        return;
+    }
+    const tls = b.dependencyLazy("mbedtls", .{}) catch return;
+    const sources: Sources = .{
+        .upstream = upstream,
+        .tls = tls,
+        .core = source_list(b, upstream, "src/core/CMakeLists.txt", "COMMON_SOURCES", .cpp),
+        .cli = source_list(b, upstream, "src/cli/CMakeLists.txt", "COMMON_SOURCES", .cpp),
+        .crypto = source_list(b, tls, "library/CMakeLists.txt", "src_crypto", .c),
+        .dtls = source_list(b, tls, "library/CMakeLists.txt", "src_tls", .c),
+    };
     configure(b, module, sources, target, optimize, features);
     if (!b.isRoot()) return;
 
@@ -102,12 +107,58 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&b.addRunArtifact(radio_tests).step);
     test_step.dependOn(&b.addRunArtifact(sim_tests).step);
 
-    const check = b.step("check", "Link both Thread roles on Thumb and RV32, with and without the command line");
+    const rcp_tests = b.addTest(.{
+        .name = "openthread-rcp-tests",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("test/rcp_tests.zig"),
+            .target = b.graph.host,
+            .optimize = optimize,
+        }),
+    });
+    const rcp = b.createModule(.{
+        .root_source_file = b.path("src/root.zig"),
+        .target = b.graph.host,
+        .optimize = optimize,
+    });
+    configure_rcp(b, rcp, upstream, b.graph.host, optimize);
+    rcp.addCMacro("OPENTHREAD_CONFIG_ASSERT_ENABLE", "1");
+    rcp.addCSourceFile(.{ .file = b.path("test/rcp_hdlc.cpp"), .flags = cxx_flags });
+    const host_microzig = add_test_microzig(b, rcp, b.graph.host, optimize);
+    rcp_tests.root_module.addImport("openthread", rcp);
+    rcp_tests.root_module.addAnonymousImport("receive_contract", .{ .root_source_file = b.path("test/receive_contract.zig") });
+    rcp_tests.root_module.addAnonymousImport("nordic_fixture", .{ .root_source_file = b.addWriteFiles().add("no_nordic.zig", "pub const available = false;") });
+    rcp_tests.root_module.addImport("microzig", host_microzig);
+    test_step.dependOn(&b.addRunArtifact(rcp_tests).step);
+
+    if (b.graph.host.result.os.tag == .linux) add_rcp_host_test(b, sources, rcp, host_microzig);
+
+    const check = b.step("check", "Link Thread nodes and the RCP on Thumb and RV32");
     for ([_]std.Target.Query{
         .{ .cpu_arch = .thumb, .cpu_model = .{ .explicit = &std.Target.arm.cpu.cortex_m4 }, .os_tag = .freestanding, .abi = .eabihf },
         .{ .cpu_arch = .riscv32, .cpu_model = .{ .explicit = &std.Target.riscv.cpu.generic_rv32 }, .cpu_features_add = std.Target.riscv.featureSet(&.{ .m, .a, .c }), .os_tag = .freestanding, .abi = .none },
     }) |query| {
         const embedded = b.resolveTargetQuery(query);
+        const rcp_embedded = b.createModule(.{
+            .root_source_file = b.path("src/root.zig"),
+            .target = embedded,
+            .optimize = .small,
+        });
+        configure_rcp(b, rcp_embedded, upstream, embedded, .small);
+        _ = add_test_microzig(b, rcp_embedded, embedded, .small);
+        const rcp_link = b.addExecutable(.{
+            .name = b.fmt("openthread-{t}-rcp", .{query.cpu_arch.?}),
+            .root_module = b.createModule(.{
+                .root_source_file = b.path("test/rcp_check.zig"),
+                .target = embedded,
+                .optimize = .small,
+                .single_threaded = true,
+                .imports = &.{.{ .name = "openthread", .module = rcp_embedded }},
+            }),
+        });
+        rcp_link.entry = .{ .symbol_name = "_start" };
+        rcp_link.link_gc_sections = false;
+        _ = rcp_link.getEmittedBin();
+        check.dependOn(&rcp_link.step);
         for ([_]Role{ .ftd, .mtd }) |check_role| for ([_]bool{ false, true }) |cli| {
             const fixture = b.createModule(.{
                 .root_source_file = b.path("test/check.zig"),
@@ -168,34 +219,7 @@ fn configure(
     const freestanding = target.result.os.tag == .freestanding;
     if (features.multiple and freestanding) @panic("OpenThread multiple instances are supported on the host");
 
-    const options = b.addOptions();
-    options.addOption(bool, "multiple_instances", features.multiple);
-    options.addOption(Role, "role", features.role);
-    options.addOption(u16, "max_children", features.max_children);
-    options.addOption(bool, "cli", features.cli);
-    options.addOption(bool, "sha256_block", features.sha256_block);
-    options.addOption(bool, "p256_multiply", features.p256_multiply);
-    module.addOptions("openthread_options", options);
-
-    const translate = b.addTranslateC(.{
-        .root_source_file = b.path("include/microzig-openthread.h"),
-        .target = target,
-        .optimize = optimize,
-        .link_libc = false,
-    });
-    translate.addIncludePath(sources.upstream.path("include"));
-    module.addImport("c", translate.createModule());
-
-    module.link_libc = !freestanding;
-    module.link_libcpp = false;
-    if (freestanding) {
-        const foundation = b.dependency("foundationlibc", .{ .target = target, .optimize = optimize, .single_threaded = true });
-        translate.addIncludePath(foundation.path("include"));
-        module.linkLibrary(foundation.artifact("foundation"));
-    }
-    module.addIncludePath(b.path("include"));
-    for ([_][]const u8{ "include", "src", "src/include", "src/core" }) |path|
-        module.addIncludePath(sources.upstream.path(path));
+    configure_platform(b, module, sources.upstream, target, optimize, features);
     module.addIncludePath(sources.tls.path("include"));
 
     module.addCMacro("OPENTHREAD_CONFIG_FILE", "\"openthread-core-microzig-config.h\"");
@@ -243,6 +267,284 @@ fn configure(
     };
 }
 
+fn configure_platform(
+    b: *std.Build,
+    module: *std.Build.Module,
+    upstream: *std.Build.Dependency,
+    target: std.Build.ResolvedTarget,
+    optimize: std.lang.Optimize,
+    features: Features,
+) void {
+    const freestanding = target.result.os.tag == .freestanding;
+    const options = b.addOptions();
+    options.addOption(bool, "multiple_instances", features.multiple);
+    options.addOption(Role, "role", features.role);
+    options.addOption(u16, "max_children", features.max_children);
+    options.addOption(bool, "cli", features.cli);
+    options.addOption(bool, "sha256_block", features.sha256_block);
+    options.addOption(bool, "p256_multiply", features.p256_multiply);
+    module.addOptions("openthread_options", options);
+
+    const translate = b.addTranslateC(.{
+        .root_source_file = b.path(if (features.role == .rcp) "include/microzig-openthread-rcp.h" else "include/microzig-openthread.h"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = false,
+    });
+    translate.addIncludePath(upstream.path("include"));
+    module.addImport("c", translate.createModule());
+
+    module.link_libc = !freestanding;
+    module.link_libcpp = false;
+    if (freestanding) {
+        const foundation = b.dependency("foundationlibc", .{ .target = target, .optimize = optimize, .single_threaded = true });
+        translate.addIncludePath(foundation.path("include"));
+        module.linkLibrary(foundation.artifact("foundation"));
+    }
+    module.addIncludePath(b.path("include"));
+    for ([_][]const u8{ "include", "src", "src/include", "src/core" }) |path|
+        module.addIncludePath(upstream.path(path));
+}
+
+fn configure_rcp(
+    b: *std.Build,
+    module: *std.Build.Module,
+    upstream: *std.Build.Dependency,
+    target: std.Build.ResolvedTarget,
+    optimize: std.lang.Optimize,
+) void {
+    configure_platform(b, module, upstream, target, optimize, .{ .role = .rcp });
+    add_abi(b, module);
+    module.addCMacro("OPENTHREAD_CONFIG_FILE", "\"openthread-core-microzig-rcp-config.h\"");
+    module.addCMacro("OPENTHREAD_FTD", "0");
+    module.addCMacro("OPENTHREAD_MTD", "0");
+    module.addCMacro("OPENTHREAD_RADIO", "1");
+    module.addCMacro("OPENTHREAD_CONFIG_NCP_HDLC_ENABLE", "1");
+    module.addCMacro("OPENTHREAD_SPINEL_CONFIG_OPENTHREAD_MESSAGE_ENABLE", "0");
+    module.addCMacro("PACKAGE_NAME", "\"OPENTHREAD\"");
+    module.addCMacro("PACKAGE_VERSION", "\"2026.12.0\"");
+    for (source_list(b, upstream, "src/core/CMakeLists.txt", "RADIO_COMMON_SOURCES", .cpp)) |file| {
+        // This inactive provider includes the TLS and PSA headers before testing CRYPTO_LIB.
+        if (std.mem.eql(u8, file, "crypto/crypto_platform_psa.cpp")) continue;
+        const source = if (std.mem.eql(u8, file, "mac/sub_mac.cpp"))
+            edit_rcp_source(b, upstream, "src/core/mac/sub_mac.cpp", &.{
+                .{ .old = "#include \"sub_mac.hpp\"", .new = "#include \"mac/sub_mac.hpp\"\nextern \"C\" bool microzig_ot_rcp_radio_available(otInstance *);" },
+                .{
+                    .old = "exit:\n    SuccessOrAssert(error);\n    return error;\n}\n\nError SubMac::Disable",
+                    .new = "exit:\n    if (error != kErrorFailed || microzig_ot_rcp_radio_available(&GetInstance())) { SuccessOrAssert(error); }\n    return error;\n}\n\nError SubMac::Disable",
+                },
+            })
+        else
+            upstream.path("src/core").path(b, file);
+        module.addCSourceFile(.{ .file = source, .flags = cxx_flags });
+    }
+    for (source_list(b, upstream, "src/ncp/CMakeLists.txt", "COMMON_SOURCES", .cpp)) |file| {
+        // Only the stack-reset command needs unconditional teardown.
+        const flags = if (std.mem.eql(u8, file, "ncp_base.cpp"))
+            cxx_flags ++ .{
+                "-DotInstanceResetRadioStack=microzig_ot_reset_radio_stack",
+                "-DotPlatLogOutput=microzig_ot_rcp_spinel_log",
+                "-DotLinkRawSleep=microzig_ot_rcp_raw_sleep",
+            }
+        else if (std.mem.eql(u8, file, "ncp_base_radio.cpp"))
+            cxx_flags ++ .{
+                "-DotLinkRawGetTransmitBuffer=microzig_ot_rcp_transmit_buffer",
+                "-DotLinkRawSetMacKey=microzig_ot_rcp_set_mac_key",
+                "-DotLinkRawSetReceiveDone=microzig_ot_rcp_set_receive_done",
+            }
+        else
+            cxx_flags;
+        const source = if (std.mem.eql(u8, file, "ncp_base.cpp"))
+            rcp_ncp_base(b, upstream)
+        else if (std.mem.eql(u8, file, "ncp_base_radio.cpp"))
+            edit_rcp_source(b, upstream, "src/ncp/ncp_base_radio.cpp", &.{
+                .{ .old = "#include \"ncp_base.hpp\"", .new = "#include \"ncp/ncp_base.hpp\"\nextern \"C\" bool microzig_ot_rcp_radio_available(otInstance *);" },
+                .{ .old = "    frame = otLinkRawGetTransmitBuffer(mInstance);", .new = "    VerifyOrExit(microzig_ot_rcp_radio_available(mInstance), error = OT_ERROR_FAILED);\n    frame = otLinkRawGetTransmitBuffer(mInstance);" },
+            })
+        else if (std.mem.eql(u8, file, "changed_props_set.cpp"))
+            rcp_changed_props(b, upstream)
+        else
+            upstream.path("src/ncp").path(b, file);
+        module.addCSourceFile(.{ .file = source, .flags = flags });
+    }
+    for (source_list(b, upstream, "src/lib/spinel/CMakeLists.txt", "COMMON_SOURCES", .c_and_cpp)) |file| {
+        module.addCSourceFile(.{
+            .file = upstream.path("src/lib/spinel").path(b, file),
+            .flags = if (std.mem.endsWith(u8, file, ".c")) tls_flags else cxx_flags,
+        });
+    }
+    module.addCSourceFile(.{ .file = upstream.path("src/lib/hdlc/hdlc.cpp"), .flags = cxx_flags });
+    module.addCSourceFile(.{ .file = b.path("src/rcp.cpp"), .flags = cxx_flags });
+}
+
+const SourceEdit = struct { old: []const u8, new: []const u8 };
+
+fn rcp_changed_props(b: *std.Build, upstream: *std.Build.Dependency) std.Build.LazyPath {
+    return edit_rcp_source(b, upstream, "src/ncp/changed_props_set.cpp", &.{
+        .{ .old = "#include \"changed_props_set.hpp\"", .new = "#include \"ncp/changed_props_set.hpp\"" },
+        .{
+            // A reset with TID zero reports its error through this set.
+            .old = "    {SPINEL_PROP_LAST_STATUS, SPINEL_STATUS_DROPPED, true},",
+            .new = "    {SPINEL_PROP_LAST_STATUS, SPINEL_STATUS_DROPPED, true},\n" ++
+                "    {SPINEL_PROP_LAST_STATUS, SPINEL_STATUS_UNIMPLEMENTED, false},",
+        },
+    });
+}
+
+fn rcp_ncp_base(b: *std.Build, upstream: *std.Build.Dependency) std.Build.LazyPath {
+    return edit_rcp_source(b, upstream, "src/ncp/ncp_base.cpp", &.{
+        .{
+            .old = "#include \"ncp_base.hpp\"",
+            .new = "#include \"ncp/ncp_base.hpp\"\n" ++
+                "extern \"C\" bool microzig_ot_rcp_has_bootloader(otInstance *aInstance);",
+        },
+        .{
+            .old =
+            \\#if OPENTHREAD_CONFIG_PLATFORM_BOOTLOADER_MODE_ENABLE
+            \\    else if (reset_type == SPINEL_RESET_BOOTLOADER)
+            \\    {
+            \\        // Signal a platform reset to bootloader mode.
+            \\        // If implemented, this function shouldn't return.
+            \\        error = otInstanceResetToBootloader(mInstance);
+            \\    }
+            \\#endif
+            ,
+            .new =
+            \\    else if (reset_type == SPINEL_RESET_BOOTLOADER)
+            \\    {
+            \\        error = OT_ERROR_NOT_IMPLEMENTED;
+            \\#if OPENTHREAD_CONFIG_PLATFORM_BOOTLOADER_MODE_ENABLE
+            \\        if (microzig_ot_rcp_has_bootloader(mInstance))
+            \\        {
+            \\            if (SPINEL_HEADER_GET_TID(aHeader) != 0)
+            \\            {
+            \\                error = PrepareLastStatusResponse(aHeader, SPINEL_STATUS_OK);
+            \\                if (error != OT_ERROR_NONE) return error;
+            \\            }
+            \\            error = otInstanceResetToBootloader(mInstance);
+            \\        }
+            \\#endif
+            \\        if (error == OT_ERROR_NOT_IMPLEMENTED && SPINEL_HEADER_GET_TID(aHeader) == 0)
+            \\        {
+            \\            mChangedPropsSet.AddLastStatus(SPINEL_STATUS_UNIMPLEMENTED);
+            \\            mUpdateChangedPropsTask.Post();
+            \\            return OT_ERROR_NONE;
+            \\        }
+            \\        return error;
+            \\    }
+            ,
+        },
+        .{
+            .old = "    SuccessOrExit(error = mEncoder.WriteUintPacked(SPINEL_CAP_RCP_RESET_TO_BOOTLOADER));",
+            .new = "    if (microzig_ot_rcp_has_bootloader(mInstance))\n    {\n" ++
+                "        SuccessOrExit(error = mEncoder.WriteUintPacked(SPINEL_CAP_RCP_RESET_TO_BOOTLOADER));\n    }",
+        },
+        .{
+            .old = "    unsigned int channel = 0;\n    otError      error   = OT_ERROR_NONE;",
+            .new = "    unsigned int channel = 0;\n    otError      error   = OT_ERROR_NONE;\n" ++
+                "    const uint8_t previousChannel = otLinkGetChannel(mInstance);",
+        },
+        .{
+            .old = "    error = otLinkSetChannel(mInstance, static_cast<uint8_t>(channel));",
+            .new = "    VerifyOrExit(channel >= 11 && channel <= 26, error = OT_ERROR_INVALID_ARGS);\n" ++
+                "    error = otLinkSetChannel(mInstance, static_cast<uint8_t>(channel));",
+        },
+        .{
+            .old = "if (otLinkRawIsEnabled(mInstance) && mIsRawStreamEnabled[mCurCommandIid])\n    {\n" ++
+                "        error = otLinkRawReceive(mInstance);",
+            .new = "if (otLinkRawIsEnabled(mInstance) && mIsRawStreamEnabled[mCurCommandIid])\n    {\n" ++
+                "        error = otLinkRawReceive(mInstance);\n" ++
+                "        if (error != OT_ERROR_NONE) { IgnoreError(otLinkSetChannel(mInstance, previousChannel)); }",
+        },
+        .{
+            .old = "    mIsRawStreamEnabled[mCurCommandIid] = enabled;",
+            .new = "    SuccessOrExit(error);\n    mIsRawStreamEnabled[mCurCommandIid] = enabled;",
+        },
+    });
+}
+
+fn edit_rcp_source(b: *std.Build, upstream: *std.Build.Dependency, file: []const u8, edits: []const SourceEdit) std.Build.LazyPath {
+    const path = upstream.builder.root.joinString(b.graph.arena, file) catch @panic("out of memory");
+    var source = std.Io.Dir.cwd().readFileAlloc(b.graph.io, path, b.graph.arena, .limited(128 * 1024)) catch |err|
+        std.debug.panic("reading RCP source: {t}", .{err});
+    // A dependency upgrade must preserve each edited command or status.
+    for (edits) |edit| {
+        const index = std.mem.indexOf(u8, source, edit.old) orelse @panic("RCP source changed");
+        if (std.mem.indexOf(u8, source[index + edit.old.len ..], edit.old) != null) @panic("ambiguous RCP source edit");
+        source = b.fmt("{s}{s}{s}", .{ source[0..index], edit.new, source[index + edit.old.len ..] });
+    }
+    return b.addWriteFiles().add(std.fs.path.basename(file), source);
+}
+
+fn add_rcp_host_test(b: *std.Build, sources: Sources, rcp: *std.Build.Module, microzig: *std.Build.Module) void {
+    const cli = b.addExecutable(.{
+        .name = "ot-cli",
+        .root_module = b.createModule(.{ .target = b.graph.host, .optimize = .fast, .link_libc = true, .link_libcpp = true }),
+    });
+    const module = cli.root_module;
+    const upstream = sources.upstream;
+    for ([_][]const u8{ "include", "src", "src/core", "src/include", "src/posix/platform", "src/posix/platform/include" }) |dir|
+        module.addIncludePath(upstream.path(dir));
+    module.addIncludePath(b.path("include"));
+    module.addIncludePath(sources.tls.path("include"));
+    module.addCMacro("OPENTHREAD_CONFIG_FILE", "\"openthread-core-posix-config.h\"");
+    module.addCMacro("OPENTHREAD_FTD", "1");
+    module.addCMacro("OPENTHREAD_MTD", "0");
+    module.addCMacro("OPENTHREAD_RADIO", "0");
+    module.addCMacro("OPENTHREAD_CONFIG_THREAD_VERSION", "OT_THREAD_VERSION_1_4");
+    module.addCMacro("OPENTHREAD_CONFIG_PLATFORM_USEC_TIMER_ENABLE", "1");
+    module.addCMacro("OPENTHREAD_CONFIG_PLATFORM_NETIF_ENABLE", "0");
+    module.addCMacro("OPENTHREAD_CONFIG_TCP_ENABLE", "0");
+    module.addCMacro("OPENTHREAD_BUILD_DATETIME", "\"reproducible build\"");
+    module.addCMacro("OPENTHREAD_POSIX_CONFIG_DAEMON_ENABLE", "0");
+    module.addCMacro("OPENTHREAD_SPINEL_CONFIG_OPENTHREAD_MESSAGE_ENABLE", "0");
+    module.addCMacro("MBEDTLS_CONFIG_FILE", "\"mbedtls-microzig-config.h\"");
+    module.addCMacro("PACKAGE_NAME", "\"OPENTHREAD\"");
+    module.addCMacro("PACKAGE_VERSION", "\"2026.12.0\"");
+    module.linkSystemLibrary("util", .{});
+    module.linkSystemLibrary("rt", .{});
+    const flags: []const []const u8 = &.{ "-std=gnu++11", "-fno-exceptions", "-fno-rtti" };
+    module.addCSourceFiles(.{ .root = upstream.path("src/core"), .files = sources.core, .flags = flags });
+    module.addCSourceFiles(.{ .root = upstream.path("src/cli"), .files = sources.cli, .flags = flags });
+    module.addCSourceFiles(.{
+        .root = upstream.path("src/posix/platform"),
+        .files = read_source_list(b, upstream, "src/posix/platform/CMakeLists.txt", "add_library(openthread-posix", .cpp),
+        .flags = flags,
+    });
+    const app = read_source_list(b, upstream, "src/posix/cli.cmake", "add_executable(ot-cli", .c_and_cpp);
+    const spinel = source_list(b, upstream, "src/lib/spinel/CMakeLists.txt", "COMMON_SOURCES", .c_and_cpp);
+    for ([_]struct { dir: []const u8, files: []const []const u8 }{
+        .{ .dir = "src/posix", .files = app },
+        .{ .dir = "src/lib/spinel", .files = spinel },
+        .{ .dir = "src/lib/spinel", .files = &.{ "logger.cpp", "radio_spinel.cpp", "spinel_driver.cpp" } },
+        .{ .dir = "src/lib/hdlc", .files = &.{"hdlc.cpp"} },
+        .{ .dir = "src/lib/url", .files = &.{"url.cpp"} },
+        .{ .dir = "src/lib/platform", .files = &.{"exit_code.c"} },
+    }) |group| for (group.files) |file| {
+        module.addCSourceFile(.{
+            .file = upstream.path(group.dir).path(b, file),
+            .flags = if (std.mem.endsWith(u8, file, ".c")) &.{"-std=gnu11"} else flags,
+        });
+    };
+    for ([_][]const []const u8{ sources.crypto, sources.dtls }) |files|
+        module.addCSourceFiles(.{ .root = sources.tls.path("library"), .files = files, .flags = tls_flags });
+
+    const server = b.addExecutable(.{
+        .name = "simulated-rcp",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("test/rcp_host.zig"),
+            .target = b.graph.host,
+            .optimize = .fast,
+            .imports = &.{ .{ .name = "openthread", .module = rcp }, .{ .name = "microzig", .module = microzig } },
+        }),
+    });
+    const run = b.addSystemCommand(&.{"python3"});
+    run.addFileArg(b.path("test/rcp_host.py"));
+    run.addArtifactArg(server);
+    run.addArtifactArg(cli);
+    b.step("test-rcp-host", "Run OpenThread POSIX CLI against the simulated RCP").dependOn(&run.step);
+}
+
 fn add_abi(b: *std.Build, module: *std.Build.Module) void {
     module.addCSourceFile(.{ .file = b.path("src/abi.c"), .flags = &.{ "-std=c11", "-ffunction-sections", "-fdata-sections" } });
 }
@@ -257,25 +559,35 @@ fn add_test_microzig(b: *std.Build, module: *std.Build.Module, target: std.Build
     return microzig;
 }
 
-// Both upstream lists are literal, one source per line. Fail on a change in
+const SourceSuffix = enum { c, cpp, c_and_cpp };
+
+// The upstream lists are literal, one source per line. Fail on a change in
 // their syntax so a dependency upgrade cannot silently omit sources.
-fn source_list(b: *std.Build, dep: *std.Build.Dependency, path: []const u8, name: []const u8, suffix: []const u8) []const []const u8 {
+fn source_list(b: *std.Build, dep: *std.Build.Dependency, path: []const u8, name: []const u8, suffix: SourceSuffix) []const []const u8 {
+    return read_source_list(b, dep, path, b.fmt("set({s}", .{name}), suffix);
+}
+
+fn read_source_list(b: *std.Build, dep: *std.Build.Dependency, path: []const u8, start: []const u8, suffix: SourceSuffix) []const []const u8 {
     const source_path = dep.builder.root.joinString(b.graph.arena, path) catch @panic("out of memory");
     const contents = std.Io.Dir.cwd().readFileAlloc(b.graph.io, source_path, b.graph.arena, .limited(64 * 1024)) catch |err|
         std.debug.panic("reading {s}: {t}", .{ path, err });
-    const start = b.fmt("set({s}", .{name});
     var lines = std.mem.splitScalar(u8, contents, '\n');
     while (lines.next()) |line| {
         if (std.mem.eql(u8, std.mem.trim(u8, line, " \t\r"), start)) break;
-    } else std.debug.panic("missing {s} in {s}", .{ name, path });
+    } else std.debug.panic("missing {s} in {s}", .{ start, path });
 
     var files: std.ArrayList([]const u8) = .empty;
     while (lines.next()) |raw| {
         const line = std.mem.trim(u8, raw, " \t\r");
         if (std.mem.eql(u8, line, ")") and files.items.len != 0) return files.items;
-        if (!std.mem.endsWith(u8, line, suffix) or std.mem.findAny(u8, line, " \t${}") != null)
-            std.debug.panic("unexpected entry in {s}: {s}", .{ name, line });
+        const valid_suffix = switch (suffix) {
+            .c => std.mem.endsWith(u8, line, ".c"),
+            .cpp => std.mem.endsWith(u8, line, ".cpp"),
+            .c_and_cpp => std.mem.endsWith(u8, line, ".c") or std.mem.endsWith(u8, line, ".cpp"),
+        };
+        if (!valid_suffix or std.mem.findAny(u8, line, " \t${}") != null)
+            std.debug.panic("unexpected entry in {s}: {s}", .{ start, line });
         files.append(b.graph.arena, line) catch @panic("out of memory");
     }
-    std.debug.panic("unterminated {s} in {s}", .{ name, path });
+    std.debug.panic("unterminated {s} in {s}", .{ start, path });
 }
