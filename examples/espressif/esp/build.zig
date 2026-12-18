@@ -1155,6 +1155,7 @@ pub fn build(b: *std.Build) void {
         .{ .chips = &.{ .esp32_c3, .esp32_c6, .esp32_h2 }, .name = "selftest_usj", .file = "src/selftest_usj.zig" },
         .{ .chips = &.{ .esp32_c3, .esp32_c6, .esp32_h2 }, .name = "rtt_log", .file = "src/rtt_log.zig" },
         .{ .chips = &.{ .esp32_c3, .esp32_c6 }, .name = "selftest_usj_reenumerate", .file = "src/selftest_usj_reenumerate.zig" },
+        .{ .name = "rp2350_xosc_witness", .file = "src/rp2350_xosc_witness.zig", .chips = &.{.esp32_c6} },
         .{ .name = "systimer", .file = "src/systimer.zig", .chips = &.{ .esp32_c3, .esp32_c6, .esp32_h2 } },
         .{ .chips = &.{ .esp32_c3, .esp32_c6 }, .name = "selftest_twai", .file = "src/selftest_twai.zig" },
         .{ .chips = &.{ .esp32_c3, .esp32_c6, .esp32_h2 }, .name = "selftest_flash", .file = "src/selftest_flash.zig", .features = .{ .image_boot_only = true } },
