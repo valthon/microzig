@@ -2095,3 +2095,426 @@ test "raw sleep while a poll is staged suppresses the window at TX admission" {
     try equal(null, fixture.listening_channel());
     try expect(contains_frame(fixture.script.output[0..fixture.script.len], &.{ 0x81, 6, 0x37, 0 }));
 }
+
+test "Nordic Spinel fault and session traces" {
+    const nrf = @import("nordic_fixture");
+    if (!nrf.available) return error.SkipZigTest;
+    const Step = contract.SessionModel.Step;
+    const coex = nrf.SpinelFixture.coexistence;
+    var random = std.Random.DefaultPrng.init(51013);
+    var divergences = std.EnumArray(Step, usize).initFill(0);
+    const count = 2048;
+    for (0..count) |_| {
+        const setup = [_]Step{ .native_enable, .native_disable, .idle_while_disabled, .native_enable, .native_disable, .enable };
+        var trace: [setup.len + 24]Step = undefined;
+        trace[0..setup.len].* = setup;
+        var model: contract.SessionModel = .{ .state = .sleep };
+        var settling = false;
+        for (trace[setup.len..]) |*next| {
+            const choices: []const Step = if (settling)
+                &.{ .reopen, .bus_reset, .configuration }
+            else
+                nordic_actions(model);
+            next.* = choices[random.random().uintLessThan(usize, choices.len)];
+            settling = switch (next.*) {
+                .dtr_edge, .bus_reset, .configuration => true,
+                .reopen => false,
+                else => settling,
+            };
+            model.advance(next.*, channel);
+        }
+        try run_nordic_trace(&trace, &divergences);
+    }
+    // Cover each action from every applicable phase regardless of the PRNG.
+    var directed: usize = 0;
+    for (std.enums.values(contract.SessionModel.State)) |phase| {
+        const prefix: []const Step = switch (phase) {
+            .disabled => &.{ .enable, .phy_disable },
+            .sleep => &.{.enable},
+            .receive => &.{ .enable, .receive },
+            .energy_scan => &.{ .enable, .receive, .scan_batch },
+        };
+        for (nordic_actions(.{ .state = phase })) |action| {
+            var trace: [5]Step = undefined;
+            @memcpy(trace[0..prefix.len], prefix);
+            trace[prefix.len] = action;
+            var len = prefix.len + 1;
+            if (action == .tx_grant_loss) {
+                trace[len] = .gain_grant;
+                len += 1;
+            }
+            try run_nordic_trace(trace[0..len], &divergences);
+            directed += 1;
+        }
+    }
+    var total: usize = 0;
+    for (std.enums.values(Step)) |step| {
+        const failures = divergences.get(step);
+        if (failures != 0) std.debug.print("Nordic coexistence={} {s}: {d} divergences\n", .{ coex, @tagName(step), failures });
+        total += failures;
+    }
+    std.debug.print("Nordic coexistence={}: {d} generated traces, {d} divergences\n", .{ coex, count + directed, total });
+    try equal(@as(usize, 0), total);
+}
+
+fn nordic_actions(model: contract.SessionModel) []const contract.SessionModel.Step {
+    const Step = contract.SessionModel.Step;
+    const common = [_]Step{
+        .phy_enable, .phy_disable,   .receive,    .scan_batch,       .finish_scan,
+        .lose_grant, .gain_grant,    .uart_reset, .uart_stack_reset, .dtr_edge,
+        .bus_reset,  .configuration,
+    };
+    if (model.unavailable) return &common;
+    const faults = [_]Step{ .quarantine, .fault_disable, .fault_reset, .fault_dtr, .fault_configuration };
+    const admissions = [_]Step{ .fault_scan, .fault_tx, .fault_tx_before_platform, .fault_tx_active, .fault_tx_csma };
+    const pre_air = [_]Step{ .tx_miss, .tx_cca_fail };
+    if (model.state == .receive) return if (@import("nordic_fixture").SpinelFixture.coexistence)
+        &(common ++ faults ++ admissions ++ pre_air ++ [_]Step{.tx_grant_loss})
+    else
+        &(common ++ faults ++ admissions ++ pre_air);
+    return &(common ++ faults ++ admissions);
+}
+
+fn run_nordic_trace(trace: []const contract.SessionModel.Step, divergences: *std.EnumArray(contract.SessionModel.Step, usize)) !void {
+    const nrf = @import("nordic_fixture");
+    var fixture: nrf.SpinelFixture = undefined;
+    try fixture.init();
+    defer fixture.release();
+    var iface = fixture.radio.ieee802154_radio();
+    var vtable = iface.vtable.*;
+    vtable.energy_scan = nrf.SpinelFixture.scan;
+    iface.vtable = &vtable;
+    var clock = @import("microzig").drivers.base.ClockDevice.TestDevice.init();
+    var script: Script = .{};
+    var rcp: Rcp = undefined;
+    var attached = false;
+    defer if (attached) {
+        fixture.lose_grant();
+        rcp.deinit();
+    };
+    var model: contract.SessionModel = .{};
+    var granted = false;
+    for (trace) |step| {
+        const requests = fixture.requests();
+        script.len = 0;
+        switch (step) {
+            .native_enable => {
+                try iface.enable();
+                _ = iface.now_us();
+                _ = iface.poll();
+            },
+            .idle_while_disabled => {
+                try iface.set_rx_on_when_idle(false);
+                try iface.set_rx_on_when_idle(true);
+                try fixture.configure_idle(false);
+                try fixture.configure_idle(true);
+            },
+            .gain_grant => {
+                fixture.grant();
+                granted = model.state == .receive or model.state == .energy_scan;
+            },
+            .phy_disable => {
+                fixture.lose_grant();
+                command(&rcp, &script, &.{ 0x81, 3, 0x20, 0 });
+                if (!contains_frame(script.output[0..script.len], &.{ 0x81, 6, 0x20, 0 }))
+                    divergences.getPtr(step).* += 1;
+            },
+            .phy_enable => {
+                command(&rcp, &script, &phy_enable);
+                const expected: []const u8 = if (model.unavailable) &.{ 0x81, 6, 0, 1 } else &.{ 0x81, 6, 0x20, 1 };
+                if (!contains_frame(script.output[0..script.len], expected)) divergences.getPtr(step).* += 1;
+            },
+            .quarantine, .fault_disable, .fault_reset, .fault_dtr, .fault_configuration, .fault_scan, .fault_tx, .fault_tx_before_platform, .fault_tx_active, .fault_tx_csma => {
+                fixture.lose_grant();
+                const scan_admission = step == .fault_scan;
+                const tx_admission = switch (step) {
+                    .fault_tx, .fault_tx_before_platform, .fault_tx_active, .fault_tx_csma => true,
+                    else => false,
+                };
+                const can_admit = model.state == .receive or model.state == .sleep;
+                const starts = fixture.tx_starts();
+                if (scan_admission) prepare_scan(&rcp, &script, 1);
+                if (can_admit and (scan_admission or step == .fault_tx)) {
+                    fixture.fault_on_next_admission();
+                } else if (can_admit and step == .fault_tx_before_platform) {
+                    fixture.fault_on_third_probe();
+                } else if (!scan_admission and !tx_admission) fixture.fault();
+                switch (step) {
+                    .fault_disable => command(&rcp, &script, &.{ 0x81, 3, 0x20, 0 }),
+                    .fault_reset => command(&rcp, &script, &platform_reset),
+                    .fault_dtr => {
+                        script.drive(false);
+                        script.drive(true);
+                        rcp.process();
+                    },
+                    .fault_configuration => {
+                        script.generation +%= 1;
+                        rcp.process();
+                    },
+                    .fault_scan => {
+                        var wire: [64]u8 = undefined;
+                        const retune = if (can_admit) encode(&wire, &.{ 0x82, 3, 0x21, channel + 1 }).len else 0;
+                        const scan = encode(wire[retune..], &.{ 0x83, 3, 0x30, 2 });
+                        script.input = wire[0 .. retune + scan.len];
+                        rcp.process();
+                        rcp.process();
+                        if (can_admit and count_frames(script.output[0..script.len], &.{ 0x82, 6, 0x21, channel + 1 }) != 1)
+                            divergences.getPtr(step).* += 1;
+                        const expected: []const u8 = if (can_admit) &.{ 0x83, 6, 0x30, 2 } else &.{ 0x83, 6, 0, 4 };
+                        if (count_frames(script.output[0..script.len], expected) != 1)
+                            divergences.getPtr(step).* += 1;
+                    },
+                    .fault_tx, .fault_tx_before_platform, .fault_tx_active, .fault_tx_csma => {
+                        queue_tx_with_tid(&rcp, &script, &data, channel + 2, if (step == .fault_tx_csma) null else 3, 4);
+                        if (!can_admit) {
+                            const status: u8 = if (model.state == .disabled) 4 else 11;
+                            if (count_frames(script.output[0..script.len], &.{ 0x84, 6, 0, status }) != 1)
+                                divergences.getPtr(step).* += 1;
+                        } else if (step == .fault_tx_active or step == .fault_tx_csma) {
+                            try equal(.tx, rcp.adapter.phase);
+                            fixture.fault();
+                        }
+                    },
+                    else => rcp.process(),
+                }
+                if (!can_admit and (scan_admission or tx_admission)) fixture.fault();
+                clock.elapse_time(10_000);
+                rcp.process();
+                rcp.process();
+                rcp.process();
+                if (!rcp.adapter.unavailable) {
+                    divergences.getPtr(step).* += 1;
+                } else {
+                    const immediate_reply: ?[]const u8 = switch (step) {
+                        .fault_disable => &.{ 0x81, 6, 0x20, 0 },
+                        .fault_reset, .fault_dtr, .fault_configuration => &reset_software,
+                        else => null,
+                    };
+                    if (immediate_reply) |reply| {
+                        if (count_frames(script.output[0..script.len], reply) != 1)
+                            divergences.getPtr(step).* += 1;
+                    }
+                    const terminal_scan = (scan_admission and can_admit) or
+                        (model.state == .energy_scan and switch (step) {
+                            .fault_reset, .fault_dtr, .fault_configuration => false,
+                            else => true,
+                        });
+                    if (terminal_scan and
+                        (count_frames(script.output[0..script.len], &.{ 0x80, 6, 0x39, channel, 127 }) != 1 or
+                            count_frames(script.output[0..script.len], &.{ 0x80, 6, 0x30, 0 }) != 1))
+                        divergences.getPtr(step).* += 1;
+                    if (tx_admission and can_admit) {
+                        var reader: WireReader = .{ .wire = script.output[0..script.len] };
+                        var replies: usize = 0;
+                        while (try reader.next()) |frame| {
+                            if (frame.len == 0 or frame[0] != 0x84) continue;
+                            replies += 1;
+                            if (!std.mem.eql(u8, frame, &.{ 0x84, 6, 0, 0x8b, 0x80, 1, 0, 0 }))
+                                divergences.getPtr(step).* += 1;
+                        }
+                        if (replies != 1 or fixture.tx_starts() != starts) divergences.getPtr(step).* += 1;
+                    }
+                    command(&rcp, &script, &phy_enable);
+                    if (!contains_frame(script.output[0..script.len], &.{ 0x81, 6, 0, 1 }))
+                        divergences.getPtr(step).* += 1;
+                }
+            },
+            .uart_reset, .uart_stack_reset => {
+                fixture.lose_grant();
+                const Input = @import("uart_fixture").TestRx;
+                var reset_wire: [16]u8 = undefined;
+                var old_wire: [16]u8 = undefined;
+                var fifo: [16]u8 = undefined;
+                var input: Input = .{ .fifo = encode(&fifo, &.{ 0x82, 3, 0x37, 1 }) };
+                const request = if (step == .uart_reset) &platform_reset else &stack_reset;
+                try input.buffer(encode(&reset_wire, request), encode(&old_wire, &phy_enable));
+                script.input_backend = .{ .ptr = &input, .receive = Input.receive, .abort = Input.abort };
+                rcp.process();
+                rcp.process();
+                rcp.process();
+                script.input_backend = null;
+                const reply = if (step == .uart_reset) &reset_software else &reset_power_on;
+                var reader: WireReader = .{ .wire = script.output[0..script.len] };
+                if (!std.mem.eql(u8, (try reader.next()) orelse &.{}, reply) or try reader.next() != null)
+                    divergences.getPtr(step).* += 1;
+            },
+            .native_disable => {
+                try iface.disable();
+            },
+            .enable => {
+                try rcp.init(.{
+                    .transport = script.transport(false),
+                    .entropy = entropy,
+                    .aes = aes,
+                    .eui64 = @splat(2),
+                    .fatal = fatal,
+                    .radio = iface,
+                    .sleep_after_receive = nrf.Radio.sleep_after_receive,
+                    .transmit_with_poll_response = nrf.SpinelFixture.transmit,
+                    .receive_after_exchange = nrf.SpinelFixture.receive,
+                    .receive_intent_channel = nrf.Radio.receive_intent_channel,
+                    .recover_fault_receive = nrf.SpinelFixture.recover,
+                    .is_quarantined = nrf.SpinelFixture.is_quarantined,
+                    .clock = clock.clock_device(),
+                });
+                attached = true;
+                script.drive(true);
+                rcp.process();
+                clock.elapse_time(10_000);
+                rcp.process();
+                command(&rcp, &script, &phy_enable);
+                if (count_frames(script.output[0..script.len], &reset_power_on) != 1 or
+                    count_frames(script.output[0..script.len], &.{ 0x81, 6, 0x20, 1 }) != 1)
+                    divergences.getPtr(step).* += 1;
+            },
+            .receive => {
+                const scanning = model.state == .energy_scan;
+                if (!scanning) command(&rcp, &script, &.{ 0x82, 3, 0x21, channel });
+                command(&rcp, &script, &.{ 0x81, 3, 0x37, 1 });
+                if (!scanning and model.state != .disabled) {
+                    fixture.grant();
+                    granted = true;
+                }
+                const expected: []const u8 = if (scanning) &.{ 0x81, 6, 0, 4 } else &.{ 0x81, 6, 0x37, 1 };
+                if (count_frames(script.output[0..script.len], expected) != 1)
+                    divergences.getPtr(step).* += 1;
+            },
+            .tx_miss, .tx_cca_fail, .tx_grant_loss => {
+                if (step != .tx_miss) {
+                    fixture.grant_for_tx();
+                    granted = true;
+                }
+                const starts = fixture.tx_starts();
+                command(&rcp, &script, &.{ 0x81, 3, 0x3b, 1 });
+                var request = [_]u8{ 0x84, 3, 0x71, data.len + 2, 0 } ++ data ++
+                    [_]u8{ 0, 0, channel + 2, 0, 0, @intFromBool(step == .tx_cca_fail), 0, 0, 0 } ++
+                    @as([8]u8, @splat(0)) ++ [_]u8{channel + 2};
+                request[5] &= ~@as(u8, 0x20);
+                if (step == .tx_miss)
+                    std.mem.writeInt(u32, request[request.len - 5 ..][0..4], @truncate(iface.now_us()), .little);
+                command(&rcp, &script, &request);
+                if (step == .tx_cca_fail) try fixture.busy_cca();
+                if (step == .tx_grant_loss) {
+                    try fixture.abort_tx_at_margin();
+                    granted = false;
+                }
+                rcp.process();
+                rcp.process();
+                const expected: []const u8 = if (step == .tx_cca_fail)
+                    &.{ 0x84, 6, 0, 18 }
+                else
+                    &.{ 0x84, 6, 0, 0x8b, 0x80, 1 };
+                var reader: WireReader = .{ .wire = script.output[0..script.len] };
+                var replies: usize = 0;
+                while (try reader.next()) |frame| {
+                    if (frame.len == 0 or frame[0] != 0x84) continue;
+                    if (!std.mem.startsWith(u8, frame, expected)) {
+                        std.debug.print("Nordic {s}: unexpected TX reply {x}\n", .{ @tagName(step), frame });
+                        divergences.getPtr(step).* += 1;
+                    }
+                    replies += 1;
+                }
+                if (replies != 1 or fixture.tx_starts() != starts) {
+                    if (divergences.get(step) == 0)
+                        std.debug.print("Nordic {s}: {d} replies, {d} TX starts, adapter phase {t}\n", .{ @tagName(step), replies, fixture.tx_starts() - starts, rcp.adapter.phase });
+                    divergences.getPtr(step).* += 1;
+                }
+            },
+            .lose_grant => {
+                fixture.lose_grant();
+                granted = false;
+            },
+            .scan_batch => {
+                prepare_scan(&rcp, &script, 1);
+                var bytes: [64]u8 = undefined;
+                const retune_channel: ?u8 = switch (model.state) {
+                    .sleep => channel,
+                    .receive => channel + 1,
+                    .disabled, .energy_scan => null,
+                };
+                if (model.state == .sleep) {
+                    command(&rcp, &script, &.{ 0x81, 3, 0x37, 0 });
+                    if (count_frames(script.output[0..script.len], &.{ 0x81, 6, 0x37, 0 }) != 1)
+                        divergences.getPtr(step).* += 1;
+                }
+                const retune_len = if (retune_channel) |ch| encode(&bytes, &.{ 0x82, 3, 0x21, ch }).len else 0;
+                const scan = encode(bytes[retune_len..], &.{ 0x83, 3, 0x30, 2 });
+                script.input = bytes[0 .. retune_len + scan.len];
+                rcp.process();
+                rcp.process();
+                if (retune_channel) |ch| {
+                    if (count_frames(script.output[0..script.len], &.{ 0x82, 6, 0x21, ch }) != 1)
+                        divergences.getPtr(step).* += 1;
+                }
+                const expected: []const u8 = switch (model.state) {
+                    .disabled, .energy_scan => &.{ 0x83, 6, 0, 4 },
+                    .receive, .sleep => &.{ 0x83, 6, 0x30, 2 },
+                };
+                if (count_frames(script.output[0..script.len], expected) != 1)
+                    divergences.getPtr(step).* += 1;
+            },
+            .finish_scan => if (model.state == .energy_scan) {
+                fixture.grant();
+                try fixture.finish_scan();
+                granted = true;
+                rcp.process();
+                rcp.process();
+                if (count_frames(script.output[0..script.len], &.{ 0x80, 6, 0x30, 0 }) != 1)
+                    divergences.getPtr(step).* += 1;
+            },
+            .dtr_edge, .bus_reset, .configuration => {
+                var bytes: [64]u8 = undefined;
+                const enable = encode(&bytes, &phy_enable);
+                const receive = encode(bytes[enable.len..], &.{ 0x82, 3, 0x37, 1 });
+                script.input = bytes[0 .. enable.len + receive.len];
+                if (nrf.SpinelFixture.coexistence) fixture.lose_grant();
+                switch (step) {
+                    .dtr_edge => {
+                        script.drive(false);
+                        script.drive(true);
+                    },
+                    .bus_reset => {
+                        script.level = false;
+                        script.generation +%= 1;
+                    },
+                    .configuration => script.generation +%= 1,
+                    else => unreachable,
+                }
+                rcp.process();
+            },
+            .reopen => {
+                script.drive(true);
+                rcp.process();
+                clock.elapse_time(10_000);
+                rcp.process();
+                if (!contains_frame(script.output[0..script.len], &reset_software))
+                    divergences.getPtr(step).* += 1;
+            },
+        }
+        const quiet = switch (step) {
+            .native_enable, .native_disable, .idle_while_disabled, .gain_grant, .lose_grant, .dtr_edge, .bus_reset, .configuration => true,
+            .finish_scan => model.state != .energy_scan,
+            else => false,
+        };
+        if (quiet) {
+            if (attached and (step == .gain_grant or step == .lose_grant)) rcp.process();
+            if (script.len != 0) divergences.getPtr(step).* += 1;
+        }
+        model.advance(step, channel);
+        const actual = iface.state();
+        const actual_channel = nrf.Radio.receive_intent_channel(iface.ptr);
+        if (model.state == .disabled) granted = false;
+        const physical = fixture.physical_channel();
+        const expected_physical = if (model.state == .receive and (!nrf.SpinelFixture.coexistence or granted)) model.channel else null;
+        if (!std.mem.eql(u8, @tagName(actual), @tagName(model.state)) or model.channel != actual_channel or
+            physical != expected_physical or
+            (step == .native_enable and requests != fixture.requests()))
+        {
+            if (divergences.get(step) == 0) std.debug.print(
+                "Nordic {s}: expected {t}/{?}/{?}, got {t}/{?}/{?}\n",
+                .{ @tagName(step), model.state, model.channel, expected_physical, actual, actual_channel, physical },
+            );
+            divergences.getPtr(step).* += 1;
+        }
+    }
+}

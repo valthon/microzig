@@ -23,6 +23,13 @@ pub fn build(b: *std.Build) void {
     }) });
     const test_step = b.step("test", "Run host tests, firmware compile-error checks and the application HAL compile test");
     test_step.dependOn(&b.addRunArtifact(selftest).step);
+    if (b.graph.host.result.os.tag == .linux) {
+        const offline = b.addSystemCommand(&.{"bash"});
+        offline.addFileArg(b.path("test_no_openthread.sh"));
+        offline.addArg(b.graph.zig_exe);
+        offline.setCwd(b.path(""));
+        test_step.dependOn(&offline.step);
+    }
 
     const rcp_uart_tests = b.addTest(.{ .root_module = b.createModule(.{
         .root_source_file = b.path("src/openthread_rcp_uart.zig"),

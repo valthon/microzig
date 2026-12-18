@@ -4,6 +4,7 @@
     .version = "0.0.0",
     .dependencies = .{
         .@"microzig/build-internals" = .{ .path = "../../../build-internals" },
+        .openthread = .{ .path = "../../../modules/openthread", .lazy = true },
         .regz = .{ .path = "../../../tools/regz", .lazy = true },
         .foundationlibc = .{ .path = "../../../modules/foundation-libc", .lazy = true },
         .nrfx = .{

@@ -13,6 +13,7 @@ const Features = struct {
 };
 
 pub fn build(b: *std.Build) void {
+    const fixture_profile = b.option(u8, "test_profile", "Isolate each Nordic host fixture module") orelse 0;
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
     const features: Features = .{
@@ -35,6 +36,7 @@ pub fn build(b: *std.Build) void {
         if (features.multiple or features.cli or features.commissioner)
             @panic("RCP supports one instance and has no CLI or commissioner");
         configure_rcp(b, module, upstream, target, optimize);
+        if (fixture_profile != 0) module.addCMacro("OPENTHREAD_CONFIG_ASSERT_ENABLE", "1");
         return;
     }
     const tls = b.dependencyLazy("mbedtls", .{}) catch return;
@@ -124,6 +126,7 @@ pub fn build(b: *std.Build) void {
     const host_microzig = add_test_microzig(b, rcp, b.graph.host, optimize);
     rcp_tests.root_module.addImport("openthread", rcp);
     rcp_tests.root_module.addAnonymousImport("receive_contract", .{ .root_source_file = b.path("test/receive_contract.zig") });
+    rcp_tests.root_module.addAnonymousImport("nordic_fixture", .{ .root_source_file = b.addWriteFiles().add("no_nordic.zig", "pub const available = false;") });
     rcp_tests.root_module.addImport("microzig", host_microzig);
     test_step.dependOn(&b.addRunArtifact(rcp_tests).step);
 

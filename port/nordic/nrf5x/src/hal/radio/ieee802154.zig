@@ -19251,3 +19251,165 @@ fn check_retired_poll_between_grants(sleep: bool) !void {
     coex_service();
     try std.testing.expectEqual(requests, sdc.fake.request_calls);
 }
+
+pub const available = @import("builtin").is_test;
+
+pub const SpinelFixture = struct {
+    radio: Radio,
+    var fault_on_admit: bool = false;
+    var probes_until_fault: u8 = 0;
+    pub const coexistence = coex_enabled;
+
+    pub fn init(self: *SpinelFixture) !void {
+        microzig.Fixture.reset();
+        if (coex_enabled) sdc.fake = .{};
+        fault_on_admit = false;
+        probes_until_fault = 0;
+        try self.radio.init(.{ .channel = 15, .rx_on_when_idle = true });
+    }
+
+    pub fn release(_: *SpinelFixture) void {
+        owner = null;
+    }
+
+    pub fn fault_on_next_admission(_: *SpinelFixture) void {
+        fault_on_admit = true;
+    }
+
+    pub fn fault_on_third_probe(_: *SpinelFixture) void {
+        probes_until_fault = 3;
+    }
+
+    pub fn is_quarantined(ptr: *anyopaque) bool {
+        if (probes_until_fault > 0) {
+            probes_until_fault -= 1;
+            if (probes_until_fault == 0) {
+                const self: *Radio = @ptrCast(@alignCast(ptr));
+                quarantine(self);
+            }
+        }
+        return Radio.is_quarantined(ptr);
+    }
+
+    fn admission_fault(ptr: *anyopaque) Error!void {
+        if (!fault_on_admit) return;
+        fault_on_admit = false;
+        const self: *Radio = @ptrCast(@alignCast(ptr));
+        quarantine(self);
+        return error.Aborted;
+    }
+
+    pub fn scan(ptr: *anyopaque, channel: u8, duration: u32) Error!void {
+        try admission_fault(ptr);
+        return Dispatch.energy_scan(ptr, channel, duration);
+    }
+
+    pub fn transmit(ptr: *anyopaque, tx: *const Interface.TxRequest, poll: bool) Error!void {
+        try admission_fault(ptr);
+        return Radio.transmit_with_poll_response(ptr, tx, poll);
+    }
+
+    pub fn physical_channel(self: *const SpinelFixture) ?u8 {
+        if (!self.radio.enabled or self.radio.operation != .idle or self.radio.phase != .rx) return null;
+        if (coex_enabled and !self.radio.coexistence().armed) return null;
+        const frequency = radio.FREQUENCY.read().FREQUENCY;
+        for (11..27) |channel| {
+            const ch: u8 = @intCast(channel);
+            if (channel_frequency(ch) == frequency) return ch;
+        }
+        return null;
+    }
+
+    pub fn receive(ptr: *anyopaque, channel: u8) Error!void {
+        if (coex_enabled) return Dispatch.receive(ptr, channel);
+        return Radio.receive_after_exchange(ptr, channel);
+    }
+
+    pub fn recover(ptr: *anyopaque, restore: bool) Error!?u8 {
+        if (coex_enabled) {
+            _ = Radio.take_fault_receive(ptr);
+            return null;
+        }
+        return Radio.recover_fault_receive(ptr, restore);
+    }
+
+    pub fn requests(_: *const SpinelFixture) usize {
+        return if (coex_enabled) @intCast(sdc.fake.request_calls) else microzig.fx.rx_enables;
+    }
+
+    pub fn grant(self: *SpinelFixture) void {
+        if (coex_enabled and self.radio.coexistence().wanted and self.radio.coexistence().session.get() != .granted) {
+            coex_service();
+            fake_start_slot();
+        }
+    }
+
+    pub fn lose_grant(self: *SpinelFixture) void {
+        if (coex_enabled and self.radio.coexistence().session.get() == .granted) {
+            _ = fake_end_slot();
+            _ = sdc.signal(sdc.MPSL_TIMESLOT_SIGNAL_SESSION_IDLE);
+        }
+    }
+
+    pub fn configure_idle(self: *SpinelFixture, enabled: bool) Error!void {
+        var config = self.radio.rx_settings.current().config;
+        config.rx_on_when_idle = enabled;
+        try self.radio.configure(config);
+    }
+
+    pub fn fault(self: *SpinelFixture) void {
+        quarantine(&self.radio);
+    }
+
+    fn quarantine(self: *Radio) void {
+        self.enter_fault(.unexpected_disabled);
+        // An unexpected DISABLED can be recovered without MPSL. Model the
+        // permanent outcome after retiring the operation and its events.
+        self.quarantined = true;
+    }
+
+    pub fn tx_starts(_: *const SpinelFixture) usize {
+        return microzig.fx.tx_starts;
+    }
+
+    pub fn grant_for_tx(self: *SpinelFixture) void {
+        self.grant();
+        if (coex_enabled) _ = coex_test_margin(&self.radio, 20_000);
+    }
+
+    pub fn abort_tx_at_margin(self: *SpinelFixture) !void {
+        if (!coex_enabled) return error.SkipZigTest;
+        _ = timed_fixture_radio();
+        try std.testing.expectEqual(Phase.tx, self.radio.phase);
+        self.lose_grant();
+    }
+
+    pub fn busy_cca(self: *SpinelFixture) !void {
+        _ = timed_fixture_radio();
+        try std.testing.expectEqual(Phase.tx_cca, self.radio.phase);
+        microzig.Fixture.dispatch_ready_rx();
+        _ = timed_fixture_radio();
+        microzig.Fixture.advance((self.radio.measurement_origin orelse return error.MissingCcaStart) +% ed_sample_us);
+        microzig.Fixture.raise(&radio.EVENTS_CCABUSY);
+        try std.testing.expect(timed_fixture_radio());
+        _ = timed_fixture_radio();
+    }
+
+    pub fn finish_scan(self: *SpinelFixture) !void {
+        // 128 us energy-detection samples. Resolve IRQs without foreground callbacks.
+        for (0..8) |_| {
+            if (self.radio.operation != .ed) break;
+            if (coex_enabled and self.radio.coexistence().waiting_for_procedure) {
+                self.lose_grant();
+                self.grant();
+            }
+            microzig.Fixture.dispatch_ready_rx();
+            if (coex_enabled) _ = microzig.Fixture.dispatch(.RADIO, fake_radio_irq);
+            if (coex_enabled and microzig.fx.producer != .ed) continue;
+            microzig.Fixture.advance(microzig.fx.tick +% 128);
+            microzig.Fixture.raise(&radio.EVENTS_EDEND);
+            if (coex_enabled) _ = microzig.Fixture.dispatch(.RADIO, fake_radio_irq) else _ = timed_fixture_radio();
+        }
+        try std.testing.expectEqual(Operation.idle, self.radio.operation);
+    }
+};
