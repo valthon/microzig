@@ -458,7 +458,7 @@ pub fn DeviceController(options: Options, Configurations: []const type) type {
             .rx_discard = false,
             .rx_data = undefined,
             .driver_data = null,
-            .driver_alloc = undefined,
+            .driver_alloc = configurations[0].initial_driver_alloc(),
         };
 
         /// Returns a pointer to the drivers
@@ -480,10 +480,7 @@ pub fn DeviceController(options: Options, Configurations: []const type) type {
             // that waits for its status packet is dropped with it: the host did not take that
             // packet and still talks to the address the device has.
             // And so is a control write whose data had not all arrived.
-            self.tx_slice = null;
-            self.tx_zlp = false;
-            self.new_address = null;
-            self.rx_setup = null;
+            self.cancel_control_transfer();
 
             const ret = switch (setup.request_type.recipient) {
                 .device => self.process_device_setup(device_itf, setup),
@@ -568,6 +565,15 @@ pub fn DeviceController(options: Options, Configurations: []const type) type {
             }
         }
 
+        fn cancel_control_transfer(self: *@This()) void {
+            self.new_address = null;
+            self.tx_slice = null;
+            self.tx_zlp = false;
+            self.rx_setup = null;
+            self.rx_len = 0;
+            self.rx_discard = false;
+        }
+
         /// Called by the device implementation on bus reset.
         pub fn on_bus_reset(self: *@This(), device_itf: *DeviceInterface) void {
             assert(!self.in_suspend_callback);
@@ -576,8 +582,9 @@ pub fn DeviceController(options: Options, Configurations: []const type) type {
 
             self.process_set_config(device_itf, 0);
 
-            // Reset our state.
-            self.* = .init;
+            // Driver allocations outlive each configuration, including across detach.
+            self.cancel_control_transfer();
+            self.remote_wakeup_enabled = false;
         }
 
         /// Called by the port when the bus enters suspend.
@@ -3160,6 +3167,18 @@ test "SET_CONFIGURATION with the current value opens the endpoints again" {
     try std.testing.expectEqual(3, dev.opened);
     try std.testing.expectEqual(1, dev.listened);
 
+    var line_state: types.SetupPacket = .{
+        .request_type = .{ .recipient = .interface, .type = .class, .direction = .out },
+        .request = @backingInt(drivers.CDC.ManagementRequestType.SetControlLineState),
+        .index = .from(0),
+        .length = .from(0),
+        .value = .from(1),
+    };
+    try std.testing.expectEqual(ack, ctl.drivers().?.serial.class_request(&line_state));
+    line_state.value = .from(0);
+    try std.testing.expectEqual(ack, ctl.drivers().?.serial.class_request(&line_state));
+    try std.testing.expectEqual(1, ctl.drivers().?.serial.dtr_drops());
+
     // The host selects the same configuration again, which puts its data toggles back at
     // DATA0. Only `ep_open` does that on the device's side, and the driver starts over.
     ctl.on_setup_req(&dev.interface, &test_set_configuration(1));
@@ -3167,11 +3186,39 @@ test "SET_CONFIGURATION with the current value opens the endpoints again" {
     try std.testing.expectEqual(6, dev.opened);
     try std.testing.expectEqual(2, dev.listened);
 
+    try std.testing.expectEqual(1, ctl.drivers().?.serial.dtr_drops());
+    try std.testing.expect(!ctl.drivers().?.serial.dtr);
+
     // Deselecting twice opens nothing and leaves no driver.
     ctl.on_setup_req(&dev.interface, &test_set_configuration(0));
     ctl.on_setup_req(&dev.interface, &test_set_configuration(0));
     try std.testing.expect(ctl.drivers() == null);
     try std.testing.expectEqual(6, dev.opened);
+}
+
+test "bus reset preserves the CDC DTR drop count" {
+    var dev: TestDevice = .{};
+    var ctl: HaltTestController = .init;
+    ctl.on_setup_req(&dev.interface, &test_set_configuration(1));
+    var line_state: types.SetupPacket = .{
+        .request_type = .{ .recipient = .interface, .type = .class, .direction = .out },
+        .request = @backingInt(drivers.CDC.ManagementRequestType.SetControlLineState),
+        .index = .from(0),
+        .length = .from(0),
+        .value = .from(1),
+    };
+    const serial = &ctl.drivers().?.serial;
+    try std.testing.expectEqual(ack, serial.class_request(&line_state));
+    line_state.value = .from(0);
+    try std.testing.expectEqual(ack, serial.class_request(&line_state));
+    line_state.value = .from(1);
+    try std.testing.expectEqual(ack, serial.class_request(&line_state));
+
+    ctl.on_bus_reset(&dev.interface);
+    try std.testing.expect(ctl.drivers() == null);
+    ctl.on_setup_req(&dev.interface, &test_set_configuration(1));
+    try std.testing.expectEqual(1, ctl.drivers().?.serial.dtr_drops());
+    try std.testing.expect(!ctl.drivers().?.serial.dtr);
 }
 
 test "SET_CONFIGURATION stalls unadvertised values without touching endpoints" {

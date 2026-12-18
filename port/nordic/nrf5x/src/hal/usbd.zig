@@ -1445,6 +1445,32 @@ pub const USBD = struct {
         return @intCast(size - scratch_slice.len);
     }
 
+    /// Retire the packet still in the hardware OUT slot at a protocol boundary.
+    /// The class must separately discard any packet already delivered to it.
+    pub fn discard_pending_out(self: *Self, num: usb.types.Endpoint.Num) void {
+        const i = @backingInt(num);
+        if (i == 0 or i >= NUM_EP or !self.endpoints_ready()) return;
+        const was_enabled = cpu.interrupt.is_enabled(.USBD);
+        defer if (was_enabled and !self.dma.faulted) cpu.interrupt.enable(.USBD);
+        usbd_interrupt_off();
+        if (self.dma.faulted) return;
+
+        const regs = peripherals.USBD;
+        if (regs.EVENTS_USBRESET.raw != 0) return;
+        const was_low_power = self.low_power;
+        if (was_low_power and !self.leave_low_power()) return;
+        defer if (was_low_power and !bus_active()) self.enter_low_power();
+
+        const bit = @as(u32, 1) << (16 + @as(u5, i));
+        if (!self.out.waiting[i] and regs.EPDATASTATUS.raw & bit == 0) return;
+        self.out.waiting[i] = false;
+        regs.EPDATASTATUS.write_raw(bit);
+        // nRF52840 Product Specification v1.11, USBD, Bulk and interrupt OUT
+        // transaction: writing SIZE.EPOUT releases the slot for the next packet.
+        // Preserve the data toggle and the class driver's listen state.
+        regs.SIZE.EPOUT[i].write_raw(0);
+    }
+
     /// On a data endpoint this lets `poll` report the next packet, and that is all: the
     /// endpoint takes a packet whenever it is empty (see out_flow.zig).
     fn ep_listen(
@@ -2116,6 +2142,44 @@ pub const testing = if (builtin.is_test) struct {
         dev.poll(&ctl);
         try std.testing.expect(ctl.drivers() == null);
         try std.testing.expect(dev.get_configuration_generation() != before_reset);
+    }
+
+    pub fn dtr_across_detach() !void {
+        const io = microzig.testing_io;
+        io.reset();
+        defer io.reset();
+        var dev: USBD = .{ .interface = .{ .vtable = &USBD.vtable }, .power = .connected };
+        var ctl: ConfigurationController = .init;
+        const regs = peripherals.USBD;
+        regs.BREQUEST.raw = @backingInt(usb.types.SetupRequest.set_configuration);
+        regs.WVALUEL.raw = 1;
+        regs.EVENTS_EP0SETUP.raw = 1;
+        dev.poll(&ctl);
+        var line_state: usb.types.SetupPacket = .{
+            .request_type = .{ .recipient = .interface, .type = .class, .direction = .out },
+            .request = @backingInt(usb.drivers.CDC.ManagementRequestType.SetControlLineState),
+            .index = .from(0),
+            .length = .from(0),
+            .value = .from(1),
+        };
+        const serial = &(ctl.drivers() orelse return error.ExpectedConfiguration).serial;
+        try std.testing.expect(serial.class_request(&line_state) != null);
+        line_state.value = .from(0);
+        try std.testing.expect(serial.class_request(&line_state) != null);
+        try std.testing.expectEqual(1, serial.dtr_drops());
+
+        peripherals.POWER.EVENTS_USBREMOVED.raw = 1;
+        dev.poll(&ctl);
+        try std.testing.expectEqual(.detached, dev.power);
+        try std.testing.expect(ctl.drivers() == null);
+
+        // Model enumeration once the port has reconnected.
+        dev = .{ .interface = .{ .vtable = &USBD.vtable }, .power = .connected };
+        regs.EVENTS_EP0SETUP.raw = 1;
+        dev.poll(&ctl);
+        const reopened = &(ctl.drivers() orelse return error.ExpectedConfiguration).serial;
+        try std.testing.expectEqual(1, reopened.dtr_drops());
+        try std.testing.expect(!reopened.dtr);
     }
 
     pub fn foreground_poll() !void {
@@ -3826,4 +3890,23 @@ test "init enables the cycle counter and ignores a failure to" {
     suspend_io.counter_available = true;
     _ = USBD.init();
     try std.testing.expect(suspend_io.counter_enabled);
+}
+
+test "Nordic OUT session discard releases hardware packet without closing the listen" {
+    const io = microzig.testing_io;
+    const regs = peripherals.USBD;
+    const n = 2;
+    const bit = @as(u32, 1) << (16 + n);
+    for ([_]bool{ false, true }) |reported_to_hal| {
+        io.reset();
+        var dev: USBD = .{ .interface = .{ .vtable = &USBD.vtable }, .power = .connected };
+        _ = dev.out.listen(n);
+        regs.SIZE.EPOUT[n].raw = 3;
+        if (reported_to_hal) dev.out.arrived(n) else regs.EPDATASTATUS.raw = bit;
+
+        dev.discard_pending_out(@fromBackingInt(n));
+        try std.testing.expect(!dev.out.waiting[n]);
+        try std.testing.expect(dev.out.listening[n]);
+        try std.testing.expectEqual(0, regs.SIZE.EPOUT[n].raw);
+    }
 }
