@@ -12,7 +12,7 @@
 //! S4: BOOT, 100MS/500MS/GPIO, final PASS P=12 F=0 if all pass.
 //! S3/S4 accept USB loss: a failed USB check makes the final screen FAIL.
 //! S5: BOOT, detach/reset/attach and USB probes, final PASS P=5 F=0 expected.
-//! S6: BOOT, RECONNECT/100MS/500MS and nonce exchanges, PASS P=13 F=0 expected.
+//! S6: BOOT, RECONNECT/100MS/500MS, nonce exchanges, GPIO, PASS P=14 F=0 expected.
 //! In all stages any failed check instead leaves inverted FAIL with its counts,
 //! and line 2 names the first check that failed (e.g. HOST SOF) instead of DONE.
 //! CODE retains ALL original meanings documented below, including HAL 80..92,
@@ -44,12 +44,12 @@
 //! recognizable as fewer than eight edges. Capture continuously before load_ram.
 //!
 //! s6: reconnect() without sleep, then 100 ms and 500 ms sleeps using the
-//! disconnect_and_reenumerate policy, all three sharing one
+//! disconnect_and_reenumerate policy, all four sharing one
 //! usb_serial_jtag.Attachment owned by the test. Before the first phase,
 //! usb_serial_jtag.wait_for_host (<=2 s) records an attached host in that
 //! Attachment; its result and wait time repeat on USB as the info line
 //! "SELFTEST sleep_s6 info wait_for_host host_seen=<bool> wait_us=<n>",
-//! which is not a check: it is outside the twelve checks, DONE and the
+//! which is not a check: it is outside the thirteen checks, DONE and the
 //! beacon. Each phase runs once; all results repeat forever on USB and the
 //! beacon. Host procedure: after EACH detach close the old COM handle and
 //! reopen the re-enumerated port; 1.5 s after opening send exactly "USJ?";
@@ -71,6 +71,14 @@
 //! reconnect, 100ms, 500ms, respectively: operation, bus_reset, cdc_in, cdc_out.
 //! Operation checks exact CONF0/INT_ENA restoration; sleep also requires timer
 //! wake and RTC elapsed minus active UNIT1 time consistent with CPU stall.
+//! Appended GPIO check: index 13 (0x7d/0xad); index 12 remains DISPLAY.
+//! After the three nonce phases, GPIO0 needs no external stimulus: its pull-up
+//! is already high before rising-edge CPU delivery is enabled. High-level
+//! GPIO wake has a 500 ms timer fallback and disconnect_and_reenumerate USB.
+//! Reopen the port after this fourth detach; no nonce exchange is needed.
+//! gpio_interrupt passes only for GPIO-only wake, clear GPIO.STATUS bit 0,
+//! zero ISR entries, and exact GPIO.PIN[0] restoration. USB reports the raw
+//! observations as well as the appended PASS/FAIL line.
 //! 0x63/64=end frame all passed/at least one failed.
 //! Failed checks stay failed even if a subsequent phase recovers the host.
 //!
@@ -275,6 +283,7 @@ var first_failed: ?u8 = null;
 /// Short check names for the final screen (font: A-Z, 0-9, space, = : - /).
 fn failed_name(index: u8) []const u8 {
     if (index == 12) return "DISPLAY";
+    if (build_stage == 6 and index == 13) return "GPIO IRQ";
     const names: []const []const u8 = if (build_stage == 6)
         &.{ "RECON OP", "RECON BUSRST", "RECON CDCIN", "RECON CDCOUT", "100 OP", "100 BUSRST", "100 CDCIN", "100 CDCOUT", "500 OP", "500 BUSRST", "500 CDCIN", "500 CDCOUT" }
     else
@@ -283,7 +292,7 @@ fn failed_name(index: u8) []const u8 {
 }
 
 fn show_code(code: u8) void {
-    if (code >= 0xa0 and code <= 0xac and first_failed == null) first_failed = code - 0xa0;
+    if (code >= 0xa0 and code <= 0xad and first_failed == null) first_failed = code - 0xa0;
     if (display_busy or display_final) return;
     if (display_deferred) {
         // The HAL's bounded trace has fewer than 32 milestones per call.
@@ -910,6 +919,20 @@ fn exchange(line: []const u8, expected: []const u8) bool {
     }
 }
 
+const gpio_irq = microzig.cpu.interrupt;
+const gpio_wake_pin = hal.gpio.num(0);
+var gpio_irq_entries: u32 = 0;
+
+pub const microzig_options: microzig.Options = .{
+    .interrupts = .{ .interrupt1 = .{ .c = sleep_gpio_interrupt } },
+};
+
+fn sleep_gpio_interrupt(_: *microzig.cpu.TrapFrame) callconv(.c) void {
+    gpio_irq_entries += 1;
+    // Preserve the status evidence, and bound delivery even on a broken HAL.
+    gpio_irq.disable(.interrupt1);
+}
+
 // No logger calls while checking endpoint traffic: only the nonce may be queued.
 fn stage_six() noreturn {
     const usj = hal.usb_serial_jtag;
@@ -1003,6 +1026,60 @@ fn stage_six() noreturn {
         for (results[base..][0..4], base..) |result, i|
             beacon(@as(u8, if (result.passed) 0x70 else 0xa0) + @as(u8, @intCast(i)));
     }
+    var gpio_result: Result = .{ .name = "gpio_interrupt" };
+    var gpio_status: bool = false;
+    var gpio_restored = false;
+    var gpio_entries: u32 = 0;
+    if (calibrated) {
+        const GPIO = microzig.chip.peripherals.GPIO;
+        gpio_irq.disable(.interrupt1);
+        gpio_wake_pin.apply(.{ .input_enable = true, .pull = .up });
+        hal.rom.delay_us(100);
+        gpio_irq.set_type(.interrupt1, .level);
+        gpio_irq.set_priority(.interrupt1, .highest);
+        gpio_irq.map(.gpio, .interrupt1);
+        gpio_wake_pin.set_interrupt_type(.rising_edge);
+        gpio_wake_pin.set_interrupt_enabled(true);
+        gpio_wake_pin.clear_interrupt();
+        const pin_before = GPIO.PIN[0].raw;
+        const high_before = gpio_wake_pin.read() == 1;
+        gpio_irq.enable(.interrupt1);
+        gpio_irq.enable_interrupts();
+        progress(0x30);
+        while (usj.rx_fifo_available()) _ = usj.rx_fifo_read();
+        arm_watchdog(@intCast(@as(u64, rtc_elapsed) * 1_000_000 / sys_us), true);
+        if (use_oled) display_deferred = true;
+        const cause = sleep.enter_light_sleep(.{
+            .timer_ticks = @intCast(@as(u64, rtc_elapsed) * 500_000 / sys_us),
+            .gpio = .{ .pin = 0, .level = 1 },
+            .usb_policy = .disconnect_and_reenumerate,
+            .usb_reattach = reattach,
+            .trace = trace,
+        }) catch |err| failed: {
+            gpio_result.err = err;
+            break :failed null;
+        };
+        // Leave delivery enabled through a bounded post-return observation.
+        hal.rom.delay_us(100);
+        {
+            const cs = microzig.interrupt.enter_critical_section();
+            defer cs.leave();
+            gpio_entries = gpio_irq_entries;
+            gpio_status = gpio_wake_pin.interrupt_status();
+            gpio_restored = GPIO.PIN[0].raw == pin_before;
+            gpio_irq.disable(.interrupt1);
+        }
+        gpio_result.passed = if (cause) |wake| high_before and gpio_wake_pin.read() == 1 and
+            wake.gpio and !wake.timer and !gpio_status and gpio_entries == 0 and gpio_restored else false;
+        if (cause) |wake| gpio_result.cause = wake.raw;
+        gpio_wake_pin.set_interrupt_enabled(false);
+        gpio_wake_pin.set_interrupt_type(.disabled);
+        gpio_wake_pin.clear_interrupt();
+        gpio_irq.map(.gpio, null);
+        hal.wdt.Rtc.disable();
+        RTC.OPTION1.modify(.{ .FORCE_DOWNLOAD_BOOT = 0 });
+        resume_display();
+    }
     report_delay(1500);
     while (true) {
         std.log.info("SELFTEST sleep_s6 info wait_for_host host_seen={} wait_us={d}", .{ host_seen, host_wait_us });
@@ -1015,7 +1092,14 @@ fn stage_six() noreturn {
                 result.nonce, if (result.err) |err| @errorName(err) else "none",
             });
         }
-        finish(pass, results.len - pass);
+        beacon(if (gpio_result.passed) 0x7d else 0xad);
+        pass += @intFromBool(gpio_result.passed);
+        std.log.info("SELFTEST sleep_s6 gpio_interrupt: {s} wake=0x{x} status={} entries={d} restored={} error={s}", .{
+            if (gpio_result.passed) "PASS" else "FAIL", gpio_result.cause,
+            gpio_status,                                gpio_entries,
+            gpio_restored,                              if (gpio_result.err) |err| @errorName(err) else "none",
+        });
+        finish(pass, results.len + 1 - pass);
         if (use_oled) std.log.info("SELFTEST sleep_s6 display: {s}", .{if (display_failed) "FAIL" else "PASS"});
         std.log.info("SELFTEST sleep_s6 DONE pass={d} fail={d}", .{ display_pass, display_fail });
         report_delay(1000);

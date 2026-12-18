@@ -326,7 +326,7 @@ Other results identify their boards and runs below; dates are included where rec
 | `gdma` channel pairs 0–2, SRAM memory copy | yes | yes | `selftest_gdma`; exclusive channels, disjoint SRAM/descriptors, bounded wait | 15/15, 3 runs (24ebc5d1) | 16/16, 3 runs each on Super Mini ESP32-C6 and XIAO ESP32-C6 (24ebc5d1) |
 | `spi` master (SPI2), GDMA channel 0 transfers | yes | yes | `selftest_spi_dma`, Pico PIO mode-0 slave; requires external previous-frame echo, `DONE pass=8 fail=0` | 3/3 runs, `DONE pass=8 fail=0`, Pico 2 W peer | 3/3 runs, `DONE pass=8 fail=0`, Super Mini ESP32-C6, Pico 2 W peer |
 | `clocks.sleep` light sleep                    | yes | yes | `selftest_sleep_s*` (C3, OLED or beacon), `selftest_sleep_c6_s*` (C6) | see below | s1–s4, s6–s8 on Super Mini ESP32-C6 and XIAO ESP32-C6 (3 runs each); see "C6 light sleep and deep sleep" |
-| `clocks.sleep` deep sleep                     | no  | yes | `selftest_sleep_c6_s5` (image boot) | n/a | 3/3 on Super Mini ESP32-C6 and XIAO ESP32-C6; see "C6 light sleep and deep sleep" |
+| `clocks.sleep` deep sleep                     | image boot opt-in | yes | `selftest_sleep_c3_deep_*` (C3), `selftest_sleep_c6_s5` (C6) | every case on the C3 rev v0.4, including re-sleep from a woken boot and the hardware reject | 3/3 on Super Mini ESP32-C6 and XIAO ESP32-C6; see "C6 light sleep and deep sleep" |
 | `sigma_delta` (4 channels, signed density, divider 1–256) | yes | yes | `selftest_sigma_delta` | 3/3, 3 runs (24ebc5d1) | 3/3, 3 runs each on Super Mini ESP32-C6 and XIAO ESP32-C6 (24ebc5d1) |
 | `pcnt` (4 units, channel 0, signed 16-bit, polling watchpoints, 10-bit filter) | no | yes | `selftest_pcnt` | n/a | 9/9, 3 runs each on Super Mini ESP32-C6 and XIAO ESP32-C6 (24ebc5d1) |
 | `etm` (50 routes; 8 GPIO event/task groups, no interrupt allocation) | no | yes | `selftest_etm` | n/a | 5/5, 3 runs each on Super Mini ESP32-C6 and XIAO ESP32-C6 (24ebc5d1) |
@@ -1878,6 +1878,42 @@ Results on the C3 rev v0.4, 2026-11-20, OLED reporter, one run each:
   (`wait_for_host` with the test's `Attachment`, then reconnect without sleep and a 100 ms
   and a 500 ms sleep, each checked for a bus reset, the nonce echoed back and the OUT string),
   `wait_for_host` true after 3 us.
+
+### C3 deep sleep
+
+Pass `mb.ports.esp.with_c3_deep_sleep(mb.ports.esp.chips.esp32_c3)` as the firmware
+target. This opts the standard C3 flash image into early wake capture and the RTC FAST
+retained-memory layout. Use a qualified SPI bootloader and valid flash boot straps.
+The bootloader must preserve the wake latches and RTC FAST data through handoff.
+ESP32-C3 TRM v1.4 §§7.2, 9.4.3 and 9.6 describe the flash and wake path.
+
+Call `hal.sleep.enter_deep_sleep` from foreground after quiescing application work and
+flushing the console. Set `timer_ticks` for a relative RTC slow-clock interval and
+`deep_gpio` for active-high or active-low GPIO0–5. GPIO0/1 also require an
+explicit board declaration in `deep_gpio01_available`. Enable `allow_usb_loss`
+when using USB Serial/JTAG. A successful request restarts the application. Call
+`hal.sleep.wake_cause()` after startup for the raw reset reason and timer/GPIO
+attribution. GPIO wake reports the latched pins. Use `linksection(hal.sleep.retained_section())`
+for uninitialized retained data, then validate an application cookie before reuse.
+
+The production watchdog protects active entry and wake boot, with the ESP-IDF v6.1.1
+pause-in-sleep policy. A stalled RTC FSM with a paused watchdog needs an external
+RTC-domain reset. Bench images arm an independent RTC watchdog deadline that counts
+through sleep. See the [deep-sleep design](../../../docs/design/esp32c3-sleep.md) for
+the register citations, hardware admission and bench requirements.
+
+Build one case using `-Dexample=selftest_sleep_c3_deep_<case> -Doptimize=ReleaseSmall`
+from `examples/espressif/esp`. Send a line containing `?` to query the case and boot
+status. Arm a new run with `S <hex-token> [mode]` and retain the token across USB
+detach. Reopen CDC and query status for its one result. For `multi`, modes 0, 1 and 2
+expect timer, GPIO4 and GPIO3 respectively. For `gpio_low`, mode 1 selects external
+bias. For `asserted` and `pad_settle`, use the design's two stimulus sequences and
+mode 1 for the boundary assertion or held-active test respectively. The host must
+observe VDD_SPI off for the recovery verdict.
+
+After adding the firmware, call configure_c3_deep_image on the ESP port build type
+with fw.exe before installing it. The relocation checker needs the linked ELF
+symbols and relocations.
 
 ### C6 light sleep and deep sleep
 
