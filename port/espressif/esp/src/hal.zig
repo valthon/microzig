@@ -6,31 +6,44 @@ const microzig = @import("microzig");
 
 pub const lp_core = unported("lp_core", if (compatibility.chip == .esp32_c6) @import("hal/lp_core.zig") else void);
 pub const lp_companion_enabled = @import("hal/lp_companion_config.zig").enabled;
-pub const lp_companion = if (lp_companion_enabled) @import("hal/lp_companion_hp.zig").Api else void;
+pub const lp_companion = if (is_s31) s31_unported("lp_companion", void) else if (lp_companion_enabled) @import("hal/lp_companion_hp.zig").Api else void;
 
-pub const cache = @import("hal/cache.zig");
-pub const adc = @import("hal/adc.zig");
-pub const sleep = clocks.sleep;
-pub const clocks = if (compatibility.chip == .esp32_h2) @import("hal/clocks/esp32_h2.zig") else @import("hal/clocks.zig");
+pub const cache = if (is_s31) s31_unported("cache", void) else @import("hal/cache.zig");
+pub const adc = if (is_s31) s31_unported("adc", void) else @import("hal/adc.zig");
+pub const sleep = if (is_s31) s31_unported("sleep", void) else clocks.sleep;
+pub const clocks = switch (compatibility.chip) {
+    .esp32_s31 => @import("hal/clocks/esp32_s31.zig"),
+    .esp32_h2 => @import("hal/clocks/esp32_h2.zig"),
+    else => @import("hal/clocks.zig"),
+};
 pub const compatibility = @import("hal/compatibility.zig");
 pub const drivers = unported("drivers", @import("hal/drivers.zig"));
-pub const efuse = if (compatibility.chip == .esp32_h2) @import("hal/efuse_h2.zig") else @import("hal/efuse.zig");
-pub const nvs_flash = @import("hal/nvs_flash.zig");
-pub const nvs = @import("hal/nvs.zig");
-pub const partition_table = @import("hal/partition_table.zig");
-pub const flash = @import("hal/flash.zig");
-pub const parl_io = if (compatibility.chip == .esp32_c3) void else @import("hal/parl_io.zig");
-pub const dedicated_gpio = @import("hal/dedicated_gpio.zig");
-pub const gdma = @import("hal/gdma.zig");
+pub const efuse = switch (compatibility.chip) {
+    .esp32_s31 => @import("hal/efuse_s31.zig"),
+    .esp32_h2 => @import("hal/efuse_h2.zig"),
+    else => @import("hal/efuse.zig"),
+};
+pub const nvs_flash = if (is_s31) s31_unported("nvs_flash", void) else @import("hal/nvs_flash.zig");
+pub const nvs = if (is_s31) s31_unported("nvs", void) else @import("hal/nvs.zig");
+pub const partition_table = if (is_s31) s31_unported("partition_table", void) else @import("hal/partition_table.zig");
+pub const flash = if (is_s31) s31_unported("flash", void) else @import("hal/flash.zig");
+pub const parl_io = if (is_s31) s31_unported("parl_io", void) else if (compatibility.chip == .esp32_c3) void else @import("hal/parl_io.zig");
+pub const dedicated_gpio = if (is_s31) s31_unported("dedicated_gpio", void) else @import("hal/dedicated_gpio.zig");
+pub const gdma = if (is_s31) s31_unported("gdma", void) else @import("hal/gdma.zig");
 pub const gpio = @import("hal/gpio.zig");
-pub const i2s = @import("hal/i2s.zig");
-pub const i2c = @import("hal/i2c.zig");
+pub const i2s = if (is_s31) s31_unported("i2s", void) else @import("hal/i2s.zig");
+pub const i2c = if (is_s31) s31_unported("i2c", void) else @import("hal/i2c.zig");
 pub const ledc = switch (compatibility.chip) {
     .esp32_c3 => @import("hal/ledc.zig"),
     .esp32_c6, .esp32_h2 => @import("hal/ledc/esp32_c6.zig"),
+    .esp32_s31 => s31_unported("ledc", void),
 };
-pub const radio = if (compatibility.chip == .esp32_h2) @import("hal/radio/esp32_h2.zig") else @import("hal/radio.zig");
-pub const rng = struct {
+pub const radio = if (is_s31) s31_unported("radio", void) else if (compatibility.chip == .esp32_h2) @import("hal/radio/esp32_h2.zig") else @import("hal/radio.zig");
+pub const rng = if (is_s31) struct {
+    pub const random_u32 = rng_impl.random_u32;
+    pub const read = rng_impl.read;
+    pub const startup_result = rng_impl.s31_startup_result;
+} else struct {
     pub const random_u32 = rng_impl.random_u32;
     pub const read = rng_impl.read;
     /// Number of controller RNG timing failures, wrapping at 32 bits.
@@ -39,23 +52,38 @@ pub const rng = struct {
     pub const sar_entropy_ready = rng_impl.sar_entropy_ready;
     pub const random_u32_checked = rng_impl.random_u32_checked;
 };
-pub const rmt = @import("hal/rmt.zig");
-pub const rom = @import("hal/rom.zig");
-pub const rtos = @import("hal/rtos.zig");
-pub const spi = @import("hal/spi.zig");
-pub const system = @import("hal/system.zig");
+pub const rmt = if (is_s31) s31_unported("rmt", void) else @import("hal/rmt.zig");
+pub const rom = if (is_s31) s31_unported("rom", void) else @import("hal/rom.zig");
+pub const rtos = if (is_s31) s31_unported("rtos", void) else @import("hal/rtos.zig");
+pub const spi = if (is_s31) s31_unported("spi", void) else @import("hal/spi.zig");
+pub const system = if (is_s31) @import("hal/system/esp32_s31.zig") else @import("hal/system.zig");
 pub const systimer = @import("hal/systimer.zig");
-pub const timer = @import("hal/timer.zig");
-pub const wdt = if (lp_companion_enabled) @import("hal/wdt.zig").CompanionApi else @import("hal/wdt.zig");
+pub const timer = if (is_s31) s31_unported("timer", void) else @import("hal/timer.zig");
+pub const wdt = if (is_s31) struct {
+    pub const disable_at_boot = @import("hal/wdt.zig").disable_at_boot;
+} else if (lp_companion_enabled) @import("hal/wdt.zig").CompanionApi else @import("hal/wdt.zig");
 pub const time = @import("hal/time.zig");
-pub const temperature = @import("hal/temperature.zig");
-pub const twai = @import("hal/twai.zig");
+pub const temperature = if (is_s31) s31_unported("temperature", void) else @import("hal/temperature.zig");
+pub const twai = if (is_s31) s31_unported("twai", void) else @import("hal/twai.zig");
 pub const uart = @import("hal/uart.zig");
 pub const usb_serial_jtag = @import("hal/usb_serial_jtag.zig");
 fn unported(comptime name: []const u8, comptime module: type) type {
+    compatibility.require_not_esp32_s31("hal." ++ name);
     compatibility.require_not_esp32_h2("hal." ++ name);
     return module;
 }
+const is_s31 = compatibility.chip == .esp32_s31;
+
+fn s31_unported(comptime name: []const u8, comptime module: type) type {
+    compatibility.require_not_esp32_s31("hal." ++ name);
+    return module;
+}
+
+const S31_RtosOptions = struct { enable: bool = false };
+const S31_RadioOptions = struct {
+    radios: struct { wifi: bool = false, ble: bool = false, ieee802154: bool = false } = .{},
+};
+
 comptime {
     if (!builtin.is_test) {
         const radios = microzig.options.hal.radio.radios;
@@ -65,7 +93,12 @@ comptime {
             @import("hal/lp_companion_config.zig").validate();
             @import("hal/lp_companion_hp.zig").export_cpu_hooks();
         }
-        if (compatibility.chip != .esp32_h2) {
+        if (is_s31) {
+            if (radios.wifi or radios.ble or radios.ieee802154)
+                compatibility.require_not_esp32_s31("hal.radio");
+            if (microzig.options.hal.rtos.enable)
+                compatibility.require_not_esp32_s31("hal.rtos");
+        } else if (compatibility.chip != .esp32_h2) {
             radios.validate();
             if (compatibility.chip == .esp32_c6 and radios.ble) _ = @import("with_ble");
         } else if (radios.ble and radios.ieee802154) {
@@ -76,7 +109,7 @@ comptime {
             _ = @import("esp-h2-ble-archives");
         }
         // Keep otherwise unused register accessors in firmware compile coverage.
-        if (compatibility.chip != .esp32_h2)
+        if (!is_s31 and compatibility.chip != .esp32_h2)
             @export(&compile_check_accessors, .{ .name = "esp_compile_check_accessors" });
 
         // export atomic intrinsics
@@ -95,8 +128,8 @@ pub const HAL_Options = struct {
         secure_version: u32 = 0,
         version: []const u8 = "0.0.0",
     } = .{},
-    rtos: rtos.Options = .{},
-    radio: radio.Options = .{},
+    rtos: if (is_s31) S31_RtosOptions else rtos.Options = .{},
+    radio: if (is_s31) S31_RadioOptions else radio.Options = .{},
     /// Recover USB Serial/JTAG at startup after RWDT core reset on C6 or watchdog reset on H2.
     /// Disable when the application manages USB recovery itself.
     recover_usb_at_startup: bool = true,
@@ -131,6 +164,10 @@ pub fn init() void {
 /// Allows you to easily swap the clock config while using the recommended init sequence. To be used
 /// with a custom `init()` function.
 pub fn init_sequence(clock_cfg: clocks.Config) void {
+    if (is_s31) {
+        system.init(clock_cfg);
+        return;
+    }
     if (comptime lp_companion_enabled) {
         @import("hal/lp_companion_hp.zig").init_sequence(clock_cfg);
         return;
@@ -249,13 +286,13 @@ test "BLE controller API exposes only application declarations" {
     try std.testing.expect(!@hasDecl(rng, "random_u32_spaced"));
 }
 
-pub const sigma_delta = @import("hal/sigma_delta.zig");
+pub const sigma_delta = if (is_s31) s31_unported("sigma_delta", void) else @import("hal/sigma_delta.zig");
 
-pub const pcnt = @import("hal/pcnt.zig");
+pub const pcnt = if (is_s31) s31_unported("pcnt", void) else @import("hal/pcnt.zig");
 
-pub const etm = @import("hal/etm.zig");
+pub const etm = if (is_s31) s31_unported("etm", void) else @import("hal/etm.zig");
 
-pub const mcpwm = @import("hal/mcpwm.zig");
+pub const mcpwm = if (is_s31) s31_unported("mcpwm", void) else @import("hal/mcpwm.zig");
 
 pub const lp_io = unported("lp_io", if (compatibility.chip == .esp32_c6) if (lp_companion_enabled) @import("hal/lp_io.zig").CompanionApi else @import("hal/lp_io.zig") else void);
 
@@ -263,18 +300,19 @@ pub const lp_timer = switch (compatibility.chip) {
     .esp32_c3 => unported("lp_timer", void),
     .esp32_c6 => @import("hal/lp_timer.zig"),
     .esp32_h2 => @import("hal/lp_timer_h2.zig"),
+    .esp32_s31 => s31_unported("lp_timer", void),
 };
 
 pub const lp_uart = unported("lp_uart", if (compatibility.chip == .esp32_c6) if (lp_companion_enabled) @import("hal/lp_uart.zig").CompanionApi else @import("hal/lp_uart.zig") else void);
 
 pub const lp_i2c = unported("lp_i2c", if (compatibility.chip == .esp32_c6) if (lp_companion_enabled) @import("hal/lp_i2c.zig").CompanionApi else @import("hal/lp_i2c.zig") else void);
 
-pub const sha = @import("hal/sha.zig");
+pub const sha = if (is_s31) s31_unported("sha", void) else @import("hal/sha.zig");
 
-pub const aes = @import("hal/aes.zig");
+pub const aes = if (is_s31) s31_unported("aes", void) else @import("hal/aes.zig");
 
-pub const rsa = @import("hal/rsa.zig");
+pub const rsa = if (is_s31) s31_unported("rsa", void) else @import("hal/rsa.zig");
 
-pub const ecc = @import("hal/ecc.zig");
+pub const ecc = if (is_s31) s31_unported("ecc", void) else @import("hal/ecc.zig");
 
 const rng_impl = @import("hal/rng.zig");

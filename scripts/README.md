@@ -16,6 +16,13 @@ and prints a reason for each skipped radio image. ELF files are compared after
 change that only moves debug information or symbols does not count; the flashed
 images are compared whole.
 
+An ESP app image embeds the SHA-256 of its whole ELF, so a change to a source file shared
+with other chips moves debug line information and changes every ESP `.bin` that uses the
+file, though no flashed instruction changed. With `IMAGE_COMPARE_ESP_ELF_HASH=ignore`, ESP
+`.bin` files are compared with that hash and the checksum and digest over it cleared
+(`esp_image_strip_elf_hash.py`); every other byte still has to match. Direct-boot and
+flashless images carry no ELF hash and are compared whole either way.
+
 The command fails for identical commits, failed builds, missing or differing
 images, or an empty comparison. When adding a radio example, add its
 installed filename pattern and the reason for its exclusion to the script.

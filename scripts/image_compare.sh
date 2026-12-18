@@ -115,6 +115,12 @@ build_suite() {
             "$objcopy" --strip-all -- "$file" "$scratch/stripped.elf" ||
                 fail "$side could not strip $image"
             digest=$(sha256sum < "$scratch/stripped.elf")
+        elif [[ "$file" == *.bin && ${IMAGE_COMPARE_ESP_ELF_HASH:-} == ignore ]]; then
+            # The ESP app image's embedded ELF hash, and the checksum and digest over it,
+            # are cleared; every other byte, all flashed code and data, is compared.
+            python3 -I "$repo/scripts/esp_image_strip_elf_hash.py" "$file" "$scratch/stripped.bin" ||
+                fail "$side could not read $image as an ESP image"
+            digest=$(sha256sum < "$scratch/stripped.bin")
         else
             digest=$(sha256sum < "$file")
         fi

@@ -22,7 +22,7 @@ const CLI_Args = struct {
     output: ?[]const u8 = null,
     chip_id: ?ChipId = null,
     min_rev: u16 = 0x0000,
-    max_rev: u16 = 0xFFFF,
+    max_rev: ?u16 = null,
     no_digest: bool = false,
     flash_freq: ?FlashFreq = null,
     flash_mode: ?FlashMode = null,
@@ -197,7 +197,7 @@ fn convert(io: std.Io, gpa: std.mem.Allocator, dir: std.Io.Dir, cli_args: CLI_Ar
             var writer: std.Io.Writer = .fixed(flash_segments.items[0].data);
             // TODO: override time and date
             app_desc.min_efuse_blk_rev_full = cli_args.min_rev;
-            app_desc.max_efuse_blk_rev_full = cli_args.max_rev;
+            app_desc.max_efuse_blk_rev_full = cli_args.max_rev orelse 0xffff;
             app_desc.mmu_page_size = flash_mmu_page_size;
             app_desc.app_elf_sha256 = elf_file_hash;
             try writer.writeStruct(app_desc, .little);
@@ -266,7 +266,7 @@ fn convert(io: std.Io, gpa: std.mem.Allocator, dir: std.Io.Dir, cli_args: CLI_Ar
         .flash_pins_drive_settings = 0, // TODO: figure out what to set this to
         .chip_id = chip_id,
         .min_rev = cli_args.min_rev,
-        .max_rev = cli_args.max_rev,
+        .max_rev = cli_args.max_rev orelse default_max_revision(chip_id),
         .hash = !cli_args.no_digest,
     };
 
@@ -412,7 +412,19 @@ pub const chips: std.enums.EnumMap(esp_image.ChipId, Chip) = .init(.{
         .drom_map_start = 0x42000000,
         .drom_map_end = 0x43000000,
     },
+    // esptool v5.7.0, esptool/targets/esp32s31.py.
+    .esp32_s31 = .{
+        .irom_map_start = 0x40000000,
+        .irom_map_end = 0x54000000,
+        .drom_map_start = 0x40000000,
+        .drom_map_end = 0x54000000,
+    },
 });
+
+fn default_max_revision(chip_id: ChipId) u16 {
+    // ESP-IDF v6.1.1, esp_hw_support/port/esp32s31/Kconfig.hw_support.
+    return if (chip_id == .esp32_s31) 99 else 0xffff;
+}
 
 const Chip = struct {
     irom_map_start: usize,
@@ -490,6 +502,31 @@ const ExtendedFileHeader = struct {
         try writer.writeByte(@intFromBool(self.hash));
     }
 };
+
+test "S31 image header matches the IDF bootloader format" {
+    var bytes: [esp_image.IMAGE_HEADER_LEN]u8 = undefined;
+    var writer = std.Io.Writer.fixed(&bytes);
+    try (FileHeader{
+        .number_of_segments = 3,
+        .flash_mode = .dio,
+        .flash_size = .@"16mb",
+        .flash_speed_code = FlashFreq.header_code(.@"80m", .esp32_s31).?,
+        .entry_point = 0,
+    }).write_to(&writer);
+    try (ExtendedFileHeader{
+        .wp = .disabled,
+        .flash_pins_drive_settings = 0,
+        .chip_id = .esp32_s31,
+        .min_rev = CLI_Args.default.min_rev,
+        .max_rev = default_max_revision(.esp32_s31),
+        .hash = true,
+    }).write_to(&writer);
+    try std.testing.expectEqualSlices(u8, &.{ 0xe9, 3, 2, 0x4f }, bytes[0..4]);
+    try std.testing.expectEqualSlices(u8, &.{ 0x20, 0, 0, 0, 0, 99, 0 }, bytes[12..19]);
+    try std.testing.expectEqual(@as(?u4, 0), FlashFreq.header_code(.@"40m", .esp32_s31));
+    try std.testing.expectEqual(@as(?u4, 2), FlashFreq.header_code(.@"20m", .esp32_s31));
+    try std.testing.expectEqual(null, FlashFreq.header_code(.@"26m", .esp32_s31));
+}
 
 const SegmentInfo = struct {
     addr: usize,

@@ -4,6 +4,7 @@
 const chip = @import("compatibility.zig").chip;
 const is_h2 = chip == .esp32_h2;
 const chip_specific = switch (chip) {
+    .esp32_s31 => @compileError("hal.rmt is not ported to ESP32-S31"),
     .esp32_c3 => @import("rmt/esp32_c3.zig"),
     .esp32_c6, .esp32_h2 => @import("rmt/esp32_c6.zig"),
 };

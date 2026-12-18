@@ -4,6 +4,7 @@
 
 const compatibility = @import("compatibility.zig");
 const impl = switch (compatibility.chip) {
+    .esp32_s31 => @compileError("hal.flash is not ported to ESP32-S31"),
     .esp32_c3 => @import("flash/esp32_c3.zig"),
     .esp32_c6 => @import("flash/esp32_c6.zig"),
     .esp32_h2 => @import("flash/esp32_h2.zig"),
@@ -170,6 +171,7 @@ pub const Flash = struct {
             const load = @extern(*const u8, .{ .name = "microzig_data_load_start", .linkage = .weak });
             const start = @intFromPtr(load);
             const drom: usize = switch (compatibility.chip) {
+                .esp32_s31 => @compileError("hal.flash is not ported to ESP32-S31"),
                 .esp32_c3 => 0x3c00_0000,
                 // H2: ESP-IDF v6.1.1 soc/esp32h2/include/soc/soc.h (SOC_DROM_LOW).
                 .esp32_c6, .esp32_h2 => 0x4200_0000,

@@ -6,6 +6,7 @@
 const chip_specific = switch (@import("compatibility.zig").chip) {
     .esp32_c3 => @import("twai/esp32_c3.zig"),
     .esp32_c6, .esp32_h2 => @import("twai/esp32_c6.zig"),
+    .esp32_s31 => @compileError("hal.twai is not ported to ESP32-S31"),
 };
 pub const controller_count = chip_specific.controller_count;
 

@@ -33,6 +33,15 @@ pub const FlashFreq = enum(u4) {
     @"64m",
 
     pub fn header_code(freq: FlashFreq, chip: ChipId) ?u4 {
+        if (chip == .esp32_s31) {
+            // esptool v5.7.0, esp32s31.py inherits the ESP32-C5 codes.
+            return switch (freq) {
+                .@"80m" => 0xf,
+                .@"40m" => 0x0,
+                .@"20m" => 0x2,
+                else => null,
+            };
+        }
         if (chip == .esp32_h2) {
             // ESP-IDF v6.1.1 spi_flash/esp32h2/Kconfig.flash_freq lists the
             // supported rates. bootloader_support/include/esp_app_format.h
@@ -72,6 +81,7 @@ pub const ChipId = enum(u16) {
     esp32_c6 = 0x000d,
     esp32_h2 = 0x0010,
     esp32_p4 = 0x0012,
+    esp32_s31 = 0x0020,
 };
 
 pub const AppDesc = extern struct {

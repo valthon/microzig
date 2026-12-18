@@ -6,6 +6,7 @@ const rom = @import("rom.zig");
 
 pub fn init() void {
     switch (compatibility.chip) {
+        .esp32_s31 => @compileError("hal.cache is not ported to ESP32-S31"),
         // ESP-IDF v6.1.1 bootloader_support/src/bootloader_utility.c maps the image
         // and enables the cache before entering an H2 app.
         .esp32_h2 => {},

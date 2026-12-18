@@ -14,6 +14,7 @@ pub const FlashChip = extern struct {
 /// Microsecond delay using rom function.
 pub fn delay_us(us: u32) void {
     switch (compatibility.chip) {
+        .esp32_s31 => @compileError("hal.rom is not ported to ESP32-S31"),
         .esp32_c3 => functions.ets_delay_us(us),
         .esp32_c6, .esp32_h2 => functions.ets_delay_us(us),
     }
@@ -44,6 +45,7 @@ pub fn regi2c_write_mask(block: u8, host_id: u8, reg_add: u8, msb: u8, lsb: u8, 
 }
 
 pub const functions = switch (compatibility.chip) {
+    .esp32_s31 => @compileError("hal.rom is not ported to ESP32-S31"),
     .esp32_h2 => struct {
         pub extern fn esp_rom_software_reset_system() callconv(.c) noreturn;
         pub extern fn ets_delay_us(us: u32) callconv(.c) void;

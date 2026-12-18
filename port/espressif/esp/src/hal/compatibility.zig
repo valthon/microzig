@@ -5,6 +5,7 @@ pub const Chip = enum {
     esp32_c3,
     esp32_c6,
     esp32_h2,
+    esp32_s31,
 };
 
 pub const chip: Chip = blk: {
@@ -14,6 +15,8 @@ pub const chip: Chip = blk: {
         break :blk .esp32_c6;
     } else if (std.mem.eql(u8, microzig.config.chip_name, "ESP32-H2")) {
         break :blk .esp32_h2;
+    } else if (std.mem.eql(u8, microzig.config.chip_name, "ESP32-S31")) {
+        break :blk .esp32_s31;
     } else {
         @compileError(std.fmt.comptimePrint("Unsupported chip for ESP HAL: \"{s}\"", .{microzig.config.chip_name}));
     }
@@ -31,4 +34,10 @@ pub fn require_esp32_c3(comptime module: []const u8) void {
 pub fn require_not_esp32_h2(comptime module: []const u8) void {
     if (chip == .esp32_h2)
         @compileError(module ++ " is not ported to ESP32-H2");
+}
+
+/// Reject HAL modules outside the S31 bring-up scope before resolving their registers.
+pub fn require_not_esp32_s31(comptime module: []const u8) void {
+    if (chip == .esp32_s31)
+        @compileError(module ++ " is not ported to ESP32-S31");
 }

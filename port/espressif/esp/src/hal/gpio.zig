@@ -9,7 +9,7 @@ const std = @import("std");
 
 const compatibility = @import("compatibility.zig");
 
-/// Upper bound on pad numbering. Only bonded pads can be used on H2. The range is 0 to `pin_count - 1`.
+/// Upper bound on pad numbering. H2 and S31 expose only bonded pads.
 pub const pin_count = chip_specific.pin_count;
 
 /// Peripheral signals that can be routed onto a pin.
@@ -56,13 +56,21 @@ pub const Mask = enum(chip_specific.PinMask) {
     _,
 };
 
-pub fn num(n: u5) Pin {
+const PinNumber = if (compatibility.chip == .esp32_s31) u6 else u5;
+pub const num = if (compatibility.chip == .esp32_s31) s31_num else legacy_num;
+
+fn s31_num(n: u8) Pin {
+    chip_specific.require_pin(n);
+    return @fromBackingInt(@as(PinNumber, @intCast(n)));
+}
+
+fn legacy_num(n: u5) Pin {
     std.debug.assert(n < pin_count);
     if (compatibility.chip == .esp32_h2) chip_specific.require_valid_pad(n);
     return @fromBackingInt(n);
 }
 
-pub const Pin = enum(u5) {
+pub const Pin = enum(PinNumber) {
     _,
 
     pub const Config = struct {
@@ -176,7 +184,7 @@ pub const Pin = enum(u5) {
     }
 
     /// Select the trigger independently of CPU interrupt delivery. Enable the
-    /// input buffer first. Route `.gpio` with `microzig.cpu.interrupt.map` to
+    /// input buffer first. Route `.gpio` (S31: `.gpio0`) with `microzig.cpu.interrupt.map` to
     /// a level-type CPU interrupt and install its handler in microzig_options.
     pub fn set_interrupt_type(self: Pin, event: Event) void {
         chip_specific.set_interrupt_type(@backingInt(self), @backingInt(event));
@@ -221,4 +229,5 @@ pub const Pin = enum(u5) {
 const chip_specific = switch (compatibility.chip) {
     .esp32_c3 => @import("gpio/esp32_c3.zig"),
     .esp32_c6, .esp32_h2 => @import("gpio/esp32_c6.zig"),
+    .esp32_s31 => @import("gpio/esp32_s31.zig"),
 };

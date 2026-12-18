@@ -38,6 +38,7 @@ pub fn export_symbols() void {
     inline for (entries) |entry| {
         const Global = struct {
             var value: u32 = switch (compatibility.chip) {
+                .esp32_s31 => @compileError("hal.radio is not ported to ESP32-S31"),
                 .esp32_c3 => entry.esp32_c3,
                 .esp32_c6 => entry.esp32_c6,
                 .esp32_h2 => @compileError("the ESP32-H2 has no Wi-Fi"),

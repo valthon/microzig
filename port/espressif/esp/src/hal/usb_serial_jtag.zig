@@ -89,7 +89,7 @@ const pend_source = if (interrupt_slot != null) source: {
     const root = @import("root");
     const h2_phy_scheduler = @import("compatibility.zig").chip == .esp32_h2 and
         @hasDecl(microzig.hal, "phy_scheduler_options");
-    if ((options.rtos.enable or h2_phy_scheduler) and options.rtos.cpu_interrupt == pend)
+    if (@import("compatibility.zig").chip != .esp32_s31 and (options.rtos.enable or h2_phy_scheduler) and options.rtos.cpu_interrupt == pend)
         @compileError("usb_serial_jtag_log_pend conflicts with the scheduler software interrupt");
     if (@hasDecl(root, "esp_ieee802154_portable") and root.esp_ieee802154_portable.wake == pend)
         @compileError("usb_serial_jtag_log_pend conflicts with the portable 802.15.4 wake source");
@@ -105,7 +105,9 @@ inline fn set_service_pend(pending: bool) void {
 }
 
 fn caller_masked() bool {
-    return if (host_test) test_host.caller_masked() else !microzig.interrupt.globally_enabled() or microzig.cpu.interrupt.get_priority_threshold() != .zero;
+    if (host_test) return test_host.caller_masked();
+    if (@import("compatibility.zig").chip == .esp32_s31) return microzig.cpu.interrupt.dispatch_masked();
+    return !microzig.interrupt.globally_enabled() or microzig.cpu.interrupt.get_priority_threshold() != .zero;
 }
 
 pub const MaskedLatchStats = @import("systimer_read.zig").MaskedLatchStats;
@@ -190,6 +192,39 @@ pub inline fn service_body_active() bool {
 }
 
 const host_active_logger = if (@hasDecl(@import("root"), "stop_panic_runner")) logger else HeldTestLogger;
+
+/// S31 logger initialization. Retain the bootloader's PHY routing and host
+/// attachment when it already enabled both clocks. See ESP-IDF v6.1.1
+/// esp_hal_usb/esp32s31/include/hal/usb_serial_jtag_ll.h.
+pub fn init() error{ UsjPhyRemapped, BbpllCalibrationTimeout, SystimerUnavailable }!void {
+    if (@import("compatibility.zig").chip != .esp32_s31) {
+        init_interrupt();
+        return;
+    }
+    const peripherals = microzig.chip.peripherals;
+    const cs = microzig.interrupt.enter_critical_section();
+    defer cs.leave();
+    const phy = peripherals.LP_SYS.USB_CTRL.read();
+    if (phy.SW_HW_USB_PHY_SEL != 0 and phy.SW_USB_PHY_SEL != 0) return error.UsjPhyRemapped;
+    const started_bbpll = try @import("clocks/esp32_s31.zig").ensure_usb_bbpll(@import("systimer.zig"));
+    const apb = &peripherals.HP_SYS_CLKRST.USB_DEVICE_CTRL0;
+    const control = &peripherals.CNNT_SYS.SYS_HP_USB_DEVICE_CTRL;
+    const usb_clock_enabled = control.read().SYS_USB_DEVICE_48M_CLK_EN != 0;
+    if (started_bbpll or !usb_clock_enabled) {
+        // IDF soc/esp32s31/register/soc/cnnt_sys_reg.h:214-220.
+        // The USB device divides 480 MHz directly by ten.
+        peripherals.CNNT_SYS.SYS_USB_CLK_CTRL.modify(.{ .SYS_USB_48M_DIV_NUM = 9 });
+    }
+    if (apb.read().REG_USB_DEVICE_APB_CLK_EN == 0)
+        apb.modify(.{ .REG_USB_DEVICE_APB_CLK_EN = 1 });
+    if (!usb_clock_enabled)
+        control.modify(.{ .SYS_USB_DEVICE_48M_CLK_EN = 1 });
+    if (started_bbpll) {
+        control.modify(.{ .SYS_USB_DEVICE_RST_EN = 1 });
+        control.modify(.{ .SYS_USB_DEVICE_RST_EN = 0 });
+    }
+    init_interrupt();
+}
 
 /// Activate service mode with the call-driven logger quiescent.
 pub noinline fn init_interrupt() void {

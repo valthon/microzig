@@ -56,6 +56,11 @@ Loss reports give an upper bound on lost or truncated lines.
 - No rule depends on telling a handler from a masked caller, so the logger keeps no handler
   test. `rtos.zig:in_isr` reads `mscratch`, which the trap path maintains only with
   `cpu.interrupt_stack.enable`; an image without the RTOS can leave that off.
+- On CLIC chips (ESP32-S31) the body runs at interrupt level 1 and the
+  threshold stays where it was, so `caller_masked` becomes the CPU's `interrupt.dispatch_masked()`:
+  `MIE` clear, `mintstatus.MIL` ≥ 1, or a threshold that masks level 1. The
+  S31 logger init powers and qualifies the BBPLL when needed ([ESP CLIC design](esp-clic.md#consumer-trace),
+  [ESP32-S31 bring-up](esp32-s31.md#usj-needs-the-bbpll)).
 
 | State | Written by | Read by | Guard |
 | --- | --- | --- | --- |
