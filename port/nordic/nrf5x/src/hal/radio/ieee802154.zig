@@ -256,6 +256,7 @@ const Tx = struct {
     len: u8,
     sequence: ?u8,
     possible_data_request: bool,
+    allow_poll_response: bool = true,
     channel: u8,
     power: ?i8,
     csma_ca: bool,
@@ -270,6 +271,7 @@ const Tx = struct {
     // The verified sender ACK that goes with an earned acked terminal.
     earned_ack: ?Frame = null,
     receive_after: if (enhanced) bool else void = if (enhanced) false else {},
+    preserve_pre_air_rx: if (enhanced) bool else void = if (enhanced) false else {},
     plan: if (enhanced) mac.TxPlan else void = if (enhanced) .{} else {},
 
     fn charge_busy(self: *Tx, max_be: u4) bool {
@@ -935,6 +937,84 @@ const Measurement = union(enum) { energy: i8, cca: bool };
 
 var owner: ?*Radio = null;
 
+const FaultReceive = struct { channel: u8, from_poll: bool };
+
+// Ordinary listening intent. An armed frame retains its own channel and
+// request identity in RxHandoff; a poll or timed window owns its own RX arm.
+const ReceiveIntent = struct {
+    channel: u8,
+    target: union(enum) {
+        none: enum { quiet, closing },
+        one_shot: u64,
+        // An explicit Receive can still have an identity when idle RX is on.
+        continuous: ?u64,
+    } = .{ .none = .quiet },
+    /// An explicit Receive accepted while a poll response owns the receiver.
+    after_poll: ?u8 = null,
+    from_poll: bool = false,
+
+    fn init(channel: u8, idle_rx: bool) ReceiveIntent {
+        return .{ .channel = channel, .target = if (idle_rx) .{ .continuous = null } else .{ .none = .quiet } };
+    }
+
+    fn listens(self: *const ReceiveIntent) bool {
+        return self.target != .none;
+    }
+
+    fn request(self: *const ReceiveIntent) ?u64 {
+        return switch (self.target) {
+            .none => null,
+            .one_shot => |id| id,
+            .continuous => |id| id,
+        };
+    }
+
+    fn set_request(self: *ReceiveIntent, id: ?u64) void {
+        self.from_poll = false;
+        self.target = if (self.target == .continuous)
+            .{ .continuous = id }
+        else if (id) |token|
+            .{ .one_shot = token }
+        else
+            .{ .none = .quiet };
+    }
+
+    fn clear_request(self: *ReceiveIntent) void {
+        self.set_request(null);
+    }
+
+    fn continuous(self: *ReceiveIntent) void {
+        const id = self.request();
+        self.target = .{ .continuous = id };
+    }
+
+    fn retire(self: *ReceiveIntent) void {
+        self.target = .{ .none = .quiet };
+        self.after_poll = null;
+        self.from_poll = false;
+    }
+
+    fn close(self: *ReceiveIntent) void {
+        self.retire();
+        self.target = .{ .none = .closing };
+    }
+
+    fn cancel_close(self: *ReceiveIntent) void {
+        if (self.target == .none) self.target.none = .quiet;
+    }
+
+    fn take_close(self: *ReceiveIntent) bool {
+        if (self.target != .none or self.target.none != .closing) return false;
+        self.target.none = .quiet;
+        return true;
+    }
+
+    fn for_recovery(self: *const ReceiveIntent) ?FaultReceive {
+        if (self.after_poll) |channel| return .{ .channel = channel, .from_poll = true };
+        return if (self.listens()) .{ .channel = self.channel, .from_poll = self.from_poll } else null;
+    }
+};
+
 /// Stationary caller-owned storage. Serialize foreground calls and keep RADIO,
 /// TIMER3 and PPI 17–19 (14–16 when hal.ble is also enabled) available until deinit.
 /// Without hal.ble, the TIMER3 IRQ samples TEMP for anomaly 153 and RNG seeds the handle
@@ -942,9 +1022,7 @@ var owner: ?*Radio = null;
 /// pump samples temperature through hal.ble.temperature().
 pub const Radio = struct {
     rx_settings: RxSettingsVersions,
-    idle_close_pending: bool = false,
     enabled: bool = false,
-    rx_request: ?u64 = null,
     next_request: u64 = 0,
     arm_request: ?u64 = null,
     poll_response: ?PollResponse = null,
@@ -970,7 +1048,6 @@ pub const Radio = struct {
     // Keep the standalone field layout to preserve its firmware bytes.
     temp_deadline: if (coex_enabled) Slot else ?u32 = if (coex_enabled) .{} else null,
     temp_started: bool = false,
-    deferred_channel: ?u8 = null,
     rx_reserved: bool = false,
     rx_settled: bool = false,
     capture_prime: u32 = 0,
@@ -981,7 +1058,7 @@ pub const Radio = struct {
     measurement_result: ?Measurement = null,
     housekeeping: bool = false,
     overrun_before: usize = 0,
-    rx_channel: u8,
+    receive_intent: ReceiveIntent,
     adjustment: i8,
     random: std.Random.DefaultPrng,
 
@@ -990,6 +1067,7 @@ pub const Radio = struct {
     tx_attempt: TxAttempt = .{},
     pending_rx: ?Frame = null,
     pending_rx_request: ?u64 = null,
+    fault_receive: ?FaultReceive = null,
     rx_replacement: ?Phase = null,
     resolve_first_result: ?usize = null,
     staged_tx_start: ?u64 = null,
@@ -1028,9 +1106,6 @@ pub const Radio = struct {
         next_window: ?Window = null,
         window_arm: ?Window = null,
         window_cutoff: ?u32 = null,
-        // Sleep suspends the configured idle policy. A scheduled window
-        // may still use the radio without restarting ordinary idle RX.
-        idle_rx_suspended: bool = false,
         housekeeping_at: ?u32 = null,
 
         frame: Frame = undefined,
@@ -1056,7 +1131,7 @@ pub const Radio = struct {
         try validate(config);
         self.* = .{
             .rx_settings = .init(.{ .config = config }),
-            .rx_channel = config.channel,
+            .receive_intent = .init(config.channel, false),
             .adjustment = 0,
             .random = .init(0),
         };
@@ -1153,7 +1228,7 @@ pub const Radio = struct {
         };
         self.* = .{
             .rx_settings = .init(.{ .config = config }),
-            .rx_channel = config.channel,
+            .receive_intent = .init(config.channel, false),
             .adjustment = 0,
             .random = .init(std.mem.readInt(u64, &seed, .little)),
         };
@@ -1344,9 +1419,8 @@ pub const Radio = struct {
             .cca => self.enqueue(.{ .cca_done = error.Aborted }),
         }
         self.operation = .idle;
-        self.rx_request = null;
+        self.receive_intent.retire();
         self.poll_response = null;
-        self.deferred_channel = null;
         self.backoff_tick = null;
         self.disarm_deadline();
         if (self.coexistence().session.get() == .closed) self.coexistence().request_after = null;
@@ -1358,6 +1432,8 @@ pub const Radio = struct {
         self.coex_cancel_rssi();
         _ = @atomicRmw(bool, &self.coexistence().procedure_denied, .Xchg, false, .acquire);
         self.coexistence().wanted = false;
+        self.coexistence().listening = false;
+        self.coexistence().need = 0;
         if (lifecycle) {
             self.enabled = false;
             if (!retire_timer()) {
@@ -1614,6 +1690,16 @@ pub const Radio = struct {
         const slot = self.coexistence();
         const listening = self.idle_phase() == .rx;
         const waiting = if (enhanced) self.waiting_tx() else null;
+        const cs = microzig.interrupt.enter_critical_section();
+        defer cs.leave();
+        // Between grants there is no arm to preserve. Derive the idle
+        // continuation from live receive intent before publishing slot demand.
+        if (!slot.armed and slot.rssi_intent == null and
+            (self.operation == .idle or waiting != null) and
+            (slot.continuation == .rx or slot.continuation == .off))
+        {
+            slot.continuation = if (listening) .rx else .off;
+        }
         const wanted = self.enabled and !slot.withdrawing and
             ((if (enhanced and waiting != null) waiting.?.coex_requested else self.operation != .idle) or
                 slot.continuation != .off or slot.rssi_intent != null);
@@ -1623,8 +1709,6 @@ pub const Radio = struct {
             self.coex_need(slot.continuation)
         else
             0;
-        const cs = microzig.interrupt.enter_critical_section();
-        defer cs.leave();
         const was_wanted = slot.wanted;
         slot.wanted = wanted;
         slot.listening = listening;
@@ -2494,11 +2578,11 @@ pub const Radio = struct {
         if (!timer_is_stopped()) return self.fail_startup(.timer_retirement);
         reset_radio();
         set_radio_power(self.rx_settings.current().config.tx_power);
-        radio.FREQUENCY.write(.{ .FREQUENCY = channel_frequency(self.rx_channel) });
+        radio.FREQUENCY.write(.{ .FREQUENCY = channel_frequency(self.receive_intent.channel) });
         timer.SHORTS.write_raw(0);
         timer3.apply(.{ .width = .bits32, .prescaler = 4 }) catch unreachable;
         if (!radio_configuration_valid() or
-            radio.FREQUENCY.read().FREQUENCY != channel_frequency(self.rx_channel) or
+            radio.FREQUENCY.read().FREQUENCY != channel_frequency(self.receive_intent.channel) or
             radio.TXPOWER.raw != @as(u8, @bitCast(self.rx_settings.current().config.tx_power)))
             return self.fail_startup(.radio_reset);
         if (timer.MODE.read().MODE != .Timer or timer.BITMODE.read().BITMODE != .@"32Bit" or
@@ -2661,6 +2745,9 @@ pub const Radio = struct {
         } else if (close.owned and old_phase != .ack_rx and old_phase != .ack_drain) {
             if (!completed_rx) self.enqueue(.{ .rx_error = .aborted });
         }
+        // A published frame above may have finished the one-shot. Snapshot
+        // before a TX terminal can change the receiver's return policy.
+        self.fault_receive = if (failed) self.receive_intent.for_recovery() else null;
         switch (self.operation) {
             .idle => {},
             .tx => {
@@ -2671,9 +2758,8 @@ pub const Radio = struct {
             .cca => self.enqueue(.{ .cca_done = error.Aborted }),
         }
         self.operation = .idle;
-        self.rx_request = null;
+        self.receive_intent.retire();
         self.poll_response = null;
-        self.deferred_channel = null;
         self.stopping_rx = null;
         self.after_auto_ack = null;
         self.rx_replacement = null;
@@ -2745,6 +2831,130 @@ pub const Radio = struct {
         try self.apply_settings_change(settings, old_config.rx_on_when_idle != config.rx_on_when_idle);
     }
 
+    /// Close ordinary listening at an exchange boundary. The receive window
+    /// registers belong to the timed receiver and remain armed.
+    pub fn sleep_after_receive(ptr: *anyopaque, close_poll: bool) Error!void {
+        comptime std.debug.assert(enhanced);
+        const cs = driver_mask(.set_rx_on_when_idle, true);
+        defer cs.leave();
+        const self: *Radio = @ptrCast(@alignCast(ptr));
+        try self.require_enabled();
+        if (self.operation == .tx) {
+            self.tx.receive_after = false;
+            if (close_poll) self.tx.allow_poll_response = false;
+        }
+        try self.normal();
+        self.receive_intent.retire();
+        if (coex_enabled) {
+            // Publish the policy and continuation together. An unarmed poll
+            // has no frame to hand off before retiring its window.
+            if (close_poll and !self.coexistence().armed) self.coex_retire_response();
+            try self.coex_publish_settings(.{ .rx_on_when_idle = false });
+        } else {
+            self.rx_settings.edit().config.rx_on_when_idle = false;
+            try self.publish_rx_settings();
+        }
+        if (close_poll and self.poll_response != null) {
+            if (self.phase.receiving()) {
+                self.expire_response();
+                if (!self.enabled) return error.Aborted;
+            } else if (coex_enabled) {
+                // Settings publication may have yielded the grant.
+                self.coex_retire_response();
+                self.coex_refresh_intent();
+            } else self.retire_response();
+            return;
+        }
+        self.apply_idle_policy(false, self.delivered.window_arm == null, false);
+    }
+
+    pub fn transmit_with_poll_response(ptr: *anyopaque, request: *const Interface.TxRequest, allow_poll_response: bool) Error!void {
+        return Dispatch.transmit_with_poll_response(ptr, request, allow_poll_response);
+    }
+
+    /// Preserve the old channel until the frame and its ACK have completed.
+    pub fn receive_after_exchange(ptr: *anyopaque, channel: u8) Error!void {
+        return request_receive_after_exchange(ptr, channel, false);
+    }
+
+    fn request_receive_after_exchange(ptr: *anyopaque, channel: u8, from_poll: bool) Error!void {
+        comptime std.debug.assert(enhanced and !coex_enabled);
+        const cs = driver_mask(.receive, true);
+        defer cs.leave();
+        const self: *Radio = @ptrCast(@alignCast(ptr));
+        try self.require_enabled();
+        if (self.operation != .idle) return error.Busy;
+        if (!valid_channel(channel)) return error.InvalidArgument;
+        if (self.keep_active_receive(channel)) return self.normal();
+        try self.normal();
+        _ = try self.admission_tick();
+        if (self.keep_active_receive(channel)) return;
+
+        if (self.poll_response) |response| {
+            if (channel == response.channel) {
+                self.receive_intent.after_poll = channel;
+                return;
+            }
+        }
+
+        const needs_handoff = self.phase != .off and self.phase != .auto_ack;
+        if (needs_handoff) {
+            const close = self.commit_close();
+            if (close.fault_reason()) |reason| {
+                self.enter_fault(reason);
+                return error.Aborted;
+            }
+            if (close.owned and self.stopping_rx == null)
+                self.stopping_rx = .{ .channel = self.listen_channel(), .request = self.arm_request };
+        }
+
+        self.retire_response();
+        const previous_channel = self.receive_intent.channel;
+        self.select_receive(channel, null);
+        self.receive_intent.from_poll = from_poll;
+        if (self.phase == .off) {
+            if (self.rx_replacement == null) self.begin_disabled(.rx);
+        } else if (needs_handoff) {
+            self.transition(.rx);
+        }
+        if (!self.enabled) {
+            self.receive_intent.channel = previous_channel;
+            return error.Aborted;
+        }
+    }
+
+    pub fn receive_intent_channel(ptr: *anyopaque) ?u8 {
+        const cs = driver_mask(.fault_pending, false);
+        defer cs.leave();
+        const self: *Radio = @ptrCast(@alignCast(ptr));
+        const intent = if (self.enabled) self.receive_intent.for_recovery() else null;
+        return if (intent) |rx| rx.channel else null;
+    }
+
+    pub fn is_quarantined(ptr: *anyopaque) bool {
+        const cs = driver_mask(.fault_pending, false);
+        defer cs.leave();
+        const self: *Radio = @ptrCast(@alignCast(ptr));
+        return owner == self and self.quarantined;
+    }
+
+    fn take_fault_receive(ptr: *anyopaque) ?FaultReceive {
+        const cs = driver_mask(.fault_pending, false);
+        defer cs.leave();
+        const self: *Radio = @ptrCast(@alignCast(ptr));
+        defer self.fault_receive = null;
+        return self.fault_receive;
+    }
+
+    /// Restore the selected ordinary receive with its poll priority, or discard
+    /// the snapshot when a newer request or a reset superseded it.
+    pub fn recover_fault_receive(ptr: *anyopaque, restore: bool) Error!?u8 {
+        const saved = take_fault_receive(ptr) orelse return null;
+        if (!restore) return null;
+        try request_receive_after_exchange(ptr, saved.channel, saved.from_poll);
+        return saved.channel;
+    }
+
     pub fn ieee802154_radio(self: *Radio) Interface {
         const cs = driver_mask(.ieee802154_radio, true);
         defer cs.leave();
@@ -2763,16 +2973,70 @@ pub const Radio = struct {
 
     fn record_receive(self: *Radio) void {
         self.next_request +%= 1;
-        self.rx_request = self.next_request;
+        self.receive_intent.set_request(self.next_request);
+    }
+
+    fn restore_continuous_receive(self: *Radio) void {
+        if (self.rx_settings.current().config.rx_on_when_idle) self.receive_intent.continuous();
+    }
+
+    fn select_receive(self: *Radio, channel: u8, retained: ?u64) void {
+        self.receive_intent = .init(channel, self.rx_settings.current().config.rx_on_when_idle);
+        if (retained) |id| self.receive_intent.set_request(id) else self.record_receive();
+    }
+
+    fn keep_active_receive(self: *Radio, channel: u8) bool {
+        // A poll response and a scheduled window have independent ownership.
+        if (self.poll_response != null or (enhanced and self.delivered.window_arm != null)) return false;
+        // Resolve a completed exchange before deciding whether there is an
+        // existing request to keep. A Receive after completion may start anew.
+        if (self.phase == .auto_ack) {
+            if (radio.EVENTS_PHYEND.raw != 0) return false;
+        } else if (radio.EVENTS_END.raw != 0) return false;
+        const active: RxHandoff = if (self.stopping_rx) |handoff|
+            handoff
+        else if (self.phase == .auto_ack and self.pending_rx != null)
+            .{ .channel = self.pending_rx.?.metadata.channel, .request = self.pending_rx_request }
+        else if (self.phase.receiving())
+            .{ .channel = self.listen_channel(), .request = self.arm_request }
+        else
+            return false;
+        if (active.channel != channel) return false;
+        // An expired poll can retain a frame on the poll channel without
+        // assigning it to ordinary RX. An explicit Receive may start there.
+        if (self.receive_intent.channel != channel and active.request == null) return false;
+
+        // Sleep or an idle-policy change can clear the intent while the old
+        // arm still owns the frame. Return to that arm's request, including
+        // when the channel has not changed. Rejection then leaves RX armed.
+        if (!self.receive_intent.listens() or self.receive_intent.channel != channel) {
+            self.select_receive(channel, active.request);
+            if (active.request == null) {
+                const request = self.receive_intent.request();
+                if (self.stopping_rx) |*handoff| {
+                    handoff.request = request;
+                } else if (self.phase == .auto_ack) {
+                    self.pending_rx_request = request;
+                } else {
+                    self.arm_request = request;
+                }
+            }
+        }
+        self.receive_intent.after_poll = null;
+        self.receive_intent.cancel_close();
+        return true;
     }
 
     fn consume_receive(self: *Radio, accepted: bool, request: ?u64, keep_listening: bool) void {
-        if (accepted and !keep_listening and request != null and request == self.rx_request) self.rx_request = null;
+        if (!accepted or request == null or request != self.receive_intent.request()) return;
+        if (!keep_listening or self.receive_intent.from_poll) self.receive_intent.clear_request();
     }
 
     fn idle_state(self: *const Radio) Interface.State {
+        if (coex_enabled and !self.coexistence().armed)
+            return if (self.idle_phase() == .rx) .receive else .sleep;
         const rx_live = self.packet_rx() or self.phase == .auto_ack or self.stopping_rx != null or
-            self.rx_request != null or self.poll_response != null or self.replacement_rx() or (coex_enabled and self.coexistence().continuation == .rx);
+            self.receive_intent.request() != null or self.poll_response != null or self.replacement_rx() or (coex_enabled and self.coexistence().continuation == .rx);
         return if (rx_live) .receive else .sleep;
     }
 
@@ -2783,8 +3047,7 @@ pub const Radio = struct {
     }
 
     fn ordinary_rx_intent(self: *const Radio) bool {
-        return self.rx_request != null or self.poll_response != null or
-            ((!enhanced or !self.delivered.idle_rx_suspended) and self.rx_settings.current().config.rx_on_when_idle);
+        return self.receive_intent.listens() or self.poll_response != null;
     }
 
     fn windows_can_listen(self: *const Radio) bool {
@@ -2803,12 +3066,12 @@ pub const Radio = struct {
 
     fn idle_phase(self: *const Radio) Phase {
         if (enhanced) return if (self.enabled and (self.ordinary_rx_intent() or self.desired_window() != null)) .rx else .off;
-        return if (self.enabled and (self.rx_request != null or self.poll_response != null or self.rx_settings.current().config.rx_on_when_idle)) .rx else .off;
+        return if (self.enabled and self.ordinary_rx_intent()) .rx else .off;
     }
 
     fn listen_channel(self: *const Radio) u8 {
         if (enhanced) if (self.delivered.window_arm) |window| return window.channel;
-        return if (self.poll_response) |response| response.channel else if (self.backoff_listening) self.tx.channel else self.rx_channel;
+        return if (self.poll_response) |response| response.channel else if (self.backoff_listening) self.tx.channel else self.receive_intent.channel;
     }
 
     fn require_enabled(self: *const Radio) Error!void {
@@ -2824,25 +3087,18 @@ pub const Radio = struct {
     }
 
     inline fn apply_idle_policy(self: *Radio, enabled: bool, closing: bool, start_rx_if_idle: bool) void {
-        if (enhanced and enabled and start_rx_if_idle) self.delivered.idle_rx_suspended = false;
+        if (self.enabled and enabled and start_rx_if_idle) self.receive_intent.continuous();
         if (coex_enabled and !self.coexistence().armed) {
-            if (closing) {
-                self.rx_request = null;
-                self.deferred_channel = null;
-                if (self.operation == .idle or (enhanced and self.waiting_tx() != null)) self.coexistence().continuation = self.idle_phase();
-            } else if (self.enabled and enabled and start_rx_if_idle and (self.operation == .idle or (enhanced and self.waiting_tx() != null))) {
-                self.coexistence().continuation = .rx;
-            }
+            if (closing) self.receive_intent.retire();
             self.coex_refresh_intent();
             return;
         }
         if (closing) {
-            self.rx_request = null;
-            self.deferred_channel = null;
+            self.receive_intent.retire();
             if (self.enabled and self.poll_response == null and
                 (self.phase.receiving() or (self.phase == .backoff and self.backoff_listening)))
             {
-                self.idle_close_pending = true;
+                self.receive_intent.close();
                 pend_dispatch();
             }
         } else if (self.enabled and enabled and start_rx_if_idle) {
@@ -3028,7 +3284,7 @@ pub const Radio = struct {
         return true;
     }
 
-    fn reserve_completion(self: *Radio, comptime operation: Operation, retries: u8) Error!void {
+    fn reserve_completion(self: *Radio, comptime operation: Operation, retries: u8) Error!if (enhanced and operation == .tx) bool else void {
         var reservation: EventReservation = undefined;
         while (true) {
             if (coex_enabled and self.coex_defer_radio_decision()) return error.Busy;
@@ -3060,13 +3316,16 @@ pub const Radio = struct {
         self.reservation = reservation;
         if (operation == .cca) self.cca_state = self.idle_state();
         self.operation = operation;
-        if (enhanced) self.delivered.idle_rx_suspended = false;
+        // Restoring the idle policy can make a dormant channel continuous.
+        const live_receive = if (enhanced and operation == .tx) self.receive_intent.listens() else {};
+        self.restore_continuous_receive();
         if (coex_enabled) self.coex_timed_intent();
+        return live_receive;
     }
 
     fn retire_response(self: *Radio) void {
         self.poll_response = null;
-        self.deferred_channel = null;
+        self.receive_intent.after_poll = null;
     }
 
     fn coex_retire_response(self: *Radio) void {
@@ -3079,10 +3338,11 @@ pub const Radio = struct {
     }
 
     fn promote_response(self: *Radio) void {
-        if (self.deferred_channel) |channel| {
-            if (coex_enabled and channel != self.rx_channel) self.coex_cancel_rssi();
-            self.rx_channel = channel;
+        if (self.receive_intent.after_poll) |channel| {
+            if (coex_enabled and channel != self.receive_intent.channel) self.coex_cancel_rssi();
+            self.receive_intent.channel = channel;
             self.record_receive();
+            self.receive_intent.from_poll = true;
         }
         if (coex_enabled) self.coex_retire_response() else self.retire_response();
     }
@@ -3311,7 +3571,6 @@ pub const Radio = struct {
         state.window_cutoff = null;
         if (lifecycle or (state.next_window != null and state.next_window.?.start <= self.timing_now()))
             state.next_window = null;
-        if (lifecycle) state.idle_rx_suspended = false;
     }
 
     fn bind_window_arm(self: *Radio) void {
@@ -3427,7 +3686,7 @@ pub const Radio = struct {
         if (!self.retire_for_transition()) return true;
         self.rx_replacement = null;
         self.phase = .off;
-        self.retire_response();
+        self.promote_response();
         const phase: Phase = if (self.tx.csma_ca) .tx_cca else .tx;
         self.tx.max_backoffs = 0;
         self.tx.be = self.rx_settings.current().config.min_be;
@@ -3453,9 +3712,13 @@ pub const Radio = struct {
             self.service_auto_ack();
             return;
         }
-        const retune = radio_available and self.tx.receive_after and self.phase == .rx and
-            self.listen_channel() != self.tx.channel;
-        if (retune) {
+        const return_channel = self.receive_intent.after_poll orelse
+            if (self.keeps_receive_after_tx()) self.receive_intent.channel else self.tx.channel;
+        // A poll arm has no ordinary request token. Rebind it even on the
+        // same channel or the first frame could not fulfill a promoted Receive.
+        const rearm = radio_available and self.tx.receive_after and self.phase == .rx and
+            (self.listen_channel() != return_channel or self.poll_response != null);
+        if (rearm) {
             const close = self.commit_close();
             if (close.fault_reason()) |reason| {
                 self.enter_fault(reason);
@@ -3464,7 +3727,7 @@ pub const Radio = struct {
             if (close.owned) self.stopping_rx = .{ .channel = self.listen_channel(), .request = self.arm_request };
         }
         self.finish_tx(status, null);
-        if (retune) {
+        if (rearm) {
             self.transition(.rx);
         } else if (self.ordinary_rx_intent() and self.phase == .off and self.rx_replacement == null) {
             if (radio_available) self.start_disabled_arm(.rx) else if (coex_enabled) {
@@ -3889,7 +4152,7 @@ pub const Radio = struct {
         clear_phase_interrupts();
         self.rx_settings.reset_arm(0);
         self.close = null;
-        self.idle_close_pending = false;
+        self.receive_intent.cancel_close();
         self.ramped = false;
         self.rx_reserved = false;
         self.stopping_rx = null;
@@ -4075,7 +4338,7 @@ pub const Radio = struct {
             .ed, .cca => self.measurement_channel,
             .backoff, .tx, .tx_cca, .ack_rx => self.tx.channel,
             .rx => self.listen_channel(),
-            else => self.rx_channel,
+            else => self.receive_intent.channel,
         };
         radio.FREQUENCY.write(.{ .FREQUENCY = channel_frequency(channel) });
 
@@ -4265,7 +4528,7 @@ pub const Radio = struct {
 
     fn start_rx(self: *Radio, setup: ArmSetup) void {
         radio.INTENSET.write(.{ .DISABLED = .Enabled });
-        self.arm_request = if (self.phase == .rx and self.poll_response == null) self.rx_request else null;
+        self.arm_request = if (self.phase == .rx and self.poll_response == null) self.receive_intent.request() else null;
         const queued = self.queued - @intFromBool(setup.dequeue_fifo);
         self.rx_reserved = self.phase == .ack_rx or self.reservation.has_rx_space(queued);
         radio.SHORTS.write(.{ .DISABLED_RSSISTOP = .Enabled });
@@ -4419,7 +4682,9 @@ pub const Radio = struct {
         else
             false;
         if (!self.enabled) return;
-        if (accepted and !settings.config.rx_on_when_idle) {
+        if (accepted and settings.config.rx_on_when_idle) {
+            self.consume_receive(true, request, true);
+        } else if (accepted) {
             if (self.phase == .auto_ack) {
                 self.consume_receive(true, request, false);
             } else {
@@ -4897,19 +5162,23 @@ pub const Radio = struct {
         return if (self.operation == .tx) self.tx.earned_terminal else null;
     }
 
+    fn keeps_receive_after_tx(self: *const Radio) bool {
+        return self.receive_intent.from_poll or
+            (self.tx.preserve_pre_air_rx and self.tx.attempts == 0 and self.receive_intent.listens());
+    }
+
     fn finish_tx(self: *Radio, status: Interface.TxStatus, ack: ?Frame) void {
         if (enhanced) {
-            if (self.delivered.timed_tx != null) self.delivered.idle_rx_suspended = false;
+            if (self.delivered.timed_tx != null) self.restore_continuous_receive();
             self.delivered.timed_tx = null;
         }
         if (enhanced and self.tx.receive_after) {
-            self.delivered.idle_rx_suspended = false;
             const versions = &self.rx_settings;
             versions.entries[versions.index(versions.count - 1)].settings.config.rx_on_when_idle = true;
-            self.rx_channel = self.tx.channel;
-            self.record_receive();
-            self.deferred_channel = null;
-            self.poll_response = null;
+            self.promote_response();
+            if (self.keeps_receive_after_tx()) {
+                self.receive_intent.continuous();
+            } else self.select_receive(self.tx.channel, null);
             if (coex_enabled) self.coex_cancel_rssi();
         }
         self.tx.earned_terminal = null;
@@ -5100,6 +5369,12 @@ pub const Radio = struct {
         return phy.completed_before(end -% self.tx.on_air_end, ack_wait_us);
     }
 
+    fn poll_window_after_ack(self: *Radio, end: u32, ack_fcf: u8) ?PollResponse {
+        if (!self.tx.allow_poll_response) return null;
+        const settings = self.rx_settings.at_end(end, self.capture_prime);
+        return PollResponse.after_ack(self.tx.channel, end, settings.config.rx_on_when_idle, self.tx.possible_data_request, ack_fcf);
+    }
+
     fn handle_ack_rx(self: *Radio) void {
         const close = self.commit_close();
         if (close.fault_reason()) |reason| {
@@ -5123,8 +5398,7 @@ pub const Radio = struct {
                     if (self.sender_ack_matches(rx.bytes)) {
                         var frame: ?Frame = null;
                         Frame.store(&frame, &rx);
-                        const settings = self.rx_settings.at_end(end, self.capture_prime);
-                        const window = PollResponse.after_ack(self.tx.channel, end, settings.config.rx_on_when_idle, self.tx.possible_data_request, rx.bytes[0]);
+                        const window = self.poll_window_after_ack(end, rx.bytes[0]);
                         // Save the verified ACK before retiring its arm, as
                         // settle_auto_ack does, so a retirement fault
                         // still reports acked.
@@ -5192,8 +5466,7 @@ pub const Radio = struct {
                 return;
             },
             .complete => |end| if (self.save_sender_ack(end)) {
-                const settings = self.rx_settings.at_end(end, self.capture_prime);
-                const window = PollResponse.after_ack(self.tx.channel, end, settings.config.rx_on_when_idle, self.tx.possible_data_request, self.tx.earned_ack.?.data[0]);
+                const window = self.poll_window_after_ack(end, self.tx.earned_ack.?.data[0]);
                 if (!self.retire_for_transition()) return;
                 if (window) |response| {
                     if (!response.due(counter_now())) self.poll_response = response;
@@ -5432,8 +5705,7 @@ pub const Radio = struct {
                 if (!self.enabled or self.rx_replacement != null) return;
             }
         }
-        if (self.idle_close_pending) {
-            self.idle_close_pending = false;
+        if (self.receive_intent.take_close()) {
             const close = self.commit_rx_completion();
             if (close.fault_reason()) |reason| {
                 self.enter_fault(reason);
@@ -5864,7 +6136,6 @@ const Dispatch = struct {
         if (coex_enabled and self.coex_defer_radio_decision()) return error.Busy;
         if (enhanced) {
             try self.execute_stop(false, null);
-            self.delivered.idle_rx_suspended = true;
             self.stop_windows(false);
             self.refresh_timing_compare();
             return;
@@ -5882,24 +6153,27 @@ const Dispatch = struct {
         if (coex_enabled and self.coex_defer_radio_decision()) return error.Busy;
         if (coex_enabled and !self.coexistence().armed) {
             try self.normal();
-            if (enhanced) self.delivered.idle_rx_suspended = false;
-            self.record_receive();
-            if (self.rx_channel != channel) {
-                self.coex_cancel_rssi();
+            if (self.poll_response) |response| {
+                if (channel == response.channel) {
+                    self.receive_intent.after_poll = channel;
+                    return;
+                }
                 self.coex_retire_response();
             }
-            self.rx_channel = channel;
+            if (self.receive_intent.channel != channel) self.coex_cancel_rssi();
+            self.select_receive(channel, null);
             self.coexistence().continuation = .rx;
             self.coex_refresh_intent();
             return;
         }
+        if (self.phase != .auto_ack and self.keep_active_receive(channel)) return self.normal();
         const committed_channel = if (self.poll_response != null)
             self.listen_channel()
         else if (self.stopping_rx) |handoff|
             handoff.channel
         else
-            self.rx_channel;
-        if ((!enhanced or self.delivered.window_arm == null) and channel != committed_channel and (self.rx_request == null or channel != self.rx_channel)) {
+            self.receive_intent.channel;
+        if ((!enhanced or self.delivered.window_arm == null) and channel != committed_channel and (self.receive_intent.request() == null or channel != self.receive_intent.channel)) {
             try self.execute_stop(false, null);
         } else {
             try self.normal();
@@ -5907,11 +6181,12 @@ const Dispatch = struct {
         }
         if (self.poll_response) |response| {
             if (channel == response.channel) {
-                self.deferred_channel = channel;
+                self.receive_intent.after_poll = channel;
                 return;
             }
         }
         if (self.phase == .auto_ack) return error.Busy;
+        if (self.keep_active_receive(channel)) return;
         if (self.stopping_rx) |handoff| {
             if ((!enhanced or self.delivered.window_arm == null) and handoff.channel != channel) return error.Busy;
         } else if ((!enhanced or self.delivered.window_arm == null) and self.rx_armed() and channel != self.listen_channel() and radio.EVENTS_ADDRESS.raw != 0) {
@@ -5923,8 +6198,10 @@ const Dispatch = struct {
         }
         const same_arm = self.phase.receiving() and channel == self.listen_channel() and
             (!enhanced or self.delivered.window_arm == null);
-        const bind_new = same_arm and self.poll_response == null and !self.address_latch();
-        const needs_handoff = self.phase != .off and !same_arm and self.poll_response == null;
+        const bind_new = same_arm and !self.address_latch();
+        // A same-channel poll renewal returned above. A Receive on a different
+        // channel replaces the poll even if ordinary listening last used it.
+        const needs_handoff = self.phase != .off and !same_arm;
         if (needs_handoff) {
             const close = self.commit_close();
             if (close.fault_reason()) |reason| {
@@ -5934,11 +6211,9 @@ const Dispatch = struct {
             if (close.owned and self.stopping_rx == null)
                 self.stopping_rx = .{ .channel = self.listen_channel(), .request = self.arm_request };
         }
-        const previous_channel = self.rx_channel;
-        if (enhanced) self.delivered.idle_rx_suspended = false;
-        self.record_receive();
-        self.deferred_channel = null;
-        self.rx_channel = channel;
+        if (coex_enabled) self.coex_retire_response() else self.retire_response();
+        const previous_channel = self.receive_intent.channel;
+        self.select_receive(channel, null);
         if (coex_enabled and previous_channel != channel) {
             self.coex_cancel_rssi();
         }
@@ -5950,13 +6225,21 @@ const Dispatch = struct {
         if (!self.enabled) {
             // A fault in this Receive's own handoff records no request; Fault
             // transition already retired the request it staged.
-            self.rx_channel = previous_channel;
+            self.receive_intent.channel = previous_channel;
             return error.Aborted;
         }
-        if (bind_new) self.arm_request = self.rx_request;
+        if (bind_new) self.arm_request = self.receive_intent.request();
     }
 
     fn transmit(ptr: *anyopaque, request: *const Interface.TxRequest) Error!void {
+        return submit_transmit(ptr, request, true, false);
+    }
+
+    fn transmit_with_poll_response(ptr: *anyopaque, request: *const Interface.TxRequest, allow_poll_response: bool) Error!void {
+        return submit_transmit(ptr, request, allow_poll_response, true);
+    }
+
+    fn submit_transmit(ptr: *anyopaque, request: *const Interface.TxRequest, allow_poll_response: bool, comptime rcp: bool) Error!void {
         // Request bytes belong to the caller for the duration of this call.
         // Do the payload digest before masking RADIO and TIMER3.
         const prepared = if (enhanced) mac.TxPlan.prepare(request.bytes, request.security) else {};
@@ -5980,7 +6263,7 @@ const Dispatch = struct {
             var plan = try prepared;
             try plan.admit(&self.delivered.mac_state.shared, bytes);
             const retries = if (plan.sequence != null) request.max_frame_retries else 0;
-            if (request.tx_at_us) |sfd| {
+            const live_receive = if (request.tx_at_us) |sfd| blk: {
                 if (self.operation != .idle or (self.phase == .stopping and self.after_stop != .rx and self.after_stop != .off))
                     return error.Busy;
                 try self.reservation.reserve(.tx, self.queued + @intFromBool(self.rx_reserved or self.pending_rx != null), 0);
@@ -5988,17 +6271,20 @@ const Dispatch = struct {
                 self.advance_windows(self.timing_now());
                 self.delivered.timed_tx = .{ .sfd = sfd, .keep_window = self.desired_window() != null };
                 self.operation = .tx;
+                break :blk self.receive_intent.listens();
             } else try self.reserve_completion(.tx, retries);
             self.tx = .{
                 .len = @intCast(bytes.len),
                 .sequence = plan.sequence,
                 .possible_data_request = plan.possible_data_request,
+                .allow_poll_response = allow_poll_response,
                 .channel = request.channel,
                 .power = request.tx_power,
                 .csma_ca = request.csma_ca,
                 .max_backoffs = request.max_csma_backoffs,
                 .retries_left = retries,
                 .receive_after = request.receive_after,
+                .preserve_pre_air_rx = rcp and live_receive,
                 .plan = plan,
             };
         } else {
@@ -6009,6 +6295,7 @@ const Dispatch = struct {
                 .len = @intCast(bytes.len),
                 .sequence = if (ack_header) |h| h.sequence else null,
                 .possible_data_request = if (ack_header) |h| h.possible_data_request(bytes) else false,
+                .allow_poll_response = allow_poll_response,
                 .channel = request.channel,
                 .power = request.tx_power,
                 .csma_ca = request.csma_ca,
@@ -6029,7 +6316,7 @@ const Dispatch = struct {
             return;
         }
         const phase = self.start_attempt();
-        if (coex_enabled) self.coex_retire_response() else self.retire_response();
+        self.promote_response();
         self.transition(phase);
     }
 
@@ -6045,7 +6332,7 @@ const Dispatch = struct {
         self.measurement_channel = channel;
         self.ed_samples = samples;
         if (coex_enabled) self.coexistence().ed_peak = -128;
-        if (coex_enabled) self.coex_retire_response() else self.retire_response();
+        self.promote_response();
         self.transition(.ed);
     }
 
@@ -6056,8 +6343,8 @@ const Dispatch = struct {
         try self.require_enabled();
         try self.normal();
         try self.reserve_completion(.cca, 0);
-        self.measurement_channel = if (self.poll_response) |response| response.channel else self.rx_channel;
-        if (coex_enabled) self.coex_retire_response() else self.retire_response();
+        self.measurement_channel = if (self.poll_response) |response| response.channel else self.receive_intent.channel;
+        self.promote_response();
         self.transition(.cca);
     }
 
@@ -6071,7 +6358,7 @@ const Dispatch = struct {
             const slot = self.coexistence();
             if (slot.rssi_cache) |sample| {
                 slot.rssi_cache = null;
-                if (sample.channel == self.rx_channel) return sample.value;
+                if (sample.channel == self.receive_intent.channel) return sample.value;
             }
             if (slot.rssi_timed_out) {
                 slot.rssi_timed_out = false;
@@ -6079,7 +6366,7 @@ const Dispatch = struct {
             }
             if (!slot.armed or coex.remaining(Radio.counter_now(), slot.read_timing().margin) < coex.rssi_ready_us) {
                 if (slot.rssi_intent == null) slot.rssi_intent = .{
-                    .channel = self.rx_channel,
+                    .channel = self.receive_intent.channel,
                     .expiry = Radio.counter_now() +% self.rx_settings.current().config.t_defer_us,
                     .interval = self.rx_settings.current().config.t_defer_us,
                 };
@@ -6837,23 +7124,23 @@ test "first CCA skips random backoff for zero on every attempt" {
 }
 
 test "one-shot receive consumes only the delivered request identity" {
-    var self: Radio = .{ .rx_settings = undefined, .rx_channel = 11, .adjustment = 0, .random = .init(0) };
+    var self: Radio = .{ .rx_settings = undefined, .receive_intent = .{ .channel = 11 }, .adjustment = 0, .random = .init(0) };
     self.record_receive();
-    const old = self.rx_request;
+    const old = self.receive_intent.request();
     self.record_receive();
     self.consume_receive(true, old, false);
-    const renewed = self.rx_request;
+    const renewed = self.receive_intent.request();
     try std.testing.expect(renewed != old and renewed != null);
     self.consume_receive(false, renewed, false);
-    try std.testing.expectEqual(renewed, self.rx_request);
+    try std.testing.expectEqual(renewed, self.receive_intent.request());
     self.consume_receive(true, renewed, true);
-    try std.testing.expectEqual(renewed, self.rx_request);
+    try std.testing.expectEqual(renewed, self.receive_intent.request());
     self.consume_receive(true, renewed, false);
-    try std.testing.expectEqual(@as(?u64, null), self.rx_request);
+    try std.testing.expectEqual(@as(?u64, null), self.receive_intent.request());
 }
 
 test "sticky fault preserves the first reason and saturates outside the FIFO" {
-    var self: Radio = .{ .rx_settings = undefined, .rx_channel = 11, .adjustment = 0, .random = .init(0) };
+    var self: Radio = .{ .rx_settings = undefined, .receive_intent = .{ .channel = 11 }, .adjustment = 0, .random = .init(0) };
     self.record_fault(.missing_capture);
     self.fault.?.count = std.math.maxInt(u32) - 1;
     self.record_fault(.radio_timeout);
@@ -6989,21 +7276,21 @@ test "admission uses the timer sample before the hardware reads that straddle ex
 test "post-expiry CCA uses the resolved channel at the final admission sample" {
     const response: PollResponse = .{ .channel = 25, .end_deadline = 200 };
     for ([_]?u8{ null, 25 }) |renewal| {
-        var self: Radio = .{ .rx_settings = undefined, .rx_channel = 11, .adjustment = 0, .random = .init(0) };
+        var self: Radio = .{ .rx_settings = undefined, .receive_intent = .{ .channel = 11 }, .adjustment = 0, .random = .init(0) };
         self.poll_response = response;
-        self.deferred_channel = renewal;
+        self.receive_intent.after_poll = renewal;
         try std.testing.expect(!response.due(199));
         try std.testing.expectEqual(@as(u8, 25), self.listen_channel());
         try std.testing.expect(response.due(200));
         self.promote_response();
         try std.testing.expectEqual(renewal orelse 11, self.listen_channel());
-        self.consume_receive(true, self.rx_request, false);
+        self.consume_receive(true, self.receive_intent.request(), false);
         try std.testing.expectEqual(renewal orelse 11, self.listen_channel());
     }
 }
 
 test "failed Enable startup diagnostic can publish while disabled" {
-    var self: Radio = .{ .rx_settings = undefined, .rx_channel = 11, .adjustment = 0, .random = .init(0) };
+    var self: Radio = .{ .rx_settings = undefined, .receive_intent = .{ .channel = 11 }, .adjustment = 0, .random = .init(0) };
     self.record_fault(.radio_reset);
     self.record_fault(.timer_retirement);
     try std.testing.expect(!self.enabled and self.backlog());
@@ -7107,7 +7394,7 @@ test "abandoning immediate ACK clears both metadata bits while preserving the fr
 }
 
 test "sticky fault precedes saved teardown results and preserves old visible timestamps" {
-    var self: Radio = .{ .rx_settings = undefined, .rx_channel = 11, .adjustment = 0, .random = .init(0) };
+    var self: Radio = .{ .rx_settings = undefined, .receive_intent = .{ .channel = 11 }, .adjustment = 0, .random = .init(0) };
     if (enhanced) self.tx.plan = .{};
     self.queue[0] = .{ .tx_started = .{ .timestamp_us = 123, .attempt = 1 } };
     self.queue[1] = .{ .tx_done = .{ .timestamp = 123, .status = .aborted, .ack = null } };
@@ -7238,7 +7525,7 @@ test "enhanced driver: sleep disable and either idle setting override receive-af
                 _ = iface.poll().?.tx_started;
             },
         }
-        try std.testing.expectEqual(@as(u8, 25), self.rx_channel);
+        try std.testing.expectEqual(@as(u8, 25), self.receive_intent.channel);
         try std.testing.expectEqual(change == .idle_on, self.rx_settings.current().config.rx_on_when_idle);
         try std.testing.expectEqual(switch (change) {
             .sleep, .disable => Interface.TxStatus.aborted,
@@ -7572,10 +7859,10 @@ test "CCA samples its channel after the final cutoff decision under the mask" {
         var self: Radio = undefined;
         defer owner = null;
         const iface = try init_test_radio(&self);
-        self.rx_channel = 11;
+        self.receive_intent.channel = 11;
         self.record_receive();
         self.poll_response = .{ .channel = 25, .end_deadline = 1000 };
-        self.deferred_channel = renewal;
+        self.receive_intent.after_poll = renewal;
         self.begin_disabled(.rx);
         microzig.Fixture.dispatch_ready_rx();
         microzig.fx.timer_step = 0;
@@ -7583,7 +7870,7 @@ test "CCA samples its channel after the final cutoff decision under the mask" {
         microzig.fx.jump_on_capture = microzig.fx.capture_count + 4;
         microzig.fx.jump_tick = 1000;
         try iface.cca();
-        try std.testing.expect(self.poll_response == null and self.deferred_channel == null);
+        try std.testing.expect(self.poll_response == null and self.receive_intent.after_poll == null);
         try std.testing.expectEqual(renewal orelse 11, self.measurement_channel);
         try std.testing.expectEqual(channel_frequency(renewal orelse 11), radio.FREQUENCY.read().FREQUENCY);
         try std.testing.expectEqual(Interface.State.receive, iface.state());
@@ -7686,7 +7973,7 @@ test "response ownership is strictly before cutoff under either IRQ ordering" {
             var self: Radio = undefined;
             defer owner = null;
             const iface = try init_test_radio(&self);
-            self.rx_channel = 11;
+            self.receive_intent.channel = 11;
             self.poll_response = .{ .channel = 25, .end_deadline = 1000 };
             self.begin_disabled(.rx);
             try iface.receive(25);
@@ -7705,8 +7992,8 @@ test "response ownership is strictly before cutoff under either IRQ ordering" {
                 try std.testing.expectEqualSlices(u8, &test_unicast, frame.bytes);
             }
             try std.testing.expect(iface.poll() == null);
-            try std.testing.expectEqual(@as(u8, 25), self.rx_channel);
-            try std.testing.expect(self.rx_request != null);
+            try std.testing.expectEqual(@as(u8, 25), self.receive_intent.channel);
+            try std.testing.expect(self.receive_intent.request() != null);
             try std.testing.expect(self.poll_response == null);
         }
     }
@@ -8264,12 +8551,12 @@ test "RX policy settlement retires the old request before a later renewal" {
     microzig.Fixture.raise(&radio.EVENTS_ADDRESS);
     microzig.fx.on_settings_publish = raise_test_end;
     try iface.set_rx_on_when_idle(false);
-    try std.testing.expect(self.rx_request == null);
+    try std.testing.expect(self.receive_intent.request() == null);
     try std.testing.expect(iface.poll().? == .rx);
     try std.testing.expectEqual(Phase.off, self.phase);
     try iface.receive(25);
-    const renewed = self.rx_request.?;
-    try std.testing.expectEqual(renewed, self.rx_request.?);
+    const renewed = self.receive_intent.request().?;
+    try std.testing.expectEqual(renewed, self.receive_intent.request().?);
     try std.testing.expectEqual(renewed, self.arm_request.?);
 }
 
@@ -8278,7 +8565,7 @@ test "response cutoff after the admission sample leaves that decision committed"
         var self: Radio = undefined;
         defer owner = null;
         const iface = try init_test_radio(&self);
-        self.rx_channel = 11;
+        self.receive_intent.channel = 11;
         self.poll_response = .{ .channel = 25, .end_deadline = 1000 };
         self.begin_disabled(.rx);
         try iface.receive(25);
@@ -8291,21 +8578,19 @@ test "response cutoff after the admission sample leaves that decision committed"
             .receive => {
                 try iface.receive(25);
                 try std.testing.expect(self.poll_response != null);
-                try std.testing.expect(self.rx_request == null);
+                try std.testing.expect(self.receive_intent.request() == null);
                 _ = service_test_timer();
-                try std.testing.expectEqual(@as(u8, 25), self.rx_channel);
-                try std.testing.expect(self.rx_request != null);
+                try std.testing.expectEqual(@as(u8, 25), self.receive_intent.channel);
+                try std.testing.expect(self.receive_intent.request() != null);
             },
             .tx => try iface.transmit(&.{ .bytes = &test_unicast, .channel = 25, .csma_ca = false }),
             .ed => try iface.energy_scan(25, 128),
             .cca => try iface.cca(),
         }
-        try std.testing.expect(self.poll_response == null and self.deferred_channel == null);
-        if (entry != .receive) {
-            try std.testing.expectEqual(@as(u8, 11), self.rx_channel);
-            try std.testing.expect(self.rx_request == null);
-            if (entry == .cca) try std.testing.expectEqual(@as(u8, 25), self.measurement_channel);
-        }
+        try std.testing.expect(self.poll_response == null and self.receive_intent.after_poll == null);
+        try std.testing.expectEqual(@as(u8, 25), self.receive_intent.channel);
+        try std.testing.expect(self.receive_intent.request() != null);
+        if (entry == .cca) try std.testing.expectEqual(@as(u8, 25), self.measurement_channel);
     }
 }
 
@@ -8432,7 +8717,7 @@ test "auto ACK keeps a live window cutoff and abandons the saved frame on Sleep"
     var self: Radio = undefined;
     defer owner = null;
     const iface = try init_test_radio(&self);
-    self.rx_channel = 11;
+    self.receive_intent.channel = 11;
     self.poll_response = .{ .channel = 25, .end_deadline = 1000 };
     self.begin_disabled(.rx);
     microzig.Fixture.dispatch_ready_rx();
@@ -8449,7 +8734,7 @@ test "auto ACK keeps a live window cutoff and abandons the saved frame on Sleep"
     try iface.receive(25);
     microzig.Fixture.advance(1000);
     try std.testing.expect(service_test_timer());
-    try std.testing.expect(self.poll_response == null and self.rx_request != null);
+    try std.testing.expect(self.poll_response == null and self.receive_intent.request() != null);
     try std.testing.expectEqual(Phase.auto_ack, self.phase);
     try iface.sleep();
     const abandoned = iface.poll().?.rx;
@@ -8517,7 +8802,7 @@ test "housekeeping re-primes quiet RX across rollover and skips an owned frame" 
         self.public_tick = 0xc000_0000;
         microzig.Fixture.advance(self.public_tick);
         try iface.receive(25);
-        const request = self.rx_request;
+        const request = self.receive_intent.request();
         const compare = timer.CC[deadline_cc].read().CC;
         try std.testing.expectEqual(@as(u32, 0x4000_0000), compare);
         microzig.Fixture.dispatch_ready_rx();
@@ -8528,7 +8813,7 @@ test "housekeeping re-primes quiet RX across rollover and skips an owned frame" 
         }
         microzig.Fixture.advance(compare);
         try std.testing.expect(service_test_timer());
-        try std.testing.expectEqual(request, self.rx_request);
+        try std.testing.expectEqual(request, self.receive_intent.request());
         if (owned) {
             try std.testing.expect(!self.housekeeping and self.address_established);
             try std.testing.expectEqual(@as(u32, 0xc000_0000), self.capture_prime);
@@ -9108,7 +9393,7 @@ test "successive setters preserve generation A while END and CC3 are hidden" {
     try dispatch_hidden_settings_end(false);
     try std.testing.expectEqual(Phase.auto_ack, self.phase);
     try std.testing.expectEqual(@as(u32, 0), radio.TXPOWER.raw);
-    try std.testing.expect(self.rx_request == null);
+    try std.testing.expect(self.receive_intent.request() == null);
     try start_test_ack_on_air(end);
     microzig.Fixture.raise(&radio.EVENTS_PHYEND);
     try std.testing.expect(service_test_radio());
@@ -9367,7 +9652,7 @@ test "data RX uses captured END for whole-generation filter ACK and idle policy"
                         const frame = iface.poll().?.rx;
                         try std.testing.expect(frame.ack_sent);
                         try std.testing.expectEqualSlices(u8, &test_ack_request, frame.bytes);
-                        if (edit == .idle and origin == .ordinary) try std.testing.expectEqual(!before, self.rx_request != null);
+                        if (edit == .idle and origin == .ordinary) try std.testing.expectEqual(!before, self.receive_intent.request() != null);
                     } else {
                         try std.testing.expect(self.phase != .auto_ack);
                     }
@@ -9588,7 +9873,7 @@ test "DISABLED-first RX keeps a late-visible ADDRESS outside the saved boundary"
             }
             microzig.Fixture.dispatch_ready_rx();
             const window = self.poll_response;
-            const request = self.rx_request;
+            const request = self.receive_intent.request();
             const rx_enables = microzig.fx.rx_enables;
             const address_reads = microzig.fx.address_samples;
             const disabled_reads = microzig.fx.disabled_samples;
@@ -9617,7 +9902,7 @@ test "DISABLED-first RX keeps a late-visible ADDRESS outside the saved boundary"
             try std.testing.expectEqual(@as(usize, 0), microzig.fx.tx_enables);
             try std.testing.expect(!iface.fault_pending().pending);
             try std.testing.expectEqual(window, self.poll_response);
-            try std.testing.expectEqual(request, self.rx_request);
+            try std.testing.expectEqual(request, self.receive_intent.request());
             try expect_radio_drained();
             try std.testing.expect(iface.poll() == null);
         }
@@ -10569,7 +10854,7 @@ fn expect_matrix_continuation(row: MatrixClose, self: *Radio, early: bool, lost:
         try std.testing.expectEqual(Operation.idle, self.operation);
         try std.testing.expect(self.deadline == null and !self.housekeeping);
         try std.testing.expect(self.temp_deadline == null);
-        try std.testing.expectEqual(@as(u8, if (row == .response) 11 else 25), self.rx_channel);
+        try std.testing.expectEqual(@as(u8, if (row == .response) 11 else 25), self.receive_intent.channel);
         return;
     }
     const phase: Phase = switch (row) {
@@ -10625,7 +10910,7 @@ fn replay_matrix_close(row: MatrixClose, address: MatrixAddress, end: MatrixEnd,
         try start_test_backoff(&self, iface, 2000);
     } else switch (row) {
         .response => {
-            self.rx_channel = 11;
+            self.receive_intent.channel = 11;
             self.record_receive();
             self.poll_response = .{ .channel = 25, .end_deadline = 2000 };
             self.begin_disabled(.rx);
@@ -11910,7 +12195,7 @@ test "receive or idle policy in the departing call steers the deferred replaceme
             try std.testing.expect(self.rx_replacement == null);
             const listening = call != .idle_off;
             try std.testing.expectEqual(if (listening) Phase.rx else .off, self.phase);
-            try std.testing.expectEqual(call == .renew, self.rx_request != null);
+            try std.testing.expectEqual(call == .renew, self.receive_intent.request() != null);
             try writes.expect_delta(@intFromBool(listening), 0);
             try std.testing.expect(!iface.fault_pending().pending);
         }
@@ -12124,7 +12409,7 @@ test "admission at a due cutoff after a same-call departure leaves replacement s
             var self: Radio = undefined;
             defer owner = null;
             const iface = try init_test_radio(&self);
-            self.rx_channel = 11;
+            self.receive_intent.channel = 11;
             self.poll_response = .{ .channel = 25, .end_deadline = 2000 };
             self.begin_disabled(.rx);
             if (renew) try iface.receive(25);
@@ -12156,10 +12441,10 @@ test "admission at a due cutoff after a same-call departure leaves replacement s
             try std.testing.expectEqual(Phase.off, self.phase);
             try std.testing.expectEqual(next, self.rx_replacement.?);
             try writes.expect_delta(0, 0);
-            try std.testing.expect(self.poll_response == null and self.deferred_channel == null);
+            try std.testing.expect(self.poll_response == null and self.receive_intent.after_poll == null);
             const promoted = renew or entry == .receive;
-            try std.testing.expectEqual(@as(u8, if (promoted) 25 else 11), self.rx_channel);
-            try std.testing.expectEqual(promoted, self.rx_request != null);
+            try std.testing.expectEqual(@as(u8, if (promoted) 25 else 11), self.receive_intent.channel);
+            try std.testing.expectEqual(promoted, self.receive_intent.request() != null);
             if (entry == .cca) {
                 try std.testing.expectEqual(@as(u8, if (renew) 25 else 11), self.measurement_channel);
                 try std.testing.expectEqual(@as(Interface.State, if (renew) .receive else .sleep), self.cca_state);
@@ -12196,9 +12481,9 @@ test "receive renewal records its request only when its own natural close succee
         var self: Radio = undefined;
         defer owner = null;
         const iface = try init_test_radio(&self);
-        self.rx_channel = 11;
+        self.receive_intent.channel = 11;
         self.record_receive();
-        const old_request = self.rx_request.?;
+        const old_request = self.receive_intent.request().?;
         self.poll_response = .{ .channel = 25, .end_deadline = 1000 };
         self.begin_disabled(.rx);
         microzig.Fixture.dispatch_ready_rx();
@@ -12211,7 +12496,7 @@ test "receive renewal records its request only when its own natural close succee
         try std.testing.expect(service_test_timer());
         try std.testing.expectEqual(Phase.stopping, self.phase);
         try std.testing.expectEqual(@as(u8, 25), self.stopping_rx.?.channel);
-        try std.testing.expectEqual(old_request, self.rx_request.?);
+        try std.testing.expectEqual(old_request, self.receive_intent.request().?);
 
         // A Receive on the retained channel renews through NORMAL, then the
         // retained frame finishes in the renewal's own handoff.
@@ -12223,8 +12508,8 @@ test "receive renewal records its request only when its own natural close succee
         if (outcome == .completes) {
             try iface.receive(25);
             try std.testing.expect(microzig.fx.on_after_normal == null);
-            try std.testing.expectEqual(@as(u8, 25), self.rx_channel);
-            const renewed = self.rx_request.?;
+            try std.testing.expectEqual(@as(u8, 25), self.receive_intent.channel);
+            const renewed = self.receive_intent.request().?;
             try std.testing.expect(renewed != old_request);
             try std.testing.expectEqualSlices(u8, &test_unicast, iface.poll().?.rx.bytes);
             try std.testing.expect(service_test_radio());
@@ -12239,8 +12524,8 @@ test "receive renewal records its request only when its own natural close succee
         try std.testing.expectEqual(Interface.State.disabled, iface.state());
         // Close fault return: the failed renewal records no request and no
         // channel, and Fault transition retired the old request.
-        try std.testing.expect(self.rx_request == null);
-        try std.testing.expectEqual(@as(u8, 11), self.rx_channel);
+        try std.testing.expect(self.receive_intent.request() == null);
+        try std.testing.expectEqual(@as(u8, 11), self.receive_intent.channel);
         const reason: Interface.FaultReason = if (outcome == .radio_timeout) .radio_timeout else .missing_capture;
         try std.testing.expectEqual(Interface.Fault{ .reason = reason }, iface.poll().?.fault);
         try std.testing.expectEqual(Interface.RxError.aborted, iface.poll().?.rx_error);
@@ -12263,7 +12548,7 @@ test "diagnostic RSSI after a response cutoff never samples the retired arm" {
         var self: Radio = undefined;
         defer owner = null;
         const iface = try init_test_radio(&self);
-        self.rx_channel = 11;
+        self.receive_intent.channel = 11;
         self.poll_response = .{ .channel = 25, .end_deadline = 1000 };
         self.begin_disabled(.rx);
         // A deferred renewal on the window channel: the replacement arm
@@ -12291,8 +12576,8 @@ test "diagnostic RSSI after a response cutoff never samples the retired arm" {
         }
         try std.testing.expectEqual(rssistart, microzig.fx.rssistart_writes);
         try std.testing.expect(self.poll_response == null);
-        try std.testing.expectEqual(@as(u8, 25), self.rx_channel);
-        try std.testing.expect(self.rx_request != null);
+        try std.testing.expectEqual(@as(u8, 25), self.receive_intent.channel);
+        try std.testing.expect(self.receive_intent.request() != null);
         try std.testing.expectEqual(.RxRu, radio.STATE.read().STATE);
 
         // The replacement on the same channel proves its own RX settle.
@@ -12425,7 +12710,7 @@ test "diagnostic RSSI refuses a frame retained in natural stopping as Busy" {
         if (backoff) {
             try start_test_backoff(&self, iface, 1000);
         } else {
-            self.rx_channel = 11;
+            self.receive_intent.channel = 11;
             self.poll_response = .{ .channel = 25, .end_deadline = 1000 };
             self.begin_disabled(.rx);
             microzig.Fixture.dispatch_ready_rx();
@@ -12546,7 +12831,7 @@ test "receive retune keeps rx_channel when its Mode stop succeeds and the re-arm
     const iface = try init_test_radio(&self);
     try iface.receive(25);
     microzig.Fixture.dispatch_ready_rx();
-    const old_request = self.rx_request.?;
+    const old_request = self.receive_intent.request().?;
     retune_stop_retired = null;
     microzig.fx.on_packetptr_clear = fail_retune_rearm;
     try std.testing.expectError(error.Aborted, iface.receive(26));
@@ -12556,9 +12841,9 @@ test "receive retune keeps rx_channel when its Mode stop succeeds and the re-arm
     try std.testing.expectEqual(Interface.State.disabled, iface.state());
     // Close fault return: the failed retune records no request and no
     // channel, and Fault transition retired the old request.
-    try std.testing.expect(self.rx_request == null);
+    try std.testing.expect(self.receive_intent.request() == null);
     try std.testing.expect(self.next_request != old_request);
-    try std.testing.expectEqual(@as(u8, 25), self.rx_channel);
+    try std.testing.expectEqual(@as(u8, 25), self.receive_intent.channel);
     try std.testing.expectEqual(Interface.Fault{ .reason = .producer_revocation }, iface.poll().?.fault);
     try std.testing.expect(iface.poll() == null);
     try iface.enable();
@@ -12654,7 +12939,7 @@ test "entries on a disabled owner or an unowned handle return InvalidState befor
         const frequency = microzig.fx.frequency_writes;
         const rssistart = microzig.fx.rssistart_writes;
         const sequence = handle.next_request;
-        const request = handle.rx_request;
+        const request = handle.receive_intent.request();
         // Invalid, matching and retune channels all stop at the guard.
         for ([_]u8{ 10, 25, 26 }) |channel|
             try std.testing.expectError(error.InvalidState, iface.receive(channel));
@@ -12670,8 +12955,8 @@ test "entries on a disabled owner or an unowned handle return InvalidState befor
         try std.testing.expectEqual(frequency, microzig.fx.frequency_writes);
         try std.testing.expectEqual(rssistart, microzig.fx.rssistart_writes);
         try std.testing.expectEqual(sequence, handle.next_request);
-        try std.testing.expectEqual(request, handle.rx_request);
-        try std.testing.expectEqual(@as(u8, 25), handle.rx_channel);
+        try std.testing.expectEqual(request, handle.receive_intent.request());
+        try std.testing.expectEqual(@as(u8, 25), handle.receive_intent.channel);
         try std.testing.expectEqual(Interface.State.disabled, iface.state());
         // The installed owner keeps routing and its own phase.
         try std.testing.expectEqual(@as(?*Radio, &self), owner);
@@ -12715,7 +13000,7 @@ test "promiscuous RX delivers newer-version and reserved-type frames without ACK
             } else {
                 try std.testing.expect(self.phase != .auto_ack and !ack_launch.enabled());
                 // The rejected frame leaves the one-shot request pending.
-                try std.testing.expect(self.rx_request != null);
+                try std.testing.expect(self.receive_intent.request() != null);
             }
             try std.testing.expect(iface.poll() == null);
         }
@@ -13951,6 +14236,8 @@ test "coex driver: completing a high-priority RSSI sample cannot escalate idle R
     var r: Radio = undefined;
     const iface = try coex_test_begin(&r, .{ .coex_priority = .escalate_starved, .t_defer_us = 20_000 });
     defer owner = null;
+    // The idle continuation belongs to an admitted Receive.
+    try iface.receive((Config{}).channel);
     try std.testing.expectError(error.Busy, iface.rssi());
     const expiry = r.coexistence().rssi_intent.?.expiry;
     _ = sdc.signal(sdc.MPSL_TIMESLOT_SIGNAL_BLOCKED);
@@ -16737,7 +17024,7 @@ test "enhanced coex: a slot margin stop reports the spent counter and resumes RX
     try std.testing.expectEqual(.aborted, done.status);
     try std.testing.expectEqual(@as(u32, 7), std.mem.readInt(u32, done.sent_header.?[10..14], .little));
     try std.testing.expect(self.rx_settings.current().config.rx_on_when_idle);
-    try std.testing.expectEqual(@as(u8, 18), self.rx_channel);
+    try std.testing.expectEqual(@as(u8, 18), self.receive_intent.channel);
     _ = sdc.signal(sdc.MPSL_TIMESLOT_SIGNAL_SESSION_IDLE);
     coex_service();
     fake_start_slot();
@@ -16771,7 +17058,7 @@ test "enhanced coex: a slot margin stop that cannot disable RADIO quarantines wi
     try std.testing.expectEqual(.aborted, done.status);
     try std.testing.expectEqual(@as(u32, 7), std.mem.readInt(u32, done.sent_header.?[10..14], .little));
     try std.testing.expect(!self.rx_settings.current().config.rx_on_when_idle);
-    try std.testing.expectEqual(@as(u8, 25), self.rx_channel);
+    try std.testing.expectEqual(@as(u8, 25), self.receive_intent.channel);
     try std.testing.expect(iface.poll() == null);
 }
 
@@ -16786,7 +17073,7 @@ test "enhanced coex: a fault preserves an earned completion without enabling rec
     try std.testing.expectEqual(.radio_timeout, iface.poll().?.fault.reason);
     try std.testing.expectEqual(.sent, iface.poll().?.tx_done.status);
     try std.testing.expect(!self.rx_settings.current().config.rx_on_when_idle);
-    try std.testing.expectEqual(@as(u8, 25), self.rx_channel);
+    try std.testing.expectEqual(@as(u8, 25), self.receive_intent.channel);
 }
 
 test "enhanced coex: secured auto ACK seals within a grant and reports cipher failures" {
@@ -17531,7 +17818,7 @@ test "enhanced driver: registering a window during END settlement preserves idle
     defer owner = null;
     const iface = try timed_fixture_begin(&self);
     try iface.set_rx_on_when_idle(true);
-    try std.testing.expect(self.rx_request == null);
+    try std.testing.expect(self.receive_intent.request() == null);
     microzig.Fixture.dispatch_ready_rx();
     const start = iface.now_us() + 1_000;
     test_frame(&self, &test_unicast);
@@ -17951,6 +18238,47 @@ test "enhanced driver: sleep suspends idle RX even before registering a future w
     try std.testing.expectEqual(@as(u8, 25), self.listen_channel());
 }
 
+test "enhanced driver: graceful sleep keeps a received frame, its ACK, and a timed window" {
+    if (!enhanced or coex_enabled) return error.SkipZigTest;
+    for ([_]bool{ false, true }) |timed| {
+        var self: Radio = undefined;
+        defer owner = null;
+        const iface = try timed_fixture_begin(&self);
+        if (timed) {
+            try iface.receive_at(25, iface.now_us() + 1_000, 4_000);
+            try Radio.sleep_after_receive(iface.ptr, true);
+            try std.testing.expect(self.delivered.next_window != null);
+            microzig.Fixture.advance(timer.CC[deadline_cc].raw);
+            try std.testing.expect(service_test_timer());
+        } else {
+            try iface.receive(25);
+            try std.testing.expect(self.receive_intent.request() != null);
+        }
+        microzig.Fixture.dispatch_ready_rx();
+        test_frame(&self, &test_ack_request);
+        microzig.Fixture.raise(&radio.EVENTS_ADDRESS);
+        try Radio.sleep_after_receive(iface.ptr, true);
+        try std.testing.expect(self.receive_intent.request() == null);
+        microzig.Fixture.advance(Radio.counter_now() +% 400);
+        microzig.Fixture.raise(&radio.EVENTS_END);
+        try std.testing.expect(timed_fixture_radio());
+        try std.testing.expectEqual(Phase.auto_ack, self.phase);
+        try Radio.sleep_after_receive(iface.ptr, true);
+        microzig.Fixture.advance(timer.CC[ack_launch_cc].raw);
+        microzig.Fixture.raise(&radio.EVENTS_TXREADY);
+        microzig.Fixture.raise(&radio.EVENTS_PHYEND);
+        try std.testing.expect(timed_fixture_radio());
+        try std.testing.expect((iface.poll() orelse return error.MissingEvent).rx.ack_sent);
+        if (timed) {
+            try std.testing.expect(self.delivered.window != null);
+            try std.testing.expectEqual(Phase.rx, self.phase);
+            microzig.Fixture.advance(timer.CC[deadline_cc].raw);
+            try std.testing.expect(service_test_timer());
+        }
+        try std.testing.expectEqual(Phase.off, self.phase);
+    }
+}
+
 test "enhanced driver: a cancelled timed route cannot issue TXEN" {
     if (!enhanced or coex_enabled) return error.SkipZigTest;
     var self: Radio = undefined;
@@ -17993,7 +18321,7 @@ test "enhanced coex: timed TX start survives a stop or an IRQ with TXREADY and D
     }
 }
 
-test "enhanced coex: a timed miss applies receive-after on the requested TX channel" {
+test "enhanced driver: a timed miss keeps the accepted receive channel" {
     if (!enhanced) return error.SkipZigTest;
     var self: Radio = undefined;
     defer owner = null;
@@ -18001,17 +18329,135 @@ test "enhanced coex: a timed miss applies receive-after on the requested TX chan
     try iface.receive(25);
     timed_fixture_grant(&self);
     microzig.Fixture.dispatch_ready_rx();
-    try iface.transmit(&.{
+    const request = self.arm_request orelse return error.MissingReceiveRequest;
+    const rx_arms = microzig.fx.rx_enables;
+    try Radio.transmit_with_poll_response(iface.ptr, &.{
         .bytes = &test_unicast,
         .channel = 18,
         .tx_at_us = iface.now_us(),
         .csma_ca = false,
         .max_frame_retries = 0,
         .receive_after = true,
-    });
+    }, true);
     try std.testing.expectEqual(.missed, (iface.poll() orelse return error.MissingEvent).tx_done.status);
-    try std.testing.expectEqual(@as(u8, 18), self.listen_channel());
-    try std.testing.expectEqual(channel_frequency(18), radio.FREQUENCY.read().FREQUENCY);
+    try std.testing.expectEqual(@as(u8, 25), self.listen_channel());
+    try std.testing.expectEqual(channel_frequency(25), radio.FREQUENCY.read().FREQUENCY);
+    try std.testing.expectEqual(@as(?u64, request), self.arm_request);
+    try std.testing.expectEqual(rx_arms, microzig.fx.rx_enables);
+}
+
+const PreAirTerminal = enum { missed, cca_fail, rejected_launch, grant_loss };
+
+fn check_pre_air_receive(terminal: PreAirTerminal, rcp: bool, dormant: bool) !void {
+    var self: Radio = undefined;
+    defer owner = null;
+    const iface = try timed_fixture_begin(&self);
+    try iface.receive(25);
+    try iface.set_rx_on_when_idle(true);
+    if (dormant) {
+        try iface.sleep();
+        try std.testing.expectEqual(null, Radio.receive_intent_channel(iface.ptr));
+        try std.testing.expect(self.rx_settings.current().config.rx_on_when_idle);
+    }
+
+    if (coex_enabled) {
+        // A pending slot may have been sized for RX before the submission.
+        // Supply a grant with room for either the old arm or the procedure.
+        coex_service();
+        if (!dormant and self.coexistence().session.get() == .requested) fake_start_slot();
+        if (self.coexistence().armed) _ = coex_test_margin(&self, 20_000);
+    }
+    var keys = fixture_keys(1, 7);
+    if (terminal == .rejected_launch) try iface.set_mac_keys(&keys);
+    // Beacon Request MAC command used by OpenThread's active scan.
+    const beacon_request = [_]u8{ 0x03, 0x08, 1, 0xff, 0xff, 0xff, 0xff, 0x07 };
+    const bytes: []const u8 = if (terminal == .rejected_launch) &secured_frame(1, 1, false) else &beacon_request;
+    const request: Interface.TxRequest = .{
+        .bytes = bytes,
+        .channel = 18,
+        .tx_at_us = if (terminal == .missed) iface.now_us() else null,
+        .csma_ca = terminal == .cca_fail,
+        .max_csma_backoffs = 0,
+        .max_frame_retries = 0,
+        .receive_after = true,
+        .security = if (terminal == .rejected_launch) .assign_counter else .none,
+    };
+    if (rcp) try Radio.transmit_with_poll_response(iface.ptr, &request, true) else try iface.transmit(&request);
+    if (coex_enabled and !self.coexistence().armed and terminal != .missed) {
+        coex_service();
+        try std.testing.expectEqual(.requested, self.coexistence().session.get());
+        fake_start_slot();
+        if (self.coexistence().waiting_for_procedure) {
+            // Retire the slot requested before Sleep, whose budget was for RX.
+            try std.testing.expectEqual(sdc.MPSL_TIMESLOT_SIGNAL_ACTION_END, fake_end_slot());
+            _ = sdc.signal(sdc.MPSL_TIMESLOT_SIGNAL_SESSION_IDLE);
+            timed_fixture_grant(&self);
+        }
+    }
+    _ = timed_fixture_radio();
+    const expected: Interface.TxStatus = switch (terminal) {
+        .missed => .missed,
+        .cca_fail => blk: {
+            // Coexistence may have already charged the exhausted CCA at grant denial.
+            if (self.operation == .tx) {
+                try std.testing.expectEqual(Phase.tx_cca, self.phase);
+                microzig.Fixture.dispatch_ready_rx();
+                _ = timed_fixture_radio();
+                microzig.Fixture.advance((self.measurement_origin orelse return error.MissingCcaStart) +% ed_sample_us);
+                microzig.Fixture.raise(&radio.EVENTS_CCABUSY);
+                try std.testing.expect(timed_fixture_radio());
+            }
+            break :blk .channel_access_failure;
+        },
+        .rejected_launch => blk: {
+            try std.testing.expectEqual(Phase.tx, self.phase);
+            keys.current[0] ^= 0xff;
+            try iface.set_mac_keys(&keys);
+            microzig.Fixture.raise(&radio.EVENTS_TXREADY);
+            try std.testing.expect(timed_fixture_radio());
+            break :blk .failed;
+        },
+        .grant_loss => if (coex_enabled) blk: {
+            try std.testing.expectEqual(Phase.tx, self.phase);
+            try std.testing.expectEqual(sdc.MPSL_TIMESLOT_SIGNAL_ACTION_END, fake_end_slot());
+            _ = sdc.signal(sdc.MPSL_TIMESLOT_SIGNAL_SESSION_IDLE);
+            timed_fixture_grant(&self);
+            break :blk .aborted;
+        } else unreachable,
+    };
+    const event = iface.poll() orelse return error.MissingEvent;
+    try std.testing.expect(event == .tx_done);
+    try std.testing.expectEqual(expected, event.tx_done.status);
+    try std.testing.expectEqual(@as(usize, 0), microzig.fx.tx_starts);
+    try std.testing.expectEqual(@as(usize, 0), microzig.fx.start_writes);
+    _ = timed_fixture_radio();
+    const channel: u8 = if (rcp and !dormant) 25 else 18;
+    try std.testing.expectEqual(@as(?u8, channel), Radio.receive_intent_channel(iface.ptr));
+    if (!coex_enabled or self.coexistence().armed)
+        try std.testing.expectEqual(channel_frequency(channel), radio.FREQUENCY.read().FREQUENCY);
+}
+
+test "enhanced coex: node active scan listens on the beacon request channel after busy CCA" {
+    if (!enhanced) return error.SkipZigTest;
+    try check_pre_air_receive(.cca_fail, false, false);
+}
+
+test "enhanced coex: a dormant RCP receive falls back to the TX channel" {
+    if (!enhanced) return error.SkipZigTest;
+    var failures: usize = 0;
+    for (std.enums.values(PreAirTerminal)) |terminal| {
+        if (terminal == .grant_loss and !coex_enabled) continue;
+        check_pre_air_receive(terminal, true, true) catch |err| {
+            std.debug.print("Dormant receive after {t}: {t}\n", .{ terminal, err });
+            failures += 1;
+        };
+    }
+    try std.testing.expectEqual(@as(usize, 0), failures);
+}
+
+test "enhanced coex: an RCP launch rejected before START preserves live receive" {
+    if (!enhanced) return error.SkipZigTest;
+    try check_pre_air_receive(.rejected_launch, true, false);
 }
 
 test "enhanced driver: removing and reinstalling identical key bytes invalidates old seals" {
@@ -18081,4 +18527,311 @@ test "enhanced driver: a resend still matches the seal at the oldest ring entry"
     try std.testing.expectEqual(.sent, done.status);
     try std.testing.expect(done.sent_header == null);
     try std.testing.expectEqual(@as(u32, 13), self.delivered.mac_state.shared.keys.lookup(1).?.next);
+}
+
+fn expect_owned_retune(during_ack: bool) !void {
+    var self: Radio = undefined;
+    defer owner = null;
+    const iface = try timed_fixture_begin(&self);
+    try iface.receive(25);
+    microzig.Fixture.dispatch_ready_rx();
+    test_frame(&self, &test_ack_request);
+    microzig.Fixture.raise(&radio.EVENTS_ADDRESS);
+    if (!during_ack) try Radio.receive_after_exchange(iface.ptr, 26);
+    microzig.Fixture.advance(Radio.counter_now() +% 400);
+    microzig.Fixture.raise(&radio.EVENTS_END);
+    try std.testing.expect(timed_fixture_radio());
+    try std.testing.expectEqual(Phase.auto_ack, self.phase);
+    if (during_ack) try Radio.receive_after_exchange(iface.ptr, 26);
+    try std.testing.expectEqual(Phase.auto_ack, self.phase);
+    microzig.Fixture.advance(timer.CC[ack_launch_cc].raw);
+    microzig.Fixture.raise(&radio.EVENTS_TXREADY);
+    microzig.Fixture.raise(&radio.EVENTS_PHYEND);
+    try std.testing.expect(timed_fixture_radio());
+    const received = iface.poll() orelse return error.MissingEvent;
+    try std.testing.expect(received.rx.ack_sent);
+    try std.testing.expectEqual(@as(u8, 25), received.rx.channel);
+    try std.testing.expectEqual(@as(u8, 26), self.listen_channel());
+}
+
+test "enhanced driver: retune preserves an owned frame" {
+    if (!enhanced or coex_enabled) return error.SkipZigTest;
+    try expect_owned_retune(false);
+}
+
+test "enhanced driver: retune preserves an automatic ACK" {
+    if (!enhanced or coex_enabled) return error.SkipZigTest;
+    try expect_owned_retune(true);
+}
+
+test "enhanced driver: explicit sleep closes the poll window and keeps an owned response" {
+    if (!enhanced or coex_enabled) return error.SkipZigTest;
+    for ([_]bool{ false, true }) |owned| {
+        var self: Radio = undefined;
+        defer owner = null;
+        const iface = try timed_fixture_begin(&self);
+        self.poll_response = .{ .channel = 25, .end_deadline = Radio.counter_now() +% 10_000 };
+        self.begin_disabled(.rx);
+        microzig.Fixture.dispatch_ready_rx();
+        if (owned) {
+            test_frame(&self, &test_ack_request);
+            microzig.Fixture.raise(&radio.EVENTS_ADDRESS);
+        }
+        try Radio.sleep_after_receive(iface.ptr, true);
+        try std.testing.expectEqual(null, self.poll_response);
+        if (owned) {
+            microzig.Fixture.advance(Radio.counter_now() +% 400);
+            microzig.Fixture.raise(&radio.EVENTS_END);
+            try std.testing.expect(timed_fixture_radio());
+            try std.testing.expectEqual(Phase.auto_ack, self.phase);
+            microzig.Fixture.advance(timer.CC[ack_launch_cc].raw);
+            microzig.Fixture.raise(&radio.EVENTS_TXREADY);
+            microzig.Fixture.raise(&radio.EVENTS_PHYEND);
+            try std.testing.expect(timed_fixture_radio());
+            try std.testing.expect((iface.poll() orelse return error.MissingEvent).rx.ack_sent);
+        }
+        try std.testing.expectEqual(Phase.off, self.phase);
+    }
+}
+
+test "driver: same-channel Receive does not renew an owned one-shot" {
+    if (!enhanced or coex_enabled) return error.SkipZigTest;
+    for ([_]bool{ false, true }) |rcp| {
+        var self: Radio = undefined;
+        defer owner = null;
+        const iface = try timed_fixture_begin(&self);
+        try iface.receive(25);
+        const request = self.receive_intent.request() orelse return error.MissingReceive;
+        microzig.Fixture.dispatch_ready_rx();
+        test_frame(&self, &test_ack_request);
+        microzig.Fixture.raise(&radio.EVENTS_ADDRESS);
+        if (rcp) try Radio.receive_after_exchange(iface.ptr, 25) else try iface.receive(25);
+        try std.testing.expectEqual(@as(?u64, request), self.receive_intent.request());
+        microzig.Fixture.advance(Radio.counter_now() +% 400);
+        microzig.Fixture.raise(&radio.EVENTS_END);
+        try std.testing.expect(timed_fixture_radio());
+        try std.testing.expectEqual(Phase.auto_ack, self.phase);
+        microzig.Fixture.advance(timer.CC[ack_launch_cc].raw);
+        microzig.Fixture.raise(&radio.EVENTS_TXREADY);
+        microzig.Fixture.raise(&radio.EVENTS_PHYEND);
+        try std.testing.expect(timed_fixture_radio());
+        try std.testing.expect((iface.poll() orelse return error.MissingEvent).rx.ack_sent);
+        try std.testing.expectEqual(Phase.off, self.phase);
+    }
+}
+
+test "enhanced driver: fault snapshot retains only an unconsumed ordinary receive" {
+    if (!enhanced or coex_enabled) return error.SkipZigTest;
+    for ([_]bool{ false, true }) |received| {
+        var self: Radio = undefined;
+        defer owner = null;
+        const iface = try timed_fixture_begin(&self);
+        try iface.receive(25);
+        microzig.Fixture.dispatch_ready_rx();
+        if (received) {
+            test_frame(&self, &test_unicast);
+            microzig.Fixture.raise(&radio.EVENTS_ADDRESS);
+            microzig.Fixture.advance(Radio.counter_now() +% 400);
+            microzig.Fixture.raise(&radio.EVENTS_END);
+            try std.testing.expect(timed_fixture_radio());
+            try std.testing.expectEqual(Phase.off, self.phase);
+        }
+        self.enter_fault(.unexpected_disabled);
+        try std.testing.expectEqual(@as(?u8, if (received) null else 25), if (Radio.take_fault_receive(iface.ptr)) |saved| saved.channel else null);
+        try std.testing.expectEqual(null, Radio.take_fault_receive(iface.ptr));
+    }
+}
+
+const IntentFixture = enum { sleep_owned, poll_window, fault_teardown, idle_policy_off, idle_policy_on, retune_pending };
+const IntentCall = enum { same_channel, other_channel, sleep };
+const OwnedFrameOutcome = enum { bad_crc, filtered };
+
+fn check_receive_intent(start: IntentFixture, last: IntentCall, outcome: OwnedFrameOutcome) !void {
+    var self: Radio = undefined;
+    defer owner = null;
+    const iface = try timed_fixture_begin(&self);
+    const owned = switch (start) {
+        .sleep_owned, .idle_policy_off, .idle_policy_on, .retune_pending => true,
+        .poll_window, .fault_teardown => false,
+    };
+    if (owned) {
+        try iface.receive(25);
+        if (start == .idle_policy_off) try iface.set_rx_on_when_idle(true);
+        microzig.Fixture.dispatch_ready_rx();
+        var bytes = test_unicast;
+        if (outcome == .filtered) bytes[5] = 4;
+        test_frame(&self, &bytes);
+        if (outcome == .bad_crc) radio.CRCSTATUS.write(.{ .CRCSTATUS = .CRCError });
+        microzig.Fixture.raise(&radio.EVENTS_ADDRESS);
+    }
+    switch (start) {
+        .sleep_owned => try Radio.sleep_after_receive(iface.ptr, true),
+        .poll_window, .fault_teardown => {
+            self.poll_response = .{ .channel = 25, .end_deadline = Radio.counter_now() +% 3000 };
+            self.begin_disabled(.rx);
+            microzig.Fixture.dispatch_ready_rx();
+            if (start == .fault_teardown) {
+                try Radio.receive_after_exchange(iface.ptr, 25);
+                self.enter_fault(.unexpected_disabled);
+                try iface.enable();
+                try std.testing.expectEqual(@as(?u8, 25), try Radio.recover_fault_receive(iface.ptr, true));
+            }
+        },
+        .idle_policy_off => try iface.set_rx_on_when_idle(false),
+        .idle_policy_on => try iface.set_rx_on_when_idle(true),
+        .retune_pending => try Radio.receive_after_exchange(iface.ptr, 26),
+    }
+    const target: u8 = if (last == .other_channel) 24 else 25;
+    if (last == .sleep) {
+        try Radio.sleep_after_receive(iface.ptr, true);
+    } else if ((start == .idle_policy_off or start == .idle_policy_on) and last == .same_channel) {
+        try iface.receive(target);
+    } else {
+        try Radio.receive_after_exchange(iface.ptr, target);
+    }
+
+    if (owned) {
+        microzig.Fixture.advance(Radio.counter_now() +% 400);
+        microzig.Fixture.raise(&radio.EVENTS_END);
+    } else if (self.poll_response) |window| {
+        microzig.Fixture.advance(window.end_deadline);
+        _ = service_test_timer();
+    }
+    _ = timed_fixture_radio();
+    _ = timed_fixture_radio();
+    if (last == .sleep) {
+        try std.testing.expectEqual(Interface.State.sleep, iface.state());
+        return;
+    }
+    try std.testing.expectEqual(Interface.State.receive, iface.state());
+    try std.testing.expectEqual(target, self.listen_channel());
+
+    // Rejected frames leave the request available for one valid frame.
+    microzig.Fixture.dispatch_ready_rx();
+    test_frame(&self, &test_unicast);
+    microzig.Fixture.raise(&radio.EVENTS_ADDRESS);
+    microzig.Fixture.advance(Radio.counter_now() +% 400);
+    microzig.Fixture.raise(&radio.EVENTS_END);
+    _ = timed_fixture_radio();
+    _ = timed_fixture_radio();
+    var delivered_channel: ?u8 = null;
+    while (iface.poll()) |event| {
+        if (event == .rx) delivered_channel = event.rx.channel;
+    }
+    try std.testing.expectEqual(@as(?u8, target), delivered_channel);
+    try std.testing.expectEqual(if (start == .idle_policy_on) Interface.State.receive else .sleep, iface.state());
+}
+
+test "enhanced driver: last receive or sleep determines intent across radio transitions" {
+    if (!enhanced or coex_enabled) return error.SkipZigTest;
+    var failed = false;
+    for (std.enums.values(IntentFixture)) |start| {
+        for (std.enums.values(IntentCall)) |last| {
+            for (std.enums.values(OwnedFrameOutcome)) |outcome| {
+                if (outcome == .filtered and (start == .poll_window or start == .fault_teardown)) continue;
+                check_receive_intent(start, last, outcome) catch |err| {
+                    std.debug.print("receive intent {s}/{s}/{s}: {s}\n", .{
+                        @tagName(start), @tagName(last), @tagName(outcome), @errorName(err),
+                    });
+                    failed = true;
+                };
+            }
+        }
+    }
+    try std.testing.expect(!failed);
+}
+
+test "enhanced driver: a valid frame consumes the one-shot restored after sleep" {
+    if (!enhanced or coex_enabled) return error.SkipZigTest;
+    for ([_]bool{ false, true }) |rcp| {
+        var self: Radio = undefined;
+        defer owner = null;
+        const iface = try timed_fixture_begin(&self);
+        try iface.receive(25);
+        const request = self.receive_intent.request() orelse return error.MissingReceive;
+        microzig.Fixture.dispatch_ready_rx();
+        test_frame(&self, &test_unicast);
+        microzig.Fixture.raise(&radio.EVENTS_ADDRESS);
+        try Radio.sleep_after_receive(iface.ptr, true);
+        if (rcp) try Radio.receive_after_exchange(iface.ptr, 25) else try iface.receive(25);
+        try std.testing.expectEqual(@as(?u64, request), self.receive_intent.request());
+        microzig.Fixture.advance(Radio.counter_now() +% 400);
+        microzig.Fixture.raise(&radio.EVENTS_END);
+        try std.testing.expect(timed_fixture_radio());
+        const frame = iface.poll() orelse return error.MissingEvent;
+        try std.testing.expectEqualSlices(u8, &test_unicast, frame.rx.bytes);
+        try std.testing.expectEqual(Interface.State.sleep, iface.state());
+        try std.testing.expectEqual(null, self.receive_intent.request());
+    }
+}
+
+const PollRetiringOperation = enum { untimed_tx, timed_tx, energy_scan, cca };
+
+fn check_poll_receive_after_operation(operation: PollRetiringOperation, idle: bool) !void {
+    var self: Radio = undefined;
+    defer owner = null;
+    const iface = try timed_fixture_begin(&self);
+    self.receive_intent.channel = 25;
+    self.poll_response = .{ .channel = 24, .end_deadline = Radio.counter_now() +% 20_000 };
+    self.begin_disabled(.rx);
+    microzig.Fixture.dispatch_ready_rx();
+    if (idle) try iface.set_rx_on_when_idle(true);
+    try iface.receive(24);
+
+    switch (operation) {
+        .untimed_tx, .timed_tx => {
+            try iface.transmit(&.{
+                .bytes = &test_unicast,
+                .channel = 18,
+                .csma_ca = false,
+                .receive_after = idle,
+                .max_frame_retries = 0,
+                .tx_at_us = if (operation == .timed_tx) iface.now_us() + 3000 else null,
+            });
+            if (operation == .timed_tx) {
+                microzig.Fixture.advance(timer.CC[deadline_cc].raw);
+                try std.testing.expect(service_test_timer());
+                const launch = timer.CC[ack_launch_cc].raw;
+                microzig.Fixture.advance(launch +% 41);
+                microzig.Fixture.raise(&radio.EVENTS_TXREADY);
+                try std.testing.expect(timed_fixture_radio());
+                const sfd = launch +% phy.timed_txen_to_sfd_us;
+                microzig.Fixture.advance(sfd -% phy.tx_address_lead_us);
+                microzig.Fixture.raise(&radio.EVENTS_ADDRESS);
+                microzig.Fixture.advance(sfd +% phy.sfd_to_frame_end_us(test_unicast.len + Interface.fcs_len));
+                microzig.Fixture.raise(&radio.EVENTS_PHYEND);
+                try std.testing.expect(timed_fixture_radio());
+                try std.testing.expect(iface.poll().? == .tx_started);
+                try std.testing.expectEqual(.sent, iface.poll().?.tx_done.status);
+            } else try complete_test_operation(iface, .tx);
+        },
+        .energy_scan => {
+            try iface.energy_scan(18, 128);
+            try complete_test_operation(iface, .ed);
+        },
+        .cca => {
+            try iface.cca();
+            try complete_test_operation(iface, .cca);
+        },
+    }
+    _ = timed_fixture_radio();
+    try std.testing.expectEqual(Interface.State.receive, iface.state());
+    try std.testing.expectEqual(@as(u8, 24), self.listen_channel());
+    try std.testing.expect(self.receive_intent.request() != null);
+}
+
+test "enhanced driver: operations preserve a Receive accepted behind a poll" {
+    if (!enhanced or coex_enabled) return error.SkipZigTest;
+    var failed = false;
+    for (std.enums.values(PollRetiringOperation)) |operation| {
+        for ([_]bool{ false, true }) |idle| {
+            check_poll_receive_after_operation(operation, idle) catch |err| {
+                std.debug.print("poll Receive after {s}, idle RX {}: {s}\n", .{
+                    @tagName(operation), idle, @errorName(err),
+                });
+                failed = true;
+            };
+        }
+    }
+    try std.testing.expect(!failed);
 }
