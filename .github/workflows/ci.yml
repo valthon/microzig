@@ -99,7 +99,7 @@ jobs:
                 modules/network/*|modules/lwip/*|modules/foundation-libc/*) network=true ;;
               esac
               case "$path" in
-                drivers/*) openthread=true ;;
+                drivers/*|examples/nordic/nrf5x/*|port/nordic/nrf5x/*) openthread=true ;;
                 tools/*) build=true ;;
               esac
             done < "$RUNNER_TEMP/changed-paths"
@@ -173,6 +173,9 @@ jobs:
         working-directory: modules/openthread
       - name: Link both roles on Thumb and RV32
         run: zig build check -j4
+        working-directory: modules/openthread
+      - name: Test RCP interoperability with the OpenThread POSIX CLI
+        run: zig build test-rcp-host -j4
         working-directory: modules/openthread
 
   unit-test-regz:
