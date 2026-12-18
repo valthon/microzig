@@ -12,6 +12,7 @@ pub fn build(b: *std.Build) !void {
     for ([_][]const u8{
         "src/esp_peer/protocol.zig",
         "src/pio_selftest/cdc_write.zig",
+        "src/low_power_selftest_protocol.zig",
         "../../wch/ch32v/src/usb_cdc.zig",
         "../../nordic/nrf5x/src/flash_claim.zig",
         "../../nordic/nrf5x/src/usb_hid.zig",
@@ -140,8 +141,16 @@ pub fn build(b: *std.Build) !void {
             .root_source_file = b.path("src/boards/pico2_w.zig"),
         },
     });
+    const pico2_w_riscv = raspberrypi.pico2_riscv.derive(.{
+        .board = .{
+            .name = "Raspberry Pi Pico 2 W (RISC-V)",
+            .url = "https://datasheets.raspberrypi.com/picow/pico-2-w-datasheet.pdf",
+            .root_source_file = b.path("src/boards/pico2_w.zig"),
+        },
+    });
 
-    const pico2_w_riscv = raspberrypi.pico2_riscv.derive(.{ .board = pico2_w.board });
+    // The SHA256 runner identifies both architectures by the Arm board name and arch=.
+    const pico2_w_riscv_sha256 = raspberrypi.pico2_riscv.derive(.{ .board = pico2_w.board });
     const cdc_write = b.createModule(.{ .root_source_file = b.path("src/pio_selftest/cdc_write.zig") });
     const sha256_imports: []const std.Build.Module.Import = &.{.{ .name = "cdc_write", .module = cdc_write }};
 
@@ -154,6 +163,9 @@ pub fn build(b: *std.Build) !void {
     });
 
     const specific_examples: []const Example = &.{
+        .{ .target = xiao_rp2040_ram, .name = "xiao_rp2040_low_power_selftest", .file = "src/low_power_selftest.zig" },
+        .{ .target = pico2_w, .name = "pico2_w_arm_low_power_selftest", .file = "src/low_power_selftest.zig" },
+        .{ .target = pico2_w_riscv, .name = "pico2_w_riscv_low_power_selftest", .file = "src/low_power_selftest.zig" },
         .{ .target = pico2_w, .name = "pico2_w_kv_store_reset", .file = "src/kv_store_reset.zig" },
         .{ .target = pico2_w_ram, .name = "pico2_w_ram_esp_peer", .file = "src/esp_peer.zig" },
         .{ .target = pico2_w_ram, .name = "pico2_w_ram_i2c_slave_peer", .file = "src/i2c_slave_peer.zig" },
@@ -189,7 +201,7 @@ pub fn build(b: *std.Build) !void {
         .{ .target = raspberrypi.pico2_riscv_flashless, .name = "pico2_riscv_flashless_system-timer", .file = "src/system_timer.zig" },
 
         .{ .target = pico2_w, .name = "pico2_arm_sha256_selftest", .file = "src/rp2350_only/sha256_selftest.zig", .imports = sha256_imports },
-        .{ .target = pico2_w_riscv, .name = "pico2_riscv_sha256_selftest", .file = "src/rp2350_only/sha256_selftest.zig", .imports = sha256_imports },
+        .{ .target = pico2_w_riscv_sha256, .name = "pico2_riscv_sha256_selftest", .file = "src/rp2350_only/sha256_selftest.zig", .imports = sha256_imports },
 
         .{ .target = raspberrypi.pico2_arm, .name = "pico2_arm_random_data", .file = "src/rp2350_only/random_data.zig" },
         .{ .target = raspberrypi.pico2_riscv, .name = "pico2_riscv_random_data", .file = "src/rp2350_only/random_data.zig" },
