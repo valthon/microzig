@@ -20,6 +20,11 @@ pub const dma = @import("hal/dma.zig");
 pub const drivers = @import("hal/drivers.zig");
 pub const flash = @import("hal/flash.zig");
 pub const gpio = @import("hal/gpio.zig");
+pub const low_power = if (compatibility.chip == .RP2350 and
+    compatibility.arch == .arm and microzig.options.hal.bootmeta.image_def_exe_security == .non_secure)
+    @compileError("RP2350 low_power requires a Secure image")
+else
+    @import("hal/low_power.zig");
 pub const multicore = @import("hal/multicore.zig");
 pub const mutex = @import("hal/mutex.zig");
 pub const pins = @import("hal/pins.zig");
@@ -29,8 +34,8 @@ pub const rand = @import("hal/random.zig");
 pub const resets = @import("hal/resets.zig");
 pub const rom = @import("hal/rom.zig");
 pub const rtc = switch (compatibility.chip) {
-    .RP2040 => @import("hal/rtc.zig"),
-    .RP2350 => @import("hal/always_on_timer.zig"),
+    .RP2040 => @import("hal/wall_clock.zig").Calendar,
+    .RP2350 => @import("hal/wall_clock.zig").AlwaysOn,
 };
 pub const sha256 = @import("hal/sha256.zig");
 pub const spi = @import("hal/spi.zig");
@@ -85,6 +90,12 @@ pub inline fn init() void {
 /// Allows user to easily swap in their own clock config while still
 /// using the recommended initialization sequence
 pub fn init_sequence(comptime clock_cfg: clocks.config.Global) void {
+    if (compatibility.chip == .RP2350 and
+        (compatibility.arch == .riscv or microzig.options.hal.bootmeta.image_def_exe_security != .non_secure))
+    {
+        low_power.capture_boot_evidence();
+    }
+
     if (compatibility.chip == .RP2350 and compatibility.arch == .arm and
         microzig.options.hal.use_dcp)
     {
@@ -120,6 +131,7 @@ pub fn init_sequence(comptime clock_cfg: clocks.config.Global) void {
     resets.unreset_block_wait(resets.masks.clocked_by_sys_and_ref);
 
     clocks.default_startup_procedure(clock_cfg);
+    @import("hal/low_power_clocks.zig").capture_boot_clocks();
 
     // Peripheral clocks should now all be running
     resets.unreset_block_wait(resets.masks.all);
@@ -199,5 +211,6 @@ test "hal tests" {
     _ = @import("hal/watchdog_time.zig");
     _ = @import("hal/low_power_plan.zig");
     _ = @import("hal/multicore.zig");
+    _ = @import("hal/low_power_powman_plan.zig");
     _ = @import("hal/dormant_clock_plan.zig");
 }

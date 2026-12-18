@@ -67,6 +67,35 @@ pub fn matches_if_configured(configured: bool, matches: bool) bool {
     return !configured or matches;
 }
 
+pub fn check_plls(comptime Pll: type, comptime sys: anytype, comptime usb: @TypeOf(sys), comptime dormant: bool) error{UnsupportedConfig}!void {
+    if ((dormant or sys != null) and !Pll.sys.matches(sys)) return error.UnsupportedConfig;
+    if ((dormant or usb != null) and !Pll.usb.matches(usb)) return error.UnsupportedConfig;
+}
+
+test "dormant refuses either omitted PLL if it is still running" {
+    const FakePll = enum {
+        sys,
+        usb,
+
+        var powered: [2]bool = .{ false, false };
+
+        fn matches(pll: @This(), config: ?u8) bool {
+            return powered[@backingInt(pll)] == (config != null);
+        }
+    };
+
+    const omitted: ?u8 = null;
+    FakePll.powered = .{ true, false };
+    try check_plls(FakePll, omitted, omitted, false);
+    try std.testing.expectError(error.UnsupportedConfig, check_plls(FakePll, omitted, omitted, true));
+    try check_plls(FakePll, @as(?u8, 1), omitted, true);
+    FakePll.powered = .{ false, true };
+    try std.testing.expectError(error.UnsupportedConfig, check_plls(FakePll, omitted, omitted, true));
+    try check_plls(FakePll, omitted, @as(?u8, 1), true);
+    FakePll.powered = .{ false, false };
+    try check_plls(FakePll, omitted, omitted, true);
+}
+
 pub fn fields_match(comparisons: anytype) bool {
     inline for (@typeInfo(@TypeOf(comparisons)).@"struct".field_names) |name| {
         if (!@field(comparisons, name)) return false;

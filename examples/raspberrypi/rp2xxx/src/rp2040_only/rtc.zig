@@ -32,8 +32,8 @@ fn rtc_isr() callconv(.c) void {
     // Important to disable + re-enable the RTC alarm so that the interrupt doesn't
     // continue firing for the entire time the alarm condition is met
     // (For example, it would fire the entire second that it matches the desired "second" count)
-    rp2xxx.rtc.alarm.disable();
-    rp2xxx.rtc.alarm.enable();
+    rp2xxx.rtc.alarm.disable() catch return;
+    rp2xxx.rtc.alarm.enable() catch return;
 
     // Every 1 minute, alternate between fast and slow blinking
     fast_blink_vp.* = !fast_blink_vp.*;
@@ -43,7 +43,7 @@ pub fn main() !void {
     const pins = pin_config.apply();
 
     // Configure initial datetime for RTC
-    rp2xxx.rtc.set_datetime(.{
+    try rp2xxx.rtc.set_datetime(.{
         .year = 2024,
         .month = 12,
         .day = 25,
@@ -52,13 +52,13 @@ pub fn main() !void {
         .minute = 0,
         .second = 0,
     });
-    rp2xxx.rtc.apply(rp2xxx.clock_config);
+    try rp2xxx.rtc.apply(rp2xxx.clock_config);
 
     // Configure an alarm that goes off once a minute (whenever second == 0)
-    rp2xxx.rtc.alarm.configure(.{ .second = 0 });
+    try rp2xxx.rtc.alarm.configure(.{ .second = 0 });
 
     // Enable peripheral level alarm
-    rp2xxx.rtc.irq.enable();
+    try rp2xxx.rtc.irq.enable();
 
     // Enable top level NVIC alarm
     microzig.cpu.interrupt.enable(.RTC_IRQ);

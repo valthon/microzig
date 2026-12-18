@@ -7,7 +7,7 @@ const MicroBuild = microzig.MicroBuild(.{
 
 pub fn build(b: *std.Build) !void {
     const optimize = b.standardOptimizeOption(.{});
-    const test_step = b.step("test", "Run host tests for the ESP peer protocol, USB examples and key-value reset workload");
+    const test_step = b.step("test", "Run host tests and low-power compile-fail checks");
     // The RP2xxx USB gate builds all three example packages and runs this host test step.
     for ([_][]const u8{
         "src/esp_peer/protocol.zig",
@@ -60,6 +60,43 @@ pub fn build(b: *std.Build) !void {
     const mb = MicroBuild.init(b, mz_dep) orelse return;
 
     const raspberrypi = mb.ports.rp2xxx.boards.raspberrypi;
+    for ([_]struct { name: []const u8, file: []const u8, diagnostic: []const u8 }{
+        .{ .name = "non-secure-rejects-low-power", .file = "src/low_power_nonsecure.zig", .diagnostic = "RP2350 low_power requires a Secure image" },
+        .{ .name = "power-down-rejects-edge", .file = "src/low_power_powman_edge.zig", .diagnostic = "no field named 'events' in struct 'hal.low_power_powman.WakePin'" },
+    }) |case| {
+        const invalid = mb.add_firmware(.{
+            .name = case.name,
+            .target = raspberrypi.pico2_arm,
+            .optimize = .ReleaseSmall,
+            .root_source_file = b.path(case.file),
+        });
+        invalid.exe.expect_errors = .{ .contains = case.diagnostic };
+        test_step.dependOn(&invalid.exe.step);
+    }
+
+    for ([_]struct { name: []const u8, file: []const u8, diagnostic: []const u8 }{
+        .{ .name = "low_power rejects gpin clock source", .file = "src/low_power_invalid_gpin.zig", .diagnostic = "low_power opts.clocks.sys cannot use GPIN" },
+        .{ .name = "low_power rejects divided clk_ref", .file = "src/low_power_invalid_divided_ref.zig", .diagnostic = "low_power opts.clocks.ref must use XOSC with divisor 1" },
+        .{ .name = "low_power rejects partial clock config", .file = "src/low_power_invalid_partial.zig", .diagnostic = "low_power opts.clocks.ref must be set" },
+        .{ .name = "low_power rejects declared input freq", .file = "src/low_power_invalid_declared_frequency.zig", .diagnostic = "low_power opts.clocks.sys.input.freq must match its configured source" },
+    }) |case| {
+        const invalid = mb.add_firmware(.{
+            .name = case.name,
+            .target = raspberrypi.pico2_arm,
+            .optimize = .ReleaseSmall,
+            .root_source_file = b.path(case.file),
+        });
+        invalid.exe.expect_errors = .{ .contains = case.diagnostic };
+        test_step.dependOn(&invalid.exe.step);
+    }
+    const invalid_rtc_dormant = mb.add_firmware(.{
+        .name = "dormant rtc wake needs xosc_for_rtc",
+        .target = raspberrypi.pico,
+        .optimize = .ReleaseSmall,
+        .root_source_file = b.path("src/low_power_invalid_rtc_dormant.zig"),
+    });
+    invalid_rtc_dormant.exe.expect_errors = .{ .contains = "RTC dormant wake requires .xosc_for_rtc" };
+    test_step.dependOn(&invalid_rtc_dormant.exe.step);
 
     // Boards for the on-target PIO self-test. RAM images: a UF2 copy
     // loads into SRAM and leaves the board's flash untouched, so any reset
