@@ -1,284 +1,455 @@
-///! Always On Timer (AOT)
-///
-/// This is a timer that is always on, even when the CPU is in sleep mode.
-///
-/// It is used to generate interrupts at regular intervals, and can be used
-/// to implement a software timer or real-time clock.
-///
-/// We implement much of the RTC functionality here, as the RTC is not
-/// available on the RP2350.
-/// Note: We generally cannot use the Mmio function to write to the timer
-/// since all timer write operations require the "magic" value 0x5afe
-/// to be written to the top 16 bits of the register.
-const microzig = @import("microzig");
+//! RP2350 always-on timer in POWMAN. See the RP2350 datasheet §6.4 and §12.10.
+//! Callers must serialize configuration changes across cores and interrupt handlers.
 
-const peripherals = microzig.chip.peripherals;
-const POWMAN = peripherals.POWMAN;
+const builtin = @import("builtin");
+const microzig = @import("microzig");
+const hw = @import("hw.zig");
+
+const Register = enum {
+    TIMER,
+    INTE,
+    READ_TIME_UPPER,
+    READ_TIME_LOWER,
+    SET_TIME_15TO0,
+    SET_TIME_31TO16,
+    SET_TIME_47TO32,
+    SET_TIME_63TO48,
+    ALARM_TIME_15TO0,
+    ALARM_TIME_31TO16,
+    ALARM_TIME_47TO32,
+    ALARM_TIME_63TO48,
+    LPOSC_FREQ_KHZ_INT,
+    LPOSC_FREQ_KHZ_FRAC,
+    XOSC_FREQ_KHZ_INT,
+    XOSC_FREQ_KHZ_FRAC,
+};
+
+const io = if (builtin.is_test and builtin.os.tag != .freestanding)
+    @import("always_on_timer_test.zig").SimulatedMmio(Register)
+else
+    HardwareMmio;
+
+const HardwareMmio = struct {
+    const powman = microzig.chip.peripherals.POWMAN;
+
+    inline fn read(comptime reg: Register) u32 {
+        return @bitCast(@field(powman, @tagName(reg)).read());
+    }
+
+    inline fn write(comptime reg: Register, value: u32) void {
+        @field(powman, @tagName(reg)).write_raw(value);
+    }
+
+    inline fn set_bits(comptime reg: Register, value: u32) void {
+        hw.set_alias(&@field(powman, @tagName(reg))).write_raw(value);
+    }
+
+    inline fn clear_bits(comptime reg: Register, value: u32) void {
+        hw.clear_alias(&@field(powman, @tagName(reg))).write_raw(value);
+    }
+};
+
+// RP2350 datasheet §6.4, TIMER and INTE register descriptions.
+const password: u32 = 0x5afe_0000;
+const run = 1 << 1;
+const alarm_enable = 1 << 4;
+const power_up_on_alarm = 1 << 5;
+const alarm_pending = 1 << 6;
+const use_lposc = 1 << 8;
+const use_xosc = 1 << 9;
+const use_gpio_1khz = 1 << 10;
+const tick_requests = use_lposc | use_xosc | use_gpio_1khz;
+const use_gpio_1hz = 1 << 13;
+const using_xosc = 1 << 16;
+const using_lposc = 1 << 17;
+const using_gpio_1khz = 1 << 18;
+const using_gpio_1hz = 1 << 19;
+const timer_irq = 1 << 1;
 
 pub const ClockSource = enum {
-    /// The low power 32_768 Hz oscillator
     lposc,
-    /// The crystal oscillator
     xosc,
-    /// External 1 kHz clock
     gpio_1khz,
-    /// Not set -- timer will not run
-    /// Do not use this value for `set_clock_source`
+    /// No active clock source is reported.
     none,
 };
 
-/// Set the clock source for the timer
-///
-/// This will disable the timer while setting the clock source.
-///
-/// Parameters:
-///
-/// * `source` - The clock source to use
-pub fn set_clock_source(source: ClockSource) void {
-    disable();
-    var val = POWMAN.TIMER.raw;
-    val &= 0x0000_ffff;
-    val |= 0x5afe_0002;
+var recorded_source: ClockSource = .lposc;
+var recorded_sync = false;
+// RP2350 §12.10.5 and POWMAN frequency register reset values.
+var recorded_lposc: TickDivider = .{ .khz = 32, .frac = 0xc49c };
+var recorded_xosc: TickDivider = .{ .khz = 12000, .frac = 0 };
 
-    switch (source) {
-        .lposc => val |= 0x0100,
-        .xosc => val |= 0x0200,
-        .gpio_1khz => val |= 0x0400,
-        .none => @panic("Cannot set clock source to none."),
-    }
-
-    POWMAN.TIMER.raw = val;
+pub fn check_record(xosc_hz: u32) error{ Busy, UnsupportedConfig }!void {
+    const control = io.read(.TIMER);
+    if (control & run == 0) return;
+    const active = control & (using_xosc | using_lposc | using_gpio_1khz);
+    const external = microzig.chip.peripherals.POWMAN.EXT_TIME_REF.read().DRIVE_LPCK != 0;
+    try check_snapshot(control, active, external, read_dividers(), xosc_hz);
 }
 
-/// Get the current clock source for the timer
-///
-/// Returns:
-///
-/// * `ClockSource` - The current clock source
-pub fn get_clock_source() ClockSource {
-    const src = POWMAN.TIMER.raw;
+fn read_dividers() [4]u32 {
+    return .{ io.read(.LPOSC_FREQ_KHZ_INT), io.read(.LPOSC_FREQ_KHZ_FRAC), io.read(.XOSC_FREQ_KHZ_INT), io.read(.XOSC_FREQ_KHZ_FRAC) };
+}
 
-    if ((src & 0x0001_0000) != 0) return .xosc;
-    if ((src & 0x0002_0000) != 0) return .lposc;
-    if ((src & 0x0004_0000) != 0) return .gpio_1khz;
+/// Save the HAL's record, including while the timer is stopped and Check
+/// skips the hardware comparison. Never promote a raw divider write to the record.
+pub fn p1_divider_record() [2]u32 {
+    return .{ @bitCast(recorded_lposc), @bitCast(recorded_xosc) };
+}
+
+/// The divider defaults are initialized at boot. A reset of POWMAN or its
+/// timer leaves no admitted source until the application configures or starts it.
+pub fn clear_boot_admission() void {
+    recorded_source = .none;
+}
+
+pub fn restore_p1_dividers(dividers: [2]u32) void {
+    recorded_lposc = @bitCast(dividers[0]);
+    recorded_xosc = @bitCast(dividers[1]);
+}
+
+fn check_snapshot(control: u32, active: u32, external: bool, live: [4]u32, xosc_hz: u32) error{ Busy, UnsupportedConfig }!void {
+    const expected: u32 = switch (recorded_source) {
+        .lposc => using_lposc,
+        .xosc => using_xosc,
+        else => return error.UnsupportedConfig,
+    };
+    if (recorded_sync or external or control & (use_gpio_1hz | using_gpio_1hz | using_gpio_1khz) != 0)
+        return error.UnsupportedConfig;
+    const recorded = [4]u32{ recorded_lposc.khz, recorded_lposc.frac, recorded_xosc.khz, recorded_xosc.frac };
+    if (!@import("std").meta.eql(live, recorded)) return error.UnsupportedConfig;
+    if (expected == using_xosc) {
+        const divider = TickDivider.from_hz(xosc_hz, 29_000_000) catch return error.UnsupportedConfig;
+        if (!@import("std").meta.eql(divider, recorded_xosc)) return error.UnsupportedConfig;
+    }
+    if (control & tick_requests != 0) return error.Busy;
+    if (active != expected) return error.UnsupportedConfig;
+}
+
+/// Request an internal switch without replacing the application's record.
+pub fn request_clock_source(source: ClockSource) void {
+    const request = tick_request(source);
+    io.clear_bits(.TIMER, password | (tick_requests & ~request));
+    io.set_bits(.TIMER, password | request);
+}
+
+/// Caller-owned clock requests for the single POWMAN timer. Keep one instance
+/// for the timer and configure it through the setters. The defaults request
+/// LPOSC with external 1 Hz synchronisation disabled on the next start.
+pub const Timer = struct {
+    requested_source: ClockSource = .lposc,
+    requested_1hz_sync: bool = false,
+
+    /// Request a tick source without stopping the timer (§12.10.5).
+    /// The switch can complete asynchronously. XOSC requires clk_ref to be driven by
+    /// XOSC, and GPIO requires a configured external time reference (§12.10.7).
+    /// Selecting GPIO while running can advance the count by up to 1 ms.
+    /// Set the time after selecting GPIO (§12.10.5.4).
+    pub fn set_clock_source(self: *Timer, source: ClockSource) void {
+        if (source == .none) @panic("Cannot set clock source to none.");
+        self.requested_source = source;
+        recorded_source = source;
+        request_clock_source(source);
+    }
+
+    /// Enable or disable synchronisation to the configured external 1 Hz reference
+    /// (§12.10.6). The timer continues to count milliseconds.
+    pub fn set_use_1hz_clock(self: *Timer, use_1hz: bool) void {
+        self.requested_1hz_sync = use_1hz;
+        recorded_sync = use_1hz;
+        if (use_1hz) {
+            io.set_bits(.TIMER, password | use_gpio_1hz);
+        } else {
+            io.clear_bits(.TIMER, password | use_gpio_1hz);
+        }
+    }
+
+    /// Stage the saved clock selection and then start or resume the timer.
+    /// Repeated calls while running leave the live count alone.
+    pub fn enable(self: *const Timer) void {
+        if (!is_enabled()) self.start();
+    }
+
+    /// Set the time in milliseconds, preserving the previous run state.
+    /// If stopped, the value is staged until enable loads it (§12.10.3).
+    pub fn set_time(self: *const Timer, time: u64) void {
+        const was_running = is_enabled();
+        if (was_running) io.clear_bits(.TIMER, password | run);
+        write_time(.{ .SET_TIME_15TO0, .SET_TIME_31TO16, .SET_TIME_47TO32, .SET_TIME_63TO48 }, time);
+        if (was_running) self.start();
+    }
+
+    /// Program the LPOSC divider for a whole-Hz frequency of 2,000 to 63,999 Hz
+    /// (§12.10.5.1–2). Pause and resume a running timer if the divider changes.
+    pub fn set_lposc_frequency(self: *const Timer, frequency_hz: u32) error{FrequencyOutOfRange}!void {
+        const divider = try TickDivider.from_hz(frequency_hz, 63_999);
+        recorded_lposc = divider;
+        self.write_divider(.LPOSC_FREQ_KHZ_INT, .LPOSC_FREQ_KHZ_FRAC, divider);
+    }
+
+    /// Program the XOSC divider for a whole-Hz clk_ref frequency of 2 kHz to 29 MHz
+    /// (§12.10.5.3). Pause and resume a running timer if the divider changes.
+    pub fn set_xosc_frequency(self: *const Timer, frequency_hz: u32) error{FrequencyOutOfRange}!void {
+        const divider = try TickDivider.from_hz(frequency_hz, 29_000_000);
+        recorded_xosc = divider;
+        self.write_divider(.XOSC_FREQ_KHZ_INT, .XOSC_FREQ_KHZ_FRAC, divider);
+    }
+
+    fn write_divider(self: *const Timer, comptime int_reg: Register, comptime frac_reg: Register, divider: TickDivider) void {
+        if (io.read(int_reg) == divider.khz and io.read(frac_reg) == divider.frac) return;
+        // A source request can take effect asynchronously (§12.10.5). Write
+        // both halves with RUN clear so either source can be active safely.
+        const was_running = is_enabled();
+        if (was_running) pause();
+        io.write(int_reg, password | divider.khz);
+        io.write(frac_reg, password | divider.frac);
+        if (was_running) self.start();
+    }
+
+    fn start(self: *const Timer) void {
+        recorded_source = self.requested_source;
+        recorded_sync = self.requested_1hz_sync;
+        const sync_request: u32 = if (self.requested_1hz_sync) use_gpio_1hz else 0;
+        const requests = tick_request(self.requested_source) | sync_request;
+
+        // Stage the configuration while stopped, as Pico SDK 2.3.1 hardware_powman
+        // does for its divider and external reference setup (§12.10.5–6).
+        io.clear_bits(.TIMER, password | ((tick_requests | use_gpio_1hz) & ~requests));
+        io.set_bits(.TIMER, password | requests);
+        io.set_bits(.TIMER, password | run);
+    }
+};
+
+fn tick_request(source: ClockSource) u32 {
+    return switch (source) {
+        .lposc => use_lposc,
+        .xosc => use_xosc,
+        .gpio_1khz => use_gpio_1khz,
+        .none => 0,
+    };
+}
+
+/// Read the active tick source, which can lag a switch request.
+pub fn get_clock_source() ClockSource {
+    const status = io.read(.TIMER);
+    if (status & using_xosc != 0) return .xosc;
+    if (status & using_lposc != 0) return .lposc;
+    if (status & using_gpio_1khz != 0) return .gpio_1khz;
     return .none;
 }
 
-/// Set whether to use the 1 Hz clock for seconds.
-/// The timer set by `set_time` will continue to
-/// be used to count milliseconds,
-///
-/// Parameters:
-///
-/// * `use_1hz` - Whether to use the 1 Hz clock
-pub fn set_use_1hz_clock(use_1hz: bool) void {
-    var val = POWMAN.TIMER.raw;
-    val &= 0x0000_ffff;
-    val |= 0x5afe_000;
-    if (use_1hz) val |= 0x2000;
-    POWMAN.TIMER.raw = val;
+pub fn clock_switch_pending() bool {
+    return io.read(.TIMER) & tick_requests != 0;
 }
 
-/// Get whether the 1 Hz clock is enabled
-///
-/// Returns:
-///
-/// * `bool` - Whether the 1 Hz clock is enabled
+/// Read the hardware 1 Hz synchronisation status, which can lag a request.
 pub fn get_use_1hz_clock() bool {
-    return POWMAN.TIMER.raw & 0x2000 != 0;
+    return io.read(.TIMER) & using_gpio_1hz != 0;
 }
 
-/// Get the frequency of the low power oscillator
-///
-/// Returns:
-///
-/// * `f32` - The frequency of the low power oscillator in Hz
+const TickDivider = packed struct(u32) {
+    khz: u16,
+    frac: u16,
+
+    fn from_hz(frequency_hz: u32, max_hz: u32) error{FrequencyOutOfRange}!TickDivider {
+        if (frequency_hz < 2_000 or frequency_hz > max_hz) return error.FrequencyOutOfRange;
+        // Match Pico SDK 2.3.1 hardware_powman: truncate the fractional kHz to 16 bits.
+        return .{
+            .khz = @intCast(frequency_hz / 1_000),
+            .frac = @intCast((frequency_hz % 1_000) * 65_536 / 1_000),
+        };
+    }
+};
+
+/// Get the programmed LPOSC frequency in Hz.
 pub fn get_lposc_frequency() f32 {
-    const freq = POWMAN.LPOSC_FREQ_KHZ_INT.read().LPOSC_FREQ_KHZ_INT;
-    const frac = POWMAN.LPOSC_FREQ_KHZ_FRAC.read().LPOSC_FREQ_KHZ_FRAC;
-    return (@as(f32, @floatFromInt(freq)) + @as(f32, @floatFromInt(frac)) / 65_536) * 1_000;
+    return read_frequency(.LPOSC_FREQ_KHZ_INT, .LPOSC_FREQ_KHZ_FRAC);
 }
 
-/// Set the frequency of the low power oscillator
-///
-/// Parameters:
-///
-/// * `frequency` - The frequency of the low power oscillator in Hz
-pub fn set_lposc_frequency(frequency: f32) void {
-    if (frequency < 0.0) @panic("Frequency must be positive");
-    const hz = frequency * 1_000.0;
-    const freq: u6 = @truncate(hz);
-    const frac: u16 = @truncate((hz - @trunc(hz)) * 65_536.0);
-    POWMAN.LPOSC_FREQ_KHZ_INT.write(.{ .padding = 0x5afe, .LPOSC_FREQ_KHZ_INT = freq });
-    POWMAN.LPOSC_FREQ_KHZ_FRAC.write(.{ .padding = 0x5afe, .LPOSC_FREQ_KHZ_FRAC = frac });
-}
-
-/// Get the frequency of the external oscillator
-///
-/// Returns:
-///
-/// * `f32` - The frequency of the external oscillator in Hz
+/// Get the programmed XOSC reference frequency in Hz.
 pub fn get_xosc_frequency() f32 {
-    const freq = POWMAN.XOSC_FREQ_KHZ_INT.read().XOSC_FREQ_KHZ_INT;
-    const frac = POWMAN.XOSC_FREQ_KHZ_FRAC.read().XOSC_FREQ_KHZ_FRAC;
-    return (@as(f32, @floatFromInt(freq)) + @as(f32, @floatFromInt(frac)) / 65_536) * 1_000;
+    return read_frequency(.XOSC_FREQ_KHZ_INT, .XOSC_FREQ_KHZ_FRAC);
 }
 
-/// Set the frequency of the external oscillator
-///
-/// Parameters:
-///
-/// * `frequency` - The frequency of the external oscillator in Hz
-pub fn set_xosc_frequency(frequency: f32) void {
-    if (frequency < 0.0) @panic("Frequency must be positive");
-    const hz = frequency * 1_000.0;
-    const freq: u16 = @truncate(hz);
-    const frac: u16 = @truncate((hz - @trunc(hz)) * 65_536.0);
-    POWMAN.XOSC_FREQ_KHZ_INT.write(.{ .padding = 0x5afe, .XOSC_FREQ_KHZ_INT = freq });
-    POWMAN.XOSC_FREQ_KHZ_FRAC.write(.{ .padding = 0x5afe, .XOSC_FREQ_KHZ_FRAC = frac });
+fn read_frequency(comptime int_reg: Register, comptime frac_reg: Register) f32 {
+    const khz: u16 = @truncate(io.read(int_reg));
+    const frac: u16 = @truncate(io.read(frac_reg));
+    return (@as(f32, @floatFromInt(khz)) + @as(f32, @floatFromInt(frac)) / 65_536) * 1_000;
 }
 
-/// Get the current time in milliseconds
-///
-/// Returns:
-///
-/// * `u64` - The current time in milliseconds
+/// Read the current count in milliseconds. A time staged while stopped takes
+/// effect when the timer is enabled (§12.10.3).
 pub fn get_time() u64 {
-    const lower = POWMAN.READ_TIME_LOWER.read().READ_TIME_LOWER;
-    const upper = POWMAN.READ_TIME_UPPER.read().READ_TIME_UPPER;
-    return @as(u64, upper) << 32 | lower;
+    var upper = io.read(.READ_TIME_UPPER);
+    // §12.10.3 and Pico SDK 2.3.1 hardware_powman. A retry handles a carry;
+    // another carry needs another 2^32 ticks.
+    while (true) {
+        const lower = io.read(.READ_TIME_LOWER);
+        const next_upper = io.read(.READ_TIME_UPPER);
+        if (upper == next_upper) return @as(u64, upper) << 32 | lower;
+        upper = next_upper;
+    }
 }
 
-/// Set the current time in milliseconds
-///
-/// Parameters:
-///
-/// * `time` - The time in milliseconds
-pub fn set_time(time: u64) void {
-    disable();
-    POWMAN.SET_TIME_63TO48.write(.{ .padding = 0x5afe, .SET_TIME_63TO48 = @truncate(time >> 48) });
-    POWMAN.SET_TIME_47TO32.write(.{ .padding = 0x5afe, .SET_TIME_47TO32 = @truncate(time >> 32) });
-    POWMAN.SET_TIME_31TO16.write(.{ .padding = 0x5afe, .SET_TIME_31TO16 = @truncate(time >> 16) });
-    POWMAN.SET_TIME_15TO0.write(.{ .padding = 0x5afe, .SET_TIME_15TO0 = @truncate(time) });
-    enable();
+fn write_time(comptime regs: [4]Register, time: u64) void {
+    inline for (regs, 0..) |reg, i| {
+        const word: u16 = @truncate(time >> (16 * i));
+        io.write(reg, password | word);
+    }
 }
 
-/// Enable the timer
-pub fn enable() void {
-    var val = POWMAN.TIMER.raw;
-    val &= 0x0000_ffff;
-    val |= 0x5afe_0002;
-    POWMAN.TIMER.raw = val;
-}
-
-/// Disable the timer
+/// Stop the timer and save its stopped count for the next enable (§12.10.3).
 pub fn disable() void {
-    var val = POWMAN.TIMER.raw;
-    val &= 0x0000_fffd;
-    val |= 0x5afe_0000;
-    POWMAN.TIMER.raw = val;
+    if (is_enabled()) pause();
 }
 
-/// Check if the timer is enabled
-///
-/// Returns:
-///
-/// * `bool` - Whether the timer is enabled
+fn pause() void {
+    io.clear_bits(.TIMER, password | run);
+    write_time(.{ .SET_TIME_15TO0, .SET_TIME_31TO16, .SET_TIME_47TO32, .SET_TIME_63TO48 }, get_time());
+}
+
 pub fn is_enabled() bool {
-    return POWMAN.TIMER.read().RUN != 0;
+    return io.read(.TIMER) & run != 0;
 }
 
-/// Alarm functionality
 pub const alarm = struct {
-    /// Check if the alarm is enabled
     pub fn is_enabled() bool {
-        return POWMAN.TIMER.read().ALARM_ENAB != 0;
+        return io.read(.TIMER) & alarm_enable != 0;
     }
 
-    /// Disable the alarm
     pub fn disable() void {
-        var val = POWMAN.TIMER.raw;
-        val &= 0x0000_ffef;
-        val |= 0x5afe_0000;
-        POWMAN.TIMER.raw = val;
+        io.clear_bits(.TIMER, password | alarm_enable);
     }
 
-    /// Enable the alarm
     pub fn enable() void {
-        var val = POWMAN.TIMER.raw;
-        val &= 0x0000_ffef;
-        val |= 0x5afe_0010;
-        POWMAN.TIMER.raw = val;
+        io.set_bits(.TIMER, password | alarm_enable);
     }
 
-    /// Get the raw alarm time in milliseconds
+    /// Get the alarm time in milliseconds.
     pub fn get_time() u64 {
-        const b1 = POWMAN.ALARM_TIME_15TO0.read().ALARM_TIME_15TO0;
-        const b2 = POWMAN.ALARM_TIME_31TO16.read().ALARM_TIME_31TO16;
-        const b3 = POWMAN.ALARM_TIME_47TO32.read().ALARM_TIME_47TO32;
-        const b4 = POWMAN.ALARM_TIME_63TO48.read().ALARM_TIME_63TO48;
-        return @as(u64, b4) << 48 | @as(u64, b3) << 32 | @as(u64, b2) << 16 | b1;
+        const low = io.read(.ALARM_TIME_15TO0);
+        const mid_low = io.read(.ALARM_TIME_31TO16);
+        const mid_high = io.read(.ALARM_TIME_47TO32);
+        const high = io.read(.ALARM_TIME_63TO48);
+        return @as(u64, high) << 48 | @as(u64, mid_high) << 32 | @as(u64, mid_low) << 16 | low;
     }
 
-    /// Set the raw alarm time in milliseconds and optionally enable the alarm
-    ///
-    /// Parameters:
-    ///
-    /// * `time` - The time in milliseconds
-    /// * `enable_alarm` - Whether to enable the alarm
+    /// Set the alarm time in milliseconds and optionally arm it. A pending
+    /// expiry remains latched. To discard a previous expiry before arming,
+    /// call disable and then clear_expired before setting the new time.
     pub fn set_time(time: u64, enable_alarm: bool) void {
+        // §12.10.4 requires disabling the alarm before changing its time.
         alarm.disable();
-        POWMAN.ALARM_TIME_15TO0.write(.{ .padding = 0x5afe, .ALARM_TIME_15TO0 = @truncate(time) });
-        POWMAN.ALARM_TIME_31TO16.write(.{ .padding = 0x5afe, .ALARM_TIME_31TO16 = @truncate(time >> 16) });
-        POWMAN.ALARM_TIME_47TO32.write(.{ .padding = 0x5afe, .ALARM_TIME_47TO32 = @truncate(time >> 32) });
-        POWMAN.ALARM_TIME_63TO48.write(.{ .padding = 0x5afe, .ALARM_TIME_63TO48 = @truncate(time >> 48) });
+        write_time(.{ .ALARM_TIME_15TO0, .ALARM_TIME_31TO16, .ALARM_TIME_47TO32, .ALARM_TIME_63TO48 }, time);
         if (enable_alarm) alarm.enable();
     }
 
-    // Has the alarm expired?
     pub fn has_expired() bool {
-        return POWMAN.TIMER.read().ALARM != 0;
+        return io.read(.TIMER) & alarm_pending != 0;
     }
 
-    // Clear the alarm expired flag
+    /// Acknowledge the pending alarm. Disable an expired alarm before
+    /// acknowledging it to prevent the comparator from asserting it again.
     pub fn clear_expired() void {
-        var val = POWMAN.TIMER.raw;
-        val &= 0x0000_ffbf;
-        val |= 0x5afe_0040;
-        POWMAN.TIMER.raw = val;
+        // Use the CLR alias for this W1C field, as in Pico SDK powman_clear_alarm.
+        io.clear_bits(.TIMER, password | alarm_pending);
     }
 
-    // Get the alarm wake from low power flag.
+    /// Read the PWRUP_ON_ALARM flag. Wakeup also requires the alarm to be
+    /// enabled (RP2350 datasheet §6.2.3.2).
     pub fn get_power_up() bool {
-        return POWMAN.TIMER.read().WAKEUP != 0;
+        return io.read(.TIMER) & power_up_on_alarm != 0;
     }
 
-    // Clear the alarm wakes from low power flag.
+    /// Clear the PWRUP_ON_ALARM flag.
+    /// Requires Secure access (§12.10.4).
     pub fn clear_power_up() void {
-        var val = POWMAN.TIMER.raw;
-        val &= 0x0000_ffdf;
-        val |= 0x5afe_0000;
-        POWMAN.TIMER.raw = val;
+        io.clear_bits(.TIMER, password | power_up_on_alarm);
     }
 
-    // Set the alarm wakes from low power flag.
+    /// Set PWRUP_ON_ALARM. Enable the alarm as well to arm wakeup (§6.2.3.2).
+    /// Requires Secure access (§12.10.4).
     pub fn set_power_up() void {
-        var val = POWMAN.TIMER.raw;
-        val &= 0x0000_ffdf;
-        val |= 0x5afe_0020;
-        POWMAN.TIMER.raw = val;
+        io.set_bits(.TIMER, password | power_up_on_alarm);
     }
 };
 
-/// Control whether or not this peripheral's IRQ is enabled
+/// Control the peripheral's timer interrupt enable.
 pub const irq = struct {
-    /// Disable interrupts being generated every time an alarm occurs
+    // INTE is unprotected (§6.4).
     pub fn disable() void {
-        POWMAN.INTE.modify(.{ .TIMER = 0 });
+        io.clear_bits(.INTE, timer_irq);
     }
 
-    /// Enable interrupts being generated every time an alarm occurs
     pub fn enable() void {
-        POWMAN.INTE.modify(.{ .TIMER = 1 });
+        io.set_bits(.INTE, timer_irq);
     }
 };
+
+test "check refuses aon outside the record" {
+    const testing = @import("std").testing;
+    recorded_source = .lposc;
+    recorded_sync = false;
+    recorded_lposc = .{ .khz = 32, .frac = 0xc49c };
+    recorded_xosc = .{ .khz = 12000, .frac = 0 };
+    const reset_values = [4]u32{ 32, 0xc49c, 12000, 0 };
+    try check_snapshot(run, using_lposc, false, reset_values, 12_000_000);
+    try testing.expectError(error.UnsupportedConfig, check_snapshot(run, using_lposc, true, reset_values, 12_000_000));
+    try testing.expectError(error.UnsupportedConfig, check_snapshot(run | use_gpio_1hz, using_lposc, false, reset_values, 12_000_000));
+    try testing.expectError(error.UnsupportedConfig, check_snapshot(run | using_gpio_1khz, using_gpio_1khz, false, reset_values, 12_000_000));
+    try testing.expectError(error.UnsupportedConfig, check_snapshot(run, using_xosc, false, reset_values, 12_000_000));
+    for (reset_values, 0..) |_, i| {
+        var changed = reset_values;
+        changed[i] +%= 1;
+        try testing.expectError(error.UnsupportedConfig, check_snapshot(run, using_lposc, false, changed, 12_000_000));
+    }
+}
+
+test "POWMAN reset leaves no AON admission until the application configures it" {
+    const testing = @import("std").testing;
+    recorded_source = .lposc;
+    recorded_sync = false;
+    recorded_lposc = .{ .khz = 32, .frac = 0xc49c };
+    recorded_xosc = .{ .khz = 12000, .frac = 0 };
+    const reset_values = [4]u32{ 32, 0xc49c, 12000, 0 };
+    clear_boot_admission();
+    try testing.expectError(error.UnsupportedConfig, check_snapshot(run, using_lposc, false, reset_values, 12_000_000));
+}
+
+test "P1 restores entry-validated dividers even if boot sees different registers" {
+    const testing = @import("std").testing;
+    const entry = [4]u32{ 33, 123, 16000, 0 };
+    recorded_source = .lposc;
+    recorded_sync = false;
+    recorded_lposc = .{ .khz = 33, .frac = 123 };
+    recorded_xosc = .{ .khz = 16000, .frac = 0 };
+    try check_snapshot(run, using_lposc, false, entry, 16_000_000);
+    const saved = p1_divider_record();
+
+    recorded_lposc = .{ .khz = 32, .frac = 0xc49c };
+    recorded_xosc = .{ .khz = 12000, .frac = 0 };
+    try testing.expectError(error.UnsupportedConfig, check_snapshot(run, using_lposc, false, entry, 16_000_000));
+    restore_p1_dividers(saved);
+
+    try testing.expectError(error.UnsupportedConfig, check_snapshot(run, using_lposc, false, .{ 33, 124, 16000, 0 }, 16_000_000));
+    try testing.expectError(error.UnsupportedConfig, check_snapshot(run, using_lposc, true, entry, 16_000_000));
+    try check_snapshot(run, using_lposc, false, entry, 16_000_000);
+    recorded_source = .xosc;
+    try check_snapshot(run, using_xosc, false, entry, 16_000_000);
+    try testing.expectError(error.UnsupportedConfig, check_snapshot(run, using_xosc, false, entry, 12_000_000));
+}
+
+test "GPIO-only P1 with timer stopped does not admit raw divider changes" {
+    const testing = @import("std").testing;
+    recorded_source = .lposc;
+    recorded_sync = false;
+    recorded_lposc = .{ .khz = 32, .frac = 0xc49c };
+    recorded_xosc = .{ .khz = 12000, .frac = 0 };
+    const saved = p1_divider_record();
+    restore_p1_dividers(saved);
+
+    const raw = [4]u32{ 33, 124, 16000, 0 };
+    try testing.expectError(error.UnsupportedConfig, check_snapshot(run, using_lposc, false, raw, 16_000_000));
+    try check_snapshot(run, using_lposc, false, .{ 32, 0xc49c, 12000, 0 }, 12_000_000);
+}
