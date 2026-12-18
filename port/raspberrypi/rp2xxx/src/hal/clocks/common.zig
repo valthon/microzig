@@ -5,6 +5,12 @@ const microzig = @import("microzig");
 const peripherals = microzig.chip.peripherals;
 const CLOCKS = peripherals.CLOCKS;
 const XOSC = peripherals.XOSC;
+const chip = @import("../compatibility.zig").chip;
+
+// RP2040 §2.17.1 and RP2350 §8.3.1, including the faster A3 boot divider.
+pub const max_rosc_hz = if (chip == .RP2040) 12_000_000 else 96_000_000;
+// RP2040 §2.15.3 and RP2350 §8.1.3.
+pub const max_sys_hz = if (chip == .RP2040) 200_000_000 else 150_000_000;
 
 /// The current HAL requires XOSC configuration with the RP2xxx chip, although this isn't
 /// strictly necessary as the system could be driven from an external clock.
@@ -14,6 +20,23 @@ pub const xosc_freq = microzig.board.xosc_freq;
 
 /// Nominal value of built-in relaxation oscillator, very imprecise and prone to drift over time
 pub const rosc_freq = 6_500_000;
+
+pub var clock_record: @import("../dormant_clock_plan.zig").ClockRecord = .{};
+
+pub fn config_identity(comptime config: anytype) *const anyopaque {
+    return @ptrCast(&struct {
+        const value = config;
+    }.value);
+}
+
+pub fn record_config(comptime config: anytype, comptime sys_hz: u32) void {
+    clock_record.finish_apply(.{
+        .identity = config_identity(config),
+        .rtc_hz = if (chip == .RP2040) config.get_frequency(.clk_rtc) else null,
+        .sys_hz = sys_hz,
+    });
+    if (config.ref != null and config.sys != null) @import("../low_power.zig").clock_applied();
+}
 
 pub const xosc = struct {
     const startup_delay_multiplier: comptime_int = if (@hasDecl(microzig.board, "xosc_startup_delay_multiplier"))
@@ -26,24 +49,42 @@ pub const xosc = struct {
     comptime {
         assert(startup_delay_value < (1 << 13));
     }
+    const Range = @FieldType(@TypeOf(XOSC.CTRL).underlying_type, "FREQ_RANGE");
+    const range: Range = if (xosc_freq <= 15_000_000)
+        .@"1_15MHZ"
+    else if (xosc_freq <= 30_000_000)
+        .@"10_30MHZ"
+    else if (xosc_freq <= 60_000_000)
+        .@"25_60MHZ"
+    else
+        .@"40_100MHZ";
+
     pub fn init() void {
-        if (xosc_freq <= 15_000_000 and xosc_freq >= 1_000_000) {
-            XOSC.CTRL.modify(.{ .FREQ_RANGE = .@"1_15MHZ" });
-        } else if (xosc_freq <= 30_000_000 and xosc_freq >= 10_000_000) {
-            XOSC.CTRL.modify(.{ .FREQ_RANGE = .@"10_30MHZ" });
-        } else if (xosc_freq <= 60_000_000 and xosc_freq >= 25_000_000) {
-            XOSC.CTRL.modify(.{ .FREQ_RANGE = .@"25_60MHZ" });
-        } else if (xosc_freq <= 100_000_000 and xosc_freq >= 40_000_000) {
-            XOSC.CTRL.modify(.{ .FREQ_RANGE = .@"40_100MHZ" });
-        } else {
-            unreachable;
-        }
+        init_bounded(max_sys_hz) catch @panic("XOSC startup timed out");
+    }
 
-        XOSC.STARTUP.modify(.{ .DELAY = startup_delay_value });
-        XOSC.CTRL.modify(.{ .ENABLE = .ENABLE });
+    pub fn init_bounded(comptime sys_hz: u32) error{Timeout}!void {
+        XOSC.STARTUP.modify(.{ .DELAY = startup_delay_value, .X4 = 0 });
+        XOSC.CTRL.modify(.{ .FREQ_RANGE = range, .ENABLE = .ENABLE });
+        try wait_stable(sys_hz);
+    }
 
-        // wait for xosc startup to complete:
-        while (XOSC.STATUS.read().STABLE == 0) {}
+    pub fn matches_config() bool {
+        const status = XOSC.STATUS.read();
+        const startup = XOSC.STARTUP.read();
+        return status.ENABLED == 1 and status.STABLE == 1 and
+            XOSC.CTRL.read().FREQ_RANGE == range and startup.DELAY == startup_delay_value and startup.X4 == 0;
+    }
+
+    pub const stable_us: u32 = @intCast((2 * 256 * @as(u64, startup_delay_value) * 1_000_000 + xosc_freq - 1) / xosc_freq);
+
+    pub fn stable_read_limit(comptime sys_hz: u32) u32 {
+        // RP2040 §2.16.3 and RP2350 §8.2.4: two startup delays.
+        return comptime @intCast((2 * 256 * @as(u64, startup_delay_value) * sys_hz + xosc_freq - 1) / xosc_freq);
+    }
+
+    pub fn wait_stable(comptime sys_hz: u32) error{Timeout}!void {
+        _ = try poll_register(&XOSC.STATUS.raw, 1 << 31, 1 << 31, stable_read_limit(sys_hz), stable_us);
     }
 
     pub fn wait_cycles(value: u8) void {
@@ -52,10 +93,34 @@ pub const xosc = struct {
             break :is_enabled status.STABLE != 0 and status.ENABLED != 0;
         });
 
-        XOSC.COUNT.modify(value);
-        while (XOSC.COUNT.read() != 0) {}
+        // RP2040-E7: COUNT cannot be used for a reliable delay. Each loop
+        // iteration takes at least one clk_sys cycle.
+        const sys_hz = comptime @max(max_sys_hz, microzig.hal.clock_config.get_frequency(.clk_sys) orelse 0);
+        const cycles = (@as(u64, value) * sys_hz + xosc_freq - 1) / xosc_freq;
+        busy_wait_at_least(@intCast(cycles));
     }
 };
+
+/// Keep instruction fetches off XIP for the waits charged to the watchdog.
+/// A guarded .xosc transaction uses the recorded TIMER tick.
+pub var poll_timer: ?@import("../system_timer.zig").Timer = null;
+
+pub noinline fn poll_register(reg: *const volatile u32, mask: u32, expected: u32, max_reads: u32, us: u32) linksection(".ram_text") error{Timeout}!u32 {
+    @setRuntimeSafety(false);
+    const Source = struct {
+        register: *const volatile u32,
+        timer: ?@import("../system_timer.zig").Timer,
+
+        pub fn now(self: @This()) ?u32 {
+            return if (self.timer) |timer| timer.read_low() else null;
+        }
+
+        pub fn read(self: @This()) u32 {
+            return self.register.*;
+        }
+    };
+    return @import("../low_power_plan.zig").poll_until(Source{ .register = reg, .timer = poll_timer }, mask, expected, max_reads, us);
+}
 
 /// Defines a clock generator's desired output frequency given an input source +
 /// input frequency
@@ -121,6 +186,44 @@ pub fn GeneratorImpl(Generator: type, Source: type, IntegerDivisorType: type) ty
             };
         }
 
+        pub fn matches(comptime generator: Generator, comptime cfg: ?GeneratorConfig(Source, IntegerDivisorType)) bool {
+            const name = comptime "CLK_" ++ uppercase(@tagName(generator));
+            const ctrl = @field(CLOCKS, name ++ "_CTRL").read();
+            const expected = cfg orelse {
+                if (comptime generator.has_glitchless_mux()) return false;
+                return ctrl.ENABLE == 0;
+            };
+
+            const check = @import("../dormant_clock_plan.zig");
+            var live: check.GeneratorReadback = .{};
+            const source = expected.input.source;
+            if (comptime generator.has_glitchless_mux()) {
+                const src = comptime source.src_for(generator);
+                live.source = @backingInt(ctrl.SRC) == src;
+                live.selected = selected_source(generator, src);
+            } else {
+                live.enabled = ctrl.ENABLE != 0;
+                live.not_killed = ctrl.KILL == 0;
+            }
+            if (comptime source.is_aux_src_for(generator))
+                live.aux = @backingInt(ctrl.AUXSRC) == comptime source.aux_src_for(generator);
+            if (comptime chip != .RP2040 or generator != .peri) {
+                const shift = @bitSizeOf(u32) - @bitSizeOf(IntegerDivisorType);
+                const expected_div: u32 = @as(u32, expected.integer_divisor) << shift;
+                live.divider = generator.get_div() == expected_div;
+            }
+            return check.fields_match(live);
+        }
+
+        fn uppercase(comptime input: []const u8) []const u8 {
+            const output = comptime converted: {
+                var buf: [input.len]u8 = undefined;
+                for (input, 0..) |c, i| buf[i] = std.ascii.toUpper(c);
+                break :converted buf;
+            };
+            return &output;
+        }
+
         pub fn enable(comptime generator: Generator) void {
             switch (generator) {
                 .sys, .ref => {
@@ -139,6 +242,18 @@ pub fn GeneratorImpl(Generator: type, Source: type, IntegerDivisorType: type) ty
         pub fn selected(comptime generator: Generator) bool {
             comptime assert(generator.has_glitchless_mux());
             return (0 != generator.get_regs().selected);
+        }
+
+        fn selected_source(comptime generator: Generator, comptime src: u32) bool {
+            const name = comptime "CLK_" ++ uppercase(@tagName(generator)) ++ "_SELECTED";
+            return @field(CLOCKS, name).raw == @as(u32, 1) << @intCast(src);
+        }
+
+        pub fn wait_source(comptime generator: Generator, comptime src: u32, comptime sys_hz: u32) error{Timeout}!void {
+            // RP2040 §2.15.3.2 and RP2350 §8.1.3.2: wait for the glitchless mux.
+            const name = comptime "CLK_" ++ uppercase(@tagName(generator)) ++ "_SELECTED";
+            const bit = @as(u32, 1) << @intCast(src);
+            _ = try poll_register(&@field(CLOCKS, name).raw, 0xffff_ffff, bit, sys_hz / 1000, 1000);
         }
 
         // Clears out the glitchless mux SRC register to 0, to ensure
@@ -174,7 +289,17 @@ pub fn GeneratorImpl(Generator: type, Source: type, IntegerDivisorType: type) ty
         /// clk_sys frequency is required to be known for purposes of waiting for disable/enable
         /// to occur when switching non-glitchless sources.
         pub fn apply(comptime generator: Generator, comptime config: GeneratorConfig(Source, IntegerDivisorType), comptime sys_frequency: u32) void {
+            generator.apply_bounded(config, sys_frequency, @max(sys_frequency, max_sys_hz)) catch @panic("clock mux switch timed out");
+        }
+
+        pub fn apply_bounded(
+            comptime generator: Generator,
+            comptime config: GeneratorConfig(Source, IntegerDivisorType),
+            comptime sys_frequency: u32,
+            comptime mux_sys_limit: u32,
+        ) error{Timeout}!void {
             const input = config.input;
+            if (generator.matches(config)) return;
 
             // Annoyingly RP2040 and RP2350 have different integer divisor bit positions, so
             // so do some checking to prevent bad footguns.
@@ -197,23 +322,24 @@ pub fn GeneratorImpl(Generator: type, Source: type, IntegerDivisorType: type) ty
                 .GlitchlessWithAux => {
                     // Ensure glitchless mux is switched away from AUX input
                     generator.clear_source();
-                    while (!generator.selected()) {}
+                    try generator.wait_source(0, mux_sys_limit);
 
                     // Change AUX now that it isn't actively used by glitchless mux
                     generator.set_aux_source(input.source);
 
                     // Switch glitchless MUX to AUX
                     generator.set_source(input.source);
-                    while (!generator.selected()) {}
+                    try generator.wait_source(input.source.src_for(generator), mux_sys_limit);
                 },
                 .Glitchless => {
                     // If we're just changing the glitchless MUX to a non "AUX" input,
                     // it's as simple as changing + waiting for it to complete.
                     generator.set_source(input.source);
-                    while (!generator.selected()) {}
+                    try generator.wait_source(input.source.src_for(generator), mux_sys_limit);
                 },
                 .Standard => {
-                    generator.disable();
+                    const name = comptime "CLK_" ++ uppercase(@tagName(generator)) ++ "_CTRL";
+                    @import("../dormant_clock_plan.zig").disable_for_aux_switch(&@field(CLOCKS, name));
                     // This CPU delay cycle count is taken directly from the datasheet.
                     // It's ugly, but per the datasheet this is the only way to guarantee
                     // waiting long enough for the clock to be disabled properly.
@@ -225,7 +351,24 @@ pub fn GeneratorImpl(Generator: type, Source: type, IntegerDivisorType: type) ty
                     // From the pico SDK, spin waits for at LEAST delay_cycles amount of
                     // system clocks.
                     // TODO: should use `compatibility.arch` but for some reason it breaks the code.
-                    busy_wait_at_least(delay_cycles);
+                    if (poll_timer) |timer| {
+                        const duration = comptime settle_us(config.frequency());
+                        // Budget at least a millisecond of reads at the highest
+                        // possible clk_sys, even for a short settle interval.
+                        const read_limit = comptime (@as(u64, mux_sys_limit) * @max(duration, 1000) + 999_999) / 1_000_000;
+                        var wait: @import("../low_power_plan.zig").TimerWait = .{
+                            .start = timer.read_low(),
+                            .duration_us = duration,
+                            .reads_left = @intCast(read_limit),
+                        };
+                        while (true) switch (wait.poll(timer)) {
+                            .waiting => {},
+                            .elapsed => break,
+                            .exhausted => return error.Timeout,
+                        };
+                    } else {
+                        busy_wait_at_least(delay_cycles);
+                    }
 
                     generator.set_aux_source(input.source);
                     generator.enable();
@@ -250,7 +393,11 @@ pub fn calculate_integer_divisor(comptime input_freq: u32, comptime output_freq:
     return fixed_divisor;
 }
 
-fn busy_wait_at_least(delay_cycles: u32) void {
+pub fn settle_us(hz: u32) u32 {
+    return 1 + (1_000_000 + hz - 1) / hz;
+}
+
+pub noinline fn busy_wait_at_least(delay_cycles: u32) linksection(".ram_text") void {
     var _cycles = delay_cycles * 3;
 
     const arch = microzig.hal.compatibility.arch;

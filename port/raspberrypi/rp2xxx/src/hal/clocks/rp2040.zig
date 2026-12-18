@@ -168,6 +168,9 @@ pub const Generator =
         pub const set_source = Impl.set_source;
         pub const set_aux_source = Impl.set_aux_source;
         pub const apply = Impl.apply;
+        pub const apply_bounded = Impl.apply_bounded;
+        pub const wait_source = Impl.wait_source;
+        pub const matches = Impl.matches;
 
         pub fn set_div(comptime generator: Generator, comptime div: u32) void {
             comptime {
@@ -245,6 +248,15 @@ pub const config = struct {
         /// Apply must be used with a comptime known Global configuration so that
         /// validity of settings can be checked at compile time
         pub fn apply(comptime cfg: Global) void {
+            apply_bounded(cfg, common.max_sys_hz, null) catch @panic("clock configuration timed out");
+        }
+
+        pub fn apply_bounded(
+            comptime cfg: Global,
+            comptime initial_sys_limit: u32,
+            wait_reads: ?*[2]pll.WaitReads,
+        ) error{Timeout}!void {
+            common.clock_record.begin_apply();
             const sys_freq = comptime if (cfg.get_frequency(.clk_sys)) |val|
                 val
             else if (cfg.sys_freq) |sys_freq|
@@ -252,36 +264,45 @@ pub const config = struct {
             else
                 @compileError("SYS clock frequency must be known for configuration of other clocks, either passed in via sys or sys_freq members");
 
-            // switch sys and ref cleanly away from aux sources if that's the desired source
+            const mux_sys_limit = comptime @max(sys_freq, initial_sys_limit);
+
+            // Switch sys and ref cleanly away from aux sources before configuring PLLs.
             if (cfg.sys) |sys_cfg| {
                 if (sys_cfg.input.source.is_aux_src_for(Generator.sys)) {
                     Generator.sys.clear_source();
-                    while (!Generator.sys.selected()) {}
+                    try Generator.sys.wait_source(0, mux_sys_limit);
                 }
             }
 
             if (cfg.ref) |ref_cfg| {
                 if (ref_cfg.input.source.is_aux_src_for(Generator.ref)) {
                     Generator.ref.clear_source();
-                    while (!Generator.ref.selected()) {}
+                    try Generator.ref.wait_source(0, mux_sys_limit);
                 }
             }
 
             // initialize PLLs
-            if (cfg.pll_sys) |pll_sys_cfg| pll.PLL.apply(.sys, pll_sys_cfg);
-            if (cfg.pll_usb) |pll_usb_cfg| pll.PLL.apply(.usb, pll_usb_cfg);
+            if (cfg.pll_sys) |pll_sys_cfg| {
+                const reads = try pll.PLL.apply_bounded(.sys, pll_sys_cfg, initial_sys_limit);
+                if (wait_reads) |stats| stats[0] = reads;
+            }
+            if (cfg.pll_usb) |pll_usb_cfg| {
+                const reads = try pll.PLL.apply_bounded(.usb, pll_usb_cfg, initial_sys_limit);
+                if (wait_reads) |stats| stats[1] = reads;
+            }
 
             //  initialize clock generators
-            if (cfg.ref) |ref| Generator.ref.apply(ref, sys_freq);
-            if (cfg.sys) |sys| Generator.sys.apply(sys, sys_freq);
-            if (cfg.usb) |usb| Generator.usb.apply(usb, sys_freq);
-            if (cfg.adc) |adc| Generator.adc.apply(adc, sys_freq);
-            if (cfg.rtc) |rtc| Generator.rtc.apply(rtc, sys_freq);
-            if (cfg.peri) |peri| Generator.peri.apply(peri, sys_freq);
-            if (cfg.gpout0) |gpout0| Generator.gpout0.apply(gpout0, sys_freq);
-            if (cfg.gpout1) |gpout1| Generator.gpout1.apply(gpout1, sys_freq);
-            if (cfg.gpout2) |gpout2| Generator.gpout2.apply(gpout2, sys_freq);
-            if (cfg.gpout3) |gpout3| Generator.gpout3.apply(gpout3, sys_freq);
+            if (cfg.ref) |ref| try Generator.ref.apply_bounded(ref, sys_freq, mux_sys_limit);
+            if (cfg.sys) |sys| try Generator.sys.apply_bounded(sys, sys_freq, mux_sys_limit);
+            if (cfg.usb) |usb| try Generator.usb.apply_bounded(usb, sys_freq, mux_sys_limit);
+            if (cfg.adc) |adc| try Generator.adc.apply_bounded(adc, sys_freq, mux_sys_limit);
+            if (cfg.rtc) |rtc| try Generator.rtc.apply_bounded(rtc, sys_freq, mux_sys_limit);
+            if (cfg.peri) |peri| try Generator.peri.apply_bounded(peri, sys_freq, mux_sys_limit);
+            if (cfg.gpout0) |gpout0| try Generator.gpout0.apply_bounded(gpout0, sys_freq, mux_sys_limit);
+            if (cfg.gpout1) |gpout1| try Generator.gpout1.apply_bounded(gpout1, sys_freq, mux_sys_limit);
+            if (cfg.gpout2) |gpout2| try Generator.gpout2.apply_bounded(gpout2, sys_freq, mux_sys_limit);
+            if (cfg.gpout3) |gpout3| try Generator.gpout3.apply_bounded(gpout3, sys_freq, mux_sys_limit);
+            common.record_config(cfg, sys_freq);
         }
     };
 
@@ -459,4 +480,5 @@ pub fn start_ticks(comptime tick_period_us: u32, comptime clk_ref_freq: u32) voi
         .CYCLES = cycle_count,
         .ENABLE = 1,
     });
+    common.clock_record.tick_cycles = cycle_count;
 }

@@ -344,6 +344,24 @@ pub fn build(b: *std.Build) !void {
         }),
     });
     const test_step = b.step("test", "Run platform agnostic unit tests");
+    const aon_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/hal/always_on_timer_test.zig"),
+            .target = target,
+            .optimize = optimize,
+        }),
+    });
+    test_step.dependOn(&b.addRunArtifact(aon_tests).step);
+    const persistent_link_test = b.addTest(.{
+        // Exercise undefined weak symbols with the firmware's LLVM linker path.
+        .use_llvm = true,
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/hal/powman_persistent.zig"),
+            .target = target,
+            .optimize = optimize,
+        }),
+    });
+    test_step.dependOn(&b.addRunArtifact(persistent_link_test).step);
     // I2C tests use generated RP2040 registers through the core module.
     // USB tests need their own MicroZig import backed by simulated MMIO.
     const usb_tests = b.addTest(.{

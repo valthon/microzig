@@ -1,4 +1,5 @@
 const microzig = @import("microzig");
+const std = @import("std");
 const peripherals = microzig.chip.peripherals;
 const SIO = peripherals.SIO;
 const PADS_BANK0 = peripherals.PADS_BANK0;
@@ -579,3 +580,76 @@ pub const IRQ_Events = packed struct(u4) {
         return @as(u32, @intCast(events_b)) << shift;
     }
 };
+
+pub fn replace_wake_events(pin: Pin, comptime dormant: bool, events: IRQ_Events) void {
+    inline for (0..(NUM_BANK0_GPIOS + 7) / 8) |i| {
+        if (@backingInt(pin) / 8 == i) {
+            const reg = wake_register(dormant, i);
+            hw.clear_alias(reg).write_raw(@as(u32, 0xf) << wake_shift(pin));
+            hw.set_alias(reg).write_raw(events.get_mask(pin));
+            return;
+        }
+    }
+}
+
+pub fn clear_wake_edges(pin: Pin, events: IRQ_Events) void {
+    const edges = IRQ_Events{ .rise = events.rise, .fall = events.fall };
+    inline for (0..(NUM_BANK0_GPIOS + 7) / 8) |i| {
+        if (@backingInt(pin) / 8 == i) {
+            @field(IO_BANK0, bank_register("INTR", i)).write_raw(edges.get_mask(pin));
+            return;
+        }
+    }
+}
+
+pub fn wake_event_pending(pin: Pin, events: IRQ_Events) bool {
+    inline for (0..(NUM_BANK0_GPIOS + 7) / 8) |i| {
+        if (@backingInt(pin) / 8 == i) {
+            return @field(IO_BANK0, bank_register("INTR", i)).raw & events.get_mask(pin) != 0;
+        }
+    }
+    return false;
+}
+
+pub fn wake_route_enabled(comptime dormant: bool) bool {
+    inline for (0..(NUM_BANK0_GPIOS + 7) / 8) |i| {
+        if (wake_register(dormant, i).raw != 0) return true;
+    }
+    return false;
+}
+
+pub fn qspi_dormant_enabled() bool {
+    return peripherals.IO_QSPI.DORMANT_WAKE_INTE.raw != 0;
+}
+
+pub fn wake_irq_forced(comptime dormant: bool) bool {
+    if (dormant and peripherals.IO_QSPI.DORMANT_WAKE_INTF.raw != 0) return true;
+    inline for (0..(NUM_BANK0_GPIOS + 7) / 8) |i| {
+        if (@field(IO_BANK0, bank_register(if (dormant) "DORMANT_WAKE_INTF" else "PROC0_INTF", i)).raw != 0)
+            return true;
+    }
+    return false;
+}
+
+pub fn wake_pin_owned(pin: Pin) bool {
+    inline for (0..(NUM_BANK0_GPIOS + 7) / 8) |i| {
+        if (@backingInt(pin) / 8 == i) {
+            const enables = wake_register(false, i).raw | wake_register(true, i).raw |
+                @field(IO_BANK0, bank_register("PROC1_INTE", i)).raw;
+            return enables & (@as(u32, 0xf) << wake_shift(pin)) != 0;
+        }
+    }
+    return false;
+}
+
+fn wake_shift(pin: Pin) u5 {
+    return @intCast(4 * (@backingInt(pin) % 8));
+}
+
+fn bank_register(comptime prefix: []const u8, comptime i: usize) []const u8 {
+    return std.fmt.comptimePrint("{s}{d}", .{ prefix, i });
+}
+
+fn wake_register(comptime dormant: bool, comptime i: usize) @TypeOf(&@field(IO_BANK0, bank_register(if (dormant) "DORMANT_WAKE_INTE" else "PROC0_INTE", i))) {
+    return &@field(IO_BANK0, bank_register(if (dormant) "DORMANT_WAKE_INTE" else "PROC0_INTE", i));
+}

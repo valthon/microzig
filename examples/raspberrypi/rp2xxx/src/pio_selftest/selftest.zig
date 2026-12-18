@@ -25,6 +25,7 @@
 const std = @import("std");
 const microzig = @import("microzig");
 const cdc_write = @import("cdc_write.zig");
+const usb_serial = @import("usb_serial.zig");
 
 const hal = microzig.hal;
 const chip = hal.compatibility.chip;
@@ -259,7 +260,7 @@ var usb_ready = false;
 var usb_controller: usb.DeviceController(.{
     .device_triple = .unspecified,
     .bcd_device = .v1_00,
-    .serial = "PIOSELFTEST",
+    .runtime_serial = usb_serial.get,
     .device_capabilities = USB_Device.device_capabilities,
 }, &.{usb.Configuration(
     .{ .attributes = .{ .self_powered = false }, .max_current_ma = 100 },
@@ -1880,6 +1881,7 @@ fn handle(cmd: u8) void {
 }
 
 pub fn run(comptime with_usb: bool) noreturn {
+    if (with_usb) usb_serial.init();
     arm_watchdog();
     const boot = now_us();
     if (with_usb) usb_device = .init();

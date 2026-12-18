@@ -91,3 +91,4 @@ Sections, in order (leave out a section that does not apply; never leave a headi
 | [Zigbee on ESP](zigbee-esp.md) | ESP Zigbee package over the 802.15.4 interface and the pending hardware integration |
 | [ESP CLIC trap path and interrupt API](esp-clic.md) | CLIC levels, threshold and nesting for the S31 and P4, consumer trace (design) |
 | [ESP32-S31 bring-up](esp32-s31.md) | phase-1 target, HP_SYS_CLKRST clocks and regulator step, TRNG, USJ and board (design) |
+| [RP2xxx sleep, dormant and POWMAN low power](rp2xxx-low-power.md) | RP2040/RP2350 sleep and dormant entry, clock restore, wake sources, POWMAN P1 restart and wake reason (design) |

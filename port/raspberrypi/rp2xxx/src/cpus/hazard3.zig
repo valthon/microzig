@@ -112,6 +112,12 @@ pub const interrupt = struct {
 pub const nop = riscv32_common.nop;
 pub const wfi = riscv32_common.wfi;
 
+pub fn executing_isr() bool {
+    // RP2350 §3.8.6.1 and Table 432: vector entry sets PREEMPT to
+    // priority + 1 even if the application supplies MachineExternal.
+    return @import("hazard3_context.zig").external_interrupt_active(csr.meicontext.read_raw());
+}
+
 pub fn wfe() void {
     // MAGIC: This instruction which seems to accomplishes nothing, is actually
     //        a hint instruction that blocks the current core.
@@ -224,31 +230,12 @@ pub const startup_logic = struct {
     };
 
     fn machine_external_interrupt() linksection(vector_table_section) callconv(riscv_calling_convention) void {
-        if (microzig.hal.compatibility.arch == .riscv) {
-            // MAGIC: This is to work around a bug in the compiler.
-            //        If it is not here the compiler fails to generate
-            //        the code that saves and restores the registers.
-
-            var x: i32 = 0;
-            x += 1;
+        // RP2350 §3.8.6.1: update the context for the first IRQ, then drain the
+        // pending IRQs at the interrupted context's priority.
+        var next = csr.meinext.read_set(.{ .update = 1 });
+        while (next.noirq == 0) : (next = csr.meinext.read()) {
+            external_interrupt_table[next.irq].c();
         }
-
-        asm volatile (
-            \\csrrsi a0, 0xbe4, 1
-            \\bltz a0, no_more_irqs
-            \\
-            \\dispatch_irq:
-            \\lui a1, %hi(_external_interrupt_table)
-            \\add a1, a1, a0
-            \\lw a1, %lo(_external_interrupt_table)(a1)
-            \\jalr ra, a1
-            \\
-            \\get_next_irq:
-            \\csrr a0, 0xbe4
-            \\bgez a0, dispatch_irq
-            \\
-            \\no_more_irqs:
-        );
     }
 };
 
