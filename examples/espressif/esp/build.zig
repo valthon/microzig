@@ -647,7 +647,7 @@ pub fn build(b: *std.Build) void {
     const ram_placement_checker = b.addExecutable(.{
         .name = "check-ram-placement",
         .root_module = b.createModule(.{
-            .root_source_file = b.path("src/check_ram_placement.zig"),
+            .root_source_file = mz_dep.path("port/espressif/esp/tools/check_ram_placement.zig"),
             .target = b.graph.host,
         }),
     });
@@ -1108,14 +1108,14 @@ pub fn build(b: *std.Build) void {
     const ram_placement_step = b.step("test-ram-placement", "Check scheduler, BLE and USB logger RAM code in linked firmware");
     // Linked fixtures exercise the RAM closure and direct-boot startup copy.
     const Case = @import("src/ble_ram_fixture/case.zig").Case;
-    const ble_ram_layout = b.createModule(.{ .root_source_file = b.path("src/ble_ram_layout.zig") });
+    const ble_ram_layout = b.createModule(.{ .root_source_file = mz_dep.path("port/espressif/esp/tools/ble_ram_layout.zig") });
     const fixture_target = b.resolveTargetQuery(.{
         .cpu_arch = .riscv32,
         .cpu_model = .{ .explicit = &std.Target.riscv.cpu.generic_rv32 },
         .cpu_features_add = std.Target.riscv.featureSet(&.{ .a, .c, .m }),
         .os_tag = .freestanding,
     });
-    @TypeOf(esp).paired_ram_fixtures(b, b.path("src"), ram_placement_checker, &.{ test_step, ram_placement_step });
+    @TypeOf(esp).paired_ram_fixtures(b, b.path("src"), mz_dep.path("port/espressif/esp/tools/ble_ram_layout.zig"), ram_placement_checker, &.{ test_step, ram_placement_step });
     for (std.enums.values(Case)) |case| {
         if (case == .wifi_arbitration_flash or case == .wifi_table_flash or case == .missing_hci_drop_aliases) continue;
         const options = b.addOptions();

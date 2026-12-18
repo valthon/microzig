@@ -19,5 +19,7 @@
         "build.zig",
         "src",
         "ld",
+        "tools/check_ram_placement.zig",
+        "tools/ble_ram_layout.zig",
     },
 }

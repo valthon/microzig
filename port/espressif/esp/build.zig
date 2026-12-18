@@ -630,14 +630,14 @@ fn portable_target(_: Self, target: *const microzig.Target, coexistence: bool) *
 }
 
 /// Link the portable coexistence negative fixtures for both the port and examples suites.
-pub fn paired_ram_fixtures(b: *std.Build, src: std.Build.LazyPath, checker: *std.Build.Step.Compile, steps: []const *std.Build.Step) void {
+pub fn paired_ram_fixtures(b: *std.Build, src: std.Build.LazyPath, layout_path: std.Build.LazyPath, checker: *std.Build.Step.Compile, steps: []const *std.Build.Step) void {
     const target = b.resolveTargetQuery(.{
         .cpu_arch = .riscv32,
         .cpu_model = .{ .explicit = &std.Target.riscv.cpu.generic_rv32 },
         .cpu_features_add = std.Target.riscv.featureSet(&.{ .a, .c, .m }),
         .os_tag = .freestanding,
     });
-    const layout = b.createModule(.{ .root_source_file = src.path(b, "ble_ram_layout.zig") });
+    const layout = b.createModule(.{ .root_source_file = layout_path });
     const case_api = b.createModule(.{ .root_source_file = src.path(b, "ble_ram_fixture/case.zig") });
     for ([_][]const u8{ "wifi_arbitration_flash", "wifi_table_flash", "missing_hci_drop_aliases" }, [_][]const u8{
         "5 RAM placement failures",
@@ -680,11 +680,11 @@ pub fn build(b: *std.Build) void {
     const ram_checker = b.addExecutable(.{
         .name = "check-ram-placement",
         .root_module = b.createModule(.{
-            .root_source_file = example_src.path(b, "check_ram_placement.zig"),
+            .root_source_file = b.path("tools/check_ram_placement.zig"),
             .target = b.graph.host,
         }),
     });
-    paired_ram_fixtures(b, example_src, ram_checker, &.{test_step});
+    paired_ram_fixtures(b, example_src, b.path("tools/ble_ram_layout.zig"), ram_checker, &.{test_step});
     test_step.dependOn(&b.addRunArtifact(b.addTest(.{
         .name = "lp-companion-abi",
         .root_module = b.createModule(.{
