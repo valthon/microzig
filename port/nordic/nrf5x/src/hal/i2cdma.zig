@@ -25,6 +25,12 @@ const I2C1 = peripherals.TWIM1;
 
 const I2C_Regs = microzig.chip.types.peripherals.TWIM0;
 
+// nRF52840 Product Specification, TWIM EasyDMA and TXD/RXD.MAXCNT.
+const TxCount = @FieldType(@FieldType(@FieldType(I2C_Regs, "TXD"), "MAXCNT").underlying_type, "MAXCNT");
+const RxCount = @FieldType(@FieldType(@FieldType(I2C_Regs, "RXD"), "MAXCNT").underlying_type, "MAXCNT");
+pub const max_tx_bytes = std.math.maxInt(TxCount);
+pub const max_rx_bytes = std.math.maxInt(RxCount);
+
 const Config = struct {
     scl_pin: gpio.Pin,
     sda_pin: gpio.Pin,
@@ -49,6 +55,23 @@ pub const Error = drivers.I2C_Device.Error || error{
 /// Create an I2C instance from a peripheral number (0 or 1).
 pub fn num(n: u1) I2C {
     return @fromBackingInt(n);
+}
+
+fn transfer_deadline(now: mdf.time.Absolute, timeout: ?mdf.time.Duration) Error!mdf.time.Deadline {
+    // The maximum absolute time is the no-deadline sentinel. Reject a
+    // finite timeout that reaches it or overflows before starting DMA.
+    if (timeout) |duration| {
+        if (duration.to_us() >= std.math.maxInt(u64) - now.to_us()) return error.Timeout;
+    }
+    return .init_relative(now, timeout);
+}
+
+test "TWIM finite transfer deadlines cannot become the no-deadline sentinel" {
+    const now: mdf.time.Absolute = .from_us(20);
+    try std.testing.expectError(error.Timeout, transfer_deadline(now, .from_us(std.math.maxInt(u64) - 20)));
+    try std.testing.expectError(error.Timeout, transfer_deadline(now, .from_us(std.math.maxInt(u64))));
+    const deadline = try transfer_deadline(now, .from_us(10));
+    try std.testing.expect(deadline.is_reached_by(.from_us(30)));
 }
 
 /// After error.BusStuck, the previous transfer's buffers remain owned by
@@ -159,11 +182,7 @@ pub const I2C = enum(u1) {
     /// Configure the TX DMA buffer for transmission.
     /// Returns error if buffer is too large for the hardware's MAXCNT register.
     fn set_tx_buffer(i2c: I2C, buf: []const u8) !void {
-        // TODO: There has got to be a nicer way to do this. MAXCNT is u16 on nRF52840, and u8 on
-        // nRF52831
-        const tx_cnt_type = @FieldType(@FieldType(@FieldType(I2C_Regs, "TXD"), "MAXCNT").underlying_type, "MAXCNT");
-        if (std.math.cast(tx_cnt_type, buf.len) == null)
-            return Error.TooMuchData;
+        if (buf.len > max_tx_bytes) return Error.TooMuchData;
 
         const regs = i2c.get_regs();
         regs.TXD.PTR.write(.{ .PTR = @truncate(@intFromPtr(buf.ptr)) });
@@ -174,11 +193,7 @@ pub const I2C = enum(u1) {
     /// Returns error if buffer is too large for the hardware's MAXCNT register.
     fn set_rx_buffer(i2c: I2C, buf: []u8) !void {
         const regs = i2c.get_regs();
-        // TODO: There has got to be a nicer way to do this. MAXCNT is u16 on nRF52840, and u8 on
-        // nRF52831
-        const rx_cnt_type = @FieldType(@FieldType(@FieldType(I2C_Regs, "RXD"), "MAXCNT").underlying_type, "MAXCNT");
-        if (std.math.cast(rx_cnt_type, buf.len) == null)
-            return Error.TooMuchData;
+        if (buf.len > max_rx_bytes) return Error.TooMuchData;
         regs.RXD.PTR.write(.{ .PTR = @truncate(@intFromPtr(buf.ptr)) });
         regs.RXD.MAXCNT.write(.{ .MAXCNT = @truncate(buf.len) });
     }
@@ -380,7 +395,7 @@ pub const I2C = enum(u1) {
             return Error.NoData;
 
         const regs = i2c.get_regs();
-        const deadline = mdf.time.Deadline.init_relative(time.get_time_since_boot(), timeout);
+        const deadline = try transfer_deadline(time.get_time_since_boot(), timeout);
 
         try i2c.set_address(addr);
 
@@ -457,7 +472,7 @@ pub const I2C = enum(u1) {
             return Error.NoData;
 
         const regs = i2c.get_regs();
-        const deadline = mdf.time.Deadline.init_relative(time.get_time_since_boot(), timeout);
+        const deadline = try transfer_deadline(time.get_time_since_boot(), timeout);
 
         try i2c.set_address(addr);
 
@@ -501,7 +516,7 @@ pub const I2C = enum(u1) {
             return Error.NoData;
 
         const regs = i2c.get_regs();
-        const deadline = mdf.time.Deadline.init_relative(time.get_time_since_boot(), timeout);
+        const deadline = try transfer_deadline(time.get_time_since_boot(), timeout);
 
         try i2c.set_address(addr);
 
