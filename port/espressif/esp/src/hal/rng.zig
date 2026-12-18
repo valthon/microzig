@@ -23,7 +23,7 @@ const shared = @import("shared-registers");
 /// With H2 BLE enabled, the caller yields and retries if the controller keeps winning the spacing wait.
 /// C3 TRM v1.4 §24.3 caps reads at 1 MHz.
 /// S31 uses the C6 spacing model in foreground and interrupt context. S31
-/// panics if the TRNG reports a health error before or after a data read.
+/// retries health faults after reset and startup qualification, then panics.
 /// ESP-IDF v6.1.1 esp_random does not check the S31 TRNG health flags.
 pub fn random_u32() u32 {
     if (compatibility.chip == .esp32_h2) return random_h2(H2_Sampler{});
@@ -69,7 +69,12 @@ fn random_spaced(sampler: anytype) u32 {
         const now = sampler.now_ticks();
         if (now -% @atomicLoad(u32, sampler.stamp(), .monotonic) < spacing) continue;
         const value = sampler.read_data();
-        @atomicStore(u32, sampler.stamp(), now, .monotonic);
+        // S31 recovery may have spent milliseconds qualifying the source.
+        const stamp = if (comptime @TypeOf(sampler) == SpacedSampler)
+            (if (compatibility.chip == .esp32_s31) sampler.now_ticks() else now)
+        else
+            now;
+        @atomicStore(u32, sampler.stamp(), stamp, .monotonic);
         return value;
     }
 }
@@ -88,7 +93,7 @@ fn s31_healthy() bool {
 }
 
 /// ESP32-S31 TRM pre-release v0.2 §20.5; IDF v6.1.1 hal/esp32s31/include/hal/rng_ll.h.
-pub fn enable_s31() void {
+fn s31_start() error{HealthFault}!void {
     const clock = &peripherals.LP_PERICLKRST.RNG_CTRL;
     const trng = peripherals.TRNG;
     clock.modify(.{ .LP_RNG_CLK_EN = 1 });
@@ -114,7 +119,7 @@ pub fn enable_s31() void {
         const valid = trng.SW_READ_ST.read().SW_DATA_VALID != 0;
         switch (s31_qualification(s31_healthy(), valid, elapsed, 10_000 * systimer.ticks_per_us())) {
             .waiting => continue,
-            .health_error => @panic("S31 TRNG startup health test failed"),
+            .health_error => return error.HealthFault,
             .timeout => @panic("S31 TRNG startup qualification timed out"),
             .qualified => {
                 s31_startup_us = @intCast(elapsed / systimer.ticks_per_us());
@@ -125,6 +130,18 @@ pub fn enable_s31() void {
 }
 
 const S31_Registers = struct {
+    fn start() error{HealthFault}!void {
+        try s31_start();
+        // Every retry read still observes the sampler's minimum spacing.
+        time.sleep_us(2);
+    }
+    fn record_fault() void {
+        s31_record_fault();
+    }
+    fn record_recovery() void {
+        s31_recoveries +|= 1;
+    }
+
     fn healthy() bool {
         return s31_healthy();
     }
@@ -134,32 +151,97 @@ const S31_Registers = struct {
     }
 };
 
-/// Reads one TRNG word, then checks health; a health error is fail-stop. The
-/// check before the word runs in the sampler's guard, ahead of the spacing
-/// recheck, so the word is read right after the spacing timestamp.
-inline fn s31_read(comptime Registers: type) u32 {
-    const word = Registers.data();
-    if (!Registers.healthy()) @panic("S31 TRNG health test failed");
-    return word;
+// Two resets per entry, shared by startup faults and read faults.
+const s31_restart_limit = 2;
+var s31_recoveries: u32 = 0;
+var s31_last_error_code: u32 = 0;
+var s31_last_error_flag: u32 = 0;
+
+pub fn s31_recovery_result() struct { recoveries: u32, last_error_code: u32 } {
+    const cs = microzig.interrupt.enter_critical_section();
+    defer cs.leave();
+    return .{ .recoveries = s31_recoveries, .last_error_code = s31_last_error_code };
 }
 
-test "S31 TRNG: each data read is followed by a health check" {
-    const Log = struct {
-        var accesses: [4]u8 = undefined;
-        var count: usize = 0;
+fn s31_record_fault() void {
+    s31_last_error_code = peripherals.TRNG.DEBUG_CONF.read().HEALTH_TEST_ERROR_CODE;
+    s31_last_error_flag = peripherals.TRNG.INT_RAW.read().ERROR_INT_RAW;
+}
+
+fn s31_panic() noreturn {
+    std.debug.panic("S31 TRNG health test failed: HEALTH_TEST_ERROR_CODE={d} INT_RAW.ERROR_INT_RAW={d}", .{ s31_last_error_code, s31_last_error_flag });
+}
+
+// The same budget covers faults while qualifying and faults on retried words.
+fn s31_attempt(comptime Source: type, startup: bool) error{HealthFault}!u32 {
+    var restarts: usize = 0;
+    var start = startup;
+    while (true) {
+        const qualified = if (start) blk: {
+            Source.start() catch break :blk false;
+            break :blk true;
+        } else true;
+        if (qualified and Source.healthy()) {
+            const word = Source.data();
+            if (Source.healthy()) return word;
+        }
+        Source.record_fault();
+        if (restarts == s31_restart_limit) return error.HealthFault;
+        restarts += 1;
+        Source.record_recovery();
+        start = true;
+    }
+}
+
+pub fn enable_s31() void {
+    _ = s31_attempt(S31_Registers, true) catch s31_panic();
+}
+
+inline fn s31_read(comptime Registers: type) u32 {
+    return s31_attempt(Registers, false) catch s31_panic();
+}
+
+test "S31 faults discard words and bound startup and read recovery" {
+    const Model = struct {
+        var faults: usize = 0;
+        var starts: usize = 0;
+        var reads: usize = 0;
+        var recoveries: usize = 0;
+        var startup_fault = false;
+        fn start() error{HealthFault}!void {
+            starts += 1;
+            if (startup_fault) return error.HealthFault;
+        }
         fn healthy() bool {
-            accesses[count] = 'h';
-            count += 1;
-            return true;
+            // Fault only after the affected data read.
+            return reads == 0 or reads > faults;
         }
         fn data() u32 {
-            accesses[count] = 'd';
-            count += 1;
-            return 0x5a5a5a5a;
+            reads += 1;
+            return if (reads <= faults) 0xdead else 42;
+        }
+        fn record_fault() void {}
+        fn record_recovery() void {
+            recoveries += 1;
+            // Reset clears health state, but the next read can fail again.
+            reads = 0;
+            if (faults != 99 and faults != 0) faults -= 1;
         }
     };
-    try std.testing.expectEqual(0x5a5a5a5a, s31_read(Log));
-    try std.testing.expectEqualSlices(u8, "dh", Log.accesses[0..Log.count]);
+    Model.faults = 1;
+    try std.testing.expectEqual(42, try s31_attempt(Model, false));
+    try std.testing.expectEqual(1, Model.starts);
+    try std.testing.expectEqual(1, Model.recoveries);
+    Model.faults = 99;
+    Model.reads = 0;
+    Model.starts = 0;
+    Model.recoveries = 0;
+    try std.testing.expectError(error.HealthFault, s31_attempt(Model, false));
+    try std.testing.expectEqual(s31_restart_limit, Model.starts);
+    Model.startup_fault = true;
+    Model.starts = 0;
+    try std.testing.expectError(error.HealthFault, s31_attempt(Model, true));
+    try std.testing.expectEqual(s31_restart_limit + 1, Model.starts);
 }
 
 const S31_Qualification = enum { waiting, qualified, health_error, timeout };
@@ -216,7 +298,6 @@ const SpacedSampler = struct {
 
     inline fn guard(_: SpacedSampler) void {
         if (compatibility.chip == .esp32_c6) guard_c6_rng();
-        if (compatibility.chip == .esp32_s31 and !s31_healthy()) @panic("S31 TRNG health test failed");
     }
 
     inline fn stamp(_: SpacedSampler) *u32 {
@@ -755,7 +836,12 @@ fn sample_hook(sampler: anytype, comptime controller_hook: bool, timeouts: *u32)
         var now = sampler.try_now_ticks() catch break :spaced null;
         if (sampler.gate_closed() != null) {
             sampler.open_gate();
-            @atomicStore(u32, sampler.stamp(), now, .monotonic);
+            // S31 recovery may have spent milliseconds qualifying the source.
+            const stamp = if (comptime @TypeOf(sampler) == SpacedSampler)
+                (if (compatibility.chip == .esp32_s31) sampler.now_ticks() else now)
+            else
+                now;
+            @atomicStore(u32, sampler.stamp(), stamp, .monotonic);
         }
         const last = @atomicLoad(u32, sampler.stamp(), .monotonic);
         var waited: u32 = 0;
@@ -771,7 +857,12 @@ fn sample_hook(sampler: anytype, comptime controller_hook: bool, timeouts: *u32)
         return sampler.read_data();
     };
     const value = sampler.read_data();
-    @atomicStore(u32, sampler.stamp(), now, .monotonic);
+    // S31 recovery may have spent milliseconds qualifying the source.
+    const stamp = if (comptime @TypeOf(sampler) == SpacedSampler)
+        (if (compatibility.chip == .esp32_s31) sampler.now_ticks() else now)
+    else
+        now;
+    @atomicStore(u32, sampler.stamp(), stamp, .monotonic);
     return value;
 }
 

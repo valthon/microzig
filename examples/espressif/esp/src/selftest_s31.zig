@@ -1,4 +1,4 @@
-//! No-wiring Waveshare ESP32-S31-Zero phase 1 qualification.
+//! No-wiring Waveshare ESP32-S31-Zero Phase 1 and 2 qualification.
 const std = @import("std");
 const microzig = @import("microzig");
 const hal = microzig.hal;
@@ -47,8 +47,60 @@ var alarm_start_tick: AtomicWord = .init(0);
 var gpio_checks: AtomicWord = .init(0);
 var same_level_checks: AtomicWord = .init(0);
 
+extern const s31_null_instruction: u8;
+extern const s31_null_resume: u8;
+extern const s31_flash_instruction: u8;
+extern const s31_flash_resume: u8;
+
+var expected_fault: AtomicWord = .init(0);
+var protection_fault: AtomicWord = .init(0);
+
+fn probe_null() callconv(.naked) void {
+    asm volatile (
+        \\.option push
+        \\.option norvc
+        \\.globl s31_null_instruction
+        \\s31_null_instruction:
+        \\lw zero, 0(zero)
+        \\.globl s31_null_resume
+        \\s31_null_resume:
+        \\ret
+        \\.option pop
+    );
+}
+
+fn probe_flash() align(4) callconv(.naked) void {
+    asm volatile (
+        \\.option push
+        \\.option norvc
+        \\la t0, s31_flash_instruction
+        \\lw t1, 0(t0)
+        \\.globl s31_flash_instruction
+        \\s31_flash_instruction:
+        \\sw t1, 0(t0)
+        \\.globl s31_flash_resume
+        \\s31_flash_resume:
+        \\ret
+        \\.option pop
+    );
+}
+
 fn exception_handler(frame: *microzig.cpu.TrapFrame) callconv(.c) void {
-    if (irq.current_line(frame) != 11 or exception_deliveries.fetchAdd(1, .monotonic) != 0)
+    const cause = irq.current_line(frame);
+    const pc = csr.mepc.read_raw();
+    const expected = expected_fault.load(.monotonic);
+    const resume_pc = if (cause == 5 and expected == 5 and pc == @intFromPtr(&s31_null_instruction))
+        &s31_null_resume
+    else if (cause == 7 and expected == 7 and pc == @intFromPtr(&s31_flash_instruction))
+        &s31_flash_resume
+    else
+        null;
+    if (resume_pc) |address| {
+        protection_fault.store(cause, .monotonic);
+        csr.mepc.write_raw(@intFromPtr(address));
+        return;
+    }
+    if (cause != 11 or exception_deliveries.fetchAdd(1, .monotonic) != 0)
         @panic("unexpected S31 self-test exception");
     // ECALL is always a 32-bit instruction.
     csr.mepc.write_raw(csr.mepc.read_raw() + 4);
@@ -531,13 +583,83 @@ const Report = struct {
     output: *std.Io.Writer,
     passed: usize = 0,
     failed: usize = 0,
+    sent: usize = 0,
+
+    fn flush_pending(self: *Report, timeout_ms: u32) void {
+        const pending = self.output.buffered()[self.sent..];
+        if (pending.len == 0) return;
+        usb.logger.write_diagnostic(pending, .from_ms(timeout_ms)) catch return;
+        self.sent += pending.len;
+    }
 
     fn check(self: *Report, comptime name: []const u8, passed: bool, comptime extra: []const u8, args: anytype) void {
         self.passed += @intFromBool(passed);
         self.failed += @intFromBool(!passed);
         self.output.print("SELFTEST s31 " ++ name ++ " {s}" ++ extra ++ "\r\n", .{if (passed) "PASS" else "FAIL"} ++ args) catch @panic("S31 self-test report buffer full");
+        self.flush_pending(50);
     }
 };
+
+fn protection_probe(comptime cause: u32) u32 {
+    const cs = microzig.interrupt.enter_critical_section();
+    defer cs.leave();
+    protection_fault.store(0, .monotonic);
+    expected_fault.store(cause, .monotonic);
+    defer expected_fault.store(0, .monotonic);
+    const probe = if (cause == 5) &probe_null else &probe_flash;
+    asm volatile ("jalr %[probe]"
+        :
+        : [probe] "r" (probe),
+        : .{ .ra = true, .t0 = true, .t1 = true, .memory = true });
+    return protection_fault.load(.monotonic);
+}
+
+fn memory_pattern(buffer: []align(4) u8) bool {
+    const words: [*]volatile u32 = @ptrCast(buffer.ptr);
+    for (0..buffer.len / 4) |i| words[i] = @as(u32, @intCast(i)) ^ 0xA5C3_918E;
+    asm volatile ("fence rw, rw" ::: .{ .memory = true });
+    for (0..buffer.len / 4) |i| {
+        if (words[i] != @as(u32, @intCast(i)) ^ 0xA5C3_918E) return false;
+    }
+    return true;
+}
+
+fn phase_two(report: *Report) void {
+    const null_cause = protection_probe(5);
+    report.check("protection_null", null_cause == 5, " cause={d}", .{null_cause});
+    const flash_cause = protection_probe(7);
+    report.check("protection_flash", flash_cause == 7, " cause={d}", .{flash_cause});
+    const reclaimed = hal.system.reclaimed_ram();
+    report.check("ram_reclaimed", reclaimed.len == 56 * 1024 and memory_pattern(reclaimed), " bytes={d}", .{reclaimed.len});
+    // Retry any unsent diagnostics before entering the mask-ROM probe.
+    report.flush_pending(500);
+    const memory = hal.system.psram.init() catch |err| {
+        report.check("psram_size", false, " stage={s}", .{@errorName(err)});
+        report.check("psram_pattern", false, " bytes=0", .{});
+        return;
+    };
+    report.check("psram_size", memory.len == 32 * 1024 * 1024, " bytes={d}", .{memory.len});
+    report.check("psram_pattern", memory_pattern(memory), " bytes={d}", .{memory.len});
+}
+
+var policy_before_hal_init: bool = false;
+var clock_before_hal_init: bool = false;
+
+pub fn init() void {
+    const pmp = asm volatile ("csrr %[value], pmpcfg0"
+        : [value] "=r" (-> u32),
+    );
+    const pma = asm volatile ("csrr %[value], 0xbc0"
+        : [value] "=r" (-> u32),
+    );
+    policy_before_hal_init = pmp & 0x80 != 0 and pma & (1 << 29) != 0;
+    unit.apply(.disabled);
+    if (hal.clocks.Config.from_common(hal.clocks.pll_f240m_config).apply()) |_| {
+        const frequencies = hal.clocks.read_frequencies() catch null;
+        clock_before_hal_init = if (frequencies) |f| f.cpu == 240_000_000 else false;
+    } else |_| {}
+    hal.init();
+}
 
 pub fn main() void {
     usb.init() catch |err| @panic(@errorName(err));
@@ -547,6 +669,8 @@ pub fn main() void {
     writer.writeAll("\r\n") catch @panic("S31 self-test report buffer full");
     report.check("boot", true, "", .{});
     report.check("usj", true, "", .{});
+    report.check("protection_before_init", policy_before_hal_init, "", .{});
+    report.check("clock_before_init", clock_before_hal_init, "", .{});
     report.check("mnlbits", microzig.chip.peripherals.CLIC.INT_CONFIG.read().MNLBITS == 3, "", .{});
     report.check("cpu_features", feature_check(), "", .{});
     asm volatile ("ecall" ::: .{ .memory = true });
@@ -593,6 +717,8 @@ pub fn main() void {
             report.check("clock", clock.passed(), " cpu_hz={d} stage={s} cycles={d} expected={d}", .{ hz, clock.stage, clock.cycles, clock.expected });
         }
     }
+    const pll_clock = check_clock(hal.clocks.Config.from_common(hal.clocks.pll_f240m_config), 240_000_000, &max_polls);
+    report.check("clock_pll_f240m", pll_clock.passed(), " stage={s} cycles={d} expected={d}", .{ pll_clock.stage, pll_clock.cycles, pll_clock.expected });
     const restored = hal.clocks.Config.default.apply() catch 0;
     max_polls = @max(max_polls, restored);
     report.check("clock_restore", restored != 0, " update_polls_max={d}", .{max_polls});
@@ -600,9 +726,13 @@ pub fn main() void {
     const first = hal.rng.random_u32();
     var second: [4]u8 = undefined;
     hal.rng.read(&second);
-    report.check("trng", first != std.mem.readInt(u32, &second, .little), " startup_us={d}", .{hal.rng.startup_result()});
+    const recovery = hal.rng.recovery_result();
+    report.check("trng", first != std.mem.readInt(u32, &second, .little), " startup_us={d} recoveries={d} last_error_code={d}", .{ hal.rng.startup_result(), recovery.recoveries, recovery.last_error_code });
+    phase_two(&report);
     writer.print("SELFTEST s31 DONE pass={d} fail={d}\r\n", .{ report.passed, report.failed }) catch
         @panic("S31 self-test report buffer full");
+
+    report.flush_pending(500);
 
     // Repeat the complete report for hosts that open the port after reset.
     while (true) {
