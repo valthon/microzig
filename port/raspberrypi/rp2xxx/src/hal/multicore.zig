@@ -1,6 +1,6 @@
 const std = @import("std");
-
 const microzig = @import("microzig");
+const sleep_irq = @import("low_power_irq.zig");
 const interrupt = microzig.interrupt;
 const peripherals = microzig.chip.peripherals;
 
@@ -44,6 +44,16 @@ pub const fifo = struct {
     /// Write to the FIFO
     /// You must check if there is space by calling is_write_ready
     pub fn write(value: u32) void {
+        if (microzig.hal.get_cpu_id() == 0) {
+            const cs = interrupt.enter_critical_section();
+            defer cs.leave();
+            _ = push_to_core1(value, false);
+        } else {
+            push(value);
+        }
+    }
+
+    fn push(value: u32) void {
         SIO.FIFO_WR.write(.{ .FIFO_WR = value });
         microzig.cpu.sev();
     }
@@ -57,7 +67,114 @@ pub const fifo = struct {
     }
 };
 
-var core1_stack: [128]u32 = undefined;
+// RP2040 §2.4.6: the MPU region consumes 256 bytes at the bottom of
+// the stack. Align the allocation so linker placement cannot change the
+// usable space above the guard. Leave room for park's interrupt snapshot
+// and the launch wrapper and exception frames.
+var core1_stack: [256]u32 align(256) = undefined;
+
+pub const Core1State = @import("low_power_plan.zig").Core1State;
+pub var core1_state: Core1State = .bootrom_wait;
+
+const unpark_word: u32 = 0x7061726b;
+const core1_fifo_irq: microzig.cpu.Interrupt = if (microzig.hal.compatibility.chip == .RP2040)
+    .SIO_IRQ_PROC1
+else
+    .SIO_IRQ_FIFO;
+
+pub fn get_core1_state() Core1State {
+    return @atomicLoad(Core1State, &core1_state, .acquire);
+}
+
+/// Stop core 1 in WFI until woken through the FIFO by core 0. The two
+/// cores reserve the FIFO for this handshake while core 1 is parked.
+/// Returns null for the unpark word or the verbatim value of any other word.
+pub fn park() error{Busy}!?u32 {
+    if (microzig.hal.get_cpu_id() != 1 or sleep_irq.in_isr()) return error.Busy;
+    const cs = interrupt.enter_critical_section();
+    defer {
+        _ = @cmpxchgStrong(Core1State, &core1_state, .parked, .unparking, .acq_rel, .acquire);
+        cs.leave();
+        while (true) {
+            const state = get_core1_state();
+            if (state != .fifo_push and
+                @cmpxchgStrong(Core1State, &core1_state, state, .running, .release, .monotonic) == null) break;
+            microzig.cpu.nop();
+        }
+    }
+
+    // The FIFO IRQ is the OR of VLD, ROE and WOF (RP2040 §2.3.1.4,
+    // RP2350 §3.1.5). Preserve old errors for the application.
+    const status = SIO.FIFO_ST.read();
+    if (status.ROE == 1 or status.WOF == 1 or sleep_irq.forced(core1_fifo_irq)) return error.Busy;
+    if (fifo.read()) |word| return word;
+
+    var saved = sleep_irq.Snapshot.capture();
+    saved.check_local(false, false) catch return error.Busy;
+    saved.disable_non_wake();
+    defer saved.restore();
+    saved.check_local(false, true) catch return error.Busy;
+    sleep_irq.clear_pending(core1_fifo_irq);
+    sleep_irq.enable(core1_fifo_irq);
+    defer microzig.cpu.interrupt.disable(core1_fifo_irq);
+    saved.prepare_sleep(true) catch return error.Busy;
+    // Reserve publication against a send to the still-running core.
+    while (@cmpxchgStrong(Core1State, &core1_state, .running, .parking, .acq_rel, .acquire) != null)
+        microzig.cpu.nop();
+    if (fifo.read()) |word| {
+        if (!fifo.is_read_ready()) sleep_irq.clear_pending(core1_fifo_irq);
+        return if (word == unpark_word) null else word;
+    }
+    @atomicStore(Core1State, &core1_state, .parked, .release);
+
+    while (true) {
+        // On Arm a stale FIFO exception stays pending while masked. Clear
+        // it before sampling VLD, so a word arriving during the clear is
+        // read below or asserts the IRQ again. SIO FIFO has no INTF register.
+        sleep_irq.clear_pending(core1_fifo_irq);
+        const fifo_status = SIO.FIFO_ST.read();
+        if (fifo_status.ROE != 0 or fifo_status.WOF != 0) return error.Busy;
+        if (fifo.read()) |word| {
+            // A second FIFO word keeps the line asserted for the application.
+            if (!fifo.is_read_ready()) sleep_irq.clear_pending(core1_fifo_irq);
+            return if (word == unpark_word) null else word;
+        }
+        sleep_irq.wait();
+    }
+}
+
+/// Send one unpark word from core 0 without waiting for FIFO space.
+pub fn unpark() error{Busy}!void {
+    if (microzig.hal.get_cpu_id() != 0 or sleep_irq.in_isr()) return error.Busy;
+    const cs = interrupt.enter_critical_section();
+    defer cs.leave();
+    if (!push_to_core1(unpark_word, true)) return error.Busy;
+}
+
+// Called under core 0's interrupt mask, so Check cannot preempt a push.
+fn push_to_core1(value: u32, require_parked: bool) bool {
+    while (true) {
+        const state = get_core1_state();
+        if (require_parked and state != .parked) return false;
+        switch (state) {
+            .bootrom_wait => break,
+            .parking, .fifo_push => microzig.cpu.nop(),
+            .parked, .running, .unparking => {
+                const reserved: Core1State = if (state == .parked) .unparking else .fifo_push;
+                if (@cmpxchgStrong(Core1State, &core1_state, state, reserved, .acq_rel, .acquire) != null) continue;
+                if (state == .parked and !fifo.is_write_ready()) {
+                    _ = @cmpxchgStrong(Core1State, &core1_state, .unparking, .parked, .release, .monotonic);
+                    return false;
+                }
+                fifo.push(value);
+                if (reserved == .fifo_push) @atomicStore(Core1State, &core1_state, state, .release);
+                return true;
+            },
+        }
+    }
+    fifo.push(value);
+    return true;
+}
 
 /// Runs `entrypoint` on the second core.
 pub fn launch_core1(entrypoint: *const fn () void) void {
@@ -68,7 +185,6 @@ extern const _external_interrupt_table: usize; // For riscv only
 
 pub fn launch_core1_with_stack(entrypoint: *const fn () void, stack: []u32) void {
     // TODO: disable SIO interrupts
-
     const wrapper = if (microzig.hal.compatibility.arch != .riscv) &struct {
         // Account for the four arguments that are passed to the wrapper in registers so
         // we can get the three we put on the stack.
@@ -87,6 +203,9 @@ pub fn launch_core1_with_stack(entrypoint: *const fn () void, stack: []u32) void
                     microzig.hal.enable_dcp();
                 }
             }
+            // Launch owns the bootrom exchange. A sticky FIFO error left by
+            // that exchange is not a fault from the new application's FIFO.
+            SIO.FIFO_ST.write_raw(0xc);
             @as(*const fn () void, @ptrFromInt(entry))();
         }
     }._wrapper else &struct {
@@ -95,14 +214,29 @@ pub fn launch_core1_with_stack(entrypoint: *const fn () void, stack: []u32) void
         fn _wrapper(_: u32, _: u32, _: u32, _: u32, _: u32, _: u32, _: u32, _: u32, entry: u32, stack_base: [*]u32) callconv(.c) void {
             // TODO: protect stack using MPU
             _ = stack_base;
+            // Launch owns the bootrom exchange. A sticky FIFO error left by
+            // that exchange is not a fault from the new application's FIFO.
+            SIO.FIFO_ST.write_raw(0xc);
             @as(*const fn () void, @ptrFromInt(entry))();
         }
     }._wrapper;
 
-    // reset the second core
-    PSM.FRCE_OFF.modify(.{ .PROC1 = 1 });
-    while (PSM.FRCE_OFF.read().PROC1 != 1) microzig.cpu.nop();
+    // RP2040 CAS uses the runtime's SIO atomics lock. Take it on core 0
+    // while forcing PROC1 off so core 1 cannot be reset holding it
+    // (RP2040 §2.3.1.3 and §2.13.3).
+    {
+        const atomic_guard: ?CriticalSection = if (microzig.hal.compatibility.chip == .RP2040)
+            Spinlock.atomics.lock_irq()
+        else
+            null;
+        defer if (atomic_guard) |cs| Spinlock.atomics.unlock_irq(cs);
+        PSM.FRCE_OFF.modify(.{ .PROC1 = 1 });
+        while (PSM.FRCE_OFF.read().PROC1 != 1) microzig.cpu.nop();
+        if (atomic_guard != null) while (PSM.DONE.read().PROC1 != 0) microzig.cpu.nop();
+    }
     PSM.FRCE_OFF.modify(.{ .PROC1 = 0 });
+
+    @atomicStore(Core1State, &core1_state, .running, .release);
 
     // Keep SP eight-byte aligned when adding the ARM wrapper's third argument.
     const argument_words: usize = if (microzig.hal.compatibility.arch == .riscv) 2 else 4;
@@ -161,9 +295,11 @@ pub const Spinlock = struct {
     pub const atomics = init(30);
     pub const mutexes = init(31);
 
-    lock_reg: *volatile u32,
+    lock_reg: *volatile Register,
 
-    const spinlock_base: usize = @intFromPtr(&SIO.SPINLOCK0.raw);
+    // RP2040 §2.3.1.3 and RP2350 §3.1.4: each lock occupies one word.
+    const Register = @TypeOf(SIO.SPINLOCK0);
+    const registers: *volatile [32]Register = @ptrCast(&SIO.SPINLOCK0);
 
     /// Returns an initialized Spinlock struct.
     /// Parameters:
@@ -171,18 +307,18 @@ pub const Spinlock = struct {
     ///
     /// Note: Spinlocks 26 through 31 are reserved for use by microzig.
     pub fn init(lock_num: u5) Spinlock {
-        return .{ .lock_reg = @ptrFromInt(spinlock_base + 4 * @as(usize, @intCast(lock_num))) };
+        return .{ .lock_reg = &registers[lock_num] };
     }
 
     /// Returns the index of the spinlock.
     pub fn number(self: Spinlock) u5 {
-        return @intCast((@intFromPtr(self.lock_reg) - spinlock_base) / 4);
+        return @intCast((@intFromPtr(self.lock_reg) - @intFromPtr(registers)) / @sizeOf(Register));
     }
 
     /// Try to lock the spinlock. If the spinlock is already locked, returns false
     /// otherwise locks the spinlock and returns true.
     pub inline fn try_lock(self: Spinlock) bool {
-        return self.lock_reg.* != 0;
+        return self.lock_reg.read().SPINLOCK0 != 0;
     }
 
     /// Lock the spinlock. If the spinlock is already locked, busy wait until
@@ -198,7 +334,7 @@ pub const Spinlock = struct {
 
     /// Unlock the spinlock
     pub fn unlock(self: Spinlock) void {
-        self.lock_reg.* = 0;
+        self.lock_reg.write_raw(0);
     }
 
     /// Returns bitmap of currently locked spinlocks
@@ -219,3 +355,9 @@ pub const Spinlock = struct {
         critical_section.leave();
     }
 };
+
+test "default core 1 stack fits the RP2040 MPU guard and worker frames" {
+    const guard_bytes = 256;
+    try std.testing.expect(@intFromPtr(&core1_stack) % guard_bytes == 0);
+    try std.testing.expect(@sizeOf(@TypeOf(core1_stack)) - guard_bytes >= 512);
+}

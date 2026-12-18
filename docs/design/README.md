@@ -98,3 +98,5 @@ Sections, in order (leave out a section that does not apply; never leave a headi
 | [ESP32-P4 bring-up](esp32-p4.md) | P4 core 0, revisions, clocks, cache, LDO, Function-EV-Board, interface changes for SD and Ethernet (design) |
 | [ESP32-P4 SD card](esp32-p4-sd-card.md) | SD/MMC host as the second `SD_Host`, cache rules, data-arming and alignment changes (design) |
 | [ESP32-P4 Ethernet](esp32-p4-ethernet.md) | EMAC and IP101GRI as the second Ethernet `Link`, portable clause 22 PHY, RX checksum offload (design) |
+| [ESP32-S31 bring-up](esp32-s31.md) | phase-1 target, HP_SYS_CLKRST clocks and regulator step, TRNG, USJ and board (design) |
+| [RP2xxx sleep, dormant and POWMAN low power](rp2xxx-low-power.md) | RP2040/RP2350 sleep and dormant entry, clock restore, wake sources, POWMAN P1 restart and wake reason (design) |
