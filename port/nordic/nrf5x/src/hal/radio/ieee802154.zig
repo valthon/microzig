@@ -18835,3 +18835,419 @@ test "enhanced driver: operations preserve a Receive accepted behind a poll" {
     }
     try std.testing.expect(!failed);
 }
+
+const receive_contract = @import("receive_contract");
+
+const ReceiveContractFixture = struct {
+    controller: Radio,
+    iface: Interface,
+    idle_enabled: bool = false,
+    staged: ?Interface.TxRequest = null,
+    staged_sleep: bool = false,
+    const a = 25;
+    const b = 18;
+    const c = 24;
+
+    pub fn init(self: *ReceiveContractFixture) !void {
+        self.idle_enabled = false;
+        self.staged = null;
+        self.staged_sleep = false;
+        self.iface = try timed_fixture_begin(&self.controller);
+    }
+
+    pub fn deinit(_: *ReceiveContractFixture) void {
+        owner = null;
+    }
+
+    pub fn step(self: *ReceiveContractFixture, action: receive_contract.Step) !receive_contract.Observation {
+        const controller = &self.controller;
+        const iface = self.iface;
+        var event: receive_contract.Event = .none;
+        switch (action) {
+            .receive_a, .receive_b, .receive_c => {
+                try Radio.receive_after_exchange(iface.ptr, switch (action) {
+                    .receive_a => a,
+                    .receive_b => b,
+                    .receive_c => c,
+                    else => unreachable,
+                });
+                try iface.set_rx_on_when_idle(self.idle_enabled);
+                event = .ok;
+            },
+            .policy_on, .policy_off => {
+                if (self.idle_enabled != (action == .policy_on)) {
+                    self.idle_enabled = action == .policy_on;
+                    try iface.set_rx_on_when_idle(self.idle_enabled);
+                }
+                event = .ok;
+            },
+            .sleep => {
+                self.staged_sleep = self.staged != null;
+                try Radio.sleep_after_receive(iface.ptr, true);
+                event = .ok;
+            },
+            .enable => {
+                try iface.enable();
+                // SubMac::Enable follows enable with a platform Sleep.
+                try Radio.sleep_after_receive(iface.ptr, true);
+                event = .ok;
+            },
+            .disable => {
+                const starts = microzig.fx.tx_starts;
+                try iface.disable();
+                self.staged = null;
+                self.staged_sleep = false;
+                _ = timed_fixture_radio();
+                try std.testing.expectEqual(starts, microzig.fx.tx_starts);
+                event = .ok;
+            },
+            .receive_at => {
+                try iface.receive_at(a, iface.now_us() + 20_000, 15_000);
+                event = .ok;
+            },
+            .window_start, .window_end => {
+                microzig.Fixture.advance(timer.CC[deadline_cc].raw);
+                _ = service_test_timer();
+            },
+            .scan => {
+                try iface.energy_scan(b, 128);
+                try complete_test_operation(iface, .ed);
+                event = .scan_done;
+            },
+            .open_poll => {
+                controller.poll_response = .{ .channel = a, .end_deadline = Radio.counter_now() +% 20_000 };
+                if (controller.phase == .off) controller.begin_disabled(.rx) else controller.transition(.rx);
+            },
+            .retire_poll => {
+                microzig.Fixture.advance(controller.poll_response.?.end_deadline);
+                _ = service_test_timer();
+            },
+            .frame, .bad_crc, .filtered => {
+                if (iface.state() != .receive) return error.NotListening;
+                microzig.Fixture.dispatch_ready_rx();
+                var bytes = test_unicast;
+                if (action == .filtered) bytes[5] = 4;
+                test_frame(controller, &bytes);
+                if (action == .bad_crc) radio.CRCSTATUS.write(.{ .CRCSTATUS = .CRCError });
+                microzig.Fixture.raise(&radio.EVENTS_ADDRESS);
+                microzig.Fixture.advance(Radio.counter_now() +% 400);
+                microzig.Fixture.raise(&radio.EVENTS_END);
+                _ = timed_fixture_radio();
+            },
+            .fault => try self.fault(false, false),
+            .sleep_poll_tx => try check_sleep_during_poll(iface, controller),
+            .fault_retune_enable => {
+                // This fixture tests the HAL after the caller has chosen the
+                // newer intent. See "USB fault recovery keeps a streaming
+                // retune followed by an idle RX enable" in rcp_tests.zig for
+                // two actual Spinel writes before the adapter drains a fault.
+                try self.fault(false, true);
+                try Radio.receive_after_exchange(iface.ptr, b);
+                self.idle_enabled = true;
+                try iface.set_rx_on_when_idle(true);
+                event = .ok;
+            },
+            .stage_tx => try self.stage(&test_unicast),
+            .reject_tx => {
+                var request = self.staged orelse return error.MissingStagedTx;
+                self.staged = null;
+                self.staged_sleep = false;
+                request.channel = 5;
+                try std.testing.expectError(error.InvalidArgument, iface.transmit(&request));
+                event = .rejected;
+            },
+            .retry_no_ack, .retry_ack_fault => {
+                try self.transmit(action);
+                // The portable HAL reports one attempt. This Receive and the
+                // next submission are the OpenThread calls after a NO_ACK.
+                while (iface.poll()) |result| {
+                    if (result == .tx_done) event = tx_event(result.tx_done.status);
+                }
+                try std.testing.expectEqual(receive_contract.Event.no_ack, event);
+                event = .none;
+                try Radio.receive_after_exchange(iface.ptr, b);
+                try iface.set_rx_on_when_idle(true);
+                try self.stage(&test_ack_request);
+            },
+            .admit_tx, .resume_retry, .tx_sent, .tx_acked, .tx_no_ack, .tx_cca_fail, .tx_miss, .tx_fault, .tx_ack_fault, .tx_alt_sent, .tx_alt_miss, .tx_alt_fault => try self.transmit(action),
+        }
+        _ = timed_fixture_radio();
+        _ = timed_fixture_radio();
+        if (self.staged == null) while (iface.poll()) |result| switch (result) {
+            .rx => event = .frame,
+            .tx_done => |done| event = tx_event(done.status),
+            else => {},
+        };
+        if (self.idle_enabled and (action == .tx_alt_sent or action == .tx_alt_miss or action == .tx_alt_fault)) {
+            // SubMac issues this explicit Receive after the final TxDone.
+            try Radio.receive_after_exchange(iface.ptr, c);
+            try iface.set_rx_on_when_idle(true);
+            _ = timed_fixture_radio();
+        }
+        return .{
+            .event = event,
+            .listening = if (iface.state() == .receive) switch (radio.FREQUENCY.read().FREQUENCY) {
+                channel_frequency(a) => .a,
+                channel_frequency(b) => .b,
+                channel_frequency(c) => .c,
+                else => return error.UnexpectedChannel,
+            } else null,
+        };
+    }
+
+    fn tx_event(status: Interface.TxStatus) receive_contract.Event {
+        return switch (status) {
+            .sent => .sent,
+            .acked => .acked,
+            .no_ack => .no_ack,
+            .channel_access_failure => .cca_fail,
+            .missed => .missed,
+            .failed, .aborted => .aborted,
+        };
+    }
+
+    fn stage(self: *ReceiveContractFixture, bytes: []const u8) !void {
+        // Use real queue backpressure to refuse admission. The caller retains
+        // the request while its transmit completion slots are unavailable.
+        const request: Interface.TxRequest = .{
+            .bytes = bytes,
+            .channel = b,
+            .csma_ca = false,
+            .max_frame_retries = 0,
+        };
+        for (0..event_capacity - 1) |_| self.controller.enqueue(.{ .rx_error = .aborted });
+        const starts = microzig.fx.tx_starts;
+        try std.testing.expectError(error.Busy, self.iface.transmit(&request));
+        try std.testing.expectEqual(starts, microzig.fx.tx_starts);
+        self.staged = request;
+    }
+
+    fn fault(self: *ReceiveContractFixture, during_tx: bool, newer_receive: bool) !void {
+        self.controller.enter_fault(.unexpected_disabled);
+        try self.iface.enable();
+        if (try Radio.recover_fault_receive(self.iface.ptr, !newer_receive) != null) {
+            try self.iface.set_rx_on_when_idle(self.idle_enabled);
+        } else if (self.idle_enabled and during_tx and !newer_receive) {
+            try Radio.receive_after_exchange(self.iface.ptr, b);
+            try self.iface.set_rx_on_when_idle(true);
+        }
+    }
+
+    fn transmit(self: *ReceiveContractFixture, action: receive_contract.Step) !void {
+        const iface = self.iface;
+        const controller = &self.controller;
+        const ack_requested = switch (action) {
+            .tx_acked, .tx_no_ack, .tx_ack_fault, .tx_alt_fault, .retry_no_ack, .retry_ack_fault, .resume_retry => true,
+            else => false,
+        };
+        const starts = microzig.fx.tx_starts;
+        var request: Interface.TxRequest = .{
+            .bytes = if (ack_requested) &test_ack_request else &test_unicast,
+            .channel = b,
+            .csma_ca = action == .tx_cca_fail,
+            .max_csma_backoffs = 0,
+            .max_frame_retries = 0,
+            .tx_at_us = if (action == .tx_miss or action == .tx_alt_miss) iface.now_us() else null,
+        };
+        if (action == .admit_tx or action == .resume_retry) {
+            request = self.staged orelse return error.MissingStagedTx;
+            self.staged = null;
+            while (iface.poll()) |result| try std.testing.expect(result == .rx_error);
+        }
+        request.receive_after = self.idle_enabled and !self.staged_sleep;
+        self.staged_sleep = false;
+        try Radio.transmit_with_poll_response(iface.ptr, &request, true);
+        switch (action) {
+            .tx_fault => return self.fault(true, false),
+            .tx_miss, .tx_alt_miss => return,
+            .tx_cca_fail => {
+                if (controller.backoff_tick) |tick| {
+                    microzig.Fixture.advance(tick);
+                    _ = service_test_timer();
+                }
+                microzig.Fixture.dispatch_ready_rx();
+                microzig.Fixture.raise(&radio.EVENTS_CCABUSY);
+                _ = timed_fixture_radio();
+                return;
+            },
+            else => {},
+        }
+        microzig.Fixture.raise(&radio.EVENTS_TXREADY);
+        if (!timed_fixture_radio()) return error.TxDidNotStart;
+        try std.testing.expectEqual(starts + 1, microzig.fx.tx_starts);
+        microzig.Fixture.advance(Radio.counter_now() +% 1000);
+        microzig.Fixture.raise(&radio.EVENTS_PHYEND);
+        if (!timed_fixture_radio()) return error.TxDidNotEnd;
+        if (action == .tx_acked) {
+            microzig.Fixture.dispatch_ready_rx();
+            test_frame(controller, &.{ 2, 0, test_ack_request[2] });
+            microzig.Fixture.advance(Radio.counter_now() +% 100);
+            microzig.Fixture.raise(&radio.EVENTS_ADDRESS);
+            _ = timed_fixture_radio();
+            microzig.Fixture.advance(Radio.counter_now() +% 100);
+            microzig.Fixture.raise(&radio.EVENTS_END);
+            _ = timed_fixture_radio();
+        } else if (ack_requested) {
+            try std.testing.expectEqual(Phase.ack_rx, controller.phase);
+            switch (action) {
+                .tx_ack_fault, .tx_alt_fault, .retry_ack_fault => try self.fault(true, action != .tx_ack_fault and self.idle_enabled),
+                else => {
+                    microzig.Fixture.advance(timer.CC[deadline_cc].raw);
+                    _ = service_test_timer();
+                },
+            }
+        }
+    }
+};
+
+test "enhanced driver: Nordic fixture follows bounded receive contract traces" {
+    if (!enhanced or coex_enabled) return error.SkipZigTest;
+    try receive_contract.check(ReceiveContractFixture);
+}
+
+test "enhanced driver: native Receive replaces a poll renewal with the latest channel" {
+    if (!enhanced or coex_enabled) return error.SkipZigTest;
+    try check_native_poll_receive();
+}
+
+test "enhanced coex: native Receive replaces a poll renewal while waiting for a slot" {
+    if (!enhanced or !coex_enabled) return error.SkipZigTest;
+    try check_native_poll_receive();
+}
+
+fn check_native_poll_receive() !void {
+    var fixture: ReceiveContractFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const iface = fixture.iface;
+    const controller = &fixture.controller;
+    try iface.receive(ReceiveContractFixture.b);
+    if (coex_enabled) {
+        // The poll outlives a slot and resumes when the next slot is granted.
+        try std.testing.expect(!controller.coexistence().armed);
+        controller.poll_response = .{ .channel = ReceiveContractFixture.a, .end_deadline = Radio.counter_now() +% 20_000 };
+    } else _ = try fixture.step(.open_poll);
+    try iface.receive(ReceiveContractFixture.a);
+    try std.testing.expectEqual(@as(?u8, ReceiveContractFixture.a), controller.receive_intent.after_poll);
+    try iface.receive(ReceiveContractFixture.b);
+    try std.testing.expectEqual(null, controller.poll_response);
+    try std.testing.expectEqual(null, controller.receive_intent.after_poll);
+    try std.testing.expectEqual(@as(u8, ReceiveContractFixture.b), controller.receive_intent.channel);
+    if (!coex_enabled) {
+        _ = timed_fixture_radio();
+        try std.testing.expectEqual(channel_frequency(ReceiveContractFixture.b), radio.FREQUENCY.read().FREQUENCY);
+        try fixture.fault(false, false);
+        try std.testing.expectEqual(channel_frequency(ReceiveContractFixture.b), radio.FREQUENCY.read().FREQUENCY);
+    }
+}
+
+fn check_sleep_during_poll(iface: Interface, controller: *Radio) !void {
+    try iface.transmit(&.{ .bytes = &test_data_request, .channel = 25, .csma_ca = false, .max_frame_retries = 0 });
+    if (coex_enabled and !controller.coexistence().armed) fake_start_slot();
+    microzig.Fixture.raise(&radio.EVENTS_TXREADY);
+    try std.testing.expect(timed_fixture_radio());
+    try std.testing.expectEqual(Phase.tx, controller.phase);
+    try Radio.sleep_after_receive(iface.ptr, true);
+    microzig.Fixture.advance(Radio.counter_now() +% 600);
+    microzig.Fixture.raise(&radio.EVENTS_PHYEND);
+    try std.testing.expect(timed_fixture_radio());
+    try std.testing.expectEqual(Phase.ack_rx, controller.phase);
+    microzig.Fixture.dispatch_ready_rx();
+    test_frame(controller, &.{ 0x12, 0, 1 });
+    microzig.Fixture.advance(Radio.counter_now() +% 100);
+    microzig.Fixture.raise(&radio.EVENTS_ADDRESS);
+    _ = timed_fixture_radio();
+    microzig.Fixture.advance(Radio.counter_now() +% 120);
+    const rx_arms = microzig.fx.rx_enables;
+    const tx_starts = microzig.fx.tx_starts;
+    microzig.Fixture.raise(&radio.EVENTS_END);
+    try std.testing.expect(timed_fixture_radio());
+    _ = timed_fixture_radio();
+    if (controller.phase == .rx) {
+        // Offer a response before any foreground completion handling.
+        microzig.Fixture.dispatch_ready_rx();
+        test_frame(controller, &test_ack_request);
+        microzig.Fixture.raise(&radio.EVENTS_ADDRESS);
+        microzig.Fixture.advance(Radio.counter_now() +% 400);
+        microzig.Fixture.raise(&radio.EVENTS_END);
+        _ = timed_fixture_radio();
+    }
+    try std.testing.expectEqual(rx_arms, microzig.fx.rx_enables);
+    try std.testing.expectEqual(tx_starts, microzig.fx.tx_starts);
+    try std.testing.expectEqual(null, controller.poll_response);
+}
+
+fn check_sleep_during_poll_terminal() !void {
+    var controller: Radio = undefined;
+    defer owner = null;
+    const iface = try timed_fixture_begin(&controller);
+    try check_sleep_during_poll(iface, &controller);
+    try std.testing.expect(iface.poll().? == .tx_started);
+    try std.testing.expectEqual(Interface.TxStatus.acked, iface.poll().?.tx_done.status);
+    try std.testing.expectEqual(null, iface.poll());
+}
+
+test "enhanced driver: sleep during poll prevents response RX after sender ACK" {
+    if (!enhanced or coex_enabled) return error.SkipZigTest;
+    try check_sleep_during_poll_terminal();
+}
+
+test "enhanced coex: sleep during poll prevents response RX after sender ACK" {
+    if (!enhanced or !coex_enabled) return error.SkipZigTest;
+    try check_sleep_during_poll_terminal();
+}
+
+test "enhanced coex: a retired poll between grants releases the RX continuation" {
+    if (!enhanced or !coex_enabled) return error.SkipZigTest;
+    var failures: usize = 0;
+    for ([_]enum { sleep, policy }{ .sleep, .policy }) |action| {
+        check_retired_poll_between_grants(action == .sleep) catch |err| {
+            std.debug.print("retiring poll after {s}: {s}\n", .{ @tagName(action), @errorName(err) });
+            failures += 1;
+        };
+    }
+    try std.testing.expectEqual(@as(usize, 0), failures);
+}
+
+fn check_retired_poll_between_grants(sleep: bool) !void {
+    var controller: Radio = undefined;
+    defer owner = null;
+    const iface = try timed_fixture_begin(&controller);
+    try iface.transmit(&.{ .bytes = &test_data_request, .channel = 25, .csma_ca = false, .max_frame_retries = 0 });
+    fake_start_slot();
+    microzig.Fixture.raise(&radio.EVENTS_TXREADY);
+    try std.testing.expect(timed_fixture_radio());
+    microzig.Fixture.advance(Radio.counter_now() +% 600);
+    microzig.Fixture.raise(&radio.EVENTS_PHYEND);
+    try std.testing.expect(timed_fixture_radio());
+    microzig.Fixture.dispatch_ready_rx();
+    test_frame(&controller, &.{ 0x12, 0, 1 });
+    microzig.Fixture.advance(Radio.counter_now() +% 100);
+    microzig.Fixture.raise(&radio.EVENTS_ADDRESS);
+    _ = timed_fixture_radio();
+    microzig.Fixture.advance(Radio.counter_now() +% 120);
+    microzig.Fixture.raise(&radio.EVENTS_END);
+    try std.testing.expect(timed_fixture_radio());
+    _ = timed_fixture_radio();
+    const response = controller.poll_response orelse return error.MissingPollWindow;
+    try std.testing.expectEqual(sdc.MPSL_TIMESLOT_SIGNAL_ACTION_END, fake_end_slot());
+    try std.testing.expect(!controller.coexistence().armed);
+    try std.testing.expectEqual(Interface.State.receive, iface.state());
+    if (sleep) {
+        try Radio.sleep_after_receive(iface.ptr, true);
+        try std.testing.expect(!controller.coexistence().wanted);
+    } else {
+        try iface.set_rx_on_when_idle(true);
+        try iface.set_rx_on_when_idle(false);
+        try std.testing.expectEqual(Interface.State.receive, iface.state());
+        microzig.Fixture.advance(response.end_deadline);
+    }
+    try std.testing.expectEqual(Interface.State.sleep, iface.state());
+    try std.testing.expectEqual(null, controller.poll_response);
+    try std.testing.expectEqual(Phase.off, controller.coexistence().continuation);
+    try std.testing.expect(!controller.coexistence().wanted);
+    const requests = sdc.fake.request_calls;
+    _ = sdc.signal(sdc.MPSL_TIMESLOT_SIGNAL_SESSION_IDLE);
+    coex_service();
+    try std.testing.expectEqual(requests, sdc.fake.request_calls);
+}

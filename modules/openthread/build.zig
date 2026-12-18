@@ -123,6 +123,7 @@ pub fn build(b: *std.Build) void {
     rcp.addCSourceFile(.{ .file = b.path("test/rcp_hdlc.cpp"), .flags = cxx_flags });
     const host_microzig = add_test_microzig(b, rcp, b.graph.host, optimize);
     rcp_tests.root_module.addImport("openthread", rcp);
+    rcp_tests.root_module.addAnonymousImport("receive_contract", .{ .root_source_file = b.path("test/receive_contract.zig") });
     rcp_tests.root_module.addImport("microzig", host_microzig);
     test_step.dependOn(&b.addRunArtifact(rcp_tests).step);
 

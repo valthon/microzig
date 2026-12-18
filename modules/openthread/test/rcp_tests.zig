@@ -1826,3 +1826,272 @@ test "bootloader hook drains earlier replies and acknowledges tagged resets befo
     try check_bootloader_ordering(0); // SpinelDriver::SendReset uses TID zero.
     try check_bootloader_ordering(2);
 }
+
+const contract = @import("receive_contract");
+
+const ContractFixture = struct {
+    medium: sim.Medium,
+    script: Script,
+    rcp: Rcp,
+    device: *sim.SimRadio,
+    peer: sim.Radio,
+    window_start: u64 = 0,
+
+    pub fn init(self: *ContractFixture) !void {
+        self.medium = sim.Medium.init(std.testing.allocator, 51);
+        errdefer self.medium.deinit();
+        self.script = .{};
+        self.window_start = 0;
+        self.device = try init_rcp(&self.rcp, &self.medium, &self.script, true);
+        errdefer self.rcp.deinit();
+        self.peer = try peer_radio(&self.medium, 2);
+        set_address(&self.rcp, &self.script, 2, false);
+        command(&self.rcp, &self.script, &.{ 0x81, 3, 0x3b, 0 });
+    }
+
+    pub fn deinit(self: *ContractFixture) void {
+        self.rcp.deinit();
+        self.medium.deinit();
+    }
+
+    pub fn step(self: *ContractFixture, action: contract.Step) !contract.Observation {
+        self.script.len = 0;
+        switch (action) {
+            .receive_a, .receive_b, .receive_c => {
+                const target: u8 = switch (action) {
+                    .receive_a => channel,
+                    .receive_b => channel + 1,
+                    .receive_c => channel + 2,
+                    else => unreachable,
+                };
+                command(&self.rcp, &self.script, &.{ 0x81, 3, 0x21, target });
+                if (!contains_frame(self.script.output[0..self.script.len], &.{ 0x81, 6, 0x21, target })) return error.ChannelRejected;
+                command(&self.rcp, &self.script, &.{ 0x81, 3, 0x37, 1 });
+            },
+            .policy_on, .policy_off => command(&self.rcp, &self.script, &.{ 0x81, 3, 0x3b, @intFromBool(action == .policy_on) }),
+            .sleep => command(&self.rcp, &self.script, &.{ 0x81, 3, 0x37, 0 }),
+            .enable, .disable => {
+                command(&self.rcp, &self.script, &.{ 0x81, 3, 0x20, @intFromBool(action == .enable) });
+                if (action == .disable) {
+                    const attempts = self.medium.frames().len;
+                    self.device.hold_tx_admission = false;
+                    self.medium.advance(15_000);
+                    self.rcp.process();
+                    try equal(attempts, self.medium.frames().len);
+                }
+            },
+            .receive_at => {
+                self.window_start = self.medium.now_us + 20_000;
+                schedule_window(&self.rcp, &self.script, self.device.radio().now_us());
+            },
+            .window_start => self.medium.run_until(self.window_start),
+            .window_end => self.medium.run_until(self.window_start + 15_000),
+            .scan => {
+                command(&self.rcp, &self.script, &.{ 0x81, 3, 0x31, channel + 1 });
+                command(&self.rcp, &self.script, &.{ 0x81, 3, 0x32, 2, 0 });
+                command(&self.rcp, &self.script, &.{ 0x81, 3, 0x30, 2 });
+                self.medium.advance(2500);
+            },
+            // Seed the outcome of a verified sender ACK with frame pending.
+            // The separate data-poll tests exercise obtaining that ACK on air.
+            .open_poll => self.device.response = .{ .channel = channel, .start = self.medium.now_us, .end = self.medium.now_us + 20_000 },
+            .retire_poll => self.medium.run_until(self.device.response.?.end),
+            .fault => self.device.inject_fault(.unexpected_disabled),
+            .sleep_poll_tx => try self.sleep_during_poll(false),
+            .fault_retune_enable => {
+                self.device.inject_fault(.unexpected_disabled);
+                retune_and_enable_idle_rx(&self.rcp, &self.script);
+                const output = self.script.output[0..self.script.len];
+                try expect(contains_frame(output, &.{ 0x82, 6, 0x21, channel + 1 }));
+                try expect(contains_frame(output, &.{ 0x83, 6, 0, 0 }));
+            },
+            .frame, .bad_crc, .filtered => {
+                const target = self.listening_channel() orelse return error.NotListening;
+                var bytes = data;
+                bytes[0] &= ~@as(u8, 0x20); // Keep the injected frame independent of sender ACK timing.
+                if (action == .filtered) bytes[5] = 5;
+                if (action == .bad_crc) self.medium.corrupt_next_fcs(1, any_frame, null);
+                try self.peer.transmit(&.{ .bytes = &bytes, .channel = target, .csma_ca = false });
+                self.medium.advance(1400);
+                while (self.peer.poll() != null) {}
+            },
+            .stage_tx => {
+                self.device.hold_tx_admission = true;
+                self.send(.tx_sent);
+                try equal(.tx_staged, self.rcp.adapter.phase);
+            },
+            .admit_tx, .resume_retry => {
+                self.device.hold_tx_admission = false;
+                if (action == .resume_retry) self.medium.advance(4000);
+                const attempts = self.medium.frames().len;
+                self.rcp.process();
+                self.medium.advance(6000);
+                try equal(attempts + 1, self.medium.frames().len);
+            },
+            .reject_tx => {
+                self.device.hold_tx_admission = false;
+                self.device.reject_tx_admission = true;
+                self.rcp.process();
+                self.device.reject_tx_admission = false;
+            },
+            .retry_no_ack, .retry_ack_fault => {
+                self.send(action);
+                self.medium.advance(600);
+                try equal(.waiting_ack, (self.device.tx orelse return error.MissingAttempt).phase);
+                self.device.hold_tx_admission = true;
+                if (action == .retry_ack_fault)
+                    self.device.inject_fault(.unexpected_disabled)
+                else
+                    self.medium.advance(2400);
+            },
+            .tx_sent, .tx_acked, .tx_no_ack, .tx_cca_fail, .tx_miss, .tx_fault, .tx_ack_fault, .tx_alt_sent, .tx_alt_miss, .tx_alt_fault => {
+                if (action == .tx_acked) try self.peer.receive(channel + 1);
+                if (action == .tx_cca_fail) {
+                    var carrier = data ++ @as([105]u8, @splat(0));
+                    carrier[0] &= ~@as(u8, 0x20);
+                    carrier[5] = 5;
+                    try self.peer.transmit(&.{ .bytes = &carrier, .channel = channel + 1, .csma_ca = false });
+                    self.medium.advance(1);
+                }
+                self.send(action);
+                switch (action) {
+                    .tx_fault => self.device.inject_fault(.unexpected_disabled),
+                    .tx_ack_fault, .tx_alt_fault => {
+                        self.medium.advance(600);
+                        try equal(.waiting_ack, (self.device.tx orelse return error.MissingAttempt).phase);
+                        self.device.inject_fault(.unexpected_disabled);
+                    },
+                    else => self.medium.advance(7000),
+                }
+                if (action == .tx_acked) try self.peer.sleep();
+                while (self.peer.poll() != null) {}
+            },
+        }
+        self.rcp.process();
+        self.rcp.process();
+
+        var event: contract.Event = if (action == .fault_retune_enable) .ok else .none;
+        var reader: WireReader = .{ .wire = self.script.output[0..self.script.len] };
+        while (try reader.next()) |frame| {
+            if (frame.len >= 5 and std.mem.eql(u8, frame[0..3], &.{ 0x80, 6, 0x71 }) and
+                (frame[3] != 0 or frame[4] != 0)) event = .frame;
+            if (frame.len >= 4 and std.mem.eql(u8, frame[0..3], &.{ 0x81, 6, 0 }) and frame[3] != 0)
+                return error.PropertyRejected;
+            if (frame.len >= 3 and frame[0] == 0x81 and frame[1] == 6) event = .ok;
+            if (frame.len > 3 and std.mem.eql(u8, frame[0..3], &.{ 0x80, 6, 0x39 })) event = .scan_done;
+            if (frame.len >= 6 and std.mem.eql(u8, frame[0..3], &.{ 0x82, 6, 0 })) {
+                event = switch (frame[3]) {
+                    0 => if (frame.len > 7 and frame[6] != 0) .acked else .sent,
+                    17 => .no_ack,
+                    18 => if (action == .reject_tx) .rejected else .cca_fail,
+                    // Spinel wraps the native abort value used for a fault or a timed miss.
+                    0x8b => switch (action) {
+                        .tx_miss, .tx_alt_miss => .missed,
+                        .reject_tx => .rejected,
+                        else => .aborted,
+                    },
+                    else => return error.UnexpectedTxStatus,
+                };
+            }
+        }
+        if (action == .retry_no_ack or action == .retry_ack_fault) {
+            try equal(null, self.device.tx);
+            try expect(self.rcp.adapter.phase == .tx_staged or self.rcp.owner.alarms[1] != null);
+        }
+        const actual = self.listening_channel();
+        return .{
+            .event = event,
+            .listening = if (actual) |value| switch (value) {
+                channel => .a,
+                channel + 1 => .b,
+                channel + 2 => .c,
+                else => return error.UnexpectedChannel,
+            } else null,
+        };
+    }
+
+    fn sleep_during_poll(self: *ContractFixture, staged: bool) !void {
+        const prior = self.medium.frames().len;
+        // The poll fixture uses sender 1 and peer 2.
+        command(&self.rcp, &self.script, &.{ 0x81, 3, 0x35, 1, 0 });
+        try self.peer.receive(channel);
+        self.device.hold_tx_admission = staged;
+        queue_tx(&self.rcp, &self.script, &poll_frame, 0);
+        if (staged) {
+            try equal(.tx_staged, self.rcp.adapter.phase);
+        } else try equal(.transmit, self.device.radio().state());
+        command(&self.rcp, &self.script, &.{ 0x81, 3, 0x37, 0 });
+        try expect(contains_frame(self.script.output[0..self.script.len], &.{ 0x81, 6, 0x37, 0 }));
+        self.device.hold_tx_admission = false;
+        self.rcp.process();
+        self.medium.advance(1600);
+        try equal(prior + 2, self.medium.frames().len);
+        try expect(self.medium.frames()[prior + 1].bytes()[0] & 0x10 != 0);
+        while (self.peer.poll() != null) {}
+        var reply = data;
+        reply[5] = 1;
+        reply[7] = 2;
+        try self.peer.transmit(&.{ .bytes = &reply, .channel = channel, .csma_ca = false, .max_frame_retries = 0 });
+        self.medium.advance(2400);
+        try equal(prior + 3, self.medium.frames().len);
+        try equal(null, self.device.response);
+        while (self.peer.poll() != null) {}
+        try self.peer.sleep();
+        self.rcp.process();
+        command(&self.rcp, &self.script, &.{ 0x84, 3, 0x35, 2, 0 });
+    }
+
+    fn listening_channel(self: *const ContractFixture) ?u8 {
+        return self.device.tuned_channel();
+    }
+
+    fn send(self: *ContractFixture, action: contract.Step) void {
+        const ack_requested = switch (action) {
+            .tx_acked, .tx_no_ack, .tx_ack_fault, .tx_alt_fault, .retry_no_ack, .retry_ack_fault => true,
+            else => false,
+        };
+        const retries: u8 = switch (action) {
+            .retry_no_ack, .retry_ack_fault => 1,
+            else => 0,
+        };
+        const post_tx_channel: u8 = switch (action) {
+            .tx_alt_sent, .tx_alt_miss, .tx_alt_fault => channel + 2,
+            else => channel + 1,
+        };
+        var request = [_]u8{ 0x82, 3, 0x71, data.len + 2, 0 } ++ data ++
+            [_]u8{ 0, 0, channel + 1, 0, retries, @intFromBool(action == .tx_cca_fail), 0, 0, 0 } ++
+            @as([8]u8, @splat(0)) ++ [_]u8{post_tx_channel};
+        if (!ack_requested) request[5] &= ~@as(u8, 0x20);
+        if (action == .tx_miss or action == .tx_alt_miss)
+            std.mem.writeInt(u32, request[request.len - 5 ..][0..4], @truncate(self.device.radio().now_us()), .little);
+        command(&self.rcp, &self.script, &request);
+    }
+
+    fn any_frame(_: ?*anyopaque, _: *const sim.AirFrame) bool {
+        return true;
+    }
+};
+
+const init_rcp = init;
+
+test "RCP simulator follows bounded receive contract traces" {
+    try contract.check(ContractFixture);
+}
+
+test "raw sleep before the Frame Pending ACK prevents a peer response before foreground runs" {
+    var fixture: ContractFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const result = try fixture.step(.sleep_poll_tx);
+    try equal(contract.Event.acked, result.event);
+    try equal(null, result.listening);
+}
+
+test "raw sleep while a poll is staged suppresses the window at TX admission" {
+    var fixture: ContractFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    try fixture.sleep_during_poll(true);
+    try equal(null, fixture.listening_channel());
+    try expect(contains_frame(fixture.script.output[0..fixture.script.len], &.{ 0x81, 6, 0x37, 0 }));
+}

@@ -583,6 +583,10 @@ fn add_radio_tests(b: *std.Build, test_step: *std.Build.Step, optimize: std.buil
     }
     generate.addFileArg2(nrfx.path("bsp/stable/mdk/nrf52/nrf52840/nrf52840.svd"), .{});
 
+    const receive_contract = b.createModule(.{
+        .root_source_file = b.path("../../../modules/openthread/test/receive_contract.zig"),
+        .target = b.graph.host,
+    });
     const radio_drivers = b.createModule(.{
         .root_source_file = b.path("../../../drivers/src/root.zig"),
         .target = b.graph.host,
@@ -622,16 +626,18 @@ fn add_radio_tests(b: *std.Build, test_step: *std.Build.Step, optimize: std.buil
         core.addImport("registers", fixture_registers);
         fixture_registers.addImport("microzig", core);
         core.addImport("microzig", core);
+        const fixture = b.createModule(.{
+            .root_source_file = b.path("src/hal/radio/ieee802154.zig"),
+            .target = b.graph.host,
+            .optimize = optimize,
+            .imports = &.{
+                .{ .name = "microzig", .module = core },
+                .{ .name = "receive_contract", .module = receive_contract },
+                .{ .name = "nrf_sdc", .module = bindings },
+            },
+        });
         const tests = b.addTest(.{
-            .root_module = b.createModule(.{
-                .root_source_file = b.path("src/hal/radio/ieee802154.zig"),
-                .target = b.graph.host,
-                .optimize = optimize,
-                .imports = &.{
-                    .{ .name = "microzig", .module = core },
-                    .{ .name = "nrf_sdc", .module = bindings },
-                },
-            }),
+            .root_module = fixture,
             .filters = if (coex) &.{ "coex driver:", "enhanced coex:" } else &.{},
         });
         const run = b.addRunArtifact(tests);
