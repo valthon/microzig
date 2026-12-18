@@ -135,6 +135,7 @@ pub fn init_sequence(comptime clock_cfg: clocks.config.Global) void {
 
     // Peripheral clocks should now all be running
     resets.unreset_block_wait(resets.masks.all);
+    @import("hal/low_power_irq.zig").sync_arm_sleep_after_flash_update();
 }
 
 /// Enables dcp on RP2350 arm.
