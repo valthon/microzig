@@ -1,6 +1,8 @@
 //! Host implementation of the adapter's owner seam.
 const c = @import("c");
 
+pub const is_rcp = false;
+
 pub const adapter_from = microzig_radio_test_owner_from;
 pub const frame_counter = microzig_radio_test_owner_frame_counter;
 pub const store = microzig_radio_test_owner_store;

@@ -466,7 +466,9 @@ const Tx = struct {
     timed: bool,
     missed: bool = false,
     receive_after: bool,
+    preserve_pre_air_rx: bool,
     data_poll: bool,
+    allow_poll_response: bool,
     phase: enum { timed, backoff, backoff_exhausted, assess, launch, on_air, waiting_ack } = .backoff,
     due: u64 = 0,
     busy: bool = false,
@@ -484,6 +486,10 @@ const Measurement = struct {
 };
 
 pub const SimRadio = struct {
+    quarantined: bool = false,
+    hold_tx_admission: bool = false,
+    reject_tx_admission: bool = false,
+    hold_scan_admission: bool = false,
     medium: *Medium,
     id: usize,
     lifetime: usize = 0,
@@ -502,9 +508,12 @@ pub const SimRadio = struct {
     idle_rx: bool = true,
     receive_channel: ?u8 = null,
     receive_request: ?u64 = null,
+    fault_receive: ?FaultReceive = null,
+    deferred_receive: ?u8 = null,
     receive_sequence: u64 = 0,
     response: ?Window = null,
     response_renewal: ?u64 = null,
+    promoted_poll_request: ?u64 = null,
     window: ?Window = null,
     next_window: ?Window = null,
     on_air: ?usize = null,
@@ -518,6 +527,9 @@ pub const SimRadio = struct {
     threshold: i8 = -75,
     match_enabled: bool = false,
     sources: [32]?Radio.Address = @splat(null),
+    source_limit_per_kind: usize = 32,
+    fault_on_source_add: bool = false,
+    on_clock_accuracy: ?Radio.Notify = null,
     keys: [3]Key = undefined,
     key_index: u8 = 0,
     csl: ?Radio.Csl = null,
@@ -572,12 +584,32 @@ pub const SimRadio = struct {
         if (was_paused and !paused and self.has_events()) self.wake();
     }
 
+    const FaultReceive = struct { channel: u8, from_poll: bool = false };
+
+    fn receive_for_recovery(self: *const SimRadio) ?FaultReceive {
+        if (self.deferred_receive) |channel| return .{ .channel = channel };
+        if (self.response_renewal != null) return .{ .channel = self.response.?.channel, .from_poll = true };
+        if (self.receive_request != null or self.idle_rx) {
+            if (self.receive_channel) |channel| return .{
+                .channel = channel,
+                .from_poll = self.promoted_poll_request != null and self.promoted_poll_request == self.receive_request,
+            };
+        }
+        return null;
+    }
+
+    pub fn is_quarantined(ptr: *anyopaque) bool {
+        const self: *SimRadio = @ptrCast(@alignCast(ptr));
+        return self.quarantined;
+    }
+
     /// Faults disable the radio and leave saved results and MAC state available.
     pub fn inject_fault(self: *SimRadio, reason: Radio.FaultReason) void {
         const pending = self.has_events();
         if (self.fault) |*fault| {
             fault.count +|= 1;
         } else self.fault = .{ .reason = reason };
+        self.fault_receive = self.receive_for_recovery();
         self.enabled = false;
         self.stop(true);
         if (!pending) self.wake();
@@ -644,7 +676,7 @@ pub const SimRadio = struct {
         return self.owned != null or self.auto_ack != null;
     }
 
-    fn tuned_channel(self: *const SimRadio) ?u8 {
+    pub fn tuned_channel(self: *const SimRadio) ?u8 {
         const rx = self.listening() orelse return null;
         return rx.channel;
     }
@@ -674,6 +706,15 @@ pub const SimRadio = struct {
         self.response_renewal = null;
     }
 
+    fn promote_response(self: *SimRadio) void {
+        if (self.response_renewal) |request| {
+            self.receive_channel = self.response.?.channel;
+            self.receive_request = request;
+            self.promoted_poll_request = request;
+        }
+        self.retire_response();
+    }
+
     fn can_promote_window(self: *const SimRadio) bool {
         return self.owned == null and self.auto_ack == null and
             !(self.tx != null and self.tx.?.phase == .timed);
@@ -682,13 +723,7 @@ pub const SimRadio = struct {
     fn update_windows(self: *SimRadio) void {
         const now = self.medium.now_us;
         if (self.response) |window| {
-            if (now >= window.end) {
-                if (self.response_renewal) |request| {
-                    self.receive_channel = window.channel;
-                    self.receive_request = request;
-                }
-                self.retire_response();
-            }
+            if (now >= window.end) self.promote_response();
         }
         if (self.window) |window| {
             if (now >= window.end) self.window = null;
@@ -720,8 +755,9 @@ pub const SimRadio = struct {
     }
 
     fn consume_receive_request(self: *SimRadio, origin: RxOrigin) void {
-        if (!self.idle_rx and origin == .ordinary and origin.ordinary == self.receive_request)
-            self.receive_request = null;
+        if (origin != .ordinary or origin.ordinary == null or origin.ordinary != self.receive_request) return;
+        if (!self.idle_rx or self.promoted_poll_request == origin.ordinary) self.receive_request = null;
+        self.promoted_poll_request = null;
     }
 
     fn get_key(self: *SimRadio, index: ?u8) ?*Key {
@@ -893,11 +929,16 @@ pub const SimRadio = struct {
         const tx = self.tx.?;
         self.tx = null;
         if (tx.receive_after) {
-            self.retire_response();
-            self.receive_channel = tx.channel;
-            self.receive_request = self.new_receive_request();
+            self.promote_response();
+            const preserve_poll = self.promoted_poll_request != null and self.receive_request == self.promoted_poll_request;
+            const preserve_pre_air = tx.preserve_pre_air_rx and tx.attempts == 0 and self.receive_channel != null and
+                (self.idle_rx or self.receive_request != null);
+            if (!preserve_poll and !preserve_pre_air) {
+                self.receive_channel = tx.channel;
+                self.receive_request = self.new_receive_request();
+            }
             self.idle_rx = true;
-        } else if (status == .acked and !self.idle_rx and tx.data_poll and received_ack.?.packet.storage[0] & 0x10 != 0) {
+        } else if (status == .acked and !self.idle_rx and tx.data_poll and tx.allow_poll_response and received_ack.?.packet.storage[0] & 0x10 != 0) {
             self.response = .{ .channel = tx.channel, .start = self.medium.now_us, .end = self.medium.now_us + poll_window_us };
         }
         var header: Packet = .{};
@@ -972,7 +1013,7 @@ pub const SimRadio = struct {
                     return;
                 }
                 if (tx.missed) return self.finish_tx(.missed, null);
-                self.retire_response();
+                self.promote_response();
                 self.abort_owned();
                 if (tx.csma) self.begin_assessment() else tx.phase = .launch;
             },
@@ -1163,6 +1204,7 @@ pub const SimRadio = struct {
     }
 
     fn stop(self: *SimRadio, cancel_windows: bool) void {
+        self.deferred_receive = null;
         self.abort_owned();
         if (self.on_air) |index| self.medium.interrupt_air(index);
         self.on_air = null;
@@ -1230,6 +1272,68 @@ pub const SimRadio = struct {
         self.stop(false);
     }
 
+    pub fn sleep_after_receive(ptr: *anyopaque, close_poll: bool) Radio.Error!void {
+        const self = from_ptr(ptr);
+        if (!self.enabled) return error.InvalidState;
+        if (self.tx) |*tx| {
+            tx.receive_after = false;
+            if (close_poll) tx.allow_poll_response = false;
+        }
+        self.idle_rx = false;
+        self.receive_request = null;
+        self.deferred_receive = null;
+        self.response_renewal = null;
+        if (close_poll) self.retire_response();
+    }
+
+    pub fn receive_after_exchange(ptr: *anyopaque, channel: u8) Radio.Error!void {
+        const self = from_ptr(ptr);
+        if (!self.enabled) return error.InvalidState;
+        try valid_channel(channel);
+        if (self.tx != null or self.measurement != null) return error.Busy;
+        if (self.response) |window| {
+            if (window.channel == channel) {
+                self.deferred_receive = null;
+                self.response_renewal = self.new_receive_request();
+                return;
+            }
+        }
+        if (self.response == null and (self.rx_busy() or self.tuned_channel() != null) and self.receive_channel == channel) {
+            self.deferred_receive = null;
+            if (!self.idle_rx and self.receive_request == null) {
+                if (self.owned) |*owned| {
+                    if (owned.origin == .ordinary) {
+                        self.receive_request = owned.origin.ordinary orelse self.new_receive_request();
+                        owned.origin.ordinary = self.receive_request;
+                    }
+                }
+            }
+            return;
+        }
+        if (self.rx_busy()) {
+            self.deferred_receive = channel;
+        } else {
+            self.deferred_receive = null;
+            try receive(ptr, channel);
+        }
+    }
+
+    pub fn receive_intent_channel(ptr: *anyopaque) ?u8 {
+        const self = from_ptr(ptr);
+        const intent = if (self.enabled) self.receive_for_recovery() else null;
+        return if (intent) |rx| rx.channel else null;
+    }
+
+    pub fn recover_fault_receive(ptr: *anyopaque, restore: bool) Radio.Error!?u8 {
+        const self = from_ptr(ptr);
+        const saved = self.fault_receive orelse return null;
+        self.fault_receive = null;
+        if (!restore) return null;
+        try receive_after_exchange(ptr, saved.channel);
+        if (saved.from_poll) self.promoted_poll_request = self.receive_request;
+        return saved.channel;
+    }
+
     fn valid_channel(channel: u8) Radio.Error!void {
         if (channel < 11 or channel > 26) return error.InvalidArgument;
     }
@@ -1251,7 +1355,7 @@ pub const SimRadio = struct {
         if (self.owned) |owned| {
             if (self.medium.air.items[owned.index].channel != channel) self.abort_owned();
         }
-        if (self.receive_channel != channel or self.receive_request == null) self.retire_response();
+        self.retire_response();
         self.receive_channel = channel;
         self.receive_request = self.new_receive_request();
     }
@@ -1275,11 +1379,20 @@ pub const SimRadio = struct {
     }
 
     fn transmit(ptr: *anyopaque, request: *const Radio.TxRequest) Radio.Error!void {
+        return submit_transmit(ptr, request, true, false);
+    }
+
+    pub fn transmit_with_poll_response(ptr: *anyopaque, request: *const Radio.TxRequest, allow_poll_response: bool) Radio.Error!void {
+        return submit_transmit(ptr, request, allow_poll_response, true);
+    }
+
+    fn submit_transmit(ptr: *anyopaque, request: *const Radio.TxRequest, allow_poll_response: bool, comptime rcp: bool) Radio.Error!void {
         const self = from_ptr(ptr);
         if (!self.enabled) return error.InvalidState;
         try valid_channel(request.channel);
-        if (self.tx != null or self.unread_tx or self.measurement != null or
+        if (self.hold_tx_admission or self.tx != null or self.unread_tx or self.measurement != null or
             (self.rx_busy() and request.tx_at_us == null)) return error.Busy;
+        if (self.reject_tx_admission) return error.InvalidArgument;
         if (request.bytes.len < 2 or request.bytes.len > Radio.max_frame_len) return error.InvalidFrame;
         if (request.max_frame_retries > max_retries or
             (request.csma_ca and request.tx_at_us == null and request.max_csma_backoffs > max_backoffs))
@@ -1316,6 +1429,8 @@ pub const SimRadio = struct {
             .max_retries = request.max_frame_retries,
             .timed = start != null,
             .receive_after = request.receive_after,
+            .preserve_pre_air_rx = rcp and self.receive_channel != null and (self.idle_rx or self.receive_request != null),
+            .allow_poll_response = allow_poll_response,
             .data_poll = if (header) |parsed| is_data_poll(parsed, request) else false,
             .csl_field = csl_field,
         };
@@ -1329,7 +1444,7 @@ pub const SimRadio = struct {
                 } else self.finish_tx(.missed, null);
             }
         } else {
-            self.retire_response();
+            self.promote_response();
             self.schedule_attempt();
         }
     }
@@ -1369,7 +1484,7 @@ pub const SimRadio = struct {
         const self = from_ptr(ptr);
         if (!self.enabled) return error.InvalidState;
         try valid_channel(channel);
-        if (self.unread_measurement != null) return error.Busy;
+        if (self.hold_scan_admission or self.unread_measurement != null) return error.Busy;
         const samples = (@as(u64, duration_us) + cca_us - 1) / cca_us;
         try self.start_measurement(.{
             .kind = .scan,
@@ -1395,7 +1510,7 @@ pub const SimRadio = struct {
 
     fn start_measurement(self: *SimRadio, measurement: Measurement) Radio.Error!void {
         if (self.rx_busy() or self.tx != null or self.measurement != null) return error.Busy;
-        self.retire_response();
+        self.promote_response();
         self.measurement = measurement;
     }
 
@@ -1414,6 +1529,10 @@ pub const SimRadio = struct {
         if (self.fault) |fault| {
             self.fault = null;
             return .{ .fault = fault };
+        }
+        if (self.deferred_receive) |channel| {
+            if (self.enabled and !self.rx_busy() and self.tx == null and self.measurement == null)
+                receive_after_exchange(ptr, channel) catch unreachable;
         }
         if (self.queued == 0) return null;
         self.polled = self.queue[self.head];
@@ -1524,7 +1643,19 @@ pub const SimRadio = struct {
 
     fn add_src_match(ptr: *anyopaque, address: Radio.Address) Radio.Error!void {
         const self = from_ptr(ptr);
+        if (self.fault_on_source_add) {
+            self.fault_on_source_add = false;
+            self.inject_fault(.unexpected_disabled);
+            return error.Aborted;
+        }
         if (self.matches_source(address)) return;
+        var used: usize = 0;
+        for (self.sources) |entry| {
+            if (entry) |stored| {
+                if (std.meta.activeTag(stored) == std.meta.activeTag(address)) used += 1;
+            }
+        }
+        if (used >= self.source_limit_per_kind) return error.NoSpace;
         for (&self.sources) |*entry| {
             if (entry.* == null) {
                 entry.* = address;
@@ -1593,7 +1724,9 @@ pub const SimRadio = struct {
     }
 
     fn clock_accuracy(ptr: *anyopaque) Radio.ClockAccuracy {
-        return .{ .ppm = @intCast(@abs(from_ptr(ptr).oscillator.ppm)), .uncertainty_10us = 0 };
+        const self = from_ptr(ptr);
+        if (self.on_clock_accuracy) |notify| notify.call(notify.context);
+        return .{ .ppm = @intCast(@abs(self.oscillator.ppm)), .uncertainty_10us = 0 };
     }
 
     fn set_ack_probing(ptr: *anyopaque, peer: Radio.Peer, metrics: Radio.LinkMetrics) Radio.Error!void {

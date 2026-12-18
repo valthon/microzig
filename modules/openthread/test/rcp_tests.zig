@@ -1,0 +1,1828 @@
+const std = @import("std");
+const ot = @import("openthread");
+const sim = @import("sim.zig");
+const Rcp = ot.Rcp;
+const Transport = Rcp.Transport;
+const expect = std.testing.expect;
+const equal = std.testing.expectEqual;
+
+const Script = struct {
+    input: []const u8 = &.{},
+    input_backend: ?struct {
+        ptr: *anyopaque,
+        receive: *const fn (*anyopaque, []u8) usize,
+        abort: *const fn (*anyopaque) void,
+    } = null,
+    pending: ?[]const u8 = null,
+    output: [4096]u8 = undefined,
+    len: usize = 0,
+    complete: bool = true,
+    level: bool = false,
+    drops: u32 = 0,
+    generation: u32 = 0,
+    aborts: usize = 0,
+    bootloader: ?*const fn () void = null,
+
+    fn drive(self: *Script, level: bool) void {
+        if (self.level and !level) self.drops +%= 1;
+        self.level = level;
+    }
+
+    fn cast(ptr: *anyopaque) *Script {
+        return @ptrCast(@alignCast(ptr));
+    }
+
+    fn poll(_: *anyopaque) void {}
+
+    fn send(ptr: *anyopaque, bytes: []const u8) void {
+        const self = cast(ptr);
+        std.debug.assert(self.pending == null);
+        self.pending = bytes;
+    }
+
+    fn sent(ptr: *anyopaque) bool {
+        const self = cast(ptr);
+        if (!self.complete) return false;
+        const bytes = self.pending orelse return false;
+        @memcpy(self.output[self.len..][0..bytes.len], bytes);
+        self.len += bytes.len;
+        self.pending = null;
+        return true;
+    }
+
+    fn abort(ptr: *anyopaque) void {
+        const self = cast(ptr);
+        self.pending = null;
+        self.input = &.{};
+        if (self.input_backend) |backend| backend.abort(backend.ptr);
+        self.aborts += 1;
+    }
+
+    fn submit_through_escape(self: *Script) void {
+        const chunk = self.pending orelse @panic("no submitted chunk");
+        const end = (std.mem.lastIndexOfScalar(u8, chunk, 0x7d) orelse @panic("no escape")) + 1;
+        @memcpy(self.output[self.len..][0..end], chunk[0..end]);
+        self.len += end;
+    }
+
+    fn receive(ptr: *anyopaque, buffer: []u8) usize {
+        const self = cast(ptr);
+        if (self.input_backend) |backend| return backend.receive(backend.ptr, buffer);
+        const count = @min(buffer.len, self.input.len);
+        @memcpy(buffer[0..count], self.input[0..count]);
+        self.input = self.input[count..];
+        return count;
+    }
+
+    fn dtr(ptr: *anyopaque) bool {
+        return cast(ptr).level;
+    }
+
+    fn dtr_drops(ptr: *anyopaque) u32 {
+        return cast(ptr).drops;
+    }
+
+    fn session(ptr: *anyopaque) u32 {
+        return cast(ptr).generation;
+    }
+
+    fn transport(self: *Script, always_open: bool) Transport {
+        return .{
+            .context = self,
+            .vtable = &.{
+                .poll = poll,
+                .send = send,
+                .sent = sent,
+                .abort = abort,
+                .receive = receive,
+                .dtr = dtr,
+                .dtr_drops = dtr_drops,
+                .session = session,
+            },
+            .always_open = always_open,
+        };
+    }
+};
+
+fn entropy(output: []u8) error{EntropyUnavailable}!void {
+    @memset(output, 42);
+}
+
+fn aes(key: *const [16]u8, input: *const [16]u8, output: *[16]u8) anyerror!void {
+    std.crypto.core.aes.Aes128.initEnc(key.*).encrypt(output, input);
+}
+
+fn fatal(cause: ot.FatalCause) noreturn {
+    std.debug.panic("RCP fatal: {t}", .{cause});
+}
+
+fn init(rcp: *Rcp, medium: *sim.Medium, script: *Script, uart: bool) !*sim.SimRadio {
+    const device = medium.add_radio(.{ .offset_us = 1000 });
+    device.source_limit_per_kind = 16;
+    try rcp.init(.{
+        .transport = script.transport(uart),
+        .entropy = entropy,
+        .aes = aes,
+        .eui64 = .{ 2, 0, 0, 0, 0, 0, 0, 1 },
+        .fatal = fatal,
+        .bootloader = script.bootloader,
+        .radio = device.radio(),
+        .sleep_after_receive = sim.SimRadio.sleep_after_receive,
+        .transmit_with_poll_response = sim.SimRadio.transmit_with_poll_response,
+        .receive_after_exchange = sim.SimRadio.receive_after_exchange,
+        .receive_intent_channel = sim.SimRadio.receive_intent_channel,
+        .recover_fault_receive = sim.SimRadio.recover_fault_receive,
+        .is_quarantined = sim.SimRadio.is_quarantined,
+        .clock = medium.add_radio(.{}).clock_device(),
+    });
+    return device;
+}
+
+fn update_crc(current: u16, byte: u8) u16 {
+    var crc = current ^ byte;
+    for (0..8) |_| crc = (crc >> 1) ^ (if (crc & 1 != 0) @as(u16, 0x8408) else 0);
+    return crc;
+}
+
+fn append_byte(buffer: []u8, count: *usize, byte: u8) void {
+    switch (byte) {
+        0x7e, 0x7d, 0x11, 0x13, 0xf8 => {
+            buffer[count.*] = 0x7d;
+            count.* += 1;
+            buffer[count.*] = byte ^ 0x20;
+        },
+        else => buffer[count.*] = byte,
+    }
+    count.* += 1;
+}
+
+fn encode(buffer: []u8, bytes: []const u8) []const u8 {
+    buffer[0] = 0x7e;
+    var len: usize = 1;
+    var crc: u16 = 0xffff;
+    for (bytes) |byte| {
+        crc = update_crc(crc, byte);
+        append_byte(buffer, &len, byte);
+    }
+    append_byte(buffer, &len, @truncate(~crc));
+    append_byte(buffer, &len, @truncate(~crc >> 8));
+    buffer[len] = 0x7e;
+    return buffer[0 .. len + 1];
+}
+
+fn contains_frame(wire: []const u8, payload: []const u8) bool {
+    var expected: [1024]u8 = undefined;
+    return std.mem.indexOf(u8, wire, encode(&expected, payload)) != null;
+}
+
+fn count_frames(wire: []const u8, payload: []const u8) usize {
+    var expected: [1024]u8 = undefined;
+    return std.mem.count(u8, wire, encode(&expected, payload));
+}
+
+test "DTR settle accepts early stack RESET and holds its reply" {
+    var medium = sim.Medium.init(std.testing.allocator, 1);
+    defer medium.deinit();
+    var script: Script = .{};
+    var rcp: Rcp = undefined;
+    const device = try init(&rcp, &medium, &script, false);
+    defer rcp.deinit();
+    script.drive(true);
+    rcp.process();
+    try equal(.settling, rcp.phase);
+    medium.advance(1000);
+    var encoded_command: [32]u8 = undefined;
+    script.input = encode(&encoded_command, &.{ 0x81, 1, 2 });
+    rcp.process();
+    try equal(.disabled, device.radio().state());
+    try equal(0, script.len);
+    medium.advance(8999);
+    rcp.process();
+    try equal(0, script.len);
+    medium.advance(1);
+    rcp.process();
+    rcp.process();
+    rcp.process();
+    try equal(.open, rcp.phase);
+    var reader: WireReader = .{ .wire = script.output[0..script.len] };
+    try std.testing.expectEqualSlices(u8, &reset_power_on, (try reader.next()).?);
+    try equal(null, try reader.next());
+}
+
+test "drop and rise before process reset once, with reset notification on reopen" {
+    var medium = sim.Medium.init(std.testing.allocator, 2);
+    defer medium.deinit();
+    var script: Script = .{};
+    var rcp: Rcp = undefined;
+    const device = try init(&rcp, &medium, &script, false);
+    defer rcp.deinit();
+    script.drive(true);
+    rcp.process();
+    medium.advance(10_000);
+    rcp.process();
+    var encoded_command: [32]u8 = undefined;
+    script.input = encode(&encoded_command, &.{ 0x81, 3, 0x20, 1 });
+    rcp.process();
+    try expect(device.radio().state() != .disabled);
+    script.len = 0;
+    script.drive(false);
+    script.drive(true);
+    rcp.process();
+    try equal(1, script.aborts);
+    try equal(.settling, rcp.phase);
+    try equal(.disabled, device.radio().state());
+    try equal(0, script.len);
+    medium.advance(10_000);
+    rcp.process();
+    try equal(.open, rcp.phase);
+    try expect(contains_frame(script.output[0..script.len], &.{ 0x80, 6, 0, 114 }));
+}
+
+// Spinel command, property and status values from src/lib/spinel/spinel.h.
+const phy_enable = [_]u8{ 0x81, 3, 0x20, 1 };
+const stack_reset = [_]u8{ 0x80, 1, 2 };
+const platform_reset = [_]u8{ 0x80, 1, 1 };
+const protocol_get = [_]u8{ 0x81, 2, 1 };
+const protocol_reply = [_]u8{ 0x81, 6, 1, 4, 3 };
+const reset_power_on = [_]u8{ 0x80, 6, 0, 112 };
+const reset_software = [_]u8{ 0x80, 6, 0, 114 };
+const data = [_]u8{ 0x61, 0x98, 9, 0x34, 0x12, 2, 0, 1, 0, 0x41 };
+const poll_frame = [_]u8{ 0x63, 0x98, 9, 0x34, 0x12, 2, 0, 1, 0, 4 };
+const secured = [_]u8{ 0x69, 0xa8, 9, 0x34, 0x12, 2, 0, 1, 0, 0x0d, 0, 0, 0, 0, 7, 11, 22, 33, 44, 55, 66, 0, 0, 0, 0 };
+const channel = 15;
+
+fn command(rcp: *Rcp, script: *Script, message: []const u8) void {
+    var bytes: [512]u8 = undefined;
+    script.input = encode(&bytes, message);
+    rcp.process();
+    rcp.process();
+    rcp.process();
+    std.debug.assert(script.input.len == 0);
+}
+
+fn start_usb(rcp: *Rcp, script: *Script, medium: *sim.Medium) void {
+    script.drive(true);
+    rcp.process();
+    medium.advance(10_000);
+    rcp.process();
+}
+
+fn set_address(rcp: *Rcp, script: *Script, addr: u8, rx: bool) void {
+    command(rcp, script, &phy_enable);
+    command(rcp, script, &.{ 0x81, 3, 0x21, channel });
+    command(rcp, script, &.{ 0x81, 3, 0x36, 0x34, 0x12 });
+    command(rcp, script, &.{ 0x81, 3, 0x35, addr, 0 });
+    if (rx) command(rcp, script, &.{ 0x81, 3, 0x37, 1 });
+}
+
+fn queue_tx(rcp: *Rcp, script: *Script, comptime packet: anytype, retries: u8) void {
+    queue_tx_with_tid(rcp, script, packet, channel, retries, 2);
+}
+
+fn queue_tx_with_tid(rcp: *Rcp, script: *Script, comptime packet: anytype, tx_channel: u8, retries: ?u8, tid: u4) void {
+    var message = [_]u8{ 0x80 | @as(u8, tid), 3, 0x71, packet.len + 2, 0 } ++ packet.* ++
+        [_]u8{ 0, 0, tx_channel, 0, 0, 0 };
+    if (retries) |count| {
+        message[message.len - 2] = count;
+        command(rcp, script, &message);
+    } else {
+        // Stop after the channel to exercise Spinel's default retries and CSMA.
+        command(rcp, script, message[0 .. message.len - 3]);
+    }
+}
+
+fn schedule_window(rcp: *Rcp, script: *Script, now: u64) void {
+    var message = [_]u8{ 0x81, 3, 0x3d } ++ @as([12]u8, @splat(0)) ++ [_]u8{channel};
+    std.mem.writeInt(u64, message[3..11], now + 20_000, .little);
+    std.mem.writeInt(u32, message[11..15], 15_000, .little);
+    command(rcp, script, &message);
+}
+
+fn prepare_scan(rcp: *Rcp, script: *Script, duration: u8) void {
+    command(rcp, script, &.{ 0x81, 3, 0x31, channel });
+    command(rcp, script, &.{ 0x81, 3, 0x32, duration, 0 });
+}
+
+fn peer_radio(medium: *sim.Medium, address: u16) !sim.Radio {
+    const peer = medium.add_radio(.{}).radio();
+    try peer.enable();
+    peer.set_short_address(address);
+    peer.set_pan_id(0x1234);
+    return peer;
+}
+
+fn install_keys(rcp: *Rcp, script: *Script) void {
+    install_dataset_keys(rcp, script, .{ 1, 2, 3 });
+}
+
+fn install_dataset_keys(rcp: *Rcp, script: *Script, keys: [3]u8) void {
+    const key_message = [_]u8{ 0x81, 3, 0x80, 0x10, 1, 7 } ++
+        [_]u8{ 16, 0 } ++ @as([16]u8, @splat(keys[0])) ++
+        [_]u8{ 16, 0 } ++ @as([16]u8, @splat(keys[1])) ++
+        [_]u8{ 16, 0 } ++ @as([16]u8, @splat(keys[2]));
+    command(rcp, script, &key_message);
+}
+
+test "returning to a recent dataset restores its MAC counter floor" {
+    for ([_][3]u8{ .{ 1, 2, 3 }, .{ 2, 2, 2 } }) |dataset| {
+        var medium = sim.Medium.init(std.testing.allocator, 23);
+        defer medium.deinit();
+        var script: Script = .{};
+        var rcp: Rcp = undefined;
+        _ = try init(&rcp, &medium, &script, true);
+        defer rcp.deinit();
+        set_address(&rcp, &script, 1, false);
+        set_counter(&rcp, &script, 70);
+        install_dataset_keys(&rcp, &script, dataset);
+        for (0..2) |i| {
+            queue_tx(&rcp, &script, &secured, 0);
+            medium.advance(2400);
+            rcp.process();
+            try equal(70 + i, medium.frames()[i].security.?.counter);
+        }
+
+        set_counter(&rcp, &script, 0);
+        install_dataset_keys(&rcp, &script, .{ 10, 11, 12 });
+        queue_tx(&rcp, &script, &secured, 0);
+        medium.advance(2400);
+        rcp.process();
+        try equal(0, medium.frames()[2].security.?.counter);
+
+        install_dataset_keys(&rcp, &script, dataset);
+        queue_tx(&rcp, &script, &secured, 0);
+        medium.advance(2400);
+        rcp.process();
+        try equal(327, medium.frames()[3].security.?.counter);
+        try medium.audit_security(.{});
+    }
+}
+
+fn set_counter(rcp: *Rcp, script: *Script, counter: u32) void {
+    var message = [_]u8{ 0x81, 3, 0x81, 0x10, 0, 0, 0, 0 };
+    std.mem.writeInt(u32, message[4..8], counter, .little);
+    command(rcp, script, &message);
+}
+
+fn spent_counter(medium: *const sim.Medium) !u32 {
+    for (medium.frames()) |air| if (air.security) |security| return security.counter;
+    return error.NoSecuredTransmission;
+}
+
+test "stack reset and DTR drops quiesce the radio in every operation" {
+    const Work = enum { tx, retry, scan, receive_at, poll_response };
+    const Trigger = enum { dtr_drop, cdc_reset, uart_reset };
+    for ([_]Trigger{ .dtr_drop, .cdc_reset, .uart_reset }) |trigger| {
+        const uart = trigger == .uart_reset;
+        for ([_]Work{ .tx, .retry, .scan, .receive_at, .poll_response }) |work| {
+            var medium = sim.Medium.init(std.testing.allocator, 4);
+            defer medium.deinit();
+            var script: Script = .{};
+            var rcp: Rcp = undefined;
+            const device = try init(&rcp, &medium, &script, uart);
+            defer rcp.deinit();
+            if (!uart) start_usb(&rcp, &script, &medium);
+            set_address(&rcp, &script, 1, false);
+
+            switch (work) {
+                .tx, .retry => {
+                    install_keys(&rcp, &script);
+                    set_counter(&rcp, &script, 70);
+                    queue_tx(&rcp, &script, &secured, 0);
+                    medium.advance(2400);
+                    rcp.process();
+                    queue_tx(&rcp, &script, &secured, 2);
+                    try equal(.transmit, device.radio().state());
+                    // Complete the first attempt without an ACK. For retry,
+                    // process the report, letting SubMac launch the next attempt.
+                    medium.advance(if (work == .tx) 200 else 2400);
+                    if (work == .retry) {
+                        rcp.process();
+                        try equal(.transmit, device.radio().state());
+                    }
+                    try equal(70, try spent_counter(&medium));
+                },
+                .scan => {
+                    command(&rcp, &script, &.{ 0x81, 3, 0x31, channel });
+                    command(&rcp, &script, &.{ 0x81, 3, 0x32, 20, 0 });
+                    command(&rcp, &script, &.{ 0x81, 3, 0x30, 2 });
+                    try equal(.energy_scan, device.radio().state());
+                },
+                .receive_at => {
+                    schedule_window(&rcp, &script, device.radio().now_us());
+                    try expect(device.next_window != null);
+                },
+                .poll_response => {
+                    command(&rcp, &script, &.{ 0x81, 3, 0x3b, 0 });
+                    const peer = try peer_radio(&medium, 2);
+                    try peer.receive(channel);
+                    queue_tx(&rcp, &script, &poll_frame, 0);
+                    medium.advance(1600);
+                    try expect(device.response != null);
+                },
+            }
+
+            script.len = 0;
+            if (trigger != .dtr_drop) {
+                command(&rcp, &script, &stack_reset);
+                try equal(.open, rcp.phase);
+                try expect(contains_frame(script.output[0..script.len], &reset_power_on));
+                try equal(1, script.aborts);
+            } else {
+                script.drive(false);
+                rcp.process();
+                try equal(.closed, rcp.phase);
+                try equal(1, script.aborts);
+                try equal(0, script.len);
+            }
+            try equal(.disabled, device.radio().state());
+            try equal(null, device.next_window);
+            try equal(null, device.response);
+            const air_count = medium.frames().len;
+            medium.advance(50_000);
+            rcp.process();
+            try equal(air_count, medium.frames().len);
+            if (work == .tx or work == .retry) {
+                if (trigger == .dtr_drop) start_usb(&rcp, &script, &medium);
+                set_address(&rcp, &script, 1, false);
+                if (work == .tx) set_counter(&rcp, &script, 0);
+                install_keys(&rcp, &script);
+                set_counter(&rcp, &script, if (work == .tx) 70 else 1070);
+                queue_tx(&rcp, &script, &secured, 0);
+                medium.advance(2400);
+                rcp.process();
+                try equal(if (work == .tx) @as(u32, 327) else 1070, medium.frames()[air_count].security.?.counter);
+                try medium.audit_security(.{});
+            }
+        }
+    }
+}
+
+test "open CDC survives suspend without losing a partially delivered command" {
+    var medium = sim.Medium.init(std.testing.allocator, 5);
+    defer medium.deinit();
+    var script: Script = .{};
+    var rcp: Rcp = undefined;
+    _ = try init(&rcp, &medium, &script, false);
+    defer rcp.deinit();
+    start_usb(&rcp, &script, &medium);
+
+    var buffer: [32]u8 = undefined;
+    const wire = encode(&buffer, &protocol_get);
+    script.input = wire[0..3];
+    rcp.process();
+    medium.advance(100_000);
+    rcp.process();
+    try equal(.open, rcp.phase);
+    script.input = wire[3..];
+    rcp.process();
+    rcp.process();
+    try equal(0, script.aborts);
+    try expect(contains_frame(script.output[0..script.len], &protocol_reply));
+}
+
+test "platform RESET aborts the unsent tail before radio callbacks and later commands" {
+    var medium = sim.Medium.init(std.testing.allocator, 6);
+    defer medium.deinit();
+    var script: Script = .{};
+    var rcp: Rcp = undefined;
+    const device = try init(&rcp, &medium, &script, false);
+    defer rcp.deinit();
+    start_usb(&rcp, &script, &medium);
+    set_address(&rcp, &script, 2, true);
+
+    script.complete = false;
+    const peer = try peer_radio(&medium, 1);
+    var escaped = data;
+    escaped[escaped.len - 1] = 0x7e;
+    try peer.transmit(&.{ .bytes = &escaped, .channel = channel, .csma_ca = false });
+    medium.advance(1600);
+    rcp.process();
+    script.submit_through_escape();
+    while (peer.poll() != null) {}
+    try peer.transmit(&.{ .bytes = &data, .channel = channel, .csma_ca = false });
+    medium.advance(1600);
+    var wire: [64]u8 = undefined;
+    const reset = encode(&wire, &platform_reset);
+    const following = encode(wire[reset.len..], &phy_enable);
+    script.input = wire[0 .. reset.len + following.len];
+    rcp.process();
+    try equal(1, script.aborts);
+    try equal(.open, rcp.phase);
+    try equal(.disabled, device.radio().state());
+    script.complete = true;
+    command(&rcp, &script, &.{ 0x83, 2, 1 });
+    try expect_after_fragment(script.output[0..script.len], &.{ &reset_software, &.{ 0x83, 6, 1, 4, 3 } });
+}
+
+const DecodeHandler = *const fn (*anyopaque, ot.c.otError, [*]const u8, u16) callconv(.c) void;
+extern fn microzig_test_decode_hdlc([*]const u8, u16, DecodeHandler, *anyopaque) void;
+
+fn expect_after_fragment(wire: []const u8, replies: []const []const u8) !void {
+    const Transcript = struct {
+        expected: []const []const u8,
+        broken: usize = 0,
+        received: usize = 0,
+        unexpected: bool = false,
+
+        fn frame(ptr: *anyopaque, result: ot.c.otError, bytes: [*]const u8, len: u16) callconv(.c) void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            if (result != ot.c.OT_ERROR_NONE) {
+                self.broken += 1;
+            } else if (self.broken != 0) {
+                if (self.received >= self.expected.len or
+                    !std.mem.eql(u8, bytes[0..len], self.expected[self.received]))
+                    self.unexpected = true;
+                self.received += 1;
+            }
+        }
+    };
+    var transcript: Transcript = .{ .expected = replies };
+    microzig_test_decode_hdlc(wire.ptr, @intCast(wire.len), Transcript.frame, &transcript);
+    try equal(1, transcript.broken);
+    try equal(replies.len, transcript.received);
+    try expect(!transcript.unexpected);
+}
+
+test "timestamp property uses the offset clock of received radio frames" {
+    var medium = sim.Medium.init(std.testing.allocator, 7);
+    defer medium.deinit();
+    var script: Script = .{};
+    var rcp: Rcp = undefined;
+    const device = try init(&rcp, &medium, &script, true);
+    defer rcp.deinit();
+    set_address(&rcp, &script, 2, true);
+    const peer = try peer_radio(&medium, 1);
+    try peer.transmit(&.{ .bytes = &data, .channel = channel, .csma_ca = false });
+    medium.advance(1600);
+    rcp.process();
+    rcp.process();
+    const before = try rx_timestamp(script.output[0..script.len]);
+    script.len = 0;
+
+    command(&rcp, &script, &.{ 0x81, 2, 0x82, 0x10 });
+    var expected = [_]u8{ 0x81, 6, 0x82, 0x10, 0, 0, 0, 0, 0, 0, 0, 0 };
+    const now = device.radio().now_us();
+    std.mem.writeInt(u64, expected[4..12], now, .little);
+    try expect(contains_frame(script.output[0..script.len], &expected));
+    try expect(now != rcp.owner.now_us());
+
+    script.len = 0;
+    while (peer.poll() != null) {}
+    try peer.transmit(&.{ .bytes = &data, .channel = channel, .csma_ca = false });
+    medium.advance(1600);
+    rcp.process();
+    rcp.process();
+    const after = try rx_timestamp(script.output[0..script.len]);
+    try expect(before < now and now < after);
+}
+
+const WireReader = struct {
+    wire: []const u8,
+    buffer: [1024]u8 = undefined,
+
+    fn next(self: *WireReader) !?[]const u8 {
+        var len: usize = 0;
+        var escaped = false;
+        var crc: u16 = 0xffff;
+        for (self.wire, 0..) |byte, i| {
+            if (byte == 0x7e and len != 0) {
+                if (crc != 0xf0b8 or len < 2 or escaped) return error.MalformedHdlc;
+                self.wire = self.wire[i + 1 ..];
+                return self.buffer[0 .. len - 2];
+            }
+            if (byte == 0x7e) continue;
+            if (byte == 0x7d and !escaped) {
+                escaped = true;
+                continue;
+            }
+            const decoded = byte ^ (if (escaped) @as(u8, 0x20) else 0);
+            escaped = false;
+            if (len == self.buffer.len) return error.FrameTooLarge;
+            self.buffer[len] = decoded;
+            len += 1;
+            crc = update_crc(crc, decoded);
+        }
+        if (len != 0 or escaped) return error.TruncatedHdlc;
+        self.wire = &.{};
+        return null;
+    }
+};
+
+fn rx_timestamp(wire: []const u8) !u64 {
+    var reader: WireReader = .{ .wire = wire };
+    while (try reader.next()) |frame| {
+        if (frame.len < 5 or !std.mem.eql(u8, frame[0..3], &.{ 0x80, 6, 0x71 })) continue;
+        const length = std.mem.readInt(u16, frame[3..5], .little);
+        // STREAM_RAW metadata is RSSI, noise, flags, then a length-prefixed
+        // PHY struct beginning with channel, LQI and timestamp.
+        const start = 5 + @as(usize, length) + 8;
+        if (frame.len < start + 8) return error.ShortRadioMetadata;
+        return std.mem.readInt(u64, frame[start..][0..8], .little);
+    }
+    return error.NoReceivedRadioFrame;
+}
+
+test "log flood leaves each command response whole and takes only one in-flight chunk" {
+    var medium = sim.Medium.init(std.testing.allocator, 8);
+    defer medium.deinit();
+    var script: Script = .{};
+    var rcp: Rcp = undefined;
+    _ = try init(&rcp, &medium, &script, true);
+    defer rcp.deinit();
+    try equal(null, script.pending);
+    rcp.process();
+    try expect(contains_frame(script.output[0..script.len], &reset_power_on));
+    try equal(null, script.pending);
+    script.len = 0;
+    script.complete = false;
+    command(&rcp, &script, &protocol_get);
+    const pending = script.pending orelse return error.NoPendingResponse;
+    try expect(contains_frame(pending, &protocol_reply));
+    command(&rcp, &script, &.{ 0x82, 2, 1 });
+    for (0..32) |_| {
+        rcp.log(ot.c.OT_LOG_LEVEL_WARN, "test warning");
+        rcp.process();
+    }
+    try equal(0, script.len);
+    try equal(8, rcp.log_count);
+    script.complete = true;
+    for (0..12) |_| rcp.process();
+    var reader: WireReader = .{ .wire = script.output[0..script.len] };
+    try std.testing.expectEqualSlices(u8, &protocol_reply, (try reader.next()).?);
+    try std.testing.expectEqualSlices(u8, &.{ 0x82, 6, 1, 4, 3 }, (try reader.next()).?);
+    var logs: usize = 0;
+    while (try reader.next()) |frame| : (logs += 1) {
+        try expect(std.mem.startsWith(u8, frame, &.{ 0x80, 6, 0x74 }));
+    }
+    try equal(8, logs);
+}
+
+test "faulting source match inserts still report exhausted short and extended tables" {
+    for ([_]u8{ 0x84, 0x85 }) |property| {
+        for ([_]bool{ false, true }) |fault_in_add| {
+            var medium = sim.Medium.init(std.testing.allocator, 9);
+            defer medium.deinit();
+            var script: Script = .{};
+            var rcp: Rcp = undefined;
+            const device = try init(&rcp, &medium, &script, true);
+            defer rcp.deinit();
+            set_address(&rcp, &script, 2, true);
+            command(&rcp, &script, &.{ 0x81, 3, 0x83, 0x26, 1 });
+            var request = [_]u8{ 0x81, 4, property, 0x26 } ++ @as([8]u8, @splat(0));
+            const size: usize = if (property == 0x84) 6 else 12;
+            for (0..16) |i| {
+                request[4] = @intCast(i + 10);
+                command(&rcp, &script, request[0..size]);
+            }
+            request[4] = 26;
+            if (fault_in_add) device.fault_on_source_add = true else device.inject_fault(.unexpected_disabled);
+            script.len = 0;
+            command(&rcp, &script, request[0..size]);
+            try expect(contains_frame(script.output[0..script.len], &.{ 0x81, 6, 0, 11 }));
+            try expect(device.match_enabled);
+            try equal(@as(usize, 16), rcp.adapter.shadow.sources.items.len);
+        }
+    }
+}
+
+test "USB fault recovery keeps a streaming retune followed by an idle RX enable" {
+    var medium = sim.Medium.init(std.testing.allocator, 9);
+    defer medium.deinit();
+    var script: Script = .{};
+    var rcp: Rcp = undefined;
+    const device = try init(&rcp, &medium, &script, false);
+    defer rcp.deinit();
+    start_usb(&rcp, &script, &medium);
+    set_address(&rcp, &script, 2, true);
+    command(&rcp, &script, &.{ 0x81, 3, 0x3b, 0 });
+    command(&rcp, &script, &.{ 0x81, 3, 0x37, 1 });
+    try equal(@as(?u8, channel), device.tuned_channel());
+    device.inject_fault(.unexpected_disabled);
+    script.len = 0;
+    retune_and_enable_idle_rx(&rcp, &script);
+    try equal(@as(?u8, channel + 1), device.tuned_channel());
+    try expect(device.idle_rx);
+    try expect(contains_frame(script.output[0..script.len], &.{ 0x82, 6, 0x21, channel + 1 }));
+    try expect(contains_frame(script.output[0..script.len], &.{ 0x83, 6, 0, 0 }));
+}
+
+fn retune_and_enable_idle_rx(rcp: *Rcp, script: *Script) void {
+    var input: [64]u8 = undefined;
+    const first = encode(&input, &.{ 0x82, 3, 0x21, channel + 1 });
+    const second = encode(input[first.len..], &.{ 0x83, 3, 0x3b, 1 });
+    script.input = input[0 .. first.len + second.len];
+    rcp.process();
+    std.debug.assert(script.input.len == 0);
+    rcp.process();
+    rcp.process();
+}
+
+test "seventeenth short source match fails and disabling matching sets frame pending" {
+    var medium = sim.Medium.init(std.testing.allocator, 9);
+    defer medium.deinit();
+    var script: Script = .{};
+    var rcp: Rcp = undefined;
+    _ = try init(&rcp, &medium, &script, true);
+    defer rcp.deinit();
+    set_address(&rcp, &script, 2, true);
+    command(&rcp, &script, &.{ 0x81, 3, 0x83, 0x26, 1 });
+    for (0..17) |i| {
+        script.len = 0;
+        command(&rcp, &script, &.{ 0x81, 4, 0x84, 0x26, @intCast(i + 10), 0 });
+        const response: []const u8 = if (i == 16)
+            &.{ 0x81, 6, 0, 11 }
+        else
+            &.{ 0x81, 7, 0x84, 0x26, @intCast(i + 10), 0 };
+        try expect(contains_frame(script.output[0..script.len], response));
+    }
+    command(&rcp, &script, &.{ 0x81, 3, 0x83, 0x26, 0 });
+    const peer = try peer_radio(&medium, 1);
+    try peer.transmit(&.{ .bytes = &poll_frame, .channel = channel, .csma_ca = false });
+    medium.advance(3000);
+    rcp.process();
+    const ack = medium.frames()[1];
+    try expect(ack.automatic_ack);
+    try expect(ack.bytes()[0] & 0x10 != 0);
+}
+
+test "Spinel configures and clears a peer's enhanced ACK metrics" {
+    var medium = sim.Medium.init(std.testing.allocator, 10);
+    defer medium.deinit();
+    var script: Script = .{};
+    var rcp: Rcp = undefined;
+    _ = try init(&rcp, &medium, &script, true);
+    defer rcp.deinit();
+    set_address(&rcp, &script, 2, true);
+    const peer = try peer_radio(&medium, 1);
+    var enhanced = data;
+    enhanced[1] = 0xa8;
+    for ([_]u8{ 0x02, 0 }) |metrics| {
+        command(&rcp, &script, &.{ 0x81, 3, 0x83, 0x10, 1, 0, 0, 0, 0, 0, 0, 0, 0, 1, metrics });
+        try peer.transmit(&.{ .bytes = &enhanced, .channel = channel, .csma_ca = false });
+        medium.advance(3000);
+        rcp.process();
+        const ack = medium.frames()[medium.frames().len - 1];
+        try expect(ack.automatic_ack);
+        const parsed = try @import("microzig").drivers.ieee802154.frame.parse(ack.bytes());
+        try equal(metrics != 0, std.mem.indexOf(u8, parsed.header_ies, &.{ 0x9b, 0xb8, 0xea, 0 }) != null);
+        while (peer.poll() != null) {}
+    }
+}
+
+test "HDLC accepts every split and resynchronizes after damaged frames" {
+    var medium = sim.Medium.init(std.testing.allocator, 11);
+    defer medium.deinit();
+    var script: Script = .{};
+    var rcp: Rcp = undefined;
+    _ = try init(&rcp, &medium, &script, true);
+    defer rcp.deinit();
+    rcp.process();
+    var all_bytes: [259]u8 = undefined;
+    all_bytes[0..3].* = .{ 0x81, 2, 1 };
+    for (all_bytes[3..], 0..) |*byte, i| byte.* = @intCast(i);
+    var encoded: [1024]u8 = undefined;
+    const wire = encode(&encoded, &all_bytes);
+    for (0..wire.len + 1) |offset| {
+        script.len = 0;
+        script.input = wire[0..offset];
+        while (script.input.len != 0) rcp.process();
+        script.input = wire[offset..];
+        while (script.input.len != 0) rcp.process();
+        rcp.process();
+        rcp.process();
+        try expect(contains_frame(script.output[0..script.len], &protocol_reply));
+    }
+    var short: [32]u8 = undefined;
+    const good = encode(&short, &protocol_get);
+    var bad: [32]u8 = undefined;
+    @memcpy(bad[0..good.len], good);
+    bad[2] ^= 1;
+    script.len = 0;
+    script.input = bad[0..good.len];
+    rcp.process();
+    script.input = good[0 .. good.len - 2];
+    rcp.process();
+    command(&rcp, &script, &protocol_get);
+    try expect(contains_frame(script.output[0..script.len], &protocol_reply));
+}
+
+test "a log from a radio platform callback waits for the complete property response" {
+    const Callback = struct {
+        fn log(context: ?*anyopaque) void {
+            const rcp: *Rcp = @ptrCast(@alignCast(context.?));
+            rcp.log(ot.c.OT_LOG_LEVEL_WARN, "clock callback");
+        }
+    };
+    var medium = sim.Medium.init(std.testing.allocator, 12);
+    defer medium.deinit();
+    var script: Script = .{};
+    var rcp: Rcp = undefined;
+    const device = try init(&rcp, &medium, &script, true);
+    defer rcp.deinit();
+    rcp.process();
+    rcp.process();
+    script.len = 0;
+    device.on_clock_accuracy = .{ .context = &rcp, .call = Callback.log };
+    command(&rcp, &script, &.{ 0x81, 2, 0x84, 0x10 });
+    rcp.process();
+
+    var reader: WireReader = .{ .wire = script.output[0..script.len] };
+    try std.testing.expectEqualSlices(u8, &.{ 0x81, 6, 0x84, 0x10, 0 }, (try reader.next()).?);
+    try expect(std.mem.startsWith(u8, (try reader.next()).?, &.{ 0x80, 6, 0x74 }));
+    try equal(null, try reader.next());
+}
+
+test "raw sleep defers through admitted work and PHY disable cancels it" {
+    const Work = enum { staged, active, retry, staged_scan, scan };
+    for ([_]bool{ false, true }) |disable| {
+        for ([_]Work{ .staged, .active, .retry, .staged_scan, .scan }) |work| {
+            var medium = sim.Medium.init(std.testing.allocator, 13);
+            defer medium.deinit();
+            var script: Script = .{};
+            var rcp: Rcp = undefined;
+            const device = try init(&rcp, &medium, &script, true);
+            defer rcp.deinit();
+            set_address(&rcp, &script, 1, true);
+            switch (work) {
+                .staged => {
+                    device.hold_tx_admission = true;
+                    queue_tx(&rcp, &script, &data, 0);
+                    // The busy returns keep the request staged across the passes.
+                    try equal(0, medium.frames().len);
+                },
+                .active => {
+                    queue_tx(&rcp, &script, &data, 0);
+                    try equal(.transmit, device.radio().state());
+                },
+                .retry => {
+                    queue_tx(&rcp, &script, &data, 1);
+                    medium.advance(2400);
+                    rcp.process();
+                    try equal(1, medium.frames().len);
+                    try equal(.transmit, device.radio().state());
+                },
+                .staged_scan, .scan => {
+                    device.hold_scan_admission = work == .staged_scan;
+                    command(&rcp, &script, &.{ 0x81, 3, 0x31, channel });
+                    command(&rcp, &script, &.{ 0x81, 3, 0x32, 20, 0 });
+                    command(&rcp, &script, &.{ 0x81, 3, 0x30, 2 });
+                    try equal(@as(sim.Radio.State, if (work == .staged_scan) .receive else .energy_scan), device.radio().state());
+                },
+            }
+
+            if (disable) {
+                command(&rcp, &script, &.{ 0x81, 3, 0x20, 0 });
+                try equal(.disabled, device.radio().state());
+                queue_tx(&rcp, &script, &poll_frame, 0);
+                const count = medium.frames().len;
+                device.hold_tx_admission = false;
+                device.hold_scan_admission = false;
+                medium.advance(30_000);
+                rcp.process();
+                try equal(count, medium.frames().len);
+                command(&rcp, &script, &phy_enable);
+            } else {
+                command(&rcp, &script, &.{ 0x81, 3, 0x37, 0 });
+                try expect(contains_frame(script.output[0..script.len], &.{ 0x81, 6, 0x37, 0 }));
+                // Attempt to overwrite the outstanding TX buffer before releasing it.
+                queue_tx_with_tid(&rcp, &script, &poll_frame, channel, 0, 3);
+                try expect(contains_frame(script.output[0..script.len], &.{ 0x83, 6, 0, 11 }));
+                device.hold_tx_admission = false;
+                device.hold_scan_admission = false;
+                rcp.process();
+                medium.advance(30_000);
+                rcp.process();
+                try equal(.sleep, device.radio().state());
+                for (medium.frames()) |air| try std.testing.expectEqualSlices(u8, &data, air.bytes());
+            }
+            const count = medium.frames().len;
+            queue_tx(&rcp, &script, &data, 0);
+            medium.advance(3000);
+            rcp.process();
+            try equal(count + 1, medium.frames().len);
+        }
+    }
+}
+
+test "raw sleep preserves the STREAM_RAW transaction and quiets no-ACK retry backoff" {
+    const Action = enum { sleep_before, sleep_during, disable_during, turn_idle_rx_on };
+    for ([_]Action{ .sleep_before, .sleep_during, .disable_during, .turn_idle_rx_on }) |action| {
+        var medium = sim.Medium.init(std.testing.allocator, 24);
+        defer medium.deinit();
+        var script: Script = .{};
+        var rcp: Rcp = undefined;
+        const device = try init(&rcp, &medium, &script, true);
+        defer rcp.deinit();
+        set_address(&rcp, &script, 1, true);
+        if (action == .turn_idle_rx_on) command(&rcp, &script, &.{ 0x81, 3, 0x3b, 0 });
+        queue_tx(&rcp, &script, &data, 6);
+        try equal(.transmit, device.radio().state());
+        const sleep = &[_]u8{ 0x81, 3, 0x37, 0 };
+        if (action == .sleep_before) command(&rcp, &script, sleep);
+
+        // The first retry has a zero exponent in OpenThread. Later retries
+        // can wait on the software timer with no TX pending in the driver.
+        for (0..6) |_| {
+            medium.advance(2400);
+            rcp.process();
+            if (device.radio().state() != .transmit) break;
+        }
+        try expect(rcp.owner.alarms[1] != null);
+        try expect(device.tx == null);
+        switch (action) {
+            .sleep_before => {},
+            .sleep_during => command(&rcp, &script, sleep),
+            .disable_during => command(&rcp, &script, &.{ 0x81, 3, 0x20, 0 }),
+            .turn_idle_rx_on => command(&rcp, &script, &.{ 0x81, 3, 0x3b, 1 }),
+        }
+        if (action == .disable_during) {
+            const count = medium.frames().len;
+            try equal(.disabled, device.radio().state());
+            medium.advance(30_000);
+            rcp.process();
+            try equal(count, medium.frames().len);
+            continue;
+        }
+        if (action != .turn_idle_rx_on) try equal(.sleep, device.radio().state());
+        const count = medium.frames().len;
+        queue_tx_with_tid(&rcp, &script, &poll_frame, channel, 0, 3);
+        try expect(contains_frame(script.output[0..script.len], &.{ 0x83, 6, 0, 11 }));
+        try equal(count, medium.frames().len);
+
+        for (0..16) |_| {
+            medium.advance(30_000);
+            rcp.process();
+        }
+        try equal(7, medium.frames().len);
+        for (medium.frames()) |air| try std.testing.expectEqualSlices(u8, &data, air.bytes());
+        try expect(contains_frame(script.output[0..script.len], &.{ 0x82, 6, 0, 17, 0, 0 }));
+        try equal(@as(sim.Radio.State, if (action == .turn_idle_rx_on) .receive else .sleep), device.radio().state());
+    }
+}
+
+test "raw sleep retires a one-shot with RX-on-when-idle false" {
+    var medium = sim.Medium.init(std.testing.allocator, 25);
+    defer medium.deinit();
+    var script: Script = .{};
+    var rcp: Rcp = undefined;
+    const device = try init(&rcp, &medium, &script, true);
+    defer rcp.deinit();
+    set_address(&rcp, &script, 2, false);
+    command(&rcp, &script, &.{ 0x81, 3, 0x3b, 0 });
+    command(&rcp, &script, &.{ 0x81, 3, 0x37, 1 });
+    try expect(device.receive_request != null);
+    try expect(!device.idle_rx);
+    command(&rcp, &script, &.{ 0x81, 3, 0x37, 0 });
+    try equal(.sleep, device.radio().state());
+    script.len = 0;
+    const peer = try peer_radio(&medium, 1);
+    try peer.transmit(&.{ .bytes = &data, .channel = channel, .csma_ca = false, .max_frame_retries = 0 });
+    medium.advance(2400);
+    rcp.process();
+    rcp.process();
+    try equal(1, medium.frames().len);
+    try equal(0, script.len);
+}
+
+test "Spinel schedules receive through a transmit or scan without admitting competing work" {
+    const Phase = enum { disabled, staged_tx, tx, staged_scan, scan };
+    for ([_]Phase{ .disabled, .staged_tx, .tx, .staged_scan, .scan }) |phase| {
+        var medium = sim.Medium.init(std.testing.allocator, 28);
+        defer medium.deinit();
+        var script: Script = .{};
+        var rcp: Rcp = undefined;
+        const device = try init(&rcp, &medium, &script, true);
+        defer rcp.deinit();
+        const scan = &[_]u8{ 0x84, 3, 0x30, 2 };
+        const receive = &[_]u8{ 0x85, 3, 0x37, 1 };
+        if (phase != .disabled) {
+            set_address(&rcp, &script, 1, false);
+            command(&rcp, &script, &.{ 0x81, 3, 0x3b, 0 });
+            prepare_scan(&rcp, &script, 3);
+            device.hold_tx_admission = phase == .staged_tx;
+            device.hold_scan_admission = phase == .staged_scan;
+            switch (phase) {
+                .staged_tx, .tx => queue_tx(&rcp, &script, &data, 0),
+                .staged_scan, .scan => command(&rcp, &script, &.{ 0x81, 3, 0x30, 2 }),
+                .disabled => unreachable,
+            }
+        }
+        try equal(@as(sim.Radio.State, switch (phase) {
+            .disabled => .disabled,
+            .staged_tx, .staged_scan => .sleep,
+            .tx => .transmit,
+            .scan => .energy_scan,
+        }), device.radio().state());
+
+        script.len = 0;
+        command(&rcp, &script, scan);
+        command(&rcp, &script, receive);
+        try expect(contains_frame(script.output[0..script.len], &.{ 0x84, 6, 0, 4 }));
+        try expect(contains_frame(script.output[0..script.len], if (phase == .disabled)
+            &.{ 0x85, 6, 0x37, 1 }
+        else
+            &.{ 0x85, 6, 0, 4 }));
+        schedule_window(&rcp, &script, device.radio().now_us());
+        if (phase == .disabled) {
+            try expect(contains_frame(script.output[0..script.len], &.{ 0x81, 6, 0, 4 }));
+            try equal(null, device.next_window);
+            continue;
+        }
+        try expect(device.next_window != null);
+        device.hold_tx_admission = false;
+        device.hold_scan_admission = false;
+        rcp.process();
+        medium.advance(6000);
+        rcp.process();
+        if (phase == .scan or phase == .staged_scan) {
+            // NcpBase asks LinkRaw to receive after a scan, even with idle RX off.
+            try expect(device.receive_request != null);
+            command(&rcp, &script, &.{ 0x81, 3, 0x37, 0 });
+        }
+        try equal(.sleep, device.radio().state());
+        medium.advance(15_000);
+        try expect(device.window != null);
+        try equal(.receive, device.radio().state());
+        medium.advance(15_000);
+        try equal(.sleep, device.radio().state());
+    }
+}
+
+test "raw sleep finishes a reception and ACK and preserves an active timed window" {
+    for ([_]bool{ false, true }) |timed| {
+        var medium = sim.Medium.init(std.testing.allocator, 26);
+        defer medium.deinit();
+        var script: Script = .{};
+        var rcp: Rcp = undefined;
+        const device = try init(&rcp, &medium, &script, true);
+        defer rcp.deinit();
+        set_address(&rcp, &script, 2, !timed);
+        if (timed) {
+            schedule_window(&rcp, &script, device.radio().now_us());
+            medium.advance(20_001);
+            try expect(device.window != null);
+        }
+        const peer = try peer_radio(&medium, 1);
+        try peer.transmit(&.{ .bytes = &data, .channel = channel, .csma_ca = false });
+        medium.advance(200);
+        try expect(device.owned != null);
+        command(&rcp, &script, &.{ 0x81, 3, 0x37, 0 });
+        try expect(device.owned != null);
+        medium.advance(2200);
+        rcp.process();
+        rcp.process();
+        try equal(2, medium.frames().len);
+        _ = try rx_timestamp(script.output[0..script.len]);
+        try equal(@as(sim.Radio.State, if (timed) .receive else .sleep), device.radio().state());
+        medium.advance(15_000);
+        try equal(.sleep, device.radio().state());
+    }
+}
+
+test "sleep, disable and either Spinel reset handle an undrained hardware fault" {
+    const sleep = &[_]u8{ 0x81, 3, 0x37, 0 };
+    const disable = &[_]u8{ 0x81, 3, 0x20, 0 };
+    for ([_][]const u8{ sleep, disable, &stack_reset, &platform_reset }, 0..) |request, i| {
+        var medium = sim.Medium.init(std.testing.allocator, 27);
+        defer medium.deinit();
+        var script: Script = .{};
+        var rcp: Rcp = undefined;
+        const device = try init(&rcp, &medium, &script, true);
+        defer rcp.deinit();
+        set_address(&rcp, &script, 1, true);
+        install_keys(&rcp, &script);
+        set_counter(&rcp, &script, 70);
+        queue_tx(&rcp, &script, &secured, 0);
+        medium.advance(2400);
+        try equal(70, try spent_counter(&medium));
+        device.inject_fault(.unexpected_disabled);
+        try expect(device.radio().fault_pending().pending);
+        script.len = 0;
+        command(&rcp, &script, request);
+        const reply: []const u8 = switch (i) {
+            0 => &.{ 0x81, 6, 0x37, 0 },
+            1 => &.{ 0x81, 6, 0x20, 0 },
+            2 => &reset_power_on,
+            else => &reset_software,
+        };
+        try expect(contains_frame(script.output[0..script.len], reply));
+        try equal(@as(sim.Radio.State, if (i == 0) .sleep else .disabled), device.radio().state());
+        try expect(!device.radio().fault_pending().pending);
+        if (i >= 2) {
+            set_address(&rcp, &script, 1, false);
+            install_keys(&rcp, &script);
+            queue_tx(&rcp, &script, &secured, 0);
+            medium.advance(2400);
+            rcp.process();
+            try equal(326, medium.frames()[1].security.?.counter);
+            try medium.audit_security(.{});
+        }
+    }
+}
+
+test "an undrained hardware fault leaves subsequent Spinel radio admissions coherent" {
+    const Work = enum { receive, receive_at, tx, scan };
+    for ([_]Work{ .receive, .receive_at, .tx, .scan }) |work| {
+        var medium = sim.Medium.init(std.testing.allocator, 29);
+        defer medium.deinit();
+        var script: Script = .{};
+        var rcp: Rcp = undefined;
+        const device = try init(&rcp, &medium, &script, true);
+        defer rcp.deinit();
+        set_address(&rcp, &script, 1, false);
+        prepare_scan(&rcp, &script, 10);
+        device.inject_fault(.unexpected_disabled);
+        try expect(device.radio().fault_pending().pending);
+        script.len = 0;
+        switch (work) {
+            .receive => command(&rcp, &script, &.{ 0x81, 3, 0x37, 1 }),
+            .receive_at => schedule_window(&rcp, &script, device.radio().now_us()),
+            .tx => queue_tx(&rcp, &script, &data, 0),
+            .scan => command(&rcp, &script, &.{ 0x81, 3, 0x30, 2 }),
+        }
+        try expect(!device.radio().fault_pending().pending);
+        try equal(@as(sim.Radio.State, switch (work) {
+            .receive => .receive,
+            .receive_at => .sleep,
+            .tx => .transmit,
+            .scan => .energy_scan,
+        }), device.radio().state());
+        if (work == .receive_at) {
+            try expect(contains_frame(script.output[0..script.len], &.{ 0x81, 6, 0, 1 }));
+            schedule_window(&rcp, &script, device.radio().now_us());
+            try expect(device.next_window != null);
+        }
+    }
+}
+
+test "a beacon request started from sleep keeps RX on for the response" {
+    var medium = sim.Medium.init(std.testing.allocator, 14);
+    defer medium.deinit();
+    var script: Script = .{};
+    var rcp: Rcp = undefined;
+    const device = try init(&rcp, &medium, &script, true);
+    defer rcp.deinit();
+    set_address(&rcp, &script, 1, false);
+    try equal(.sleep, device.radio().state());
+
+    const beacon_request = [_]u8{ 0x03, 0x08, 9, 0xff, 0xff, 0xff, 0xff, 0x07 };
+    const beacon = [_]u8{ 0x00, 0x80, 2, 0x34, 0x12, 2, 0, 0xff, 0xcf, 0 };
+    queue_tx(&rcp, &script, &beacon_request, 0);
+    medium.advance(3000);
+    rcp.process();
+    try equal(.receive, device.radio().state());
+    const peer = try peer_radio(&medium, 2);
+    try peer.transmit(&.{ .bytes = &beacon, .channel = channel, .csma_ca = false });
+    medium.advance(2000);
+    rcp.process();
+    rcp.process();
+    _ = try rx_timestamp(script.output[0..script.len]);
+}
+
+fn reset_backlogged_hdlc(dtr_drop: bool) !void {
+    var medium = sim.Medium.init(std.testing.allocator, 15);
+    defer medium.deinit();
+    var script: Script = .{};
+    var rcp: Rcp = undefined;
+    _ = try init(&rcp, &medium, &script, !dtr_drop);
+    defer rcp.deinit();
+    if (dtr_drop) start_usb(&rcp, &script, &medium);
+    set_address(&rcp, &script, 2, true);
+    const peer = try peer_radio(&medium, 1);
+    var escaped: [120]u8 = @splat(0x7e);
+    escaped[0..9].* = .{ 0x41, 0x98, 9, 0x34, 0x12, 2, 0, 1, 0 };
+    script.len = 0;
+    script.complete = false;
+    command(&rcp, &script, &protocol_get);
+    for (0..14) |_| {
+        try peer.transmit(&.{ .bytes = &escaped, .channel = channel, .csma_ca = false });
+        medium.advance(5000);
+        while (peer.poll() != null) {}
+        rcp.process();
+    }
+    script.complete = true;
+    rcp.process();
+    script.complete = false;
+    const partial = script.pending orelse return error.NoBacklog;
+    // The next encoded byte needs one or two slots, so either length can be full.
+    try expect(partial.len >= 2047 and partial.len <= 2048);
+    try expect(partial[partial.len - 1] != 0x7e);
+    script.submit_through_escape();
+    if (dtr_drop) {
+        script.drive(false);
+        rcp.process();
+        script.drive(true);
+        rcp.process();
+        medium.advance(10_000);
+        rcp.process();
+    } else command(&rcp, &script, &stack_reset);
+    try equal(1, script.aborts);
+    script.complete = true;
+    command(&rcp, &script, &protocol_get);
+    try expect_after_fragment(script.output[0..script.len], &.{
+        if (dtr_drop) &reset_software else &reset_power_on,
+        &protocol_reply,
+    });
+}
+
+test "stack reset starts fresh HDLC after an old chunk cut on an escape" {
+    try reset_backlogged_hdlc(false);
+}
+
+test "DTR reset starts fresh HDLC after an old chunk cut on an escape" {
+    try reset_backlogged_hdlc(true);
+}
+
+test "UART boot resynchronizes a host that stayed open across a chip reset" {
+    var medium = sim.Medium.init(std.testing.allocator, 30);
+    defer medium.deinit();
+    var script: Script = .{};
+    var rcp: Rcp = undefined;
+    _ = try init(&rcp, &medium, &script, true);
+    defer rcp.deinit();
+
+    // The host has a partial frame from before the chip reset.
+    const old_frame = encode(&script.output, &.{ 0x80, 6, 0x74, 0x7e });
+    script.len = (std.mem.indexOfScalar(u8, old_frame, 0x7d) orelse return error.NoEscape) + 1;
+    command(&rcp, &script, &protocol_get);
+    try expect_after_fragment(script.output[0..script.len], &.{ &reset_power_on, &protocol_reply });
+}
+
+test "rolling key sequences keep accepting installations across index wrap" {
+    var medium = sim.Medium.init(std.testing.allocator, 16);
+    defer medium.deinit();
+    var script: Script = .{};
+    var rcp: Rcp = undefined;
+    _ = try init(&rcp, &medium, &script, true);
+    defer rcp.deinit();
+    command(&rcp, &script, &phy_enable);
+    for (0..140) |sequence| {
+        var message = [_]u8{ 0x81, 3, 0x80, 0x10, 1, 0 } ++ @as([54]u8, @splat(0));
+        message[5] = @intCast(sequence % 128 + 1);
+        for (0..3) |slot| {
+            const start = 6 + slot * 18;
+            message[start] = 16;
+            @memset(message[start + 2 ..][0..16], @intCast(sequence + slot));
+        }
+        script.len = 0;
+        command(&rcp, &script, &message);
+        try expect(contains_frame(script.output[0..script.len], &.{ 0x81, 6, 0, 0 }));
+        if (sequence == 96) {
+            command(&rcp, &script, &stack_reset);
+            command(&rcp, &script, &phy_enable);
+        }
+    }
+}
+
+test "an energy scan started from sleep returns to receive with idle RX enabled" {
+    var medium = sim.Medium.init(std.testing.allocator, 17);
+    defer medium.deinit();
+    var script: Script = .{};
+    var rcp: Rcp = undefined;
+    const device = try init(&rcp, &medium, &script, true);
+    defer rcp.deinit();
+    set_address(&rcp, &script, 1, false);
+    try equal(.sleep, device.radio().state());
+    command(&rcp, &script, &.{ 0x81, 3, 0x31, channel });
+    command(&rcp, &script, &.{ 0x81, 3, 0x32, 20, 0 });
+    command(&rcp, &script, &.{ 0x81, 3, 0x30, 2 });
+    try equal(.energy_scan, device.radio().state());
+    medium.advance(25_000);
+    rcp.process();
+    try equal(.receive, device.radio().state());
+}
+
+test "staged transmit refusal keeps the last accepted idle state" {
+    for ([_]bool{ false, true }) |enabled| {
+        var medium = sim.Medium.init(std.testing.allocator, 18);
+        defer medium.deinit();
+        var script: Script = .{};
+        var rcp: Rcp = undefined;
+        const device = try init(&rcp, &medium, &script, true);
+        defer rcp.deinit();
+        set_address(&rcp, &script, 1, false);
+        command(&rcp, &script, &.{ 0x81, 3, 0x3b, @intFromBool(enabled) });
+        device.hold_tx_admission = true;
+        queue_tx(&rcp, &script, &data, 0);
+        try equal(.sleep, device.radio().state());
+        medium.advance(10_001);
+        rcp.process();
+        rcp.process();
+        try equal(0, medium.frames().len);
+        try equal(.sleep, device.radio().state());
+    }
+}
+
+fn check_owned_retune(during_ack: bool) !void {
+    var medium = sim.Medium.init(std.testing.allocator, 31);
+    defer medium.deinit();
+    var script: Script = .{};
+    var rcp: Rcp = undefined;
+    const device = try init(&rcp, &medium, &script, true);
+    defer rcp.deinit();
+    set_address(&rcp, &script, 2, true);
+    const peer = try peer_radio(&medium, 1);
+    try peer.transmit(&.{ .bytes = &data, .channel = channel, .csma_ca = false, .max_frame_retries = 0 });
+    medium.advance(if (during_ack) 600 else 200);
+    if (during_ack) {
+        try expect(device.auto_ack != null);
+    } else {
+        try expect(device.owned != null);
+    }
+    command(&rcp, &script, &.{ 0x81, 3, 0x21, channel + 1 });
+    try expect(contains_frame(script.output[0..script.len], &.{ 0x81, 6, 0x21, channel + 1 }));
+    if (during_ack) {
+        try expect(device.auto_ack != null);
+    } else {
+        try expect(device.owned != null);
+    }
+    medium.advance(2200);
+    rcp.process();
+    rcp.process();
+    try equal(2, medium.frames().len);
+    _ = try rx_timestamp(script.output[0..script.len]);
+    try equal(channel + 1, device.receive_channel.?);
+}
+
+test "Spinel retune preserves an owned reception" {
+    try check_owned_retune(false);
+}
+
+test "Spinel retune preserves an automatic ACK" {
+    try check_owned_retune(true);
+}
+
+test "raw sleep closes a data-poll response window" {
+    var medium = sim.Medium.init(std.testing.allocator, 32);
+    defer medium.deinit();
+    var script: Script = .{};
+    var rcp: Rcp = undefined;
+    const device = try init(&rcp, &medium, &script, true);
+    defer rcp.deinit();
+    set_address(&rcp, &script, 1, false);
+    command(&rcp, &script, &.{ 0x81, 3, 0x3b, 0 });
+    const peer = try peer_radio(&medium, 2);
+    try peer.receive(channel);
+    queue_tx(&rcp, &script, &poll_frame, 0);
+    medium.advance(1600);
+    try expect(device.response != null);
+    command(&rcp, &script, &.{ 0x81, 3, 0x37, 0 });
+    try expect(contains_frame(script.output[0..script.len], &.{ 0x81, 6, 0x37, 0 }));
+    try equal(null, device.response);
+    try equal(.sleep, device.radio().state());
+}
+
+test "quarantine completes an accepted raw TX with retries remaining" {
+    for ([_]enum { active, retry_backoff, csma }{ .active, .retry_backoff, .csma }) |phase| {
+        var medium = sim.Medium.init(std.testing.allocator, 33);
+        defer medium.deinit();
+        var script: Script = .{};
+        var rcp: Rcp = undefined;
+        const device = try init(&rcp, &medium, &script, true);
+        defer rcp.deinit();
+        set_address(&rcp, &script, 1, true);
+        queue_tx_with_tid(&rcp, &script, &poll_frame, channel + 1, if (phase == .csma) null else 3, 2);
+        try equal(.tx, rcp.adapter.phase);
+        if (phase == .csma) try equal(.backoff, device.tx.?.phase);
+        if (phase == .retry_backoff) {
+            // The first retry has a zero backoff. Advance past each ACK
+            // timeout, stopping as soon as SubMac arms a nonzero backoff.
+            for (0..3) |_| {
+                medium.advance(2400);
+                rcp.process();
+                if (rcp.adapter.phase == .receive or rcp.adapter.phase == .sleep) break;
+            }
+            try equal(.receive, rcp.adapter.phase);
+            try expect(rcp.owner.alarms[0] != null or rcp.owner.alarms[1] != null);
+        }
+        const frames_before_fault = medium.frames().len;
+        if (phase != .retry_backoff) try equal(@as(usize, 0), frames_before_fault);
+        device.quarantined = true;
+        device.inject_fault(.unexpected_disabled);
+        rcp.process();
+        medium.advance(10_000);
+        rcp.process();
+        try equal(@as(usize, 1), count_frames(script.output[0..script.len], &.{ 0x82, 6, 0, 0x8b, 0x80, 1, 0, 0 }));
+        try equal(null, device.tuned_channel());
+        try equal(frames_before_fault, medium.frames().len);
+    }
+}
+
+test "fault aborting raw TX preserves RX-on-when-idle false" {
+    var medium = sim.Medium.init(std.testing.allocator, 33);
+    defer medium.deinit();
+    var script: Script = .{};
+    var rcp: Rcp = undefined;
+    const device = try init(&rcp, &medium, &script, true);
+    defer rcp.deinit();
+    set_address(&rcp, &script, 1, false);
+    command(&rcp, &script, &.{ 0x81, 3, 0x3b, 0 });
+    queue_tx(&rcp, &script, &data, 0);
+    try equal(.transmit, device.radio().state());
+    device.inject_fault(.unexpected_disabled);
+    rcp.process();
+    rcp.process();
+    try expect(contains_frame(script.output[0..script.len], &.{ 0x82, 6, 0, 0x8b, 0x80, 1, 0, 0 }));
+    try equal(null, device.receive_request);
+    try equal(.sleep, device.radio().state());
+}
+
+test "repeating RX-on-when-idle false keeps an explicit one-shot" {
+    var medium = sim.Medium.init(std.testing.allocator, 34);
+    defer medium.deinit();
+    var script: Script = .{};
+    var rcp: Rcp = undefined;
+    const device = try init(&rcp, &medium, &script, true);
+    defer rcp.deinit();
+    set_address(&rcp, &script, 2, false);
+    command(&rcp, &script, &.{ 0x81, 3, 0x3b, 0 });
+    command(&rcp, &script, &.{ 0x81, 3, 0x37, 1 });
+    const request = device.receive_request orelse return error.MissingReceive;
+    command(&rcp, &script, &.{ 0x82, 3, 0x3b, 0 });
+    try expect(contains_frame(script.output[0..script.len], &.{ 0x82, 6, 0, 0 }));
+    try equal(@as(?u64, request), device.receive_request);
+}
+
+test "invalid PHY_CHAN leaves the previous streaming channel intact" {
+    var medium = sim.Medium.init(std.testing.allocator, 35);
+    defer medium.deinit();
+    var script: Script = .{};
+    var rcp: Rcp = undefined;
+    const device = try init(&rcp, &medium, &script, true);
+    defer rcp.deinit();
+    set_address(&rcp, &script, 2, true);
+    for ([_][]const u8{ &.{5}, &.{ 0x8f, 2 } }) |invalid| {
+        var message = [_]u8{ 0x82, 3, 0x21, 0, 0 };
+        @memcpy(message[3..][0..invalid.len], invalid);
+        command(&rcp, &script, message[0 .. 3 + invalid.len]);
+        try expect(contains_frame(script.output[0..script.len], &.{ 0x82, 6, 0, 3 }));
+        command(&rcp, &script, &.{ 0x83, 2, 0x21 });
+        try expect(contains_frame(script.output[0..script.len], &.{ 0x83, 6, 0x21, channel }));
+        try equal(channel, device.receive_channel.?);
+    }
+}
+
+test "raw stream rejects a previously stored invalid channel" {
+    var medium = sim.Medium.init(std.testing.allocator, 36);
+    defer medium.deinit();
+    var script: Script = .{};
+    var rcp: Rcp = undefined;
+    const device = try init(&rcp, &medium, &script, true);
+    defer rcp.deinit();
+    set_address(&rcp, &script, 2, false);
+    // The direct LinkRaw channel setter can supply a channel without Spinel validation.
+    try expect(ot.c.otLinkSetChannel(rcp.instance, 5) == ot.c.OT_ERROR_NONE);
+    command(&rcp, &script, &.{ 0x82, 3, 0x37, 1 });
+    try expect(contains_frame(script.output[0..script.len], &.{ 0x82, 6, 0, 3 }));
+    try equal(.sleep, device.radio().state());
+    command(&rcp, &script, &.{ 0x83, 2, 0x37 });
+    try expect(contains_frame(script.output[0..script.len], &.{ 0x83, 6, 0x37, 0 }));
+}
+
+test "Spinel admits windows and waits on TX and scans during an owned exchange" {
+    const Work = enum { receive_at, tx, scan, disable };
+    for ([_]Work{ .receive_at, .tx, .scan, .disable }) |work| {
+        for ([_]bool{ false, true }) |during_ack| {
+            var medium = sim.Medium.init(std.testing.allocator, 37);
+            defer medium.deinit();
+            var script: Script = .{};
+            var rcp: Rcp = undefined;
+            const device = try init(&rcp, &medium, &script, true);
+            defer rcp.deinit();
+            set_address(&rcp, &script, 2, true);
+            prepare_scan(&rcp, &script, 5);
+            const peer = try peer_radio(&medium, 1);
+            try peer.transmit(&.{ .bytes = &data, .channel = channel, .csma_ca = false, .max_frame_retries = 0 });
+            medium.advance(if (during_ack) 600 else 200);
+            if (during_ack) try expect(device.auto_ack != null) else try expect(device.owned != null);
+            script.len = 0;
+            switch (work) {
+                .receive_at => {
+                    schedule_window(&rcp, &script, device.radio().now_us());
+                    try expect(device.next_window != null);
+                },
+                .tx => {
+                    queue_tx(&rcp, &script, &data, 0);
+                    try equal(null, device.tx);
+                },
+                .scan => {
+                    command(&rcp, &script, &.{ 0x81, 3, 0x30, 2 });
+                    try equal(null, device.measurement);
+                },
+                .disable => {
+                    command(&rcp, &script, &.{ 0x81, 3, 0x20, 0 });
+                    try equal(.disabled, device.radio().state());
+                    try equal(null, device.owned);
+                    try equal(null, device.auto_ack);
+                    medium.advance(2200);
+                    rcp.process();
+                    try std.testing.expectError(error.NoReceivedRadioFrame, rx_timestamp(script.output[0..script.len]));
+                    continue;
+                },
+            }
+            medium.advance(2200);
+            rcp.process();
+            rcp.process();
+            try equal(2, medium.frames().len);
+            _ = try rx_timestamp(script.output[0..script.len]);
+            try equal(@as(sim.Radio.State, switch (work) {
+                .receive_at => .receive,
+                .tx => .transmit,
+                .scan => .energy_scan,
+                .disable => unreachable,
+            }), device.radio().state());
+        }
+    }
+}
+
+test "Spinel ordinary operations take precedence over an active timed window" {
+    const Work = enum { receive, receive_at, tx, scan, disable };
+    for ([_]Work{ .receive, .receive_at, .tx, .scan, .disable }) |work| {
+        var medium = sim.Medium.init(std.testing.allocator, 38);
+        defer medium.deinit();
+        var script: Script = .{};
+        var rcp: Rcp = undefined;
+        const device = try init(&rcp, &medium, &script, true);
+        defer rcp.deinit();
+        set_address(&rcp, &script, 1, false);
+        command(&rcp, &script, &.{ 0x81, 3, 0x3b, 0 });
+        prepare_scan(&rcp, &script, 3);
+        schedule_window(&rcp, &script, device.radio().now_us());
+        medium.advance(20_001);
+        const window = device.window orelse return error.MissingWindow;
+        try equal(.receive, device.radio().state());
+        switch (work) {
+            .receive => {
+                command(&rcp, &script, &.{ 0x81, 3, 0x21, channel + 1 });
+                command(&rcp, &script, &.{ 0x81, 3, 0x37, 1 });
+                try equal(channel + 1, device.receive_channel.?);
+                try expect(device.receive_request != null);
+            },
+            .receive_at => {
+                schedule_window(&rcp, &script, device.radio().now_us());
+                try expect(device.next_window != null);
+            },
+            .tx => {
+                queue_tx(&rcp, &script, &data, 0);
+                try equal(.transmit, device.radio().state());
+                medium.advance(3000);
+                rcp.process();
+                try equal(.receive, device.radio().state());
+            },
+            .scan => {
+                command(&rcp, &script, &.{ 0x81, 3, 0x30, 2 });
+                try equal(.energy_scan, device.radio().state());
+            },
+            .disable => {
+                command(&rcp, &script, &.{ 0x81, 3, 0x20, 0 });
+                try equal(null, device.window);
+                try equal(.disabled, device.radio().state());
+                continue;
+            },
+        }
+        try equal(window, device.window.?);
+    }
+}
+
+test "PHY_CHAN reports HAL refusal and rolls back the link channel" {
+    const Reject = struct {
+        fn receive(ptr: *anyopaque, requested: u8) sim.Radio.Error!void {
+            if (requested == channel + 1) return error.Busy;
+            return sim.SimRadio.receive_after_exchange(ptr, requested);
+        }
+    };
+    var medium = sim.Medium.init(std.testing.allocator, 39);
+    defer medium.deinit();
+    var script: Script = .{};
+    var rcp: Rcp = undefined;
+    const device = try init(&rcp, &medium, &script, true);
+    defer rcp.deinit();
+    rcp.radio_state.receive_after_exchange = Reject.receive;
+    set_address(&rcp, &script, 2, true);
+
+    command(&rcp, &script, &.{ 0x82, 3, 0x21, channel + 1 });
+    try expect(contains_frame(script.output[0..script.len], &.{ 0x82, 6, 0, 12 }));
+    command(&rcp, &script, &.{ 0x83, 2, 0x21 });
+    try expect(contains_frame(script.output[0..script.len], &.{ 0x83, 6, 0x21, channel }));
+    try equal(channel, device.receive_channel.?);
+}
+
+test "fault during final ACK wait does not invent a one-shot" {
+    var medium = sim.Medium.init(std.testing.allocator, 40);
+    defer medium.deinit();
+    var script: Script = .{};
+    var rcp: Rcp = undefined;
+    const device = try init(&rcp, &medium, &script, true);
+    defer rcp.deinit();
+    set_address(&rcp, &script, 1, false);
+    command(&rcp, &script, &.{ 0x81, 3, 0x3b, 0 });
+    queue_tx(&rcp, &script, &data, 0);
+    medium.advance(600);
+    try equal(.waiting_ack, device.tx.?.phase);
+    device.inject_fault(.unexpected_disabled);
+    rcp.process();
+    rcp.process();
+    try expect(contains_frame(script.output[0..script.len], &.{ 0x82, 6, 0, 17, 0, 0 }));
+    try equal(null, device.receive_request);
+    try equal(.sleep, device.radio().state());
+}
+
+test "fault after a received frame does not resurrect its consumed one-shot" {
+    var medium = sim.Medium.init(std.testing.allocator, 41);
+    defer medium.deinit();
+    var script: Script = .{};
+    var rcp: Rcp = undefined;
+    const device = try init(&rcp, &medium, &script, true);
+    defer rcp.deinit();
+    set_address(&rcp, &script, 2, false);
+    command(&rcp, &script, &.{ 0x81, 3, 0x3b, 0 });
+    command(&rcp, &script, &.{ 0x81, 3, 0x37, 1 });
+    try expect(device.receive_request != null);
+    const peer = try peer_radio(&medium, 1);
+    try peer.transmit(&.{ .bytes = &data, .channel = channel, .csma_ca = false, .max_frame_retries = 0 });
+    medium.advance(2400);
+    // The HAL consumed the request before foreground delivered the queued frame.
+    try equal(null, device.receive_request);
+    device.inject_fault(.unexpected_disabled);
+    rcp.process();
+    rcp.process();
+    _ = try rx_timestamp(script.output[0..script.len]);
+    try equal(null, device.receive_request);
+    try equal(.sleep, device.radio().state());
+}
+
+test "redundant PHY_CHAN and stream enable do not renew an owned one-shot" {
+    for ([_][]const u8{ &.{ 0x82, 3, 0x21, channel }, &.{ 0x82, 3, 0x37, 1 } }) |repeat| {
+        var medium = sim.Medium.init(std.testing.allocator, 42);
+        defer medium.deinit();
+        var script: Script = .{};
+        var rcp: Rcp = undefined;
+        const device = try init(&rcp, &medium, &script, true);
+        defer rcp.deinit();
+        set_address(&rcp, &script, 2, false);
+        command(&rcp, &script, &.{ 0x81, 3, 0x3b, 0 });
+        command(&rcp, &script, &.{ 0x81, 3, 0x37, 1 });
+        const request = device.receive_request orelse return error.MissingReceive;
+        const peer = try peer_radio(&medium, 1);
+        const tx: sim.Radio.TxRequest = .{ .bytes = &data, .channel = channel, .csma_ca = false, .max_frame_retries = 0 };
+        try peer.transmit(&tx);
+        medium.advance(200);
+        try expect(device.owned != null);
+        command(&rcp, &script, repeat);
+        try equal(@as(?u64, request), device.receive_request);
+        medium.advance(2200);
+        rcp.process();
+        rcp.process();
+        _ = try rx_timestamp(script.output[0..script.len]);
+        try equal(.sleep, device.radio().state());
+        // Drain the peer's terminal before sending a second frame.
+        while (peer.poll() != null) {}
+        try peer.transmit(&tx);
+        medium.advance(2400);
+        try equal(3, medium.frames().len);
+    }
+}
+
+test "fault recovery restores a genuinely unconsumed one-shot" {
+    var medium = sim.Medium.init(std.testing.allocator, 43);
+    defer medium.deinit();
+    var script: Script = .{};
+    var rcp: Rcp = undefined;
+    const device = try init(&rcp, &medium, &script, true);
+    defer rcp.deinit();
+    set_address(&rcp, &script, 2, false);
+    command(&rcp, &script, &.{ 0x81, 3, 0x3b, 0 });
+    command(&rcp, &script, &.{ 0x81, 3, 0x37, 1 });
+    try expect(device.receive_request != null);
+    device.inject_fault(.unexpected_disabled);
+    rcp.process();
+    try expect(device.receive_request != null);
+    try equal(channel, device.receive_channel.?);
+    const peer = try peer_radio(&medium, 1);
+    try peer.transmit(&.{ .bytes = &data, .channel = channel, .csma_ca = false, .max_frame_retries = 0 });
+    medium.advance(2400);
+    rcp.process();
+    rcp.process();
+    _ = try rx_timestamp(script.output[0..script.len]);
+    try equal(null, device.receive_request);
+    try equal(.sleep, device.radio().state());
+}
+
+fn check_rejected_tx_channel(explicit_post_tx_channel: bool) !void {
+    var medium = sim.Medium.init(std.testing.allocator, 44);
+    defer medium.deinit();
+    var script: Script = .{};
+    var rcp: Rcp = undefined;
+    const device = try init(&rcp, &medium, &script, true);
+    defer rcp.deinit();
+    set_address(&rcp, &script, 2, true);
+    const sample = script.len;
+    const request = [_]u8{ 0x82, 3, 0x71, data.len + 2, 0 } ++ data ++
+        [_]u8{ 0, 0, 5, 0, 0, 0 };
+    const with_rx_channel = request ++ @as([11]u8, @splat(0)) ++ [_]u8{channel + 1};
+    command(&rcp, &script, if (explicit_post_tx_channel) &with_rx_channel else &request);
+    // The native status is SPINEL_STATUS_STACK_NATIVE__BEGIN + OT_ERROR_ABORT.
+    try expect(contains_frame(script.output[sample..script.len], &.{ 0x82, 6, 0, 0x8b, 0x80, 1, 0, 0 }));
+    try equal(0, medium.frames().len);
+    try equal(channel, rcp.adapter.rx_channel);
+    try equal(channel, device.receive_channel.?);
+    try equal(.receive, device.radio().state());
+    command(&rcp, &script, &.{ 0x81, 2, 0x26 });
+    try expect(contains_frame(script.output[sample..script.len], &.{ 0x81, 6, 0x26, @bitCast(@as(i8, -105)) }));
+}
+
+test "an out-of-band STREAM_RAW channel leaves RSSI and the listening channel intact" {
+    try check_rejected_tx_channel(false);
+    try check_rejected_tx_channel(true);
+}
+
+test "fault during a poll window restores the RCP's accepted Receive" {
+    var medium = sim.Medium.init(std.testing.allocator, 45);
+    defer medium.deinit();
+    var script: Script = .{};
+    var rcp: Rcp = undefined;
+    const device = try init(&rcp, &medium, &script, true);
+    defer rcp.deinit();
+    set_address(&rcp, &script, 1, false);
+    command(&rcp, &script, &.{ 0x81, 3, 0x3b, 0 });
+    const peer = try peer_radio(&medium, 2);
+    try peer.receive(channel);
+    queue_tx(&rcp, &script, &poll_frame, 0);
+    medium.advance(1600);
+    rcp.process();
+    try expect(device.response != null);
+    command(&rcp, &script, &.{ 0x81, 3, 0x37, 1 });
+    try expect(contains_frame(script.output[0..script.len], &.{ 0x81, 6, 0x37, 1 }));
+    device.inject_fault(.unexpected_disabled);
+    rcp.process();
+    try equal(.receive, device.radio().state());
+    try expect(device.receive_request != null);
+    try equal(channel, device.receive_channel.?);
+}
+
+test "bootloader reset without a hook returns unimplemented and keeps Spinel live" {
+    var medium = sim.Medium.init(std.testing.allocator, 46);
+    defer medium.deinit();
+    var script: Script = .{};
+    var rcp: Rcp = undefined;
+    _ = try init(&rcp, &medium, &script, true);
+    defer rcp.deinit();
+    for ([_]u8{ 0x81, 0x80 }) |header| {
+        const start = script.len;
+        command(&rcp, &script, &.{ header, 1, 3 });
+        try expect(contains_frame(script.output[start..script.len], &.{ header, 6, 0, 2 }));
+    }
+    try equal(0, script.aborts);
+    command(&rcp, &script, &.{ 0x82, 0 });
+    try expect(contains_frame(script.output[0..script.len], &.{ 0x82, 6, 0, 0 }));
+}
+
+fn check_bootloader_ordering(tid: u8) !void {
+    const Hook = struct {
+        var script: *Script = undefined;
+        var wire_len: ?usize = null;
+        fn enter() void {
+            std.debug.assert(wire_len == null);
+            wire_len = script.len;
+        }
+    };
+    var medium = sim.Medium.init(std.testing.allocator, 47);
+    defer medium.deinit();
+    var script: Script = .{ .bootloader = Hook.enter };
+    Hook.script = &script;
+    Hook.wire_len = null;
+    var rcp: Rcp = undefined;
+    const device = try init(&rcp, &medium, &script, true);
+    defer rcp.deinit();
+    set_address(&rcp, &script, 1, true);
+    script.len = 0;
+    script.complete = false;
+
+    var packet: [32]u8 = undefined;
+    script.input = encode(&packet, &.{ 0x81, 2, 0x21 });
+    rcp.process();
+    try expect(script.pending != null);
+    script.input = encode(&packet, &.{ 0x80 | tid, 1, 3 });
+    rcp.process();
+    rcp.process();
+    try equal(null, Hook.wire_len);
+    try equal(0, script.len);
+    try equal(.receive, device.radio().state());
+
+    script.complete = true;
+    rcp.process();
+    if (tid != 0) try equal(null, Hook.wire_len);
+    for (0..4) |_| rcp.process();
+    const wire_len = Hook.wire_len orelse return error.BootloaderNotCalled;
+    try equal(script.len, wire_len);
+    var reader: WireReader = .{ .wire = script.output[0..wire_len] };
+    try std.testing.expectEqualSlices(u8, &.{ 0x81, 6, 0x21, channel }, (try reader.next()).?);
+    if (tid != 0) try std.testing.expectEqualSlices(u8, &.{ 0x80 | tid, 6, 0, 0 }, (try reader.next()).?);
+    try equal(null, try reader.next());
+    try equal(.disabled, device.radio().state());
+}
+
+test "bootloader hook drains earlier replies and acknowledges tagged resets before entry" {
+    try check_bootloader_ordering(0); // SpinelDriver::SendReset uses TID zero.
+    try check_bootloader_ordering(2);
+}

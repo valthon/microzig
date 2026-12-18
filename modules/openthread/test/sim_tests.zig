@@ -754,6 +754,35 @@ test "power cut after an on-air attempt preserves the audit and accepts a restor
     try medium.audit_security(.{});
 }
 
+test "RCP launch rejected before airtime keeps live receive and falls back after sleep" {
+    for ([_]bool{ false, true }) |dormant| {
+        var medium = sim.Medium.init(std.testing.allocator, 7);
+        defer medium.deinit();
+        const device = try add(&medium, 1, .{});
+        const radio = device.radio();
+        try radio.receive(channel);
+        try radio.set_rx_on_when_idle(true);
+        if (dormant) try radio.sleep();
+        try radio.set_mac_keys(&key_set);
+        try sim.SimRadio.transmit_with_poll_response(radio.ptr, &.{
+            .bytes = &secured_data,
+            .channel = channel + 1,
+            .tx_at_us = radio.now_us() + 2000,
+            .csma_ca = false,
+            .max_frame_retries = 0,
+            .receive_after = true,
+            .security = .assign_counter,
+        }, true);
+        var removed = key_set;
+        removed.index = 0;
+        try radio.set_mac_keys(&removed);
+        medium.advance(4000);
+        try equal(.failed, (try terminal(radio)).status);
+        try equal(@as(usize, 0), medium.frames().len);
+        try equal(@as(?u8, if (dormant) channel + 1 else channel), device.tuned_channel());
+    }
+}
+
 test "busy timed CCA spends no key counter and opens receive_after on failure" {
     var medium = sim.Medium.init(std.testing.allocator, 7);
     defer medium.deinit();
@@ -909,7 +938,7 @@ test "response RX cannot consume renewal, including renewal during its ACK" {
     try equal(.sleep, child.state());
 }
 
-test "measurements and timed launch retire a live response and its renewal" {
+test "measurements and timed launch promote a Receive queued behind a poll response" {
     const Work = enum { cca, scan, timed, timed_receive_after };
     for (std.enums.values(Work)) |work| {
         var medium = sim.Medium.init(std.testing.allocator, 19);
@@ -942,15 +971,11 @@ test "measurements and timed launch retire a live response and its renewal" {
                 try equal(.sent, (try terminal(child)).status);
             },
         }
-        try send(parent, &broadcast); // Old response channel.
+        try send(parent, &broadcast); // The accepted Receive is on the old poll channel.
         medium.advance(1000);
-        try equal(null, child.poll());
+        try equal(@as(u8, channel), (try receive(child)).channel);
         _ = try terminal(parent);
-        if (work == .timed_receive_after) {
-            try parent.transmit(&.{ .bytes = &broadcast, .channel = channel + 1, .csma_ca = false });
-            medium.advance(1000);
-            try equal(@as(u8, channel + 1), (try receive(child)).channel);
-        } else try equal(.sleep, child.state());
+        try equal(if (work == .timed_receive_after) sim.Radio.State.receive else .sleep, child.state());
     }
 }
 

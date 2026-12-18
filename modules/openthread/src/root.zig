@@ -13,18 +13,24 @@ pub const abi = @import("abi.zig");
 pub const settings = @import("settings.zig");
 /// OpenThread's command line, with the package's `cli` option.
 pub const cli = if (options.cli) @import("cli.zig") else @compileError("build the openthread package with .cli = true");
+pub const Rcp = if (routing.is_rcp) @import("rcp.zig").Rcp else @compileError("build the openthread package with .role = .rcp");
 pub const FatalCause = @import("radio.zig").FatalCause;
 
 comptime {
     _ = alarm;
     _ = abi;
-    _ = @import("platform.zig");
+    if (routing.is_rcp) {
+        _ = Rcp;
+    } else {
+        _ = @import("platform.zig");
+    }
     _ = @import("crypto.zig");
     _ = @import("crypto_hooks.zig");
     _ = @import("radio.zig");
 }
 
 pub fn Node(comptime config: struct { Settings: type, settings_config: settings.Config = .{} }) type {
+    if (routing.is_rcp) @compileError("Node requires the ftd or mtd role");
     if (options.role == .ftd and config.settings_config.max_children < options.max_children)
         @compileError("the settings must have a slot for each child");
     return struct {
