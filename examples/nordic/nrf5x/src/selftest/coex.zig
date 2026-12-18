@@ -51,7 +51,8 @@
 //! The DUT checks actual interval from HCI and retains any mismatch. The
 //! C6 logs each interval change and its cumulative count. reason_XX counts
 //! unsolicited disconnects through the boundary drain. Only a matching
-//! submitted local teardown is excluded from ble_disconnects.
+//! submitted local teardown is excluded from ble_disconnects (0x16, or 0x22
+//! once the controller has accepted the Disconnect).
 //!
 //! T6 max_rx, rx_aborted and acks_withheld record cutoff evidence during
 //! max-length AR-set traffic. Blocking results lack BLE-overlap timestamps.
@@ -751,6 +752,7 @@ fn receive_hci(_: *anyopaque, timeout_ms: u32) Transport.Error!Transport.Packet 
     if (packet.kind != .event) return packet;
     const bytes = packet.data();
     observe_interval(bytes);
+    if (teardown) |*target| target.observe_command_status(bytes);
     // Disconnection Complete, Bluetooth Core v6.2 Vol 4 Part E §7.7.5.
     if (bytes.len == 6 and bytes[0] == 5 and bytes[2] == 0 and
         host.connection == std.mem.readInt(u16, bytes[3..5], .little))
@@ -758,8 +760,8 @@ fn receive_hci(_: *anyopaque, timeout_ms: u32) Transport.Error!Transport.Packet 
         hci_interval = null;
         if (active) |w| {
             if (teardown) |target| {
-                // Local Host Terminated Connection (Core v6.2 Vol 2 Part D §2.22).
-                // A remote or supervision loss can race the command for this link.
+                // The teardown's own local termination (Teardown.matches). A remote or
+                // supervision loss can race the command for this link.
                 if (target.matches(host.connection.?, host.connection_epoch, bytes[5]))
                     return packet;
             }
