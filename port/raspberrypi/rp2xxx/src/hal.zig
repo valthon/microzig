@@ -195,4 +195,9 @@ test "hal tests" {
     _ = uart;
     _ = mutex;
     _ = sha256;
+    _ = resets;
+    _ = @import("hal/watchdog_time.zig");
+    _ = @import("hal/low_power_plan.zig");
+    _ = @import("hal/multicore.zig");
+    _ = @import("hal/dormant_clock_plan.zig");
 }

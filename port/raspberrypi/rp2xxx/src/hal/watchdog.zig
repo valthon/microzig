@@ -4,6 +4,8 @@ const WATCHDOG = microzig.chip.peripherals.WATCHDOG;
 const PSM = microzig.chip.peripherals.PSM;
 const hw = @import("hw.zig");
 const chip = @import("compatibility.zig").chip;
+const timer = @import("system_timer.zig").num(0);
+const watchdog_time = @import("watchdog_time.zig");
 
 pub const Config =
     switch (chip) {
@@ -19,9 +21,13 @@ pub const Config =
     };
 
 var previous_watchdog_delay: ?u24 = null;
+// As with the watchdog registers, callers serialize watchdog use across cores.
+var rp2040_time: ?watchdog_time.RunTime = null;
 
 /// Configure and enable the watchdog timer
 pub fn apply(config: Config) void {
+    const cs = microzig.interrupt.enter_critical_section();
+    defer cs.leave();
     previous_watchdog_delay = config.duration_us;
 
     // Disable WD during changing settings
@@ -79,10 +85,8 @@ pub fn apply(config: Config) void {
 
     // See errata RP2040-E1, duration needs to be multiplied by 2 for RP2040
     const duration: u24 = if (chip == .RP2040) @as(u24, config.duration_us) << 1 else config.duration_us;
-    WATCHDOG.LOAD.write(.{
-        .LOAD = duration,
-    });
-    hw.set_alias(&WATCHDOG.CTRL).write(.{
+    load(duration);
+    WATCHDOG.CTRL.write(.{
         .TIME = 0,
         .PAUSE_JTAG = if (config.pause_during_debug) 1 else 0,
         .PAUSE_DBG0 = if (config.pause_during_debug) 1 else 0,
@@ -100,6 +104,12 @@ const WATCHDOG_NON_REBOOT_MAGIC: usize = 0x6ab73121;
 
 /// Enable (resume) the watchdog timer
 pub fn enable() void {
+    const cs = microzig.interrupt.enter_critical_section();
+    defer cs.leave();
+    if (chip == .RP2040) if (rp2040_time) |*timing| {
+        if (timing.started_at == null and timing.timer_unchanged(timer.timing_stamp()))
+            timing.started_at = timer.read();
+    };
     // Update scratch[4] to distinguish from both the magic number used for rebooting to a
     // specific address, or 0 used to reboot into regular flash path
     WATCHDOG.SCRATCH4.write(.{ .SCRATCH4 = WATCHDOG_NON_REBOOT_MAGIC });
@@ -116,6 +126,8 @@ pub fn enable() void {
 
 /// Disable (pause) the watchdog timer
 pub inline fn disable() void {
+    const cs = microzig.interrupt.enter_critical_section();
+    defer cs.leave();
     hw.clear_alias(&WATCHDOG.CTRL).write(.{
         .TIME = 0,
         .PAUSE_JTAG = 0,
@@ -124,6 +136,15 @@ pub inline fn disable() void {
         .ENABLE = 1,
         .TRIGGER = 0,
     });
+    if (chip == .RP2040) if (rp2040_time) |*timing| {
+        if (timing.started_at != null) {
+            if (timing.timer_unchanged(timer.timing_stamp())) {
+                timing.pause(timer.read());
+            } else {
+                timing.started_at = null;
+            }
+        }
+    };
 }
 
 /// Update the watchdog delay (pet the watchdog), this should be called periodically
@@ -131,13 +152,27 @@ pub inline fn disable() void {
 ///
 /// null for new_delay uses the previously configured delay from apply()
 pub fn update(delay_us: ?u24) void {
+    const cs = microzig.interrupt.enter_critical_section();
+    defer cs.leave();
     var duration_us: u24 = if (delay_us) |nd| nd else if (previous_watchdog_delay) |pd| pd else std.debug.panic("update() called before watchdog configured with apply()", .{});
 
     // See errata RP2040-E1, duration needs to be multiplied by 2 for RP2040
     if (chip == .RP2040) duration_us = duration_us << 1;
-    WATCHDOG.LOAD.write(.{
-        .LOAD = duration_us,
-    });
+    load(duration_us);
+}
+
+fn load(ticks: u24) void {
+    // Sample before the write to keep the remaining budget conservative.
+    if (chip == .RP2040) {
+        const stamp = timer.timing_stamp();
+        const started_at = if (stamp != null and WATCHDOG.CTRL.read().ENABLE != 0) timer.read() else null;
+        rp2040_time = .{
+            .loaded_us = ticks / 2,
+            .started_at = started_at,
+            .timer_stamp = if (timer.timing_stamp() == stamp) stamp else null,
+        };
+    }
+    WATCHDOG.LOAD.write(.{ .LOAD = ticks });
 }
 
 /// Force a watchdog processor reset to occur
@@ -154,16 +189,28 @@ pub inline fn force() void {
     });
 }
 
-/// The remaining us until a watchdog triggers
-///
-/// NOTE: Due to a silicon bug on the RP2040 this always
-///       just returns the configured ticks, NOT the remaining
-///       ticks. RP2350 functions as expected.
+/// RP2040 D6: whether the elapsed-time record is tracking a running watchdog.
+pub fn tracks_enabled() bool {
+    return if (rp2040_time) |timing| timing.started_at != null and timing.timer_unchanged(timer.timing_stamp()) else false;
+}
+
+/// The remaining microseconds until a watchdog triggers.
+/// RP2040 §4.7.2 and erratum E1: retain the programmed LOAD in
+/// microseconds and subtract elapsed TIMER ticks. CTRL.TIME is unreliable
+/// (Pico SDK hardware/watchdog.h). Explicit HAL pauses stop accumulating
+/// elapsed time. Debug halts can make the estimate conservative.
 pub fn remaining_us() u24 {
-    const rd = WATCHDOG.CTRL.read();
     return switch (chip) {
-        .RP2040 => rd.TIME / 2,
-        .RP2350 => rd.TIME,
+        .RP2040 => remaining: {
+            const cs = microzig.interrupt.enter_critical_section();
+            defer cs.leave();
+            const timing = rp2040_time orelse break :remaining 0;
+            if (!timing.timer_unchanged(timer.timing_stamp())) break :remaining 0;
+            const now = if (timing.started_at != null) timer.read() else 0;
+            if (!timing.timer_unchanged(timer.timing_stamp())) break :remaining 0;
+            break :remaining timing.remaining_us(now);
+        },
+        .RP2350 => WATCHDOG.CTRL.read().TIME,
     };
 }
 
