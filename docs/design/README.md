@@ -89,3 +89,5 @@ Sections, in order (leave out a section that does not apply; never leave a headi
 | [Thread on the ESP32-C6 and ESP32-H2](esp-openthread.md) | Thread 1.4 radio contracts on the ESP MAC, crypto accelerators, entropy, examples (design) |
 | [Zigbee stack choice](zigbee.md) | candidate stacks, licences and porting surface for Zigbee (proposal) |
 | [Zigbee on ESP](zigbee-esp.md) | ESP Zigbee package over the 802.15.4 interface and the pending hardware integration |
+| [ESP CLIC trap path and interrupt API](esp-clic.md) | CLIC levels, threshold and nesting for the S31 and P4, consumer trace (design) |
+| [ESP32-S31 bring-up](esp32-s31.md) | phase-1 target, HP_SYS_CLKRST clocks and regulator step, TRNG, USJ and board (design) |

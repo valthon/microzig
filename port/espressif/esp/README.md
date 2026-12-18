@@ -8,6 +8,10 @@ SVD is copied from https://github.com/esp-rs/esp-pacs
 [esp-pacs base SVD](https://github.com/esp-rs/esp-pacs/blob/fe53e6c7a5829f3a2f9e445146ebf0e794703bb7/esp32h2/svd/esp32h2.base.svd)
 at commit `fe53e6c7a5829f3a2f9e445146ebf0e794703bb7`.
 
+`src/chips/ESP32-S31.svd` is byte-for-byte the
+[esp-pacs base SVD](https://github.com/esp-rs/esp-pacs/blob/13ec0a86/esp32s31/svd/esp32s31.base.svd)
+at commit `13ec0a86`. That blob was last changed at `ff3ca974`.
+
 ## Supported chips
 
 | Chip     | Targets                                                     |
@@ -15,6 +19,7 @@ at commit `fe53e6c7a5829f3a2f9e445146ebf0e794703bb7`.
 | ESP32-C3 | `esp32_c3`, `esp32_c3_direct_boot`, `esp32_c3_flashless`    |
 | ESP32-C6 | `esp32_c6`, `esp32_c6_direct_boot`, `esp32_c6_flashless`    |
 | ESP32-H2 | `esp32_h2` (second-stage image boot) |
+| ESP32-S31 | `esp32_s31`, `waveshare.esp32_s31_zero` (second-stage image boot) |
 
 The C3 and C6 share clocks, cache, watchdog disable, interrupts, GPIO/IO MUX, systimer/time,
 efuse/MAC reads and RNG. On the C6, peripheral interrupts are routed by the interrupt matrix
@@ -23,7 +28,7 @@ priority and threshold; INTPRI is used only for the four CPU software interrupts
 
 ### App slot size
 
-The image-boot targets (`esp32_c3`, `esp32_c6`, `esp32_h2` and boards derived from them)
+The image-boot targets (`esp32_c3`, `esp32_c6`, `esp32_h2`, `esp32_s31` and boards derived from them)
 package for the factory app slot of ESP-IDF's `partitions_singleapp.csv`
 (`default_app_partition_size` in `build.zig`), and the build fails an image that does not
 fit it. For a partition table with a different app slot, derive the target last, after
@@ -37,6 +42,46 @@ const target = mb.ports.esp.with_app_partition_size(
 ```
 
 The build then fails an image that does not fit the given slot.
+
+## ESP32-S31
+
+Sources include [ESP-IDF v6.1.1](https://github.com/espressif/esp-idf/tree/v6.1.1),
+the [ESP32-S31 Series Datasheet v0.6](https://documentation.espressif.com/esp32-s31_datasheet_en.pdf),
+the [ESP32-S31 TRM pre-release v0.2](https://documentation.espressif.com/esp32-s31_technical_reference_manual_en.pdf),
+[esptool v5.7.0](https://github.com/espressif/esptool/blob/v5.7.0/esptool/targets/esp32s31.py)
+and the [Waveshare ESP32-S31-Zero schematic, page 1](https://github.com/waveshareteam/ESP32-S31-Zero/tree/8feb078e).
+
+The phase-1 HAL covers HP core 0 startup, HP clocks, the interrupt matrix and CLIC,
+SYSTIMER and time, GPIO and the GPIO matrix, UART0/1, USB Serial/JTAG, eFuse MAC and revision,
+TRNG, and watchdog shutdown at boot. Other HAL modules report "not ported to ESP32-S31"
+at compile time. The [phase-1 design](../../../docs/design/esp32-s31.md) and
+[CLIC design](../../../docs/design/esp-clic.md) give the startup order and register sources.
+`patches/esp32_s31.zon` adds the CLIC, CLINT, interrupt matrix, LP_SYS and CNNT_SYS.
+It supplies corrected PMU and eFuse register views and fixes repeated GPIO matrix and
+AHB DMA register names.
+
+The target boots behind the ESP-IDF second-stage bootloader at flash offset `0x2000`.
+The packaged app uses chip ID `0x20`, revisions v0.0 through v0.99, and a 16 MiB DIO
+flash header at 80 MHz. Match the bootloader and partition table to the board's flash.
+The factory Zero partition table starts its app at `0x10000` (read with esptool on the board).
+Preserve the bootloader and partition table when installing the app image.
+
+The default CPLL configuration runs CPU, MEM, SYS and APB at 320 MHz, 160 MHz,
+106,666,666 Hz and 53,333,333 Hz respectively. The HAL programs the HP regulator
+before switching the CPU clock. The other accepted CPLL CPU rates are 160 MHz,
+80 MHz and 53,333,333 Hz. XTAL configurations divide 40 MHz exactly with MEM, SYS
+and APB dividers set to one. `read_frequencies()` reports the register readback.
+Call `hal.usb_serial_jtag.init()` after HAL initialization. It checks PHY routing
+and starts the BBPLL when the factory bootloader leaves it off.
+
+Build `zig build -Dexample=selftest_s31 -Doptimize=ReleaseSmall` in
+`examples/espressif/esp`. Install `zig-out/firmware/waveshare_esp32_s31_zero_selftest_s31.bin`
+in the factory app partition at `0x10000`, keeping the existing bootloader and partition table.
+Connect the board's USB-C port. The firmware needs no external
+wiring and repeats `SELFTEST s31 <check> PASS/FAIL` and
+`SELFTEST s31 DONE pass=N fail=M`. Compare its eFuse MAC and revision to esptool's
+readout for the same board. GPIO35 and GPIO54 exercise the second GPIO bank, and
+the RGB data and boot-key pins stay out of the test.
 
 ## ESP32-H2
 

@@ -251,6 +251,33 @@ pub fn build(b: *std.Build) void {
         test_step.dependOn(&h2_unsupported.exe.step);
     }
 
+    const s31_negative_sources = b.addWriteFiles();
+    for ([_][]const u8{ "i2c", "radio", "rtos", "timer", "spi" }) |api| {
+        const unsupported = mb.add_firmware(.{
+            .name = b.fmt("s31-unsupported-{s}", .{api}),
+            .target = mb.ports.esp.chips.esp32_s31,
+            .optimize = .ReleaseSmall,
+            .root_source_file = s31_negative_sources.add(b.fmt("{s}.zig", .{api}), b.fmt(
+                \\comptime {{ _ = @import("microzig").hal.{s}; }}
+            , .{api})),
+        });
+        unsupported.exe.expect_errors = .{ .contains = b.fmt("hal.{s} is not ported to ESP32-S31", .{api}) };
+        test_step.dependOn(&unsupported.exe.step);
+    }
+
+    for ([_]u8{ 29, 41, 62, 64 }) |pin| {
+        const invalid_pad = mb.add_firmware(.{
+            .name = b.fmt("s31-invalid-gpio-{d}", .{pin}),
+            .target = mb.ports.esp.chips.esp32_s31,
+            .optimize = .ReleaseSmall,
+            .root_source_file = s31_negative_sources.add(b.fmt("gpio{d}.zig", .{pin}), b.fmt(
+                \\comptime {{ _ = @import("microzig").hal.gpio.num({d}); }}
+            , .{pin})),
+        });
+        invalid_pad.exe.expect_errors = .{ .contains = "GPIO number is not bonded to an ESP32-S31 pad" };
+        test_step.dependOn(&invalid_pad.exe.step);
+    }
+
     const mixed_ble_source = h2_negative_sources.add("h2_ble_ieee802154.zig",
         \\const microzig = @import("microzig");
         \\pub const microzig_options: microzig.Options = .{
@@ -1006,6 +1033,7 @@ pub fn build(b: *std.Build) void {
         .{ .name = "selftest_h2_ledc", .file = "src/selftest_c6_ledc.zig", .chips = &.{.esp32_h2} },
         .{ .name = "selftest_adc", .file = "src/selftest_h2_adc.zig", .chips = &.{.esp32_h2} },
         .{ .name = "selftest_rmt", .file = "src/selftest_h2_rmt.zig", .chips = &.{.esp32_h2} },
+        .{ .name = "selftest_s31", .file = "src/selftest_s31.zig", .chips = &.{.esp32_s31} },
         .{ .name = "selftest_h2", .file = "src/selftest_h2.zig", .chips = &.{.esp32_h2} },
         .{ .name = "selftest_c6_core", .file = "src/selftest_c6_core.zig", .chips = &.{.esp32_c6}, .mac_option = true },
         .{ .name = "blinky", .file = "src/blinky.zig", .chips = &.{ .esp32_c3, .esp32_c6, .esp32_h2 } },
@@ -1722,16 +1750,21 @@ const TargetEnum = enum {
     esp32_c6_flashless,
     xiao_esp32_c6,
     esp32_h2,
+    waveshare_esp32_s31_zero,
 
     fn is_image_boot(target_enum: TargetEnum) bool {
         return switch (target_enum) {
-            .esp32_c3, .esp32_c6, .xiao_esp32_c6, .esp32_h2 => true,
+            .esp32_c3, .esp32_c6, .xiao_esp32_c6, .esp32_h2, .waveshare_esp32_s31_zero => true,
             else => false,
         };
     }
 
     fn get_target_desc(target_enum: TargetEnum, mb: *MicroBuild) TargetDescription {
         return switch (target_enum) {
+            .waveshare_esp32_s31_zero => .{
+                .prefix = "waveshare_esp32_s31_zero",
+                .target = mb.ports.esp.boards.waveshare.esp32_s31_zero,
+            },
             .esp32_h2 => .{
                 .prefix = "esp32_h2",
                 .target = mb.ports.esp.chips.esp32_h2,
@@ -1770,6 +1803,7 @@ const TargetEnum = enum {
     fn chip(target_enum: TargetEnum) Chip {
         return switch (target_enum) {
             .esp32_h2 => .esp32_h2,
+            .waveshare_esp32_s31_zero => .esp32_s31,
             .esp32_c3, .esp32_c3_direct_boot, .esp32_c3_flashless => .esp32_c3,
             .esp32_c6, .esp32_c6_direct_boot, .esp32_c6_flashless, .xiao_esp32_c6 => .esp32_c6,
         };
@@ -1780,6 +1814,7 @@ const Chip = enum {
     esp32_c3,
     esp32_c6,
     esp32_h2,
+    esp32_s31,
 };
 
 const TargetDescription = struct {

@@ -125,6 +125,7 @@ other bits belong to the same owner), whose owner serialises its own calls.
 | CPU interrupt type word | every CPU interrupt | `interrupt.set_type` | section (rule 1) |
 | CPU interrupt clear word | every CPU interrupt | `interrupt.clear_pending` (1 << n, then 0) | one section around the pulse (rule 2) |
 | priority, threshold, source map | one interrupt / the CPU / one source | plain writes | none: `_handle_interrupt` restores the threshold it saved with `MIE` clear |
+| CLIC chips (ESP32-S31): `CLIC_INT_CTRL[n]` `IE`, `ATTR`, `CTL`, `IP` bytes; `mintthresh` | one interrupt / the CPU | `interrupt.*` | none: one byte per interrupt, no shared enable, type or clear word; the trap path writes no threshold ([ESP CLIC design](esp-clic.md)) |
 | `SYSTIMER.CONF` | units 0-1, alarms 0-2 | `Unit.apply`, `Alarm.set_enabled` | section (rule 1) |
 | `SYSTIMER.INT_ENA` | alarms 0-2 | `Alarm.set_interrupt_enabled` | section (rule 1) |
 | `SYSTIMER.INT_CLR`, `UNITn_OP` | alarms / unit n | `clear_interrupt` (RTOS tick ISR), `Unit.try_read` | `.write` (rule 4). Freshness uses two latches (rule 7). |

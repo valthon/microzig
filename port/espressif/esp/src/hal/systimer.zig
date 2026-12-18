@@ -1,7 +1,8 @@
 const std = @import("std");
 const microzig = @import("microzig");
 const SYSTIMER = microzig.chip.peripherals.SYSTIMER;
-const is_h2 = @import("compatibility.zig").chip == .esp32_h2;
+const chip = @import("compatibility.zig").chip;
+const is_h2 = chip == .esp32_h2;
 
 const shared = @import("shared-registers");
 const snapshot = @import("systimer_read.zig");
@@ -33,11 +34,13 @@ pub const Unit = enum(u1) {
 
     // TODO: Not sure how this should be called.
     pub fn apply(self: Unit, config: Config) void {
-        system.enable_clocks_and_release_reset(.{
-            .systimer = true,
-        });
+        if (chip == .esp32_s31) {
+            @import("clocks/esp32_s31.zig").init_systimer();
+        } else {
+            system.enable_clocks_and_release_reset(.{ .systimer = true });
+        }
 
-        if (@import("compatibility.zig").chip != .esp32_c3) {
+        if (chip != .esp32_c3 and chip != .esp32_s31) {
             // C6 TRM v1.2 §13.3 and ESP-IDF v6.1.1
             // esp_hal_systimer/esp32h2/include/hal/systimer_ll.h select XTAL with 0.
             shared.guarded_modify(microzig.interrupt, &microzig.chip.peripherals.PCR.SYSTIMER_FUNC_CLK_CONF, .{

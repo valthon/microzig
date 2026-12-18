@@ -5,6 +5,7 @@
 const shared = @import("shared-registers");
 const chip = @import("compatibility.zig").chip;
 const chip_specific = switch (chip) {
+    .esp32_s31 => @compileError("hal.timer is not ported to ESP32-S31"),
     .esp32_c3 => @import("timer/esp32_c3.zig"),
     .esp32_c6, .esp32_h2 => @import("timer/esp32_c6.zig"),
 };
@@ -34,6 +35,7 @@ pub const Group = enum(u1) {
         const cs = microzig.interrupt.enter_critical_section();
         defer cs.leave();
         const was_reset = switch (chip) {
+            .esp32_s31 => @compileError("hal.timer is not ported to ESP32-S31"),
             .esp32_c3 => switch (self) {
                 .timg0 => peripherals.SYSTEM.PERIP_RST_EN0.read().TIMERGROUP_RST != 0,
                 .timg1 => peripherals.SYSTEM.PERIP_RST_EN0.read().TIMERGROUP1_RST != 0,

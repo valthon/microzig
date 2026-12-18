@@ -1,0 +1,48 @@
+const microzig = @import("microzig");
+const shared = @import("shared-registers");
+const clocks = @import("../clocks/esp32_s31.zig");
+const peripherals = microzig.chip.peripherals;
+const startup = @import("hp_startup.zig");
+
+/// Runs with MIE clear before the CPU installs its CLIC vectors.
+pub fn early_init() void {
+    @import("../wdt.zig").disable_at_boot();
+    // ESP-IDF v6.1.1 esp_system/port/cpu_start.c, S31 single-core mode.
+    shared.modify(&peripherals.HP_SYS_CLKRST.HPCORE1_CTRL0, .{
+        .REG_CORE1_CPU_CLK_EN = 0,
+        .REG_CORE1_CLIC_CLK_EN = 0,
+        .REG_CORE1_GLOBAL_RST_EN = 1,
+    });
+    startup.enable_branch_predictor();
+    startup.disable_wfe();
+}
+
+/// After CLIC initialization, leave the bootloader's PMA setup in place.
+pub fn init(config: clocks.Config) void {
+    clocks.configure_regulator();
+    @import("../time.zig").init();
+    _ = config.apply() catch @panic("S31 CPU clock switch failed");
+    @import("../rng.zig").enable_s31();
+}
+
+pub const CPU_Interrupt = enum(u2) {
+    cpu_interrupt_0,
+    cpu_interrupt_1,
+    cpu_interrupt_2,
+    cpu_interrupt_3,
+
+    pub fn source(self: CPU_Interrupt) microzig.cpu.interrupt.Source {
+        return @fromBackingInt(@as(u8, @backingInt(microzig.cpu.interrupt.Source.cpu_interrupt_0)) + @backingInt(self));
+    }
+
+    /// ESP-IDF v6.1.1 soc/esp32s31/register/soc/hp_sys_reg.h.
+    pub fn set_pending(self: CPU_Interrupt, pending: bool) void {
+        const hp = peripherals.HP_SYS;
+        switch (self) {
+            .cpu_interrupt_0 => hp.HP_CPU_INT_FROM_CPU_0.write(.{ .HP_CPU_INT_FROM_CPU_0 = @intFromBool(pending) }),
+            .cpu_interrupt_1 => hp.HP_CPU_INT_FROM_CPU_1.write(.{ .HP_CPU_INT_FROM_CPU_1 = @intFromBool(pending) }),
+            .cpu_interrupt_2 => hp.HP_CPU_INT_FROM_CPU_2.write(.{ .HP_CPU_INT_FROM_CPU_2 = @intFromBool(pending) }),
+            .cpu_interrupt_3 => hp.HP_CPU_INT_FROM_CPU_3.write(.{ .HP_CPU_INT_FROM_CPU_3 = @intFromBool(pending) }),
+        }
+    }
+};

@@ -6,6 +6,7 @@ const gpio = @import("gpio.zig");
 // ESP-IDF v6.1.1 esp_hal_gpio/esp32h2/include/hal/sdm_ll.h and
 // soc/esp32h2/include/soc/gpio_sig_map.h (GPIO_SD0_OUT_IDX through GPIO_SD3_OUT_IDX).
 const regs = switch (compatibility.chip) {
+    .esp32_s31 => @compileError("hal.sigma_delta is not ported to ESP32-S31"),
     .esp32_c3 => microzig.chip.peripherals.GPIOSD,
     .esp32_c6, .esp32_h2 => microzig.chip.peripherals.GPIO_SD,
 };

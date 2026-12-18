@@ -16,6 +16,7 @@ chips: struct {
     esp32_c3_flashless: *const microzig.Target,
     esp32_c6: *const microzig.Target,
     esp32_h2: *const microzig.Target,
+    esp32_s31: *const microzig.Target,
     esp32_c6_lp: *const microzig.Target,
     esp32_c6_lp_bench: *const microzig.Target,
     esp32_c6_direct_boot: *const microzig.Target,
@@ -23,6 +24,9 @@ chips: struct {
 },
 
 boards: struct {
+    waveshare: struct {
+        esp32_s31_zero: *const microzig.Target,
+    },
     seeedstudio: struct {
         xiao_esp32_c6: *const microzig.Target,
     },
@@ -286,6 +290,55 @@ pub fn init(dep: *std.Build.Dependency) ?Self {
         },
     };
 
+    const chip_esp32_s31: microzig.Target = .{
+        .dep = dep,
+        .preferred_binary_format = .{ .esp = .{
+            .chip_id = .esp32_s31,
+            .app_partition_size = default_app_partition_size,
+            .flash_mode = .dio,
+            .flash_size = .@"16mb",
+            .flash_freq = .@"80m",
+        } },
+        .zig_target = .{
+            .cpu_arch = .riscv32,
+            .cpu_model = .{ .explicit = &std.Target.riscv.cpu.generic_rv32 },
+            // ESP32-S31 Datasheet v0.6 §4.1.1.1. Keep Zcmp disabled per esp-hal
+            // metadata (cpu_has_zcmp_workaround). The F extension selects ilp32f.
+            .cpu_features_add = std.Target.riscv.featureSet(&.{ .m, .a, .f, .c, .zicsr, .zifencei, .b, .zcb }),
+            .os_tag = .freestanding,
+            .abi = .eabi,
+        },
+        .cpu = .{
+            .name = "esp_riscv",
+            .root_source_file = b.path("src/cpus/esp_riscv.zig"),
+            .imports = esp_cpu_imports.for_chip(b, .esp32_s31, .image),
+        },
+        .chip = .{
+            .name = "ESP32-S31",
+            .url = "https://www.espressif.com/en/products/socs/esp32-s31",
+            .register_definition = .{ .svd = b.path("src/chips/ESP32-S31.svd") },
+            .patch_files = &.{b.path("patches/esp32_s31.zon")},
+            .memory_regions = &.{
+                // IDF v6.1.1 esp_system/ld/esp32s31/memory.ld.in and
+                // bootloader/subproject/main/ld/esp32s31/bootloader.memory.ld.in.
+                .{ .name = "IROM", .offset = 0x4000_0000, .length = 0x1400_0000, .access = .rx },
+                .{ .name = "IRAM", .tag = .ram, .offset = 0x2F00_0000, .length = 0x6CFB0, .access = .rwx },
+            },
+        },
+        .hal = .{
+            .root_source_file = b.path("src/hal.zig"),
+            .imports = b.allocator.dupe(Import, &.{
+                .{ .name = "shared-registers", .module = shared_registers },
+                .{ .name = "interrupt-encoding", .module = interrupt_encoding },
+                .{ .name = "esp_image", .module = esp_image_mod },
+            }) catch @panic("OOM"),
+        },
+        .linker_script = .{
+            .generate = .memory_regions,
+            .file = b.path("ld/esp32_s31/image_boot_sections.ld"),
+        },
+    };
+
     return .{
         .chips = .{
             .esp32_c3 = chip_esp32_c3.derive(.{}),
@@ -360,6 +413,7 @@ pub fn init(dep: *std.Build.Dependency) ?Self {
                 },
             }),
             .esp32_h2 = chip_esp32_h2.derive(.{}),
+            .esp32_s31 = chip_esp32_s31.derive(.{}),
             .esp32_c6_direct_boot = chip_esp32_c6.derive(.{
                 .preferred_binary_format = .binary,
                 .cpu = .{
@@ -405,6 +459,13 @@ pub fn init(dep: *std.Build.Dependency) ?Self {
             }),
         },
         .boards = .{
+            .waveshare = .{
+                .esp32_s31_zero = chip_esp32_s31.derive(.{ .board = .{
+                    .name = "Waveshare ESP32-S31-Zero",
+                    .url = "https://www.waveshare.com/wiki/ESP32-S31-Zero",
+                    .root_source_file = b.path("src/boards/waveshare_esp32_s31_zero.zig"),
+                } }),
+            },
             .seeedstudio = .{
                 .xiao_esp32_c6 = chip_esp32_c6.derive(.{
                     .board = .{
@@ -1162,6 +1223,14 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&b.addRunArtifact(ble_bond_tests).step);
 
     // Tests in a separate imported module need their own test artifact.
+    for ([_][]const u8{ "src/cpus/esp_riscv/clic.zig", "src/hal/clocks/esp32_s31.zig" }) |path| {
+        const logic_test = b.addTest(.{ .root_module = b.createModule(.{
+            .root_source_file = b.path(path),
+            .target = b.graph.host,
+        }) });
+        test_step.dependOn(&b.addRunArtifact(logic_test).step);
+    }
+
     const interrupt_tests = b.addTest(.{
         .root_module = b.createModule(.{
             .root_source_file = b.path("src/hal/interrupt_encoding.zig"),
@@ -1287,6 +1356,7 @@ const Chip = enum {
     esp32_c3,
     esp32_c6,
     esp32_h2,
+    esp32_s31,
 };
 
 const BootMode = enum {

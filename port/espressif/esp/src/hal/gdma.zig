@@ -31,6 +31,7 @@ fn check_memory(address: usize, bytes: usize) Error!void {
     const lower: usize = if (compatibility.chip == .esp32_c3) 0x3fc80000 else 0x40800000;
     // ESP-IDF v6.1.1 soc/esp32h2/include/soc/soc.h: SOC_DMA_LOW/HIGH.
     const end: usize = switch (compatibility.chip) {
+        .esp32_s31 => @compileError("hal.gdma is not ported to ESP32-S31"),
         .esp32_c3 => 0x3fce0000,
         .esp32_c6 => 0x40880000,
         .esp32_h2 => 0x40850000,

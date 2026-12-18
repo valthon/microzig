@@ -7,12 +7,18 @@ const riscv32_common = @import("riscv32-common");
 
 pub const rtt = @import("rtt");
 
+const has_clic = cpu_config.chip == .esp32_s31;
+const clic = @import("esp_riscv/clic.zig");
+const clic_controller = if (has_clic) clic.Controller(microzig, @This(), chip_specific) else void;
+extern fn clic_exception_entry() align(64) callconv(.naked) void;
+
 /// Interrupt matrix and cpu interrupt controller registers, which are laid out differently
 /// from chip to chip even though the cpu itself is the same.
 const chip_specific = switch (cpu_config.chip) {
     .esp32_c3 => @import("esp_riscv/esp32_c3.zig"),
     .esp32_c6 => @import("esp_riscv/esp32_c6.zig"),
     .esp32_h2 => @import("esp_riscv/esp32_h2.zig"),
+    .esp32_s31 => @import("esp_riscv/esp32_s31.zig"),
 };
 
 const interrupt_stack_options = microzig.options.cpu.interrupt_stack;
@@ -79,21 +85,25 @@ pub const interrupt = struct {
     }
 
     pub fn is_enabled(int: Interrupt) bool {
+        if (has_clic) return clic_controller.is_enabled(int);
         return chip_specific.cpu_int_enable().* & (@as(u32, 1) << @backingInt(int)) != 0;
     }
 
     /// Panics on C6 CLINT IDs, including in ReleaseSmall.
     pub fn enable(int: Interrupt) void {
+        if (has_clic) return clic_controller.enable(int);
         require_peripheral_interrupt(int);
         shared.guarded_update(microzig.interrupt, shared.VolatileWord{ .ptr = chip_specific.cpu_int_enable() }, 0, @as(u32, 1) << @backingInt(int));
     }
 
     pub fn disable(int: Interrupt) void {
+        if (has_clic) return clic_controller.disable(int);
         shared.guarded_update(microzig.interrupt, shared.VolatileWord{ .ptr = chip_specific.cpu_int_enable() }, @as(u32, 1) << @backingInt(int), 0);
     }
 
     /// Checks if a given interrupt is pending.
     pub fn is_pending(int: Interrupt) bool {
+        if (has_clic) return clic_controller.is_pending(int);
         return chip_specific.cpu_int_eip_status().* & (@as(u32, 1) << @backingInt(int)) != 0;
     }
 
@@ -101,11 +111,12 @@ pub const interrupt = struct {
     /// NOTE: Pending state of an unclaimed (not executing) edge type interrupt can be flushed,
     /// if required, by first disabling it and only then call clearing it.
     pub fn clear_pending(int: Interrupt) void {
+        if (has_clic) return clic_controller.clear_pending(int);
         // C3 TRM §1.5.2; C6 TRM §1.6.2: pulse the clear bit.
         shared.clear_pending(microzig.interrupt, shared.VolatileWord{ .ptr = chip_specific.cpu_int_clear() }, @as(u32, 1) << @backingInt(int));
     }
 
-    pub const Priority = enum(u4) {
+    pub const Priority = if (has_clic) clic.Priority else enum(u4) {
         /// Setting this priority masks the interrupt.
         zero = 0,
         lowest = 1,
@@ -116,13 +127,31 @@ pub const interrupt = struct {
 
     pub const dispatch_priority: Priority = .lowest;
 
+    pub fn dispatch_masked() bool {
+        if (has_clic) return clic_controller.dispatch_masked();
+        return !globally_enabled() or get_priority_threshold() != .zero;
+    }
+
+    pub fn current_level() u3 {
+        if (!has_clic) @compileError("hardware interrupt levels require CLIC");
+        return clic_controller.current_level();
+    }
+
+    /// Interrupt line captured by the CLIC stub before enabling nesting.
+    pub inline fn current_line(frame: *const TrapFrame) u12 {
+        if (!has_clic) @compileError("saved interrupt lines require CLIC");
+        return clic.cause_line(clic_context(frame).line);
+    }
+
     /// Sets the priority of an interrupt. Interrupts with priorities zero or less than the priority
     /// threshold value in are masked.
     pub fn set_priority(int: Interrupt, priority: Priority) void {
+        if (has_clic) return clic_controller.set_priority(int, priority);
         get_priority_register_for(int).* = @backingInt(priority);
     }
 
     pub fn get_priority(int: Interrupt) Priority {
+        if (has_clic) return clic_controller.get_priority(int);
         return @fromBackingInt(@truncate(get_priority_register_for(int).*));
     }
 
@@ -134,21 +163,25 @@ pub const interrupt = struct {
     /// Set threshold for interrupt assertion. Only when the interrupt priority is equal to or
     /// higher than this threshold, the cpu will respond to this interrupt.
     pub fn set_priority_threshold(priority: Priority) void {
+        if (has_clic) return clic_controller.set_priority_threshold(priority);
         chip_specific.cpu_int_thresh().* = @backingInt(priority);
     }
 
     pub fn get_priority_threshold() Priority {
+        if (has_clic) return clic_controller.get_priority_threshold();
         return @fromBackingInt(@truncate(chip_specific.cpu_int_thresh().*));
     }
 
     pub const Type = @import("interrupt-encoding").Type;
 
     pub fn set_type(int: Interrupt, typ: Type) void {
+        if (has_clic) return clic_controller.set_type(int, typ);
         const mask = @as(u32, 1) << @backingInt(int);
         shared.guarded_update(microzig.interrupt, shared.VolatileWord{ .ptr = chip_specific.cpu_int_type() }, mask, if (typ == .edge) mask else 0);
     }
 
     pub fn get_type(int: Interrupt) Type {
+        if (has_clic) return clic_controller.get_type(int);
         return @import("interrupt-encoding").type_from_bits(chip_specific.cpu_int_type().*, int);
     }
 
@@ -157,6 +190,7 @@ pub const interrupt = struct {
 
     /// Panics when mapping to a C6 CLINT ID; null still unmaps a source.
     pub fn map(source: Source, maybe_int: ?Interrupt) void {
+        if (has_clic) return clic_controller.map(source, maybe_int);
         if (maybe_int) |int| require_peripheral_interrupt(int);
         chip_specific.source_map(source).* = if (maybe_int) |int| @backingInt(int) else 0;
     }
@@ -166,12 +200,14 @@ pub const interrupt = struct {
             .esp32_c3 => {},
             .esp32_c6 => if (!chip_specific.is_peripheral_interrupt(@backingInt(int)))
                 @panic("ESP32-C6 CPU interrupt IDs 3, 4 and 7 are CLINT interrupts, not peripheral interrupts"),
+            .esp32_s31 => unreachable, // CLIC checks the parked line in its controller.
             .esp32_h2 => if (!chip_specific.is_peripheral_interrupt(@backingInt(int)))
                 @panic("ESP32-H2 CPU interrupt IDs 3, 4, 6 and 7 are reserved"),
         }
     }
 
     pub fn get_mapped_interrupt(source: Source) ?Interrupt {
+        if (has_clic) return clic_controller.get_mapped_interrupt(source);
         const bits = chip_specific.source_map(source).*;
         if (cpu_config.chip == .esp32_h2 and @as(u5, @truncate(bits)) == chip_specific.sdk_disabled_interrupt) return null;
         return @import("interrupt-encoding").interrupt_from_map_bits(bits);
@@ -189,7 +225,7 @@ pub const interrupt = struct {
         }
 
         pub fn is_set(status: Status, source: Source) bool {
-            return status.reg & (@as(chip_specific.SourceStatus, 1) << @backingInt(source)) != 0;
+            return status.reg & (@as(chip_specific.SourceStatus, 1) << @as(std.math.Log2Int(chip_specific.SourceStatus), @intCast(@backingInt(source)))) != 0;
         }
     };
 
@@ -277,6 +313,12 @@ pub const startup_logic = struct {
             lp_companion_capture_boot();
         }
 
+        if (has_clic) {
+            if (microzig.config.has_hal and @hasDecl(microzig.hal, "system") and @hasDecl(microzig.hal.system, "early_init"))
+                microzig.hal.system.early_init();
+            csr.mstatus.modify(.{ .fs = .initial });
+        }
+
         init_interrupts();
 
         interrupt.enable_interrupts();
@@ -291,6 +333,17 @@ pub fn export_startup_logic() void {
 
 /// Gets interrupts into a known state after the bootloader.
 fn init_interrupts() void {
+    if (has_clic) {
+        csr.mtvec.write_raw(@as(u32, @intFromPtr(&clic_exception_entry)) | 3);
+        csr.Csr(0x307, u32).write_raw(@intFromPtr(&_vector_table)); // mtvt
+        clic_controller.init();
+        for (std.enums.values(interrupt.Source)) |source| interrupt.map(source, null);
+        interrupt.set_priority_threshold(.zero);
+        if (interrupt_stack_options.enable) csr.mscratch.write_raw(0);
+        fence();
+        return;
+    }
+
     if (cpu_config.chip != .esp32_c3) {
         chip_specific.init_interrupt_matrix();
         fence();
@@ -346,6 +399,15 @@ pub const TrapFrame = extern struct {
     a7: usize,
 };
 
+fn clic_context(frame: *const TrapFrame) *const clic.TrapContext {
+    const Entry = extern struct {
+        context: clic.TrapContext,
+        registers: TrapFrame,
+    };
+    const entry: *const Entry = @fieldParentPtr("registers", frame);
+    return &entry.context;
+}
+
 /// Statically allocated interrupt stack of the requested size. Used when the
 /// interrupt stack option is enabled.
 pub var interrupt_stack: [std.mem.alignForward(usize, interrupt_stack_options.size, 16)]u8 align(16) linksection(".ram_vectors") = undefined;
@@ -355,6 +417,20 @@ fn _vector_table() align(256) linksection(".ram_vectors") callconv(.naked) void 
         var interrupt_jump_asm: []const u8 = "";
         var interrupt_c_stubs_asm: []const u8 = "";
 
+        if (has_clic) {
+            @setEvalBranchQuota(10_000);
+            interrupt_jump_asm = ".rept 17\n.word _clic_reserved_stub\n.endr\n";
+            @export(&unhandled, .{ .name = "_clic_unhandled_c" });
+            interrupt_c_stubs_asm =
+                \\_clic_reserved_stub:
+                \\    addi sp, sp, -16*4
+                \\    sw ra, 0(sp)
+                \\    la ra, _clic_unhandled_c
+                \\    j trap_common
+                \\
+            ++ clic.stub_alignment ++ ".globl clic_exception_entry\nclic_exception_entry:\n";
+        }
+
         const usj_slot = if (@hasDecl(usb_serial_jtag, "interrupt_slot") and @hasDecl(usb_serial_jtag, "interrupt_handler")) usb_serial_jtag.interrupt_slot else null;
         for (@typeInfo(InterruptOptions).@"struct".field_names) |field_name| {
             const configured = interrupt_at(field_name);
@@ -363,6 +439,8 @@ fn _vector_table() align(256) linksection(".ram_vectors") callconv(.naked) void 
                     @compileError("usb_serial_jtag_log_interrupt conflicts with an installed handler");
                 if ((cpu_config.chip == .esp32_c6 or cpu_config.chip == .esp32_h2) and
                     !chip_specific.is_peripheral_interrupt(@backingInt(usj_slot.?)))
+                    @compileError("usb_serial_jtag_log_interrupt requires a peripheral interrupt slot");
+                if (has_clic and clic.matrix_line(@backingInt(usj_slot.?)) == chip_specific.parked_line)
                     @compileError("usb_serial_jtag_log_interrupt requires a peripheral interrupt slot");
                 break :usj_irq .{ .c = &usb_serial_jtag.interrupt_handler };
             } else if (lp_companion_enabled and std.mem.eql(u8, field_name, "interrupt31")) companion_irq: {
@@ -376,22 +454,33 @@ fn _vector_table() align(256) linksection(".ram_vectors") callconv(.naked) void 
                         .name = std.fmt.comptimePrint("_{s}_handler_naked", .{field_name}),
                     });
 
-                    interrupt_jump_asm = interrupt_jump_asm ++ std.fmt.comptimePrint(
-                        \\.balign 4
-                        \\    j _{s}_handler_naked
-                        \\
-                    , .{field_name});
+                    if (has_clic) {
+                        if (std.mem.eql(u8, field_name, "Exception"))
+                            @compileError("CLIC requires a C exception handler");
+                        interrupt_jump_asm = interrupt_jump_asm ++ std.fmt.comptimePrint(".word _{s}_handler_naked\n", .{field_name});
+                    } else {
+                        interrupt_jump_asm = interrupt_jump_asm ++ std.fmt.comptimePrint(
+                            \\.balign 4
+                            \\    j _{s}_handler_naked
+                            \\
+                        , .{field_name});
+                    }
                 },
                 .c => |c_handler| {
                     @export(c_handler, .{
                         .name = std.fmt.comptimePrint("_{s}_handler_c", .{field_name}),
                     });
 
-                    interrupt_jump_asm = interrupt_jump_asm ++ std.fmt.comptimePrint(
-                        \\.balign 4
-                        \\    j _{s}_stub
-                        \\
-                    , .{field_name});
+                    if (has_clic) {
+                        if (!std.mem.eql(u8, field_name, "Exception"))
+                            interrupt_jump_asm = interrupt_jump_asm ++ std.fmt.comptimePrint(".word _{s}_stub\n", .{field_name});
+                    } else {
+                        interrupt_jump_asm = interrupt_jump_asm ++ std.fmt.comptimePrint(
+                            \\.balign 4
+                            \\    j _{s}_stub
+                            \\
+                        , .{field_name});
+                    }
 
                     interrupt_c_stubs_asm = interrupt_c_stubs_asm ++ std.fmt.comptimePrint(
                         \\_{[name]s}_stub:
@@ -431,7 +520,7 @@ fn _vector_table() align(256) linksection(".ram_vectors") callconv(.naked) void 
             \\    mv a0, sp       # Pass a pointer to TrapFrame to the handler function
             \\    mv a1, ra       # Save address of handler function
             \\
-        ++ (if (interrupt_stack_options.enable)
+        ++ (if (has_clic) clic.save_trap_context else "") ++ (if (interrupt_stack_options.enable)
             // switch to interrupt stack if not nested
             \\    csrr t0, mscratch
             \\    bnez t0, 1f
@@ -447,7 +536,7 @@ fn _vector_table() align(256) linksection(".ram_vectors") callconv(.naked) void 
         else
             \\    jal ra, _handle_interrupt
             \\
-        ) ++
+        ) ++ (if (has_clic) clic.restore_trap_context else "") ++
             \\
             \\    lw ra, 0*4(sp)
             \\    lw t0, 1*4(sp)
@@ -484,10 +573,20 @@ pub fn prepare_panic() void {
         usb_serial_jtag.logger.prepare_panic();
 }
 
-fn unhandled(_: *TrapFrame) linksection(".ram_text") callconv(.c) void {
+fn unhandled(frame: *TrapFrame) linksection(".ram_text") callconv(.c) void {
     prepare_panic();
-    const mcause = csr.mcause.read();
+    if (has_clic) {
+        const context = clic_context(frame);
+        const line = interrupt.current_line(frame);
+        if (context.is_interrupt()) {
+            std.log.err("unhandled interrupt {} occurred!", .{line});
+        } else {
+            std.log.err("unhandled exception {d} at {x}, mtval {x}", .{ line, context.mepc, context.mtval });
+        }
+        @panic("unhandled trap");
+    }
 
+    const mcause = csr.mcause.read();
     if (mcause.is_interrupt != 0) {
         std.log.err("unhandled interrupt {} occurred!", .{mcause.code});
     } else {
@@ -508,8 +607,14 @@ fn _handle_interrupt(
     trap_frame: *TrapFrame,
     handler: *const fn (*TrapFrame) callconv(.c) void,
 ) linksection(".ram_text") callconv(.c) void {
-    const mcause = csr.mcause.read();
+    if (has_clic) {
+        if (clic_context(trap_frame).is_interrupt()) interrupt.enable_interrupts();
+        handler(trap_frame);
+        interrupt.disable_interrupts();
+        return;
+    }
 
+    const mcause = csr.mcause.read();
     if (mcause.is_interrupt != 0) {
         // interrupt
 
@@ -547,6 +652,7 @@ fn _handle_interrupt(
 }
 
 pub const csr = struct {
+    pub const cycle = riscv32_common.csr.cycle;
     pub const mvendorid = riscv32_common.csr.mvendorid;
     pub const marchid = riscv32_common.csr.marchid;
     pub const mimpid = riscv32_common.csr.mimpid;

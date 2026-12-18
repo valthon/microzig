@@ -22,12 +22,15 @@ const shared = @import("shared-registers");
 /// requests to a task. RTOS callers wait for each word in FIFO order.
 /// With H2 BLE enabled, the caller yields and retries if the controller keeps winning the spacing wait.
 /// C3 TRM v1.4 §24.3 caps reads at 1 MHz.
+/// S31 uses the C6 spacing model in foreground and interrupt context. S31
+/// panics if the TRNG reports a health error before or after a data read.
+/// ESP-IDF v6.1.1 esp_random does not check the S31 TRNG health flags.
 pub fn random_u32() u32 {
     if (compatibility.chip == .esp32_h2) return random_h2(H2_Sampler{});
-    return random_spaced(C3C6_Sampler{});
+    return random_spaced(SpacedSampler{});
 }
 
-/// The low 32 bits of SYSTIMER unit 0 at the last C3/C6 RNG read or clock-gate
+/// The low 32 bits of SYSTIMER unit 0 at the last C3/C6/S31 RNG read or clock-gate
 /// change, by any caller. Written only under the mask. A 32-bit word, because
 /// the spin reads it unmasked while the BLE hook may write it from an
 /// interrupt: an aligned 32-bit load cannot tear. It wraps every 268 s at
@@ -71,6 +74,112 @@ fn random_spaced(sampler: anytype) u32 {
     }
 }
 
+// Written once during HAL startup and read by the board self-test.
+var s31_startup_us: u32 = 0;
+
+pub fn s31_startup_result() u32 {
+    return s31_startup_us;
+}
+
+fn s31_healthy() bool {
+    const trng = peripherals.TRNG;
+    return trng.INT_RAW.read().ERROR_INT_RAW == 0 and
+        trng.DEBUG_CONF.read().HEALTH_TEST_ERROR_CODE == 0;
+}
+
+/// ESP32-S31 TRM pre-release v0.2 §20.5; IDF v6.1.1 hal/esp32s31/include/hal/rng_ll.h.
+pub fn enable_s31() void {
+    const clock = &peripherals.LP_PERICLKRST.RNG_CTRL;
+    const trng = peripherals.TRNG;
+    clock.modify(.{ .LP_RNG_CLK_EN = 1 });
+    trng.DATE.modify(.{ .CLK_EN = 1 });
+    clock.modify(.{ .LP_RNG_RST_EN = 1 });
+    clock.modify(.{ .LP_RNG_RST_EN = 0 });
+    trng.CONF.modify(.{
+        .NOISE_SOURCE_SEL = 1 << 4,
+        .NOISE_POS_SEL = 1 << 4,
+        .REPETITION_VALUE_C = 0x1f,
+        .ADPATIVE_VALUE_C = 0x12,
+    });
+    trng.DEBUG_CONF.modify(.{ .STARTUP_TEST_LIMIT = 1024, .HEALTH_TEST_BYPASS = 0 });
+    trng.CONF.modify(.{ .RANDOM_OUTPUT_MODE = 1, .NOISE_CRC_EN = 1, .SAMPLE_ENABLE = 1 });
+    trng.DEBUG_CONF.modify(.{ .STARTUP_TEST_START = 1 });
+
+    const unit = systimer.unit(0);
+    const begin = unit.try_read() catch @panic("S31 TRNG startup timer unavailable");
+    trng.SW_READ_ST.write(.{ .SW_RANDOM_REQ = 1 });
+    while (true) {
+        const now = unit.try_read() catch @panic("S31 TRNG startup timer unavailable");
+        const elapsed = now -% begin;
+        const valid = trng.SW_READ_ST.read().SW_DATA_VALID != 0;
+        switch (s31_qualification(s31_healthy(), valid, elapsed, 10_000 * systimer.ticks_per_us())) {
+            .waiting => continue,
+            .health_error => @panic("S31 TRNG startup health test failed"),
+            .timeout => @panic("S31 TRNG startup qualification timed out"),
+            .qualified => {
+                s31_startup_us = @intCast(elapsed / systimer.ticks_per_us());
+                return;
+            },
+        }
+    }
+}
+
+const S31_Registers = struct {
+    fn healthy() bool {
+        return s31_healthy();
+    }
+
+    fn data() u32 {
+        return peripherals.TRNG.CRC_SYNC_DATA.read().SW_CRC_RANDOM_DATA_SYNC;
+    }
+};
+
+/// Reads one TRNG word, then checks health; a health error is fail-stop. The
+/// check before the word runs in the sampler's guard, ahead of the spacing
+/// recheck, so the word is read right after the spacing timestamp.
+inline fn s31_read(comptime Registers: type) u32 {
+    const word = Registers.data();
+    if (!Registers.healthy()) @panic("S31 TRNG health test failed");
+    return word;
+}
+
+test "S31 TRNG: each data read is followed by a health check" {
+    const Log = struct {
+        var accesses: [4]u8 = undefined;
+        var count: usize = 0;
+        fn healthy() bool {
+            accesses[count] = 'h';
+            count += 1;
+            return true;
+        }
+        fn data() u32 {
+            accesses[count] = 'd';
+            count += 1;
+            return 0x5a5a5a5a;
+        }
+    };
+    try std.testing.expectEqual(0x5a5a5a5a, s31_read(Log));
+    try std.testing.expectEqualSlices(u8, "dh", Log.accesses[0..Log.count]);
+}
+
+const S31_Qualification = enum { waiting, qualified, health_error, timeout };
+
+fn s31_qualification(healthy: bool, data_valid: bool, elapsed: u52, bound: u52) S31_Qualification {
+    if (!healthy) return .health_error;
+    if (elapsed >= bound) return .timeout;
+    if (data_valid) return .qualified;
+    return .waiting;
+}
+
+test "S31 TRNG startup requires healthy valid data within the bound" {
+    const bound = 10_000;
+    try std.testing.expectEqual(S31_Qualification.waiting, s31_qualification(true, false, 0, bound));
+    try std.testing.expectEqual(S31_Qualification.qualified, s31_qualification(true, true, bound - 1, bound));
+    try std.testing.expectEqual(S31_Qualification.timeout, s31_qualification(true, false, bound, bound));
+    try std.testing.expectEqual(S31_Qualification.timeout, s31_qualification(true, true, bound, bound));
+    try std.testing.expectEqual(S31_Qualification.health_error, s31_qualification(false, true, bound - 1, bound));
+}
+
 /// C3 TRM sections 24.4 and 9.8, RTC_CNTL_CLK_CONF_REG. The SVD uses CK8M names
 /// for FOSC; DIG_CLK8M_EN is the TRM's DIG_FOSC_EN (bit 10), clear at reset and
 /// left clear by light sleep (sleep.zig). CK8M_FORCE_PU keeps RC_FAST on through
@@ -100,51 +209,54 @@ inline fn c6_gate_closed(gates: anytype) ?bool {
     return if (gate_differs(gates, c6_gate_open)) false else null;
 }
 
-const C3C6_Sampler = struct {
-    inline fn enter_critical_section(_: C3C6_Sampler) microzig.interrupt.CriticalSection {
+const SpacedSampler = struct {
+    inline fn enter_critical_section(_: SpacedSampler) microzig.interrupt.CriticalSection {
         return microzig.interrupt.enter_critical_section();
     }
 
-    inline fn guard(_: C3C6_Sampler) void {
+    inline fn guard(_: SpacedSampler) void {
         if (compatibility.chip == .esp32_c6) guard_c6_rng();
+        if (compatibility.chip == .esp32_s31 and !s31_healthy()) @panic("S31 TRNG health test failed");
     }
 
-    inline fn stamp(_: C3C6_Sampler) *u32 {
+    inline fn stamp(_: SpacedSampler) *u32 {
         return &last_read_ticks;
     }
 
-    fn now_ticks(_: C3C6_Sampler) u32 {
+    fn now_ticks(_: SpacedSampler) u32 {
         return @truncate(systimer.unit(0).read());
     }
 
     /// For RAM code: an inlined snapshot that can time out.
-    inline fn try_now_ticks(_: C3C6_Sampler) error{Timeout}!u32 {
+    inline fn try_now_ticks(_: SpacedSampler) error{Timeout}!u32 {
         return @truncate(try systimer.Unit.unit0.try_read_resident());
     }
 
     /// Null when every field the gate modify writes already holds its value;
     /// otherwise whether C3 is first forcing RC_FAST on.
-    inline fn gate_closed(_: C3C6_Sampler) ?bool {
+    inline fn gate_closed(_: SpacedSampler) ?bool {
         return switch (compatibility.chip) {
             .esp32_c3 => c3_gate_closed(peripherals.RTC_CNTL.CLK_CONF.read()),
             .esp32_c6 => c6_gate_closed(peripherals.LP_CLKRST.LP_CLK_PO_EN.read()),
+            .esp32_s31 => null,
             .esp32_h2 => unreachable,
         };
     }
 
-    inline fn open_gate(_: C3C6_Sampler) void {
+    inline fn open_gate(_: SpacedSampler) void {
         switch (compatibility.chip) {
             .esp32_c3 => peripherals.RTC_CNTL.CLK_CONF.modify(c3_gate_open),
             .esp32_c6 => peripherals.LP_CLKRST.LP_CLK_PO_EN.modify(c6_gate_open),
-            .esp32_h2 => unreachable,
+            .esp32_h2, .esp32_s31 => unreachable,
         }
     }
 
-    fn settle(_: C3C6_Sampler) void {
+    fn settle(_: SpacedSampler) void {
         time.sleep_us(50);
     }
 
-    inline fn read_data(_: C3C6_Sampler) u32 {
+    inline fn read_data(_: SpacedSampler) u32 {
+        if (compatibility.chip == .esp32_s31) return s31_read(S31_Registers);
         return peripherals.RNG.DATA;
     }
 };
@@ -182,7 +294,7 @@ fn random_h2(sampler: anytype) u32 {
     if (@hasDecl(root, "h2_rng_selftest_ticket"))
         root.h2_rng_selftest_ticket(tickets.is_served(ticket));
     while (!tickets.is_served(ticket)) sampler.wait_for_turn();
-    if (comptime (@TypeOf(sampler) == H2_Sampler or @TypeOf(sampler) == CheckedH2Sampler) and shared_with_ble())
+    if (comptime (@TypeOf(sampler) == H2_Sampler or @TypeOf(sampler) == Checked_H2_Sampler) and shared_with_ble())
         return sample_h2_with_hook(sampler, &H2_Sampler.last) catch @panic("H2 RNG: sampling timed out");
     return sample_h2(sampler);
 }
@@ -624,7 +736,7 @@ pub fn random_u32_spaced() linksection(".ram_text") u32 {
 }
 
 fn sample_c6_ble(comptime controller_hook: bool) linksection(".ram_text") if (controller_hook) u32 else error{Timeout}!u32 {
-    return sample_hook(C3C6_Sampler{}, controller_hook, &controller_spacing_timeouts);
+    return sample_hook(SpacedSampler{}, controller_hook, &controller_spacing_timeouts);
 }
 
 /// The C6 BLE read, already masked (controller hook) or masked here (task):
@@ -851,12 +963,12 @@ test "H2 task sampling rechecks its deadline when the BLE hook reads RNG" {
 /// can run during the task's unmasked spin or between its spin and its mask.
 const SpacedModel = struct {
     const Self = @This();
-    const C3Clock = struct { ENB_CK8M: u1 = 1, CK8M_FORCE_PD: u1 = 0, CK8M_FORCE_PU: u1 = 0, DIG_CLK8M_EN: u1 = 0 };
-    const C6Gates = struct { FOSC_OEN: u1 = 1, RNG_OEN: u1 = 1 };
+    const C3_Clock = struct { ENB_CK8M: u1 = 1, CK8M_FORCE_PD: u1 = 0, CK8M_FORCE_PU: u1 = 0, DIG_CLK8M_EN: u1 = 0 };
+    const C6_Gates = struct { FOSC_OEN: u1 = 1, RNG_OEN: u1 = 1 };
 
     c3: bool = false,
-    clock: C3Clock = .{},
-    gates: C6Gates = .{},
+    clock: C3_Clock = .{},
+    gates: C6_Gates = .{},
     now: u32 = 1000,
     stamp_word: u32 = 0,
     masked: bool = false,
@@ -977,7 +1089,7 @@ test "C3/C6 RNG: a hook read during the unmasked spin extends the spin" {
 
 test "C3/C6 RNG gate modify runs exactly when a field it writes differs, and restamps" {
     // C6: each of the two gate fields.
-    for ([_]SpacedModel.C6Gates{ .{}, .{ .FOSC_OEN = 0 }, .{ .RNG_OEN = 0 }, .{ .FOSC_OEN = 0, .RNG_OEN = 0 } }, 0..) |gates, index| {
+    for ([_]SpacedModel.C6_Gates{ .{}, .{ .FOSC_OEN = 0 }, .{ .RNG_OEN = 0 }, .{ .FOSC_OEN = 0, .RNG_OEN = 0 } }, 0..) |gates, index| {
         var model: SpacedModel = .{ .gates = gates, .stamp_word = 0 };
         _ = random_spaced(&model);
         try std.testing.expectEqual(@as(usize, if (index == 0) 0 else 1), model.modifies);
@@ -986,7 +1098,7 @@ test "C3/C6 RNG gate modify runs exactly when a field it writes differs, and res
     // C3: all sixteen states of the four fields; the 50 us allowance only
     // when the three oscillator fields are not yet forced on.
     for (0..16) |bits| {
-        const clock: SpacedModel.C3Clock = .{
+        const clock: SpacedModel.C3_Clock = .{
             .ENB_CK8M = @truncate(bits),
             .CK8M_FORCE_PD = @truncate(bits >> 1),
             .CK8M_FORCE_PU = @truncate(bits >> 2),
@@ -1082,9 +1194,9 @@ pub fn random_u32_checked(check: Check) ?u32 {
     comptime require_sar_option();
     var accepted = false;
     const word = if (compatibility.chip == .esp32_h2)
-        random_h2(CheckedH2Sampler{ .check = check, .accepted = &accepted })
+        random_h2(Checked_H2_Sampler{ .check = check, .accepted = &accepted })
     else
-        random_spaced(CheckedSpaced(C3C6_Sampler){ .inner = .{}, .check = check, .accepted = &accepted });
+        random_spaced(CheckedSpaced(SpacedSampler){ .inner = .{}, .check = check, .accepted = &accepted });
     return if (accepted) word else null;
 }
 
@@ -1138,67 +1250,67 @@ inline fn checked_sample(check: Check, sampler: anytype) ?u32 {
 
 // The checked sampler shares the underlying clocks, ticket queue and sample
 // history. Only the read inside the existing critical section is decorated.
-const CheckedH2Sampler = struct {
+const Checked_H2_Sampler = struct {
     check: Check,
     accepted: *bool,
 
-    fn ticket_queue(_: CheckedH2Sampler) *SampleTickets {
+    fn ticket_queue(_: Checked_H2_Sampler) *SampleTickets {
         return H2_Sampler.ticket_queue(.{});
     }
 
-    fn wait_for_turn(_: CheckedH2Sampler) void {
+    fn wait_for_turn(_: Checked_H2_Sampler) void {
         H2_Sampler.wait_for_turn(.{});
     }
 
-    fn last_sample(_: CheckedH2Sampler) ?H2_Sample {
+    fn last_sample(_: Checked_H2_Sampler) ?H2_Sample {
         return H2_Sampler.last_sample(.{});
     }
 
-    fn publish_sample(_: CheckedH2Sampler, value: H2_Sample) void {
+    fn publish_sample(_: Checked_H2_Sampler, value: H2_Sample) void {
         H2_Sampler.publish_sample(.{}, value);
     }
 
-    fn enter_critical_section(_: CheckedH2Sampler) microzig.interrupt.CriticalSection {
+    fn enter_critical_section(_: Checked_H2_Sampler) microzig.interrupt.CriticalSection {
         return H2_Sampler.enter_critical_section(.{});
     }
 
-    fn enable_clocks(_: CheckedH2Sampler) bool {
+    fn enable_clocks(_: Checked_H2_Sampler) bool {
         return H2_Sampler.enable_clocks(.{});
     }
 
-    fn clock_generation(_: CheckedH2Sampler) u32 {
+    fn clock_generation(_: Checked_H2_Sampler) u32 {
         return H2_Sampler.clock_generation(.{});
     }
 
-    fn apb_hz(_: CheckedH2Sampler) u32 {
+    fn apb_hz(_: Checked_H2_Sampler) u32 {
         return H2_Sampler.apb_hz(.{});
     }
 
-    fn now_us(_: CheckedH2Sampler) u48 {
+    fn now_us(_: Checked_H2_Sampler) u48 {
         return H2_Sampler.now_us(.{});
     }
 
-    fn wait_spacing(_: CheckedH2Sampler, start: u48, duration: u32) void {
+    fn wait_spacing(_: Checked_H2_Sampler, start: u48, duration: u32) void {
         H2_Sampler.wait_spacing(.{}, start, duration);
     }
 
-    fn spacing_timeouts(_: CheckedH2Sampler) u32 {
+    fn spacing_timeouts(_: Checked_H2_Sampler) u32 {
         return H2_Sampler.spacing_timeouts(.{});
     }
 
-    fn yield_after_contention(_: CheckedH2Sampler) void {
+    fn yield_after_contention(_: Checked_H2_Sampler) void {
         H2_Sampler.yield_after_contention(.{});
     }
 
-    fn now_ticks(_: CheckedH2Sampler) error{Timeout}!u52 {
+    fn now_ticks(_: Checked_H2_Sampler) error{Timeout}!u52 {
         return H2_Sampler.now_ticks(.{});
     }
 
-    fn wait_ticks(_: CheckedH2Sampler, start: u52, duration: u32) error{Timeout}!void {
+    fn wait_ticks(_: Checked_H2_Sampler, start: u52, duration: u32) error{Timeout}!void {
         return H2_Sampler.wait_ticks(.{}, start, duration);
     }
 
-    fn sample(sampler: CheckedH2Sampler) u32 {
+    fn sample(sampler: Checked_H2_Sampler) u32 {
         const value = checked_sample(sampler.check, H2_Sampler{});
         sampler.accepted.* = value != null;
         // The existing sampling loop still publishes the time of a rejected

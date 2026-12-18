@@ -4,26 +4,77 @@ const system = @import("../system.zig");
 const time = @import("../time.zig");
 const mtime = microzig.drivers.time;
 const timing = @import("timing.zig");
+const is_s31 = @import("../compatibility.zig").chip == .esp32_s31;
+const hp_clocks = @import("../clocks/esp32_s31.zig");
+const gpio = @import("../gpio.zig");
+const gpio_s31 = @import("../gpio/esp32_s31.zig");
 
 fn regs(index: u1) *volatile microzig.chip.types.peripherals.UART0 {
     return if (index == 0) microzig.chip.peripherals.UART0 else microzig.chip.peripherals.UART1;
 }
 
 pub fn init(index: u1, config: uart.Config) uart.ConfigError!void {
-    const div = try timing.calculate(@import("../clocks.zig").xtal_clk_freq, config.baud_rate);
+    const div = try timing.calculate(if (is_s31) hp_clocks.xtal_hz else @import("../clocks.zig").xtal_clk_freq, config.baud_rate);
     const r = regs(index);
-    const mask: system.PeripheralMask = if (index == 0) .{ .uart0 = true } else .{ .uart1 = true };
-    system.enable_clocks_and_release_reset(mask);
-    // C6 TRM v1.2 §§27.4.1, 27.7.1: separate TX/RX core resets.
-    r.CLK_CONF.modify(.{ .TX_RST_CORE = 1, .RX_RST_CORE = 1 });
-    system.peripheral_reset(mask);
-    r.CLK_CONF.modify(.{ .TX_RST_CORE = 0, .RX_RST_CORE = 0 });
+    if (is_s31) {
+        const module: hp_clocks.Module = if (index == 0) .uart0 else .uart1;
+        hp_clocks.enable(module);
+        // The FIFO RAM resets to powered down (HP_SYS UARTn_MEM_LP_EN = 1);
+        // FIFO reads and writes then move zeros. Hand it to the PMU, which
+        // keeps it on while the HP domain is active, as IDF v6.1.1 does
+        // (esp_driver_uart/src/uart.c uart_module_enable;
+        // esp_hal_uart/esp32s31/include/hal/uart_ll.h
+        // uart_ll_mem_set_low_power_mode, uart_ll_mem_power_by_pmu).
+        const hp_sys = microzig.chip.peripherals.HP_SYS;
+        if (index == 0)
+            hp_sys.UART0_MEM_LP_CTRL.modify(.{ .UART0_MEM_LP_MODE = 2, .UART0_MEM_LP_EN = 0, .UART0_MEM_FORCE_CTRL = 0 })
+        else
+            hp_sys.UART1_MEM_LP_CTRL.modify(.{ .UART1_MEM_LP_MODE = 2, .UART1_MEM_LP_EN = 0, .UART1_MEM_FORCE_CTRL = 0 });
+        // RXD resets to its IO MUX pad. UART1 has none and reads low, which
+        // the receiver takes as a break in progress; frames received after
+        // the pad is connected then come out corrupted. Hold such an
+        // unconnected RXD high across the reset, as IDF v6.1.1
+        // esp_driver_uart/src/uart.c uart_module_enable does, but keep
+        // UART0's route while GPIO59 carries it.
+        const rx_signal: gpio.InputSignal = if (index == 0) .u0rxd else .u1rxd;
+        const iomux_rx = index == 0 and gpio_s31.uart0_rxd_on_iomux();
+        if (!iomux_rx and gpio_s31.input_has_reset_routing(@backingInt(rx_signal)))
+            gpio.connect_constant_to_peripheral(rx_signal, 1);
+        hp_clocks.reset(module);
+    } else {
+        const mask: system.PeripheralMask = if (index == 0) .{ .uart0 = true } else .{ .uart1 = true };
+        system.enable_clocks_and_release_reset(mask);
+        // C6 TRM v1.2 §§27.4.1, 27.7.1: separate TX/RX core resets.
+        r.CLK_CONF.modify(.{ .TX_RST_CORE = 1, .RX_RST_CORE = 1 });
+        system.peripheral_reset(mask);
+        r.CLK_CONF.modify(.{ .TX_RST_CORE = 0, .RX_RST_CORE = 0 });
+    }
     r.INT_ENA.write_raw(0);
     const deadline = mtime.Deadline.init_relative(time.get_time_since_boot(), .from_ms(100));
     try wait_update(r, deadline);
     // PCR supplies the HP UART clock, including the predivider (C6 TRM
     // v1.2 §8.5.1 registers 8.2/8.5, §§27.3, 27.5.2).
-    if (index == 0) {
+    if (is_s31) {
+        const regs_s31 = microzig.chip.peripherals.HP_SYS_CLKRST;
+        // ESP-IDF v6.1.1 esp_hal_uart/esp32s31/include/hal/uart_ll.h,
+        // uart_ll_set_sclk and _uart_ll_set_baudrate.
+        const shared = @import("shared-registers");
+        if (index == 0) {
+            shared.guarded_modify(microzig.interrupt, &regs_s31.UART0_CTRL0, .{
+                .REG_UART0_CLK_SRC_SEL = 0,
+                .REG_UART0_SCLK_DIV_NUM = div.clock,
+                .REG_UART0_SCLK_DIV_NUMERATOR = 0,
+                .REG_UART0_SCLK_DIV_DENOMINATOR = 0,
+            });
+        } else {
+            shared.guarded_modify(microzig.interrupt, &regs_s31.UART1_CTRL0, .{
+                .REG_UART1_CLK_SRC_SEL = 0,
+                .REG_UART1_SCLK_DIV_NUM = div.clock,
+                .REG_UART1_SCLK_DIV_NUMERATOR = 0,
+                .REG_UART1_SCLK_DIV_DENOMINATOR = 0,
+            });
+        }
+    } else if (index == 0) {
         microzig.chip.peripherals.PCR.UART0_SCLK_CONF.write(.{
             .UART0_SCLK_SEL = 3,
             .UART0_SCLK_DIV_NUM = div.clock,
@@ -59,7 +110,11 @@ pub fn init(index: u1, config: uart.Config) uart.ConfigError!void {
     r.CONF0_SYNC.modify(.{ .RXFIFO_RST = 0, .TXFIFO_RST = 0 });
     r.REG_UPDATE.write(.{ .REG_UPDATE = 1 });
     try wait_update(r, deadline);
-    if (@import("../compatibility.zig").chip == .esp32_h2) {
+    if (is_s31) {
+        // ESP-IDF v6.1.1 soc/esp32s31/register/soc/uart_reg.h,
+        // UART_INT_CLR_REG implements bits 0..19.
+        r.INT_CLR.write_raw(0x000f_ffff);
+    } else if (@import("../compatibility.zig").chip == .esp32_h2) {
         // ESP32-H2 TRM v1.2 §28.7.1, UART_INT_CLR_REG has 20 write-one clear bits.
         r.INT_CLR.write_raw(0x000f_ffff);
     } else {

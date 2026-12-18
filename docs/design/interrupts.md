@@ -42,6 +42,8 @@ purpose. It does not cover RTOS scheduling (`hal/rtos.zig`) or the radio blobs' 
   application handler or the LP companion in the same slot is a compile error. The ESP startup
   tests link the vector table for C3, C6 and H2 with the HAL disabled and with a minimal
   replacement HAL that omits USB Serial/JTAG.
+  On CLIC chips (ESP32-S31, later ESP32-P4), `highest` is 7, the hardware nests by level, and
+  `mtvt` holds the slot stubs ([ESP CLIC design](esp-clic.md)).
 - ESP FROM_CPU software interrupts (`hal/system.zig:CPU_Interrupt`, four per chip) are raised by
   `set_pending(true)` and stay asserted until software clears them (C3 TRM v1.4 §16.3.3, register
   16.13; the C6 and H2 documents describe the register only as R/W). Users: the RTOS dispatch
@@ -77,7 +79,8 @@ Applications use priorities 2–7.
   `esp_riscv.zig:interrupt.disable_interrupts`), masking every interrupt on the HP hart.
   `esp_riscv.zig:_handle_interrupt` re-enables `MIE` with a raised threshold before calling a
   handler below priority 15, so a handler body that must not be preempted takes its own critical
-  section.
+  section. On CLIC chips it re-enables `MIE` at every level and writes no threshold; the hardware
+  masks levels up to the running one ([ESP CLIC design](esp-clic.md)).
   The [ESP shared register design](esp-shared-registers.md) lists the register transactions
   and the spans where callers must keep interrupts masked.
 - The [USB Serial/JTAG service body](usb_serial_jtag_logger.md#service-mode-contexts) runs at

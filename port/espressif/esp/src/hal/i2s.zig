@@ -12,6 +12,7 @@ const gdma = @import("gdma.zig");
 const time = @import("time.zig");
 const is_h2 = compatibility.chip == .esp32_h2;
 const hw = switch (compatibility.chip) {
+    .esp32_s31 => @compileError("hal.i2s is not ported to ESP32-S31"),
     .esp32_c3 => microzig.chip.peripherals.I2S,
     .esp32_c6, .esp32_h2 => microzig.chip.peripherals.I2S0,
 };
