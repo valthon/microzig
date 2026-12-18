@@ -49,21 +49,26 @@ pub fn main() !void {
     len = try DateTime.from_timestamp(epoch_time).to_rfc_7231(&buffer);
     std.log.info("epoch time: {s}", .{buffer[0..len]});
 
+    // Discard any alarm retained across reset before changing the timer.
+    rtc.alarm.disable();
+    rtc.alarm.clear_expired();
+
     // Load a time into the always on timer and start it ticking.
 
-    rtc.set_time(epoch_time);
+    var aon_timer: rtc.Timer = .{};
+    try aon_timer.set_lposc_frequency(32_768);
+    try aon_timer.set_xosc_frequency(hal.clock_config.ref.?.frequency());
+    aon_timer.set_time(epoch_time);
+    aon_timer.enable();
 
     // Set an alarm to fire 60 seconds from now.
 
     rtc.alarm.set_time(rtc.get_time() + 60 * 1000, true);
 
-    rtc.enable();
-
     // Print the time every 5 seconds and check if the alarm has expired.
 
     std.log.info("We're going to loop with a 5 second delay.", .{});
 
-    rtc.set_clock_source(.lposc);
     std.log.info("Note the sloppy timing with the low precision oscillator.", .{});
 
     var low_clock = true;
@@ -82,7 +87,7 @@ pub fn main() !void {
             if (low_clock) {
                 // Let's switch to the crystal oscillator.
 
-                rtc.set_clock_source(.xosc);
+                aon_timer.set_clock_source(.xosc);
                 std.log.info("Note the much more accurate timing with the crystal oscillator.", .{});
                 low_clock = false;
             }
