@@ -321,6 +321,8 @@ pub const startup_logic = struct {
 
         init_interrupts();
 
+        if (has_clic) @import("esp_riscv/s31_protection.zig").init();
+
         interrupt.enable_interrupts();
 
         microzig_main();
@@ -410,7 +412,7 @@ fn clic_context(frame: *const TrapFrame) *const clic.TrapContext {
 
 /// Statically allocated interrupt stack of the requested size. Used when the
 /// interrupt stack option is enabled.
-pub var interrupt_stack: [std.mem.alignForward(usize, interrupt_stack_options.size, 16)]u8 align(16) linksection(".ram_vectors") = undefined;
+pub var interrupt_stack: [std.mem.alignForward(usize, interrupt_stack_options.size, 16)]u8 align(16) linksection(if (has_clic) ".bss.interrupt_stack" else ".ram_vectors") = undefined;
 
 fn _vector_table() align(256) linksection(".ram_vectors") callconv(.naked) void {
     const interrupt_jump_asm, const interrupt_c_stubs_asm = comptime blk: {

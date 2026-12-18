@@ -3,6 +3,7 @@ const shared = @import("shared-registers");
 const clocks = @import("../clocks/esp32_s31.zig");
 const peripherals = microzig.chip.peripherals;
 const startup = @import("hp_startup.zig");
+pub const psram = @import("../psram_s31.zig");
 
 /// Runs with MIE clear before the CPU installs its CLIC vectors.
 pub fn early_init() void {
@@ -17,10 +18,9 @@ pub fn early_init() void {
     startup.disable_wfe();
 }
 
-/// After CLIC initialization, leave the bootloader's PMA setup in place.
 pub fn init(config: clocks.Config) void {
-    clocks.configure_regulator();
-    @import("../time.zig").init();
+    clocks.configure_regulator() catch @panic("S31 HP regulator configuration failed to latch");
+    clocks.ensure_systimer_unit0() catch |err| @panic(@errorName(err));
     _ = config.apply() catch @panic("S31 CPU clock switch failed");
     @import("../rng.zig").enable_s31();
 }
@@ -46,3 +46,13 @@ pub const CPU_Interrupt = enum(u2) {
         }
     }
 };
+
+extern var microzig_reclaimed_ram_start: u8;
+extern var microzig_reclaimed_ram_end: u8;
+
+/// Bootloader workspace available after application handoff.
+pub fn reclaimed_ram() []align(16) u8 {
+    const start = @intFromPtr(&microzig_reclaimed_ram_start);
+    const end = @intFromPtr(&microzig_reclaimed_ram_end);
+    return @as([*]align(16) u8, @ptrFromInt(start))[0 .. end - start];
+}

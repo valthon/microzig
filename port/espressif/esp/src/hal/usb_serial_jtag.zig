@@ -193,10 +193,13 @@ pub inline fn service_body_active() bool {
 
 const host_active_logger = if (@hasDecl(@import("root"), "stop_panic_runner")) logger else HeldTestLogger;
 
+const InitError = error{ UsjPhyRemapped, BbpllCalibrationTimeout, SystimerUnavailable } ||
+    if (@import("compatibility.zig").chip == .esp32_s31) @import("clocks/esp32_s31.zig").ReferenceClockError else error{};
+
 /// S31 logger initialization. Retain the bootloader's PHY routing and host
 /// attachment when it already enabled both clocks. See ESP-IDF v6.1.1
 /// esp_hal_usb/esp32s31/include/hal/usb_serial_jtag_ll.h.
-pub fn init() error{ UsjPhyRemapped, BbpllCalibrationTimeout, SystimerUnavailable }!void {
+pub fn init() InitError!void {
     if (@import("compatibility.zig").chip != .esp32_s31) {
         init_interrupt();
         return;
