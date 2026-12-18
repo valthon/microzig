@@ -33,11 +33,15 @@
 //! while connected; it does not preserve USB during manual sleep.
 const microzig = @import("microzig");
 const compatibility = @import("compatibility.zig");
-const rom = @import("rom.zig");
+const host_test = @import("builtin").is_test;
+const rom = if (host_test) microzig.testing_rom else @import("rom.zig");
 const RTC = microzig.chip.peripherals.RTC_CNTL;
 const SYSTEM = microzig.chip.peripherals.SYSTEM;
 const GPIO = microzig.chip.peripherals.GPIO;
-const usb_serial_jtag = @import("usb_serial_jtag.zig");
+const sleep_gpio = @import("sleep_c3_gpio.zig");
+const usb_serial_jtag = if (host_test) struct {
+    pub const ReattachOptions = struct {};
+} else @import("usb_serial_jtag.zig");
 const USB = microzig.chip.peripherals.USB_DEVICE;
 
 comptime {
@@ -116,6 +120,8 @@ pub const Config = struct {
     timer_ticks: ?u48 = null,
     /// Configure the pad's input, pull and SLP_SEL before calling. No edge is
     /// required: a level already asserted can wake the chip (§5.10.1, §9.4.3).
+    /// The wake pin uses a shared level trigger during the call. GPIO edges on
+    /// that pin are not recorded while the sleep trigger is installed.
     gpio: ?GPIO_Wake = null,
 
     fn mark(self: Config, step: Step) void {
@@ -181,13 +187,13 @@ pub fn enter_light_sleep(config: Config) Error!WakeCause {
     const cpu_mhz: u32 = if (sysclk.SOC_CLK_SEL == 0)
         (40_000_000 / (@as(u32, sysclk.PRE_DIV_CNT) + 1)) / 1_000_000
     else if (SYSTEM.CPU_PER_CONF.read().CPUPERIOD_SEL == 0) 80 else 160;
-    const disconnected = if (config.usb_policy == .disconnect_and_reenumerate)
+    const disconnected = if (!host_test and config.usb_policy == .disconnect_and_reenumerate)
         try usb_serial_jtag.Disconnect.begin(config.usb_reattach)
     else
         null;
     // Registered before clock/power restoration defers: reconnect runs last,
     // while the critical section still excludes the logger and USB ISR.
-    defer if (disconnected) |connection| {
+    defer if (!host_test) if (disconnected) |connection| {
         config.mark(.restore_usb);
         const reset_seen = connection.finish();
         if (config.diagnostics) |diagnostics| diagnostics.usb_bus_reset = reset_seen;
@@ -298,20 +304,33 @@ pub fn enter_light_sleep(config: Config) Error!WakeCause {
 
     // Own all GPIO wake enables during this call so an old pin cannot wake us.
     config.mark(.gpio);
-    var pins: [22]@TypeOf(GPIO.PIN[0].read()) = undefined;
+    var pins: [22]sleep_gpio.PinConfig = undefined;
+    const wake_pin = if (config.gpio) |gpio| gpio.pin else null;
     for (&pins, 0..) |*saved, index| {
         saved.* = GPIO.PIN[index].read();
-        GPIO.PIN[index].modify(.{ .PIN_WAKEUP_ENABLE = 0 });
+        var disabled = if (wake_pin == @as(u5, @intCast(index))) sleep_gpio.without_interrupt(saved.*) else saved.*;
+        disabled.PIN_WAKEUP_ENABLE = 0;
+        GPIO.PIN[index].write(disabled);
     }
     defer for (pins, 0..) |saved, index| {
         GPIO.PIN[index].write(saved);
     };
+    var pending: u26 = 0;
     if (config.gpio) |gpio| {
+        pending = sleep_gpio.pending_after_mask();
+        // The GPIO block shares the wake and interrupt trigger type. Arm
+        // level wake with CPU and NMI delivery still disabled (TRM reg 5.14).
         GPIO.PIN[gpio.pin].modify(.{
             .PIN_INT_TYPE = @as(u3, if (gpio.level == 1) 5 else 4),
             .PIN_WAKEUP_ENABLE = 1,
         });
     }
+    defer if (wake_pin) |pin| {
+        var disabled = sleep_gpio.without_interrupt(pins[pin]);
+        disabled.PIN_WAKEUP_ENABLE = 0;
+        GPIO.PIN[pin].write(disabled);
+        sleep_gpio.clear_new_pending(@as(u26, 1) << pin, pending);
+    };
 
     // §9.4.3/Table 9.4-2: GPIO=0x4, RTC timer=0x8.
     config.mark(.timer);
@@ -365,4 +384,57 @@ pub fn enter_light_sleep(config: Config) Error!WakeCause {
         }
     }
     return error.Timeout;
+}
+
+test "C3 light sleep leaves no interrupt from an already high wake pin" {
+    const expect = @import("std").testing;
+    const bit = 1 << 4;
+    const trigger: @TypeOf(GPIO.PIN[0].read()) = .{ .PIN_INT_TYPE = 1, .PIN_INT_ENA = 1 };
+    for ([_]enum { timer_expired, rejected, woken }{ .timer_expired, .rejected, .woken }) |outcome| {
+        microzig.reset();
+        microzig.seed(&GPIO.IN, bit);
+        microzig.seed(&GPIO.PIN[4], @as(u32, @bitCast(trigger)));
+        microzig.sleep_status = if (outcome == .rejected) 2 else 1;
+        const result = enter_light_sleep(.{
+            .timer_ticks = if (outcome == .timer_expired) 1 else null,
+            .gpio = .{ .pin = 4, .level = 1 },
+        });
+        switch (outcome) {
+            .timer_expired => try expect.expectError(error.TimerExpired, result),
+            .rejected => try expect.expectError(error.Rejected, result),
+            .woken => _ = try result,
+        }
+        try expect.expectEqual(@as(u32, 0), microzig.peek(&GPIO.STATUS));
+        try expect.expectEqual(@as(u32, @bitCast(trigger)), microzig.peek(&GPIO.PIN[4]));
+
+        const masked = try microzig.next(0, &GPIO.PIN[4], true);
+        const snapshot = try microzig.next(masked + 1, &GPIO.STATUS, false);
+        const armed = try microzig.next(snapshot + 1, &GPIO.PIN[4], true);
+        const config: @TypeOf(trigger) = @bitCast(microzig.log[armed].value);
+        try expect.expectEqual(@as(u3, 5), config.PIN_INT_TYPE);
+        try expect.expectEqual(@as(u1, 1), config.PIN_WAKEUP_ENABLE);
+        try expect.expectEqual(@as(u5, 0), config.PIN_INT_ENA);
+        const disarmed = try microzig.next(armed + 1, &GPIO.PIN[4], true);
+        const cleared = try microzig.next(disarmed + 1, &GPIO.STATUS_W1TC, true);
+        _ = try microzig.next(cleared + 1, &GPIO.PIN[4], true);
+    }
+}
+
+test "C3 light sleep preserves an edge just before masking" {
+    const expect = @import("std").testing;
+    const bit = 1 << 4;
+    const sibling = 1 << 5;
+    const trigger: @TypeOf(GPIO.PIN[0].read()) = .{ .PIN_INT_TYPE = 1, .PIN_INT_ENA = 1 };
+    microzig.reset();
+    microzig.seed(&GPIO.STATUS, sibling);
+    microzig.seed(&GPIO.IN, bit);
+    microzig.seed(&GPIO.PIN[4], @as(u32, @bitCast(trigger)));
+    microzig.rising_edge_before_pin_write = 4;
+
+    try expect.expectError(error.TimerExpired, enter_light_sleep(.{
+        .timer_ticks = 1,
+        .gpio = .{ .pin = 4, .level = 1 },
+    }));
+    try expect.expectEqual(@as(u32, bit | sibling), microzig.peek(&GPIO.STATUS));
+    try expect.expectEqual(@as(usize, 0), microzig.writes(&GPIO.STATUS_W1TC));
 }

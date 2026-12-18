@@ -158,8 +158,8 @@ const Image = struct {
     }
 };
 
-const WalkPolicy = enum { general, budgeted, esp154 };
-const Mode = enum { scheduler, scheduler_and_ble, ble_only, clock, esp154, usj, usj_c3, usj_zero, usj_zero_c3 };
+const WalkPolicy = enum { general, budgeted, esp154, c3_sleep };
+const Mode = enum { scheduler, scheduler_and_ble, ble_only, clock, esp154, usj, usj_c3, usj_zero, usj_zero_c3, c3_sleep };
 
 pub fn main(init: std.process.Init) !void {
     const arena = init.arena.allocator();
@@ -202,6 +202,10 @@ pub fn main(init: std.process.Init) !void {
             options = options[1..];
         }
     }
+    if (options.len != 0 and std.mem.eql(u8, options[0], "--c3-sleep")) {
+        mode = .c3_sleep;
+        options = options[1..];
+    }
     const direct_boot_copy = options.len != 0 and std.mem.eql(u8, options[0], "--direct-boot-copy");
     if (direct_boot_copy) {
         if (mode == .scheduler) return error.ExpectedBleMode;
@@ -234,6 +238,21 @@ fn check(arena: std.mem.Allocator, bytes: []const u8, mode: Mode, shared_heap: b
     var failures: usize = 0;
     var roots: std.ArrayList(Symbol) = .empty;
     switch (mode) {
+        .c3_sleep => {
+            try check_c3_retention(image);
+            for ([_][]const u8{ "hal.sleep_c3_deep.request", "hal.sleep_c3_deep.rtc_ticks_ram", "hal.sleep_c3_deep.Undo.restore", "hal.sleep_c3_deep.park_cpu" }) |name| {
+                const symbol = image.named(name) orelse {
+                    std.log.err("missing C3 RAM entry {s}", .{name});
+                    failures += 1;
+                    continue;
+                };
+                try add_root(arena, image, &roots, symbol, &failures);
+            }
+            if (image.named("hal.sleep_c3_deep.request_bench")) |symbol| {
+                try add_root(arena, image, &roots, symbol, &failures);
+            }
+            return failures + try walk(arena, image, roots.items, .c3_sleep);
+        },
         .scheduler => try add_scheduler_roots(arena, image, &roots, &failures),
         .scheduler_and_ble => {
             try add_scheduler_roots(arena, image, &roots, &failures);
@@ -265,6 +284,34 @@ fn check(arena: std.mem.Allocator, bytes: []const u8, mode: Mode, shared_heap: b
     };
     failures += try walk(arena, image, roots.items, policy);
     return failures;
+}
+
+fn check_c3_retention(image: Image) !void {
+    const section = image.section_at(0x5000_0000) orelse return error.MissingC3RetainedSection;
+    if (!std.mem.eql(u8, section.name, ".rtc.noinit") or section.bits or section.code or
+        section.addr != 0x5000_0000 or section.size < 8 or section.size > 0x1f00)
+        return error.InvalidC3RetainedSection;
+    for (image.sections) |other| {
+        if (other.addr < 0x5000_2000 and @as(u64, other.addr) + other.size > 0x5000_0000 and !std.mem.eql(u8, other.name, section.name))
+            return error.OverlappingC3RetainedSection;
+    }
+    var reader = std.Io.Reader.fixed(image.bytes);
+    const header = try elf.Header.read(&reader);
+    var allocated = header.iterateSectionHeadersBuffer(image.bytes);
+    while (try allocated.next()) |shdr| {
+        if (shdr.sh_addr != section.addr or shdr.sh_size != section.size) continue;
+        if (shdr.sh_type != elf.SHT_NOBITS or shdr.sh_flags & elf.SHF_WRITE == 0 or shdr.sh_addralign < 16)
+            return error.InvalidC3RetainedSection;
+        break;
+    } else return error.MissingC3RetainedSection;
+    var programs = header.iterateProgramHeadersBuffer(image.bytes);
+    while (try programs.next()) |program| {
+        if (program.type != .LOAD or program.filesz == 0) continue;
+        for ([_]u64{ program.vaddr, program.paddr }) |addr| {
+            if (addr < 0x5000_2000 and addr + program.filesz > 0x5000_0000)
+                return error.C3RetainedSectionInFlashLoad;
+        }
+    }
 }
 
 fn check_startup_copy(image: Image) !usize {
@@ -1026,7 +1073,7 @@ fn ram_section(section: Section) bool {
         (addr >= 0x3fc8_0000 and end <= 0x3fcc_e400) or
         (addr >= 0x4080_0000 and end <= 0x4086_e610);
     return in_sram and !section.flash and one_of(section.name, &.{
-        ".ram.text",            ".ram_text",                  ".ram.text.wifi",        ".data",                   ".data.wifi",         ".bss",
+        ".ram.text.c3_sleep",   ".ram.text",                  ".ram_text",             ".ram.text.wifi",          ".data",              ".data.wifi",           ".bss",
         ".ram.ieee802154.coex", ".ram.ieee802154.rtos_fault", ".ram.ieee802154.const", ".ram.ieee802154.helpers", ".ram.ble_heap.text", ".ram.ble_heap.rodata",
     });
 }
@@ -1142,23 +1189,26 @@ fn follow(arena: std.mem.Allocator, image: Image, queue: *std.ArrayList(Symbol),
         // Core heap corruption still fails closed through a CPU exception
         // and reset with cache off. Exempt only the verified panic edge.
         if (policy == .general and core_heap_panic(image, item, site, target, kind)) return 0;
-        if (policy != .esp154 and kind == .call and starting_at(image, target, Exit{ .budgeted = policy == .budgeted, .paired = paired_image(image) }) != null) {
+        if (policy != .esp154 and policy != .c3_sleep and kind == .call and starting_at(image, target, Exit{ .budgeted = policy == .budgeted, .paired = paired_image(image) }) != null) {
             if (image.section_at(target)) |section| {
                 if (section.code) return 0;
             }
         }
         const what = try image.symbols_at(arena, target);
-        if (policy != .esp154 and kind != .address and is_task_branch(item.name, what)) return 0;
+        if (policy != .esp154 and policy != .c3_sleep and kind != .address and is_task_branch(item.name, what)) return 0;
         std.log.err("{s} at 0x{x} references flash 0x{x} ({s})", .{
             item.name, site, target, if (what.len != 0) what[0].name else "data",
         });
         return 1;
     }
     const section = image.section_at(target) orelse {
-        if (rom_address(target) or (kind == .address and target == image.rom_coex_adapter_pointer)) return 0;
+        if (policy == .c3_sleep) {
+            if (target >= 0x4000_0000 and target < 0x4006_0000) return 0;
+        } else if (rom_address(target) or (kind == .address and target == image.rom_coex_adapter_pointer)) return 0;
         std.log.err("{s} at 0x{x} references unknown address 0x{x}", .{ item.name, site, target });
         return 1;
     };
+    if (policy == .c3_sleep and kind == .address and std.mem.eql(u8, section.name, ".rtc.noinit")) return 0;
     if (!ram_section(section)) {
         std.log.err("{s} at 0x{x} references unknown section {s}", .{ item.name, site, section.name });
         return 1;
@@ -1221,13 +1271,13 @@ fn walk(arena: std.mem.Allocator, image: Image, roots: []const Symbol, policy: W
                 failures += 1;
                 continue;
             }
-            if ((relocation.site == reference.site or
+            if (policy != .c3_sleep and (relocation.site == reference.site or
                 (relocation.kind == 24 and relocation.site == reference.site + 4)) and
                 vector_stack_setup(image, item, reference)) continue;
             failures += try follow(arena, image, &queue, item, relocation.site, reference.target, relocated_edge(reference.kind), policy);
         }
         failures += if (item.function) numeric_flash_addresses(image, item) else try literal_pointers(arena, image, &queue, item, policy);
-        for (try same_section_targets(arena, image, item, policy == .budgeted)) |edge| {
+        for (try same_section_targets(arena, image, item, policy == .budgeted or policy == .c3_sleep)) |edge| {
             failures += try follow(arena, image, &queue, item, edge.site, edge.target, edge.kind, policy);
         }
     }

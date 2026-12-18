@@ -301,6 +301,139 @@ pub fn build(b: *std.Build) void {
 
     // The preferred artifact format can change without changing the boot layout.
     const esp = mb.ports.esp;
+
+    const c3_retained_accessor = b.addWriteFiles().add("c3_retained_accessor.zig",
+        \\const mz = @import("microzig");
+        \\pub const panic = mz.panic;
+        \\pub const std_options = mz.std_options(.{});
+        \\comptime { mz.export_startup(); }
+        \\var retained: u32 linksection(mz.hal.sleep.retained_section()) = undefined;
+        \\pub fn main() void { const value: *volatile u32 = &retained; value.* = 1; }
+    );
+    const c3_retained_raw = b.addWriteFiles().add("c3_retained_raw.zig",
+        \\const mz = @import("microzig");
+        \\pub const panic = mz.panic;
+        \\pub const std_options = mz.std_options(.{});
+        \\comptime { mz.export_startup(); }
+        \\var retained: u32 linksection(".rtc.noinit.fixture") = undefined;
+        \\pub fn main() void { const value: *volatile u32 = &retained; value.* = 1; }
+    );
+    for ([_]*const microzig.Target{
+        esp.chips.esp32_c3, esp.chips.esp32_c3_direct_boot, esp.chips.esp32_c3_flashless,
+    }, 0..) |stock, layout| {
+        for ([_]std.Build.LazyPath{ c3_retained_accessor, c3_retained_raw }, 0..) |source, fixture| {
+            const fw = mb.add_firmware(.{
+                .name = b.fmt("c3-stock-rtc-{d}-{d}", .{ layout, fixture }),
+                .target = stock,
+                .root_source_file = source,
+                .optimize = .ReleaseSmall,
+            });
+            _ = fw.exe.getEmittedBin();
+            fw.exe.expect_errors = .{ .contains = if (fixture == 0)
+                "has no member named 'retained_section'"
+            else
+                "C3 RTC data requires with_c3_deep_sleep on the image boot target" };
+            test_step.dependOn(&fw.exe.step);
+        }
+    }
+    const c3_contract = b.addSystemCommand(&.{"python3"});
+    c3_contract.addFileArg(esp.chips.esp32_c3.dep.path("tools/test_c3_sleep_contract.py"));
+    test_step.dependOn(&c3_contract.step);
+
+    const c3_deep = esp.with_c3_deep_sleep(esp.chips.esp32_c3);
+    const c3_checker = b.addExecutable(.{
+        .name = "check-c3-sleep-fixtures",
+        .root_module = b.createModule(.{
+            .root_source_file = mz_dep.path("port/espressif/esp/tools/check_ram_placement.zig"),
+            .target = b.graph.host,
+        }),
+    });
+    const c3_ram_fixtures = b.step("test-c3-sleep-ram", "Check linked C3 flash-reference fixtures");
+    for (0..6) |kind| {
+        const fw = mb.add_firmware(.{
+            .name = b.fmt("c3-sleep-flash-fixture-{d}", .{kind}),
+            .target = c3_deep,
+            .root_source_file = b.path("src/c3_sleep_ram_fixture.zig"),
+            .optimize = .ReleaseSmall,
+        });
+        fw.exe.link_emit_relocs = true;
+        const options = b.addOptions();
+        options.addOption(usize, "kind", kind);
+        fw.exe.root_module.addOptions("fixture", options);
+        const run = b.addRunArtifact(c3_checker);
+        run.addFileArg(fw.exe.getEmittedBin());
+        run.addArg("--c3-sleep");
+        run.expectExitCode(1);
+        run.expectStdErrMatch(switch (kind) {
+            3 => "forms an address within 2 KiB of flash",
+            4 => "unresolved AUIPC",
+            5 => "callback hal.sleep_c3_deep.request is outside RAM code",
+            else => "references flash",
+        });
+        test_step.dependOn(&run.step);
+        c3_ram_fixtures.dependOn(&run.step);
+    }
+    const c3_checked = mb.add_firmware(.{
+        .name = "c3-rtc-checked",
+        .target = c3_deep,
+        .root_source_file = c3_retained_accessor,
+        .optimize = .ReleaseSmall,
+    });
+    const c3_generated = c3_checked.core_mod.import_table.get("chip").?;
+    const c3_host = c3_recording_bus(b, c3_generated.root_source_file.?);
+    const c3_host_module = b.createModule(.{
+        .root_source_file = mz_dep.path("port/espressif/esp/src/hal/sleep_c3_deep.zig"),
+        .target = b.graph.host,
+    });
+    const c3_host_options = b.addOptions();
+    c3_host_options.addOption(bool, "enabled", true);
+    c3_host_module.addOptions("c3-deep-sleep", c3_host_options);
+    c3_host_module.addImport("microzig", c3_host);
+    c3_host_module.addImport("shared-registers", b.createModule(.{
+        .root_source_file = mz_dep.path("port/espressif/esp/src/shared_registers.zig"),
+    }));
+    const c3_host_run = b.addRunArtifact(b.addTest(.{ .root_module = c3_host_module }));
+    test_step.dependOn(&c3_host_run.step);
+    b.step("test-c3-sleep", "Run C3 sleep against a recording register backend").dependOn(&c3_host_run.step);
+
+    const c3_bench_api = b.createModule(.{
+        .root_source_file = mz_dep.path("port/espressif/esp/src/hal/sleep_c3_api.zig"),
+    });
+    const c3_bench_host = c3_recording_bus(b, c3_generated.root_source_file.?);
+    c3_bench_api.addImport("microzig", c3_bench_host);
+    c3_bench_api.addImport("shared-registers", c3_host_module.import_table.get("shared-registers").?);
+    c3_bench_api.addOptions("c3-deep-sleep", c3_host_options);
+    c3_bench_host.addImport("bench-sleep-api", c3_bench_api);
+    const c3_bench_test = b.addRunArtifact(b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/selftest_sleep_c3_deep.zig"),
+            .target = b.graph.host,
+            .imports = &.{.{ .name = "microzig", .module = c3_bench_host }},
+        }),
+    }));
+    test_step.dependOn(&c3_bench_test.step);
+    b.step("test-c3-bench", "Exercise the C3 bench attempt and wake verdict on the host").dependOn(&c3_bench_test.step);
+
+    @TypeOf(esp).configure_c3_deep_image(c3_checked.exe);
+    c3_checked.get_emitted_elf().addStepDependencies(test_step);
+
+    for ([_]*const microzig.Target{
+        c3_deep.derive(.{ .linker_script = esp.chips.esp32_c3.linker_script }),
+        c3_deep.derive(.{ .hal = esp.chips.esp32_c3.hal }),
+    }, [_][]const u8{
+        "__c3_rtc_layout", "C3 RTC layout requires the deep sleep HAL",
+    }, 0..) |target, message, index| {
+        const fw = mb.add_firmware(.{
+            .name = b.fmt("c3-mismatched-rtc-{d}", .{index}),
+            .target = target,
+            .root_source_file = if (index == 0) c3_retained_accessor else c3_retained_raw,
+            .optimize = .ReleaseSmall,
+        });
+        _ = fw.exe.getEmittedBin();
+        fw.exe.expect_errors = .{ .contains = message };
+        test_step.dependOn(&fw.exe.step);
+    }
+
     // Link startup and the fatal vector with no stock HAL.
     const replacement_hal = b.addWriteFiles().add("replacement_hal.zig", "pub fn init() void {}");
     for ([_]*const microzig.Target{ esp.chips.esp32_c3, esp.chips.esp32_c6, esp.chips.esp32_h2 }) |stock| {
@@ -995,6 +1128,18 @@ pub fn build(b: *std.Build) void {
         .{ .name = "selftest_sleep_c6_s8", .file = "src/selftest_sleep_c6.zig", .sleep_stage = 8, .chips = &.{.esp32_c6} },
         .{ .name = "selftest_sleep_c6_s9", .file = "src/selftest_sleep_c6_wake.zig", .sleep_stage = 9, .chips = &.{.esp32_c6}, .features = .{ .image_boot_only = true } },
         .{ .name = "selftest_sleep_c6_s10", .file = "src/selftest_sleep_c6_wake.zig", .sleep_stage = 10, .chips = &.{.esp32_c6}, .features = .{ .image_boot_only = true } },
+        .{ .name = "selftest_sleep_c3_deep_timer", .file = "src/selftest_sleep_c3_deep.zig", .sleep_stage = 1, .chips = &.{.esp32_c3}, .features = .{ .image_boot_only = true } },
+        .{ .name = "selftest_sleep_c3_deep_gpio_high", .file = "src/selftest_sleep_c3_deep.zig", .sleep_stage = 2, .chips = &.{.esp32_c3}, .features = .{ .image_boot_only = true } },
+        .{ .name = "selftest_sleep_c3_deep_gpio_low", .file = "src/selftest_sleep_c3_deep.zig", .sleep_stage = 3, .chips = &.{.esp32_c3}, .features = .{ .image_boot_only = true } },
+        .{ .name = "selftest_sleep_c3_deep_multi", .file = "src/selftest_sleep_c3_deep.zig", .sleep_stage = 4, .chips = &.{.esp32_c3}, .features = .{ .image_boot_only = true } },
+        .{ .name = "selftest_sleep_c3_deep_retain", .file = "src/selftest_sleep_c3_deep.zig", .sleep_stage = 5, .chips = &.{.esp32_c3}, .features = .{ .image_boot_only = true } },
+        .{ .name = "selftest_sleep_c3_deep_asserted", .file = "src/selftest_sleep_c3_deep.zig", .sleep_stage = 6, .chips = &.{.esp32_c3}, .features = .{ .image_boot_only = true } },
+        .{ .name = "selftest_sleep_c3_deep_refusals", .file = "src/selftest_sleep_c3_deep.zig", .sleep_stage = 7, .chips = &.{.esp32_c3}, .features = .{ .image_boot_only = true } },
+        .{ .name = "selftest_sleep_c3_deep_expired", .file = "src/selftest_sleep_c3_deep.zig", .sleep_stage = 8, .chips = &.{.esp32_c3}, .features = .{ .image_boot_only = true } },
+        .{ .name = "selftest_sleep_c3_deep_recovery", .file = "src/selftest_sleep_c3_deep.zig", .sleep_stage = 9, .chips = &.{.esp32_c3}, .features = .{ .image_boot_only = true } },
+        .{ .name = "selftest_sleep_c3_deep_pad_settle", .file = "src/selftest_sleep_c3_deep.zig", .sleep_stage = 10, .chips = &.{.esp32_c3}, .features = .{ .image_boot_only = true } },
+        .{ .name = "selftest_sleep_c3_deep_usb", .file = "src/selftest_sleep_c3_deep.zig", .sleep_stage = 11, .chips = &.{.esp32_c3}, .features = .{ .image_boot_only = true } },
+        .{ .name = "selftest_sleep_c3_deep_pad_probe", .file = "src/selftest_sleep_c3_deep.zig", .sleep_stage = 12, .chips = &.{.esp32_c3}, .features = .{ .image_boot_only = true } },
         .{ .name = "selftest_sleep_s1", .file = "src/selftest_sleep.zig", .sleep_stage = 1, .chips = &.{.esp32_c3} },
         .{ .name = "selftest_sleep_s2", .file = "src/selftest_sleep.zig", .sleep_stage = 2, .chips = &.{.esp32_c3} },
         .{ .name = "selftest_sleep_s3", .file = "src/selftest_sleep.zig", .sleep_stage = 3, .chips = &.{.esp32_c3} },
@@ -1106,6 +1251,8 @@ pub fn build(b: *std.Build) void {
     // Check the scheduler and BLE controller callback paths in linked firmware.
     // Debug and ReleaseSafe add safety panics whose messages are in flash.
     const ram_placement_step = b.step("test-ram-placement", "Check scheduler, BLE and USB logger RAM code in linked firmware");
+    b.step("test-ble-ram", "Check BLE and shared RAM relocation placement").dependOn(ram_placement_step);
+
     // Linked fixtures exercise the RAM closure and direct-boot startup copy.
     const Case = @import("src/ble_ram_fixture/case.zig").Case;
     const ble_ram_layout = b.createModule(.{ .root_source_file = mz_dep.path("port/espressif/esp/tools/ble_ram_layout.zig") });
@@ -1247,6 +1394,8 @@ pub fn build(b: *std.Build) void {
                     mb.ports.esp.with_portable_ieee802154_coex(target_desc.target)
                 else if (example.portable_ieee802154)
                     mb.ports.esp.with_portable_ieee802154(target_desc.target)
+                else if (std.mem.eql(u8, example.file, "src/selftest_sleep_c3_deep.zig"))
+                    esp.with_c3_deep_sleep(target_desc.target)
                 else if (example.ble)
                     mb.ports.esp.with_ble(target_desc.target)
                 else
@@ -1438,6 +1587,9 @@ pub fn build(b: *std.Build) void {
             if (example.lp_image) |image| {
                 fw.exe.root_module.addAnonymousImport("lp_image", .{ .root_source_file = lp_images[@backingInt(image)].get_emitted_bin(.binary) });
             }
+
+            if (std.mem.eql(u8, example.file, "src/selftest_sleep_c3_deep.zig"))
+                @TypeOf(esp).configure_c3_deep_image(fw.exe);
 
             if (example.sleep_stage) |stage| {
                 const options = b.addOptions();
@@ -1977,3 +2129,11 @@ const LpDeepVariant = enum(u6) {
     stop_faulted,
     recovery_canary,
 };
+
+fn c3_recording_bus(b: *std.Build, chip_source: std.Build.LazyPath) *std.Build.Module {
+    const host = b.createModule(.{ .root_source_file = b.path("tools/sleep_c3_test_host.zig") });
+    const chip = b.createModule(.{ .root_source_file = chip_source });
+    chip.addImport("microzig", host);
+    host.addImport("chip", chip);
+    return host;
+}

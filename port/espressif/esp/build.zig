@@ -138,6 +138,7 @@ pub fn init(dep: *std.Build.Dependency) ?Self {
                 "final.ld",
                 &.{
                     b.path("ld/esp32_c3/image_boot_sections.ld"),
+                    b.path("ld/esp32_c3/no_retained.ld"),
                     b.path("ld/esp32_c3/common_sections.ld"),
                     b.path("ld/esp32_c3/rom_functions.ld"),
                 },
@@ -303,6 +304,7 @@ pub fn init(dep: *std.Build.Dependency) ?Self {
                         "final.ld",
                         &.{
                             b.path("ld/esp32_c3/direct_boot_sections.ld"),
+                            b.path("ld/esp32_c3/no_retained.ld"),
                             b.path("ld/esp32_c3/common_sections.ld"),
                             b.path("ld/esp32_c3/rom_functions.ld"),
                         },
@@ -318,6 +320,7 @@ pub fn init(dep: *std.Build.Dependency) ?Self {
                         "final.ld",
                         &.{
                             b.path("ld/esp32_c3/flashless_sections.ld"),
+                            b.path("ld/esp32_c3/no_retained.ld"),
                             b.path("ld/esp32_c3/common_sections.ld"),
                             b.path("ld/esp32_c3/rom_functions.ld"),
                         },
@@ -529,6 +532,82 @@ fn derive_ble_target(self: Self, target: *const microzig.Target, explicit_layout
     });
 }
 
+/// Opt in to C3 deep sleep together with the matching RTC FAST layout.
+pub fn with_c3_deep_sleep(self: Self, target: *const microzig.Target) *const microzig.Target {
+    if (!uses_boot_layout(target, self.chips.esp32_c3) or target.patch_elf != null or
+        !std.mem.eql(u8, target.chip.name, "ESP32-C3"))
+        @panic("with_c3_deep_sleep requires the standard ESP32-C3 image boot layout");
+
+    const b = target.dep.builder;
+    const options = b.addOptions();
+    options.addOption(bool, "enabled", true);
+    var hal = target.hal orelse @panic("with_c3_deep_sleep requires the ESP HAL");
+    const tool = b.addExecutable(.{
+        .name = "c3-deep-hal",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tools/c3_deep_hal.zig"),
+            .target = b.graph.host,
+            .optimize = .ReleaseSafe,
+        }),
+    });
+    const overlay = b.addRunArtifact(tool);
+    overlay.addFileArg(hal.root_source_file);
+    const sources = b.addWriteFiles().addCopyDirectory(b.path("src/hal"), "hal", .{});
+    overlay.addDirectoryArg(sources);
+    overlay.addFileArg(b.path("ld/esp32_c3/image_boot_sections.ld"));
+    const overlay_dir = overlay.addOutputDirectoryArg("c3-deep-hal");
+    hal.root_source_file = overlay_dir.path(b, "hal.zig");
+
+    hal.imports = std.mem.concat(b.allocator, std.Build.Module.Import, &.{
+        hal.imports,
+        &.{.{ .name = "c3-deep-sleep", .module = options.createModule() }},
+    }) catch @panic("OOM");
+
+    var chip = target.chip;
+    chip.memory_regions = std.mem.concat(b.allocator, @TypeOf(chip.memory_regions[0]), &.{
+        chip.memory_regions,
+        &.{.{ .name = "RTC_FAST", .offset = 0x5000_0000, .length = 8 * 1024 - 256, .access = .rw }},
+    }) catch @panic("OOM");
+    return target.derive(.{
+        .chip = chip,
+        .hal = hal,
+        .linker_script = .{
+            .generate = .memory_regions,
+            .file = generate_linker_script(target.dep, "final.ld", &.{
+                overlay_dir.path(b, "image_boot_sections.ld"),
+                b.path("ld/esp32_c3/common_sections.ld"),
+                b.path("ld/esp32_c3/rom_functions.ld"),
+                b.path("ld/esp32_c3/retained.ld"),
+            }),
+        },
+        .patch_elf = check_c3_deep_elf,
+    });
+}
+
+/// Keep linker relocations and symbols available to the C3 handoff checker.
+pub fn configure_c3_deep_image(exe: *std.Build.Step.Compile) void {
+    exe.link_emit_relocs = true;
+    exe.root_module.strip = false;
+}
+
+fn check_c3_deep_elf(dep: *std.Build.Dependency, elf: std.Build.LazyPath) std.Build.LazyPath {
+    const b = dep.builder;
+    const tool = b.addExecutable(.{
+        .name = "check-c3-deep-elf",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tools/check_ram_placement.zig"),
+            .target = b.graph.host,
+            .optimize = .ReleaseSafe,
+        }),
+    });
+    const checker = b.addRunArtifact(tool);
+    checker.addFileArg(elf);
+    checker.addArg("--c3-sleep");
+    const checked = b.addWriteFiles();
+    checked.step.dependOn(&checker.step);
+    return checked.addCopyFile(elf, "c3-deep.elf");
+}
+
 fn uses_boot_layout(target: *const microzig.Target, stock: *const microzig.Target) bool {
     const script = target.linker_script.file orelse return false;
     return target.ram_image == stock.ram_image and
@@ -676,6 +755,12 @@ pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
 
     const test_step = b.step("test", "Run platform agnostic unit tests");
+    test_step.dependOn(&b.addRunArtifact(b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/hal/sleep_c3_plan.zig"),
+            .target = b.graph.host,
+        }),
+    })).step);
     const example_src = b.path("../../../examples/espressif/esp/src");
     const ram_checker = b.addExecutable(.{
         .name = "check-ram-placement",
