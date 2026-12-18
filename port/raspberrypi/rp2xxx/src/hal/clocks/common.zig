@@ -35,6 +35,7 @@ pub fn record_config(comptime config: anytype, comptime sys_hz: u32) void {
         .rtc_hz = if (chip == .RP2040) config.get_frequency(.clk_rtc) else null,
         .sys_hz = sys_hz,
     });
+    if (config.ref != null and config.sys != null) @import("../low_power.zig").clock_applied();
 }
 
 pub const xosc = struct {
