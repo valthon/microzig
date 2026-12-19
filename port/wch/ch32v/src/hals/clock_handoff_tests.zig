@@ -210,3 +210,7 @@ test "TIM2 admitted recovery deadline and USB delays can sample under the mask" 
     try std.testing.expect(time.get_ticks() - start >= 20_002);
     try std.testing.expect(!microzig.interrupt.globally_enabled());
 }
+
+test {
+    _ = @import("can.zig");
+}

@@ -11,10 +11,14 @@ pub const dma = @import("dma.zig");
 pub const systick_deadline = @import("systick_deadline.zig");
 pub const dma_bounds = @import("dma_bounds.zig");
 pub const flag_clear = @import("flag_clear.zig");
+pub const can = @import("can.zig");
+const irq_share = @import("irq_share.zig");
+const can_use = @import("can_resources.zig").use;
 pub const Claim = @import("claim.zig").Claim;
 pub const i2c = @import("i2c.zig");
 pub const usart = @import("usart.zig");
 pub const usb = @import("usbhs.zig");
+pub const usbd = @import("usbd.zig");
 pub const usbfs = @import("usbfs.zig");
 
 /// HSI (High Speed Internal) oscillator frequency
@@ -33,6 +37,14 @@ pub const HAL_Options = struct {
 pub const default_interrupts: microzig.cpu.InterruptOptions = .{
     .NMI = clocks.css_nmi,
     .TIM2 = if (time.uses_tim2()) time.tim2_handler else null,
+    .USB_HP_CAN1_TX = if (can_use.enables_can1()) irq_share.dispatch else null,
+    .USB_LP_CAN1_RX0 = if (can_use.enables_can1()) irq_share.dispatch else null,
+    .CAN1_RX1 = if (can_use.enables_can1()) can.can1_interrupt else null,
+    .CAN1_SCE = if (can_use.enables_can1()) can.can1_interrupt else null,
+    .CAN2_TX = if (can.has_can2 and can_use.enables_can2()) can.can2_interrupt else null,
+    .CAN2_RX0 = if (can.has_can2 and can_use.enables_can2()) can.can2_interrupt else null,
+    .CAN2_RX1 = if (can.has_can2 and can_use.enables_can2()) can.can2_interrupt else null,
+    .CAN2_SCE = if (can.has_can2 and can_use.enables_can2()) can.can2_interrupt else null,
 };
 
 /// Initialize HAL subsystems used by default

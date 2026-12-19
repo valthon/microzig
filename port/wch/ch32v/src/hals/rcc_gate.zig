@@ -34,6 +34,19 @@ pub fn pulse_reset(comptime register: Register, comptime field: []const u8) void
     reg.modify_one(field, 0);
 }
 
+/// Run `body` with the bits of `mask` set, then clear the bits this call set.
+/// The set, `body` and the restore share one critical section, so no other
+/// update of the register can land in between and be undone by the restore.
+pub fn with_bits(comptime register: Register, mask: u32, comptime body: fn () bool) bool {
+    const cs = microzig.interrupt.enter_critical_section();
+    defer cs.leave();
+    const reg = &@field(RCC, @tagName(register));
+    const added = mask & ~reg.raw;
+    reg.write_raw(reg.raw | added);
+    defer reg.write_raw(reg.raw & ~added);
+    return body();
+}
+
 const testing = std.testing;
 
 test "AHB RMW excludes an ISR enabling another AHB gate" {
@@ -58,6 +71,29 @@ test "APB2 RMW excludes an ISR enabling another APB2 gate" {
     set_bits(.APB2PCENR, 1 << 4); // IOPCEN
     apb2.service_pending_isr();
     try testing.expectEqual(1 << 0 | 1 << 2 | 1 << 4 | 1 << 14, apb2.raw);
+}
+
+test "CAN filter-copy probe restores only its own AHB gate around an ISR" {
+    const ahb = &RCC.AHBPCENR;
+    ahb.raw = 1 << 0; // DMA1EN, already on
+    ahb.pending_isr = 1 << 1; // DMA2EN, enabled by an interrupt
+    defer ahb.* = .{};
+
+    const Probe = struct {
+        fn run() bool {
+            return RCC.AHBPCENR.raw & 1 << 17 != 0;
+        }
+    };
+    // can.zig:needs_filter_copy probes with bit 17 set on V203 D8.
+    try testing.expect(with_bits(.AHBPCENR, 1 << 17, Probe.run));
+    try testing.expectEqual(1 << 0, ahb.raw);
+    ahb.service_pending_isr();
+    try testing.expectEqual(1 << 0 | 1 << 1, ahb.raw);
+
+    // A bit already set stays set after the probe.
+    ahb.raw = 1 << 17;
+    try testing.expect(with_bits(.AHBPCENR, 1 << 17, Probe.run));
+    try testing.expectEqual(1 << 17, ahb.raw);
 }
 
 test "reset pulse runs in one critical section" {

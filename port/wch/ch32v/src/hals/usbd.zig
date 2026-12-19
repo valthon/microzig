@@ -22,6 +22,7 @@ const usb = microzig.core.usb;
 const types = usb.types;
 const descriptor = usb.descriptor;
 const time = @import("time.zig");
+const resources = @import("can_resources.zig");
 
 pub const max_packet_size: u11 = 64;
 
@@ -185,7 +186,6 @@ const Epr = struct {
 /// space (2x mapping), same as STM32F103.
 const Pma = struct {
     const base: usize = 0x40006000;
-    const size: usize = 512;
     const access_mult: usize = 2;
 
     /// Read a u16 from PMA at the given PMA byte offset.
@@ -241,9 +241,7 @@ const Pma = struct {
 ///   +4: RX_ADDR   (u16)
 ///   +6: RX_COUNT  (u16)
 const Btable = struct {
-    /// Total BTABLE size: 8 endpoints * 8 bytes = 64 bytes
-    const size: u16 = 64;
-
+    /// The table has one 8-byte entry per endpoint number, starting at EP0.
     fn tx_addr_offset(ep: u4) u16 {
         return @as(u16, ep) * 8 + 0;
     }
@@ -311,8 +309,175 @@ fn epn(ep: types.Endpoint.Num) u4 {
     return @backingInt(ep);
 }
 
-/// Polled USBD (PMA-based) device backend for the MicroZig core USB controller.
+pub const device_capabilities = capabilities;
+const capabilities: usb.DeviceCapabilities = .{
+    .max_supported_bcd_usb = .v2_00,
+    .max_packet_size0 = 64,
+    .max_packet_size = 64,
+};
+
+fn configure_poll_interrupts(cntr: anytype, can_use: resources.Use) void {
+    // In a USB-only image, application handlers can schedule foreground polling.
+    const usb_irq_enabled: u1 = @intFromBool(!can_use.enables_can1());
+    cntr.write(.{ .FRES = 0, .PDWN = 0, .RESETM = usb_irq_enabled, .CTRM = usb_irq_enabled });
+}
+
+test "USBD keeps reset and transfer IRQs in USB-only images" {
+    const Control = microzig.mmio.Mmio(packed struct(u16) {
+        FRES: u1 = 0,
+        PDWN: u1 = 0,
+        reserved2: u8 = 0,
+        RESETM: u1 = 0,
+        reserved11: u4 = 0,
+        CTRM: u1 = 0,
+    });
+
+    var cntr: Control = .{ .raw = 0xffff };
+    configure_poll_interrupts(&cntr, .none);
+    try std.testing.expectEqual(@as(u16, (1 << 10) | (1 << 15)), cntr.raw);
+
+    for ([_]resources.Use{ .can1, .can2 }) |use| {
+        cntr.raw = 0xffff;
+        configure_poll_interrupts(&cntr, use);
+        try std.testing.expectEqual(@as(u16, 0), cntr.raw);
+    }
+}
+
+// RM §21.3.6: EP_TYPE is shared by the two directions of one EPR.
+fn assign_transfer_type(slot: *?types.TransferType, transfer_type: types.TransferType) error{IncompatibleTransferType}!void {
+    if (slot.*) |assigned| {
+        if (assigned != transfer_type) return error.IncompatibleTransferType;
+    }
+    slot.* = transfer_type;
+}
+
+test "USBD endpoint directions must agree on the shared transfer type" {
+    var slot: ?types.TransferType = null;
+    try assign_transfer_type(&slot, .Bulk);
+    try assign_transfer_type(&slot, .Bulk);
+    try std.testing.expectError(error.IncompatibleTransferType, assign_transfer_type(&slot, .Interrupt));
+    try std.testing.expectError(error.IncompatibleTransferType, assign_transfer_type(&slot, .Isochronous));
+    try std.testing.expectEqual(.Bulk, slot);
+}
+
+const PacketMemoryLayout = struct {
+    endpoints: usize = 1,
+    sizes: [USB_MAX_ENDPOINTS_COUNT][2]u16 = @splat(@splat(0)),
+    transfer_types: [USB_MAX_ENDPOINTS_COUNT]?types.TransferType = @splat(null),
+    buffers: u16 = device_capabilities.max_packet_size0,
+
+    fn from_configuration(comptime options: usb.Options, comptime Configuration: type) PacketMemoryLayout {
+        // Use DeviceController's string order so driver_info gets the same
+        // allocator inputs as it does when generating the on-wire descriptors.
+        var alloc = usb.DescriptorAllocator.init(false, &.{});
+        _ = alloc.string(if (options.vendor) |id| id.str else if (device_capabilities.default_vendor) |id| id.str else @compileError("USBD requires a vendor ID"));
+        _ = alloc.string(if (options.product) |id| id.str else if (device_capabilities.default_product) |id| id.str else @compileError("USBD requires a product ID"));
+        _ = alloc.string(options.serial);
+        const strings = if (options.runtime_serial != null) alloc.strings ++ .{""} else alloc.strings;
+        const config, _ = Configuration.create(options.device_capabilities, strings);
+        const desc = config.Descriptor{};
+        var layout: PacketMemoryLayout = .{};
+        for (@typeInfo(@TypeOf(desc.drv)).@"struct".field_names) |driver_name| {
+            const driver = @field(desc.drv, driver_name);
+            const fields = @typeInfo(@TypeOf(driver)).@"struct";
+            for (fields.field_names, fields.field_types) |name, Field| {
+                if (Field != descriptor.Endpoint) continue;
+                const ep = @field(driver, name);
+                const number = @backingInt(ep.endpoint.num);
+                const size = ep.max_packet_size.native();
+                if (number == 0 or number >= USB_MAX_ENDPOINTS_COUNT or size == 0 or size > device_capabilities.max_packet_size)
+                    @compileError("Endpoint exceeds USBD capabilities");
+                assign_transfer_type(&layout.transfer_types[number], ep.attributes.transfer_type) catch
+                    @compileError("USBD IN and OUT directions sharing an endpoint number must have the same transfer type");
+                layout.endpoints = @max(layout.endpoints, @as(usize, number) + 1);
+                layout.sizes[number][@backingInt(ep.endpoint.dir)] = size;
+                layout.buffers += aligned_packet_size(size, ep.endpoint.dir);
+            }
+        }
+        return layout;
+    }
+};
+
+fn validate_endpoint_open(layout: ?PacketMemoryLayout, ep: descriptor.Endpoint) error{LayoutMismatch}!void {
+    const declared = layout orelse return;
+    const number = epn(ep.endpoint.num);
+    if (number != 0 and (declared.sizes[number][@backingInt(ep.endpoint.dir)] != ep.max_packet_size.native() or
+        declared.transfer_types[number] != ep.attributes.transfer_type))
+        return error.LayoutMismatch;
+}
+
+fn needs_endpoint_configuration(current: u16, ep: u4, ep_type: EP_Type, bound: bool) bool {
+    // RM §21.3.6: legacy Polled preserves the type selected when the
+    // endpoint was first configured. Bound layouts check both fields.
+    const address: u16 = ep;
+    if (!bound) return current & Epr.ea_mask != address;
+    const expected = address | (@as(u16, @backingInt(ep_type)) << 9);
+    return current & (Epr.ea_mask | Epr.ep_type_mask) != expected;
+}
+
+test "legacy USBD opens both directions of CDC with shared endpoint numbers" {
+    const Configuration = usb.Configuration(
+        .{ .attributes = .{ .self_powered = false }, .max_current_ma = 50, .unique_endpoints = false },
+        .{ .serial = usb.drivers.CDC{} },
+    );
+    const config, _ = comptime Configuration.create(capabilities, &.{});
+    const serial = (config.Descriptor{}).drv.serial;
+    try std.testing.expectEqual(serial.ep_notifi.endpoint.num, serial.ep_out.endpoint.num);
+    try std.testing.expectEqual(.Interrupt, serial.ep_notifi.attributes.transfer_type);
+    try std.testing.expectEqual(.Bulk, serial.ep_out.attributes.transfer_type);
+
+    try validate_endpoint_open(null, serial.ep_notifi);
+    try validate_endpoint_open(null, serial.ep_out);
+
+    const number = epn(serial.ep_out.endpoint.num);
+    const current = @as(u16, number) | (@as(u16, @backingInt(EP_Type.interrupt)) << 9);
+    try std.testing.expect(needs_endpoint_configuration(0, number, .interrupt, false));
+    try std.testing.expect(!needs_endpoint_configuration(current, number, .bulk, false));
+    try std.testing.expect(needs_endpoint_configuration(current, number, .bulk, true));
+
+    var layout: PacketMemoryLayout = .{};
+    layout.sizes[number][@backingInt(types.Dir.out)] = serial.ep_out.max_packet_size.native();
+    layout.transfer_types[number] = .Interrupt;
+    try std.testing.expectError(error.LayoutMismatch, validate_endpoint_open(layout, serial.ep_out));
+}
+
+// RM §21.3: OUT buffers above 62 bytes use 32-byte blocks.
+fn aligned_packet_size(size: u16, dir: types.Dir) u16 {
+    const alignment: u16 = if (dir == .out and size > 62) 32 else 2;
+    return std.mem.alignForward(u16, size, alignment);
+}
+
+/// Polled USBD with an application-managed controller. USB-only images can
+/// keep this API, using the configured endpoint count as the BTABLE capacity.
 pub fn Polled(comptime setup: Setup, comptime cfg: Config) type {
+    if (resources.use != .none)
+        @compileError("USBD with CAN requires PolledConfigured");
+    return polled(setup, cfg, null, null);
+}
+
+/// Build the USBD backend and its DeviceController from one configuration.
+/// Use the returned Controller type when calling poll.
+pub fn PolledConfigured(
+    comptime setup: Setup,
+    comptime cfg: Config,
+    comptime options: usb.Options,
+    comptime Configuration: type,
+) type {
+    const bound_options: usb.Options = comptime blk: {
+        var bound = options;
+        bound.device_capabilities = device_capabilities;
+        break :blk bound;
+    };
+    const layout = comptime PacketMemoryLayout.from_configuration(bound_options, Configuration);
+    return polled(setup, cfg, usb.DeviceController(bound_options, &.{Configuration}), layout);
+}
+
+fn polled(
+    comptime setup: Setup,
+    comptime cfg: Config,
+    comptime BoundController: ?type,
+    comptime layout: ?PacketMemoryLayout,
+) type {
     comptime {
         if (cfg.max_endpoints_count < 1)
             @compileError("USBD max_endpoints_count must include endpoint 0");
@@ -322,14 +487,23 @@ pub fn Polled(comptime setup: Setup, comptime cfg: Config) type {
             @compileError("USBD max_endpoints_count cannot exceed 8");
     }
 
+    const endpoint_count = if (layout) |declared| declared.endpoints else cfg.max_endpoints_count;
+    const btable_size: u16 = 8 * endpoint_count;
+    const pma_limit = comptime resources.pma_limit();
+    comptime {
+        if (endpoint_count > cfg.max_endpoints_count)
+            @compileError("USB configuration exceeds max_endpoints_count");
+        if (layout) |declared| {
+            if (btable_size + declared.buffers > pma_limit)
+                @compileError("USBD endpoint buffers and BTABLE exceed available packet memory");
+        }
+    }
+
     return struct {
         const Self = @This();
 
-        pub const device_capabilities: usb.DeviceCapabilities = .{
-            .max_supported_bcd_usb = .v2_00, // Is this correct?
-            .max_packet_size0 = 64,
-            .max_packet_size = 64,
-        };
+        pub const device_capabilities = capabilities;
+        pub const Controller = BoundController orelse void;
 
         comptime {
             usb.validate_device(Self);
@@ -345,7 +519,7 @@ pub fn Polled(comptime setup: Setup, comptime cfg: Config) type {
             .set_address = set_address,
         };
 
-        endpoints: PerEndpointArray(cfg.max_endpoints_count),
+        endpoints: PerEndpointArray(endpoint_count),
         control: usb.ControlRequest = .{},
         pma_next: u16, // next free PMA offset
         interface: usb.DeviceInterface,
@@ -370,7 +544,7 @@ pub fn Polled(comptime setup: Setup, comptime cfg: Config) type {
             log.info("USBD init starting", .{});
             self.interface = .{ .vtable = &vtable };
             self.endpoints = @splat(@splat(.{}));
-            self.pma_next = Btable.size;
+            self.pma_next = btable_size;
 
             usbd_hw_init();
 
@@ -391,8 +565,7 @@ pub fn Polled(comptime setup: Setup, comptime cfg: Config) type {
             // EP0 OUT always accepts packets
             Epr.set_stat_rx(0, .valid);
 
-            // Enable interrupt masks: bus reset and correct transfer
-            USB_PERIPH.CNTR.write(.{ .FRES = 0, .PDWN = 0, .RESETM = 1, .CTRM = 1 });
+            configure_poll_interrupts(&USB_PERIPH.CNTR, resources.use);
             USB_PERIPH.ISTR.write_raw(0); // clear any flags raised during init
 
             // Force a clean disconnect/connect cycle so the host detects
@@ -402,12 +575,10 @@ pub fn Polled(comptime setup: Setup, comptime cfg: Config) type {
             usb_port_set(true); // pins to floating input, pull-up on
         }
 
-        fn pma_alloc(self: *Self, alloc_size: u16) u16 {
-            // PMA is word-addressed (u16); round up to even to keep alignment.
-            const aligned = (alloc_size + 1) & ~@as(u16, 1);
+        fn pma_alloc(self: *Self, alloc_size: u16, dir: types.Dir) u16 {
+            const aligned = aligned_packet_size(alloc_size, dir);
             const addr = self.pma_next;
-            // Checked in every build: an offset past `Pma.size` is outside the packet memory.
-            if (addr + aligned > Pma.size) @panic("USBD packet memory too small for the opened endpoints");
+            if (addr + aligned > pma_limit) @panic("USBD packet memory exhausted");
             self.pma_next += aligned;
             return addr;
         }
@@ -419,7 +590,7 @@ pub fn Polled(comptime setup: Setup, comptime cfg: Config) type {
         fn on_bus_reset_local(self: *Self) void {
             self.control = .{};
             // Clear state
-            inline for (0..cfg.max_endpoints_count) |i| {
+            inline for (0..endpoint_count) |i| {
                 self.endpoints[i][@backingInt(types.Dir.out)].rx_armed = false;
                 self.endpoints[i][@backingInt(types.Dir.out)].rx_last_len = 0;
                 self.endpoints[i][@backingInt(types.Dir.in)].tx_busy = false;
@@ -467,6 +638,10 @@ pub fn Polled(comptime setup: Setup, comptime cfg: Config) type {
 
         // TODO: ISR-driven polling is not yet supported; in_isr is ignored.
         pub fn poll(self: *Self, in_isr: bool, controller: anytype) void {
+            if (BoundController) |Bound| {
+                if (@TypeOf(controller) != *Bound)
+                    @compileError("USBD poll requires the Controller type returned by PolledConfigured");
+            }
             _ = in_isr;
             const istr = USB_PERIPH.ISTR.read();
 
@@ -507,7 +682,7 @@ pub fn Polled(comptime setup: Setup, comptime cfg: Config) type {
             // DIR is not needed: we check CTR_TX/CTR_RX in the EPR directly.
             _ = istr.DIR;
 
-            if (ep >= cfg.max_endpoints_count) return;
+            if (ep >= endpoint_count) return;
 
             const val = Epr.read(ep);
 
@@ -627,7 +802,7 @@ pub fn Polled(comptime setup: Setup, comptime cfg: Config) type {
             const self: *Self = @fieldParentPtr("interface", itf);
             // CH32FV2x_V3x RM v2.2, 21.3.6, USBD_EPRx: STAT_TX/RX Disabled
             // prevents transactions on the old configuration.
-            for (1..cfg.max_endpoints_count) |i| {
+            for (1..endpoint_count) |i| {
                 const ep: u4 = @intCast(i);
                 Epr.set_stat_tx(ep, .disabled);
                 Epr.set_stat_rx(ep, .disabled);
@@ -644,11 +819,13 @@ pub fn Polled(comptime setup: Setup, comptime cfg: Config) type {
             const desc = desc_ptr.*;
             const e = desc.endpoint;
             const ep_i: u4 = epn(e.num);
-            assert(ep_i < cfg.max_endpoints_count);
+            if (ep_i >= endpoint_count) @panic("USBD endpoint is outside the configured BTABLE");
             log.debug("ep_open ep{} dir={}", .{ ep_i, e.dir });
 
             const mps: u16 = desc.max_packet_size.native();
-            assert(mps > 0 and mps <= 64);
+            if (mps == 0 or mps > 64) @panic("USBD endpoint has an invalid packet size");
+            validate_endpoint_open(layout, desc) catch
+                @panic("USBD endpoint differs from the bound controller layout");
 
             const out_st = self.st(e.num, .out);
             const in_st = self.st(e.num, .in);
@@ -657,7 +834,7 @@ pub fn Polled(comptime setup: Setup, comptime cfg: Config) type {
             if (ep_i == 0) {
                 // EP0 shares a single buffer for TX and RX
                 if (out_st.pma_addr == 0 and out_st.max_size == 0) {
-                    const buf_addr = self.pma_alloc(64);
+                    const buf_addr = self.pma_alloc(64, .out);
                     out_st.pma_addr = buf_addr;
                     out_st.max_size = 64;
                     in_st.pma_addr = buf_addr;
@@ -673,7 +850,7 @@ pub fn Polled(comptime setup: Setup, comptime cfg: Config) type {
             } else {
                 // Non-EP0: separate TX and RX buffers
                 if (e.dir == .out and out_st.max_size == 0) {
-                    const buf_addr = self.pma_alloc(mps);
+                    const buf_addr = self.pma_alloc(mps, e.dir);
                     out_st.pma_addr = buf_addr;
                     out_st.max_size = mps;
 
@@ -681,7 +858,7 @@ pub fn Polled(comptime setup: Setup, comptime cfg: Config) type {
                     Btable.set_rx_count(ep_i, mps);
                 }
                 if (e.dir == .in and in_st.max_size == 0) {
-                    const buf_addr = self.pma_alloc(mps);
+                    const buf_addr = self.pma_alloc(mps, e.dir);
                     in_st.pma_addr = buf_addr;
                     in_st.max_size = mps;
 
@@ -700,8 +877,7 @@ pub fn Polled(comptime setup: Setup, comptime cfg: Config) type {
                 // Configure EPR with the endpoint type
                 // We need to read current EPR to check if already configured
                 const cur = Epr.read(ep_i);
-                if (cur & Epr.ea_mask != @as(u16, ep_i)) {
-                    // First time configuring this endpoint
+                if (needs_endpoint_configuration(cur, ep_i, ep_type, layout != null)) {
                     Epr.configure(ep_i, ep_type, .nak, .nak);
                 }
 
@@ -751,7 +927,7 @@ pub fn Polled(comptime setup: Setup, comptime cfg: Config) type {
             }
 
             const ep_i: u4 = epn(ep_num);
-            if (ep_i >= cfg.max_endpoints_count)
+            if (ep_i >= endpoint_count)
                 @panic("ep_listen called for invalid endpoint");
 
             const st_out = self.st(ep_num, .out);
@@ -807,7 +983,7 @@ pub fn Polled(comptime setup: Setup, comptime cfg: Config) type {
             assert(vec.len > 0);
 
             const ep_i: u4 = epn(ep_num);
-            assert(ep_i < cfg.max_endpoints_count);
+            if (ep_i >= endpoint_count) @panic("USBD endpoint is outside the configured BTABLE");
 
             const st_in = self.st(ep_num, .in);
             if (st_in.max_size == 0)
@@ -896,7 +1072,7 @@ pub fn Polled(comptime setup: Setup, comptime cfg: Config) type {
             USB_PERIPH.DADDR.write(.{ .EF = 1, .ADD = 0 });
 
             // 7. Zero out the BTABLE area in PMA
-            inline for (0..Btable.size / 2) |i| {
+            inline for (0..btable_size / 2) |i| {
                 Pma.write16(@intCast(i * 2), 0);
             }
         }

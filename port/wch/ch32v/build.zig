@@ -381,6 +381,8 @@ pub fn build(b: *std.Build) void {
     }{
         .{ .filter = "standard direct startup" },
         .{ .filter = "TIM2 admitted recovery" },
+        .{ .filter = "TIM2 CAN mode deadline" },
+        .{ .filter = "CAN admission reports" },
         .{ .filter = "overridden SysTick", .preset = .hsi, .use_tim2_timebase = false },
         .{ .filter = "slow SysTick", .root = true },
         .{ .filter = "USB divider conflict", .preset = .adopt, .has_board = true, .chip = .v203_d8 },
