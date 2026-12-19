@@ -4,6 +4,8 @@ const system = @import("../system.zig");
 const time = @import("../time.zig");
 const mtime = microzig.drivers.time;
 const timing = @import("timing.zig");
+const is_p4 = @import("../compatibility.zig").chip == .esp32_p4;
+const p4_clocks = @import("../clocks/esp32_p4.zig");
 const is_s31 = @import("../compatibility.zig").chip == .esp32_s31;
 const hp_clocks = @import("../clocks/esp32_s31.zig");
 const gpio = @import("../gpio.zig");
@@ -14,9 +16,17 @@ fn regs(index: u1) *volatile microzig.chip.types.peripherals.UART0 {
 }
 
 pub fn init(index: u1, config: uart.Config) uart.ConfigError!void {
-    const div = try timing.calculate(if (is_s31) hp_clocks.xtal_hz else @import("../clocks.zig").xtal_clk_freq, config.baud_rate);
+    const div = try timing.calculate(if (is_p4) timing.p4_source.hz else if (is_s31) hp_clocks.xtal_hz else @import("../clocks.zig").xtal_clk_freq, config.baud_rate);
     const r = regs(index);
-    if (is_s31) {
+    if (is_p4) {
+        if (index == 0) p4_clocks.enable(.uart0) else p4_clocks.enable(.uart1);
+        // IDF v6.1.1 P4 uart_ll_mem_power_by_pmu and uart_module_enable.
+        r.MEM_CONF.modify(.{ .MEM_FORCE_PD = 0, .MEM_FORCE_PU = 0 });
+        const rx_signal: gpio.InputSignal = if (index == 0) .u0rxd else .u1rxd;
+        if (!(index == 0 and gpio_s31.uart0_rxd_on_iomux()) and gpio_s31.input_has_reset_routing(@backingInt(rx_signal)))
+            gpio.connect_constant_to_peripheral(rx_signal, 1);
+        if (index == 0) p4_clocks.reset(.uart0) else p4_clocks.reset(.uart1);
+    } else if (is_s31) {
         const module: hp_clocks.Module = if (index == 0) .uart0 else .uart1;
         hp_clocks.enable(module);
         // The FIFO RAM resets to powered down (HP_SYS UARTn_MEM_LP_EN = 1);
@@ -54,7 +64,25 @@ pub fn init(index: u1, config: uart.Config) uart.ConfigError!void {
     try wait_update(r, deadline);
     // PCR supplies the HP UART clock, including the predivider (C6 TRM
     // v1.2 §8.5.1 registers 8.2/8.5, §§27.3, 27.5.2).
-    if (is_s31) {
+    if (is_p4) {
+        // IDF v6.1.1 P4 uart_ll_set_sclk: selector 0 is the 40 MHz
+        // XTAL, independent of startup's CPU/MEM/APB clock switch.
+        // _uart_ll_set_baudrate: divider shares the next UART's gate word.
+        const shared = @import("shared-registers");
+        const hp = microzig.chip.peripherals.HP_SYS_CLKRST;
+        if (index == 0)
+            shared.guarded_modify(microzig.interrupt, &hp.PERI_CLK_CTRL111, .{
+                .REG_UART0_SCLK_DIV_NUM = div.clock,
+                .REG_UART0_SCLK_DIV_NUMERATOR = 0,
+                .REG_UART0_SCLK_DIV_DENOMINATOR = 0,
+            })
+        else
+            shared.guarded_modify(microzig.interrupt, &hp.PERI_CLK_CTRL112, .{
+                .REG_UART1_SCLK_DIV_NUM = div.clock,
+                .REG_UART1_SCLK_DIV_NUMERATOR = 0,
+                .REG_UART1_SCLK_DIV_DENOMINATOR = 0,
+            });
+    } else if (is_s31) {
         const regs_s31 = microzig.chip.peripherals.HP_SYS_CLKRST;
         // ESP-IDF v6.1.1 esp_hal_uart/esp32s31/include/hal/uart_ll.h,
         // uart_ll_set_sclk and _uart_ll_set_baudrate.

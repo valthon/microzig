@@ -3,6 +3,7 @@ const Import = std.Build.Module.Import;
 const microzig = @import("microzig/build-internals");
 
 const Self = @This();
+pub const P4_Revision = @import("src/hal/p4_revision.zig").Family;
 const h2_runtime_rom = "ld/esp32_h2/runtime_rom.ld";
 
 /// The factory app slot of ESP-IDF's partitions_singleapp.csv, which the
@@ -17,6 +18,8 @@ chips: struct {
     esp32_c6: *const microzig.Target,
     esp32_h2: *const microzig.Target,
     esp32_s31: *const microzig.Target,
+    esp32_p4: *const microzig.Target,
+    esp32_p4_v1: *const microzig.Target,
     esp32_c6_lp: *const microzig.Target,
     esp32_c6_lp_bench: *const microzig.Target,
     esp32_c6_direct_boot: *const microzig.Target,
@@ -24,6 +27,10 @@ chips: struct {
 },
 
 boards: struct {
+    espressif: struct {
+        esp32_p4_function_ev_board: *const microzig.Target,
+        esp32_p4_function_ev_board_v1: *const microzig.Target,
+    },
     waveshare: struct {
         esp32_s31_zero: *const microzig.Target,
     },
@@ -339,6 +346,21 @@ pub fn init(dep: *std.Build.Dependency) ?Self {
         },
     };
 
+    const p4 = make_p4_target(dep, esp_cpu_imports, chip_esp32_s31.hal.?, .v3);
+    const p4_v1 = make_p4_target(dep, esp_cpu_imports, chip_esp32_s31.hal.?, .v1);
+    var c3_ram_format = chip_esp32_c3.preferred_binary_format.?;
+    c3_ram_format.esp.ram_only = true;
+    var c6_ram_format = chip_esp32_c6.preferred_binary_format.?;
+    c6_ram_format.esp.ram_only = true;
+    const p4_board_options = b.addOptions();
+    p4_board_options.addOption(bool, "uart_console", false);
+    const p4_board: microzig.Board = .{
+        .imports = b.allocator.dupe(std.Build.Module.Import, &.{.{ .name = "p4_board_options", .module = p4_board_options.createModule() }}) catch @panic("OOM"),
+        .name = "ESP32-P4-Function-EV-Board",
+        .url = "https://docs.espressif.com/projects/esp-dev-kits/en/latest/esp32p4/esp32-p4-function-ev-board/",
+        .root_source_file = b.path("src/boards/esp32_p4_function_ev_board.zig"),
+    };
+
     return .{
         .chips = .{
             .esp32_c3 = chip_esp32_c3.derive(.{}),
@@ -363,6 +385,7 @@ pub fn init(dep: *std.Build.Dependency) ?Self {
                 },
             }),
             .esp32_c3_flashless = chip_esp32_c3.derive(.{
+                .preferred_binary_format = c3_ram_format,
                 .ram_image = true,
                 .linker_script = .{
                     .generate = .memory_regions,
@@ -414,6 +437,8 @@ pub fn init(dep: *std.Build.Dependency) ?Self {
             }),
             .esp32_h2 = chip_esp32_h2.derive(.{}),
             .esp32_s31 = chip_esp32_s31.derive(.{}),
+            .esp32_p4 = p4,
+            .esp32_p4_v1 = p4_v1,
             .esp32_c6_direct_boot = chip_esp32_c6.derive(.{
                 .preferred_binary_format = .binary,
                 .cpu = .{
@@ -439,6 +464,7 @@ pub fn init(dep: *std.Build.Dependency) ?Self {
                 },
             }),
             .esp32_c6_flashless = chip_esp32_c6.derive(.{
+                .preferred_binary_format = c6_ram_format,
                 .ram_image = true,
                 .linker_script = .{
                     .generate = .memory_regions,
@@ -459,6 +485,10 @@ pub fn init(dep: *std.Build.Dependency) ?Self {
             }),
         },
         .boards = .{
+            .espressif = .{
+                .esp32_p4_function_ev_board = p4.derive(.{ .board = p4_board }),
+                .esp32_p4_function_ev_board_v1 = p4_v1.derive(.{ .board = p4_board }),
+            },
             .waveshare = .{
                 .esp32_s31_zero = chip_esp32_s31.derive(.{ .board = .{
                     .name = "Waveshare ESP32-S31-Zero",
@@ -1223,13 +1253,31 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&b.addRunArtifact(ble_bond_tests).step);
 
     // Tests in a separate imported module need their own test artifact.
-    for ([_][]const u8{ "src/cpus/esp_riscv/clic.zig", "src/hal/clocks/esp32_s31.zig" }) |path| {
+    for ([_][]const u8{ "src/cpus/esp_riscv/clic.zig", "src/hal/clocks/esp32_s31.zig", "src/hal/p4_core_test.zig", "src/boards/p4_console_selection.zig" }) |path| {
         const logic_test = b.addTest(.{ .root_module = b.createModule(.{
             .root_source_file = b.path(path),
             .target = b.graph.host,
         }) });
         test_step.dependOn(&b.addRunArtifact(logic_test).step);
     }
+
+    const sd_tests = b.addTest(.{ .root_module = b.createModule(.{
+        .root_source_file = b.path("src/hal/sdmmc/controller_test.zig"),
+        .target = b.graph.host,
+    }) });
+    sd_tests.root_module.addImport("sd-host", b.createModule(.{
+        .root_source_file = b.path("../../../drivers/src/base/SD_Host.zig"),
+    }));
+    test_step.dependOn(&b.addRunArtifact(sd_tests).step);
+
+    const emac_tests = b.addTest(.{ .root_module = b.createModule(.{
+        .root_source_file = b.path("src/hal/emac_test.zig"),
+        .target = b.graph.host,
+        .imports = &.{.{ .name = "phy_c22", .module = b.createModule(.{
+            .root_source_file = b.dependency("drivers", .{}).path("src/net/phy_c22.zig"),
+        }) }},
+    }) });
+    test_step.dependOn(&b.addRunArtifact(emac_tests).step);
 
     const interrupt_tests = b.addTest(.{
         .root_module = b.createModule(.{
@@ -1352,11 +1400,74 @@ pub fn build(b: *std.Build) void {
     b.installArtifact(cat_exe);
 }
 
+fn make_p4_target(dep: *std.Build.Dependency, imports: ESP_CPU_Imports, hal: microzig.HardwareAbstractionLayer, revision: P4_Revision) *const microzig.Target {
+    const b = dep.builder;
+    const limits = revision.limits();
+    const target: microzig.Target = .{
+        .dep = dep,
+        .preferred_binary_format = .{ .esp = .{
+            .chip_id = .esp32_p4,
+            .min_rev = limits.min,
+            .max_rev = limits.max,
+            .app_partition_size = default_app_partition_size,
+            .flash_mode = .dio,
+            .flash_size = .@"16mb",
+            .flash_freq = .@"80m",
+        } },
+        .zig_target = .{
+            .cpu_arch = .riscv32,
+            .cpu_model = .{ .explicit = &std.Target.riscv.cpu.generic_rv32 },
+            // ESP-IDF v6.1.1 soc/project_include.cmake selects B only for v3.
+            .cpu_features_add = std.Target.riscv.featureSet(if (revision == .v3)
+                &.{ .m, .a, .f, .c, .zicsr, .zifencei, .b }
+            else
+                &.{ .m, .a, .f, .c, .zicsr, .zifencei }),
+            .os_tag = .freestanding,
+            .abi = .eabi,
+        },
+        .cpu = .{
+            .name = "esp_riscv",
+            .root_source_file = b.path("src/cpus/esp_riscv.zig"),
+            .imports = imports.for_chip(b, .esp32_p4, .image),
+        },
+        .chip = .{
+            .name = "ESP32-P4",
+            .url = "https://www.espressif.com/en/products/socs/esp32-p4",
+            .register_definition = .{ .svd = b.path("src/chips/ESP32-P4.svd") },
+            .patch_files = &.{b.path("patches/esp32_p4.zon")},
+            .memory_regions = if (revision == .v3) &.{
+                p4_irom,
+                .{ .name = "IRAM", .tag = .ram, .offset = 0x4ff2_0000, .length = 0x8dbc0, .access = .rwx },
+                .{ .name = "BOOT_RAM", .offset = 0x4ffa_dbc0, .length = 0x400, .access = .rwx },
+            } else &.{
+                p4_irom,
+                .{ .name = "IRAM", .tag = .ram, .offset = 0x4ff0_0000, .length = 0x2b7c0, .access = .rwx },
+                .{ .name = "BOOT_RAM", .offset = 0x4ff2_b7c0, .length = 0x400, .access = .rwx },
+                .{ .name = "DRAM_HIGH", .offset = 0x4ff4_0000, .length = 0x60000, .access = .rw },
+            },
+        },
+        .hal = .{ .root_source_file = hal.root_source_file, .imports = std.mem.concat(b.allocator, Import, &.{ hal.imports, &.{.{ .name = "link", .module = b.dependency("link", .{}).module("link") }} }) catch @panic("OOM") },
+        .linker_script = .{
+            .generate = .memory_regions,
+            .file = generate_linker_script(dep, b.fmt("p4_{t}.ld", .{revision}), &.{
+                b.path("ld/esp32_p4/image_boot_sections.ld"),
+                b.path(b.fmt("ld/esp32_p4/rom_{t}.ld", .{revision})),
+            }),
+        },
+    };
+    return target.derive(.{});
+}
+
+// IDF v6.1.1 esp_system/ld/esp32p4/memory.ld.in, 128 KiB L2 cache,
+// and soc/esp32p4/include/soc/soc.h (flash mapping).
+const p4_irom: microzig.MemoryRegion = .{ .name = "IROM", .offset = 0x4000_0000, .length = 0x0400_0000, .access = .rx };
+
 const Chip = enum {
     esp32_c3,
     esp32_c6,
     esp32_h2,
     esp32_s31,
+    esp32_p4,
 };
 
 const BootMode = enum {

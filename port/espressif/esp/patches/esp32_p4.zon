@@ -1,0 +1,973 @@
+// CLIC byte layout from ESP-IDF v6.1.1 soc/esp32p4/include/soc/clic_reg.h.
+.{
+    .{ .add_peripheral = .{
+        .device_name = "ESP32-P4",
+        .name = "CLIC",
+        .base_address = 0x20800000,
+        .registers = .{
+            .{ .name = "INT_CONFIG", .offset_bytes = 0x0, .size_bits = 32, .reset_value = 0x0, .fields = .{
+                .{ .name = "NVBITS", .offset_bits = 0, .size_bits = 1, .access = .read_only },
+                .{ .name = "MNLBITS", .offset_bits = 1, .size_bits = 4 },
+                .{ .name = "NMBITS", .offset_bits = 5, .size_bits = 2, .access = .read_only },
+            } },
+            .{ .name = "INT_INFO", .offset_bytes = 0x4, .size_bits = 32, .access = .read_only, .fields = .{
+                .{ .name = "NUM_INT", .offset_bits = 0, .size_bits = 13, .access = .read_only },
+                .{ .name = "VERSION", .offset_bits = 13, .size_bits = 8, .access = .read_only },
+                .{ .name = "CTLBITS", .offset_bits = 21, .size_bits = 4, .access = .read_only },
+            } },
+            .{ .name = "INT_THRESH", .offset_bytes = 0x8, .size_bits = 32, .reset_value = 0x0, .fields = .{
+                .{ .name = "CPU_INT_THRESH", .offset_bits = 24, .size_bits = 8 },
+            } },
+            .{ .name = "INT_IP0", .offset_bytes = 0x1000, .size_bits = 8, .fields = .{
+                .{ .name = "INT_IP", .offset_bits = 0, .size_bits = 1 },
+            } },
+            .{ .name = "INT_IP1", .offset_bytes = 0x1004, .size_bits = 8, .fields = .{
+                .{ .name = "INT_IP", .offset_bits = 0, .size_bits = 1 },
+            } },
+            .{ .name = "INT_IP2", .offset_bytes = 0x1008, .size_bits = 8, .fields = .{
+                .{ .name = "INT_IP", .offset_bits = 0, .size_bits = 1 },
+            } },
+            .{ .name = "INT_IP3", .offset_bytes = 0x100c, .size_bits = 8, .fields = .{
+                .{ .name = "INT_IP", .offset_bits = 0, .size_bits = 1 },
+            } },
+            .{ .name = "INT_IP4", .offset_bytes = 0x1010, .size_bits = 8, .fields = .{
+                .{ .name = "INT_IP", .offset_bits = 0, .size_bits = 1 },
+            } },
+            .{ .name = "INT_IP5", .offset_bytes = 0x1014, .size_bits = 8, .fields = .{
+                .{ .name = "INT_IP", .offset_bits = 0, .size_bits = 1 },
+            } },
+            .{ .name = "INT_IP6", .offset_bytes = 0x1018, .size_bits = 8, .fields = .{
+                .{ .name = "INT_IP", .offset_bits = 0, .size_bits = 1 },
+            } },
+            .{ .name = "INT_IP7", .offset_bytes = 0x101c, .size_bits = 8, .fields = .{
+                .{ .name = "INT_IP", .offset_bits = 0, .size_bits = 1 },
+            } },
+            .{ .name = "INT_IP8", .offset_bytes = 0x1020, .size_bits = 8, .fields = .{
+                .{ .name = "INT_IP", .offset_bits = 0, .size_bits = 1 },
+            } },
+            .{ .name = "INT_IP9", .offset_bytes = 0x1024, .size_bits = 8, .fields = .{
+                .{ .name = "INT_IP", .offset_bits = 0, .size_bits = 1 },
+            } },
+            .{ .name = "INT_IP10", .offset_bytes = 0x1028, .size_bits = 8, .fields = .{
+                .{ .name = "INT_IP", .offset_bits = 0, .size_bits = 1 },
+            } },
+            .{ .name = "INT_IP11", .offset_bytes = 0x102c, .size_bits = 8, .fields = .{
+                .{ .name = "INT_IP", .offset_bits = 0, .size_bits = 1 },
+            } },
+            .{ .name = "INT_IP12", .offset_bytes = 0x1030, .size_bits = 8, .fields = .{
+                .{ .name = "INT_IP", .offset_bits = 0, .size_bits = 1 },
+            } },
+            .{ .name = "INT_IP13", .offset_bytes = 0x1034, .size_bits = 8, .fields = .{
+                .{ .name = "INT_IP", .offset_bits = 0, .size_bits = 1 },
+            } },
+            .{ .name = "INT_IP14", .offset_bytes = 0x1038, .size_bits = 8, .fields = .{
+                .{ .name = "INT_IP", .offset_bits = 0, .size_bits = 1 },
+            } },
+            .{ .name = "INT_IP15", .offset_bytes = 0x103c, .size_bits = 8, .fields = .{
+                .{ .name = "INT_IP", .offset_bits = 0, .size_bits = 1 },
+            } },
+            .{ .name = "INT_IP16", .offset_bytes = 0x1040, .size_bits = 8, .fields = .{
+                .{ .name = "INT_IP", .offset_bits = 0, .size_bits = 1 },
+            } },
+            .{ .name = "INT_IP17", .offset_bytes = 0x1044, .size_bits = 8, .fields = .{
+                .{ .name = "INT_IP", .offset_bits = 0, .size_bits = 1 },
+            } },
+            .{ .name = "INT_IP18", .offset_bytes = 0x1048, .size_bits = 8, .fields = .{
+                .{ .name = "INT_IP", .offset_bits = 0, .size_bits = 1 },
+            } },
+            .{ .name = "INT_IP19", .offset_bytes = 0x104c, .size_bits = 8, .fields = .{
+                .{ .name = "INT_IP", .offset_bits = 0, .size_bits = 1 },
+            } },
+            .{ .name = "INT_IP20", .offset_bytes = 0x1050, .size_bits = 8, .fields = .{
+                .{ .name = "INT_IP", .offset_bits = 0, .size_bits = 1 },
+            } },
+            .{ .name = "INT_IP21", .offset_bytes = 0x1054, .size_bits = 8, .fields = .{
+                .{ .name = "INT_IP", .offset_bits = 0, .size_bits = 1 },
+            } },
+            .{ .name = "INT_IP22", .offset_bytes = 0x1058, .size_bits = 8, .fields = .{
+                .{ .name = "INT_IP", .offset_bits = 0, .size_bits = 1 },
+            } },
+            .{ .name = "INT_IP23", .offset_bytes = 0x105c, .size_bits = 8, .fields = .{
+                .{ .name = "INT_IP", .offset_bits = 0, .size_bits = 1 },
+            } },
+            .{ .name = "INT_IP24", .offset_bytes = 0x1060, .size_bits = 8, .fields = .{
+                .{ .name = "INT_IP", .offset_bits = 0, .size_bits = 1 },
+            } },
+            .{ .name = "INT_IP25", .offset_bytes = 0x1064, .size_bits = 8, .fields = .{
+                .{ .name = "INT_IP", .offset_bits = 0, .size_bits = 1 },
+            } },
+            .{ .name = "INT_IP26", .offset_bytes = 0x1068, .size_bits = 8, .fields = .{
+                .{ .name = "INT_IP", .offset_bits = 0, .size_bits = 1 },
+            } },
+            .{ .name = "INT_IP27", .offset_bytes = 0x106c, .size_bits = 8, .fields = .{
+                .{ .name = "INT_IP", .offset_bits = 0, .size_bits = 1 },
+            } },
+            .{ .name = "INT_IP28", .offset_bytes = 0x1070, .size_bits = 8, .fields = .{
+                .{ .name = "INT_IP", .offset_bits = 0, .size_bits = 1 },
+            } },
+            .{ .name = "INT_IP29", .offset_bytes = 0x1074, .size_bits = 8, .fields = .{
+                .{ .name = "INT_IP", .offset_bits = 0, .size_bits = 1 },
+            } },
+            .{ .name = "INT_IP30", .offset_bytes = 0x1078, .size_bits = 8, .fields = .{
+                .{ .name = "INT_IP", .offset_bits = 0, .size_bits = 1 },
+            } },
+            .{ .name = "INT_IP31", .offset_bytes = 0x107c, .size_bits = 8, .fields = .{
+                .{ .name = "INT_IP", .offset_bits = 0, .size_bits = 1 },
+            } },
+            .{ .name = "INT_IP32", .offset_bytes = 0x1080, .size_bits = 8, .fields = .{
+                .{ .name = "INT_IP", .offset_bits = 0, .size_bits = 1 },
+            } },
+            .{ .name = "INT_IP33", .offset_bytes = 0x1084, .size_bits = 8, .fields = .{
+                .{ .name = "INT_IP", .offset_bits = 0, .size_bits = 1 },
+            } },
+            .{ .name = "INT_IP34", .offset_bytes = 0x1088, .size_bits = 8, .fields = .{
+                .{ .name = "INT_IP", .offset_bits = 0, .size_bits = 1 },
+            } },
+            .{ .name = "INT_IP35", .offset_bytes = 0x108c, .size_bits = 8, .fields = .{
+                .{ .name = "INT_IP", .offset_bits = 0, .size_bits = 1 },
+            } },
+            .{ .name = "INT_IP36", .offset_bytes = 0x1090, .size_bits = 8, .fields = .{
+                .{ .name = "INT_IP", .offset_bits = 0, .size_bits = 1 },
+            } },
+            .{ .name = "INT_IP37", .offset_bytes = 0x1094, .size_bits = 8, .fields = .{
+                .{ .name = "INT_IP", .offset_bits = 0, .size_bits = 1 },
+            } },
+            .{ .name = "INT_IP38", .offset_bytes = 0x1098, .size_bits = 8, .fields = .{
+                .{ .name = "INT_IP", .offset_bits = 0, .size_bits = 1 },
+            } },
+            .{ .name = "INT_IP39", .offset_bytes = 0x109c, .size_bits = 8, .fields = .{
+                .{ .name = "INT_IP", .offset_bits = 0, .size_bits = 1 },
+            } },
+            .{ .name = "INT_IP40", .offset_bytes = 0x10a0, .size_bits = 8, .fields = .{
+                .{ .name = "INT_IP", .offset_bits = 0, .size_bits = 1 },
+            } },
+            .{ .name = "INT_IP41", .offset_bytes = 0x10a4, .size_bits = 8, .fields = .{
+                .{ .name = "INT_IP", .offset_bits = 0, .size_bits = 1 },
+            } },
+            .{ .name = "INT_IP42", .offset_bytes = 0x10a8, .size_bits = 8, .fields = .{
+                .{ .name = "INT_IP", .offset_bits = 0, .size_bits = 1 },
+            } },
+            .{ .name = "INT_IP43", .offset_bytes = 0x10ac, .size_bits = 8, .fields = .{
+                .{ .name = "INT_IP", .offset_bits = 0, .size_bits = 1 },
+            } },
+            .{ .name = "INT_IP44", .offset_bytes = 0x10b0, .size_bits = 8, .fields = .{
+                .{ .name = "INT_IP", .offset_bits = 0, .size_bits = 1 },
+            } },
+            .{ .name = "INT_IP45", .offset_bytes = 0x10b4, .size_bits = 8, .fields = .{
+                .{ .name = "INT_IP", .offset_bits = 0, .size_bits = 1 },
+            } },
+            .{ .name = "INT_IP46", .offset_bytes = 0x10b8, .size_bits = 8, .fields = .{
+                .{ .name = "INT_IP", .offset_bits = 0, .size_bits = 1 },
+            } },
+            .{ .name = "INT_IP47", .offset_bytes = 0x10bc, .size_bits = 8, .fields = .{
+                .{ .name = "INT_IP", .offset_bits = 0, .size_bits = 1 },
+            } },
+            .{ .name = "INT_IE0", .offset_bytes = 0x1001, .size_bits = 8, .fields = .{
+                .{ .name = "INT_IE", .offset_bits = 0, .size_bits = 1 },
+            } },
+            .{ .name = "INT_IE1", .offset_bytes = 0x1005, .size_bits = 8, .fields = .{
+                .{ .name = "INT_IE", .offset_bits = 0, .size_bits = 1 },
+            } },
+            .{ .name = "INT_IE2", .offset_bytes = 0x1009, .size_bits = 8, .fields = .{
+                .{ .name = "INT_IE", .offset_bits = 0, .size_bits = 1 },
+            } },
+            .{ .name = "INT_IE3", .offset_bytes = 0x100d, .size_bits = 8, .fields = .{
+                .{ .name = "INT_IE", .offset_bits = 0, .size_bits = 1 },
+            } },
+            .{ .name = "INT_IE4", .offset_bytes = 0x1011, .size_bits = 8, .fields = .{
+                .{ .name = "INT_IE", .offset_bits = 0, .size_bits = 1 },
+            } },
+            .{ .name = "INT_IE5", .offset_bytes = 0x1015, .size_bits = 8, .fields = .{
+                .{ .name = "INT_IE", .offset_bits = 0, .size_bits = 1 },
+            } },
+            .{ .name = "INT_IE6", .offset_bytes = 0x1019, .size_bits = 8, .fields = .{
+                .{ .name = "INT_IE", .offset_bits = 0, .size_bits = 1 },
+            } },
+            .{ .name = "INT_IE7", .offset_bytes = 0x101d, .size_bits = 8, .fields = .{
+                .{ .name = "INT_IE", .offset_bits = 0, .size_bits = 1 },
+            } },
+            .{ .name = "INT_IE8", .offset_bytes = 0x1021, .size_bits = 8, .fields = .{
+                .{ .name = "INT_IE", .offset_bits = 0, .size_bits = 1 },
+            } },
+            .{ .name = "INT_IE9", .offset_bytes = 0x1025, .size_bits = 8, .fields = .{
+                .{ .name = "INT_IE", .offset_bits = 0, .size_bits = 1 },
+            } },
+            .{ .name = "INT_IE10", .offset_bytes = 0x1029, .size_bits = 8, .fields = .{
+                .{ .name = "INT_IE", .offset_bits = 0, .size_bits = 1 },
+            } },
+            .{ .name = "INT_IE11", .offset_bytes = 0x102d, .size_bits = 8, .fields = .{
+                .{ .name = "INT_IE", .offset_bits = 0, .size_bits = 1 },
+            } },
+            .{ .name = "INT_IE12", .offset_bytes = 0x1031, .size_bits = 8, .fields = .{
+                .{ .name = "INT_IE", .offset_bits = 0, .size_bits = 1 },
+            } },
+            .{ .name = "INT_IE13", .offset_bytes = 0x1035, .size_bits = 8, .fields = .{
+                .{ .name = "INT_IE", .offset_bits = 0, .size_bits = 1 },
+            } },
+            .{ .name = "INT_IE14", .offset_bytes = 0x1039, .size_bits = 8, .fields = .{
+                .{ .name = "INT_IE", .offset_bits = 0, .size_bits = 1 },
+            } },
+            .{ .name = "INT_IE15", .offset_bytes = 0x103d, .size_bits = 8, .fields = .{
+                .{ .name = "INT_IE", .offset_bits = 0, .size_bits = 1 },
+            } },
+            .{ .name = "INT_IE16", .offset_bytes = 0x1041, .size_bits = 8, .fields = .{
+                .{ .name = "INT_IE", .offset_bits = 0, .size_bits = 1 },
+            } },
+            .{ .name = "INT_IE17", .offset_bytes = 0x1045, .size_bits = 8, .fields = .{
+                .{ .name = "INT_IE", .offset_bits = 0, .size_bits = 1 },
+            } },
+            .{ .name = "INT_IE18", .offset_bytes = 0x1049, .size_bits = 8, .fields = .{
+                .{ .name = "INT_IE", .offset_bits = 0, .size_bits = 1 },
+            } },
+            .{ .name = "INT_IE19", .offset_bytes = 0x104d, .size_bits = 8, .fields = .{
+                .{ .name = "INT_IE", .offset_bits = 0, .size_bits = 1 },
+            } },
+            .{ .name = "INT_IE20", .offset_bytes = 0x1051, .size_bits = 8, .fields = .{
+                .{ .name = "INT_IE", .offset_bits = 0, .size_bits = 1 },
+            } },
+            .{ .name = "INT_IE21", .offset_bytes = 0x1055, .size_bits = 8, .fields = .{
+                .{ .name = "INT_IE", .offset_bits = 0, .size_bits = 1 },
+            } },
+            .{ .name = "INT_IE22", .offset_bytes = 0x1059, .size_bits = 8, .fields = .{
+                .{ .name = "INT_IE", .offset_bits = 0, .size_bits = 1 },
+            } },
+            .{ .name = "INT_IE23", .offset_bytes = 0x105d, .size_bits = 8, .fields = .{
+                .{ .name = "INT_IE", .offset_bits = 0, .size_bits = 1 },
+            } },
+            .{ .name = "INT_IE24", .offset_bytes = 0x1061, .size_bits = 8, .fields = .{
+                .{ .name = "INT_IE", .offset_bits = 0, .size_bits = 1 },
+            } },
+            .{ .name = "INT_IE25", .offset_bytes = 0x1065, .size_bits = 8, .fields = .{
+                .{ .name = "INT_IE", .offset_bits = 0, .size_bits = 1 },
+            } },
+            .{ .name = "INT_IE26", .offset_bytes = 0x1069, .size_bits = 8, .fields = .{
+                .{ .name = "INT_IE", .offset_bits = 0, .size_bits = 1 },
+            } },
+            .{ .name = "INT_IE27", .offset_bytes = 0x106d, .size_bits = 8, .fields = .{
+                .{ .name = "INT_IE", .offset_bits = 0, .size_bits = 1 },
+            } },
+            .{ .name = "INT_IE28", .offset_bytes = 0x1071, .size_bits = 8, .fields = .{
+                .{ .name = "INT_IE", .offset_bits = 0, .size_bits = 1 },
+            } },
+            .{ .name = "INT_IE29", .offset_bytes = 0x1075, .size_bits = 8, .fields = .{
+                .{ .name = "INT_IE", .offset_bits = 0, .size_bits = 1 },
+            } },
+            .{ .name = "INT_IE30", .offset_bytes = 0x1079, .size_bits = 8, .fields = .{
+                .{ .name = "INT_IE", .offset_bits = 0, .size_bits = 1 },
+            } },
+            .{ .name = "INT_IE31", .offset_bytes = 0x107d, .size_bits = 8, .fields = .{
+                .{ .name = "INT_IE", .offset_bits = 0, .size_bits = 1 },
+            } },
+            .{ .name = "INT_IE32", .offset_bytes = 0x1081, .size_bits = 8, .fields = .{
+                .{ .name = "INT_IE", .offset_bits = 0, .size_bits = 1 },
+            } },
+            .{ .name = "INT_IE33", .offset_bytes = 0x1085, .size_bits = 8, .fields = .{
+                .{ .name = "INT_IE", .offset_bits = 0, .size_bits = 1 },
+            } },
+            .{ .name = "INT_IE34", .offset_bytes = 0x1089, .size_bits = 8, .fields = .{
+                .{ .name = "INT_IE", .offset_bits = 0, .size_bits = 1 },
+            } },
+            .{ .name = "INT_IE35", .offset_bytes = 0x108d, .size_bits = 8, .fields = .{
+                .{ .name = "INT_IE", .offset_bits = 0, .size_bits = 1 },
+            } },
+            .{ .name = "INT_IE36", .offset_bytes = 0x1091, .size_bits = 8, .fields = .{
+                .{ .name = "INT_IE", .offset_bits = 0, .size_bits = 1 },
+            } },
+            .{ .name = "INT_IE37", .offset_bytes = 0x1095, .size_bits = 8, .fields = .{
+                .{ .name = "INT_IE", .offset_bits = 0, .size_bits = 1 },
+            } },
+            .{ .name = "INT_IE38", .offset_bytes = 0x1099, .size_bits = 8, .fields = .{
+                .{ .name = "INT_IE", .offset_bits = 0, .size_bits = 1 },
+            } },
+            .{ .name = "INT_IE39", .offset_bytes = 0x109d, .size_bits = 8, .fields = .{
+                .{ .name = "INT_IE", .offset_bits = 0, .size_bits = 1 },
+            } },
+            .{ .name = "INT_IE40", .offset_bytes = 0x10a1, .size_bits = 8, .fields = .{
+                .{ .name = "INT_IE", .offset_bits = 0, .size_bits = 1 },
+            } },
+            .{ .name = "INT_IE41", .offset_bytes = 0x10a5, .size_bits = 8, .fields = .{
+                .{ .name = "INT_IE", .offset_bits = 0, .size_bits = 1 },
+            } },
+            .{ .name = "INT_IE42", .offset_bytes = 0x10a9, .size_bits = 8, .fields = .{
+                .{ .name = "INT_IE", .offset_bits = 0, .size_bits = 1 },
+            } },
+            .{ .name = "INT_IE43", .offset_bytes = 0x10ad, .size_bits = 8, .fields = .{
+                .{ .name = "INT_IE", .offset_bits = 0, .size_bits = 1 },
+            } },
+            .{ .name = "INT_IE44", .offset_bytes = 0x10b1, .size_bits = 8, .fields = .{
+                .{ .name = "INT_IE", .offset_bits = 0, .size_bits = 1 },
+            } },
+            .{ .name = "INT_IE45", .offset_bytes = 0x10b5, .size_bits = 8, .fields = .{
+                .{ .name = "INT_IE", .offset_bits = 0, .size_bits = 1 },
+            } },
+            .{ .name = "INT_IE46", .offset_bytes = 0x10b9, .size_bits = 8, .fields = .{
+                .{ .name = "INT_IE", .offset_bits = 0, .size_bits = 1 },
+            } },
+            .{ .name = "INT_IE47", .offset_bytes = 0x10bd, .size_bits = 8, .fields = .{
+                .{ .name = "INT_IE", .offset_bits = 0, .size_bits = 1 },
+            } },
+            .{ .name = "INT_ATTR0", .offset_bytes = 0x1002, .size_bits = 8, .fields = .{
+                .{ .name = "SHV", .offset_bits = 0, .size_bits = 1 },
+                .{ .name = "TRIG", .offset_bits = 1, .size_bits = 2 },
+                .{ .name = "MODE", .offset_bits = 6, .size_bits = 2, .access = .read_only },
+            } },
+            .{ .name = "INT_ATTR1", .offset_bytes = 0x1006, .size_bits = 8, .fields = .{
+                .{ .name = "SHV", .offset_bits = 0, .size_bits = 1 },
+                .{ .name = "TRIG", .offset_bits = 1, .size_bits = 2 },
+                .{ .name = "MODE", .offset_bits = 6, .size_bits = 2, .access = .read_only },
+            } },
+            .{ .name = "INT_ATTR2", .offset_bytes = 0x100a, .size_bits = 8, .fields = .{
+                .{ .name = "SHV", .offset_bits = 0, .size_bits = 1 },
+                .{ .name = "TRIG", .offset_bits = 1, .size_bits = 2 },
+                .{ .name = "MODE", .offset_bits = 6, .size_bits = 2, .access = .read_only },
+            } },
+            .{ .name = "INT_ATTR3", .offset_bytes = 0x100e, .size_bits = 8, .fields = .{
+                .{ .name = "SHV", .offset_bits = 0, .size_bits = 1 },
+                .{ .name = "TRIG", .offset_bits = 1, .size_bits = 2 },
+                .{ .name = "MODE", .offset_bits = 6, .size_bits = 2, .access = .read_only },
+            } },
+            .{ .name = "INT_ATTR4", .offset_bytes = 0x1012, .size_bits = 8, .fields = .{
+                .{ .name = "SHV", .offset_bits = 0, .size_bits = 1 },
+                .{ .name = "TRIG", .offset_bits = 1, .size_bits = 2 },
+                .{ .name = "MODE", .offset_bits = 6, .size_bits = 2, .access = .read_only },
+            } },
+            .{ .name = "INT_ATTR5", .offset_bytes = 0x1016, .size_bits = 8, .fields = .{
+                .{ .name = "SHV", .offset_bits = 0, .size_bits = 1 },
+                .{ .name = "TRIG", .offset_bits = 1, .size_bits = 2 },
+                .{ .name = "MODE", .offset_bits = 6, .size_bits = 2, .access = .read_only },
+            } },
+            .{ .name = "INT_ATTR6", .offset_bytes = 0x101a, .size_bits = 8, .fields = .{
+                .{ .name = "SHV", .offset_bits = 0, .size_bits = 1 },
+                .{ .name = "TRIG", .offset_bits = 1, .size_bits = 2 },
+                .{ .name = "MODE", .offset_bits = 6, .size_bits = 2, .access = .read_only },
+            } },
+            .{ .name = "INT_ATTR7", .offset_bytes = 0x101e, .size_bits = 8, .fields = .{
+                .{ .name = "SHV", .offset_bits = 0, .size_bits = 1 },
+                .{ .name = "TRIG", .offset_bits = 1, .size_bits = 2 },
+                .{ .name = "MODE", .offset_bits = 6, .size_bits = 2, .access = .read_only },
+            } },
+            .{ .name = "INT_ATTR8", .offset_bytes = 0x1022, .size_bits = 8, .fields = .{
+                .{ .name = "SHV", .offset_bits = 0, .size_bits = 1 },
+                .{ .name = "TRIG", .offset_bits = 1, .size_bits = 2 },
+                .{ .name = "MODE", .offset_bits = 6, .size_bits = 2, .access = .read_only },
+            } },
+            .{ .name = "INT_ATTR9", .offset_bytes = 0x1026, .size_bits = 8, .fields = .{
+                .{ .name = "SHV", .offset_bits = 0, .size_bits = 1 },
+                .{ .name = "TRIG", .offset_bits = 1, .size_bits = 2 },
+                .{ .name = "MODE", .offset_bits = 6, .size_bits = 2, .access = .read_only },
+            } },
+            .{ .name = "INT_ATTR10", .offset_bytes = 0x102a, .size_bits = 8, .fields = .{
+                .{ .name = "SHV", .offset_bits = 0, .size_bits = 1 },
+                .{ .name = "TRIG", .offset_bits = 1, .size_bits = 2 },
+                .{ .name = "MODE", .offset_bits = 6, .size_bits = 2, .access = .read_only },
+            } },
+            .{ .name = "INT_ATTR11", .offset_bytes = 0x102e, .size_bits = 8, .fields = .{
+                .{ .name = "SHV", .offset_bits = 0, .size_bits = 1 },
+                .{ .name = "TRIG", .offset_bits = 1, .size_bits = 2 },
+                .{ .name = "MODE", .offset_bits = 6, .size_bits = 2, .access = .read_only },
+            } },
+            .{ .name = "INT_ATTR12", .offset_bytes = 0x1032, .size_bits = 8, .fields = .{
+                .{ .name = "SHV", .offset_bits = 0, .size_bits = 1 },
+                .{ .name = "TRIG", .offset_bits = 1, .size_bits = 2 },
+                .{ .name = "MODE", .offset_bits = 6, .size_bits = 2, .access = .read_only },
+            } },
+            .{ .name = "INT_ATTR13", .offset_bytes = 0x1036, .size_bits = 8, .fields = .{
+                .{ .name = "SHV", .offset_bits = 0, .size_bits = 1 },
+                .{ .name = "TRIG", .offset_bits = 1, .size_bits = 2 },
+                .{ .name = "MODE", .offset_bits = 6, .size_bits = 2, .access = .read_only },
+            } },
+            .{ .name = "INT_ATTR14", .offset_bytes = 0x103a, .size_bits = 8, .fields = .{
+                .{ .name = "SHV", .offset_bits = 0, .size_bits = 1 },
+                .{ .name = "TRIG", .offset_bits = 1, .size_bits = 2 },
+                .{ .name = "MODE", .offset_bits = 6, .size_bits = 2, .access = .read_only },
+            } },
+            .{ .name = "INT_ATTR15", .offset_bytes = 0x103e, .size_bits = 8, .fields = .{
+                .{ .name = "SHV", .offset_bits = 0, .size_bits = 1 },
+                .{ .name = "TRIG", .offset_bits = 1, .size_bits = 2 },
+                .{ .name = "MODE", .offset_bits = 6, .size_bits = 2, .access = .read_only },
+            } },
+            .{ .name = "INT_ATTR16", .offset_bytes = 0x1042, .size_bits = 8, .fields = .{
+                .{ .name = "SHV", .offset_bits = 0, .size_bits = 1 },
+                .{ .name = "TRIG", .offset_bits = 1, .size_bits = 2 },
+                .{ .name = "MODE", .offset_bits = 6, .size_bits = 2, .access = .read_only },
+            } },
+            .{ .name = "INT_ATTR17", .offset_bytes = 0x1046, .size_bits = 8, .fields = .{
+                .{ .name = "SHV", .offset_bits = 0, .size_bits = 1 },
+                .{ .name = "TRIG", .offset_bits = 1, .size_bits = 2 },
+                .{ .name = "MODE", .offset_bits = 6, .size_bits = 2, .access = .read_only },
+            } },
+            .{ .name = "INT_ATTR18", .offset_bytes = 0x104a, .size_bits = 8, .fields = .{
+                .{ .name = "SHV", .offset_bits = 0, .size_bits = 1 },
+                .{ .name = "TRIG", .offset_bits = 1, .size_bits = 2 },
+                .{ .name = "MODE", .offset_bits = 6, .size_bits = 2, .access = .read_only },
+            } },
+            .{ .name = "INT_ATTR19", .offset_bytes = 0x104e, .size_bits = 8, .fields = .{
+                .{ .name = "SHV", .offset_bits = 0, .size_bits = 1 },
+                .{ .name = "TRIG", .offset_bits = 1, .size_bits = 2 },
+                .{ .name = "MODE", .offset_bits = 6, .size_bits = 2, .access = .read_only },
+            } },
+            .{ .name = "INT_ATTR20", .offset_bytes = 0x1052, .size_bits = 8, .fields = .{
+                .{ .name = "SHV", .offset_bits = 0, .size_bits = 1 },
+                .{ .name = "TRIG", .offset_bits = 1, .size_bits = 2 },
+                .{ .name = "MODE", .offset_bits = 6, .size_bits = 2, .access = .read_only },
+            } },
+            .{ .name = "INT_ATTR21", .offset_bytes = 0x1056, .size_bits = 8, .fields = .{
+                .{ .name = "SHV", .offset_bits = 0, .size_bits = 1 },
+                .{ .name = "TRIG", .offset_bits = 1, .size_bits = 2 },
+                .{ .name = "MODE", .offset_bits = 6, .size_bits = 2, .access = .read_only },
+            } },
+            .{ .name = "INT_ATTR22", .offset_bytes = 0x105a, .size_bits = 8, .fields = .{
+                .{ .name = "SHV", .offset_bits = 0, .size_bits = 1 },
+                .{ .name = "TRIG", .offset_bits = 1, .size_bits = 2 },
+                .{ .name = "MODE", .offset_bits = 6, .size_bits = 2, .access = .read_only },
+            } },
+            .{ .name = "INT_ATTR23", .offset_bytes = 0x105e, .size_bits = 8, .fields = .{
+                .{ .name = "SHV", .offset_bits = 0, .size_bits = 1 },
+                .{ .name = "TRIG", .offset_bits = 1, .size_bits = 2 },
+                .{ .name = "MODE", .offset_bits = 6, .size_bits = 2, .access = .read_only },
+            } },
+            .{ .name = "INT_ATTR24", .offset_bytes = 0x1062, .size_bits = 8, .fields = .{
+                .{ .name = "SHV", .offset_bits = 0, .size_bits = 1 },
+                .{ .name = "TRIG", .offset_bits = 1, .size_bits = 2 },
+                .{ .name = "MODE", .offset_bits = 6, .size_bits = 2, .access = .read_only },
+            } },
+            .{ .name = "INT_ATTR25", .offset_bytes = 0x1066, .size_bits = 8, .fields = .{
+                .{ .name = "SHV", .offset_bits = 0, .size_bits = 1 },
+                .{ .name = "TRIG", .offset_bits = 1, .size_bits = 2 },
+                .{ .name = "MODE", .offset_bits = 6, .size_bits = 2, .access = .read_only },
+            } },
+            .{ .name = "INT_ATTR26", .offset_bytes = 0x106a, .size_bits = 8, .fields = .{
+                .{ .name = "SHV", .offset_bits = 0, .size_bits = 1 },
+                .{ .name = "TRIG", .offset_bits = 1, .size_bits = 2 },
+                .{ .name = "MODE", .offset_bits = 6, .size_bits = 2, .access = .read_only },
+            } },
+            .{ .name = "INT_ATTR27", .offset_bytes = 0x106e, .size_bits = 8, .fields = .{
+                .{ .name = "SHV", .offset_bits = 0, .size_bits = 1 },
+                .{ .name = "TRIG", .offset_bits = 1, .size_bits = 2 },
+                .{ .name = "MODE", .offset_bits = 6, .size_bits = 2, .access = .read_only },
+            } },
+            .{ .name = "INT_ATTR28", .offset_bytes = 0x1072, .size_bits = 8, .fields = .{
+                .{ .name = "SHV", .offset_bits = 0, .size_bits = 1 },
+                .{ .name = "TRIG", .offset_bits = 1, .size_bits = 2 },
+                .{ .name = "MODE", .offset_bits = 6, .size_bits = 2, .access = .read_only },
+            } },
+            .{ .name = "INT_ATTR29", .offset_bytes = 0x1076, .size_bits = 8, .fields = .{
+                .{ .name = "SHV", .offset_bits = 0, .size_bits = 1 },
+                .{ .name = "TRIG", .offset_bits = 1, .size_bits = 2 },
+                .{ .name = "MODE", .offset_bits = 6, .size_bits = 2, .access = .read_only },
+            } },
+            .{ .name = "INT_ATTR30", .offset_bytes = 0x107a, .size_bits = 8, .fields = .{
+                .{ .name = "SHV", .offset_bits = 0, .size_bits = 1 },
+                .{ .name = "TRIG", .offset_bits = 1, .size_bits = 2 },
+                .{ .name = "MODE", .offset_bits = 6, .size_bits = 2, .access = .read_only },
+            } },
+            .{ .name = "INT_ATTR31", .offset_bytes = 0x107e, .size_bits = 8, .fields = .{
+                .{ .name = "SHV", .offset_bits = 0, .size_bits = 1 },
+                .{ .name = "TRIG", .offset_bits = 1, .size_bits = 2 },
+                .{ .name = "MODE", .offset_bits = 6, .size_bits = 2, .access = .read_only },
+            } },
+            .{ .name = "INT_ATTR32", .offset_bytes = 0x1082, .size_bits = 8, .fields = .{
+                .{ .name = "SHV", .offset_bits = 0, .size_bits = 1 },
+                .{ .name = "TRIG", .offset_bits = 1, .size_bits = 2 },
+                .{ .name = "MODE", .offset_bits = 6, .size_bits = 2, .access = .read_only },
+            } },
+            .{ .name = "INT_ATTR33", .offset_bytes = 0x1086, .size_bits = 8, .fields = .{
+                .{ .name = "SHV", .offset_bits = 0, .size_bits = 1 },
+                .{ .name = "TRIG", .offset_bits = 1, .size_bits = 2 },
+                .{ .name = "MODE", .offset_bits = 6, .size_bits = 2, .access = .read_only },
+            } },
+            .{ .name = "INT_ATTR34", .offset_bytes = 0x108a, .size_bits = 8, .fields = .{
+                .{ .name = "SHV", .offset_bits = 0, .size_bits = 1 },
+                .{ .name = "TRIG", .offset_bits = 1, .size_bits = 2 },
+                .{ .name = "MODE", .offset_bits = 6, .size_bits = 2, .access = .read_only },
+            } },
+            .{ .name = "INT_ATTR35", .offset_bytes = 0x108e, .size_bits = 8, .fields = .{
+                .{ .name = "SHV", .offset_bits = 0, .size_bits = 1 },
+                .{ .name = "TRIG", .offset_bits = 1, .size_bits = 2 },
+                .{ .name = "MODE", .offset_bits = 6, .size_bits = 2, .access = .read_only },
+            } },
+            .{ .name = "INT_ATTR36", .offset_bytes = 0x1092, .size_bits = 8, .fields = .{
+                .{ .name = "SHV", .offset_bits = 0, .size_bits = 1 },
+                .{ .name = "TRIG", .offset_bits = 1, .size_bits = 2 },
+                .{ .name = "MODE", .offset_bits = 6, .size_bits = 2, .access = .read_only },
+            } },
+            .{ .name = "INT_ATTR37", .offset_bytes = 0x1096, .size_bits = 8, .fields = .{
+                .{ .name = "SHV", .offset_bits = 0, .size_bits = 1 },
+                .{ .name = "TRIG", .offset_bits = 1, .size_bits = 2 },
+                .{ .name = "MODE", .offset_bits = 6, .size_bits = 2, .access = .read_only },
+            } },
+            .{ .name = "INT_ATTR38", .offset_bytes = 0x109a, .size_bits = 8, .fields = .{
+                .{ .name = "SHV", .offset_bits = 0, .size_bits = 1 },
+                .{ .name = "TRIG", .offset_bits = 1, .size_bits = 2 },
+                .{ .name = "MODE", .offset_bits = 6, .size_bits = 2, .access = .read_only },
+            } },
+            .{ .name = "INT_ATTR39", .offset_bytes = 0x109e, .size_bits = 8, .fields = .{
+                .{ .name = "SHV", .offset_bits = 0, .size_bits = 1 },
+                .{ .name = "TRIG", .offset_bits = 1, .size_bits = 2 },
+                .{ .name = "MODE", .offset_bits = 6, .size_bits = 2, .access = .read_only },
+            } },
+            .{ .name = "INT_ATTR40", .offset_bytes = 0x10a2, .size_bits = 8, .fields = .{
+                .{ .name = "SHV", .offset_bits = 0, .size_bits = 1 },
+                .{ .name = "TRIG", .offset_bits = 1, .size_bits = 2 },
+                .{ .name = "MODE", .offset_bits = 6, .size_bits = 2, .access = .read_only },
+            } },
+            .{ .name = "INT_ATTR41", .offset_bytes = 0x10a6, .size_bits = 8, .fields = .{
+                .{ .name = "SHV", .offset_bits = 0, .size_bits = 1 },
+                .{ .name = "TRIG", .offset_bits = 1, .size_bits = 2 },
+                .{ .name = "MODE", .offset_bits = 6, .size_bits = 2, .access = .read_only },
+            } },
+            .{ .name = "INT_ATTR42", .offset_bytes = 0x10aa, .size_bits = 8, .fields = .{
+                .{ .name = "SHV", .offset_bits = 0, .size_bits = 1 },
+                .{ .name = "TRIG", .offset_bits = 1, .size_bits = 2 },
+                .{ .name = "MODE", .offset_bits = 6, .size_bits = 2, .access = .read_only },
+            } },
+            .{ .name = "INT_ATTR43", .offset_bytes = 0x10ae, .size_bits = 8, .fields = .{
+                .{ .name = "SHV", .offset_bits = 0, .size_bits = 1 },
+                .{ .name = "TRIG", .offset_bits = 1, .size_bits = 2 },
+                .{ .name = "MODE", .offset_bits = 6, .size_bits = 2, .access = .read_only },
+            } },
+            .{ .name = "INT_ATTR44", .offset_bytes = 0x10b2, .size_bits = 8, .fields = .{
+                .{ .name = "SHV", .offset_bits = 0, .size_bits = 1 },
+                .{ .name = "TRIG", .offset_bits = 1, .size_bits = 2 },
+                .{ .name = "MODE", .offset_bits = 6, .size_bits = 2, .access = .read_only },
+            } },
+            .{ .name = "INT_ATTR45", .offset_bytes = 0x10b6, .size_bits = 8, .fields = .{
+                .{ .name = "SHV", .offset_bits = 0, .size_bits = 1 },
+                .{ .name = "TRIG", .offset_bits = 1, .size_bits = 2 },
+                .{ .name = "MODE", .offset_bits = 6, .size_bits = 2, .access = .read_only },
+            } },
+            .{ .name = "INT_ATTR46", .offset_bytes = 0x10ba, .size_bits = 8, .fields = .{
+                .{ .name = "SHV", .offset_bits = 0, .size_bits = 1 },
+                .{ .name = "TRIG", .offset_bits = 1, .size_bits = 2 },
+                .{ .name = "MODE", .offset_bits = 6, .size_bits = 2, .access = .read_only },
+            } },
+            .{ .name = "INT_ATTR47", .offset_bytes = 0x10be, .size_bits = 8, .fields = .{
+                .{ .name = "SHV", .offset_bits = 0, .size_bits = 1 },
+                .{ .name = "TRIG", .offset_bits = 1, .size_bits = 2 },
+                .{ .name = "MODE", .offset_bits = 6, .size_bits = 2, .access = .read_only },
+            } },
+            .{ .name = "INT_CTL0", .offset_bytes = 0x1003, .size_bits = 8, .fields = .{
+                .{ .name = "RESERVED", .offset_bits = 0, .size_bits = 5, .access = .read_only },
+                .{ .name = "CTL", .offset_bits = 5, .size_bits = 3 },
+            } },
+            .{ .name = "INT_CTL1", .offset_bytes = 0x1007, .size_bits = 8, .fields = .{
+                .{ .name = "RESERVED", .offset_bits = 0, .size_bits = 5, .access = .read_only },
+                .{ .name = "CTL", .offset_bits = 5, .size_bits = 3 },
+            } },
+            .{ .name = "INT_CTL2", .offset_bytes = 0x100b, .size_bits = 8, .fields = .{
+                .{ .name = "RESERVED", .offset_bits = 0, .size_bits = 5, .access = .read_only },
+                .{ .name = "CTL", .offset_bits = 5, .size_bits = 3 },
+            } },
+            .{ .name = "INT_CTL3", .offset_bytes = 0x100f, .size_bits = 8, .fields = .{
+                .{ .name = "RESERVED", .offset_bits = 0, .size_bits = 5, .access = .read_only },
+                .{ .name = "CTL", .offset_bits = 5, .size_bits = 3 },
+            } },
+            .{ .name = "INT_CTL4", .offset_bytes = 0x1013, .size_bits = 8, .fields = .{
+                .{ .name = "RESERVED", .offset_bits = 0, .size_bits = 5, .access = .read_only },
+                .{ .name = "CTL", .offset_bits = 5, .size_bits = 3 },
+            } },
+            .{ .name = "INT_CTL5", .offset_bytes = 0x1017, .size_bits = 8, .fields = .{
+                .{ .name = "RESERVED", .offset_bits = 0, .size_bits = 5, .access = .read_only },
+                .{ .name = "CTL", .offset_bits = 5, .size_bits = 3 },
+            } },
+            .{ .name = "INT_CTL6", .offset_bytes = 0x101b, .size_bits = 8, .fields = .{
+                .{ .name = "RESERVED", .offset_bits = 0, .size_bits = 5, .access = .read_only },
+                .{ .name = "CTL", .offset_bits = 5, .size_bits = 3 },
+            } },
+            .{ .name = "INT_CTL7", .offset_bytes = 0x101f, .size_bits = 8, .fields = .{
+                .{ .name = "RESERVED", .offset_bits = 0, .size_bits = 5, .access = .read_only },
+                .{ .name = "CTL", .offset_bits = 5, .size_bits = 3 },
+            } },
+            .{ .name = "INT_CTL8", .offset_bytes = 0x1023, .size_bits = 8, .fields = .{
+                .{ .name = "RESERVED", .offset_bits = 0, .size_bits = 5, .access = .read_only },
+                .{ .name = "CTL", .offset_bits = 5, .size_bits = 3 },
+            } },
+            .{ .name = "INT_CTL9", .offset_bytes = 0x1027, .size_bits = 8, .fields = .{
+                .{ .name = "RESERVED", .offset_bits = 0, .size_bits = 5, .access = .read_only },
+                .{ .name = "CTL", .offset_bits = 5, .size_bits = 3 },
+            } },
+            .{ .name = "INT_CTL10", .offset_bytes = 0x102b, .size_bits = 8, .fields = .{
+                .{ .name = "RESERVED", .offset_bits = 0, .size_bits = 5, .access = .read_only },
+                .{ .name = "CTL", .offset_bits = 5, .size_bits = 3 },
+            } },
+            .{ .name = "INT_CTL11", .offset_bytes = 0x102f, .size_bits = 8, .fields = .{
+                .{ .name = "RESERVED", .offset_bits = 0, .size_bits = 5, .access = .read_only },
+                .{ .name = "CTL", .offset_bits = 5, .size_bits = 3 },
+            } },
+            .{ .name = "INT_CTL12", .offset_bytes = 0x1033, .size_bits = 8, .fields = .{
+                .{ .name = "RESERVED", .offset_bits = 0, .size_bits = 5, .access = .read_only },
+                .{ .name = "CTL", .offset_bits = 5, .size_bits = 3 },
+            } },
+            .{ .name = "INT_CTL13", .offset_bytes = 0x1037, .size_bits = 8, .fields = .{
+                .{ .name = "RESERVED", .offset_bits = 0, .size_bits = 5, .access = .read_only },
+                .{ .name = "CTL", .offset_bits = 5, .size_bits = 3 },
+            } },
+            .{ .name = "INT_CTL14", .offset_bytes = 0x103b, .size_bits = 8, .fields = .{
+                .{ .name = "RESERVED", .offset_bits = 0, .size_bits = 5, .access = .read_only },
+                .{ .name = "CTL", .offset_bits = 5, .size_bits = 3 },
+            } },
+            .{ .name = "INT_CTL15", .offset_bytes = 0x103f, .size_bits = 8, .fields = .{
+                .{ .name = "RESERVED", .offset_bits = 0, .size_bits = 5, .access = .read_only },
+                .{ .name = "CTL", .offset_bits = 5, .size_bits = 3 },
+            } },
+            .{ .name = "INT_CTL16", .offset_bytes = 0x1043, .size_bits = 8, .fields = .{
+                .{ .name = "RESERVED", .offset_bits = 0, .size_bits = 5, .access = .read_only },
+                .{ .name = "CTL", .offset_bits = 5, .size_bits = 3 },
+            } },
+            .{ .name = "INT_CTL17", .offset_bytes = 0x1047, .size_bits = 8, .fields = .{
+                .{ .name = "RESERVED", .offset_bits = 0, .size_bits = 5, .access = .read_only },
+                .{ .name = "CTL", .offset_bits = 5, .size_bits = 3 },
+            } },
+            .{ .name = "INT_CTL18", .offset_bytes = 0x104b, .size_bits = 8, .fields = .{
+                .{ .name = "RESERVED", .offset_bits = 0, .size_bits = 5, .access = .read_only },
+                .{ .name = "CTL", .offset_bits = 5, .size_bits = 3 },
+            } },
+            .{ .name = "INT_CTL19", .offset_bytes = 0x104f, .size_bits = 8, .fields = .{
+                .{ .name = "RESERVED", .offset_bits = 0, .size_bits = 5, .access = .read_only },
+                .{ .name = "CTL", .offset_bits = 5, .size_bits = 3 },
+            } },
+            .{ .name = "INT_CTL20", .offset_bytes = 0x1053, .size_bits = 8, .fields = .{
+                .{ .name = "RESERVED", .offset_bits = 0, .size_bits = 5, .access = .read_only },
+                .{ .name = "CTL", .offset_bits = 5, .size_bits = 3 },
+            } },
+            .{ .name = "INT_CTL21", .offset_bytes = 0x1057, .size_bits = 8, .fields = .{
+                .{ .name = "RESERVED", .offset_bits = 0, .size_bits = 5, .access = .read_only },
+                .{ .name = "CTL", .offset_bits = 5, .size_bits = 3 },
+            } },
+            .{ .name = "INT_CTL22", .offset_bytes = 0x105b, .size_bits = 8, .fields = .{
+                .{ .name = "RESERVED", .offset_bits = 0, .size_bits = 5, .access = .read_only },
+                .{ .name = "CTL", .offset_bits = 5, .size_bits = 3 },
+            } },
+            .{ .name = "INT_CTL23", .offset_bytes = 0x105f, .size_bits = 8, .fields = .{
+                .{ .name = "RESERVED", .offset_bits = 0, .size_bits = 5, .access = .read_only },
+                .{ .name = "CTL", .offset_bits = 5, .size_bits = 3 },
+            } },
+            .{ .name = "INT_CTL24", .offset_bytes = 0x1063, .size_bits = 8, .fields = .{
+                .{ .name = "RESERVED", .offset_bits = 0, .size_bits = 5, .access = .read_only },
+                .{ .name = "CTL", .offset_bits = 5, .size_bits = 3 },
+            } },
+            .{ .name = "INT_CTL25", .offset_bytes = 0x1067, .size_bits = 8, .fields = .{
+                .{ .name = "RESERVED", .offset_bits = 0, .size_bits = 5, .access = .read_only },
+                .{ .name = "CTL", .offset_bits = 5, .size_bits = 3 },
+            } },
+            .{ .name = "INT_CTL26", .offset_bytes = 0x106b, .size_bits = 8, .fields = .{
+                .{ .name = "RESERVED", .offset_bits = 0, .size_bits = 5, .access = .read_only },
+                .{ .name = "CTL", .offset_bits = 5, .size_bits = 3 },
+            } },
+            .{ .name = "INT_CTL27", .offset_bytes = 0x106f, .size_bits = 8, .fields = .{
+                .{ .name = "RESERVED", .offset_bits = 0, .size_bits = 5, .access = .read_only },
+                .{ .name = "CTL", .offset_bits = 5, .size_bits = 3 },
+            } },
+            .{ .name = "INT_CTL28", .offset_bytes = 0x1073, .size_bits = 8, .fields = .{
+                .{ .name = "RESERVED", .offset_bits = 0, .size_bits = 5, .access = .read_only },
+                .{ .name = "CTL", .offset_bits = 5, .size_bits = 3 },
+            } },
+            .{ .name = "INT_CTL29", .offset_bytes = 0x1077, .size_bits = 8, .fields = .{
+                .{ .name = "RESERVED", .offset_bits = 0, .size_bits = 5, .access = .read_only },
+                .{ .name = "CTL", .offset_bits = 5, .size_bits = 3 },
+            } },
+            .{ .name = "INT_CTL30", .offset_bytes = 0x107b, .size_bits = 8, .fields = .{
+                .{ .name = "RESERVED", .offset_bits = 0, .size_bits = 5, .access = .read_only },
+                .{ .name = "CTL", .offset_bits = 5, .size_bits = 3 },
+            } },
+            .{ .name = "INT_CTL31", .offset_bytes = 0x107f, .size_bits = 8, .fields = .{
+                .{ .name = "RESERVED", .offset_bits = 0, .size_bits = 5, .access = .read_only },
+                .{ .name = "CTL", .offset_bits = 5, .size_bits = 3 },
+            } },
+            .{ .name = "INT_CTL32", .offset_bytes = 0x1083, .size_bits = 8, .fields = .{
+                .{ .name = "RESERVED", .offset_bits = 0, .size_bits = 5, .access = .read_only },
+                .{ .name = "CTL", .offset_bits = 5, .size_bits = 3 },
+            } },
+            .{ .name = "INT_CTL33", .offset_bytes = 0x1087, .size_bits = 8, .fields = .{
+                .{ .name = "RESERVED", .offset_bits = 0, .size_bits = 5, .access = .read_only },
+                .{ .name = "CTL", .offset_bits = 5, .size_bits = 3 },
+            } },
+            .{ .name = "INT_CTL34", .offset_bytes = 0x108b, .size_bits = 8, .fields = .{
+                .{ .name = "RESERVED", .offset_bits = 0, .size_bits = 5, .access = .read_only },
+                .{ .name = "CTL", .offset_bits = 5, .size_bits = 3 },
+            } },
+            .{ .name = "INT_CTL35", .offset_bytes = 0x108f, .size_bits = 8, .fields = .{
+                .{ .name = "RESERVED", .offset_bits = 0, .size_bits = 5, .access = .read_only },
+                .{ .name = "CTL", .offset_bits = 5, .size_bits = 3 },
+            } },
+            .{ .name = "INT_CTL36", .offset_bytes = 0x1093, .size_bits = 8, .fields = .{
+                .{ .name = "RESERVED", .offset_bits = 0, .size_bits = 5, .access = .read_only },
+                .{ .name = "CTL", .offset_bits = 5, .size_bits = 3 },
+            } },
+            .{ .name = "INT_CTL37", .offset_bytes = 0x1097, .size_bits = 8, .fields = .{
+                .{ .name = "RESERVED", .offset_bits = 0, .size_bits = 5, .access = .read_only },
+                .{ .name = "CTL", .offset_bits = 5, .size_bits = 3 },
+            } },
+            .{ .name = "INT_CTL38", .offset_bytes = 0x109b, .size_bits = 8, .fields = .{
+                .{ .name = "RESERVED", .offset_bits = 0, .size_bits = 5, .access = .read_only },
+                .{ .name = "CTL", .offset_bits = 5, .size_bits = 3 },
+            } },
+            .{ .name = "INT_CTL39", .offset_bytes = 0x109f, .size_bits = 8, .fields = .{
+                .{ .name = "RESERVED", .offset_bits = 0, .size_bits = 5, .access = .read_only },
+                .{ .name = "CTL", .offset_bits = 5, .size_bits = 3 },
+            } },
+            .{ .name = "INT_CTL40", .offset_bytes = 0x10a3, .size_bits = 8, .fields = .{
+                .{ .name = "RESERVED", .offset_bits = 0, .size_bits = 5, .access = .read_only },
+                .{ .name = "CTL", .offset_bits = 5, .size_bits = 3 },
+            } },
+            .{ .name = "INT_CTL41", .offset_bytes = 0x10a7, .size_bits = 8, .fields = .{
+                .{ .name = "RESERVED", .offset_bits = 0, .size_bits = 5, .access = .read_only },
+                .{ .name = "CTL", .offset_bits = 5, .size_bits = 3 },
+            } },
+            .{ .name = "INT_CTL42", .offset_bytes = 0x10ab, .size_bits = 8, .fields = .{
+                .{ .name = "RESERVED", .offset_bits = 0, .size_bits = 5, .access = .read_only },
+                .{ .name = "CTL", .offset_bits = 5, .size_bits = 3 },
+            } },
+            .{ .name = "INT_CTL43", .offset_bytes = 0x10af, .size_bits = 8, .fields = .{
+                .{ .name = "RESERVED", .offset_bits = 0, .size_bits = 5, .access = .read_only },
+                .{ .name = "CTL", .offset_bits = 5, .size_bits = 3 },
+            } },
+            .{ .name = "INT_CTL44", .offset_bytes = 0x10b3, .size_bits = 8, .fields = .{
+                .{ .name = "RESERVED", .offset_bits = 0, .size_bits = 5, .access = .read_only },
+                .{ .name = "CTL", .offset_bits = 5, .size_bits = 3 },
+            } },
+            .{ .name = "INT_CTL45", .offset_bytes = 0x10b7, .size_bits = 8, .fields = .{
+                .{ .name = "RESERVED", .offset_bits = 0, .size_bits = 5, .access = .read_only },
+                .{ .name = "CTL", .offset_bits = 5, .size_bits = 3 },
+            } },
+            .{ .name = "INT_CTL46", .offset_bytes = 0x10bb, .size_bits = 8, .fields = .{
+                .{ .name = "RESERVED", .offset_bits = 0, .size_bits = 5, .access = .read_only },
+                .{ .name = "CTL", .offset_bits = 5, .size_bits = 3 },
+            } },
+            .{ .name = "INT_CTL47", .offset_bytes = 0x10bf, .size_bits = 8, .fields = .{
+                .{ .name = "RESERVED", .offset_bits = 0, .size_bits = 5, .access = .read_only },
+                .{ .name = "CTL", .offset_bits = 5, .size_bits = 3 },
+            } },
+        },
+    } },
+
+    // P4 v3 has MNLBITS at bit 0. Earlier revisions use the legacy
+    // bit 1 layout above (IDF v6.1.1 soc/esp32p4/include/soc/clic_reg.h).
+    .{ .add_peripheral = .{
+        .device_name = "ESP32-P4",
+        .name = "CLIC_V3_CONFIG",
+        .base_address = 0x20800000,
+        .registers = .{
+            .{ .name = "INT_CONFIG", .offset_bytes = 0, .size_bits = 32, .fields = .{
+                .{ .name = "MNLBITS", .offset_bits = 0, .size_bits = 4 },
+            } },
+        },
+    } },
+    // Uniform word view of the core 0 matrix. Preserve the security bits on writes.
+    .{ .add_peripheral = .{
+        .device_name = "ESP32-P4",
+        .name = "P4_INTERRUPT_MAP",
+        .base_address = 0x500d6000,
+        .registers = .{
+            .{ .name = "MAP0", .offset_bytes = 0, .size_bits = 32, .fields = .{
+                .{ .name = "MAP", .offset_bits = 0, .size_bits = 6 },
+            } },
+        },
+    } },
+    // Uniform register views for the shared USB logger and GPIO implementation.
+    .{ .add_peripheral = .{
+        .device_name = "ESP32-P4",
+        .name = "P4_USB_DEVICE",
+        .base_address = 0x500d2000,
+        .registers = .{
+            .{ .name = "EP1", .offset_bytes = 0x0, .size_bits = 32, .fields = .{
+                .{ .name = "RDWR_BYTE", .offset_bits = 0, .size_bits = 8 },
+            } },
+            .{ .name = "EP1_CONF", .offset_bytes = 0x4, .size_bits = 32, .fields = .{
+                .{ .name = "WR_DONE", .offset_bits = 0, .size_bits = 1 },
+                .{ .name = "SERIAL_IN_EP_DATA_FREE", .offset_bits = 1, .size_bits = 1 },
+                .{ .name = "SERIAL_OUT_EP_DATA_AVAIL", .offset_bits = 2, .size_bits = 1 },
+            } },
+            .{ .name = "INT_RAW", .offset_bytes = 0x8, .size_bits = 32, .fields = .{
+                .{ .name = "JTAG_IN_FLUSH_INT_RAW", .offset_bits = 0, .size_bits = 1 },
+                .{ .name = "SOF_INT_RAW", .offset_bits = 1, .size_bits = 1 },
+                .{ .name = "SERIAL_OUT_RECV_PKT_INT_RAW", .offset_bits = 2, .size_bits = 1 },
+                .{ .name = "SERIAL_IN_EMPTY_INT_RAW", .offset_bits = 3, .size_bits = 1 },
+                .{ .name = "PID_ERR_INT_RAW", .offset_bits = 4, .size_bits = 1 },
+                .{ .name = "CRC5_ERR_INT_RAW", .offset_bits = 5, .size_bits = 1 },
+                .{ .name = "CRC16_ERR_INT_RAW", .offset_bits = 6, .size_bits = 1 },
+                .{ .name = "STUFF_ERR_INT_RAW", .offset_bits = 7, .size_bits = 1 },
+                .{ .name = "IN_TOKEN_REC_IN_EP1_INT_RAW", .offset_bits = 8, .size_bits = 1 },
+                .{ .name = "USB_BUS_RESET_INT_RAW", .offset_bits = 9, .size_bits = 1 },
+                .{ .name = "OUT_EP1_ZERO_PAYLOAD_INT_RAW", .offset_bits = 10, .size_bits = 1 },
+                .{ .name = "OUT_EP2_ZERO_PAYLOAD_INT_RAW", .offset_bits = 11, .size_bits = 1 },
+                .{ .name = "RTS_CHG_INT_RAW", .offset_bits = 12, .size_bits = 1 },
+                .{ .name = "DTR_CHG_INT_RAW", .offset_bits = 13, .size_bits = 1 },
+                .{ .name = "GET_LINE_CODE_INT_RAW", .offset_bits = 14, .size_bits = 1 },
+                .{ .name = "SET_LINE_CODE_INT_RAW", .offset_bits = 15, .size_bits = 1 },
+            } },
+            .{ .name = "INT_ST", .offset_bytes = 0xc, .size_bits = 32, .fields = .{
+                .{ .name = "JTAG_IN_FLUSH_INT_ST", .offset_bits = 0, .size_bits = 1 },
+                .{ .name = "SOF_INT_ST", .offset_bits = 1, .size_bits = 1 },
+                .{ .name = "SERIAL_OUT_RECV_PKT_INT_ST", .offset_bits = 2, .size_bits = 1 },
+                .{ .name = "SERIAL_IN_EMPTY_INT_ST", .offset_bits = 3, .size_bits = 1 },
+                .{ .name = "PID_ERR_INT_ST", .offset_bits = 4, .size_bits = 1 },
+                .{ .name = "CRC5_ERR_INT_ST", .offset_bits = 5, .size_bits = 1 },
+                .{ .name = "CRC16_ERR_INT_ST", .offset_bits = 6, .size_bits = 1 },
+                .{ .name = "STUFF_ERR_INT_ST", .offset_bits = 7, .size_bits = 1 },
+                .{ .name = "IN_TOKEN_REC_IN_EP1_INT_ST", .offset_bits = 8, .size_bits = 1 },
+                .{ .name = "USB_BUS_RESET_INT_ST", .offset_bits = 9, .size_bits = 1 },
+                .{ .name = "OUT_EP1_ZERO_PAYLOAD_INT_ST", .offset_bits = 10, .size_bits = 1 },
+                .{ .name = "OUT_EP2_ZERO_PAYLOAD_INT_ST", .offset_bits = 11, .size_bits = 1 },
+                .{ .name = "RTS_CHG_INT_ST", .offset_bits = 12, .size_bits = 1 },
+                .{ .name = "DTR_CHG_INT_ST", .offset_bits = 13, .size_bits = 1 },
+                .{ .name = "GET_LINE_CODE_INT_ST", .offset_bits = 14, .size_bits = 1 },
+                .{ .name = "SET_LINE_CODE_INT_ST", .offset_bits = 15, .size_bits = 1 },
+            } },
+            .{ .name = "INT_ENA", .offset_bytes = 0x10, .size_bits = 32, .fields = .{
+                .{ .name = "JTAG_IN_FLUSH_INT_ENA", .offset_bits = 0, .size_bits = 1 },
+                .{ .name = "SOF_INT_ENA", .offset_bits = 1, .size_bits = 1 },
+                .{ .name = "SERIAL_OUT_RECV_PKT_INT_ENA", .offset_bits = 2, .size_bits = 1 },
+                .{ .name = "SERIAL_IN_EMPTY_INT_ENA", .offset_bits = 3, .size_bits = 1 },
+                .{ .name = "PID_ERR_INT_ENA", .offset_bits = 4, .size_bits = 1 },
+                .{ .name = "CRC5_ERR_INT_ENA", .offset_bits = 5, .size_bits = 1 },
+                .{ .name = "CRC16_ERR_INT_ENA", .offset_bits = 6, .size_bits = 1 },
+                .{ .name = "STUFF_ERR_INT_ENA", .offset_bits = 7, .size_bits = 1 },
+                .{ .name = "IN_TOKEN_REC_IN_EP1_INT_ENA", .offset_bits = 8, .size_bits = 1 },
+                .{ .name = "USB_BUS_RESET_INT_ENA", .offset_bits = 9, .size_bits = 1 },
+                .{ .name = "OUT_EP1_ZERO_PAYLOAD_INT_ENA", .offset_bits = 10, .size_bits = 1 },
+                .{ .name = "OUT_EP2_ZERO_PAYLOAD_INT_ENA", .offset_bits = 11, .size_bits = 1 },
+                .{ .name = "RTS_CHG_INT_ENA", .offset_bits = 12, .size_bits = 1 },
+                .{ .name = "DTR_CHG_INT_ENA", .offset_bits = 13, .size_bits = 1 },
+                .{ .name = "GET_LINE_CODE_INT_ENA", .offset_bits = 14, .size_bits = 1 },
+                .{ .name = "SET_LINE_CODE_INT_ENA", .offset_bits = 15, .size_bits = 1 },
+            } },
+            .{ .name = "INT_CLR", .offset_bytes = 0x14, .size_bits = 32, .fields = .{
+                .{ .name = "JTAG_IN_FLUSH_INT_CLR", .offset_bits = 0, .size_bits = 1 },
+                .{ .name = "SOF_INT_CLR", .offset_bits = 1, .size_bits = 1 },
+                .{ .name = "SERIAL_OUT_RECV_PKT_INT_CLR", .offset_bits = 2, .size_bits = 1 },
+                .{ .name = "SERIAL_IN_EMPTY_INT_CLR", .offset_bits = 3, .size_bits = 1 },
+                .{ .name = "PID_ERR_INT_CLR", .offset_bits = 4, .size_bits = 1 },
+                .{ .name = "CRC5_ERR_INT_CLR", .offset_bits = 5, .size_bits = 1 },
+                .{ .name = "CRC16_ERR_INT_CLR", .offset_bits = 6, .size_bits = 1 },
+                .{ .name = "STUFF_ERR_INT_CLR", .offset_bits = 7, .size_bits = 1 },
+                .{ .name = "IN_TOKEN_REC_IN_EP1_INT_CLR", .offset_bits = 8, .size_bits = 1 },
+                .{ .name = "USB_BUS_RESET_INT_CLR", .offset_bits = 9, .size_bits = 1 },
+                .{ .name = "OUT_EP1_ZERO_PAYLOAD_INT_CLR", .offset_bits = 10, .size_bits = 1 },
+                .{ .name = "OUT_EP2_ZERO_PAYLOAD_INT_CLR", .offset_bits = 11, .size_bits = 1 },
+                .{ .name = "RTS_CHG_INT_CLR", .offset_bits = 12, .size_bits = 1 },
+                .{ .name = "DTR_CHG_INT_CLR", .offset_bits = 13, .size_bits = 1 },
+                .{ .name = "GET_LINE_CODE_INT_CLR", .offset_bits = 14, .size_bits = 1 },
+                .{ .name = "SET_LINE_CODE_INT_CLR", .offset_bits = 15, .size_bits = 1 },
+            } },
+            .{ .name = "CONF0", .offset_bytes = 0x18, .size_bits = 32, .fields = .{
+                .{ .name = "PHY_SEL", .offset_bits = 0, .size_bits = 1 },
+                .{ .name = "EXCHG_PINS_OVERRIDE", .offset_bits = 1, .size_bits = 1 },
+                .{ .name = "EXCHG_PINS", .offset_bits = 2, .size_bits = 1 },
+                .{ .name = "VREFH", .offset_bits = 3, .size_bits = 2 },
+                .{ .name = "VREFL", .offset_bits = 5, .size_bits = 2 },
+                .{ .name = "VREF_OVERRIDE", .offset_bits = 7, .size_bits = 1 },
+                .{ .name = "PAD_PULL_OVERRIDE", .offset_bits = 8, .size_bits = 1 },
+                .{ .name = "DP_PULLUP", .offset_bits = 9, .size_bits = 1 },
+                .{ .name = "DP_PULLDOWN", .offset_bits = 10, .size_bits = 1 },
+                .{ .name = "DM_PULLUP", .offset_bits = 11, .size_bits = 1 },
+                .{ .name = "DM_PULLDOWN", .offset_bits = 12, .size_bits = 1 },
+                .{ .name = "PULLUP_VALUE", .offset_bits = 13, .size_bits = 1 },
+                .{ .name = "USB_PAD_ENABLE", .offset_bits = 14, .size_bits = 1 },
+                .{ .name = "USB_JTAG_BRIDGE_EN", .offset_bits = 15, .size_bits = 1 },
+            } },
+            .{ .name = "FRAM_NUM", .offset_bytes = 0x24, .size_bits = 32, .fields = .{
+                .{ .name = "SOF_FRAME_INDEX", .offset_bits = 0, .size_bits = 11 },
+            } },
+        },
+    } },
+    .{ .add_peripheral = .{
+        .device_name = "ESP32-P4",
+        .name = "P4_GPIO_MATRIX",
+        .base_address = 0x500e0000,
+        .registers = .{
+            .{ .name = "INPUT1", .offset_bytes = 0x15c, .size_bits = 32, .fields = .{
+                .{ .name = "FUNC_IN_SEL", .offset_bits = 0, .size_bits = 6 },
+                .{ .name = "FUNC_IN_INV_SEL", .offset_bits = 6, .size_bits = 1 },
+                .{ .name = "SIG_IN_SEL", .offset_bits = 7, .size_bits = 1 },
+            } },
+            .{ .name = "OUTPUT0", .offset_bytes = 0x558, .size_bits = 32, .fields = .{
+                .{ .name = "FUNC_OUT_SEL", .offset_bits = 0, .size_bits = 9 },
+                .{ .name = "FUNC_OUT_INV_SEL", .offset_bits = 9, .size_bits = 1 },
+                .{ .name = "FUNC_OE_SEL", .offset_bits = 10, .size_bits = 1 },
+                .{ .name = "FUNC_OE_INV_SEL", .offset_bits = 11, .size_bits = 1 },
+            } },
+            .{ .name = "PIN0", .offset_bytes = 0x74, .size_bits = 32, .fields = .{
+                .{ .name = "SYNC2_BYPASS", .offset_bits = 0, .size_bits = 2 },
+                .{ .name = "PAD_DRIVER", .offset_bits = 2, .size_bits = 1 },
+                .{ .name = "SYNC1_BYPASS", .offset_bits = 3, .size_bits = 2 },
+                .{ .name = "INT_TYPE", .offset_bits = 7, .size_bits = 3 },
+                .{ .name = "WAKEUP_ENABLE", .offset_bits = 10, .size_bits = 1 },
+                .{ .name = "CONFIG", .offset_bits = 11, .size_bits = 2 },
+                .{ .name = "INT_ENA", .offset_bits = 13, .size_bits = 5 },
+            } },
+        },
+    } },
+    .{ .add_peripheral = .{
+        .device_name = "ESP32-P4",
+        .name = "P4_IO_MUX",
+        .base_address = 0x500e1000,
+        .registers = .{
+            .{ .name = "GPIO0", .offset_bytes = 0x4, .size_bits = 32, .fields = .{
+                .{ .name = "MCU_OE", .offset_bits = 0, .size_bits = 1 },
+                .{ .name = "SLP_SEL", .offset_bits = 1, .size_bits = 1 },
+                .{ .name = "MCU_WPD", .offset_bits = 2, .size_bits = 1 },
+                .{ .name = "MCU_WPU", .offset_bits = 3, .size_bits = 1 },
+                .{ .name = "MCU_IE", .offset_bits = 4, .size_bits = 1 },
+                .{ .name = "MCU_DRV", .offset_bits = 5, .size_bits = 2 },
+                .{ .name = "FUN_WPD", .offset_bits = 7, .size_bits = 1 },
+                .{ .name = "FUN_WPU", .offset_bits = 8, .size_bits = 1 },
+                .{ .name = "FUN_IE", .offset_bits = 9, .size_bits = 1 },
+                .{ .name = "FUN_DRV", .offset_bits = 10, .size_bits = 2 },
+                .{ .name = "MCU_SEL", .offset_bits = 12, .size_bits = 3 },
+                .{ .name = "FILTER_EN", .offset_bits = 15, .size_bits = 1 },
+            } },
+        },
+    } },
+    // Shared EXT_LDO register bit layout, IDF esp32p4 hw_ver3 pmu_struct.h.
+    .{ .add_peripheral = .{
+        .device_name = "ESP32-P4",
+        .name = "P4_LDO",
+        .base_address = 0x50115000,
+        .registers = .{
+            .{ .name = "VO1", .offset_bytes = 0x1b8, .size_bits = 32, .fields = .{
+                .{ .name = "FORCE_TIEH_SEL", .offset_bits = 7, .size_bits = 1 },
+                .{ .name = "XPD", .offset_bits = 8, .size_bits = 1 },
+                .{ .name = "TIEH_SEL", .offset_bits = 9, .size_bits = 3 },
+                .{ .name = "TIEH_POS_EN", .offset_bits = 12, .size_bits = 1 },
+                .{ .name = "TIEH_NEG_EN", .offset_bits = 13, .size_bits = 1 },
+                .{ .name = "TIEH", .offset_bits = 14, .size_bits = 1 },
+            } },
+            .{ .name = "VO2", .offset_bytes = 0x1d0, .size_bits = 32, .fields = .{
+                .{ .name = "FORCE_TIEH_SEL", .offset_bits = 7, .size_bits = 1 },
+                .{ .name = "XPD", .offset_bits = 8, .size_bits = 1 },
+                .{ .name = "TIEH_SEL", .offset_bits = 9, .size_bits = 3 },
+                .{ .name = "TIEH_POS_EN", .offset_bits = 12, .size_bits = 1 },
+                .{ .name = "TIEH_NEG_EN", .offset_bits = 13, .size_bits = 1 },
+                .{ .name = "TIEH", .offset_bits = 14, .size_bits = 1 },
+            } },
+            .{ .name = "VO3", .offset_bytes = 0x1c0, .size_bits = 32, .fields = .{
+                .{ .name = "FORCE_TIEH_SEL", .offset_bits = 7, .size_bits = 1 },
+                .{ .name = "XPD", .offset_bits = 8, .size_bits = 1 },
+                .{ .name = "TIEH_SEL", .offset_bits = 9, .size_bits = 3 },
+                .{ .name = "TIEH_POS_EN", .offset_bits = 12, .size_bits = 1 },
+                .{ .name = "TIEH_NEG_EN", .offset_bits = 13, .size_bits = 1 },
+                .{ .name = "TIEH", .offset_bits = 14, .size_bits = 1 },
+            } },
+            .{ .name = "VO4", .offset_bytes = 0x1d8, .size_bits = 32, .fields = .{
+                .{ .name = "FORCE_TIEH_SEL", .offset_bits = 7, .size_bits = 1 },
+                .{ .name = "XPD", .offset_bits = 8, .size_bits = 1 },
+                .{ .name = "TIEH_SEL", .offset_bits = 9, .size_bits = 3 },
+                .{ .name = "TIEH_POS_EN", .offset_bits = 12, .size_bits = 1 },
+                .{ .name = "TIEH_NEG_EN", .offset_bits = 13, .size_bits = 1 },
+                .{ .name = "TIEH", .offset_bits = 14, .size_bits = 1 },
+            } },
+        },
+    } },
+    // TRM v1.0 Register 57.11, omitted from the vendor SVD.
+    .{ .add_peripheral = .{
+        .device_name = "ESP32-P4",
+        .name = "P4_EMAC_AHB",
+        .base_address = 0x5009902c,
+        .registers = .{
+            .{ .name = "DMAAHBSTATUS", .offset_bytes = 0, .size_bits = 32, .access = .read_only, .fields = .{
+                .{ .name = "AHB_ST", .offset_bits = 0, .size_bits = 1, .access = .read_only },
+            } },
+        },
+    } },
+}

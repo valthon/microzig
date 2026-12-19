@@ -46,6 +46,7 @@ const PadResult = struct {
         // mV with ±10/10/10/35 mV error. Its calibration stays unchanged.
         return switch (hal.compatibility.chip) {
             .esp32_h2, .esp32_s31 => @compileError("selftest_adc is not ported to " ++ if (hal.compatibility.chip == .esp32_h2) "ESP32-H2" else "ESP32-S31"),
+            .esp32_p4 => @compileError("selftest_adc is not ported to ESP32-P4"),
             .esp32_c3 => ([4]i32{ 740, 1040, 1290, 2465 })[self.attenuation],
             .esp32_c6 => ([4]i32{ 988, 1288, 1877, 3000 })[self.attenuation],
         };
@@ -60,6 +61,7 @@ pub fn main() void {
     var init_error: ?[]const u8 = null;
     const adc: ?hal.adc.Adc1 = switch (hal.compatibility.chip) {
         .esp32_h2, .esp32_s31 => @compileError("selftest_adc is not ported to " ++ if (hal.compatibility.chip == .esp32_h2) "ESP32-H2" else "ESP32-S31"),
+        .esp32_p4 => @compileError("selftest_adc is not ported to ESP32-P4"),
         .esp32_c3 => hal.adc.Adc1.init(),
         .esp32_c6 => hal.adc.Adc1.init() catch |err| blk: {
             init_error = @errorName(err);
@@ -102,6 +104,7 @@ pub fn main() void {
 
     const temperature_ready = switch (hal.compatibility.chip) {
         .esp32_h2, .esp32_s31 => @compileError("selftest_adc is not ported to " ++ if (hal.compatibility.chip == .esp32_h2) "ESP32-H2" else "ESP32-S31"),
+        .esp32_p4 => @compileError("selftest_adc is not ported to ESP32-P4"),
         .esp32_c3 => blk: {
             hal.temperature.init();
             break :blk true;

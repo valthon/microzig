@@ -6,6 +6,7 @@ const rom = @import("rom.zig");
 
 pub fn init() void {
     switch (compatibility.chip) {
+        .esp32_p4 => @import("cache_p4.zig").init(),
         .esp32_s31 => @compileError("hal.cache is not ported to ESP32-S31"),
         // ESP-IDF v6.1.1 bootloader_support/src/bootloader_utility.c maps the image
         // and enables the cache before entering an H2 app.
@@ -44,3 +45,10 @@ pub fn init() void {
         },
     }
 }
+
+pub const writeback = @import("cache_p4.zig").writeback;
+pub const invalidate = @import("cache_p4.zig").invalidate;
+pub const writeback_invalidate = @import("cache_p4.zig").writeback_invalidate;
+pub const uncached_alias = @import("cache_p4.zig").uncached_alias;
+pub const line_size = @import("cache_p4.zig").line_size;
+pub const l2_at_entry = microzig.cpu.p4_l2_at_entry;

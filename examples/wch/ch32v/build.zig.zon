@@ -3,6 +3,7 @@
     .fingerprint = 0xf3835605e670e568,
     .version = "0.0.0",
     .dependencies = .{
+        .example_support = .{ .path = "../../shared" },
         .fatfs = .{
             .url = "https://codeload.github.com/STMicroelectronics/stm32-mw-fatfs/tar.gz/620520d23f72b49503f7cd030a14197a3598a36a",
             .hash = "N-V-__8AABqITgD5MeH51ugKc1QBQDtm4LbV4A5t-t6WqAkL",

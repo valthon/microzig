@@ -52,9 +52,13 @@ fn capacity(csd: u128) error{UnsupportedCard}!u64 {
 }
 
 pub fn SD_Card(comptime Host: type) type {
+    const dma_alignment = Host.dma_alignment;
+    if (dma_alignment < 4 or dma_alignment > block_size or block_size % dma_alignment != 0)
+        @compileError("Host.dma_alignment must be a power of two from 4 through 512");
+
     return struct {
         const Self = @This();
-        pub const InitError = sd.Error || Host.EnableError || error{ Busy, UnsupportedCard };
+        pub const InitError = sd.Error || Host.EnableError || error{ Busy, UnsupportedCard, UnsupportedBuffer };
         const Settlement = struct { fault: ?BlockDevice.Error = null };
         const Phase = enum { off, identifying, ready, transferring, settling, failed };
 
@@ -65,7 +69,7 @@ pub fn SD_Card(comptime Host: type) type {
         cid: u128 = 0,
         blocks: u64 = 0,
         block_addressed: bool = false,
-        bounce: [block_size]u8 align(4) = undefined,
+        bounce: [block_size]u8 align(dma_alignment) = undefined,
 
         /// Keep this card stationary while a BlockDevice handle borrows it.
         pub fn block_device(self: *Self) BlockDevice {
@@ -115,6 +119,7 @@ pub fn SD_Card(comptime Host: type) type {
             self.phase = .identifying;
             errdefer self.fail();
             try self.host.enable(identify_hz);
+            if (!self.host.dma_capable(&self.bounce)) return error.UnsupportedBuffer;
             try self.host.idle_clocks(1000, 74, self.poll);
             try self.identify();
             self.phase = .ready;
@@ -253,7 +258,7 @@ pub fn SD_Card(comptime Host: type) type {
             const until = self.deadline(read_us);
             const data_error: ?sd.Error = result: {
                 try self.host.start_data(.{ .read = buf }, @intCast(buf.len), read_us);
-                defer self.host.stop_data();
+                defer self.host.stop_data(self.poll);
                 try check_r1(try self.short(index, arg, .r1, until), 0);
                 self.wait_data(until) catch |err| break :result err;
                 self.host.finish_data() catch |err| break :result err;
@@ -304,7 +309,7 @@ pub fn SD_Card(comptime Host: type) type {
             const writing = @TypeOf(buf) == []const u8;
             // Decide before any command: a host that refused the buffer after
             // CMD24/CMD25 would leave the card waiting for data.
-            const direct = @intFromPtr(buf.ptr) % 4 == 0 and self.host.dma_capable(buf);
+            const direct = @intFromPtr(buf.ptr) % dma_alignment == 0 and self.host.dma_capable(buf);
             const limit: usize = if (direct) Host.max_blocks else 1;
             var offset: usize = 0;
             while (offset < buf.len) {
@@ -363,10 +368,9 @@ pub fn SD_Card(comptime Host: type) type {
 
         fn transfer_data(self: *Self, index: u6, arg: u32, data: sd.Data, timeout_us: u64, until: u64) sd.Error!void {
             // On every path, release the buffer and clear the data path before CMD12/CMD13.
-            defer self.host.stop_data();
-            if (data == .read) try self.host.start_data(data, block_size, timeout_us);
+            defer self.host.stop_data(self.poll);
+            try self.host.start_data(data, block_size, timeout_us);
             try check_r1(try self.short(index, arg, .r1, until), 0);
-            if (data == .write) try self.host.start_data(data, block_size, timeout_us);
             try self.wait_data(until);
             try self.host.finish_data();
         }

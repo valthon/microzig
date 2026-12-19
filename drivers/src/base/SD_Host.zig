@@ -1,6 +1,6 @@
 //! Types for a native-SD host controller used by storage.SD_Card(Host).
 //! A host must allow repeated disable calls, including after a failed enable.
-//! The Host method signatures and polling contract are in docs/design/ch32v307-sd-card.md.
+//! The Host method signatures and polling contract are in docs/design/sd-card.md.
 
 pub const Error = error{ IoError, Timeout, CardRemoved, PinRouteChanged, UnsupportedClock };
 
@@ -35,13 +35,14 @@ pub const CommandStatus = union(enum) {
     pending,
     timeout,
     /// Short responses in bits 31:0, R2 in register bit order (127:0).
-    /// A command with no response returns zero once the command is sent (CMDSENT
-    /// on CH32V307). Otherwise the host checks the echoed index where applicable.
+    /// A command with no response returns zero once sent. Otherwise the host
+    /// checks the echoed index where applicable.
     response: u128,
     /// The response payload remains available. R3 has no CRC.
     crc_fail: u128,
 };
 
+/// The host may require stronger alignment than the slice type expresses.
 pub const Data = union(enum) {
     read: []align(4) u8,
     write: []align(4) const u8,

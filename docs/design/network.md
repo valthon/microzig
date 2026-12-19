@@ -48,7 +48,7 @@ valid IPv6 address outside link-local scope.
 to that interface's link. The options default to software generation and verification, including
 UDP and ICMP. lwIP's TCP flags cover both IP versions, so a link that offloads TCP takes
 responsibility for IPv4 and IPv6. The [CH32V307 Ethernet driver](ch32v307-ethernet.md) documents
-its hardware insertion and software fallback.
+its hardware insertion and software fallback through `drivers/src/net/frame_checksum.zig`.
 
 Run raw API calls, RX, TX and timers in one foreground context. From a callback,
 defer `Interface.poll` and `Interface.tick` until the current stack call returns.

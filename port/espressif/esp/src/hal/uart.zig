@@ -4,6 +4,7 @@
 const chip_specific = switch (@import("compatibility.zig").chip) {
     .esp32_c3 => @import("uart/esp32_c3.zig"),
     .esp32_c6, .esp32_h2, .esp32_s31 => @import("uart/esp32_c6.zig"),
+    .esp32_p4 => @import("uart/esp32_c6.zig"),
 };
 
 const microzig = @import("microzig");

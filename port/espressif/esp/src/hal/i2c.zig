@@ -86,6 +86,7 @@ pub const I2C = struct {
     fn command_regs(self: I2C) *volatile [8]CommandRegister {
         return switch (compatibility.chip) {
             .esp32_s31 => @compileError("hal.i2c is not ported to ESP32-S31"),
+            .esp32_p4 => @compileError("hal.i2c is not ported to ESP32-P4"),
             .esp32_c3 => @ptrCast(&self.regs.COMD),
             .esp32_c6, .esp32_h2 => @ptrCast(&self.regs.COMD0),
         };
@@ -249,6 +250,7 @@ pub const I2C = struct {
     fn apb_clk_freq() u32 {
         switch (compatibility.chip) {
             .esp32_s31 => @compileError("hal.i2c is not ported to ESP32-S31"),
+            .esp32_p4 => @compileError("hal.i2c is not ported to ESP32-P4"),
             .esp32_h2 => return if (microzig.hal.clocks.read_frequencies()) |freq| freq.apb_clk_freq else 0,
             // C3 TRM v1.4 Table 6.2-2: APB follows divided XTAL or is 80 MHz with PLL.
             .esp32_c3 => {
@@ -289,6 +291,7 @@ pub const I2C = struct {
         // Set clock divider
         switch (compatibility.chip) {
             .esp32_s31 => @compileError("hal.i2c is not ported to ESP32-S31"),
+            .esp32_p4 => @compileError("hal.i2c is not ported to ESP32-P4"),
             // ESP-IDF v6.1.1 soc/esp32h2/register/soc/pcr_reg.h.
             .esp32_h2 => if (self.is_second()) peripherals.PCR.I2C1_SCLK_CONF.modify(.{
                 .I2C1_SCLK_SEL = 0,

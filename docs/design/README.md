@@ -83,6 +83,7 @@ Sections, in order (leave out a section that does not apply; never leave a headi
 | [ESP32-C6 IEEE 802.15.4 coexistence](esp-ieee802154-coex.md) | selecting portable MAC coexistence with Wi-Fi, BLE or both, live shared reset and hardware qualification |
 | [ESP32-H2 BLE controller](esp32-h2-ble.md) | Shared C6/H2 BLE controller core and the H2 opt-in |
 | [CH32V307 Ethernet](ch32v307-ethernet.md) | built-in MAC and 10BASE-T PHY as a network link (design) |
+| [Portable SD card](sd-card.md) | SD protocol, host contract, block device consumers |
 | [CH32V307 SD card](ch32v307-sd-card.md) | SDIO host, SD protocol, block devices, pins shared with Ethernet (design) |
 | [Thread over OpenThread](openthread.md) | OpenThread platform layer over the 802.15.4 interface |
 | [RP2350 SHA-256 accelerator](rp2350-sha256.md) | engine lease, CPU and DMA feed, std-shaped hash type (design) |
@@ -91,3 +92,6 @@ Sections, in order (leave out a section that does not apply; never leave a headi
 | [Zigbee on ESP](zigbee-esp.md) | ESP Zigbee package over the 802.15.4 interface and the pending hardware integration |
 | [ESP CLIC trap path and interrupt API](esp-clic.md) | CLIC levels, threshold and nesting for the S31 and P4, consumer trace (design) |
 | [ESP32-S31 bring-up](esp32-s31.md) | phase-1 target, HP_SYS_CLKRST clocks and regulator step, TRNG, USJ and board (design) |
+| [ESP32-P4 bring-up](esp32-p4.md) | P4 core 0, revisions, clocks, cache, LDO, Function-EV-Board, interface changes for SD and Ethernet (design) |
+| [ESP32-P4 SD card](esp32-p4-sd-card.md) | SD/MMC host as the second `SD_Host`, cache rules, data-arming and alignment changes (design) |
+| [ESP32-P4 Ethernet](esp32-p4-ethernet.md) | EMAC and IP101GRI as the second Ethernet `Link`, portable clause 22 PHY, RX checksum offload (design) |

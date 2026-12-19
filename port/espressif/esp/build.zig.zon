@@ -3,6 +3,8 @@
     .fingerprint = 0xc3590b2e08d3bdbc,
     .version = "0.0.0",
     .dependencies = .{
+        .drivers = .{ .path = "../../../drivers" },
+        .link = .{ .path = "../../../modules/network/link" },
         .@"microzig/build-internals" = .{ .path = "../../../build-internals" },
         .@"microzig/modules/riscv32-common" = .{ .path = "../../../modules/riscv32-common" },
         .@"microzig/modules/rtt" = .{ .path = "../../../modules/rtt" },

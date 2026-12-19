@@ -209,6 +209,8 @@ every higher level preempts it and nothing else runs it.
 
 The ESP32-P4 has the same `NLBITS` 3 and line offset 16 (`soc/esp32p4/include/soc/clic_reg.h:13-15`). It reuses
 this layer except for:
+- P4 v3 uses MNLBITS at bits 3:0. P4 v1 and S31 use the legacy field at bits 4:1
+  (IDF P4 `clic_reg.h`).
 - base 0x20800000 (P4 `clic_reg.h:17-18`) vs 0x10800000 on the S31
 - before rev 3 the threshold is the memory-mapped `CLIC_INT_THRESH_REG`, written with `MIE` clear, and `mintstatus`
   is CSR 0x346 (`soc/esp32p4/include/soc/interrupt_reg.h:28-42`). The per-chip module selects
