@@ -248,6 +248,17 @@ pub fn Configuration(
             }
         }
 
+        pub fn initial_driver_alloc(comptime self: @This()) self.DriverAlloc {
+            var result: self.DriverAlloc = undefined;
+            inline for (@typeInfo(self.RuntimeData).@"struct".field_names) |name| {
+                const Runtime = @FieldType(self.RuntimeData, name);
+                if (@hasDecl(Runtime, "initial_alloc")) {
+                    @field(result, name) = Runtime.initial_alloc(@FieldType(self.DriverAlloc, name));
+                }
+            }
+            return result;
+        }
+
         pub fn deinit(comptime self: @This(), device_itf: *usb.DeviceInterface, driver_data: *self.RuntimeData) void {
             _ = device_itf;
             _ = driver_data;

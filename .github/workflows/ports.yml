@@ -193,6 +193,14 @@ jobs:
       run: zig build -Doptimize=ReleaseSmall
       working-directory: examples/nordic/nrf5x
 
+    - name: XIAO nRF52840 Sense OpenThread RCP over USB
+      run: zig build -Dexample=xiao_nrf52840_sense_openthread_rcp -Doptimize=ReleaseSmall
+      working-directory: examples/nordic/nrf5x
+
+    - name: XIAO nRF52840 Sense OpenThread RCP over UART
+      run: zig build -Dexample=xiao_nrf52840_sense_openthread_rcp -Doptimize=ReleaseSmall -Drcp-uart=true
+      working-directory: examples/nordic/nrf5x
+
     - name: nxp/lpc
       run: zig build -Doptimize=ReleaseSmall
       working-directory: examples/nxp/lpc

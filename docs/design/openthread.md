@@ -14,6 +14,11 @@ files that role needs depend on nothing else in the package.
 It is not a border router, and it does not go through lwIP: OpenThread carries its own IPv6, UDP,
 CoAP, DNS and SRP. nRF52840 comes first, then ESP32-H2. Nothing in the package names a chip.
 
+
+The radio-only `rcp` role shares the adapter and alarms. Its host owns the Thread stack and
+settings, and the radio adapter remembers spent counters across Spinel resets. See
+[OpenThread radio co-processor](openthread-rcp.md).
+
 ## Decisions
 
 ### 1. Wrap OpenThread
@@ -389,7 +394,7 @@ reset.
 | Consumer | Uses | Needs from this design |
 | --- | --- | --- |
 | FTD or MTD application | `Node`, `c` | everything above |
-| RCP, #51 | `radio.zig`, `alarm.zig`, entropy, reset | no settings, no Mbed TLS DTLS; OpenThread's radio-only sources; a byte stream for Spinel over HDLC |
+| RCP, #51 ([openthread-rcp.md](openthread-rcp.md)) | `radio.zig`, `alarm.zig`, entropy, reset | no settings, no Mbed TLS DTLS; OpenThread's radio-only sources; a byte stream for Spinel over HDLC |
 | Zigbee, #53 | none | shares only `IEEE802154_Radio`, and cannot share a radio with a running node |
 
 The [radio interface trace](ieee802154.md#openthread) lists every `otPlatRadio*` function against the

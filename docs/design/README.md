@@ -86,6 +86,7 @@ Sections, in order (leave out a section that does not apply; never leave a headi
 | [Portable SD card](sd-card.md) | SD protocol, host contract, block device consumers |
 | [CH32V307 SD card](ch32v307-sd-card.md) | SDIO host, SD protocol, block devices, pins shared with Ethernet (design) |
 | [Thread over OpenThread](openthread.md) | OpenThread platform layer over the 802.15.4 interface |
+| [OpenThread radio co-processor](openthread-rcp.md) | Spinel over HDLC to a Linux Thread host, frame counters across host restarts, CDC and UART transport |
 | [RP2350 SHA-256 accelerator](rp2350-sha256.md) | engine lease, CPU and DMA feed, std-shaped hash type (design) |
 | [Thread on the ESP32-C6 and ESP32-H2](esp-openthread.md) | Thread 1.4 radio contracts on the ESP MAC, crypto accelerators, entropy, examples (design) |
 | [Zigbee stack choice](zigbee.md) | candidate stacks, licences and porting surface for Zigbee (proposal) |
