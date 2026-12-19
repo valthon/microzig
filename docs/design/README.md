@@ -72,6 +72,7 @@ Sections, in order (leave out a section that does not apply; never leave a headi
 | [CYW43439 Wi-Fi lifecycle](cyw43439-wifi.md) | station and access point phases, failed AP start and stop, teardown retry |
 | [DHCPv4 server](dhcp-server.md) | the shared access point DHCP server module and its callers |
 | [Base driver interfaces](base-interfaces.md) | portable driver contracts, HAL adapters and consumers |
+| [Inertial measurement units](imu.md) | generic IMU interface, FIFO streaming, chip timestamps, motion events (design) |
 | [nRF52840 IEEE 802.15.4 radio](ieee802154.md) | portable 802.15.4 interface and nRF52840 driver |
 | [IEEE 802.15.4 sniffer](ieee802154-sniffer.md) | live Wireshark capture over any 802.15.4 radio |
 | [IEEE 802.15.4 enhanced MAC](ieee802154-enhanced.md) | secured enhanced ACKs, CSL, timed transmit and receive for Thread |
