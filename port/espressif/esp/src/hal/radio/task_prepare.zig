@@ -5,6 +5,7 @@ const rtos = @import("../rtos.zig");
 const host_test = @import("callback_context.zig").host_test;
 const TrapFrame = if (host_test) void else microzig.cpu.TrapFrame;
 const rtos_options = microzig.options.hal.rtos;
+const s31 = @hasDecl(microzig, "config") and !host_test and @import("../compatibility.zig").chip == .esp32_s31;
 
 pub const STACK_ALIGN: std.mem.Alignment = .@"16";
 pub const EXTRA_STACK_SIZE = @max(@sizeOf(TrapFrame), 32 * @sizeOf(usize));
@@ -16,6 +17,7 @@ pub inline fn prepare_task(
     args: std.meta.ArgsTuple(@TypeOf(function)),
     options: rtos.SpawnOptions,
 ) !*rtos.Task {
+    if (comptime s31) rtos.require_task_context();
     const Args = @TypeOf(args);
     const args_align: std.mem.Alignment = comptime .fromByteUnits(@alignOf(Args));
 
@@ -27,6 +29,7 @@ pub inline fn prepare_task(
 
     const TypeErased = struct {
         fn call() callconv(.c) void {
+            if (comptime s31) rtos.require_task_context();
             // interrupts are initially disabled in new tasks
             microzig.cpu.interrupt.enable_interrupts();
 

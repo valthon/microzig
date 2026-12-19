@@ -46,12 +46,14 @@ pub const UART = struct {
     /// C6 TRM v1.2 §§27.4.1, 27.5.2; ESP-IDF v6.1.1
     /// esp_hal_uart/esp32h2/include/hal/uart_ll.h).
     pub fn init(self: UART, config: Config) ConfigError!void {
+        @import("primary_guard.zig").require_primary();
         try chip_specific.init(self.index, config);
     }
 
     /// The same pad can be passed for TX and RX for external-pad loopback.
     /// GPIO matrix routing: TRM v1.4 §§5.4, 5.5.
     pub fn connect_pins(self: UART, pins: struct { tx: ?gpio.Pin = null, rx: ?gpio.Pin = null }) void {
+        @import("primary_guard.zig").require_primary();
         if (pins.tx) |pin| {
             pin.put(1);
             // Keep the input path available when another UART receives on
@@ -69,6 +71,7 @@ pub const UART = struct {
     /// Nonblocking FIFO access. RX errors remain latched until init or
     /// clear_rx_errors; the caller must discard data belonging to a bad frame.
     pub fn check_rx_errors(self: UART) Error!void {
+        @import("primary_guard.zig").require_primary();
         const flags = self.regs().INT_RAW.read();
         if (flags.RXFIFO_OVF_INT_RAW != 0) return error.Overflow;
         if (flags.PARITY_ERR_INT_RAW != 0) return error.ParityError;
@@ -76,10 +79,12 @@ pub const UART = struct {
     }
 
     pub fn clear_rx_errors(self: UART) void {
+        @import("primary_guard.zig").require_primary();
         self.regs().INT_CLR.write(.{ .RXFIFO_OVF_INT_CLR = 1, .PARITY_ERR_INT_CLR = 1, .FRM_ERR_INT_CLR = 1 });
     }
 
     pub fn try_write(self: UART, bytes: []const u8) usize {
+        @import("primary_guard.zig").require_primary();
         const r = self.regs();
         const count = @min(bytes.len, 128 - r.STATUS.read().TXFIFO_CNT);
         // ESP-IDF v6.1.1 esp_hal_uart/esp32h2/include/hal/uart_ll.h uses a
@@ -89,6 +94,7 @@ pub const UART = struct {
     }
 
     pub fn try_read(self: UART, bytes: []u8) Error!usize {
+        @import("primary_guard.zig").require_primary();
         try self.check_rx_errors();
         const r = self.regs();
         const count = @min(bytes.len, r.STATUS.read().RXFIFO_CNT);
@@ -100,10 +106,12 @@ pub const UART = struct {
     /// Enqueues every byte. Use flush_blocking to wait for the final stop bit.
     /// null timeout explicitly requests an unbounded wait, as in hal.i2c.
     pub fn write_blocking(self: UART, bytes: []const u8, timeout: ?mtime.Duration) error{Timeout}!void {
+        @import("primary_guard.zig").require_primary();
         try self.write_deadline(bytes, time.deadline_from(time.get_time_since_boot(), timeout));
     }
 
     pub fn write_deadline(self: UART, bytes: []const u8, deadline: mtime.Deadline) error{Timeout}!void {
+        @import("primary_guard.zig").require_primary();
         var pos: usize = 0;
         while (pos < bytes.len) {
             try check_deadline(deadline);
@@ -112,10 +120,12 @@ pub const UART = struct {
     }
 
     pub fn read_blocking(self: UART, bytes: []u8, timeout: ?mtime.Duration) Error!void {
+        @import("primary_guard.zig").require_primary();
         try self.read_deadline(bytes, time.deadline_from(time.get_time_since_boot(), timeout));
     }
 
     pub fn read_deadline(self: UART, bytes: []u8, deadline: mtime.Deadline) Error!void {
+        @import("primary_guard.zig").require_primary();
         var pos: usize = 0;
         while (pos < bytes.len) {
             try check_deadline(deadline);
@@ -126,11 +136,13 @@ pub const UART = struct {
     /// Includes the shift register, not just the FIFO (C3 TRM v1.4 §26.6
     /// UART_FSM_STATUS_REG / C6 TRM v1.2 §27.6 UART_FSM_STATUS_REG).
     pub fn is_tx_idle(self: UART) bool {
+        @import("primary_guard.zig").require_primary();
         const r = self.regs();
         return r.STATUS.read().TXFIFO_CNT == 0 and r.FSM_STATUS.read().ST_UTX_OUT == 0;
     }
 
     pub fn flush_blocking(self: UART, timeout: ?mtime.Duration) error{Timeout}!void {
+        @import("primary_guard.zig").require_primary();
         const deadline = time.deadline_from(time.get_time_since_boot(), timeout);
         while (!self.is_tx_idle())
             try check_deadline(deadline);
@@ -144,6 +156,7 @@ fn check_deadline(deadline: mtime.Deadline) error{Timeout}!void {
 /// Compatibility entry point for ROM-initialized UART callers. No init or pin
 /// changes; an unbounded blocking write preserves the original void signature.
 pub fn write(comptime index: comptime_int, bytes: []const u8) void {
+    @import("primary_guard.zig").require_primary();
     if (index < 0 or index > 1) @compileError("only UART0 and UART1 are present");
     const uart = instance.num(index);
     var pos: usize = 0;

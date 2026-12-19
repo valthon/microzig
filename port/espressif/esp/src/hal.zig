@@ -43,6 +43,7 @@ pub const rng = if (is_s31) struct {
     pub const random_u32 = rng_impl.random_u32;
     pub const read = rng_impl.read;
     pub const startup_result = rng_impl.s31_startup_result;
+    pub const recovery_result = rng_impl.s31_recovery_result;
 } else struct {
     pub const random_u32 = rng_impl.random_u32;
     pub const read = rng_impl.read;
@@ -54,7 +55,7 @@ pub const rng = if (is_s31) struct {
 };
 pub const rmt = if (is_s31) s31_unported("rmt", void) else @import("hal/rmt.zig");
 pub const rom = if (is_s31) s31_unported("rom", void) else @import("hal/rom.zig");
-pub const rtos = if (is_s31) s31_unported("rtos", void) else @import("hal/rtos.zig");
+pub const rtos = @import("hal/rtos.zig");
 pub const spi = if (is_s31) s31_unported("spi", void) else @import("hal/spi.zig");
 pub const system = if (is_s31) @import("hal/system/esp32_s31.zig") else @import("hal/system.zig");
 pub const systimer = @import("hal/systimer.zig");
@@ -79,7 +80,6 @@ fn s31_unported(comptime name: []const u8, comptime module: type) type {
     return module;
 }
 
-const S31_RtosOptions = struct { enable: bool = false };
 const S31_RadioOptions = struct {
     radios: struct { wifi: bool = false, ble: bool = false, ieee802154: bool = false } = .{},
 };
@@ -94,10 +94,25 @@ comptime {
             @import("hal/lp_companion_hp.zig").export_cpu_hooks();
         }
         if (is_s31) {
+            if (microzig.options.hal.multicore.enable) {
+                // Enabled trap-common assembly references the secondary stack.
+                _ = system.multicore;
+                const opts = microzig.options.hal;
+                if (opts.rtos.enable and (opts.rtos.cpu_interrupt == .cpu_interrupt_0 or opts.rtos.cpu_interrupt == .cpu_interrupt_1))
+                    @compileError("multicore reserves FROM_CPU_0 and FROM_CPU_1 for doorbells");
+                if (opts.rtos.enable and opts.rtos.interrupt == .interrupt30)
+                    @compileError("multicore doorbell conflicts with RTOS dispatch slot");
+                if (opts.usb_serial_jtag_log_hold_size != 0 and opts.usb_serial_jtag_log_interrupt != null) {
+                    if (opts.usb_serial_jtag_log_interrupt.? == .interrupt30)
+                        @compileError("multicore doorbell conflicts with USB logger slot");
+                    if (opts.usb_serial_jtag_log_pend == .cpu_interrupt_0 or opts.usb_serial_jtag_log_pend == .cpu_interrupt_1)
+                        @compileError("multicore doorbell conflicts with USB logger source");
+                    if (opts.rtos.enable and opts.usb_serial_jtag_log_pend == opts.rtos.cpu_interrupt)
+                        @compileError("USB logger source conflicts with RTOS dispatch");
+                }
+            }
             if (radios.wifi or radios.ble or radios.ieee802154)
                 compatibility.require_not_esp32_s31("hal.radio");
-            if (microzig.options.hal.rtos.enable)
-                compatibility.require_not_esp32_s31("hal.rtos");
         } else if (compatibility.chip != .esp32_h2) {
             radios.validate();
             if (compatibility.chip == .esp32_c6 and radios.ble) _ = @import("with_ble");
@@ -123,12 +138,17 @@ comptime {
 }
 
 pub const HAL_Options = struct {
+    /// Independent S31 secondary handlers; no automatic core-0 slot injection.
+    core1_interrupts: microzig.cpu.InterruptOptions = .{},
+    multicore: if (is_s31) system.MulticoreOptions else struct {
+        enable: bool = false,
+    } = .{},
     info: struct {
         project_name: []const u8 = "Untitled Project",
         secure_version: u32 = 0,
         version: []const u8 = "0.0.0",
     } = .{},
-    rtos: if (is_s31) S31_RtosOptions else rtos.Options = .{},
+    rtos: rtos.Options = .{},
     radio: if (is_s31) S31_RadioOptions else radio.Options = .{},
     /// Recover USB Serial/JTAG at startup after RWDT core reset on C6 or watchdog reset on H2.
     /// Disable when the application manages USB recovery itself.
@@ -165,7 +185,10 @@ pub fn init() void {
 /// with a custom `init()` function.
 pub fn init_sequence(clock_cfg: clocks.Config) void {
     if (is_s31) {
+        system.require_primary_init();
         system.init(clock_cfg);
+        if (microzig.options.hal.multicore.enable or microzig.options.hal.rtos.enable) time.init();
+        if (microzig.options.hal.rtos.enable) rtos.init();
         return;
     }
     if (comptime lp_companion_enabled) {

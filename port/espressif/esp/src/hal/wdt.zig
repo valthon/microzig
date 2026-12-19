@@ -202,6 +202,7 @@ pub const Super = if (chip == .esp32_h2) struct {
 } else chip_specific.Super;
 
 pub fn disable_at_boot() void {
+    @import("primary_guard.zig").require_primary();
     if (chip != .esp32_h2) return chip_specific.disable_at_boot();
 
     // ESP32-H2 TRM v1.2 §§13.6, 14.6. Keep startup's MWDT update

@@ -45,7 +45,23 @@ pub fn regi2c_write_mask(block: u8, host_id: u8, reg_add: u8, msb: u8, lsb: u8, 
 }
 
 pub const functions = switch (compatibility.chip) {
-    .esp32_s31 => @compileError("hal.rom is not ported to ESP32-S31"),
+    .esp32_s31 => struct {
+        // ESP-IDF v6.1.1 esp32s31/rom/opi_flash.h.
+        pub const UserCommand = extern struct {
+            command: u16,
+            command_bits: u16,
+            address: *const u32,
+            address_bits: u32,
+            tx: ?*const u32,
+            tx_bits: u32,
+            rx: ?*u32,
+            rx_bits: u32,
+            dummy_bits: u32,
+        };
+        pub extern fn esp_rom_spi_set_op_mode(port: c_int, mode: c_int) callconv(.c) void;
+        pub extern fn esp_rom_spi_cmd_config(port: c_int, command: *UserCommand) callconv(.c) void;
+        pub extern fn esp_rom_spi_cmd_start(port: c_int, rx: ?[*]u8, rx_bytes: u16, cs_mask: u8, write_erase: bool) callconv(.c) void;
+    },
     .esp32_h2 => struct {
         pub extern fn esp_rom_software_reset_system() callconv(.c) noreturn;
         pub extern fn ets_delay_us(us: u32) callconv(.c) void;
