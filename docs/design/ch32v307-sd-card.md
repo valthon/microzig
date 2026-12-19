@@ -205,7 +205,8 @@ fault, including its DMA2 flags, alongside the latest samples. Each verification
 the destination filled with the complement of the expected bytes so a stale buffer fails the compare.
 
 - SD alone defaults to `-Ddata_pins=auto`. It creates, syncs, and compares `SDTEST.BIN` on an existing
-  FAT volume. It uses exclusive creation and removes the test file on success.
+  FAT volume. It creates the first free name of `SDTEST.BIN`, `SDTEST1.BIN` … `SDTEST9.BIN`
+  exclusively, never opens an existing file for writing, and removes only the file it created.
 - `-Draw_test=true` enables destructive testing of the last two sectors before mounting. Use only
   expendable media. The example attempts to restore and verify both sectors even after a test failure.
   It verifies the card CID if it has to reinitialize before restoring.

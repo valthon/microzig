@@ -11,6 +11,8 @@ const MicroBuild = microzig.MicroBuild(.{
 pub fn build(b: *std.Build) void {
     const optimize = b.standardOptimizeOption(.{});
     const sleep_report = b.option(enum { oled, beacon }, "sleep_report", "C3 sleep reporter on GPIO5/6 (default oled)") orelse .oled;
+    const exfat = b.option(bool, "exfat", "Enable exFAT in the P4 SD card example") orelse false;
+    const raw_test = b.option(bool, "raw_test", "Write and restore the final two SD blocks") orelse false;
     const p4_board = b.option(enum { v1_4, v1_5 }, "p4_board", "P4 board revision and console (default v1_5 USB)") orelse .v1_5;
     const p4_revision = b.option(enum { v1, v3 }, "p4_revision", "ESP32-P4 silicon family (default v3)") orelse .v3;
     const maybe_example = b.option([]const u8, "example", "only build matching examples");
@@ -1049,6 +1051,7 @@ pub fn build(b: *std.Build) void {
         .{ .name = "selftest_h2_ledc", .file = "src/selftest_c6_ledc.zig", .chips = &.{.esp32_h2} },
         .{ .name = "selftest_adc", .file = "src/selftest_h2_adc.zig", .chips = &.{.esp32_h2} },
         .{ .name = "selftest_rmt", .file = "src/selftest_h2_rmt.zig", .chips = &.{.esp32_h2} },
+        .{ .name = "p4_sd_card", .file = "src/p4_sd_card.zig", .chips = &.{.esp32_p4} },
         .{ .name = "selftest_p4", .file = "src/selftest_p4.zig", .chips = &.{.esp32_p4} },
         .{ .name = "selftest_s31", .file = "src/selftest_s31.zig", .chips = &.{.esp32_s31} },
         .{ .name = "selftest_h2", .file = "src/selftest_h2.zig", .chips = &.{.esp32_h2} },
@@ -1308,6 +1311,22 @@ pub fn build(b: *std.Build) void {
                 else
                     example.file),
             });
+            if (std.mem.eql(u8, example.name, "p4_sd_card")) {
+                const fatfs = b.lazyDependency("fatfs", .{}) orelse continue;
+                const target = b.resolveTargetQuery(fw.target.zig_target);
+                const fat = @import("example_support").add_fatfs(b, fatfs, target, optimize, exfat, "foundation_libc");
+                const sd_test = b.createModule(.{
+                    .root_source_file = b.dependency("example_support", .{}).path("sd_card_test.zig"),
+                    .target = target,
+                    .optimize = optimize,
+                });
+                sd_test.addImport("microzig", fw.exe.root_module.import_table.get("microzig").?);
+                sd_test.addImport("fatfs", fat);
+                fw.exe.root_module.addImport("sd_test", sd_test);
+                const options = b.addOptions();
+                options.addOption(bool, "raw_test", raw_test);
+                fw.exe.root_module.addOptions("sd_options", options);
+            }
             if (target_enum == .esp32_p4_function_ev_board) {
                 const options = b.addOptions();
                 options.addOption(bool, "uart_console", p4_board == .v1_4);

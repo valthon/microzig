@@ -20,9 +20,27 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("src/net/uart_log_queue.zig"),
         .target = b.graph.host,
     }) });
-    b.step("test", "Run CH32V example host tests").dependOn(&b.addRunArtifact(uart_tests).step);
+    const test_step = b.step("test", "Run CH32V example host tests");
+    test_step.dependOn(&b.addRunArtifact(uart_tests).step);
 
     const mz_dep = b.dependency("microzig", .{});
+    const support = b.dependency("example_support", .{});
+    const mock = b.createModule(.{ .root_source_file = support.path("fatfs_test_mock.zig") });
+    const host_microzig = b.createModule(.{ .root_source_file = support.path("sd_test_microzig.zig") });
+    host_microzig.addImport("block_device", b.createModule(.{ .root_source_file = mz_dep.path("drivers/src/base/BlockDevice.zig") }));
+    const suite = b.createModule(.{ .root_source_file = support.path("sd_card_test.zig") });
+    suite.addImport("microzig", host_microzig);
+    suite.addImport("fatfs", mock);
+    const sd_tests = b.addExecutable(.{ .name = "sd_card_test_host", .root_module = b.createModule(.{
+        .root_source_file = support.path("sd_card_test_host.zig"),
+        .target = b.graph.host,
+        .imports = &.{
+            .{ .name = "sd_test", .module = suite },
+            .{ .name = "microzig", .module = host_microzig },
+            .{ .name = "fatfs", .module = mock },
+        },
+    }) });
+    test_step.dependOn(&b.addRunArtifact(sd_tests).step);
     const mb = MicroBuild.init(b, mz_dep) orelse return;
 
     // Use GNU objcopy instead of LLVM objcopy to avoid 512MB binary issue.
@@ -124,7 +142,15 @@ pub fn build(b: *std.Build) void {
             options.addOption(bool, "usb_console", usb_console);
             fw.exe.root_module.addOptions("sd_options", options);
             const target = b.resolveTargetQuery(fw.target.zig_target);
-            fw.exe.root_module.addImport("fatfs", add_fatfs(b, fatfs, target, optimize, exfat));
+            const sd_test = b.createModule(.{
+                .root_source_file = b.dependency("example_support", .{}).path("sd_card_test.zig"),
+                .target = target,
+                .optimize = optimize,
+            });
+            sd_test.addImport("microzig", fw.exe.root_module.import_table.get("microzig").?);
+            fw.exe.root_module.addImport("sd_test", sd_test);
+            fw.exe.root_module.addImport("fatfs", @import("example_support").add_fatfs(b, fatfs, target, optimize, exfat, "foundationlibc"));
+            sd_test.addImport("fatfs", fw.exe.root_module.import_table.get("fatfs").?);
         }
 
         if (example.network) {
@@ -172,57 +198,3 @@ const Example = struct {
     network: bool = false,
     fat: bool = false,
 };
-
-fn add_fatfs(
-    b: *std.Build,
-    dep: *std.Build.Dependency,
-    target: std.Build.ResolvedTarget,
-    optimize: std.builtin.Optimize,
-    exfat: bool,
-) *std.Build.Module {
-    const config = b.addConfigHeader(.{ .style = .blank, .include_path = "ffconf.h" }, .{
-        .FFCONF_DEF = 80386,
-        .FF_FS_READONLY = 0,
-        .FF_FS_RPATH = 0,
-        .FF_MULTI_PARTITION = 0,
-        .FF_LFN_UNICODE = 0,
-        .FF_USE_LABEL = 0,
-        .FF_CODE_PAGE = 437,
-        .FF_VOLUMES = 1,
-        .FF_MIN_SS = 512,
-        .FF_MAX_SS = 512,
-        .FF_FS_TINY = 1,
-        .FF_FS_NORTC = 1,
-        .FF_NORTC_MON = 1,
-        .FF_NORTC_MDAY = 1,
-        .FF_NORTC_YEAR = 2025,
-        // Use the stack for long-name work areas. exFAT requires LFN and uses
-        // the wider LBA type for GPT and the full SDXC sector count.
-        .FF_USE_LFN = @as(u8, if (exfat) 2 else 0),
-        .FF_MAX_LFN = 255,
-        .FF_LFN_BUF = 255,
-        .FF_SFN_BUF = 12,
-        .FF_FS_EXFAT = exfat,
-        .FF_LBA64 = exfat,
-        .FF_MIN_GPT = 0x10000000,
-    });
-    const source = dep.path("source");
-    const bindings = b.addTranslateC(.{
-        .root_source_file = source.path(b, "diskio.h"),
-        .target = target,
-        .optimize = optimize,
-        .link_libc = false,
-    });
-    bindings.addConfigHeader(config);
-    const mod = bindings.createModule();
-    mod.addConfigHeader(config);
-    mod.addCSourceFile(.{ .file = source.path(b, "ff.c"), .flags = &.{"-std=c99"} });
-    if (exfat) mod.addCSourceFile(.{ .file = source.path(b, "ffunicode.c"), .flags = &.{"-std=c99"} });
-    const libc = b.dependency("foundationlibc", .{
-        .target = target,
-        .optimize = optimize,
-        .single_threaded = true,
-    });
-    mod.linkLibrary(libc.artifact("foundation"));
-    return mod;
-}

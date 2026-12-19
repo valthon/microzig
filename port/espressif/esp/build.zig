@@ -1261,6 +1261,15 @@ pub fn build(b: *std.Build) void {
         test_step.dependOn(&b.addRunArtifact(logic_test).step);
     }
 
+    const sd_tests = b.addTest(.{ .root_module = b.createModule(.{
+        .root_source_file = b.path("src/hal/sdmmc/controller_test.zig"),
+        .target = b.graph.host,
+    }) });
+    sd_tests.root_module.addImport("sd-host", b.createModule(.{
+        .root_source_file = b.path("../../../drivers/src/base/SD_Host.zig"),
+    }));
+    test_step.dependOn(&b.addRunArtifact(sd_tests).step);
+
     const interrupt_tests = b.addTest(.{
         .root_module = b.createModule(.{
             .root_source_file = b.path("src/hal/interrupt_encoding.zig"),
