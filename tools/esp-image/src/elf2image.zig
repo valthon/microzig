@@ -21,7 +21,7 @@ const CLI_Args = struct {
     help: bool = false,
     output: ?[]const u8 = null,
     chip_id: ?ChipId = null,
-    min_rev: u16 = 0x0000,
+    min_rev: ?u16 = null,
     max_rev: ?u16 = null,
     no_digest: bool = false,
     flash_freq: ?FlashFreq = null,
@@ -46,6 +46,7 @@ const CLI_Args = struct {
         \\--app_partition_size=<u32>                 Maximum packaged app size in bytes
         \\--flash_mmu-page_size=<FlashMMU_PageSize>  Flash MMU page size
         \\--segments                                 Use program headers instead of section headers
+        \\ESP32-P4 requires --min_rev=0 --max_rev=199 or --min_rev=300 --max_rev=399.
         \\<str>
         \\
     ;
@@ -74,6 +75,8 @@ fn convert(io: std.Io, gpa: std.mem.Allocator, dir: std.Io.Dir, cli_args: CLI_Ar
         std.log.err("support for chip `{s}` is not implemented yet", .{@tagName(chip_id)});
         return error.UnimplementedChip;
     };
+
+    const revisions = try image_revisions(chip_id, cli_args);
 
     const flash_freq = cli_args.flash_freq orelse return error.MissingFlashFreq;
     const flash_speed_code = flash_freq.header_code(chip_id) orelse {
@@ -160,7 +163,20 @@ fn convert(io: std.Io, gpa: std.mem.Allocator, dir: std.Io.Dir, cli_args: CLI_Ar
         }
         std.sort.insertion(SegmentInfo, info_list.items, {}, SegmentInfo.less_than);
 
-        for (info_list.items) |segment_info| {
+        for (info_list.items) |info| {
+            var segment_info = info;
+            if (chip_id == .esp32_p4 and cli_args.segments and info.addr == p4_flash_base) {
+                // LLD includes the linker script's NOLOAD prefix in this
+                // PT_LOAD. The app descriptor must begin at image byte 32.
+                if (info.size <= p4_app_offset) return error.MissingAppDescriptor;
+                try elf_file_reader.seekTo(info.file_offset);
+                const prefix = try elf_file_reader.interface.takeArray(p4_app_offset);
+                if (!std.mem.allEqual(u8, prefix, 0)) return error.InvalidAppDescriptorPrefix;
+                segment_info.addr += p4_app_offset;
+                segment_info.file_offset += p4_app_offset;
+                segment_info.size -= p4_app_offset;
+            }
+
             if ((chip.irom_map_start <= segment_info.addr and segment_info.addr < chip.irom_map_end) or
                 (chip.drom_map_start <= segment_info.addr and segment_info.addr < chip.drom_map_end))
             {
@@ -187,6 +203,10 @@ fn convert(io: std.Io, gpa: std.mem.Allocator, dir: std.Io.Dir, cli_args: CLI_Ar
         std.log.debug("ram segment at addr 0x{x} of size 0x{x}", .{ segment.addr, segment.size });
     }
 
+    if (chip_id == .esp32_p4 and (flash_segments.items.len == 0 or
+        flash_segments.items[0].addr != p4_flash_base + p4_app_offset))
+        return error.MissingAppDescriptor;
+
     if (flash_segments.items.len > 0) {
         var reader: std.Io.Reader = .fixed(flash_segments.items[0].data);
         var app_desc: esp_image.AppDesc = try reader.takeStruct(esp_image.AppDesc, .little);
@@ -196,12 +216,11 @@ fn convert(io: std.Io, gpa: std.mem.Allocator, dir: std.Io.Dir, cli_args: CLI_Ar
 
             var writer: std.Io.Writer = .fixed(flash_segments.items[0].data);
             // TODO: override time and date
-            app_desc.min_efuse_blk_rev_full = cli_args.min_rev;
-            app_desc.max_efuse_blk_rev_full = cli_args.max_rev orelse 0xffff;
+            set_efuse_block_limits(&app_desc, chip_id, cli_args);
             app_desc.mmu_page_size = flash_mmu_page_size;
             app_desc.app_elf_sha256 = elf_file_hash;
             try writer.writeStruct(app_desc, .little);
-        }
+        } else if (chip_id == .esp32_p4) return error.MissingAppDescriptor;
     }
 
     var segment_data: std.Io.Writer.Allocating = .init(gpa);
@@ -265,8 +284,8 @@ fn convert(io: std.Io, gpa: std.mem.Allocator, dir: std.Io.Dir, cli_args: CLI_Ar
         .wp = .disabled,
         .flash_pins_drive_settings = 0, // TODO: figure out what to set this to
         .chip_id = chip_id,
-        .min_rev = cli_args.min_rev,
-        .max_rev = cli_args.max_rev orelse default_max_revision(chip_id),
+        .min_rev = revisions.min,
+        .max_rev = revisions.max,
         .hash = !cli_args.no_digest,
     };
 
@@ -299,13 +318,21 @@ fn check_partition_size(size: usize, capacity: u32) error{AppPartitionOverflow}!
 }
 
 test "app descriptor hashes the whole ELF including an incomplete writer buffer" {
+    try check_program_header_app(.esp32_c6, 0x42000000 + p4_app_offset, 0, null);
+}
+
+test "P4 program-header conversion preserves the first mapped application descriptor" {
+    try check_program_header_app(.esp32_p4, p4_flash_base, p4_app_offset, 0);
+    try check_program_header_app(.esp32_p4, p4_flash_base, p4_app_offset, 300);
+}
+
+fn check_program_header_app(chip: ChipId, address: u32, prefix: usize, min_rev: ?u16) !void {
     const io = std.testing.io;
     const gpa = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
     const app_offset = esp_image.IMAGE_HEADER_LEN + esp_image.SEGMENT_HEADER_LEN;
-    const address = 0x42000000 + app_offset;
     const Ehdr = std.elf.Elf32.Ehdr;
     const Phdr = std.elf.Elf32.Phdr;
     // Leave a partial write after filling both buffers on the first read.
@@ -316,7 +343,7 @@ test "app descriptor hashes the whole ELF including an incomplete writer buffer"
         .type = .EXEC,
         .machine = .RISCV,
         .version = 1,
-        .entry = address,
+        .entry = @intCast(address + prefix),
         .phoff = @sizeOf(Ehdr),
         .shoff = 0,
         .flags = .{ .int = 0 },
@@ -332,17 +359,20 @@ test "app descriptor hashes the whole ELF including an incomplete writer buffer"
         .offset = @sizeOf(Ehdr) + @sizeOf(Phdr),
         .vaddr = address,
         .paddr = address,
-        .filesz = @sizeOf(esp_image.AppDesc),
-        .memsz = @sizeOf(esp_image.AppDesc),
+        .filesz = @intCast(prefix + @sizeOf(esp_image.AppDesc)),
+        .memsz = @intCast(prefix + @sizeOf(esp_image.AppDesc)),
         .flags = .{ .R = true },
         .@"align" = 4,
     }, .little);
+    try writer.splatByteAll(0, prefix);
     try writer.writeStruct(esp_image.AppDesc{}, .little);
     try writer.splatByteAll(0x5a, elf.len - writer.end);
     try tmp.dir.writeFile(io, .{ .sub_path = "app.elf", .data = &elf });
 
     try convert(io, gpa, tmp.dir, .{
-        .chip_id = .esp32_c6,
+        .chip_id = chip,
+        .min_rev = min_rev,
+        .max_rev = if (min_rev) |min| if (min == 0) 199 else 399 else null,
         .flash_freq = .@"40m",
         .flash_mode = .dio,
         .flash_size = .@"4mb",
@@ -351,6 +381,7 @@ test "app descriptor hashes the whole ELF including an incomplete writer buffer"
 
     const image = try tmp.dir.readFileAlloc(io, "app.bin", gpa, .limited(1024));
     defer gpa.free(image);
+    try std.testing.expectEqual(@as(u32, @intCast(address + prefix)), std.mem.readInt(u32, image[24..28], .little));
     var reader: std.Io.Reader = .fixed(image[app_offset..]);
     const app_desc = try reader.takeStruct(esp_image.AppDesc, .little);
     try std.testing.expectEqual(esp_image.AppDesc.MAGIC, app_desc.magic);
@@ -389,6 +420,9 @@ fn do_segment_merge(gpa: std.mem.Allocator, segment_list: *std.ArrayList(Segment
     for (segment_list.items) |*segment| try segment.pad_to_word(gpa);
 }
 
+const p4_flash_base = 0x40000000;
+const p4_app_offset = esp_image.IMAGE_HEADER_LEN + esp_image.SEGMENT_HEADER_LEN;
+
 pub const chips: std.enums.EnumMap(esp_image.ChipId, Chip) = .init(.{
     .esp32_c3 = .{
         .irom_map_start = 0x42000000,
@@ -419,7 +453,33 @@ pub const chips: std.enums.EnumMap(esp_image.ChipId, Chip) = .init(.{
         .drom_map_start = 0x40000000,
         .drom_map_end = 0x54000000,
     },
+    // ESP-IDF v6.1.1 soc/esp32p4/include/soc/soc.h, app flash window.
+    .esp32_p4 = .{
+        .irom_map_start = p4_flash_base,
+        .irom_map_end = 0x44000000,
+        .drom_map_start = p4_flash_base,
+        .drom_map_end = 0x44000000,
+    },
 });
+
+fn set_efuse_block_limits(desc: *esp_image.AppDesc, chip: ChipId, args: CLI_Args) void {
+    // IDF v6.1.1 esp_app_desc.c and P4 Kconfig.hw_support. Both P4
+    // families permit eFuse block revisions 0 through 199, independent
+    // of the chip revisions encoded in the extended image header.
+    desc.min_efuse_blk_rev_full = if (chip == .esp32_p4) 0 else args.min_rev orelse 0;
+    desc.max_efuse_blk_rev_full = if (chip == .esp32_p4) 199 else args.max_rev orelse 0xffff;
+}
+
+fn image_revisions(chip: ChipId, args: CLI_Args) error{ MissingP4RevisionLimits, InvalidP4RevisionLimits }!struct { min: u16, max: u16 } {
+    if (chip == .esp32_p4) {
+        const min = args.min_rev orelse return error.MissingP4RevisionLimits;
+        const max = args.max_rev orelse return error.MissingP4RevisionLimits;
+        if (!((min == 0 and max == 199) or (min == 300 and max == 399)))
+            return error.InvalidP4RevisionLimits;
+        return .{ .min = min, .max = max };
+    }
+    return .{ .min = args.min_rev orelse 0, .max = args.max_rev orelse default_max_revision(chip) };
+}
 
 fn default_max_revision(chip_id: ChipId) u16 {
     // ESP-IDF v6.1.1, esp_hw_support/port/esp32s31/Kconfig.hw_support.
@@ -517,7 +577,7 @@ test "S31 image header matches the IDF bootloader format" {
         .wp = .disabled,
         .flash_pins_drive_settings = 0,
         .chip_id = .esp32_s31,
-        .min_rev = CLI_Args.default.min_rev,
+        .min_rev = CLI_Args.default.min_rev orelse 0,
         .max_rev = default_max_revision(.esp32_s31),
         .hash = true,
     }).write_to(&writer);
@@ -526,6 +586,37 @@ test "S31 image header matches the IDF bootloader format" {
     try std.testing.expectEqual(@as(?u4, 0), FlashFreq.header_code(.@"40m", .esp32_s31));
     try std.testing.expectEqual(@as(?u4, 2), FlashFreq.header_code(.@"20m", .esp32_s31));
     try std.testing.expectEqual(null, FlashFreq.header_code(.@"26m", .esp32_s31));
+}
+
+test "P4 chip revision fields are independent of eFuse block revision" {
+    try std.testing.expectError(error.MissingP4RevisionLimits, image_revisions(.esp32_p4, .{}));
+    try std.testing.expectError(error.MissingP4RevisionLimits, image_revisions(.esp32_p4, .{ .max_rev = 199 }));
+    try std.testing.expectError(error.MissingP4RevisionLimits, image_revisions(.esp32_p4, .{ .min_rev = 0 }));
+    try std.testing.expectError(error.InvalidP4RevisionLimits, image_revisions(.esp32_p4, .{ .min_rev = 0, .max_rev = 399 }));
+    const min_revs = [_]u16{ 0, 300 };
+    const max_revs = [_]u16{ 199, 399 };
+    for (min_revs, max_revs, [2][7]u8{
+        .{ 0x12, 0, 0, 0, 0, 199, 0 },
+        .{ 0x12, 0, 0, 44, 1, 143, 1 },
+    }) |min_rev, max_rev, expected| {
+        const revisions = try image_revisions(.esp32_p4, .{ .min_rev = min_rev, .max_rev = max_rev });
+        var bytes: [16]u8 = undefined;
+        var writer = std.Io.Writer.fixed(&bytes);
+        try (ExtendedFileHeader{
+            .wp = .disabled,
+            .flash_pins_drive_settings = 0,
+            .chip_id = .esp32_p4,
+            .min_rev = revisions.min,
+            .max_rev = revisions.max,
+            .hash = true,
+        }).write_to(&writer);
+        try std.testing.expectEqualSlices(u8, &expected, bytes[4..11]);
+        var desc: esp_image.AppDesc = .{};
+        set_efuse_block_limits(&desc, .esp32_p4, .{ .min_rev = min_rev, .max_rev = max_rev });
+        try std.testing.expectEqual(@as(u16, 0), desc.min_efuse_blk_rev_full);
+        try std.testing.expectEqual(@as(u16, 199), desc.max_efuse_blk_rev_full);
+    }
+    try std.testing.expectEqual(@as(?u4, 0xf), FlashFreq.header_code(.@"80m", .esp32_p4));
 }
 
 const SegmentInfo = struct {
