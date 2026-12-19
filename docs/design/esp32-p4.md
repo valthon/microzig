@@ -67,6 +67,34 @@ leading zero bytes in the first load segment. Packaging drops that prefix
 so the application descriptor occupies image byte 32 and the mapped
 address agrees with the bootloader's flash MMU alignment.
 
+### Flash segment contract
+
+IDF v5.4, v5.5.1 and v6.1.1 `bootloader_support/src/bootloader_utility.c`,
+`unpack_load_app`, require exactly two mapped segments on shared D/I-window
+chips (P4, C6, H2 and S31). C3 has separate windows and retains only the last
+segment per window. `esp-image` rejects any layout exceeding those mapping
+slots, and rejects fewer than two mappings on shared-window chips.
+The C3/C6 flashless targets explicitly select `ram_only` conversion for the
+ROM loader; that format requires zero flash mappings and preserves their
+existing RAM-only image bytes.
+
+The descriptor and constants form one contiguous mapped segment, with text on
+the next 64-KiB page. Following IDF v6.1.1 `esp_system/ld/ld.flash.sections`
+and v5.5.1 `esp_system/ld/esp32p4/sections.ld.in`, the descriptor output section
+ends at `ALIGN(ALIGNOF(.flash.rodata))`. A fixed 16-byte end alignment leaves
+a gap when constants require 64-byte alignment, producing three mappings in
+section-header conversion. P4 and S31 had this same defect; C6 already used
+the IDF alignment rule. Linker assertions enforce descriptor/rodata adjacency.
+The converter continues to merge only contiguous sections, preserving the
+intentional page gap between rodata and text. Padding segments at address zero
+are not mappings but count toward IDF's 16-segment image limit.
+
+`tools/esp-image` host tests link over-aligned constants with both actual linker
+scripts, reject the original three-mapping ELF, and inspect the corrected
+image's descriptor, constants, text, MMU offsets, checksum and digest, also
+checking P4's program-header mode. These are host/build checks; boot on
+the bench board remains to be verified.
+
 The clock controller qualifies CPLL before it selects it for the first
 time. A failed programming or calibration attempt leaves the CPU on
 XTAL and disables CPLL. A later request must qualify CPLL again.

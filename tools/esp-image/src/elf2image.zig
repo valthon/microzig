@@ -30,6 +30,7 @@ const CLI_Args = struct {
     app_partition_size: ?u32 = null,
     flash_mmu_page_size: ?Flash_MMU_PageSize = null,
     segments: bool = false,
+    ram_only: bool = false,
 
     pub const default: CLI_Args = .{};
 
@@ -46,6 +47,7 @@ const CLI_Args = struct {
         \\--app_partition_size=<u32>                 Maximum packaged app size in bytes
         \\--flash_mmu-page_size=<FlashMMU_PageSize>  Flash MMU page size
         \\--segments                                 Use program headers instead of section headers
+        \\--ram_only                                 ROM-loader image; reject any flash mappings
         \\ESP32-P4 requires --min_rev=0 --max_rev=199 or --min_rev=300 --max_rev=399.
         \\<str>
         \\
@@ -66,7 +68,15 @@ pub fn main(init: std.process.Init) !void {
 
     const elf_path = if (positionals.len > 0) positionals[0] else return error.MissingInputFile;
     const output_path = cli_args.output orelse return error.MissingOutputFile;
-    try convert(io, gpa, .cwd(), cli_args, elf_path, output_path);
+    convert(io, gpa, .cwd(), cli_args, elf_path, output_path) catch |err| {
+        if (err == error.InvalidFlashSegmentLayout) {
+            try stdout.interface.writeAll(if (cli_args.ram_only)
+                "ROM-loader --ram_only images must not contain flash-mapped segments.\n"
+            else
+                "IDF bootloader requires exactly two flash-mapped segments on shared D/I chips, or at most one DROM and one IROM segment on separate-window chips. Keep appdesc and rodata contiguous in the linker script.\n");
+        }
+        return err;
+    };
 }
 
 fn convert(io: std.Io, gpa: std.mem.Allocator, dir: std.Io.Dir, cli_args: CLI_Args, elf_path: []const u8, output_path: []const u8) !void {
@@ -194,6 +204,7 @@ fn convert(io: std.Io, gpa: std.mem.Allocator, dir: std.Io.Dir, cli_args: CLI_Ar
     // merge segments, then pad each to a multiple of 4
     try do_segment_merge(gpa, &flash_segments);
     try do_segment_merge(gpa, &ram_segments);
+    try check_flash_segments(chip, flash_segments.items, cli_args.ram_only);
 
     for (flash_segments.items) |segment| {
         std.log.debug("flash segment at addr 0x{x} of size 0x{x}", .{ segment.addr, segment.size });
@@ -226,7 +237,7 @@ fn convert(io: std.Io, gpa: std.mem.Allocator, dir: std.Io.Dir, cli_args: CLI_Ar
     var segment_data: std.Io.Writer.Allocating = .init(gpa);
     defer segment_data.deinit();
 
-    var segment_count: u8 = 0;
+    var segment_count: usize = 0;
     var checksum: u8 = esp_image.CHECKSUM_XOR_BYTE;
     {
         for (flash_segments.items) |*segment| {
@@ -255,6 +266,9 @@ fn convert(io: std.Io, gpa: std.mem.Allocator, dir: std.Io.Dir, cli_args: CLI_Ar
         }
     }
 
+    // IDF esp_image_format.h / verify_image_header: padding also counts.
+    if (segment_count > 16) return error.TooManyImageSegments;
+
     if (cli_args.app_partition_size) |capacity| {
         const body_size = esp_image.IMAGE_HEADER_LEN + segment_data.written().len;
         const size = image_size(body_size, !cli_args.no_digest);
@@ -273,7 +287,7 @@ fn convert(io: std.Io, gpa: std.mem.Allocator, dir: std.Io.Dir, cli_args: CLI_Ar
     var sha256_hasher = output_file_writer.interface.hashed(Sha256.init(.{}), &output_writer_buf);
 
     const file_header: FileHeader = .{
-        .number_of_segments = segment_count,
+        .number_of_segments = @intCast(segment_count),
         .flash_mode = flash_mode,
         .flash_size = flash_size,
         .flash_speed_code = flash_speed_code,
@@ -317,6 +331,48 @@ fn check_partition_size(size: usize, capacity: u32) error{AppPartitionOverflow}!
     if (size > capacity) return error.AppPartitionOverflow;
 }
 
+/// IDF v5.4, v5.5.1 and v6.1.1 bootloader_utility.c: unpack_load_app.
+/// Shared D/I windows use a two-element mapping array and assert exactly two;
+/// separate windows retain only the last segment in each window.
+fn check_flash_segments(chip: Chip, segments: []const Segment, ram_only: bool) error{InvalidFlashSegmentLayout}!void {
+    if (ram_only) {
+        if (segments.len != 0) return error.InvalidFlashSegmentLayout;
+        return;
+    }
+    if (chip.irom_map_start == chip.drom_map_start) {
+        if (segments.len != 2) return error.InvalidFlashSegmentLayout;
+    } else {
+        var irom: usize = 0;
+        var drom: usize = 0;
+        for (segments) |segment| {
+            if (segment.addr >= chip.irom_map_start and segment.addr < chip.irom_map_end) irom += 1;
+            if (segment.addr >= chip.drom_map_start and segment.addr < chip.drom_map_end) drom += 1;
+        }
+        if (irom > 1 or drom > 1) return error.InvalidFlashSegmentLayout;
+    }
+}
+
+test "IDF mapping slots apply per window, including missing shared mappings" {
+    const gpa = std.testing.allocator;
+    var a = try test_segment(gpa, 0x42000020, "abcd");
+    defer a.deinit(gpa);
+    var b = try test_segment(gpa, 0x42010020, "efgh");
+    defer b.deinit(gpa);
+    var d = try test_segment(gpa, 0x3c000020, "ijkl");
+    defer d.deinit(gpa);
+    for ([_]ChipId{ .esp32_c6, .esp32_h2 }) |id| {
+        try check_flash_segments(chips.get(id).?, &.{ a, b }, false);
+        try std.testing.expectError(error.InvalidFlashSegmentLayout, check_flash_segments(chips.get(id).?, &.{a}, false));
+        try std.testing.expectError(error.InvalidFlashSegmentLayout, check_flash_segments(chips.get(id).?, &.{}, false));
+        try std.testing.expectError(error.InvalidFlashSegmentLayout, check_flash_segments(chips.get(id).?, &.{ a, b, a }, false));
+        try check_flash_segments(chips.get(id).?, &.{}, true);
+        try std.testing.expectError(error.InvalidFlashSegmentLayout, check_flash_segments(chips.get(id).?, &.{ a, b }, true));
+    }
+    try check_flash_segments(chips.get(.esp32_c3).?, &.{ d, a }, false);
+    try std.testing.expectError(error.InvalidFlashSegmentLayout, check_flash_segments(chips.get(.esp32_c3).?, &.{ a, b }, false));
+    try std.testing.expectError(error.InvalidFlashSegmentLayout, check_flash_segments(chips.get(.esp32_c3).?, &.{ d, d }, false));
+}
+
 test "app descriptor hashes the whole ELF including an incomplete writer buffer" {
     try check_program_header_app(.esp32_c6, 0x42000000 + p4_app_offset, 0, null);
 }
@@ -349,19 +405,29 @@ fn check_program_header_app(chip: ChipId, address: u32, prefix: usize, min_rev: 
         .flags = .{ .int = 0 },
         .ehsize = @sizeOf(Ehdr),
         .phentsize = @sizeOf(Phdr),
-        .phnum = 1,
+        .phnum = 2,
         .shentsize = 0,
         .shnum = 0,
         .shstrndx = 0,
     }, .little);
     try writer.writeStruct(Phdr{
         .type = .LOAD,
-        .offset = @sizeOf(Ehdr) + @sizeOf(Phdr),
+        .offset = @sizeOf(Ehdr) + 2 * @sizeOf(Phdr),
         .vaddr = address,
         .paddr = address,
         .filesz = @intCast(prefix + @sizeOf(esp_image.AppDesc)),
         .memsz = @intCast(prefix + @sizeOf(esp_image.AppDesc)),
         .flags = .{ .R = true },
+        .@"align" = 4,
+    }, .little);
+    try writer.writeStruct(Phdr{
+        .type = .LOAD,
+        .offset = elf.len - 4,
+        .vaddr = address + 0x10000,
+        .paddr = address + 0x10000,
+        .filesz = 4,
+        .memsz = 4,
+        .flags = .{ .R = true, .X = true },
         .@"align" = 4,
     }, .little);
     try writer.splatByteAll(0, prefix);
@@ -379,7 +445,7 @@ fn check_program_header_app(chip: ChipId, address: u32, prefix: usize, min_rev: 
         .segments = true,
     }, "app.elf", "app.bin");
 
-    const image = try tmp.dir.readFileAlloc(io, "app.bin", gpa, .limited(1024));
+    const image = try tmp.dir.readFileAlloc(io, "app.bin", gpa, .limited(0x20000));
     defer gpa.free(image);
     try std.testing.expectEqual(@as(u32, @intCast(address + prefix)), std.mem.readInt(u32, image[24..28], .little));
     var reader: std.Io.Reader = .fixed(image[app_offset..]);

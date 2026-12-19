@@ -348,6 +348,10 @@ pub fn init(dep: *std.Build.Dependency) ?Self {
 
     const p4 = make_p4_target(dep, esp_cpu_imports, chip_esp32_s31.hal.?, .v3);
     const p4_v1 = make_p4_target(dep, esp_cpu_imports, chip_esp32_s31.hal.?, .v1);
+    var c3_ram_format = chip_esp32_c3.preferred_binary_format.?;
+    c3_ram_format.esp.ram_only = true;
+    var c6_ram_format = chip_esp32_c6.preferred_binary_format.?;
+    c6_ram_format.esp.ram_only = true;
     const p4_board_options = b.addOptions();
     p4_board_options.addOption(bool, "uart_console", false);
     const p4_board: microzig.Board = .{
@@ -381,6 +385,7 @@ pub fn init(dep: *std.Build.Dependency) ?Self {
                 },
             }),
             .esp32_c3_flashless = chip_esp32_c3.derive(.{
+                .preferred_binary_format = c3_ram_format,
                 .ram_image = true,
                 .linker_script = .{
                     .generate = .memory_regions,
@@ -459,6 +464,7 @@ pub fn init(dep: *std.Build.Dependency) ?Self {
                 },
             }),
             .esp32_c6_flashless = chip_esp32_c6.derive(.{
+                .preferred_binary_format = c6_ram_format,
                 .ram_image = true,
                 .linker_script = .{
                     .generate = .memory_regions,
