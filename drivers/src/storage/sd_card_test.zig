@@ -14,576 +14,593 @@ const out_of_range = 1 << 31;
 const general_error = 1 << 19;
 const voltage = 0x00ff_8000;
 
-const Sim = struct {
-    pub const max_blocks = 511;
-    pub const EnableError = sd.Error;
-    const Completion = enum { data_end, block_crc, dma };
-    const State = enum(u4) { idle, ready, ident, stby, tran, data, rcv, prg, ina = 9 };
-    const CommandFault = struct {
-        index: u6,
-        status: sd.CommandStatus,
-        left: usize = 1,
-        takes_effect: bool = false,
-    };
-    const DataFault = struct {
-        index: u6,
-        fault: ?sd.DataStatus.Fault,
-        left: usize = 1,
-        state: ?State = null,
-        argument: ?u32 = null,
-        simultaneous: bool = false,
-        remove: bool = false,
-    };
-    // app records whether CMD55 prefixed the command, including regular fallbacks.
-    const LoggedCommand = struct { index: u6, arg: u32, app: bool };
-
-    us: u64 = 0,
-    enabled: bool = false,
-    /// Memory the simulated DMA cannot reach, such as flash.
-    no_dma: ?[]const u8 = null,
-    route_changed: bool = false,
-    clock_rejected: bool = false,
-    removed: bool = false,
-    card_detect: bool = false,
-    powered_up: bool = false,
-    clocks_after_reset: bool = false,
-    clocks_after_switch: bool = false,
-    hz: u32 = 0,
-    host_width: sd.BusWidth = .one_bit,
-    card_width: sd.BusWidth = .one_bit,
-
-    state: State = .idle,
-    supports_cmd8: bool = true,
-    echo: u32 = 0x1aa,
-    high_capacity: bool = true,
-    ocr_crc_flag: bool = true,
-    ocr_voltage: u32 = voltage,
-    busy_ocr: usize = 0,
-    ocr_polls: usize = 0,
-    first_ocr_us: ?u64 = null,
-    last_ocr_us: u64 = 0,
-    app: bool = false,
-    app_supported: bool = true,
-    csd_version: u2 = 1,
-    csd_size: u22 = 0,
-    csd_v1_mult: u3 = 3,
-    csd_v1_read_len: u4 = 9,
-    csd_read: bool = false,
-    block_len: u32 = 0,
-    supports_wide: bool = true,
-    switch_class: bool = true,
-    supports_fast: bool = true,
-    switch_query_selection: u4 = 1,
-    switch_selection: u4 = 1,
-    select_busy_samples: usize = 0,
-    select_busy_left: usize = 0,
-    dat0_samples: usize = 0,
-    busy_statuses: usize = 2,
-    not_ready_statuses: usize = 1,
-    busy_left: usize = 0,
-    busy_at_reset: usize = 0,
-    not_ready_left: usize = 0,
-    early_status_error: u32 = 0,
-    sticky_error: u32 = 0,
-    illegal_count: usize = 0,
-
-    command_fault: ?CommandFault = null,
-    data_fault: ?DataFault = null,
-    finish_faults: u8 = 0,
-    last_completion: Completion = .dma,
-    transfer_status_error: u32 = 0,
-    stop_status_error: u32 = 0,
-    report_read_ahead: bool = false,
-    read_ahead_at_status: bool = false,
-
-    response: ?sd.CommandStatus = null,
-    active_command: sd.Command = undefined,
-    response_index: u6 = 0,
-    wrong_index_for: ?u6 = null,
-    command_samples: usize = 0,
-    data: ?sd.Data = null,
-    data_index: ?u6 = null,
-    data_samples: usize = 0,
-    last_data_samples: usize = 0,
-    pending_write: ?u6 = null,
-    first_block: u64 = 0,
-    switch_argument: u32 = 0,
-    data_len: usize = 0,
-    media: [4][block_size]u8 = @splat(@splat(0)),
-
-    commands: [2048]LoggedCommand = undefined,
-    command_count: usize = 0,
-    data_budget: u64 = 0,
-    enable_count: usize = 0,
-    trailing_clocks: usize = 0,
-
-    pub fn now_us(self: *Sim) u64 {
-        return self.us;
-    }
-
-    pub fn enable(self: *Sim, max_hz: u32) EnableError!void {
-        std.debug.assert(!self.enabled);
-        std.debug.assert(max_hz >= 100_000 and max_hz <= 400_000);
-        if (self.clock_rejected) return error.UnsupportedClock;
-        self.enabled = true;
-        self.enable_count += 1;
-        self.powered_up = false;
-        self.route_changed = false;
-        self.hz = max_hz;
-        self.host_width = .one_bit;
-    }
-
-    pub fn disable(self: *Sim) void {
-        std.debug.assert(self.data == null and self.response == null);
-        if (!self.enabled) return;
-        self.advance_clocks(8);
-        self.trailing_clocks += 8;
-        self.enabled = false;
-    }
-
-    fn advance_clocks(self: *Sim, clocks: u16) void {
-        self.us += std.math.divCeil(u64, @as(u64, clocks) * 1_000_000, self.hz) catch unreachable;
-    }
-
-    pub fn idle_clocks(self: *Sim, delay_us: u32, clocks: u16, hook: ?sd.Poll) sd.Error!void {
-        std.debug.assert(self.enabled and self.data == null and self.response == null);
-        sd.Poll.run(hook);
-        try self.check_route();
-        self.us += delay_us;
-        self.advance_clocks(clocks);
-        if (!self.powered_up) {
-            std.debug.assert(delay_us >= 1000 and clocks >= 74);
-            self.powered_up = true;
-        } else if (self.state == .idle) {
-            self.clocks_after_reset = clocks >= 8;
-        } else if (self.state == .tran) {
-            self.clocks_after_switch = clocks >= 8;
-        }
-    }
-
-    pub fn set_clock(self: *Sim, max_hz: u32) sd.Error!void {
-        std.debug.assert(self.data == null and self.response == null and self.state == .tran);
-        try self.check_route();
-        if (max_hz > 25_000_000) std.debug.assert(self.clocks_after_switch and max_hz <= 50_000_000);
-        self.hz = max_hz;
-    }
-
-    pub fn set_bus_width(self: *Sim, width: sd.BusWidth) sd.Error!void {
-        std.debug.assert(self.data == null and self.response == null and self.card_width == width);
-        try self.check_route();
-        self.host_width = width;
-    }
-
-    fn check_route(self: *Sim) sd.Error!void {
-        if (self.route_changed) return error.PinRouteChanged;
-        if (self.removed and self.card_detect) return error.CardRemoved;
-    }
-
-    pub fn start_command(self: *Sim, command: sd.Command) sd.Error!void {
-        std.debug.assert(self.enabled and self.powered_up and self.response == null);
-        try self.check_route();
-        const is_app = self.app and command.index != 55;
-        self.app = false;
-        self.commands[self.command_count] = .{ .index = command.index, .arg = command.argument, .app = is_app };
-        self.command_count += 1;
-        self.command_samples = 0;
-        self.active_command = command;
-        self.response_index = switch (command.response) {
-            .r2, .r3 => 63,
-            else => command.index,
+fn SimHost(comptime alignment: comptime_int) type {
+    return struct {
+        const Self = @This();
+        pub const dma_alignment = alignment;
+        pub const max_blocks = 511;
+        pub const EnableError = sd.Error;
+        const Completion = enum { data_end, block_crc, dma };
+        const State = enum(u4) { idle, ready, ident, stby, tran, data, rcv, prg, ina = 9 };
+        const CommandFault = struct {
+            index: u6,
+            status: sd.CommandStatus,
+            left: usize = 1,
+            takes_effect: bool = false,
         };
-        if (self.wrong_index_for == command.index) {
-            self.wrong_index_for = null;
-            self.response_index = command.index ^ 1;
+        const DataFault = struct {
+            index: u6,
+            fault: ?sd.DataStatus.Fault,
+            left: usize = 1,
+            state: ?State = null,
+            argument: ?u32 = null,
+            simultaneous: bool = false,
+            remove: bool = false,
+        };
+        // app records whether CMD55 prefixed the command, including regular fallbacks.
+        const LoggedCommand = struct { index: u6, arg: u32, app: bool };
+
+        us: u64 = 0,
+        enabled: bool = false,
+        /// Memory the simulated DMA cannot reach, such as flash.
+        no_dma: ?[]const u8 = null,
+        route_changed: bool = false,
+        clock_rejected: bool = false,
+        removed: bool = false,
+        card_detect: bool = false,
+        powered_up: bool = false,
+        clocks_after_reset: bool = false,
+        clocks_after_switch: bool = false,
+        hz: u32 = 0,
+        host_width: sd.BusWidth = .one_bit,
+        card_width: sd.BusWidth = .one_bit,
+
+        state: State = .idle,
+        supports_cmd8: bool = true,
+        echo: u32 = 0x1aa,
+        high_capacity: bool = true,
+        ocr_crc_flag: bool = true,
+        ocr_voltage: u32 = voltage,
+        busy_ocr: usize = 0,
+        ocr_polls: usize = 0,
+        first_ocr_us: ?u64 = null,
+        last_ocr_us: u64 = 0,
+        app: bool = false,
+        app_supported: bool = true,
+        csd_version: u2 = 1,
+        csd_size: u22 = 0,
+        csd_v1_mult: u3 = 3,
+        csd_v1_read_len: u4 = 9,
+        csd_read: bool = false,
+        block_len: u32 = 0,
+        supports_wide: bool = true,
+        switch_class: bool = true,
+        supports_fast: bool = true,
+        switch_query_selection: u4 = 1,
+        switch_selection: u4 = 1,
+        select_busy_samples: usize = 0,
+        select_busy_left: usize = 0,
+        dat0_samples: usize = 0,
+        busy_statuses: usize = 2,
+        not_ready_statuses: usize = 1,
+        busy_left: usize = 0,
+        busy_at_reset: usize = 0,
+        not_ready_left: usize = 0,
+        early_status_error: u32 = 0,
+        sticky_error: u32 = 0,
+        illegal_count: usize = 0,
+
+        command_fault: ?CommandFault = null,
+        data_fault: ?DataFault = null,
+        finish_faults: u8 = 0,
+        last_completion: Completion = .dma,
+        transfer_status_error: u32 = 0,
+        stop_status_error: u32 = 0,
+        report_read_ahead: bool = false,
+        read_ahead_at_status: bool = false,
+
+        response: ?sd.CommandStatus = null,
+        active_command: sd.Command = undefined,
+        response_index: u6 = 0,
+        wrong_index_for: ?u6 = null,
+        command_samples: usize = 0,
+        data: ?sd.Data = null,
+        data_index: ?u6 = null,
+        data_samples: usize = 0,
+        last_data_samples: usize = 0,
+        write_starts: usize = 0,
+        stop_wait_turns: usize = 0,
+        waiting_to_stop: bool = false,
+        first_block: u64 = 0,
+        switch_argument: u32 = 0,
+        data_len: usize = 0,
+        media: [4][block_size]u8 = @splat(@splat(0)),
+
+        commands: [2048]LoggedCommand = undefined,
+        command_count: usize = 0,
+        data_budget: u64 = 0,
+        enable_count: usize = 0,
+        trailing_clocks: usize = 0,
+
+        pub fn now_us(self: *Self) u64 {
+            return self.us;
         }
 
-        if (self.removed and command.index != 0) {
-            self.response = .timeout;
-            return;
+        pub fn enable(self: *Self, max_hz: u32) EnableError!void {
+            std.debug.assert(!self.enabled);
+            std.debug.assert(max_hz >= 100_000 and max_hz <= 400_000);
+            if (self.clock_rejected) return error.UnsupportedClock;
+            self.enabled = true;
+            self.enable_count += 1;
+            self.powered_up = false;
+            self.route_changed = false;
+            self.hz = max_hz;
+            self.host_width = .one_bit;
         }
-        if (self.command_fault) |*fault| {
-            if (fault.left != 0 and fault.index == command.index) {
-                fault.left -= 1;
-                if (fault.takes_effect) _ = self.respond(command, is_app);
-                self.response = fault.status;
-                return;
+
+        pub fn disable(self: *Self) void {
+            std.debug.assert(self.data == null and self.response == null);
+            if (!self.enabled) return;
+            self.advance_clocks(8);
+            self.trailing_clocks += 8;
+            self.enabled = false;
+        }
+
+        fn advance_clocks(self: *Self, clocks: u16) void {
+            self.us += std.math.divCeil(u64, @as(u64, clocks) * 1_000_000, self.hz) catch unreachable;
+        }
+
+        pub fn idle_clocks(self: *Self, delay_us: u32, clocks: u16, hook: ?sd.Poll) sd.Error!void {
+            std.debug.assert(self.enabled and self.data == null and self.response == null);
+            sd.Poll.run(hook);
+            try self.check_route();
+            self.us += delay_us;
+            self.advance_clocks(clocks);
+            if (!self.powered_up) {
+                std.debug.assert(delay_us >= 1000 and clocks >= 74);
+                self.powered_up = true;
+            } else if (self.state == .idle) {
+                self.clocks_after_reset = clocks >= 8;
+            } else if (self.state == .tran) {
+                self.clocks_after_switch = clocks >= 8;
             }
         }
-        self.response = self.respond(command, is_app);
-    }
 
-    pub fn command_status(self: *Sim) sd.Error!sd.CommandStatus {
-        try self.check_route();
-        self.us += 1000;
-        self.command_samples += 1;
-        // Give the hook a turn before and during each wait.
-        if (self.command_samples == 1) return .pending;
-        const status = self.response.?;
-        if (status == .response) try self.active_command.validate_response_index(self.response_index);
-        return status;
-    }
-
-    pub fn stop_command(self: *Sim) void {
-        std.debug.assert(self.response != null);
-        self.response = null;
-    }
-
-    pub fn dat0_high(self: *Sim) sd.Error!bool {
-        std.debug.assert(self.enabled and self.response == null and self.data == null);
-        try self.check_route();
-        self.us += 1000;
-        self.dat0_samples += 1;
-        if (self.select_busy_left != 0) {
-            self.select_busy_left -= 1;
-            return false;
+        pub fn set_clock(self: *Self, max_hz: u32) sd.Error!void {
+            std.debug.assert(self.data == null and self.response == null and self.state == .tran);
+            try self.check_route();
+            if (max_hz > 25_000_000) std.debug.assert(self.clocks_after_switch and max_hz <= 50_000_000);
+            self.hz = max_hz;
         }
-        if (self.state == .prg) {
-            self.advance_programming();
-            return false;
+
+        pub fn set_bus_width(self: *Self, width: sd.BusWidth) sd.Error!void {
+            std.debug.assert(self.data == null and self.response == null and self.card_width == width);
+            try self.check_route();
+            self.host_width = width;
         }
-        return true;
-    }
 
-    fn advance_programming(self: *Sim) void {
-        if (self.busy_left == 0) return;
-        self.busy_left -= 1;
-        if (self.busy_left == 0) self.state = .tran;
-    }
+        fn check_route(self: *Self) sd.Error!void {
+            if (self.route_changed) return error.PinRouteChanged;
+            if (self.removed and self.card_detect) return error.CardRemoved;
+        }
 
-    fn illegal(self: *Sim) sd.CommandStatus {
-        self.illegal_count += 1;
-        self.sticky_error |= illegal_command;
-        return .timeout;
-    }
+        pub fn start_command(self: *Self, command: sd.Command) sd.Error!void {
+            std.debug.assert(self.enabled and self.powered_up and self.response == null);
+            try self.check_route();
+            const is_app = self.app and command.index != 55;
+            self.app = false;
+            self.commands[self.command_count] = .{ .index = command.index, .arg = command.argument, .app = is_app };
+            self.command_count += 1;
+            if (command.index == 24 or command.index == 25) {
+                std.debug.assert(self.data.? == .write and self.data_len == block_size);
+                std.debug.assert(self.data_index == null);
+            }
+            self.command_samples = 0;
+            self.active_command = command;
+            self.response_index = switch (command.response) {
+                .r2, .r3 => 63,
+                else => command.index,
+            };
+            if (self.wrong_index_for == command.index) {
+                self.wrong_index_for = null;
+                self.response_index = command.index ^ 1;
+            }
 
-    fn r1(self: *Sim, extra: u32) sd.CommandStatus {
-        const ready: u32 = if (self.state == .tran and self.not_ready_left == 0) 1 << 8 else 0;
-        const result = extra | self.sticky_error | (@as(u32, @backingInt(self.state)) << 9) | ready;
-        self.sticky_error = 0;
-        return .{ .response = result };
-    }
-
-    fn respond(self: *Sim, cmd: sd.Command, is_app: bool) sd.CommandStatus {
-        const arg = cmd.argument;
-        if (self.state == .ina) return if (cmd.response == .none) .{ .response = 0 } else self.illegal();
-        if (self.select_busy_left != 0 and cmd.index != 0 and cmd.index != 13) return self.illegal();
-        if (is_app) switch (cmd.index) {
-            41 => {
-                if (self.state != .idle or arg & voltage == 0 or cmd.response != .r3) return self.illegal();
-                if ((arg & (1 << 30) != 0) != self.supports_cmd8) return self.illegal();
-                if (self.first_ocr_us == null) self.first_ocr_us = self.us;
-                self.last_ocr_us = self.us;
-                self.ocr_polls += 1;
-                const compatible = self.ocr_voltage & arg & voltage != 0;
-                const ready = compatible and self.ocr_polls > self.busy_ocr;
-                if (!compatible) self.state = .ina else if (ready) self.state = .ready;
-                const ocr = self.ocr_voltage |
-                    (if (ready) @as(u32, 1 << 31) else 0) |
-                    (if (self.high_capacity) @as(u32, 1 << 30) else 0);
-                return if (self.ocr_crc_flag) .{ .crc_fail = ocr } else .{ .response = ocr };
-            },
-            51 => {
-                if (self.state != .tran or arg != 0 or cmd.response != .r1) return self.illegal();
-                const status = self.r1(1 << 5);
-                self.begin_read(cmd.index, 8);
-                return status;
-            },
-            6 => {
-                if (self.state != .tran or arg != 2 or !self.supports_wide or cmd.response != .r1)
-                    return self.illegal();
-                const status = self.r1(1 << 5);
-                self.card_width = .four_bit;
-                return status;
-            },
-            // The simulator has no implementation of these defined ACMDs.
-            13, 18, 22, 23, 25, 26, 38, 42, 43...49 => return self.illegal(),
-            // An undefined ACMD is interpreted as a regular command (SD §4.3.9.1).
-            else => {},
-        };
-        switch (cmd.index) {
-            0 => {
-                if (arg != 0 or cmd.response != .none) return self.illegal();
-                self.state = .idle;
-                self.csd_read = false;
-                self.block_len = if (self.high_capacity) block_size else 0;
-                self.card_width = .one_bit;
-                self.clocks_after_reset = false;
-                self.clocks_after_switch = false;
-                self.ocr_polls = 0;
-                self.first_ocr_us = null;
-                self.busy_at_reset = self.busy_left;
-                self.busy_left = 0;
-                self.select_busy_left = 0;
-                self.not_ready_left = 0;
-                self.sticky_error = 0;
-                return .{ .response = 0 };
-            },
-            8 => {
-                if (self.state != .idle or !self.clocks_after_reset or arg != 0x1aa or cmd.response != .r7)
-                    return self.illegal();
-                if (!self.supports_cmd8) return self.illegal();
-                return .{ .response = self.echo };
-            },
-            55 => {
-                if (!self.clocks_after_reset or cmd.response != .r1 or
-                    !((self.state == .idle and arg == 0) or
-                        (arg == rca and @backingInt(self.state) >= @backingInt(State.stby))))
-                    return self.illegal();
-                self.app = self.app_supported;
-                return self.r1(if (self.app) 1 << 5 else 0);
-            },
-            2 => {
-                if (self.state != .ready or arg != 0 or cmd.response != .r2) return self.illegal();
-                self.state = .ident;
-                return .{ .response = 0xaabb_ccdd_eeff_1122_3344_5566_7788_9900 };
-            },
-            3 => {
-                if (self.state != .ident or arg != 0 or cmd.response != .r6) return self.illegal();
-                self.state = .stby;
-                return .{ .response = rca };
-            },
-            9 => {
-                if (self.state != .stby or arg != rca or cmd.response != .r2) return self.illegal();
-                self.csd_read = true;
-                const size = if (self.csd_version == 0)
-                    (@as(u128, self.csd_size) << 62) | (@as(u128, self.csd_v1_mult) << 47) |
-                        (@as(u128, self.csd_v1_read_len) << 80)
-                else
-                    @as(u128, self.csd_size) << 48;
-                return .{ .response = (@as(u128, self.csd_version) << 126) | size |
-                    (@as(u128, @intFromBool(self.switch_class)) << 94) };
-            },
-            7 => {
-                if (self.state != .stby or arg != rca or !self.csd_read or cmd.response != .r1b)
-                    return self.illegal();
-                const status = self.r1(0);
-                self.state = .tran;
-                self.select_busy_left = self.select_busy_samples;
-                return status;
-            },
-            16 => {
-                if (self.state != .tran or self.high_capacity or arg != block_size or cmd.response != .r1)
-                    return self.illegal();
-                self.block_len = arg;
-                return self.r1(0);
-            },
-            6 => {
-                if (self.state != .tran or !self.switch_class or cmd.response != .r1 or
-                    (arg != 0x00ff_fff1 and arg != 0x80ff_fff1)) return self.illegal();
-                const status = self.r1(0);
-                self.switch_argument = arg;
-                self.begin_read(cmd.index, 64);
-                return status;
-            },
-            17, 18, 24, 25 => {
-                if (self.state != .tran or self.not_ready_left != 0 or self.block_len != block_size or
-                    cmd.response != .r1) return self.illegal();
-                if (!self.high_capacity and arg % block_size != 0) return self.r1(1 << 30);
-                self.first_block = if (self.high_capacity) arg else arg / block_size;
-                if (self.first_block >= self.num_blocks()) return self.r1(out_of_range);
-                const transfer_error = self.transfer_status_error;
-                self.transfer_status_error = 0;
-                const status = self.r1(transfer_error);
-                if (transfer_error & ~(previous_crc_error | illegal_command) != 0) return status;
-                if (cmd.index == 17 or cmd.index == 18) {
-                    self.begin_read(cmd.index, block_size);
-                } else {
-                    std.debug.assert(self.data == null);
-                    self.pending_write = cmd.index;
-                    self.state = .rcv;
+            if (self.removed and command.index != 0) {
+                self.response = .timeout;
+                return;
+            }
+            if (self.command_fault) |*fault| {
+                if (fault.left != 0 and fault.index == command.index) {
+                    fault.left -= 1;
+                    if (fault.takes_effect) _ = self.respond(command, is_app);
+                    self.response = fault.status;
+                    return;
                 }
-                return status;
-            },
-            12 => {
-                std.debug.assert(self.data == null);
-                if ((self.state != .data and self.state != .rcv) or arg != 0 or cmd.response != .r1b)
-                    return self.illegal();
-                const status = self.r1(self.stop_status_error);
-                self.stop_status_error = 0;
-                if (self.state == .rcv) self.begin_programming() else self.state = .tran;
-                return status;
-            },
-            13 => {
-                std.debug.assert(self.data == null);
-                if (arg != rca or cmd.response != .r1 or @backingInt(self.state) < @backingInt(State.stby))
-                    return self.illegal();
-                const status = self.r1(self.early_status_error);
-                self.early_status_error = 0;
-                if (self.state == .prg and self.busy_left != 0) {
-                    self.advance_programming();
-                } else if (self.state == .tran and self.not_ready_left != 0) {
-                    self.not_ready_left -= 1;
-                }
-                return status;
-            },
-            else => return self.illegal(),
+            }
+            self.response = self.respond(command, is_app);
         }
-    }
 
-    pub fn dma_capable(self: *const Sim, bytes: []const u8) bool {
-        const region = self.no_dma orelse return true;
-        const start = @intFromPtr(bytes.ptr);
-        const end = start + bytes.len;
-        return end <= @intFromPtr(region.ptr) or start >= @intFromPtr(region.ptr) + region.len;
-    }
-
-    pub fn start_data(self: *Sim, data: sd.Data, len: u16, budget: u64) sd.Error!void {
-        std.debug.assert(self.enabled and self.response == null and self.data == null);
-        try self.check_route();
-        std.debug.assert(self.host_width == self.card_width);
-        const span: []const u8 = switch (data) {
-            .read => |buf| buf,
-            .write => |buf| buf,
-        };
-        std.debug.assert(self.dma_capable(span));
-        const bytes = span.len;
-        std.debug.assert(bytes > 0 and bytes % len == 0 and bytes / len <= max_blocks);
-        self.data = data;
-        self.data_len = len;
-        self.data_samples = 0;
-        self.data_budget = budget;
-        if (data == .write) {
-            std.debug.assert(self.state == .rcv and self.command_samples >= 2);
-            self.data_index = self.pending_write.?;
+        pub fn command_status(self: *Self) sd.Error!sd.CommandStatus {
+            try self.check_route();
+            self.us += 1000;
+            self.command_samples += 1;
+            // Give the hook a turn before and during each wait.
+            if (self.command_samples == 1) return .pending;
+            const status = self.response.?;
+            if (status == .response) try self.active_command.validate_response_index(self.response_index);
+            if (self.data != null and self.data.? == .write and self.data_index == null and
+                (status == .response or status == .crc_fail))
+            {
+                self.data_index = self.active_command.index;
+                self.write_starts += 1;
+            }
+            return status;
         }
-    }
 
-    fn begin_read(self: *Sim, index: u6, len: u16) void {
-        std.debug.assert(self.data.? == .read and self.data_len == len);
-        self.data_index = index;
-        self.state = .data;
-    }
+        pub fn stop_command(self: *Self) void {
+            std.debug.assert(self.response != null);
+            self.response = null;
+        }
 
-    fn begin_programming(self: *Sim) void {
-        self.busy_left = self.busy_statuses;
-        self.not_ready_left = self.not_ready_statuses;
-        self.state = if (self.busy_left == 0) .tran else .prg;
-    }
+        pub fn dat0_high(self: *Self) sd.Error!bool {
+            std.debug.assert(self.enabled and self.response == null and self.data == null);
+            try self.check_route();
+            self.us += 1000;
+            self.dat0_samples += 1;
+            if (self.select_busy_left != 0) {
+                self.select_busy_left -= 1;
+                return false;
+            }
+            if (self.state == .prg) {
+                self.advance_programming();
+                return false;
+            }
+            return true;
+        }
 
-    fn num_blocks(self: *Sim) u64 {
-        const units = @as(u64, self.csd_size) + 1;
-        if (self.high_capacity) return units * 1024;
-        return (units << (@as(u6, self.csd_v1_mult) + self.csd_v1_read_len + 2)) / block_size;
-    }
+        fn advance_programming(self: *Self) void {
+            if (self.busy_left == 0) return;
+            self.busy_left -= 1;
+            if (self.busy_left == 0) self.state = .tran;
+        }
 
-    fn complete_data(self: *Sim, index: u6) void {
-        switch (self.data.?) {
-            .read => |buf| switch (index) {
+        fn illegal(self: *Self) sd.CommandStatus {
+            self.illegal_count += 1;
+            self.sticky_error |= illegal_command;
+            return .timeout;
+        }
+
+        fn r1(self: *Self, extra: u32) sd.CommandStatus {
+            const ready: u32 = if (self.state == .tran and self.not_ready_left == 0) 1 << 8 else 0;
+            const result = extra | self.sticky_error | (@as(u32, @backingInt(self.state)) << 9) | ready;
+            self.sticky_error = 0;
+            return .{ .response = result };
+        }
+
+        fn respond(self: *Self, cmd: sd.Command, is_app: bool) sd.CommandStatus {
+            const arg = cmd.argument;
+            if (self.state == .ina) return if (cmd.response == .none) .{ .response = 0 } else self.illegal();
+            if (self.select_busy_left != 0 and cmd.index != 0 and cmd.index != 13) return self.illegal();
+            if (is_app) switch (cmd.index) {
+                41 => {
+                    if (self.state != .idle or arg & voltage == 0 or cmd.response != .r3) return self.illegal();
+                    if ((arg & (1 << 30) != 0) != self.supports_cmd8) return self.illegal();
+                    if (self.first_ocr_us == null) self.first_ocr_us = self.us;
+                    self.last_ocr_us = self.us;
+                    self.ocr_polls += 1;
+                    const compatible = self.ocr_voltage & arg & voltage != 0;
+                    const ready = compatible and self.ocr_polls > self.busy_ocr;
+                    if (!compatible) self.state = .ina else if (ready) self.state = .ready;
+                    const ocr = self.ocr_voltage |
+                        (if (ready) @as(u32, 1 << 31) else 0) |
+                        (if (self.high_capacity) @as(u32, 1 << 30) else 0);
+                    return if (self.ocr_crc_flag) .{ .crc_fail = ocr } else .{ .response = ocr };
+                },
                 51 => {
-                    @memset(buf, 0);
-                    buf[1] = if (self.supports_wide) 5 else 1;
-                    self.state = .tran;
+                    if (self.state != .tran or arg != 0 or cmd.response != .r1) return self.illegal();
+                    const status = self.r1(1 << 5);
+                    self.begin_read(cmd.index, 8);
+                    return status;
                 },
                 6 => {
-                    @memset(buf, 0);
-                    buf[13] = if (self.supports_fast) 3 else 1;
-                    buf[16] = if (self.switch_argument & 0x8000_0000 == 0)
-                        self.switch_query_selection
-                    else
-                        self.switch_selection;
-                    self.state = .tran;
+                    if (self.state != .tran or arg != 2 or !self.supports_wide or cmd.response != .r1)
+                        return self.illegal();
+                    const status = self.r1(1 << 5);
+                    self.card_width = .four_bit;
+                    return status;
                 },
-                17, 18 => {
+                // The simulator has no implementation of these defined ACMDs.
+                13, 18, 22, 23, 25, 26, 38, 42, 43...49 => return self.illegal(),
+                // An undefined ACMD is interpreted as a regular command (SD §4.3.9.1).
+                else => {},
+            };
+            switch (cmd.index) {
+                0 => {
+                    if (arg != 0 or cmd.response != .none) return self.illegal();
+                    self.state = .idle;
+                    self.csd_read = false;
+                    self.block_len = if (self.high_capacity) block_size else 0;
+                    self.card_width = .one_bit;
+                    self.clocks_after_reset = false;
+                    self.clocks_after_switch = false;
+                    self.ocr_polls = 0;
+                    self.first_ocr_us = null;
+                    self.busy_at_reset = self.busy_left;
+                    self.busy_left = 0;
+                    self.select_busy_left = 0;
+                    self.not_ready_left = 0;
+                    self.sticky_error = 0;
+                    return .{ .response = 0 };
+                },
+                8 => {
+                    if (self.state != .idle or !self.clocks_after_reset or arg != 0x1aa or cmd.response != .r7)
+                        return self.illegal();
+                    if (!self.supports_cmd8) return self.illegal();
+                    return .{ .response = self.echo };
+                },
+                55 => {
+                    if (!self.clocks_after_reset or cmd.response != .r1 or
+                        !((self.state == .idle and arg == 0) or
+                            (arg == rca and @backingInt(self.state) >= @backingInt(State.stby))))
+                        return self.illegal();
+                    self.app = self.app_supported;
+                    return self.r1(if (self.app) 1 << 5 else 0);
+                },
+                2 => {
+                    if (self.state != .ready or arg != 0 or cmd.response != .r2) return self.illegal();
+                    self.state = .ident;
+                    return .{ .response = 0xaabb_ccdd_eeff_1122_3344_5566_7788_9900 };
+                },
+                3 => {
+                    if (self.state != .ident or arg != 0 or cmd.response != .r6) return self.illegal();
+                    self.state = .stby;
+                    return .{ .response = rca };
+                },
+                9 => {
+                    if (self.state != .stby or arg != rca or cmd.response != .r2) return self.illegal();
+                    self.csd_read = true;
+                    const size = if (self.csd_version == 0)
+                        (@as(u128, self.csd_size) << 62) | (@as(u128, self.csd_v1_mult) << 47) |
+                            (@as(u128, self.csd_v1_read_len) << 80)
+                    else
+                        @as(u128, self.csd_size) << 48;
+                    return .{ .response = (@as(u128, self.csd_version) << 126) | size |
+                        (@as(u128, @intFromBool(self.switch_class)) << 94) };
+                },
+                7 => {
+                    if (self.state != .stby or arg != rca or !self.csd_read or cmd.response != .r1b)
+                        return self.illegal();
+                    const status = self.r1(0);
+                    self.state = .tran;
+                    self.select_busy_left = self.select_busy_samples;
+                    return status;
+                },
+                16 => {
+                    if (self.state != .tran or self.high_capacity or arg != block_size or cmd.response != .r1)
+                        return self.illegal();
+                    self.block_len = arg;
+                    return self.r1(0);
+                },
+                6 => {
+                    if (self.state != .tran or !self.switch_class or cmd.response != .r1 or
+                        (arg != 0x00ff_fff1 and arg != 0x80ff_fff1)) return self.illegal();
+                    const status = self.r1(0);
+                    self.switch_argument = arg;
+                    self.begin_read(cmd.index, 64);
+                    return status;
+                },
+                17, 18, 24, 25 => {
+                    if (self.state != .tran or self.not_ready_left != 0 or self.block_len != block_size or
+                        cmd.response != .r1) return self.illegal();
+                    if (!self.high_capacity and arg % block_size != 0) return self.r1(1 << 30);
+                    self.first_block = if (self.high_capacity) arg else arg / block_size;
+                    if (self.first_block >= self.num_blocks()) return self.r1(out_of_range);
+                    const transfer_error = self.transfer_status_error;
+                    self.transfer_status_error = 0;
+                    const status = self.r1(transfer_error);
+                    if (transfer_error & ~(previous_crc_error | illegal_command) != 0) return status;
+                    if (cmd.index == 17 or cmd.index == 18) {
+                        self.begin_read(cmd.index, block_size);
+                    } else {
+                        self.state = .rcv;
+                    }
+                    return status;
+                },
+                12 => {
+                    std.debug.assert(self.data == null);
+                    if ((self.state != .data and self.state != .rcv) or arg != 0 or cmd.response != .r1b)
+                        return self.illegal();
+                    const status = self.r1(self.stop_status_error);
+                    self.stop_status_error = 0;
+                    if (self.state == .rcv) self.begin_programming() else self.state = .tran;
+                    return status;
+                },
+                13 => {
+                    std.debug.assert(self.data == null);
+                    if (arg != rca or cmd.response != .r1 or @backingInt(self.state) < @backingInt(State.stby))
+                        return self.illegal();
+                    const status = self.r1(self.early_status_error);
+                    self.early_status_error = 0;
+                    if (self.state == .prg and self.busy_left != 0) {
+                        self.advance_programming();
+                    } else if (self.state == .tran and self.not_ready_left != 0) {
+                        self.not_ready_left -= 1;
+                    }
+                    return status;
+                },
+                else => return self.illegal(),
+            }
+        }
+
+        pub fn dma_capable(self: *const Self, bytes: []const u8) bool {
+            const region = self.no_dma orelse return true;
+            const start = @intFromPtr(bytes.ptr);
+            const end = start + bytes.len;
+            return end <= @intFromPtr(region.ptr) or start >= @intFromPtr(region.ptr) + region.len;
+        }
+
+        pub fn start_data(self: *Self, data: sd.Data, len: u16, budget: u64) sd.Error!void {
+            std.debug.assert(self.enabled and self.response == null and self.data == null);
+            try self.check_route();
+            std.debug.assert(self.host_width == self.card_width);
+            const span: []const u8 = switch (data) {
+                .read => |buf| buf,
+                .write => |buf| buf,
+            };
+            std.debug.assert(@intFromPtr(span.ptr) % dma_alignment == 0 and self.dma_capable(span));
+            const bytes = span.len;
+            std.debug.assert(bytes > 0 and bytes % len == 0 and bytes / len <= max_blocks);
+            self.data = data;
+            self.data_len = len;
+            self.data_samples = 0;
+            self.data_budget = budget;
+        }
+
+        fn begin_read(self: *Self, index: u6, len: u16) void {
+            std.debug.assert(self.data.? == .read and self.data_len == len);
+            self.data_index = index;
+            self.state = .data;
+        }
+
+        fn begin_programming(self: *Self) void {
+            self.busy_left = self.busy_statuses;
+            self.not_ready_left = self.not_ready_statuses;
+            self.state = if (self.busy_left == 0) .tran else .prg;
+        }
+
+        fn num_blocks(self: *Self) u64 {
+            const units = @as(u64, self.csd_size) + 1;
+            if (self.high_capacity) return units * 1024;
+            return (units << (@as(u6, self.csd_v1_mult) + self.csd_v1_read_len + 2)) / block_size;
+        }
+
+        fn complete_data(self: *Self, index: u6) void {
+            switch (self.data.?) {
+                .read => |buf| switch (index) {
+                    51 => {
+                        @memset(buf, 0);
+                        buf[1] = if (self.supports_wide) 5 else 1;
+                        self.state = .tran;
+                    },
+                    6 => {
+                        @memset(buf, 0);
+                        buf[13] = if (self.supports_fast) 3 else 1;
+                        buf[16] = if (self.switch_argument & 0x8000_0000 == 0)
+                            self.switch_query_selection
+                        else
+                            self.switch_selection;
+                        self.state = .tran;
+                    },
+                    17, 18 => {
+                        const count = buf.len / block_size;
+                        std.debug.assert((count == 1) == (index == 17));
+                        std.debug.assert(self.first_block + count <= self.num_blocks());
+                        for (0..count) |i| {
+                            const block = self.first_block + i;
+                            const dst = buf[i * block_size ..][0..block_size];
+                            if (block < self.media.len) @memcpy(dst, &self.media[@intCast(block)]) else @memset(dst, @truncate(block));
+                        }
+                        if (index == 17) self.state = .tran;
+                        if (index == 18 and self.first_block + count == self.num_blocks() and self.report_read_ahead) {
+                            if (self.read_ahead_at_status) self.early_status_error |= out_of_range else self.sticky_error |= out_of_range;
+                        }
+                    },
+                    else => unreachable,
+                },
+                .write => |buf| {
                     const count = buf.len / block_size;
-                    std.debug.assert((count == 1) == (index == 17));
+                    std.debug.assert((count == 1) == (index == 24));
                     std.debug.assert(self.first_block + count <= self.num_blocks());
                     for (0..count) |i| {
                         const block = self.first_block + i;
-                        const dst = buf[i * block_size ..][0..block_size];
-                        if (block < self.media.len) @memcpy(dst, &self.media[@intCast(block)]) else @memset(dst, @truncate(block));
+                        if (block < self.media.len) @memcpy(&self.media[@intCast(block)], buf[i * block_size ..][0..block_size]);
                     }
-                    if (index == 17) self.state = .tran;
-                    if (index == 18 and self.first_block + count == self.num_blocks() and self.report_read_ahead) {
-                        if (self.read_ahead_at_status) self.early_status_error |= out_of_range else self.sticky_error |= out_of_range;
-                    }
+                    if (index == 24) self.begin_programming();
                 },
-                else => unreachable,
-            },
-            .write => |buf| {
-                const count = buf.len / block_size;
-                std.debug.assert((count == 1) == (index == 24));
-                std.debug.assert(self.first_block + count <= self.num_blocks());
-                for (0..count) |i| {
-                    const block = self.first_block + i;
-                    if (block < self.media.len) @memcpy(&self.media[@intCast(block)], buf[i * block_size ..][0..block_size]);
-                }
-                if (index == 24) self.begin_programming();
-            },
-        }
-    }
-
-    pub fn data_status(self: *Sim) sd.Error!sd.DataStatus {
-        try self.check_route();
-        const index = self.data_index.?;
-        self.us += 1000;
-        self.data_samples += 1;
-        if (self.data_fault) |*fault| {
-            if (fault.left != 0 and fault.index == index and
-                (fault.argument == null or fault.argument == self.switch_argument))
-            {
-                if (fault.fault == null) return .{};
-                fault.left -= 1;
-                if (fault.state) |state| {
-                    if (state == .prg) self.begin_programming() else self.state = state;
-                }
-                if (fault.remove) self.removed = true;
-                return .{
-                    .fault = fault.fault,
-                    .data_end = fault.simultaneous,
-                    .block_crc_ok = fault.simultaneous,
-                    .dma_done = fault.simultaneous,
-                };
             }
         }
-        const complete = self.data_samples >= 4;
-        if (self.data_samples == 4) self.complete_data(index);
-        return .{
-            .data_end = complete or self.last_completion != .data_end,
-            .block_crc_ok = complete or self.last_completion != .block_crc,
-            .dma_done = complete or self.last_completion != .dma,
-        };
-    }
 
-    pub fn finish_data(self: *Sim) sd.Error!void {
-        try self.check_route();
-        std.debug.assert(self.data != null and self.data_samples >= 4);
-        const write = self.data.? == .write;
-        self.stop_data();
-        if (write and self.finish_faults != 0) {
-            self.finish_faults -= 1;
-            return error.IoError;
+        pub fn data_status(self: *Self) sd.Error!sd.DataStatus {
+            try self.check_route();
+            const index = self.data_index.?;
+            self.us += 1000;
+            self.data_samples += 1;
+            if (self.data_fault) |*fault| {
+                if (fault.left != 0 and fault.index == index and
+                    (fault.argument == null or fault.argument == self.switch_argument))
+                {
+                    if (fault.fault == null) return .{};
+                    fault.left -= 1;
+                    if (fault.state) |state| {
+                        if (state == .prg) self.begin_programming() else self.state = state;
+                    }
+                    if (fault.remove) self.removed = true;
+                    return .{
+                        .fault = fault.fault,
+                        .data_end = fault.simultaneous,
+                        .block_crc_ok = fault.simultaneous,
+                        .dma_done = fault.simultaneous,
+                    };
+                }
+            }
+            const complete = self.data_samples >= 4;
+            if (self.data_samples == 4) self.complete_data(index);
+            return .{
+                .data_end = complete or self.last_completion != .data_end,
+                .block_crc_ok = complete or self.last_completion != .block_crc,
+                .dma_done = complete or self.last_completion != .dma,
+            };
         }
-    }
 
-    pub fn stop_data(self: *Sim) void {
-        if (self.data != null) self.last_data_samples = self.data_samples;
-        self.data = null;
-        self.data_index = null;
-        self.pending_write = null;
-    }
-
-    fn log(self: *Sim) []const LoggedCommand {
-        return self.commands[0..self.command_count];
-    }
-
-    fn clear_log(self: *Sim) void {
-        self.command_count = 0;
-    }
-
-    fn count_commands(self: *Sim, index: u6, is_app: bool) usize {
-        var n: usize = 0;
-        for (self.log()) |cmd| {
-            if (cmd.index == index and cmd.app == is_app) n += 1;
+        pub fn finish_data(self: *Self) sd.Error!void {
+            try self.check_route();
+            std.debug.assert(self.data != null and self.data_samples >= 4);
+            const write = self.data.? == .write;
+            self.stop_data(null);
+            if (write and self.finish_faults != 0) {
+                self.finish_faults -= 1;
+                return error.IoError;
+            }
         }
-        return n;
-    }
 
-    fn expect_commands(self: *Sim, indices: []const u6) !void {
-        try expect_equal(indices.len, self.log().len);
-        for (indices, self.log()) |index, cmd| try expect_equal(index, cmd.index);
-    }
-};
+        pub fn stop_data(self: *Self, poll_hook: ?sd.Poll) void {
+            if (self.data == null) return;
+            self.waiting_to_stop = true;
+            for (0..self.stop_wait_turns) |_| {
+                sd.Poll.run(poll_hook);
+                self.us += 1000;
+            }
+            self.waiting_to_stop = false;
+            self.last_data_samples = self.data_samples;
+            self.data = null;
+            self.data_index = null;
+        }
 
+        fn log(self: *Self) []const LoggedCommand {
+            return self.commands[0..self.command_count];
+        }
+
+        fn clear_log(self: *Self) void {
+            self.command_count = 0;
+        }
+
+        fn count_commands(self: *Self, index: u6, is_app: bool) usize {
+            var n: usize = 0;
+            for (self.log()) |cmd| {
+                if (cmd.index == index and cmd.app == is_app) n += 1;
+            }
+            return n;
+        }
+
+        fn expect_commands(self: *Self, indices: []const u6) !void {
+            try expect_equal(indices.len, self.log().len);
+            for (indices, self.log()) |index, cmd| try expect_equal(index, cmd.index);
+        }
+    };
+}
+
+const Sim = SimHost(4);
 const Card = SD_Card(Sim);
 
 test "identification: v1, v2, bad echo" {
@@ -916,6 +933,27 @@ test "transferring command errors recover from both sides of acceptance" {
             else
                 try sim.expect_commands(&.{ 17, 13, 17, 13 });
             try expect_equal(@as(usize, 0), sim.illegal_count);
+        }
+    }
+
+    for ([_]sd.CommandStatus{ .timeout, .{ .crc_fail = 0 }, .{ .response = general_error } }) |status| {
+        for ([_]bool{ false, true }) |accepted| {
+            var sim: Sim = .{
+                .command_fault = .{ .index = 24, .status = status, .takes_effect = accepted },
+                .busy_statuses = 0,
+                .not_ready_statuses = 0,
+            };
+            var card: Card = .{ .host = &sim };
+            try card.init();
+            sim.clear_log();
+            const buf: [block_size]u8 align(4) = @splat(23);
+            try card.write_blocks(0, &buf);
+            if (accepted)
+                try sim.expect_commands(&.{ 24, 13, 12, 13, 24, 13 })
+            else
+                try sim.expect_commands(&.{ 24, 13, 24, 13 });
+            try expect_equal(@as(usize, if (status == .timeout) 1 else 2), sim.write_starts);
+            try std.testing.expectEqualSlices(u8, &buf, &sim.media[0]);
         }
     }
 }
@@ -1414,7 +1452,7 @@ test "register reads occupy data state until completion" {
         try expect_equal(sd.CommandStatus.timeout, try sim.command_status());
         sim.stop_command();
         for (0..4) |_| _ = try sim.data_status();
-        sim.stop_data();
+        sim.stop_data(null);
         try expect_equal(Sim.State.tran, sim.state);
 
         try sim.start_command(set_len);
@@ -1509,4 +1547,68 @@ test "reinitialization after a lost CMD55 recognizes regular CMD0" {
     try expect(sim.log()[0].app);
     try expect_equal(@as(usize, 0), sim.illegal_count);
     try expect_equal(@as(u64, 1024), try card.block_count());
+}
+
+test "64-byte DMA alignment selects direct transfers and bounce transfers" {
+    const WideHost = SimHost(64);
+    var sim: WideHost = .{};
+    var card: SD_Card(WideHost) = .{ .host = &sim };
+    try card.init();
+    var backing: [2 * block_size + 4]u8 align(64) = @splat(23);
+    try card.write_blocks(0, backing[0 .. 2 * block_size]);
+    try expect_equal(@as(usize, 1), sim.count_commands(25, false));
+
+    const shifted = backing[4..];
+    @memset(shifted, 45);
+    try card.write_blocks(0, shifted);
+    try expect_equal(@as(usize, 2), sim.count_commands(24, false));
+    @memset(shifted, 0);
+    try card.read_blocks(0, shifted);
+    try expect_equal(@as(usize, 2), sim.count_commands(17, false));
+    const expected: [2 * block_size]u8 = @splat(45);
+    try std.testing.expectEqualSlices(u8, &expected, shifted);
+
+    try card.read_blocks(0, backing[0 .. 2 * block_size]);
+    try expect_equal(@as(usize, 1), sim.count_commands(18, false));
+}
+
+test "init rejects a bounce block the host cannot reach" {
+    inline for (.{ 4, 64 }) |alignment| {
+        var sim: SimHost(alignment) = .{};
+        var card: SD_Card(SimHost(alignment)) = .{ .host = &sim };
+        sim.no_dma = &card.bounce;
+        try expect_error(error.UnsupportedBuffer, card.init());
+        try expect(!sim.enabled);
+        try expect_equal(@as(usize, 0), sim.command_count);
+        sim.no_dma = null;
+        try card.init();
+    }
+}
+
+test "stop_data runs the hook each wait turn and holds the card busy" {
+    const StopHook = struct {
+        card: *Card,
+        calls: usize = 0,
+        busy: usize = 0,
+
+        fn poll(ctx: *anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            if (!self.card.host.waiting_to_stop) return;
+            self.calls += 1;
+            const result = self.card.sync();
+            if (result == error.Busy) self.busy += 1;
+        }
+    };
+
+    var sim: Sim = .{};
+    var card: Card = .{ .host = &sim };
+    try card.init();
+    var hook: StopHook = .{ .card = &card };
+    card.poll = .{ .context = &hook, .function = StopHook.poll };
+    sim.stop_wait_turns = 3;
+    sim.command_fault = .{ .index = 24, .status = .{ .response = general_error } };
+    const buf: [block_size]u8 align(4) = @splat(23);
+    try card.write_blocks(0, &buf);
+    try expect_equal(@as(usize, 3), hook.calls);
+    try expect_equal(hook.calls, hook.busy);
 }

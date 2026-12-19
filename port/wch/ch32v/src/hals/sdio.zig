@@ -36,6 +36,7 @@ fn bus_pins(route: Route) [6]Pin {
 /// application must reserve that channel exclusively for the host and keep
 /// it out of other DMA users and poll hooks for the entire interval.
 pub const Host = struct {
+    pub const dma_alignment = 4;
     pub const max_blocks = params.max_blocks;
     pub const EnableError = error{ PinsRoutedToEthernet, PinsInUse, DmaChannelInUse, UnsupportedClock };
 
@@ -46,7 +47,7 @@ pub const Host = struct {
     timer_hz: u32 = 0,
     bus_width: sd.BusWidth = .one_bit,
     command: ?sd.Command = null,
-    direction: enum { idle, read, write } = .idle,
+    direction: enum { idle, read, write_armed, write } = .idle,
     tail_until: ?u64 = null,
     data_complete: bool = false,
     dat0_valid_at: u64 = 0,
@@ -115,7 +116,7 @@ pub const Host = struct {
     pub fn disable(self: *Host) void {
         const route = self.route orelse return;
         self.stop_command();
-        self.stop_data();
+        self.stop_data(null);
         // SD §4.4. Keep CK running through at least eight idle cycles
         // even if ETHMACEN changed the routing of D0/D1.
         const until = self.now_us() +| self.clock_wait_us(8);
@@ -225,6 +226,10 @@ pub const Host = struct {
         // SD §4.9.2 and the response-to-busy timing in §6.
         if (command.response == .r1b and self.dat0_valid_at == 0)
             self.dat0_valid_at = self.now_us() +| self.clock_wait_us(8);
+        if (self.direction == .write_armed) {
+            sdio.DCTRL.modify(.{ .DMAEN = 1, .DTEN = 1 });
+            self.direction = .write;
+        }
         return .{ .response = payload };
     }
 
@@ -282,14 +287,14 @@ pub const Host = struct {
             .read => |buf| channel.setup_transfer(std.mem.bytesAsSlice(u32, buf)[0..shape.words], fifo, config),
             .write => |buf| channel.setup_transfer(fifo, std.mem.bytesAsSlice(u32, buf)[0..shape.words], config),
         }
-        self.direction = if (data == .read) .read else .write;
+        self.direction = if (data == .read) .read else .write_armed;
         self.tail_until = null;
         self.data_complete = false;
         sdio.DCTRL.write(.{
             .DBLOCKSIZE = shape.block_shift,
             .DTDIR = @intFromBool(data == .read),
-            .DMAEN = 1,
-            .DTEN = 1,
+            .DMAEN = @intFromBool(data == .read),
+            .DTEN = @intFromBool(data == .read),
         });
     }
 
@@ -364,7 +369,7 @@ pub const Host = struct {
         if (self.quiesce_data()) |fault| return if (fault == .timeout) error.Timeout else error.IoError;
     }
 
-    pub fn stop_data(self: *Host) void {
+    pub fn stop_data(self: *Host, _: ?sd.Poll) void {
         if (self.direction != .idle) _ = self.quiesce_data();
     }
 
