@@ -33,8 +33,9 @@ pub const FlashFreq = enum(u4) {
     @"64m",
 
     pub fn header_code(freq: FlashFreq, chip: ChipId) ?u4 {
-        if (chip == .esp32_s31) {
-            // esptool v5.7.0, esp32s31.py inherits the ESP32-C5 codes.
+        if (chip == .esp32_s31 or chip == .esp32_p4) {
+            // esptool: S31 inherits the C5 codes; P4 uses this same subset
+            // of the ESP32 codes (esp32p4.py, IDF esp32p4/Kconfig.flash_freq).
             return switch (freq) {
                 .@"80m" => 0xf,
                 .@"40m" => 0x0,

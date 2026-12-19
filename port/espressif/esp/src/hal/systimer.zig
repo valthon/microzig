@@ -36,11 +36,13 @@ pub const Unit = enum(u1) {
     pub fn apply(self: Unit, config: Config) void {
         if (chip == .esp32_s31) {
             @import("clocks/esp32_s31.zig").init_systimer();
+        } else if (chip == .esp32_p4) {
+            @import("clocks/esp32_p4.zig").init_systimer();
         } else {
             system.enable_clocks_and_release_reset(.{ .systimer = true });
         }
 
-        if (chip != .esp32_c3 and chip != .esp32_s31) {
+        if (chip != .esp32_c3 and !@import("compatibility.zig").has_clic) {
             // C6 TRM v1.2 §13.3 and ESP-IDF v6.1.1
             // esp_hal_systimer/esp32h2/include/hal/systimer_ll.h select XTAL with 0.
             shared.guarded_modify(microzig.interrupt, &microzig.chip.peripherals.PCR.SYSTIMER_FUNC_CLK_CONF, .{

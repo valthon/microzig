@@ -2,6 +2,7 @@ const impl = if (@import("builtin").is_test) @import("adc/esp32_c3.zig") else sw
     .esp32_c3 => @import("adc/esp32_c3.zig"),
     .esp32_c6, .esp32_h2 => @import("adc/esp32_c6.zig"),
     .esp32_s31 => @compileError("hal.adc is not ported to ESP32-S31"),
+    .esp32_p4 => @compileError("hal.adc is not ported to ESP32-P4"),
 };
 
 pub const Channel = impl.Channel;

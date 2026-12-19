@@ -10,6 +10,7 @@ pub fn init() void {
     chip_specific.init();
     switch (compatibility.chip) {
         .esp32_s31 => @compileError("hal.system is not ported to ESP32-S31"),
+        .esp32_p4 => @compileError("hal.system is not ported to ESP32-P4"),
         .esp32_c3 => {},
         .esp32_c6 => if (!@import("lp_companion_config.zig").enabled) @import("clocks/esp32_c6.zig").init_lp_fast(),
         .esp32_h2 => @import("clocks/sleep_h2.zig").init_lp_fast(),
@@ -59,6 +60,7 @@ pub const CPU_Interrupt = chip_specific.CPU_Interrupt;
 
 const chip_specific = switch (compatibility.chip) {
     .esp32_s31 => @compileError("hal.system is not ported to ESP32-S31"),
+    .esp32_p4 => @compileError("hal.system is not ported to ESP32-P4"),
     .esp32_c3 => @import("system/esp32_c3.zig"),
     .esp32_c6, .esp32_h2 => @import("system/esp32_c6.zig"),
 };

@@ -17,6 +17,8 @@ pub const Options = struct {
     app_partition_size: ?u32 = null,
     flash_mmu_page_size: ?Flash_MMU_PageSize = null,
     use_segments: ?bool = null,
+    /// ROM-loader image for flashless targets; no mapped segments are permitted.
+    ram_only: bool = false,
 };
 
 pub fn from_elf(dep: *std.Build.Dependency, elf_file: std.Build.LazyPath, options: Options) std.Build.LazyPath {
@@ -26,6 +28,7 @@ pub fn from_elf(dep: *std.Build.Dependency, elf_file: std.Build.LazyPath, option
     const run = b.addRunArtifact(elf2image_exe);
 
     run.addArg(b.fmt("--chip_id={s}", .{@tagName(options.chip_id)}));
+    if (options.ram_only) run.addArg("--ram_only");
     if (options.min_rev) |min_rev|
         run.addArg(b.fmt("--min_rev={}", .{min_rev}));
 
@@ -103,4 +106,10 @@ pub fn build(b: *std.Build) void {
     const test_step = b.step("test", "Run tests.");
     const test_run = b.addRunArtifact(elf2image_test);
     test_step.dependOn(&test_run.step);
+    const layout_test = b.addSystemCommand(&.{ "python3", "-I" });
+    layout_test.addFileArg(b.path("test_layout.py"));
+    layout_test.addArg(b.graph.zig_exe);
+    layout_test.addArtifactArg(elf2image_exe);
+    layout_test.addArg(b.pathResolve(&.{"../.."}));
+    test_step.dependOn(&layout_test.step);
 }

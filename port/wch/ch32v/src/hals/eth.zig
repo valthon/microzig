@@ -4,6 +4,7 @@ const microzig = @import("microzig");
 const Link = @import("link");
 const clocks = @import("clocks.zig");
 const PolledClock = @import("time.zig").PolledClock;
+const frame_checksum = microzig.drivers.net.frame_checksum;
 const checksum = @import("eth/checksum.zig");
 const pllmul = @import("pllmul.zig");
 const ring = @import("eth/ring.zig");
@@ -279,7 +280,11 @@ pub const Ethernet = struct {
         // Checked even with the MAC filter closed: the ring may hold frames
         // received while it was open.
         if (!ring.addressed_to(frame, &self.address)) return 0;
-        const check = checksum.check_rx(frame, ring.checksum_status(status));
+        const check = frame_checksum.check_rx(frame, switch (ring.checksum_status(status)) {
+            .good => .good,
+            .bad => .bad,
+            .unchecked => .unchecked,
+        });
         if (check.software_tcp) self.counters.rx_software_tcp +%= 1;
         if (!check.accept) return 0;
         @memcpy(buffer[0..len], frame);

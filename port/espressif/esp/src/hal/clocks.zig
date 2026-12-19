@@ -2,6 +2,7 @@ const compatibility = @import("compatibility.zig");
 
 pub const sleep = switch (compatibility.chip) {
     .esp32_s31 => @compileError("hal.clocks is not ported to ESP32-S31"),
+    .esp32_p4 => @compileError("hal.clocks is not ported to ESP32-P4"),
     .esp32_c3 => @import("sleep.zig"),
     .esp32_c6 => @import("sleep_c6.zig"),
     .esp32_h2 => @import("sleep_h2.zig"),
@@ -35,6 +36,7 @@ pub const Config = chip_specific.Config;
 
 const chip_specific = switch (compatibility.chip) {
     .esp32_s31 => @compileError("hal.clocks is not ported to ESP32-S31"),
+    .esp32_p4 => @compileError("hal.clocks is not ported to ESP32-P4"),
     .esp32_c3 => @import("clocks/esp32_c3.zig"),
     .esp32_c6 => @import("clocks/esp32_c6.zig"),
     .esp32_h2 => @import("clocks/esp32_h2.zig"),

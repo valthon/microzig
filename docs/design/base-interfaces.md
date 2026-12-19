@@ -299,7 +299,7 @@ A hardware abort ends a STOP wait even if no STOP was observed.
   `drivers/src/wireless/cyw43439/ioctl.zig`.
 - The SD simulator exercises the `BlockDevice` adapter through
   "block device validation and transfer splitting", "addressing by capacity" and "write waits for programming".
-  [SD card design](ch32v307-sd-card.md)
+  [SD card design](sd-card.md)
 - Block size and enable gates use "TestDevice" in `drivers/src/base/BlockMemory.zig`.
 - A missing write slot leaves the sector unerased, as checked by "write without a write slot does not erase"
   in `drivers/src/base/BlockMemory.zig`.

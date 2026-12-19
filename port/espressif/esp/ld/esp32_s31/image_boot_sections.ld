@@ -8,9 +8,11 @@ SECTIONS
   .flash.appdesc : ALIGN(16)
   {
     KEEP(*(.app_desc))
-    . = ALIGN(16);
+    /* IDF ld.flash.sections: no gap before rodata, even for over-aligned input. */
+    . = ALIGN(ALIGNOF(.flash.rodata));
   } > IROM
   .flash.rodata : ALIGN(16) { *(.rodata* .srodata*) } > IROM
+  ASSERT(ADDR(.flash.appdesc) + SIZEOF(.flash.appdesc) == ADDR(.flash.rodata), "flash appdesc and rodata must be contiguous")
 
   /* Leave the same segment-header offset within the next 64-KiB MMU page. */
   .flash_text_offset (NOLOAD) : ALIGN(0x10000) { . += 0x20; } > IROM

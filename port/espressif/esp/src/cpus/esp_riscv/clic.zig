@@ -58,8 +58,9 @@ pub fn Controller(comptime microzig: type, comptime cpu: type, comptime chip: ty
         }
 
         pub fn init() void {
-            regs.INT_CONFIG.modify(.{ .MNLBITS = 3 });
-            if (regs.INT_CONFIG.read().MNLBITS != 3) @panic("CLIC MNLBITS failed to latch");
+            const config = if (@hasDecl(chip, "level_config")) chip.level_config() else &regs.INT_CONFIG;
+            config.modify(.{ .MNLBITS = 3 });
+            if (config.read().MNLBITS != 3) @panic("CLIC MNLBITS failed to latch");
             for (0..lines.len) |line| {
                 lines[line].ie.write(.{ .INT_IE = 0 });
                 lines[line].ctl.write_raw(encode_level(if (line <= 16 or line == chip.parked_line) 0 else 1));
@@ -128,10 +129,15 @@ pub fn Controller(comptime microzig: type, comptime cpu: type, comptime chip: ty
 
         pub fn map(source: chip.Source, maybe_int: ?Interrupt) void {
             if (maybe_int) |int| require_peripheral(int);
-            chip.source_map(source).write(.{
-                .MAP = if (maybe_int) |int| line_for(int) else chip.parked_line,
-                .PASS_LEVEL = 0,
-            });
+            const line = if (maybe_int) |int| line_for(int) else chip.parked_line;
+            const reg = chip.source_map(source);
+            if (@hasField(@TypeOf(reg.read()), "PASS_LEVEL")) {
+                reg.write(.{ .MAP = line, .PASS_LEVEL = 0 });
+            } else {
+                const cs = microzig.interrupt.enter_critical_section();
+                defer cs.leave();
+                reg.modify(.{ .MAP = line });
+            }
         }
 
         pub fn get_mapped_interrupt(source: chip.Source) ?Interrupt {

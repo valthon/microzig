@@ -150,6 +150,7 @@ fn finish() void {
         system.peripheral_reset_set(.{ .crypto_rsa = true });
     switch (compatibility.chip) {
         .esp32_s31 => @compileError("hal.rsa is not ported to ESP32-S31"),
+        .esp32_p4 => @compileError("hal.rsa is not ported to ESP32-P4"),
         .esp32_c3 => microzig.chip.peripherals.SYSTEM.RSA_PD_CTRL.modify(.{ .RSA_MEM_PD = 1 }),
         .esp32_c6, .esp32_h2 => PCR.RSA_PD_CTRL.modify(.{ .RSA_MEM_PD = 1, .RSA_MEM_FORCE_PU = 0 }),
     }

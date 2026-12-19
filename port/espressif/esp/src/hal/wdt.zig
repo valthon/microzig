@@ -6,7 +6,7 @@ const shared = @import("shared-registers");
 const chip = @import("compatibility.zig").chip;
 const chip_specific = switch (chip) {
     .esp32_c3 => @import("wdt/esp32_c3.zig"),
-    .esp32_c6, .esp32_h2, .esp32_s31 => @import("wdt/esp32_c6.zig"),
+    .esp32_c6, .esp32_h2, .esp32_s31, .esp32_p4 => @import("wdt/esp32_c6.zig"),
 };
 
 const microzig = @import("microzig");
