@@ -122,6 +122,7 @@ boards: struct {
     ch32v203: struct {
         suzuduino_uno_v1b: *const microzig.Target,
         lana_tny: *const microzig.Target,
+        qtpy_ch32v203: *const microzig.Target,
         nano_ch32v203: *const microzig.Target,
     },
     ch32v305: struct {
@@ -240,6 +241,14 @@ pub fn init(dep: *std.Build.Dependency) ?Self {
         },
     });
 
+    const board_qtpy_ch32v203 = chip_ch32v203x6.derive(.{
+        .board = .{
+            .name = "Adafruit QT Py CH32V203",
+            .url = "https://learn.adafruit.com/adafruit-qt-py-ch32v203",
+            .root_source_file = b.path("src/boards/QTPY_CH32V203.zig"),
+        },
+    });
+
     const board_nano_ch32v203 = chip_ch32v203x8.derive(.{
         .board = .{
             .name = "nanoCH32V203",
@@ -273,6 +282,7 @@ pub fn init(dep: *std.Build.Dependency) ?Self {
             .ch32v203 = .{
                 .suzuduino_uno_v1b = board_suzuduino_uno_v1b,
                 .lana_tny = board_lana_tny,
+                .qtpy_ch32v203 = board_qtpy_ch32v203,
                 .nano_ch32v203 = board_nano_ch32v203,
             },
             .ch32v305 = .{
