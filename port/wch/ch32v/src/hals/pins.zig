@@ -2,7 +2,7 @@ const std = @import("std");
 const comptimePrint = std.fmt.comptimePrint;
 
 const microzig = @import("microzig");
-const RCC = microzig.chip.peripherals.RCC;
+const rcc_gate = @import("rcc_gate.zig");
 const hal = microzig.hal;
 const gpio = hal.gpio;
 
@@ -178,7 +178,7 @@ pub const GlobalConfiguration = struct {
         // Enable clocks first for PD0/PD1 remapping (must be done before remap)
         if (needs_pd01_remap) {
             // Enable AFIO and GPIOD clocks
-            RCC.APB2PCENR.modify(.{ .AFIOEN = 1, .IOPDEN = 1 });
+            rcc_gate.modify(.APB2PCENR, .{ .AFIOEN = 1, .IOPDEN = 1 });
 
             // Remap PD0/PD1 from OSCIN/OSCOUT to GPIO
             // On CH32V20x, AFIO.PCFR1.PD01_RM = 1 selects PD0/PD1 as GPIO pins.
@@ -208,7 +208,7 @@ pub const GlobalConfiguration = struct {
                 if (used_gpios != 0) {
                     // Figure out IO port enable bit from name
                     const offset = @as(u3, @backingInt(@field(Port, port_field_name))) + 2;
-                    RCC.APB2PCENR.raw |= @as(u32, 1 << offset);
+                    rcc_gate.set_bits(.APB2PCENR, @as(u32, 1) << offset);
                 }
 
                 // GPIO

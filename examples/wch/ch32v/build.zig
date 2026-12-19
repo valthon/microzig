@@ -177,6 +177,11 @@ pub fn build(b: *std.Build) void {
             fw.exe.root_module.addOptions("config", config);
         }
 
+        // Keep the accelerometer example within the LANA TNY's 32 KiB.
+        // ReleaseSmall panic handling does not unwind.
+        if (optimize == .small and std.mem.eql(u8, example.name, "lana_tny_i2c_accel"))
+            fw.exe.root_module.unwind_tables = .none;
+
         // `install_firmware()` is the MicroZig pendant to `Build.installArtifact()`
         // and allows installing the firmware as a typical firmware file.
         //

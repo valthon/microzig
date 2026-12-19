@@ -48,6 +48,8 @@ pub const Error = error{
     CrcError,
     TransferTooLong,
     DmaTransferFailed,
+    DmaBusy,
+    ClockUnavailable,
     NoData,
 };
 
@@ -130,6 +132,7 @@ pub const Setup = struct {
     /// Apply settings: configure whichever pins are present, then apply
     /// the SPI peripheral config (clock, baud rate, etc.).
     pub fn apply(comptime self: Setup, comptime config: Config) void {
+        if (!hal.clocks.is_ready() or hal.clocks.try_get_freqs() == null) @panic("ClockUnavailable");
         self.sck_pin.configure_alternate_function(.push_pull, .max_50MHz);
         if (self.mosi_pin) |mosi| mosi.configure_alternate_function(.push_pull, .max_50MHz);
         if (self.miso_pin) |miso| {
@@ -168,6 +171,12 @@ pub const SPI = enum(u1) {
 
     /// Initializes the SPI HW block per the Config provided
     pub fn apply(comptime spi: SPI, comptime config: Config, comptime remap: Remap) void {
+        spi.try_apply(config, remap) catch |err| @panic(@errorName(err));
+    }
+
+    pub fn try_apply(comptime spi: SPI, comptime config: Config, comptime remap: Remap) error{ClockUnavailable}!void {
+        if (!hal.clocks.is_ready()) return error.ClockUnavailable;
+        const rcc_clocks = hal.clocks.try_get_freqs() orelse return error.ClockUnavailable;
         const regs = spi.get_regs();
 
         // Compile-time DMA validation
@@ -202,7 +211,6 @@ pub const SPI = enum(u1) {
         }
 
         // Get peripheral clock frequency
-        const rcc_clocks = hal.clocks.get_freqs();
         const pclk = if (@backingInt(spi) == 0) rcc_clocks.pclk2 else rcc_clocks.pclk1;
 
         // Calculate baud rate prescaler
@@ -237,10 +245,9 @@ pub const SPI = enum(u1) {
         });
 
         // Configure CTLR2
-        const enable_dma = comptime config.dma != null;
         regs.CTLR2.modify(.{
-            .RXDMAEN = if (enable_dma) @as(u1, 1) else 0,
-            .TXDMAEN = if (enable_dma) @as(u1, 1) else 0,
+            .RXDMAEN = 0,
+            .TXDMAEN = 0,
             .SSOE = 0,
             .ERRIE = 0,
             .RXNEIE = 0,
@@ -249,6 +256,7 @@ pub const SPI = enum(u1) {
 
         // Enable peripheral
         spi.enable();
+        hal.clocks.note_claim();
     }
 
     /// Reset and disable SPI peripheral
@@ -262,19 +270,11 @@ pub const SPI = enum(u1) {
     }
 
     fn pulse_reset(spi: SPI) void {
-        const rcc = microzig.chip.peripherals.RCC;
-        const cs = microzig.interrupt.enter_critical_section();
-        defer cs.leave();
+        const rcc_gate = @import("rcc_gate.zig");
         // CH32F/V20x_V30x_V31x RM §3.4.4–5: pulse this SPI instance's APB reset.
         switch (@backingInt(spi)) {
-            0 => {
-                rcc.APB2PRSTR.modify(.{ .SPI1RST = 1 });
-                rcc.APB2PRSTR.modify(.{ .SPI1RST = 0 });
-            },
-            1 => {
-                rcc.APB1PRSTR.modify(.{ .SPI2RST = 1 });
-                rcc.APB1PRSTR.modify(.{ .SPI2RST = 0 });
-            },
+            0 => rcc_gate.pulse_reset(.APB2PRSTR, "SPI1RST"),
+            1 => rcc_gate.pulse_reset(.APB1PRSTR, "SPI2RST"),
         }
     }
 
@@ -304,6 +304,7 @@ pub const SPI = enum(u1) {
         data: []const u8,
         timeout: ?mdf.time.Duration,
     ) Error!void {
+        if (!hal.time.is_usable()) return error.ClockUnavailable;
         if (data.len == 0) return Error.NoData;
 
         const deadline = try spi.begin_transfer(timeout);
@@ -336,6 +337,7 @@ pub const SPI = enum(u1) {
         chunks: []const []const u8,
         timeout: ?mdf.time.Duration,
     ) Error!void {
+        if (!hal.time.is_usable()) return error.ClockUnavailable;
         const write_vec = microzig.utilities.SliceVector([]const u8).init(chunks);
         if (write_vec.size() == 0) return Error.NoData;
 
@@ -370,6 +372,7 @@ pub const SPI = enum(u1) {
         data: []u8,
         timeout: ?mdf.time.Duration,
     ) Error!void {
+        if (!hal.time.is_usable()) return error.ClockUnavailable;
         if (data.len == 0) return Error.NoData;
 
         const deadline = try spi.begin_transfer(timeout);
@@ -401,6 +404,7 @@ pub const SPI = enum(u1) {
         chunks: []const []u8,
         timeout: ?mdf.time.Duration,
     ) Error!void {
+        if (!hal.time.is_usable()) return error.ClockUnavailable;
         const read_vec = microzig.utilities.SliceVector([]u8).init(chunks);
         if (read_vec.size() == 0) return Error.NoData;
 
@@ -435,6 +439,7 @@ pub const SPI = enum(u1) {
         rx_data: []u8,
         timeout: ?mdf.time.Duration,
     ) Error!void {
+        if (!hal.time.is_usable()) return error.ClockUnavailable;
         if (tx_data.len == 0 or rx_data.len == 0) return Error.NoData;
         if (tx_data.len != rx_data.len) return Error.NoData;
 
@@ -474,6 +479,7 @@ pub const SPI = enum(u1) {
         data: []const u8,
         timeout: ?mdf.time.Duration,
     ) Error!void {
+        if (!hal.time.is_usable()) return error.ClockUnavailable;
         const dma_cfg = comptime config.dma orelse @compileError("DMA config required for write_dma");
 
         if (data.len == 0) return Error.NoData;
@@ -496,6 +502,7 @@ pub const SPI = enum(u1) {
         data: []u8,
         timeout: ?mdf.time.Duration,
     ) Error!void {
+        if (!hal.time.is_usable()) return error.ClockUnavailable;
         const dma_cfg = comptime config.dma orelse @compileError("DMA config required for read_dma");
 
         if (data.len == 0) return Error.NoData;
@@ -507,6 +514,20 @@ pub const SPI = enum(u1) {
 
         var dummy_tx: u8 = 0xFF;
         try transfer_dma(spi, dma_cfg, target, .{ .rx = data, .tx = @as(*const u8, &dummy_tx) }, count, deadline, hal.time.get_time_since_boot);
+    }
+
+    fn enable_dma_requests(spi: SPI, deadline: mdf.time.Deadline, comptime _: anytype) error{Timeout}!void {
+        const release = @import("systick_deadline.zig").BootDeadline.init(deadline);
+        const ctlr2 = &spi.get_regs().CTLR2;
+        var config = ctlr2.read();
+        config.RXDMAEN = 1;
+        config.TXDMAEN = 1;
+        try release.check();
+        ctlr2.write(config);
+    }
+
+    fn disable_dma_requests(spi: SPI) void {
+        spi.get_regs().CTLR2.modify(.{ .RXDMAEN = 0, .TXDMAEN = 0 });
     }
 
     fn poll_errors(spi: SPI) StatusError!void {
@@ -606,7 +627,7 @@ pub const SPI = enum(u1) {
     }
 };
 
-const StatusError = error{ Overrun, ModeFault, CrcError };
+const StatusError = error{ Overrun, ModeFault, CrcError, ClockUnavailable };
 
 // CH32F/V20x_V30x_V31x RM §20.2.7: check error flags in both polling and DMA.
 fn check_status(status: anytype) StatusError!void {
@@ -634,20 +655,32 @@ fn transfer_dma(
     // channel-enable write that lets DMA service the request.
     try deadline.check(now());
     if (@TypeOf(buffers.rx) == *u8) {
-        config.rx_channel.setup_fixed_transfer(buffers.rx, target, count, priority);
+        config.rx_channel.try_setup_fixed_transfer(buffers.rx, target, count, priority) catch return error.DmaBusy;
     } else {
-        config.rx_channel.setup_transfer(buffers.rx, target, priority);
+        config.rx_channel.try_setup_transfer(buffers.rx, target, priority) catch return error.DmaBusy;
     }
-    defer config.rx_channel.stop();
+    var tx_armed = false;
+    defer {
+        const cs = microzig.interrupt.enter_critical_section();
+        defer cs.leave();
+        if (tx_armed) config.tx_channel.stop();
+        config.rx_channel.stop();
+        spi.disable_dma_requests();
+    }
 
     try deadline.check(now());
     if (@TypeOf(buffers.tx) == *const u8) {
-        config.tx_channel.setup_fixed_transfer(target, buffers.tx, count, priority);
+        config.tx_channel.try_setup_fixed_transfer(target, buffers.tx, count, priority) catch return error.DmaBusy;
     } else {
-        config.tx_channel.setup_transfer(target, buffers.tx, priority);
+        config.tx_channel.try_setup_transfer(target, buffers.tx, priority) catch return error.DmaBusy;
     }
-    tx_started = true;
-    defer config.tx_channel.stop();
+    tx_armed = true;
+    {
+        const cs = microzig.interrupt.enter_critical_section();
+        defer cs.leave();
+        try spi.enable_dma_requests(deadline, now);
+        tx_started = true;
+    }
 
     try spi.wait_for_dma(config, deadline);
 }
@@ -742,13 +775,13 @@ test "SPI DMA checks expiry before either channel and rolls back a partial arm" 
             rx,
             tx,
 
-            fn setup_transfer(ch: @This(), _: anytype, _: anytype, comptime _: dma.TransferConfig) void {
+            fn try_setup_transfer(ch: @This(), _: anytype, _: anytype, comptime _: dma.TransferConfig) error{Busy}!void {
                 armed[@backingInt(ch)] = true;
                 starts += 1;
             }
 
-            fn setup_fixed_transfer(ch: @This(), write: anytype, read: anytype, _: u16, comptime transfer_config: dma.TransferConfig) void {
-                ch.setup_transfer(write, read, transfer_config);
+            fn try_setup_fixed_transfer(ch: @This(), write: anytype, read: anytype, _: u16, comptime transfer_config: dma.TransferConfig) error{Busy}!void {
+                try ch.try_setup_transfer(write, read, transfer_config);
             }
 
             fn stop(ch: @This()) void {
@@ -766,6 +799,12 @@ test "SPI DMA checks expiry before either channel and rolls back a partial arm" 
             defer tick += 1;
             return tick;
         }
+
+        fn enable_dma_requests(_: @This(), deadline: Deadline, comptime clock: anytype) error{Timeout}!void {
+            try deadline.check(clock());
+        }
+
+        fn disable_dma_requests(_: @This()) void {}
 
         fn abort_transfer(_: @This()) void {
             aborts += 1;

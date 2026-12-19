@@ -1,12 +1,17 @@
 const microzig = @import("microzig");
-pub const d8c = @import("variant").d8c;
-pub const sdio = if (@import("variant").ethernet) @import("sdio.zig") else void;
-pub const eth = if (@import("variant").ethernet) @import("eth.zig") else void;
+const variant = @import("variant").chip;
+pub const d8c = variant == .v30x_d8c or variant == .v307;
+pub const sdio = if (variant == .v307) @import("sdio.zig") else void;
+pub const eth = if (variant == .v307) @import("eth.zig") else void;
 pub const pins = @import("pins.zig");
 pub const gpio = @import("gpio.zig");
 pub const clocks = @import("clocks.zig");
 pub const time = @import("time.zig");
 pub const dma = @import("dma.zig");
+pub const systick_deadline = @import("systick_deadline.zig");
+pub const dma_bounds = @import("dma_bounds.zig");
+pub const flag_clear = @import("flag_clear.zig");
+pub const Claim = @import("claim.zig").Claim;
 pub const i2c = @import("i2c.zig");
 pub const usart = @import("usart.zig");
 pub const usb = @import("usbhs.zig");
@@ -16,12 +21,21 @@ pub const usbfs = @import("usbfs.zig");
 /// This is the fixed internal RC oscillator frequency for CH32V30x
 pub const hsi_frequency: u32 = 8_000_000; // 8 MHz
 
+/// Startup options an application sets in `microzig_options.hal`: the time base, its
+/// `use_tim2_timebase` alias and the clock preset (docs/design/ch32v-startup.md).
+pub const HAL_Options = struct {
+    timebase: ?time.Timebase = null,
+    use_tim2_timebase: ?bool = null,
+    clock_preset: ?clocks.Preset = clocks.board_preset(),
+};
+
 /// Default interrupt handlers provided by the HAL
 pub const default_interrupts: microzig.cpu.InterruptOptions = .{
-    .TIM2 = time.tim2_handler,
+    .NMI = clocks.css_nmi,
+    .TIM2 = if (time.uses_tim2()) time.tim2_handler else null,
 };
 
 /// Initialize HAL subsystems used by default
 pub fn init() void {
-    time.init();
+    clocks.ensure_ready() catch |err| @panic(@errorName(err));
 }

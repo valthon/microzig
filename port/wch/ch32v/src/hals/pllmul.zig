@@ -1,22 +1,12 @@
+const dividers = @import("clock_dividers.zig");
+
 // RM V2.5 §3.4, RCC_CFGR0. Twice the multiplier represents the D8C x6.5 exactly.
 pub const Table = enum {
     standard,
     d8c,
 
     pub fn decode(self: Table, code: u4) u6 {
-        return switch (self) {
-            .standard => switch (code) {
-                15 => 36,
-                else => 2 * (@as(u6, code) + 2),
-            },
-            .d8c => switch (code) {
-                0 => 36,
-                13 => 13,
-                14 => 30,
-                15 => 32,
-                else => 2 * (@as(u6, code) + 2),
-            },
-        };
+        return @intCast(dividers.main_multiplier_twice(code, self == .d8c));
     }
 
     pub fn encode(self: Table, twice_multiplier: u6) ?u4 {

@@ -13,8 +13,7 @@ pub const clock_config: ch32v.clocks.Config = .{
 /// CPU frequency is derived from clock config
 pub const cpu_frequency = clock_config.target_frequency;
 
-/// Board-specific init: set 48 MHz clock, enable SysTick time
+/// Board-specific init: set 48 MHz clock
 pub fn init() void {
-    ch32v.clocks.init(clock_config);
-    ch32v.time.init();
+    ch32v.clocks.init_legacy(clock_config);
 }

@@ -10,8 +10,7 @@
 //! NOTE: Some variants of the ch32v203 have USBD, some have USBFS, and some
 //! have both.
 //!
-//! Prerequisite: `hal.time.init()` must be called before USB init (typically
-//! done in `board.init()`) since we need SysTick for delays.
+//! Startup must establish usable HAL time before USB init.
 
 const std = @import("std");
 const assert = std.debug.assert;
@@ -54,8 +53,7 @@ const USB_PERIPH = if (@hasDecl(peripherals, "USBD")) peripherals.USBD else peri
 /// Base address derived from the peripheral pointer (used for EPR indexed access)
 const USBD_BASE: usize = @intFromPtr(USB_PERIPH);
 
-/// EXTEND peripheral (for D+ pull-up control via USBDPU)
-const EXTEND = peripherals.EXTEND;
+const extend = @import("extend.zig");
 
 /// ISTR packed struct type (field names vary between chips: RST vs RESET)
 const Istr = @TypeOf(USB_PERIPH.ISTR).underlying_type;
@@ -361,6 +359,14 @@ pub fn Polled(comptime setup: Setup, comptime cfg: Config) type {
         staging_buf: [64]u8 = undefined,
 
         pub fn init(self: *Self) void {
+            self.try_init() catch |err| @panic(@errorName(err));
+        }
+
+        pub fn try_init(self: *Self) error{ ClockUnavailable, UnsupportedClock }!void {
+            if (!time.is_usable()) return error.ClockUnavailable;
+            const clocks = @import("clocks.zig");
+            try clocks.enable_usbd_clock();
+            clocks.note_claim();
             log.info("USBD init starting", .{});
             self.interface = .{ .vtable = &vtable };
             self.endpoints = @splat(@splat(.{}));
@@ -392,7 +398,7 @@ pub fn Polled(comptime setup: Setup, comptime cfg: Config) type {
             // Force a clean disconnect/connect cycle so the host detects
             // a fresh device attach (matches WCH EVT USB_Port_Set pattern).
             usb_port_set(false); // pull-up off, drive D+/D- low (SE0)
-            time.delay_us(20_000); // ~20ms disconnect
+            time.delay_us_admitted(20_000); // ~20ms disconnect
             usb_port_set(true); // pins to floating input, pull-up on
         }
 
@@ -851,11 +857,12 @@ pub fn Polled(comptime setup: Setup, comptime cfg: Config) type {
                 // Set D-/D+ to floating input so USB peripheral drives them
                 setup.dm_pin.set_input_mode(.floating);
                 setup.dp_pin.set_input_mode(.floating);
-                // Enable D+ internal 1.5K pull-up
-                EXTEND.EXTEND_CTR.modify(.{ .USBDPU = 1 });
+                // Enable D+ internal 1.5K pull-up. Write zero to preserve the
+                // W1C lock-up cause (RM §33.2.1).
+                extend.modify(.{ .USBDPU = 1 });
             } else {
                 // Disable D+ pull-up
-                EXTEND.EXTEND_CTR.modify(.{ .USBDPU = 0 });
+                extend.modify(.{ .USBDPU = 0 });
                 // Drive D-/D+ low as push-pull outputs → SE0 = disconnect
                 setup.dm_pin.set_output_mode(.general_purpose_push_pull, .max_2MHz);
                 setup.dp_pin.set_output_mode(.general_purpose_push_pull, .max_2MHz);
@@ -872,7 +879,7 @@ pub fn Polled(comptime setup: Setup, comptime cfg: Config) type {
             USB_PERIPH.CNTR.write(.{ .FRES = 1, .PDWN = 0 });
 
             // 2. Wait for analog transceiver startup (tSTARTUP >= 1us)
-            time.delay_us(2); // 2us with margin
+            time.delay_us_admitted(2); // 2us with margin
 
             // 3. Clear FRES to release USB from reset.
             //    EPR registers are held at 0 while FRES=1, so all

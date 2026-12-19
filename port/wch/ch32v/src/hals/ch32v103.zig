@@ -12,7 +12,7 @@ pub const hsi_frequency: u32 = 8_000_000; // 8 MHz
 /// Initialize HAL subsystems used by default
 /// CH32V103: set clock to 48 MHz via HSI PLL; SysTick driver differs on 103, so time is not enabled here.
 pub fn init() void {
-    clocks.init(.{
+    clocks.init_legacy(.{
         .source = .hsi,
         .target_frequency = 48_000_000,
     });

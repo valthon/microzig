@@ -27,7 +27,7 @@ var controller: Controller = .init;
 pub fn init() void {
     hal.clocks.enable_usbhs_clock(.{
         .ref_source = .hse,
-        .ref_source_hz = microzig.board.clock_config.hse_frequency.?,
+        .ref_source_hz = microzig.board.clock_preset.hse_frequency.?,
     });
     device.init();
 }

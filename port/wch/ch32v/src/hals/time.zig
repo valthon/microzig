@@ -4,124 +4,126 @@ const time = microzig.drivers.time;
 
 const peripherals = microzig.chip.peripherals;
 const PFIC = peripherals.PFIC;
-const RCC = peripherals.RCC;
 const TIM2 = peripherals.TIM2;
 
-/// Safely read the 64-bit SysTick counter (CNTH:CNTL).
-///
-/// This implements the standard double-read pattern to avoid race conditions:
-/// 1. Read high register
-/// 2. Read low register
-/// 3. Read high register again
-/// 4. If both high reads match, the value is consistent
-/// 5. Otherwise, the low register rolled over between reads - retry
-///
-/// This ensures we never get a value where low has rolled over but we read the old high value.
-inline fn read_stk_cnt() u64 {
-    while (true) {
-        const high1: u32 = PFIC.STK_CNTH.raw;
-        const low: u32 = PFIC.STK_CNTL.raw;
-        const high2: u32 = PFIC.STK_CNTH.raw;
+const systick = @import("systick_deadline.zig");
 
-        // If high didn't change, we have a consistent reading
-        if (high1 == high2) {
-            return (@as(u64, high1) << 32) | @as(u64, low);
-        }
-        // Otherwise low rolled over between reads, try again
+pub const Timebase = enum { tim2, systick, none };
+
+pub fn selection() Timebase {
+    if (!@hasDecl(microzig, "HAL_Options")) return .tim2;
+    const options = microzig.options.hal;
+    const alias: ?Timebase = if (options.use_tim2_timebase) |enabled|
+        if (enabled) .tim2 else .systick
+    else
+        null;
+    if (options.timebase) |profile| {
+        if (alias != null and alias.? != profile)
+            @compileError("timebase and use_tim2_timebase disagree");
+        return profile;
     }
+    if (alias) |profile| return profile;
+    const root_init = if (@hasDecl(microzig, "has_root_init"))
+        microzig.has_root_init
+    else
+        @hasDecl(@import("root"), "init");
+    if (microzig.config.has_board and @hasDecl(microzig.board, "timebase_default")) {
+        const defaults = microzig.board.timebase_default;
+        return if (root_init) defaults.root else defaults.implicit;
+    }
+    return if (root_init) .systick else .tim2;
 }
 
-// TIM2 is dedicated to the boot clock. The ISR owns the high word.
+pub fn uses_tim2() bool {
+    return selection() == .tim2;
+}
+
 var overflows: u64 = 0;
 var timer_hz: u32 = 0;
 var tick_numerator: u32 = 0;
-var epoch_us: u64 = 0;
 const us_per_second = 1_000_000;
 
-/// Initialize SysTick as a free-running counter for delays.
-///
-/// This configures SysTick to run continuously without interrupts or auto-reload.
-/// CNTH:CNTL together form a 64-bit counter that increments at HCLK rate.
-/// NOTE: This must be called AFTER configuring the system clock to the final frequency.
-fn init_delay_counter() void {
-    // Configure SysTick for free-running mode (no interrupts, no auto-reload)
-    PFIC.STK_CTLR.modify(.{
-        // Turn on the system counter STK
-        .STE = 1,
-        // Disable counter interrupt
-        .STIE = 0,
-        // HCLK for time base (i.e. count 8x faster)
-        .STCLK = 1,
-        // Free-running (no auto-reload)
-        .STRE = 0,
-    });
-
-    // Reset the count registers
-    PFIC.STK_CNTL.raw = 0;
-    PFIC.STK_CNTH.raw = 0;
+pub fn freeze() void {
+    switch (comptime selection()) {
+        .none => {},
+        .systick => {
+            PFIC.STK_CTLR.modify(.{ .STE = 0, .STIE = 0 });
+            _ = systick.read_ticks();
+            PFIC.STK_CTLR.write_raw(0);
+            PFIC.STK_SR.write_raw(0);
+            cpu.interrupt.clear_pending(.SysTick);
+        },
+        .tim2 => {
+            microzig.hal.clocks.enable_peripheral_clock(.TIM2);
+            TIM2.CTLR1.modify(.{ .CEN = 0 });
+            _ = sample_counter(TIM2, 0);
+            TIM2.DMAINTENR.modify(.{ .UIE = 0 });
+            TIM2.INTFR.write_raw(0);
+        },
+    }
 }
 
-/// A SysTick clock for foreground-only firmware. Initialize once after the
-/// final clock switch. Do not also initialize the TIM2 boot clock.
-pub const PolledClock = struct {
-    ticks_per_ms: u32,
+/// Called once by the startup coordinator with global interrupts masked.
+pub fn start(clocks: anytype) void {
+    switch (comptime selection()) {
+        .none => {},
+        .systick => systick.start_counter(clocks.hclk),
+        .tim2 => {
+            // RM V2.5 §3.3.1: APB1 timer input doubles if divided.
+            const frequency = if (clocks.pclk1 == clocks.hclk) clocks.pclk1 else 2 * clocks.pclk1;
+            const divisor = @max(1, frequency / us_per_second);
+            timer_hz = frequency;
+            tick_numerator = divisor * us_per_second;
+            // RM §3.4.6 and §15.4: reset inherited slave, trigger and counter modes.
+            @import("rcc_gate.zig").pulse_reset(.APB1PRSTR, "TIM2RST");
+            TIM2.PSC.write(.{ .PSC = @intCast(divisor - 1) });
+            TIM2.ATRLR.write_raw(0xffff);
+            TIM2.SWEVGR.write(.{ .UG = 1 });
+            TIM2.INTFR.write_raw(0);
+            cpu.interrupt.clear_pending(.TIM2);
+            TIM2.DMAINTENR.modify(.{ .UIE = 1 });
+            TIM2.CTLR1.modify(.{ .CEN = 1 });
+        },
+    }
+}
 
-    pub fn init() PolledClock {
-        init_delay_counter();
-        return .{ .ticks_per_ms = microzig.hal.clocks.get_freqs().hclk / 1000 };
+pub fn enable_irq() void {
+    if (comptime uses_tim2()) cpu.interrupt.enable(.TIM2);
+}
+
+pub fn is_usable() bool {
+    if (comptime uses_tim2()) {
+        if (!microzig.interrupt.globally_enabled() or !cpu.interrupt.is_enabled(.TIM2)) return false;
+    }
+    return is_running();
+}
+
+/// Counter state for a bounded critical section after timed admission.
+pub fn is_running() bool {
+    return switch (comptime selection()) {
+        .none => false,
+        .systick => microzig.hal.clocks.is_ready() and systick.is_running(),
+        .tim2 => microzig.hal.clocks.is_ready() and timer_hz != 0 and
+            TIM2.CTLR1.read().CEN != 0 and TIM2.DMAINTENR.read().UIE != 0,
+    };
+}
+
+pub const PolledClock = struct {
+    origin: u64,
+
+    pub fn init() error{ClockUnavailable}!PolledClock {
+        if (!is_running()) return error.ClockUnavailable;
+        return .{ .origin = get_time_since_boot().to_us() };
     }
 
     pub fn now_us(self: PolledClock) u64 {
-        const ticks = read_stk_cnt();
-        const ms = ticks / self.ticks_per_ms;
-        return ms * 1000 + (ticks % self.ticks_per_ms) * 1000 / self.ticks_per_ms;
+        return get_time_since_boot().to_us() - self.origin;
     }
 
     pub fn now_ms(self: PolledClock) u64 {
-        return read_stk_cnt() / self.ticks_per_ms;
+        return self.now_us() / 1000;
     }
 };
-
-/// Start the TIM2 boot clock and the free-running SysTick delay counter.
-/// Boot time stays monotonic across reinitialization. TIM2 ticks between a
-/// system clock switch and this call are scaled at the old rate, which can
-/// skew elapsed time and deadlines spanning the switch.
-pub fn init() void {
-    const cs = microzig.interrupt.enter_critical_section();
-    defer cs.leave();
-
-    const clocks = microzig.hal.clocks.get_freqs();
-    // CH32F/V20x_V30x_V31x RM §3.3.1: TIM2 gets PCLK1, doubled
-    // when the PB1 divider is greater than one.
-    const frequency = if (clocks.pclk1 == clocks.hclk) clocks.pclk1 else 2 * clocks.pclk1;
-    asm volatile ("" ::: .{ .memory = true });
-    if (timer_hz == frequency) return;
-
-    if (timer_hz == 0) {
-        init_delay_counter();
-        RCC.APB1PCENR.raw |= 1 << 0;
-    }
-    TIM2.CTLR1.modify(.{ .CEN = 0 });
-    TIM2.DMAINTENR.modify(.{ .UIE = 0 });
-    // With CNT stopped and its ISR masked, include any pending wrap
-    // before UG resets CNT and sets its own update flag (RM §15.4.1, §15.4.6).
-    if (timer_hz != 0)
-        epoch_us += ticks_to_us(sample_counter(TIM2, overflows), tick_numerator, timer_hz);
-    overflows = 0;
-
-    const divisor = @max(1, frequency / us_per_second);
-    timer_hz = frequency;
-    tick_numerator = divisor * us_per_second;
-    TIM2.PSC.write(.{ .PSC = @intCast(divisor - 1) });
-    // RM §15.4.10 and §15.4.13: use the full 16-bit up-counter period.
-    TIM2.ATRLR.write_raw(0xffff);
-    TIM2.SWEVGR.write(.{ .UG = 1 });
-    TIM2.INTFR.write_raw(0);
-    TIM2.DMAINTENR.modify(.{ .UIE = 1 });
-    TIM2.CTLR1.modify(.{ .CEN = 1 });
-    cpu.interrupt.enable(.TIM2);
-    asm volatile ("" ::: .{ .memory = true });
-}
 
 /// TIM2 interrupt handler.
 ///
@@ -158,85 +160,117 @@ fn ticks_to_us(ticks: u64, numerator: u32, frequency: u32) u64 {
     return ticks / frequency * numerator + (ticks % frequency) * numerator / frequency;
 }
 
-/// Get the current time since boot. TIM2 must service every rollover
-/// (about 65.5 ms apart at 1 MHz). One pending rollover is included
-/// before its handler runs. Timeout guarantees require TIM2 IRQ service.
-/// Do not mask TIM2 or global interrupts across a timed wait.
-pub fn get_time_since_boot() time.Absolute {
-    const snapshot = blk: {
-        const cs = microzig.interrupt.enter_critical_section();
-        defer cs.leave();
-
-        asm volatile ("" ::: .{ .memory = true });
-        if (timer_hz == 0) return .from_us(0);
-        const counter = .{
-            .ticks = sample_counter(TIM2, overflows),
-            .epoch = epoch_us,
-            .numerator = tick_numerator,
-            .frequency = timer_hz,
-        };
-        asm volatile ("" ::: .{ .memory = true });
-        break :blk counter;
-    };
-    return .from_us(snapshot.epoch + ticks_to_us(snapshot.ticks, snapshot.numerator, snapshot.frequency));
+/// Convert a finite absolute deadline to the first expired raw tick.
+pub fn boot_tick_limit(deadline: time.Deadline) ?u64 {
+    if (!deadline.can_be_reached()) return null;
+    return ticks_for_us(deadline.timeout.to_us());
 }
 
-/// Sleep for the specified number of milliseconds using the TIM2 boot clock.
-pub fn sleep_ms(time_ms: u32) void {
-    const deadline = get_time_since_boot().add_duration(time.Duration.from_ms(time_ms));
-    while (deadline.is_reached_by(get_time_since_boot()) == false) {
-        asm volatile ("" ::: .{ .memory = true });
+fn ticks_for_us(us: u64) ?u64 {
+    const numerator = if (comptime uses_tim2()) tick_numerator else us_per_second;
+    const hz = if (comptime uses_tim2()) timer_hz else tick_hz();
+    if (numerator == 0 or hz == 0) @panic("CH32V time is unavailable");
+    const ticks = (@as(u128, us) * hz + numerator - 1) / numerator;
+    return if (ticks <= @import("std").math.maxInt(u64)) @intCast(ticks) else null;
+}
+
+pub fn get_ticks() u64 {
+    if (!microzig.hal.clocks.is_ready()) @panic("CH32V time is unavailable");
+    switch (comptime selection()) {
+        .none => @panic("CH32V time is unavailable"),
+        .systick => return systick.read_ticks(),
+        .tim2 => {
+            if (timer_hz == 0) @panic("CH32V time is unavailable");
+            const cs = microzig.interrupt.enter_critical_section();
+            defer cs.leave();
+            return sample_counter(TIM2, overflows);
+        },
     }
 }
 
-/// Sleep for the specified number of microseconds.
+pub fn tick_hz() u32 {
+    if (!microzig.hal.clocks.is_ready()) @panic("CH32V time is unavailable");
+    return switch (comptime selection()) {
+        .none => @panic("CH32V time is unavailable"),
+        .systick => systick.frequency(),
+        .tim2 => if (tick_numerator != 0)
+            @intCast(@as(u64, timer_hz) * us_per_second / tick_numerator)
+        else
+            @panic("CH32V time is unavailable"),
+    };
+}
+
+/// TIM2 requires interrupt service before another rollover after a pending wrap.
+pub fn get_time_since_boot() time.Absolute {
+    return switch (comptime selection()) {
+        .none => @panic("CH32V time is unavailable"),
+        .systick => .from_us(systick.ticks_to_us(get_ticks(), tick_hz())),
+        .tim2 => if (timer_hz != 0)
+            .from_us(ticks_to_us(get_ticks(), tick_numerator, timer_hz))
+        else
+            @panic("CH32V time is unavailable"),
+    };
+}
+
+pub fn sleep_ms(time_ms: u32) void {
+    sleep_us(@as(u64, time_ms) * 1000);
+}
+
 pub fn sleep_us(time_us: u64) void {
-    // Busy-wait using the cycle counter in safe chunks to avoid overflow.
+    if (time_us == 0) return;
+    if (!is_usable()) @panic("CH32V time is unavailable");
     var remaining = time_us;
     while (remaining > 0) {
-        const chunk: u32 = @intCast(@min(remaining, 1_000_000)); // <= 1s per iteration
-        delay_us(chunk);
+        const chunk: u32 = @intCast(@min(remaining, 1_000_000));
+        delay_us_admitted(chunk);
         remaining -= chunk;
     }
 }
 
-/// Busy-wait for the specified number of microseconds using SysTick.
-///
-/// Uses SysTick as a free-running 64-bit counter. This provides:
-/// - No interrupt conflicts (SysTick runs with no interrupts, TIM2 handles timing)
-/// - 64-bit range (practically unlimited delays)
-/// - Immune to interrupt latency (counter runs continuously)
-/// - Direct hardware access, no wrapping concerns
 pub fn delay_us(us: u32) void {
     if (us == 0) return;
-
-    const freq: u32 = microzig.hal.clocks.get_sysclk();
-
-    // SysTick counter runs at HCLK
-    // Calculate ticks needed for the delay
-    const ticks_per_us: u32 = freq / 1_000_000;
-    const ticks: u64 = @as(u64, us) * @as(u64, ticks_per_us);
-
-    // Read 64-bit counter using safe double-read pattern
-    const start = read_stk_cnt();
-
-    // Wait until enough ticks have elapsed
-    while (true) {
-        const current = read_stk_cnt();
-
-        if (current - start >= ticks) break;
-        asm volatile ("" ::: .{ .memory = true });
-    }
+    if (!is_usable()) @panic("CH32V time is unavailable");
+    delay_us_admitted(us);
 }
 
-/// Deadlines require TIM2 IRQ service as described by get_time_since_boot.
-pub fn deadline_in_ms(time_ms: u32) microzig.drivers.time.Deadline {
-    return .init_relative(get_time_since_boot(), .from_ms(time_ms));
+/// For a timed operation already admitted by its foreground entry point.
+/// A TIM2 caller holding off IRQ service must stay within half a rollover.
+pub fn delay_us_admitted(us: u32) void {
+    if (us == 0) return;
+    const ticks = ticks_for_us(us).? + 1;
+    const start_ticks = get_ticks();
+    while (get_ticks() -% start_ticks < ticks) {}
 }
 
-/// Deadlines require TIM2 IRQ service as described by get_time_since_boot.
-pub fn deadline_in_us(time_us: u64) microzig.drivers.time.Deadline {
-    return .init_relative(get_time_since_boot(), .from_us(time_us));
+/// Raw deadline for short peripheral waits on the selected HAL counter.
+pub fn tick_deadline_after(duration: time.Duration) systick.TickDeadline {
+    const budget = ticks_for_us(duration.to_us());
+    return .{ .start = get_ticks(), .budget = if (duration.to_us() == 0) 0 else if (budget) |ticks| ticks +| 1 else @import("std").math.maxInt(u64) };
+}
+
+pub fn deadline_in_ms(time_ms: u32) time.Deadline {
+    return deadline_in_us(@as(u64, time_ms) * 1000);
+}
+
+pub fn deadline_after(duration: time.Duration) time.Deadline {
+    return deadline_in_us(duration.to_us());
+}
+
+pub fn deadline_in_us(time_us: u64) time.Deadline {
+    if (!is_usable()) @panic("CH32V time is unavailable");
+    return deadline_after_admitted(.from_us(time_us));
+}
+
+/// Sample the selected counter after foreground admission, including within
+/// a bounded critical section. The caller supplies IRQ service for long waits.
+pub fn deadline_after_admitted(duration: time.Duration) time.Deadline {
+    const time_us = duration.to_us();
+    const now = get_time_since_boot().to_us();
+    const latest = @import("std").math.maxInt(u64) - 1;
+    const scale = if (comptime uses_tim2()) tick_numerator else us_per_second;
+    const rate = if (comptime uses_tim2()) timer_hz else tick_hz();
+    const quantum = (scale + rate - 1) / rate;
+    return .init_absolute(.from_us(@min(latest, now +| time_us +| if (time_us == 0) 0 else quantum)));
 }
 
 /// Poll only before the deadline, and recheck the clock before returning a
@@ -313,39 +347,6 @@ test "deadline takes precedence over readiness or a hardware error observed late
     try testing.expectError(error.Timeout, wait_until_ready(@as(error{HardwareFailure}!bool, error.HardwareFailure), Fake.poll, deadline, Fake.now, 1));
 }
 
-test "TIM2 reinitialization preserves elapsed time and services a pending wrap" {
-    const testing = @import("std").testing;
-
-    try testing.expectEqual(0, get_time_since_boot().to_us());
-    init();
-    try testing.expectEqual(7, TIM2.PSC.read().PSC);
-    try testing.expectEqual(1, TIM2.CTLR1.read().CEN);
-    try testing.expectEqual(1, TIM2.DMAINTENR.read().UIE);
-    try testing.expect(microzig.interrupt.enabled);
-
-    TIM2.INTFR.raw = 1;
-    tim2_handler();
-    TIM2.CNT.raw = 3;
-    PFIC.STK_CNTL.raw = 123;
-
-    init();
-    try testing.expectEqual(65_539, get_time_since_boot().to_us());
-    try testing.expectEqual(3, TIM2.CNT.read().CNT);
-    try testing.expectEqual(123, PFIC.STK_CNTL.raw);
-
-    TIM2.INTFR.raw = 1;
-    TIM2.CNT.raw = 7;
-    microzig.hal.clocks.frequency = 48_000_000;
-    init();
-    try testing.expectEqual(47, TIM2.PSC.read().PSC);
-    try testing.expectEqual(131_079, get_time_since_boot().to_us());
-    // A pending IRQ delivered after the handoff must see the cleared flag.
-    tim2_handler();
-    TIM2.CNT.raw = 10;
-    try testing.expectEqual(131_089, get_time_since_boot().to_us());
-    try testing.expect(microzig.interrupt.enabled);
-}
-
 test "TIM2 snapshots count through delayed interrupt and pending rollover" {
     const Fake = struct {
         const Status = struct {
@@ -414,4 +415,27 @@ test "TIM2 snapshots count through delayed interrupt and pending rollover" {
     timer = .{ .INTFR = .{ .before = 0, .after = 0 }, .CNT = .{ .before = 4, .after = 0 } };
     try testing.expectEqual(65_540, sample_counter(&timer, 1));
     try testing.expectEqual(2000, ticks_to_us(2100, 21_000_000, 22_050_000));
+}
+
+test "TIM2 release rejects a sample advanced during scaled timestamp conversion" {
+    const testing = @import("std").testing;
+    const old = .{ timer_hz, tick_numerator, overflows, TIM2.CNT.raw, TIM2.INTFR.raw };
+    defer {
+        timer_hz = old[0];
+        tick_numerator = old[1];
+        overflows = old[2];
+        TIM2.CNT.write_raw(old[3]);
+        TIM2.INTFR.write_raw(old[4]);
+    }
+    timer_hz = 12_288_000;
+    tick_numerator = 12_000_000;
+    overflows = 0;
+    TIM2.INTFR.write_raw(0);
+    const cs = microzig.interrupt.enter_critical_section();
+    defer cs.leave();
+    TIM2.CNT.write_raw(1023);
+    const release = @import("systick_deadline.zig").BootDeadline.init(.init_absolute(.from_us(1000)));
+    try release.check();
+    TIM2.CNT.write_raw(1024);
+    try testing.expectError(error.Timeout, release.check());
 }

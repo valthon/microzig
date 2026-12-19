@@ -15,7 +15,8 @@ const mac = peripherals.ETHERNET_MAC;
 const dma = peripherals.ETHERNET_DMA;
 const mmc = peripherals.ETHERNET_MMC;
 const rcc = peripherals.RCC;
-const extend = peripherals.EXTEND;
+const rcc_gate = @import("rcc_gate.zig");
+const extend = @import("extend.zig");
 const signature = peripherals.DEVICE_SIGNATURE;
 
 const rx_count = 4;
@@ -143,16 +144,19 @@ pub const Ethernet = struct {
     /// Keep this handle stationary, and use one handle for the peripheral.
     /// Call from a single foreground context with a running PolledClock.
     pub fn init(self: *Ethernet, clock: PolledClock, address: [6]u8) InitError!void {
+        if (!clocks.is_ready()) return error.UnsupportedClock;
         if (self.phase != .off) return error.AlreadyInitialized;
         // RM Table 10-44: enabling ETHMAC moves the SDIO D0/D1 pair.
         const ahb = rcc.AHBPCENR.read();
         if (ahb.SDIOEN != 0 and ahb.ETHMACEN == 0) return error.PinsInUse;
         if (address[0] & 1 != 0 or std.mem.allEqual(u8, &address, 0)) return error.InvalidMac;
-        if (clocks.get_freqs().hclk < 50_000_000 or rcc.CTLR.read().HSERDY == 0)
-            return error.UnsupportedClock;
         const ctl = rcc.CTLR.read();
+        if (ctl.HSERDY == 0) return error.UnsupportedClock;
         // PREDIV2 is shared with PLL2 (RM §3.4, RCC_CFGR2).
         if (ctl.PLL2ON != 0 or ctl.PLL3ON != 0) return error.ClockInUse;
+        if (!@import("time.zig").is_usable()) return error.UnsupportedClock;
+        const rates = clocks.try_get_freqs() orelse return error.UnsupportedClock;
+        if (rates.hclk < 50_000_000) return error.UnsupportedClock;
         const pll = pllmul.pll3_settings(clocks.hse_frequency()) orelse return error.UnsupportedClock;
         rcc.CFGR2.modify(.{ .PREDIV2 = pll.div, .PLL3MUL = pll.mul });
         rcc.CTLR.modify(.{ .PLL3ON = 1 });
@@ -170,6 +174,7 @@ pub const Ethernet = struct {
         self.random = @as(u32, address[3]) << 16 | @as(u32, address[4]) << 8 | address[5];
         clocks.enable_peripheral_clock(.Ethernet);
         self.begin_negotiating(clock.now_ms());
+        clocks.note_claim();
     }
 
     pub fn deinit(self: *Ethernet) void {
@@ -184,8 +189,8 @@ pub const Ethernet = struct {
         // The AHB reset quiesces every DMA access before the caller can reuse
         // the handle, even if a frame or an SMI request was still in flight.
         reset_mac();
-        extend.EXTEND_CTR.modify(.{ .ETH10M = 0 });
-        rcc.AHBPCENR.modify(.{ .ETHMACTXEN = 0, .ETHMACRXEN = 0 });
+        set_rmii_speed(.{ .ETH10M = 0 });
+        rcc_gate.modify(.AHBPCENR, .{ .ETHMACTXEN = 0, .ETHMACRXEN = 0 });
         rcc.CTLR.modify(.{ .PLL3ON = 0 });
         self.phase = .off;
         self.step = .idle;
@@ -523,7 +528,7 @@ pub const Ethernet = struct {
         self.phase = .negotiating;
         self.judge_link_at = 0;
         // Enable the PHY before the AHB reset so full duplex is advertised.
-        extend.EXTEND_CTR.modify(.{ .ETH10M = 1, .ETHRGMII = 0 });
+        set_rmii_speed(.{ .ETH10M = 1, .ETHRGMII = 0 });
         reset_mac();
         self.begin_dma_reset(now, .negotiate_dma_reset);
     }
@@ -611,15 +616,14 @@ pub const Ethernet = struct {
     }
 
     fn phy_off(self: *Ethernet, now: u64) void {
-        extend.EXTEND_CTR.modify(.{ .ETH10M = 0 });
+        set_rmii_speed(.{ .ETH10M = 0 });
         self.step = .cooldown_wait;
         self.deadline = now + cooldown_ms;
     }
 };
 
 fn reset_mac() void {
-    rcc.AHBRSTR.modify(.{ .ETHMACRST = 1 });
-    rcc.AHBRSTR.modify(.{ .ETHMACRST = 0 });
+    rcc_gate.pulse_reset(.AHBRSTR, "ETHMACRST");
 }
 
 fn swap_pairs(mdix: u16) u16 {
@@ -650,4 +654,20 @@ fn release_to_dma(desc: *volatile ring.Descriptor, status: u32) void {
     dma_fence();
     desc.status = status | ring.own;
     dma_fence();
+}
+
+fn set_rmii_speed(fields: anytype) void {
+    extend.modify(fields);
+}
+
+test "Ethernet RMII changes preserve the lock-up reset cause" {
+    const control = &peripherals.EXTEND.EXTEND_CTR;
+    control.latched = true;
+    control.pending_clear = false;
+    defer control.* = .{};
+    set_rmii_speed(.{ .ETH10M = 1, .ETHRGMII = 0 });
+    try std.testing.expectEqual(1, control.read().ETH10M);
+    try std.testing.expect(control.latched);
+    set_rmii_speed(.{ .ETH10M = 0 });
+    try std.testing.expect(control.latched);
 }

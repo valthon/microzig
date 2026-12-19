@@ -21,6 +21,10 @@ pub const panic = microzig.panic;
 
 pub const std_options = microzig.std_options(.{});
 
+pub const microzig_options: microzig.Options = .{
+    .hal = if (microzig.config.has_board and @hasField(microzig.HAL_Options, "clock_preset")) .{ .clock_preset = null } else .{},
+};
+
 comptime {
     _ = microzig.export_startup();
 }

@@ -5,16 +5,15 @@ pub const chip = @import("chip");
 const ch32v = microzig.hal;
 
 /// Clock configuration for this board
-pub const clock_config: ch32v.clocks.Config = .{
+pub const clock_preset: ch32v.clocks.Preset = .{
     .source = .hsi,
     .target_frequency = 48_000_000,
 };
 
 /// CPU frequency is derived from clock config
-pub const cpu_frequency = clock_config.target_frequency;
+pub const cpu_frequency = clock_preset.target_frequency;
 
-/// Board-specific init: set 48 MHz clock, enable SysTick time
+/// Board-specific init: bring up the resolved clock preset and time base if startup has not.
 pub fn init() void {
-    ch32v.clocks.init(clock_config);
-    ch32v.time.init();
+    ch32v.clocks.ensure_ready() catch |err| @panic(@errorName(err));
 }
