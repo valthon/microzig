@@ -1,4 +1,5 @@
 const std = @import("std");
+const root = @import("root");
 const builtin = @import("builtin");
 const microzig = @import("microzig");
 
@@ -24,24 +25,51 @@ comptime {
     if (!builtin.is_test) _ = microzig.export_startup();
 }
 
-const USB_Device = hal.usb.Polled(board.usb_setup, .{});
+const configured_usbd = @hasDecl(hal.usb, "PolledConfigured");
+const USB_Device = if (configured_usbd)
+    hal.usb.PolledConfigured(board.usb_setup, .{}, usb_options(hal.usb.device_capabilities), USB_Configuration)
+else
+    hal.usb.Polled(board.usb_setup, .{});
 
-const USB_Controller = usb.DeviceController(.{
-    .bcd_usb = .v2_00,
-    .device_triple = .unspecified,
-    .vendor = .{ .id = 0x1209, .str = "MicroZig" },
-    .product = .{ .id = 0x0001, .str = board.product_string },
-    .bcd_device = .v1_00,
-    .serial = "someserial",
-    .device_capabilities = USB_Device.device_capabilities,
-}, &.{usb.Configuration(
+const USB_Controller = if (configured_usbd)
+    USB_Device.Controller
+else
+    usb.DeviceController(usb_options(USB_Device.device_capabilities), &.{USB_Configuration});
+
+fn usb_options(capabilities: usb.DeviceCapabilities) usb.Options {
+    return .{
+        .bcd_usb = .v2_00,
+        .device_triple = .unspecified,
+        .vendor = .{ .id = 0x1209, .str = "MicroZig" },
+        .product = .{ .id = 0x0001, .str = board.product_string },
+        .bcd_device = .v1_00,
+        .serial = if (@hasDecl(root, "ch32v_usb_serial"))
+            root.ch32v_usb_serial
+        else if (@hasDecl(board, "usb_serial"))
+            board.usb_serial
+        else
+            "someserial",
+        .device_capabilities = capabilities,
+    };
+}
+
+const USB_Configuration = usb.Configuration(
     .{ .attributes = .{ .self_powered = false }, .max_current_ma = 50 },
     .{ .serial = usb.drivers.CDC{ .itf_notifi_str = "Board CDC", .itf_data_str = "Board CDC Data" } },
-)});
+);
 
 pub var usb_dev: USB_Device = undefined;
 
 var usb_controller: USB_Controller = .init;
+
+/// Poll until the host submits a byte. Bench applications can then send a
+/// complete report to a terminal that is already open.
+pub fn command_received() bool {
+    usb_dev.poll(false, &usb_controller);
+    const drivers = usb_controller.drivers() orelse return false;
+    var command: [64]u8 = undefined;
+    return drivers.serial.read(&command) != 0;
+}
 
 pub fn main() !void {
     // Board brings up clocks and time

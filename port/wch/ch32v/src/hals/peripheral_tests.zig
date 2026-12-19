@@ -8,6 +8,8 @@ test {
     _ = @import("claim.zig");
     _ = @import("dma_bounds.zig");
     _ = @import("flag_clear.zig");
+    _ = @import("adc_logic.zig");
+    _ = @import("timer_logic.zig");
     _ = @import("can_protocol.zig");
     _ = @import("can_mode_request.zig");
     _ = @import("can_resources.zig");

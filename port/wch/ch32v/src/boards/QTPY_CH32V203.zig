@@ -4,6 +4,7 @@ const hal = @import("microzig").hal;
 const Pin = hal.gpio.Pin;
 
 pub const product_string = "Adafruit QT Py CH32V203";
+pub const usb_serial = "someserial";
 pub const selftest_serial_string = "CH32V-SELFTEST";
 
 pub const usb_driver: hal.USB_Driver = .usbd;

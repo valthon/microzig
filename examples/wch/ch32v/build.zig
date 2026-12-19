@@ -10,6 +10,8 @@ const MicroBuild = microzig.MicroBuild(.{
 pub fn build(b: *std.Build) void {
     const optimize = b.standardOptimizeOption(.{});
     const usb_console = b.option(bool, "usb_console", "log from the YD board storage and Ethernet examples on USB instead of USART1") orelse false;
+    const ambient = b.option(i32, "adc-ambient-c", "Ambient temperature for the ADC self-test (C)") orelse 25;
+    const vdda = b.option(u16, "adc-vdda-mv", "QT Py analog supply for the ADC self-test (mV)") orelse 3300;
     const maybe_example = b.option([]const u8, "example", "only build matching examples");
 
     const data_pins = b.option(DataPins, "data_pins", "SD card D0/D1 route") orelse .auto;
@@ -75,6 +77,8 @@ pub fn build(b: *std.Build) void {
         .{ .target = mb.ports.ch32v.boards.ch32v203.suzuduino_uno_v1b, .name = "suzuduino_usb_cdc", .file = "src/usb_cdc.zig" },
         .{ .target = mb.ports.ch32v.boards.ch32v203.lana_tny, .name = "lana_tny_usb_cdc", .file = "src/usb_cdc.zig" },
         .{ .target = mb.ports.ch32v.boards.ch32v203.qtpy_ch32v203, .name = "qtpy_ch32v203_usb_cdc", .file = "src/usb_cdc.zig" },
+        .{ .target = mb.ports.ch32v.boards.ch32v203.qtpy_ch32v203, .name = "qtpy_ch32v203_selftest_adc", .file = "src/selftest_adc.zig" },
+        .{ .target = mb.ports.ch32v.boards.ch32v203.qtpy_ch32v203, .name = "qtpy_ch32v203_selftest_timer", .file = "src/selftest_timer.zig" },
         .{ .target = mb.ports.ch32v.boards.ch32v203.qtpy_ch32v203, .name = "qtpy_ch32v203_selftest_can", .file = "src/selftest_can.zig" },
         .{ .target = mb.ports.ch32v.boards.ch32v203.lana_tny, .name = "lana_tny_dma", .file = "src/dma.zig" },
         .{ .target = mb.ports.ch32v.boards.ch32v203.lana_tny, .name = "lana_tny_ws2812", .file = "src/ws2812.zig" },
@@ -108,6 +112,9 @@ pub fn build(b: *std.Build) void {
             .file = "src/sd_ethernet.zig",
             .network = true,
         },
+
+        .{ .target = mb.ports.ch32v.chips.ch32v203xb, .name = "ch32v203rb_adc_timer_compile", .file = "src/adc_timer_compile.zig", .compile_only = true },
+        .{ .target = mb.ports.ch32v.chips.ch32v307xc, .name = "ch32v307_adc_timer_compile", .file = "src/adc_timer_compile.zig", .compile_only = true },
 
         // CH32V30x
         .{ .target = mb.ports.ch32v.chips.ch32v303xb, .name = "empty_ch32v303", .file = "src/empty.zig" },
@@ -179,10 +186,22 @@ pub fn build(b: *std.Build) void {
             fw.exe.root_module.addOptions("config", config);
         }
 
+        if (std.mem.eql(u8, example.name, "qtpy_ch32v203_selftest_adc")) {
+            const options = b.addOptions();
+            options.addOption(i32, "ambient_c", ambient);
+            options.addOption(u16, "vdda_mv", vdda);
+            fw.exe.root_module.addOptions("adc_bench", options);
+        }
+
         // Keep the accelerometer example within the LANA TNY's 32 KiB.
         // ReleaseSmall panic handling does not unwind.
         if (optimize == .small and std.mem.eql(u8, example.name, "lana_tny_i2c_accel"))
             fw.exe.root_module.unwind_tables = .none;
+
+        if (example.compile_only) {
+            b.getInstallStep().dependOn(&fw.exe.step);
+            continue;
+        }
 
         // `install_firmware()` is the MicroZig pendant to `Build.installArtifact()`
         // and allows installing the firmware as a typical firmware file.
@@ -212,4 +231,5 @@ const Example = struct {
     file: []const u8,
     network: bool = false,
     fat: bool = false,
+    compile_only: bool = false,
 };
