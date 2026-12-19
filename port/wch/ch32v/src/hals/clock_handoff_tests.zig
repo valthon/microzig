@@ -50,6 +50,15 @@ test "standard direct startup falls back from unknown HSE, clears PFIC and locks
 
     try std.testing.expectError(error.ClockUnavailable, time.PolledClock.init());
     try std.testing.expectError(error.ClockUnavailable, @import("dma.zig").Channel.Ch1.reserve_peripheral());
+    const backup = @import("backup.zig");
+    const power = @import("power.zig");
+    try std.testing.expectError(error.ClockUnconfigured, power.enable_backup_access());
+    try std.testing.expectError(error.ClockUnconfigured, backup.configure_tamper(.{ .active_high = true }));
+    try std.testing.expectError(error.ClockUnconfigured, backup.write_before(1, 1, .no_deadline));
+    try std.testing.expectEqual(0, rcc.APB1PCENR.raw);
+    try backup.write(1, 0xabcd);
+    try std.testing.expectEqual(0xabcd, backup.read(1));
+    try std.testing.expect(!@import("watchdog.zig").reset_cause().iwdg);
     try clocks.init();
     try std.testing.expect(!rcc.CFGR0.removed_pll_prescaler);
     try std.testing.expectEqual(0, rcc.CFGR0.read().SWS);
@@ -190,6 +199,60 @@ test "YD board reuses implicit or explicitly selected TIM2" {
     try std.testing.expectError(error.ClockLocked, clocks.init());
 }
 
+test "TIM2 RTC startup commits its prescaler on every init and admits only foreground callers" {
+    const rtc = @import("rtc.zig");
+    const backup = @import("backup.zig");
+    const power = @import("power.zig");
+    try clocks.init();
+    try std.testing.expect(time.uses_tim2());
+    try std.testing.expect(time.is_usable());
+    try std.testing.expectEqual(0, rcc.BDCTLR.read().RTCEN);
+    const deadline = time.deadline_after(.from_ms(1));
+    {
+        const cs = microzig.interrupt.enter_critical_section();
+        defer cs.leave();
+        try std.testing.expectError(error.ClockUnconfigured, rtc.Rtc.init(.{ .source = .lsi }, .from_ms(1)));
+        try std.testing.expectError(error.ClockUnconfigured, backup.read_before(1, deadline));
+        try std.testing.expectError(error.ClockUnconfigured, backup.write_before(1, 1, deadline));
+        try std.testing.expectError(error.ClockUnconfigured, power.enable_backup_access_before(deadline));
+        try std.testing.expectEqual(0, peripherals.PWR.CTLR.read().DBP);
+        try std.testing.expectEqual(0, rcc.BDCTLR.read().RTCEN);
+    }
+    const device = try rtc.Rtc.init(.{ .source = .lsi }, .from_ms(1));
+    try std.testing.expectEqual(1, rcc.BDCTLR.read().RTCEN);
+    try std.testing.expectEqual(2, rcc.BDCTLR.read().RTCSEL);
+    try std.testing.expectEqual(38_999, peripherals.RTC.PSCRL.read().PRL);
+
+    _ = try device.resync();
+    try device.set_alarm(42, .from_ms(1));
+    try std.testing.expectEqual(42, peripherals.RTC.ALRML.read().ALR);
+    try device.set_counter(123, .from_ms(1));
+    try std.testing.expectEqual(123, try device.counter());
+
+    // A running RTC takes a new prescaler on the next init and keeps its count.
+    device.deinit();
+    const warm = try rtc.Rtc.init(.{ .source = .lsi, .prescaler = 4_874 }, .from_ms(1));
+    try std.testing.expectEqual(4_874, peripherals.RTC.PSCRL.read().PRL);
+    try std.testing.expectEqual(123, try warm.counter());
+    warm.deinit();
+
+    // An interrupted init can leave RTCSEL set with RTCEN clear.
+    rcc.BDCTLR.modify(.{ .RTCEN = 0 });
+    try std.testing.expectError(error.SourceLocked, rtc.Rtc.init(.{ .source = .lse }, .from_ms(1)));
+    const resumed = try rtc.Rtc.init(.{ .source = .lsi }, .from_ms(1));
+    try std.testing.expectEqual(1, rcc.BDCTLR.read().RTCEN);
+    try std.testing.expectEqual(38_999, peripherals.RTC.PSCRL.read().PRL);
+
+    const cs = microzig.interrupt.enter_critical_section();
+    defer cs.leave();
+    try std.testing.expectError(error.ClockUnconfigured, resumed.resync());
+    try std.testing.expectError(error.ClockUnconfigured, resumed.set_alarm(0, .from_ms(1)));
+    try std.testing.expectError(error.ClockUnconfigured, resumed.set_counter(0, .from_ms(1)));
+    try std.testing.expectError(error.ClockUnconfigured, resumed.counter());
+    try std.testing.expectEqual(42, peripherals.RTC.ALRML.read().ALR);
+    try std.testing.expectEqual(123, peripherals.RTC.CNTL.read().CNT);
+}
+
 test "TIM2 admitted recovery deadline and USB delays can sample under the mask" {
     try clocks.init();
     try std.testing.expect(time.uses_tim2());
@@ -213,4 +276,22 @@ test "TIM2 admitted recovery deadline and USB delays can sample under the mask" 
 
 test {
     _ = @import("can.zig");
+    _ = @import("flash.zig");
+}
+
+test "TIM2 IWDG startup admits before writing LSI or watchdog registers" {
+    const iwdg = @import("watchdog.zig").iwdg;
+    const config: iwdg.Config = .{ .timeout_us = 100_000, .bound = .at_least };
+    try clocks.init();
+    try std.testing.expect(time.uses_tim2());
+    {
+        const cs = microzig.interrupt.enter_critical_section();
+        defer cs.leave();
+        try std.testing.expectError(error.ClockUnconfigured, iwdg.start(config));
+        try std.testing.expectEqual(0, rcc.RSTSCKR.read().LSION);
+        try std.testing.expectEqual(0, peripherals.IWDG.CTLR.raw);
+    }
+    try iwdg.start(config);
+    try std.testing.expectEqual(1, rcc.RSTSCKR.read().LSION);
+    try std.testing.expectEqual(0xcccc, peripherals.IWDG.CTLR.raw);
 }

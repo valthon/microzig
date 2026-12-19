@@ -50,6 +50,15 @@ pub fn build(b: *std.Build) void {
     // to span from flash (0x0) to RAM (0x20000000) = 512MB of zeros.
     const gnu_objcopy = b.findProgram(.{ .names = &.{"riscv64-unknown-elf-objcopy"} });
 
+    const qtpy = mb.ports.ch32v.boards.ch32v203.qtpy_ch32v203;
+    var flash_bench_chip = qtpy.chip;
+    const flash_bench_memory = b.allocator.dupe(microzig.MemoryRegion, qtpy.chip.memory_regions) catch @panic("out of memory");
+    // The stall benchmark is the only image that deliberately keeps code
+    // beyond R0WAIT. Leave its final 32 KiB free for destructive trials.
+    flash_bench_memory[0].length = 192 * 1024;
+    flash_bench_chip.memory_regions = flash_bench_memory;
+    const flash_bench = qtpy.derive(.{ .chip = flash_bench_chip });
+
     const available_examples = [_]Example{
         // CH32V003
         .{ .target = mb.ports.ch32v.chips.ch32v003x4, .name = "empty_ch32v003", .file = "src/empty.zig" },
@@ -115,6 +124,10 @@ pub fn build(b: *std.Build) void {
 
         .{ .target = mb.ports.ch32v.chips.ch32v203xb, .name = "ch32v203rb_adc_timer_compile", .file = "src/adc_timer_compile.zig", .compile_only = true },
         .{ .target = mb.ports.ch32v.chips.ch32v307xc, .name = "ch32v307_adc_timer_compile", .file = "src/adc_timer_compile.zig", .compile_only = true },
+
+        .{ .target = flash_bench, .name = "qtpy_ch32v203_selftest_flash", .file = "src/selftest_flash.zig" },
+        .{ .target = qtpy, .name = "qtpy_ch32v203_selftest_wdg", .file = "src/selftest_wdg.zig" },
+        .{ .target = qtpy, .name = "qtpy_ch32v203_selftest_rtc", .file = "src/selftest_rtc.zig" },
 
         // CH32V30x
         .{ .target = mb.ports.ch32v.chips.ch32v303xb, .name = "empty_ch32v303", .file = "src/empty.zig" },
@@ -201,6 +214,12 @@ pub fn build(b: *std.Build) void {
         if (example.compile_only) {
             b.getInstallStep().dependOn(&fw.exe.step);
             continue;
+        }
+
+        if (example.target == flash_bench) {
+            // This bench leaves the last 32 KiB untouched by the linked
+            // image and does not unwind on panic.
+            fw.exe.root_module.unwind_tables = .none;
         }
 
         // `install_firmware()` is the MicroZig pendant to `Build.installArtifact()`

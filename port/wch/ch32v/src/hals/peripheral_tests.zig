@@ -10,6 +10,10 @@ test {
     _ = @import("flag_clear.zig");
     _ = @import("adc_logic.zig");
     _ = @import("timer_logic.zig");
+    _ = @import("backup.zig");
+    _ = @import("rtc.zig");
+    _ = @import("flash.zig");
+    _ = @import("watchdog.zig");
     _ = @import("can_protocol.zig");
     _ = @import("can_mode_request.zig");
     _ = @import("can_resources.zig");

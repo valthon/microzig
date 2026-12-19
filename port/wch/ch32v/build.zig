@@ -43,7 +43,8 @@ const BaseChip = struct {
 
         const mem: []const microzig.MemoryRegion = &.{
             .{ .tag = .flash, .offset = 0x0, .length = flash_size, .access = .rx },
-            .{ .tag = .ram, .offset = 0x20000000, .length = ram_size, .access = .rw },
+            // WCH EVT Link.ld maps SRAM as xrw; flash.ld places .ram_text there.
+            .{ .tag = .ram, .offset = 0x20000000, .length = ram_size, .access = if (variant == .legacy) .rw else .rwx },
         };
         const mem_alloc = b.allocator.dupe(microzig.MemoryRegion, mem) catch @panic("out of memory");
 
@@ -52,6 +53,13 @@ const BaseChip = struct {
         hal_imports[0] = .{ .name = "variant", .module = variant_module(b, variant, flash_size) };
         if (ethernet) hal_imports[1] = .{ .name = "link", .module = b.dependency("link", .{}).module("link") };
         const ret = b.allocator.create(microzig.Target) catch @panic("out of memory");
+
+        // DS V2.7 Table 2-1 for V203. Use a conservative 32 KiB
+        // on the families whose configurable minimum is not established.
+        const r0wait_size = switch (variant) {
+            .v203_d6, .v203_d8 => flash_size,
+            else => 32 * kib,
+        };
         ret.* = .{
             .dep = dep,
             .preferred_binary_format = .binary,
@@ -82,6 +90,10 @@ const BaseChip = struct {
                 .register_definition = .{
                     .svd = self.svd,
                 },
+            },
+            .linker_script = if (variant == .legacy) .{} else .{
+                .file = b.addWriteFiles().add("flash.ld", b.fmt("ch32v_r0wait_size = {d};\n{s}", .{ r0wait_size, @embedFile("src/linker/flash.ld") })),
+                .generate = .memory_regions,
             },
             .hal = .{
                 .root_source_file = self.hal_file,
@@ -307,6 +319,10 @@ pub fn build(b: *std.Build) void {
     const test_step = b.step("test", "Run platform agnostic unit tests");
 
     for ([_][]const u8{
+        "../../../examples/wch/ch32v/src/selftest_wdg_report.zig",
+        "../../../examples/wch/ch32v/src/selftest_line.zig",
+        "../../../examples/wch/ch32v/src/selftest_flash_readback.zig",
+        "../../../examples/wch/ch32v/src/selftest_retained.zig",
         "src/hals/pllmul.zig",
         "src/hals/sdio_params.zig",
         "src/hals/eth/link_machine.zig",
@@ -380,9 +396,12 @@ pub fn build(b: *std.Build) void {
         chip: Variant = .v203_d6,
     }{
         .{ .filter = "standard direct startup" },
+        .{ .filter = "TIM2 RTC startup", .preset = .hsi },
         .{ .filter = "TIM2 admitted recovery" },
         .{ .filter = "TIM2 CAN mode deadline" },
         .{ .filter = "CAN admission reports" },
+        .{ .filter = "TIM2 IWDG startup", .preset = .hsi },
+        .{ .filter = "TIM2 flash operation deadlines", .preset = .hsi },
         .{ .filter = "overridden SysTick", .preset = .hsi, .use_tim2_timebase = false },
         .{ .filter = "slow SysTick", .root = true },
         .{ .filter = "USB divider conflict", .preset = .adopt, .has_board = true, .chip = .v203_d8 },
@@ -397,6 +416,9 @@ pub fn build(b: *std.Build) void {
         .{ .filter = "YD board reuses", .yd_board = true, .chip = .v307 },
         .{ .filter = "YD board reuses", .yd_board = true, .root = true, .chip = .v307, .use_tim2_timebase = true },
     }) |fixture| {
+        // A filter that matches no test passes silently, so reject it here.
+        if (!handoff_test_exists(fixture.filter))
+            std.debug.panic("clock handoff fixture filter matches no test in handoff_test_sources: {s}", .{fixture.filter});
         const options = b.addOptions();
         options.addOption(bool, "has_board", fixture.has_board);
         options.addOption(?bool, "use_tim2_timebase", fixture.use_tim2_timebase);
@@ -442,4 +464,25 @@ pub fn build(b: *std.Build) void {
     });
     const run_usb_tests = b.addRunArtifact(usb_tests);
     test_step.dependOn(&run_usb_tests.step);
+}
+
+/// The handoff fixtures' tests live in these files; a fixture whose test is
+/// elsewhere fails here until its file is listed.
+const handoff_test_sources = [_][]const u8{
+    @embedFile("src/hals/clock_handoff_tests.zig"),
+    @embedFile("src/hals/can.zig"),
+    @embedFile("src/hals/flash.zig"),
+};
+
+fn handoff_test_exists(filter: []const u8) bool {
+    const opener = "\ntest \"";
+    for (handoff_test_sources) |source| {
+        var rest = source;
+        while (std.mem.indexOf(u8, rest, opener)) |at| {
+            rest = rest[at + opener.len ..];
+            const end = std.mem.indexOfScalar(u8, rest, '"') orelse break;
+            if (std.mem.indexOf(u8, rest[0..end], filter) != null) return true;
+        }
+    }
+    return false;
 }
