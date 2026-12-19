@@ -1223,7 +1223,7 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&b.addRunArtifact(ble_bond_tests).step);
 
     // Tests in a separate imported module need their own test artifact.
-    for ([_][]const u8{ "src/cpus/esp_riscv/clic.zig", "src/hal/clocks/esp32_s31.zig" }) |path| {
+    for ([_][]const u8{ "src/cpus/esp_riscv/clic.zig", "src/cpus/esp_riscv/s31_rom_layout.zig", "src/cpus/esp_riscv/s31_pma.zig", "src/cpus/esp_riscv/s31_pmp.zig", "src/hal/clocks/esp32_s31.zig" }) |path| {
         const logic_test = b.addTest(.{ .root_module = b.createModule(.{
             .root_source_file = b.path(path),
             .target = b.graph.host,
