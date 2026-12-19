@@ -3,7 +3,11 @@ const std = @import("std");
 const microzig = @import("microzig");
 // ESP-IDF v6.1.1 soc/esp32h2/register/soc/usb_serial_jtag_reg.h
 // documents the H2 layout shared by this FIFO and logger implementation.
-const USB_SERIAL_JTAG = microzig.chip.peripherals.USB_DEVICE;
+const compatibility = @import("compatibility.zig");
+const USB_SERIAL_JTAG = if (compatibility.chip == .esp32_p4)
+    microzig.chip.peripherals.P4_USB_DEVICE
+else
+    microzig.chip.peripherals.USB_DEVICE;
 const builtin = @import("builtin");
 const host_test = builtin.is_test and builtin.target.os.tag != .freestanding;
 const test_host = @import("usb_serial_jtag/test_host.zig");
@@ -89,7 +93,7 @@ const pend_source = if (interrupt_slot != null) source: {
     const root = @import("root");
     const h2_phy_scheduler = @import("compatibility.zig").chip == .esp32_h2 and
         @hasDecl(microzig.hal, "phy_scheduler_options");
-    if (@import("compatibility.zig").chip != .esp32_s31 and (options.rtos.enable or h2_phy_scheduler) and options.rtos.cpu_interrupt == pend)
+    if (!compatibility.has_clic and (options.rtos.enable or h2_phy_scheduler) and options.rtos.cpu_interrupt == pend)
         @compileError("usb_serial_jtag_log_pend conflicts with the scheduler software interrupt");
     if (@hasDecl(root, "esp_ieee802154_portable") and root.esp_ieee802154_portable.wake == pend)
         @compileError("usb_serial_jtag_log_pend conflicts with the portable 802.15.4 wake source");
@@ -106,7 +110,7 @@ inline fn set_service_pend(pending: bool) void {
 
 fn caller_masked() bool {
     if (host_test) return test_host.caller_masked();
-    if (@import("compatibility.zig").chip == .esp32_s31) return microzig.cpu.interrupt.dispatch_masked();
+    if (compatibility.has_clic) return microzig.cpu.interrupt.dispatch_masked();
     return !microzig.interrupt.globally_enabled() or microzig.cpu.interrupt.get_priority_threshold() != .zero;
 }
 
@@ -196,8 +200,14 @@ const host_active_logger = if (@hasDecl(@import("root"), "stop_panic_runner")) l
 /// S31 logger initialization. Retain the bootloader's PHY routing and host
 /// attachment when it already enabled both clocks. See ESP-IDF v6.1.1
 /// esp_hal_usb/esp32s31/include/hal/usb_serial_jtag_ll.h.
-pub fn init() error{ UsjPhyRemapped, BbpllCalibrationTimeout, SystimerUnavailable }!void {
-    if (@import("compatibility.zig").chip != .esp32_s31) {
+pub fn init() (error{ UsjPhyRemapped, BbpllCalibrationTimeout, SystimerUnavailable } ||
+    if (compatibility.chip == .esp32_p4) error{UsjClockUnavailable} else error{})!void {
+    if (compatibility.chip == .esp32_p4) {
+        try @import("clocks/esp32_p4.zig").init_usb();
+        init_interrupt();
+        return;
+    }
+    if (compatibility.chip != .esp32_s31) {
         init_interrupt();
         return;
     }
@@ -876,7 +886,11 @@ pub fn tx_fifo_flush() void {
 
 fn fifo_flush() linksection(call_text) void {
     if (host_test) return test_host.flush();
-    USB_SERIAL_JTAG.EP1_CONF.write(.{ .WR_DONE = 1 });
+    if (compatibility.chip == .esp32_p4) {
+        USB_SERIAL_JTAG.EP1_CONF.write_raw(1); // P4 usb_serial_jtag_reg.h, WR_DONE strobe.
+    } else {
+        USB_SERIAL_JTAG.EP1_CONF.write(.{ .WR_DONE = 1 });
+    }
 }
 
 /// Writes one byte to the fifo.

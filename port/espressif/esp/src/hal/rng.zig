@@ -239,6 +239,7 @@ const SpacedSampler = struct {
             .esp32_c3 => c3_gate_closed(peripherals.RTC_CNTL.CLK_CONF.read()),
             .esp32_c6 => c6_gate_closed(peripherals.LP_CLKRST.LP_CLK_PO_EN.read()),
             .esp32_s31 => null,
+            .esp32_p4 => @compileError("hal.rng is not ported to ESP32-P4"),
             .esp32_h2 => unreachable,
         };
     }
@@ -248,6 +249,7 @@ const SpacedSampler = struct {
             .esp32_c3 => peripherals.RTC_CNTL.CLK_CONF.modify(c3_gate_open),
             .esp32_c6 => peripherals.LP_CLKRST.LP_CLK_PO_EN.modify(c6_gate_open),
             .esp32_h2, .esp32_s31 => unreachable,
+            .esp32_p4 => @compileError("hal.rng is not ported to ESP32-P4"),
         }
     }
 

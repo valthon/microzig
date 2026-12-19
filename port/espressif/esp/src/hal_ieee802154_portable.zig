@@ -9,6 +9,7 @@ pub const lp_companion_enabled = common.lp_companion_enabled;
 pub const lp_companion = common.lp_companion;
 pub const sleep = common.sleep;
 pub const cache = common.cache;
+pub const ldo = common.ldo;
 pub const adc = common.adc;
 pub const clocks = common.clocks;
 pub const compatibility = common.compatibility;

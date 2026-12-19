@@ -7,7 +7,11 @@ const riscv32_common = @import("riscv32-common");
 
 pub const rtt = @import("rtt");
 
-const has_clic = cpu_config.chip == .esp32_s31;
+pub fn p4_l2_at_entry() u32 {
+    return chip_specific.l2_at_entry;
+}
+
+const has_clic = cpu_config.chip == .esp32_s31 or cpu_config.chip == .esp32_p4;
 const clic = @import("esp_riscv/clic.zig");
 const clic_controller = if (has_clic) clic.Controller(microzig, @This(), chip_specific) else void;
 extern fn clic_exception_entry() align(64) callconv(.naked) void;
@@ -18,6 +22,7 @@ const chip_specific = switch (cpu_config.chip) {
     .esp32_c3 => @import("esp_riscv/esp32_c3.zig"),
     .esp32_c6 => @import("esp_riscv/esp32_c6.zig"),
     .esp32_h2 => @import("esp_riscv/esp32_h2.zig"),
+    .esp32_p4 => @import("esp_riscv/esp32_p4.zig"),
     .esp32_s31 => @import("esp_riscv/esp32_s31.zig"),
 };
 
@@ -200,7 +205,7 @@ pub const interrupt = struct {
             .esp32_c3 => {},
             .esp32_c6 => if (!chip_specific.is_peripheral_interrupt(@backingInt(int)))
                 @panic("ESP32-C6 CPU interrupt IDs 3, 4 and 7 are CLINT interrupts, not peripheral interrupts"),
-            .esp32_s31 => unreachable, // CLIC checks the parked line in its controller.
+            .esp32_s31, .esp32_p4 => unreachable, // CLIC checks the parked line in its controller.
             .esp32_h2 => if (!chip_specific.is_peripheral_interrupt(@backingInt(int)))
                 @panic("ESP32-H2 CPU interrupt IDs 3, 4, 6 and 7 are reserved"),
         }
@@ -270,7 +275,9 @@ pub const startup_logic = struct {
         }
     }
 
-    const _start_link_section = if (microzig.config.ram_image)
+    const _start_link_section = if (cpu_config.chip == .esp32_p4)
+        ".boot.text"
+    else if (microzig.config.ram_image)
         "microzig_ram_start"
     else
         "microzig_flash_start";
@@ -293,8 +300,17 @@ pub const startup_logic = struct {
         asm volatile (
             \\jr %[start_c]
             :
-            : [start_c] "r" (@as(u32, @intFromPtr(&_start_c))),
+            : [start_c] "r" (@as(u32, @intFromPtr(if (cpu_config.chip == .esp32_p4) &p4_start else &_start_c))),
         );
+    }
+
+    // Like IDF's IRAM call_start_cpu0/ext_mem_init, finish cache setup before
+    // using flash code/data or starting clocks and other CPUs. Our BSS helper
+    // lives in flash, so this small entry runs even before that helper.
+    fn p4_start() linksection(".boot.text") callconv(.c) noreturn {
+        interrupt.disable_interrupts();
+        chip_specific.configure_l2();
+        _start_c();
     }
 
     fn _start_c() callconv(.c) noreturn {

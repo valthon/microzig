@@ -5,10 +5,12 @@ const microzig = @import("microzig");
 const shared = @import("shared-registers");
 const peripherals = microzig.chip.peripherals;
 const GPIO = peripherals.GPIO;
-const IO_MUX = peripherals.IO_MUX;
+const is_p4 = @import("../compatibility.zig").chip == .esp32_p4;
+const IO_MUX = if (is_p4) peripherals.P4_IO_MUX else peripherals.IO_MUX;
+const matrix = if (is_p4) peripherals.P4_GPIO_MATRIX else GPIO;
 
-pub const pin_count = 62;
-pub const PinMask = u62;
+pub const pin_count = if (is_p4) 55 else 62;
+pub const PinMask = if (is_p4) u55 else u62;
 
 pub const InputSignal = enum(u8) {
     u0rxd = 10,
@@ -16,7 +18,7 @@ pub const InputSignal = enum(u8) {
     _,
 
     pub fn set_input_invert(self: InputSignal, invert: bool) void {
-        shared.guarded_modify(microzig.interrupt, &inputs[@backingInt(self)], .{ .FUNC_IN_INV_SEL = @intFromBool(invert) });
+        shared.guarded_modify(microzig.interrupt, input_register(@backingInt(self)), .{ .FUNC_IN_INV_SEL = @intFromBool(invert) });
     }
 };
 
@@ -27,20 +29,40 @@ pub const OutputSignal = enum(u9) {
     _,
 };
 
-const inputs: *volatile [256]@TypeOf(GPIO.FUNC0_IN_SEL_CFG) = @ptrCast(&GPIO.FUNC0_IN_SEL_CFG);
-const outputs: *volatile [pin_count]@TypeOf(GPIO.FUNC0_OUT_SEL_CFG) = @ptrCast(&GPIO.FUNC0_OUT_SEL_CFG);
+const first_input = if (is_p4) &matrix.INPUT1 else &GPIO.FUNC0_IN_SEL_CFG;
+const first_output = if (is_p4) &matrix.OUTPUT0 else &GPIO.FUNC0_OUT_SEL_CFG;
+const inputs: *volatile [if (is_p4) 255 else 256]@TypeOf(first_input.*) = @ptrCast(first_input);
+const outputs: *volatile [pin_count]@TypeOf(first_output.*) = @ptrCast(first_output);
 const pads: *volatile [pin_count]@TypeOf(IO_MUX.GPIO0) = @ptrCast(&IO_MUX.GPIO0);
-const pins: *volatile [pin_count]@TypeOf(GPIO.PIN0) = @ptrCast(&GPIO.PIN0);
+const pins: *volatile [pin_count]@TypeOf(matrix.PIN0) = @ptrCast(&matrix.PIN0);
 
 comptime {
     const Layout = @TypeOf(GPIO.*);
-    std.debug.assert(@offsetOf(Layout, "FUNC255_IN_SEL_CFG") - @offsetOf(Layout, "FUNC0_IN_SEL_CFG") == 255 * 4);
-    std.debug.assert(@offsetOf(Layout, "FUNC61_OUT_SEL_CFG") - @offsetOf(Layout, "FUNC0_OUT_SEL_CFG") == 61 * 4);
-    std.debug.assert(@offsetOf(Layout, "PIN61") - @offsetOf(Layout, "PIN0") == 61 * 4);
-    std.debug.assert(@offsetOf(@TypeOf(IO_MUX.*), "GPIO61") - @offsetOf(@TypeOf(IO_MUX.*), "GPIO0") == 61 * 4);
+    if (is_p4) {
+        std.debug.assert(@offsetOf(Layout, "FUNC255_IN_SEL_CFG") - @offsetOf(Layout, "FUNC1_IN_SEL_CFG") == 254 * 4);
+        std.debug.assert(@offsetOf(@TypeOf(peripherals.IO_MUX.*), "gpio54") - @offsetOf(@TypeOf(peripherals.IO_MUX.*), "gpio0") == 54 * 4);
+    } else {
+        std.debug.assert(@offsetOf(Layout, "FUNC255_IN_SEL_CFG") - @offsetOf(Layout, "FUNC0_IN_SEL_CFG") == 255 * 4);
+        std.debug.assert(@offsetOf(Layout, "FUNC61_OUT_SEL_CFG") - @offsetOf(Layout, "FUNC0_OUT_SEL_CFG") == 61 * 4);
+        std.debug.assert(@offsetOf(Layout, "PIN61") - @offsetOf(Layout, "PIN0") == 61 * 4);
+        std.debug.assert(@offsetOf(@TypeOf(IO_MUX.*), "GPIO61") - @offsetOf(@TypeOf(IO_MUX.*), "GPIO0") == 61 * 4);
+    }
+}
+
+fn input_register(signal: u8) *volatile @TypeOf(first_input.*) {
+    if (is_p4 and signal == 0) @panic("P4 GPIO matrix input 0 is reserved");
+    return &inputs[signal - @as(u8, if (is_p4) 1 else 0)];
 }
 
 pub fn require_pin(pin: u8) void {
+    if (is_p4) {
+        if (pin >= pin_count) {
+            const message = "GPIO number is not bonded to an ESP32-P4 pad";
+            if (@inComptime()) @compileError(message);
+            @panic(message);
+        }
+        return;
+    }
     if (pin >= pin_count or pin == 29 or pin == 41) {
         const message = "GPIO number is not bonded to an ESP32-S31 pad";
         if (@inComptime()) @compileError(message);
@@ -58,6 +80,12 @@ pub fn assert_usb_disabled(pin: u6) void {
     // exchange moves D+, and its pulls, to GPIO33 (the same gpio_ll.h
     // comment). The exchange is CONF0.EXCHG_PINS when EXCHG_PINS_OVERRIDE
     // is set, else the USB_DEVICE_EXCHG_PINS eFuse (ESP32-S31 SVD).
+    if (is_p4) {
+        // IDF esp32p4 io_mux_reg.h assigns the on-chip USB PHYs to GPIO24–27.
+        // Leave the pads reserved while the USB Serial/JTAG console owns PHY0.
+        if (pin >= 24 and pin <= 27) @panic("GPIO pad is reserved for an internal USB PHY");
+        return;
+    }
     if (pin == 33 or pin == 34) {
         const usb = peripherals.USB_DEVICE.CONF0.read();
         if (usb.USB_PAD_ENABLE != 0) @panic("GPIO pad is in use by USB Serial/JTAG");
@@ -101,7 +129,14 @@ pub fn set_mux(pin: u6, options: struct {
         .MCU_SEL = options.function,
         .FILTER_EN = @intFromBool(options.input_filter_enable),
     });
-    if (pin < 8) select_hp_mux(@intCast(pin));
+    if (is_p4) {
+        if (pin < 16) {
+            // rtcio_ll_function_select(RTCIO_LL_FUNC_DIGITAL).
+            const lp = peripherals.LP_IO_MUX;
+            const lp_pads: *volatile [16]@TypeOf(lp.PAD0) = @ptrCast(&lp.PAD0);
+            shared.guarded_modify(microzig.interrupt, &lp_pads[pin], .{ .REG_PAD0_MUX_SEL = 0 });
+        }
+    } else if (pin < 8) select_hp_mux(@intCast(pin));
 }
 
 /// Pads 0-7 follow the LP IO MUX while their LP_SYS.PADCTRL.PAD_MUX_SEL
@@ -115,6 +150,11 @@ fn select_hp_mux(pin: u3) void {
     const selected = padctrl.read().PAD_MUX_SEL;
     const bit = @as(u8, 1) << pin;
     if (selected & bit != 0) padctrl.modify(.{ .PAD_MUX_SEL = selected & ~bit });
+}
+
+pub fn set_function(pin: u6, function: u3) void {
+    require_pin(pin);
+    shared.guarded_modify(microzig.interrupt, &pads[pin], .{ .MCU_SEL = function });
 }
 
 pub fn set_pull(pin: u6, down: bool, up: bool) void {
@@ -188,7 +228,7 @@ pub fn set_input_signal(signal: u8, pin: u6, invert: bool) void {
 }
 
 pub fn set_input_constant(signal: u8, level: u1) void {
-    write_input(signal, if (level == 0) 0xc0 else 0x80, false);
+    write_input(signal, if (is_p4) 0x3e + @as(u8, level) else if (level == 0) 0xc0 else 0x80, false);
 }
 
 /// Whether `signal` still has its reset routing, which no connect function
@@ -197,20 +237,21 @@ pub fn set_input_constant(signal: u8, level: u1) void {
 /// soc/esp32s31/register/soc/gpio_reg.h, GPIO_FUNCn_IN_SEL default 192 for
 /// the UART RXD inputs).
 pub fn input_has_reset_routing(signal: u8) bool {
-    return inputs[signal].raw == 0xc0;
+    // P4 gpio_reg.h FUNC10/13_IN_SEL defaults to 62, SIG_IN_SEL to 0.
+    return input_register(signal).raw == (if (is_p4) @as(u32, 0x3e) else @as(u32, 0xc0));
 }
 
 /// Whether GPIO59 feeds UART0 RXD through the IO MUX: function 0, its reset
 /// function, with the input enabled (IDF v6.1.1
 /// soc/esp32s31/include/soc/uart_pins.h U0RXD_GPIO_NUM, U0RXD_MUX_FUNC).
 pub fn uart0_rxd_on_iomux() bool {
-    const pad = pads[59].read();
+    const pad = pads[if (is_p4) 38 else 59].read();
     return pad.MCU_SEL == 0 and pad.FUN_IE != 0;
 }
 
 fn write_input(signal: u8, selector: u8, invert: bool) void {
-    inputs[signal].write(.{
-        .FUNC_IN_SEL = selector,
+    input_register(signal).write(.{
+        .FUNC_IN_SEL = @intCast(selector),
         .FUNC_IN_INV_SEL = @intFromBool(invert),
         .SIG_IN_SEL = 1,
     });

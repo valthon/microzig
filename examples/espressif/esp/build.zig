@@ -11,6 +11,8 @@ const MicroBuild = microzig.MicroBuild(.{
 pub fn build(b: *std.Build) void {
     const optimize = b.standardOptimizeOption(.{});
     const sleep_report = b.option(enum { oled, beacon }, "sleep_report", "C3 sleep reporter on GPIO5/6 (default oled)") orelse .oled;
+    const p4_board = b.option(enum { v1_4, v1_5 }, "p4_board", "P4 board revision and console (default v1_5 USB)") orelse .v1_5;
+    const p4_revision = b.option(enum { v1, v3 }, "p4_revision", "ESP32-P4 silicon family (default v3)") orelse .v3;
     const maybe_example = b.option([]const u8, "example", "only build matching examples");
     const app_partition_size = b.option(u32, "app_partition_size", "App slot size in bytes for ESP image-boot images, from a custom partition table (default: the ESP-IDF single-app factory slot)");
     if (app_partition_size == 0) std.process.fatal("-Dapp_partition_size must be nonzero", .{});
@@ -221,6 +223,20 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("src/h2_blobs_link_test.zig"),
     });
     h2_blobs_probe.exe.getEmittedBin().addStepDependencies(test_step);
+
+    const p4_negative_sources = b.addWriteFiles();
+    for ([_][]const u8{ "i2c", "radio", "rtos", "timer", "spi" }) |api| {
+        const unsupported = mb.add_firmware(.{
+            .name = b.fmt("p4-unsupported-{s}", .{api}),
+            .target = mb.ports.esp.chips.esp32_p4,
+            .optimize = .ReleaseSmall,
+            .root_source_file = p4_negative_sources.add(b.fmt("{s}.zig", .{api}), b.fmt(
+                \\comptime {{ _ = @import("microzig").hal.{s}; }}
+            , .{api})),
+        });
+        unsupported.exe.expect_errors = .{ .contains = b.fmt("hal.{s} is not ported to ESP32-P4", .{api}) };
+        test_step.dependOn(&unsupported.exe.step);
+    }
 
     const h2_negative_sources = b.addWriteFiles();
     for ([_][]const u8{
@@ -1033,6 +1049,7 @@ pub fn build(b: *std.Build) void {
         .{ .name = "selftest_h2_ledc", .file = "src/selftest_c6_ledc.zig", .chips = &.{.esp32_h2} },
         .{ .name = "selftest_adc", .file = "src/selftest_h2_adc.zig", .chips = &.{.esp32_h2} },
         .{ .name = "selftest_rmt", .file = "src/selftest_h2_rmt.zig", .chips = &.{.esp32_h2} },
+        .{ .name = "selftest_p4", .file = "src/selftest_p4.zig", .chips = &.{.esp32_p4} },
         .{ .name = "selftest_s31", .file = "src/selftest_s31.zig", .chips = &.{.esp32_s31} },
         .{ .name = "selftest_h2", .file = "src/selftest_h2.zig", .chips = &.{.esp32_h2} },
         .{ .name = "selftest_c6_core", .file = "src/selftest_c6_core.zig", .chips = &.{.esp32_c6}, .mac_option = true },
@@ -1233,7 +1250,13 @@ pub fn build(b: *std.Build) void {
             if (std.mem.findScalar(Chip, example.chips, target_enum.chip()) == null)
                 continue;
 
-            const target_desc = target_enum.get_target_desc(mb);
+            const target_desc: TargetDescription = if (target_enum == .esp32_p4_function_ev_board and p4_revision == .v1)
+                .{
+                    .prefix = "esp32_p4_function_ev_board_v1",
+                    .target = mb.ports.esp.boards.espressif.esp32_p4_function_ev_board_v1,
+                }
+            else
+                target_enum.get_target_desc(mb);
             // Coexistence examples select neither driver flag: coexistence changes them on purpose.
             // The rules above that depend on the build mode skip no such example.
             if (standalone_identity_check) |check| {
@@ -1285,6 +1308,11 @@ pub fn build(b: *std.Build) void {
                 else
                     example.file),
             });
+            if (target_enum == .esp32_p4_function_ev_board) {
+                const options = b.addOptions();
+                options.addOption(bool, "uart_console", p4_board == .v1_4);
+                fw.core_mod.import_table.get("board").?.addOptions("p4_board_options", options);
+            }
             // ReleaseSmall does not unwind on target (panic traces walk frame
             // pointers, and a trap report prints raw addresses for offline ELF
             // lookup), so leave the app partition for code.
@@ -1751,16 +1779,21 @@ const TargetEnum = enum {
     xiao_esp32_c6,
     esp32_h2,
     waveshare_esp32_s31_zero,
+    esp32_p4_function_ev_board,
 
     fn is_image_boot(target_enum: TargetEnum) bool {
         return switch (target_enum) {
-            .esp32_c3, .esp32_c6, .xiao_esp32_c6, .esp32_h2, .waveshare_esp32_s31_zero => true,
+            .esp32_c3, .esp32_c6, .xiao_esp32_c6, .esp32_h2, .waveshare_esp32_s31_zero, .esp32_p4_function_ev_board => true,
             else => false,
         };
     }
 
     fn get_target_desc(target_enum: TargetEnum, mb: *MicroBuild) TargetDescription {
         return switch (target_enum) {
+            .esp32_p4_function_ev_board => .{
+                .prefix = "esp32_p4_function_ev_board",
+                .target = mb.ports.esp.boards.espressif.esp32_p4_function_ev_board,
+            },
             .waveshare_esp32_s31_zero => .{
                 .prefix = "waveshare_esp32_s31_zero",
                 .target = mb.ports.esp.boards.waveshare.esp32_s31_zero,
@@ -1804,6 +1837,7 @@ const TargetEnum = enum {
         return switch (target_enum) {
             .esp32_h2 => .esp32_h2,
             .waveshare_esp32_s31_zero => .esp32_s31,
+            .esp32_p4_function_ev_board => .esp32_p4,
             .esp32_c3, .esp32_c3_direct_boot, .esp32_c3_flashless => .esp32_c3,
             .esp32_c6, .esp32_c6_direct_boot, .esp32_c6_flashless, .xiao_esp32_c6 => .esp32_c6,
         };
@@ -1815,6 +1849,7 @@ const Chip = enum {
     esp32_c6,
     esp32_h2,
     esp32_s31,
+    esp32_p4,
 };
 
 const TargetDescription = struct {

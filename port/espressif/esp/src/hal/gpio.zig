@@ -56,8 +56,8 @@ pub const Mask = enum(chip_specific.PinMask) {
     _,
 };
 
-const PinNumber = if (compatibility.chip == .esp32_s31) u6 else u5;
-pub const num = if (compatibility.chip == .esp32_s31) s31_num else legacy_num;
+const PinNumber = if (compatibility.has_clic) u6 else u5;
+pub const num = if (compatibility.has_clic) s31_num else legacy_num;
 
 fn s31_num(n: u8) Pin {
     chip_specific.require_pin(n);
@@ -110,6 +110,15 @@ pub const Pin = enum(PinNumber) {
 
         chip_specific.set_open_drain(n, config.open_drain);
         chip_specific.set_output_enabled(n, config.output_enable);
+    }
+
+    /// Select a direct IO MUX function on a previously configured P4 pad.
+    /// Configure the pad's electrical options with apply before calling this.
+    pub fn set_function(self: Pin, function: AlternateFunction) void {
+        if (compatibility.chip != .esp32_p4)
+            @compileError("hal.gpio.Pin.set_function is available on ESP32-P4");
+        self.assert_usb_disabled();
+        chip_specific.set_function(@backingInt(self), @backingInt(function));
     }
 
     pub const ConnectToOutputOptions = struct {
@@ -229,5 +238,5 @@ pub const Pin = enum(PinNumber) {
 const chip_specific = switch (compatibility.chip) {
     .esp32_c3 => @import("gpio/esp32_c3.zig"),
     .esp32_c6, .esp32_h2 => @import("gpio/esp32_c6.zig"),
-    .esp32_s31 => @import("gpio/esp32_s31.zig"),
+    .esp32_s31, .esp32_p4 => @import("gpio/esp32_s31.zig"),
 };

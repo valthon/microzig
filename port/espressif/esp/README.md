@@ -24,6 +24,7 @@ at commit `dbb9d24c9a1165e9e913a52c20c00f5eaf9b5619`.
 | ESP32-C6 | `esp32_c6`, `esp32_c6_direct_boot`, `esp32_c6_flashless`    |
 | ESP32-H2 | `esp32_h2` (second-stage image boot) |
 | ESP32-S31 | `esp32_s31`, `waveshare.esp32_s31_zero` (second-stage image boot) |
+| ESP32-P4 | `esp32_p4`, `espressif.esp32_p4_function_ev_board` (second-stage image boot, with `_v1` variants) |
 
 The C3 and C6 share clocks, cache, watchdog disable, interrupts, GPIO/IO MUX, systimer/time,
 efuse/MAC reads and RNG. On the C6, peripheral interrupts are routed by the interrupt matrix
@@ -86,6 +87,31 @@ wiring and repeats `SELFTEST s31 <check> PASS/FAIL` and
 `SELFTEST s31 DONE pass=N fail=M`. Compare its eFuse MAC and revision to esptool's
 readout for the same board. GPIO35 and GPIO54 exercise the second GPIO bank, and
 the RGB data and boot-key pins stay out of the test.
+
+## ESP32-P4
+
+The [P4 design](../../../docs/design/esp32-p4.md) cites ESP-IDF v6.1.1, the
+[ESP32-P4 TRM v1.0](https://documentation.espressif.com/esp32-p4_technical_reference_manual_en.pdf),
+the [chip errata](https://documentation.espressif.com/esp32-p4_errata_en.pdf), and the
+[Function-EV-Board user guide](https://docs.espressif.com/projects/esp-dev-kits/en/latest/esp32p4/esp32-p4-function-ev-board/user_guide.html)
+with schematic v1.5.2.
+
+The target starts HP core 0 behind the existing IDF bootloader at flash offset
+0x2000. The app image goes in the application partition from that bootloader's
+partition table. The linker assumes 128 KiB of L2 cache and the image checks
+the wafer revision before starting the HAL. The default build selects v3 and
+400 MHz. Pass `-Dp4_revision=v1` in the example directory for v1 and 360 MHz.
+
+Run `zig build -Dexample=selftest_p4 -Doptimize=ReleaseSmall` in
+`examples/espressif/esp`. Select `-Dp4_board=v1_5` (default) for USB Serial/JTAG, or
+`-Dp4_board=v1_4` for UART0 at 115200 on GPIO37 TX/GPIO38 RX through
+the CP2102N debug USB-C connector. Board and silicon revisions are independent.
+The v1.4 guide ports table (`esp-dev-kits/docs/en/esp32-p4-function-ev-board/user_guide_v1.4.rst`)
+and the current guide Hardware Revision Details (`user_guide.rst`) document
+the connector replacement; on v1.4 GPIO24/25 reach J1 only.
+The board reports `SELFTEST p4` on its selected console. The test covers clocks, CLIC, timer, cache alias and VO4 register
+readback. Other HAL drivers report `not ported to ESP32-P4` at compile time.
+
 
 ## ESP32-H2
 
