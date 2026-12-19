@@ -477,3 +477,80 @@ The placement check proves each image it reads.
 
 - A task that exits with no joiner and no retained handle stays allocated; FreeRTOS frees it from
   the idle task. Whether MicroZig should record the allocator at spawn and reap such tasks.
+
+## ESP32-S31 core and FP ownership
+
+The S31 scheduler belongs exclusively to core 0. A runtime RTOS call on
+core 1, including an initialized/status query, is a programming error:
+it clears local MIE, publishes the terminal secondary fault with reason
+`rtos_wrong_core`, and parks before accessing scheduler state. Core 0 can
+read and report that fault; API signatures do not change. Compile-time
+value construction does not access the scheduler.
+
+The secondary vector table rejects the primary RTOS handler, including casts
+between C and naked handler pointer types. Wrappers cannot be identified by
+pointer equality, so the S31 naked dispatch entry also checks the hart before
+loading or writing the primary interrupt stack or saving an FP task context.
+It temporarily saves one integer register on the caller core's current private
+stack, restores that register and SP, and leaves `mscratch` unchanged. A rejected
+secondary tails directly to the terminal `rtos_wrong_core` fault. C dispatch,
+cooperative switching, task allocation and task-entry callbacks have explicit
+guards before scheduler access; assertions are not ownership checks.
+
+S31 contexts eagerly preserve all 32 single-precision registers and `fcsr`
+on voluntary and interrupt-driven switches. The private 156-byte
+`S31_Context`, selected by `SwitchContext` for tasks and internal switch
+paths, includes
+saved `mstatus`, `mcause` and `mtval`; interrupt-stack allocation rounds to
+160 bytes to retain 16-byte alignment. Other chips retain the original
+three-word public `Context` type and its original linker-visible methods.
+The integer assembly templates remain byte-for-byte unchanged; S31 alone
+injects FP save/restore instructions at compile time. Even blank-line
+changes to legacy assembly strings can reorder generated constant data,
+so this preserves firmware byte identity on the other chips.
+FP accesses temporarily enable FS, and restoration
+writes the saved status last, preserving FS Off as well as Initial, Clean
+and Dirty. New contexts have zero FP state and FS Initial, MPP Machine.
+When forced dispatch selects a voluntarily saved context, its saved MPP
+describes the last trap rather than the task's current Machine privilege.
+That return path temporarily sets MPP to Machine and clears MPIE before
+`mret`, keeping MIE clear until the resumed voluntary critical section
+leaves. It preserves the stored context. An interrupted context instead
+uses its original trap status and MPP, with CLIC MPIL normalized to zero.
+The integer forced-switch frame retains `mepc`; the scheduler runs with
+interrupts masked throughout save, selection and restoration. This is an
+eager policy, independent of the unsupported FLW/FSW first-use trap
+(ESP-IDF v6.1.1 `soc/esp32s31/include/soc/soc_caps.h:194`).
+
+S31 uses FROM_CPU_2 as the default RTOS dispatch source, including images
+that leave core 1 held. S31 previously had no supported RTOS configuration.
+Keeping this default independent of multicore options avoids an options
+type-initialization dependency cycle; other chips retain FROM_CPU_0.
+
+### S31 task return level
+
+Every frame the S31 scheduler returns through uses `mcause.Interrupt=1`
+and `mcause.MPIL=0`. This applies to initial main entry, newly constructed
+tasks, cooperative switches and both forced-dispatch exits, including an
+interrupted continuation. Tasks therefore run at CLIC thread level zero;
+level-one doorbells remain serviceable. Return normalization preserves the
+stored context and the existing MPP, MPIE and critical-section contracts.
+Voluntary returns synthesize Machine MPP and clear MPIE until the resumed
+guard leaves; interrupted returns restore their trap status.
+
+On the S31 HP core, `mret` restores `mintstatus.MIL` from `mcause.MPIL`
+only when `mcause.Interrupt=1`. With `Interrupt=0`, MIL stays at its prior
+level. This is a board-established hardware fact: `mret_level_probe` in
+`selftest_s31` raises MIL to `0x3f`, then compares otherwise identical
+returns with MPIL zero. The exception-form return retains `0x3f`; the
+interrupt-form return restores zero. The probe restores thread level and
+saved trap CSRs before scheduler startup. Its starting levels,
+interrupt-form result and cleanup level are checked, while both returned
+levels are reported.
+
+The HP CLIC chapter is unpublished in the supplied TRM. ESP-IDF v6.1.1
+`components/riscv/include/esp_private/vectors_const.h:21` defines MPIL;
+`components/riscv/vectors.S:547-555` describes restoration but does not
+specify this Interrupt-bit condition. The board probe supplies that evidence.
+Host assembly tests cover frame construction and return normalization;
+`rtos_peer_traffic` checks thread level at every send on the board.

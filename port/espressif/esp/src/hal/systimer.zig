@@ -34,6 +34,7 @@ pub const Unit = enum(u1) {
 
     // TODO: Not sure how this should be called.
     pub fn apply(self: Unit, config: Config) void {
+        @import("primary_guard.zig").require_primary();
         if (chip == .esp32_s31) {
             @import("clocks/esp32_s31.zig").init_systimer();
         } else if (chip == .esp32_p4) {
@@ -95,6 +96,7 @@ pub const Unit = enum(u1) {
 
     /// Starts a new counter epoch. Serialize the load with all readers of this unit.
     pub fn write(self: Unit, value: u52) void {
+        @import("primary_guard.zig").require_primary();
         if (comptime timeline_test) {
             read_states[@backingInt(self)].reset_last(microzig.interrupt, value);
             return;
@@ -122,16 +124,19 @@ pub const Unit = enum(u1) {
     /// bounds each snapshot. A successful snapshot consumes at least one
     /// tick, so ticks polls suffice for a normally advancing counter.
     pub fn wait_ticks(self: Unit, start: u52, ticks: u32) error{Timeout}!void {
+        @import("primary_guard.zig").require_primary();
         return wait_until(self, start, ticks, try_read_serialized);
     }
 
     pub fn delay_ticks(self: Unit, ticks: u32) error{Timeout}!void {
+        @import("primary_guard.zig").require_primary();
         if (ticks == 0) return;
         return self.wait_ticks(try self.try_read_serialized(), ticks);
     }
 
     /// `delay_ticks` for code in RAM (`.ram_text`), inlined into the caller.
     pub inline fn delay_ticks_resident(self: Unit, ticks: u32) error{Timeout}!void {
+        @import("primary_guard.zig").require_primary();
         if (ticks == 0) return;
         var start: u52 = 0;
         if (!self.read_serialized_resident(&start)) return error.Timeout;
@@ -142,6 +147,7 @@ pub const Unit = enum(u1) {
     /// with each snapshot held in a scalar rather than an error-union temporary, which the
     /// compiler would copy from a flash constant.
     pub inline fn wait_ticks_resident(self: Unit, start: u52, ticks: u32) error{Timeout}!void {
+        @import("primary_guard.zig").require_primary();
         if (ticks == 0) return;
         for (0..ticks) |_| {
             var now: u52 = 0;
@@ -153,6 +159,7 @@ pub const Unit = enum(u1) {
 
     /// `try_read` for code in RAM, inlined into the caller.
     pub inline fn try_read_resident(self: Unit) error{Timeout}!u52 {
+        @import("primary_guard.zig").require_primary();
         return @call(.always_inline, try_read, .{self});
     }
 
@@ -173,6 +180,7 @@ pub const Unit = enum(u1) {
 
     /// Takes a bounded snapshot of an active unit with its clocks enabled.
     pub inline fn try_read(self: Unit) error{Timeout}!u52 {
+        @import("primary_guard.zig").require_primary();
         return switch (self) {
             inline else => |selected| snapshot.try_read(Counter(selected){}),
         };
@@ -180,6 +188,7 @@ pub const Unit = enum(u1) {
 
     /// Records a failed snapshot and advances the synthetic count for panic output.
     pub fn read_or_fallback(self: Unit) u52 {
+        @import("primary_guard.zig").require_primary();
         return switch (self) {
             inline else => |selected| read_states[@backingInt(selected)].read_or_fallback(microzig.interrupt, clock_io(selected)),
         };
@@ -187,18 +196,21 @@ pub const Unit = enum(u1) {
 
     /// Panics on the first failed snapshot. Later reads advance a synthetic count.
     pub fn read(self: Unit) u52 {
+        @import("primary_guard.zig").require_primary();
         return switch (self) {
             inline else => |selected| read_states[@backingInt(selected)].read(microzig.interrupt, clock_io(selected), selected),
         };
     }
 
     pub fn read_extended(self: Unit) u64 {
+        @import("primary_guard.zig").require_primary();
         return switch (self) {
             inline else => |selected| read_states[@backingInt(selected)].read_extended(microzig.interrupt, clock_io(selected), fail_snapshot(selected), false, false),
         };
     }
 
     pub fn read_extended_or_fallback(self: Unit) u64 {
+        @import("primary_guard.zig").require_primary();
         return switch (self) {
             inline else => |selected| read_states[@backingInt(selected)].read_extended(microzig.interrupt, clock_io(selected), fail_snapshot(selected), true, false),
         };
@@ -206,12 +218,14 @@ pub const Unit = enum(u1) {
 
     /// Called with interrupts masked by the tick ISR.
     pub inline fn refresh_timeline(comptime self: Unit) void {
+        @import("primary_guard.zig").require_primary();
         read_states[@backingInt(self)].refresh(clock_io(self));
     }
 
     /// `read` inlined into its caller, for code in RAM (`.ram_text`). A failed first snapshot
     /// leaves RAM only to panic, through `fail_snapshot`.
     pub inline fn read_resident(self: Unit) u52 {
+        @import("primary_guard.zig").require_primary();
         return switch (self) {
             inline else => |selected| read_states[@backingInt(selected)].read_resident(microzig.interrupt, clock_io(selected), fail_snapshot(selected)),
         };
@@ -219,18 +233,21 @@ pub const Unit = enum(u1) {
 
     /// `read_resident` for a comptime unit with a caller-chosen failure path.
     pub inline fn read_raw_resident(comptime self: Unit, comptime fail: fn () noreturn) u52 {
+        @import("primary_guard.zig").require_primary();
         return read_states[@backingInt(self)].read_resident(microzig.interrupt, clock_io(self), fail);
     }
 
     /// `read_extended` inlined into its caller, for code in RAM. A failed first snapshot
     /// calls `fail`, or panics through `fail_snapshot` when `fail` is null.
     pub inline fn read_extended_resident(comptime self: Unit, comptime fail: ?fn () noreturn) u64 {
+        @import("primary_guard.zig").require_primary();
         return read_states[@backingInt(self)].read_extended(microzig.interrupt, clock_io(self), fail orelse fail_snapshot(self), false, true);
     }
 
     /// Short snapshot attempt for a deadline whose final check must share
     /// the caller's critical section with the action it guards.
     pub inline fn try_read_extended_masked(comptime self: Unit, stats: anytype, out: *u64) bool {
+        @import("primary_guard.zig").require_primary();
         return read_states[@backingInt(self)].try_read_extended_masked(stats, clock_io(self), out);
     }
 
@@ -262,16 +279,19 @@ pub const TestTimeline = struct {
         latched: u52 = 0,
 
         pub fn request(self: *Fake) void {
+            @import("primary_guard.zig").require_primary();
             self.requests += 1;
             self.latched = self.next;
             self.next +%= self.step;
         }
 
         pub fn wait_valid(self: *Fake, _: u32) bool {
+            @import("primary_guard.zig").require_primary();
             return !self.stopped;
         }
 
         pub fn snapshot(self: *Fake, _: u32) ?u52 {
+            @import("primary_guard.zig").require_primary();
             return self.latched;
         }
     };
@@ -351,6 +371,7 @@ pub fn Counter(comptime selected: Unit) type {
         const update_bit: u32 = 1 << @bitOffsetOf(Op, "TIMER_" ++ name ++ "_UPDATE");
 
         pub inline fn request(_: Self) void {
+            @import("primary_guard.zig").require_primary();
             asm volatile (
                 \\ li t0, %[address]
                 \\ li t1, %[update]
@@ -363,12 +384,14 @@ pub fn Counter(comptime selected: Unit) type {
 
         /// Polls VALUE_VALID with a0 free and a fresh immediate address per read.
         pub inline fn wait_valid(self: Self, comptime limit: u32) bool {
+            @import("primary_guard.zig").require_primary();
             return self.poll_valid(limit, false) != 0;
         }
 
         /// Returns zero on exhaustion, otherwise the poll number when counting
         /// is enabled or one when only the VALID result is needed.
         pub inline fn poll_valid(_: Self, comptime limit: u32, comptime count: bool) u32 {
+            @import("primary_guard.zig").require_primary();
             comptime std.debug.assert(limit > 0);
             return asm volatile (
                 \\ li t2, %[limit]
@@ -400,6 +423,7 @@ pub fn Counter(comptime selected: Unit) type {
         /// Reads LO, HI, LO until the two LO reads agree, up to `limit` times,
         /// in one asm block like `wait_valid`.
         pub inline fn snapshot(_: Self, comptime limit: u32) ?u52 {
+            @import("primary_guard.zig").require_primary();
             comptime std.debug.assert(limit > 0);
             var high_word: u32 = undefined;
             var low_word: u32 = undefined;
@@ -434,18 +458,22 @@ pub fn Counter(comptime selected: Unit) type {
         }
 
         pub inline fn read_op(_: Self) Op {
+            @import("primary_guard.zig").require_primary();
             return read_register(op);
         }
 
         pub inline fn valid(self: Self) bool {
+            @import("primary_guard.zig").require_primary();
             return @field(self.read_op(), "TIMER_" ++ name ++ "_VALUE_VALID") != 0;
         }
 
         pub inline fn low(_: Self) u32 {
+            @import("primary_guard.zig").require_primary();
             return @field(read_register(lo), "TIMER_" ++ name ++ "_VALUE_LO");
         }
 
         pub inline fn high(_: Self) u20 {
+            @import("primary_guard.zig").require_primary();
             return @field(read_register(hi), "TIMER_" ++ name ++ "_VALUE_HI");
         }
     };
@@ -471,6 +499,7 @@ pub const Alarm = enum(u2) {
     alarm2,
 
     pub fn set_enabled(self: Alarm, enable: bool) void {
+        @import("primary_guard.zig").require_primary();
         const en = @intFromBool(enable);
         switch (self) {
             .alarm0 => shared.guarded_modify(microzig.interrupt, &SYSTIMER.CONF, .{ .TARGET0_WORK_EN = en }),
@@ -480,6 +509,7 @@ pub const Alarm = enum(u2) {
     }
 
     pub fn set_unit(self: Alarm, unit_: Unit) void {
+        @import("primary_guard.zig").require_primary();
         const conf = self.target_conf_reg();
         conf.modify(.{ .TARGET0_TIMER_UNIT_SEL = @backingInt(unit_) });
     }
@@ -490,11 +520,13 @@ pub const Alarm = enum(u2) {
     };
 
     pub fn set_mode(self: Alarm, mode: Mode) void {
+        @import("primary_guard.zig").require_primary();
         const conf = self.target_conf_reg();
         conf.modify(.{ .TARGET0_PERIOD_MODE = @intFromBool(mode == .period) });
     }
 
     pub fn set_period(self: Alarm, value: u26) void {
+        @import("primary_guard.zig").require_primary();
         const conf = self.target_conf_reg();
         const comp_load = self.comp_load_reg();
 
@@ -508,6 +540,7 @@ pub const Alarm = enum(u2) {
     }
 
     pub fn set_target(self: Alarm, value: u52) void {
+        @import("primary_guard.zig").require_primary();
         const target_lo: @TypeOf(&SYSTIMER.TARGET0_LO) = switch (self) {
             .alarm0 => &SYSTIMER.TARGET0_LO,
             .alarm1 => @ptrCast(&SYSTIMER.TARGET1_LO),
@@ -537,6 +570,7 @@ pub const Alarm = enum(u2) {
     }
 
     pub fn set_interrupt_enabled(self: Alarm, enable: bool) void {
+        @import("primary_guard.zig").require_primary();
         switch (self) {
             .alarm0 => shared.guarded_modify(microzig.interrupt, &SYSTIMER.INT_ENA, .{ .TARGET0_INT_ENA = @intFromBool(enable) }),
             .alarm1 => shared.guarded_modify(microzig.interrupt, &SYSTIMER.INT_ENA, .{ .TARGET1_INT_ENA = @intFromBool(enable) }),
@@ -545,6 +579,7 @@ pub const Alarm = enum(u2) {
     }
 
     pub inline fn clear_interrupt(self: Alarm) void {
+        @import("primary_guard.zig").require_primary();
         // Write-one-to-clear strobes (ESP32-H2 TRM v1.2 §12.7 lists the same
         // fields as the C3 and C6).
         switch (self) {

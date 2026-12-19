@@ -26,6 +26,7 @@ const shared = @import("shared-registers");
 /// retries health faults after reset and startup qualification, then panics.
 /// ESP-IDF v6.1.1 esp_random does not check the S31 TRNG health flags.
 pub fn random_u32() u32 {
+    @import("primary_guard.zig").require_primary();
     if (compatibility.chip == .esp32_h2) return random_h2(H2_Sampler{});
     return random_spaced(SpacedSampler{});
 }
@@ -83,6 +84,7 @@ fn random_spaced(sampler: anytype) u32 {
 var s31_startup_us: u32 = 0;
 
 pub fn s31_startup_result() u32 {
+    @import("primary_guard.zig").require_primary();
     return s31_startup_us;
 }
 
@@ -158,6 +160,7 @@ var s31_last_error_code: u32 = 0;
 var s31_last_error_flag: u32 = 0;
 
 pub fn s31_recovery_result() struct { recoveries: u32, last_error_code: u32 } {
+    @import("primary_guard.zig").require_primary();
     const cs = microzig.interrupt.enter_critical_section();
     defer cs.leave();
     return .{ .recoveries = s31_recoveries, .last_error_code = s31_last_error_code };
@@ -194,6 +197,7 @@ fn s31_attempt(comptime Source: type, startup: bool) error{HealthFault}!u32 {
 }
 
 pub fn enable_s31() void {
+    @import("primary_guard.zig").require_primary();
     _ = s31_attempt(S31_Registers, true) catch s31_panic();
 }
 
@@ -519,6 +523,7 @@ const H2_Sampler = struct {
 /// Fills a buffer one word at a time under the same contract as random_u32().
 /// On H2, contention can block between words.
 pub fn read(buf: []u8) void {
+    @import("primary_guard.zig").require_primary();
     var i: usize = 0;
     while (i < buf.len) : (i += 4) {
         const count = @min(buf.len - i, 4);

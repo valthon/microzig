@@ -29,6 +29,7 @@ var result: ?Error![]align(4) u8 = null;
 
 /// Called by the CPU clock driver with interrupts masked.
 pub fn is_mapped() bool {
+    @import("primary_guard.zig").require_primary();
     return if (result) |value| blk: {
         _ = value catch break :blk false;
         break :blk true;
@@ -37,6 +38,7 @@ pub fn is_mapped() bool {
 
 /// Call from startup foreground code. The caller owns the returned RAM.
 pub fn init() Error![]align(4) u8 {
+    @import("primary_guard.zig").require_primary();
     const cs = microzig.interrupt.enter_critical_section();
     defer cs.leave();
     if (result) |previous| return previous;

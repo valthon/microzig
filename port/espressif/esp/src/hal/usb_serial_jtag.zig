@@ -11,6 +11,14 @@ else
 const builtin = @import("builtin");
 const host_test = builtin.is_test and builtin.target.os.tag != .freestanding;
 const test_host = @import("usb_serial_jtag/test_host.zig");
+const primary_owned = !host_test and @import("compatibility.zig").chip == .esp32_s31 and microzig.options.hal.multicore.enable;
+
+// Keep the check at each public entry before bench hooks, local masks, singleton
+// state and USB MMIO. Default S31 and other chips retain their existing paths.
+inline fn require_primary() void {
+    if (comptime primary_owned) @import("primary_guard.zig").require_primary();
+}
+
 const time = @import("time.zig");
 const Absolute = microzig.drivers.time.Absolute;
 const Deadline = microzig.drivers.time.Deadline;
@@ -68,6 +76,7 @@ fn fold_sampled_reset() linksection(call_text) void {
 /// Observe USB resets through bus_reset.count. This is the sole reset-latch
 /// consumer, including when the application supplies its own USJ handler.
 pub fn fold_bus_reset() void {
+    if (comptime primary_owned) require_primary();
     const active = if (host_test) host_active_logger else logger;
     if (active.hold_enabled and active.service_active) {
         active.pend();
@@ -192,19 +201,23 @@ noinline fn service_now() linksection(".ram_text") Absolute {
 
 /// The radio timing probe samples this at handler entry.
 pub inline fn service_body_active() bool {
+    if (comptime primary_owned) require_primary();
     return @as(*volatile bool, &logger.body_active).*;
 }
 
 const host_active_logger = if (@hasDecl(@import("root"), "stop_panic_runner")) logger else HeldTestLogger;
 
-const InitError = error{ UsjPhyRemapped, BbpllCalibrationTimeout, SystimerUnavailable } ||
-    if (@import("compatibility.zig").chip == .esp32_s31) @import("clocks/esp32_s31.zig").ReferenceClockError else error{};
+const InitError = if (compatibility.chip == .esp32_s31)
+    error{ UsjPhyRemapped, BbpllCalibrationTimeout, SystimerUnavailable } || @import("clocks/esp32_s31.zig").ReferenceClockError
+else
+    error{ UsjPhyRemapped, BbpllCalibrationTimeout, SystimerUnavailable } ||
+        if (compatibility.chip == .esp32_p4) error{UsjClockUnavailable} else error{};
 
 /// S31 logger initialization. Retain the bootloader's PHY routing and host
 /// attachment when it already enabled both clocks. See ESP-IDF v6.1.1
 /// esp_hal_usb/esp32s31/include/hal/usb_serial_jtag_ll.h.
-pub fn init() (InitError ||
-    if (compatibility.chip == .esp32_p4) error{UsjClockUnavailable} else error{})!void {
+pub fn init() InitError!void {
+    if (comptime primary_owned) require_primary();
     if (compatibility.chip == .esp32_p4) {
         try @import("clocks/esp32_p4.zig").init_usb();
         init_interrupt();
@@ -241,6 +254,7 @@ pub fn init() (InitError ||
 
 /// Activate service mode with the call-driven logger quiescent.
 pub noinline fn init_interrupt() void {
+    if (comptime primary_owned) require_primary();
     if (!host_test and interrupt_slot == null) return;
     const active = if (host_test) host_active_logger else logger;
     if (active.service_active) return;
@@ -267,12 +281,14 @@ pub noinline fn init_interrupt() void {
 }
 
 pub fn interrupt_handler(_: *microzig.cpu.TrapFrame) callconv(.c) void {
+    if (comptime primary_owned) require_primary();
     const start = if (bench) |trace| trace.Timing.begin_handler() else 0;
     defer if (bench) |trace| trace.Timing.end_handler(start);
     dispatch_service_interrupt(logger);
 }
 
 fn dispatch_service_interrupt(comptime Active: type) void {
+    if (comptime primary_owned) require_primary();
     const status: struct { usb: bool, software: bool } = if (host_test) sampled: {
         test_host.run_source_hook(&test_host.before_source_status);
         const usb = test_host.int_raw & test_host.int_ena != 0;
@@ -306,6 +322,7 @@ pub const Reenumeration = struct {
     conf0: if (host_test) void else @TypeOf(USB_SERIAL_JTAG.CONF0.read()),
 
     pub fn detach_and_reset() Reenumeration {
+        if (comptime primary_owned) require_primary();
         const active = if (host_test) host_active_logger else logger;
         const service_mode = active.hold_enabled and !active.begin_call_driven();
         if (service_mode) {
@@ -376,6 +393,7 @@ pub const Reenumeration = struct {
     /// Restore the saved pads. With logger holding enabled, SYSTIMER unit 0
     /// must be running to timestamp the start of the hold. Call once.
     pub noinline fn attach(self: Reenumeration) void {
+        if (comptime primary_owned) require_primary();
         const active = if (host_test) host_active_logger else logger;
         // A call-driven detach reserves the mode until attach. Service
         // activation is one-way, so the selected mode is stable here.
@@ -556,6 +574,7 @@ pub const Disconnect = struct {
     /// is live (see RadioError); the check runs under the caller's mask, so
     /// none can start before finish() returns.
     pub fn begin(options: ReattachOptions) RadioError!Disconnect {
+        if (comptime primary_owned) require_primary();
         if (!host_test) std.debug.assert(!microzig.interrupt.globally_enabled());
         try check_radio_idle();
         if (zero_hold) return begin_zero(options);
@@ -673,6 +692,7 @@ pub const Disconnect = struct {
     /// saved interrupt enables. Service mode publishes the new hold phase's
     /// mask. If the pads were restored, the hold starts after any wait. Call once.
     pub fn finish(self: Disconnect) ?bool {
+        if (comptime primary_owned) require_primary();
         if (!host_test) std.debug.assert(!microzig.interrupt.globally_enabled());
         if (self.conf0.USB_PAD_ENABLE == 0) return null;
         if (zero_hold) return self.finish_zero();
@@ -770,6 +790,7 @@ pub const Disconnect = struct {
 /// enabled; requires active USB clocks and SYSTIMER unit 0. C6 register
 /// references: TRM v1.2 §32.7 registers 32.3, 32.12, 32.17.
 pub fn wait_for_host(timeout: microzig.drivers.time.Duration, attachment: ?*Attachment) bool {
+    if (comptime primary_owned) require_primary();
     const pads_enabled = if (host_test) test_host.pads_enabled else USB_SERIAL_JTAG.CONF0.read().USB_PAD_ENABLE != 0;
     if (!pads_enabled) return false;
     const active = if (host_test) host_active_logger else logger;
@@ -825,6 +846,7 @@ fn frame_index() u11 {
 /// Quiesce them if they use the FIFO or change the USB configuration, and keep
 /// any shared attachment record serialized.
 pub fn reconnect(options: ReattachOptions) RadioError!?bool {
+    if (comptime primary_owned) require_primary();
     if (zero_hold) {
         try check_radio_idle();
         const disconnected = Disconnect.begin_zero(options);
@@ -876,6 +898,7 @@ noinline fn check_radio_idle() linksection(call_text) RadioError!void {
 
 /// Returns `false` if data can be sent.
 pub fn tx_fifo_full() linksection(call_text) bool {
+    if (comptime primary_owned) require_primary();
     if (host_test) return test_host.full();
     return USB_SERIAL_JTAG.EP1_CONF.read().SERIAL_IN_EP_DATA_FREE == 0;
 }
@@ -884,6 +907,7 @@ pub fn tx_fifo_full() linksection(call_text) bool {
 /// you can start sending more data.
 /// With holding enabled, requires a grant from `lock_tx`.
 pub fn tx_fifo_flush() void {
+    if (comptime primary_owned) require_primary();
     logger.raw_flush();
 }
 
@@ -899,6 +923,7 @@ fn fifo_flush() linksection(call_text) void {
 /// Writes one byte to the fifo.
 /// With holding enabled, requires a grant from `lock_tx`.
 pub fn tx_fifo_write(byte: u8) void {
+    if (comptime primary_owned) require_primary();
     logger.raw_write(byte);
 }
 
@@ -918,17 +943,20 @@ inline fn fifo_write_unless_reset(byte: u8) bool {
 /// Returns true while the OUT endpoint contains unread bytes.
 /// C3 TRM v1.4 §30.3.2; C6 TRM v1.2 §32.3.2: identical EP1 FIFO protocol.
 pub fn rx_fifo_available() bool {
+    if (comptime primary_owned) require_primary();
     return USB_SERIAL_JTAG.EP1_CONF.read().SERIAL_OUT_EP_DATA_AVAIL != 0;
 }
 
 /// Caller must first check rx_fifo_available(). Reading consumes one byte.
 pub fn rx_fifo_read() u8 {
+    if (comptime primary_owned) require_primary();
     return USB_SERIAL_JTAG.EP1.read().RDWR_BYTE;
 }
 
 /// Reads up to buffer.len bytes without waiting. Returns zero when no data is ready.
 /// RX must have a single consumer; do not also read the FIFO from an interrupt.
 pub fn read(buffer: []u8) usize {
+    if (comptime primary_owned) require_primary();
     var n: usize = 0;
     while (n < buffer.len and rx_fifo_available()) : (n += 1) {
         buffer[n] = rx_fifo_read();
@@ -939,6 +967,7 @@ pub fn read(buffer: []u8) usize {
 /// Waits for at least one byte, then returns the currently available data.
 /// An empty buffer returns immediately. Uses one deadline for the entire wait.
 pub fn read_blocking(buffer: []u8, deadline: Deadline) error{Timeout}!usize {
+    if (comptime primary_owned) require_primary();
     if (buffer.len == 0) return 0;
     while (true) {
         const n = read(buffer);
@@ -975,12 +1004,15 @@ const TxDeadline = union(enum) {
 const TxWait = struct {
     deadline: TxDeadline,
     pub fn full(_: *TxWait) bool {
+        if (comptime primary_owned) require_primary();
         return tx_fifo_full();
     }
     pub fn expired(self: *TxWait) bool {
+        if (comptime primary_owned) require_primary();
         return self.deadline.reached();
     }
     pub fn release_stuck(self: *TxWait) void {
+        if (comptime primary_owned) require_primary();
         if (self.deadline == .service_absolute) {
             boot_tx_checked = false;
             return;
@@ -1008,12 +1040,15 @@ const DiagnosticWait = struct {
     timeout: microzig.drivers.time.Duration,
 
     pub fn full(_: *DiagnosticWait) bool {
+        if (comptime primary_owned) require_primary();
         return tx_fifo_full();
     }
     pub fn expired(self: *DiagnosticWait) bool {
+        if (comptime primary_owned) require_primary();
         return @as(u48, @truncate(tx_clock.get_time_since_boot_for_panic().to_us())) -% self.start_us >= self.timeout.to_us();
     }
     pub fn release_stuck(_: *DiagnosticWait) void {
+        if (comptime primary_owned) require_primary();
         release_stuck_tx();
     }
 };
@@ -1111,11 +1146,13 @@ noinline fn zero_boot_recover(limit: Deadline) linksection(".ram_text") CommitCh
 /// attached unit boundary on the first attempt. A waiting caller must collect
 /// its grant before the deadline or returns Busy.
 pub fn lock_tx(deadline: Deadline) error{Busy}!void {
+    if (comptime primary_owned) require_primary();
     return logger.lock_tx(deadline);
 }
 
 /// Release the raw TX grant so the logger can resume. Pairs with `lock_tx`.
 pub fn unlock_tx() void {
+    if (comptime primary_owned) require_primary();
     logger.unlock_tx();
 }
 
@@ -1127,6 +1164,7 @@ pub fn unlock_tx() void {
 /// Serializes TX through lock_tx. Busy means the deadline expired before
 /// claiming the writer. The deadline covers the whole write.
 pub fn write_blocking(data: []const u8, deadline: Deadline) error{ Timeout, Busy }!usize {
+    if (comptime primary_owned) require_primary();
     return logger.write_blocking(data, deadline);
 }
 
@@ -1292,6 +1330,7 @@ pub const Writer = struct {
     }
 
     fn flush(w: *std.Io.Writer) std.Io.Writer.Error!void {
+        if (comptime primary_owned) require_primary();
         const self: *Writer = @alignCast(@fieldParentPtr("interface", w));
         try w.defaultFlush();
         const deadline = self.zlp_deadline orelse return;
@@ -1300,6 +1339,7 @@ pub const Writer = struct {
     }
 
     fn rebase(w: *std.Io.Writer, preserve: usize, capacity: usize) std.Io.Writer.Error!void {
+        if (comptime primary_owned) require_primary();
         const self: *Writer = @alignCast(@fieldParentPtr("interface", w));
         // Send until the reservation fits and the bytes to move are no more
         // than the sent prefix they move into, so relocation stays linear in
@@ -1316,6 +1356,7 @@ pub const Writer = struct {
     }
 
     fn drain(w: *std.Io.Writer, data: []const []const u8, splat: usize) std.Io.Writer.Error!usize {
+        if (comptime primary_owned) require_primary();
         const self: *Writer = @alignCast(@fieldParentPtr("interface", w));
         if (w.end != 0) {
             const n = try self.send_packet(w.buffered());
@@ -1689,6 +1730,7 @@ fn Logger(comptime hold_size: usize, comptime loss_trace: ?type) type {
 
         /// Called only on a fatal path that never returns to the interrupted owner.
         pub fn prepare_panic() void {
+            if (comptime primary_owned) require_primary();
             if (host_test) {
                 test_host.masked = true;
             } else {
@@ -1715,6 +1757,7 @@ fn Logger(comptime hold_size: usize, comptime loss_trace: ?type) type {
         /// True after fatal takeover. Log wrappers can skip work that depends
         /// on peripherals other than the panic logger.
         pub fn is_panicking() bool {
+            if (comptime primary_owned) require_primary();
             return panic_mode;
         }
 
@@ -2052,6 +2095,7 @@ fn Logger(comptime hold_size: usize, comptime loss_trace: ?type) type {
         // Called exclusively by dispatch_service_interrupt, with higher
         // priorities enabled by the trap path.
         fn service() void {
+            if (comptime primary_owned) require_primary();
             set_service_pend(false);
             if (panic_mode) return;
             if (host_test) test_host.handler_service_runs += 1;
@@ -2398,6 +2442,7 @@ fn Logger(comptime hold_size: usize, comptime loss_trace: ?type) type {
             }
 
             fn drain(w: *std.Io.Writer, data: []const []const u8, splat: usize) std.Io.Writer.Error!usize {
+                if (comptime primary_owned) require_primary();
                 const self: *RingWriter = @fieldParentPtr("interface", w);
                 try self.keep_prefix(w.end);
                 self.in_ring = false;
@@ -2417,6 +2462,7 @@ fn Logger(comptime hold_size: usize, comptime loss_trace: ?type) type {
             }
 
             fn rebase(w: *std.Io.Writer, preserve: usize, capacity: usize) std.Io.Writer.Error!void {
+                if (comptime primary_owned) require_primary();
                 const self: *RingWriter = @fieldParentPtr("interface", w);
                 const span = preserve +| capacity;
                 const kept = @min(w.end, preserve);
@@ -2912,6 +2958,7 @@ fn Logger(comptime hold_size: usize, comptime loss_trace: ?type) type {
         }
 
         fn write_blocking(data: []const u8, deadline: Deadline) error{ Timeout, Busy }!usize {
+            if (comptime primary_owned) require_primary();
             if (hold_enabled and service_active and caller_masked()) return error.Busy;
             if (data.len == 0) return 0;
             try @This().lock_tx(deadline);
@@ -2972,6 +3019,7 @@ fn Logger(comptime hold_size: usize, comptime loss_trace: ?type) type {
         }
 
         pub noinline fn flush(deadline: Deadline) error{ Busy, Timeout }!void {
+            if (comptime primary_owned) require_primary();
             if (panic_mode) return;
             if (!hold_enabled) {
                 try claim_until(deadline);
@@ -3076,6 +3124,7 @@ fn Logger(comptime hold_size: usize, comptime loss_trace: ?type) type {
             comptime format: []const u8,
             args: anytype,
         ) void {
+            if (comptime primary_owned) require_primary();
             const level_prefix = comptime "[{}.{:0>6}] " ++ level.asText();
             const prefix = comptime level_prefix ++ switch (scope) {
                 .default => ": ",
@@ -3170,6 +3219,7 @@ fn Logger(comptime hold_size: usize, comptime loss_trace: ?type) type {
         /// Send a buffered diagnostic after the operation under test. Report
         /// delivery backpressure to the caller, using its whole-write deadline.
         pub fn write_diagnostic(line: []const u8, timeout: microzig.drivers.time.Duration) error{ Busy, Timeout }!void {
+            if (comptime primary_owned) require_primary();
             if (!panic_mode) {
                 const deadline = Deadline.init_relative(tx_clock.get_time_since_boot(), timeout);
                 // A held logger excludes the raw write through lock_tx, which
@@ -7998,4 +8048,68 @@ test "detach and reconnect defer the hold from a masked caller or a preempting h
             try std.testing.expect(HeldTestLogger.hold.phase == .probe);
         }
     }
+}
+
+test "primary ownership guard precedes every owned USB boundary" {
+    const source = @embedFile("usb_serial_jtag.zig");
+    // Explicit complete production entry inventory. Indentation distinguishes
+    // Writer and RingWriter vtable methods with otherwise identical signatures.
+    // Pure caller-owned Writer.init/discard intentionally remain unrestricted.
+    const entries = [_][]const u8{
+        "\npub fn fold_bus_reset() void {",
+        "\npub inline fn service_body_active() bool {",
+        "\npub fn init() InitError!void {",
+        "\npub noinline fn init_interrupt() void {",
+        "\npub fn interrupt_handler(_: *microzig.cpu.TrapFrame) callconv(.c) void {",
+        "\nfn dispatch_service_interrupt(comptime Active: type) void {",
+        "\n    pub fn detach_and_reset() Reenumeration {",
+        "\n    pub noinline fn attach(self: Reenumeration) void {",
+        "\n    pub fn begin(options: ReattachOptions) RadioError!Disconnect {",
+        "\n    pub fn finish(self: Disconnect) ?bool {",
+        "\npub fn wait_for_host(timeout: microzig.drivers.time.Duration, attachment: ?*Attachment) bool {",
+        "\npub fn reconnect(options: ReattachOptions) RadioError!?bool {",
+        "\npub fn tx_fifo_full() linksection(call_text) bool {",
+        "\npub fn tx_fifo_flush() void {",
+        "\npub fn tx_fifo_write(byte: u8) void {",
+        "\npub fn rx_fifo_available() bool {",
+        "\npub fn rx_fifo_read() u8 {",
+        "\npub fn read(buffer: []u8) usize {",
+        "\npub fn read_blocking(buffer: []u8, deadline: Deadline) error{Timeout}!usize {",
+        "\n    pub fn full(_: *TxWait) bool {",
+        "\n    pub fn expired(self: *TxWait) bool {",
+        "\n    pub fn release_stuck(self: *TxWait) void {",
+        "\n    pub fn full(_: *DiagnosticWait) bool {",
+        "\n    pub fn expired(self: *DiagnosticWait) bool {",
+        "\n    pub fn release_stuck(_: *DiagnosticWait) void {",
+        "\npub fn lock_tx(deadline: Deadline) error{Busy}!void {",
+        "\npub fn unlock_tx() void {",
+        "\npub fn write_blocking(data: []const u8, deadline: Deadline) error{ Timeout, Busy }!usize {",
+        "\n    fn flush(w: *std.Io.Writer) std.Io.Writer.Error!void {",
+        "\n    fn rebase(w: *std.Io.Writer, preserve: usize, capacity: usize) std.Io.Writer.Error!void {",
+        "\n    fn drain(w: *std.Io.Writer, data: []const []const u8, splat: usize) std.Io.Writer.Error!usize {",
+        "\n        pub fn prepare_panic() void {",
+        "\n        pub fn is_panicking() bool {",
+        "\n        fn service() void {",
+        "\n            fn drain(w: *std.Io.Writer, data: []const []const u8, splat: usize) std.Io.Writer.Error!usize {",
+        "\n            fn rebase(w: *std.Io.Writer, preserve: usize, capacity: usize) std.Io.Writer.Error!void {",
+        "\n        fn write_blocking(data: []const u8, deadline: Deadline) error{ Timeout, Busy }!usize {",
+        "\n        pub noinline fn flush(deadline: Deadline) error{ Busy, Timeout }!void {",
+        "\n        pub fn log(",
+        "\n        pub fn write_diagnostic(line: []const u8, timeout: microzig.drivers.time.Duration) error{ Busy, Timeout }!void {",
+    };
+    for (entries) |entry| {
+        const start = std.mem.indexOf(u8, source, entry) orelse return error.MissingEntry;
+        try std.testing.expect(std.mem.indexOfPos(u8, source, start + entry.len, entry) == null);
+        const body = std.mem.indexOf(u8, source[start..], " {\n") orelse return error.MissingBody;
+        const first_statement = std.mem.trimStart(u8, source[start + body + 3 ..], " \t");
+        try std.testing.expect(std.mem.startsWith(u8, first_statement, "if (comptime primary_owned) require_primary();\n"));
+    }
+    // Adding another owned boundary requires adding its entry above as well.
+    var guarded: usize = 0;
+    var source_lines = std.mem.tokenizeScalar(u8, source, '\n');
+    while (source_lines.next()) |line| {
+        if (std.mem.eql(u8, std.mem.trimStart(u8, line, " \t"), "if (comptime primary_owned) require_primary();"))
+            guarded += 1;
+    }
+    try std.testing.expectEqual(entries.len, guarded);
 }

@@ -60,7 +60,7 @@ pub const rng = if (is_p4) clic_unported("rng") else if (is_s31) struct {
 };
 pub const rmt = if (compatibility.has_clic) clic_unported("rmt") else @import("hal/rmt.zig");
 pub const rom = if (compatibility.has_clic) clic_unported("rom") else @import("hal/rom.zig");
-pub const rtos = if (compatibility.has_clic) clic_unported("rtos") else @import("hal/rtos.zig");
+pub const rtos = if (compatibility.chip == .esp32_p4) clic_unported("rtos") else @import("hal/rtos.zig");
 pub const spi = if (compatibility.has_clic) clic_unported("spi") else @import("hal/spi.zig");
 pub const system = switch (compatibility.chip) {
     .esp32_p4 => @import("hal/system/esp32_p4.zig"),
@@ -83,7 +83,6 @@ fn unported(comptime name: []const u8, comptime module: type) type {
     compatibility.require_not_esp32_h2("hal." ++ name);
     return module;
 }
-const is_s31 = compatibility.chip == .esp32_s31;
 
 const is_p4 = compatibility.chip == .esp32_p4;
 
@@ -93,6 +92,7 @@ fn clic_unported(comptime name: []const u8) type {
     return void;
 }
 
+const is_s31 = compatibility.chip == .esp32_s31;
 const S31_RtosOptions = struct { enable: bool = false };
 const S31_RadioOptions = struct {
     radios: struct { wifi: bool = false, ble: bool = false, ieee802154: bool = false } = .{},
@@ -107,11 +107,29 @@ comptime {
             @import("hal/lp_companion_config.zig").validate();
             @import("hal/lp_companion_hp.zig").export_cpu_hooks();
         }
-        if (compatibility.has_clic) {
+        if (is_s31) {
+            if (microzig.options.hal.multicore.enable) {
+                // Enabled trap-common assembly references the secondary stack.
+                _ = system.multicore;
+                const opts = microzig.options.hal;
+                if (opts.rtos.enable and (opts.rtos.cpu_interrupt == .cpu_interrupt_0 or opts.rtos.cpu_interrupt == .cpu_interrupt_1))
+                    @compileError("multicore reserves FROM_CPU_0 and FROM_CPU_1 for doorbells");
+                if (opts.rtos.enable and opts.rtos.interrupt == .interrupt30)
+                    @compileError("multicore doorbell conflicts with RTOS dispatch slot");
+                if (opts.usb_serial_jtag_log_hold_size != 0 and opts.usb_serial_jtag_log_interrupt != null) {
+                    if (opts.usb_serial_jtag_log_interrupt.? == .interrupt30)
+                        @compileError("multicore doorbell conflicts with USB logger slot");
+                    if (opts.usb_serial_jtag_log_pend == .cpu_interrupt_0 or opts.usb_serial_jtag_log_pend == .cpu_interrupt_1)
+                        @compileError("multicore doorbell conflicts with USB logger source");
+                    if (opts.rtos.enable and opts.usb_serial_jtag_log_pend == opts.rtos.cpu_interrupt)
+                        @compileError("USB logger source conflicts with RTOS dispatch");
+                }
+            }
             if (radios.wifi or radios.ble or radios.ieee802154)
                 _ = clic_unported("radio");
-            if (microzig.options.hal.rtos.enable)
-                _ = clic_unported("rtos");
+        } else if (compatibility.chip == .esp32_p4) {
+            if (radios.wifi or radios.ble or radios.ieee802154) _ = clic_unported("radio");
+            if (microzig.options.hal.rtos.enable) _ = clic_unported("rtos");
         } else if (compatibility.chip != .esp32_h2) {
             radios.validate();
             if (compatibility.chip == .esp32_c6 and radios.ble) _ = @import("with_ble");
@@ -137,12 +155,17 @@ comptime {
 }
 
 pub const HAL_Options = struct {
+    /// Independent S31 secondary handlers; no automatic core-0 slot injection.
+    core1_interrupts: microzig.cpu.InterruptOptions = .{},
+    multicore: if (is_s31) system.MulticoreOptions else struct {
+        enable: bool = false,
+    } = .{},
     info: struct {
         project_name: []const u8 = "Untitled Project",
         secure_version: u32 = 0,
         version: []const u8 = "0.0.0",
     } = .{},
-    rtos: if (compatibility.has_clic) S31_RtosOptions else rtos.Options = .{},
+    rtos: if (compatibility.chip == .esp32_p4) S31_RtosOptions else rtos.Options = .{},
     radio: if (compatibility.has_clic) S31_RadioOptions else radio.Options = .{},
     /// Recover USB Serial/JTAG at startup after RWDT core reset on C6 or watchdog reset on H2.
     /// Disable when the application manages USB recovery itself.
@@ -178,7 +201,14 @@ pub fn init() void {
 /// Allows you to easily swap the clock config while using the recommended init sequence. To be used
 /// with a custom `init()` function.
 pub fn init_sequence(clock_cfg: clocks.Config) void {
-    if (compatibility.has_clic) {
+    if (is_s31) {
+        system.require_primary_init();
+        system.init(clock_cfg);
+        if (microzig.options.hal.multicore.enable or microzig.options.hal.rtos.enable) time.init();
+        if (microzig.options.hal.rtos.enable) rtos.init();
+        return;
+    }
+    if (compatibility.chip == .esp32_p4) {
         system.init(clock_cfg);
         return;
     }
