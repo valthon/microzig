@@ -2771,6 +2771,12 @@
                 } },
                 // ESP-IDF v6.1.1 soc/esp32s31/register/soc/pmu_reg.h.
                 .{ .name = "IMM_HP_CK_POWER_1", .offset_bytes = 0xf4, .size_bits = 32, .access = .write_only, .fields = .{
+                    .{ .name = "TIE_LOW_XPD_MPLL_I2C", .offset_bits = 3, .size_bits = 1 },
+                    .{ .name = "TIE_LOW_XPD_MPLL", .offset_bits = 7, .size_bits = 1 },
+                    .{ .name = "TIE_LOW_GLOBAL_MPLL_ICG", .offset_bits = 11, .size_bits = 1 },
+                    .{ .name = "TIE_HIGH_GLOBAL_MPLL_ICG", .offset_bits = 22, .size_bits = 1 },
+                    .{ .name = "TIE_HIGH_XPD_MPLL_I2C", .offset_bits = 26, .size_bits = 1 },
+                    .{ .name = "TIE_HIGH_XPD_MPLL", .offset_bits = 30, .size_bits = 1 },
                     .{ .name = "TIE_LOW_XPD_BBPLL_I2C", .offset_bits = 1, .size_bits = 1 },
                     .{ .name = "TIE_LOW_XPD_BBPLL", .offset_bits = 5, .size_bits = 1 },
                     .{ .name = "TIE_LOW_GLOBAL_BBPLL_ICG", .offset_bits = 9, .size_bits = 1 },
@@ -3039,4 +3045,54 @@
     .{ .rename_register_at_offset = .{ .parent = "types.peripherals.AHB_DMA", .offset_bytes = 0x480, .expected_name = "OUT_CONF0_CH2", .name = "OUT_CONF0_CH3" } },
     .{ .rename_register_at_offset = .{ .parent = "types.peripherals.AHB_DMA", .offset_bytes = 0x380, .expected_name = "OUT_CONF0_CH1", .name = "OUT_CONF0_CH2" } },
     .{ .rename_register_at_offset = .{ .parent = "types.peripherals.AHB_DMA", .offset_bytes = 0x280, .expected_name = "OUT_CONF0_CH0", .name = "OUT_CONF0_CH1" } },
+
+    .{ .add_peripheral = .{
+        .device_name = "ESP32-S31",
+        .name = "MODEM_LPCON",
+        .base_address = 0x2010F000,
+        .registers = .{
+            .{ .name = "CLK_CONF", .offset_bytes = 0x18, .size_bits = 32, .fields = .{
+                .{ .name = "CLK_I2C_MST_EN", .offset_bits = 2, .size_bits = 1 },
+            } },
+        },
+    } },
+    .{ .add_peripheral = .{
+        .device_name = "ESP32-S31",
+        .name = "I2C_ANA_MST",
+        .base_address = 0x2010F800,
+        .registers = .{
+            .{ .name = "I2C0_CTRL", .offset_bytes = 0, .size_bits = 32, .fields = .{
+                .{ .name = "SLAVE_ID", .offset_bits = 0, .size_bits = 8 },
+                .{ .name = "REGISTER", .offset_bits = 8, .size_bits = 8 },
+                .{ .name = "DATA", .offset_bits = 16, .size_bits = 8 },
+                .{ .name = "WRITE", .offset_bits = 24, .size_bits = 1 },
+                .{ .name = "BUSY", .offset_bits = 25, .size_bits = 1, .access = .read_only },
+            } },
+            .{ .name = "I2C1_CTRL", .offset_bytes = 4, .size_bits = 32, .fields = .{
+                .{ .name = "SLAVE_ID", .offset_bits = 0, .size_bits = 8 },
+                .{ .name = "REGISTER", .offset_bits = 8, .size_bits = 8 },
+                .{ .name = "DATA", .offset_bits = 16, .size_bits = 8 },
+                .{ .name = "WRITE", .offset_bits = 24, .size_bits = 1 },
+                .{ .name = "BUSY", .offset_bits = 25, .size_bits = 1, .access = .read_only },
+            } },
+
+            .{ .name = "ANA_CONF1", .offset_bytes = 0x1C, .size_bits = 32, .fields = .{
+                .{ .name = "READ_MASK", .offset_bits = 0, .size_bits = 24 },
+            } },
+            .{ .name = "ANA_CONF2", .offset_bytes = 0x20, .size_bits = 32, .fields = .{
+                .{ .name = "MPLL_MST_SEL", .offset_bits = 16, .size_bits = 1 },
+            } },
+        },
+    } },
+    .{ .add_peripheral = .{
+        .device_name = "ESP32-S31",
+        .name = "EFUSE_PSRAM",
+        .base_address = 0x20715000,
+        .registers = .{
+            .{ .name = "RD_SYS_PART1_DATA4", .offset_bytes = 0x78, .size_bits = 32, .access = .read_only, .fields = .{
+                .{ .name = "SPI_LDO_1V8_DREF", .offset_bits = 10, .size_bits = 4 },
+                .{ .name = "SPI_LDO_1V8_MUL", .offset_bits = 14, .size_bits = 3 },
+            } },
+        },
+    } },
 }

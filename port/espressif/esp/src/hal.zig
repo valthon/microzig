@@ -48,6 +48,7 @@ pub const rng = if (is_p4) clic_unported("rng") else if (is_s31) struct {
     pub const random_u32 = rng_impl.random_u32;
     pub const read = rng_impl.read;
     pub const startup_result = rng_impl.s31_startup_result;
+    pub const recovery_result = rng_impl.s31_recovery_result;
 } else struct {
     pub const random_u32 = rng_impl.random_u32;
     pub const read = rng_impl.read;
