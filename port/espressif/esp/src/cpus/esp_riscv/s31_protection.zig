@@ -50,3 +50,15 @@ pub noinline fn init() linksection(".ram_text") void {
     };
     pma.verify(ProtectionCsr{}) catch @panic("S31 PMA readback mismatch");
 }
+
+/// Install only this core's CSR policy. Shared APM stays owned by core 0.
+pub noinline fn init_secondary() linksection(".ram_text") error{ BootLocked, ConfigurationMismatch, AddressMismatch, ReadbackMismatch }!void {
+    try pma.validate(ProtectionCsr{});
+    try pmp.validate(ProtectionCsr{});
+    const drom = if (ets_rom_layout_p.drom_start) |address| @intFromPtr(address) else 0;
+    const regions = pmp.layout(drom, @intFromPtr(&_iram_text_end), @intFromPtr(&microzig_flash_text_page));
+    pma.install(ProtectionCsr{});
+    pmp.install(ProtectionCsr{}, regions);
+    try pmp.verify(ProtectionCsr{}, regions);
+    try pma.verify(ProtectionCsr{});
+}

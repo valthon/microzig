@@ -175,22 +175,36 @@ const std = @import("std");
 const microzig = @import("microzig");
 const clic = @import("clic.zig");
 const matrix = microzig.chip.peripherals.INTERRUPT_CORE0;
+const peer_matrix = microzig.chip.peripherals.INTERRUPT_CORE1;
 const Map = @FieldType(@TypeOf(matrix.*), "CORE_0_INTR_MAP0");
 pub const SourceStatus = u192;
 
 pub const parked_line = 22;
 pub const threshold_access: clic.ThresholdAccess = .csr;
 
+/// ESP-IDF v6.1.1 riscv/include/riscv/rv_utils.h:91-99.
+pub inline fn core_id() u1 {
+    return @truncate(microzig.cpu.csr.mhartid.read());
+}
+
 pub inline fn source_map(source: Source) *volatile Map {
-    const maps: *volatile [169]Map = @ptrCast(&matrix.CORE_0_INTR_MAP0);
+    const maps: *volatile [169]Map = if (core_id() == 0)
+        @ptrCast(&matrix.CORE_0_INTR_MAP0)
+    else
+        @ptrCast(&peer_matrix.CORE_1_INTR_MAP0);
     comptime std.debug.assert(@offsetOf(@TypeOf(matrix.*), "CORE_0_INTR_MAP168") == 168 * @sizeOf(Map));
+    comptime std.debug.assert(@offsetOf(@TypeOf(peer_matrix.*), "CORE_1_INTR_MAP168") == 168 * @sizeOf(Map));
     return &maps[@backingInt(source)];
 }
 
 pub fn source_status() SourceStatus {
     const Word = @FieldType(@TypeOf(matrix.*), "CORE_0_INTR_STATUS0");
     comptime std.debug.assert(@offsetOf(@TypeOf(matrix.*), "CORE_0_INTR_STATUS5") - @offsetOf(@TypeOf(matrix.*), "CORE_0_INTR_STATUS0") == 5 * @sizeOf(Word));
-    const words: *volatile [6]Word = @ptrCast(&matrix.CORE_0_INTR_STATUS0);
+    comptime std.debug.assert(@offsetOf(@TypeOf(peer_matrix.*), "CORE_1_INTR_STATUS5") - @offsetOf(@TypeOf(peer_matrix.*), "CORE_1_INTR_STATUS0") == 5 * @sizeOf(Word));
+    const words: *volatile [6]Word = if (core_id() == 0)
+        @ptrCast(&matrix.CORE_0_INTR_STATUS0)
+    else
+        @ptrCast(&peer_matrix.CORE_1_INTR_STATUS0);
     var result: SourceStatus = 0;
     inline for (0..6) |index| {
         result |= @as(SourceStatus, words[index].read().INT_STATUS_0) << (index * 32);

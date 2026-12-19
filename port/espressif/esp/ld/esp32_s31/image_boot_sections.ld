@@ -68,3 +68,6 @@ SECTIONS
   ASSERT(microzig_heap_end >= microzig_heap_start + 12K, "ESP HP image requires at least 12 KiB for the boot stack")
   PROVIDE(__global_pointer$ = microzig_data_start + 0x800);
 }
+
+/* ESP-IDF v6.1.1 esp32s31.rom.ld:57. */
+PROVIDE(ets_set_appcpu_boot_addr = 0x2f8000a8);

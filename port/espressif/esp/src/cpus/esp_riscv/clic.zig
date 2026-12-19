@@ -59,7 +59,11 @@ pub fn Controller(comptime microzig: type, comptime cpu: type, comptime chip: ty
 
         pub fn init() void {
             regs.INT_CONFIG.modify(.{ .MNLBITS = 3 });
-            if (regs.INT_CONFIG.read().MNLBITS != 3) @panic("CLIC MNLBITS failed to latch");
+            if (regs.INT_CONFIG.read().MNLBITS != 3) {
+                if (microzig.config.has_hal and microzig.options.hal.multicore.enable and chip.core_id() == 1)
+                    microzig.hal.system.multicore.secondary_fault(.protection);
+                @panic("CLIC MNLBITS failed to latch");
+            }
             for (0..lines.len) |line| {
                 lines[line].ie.write(.{ .INT_IE = 0 });
                 lines[line].ctl.write_raw(encode_level(if (line <= 16 or line == chip.parked_line) 0 else 1));

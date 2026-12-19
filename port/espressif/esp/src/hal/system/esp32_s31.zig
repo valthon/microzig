@@ -3,10 +3,32 @@ const shared = @import("shared-registers");
 const clocks = @import("../clocks/esp32_s31.zig");
 const peripherals = microzig.chip.peripherals;
 const startup = @import("hp_startup.zig");
+/// Pure configuration type: default images do not instantiate the launch module.
+pub const MulticoreOptions = struct {
+    enable: bool = false,
+    reason_mask: u32 = 0xffff_ffff,
+    on_doorbell: ?*const fn (u32) void = null,
+};
+pub const multicore = @import("multicore_s31.zig");
 pub const psram = @import("../psram_s31.zig");
+
+/// Identity of the calling HP core (ESP-IDF v6.1.1 rv_utils.h:91-99).
+pub inline fn core_id() u1 {
+    return @truncate(microzig.cpu.csr.mhartid.read());
+}
+
+/// Global startup is owned by core 0, including explicit calls after launch.
+pub inline fn require_primary_init() void {
+    if (@inComptime()) return;
+    if (comptime microzig.options.hal.multicore.enable) {
+        if (core_id() != 0) multicore.secondary_fault(.primary_handler_wrong_core);
+        asm volatile ("" ::: .{ .memory = true });
+    }
+}
 
 /// Runs with MIE clear before the CPU installs its CLIC vectors.
 pub fn early_init() void {
+    require_primary_init();
     @import("../wdt.zig").disable_at_boot();
     // ESP-IDF v6.1.1 esp_system/port/cpu_start.c, S31 single-core mode.
     shared.modify(&peripherals.HP_SYS_CLKRST.HPCORE1_CTRL0, .{
@@ -19,6 +41,7 @@ pub fn early_init() void {
 }
 
 pub fn init(config: clocks.Config) void {
+    require_primary_init();
     clocks.configure_regulator() catch @panic("S31 HP regulator configuration failed to latch");
     clocks.ensure_systimer_unit0() catch |err| @panic(@errorName(err));
     _ = config.apply() catch @panic("S31 CPU clock switch failed");
@@ -35,6 +58,9 @@ pub const CPU_Interrupt = enum(u2) {
         return @fromBackingInt(@as(u8, @backingInt(microzig.cpu.interrupt.Source.cpu_interrupt_0)) + @backingInt(self));
     }
 
+    /// Caller owns this FROM_CPU line and serializes its producers.
+    /// Multicore reserves lines 0/1 for doorbells; CLIC probes borrow 2/3
+    /// before RTOS startup. Routing and CLIC configuration are CPU-local.
     /// ESP-IDF v6.1.1 soc/esp32s31/register/soc/hp_sys_reg.h.
     pub fn set_pending(self: CPU_Interrupt, pending: bool) void {
         const hp = peripherals.HP_SYS;

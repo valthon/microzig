@@ -8,6 +8,14 @@ const usb = hal.usb_serial_jtag;
 const systimer = hal.systimer;
 const unit = systimer.unit(0);
 const alarm = systimer.alarm(0);
+const fp_tasks = @import("s31_fp_tasks.zig");
+const core_checks = @import("s31_multicore_checks.zig");
+const doorbell_queue = @import("s31_doorbell_queue.zig");
+const clic_checks = @import("s31_clic_checks.zig");
+const doorbell_races = @import("s31_doorbell_races.zig");
+pub const s31_doorbell_probe = doorbell_races.Probe;
+pub const s31_startup_probe = core_checks.StartupProbe;
+pub const s31_startup_scenario: core_checks.Scenario = @field(core_checks.Scenario, @tagName(@import("s31_options").startup));
 const software = hal.system.CPU_Interrupt.cpu_interrupt_0;
 const same_level = hal.system.CPU_Interrupt.cpu_interrupt_1;
 
@@ -20,12 +28,25 @@ var runtime_pad: u8 = 54;
 pub const panic = microzig.panic;
 pub const std_options = microzig.std_options(.{ .logFn = usb.logger.log });
 pub const microzig_options: microzig.Options = .{
+    .cpu = .{ .interrupt_stack = .{ .enable = true } },
+    .hal = .{
+        .multicore = .{ .enable = true, .on_doorbell = doorbell_handler },
+        .usb_serial_jtag_log_interrupt = null,
+        .rtos = .{ .systimer_alarm = .alarm1, .preempt_same_priority_tasks_on_tick = true },
+        .core1_interrupts = .{
+            .Exception = .{ .c = core_checks.exception_handler },
+            .interrupt8 = .{ .c = clic_checks.low_handler },
+            .interrupt9 = .{ .c = clic_checks.high_handler },
+        },
+    },
     .interrupts = .{
         .Exception = .{ .c = exception_handler },
         .interrupt8 = .{ .c = software_handler },
         .interrupt9 = .{ .c = gpio_handler },
         .interrupt10 = .{ .c = timer_handler },
         .interrupt11 = .{ .c = same_level_handler },
+        .interrupt29 = .{ .c = fp_tasks.interrupt_handler },
+        .interrupt31 = hal.rtos.interrupt_handler,
     },
 };
 
@@ -661,6 +682,220 @@ pub fn init() void {
     hal.init();
 }
 
+// Core 1 publishes this immutable snapshot before the release flag. Core 0
+// never inspects a live secondary stack.
+const SecondarySnapshot = struct {
+    clic: clic_checks.Snapshot,
+    canaries: bool,
+    wrong_core_rejected: bool,
+    argument_value: u32,
+    shared_marker: u32,
+    id: u32,
+    sp: u32,
+    gp: u32,
+    mtvec: u32,
+    mtvt: u32,
+    scratch: u32,
+    status: u32,
+    pmp: u32,
+    pma: u32,
+};
+var secondary_snapshot: SecondarySnapshot = undefined;
+var secondary_observed: AtomicWord = .init(0);
+var secondary_command: AtomicWord = .init(0);
+var received_reasons = [_]AtomicWord{ .init(0), .init(0) };
+var peer_received: AtomicWord = .init(0);
+var peer_replied: AtomicWord = .init(0);
+var peer_reply_failed: AtomicWord = .init(0);
+var scheduled_replies: AtomicWord = .init(0);
+// Core 1 publishes one payload bit per reply; only the core-0 callback
+// collects it. A coalesced reason must drain all published payloads.
+var reply_payloads: AtomicWord = .init(0);
+var collected_replies: AtomicWord = .init(0);
+var isr_launch_rejected: AtomicWord = .init(0);
+
+fn doorbell_handler(bits: u32) void {
+    if (hal.system.core_id() == 0 and isr_launch_rejected.load(.monotonic) == 0) {
+        const rejected = if (hal.system.multicore.launch_core1(launch_descriptor())) |_| false else |err| err == error.Masked;
+        isr_launch_rejected.store(if (rejected) 1 else 2, .release);
+    }
+    doorbell_races.consume(bits);
+    doorbell_queue.consume(bits);
+    if (hal.system.core_id() == 0 and bits & 16 != 0) {
+        const payloads = reply_payloads.swap(0, .acquire);
+        _ = collected_replies.fetchOr(payloads, .release);
+        _ = scheduled_replies.fetchAdd(1, .release);
+    }
+    if (hal.system.core_id() == 1 and bits & 8 != 0) {
+        const sequence = peer_received.fetchAdd(1, .release);
+        if (sequence < 32)
+            _ = reply_payloads.fetchOr(@as(u32, 1) << @as(u5, @intCast(sequence)), .release);
+        if (hal.system.multicore.notify_peer(16)) |_| {
+            _ = peer_replied.fetchAdd(1, .release);
+        } else |_| {
+            _ = peer_reply_failed.fetchAdd(1, .release);
+            secondary_observed.store(4, .release);
+        }
+    }
+    _ = received_reasons[hal.system.core_id()].fetchOr(bits & 3, .release);
+    if (hal.system.core_id() == 1 and bits & 1 != 0)
+        hal.system.multicore.notify_peer(2) catch {
+            secondary_observed.store(4, .release);
+        };
+}
+var secondary_stack: [8192]u8 align(16) = undefined;
+var secondary_irq_stack: [8192]u8 align(16) = undefined;
+var task_memory: [48 * 1024]u8 align(16) = undefined;
+var launch_cookie_a: u32 = 0xa11c_000a;
+var launch_cookie_b: u32 = 0xa11c_000b;
+var shared_bss_marker: AtomicWord = .init(0);
+
+fn launch_descriptor() hal.system.multicore.Descriptor {
+    return .{ .entry = snapshot_secondary, .argument = if (s31_startup_scenario == .preempted_launch) &launch_cookie_a else null, .stack = &secondary_stack, .interrupt_stack = &secondary_irq_stack, .timeout_us = if (s31_startup_scenario == .withheld_ack) 1000 else 1_000_000 };
+}
+
+pub fn s31_preempted_launch() bool {
+    var descriptor = launch_descriptor();
+    descriptor.argument = &launch_cookie_b;
+    hal.system.multicore.launch_core1(descriptor) catch return false;
+    return true;
+}
+
+fn snapshot_secondary(argument: ?*anyopaque) linksection(".ram_text") noreturn {
+    const wrong_core = if (hal.system.multicore.launch_core1(launch_descriptor())) |_| false else |err| err == error.WrongCore;
+    const protection_ok = core_checks.secondary_protection_checks();
+    doorbell_queue.publish();
+    secondary_snapshot = .{
+        .clic = clic_checks.run(),
+        .canaries = std.mem.allEqual(u8, secondary_stack[0..32], 0xa5) and std.mem.allEqual(u8, secondary_irq_stack[0..32], 0x5a),
+        .wrong_core_rejected = wrong_core,
+        .argument_value = if (argument) |pointer| @as(*const u32, @ptrCast(@alignCast(pointer))).* else 0,
+        .shared_marker = shared_bss_marker.load(.acquire),
+        .id = hal.system.core_id(),
+        .sp = asm volatile ("mv %[v], sp"
+            : [v] "=r" (-> u32),
+        ),
+        .gp = asm volatile ("mv %[v], gp"
+            : [v] "=r" (-> u32),
+        ),
+        .mtvec = csr.mtvec.read_raw(),
+        .mtvt = asm volatile ("csrr %[v], 0x307"
+            : [v] "=r" (-> u32),
+        ),
+        .scratch = csr.mscratch.read_raw(),
+        .status = csr.mstatus.read_raw(),
+        .pmp = asm volatile ("csrr %[v], 0x3a0"
+            : [v] "=r" (-> u32),
+        ),
+        .pma = asm volatile ("csrr %[v], 0xbc0"
+            : [v] "=r" (-> u32),
+        ),
+    };
+    secondary_observed.store(if (protection_ok) 1 else 3, .release);
+    while (true) {
+        if (secondary_command.load(.acquire) == 1) {
+            _ = hal.rtos.is_initialized();
+            // A return is a failed qualification, published without logging.
+            secondary_observed.store(2, .release);
+        }
+        asm volatile ("nop");
+    }
+}
+
+fn multicore_checks(report: *Report) void {
+    const mc = hal.system.multicore;
+    const primary_sp = asm volatile ("mv %[v], sp"
+        : [v] "=r" (-> u32),
+    );
+    const primary_gp = asm volatile ("mv %[v], gp"
+        : [v] "=r" (-> u32),
+    );
+    const primary_mtvt = csr.Csr(0x307, u32).read_raw();
+    report.check("core0_snapshot", hal.system.core_id() == 0 and primary_gp != 0, " sp=0x{x} gp=0x{x} mtvec=0x{x} mtvt=0x{x} mscratch=0x{x} mstatus=0x{x} pmp=0x{x} pma=0x{x}", .{ primary_sp, primary_gp, csr.mtvec.read_raw(), primary_mtvt, csr.mscratch.read_raw(), csr.mstatus.read_raw(), csr.Csr(0x3a0, u32).read_raw(), csr.Csr(0xbc0, u32).read_raw() });
+    const priority8 = irq.get_priority(.interrupt8);
+    const priority9 = irq.get_priority(.interrupt9);
+    const threshold = irq.get_priority_threshold();
+    @memset(&secondary_stack, 0xa5);
+    @memset(&secondary_irq_stack, 0x5a);
+    shared_bss_marker.store(0xb551_c0de, .release);
+    const descriptor = launch_descriptor();
+    var masked_rejected = false;
+    {
+        const cs = microzig.interrupt.enter_critical_section();
+        defer cs.leave();
+        masked_rejected = if (mc.launch_core1(descriptor)) |_| false else |err| err == error.Masked;
+    }
+    report.check("core1_masked_launch", masked_rejected and mc.state() == .held, "", .{});
+    var invalid = descriptor;
+    invalid.interrupt_stack = invalid.stack;
+    const rejected = if (mc.launch_core1(invalid)) |_| false else |err| err == error.InvalidDescriptor;
+    report.check("core1_invalid_stack", rejected and mc.state() == .held, "", .{});
+    var preempted_rejected = false;
+    mc.launch_core1(descriptor) catch |err| {
+        if (s31_startup_scenario == .preempted_launch and err == error.AlreadyLaunched) {
+            preempted_rejected = true;
+        } else if (s31_startup_scenario == .withheld_ack or s31_startup_scenario == .fault_before_acceptance) {
+            hal.time.sleep_ms(200);
+            const send_rejected = if (mc.notify_peer(1)) |_| false else |e| e == error.Failed;
+            report.check("core1_terminal_startup", err == (if (s31_startup_scenario == .withheld_ack) error.Timeout else error.Failed) and mc.state() == .failed and secondary_observed.load(.acquire) == 0 and send_rejected, "", .{});
+            return;
+        } else {
+            report.check("core1_launch", false, " error={s}", .{@errorName(err)});
+            return;
+        }
+    };
+    if (s31_startup_scenario == .preempted_launch)
+        report.check("core1_launch_reservation", preempted_rejected and core_checks.preempted_result.load(.acquire) == 1 and mc.state() == .ready, "", .{});
+    const isolated = clic_checks.primary_isolation(priority8, priority9, threshold);
+    const begin = hal.time.get_time_since_boot().to_us();
+    while (secondary_observed.load(.acquire) == 0 and hal.time.get_time_since_boot().to_us() - begin < 1_000_000) {}
+    const observed = secondary_observed.load(.acquire) == 1;
+    report.check("core1_launch", observed, "", .{});
+    if (!observed) return;
+    doorbell_queue.publish();
+    const queue_begin = hal.time.get_time_since_boot().to_us();
+    while (!doorbell_queue.passed() and hal.time.get_time_since_boot().to_us() - queue_begin < 1_000_000) {}
+    report.check("core1_queued_payloads", doorbell_queue.passed(), "", .{});
+    report.check("core1_isr_launch", isr_launch_rejected.load(.acquire) == 1, "", .{});
+    report.check("core1_receive_races", doorbell_races.run(), "", .{});
+    if (s31_startup_scenario == .delayed_acceptance)
+        report.check("core1_acceptance", core_checks.rejected_before_acceptance.load(.acquire) == 1, "", .{});
+    const snapshot = secondary_snapshot;
+    const stack_start = @intFromPtr(&secondary_stack);
+    const irq_start = @intFromPtr(&secondary_irq_stack);
+    report.check("core1_stack_bounds", snapshot.canaries and snapshot.sp >= stack_start and snapshot.sp < stack_start + secondary_stack.len and snapshot.sp % 16 == 0 and snapshot.scratch == 0, "", .{});
+    report.check("core1_irq_stack", snapshot.clic.irq_sp >= irq_start and snapshot.clic.irq_sp <= irq_start + secondary_irq_stack.len and snapshot.clic.nested_sp >= irq_start and snapshot.clic.nested_sp < snapshot.clic.irq_sp and snapshot.clic.irq_sp % 16 == 0 and snapshot.clic.nested_sp % 16 == 0, " sp=0x{x} nested=0x{x}", .{ snapshot.clic.irq_sp, snapshot.clic.nested_sp });
+    report.check("core1_local_clic", isolated and snapshot.clic.passed() and irq.get_priority(.interrupt8) == priority8 and irq.get_priority(.interrupt9) == priority9 and irq.get_priority_threshold() == threshold, "", .{});
+    report.check("core1_shared_init", snapshot.shared_marker == 0xb551_c0de and shared_bss_marker.load(.acquire) == 0xb551_c0de and snapshot.argument_value == (if (s31_startup_scenario == .preempted_launch) launch_cookie_b else @as(u32, 0)), "", .{});
+    report.check("core1_identity", snapshot.id == 1 and hal.system.core_id() == 0 and snapshot.wrong_core_rejected, "", .{});
+    report.check("core1_vectors", snapshot.mtvec & 3 == 3 and snapshot.mtvt != 0 and snapshot.mtvt != primary_mtvt and snapshot.gp == primary_gp and snapshot.status & 0x6000 != 0, " mtvec=0x{x} mtvt=0x{x} gp=0x{x} sp=0x{x} irq=0x{x} mstatus=0x{x}", .{ snapshot.mtvec, snapshot.mtvt, snapshot.gp, snapshot.sp, snapshot.scratch, snapshot.status });
+    report.check("core1_protection", snapshot.pmp & 0x80 != 0 and snapshot.pma & (1 << 29) != 0, " pmp=0x{x} pma=0x{x}", .{ snapshot.pmp, snapshot.pma });
+    const twice = if (mc.launch_core1(descriptor)) |_| false else |err| err == error.AlreadyLaunched;
+    report.check("core1_one_shot", twice, "", .{});
+    var sent = true;
+    var masked = false;
+    {
+        const cs = microzig.interrupt.enter_critical_section();
+        defer cs.leave();
+        for (0..32) |_| mc.notify_peer(1) catch {
+            sent = false;
+        };
+        const masked_begin = csr.cycle.read_raw();
+        while (received_reasons[1].load(.acquire) == 0 and csr.cycle.read_raw() -% masked_begin < 3_200_000) {}
+        masked = received_reasons[1].load(.acquire) == 1 and received_reasons[0].load(.acquire) == 0;
+    }
+    const traffic_begin = hal.time.get_time_since_boot().to_us();
+    while (received_reasons[0].load(.acquire) != 2 and hal.time.get_time_since_boot().to_us() - traffic_begin < 1_000_000) {}
+    report.check("core1_doorbell", sent and masked and received_reasons[0].load(.acquire) == 2 and secondary_observed.load(.acquire) == 1, "", .{});
+    if (@import("s31_options").rtos_fault) {
+        secondary_command.store(1, .release);
+        const fault_begin = hal.time.get_time_since_boot().to_us();
+        while (mc.fault_record() == null and hal.time.get_time_since_boot().to_us() - fault_begin < 1_000_000) {}
+        const record = mc.fault_record();
+        report.check("core1_rtos_fault", if (record) |f| f.reason == .rtos_wrong_core and secondary_observed.load(.acquire) == 1 and mc.state() == .failed else false, "", .{});
+    }
+}
+
 pub fn main() void {
     usb.init() catch |err| @panic(@errorName(err));
     var bytes: [8192]u8 = undefined;
@@ -729,6 +964,24 @@ pub fn main() void {
     const recovery = hal.rng.recovery_result();
     report.check("trng", first != std.mem.readInt(u32, &second, .little), " startup_us={d} recoveries={d} last_error_code={d}", .{ hal.rng.startup_result(), recovery.recoveries, recovery.last_error_code });
     phase_two(&report);
+    multicore_checks(&report);
+    const exception_return = clic_checks.return_level_probe(false);
+    const interrupt_return = clic_checks.return_level_probe(true);
+    report.check("mret_level_probe", exception_return.raised == 0x3f000000 and interrupt_return.raised == 0x3f000000 and interrupt_return.returned == 0 and irq.current_level() == 0, " exception_start=0x{x} interrupt_start=0x{x} exception_mil=0x{x} interrupt_mil=0x{x}", .{ exception_return.raised >> 24, interrupt_return.raised >> 24, exception_return.returned >> 24, interrupt_return.returned >> 24 });
+    hal.rtos.init();
+    var task_allocator = std.heap.FixedBufferAllocator.init(&task_memory);
+    const tasks_ok = fp_tasks.run(task_allocator.allocator()) catch false;
+    report.check("rtos_fp_tasks", tasks_ok, "", .{});
+    if (hal.system.multicore.state() == .ready) {
+        const drain_begin = hal.time.get_time_since_boot().to_us();
+        while ((collected_replies.load(.acquire) != 0xffff_ffff or peer_replied.load(.acquire) != 32) and
+            hal.time.get_time_since_boot().to_us() - drain_begin < 1_000_000)
+        {}
+        const accounted = collected_replies.load(.acquire);
+        report.check("rtos_peer_traffic", accounted == 0xffff_ffff and
+            fp_tasks.peer_sends.load(.acquire) == 32 and fp_tasks.peer_send_failures.load(.acquire) == 0 and
+            peer_received.load(.acquire) == 32 and peer_replied.load(.acquire) == 32 and peer_reply_failed.load(.acquire) == 0 and fp_tasks.peer_level_failures.load(.acquire) == 0 and reply_payloads.load(.acquire) == 0, " replies={d} sends={d} send_fail={d} peer_rx={d} peer_tx={d} peer_fail={d} accounted=0x{x} pending_payloads=0x{x} level_fail={d}", .{ scheduled_replies.load(.acquire), fp_tasks.peer_sends.load(.acquire), fp_tasks.peer_send_failures.load(.acquire), peer_received.load(.acquire), peer_replied.load(.acquire), peer_reply_failed.load(.acquire), accounted, reply_payloads.load(.acquire), fp_tasks.peer_level_failures.load(.acquire) });
+    }
     writer.print("SELFTEST s31 DONE pass={d} fail={d}\r\n", .{ report.passed, report.failed }) catch
         @panic("S31 self-test report buffer full");
 

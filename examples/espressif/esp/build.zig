@@ -10,6 +10,8 @@ const MicroBuild = microzig.MicroBuild(.{
 
 pub fn build(b: *std.Build) void {
     const optimize = b.standardOptimizeOption(.{});
+    const s31_rtos_fault = b.option(bool, "s31_rtos_fault", "Run the terminal core-1 RTOS misuse scenario") orelse false;
+    const s31_startup = b.option(enum { normal, withheld_ack, delayed_acceptance, fault_before_acceptance, preempted_launch }, "s31_startup", "Select the S31 startup qualification scenario") orelse .normal;
     const sleep_report = b.option(enum { oled, beacon }, "sleep_report", "C3 sleep reporter on GPIO5/6 (default oled)") orelse .oled;
     const maybe_example = b.option([]const u8, "example", "only build matching examples");
     const app_partition_size = b.option(u32, "app_partition_size", "App slot size in bytes for ESP image-boot images, from a custom partition table (default: the ESP-IDF single-app factory slot)");
@@ -99,6 +101,11 @@ pub fn build(b: *std.Build) void {
         standalone_identity.dependOn(&b.addFail("test-standalone-154-identity requires -Dstandalone_identity_base=<rev>").step);
         break :blk null;
     };
+    const ownership_tests = b.addTest(.{ .root_module = b.createModule(.{
+        .root_source_file = b.path("src/s31_ownership_trace_test.zig"),
+        .target = b.graph.host,
+    }) });
+    test_step.dependOn(&b.addRunArtifact(ownership_tests).step);
     const qualification_tests = b.addTest(.{
         .root_module = b.createModule(.{
             .root_source_file = b.path("src/coex_qualification.zig"),
@@ -252,7 +259,63 @@ pub fn build(b: *std.Build) void {
     }
 
     const s31_negative_sources = b.addWriteFiles();
-    for ([_][]const u8{ "i2c", "radio", "rtos", "timer", "spi" }) |api| {
+    const s31_conflicts = [_]struct { name: []const u8, options: []const u8, diagnostic: []const u8 }{
+        .{ .name = "core0-slot", .options = ".interrupts = .{ .interrupt30 = .{ .c = handler } }, .hal = .{ .multicore = .{ .enable = true } },", .diagnostic = "core0 doorbell slot conflicts with handler" },
+        .{ .name = "core1-slot", .options = ".hal = .{ .multicore = .{ .enable = true }, .core1_interrupts = .{ .interrupt30 = .{ .c = handler } } },", .diagnostic = "core1 doorbell slot conflicts with handler" },
+        .{ .name = "rtos-source", .options = ".hal = .{ .multicore = .{ .enable = true }, .rtos = .{ .enable = true, .cpu_interrupt = .cpu_interrupt_0 } },", .diagnostic = "multicore reserves FROM_CPU_0 and FROM_CPU_1 for doorbells" },
+        .{ .name = "logger-source", .options = ".hal = .{ .multicore = .{ .enable = true }, .usb_serial_jtag_log_pend = .cpu_interrupt_1 },", .diagnostic = "multicore doorbell conflicts with USB logger source" },
+        .{ .name = "core1-rtos", .options = ".hal = .{ .multicore = .{ .enable = true }, .core1_interrupts = .{ .interrupt12 = m.hal.rtos.interrupt_handler } },", .diagnostic = "core1 cannot install the core0 RTOS interrupt handler" },
+        .{ .name = "core1-rtos-cast", .options = ".hal = .{ .multicore = .{ .enable = true }, .core1_interrupts = .{ .interrupt12 = .{ .c = @ptrCast(m.hal.rtos.interrupt_handler.naked) } } },", .diagnostic = "core1 cannot install the core0 RTOS interrupt handler" },
+        .{ .name = "core1-exception-rtos", .options = ".hal = .{ .multicore = .{ .enable = true }, .core1_interrupts = .{ .Exception = m.hal.rtos.interrupt_handler } },", .diagnostic = "core1 cannot install the core0 RTOS interrupt handler" },
+        .{ .name = "core1-usb", .options = ".hal = .{ .multicore = .{ .enable = true }, .core1_interrupts = .{ .interrupt12 = .{ .c = m.hal.usb_serial_jtag.interrupt_handler } } },", .diagnostic = "core1 cannot install the core0 USB logger interrupt handler" },
+        .{ .name = "core1-usb-cast", .options = ".hal = .{ .multicore = .{ .enable = true }, .core1_interrupts = .{ .interrupt12 = .{ .naked = @ptrCast(&m.hal.usb_serial_jtag.interrupt_handler) } } },", .diagnostic = "core1 cannot install the core0 USB logger interrupt handler" },
+        .{ .name = "core1-exception-usb", .options = ".hal = .{ .multicore = .{ .enable = true }, .core1_interrupts = .{ .Exception = .{ .c = m.hal.usb_serial_jtag.interrupt_handler } } },", .diagnostic = "core1 cannot install the core0 USB logger interrupt handler" },
+    };
+    for (s31_conflicts) |conflict| {
+        const fixture = mb.add_firmware(.{
+            .name = b.fmt("s31-conflict-{s}", .{conflict.name}),
+            .target = mb.ports.esp.chips.esp32_s31,
+            .optimize = .ReleaseSmall,
+            .root_source_file = s31_negative_sources.add(b.fmt("conflict-{s}.zig", .{conflict.name}), b.fmt("{s}{s}{s}", .{
+                "const m = @import(\"microzig\");\npub const microzig_options: m.Options = .{ .cpu = .{ .interrupt_stack = .{ .enable = true } },",
+                conflict.options,
+                "};\ncomptime { m.export_startup(); }\nfn handler(_: *m.cpu.TrapFrame) callconv(.c) void {}\npub fn main() void {}\n",
+            })),
+        });
+        fixture.exe.expect_errors = .{ .contains = conflict.diagnostic };
+        test_step.dependOn(&fixture.exe.step);
+    }
+    const s31_wrapped_entries = mb.add_firmware(.{
+        .name = "s31-wrapped-primary-entries",
+        .target = mb.ports.esp.chips.esp32_s31,
+        .optimize = .ReleaseSmall,
+        .root_source_file = s31_negative_sources.add("wrapped-primary-entries.zig",
+            \\const m = @import("microzig");
+            \\pub const panic = m.panic;
+            \\pub const std_options = m.std_options(.{ .logFn = m.hal.usb_serial_jtag.logger.log });
+            \\pub const microzig_options: m.Options = .{
+            \\    .cpu = .{ .interrupt_stack = .{ .enable = true } },
+            \\    .hal = .{ .multicore = .{ .enable = true }, .core1_interrupts = .{
+            \\        .interrupt12 = .{ .c = wrapped_logger },
+            \\        .interrupt13 = .{ .naked = wrapped_rtos },
+            \\        .interrupt14 = .{ .naked = wrapped_reset },
+            \\    } },
+            \\};
+            \\comptime { m.export_startup(); }
+            \\fn wrapped_logger(frame: *m.cpu.TrapFrame) callconv(.c) void {
+            \\    m.hal.usb_serial_jtag.interrupt_handler(frame);
+            \\}
+            \\fn wrapped_rtos() callconv(.naked) void {
+            \\    asm volatile ("tail %[target]" : : [target] "i" (m.hal.rtos.interrupt_handler.naked));
+            \\}
+            \\fn wrapped_reset() callconv(.naked) void {
+            \\    asm volatile ("tail _start");
+            \\}
+            \\pub fn main() void {}
+        ),
+    });
+    test_step.dependOn(&s31_wrapped_entries.exe.step);
+    for ([_][]const u8{ "i2c", "radio", "timer", "spi" }) |api| {
         const unsupported = mb.add_firmware(.{
             .name = b.fmt("s31-unsupported-{s}", .{api}),
             .target = mb.ports.esp.chips.esp32_s31,
@@ -1472,6 +1535,13 @@ pub fn build(b: *std.Build) void {
                 options.addOption(u8, "stage", stage);
                 options.addOption(bool, "oled", sleep_report == .oled);
                 fw.exe.root_module.addOptions("sleep_test_options", options);
+            }
+
+            if (std.mem.eql(u8, example.file, "src/selftest_s31.zig")) {
+                const options = b.addOptions();
+                options.addOption(bool, "rtos_fault", s31_rtos_fault);
+                options.addOption(@TypeOf(s31_startup), "startup", s31_startup);
+                fw.exe.root_module.addOptions("s31_options", options);
             }
 
             if (example.mac_option) {

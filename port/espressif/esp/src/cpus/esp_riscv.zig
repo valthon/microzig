@@ -8,7 +8,9 @@ const riscv32_common = @import("riscv32-common");
 pub const rtt = @import("rtt");
 
 const has_clic = cpu_config.chip == .esp32_s31;
+const multicore_enabled = has_clic and microzig.config.has_hal and microzig.options.hal.multicore.enable;
 const clic = @import("esp_riscv/clic.zig");
+const primary_entry = @import("s31_primary_entry.zig");
 const clic_controller = if (has_clic) clic.Controller(microzig, @This(), chip_specific) else void;
 extern fn clic_exception_entry() align(64) callconv(.naked) void;
 
@@ -283,6 +285,11 @@ pub const startup_logic = struct {
             \\.option pop
         );
 
+        if (comptime multicore_enabled) asm volatile (primary_entry.reset_guard
+            :
+            : [wrong_core_primary] "i" (&wrong_core_primary),
+            : .{ .x5 = true, .memory = true });
+
         asm volatile (
             \\mv sp, %[eos]
             \\
@@ -298,6 +305,7 @@ pub const startup_logic = struct {
     }
 
     fn _start_c() callconv(.c) noreturn {
+        if (comptime multicore_enabled) require_primary_entry();
         interrupt.disable_interrupts();
         if (comptime lp_companion_enabled and @hasDecl(root, "lp_companion_bench_watchdog") and root.lp_companion_bench_watchdog)
             lp_companion_bench_arm_watchdog();
@@ -333,8 +341,69 @@ pub fn export_startup_logic() void {
     @export(&startup_logic._start, .{ .name = "_start" });
 }
 
+const initial_fp_registers = blk: {
+    var assembly: []const u8 = "";
+    for (0..32) |index| assembly = assembly ++ std.fmt.comptimePrint("fmv.w.x f{d}, zero\n", .{index});
+    break :blk assembly ++ "csrw fcsr, zero\n";
+};
+
+/// Secondary reset entry: no stack access before acquired launch publication.
+pub fn core1_entry() align(64) linksection(".ram_text") callconv(.naked) noreturn {
+    asm volatile (
+        \\csrci mstatus, 8
+        \\.option push
+        \\.option norelax
+        \\la gp, __global_pointer$
+        \\.option pop
+        \\la t0, s31_launch_state
+        \\lw t1, 0(t0)
+        \\fence r, rw
+        \\li t2, 1
+        \\beq t1, t2, 1f
+        \\li t2, 2
+        \\bne t1, t2, 2f
+        \\1:
+        \\la t0, s31_core1_sp
+        \\lw sp, 0(t0)
+        \\csrw mscratch, zero
+        \\li t0, 0x6000
+        \\csrc mstatus, t0
+        \\li t0, 0x2000
+        \\csrs mstatus, t0
+    ++ "\n" ++ initial_fp_registers ++ "\n" ++
+        \\li t0, 0x6000
+        \\csrc mstatus, t0
+        \\li t0, 0x2000
+        \\csrs mstatus, t0
+        \\j s31_secondary_main
+        \\2:
+        \\wfi
+        \\j 2b
+    );
+}
+
+/// Local initialization only; shared BSS, clocks and APM remain core-0 owned.
+pub fn init_secondary_interrupts() void {
+    // ESP-IDF v6.1.1 riscv/rv_utils.h and esp_private/interrupt_clic.h.
+    csr.Csr(0x7c1, u32).set_raw((1 << 4) | (1 << 5) | (1 << 12));
+    csr.Csr(0x7e1, u32).clear_raw(1 << 4);
+    csr.mstatus.modify(.{ .fs = .initial });
+    csr.mtvec.write_raw(@as(u32, @intFromPtr(&core1_exception_entry)) | 3);
+    csr.Csr(0x307, u32).write_raw(@intFromPtr(&_core1_vector_table));
+    @import("esp_riscv/s31_protection.zig").init_secondary() catch
+        microzig.hal.system.multicore.secondary_fault(.protection);
+    clic_controller.init();
+    for (std.enums.values(interrupt.Source)) |source| interrupt.map(source, null);
+    interrupt.set_priority_threshold(.zero);
+    csr.mscratch.write_raw(0);
+    fence();
+}
+
+extern fn core1_exception_entry() align(64) callconv(.naked) void;
+
 /// Gets interrupts into a known state after the bootloader.
 fn init_interrupts() void {
+    if (comptime multicore_enabled) require_primary_entry();
     if (has_clic) {
         csr.mtvec.write_raw(@as(u32, @intFromPtr(&clic_exception_entry)) | 3);
         csr.Csr(0x307, u32).write_raw(@intFromPtr(&_vector_table)); // mtvt
@@ -522,7 +591,24 @@ fn _vector_table() align(256) linksection(".ram_vectors") callconv(.naked) void 
             \\    mv a0, sp       # Pass a pointer to TrapFrame to the handler function
             \\    mv a1, ra       # Save address of handler function
             \\
-        ++ (if (has_clic) clic.save_trap_context else "") ++ (if (interrupt_stack_options.enable)
+        ++ (if (has_clic) clic.save_trap_context else "") ++ (if (multicore_enabled)
+            \\    csrr t0, mhartid
+            \\    beqz t0, 6f
+            \\    csrr t0, mscratch
+            \\    bnez t0, 7f
+            \\    csrw mscratch, sp
+            \\    la t0, s31_core1_irq_sp
+            \\    lw sp, 0(t0)
+            \\    jal ra, _handle_interrupt
+            \\    csrrw sp, mscratch, zero
+            \\    j 8f
+            \\7:
+            \\    jal ra, _handle_interrupt
+            \\    j 8f
+            \\6:
+            \\
+        else
+            "") ++ (if (interrupt_stack_options.enable)
             // switch to interrupt stack if not nested
             \\    csrr t0, mscratch
             \\    bnez t0, 1f
@@ -538,7 +624,7 @@ fn _vector_table() align(256) linksection(".ram_vectors") callconv(.naked) void 
         else
             \\    jal ra, _handle_interrupt
             \\
-        ) ++ (if (has_clic) clic.restore_trap_context else "") ++
+        ) ++ (if (has_clic) "8:\n" ++ clic.restore_trap_context else "") ++
             \\
             \\    lw ra, 0*4(sp)
             \\    lw t0, 1*4(sp)
@@ -567,15 +653,47 @@ fn _vector_table() align(256) linksection(".ram_vectors") callconv(.naked) void 
     );
 }
 
+fn _core1_vector_table() align(256) linksection(".ram_vectors") callconv(.naked) void {
+    const table, const stubs = comptime blk: {
+        var table: []const u8 = ".rept 17\n.word _core1_reserved_stub\n.endr\n";
+        var stubs: []const u8 = "_core1_reserved_stub:\naddi sp, sp, -64\nsw ra, 0(sp)\nla ra, _clic_unhandled_c\nj trap_common\n";
+        for (@typeInfo(InterruptOptions).@"struct".field_names) |name| {
+            const handler = secondary_interrupt_at(name) orelse InterruptHandler{ .c = &unhandled };
+            const symbol = "_core1_" ++ name;
+            switch (handler) {
+                .c => |function| {
+                    @export(function, .{ .name = symbol ++ "_c" });
+                    if (std.mem.eql(u8, name, "Exception"))
+                        stubs = stubs ++ ".balign 64\n.globl core1_exception_entry\ncore1_exception_entry:\n"
+                    else
+                        table = table ++ ".word " ++ symbol ++ "_stub\n";
+                    stubs = stubs ++ symbol ++ "_stub:\naddi sp, sp, -64\nsw ra, 0(sp)\nla ra, " ++ symbol ++ "_c\nj trap_common\n";
+                },
+                .naked => |function| {
+                    if (std.mem.eql(u8, name, "Exception")) @compileError("CLIC requires a C exception handler");
+                    @export(function, .{ .name = symbol });
+                    table = table ++ ".word " ++ symbol ++ "\n";
+                },
+            }
+        }
+        break :blk .{ table, stubs };
+    };
+    asm volatile (table ++ stubs);
+}
+
 /// Fatal paths never resume the interrupted context. Take over its logger
 /// before the first diagnostic, including diagnostics preceding @panic.
 pub fn prepare_panic() void {
     interrupt.disable_interrupts();
+    if (multicore_enabled and chip_specific.core_id() == 1)
+        microzig.hal.system.multicore.secondary_fault(.exception);
     if (@hasDecl(usb_serial_jtag, "logger") and @hasDecl(usb_serial_jtag.logger, "prepare_panic"))
         usb_serial_jtag.logger.prepare_panic();
 }
 
 fn unhandled(frame: *TrapFrame) linksection(".ram_text") callconv(.c) void {
+    if (multicore_enabled and chip_specific.core_id() == 1)
+        microzig.hal.system.multicore.secondary_fault(.unhandled_trap);
     prepare_panic();
     if (has_clic) {
         const context = clic_context(frame);
@@ -735,7 +853,52 @@ pub const csr = struct {
     pub const Csr = riscv32_common.csr.Csr;
 };
 
+fn doorbell_handler(_: *TrapFrame) callconv(.c) void {
+    const bits = microzig.hal.system.multicore.receive();
+    if (bits != 0) if (microzig.options.hal.multicore.on_doorbell) |callback| callback(bits);
+}
+
+fn require_primary_entry() void {
+    if (chip_specific.core_id() != 0)
+        wrong_core_primary();
+    asm volatile ("" ::: .{ .memory = true });
+}
+
+fn wrong_core_primary() callconv(.c) noreturn {
+    microzig.hal.system.multicore.secondary_fault(.primary_handler_wrong_core);
+}
+
+fn handler_address(comptime handler: InterruptHandler) *const anyopaque {
+    return switch (handler) {
+        .c => |function| @ptrCast(function),
+        .naked => |function| @ptrCast(function),
+    };
+}
+
+fn secondary_interrupt_at(comptime name: []const u8) ?InterruptHandler {
+    const configured = @field(microzig.options.hal.core1_interrupts, name);
+    if (configured) |handler| {
+        if (handler_address(handler) == handler_address(microzig.hal.rtos.interrupt_handler))
+            @compileError("core1 cannot install the core0 RTOS interrupt handler");
+        if (handler_address(handler) == @as(*const anyopaque, @ptrCast(&microzig.hal.usb_serial_jtag.interrupt_handler)))
+            @compileError("core1 cannot install the core0 USB logger interrupt handler");
+        if (handler_address(handler) == @as(*const anyopaque, @ptrCast(&startup_logic._start)))
+            @compileError("core1 cannot install the core0 reset entry");
+    }
+    if (std.mem.eql(u8, name, "interrupt6") and configured != null)
+        @compileError("core1 CLIC line 22 is parked");
+    if (microzig.options.hal.multicore.enable and std.mem.eql(u8, name, "interrupt30")) {
+        if (configured != null) @compileError("core1 doorbell slot conflicts with handler");
+        return .{ .c = &doorbell_handler };
+    }
+    return configured;
+}
+
 fn interrupt_at(comptime name: []const u8) ?InterruptHandler {
+    if (multicore_enabled and std.mem.eql(u8, name, "interrupt30")) {
+        if (@field(microzig.options.interrupts, name) != null) @compileError("core0 doorbell slot conflicts with handler");
+        return .{ .c = &doorbell_handler };
+    }
     if (microzig.config.has_hal and @hasDecl(microzig.hal, "interrupt_at") and microzig.hal.compatibility.chip == .esp32_h2)
         return microzig.hal.interrupt_at(name);
     return @field(microzig.options.interrupts, name);

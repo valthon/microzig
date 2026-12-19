@@ -7,10 +7,28 @@ const host_test = @import("radio/callback_context.zig").host_test;
 const host_scheduler = host_test or @hasDecl(microzig, "rtos_host_probe");
 const rtos_options = microzig.options.hal.rtos;
 const radios = microzig.options.hal.radio.radios;
-const coex_enabled = radios.coexistence();
+const coex_enabled = if (s31_fp) false else radios.coexistence();
 
-const system = @import("system.zig");
+const system = if (s31_fp) @import("system/esp32_s31.zig") else @import("system.zig");
 const systimer = @import("systimer.zig");
+
+const s31_fp = @hasDecl(microzig, "config") and !host_scheduler and @import("compatibility.zig").chip == .esp32_s31;
+
+inline fn require_core0() void {
+    if (@inComptime()) return;
+    if (comptime s31_fp) {
+        if (@import("system/esp32_s31.zig").core_id() != 0)
+            @import("system/esp32_s31.zig").multicore.secondary_fault(.rtos_wrong_core);
+        // Keep scheduler loads as well as stores behind the ownership branch.
+        asm volatile ("" ::: .{ .memory = true });
+    }
+}
+
+const fp_context = @import("rtos_fp_s31.zig");
+
+fn wrong_core_interrupt() callconv(.c) noreturn {
+    @import("system/esp32_s31.zig").multicore.secondary_fault(.rtos_wrong_core);
+}
 
 // How it works?
 //
@@ -43,6 +61,7 @@ const CriticalSection = struct {
     enable_on_leave: bool,
 
     pub inline fn leave(cs: CriticalSection) void {
+        if (comptime s31_fp) require_core0();
         if (!cs.enable_on_leave) return;
         asm volatile (
             \\fence
@@ -52,6 +71,7 @@ const CriticalSection = struct {
 };
 
 pub inline fn enter_critical_section() if (host_scheduler) @TypeOf(microzig.interrupt.enter_critical_section()) else CriticalSection {
+    if (comptime s31_fp) require_core0();
     if (host_scheduler) return microzig.interrupt.enter_critical_section();
     const previous = asm volatile (
         \\csrrci %[previous], mstatus, 8
@@ -63,6 +83,7 @@ pub inline fn enter_critical_section() if (host_scheduler) @TypeOf(microzig.inte
 }
 
 inline fn set_dispatch_pending(pending: bool) void {
+    if (comptime s31_fp) require_core0();
     if (host_scheduler) {
         rtos_options.cpu_interrupt.set_pending(pending);
     } else {
@@ -82,11 +103,13 @@ pub const TickFrequency = enum(u32) {
     _,
 
     pub fn from_hz(v: u32) linksection(".ram_text") TickFrequency {
+        if (comptime s31_fp) require_core0();
         if (v == 0 or v >= 100_000) fail("RTOS tick frequency must be between 1 and 99999 Hz");
         return @fromBackingInt(v);
     }
 
     pub fn from_khz(v: u32) linksection(".ram_text") TickFrequency {
+        if (comptime s31_fp) require_core0();
         return .from_hz(v *| 1_000);
     }
 };
@@ -102,7 +125,7 @@ pub const Options = struct {
     interrupt: microzig.cpu.Interrupt = .interrupt31,
     tick_freq: TickFrequency = .from_khz(1),
     systimer_alarm: systimer.Alarm = .alarm0,
-    cpu_interrupt: system.CPU_Interrupt = .cpu_interrupt_0,
+    cpu_interrupt: system.CPU_Interrupt = if (s31_fp) .cpu_interrupt_2 else .cpu_interrupt_0,
 
     preempt_same_priority_tasks_on_tick: bool = false,
 
@@ -171,6 +194,7 @@ pub const RTOS_State = struct {
 
     /// Remove another task inside a critical section.
     pub fn detach_task(state: *RTOS_State, task: *Task) void {
+        if (comptime s31_fp) require_core0();
         require_task_context();
         assert_in_cs();
         if (task.state == .reaped or task == state.current_task or
@@ -212,7 +236,14 @@ fn refresh_interval(period: u26) u64 {
 /// Starts the RTOS and reserves its configured software interrupt. HAL startup
 /// calls this automatically when enabled. Applications may also call it explicitly.
 pub fn init() void {
+    if (comptime s31_fp) require_task_context();
     comptime {
+        if (s31_fp and microzig.options.hal.multicore.enable) {
+            if (rtos_options.cpu_interrupt == .cpu_interrupt_0 or rtos_options.cpu_interrupt == .cpu_interrupt_1)
+                @compileError("multicore reserves FROM_CPU_0 and FROM_CPU_1 for doorbells");
+            if (rtos_options.interrupt == .interrupt30)
+                @compileError("multicore reserves interrupt30 for doorbells");
+        }
         if (@import("usb_serial_jtag.zig").interrupt_slot != null and
             microzig.options.hal.usb_serial_jtag_log_pend == rtos_options.cpu_interrupt)
             @compileError("usb_serial_jtag_log_pend conflicts with the scheduler software interrupt");
@@ -224,6 +255,7 @@ pub fn init() void {
     const cs = enter_critical_section();
     defer cs.leave();
 
+    if (comptime s31_fp) fp_context.enter_thread();
     init_scheduler(&main_task);
     if (rtos_options.paint_stack_byte) |paint_byte| {
         @memset(&idle_stack, paint_byte);
@@ -262,6 +294,7 @@ pub fn init() void {
 
 /// Also covers applications that start the scheduler explicitly with init().
 pub fn is_initialized() linksection(".ram_text") bool {
+    if (comptime s31_fp) require_core0();
     return initialized;
 }
 
@@ -296,11 +329,13 @@ pub const TestScheduler = struct {
         previous: bool,
 
         pub fn leave(self: InterruptScope) void {
+            if (comptime s31_fp) require_core0();
             microzig.radio_test.in_isr = self.previous;
         }
     };
 
     pub fn enter_isr() InterruptScope {
+        if (comptime s31_fp) require_core0();
         comptime assert(host_test);
         const previous = microzig.radio_test.in_isr;
         microzig.radio_test.in_isr = true;
@@ -308,15 +343,18 @@ pub const TestScheduler = struct {
     }
 
     pub fn timer_ticks() u52 {
+        if (comptime s31_fp) require_core0();
         comptime assert(host_test);
         return counter;
     }
 
     pub fn tick() void {
+        if (comptime s31_fp) require_core0();
         tick_at(rtos_state.last_tick_target +% alarm_period);
     }
 
     pub fn advance(ticks: u52) void {
+        if (comptime s31_fp) require_core0();
         tick_at(rtos_state.last_tick_target +% (ticks *% alarm_period));
     }
 
@@ -328,6 +366,7 @@ pub const TestScheduler = struct {
     }
 
     pub fn swap_initialized(value: bool) bool {
+        if (comptime s31_fp) require_core0();
         comptime assert(host_test);
         const previous = initialized;
         initialized = value;
@@ -335,6 +374,7 @@ pub const TestScheduler = struct {
     }
 
     pub fn init(caller: *Task) void {
+        if (comptime s31_fp) require_core0();
         comptime assert(host_test);
         counter = 0;
         switch_pending = false;
@@ -342,10 +382,12 @@ pub const TestScheduler = struct {
     }
 
     pub fn park(queue: *PriorityWaitQueue, waiter: *PriorityWaitQueue.Waiter) void {
+        if (comptime s31_fp) require_core0();
         park_on(queue, waiter, null, .{ .sleep = .from_ticks(1) });
     }
 
     pub fn park_mutex(mutex: *MutexState, waiter: *PriorityWaitQueue.Waiter, action: YieldAction) void {
+        if (comptime s31_fp) require_core0();
         park_on(&mutex.wait_queue, waiter, mutex, action);
     }
 
@@ -367,22 +409,26 @@ pub const TestScheduler = struct {
     }
 
     pub fn register_waiter(queue: *PriorityWaitQueue, waiter: *PriorityWaitQueue.Waiter) void {
+        if (comptime s31_fp) require_core0();
         comptime assert(host_test);
         assert(waiter.task.state == .suspended or waiter.task.state == .sleep_queue_0 or waiter.task.state == .sleep_queue_1);
         queue.enqueue(waiter, null);
     }
 
     pub fn has_sleepers() bool {
+        if (comptime s31_fp) require_core0();
         comptime assert(host_test);
         return rtos_state.sleep_queues[0].first != null or rtos_state.sleep_queues[1].first != null;
     }
 
     pub fn yield_current(action: YieldAction) void {
+        if (comptime s31_fp) require_core0();
         comptime assert(host_test);
         _ = yield_inner(action);
     }
 };
 
+// Private task entry: only local MIE and WFI, with no scheduler/MMIO access.
 fn idle() linksection(".ram_text") callconv(.naked) void {
     // interrupts are initially disabled in new tasks
     asm volatile (
@@ -394,6 +440,7 @@ fn idle() linksection(".ram_text") callconv(.naked) void {
 }
 
 pub fn get_current_task() linksection(".ram_text") *Task {
+    if (comptime s31_fp) require_core0();
     return rtos_state.current_task;
 }
 
@@ -409,6 +456,7 @@ pub fn spawn(
     args: std.meta.ArgsTuple(@TypeOf(function)),
     options: SpawnOptions,
 ) !*Task {
+    if (comptime s31_fp) require_core0();
     require_task_context();
     assert(options.priority != .idle);
     if (comptime portable_phy) require_application_priority(options.priority);
@@ -432,6 +480,7 @@ pub fn spawn(
 
 /// Publish a task previously allocated with task_prepare.
 pub fn start_prepared(task: *Task) linksection(".ram_text") void {
+    if (comptime s31_fp) require_core0();
     require_task_context();
     assert(task.state == .none and task.priority != .idle);
     if (comptime portable_phy) require_application_priority(task.priority);
@@ -447,6 +496,7 @@ pub fn start_prepared(task: *Task) linksection(".ram_text") void {
 /// Wait for a task to finish and free its memory. The allocator must be the
 /// same as the one used for spawning.
 pub fn wait_and_free(gpa: std.mem.Allocator, task: *Task) void {
+    if (comptime s31_fp) require_core0();
     require_reap_context();
     join(task);
     free_exited_task(gpa, task);
@@ -455,6 +505,7 @@ pub fn wait_and_free(gpa: std.mem.Allocator, task: *Task) void {
 /// Wait for a task to finish and claim the right to free it. The caller must
 /// keep the handle alive through the join. Only the claimant can reap it.
 pub fn join(task: *Task) void {
+    if (comptime s31_fp) require_core0();
     require_task_context();
     const cs = enter_critical_section();
     defer cs.leave();
@@ -474,6 +525,7 @@ pub fn join(task: *Task) void {
 
 /// Delete another task, dropping any wake already granted to it.
 pub fn detach_task(task: *Task) void {
+    if (comptime s31_fp) require_core0();
     require_task_context();
     const enabled = interrupts_enabled();
     const cs = enter_critical_section();
@@ -486,6 +538,7 @@ pub fn detach_task(task: *Task) void {
 
 /// Reap a task from foreground code with interrupts enabled.
 pub fn free_exited_task(gpa: std.mem.Allocator, task: *Task) void {
+    if (comptime s31_fp) require_core0();
     require_reap_context();
     const memory, const alignment = blk: {
         const cs = enter_critical_section();
@@ -509,6 +562,7 @@ pub fn free_exited_task(gpa: std.mem.Allocator, task: *Task) void {
 /// Require foreground task context before an operation that can block or
 /// change task ownership. A C ISR may run with interrupts enabled.
 pub inline fn require_task_context() void {
+    if (comptime s31_fp) require_core0();
     if (in_isr()) fail("RTOS operation requires task context");
 }
 
@@ -518,6 +572,7 @@ inline fn require_timeout_context(timeout: Timeout) void {
 
 /// Validate a join-and-reap sequence before publishing its claim.
 pub inline fn require_reap_context() void {
+    if (comptime s31_fp) require_core0();
     require_task_context();
     if (!interrupts_enabled())
         fail("RTOS reaping requires interrupts enabled");
@@ -525,12 +580,14 @@ pub inline fn require_reap_context() void {
 
 /// Inside a critical section. Check before removing a task or its radio handle.
 pub fn require_unowned_task(task: *const Task) linksection(".ram_text") void {
+    if (comptime s31_fp) require_core0();
     assert_in_cs();
     if (task.owned_mutexes != null or task.claims_held != 0)
         fail("RTOS task still owns a mutex or join claim");
 }
 
 inline fn assert_in_cs() void {
+    if (comptime s31_fp) require_core0();
     if (!host_scheduler) assert(!interrupts_enabled());
 }
 
@@ -555,6 +612,7 @@ fn clear_wait(task: *Task) linksection(".ram_text") void {
 
 /// Must execute inside a critical section.
 pub fn make_ready(task: *Task, hptw: *bool) linksection(".ram_text") void {
+    if (comptime s31_fp) require_core0();
     assert_in_cs();
     const state = task.state;
     if (state == .ready or state == .running or state == .exited or state == .reaped) return;
@@ -571,6 +629,7 @@ pub fn make_ready(task: *Task, hptw: *bool) linksection(".ram_text") void {
 }
 
 pub fn change_priority(task: *Task, new_priority: Priority) void {
+    if (comptime s31_fp) require_core0();
     if (comptime portable_phy) require_application_priority(new_priority);
     const enabled = interrupts_enabled();
     const cs = enter_critical_section();
@@ -684,6 +743,7 @@ inline fn higher_priority_ready() bool {
 
 /// Capture before entering the operation's critical section.
 pub inline fn interrupts_enabled() bool {
+    if (comptime s31_fp) require_core0();
     if (host_scheduler)
         return !@hasDecl(microzig.interrupt, "globally_enabled") or microzig.interrupt.globally_enabled();
     return microzig.cpu.csr.mstatus.read_raw() & 8 != 0;
@@ -692,12 +752,14 @@ pub inline fn interrupts_enabled() bool {
 /// Inside the operation's critical section. A caller's outer guard keeps
 /// the software interrupt pending until interrupts are restored.
 pub inline fn reschedule_if_needed(needed: bool, enabled: bool) void {
+    if (comptime s31_fp) require_core0();
     if (!needed) return;
     if (!enabled or in_isr()) yield_from_isr() else yield_from_cs(.reschedule);
 }
 
 /// Acquire either kind of mutex inside a critical section.
 pub fn acquire_mutex(mutex: *MutexState, timeout: ResolvedTimeout, enabled: bool) linksection(".ram_text") TimeoutError!void {
+    if (comptime s31_fp) require_core0();
     return acquire_mutex_before(mutex, timeout, enabled, {});
 }
 
@@ -730,6 +792,7 @@ inline fn acquire_mutex_before(mutex: *MutexState, timeout: ResolvedTimeout, ena
 
 /// Release the final acquisition of either kind of mutex inside a critical section.
 pub fn release_mutex(mutex: *MutexState, enabled: bool) linksection(".ram_text") void {
+    if (comptime s31_fp) require_core0();
     require_task_context();
     assert_in_cs();
     const holder = mutex.owner.?;
@@ -755,12 +818,14 @@ pub const YieldAction = union(enum) {
 };
 
 pub inline fn yield(action: YieldAction) void {
+    if (comptime s31_fp) require_core0();
     const cs = enter_critical_section();
     defer cs.leave();
     yield_from_cs(action);
 }
 
 pub inline fn yield_from_cs(action: YieldAction) void {
+    if (comptime s31_fp) require_core0();
     require_task_context();
     if (host_test) return TestScheduler.switch_tasks(action);
     if (host_scheduler) fail("host RTOS cannot switch stacks");
@@ -845,6 +910,7 @@ fn select_next(action: std.meta.Tag(YieldAction), sleep_ticks: u32) linksection(
 }
 
 pub fn sleep(duration: Duration) linksection(".ram_text") void {
+    if (comptime s31_fp) require_core0();
     require_task_context();
     const cs = enter_critical_section();
     defer cs.leave();
@@ -858,10 +924,11 @@ pub fn sleep(duration: Duration) linksection(".ram_text") void {
     }
 }
 
-inline fn context_switch(prev_context: *Context, next_context: *Context) void {
+inline fn context_switch(prev_context: *SwitchContext, next_context: *SwitchContext) void {
+    if (comptime s31_fp) require_core0();
     // Clobber all registers (except sp) to restore them after the context
     // switch.
-    asm volatile (
+    const integer_asm =
         \\la a2, 1f
         \\sw a2, 0(a0)      # save return pc
         \\sw sp, 4(a0)      # save prev stack pointer
@@ -874,6 +941,8 @@ inline fn context_switch(prev_context: *Context, next_context: *Context) void {
         \\jr a2             # jump to next task
         \\1:
         \\
+    ;
+    asm volatile (if (s31_fp) fp_context.cooperative(integer_asm) else integer_asm
         :
         : [prev_context] "{a0}" (prev_context),
           [next_context] "{a1}" (next_context),
@@ -913,6 +982,7 @@ inline fn context_switch(prev_context: *Context, next_context: *Context) void {
 }
 
 pub fn yield_from_isr() linksection(".ram_text") void {
+    if (comptime s31_fp) require_core0();
     const root = @import("root");
     if (@import("builtin").is_test and @hasDecl(root, "stop_panic_runner")) {
         root.isr_yield_requests += 1;
@@ -928,11 +998,19 @@ pub fn yield_from_isr() linksection(".ram_text") void {
 pub const interrupt_handler: microzig.cpu.InterruptHandler = .{
     .naked = struct {
         pub fn handler_fn() linksection(".ram_vectors") callconv(.naked) void {
+            if (comptime s31_fp) asm volatile (fp_context.entry_guard
+                :
+                : [wrong_core] "i" (&wrong_core_interrupt),
+            );
             comptime {
-                assert(@sizeOf(Context) == 3 * @sizeOf(usize));
+                assert(@sizeOf(SwitchContext) == (if (s31_fp) @sizeOf(fp_context.Frame) else 3 * @sizeOf(usize)));
+                if (s31_fp) {
+                    for (.{ "float", "fcsr", "mstatus", "mcause", "mtval" }) |field|
+                        assert(@offsetOf(SwitchContext, field) == @offsetOf(fp_context.Frame, field));
+                }
             }
 
-            asm volatile (
+            const integer_asm =
                 \\
                 \\addi sp, sp, -32*4
                 \\
@@ -1055,6 +1133,8 @@ pub const interrupt_handler: microzig.cpu.InterruptHandler = .{
                 \\
                 \\addi sp, sp, 32*4
                 \\mret
+            ;
+            asm volatile (if (s31_fp) fp_context.forced(integer_asm) else integer_asm
                 :
                 : [interrupt_handler_c] "i" (&interrupt_handler_c),
                   [interrupt_stack_top] "i" (microzig.cpu.interrupt_stack[microzig.cpu.interrupt_stack.len..].ptr),
@@ -1064,7 +1144,8 @@ pub const interrupt_handler: microzig.cpu.InterruptHandler = .{
 };
 
 // The trap entry masks interrupts before handing off to the scheduler.
-fn interrupt_handler_c(context: *Context) linksection(".ram_vectors") callconv(.c) void {
+fn interrupt_handler_c(context: *SwitchContext) linksection(".ram_vectors") callconv(.c) void {
+    if (comptime s31_fp) require_core0();
     assert_in_cs();
     const status: microzig.cpu.interrupt.Status = .init_resident();
     const tick_serviced = status.is_set(rtos_options.systimer_alarm.interrupt_source()) and service_tick_alarm();
@@ -1077,7 +1158,8 @@ fn interrupt_handler_c(context: *Context) linksection(".ram_vectors") callconv(.
 }
 
 /// Select and install an interrupted context inside a critical section.
-fn dispatch_from_interrupt(context: *Context, tick_serviced: bool) linksection(".ram_text") void {
+fn dispatch_from_interrupt(context: *SwitchContext, tick_serviced: bool) linksection(".ram_text") void {
+    if (comptime s31_fp) require_core0();
     assert_in_cs();
     const current_task = rtos_state.current_task;
 
@@ -1109,6 +1191,7 @@ fn dispatch_from_interrupt(context: *Context, tick_serviced: bool) linksection("
 
 /// Serviced scheduler ticks. Inside a critical section.
 pub inline fn now_ticks() u64 {
+    if (comptime s31_fp) require_core0();
     assert_in_cs();
     return (@as(u64, rtos_state.overflow_count) << 32) | rtos_state.current_ticks;
 }
@@ -1182,6 +1265,7 @@ fn expire_sleepers(through: u32) linksection(".ram_text") void {
 }
 
 pub fn log_task_info(task: *Task) void {
+    if (comptime s31_fp) require_core0();
     const cs = enter_critical_section();
     defer cs.leave();
 
@@ -1209,13 +1293,14 @@ pub fn log_task_info(task: *Task) void {
 }
 
 pub inline fn in_isr() bool {
+    if (comptime s31_fp) require_core0();
     return if (host_test) microzig.radio_test.in_isr else microzig.cpu.csr.mscratch.read_raw() != 0;
 }
 
 pub const Task = struct {
     name: ?[]const u8 = null,
 
-    context: Context,
+    context: SwitchContext,
     stack: []u8,
     priority: Priority,
     /// Null until the base is explicitly set or the first donation changes priority.
@@ -1271,6 +1356,31 @@ pub const WaitRegistration = union(enum) {
     join: *Task,
 };
 
+const SwitchContext = if (s31_fp) S31_Context else Context;
+
+const S31_Context = extern struct {
+    pc: ?*const anyopaque,
+    sp: ?*const anyopaque,
+    fp: ?*const anyopaque,
+    float: [32]u32 = @splat(0),
+    fcsr: u32 = 0,
+    mstatus: u32 = 0x2800,
+    mcause: u32 = 0x80000000,
+    mtval: u32 = 0,
+
+    pub fn format(
+        self: S31_Context,
+        writer: *std.Io.Writer,
+    ) std.Io.Writer.Error!void {
+        if (comptime s31_fp) require_core0();
+        try writer.print(".{{ .pc = 0x{x}, .sp = 0x{x}, .fp = 0x{x} }}", .{
+            @intFromPtr(self.pc),
+            @intFromPtr(self.sp),
+            @intFromPtr(self.fp),
+        });
+    }
+};
+
 pub const Context = extern struct {
     pc: ?*const anyopaque,
     sp: ?*const anyopaque,
@@ -1280,6 +1390,7 @@ pub const Context = extern struct {
         self: Context,
         writer: *std.Io.Writer,
     ) std.Io.Writer.Error!void {
+        if (comptime s31_fp) require_core0();
         try writer.print(".{{ .pc = 0x{x}, .sp = 0x{x}, .fp = 0x{x} }}", .{
             @intFromPtr(self.pc),
             @intFromPtr(self.sp),
@@ -1294,6 +1405,7 @@ pub const ReadyTaskConstraint = union(enum) {
     more_than_prio: Priority,
 
     pub fn check(constraint: ReadyTaskConstraint, prio: Priority) linksection(".ram_text") bool {
+        if (comptime s31_fp) require_core0();
         switch (constraint) {
             .none => {},
             inline else => |constraint_priority, tag| {
@@ -1315,11 +1427,13 @@ pub const ReadyPriorityQueue = if (ready_queue_use_buckets) struct {
     lists: std.EnumArray(Priority, DoublyLinkedList) = .initFill(.{}),
 
     pub fn max_ready_priority(pq: *ReadyPriorityQueue) linksection(".ram_text") ?Priority {
+        if (comptime s31_fp) require_core0();
         const raw_prio = pq.ready.bits.findLastSet() orelse return null;
         return ReadySet.Indexer.keyForIndex(raw_prio);
     }
 
     pub fn pop(pq: *ReadyPriorityQueue, constraint: ReadyTaskConstraint) linksection(".ram_text") ?*Task {
+        if (comptime s31_fp) require_core0();
         return switch (constraint) {
             .none => pq.pop_matching(.idle, false),
             .at_least_prio => |priority| pq.pop_matching(priority, false),
@@ -1347,11 +1461,13 @@ pub const ReadyPriorityQueue = if (ready_queue_use_buckets) struct {
     }
 
     pub fn put(pq: *ReadyPriorityQueue, new_task: *Task) linksection(".ram_text") void {
+        if (comptime s31_fp) require_core0();
         pq.lists.getPtr(new_task.priority).append(&new_task.node);
         pq.ready.setPresent(new_task.priority, true);
     }
 
     pub fn remove(pq: *ReadyPriorityQueue, task: *Task) linksection(".ram_text") void {
+        if (comptime s31_fp) require_core0();
         const bucket = pq.lists.getPtr(task.priority);
         bucket.remove(&task.node);
         if (bucket.first == null) {
@@ -1370,6 +1486,7 @@ pub const ReadyPriorityQueue = if (ready_queue_use_buckets) struct {
     }
 
     pub inline fn max_ready_priority(pq: *ReadyPriorityQueue) ?Priority {
+        if (comptime s31_fp) require_core0();
         return if (pq.peek_top()) |task|
             task.priority
         else
@@ -1377,6 +1494,7 @@ pub const ReadyPriorityQueue = if (ready_queue_use_buckets) struct {
     }
 
     pub fn pop(pq: *ReadyPriorityQueue, constraint: ReadyTaskConstraint) linksection(".ram_text") ?*Task {
+        if (comptime s31_fp) require_core0();
         return switch (constraint) {
             .none => pq.pop_matching(.idle, false),
             .at_least_prio => |priority| pq.pop_matching(priority, false),
@@ -1395,6 +1513,7 @@ pub const ReadyPriorityQueue = if (ready_queue_use_buckets) struct {
     }
 
     pub fn put(pq: *ReadyPriorityQueue, new_task: *Task) linksection(".ram_text") void {
+        if (comptime s31_fp) require_core0();
         var maybe_node = pq.inner.first;
         while (maybe_node) |node| : (maybe_node = node.next) {
             const task: *Task = @alignCast(@fieldParentPtr("node", node));
@@ -1408,6 +1527,7 @@ pub const ReadyPriorityQueue = if (ready_queue_use_buckets) struct {
     }
 
     pub fn remove(pq: *ReadyPriorityQueue, task: *Task) linksection(".ram_text") void {
+        if (comptime s31_fp) require_core0();
         pq.inner.remove(&task.node);
     }
 };
@@ -1418,24 +1538,29 @@ pub const Duration = enum(u64) {
     pub const tick_hz = @backingInt(rtos_options.tick_freq);
 
     pub fn from_s(v: u32) linksection(".ram_text") Duration {
+        if (comptime s31_fp) require_core0();
         return .from_ticks(@as(u64, v) * tick_hz);
     }
 
     pub fn from_us(v: u32) linksection(".ram_text") Duration {
+        if (comptime s31_fp) require_core0();
         return from_units(v, tick_hz, 1_000_000, false);
     }
 
     pub fn from_ms(v: u32) linksection(".ram_text") Duration {
+        if (comptime s31_fp) require_core0();
         return from_units(v, tick_hz, 1_000, false);
     }
 
     /// Round up and pad one tick for phase. Zero stays nonblocking.
     pub fn from_ms_at_least(ms: u32) linksection(".ram_text") Duration {
+        if (comptime s31_fp) require_core0();
         return from_units(ms, tick_hz, 1_000, true);
     }
 
     /// Round up and pad one tick for phase. Zero stays nonblocking.
     pub fn from_us_at_least(us: u32) linksection(".ram_text") Duration {
+        if (comptime s31_fp) require_core0();
         return from_units(us, tick_hz, 1_000_000, true);
     }
 
@@ -1450,14 +1575,17 @@ pub const Duration = enum(u64) {
     }
 
     pub fn from_ticks(v: u64) linksection(".ram_text") Duration {
+        if (comptime s31_fp) require_core0();
         return @fromBackingInt(v);
     }
 
     pub fn to_ticks(duration: Duration) linksection(".ram_text") u64 {
+        if (comptime s31_fp) require_core0();
         return @backingInt(duration);
     }
 
     pub inline fn to_slice_ticks(duration: Duration) u32 {
+        if (comptime s31_fp) require_core0();
         return @intCast(@min(duration.to_ticks(), std.math.maxInt(u32)));
     }
 };
@@ -1473,6 +1601,7 @@ pub const PriorityWaitQueue = struct {
 
     /// Wakes one waiting task. Must execute inside a critical section.
     pub fn wake_one(q: *PriorityWaitQueue, hptw: *bool) linksection(".ram_text") void {
+        if (comptime s31_fp) require_core0();
         assert_in_cs();
         if (q.list.first) |first_node| {
             const waiter: *Waiter = @alignCast(@fieldParentPtr("node", first_node));
@@ -1482,6 +1611,7 @@ pub const PriorityWaitQueue = struct {
 
     /// Wakes all waiting tasks. Must execute inside a critical section.
     pub fn wake_all(q: *PriorityWaitQueue, hptw: *bool) linksection(".ram_text") void {
+        if (comptime s31_fp) require_core0();
         assert_in_cs();
         while (q.list.first) |current_node| {
             const current_waiter: *Waiter = @alignCast(@fieldParentPtr("node", current_node));
@@ -1507,6 +1637,7 @@ pub const PriorityWaitQueue = struct {
     /// Waits for a wake or at most one sleep slice of a finite timeout.
     /// Must execute inside a critical section.
     pub fn wait(q: *PriorityWaitQueue, maybe_timeout_duration: ?Duration) linksection(".ram_text") void {
+        if (comptime s31_fp) require_core0();
         q.wait_on(if (maybe_timeout_duration) |duration| .from_duration(duration) else .forever, null, 1);
     }
 
@@ -1580,6 +1711,7 @@ pub const ResolvedTimeout = enum(u64) {
     _,
 
     pub fn init(timeout: Timeout) linksection(".ram_text") ResolvedTimeout {
+        if (comptime s31_fp) require_core0();
         assert_in_cs();
         return switch (timeout) {
             .non_blocking => .non_blocking,
@@ -1590,10 +1722,12 @@ pub const ResolvedTimeout = enum(u64) {
 
     /// Interpret a relative delay at an already sampled scheduler tick.
     pub fn after_at(ticks: u64, duration: Duration) linksection(".ram_text") ResolvedTimeout {
+        if (comptime s31_fp) require_core0();
         return @fromBackingInt(@min(ticks +| duration.to_ticks(), @backingInt(ResolvedTimeout.non_blocking) - 1));
     }
 
     pub inline fn tick(resolved_timeout: ResolvedTimeout) TimeoutError!?Duration {
+        if (comptime s31_fp) require_core0();
         const wait = resolved_timeout.remaining();
         if (wait == .expired) return error.Timeout;
         return wait.duration();
@@ -1635,6 +1769,7 @@ pub const MutexState = struct {
 
     /// Inside a critical section. Callers must end all use before freeing.
     pub fn is_idle(mutex: *const MutexState) linksection(".ram_text") bool {
+        if (comptime s31_fp) require_core0();
         assert_in_cs();
         return mutex.owner == null and mutex.wait_queue.list.first == null;
     }
@@ -1646,11 +1781,13 @@ pub const Mutex = struct {
 
     /// Inside a critical section. Callers must end all use before freeing.
     pub fn is_idle(mutex: *const Mutex) linksection(".ram_text") bool {
+        if (comptime s31_fp) require_core0();
         assert_in_cs();
         return mutex.interrupt_owner == null and mutex.state.is_idle();
     }
 
     pub fn lock(mutex: *Mutex) linksection(".ram_text") void {
+        if (comptime s31_fp) require_core0();
         require_task_context();
         const enabled = interrupts_enabled();
         const cs = enter_critical_section();
@@ -1659,6 +1796,7 @@ pub const Mutex = struct {
     }
 
     pub fn lock_with_timeout(mutex: *Mutex, timeout: Timeout) linksection(".ram_text") TimeoutError!void {
+        if (comptime s31_fp) require_core0();
         require_timeout_context(timeout);
         const enabled = interrupts_enabled();
         const cs = enter_critical_section();
@@ -1679,6 +1817,7 @@ pub const Mutex = struct {
     }
 
     pub fn unlock(mutex: *Mutex) linksection(".ram_text") void {
+        if (comptime s31_fp) require_core0();
         if (in_isr()) {
             if (!mutex.try_unlock_from_isr()) fail("Mutex is not owned by this ISR");
             return;
@@ -1693,6 +1832,7 @@ pub const Mutex = struct {
     /// Release only a lock acquired by this interrupt, never a task's lock.
     /// A handler must release its lock before returning.
     pub fn try_unlock_from_isr(mutex: *Mutex) linksection(".ram_text") bool {
+        if (comptime s31_fp) require_core0();
         const source = interrupt_identity() orelse return false;
         const cs = enter_critical_section();
         defer cs.leave();
@@ -1719,6 +1859,7 @@ pub const Semaphore = struct {
     wait_queue: PriorityWaitQueue = .{},
 
     pub fn init(initial_value: u32, max_value: u32) linksection(".ram_text") Semaphore {
+        if (comptime s31_fp) require_core0();
         assert(initial_value <= max_value);
         assert(max_value > 0);
 
@@ -1729,10 +1870,12 @@ pub const Semaphore = struct {
     }
 
     pub fn take(sem: *Semaphore) linksection(".ram_text") void {
+        if (comptime s31_fp) require_core0();
         sem.take_until(.never) catch unreachable;
     }
 
     pub fn take_with_timeout(sem: *Semaphore, timeout: Timeout) linksection(".ram_text") TimeoutError!void {
+        if (comptime s31_fp) require_core0();
         require_timeout_context(timeout);
         if (timeout == .non_blocking) {
             if (!sem.take_from_isr()) return error.Timeout;
@@ -1748,6 +1891,7 @@ pub const Semaphore = struct {
     /// Use an existing absolute deadline. An expired deadline is checked
     /// before taking even when a token is already available.
     pub fn take_until(sem: *Semaphore, deadline: ResolvedTimeout) linksection(".ram_text") TimeoutError!void {
+        if (comptime s31_fp) require_core0();
         if (deadline == .non_blocking) {
             if (!sem.take_from_isr()) return error.Timeout;
             return;
@@ -1785,6 +1929,7 @@ pub const Semaphore = struct {
 
     /// Try once under the guard without registering or switching stacks.
     pub fn take_from_isr(sem: *Semaphore) linksection(".ram_text") bool {
+        if (comptime s31_fp) require_core0();
         const cs = enter_critical_section();
         defer cs.leave();
         if (sem.current_value == 0) return false;
@@ -1793,12 +1938,14 @@ pub const Semaphore = struct {
     }
 
     pub fn give(sem: *Semaphore) linksection(".ram_text") void {
+        if (comptime s31_fp) require_core0();
         require_task_context();
         _ = sem.try_give();
     }
 
     /// Give without waiting, requesting deferred dispatch when called from an ISR.
     pub fn try_give(sem: *Semaphore) linksection(".ram_text") bool {
+        if (comptime s31_fp) require_core0();
         const enabled = interrupts_enabled();
         const cs = enter_critical_section();
         defer cs.leave();
@@ -1810,6 +1957,7 @@ pub const Semaphore = struct {
     }
 
     pub fn give_from_isr(sem: *Semaphore, hptw: *bool) linksection(".ram_text") void {
+        if (comptime s31_fp) require_core0();
         const cs = enter_critical_section();
         defer cs.leave();
 
@@ -1834,6 +1982,7 @@ pub const TypeErasedQueue = struct {
     getters: PriorityWaitQueue = .{},
 
     pub fn init(buffer: []u8) linksection(".ram_text") TypeErasedQueue {
+        if (comptime s31_fp) require_core0();
         assert(buffer.len != 0); // buffer len must be greater than 0
         return .{
             .buffer = buffer,
@@ -1846,6 +1995,7 @@ pub const TypeErasedQueue = struct {
         min: usize,
         timeout: Timeout,
     ) linksection(".ram_text") usize {
+        if (comptime s31_fp) require_core0();
         require_timeout_context(timeout);
         assert(elements.len >= min);
         if (elements.len == 0) return 0;
@@ -1882,12 +2032,14 @@ pub const TypeErasedQueue = struct {
     }
 
     pub fn put_from_isr(q: *TypeErasedQueue, elements: []const u8, hptw: *bool) linksection(".ram_text") usize {
+        if (comptime s31_fp) require_core0();
         const cs = enter_critical_section();
         defer cs.leave();
         return q.put_non_blocking_from_cs(elements, hptw);
     }
 
     pub fn put_front(q: *TypeErasedQueue, elements: []const u8, timeout: Timeout) linksection(".ram_text") bool {
+        if (comptime s31_fp) require_core0();
         require_timeout_context(timeout);
         assert(elements.len <= q.buffer.len);
         if (elements.len == 0) return true;
@@ -1967,6 +2119,7 @@ pub const TypeErasedQueue = struct {
         min: usize,
         timeout: Timeout,
     ) linksection(".ram_text") usize {
+        if (comptime s31_fp) require_core0();
         require_timeout_context(timeout);
         assert(buffer.len >= min);
         if (buffer.len == 0) return 0;
@@ -2037,36 +2190,44 @@ pub fn Queue(Elem: type) type {
         type_erased: TypeErasedQueue,
 
         pub fn init(buffer: []Elem) linksection(".ram_text") Self {
+            if (comptime s31_fp) require_core0();
             return .{ .type_erased = .init(@ptrCast(buffer)) };
         }
 
         pub fn put(q: *Self, elements: []const Elem, min: usize, timeout: Timeout) linksection(".ram_text") usize {
+            if (comptime s31_fp) require_core0();
             return @divExact(q.type_erased.put(@ptrCast(elements), min * @sizeOf(Elem), timeout), @sizeOf(Elem));
         }
 
         pub fn put_from_isr(q: *Self, elements: []const Elem, hptw: *bool) linksection(".ram_text") usize {
+            if (comptime s31_fp) require_core0();
             return @divExact(q.type_erased.put_from_isr(@ptrCast(elements), hptw), @sizeOf(Elem));
         }
 
         pub fn put_all(q: *Self, elements: []const Elem, timeout: Timeout) linksection(".ram_text") TimeoutError!void {
+            if (comptime s31_fp) require_core0();
             if (q.put(elements, elements.len, timeout) != elements.len)
                 return error.Timeout;
         }
 
         pub fn put_one(q: *Self, item: Elem, timeout: Timeout) linksection(".ram_text") TimeoutError!void {
+            if (comptime s31_fp) require_core0();
             if (q.put(&.{item}, 1, timeout) != 1)
                 return error.Timeout;
         }
 
         pub fn put_one_from_isr(q: *Self, item: Elem, hptw: *bool) linksection(".ram_text") bool {
+            if (comptime s31_fp) require_core0();
             return q.put_from_isr(&.{item}, hptw) == 1;
         }
 
         pub fn get(q: *Self, buffer: []Elem, target: usize, timeout: Timeout) linksection(".ram_text") usize {
+            if (comptime s31_fp) require_core0();
             return @divExact(q.type_erased.get(@ptrCast(buffer), target * @sizeOf(Elem), timeout), @sizeOf(Elem));
         }
 
         pub fn get_one(q: *Self, timeout: Timeout) linksection(".ram_text") TimeoutError!Elem {
+            if (comptime s31_fp) require_core0();
             var buf: [1]Elem = undefined;
             if (q.get(&buf, 1, timeout) != 1)
                 return error.Timeout;
@@ -2074,6 +2235,7 @@ pub fn Queue(Elem: type) type {
         }
 
         pub fn capacity(q: *const Self) linksection(".ram_text") usize {
+            if (comptime s31_fp) require_core0();
             return @divExact(q.type_erased.buffer.len, @sizeOf(Elem));
         }
     };
@@ -2087,6 +2249,7 @@ pub fn Signal(T: type) type {
         awaiter: ?*Task = null,
 
         pub fn put(s: *Self, value: T) linksection(".ram_text") void {
+            if (comptime s31_fp) require_core0();
             require_task_context();
             const enabled = interrupts_enabled();
             const cs = enter_critical_section();
@@ -2098,6 +2261,7 @@ pub fn Signal(T: type) type {
         }
 
         pub fn put_from_isr(s: *Self, value: T, hptw: *bool) linksection(".ram_text") void {
+            if (comptime s31_fp) require_core0();
             const cs = enter_critical_section();
             defer cs.leave();
 
@@ -2113,12 +2277,14 @@ pub fn Signal(T: type) type {
         }
 
         pub fn clear(s: *Self) linksection(".ram_text") void {
+            if (comptime s31_fp) require_core0();
             const cs = enter_critical_section();
             defer cs.leave();
             s.value = null;
         }
 
         pub fn wait(s: *Self) linksection(".ram_text") T {
+            if (comptime s31_fp) require_core0();
             require_task_context();
             const cs = enter_critical_section();
             defer cs.leave();
@@ -2126,6 +2292,7 @@ pub fn Signal(T: type) type {
         }
 
         pub fn wait_with_timeout(s: *Self, timeout: Timeout) linksection(".ram_text") TimeoutError!T {
+            if (comptime s31_fp) require_core0();
             require_timeout_context(timeout);
             const cs = enter_critical_section();
             defer cs.leave();
@@ -2167,6 +2334,7 @@ pub const DoublyLinkedList = struct {
     };
 
     pub fn append(ll: *DoublyLinkedList, node: *Node) linksection(".ram_text") void {
+        if (comptime s31_fp) require_core0();
         node.prev = ll.last;
         node.next = null;
         if (ll.last) |last| {
@@ -2179,6 +2347,7 @@ pub const DoublyLinkedList = struct {
     }
 
     pub fn prepend(ll: *DoublyLinkedList, node: *Node) linksection(".ram_text") void {
+        if (comptime s31_fp) require_core0();
         node.prev = null;
         if (ll.first) |first| {
             first.prev = node;
@@ -2191,6 +2360,7 @@ pub const DoublyLinkedList = struct {
     }
 
     pub fn pop_first(ll: *DoublyLinkedList) linksection(".ram_text") ?*Node {
+        if (comptime s31_fp) require_core0();
         if (ll.first) |first| {
             ll.first = first.next;
             if (ll.last == first) {
@@ -2204,6 +2374,7 @@ pub const DoublyLinkedList = struct {
     }
 
     pub fn insert_before(ll: *DoublyLinkedList, existing_node: *Node, new_node: *Node) linksection(".ram_text") void {
+        if (comptime s31_fp) require_core0();
         new_node.next = existing_node;
         if (existing_node.prev) |prev_node| {
             // Intermediate node.
@@ -2218,6 +2389,7 @@ pub const DoublyLinkedList = struct {
     }
 
     pub fn remove(ll: *DoublyLinkedList, node: *Node) linksection(".ram_text") void {
+        if (comptime s31_fp) require_core0();
         if (node.prev) |prev_node| {
             // Intermediate node.
             prev_node.next = node.next;
@@ -4193,6 +4365,7 @@ inline fn require_application_priority(priority: Priority) void {
 }
 
 pub fn reserve_phy_priority(task: *Task) void {
+    if (comptime s31_fp) require_core0();
     const cs = enter_critical_section();
     defer cs.leave();
     set_base_priority(task, phy_priority);
@@ -4200,6 +4373,7 @@ pub fn reserve_phy_priority(task: *Task) void {
 }
 
 pub fn reserve_admission_priority(task: *Task) void {
+    if (comptime s31_fp) require_core0();
     const cs = enter_critical_section();
     defer cs.leave();
     set_base_priority(task, @fromBackingInt(@backingInt(phy_priority) + 1));
@@ -4217,6 +4391,7 @@ const PriorityFloor = struct {
 /// The serialized radio lifecycle contributes a floor alongside the task's
 /// base and any donations from waiters on its mutexes.
 pub fn begin_lifecycle_priority_floor() void {
+    if (comptime s31_fp) require_core0();
     const cs = enter_critical_section();
     defer cs.leave();
     assert(priority_floor == null);
@@ -4227,6 +4402,7 @@ pub fn begin_lifecycle_priority_floor() void {
 }
 
 pub fn end_lifecycle_priority_floor() void {
+    if (comptime s31_fp) require_core0();
     const cs = enter_critical_section();
     defer cs.leave();
     const floor = priority_floor.?;
@@ -4267,6 +4443,7 @@ test "a lifecycle priority floor preserves a mutex boost that arrives during res
 }
 
 pub fn lock_until(mutex: *Mutex, timeout: Timeout, deadline: anytype) linksection(".ram_text") TimeoutError!void {
+    if (comptime s31_fp) require_core0();
     const enabled = interrupts_enabled();
     const cs = enter_critical_section();
     defer cs.leave();
@@ -4276,6 +4453,7 @@ pub fn lock_until(mutex: *Mutex, timeout: Timeout, deadline: anytype) linksectio
 }
 
 pub fn take_with_cutoff(sem: *Semaphore, timeout: Timeout, deadline: anytype) linksection(".ram_text") TimeoutError!void {
+    if (comptime s31_fp) require_core0();
     const enabled = interrupts_enabled();
     const cs = enter_critical_section();
     defer cs.leave();
@@ -4283,6 +4461,7 @@ pub fn take_with_cutoff(sem: *Semaphore, timeout: Timeout, deadline: anytype) li
 }
 
 pub fn take_before(sem: *Semaphore, timeout: ResolvedTimeout, deadline: anytype) linksection(".ram_text") TimeoutError!void {
+    if (comptime s31_fp) require_core0();
     const enabled = interrupts_enabled();
     const cs = enter_critical_section();
     defer cs.leave();
@@ -4314,6 +4493,7 @@ test "absolute wait enrollment recomputes the budget after each wake" {
         ticks: ?u32,
 
         pub fn remaining_ticks(self: @This()) TimeoutError!u32 {
+            if (comptime s31_fp) require_core0();
             return self.ticks orelse error.Timeout;
         }
     };

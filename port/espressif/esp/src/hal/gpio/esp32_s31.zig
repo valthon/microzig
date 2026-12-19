@@ -16,6 +16,7 @@ pub const InputSignal = enum(u8) {
     _,
 
     pub fn set_input_invert(self: InputSignal, invert: bool) void {
+        @import("../primary_guard.zig").require_primary();
         shared.guarded_modify(microzig.interrupt, &inputs[@backingInt(self)], .{ .FUNC_IN_INV_SEL = @intFromBool(invert) });
     }
 };
@@ -49,6 +50,7 @@ pub fn require_pin(pin: u8) void {
 }
 
 pub fn assert_usb_disabled(pin: u6) void {
+    @import("../primary_guard.zig").require_primary();
     require_pin(pin);
     // ESP32-S31 Datasheet v0.6 §2.3.4: GPIO33 is USB D-, GPIO34 is USB D+
     // (IDF v6.1.1 soc/esp32s31/register/soc/io_mux_reg.h). Each pad checks
@@ -91,6 +93,7 @@ pub fn set_mux(pin: u6, options: struct {
     function: u3,
     input_filter_enable: bool,
 }) void {
+    @import("../primary_guard.zig").require_primary();
     require_pin(pin);
     shared.guarded_modify(microzig.interrupt, &pads[pin], .{
         .SLP_SEL = 0,
@@ -118,36 +121,43 @@ fn select_hp_mux(pin: u3) void {
 }
 
 pub fn set_pull(pin: u6, down: bool, up: bool) void {
+    @import("../primary_guard.zig").require_primary();
     require_pin(pin);
     shared.guarded_modify(microzig.interrupt, &pads[pin], .{ .FUN_WPD = @intFromBool(down), .FUN_WPU = @intFromBool(up) });
 }
 
 pub fn set_drive_strength(pin: u6, value: u2) void {
+    @import("../primary_guard.zig").require_primary();
     require_pin(pin);
     shared.guarded_modify(microzig.interrupt, &pads[pin], .{ .FUN_DRV = value });
 }
 
 pub fn set_input_enabled(pin: u6, enable: bool) void {
+    @import("../primary_guard.zig").require_primary();
     require_pin(pin);
     shared.guarded_modify(microzig.interrupt, &pads[pin], .{ .FUN_IE = @intFromBool(enable) });
 }
 
 pub fn get_input_enabled(pin: u6) bool {
+    @import("../primary_guard.zig").require_primary();
     require_pin(pin);
     return pads[pin].read().FUN_IE != 0;
 }
 
 pub fn set_input_filter_enabled(pin: u6, enable: bool) void {
+    @import("../primary_guard.zig").require_primary();
     require_pin(pin);
     shared.guarded_modify(microzig.interrupt, &pads[pin], .{ .FILTER_EN = @intFromBool(enable) });
 }
 
 pub fn set_open_drain(pin: u6, enable: bool) void {
+    @import("../primary_guard.zig").require_primary();
     require_pin(pin);
     shared.guarded_modify(microzig.interrupt, &pins[pin], .{ .PAD_DRIVER = @intFromBool(enable) });
 }
 
 pub fn select_gpio_output(pin: u6) void {
+    @import("../primary_guard.zig").require_primary();
     require_pin(pin);
     shared.guarded_modify(microzig.interrupt, &outputs[pin], .{ .FUNC_OUT_SEL = 256, .FUNC_OE_SEL = 1 });
 }
@@ -158,6 +168,7 @@ pub fn set_output_signal(pin: u6, options: struct {
     output_enable_signal_controlled_by_peripheral: bool,
     invert_output_enable_signal: bool,
 }) void {
+    @import("../primary_guard.zig").require_primary();
     require_pin(pin);
     outputs[pin].write(.{
         .FUNC_OUT_SEL = options.signal,
@@ -168,26 +179,31 @@ pub fn set_output_signal(pin: u6, options: struct {
 }
 
 pub fn get_output_routing(pin: u6) u32 {
+    @import("../primary_guard.zig").require_primary();
     require_pin(pin);
     return outputs[pin].raw;
 }
 
 pub fn set_output_routing(pin: u6, raw: u32) void {
+    @import("../primary_guard.zig").require_primary();
     assert_usb_disabled(pin);
     outputs[pin].write_raw(raw);
 }
 
 pub fn set_output_invert(pin: u6, invert: bool) void {
+    @import("../primary_guard.zig").require_primary();
     require_pin(pin);
     shared.guarded_modify(microzig.interrupt, &outputs[pin], .{ .FUNC_OUT_INV_SEL = @intFromBool(invert) });
 }
 
 pub fn set_input_signal(signal: u8, pin: u6, invert: bool) void {
+    @import("../primary_guard.zig").require_primary();
     require_pin(pin);
     write_input(signal, pin, invert);
 }
 
 pub fn set_input_constant(signal: u8, level: u1) void {
+    @import("../primary_guard.zig").require_primary();
     write_input(signal, if (level == 0) 0xc0 else 0x80, false);
 }
 
@@ -197,6 +213,7 @@ pub fn set_input_constant(signal: u8, level: u1) void {
 /// soc/esp32s31/register/soc/gpio_reg.h, GPIO_FUNCn_IN_SEL default 192 for
 /// the UART RXD inputs).
 pub fn input_has_reset_routing(signal: u8) bool {
+    @import("../primary_guard.zig").require_primary();
     return inputs[signal].raw == 0xc0;
 }
 
@@ -204,6 +221,7 @@ pub fn input_has_reset_routing(signal: u8) bool {
 /// function, with the input enabled (IDF v6.1.1
 /// soc/esp32s31/include/soc/uart_pins.h U0RXD_GPIO_NUM, U0RXD_MUX_FUNC).
 pub fn uart0_rxd_on_iomux() bool {
+    @import("../primary_guard.zig").require_primary();
     const pad = pads[59].read();
     return pad.MCU_SEL == 0 and pad.FUN_IE != 0;
 }
@@ -221,6 +239,7 @@ fn pin_bit(pin: u6) u32 {
 }
 
 pub fn set_output_enabled(pin: u6, enable: bool) void {
+    @import("../primary_guard.zig").require_primary();
     require_pin(pin);
     if (pin < 32) {
         if (enable) GPIO.ENABLE_W1TS.write_raw(pin_bit(pin)) else GPIO.ENABLE_W1TC.write_raw(pin_bit(pin));
@@ -230,6 +249,7 @@ pub fn set_output_enabled(pin: u6, enable: bool) void {
 }
 
 pub fn put(pin: u6, level: u1) void {
+    @import("../primary_guard.zig").require_primary();
     require_pin(pin);
     if (pin < 32) {
         if (level != 0) GPIO.OUT_W1TS.write_raw(pin_bit(pin)) else GPIO.OUT_W1TC.write_raw(pin_bit(pin));
@@ -239,29 +259,34 @@ pub fn put(pin: u6, level: u1) void {
 }
 
 pub fn read(pin: u6) u1 {
+    @import("../primary_guard.zig").require_primary();
     require_pin(pin);
     const bank = if (pin < 32) GPIO.IN.raw else GPIO.IN1.raw;
     return @intFromBool(bank & pin_bit(pin) != 0);
 }
 
 pub fn set_interrupt_type(pin: u6, event: u3) void {
+    @import("../primary_guard.zig").require_primary();
     require_pin(pin);
     shared.guarded_modify(microzig.interrupt, &pins[pin], .{ .INT_TYPE = event });
 }
 
 pub fn set_interrupt_enabled(pin: u6, enable: bool) void {
+    @import("../primary_guard.zig").require_primary();
     require_pin(pin);
     // IDF esp_hal_gpio/esp32s31/include/hal/gpio_ll.h uses GPIO_INTR0.
     shared.guarded_modify(microzig.interrupt, &pins[pin], .{ .INT_ENA = @as(u5, @intFromBool(enable)) });
 }
 
 pub fn interrupt_status(pin: u6) bool {
+    @import("../primary_guard.zig").require_primary();
     require_pin(pin);
     const status = if (pin < 32) GPIO.STATUS.raw else GPIO.STATUS1.raw;
     return status & pin_bit(pin) != 0;
 }
 
 pub fn clear_interrupt(pin: u6) void {
+    @import("../primary_guard.zig").require_primary();
     require_pin(pin);
     if (pin < 32) GPIO.STATUS_W1TC.write_raw(pin_bit(pin)) else GPIO.STATUS1_W1TC.write_raw(pin_bit(pin));
 }
