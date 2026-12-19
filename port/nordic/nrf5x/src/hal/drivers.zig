@@ -613,3 +613,113 @@ test "QSPI adapter validates regions and erase offsets and maps device failures"
     try std.testing.expectError(error.OutOfBounds, qspi.erase(2 * sector));
     try std.testing.expectError(error.Timeout, qspi.erase(sector));
 }
+
+/// Addressed TWIM adapter. Keep this object stationary in EasyDMA-accessible RAM
+/// until wait_for_dma succeeds on the original bus after a stuck STOP.
+pub fn I2C_DMA_Device(comptime tx_bytes: usize, comptime rx_bytes: usize) type {
+    if (tx_bytes == 0 or tx_bytes > hal.i2cdma.max_tx_bytes or
+        rx_bytes == 0 or rx_bytes > hal.i2cdma.max_rx_bytes)
+        @compileError("TWIM storage must fit the TXD and RXD.MAXCNT registers");
+
+    return struct {
+        const Self = @This();
+        const InterfaceError = drivers.I2C_Device.InterfaceError;
+        pub const max_read_bytes = rx_bytes;
+        pub const max_write_bytes = tx_bytes;
+
+        bus: hal.i2cdma.I2C,
+        timeout: mdf.time.Duration,
+        tx: [tx_bytes]u8 align(4) = undefined,
+        rx: [rx_bytes]u8 align(4) = undefined,
+        held_bus: ?hal.i2cdma.I2C = null,
+
+        pub fn init(bus: hal.i2cdma.I2C, timeout: ?mdf.time.Duration) Self {
+            return .{ .bus = bus, .timeout = timeout orelse .from_ms(20) };
+        }
+
+        pub fn i2c_device(self: *Self) drivers.I2C_Device {
+            return .{ .ptr = self, .vtable = &vtable };
+        }
+
+        const vtable: drivers.I2C_Device.VTable = .{
+            .writev_fn = writev,
+            .readv_fn = readv,
+            .writev_then_readv_fn = writev_then_readv,
+        };
+
+        fn vector_len(chunks: anytype, capacity: usize) InterfaceError!usize {
+            var length: usize = 0;
+            for (chunks) |chunk| {
+                if (chunk.len > capacity - length) return error.Unsupported;
+                length += chunk.len;
+            }
+            if (length == 0) return error.NoData;
+            return length;
+        }
+
+        fn prepare(self: *Self) InterfaceError!void {
+            if (self.held_bus) |bus| {
+                bus.wait_for_dma() catch return error.UnknownAbort;
+                self.held_bus = null;
+            }
+            self.bus.wait_for_dma() catch return error.UnknownAbort;
+        }
+
+        fn stage(self: *Self, chunks: []const []const u8) void {
+            var offset: usize = 0;
+            for (chunks) |chunk| {
+                @memcpy(self.tx[offset..][0..chunk.len], chunk);
+                offset += chunk.len;
+            }
+            asm volatile ("dmb" ::: .{ .memory = true });
+        }
+
+        fn copy_out(self: *Self, chunks: []const []u8) void {
+            asm volatile ("dmb" ::: .{ .memory = true });
+            var offset: usize = 0;
+            for (chunks) |chunk| {
+                @memcpy(chunk, self.rx[offset..][0..chunk.len]);
+                offset += chunk.len;
+            }
+        }
+
+        fn bus_error(self: *Self, err: hal.i2cdma.Error) InterfaceError {
+            return switch (err) {
+                error.BusStuck => blk: {
+                    self.held_bus = self.bus;
+                    break :blk error.UnknownAbort;
+                },
+                error.TooMuchData => error.Unsupported,
+                error.Overrun, error.Receive, error.Transmit => error.UnknownAbort,
+                else => |other| other,
+            };
+        }
+
+        fn writev(ptr: *anyopaque, address: I2C_Address, chunks: []const []const u8) InterfaceError!void {
+            const self: *Self = @ptrCast(@alignCast(ptr));
+            const length = try vector_len(chunks, tx_bytes);
+            try self.prepare();
+            self.stage(chunks);
+            self.bus.write_blocking(address, self.tx[0..length], self.timeout) catch |err| return self.bus_error(err);
+        }
+
+        fn readv(ptr: *anyopaque, address: I2C_Address, chunks: []const []u8) InterfaceError!usize {
+            const self: *Self = @ptrCast(@alignCast(ptr));
+            const length = try vector_len(chunks, rx_bytes);
+            try self.prepare();
+            self.bus.read_blocking(address, self.rx[0..length], self.timeout) catch |err| return self.bus_error(err);
+            self.copy_out(chunks);
+            return length;
+        }
+
+        fn writev_then_readv(ptr: *anyopaque, address: I2C_Address, writes: []const []const u8, reads: []const []u8) InterfaceError!void {
+            const self: *Self = @ptrCast(@alignCast(ptr));
+            const send = try vector_len(writes, tx_bytes);
+            const receive = try vector_len(reads, rx_bytes);
+            try self.prepare();
+            self.stage(writes);
+            self.bus.write_then_read_blocking(address, self.tx[0..send], self.rx[0..receive], self.timeout) catch |err| return self.bus_error(err);
+            self.copy_out(reads);
+        }
+    };
+}
