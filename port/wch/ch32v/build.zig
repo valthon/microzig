@@ -295,7 +295,6 @@ pub fn build(b: *std.Build) void {
         "src/hals/sdio_params.zig",
         "src/hals/eth/link_machine.zig",
         "src/hals/eth/ring.zig",
-        "src/hals/eth/checksum.zig",
     }) |source| {
         const tests = b.addTest(.{ .root_module = b.createModule(.{
             .root_source_file = b.path(source),
@@ -322,15 +321,14 @@ pub fn build(b: *std.Build) void {
         },
     });
 
-    const dma_tests = b.addTest(.{
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("src/hals/dma.zig"),
+    for ([_][]const u8{ "src/hals/dma.zig", "src/hals/eth/checksum.zig" }) |source| {
+        const tests = b.addTest(.{ .root_module = b.createModule(.{
+            .root_source_file = b.path(source),
             .target = b.graph.host,
             .imports = &.{.{ .name = "microzig", .module = test_microzig }},
-        }),
-    });
-    const run_dma_tests = b.addRunArtifact(dma_tests);
-    test_step.dependOn(&run_dma_tests.step);
+        }) });
+        test_step.dependOn(&b.addRunArtifact(tests).step);
+    }
 
     const usb_test_microzig = b.createModule(.{
         .root_source_file = b.path("src/usb_test_microzig.zig"),

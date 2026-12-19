@@ -20,7 +20,7 @@ RM is the WCH CH32F/V20x_V30x_V31x Reference Manual V2.5, EVT is `openwch/ch32v3
   function of time and PHY registers, tested on the host.
 - `port/wch/ch32v/src/hals/eth/ring.zig`: descriptor encoding and ring indices, tested on the host.
 - `port/wch/ch32v/src/boards/YD_CH32V307VCT6.zig`: the board, with its LINK and ACT LEDs (PC0, PC1, low is on).
-- `port/wch/ch32v/src/hals/eth/checksum.zig`: per-frame checksum policy and the software TCP path.
+- `port/wch/ch32v/src/hals/eth/checksum.zig`: CH32 TX insertion policy. The parser and RX verification live in `drivers/src/net/frame_checksum.zig`.
 - `port/wch/ch32v/patches/ch32v307.zon`: the chip ID and factory address words.
 - `examples/wch/ch32v/src/net/ethernet_echo.zig`: DHCP, one TCP echo session at a time on port 7
   (a new connection replaces the current one),

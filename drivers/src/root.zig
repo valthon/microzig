@@ -220,6 +220,10 @@ pub const time = struct {
     }
 };
 
+pub const net = struct {
+    pub const frame_checksum = @import("net/frame_checksum.zig");
+};
+
 pub const storage = struct {
     pub const sd_card = @import("storage/sd_card.zig");
     pub const SD_Card = sd_card.SD_Card;
@@ -275,6 +279,7 @@ test {
     _ = DateTime;
     _ = kv_store;
     _ = storage.sd_card;
+    _ = net.frame_checksum;
 
     _ = base.DatagramDevice;
     _ = base.StreamDevice;
