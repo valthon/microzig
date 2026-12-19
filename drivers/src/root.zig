@@ -222,6 +222,8 @@ pub const time = struct {
 
 pub const net = struct {
     pub const frame_checksum = @import("net/frame_checksum.zig");
+    pub const phy_c22 = @import("net/phy_c22.zig");
+    pub const phy_ip101 = @import("net/phy_ip101.zig");
 };
 
 pub const storage = struct {
@@ -280,6 +282,7 @@ test {
     _ = kv_store;
     _ = storage.sd_card;
     _ = net.frame_checksum;
+    _ = net.phy_c22;
 
     _ = base.DatagramDevice;
     _ = base.StreamDevice;
