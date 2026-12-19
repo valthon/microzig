@@ -8,6 +8,7 @@
             .hash = "N-V-__8AABqITgD5MeH51ugKc1QBQDtm4LbV4A5t-t6WqAkL",
             .lazy = true,
         },
+        .net = .{ .path = "../../../modules/network" },
         .example_support = .{ .path = "../../shared" },
         .microzig = .{ .path = "../../.." },
         .lwip = .{ .path = "../../../modules/lwip" },

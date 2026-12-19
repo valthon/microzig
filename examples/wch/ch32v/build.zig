@@ -164,6 +164,14 @@ pub fn build(b: *std.Build) void {
                 .tcp_queue_ooseq = false,
             });
             fw.exe.root_module.addImport("net", net.module("net"));
+            fw.exe.root_module.addImport("sd_ethernet", b.createModule(.{
+                .root_source_file = b.dependency("example_support", .{}).path("sd_ethernet.zig"),
+                .imports = &.{.{ .name = "microzig", .module = fw.core_mod }},
+            }));
+            fw.exe.root_module.addImport("ethernet_echo", b.createModule(.{
+                .root_source_file = b.dependency("example_support", .{}).path("ethernet_echo.zig"),
+                .imports = &.{ .{ .name = "microzig", .module = fw.core_mod }, .{ .name = "net", .module = net.module("net") } },
+            }));
             const config = b.addOptions();
             config.addOption(bool, "usb_console", usb_console);
             fw.exe.root_module.addOptions("config", config);

@@ -1052,6 +1052,8 @@ pub fn build(b: *std.Build) void {
         .{ .name = "selftest_adc", .file = "src/selftest_h2_adc.zig", .chips = &.{.esp32_h2} },
         .{ .name = "selftest_rmt", .file = "src/selftest_h2_rmt.zig", .chips = &.{.esp32_h2} },
         .{ .name = "p4_sd_card", .file = "src/p4_sd_card.zig", .chips = &.{.esp32_p4} },
+        .{ .name = "p4_ethernet_echo", .file = "src/p4_ethernet_echo.zig", .chips = &.{.esp32_p4} },
+        .{ .name = "p4_sd_ethernet", .file = "src/p4_sd_ethernet.zig", .chips = &.{.esp32_p4} },
         .{ .name = "selftest_p4", .file = "src/selftest_p4.zig", .chips = &.{.esp32_p4} },
         .{ .name = "selftest_s31", .file = "src/selftest_s31.zig", .chips = &.{.esp32_s31} },
         .{ .name = "selftest_h2", .file = "src/selftest_h2.zig", .chips = &.{.esp32_h2} },
@@ -1326,6 +1328,24 @@ pub fn build(b: *std.Build) void {
                 const options = b.addOptions();
                 options.addOption(bool, "raw_test", raw_test);
                 fw.exe.root_module.addOptions("sd_options", options);
+            }
+            if (std.mem.eql(u8, example.name, "p4_ethernet_echo") or std.mem.eql(u8, example.name, "p4_sd_ethernet")) {
+                const net = b.dependency("net", .{
+                    .target = b.resolveTargetQuery(fw.target.zig_target),
+                    .optimize = optimize,
+                    .mem_size = @as(usize, 12 * 1024),
+                    .pbuf_pool_size = @as(usize, 12),
+                    .ip_reass_max_pbufs = @as(u16, 3),
+                    .tcp_queue_ooseq = false,
+                });
+                fw.exe.root_module.addImport("sd_ethernet", b.createModule(.{
+                    .root_source_file = b.dependency("example_support", .{}).path("sd_ethernet.zig"),
+                    .imports = &.{.{ .name = "microzig", .module = fw.core_mod }},
+                }));
+                fw.exe.root_module.addImport("ethernet_echo", b.createModule(.{
+                    .root_source_file = b.dependency("example_support", .{}).path("ethernet_echo.zig"),
+                    .imports = &.{ .{ .name = "microzig", .module = fw.core_mod }, .{ .name = "net", .module = net.module("net") } },
+                }));
             }
             if (target_enum == .esp32_p4_function_ev_board) {
                 const options = b.addOptions();

@@ -1270,6 +1270,15 @@ pub fn build(b: *std.Build) void {
     }));
     test_step.dependOn(&b.addRunArtifact(sd_tests).step);
 
+    const emac_tests = b.addTest(.{ .root_module = b.createModule(.{
+        .root_source_file = b.path("src/hal/emac_test.zig"),
+        .target = b.graph.host,
+        .imports = &.{.{ .name = "phy_c22", .module = b.createModule(.{
+            .root_source_file = b.dependency("drivers", .{}).path("src/net/phy_c22.zig"),
+        }) }},
+    }) });
+    test_step.dependOn(&b.addRunArtifact(emac_tests).step);
+
     const interrupt_tests = b.addTest(.{
         .root_module = b.createModule(.{
             .root_source_file = b.path("src/hal/interrupt_encoding.zig"),
@@ -1437,7 +1446,7 @@ fn make_p4_target(dep: *std.Build.Dependency, imports: ESP_CPU_Imports, hal: mic
                 .{ .name = "DRAM_HIGH", .offset = 0x4ff4_0000, .length = 0x60000, .access = .rw },
             },
         },
-        .hal = hal,
+        .hal = .{ .root_source_file = hal.root_source_file, .imports = std.mem.concat(b.allocator, Import, &.{ hal.imports, &.{.{ .name = "link", .module = b.dependency("link", .{}).module("link") }} }) catch @panic("OOM") },
         .linker_script = .{
             .generate = .memory_regions,
             .file = generate_linker_script(dep, b.fmt("p4_{t}.ld", .{revision}), &.{

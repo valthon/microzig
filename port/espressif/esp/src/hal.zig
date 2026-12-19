@@ -10,6 +10,7 @@ pub const lp_companion = if (compatibility.has_clic) clic_unported("lp_companion
 
 pub const cache = if (is_s31) clic_unported("cache") else @import("hal/cache.zig");
 pub const sdmmc = if (is_p4) @import("hal/sdmmc.zig") else void;
+pub const emac = if (is_p4) @import("hal/emac.zig") else void;
 pub const ldo = if (is_p4) @import("hal/ldo.zig") else void;
 pub const adc = if (compatibility.has_clic) clic_unported("adc") else @import("hal/adc.zig");
 pub const sleep = if (compatibility.has_clic) clic_unported("sleep") else clocks.sleep;

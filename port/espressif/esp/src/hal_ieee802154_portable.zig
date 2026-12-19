@@ -11,6 +11,7 @@ pub const sleep = common.sleep;
 pub const cache = common.cache;
 pub const ldo = common.ldo;
 pub const sdmmc = common.sdmmc;
+pub const emac = common.emac;
 pub const adc = common.adc;
 pub const clocks = common.clocks;
 pub const compatibility = common.compatibility;
