@@ -12,6 +12,10 @@ at commit `fe53e6c7a5829f3a2f9e445146ebf0e794703bb7`.
 [esp-pacs base SVD](https://github.com/esp-rs/esp-pacs/blob/13ec0a86/esp32s31/svd/esp32s31.base.svd)
 at commit `13ec0a86`. That blob was last changed at `ff3ca974`.
 
+`src/chips/ESP32-P4.svd` is byte-for-byte the
+[esp-pacs base SVD](https://github.com/esp-rs/esp-pacs/blob/dbb9d24c9a1165e9e913a52c20c00f5eaf9b5619/esp32p4/svd/esp32p4.base.svd)
+at commit `dbb9d24c9a1165e9e913a52c20c00f5eaf9b5619`.
+
 ## Supported chips
 
 | Chip     | Targets                                                     |
