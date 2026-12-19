@@ -21,6 +21,7 @@ pub const OutputSignal = chip_specific.OutputSignal;
 /// Feed a peripheral input a constant level through the GPIO matrix instead of a pad.
 /// The signal stays detached from any pad until explicitly re-routed.
 pub fn connect_constant_to_peripheral(signal: InputSignal, level: u1) void {
+    @import("primary_guard.zig").require_primary();
     chip_specific.set_input_constant(@backingInt(signal), level);
 }
 
@@ -93,6 +94,7 @@ pub const Pin = enum(PinNumber) {
     }
 
     pub fn apply(self: Pin, config: Config) void {
+        @import("primary_guard.zig").require_primary();
         self.assert_usb_disabled();
 
         const n = @backingInt(self);
@@ -130,6 +132,7 @@ pub const Pin = enum(PinNumber) {
 
     // TODO: bypass gpio matrix
     pub fn connect_peripheral_to_output(self: Pin, options: ConnectToOutputOptions) void {
+        @import("primary_guard.zig").require_primary();
         self.assert_usb_disabled();
 
         chip_specific.set_output_signal(@backingInt(self), .{
@@ -145,10 +148,12 @@ pub const Pin = enum(PinNumber) {
     pub const OutputRouting = struct { raw: u32 };
 
     pub fn get_output_routing(self: Pin) OutputRouting {
+        @import("primary_guard.zig").require_primary();
         return .{ .raw = chip_specific.get_output_routing(@backingInt(self)) };
     }
 
     pub fn restore_output_routing(self: Pin, routing: OutputRouting) void {
+        @import("primary_guard.zig").require_primary();
         chip_specific.set_output_routing(@backingInt(self), routing.raw);
     }
 
@@ -159,36 +164,44 @@ pub const Pin = enum(PinNumber) {
 
     // TODO: bypass gpio matrix
     pub fn connect_input_to_peripheral(self: Pin, options: ConnectToInputOptions) void {
+        @import("primary_guard.zig").require_primary();
         self.assert_usb_disabled();
 
         chip_specific.set_input_signal(@backingInt(options.signal), @backingInt(self), options.invert);
     }
 
     pub fn set_output_enabled(self: Pin, enable: bool) void {
+        @import("primary_guard.zig").require_primary();
         chip_specific.set_output_enabled(@backingInt(self), enable);
     }
 
     pub fn set_output_invert(self: Pin, invert: bool) void {
+        @import("primary_guard.zig").require_primary();
         chip_specific.set_output_invert(@backingInt(self), invert);
     }
 
     pub fn set_input_enabled(self: Pin, enable: bool) void {
+        @import("primary_guard.zig").require_primary();
         chip_specific.set_input_enabled(@backingInt(self), enable);
     }
 
     pub fn set_input_filter_enabled(self: Pin, enable: bool) void {
+        @import("primary_guard.zig").require_primary();
         chip_specific.set_input_filter_enabled(@backingInt(self), enable);
     }
 
     pub fn set_pull(self: Pin, pull: Pull) void {
+        @import("primary_guard.zig").require_primary();
         chip_specific.set_pull(@backingInt(self), pull == .down, pull == .up);
     }
 
     pub fn set_drive_strength(self: Pin, drive_strength: DriveStrength) void {
+        @import("primary_guard.zig").require_primary();
         chip_specific.set_drive_strength(@backingInt(self), chip_specific.drive_strength_value(@backingInt(self), drive_strength));
     }
 
     pub fn set_open_drain(self: Pin, open_drain: bool) void {
+        @import("primary_guard.zig").require_primary();
         chip_specific.set_open_drain(@backingInt(self), open_drain);
     }
 
@@ -196,6 +209,7 @@ pub const Pin = enum(PinNumber) {
     /// input buffer first. Route `.gpio` (S31: `.gpio0`) with `microzig.cpu.interrupt.map` to
     /// a level-type CPU interrupt and install its handler in microzig_options.
     pub fn set_interrupt_type(self: Pin, event: Event) void {
+        @import("primary_guard.zig").require_primary();
         chip_specific.set_interrupt_type(@backingInt(self), @backingInt(event));
     }
 
@@ -203,31 +217,37 @@ pub const Pin = enum(PinNumber) {
     /// Does not clear latched status. Disable and clear before reconfiguring
     /// if old events must be discarded.
     pub fn set_interrupt_enabled(self: Pin, enable: bool) void {
+        @import("primary_guard.zig").require_primary();
         chip_specific.set_interrupt_enabled(@backingInt(self), enable);
     }
 
     /// Raw latched status, independent of CPU delivery enable.
     pub fn interrupt_status(self: Pin) bool {
+        @import("primary_guard.zig").require_primary();
         return chip_specific.interrupt_status(@backingInt(self));
     }
 
     /// Clear only this pin's latched status (write-one-to-clear). A level
     /// trigger must be deasserted or disabled before clearing to avoid reentry.
     pub fn clear_interrupt(self: Pin) void {
+        @import("primary_guard.zig").require_primary();
         chip_specific.clear_interrupt(@backingInt(self));
     }
 
     pub fn put(self: Pin, level: u1) void {
+        @import("primary_guard.zig").require_primary();
         chip_specific.put(@backingInt(self), level);
     }
 
     pub fn read(self: Pin) u1 {
+        @import("primary_guard.zig").require_primary();
         std.debug.assert(chip_specific.get_input_enabled(@backingInt(self)));
 
         return chip_specific.read(@backingInt(self));
     }
 
     pub fn toggle(self: Pin) void {
+        @import("primary_guard.zig").require_primary();
         switch (self.read()) {
             0 => self.put(1),
             1 => self.put(0),

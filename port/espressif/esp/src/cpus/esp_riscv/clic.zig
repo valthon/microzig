@@ -60,7 +60,11 @@ pub fn Controller(comptime microzig: type, comptime cpu: type, comptime chip: ty
         pub fn init() void {
             const config = if (@hasDecl(chip, "level_config")) chip.level_config() else &regs.INT_CONFIG;
             config.modify(.{ .MNLBITS = 3 });
-            if (config.read().MNLBITS != 3) @panic("CLIC MNLBITS failed to latch");
+            if (config.read().MNLBITS != 3) {
+                if (cpu.is_s31 and microzig.config.has_hal and microzig.options.hal.multicore.enable and chip.core_id() == 1)
+                    microzig.hal.system.multicore.secondary_fault(.protection);
+                @panic("CLIC MNLBITS failed to latch");
+            }
             for (0..lines.len) |line| {
                 lines[line].ie.write(.{ .INT_IE = 0 });
                 lines[line].ctl.write_raw(encode_level(if (line <= 16 or line == chip.parked_line) 0 else 1));

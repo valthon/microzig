@@ -93,7 +93,8 @@ Sections, in order (leave out a section that does not apply; never leave a headi
 | [Zigbee stack choice](zigbee.md) | candidate stacks, licences and porting surface for Zigbee (proposal) |
 | [Zigbee on ESP](zigbee-esp.md) | ESP Zigbee package over the 802.15.4 interface and the pending hardware integration |
 | [ESP CLIC trap path and interrupt API](esp-clic.md) | CLIC levels, threshold and nesting for the S31 and P4, consumer trace (design) |
-| [ESP32-S31 bring-up](esp32-s31.md) | Phase 1 target and board, plus Phase 2 PSRAM, RAM reclaim, PLL_F240M and memory protection |
+| [ESP32-S31 bring-up](esp32-s31.md) | Phase 1 target and board, plus Phase 2 PSRAM, RAM reclaim, PLL_F240M and memory protection; [implemented Phase 3](esp32-s31-multicore.md) for core 1, per-core CLIC, cross-core signalling and core-0 RTOS FP contexts; passes on the Waveshare ESP32-S31-Zero |
+| [ESP32-S31 multicore and FP contexts](esp32-s31-multicore.md) | One-shot secondary launch, local CLIC, FROM_CPU doorbells and eager core-0 task FP state |
 | [ESP32-P4 bring-up](esp32-p4.md) | P4 core 0, revisions, clocks, cache, LDO, Function-EV-Board, interface changes for SD and Ethernet (design) |
 | [ESP32-P4 SD card](esp32-p4-sd-card.md) | SD/MMC host as the second `SD_Host`, cache rules, data-arming and alignment changes (design) |
 | [ESP32-P4 Ethernet](esp32-p4-ethernet.md) | EMAC and IP101GRI as the second Ethernet `Link`, portable clause 22 PHY, RX checksum offload (design) |

@@ -32,6 +32,7 @@ pub const Config = struct {
     }
 
     pub fn apply(self: Config) !u32 {
+        @import("../primary_guard.zig").require_primary();
         const cfg: hp.Config = .{ .source = self.source, .dividers = self.dividers };
         try cfg.validate(xtal_hz, &accepted_pll_configs);
         const fields = cfg.encode();
@@ -78,6 +79,7 @@ pub const Config = struct {
 };
 
 pub fn read_frequencies() error{ ClockUpdateTimeout, UnsupportedRate }!Frequencies {
+    @import("../primary_guard.zig").require_primary();
     const cs = microzig.interrupt.enter_critical_section();
     defer cs.leave();
     if (regs.ROOT_CLK_CTRL0.read().REG_SOC_CLK_UPDATE != 0) return error.ClockUpdateTimeout;
@@ -108,6 +110,7 @@ pub fn read_frequencies() error{ ClockUpdateTimeout, UnsupportedRate }!Frequenci
 
 /// ESP-IDF v6.1.1 esp_hw_support/port/esp32s31/{pmu_init.c,pmu_param.c}.
 pub fn configure_regulator() error{RegulatorNotReady}!void {
+    @import("../primary_guard.zig").require_primary();
     const cs = microzig.interrupt.enter_critical_section();
     defer cs.leave();
     if (regulator_ready()) return;
@@ -121,6 +124,7 @@ pub fn configure_regulator() error{RegulatorNotReady}!void {
 }
 
 pub fn regulator_ready() bool {
+    @import("../primary_guard.zig").require_primary();
     const value = regulator.read();
     return value.HP_ACTIVE_HP_REGULATOR_DBIAS == 28 and
         value.DIG_REGULATOR0_DBIAS_SEL == 1 and value.HP_ACTIVE_HP_REGULATOR_XPD == 1;
@@ -149,10 +153,12 @@ fn uart_gate(reg: anytype, comptime prefix: []const u8) hp.ModuleGate {
 }
 
 pub fn enable(module: Module) void {
+    @import("../primary_guard.zig").require_primary();
     gates[@backingInt(module)].enable(shared, microzig.interrupt);
 }
 
 pub fn reset(module: Module) void {
+    @import("../primary_guard.zig").require_primary();
     gates[@backingInt(module)].reset(shared, microzig.interrupt);
 }
 
@@ -162,16 +168,19 @@ fn enable_ref_240m(reg: anytype, source: hp.Source) void {
 
 /// Caller serializes all changes to the gate.
 pub fn open_gate(reg: anytype, comptime field: []const u8) bool {
+    @import("../primary_guard.zig").require_primary();
     if (@field(reg.read(), field) != 0) return false;
     reg.modify_one(field, 1);
     return true;
 }
 
 pub fn release_gate(reg: anytype, comptime field: []const u8, opened: bool) void {
+    @import("../primary_guard.zig").require_primary();
     if (opened) reg.modify_one(field, 0);
 }
 
 pub fn init_systimer() void {
+    @import("../primary_guard.zig").require_primary();
     const cs = microzig.interrupt.enter_critical_section();
     defer cs.leave();
     const clock = &regs.SYSTIMER_CTRL0;
@@ -188,6 +197,7 @@ pub const SystimerError = error{ SystimerUnavailable, SystimerClockMismatch };
 
 /// Start the XTAL-backed unit only when both counters are stopped.
 pub fn ensure_systimer_unit0() SystimerError!void {
+    @import("../primary_guard.zig").require_primary();
     const cs = microzig.interrupt.enter_critical_section();
     defer cs.leave();
     try prepare_deadline_timer(&regs.SYSTIMER_CTRL0, &microzig.chip.peripherals.SYSTIMER.CONF, microzig.hal.systimer.unit(0));
@@ -236,6 +246,7 @@ pub const ReferenceClockError = SystimerError || error{ BbpllCalibrationTimeout,
 
 /// Return whether this call started and calibrated the USB clock source.
 pub fn ensure_usb_bbpll(comptime systimer: type) ReferenceClockError!bool {
+    @import("../primary_guard.zig").require_primary();
     const p = microzig.chip.peripherals;
     const cs = microzig.interrupt.enter_critical_section();
     defer cs.leave();

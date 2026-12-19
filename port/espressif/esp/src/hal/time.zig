@@ -4,8 +4,21 @@ const time = microzig.drivers.time;
 
 const systimer = @import("systimer.zig");
 
+var initialized: bool = false;
+
+/// Whether `init` has run. ESP32-S31 only: other chips do not record it, so the
+/// query is refused at compile time there rather than answer false.
+pub fn is_initialized() bool {
+    @import("primary_guard.zig").require_primary();
+    if (@import("compatibility.zig").chip != .esp32_s31)
+        @compileError("time.is_initialized is ESP32-S31 only");
+    return initialized;
+}
+
 pub fn init() void {
+    @import("primary_guard.zig").require_primary();
     systimer.unit(0).apply(.enabled);
+    if (@import("compatibility.zig").chip == .esp32_s31) initialized = true;
 }
 
 /// Time since boot, extended across the 52-bit SYSTIMER wrap (about 8.9 years).
@@ -16,10 +29,12 @@ pub fn init() void {
 /// the result can move backward at the next wrap. See
 /// docs/design/esp-shared-registers.md, rule 9.
 pub fn get_time_since_boot() time.Absolute {
+    @import("primary_guard.zig").require_primary();
     return @fromBackingInt(get_time());
 }
 
 pub noinline fn get_time_for_paired_timer() linksection(".iram1.esp154") time.Absolute {
+    @import("primary_guard.zig").require_primary();
     return .from_us(systimer.Unit.unit0.read_extended_resident(paired_clock_failure) / systimer.ticks_per_us());
 }
 
@@ -29,14 +44,17 @@ fn paired_clock_failure() linksection(".iram1.esp154") noreturn {
 
 /// Clock for fatal diagnostics, including panics before time initialization.
 pub fn get_time_since_boot_for_panic() time.Absolute {
+    @import("primary_guard.zig").require_primary();
     return .from_us(systimer.unit(0).read_extended_or_fallback() / systimer.ticks_per_us());
 }
 
 pub fn sleep_ms(time_ms: u32) void {
+    @import("primary_guard.zig").require_primary();
     sleep_us(@as(u64, time_ms) * 1000);
 }
 
 pub fn sleep_us(time_us: u64) void {
+    @import("primary_guard.zig").require_primary();
     const end_time = deadline_from(get_time_since_boot(), .from_us(time_us));
     while (!end_time.is_reached_by(get_time_since_boot())) {}
 }
