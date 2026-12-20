@@ -9,6 +9,10 @@ const systimer = hal.systimer;
 const unit = systimer.unit(0);
 const alarm = systimer.alarm(0);
 const fp_tasks = @import("s31_fp_tasks.zig");
+const dma_checks = @import("s31_dma_checks.zig");
+const ahb_dma_checks = dma_checks.Checks(.ahb, .interrupt12, .interrupt13);
+const axi_dma_checks = dma_checks.Checks(.axi, .interrupt14, .interrupt15);
+const lp_dma_checks = dma_checks.Checks(.lp_ahb, .interrupt16, .interrupt17);
 const core_checks = @import("s31_multicore_checks.zig");
 const doorbell_queue = @import("s31_doorbell_queue.zig");
 const clic_checks = @import("s31_clic_checks.zig");
@@ -45,6 +49,12 @@ pub const microzig_options: microzig.Options = .{
         .interrupt9 = .{ .c = gpio_handler },
         .interrupt10 = .{ .c = timer_handler },
         .interrupt11 = .{ .c = same_level_handler },
+        .interrupt12 = .{ .c = ahb_dma_checks.tx_handler },
+        .interrupt13 = .{ .c = ahb_dma_checks.rx_handler },
+        .interrupt14 = .{ .c = axi_dma_checks.tx_handler },
+        .interrupt15 = .{ .c = axi_dma_checks.rx_handler },
+        .interrupt16 = .{ .c = lp_dma_checks.tx_handler },
+        .interrupt17 = .{ .c = lp_dma_checks.rx_handler },
         .interrupt29 = .{ .c = fp_tasks.interrupt_handler },
         .interrupt31 = hal.rtos.interrupt_handler,
     },
@@ -357,6 +367,40 @@ const ClockResult = struct {
             self.cycles >= self.expected * 99 / 100 and self.cycles <= self.expected * 101 / 100;
     }
 };
+
+fn check_peripheral_gates() bool {
+    inline for (std.meta.tags(hal.clocks.Peripheral)) |peripheral| {
+        var first: hal.clocks.PeripheralLease = .{};
+        var sibling: hal.clocks.PeripheralLease = .{};
+        first.claim(peripheral, .apb) catch return false;
+        defer first.deinit() catch @panic("gate cleanup failed");
+        sibling.claim(peripheral, .apb) catch return false;
+        defer sibling.deinit() catch @panic("sibling gate cleanup failed");
+        if (first.reset()) |_| {
+            return false;
+        } else |err| {
+            if (err != error.Busy) return false;
+        }
+        sibling.deinit() catch return false;
+        if (!(first.readback() catch return false)) return false;
+        if (hal.clocks.Config.default.apply()) |_| {
+            return false;
+        } else |err| {
+            if (err != error.Busy) return false;
+        }
+        first.reset() catch return false;
+        if (!(first.readback() catch return false)) return false;
+    }
+    // LEDC groups share one clock word; neither may overwrite the other.
+    var first: hal.clocks.PeripheralLease = .{};
+    var sibling: hal.clocks.PeripheralLease = .{};
+    first.claim(.ledc0, .xtal) catch return false;
+    defer first.deinit() catch @panic("gate cleanup failed");
+    sibling.claim(.ledc1, .xtal) catch return false;
+    defer sibling.deinit() catch @panic("gate cleanup failed");
+    first.reset() catch return false;
+    return sibling.readback() catch false;
+}
 
 fn check_clock(config: hal.clocks.Config, expected_hz: u32, max_polls: *u32) ClockResult {
     const polls = config.apply() catch |err| return .{ .stage = @errorName(err) };
@@ -798,6 +842,17 @@ fn snapshot_secondary(argument: ?*anyopaque) linksection(".ram_text") noreturn {
             // A return is a failed qualification, published without logging.
             secondary_observed.store(2, .release);
         }
+        if (secondary_command.load(.acquire) == 2) {
+            // Invalid storage proves the core guard precedes handle inspection.
+            const lease: *hal.clocks.PeripheralLease = @ptrFromInt(4);
+            _ = lease.readback() catch false;
+            secondary_observed.store(2, .release);
+        }
+        if (secondary_command.load(.acquire) == 3) {
+            const channel: *hal.gdma.Channel(.ahb, 0, .rx) = @ptrFromInt(8);
+            _ = channel.status() catch .off;
+            secondary_observed.store(2, .release);
+        }
         asm volatile ("nop");
     }
 }
@@ -887,6 +942,14 @@ fn multicore_checks(report: *Report) void {
     const traffic_begin = hal.time.get_time_since_boot().to_us();
     while (received_reasons[0].load(.acquire) != 2 and hal.time.get_time_since_boot().to_us() - traffic_begin < 1_000_000) {}
     report.check("core1_doorbell", sent and masked and received_reasons[0].load(.acquire) == 2 and secondary_observed.load(.acquire) == 1, "", .{});
+    if (@import("s31_options").peripheral_guard_fault or @import("s31_options").dma_guard_fault) {
+        secondary_command.store(if (@import("s31_options").dma_guard_fault) 3 else 2, .release);
+        const fault_begin = hal.time.get_time_since_boot().to_us();
+        while (mc.fault_record() == null and hal.time.get_time_since_boot().to_us() - fault_begin < 1_000_000) {}
+        const record = mc.fault_record();
+        report.check("core1_peripheral_guard", if (record) |f| f.reason == .primary_handler_wrong_core and secondary_observed.load(.acquire) == 1 and mc.state() == .failed else false, "", .{});
+        return;
+    }
     if (@import("s31_options").rtos_fault) {
         secondary_command.store(1, .release);
         const fault_begin = hal.time.get_time_since_boot().to_us();
@@ -957,6 +1020,13 @@ pub fn main() void {
     const restored = hal.clocks.Config.default.apply() catch 0;
     max_polls = @max(max_polls, restored);
     report.check("clock_restore", restored != 0, " update_polls_max={d}", .{max_polls});
+    report.check("peripheral_gates", check_peripheral_gates(), "", .{});
+    const dma_result = ahb_dma_checks.run();
+    report.check("gdma_ahb_m2m", dma_result.passed, " stage={s} generations={d}", .{ dma_result.stage, dma_result.generations });
+    const axi_result = axi_dma_checks.run();
+    report.check("gdma_axi_m2m", axi_result.passed, " stage={s} generations={d}", .{ axi_result.stage, axi_result.generations });
+    const lp_result = lp_dma_checks.run();
+    report.check("gdma_lp_m2m", lp_result.passed, " stage={s} generations={d}", .{ lp_result.stage, lp_result.generations });
 
     const first = hal.rng.random_u32();
     var second: [4]u8 = undefined;

@@ -1,5 +1,44 @@
 const std = @import("std");
 
+test "S31 DMA cancel reconciles inside the transition mask" {
+    const source = @embedFile("hal/gdma/esp32_s31.zig");
+    const start = std.mem.indexOf(u8, source, "pub fn cancel(self: *Self)").?;
+    const end = std.mem.indexOfPos(u8, source, start, "pub fn stop(").?;
+    const body = source[start..end];
+    const masked = std.mem.indexOf(u8, body, "defer cs.leave();").?;
+    const snapshot = std.mem.indexOf(u8, body, "self.record_locked(false);").?;
+    const cancel = std.mem.indexOf(u8, body, "try self.machine.cancel();").?;
+    try std.testing.expect(masked < snapshot and snapshot < cancel);
+}
+
+test "S31 peripheral lease entries guard before handle or singleton access" {
+    const source = @embedFile("hal/clocks/esp32_s31.zig");
+    inline for (.{
+        "pub fn claim(self: *PeripheralLease, peripheral: Peripheral, parent: Parent) (LeaseError || error{ ClockUpdateTimeout, UnsupportedRate })!void {",
+        "pub fn reset(self: *PeripheralLease) LeaseError!void {",
+        "pub fn readback(self: *PeripheralLease) LeaseError!bool {",
+        "pub fn deinit(self: *PeripheralLease) LeaseError!void {",
+    }) |signature| try expect_first(source, signature, "@import(\"../primary_guard.zig\").require_primary();");
+}
+
+test "S31 DMA hardware entries guard before handle or registry access" {
+    const source = @embedFile("hal/gdma/esp32_s31.zig");
+    var offset: usize = 0;
+    var entries: usize = 0;
+    while (std.mem.indexOfPos(u8, source, offset, "pub fn ")) |start| {
+        const signature_end = std.mem.indexOfPos(u8, source, start, "{").? + 1;
+        const signature = source[start..signature_end];
+        offset = signature_end;
+        if (std.mem.startsWith(u8, signature, "pub fn Channel(") or
+            std.mem.startsWith(u8, signature, "pub fn Copy(") or
+            std.mem.startsWith(u8, signature, "pub fn source(")) continue;
+        const body = std.mem.trimStart(u8, source[signature_end..], " \r\n");
+        try std.testing.expect(std.mem.startsWith(u8, body, "guard.require_primary();"));
+        entries += 1;
+    }
+    try std.testing.expect(entries >= 19);
+}
+
 fn expect_first(source: []const u8, signature: []const u8, first: []const u8) !void {
     const offset = std.mem.indexOf(u8, source, signature) orelse return error.MissingEntry;
     const body = std.mem.trimStart(u8, source[offset + signature.len ..], " \r\n");
