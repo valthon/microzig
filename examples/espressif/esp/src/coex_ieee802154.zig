@@ -140,10 +140,14 @@ noinline fn report_main_stack() bool {
     return untouched >= minimum_stack_headroom;
 }
 
-// A Debug build links Debug helpers into RAM. It only checks the link, since
-// it does not fit the app partition, so its three-radio heap gives up 1 KiB
-// to keep the boot stack.
-const triple_storage = if (options.compact_debug) 109 * 1024 else 110 * 1024;
+// The coexistence bench implies the 802.15.4 fault record, whose IRAM,
+// RAM-placed constants and data would leave the three-radio image short of
+// the 12 KiB boot stack, so its heap gives up 4 KiB. The heap peaked near
+// 96 KiB on the bench, failing runs included, which leaves the 106 KiB heap
+// about 10 KiB spare at worst. A Debug build links Debug helpers into RAM.
+// It only checks the link, since it does not fit the app partition, so its
+// heap gives up 1 KiB more.
+const triple_storage = if (options.compact_debug) 105 * 1024 else 106 * 1024;
 var shared_storage: [if (debug_wifi) 104 * 1024 else if (triple) triple_storage else 112 * 1024]u8 align(16) = undefined;
 var shared_heap: radio.SharedHeap = undefined;
 var shared_heap_ready = false;
@@ -234,9 +238,8 @@ noinline fn finish(result: anyerror!void) ?[]const u8 {
         report_peer_expiry(diag);
         const crc = bench.Driver.probe_diagnostics.crc_reject_counts(&device);
         std.log.err("COEX crc_rejects data={d} peer_ack={d}", .{ crc.data, crc.peer_ack });
-        if (diag.settlement_fault) |sample| std.log.err("COEX settlement_fault phase={t} mode={t} close={?} arm={d} process={x} events={x} rx={x}/{d} tx={x}/{d} rx_ack_coex_delta={?}", .{
-            sample.phase,  sample.mode,      sample.close,  sample.arm,       sample.mac[0],      sample.mac[1],
-            sample.mac[2], sample.rx_reason, sample.mac[3], sample.tx_reason, sample.abort_delta,
+        if (diag.fault_record) |record| std.log.err("COEX fault_record lost={d} rx_ack_coex_delta={?} {f}", .{
+            diag.fault_record_lost, record.settlement_abort_delta(if (diag.fault_abort) |abort| abort.delta else null), record,
         });
         std.log.err("COEX fault recovery={d} skipped={d} park_process={x} park_events={x}", .{
             diag.recovery_fault, diag.recovery_skipped, diag.park_process, diag.park_packet_latches,

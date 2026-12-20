@@ -494,19 +494,14 @@ pub fn Executor(comptime wake: system.CPU_Interrupt, comptime instrumented: bool
             }
         }
 
-        pub fn note_settlement_fault(self: *Self, phase: core.Phase, mode: core.Settlement, close: ?core.Close, evidence: *const core.Evidence) linksection(".iram1.esp154") void {
+        /// The coexistence ACK abort delta of the run's first settlement
+        /// that ended with a fault. The record holds the rest of it.
+        pub fn note_settlement_fault(self: *Self, phase: core.Phase, evidence: *const core.Evidence) linksection(".iram1.esp154") void {
             if (!bench_diagnostics) return;
             const diag = &self.coexistence.diagnostics;
-            if (diag.settlement_fault != null) return;
-            diag.settlement_fault = .{
-                .phase = phase,
-                .mode = mode,
-                .close = close,
-                .arm = evidence.arm,
-                .mac = diag.mac_sample,
-                .rx_reason = evidence.rx_reason,
-                .tx_reason = evidence.tx_reason,
-                .abort_delta = if (phase == .C or phase == .T or phase == .W)
+            if (diag.fault_abort != null) return;
+            diag.fault_abort = .{
+                .delta = if (phase == .C or phase == .T or phase == .W)
                     diag.peer_abort.delta(evidence.arm, @truncate(mac.RX_ACK_ABORT_COEX_CNT.raw))
                 else
                     null,
@@ -586,6 +581,9 @@ pub fn Executor(comptime wake: system.CPU_Interrupt, comptime instrumented: bool
             if (bench_diagnostics) self.coexistence.diagnostics.mac_sample = .{
                 @bitCast(process), latched, @bitCast(rx), @bitCast(tx),
             };
+            if (comptime core.recording) state.note_raw_read(kind, .{
+                @bitCast(process), latched, @bitCast(rx), @bitCast(tx),
+            });
             const events = self.visible_events(latched);
             const ed = mac.ED_SCAN_CFG.read();
             const rx_owned = (guard_rx orelse rx.RX_STATE) > receive_sfd or
@@ -1053,7 +1051,7 @@ pub fn Executor(comptime wake: system.CPU_Interrupt, comptime instrumented: bool
                     if (comptime core.enhanced) {
                         if (!state.prepare_ack(self) or !enhanced_mac.ack_on_time(variant.is_h2, state.now, self.clock()) or self.clock_fault) {
                             // The reducer clears the engine and reads it back.
-                            state.lifecycle.security_results.ack_withheld = true;
+                            state.extension().security_results.ack_withheld = true;
                             continue;
                         }
                     }
@@ -1098,7 +1096,7 @@ pub fn Executor(comptime wake: system.CPU_Interrupt, comptime instrumented: bool
                     if (comptime core.enhanced) {
                         if (!state.launch_prepared_tx(self)) {
                             // The reducer clears the engine and reads it back.
-                            state.lifecycle.security_results.tx_refused = true;
+                            state.extension().security_results.tx_refused = true;
                             continue;
                         }
                     } else command(if (config.chained) .cca_tx_start else .tx_start);
@@ -1319,7 +1317,7 @@ pub fn Executor(comptime wake: system.CPU_Interrupt, comptime instrumented: bool
 
         pub fn pair_reset(self: *Self, state: *core.State, cold: bool) core.PairReset {
             if (state.quarantined) return .unverified;
-            state.recovering = true;
+            state.begin_pair_reset();
             self.reset(state, if (cold) .cold else .parked);
             return state.finish_pair_reset(self);
         }
@@ -1334,7 +1332,7 @@ pub fn Executor(comptime wake: system.CPU_Interrupt, comptime instrumented: bool
                 if (pair_enabled) _ = self.prove(.mac_clocks, MacClocks.mask, modem.CLK_CONF.raw & MacClocks.mask);
                 return state.reset_result(false);
             }
-            if (bench_diagnostics and state.lifecycle_state().first_timeout != null and self.coexistence.diagnostics.timeout_hardware == null) {
+            if (bench_diagnostics and state.fault_record_full() and self.coexistence.diagnostics.timeout_hardware == null) {
                 const p = microzig.chip.peripherals;
                 self.coexistence.diagnostics.timeout_hardware = .{
                     .mac = self.coexistence.diagnostics.mac_sample,

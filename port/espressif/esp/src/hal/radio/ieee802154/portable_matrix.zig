@@ -51,6 +51,8 @@ fn tx(bytes: []const u8, channel: u8, cca: bool, backoffs: u8) Call {
 const Scenario = struct {
     ideal: reference.Model = .{},
     mac: fixture.Mac = .{},
+    /// The record was full after the previous step.
+    recorded: bool = false,
 
     fn setup(self: *Scenario, phase: Phase) !void {
         try self.step(.{ .init = true }, &.{});
@@ -134,6 +136,7 @@ const Scenario = struct {
         try std.testing.expectEqual(model.overruns, state.queue.overrun_count);
         try std.testing.expectEqual(model.overrun, if (state.queue.overrun_position) |position| @as(?usize, position) else null);
         try std.testing.expectEqual(model.sticky, state.queue.fault);
+        if (core.recording) try self.compare_record(actual);
         for (model.ledger(), 0..) |item, i| {
             const descriptor = &state.queue.fifo[state.queue.index(i)];
             var result = item.event;
@@ -174,6 +177,31 @@ const Scenario = struct {
                 try std.testing.expectEqual(wanted.disposition == .verified, observed.done and !observed.lost);
         }
         try self.compare_actions(true);
+    }
+
+    /// Every sticky fault has a record, and the record a step fills holds
+    /// the reason the sticky fault reports, from a named site. A poll can
+    /// fill the record and drain the fault in one step.
+    fn compare_record(self: *Scenario, actual: reference.Reply) !void {
+        const state = &self.mac.state;
+        const sticky = self.ideal.sticky;
+        const record = state.peek_fault_record();
+        if (sticky.pending and record == null) return error.FaultWithoutRecord;
+        if (record) |held| {
+            try std.testing.expect(std.enums.tagName(core.fault_record.FaultSite, held.site) != null);
+            const held_reason = held.fault_reason() orelse return error.RecordReason;
+            if (!self.recorded) {
+                const reported = if (sticky.pending) sticky.reason else switch (actual) {
+                    .event => |event| if (event) |polled| switch (polled) {
+                        .fault => |fault| fault.reason,
+                        else => return error.RecordWithoutFault,
+                    } else return error.RecordWithoutFault,
+                    else => return error.RecordWithoutFault,
+                };
+                try std.testing.expectEqual(reported, held_reason);
+            }
+        }
+        self.recorded = record != null;
     }
 
     fn compare_actions(self: *const Scenario, diagnose: bool) !void {
@@ -4898,7 +4926,7 @@ test "step 2 ESP enhanced ACK IEs survive peer matching with and without securit
             var receiver: Scenario = .{};
             try receiver.setup(.I);
             const address = Radio.Peer{ .short = 2, .extended = @splat(0x22) };
-            const security = &receiver.mac.state.lifecycle.security;
+            const security = &receiver.mac.state.extension().security;
             var expected_ies: [13]u8 = undefined;
             var len: usize = 0;
             if (ies & 1 != 0) {
@@ -4954,7 +4982,7 @@ test "step 2 RX_ABORT 19 settles in R and B and preserves counters after Notify"
         for ([_]bool{ false, true }) |notified| {
             var scenario: Scenario = .{};
             try scenario.setup(.I);
-            try scenario.mac.state.lifecycle.security.keys.install(&step2_keys);
+            try scenario.mac.state.extension().security.keys.install(&step2_keys);
             scenario.ideal.settings.ack_security = .{ .key_index = 1, .counter = 9 };
             if (phase == .B) {
                 try scenario.step(tx(&requesting, 11, true, 2), &.{});
@@ -4973,7 +5001,7 @@ test "step 2 RX_ABORT 19 settles in R and B and preserves counters after Notify"
             try std.testing.expect(!result.ack_sent);
             try std.testing.expectEqual(if (notified) @as(?u32, 9) else null, if (result.ack_security) |seal| seal.frame_counter else null);
             try std.testing.expectEqual(@intFromBool(notified), scenario.mac.ack_count);
-            try std.testing.expectEqual(if (notified) @as(u32, 10) else 9, scenario.mac.state.lifecycle.security.keys.lookup(1).?.next);
+            try std.testing.expectEqual(if (notified) @as(u32, 10) else 9, scenario.mac.state.extension().security.keys.lookup(1).?.next);
         }
     }
 }
@@ -5023,7 +5051,7 @@ test "round 5 the ESP ledger and wire filter agree on implicit secured CSL and l
         const wire_bytes = if (level_zero) request[0..21] else &request;
         var scenario: Scenario = .{};
         try scenario.setup(.I);
-        try scenario.mac.state.lifecycle.security.keys.install(&step2_keys);
+        try scenario.mac.state.extension().security.keys.install(&step2_keys);
         scenario.ideal.settings.ack_security = .{ .key_index = 1, .counter = 9 };
         try scenario.step(.{ .receive = 11 }, &.{});
         try scenario.step(null, &.{ packet(.read, wire_bytes, 11), latch(.read, .rx_end) });

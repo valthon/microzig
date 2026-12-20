@@ -134,16 +134,14 @@ pub const Diagnostics = struct {
     park_packet_latches: u13 = 0,
     isolate_fault: u8 = 0,
     mac_sample: [4]u32 = @splat(0),
-    settlement_fault: ?struct {
-        phase: @import("ieee802154/portable_core.zig").Phase,
-        mode: @import("ieee802154/portable_core.zig").Settlement,
-        close: ?@import("ieee802154/portable_core.zig").Close,
-        arm: u32,
-        mac: [4]u32,
-        rx_reason: u8,
-        tx_reason: u8,
-        abort_delta: ?u16,
-    } = null,
+    /// The first settlement of the run that ended with a fault: its
+    /// coexistence ACK abort delta, which the record does not hold.
+    fault_abort: ?struct { delta: ?u16 } = null,
+    /// The first-fault record, which the bench never takes: the first
+    /// fault of the run.
+    fault_record: ?@import("ieee802154/portable_fault_record.zig").Record = null,
+    /// Batches that opened while the record was full.
+    fault_record_lost: u32 = 0,
     timeout: ?@import("ieee802154/portable_core.zig").Timeout = null,
     park_timeout: ?@import("ieee802154/portable_core.zig").Timeout = null,
     stop_timeout: ?@import("ieee802154/portable_core.zig").StopTimeout = null,

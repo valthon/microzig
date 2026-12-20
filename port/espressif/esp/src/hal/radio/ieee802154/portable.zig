@@ -5,6 +5,7 @@ const microzig = @import("microzig");
 const Cutoff = @import("../ieee802154_coex.zig").Cutoff;
 const common = @import("../../radio.zig");
 const core = @import("portable_core.zig");
+const fault_record_types = @import("portable_fault_record.zig");
 const enhanced_mac = @import("portable_enhanced.zig");
 const entropy = @import("portable_entropy.zig");
 const rng = @import("../../rng.zig");
@@ -513,6 +514,21 @@ pub const Radio = struct {
         return .{ .ptr = self, .vtable = &vtable };
     }
 
+    /// The first-fault record of an opt-in image (docs/design/esp-ieee802154.md,
+    /// First-fault record). Take it after polling `.fault` and before Enable.
+    pub const fault_record = if (fault_record_types.enabled) struct {
+        pub const Record = fault_record_types.Record;
+        pub const Taken = fault_record_types.Taken;
+
+        /// Return the record, if any, and the batches lost since the last
+        /// take, empty both, and close an open batch. Dispatches nothing.
+        pub fn take(self: *Radio) Taken {
+            const cs = microzig.interrupt.enter_critical_section();
+            defer cs.leave();
+            return self.state.take_fault_record();
+        }
+    } else struct {};
+
     /// Optional probe evidence. Standalone firmware opts in with
     /// `pub const esp_ieee802154_probe_peer = {};` in its root module.
     pub const probe_diagnostics = if (@import("portable_queue.zig").observe_probes) struct {
@@ -590,9 +606,13 @@ pub const Radio = struct {
         const cs = microzig.interrupt.enter_critical_section();
         defer cs.leave();
         var diagnostics = self.executor.coexistence.diagnostics;
-        diagnostics.timeout = self.state.lifecycle_state().first_timeout;
         diagnostics.park_timeout = self.state.lifecycle_state().timeout orelse unowned_park_timeout;
-        diagnostics.stop_timeout = self.state.lifecycle_state().stop_timeout;
+        diagnostics.fault_record = self.state.peek_fault_record();
+        diagnostics.fault_record_lost = self.state.fault_record_lost();
+        if (diagnostics.fault_record) |*record| {
+            diagnostics.timeout = core.Timeout.of_record(record);
+            diagnostics.stop_timeout = core.StopTimeout.of_record(record);
+        }
         return diagnostics;
     }
 
@@ -936,7 +956,7 @@ pub const Radio = struct {
         defer {
             const cs = microzig.interrupt.enter_critical_section();
             defer cs.leave();
-            self.state.lifecycle.entropy_drawing = false;
+            self.state.extension().entropy_drawing = false;
             _ = self.state.take_entropy_end();
         }
         if (!entropy.fill(self, output, disabled)) return error.EntropyUnavailable;
@@ -945,8 +965,8 @@ pub const Radio = struct {
     fn begin_entropy_draw(self: *Radio) ?bool {
         const cs = microzig.interrupt.enter_critical_section();
         defer cs.leave();
-        if (owner != self or self.state.lifecycle.entropy_drawing) return null;
-        self.state.lifecycle.entropy_drawing = true;
+        if (owner != self or self.state.extension().entropy_drawing) return null;
+        self.state.extension().entropy_drawing = true;
         _ = self.state.take_entropy_end();
         return self.state.phase == .D;
     }
@@ -1219,14 +1239,14 @@ const Adapter = struct {
         defer cs.leave();
         const self = from(ptr);
         if (owner != self) return error.InvalidState;
-        try self.state.lifecycle.security.keys.install(keys);
+        try self.state.extension().security.keys.install(keys);
     }
 
     fn raise_frame_counter(ptr: *anyopaque, counter: u32) void {
         const cs = microzig.interrupt.enter_critical_section();
         defer cs.leave();
         const self = from(ptr);
-        if (owner == self) self.state.lifecycle.security.keys.raise(counter);
+        if (owner == self) self.state.extension().security.keys.raise(counter);
     }
 
     fn set_csl(ptr: *anyopaque, csl: ?Interface.Csl) Interface.Error!void {
@@ -1234,14 +1254,14 @@ const Adapter = struct {
         defer cs.leave();
         const self = from(ptr);
         if (owner != self) return error.InvalidState;
-        self.state.lifecycle.security.csl = if (csl != null and csl.?.period != 0) csl else null;
+        self.state.extension().security.csl = if (csl != null and csl.?.period != 0) csl else null;
     }
 
     fn set_csl_sample_time(ptr: *anyopaque, sample: u64) void {
         const cs = microzig.interrupt.enter_critical_section();
         defer cs.leave();
         const self = from(ptr);
-        if (owner == self) self.state.lifecycle.security.sample_us = sample;
+        if (owner == self) self.state.extension().security.sample_us = sample;
     }
 
     fn clock_accuracy(_: *anyopaque) Interface.ClockAccuracy {
@@ -1253,7 +1273,7 @@ const Adapter = struct {
         defer cs.leave();
         const self = from(ptr);
         if (owner != self) return error.InvalidState;
-        try self.state.lifecycle.security.set_probe(peer, metrics);
+        try self.state.extension().security.set_probe(peer, metrics);
     }
 
     fn capabilities(_: *anyopaque) Interface.Capabilities {
