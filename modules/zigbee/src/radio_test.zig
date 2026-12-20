@@ -248,6 +248,8 @@ const Callback = union(enum) { rx: c.ezb_err_t, started, tx: c.ezb_err_t, scan: 
 var calls: [16]Callback = undefined;
 var num_calls: usize = 0;
 var last_rx_length: u8 = 0;
+var last_rx_lqi: u8 = 0;
+var last_ack: ?Frame = null;
 var last_started_timestamp: u64 = 0;
 var interrupt_on_rx = false;
 var observe_rx: ?*const Adapter = null;
@@ -261,6 +263,7 @@ fn record(call: Callback) void {
 export fn ezb_plat_radio_receive_done(frame: ?*Frame, result: c.ezb_err_t) void {
     if (observe_rx) |adapter| rx_phase = adapter.phase;
     last_rx_length = if (frame) |value| value.length else 0;
+    last_rx_lqi = if (frame) |value| value.info.rx.lqi else 0;
     record(.{ .rx = result });
     if (interrupt_on_rx and microzig_zigbee_test_interrupt() != 0) @panic("could not raise test interrupt");
 }
@@ -270,7 +273,8 @@ export fn ezb_plat_radio_transmit_started(frame: *Frame) void {
     record(.started);
 }
 
-export fn ezb_plat_radio_transmit_done(_: *Frame, _: ?*Frame, result: c.ezb_err_t) void {
+export fn ezb_plat_radio_transmit_done(_: *Frame, ack: ?*Frame, result: c.ezb_err_t) void {
+    last_ack = if (ack) |frame| frame.* else null;
     record(.{ .tx = result });
 }
 
@@ -284,6 +288,7 @@ pub fn fatal(reason: @import("radio.zig").FatalReason, faults: @import("radio.zi
 
 fn fixture(adapter: *Adapter, fake: *Fake) !void {
     num_calls = 0;
+    last_ack = null;
     try adapter.init(fake.radio(), fatal, @splat(0));
 }
 
@@ -659,6 +664,61 @@ test "disable retires staged, active, or queued TX and scans without callbacks" 
             try std.testing.expectEqual(@intFromPtr(&adapter.tx_bytes), @intFromPtr(adapter.tx_frame.psdu));
         }
     }
+}
+
+test "RX reports LQI on the ESP Zigbee scale" {
+    var fake: Fake = .{};
+    var adapter: Adapter = undefined;
+    try fixture(&adapter, &fake);
+    adapter.enable();
+    const samples = [_]struct { rssi: i8, raw_lqi: u8, sdk_lqi: u8 }{
+        .{ .rssi = -29, .raw_lqi = 11, .sdk_lqi = 255 },
+        .{ .rssi = -30, .raw_lqi = 10, .sdk_lqi = 255 },
+        .{ .rssi = -50, .raw_lqi = 10, .sdk_lqi = 153 },
+        .{ .rssi = -65, .raw_lqi = 10, .sdk_lqi = 76 },
+        .{ .rssi = -79, .raw_lqi = 7, .sdk_lqi = 5 },
+        .{ .rssi = -80, .raw_lqi = 7, .sdk_lqi = 0 },
+        .{ .rssi = -81, .raw_lqi = 7, .sdk_lqi = 0 },
+    };
+    for (samples) |sample| {
+        fake.queue(.{ .rx = .{
+            .bytes = &.{0x00},
+            .fcs = .{ 0x12, 0x34 },
+            .channel = 11,
+            .rssi = sample.rssi,
+            .lqi = sample.raw_lqi,
+            .timestamp_us = null,
+        } });
+        adapter.process();
+        try std.testing.expectEqual(sample.sdk_lqi, last_rx_lqi);
+    }
+}
+
+test "transmit_done reports ACK LQI on the ESP Zigbee scale" {
+    var fake: Fake = .{};
+    var adapter: Adapter = undefined;
+    try fixture(&adapter, &fake);
+    adapter.enable();
+    try submit_tx(&adapter);
+
+    fake.queue(.{ .tx_done = .{
+        .status = .acked,
+        .timestamp_us = 50,
+        .ack = .{
+            .bytes = &.{ 0x12, 0x00, 0x01 },
+            .fcs = .{ 0x12, 0x34 },
+            .channel = 12,
+            .rssi = -50,
+            .lqi = 10,
+            .timestamp_us = 100,
+        },
+    } });
+    adapter.process();
+
+    try std.testing.expectEqualSlices(Callback, &.{ .started, .{ .tx = c.EZB_ERR_NONE } }, calls[0..num_calls]);
+    const ack = last_ack orelse return error.TestExpectedEqual;
+    try std.testing.expectEqual(@as(i8, -50), ack.info.rx.rssi);
+    try std.testing.expectEqual(@as(u8, 153), ack.info.rx.lqi);
 }
 
 test "RX adds FCS and only overrun reports an error" {

@@ -408,6 +408,13 @@ pub const Adapter = struct {
         c.ezb_plat_radio_energy_detect_done(peak);
     }
 
+    fn sdk_lqi(rssi: i8) u8 {
+        // Match the ESP Zigbee SDK's rssi_to_lqi. Raw ESP LQI can stay near
+        // 10 even on a strong link, below the scale used for parent selection.
+        const offset: u16 = @intCast(std.math.clamp(@as(i16, rssi) + 80, 0, 50));
+        return @intCast(offset * 255 / 50);
+    }
+
     fn copy_frame(rx: Radio.RxFrame, bytes: *[Radio.max_psdu_len]u8) Frame {
         @memcpy(bytes[0..rx.bytes.len], rx.bytes);
         bytes[rx.bytes.len..][0..Radio.fcs_len].* = rx.fcs;
@@ -418,7 +425,7 @@ pub const Adapter = struct {
             .info = .{ .rx = .{
                 .timestamp = rx.timestamp_us orelse 0,
                 .rssi = rx.rssi,
-                .lqi = rx.lqi,
+                .lqi = sdk_lqi(rx.rssi),
                 .flags = @intFromBool(rx.acked_with_frame_pending),
             } },
         };

@@ -359,9 +359,22 @@ and asserts on anything else. An `acked` result passes the ACK as a frame with `
 FCS; any other passes NULL. The timestamp is the radio's, or zero.
 
 `receive_done` frames carry the PSDU with its FCS (`length` counts it, radio.h lines 32–33),
-`channel`, `timestamp` (zero if null), `rssi`, `lqi` and `acked_with_pending` from
-`acked_with_frame_pending`. The core ignores a nonzero error (`mac_pal_callback_rx_done` returns at
-once), and radio.h allows only NONE and NO_MEM, so FCS and abort errors are not passed.
+`channel`, `timestamp` (zero if null), `rssi` and `acked_with_pending` from
+`acked_with_frame_pending`. For both RX and ACK frames, the SDK's LQI is derived from RSSI:
+`clamp(rssi + 80, 0, 50) * 255 / 50` with integer truncation. The ESP-IDF native adapter
+`esp_zigbee_plat_radio.c.obj` calls `rssi_to_lqi` from `convert_to_radio_frame` for both callbacks.
+The core ignores a nonzero error (`mac_pal_callback_rx_done` returns at once), and radio.h allows
+only NONE and NO_MEM, so FCS and abort errors are not passed.
+
+In the v2.1.1 end-device release archive, `zdo_comm_perform_next_op+0x88` reports `0x1ea` when
+`nwk_disc_table_next(NULL)` finds no network. `nwk_do_attach+0x398` returns `0x2c3` when the PAN
+lookup fails or every prospective parent is rejected. The candidate check at `+0xc8` loads the
+minimum join quality (75, set by `nwk_init`) before testing association permit and end-device
+capacity. This path ends before submitting the association or NWK commissioning request.
+`nwk_active_scan_callback+0x1e4` calculates the candidate quality with `nwk_calculate_lqa_raw`,
+whose inputs are the beacon's LQI and RSSI. With the radio's raw LQI, a strong beacon can fall
+below that minimum, so every parent is rejected. The adapter uses the reference conversion for
+both callbacks.
 
 A failed scan reports 127, the header's invalid RSSI (radio.h line 47). The core drops it:
 `mac_pal_callback_ed_done` makes no result for 127 and scans the next channel (`mac.c.obj`). So the
