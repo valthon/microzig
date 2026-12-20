@@ -4,7 +4,10 @@
 Build both revisions at the same source path and compare loadable ELF bytes
 and flash payload bytes after verifying and accounting for ELF-derived fields.
 The `test-standalone-154-identity` build step passes the examples to build and
-the images to compare.
+the images to compare. ELF-only images, which have no installed example, come
+from the `identity-elf-probes` step; only their loadable segments are compared.
+A revision without that step builds none of them: the base's are reported and
+skipped, the tip's fail the check.
 """
 
 import argparse
@@ -91,6 +94,28 @@ def flash_payload(path, elf):
     return data[: end - 1]
 
 
+def has_step(zig, source, env, name):
+    steps = subprocess.check_output(
+        [zig, "build", "-l"], cwd=source / "examples/espressif/esp", env=env, text=True
+    )
+    return any(line.split()[:1] == [name] for line in steps.splitlines())
+
+
+def compare_elf_only(images, base, candidate):
+    """Returns the ELF-only images each revision did not build, and the ELFs that differ."""
+    def missing_in(directory):
+        return [image for image in images if not (directory / f"{image}.elf").is_file()]
+
+    base_missing = missing_in(base)
+    candidate_missing = missing_in(candidate)
+    differences = [
+        image + ".elf" for image in images
+        if image not in base_missing and image not in candidate_missing
+        and loadable_sections(base / f"{image}.elf") != loadable_sections(candidate / f"{image}.elf")
+    ]
+    return base_missing, candidate_missing, differences
+
+
 def compare(images, base, candidate):
     """Returns the images either revision did not build, and the files that differ."""
     missing = [
@@ -119,10 +144,13 @@ def main():
     parser.add_argument("--historical", help="also report differences at this earlier revision")
     parser.add_argument("--example", action="append", default=[], help="example name to build")
     parser.add_argument("--image", action="append", default=[], help="installed firmware name to compare")
+    parser.add_argument("--elf-image", action="append", default=[],
+                        help="ELF-only image the identity-elf-probes step installs")
     args = parser.parse_args()
-    if not args.example or not args.image:
+    if bool(args.example) != bool(args.image) or not (args.image or args.elf_image):
         parser.error("no standalone 802.15.4 image selected (does -Dexample match one?)")
     images = sorted(set(args.image))
+    elf_images = sorted(set(args.elf_image))
     repo = Path(subprocess.check_output(
         ["git", "rev-parse", "--show-toplevel"], cwd=Path(__file__).resolve().parent, text=True
     ).strip())
@@ -156,13 +184,26 @@ def main():
                     run(args.zig, "build", "-Doptimize=ReleaseSmall", f"-Dexample={selector}",
                         "--prefix", prefix, cwd=source / "examples/espressif/esp", env=env)
                     print(f"{label} {selector}: exit 0", flush=True)
+                if elf_images:
+                    if has_step(args.zig, source, env, "identity-elf-probes"):
+                        run(args.zig, "build", "identity-elf-probes", "--prefix", prefix,
+                            cwd=source / "examples/espressif/esp", env=env)
+                        print(f"{label} identity-elf-probes: exit 0", flush=True)
+                    else:
+                        print(f"{label}: no identity-elf-probes step", flush=True)
                 results[label] = prefix / "firmware"
                 if label != "base":
                     missing, differences = compare(images, results["base"], results[label])
                     print(f"{label}: standalone images: {' '.join(images)}", flush=True)
                     print(f"{label}: not built by both revisions: {missing}", flush=True)
                     print(f"{label}: differences: {differences}", flush=True)
-                    if label == "tip" and (missing or differences):
+                    base_missing, candidate_missing, elf_differences = compare_elf_only(
+                        elf_images, results["base"], results[label])
+                    print(f"{label}: ELF-only images: {' '.join(elf_images)}", flush=True)
+                    print(f"{label}: ELF-only images the base did not build (skipped): {base_missing}", flush=True)
+                    print(f"{label}: ELF-only images this revision did not build: {candidate_missing}", flush=True)
+                    print(f"{label}: ELF-only differences: {elf_differences}", flush=True)
+                    if label == "tip" and (missing or differences or candidate_missing or elf_differences):
                         return 1
         finally:
             run("git", "worktree", "remove", source, cwd=repo)

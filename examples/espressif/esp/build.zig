@@ -113,6 +113,9 @@ pub fn build(b: *std.Build) void {
         standalone_identity.dependOn(&b.addFail("test-standalone-154-identity requires -Dstandalone_identity_base=<rev>").step);
         break :blk null;
     };
+    // Images with no installed example: the identity script builds this step
+    // in each revision and compares the ELFs it installs.
+    const identity_elf_probes = b.step("identity-elf-probes", "Install the ELF-only images of the standalone 802.15.4 identity gate");
     const ownership_tests = b.addTest(.{ .root_module = b.createModule(.{
         .root_source_file = b.path("src/s31_ownership_trace_test.zig"),
         .target = b.graph.host,
@@ -812,6 +815,7 @@ pub fn build(b: *std.Build) void {
         probe_options.addOption(bool, "ble", selection.ble);
         probe.exe.root_module.addOptions("probe_options", probe_options);
         probe.exe.getEmittedBin().addStepDependencies(pair_step);
+        add_identity_elf_probe(mb, probe, identity_elf_probes, standalone_identity_check, maybe_example);
     }
     const needs_coex_layout = "select the portable IEEE 802.15.4 coexistence target";
     const needs_c6 = "radio coexistence requires ESP32-C6";
@@ -963,6 +967,7 @@ pub fn build(b: *std.Build) void {
             check.addArg("--esp154");
             step2_firmware.dependOn(&check.step);
         } else fixture.exe.getEmittedBin().addStepDependencies(step2_firmware);
+        add_identity_elf_probe(mb, fixture, identity_elf_probes, standalone_identity_check, maybe_example);
     }
 
     const usj_pend_source = b.addWriteFiles().add("usj_pend_probe.zig",
@@ -2185,6 +2190,16 @@ fn install_image(mb: *MicroBuild, fw: *MicroBuild.Firmware, app_partition_size: 
     const format = fw.target.preferred_binary_format orelse return mb.install_firmware(fw, .{});
     if (format != .esp) return mb.install_firmware(fw, .{});
     mb.install_firmware(fw, .{ .format = mb.ports.esp.with_app_partition_size(fw.target, size).preferred_binary_format });
+}
+
+/// An image with no installed example joins the standalone 802.15.4 identity
+/// gate as an ELF-only image: `step` installs its ELF, and the gate compares
+/// the loadable segments. Under `-Dexample` the gate compares it only when the
+/// filter matches its name, so a filter that selects no image still fails.
+fn add_identity_elf_probe(mb: *MicroBuild, fw: *MicroBuild.Firmware, step: *std.Build.Step, check: ?*std.Build.Step.Run, selected: ?[]const u8) void {
+    step.dependOn(&mb.add_install_firmware(fw, .{ .format = .elf }).step);
+    if (selected) |filter| if (std.mem.indexOf(u8, fw.exe.name, filter) == null) return;
+    if (check) |run| run.addArgs(&.{ "--elf-image", fw.exe.name });
 }
 
 fn add_lp_companion(
