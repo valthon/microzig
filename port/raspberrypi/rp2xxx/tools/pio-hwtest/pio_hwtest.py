@@ -315,6 +315,7 @@ SELFTEST_SRC = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", ".
 SHA_SELFTEST_SRC = os.path.join(os.path.dirname(os.path.dirname(SELFTEST_SRC)),
                                "rp2350_only", "sha256_selftest.zig")
 SHA_BOARD = "Raspberry Pi Pico 2 W"
+NON_SECURE_CASES = ("init_default", "init_granted", "no_dcp", "no_fpu")
 
 
 def table_names(path=SELFTEST_SRC):
@@ -353,6 +354,13 @@ def verdict(lines, names=None, sha_arch=None, *, suite="pio"):
             low_power_chip, low_power_package = LOW_POWER_BOARDS[board_name]
             names = LOW_POWER_COMMON_CASES + LOW_POWER_CHIP_CASES[low_power_chip]
             expected = (low_power_chip, low_power_package, len(names), 0)
+    if suite == "non_secure":
+        fields = dict(w.split("=", 1) for w in (board or "").split() if "=" in w)
+        names = NON_SECURE_CASES
+        expected = ("RP2350", "RP2350A", len(names), 0)
+        if (board_name, fields.get("suite"), fields.get("arch")) != (
+                SHA_BOARD, "non_secure", "arm"):
+            problems.append(f"expected Pico 2 W Non-secure Arm firmware (got {board!r})")
     if sha_arch is not None:
         fields = dict(w.split("=", 1) for w in (board or "").split() if "=" in w)
         if (board_name, chip, package, fields.get("suite"), fields.get("arch")) != (
@@ -619,7 +627,10 @@ def cmd_run(args):
                 ser.close()
             except OSError:
                 pass
-    if args.suite == "low_power":
+    if args.suite == "non_secure":
+        table = NON_SECURE_CASES
+        name_check = "# test names checked against the Non-secure case list"
+    elif args.suite == "low_power":
         table = None
         name_check = "# test names checked against the low-power case list"
     else:
@@ -668,7 +679,7 @@ def main():
         p.set_defaults(run=fn)
     sub.choices["run"].add_argument("--log", required=True)
     sub.choices["run"].add_argument("--timeout", type=float, help="seconds (default: pio 60, low_power 180)")
-    sub.choices["run"].add_argument("--suite", choices=("pio", "low_power"), default="pio")
+    sub.choices["run"].add_argument("--suite", choices=("pio", "low_power", "non_secure"), default="pio")
     sub.choices["run"].add_argument("--c6-serial", help="opt in to XOSC using this companion USB serial")
     sub.choices["run"].add_argument("--manual-recovery", action="store_true",
                                     help="confirm an operator can power-cycle the Pico")
