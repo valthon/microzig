@@ -370,6 +370,69 @@ pub const Taken = struct {
     lost: u32,
 };
 
+/// Root decl `esp_ieee802154_fault_record_cost`, when true, adds the per-frame
+/// cost counters of the cost table to an opt-in image (docs/design/
+/// esp-ieee802154.md, Cost and opt-in). Host tests always count.
+pub const measuring = enabled and if (builtin.is_test)
+    true
+else if (@hasDecl(@import("root"), "esp_ieee802154_fault_record_cost"))
+    @import("root").esp_ieee802154_fault_record_cost
+else
+    false;
+
+/// The reducer work the cost table measures, one counter each.
+pub const CostSpan = enum(u8) {
+    /// The settlement context and settled sample copied at settlement entry.
+    settlement_copy,
+    snapshot_tx,
+    snapshot_rx,
+    snapshot_measurement,
+    capture,
+};
+
+/// MPCCR cycles spent in one span: how often it ran, its longest run and the
+/// saturating sum. The counts are only meaningful while the caller has cycle
+/// counting enabled (ESP32-H2 TRM v1.2 §1.5.2, MPCER/MPCMR/MPCCR; the C6 HP
+/// CPU has the same counter, as `selftest_c6_core.zig` uses it).
+pub const Span = struct {
+    count: u32 = 0,
+    max: u32 = 0,
+    total: u32 = 0,
+
+    pub fn add(self: *Span, spent: u32) linksection(".iram1.esp154") void {
+        self.count +%= 1;
+        self.max = @max(self.max, spent);
+        self.total +|= spent;
+    }
+};
+
+pub const Cost = struct {
+    spans: [@typeInfo(CostSpan).@"enum".field_names.len]Span = @splat(.{}),
+
+    pub fn span(self: *const Cost, which: CostSpan) Span {
+        return self.spans[@backingInt(which)];
+    }
+
+    pub fn format(self: Cost, w: *std.Io.Writer) std.Io.Writer.Error!void {
+        for (self.spans, @typeInfo(CostSpan).@"enum".field_names, 0..) |entry, field, i| {
+            if (i != 0) try w.writeByte(' ');
+            try w.print("{s}={d}/{d}/{d}", .{ field, entry.count, entry.max, entry.total });
+        }
+    }
+};
+
+/// Host tests advance this by one per read, so each measured span costs one.
+pub var host_cycles: u32 = 0;
+
+/// The HP CPU's cycle counter, or the host's stand-in.
+pub inline fn cycles() u32 {
+    if (builtin.is_test) {
+        host_cycles +%= 1;
+        return host_cycles;
+    }
+    return @import("microzig").cpu.csr.mpccr.read_raw();
+}
+
 pub inline fn code(value: anytype) u8 {
     return @backingInt(value);
 }

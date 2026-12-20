@@ -66,6 +66,8 @@ pub fn build(b: *std.Build) void {
         std.process.fatal("-Dcoex_fault=live requires -Dcoex_isolation=contended", .{});
     const coex_public_temperature = b.option(bool, "coex_public_temperature", "Keep public ownership of TSENS in the register bench") orelse true;
     const coex_inject_mask_us = b.option(u32, "coex_inject_mask_us", "bench_coex_shared_reset: spin this long under the interrupt mask once in every parked reset, after the pulse and before restore, or before every pulse with -Dcoex_inject_before_pulse (default 0, off)") orelse 0;
+    const coex_fault_record_cost = b.option(bool, "coex_fault_record_cost", "coexistence benches: count the 802.15.4 fault record's per-frame cost in CPU cycles and print it at the end of the run") orelse false;
+    const coex_fault_record_inject = b.option(bool, "coex_fault_record_inject", "coexistence pair self-tests: end the scored traffic with one TX the 802.15.4 terminal watchdog faults, and print the fault record; other images ignore it") orelse false;
     const coex_inject_before_pulse = b.option(bool, "coex_inject_before_pulse", "bench_coex_shared_reset: spin before every reset pulse (twice in a BLE start) instead of once after the pulse, before restore") orelse false;
     const gate_peer_central = b.option(bool, "ble_gate_peer_central", "Run the pairing gate peer as central (run 2)") orelse false;
     const smp_role = b.option(SmpRole, "smp_role", "SMP self-test role (default auto)") orelse .auto;
@@ -904,7 +906,7 @@ pub fn build(b: *std.Build) void {
             .target = b.graph.host,
         }),
     });
-    const enhanced_probe = b.addWriteFiles().add("portable_step2_probe.zig",
+    const step2_probe_source =
         \\const std = @import("std");
         \\const microzig = @import("microzig");
         \\const probe = @import("probe");
@@ -942,7 +944,8 @@ pub fn build(b: *std.Build) void {
         \\    radio.receive(11) catch @panic("radio receive");
         \\    while (true) _ = radio.poll();
         \\}
-    );
+    ;
+    const enhanced_probe = b.addWriteFiles().add("portable_step2_probe.zig", step2_probe_source);
     const step2_firmware = b.step("test-portable-step2", "Build portable enhanced and entropy-only firmware");
     test_step.dependOn(step2_firmware);
     for ([_]struct { name: []const u8, h2: bool, enhanced: bool }{
@@ -969,6 +972,37 @@ pub fn build(b: *std.Build) void {
         } else fixture.exe.getEmittedBin().addStepDependencies(step2_firmware);
         add_identity_elf_probe(mb, fixture, identity_elf_probes, standalone_identity_check, maybe_example);
     }
+    // The enhanced probes again with the fault record, and with its cost
+    // counters: the record's capture, snapshot and cost paths run in the
+    // slot-29 handler. They stay out of the identity gate, whose images do not
+    // opt in.
+    const record_probe = b.addWriteFiles().add("portable_step2_record_probe.zig", step2_probe_source ++
+        \\
+        \\pub const esp_ieee802154_fault_record = {};
+        \\pub const esp_ieee802154_fault_record_cost = probe.cost;
+        \\
+    );
+    for ([_]struct { chip: []const u8, h2: bool }{
+        .{ .chip = "c6", .h2 = false },
+        .{ .chip = "h2", .h2 = true },
+    }) |case| for ([_]bool{ false, true }) |cost| {
+        const fixture = mb.add_firmware(.{
+            .name = b.fmt("portable-{s}-enhanced-record{s}-probe", .{ case.chip, if (cost) "-cost" else "" }),
+            .target = esp.with_portable_ieee802154(if (case.h2) esp.chips.esp32_h2 else esp.chips.esp32_c6),
+            .root_source_file = record_probe,
+            .optimize = .ReleaseSmall,
+        });
+        const options = b.addOptions();
+        options.addOption(bool, "enhanced", true);
+        options.addOption(bool, "cost", cost);
+        fixture.exe.root_module.addOptions("probe", options);
+        fixture.exe.link_emit_relocs = true;
+        fixture.exe.root_module.strip = false;
+        const check = b.addRunArtifact(ram_placement_checker);
+        check.addFileArg(fixture.exe.getEmittedBin());
+        check.addArg("--esp154");
+        step2_firmware.dependOn(&check.step);
+    };
 
     const usj_pend_source = b.addWriteFiles().add("usj_pend_probe.zig",
         \\const microzig = @import("microzig");
@@ -1617,6 +1651,9 @@ pub fn build(b: *std.Build) void {
                 options.addOption(bool, "public_temperature", coex_public_temperature);
                 options.addOption(u32, "inject_mask_us", if (shared_reset_bench) coex_inject_mask_us else 0);
                 options.addOption(bool, "inject_before_pulse", shared_reset_bench and coex_inject_before_pulse);
+                options.addOption(bool, "fault_record_cost", coex_fault_record_cost);
+                // Only the pair self-tests run the injected TX; other images ignore the option.
+                options.addOption(bool, "fault_record_inject", coex_fault_record_inject and !is_coex_bench and peer != .wifi_ble);
                 if (fault_image)
                     options.addOption(@TypeOf(coex_fault), "fault", coex_fault);
                 fw.exe.root_module.addOptions("pair_options", options);

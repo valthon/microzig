@@ -211,6 +211,7 @@ pub fn Executor(comptime wake: system.CPU_Interrupt, comptime instrumented: bool
         bench_terminal: if (register_bench) u64 else void = if (register_bench) 0 else {},
         bench_k: if (register_bench) Bench_K else void = if (register_bench) .{} else {},
         bench_reset_failure: if (admission_bench) bool else void = if (admission_bench) false else {},
+        bench_hide_tx_end: if (bench_hide_tx) bool else void = if (bench_hide_tx) false else {},
 
         pub inline fn calibrated_rssi(self: *const Self, raw: i8) i8 {
             return @import("portable_rx_metrics.zig").rssi(variant.is_h2, raw, self.rssi_offset);
@@ -1435,6 +1436,11 @@ pub fn Executor(comptime wake: system.CPU_Interrupt, comptime instrumented: bool
                 raw &= ~suppressed;
                 raw = event_register.mask_retained_ack(raw, self.bench.retained_own_ack);
             }
+            if (bench_hide_tx and self.bench_hide_tx_end) {
+                const hidden = raw & hidden_tx_events;
+                acknowledge(@bitCast(hidden));
+                raw &= ~hidden;
+            }
             return @bitCast(raw);
         }
 
@@ -1608,6 +1614,7 @@ pub fn Executor(comptime wake: system.CPU_Interrupt, comptime instrumented: bool
                 raw &= ~@as(u13, @bitCast(Events.encode(self.bench.suppress)));
                 raw = event_register.mask_retained_ack(raw, self.bench.retained_own_ack);
             }
+            if (bench_hide_tx and self.bench_hide_tx_end) raw &= ~hidden_tx_events;
             mac.EVENT_EN.write(.{ .EVENT_EN = raw });
             const rx_mask = event_register.rx_abort_reasons(self.arm_mask.rx_abort);
             mac.RX_ABORT_INTR_CTRL.write(.{ .RX_ABORT_INTR_CTRL = rx_mask });
@@ -1937,3 +1944,9 @@ fn park_sample_fault() linksection(".iram1.esp154") ?coex.MacProof {
 
 const bench_root = @import("root");
 const bench_shared_reset = pair_enabled and @hasDecl(bench_root, "esp_ieee802154_shared_reset_bench") and bench_root.esp_ieee802154_shared_reset_bench;
+/// Fault record bench (root decl `esp_ieee802154_fault_record_inject`): while
+/// `bench_hide_tx_end` is set, TX_DONE and TX_ABORT stay unrouted and are
+/// acknowledged unseen, so a TX ends only at its terminal watchdog. The raw
+/// read still notes the latches, as the record's raw words must.
+pub const bench_hide_tx = pair_enabled and @hasDecl(bench_root, "esp_ieee802154_fault_record_inject") and bench_root.esp_ieee802154_fault_record_inject;
+const hidden_tx_events: u13 = @bitCast(Events{ .tx_end = true, .tx_abort = true });

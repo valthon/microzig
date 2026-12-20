@@ -1169,6 +1169,45 @@ test "fault_record/the bench's timeout and STOP lines come from the record" {
     }
 }
 
+test "fault_record/the cost counters measure each span of the cost table" {
+    try opt_in();
+    var bench: Bench = .{};
+    const span = struct {
+        fn of(b: *const Bench, which: record.CostSpan) record.Span {
+            return b.state.fault_record_cost().span(which);
+        }
+    }.of;
+    // A finished TX: its settlement copies, then its teardown snapshot.
+    try bench.transmit(&tx_plain, false);
+    bench.service(.{ .bits = .{ .tx_end = true } });
+    try t.expectEqual(@as(u32, 1), span(&bench, .snapshot_tx).count);
+    try t.expect(span(&bench, .settlement_copy).count >= 1);
+    // A delivered RX.
+    try bench.receive();
+    bench.rx_dma(&unacked);
+    bench.service(.{ .bits = .{ .rx_end = true } });
+    try t.expectEqual(@as(u32, 1), span(&bench, .snapshot_rx).count);
+    try t.expectEqual(@as(u32, 0), span(&bench, .capture).count);
+    // A faulting scan: the capture, then the measurement's teardown.
+    try t.expectEqual(Reply.ok, bench.call(.{ .scan = .{ .channel = 13, .duration = 200 } }));
+    bench.service(.{ .bits = .{ .rx_abort = true }, .rx_reason = 20 });
+    _ = try bench.expect(.measurement_abort, .producer_revocation);
+    try t.expectEqual(@as(u32, 1), span(&bench, .capture).count);
+    try t.expectEqual(@as(u32, 1), span(&bench, .snapshot_measurement).count);
+    // The host counter advances by one per read, so each span costs one.
+    const cost = bench.state.fault_record_cost();
+    for (cost.spans) |entry| {
+        try t.expectEqual(@as(u32, @intFromBool(entry.count != 0)), entry.max);
+        try t.expectEqual(entry.count, entry.total);
+    }
+    bench.state.reset_fault_record_cost();
+    try t.expectEqual(@as(u32, 0), span(&bench, .settlement_copy).count);
+    var line: [256]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&line);
+    try w.print("{f}", .{cost});
+    try t.expect(std.mem.startsWith(u8, w.buffered(), "settlement_copy="));
+}
+
 /// The ended RX snapshot the last teardown wrote.
 fn ended_rx(bench: *const Bench) !record.RxPart {
     const ended = bench.state.lifecycle.record.ended_rx orelse return error.NoEndedRx;

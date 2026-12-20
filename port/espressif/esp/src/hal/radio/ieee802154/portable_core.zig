@@ -25,6 +25,8 @@ const portable_entropy = @import("portable_entropy.zig");
 pub const entropy_enabled = portable_entropy.enabled;
 pub const fault_record = @import("portable_fault_record.zig");
 pub const recording = fault_record.enabled;
+const measuring = fault_record.measuring;
+const CostMark = if (measuring) u32 else void;
 pub const FaultSite = fault_record.FaultSite;
 /// The site argument of a fault: `void` in an image without the record.
 pub const SiteArg = if (recording) FaultSite else void;
@@ -593,6 +595,8 @@ const FaultStorage = struct {
     /// The deadline the next capture's check compared against, set just
     /// before a fault that has one and consumed by that capture.
     check: Compare = .{},
+    /// The per-frame cost counters, in an image that measures them.
+    cost: if (measuring) fault_record.Cost else void = if (measuring) .{} else {},
 
     fn Ended(comptime Part: type) type {
         return struct { part: Part, at: u64 };
@@ -794,8 +798,29 @@ pub const State = struct {
 
     inline fn capture_fault(self: *State, reason: Radio.FaultReason, site: SiteArg) void {
         if (recording) {
+            const start = cost_begin();
             self.capture(reason, site);
+            self.cost_end(.capture, start);
         }
+    }
+
+    /// The cycle counter at the start of a measured span.
+    inline fn cost_begin() CostMark {
+        return if (measuring) fault_record.cycles() else {};
+    }
+
+    inline fn cost_end(self: *State, span: fault_record.CostSpan, start: CostMark) void {
+        if (measuring) self.faults().cost.spans[@backingInt(span)].add(fault_record.cycles() -% start);
+    }
+
+    /// The per-frame cost counters. The caller holds the executor mask.
+    pub fn fault_record_cost(self: *const State) fault_record.Cost {
+        return if (measuring) self.lifecycle.record.cost else .{};
+    }
+
+    /// Zero the per-frame cost counters. The caller holds the executor mask.
+    pub fn reset_fault_record_cost(self: *State) void {
+        if (measuring) self.faults().cost = .{};
     }
 
     /// The record's single writer, by the batch rule. It runs under the
@@ -982,21 +1007,27 @@ pub const State = struct {
     /// Teardown snapshots: the last point each context's fields exist.
     inline fn snapshot_tx(self: *State, status: Radio.TxStatus) void {
         if (recording) {
+            const start = cost_begin();
             self.faults().ended_tx = .{ .part = self.live_tx_part(status), .at = self.now };
+            self.cost_end(.snapshot_tx, start);
         }
     }
 
     inline fn snapshot_rx(self: *State, end: RxEndArg) void {
         if (recording) {
+            const start = cost_begin();
             self.faults().ended_rx = .{ .part = self.live_rx_part(end, true), .at = self.now };
+            self.cost_end(.snapshot_rx, start);
         }
     }
 
     inline fn snapshot_measurement(self: *State) void {
         if (recording) {
+            const start = cost_begin();
             var part = self.measurement_part();
             part.context = .ended;
             self.faults().ended_measurement = part;
+            self.cost_end(.snapshot_measurement, start);
         }
     }
 
@@ -1957,6 +1988,8 @@ pub const State = struct {
     /// Copy the settlement context and the settled sample for the record.
     inline fn enter_settlement(self: *State, evidence: *const Evidence, mode: Settlement, close: ?Close, live: bool) void {
         if (recording) {
+            const start = cost_begin();
+            defer self.cost_end(.settlement_copy, start);
             const storage = self.faults();
             const end_complete = live and evidence.bits.rx_end and evidence.rx_dma_finished;
             // `finish_data`'s proof: no later frame can share RX DMA.

@@ -527,6 +527,24 @@ pub const Radio = struct {
             defer cs.leave();
             return self.state.take_fault_record();
         }
+
+        pub const Cost = fault_record_types.Cost;
+        pub const measuring = fault_record_types.measuring;
+
+        /// The per-frame cost counters, left in place. They count MPCCR
+        /// cycles, so the caller enables cycle counting first. Empty unless
+        /// the image measures.
+        pub fn cost(self: *Radio) Cost {
+            const cs = microzig.interrupt.enter_critical_section();
+            defer cs.leave();
+            return self.state.fault_record_cost();
+        }
+
+        pub fn reset_cost(self: *Radio) void {
+            const cs = microzig.interrupt.enter_critical_section();
+            defer cs.leave();
+            self.state.reset_fault_record_cost();
+        }
     } else struct {};
 
     /// Optional probe evidence. Standalone firmware opts in with
@@ -652,6 +670,15 @@ pub const Radio = struct {
         if (!variant.pair or !@hasDecl(root, "esp_ieee802154_admission_bench") or !root.esp_ieee802154_admission_bench)
             @compileError("select the IEEE 802.15.4 startup admission bench");
         self.executor.bench_reset_failure = true;
+    }
+
+    /// Fault record bench: while `hide` holds, the reducer never sees TX_DONE
+    /// or TX_ABORT, so the next TX faults at its terminal watchdog.
+    pub fn bench_hide_tx_end(self: *Radio, hide: bool) void {
+        if (!mac.bench_hide_tx) @compileError("select the fault record injection bench");
+        const cs = microzig.interrupt.enter_critical_section();
+        defer cs.leave();
+        self.executor.bench_hide_tx_end = hide;
     }
 
     /// `cache_off` suspends the instruction cache around K. `k_entry_offset_us`
