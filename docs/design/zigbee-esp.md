@@ -330,7 +330,7 @@ Resources the module shares with the rest of the image, and who owns each:
 | --- | --- | --- | --- |
 | `.heap` region | the application's one `microzig.Allocator`, made with the stack's reserve | radio, core, C6 PHY blob | decision 4; the module makes no allocator |
 | `malloc`, `calloc`, `free`, `__assert_func` symbols | `heap.zig`, `platform.c` (strong) | `blob_osi`'s weak ones on the C6 | the same allocator and block layout as `blob_osi.zig`; an assertion from either side is `fatal` |
-| radio | `Adapter`, from `init` to `deinit` | nobody: the application calls no radio method | the shadow replays only what the adapter set |
+| radio | `Adapter`, from `init` to `deinit` | nobody: the application calls no radio method | replay restores the shadow settings and supplies the default TX power when no override is set |
 | AES block | the HAL (`hal.aes.crypt` enters a critical section) | other users of the HAL | as esp-openthread.md proposal 9 |
 | SHA and ECC blocks (step 3) | the HAL | other users of the HAL | as esp-openthread.md proposal 9 |
 | RNG source (SAR ADC, step 2) | `entropy_fill` | `hal.adc` | as esp-openthread.md proposal 10 |
@@ -385,6 +385,30 @@ lists it in neither its scanned channels nor its energy values (`zdo_mgmt_ed_sca
 **Recover.** As [openthread.md](openthread.md#3-events--phases): poll to null delivering saved
 results, replay `shadow` with the radio disabled, `enable`, mark the phase's receive or sleep
 `unapplied`, pump. If `enable` fails, `fatal`. Faults are counted.
+
+**TX power.** On enable and after a radio fault, settings replay requests +20 dBm unless
+the application has set a different value through `ezb_set_tx_power`. A radio that returns
+`InvalidArgument` for the default keeps its configured power and continues startup or recovery.
+The adapter saves an override for replay and forwards it immediately when the radio can accept
+settings. A rejected application override follows the radio error path.
+`ezb_plat_radio_get_tx_power` reads the driver's effective setting, including any clamping
+or quantization. A request queued while disabled takes effect on enable. The underlying
+ESP portable radio starts at 0 dBm for callers that provide no setting.
+
+ESP-IDF v6.1.1 initializes all 16 channels to the last entry of the chip's power table.
+The lookup and table initialization are in
+[`esp_ieee802154_pib.c` lines 19–28](https://github.com/espressif/esp-idf/blob/v6.1.1/components/ieee802154/driver/esp_ieee802154_pib.c#L19-L28)
+and [lines 68–70](https://github.com/espressif/esp-idf/blob/v6.1.1/components/ieee802154/driver/esp_ieee802154_pib.c#L68-L70).
+In the ESP Zigbee SDK v2.1.1 C6 and H2 `libesp-zigbee-core.{zczr,zed}.{debug,release}.a`
+archives, `objdump -r` shows that the sole reference to `ezb_plat_radio_set_tx_power`
+is in `.text.ezb_nwk_set_tx_power`, the application API behind `ezb_set_tx_power`.
+The native reference adapter, `libesp-zigbee-idf.native.debug.a`, references
+`esp_ieee802154_enable` from `esp_zigbee_platform_radio_init` and
+`esp_ieee802154_set_txpower` from `ezb_plat_radio_set_tx_power`.
+
+The ESP portable driver's `effective_power` (`port/espressif/esp/src/hal/radio/ieee802154/portable_variant.zig`)
+maps a +20 dBm request to power index 15 on both ESP32-C6 and ESP32-H2 and reports +20 dBm.
+The MAC executor programs that index on transmit.
 
 ### 4. Entry points × phases
 

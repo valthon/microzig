@@ -77,8 +77,7 @@ export fn ezb_plat_radio_set_tx_power(power: i8) void {
 }
 
 export fn ezb_plat_radio_get_tx_power(power: *i8) void {
-    const radio = adapter();
-    power.* = if (radio.phase == .disabled) radio.shadow.power orelse radio.radio.get_tx_power() else radio.radio.get_tx_power();
+    power.* = adapter().radio.get_tx_power();
 }
 
 export fn ezb_plat_radio_set_rx_when_idle(enabled: bool) c.ezb_err_t {

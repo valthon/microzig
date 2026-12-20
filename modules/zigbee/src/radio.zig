@@ -69,6 +69,9 @@ pub const Adapter = struct {
     };
     const stage_us = 10_000;
     const retry_us = 1_000;
+    // ESP-IDF v6.1.1 esp_ieee802154_pib.c:69 defaults to the chip maximum,
+    // 20 dBm on C6 and H2.
+    const idf_default_tx_power_dbm: i8 = 20;
 
     pub fn init(self: *Adapter, radio: Radio, fatal: Fatal, eui64: [8]u8) error{Unsupported}!void {
         const caps = radio.capabilities();
@@ -519,7 +522,15 @@ pub const Adapter = struct {
         if (self.shadow.pan) |pan| self.radio.set_pan_id(pan);
         if (self.shadow.short) |address| self.radio.set_short_address(address);
         if (self.shadow.extended) |address| self.radio.set_extended_address(address);
-        if (self.shadow.power) |power| try self.radio.set_tx_power(power);
+        if (self.shadow.power) |power| {
+            try self.radio.set_tx_power(power);
+        } else {
+            // A backend can reject an out-of-range request and keep its configured power.
+            self.radio.set_tx_power(idf_default_tx_power_dbm) catch |err| switch (err) {
+                error.InvalidArgument => {},
+                else => return err,
+            };
+        }
         try self.sync_sources();
     }
 
