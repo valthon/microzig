@@ -23,7 +23,7 @@ pub const TracePoint = trace.TracePoint;
 pub const CcaCharges = trace.CcaCharges;
 pub const FilterProbe = mac.FilterProbe;
 pub const SfdBracket = mac.SfdBracket;
-pub const BenchK = mac.BenchK;
+pub const Bench_K = mac.Bench_K;
 pub const k_budget_us = @import("portable_coex_recovery.zig").k_budget_us;
 pub const rx_hold_us = core.rx_hold_us;
 /// The shared reset bench's owed stimulus wait record.
@@ -684,7 +684,7 @@ pub const Radio = struct {
     }
 
     /// K run time per [closing][hook launched][cache off] cell.
-    pub fn bench_coex_k(self: *Radio) mac.BenchK {
+    pub fn bench_coex_k(self: *Radio) mac.Bench_K {
         if (!variant.pair or !@hasDecl(root, "esp_ieee802154_register_bench") or !root.esp_ieee802154_register_bench)
             @compileError("select the IEEE 802.15.4 register ownership bench");
         const cs = microzig.interrupt.enter_critical_section();

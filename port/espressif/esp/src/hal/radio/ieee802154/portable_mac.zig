@@ -56,7 +56,7 @@ const CoexState = struct {
     recovery_dma: [8]u8 align(4) = .{ 5, 2, 0, 0, 0, 0, 0, 0 },
 };
 /// Register-bench K record, indexed [closing][hook launched][cache off].
-pub const BenchK = struct {
+pub const Bench_K = struct {
     pub const Cell = struct {
         count: u32 = 0,
         /// From the admission clock read to the return of `retire`.
@@ -209,7 +209,7 @@ pub fn Executor(comptime wake: system.CPU_Interrupt, comptime instrumented: bool
         /// Delay K entry until this many microseconds before the settled terminal.
         bench_k_offset_us: if (register_bench) ?i32 else void = if (register_bench) null else {},
         bench_terminal: if (register_bench) u64 else void = if (register_bench) 0 else {},
-        bench_k: if (register_bench) BenchK else void = if (register_bench) .{} else {},
+        bench_k: if (register_bench) Bench_K else void = if (register_bench) .{} else {},
         bench_reset_failure: if (admission_bench) bool else void = if (admission_bench) false else {},
 
         pub inline fn calibrated_rssi(self: *const Self, raw: i8) i8 {
