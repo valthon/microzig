@@ -1203,7 +1203,6 @@ pub const State = struct {
         const peer_reason = bits.tx_abort and (old_phase == .W or evidence.tx_reason <= 16);
         if (comptime enhanced) if (bits.tx_abort and evidence.tx_reason == 19 and old_phase != .W) {
             if (mode == .stopped or evidence.quiescent) out.clear_security = true;
-            self.lifecycle.security_results.abort_reason = evidence.tx_security_reason;
             if (bits.tx_sfd or bits.tx_end or evidence.tx_on_air)
                 self.tx_started(out, if (bits.tx_sfd) self.now else null);
             return self.finish_tx(out, .failed, null);
@@ -5171,7 +5170,6 @@ test "step 2 TX takes at command, returns on refusal and busy CCA, spends on sec
             2 => 20,
             else => 10,
         }), state.lifecycle.security.keys.lookup(1).?.next);
-        if (case == 3) try equal(@as(?u5, 4), state.lifecycle.security_results.abort_reason);
     }
 }
 
@@ -5647,7 +5645,6 @@ test "step 2 security terminals in C, T and W" {
             try std.testing.expectEqual(.no_ack, event.?.tx_done.status);
         } else {
             try std.testing.expectEqual(.failed, event.?.tx_done.status);
-            try std.testing.expectEqual(4, state.lifecycle.security_results.abort_reason.?);
         }
         try std.testing.expectEqual(9, event.?.tx_done.sent_header.?[10]);
     }

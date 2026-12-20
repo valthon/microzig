@@ -43,7 +43,6 @@ pub const Results = struct {
     ack_withheld: bool = false,
     ack_never_launched: bool = false,
     tx_refused: bool = false,
-    abort_reason: ?u5 = null,
     index: u1 = 0,
     len: usize = 0,
     headers: [2][Radio.max_frame_len]u8 = undefined,
@@ -53,7 +52,6 @@ pub const Results = struct {
         // Its header can still be borrowed until the next poll.
         self.index ^= 1;
         self.len = 0;
-        self.abort_reason = null;
     }
 
     pub fn record(self: *Results, bytes: []const u8) void {
