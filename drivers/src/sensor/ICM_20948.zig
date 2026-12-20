@@ -218,18 +218,13 @@ pub fn ICM_20948(comptime options: Options) type {
                 gs8 = 2,
                 gs16 = 3,
 
-                fn scalar(self: @This()) f32 {
-                    // TODO: Support converting to Gs
-                    _ = self;
-                    return 9.81;
-                }
-
+                // DS-000189 Rev 1.6 §§3.1–3.2: sensitivity in LSB per g or °/s.
                 fn divisor(self: @This()) f32 {
                     return switch (self) {
-                        .gs2 => @as(f32, std.math.maxInt(i16)) / 2.0,
-                        .gs4 => @as(f32, std.math.maxInt(i16)) / 4.0,
-                        .gs8 => @as(f32, std.math.maxInt(i16)) / 8.0,
-                        .gs16 => @as(f32, std.math.maxInt(i16)) / 16.0,
+                        .gs2 => 16384,
+                        .gs4 => 8192,
+                        .gs8 => 4096,
+                        .gs16 => 2048,
                     };
                 }
             } = .gs2,
@@ -240,18 +235,13 @@ pub fn ICM_20948(comptime options: Options) type {
                 dps1000 = 2,
                 dps2000 = 3,
 
-                fn scalar(self: @This()) f32 {
-                    // TODO: Support converting to radians
-                    _ = self;
-                    return 1.0;
-                }
-
+                // DS-000189 Rev 1.6 §§3.1–3.2: sensitivity in LSB per g or °/s.
                 fn divisor(self: @This()) f32 {
                     return switch (self) {
-                        .dps250 => @as(f32, std.math.maxInt(i16)) / 250.0,
-                        .dps500 => @as(f32, std.math.maxInt(i16)) / 500.0,
-                        .dps1000 => @as(f32, std.math.maxInt(i16)) / 1000.0,
-                        .dps2000 => @as(f32, std.math.maxInt(i16)) / 2000.0,
+                        .dps250 => 131,
+                        .dps500 => 65.5,
+                        .dps1000 => 32.8,
+                        .dps2000 => 16.4,
                     };
                 }
             } = .dps1000,
@@ -523,9 +513,9 @@ pub fn ICM_20948(comptime options: Options) type {
             try self.modify_reg(.{ .bank0 = .lp_config }, lp_config, .{
                 // Use I2C_MST_ODR_CONFIG, unless gyro or accel set their own data rate
                 .I2C_MST_CYCLE = 1,
-                // NOTE: We seem to need this set to 0?
-                .ACCEL_CYCLE = 0, // Duty cycle mode, use ACCEL_SMPLRT_DIV
-                .GYRO_CYCLE = 1, // Duty cycle mode, use GYRO_SMPLTR_DIV
+                // DS-000189 Rev 1.6 §8.3: clear cycle bits for continuous low-noise sampling.
+                .ACCEL_CYCLE = 0,
+                .GYRO_CYCLE = 0,
             });
         }
 
@@ -586,6 +576,7 @@ pub fn ICM_20948(comptime options: Options) type {
             z: f32 = 0,
         };
 
+        /// Acceleration in g.
         pub fn get_accel_data(self: *Self) Error!AccelData {
             const unscaled_data = try self.get_accel_data_unscaled();
             const scalar_val = self.accel_scalar();
@@ -598,7 +589,7 @@ pub fn ICM_20948(comptime options: Options) type {
         }
 
         fn accel_scalar(self: *Self) f32 {
-            return self.config.accel_range.scalar() / self.config.accel_range.divisor();
+            return 1.0 / self.config.accel_range.divisor();
         }
 
         pub fn configure_gyroscope(self: *Self, config: Config) Error!void {
@@ -650,6 +641,7 @@ pub fn ICM_20948(comptime options: Options) type {
             z: f32 = 0,
         };
 
+        /// Angular velocity in °/s.
         pub fn get_gyro_data(self: *Self) Error!GyroData {
             const unscaled_data = try self.get_gyro_data_unscaled();
             const scalar_val = self.gyro_scalar();
@@ -662,7 +654,7 @@ pub fn ICM_20948(comptime options: Options) type {
         }
 
         fn gyro_scalar(self: *Self) f32 {
-            return self.config.gyro_range.scalar() / self.config.gyro_range.divisor();
+            return 1.0 / self.config.gyro_range.divisor();
         }
 
         const SixDofData = struct {
@@ -671,6 +663,7 @@ pub fn ICM_20948(comptime options: Options) type {
             temp: f32,
         };
 
+        /// Acceleration in g, angular velocity in °/s, temperature in °C.
         pub fn get_accel_gyro_data(self: *Self) Error!SixDofData {
             var raw_data = packed struct {
                 accel: AccelDataUnscaled = .{},
@@ -703,6 +696,7 @@ pub fn ICM_20948(comptime options: Options) type {
 
         const NineDofData = struct { accel: AccelData, gyro: GyroData, temp: f32, mag: MagData };
 
+        /// Acceleration in g, angular velocity in °/s, temperature in °C, magnetic field in µT.
         pub fn get_accel_gyro_mag_data(self: *Self) Error!NineDofData {
             try self.mag_set_sensor_read();
             var raw_data = packed struct {
@@ -3970,4 +3964,44 @@ test "ICM overflow drain publishes only its frozen prefix while complete records
         try std.testing.expect(bus.samples_written > 0);
         try std.testing.expect(!bus.partial_layout);
     }
+}
+
+test "polled accelerometer reports g at every range" {
+    var clock = TestTime.init();
+    const T = ICM_20948(.{});
+    inline for (.{ .gs2, .gs4, .gs8, .gs16 }, .{ 16384, 8192, 4096, 2048 }) |range, sensitivity| {
+        var bus = Test_I2C_Device.init(null, true);
+        defer bus.deinit();
+        var dev = try T.init(bus.i2c_device(), @fromBackingInt(0x69), clock.clock_device(), .{ .accel_range = range });
+        const hi = sensitivity >> 8;
+        bus.input_sequence = &.{&.{ hi, 0, 0, 0, 256 - hi, 0, 0, 0 }};
+        const data = try dev.get_accel_data();
+        try std.testing.expectApproxEqAbs(@as(f32, 1), data.x, 0.000001);
+        try std.testing.expectEqual(@as(f32, 0), data.y);
+        try std.testing.expectApproxEqAbs(@as(f32, -1), data.z, 0.000001);
+    }
+}
+
+test "polled gyroscope uses datasheet sensitivities at every range" {
+    var clock = TestTime.init();
+    inline for (.{ .dps250, .dps500, .dps1000, .dps2000 }, .{ 131.0, 65.5, 32.8, 16.4 }) |range, sensitivity| {
+        var bus = Test_I2C_Device.init(null, true);
+        defer bus.deinit();
+        var dev = try ICM_20948(.{}).init(bus.i2c_device(), @fromBackingInt(0x69), clock.clock_device(), .{ .gyro_range = range });
+        bus.input_sequence = &.{&.{ 0x40, 0, 0, 0, 0x80, 0, 0, 0 }};
+        const data = try dev.get_gyro_data();
+        try std.testing.expectApproxEqAbs(@as(f32, 16384.0 / sensitivity), data.x, 0.0001);
+        try std.testing.expectEqual(@as(f32, 0), data.y);
+        try std.testing.expectApproxEqAbs(@as(f32, -32768.0 / sensitivity), data.z, 0.0002);
+    }
+}
+
+test "polled sample mode keeps accelerometer and gyroscope continuous" {
+    var clock = TestTime.init();
+    var bus = Test_I2C_Device.init(null, true);
+    defer bus.deinit();
+    var dev = try ICM_20948(.{}).init(bus.i2c_device(), @fromBackingInt(0x69), clock.clock_device(), .{});
+    bus.input_sequence = &.{&.{0x30}};
+    try dev.set_sample_mode();
+    try bus.expect_sent(&.{ &.{ 0x7f, 0 }, &.{5}, &.{ 5, 0x40 } });
 }
