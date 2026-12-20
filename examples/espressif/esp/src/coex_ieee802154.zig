@@ -1380,9 +1380,9 @@ const k_case_repeats = 17;
 const k_entry_offsets = [_]i32{ 100, portable.k_budget_us / 2, -50 };
 /// Where K entry landed against the terminal: at least K's budget ahead,
 /// less than that ahead, or at or past it.
-const KLanding = enum { ahead, straddle, past };
+const K_Landing = enum { ahead, straddle, past };
 
-fn k_landing(landed_us: i32) KLanding {
+fn k_landing(landed_us: i32) K_Landing {
     return if (landed_us >= portable.k_budget_us) .ahead else if (landed_us > 0) .straddle else .past;
 }
 
