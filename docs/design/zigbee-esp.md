@@ -376,6 +376,12 @@ whose inputs are the beacon's LQI and RSSI. With the radio's raw LQI, a strong b
 below that minimum, so every parent is rejected. The adapter uses the reference conversion for
 both callbacks.
 
+`nwk_calculate_lqa_raw` returns `(clamp(rssi, -100, 8) + 101) * (lqi + 1) * 255 / 27904`. With
+the LQI derived from RSSI, a beacon reaches the default minimum of 75 only at -49 dBm or better,
+in ESP-IDF as in MicroZig, so a parent one room away can be rejected. The examples call
+`ezb_nwk_set_min_join_lqi(20)` before starting, which accepts parents heard at -67 dBm or better.
+An application chooses its own minimum with the same call.
+
 A failed scan reports 127, the header's invalid RSSI (radio.h line 47). The core drops it:
 `mac_pal_callback_ed_done` makes no result for 127 and scans the next channel (`mac.c.obj`). So the
 channel is unreported, not busy. Formation takes only reported channels below −59 dBm

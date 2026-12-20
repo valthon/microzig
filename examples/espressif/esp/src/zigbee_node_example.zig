@@ -70,6 +70,9 @@ pub fn run(comptime sleepy: bool) void {
     }));
     check_setup(&node, c.ezb_nwk_set_device_type(if (sleepy) c.EZB_NWK_DEVICE_TYPE_END_DEVICE else c.EZB_NWK_DEVICE_TYPE_COORDINATOR));
     c.ezb_set_rx_on_when_idle(!sleepy);
+    // The core's default minimum join quality accepts only parents heard at
+    // -49 dBm or better; 20 accepts -67 dBm (docs/design/zigbee-esp.md).
+    c.ezb_nwk_set_min_join_lqi(20);
 
     const device = c.ezb_af_create_device_desc() orelse node.panic("Zigbee device descriptor allocation failed", .{});
     check_setup(&node, c.ezb_af_device_desc_register(device));
