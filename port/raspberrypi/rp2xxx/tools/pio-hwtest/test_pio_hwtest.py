@@ -1,4 +1,5 @@
 """Host-only completeness checks; no serial port or board needed."""
+import pio_hwtest as hw
 import tempfile
 import time
 import unittest
@@ -465,6 +466,31 @@ class XoscVerdictTests(unittest.TestCase):
         ):
             with self.subTest(reports=reports):
                 self.assertFalse(xosc_verdict([*self.handshake, *reports], "42"))
+
+
+
+
+class NonSecureVerdictTests(unittest.TestCase):
+    def transcript(self):
+        return (["BOARD Raspberry Pi Pico 2 W chip=RP2350 package=RP2350A arch=arm suite=non_secure"]
+                + [f"TEST {name} PASS observed" for name in hw.NON_SECURE_CASES]
+                + ["SUMMARY pass=4 fail=0 skip=0 board=Raspberry Pi Pico 2 W"])
+
+    def test_complete(self):
+        self.assertEqual(hw.verdict(self.transcript(), suite="non_secure"), (0, []))
+
+    def test_incomplete_or_wrong_image(self):
+        for index in range(6):
+            lines = self.transcript()
+            del lines[index]
+            self.assertNotEqual(hw.verdict(lines, suite="non_secure")[0], 0)
+
+    def test_failure_skip_duplicate_and_wrong_arch(self):
+        for before, after in (("PASS", "FAIL"), ("PASS", "SKIP"),
+                              ("no_fpu", "no_dcp"), ("arch=arm", "arch=riscv"),
+                              ("suite=non_secure", "suite=sha256")):
+            lines = [line.replace(before, after) for line in self.transcript()]
+            self.assertNotEqual(hw.verdict(lines, suite="non_secure")[0], 0)
 
 
 if __name__ == "__main__":

@@ -162,6 +162,41 @@ pub fn build(b: *std.Build) !void {
         },
     });
 
+    {
+        const secure_target = pico2_w.derive(.{ .linker_script = .{ .file = b.path("src/rp2350_only/non_secure_launcher.ld") } });
+        secure_target.chip.memory_regions = &.{
+            .{ .tag = .flash, .offset = 0x10000000, .length = 4 * 1024 * 1024, .access = .rx },
+            .{ .tag = .ram, .offset = 0x20000000, .length = 0x3e000, .access = .rwx },
+            .{ .tag = .ram, .offset = 0x2003e000, .length = 0x1000, .access = .rwx },
+            .{ .tag = .ram, .offset = 0x2003f000, .length = 0x1000, .access = .rwx },
+        };
+        const payload_target = raspberrypi.pico2_arm_flashless.derive(.{});
+        payload_target.chip.memory_regions = &.{
+            .{ .tag = .flash, .offset = 0x10000000, .length = 4 * 1024 * 1024, .access = .rx },
+            .{ .tag = .ram, .offset = 0x20040000, .length = 0x3f000, .access = .rwx },
+        };
+        const name = "pico2_w_non_secure_selftest";
+        const selected = if (maybe_example) |selected_example| std.mem.find(u8, name, selected_example) != null else true;
+        if (selected) {
+            const payload = mb.add_firmware(.{
+                .name = "non_secure_payload",
+                .target = payload_target,
+                .optimize = optimize,
+                .root_source_file = b.path("src/rp2350_only/non_secure_selftest_payload.zig"),
+            });
+            const launcher = mb.add_firmware(.{
+                .name = name,
+                .target = secure_target,
+                .optimize = optimize,
+                .root_source_file = b.path("src/rp2350_only/non_secure_selftest.zig"),
+            });
+            launcher.exe.root_module.addImport("cdc_write", cdc_write);
+            launcher.exe.root_module.addAnonymousImport("payload", .{ .root_source_file = payload.get_emitted_bin(.binary) });
+            mb.install_firmware(launcher, .{});
+            mb.install_firmware(launcher, .{ .format = .elf });
+        }
+    }
+
     const specific_examples: []const Example = &.{
         .{ .target = xiao_rp2040_ram, .name = "xiao_rp2040_low_power_selftest", .file = "src/low_power_selftest.zig" },
         .{ .target = pico2_w, .name = "pico2_w_arm_low_power_selftest", .file = "src/low_power_selftest.zig" },

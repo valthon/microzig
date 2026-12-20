@@ -3,6 +3,9 @@ const microzig = @import("microzig");
 const SIO = microzig.chip.peripherals.SIO;
 const SYSINFO = microzig.chip.peripherals.SYSINFO;
 
+const non_secure = compatibility.chip == .RP2350 and compatibility.arch == .arm and
+    microzig.options.hal.bootmeta.image_def_exe_security == .non_secure;
+
 pub const adc = @import("hal/adc.zig");
 pub const bootmeta = @import("hal/bootmeta.zig");
 pub const clocks = @import("hal/clocks.zig");
@@ -88,7 +91,14 @@ pub inline fn init() void {
 }
 
 /// Allows user to easily swap in their own clock config while still
-/// using the recommended initialization sequence
+/// using the recommended initialization sequence.
+/// In an RP2350 Arm Non-secure image, clock_cfg is not applied. The Secure
+/// stage owns clocks, resets and the watchdog, and must release granted blocks
+/// and start their ticks. hal.clock_config and each driver's clock_config must
+/// describe that tree; the HAL does not read it back (N2 in rp2350-non-secure.md).
+/// The Secure stage must also grant NSACR.CP4 (when hal.use_dcp) and
+/// NSACR.CP10/CP11 (hard float): Non-secure code cannot detect a missing grant,
+/// and the first DCP or FP instruction then takes a Secure NOCP fault (N3).
 pub fn init_sequence(comptime clock_cfg: clocks.config.Global) void {
     if (compatibility.chip == .RP2350 and
         (compatibility.arch == .riscv or microzig.options.hal.bootmeta.image_def_exe_security != .non_secure))
@@ -106,7 +116,7 @@ pub fn init_sequence(comptime clock_cfg: clocks.config.Global) void {
     }
 
     // Disable the watchdog as a soft reset doesn't disable the WD automatically!
-    watchdog.disable();
+    if (!non_secure) watchdog.disable();
 
     // Clear all spinlocks as they may be left in a locked state following a
     // soft reset
@@ -118,23 +128,25 @@ pub fn init_sequence(comptime clock_cfg: clocks.config.Global) void {
     // Boot lock 0 is Secure-only: a Non-secure image never touches it.
     if (sha256.engine_available) sha256.init_lease();
 
-    // Reset all peripherals to put system into a known state, - except
-    // for QSPI pads and the XIP IO bank, as this is fatal if running from
-    // flash - and the PLLs, as this is fatal if clock muxing has not been
-    // reset on this boot - and USB, syscfg, as this disturbs USB-to-SWD
-    // on core 1
-    resets.reset_block(resets.masks.init);
+    if (!non_secure) {
+        // Reset all peripherals to put system into a known state, - except
+        // for QSPI pads and the XIP IO bank, as this is fatal if running from
+        // flash - and the PLLs, as this is fatal if clock muxing has not been
+        // reset on this boot - and USB, syscfg, as this disturbs USB-to-SWD
+        // on core 1
+        resets.reset_block(resets.masks.init);
 
-    // Remove reset from peripherals which are clocked only by clk_sys and
-    // clk_ref. Other peripherals stay in reset until we've configured
-    // clocks.
-    resets.unreset_block_wait(resets.masks.clocked_by_sys_and_ref);
+        // Remove reset from peripherals which are clocked only by clk_sys and
+        // clk_ref. Other peripherals stay in reset until we've configured
+        // clocks.
+        resets.unreset_block_wait(resets.masks.clocked_by_sys_and_ref);
 
-    clocks.default_startup_procedure(clock_cfg);
-    @import("hal/low_power_clocks.zig").capture_boot_clocks();
+        clocks.default_startup_procedure(clock_cfg);
+        @import("hal/low_power_clocks.zig").capture_boot_clocks();
 
-    // Peripheral clocks should now all be running
-    resets.unreset_block_wait(resets.masks.all);
+        // Peripheral clocks should now all be running
+        resets.unreset_block_wait(resets.masks.all);
+    }
     @import("hal/low_power_irq.zig").sync_arm_sleep_after_flash_update();
 }
 
