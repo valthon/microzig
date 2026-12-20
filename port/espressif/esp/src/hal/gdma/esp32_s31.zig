@@ -1,0 +1,681 @@
+//! S31 HP AHB, AXI and LP AHB PDMA. IDF v6.1.1 esp_hal_dma/esp32s31/include/hal/
+//! ahb_dma_ll.h:21-34,123-134,225-275,435-459,503-545.
+const std = @import("std");
+const microzig = @import("microzig");
+const clocks = @import("../clocks/esp32_s31.zig");
+const logic = @import("s31.zig");
+const guard = @import("../primary_guard.zig");
+const irq = microzig.cpu.interrupt;
+const peripherals = microzig.chip.peripherals;
+
+pub const Bus = logic.Bus;
+pub const Direction = logic.Direction;
+pub const Descriptor = logic.AhbDescriptor;
+pub const descriptor_type = logic.descriptor_type;
+pub const Attachment = logic.Attachment;
+pub const Trigger = logic.Trigger;
+pub const Phase = logic.Phase;
+pub const Completion = logic.Completion;
+pub const Outcome = logic.Outcome;
+pub const descriptor_count = logic.descriptor_count;
+pub const Error = logic.Error || clocks.LeaseError || error{ ClockUpdateTimeout, UnsupportedRate, InvalidChannel, InvalidInterrupt, SystimerUnavailable };
+
+// CPU interrupt slots are shared across all three DMA buses.
+var interrupt_owners: [32]?*anyopaque = @splat(null);
+
+fn BusState(comptime bus: Bus) type {
+    return struct {
+        var channels: logic.Channels(logic.pair_count(bus)) = .{};
+        var memory_selectors: logic.Selectors = .{};
+        var routes: logic.Routes = .{};
+        var clock: clocks.PeripheralLease = .{};
+    };
+}
+
+fn tick() Error!u52 {
+    return microzig.hal.systimer.unit(0).try_read() catch return error.SystimerUnavailable;
+}
+
+const Budget = logic.Budget;
+
+fn initialize_block(comptime bus: Bus) void {
+    // IDF target ahb_dma_ll.h:66-88; axi_dma_ll.h:70-82.
+    const bank = switch (bus) {
+        .ahb => peripherals.AHB_DMA,
+        .axi => peripherals.AXI_DMA,
+        .lp_ahb => peripherals.LP_AHB_DMA,
+    };
+    const prefix = if (bus == .lp_ahb) "AHB_DMA_" else "";
+    @field(bank, prefix ++ "MISC_CONF").modify_one(prefix ++ "CLK_EN", 1);
+    @field(bank, prefix ++ "INTR_MEM_START_ADDR").write_raw(0x2f000000);
+    @field(bank, prefix ++ "INTR_MEM_END_ADDR").write_raw(0x2f07ffff);
+    if (bus == .axi) {
+        // Keep IDF's external window; admission still rejects every external
+        // descriptor and payload. No external-memory/cache API is exposed.
+        bank.EXTR_MEM_START_ADDR.write_raw(0x40000000);
+        bank.EXTR_MEM_END_ADDR.write_raw(0x53ffffff);
+    }
+}
+
+/// bus, channel and direction are fixed by the type; storage stays stationary.
+/// A null interrupt selects polling. A supplied slot must have this type's
+/// interrupt_handler installed in the application's core-0 vector table.
+pub fn Channel(comptime bus: Bus, comptime index: u3, comptime direction: Direction) type {
+    if (index >= logic.pair_count(bus)) @compileError("S31 DMA channel index exceeds this bus's pair count");
+    const state = BusState(bus);
+    const D = descriptor_type(bus);
+    return struct {
+        const Self = @This();
+        const slot = @backingInt(direction);
+        const prefix = if (direction == .rx) "IN" else "OUT";
+        const suffix = std.fmt.comptimePrint("{d}", .{index});
+        const event_mask = logic.event_mask(bus, direction);
+        const bank = switch (bus) {
+            .ahb => peripherals.AHB_DMA,
+            .axi => peripherals.AXI_DMA,
+            .lp_ahb => peripherals.LP_AHB_DMA,
+        };
+        const bank_prefix = if (bus == .lp_ahb) "AHB_DMA_" else "";
+
+        machine: logic.Machine = .{},
+        descriptors: []D = &.{},
+        expected: usize = 0,
+        budget: Budget = undefined,
+        interrupt: ?microzig.cpu.Interrupt = null,
+        previous_priority: irq.Priority = undefined,
+        selector: ?u4 = null,
+        memory_mode: bool = false,
+        stop_sent: bool = false,
+        stop_polls: u32 = 0,
+        isr_count: u32 = 0,
+
+        fn register_name(comptime name: []const u8) []const u8 {
+            const base = if (bus == .axi and std.mem.eql(u8, name, prefix ++ "_LINK")) prefix ++ "_LINK1" else if (bus == .axi and std.mem.eql(u8, name, prefix ++ "_LINK_ADDR")) prefix ++ "_LINK2" else name;
+            return bank_prefix ++ base ++ "_CH" ++ suffix;
+        }
+
+        fn register(comptime name: []const u8) @TypeOf(&@field(bank, register_name(name))) {
+            return &@field(bank, register_name(name));
+        }
+
+        fn field_name(comptime name: []const u8, comptime field: []const u8) []const u8 {
+            const Word = @TypeOf(register(name).read());
+            const qualified = bank_prefix ++ field;
+            return if (@hasField(Word, qualified)) qualified else qualified ++ suffix;
+        }
+
+        comptime {
+            // IDF soc/esp32s31/register/soc/{ahb_dma,axi_dma,lp_ahb_dma}_reg.h.
+            const Layout = @TypeOf(bank.*);
+            const stride: usize = if (bus == .axi) 0x68 else 0x100;
+            const link_base: usize = if (bus == .axi) (if (direction == .rx) 0x20 else 0x158) else (if (direction == .rx) 0x110 else 0x190);
+            const raw_base: usize = if (bus == .axi) (if (direction == .rx) 0 else 0x138) else (if (direction == .rx) 0 else 0x50);
+            const raw_stride: usize = if (bus == .axi) 0x68 else 0x10;
+            std.debug.assert(@offsetOf(Layout, register_name(prefix ++ "_LINK")) == link_base + @as(usize, index) * stride);
+            std.debug.assert(@offsetOf(Layout, register_name(prefix ++ "_LINK_ADDR")) == link_base + 4 + @as(usize, index) * stride);
+            std.debug.assert(@offsetOf(Layout, register_name(prefix ++ "_INT_RAW")) == raw_base + @as(usize, index) * raw_stride);
+            const Address = @FieldType(@TypeOf(register(prefix ++ "_LINK_ADDR").read()), field_name(prefix ++ "_LINK_ADDR", prefix ++ "LINK_ADDR_CH"));
+            std.debug.assert(@bitSizeOf(Address) == 32);
+        }
+
+        fn set(comptime name: []const u8, comptime field: []const u8, value: anytype) void {
+            register(name).modify_one(field_name(name, field), value);
+        }
+
+        fn owned(self: *Self) Error!void {
+            if (state.channels.owners[index][slot] != @as(*anyopaque, @ptrCast(self))) return error.Unavailable;
+        }
+
+        fn ready(self: *Self) Error!void {
+            const cs = microzig.interrupt.enter_critical_section();
+            defer cs.leave();
+            try self.owned();
+            try self.machine.configure();
+        }
+
+        pub fn claim(self: *Self, interrupt: ?microzig.cpu.Interrupt) Error!void {
+            guard.require_primary();
+            const cs = microzig.interrupt.enter_critical_section();
+            defer cs.leave();
+            if (irq.current_level() != 0) return error.Busy;
+            try state.channels.can_claim(index, direction, self);
+            if (interrupt) |line| {
+                const number = @backingInt(line);
+                if (number == 0 or number == 6) return error.InvalidInterrupt;
+                if (interrupt_owners[number] != null or irq.is_enabled(line)) return error.Busy;
+                for (std.meta.tags(irq.Source)) |interrupt_source| {
+                    if (irq.get_mapped_interrupt(interrupt_source) == line) return error.Busy;
+                }
+            }
+            if (state.channels.count == 0) {
+                try state.clock.claim(switch (bus) {
+                    .ahb => .ahb_dma,
+                    .axi => .axi_dma,
+                    .lp_ahb => .lp_dma,
+                }, .sys);
+                state.clock.reset() catch |err| {
+                    try state.clock.deinit();
+                    return err;
+                };
+                initialize_block(bus);
+            }
+            self.* = .{ .interrupt = interrupt };
+            reset_direction();
+            clear_events();
+            try state.channels.claim(index, direction, self);
+            try self.machine.claim();
+            if (interrupt) |line| {
+                self.previous_priority = irq.get_priority(line);
+                interrupt_owners[@backingInt(line)] = self;
+                irq.disable(line);
+                irq.clear_pending(line);
+                irq.set_type(line, .level);
+                irq.set_priority(line, .lowest);
+                irq.map(source(), line);
+                irq.enable(line);
+            }
+        }
+
+        /// Pure encoding accessor; it does not read ownership or hardware.
+        pub fn source() irq.Source {
+            const base: u8 = switch (bus) {
+                .ahb => if (direction == .rx) 36 else 41,
+                .axi => if (direction == .rx) 48 else 51,
+                .lp_ahb => if (direction == .rx) 164 else 166,
+            };
+            return @fromBackingInt(base + index);
+        }
+
+        fn reset_direction() void {
+            register(prefix ++ "_INT_ENA").write_raw(0);
+            set(prefix ++ "_CONF0", prefix ++ "_RST_CH", @as(u1, 1));
+            set(prefix ++ "_CONF0", prefix ++ "_RST_CH", @as(u1, 0));
+            if (direction == .rx) {
+                register("IN_CONF0").write_raw(0);
+                set("IN_CONF1", "IN_CHECK_OWNER_CH", @as(u1, 1));
+            } else {
+                register("OUT_CONF0").write_raw(0);
+                set("OUT_CONF0", "OUT_AUTO_WRBACK_CH", @as(u1, 1));
+                set("OUT_CONF0", "OUT_EOF_MODE_CH", @as(u1, 1));
+                set("OUT_CONF1", "OUT_CHECK_OWNER_CH", @as(u1, 1));
+            }
+        }
+
+        fn clear_events() void {
+            register(prefix ++ "_INT_CLR").write_raw(event_mask);
+        }
+
+        fn idle() bool {
+            return @field(register(prefix ++ "_LINK").read(), field_name(prefix ++ "_LINK", prefix ++ "LINK_PARK_CH")) != 0;
+        }
+
+        fn record_locked(self: *Self, expired: bool) void {
+            const raw = register(prefix ++ "_INT_RAW").raw & event_mask;
+            self.machine.reconcile(logic.interrupt_snapshot(bus, direction, raw), expired);
+            register(prefix ++ "_INT_CLR").write_raw(raw);
+            if (self.machine.phase == .fault) register(prefix ++ "_INT_ENA").write_raw(0);
+            if (self.machine.phase == .stopping and !self.stop_sent) {
+                register(prefix ++ "_INT_ENA").write_raw(0);
+                set(prefix ++ "_LINK", prefix ++ "LINK_STOP_CH", @as(u1, 1));
+                self.stop_sent = true;
+            }
+        }
+
+        pub fn configure(self: *Self) Error!void {
+            guard.require_primary();
+            const cs = microzig.interrupt.enter_critical_section();
+            defer cs.leave();
+            try self.owned();
+            self.record_locked(false);
+            try self.machine.configure();
+            if (!idle()) return error.Busy;
+            reset_direction();
+            clear_events();
+        }
+
+        /// Bind this direction to one design-supported peripheral trigger.
+        /// Its client owns that peripheral and stops requests before DMA stop;
+        /// it joins DMA quiescence with peripheral idle before returning buffers.
+        pub fn attach(self: *Self, attachment: Attachment) Error!void {
+            guard.require_primary();
+            try self.ready();
+            const selector = try logic.attachment_selector(bus, direction, attachment);
+            const cs = microzig.interrupt.enter_critical_section();
+            defer cs.leave();
+            try self.owned();
+            self.record_locked(false);
+            try self.machine.configure();
+            if (self.memory_mode or !idle()) return error.Busy;
+            try state.routes.attach(self, selector, direction);
+            self.selector = selector;
+        }
+
+        /// The peripheral client enables requests only after this returns.
+        pub fn start(self: *Self, storage: []D, buffer: if (direction == .rx) []u8 else []const u8, timeout_us: u32, poll_limit: u32) Error!u64 {
+            guard.require_primary();
+            try self.ready();
+            if (self.selector == null) return error.Unavailable;
+            const budget = try Budget.init(try tick(), timeout_us, poll_limit, microzig.hal.systimer.ticks_per_us());
+            const count = descriptor_count(buffer.len);
+            _ = try logic.validate(bus, .{ .address = @intFromPtr(storage.ptr), .bytes = count * @sizeOf(D) }, .{ .address = @intFromPtr(buffer.ptr), .bytes = buffer.len }, storage.len);
+            const generation = blk: {
+                const cs = microzig.interrupt.enter_critical_section();
+                defer cs.leave();
+                try self.owned();
+                self.record_locked(false);
+                if (self.selector == null or !idle()) return error.Unavailable;
+                break :blk try self.machine.start();
+            };
+            self.arm(storage[0..count], buffer.ptr, buffer.len, budget);
+            return generation;
+        }
+
+        fn arm(self: *Self, storage: []D, buffer: [*]const u8, bytes: usize, budget: Budget) void {
+            logic.fill(bus, storage, @intCast(@intFromPtr(storage.ptr)), @intCast(@intFromPtr(buffer)), bytes, direction);
+            const cs = microzig.interrupt.enter_critical_section();
+            defer cs.leave();
+            self.descriptors = storage;
+            self.expected = bytes;
+            self.budget = budget;
+            self.stop_sent = false;
+            self.stop_polls = budget.polls;
+            clear_events();
+            if (self.interrupt) |line| irq.clear_pending(line);
+            if (direction == .rx) set("IN_CONF0", "MEM_TRANS_EN_CH", @as(u1, @intFromBool(self.memory_mode)));
+            set(prefix ++ "_PERI_SEL", "PERI_" ++ prefix ++ "_SEL_CH", @as(u6, self.selector.?));
+            register(prefix ++ "_LINK_ADDR").write_raw(@intCast(@intFromPtr(storage.ptr)));
+            asm volatile ("fence iorw, iorw" ::: .{ .memory = true });
+            if (self.interrupt != null) register(prefix ++ "_INT_ENA").write_raw(event_mask);
+            set(prefix ++ "_LINK", prefix ++ "LINK_START_CH", @as(u1, 1));
+        }
+
+        /// ISR records bounded register events only; foreground proves ownership.
+        pub fn interrupt_handler(_: *microzig.cpu.TrapFrame) callconv(.c) void {
+            guard.require_primary();
+            const cs = microzig.interrupt.enter_critical_section();
+            defer cs.leave();
+            const pointer = state.channels.owners[index][slot] orelse {
+                irq.map(source(), null);
+                return;
+            };
+            const self: *Self = @ptrCast(@alignCast(pointer));
+            self.isr_count +|= 1;
+            self.record_locked(false);
+        }
+
+        pub fn interrupts_seen(self: *Self) Error!u32 {
+            guard.require_primary();
+            const cs = microzig.interrupt.enter_critical_section();
+            defer cs.leave();
+            try self.owned();
+            return self.isr_count;
+        }
+
+        fn service(self: *Self) Error!void {
+            {
+                const cs = microzig.interrupt.enter_critical_section();
+                defer cs.leave();
+                try self.owned();
+            }
+            const now = tick() catch {
+                const cs = microzig.interrupt.enter_critical_section();
+                defer cs.leave();
+                try self.owned();
+                self.record_locked(true);
+                self.machine.failed_stop();
+                return;
+            };
+            var phase: Phase = undefined;
+            {
+                const cs = microzig.interrupt.enter_critical_section();
+                defer cs.leave();
+                try self.owned();
+                const active = self.machine.phase == .active or self.machine.phase == .draining;
+                self.record_locked(active and self.budget.expired(now));
+                phase = self.machine.phase;
+            }
+            if (phase != .draining and phase != .stopping) return;
+            if (!idle()) {
+                self.stop_backstop();
+                return;
+            }
+            asm volatile ("fence iorw, iorw" ::: .{ .memory = true });
+            var returned = true;
+            var bytes: usize = 0;
+            var descriptor_error = false;
+            for (self.descriptors) |*descriptor| {
+                const pointer: *volatile D = descriptor;
+                const control = pointer.control;
+                returned = returned and control & logic.owner_bit == 0;
+                descriptor_error = descriptor_error or control & (1 << 28) != 0;
+                bytes += (control >> 12) & 0xfff;
+            }
+            const cs = microzig.interrupt.enter_critical_section();
+            defer cs.leave();
+            self.record_locked(false);
+            self.machine.reconcile(.{ .idle = idle(), .returned = returned, .failed = descriptor_error or (returned and direction == .rx and self.machine.outcome == .success and bytes != self.expected) }, false);
+            if (self.machine.phase == .ready) {
+                if (self.machine.terminal) |*terminal| {
+                    terminal.valid_bytes = if (terminal.outcome == .success) self.expected else null;
+                }
+                register(prefix ++ "_INT_ENA").write_raw(0);
+                clear_events();
+                if (self.interrupt) |line| irq.clear_pending(line);
+            }
+            self.stop_backstop();
+        }
+
+        fn stop_backstop(self: *Self) void {
+            const cs = microzig.interrupt.enter_critical_section();
+            defer cs.leave();
+            if (self.machine.phase != .stopping) return;
+            if (self.stop_polls == 0) self.machine.failed_stop() else self.stop_polls -= 1;
+        }
+
+        pub fn status(self: *Self) Error!Phase {
+            guard.require_primary();
+            try self.service();
+            const cs = microzig.interrupt.enter_critical_section();
+            defer cs.leave();
+            return self.machine.phase;
+        }
+
+        pub fn poll(self: *Self) Error!?Completion {
+            guard.require_primary();
+            try self.service();
+            const cs = microzig.interrupt.enter_critical_section();
+            defer cs.leave();
+            if (self.machine.phase == .fault) return null;
+            const result = self.machine.poll();
+            if (result != null) self.descriptors = &.{};
+            return result;
+        }
+
+        pub fn cancel(self: *Self) Error!void {
+            guard.require_primary();
+            try self.service();
+            const cs = microzig.interrupt.enter_critical_section();
+            defer cs.leave();
+            // EOF may have latched since service's final snapshot. Capture it
+            // before cancellation assigns an outcome, under this same mask.
+            self.record_locked(false);
+            try self.machine.cancel();
+            self.record_locked(false);
+        }
+
+        pub fn stop(self: *Self, timeout_us: u32, poll_limit: u32) Error!void {
+            guard.require_primary();
+            if (irq.current_level() != 0) return error.Busy;
+            {
+                const cs = microzig.interrupt.enter_critical_section();
+                defer cs.leave();
+                try self.owned();
+            }
+            var budget = try Budget.init(tick() catch 0, timeout_us, poll_limit, microzig.hal.systimer.ticks_per_us());
+            try self.cancel();
+            while (true) {
+                try self.service();
+                const phase = blk: {
+                    const cs = microzig.interrupt.enter_critical_section();
+                    defer cs.leave();
+                    break :blk self.machine.phase;
+                };
+                if (phase == .ready) return;
+                if (phase == .fault) return error.Failed;
+                const now = tick() catch budget.start +% budget.ticks;
+                if (budget.expired(now)) {
+                    const cs = microzig.interrupt.enter_critical_section();
+                    defer cs.leave();
+                    self.machine.failed_stop();
+                    return error.Failed;
+                }
+            }
+        }
+
+        pub fn recover(self: *Self) Error!void {
+            guard.require_primary();
+            const cs = microzig.interrupt.enter_critical_section();
+            defer cs.leave();
+            try self.owned();
+            if (state.channels.count != 1) return error.Failed;
+            if (self.machine.phase != .fault and self.machine.phase != .ready) return error.Busy;
+            if (self.machine.phase == .ready and self.machine.terminal != null) return error.Busy;
+            try state.clock.reset();
+            initialize_block(bus);
+            reset_direction();
+            if (!idle()) return error.Failed;
+            clear_events();
+            if (self.interrupt) |line| irq.clear_pending(line);
+            try self.machine.recover(true);
+        }
+
+        pub fn deinit(self: *Self) Error!void {
+            guard.require_primary();
+            const cs = microzig.interrupt.enter_critical_section();
+            defer cs.leave();
+            if (state.channels.owners[index][slot] != @as(*anyopaque, @ptrCast(self))) return;
+            try self.machine.configure();
+            if (!idle()) return error.Busy;
+            try self.machine.deinit();
+            register(prefix ++ "_INT_ENA").write_raw(0);
+            clear_events();
+            if (self.interrupt) |line| {
+                irq.disable(line);
+                irq.map(source(), null);
+                irq.clear_pending(line);
+                irq.set_priority(line, self.previous_priority);
+                interrupt_owners[@backingInt(line)] = null;
+            }
+            state.routes.release(self);
+            try state.channels.release(index, direction, self);
+            if (state.channels.count == 0) try state.clock.deinit();
+        }
+    };
+}
+
+/// Own both directions and a dummy handshake identity for a finite SRAM copy.
+/// A failed stop retains both channels and all buffers until exclusive recovery.
+pub fn Copy(comptime bus: Bus, comptime index: u3) type {
+    const state = BusState(bus);
+    const D = descriptor_type(bus);
+    return struct {
+        const Self = @This();
+        const Tx = Channel(bus, index, .tx);
+        const Rx = Channel(bus, index, .rx);
+        tx: Tx = .{},
+        rx: Rx = .{},
+        completion: logic.Join = .{},
+
+        pub fn claim(self: *Self, tx_interrupt: ?microzig.cpu.Interrupt, rx_interrupt: ?microzig.cpu.Interrupt) Error!void {
+            guard.require_primary();
+            const cs = microzig.interrupt.enter_critical_section();
+            defer cs.leave();
+            const selector = try state.memory_selectors.claim(self, logic.memory_selector_mask(bus));
+            self.tx.claim(tx_interrupt) catch |err| {
+                state.memory_selectors.release(self);
+                return err;
+            };
+            self.rx.claim(rx_interrupt) catch |err| {
+                try self.tx.deinit();
+                state.memory_selectors.release(self);
+                return err;
+            };
+            self.tx.selector = selector;
+            self.rx.selector = selector;
+            self.tx.memory_mode = true;
+            self.rx.memory_mode = true;
+            self.completion = .{};
+        }
+
+        fn owned(self: *Self) Error!void {
+            try self.tx.owned();
+            try self.rx.owned();
+        }
+
+        pub fn configure(self: *Self) Error!void {
+            guard.require_primary();
+            const cs = microzig.interrupt.enter_critical_section();
+            defer cs.leave();
+            try self.owned();
+            if (self.completion.pending()) return error.Busy;
+            try self.tx.machine.configure();
+            try self.rx.machine.configure();
+            try self.tx.configure();
+            try self.rx.configure();
+        }
+
+        pub fn start(self: *Self, destination: []u8, source: []const u8, output: []D, input: []D, timeout_us: u32, poll_limit: u32) Error!u64 {
+            guard.require_primary();
+            {
+                const cs = microzig.interrupt.enter_critical_section();
+                defer cs.leave();
+                try self.owned();
+                if (self.completion.pending()) return error.Busy;
+                try self.tx.machine.configure();
+                try self.rx.machine.configure();
+            }
+            if (destination.len != source.len) return error.InvalidMemory;
+            const budget = try Budget.init(try tick(), timeout_us, poll_limit, microzig.hal.systimer.ticks_per_us());
+            const count = descriptor_count(source.len);
+            const descriptor_bytes = count * @sizeOf(D);
+            _ = try logic.validate(bus, .{ .address = @intFromPtr(output.ptr), .bytes = descriptor_bytes }, .{ .address = @intFromPtr(source.ptr), .bytes = source.len }, output.len);
+            _ = try logic.validate(bus, .{ .address = @intFromPtr(input.ptr), .bytes = descriptor_bytes }, .{ .address = @intFromPtr(destination.ptr), .bytes = destination.len }, input.len);
+            try logic.validate_disjoint(&.{
+                .{ .address = @intFromPtr(source.ptr), .bytes = source.len },
+                .{ .address = @intFromPtr(destination.ptr), .bytes = destination.len },
+                .{ .address = @intFromPtr(output.ptr), .bytes = descriptor_bytes },
+                .{ .address = @intFromPtr(input.ptr), .bytes = descriptor_bytes },
+            });
+            const generation = blk: {
+                const cs = microzig.interrupt.enter_critical_section();
+                defer cs.leave();
+                try self.owned();
+                if (self.completion.pending()) return error.Busy;
+                self.tx.record_locked(false);
+                self.rx.record_locked(false);
+                try self.tx.machine.configure();
+                try self.rx.machine.configure();
+                if (!Tx.idle() or !Rx.idle()) return error.Busy;
+                if (self.tx.machine.generation == std.math.maxInt(u64) or self.rx.machine.generation == std.math.maxInt(u64)) return error.GenerationExhausted;
+                _ = try self.rx.machine.start();
+                break :blk try self.tx.machine.start();
+            };
+            // Arm receive before enabling its source. Descriptor writes occur
+            // outside the mask; neither channel can see its list until arm.
+            self.rx.arm(input[0..count], destination.ptr, destination.len, budget);
+            self.tx.arm(output[0..count], source.ptr, source.len, budget);
+            return generation;
+        }
+
+        pub fn status(self: *Self) Error!Phase {
+            guard.require_primary();
+            const tx = try self.tx.status();
+            const rx = try self.rx.status();
+            if ((tx == .fault or tx == .stopping) and (rx == .active or rx == .draining)) try self.rx.cancel();
+            if ((rx == .fault or rx == .stopping) and (tx == .active or tx == .draining)) try self.tx.cancel();
+            if (tx == .fault or rx == .fault) return .fault;
+            if (tx == .stopping or rx == .stopping) return .stopping;
+            if (tx == .active or rx == .active) return .active;
+            if (tx == .draining or rx == .draining) return .draining;
+            return .ready;
+        }
+
+        pub fn poll(self: *Self) Error!?Completion {
+            guard.require_primary();
+            _ = try self.status();
+            const cs = microzig.interrupt.enter_critical_section();
+            defer cs.leave();
+            const result = try self.completion.take(&self.tx.machine, &self.rx.machine);
+            if (result != null) {
+                self.tx.descriptors = &.{};
+                self.rx.descriptors = &.{};
+            }
+            return result;
+        }
+
+        pub fn stop(self: *Self, timeout_us: u32, poll_limit: u32) Error!void {
+            guard.require_primary();
+            if (irq.current_level() != 0) return error.Busy;
+            {
+                const cs = microzig.interrupt.enter_critical_section();
+                defer cs.leave();
+                try self.owned();
+            }
+            var budget = try Budget.init(tick() catch 0, timeout_us, poll_limit, microzig.hal.systimer.ticks_per_us());
+            self.tx.cancel() catch |err| {
+                if (err != error.Failed) return err;
+            };
+            self.rx.cancel() catch |err| {
+                if (err != error.Failed) return err;
+            };
+            while (true) {
+                const phase = try self.status();
+                if (phase == .ready) return;
+                if (phase == .fault) {
+                    const cs = microzig.interrupt.enter_critical_section();
+                    defer cs.leave();
+                    self.tx.machine.failed_stop();
+                    self.rx.machine.failed_stop();
+                    return error.Failed;
+                }
+                const now = tick() catch budget.start +% budget.ticks;
+                if (budget.expired(now)) {
+                    const cs = microzig.interrupt.enter_critical_section();
+                    defer cs.leave();
+                    self.tx.machine.failed_stop();
+                    self.rx.machine.failed_stop();
+                    return error.Failed;
+                }
+            }
+        }
+
+        pub fn recover(self: *Self) Error!void {
+            guard.require_primary();
+            const cs = microzig.interrupt.enter_critical_section();
+            defer cs.leave();
+            try self.owned();
+            if (state.channels.count != 2) return error.Failed;
+            try self.completion.prepare_for_recovery(&self.tx.machine, &self.rx.machine);
+            try state.clock.reset();
+            initialize_block(bus);
+            Tx.reset_direction();
+            Rx.reset_direction();
+            Tx.clear_events();
+            Rx.clear_events();
+            if (!Tx.idle() or !Rx.idle()) return error.Failed;
+            if (self.tx.interrupt) |line| irq.clear_pending(line);
+            if (self.rx.interrupt) |line| irq.clear_pending(line);
+            inline for (.{ &self.tx.machine, &self.rx.machine }) |machine| {
+                if (machine.phase == .fault) try machine.recover(true);
+            }
+        }
+
+        pub fn deinit(self: *Self) Error!void {
+            guard.require_primary();
+            const cs = microzig.interrupt.enter_critical_section();
+            defer cs.leave();
+            if (state.memory_selectors.contains(self)) {
+                try self.owned();
+                if (self.completion.pending()) return error.Busy;
+                try self.tx.machine.configure();
+                try self.rx.machine.configure();
+                if (!Tx.idle() or !Rx.idle()) return error.Busy;
+                try self.tx.deinit();
+                try self.rx.deinit();
+                state.memory_selectors.release(self);
+                return;
+            }
+        }
+    };
+}
+
+comptime {
+    // Check every channel's generated layout, including channels unused by the
+    // board test. This emits no runtime code and never touches a register.
+    for ([_]Bus{ .ahb, .axi, .lp_ahb }) |bus| {
+        for (0..logic.pair_count(bus)) |index| {
+            _ = @sizeOf(Channel(bus, @intCast(index), .tx));
+            _ = @sizeOf(Channel(bus, @intCast(index), .rx));
+        }
+    }
+}

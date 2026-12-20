@@ -34,7 +34,7 @@ pub const partition_table = if (compatibility.has_clic) clic_unported("partition
 pub const flash = if (compatibility.has_clic) clic_unported("flash") else @import("hal/flash.zig");
 pub const parl_io = if (compatibility.has_clic) clic_unported("parl_io") else if (compatibility.chip == .esp32_c3) void else @import("hal/parl_io.zig");
 pub const dedicated_gpio = if (compatibility.has_clic) clic_unported("dedicated_gpio") else @import("hal/dedicated_gpio.zig");
-pub const gdma = if (compatibility.has_clic) clic_unported("gdma") else @import("hal/gdma.zig");
+pub const gdma = if (compatibility.chip == .esp32_s31) @import("hal/gdma/esp32_s31.zig") else if (compatibility.has_clic) clic_unported("gdma") else @import("hal/gdma.zig");
 pub const gpio = @import("hal/gpio.zig");
 pub const i2s = if (compatibility.has_clic) clic_unported("i2s") else @import("hal/i2s.zig");
 pub const i2c = if (compatibility.has_clic) clic_unported("i2c") else @import("hal/i2c.zig");

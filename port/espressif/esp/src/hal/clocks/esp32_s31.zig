@@ -38,6 +38,7 @@ pub const Config = struct {
         const fields = cfg.encode();
         const cs = microzig.interrupt.enter_critical_section();
         defer cs.leave();
+        if (peripheral_leases != 0) return error.Busy;
         // Avoid overwriting a previous update still in flight.
         if (regs.ROOT_CLK_CTRL0.read().REG_SOC_CLK_UPDATE != 0) return error.ClockUpdateTimeout;
         const source_hz: u32 = switch (self.source) {
@@ -485,4 +486,217 @@ test "S31 shared gate cleanup releases only gates opened by the caller" {
     release_gate(&model, "enabled", acquired);
     try std.testing.expectEqual(0, model.value.enabled);
     try std.testing.expectEqual(2, model.writes);
+}
+
+/// Peripheral clocks hold the current tree rate until their last owner leaves.
+/// IDF v6.1.1 target LL clock/reset bindings are listed in the peripheral design.
+pub const Peripheral = enum {
+    i2c0,
+    i2c1,
+    gpspi2,
+    gpspi3,
+    ledc0,
+    ledc1,
+    rmt,
+    timg0,
+    timg1,
+    ahb_dma,
+    axi_dma,
+    lp_dma,
+    adc,
+    twai0,
+    twai1,
+    i2s0,
+    i2s1,
+    pcnt0,
+    pcnt1,
+    mcpwm0,
+    mcpwm1,
+    mcpwm2,
+    mcpwm3,
+};
+pub const Parent = enum { xtal, sys, apb };
+pub const LeaseError = error{ Busy, Unavailable, ReadbackFailed };
+const peripheral_count = @typeInfo(Peripheral).@"enum".field_names.len;
+const GateState = struct { head: ?*PeripheralLease = null, opened: u32 = 0 };
+var peripheral_states: [peripheral_count]GateState = @splat(.{});
+var peripheral_leases: u16 = 0;
+
+/// Stationary caller-owned storage. Do not move or copy a live lease.
+pub const PeripheralLease = struct {
+    next: ?*PeripheralLease = null,
+    peripheral: Peripheral = .i2c0,
+    rate_hz: u32 = 0,
+
+    pub fn claim(self: *PeripheralLease, peripheral: Peripheral, parent: Parent) (LeaseError || error{ ClockUpdateTimeout, UnsupportedRate })!void {
+        @import("../primary_guard.zig").require_primary();
+        const cs = microzig.interrupt.enter_critical_section();
+        defer cs.leave();
+        if (find_lease(self) != null or peripheral_leases == std.math.maxInt(u16)) return error.Busy;
+        const frequencies = try read_frequencies();
+        const rate = switch (parent) {
+            .xtal => xtal_hz,
+            .sys => frequencies.sys,
+            .apb => frequencies.apb,
+        };
+        return self.claim_locked(peripheral, rate, peripheral_gate(peripheral));
+    }
+
+    fn claim_locked(self: *PeripheralLease, peripheral: Peripheral, rate: u32, binding: hp.ModuleGate) LeaseError!void {
+        if (find_lease(self) != null or peripheral_leases == std.math.maxInt(u16)) return error.Busy;
+        const state = &peripheral_states[@backingInt(peripheral)];
+        const word = shared.VolatileWord{ .ptr = binding.register };
+        if (state.head == null) {
+            state.opened = binding.enable_bits & ~word.read();
+            word.write(word.read() | binding.enable_bits);
+            if (word.read() & (binding.enable_bits | binding.reset_bits) != binding.enable_bits) {
+                word.write(word.read() & ~state.opened);
+                state.opened = 0;
+                return error.ReadbackFailed;
+            }
+        }
+        self.* = .{ .next = state.head, .peripheral = peripheral, .rate_hz = rate };
+        state.head = self;
+        peripheral_leases += 1;
+    }
+
+    /// Reset is distinct from acquiring a gate, and requires exclusive ownership.
+    pub fn reset(self: *PeripheralLease) LeaseError!void {
+        @import("../primary_guard.zig").require_primary();
+        const cs = microzig.interrupt.enter_critical_section();
+        defer cs.leave();
+        const state = find_lease(self) orelse return error.Unavailable;
+        if (state.head != self or self.next != null) return error.Busy;
+        const binding = peripheral_gate(self.peripheral);
+        binding.reset(shared, microzig.interrupt);
+        // Group reset restores FLASHBOOT protection. Disable it before returning.
+        // IDF esp_hal_timg/esp32s31/include/hal/timg_ll.h:35-75.
+        switch (self.peripheral) {
+            .timg0 => shared.disable_main_watchdog(microzig.interrupt, microzig.chip.peripherals.TIMG0, 0x50d83aa1),
+            .timg1 => shared.disable_main_watchdog(microzig.interrupt, microzig.chip.peripherals.TIMG1, 0x50d83aa1),
+            else => {},
+        }
+        if (binding.register.* & binding.reset_bits != 0) return error.ReadbackFailed;
+    }
+
+    pub fn readback(self: *PeripheralLease) LeaseError!bool {
+        @import("../primary_guard.zig").require_primary();
+        const cs = microzig.interrupt.enter_critical_section();
+        defer cs.leave();
+        _ = find_lease(self) orelse return error.Unavailable;
+        const binding = peripheral_gate(self.peripheral);
+        return binding.register.* & (binding.enable_bits | binding.reset_bits) == binding.enable_bits;
+    }
+
+    /// Caller establishes peripheral idle before releasing its gate and rate.
+    pub fn deinit(self: *PeripheralLease) LeaseError!void {
+        @import("../primary_guard.zig").require_primary();
+        const cs = microzig.interrupt.enter_critical_section();
+        defer cs.leave();
+        const state = find_lease(self) orelse return;
+        self.deinit_locked(state, peripheral_gate(self.peripheral));
+    }
+
+    fn deinit_locked(self: *PeripheralLease, state: *GateState, binding: hp.ModuleGate) void {
+        var link = &state.head;
+        while (link.*) |node| {
+            if (node == self) {
+                link.* = node.next;
+                break;
+            }
+            link = &node.next;
+        }
+        if (state.head == null) {
+            binding.register.* &= ~state.opened;
+            state.opened = 0;
+        }
+        peripheral_leases -= 1;
+        self.* = .{};
+    }
+};
+
+fn find_lease(lease: *PeripheralLease) ?*GateState {
+    for (&peripheral_states) |*state| {
+        var node = state.head;
+        while (node) |current| : (node = current.next) {
+            if (current == lease) return state;
+        }
+    }
+    return null;
+}
+
+fn peripheral_binding(reg: anytype, comptime enables: []const []const u8, comptime reset_field: []const u8) hp.ModuleGate {
+    const Word = @TypeOf(reg.read());
+    var bits: u32 = 0;
+    inline for (enables) |field| bits |= @as(u32, 1) << @bitOffsetOf(Word, field);
+    return .{ .register = &reg.raw, .enable_bits = bits, .reset_bits = @as(u32, 1) << @bitOffsetOf(Word, reset_field) };
+}
+
+fn peripheral_gate(peripheral: Peripheral) hp.ModuleGate {
+    const lp = microzig.chip.peripherals.LP_PERICLKRST;
+    return switch (peripheral) {
+        .i2c0 => peripheral_binding(&regs.I2C0_CTRL0, &.{ "REG_I2C0_APB_CLK_EN", "REG_I2C0_CLK_EN" }, "REG_I2C0_RST_EN"),
+        .i2c1 => peripheral_binding(&regs.I2C1_CTRL0, &.{ "REG_I2C1_APB_CLK_EN", "REG_I2C1_CLK_EN" }, "REG_I2C1_RST_EN"),
+        .gpspi2 => peripheral_binding(&regs.GPSPI2_CTRL0, &.{ "REG_GPSPI2_SYS_CLK_EN", "REG_GPSPI2_APB_CLK_EN", "REG_GPSPI2_HS_CLK_EN", "REG_GPSPI2_MST_CLK_EN" }, "REG_GPSPI2_RST_EN"),
+        .gpspi3 => peripheral_binding(&regs.GPSPI3_CTRL0, &.{ "REG_GPSPI3_SYS_CLK_EN", "REG_GPSPI3_APB_CLK_EN", "REG_GPSPI3_HS_CLK_EN", "REG_GPSPI3_MST_CLK_EN" }, "REG_GPSPI3_RST_EN"),
+        .ledc0 => peripheral_binding(&regs.LEDC_CTRL0, &.{ "REG_LEDC0_APB_CLK_EN", "REG_LEDC0_CLK_EN" }, "REG_LEDC0_RST_EN"),
+        .ledc1 => peripheral_binding(&regs.LEDC_CTRL0, &.{ "REG_LEDC1_APB_CLK_EN", "REG_LEDC1_CLK_EN" }, "REG_LEDC1_RST_EN"),
+        .rmt => peripheral_binding(&regs.RMT_CTRL0, &.{ "REG_RMT_SYS_CLK_EN", "REG_RMT_CLK_EN" }, "REG_RMT_RST_EN"),
+        .timg0 => peripheral_binding(&regs.TIMERGRP0_CTRL0, &.{"REG_TIMERGRP0_APB_CLK_EN"}, "REG_TIMERGRP0_RST_EN"),
+        .timg1 => peripheral_binding(&regs.TIMERGRP1_CTRL0, &.{"REG_TIMERGRP1_APB_CLK_EN"}, "REG_TIMERGRP1_RST_EN"),
+        .ahb_dma => peripheral_binding(&regs.AHB_PDMA_CTRL0, &.{"REG_AHB_PDMA_SYS_CLK_EN"}, "REG_AHB_PDMA_RST_EN"),
+        .axi_dma => peripheral_binding(&regs.AXI_PDMA_CTRL0, &.{"REG_AXI_PDMA_SYS_CLK_EN"}, "REG_AXI_PDMA_RST_EN"),
+        .lp_dma => peripheral_binding(&lp.AHB_DMA_CTRL, &.{"LP_AHB_DMA_CLK_EN"}, "LP_AHB_DMA_RST_EN"),
+        .adc => peripheral_binding(&lp.ADC_CTRL, &.{"LP_ADC_CLK_EN"}, "LP_ADC_RST_EN"),
+        .twai0 => peripheral_binding(&regs.TWAI0_CTRL0, &.{ "REG_TWAI0_APB_CLK_EN", "REG_TWAI0_CLK_EN" }, "REG_TWAI0_RST_EN"),
+        .twai1 => peripheral_binding(&regs.TWAI1_CTRL0, &.{ "REG_TWAI1_APB_CLK_EN", "REG_TWAI1_CLK_EN" }, "REG_TWAI1_RST_EN"),
+        .i2s0 => peripheral_binding(&regs.I2S0_CTRL0, &.{"REG_I2S0_APB_CLK_EN"}, "REG_I2S0_APB_RST_EN"),
+        .i2s1 => peripheral_binding(&regs.I2S1_CTRL0, &.{"REG_I2S1_APB_CLK_EN"}, "REG_I2S1_APB_RST_EN"),
+        .pcnt0 => peripheral_binding(&regs.PCNT_CTRL0, &.{"REG_PCNT0_APB_CLK_EN"}, "REG_PCNT0_RST_EN"),
+        .pcnt1 => peripheral_binding(&regs.PCNT_CTRL0, &.{"REG_PCNT1_APB_CLK_EN"}, "REG_PCNT1_RST_EN"),
+        .mcpwm0 => peripheral_binding(&regs.MCPWM0_CTRL0, &.{ "REG_MCPWM0_APB_CLK_EN", "REG_MCPWM0_CLK_EN" }, "REG_MCPWM0_RST_EN"),
+        .mcpwm1 => peripheral_binding(&regs.MCPWM1_CTRL0, &.{ "REG_MCPWM1_APB_CLK_EN", "REG_MCPWM1_CLK_EN" }, "REG_MCPWM1_RST_EN"),
+        .mcpwm2 => peripheral_binding(&regs.MCPWM2_CTRL0, &.{ "REG_MCPWM2_APB_CLK_EN", "REG_MCPWM2_CLK_EN" }, "REG_MCPWM2_RST_EN"),
+        .mcpwm3 => peripheral_binding(&regs.MCPWM3_CTRL0, &.{ "REG_MCPWM3_APB_CLK_EN", "REG_MCPWM3_CLK_EN" }, "REG_MCPWM3_RST_EN"),
+    };
+}
+
+test "S31 gate leases retain inherited bits, siblings and rates" {
+    var word: u32 = 0x80000001;
+    const binding: hp.ModuleGate = .{ .register = &word, .enable_bits = 3, .reset_bits = 4 };
+    var first: PeripheralLease = .{};
+    var second: PeripheralLease = .{};
+    try first.claim_locked(.ledc0, 40_000_000, binding);
+    try std.testing.expectEqual(0x80000003, word);
+    try std.testing.expectError(error.Busy, first.claim_locked(.ledc1, 40_000_000, binding));
+    try second.claim_locked(.ledc0, 40_000_000, binding);
+    try std.testing.expectEqual(2, peripheral_leases);
+    first.deinit_locked(find_lease(&first).?, binding);
+    try std.testing.expect(find_lease(&first) == null);
+    try std.testing.expect(find_lease(&second) != null);
+    try std.testing.expectEqual(0x80000003, word);
+    second.deinit_locked(find_lease(&second).?, binding);
+    try std.testing.expectEqual(0x80000001, word);
+    try std.testing.expectEqual(0, peripheral_leases);
+    try std.testing.expect(find_lease(&second) == null);
+}
+
+test "S31 shared clock word preserves independently leased groups" {
+    var word: u32 = 0x80000000;
+    const first_gate: hp.ModuleGate = .{ .register = &word, .enable_bits = 3, .reset_bits = 4 };
+    const second_gate: hp.ModuleGate = .{ .register = &word, .enable_bits = 0x30, .reset_bits = 0x40 };
+    var first: PeripheralLease = .{};
+    var second: PeripheralLease = .{};
+    try first.claim_locked(.ledc0, xtal_hz, first_gate);
+    try second.claim_locked(.ledc1, xtal_hz, second_gate);
+    try std.testing.expectEqual(0x80000033, word);
+    first.deinit_locked(find_lease(&first).?, first_gate);
+    try std.testing.expectEqual(0x80000030, word);
+    second.deinit_locked(find_lease(&second).?, second_gate);
+    try std.testing.expectEqual(0x80000000, word);
+    word = 4;
+    try std.testing.expectError(error.ReadbackFailed, first.claim_locked(.ledc0, xtal_hz, first_gate));
+    try std.testing.expectEqual(4, word);
+    try std.testing.expectEqual(0, peripheral_leases);
+    try std.testing.expect(find_lease(&first) == null);
 }

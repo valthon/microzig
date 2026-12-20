@@ -10,6 +10,8 @@ const MicroBuild = microzig.MicroBuild(.{
 
 pub fn build(b: *std.Build) void {
     const optimize = b.standardOptimizeOption(.{});
+    const s31_dma_guard_fault = b.option(bool, "s31_dma_guard_fault", "Run the terminal core-1 DMA handle misuse scenario") orelse false;
+    const s31_peripheral_guard_fault = b.option(bool, "s31_peripheral_guard_fault", "Run the terminal core-1 peripheral lease misuse scenario") orelse false;
     const s31_rtos_fault = b.option(bool, "s31_rtos_fault", "Run the terminal core-1 RTOS misuse scenario") orelse false;
     const s31_startup = b.option(enum { normal, withheld_ack, delayed_acceptance, fault_before_acceptance, preempted_launch }, "s31_startup", "Select the S31 startup qualification scenario") orelse .normal;
     const sleep_report = b.option(enum { oled, beacon }, "sleep_report", "C3 sleep reporter on GPIO5/6 (default oled)") orelse .oled;
@@ -1608,6 +1610,8 @@ pub fn build(b: *std.Build) void {
             if (std.mem.eql(u8, example.file, "src/selftest_s31.zig")) {
                 const options = b.addOptions();
                 options.addOption(bool, "rtos_fault", s31_rtos_fault);
+                options.addOption(bool, "peripheral_guard_fault", s31_peripheral_guard_fault);
+                options.addOption(bool, "dma_guard_fault", s31_dma_guard_fault);
                 options.addOption(@TypeOf(s31_startup), "startup", s31_startup);
                 fw.exe.root_module.addOptions("s31_options", options);
             }
