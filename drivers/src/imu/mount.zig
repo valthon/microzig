@@ -38,6 +38,15 @@ pub const Mount = enum(u8) {
         .{ 3, 2, -1 }, .{ -3, 2, 1 },  .{ 3, -2, 1 },  .{ -3, -2, -1 },
     };
 
+    /// Apply first, then the second rotation. Compose axes before saturating counts.
+    pub fn compose(first: Mount, then: Mount) Mount {
+        const combined = then.apply(i8, axes[@backingInt(first)]);
+        for (axes, 0..) |candidate, i| {
+            if (std.mem.eql(i8, &combined, &candidate)) return @fromBackingInt(@intCast(i));
+        }
+        unreachable; // Proper rotations are closed under composition.
+    }
+
     /// Signed integer outputs saturate if the negated count is unrepresentable.
     pub fn apply(self: Mount, comptime T: type, vector: [3]T) [3]T {
         var result: [3]T = undefined;
@@ -67,4 +76,13 @@ test "Mount enumerates each proper rotation once" {
             try std.testing.expect(!std.mem.eql(i8, &Mount.axes[@backingInt(other)], &Mount.axes[index]));
     }
     try std.testing.expectEqualDeep([3]f32{ 2, -3, -4 }, Mount.nx_z_y.apply(f32, .{ -2, -4, -3 }));
+}
+
+test "Mount composition agrees with sequential rotations for all 576 pairs" {
+    for (std.enums.values(Mount)) |first| {
+        for (std.enums.values(Mount)) |then| {
+            const v = [3]i32{ 3, -7, 11 };
+            try std.testing.expectEqual(then.apply(i32, first.apply(i32, v)), first.compose(then).apply(i32, v));
+        }
+    }
 }

@@ -1,5 +1,6 @@
 //! Foreground inertial sampling and FIFO service. Only pending and interrupt are ISR-safe.
 const IMU = @This();
+const Mount = @import("../imu/mount.zig").Mount;
 
 ptr: *anyopaque,
 vtable: *const VTable,
@@ -11,9 +12,18 @@ pub const Capabilities = struct {
     fifo_frames: u16, // frames the FIFO holds in the stream layout; 0 = none
     max_batch_frames: u16, // largest batch `configure` accepts: half the FIFO,
     // or less if the driver's decode buffer is smaller
-    chip_timestamp: bool, // frames carry the chip's own sample clock
-    interrupt: bool, // a watermark or event interrupt pin is wired
+    chip_timestamp: bool, // true: chip timestamps; false: time from the frame count
+    interrupt: bool, // wired pin notifies at least once per batch and for enabled events
     events: EventSet, // embedded motion functions offered
+    bandwidth_select: bool = false,
+    mag: ?MagCapabilities = null,
+};
+
+pub const MagCapabilities = struct {
+    rates_mhz: []const u32,
+    ngauss_per_lsb: u32,
+    to_chip: Mount,
+    streamed: bool,
 };
 
 pub const EventSet = packed struct(u8) {
@@ -32,6 +42,8 @@ pub const Config = struct {
     accel_range_g: ?u16, // null = accelerometer off
     gyro_range_dps: ?u16, // null = gyroscope off
     batch_frames: u16, // watermark: 1 ..= max_batch_frames; 0 = no streaming
+    bandwidth_mhz: ?u32 = null, // requested filter ceiling; null = chip policy
+    mag_rate_mhz: ?u32 = null, // null = magnetometer off
 };
 
 pub const Applied = struct { // what the chip is actually doing
@@ -41,7 +53,11 @@ pub const Applied = struct { // what the chip is actually doing
     batch_frames: u16,
     accel_ng_per_lsb: u32, // nano-g per count
     gyro_ndps_per_lsb: u32, // nano-degrees per second per count
-    service_deadline_us: ?u32, // streaming: latest service after a watermark edge
+    service_deadline_us: ?u32, // streaming: latest service after batch_frames arrive
+    accel_bandwidth_mhz: ?u32 = null,
+    gyro_bandwidth_mhz: ?u32 = null,
+    mag_rate_mhz: ?u32 = null,
+    mag_ngauss_per_lsb: u32 = 0,
 };
 
 pub const EventConfig = struct { // physical units; the driver encodes per range and rate
@@ -63,7 +79,7 @@ pub const Face = enum { x_up, x_down, y_up, y_down, z_up, z_down }; // chip axes
 pub const MotionEvent = union(enum) {
     tap: struct { axis: Axis, negative: bool, double: bool },
     free_fall,
-    wake_up: struct { axes: [3]bool },
+    wake_up: struct { axes: ?[3]bool },
     orientation: struct { face: Face },
     tilt,
     step,
@@ -75,8 +91,25 @@ pub const Frame = struct {
     // streamed, at the read for `read_frame`
     accel: [3]i32, // raw counts, chip axes
     gyro: [3]i32,
-    flags: packed struct(u8) { accel: bool, gyro: bool, gap_before: bool, _: u5 = 0 },
+    mag: [3]i32 = @splat(0), // latest held sample in magnetometer axes
+    flags: packed struct(u8) {
+        accel: bool,
+        gyro: bool,
+        gap_before: bool,
+        mag: bool = false, // holds a sample taken since start
+        mag_new: bool = false, // first frame carrying this sample
+        mag_overflow: bool = false, // sample saturated; counts are not a field measurement
+        mag_gap: bool = false, // skipped or lost magnetometer sample before this one
+        _: u1 = 0,
+    },
 };
+
+// The phase-3 consumer buffer budget assumes this layout on host and Cortex-M4.
+comptime {
+    const arch = @import("builtin").target.cpu.arch;
+    if ((arch == .x86_64 or arch == .thumb) and @sizeOf(Frame) != 48)
+        @compileError("IMU Frame exceeds its documented 48-byte buffer budget");
+}
 
 pub const Serviced = struct {
     frames: usize, // frames returned even when a later operation defers an error
@@ -85,8 +118,8 @@ pub const Serviced = struct {
     // null when any loss is unresolved, including after the last returned frame
     dropped_events: u16, // repeats of a queued event that found its slot full
     more: bool, // service again before waiting, including for a deferred error
-    drained: bool, // the FIFO held less than one frame at the end of
-    // this call, and no frame waits for a time anchor
+    drained: bool, // every whole frame the last FIFO level read showed was returned,
+    // and none waits for an anchor, output space or a corroborating neighbour
     lost_since_last: bool, // this call reports a loss of stream data
     // Settling samples are excluded. A later frame may carry `gap_before`.
 };
@@ -253,6 +286,14 @@ pub fn gyro_rad_s(frame: Frame, applied: Applied) [3]f32 {
     return scale(frame.gyro, applied.gyro_ndps_per_lsb, @import("std").math.pi / 180e9);
 }
 
+pub fn mag_gauss(frame: Frame, applied: Applied) [3]f32 {
+    return scale(frame.mag, applied.mag_ngauss_per_lsb, 1e-9);
+}
+
+pub fn mag_ut(frame: Frame, applied: Applied) [3]f32 {
+    return scale(frame.mag, applied.mag_ngauss_per_lsb, 1e-7);
+}
+
 fn scale(raw: [3]i32, nano_per_lsb: u32, unit: f32) [3]f32 {
     const factor = @as(f32, @floatFromInt(nano_per_lsb)) * unit;
     var values: [3]f32 = undefined;
@@ -262,6 +303,7 @@ fn scale(raw: [3]i32, nano_per_lsb: u32, unit: f32) [3]f32 {
 
 /// A scriptable foreground device for consumer tests. Samples and events are borrowed.
 pub const TestDevice = struct {
+    mag_capabilities: ?MagCapabilities = null,
     frames: []const Frame = &.{},
     events: []const MotionEvent = &.{},
     temperature: i32 = 25_000,
@@ -274,8 +316,9 @@ pub const TestDevice = struct {
         return bind(TestDevice, self);
     }
 
-    pub fn capabilities(_: *TestDevice) Capabilities {
+    pub fn capabilities(self: *TestDevice) Capabilities {
         return .{
+            .mag = self.mag_capabilities,
             .accel_ranges_g = &.{2},
             .gyro_ranges_dps = &.{250},
             .rates_mhz = &.{104_000},
@@ -305,7 +348,17 @@ pub const TestDevice = struct {
             (cfg.accel_range_g == null and cfg.gyro_range_dps == null) or
             (cfg.accel_range_g orelse 2) != 2 or (cfg.gyro_range_dps orelse 250) != 250)
             return error.InvalidConfig;
+        if (cfg.bandwidth_mhz != null) return error.InvalidConfig;
+        const mag_rate: ?u32 = if (cfg.mag_rate_mhz) |requested| blk: {
+            const mag = self.mag_capabilities orelse return error.InvalidConfig;
+            for (mag.rates_mhz) |rate| {
+                if (rate >= requested and rate <= 104_000) break :blk rate;
+            }
+            return error.InvalidConfig;
+        } else null;
         const applied: Applied = .{
+            .mag_rate_mhz = mag_rate,
+            .mag_ngauss_per_lsb = if (mag_rate != null) self.mag_capabilities.?.ngauss_per_lsb else 0,
             .rate_mhz = 104_000,
             .accel_range_g = cfg.accel_range_g,
             .gyro_range_dps = cfg.gyro_range_dps,
@@ -496,4 +549,24 @@ test "closure counts each owned frame exactly once at every batch position" {
     }
     const cleared = abandoned_frames(0, 0, false, false);
     try testing.expectEqual(0, cleared.dropped + cleared.unconfirmed);
+}
+
+test "magnetometer capability admission, scripted frames and physical scaling" {
+    const testing = @import("std").testing;
+    const frame: Frame = .{ .timestamp_us = 1, .accel = @splat(0), .gyro = @splat(0), .mag = .{ 100, -200, 0 }, .flags = .{ .accel = true, .gyro = true, .gap_before = false, .mag = true, .mag_new = true } };
+    var device: TestDevice = .{ .frames = &.{frame} };
+    const handle = device.imu();
+    try handle.init();
+    const cfg: Config = .{ .rate_mhz = 104_000, .accel_range_g = 2, .gyro_range_dps = 250, .batch_frames = 1, .mag_rate_mhz = 19_000 };
+    try testing.expectError(error.InvalidConfig, handle.configure(cfg));
+    device.mag_capabilities = .{ .rates_mhz = &.{ 10_000, 20_000, 100_000 }, .ngauss_per_lsb = 1_500_000, .to_chip = .x_ny_nz, .streamed = true };
+    const applied = try handle.configure(cfg);
+    try testing.expectEqual(@as(?u32, 20_000), applied.mag_rate_mhz);
+    try testing.expectApproxEqAbs(@as(f32, 0.15), mag_gauss(frame, applied)[0], 0.00001);
+    try testing.expectApproxEqAbs(@as(f32, -30), mag_ut(frame, applied)[1], 0.00001);
+    try handle.start(.{ .stream = true });
+    var out: [1]Frame = undefined;
+    try testing.expectEqual(@as(usize, 1), (try handle.service(&out)).frames);
+    try testing.expectEqualDeep(frame, out[0]);
+    try testing.expectEqual(@as(usize, 48), @sizeOf(Frame));
 }

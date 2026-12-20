@@ -48,8 +48,12 @@ pub fn build(b: *std.Build) void {
     }) });
     test_step.dependOn(&b.addRunArtifact(coex_checks).step);
 
+    // Keep the interface and its shared IMU types inside one test module root.
+    const imu_test_sources = b.addWriteFiles();
+    _ = imu_test_sources.addCopyDirectory(b.path("../../../drivers/src/base"), "base", .{});
+    _ = imu_test_sources.addCopyDirectory(b.path("../../../drivers/src/imu"), "imu", .{});
     const imu_tests = b.addTest(.{ .root_module = b.createModule(.{
-        .root_source_file = b.path("../../../drivers/src/base/IMU.zig"),
+        .root_source_file = imu_test_sources.add("imu-tests.zig", "test { _ = @import(\"base/IMU.zig\"); }"),
         .target = b.graph.host,
     }) });
     test_step.dependOn(&b.addRunArtifact(imu_tests).step);
