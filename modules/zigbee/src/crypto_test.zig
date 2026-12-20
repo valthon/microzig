@@ -55,7 +55,7 @@ extern fn microzig_zigbee_test_fatal() noreturn;
 
 var fatal_reason: ?@import("radio.zig").FatalReason = null;
 
-fn intercept(reason: @import("radio.zig").FatalReason) noreturn {
+fn intercept(reason: @import("radio.zig").FatalReason, _: @import("radio.zig").FaultKinds) noreturn {
     fatal_reason = reason;
     microzig_zigbee_test_fatal();
 }
@@ -85,8 +85,10 @@ test "a failed entropy draw through PSA is fatal" {
     defer owner.active.store(null, .release);
     // Initializing PSA twice is supported. The vectors also exercise init.
     try std.testing.expectEqual(@as(c_int, 0), microzig_zigbee_check_vectors());
+    fake.queue(.{ .fault = .{ .reason = .clock_stalled } });
     fatal_reason = null;
     try std.testing.expectEqual(@as(c_int, 1), microzig_zigbee_test_catch_fatal(draw_random));
     try std.testing.expectEqual(.entropy, fatal_reason.?);
+    try std.testing.expectEqual(@as(u32, 1), state.radio.fault_counts.get(.clock_stalled));
     try std.testing.expectEqual(.disabled, fake.phase);
 }

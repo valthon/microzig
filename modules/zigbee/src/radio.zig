@@ -3,9 +3,26 @@ const builtin = @import("builtin");
 const c = @import("c");
 const Frame = @import("abi.zig").Frame;
 pub const Radio = @import("drivers").base.IEEE802154_Radio;
+pub const FaultCounts = std.EnumArray(Radio.FaultReason, u32);
+
+pub const FaultKinds = struct {
+    counts: FaultCounts = .initFill(0),
+
+    pub fn format(self: FaultKinds, writer: *std.Io.Writer) std.Io.Writer.Error!void {
+        try writer.writeAll("fault_kinds=");
+        var separator: []const u8 = "";
+        for (std.enums.values(Radio.FaultReason)) |reason| {
+            const count = self.counts.get(reason);
+            if (count == 0) continue;
+            try writer.print("{s}{s}:{d}", .{ separator, @tagName(reason), count });
+            separator = ",";
+        }
+        if (separator.len == 0) try writer.writeAll("none");
+    }
+};
 
 pub const FatalReason = enum { radio, store, entropy, assertion, abort, core };
-pub const Fatal = *const fn (FatalReason) noreturn;
+pub const Fatal = *const fn (FatalReason, FaultKinds) noreturn;
 
 pub const Adapter = struct {
     radio: Radio,
@@ -18,6 +35,7 @@ pub const Adapter = struct {
     draining: bool = false,
     recovering: bool = false,
     faults: u32 = 0,
+    fault_counts: FaultCounts = .initFill(0),
     core_rx_when_idle: bool = false,
     owed: Owed = .none,
     stage: Stage = .{},
@@ -62,8 +80,19 @@ pub const Adapter = struct {
     }
 
     pub fn fail(self: *Adapter, reason: FatalReason) noreturn {
-        self.radio.disable() catch |err| std.log.err("disabling Zigbee radio after fatal error: {s}", .{@errorName(err)});
-        self.fatal(reason);
+        self.fatal(reason, self.prepare_fatal());
+    }
+
+    pub fn panic(self: *Adapter, comptime message: []const u8, args: anytype) noreturn {
+        std.debug.panic(message ++ " {f}", args ++ .{self.prepare_fatal()});
+    }
+
+    /// Stop delivering events to the SDK and report faults before terminating.
+    pub fn prepare_fatal(self: *Adapter) FaultKinds {
+        self.drain_faults();
+        self.disable_and_drain() catch |err|
+            std.log.err("disabling Zigbee radio after fatal error: {s}", .{@errorName(err)});
+        return .{ .counts = self.fault_counts };
     }
 
     pub fn enable(self: *Adapter) void {
@@ -86,16 +115,36 @@ pub const Adapter = struct {
     }
 
     pub fn disable(self: *Adapter) void {
-        if (self.phase == .disabled) return;
+        if (self.phase == .disabled) {
+            self.drain_faults();
+            return;
+        }
         self.phase = .disabled;
         self.owed = .none;
         self.unapplied = null;
         self.retry_at = null;
         self.recovering = false;
-        self.radio.disable() catch self.fail(.radio);
+        self.disable_and_drain() catch self.fail(.radio);
+    }
+
+    fn disable_and_drain(self: *Adapter) Radio.Error!void {
+        defer self.drain_faults();
+        try self.radio.disable();
+    }
+
+    fn drain_faults(self: *Adapter) void {
         while (self.radio.poll()) |event| {
-            if (event == .fault) self.faults +|= event.fault.count;
+            if (event == .fault) self.record_fault(event.fault);
         }
+    }
+
+    fn record_fault(self: *Adapter, fault: Radio.Fault) void {
+        self.faults +|= fault.count;
+        const count = self.fault_counts.getPtr(fault.reason);
+        const previous = count.*;
+        count.* +|= fault.count;
+        if (count.* != previous)
+            std.log.warn("Zigbee radio fault kind={s} count={d}", .{ @tagName(fault.reason), count.* });
     }
 
     pub fn sleep(self: *Adapter) void {
@@ -282,7 +331,7 @@ pub const Adapter = struct {
 
     fn dispatch_event(self: *Adapter, ev: Radio.Event) void {
         if (ev == .fault) {
-            self.faults +|= ev.fault.count;
+            self.record_fault(ev.fault);
             self.recovering = self.phase != .disabled;
             return;
         }
@@ -298,15 +347,15 @@ pub const Adapter = struct {
                 c.ezb_plat_radio_receive_done(null, c.EZB_ERR_NO_MEM);
             },
             .tx_started => |started| {
-                if (self.phase != .tx and self.owed != .tx) return unexpected_event();
+                if (self.phase != .tx and self.owed != .tx) return self.unexpected_event();
                 self.notify_tx_started(started.timestamp_us orelse 0);
             },
             .tx_done => |result| {
-                if (self.phase != .tx and self.owed != .tx) return unexpected_event();
+                if (self.phase != .tx and self.owed != .tx) return self.unexpected_event();
                 self.tx_done(result, self.phase == .tx);
             },
             .energy_scan_done => |peak| {
-                if (self.phase != .scan and self.owed != .scan) return unexpected_event();
+                if (self.phase != .scan and self.owed != .scan) return self.unexpected_event();
                 self.scan_peak = @max(self.scan_peak, peak);
                 if (self.scan_remaining_us == 0) {
                     self.scan_done(self.scan_peak, self.phase == .scan);
@@ -317,16 +366,16 @@ pub const Adapter = struct {
                 }
             },
             .energy_scan_failed => {
-                if (self.phase != .scan and self.owed != .scan) return unexpected_event();
+                if (self.phase != .scan and self.owed != .scan) return self.unexpected_event();
                 self.scan_done(c.EZB_RADIO_RSSI_INVALID, self.phase == .scan);
             },
-            else => unexpected_event(),
+            else => self.unexpected_event(),
         }
     }
 
-    fn unexpected_event() void {
+    fn unexpected_event(self: *Adapter) void {
         if (builtin.mode == .debug or builtin.mode == .safe)
-            @panic("radio event has no matching Zigbee operation");
+            self.panic("radio event has no matching Zigbee operation", .{});
     }
 
     fn notify_tx_started(self: *Adapter, timestamp: u64) void {

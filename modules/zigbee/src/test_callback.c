@@ -10,7 +10,8 @@
 #include <unistd.h>
 
 /* Capture an expected Zig panic without aborting the test runner. */
-int microzig_zigbee_test_expect_abort(void (*func)(void *), void *context, const char *message)
+int microzig_zigbee_test_expect_abort(void (*func)(void *), void *context,
+                                    const char *message, const char *before)
 {
     int output[2];
     if (pipe(output) != 0) return -1;
@@ -26,10 +27,18 @@ int microzig_zigbee_test_expect_abort(void (*func)(void *), void *context, const
     close(output[1]);
     FILE *stderr_stream = child < 0 ? NULL : fdopen(output[0], "r");
     int matched = 0;
+    int ready = before == NULL;
     if (stderr_stream) {
         char line[512];
-        while (fgets(line, sizeof(line), stderr_stream))
-            if (strstr(line, message)) matched = 1;
+        while (fgets(line, sizeof(line), stderr_stream)) {
+            if (strstr(line, message)) {
+                matched = ready;
+                break;
+            }
+            if (before && strstr(line, before)) ready = 1;
+        }
+        /* Drain the stack trace so the child can exit with SIGABRT. */
+        while (fgets(line, sizeof(line), stderr_stream)) {}
         fclose(stderr_stream);
     } else {
         close(output[0]);

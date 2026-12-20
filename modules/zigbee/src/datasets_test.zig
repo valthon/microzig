@@ -241,7 +241,7 @@ extern fn ezb_plat_datasets_set(u16, [*]const u8, u16) c_int;
 
 var fail_reason: ?radio.FatalReason = null;
 
-fn intercept(reason: radio.FatalReason) noreturn {
+fn intercept(reason: radio.FatalReason, _: radio.FaultKinds) noreturn {
     fail_reason = reason;
     microzig_zigbee_test_fatal();
 }
@@ -273,9 +273,11 @@ test "failure to store a frame reservation disables the radio before the fatal c
     defer owner.active.store(null, .release);
 
     flash.arm(0, .backend, 0);
+    fake.queue(.{ .fault = .{ .reason = .radio_timeout } });
     fail_reason = null;
     try std.testing.expectEqual(@as(c_int, 1), microzig_zigbee_test_catch_fatal(reserve_counter));
     try std.testing.expectEqual(.store, fail_reason.?);
+    try std.testing.expectEqual(@as(u32, 1), state.radio.fault_counts.get(.radio_timeout));
     try std.testing.expectEqual(.disabled, fake.phase);
     try std.testing.expectEqual(@as(usize, 0), fake.tx_len);
 }

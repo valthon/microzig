@@ -9,6 +9,7 @@ pub fn build(b: *std.Build) void {
     const optimize = b.standardOptimizeOption(.{});
     const role = b.option(Role, "role", "Zigbee device role") orelse .zczr;
     const chip = b.option(Chip, "chip", "ESP Zigbee archive target");
+    const platform_printf = b.option(bool, "platform_printf", "Use the platform's printf family") orelse false;
 
     // Request both lazy dependencies on the same build graph pass.
     const sdk_result = b.dependencyLazy("sdk", .{});
@@ -31,7 +32,24 @@ pub fn build(b: *std.Build) void {
         });
         setup(b, module, sdk, tls, driver_module, true);
         module.addIncludePath(foundation.path("include"));
-        module.linkLibrary(foundation.artifact("foundation"));
+        const libc = foundation.artifact("foundation");
+        if (platform_printf) {
+            // The ESP radio archive supplies the formatters. Keep Foundation's
+            // Zig libc routines without its separate printf.c object.
+            const core_libc = b.addLibrary(.{
+                .name = "zigbee-foundation",
+                .root_module = b.createModule(.{
+                    .root_source_file = libc.root_module.root_source_file.?,
+                    .target = target,
+                    .optimize = optimize,
+                    .single_threaded = true,
+                    .imports = &.{.{ .name = "h", .module = libc.root_module.import_table.get("h").? }},
+                }),
+            });
+            module.linkLibrary(core_libc);
+        } else {
+            module.linkLibrary(libc);
+        }
         module.linkLibrary(foundation.artifact("foundation-newlib"));
         module.addObjectFile(sdk.path(b.fmt(sdk_component ++ "/lib/{s}/libesp-zigbee-core.{s}.release.a", .{ @tagName(selected), @tagName(role) })));
         module.addCSourceFiles(.{ .files = &.{ "src/abi.c", "src/platform.c", "src/crypto_core_test.c" }, .flags = &.{"-ffreestanding"} });

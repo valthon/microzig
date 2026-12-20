@@ -8,6 +8,8 @@ const Alarms = @import("alarm.zig").Alarms;
 pub const c = @import("c");
 pub const datasets = @import("datasets.zig");
 pub const FatalReason = radio.FatalReason;
+pub const FaultCounts = radio.FaultCounts;
+pub const FaultKinds = radio.FaultKinds;
 pub const Aes = crypto.Aes;
 pub const Entropy = crypto.Entropy;
 
@@ -17,6 +19,19 @@ comptime {
 
 pub const Config = struct {
     Datasets: type,
+};
+
+const Status = struct {
+    radio_faults: u32,
+    heap_peak_bytes: usize,
+    heap_failures: usize,
+    fault_kinds: FaultKinds,
+
+    pub fn format(self: Status, writer: *std.Io.Writer) std.Io.Writer.Error!void {
+        try writer.print("Zigbee radio_faults={d} heap_peak_bytes={d} heap_failures={d} {f}", .{
+            self.radio_faults, self.heap_peak_bytes, self.heap_failures, self.fault_kinds,
+        });
+    }
 };
 
 pub fn Node(comptime config: Config) type {
@@ -68,6 +83,7 @@ pub fn Node(comptime config: Config) type {
             if (owner.active.load(.acquire) != &self.owner_state or
                 self.owner_state.processing or self.owner_state.radio.phase != .disabled) return error.Busy;
             c.ezb_core_deinit();
+            self.owner_state.radio.disable();
             self.owner_state.radio.radio.set_notify(null);
             owner.active.store(null, .release);
             self.store.deinit();
@@ -107,6 +123,25 @@ pub fn Node(comptime config: Config) type {
 
         pub fn radio_faults(self: *const Self) u32 {
             return self.owner_state.radio.faults;
+        }
+
+        /// Foreground snapshot of the cumulative counts by reported radio fault reason.
+        pub fn radio_fault_counts(self: *const Self) FaultCounts {
+            return self.owner_state.radio.fault_counts;
+        }
+
+        pub fn status(self: *const Self) Status {
+            return .{
+                .radio_faults = self.radio_faults(),
+                .heap_peak_bytes = self.heap_peak(),
+                .heap_failures = self.heap_failures(),
+                .fault_kinds = .{ .counts = self.radio_fault_counts() },
+            };
+        }
+
+        /// Terminate an initialized node from the foreground, reporting pending radio faults first.
+        pub fn panic(self: *Self, comptime format: []const u8, args: anytype) noreturn {
+            self.owner_state.radio.panic(format, args);
         }
     };
 }

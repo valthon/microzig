@@ -15,6 +15,10 @@ pub const Fake = struct {
     rx_calls: usize = 0,
     receive_error: ?Radio.Error = null,
     rx_idle_error: ?Radio.Error = null,
+    enable_error: ?Radio.Error = null,
+    disable_error: ?Radio.Error = null,
+    disable_fault: ?Radio.Fault = null,
+    tx_power_error: ?Radio.Error = null,
     tx_error: ?Radio.Error = null,
     scan_error: ?Radio.Error = null,
     scan_calls: usize = 0,
@@ -51,11 +55,20 @@ pub const Fake = struct {
     }
 
     fn enable(ptr: *anyopaque) Radio.Error!void {
-        get(ptr).phase = .sleep;
+        const self = get(ptr);
+        if (self.enable_error) |err| return err;
+        self.phase = .sleep;
     }
 
     fn disable(ptr: *anyopaque) Radio.Error!void {
-        get(ptr).phase = .disabled;
+        const self = get(ptr);
+        if (self.disable_fault) |fault| {
+            self.disable_fault = null;
+            self.queue(.{ .fault = fault });
+            return error.HardwareFault;
+        }
+        if (self.disable_error) |err| return err;
+        self.phase = .disabled;
     }
 
     fn receive(ptr: *anyopaque, channel: u8) Radio.Error!void {
@@ -163,7 +176,9 @@ pub const Fake = struct {
         }.call,
         .set_tx_power = struct {
             fn call(ptr: *anyopaque, power: i8) Radio.Error!void {
-                get(ptr).power = power;
+                const self = get(ptr);
+                if (self.tx_power_error) |err| return err;
+                self.power = power;
             }
         }.call,
         .get_tx_power = signal,
@@ -263,8 +278,8 @@ export fn ezb_plat_radio_energy_detect_done(peak: i8) void {
     record(.{ .scan = peak });
 }
 
-pub fn fatal(reason: @import("radio.zig").FatalReason) noreturn {
-    std.debug.panic("unexpected Zigbee fatal: {s}", .{@tagName(reason)});
+pub fn fatal(reason: @import("radio.zig").FatalReason, faults: @import("radio.zig").FaultKinds) noreturn {
+    std.debug.panic("unexpected Zigbee fatal: {s} {f}", .{ @tagName(reason), faults });
 }
 
 fn fixture(adapter: *Adapter, fake: *Fake) !void {
@@ -352,10 +367,83 @@ test "owed scan terminals in sleep and receive leave the phase and channel reque
     }
 }
 
-extern fn microzig_zigbee_test_expect_abort(*const fn (*Adapter) callconv(.c) void, *Adapter, [*:0]const u8) c_int;
+pub extern fn microzig_zigbee_test_expect_abort(*const fn (*anyopaque) callconv(.c) void, *anyopaque, [*:0]const u8, ?[*:0]const u8) c_int;
 
-fn process_impossible_event(adapter: *Adapter) callconv(.c) void {
+fn process_in_child(context: *anyopaque) callconv(.c) void {
+    const adapter: *Adapter = @ptrCast(@alignCast(context));
     adapter.process();
+}
+
+fn disable_in_child(context: *anyopaque) callconv(.c) void {
+    const adapter: *Adapter = @ptrCast(@alignCast(context));
+    adapter.disable();
+}
+
+test "failed recovery re-enable reports the fault before fatal" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var fake: Fake = .{};
+    var adapter: Adapter = undefined;
+    try fixture(&adapter, &fake);
+    adapter.enable();
+    fake.queue(.{ .fault = .{ .reason = .radio_timeout, .count = 2 } });
+    fake.queue(.{ .fault = .{ .reason = .clock_stalled } });
+    fake.enable_error = error.HardwareFault;
+    try std.testing.expectEqual(@as(c_int, 1), microzig_zigbee_test_expect_abort(
+        process_in_child,
+        &adapter,
+        "panic: unexpected Zigbee fatal: radio fault_kinds=radio_timeout:2,clock_stalled:1",
+        "Zigbee radio fault kind=radio_timeout count=2",
+    ));
+}
+
+test "failed settings replay reports the fault before fatal" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var fake: Fake = .{};
+    var adapter: Adapter = undefined;
+    try fixture(&adapter, &fake);
+    adapter.enable();
+    adapter.set_power(1);
+    fake.queue(.{ .fault = .{ .reason = .producer_revocation } });
+    fake.tx_power_error = error.HardwareFault;
+    try std.testing.expectEqual(@as(c_int, 1), microzig_zigbee_test_expect_abort(
+        process_in_child,
+        &adapter,
+        "panic: unexpected Zigbee fatal: radio fault_kinds=producer_revocation:1",
+        "Zigbee radio fault kind=producer_revocation count=1",
+    ));
+}
+
+test "failed shutdown reports the fault it queues before fatal" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var fake: Fake = .{};
+    var adapter: Adapter = undefined;
+    try fixture(&adapter, &fake);
+    adapter.enable();
+    fake.disable_fault = .{ .reason = .interrupt_isolation };
+    fake.disable_error = error.HardwareFault;
+    try std.testing.expectEqual(@as(c_int, 1), microzig_zigbee_test_expect_abort(
+        disable_in_child,
+        &adapter,
+        "panic: unexpected Zigbee fatal: radio fault_kinds=interrupt_isolation:1",
+        "Zigbee radio fault kind=interrupt_isolation count=1",
+    ));
+}
+
+test "an impossible event drains pending faults before panicking" {
+    if (builtin.os.tag == .windows or (builtin.mode != .debug and builtin.mode != .safe))
+        return error.SkipZigTest;
+    var fake: Fake = .{};
+    var adapter: Adapter = undefined;
+    try fixture(&adapter, &fake);
+    adapter.enable();
+    fake.queue(started_event);
+    fake.queue(.{ .fault = .{ .reason = .event_reservation } });
+    try std.testing.expectEqual(@as(c_int, 1), microzig_zigbee_test_expect_abort(
+        process_in_child,
+        &adapter,
+        "panic: radio event has no matching Zigbee operation fault_kinds=event_reservation:1",
+        "Zigbee radio fault kind=event_reservation count=1",
+    ));
 }
 
 test "events without a matching operation assert in safe builds and drop otherwise" {
@@ -382,9 +470,10 @@ test "events without a matching operation assert in safe builds and drop otherwi
             fake.queue(entry.event);
             if (safe and phase != .disabled) {
                 try std.testing.expectEqual(@as(c_int, 1), microzig_zigbee_test_expect_abort(
-                    process_impossible_event,
+                    process_in_child,
                     &adapter,
-                    "panic: radio event has no matching Zigbee operation",
+                    "panic: radio event has no matching Zigbee operation fault_kinds=none",
+                    null,
                 ));
             } else {
                 adapter.process();
@@ -646,6 +735,26 @@ test "entry points admit only the operations in table 4" {
         adapter.process();
         try std.testing.expectEqual(@as(usize, 0), num_calls);
     }
+}
+
+test "fault counts retain the reason and batch size during recovery and disable" {
+    var fake: Fake = .{};
+    var adapter: Adapter = undefined;
+    try fixture(&adapter, &fake);
+    try std.testing.expectEqual(@as(u32, 0), adapter.fault_counts.get(.radio_timeout));
+    adapter.enable();
+    fake.pending_fault = true;
+    fake.queue(.{ .fault = .{ .reason = .radio_timeout, .count = 3 } });
+    adapter.process();
+    try std.testing.expectEqual(@as(u32, 3), adapter.fault_counts.get(.radio_timeout));
+    try std.testing.expectEqual(@as(u32, 3), adapter.faults);
+
+    fake.queue(.{ .fault = .{ .reason = .producer_revocation } });
+    fake.queue(.{ .fault = .{ .reason = .radio_timeout, .count = 2 } });
+    adapter.disable();
+    try std.testing.expectEqual(@as(u32, 5), adapter.fault_counts.get(.radio_timeout));
+    try std.testing.expectEqual(@as(u32, 1), adapter.fault_counts.get(.producer_revocation));
+    try std.testing.expectEqual(@as(u32, 6), adapter.faults);
 }
 
 test "faults drain the current terminal before re-enabling RX" {

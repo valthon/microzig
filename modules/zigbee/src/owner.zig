@@ -4,6 +4,7 @@ const std = @import("std");
 const Adapter = @import("radio.zig").Adapter;
 const FatalReason = @import("radio.zig").FatalReason;
 const Fatal = @import("radio.zig").Fatal;
+const FaultKinds = @import("radio.zig").FaultKinds;
 const Alarms = @import("alarm.zig").Alarms;
 const Heap = @import("heap.zig").Heap;
 const crypto = @import("crypto.zig");
@@ -28,9 +29,13 @@ pub const Owner = struct {
     wake: std.atomic.Value(bool) = .init(false),
     processing: bool = false,
 
-    pub fn fail(self: *Owner, reason: FatalReason) noreturn {
-        if (self.crypto_test_fatal) |fatal| fatal(reason);
-        self.radio.fail(reason);
+    pub const AssertionSite = struct { file: []const u8, line: c_int };
+
+    pub fn fail(self: *Owner, reason: FatalReason, site: ?AssertionSite) noreturn {
+        const faults: FaultKinds = if (self.crypto_test_fatal == null) self.radio.prepare_fatal() else .{};
+        if (site) |location|
+            std.log.scoped(.zigbee).err("assertion at {s}:{d}", .{ location.file, location.line });
+        (self.crypto_test_fatal orelse self.radio.fatal)(reason, faults);
     }
 
     pub fn notify(context: ?*anyopaque) void {
