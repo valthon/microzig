@@ -43,6 +43,11 @@ pub const Options = struct {
     radios: Radios = selection.default,
     interrupt: microzig.cpu.Interrupt = .interrupt30,
     wifi: wifi.Options = .{},
+    /// Stop through the radio fail-stop when an allocation for a closed blob
+    /// fails outside a blob call whose failure the HAL returns as a Zig
+    /// error, instead of handing the blob a null. IDF's
+    /// `HEAP_ABORT_WHEN_ALLOCATION_FAILS` for the blob-facing slots.
+    fail_stop_on_allocation_failure: bool = false,
 };
 
 const serialize_init = coex_enabled or (compatibility.chip == .esp32_c6 and microzig.options.hal.radio.radios.ble);

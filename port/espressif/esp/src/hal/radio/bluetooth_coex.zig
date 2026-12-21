@@ -62,12 +62,16 @@ pub const Session = struct {
     pub fn send_command(self: Session, data: []const u8) Error!void {
         _ = try self.admit();
         defer leave();
+        const reported = heap_record.begin_reported();
+        defer heap_record.end_reported(reported);
         return self.commit(controller_core.send_command_admitted(data));
     }
 
     pub fn send_acl(self: Session, data: []const u8) Error!void {
         _ = try self.admit();
         defer leave();
+        const reported = heap_record.begin_reported();
+        defer heap_record.end_reported(reported);
         return self.commit(controller_core.send_acl_admitted(data));
     }
 
@@ -94,6 +98,8 @@ pub const Session = struct {
         if (!measure_disable) @compileError("select the shared reset bench");
         _ = try self.admit();
         defer leave();
+        const reported = heap_record.begin_reported();
+        defer heap_record.end_reported(reported);
         return controller_core.send_acl_guarded(data, AclHold{
             .session = self,
             .staged = staged,
@@ -203,6 +209,8 @@ pub const Controller = struct {
     };
 
     fn start_parked(self: *Controller, mode: Start, park: if (pair_selected) Portable.PeerPark else void) Error!?Portable.PeerPark.Completion {
+        const reported = heap_record.begin_reported();
+        defer heap_record.end_reported(reported);
         const reserved = mode == .restart;
         const cold = pair_selected and park.radio == null and !reserved;
         if (pair_selected and !cold) park_clock.begin_park_wait(park.backstop);
@@ -405,6 +413,8 @@ pub const Controller = struct {
     }
 
     fn stop_on_owner(self: *Controller, keep_parked: bool, boundary: Boundary) Error!Portable.PeerPark {
+        const reported = heap_record.begin_reported();
+        defer heap_record.end_reported(reported);
         if (measure_disable) if (boundary) |observe| observe(true);
         defer if (measure_disable) if (boundary) |observe| observe(false);
         if (!keep_parked) try pair_admission.start_live_peer();
@@ -863,6 +873,7 @@ const reset_transaction = @import("coex_reset_transaction.zig");
 var reset_park: ?Portable.PeerPark = null;
 var reset_unowned_start = false;
 const fatal = @import("fatal.zig");
+const heap_record = @import("heap_record.zig");
 
 inline fn fail_mac_reset(comptime step: [:0]const u8, _: park_clock.MacProof) noreturn {
     fatal.panic(step);

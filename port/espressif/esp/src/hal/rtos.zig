@@ -8,6 +8,17 @@ const host_scheduler = host_test or @hasDecl(microzig, "rtos_host_probe");
 const rtos_options = microzig.options.hal.rtos;
 const radios = microzig.options.hal.radio.radios;
 const coex_enabled = if (s31_fp) false else radios.coexistence();
+/// `hal.radio.fail_stop_on_allocation_failure`. A CLIC chip's radio options
+/// have no such field.
+pub const radio_fail_stop = blk: {
+    const radio_options = microzig.options.hal.radio;
+    // A host test root can give the options as a namespace.
+    const present = if (@TypeOf(radio_options) == type)
+        @hasDecl(radio_options, "fail_stop_on_allocation_failure")
+    else
+        @hasField(@TypeOf(radio_options), "fail_stop_on_allocation_failure");
+    break :blk present and radio_options.fail_stop_on_allocation_failure;
+};
 
 const system = if (s31_fp) @import("system/esp32_s31.zig") else @import("system.zig");
 const systimer = @import("systimer.zig");
@@ -1336,6 +1347,9 @@ pub const Task = struct {
     wait: WaitRegistration = .none,
     allocation_alignment: std.mem.Alignment = STACK_ALIGN,
     ble: if (radios.ble) Ble else void = if (radios.ble) .{} else {},
+    /// Set inside a blob call whose allocation failure the radio HAL reports
+    /// as a Zig error (`hal.radio.fail_stop_on_allocation_failure`).
+    reports_allocation_failure: if (radio_fail_stop) bool else void = if (radio_fail_stop) false else {},
 
     /// What is the deal with this task right now?
     state: State = .none,

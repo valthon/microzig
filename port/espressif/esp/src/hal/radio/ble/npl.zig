@@ -408,6 +408,7 @@ fn event_set_arg(h: *Handle, arg: ?*anyopaque) linksection(".ram_text") callconv
 fn mutex_init(h: *Handle) callconv(.c) c_int {
     // npl_freertos_mutex_init reports INVALID_PARAM on object allocation failure.
     const m = callback_allocator().createAdvancedWithRetAddr(Mutex, null, @returnAddress()) catch {
+        heap_record.slot_failed();
         return invalid_param;
     };
     m.* = .{};
@@ -467,6 +468,7 @@ fn sem_init(h: *Handle, n: u16) callconv(.c) c_int {
     // failure and asserts if the counting semaphore cannot be created.
     if (n > max_sem_count) @panic("BLE NPL semaphore initial count exceeds maximum");
     const s = callback_allocator().createAdvancedWithRetAddr(rtos.Semaphore, null, @returnAddress()) catch {
+        heap_record.slot_failed();
         return invalid_param;
     };
     s.* = .init(n, max_sem_count);
@@ -526,6 +528,7 @@ fn callout_init(h: *Handle, q: ?*Handle, cb: Callback, arg: ?*anyopaque) callcon
     // returns -1 for the callout and asserts on the nested event.
     const co = callback_allocator().createAdvancedWithRetAddr(Callout, null, @returnAddress()) catch {
         if (is_h2) fail(fatal.npl_alloc);
+        heap_record.slot_failed();
         return no_memory;
     };
     co.* = .{ .handle = h, .event = .{ .ptr = null }, .queue = q };
@@ -912,6 +915,16 @@ test "BLE NPL allocation through the coexistence hook allocator sets the record"
     var handle: Handle = .{ .ptr = null };
     try std.testing.expectEqual(invalid_param, mutex_init(&handle));
     try std.testing.expectEqual(1, heap_record.snapshot().count);
+}
+
+test "the fail-stop option stops on a failed NPL mutex init" {
+    if (!heap_record.fail_stop or !@hasDecl(@import("root"), "stop_panic_runner")) return error.SkipZigTest;
+    heap_record.reset_for_test();
+    var state: State = undefined;
+    state.init_in_place(.failing);
+    active = &state;
+    var handle: Handle = .{ .ptr = null };
+    _ = mutex_init(&handle);
 }
 
 test "BLE NPL eventq init fail-stops when its allocation fails" {

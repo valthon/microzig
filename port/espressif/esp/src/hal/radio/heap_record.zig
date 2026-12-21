@@ -8,6 +8,7 @@ const microzig = @import("microzig");
 const Allocator = std.mem.Allocator;
 const Alignment = std.mem.Alignment;
 const callbacks = @import("callback_context.zig");
+const fatal = @import("fatal.zig");
 
 // The record helpers run inside RAM functions. Their calls to plain functions
 // are forced inline, so no build mode leaves a call to flash in that code, and
@@ -15,6 +16,10 @@ const callbacks = @import("callback_context.zig");
 // would call the flash-resident panic handler.
 inline fn in_isr() bool {
     return @call(.always_inline, callbacks.in_isr, .{});
+}
+
+inline fn current_task() @TypeOf(callbacks.current_task()) {
+    return @call(.always_inline, callbacks.current_task, .{});
 }
 
 // The mask is `microzig.interrupt`'s critical section, written out here:
@@ -43,6 +48,11 @@ inline fn cs_leave(cs: Masked) void {
         asm volatile ("csrsi mstatus, 8" ::: .{ .memory = true });
     }
 }
+
+/// `hal.radio.fail_stop_on_allocation_failure`.
+pub const fail_stop = @import("../rtos.zig").radio_fail_stop;
+/// The mark `begin_reported` saves; nothing without the option.
+pub const ReportedMark = if (fail_stop) bool else void;
 
 // The unguarded reads below are single aligned loads, atomic on these
 // single-core chips. They are volatile rather than `@atomicLoad`, which the
@@ -203,6 +213,37 @@ pub inline fn over(backing: *const Allocator) Allocator {
     return (Recording{ .backing = backing }).allocator();
 }
 
+/// Marks the current task as inside a blob call whose allocation failure
+/// the HAL returns as a Zig error, and returns the previous mark for
+/// `end_reported`. Task context only.
+pub inline fn begin_reported() ReportedMark {
+    if (comptime !fail_stop) return {};
+    const task = current_task();
+    const saved = task.reports_allocation_failure;
+    task.reports_allocation_failure = true;
+    return saved;
+}
+
+/// Restores the mark `begin_reported` returned, so an inner reported call
+/// leaves an outer one marked.
+pub inline fn end_reported(saved: ReportedMark) void {
+    if (comptime !fail_stop) return;
+    current_task().reports_allocation_failure = saved;
+}
+
+/// A blob-facing slot's failure path, after the record writer has written
+/// the record. With the option it stops unless the current task is inside a
+/// reported blob call; an ISR is never inside one. Without it, nothing.
+pub inline fn slot_failed() void {
+    if (comptime fail_stop) slot_failed_stop();
+}
+
+fn slot_failed_stop() linksection(".ram_text") void {
+    @setRuntimeSafety(false);
+    if (!in_isr() and current_task().reports_allocation_failure) return;
+    fatal.stop(fatal.heap_exhausted);
+}
+
 /// Writes the exhaustion line, `radio heap exhaustion: count <n>, last size
 /// <n>, last return address 0x<hex>`, one byte at a time to `sink.write`,
 /// with its text in RAM and without `std.fmt`, so the fail-stop can print it
@@ -255,6 +296,7 @@ inline fn write_decimal(sink: anytype, value: usize) void {
 pub fn reset_for_test() void {
     comptime std.debug.assert(builtin.is_test);
     record = .{};
+    if (fail_stop) callbacks.current_task().reports_allocation_failure = false;
 }
 
 /// Host tests: this call's return address. Two calls bracket a call site
@@ -275,6 +317,34 @@ pub fn expect_failure_between(count: u32, last_size: ?usize, before: usize, afte
 }
 
 const testing = std.testing;
+
+test "the fail-stop mark is a Task field only with the option" {
+    const rtos = @import("../rtos.zig");
+    const Mark = @FieldType(rtos.Task, "reports_allocation_failure");
+    try testing.expectEqual(fail_stop, Mark == bool);
+    try testing.expectEqual(@as(usize, if (fail_stop) 1 else 0), @sizeOf(Mark));
+    try testing.expectEqual(ReportedMark, Mark);
+}
+
+test "the fail-stop mark nests: a failure after an inner reported call returns does not stop" {
+    if (!fail_stop) return error.SkipZigTest;
+    const blob_osi = @import("blob_osi.zig");
+    reset_for_test();
+    var route: blob_osi.TestCallbackRoute = .{};
+    route.install(.failing);
+    defer route.restore();
+    const outer = begin_reported();
+    {
+        const inner = begin_reported();
+        defer end_reported(inner);
+        try testing.expectEqual(null, blob_osi.malloc(8));
+    }
+    try testing.expect(callbacks.current_task().reports_allocation_failure);
+    try testing.expectEqual(null, blob_osi.malloc(8));
+    end_reported(outer);
+    try testing.expect(!callbacks.current_task().reports_allocation_failure);
+    try testing.expectEqual(2, snapshot().count);
+}
 
 const LineBuffer = struct {
     bytes: [128]u8 = undefined,

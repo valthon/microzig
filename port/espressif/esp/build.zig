@@ -914,7 +914,7 @@ pub fn build(b: *std.Build) void {
         const pair_options = b.createModule(.{
             .root_source_file = b.path("src/hal/radio/pair_lifecycle_host_options.zig"),
         });
-        const HostRadios = enum { coex, paired_lifecycle, portable_phy, wifi_disabled, wifi_only, ble_only, h2_ble_only };
+        const HostRadios = enum { coex, paired_lifecycle, portable_phy, wifi_disabled, wifi_only, ble_only, h2_ble_only, fail_stop, fail_stop_wifi_only };
         for (std.enums.values(HostRadios)) |radios| {
             const ble_only = radios == .ble_only or radios == .h2_ble_only;
             const host_microzig = b.createModule(.{
@@ -934,8 +934,9 @@ pub fn build(b: *std.Build) void {
                 } else {
                     const options = b.addOptions();
                     options.addOption(bool, "wifi", radios != .wifi_disabled);
-                    options.addOption(bool, "coex", radios != .wifi_only);
+                    options.addOption(bool, "coex", radios != .wifi_only and radios != .fail_stop_wifi_only);
                     options.addOption(bool, "portable_phy", radios == .portable_phy);
+                    options.addOption(bool, "fail_stop", radios == .fail_stop or radios == .fail_stop_wifi_only);
                     host_microzig.addOptions("test-radio-options", options);
                 }
                 host_microzig.addImport("core-allocator", b.createModule(.{ .root_source_file = b.path("../../../core/src/allocator.zig") }));
@@ -964,6 +965,9 @@ pub fn build(b: *std.Build) void {
                     },
                     .ble_only => &.{ "BLE-only ", "BLE controller ", "BLE ExtFuncs malloc", "BLE ExtFuncs task create", "BLE NPL mutex and semaphore init" },
                     .h2_ble_only => &.{ "BLE controller ", "BLE-only NPL", "BLE ExtFuncs malloc", "BLE ExtFuncs task create", "BLE NPL mutex and semaphore init" },
+                    // The coexistence and the Wi-Fi-only image with
+                    // fail_stop_on_allocation_failure set.
+                    .fail_stop, .fail_stop_wifi_only => &.{ "fail-stop option", "fail-stop mark" },
                 },
             });
             host_microzig.addImport("hal-under-test", unit_tests.root_module);
@@ -1011,6 +1015,8 @@ pub fn build(b: *std.Build) void {
                 .{ "BLE-only NPL callout init handles event pool exhaustion", "BLE NPL event pool exhausted" },
             } else if (radios == .ble_only) &.{
                 .{ "BLE NPL event init fail-stops when the event pool is exhausted", "BLE NPL event pool exhausted" },
+            } else if (radios == .fail_stop or radios == .fail_stop_wifi_only) &.{
+                // none
             } else &.{
                 .{ "timer worker cannot release its own final reference", "radio timer worker cannot release its own final reference" },
                 .{ "installed Wi-Fi ISR give and yield request deferred dispatch", "" },
@@ -1036,6 +1042,19 @@ pub fn build(b: *std.Build) void {
                 .h2_ble_only => &.{
                     .{ "H2 callout init fail-stops when the callout allocation fails", "BLE NPL allocation failed", "record caller" },
                     .{ "BLE NPL eventq init fail-stops when its allocation fails", "BLE NPL allocation failed", "record caller" },
+                },
+                .fail_stop => &.{
+                    .{ "the fail-stop option stops on the first failed blob slot allocation", "radio heap allocation failed", "record" },
+                    .{ "the fail-stop option stops on a failed NPL mutex init", "radio heap allocation failed", "record" },
+                    .{ "the fail-stop option stops on a failed blob task create", "radio heap allocation failed", "record" },
+                    .{ "the fail-stop option stops on a slot failure in an ISR that interrupted a marked task", "radio heap allocation failed", "record" },
+                    .{ "the fail-stop option stops on another task's slot failure during a marked call", "radio heap allocation failed", "record" },
+                },
+                .fail_stop_wifi_only => &.{
+                    .{ "the fail-stop option stops on the first failed blob slot allocation", "radio heap allocation failed", "record" },
+                    .{ "the fail-stop option stops on a failed blob task create", "radio heap allocation failed", "record" },
+                    .{ "the fail-stop option stops on a slot failure in an ISR that interrupted a marked task", "radio heap allocation failed", "record" },
+                    .{ "the fail-stop option stops on another task's slot failure during a marked call", "radio heap allocation failed", "record" },
                 },
                 else => &.{},
             };

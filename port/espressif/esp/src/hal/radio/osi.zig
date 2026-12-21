@@ -26,6 +26,7 @@ const callback_context = @import("callback_context.zig");
 const phy_modems = @import("phy_modems.zig");
 const blob_osi = @import("blob_osi.zig");
 const fatal = @import("fatal.zig");
+const heap_record = @import("heap_record.zig");
 
 pub const callback_allocator = blob_osi.callback_allocator;
 pub const malloc = blob_osi.malloc;
@@ -463,6 +464,7 @@ fn semphr_create_at(max_value: u32, init_value: u32, caller: usize) ?*anyopaque 
     if (max_value == 0 or init_value > max_value) return null;
     const sem = callback_allocator().createAdvancedWithRetAddr(rtos.Semaphore, null, caller) catch {
         log.warn("failed to allocate semaphore", .{});
+        heap_record.slot_failed();
         return null;
     };
     sem.* = .init(init_value, max_value);
@@ -589,6 +591,7 @@ pub fn mutex_create() callconv(.c) ?*anyopaque {
 
     const mutex = callback_allocator().createAdvancedWithRetAddr(RecursiveMutex, null, @returnAddress()) catch {
         log.warn("failed to allocate recursive mutex", .{});
+        heap_record.slot_failed();
         return null;
     };
     mutex.* = .{ .recursive = false };
@@ -665,6 +668,7 @@ fn recursive_mutex_create_at(caller: usize) ?*anyopaque {
 
     const mutex = callback_allocator().createAdvancedWithRetAddr(RecursiveMutex, null, caller) catch {
         log.warn("failed to allocate recursive mutex", .{});
+        heap_record.slot_failed();
         return null;
     };
     mutex.* = .{ .recursive = true };
@@ -719,11 +723,13 @@ pub fn queue_create(capacity: u32, item_len: u32) callconv(.c) ?*anyopaque {
     const caller = @returnAddress();
     const buf: []u8 = callback_allocator().allocAdvancedWithRetAddr(u8, null, len, caller) catch {
         log.warn("failed to allocate queue buffer", .{});
+        heap_record.slot_failed();
         return null;
     };
 
     const queue = callback_allocator().createAdvancedWithRetAddr(QueueWrapper, null, caller) catch {
         log.warn("failed to allocate queue", .{});
+        heap_record.slot_failed();
         callback_allocator().free(buf);
         return null;
     };
@@ -1103,8 +1109,11 @@ pub const WifiShutdown = struct {
     }
 
     /// A failed step stays pending. A driver deinit the PP queue rejected
-    /// returns WouldBlock; the caller retries.
+    /// returns WouldBlock; the caller retries. Every step's blob failure is
+    /// returned, so the whole teardown is a reported blob call.
     pub fn deinit(self: *WifiShutdown, caller: *rtos.Task, backend: anytype, inherited: ?Cutoff) wifi.InternalError!void {
+        const reported = heap_record.begin_reported();
+        defer heap_record.end_reported(reported);
         if (self.stage == .off) return;
         if (self.stage == .running) self.stage = .stop;
 
@@ -1196,8 +1205,10 @@ pub const WifiShutdown = struct {
     }
 
     /// Stops the driver with the caller owning the reserved ioctl and with
-    /// public disconnects held off. See `stop_driver`.
+    /// public disconnects held off. See `stop_driver`. A reported blob call.
     pub fn stop(self: *WifiShutdown, caller: *rtos.Task, backend: anytype, inherited: ?Cutoff) wifi.InternalError!void {
+        const reported = heap_record.begin_reported();
+        defer heap_record.end_reported(reported);
         self.owner = caller;
         defer self.owner = null;
         if (pair_selected or wifi_test_host) {
@@ -2174,6 +2185,7 @@ pub fn wifi_create_queue(capacity: c_int, item_len: c_int) callconv(.c) ?*anyopa
 
     const buf: []u8 = callback_allocator().allocAdvancedWithRetAddr(u8, null, len, @returnAddress()) catch {
         log.warn("failed to allocate queue buffer", .{});
+        heap_record.slot_failed();
         return null;
     };
 
@@ -2826,6 +2838,30 @@ test "a failed blob allocation slot records its own caller's return address" {
         count += 1;
         try Slot.check(count, case[0], case[1]);
     }
+}
+
+test "the fail-stop option stops on a failed blob task create" {
+    const record = @import("heap_record.zig");
+    if (!record.fail_stop or !@hasDecl(@import("root"), "stop_panic_runner")) return error.SkipZigTest;
+    record.reset_for_test();
+    var task: rtos.Task = .{ .context = undefined, .stack = &.{}, .priority = .lowest };
+    rtos.TestScheduler.init(&task);
+    var route: blob_osi.TestCallbackRoute = .{};
+    route.install(.failing);
+    const PpTask = struct {
+        var handle: ?*rtos.Task = null;
+        comptime {
+            @export(&handle, .{ .name = "pp_task_hdl" });
+        }
+    };
+    _ = &PpTask.handle;
+    const Entry = struct {
+        fn run(_: ?*anyopaque) callconv(.c) noreturn {
+            unreachable; // The allocation fails before the task exists.
+        }
+    };
+    var handle: usize = 0;
+    _ = task_create(@ptrCast(@constCast(&Entry.run)), "blob", 512, null, 1, &handle);
 }
 
 test "a failed blob task create records the slot's own return address" {

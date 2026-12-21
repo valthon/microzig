@@ -671,8 +671,8 @@ fn controller_fail(name: []const u8) bool {
 
 /// The radio fail-stop (docs/design/esp-radio.md, "Radio fail-stop"): every
 /// named step, the runtime entry, the NPL and controller fail paths the RAM
-/// hooks reach, and the
-/// record's readers where the image
+/// hooks reach, and the slot stop of an image built with
+/// `fail_stop_on_allocation_failure`, and the record's readers where the image
 /// links them out of line. The walk then checks that their call graphs, the step
 /// text and the record stay in RAM.
 fn add_radio_fatal_roots(arena: std.mem.Allocator, image: Image, roots: *std.ArrayList(Symbol), failures: *usize) !void {
@@ -683,6 +683,7 @@ fn add_radio_fatal_roots(arena: std.mem.Allocator, image: Image, roots: *std.Arr
             steps += 1;
         } else if (!instance_of(symbol.name, "hal.radio.fatal.panic") and
             !instance_of(symbol.name, "hal.radio.ble.npl.fail") and !controller_fail(symbol.name) and
+            !instance_of(symbol.name, "hal.radio.heap_record.slot_failed_stop") and
             !instance_of(symbol.name, "hal.radio.heap_record.snapshot") and
             !instance_of(symbol.name, "hal.radio.heap_exhaustion") and
             !instance_of(symbol.name, "hal.radio.esp32_h2.heap_exhaustion")) continue;

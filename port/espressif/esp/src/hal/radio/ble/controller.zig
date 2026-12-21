@@ -7,6 +7,7 @@ const security_hardware = @import("smp_hardware.zig");
 const rtos = @import("../../rtos.zig");
 const rng = @import("../../rng.zig");
 const blob_osi = @import("../blob_osi.zig");
+const heap_record = @import("../heap_record.zig");
 const shared_heap = @import("../shared_heap.zig");
 const callbacks = @import("../callback_context.zig");
 const host_test = callbacks.host_test;
@@ -115,6 +116,8 @@ pub fn Core(comptime Chip: type) type {
             /// full cache-off path. Custom allocators must keep that path, their
             /// state and their storage in internal RAM.
             pub fn start(self: *Controller, allocator: std.mem.Allocator) Error!void {
+                const reported = heap_record.begin_reported();
+                defer heap_record.end_reported(reported);
                 comptime {
                     @export(&blob_putchar, .{ .name = "_putchar" });
                     @import("os_mempool.zig").export_symbols();
@@ -253,12 +256,16 @@ pub fn Core(comptime Chip: type) type {
             /// Serialize commands and observe HCI command credits at the host layer.
             pub fn send_command(self: *Controller, data: []const u8) Error!void {
                 try self.check_phase(true);
+                const reported = heap_record.begin_reported();
+                defer heap_record.end_reported(reported);
                 try send_command_admitted(data);
             }
 
             /// ACL header + payload, without H4 type byte. The host owns ACL credits.
             pub fn send_acl(self: *Controller, data: []const u8) Error!void {
                 try self.check_phase(true);
+                const reported = heap_record.begin_reported();
+                defer heap_record.end_reported(reported);
                 try send_acl_admitted(data);
             }
 

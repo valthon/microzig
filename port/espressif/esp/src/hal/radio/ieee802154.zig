@@ -19,6 +19,7 @@ const rx = @import("ieee802154_rx.zig");
 const microzig = @import("microzig");
 const radio = @import("../radio.zig");
 const osi = @import("osi.zig");
+const heap_record = @import("heap_record.zig");
 const clocks = @import("../analog/esp32_c6.zig");
 const time = @import("../time.zig");
 const rng = @import("../rng.zig");
@@ -137,6 +138,8 @@ pub const Radio = struct {
         if (radio.coex_enabled)
             @compileError("legacy IEEE 802.15.4 does not support coexistence");
         if (!microzig.options.hal.radio.radios.ieee802154) return error.UnsupportedRadioProtocol;
+        const reported = heap_record.begin_reported();
+        defer heap_record.end_reported(reported);
         try validate_config(config);
         {
             const cs = microzig.interrupt.enter_critical_section();

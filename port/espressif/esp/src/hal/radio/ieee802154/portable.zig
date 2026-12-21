@@ -14,6 +14,7 @@ const lifecycle = @import("portable_lifecycle.zig");
 const variant = @import("portable_variant.zig");
 const pause = @import("../ieee802154_pause.zig");
 const callbacks = @import("../callback_context.zig");
+const heap_record = @import("../heap_record.zig");
 const pair_admission = @import("../ieee802154_admission.zig");
 pub const has_crc_injection = variant.has_crc_injection;
 pub const CompareTrial = mac.CompareTrial;
@@ -187,6 +188,8 @@ pub const Radio = struct {
             }
         }
         if (variant.pair and @import("../callback_context.zig").active()) return error.WouldBlock;
+        const reported = heap_record.begin_reported();
+        defer heap_record.end_reported(reported);
         {
             const cs = microzig.interrupt.enter_critical_section();
             defer cs.leave();

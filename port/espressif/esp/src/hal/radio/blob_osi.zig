@@ -80,6 +80,7 @@ pub fn malloc_at(len: usize, caller: usize) ?*anyopaque {
     const result = callback_allocator().rawAlloc(alloc_len, allocation_alignment, caller);
     const buf = result orelse {
         if (heap_record.claim_log()) log.warn("failed to allocate memory: {}", .{len});
+        heap_record.slot_failed();
         return null;
     };
     return store_prefix(buf, len);
@@ -110,7 +111,10 @@ pub fn free(ptr: ?*anyopaque) callconv(.c) void {
 
 pub inline fn malloc_from(allocator: std.mem.Allocator, len: usize, caller: usize) ?*anyopaque {
     const alloc_len = prefixed_len(len) orelse return null;
-    const buf = allocator.rawAlloc(alloc_len, allocation_alignment, caller) orelse return null;
+    const buf = allocator.rawAlloc(alloc_len, allocation_alignment, caller) orelse {
+        heap_record.slot_failed();
+        return null;
+    };
     return store_prefix(buf, len);
 }
 
@@ -159,6 +163,7 @@ pub inline fn spawn_task_from(
         .stack_size = stack_size,
     }, caller) catch {
         log.warn("failed to create task", .{});
+        heap_record.slot_failed();
         return null;
     };
 
@@ -222,6 +227,42 @@ test "spawn_task_from passes its caller to a running task's allocation" {
     try std.testing.expectEqual(null, spawn_task_from(memory.allocator(), entry, "ble", 512, null, 1, false, caller));
     try std.testing.expectEqual(1, heap_record.snapshot().count);
     try std.testing.expectEqual(caller, heap_record.snapshot().last_return_address);
+}
+
+fn fail_stop_probe() bool {
+    return heap_record.fail_stop and @hasDecl(@import("root"), "stop_panic_runner");
+}
+
+test "the fail-stop option stops on the first failed blob slot allocation" {
+    if (!fail_stop_probe()) return error.SkipZigTest;
+    heap_record.reset_for_test();
+    var route: TestCallbackRoute = .{};
+    route.install(.failing);
+    _ = malloc(8);
+}
+
+test "the fail-stop option stops on a slot failure in an ISR that interrupted a marked task" {
+    if (!fail_stop_probe()) return error.SkipZigTest;
+    heap_record.reset_for_test();
+    var route: TestCallbackRoute = .{};
+    route.install(.failing);
+    _ = heap_record.begin_reported();
+    _ = rtos.TestScheduler.enter_isr();
+    _ = malloc(8);
+}
+
+test "the fail-stop option stops on another task's slot failure during a marked call" {
+    if (!fail_stop_probe()) return error.SkipZigTest;
+    const callbacks = @import("callback_context.zig");
+    heap_record.reset_for_test();
+    var route: TestCallbackRoute = .{};
+    route.install(.failing);
+    var marked: rtos.Task = .{ .context = undefined, .stack = &.{}, .priority = .lowest };
+    var other: rtos.Task = .{ .context = undefined, .stack = &.{}, .priority = .lowest };
+    callbacks.host_current = &marked;
+    _ = heap_record.begin_reported();
+    callbacks.host_current = &other;
+    _ = malloc(8);
 }
 
 test "blob malloc returns null, sets the record and logs once per episode" {
