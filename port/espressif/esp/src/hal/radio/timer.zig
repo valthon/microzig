@@ -771,8 +771,14 @@ fn stop_in_timer_slot(comptime slot: anytype, route: anytype) void {
 
 test "timer_setfn fail-stops with the record when the timer node allocation fails" {
     if (!@hasDecl(@import("root"), "stop_panic_runner")) return error.SkipZigTest;
-    var route: @import("shared_heap.zig").TestRoute = .{};
+    var route: @import("blob_osi.zig").TestCallbackRoute = .{};
     stop_in_timer_slot(@import("osi.zig").timer_setfn, &route);
+}
+
+test "the Wi-Fi timer slot fail-stops with the record when the timer node allocation fails" {
+    if (!@hasDecl(@import("root"), "stop_panic_runner")) return error.SkipZigTest;
+    var route: @import("blob_osi.zig").TestCallbackRoute = .{};
+    stop_in_timer_slot(@import("osi.zig").wifi_timer_setfn, &route);
 }
 
 test "a late repeat advances to the next period on its original phase" {
@@ -2005,3 +2011,17 @@ pub const PauseDeadline = struct {
         check_due_locked();
     }
 };
+
+test "timer setfn_at records the blob's call site when the node allocation fails" {
+    const record = @import("heap_record.zig");
+    record.reset_for_test();
+    const noop = struct {
+        fn run(_: ?*anyopaque) callconv(.c) void {}
+    }.run;
+    const failing: std.mem.Allocator = .failing;
+    var key = std.mem.zeroes(c.ets_timer);
+    try std.testing.expectError(error.OutOfMemory, setfn_at(record.over(&failing), &key, noop, null, 0x4038_1234));
+    try std.testing.expectEqual(1, record.snapshot().count);
+    try std.testing.expectEqual(0x4038_1234, record.snapshot().last_return_address);
+    try std.testing.expectEqual(@sizeOf(Timer), record.snapshot().last_size);
+}

@@ -114,7 +114,9 @@ pub fn init_ble(
     else if (refcount.load(.monotonic) == 0)
         session_allocator
     else
-        osi.callback_allocator();
+        // The residency check applies to the allocator behind the
+        // recording callback route.
+        @import("radio/blob_osi.zig").gpa;
     try claim(context, effective_allocator);
     try init_radio(session_allocator, true);
 }

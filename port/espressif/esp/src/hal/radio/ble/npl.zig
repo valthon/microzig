@@ -9,6 +9,7 @@ const systimer = @import("../../systimer.zig");
 const ticks_per_ms = 1000 * systimer.ticks_per_us();
 const callbacks = @import("../callback_context.zig");
 const fatal = @import("../fatal.zig");
+const heap_record = @import("../heap_record.zig");
 const cs_enter = microzig.interrupt.enter_critical_section;
 const Handle = extern struct { ptr: ?*anyopaque };
 const Callback = *const fn (*Handle) callconv(.c) void;
@@ -47,9 +48,14 @@ const Mutex = struct {
 };
 
 /// Kept at a stable address by the controller for its entire boot lifetime.
-/// All NPL allocations use the allocator explicitly passed to start().
+/// All NPL allocations use the allocator explicitly passed to start(),
+/// through `allocator()`, which records exhaustion. Build it in place with
+/// `init_in_place`: `recording` points at `backing`.
 pub const State = struct {
-    allocator: std.mem.Allocator,
+    /// The allocator passed to the controller's start, exactly as received.
+    backing: std.mem.Allocator,
+    /// A recording allocator over `backing`.
+    recording: heap_record.Recording,
     hook_allocator: ?std.mem.Allocator = null,
     callouts: ?*Callout = null,
     events: ?*Event = null,
@@ -57,9 +63,19 @@ pub const State = struct {
     event_blocks: []Event = &.{},
     clock: u64 = 0,
 
+    pub fn init_in_place(self: *State, backing: std.mem.Allocator) void {
+        self.* = .{ .backing = backing, .recording = .{ .backing = &self.backing } };
+    }
+
+    /// The NPL allocator: `recording`, or `backing` itself when it already
+    /// records, so a failure is counted once.
+    pub inline fn allocator(self: *const State) std.mem.Allocator {
+        return if (heap_record.records(self.backing)) self.backing else self.recording.allocator();
+    }
+
     /// The backing storage stays with the boot-lifetime controller once registered.
     pub fn init_event_pool(self: *State, count: u16) std.mem.Allocator.Error!void {
-        const blocks = try self.allocator.alloc(Event, count);
+        const blocks = try self.allocator().alloc(Event, count);
         const buffer = if (blocks.len == 0) null else blocks.ptr;
         if (os_mempool.init(&self.event_pool, count, @sizeOf(Event), buffer, "ble_npl_event") != 0)
             unreachable; // The allocator supplies Event alignment and the pool has fixed-size blocks.
@@ -73,7 +89,7 @@ pub const State = struct {
             defer cs.leave();
             _ = os_mempool.unregister(&self.event_pool);
         }
-        self.allocator.free(self.event_blocks);
+        self.allocator().free(self.event_blocks);
     }
 
     // The worker samples even with no armed callouts, so each observation
@@ -89,7 +105,7 @@ pub const State = struct {
                 service(state, between_polls);
             }
         };
-        return @import("../task_prepare.zig").prepare_task(self.allocator, Worker.run, .{self}, .{
+        return @import("../task_prepare.zig").prepare_task(self.allocator(), Worker.run, .{self}, .{
             .name = "ble_callout",
             .priority = priority,
             .stack_size = 2048,
@@ -136,14 +152,14 @@ pub const State = struct {
         if (self.event_pool.num_free != self.event_pool.num_blocks)
             fail("BLE NPL event pool still owns live events after retirement");
         if (!keep_pool) self.deinit_event_pool();
-        rtos.free_exited_task(self.allocator, task);
+        rtos.free_exited_task(self.allocator(), task);
         return true;
     }
 };
 // The controller blob is a process-wide singleton; only ABI trampolines use this.
 var active: *State = undefined;
 inline fn callback_allocator() std.mem.Allocator {
-    return active.hook_allocator orelse active.allocator;
+    return active.hook_allocator orelse active.allocator();
 }
 
 // The ABI dispatches one controller's NPL work at a time. This state is
@@ -167,9 +183,10 @@ noinline fn fail(comptime message: [:0]const u8) linksection(".ram_text") noretu
     @branchHint(.cold);
     fatal.stop(message);
 }
-/// Runs from flash: it calls the application's allocator.
-noinline fn alloc(comptime T: type) *T {
-    return callback_allocator().create(T) catch @panic("BLE NPL allocation failed");
+/// Runs from flash: it calls the application's allocator. `caller` is the
+/// slot's return address, the blob's call site.
+noinline fn alloc(comptime T: type, caller: usize) *T {
+    return callback_allocator().createAdvancedWithRetAddr(T, null, caller) catch fail(fatal.npl_alloc);
 }
 fn object(comptime T: type, h: *Handle) linksection(".ram_text") *T {
     return optional_object(T, h) orelse
@@ -197,7 +214,7 @@ pub fn current_task() linksection(".ram_text") callconv(.c) ?*anyopaque {
     return task.ble.handle orelse task;
 }
 fn eventq_init(h: *Handle) callconv(.c) void {
-    const q = alloc(EventQueue);
+    const q = alloc(EventQueue, @returnAddress());
     q.* = .{};
     h.ptr = q;
 }
@@ -390,7 +407,9 @@ fn event_set_arg(h: *Handle, arg: ?*anyopaque) linksection(".ram_text") callconv
 }
 fn mutex_init(h: *Handle) callconv(.c) c_int {
     // npl_freertos_mutex_init reports INVALID_PARAM on object allocation failure.
-    const m = callback_allocator().create(Mutex) catch return invalid_param;
+    const m = callback_allocator().createAdvancedWithRetAddr(Mutex, null, @returnAddress()) catch {
+        return invalid_param;
+    };
     m.* = .{};
     h.ptr = m;
     return 0;
@@ -447,7 +466,9 @@ fn sem_init(h: *Handle, n: u16) callconv(.c) c_int {
     // npl_freertos_sem_init reports INVALID_PARAM on object allocation
     // failure and asserts if the counting semaphore cannot be created.
     if (n > max_sem_count) @panic("BLE NPL semaphore initial count exceeds maximum");
-    const s = callback_allocator().create(rtos.Semaphore) catch return invalid_param;
+    const s = callback_allocator().createAdvancedWithRetAddr(rtos.Semaphore, null, @returnAddress()) catch {
+        return invalid_param;
+    };
     s.* = .init(n, max_sem_count);
     h.ptr = s;
     return 0;
@@ -503,7 +524,7 @@ fn callout_init(h: *Handle, q: ?*Handle, cb: Callback, arg: ?*anyopaque) callcon
     // lines 1014–1021 and 255–266. C6 returns BLE_NPL_ENOMEM (nimble_npl.h
     // line 36) for either allocation and rolls back the callout, where IDF
     // returns -1 for the callout and asserts on the nested event.
-    const co = callback_allocator().create(Callout) catch {
+    const co = callback_allocator().createAdvancedWithRetAddr(Callout, null, @returnAddress()) catch {
         if (is_h2) fail(fatal.npl_alloc);
         return no_memory;
     };
@@ -762,8 +783,10 @@ test "BLE-only NPL worker allocation failure preserves the active route" {
     const Worker = struct {
         fn between_polls(_: *State) void {}
     };
-    var incumbent: State = .{ .allocator = std.testing.allocator };
-    var rejected: State = .{ .allocator = .failing };
+    var incumbent: State = undefined;
+    incumbent.init_in_place(std.testing.allocator);
+    var rejected: State = undefined;
+    rejected.init_in_place(.failing);
     const previous_context = active;
     active = &incumbent;
     defer active = previous_context;
@@ -773,7 +796,8 @@ test "BLE-only NPL worker allocation failure preserves the active route" {
 }
 
 test "BLE-only NPL event re-init finds the live handle and callout deinit returns its event" {
-    var state: State = .{ .allocator = std.testing.allocator };
+    var state: State = undefined;
+    state.init_in_place(std.testing.allocator);
     try state.init_event_pool(1);
     defer state.deinit_event_pool();
     const previous_context = active;
@@ -801,7 +825,8 @@ test "BLE-only NPL event re-init finds the live handle and callout deinit return
 
 test "BLE NPL event init fail-stops when the event pool is exhausted" {
     if (!@hasDecl(@import("root"), "stop_panic_runner")) return error.SkipZigTest;
-    var state: State = .{ .allocator = std.testing.allocator };
+    var state: State = undefined;
+    state.init_in_place(std.testing.allocator);
     try state.init_event_pool(0);
     active = &state;
     var event: Handle = undefined;
@@ -811,7 +836,8 @@ test "BLE NPL event init fail-stops when the event pool is exhausted" {
 test "BLE-only NPL callout init handles event pool exhaustion" {
     if (is_h2 and !@hasDecl(@import("root"), "stop_panic_runner"))
         return error.SkipZigTest;
-    var state: State = .{ .allocator = std.testing.allocator };
+    var state: State = undefined;
+    state.init_in_place(std.testing.allocator);
     try state.init_event_pool(0);
     defer state.deinit_event_pool();
     const previous_context = active;
@@ -838,26 +864,93 @@ fn npl_backstop(comptime fault: []const u8) if (pair_selected) ?Park.NplBackstop
 // The name matches the BLE-only C6 host filter but not the H2 one.
 test "C6 BLE-only and coexistence callout init returns ENOMEM when callout allocation fails" {
     if (is_h2) return error.SkipZigTest;
-    var state: State = .{ .allocator = .failing };
+    heap_record.reset_for_test();
+    var state: State = undefined;
+    state.init_in_place(.failing);
     const previous_context = active;
     active = &state;
     defer active = previous_context;
     var handle: Handle = .{ .ptr = null };
-    try std.testing.expectEqual(no_memory, callout_init(&handle, null, no_op_event, null));
+    const before = heap_record.here();
+    const result = callout_init(&handle, null, no_op_event, null);
+    const after = heap_record.here();
+    try std.testing.expectEqual(no_memory, result);
+    try std.testing.expectEqual(null, handle.ptr);
+    try heap_record.expect_failure_between(1, @sizeOf(Callout), before, after);
+}
+
+test "BLE NPL mutex and semaphore init return INVALID_PARAM and set the record" {
+    heap_record.reset_for_test();
+    var state: State = undefined;
+    state.init_in_place(.failing);
+    const previous_context = active;
+    active = &state;
+    defer active = previous_context;
+    var handle: Handle = .{ .ptr = null };
+    var before = heap_record.here();
+    var result = mutex_init(&handle);
+    var after = heap_record.here();
+    try std.testing.expectEqual(invalid_param, result);
+    try heap_record.expect_failure_between(1, @sizeOf(Mutex), before, after);
+    before = heap_record.here();
+    result = sem_init(&handle, 0);
+    after = heap_record.here();
+    try std.testing.expectEqual(invalid_param, result);
+    try heap_record.expect_failure_between(2, @sizeOf(rtos.Semaphore), before, after);
     try std.testing.expectEqual(null, handle.ptr);
 }
 
-test "H2 callout init panics when the callout allocation fails" {
-    if (!@hasDecl(@import("root"), "stop_panic_runner")) return error.SkipZigTest;
-    var state: State = .{ .allocator = .failing };
+test "BLE NPL allocation through the coexistence hook allocator sets the record" {
+    heap_record.reset_for_test();
+    var state: State = undefined;
+    state.init_in_place(.failing);
+    var memory: @import("startup_memory.zig").StartupMemory = .{ .backing = state.allocator() };
+    state.hook_allocator = memory.allocator();
+    const previous_context = active;
     active = &state;
+    defer active = previous_context;
     var handle: Handle = .{ .ptr = null };
-    _ = callout_init(&handle, null, no_op_event, null);
+    try std.testing.expectEqual(invalid_param, mutex_init(&handle));
+    try std.testing.expectEqual(1, heap_record.snapshot().count);
+}
+
+test "BLE NPL eventq init fail-stops when its allocation fails" {
+    if (!@hasDecl(@import("root"), "stop_panic_runner")) return error.SkipZigTest;
+    const root = @import("root");
+    heap_record.reset_for_test();
+    var state: State = undefined;
+    state.init_in_place(std.testing.allocator);
+    active = &state;
+    var queues: [2]Handle = @splat(.{ .ptr = null });
+    for (&queues, 0..) |*queue, pass| {
+        if (pass == 1) state.init_in_place(.failing);
+        root.slot_call.before = heap_record.here();
+        eventq_init(queue);
+        root.slot_call.after = heap_record.here();
+    }
+}
+
+test "H2 callout init fail-stops when the callout allocation fails" {
+    if (!@hasDecl(@import("root"), "stop_panic_runner")) return error.SkipZigTest;
+    const root = @import("root");
+    heap_record.reset_for_test();
+    var state: State = undefined;
+    state.init_in_place(std.testing.allocator);
+    try state.init_event_pool(1);
+    active = &state;
+    var handles: [2]Handle = @splat(.{ .ptr = null });
+    for (&handles, 0..) |*handle, pass| {
+        if (pass == 1) state.init_in_place(.failing);
+        root.slot_call.before = heap_record.here();
+        _ = callout_init(handle, null, no_op_event, null);
+        root.slot_call.after = heap_record.here();
+    }
 }
 
 fn check_queued_expiry(comptime reset: bool) !void {
     const expect = std.testing.expectEqual;
-    var state: State = .{ .allocator = std.testing.allocator };
+    var state: State = undefined;
+    state.init_in_place(std.testing.allocator);
     try state.init_event_pool(1);
     defer state.deinit_event_pool();
     const previous_context = active;
@@ -998,7 +1091,8 @@ test "BLE-only NPL callout waits the full interval across timer boundaries" {
             return tick;
         }
     };
-    var state: State = .{ .allocator = std.testing.allocator };
+    var state: State = undefined;
+    state.init_in_place(std.testing.allocator);
     try state.init_event_pool(1);
     defer state.deinit_event_pool();
     const previous_context = active;
@@ -1021,7 +1115,8 @@ test "BLE-only NPL callout waits the full interval across timer boundaries" {
 test "BLE-only NPL callout queries use a continuous millisecond clock across timer rollover" {
     if (!@hasDecl(microzig, "ble_scheduler_test")) return error.SkipZigTest;
     const expect = std.testing.expectEqual;
-    var state: State = .{ .allocator = std.testing.allocator };
+    var state: State = undefined;
+    state.init_in_place(std.testing.allocator);
     try state.init_event_pool(1);
     defer state.deinit_event_pool();
     active = &state;
@@ -1056,7 +1151,8 @@ test "BLE-only NPL callout queries use a continuous millisecond clock across tim
 test "BLE-only NPL returns the FreeRTOS ABI values on failure" {
     if (!@hasDecl(microzig, "ble_scheduler_test")) return error.SkipZigTest;
     const expect = std.testing.expectEqual;
-    var state: State = .{ .allocator = std.mem.Allocator.failing };
+    var state: State = undefined;
+    state.init_in_place(std.mem.Allocator.failing);
     active = &state;
     defer active = undefined;
     var caller: rtos.Task = .{ .context = undefined, .stack = &.{}, .priority = .lowest };

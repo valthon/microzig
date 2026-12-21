@@ -191,11 +191,19 @@ pub const Controller = struct {
             if (active != null) return error.AlreadyStarted;
         }
         const park = if (pair_selected) try Portable.park_for_peer(.ordinary) else {};
-        _ = try self.start_parked(allocator, park, null);
+        _ = try self.start_parked(.{ .first = allocator }, park);
     }
 
-    fn start_parked(self: *Controller, allocator: std.mem.Allocator, park: if (pair_selected) Portable.PeerPark else void, worker: ?*rtos.Task) Error!?Portable.PeerPark.Completion {
-        const reserved = worker != null;
+    /// A first start builds the radio and the NPL state over the
+    /// application's allocator. A restart keeps both and starts the worker
+    /// `Restart.prepare` reserved, so it takes no allocator.
+    const Start = union(enum) {
+        first: std.mem.Allocator,
+        restart: *rtos.Task,
+    };
+
+    fn start_parked(self: *Controller, mode: Start, park: if (pair_selected) Portable.PeerPark else void) Error!?Portable.PeerPark.Completion {
+        const reserved = mode == .restart;
         const cold = pair_selected and park.radio == null and !reserved;
         if (pair_selected and !cold) park_clock.begin_park_wait(park.backstop);
         defer if (pair_selected) park_clock.end_park_wait();
@@ -203,23 +211,26 @@ pub const Controller = struct {
         timer4_requested = false;
         irq_open = false;
         self.queue = .init(&self.storage);
-        if (worker) |task| {
-            check_park(park);
-            self.npl_state.start_prepared(task);
-        } else {
-            errdefer _ = park.finish(false);
-            try radio.init(allocator);
-            errdefer if (!pair_selected or cold) radio.deinit_verified() else radio.deinit_parked(park.backstop);
-            self.npl_state = .{ .allocator = allocator };
-            if (!cold) check_park(park);
-            try self.npl_state.start(@import("timer.zig").coex_task_priority(), between_polls);
+        switch (mode) {
+            .restart => |task| {
+                check_park(park);
+                self.npl_state.start_prepared(task);
+            },
+            .first => |allocator| {
+                errdefer _ = park.finish(false);
+                try radio.init(allocator);
+                errdefer if (!pair_selected or cold) radio.deinit_verified() else radio.deinit_parked(park.backstop);
+                self.npl_state.init_in_place(allocator);
+                if (!cold) check_park(park);
+                try self.npl_state.start(@import("timer.zig").coex_task_priority(), between_polls);
+            },
         }
         if (reserved) {
             self.vendor_memory.replay();
             self.npl_memory.replay();
         } else {
             self.vendor_memory = .{ .backing = shared_heap.route() orelse fatal.panic("BLE vendor heap unavailable after admission") };
-            self.npl_memory = .{ .backing = allocator };
+            self.npl_memory = .{ .backing = self.npl_state.allocator() };
             self.npl_state.hook_allocator = self.npl_memory.allocator();
         }
         {
@@ -357,7 +368,7 @@ pub const Controller = struct {
 
         pub fn cancel(self: Restart) void {
             rtos.detach_task(self.worker);
-            rtos.free_exited_task(self.controller.npl_state.allocator, self.worker);
+            rtos.free_exited_task(self.controller.npl_state.allocator(), self.worker);
         }
 
         pub fn stop_parked(self: Restart) Error!Portable.PeerPark {
@@ -371,7 +382,7 @@ pub const Controller = struct {
 
         pub fn start_parked(self: *Restart, park: Portable.PeerPark) Error!void {
             if (measure_disable) restart_trace.mark(.start_entry);
-            self.completion = self.controller.start_parked(self.controller.npl_state.allocator, park, self.worker) catch
+            self.completion = self.controller.start_parked(.{ .restart = self.worker }, park) catch
                 fatal.panic("shared radio BLE restart failed after controller stop");
         }
     };

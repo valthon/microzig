@@ -422,7 +422,7 @@ pub fn is_from_isr() callconv(.c) bool {
 
 pub fn spin_lock_create() callconv(.c) ?*anyopaque {
     log.debug("spin_lock_create", .{});
-    return semphr_create(1, 1);
+    return semphr_create_at(1, 1, @returnAddress());
 }
 
 pub fn spin_lock_delete(ptr: ?*anyopaque) callconv(.c) void {
@@ -454,10 +454,14 @@ pub fn task_yield_from_isr() callconv(.c) void {
 }
 
 pub fn semphr_create(max_value: u32, init_value: u32) callconv(.c) ?*anyopaque {
+    return semphr_create_at(max_value, init_value, @returnAddress());
+}
+
+fn semphr_create_at(max_value: u32, init_value: u32, caller: usize) ?*anyopaque {
     log.debug("semphr_create {} {}", .{ max_value, init_value });
 
     if (max_value == 0 or init_value > max_value) return null;
-    const sem = callback_allocator().create(rtos.Semaphore) catch {
+    const sem = callback_allocator().createAdvancedWithRetAddr(rtos.Semaphore, null, caller) catch {
         log.warn("failed to allocate semaphore", .{});
         return null;
     };
@@ -583,7 +587,7 @@ pub const WifiBootLocks = struct {
 pub fn mutex_create() callconv(.c) ?*anyopaque {
     log.debug("mutex_create", .{});
 
-    const mutex = callback_allocator().create(RecursiveMutex) catch {
+    const mutex = callback_allocator().createAdvancedWithRetAddr(RecursiveMutex, null, @returnAddress()) catch {
         log.warn("failed to allocate recursive mutex", .{});
         return null;
     };
@@ -639,7 +643,7 @@ pub fn wifi_recursive_mutex_create() callconv(.c) ?*anyopaque {
     if (!rtos.in_isr()) {
         if (eloop_reservation.take_mutex(rtos.get_current_task())) |lock| return lock;
     }
-    return recursive_mutex_create();
+    return recursive_mutex_create_at(@returnAddress());
 }
 
 pub fn wifi_timer_setfn(ptr: ?*anyopaque, callback: ?*anyopaque, arg: ?*anyopaque) callconv(.c) void {
@@ -649,13 +653,17 @@ pub fn wifi_timer_setfn(ptr: ?*anyopaque, callback: ?*anyopaque, arg: ?*anyopaqu
             return;
         }
     }
-    timer_setfn(ptr, callback, arg);
+    timer_setfn_at(ptr, callback, arg, @returnAddress());
 }
 
 pub fn recursive_mutex_create() callconv(.c) ?*anyopaque {
+    return recursive_mutex_create_at(@returnAddress());
+}
+
+fn recursive_mutex_create_at(caller: usize) ?*anyopaque {
     log.debug("recursive_mutex_create", .{});
 
-    const mutex = callback_allocator().create(RecursiveMutex) catch {
+    const mutex = callback_allocator().createAdvancedWithRetAddr(RecursiveMutex, null, caller) catch {
         log.warn("failed to allocate recursive mutex", .{});
         return null;
     };
@@ -708,12 +716,13 @@ pub fn queue_create(capacity: u32, item_len: u32) callconv(.c) ?*anyopaque {
     log.debug("queue_create {} {}", .{ capacity, item_len });
 
     const len = queue_buffer_len(capacity, item_len) orelse return null;
-    const buf: []u8 = callback_allocator().alloc(u8, len) catch {
+    const caller = @returnAddress();
+    const buf: []u8 = callback_allocator().allocAdvancedWithRetAddr(u8, null, len, caller) catch {
         log.warn("failed to allocate queue buffer", .{});
         return null;
     };
 
-    const queue = callback_allocator().create(QueueWrapper) catch {
+    const queue = callback_allocator().createAdvancedWithRetAddr(QueueWrapper, null, caller) catch {
         log.warn("failed to allocate queue", .{});
         callback_allocator().free(buf);
         return null;
@@ -1251,14 +1260,14 @@ pub fn wifi_shutdown_malloc(len: usize) callconv(.c) ?*anyopaque {
     if (!rtos.in_isr()) {
         if (wifi_shutdown.reserve_ioctl(rtos.get_current_task(), len)) |ptr| return ptr;
     }
-    return malloc(len);
+    return blob_osi.malloc_at(len, @returnAddress());
 }
 
 pub fn wifi_shutdown_zalloc(len: usize) callconv(.c) ?*anyopaque {
     if (!rtos.in_isr()) {
         if (wifi_shutdown.reserve_ioctl(rtos.get_current_task(), len)) |ptr| return ptr;
     }
-    return zalloc_internal(len);
+    return zalloc_at(len, @returnAddress());
 }
 
 pub fn wifi_shutdown_free(ptr: ?*anyopaque) callconv(.c) void {
@@ -1985,14 +1994,15 @@ pub const malloc_internal = malloc;
 pub fn realloc_internal(ptr: ?*anyopaque, len: usize) callconv(.c) ?*anyopaque {
     log.debug("realloc {?} {}", .{ ptr, len });
 
-    const old = ptr orelse return malloc(len);
+    const caller = @returnAddress();
+    const old = ptr orelse return blob_osi.malloc_at(len, caller);
     if (len == 0) {
         free(old);
         return null;
     }
 
     const old_len: *const usize = @ptrFromInt(@intFromPtr(old) - 8);
-    const new = malloc(len) orelse return null; // the old block stays valid, as in C
+    const new = blob_osi.malloc_at(len, caller) orelse return null; // the old block stays valid, as in C
     const copy_len = @min(old_len.*, len);
     @memcpy(@as([*]u8, @ptrCast(new))[0..copy_len], @as([*]const u8, @ptrCast(old))[0..copy_len]);
     free(old);
@@ -2002,12 +2012,13 @@ pub fn realloc_internal(ptr: ?*anyopaque, len: usize) callconv(.c) ?*anyopaque {
 pub const calloc_internal = calloc;
 
 pub fn zalloc_internal(len: usize) callconv(.c) ?*anyopaque {
-    if (malloc(len)) |ptr| {
-        @memset(@as([*]u8, @ptrCast(ptr))[0..len], 0);
-        return ptr;
-    }
+    return zalloc_at(len, @returnAddress());
+}
 
-    return null;
+fn zalloc_at(len: usize, caller: usize) ?*anyopaque {
+    const ptr = blob_osi.malloc_at(len, caller) orelse return null;
+    @memset(@as([*]u8, @ptrCast(ptr))[0..len], 0);
+    return ptr;
 }
 
 pub const wifi_malloc = malloc;
@@ -2026,7 +2037,7 @@ pub const WifiPpSlots = PpDeleteCallbacks(&s_pp_task_create_sem, &xphyQueue);
 
 pub const PairWifiSlots = struct {
     pub fn create_sem(max: u32, initial: u32) callconv(.c) ?*anyopaque {
-        return semphr_create(max, initial);
+        return semphr_create_at(max, initial, @returnAddress());
     }
 
     pub fn delete_sem(ptr: ?*anyopaque) callconv(.c) void {
@@ -2160,7 +2171,7 @@ pub fn wifi_create_queue(capacity: c_int, item_len: c_int) callconv(.c) ?*anyopa
     const len = queue_buffer_len(@intCast(capacity), width) orelse return null;
     std.debug.assert(wifi_queue_handle == null);
 
-    const buf: []u8 = callback_allocator().alloc(u8, len) catch {
+    const buf: []u8 = callback_allocator().allocAdvancedWithRetAddr(u8, null, len, @returnAddress()) catch {
         log.warn("failed to allocate queue buffer", .{});
         return null;
     };
@@ -2768,4 +2779,50 @@ test "OSI callbacks take and receive immediately in ISR context" {
     try std.testing.expectEqual(1, queue_recv(&queue, &item, 0));
     try std.testing.expectEqual(42, item);
     try std.testing.expectEqual(-1, queue_recv(&queue, &item, 0));
+}
+
+test "a failed blob allocation slot records its own caller's return address" {
+    const record = @import("heap_record.zig");
+    record.reset_for_test();
+    var task: rtos.Task = .{ .context = undefined, .stack = &.{}, .priority = .lowest };
+    rtos.TestScheduler.init(&task);
+    var route: blob_osi.TestCallbackRoute = .{};
+    route.install(std.testing.allocator);
+    defer route.restore();
+    const old = malloc(8) orelse return error.OutOfMemory;
+    defer {
+        route.reroute(std.testing.allocator);
+        free(old);
+    }
+    route.reroute(.failing);
+
+    const Slot = struct {
+        fn check(count: u32, comptime slot: anytype, args: anytype) !void {
+            const before = record.here();
+            const result = @call(.auto, slot, args);
+            const after = record.here();
+            try std.testing.expectEqual(null, result);
+            try record.expect_failure_between(count, null, before, after);
+        }
+    };
+    var count: u32 = 0;
+    inline for (.{
+        .{ malloc, .{8} },
+        .{ calloc, .{ 2, 8 } },
+        .{ realloc_internal, .{ null, 8 } },
+        .{ realloc_internal, .{ old, 32 } },
+        .{ zalloc_internal, .{8} },
+        .{ wifi_shutdown_malloc, .{8} },
+        .{ wifi_shutdown_zalloc, .{8} },
+        .{ semphr_create, .{ 1, 0 } },
+        .{ spin_lock_create, .{} },
+        .{ mutex_create, .{} },
+        .{ recursive_mutex_create, .{} },
+        .{ wifi_recursive_mutex_create, .{} },
+        .{ queue_create, .{ 2, 4 } },
+        .{ wifi_create_queue, .{ 2, 4 } },
+    }) |case| {
+        count += 1;
+        try Slot.check(count, case[0], case[1]);
+    }
 }

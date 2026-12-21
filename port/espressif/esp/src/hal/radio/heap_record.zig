@@ -154,7 +154,7 @@ pub const Recording = struct {
 
     /// `backing` must not already record (`records`); the callers that
     /// build one check it.
-    pub fn allocator(self: Recording) Allocator {
+    pub inline fn allocator(self: Recording) Allocator {
         return .{ .ptr = @constCast(self.backing), .vtable = &vtable };
     }
 
@@ -198,7 +198,7 @@ pub const Recording = struct {
 
 /// The allocator a recording route hands out over `backing`: `backing`
 /// itself when it already records, otherwise a `Recording` over it.
-pub fn over(backing: *const Allocator) Allocator {
+pub inline fn over(backing: *const Allocator) Allocator {
     if (records(backing.*)) return backing.*;
     return (Recording{ .backing = backing }).allocator();
 }
@@ -262,6 +262,16 @@ pub fn reset_for_test() void {
 pub noinline fn here() usize {
     comptime std.debug.assert(builtin.is_test);
     return @returnAddress();
+}
+
+/// Host tests: the last failure was recorded with a return address between
+/// two `here()` calls, the call site of the slot under test.
+pub fn expect_failure_between(count: u32, last_size: ?usize, before: usize, after: usize) !void {
+    comptime std.debug.assert(builtin.is_test);
+    const snap = snapshot();
+    try std.testing.expectEqual(count, snap.count);
+    if (last_size) |size| try std.testing.expectEqual(size, snap.last_size);
+    try std.testing.expect(snap.last_return_address > before and snap.last_return_address < after);
 }
 
 const testing = std.testing;

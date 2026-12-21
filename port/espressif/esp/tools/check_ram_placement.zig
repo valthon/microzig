@@ -700,8 +700,16 @@ fn add_radio_fatal_roots(arena: std.mem.Allocator, image: Image, roots: *std.Arr
 /// exhaustion record itself, which the fail-stop reads with the flash cache
 /// off.
 fn add_heap_record_roots(arena: std.mem.Allocator, image: Image, roots: *std.ArrayList(Symbol), failures: *usize) !void {
+    // Every radio image allocates through a record writer: the recording
+    // allocator (single-radio callback route, and the BLE NPL in every image)
+    // or the shared heap.
     const recording = try find_optional_object(image, "hal.radio.heap_record.Recording.vtable", "");
     const shared_heap = try find_optional_object(image, "hal.radio.tlsf.Tlsf.vtable", "");
+    const ble = try find_optional_object(image, "hal.radio.ble.npl.funcs", "");
+    if (recording == null and (shared_heap == null or ble != null)) {
+        std.log.err("missing hal.radio.heap_record.Recording.vtable in a radio image", .{});
+        return error.MissingRecordWriter;
+    }
     for ([_]?Symbol{ recording, shared_heap }) |found| {
         if (found) |table| {
             try require_ram_table(image, table);

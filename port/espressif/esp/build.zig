@@ -961,8 +961,8 @@ pub fn build(b: *std.Build) void {
                         "timer worker dispatches",
                         "timer worker stops",
                     },
-                    .ble_only => &.{ "BLE-only ", "BLE controller " },
-                    .h2_ble_only => &.{ "BLE controller ", "BLE-only NPL" },
+                    .ble_only => &.{ "BLE-only ", "BLE controller ", "BLE ExtFuncs malloc", "BLE NPL mutex and semaphore init" },
+                    .h2_ble_only => &.{ "BLE controller ", "BLE-only NPL", "BLE ExtFuncs malloc", "BLE NPL mutex and semaphore init" },
                 },
             });
             host_microzig.addImport("hal-under-test", unit_tests.root_module);
@@ -991,6 +991,7 @@ pub fn build(b: *std.Build) void {
                 .{ "installed Wi-Fi ISR give and yield request deferred dispatch", "" },
                 .{ "public raw TX honors the claim and rejects a nested blocking write", "" },
                 .{ "BLE NPL event init fail-stops when the event pool is exhausted", "BLE NPL event pool exhausted" },
+                .{ "blob malloc returns null, sets the record and logs once per episode", "" },
             } else if (radios == .paired_lifecycle) &.{
                 .{ "paired restore panics when local recovery cannot rearm RX", "shared radio 802.15.4 rearm failed" },
                 .{ "paired park settlement panics after unverified local recovery", "shared radio 802.15.4 park retirement failed" },
@@ -1005,7 +1006,6 @@ pub fn build(b: *std.Build) void {
                 .{ "paired NPL backstop panics when it ends a blocking wait in the scheduler", "shared radio BLE NPL semaphore pend passed the reset backstop" },
                 .{ "paired NPL delay panics when it would end past the backstop", "shared radio BLE NPL delay ends past the reset backstop" },
             } else if (radios == .h2_ble_only) &.{
-                .{ "H2 callout init panics when the callout allocation fails", "BLE NPL allocation failed" },
                 .{ "BLE NPL event init fail-stops when the event pool is exhausted", "BLE NPL event pool exhausted" },
                 .{ "BLE-only NPL callout init handles event pool exhaustion", "BLE NPL event pool exhausted" },
             } else if (radios == .ble_only) &.{
@@ -1014,6 +1014,7 @@ pub fn build(b: *std.Build) void {
                 .{ "timer worker cannot release its own final reference", "radio timer worker cannot release its own final reference" },
                 .{ "installed Wi-Fi ISR give and yield request deferred dispatch", "" },
                 .{ "ISR queue send and yield are silent with OSI debug logging enabled", "" },
+                .{ "blob malloc returns null, sets the record and logs once per episode", "" },
             };
             // Probes whose third word is the runner's scenario: `record ...`
             // requires the fail-stop to pass the exhaustion record.
@@ -1021,6 +1022,19 @@ pub fn build(b: *std.Build) void {
             const scenario_probes: []const ScenarioProbe = switch (radios) {
                 .coex => &.{
                     .{ "timer_setfn fail-stops with the record when the timer node allocation fails", "radio timer_setfn: out of memory", "record caller" },
+                    .{ "the Wi-Fi timer slot fail-stops with the record when the timer node allocation fails", "radio timer_setfn: out of memory", "record caller" },
+                    .{ "BLE NPL eventq init fail-stops when its allocation fails", "BLE NPL allocation failed", "record caller" },
+                },
+                .wifi_only => &.{
+                    .{ "timer_setfn fail-stops with the record when the timer node allocation fails", "radio timer_setfn: out of memory", "record caller" },
+                    .{ "the Wi-Fi timer slot fail-stops with the record when the timer node allocation fails", "radio timer_setfn: out of memory", "record caller" },
+                },
+                .ble_only => &.{
+                    .{ "BLE NPL eventq init fail-stops when its allocation fails", "BLE NPL allocation failed", "record caller" },
+                },
+                .h2_ble_only => &.{
+                    .{ "H2 callout init fail-stops when the callout allocation fails", "BLE NPL allocation failed", "record caller" },
+                    .{ "BLE NPL eventq init fail-stops when its allocation fails", "BLE NPL allocation failed", "record caller" },
                 },
                 else => &.{},
             };

@@ -216,7 +216,7 @@ pub fn Core(comptime Chip: type) type {
                 }
                 pin_admission(admission);
                 self.queue = .init(&self.storage);
-                self.npl_state = .{ .allocator = allocator };
+                self.npl_state.init_in_place(allocator);
                 active = self;
                 @atomicStore(Phase, &self.phase, .starting, .release);
                 return admission;
@@ -695,6 +695,19 @@ pub fn Core(comptime Chip: type) type {
             try expect(0, ext_funcs.intr_free(&handle));
             try expect(0x102, ext_funcs.intr_free(&stale));
             try expect(null, stale);
+        }
+
+        pub fn test_malloc_record() !void {
+            if (!@hasDecl(microzig, "ble_scheduler_test")) return error.SkipZigTest;
+            const record = @import("../heap_record.zig");
+            record.reset_for_test();
+            blob_osi.gpa = std.mem.Allocator.failing;
+            defer blob_osi.gpa = undefined;
+            const before = record.here();
+            const result = ext_funcs.malloc(16);
+            const after = record.here();
+            try std.testing.expectEqual(null, result);
+            try record.expect_failure_between(1, blob_osi.prefixed_len(16).?, before, after);
         }
 
         pub fn test_hci_loss() !void {
