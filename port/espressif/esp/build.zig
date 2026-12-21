@@ -997,6 +997,9 @@ pub fn build(b: *std.Build) void {
                 .{ "public raw TX honors the claim and rejects a nested blocking write", "" },
                 .{ "BLE NPL event init fail-stops when the event pool is exhausted", "BLE NPL event pool exhausted" },
                 .{ "blob malloc returns null, sets the record and logs once per episode", "" },
+                .{ "the bench fault fails only the arming task's allocation, once", "" },
+                .{ "the bench fault site disarms after its allocation returns", "" },
+                .{ "the shared heap consumes the armed bench fault without touching its pool", "" },
             } else if (radios == .paired_lifecycle) &.{
                 .{ "paired restore panics when local recovery cannot rearm RX", "shared radio 802.15.4 rearm failed" },
                 .{ "paired park settlement panics after unverified local recovery", "shared radio 802.15.4 park retirement failed" },
@@ -1016,7 +1019,7 @@ pub fn build(b: *std.Build) void {
             } else if (radios == .ble_only) &.{
                 .{ "BLE NPL event init fail-stops when the event pool is exhausted", "BLE NPL event pool exhausted" },
             } else if (radios == .fail_stop or radios == .fail_stop_wifi_only) &.{
-                // none
+                .{ "the bench blob_malloc fault does not arm inside a reported blob call", "" },
             } else &.{
                 .{ "timer worker cannot release its own final reference", "radio timer worker cannot release its own final reference" },
                 .{ "installed Wi-Fi ISR give and yield request deferred dispatch", "" },
@@ -1031,17 +1034,22 @@ pub fn build(b: *std.Build) void {
                     .{ "timer_setfn fail-stops with the record when the timer node allocation fails", "radio timer_setfn: out of memory", "record caller" },
                     .{ "the Wi-Fi timer slot fail-stops with the record when the timer node allocation fails", "radio timer_setfn: out of memory", "record caller" },
                     .{ "BLE NPL eventq init fail-stops when its allocation fails", "BLE NPL allocation failed", "record caller" },
+                    .{ "the bench fault at timer_setfn skips a HAL registration and stops the blob's", "radio timer_setfn: out of memory", "record reached" },
+                    .{ "the bench fault at NPL eventq init takes the NPL fail-stop", "BLE NPL allocation failed", "record reached" },
                 },
                 .wifi_only => &.{
                     .{ "timer_setfn fail-stops with the record when the timer node allocation fails", "radio timer_setfn: out of memory", "record caller" },
                     .{ "the Wi-Fi timer slot fail-stops with the record when the timer node allocation fails", "radio timer_setfn: out of memory", "record caller" },
+                    .{ "the bench fault at timer_setfn skips a HAL registration and stops the blob's", "radio timer_setfn: out of memory", "record reached" },
                 },
                 .ble_only => &.{
                     .{ "BLE NPL eventq init fail-stops when its allocation fails", "BLE NPL allocation failed", "record caller" },
+                    .{ "the bench fault at NPL eventq init takes the NPL fail-stop", "BLE NPL allocation failed", "record reached" },
                 },
                 .h2_ble_only => &.{
                     .{ "H2 callout init fail-stops when the callout allocation fails", "BLE NPL allocation failed", "record caller" },
                     .{ "BLE NPL eventq init fail-stops when its allocation fails", "BLE NPL allocation failed", "record caller" },
+                    .{ "the bench fault at NPL eventq init takes the NPL fail-stop", "BLE NPL allocation failed", "record reached" },
                 },
                 .fail_stop => &.{
                     .{ "the fail-stop option stops on the first failed blob slot allocation", "radio heap allocation failed", "record" },
@@ -1049,12 +1057,14 @@ pub fn build(b: *std.Build) void {
                     .{ "the fail-stop option stops on a failed blob task create", "radio heap allocation failed", "record" },
                     .{ "the fail-stop option stops on a slot failure in an ISR that interrupted a marked task", "radio heap allocation failed", "record" },
                     .{ "the fail-stop option stops on another task's slot failure during a marked call", "radio heap allocation failed", "record" },
+                    .{ "the bench fault at blob malloc takes the fail-stop option's stop", "radio heap allocation failed", "record reached" },
                 },
                 .fail_stop_wifi_only => &.{
                     .{ "the fail-stop option stops on the first failed blob slot allocation", "radio heap allocation failed", "record" },
                     .{ "the fail-stop option stops on a failed blob task create", "radio heap allocation failed", "record" },
                     .{ "the fail-stop option stops on a slot failure in an ISR that interrupted a marked task", "radio heap allocation failed", "record" },
                     .{ "the fail-stop option stops on another task's slot failure during a marked call", "radio heap allocation failed", "record" },
+                    .{ "the bench fault at blob malloc takes the fail-stop option's stop", "radio heap allocation failed", "record reached" },
                 },
                 else => &.{},
             };

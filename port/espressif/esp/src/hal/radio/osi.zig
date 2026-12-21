@@ -1823,8 +1823,12 @@ fn timer_setfn_at(ets_timer_ptr: ?*anyopaque, callback_ptr: ?*anyopaque, arg: ?*
 
     const ets_timer: *c.ets_timer = @ptrCast(@alignCast(ets_timer_ptr));
     const callback: timer.CallbackFn = @ptrCast(@alignCast(callback_ptr));
+    // The bench fault site is this slot, not `timer.setfn_at`, which the HAL
+    // also calls and whose failure it returns as an error.
+    heap_record.fault_site(.timer_setfn);
     // The void ABI cannot report a failed registration to the caller.
     timer.setfn_at(callback_allocator(), ets_timer, callback, arg, caller) catch fatal.stop(fatal.timer_setfn);
+    heap_record.fault_site_done(.timer_setfn);
 }
 
 pub fn timer_arm_us(ets_timer_ptr: ?*anyopaque, us: u32, repeat: bool) callconv(.c) void {

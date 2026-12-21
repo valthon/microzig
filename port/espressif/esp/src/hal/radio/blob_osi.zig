@@ -77,7 +77,9 @@ pub fn malloc_at(len: usize, caller: usize) ?*anyopaque {
     log.debug("malloc {}", .{len});
 
     const alloc_len = prefixed_len(len) orelse return null;
+    heap_record.fault_site(.blob_malloc);
     const result = callback_allocator().rawAlloc(alloc_len, allocation_alignment, caller);
+    heap_record.fault_site_done(.blob_malloc);
     const buf = result orelse {
         if (heap_record.claim_log()) log.warn("failed to allocate memory: {}", .{len});
         heap_record.slot_failed();
@@ -263,6 +265,31 @@ test "the fail-stop option stops on another task's slot failure during a marked 
     _ = heap_record.begin_reported();
     callbacks.host_current = &other;
     _ = malloc(8);
+}
+
+test "the bench fault at blob malloc takes the fail-stop option's stop" {
+    if (!fail_stop_probe()) return error.SkipZigTest;
+    heap_record.reset_for_test();
+    var route: TestCallbackRoute = .{};
+    route.install(std.testing.allocator);
+    heap_record.test_fault_site = .blob_malloc;
+    _ = malloc(8);
+}
+
+test "the bench blob_malloc fault does not arm inside a reported blob call" {
+    if (comptime !fail_stop_probe()) return error.SkipZigTest;
+    const root = @import("root");
+    heap_record.reset_for_test();
+    root.esp_coex_fault_reached = false;
+    var route: TestCallbackRoute = .{};
+    route.install(std.testing.allocator);
+    defer route.restore();
+    heap_record.test_fault_site = .blob_malloc;
+    defer heap_record.test_fault_site = null;
+    const saved = heap_record.begin_reported();
+    free(malloc(8) orelse return error.OutOfMemory);
+    heap_record.end_reported(saved);
+    try std.testing.expect(!root.esp_coex_fault_reached);
 }
 
 test "blob malloc returns null, sets the record and logs once per episode" {

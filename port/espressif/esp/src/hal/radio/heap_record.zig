@@ -53,6 +53,37 @@ inline fn cs_leave(cs: Masked) void {
 pub const fail_stop = @import("../rtos.zig").radio_fail_stop;
 /// The mark `begin_reported` saves; nothing without the option.
 pub const ReportedMark = if (fail_stop) bool else void;
+const root = @import("root");
+const Task = @import("../rtos.zig").Task;
+
+/// The blob slot a bench image fails once (docs/design/esp-radio.md,
+/// "Test plan"): the root's `esp_radio_heap_fault`.
+pub const FaultSite = enum { timer_setfn, npl_eventq_init, blob_malloc };
+/// A bench root names a fault site. In host tests the radio-probes runner
+/// declares `esp_radio_heap_fault_host` and a test picks the site at run time
+/// in `test_fault_site`.
+pub const fault_bench = @hasDecl(root, "esp_radio_heap_fault") or
+    (builtin.is_test and @hasDecl(root, "esp_radio_heap_fault_host"));
+/// Host tests: the site the bench fault fails.
+pub var test_fault_site: ?FaultSite = null;
+const Fault = struct {
+    /// The task whose next allocation through a record writer fails.
+    armed: ?*Task = null,
+    fired: bool = false,
+    /// The name of the task the fault fired on, copied when it fires so the
+    /// fail-stop can print it from RAM.
+    task_name: [16]u8 = undefined,
+    task_name_len: u8 = 0,
+};
+var fault: if (fault_bench) Fault else void = if (fault_bench) .{} else {};
+
+comptime {
+    if (@hasDecl(root, "esp_radio_heap_fault")) {
+        const site: FaultSite = root.esp_radio_heap_fault;
+        if (site == .blob_malloc and !fail_stop)
+            @compileError("the blob_malloc bench fault needs hal.radio.fail_stop_on_allocation_failure");
+    }
+}
 
 // The unguarded reads below are single aligned loads, atomic on these
 // single-core chips. They are volatile rather than `@atomicLoad`, which the
@@ -144,6 +175,81 @@ pub inline fn snapshot_masked() Snapshot {
     return record;
 }
 
+inline fn fault_selected(comptime site: FaultSite) bool {
+    const selected: ?FaultSite = if (@hasDecl(root, "esp_radio_heap_fault")) root.esp_radio_heap_fault else test_fault_site;
+    return if (selected) |chosen| chosen == site else false;
+}
+
+/// Called immediately before an injectable site's allocation. When `site`
+/// is the bench root's and the fault has not fired, arms the fault with the
+/// current task. A `blob_malloc` site arms only outside a reported blob
+/// call. Empty without a bench root.
+pub inline fn fault_site(comptime site: FaultSite) void {
+    if (comptime !fault_bench or (site == .blob_malloc and !fail_stop)) return;
+    if (!fault_selected(site) or in_isr()) return;
+    const task = current_task();
+    if (comptime site == .blob_malloc) {
+        if (task.reports_allocation_failure) return;
+    }
+    const cs = cs_enter();
+    defer cs_leave(cs);
+    if (!fault.fired and fault.armed == null) fault.armed = task;
+}
+
+/// Called after the site's allocation returns, so an armed fault never
+/// outlives its site.
+pub inline fn fault_site_done(comptime site: FaultSite) void {
+    if (comptime !fault_bench or (site == .blob_malloc and !fail_stop)) return;
+    if (!fault_selected(site) or in_isr()) return;
+    const task = current_task();
+    const cs = cs_enter();
+    defer cs_leave(cs);
+    if (fault.armed) |armed| {
+        if (armed == task) fault.armed = null;
+    }
+}
+
+/// The record writers' first check. On a call from the arming task outside
+/// an ISR it disarms the fault, sets the root's `esp_coex_fault_reached` and
+/// returns true; the writer then takes its failure path without touching the
+/// heap. Comptime-false without a bench root.
+pub inline fn fault_fires() bool {
+    if (comptime !fault_bench) return false;
+    @setRuntimeSafety(false);
+    if (in_isr()) return false;
+    const task = current_task();
+    const cs = cs_enter();
+    defer cs_leave(cs);
+    const armed = fault.armed orelse return false;
+    if (armed != task) return false;
+    fault.armed = null;
+    fault.fired = true;
+    if (task.name) |name| {
+        const len = @min(name.len, fault.task_name.len);
+        for (0..len) |index| fault.task_name[index] = name[index];
+        fault.task_name_len = @intCast(len);
+    }
+    root.esp_coex_fault_reached = true;
+    return true;
+}
+
+/// A bench root's verdict suffix, `; heap fault <site> fired in task
+/// <name>` or `; heap fault <site> not fired`, written from RAM with the
+/// interrupts masked. Empty without a bench root.
+pub inline fn write_fault_landing(sink: anytype) void {
+    if (comptime !@hasDecl(root, "esp_radio_heap_fault")) return;
+    @setRuntimeSafety(false);
+    const Text = struct {
+        const site linksection(".dram1.radio_fatal") = ("; heap fault " ++ @tagName(@as(FaultSite, root.esp_radio_heap_fault))).*;
+        const fired linksection(".dram1.radio_fatal") = " fired in task ".*;
+        const not_fired linksection(".dram1.radio_fatal") = " not fired".*;
+    };
+    write_text(sink, &Text.site);
+    if (!fault.fired) return write_text(sink, &Text.not_fired);
+    write_text(sink, &Text.fired);
+    write_text(sink, fault.task_name[0..fault.task_name_len]);
+}
+
 /// The address of `tlsf.zig:Tlsf.vtable`, which `Tlsf.allocator` stores, so an
 /// image that never builds a TLSF heap does not link one for `records`.
 /// Before any heap is built no allocator can carry that vtable.
@@ -178,6 +284,10 @@ pub const Recording = struct {
     fn alloc(ctx: *anyopaque, len: usize, alignment: Alignment, ret_addr: usize) linksection(".ram_text") ?[*]u8 {
         @setRuntimeSafety(false);
         const backing: *const Allocator = @ptrCast(@alignCast(ctx));
+        if (fault_fires()) {
+            write_failure(len, ret_addr);
+            return null;
+        }
         const before = sequence_snapshot();
         const result = backing.rawAlloc(len, alignment, ret_addr) orelse {
             write_failure(len, ret_addr);
@@ -297,6 +407,7 @@ pub fn reset_for_test() void {
     comptime std.debug.assert(builtin.is_test);
     record = .{};
     if (fail_stop) callbacks.current_task().reports_allocation_failure = false;
+    if (fault_bench) fault = .{};
 }
 
 /// Host tests: this call's return address. Two calls bracket a call site
@@ -522,4 +633,86 @@ test "the shared heap writes the record when it is exhausted" {
     snap = snapshot();
     try testing.expect(!snap.episode_open);
     try testing.expectEqual(1, snap.count);
+}
+
+test "the bench fault fails only the arming task's allocation, once" {
+    if (comptime !fault_bench) return error.SkipZigTest;
+    const rtos = @import("../rtos.zig");
+    reset_for_test();
+    root.esp_coex_fault_reached = false;
+    var task: Task = .{ .context = undefined, .stack = &.{}, .priority = .lowest };
+    var other: Task = .{ .context = undefined, .stack = &.{}, .priority = .lowest };
+    callbacks.host_current = &task;
+    defer callbacks.host_current = null;
+    test_fault_site = .npl_eventq_init;
+    defer test_fault_site = null;
+    const backing = std.testing.allocator;
+    const gpa = (Recording{ .backing = &backing }).allocator();
+
+    // Another site does not arm.
+    fault_site(.timer_setfn);
+    gpa.free(try gpa.alloc(u8, 8));
+    fault_site_done(.timer_setfn);
+
+    fault_site(.npl_eventq_init);
+    {
+        const isr = rtos.TestScheduler.enter_isr();
+        defer isr.leave();
+        gpa.free(try gpa.alloc(u8, 8));
+    }
+    callbacks.host_current = &other;
+    gpa.free(try gpa.alloc(u8, 8));
+    callbacks.host_current = &task;
+    try std.testing.expect(!root.esp_coex_fault_reached);
+    try std.testing.expectEqual(0, snapshot().count);
+    try std.testing.expectError(error.OutOfMemory, gpa.alloc(u8, 24));
+    fault_site_done(.npl_eventq_init);
+    try std.testing.expect(root.esp_coex_fault_reached);
+    try std.testing.expectEqual(1, snapshot().count);
+    try std.testing.expectEqual(24, snapshot().last_size);
+
+    // It has fired: the site does not arm again.
+    fault_site(.npl_eventq_init);
+    gpa.free(try gpa.alloc(u8, 8));
+    fault_site_done(.npl_eventq_init);
+    try std.testing.expectEqual(1, snapshot().count);
+}
+
+test "the bench fault site disarms after its allocation returns" {
+    if (comptime !fault_bench) return error.SkipZigTest;
+    reset_for_test();
+    root.esp_coex_fault_reached = false;
+    test_fault_site = .timer_setfn;
+    defer test_fault_site = null;
+    const backing = std.testing.allocator;
+    const gpa = (Recording{ .backing = &backing }).allocator();
+    fault_site(.timer_setfn);
+    fault_site_done(.timer_setfn);
+    gpa.free(try gpa.alloc(u8, 8));
+    try std.testing.expect(!root.esp_coex_fault_reached);
+    // A fault that never fired arms at the next pass through the site.
+    fault_site(.timer_setfn);
+    try std.testing.expectError(error.OutOfMemory, gpa.alloc(u8, 8));
+    try std.testing.expect(root.esp_coex_fault_reached);
+}
+
+test "the shared heap consumes the armed bench fault without touching its pool" {
+    if (comptime !fault_bench) return error.SkipZigTest;
+    const Tlsf = @import("tlsf.zig").Tlsf;
+    reset_for_test();
+    root.esp_coex_fault_reached = false;
+    test_fault_site = .timer_setfn;
+    defer test_fault_site = null;
+    var buffer: [2048]u8 align(16) = undefined;
+    var heap: Tlsf = try .init(&buffer);
+    const gpa = heap.allocator();
+    const free_before = heap.free_bytes;
+    fault_site(.timer_setfn);
+    try std.testing.expectError(error.OutOfMemory, gpa.alloc(u8, 40));
+    fault_site_done(.timer_setfn);
+    try std.testing.expect(root.esp_coex_fault_reached);
+    try std.testing.expectEqual(1, snapshot().count);
+    try std.testing.expectEqual(40, snapshot().last_size);
+    try std.testing.expectEqual(free_before, heap.free_bytes);
+    gpa.free(try gpa.alloc(u8, 40));
 }

@@ -68,6 +68,7 @@ pub noinline fn panic(step: []const u8) linksection(".ram_text") noreturn {
         while (true) {
             console.write_text(if (pass) &verdict.pass else &verdict.fail);
             for (step) |byte| console.write(byte);
+            heap_record.write_fault_landing(&console);
             end_line(&console);
             write_record(&console);
             ets_delay_us(1_000_000);

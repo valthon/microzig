@@ -214,7 +214,9 @@ pub fn current_task() linksection(".ram_text") callconv(.c) ?*anyopaque {
     return task.ble.handle orelse task;
 }
 fn eventq_init(h: *Handle) callconv(.c) void {
+    heap_record.fault_site(.npl_eventq_init);
     const q = alloc(EventQueue, @returnAddress());
+    heap_record.fault_site_done(.npl_eventq_init);
     q.* = .{};
     h.ptr = q;
 }
@@ -941,6 +943,17 @@ test "BLE NPL eventq init fail-stops when its allocation fails" {
         eventq_init(queue);
         root.slot_call.after = heap_record.here();
     }
+}
+
+test "the bench fault at NPL eventq init takes the NPL fail-stop" {
+    if (!@hasDecl(@import("root"), "stop_panic_runner")) return error.SkipZigTest;
+    heap_record.reset_for_test();
+    var state: State = undefined;
+    state.init_in_place(std.testing.allocator);
+    active = &state;
+    heap_record.test_fault_site = .npl_eventq_init;
+    var queue: Handle = .{ .ptr = null };
+    eventq_init(&queue);
 }
 
 test "H2 callout init fail-stops when the callout allocation fails" {

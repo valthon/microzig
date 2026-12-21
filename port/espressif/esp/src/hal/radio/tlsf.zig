@@ -200,6 +200,10 @@ pub const Tlsf = struct {
         const self: *Tlsf = @ptrCast(@alignCast(ptr));
         self.mutex.lock();
         defer self.mutex.unlock();
+        if (heap_record.fault_fires()) {
+            heap_record.write_failure_locked(len, ret_addr);
+            return null;
+        }
         const before = heap_record.sequence_snapshot();
         const result = self.alloc_locked(len, @as(usize, 1) << @backingInt(alignment)) orelse {
             heap_record.write_failure_locked(len, ret_addr);

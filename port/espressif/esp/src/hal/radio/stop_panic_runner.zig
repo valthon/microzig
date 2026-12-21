@@ -6,6 +6,7 @@
 //! to pass a record with a nonzero count; its further words `size=<n>` and
 //! `logs=<n>` require that last failed size and that many OSI log lines, and
 //! `caller` a return address inside the bounds in `slot_call`.
+//! The word `reached` requires the radio heap bench fault to have fired.
 const builtin = @import("builtin");
 const std = @import("std");
 
@@ -25,6 +26,12 @@ pub var isr_yield_requests: usize = 0;
 /// The addresses around a probe's slot call. A slot that stops does not
 /// return, so the probe first makes the same call with memory to set `after`.
 pub var slot_call: struct { before: usize = 0, after: usize = 0 } = .{};
+
+/// The radio heap bench fault's host form: a test selects the site in
+/// `heap_record.test_fault_site`.
+pub const esp_radio_heap_fault_host = {};
+/// Set by the record writer that consumes the bench fault.
+pub var esp_coex_fault_reached = false;
 
 fn count_osi_logs(comptime _: std.log.Level, comptime scope: @EnumLiteral(), comptime _: []const u8, _: anytype) void {
     if (scope == .esp_radio_osi) osi_logs += 1;
@@ -63,6 +70,8 @@ fn record_matches(count: u32, last_size: usize, last_return_address: usize) bool
             if (logs != osi_logs) return false;
         } else if (std.mem.eql(u8, word, "caller")) {
             if (last_return_address <= slot_call.before or last_return_address >= slot_call.after) return false;
+        } else if (std.mem.eql(u8, word, "reached")) {
+            if (!esp_coex_fault_reached) return false;
         } else return false;
     }
     return true;

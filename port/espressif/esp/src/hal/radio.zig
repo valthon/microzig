@@ -253,6 +253,10 @@ pub fn heap_exhaustion() linksection(".ram_text") @import("radio/heap_record.zig
     return @import("radio/heap_record.zig").snapshot();
 }
 
+/// A bench root's `esp_radio_heap_fault` names the one allocation site it
+/// fails (docs/design/esp-radio.md, "Test plan").
+pub const HeapFaultSite = @import("radio/heap_record.zig").FaultSite;
+
 pub const DeinitError = error{WouldBlock};
 
 pub fn deinit() if (coex_enabled) DeinitError!void else void {

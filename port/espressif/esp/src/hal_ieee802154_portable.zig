@@ -100,6 +100,7 @@ pub const radio = struct {
     pub const ieee802154 = @compileError("select exactly one IEEE 802.15.4 driver");
     pub const ieee802154_portable = @import("hal/radio/ieee802154/portable.zig");
     pub const Portable802154 = ieee802154_portable.Options;
+    pub const HeapFaultSite = common.radio.HeapFaultSite;
 
     pub const bluetooth = if (ieee802154_coex_layout)
         @import("hal/radio/bluetooth_coex.zig")

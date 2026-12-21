@@ -21,6 +21,8 @@
 //! In --esp154 mode, check the linked slot-29 handler and its TX launch closure
 //! with no exceptions for flash references. Runtime Notify targets are outside
 //! the relocation graph.
+//! With --radio-fatal-only, check only the radio fail-stop and exhaustion
+//! record roots, so a Debug image can show they hold without inlining.
 //! Scan unrelated maskers only in USB logger modes. Use --verbose after the
 //! mode flags to report allowlist entries that matched no mask in the image.
 const std = @import("std");
@@ -159,7 +161,7 @@ const Image = struct {
 };
 
 const WalkPolicy = enum { general, budgeted, esp154, c3_sleep };
-const Mode = enum { scheduler, scheduler_and_ble, ble_only, clock, esp154, usj, usj_c3, usj_zero, usj_zero_c3, c3_sleep };
+const Mode = enum { scheduler, scheduler_and_ble, ble_only, clock, esp154, usj, usj_c3, usj_zero, usj_zero_c3, c3_sleep, radio_fatal_only };
 
 pub fn main(init: std.process.Init) !void {
     const arena = init.arena.allocator();
@@ -168,9 +170,13 @@ pub fn main(init: std.process.Init) !void {
     var options = args[2..];
     // The radio fail-stop roots combine with every mode but --c3-sleep, which
     // walks its own roots alone, so the flag may appear anywhere.
+    // `--radio-fatal-only` checks those roots alone: a Debug image, where the
+    // scheduler and the vendor-table roots still lean on ReleaseSmall inlining.
     var radio_fatal = false;
+    var radio_fatal_only = false;
     for (options, 0..) |option, index| {
-        if (!std.mem.eql(u8, option, "--radio-fatal")) continue;
+        radio_fatal_only = std.mem.eql(u8, option, "--radio-fatal-only");
+        if (!radio_fatal_only and !std.mem.eql(u8, option, "--radio-fatal")) continue;
         radio_fatal = true;
         const rest = try arena.alloc([:0]const u8, options.len - 1);
         @memcpy(rest[0..index], options[0..index]);
@@ -178,8 +184,8 @@ pub fn main(init: std.process.Init) !void {
         options = rest;
         break;
     }
-    var mode: Mode = .scheduler;
-    if (options.len != 0) {
+    var mode: Mode = if (radio_fatal_only) .radio_fatal_only else .scheduler;
+    if (options.len != 0 and !radio_fatal_only) {
         if (std.mem.eql(u8, options[0], "--ble")) {
             mode = .scheduler_and_ble;
             options = options[1..];
@@ -282,8 +288,9 @@ fn check(arena: std.mem.Allocator, bytes: []const u8, mode: Mode, shared_heap: b
             failures += try add_clock_roots(arena, image, &roots);
             failures += try check_budgeted_masks(arena, image, &roots, mode, verbose);
         },
+        .radio_fatal_only => {},
     }
-    try add_radio_table_roots(arena, image, &roots, &failures, mode, wifi_table);
+    if (mode != .radio_fatal_only) try add_radio_table_roots(arena, image, &roots, &failures, mode, wifi_table);
     if (radio_fatal) try add_radio_fatal_roots(arena, image, &roots, &failures);
     if (fault_trap) {
         const handler = image.named("coex_ieee802154.trap_handler") orelse return error.MissingFaultTrapHandler;

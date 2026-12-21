@@ -71,6 +71,7 @@ declare -Ar excluded=(
     ["(^|_)bench_sfd_service_latency$"]='IEEE 802.15.4 bench image'
     ["(^|_)selftest_coex_wifi_ble$"]='Wi-Fi and BLE coexistence self-test'
     ["(^|_)selftest_coex_ble_peer$"]='BLE peer for the coexistence self-test'
+    ["(^|_)bench_heap_fault_"]='radio heap exhaustion bench image'
 )
 
 mkdir -p -- "$repo/.zig-cache"

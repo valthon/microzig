@@ -44,6 +44,10 @@ pub fn heap_exhaustion() linksection(".ram_text") @import("heap_record.zig").Sna
     return @import("heap_record.zig").snapshot();
 }
 
+/// A bench root's `esp_radio_heap_fault` names the one allocation site it
+/// fails (docs/design/esp-radio.md, "Test plan").
+pub const HeapFaultSite = @import("heap_record.zig").FaultSite;
+
 fn unsupported(comptime name: []const u8) type {
     compatibility.require_not_esp32_h2("hal.radio." ++ name);
     return void;

@@ -781,6 +781,26 @@ test "the Wi-Fi timer slot fail-stops with the record when the timer node alloca
     stop_in_timer_slot(@import("osi.zig").wifi_timer_setfn, &route);
 }
 
+test "the bench fault at timer_setfn skips a HAL registration and stops the blob's" {
+    const root = @import("root");
+    if (!@hasDecl(root, "stop_panic_runner")) return error.SkipZigTest;
+    const heap_record = @import("heap_record.zig");
+    const blob_osi = @import("blob_osi.zig");
+    heap_record.reset_for_test();
+    const noop = struct {
+        fn run(_: ?*anyopaque) callconv(.c) void {}
+    }.run;
+    var route: blob_osi.TestCallbackRoute = .{};
+    route.install(std.testing.allocator);
+    heap_record.test_fault_site = .timer_setfn;
+    // As the PHY tracking timer: the HAL returns this failure as an error.
+    var hal_key: c.ets_timer = std.mem.zeroes(c.ets_timer);
+    try setfn(blob_osi.callback_allocator(), &hal_key, noop, null);
+    try std.testing.expect(!root.esp_coex_fault_reached);
+    var blob_key: c.ets_timer = std.mem.zeroes(c.ets_timer);
+    @import("osi.zig").timer_setfn(&blob_key, @ptrCast(@constCast(&noop)), null);
+}
+
 test "a late repeat advances to the next period on its original phase" {
     const noop = struct {
         fn run(_: ?*anyopaque) callconv(.c) void {}
