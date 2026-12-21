@@ -16,6 +16,7 @@ pub const Entropy = crypto.Entropy;
 // The portable application layer (docs/design/zigbee-api.md).
 const device = @import("device.zig");
 const application = @import("application.zig");
+const esp_backend = @import("esp_backend.zig");
 pub const zcl = @import("zcl.zig");
 pub const testing = @import("testing.zig");
 pub const Device = device.Device;
@@ -47,6 +48,10 @@ pub const Origin = application.Origin;
 pub const AttributeChange = application.AttributeChange;
 pub const Response = application.Response;
 pub const Report = application.Report;
+/// The ESP backend of `Application` (docs/design/zigbee-api.md table 7).
+pub const esp = struct {
+    pub const Backend = esp_backend.Backend;
+};
 /// The backend contract (table 7), for backends outside this package.
 pub const backend = struct {
     pub const Sink = application.Sink;
@@ -97,6 +102,8 @@ pub fn Node(comptime config: Config) type {
 
         owner_state: owner.Owner,
         store: config.Datasets,
+        /// The `Application` backend over this node: valid once `init` succeeds.
+        backend: esp_backend.Backend,
 
         /// The node and radio handles must stay at stable addresses until deinit.
         pub fn init(self: *Self, options: Options) error{ Busy, Unsupported, CoreInit }!void {
@@ -121,6 +128,18 @@ pub fn Node(comptime config: Config) type {
                 self.store.deinit();
             }
             if (c.ezb_core_init() != c.EZB_ERR_NONE) return error.CoreInit;
+            self.backend = .{
+                .owner = &self.owner_state,
+                .node = .{ .context = self, .process = process_erased, .next_deadline = next_deadline_erased },
+            };
+        }
+
+        fn process_erased(context: *anyopaque) void {
+            @as(*Self, @ptrCast(@alignCast(context))).process();
+        }
+
+        fn next_deadline_erased(context: *anyopaque) ?u64 {
+            return @as(*const Self, @ptrCast(@alignCast(context))).next_deadline();
         }
 
         /// Call in the common foreground context. To stop an active core, call

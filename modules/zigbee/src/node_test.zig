@@ -14,7 +14,8 @@ const Store = zigbee.datasets.Store(*Flash, 3, limits: {
 });
 const Node = zigbee.Node(.{ .Datasets = Store });
 
-var core_open = false;
+/// Whether the fake core session is open: between `ezb_core_init` and `ezb_core_deinit`.
+pub var core_open = false;
 var reject_core_init = false;
 var frame: ?*c.ezb_radio_frame_t = null;
 
@@ -41,14 +42,14 @@ fn entropy(bytes: []u8) error{EntropyUnavailable}!void {
     @memset(bytes, 1);
 }
 
-const FaultFixture = struct {
+pub const FaultFixture = struct {
     memory: [1536]u8 = @splat(0xff),
     flash: Flash = undefined,
     clock: drivers.base.ClockDevice.TestDevice = .init(),
     fake: radio_test.Fake = .{},
     node: Node = undefined,
 
-    fn init(self: *FaultFixture) !void {
+    pub fn init(self: *FaultFixture) !void {
         self.flash = .{ .mem = &self.memory };
         try self.node.init(.{
             .allocator = std.testing.allocator,

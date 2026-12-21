@@ -28,6 +28,9 @@ pub const Owner = struct {
     crypto_test_fatal: ?Fatal = null,
     wake: std.atomic.Value(bool) = .init(false),
     processing: bool = false,
+    /// The `esp_backend.Backend` the core's context-free ZCL, APS and signal
+    /// callbacks route to, between its `configure` and `deinit`.
+    backend: ?*anyopaque = null,
 
     pub const AssertionSite = struct { file: []const u8, line: c_int };
 
