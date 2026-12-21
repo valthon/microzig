@@ -5,4 +5,7 @@ test {
     _ = @import("zcl/foundation.zig");
     _ = @import("zcl/clusters.zig");
     _ = @import("device.zig");
+    _ = @import("application.zig");
+    _ = @import("testing.zig");
+    _ = @import("application_test.zig");
 }

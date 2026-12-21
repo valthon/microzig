@@ -13,6 +13,52 @@ pub const FaultKinds = radio.FaultKinds;
 pub const Aes = crypto.Aes;
 pub const Entropy = crypto.Entropy;
 
+// The portable application layer (docs/design/zigbee-api.md).
+const device = @import("device.zig");
+const application = @import("application.zig");
+pub const zcl = @import("zcl.zig");
+pub const testing = @import("testing.zig");
+pub const Device = device.Device;
+pub const Endpoint = device.Endpoint;
+pub const ClusterInstance = device.ClusterInstance;
+pub const Role = device.Role;
+pub const Profile = device.Profile;
+pub const AttributeKey = device.AttributeKey;
+pub const Application = application.Application;
+pub const ApplicationOptions = application.Options;
+pub const Stack = application.Stack;
+pub const EndDeviceTimeout = application.EndDeviceTimeout;
+pub const Commissioning = application.Commissioning;
+pub const CommissionRequest = application.CommissionRequest;
+pub const CommissionStep = application.CommissionStep;
+pub const Phase = application.Phase;
+pub const Counters = application.Counters;
+pub const NetworkInfo = application.NetworkInfo;
+pub const NetworkEvent = application.NetworkEvent;
+pub const BdbStatus = application.BdbStatus;
+pub const ApsStatus = application.ApsStatus;
+pub const Address = application.Address;
+pub const Destination = application.Destination;
+pub const SendId = application.SendId;
+pub const Sent = application.Sent;
+pub const Outcome = application.Outcome;
+pub const CommandRequest = application.CommandRequest;
+pub const Origin = application.Origin;
+pub const AttributeChange = application.AttributeChange;
+pub const Response = application.Response;
+pub const Report = application.Report;
+/// The backend contract (table 7), for backends outside this package.
+pub const backend = struct {
+    pub const Sink = application.Sink;
+    pub const Signal = application.Signal;
+    pub const Result = application.Result;
+    pub const Indication = application.Indication;
+    pub const Confirmation = application.Confirmation;
+    pub const Match = application.Match;
+    pub const SendRequest = application.SendRequest;
+    pub const ReportRequest = application.ReportRequest;
+};
+
 comptime {
     _ = @import("platform.zig");
 }

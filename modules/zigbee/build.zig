@@ -83,7 +83,42 @@ pub fn build(b: *std.Build) void {
         }),
     });
     test_step.dependOn(&b.addRunArtifact(portable_tests).step);
+    // Each case must fail to compile with its message.
+    for (compile_error_cases) |case| {
+        const options = b.addOptions();
+        options.addOption([]const u8, "name", case[0]);
+        const compile = b.addTest(.{
+            .name = b.fmt("compile-error-{s}", .{case[0]}),
+            .root_module = b.createModule(.{
+                .root_source_file = b.path("src/compile_error_test.zig"),
+                .target = host,
+                .optimize = optimize,
+                .imports = &.{.{ .name = "case", .module = options.createModule() }},
+            }),
+        });
+        compile.expect_errors = .{ .contains = case[1] };
+        test_step.dependOn(&compile.step);
+    }
 }
+
+const compile_error_cases = [_][2][]const u8{
+    .{ "endpoint_id", "Zigbee device: endpoint 0: endpoint ids are 1-240" },
+    .{ "endpoint_unique", "endpoint 3: endpoint ids must be unique" },
+    .{ "sleepy_router", "only an end device can be sleepy" },
+    .{ "server_side", "cluster 0x0006 in servers is a client instance" },
+    .{ "cluster_twice", "cluster 0x0003 appears twice on the server side" },
+    .{ "value_range", "value of min_measured_value is outside its declared range" },
+    .{ "binding_zero", "Zigbee: Stack.binding_table_size must be set; zero is the core's unknown default" },
+    .{ "frame_len", "command big_blob can exceed a 255-byte frame" },
+    .{ "binding_table", "Device.event_capacity must exceed Stack.binding_table_size" },
+    .{ "router_permit_join", "router_permit_join applies to a router" },
+    .{ "keep_alive_role", "end_device_keep_alive_ms applies to an end device" },
+    .{ "keep_alive_timeout", "end_device_keep_alive_ms must be shorter than end_device_timeout" },
+    .{ "undeclared_attribute", "endpoint 1 does not declare attribute measured_value of cluster 0x0402" },
+    .{ "send_side", "does not declare cluster 0x0006 on the client side to send toggle" },
+    .{ "not_reportable", "attribute manufacturer_name is not reportable" },
+    .{ "payload_len", "command blob is longer than Device.max_payload_len" },
+};
 
 fn setup(
     b: *std.Build,

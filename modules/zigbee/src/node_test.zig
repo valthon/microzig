@@ -372,3 +372,32 @@ test "node retries deferred receive and sleep without a radio wake" {
     try std.testing.expectEqual(@as(?bool, false), fake.rx_idle);
     try std.testing.expectEqual(null, node.next_deadline());
 }
+
+test "the package exports the portable application layer beside the ESP node" {
+    const on_off = zigbee.zcl.clusters.on_off;
+    const device: zigbee.Device = comptime .{ .role = .router, .endpoints = &.{.{
+        .id = 1,
+        .profile = .home_automation,
+        .device_id = 0x0100,
+        .servers = &.{
+            zigbee.zcl.clusters.basic.instance(.{ .power_source = .mains_single_phase }),
+            zigbee.zcl.clusters.identify.instance(.{}),
+            on_off.instance(.{ .on_off = false }),
+        },
+        .clients = &.{},
+    }} };
+    const Light = struct {
+        on: bool = false,
+        pub fn attribute_changed(light: *@This(), _: anytype, change: zigbee.AttributeChange) void {
+            if (change.as(1, on_off.attributes.on_off)) |on| light.on = on;
+        }
+    };
+    const App = zigbee.Application(zigbee.testing.FakeBackend, Light, device);
+    var backend: zigbee.testing.FakeBackend = .{};
+    var light: Light = .{};
+    var app: App = .{};
+    try app.init(&backend, &light, .{});
+    try app.process();
+    try std.testing.expectEqual(zigbee.Phase.starting, app.phase_now());
+    try app.deinit();
+}
