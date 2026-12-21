@@ -245,7 +245,12 @@ Deinit. The portable interface uses `Busy` for admission refusals.
 | Final common worker retirement | 50 ms port policy from the start of release; expiry is terminal after final release commits. Inside a parked reset the deadline is the inherited parked backstop, and time past the 50 ms bound is recorded as lateness |
 
 The esp-hal BLE NPL adapter also asserts on failed coex initialization and in
-`osi_assert` (`esp-radio/src/ble/npl/mod.rs`). The fail-stop follows ESP-IDF v6.1.1 `components/esp_phy/src/phy_init.c:294`
+`osi_assert` (`esp-radio/src/ble/npl/mod.rs`). These faults stop through the port-level
+[radio fail-stop](esp-radio.md#radio-fail-stop), which every radio image links and which
+keeps this bench's `PASS` and `FAIL` verdict. Allocation exhaustion in a coexistence image
+follows the [allocation exhaustion rules](esp-radio.md#allocation-exhaustion) and updates the
+image's exhaustion record, through the shared heap or, for BLE NPL objects, through the
+recording allocator over the controller allocator. The fail-stop follows ESP-IDF v6.1.1 `components/esp_phy/src/phy_init.c:294`
 (clock readback assertion), `components/esp_hw_support/modem/modem_clock.c:63–70`
 (refcount assertion), `components/bt/controller/esp32c6/bt.c:572–579`
 (controller assert), and `components/ieee802154/driver/esp_ieee802154_dev.c:153`
