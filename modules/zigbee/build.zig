@@ -71,7 +71,18 @@ pub fn build(b: *std.Build) void {
     tests.root_module.addCSourceFile(.{ .file = b.path("src/test_callback.c") });
     const host_drivers = b.dependency("drivers", .{ .target = host, .optimize = optimize }).module("drivers");
     setup(b, tests.root_module, sdk, tls, host_drivers, false);
-    b.step("test", "Run Zigbee platform host tests").dependOn(&b.addRunArtifact(tests).step);
+    const test_step = b.step("test", "Run Zigbee platform and portable host tests");
+    test_step.dependOn(&b.addRunArtifact(tests).step);
+    // Keep this module separate: portable code must compile without c, drivers,
+    // translated SDK headers, or any platform setup.
+    const portable_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/portable_test.zig"),
+            .target = host,
+            .optimize = optimize,
+        }),
+    });
+    test_step.dependOn(&b.addRunArtifact(portable_tests).step);
 }
 
 fn setup(
