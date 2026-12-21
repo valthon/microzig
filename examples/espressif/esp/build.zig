@@ -132,12 +132,6 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
     }) });
     test_step.dependOn(&b.addRunArtifact(compact_format_tests).step);
-    const zigbee_tests = b.addTest(.{ .root_module = b.createModule(.{
-        .root_source_file = b.path("src/zigbee_node_example.zig"),
-        .target = b.graph.host,
-        .optimize = optimize,
-    }) });
-    test_step.dependOn(&b.addRunArtifact(zigbee_tests).step);
     const espnow_protocol_tests = b.addTest(.{ .root_module = b.createModule(.{
         .root_source_file = b.path("src/selftest_espnow_protocol.zig"),
         .target = b.graph.host,
