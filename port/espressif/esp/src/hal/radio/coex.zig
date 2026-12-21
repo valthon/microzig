@@ -1,6 +1,6 @@
 //! C6 ABI from IDF v5.5.1 esp_coex/include/private/esp_coexist_adapter.h:16-52.
 //! Declare the versioned interface here because esp-wifi-sys also ships older headers.
-const fatal = @import("coex_fatal.zig");
+const fatal = @import("fatal.zig");
 const std = @import("std");
 const microzig = @import("microzig");
 const Cutoff = @import("ieee802154_coex.zig").Cutoff;
@@ -302,7 +302,7 @@ fn verify_pair_retirement(ran_pre_init: bool, deadline: pair.ReleaseDeadline) vo
 }
 
 fn verify_saved_clock(expected: u32, actual: u32) void {
-    if (actual & 0xffff != expected & 0xffff) fatal.panic(fatal.clock_readback);
+    if (actual & 0xffff != expected & 0xffff) fatal.stop(fatal.clock_readback);
 }
 
 fn stop_owned_timers() bool {
@@ -355,7 +355,7 @@ pub fn pair_enable_before(protocol: pair.Protocol, cutoff: ?Cutoff) c_int {
     const deadline = earlier_cutoff(cutoff, pair.parked_backstop());
     if (deadline) |end| {
         const injected = @import("../radio.zig").bench_fault == .live and protocol == .wifi and cutoff == end and root.esp_coex_fault_armed;
-        rtos.lock_until(&vote_mutex, .never, VoteEnableDeadline{ .cutoff = end, .injected = injected }) catch fatal.panic(fatal.vote_timeout);
+        rtos.lock_until(&vote_mutex, .never, VoteEnableDeadline{ .cutoff = end, .injected = injected }) catch fatal.stop(fatal.vote_timeout);
         set_vote_wait(.{ .owner = rtos.get_current_task(), .cutoff = end });
     } else vote_mutex.lock();
     defer vote_mutex.unlock();
@@ -494,14 +494,14 @@ fn SemaphoreCallbacks(comptime Kernel: type, comptime enter: anytype, comptime t
 const PairSemaphoreSlots = struct {
     fn take(handle: Handle, ticks: u32) linksection(".iram1.esp154") callconv(.c) i32 {
         if (rtos.in_isr()) {
-            if (ticks != 0) @import("coex_fatal.zig").panic("coex blocking semaphore take in ISR");
+            if (ticks != 0) @import("fatal.zig").panic("coex blocking semaphore take in ISR");
             return take_from_isr(handle, null);
         }
         return @call(.never_inline, SemaphoreSlots.take, .{ handle, ticks });
     }
 
     fn give(handle: Handle) linksection(".iram1.esp154") callconv(.c) i32 {
-        if (rtos.in_isr()) @import("coex_fatal.zig").panic("coex task semaphore give in ISR");
+        if (rtos.in_isr()) @import("fatal.zig").panic("coex task semaphore give in ISR");
         return @call(.never_inline, SemaphoreSlots.give, .{handle});
     }
 

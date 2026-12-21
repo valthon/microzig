@@ -25,6 +25,7 @@ const coex = @import("coex.zig");
 const callback_context = @import("callback_context.zig");
 const phy_modems = @import("phy_modems.zig");
 const blob_osi = @import("blob_osi.zig");
+const fatal = @import("fatal.zig");
 
 pub const callback_allocator = blob_osi.callback_allocator;
 pub const malloc = blob_osi.malloc;
@@ -494,7 +495,7 @@ pub fn semphr_take(ptr: ?*anyopaque, tick: u32) callconv(.c) i32 {
         if (coex.vendor_wait_cutoff()) |cutoff| {
             rtos.take_with_cutoff(sem, timeout, clock.WaitDeadline{ .cutoff = cutoff }) catch {
                 if (tick != 0 or (clock.park_wait_ticks(cutoff) catch null) == null)
-                    @import("coex_fatal.zig").panic("shared radio arbitration semaphore timed out");
+                    fatal.panic("shared radio arbitration semaphore timed out");
                 return 0;
             };
             return 1;
@@ -1792,13 +1793,17 @@ pub fn timer_done(ets_timer_ptr: ?*anyopaque) callconv(.c) void {
 }
 
 pub fn timer_setfn(ets_timer_ptr: ?*anyopaque, callback_ptr: ?*anyopaque, arg: ?*anyopaque) callconv(.c) void {
+    timer_setfn_at(ets_timer_ptr, callback_ptr, arg, @returnAddress());
+}
+
+fn timer_setfn_at(ets_timer_ptr: ?*anyopaque, callback_ptr: ?*anyopaque, arg: ?*anyopaque, caller: usize) void {
     timer.require_lifecycle_context();
     if (!pair_selected) log.debug("timer_setfn {?} {?} {?}", .{ ets_timer_ptr, callback_ptr, arg });
 
     const ets_timer: *c.ets_timer = @ptrCast(@alignCast(ets_timer_ptr));
     const callback: timer.CallbackFn = @ptrCast(@alignCast(callback_ptr));
     // The void ABI cannot report a failed registration to the caller.
-    timer.setfn(callback_allocator(), ets_timer, callback, arg) catch @panic("radio timer_setfn: out of memory");
+    timer.setfn_at(callback_allocator(), ets_timer, callback, arg, caller) catch fatal.stop(fatal.timer_setfn);
 }
 
 pub fn timer_arm_us(ets_timer_ptr: ?*anyopaque, us: u32, repeat: bool) callconv(.c) void {

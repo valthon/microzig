@@ -1181,7 +1181,9 @@ pub fn build(b: *std.Build) void {
         .{ .name = "bench_coex_startup_admission", .file = "src/coex_ieee802154.zig", .chips = &.{.esp32_c6}, .coex_peer = .ble, .features = .{ .image_boot_only = true, .flashless = false } },
         .{ .name = "kv_store_reset", .file = "src/kv_store_reset.zig", .chips = &.{ .esp32_c3, .esp32_c6 }, .features = .{ .image_boot_only = true } },
         .{ .name = "selftest_espnow", .file = "src/selftest_espnow.zig", .chips = &.{ .esp32_c3, .esp32_c6 }, .xiao_board = true, .antenna_option = true, .features = .{ .image_boot_only = true } },
-        .{ .name = "compile_wifi", .xiao_board = true, .antenna_option = true, .file = "src/compile_wifi.zig", .chips = &.{ .esp32_c3, .esp32_c6 }, .features = .{ .image_boot_only = true } },
+        .{ .name = "compile_wifi", .xiao_board = true, .antenna_option = true, .file = "src/compile_wifi.zig", .chips = &.{.esp32_c6}, .features = .{ .image_boot_only = true } },
+        // Every C3 layout: the radio fail-stop's RAM placement check covers each one.
+        .{ .name = "compile_wifi", .antenna_option = true, .file = "src/compile_wifi.zig", .chips = &.{.esp32_c3} },
         .{ .name = "selftest_ieee802154_sec", .file = "src/selftest_ieee802154_sec.zig", .chips = &.{.esp32_c6}, .legacy_ieee802154 = true, .features = .{ .image_boot_only = true } },
         .{ .name = "selftest_ieee802154", .file = "src/selftest_ieee802154.zig", .chips = &.{.esp32_c6}, .xiao_board = true, .antenna_option = true, .portable_ieee802154 = true, .features = .{ .image_boot_only = true } },
         .{ .name = "selftest_ieee802154_iface", .file = "src/selftest_ieee802154_iface.zig", .chips = &.{ .esp32_c6, .esp32_h2 }, .xiao_board = true, .antenna_option = true, .portable_ieee802154 = true, .features = .{ .image_boot_only = true } },
@@ -1508,8 +1510,10 @@ pub fn build(b: *std.Build) void {
                 continue;
             }
             installed_selection = true;
-            // Keep symbols without pulling the Debug runtime into internal RAM.
-            const compact_debug = coex_peer != null and optimize == .debug;
+            // Keep symbols without pulling the Debug runtime into internal RAM. The H2 BLE
+            // images need it too: a Debug H2 SMP self-test leaves less DRAM than the boot stack needs.
+            const compact_debug = (coex_peer != null or (example.ble and target_enum.chip() == .esp32_h2)) and
+                optimize == .debug;
 
             // `add_firmware` basically works like addExecutable, but takes a
             // `microzig.Target` for target instead of a `std.zig.CrossTarget`.
@@ -1649,7 +1653,9 @@ pub fn build(b: *std.Build) void {
             const usj_product_zero = std.mem.eql(u8, example.name, "selftest_usj_hold_product_zero");
             const usj_zero = usj_product_zero or std.mem.eql(u8, example.name, "selftest_usj_hold_zero");
             const usj_zero_image = usj_zero and (target_enum == .esp32_c3 or target_enum == .esp32_c6 or target_enum == .esp32_h2);
-            if ((ble_ram_image or scheduler_image or portable_image or portable_clock_image or usj_product or usj_zero_image or coex_peer != null) and optimize == .small) {
+            // The C3 Wi-Fi image class for the radio fail-stop roots, in each C3 layout.
+            const c3_wifi_image = target_enum.chip() == .esp32_c3 and std.mem.eql(u8, example.name, "compile_wifi");
+            if ((ble_ram_image or scheduler_image or portable_image or portable_clock_image or usj_product or usj_zero_image or coex_peer != null or c3_wifi_image) and optimize == .small) {
                 ram_placement_images += 1;
                 fw.exe.root_module.strip = false;
                 fw.exe.link_emit_relocs = true;
@@ -1671,6 +1677,8 @@ pub fn build(b: *std.Build) void {
                 if (use_coex_wifi and !release_fault_image) check.addArg("--wifi-table");
                 if (c6_ble_scan and target_enum == .esp32_c6_direct_boot) check.addArg("--direct-boot-copy");
                 if (fault_image) check.addArg("--fault-trap");
+                if ((ble_ram_image or coex_peer != null or c3_wifi_image) and !fault_image)
+                    check.addArg("--radio-fatal");
                 ram_placement_step.dependOn(&check.step);
                 b.getInstallStep().dependOn(&check.step);
             }

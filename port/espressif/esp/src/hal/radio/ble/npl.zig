@@ -8,6 +8,7 @@ const os_mempool = @import("os_mempool.zig");
 const systimer = @import("../../systimer.zig");
 const ticks_per_ms = 1000 * systimer.ticks_per_us();
 const callbacks = @import("../callback_context.zig");
+const fatal = @import("../fatal.zig");
 const cs_enter = microzig.interrupt.enter_critical_section;
 const Handle = extern struct { ptr: ?*anyopaque };
 const Callback = *const fn (*Handle) callconv(.c) void;
@@ -160,11 +161,11 @@ var retirement: struct {
 // error. `zig build test-ram-placement -Doptimize=ReleaseSmall` in
 // examples/espressif/esp checks linked images for any other path to flash.
 
-/// The call carries no flash constant. Portable coexistence also keeps the handler in RAM.
-noinline fn fail(comptime message: [:0]const u8) linksection(if (pair_selected) ".iram1.esp154" else ".text.hal.radio.ble.npl.fail") noreturn {
+/// Stops through the radio fail-stop in every image, from RAM, with the
+/// message in RAM.
+noinline fn fail(comptime message: [:0]const u8) linksection(".ram_text") noreturn {
     @branchHint(.cold);
-    if (pair_selected) @import("../coex_fatal.zig").panic(message);
-    @panic(message);
+    fatal.stop(message);
 }
 /// Runs from flash: it calls the application's allocator.
 noinline fn alloc(comptime T: type) *T {
@@ -336,7 +337,7 @@ fn event_init(h: *Handle, callback: Callback, arg: ?*anyopaque) linksection(".ra
         ev.arg = arg;
         return;
     }
-    const ev = take_event() orelse fail("BLE NPL event pool exhausted");
+    const ev = take_event() orelse fail(fatal.npl_event_pool);
     install_event(ev, h, callback, arg);
 }
 fn take_event() linksection(".ram_text") ?*Event {
@@ -503,13 +504,13 @@ fn callout_init(h: *Handle, q: ?*Handle, cb: Callback, arg: ?*anyopaque) callcon
     // line 36) for either allocation and rolls back the callout, where IDF
     // returns -1 for the callout and asserts on the nested event.
     const co = callback_allocator().create(Callout) catch {
-        if (is_h2) @panic("BLE NPL allocation failed");
+        if (is_h2) fail(fatal.npl_alloc);
         return no_memory;
     };
     co.* = .{ .handle = h, .event = .{ .ptr = null }, .queue = q };
     const ev = take_event() orelse {
         callback_allocator().destroy(co);
-        if (is_h2) fail("BLE NPL event pool exhausted");
+        if (is_h2) fail(fatal.npl_event_pool);
         return no_memory;
     };
     install_event(ev, &co.event, cb, arg);
@@ -612,7 +613,7 @@ fn clock_ticks() linksection(".ram_text") u52 {
 }
 
 fn fail_clock() linksection(".iram1.esp154") noreturn {
-    @import("../coex_fatal.zig").panic("BLE NPL SYSTIMER snapshot failed");
+    fatal.panic("BLE NPL SYSTIMER snapshot failed");
 }
 
 fn time_get() linksection(".ram_text") callconv(.c) u32 {
@@ -798,7 +799,7 @@ test "BLE-only NPL event re-init finds the live handle and callout deinit return
     try std.testing.expectEqual(0, state.event_pool.min_free);
 }
 
-test "BLE-only NPL event init panics when the event pool is exhausted" {
+test "BLE NPL event init fail-stops when the event pool is exhausted" {
     if (!@hasDecl(@import("root"), "stop_panic_runner")) return error.SkipZigTest;
     var state: State = .{ .allocator = std.testing.allocator };
     try state.init_event_pool(0);

@@ -112,7 +112,7 @@ pub fn deinit(gpa: Allocator) void {
 
 const pair_selected = @import("ieee802154_admission.zig").selected;
 const coex_clock = @import("ieee802154_coex.zig");
-const fatal = @import("coex_fatal.zig");
+const fatal = @import("fatal.zig");
 
 inline fn lock_mutation() void {
     if (pair_selected and !host_test) {
@@ -130,6 +130,18 @@ pub fn setfn(
     callback: CallbackFn,
     arg: ?*anyopaque,
 ) !void {
+    return setfn_at(gpa, ets_timer, callback, arg, @returnAddress());
+}
+
+/// `setfn` for a blob slot: the node allocation records `caller`, the
+/// blob's call site.
+pub fn setfn_at(
+    gpa: std.mem.Allocator,
+    ets_timer: *c.ets_timer,
+    callback: CallbackFn,
+    arg: ?*anyopaque,
+    caller: usize,
+) !void {
     require_lifecycle_context();
     lock_mutation();
     defer mutex.unlock();
@@ -144,7 +156,10 @@ pub fn setfn(
         timer.deadline = null;
         break :blk true;
     };
-    if (!existing) insert(try gpa.create(Timer), ets_timer, callback, arg);
+    if (!existing) {
+        const node = gpa.createAdvancedWithRetAddr(Timer, null, caller);
+        insert(try node, ets_timer, callback, arg);
+    }
 }
 
 pub fn require_lifecycle_context() void {
@@ -734,16 +749,30 @@ test "legacy ISR timer slots reject registration and deletion" {
     }
 }
 
-test "timer setfn panics when allocation fails" {
-    if (!@hasDecl(@import("root"), "stop_panic_runner")) return error.SkipZigTest;
+/// Registers one timer through `slot` with memory and one without, which stops.
+fn stop_in_timer_slot(comptime slot: anytype, route: anytype) void {
+    const root = @import("root");
+    const record = @import("heap_record.zig");
+    record.reset_for_test();
+    var task: rtos.Task = .{ .context = undefined, .stack = &.{}, .priority = .lowest };
+    rtos.TestScheduler.init(&task);
     const noop = struct {
         fn run(_: ?*anyopaque) callconv(.c) void {}
     }.run;
+    route.install(std.testing.allocator);
+    var keys: [2]c.ets_timer = @splat(std.mem.zeroes(c.ets_timer));
+    for (&keys, 0..) |*key, pass| {
+        if (pass == 1) route.reroute(.failing);
+        root.slot_call.before = record.here();
+        slot(key, @ptrCast(@constCast(&noop)), null);
+        root.slot_call.after = record.here();
+    }
+}
+
+test "timer_setfn fail-stops with the record when the timer node allocation fails" {
+    if (!@hasDecl(@import("root"), "stop_panic_runner")) return error.SkipZigTest;
     var route: @import("shared_heap.zig").TestRoute = .{};
-    route.install(.failing);
-    defer route.restore();
-    var key: c.ets_timer = std.mem.zeroes(c.ets_timer);
-    @import("osi.zig").timer_setfn(&key, @ptrCast(@constCast(&noop)), null);
+    stop_in_timer_slot(@import("osi.zig").timer_setfn, &route);
 }
 
 test "a late repeat advances to the next period on its original phase" {
@@ -1788,7 +1817,7 @@ pub fn join_for_pair_retirement(deadline: coex_clock.ReleaseDeadline) void {
                 if (exited) deadline.expired();
                 if (@import("../radio.zig").bench_fault == .join and injected_expiry)
                     root.esp_coex_fault_reached = true;
-                fatal.panic(fatal.join_timeout);
+                fatal.stop(fatal.join_timeout);
             }
             if (exited) return;
         }

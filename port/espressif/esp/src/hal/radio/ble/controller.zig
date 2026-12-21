@@ -458,7 +458,7 @@ pub fn Core(comptime Chip: type) type {
                     try expect(0, Probe.pins);
                     if (coex_enabled) {
                         var route: shared_heap.TestRoute = .{};
-                        route.install(.{ .ptr = alloc.ptr, .vtable = @ptrFromInt(@alignOf(std.mem.Allocator.VTable)) });
+                        route.install_as_heap(.{ .ptr = alloc.ptr, .vtable = @ptrFromInt(@alignOf(std.mem.Allocator.VTable)) });
                         defer route.restore();
                         const ram: RAM_Range = .{ .start = 4096, .end = std.math.maxInt(usize) };
                         try expect_error(error.AllocatorNotResident, candidate.prepare_start(alloc, ram, Probe.admit, Probe.pin, null));
@@ -841,9 +841,9 @@ pub fn Core(comptime Chip: type) type {
             }
         }.handler };
 
-        noinline fn fail(comptime message: []const u8) noreturn {
+        noinline fn fail(comptime message: []const u8) linksection(".ram_text") noreturn {
             @branchHint(.cold);
-            @panic(message);
+            @import("../fatal.zig").stop(message);
         }
 
         pub fn random() linksection(".ram_text") callconv(.c) u32 {

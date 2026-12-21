@@ -33,6 +33,15 @@ pub const coex_semaphore_stats = unsupported("coex_semaphore_stats");
 pub const read_mac = unsupported("read_mac");
 pub const interrupt_handler = unsupported("interrupt_handler");
 
+/// The radio heap exhaustion record: failed allocations through the image's
+/// recording route (the shared heap, the single-radio callback allocator
+/// and the BLE NPL allocator), with the last failure's size and the return
+/// address its allocator received. Safe from task or ISR context, and with
+/// the flash cache off: it runs from RAM.
+pub fn heap_exhaustion() linksection(".ram_text") @import("heap_record.zig").Snapshot {
+    return @import("heap_record.zig").snapshot();
+}
+
 fn unsupported(comptime name: []const u8) type {
     compatibility.require_not_esp32_h2("hal.radio." ++ name);
     return void;

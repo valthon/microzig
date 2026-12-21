@@ -1,4 +1,4 @@
-const fatal = @import("radio/coex_fatal.zig");
+const fatal = @import("radio/fatal.zig");
 const Cutoff = @import("radio/ieee802154_coex.zig").Cutoff;
 /// ESP Wi-Fi drivers integration.
 ///
@@ -237,6 +237,15 @@ inline fn finish_start_step(result: InitError!void, gpa: Allocator, cutoff: ?Cut
     };
 }
 
+/// The radio heap exhaustion record: failed allocations through the image's
+/// recording route (the shared heap, the single-radio callback allocator
+/// and the BLE NPL allocator), with the last failure's size and the return
+/// address its allocator received. Safe from task or ISR context, and with
+/// the flash cache off: it runs from RAM.
+pub fn heap_exhaustion() linksection(".ram_text") @import("radio/heap_record.zig").Snapshot {
+    return @import("radio/heap_record.zig").snapshot();
+}
+
 pub const DeinitError = error{WouldBlock};
 
 pub fn deinit() if (coex_enabled) DeinitError!void else void {
@@ -444,6 +453,7 @@ test {
     _ = @import("radio/coex_abi.zig");
     _ = @import("radio/coex_timer_wait.zig");
     _ = @import("radio/tlsf.zig");
+    _ = @import("radio/heap_record.zig");
     _ = @import("radio/phy_modems.zig");
     _ = @import("radio/radios.zig");
     _ = @import("radio/shared_clocks.zig");

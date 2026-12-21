@@ -120,6 +120,7 @@ pub const radio = struct {
     pub const coex_semaphore_stats = common.radio.coex_semaphore_stats;
     pub const read_mac = common.radio.read_mac;
     pub const interrupt_handler = common.radio.interrupt_handler;
+    pub const heap_exhaustion = common.radio.heap_exhaustion;
 };
 
 comptime {

@@ -95,7 +95,7 @@ const paired_radio = @import("radio/radios.zig").ieee802154_coex_selected;
 
 noinline fn fail(comptime message: []const u8) noreturn {
     @branchHint(.cold);
-    if (comptime paired_radio) @import("radio/coex_fatal.zig").panic(message);
+    if (comptime paired_radio) @import("radio/fatal.zig").stop(message);
     @panic(message);
 }
 

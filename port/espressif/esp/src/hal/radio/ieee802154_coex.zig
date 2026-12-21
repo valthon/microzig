@@ -3,7 +3,7 @@ const microzig = @import("microzig");
 const systimer = @import("../systimer.zig");
 const std = @import("std");
 const c = @import("esp-wifi-driver");
-const fatal = @import("coex_fatal.zig");
+const fatal = @import("fatal.zig");
 
 pub const PtiScene = enum(c.ieee802154_coex_event_t) {
     middle = c.IEEE802154_MIDDLE,

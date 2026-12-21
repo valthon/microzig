@@ -851,7 +851,7 @@ const Startup = struct {
 const reset_transaction = @import("coex_reset_transaction.zig");
 var reset_park: ?Portable.PeerPark = null;
 var reset_unowned_start = false;
-const fatal = @import("coex_fatal.zig");
+const fatal = @import("fatal.zig");
 
 inline fn fail_mac_reset(comptime step: [:0]const u8, _: park_clock.MacProof) noreturn {
     fatal.panic(step);

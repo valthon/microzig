@@ -39,7 +39,7 @@ pub noinline fn get_time_for_paired_timer() linksection(".iram1.esp154") time.Ab
 }
 
 fn paired_clock_failure() linksection(".iram1.esp154") noreturn {
-    @import("radio/coex_fatal.zig").panic("Wi-Fi timer SYSTIMER snapshot failed");
+    @import("radio/fatal.zig").panic("Wi-Fi timer SYSTIMER snapshot failed");
 }
 
 /// Clock for fatal diagnostics, including panics before time initialization.

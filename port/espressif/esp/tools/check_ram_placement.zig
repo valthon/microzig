@@ -166,6 +166,18 @@ pub fn main(init: std.process.Init) !void {
     const args = try init.minimal.args.toSlice(arena);
     if (args.len < 2) return error.ExpectedElfPath;
     var options = args[2..];
+    // The radio fail-stop roots combine with every mode but --c3-sleep, which
+    // walks its own roots alone, so the flag may appear anywhere.
+    var radio_fatal = false;
+    for (options, 0..) |option, index| {
+        if (!std.mem.eql(u8, option, "--radio-fatal")) continue;
+        radio_fatal = true;
+        const rest = try arena.alloc([:0]const u8, options.len - 1);
+        @memcpy(rest[0..index], options[0..index]);
+        @memcpy(rest[index..], options[index + 1 ..]);
+        options = rest;
+        break;
+    }
     var mode: Mode = .scheduler;
     if (options.len != 0) {
         if (std.mem.eql(u8, options[0], "--ble")) {
@@ -203,6 +215,7 @@ pub fn main(init: std.process.Init) !void {
         }
     }
     if (options.len != 0 and std.mem.eql(u8, options[0], "--c3-sleep")) {
+        if (radio_fatal) return error.InvalidOptionCombination;
         mode = .c3_sleep;
         options = options[1..];
     }
@@ -225,7 +238,7 @@ pub fn main(init: std.process.Init) !void {
     }
     const required = if (options.len == 0) options else options[1..];
     const bytes = try std.Io.Dir.cwd().readFileAlloc(init.io, args[1], arena, .limited(64 * 1024 * 1024));
-    const failures = try check(arena, bytes, mode, shared_heap, direct_boot_copy, required, wifi_table, fault_trap, verbose);
+    const failures = try check(arena, bytes, mode, shared_heap, direct_boot_copy, required, wifi_table, fault_trap, radio_fatal, verbose);
     if (failures != 0) {
         std.log.err("{s}: {d} RAM placement failures", .{ args[1], failures });
         return error.RamPlacementFailed;
@@ -233,7 +246,7 @@ pub fn main(init: std.process.Init) !void {
 }
 
 /// The number of placement failures in a linked image.
-fn check(arena: std.mem.Allocator, bytes: []const u8, mode: Mode, shared_heap: bool, direct_boot_copy: bool, required: []const [:0]const u8, wifi_table: bool, fault_trap: bool, verbose: bool) !usize {
+fn check(arena: std.mem.Allocator, bytes: []const u8, mode: Mode, shared_heap: bool, direct_boot_copy: bool, required: []const [:0]const u8, wifi_table: bool, fault_trap: bool, radio_fatal: bool, verbose: bool) !usize {
     const image = try load(arena, bytes);
     var failures: usize = 0;
     var roots: std.ArrayList(Symbol) = .empty;
@@ -271,6 +284,7 @@ fn check(arena: std.mem.Allocator, bytes: []const u8, mode: Mode, shared_heap: b
         },
     }
     try add_radio_table_roots(arena, image, &roots, &failures, mode, wifi_table);
+    if (radio_fatal) try add_radio_fatal_roots(arena, image, &roots, &failures);
     if (fault_trap) {
         const handler = image.named("coex_ieee802154.trap_handler") orelse return error.MissingFaultTrapHandler;
         try add_root(arena, image, &roots, handler, &failures);
@@ -548,7 +562,7 @@ const Exit = struct {
     fn matches(exit: Exit, name: []const u8) bool {
         if (exit.budgeted) return clock_panic(name);
         const base = function_name(name);
-        if (exit.paired and (one_of(base, &.{ "hal.rtos.fail", "hal.radio.ble.npl.fail" }) or
+        if (exit.paired and (one_of(base, &.{"hal.rtos.fail"}) or
             std.mem.startsWith(u8, base, "hal.systimer.Unit.fail_snapshot"))) return false;
         return allowed_exit(name);
     }
@@ -559,7 +573,7 @@ fn add_radio_table_roots(arena: std.mem.Allocator, image: Image, roots: *std.Arr
     if (paired) {
         _ = try find_object(image, "hal.radio.coex.adapter", "");
         if (mode != .scheduler) _ = try find_object(image, "hal.radio.bluetooth_coex.coex_funcs", "");
-        try add_root(arena, image, roots, image.named("hal.radio.coex_fatal.panic") orelse return error.MissingRadioFaultReporter, failures);
+        try add_root(arena, image, roots, image.named("hal.radio.fatal.panic") orelse return error.MissingRadioFaultReporter, failures);
     }
     if (wifi_table) _ = try find_object(image, "g_wifi_osi_funcs", "");
     for (image.symbols) |table| {
@@ -641,6 +655,75 @@ fn resolve_slots(
 }
 
 const allocator_vtable_size = 4 * 4;
+
+/// A function or one of its comptime instances (`name__anon_N`, `name__func_N`).
+fn instance_of(name: []const u8, base: []const u8) bool {
+    return std.mem.eql(u8, function_name(name), base) or
+        (std.mem.startsWith(u8, name, base) and std.mem.startsWith(u8, name[base.len..], "__"));
+}
+
+fn controller_fail(name: []const u8) bool {
+    const prefix = "hal.radio.ble.controller.Core(";
+    if (!std.mem.startsWith(u8, name, prefix)) return false;
+    const end = std.mem.find(u8, name, ").fail") orelse return false;
+    return instance_of(name[end + 2 ..], "fail");
+}
+
+/// The radio fail-stop (docs/design/esp-radio.md, "Radio fail-stop"): every
+/// named step, the runtime entry, the NPL and controller fail paths the RAM
+/// hooks reach, and the
+/// record's readers where the image
+/// links them out of line. The walk then checks that their call graphs, the step
+/// text and the record stay in RAM.
+fn add_radio_fatal_roots(arena: std.mem.Allocator, image: Image, roots: *std.ArrayList(Symbol), failures: *usize) !void {
+    var steps: usize = 0;
+    for (image.symbols) |symbol| {
+        if (!symbol.function) continue;
+        if (instance_of(symbol.name, "hal.radio.fatal.stop")) {
+            steps += 1;
+        } else if (!instance_of(symbol.name, "hal.radio.fatal.panic") and
+            !instance_of(symbol.name, "hal.radio.ble.npl.fail") and !controller_fail(symbol.name) and
+            !instance_of(symbol.name, "hal.radio.heap_record.snapshot") and
+            !instance_of(symbol.name, "hal.radio.heap_exhaustion") and
+            !instance_of(symbol.name, "hal.radio.esp32_h2.heap_exhaustion")) continue;
+        try add_root(arena, image, roots, symbol, failures);
+    }
+    if (steps == 0) {
+        std.log.err("missing hal.radio.fatal.stop in a radio image", .{});
+        return error.MissingRadioFailStop;
+    }
+    try add_heap_record_roots(arena, image, roots, failures);
+}
+
+/// The record writers' vtables and every entry they name (the shared heap's
+/// and the recording allocator's, where the image links them), and the
+/// exhaustion record itself, which the fail-stop reads with the flash cache
+/// off.
+fn add_heap_record_roots(arena: std.mem.Allocator, image: Image, roots: *std.ArrayList(Symbol), failures: *usize) !void {
+    const recording = try find_optional_object(image, "hal.radio.heap_record.Recording.vtable", "");
+    const shared_heap = try find_optional_object(image, "hal.radio.tlsf.Tlsf.vtable", "");
+    for ([_]?Symbol{ recording, shared_heap }) |found| {
+        if (found) |table| {
+            try require_ram_table(image, table);
+            if (table.size != allocator_vtable_size) return error.UnexpectedAllocatorVTableLayout;
+            try roots.append(arena, table);
+            for (0..4) |index| {
+                const target = image.word(table.addr + @as(u32, @intCast(index)) * 4) orelse return error.UnreadableTable;
+                const entry = starting_at(image, target, AnyFunction{}) orelse return error.MissingAllocatorCallback;
+                try add_root(arena, image, roots, entry, failures);
+            }
+        }
+    }
+    const record = try find_optional_object(image, "esp_radio_heap_record", "") orelse {
+        std.log.err("missing esp_radio_heap_record in a radio image", .{});
+        return error.MissingHeapRecord;
+    };
+    const section = image.section_at(record.addr) orelse return error.UnknownRootSection;
+    if (!ram_section(section) or section.code) {
+        std.log.err("esp_radio_heap_record is outside RAM data at 0x{x}", .{record.addr});
+        return error.UnknownRootSection;
+    }
+}
 
 fn paired_image(image: Image) bool {
     for (image.sections) |section| {
@@ -1045,11 +1128,10 @@ fn allowed_exit(name: []const u8) bool {
     const base = function_name(name);
     return one_of(base, &.{
         "hal.rtos.fail",
-        "hal.radio.ble.npl.fail",
         "hal.clocks.esp32_h2_ble.fail_unpinned",
         "hal.lp_companion_hp.fail_lp_access",
     }) or (std.mem.startsWith(u8, base, "hal.radio.ble.controller.Core(") and
-        (std.mem.endsWith(u8, base, ").fail_assertion") or std.mem.endsWith(u8, base, ").fail"))) or
+        std.mem.endsWith(u8, base, ").fail_assertion")) or
         clock_panic(name);
 }
 
