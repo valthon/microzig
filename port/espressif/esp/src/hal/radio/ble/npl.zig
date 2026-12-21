@@ -109,7 +109,7 @@ pub const State = struct {
             .name = "ble_callout",
             .priority = priority,
             .stack_size = 2048,
-        });
+        }, @returnAddress());
     }
 
     pub fn start_prepared(self: *State, task: *rtos.Task) void {

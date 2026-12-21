@@ -771,7 +771,7 @@ fn hook_free(ptr: ?*anyopaque) linksection(".ram_text") callconv(.c) void {
 // through ExtFuncs; disable+0x20 deletes that handle before stopping the PHY.
 fn hook_task_create(entry: ?*anyopaque, name: [*c]const u8, depth: u32, arg: ?*anyopaque, priority: u32, handle: ?*anyopaque, _: u32) callconv(.c) c_int {
     const controller = active orelse return -1;
-    const task = blob_osi.spawn_task_from(controller.vendor_memory.allocator(), entry, name, depth, arg, priority, false) orelse return -1;
+    const task = blob_osi.spawn_task_from(controller.vendor_memory.allocator(), entry, name, depth, arg, priority, false, @returnAddress()) orelse return -1;
     if (handle) |out| @as(**rtos.Task, @ptrCast(@alignCast(out))).* = task;
     return 1;
 }

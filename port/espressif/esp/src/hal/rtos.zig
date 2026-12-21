@@ -456,11 +456,35 @@ pub fn spawn(
     args: std.meta.ArgsTuple(@TypeOf(function)),
     options: SpawnOptions,
 ) !*Task {
+    const task = try spawn_with(gpa, function, args, options, null);
+    return task;
+}
+
+/// `spawn` with the return address the allocator receives as `caller`, for
+/// the radio adapters that create a task on a blob's behalf.
+pub inline fn spawn_at(
+    gpa: std.mem.Allocator,
+    comptime function: anytype,
+    args: std.meta.ArgsTuple(@TypeOf(function)),
+    options: SpawnOptions,
+    caller: usize,
+) !*Task {
+    return spawn_with(gpa, function, args, options, caller);
+}
+
+/// `null` keeps the allocator's own return address, as `spawn` always had.
+inline fn spawn_with(
+    gpa: std.mem.Allocator,
+    comptime function: anytype,
+    args: std.meta.ArgsTuple(@TypeOf(function)),
+    options: SpawnOptions,
+    caller: ?usize,
+) !*Task {
     if (comptime s31_fp) require_core0();
     require_task_context();
     assert(options.priority != .idle);
     if (comptime portable_phy) require_application_priority(options.priority);
-    const task = try task_prepare.prepare_task(gpa, function, args, options);
+    const task = try task_prepare.prepare_task(gpa, function, args, options, caller);
     if (comptime paired_radio or portable_phy) {
         start_prepared(task);
         return task;
@@ -3841,7 +3865,7 @@ test "RTOS wait_and_free joins and reaps targets from each live state" {
         TestTasks.ready(&driver);
         const target = try task_prepare.prepare_task(allocator, Interleave.task_entry, .{}, .{
             .priority = TestTasks.middle,
-        });
+        }, @returnAddress());
         switch (state) {
             .none => {},
             .ready => TestTasks.ready(target),

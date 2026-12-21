@@ -710,6 +710,33 @@ pub fn Core(comptime Chip: type) type {
             try record.expect_failure_between(1, blob_osi.prefixed_len(16).?, before, after);
         }
 
+        pub fn test_task_create_record() !void {
+            if (!@hasDecl(microzig, "ble_scheduler_test")) return error.SkipZigTest;
+            const record = @import("../heap_record.zig");
+            record.reset_for_test();
+            const Entry = struct {
+                fn run(_: ?*anyopaque) callconv(.c) noreturn {
+                    unreachable; // The allocation fails before the task exists.
+                }
+            };
+            blob_osi.gpa = std.mem.Allocator.failing;
+            defer blob_osi.gpa = undefined;
+            var instance: Controller = .{};
+            active = &instance;
+            defer active = null;
+            var current: rtos.Task = .{ .context = undefined, .stack = &.{}, .priority = .lowest };
+            rtos.TestScheduler.init(&current);
+            var handle: ?*anyopaque = null;
+            const entry: *anyopaque = @ptrCast(@constCast(&Entry.run));
+            const before = record.here();
+            const result = ext_funcs.task_create(entry, "ble", 512, null, 1, @ptrCast(&handle), 0);
+            const after = record.here();
+            try std.testing.expectEqual(-1, result);
+            try record.expect_failure_between(1, null, before, after);
+            try std.testing.expectEqual(null, handle);
+            try std.testing.expectEqual(null, instance.live_tasks);
+        }
+
         pub fn test_hci_loss() !void {
             if (!@hasDecl(microzig, "ble_scheduler_test")) return error.SkipZigTest;
             const expect = std.testing.expectEqual;
@@ -904,7 +931,7 @@ pub fn Core(comptime Chip: type) type {
                 self.next_task_handle = std.math.add(usize, next, 2) catch return task_create_failed;
                 break :reserve @ptrFromInt(next);
             };
-            const task = blob_osi.spawn_task(entry, name, stack, arg, priority, true) orelse return task_create_failed;
+            const task = blob_osi.spawn_task(entry, name, stack, arg, priority, true, @returnAddress()) orelse return task_create_failed;
 
             const enabled = rtos.interrupts_enabled();
             const cs = cs_enter();

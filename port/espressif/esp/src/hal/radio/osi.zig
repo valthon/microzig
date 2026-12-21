@@ -856,10 +856,11 @@ fn task_create_common(
     prio: u32,
     task_handle: ?*anyopaque,
     core_id: u32,
+    caller: usize,
 ) i32 {
     _ = core_id; // autofix
 
-    const task = blob_osi.spawn_task(task_func, name, stack_depth, param, prio, false) orelse return 0;
+    const task = blob_osi.spawn_task(task_func, name, stack_depth, param, prio, false, caller) orelse return 0;
 
     if (microzig.options.hal.radio.radios.wifi and task_handle == @as(?*anyopaque, @ptrCast(&pp_task_hdl))) {
         // C3/C6 libpp.a pp_create_task loads &pp_task_hdl at +0x154, calls at +0x164.
@@ -890,7 +891,7 @@ pub fn task_create_pinned_to_core(
         core_id,
     });
 
-    return task_create_common(task_func, name, stack_depth, param, prio, task_handle, core_id);
+    return task_create_common(task_func, name, stack_depth, param, prio, task_handle, core_id, @returnAddress());
 }
 
 pub fn task_create(
@@ -910,7 +911,7 @@ pub fn task_create(
         task_handle,
     });
 
-    return task_create_common(task_func, name, stack_depth, param, prio, task_handle, 0);
+    return task_create_common(task_func, name, stack_depth, param, prio, task_handle, 0, @returnAddress());
 }
 
 pub fn task_delete(handle: ?*anyopaque) callconv(.c) void {
@@ -2825,4 +2826,42 @@ test "a failed blob allocation slot records its own caller's return address" {
         count += 1;
         try Slot.check(count, case[0], case[1]);
     }
+}
+
+test "a failed blob task create records the slot's own return address" {
+    const record = @import("heap_record.zig");
+    record.reset_for_test();
+    var task: rtos.Task = .{ .context = undefined, .stack = &.{}, .priority = .lowest };
+    rtos.TestScheduler.init(&task);
+    var route: blob_osi.TestCallbackRoute = .{};
+    route.install(.failing);
+    defer route.restore();
+    const Entry = struct {
+        fn run(_: ?*anyopaque) callconv(.c) noreturn {
+            unreachable; // The allocation fails before the task exists.
+        }
+    };
+    // The libpp.a handle `task_create_common` compares against.
+    const PpTask = struct {
+        var handle: ?*rtos.Task = null;
+        comptime {
+            @export(&handle, .{ .name = "pp_task_hdl" });
+        }
+    };
+    _ = &PpTask.handle;
+    const entry: *anyopaque = @ptrCast(@constCast(&Entry.run));
+    var handle: usize = 0;
+
+    var before = record.here();
+    var result = task_create(entry, "blob", 512, null, 1, &handle);
+    var after = record.here();
+    try std.testing.expectEqual(0, result);
+    try record.expect_failure_between(1, null, before, after);
+
+    before = record.here();
+    result = task_create_pinned_to_core(entry, "blob", 512, null, 1, &handle, 0);
+    after = record.here();
+    try std.testing.expectEqual(0, result);
+    try record.expect_failure_between(2, null, before, after);
+    try std.testing.expectEqual(0, handle);
 }

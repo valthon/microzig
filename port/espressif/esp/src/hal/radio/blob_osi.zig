@@ -132,8 +132,9 @@ pub fn spawn_task(
     param: ?*anyopaque,
     prio: u32,
     comptime start_suspended: bool,
+    caller: usize,
 ) ?*rtos.Task {
-    return spawn_task_from(callback_allocator(), task_func, name, stack_depth, param, prio, start_suspended);
+    return spawn_task_from(callback_allocator(), task_func, name, stack_depth, param, prio, start_suspended, caller);
 }
 
 pub inline fn spawn_task_from(
@@ -144,18 +145,19 @@ pub inline fn spawn_task_from(
     param: ?*anyopaque,
     prio: u32,
     comptime start_suspended: bool,
+    caller: usize,
 ) ?*rtos.Task {
     if (stack_depth == 0) return null;
     const debug_stack_extra = if (builtin.mode == .debug) 6000 else 0;
     const stack_size = std.math.add(u32, stack_depth, debug_stack_extra) catch return null;
     const task_entry: *const fn (param: ?*anyopaque) callconv(.c) noreturn = @ptrCast(@alignCast(task_func));
     const priority: rtos.Priority = @fromBackingInt(@truncate(prio));
-    const schedule = if (start_suspended) @import("task_prepare.zig").prepare_task else rtos.spawn;
+    const schedule = if (start_suspended) @import("task_prepare.zig").prepare_task else rtos.spawn_at;
     const task: *rtos.Task = schedule(allocator, task_wrapper, .{ task_entry, param }, .{
         .name = std.mem.span(name),
         .priority = if (start_suspended and priority == .idle) .lowest else priority,
         .stack_size = stack_size,
-    }) catch {
+    }, caller) catch {
         log.warn("failed to create task", .{});
         return null;
     };
@@ -201,6 +203,26 @@ pub const TestCallbackRoute = struct {
         if (coex_enabled) self.shared.restore() else gpa = self.previous;
     }
 };
+
+test "spawn_task_from passes its caller to a running task's allocation" {
+    heap_record.reset_for_test();
+    var current: rtos.Task = .{ .context = undefined, .stack = &.{}, .priority = .lowest };
+    rtos.TestScheduler.init(&current);
+    const failing: std.mem.Allocator = .failing;
+    const recording: heap_record.Recording = .{ .backing = &failing };
+    var memory: @import("ble/startup_memory.zig").StartupMemory = .{ .backing = recording.allocator() };
+    memory.publish();
+    const Entry = struct {
+        fn run(_: ?*anyopaque) callconv(.c) noreturn {
+            unreachable; // The allocation fails before the task exists.
+        }
+    };
+    const entry: *anyopaque = @ptrCast(@constCast(&Entry.run));
+    const caller: usize = 0x4038_1234;
+    try std.testing.expectEqual(null, spawn_task_from(memory.allocator(), entry, "ble", 512, null, 1, false, caller));
+    try std.testing.expectEqual(1, heap_record.snapshot().count);
+    try std.testing.expectEqual(caller, heap_record.snapshot().last_return_address);
+}
 
 test "blob malloc returns null, sets the record and logs once per episode" {
     const root = @import("root");

@@ -960,9 +960,10 @@ pub fn build(b: *std.Build) void {
                         "timer worker rescans",
                         "timer worker dispatches",
                         "timer worker stops",
+                        "a failed blob task create",
                     },
-                    .ble_only => &.{ "BLE-only ", "BLE controller ", "BLE ExtFuncs malloc", "BLE NPL mutex and semaphore init" },
-                    .h2_ble_only => &.{ "BLE controller ", "BLE-only NPL", "BLE ExtFuncs malloc", "BLE NPL mutex and semaphore init" },
+                    .ble_only => &.{ "BLE-only ", "BLE controller ", "BLE ExtFuncs malloc", "BLE ExtFuncs task create", "BLE NPL mutex and semaphore init" },
+                    .h2_ble_only => &.{ "BLE controller ", "BLE-only NPL", "BLE ExtFuncs malloc", "BLE ExtFuncs task create", "BLE NPL mutex and semaphore init" },
                 },
             });
             host_microzig.addImport("hal-under-test", unit_tests.root_module);

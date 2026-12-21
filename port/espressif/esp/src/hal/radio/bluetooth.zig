@@ -28,6 +28,10 @@ test "BLE ExtFuncs malloc returns null and sets the record" {
     try Core.test_malloc_record();
 }
 
+test "BLE ExtFuncs task create records the hook's return address" {
+    try Core.test_task_create_record();
+}
+
 test "BLE controller reports HCI loss before the receiver runs and wakes a blocked receiver" {
     try Core.test_hci_loss();
 }
