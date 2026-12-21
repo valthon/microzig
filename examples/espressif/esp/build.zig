@@ -132,6 +132,12 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
     }) });
     test_step.dependOn(&b.addRunArtifact(compact_format_tests).step);
+    const zigbee_tests = b.addTest(.{ .root_module = b.createModule(.{
+        .root_source_file = b.path("src/zigbee_node_example.zig"),
+        .target = b.graph.host,
+        .optimize = optimize,
+    }) });
+    test_step.dependOn(&b.addRunArtifact(zigbee_tests).step);
     const espnow_protocol_tests = b.addTest(.{ .root_module = b.createModule(.{
         .root_source_file = b.path("src/selftest_espnow_protocol.zig"),
         .target = b.graph.host,
@@ -1794,7 +1800,7 @@ pub fn build(b: *std.Build) void {
                 @tagName(coex_isolation), selected,
             });
     }
-    add_zigbee_examples(b, mb, optimize, maybe_example, app_partition_size);
+    add_zigbee_examples(b, mb, optimize, maybe_example, app_partition_size, antenna);
 }
 
 const ZigbeeChip = enum { esp32h2, esp32c6 };
@@ -1806,36 +1812,46 @@ fn add_zigbee_examples(
     optimize: std.builtin.OptimizeMode,
     selected: ?[]const u8,
     app_partition_size: ?u32,
+    antenna: Antenna,
 ) void {
-    const ZigbeeExample = struct { name: []const u8, role: ZigbeeRole };
+    const ZigbeeExample = struct { name: []const u8, role: ZigbeeRole, radio: bool = true };
     const zigbee_examples = [_]ZigbeeExample{
         .{ .name = "zigbee_coordinator", .role = .zczr },
         .{ .name = "zigbee_end_device", .role = .zed },
-        .{ .name = "zigbee_crypto_selftest", .role = .zczr },
+        .{ .name = "zigbee_crypto_selftest", .role = .zczr, .radio = false },
     };
     for (zigbee_examples) |example| {
         if (selected) |name| if (std.mem.indexOf(u8, example.name, name) == null) continue;
-        for ([_]TargetEnum{ .esp32_h2, .esp32_c6 }, [_]ZigbeeChip{ .esp32h2, .esp32c6 }) |chip, sdk_chip| {
-            const desc = chip.get_target_desc(mb);
-            const target = b.resolveTargetQuery(desc.target.zig_target);
+        for ([_]TargetEnum{ .esp32_h2, .esp32_c6, .xiao_esp32_c6 }, [_]ZigbeeChip{ .esp32h2, .esp32c6, .esp32c6 }) |target_enum, sdk_chip| {
+            const is_xiao = target_enum == .xiao_esp32_c6;
+            if (is_xiao and !example.radio) continue;
+            const desc = target_enum.get_target_desc(mb);
+            const firmware_target = if (example.radio) mb.ports.esp.with_portable_ieee802154(desc.target) else desc.target;
+            const target = b.resolveTargetQuery(firmware_target.zig_target);
             const dependency = b.dependencyLazy("zigbee", .{
                 .target = target,
                 .optimize = optimize,
                 .chip = sdk_chip,
                 .role = example.role,
+                .platform_printf = example.radio,
             }) catch continue;
             const fw = mb.add_firmware(.{
                 .name = b.fmt("{s}_{s}", .{ desc.prefix, example.name }),
-                .target = desc.target,
+                .target = firmware_target,
                 .optimize = optimize,
-                .root_source_file = b.path(b.fmt("src/{s}.zig", .{example.name})),
+                // ESP app images embed the full ELF hash, including debug information.
+                .root_source_file = b.path(if (is_xiao) "src/xiao_esp32_c6_zigbee.zig" else b.fmt("src/{s}.zig", .{example.name})),
             });
             fw.exe.use_llvm = true;
             fw.exe.use_lld = true;
             fw.exe.link_gc_sections = true;
             fw.exe.root_module.addImport("zigbee", dependency.module("zigbee"));
-            if (!std.mem.eql(u8, example.name, "zigbee_crypto_selftest"))
-                fw.exe.root_module.addCSourceFile(.{ .file = b.path("src/zigbee_board_setup.c") });
+            if (is_xiao) {
+                add_antenna_option(b, fw, antenna);
+                const options = b.addOptions();
+                options.addOption(bool, "sleepy", example.role == .zed);
+                fw.exe.root_module.addOptions("zigbee_options", options);
+            }
             install_image(mb, fw, app_partition_size);
             mb.install_firmware(fw, .{ .format = .elf });
         }

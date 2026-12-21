@@ -15,6 +15,10 @@ pub const Fake = struct {
     rx_calls: usize = 0,
     receive_error: ?Radio.Error = null,
     rx_idle_error: ?Radio.Error = null,
+    enable_error: ?Radio.Error = null,
+    disable_error: ?Radio.Error = null,
+    disable_fault: ?Radio.Fault = null,
+    tx_power_error: ?Radio.Error = null,
     tx_error: ?Radio.Error = null,
     scan_error: ?Radio.Error = null,
     scan_calls: usize = 0,
@@ -22,6 +26,8 @@ pub const Fake = struct {
     short: ?u16 = null,
     extended: ?[8]u8 = null,
     power: ?i8 = null,
+    configured_power: i8 = 0,
+    reject_high_power: bool = false,
     rx_idle: ?bool = null,
     src_enabled: ?bool = null,
     src_entries: [3]?Radio.Address = @splat(null),
@@ -51,11 +57,21 @@ pub const Fake = struct {
     }
 
     fn enable(ptr: *anyopaque) Radio.Error!void {
-        get(ptr).phase = .sleep;
+        const self = get(ptr);
+        if (self.enable_error) |err| return err;
+        self.phase = .sleep;
     }
 
     fn disable(ptr: *anyopaque) Radio.Error!void {
-        get(ptr).phase = .disabled;
+        const self = get(ptr);
+        if (self.disable_fault) |fault| {
+            self.disable_fault = null;
+            self.queue(.{ .fault = fault });
+            return error.HardwareFault;
+        }
+        if (self.disable_error) |err| return err;
+        self.phase = .disabled;
+        self.power = null;
     }
 
     fn receive(ptr: *anyopaque, channel: u8) Radio.Error!void {
@@ -99,6 +115,7 @@ pub const Fake = struct {
             .fault => {
                 self.pending_fault = false;
                 self.phase = .disabled;
+                self.power = null;
             },
             .energy_scan_done, .energy_scan_failed, .tx_done => if (self.phase != .disabled) {
                 // The fake resumes on its previous channel, like a transient measurement.
@@ -163,10 +180,18 @@ pub const Fake = struct {
         }.call,
         .set_tx_power = struct {
             fn call(ptr: *anyopaque, power: i8) Radio.Error!void {
-                get(ptr).power = power;
+                const self = get(ptr);
+                if (self.tx_power_error) |err| return err;
+                if (self.reject_high_power and power > 8) return error.InvalidArgument;
+                self.power = @min(power, 20);
             }
         }.call,
-        .get_tx_power = signal,
+        .get_tx_power = struct {
+            fn call(ptr: *anyopaque) i8 {
+                const self = get(ptr);
+                return self.power orelse self.configured_power;
+            }
+        }.call,
         .set_cca_threshold = accept(i8),
         .get_cca_threshold = struct {
             fn call(ptr: *anyopaque) Radio.Error!i8 {
@@ -233,6 +258,8 @@ const Callback = union(enum) { rx: c.ezb_err_t, started, tx: c.ezb_err_t, scan: 
 var calls: [16]Callback = undefined;
 var num_calls: usize = 0;
 var last_rx_length: u8 = 0;
+var last_rx_lqi: u8 = 0;
+var last_ack: ?Frame = null;
 var last_started_timestamp: u64 = 0;
 var interrupt_on_rx = false;
 var observe_rx: ?*const Adapter = null;
@@ -246,6 +273,7 @@ fn record(call: Callback) void {
 export fn ezb_plat_radio_receive_done(frame: ?*Frame, result: c.ezb_err_t) void {
     if (observe_rx) |adapter| rx_phase = adapter.phase;
     last_rx_length = if (frame) |value| value.length else 0;
+    last_rx_lqi = if (frame) |value| value.info.rx.lqi else 0;
     record(.{ .rx = result });
     if (interrupt_on_rx and microzig_zigbee_test_interrupt() != 0) @panic("could not raise test interrupt");
 }
@@ -255,7 +283,8 @@ export fn ezb_plat_radio_transmit_started(frame: *Frame) void {
     record(.started);
 }
 
-export fn ezb_plat_radio_transmit_done(_: *Frame, _: ?*Frame, result: c.ezb_err_t) void {
+export fn ezb_plat_radio_transmit_done(_: *Frame, ack: ?*Frame, result: c.ezb_err_t) void {
+    last_ack = if (ack) |frame| frame.* else null;
     record(.{ .tx = result });
 }
 
@@ -263,12 +292,13 @@ export fn ezb_plat_radio_energy_detect_done(peak: i8) void {
     record(.{ .scan = peak });
 }
 
-pub fn fatal(reason: @import("radio.zig").FatalReason) noreturn {
-    std.debug.panic("unexpected Zigbee fatal: {s}", .{@tagName(reason)});
+pub fn fatal(reason: @import("radio.zig").FatalReason, faults: @import("radio.zig").FaultKinds) noreturn {
+    std.debug.panic("unexpected Zigbee fatal: {s} {f}", .{ @tagName(reason), faults });
 }
 
 fn fixture(adapter: *Adapter, fake: *Fake) !void {
     num_calls = 0;
+    last_ack = null;
     try adapter.init(fake.radio(), fatal, @splat(0));
 }
 
@@ -352,10 +382,83 @@ test "owed scan terminals in sleep and receive leave the phase and channel reque
     }
 }
 
-extern fn microzig_zigbee_test_expect_abort(*const fn (*Adapter) callconv(.c) void, *Adapter, [*:0]const u8) c_int;
+pub extern fn microzig_zigbee_test_expect_abort(*const fn (*anyopaque) callconv(.c) void, *anyopaque, [*:0]const u8, ?[*:0]const u8) c_int;
 
-fn process_impossible_event(adapter: *Adapter) callconv(.c) void {
+fn process_in_child(context: *anyopaque) callconv(.c) void {
+    const adapter: *Adapter = @ptrCast(@alignCast(context));
     adapter.process();
+}
+
+fn disable_in_child(context: *anyopaque) callconv(.c) void {
+    const adapter: *Adapter = @ptrCast(@alignCast(context));
+    adapter.disable();
+}
+
+test "failed recovery re-enable reports the fault before fatal" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var fake: Fake = .{};
+    var adapter: Adapter = undefined;
+    try fixture(&adapter, &fake);
+    adapter.enable();
+    fake.queue(.{ .fault = .{ .reason = .radio_timeout, .count = 2 } });
+    fake.queue(.{ .fault = .{ .reason = .clock_stalled } });
+    fake.enable_error = error.HardwareFault;
+    try std.testing.expectEqual(@as(c_int, 1), microzig_zigbee_test_expect_abort(
+        process_in_child,
+        &adapter,
+        "panic: unexpected Zigbee fatal: radio fault_kinds=radio_timeout:2,clock_stalled:1",
+        "Zigbee radio fault kind=radio_timeout count=2",
+    ));
+}
+
+test "failed settings replay reports the fault before fatal" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var fake: Fake = .{};
+    var adapter: Adapter = undefined;
+    try fixture(&adapter, &fake);
+    adapter.enable();
+    adapter.set_power(1);
+    fake.queue(.{ .fault = .{ .reason = .producer_revocation } });
+    fake.tx_power_error = error.HardwareFault;
+    try std.testing.expectEqual(@as(c_int, 1), microzig_zigbee_test_expect_abort(
+        process_in_child,
+        &adapter,
+        "panic: unexpected Zigbee fatal: radio fault_kinds=producer_revocation:1",
+        "Zigbee radio fault kind=producer_revocation count=1",
+    ));
+}
+
+test "failed shutdown reports the fault it queues before fatal" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var fake: Fake = .{};
+    var adapter: Adapter = undefined;
+    try fixture(&adapter, &fake);
+    adapter.enable();
+    fake.disable_fault = .{ .reason = .interrupt_isolation };
+    fake.disable_error = error.HardwareFault;
+    try std.testing.expectEqual(@as(c_int, 1), microzig_zigbee_test_expect_abort(
+        disable_in_child,
+        &adapter,
+        "panic: unexpected Zigbee fatal: radio fault_kinds=interrupt_isolation:1",
+        "Zigbee radio fault kind=interrupt_isolation count=1",
+    ));
+}
+
+test "an impossible event drains pending faults before panicking" {
+    if (builtin.os.tag == .windows or (builtin.mode != .debug and builtin.mode != .safe))
+        return error.SkipZigTest;
+    var fake: Fake = .{};
+    var adapter: Adapter = undefined;
+    try fixture(&adapter, &fake);
+    adapter.enable();
+    fake.queue(started_event);
+    fake.queue(.{ .fault = .{ .reason = .event_reservation } });
+    try std.testing.expectEqual(@as(c_int, 1), microzig_zigbee_test_expect_abort(
+        process_in_child,
+        &adapter,
+        "panic: radio event has no matching Zigbee operation fault_kinds=event_reservation:1",
+        "Zigbee radio fault kind=event_reservation count=1",
+    ));
 }
 
 test "events without a matching operation assert in safe builds and drop otherwise" {
@@ -382,9 +485,10 @@ test "events without a matching operation assert in safe builds and drop otherwi
             fake.queue(entry.event);
             if (safe and phase != .disabled) {
                 try std.testing.expectEqual(@as(c_int, 1), microzig_zigbee_test_expect_abort(
-                    process_impossible_event,
+                    process_in_child,
                     &adapter,
-                    "panic: radio event has no matching Zigbee operation",
+                    "panic: radio event has no matching Zigbee operation fault_kinds=none",
+                    null,
                 ));
             } else {
                 adapter.process();
@@ -572,6 +676,61 @@ test "disable retires staged, active, or queued TX and scans without callbacks" 
     }
 }
 
+test "RX reports LQI on the ESP Zigbee scale" {
+    var fake: Fake = .{};
+    var adapter: Adapter = undefined;
+    try fixture(&adapter, &fake);
+    adapter.enable();
+    const samples = [_]struct { rssi: i8, raw_lqi: u8, sdk_lqi: u8 }{
+        .{ .rssi = -29, .raw_lqi = 11, .sdk_lqi = 255 },
+        .{ .rssi = -30, .raw_lqi = 10, .sdk_lqi = 255 },
+        .{ .rssi = -50, .raw_lqi = 10, .sdk_lqi = 153 },
+        .{ .rssi = -65, .raw_lqi = 10, .sdk_lqi = 76 },
+        .{ .rssi = -79, .raw_lqi = 7, .sdk_lqi = 5 },
+        .{ .rssi = -80, .raw_lqi = 7, .sdk_lqi = 0 },
+        .{ .rssi = -81, .raw_lqi = 7, .sdk_lqi = 0 },
+    };
+    for (samples) |sample| {
+        fake.queue(.{ .rx = .{
+            .bytes = &.{0x00},
+            .fcs = .{ 0x12, 0x34 },
+            .channel = 11,
+            .rssi = sample.rssi,
+            .lqi = sample.raw_lqi,
+            .timestamp_us = null,
+        } });
+        adapter.process();
+        try std.testing.expectEqual(sample.sdk_lqi, last_rx_lqi);
+    }
+}
+
+test "transmit_done reports ACK LQI on the ESP Zigbee scale" {
+    var fake: Fake = .{};
+    var adapter: Adapter = undefined;
+    try fixture(&adapter, &fake);
+    adapter.enable();
+    try submit_tx(&adapter);
+
+    fake.queue(.{ .tx_done = .{
+        .status = .acked,
+        .timestamp_us = 50,
+        .ack = .{
+            .bytes = &.{ 0x12, 0x00, 0x01 },
+            .fcs = .{ 0x12, 0x34 },
+            .channel = 12,
+            .rssi = -50,
+            .lqi = 10,
+            .timestamp_us = 100,
+        },
+    } });
+    adapter.process();
+
+    try std.testing.expectEqualSlices(Callback, &.{ .started, .{ .tx = c.EZB_ERR_NONE } }, calls[0..num_calls]);
+    const ack = last_ack orelse return error.TestExpectedEqual;
+    try std.testing.expectEqual(@as(i8, -50), ack.info.rx.rssi);
+    try std.testing.expectEqual(@as(u8, 153), ack.info.rx.lqi);
+}
+
 test "RX adds FCS and only overrun reports an error" {
     for ([_]usize{ 1, Radio.max_frame_len }) |size| {
         var fake: Fake = .{};
@@ -646,6 +805,26 @@ test "entry points admit only the operations in table 4" {
         adapter.process();
         try std.testing.expectEqual(@as(usize, 0), num_calls);
     }
+}
+
+test "fault counts retain the reason and batch size during recovery and disable" {
+    var fake: Fake = .{};
+    var adapter: Adapter = undefined;
+    try fixture(&adapter, &fake);
+    try std.testing.expectEqual(@as(u32, 0), adapter.fault_counts.get(.radio_timeout));
+    adapter.enable();
+    fake.pending_fault = true;
+    fake.queue(.{ .fault = .{ .reason = .radio_timeout, .count = 3 } });
+    adapter.process();
+    try std.testing.expectEqual(@as(u32, 3), adapter.fault_counts.get(.radio_timeout));
+    try std.testing.expectEqual(@as(u32, 3), adapter.faults);
+
+    fake.queue(.{ .fault = .{ .reason = .producer_revocation } });
+    fake.queue(.{ .fault = .{ .reason = .radio_timeout, .count = 2 } });
+    adapter.disable();
+    try std.testing.expectEqual(@as(u32, 5), adapter.fault_counts.get(.radio_timeout));
+    try std.testing.expectEqual(@as(u32, 1), adapter.fault_counts.get(.producer_revocation));
+    try std.testing.expectEqual(@as(u32, 6), adapter.faults);
 }
 
 test "faults drain the current terminal before re-enabling RX" {
@@ -875,6 +1054,151 @@ test "a non-Busy scan refusal reports invalid RSSI immediately from process" {
     try std.testing.expectEqual(.receive, adapter.phase);
     try std.testing.expectEqual(@as(u8, 20), fake.channel);
     try std.testing.expectEqualSlices(Callback, &.{.{ .scan = c.EZB_RADIO_RSSI_INVALID }}, calls[0..num_calls]);
+}
+
+test "enable applies the IDF default TX power and restores it after a radio fault" {
+    var fake: Fake = .{};
+    var adapter: Adapter = undefined;
+    try fixture(&adapter, &fake);
+    try std.testing.expectEqual(null, fake.power);
+
+    adapter.enable();
+    try std.testing.expectEqual(@as(?i8, 20), fake.power);
+
+    fake.pending_fault = true;
+    fake.queue(.{ .fault = .{ .reason = .radio_reset } });
+    adapter.process();
+    try std.testing.expectEqual(@as(?i8, 20), fake.power);
+}
+
+extern fn microzig_zigbee_test_catch_fatal(*const fn () callconv(.c) void) c_int;
+extern fn microzig_zigbee_test_fatal() noreturn;
+
+var power_test_adapter: ?*Adapter = null;
+
+fn catch_power_test_fatal(adapter: *Adapter, comptime action: fn (*Adapter) void) c_int {
+    power_test_adapter = adapter;
+    defer power_test_adapter = null;
+    return microzig_zigbee_test_catch_fatal(struct {
+        fn run() callconv(.c) void {
+            action(power_test_adapter.?);
+        }
+    }.run);
+}
+
+fn power_test_fatal(_: @import("radio.zig").FatalReason, _: @import("radio.zig").FaultKinds) noreturn {
+    microzig_zigbee_test_fatal();
+}
+
+test "a rejected default TX power preserves the configured setting on initial enable" {
+    var fake: Fake = .{ .configured_power = 4, .reject_high_power = true };
+    var adapter: Adapter = undefined;
+    try adapter.init(fake.radio(), power_test_fatal, @splat(0));
+
+    try std.testing.expectEqual(@as(c_int, 0), catch_power_test_fatal(&adapter, Adapter.enable));
+    try std.testing.expectEqual(.sleep, fake.phase);
+    try std.testing.expectEqual(@as(i8, 4), fake.radio().get_tx_power());
+}
+
+test "a rejected default TX power preserves the configured setting on re-enable" {
+    var fake: Fake = .{ .configured_power = 4 };
+    var adapter: Adapter = undefined;
+    try adapter.init(fake.radio(), power_test_fatal, @splat(0));
+    adapter.enable();
+    adapter.disable();
+    fake.reject_high_power = true;
+
+    try std.testing.expectEqual(@as(c_int, 0), catch_power_test_fatal(&adapter, Adapter.enable));
+    try std.testing.expectEqual(.sleep, fake.phase);
+    try std.testing.expectEqual(@as(i8, 4), fake.radio().get_tx_power());
+}
+
+test "a rejected default TX power preserves the configured setting on enable deferred by a fault" {
+    var fake: Fake = .{ .configured_power = 4, .reject_high_power = true, .pending_fault = true };
+    var adapter: Adapter = undefined;
+    try adapter.init(fake.radio(), power_test_fatal, @splat(0));
+    fake.queue(.{ .fault = .{ .reason = .radio_reset } });
+    adapter.enable();
+    try std.testing.expectEqual(.disabled, fake.phase);
+
+    try std.testing.expectEqual(@as(c_int, 0), catch_power_test_fatal(&adapter, Adapter.process));
+    try std.testing.expectEqual(.sleep, fake.phase);
+    try std.testing.expectEqual(@as(i8, 4), fake.radio().get_tx_power());
+}
+
+test "a rejected default TX power preserves the configured setting on fault recovery" {
+    var fake: Fake = .{ .configured_power = 4 };
+    var adapter: Adapter = undefined;
+    try adapter.init(fake.radio(), power_test_fatal, @splat(0));
+    adapter.enable();
+    try std.testing.expectEqual(c.EZB_ERR_NONE, adapter.receive(15));
+    fake.reject_high_power = true;
+    fake.pending_fault = true;
+    fake.queue(.{ .fault = .{ .reason = .radio_reset } });
+
+    try std.testing.expectEqual(@as(c_int, 0), catch_power_test_fatal(&adapter, Adapter.process));
+    try std.testing.expectEqual(.receive, fake.phase);
+    try std.testing.expectEqual(@as(u8, 15), fake.channel);
+    try std.testing.expectEqual(@as(i8, 4), fake.radio().get_tx_power());
+}
+
+test "a rejected application TX power still fails on replay" {
+    var fake: Fake = .{ .reject_high_power = true };
+    var adapter: Adapter = undefined;
+    try adapter.init(fake.radio(), power_test_fatal, @splat(0));
+    adapter.set_power(20);
+
+    try std.testing.expectEqual(@as(c_int, 1), catch_power_test_fatal(&adapter, Adapter.enable));
+    try std.testing.expectEqual(.disabled, fake.phase);
+}
+
+test "application TX power overrides the enabled default and survives re-enable and recovery" {
+    var fake: Fake = .{};
+    var adapter: Adapter = undefined;
+    try fixture(&adapter, &fake);
+    adapter.enable();
+    const startup_power = fake.radio().get_tx_power();
+
+    adapter.set_power(9);
+    try std.testing.expectEqual(@as(?i8, 9), fake.power);
+    adapter.disable();
+    try std.testing.expectEqual(null, fake.power);
+    adapter.enable();
+    try std.testing.expectEqual(@as(?i8, 9), fake.power);
+
+    fake.pending_fault = true;
+    fake.queue(.{ .fault = .{ .reason = .radio_reset } });
+    adapter.process();
+    try std.testing.expectEqual(@as(?i8, 9), fake.power);
+    try std.testing.expectEqual(@as(i8, 20), startup_power);
+}
+
+test "platform TX power getter reports the radio setting after a queued or clamped set" {
+    const owner = @import("owner.zig");
+    var fake: Fake = .{};
+    var state: owner.Owner = .{
+        .radio = undefined,
+        .alarms = undefined,
+        .heap = undefined,
+        .datasets = undefined,
+        .aes = null,
+        .entropy = undefined,
+    };
+    try fixture(&state.radio, &fake);
+    owner.active.store(&state, .release);
+    defer owner.active.store(null, .release);
+
+    var applied: i8 = undefined;
+    c.ezb_plat_radio_set_tx_power(9);
+    c.ezb_plat_radio_get_tx_power(&applied);
+    try std.testing.expectEqual(@as(i8, 0), applied);
+    try std.testing.expectEqual(c.EZB_ERR_NONE, c.ezb_plat_radio_enable());
+    c.ezb_plat_radio_get_tx_power(&applied);
+    try std.testing.expectEqual(@as(i8, 9), applied);
+
+    c.ezb_plat_radio_set_tx_power(30);
+    c.ezb_plat_radio_get_tx_power(&applied);
+    try std.testing.expectEqual(@as(i8, 20), applied);
 }
 
 test "radio setters update the shadow in every phase and apply when enabled" {

@@ -77,8 +77,7 @@ export fn ezb_plat_radio_set_tx_power(power: i8) void {
 }
 
 export fn ezb_plat_radio_get_tx_power(power: *i8) void {
-    const radio = adapter();
-    power.* = if (radio.phase == .disabled) radio.shadow.power orelse radio.radio.get_tx_power() else radio.radio.get_tx_power();
+    power.* = adapter().radio.get_tx_power();
 }
 
 export fn ezb_plat_radio_set_rx_when_idle(enabled: bool) c.ezb_err_t {
@@ -178,7 +177,7 @@ export fn ezb_plat_datasets_wipe() void {
 fn draw(output: ?[*]u8, len: usize) void {
     if (len == 0) return;
     const state = owner.current();
-    state.entropy((output orelse state.fail(.entropy))[0..len]) catch state.fail(.entropy);
+    state.entropy((output orelse state.fail(.entropy, null))[0..len]) catch state.fail(.entropy, null);
 }
 
 export fn ezb_plat_crypto_entropy_get(output: ?[*]u8, len: u16) c.ezb_err_t {
@@ -209,8 +208,10 @@ export fn microzig_zigbee_log(level: c_int, message: [*:0]const u8) void {
 }
 
 export fn microzig_zigbee_fatal(assertion: bool, file: ?[*:0]const u8, line: c_int) noreturn {
-    if (file) |name| log.err("assertion at {s}:{d}", .{ std.mem.span(name), line });
-    owner.current().fail(if (assertion) .assertion else .abort);
+    owner.current().fail(
+        if (assertion) .assertion else .abort,
+        if (file) |name| .{ .file = std.mem.span(name), .line = line } else null,
+    );
 }
 
 fn malloc(size: usize) callconv(.c) ?[*]u8 {

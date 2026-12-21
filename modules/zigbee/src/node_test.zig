@@ -1,4 +1,5 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const zigbee = @import("root.zig");
 const c = zigbee.c;
 const drivers = @import("drivers");
@@ -14,10 +15,11 @@ const Store = zigbee.datasets.Store(*Flash, 3, limits: {
 const Node = zigbee.Node(.{ .Datasets = Store });
 
 var core_open = false;
+var reject_core_init = false;
 var frame: ?*c.ezb_radio_frame_t = null;
 
 export fn ezb_core_init() c.ezb_err_t {
-    if (core_open) return c.EZB_ERR_INV_STATE;
+    if (core_open or reject_core_init) return c.EZB_ERR_INV_STATE;
     core_open = true;
     frame = c.ezb_plat_radio_get_transmit_buffer();
     return c.EZB_ERR_NONE;
@@ -37,6 +39,142 @@ export fn ezb_plat_signal_micro_alarm_fired() void {}
 
 fn entropy(bytes: []u8) error{EntropyUnavailable}!void {
     @memset(bytes, 1);
+}
+
+const FaultFixture = struct {
+    memory: [1536]u8 = @splat(0xff),
+    flash: Flash = undefined,
+    clock: drivers.base.ClockDevice.TestDevice = .init(),
+    fake: radio_test.Fake = .{},
+    node: Node = undefined,
+
+    fn init(self: *FaultFixture) !void {
+        self.flash = .{ .mem = &self.memory };
+        try self.node.init(.{
+            .allocator = std.testing.allocator,
+            .radio = self.fake.radio(),
+            .clock = self.clock.clock_device(),
+            .flash = &self.flash,
+            .entropy = entropy,
+            .eui64 = @splat(0),
+            .fatal = radio_test.fatal,
+        });
+    }
+};
+
+extern fn microzig_zigbee_fatal(bool, ?[*:0]const u8, c_int) noreturn;
+
+fn sdk_assertion(_: *anyopaque) callconv(.c) void {
+    microzig_zigbee_fatal(true, "sdk.c", 7);
+}
+
+fn sdk_abort(_: *anyopaque) callconv(.c) void {
+    microzig_zigbee_fatal(false, null, 0);
+}
+
+test "SDK assertion drains faults before printing its source location" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var fixture: FaultFixture = .{};
+    try fixture.init();
+    defer {
+        c.ezb_core_deinit();
+        fixture.node.deinit() catch unreachable;
+    }
+    fixture.fake.queue(.{ .fault = .{ .reason = .clock_stalled } });
+    try std.testing.expectEqual(@as(c_int, 1), radio_test.microzig_zigbee_test_expect_abort(
+        sdk_assertion,
+        &fixture,
+        "assertion at sdk.c:7",
+        "Zigbee radio fault kind=clock_stalled count=1",
+    ));
+    try std.testing.expectEqual(@as(c_int, 1), radio_test.microzig_zigbee_test_expect_abort(
+        sdk_assertion,
+        &fixture,
+        "panic: unexpected Zigbee fatal: assertion fault_kinds=clock_stalled:1",
+        "assertion at sdk.c:7",
+    ));
+}
+
+test "SDK abort drains faults before reporting the failure" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var fixture: FaultFixture = .{};
+    try fixture.init();
+    defer {
+        c.ezb_core_deinit();
+        fixture.node.deinit() catch unreachable;
+    }
+    fixture.fake.queue(.{ .fault = .{ .reason = .clock_stalled } });
+    try std.testing.expectEqual(@as(c_int, 1), radio_test.microzig_zigbee_test_expect_abort(
+        sdk_abort,
+        &fixture,
+        "panic: unexpected Zigbee fatal: abort fault_kinds=clock_stalled:1",
+        "Zigbee radio fault kind=clock_stalled count=1",
+    ));
+}
+
+fn setup_panic(context: *anyopaque) callconv(.c) void {
+    const node: *Node = @ptrCast(@alignCast(context));
+    node.panic("ESP Zigbee error {d}", .{7});
+}
+
+test "example setup panic reports a pending driver fault before the error" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var fixture: FaultFixture = .{};
+    try fixture.init();
+    defer {
+        c.ezb_core_deinit();
+        fixture.node.deinit() catch unreachable;
+    }
+    fixture.fake.queue(.{ .fault = .{ .reason = .clock_stalled } });
+    try std.testing.expectEqual(@as(c_int, 1), radio_test.microzig_zigbee_test_expect_abort(
+        setup_panic,
+        &fixture.node,
+        "panic: ESP Zigbee error 7 fault_kinds=clock_stalled:1",
+        "Zigbee radio fault kind=clock_stalled count=1",
+    ));
+}
+
+test "failed core initialization drains a fault when the adapter is disabled" {
+    var fixture: FaultFixture = .{};
+    fixture.fake.queue(.{ .fault = .{ .reason = .interrupt_isolation } });
+    reject_core_init = true;
+    defer reject_core_init = false;
+    try std.testing.expectError(error.CoreInit, fixture.init());
+    try std.testing.expectEqual(@as(u32, 1), fixture.node.radio_fault_counts().get(.interrupt_isolation));
+}
+
+test "node deinit reports a fault queued after SDK teardown" {
+    var fixture: FaultFixture = .{};
+    try fixture.init();
+    c.ezb_core_deinit();
+    fixture.fake.queue(.{ .fault = .{ .reason = .interrupt_isolation } });
+    try fixture.node.deinit();
+    try std.testing.expectEqual(@as(u32, 1), fixture.node.radio_fault_counts().get(.interrupt_isolation));
+}
+
+test "periodic status keeps its fields in order and repeats the fault kinds" {
+    var fixture: FaultFixture = .{};
+    try fixture.init();
+    defer {
+        c.ezb_core_deinit();
+        fixture.node.deinit() catch unreachable;
+    }
+    var buffer: [192]u8 = undefined;
+    try std.testing.expectEqualStrings(
+        "Zigbee radio_faults=0 heap_peak_bytes=0 heap_failures=0 fault_kinds=none",
+        try std.fmt.bufPrint(&buffer, "{f}", .{fixture.node.status()}),
+    );
+    fixture.node.owner_state.heap.peak.store(35193, .monotonic);
+    fixture.node.owner_state.heap.failures.store(1, .monotonic);
+    fixture.fake.queue(.{ .fault = .{ .reason = .interrupt_isolation } });
+    fixture.fake.queue(.{ .fault = .{ .reason = .radio_timeout, .count = 2 } });
+    for (0..2) |_| {
+        fixture.node.process();
+        try std.testing.expectEqualStrings(
+            "Zigbee radio_faults=3 heap_peak_bytes=35193 heap_failures=1 fault_kinds=radio_timeout:2,interrupt_isolation:1",
+            try std.fmt.bufPrint(&buffer, "{f}", .{fixture.node.status()}),
+        );
+    }
 }
 
 test "a stationary node claims the platform and allows init again after core teardown" {

@@ -39,6 +39,6 @@ fn aes(key: *const [16]u8, input: *const [16]u8, output: *[16]u8) error{Hardware
     hardware_blocks += 1;
 }
 
-fn fatal(reason: zigbee.FatalReason) noreturn {
-    std.debug.panic("Zigbee crypto self-test fatal: {s}", .{@tagName(reason)});
+fn fatal(reason: zigbee.FatalReason, faults: zigbee.FaultKinds) noreturn {
+    std.debug.panic("Zigbee crypto self-test fatal: {s} {f}", .{ @tagName(reason), faults });
 }

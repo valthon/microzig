@@ -2,8 +2,9 @@
 
 Covers: modules/zigbee/, drivers/src/base/IEEE802154_Radio.zig, drivers/src/kv_store.zig, modules/foundation-libc/, examples/espressif/esp/build.zig
 
-Status: the package and ESP examples are implemented. The radio and entropy wiring and the
-hardware interoperability run are step 2.
+Status: the package is implemented. Step 2 wires the ESP32-H2, ESP32-C6 and XIAO ESP32-C6
+coordinator and sleepy end-device examples to the radio. The hardware run against the SDK's
+reference peers is pending.
 
 ## Purpose
 
@@ -123,7 +124,11 @@ margin; failures and the peak are counted for that run.
 ### 5. LLD for Zigbee executables only
 
 The example selects LLD and section garbage collection on its Zigbee executables. Section
-garbage collection discards the unused PSA APIs in Mbed TLS.
+garbage collection discards the unused PSA APIs in Mbed TLS. The radio images select the module's
+`platform_printf` option. Both radio builds link Espressif's `libprintf.a`, which exports
+`snprintf` and `vsnprintf` alongside the PHY's formatters. The option builds Foundation's Zig libc
+routines and newlib compatibility archive with the vendor formatters as the sole provider of the
+printf family. The standalone crypto self-test uses the module's default libc configuration.
 
 ### 6. The pinned core runs R23
 
@@ -158,14 +163,53 @@ opt-in `foundation-newlib` archive, with declarations in `foundation/newlib.h`. 
 Zigbee images, `qsort` resolves to the ROM alias in `esp32c6.rom.libc.ld`, and `_ctype_` is absent.
 In the ESP32-H2 images, neither symbol survives link-time garbage collection.
 
-The ESP build produces
-`zigbee_coordinator`, `zigbee_end_device` and `zigbee_crypto_selftest` for both chips. It installs
-ELFs and ESP app images using the same slot-size check as the other ESP examples, including
-`-Dapp_partition_size` for custom partition tables. The role
-examples commission when their `zigbee_board_setup` hook supplies the radio, entropy and flash
-region. The examples retry failed initialization, formation and steering with a one-second
-foreground alarm, following the ESP Zigbee SDK v2.1.1 example retry interval. The crypto self-test
-can run independently of that hook.
+The ESP build produces `zigbee_coordinator`, `zigbee_end_device` and `zigbee_crypto_selftest` for
+both bare chips, plus `xiao_esp32_c6_zigbee_coordinator` and `xiao_esp32_c6_zigbee_end_device`.
+It installs ELFs and ESP app images using the same slot-size check as the other ESP examples, including
+`-Dapp_partition_size` for custom partition tables. The role examples use the standalone portable
+802.15.4 target and the IRQ layout from the ESP 802.15.4 interface self-test. The C6 enables the
+HAL RTOS for PHY work. Zigbee executes in the application's foreground on both chips.
+Before radio initialization, the XIAO examples power the RF switch and select the antenna with
+`-Dantenna=internal` (default) or `-Dantenna=external` through the
+[XIAO ESP32-C6 board definition](../../port/espressif/esp/src/boards/xiao_esp32_c6.zig).
+
+`zigbee_board_setup` follows esp-openthread.md proposals 9–11. This checkout has the ESP HAL
+pieces from those proposals. The example adapts `hal.time.get_time_since_boot` and
+`hal.flash.DataRegion` to `ClockDevice` and the dataset store in common code, since the H2 HAL
+does not expose the `hal.drivers` facade. It supplies `hal.efuse.read_eui64` reversed to Zigbee's
+least-significant-octet-first order, the portable driver's `entropy_fill` with `rng_sar_entropy`,
+and one block of AES-128 ECB encryption via `hal.aes.crypt`. The board supplies one heap allocator
+to both the radio and node (decision 4). A fatal error names the reason on USB Serial/JTAG and
+halts through the MicroZig panic handler.
+
+The examples use an unflagged data partition named `zigbee` with subtype `0x40` in the ESP-IDF
+partition table. Table validation rejects overlap with any other partition. The HAL bounds all
+store writes to the requested part of that partition and checks it against the running image.
+The examples open five sectors (20 KiB) for the coordinator and three (12 KiB) for the sleepy end
+device, using the compile-time geometry check for table 6. Erase the dataset partition when
+changing roles or starting a fresh network.
+
+The examples submit commissioning and permit-join requests in the foreground after processing SDK
+signals. A refused submission or a failed initialization, formation or steering result is retried
+after one second, following the ESP Zigbee SDK v2.1.1 example retry interval. The coordinator asks
+for a 180-second join window on a restored network, as the SDK light example does. A positive
+permit-join status confirms that joining opened, including after fresh coordinator steering. If
+that signal is still missing three seconds after the request is accepted or steering completes,
+the foreground schedules another permit-join request after one second. A late positive status
+cancels the queued retry. The coordinator continues serving its network during the wait.
+USB Serial/JTAG logs each attempt, the channel, PAN ID and short address, plus the coordinator's
+permit-join status and peer announcements. Every ten seconds the status line reports
+`Zigbee radio_faults=N heap_peak_bytes=N heap_failures=N fault_kinds=kind:N,...`.
+Only nonzero kinds appear and `fault_kinds=none` means zero faults. The adapter drains
+pending faults without forwarding SDK callbacks, then passes a formattable `FaultKinds`
+snapshot to the fatal callback for inclusion in the panic line.
+The per-change warning timestamps a fault when the adapter consumes it. The periodic line
+repeats the totals so a lost warning does not erase the breakdown. If the driver coalesces
+faults, the entire count is attributed to the reason carried by the event.
+
+A missed ACK yields the sender's ordinary `no_ack` transmit completion and is not a fault.
+Only a driver `fault` event increments `radio_faults`; the kinds the ESP portable driver
+reports, and what raises each, are in esp-ieee802154.md.
 
 ```zig
 var heap = try microzig.Allocator.init_with_heap(16384); // the stack's reserve
@@ -173,7 +217,7 @@ try device.init(heap.allocator()); // the ESP radio
 var node: zigbee.Node(.{ .Datasets = MyStore }) = undefined;
 try node.init(.{
     .allocator = heap.allocator(), .radio = radio, .clock = clock, .flash = flash,
-    .entropy = entropy_fill, .eui64 = eui64, .aes = encrypt_block, .fatal = reset,
+    .entropy = entropy_fill, .eui64 = eui64, .aes = encrypt_block, .fatal = fatal,
 });
 // zigbee.c.ezb_af_device_desc_register(...), ezb_bdb_start_top_level_commissioning(...)
 while (true) node.process(); // or sleep until `wake` or `next_deadline`
@@ -286,7 +330,7 @@ Resources the module shares with the rest of the image, and who owns each:
 | --- | --- | --- | --- |
 | `.heap` region | the application's one `microzig.Allocator`, made with the stack's reserve | radio, core, C6 PHY blob | decision 4; the module makes no allocator |
 | `malloc`, `calloc`, `free`, `__assert_func` symbols | `heap.zig`, `platform.c` (strong) | `blob_osi`'s weak ones on the C6 | the same allocator and block layout as `blob_osi.zig`; an assertion from either side is `fatal` |
-| radio | `Adapter`, from `init` to `deinit` | nobody: the application calls no radio method | the shadow replays only what the adapter set |
+| radio | `Adapter`, from `init` to `deinit` | nobody: the application calls no radio method | replay restores the shadow settings and supplies the default TX power when no override is set |
 | AES block | the HAL (`hal.aes.crypt` enters a critical section) | other users of the HAL | as esp-openthread.md proposal 9 |
 | SHA and ECC blocks (step 3) | the HAL | other users of the HAL | as esp-openthread.md proposal 9 |
 | RNG source (SAR ADC, step 2) | `entropy_fill` | `hal.adc` | as esp-openthread.md proposal 10 |
@@ -315,9 +359,28 @@ and asserts on anything else. An `acked` result passes the ACK as a frame with `
 FCS; any other passes NULL. The timestamp is the radio's, or zero.
 
 `receive_done` frames carry the PSDU with its FCS (`length` counts it, radio.h lines 32–33),
-`channel`, `timestamp` (zero if null), `rssi`, `lqi` and `acked_with_pending` from
-`acked_with_frame_pending`. The core ignores a nonzero error (`mac_pal_callback_rx_done` returns at
-once), and radio.h allows only NONE and NO_MEM, so FCS and abort errors are not passed.
+`channel`, `timestamp` (zero if null), `rssi` and `acked_with_pending` from
+`acked_with_frame_pending`. For both RX and ACK frames, the SDK's LQI is derived from RSSI:
+`clamp(rssi + 80, 0, 50) * 255 / 50` with integer truncation. The ESP-IDF native adapter
+`esp_zigbee_plat_radio.c.obj` calls `rssi_to_lqi` from `convert_to_radio_frame` for both callbacks.
+The core ignores a nonzero error (`mac_pal_callback_rx_done` returns at once), and radio.h allows
+only NONE and NO_MEM, so FCS and abort errors are not passed.
+
+In the v2.1.1 end-device release archive, `zdo_comm_perform_next_op+0x88` reports `0x1ea` when
+`nwk_disc_table_next(NULL)` finds no network. `nwk_do_attach+0x398` returns `0x2c3` when the PAN
+lookup fails or every prospective parent is rejected. The candidate check at `+0xc8` loads the
+minimum join quality (75, set by `nwk_init`) before testing association permit and end-device
+capacity. This path ends before submitting the association or NWK commissioning request.
+`nwk_active_scan_callback+0x1e4` calculates the candidate quality with `nwk_calculate_lqa_raw`,
+whose inputs are the beacon's LQI and RSSI. With the radio's raw LQI, a strong beacon can fall
+below that minimum, so every parent is rejected. The adapter uses the reference conversion for
+both callbacks.
+
+`nwk_calculate_lqa_raw` returns `(clamp(rssi, -100, 8) + 101) * (lqi + 1) * 255 / 27904`. With
+the LQI derived from RSSI, a beacon reaches the default minimum of 75 only at -49 dBm or better,
+in ESP-IDF as in MicroZig, so a parent one room away can be rejected. The examples call
+`ezb_nwk_set_min_join_lqi(20)` before starting, which accepts parents heard at -67 dBm or better.
+An application chooses its own minimum with the same call.
 
 A failed scan reports 127, the header's invalid RSSI (radio.h line 47). The core drops it:
 `mac_pal_callback_ed_done` makes no result for 127 and scans the next channel (`mac.c.obj`). So the
@@ -328,6 +391,30 @@ lists it in neither its scanned channels nor its energy values (`zdo_mgmt_ed_sca
 **Recover.** As [openthread.md](openthread.md#3-events--phases): poll to null delivering saved
 results, replay `shadow` with the radio disabled, `enable`, mark the phase's receive or sleep
 `unapplied`, pump. If `enable` fails, `fatal`. Faults are counted.
+
+**TX power.** On enable and after a radio fault, settings replay requests +20 dBm unless
+the application has set a different value through `ezb_set_tx_power`. A radio that returns
+`InvalidArgument` for the default keeps its configured power and continues startup or recovery.
+The adapter saves an override for replay and forwards it immediately when the radio can accept
+settings. A rejected application override follows the radio error path.
+`ezb_plat_radio_get_tx_power` reads the driver's effective setting, including any clamping
+or quantization. A request queued while disabled takes effect on enable. The underlying
+ESP portable radio starts at 0 dBm for callers that provide no setting.
+
+ESP-IDF v6.1.1 initializes all 16 channels to the last entry of the chip's power table.
+The lookup and table initialization are in
+[`esp_ieee802154_pib.c` lines 19–28](https://github.com/espressif/esp-idf/blob/v6.1.1/components/ieee802154/driver/esp_ieee802154_pib.c#L19-L28)
+and [lines 68–70](https://github.com/espressif/esp-idf/blob/v6.1.1/components/ieee802154/driver/esp_ieee802154_pib.c#L68-L70).
+In the ESP Zigbee SDK v2.1.1 C6 and H2 `libesp-zigbee-core.{zczr,zed}.{debug,release}.a`
+archives, `objdump -r` shows that the sole reference to `ezb_plat_radio_set_tx_power`
+is in `.text.ezb_nwk_set_tx_power`, the application API behind `ezb_set_tx_power`.
+The native reference adapter, `libesp-zigbee-idf.native.debug.a`, references
+`esp_ieee802154_enable` from `esp_zigbee_platform_radio_init` and
+`esp_ieee802154_set_txpower` from `ezb_plat_radio_set_tx_power`.
+
+The ESP portable driver's `effective_power` (`port/espressif/esp/src/hal/radio/ieee802154/portable_variant.zig`)
+maps a +20 dBm request to power index 15 on both ESP32-C6 and ESP32-H2 and reports +20 dBm.
+The MAC executor programs that index on transmit.
 
 ### 4. Entry points × phases
 
@@ -537,7 +624,8 @@ Every function the core imports, and every callback the platform makes.
 | `malloc`, `calloc`, `realloc`, `free` | `heap.zig` | decision 4 |
 | `__assert_func`, `abort` | `fatal` | code map |
 | `qsort`, `_ctype_` | C6 ROM alias for `qsort`; `_ctype_` absent on C6 and both absent on H2 | code map |
-| `snprintf`, `vsnprintf`, string functions | foundation-libc, ROM aliases | code map |
+| `snprintf`, `vsnprintf` | ESP radio's `libprintf.a` in the role examples, Foundation by default | decision 5 |
+| String functions | foundation-libc, ROM aliases | code map |
 
 `ezb_plat_radio_set_promiscuous`, `_get_promiscuous` and `_get_rssi` are in radio.h but not imported
 by the 2.1.1 archives, so the module does not define them.
@@ -590,10 +678,11 @@ CCM vectors through PSA, and an ECDH round on both curves through the core's wea
 
 The core cannot run on the host, so there is no in-memory network.
 
-The hardware run, each item with our device in both roles where it has two:
+The hardware run is pending. Run each item with our device in both roles where it has two:
 
 1. Our coordinator forms a network; the SDK's `on_off_light` (router) and `light_sleep_end_device`
-   join, and on/off commands reach the light.
+   join, and on/off commands from the SDK sleepy switch reach the light. Configure the SDK light
+   for router steering since its stock example forms a network as coordinator.
 2. Our router and our sleepy end device join the SDK's `zigbee_gateway`.
 3. Install codes: the trust center requires them, the joiner's code is added with
    `ezb_secur_ic_add`, and a joiner with a wrong code is refused. Both ways.
@@ -616,8 +705,10 @@ Each is one PR that stands on its own.
    additions, heap, adapter, alarms, datasets, crypto with the AES replacement over a hook,
    `abi.c`, host tests; ESP examples that build for both chips and roles, and the on-target
    self-test. Measures the dataset sizes of table 6. Needs no radio driver change.
-2. **ESP radio and hardware run** on #169's ESP 802.15.4 driver and #181's `entropy_fill`: the H2
-   and C6 examples run, hardware items 1 to 8. Meets #53 on ESP.
+2. **ESP radio.** The H2, C6 and XIAO ESP32-C6 coordinator and sleepy end-device examples
+   wire #169's ESP 802.15.4 driver and #199's `entropy_fill`. MicroZig coordinators and end
+   devices on the three boards form, join and restore networks with each other. The hardware run against the SDK's reference peers (hardware items 1 to 8)
+   completes the step and meets #53 on ESP.
 3. **SHA-256 and P-256 on hardware**, reusing #181 step 1's `hal.sha` block and `ecp.c`
    replacement; ECDH time measured (table 5).
 
@@ -647,9 +738,6 @@ reference) and v6.1.1 (its 802.15.4 driver), Mbed TLS 3.6.8.
 
 ## Open questions
 
-- **Entropy without `ieee802154_enhanced`.** #181 compiles `entropy_fill` only with
-  `ieee802154_enhanced` and `rng_sar_entropy`; Zigbee needs neither enhanced ACK nor timed
-  transmission. Decouple the entropy arm from `ieee802154_enhanced`, or build Zigbee images with it.
 - **Heap symbol conflicts with Wi-Fi and BLE.** On the C6 the 802.15.4 radio alone already brings
   `blob_osi`'s weak `malloc` family, which ours replace over the same allocator (decision 4). A
   coexistence image routes `blob_osi` through `shared_heap.zig` instead, and
