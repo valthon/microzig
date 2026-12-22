@@ -9,6 +9,8 @@ test {
     _ = @import("gpio_pad.zig");
     _ = @import("dmac_rules.zig");
     _ = @import("dmac_tests.zig");
+    _ = @import("sercom.zig");
+    _ = @import("sercom_rates.zig");
 }
 
 const Fake = struct {

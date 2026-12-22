@@ -335,7 +335,7 @@ pub const StartupRegisters = struct {
     }
 };
 
-fn clear_protection(pac: @TypeOf(p.PAC0), mask: u32) void {
+pub fn clear_protection(pac: @TypeOf(p.PAC0), mask: u32) void {
     // DS 11.6.1. Only unprotect bits that are currently set.
     const protected = pac.WPSET.raw & mask;
     if (protected != 0) pac.WPCLR.write_raw(protected);
