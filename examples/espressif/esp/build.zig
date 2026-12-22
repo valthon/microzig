@@ -1329,6 +1329,7 @@ pub fn build(b: *std.Build) void {
         .{ .name = "p4_sd_ethernet", .file = "src/p4_sd_ethernet.zig", .chips = &.{.esp32_p4} },
         .{ .name = "selftest_p4", .file = "src/selftest_p4.zig", .chips = &.{.esp32_p4} },
         .{ .name = "s31_user_mode", .file = "src/s31_user_mode.zig", .chips = &.{.esp32_s31} },
+        .{ .name = "selftest_s31_mmu", .file = "src/selftest_s31_mmu.zig", .chips = &.{.esp32_s31} },
         .{ .name = "selftest_s31", .file = "src/selftest_s31.zig", .chips = &.{.esp32_s31} },
         .{ .name = "selftest_h2", .file = "src/selftest_h2.zig", .chips = &.{.esp32_h2} },
         .{ .name = "selftest_c6_core", .file = "src/selftest_c6_core.zig", .chips = &.{.esp32_c6}, .mac_option = true },
