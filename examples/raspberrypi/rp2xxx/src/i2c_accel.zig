@@ -67,8 +67,8 @@ pub fn main() !void {
     while (true) {
         const data = try dev.get_accel_gyro_mag_data();
         std.log.info(
-            "accel: x {d: >6.2} y {d: >6.2} z {d: >6.2} (m/s²) " ++
-                "gyro: x {d: >6.2} y {d: >6.2} z {d: >6.2} (rads) " ++
+            "accel: x {d: >6.2} y {d: >6.2} z {d: >6.2} (g) " ++
+                "gyro: x {d: >6.2} y {d: >6.2} z {d: >6.2} (°/s) " ++
                 "temp: {d: >5.2}°C " ++
                 "mag: x {d: >6.2} y {d: >6.2} z {d: >6.2} (µT)",
             .{ data.accel.x, data.accel.y, data.accel.z, data.gyro.x, data.gyro.y, data.gyro.z, data.temp, data.mag.x, data.mag.y, data.mag.z },

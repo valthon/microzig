@@ -253,6 +253,7 @@ pub const MPU_6050 = struct {
         };
     }
 
+    /// Acceleration in g.
     pub fn read_accel(self: MPU_6050) Error!AccelData {
         const raw = try self.read_accel_raw();
         const scale = self.accel_range.scale();
@@ -280,6 +281,7 @@ pub const MPU_6050 = struct {
         };
     }
 
+    /// Angular velocity in °/s.
     pub fn read_gyro(self: MPU_6050) Error!GyroData {
         const raw = try self.read_gyro_raw();
         const scale = self.gyro_range.scale();
@@ -311,6 +313,7 @@ pub const MPU_6050 = struct {
         };
     }
 
+    /// Acceleration in g, temperature in °C, angular velocity in °/s.
     pub fn read_accel_temp_gyro(self: MPU_6050) Error!struct {
         accel: AccelData,
         temp: f32,
