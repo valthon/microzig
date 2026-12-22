@@ -1,0 +1,15 @@
+// DS40001882L §10.3.3. The ATDF omits the device serial number words.
+.{
+    .{ .add_peripheral = .{
+        .device_name = "ATSAMD21G18A",
+        .name = "SERIAL_NUMBER",
+        .description = "128-bit device serial number",
+        .base_address = 0x0080a00c,
+        .registers = .{
+            .{ .name = "WORD0", .offset_bytes = 0x00, .size_bits = 32, .access = .read_only },
+            .{ .name = "WORD1", .offset_bytes = 0x34, .size_bits = 32, .access = .read_only },
+            .{ .name = "WORD2", .offset_bytes = 0x38, .size_bits = 32, .access = .read_only },
+            .{ .name = "WORD3", .offset_bytes = 0x3c, .size_bits = 32, .access = .read_only },
+        },
+    } },
+}

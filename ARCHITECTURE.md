@@ -69,7 +69,7 @@ The _build.zig_ in each port defines `Chip` values (SVD path, memory regions, pa
 values (root source file with pin configs). These feed into the `Target` type from
 _build-internals/_.
 
-Current ports: ESP32 (_espressif/esp_), GD32 (_gigadevice/gd32_), ATmega/ATtiny/SAMD51
+Current ports: ESP32 (_espressif/esp_), GD32 (_gigadevice/gd32_), ATmega/ATtiny/SAMD21/SAMD51
 (_microchip/_), nRF5x (_nordic/nrf5x_), LPC/MCX (_nxp/_), RP2040/RP2350 (_raspberrypi/rp2xxx_),
 STM32 (_stmicro/stm32_), MSP430/MSPM0/TM4C (_texasinstruments/_), CH32V (_wch/ch32v_), CH32H
 (_wch/ch32h_).

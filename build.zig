@@ -24,6 +24,7 @@ const port_list: []const struct {
 } = &.{
     .{ .name = "esp", .dep_name = "port/espressif/esp" },
     .{ .name = "gd32", .dep_name = "port/gigadevice/gd32" },
+    .{ .name = "samd21", .dep_name = "port/microchip/samd21" },
     .{ .name = "samd51", .dep_name = "port/microchip/samd51" },
     .{ .name = "atmega", .dep_name = "port/microchip/atmega" },
     .{ .name = "attiny", .dep_name = "port/microchip/attiny" },
@@ -85,6 +86,7 @@ pub fn build(b: *Build) void {
 pub const PortSelect = struct {
     esp: bool = false,
     gd32: bool = false,
+    samd21: bool = false,
     samd51: bool = false,
     atmega: bool = false,
     attiny: bool = false,
