@@ -56,6 +56,7 @@ pub const led = struct {
 };
 
 pub const sensor = struct {
+    pub const BetaThermistor = @import("sensor/BetaThermistor.zig").BetaThermistor;
     pub const AS5600 = @import("sensor/AS5600.zig").AS5600;
     pub const HTS221 = @import("sensor/HTS221.zig").HTS221;
     pub const DS18B20 = @import("sensor/DS18B20.zig").DS18B20;
@@ -282,6 +283,7 @@ test {
     _ = sensor.TMP117;
     _ = sensor.AHT30;
     _ = sensor.AS5600;
+    _ = sensor.BetaThermistor;
 
     _ = @import("stepper/common.zig");
     _ = stepper.A4988;

@@ -83,6 +83,9 @@ Drivers with a checkmark are already implemented, drivers without are missing:
   - [x] nRF24L01+ / Si24R1 (fixed payloads on pipe 0, polled; untested on hardware)
   - [ ] [SX1276, SX1278](https://github.com/ZigEmbeddedGroup/microzig/issues/248)
 
+- **Sensors**
+  - [x] `sensor.BetaThermistor` converts a ratiometric NTC divider count and full scale to millidegrees Celsius. Configure the nominal resistance, nominal temperature, Beta, series resistance, and NTC side. Rail endpoints report open or short circuit according to the wiring.
+
 - **Stepper Motors**
   - [x] A4988
   - [x] DRV8825 (Implemented but untested)
