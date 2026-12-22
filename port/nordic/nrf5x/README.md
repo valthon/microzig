@@ -8,6 +8,9 @@ The nRF52 chips build for the hard-float ABI, so `f32` arithmetic runs on the FP
 software. Interrupt handlers may use the FPU. C or assembly archives that an application links must
 be built for the same ABI (`-mfloat-abi=hard -mfpu=fpv4-sp-d16`); the linker does not reject others.
 
+Sleep with `hal.power.wait_for_interrupt()`, not `microzig.cpu.wfi()`. The FPU's exception flags keep
+its interrupt pending, which Nordic says can wake the chip unexpectedly; the call clears them
+([nRF52840 anomaly 87](https://docs.nordicsemi.com/r/bundle/errata_nrf52840_rev3/page/err/nrf52840/rev3/latest/anomaly_840_87.html)).
 See the [design](../../../docs/design/nrf52-fpu.md).
 
 ## Bluetooth LE on nRF52840

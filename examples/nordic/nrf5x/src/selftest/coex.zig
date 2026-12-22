@@ -1858,7 +1858,7 @@ fn notify_probe(iface: Radio, w: *Window, probe: Probe, seq: u8) !Outcome {
             const cs = microzig.interrupt.enter_critical_section();
             defer cs.leave();
             if (!@atomicLoad(bool, &notified, .acquire) and !timer_expired()) {
-                cpu.wfi();
+                hal.power.wait_for_interrupt();
             }
         }
         const expired_before_drain = timer_expired();
