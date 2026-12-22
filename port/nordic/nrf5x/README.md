@@ -2,6 +2,14 @@
 
 HALs and register definitions for nrf5x devices
 
+## Floating point
+
+The nRF52 chips build for the hard-float ABI, so `f32` arithmetic runs on the FPU. `f64` stays in
+software. Interrupt handlers may use the FPU. C or assembly archives that an application links must
+be built for the same ABI (`-mfloat-abi=hard -mfpu=fpv4-sp-d16`); the linker does not reject others.
+
+See the [design](../../../docs/design/nrf52-fpu.md).
+
 ## Bluetooth LE on nRF52840
 
 In the build, derive the firmware target with the Nordic port's `with_ble` and set

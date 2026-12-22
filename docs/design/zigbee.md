@@ -90,10 +90,8 @@ What this costs beyond an adapter:
   `arm-none-eabi-gcc` instead of Zig's linker, or ships the trace build and pays its flash and
   run-time cost.
 - **ZBOSS for nRF is hard-float only.** `lib/zboss/lib/` and `lib/zboss/trace/lib/` hold only
-  `cortex-m4/hard-float` and `cortex-m33/hard-float`, while every nRF5x target in
-  `port/nordic/nrf5x/build.zig` is `.eabi` (soft-float) and `with_ble` panics on anything else. It
-  needs an nRF52840 `eabihf` target. nrfxlib ships hard-float SoftDevice Controller and MPSL archives
-  too, so BLE can follow, but every image built for that target changes ABI.
+  `cortex-m4/hard-float` and `cortex-m33/hard-float`, which matches the port's nRF52840 target
+  ([nrf52-fpu.md](nrf52-fpu.md)).
 - **ZBOSS coordinators and routers carry Green Power.** The add-on refuses a coordinator or router
   build without a Green Power library (`CONFIG_ZIGBEE_GP_PB` by default), and Green Power replies
   are timed transmissions (`ZB_MAC_TX_WAIT_ZGP`). That needs `Capabilities.transmit_timing`, which

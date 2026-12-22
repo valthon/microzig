@@ -69,8 +69,9 @@ The layout as implemented; a change to a name here changes this doc in the same 
   includes) and the repo's `modules/foundation-libc` headers (the C headers the SDC and MPSL
   headers include), and translates the SDC/MPSL headers, with a config shim of ours holding only
   the macros `nrfx.h` requires. It adds the result as a HAL import and links
-  `libmpsl.a` and `libsoftdevice_controller_multirole.a`, from the soft-float directory the port's
-  `eabi` target selects (nrfxlib `mpsl/Kconfig`); the build fails if the file is missing. Multirole
+  `libmpsl.a` and `libsoftdevice_controller_multirole.a`, from the hard-float directory that
+  matches the port's `eabihf` target ([nrf52-fpu.md](nrf52-fpu.md)); the build fails if the file is
+  missing. Multirole
   is the only variant with both advertiser and central; the smaller variants are a later size
   option. The translated module is a HAL import named `nrf_sdc`. The app also sets
   `microzig_options.hal.ble = true`, a `HAL_Options` field (default false). `hal.zig` imports

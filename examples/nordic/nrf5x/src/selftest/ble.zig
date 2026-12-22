@@ -6,6 +6,7 @@
 const std = @import("std");
 const microzig = @import("microzig");
 const console = @import("cdc_console");
+const fpu_context = @import("fpu_context.zig");
 const board = microzig.board;
 const nrf = microzig.hal;
 const usb = microzig.core.usb;
@@ -136,6 +137,8 @@ var report_offset: usize = 0;
 var report_generation: u32 = 0;
 var passed: u8 = 0;
 var failed: u8 = 0;
+/// Nordic does not document whether its interrupt handlers use the FPU.
+var fpu_canary: fpu_context.Canary = .{};
 
 const Stage = enum(u16) {
     init = 0x01,
@@ -187,6 +190,7 @@ fn write_report(cdc: *CDC.Runtime) void {
 
 fn poll_io() ?*CDC.Runtime {
     radio.service();
+    fpu_canary.run();
     if (!usb_started) return null;
     console.poll(&usb_device, &usb_controller);
     const generation = usb_device.get_configuration_generation();
@@ -539,6 +543,8 @@ fn finish() noreturn {
         error.NoProviderDraw
     else {};
     check("entropy_trace", entropy_result);
+    append("SELFTEST ble fpu_context rounds={d} failures={d}\r\n", .{ fpu_canary.rounds, fpu_canary.failures });
+    check("fpu_context", if (fpu_canary.passed()) {} else error.FpuContextChanged);
     report_sites();
     append("SELFTEST ble DONE pass={d} fail={d}\r\n", .{ passed, failed });
     serve_report();

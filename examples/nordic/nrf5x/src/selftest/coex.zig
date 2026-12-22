@@ -102,6 +102,7 @@ const Radio = microzig.drivers.base.IEEE802154_Radio;
 const Transport = microzig.drivers.base.HCI_Transport;
 const Host = microzig.drivers.ble.host.Host;
 const evidence = @import("coex_evidence.zig");
+const fpu_context = @import("fpu_context.zig");
 const Outcome = evidence.Outcome;
 const Config = hal.ieee802154.Config;
 const Stats = hal.ieee802154.CoexStats;
@@ -413,6 +414,7 @@ const Window = struct {
 
 const Criterion = enum {
     nvic,
+    fpu_context,
     peer_154,
     ble_coverage,
     ble_delivery,
@@ -453,6 +455,8 @@ const CriterionSet = std.EnumSet(Criterion);
 var failures: CriterionSet = .{};
 var exercised: CriterionSet = .{};
 var inconclusive: CriterionSet = .{};
+/// Nordic does not document whether its interrupt handlers use the FPU.
+var fpu_canary: fpu_context.Canary = .{};
 
 fn record(criterion: Criterion, outcome: Outcome) void {
     switch (outcome) {
@@ -666,6 +670,7 @@ fn check_nvic() void {
 pub fn main() void {
     failure_rtt.init();
     run();
+    record(.fpu_context, checked(fpu_canary.passed()));
     record(.reset, checked(!failures.contains(.reset)));
     record(.report, checked(!failures.contains(.report)));
     if (exercised.contains(.h1) and h1_max_us <= 1) failures.insert(.h1);
@@ -1206,6 +1211,7 @@ fn measure_window(cell: Cell, w: *Window) !void {
     while ((clock_us() < end and link_covered(cell, w)) or tx_pending_until != null) {
         service_console(false);
         w.phase = .traffic;
+        fpu_canary.run();
         try poll_ble();
         if (use_radio) drain(iface, w);
         if (w.ended_tx) tx_pending_until = null;

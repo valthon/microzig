@@ -3,6 +3,15 @@ const microzig = @import("microzig/build-internals");
 
 const Self = @This();
 
+/// The nRF52 chips: a Cortex-M4 with a single-precision FPU.
+const nrf52_target: std.Target.Query = .{
+    .cpu_arch = .thumb,
+    .cpu_model = .{ .explicit = &std.Target.arm.cpu.cortex_m4 },
+    .cpu_features_add = std.Target.arm.featureSet(&.{.vfp4d16sp}),
+    .os_tag = .freestanding,
+    .abi = .eabihf,
+};
+
 chips: struct {
     nrf51822: *const microzig.Target,
     nrf52832: *const microzig.Target,
@@ -75,12 +84,7 @@ pub fn init(dep: *std.Build.Dependency) ?Self {
     const chip_nrf52832: microzig.Target = .{
         .dep = dep,
         .preferred_binary_format = .elf,
-        .zig_target = .{
-            .cpu_arch = .thumb,
-            .cpu_model = .{ .explicit = &std.Target.arm.cpu.cortex_m4 },
-            .os_tag = .freestanding,
-            .abi = .eabi,
-        },
+        .zig_target = nrf52_target,
         .chip = .{
             .name = "nrf52",
             .url = "https://www.nordicsemi.com/products/nrf52832",
@@ -101,12 +105,7 @@ pub fn init(dep: *std.Build.Dependency) ?Self {
     const chip_nrf52833: microzig.Target = .{
         .dep = dep,
         .preferred_binary_format = .elf,
-        .zig_target = .{
-            .cpu_arch = .thumb,
-            .cpu_model = .{ .explicit = &std.Target.arm.cpu.cortex_m4 },
-            .os_tag = .freestanding,
-            .abi = .eabi,
-        },
+        .zig_target = nrf52_target,
         .chip = .{
             .name = "nrf52833",
             .url = "https://www.nordicsemi.com/products/nrf52833",
@@ -131,12 +130,7 @@ pub fn init(dep: *std.Build.Dependency) ?Self {
     const chip_nrf52840: microzig.Target = .{
         .dep = dep,
         .preferred_binary_format = .elf,
-        .zig_target = .{
-            .cpu_arch = .thumb,
-            .cpu_model = .{ .explicit = &std.Target.arm.cpu.cortex_m4 },
-            .os_tag = .freestanding,
-            .abi = .eabi,
-        },
+        .zig_target = nrf52_target,
         .chip = .{
             .name = "nrf52840",
             .url = "https://www.nordicsemi.com/products/nrf52840",
@@ -268,8 +262,8 @@ pub fn init(dep: *std.Build.Dependency) ?Self {
 /// Return null when Zig needs another configuration pass to fetch the lazy dependencies.
 pub fn with_ble(_: Self, target: *const microzig.Target) ?*const microzig.Target {
     const b = target.dep.builder;
-    if (!std.mem.eql(u8, target.chip.name, "nrf52840") or target.zig_target.abi != .eabi)
-        @panic("with_ble requires an nRF52840 eabi target");
+    if (!std.mem.eql(u8, target.chip.name, "nrf52840") or target.zig_target.abi != .eabihf)
+        @panic("with_ble requires an nRF52840 eabihf target");
 
     var hal = target.hal orelse @panic("with_ble requires the nRF52840 HAL");
     const nrf_sdc = ble_bindings(b, b.resolveTargetQuery(target.zig_target)) catch return null;
@@ -278,6 +272,24 @@ pub fn with_ble(_: Self, target: *const microzig.Target) ?*const microzig.Target
     imports[hal.imports.len] = .{ .name = "nrf_sdc", .module = nrf_sdc };
     hal.imports = imports;
     return target.derive(.{ .hal = hal });
+}
+
+/// The Nordic archives `with_ble` links, relative to sdk-nrfxlib. The directory
+/// must match the float ABI of `nrf52_target`: the linker does not check it.
+const ble_archive_paths = [_][]const u8{
+    "softdevice_controller/lib/nrf52/hard-float/libsoftdevice_controller_multirole.a",
+    "mpsl/lib/nrf52/hard-float/libmpsl.a",
+    // SDC references the protocol FEM API even on boards without an external FEM.
+    "mpsl/fem/common/lib/nrf52/hard-float/libmpsl_fem_common.a",
+};
+
+/// The Nordic archives `with_ble` links, for checks on their build attributes.
+/// Return null when Zig needs another configuration pass to fetch the lazy dependency.
+pub fn ble_archives(_: Self, target: *const microzig.Target) ?[ble_archive_paths.len]std.Build.LazyPath {
+    const nrfxlib = target.dep.builder.lazyDependency("sdk-nrfxlib", .{}) orelse return null;
+    var archives: [ble_archive_paths.len]std.Build.LazyPath = undefined;
+    for (&archives, ble_archive_paths) |*archive, sub_path| archive.* = nrfxlib.path(sub_path);
+    return archives;
 }
 
 fn ble_bindings(b: *std.Build, target: std.Build.ResolvedTarget) error{LazyDependencyNeeded}!*std.Build.Module {
@@ -309,13 +321,7 @@ fn ble_bindings(b: *std.Build, target: std.Build.ResolvedTarget) error{LazyDepen
     translate.addIncludePath(nrfxlib.path("softdevice_controller/include"));
 
     const bindings = translate.createModule();
-    // sdk-nrfxlib mpsl/Kconfig selects nrf52 and soft-float when the FPU ABI is disabled.
-    for ([_][]const u8{
-        "softdevice_controller/lib/nrf52/soft-float/libsoftdevice_controller_multirole.a",
-        "mpsl/lib/nrf52/soft-float/libmpsl.a",
-        // SDC references the protocol FEM API even on boards without an external FEM.
-        "mpsl/fem/common/lib/nrf52/soft-float/libmpsl_fem_common.a",
-    }) |sub_path| {
+    for (ble_archive_paths) |sub_path| {
         const archive = nrfxlib.path(sub_path);
         b.dependOnFileMetadata(archive);
         const root = nrfxlib.builder.root.root_dir;
@@ -506,12 +512,7 @@ fn add_ble_host_tests(b: *std.Build, test_step: *std.Build.Step, optimize: std.b
 }
 
 fn add_ble_bindings_test(b: *std.Build, test_step: *std.Build.Step) void {
-    const target = b.resolveTargetQuery(.{
-        .cpu_arch = .thumb,
-        .cpu_model = .{ .explicit = &std.Target.arm.cpu.cortex_m4 },
-        .os_tag = .freestanding,
-        .abi = .eabi,
-    });
+    const target = b.resolveTargetQuery(nrf52_target);
     const bindings = ble_bindings(b, target) catch return;
     const hci = b.createModule(.{
         .root_source_file = b.path("src/hal/radio/ble/hci_command.zig"),

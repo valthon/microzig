@@ -108,6 +108,16 @@ pub fn build(b: *std.Build) void {
     if (!configure_link) {
         const missing_option = b.addFail("Run zig build test-ble-link -Dconfigure-ble-link-test=true");
         link_test.dependOn(&missing_option.step);
+    } else {
+        // LLD links a soft-float archive into a hard-float image without an
+        // error. Only the hard-float archives record this attribute.
+        const archives = mb.ports.nrf5x.ble_archives(xiao_nrf52840_sense) orelse return;
+        for (archives) |archive| {
+            const attributes = b.addSystemCommand(&.{ "llvm-readelf", "--arch-specific" });
+            attributes.addFileArg(archive);
+            attributes.expectStdOutMatch("Description: AAPCS VFP\n");
+            link_test.dependOn(&attributes.step);
+        }
     }
 
     const available_examples = [_]Example{

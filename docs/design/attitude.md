@@ -63,12 +63,9 @@ bias. `drivers.base.IMU` frames can carry magnetometer samples ([imu.md](imu.md)
   ABI is hard and the CPU has a single-precision square root (`VSQRT.F32` on an FPv4-SP
   Cortex-M4F, `fsqrt.s` from the RISC-V `F` extension); otherwise upstream's default stands. A
   build option overrides it.
-- **The FPU is the target's business.** The nRF52 targets build soft-float today
-  (`port/nordic/nrf5x/build.zig`: `abi = .eabi`, no `vfp4d16sp`, and the soft-float SoftDevice
-  Controller and MPSL archives), so Fusion runs in software there although the nRF52840 has an
-  FPv4-SP FPU (`cpu.fpuPresent` in nrfx's `bsp/stable/mdk/nrf52/nrf52840/nrf52840.svd`).
-  Switching the port to hard float changes the ABI of every nRF image and its prebuilt archives,
-  so it is its own change. The example's cycle count measures what that change buys.
+- **The FPU is the target's business.** The nRF52 targets build hard-float
+  ([nrf52-fpu.md](nrf52-fpu.md)), so Fusion runs on the FPU there. The module works the same on a
+  soft-float target; the example's cycle count measures the difference.
 - **Board axes, then calibration, then bias, then AHRS.** `Attitude` scales counts with
   `Applied` to g and dps and applies the board's `Mount`, so Fusion never sees chip axes and one
   `Mount` per board stays the only place axes turn, as [imu.md](imu.md) requires. An optional
@@ -231,9 +228,10 @@ measured mount and the verdict again.
   inputs, no magnetometer and the nominal first period, and requires identical quaternions.
 - Physical sanity: host tests for a constant rotation rate (the integrated angle) and a static
   tilt (convergence to the accelerometer's inclination).
-- The same tests run on soft-float 32-bit Arm, the nRF52840's calling convention:
-  `zig build test -Dtarget=arm-linux-musleabi -Dtest_normal_sqrt=false` in `modules/fusion`,
-  on a machine that runs Arm Linux binaries (qemu-user).
+- The same tests run on 32-bit Arm, hard-float like the nRF52840 with
+  `zig build test -Dtarget=arm-linux-musleabihf` in `modules/fusion`, and soft-float with
+  `-Dtarget=arm-linux-musleabi -Dtest_normal_sqrt=false`, on a machine that runs Arm Linux binaries
+  (qemu-user).
 - `Mount.from_gravity`, `Stillness` and `MountCheck`: host tests in `drivers/src/imu/`, including
   every one of the 24 rotations and a move with a turn about the vertical.
 - On the XIAO nRF52840 Sense: `imu_mount_check` measures `imu_mount`; `attitude` reports roll and
@@ -242,8 +240,6 @@ measured mount and the verdict again.
 
 ## Open questions
 
-- Hard float on the nRF52 targets ([#232](https://github.com/valthon/microzig/issues/232)): its own change, measured by the example's cycle count. Once
-  it lands, a disassembly check that Fusion's normalisation uses `vsqrt.f32`.
 - Magnetometer heading, which would also tell a slow steady turn from gyro bias. The IMU
   interface carries magnetometer samples and imu.md traces Fusion's nine-axis update as a
   consumer; `Attitude` passing them, with hard- and soft-iron calibration and magnetic
