@@ -24,7 +24,9 @@ purpose. It does not cover RTOS scheduling (`hal/rtos.zig`) or the radio blobs' 
   `hal.default_interrupts`, else a panicking default; overriding a HAL vector is a compile error
   without `overwrite_hal_interrupts`. With a RAM vector table, `ram_vector_table` can be written at
   run time (`stm32/src/hals/common/systick.zig:init` installs SysTick that way). NVIC
-  `set_priority` (`highest = 0`), `executing_isr()`.
+  `set_priority` (`highest = 0`), `executing_isr()`. ARMv6-M accepts only word accesses to the
+  priority registers (ARM DDI 0419 B3.4), so on Cortex-M0 and M0+ `set_priority` replaces one byte
+  of a word in a critical section (`cortex_m/priority_word.zig`). Other cores store the byte.
 - `port/espressif/esp/src/cpus/esp_riscv.zig`: ESP32-C3/C6 vectors are the CPU interrupt slots
   `interrupt1` to `interrupt31`; `map(source, slot)` routes a peripheral through the interrupt
   matrix. On the C6, IDs 3, 4 and 7 are local CLINT interrupts, not peripheral slots: `map` and
