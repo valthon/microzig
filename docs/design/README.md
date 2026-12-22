@@ -107,6 +107,7 @@ Sections, in order (leave out a section that does not apply; never leave a headi
 | [ESP CLIC trap path and interrupt API](esp-clic.md) | CLIC levels, threshold and nesting for the S31 and P4, consumer trace |
 | [ESP32-S31 bring-up](esp32-s31.md) | target, board, clocks and regulator step, TRNG, PSRAM, RAM reclaim and memory protection |
 | [ESP32-S31 multicore and FP contexts](esp32-s31-multicore.md) | One-shot secondary launch, local CLIC, FROM_CPU doorbells and eager core-0 task FP state |
+| [Sv32 address spaces and unprivileged code](sv32.md) | portable Sv32 page tables, running U-mode code on the ESP32-S31, faults and bus security |
 | [ESP32-S31 peripheral phase](esp32-s31-peripherals.md) | clock and reset leases, GDMA on three buses, and the peripheral drivers built on them |
 | [ESP32-P4 bring-up](esp32-p4.md) | P4 core 0, revisions, clocks, cache, LDO, Function-EV-Board, interface changes for SD and Ethernet |
 | [ESP32-P4 SD card](esp32-p4-sd-card.md) | SD/MMC host as the second `SD_Host`, cache rules, data-arming and alignment changes |
