@@ -1,10 +1,18 @@
 name: "Ports"
+# Kept small to limit Actions usage: pull requests run once they are ready for
+# review, on Linux only, and a newer push cancels the run it replaces. The
+# weekly run on main runs every job, and adds Windows where the matrix has it.
 on:
-  push:
-    branches: [main, zig-master]
+  schedule:
+    - cron: '37 6 * * 6'
   pull_request:
     branches: [main, zig-master]
+    types: [opened, synchronize, reopened, ready_for_review]
   workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
 
 env:
   # Share a single local cache between all zig build steps so it doesn't build regz multiple times
@@ -14,6 +22,7 @@ env:
 jobs:
   changes:
     name: Select changed inputs
+    if: ${{ !github.event.pull_request.draft }}
     runs-on: ubuntu-latest
     outputs:
       ports: ${{ steps.paths.outputs.ports }}
@@ -45,7 +54,7 @@ jobs:
     runs-on: ${{ matrix.os }}
     strategy:
       matrix:
-        os: ${{ fromJSON(github.event_name == 'workflow_dispatch' && '["ubuntu-latest", "windows-latest", "macos-latest"]' || '["ubuntu-latest", "windows-latest"]') }}
+        os: ${{ fromJSON(github.event_name == 'workflow_dispatch' && '["ubuntu-latest", "windows-latest", "macos-latest"]' || github.event_name == 'schedule' && '["ubuntu-latest", "windows-latest"]' || '["ubuntu-latest"]') }}
     steps:
     - name: Checkout
       uses: actions/checkout@v7
@@ -149,7 +158,7 @@ jobs:
     runs-on: ${{ matrix.os }}
     strategy:
       matrix:
-        os: ${{ fromJSON(github.event_name == 'workflow_dispatch' && '["ubuntu-latest", "windows-latest", "macos-latest"]' || '["ubuntu-latest", "windows-latest"]') }}
+        os: ${{ fromJSON(github.event_name == 'workflow_dispatch' && '["ubuntu-latest", "windows-latest", "macos-latest"]' || github.event_name == 'schedule' && '["ubuntu-latest", "windows-latest"]' || '["ubuntu-latest"]') }}
     steps:
     - name: Checkout
       uses: actions/checkout@v7

@@ -57,3 +57,7 @@ them; the RP2xxx tests also cover sources in `examples/wch/ch32v` and `examples/
 `zig build -Doptimize=ReleaseSmall` in every examples directory that uses what you changed. A
 change to `core/`, `drivers/`, `tools/`, `modules/`, `build-internals/`, the root `build.zig`, a
 `build.zig.zon` or `.tool-versions` reaches every port, so run every step the Ports workflow runs.
+
+These local runs are the only builds a draft PR gets: CI lints drafts, and builds and tests a PR on
+Linux once it is ready for review. The Windows jobs run weekly
+on `main`.

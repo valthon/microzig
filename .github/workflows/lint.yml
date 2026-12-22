@@ -1,6 +1,6 @@
 name: Lint
 
-# Lints the .zig files a PR changes.
+# Lints the .zig files a PR changes, drafts included.
 #
 # Runs on `pull_request` (not `pull_request_target`): the token is read-only
 # and no secrets are exposed, so building and running tools from the PR tree
@@ -13,6 +13,10 @@ on:
 
 permissions:
   contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
 
 jobs:
   # Unused imports are bug-class (NO_SLOP.md §5): this job FAILS the PR.
