@@ -67,7 +67,7 @@ pub fn build(b: *std.Build) void {
     const tests = b.addExecutable(.{ .name = "foundation-printf-test", .root_module = test_module });
     const test_step = b.step("test", "Run host tests");
     test_step.dependOn(&b.addRunArtifact(tests).step);
-    for ([_][]const u8{ "string", "newlib" }) |name| {
+    for ([_][]const u8{ "string", "newlib", "math" }) |name| {
         const zig_tests = b.addTest(.{ .root_module = b.createModule(.{
             .root_source_file = b.path(b.fmt("src/modules/{s}.zig", .{name})),
             .target = b.graph.host,
