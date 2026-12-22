@@ -21,5 +21,8 @@
         "build.zig",
         "src",
         "ld",
+        "tools/c3_deep_hal.zig",
+        "tools/check_ram_placement.zig",
+        "tools/ble_ram_layout.zig",
     },
 }

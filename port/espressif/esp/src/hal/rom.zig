@@ -84,6 +84,7 @@ pub const functions = switch (compatibility.chip) {
     },
     .esp32_c3 => struct {
         pub extern fn ets_delay_us(us: u32) callconv(.c) void;
+        pub extern fn ets_get_cpu_frequency() callconv(.c) u32;
         pub extern fn ets_update_cpu_frequency(ticks_per_us: u32) callconv(.c) void;
 
         pub extern fn esp_rom_regi2c_read(block: u8, host_id: u8, reg_add: u8) callconv(.c) u8;
