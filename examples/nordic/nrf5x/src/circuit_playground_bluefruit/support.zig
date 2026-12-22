@@ -5,7 +5,11 @@ const hal = microzig.hal;
 pub const accel = @import("accel.zig");
 pub const light_steps = @import("light_steps.zig");
 pub const pixels = @import("pixels.zig");
+pub const speaker_output = @import("speaker_output.zig");
+pub const stopwatch = @import("stopwatch.zig");
 pub const stream_stats = @import("stream_stats.zig");
+pub const tone_detector = @import("tone_detector.zig");
+pub const tones = @import("tones.zig");
 
 pub const adc_full_scale = 4096;
 

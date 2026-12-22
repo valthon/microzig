@@ -9,6 +9,10 @@ const common = @import("circuit_playground");
 const accel = common.accel;
 const light_steps = common.light_steps;
 const pixels = common.pixels;
+const stopwatch = common.stopwatch;
+const speaker_output = common.speaker_output;
+const tone_detector = common.tone_detector;
+const tones = common.tones;
 const StreamStats = common.stream_stats.StreamStats;
 const blank_sector = @import("blank_sector.zig");
 const harness = @import("harness.zig");
@@ -24,10 +28,13 @@ comptime {
 
 pub const microzig_options: microzig.Options = .{ .interrupts = .{
     .GPIOTE = .{ .c = accel.interrupt },
+    .PWM0 = .{ .c = speaker.interrupt },
 } };
 pub const selftest_report_bytes = 16 * 1024;
 
 const suite = "circuit_playground";
+/// Long enough to queue whole tones, so that the foreground can listen meanwhile.
+const speaker = speaker_output.Speaker(16384);
 var flash: hal.qspi.QSPI = .{};
 
 // nRF52840 PS v1.11 §6.15.4. At (32 MHz / 31) / 64, a buffer of 512 stereo
@@ -45,6 +52,7 @@ pub fn main() void {
     microphone() catch |err| harness.check(suite, "pdm", false, "{s}", .{@errorName(err)});
     accelerometer() catch |err| harness.check(suite, "accel", false, "{s}", .{@errorName(err)});
     neopixels() catch |err| harness.check(suite, "neopixels", false, "{s}", .{@errorName(err)});
+    play_and_listen() catch |err| harness.check(suite, "speaker", false, "{s}", .{@errorName(err)});
     run_flash() catch |err| harness.check(suite, "flash", false, "{s}", .{@errorName(err)});
     harness.finish(suite);
 }
@@ -247,6 +255,221 @@ fn wait_event(comptime event: hal.pdm.Event) bool {
 /// Takes anyerror because it only names the errors of unrelated operations.
 fn result_name(result: anyerror!void) []const u8 {
     return if (result) |_| "ok" else |err| @errorName(err);
+}
+
+// A harmonic of one is not near the other, also after folding at half of the
+// microphone's rate.
+const first_hz = 1800;
+const second_hz = 2600;
+/// A quarter of full scale.
+const tone_amplitude = 8000;
+/// The microphone's frames for each second, from the clock divider above.
+const mic_rate_hz = 32e6 / 31.0 / 64.0;
+
+/// How much of each tone the microphone heard, and how many samples still waited
+/// for the speaker when the recording ended.
+const Heard = struct { first: f32, second: f32, queued: usize };
+
+/// Play tones and find them in what the microphone records. This shows that the
+/// speaker sounds and at which pitch. It says nothing about loudness or quality.
+fn play_and_listen() !void {
+    hal.clocks.hfxo.start();
+    board.set_peripheral_power(true);
+    try speaker.open();
+    const output = &speaker.output;
+    defer output.deinit() catch |err| harness.check(suite, "speaker_release", false, "{s}", .{@errorName(err)});
+    try speaker.start();
+    defer {
+        const result = output.stop();
+        harness.check(suite, "speaker_stop", if (result) |_| true else |_| false, "{s}", .{result_name(result)});
+    }
+
+    // One start for all of the checks, since each start has to settle.
+    const settling = start_and_settle(null);
+    defer stop_microphone() catch |err| harness.check(suite, "speaker_microphone", false, "release={s}", .{@errorName(err)});
+    if (settling) |settled|
+        harness.append("SELFTEST {s} speaker_microphone: INFO settled={} after={d} ms\r\n", .{ suite, settled.reached, settled.after_ms })
+    else |err|
+        harness.check(suite, "speaker_microphone", false, "{s}", .{@errorName(err)});
+
+    // The amplifier is on and plays silence, so its own noise is in this. No tone
+    // passes against `nan`.
+    const silence: Heard = listen() catch |err| blk: {
+        speaker_failed("speaker_silence", err);
+        break :blk .{ .first = std.math.nan(f32), .second = std.math.nan(f32), .queued = 0 };
+    };
+    if (play_and_hear(first_hz)) |heard| {
+        const flushed = output.flush(.from_ms(600));
+        harness.check(suite, "speaker_first_tone", !std.meta.isError(flushed) and tone_detector.is_heard(heard.first, heard.second, silence.first), "{d} Hz={d:.1} {d} Hz={d:.1} silence={d:.1} flush={s}", .{
+            first_hz, heard.first, second_hz, heard.second, silence.first, result_name(flushed),
+        });
+    } else |err| tone_failed("speaker_first_tone", err);
+    if (play_and_hear(second_hz)) |heard| {
+        const flushed = output.flush(.from_ms(600));
+        harness.check(suite, "speaker_second_tone", !std.meta.isError(flushed) and tone_detector.is_heard(heard.second, heard.first, silence.second), "{d} Hz={d:.1} {d} Hz={d:.1} silence={d:.1} flush={s}", .{
+            second_hz, heard.second, first_hz, heard.first, silence.second, result_name(flushed),
+        });
+    } else |err| tone_failed("speaker_second_tone", err);
+    speaker_under_load() catch |err| tone_failed("speaker_load", err);
+    speaker_late_interrupt(silence) catch |err| tone_failed("speaker_resync", err);
+}
+
+fn play_and_hear(hz: u16) !Heard {
+    try play_tones(&.{.{ .hz = hz, .ms = 400 }});
+    return listen();
+}
+
+/// Report an error that ended a check of the speaker, with the output's counts
+/// since it was opened.
+fn speaker_failed(name: []const u8, err: anyerror) void {
+    const status = speaker.output.status();
+    harness.check(suite, name, false, "{s} phase={s} queued={d} underruns={d} resyncs={d} dropped={d} starts={d}", .{
+        @errorName(err),                                      @tagName(status.phase), status.queued, status.underruns, status.resyncs, status.dropped,
+        @atomicLoad(u32, &speaker.output.starts, .monotonic),
+    });
+}
+
+/// Like `speaker_failed`, and let the queue run empty for the next check.
+fn tone_failed(name: []const u8, err: anyerror) void {
+    speaker_failed(name, err);
+    speaker.output.flush(.from_ms(1100)) catch |flush_err| speaker_failed(name, flush_err);
+}
+
+fn play_tones(notes: []const tones.Note) !void {
+    var player: tones.Player(speaker_output.rate_hz) = .{ .notes = notes, .amplitude = tone_amplitude };
+    var chunk: [64]i16 = undefined;
+    while (true) {
+        const count = player.fill(&chunk);
+        if (count == 0) break;
+        if (speaker.output.write(chunk[0..count]) != count) return error.QueueFull;
+    }
+    // The two buffers before the first of these samples, and the speaker's start.
+    hal.time.sleep_ms(30);
+}
+
+/// Record the microphone and measure both tones. This ends within 200 ms: up to
+/// one buffer until the recording starts, its buffers, and one more to end it.
+fn listen() !Heard {
+    try record();
+    const queued = speaker.output.status().queued;
+    const frames = mic_buffers.len * mic_buffer_len / 2;
+    var first: tone_detector.Tone = .init(first_hz, mic_rate_hz, frames);
+    var second: tone_detector.Tone = .init(second_hz, mic_rate_hz, frames);
+    for (&mic_buffers) |*buffer| {
+        var i: usize = 0; // The microphone is in the left slot, see `pdm_slots`.
+        while (i < buffer.len) : (i += 2) {
+            first.add(buffer[i]);
+            second.add(buffer[i]);
+        }
+    }
+    return .{ .first = first.amplitude(), .second = second.amplitude(), .queued = queued };
+}
+
+/// Count the buffers played while the processor and the buses work on the other
+/// devices. The stopwatch runs from the same crystal as the PWM, so this finds
+/// gaps and repeats, not an error of the crystal.
+fn speaker_under_load() !void {
+    const output = &speaker.output;
+    try stopwatch.start();
+    defer stopwatch.stop();
+    _ = try accel.open();
+    defer accel.close();
+    try pixels.open();
+    defer pixels.close() catch |err| harness.check(suite, "speaker_load_pixels", false, "{s}", .{@errorName(err)});
+
+    const before = output.status();
+    try play_tones(&.{.{ .hz = first_hz, .ms = 900 }});
+    const first_start = try next_start();
+    const begin = stopwatch.now();
+    var rounds: u32 = 0;
+    const load = load_buses(&rounds);
+    // Playback that has stopped shows as a rate that is too low.
+    const last_start = next_start() catch @atomicLoad(u32, &output.starts, .acquire);
+    const elapsed_us = (stopwatch.now() -% begin) / stopwatch.ticks_per_us;
+    const after = output.status();
+    // A load that failed early leaves most of the tone in the queue.
+    const flushed = output.flush(.from_ms(1100));
+
+    const samples = @as(u64, last_start -% first_start) * speaker_output.buffer_frames;
+    const measured: u32 = @intCast(samples * std.time.us_per_s * 1000 / elapsed_us);
+    const underruns = after.underruns -% before.underruns;
+    const resyncs = after.resyncs -% before.resyncs;
+    // One buffer more or less is above 1% of this time.
+    const rate_ok = common.stream_stats.is_within_percent(measured, speaker.Output.achieved_rate_hz * 1000, 1);
+    const completed = !std.meta.isError(load) and !std.meta.isError(flushed);
+    harness.check(suite, "speaker_load", completed and rate_ok and resyncs == 0 and after.queued != 0, "rate={d} nominal={d} mHz samples={d} resyncs={d} underruns={d} queued={d} load_rounds={d} load={s} flush={s}", .{
+        measured, speaker.Output.achieved_rate_hz * 1000, samples, resyncs, underruns, after.queued, rounds, result_name(load), result_name(flushed),
+    });
+}
+
+/// Keep the other devices busy for 700 ms.
+fn load_buses(rounds: *u32) !void {
+    const end = common.deadline(700_000);
+    while (!end.is_reached_by(hal.time.get_time_since_boot())) : (rounds.* += 1) {
+        try pixels.show(&pixels.off);
+        _ = try common.analog_count(board.light_input);
+        var identity: [1]u8 = undefined;
+        try accel.read_registers(0x0f, &identity);
+    }
+}
+
+/// Wait for the next buffer to start and return its number.
+fn next_start() !u32 {
+    const starts = &speaker.output.starts;
+    const previous = @atomicLoad(u32, starts, .acquire);
+    const expires = common.deadline(50_000);
+    while (true) {
+        const now = @atomicLoad(u32, starts, .acquire);
+        if (now != previous) return now;
+        if (expires.is_reached_by(hal.time.get_time_since_boot())) return error.PlaybackStopped;
+    }
+}
+
+/// Hold the interrupt back for more than two buffers in the middle of the first
+/// tone. The driver must notice, and go on with the rest of the queue in order.
+fn speaker_late_interrupt(silence: Heard) !void {
+    const output = &speaker.output;
+    const second_ms = 400;
+    const second_samples = second_ms * speaker_output.rate_hz / 1000;
+    const before = output.status();
+    try play_tones(&.{ .{ .hz = first_hz, .ms = 600 }, .{ .hz = second_hz, .ms = second_ms } });
+    microzig.cpu.interrupt.disable(.PWM0);
+    hal.time.sleep_ms(20);
+    microzig.cpu.interrupt.enable(.PWM0);
+    hal.time.sleep_ms(30);
+    const resynced = output.status();
+    const resyncs = resynced.resyncs -% before.resyncs;
+    harness.check(suite, "speaker_resync", resyncs == 1, "late=20 ms resyncs={d} dropped={d}", .{ resyncs, resynced.dropped -% before.dropped });
+
+    if (listen()) |heard| {
+        // What the speaker played during `listen` is the first tone only if all of
+        // the second one is still queued.
+        const in_first = heard.queued >= second_samples;
+        harness.check(suite, "speaker_after_resync", in_first and tone_detector.is_heard(heard.first, heard.second, silence.first), "{d} Hz={d:.1} {d} Hz={d:.1} silence={d:.1} queued={d}", .{
+            first_hz, heard.first, second_hz, heard.second, silence.first, heard.queued,
+        });
+    } else |err| speaker_failed("speaker_after_resync", err);
+    if (hear_second_tone(second_samples)) |heard| {
+        harness.check(suite, "speaker_order_after_resync", tone_detector.is_heard(heard.second, heard.first, silence.second), "{d} Hz={d:.1} {d} Hz={d:.1} silence={d:.1}", .{
+            second_hz, heard.second, first_hz, heard.first, silence.second,
+        });
+    } else |err| speaker_failed("speaker_order_after_resync", err);
+
+    // `flush` reports what was lost since the last one.
+    const reported = output.reported_drops;
+    const flushed = output.flush(.from_ms(600));
+    const dropped = output.status().dropped -% reported;
+    const flush_ok = if (flushed) |_| dropped == 0 else |err| err == error.SamplesDropped and dropped != 0;
+    harness.check(suite, "speaker_flush", flush_ok, "{s} dropped={d}", .{ result_name(flushed), dropped });
+}
+
+fn hear_second_tone(second_samples: usize) !Heard {
+    const expires = common.deadline(700_000);
+    while (speaker.output.status().queued > second_samples) {
+        if (expires.is_reached_by(hal.time.get_time_since_boot())) return error.PlaybackStopped;
+    }
+    hal.time.sleep_ms(30);
+    return listen();
 }
 
 /// Switch the pixels and look at them with the light sensor. This shows that the

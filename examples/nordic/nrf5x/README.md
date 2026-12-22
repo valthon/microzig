@@ -30,6 +30,7 @@ the port. If your terminal does not set DTR, press a key.
 | `flash_reader` | Send `read` over CDC to identify the flash, enable quad mode and read the first 16 bytes through `QspiFlash`. This example is read-only |
 | `accelerometer` | Stream the accelerometer through its FIFO and report acceleration in mg, rate, losses, taps and orientation changes over CDC |
 | `neopixels` | Turn a color wheel around the ten NeoPixels at a low brightness and count the frames over CDC |
+| `speaker` | Play a tune through the speaker when a terminal opens the port and after each key |
 | `selftest` | Run the checks below and repeat the report over CDC |
 
 The `controls` example samples its inputs every millisecond from a timer
@@ -42,6 +43,11 @@ interval. Axes are those of the chip. `rate` is measured against the board's own
 clock. Tap the board or turn another side up to see an event. The NeoPixels flash
 at each tap, also without a terminal. The example services the sensor while the
 host is slow or absent, so `gaps`, `lost` and `unknown_losses` stay at zero.
+
+The `speaker` example toggles the speaker pin at the frequency of each note, which
+is loud and clear. Nothing filters the input of the amplifier, so sampled sound,
+which needs a PWM carrier, comes with a hiss, also during silence. The amplifier
+is on only while the tune plays.
 
 If a peripheral fails to start, the examples repeat the error over CDC.
 
@@ -80,6 +86,16 @@ the sensor. It does not show that every pixel works or that colors are right, so
 watch the ring as well: all pixels flash white four times, then red, green and
 blue, then each pixel lights once in turn. Very bright light saturates the sensor
 and fails the check. The `INFO` lines have no pass rule.
+
+The speaker plays short tones, and the microphone listens. Keep the room quiet
+and the speaker uncovered. `speaker_first_tone` and `speaker_second_tone` pass
+when each of two frequencies stands out from silence and from the other one, so
+they show sound at the right pitch, not its quality. `speaker_load` counts the
+buffers played while the pixels, the light sensor and the accelerometer are busy.
+Its reference is the same crystal, so it finds gaps, not an inaccurate crystal.
+`speaker_resync` holds the audio interrupt back for more than two buffers. The
+driver must count one resynchronization, and the rest of the first tone and then
+the second one must still be heard. A short stutter there is expected.
 
 The external-flash check never erases or programs a sector that holds data. It
 looks for a 4 KiB sector that already reads entirely FFh, starting at the end of
