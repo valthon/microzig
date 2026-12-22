@@ -315,6 +315,49 @@ nRF52840 Revision 1 Errata §183.
 
 Evidence: ran on a XIAO nRF52840 Sense.
 
+### PCM audio
+
+`hal.pwm_audio.Output` plays 16-bit PCM on one nRF52840 pin through a PWM instance and
+EasyDMA, with a carrier above hearing. Declare the output in RAM, route the instance's
+interrupt to it, and keep the crystal oscillator running while it plays:
+
+```zig
+const Speaker = hal.pwm_audio.Output(.{ .instance = .pwm0, .rate_hz = 16_000 });
+var speaker: Speaker = undefined;
+
+pub const microzig_options: microzig.Options = .{ .interrupts = .{ .PWM0 = .{ .c = pwm0_handler } } };
+fn pwm0_handler() callconv(.c) void {
+    speaker.interrupt();
+}
+
+hal.clocks.hfxo.start();
+try speaker.init(.{ .pin = hal.gpio.num(0, 26), .clock = hal.drivers.clock_device() });
+try speaker.start(.from_ms(50));
+_ = speaker.write(samples); // returns how many fitted
+try speaker.flush(.from_ms(500));
+try speaker.stop();
+```
+
+In a BLE image MPSL owns the crystal: request it with `hal.ble.hfclk_request` instead of
+`hal.clocks.hfxo`.
+
+Pass `.mute` to `init` for an amplifier with a shutdown pin. `start` unmutes it after the
+output has settled at mid-scale. The interrupt has one buffer, `frames` samples, to refill
+the next one. When it runs later than that, an old buffer is heard again; the driver then
+restarts playback in queue order and counts a resync in `status`.
+
+Each interrupt converts a whole buffer. Beside the bare-metal 802.15.4 driver, whose
+acknowledgements depend on short interrupt latency, give it a lower priority than the radio's:
+`microzig.cpu.interrupt.set_priority(.PWM0, .lowest)`. In a BLE image `Ble.init` lowers it.
+
+Evidence: host tests against a model of the sequencer. On a Circuit Playground Bluefruit, the
+board's microphone heard two tones from its speaker, playback kept its rate while other
+peripherals of the board were in use, and an interrupt that came too late led to one resync
+with the queue order kept. A tune at full scale is easy to recognize there, with a slight hiss: that
+board feeds the PWM carrier into its amplifier without a filter. Below 7/8 of full scale it
+distorts far less. For tones alone, a 50% PWM at the
+frequency of the note (`hal.pwm`) has no carrier and no hiss.
+
 ## PDM
 
 The nRF52840 PDM HAL supports the hardware clock frequencies and decimation

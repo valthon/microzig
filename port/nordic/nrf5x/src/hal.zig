@@ -24,6 +24,7 @@ pub const pdm = @import("hal/pdm.zig");
 pub const power = @import("hal/power.zig");
 pub const ppi = @import("hal/ppi.zig");
 pub const pwm = @import("hal/pwm.zig");
+pub const pwm_audio = @import("hal/pwm_audio.zig");
 pub const qspi = @import("hal/qspi.zig");
 pub const rng = @import("hal/rng.zig");
 pub const rtc = @import("hal/rtc.zig");

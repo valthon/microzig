@@ -35,7 +35,7 @@ pub const hfxo = struct {
 
     /// nRF52: HFCLKSTAT shows SRC = Xtal (bit 0) and STATE = Running (bit 16)
     /// (nRF52840 PS v1.11 CLOCK, register HFCLKSTAT).
-    fn is_running() bool {
+    pub fn is_running() bool {
         const xtal_running: u32 = 1 << 16 | 1 << 0;
         return CLOCK.HFCLKSTAT.raw & xtal_running == xtal_running;
     }

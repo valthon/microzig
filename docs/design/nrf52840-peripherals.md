@@ -23,7 +23,7 @@ All in `port/nordic/nrf5x/src/hal/`, exported from `hal.zig`.
 | --- | --- | --- |
 | Timers | `timer.zig:Timer`, `rtc.zig:Rtc` | an enum value per instance; polled or interrupt |
 | Event routing | `gpiote.zig:Channel`, `ppi.zig:Channel`, `Group` | an enum value per channel; `*_endpoint` functions give the register address to route |
-| DMA streams | `pwm.zig:Pwm`, `pdm.zig:Pdm` | start, poll events, stop; never waits |
+| DMA streams | `pwm.zig:Pwm`, `pdm.zig:Pdm` | start, poll events, stop; PWM events can also raise an interrupt. Only `Pwm.wait_stopped` waits, up to the caller's limit |
 | Blocking with DMA | `saadc.zig:sample_buffer`, `qspi.zig:QSPI`, `ecb.zig:encrypt_block` | returns once the DMA has finished; without that confirmation SAADC and QSPI return an error and keep the buffer, and ECB panics |
 | Blocking without DMA | `nvmc.zig:Region`, `temp.zig:read`, `rng.zig:fill` | returns the result or a timeout |
 | System | `clocks.zig`, `time.zig`, `power.zig`, `wdt.zig` | clocks, time base, sleep ([nrf52-fpu.md](nrf52-fpu.md#sleep)) and reset reason, watchdog |
@@ -64,12 +64,13 @@ gives each one a single owner. What the HAL and the radios take first depends on
 - **`rtc.zig` never offers RTC0,** which is the time base without BLE. PPI channels 28–31 depend on
   its compare 0, so they are of no use to an application.
 - **The HFXO has no reference count without BLE.** The 802.15.4 driver starts it, and so does the
-  application, for USB or for accurate TEMP readings. `clocks.hfxo.stop` turns it off for
-  everyone. `lfclk.calibrate` stops it again only if it started it, so it runs before the others, in
-  `hal.time.init`.
+  application, for USB or for accurate TEMP readings. Drivers that stream through PWM only check
+  that it runs. `clocks.hfxo.stop` turns it off for everyone. `lfclk.calibrate` stops it again only
+  if it started it, so it runs before the others, in `hal.time.init`.
 - **Interrupt vectors belong to the application,** except the time base's RTC and the radios' lines
-  in `hal.zig:default_interrupts`. TIMER, RTC and GPIOTE can enable an interrupt at the peripheral;
-  the application installs the handler and enables the line. The other drivers here are polled.
+  in `hal.zig:default_interrupts`. TIMER, RTC, GPIOTE and PWM can enable an interrupt at the
+  peripheral; the application installs the handler and enables the line. The other drivers here are
+  polled.
 
 ## Invariants
 
@@ -77,9 +78,9 @@ gives each one a single owner. What the HAL and the radios take first depends on
   read, it can return before the clear reaches the peripheral and run again. `clear_compare`,
   `clear_event` and `clear_port` in TIMER, RTC and GPIOTE do this, and so does `take_event` in PWM
   and PDM. The time base's handler in `time.zig` does not.
-- **DMA memory is data RAM.** PWM, PDM and SAADC check the caller's buffer and return an error. QSPI
-  copies through a buffer in its handle, and ECB through its stack, so their callers can pass any
-  memory.
+- **DMA memory is data RAM.** PWM, PDM and SAADC check the caller's buffer and return an error.
+  `Pwm.replace_words`, which an interrupt handler calls, leaves that to its caller. QSPI copies
+  through a buffer in its handle, and ECB through its stack, so their callers can pass any memory.
 - **A barrier orders memory against the DMA** (`dmb`): before the start task when the peripheral
   reads the memory, and after the event that gives it back when the peripheral wrote it.
 - **A timeout does not prove that the DMA is done.** Memory goes back to the caller only on the
@@ -102,7 +103,7 @@ gives each one a single owner. What the HAL and the radios take first depends on
 | SAADC | on every return except `StopTimeout` | the caller's for the conversion, then a fixed one for the stop | `StopTimeout`: buffer reserved until reset. The peripheral stays enabled, so every later call returns `Busy` |
 | QSPI | always the caller's own; the handle holds the DMA buffer | one per controller transaction and one per wait for the flash, from `Config`. A `program` or `erase` has several, so neither bounds the call | the handle is `faulted`: it and its buffer stay in place until system reset |
 | ECB without BLE (with BLE, MPSL's service does the work) | on return (it is on the driver's stack) | a fixed number of polls | panic, because the stack frame cannot be kept |
-| PWM | after STOPPED, or after SEQEND of a sequence that nothing replays | none: the caller polls | the caller keeps the buffers |
+| PWM | after STOPPED, or after SEQEND of a sequence that nothing replays | the caller's in `wait_stopped`; none when it polls | `Timeout` from `wait_stopped`; the caller keeps the buffers |
 | PDM | after END and a later STARTED for another buffer that does not overlap it, or after STOPPED | none: the caller polls | the caller keeps the buffers |
 
 A QSPI flash that stays busy is a different case. `wait_flash_ready` also returns `Timeout`, but the
@@ -129,7 +130,13 @@ late, the hardware fills the same buffer again; `queue_buffer`'s comment gives t
 `start` returns `MissingSequence` if its slot has no sequence, or if the other slot has none and the
 loop count and shortcuts let the hardware reach it: DMA would then run from a stale address.
 `request_stop` clears the shortcuts first, so that a loop cannot restart the output. The caller then
-waits for STOPPED before `deinit` or another `start`; neither checks.
+waits for STOPPED, for example with `wait_stopped`, before `deinit` or another `start`; neither
+checks.
+
+Three calls let an interrupt handler keep a loop going. `replace_words` points a slot at another
+buffer of the same length with one register write, so the DMA takes the old buffer or the new one.
+After a stop, `set_shortcuts` puts back what `request_stop` cleared, and `restart` starts a slot
+without the checks of `start`. [PWM audio](nrf52840-pwm-audio-touch.md) uses all three.
 
 ### Flash writes with NVMC
 

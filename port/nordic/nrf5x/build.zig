@@ -420,6 +420,7 @@ pub fn build(b: *std.Build) void {
     const test_spinel = b.option(bool, "test-spinel", "Configure the host fixtures that depend on OpenThread") orelse false;
     const spinel_step = if (test_spinel) b.step("test-spinel", "Run Nordic host Spinel fixtures") else null;
     add_radio_tests(b, test_step, optimize, spinel_step);
+    add_output_tests(b, test_step, optimize, chips, serial_drivers);
 
     if (b.pkg_hash.len == 0) {
         // Zig configures package graphs before selecting steps. Resolve
@@ -454,6 +455,41 @@ pub fn build(b: *std.Build) void {
     // Use the standalone runner so the gate reports each P-256 test by name.
     p256_job_tests_run.stdio = .inherit;
     test_step.dependOn(&p256_job_tests_run.step);
+}
+
+/// The output drivers run against models of their peripherals.
+fn add_output_tests(
+    b: *std.Build,
+    test_step: *std.Build.Step,
+    optimize: std.builtin.OptimizeMode,
+    chips: std.Build.LazyPath,
+    drivers: *std.Build.Module,
+) void {
+    const core = b.createModule(.{
+        .root_source_file = b.path("src/output_test_microzig.zig"),
+        .imports = &.{.{ .name = "drivers", .module = drivers }},
+    });
+    core.addImport("registers", b.createModule(.{
+        .root_source_file = chips.path(b, "nrf52840.zig"),
+        .imports = &.{.{ .name = "microzig", .module = core }},
+    }));
+    const tests = b.addRunArtifact(b.addTest(.{
+        .name = "outputs",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/output_tests.zig"),
+            .target = b.graph.host,
+            .optimize = optimize,
+            .imports = &.{
+                .{ .name = "microzig", .module = core },
+                .{ .name = "nrf5x_build_options", .module = hal_build_options(b, false) },
+            },
+        }),
+        .filters = &.{
+            "pwm audio:",
+        },
+    }));
+    tests.stdio = .inherit;
+    test_step.dependOn(&tests.step);
 }
 
 fn add_ble_host_tests(b: *std.Build, test_step: *std.Build.Step, optimize: std.builtin.OptimizeMode) void {

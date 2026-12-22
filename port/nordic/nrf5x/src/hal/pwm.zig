@@ -1,12 +1,19 @@
 //! nRF52840 Product Specification v1.11 §6.17, PWM.
 const std = @import("std");
+const builtin = @import("builtin");
 const microzig = @import("microzig");
 const gpio = @import("gpio.zig");
 const compatibility = @import("compatibility.zig");
 
 const peripherals = microzig.chip.peripherals;
+const ClockDevice = microzig.drivers.base.ClockDevice;
+const Absolute = microzig.drivers.time.Absolute;
+const Duration = microzig.drivers.time.Duration;
 const Regs = microzig.chip.types.peripherals.PWM0;
 const Decoder = @FieldType(Regs, "DECODER").underlying_type;
+const Interrupts = @FieldType(Regs, "INTENSET").underlying_type;
+/// The event registers share one layout: bit 0 is the latch.
+const EventRegister = @FieldType(Regs, "EVENTS_STOPPED");
 
 pub const CounterMode = @FieldType(@FieldType(Regs, "MODE").underlying_type, "UPDOWN");
 pub const Prescaler = @FieldType(@FieldType(Regs, "PRESCALER").underlying_type, "PRESCALER");
@@ -69,7 +76,8 @@ pub const Pwm = enum {
         };
     }
 
-    /// Initialize a disabled instance. GPIO input buffers keep their prior settings.
+    /// Initialize a disabled instance, with every interrupt disabled. GPIO input
+    /// buffers keep their prior settings.
     pub fn init(pwm: Pwm, config: Config) error{ Busy, InvalidConfig }!void {
         const r = pwm.regs();
         if (r.ENABLE.read().ENABLE == .Enabled) return error.Busy;
@@ -91,6 +99,8 @@ pub const Pwm = enum {
         r.DECODER.write(.{ .LOAD = config.load, .MODE = config.advance });
         r.LOOP.write(.{ .CNT = @fromBackingInt(config.loops) });
         r.SHORTS.write(config.shortcuts);
+        r.INTENCLR.write_raw(std.math.maxInt(u32));
+        _ = r.INTENCLR.read(); // PS §6.1, delay after disabling an interrupt.
         for (&r.SEQ) |*seq| seq.CNT.write(.{ .CNT = .Disabled });
         inline for (std.enums.values(Event)) |event| _ = pwm.take_event(event);
         for (&r.PSEL.OUT, config.outputs) |*select, output| {
@@ -118,9 +128,9 @@ pub const Pwm = enum {
         const words = sequence.words;
         if (words.len == 0 or words.len > std.math.maxInt(u15) or words.len % stride != 0)
             return error.InvalidSequence;
+        const address = dma_address(words.ptr);
         // PS §4.2 Memory and §6.17.2. Validate the whole EasyDMA range.
-        const address = @intFromPtr(words.ptr);
-        if (address < 0x2000_0000 or address > 0x2004_0000 - words.len * @sizeOf(u16))
+        if (!builtin.is_test and (address < 0x2000_0000 or address > 0x2004_0000 - words.len * @sizeOf(u16)))
             return error.NotInRam;
         if (load == .WaveForm) {
             var i: usize = 3;
@@ -129,12 +139,20 @@ pub const Pwm = enum {
             }
         }
 
-        asm volatile ("dmb" ::: .{ .memory = true });
+        memory_barrier();
         const seq = &r.SEQ[@backingInt(slot)];
         seq.PTR.write(.{ .PTR = address });
         seq.CNT.write(.{ .CNT = @fromBackingInt(@as(u15, @intCast(words.len))) });
         seq.REFRESH.write(.{ .CNT = @fromBackingInt(sequence.refresh) });
         seq.ENDDELAY.write(.{ .CNT = sequence.end_delay });
+    }
+
+    /// Point a programmed slot at another buffer of the same length in data RAM, with one register
+    /// write, so EasyDMA takes either the old buffer or the new one. Safe between SEQSTARTED of
+    /// the slot and its next SEQSTART (PS §6.17.2).
+    pub fn replace_words(pwm: Pwm, slot: Slot, words: [*]align(4) const u16) void {
+        memory_barrier();
+        pwm.regs().SEQ[@backingInt(slot)].PTR.write(.{ .PTR = dma_address(words) });
     }
 
     /// Apply a fixed duty to every connected output in common-load, single-shot
@@ -187,9 +205,20 @@ pub const Pwm = enum {
                 (seq.REFRESH.read().CNT != .Continuous or seq.ENDDELAY.read().CNT != 0);
             if (!stop_before_chain) return error.MissingSequence;
         }
-        inline for (std.enums.values(Event)) |event| _ = pwm.take_event(event);
-        asm volatile ("dmb" ::: .{ .memory = true });
-        r.TASKS_SEQSTART[index].write(.{ .TASKS_SEQSTART = .Trigger });
+        pwm.restart(slot);
+    }
+
+    /// Clear all playback event latches and start a slot, without the checks of `start`. For a
+    /// stopped instance whose caller knows that every sequence it plays is programmed and valid.
+    pub fn restart(pwm: Pwm, slot: Slot) void {
+        for (std.enums.values(Event)) |event| _ = pwm.take_event(event);
+        memory_barrier();
+        pwm.regs().TASKS_SEQSTART[@backingInt(slot)].write(.{ .TASKS_SEQSTART = .Trigger });
+    }
+
+    /// Replace the shortcuts, which `request_stop` clears.
+    pub fn set_shortcuts(pwm: Pwm, shortcuts: Shortcuts) void {
+        pwm.regs().SHORTS.write(shortcuts);
     }
 
     pub fn next_step(pwm: Pwm) void {
@@ -205,6 +234,14 @@ pub const Pwm = enum {
         r.TASKS_STOP.write(.{ .TASKS_STOP = .Trigger });
     }
 
+    /// Wait until STOPPED is latched, and for at least `limit` before giving up.
+    pub fn wait_stopped(pwm: Pwm, clock: ClockDevice, limit: Duration) error{Timeout}!void {
+        var wait: Wait = .init(clock, limit);
+        while (!pwm.event_latched(.stopped)) {
+            if (wait.is_over() and !pwm.event_latched(.stopped)) return error.Timeout;
+        }
+    }
+
     /// Call before starting or after STOPPED. Output pins retain their GPIO idle levels.
     pub fn deinit(pwm: Pwm) void {
         const r = pwm.regs();
@@ -214,21 +251,95 @@ pub const Pwm = enum {
 
     /// Polls and acknowledges one latched event. Repeated hardware events can
     /// coalesce if the caller does not check before the next one arrives.
-    pub fn take_event(pwm: Pwm, comptime event: Event) bool {
-        const r = pwm.regs();
-        const reg = switch (event) {
-            .stopped => &r.EVENTS_STOPPED,
-            .seq0_started => &r.EVENTS_SEQSTARTED[0],
-            .seq1_started => &r.EVENTS_SEQSTARTED[1],
-            .seq0_end => &r.EVENTS_SEQEND[0],
-            .seq1_end => &r.EVENTS_SEQEND[1],
-            .period_end => &r.EVENTS_PWMPERIODEND,
-            .loops_done => &r.EVENTS_LOOPSDONE,
-        };
-        if (reg.raw == 0) return false;
+    pub fn take_event(pwm: Pwm, event: Event) bool {
+        if (!pwm.event_latched(event)) return false;
+        const reg = pwm.event_register(event);
         reg.write(.{});
-        _ = reg.raw; // PS §6.1, delay after clearing an event.
-        asm volatile ("dmb" ::: .{ .memory = true });
+        _ = reg.read(); // PS §6.1, delay after clearing an event.
+        memory_barrier();
         return true;
     }
+
+    /// Whether an event is latched, without acknowledging it.
+    pub fn event_latched(pwm: Pwm, event: Event) bool {
+        return pwm.event_register(event).read().EVENTS_STOPPED == .Generated;
+    }
+
+    fn event_register(pwm: Pwm, event: Event) *volatile EventRegister {
+        const r = pwm.regs();
+        return switch (event) {
+            .stopped => &r.EVENTS_STOPPED,
+            .seq0_started => @ptrCast(&r.EVENTS_SEQSTARTED[0]),
+            .seq1_started => @ptrCast(&r.EVENTS_SEQSTARTED[1]),
+            .seq0_end => @ptrCast(&r.EVENTS_SEQEND[0]),
+            .seq1_end => @ptrCast(&r.EVENTS_SEQEND[1]),
+            .period_end => @ptrCast(&r.EVENTS_PWMPERIODEND),
+            .loops_done => @ptrCast(&r.EVENTS_LOOPSDONE),
+        };
+    }
+
+    /// The interrupt line of the instance, for the handler and the NVIC.
+    pub fn interrupt(comptime pwm: Pwm) microzig.cpu.Interrupt {
+        return switch (pwm) {
+            .pwm0 => .PWM0,
+            .pwm1 => .PWM1,
+            .pwm2 => .PWM2,
+            .pwm3 => .PWM3,
+        };
+    }
+
+    /// Let an event raise the instance's interrupt, or stop it from doing so. An event that is
+    /// already latched raises it at once.
+    pub fn set_interrupt(pwm: Pwm, event: Event, enabled: bool) void {
+        const bit: u5 = switch (event) {
+            .stopped => @bitOffsetOf(Interrupts, "STOPPED"),
+            .seq0_started => @bitOffsetOf(Interrupts, "SEQSTARTED0"),
+            .seq1_started => @bitOffsetOf(Interrupts, "SEQSTARTED1"),
+            .seq0_end => @bitOffsetOf(Interrupts, "SEQEND0"),
+            .seq1_end => @bitOffsetOf(Interrupts, "SEQEND1"),
+            .period_end => @bitOffsetOf(Interrupts, "PWMPERIODEND"),
+            .loops_done => @bitOffsetOf(Interrupts, "LOOPSDONE"),
+        };
+        const r = pwm.regs();
+        const mask = @as(u32, 1) << bit;
+        if (enabled) {
+            r.INTENSET.write_raw(mask);
+        } else {
+            r.INTENCLR.write_raw(mask);
+            _ = r.INTENCLR.read(); // PS §6.1, delay after disabling an interrupt.
+        }
+    }
 };
+
+/// A bound on a polling loop that is never shorter than asked. A clock may step right after it was
+/// first read, which would end a wait shorter than the step at once, so the time counts from the first
+/// step seen. The caller looks at its condition once more after `is_over`: it may have been held up.
+pub const Wait = struct {
+    clock: ClockDevice,
+    limit: Duration,
+    first_reading: Absolute,
+    deadline: ?Absolute,
+
+    pub fn init(clock: ClockDevice, limit: Duration) Wait {
+        return .{ .clock = clock, .limit = limit, .first_reading = clock.get_time_since_boot(), .deadline = null };
+    }
+
+    pub fn is_over(wait: *Wait) bool {
+        const now = wait.clock.get_time_since_boot();
+        if (wait.deadline == null and now != wait.first_reading) wait.deadline = now.add_duration(wait.limit);
+        const deadline = wait.deadline orelse return false;
+        return deadline.is_reached_by(now);
+    }
+};
+
+/// The host tests' stand-in for EasyDMA knows a buffer by the low half of its address.
+fn dma_address(words: [*]align(4) const u16) u32 {
+    return @truncate(@intFromPtr(words));
+}
+
+/// Order buffer accesses with register accesses. The clobber keeps the compiler from moving
+/// them, which `microzig.cpu.dmb` does not.
+fn memory_barrier() void {
+    if (builtin.is_test) return microzig.cpu.dmb();
+    asm volatile ("dmb" ::: .{ .memory = true });
+}

@@ -91,8 +91,8 @@ pub const Pin = enum(u6) {
     pub fn set_direction(pin: Pin, direction: Direction) void {
         const regs = pin.get_regs();
         switch (direction) {
-            .in => regs.DIRCLR.raw = pin.mask(),
-            .out => regs.DIRSET.raw = pin.mask(),
+            .in => regs.DIRCLR.write_raw(pin.mask()),
+            .out => regs.DIRSET.write_raw(pin.mask()),
         }
     }
 
@@ -120,8 +120,8 @@ pub const Pin = enum(u6) {
     pub inline fn put(pin: Pin, value: u1) void {
         const regs = pin.get_regs();
         switch (value) {
-            0 => regs.OUTCLR.raw = pin.mask(),
-            1 => regs.OUTSET.raw = pin.mask(),
+            0 => regs.OUTCLR.write_raw(pin.mask()),
+            1 => regs.OUTSET.write_raw(pin.mask()),
         }
     }
 
@@ -132,7 +132,7 @@ pub const Pin = enum(u6) {
 
     pub inline fn read(pin: Pin) u1 {
         const regs = pin.get_regs();
-        return @truncate(regs.IN.raw >> pin.index());
+        return @truncate(@as(u32, @bitCast(regs.IN.read())) >> pin.index());
     }
 
     pub fn set_drive_strength(pin: Pin, drive_strength: DriveStrength) void {
