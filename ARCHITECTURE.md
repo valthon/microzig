@@ -88,13 +88,22 @@ Device-independent drivers that talk to hardware through base interface abstract
   - _StreamDevice.zig_: Byte-stream I/O (UART-like).
   - _DatagramDevice.zig_: Packet-based I/O.
   - _BlockMemory.zig_: Block storage.
-  - _ClockDevice.zig_: Real-time clock.
+  - _BlockDevice.zig_: A medium of 512-byte logical blocks with read, write and sync, such as an SD
+    card.
+  - _SD_Host.zig_: Types and polling hook for a native SD host controller. A host is a comptime
+    parameter of the SD card driver, not a vtable.
+  - _IMU.zig_: Inertial sampling, FIFO batches and motion events.
+  - _ClockDevice.zig_: Monotonic time and sleeping.
+  - _DateTime.zig_: Calendar dates and times. A value type, not an interface.
 - _ble/_: Shared Zig Bluetooth LE host, exported as `microzig.drivers.ble`.
-- _time/_: `Absolute` (microseconds since boot), `Duration`, `Deadline`.
+- _kv_store.zig_: Power-loss-safe key-value storage on NOR flash.
+- `time` (in _root.zig_): `Absolute` (microseconds since boot), `Duration`, `Deadline`.
 - Device drivers organized by category: _display/_ (SSD1306, ST77xx, HD44780), _input/_ (debounced
-  buttons, rotary encoders, keyboard matrices), _sensor/_ (temperature, motion, magnetic),
-  _stepper/_ (A4988, DRV8825), _led/_ (WS2812), _wireless/_ (CYW43 WiFi/BT), _io_expander/_
-  (PCF8574, PCA9685).
+  buttons, rotary encoders, keyboard matrices), _sensor/_ (temperature, motion, magnetic), _imu/_
+  (mounting, stillness detection and time synchronization for the motion sensors), _stepper/_
+  (A4988, DRV8825, ULN2003), _led/_ (WS2812), _wireless/_ (CYW43 WiFi/BT, nRF24L01),
+  _io_expander/_ (PCF8574, PCA9685), _net/_ (Ethernet PHYs and frame checksums), _storage/_ (SD
+  cards), _ieee802154/_ (frames, CCM\*, keys and the sniffer).
 
 The vtable approach lets drivers work with any HAL that implements the base interfaces. Drivers
 never import port-specific code.
@@ -131,7 +140,9 @@ maps.
 
 Shared Zig libraries: _foundation-libc/_ (minimal libc), _freertos/_ (RTOS integration), _lwip/_
 (TCP/IP stack), _rtt/_ (Segger Real-Time Transfer for debug output), _network/_ (networking
-abstractions), _virtual-io/_, _bounded-array/_, _riscv32-common/_.
+abstractions), _dhcp-server/_ (DHCPv4 server for an access point), _openthread/_ (OpenThread wrapper),
+_zigbee/_ (Zigbee application API and its ESP backend), _fusion/_ (attitude estimation from an IMU),
+_virtual-io/_, _bounded-array/_, _riscv32-common/_.
 
 ### _examples/_
 
@@ -149,8 +160,9 @@ A port driver implements `drivers.base.IEEE802154_Radio`. That interface is the
 hardware boundary for protocol stacks in `modules/`. `modules/openthread`
 implements `otPlatRadio*` over it for on-device minimal and full Thread devices
 (MTD and FTD). A radio coprocessor (RCP) running Spinel, with the Thread stack on
-the host, can do the same. A Zigbee stack can use the same interface for end devices,
-routers and coordinators. The XIAO nRF52840 Sense sniffer streams pcapng over USB CDC.
+the host, uses the same module. `modules/zigbee` runs the ESP Zigbee core over the
+same interface for end devices, routers and coordinators. The XIAO nRF52840 Sense sniffer
+streams pcapng over USB CDC.
 
 The OpenThread wrapper polls one `tx_started` event per on-air attempt,
 including offloaded retries. For each event it sets
@@ -173,7 +185,8 @@ ACK matching and timeouts.
 
 Thread 1.4 also needs secured enhanced ACKs and TX security offload. See the
 [enhanced MAC](docs/design/ieee802154-enhanced.md) and [Thread](docs/design/openthread.md)
-designs. No Zigbee stack is implemented yet.
+designs, and for Zigbee the [ESP package](docs/design/zigbee-esp.md) and the
+[application API](docs/design/zigbee-api.md).
 The port-agnostic sniffer in `drivers/src/ieee802154/` consumes the radio
 interface and exposes a pcapng byte stream for the application to transport.
 See the [sniffer design](docs/design/ieee802154-sniffer.md).
