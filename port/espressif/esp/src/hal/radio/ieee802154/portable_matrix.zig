@@ -3227,7 +3227,7 @@ const H2_Startup = struct {
             self.raw = @bitCast(fields);
         }
     };
-    const Step = enum { clocks_on, clocks_off, calibrate, version, wake, baseband, reset, rssi, close };
+    const Step = enum { clocks_on, clocks_off, modem_reset, calibrate, version, wake, baseband, reset, rssi, close };
 
     TEE: struct {
         M3_MODE_CTRL: Register = .{},
@@ -3251,6 +3251,10 @@ const H2_Startup = struct {
 
     pub fn set_clocks(self: *H2_Startup, enabled: bool) void {
         self.record(if (enabled) .clocks_on else .clocks_off);
+    }
+
+    pub fn reset_modem(self: *H2_Startup) void {
+        self.record(.modem_reset);
     }
 
     pub fn calibrate(self: *H2_Startup) error{HardwareFault}!void {
@@ -3365,8 +3369,8 @@ test "H2 cold and warm enable grant M4 before the first RX and TX DMA installs" 
     try H2_Endpoint.Adapter.disable(&endpoint);
     try std.testing.expectEqual(@as(u32, 0x1237), hardware.TEE.M4_MODE_CTRL.raw);
     try std.testing.expectEqualSlices(H2_Startup.Step, &.{
-        .clocks_on, .calibrate, .version,  .baseband, .reset, .rssi,  .close,      .clocks_off,
-        .clocks_on, .wake,      .baseband, .reset,    .rssi,  .close, .clocks_off,
+        .clocks_on, .modem_reset, .calibrate, .version, .baseband, .reset, .rssi,       .close, .clocks_off,
+        .clocks_on, .wake,        .baseband,  .reset,   .rssi,     .close, .clocks_off,
     }, hardware.steps[0..hardware.len]);
 }
 
@@ -3380,7 +3384,7 @@ test "H2 calibration failure aborts enable and releases DMA access and clocks" {
     try std.testing.expectEqual(.D, endpoint.executor.producer);
     try std.testing.expectEqual(@as(usize, 0), endpoint.configures);
     try std.testing.expectEqual(@as(u32, 0x1237), hardware.TEE.M4_MODE_CTRL.raw);
-    try std.testing.expectEqualSlices(H2_Startup.Step, &.{ .clocks_on, .calibrate, .clocks_off }, hardware.steps[0..hardware.len]);
+    try std.testing.expectEqualSlices(H2_Startup.Step, &.{ .clocks_on, .modem_reset, .calibrate, .clocks_off }, hardware.steps[0..hardware.len]);
     try std.testing.expect(!endpoint.rf.lease.calibrated and !endpoint.rf.enabled);
 }
 

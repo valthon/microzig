@@ -966,6 +966,22 @@ recording are off by default in IDF. The pinned C6
 Do not infer a bounded wait from the entry point's name. Release relies on
 verified MAC retirement and the pinned PHY close sequence.
 
+H2 resets the whole modem between opening the PHY clocks and each cold
+calibration. ESP-IDF v6.1.1 does not do this in `esp_phy_enable`; it
+resets the modem only in `esp_restart`
+(`esp_system/port/soc/esp32h2/system_internal.c`). On hardware, modem
+registers keep their values across a reset from the USB Serial/JTAG port. If
+that reset arrives during 802.15.4 reception, the receive DC offsets measured
+by the boot's first calibration are wrong. The H2 PHY library measures them
+once per boot (`set_rx_gain_table`) and reuses them in every later full
+calibration, so the idle RSSI stays wrong until the next reset. Where it
+reads high, CCA reports a busy channel. A warm wake keeps the measured
+offsets and does not reset the modem.
+
+Only the H2 802.15.4 lease needs this. An H2 BLE start after a reset during
+scanning, and a C6 802.15.4 start after a reset during reception, both
+calibrated correctly on hardware without it.
+
 ### C6 and H2 backend
 
 Paths below are under ESP-IDF v6.1.1 `components/`. Only the backend selects these values,

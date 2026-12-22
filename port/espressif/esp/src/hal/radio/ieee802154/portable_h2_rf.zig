@@ -28,6 +28,7 @@ pub const Lease = struct {
         if (self.calibrated) {
             hardware.wake();
         } else {
+            hardware.reset_modem();
             try hardware.calibrate();
             self.calibrated = true;
             hardware.print_version();
