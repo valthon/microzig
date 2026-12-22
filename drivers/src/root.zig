@@ -238,6 +238,7 @@ pub const DateTime = @import("base/DateTime.zig");
 pub const imu = struct {
     pub const Mount = @import("imu/mount.zig").Mount;
     pub const TimeSync = @import("imu/time_sync.zig").TimeSync;
+    pub const ChipClock = @import("imu/time_sync.zig").ChipClock;
 };
 
 pub const base = struct {

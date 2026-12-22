@@ -499,7 +499,7 @@ fn StreamDevice(comptime decode_frames: u16) type {
             self.service_reasons = .initFill(0);
             errdefer self.record_reason(.operation_failed);
             try self.require_idle();
-            if (cfg.batch_frames > batch_limit or (cfg.accel_range_g == null and cfg.gyro_range_dps == null))
+            if (cfg.mag_rate_mhz != null or cfg.bandwidth_mhz != null or cfg.batch_frames > batch_limit or (cfg.accel_range_g == null and cfg.gyro_range_dps == null))
                 return error.InvalidConfig;
             const rate = for (rates) |rate| {
                 if (rate >= cfg.rate_mhz) break rate;
@@ -1105,7 +1105,8 @@ fn StreamDevice(comptime decode_frames: u16) type {
             if (!inactive and self.phase != .idle) {
                 const revision = self.event_revision;
                 self.service_active(out, streaming, edge, &result) catch |err| {
-                    if (result.frames == 0 and !result.lost_since_last and self.event_revision == revision)
+                    if (result.frames == 0 and !result.lost_since_last and !self.pending_loss and
+                        self.dropped == 0 and self.event_revision == revision)
                         return err;
                     self.deferred_error = err;
                     self.record_reason(.deferred_error);
@@ -1200,6 +1201,12 @@ test "LSM6DS3TR-C configuration encoding and rejection leave applied state intac
     try std.testing.expect(applied.service_deadline_us.? > 1_000_000);
 
     var invalid = cfg;
+    invalid.mag_rate_mhz = 10_000;
+    try std.testing.expectError(error.InvalidConfig, imu.configure(invalid));
+    invalid = cfg;
+    invalid.bandwidth_mhz = 10_000;
+    try std.testing.expectError(error.InvalidConfig, imu.configure(invalid));
+    invalid = cfg;
     invalid.batch_frames = 9;
     try std.testing.expectError(error.InvalidConfig, imu.configure(invalid));
     invalid = cfg;
@@ -2495,4 +2502,26 @@ test "LSM6DS3TR-C latched single tap follows AN5130 section 5.5.4" {
     try std.testing.expectEqual(IMU.Axis.x, event.tap.axis);
     try std.testing.expect(!event.tap.double);
     try std.testing.expect(imu.next_event() == null);
+}
+
+test "LSM6DS3TR-C retained and fault-created accounting precedes zero-frame service errors" {
+    for (0..3) |kind| {
+        var bus: FifoTestBus = .{};
+        var dev = LSM6DS3TR_C.Stream(1).create(.{ .bus = bus.device(), .address = @fromBackingInt(0x6a) }, bus.clock.clock_device(), null, 400_000, frame_bytes);
+        const imu = dev.imu();
+        try imu.init();
+        _ = try imu.configure(.{ .rate_mhz = 104_000, .accel_range_g = 2, .gyro_range_dps = 250, .batch_frames = 1 });
+        try imu.start(.{ .stream = true });
+        if (kind == 0) dev.pending_loss = true;
+        if (kind == 1) dev.dropped = 2;
+        if (kind == 2) dev.retained_count = 1;
+        bus.fail_identity = true;
+        var out: [1]IMU.Frame = undefined;
+        const report = try imu.service(&out);
+        try std.testing.expect(report.frames == 0 and report.more and !report.drained);
+        try std.testing.expectEqual(kind != 1, report.lost_since_last);
+        try std.testing.expectEqual(@as(u16, if (kind == 1) 2 else 0), report.dropped_events);
+        try std.testing.expectError(error.Timeout, imu.service(&out));
+        try std.testing.expect(!dev.pending_loss and dev.dropped == 0);
+    }
 }
