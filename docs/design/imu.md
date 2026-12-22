@@ -1668,9 +1668,10 @@ with given bytes and records every write and read, plus a fake `ClockDevice`.
 
 All three implementations have regressions for zero-frame accounting before a later service
 error: loss and acknowledged events are reported first, with `more` set and `drained` clear;
-the next service returns the deferred error without I/O. Retained accounting survives lifecycle
-transitions until returned in `Serviced`, and a known overflow is reported only once per FIFO
-epoch even when an argument error delays recovery.
+the next fallible call, whichever it is, returns the deferred error once and without I/O.
+Retained accounting survives lifecycle transitions until returned in `Serviced`, and a known
+overflow is reported only once per FIFO epoch. An output slice that is too short is refused
+before any I/O, so an argument error is never deferred.
 
 | Row | Host test |
 | --- | --- |

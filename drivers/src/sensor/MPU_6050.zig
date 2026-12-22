@@ -570,7 +570,13 @@ pub fn Stream(comptime decode_frames: u16) type {
         fn write(self: *Self, reg: u8, value: u8) IMU.Error!void {
             self.bus.write(self.address, &.{ reg, value }) catch return self.fault(error.BusError);
         }
+        fn take_deferred_error(self: *Self) IMU.Error!void {
+            const err = self.deferred_error orelse return;
+            self.deferred_error = null;
+            return err;
+        }
         fn require(self: *Self, phase: Phase) IMU.Error!void {
+            try self.take_deferred_error();
             if (self.phase == .off) return error.NotInitialized;
             if (self.phase == .faulted) return error.Faulted;
             if (self.phase != phase) return error.Busy;
@@ -597,6 +603,7 @@ pub fn Stream(comptime decode_frames: u16) type {
             if (bits & 0x10 != 0 and !self.record_stream_loss(.unknown_integrity)) self.pending_progress = true;
         }
         pub fn init(self: *Self) IMU.Error!void {
+            try self.take_deferred_error();
             if (self.phase != .off and self.phase != .faulted) return error.Busy;
             self.abandon_ready();
             if (try self.byte(0x75) != 0x68) return self.fault(error.NotFound);
@@ -721,6 +728,7 @@ pub fn Stream(comptime decode_frames: u16) type {
             self.phase = if (options.stream) .streaming else .sampling;
         }
         pub fn stop(self: *Self) IMU.Error!void {
+            try self.take_deferred_error();
             if (self.phase == .idle) return;
             if (self.phase == .off) return error.NotInitialized;
             if (self.phase == .faulted) return error.Faulted;
@@ -849,10 +857,9 @@ pub fn Stream(comptime decode_frames: u16) type {
                 self.service_loss_risk = null;
                 self.serviced_ready_revision = null;
             }
-            if (self.deferred_error) |err| {
-                self.deferred_error = null;
-                return err;
-            }
+            try self.take_deferred_error();
+            // Reject the argument before any work, so it is never a deferred error.
+            if (self.phase == .streaming and frames.len < self.applied.?.batch_frames) return error.InvalidConfig;
             var result: IMU.Serviced = .{ .frames = 0, .lost_frames = 0, .dropped_events = 0, .more = false, .drained = true, .lost_since_last = false };
             if (self.pending_loss or self.pending_progress) {
                 if (self.pending_loss) {
@@ -875,7 +882,7 @@ pub fn Stream(comptime decode_frames: u16) type {
                 const acknowledged = self.pending_progress;
                 self.pending_progress = false;
                 // Accounting is progress even when no frame survived the pass.
-                // Return it once; the next service reports the error without I/O.
+                // Return it once; the next fallible call gets the error without I/O.
                 if (result.frames == 0 and !result.lost_since_last and result.dropped_events == 0 and !acknowledged) return err;
                 self.deferred_error = err;
                 result.more = true;
@@ -915,7 +922,6 @@ pub fn Stream(comptime decode_frames: u16) type {
             if (self.phase == .streaming and self.overflow_seen) self.note_fifo_loss();
             if (self.phase == .sampling) return;
             const a = self.applied.?;
-            if (frames.len < a.batch_frames) return error.InvalidConfig;
             var count: u16 = 0;
             const slow: u32 = @intCast((10_000_000_000 + @as(u64, a.rate_mhz) * 9 - 1) / (@as(u64, a.rate_mhz) * 9));
             for (0..4) |_| {
@@ -1559,36 +1565,51 @@ test "MPU anchor expiration during FIFO transfer discards bytes and rebases with
     try std.testing.expectEqual(@as(u32, 0), dev.consumed);
 }
 
-test "MPU deferred service error survives reinit and restart without extra I/O" {
-    const raw: [12]u8 = @splat(0);
-    var bus = I2C_Device.TestDevice.init(&.{ &.{0x68}, &.{1}, &.{0x40}, &.{0x68}, &.{0}, &.{1}, &.{0}, &.{ 0, 24 }, &raw }, true);
-    defer bus.deinit();
-    var recovered_bus = I2C_Device.TestDevice.init(&.{ &.{0x68}, &.{1}, &.{0x40}, &.{0x68}, &.{1}, &.{0} }, true);
-    defer recovered_bus.deinit();
-    var clock: ClockDevice.TestDevice = .{};
-    var faults: StreamFaultBus = .{ .inner = bus.i2c_device() };
-    var dev = Stream(2).create(faults.bus(), @fromBackingInt(0x68), clock.clock_device(), null, 400_000, 14);
-    const config: IMU.Config = .{ .rate_mhz = 10_000, .accel_range_g = 2, .gyro_range_dps = 250, .batch_frames = 2 };
-    try dev.init();
-    _ = try dev.configure(config);
-    try dev.start(.{ .stream = true });
-    faults.fail_read_at = faults.read_count + 3;
-    var out: [2]IMU.Frame = undefined;
-    clock.elapse_time(200_000);
-    const loss = try dev.service(&out);
-    try std.testing.expect(loss.frames == 0 and loss.lost_since_last and loss.more and !loss.drained);
-    faults.fail_read_at = null;
-    faults.inner = recovered_bus.i2c_device();
-    try dev.init();
-    _ = try dev.configure(config);
-    try dev.start(.{ .stream = false });
-    const reads = faults.read_count;
-    const writes = faults.write_count;
-    try std.testing.expectError(error.BusError, dev.service(&out));
-    try std.testing.expectEqual(reads, faults.read_count);
-    try std.testing.expectEqual(writes, faults.write_count);
-    const next = try dev.service(&out);
-    try std.testing.expect(next.drained and !next.more and !next.lost_since_last);
+test "MPU next fallible call receives a deferred service error once without extra I/O" {
+    const Call = enum { init, configure, configure_events, start, stop, service, read_frame, read_temperature, self_test };
+    for ([_]bool{ false, true }) |reprobe| for (std.enums.values(Call)) |call| {
+        const raw: [12]u8 = @splat(0);
+        var bus = I2C_Device.TestDevice.init(&.{ &.{0x68}, &.{1}, &.{0x40}, &.{0x68}, &.{0}, &.{1}, &.{0}, &.{ 0, 24 }, &raw }, true);
+        defer bus.deinit();
+        var recovered_bus = I2C_Device.TestDevice.init(&.{ &.{0x68}, &.{1}, &.{0x40}, &.{0x68}, &.{1}, &.{0} }, true);
+        defer recovered_bus.deinit();
+        var clock: ClockDevice.TestDevice = .{};
+        var faults: StreamFaultBus = .{ .inner = bus.i2c_device() };
+        var dev = Stream(2).create(faults.bus(), @fromBackingInt(0x68), clock.clock_device(), null, 400_000, 14);
+        const config: IMU.Config = .{ .rate_mhz = 10_000, .accel_range_g = 2, .gyro_range_dps = 250, .batch_frames = 2 };
+        try dev.init();
+        _ = try dev.configure(config);
+        try dev.start(.{ .stream = true });
+        faults.fail_read_at = faults.read_count + 3;
+        var out: [2]IMU.Frame = undefined;
+        clock.elapse_time(200_000);
+        const loss = try dev.service(&out);
+        try std.testing.expect(loss.frames == 0 and loss.lost_since_last and loss.more and !loss.drained);
+        if (reprobe) dev.deinit();
+        const reads = faults.read_count;
+        const writes = faults.write_count;
+        try std.testing.expectError(error.BusError, switch (call) {
+            .init => dev.init(),
+            .configure => if (dev.configure(config)) |_| {} else |err| err,
+            .configure_events => dev.configure_events(.{ .enabled = .{} }),
+            .start => dev.start(.{ .stream = true }),
+            .stop => dev.stop(),
+            .service => if (dev.service(&out)) |_| {} else |err| err,
+            .read_frame => if (dev.read_frame()) |_| {} else |err| err,
+            .read_temperature => if (dev.read_temperature()) |_| {} else |err| err,
+            .self_test => if (dev.self_test()) |_| {} else |err| err,
+        });
+        try std.testing.expectEqual(reads, faults.read_count);
+        try std.testing.expectEqual(writes, faults.write_count);
+
+        faults.fail_read_at = null;
+        faults.inner = recovered_bus.i2c_device();
+        try dev.init();
+        _ = try dev.configure(config);
+        try dev.start(.{ .stream = false });
+        const next = try dev.service(&out);
+        try std.testing.expect(next.drained and !next.more and !next.lost_since_last);
+    };
 }
 
 test "MPU retained loss survives stop start and deinit init start" {
@@ -1662,22 +1683,30 @@ test "MPU overflow latch reports loss before count or power NACK" {
     }
 }
 
-test "MPU known overflow deferred argument error does not repeat loss before recovery" {
-    var bus = I2C_Device.TestDevice.init(&.{ &.{0x68}, &.{1}, &.{0x40}, &.{0x68}, &.{0}, &.{1}, &.{0x10}, &.{1}, &.{0}, &.{ 0, 12 }, &.{0} }, true);
+test "MPU argument error latches nothing and leaves a known overflow to the next service" {
+    var bus = I2C_Device.TestDevice.init(&.{ &.{0x68}, &.{1}, &.{0x40}, &.{0x68}, &.{0}, &.{1}, &.{0x10}, &.{ 0, 12 }, &.{0}, &.{1}, &.{0}, &.{ 0, 0 }, &.{0}, &.{0} }, true);
     defer bus.deinit();
     var clock: ClockDevice.TestDevice = .{};
-    var dev = Stream(2).create(bus.i2c_device(), @fromBackingInt(0x68), clock.clock_device(), null, 400_000, 14);
+    var faults: StreamFaultBus = .{ .inner = bus.i2c_device() };
+    var dev = Stream(2).create(faults.bus(), @fromBackingInt(0x68), clock.clock_device(), null, 400_000, 14);
     try dev.init();
     _ = try dev.configure(.{ .rate_mhz = 100_000, .accel_range_g = 2, .gyro_range_dps = 250, .batch_frames = 2 });
     try dev.start(.{ .stream = true });
     clock.elapse_time(200_000);
-    const first = try dev.service(&.{});
-    try std.testing.expect(first.lost_since_last and first.more and !first.drained);
-    try std.testing.expectError(error.InvalidConfig, dev.service(&.{}));
+    const reads = faults.read_count;
+    for (0..2) |_| try std.testing.expectError(error.InvalidConfig, dev.service(&.{}));
+    try std.testing.expectEqual(reads, faults.read_count);
     var out: [2]IMU.Frame = undefined;
     const recovered = try dev.service(&out);
-    try std.testing.expect(recovered.drained and !recovered.lost_since_last and recovered.lost_frames == 0);
+    try std.testing.expect(recovered.frames == 0 and recovered.lost_since_last and recovered.lost_frames == null);
     try std.testing.expect(!dev.overflow_seen and !dev.fifo_loss_reported);
+    const next = try dev.service(&out);
+    try std.testing.expect(next.drained and !next.lost_since_last and next.lost_frames == 0);
+    dev.pending_loss = true;
+    try std.testing.expectError(error.InvalidConfig, dev.service(&.{}));
+    try dev.stop();
+    try std.testing.expectEqual(.idle, dev.phase);
+    try std.testing.expect((try dev.service(&.{})).lost_since_last);
 }
 
 test "MPU acknowledged data ready survives following I/O faults with phase loss rules" {
