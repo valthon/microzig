@@ -91,6 +91,11 @@ pub fn build(b: *std.Build) void {
         .target = b.graph.host,
         .optimize = optimize,
     }) });
+    const zigbee_fault_log_tests = b.addTest(.{ .root_module = b.createModule(.{
+        .root_source_file = b.path("src/zigbee_fault_log.zig"),
+        .target = b.graph.host,
+        .optimize = optimize,
+    }) });
     const dhcp_dep = b.dependency("dhcp_server", .{});
     const dhcp_tests = b.addTest(.{ .root_module = b.createModule(.{
         .root_source_file = dhcp_dep.path("src/root.zig"),
@@ -99,6 +104,7 @@ pub fn build(b: *std.Build) void {
     }) });
     const test_step = b.step("test", "Run ESP example tests");
     test_step.dependOn(&b.addRunArtifact(api_tests).step);
+    test_step.dependOn(&b.addRunArtifact(zigbee_fault_log_tests).step);
     const standalone_identity = b.step("test-standalone-154-identity", "Verify standalone 802.15.4 image identity against a chosen base");
     const standalone_identity_base = b.option([]const u8, "standalone_identity_base", "Base Git revision for the standalone 802.15.4 identity gate (required for this step)");
     const standalone_identity_historical = b.option([]const u8, "standalone_identity_historical", "Also compare this historical revision in the standalone 802.15.4 identity gate");

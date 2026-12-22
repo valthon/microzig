@@ -1,6 +1,6 @@
 # ESP32-C6/H2 IEEE 802.15.4 radio
 
-Covers: drivers/src/base/IEEE802154_Radio.zig, drivers/src/base/ieee802154_radio_tests.zig, port/espressif/esp/src/hal/radio.zig, port/espressif/esp/src/hal/radio/, port/espressif/esp/src/hal/analog/esp32_c6.zig, port/espressif/esp/src/hal/systimer.zig, port/espressif/esp/src/hal/system/esp32_c6.zig, port/espressif/esp/src/cpus/esp_riscv/esp32_c6.zig, examples/espressif/esp/src/selftest_ieee802154.zig, examples/espressif/esp/src/selftest_ieee802154_sec.zig, examples/espressif/esp/src/selftest_ieee802154_iface.zig, examples/espressif/esp/src/ieee802154_bench.zig, examples/espressif/esp/build.zig
+Covers: drivers/src/base/IEEE802154_Radio.zig, drivers/src/base/ieee802154_radio_tests.zig, port/espressif/esp/src/hal/radio.zig, port/espressif/esp/src/hal/radio/, port/espressif/esp/src/hal/analog/esp32_c6.zig, port/espressif/esp/src/hal/systimer.zig, port/espressif/esp/src/hal/system/esp32_c6.zig, port/espressif/esp/src/cpus/esp_riscv/esp32_c6.zig, examples/espressif/esp/src/selftest_ieee802154.zig, examples/espressif/esp/src/selftest_ieee802154_sec.zig, examples/espressif/esp/src/selftest_ieee802154_iface.zig, examples/espressif/esp/src/ieee802154_bench.zig, examples/espressif/esp/src/zigbee_fault_log.zig, examples/espressif/esp/build.zig
 
 ## Purpose
 
@@ -1321,7 +1321,7 @@ record, so a burst still yields its first cause.
 
 The record is off by default, so an image without it carries none of its bytes or ISR cost.
 Root decl `esp_ieee802154_fault_record` enables it, and the coexistence bench root
-decl implies it. The ESP Zigbee examples declare it (Consumer
+decl implies it. The ESP Zigbee examples and API self-tests declare it (Consumer
 trace). In the C6 Wi-Fi, BLE and 802.15.4 self-test
 (`selftest_coex_wifi_ble_ieee802154`) the record's IRAM, RAM-placed constants (the
 coexistence layout places all `.rodata` in RAM) and `.data` would leave the HP image short
@@ -1388,7 +1388,7 @@ check of a revision, `<tip>`, against the one before it, `<base>`:
 | Enhanced and entropy portable | No installed example. The `test-portable-step2` probes `portable-c6-enhanced-probe`, `portable-h2-enhanced-probe` and `portable-h2-entropy-probe` | The same step, as ELF-only images (below) | The ELF's loadable segments match |
 | Coexistence without the bench root decl | No installed example. The `test-coex-ieee802154` link probes `coex-wifi-rtos-slot28`, `coex-ble-unobserved` and `coex-triple-unobserved` | The same step, as ELF-only images (below) | The ELF's loadable segments match |
 | Coexistence with the bench root decl | Every installed `selftest_coex_*_ieee802154` and `bench_coex_*` image | None: the bench root decl opts them in, so a change to the record changes them. Their evidence is a ReleaseSmall build of each, the section-size comparison the table above names, and the host tests. | Not applicable |
-| Zigbee radio examples | Every installed `zigbee_coordinator` and `zigbee_end_device` image | None: they declare the root decl, so a change to the record changes them. Their evidence is a ReleaseSmall build of each and the examples' host test of the poll hand-off. | Not applicable |
+| Zigbee radio examples | Every installed `zigbee_coordinator` and `zigbee_end_device` image, and the `zigbee_api_selftest_coordinator` and `zigbee_api_selftest_sleepy` images | None: they declare the root decl, so a change to the record changes them. Their evidence is a ReleaseSmall build of each and the examples' host test of the poll hand-off. | Not applicable |
 | Every other image | Every image of `examples/nordic/nrf5x` and `examples/espressif/esp` outside the rows above, the ESP Wi-Fi, BLE and Wi-Fi with BLE images among them, which import `ieee802154_coex.zig` through `hal/radio.zig` | `IMAGE_COMPARE_RADIO=1 scripts/image_compare.sh <base> <tip>`. It also compares the classes above by whole flash image, so the run exits non-zero when one of those differs. Each image of this class must read `MATCH`. | The stripped ELF and every flash image match whole |
 
 `scripts/image_compare.sh` is not the check for the portable images. By default it skips
@@ -1421,7 +1421,7 @@ record, not a type-erased adapter.
 
 | Consumer | Uses | With the record |
 | --- | --- | --- |
-| Zigbee adapter, `modules/zigbee/src/radio.zig` | Polls `.fault`, adds the count and logs a `Zigbee radio fault kind=… count=…` line when a kind's count changes, recovers by Enable; `fault_pending` in its staging and readiness checks | The adapter holds only the type-erased `Radio`. The ESP Zigbee examples (`zigbee_node_example.zig`), which own the concrete radio, opt in and hand the adapter an interface whose `poll` takes the record after it dequeues a `.fault` and before it returns it. Poll has closed the batch by then, and the adapter enables only after poll returns. They log the decoded record, as `Zigbee radio fault_record lost=… <record>` or `held=none lost=…`, just before the adapter's fault line. Every other entry of the interface is the driver's own. |
+| Zigbee adapter, `modules/zigbee/src/radio.zig` | Polls `.fault`, adds the count and logs a `Zigbee radio fault kind=… count=…` line when a kind's count changes, recovers by Enable; `fault_pending` in its staging and readiness checks | The adapter holds only the type-erased `Radio`. The ESP Zigbee examples (`zigbee_node_example.zig`) and API self-tests (`zigbee_api_selftest_board.zig`), which own the concrete radio, opt in and, through `zigbee_fault_log.zig`, hand the adapter an interface whose `poll` takes the record after it dequeues a `.fault` and before it returns it. Poll has closed the batch by then, and the adapter enables only after poll returns. They log the decoded record, as `Zigbee radio fault_record lost=… <record>` or `held=none lost=…`, just before the adapter's fault line. Every other entry of the interface is the driver's own. |
 | OpenThread adapter, `modules/openthread/src/radio.zig` | Polls `.fault`, adds the count, recovers by Enable; `fault_pending` in staged TX refusal | The adapter holds only the type-erased `Radio`. An opt-in Thread application, which owns the concrete radio, takes the record after the adapter's fault count rises, which is after the adapter's Enable, and logs it decoded, as the Zigbee examples do. A batch that opens before the take counts as lost and leaves the earlier record, so the first cause still arrives. |
 | `drivers/src/ieee802154/Sniffer.zig` | Counts faults | Does not read the record |
 | Base blocking wrappers | `fault_pending`, poll with `.preserve_fault` | Do not read the record. A fault after their caller's Enable opens a new batch, as above. |
@@ -1464,6 +1464,7 @@ The site, batch and trace tests are in `portable_fault_record_tests.zig` and the
 | The bench's `timeout` and `stop_timeout` follow the Hand-off table | `the bench's timeout and STOP lines come from the record` |
 | Each measured span has its own counter | `the cost counters measure each span of the cost table` |
 | The abort delta appears only beside a settlement fault, and unknown codes print as such | `abort delta only beside a settlement fault`, `format decodes codes and marks unknown ones` |
+| The Zigbee images take the record before poll hands `.fault` over | `a polled fault runs the report before poll returns it, and nothing else changes` in `zigbee_fault_log.zig`, run by the examples' tests |
 
 ### Prior art
 

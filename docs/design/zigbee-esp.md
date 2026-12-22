@@ -205,7 +205,11 @@ pending faults without forwarding SDK callbacks, then passes a formattable `Faul
 snapshot to the fatal callback for inclusion in the panic line.
 The per-change warning timestamps a fault when the adapter consumes it. The periodic line
 repeats the totals so a lost warning does not erase the breakdown. If the driver coalesces
-faults, the entire count is attributed to the reason carried by the event.
+faults, the entire count is attributed to the reason carried by the event. The ESP examples
+and the API self-tests also opt in to the 802.15.4 driver's first-fault record: just before each
+per-change warning they log the decoded record as `Zigbee radio fault_record lost=N <record>`, or
+`Zigbee radio fault_record held=none lost=N`, taken as poll hands the fault over, before the
+adapter can enable again ([esp-ieee802154.md](esp-ieee802154.md), First-fault record).
 
 A missed ACK yields the sender's ordinary `no_ack` transmit completion and is not a fault.
 Only a driver `fault` event increments `radio_faults`; the kinds the ESP portable driver
