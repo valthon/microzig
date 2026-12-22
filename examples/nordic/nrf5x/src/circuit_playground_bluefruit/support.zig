@@ -22,6 +22,12 @@ pub fn deadline(us: u64) microzig.drivers.time.Absolute {
     return microzig.drivers.time.make_timeout_us(hal.time.get_time_since_boot(), us);
 }
 
+/// The name of an error, or `ok`. Takes anyerror because it only names the errors
+/// of unrelated operations.
+pub fn result_name(result: anyerror!void) []const u8 {
+    return if (result) |_| "ok" else |err| @errorName(err);
+}
+
 pub fn analog_count(input: hal.saadc.Input) !u32 {
     // nRF52840 PS v1.11 §6.23.3. Gain and reference cancel VDD, so
     // the conversion is proportional to the sensed fraction of the rail.

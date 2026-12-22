@@ -34,6 +34,16 @@ pub const TouchStats = struct {
     }
 };
 
+pub const Thresholds = struct { press: u32, release: u32 };
+
+/// Thresholds at half and a quarter of the smallest rise that a finger caused, or
+/// null if untouched pads vary so much that they could reach the lower one.
+pub fn suggest(smallest_rise: u32, largest_spread: u32) ?Thresholds {
+    const thresholds: Thresholds = .{ .press = smallest_rise / 2, .release = smallest_rise / 4 };
+    if (thresholds.release == 0 or largest_spread >= thresholds.release) return null;
+    return thresholds;
+}
+
 const testing = std.testing;
 
 fn summarize(readings: []const u32) TouchStats {
@@ -62,4 +72,11 @@ test "no readings are not steady" {
     try testing.expectEqual(0, none.mean());
     try testing.expectEqual(0, none.spread());
     try testing.expect(!none.is_steady(750));
+}
+
+test "thresholds lie between the noise and the weakest touch" {
+    try testing.expectEqual(Thresholds{ .press = 2000, .release = 1000 }, suggest(4000, 200).?);
+    try testing.expectEqual(null, suggest(4000, 1000));
+    try testing.expectEqual(null, suggest(3, 0));
+    try testing.expectEqual(null, suggest(0, 0));
 }

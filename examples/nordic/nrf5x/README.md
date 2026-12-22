@@ -32,6 +32,7 @@ the port. If your terminal does not set DTR, press a key.
 | `neopixels` | Turn a color wheel around the ten NeoPixels at a low brightness and count the frames over CDC |
 | `speaker` | Play a tune through the speaker when a terminal opens the port and after each key |
 | `touch` | Report the raw counts of the touch pads A1 to A6 and TX, and each press and release, over CDC |
+| `hardware_probe` | Measure what the datasheets leave open about the accelerometer, the touch pads and the audio output, one step per key over CDC |
 | `selftest` | Run the checks below and repeat the report over CDC |
 
 The `controls` example samples its inputs every millisecond from a timer
@@ -60,6 +61,32 @@ less than its 1 MΩ to ground. `EdgeMissed` is a pad that fell without the chip'
 edge detector noticing, so its discharge time is unknown.
 
 If a peripheral fails to start, the examples repeat the error over CDC.
+
+The `hardware_probe` prints a menu when a terminal opens the port, after each
+step, and for Enter or space. Nothing in it passes or fails: it prints raw
+readings and what they suggest. The
+[accelerometer](../../../docs/design/lis3dh.md) and
+[audio and touch](../../../docs/design/nrf52840-pwm-audio-touch.md) designs give
+the results so far.
+Steps 1 to 6 and `t` need a board at rest and nobody near it; `a` runs them all,
+and they go on if the connection drops. `p` prints all results since the start
+again. The menu starts with the reset causes from `RESETREAS`, which add up until
+a program clears them, as the probe does when it starts. Then comes what the
+connection has been through: how often a host configured the board, how often the
+port was closed, and how many lines the host did not take. Result lines among them
+are still in `p`. The other steps say on lines that start with `>>>` what to do and
+which key press they wait for. Step 9 needs a clip lead. Connect it only when the
+step asks for it: before that the pad may be driven low.
+
+Step `t` prints what each pad does without a finger, and one word for it. On the
+second line of a pad, `min_ns` and `max_ns` are the time a charged pad takes to
+read low when software watches the pin, first without a pull and then with the
+internal pull-up of about 13 kΩ. A fall as short as `first_look_ns` may be faster
+still. With 1 MΩ to ground the fall takes microseconds, and the pull-up holds the
+pad high. `loaded` is a pad that falls within a microsecond or stays low against
+the pull-up. The input limits of 0.3 and 0.7 VDD make that roughly less than 30 kΩ
+if it stays low and more than 6 kΩ if the pull-up holds it high. `charged=0` means
+that even driving the pad does not bring it high, as with a short.
 
 The microphone sample counter identifies each DMA buffer. USB backpressure can
 drop reports while DMA capture continues. Each report includes the running count

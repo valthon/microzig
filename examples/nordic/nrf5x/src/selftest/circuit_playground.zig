@@ -10,6 +10,7 @@ const common = @import("circuit_playground");
 const accel = common.accel;
 const light_steps = common.light_steps;
 const pixels = common.pixels;
+const result_name = common.result_name;
 const stopwatch = common.stopwatch;
 const speaker_output = common.speaker_output;
 const tone_detector = common.tone_detector;
@@ -254,11 +255,6 @@ fn wait_event(comptime event: hal.pdm.Event) bool {
         if (expires.is_reached_by(hal.time.get_time_since_boot())) return false;
     }
     return true;
-}
-
-/// Takes anyerror because it only names the errors of unrelated operations.
-fn result_name(result: anyerror!void) []const u8 {
-    return if (result) |_| "ok" else |err| @errorName(err);
 }
 
 // A harmonic of one is not near the other, also after folding at half of the

@@ -395,7 +395,8 @@ threshold of 400 mg and a shock time of 20 ms:
   longest gave an event. In a replay of the samples, 450 mg for 20 ms finds every drop, and nothing in
   the taps and the handling between them.
 
-On the chip's registers, with the driver idle:
+On the chip's registers, with the driver idle. The `hardware_probe` example in
+`examples/nordic/nrf5x` repeats all of these but the last two:
 
 - Rate: data ready timed against the crystal at every rate of the table, within 2% of nominal.
 - FIFO resolution: in high-resolution mode no FIFO sample had a bit below the tenth set, while the

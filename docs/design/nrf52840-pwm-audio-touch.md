@@ -398,7 +398,8 @@ figure, and on the board it was at most about 1 µs.
 ### Hardware
 
 "The board" in this document is an Adafruit Circuit Playground Bluefruit, on USB power. It has a
-PAM8301 amplifier with no filter between the pin and its input.
+PAM8301 amplifier with no filter between the pin and its input. The self-test and the
+`hardware_probe` example in `examples/nordic/nrf5x` repeat many of these measurements.
 
 - Audio: the board's microphone heard two tones from its speaker. Playback kept its rate, without a
   resync or an underrun, while the NeoPixels, the light sensor and the accelerometer were in use. An
