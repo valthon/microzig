@@ -28,6 +28,7 @@ the port. If your terminal does not set DTR, press a key.
 | `analog_sensors` | Report light and thermistor counts and temperature in millidegrees Celsius over CDC |
 | `microphone` | Report PDM RMS and peak dBFS for consecutive DMA buffers over CDC |
 | `flash_reader` | Send `read` over CDC to identify the flash, enable quad mode and read the first 16 bytes through `QspiFlash`. This example is read-only |
+| `neopixels` | Turn a color wheel around the ten NeoPixels at a low brightness and count the frames over CDC |
 | `selftest` | Run the checks below and repeat the report over CDC |
 
 The `controls` example samples its inputs every millisecond from a timer
@@ -35,8 +36,7 @@ interrupt, so a slow USB host delays reports without affecting the sampling. If
 more changes are waiting than it can hold, it discards the oldest and counts
 them in `missed_changes`.
 
-If a peripheral fails to start, `controls`, `analog_sensors` and `microphone`
-repeat the error over CDC.
+If a peripheral fails to start, the examples repeat the error over CDC.
 
 The microphone sample counter identifies each DMA buffer. USB backpressure can
 drop reports while DMA capture continues. Each report includes the running count
@@ -52,6 +52,14 @@ test needs no sound: it expects the microphone's own noise in the rising-edge
 stereo slot and none in the other, and reports the swing of both. It first waits
 for the offset after the start to fade, which `pdm_startup` shows. The LED test
 checks GPIO levels. Receiving the report exercises USB CDC.
+
+The NeoPixels flash during the test, and the light sensor watches them.
+`neopixels_light` passes when each flash raises the light count and the count
+falls again after it. That shows a chain that takes data and light that reaches
+the sensor. It does not show that every pixel works or that colors are right, so
+watch the ring as well: all pixels flash white four times, then red, green and
+blue, then each pixel lights once in turn. Very bright light saturates the sensor
+and fails the check. The `INFO` lines have no pass rule.
 
 The external-flash check never erases or programs a sector that holds data. It
 looks for a 4 KiB sector that already reads entirely FFh, starting at the end of

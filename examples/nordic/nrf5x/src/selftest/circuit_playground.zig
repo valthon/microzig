@@ -5,6 +5,8 @@ const microzig = @import("microzig");
 const board = microzig.board;
 const hal = microzig.hal;
 const common = @import("circuit_playground");
+const light_steps = common.light_steps;
+const pixels = common.pixels;
 const blank_sector = @import("blank_sector.zig");
 const harness = @import("harness.zig");
 const pdm_slots = @import("pdm_slots.zig");
@@ -16,6 +18,8 @@ pub const std_options = microzig.std_options(.{});
 comptime {
     _ = microzig.export_startup();
 }
+
+pub const selftest_report_bytes = 16 * 1024;
 
 const suite = "circuit_playground";
 var flash: hal.qspi.QSPI = .{};
@@ -33,6 +37,7 @@ pub fn main() void {
     controls();
     analog() catch |err| harness.check(suite, "analog", false, "{s}", .{@errorName(err)});
     microphone() catch |err| harness.check(suite, "pdm", false, "{s}", .{@errorName(err)});
+    neopixels() catch |err| harness.check(suite, "neopixels", false, "{s}", .{@errorName(err)});
     run_flash() catch |err| harness.check(suite, "flash", false, "{s}", .{@errorName(err)});
     harness.finish(suite);
 }
@@ -235,6 +240,78 @@ fn wait_event(comptime event: hal.pdm.Event) bool {
 /// Takes anyerror because it only names the errors of unrelated operations.
 fn result_name(result: anyerror!void) []const u8 {
     return if (result) |_| "ok" else |err| @errorName(err);
+}
+
+/// Switch the pixels and look at them with the light sensor. This shows that the
+/// chain takes data and that its light reaches the sensor. It can't show which
+/// pixel is lit, or that its color is right.
+fn neopixels() !void {
+    hal.clocks.hfxo.start();
+    try pixels.open();
+    // The microphone and the analog sensors run next to dark pixels afterwards.
+    defer pixels.close() catch |err| harness.check(suite, "neopixels_off", false, "{s}", .{@errorName(err)});
+
+    // What an error leaves out is printed as `nan`.
+    var dark: [5]f32 = @splat(std.math.nan(f32));
+    var lit: [4]f32 = @splat(std.math.nan(f32));
+    flash_pixels(&dark, &lit) catch |err|
+        return harness.check(suite, "neopixels_light", false, "{s} dark={d:.1},{d:.1},{d:.1},{d:.1},{d:.1} lit={d:.1},{d:.1},{d:.1},{d:.1}", .{
+            @errorName(err), dark[0], dark[1], dark[2], dark[3], dark[4], lit[0], lit[1], lit[2], lit[3],
+        });
+    const contrast = light_steps.smallest_contrast(lit.len, &dark, &lit);
+    harness.check(suite, "neopixels_light", light_steps.follows(contrast), "contrast={d:.1} minimum={d} dark={d:.1},{d:.1},{d:.1},{d:.1},{d:.1} lit={d:.1},{d:.1},{d:.1},{d:.1} full_scale={d}", .{
+        contrast, light_steps.smallest_step, dark[0], dark[1], dark[2],               dark[3], dark[4],
+        lit[0],   lit[1],                    lit[2],  lit[3],  common.adc_full_scale,
+    });
+
+    // The rest has no pass rule: how much of a pixel the sensor sees depends on
+    // its distance and on the case.
+    for ([_][]const u8{ "red", "green", "blue" }, [_]pixels.Color{
+        .{ .r = 40, .g = 0, .b = 0 },
+        .{ .r = 0, .g = 40, .b = 0 },
+        .{ .r = 0, .g = 0, .b = 40 },
+    }) |name, color| {
+        const step = light_step(&@splat(color)) catch |err|
+            return harness.check(suite, "neopixels_color", false, "{s} {s}", .{ name, @errorName(err) });
+        harness.append("SELFTEST {s} neopixels_color: INFO {s} dark={d:.1} lit={d:.1}\r\n", .{ suite, name, step.dark, step.lit });
+    }
+    for (0..pixels.count) |i| {
+        var one = pixels.off;
+        one[i] = .{ .r = 120, .g = 120, .b = 120 };
+        const step = light_step(&one) catch |err|
+            return harness.check(suite, "neopixels_single", false, "pixel={d} {s}", .{ i + 1, @errorName(err) });
+        harness.append("SELFTEST {s} neopixels_single: INFO pixel={d} dark={d:.1} lit={d:.1}\r\n", .{ suite, i + 1, step.dark, step.lit });
+    }
+}
+
+fn flash_pixels(dark: *[5]f32, lit: *[4]f32) !void {
+    dark[0] = try light_with(&pixels.off);
+    for (lit, dark[1..]) |*on, *off| {
+        on.* = try light_with(&@splat(.{ .r = 40, .g = 40, .b = 40 }));
+        off.* = try light_with(&pixels.off);
+    }
+}
+
+fn light_step(colors: *const [pixels.count]pixels.Color) !struct { dark: f32, lit: f32 } {
+    return .{ .dark = try light_with(&pixels.off), .lit = try light_with(colors) };
+}
+
+/// Mean light count while the pixels show `colors`. The window holds whole
+/// periods of the flicker of lamps on 50 Hz and on 60 Hz mains.
+fn light_with(colors: *const [pixels.count]pixels.Color) !f32 {
+    try pixels.show(colors);
+    // Sending takes less than 1 ms, and the sensor follows within 0.22 ms
+    // (ALS-PT19-315C/L177/TR8, electro-optical characteristics).
+    hal.time.sleep_ms(3);
+    const end = common.deadline(50_000);
+    var sum: u32 = 0;
+    var samples: u32 = 0;
+    while (true) {
+        sum += try common.analog_count(board.light_input);
+        samples += 1;
+        if (end.is_reached_by(hal.time.get_time_since_boot())) break;
+    }
+    return @as(f32, @floatFromInt(sum)) / @as(f32, @floatFromInt(samples));
 }
 
 fn run_flash() !void {

@@ -1,6 +1,10 @@
 const microzig = @import("microzig");
 const hal = microzig.hal;
 
+// The self-test reaches the files it shares with the examples through this one.
+pub const light_steps = @import("light_steps.zig");
+pub const pixels = @import("pixels.zig");
+
 pub const adc_full_scale = 4096;
 
 // The HAL retains the DMA loan if STOP times out.
