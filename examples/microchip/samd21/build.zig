@@ -37,6 +37,7 @@ pub fn build(b: *std.Build) void {
         .{ .target = board, .name = "circuit_playground_express-dma_self_test", .file = "src/dma_self_test.zig", .self_test = true },
         .{ .target = board, .name = "circuit_playground_express-spi_self_test", .file = "src/spi_self_test.zig", .self_test = true },
         .{ .target = board, .name = "circuit_playground_express-i2c_self_test", .file = "src/i2c_self_test.zig", .self_test = true },
+        .{ .target = board, .name = "circuit_playground_express-uart_self_test", .file = "src/uart_self_test.zig", .self_test = true },
     };
 
     for (available_examples) |example| {

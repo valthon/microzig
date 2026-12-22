@@ -17,6 +17,8 @@ test {
     _ = @import("drivers_tests.zig");
     _ = @import("spi.zig");
     _ = @import("spi_tests.zig");
+    _ = @import("uart.zig");
+    _ = @import("uart_tests.zig");
 }
 
 const Fake = struct {

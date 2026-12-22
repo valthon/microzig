@@ -5,6 +5,7 @@ const pad = @import("gpio_pad.zig");
 const time = @import("time.zig");
 const i2c_steps = @import("i2c_steps.zig");
 const spi = @import("spi.zig");
+const uart = @import("uart.zig");
 const base = microzig.drivers.base;
 const Duration = microzig.drivers.time.Duration;
 
@@ -356,6 +357,85 @@ pub fn I2C_DatagramDevice(comptime Bus: type) type {
         ) (DatagramDevice.WriteError || DatagramDevice.ReadError)!void {
             const dev: *Self = @ptrCast(@alignCast(ctx));
             return dev.writev_then_readv(write_chunks, read_chunks);
+        }
+    };
+}
+
+/// The byte stream of a `uart.Port` that the image has initialized. `Port.take_errors` tells whether
+/// received bytes are missing.
+pub fn UART_StreamDevice(comptime Port: type) type {
+    return struct {
+        const Self = @This();
+        const StreamDevice = base.StreamDevice;
+
+        read_timeout_us: ?u32,
+        write_timeout_us: ?u32,
+
+        /// Without a time-out the port uses its own.
+        pub fn init(timeouts: struct { read: ?Duration = null, write: ?Duration = null }) Self {
+            return .{
+                .read_timeout_us = to_timeout_us(timeouts.read),
+                .write_timeout_us = to_timeout_us(timeouts.write),
+            };
+        }
+
+        /// Keep the adapter stationary while the interface is borrowed.
+        pub fn stream_device(dev: *Self) StreamDevice {
+            return .{ .ptr = dev, .vtable = &vtable };
+        }
+
+        /// Waits only if nothing fits, and returns the number of bytes taken.
+        pub fn write(dev: Self, bytes: []const u8) StreamDevice.WriteError!usize {
+            return dev.writev(&.{bytes});
+        }
+
+        pub fn writev(dev: Self, chunks: []const []const u8) StreamDevice.WriteError!usize {
+            return move(Port.write, chunks, dev.write_timeout_us);
+        }
+
+        /// Waits only for the first byte. None in time is `Timeout`, since 0 would be the end of the
+        /// stream.
+        pub fn read(dev: Self, buffer: []u8) StreamDevice.ReadError!usize {
+            return dev.readv(&.{buffer});
+        }
+
+        pub fn readv(dev: Self, chunks: []const []u8) StreamDevice.ReadError!usize {
+            return move(Port.read, chunks, dev.read_timeout_us);
+        }
+
+        fn move(comptime function: anytype, chunks: anytype, timeout_us: ?u32) error{ IoError, Timeout, NotConnected }!usize {
+            var total: usize = 0;
+            for (chunks) |chunk| {
+                if (chunk.len == 0) continue;
+                const count = function(chunk, if (total == 0) timeout_us else 0) catch |err| {
+                    // The bytes before it have moved. A lasting error comes back with the next call.
+                    if (total > 0) break;
+                    return switch (@as(uart.Error, err)) {
+                        error.NotConnected, error.Timeout => |e| e,
+                        error.DmaFailed => error.IoError,
+                    };
+                };
+                total += count;
+                if (count < chunk.len) break;
+            }
+            return total;
+        }
+
+        const vtable: StreamDevice.VTable = .{
+            .connect_fn = null,
+            .disconnect_fn = null,
+            .writev_fn = writev_fn,
+            .readv_fn = readv_fn,
+        };
+
+        fn writev_fn(ctx: *anyopaque, chunks: []const []const u8) StreamDevice.WriteError!usize {
+            const dev: *Self = @ptrCast(@alignCast(ctx));
+            return dev.writev(chunks);
+        }
+
+        fn readv_fn(ctx: *anyopaque, chunks: [][]u8) StreamDevice.ReadError!usize {
+            const dev: *Self = @ptrCast(@alignCast(ctx));
+            return dev.readv(chunks);
         }
     };
 }

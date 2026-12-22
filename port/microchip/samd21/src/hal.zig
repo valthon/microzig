@@ -10,6 +10,7 @@ pub const dmac = @import("hal/dmac.zig");
 pub const sercom = @import("hal/sercom.zig");
 pub const i2c = @import("hal/i2c.zig");
 pub const spi = @import("hal/spi.zig");
+pub const uart = @import("hal/uart.zig");
 pub const drivers = @import("hal/drivers.zig");
 
 pub const HAL_Options = struct {

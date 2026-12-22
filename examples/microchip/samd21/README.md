@@ -10,6 +10,7 @@
 | `dma_self_test` checks the DMA channels | yes | yes |
 | `spi_self_test` checks the SPI driver with the board's flash chip | yes | no |
 | `i2c_self_test` checks the I2C driver with the board's accelerometer | yes | no |
+| `uart_self_test` checks the UART driver on pads A2, A5 and A7 | yes | no |
 
 File names start with the target, such as `circuit_playground_express-blinky.uf2`.
 
@@ -54,6 +55,7 @@ The first four bytes name the test:
 - `DM21`: DMA
 - `SP21`: SPI
 - `IC21`: I2C
+- `UA21`: UART
 
 ## Startup self-test
 
@@ -172,6 +174,19 @@ free the line.
 
 During a read of 192 bytes the test watches how much CPU time the handler takes. A bus rate far below the
 one requested points to slow rise times.
+
+## UART self-test
+
+`uart_self_test` drives pads A2, A5 and A7, so nothing else may drive them. Three UARTs loop their output back
+through the output's own pad: 115200 baud on A7, 500000 baud on A2, and 460800 baud with seven data bits, even
+parity and two stop bits on A5. The test compares what comes back, also for transfers longer than the
+rings, and the time of a transfer with the baud rate. A build with `-Dself-test-clock=osc8m` uses 62500 and
+57600 baud on A2 and A5, because the handlers take longer.
+
+It loses bytes on purpose: once it masks interrupts, so that the receiver fills up, and once it does not
+read. Both must report an overrun, keep the first bytes, and work again after it. Framing and parity errors need
+another sender and are tested on the host only. The transmitter and the receiver run on the same clock, so the test says
+nothing about the error of that clock.
 
 ## Flash result
 
@@ -377,6 +392,46 @@ error of `init`.
 Results are 0 for none, 1 `DeviceNotPresent`, 2 `NoAcknowledge`, 3 `ArbitrationLost`, 4 `BusError`,
 5 `Timeout`, 6 `BusStuck`, 7 `Busy`, 8 `NoData`, 9 `NoPullUp`, 10 a clock error of `init`, and 255
 not run.
+
+### UART record
+
+| Offset | Field |
+| --- | --- |
+| 0x00 | Magic bytes `55 41 32 31` (`UA21`) |
+| 0x04 | Version, currently 1 |
+| 0x08–0x0C | Pass and fail bitmasks |
+| 0x10 | Nominal CPU frequency in Hz |
+| 0x14 | Baud rate of the fast UART |
+| 0x18 | Lengths whose loop-back failed at that rate, bits for 1, 2, 255, 256, 257 and 600 bytes |
+| 0x1C–0x24 | CPU cycles from the end of a `write` of 200 bytes to that of `flush`, at 115200 baud, at the fast rate, and at the rate of A5 with 11 bits for each byte |
+| 0x28 | Bytes received while interrupts were masked, 2 or 3 |
+| 0x2C | Position of the third of them in what was sent, or 255 |
+| 0x30 | Bytes received into a 64-byte ring that nobody read |
+| 0x34 | Result, below, of a read through `UART_StreamDevice` when no byte comes |
+| 0x38 | Result of the `init` of an I2C bus on the SERCOM of a UART |
+| 0x3C | Result of a write after `deinit` |
+| 0x40 | CPU cycles of the read without a byte, whose time-out is 2 ms |
+| 0x44 | First error where none is expected |
+| 0x48 | Receive and transmit errors where none are expected: overrun in bit 0, frame, parity, failed transmission |
+| 0x4C–0xB8 | Zero |
+| 0xBC | CRC-32 |
+
+| Bit | Check |
+| --- | --- |
+| 0 | The idle lines are high, and a loop-back at 115200 baud |
+| 1 | Loop-back of each length at the fast rate |
+| 2 | The time of 200 bytes is within 2 % of the baud rate, plus a fixed allowance for the CPU |
+| 3 | Loop-back of all seven-bit values with parity and two stop bits |
+| 4 | Interrupts masked for longer than the receiver has room: an overrun, and the first two bytes are good |
+| 5 | A full ring: an overrun, and the bytes in the ring are good |
+| 6 | `write` and `flush` of 600 bytes with interrupts masked |
+| 7 | `UART_StreamDevice`, and `Timeout` from a read without a byte |
+| 8 | `log` |
+| 9 | Another driver on the same SERCOM gets `Busy`, and the UART goes on |
+| 10 | `deinit` in the middle of a transfer leaves the line high, and the UART starts again |
+
+Results are 0 for none, 1 `NotConnected`, 2 `Timeout`, 3 `DmaFailed`, 4 `Busy`, 5 `NoChannel`, 6 `IoError`, 7
+another error, and 255 not run.
 
 ### Hang record
 
