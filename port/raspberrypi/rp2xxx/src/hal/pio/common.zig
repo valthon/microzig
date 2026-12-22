@@ -518,7 +518,7 @@ pub fn PioImpl(EnumType: type, chip: Chip) type {
         }
         pub fn enable_sm_mask_in_sync(self: EnumType, mask: u4) void {
             // One SET-alias store enables and restarts dividers on the same cycle.
-            // 40DS §3.2.4, 50DS §11.2.4 and CTRL register description.
+            // 40DS §3.7, 50DS §11.7, CTRL.
             hw.set_alias(&self.get_regs().CTRL).write_raw(runtime.ctrl_mask(mask, .enable_in_sync));
         }
         pub fn sm_restart(self: EnumType, sm: StateMachine) void {
