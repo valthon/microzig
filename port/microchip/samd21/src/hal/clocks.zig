@@ -177,6 +177,7 @@ fn wait_for(comptime event: startup.Wait) bool {
         if (switch (event) {
             .osc8m => sys.PCLKSR.read().OSC8MRDY != 0,
             .handoff_before, .handoff_after, .dfll_enable, .dfll_mul, .dfll_value => sys.PCLKSR.read().DFLLRDY != 0,
+            .dmac_disabled => p.DMAC.CTRL.read().DMAENABLE == 0,
             .nvm_ready => p.NVMCTRL.INTFLAG.read().READY != 0,
             .apb_ready, .cpu_ready => p.PM.INTFLAG.read().CKRDY != 0,
             .gclk_reset => gclk.CTRL.read().SWRST == 0 and gclk.STATUS.read().SYNCBUSY == 0,
@@ -244,7 +245,11 @@ pub const StartupRegisters = struct {
     }
     pub fn unlock_startup_peripherals(_: @This()) void {
         clear_protection(p.PAC0, (1 << 2) | (1 << 3)); // SYSCTRL, GCLK.
-        clear_protection(p.PAC1, (1 << 2) | (1 << 3)); // NVMCTRL, PORT.
+        clear_protection(p.PAC1, (1 << 2) | (1 << 3) | (1 << 4)); // NVMCTRL, PORT, DMAC.
+    }
+    pub fn disable_dmac(_: @This()) void {
+        // DS 20.6.2.2. A channel of an earlier image could write to this image's RAM.
+        p.DMAC.CTRL.write_raw(0);
     }
     pub fn reset_pm_sleep(_: @This()) void {
         p.PM.SLEEP.write_raw(0); // DS 16.8.2, Idle 0.

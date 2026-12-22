@@ -1,8 +1,7 @@
 //! See README.md for the reserved row, result format and test procedure.
 const std = @import("std");
 const microzig = @import("microzig");
-const options = @import("self_test_options");
-const crash_report = @import("crash_report.zig");
+const self_test = @import("self_test.zig");
 const dfll_check = @import("dfll_check.zig");
 const hal = microzig.hal;
 const p = microzig.chip.peripherals;
@@ -11,19 +10,16 @@ const rtc = &p.RTC.MODE0;
 const timer = &p.TC4.COUNT32;
 extern const _vector_table: u8;
 
-pub const panic = std.debug.FullPanic(crash_report.panic);
+pub const panic = self_test.panic;
 pub const std_options = microzig.std_options(.{});
 pub const microzig_options: microzig.Options = .{
-    .hal = .{ .clock = if (options.clock) |source|
-        .{ .source = @field(@FieldType(hal.clocks.Config, "source"), source) }
-    else
-        null },
+    .hal = .{ .clock = self_test.clock },
 };
 comptime {
     _ = microzig.export_startup();
 }
 
-/// Where the test is, for a report of a hang.
+/// Where the test is, for the record of a hang.
 const Step = enum(u32) {
     startup,
     registers,
@@ -43,7 +39,7 @@ const Step = enum(u32) {
 };
 
 fn enter(step: Step) void {
-    crash_report.enter(@backingInt(step));
+    self_test.enter(step);
 }
 
 const Check = enum(u4) {
@@ -65,8 +61,10 @@ const Check = enum(u4) {
     clock_channels,
 };
 
+const magic = 0x31325453; // "ST21"
+
 const Record = extern struct {
-    magic: u32 = 0x31325453, // "ST21"
+    magic: u32 = magic,
     version: u32 = 5,
     pass: u32 = 0,
     fail: u32 = 0,
@@ -118,25 +116,17 @@ const Record = extern struct {
     }
 
     fn mark(result: *Record, check: Check, pass: bool) void {
-        const bit = @as(u32, 1) << @backingInt(check);
-        if (pass) result.pass |= bit else result.fail |= bit;
+        self_test.mark(result, check, pass);
     }
 };
 
-const region: hal.flash.Region = .{ .start = options.result_row, .end = options.result_row + hal.flash.row_size };
-
-/// Replaces the HAL's own, which it calls, to catch a hang there as well.
 pub fn init() void {
-    if (crash_report.start(region, @backingInt(Step.startup))) {
-        if (returns_to_bootloader) microzig.board.reset_to_bootloader();
-        show_crash();
-    }
-    hal.init();
+    self_test.init(magic);
 }
 
 pub fn main() void {
     enter(.registers);
-    var led: hal.drivers.Digital_IO = .{ .pin = red_led };
+    var led: hal.drivers.Digital_IO = .{ .pin = self_test.led };
     const io = led.digital_io();
     io.write(.low) catch @panic("cannot set LED");
     io.set_direction(.output) catch @panic("cannot configure LED");
@@ -161,16 +151,10 @@ pub fn main() void {
         result.mark(if (result.pass & (1 << @backingInt(Check.erase)) == 0) .erase else .program, false);
     };
 
-    enter(.record);
-    const bytes: *const [3 * hal.flash.page_size]u8 = @ptrCast(&result);
-    result.checksum = std.hash.Crc32.hash(bytes[0 .. bytes.len - 4]);
-    const written = write_record(bytes);
-    const all_checks = (1 << @typeInfo(Check).@"enum".field_names.len) - 1;
-    var required: u32 = all_checks;
+    var required = self_test.all_checks(Check);
     if (hal.clocks.config.source == .osc8m) required &= ~(@as(u32, 1) << @backingInt(Check.osc8m_rate));
     if (result.dfll_control == dfll_unreadable) required &= ~(@as(u32, 1) << @backingInt(Check.dfll_mode));
-    const passed = written and result.fail == 0 and result.pass == required;
-    blink(io, passed, result.pass & (1 << @backingInt(Check.masked_wraps)) != 0);
+    self_test.finish(Step, &result, required, result.pass & (1 << @backingInt(Check.masked_wraps)) != 0);
 }
 
 fn check_registers(result: *Record) void {
@@ -215,7 +199,7 @@ fn check_startup_state(result: *Record) void {
     const ahb_mask = p.PM.AHBMASK.raw;
     result.ahb_mask = @truncate(ahb_mask);
     result.apb_masks = .{ p.PM.APBAMASK.raw, p.PM.APBBMASK.raw, p.PM.APBCMASK.raw };
-    result.pac_protected = .{ @truncate(p.PAC0.WPSET.raw & 0x0e), @truncate(p.PAC1.WPSET.raw & 0x0c) };
+    result.pac_protected = .{ @truncate(p.PAC0.WPSET.raw & 0x0e), @truncate(p.PAC1.WPSET.raw & 0x1c) };
     result.nvic_enabled = cpu.nvic.ISER;
     result.combined_priorities = cpu.scb.SHPR[1] | cpu.scb.SHPR[2];
     for (&cpu.nvic.IPR) |*priority| result.combined_priorities |= priority.*;
@@ -578,13 +562,13 @@ fn check_delay(result: *Record, comptime check: Check, min_hz: u32) void {
 }
 
 fn check_flash(result: *Record) hal.flash.Error!void {
-    try region.erase_row(options.result_row);
+    try self_test.region.erase_row(self_test.row);
     result.mark(.erase, true);
-    const address = options.result_row + 3 * hal.flash.page_size;
+    const address = self_test.row + 3 * hal.flash.page_size;
     var probe: [hal.flash.page_size]u8 = undefined;
     for (&probe, 0..) |*byte, i| byte.* = @truncate(i * 37 + 0xa5);
-    try region.program_page(address, &probe);
-    result.probe_read = try region.read_word(address);
+    try self_test.region.program_page(address, &probe);
+    result.probe_read = try self_test.region.read_word(address);
     if (result.probe_read != @as(u32, @bitCast(probe[0..4].*))) return error.VerifyFailed;
     result.mark(.program, true);
 }
@@ -600,53 +584,4 @@ fn flash_error(err: hal.flash.Error) u8 {
         error.NvmError => 7,
         error.VerifyFailed => 8,
     };
-}
-
-fn write_record(bytes: *const [3 * hal.flash.page_size]u8) bool {
-    for (0..3) |page| {
-        const offset = page * hal.flash.page_size;
-        region.program_page(options.result_row + offset, bytes[offset..][0..hal.flash.page_size]) catch return false;
-    }
-    return true;
-}
-
-const red_led: hal.gpio.Pin = .{ .port = .a, .number = 17 };
-const returns_to_bootloader = microzig.config.has_board and @hasDecl(microzig.board, "reset_to_bootloader");
-
-fn blink(led: microzig.drivers.base.Digital_IO, passed: bool, time_works: bool) noreturn {
-    var blinks: u32 = 0;
-    while (true) : (blinks +|= 1) {
-        // Open the drive that holds the record, so the next image needs no button press.
-        if (returns_to_bootloader and blinks == 4) {
-            crash_report.stop();
-            microzig.board.reset_to_bootloader();
-        }
-        enter(.blink);
-        led.write(.high) catch @panic("cannot set LED");
-        blink_delay(passed, time_works);
-        led.write(.low) catch @panic("cannot clear LED");
-        blink_delay(passed, time_works);
-    }
-}
-
-/// Blinks fast for good on the reset clock, without the startup that may have hung.
-fn show_crash() noreturn {
-    var led: hal.drivers.Digital_IO = .{ .pin = red_led };
-    const io = led.digital_io();
-    io.set_direction(.output) catch {};
-    while (true) {
-        for ([_]microzig.drivers.base.Digital_IO.State{ .high, .low }) |state| {
-            io.write(state) catch {};
-            for (0..25_000) |_| asm volatile ("nop");
-        }
-    }
-}
-
-fn blink_delay(passed: bool, time_works: bool) void {
-    if (time_works) {
-        hal.time.sleep_ms(if (passed) 500 else 100);
-    } else {
-        // Keep signaling failure if the time base cannot advance.
-        for (0..hal.clocks.main_hz / 40) |_| asm volatile ("nop");
-    }
 }

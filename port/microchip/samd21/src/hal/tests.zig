@@ -7,6 +7,8 @@ test {
     _ = @import("ticks.zig");
     _ = @import("flash.zig");
     _ = @import("gpio_pad.zig");
+    _ = @import("dmac_rules.zig");
+    _ = @import("dmac_tests.zig");
 }
 
 const Fake = struct {
@@ -22,6 +24,7 @@ const Fake = struct {
     irq_priorities: [32]u8 = @splat(0),
     startup_interrupt_sources: bool = false,
     pm_sleep: u2 = 0,
+    dmac_enabled: bool = false,
     gates: [4]u32 = .{ 0x7f, 0x7f, 0x7f, 0x10000 },
     startup_pac_bits: [2]u32 = @splat(0),
     dividers: [4]u3 = @splat(0),
@@ -49,7 +52,8 @@ const Fake = struct {
         .startup_interrupt_sources = true,
         .pm_sleep = 2,
         .gates = .{ 0x11, 0x03, 0, 0xfff7f },
-        .startup_pac_bits = .{ 0x0e, 0x0c },
+        .dmac_enabled = true,
+        .startup_pac_bits = .{ 0x0e, 0x1c },
         .dividers = @splat(7),
         .nvic_enabled = true,
         .nvic_pending = true,
@@ -117,6 +121,11 @@ const Fake = struct {
         std.debug.assert(model.gates[1] == 0x7f and model.gates[2] == 0x7f);
         model.startup_pac_bits = @splat(0);
         model.record("unlock startup peripherals");
+    }
+    pub fn disable_dmac(model: *Fake) void {
+        std.debug.assert(model.gates[2] == 0x7f and model.startup_pac_bits[1] == 0);
+        model.dmac_enabled = false;
+        model.record("disable DMAC");
     }
     pub fn reset_pm_sleep(model: *Fake) void {
         model.pm_sleep = 0;
@@ -216,7 +225,7 @@ const Fake = struct {
     }
 };
 
-const prefix = [_][]const u8{ "mask", "stop tick", "clear tick", "clear system pending", "reset SCR", "disable NVIC", "clear NVIC", "reset priorities", "vectors", "unlock PM", "ahb mask", "apba mask", "apbb mask", "apbc mask", "unlock startup peripherals", "nvm_ready", "reset PM sleep", "disable startup IRQ sources", "read RWS" };
+const prefix = [_][]const u8{ "mask", "stop tick", "clear tick", "clear system pending", "reset SCR", "disable NVIC", "clear NVIC", "reset priorities", "vectors", "unlock PM", "ahb mask", "apba mask", "apbb mask", "apbc mask", "unlock startup peripherals", "disable DMAC", "dmac_disabled", "nvm_ready", "reset PM sleep", "disable startup IRQ sources", "read RWS" };
 const handoff = [_][]const u8{ "handoff_before", "DFLL demand", "handoff_after" };
 const reset_gclk = [_][]const u8{ "main OSC8M", "handoff_sync", "GCLK reset", "gclk_reset" };
 const reset_dividers = [_][]const u8{ "cpu /1", "cpu_ready", "apba /1", "apbb /1", "apbc /1", "apb_ready" };
@@ -255,6 +264,7 @@ test "inherited startup clears exceptions and keeps the higher flash setting unt
 
 test "each fatal wait halts startup at that wait in reset and inherited states" {
     const cases: []const struct { startup.Wait, startup.Error } = &.{
+        .{ .dmac_disabled, error.DmacDisableTimeout },
         .{ .nvm_ready, error.NvmReadyTimeout },
         .{ .apb_ready, error.BusDividerTimeout },
         .{ .cpu_ready, error.BusDividerTimeout },
@@ -300,7 +310,7 @@ test "a CPU divider changes without waiting for unchanged APB dividers" {
 test "handoff restores inherited CPU, clock access and dividers" {
     var model = Fake.inherited;
     try startup.run(&model, .{}, true);
-    try std.testing.expect(!model.pendsv_pending and !model.startup_interrupt_sources);
+    try std.testing.expect(!model.pendsv_pending and !model.startup_interrupt_sources and !model.dmac_enabled);
     try std.testing.expectEqual(0, model.scr);
     try std.testing.expectEqual([2]u32{ 0, 0 }, model.exception_priorities);
     try std.testing.expectEqual(@as([32]u8, @splat(0)), model.irq_priorities);

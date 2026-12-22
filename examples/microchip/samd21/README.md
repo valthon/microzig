@@ -7,6 +7,7 @@
 | `blinky` toggles PA17 using HAL time | yes | yes |
 | `buttons` shows both buttons and the slide switch on the red LED | yes | no |
 | `startup_self_test` checks startup, clocks, time and flash | yes | yes |
+| `dma_self_test` checks the DMA channels | yes | yes |
 
 File names start with the target, such as `circuit_playground_express-blinky.uf2`.
 
@@ -29,12 +30,30 @@ An image can open the drive itself with `microzig.board.reset_to_bootloader()`.
 The chip target uses the whole flash, so loading it replaces a bootloader. Connect an
 active-high LED through a resistor to PA17 and load the `.elf` file with a debug probe.
 
+## Self-tests
+
+The self-tests need no wiring. Each one writes its [record](#flash-result) to the last row of
+the flash, then blinks slowly on success and quickly on failure. On the Circuit Playground
+Express it blinks four times and then resets into the bootloader, which opens the drive that
+holds the result.
+
+The watchdog runs during each test. If a step hangs, the watchdog resets the chip after about 16
+seconds, and a panic resets it at once. The next start stores where it happened (see
+[Hang record](#hang-record)) and then opens the drive, or on a bare chip blinks fast for good.
+The tests clock the watchdog from generator 5 and lock both, so that it also covers `hal.init`. The
+lock lasts until the next power-up (DS40001882L §15.6.3.4), so disconnect the power before you run
+an image that uses either. If the watchdog does not start, for example because the user row sets it
+to always on, the test does not run and stores a hang record that says so.
+
+All of them use the same row, so read one test's record before you load the next.
+The first four bytes name the test:
+
+- `ST21`: startup
+- `DM21`: DMA
+
 ## Startup self-test
 
-`startup_self_test` blinks slowly on success and quickly on failure. If timekeeping
-fails, the failure blink uses a software loop. On the Circuit Playground Express it
-blinks four times and then resets into the bootloader, which opens the drive that
-holds the result.
+If timekeeping fails, the failure blink uses a software loop.
 
 The test runs on its target's clock: USB recovery mode on the board, where no SOF
 arrives, and the open-loop DFLL on the bare chip. `-Dself-test-clock=osc8m`,
@@ -76,14 +95,6 @@ the channel connects to that one after `disconnect`. The record keeps CLKCTRL as
 call. It does not show that the clock reaches a peripheral. The RTC and TC4/TC5 comparisons do that for
 their channels.
 
-The watchdog runs during the test. If a step hangs, the watchdog resets the chip after about 16
-seconds, and a panic resets it at once. The next start stores where it happened (see
-"Hang record") and then opens the drive, or on a bare chip blinks fast for good. The test clocks the
-watchdog from generator 5 and locks both, so that it also covers `hal.init`. The lock lasts until
-the next power-up (DS40001882L §15.6.3.4), so disconnect the power before you run an image
-that uses either. If the watchdog does not start, for example because the user row sets it to always
-on, the test does not run and stores a hang record that says so.
-
 The test does not show that OSC8M stops when nothing requests it. It checks that
 startup sets ONDEMAND and that OSC8M starts for a consumer. The record keeps
 PCLKSR from before the first request: a clear OSC8MRDY bit there means OSC8M was
@@ -116,11 +127,26 @@ external wiring or a peripheral-specific test. Flash timing and operation at
 voltage and temperature limits require controlled supply, instrumentation
 and temperature. Multi-part serial uniqueness requires multiple devices.
 
+## DMA self-test
+
+`dma_self_test` claims all channels and copies between buffers in RAM with every channel and
+every beat size, by software trigger, once with `poll` and once with the interrupt. It checks each
+beat after its own trigger and the memory on both sides of the buffer. It then stops transfers before
+the first beat, between two triggers and in the middle of a block, and checks that the first
+destination stays as it was while the same channel runs further transfers.
+
+Its last part writes to an address without memory. After such a bus error the DMAC completes one transfer
+without copying anything, which the driver has to absorb. The next copies on the same channel and on another one
+must be right, and so must one that was under way on another channel. If the DMAC loses a transfer before anybody
+has seen the error, that transfer must not end as `done`.
+
+SERCOM3 supplies triggers in SPI mode. It has no pins, so nothing on the board sees a signal.
+
 ## Flash result
 
 The self-test linker reserves row **0x0003FF00–0x0003FFFF**. Each run erases
-this row, programs a probe page at 0x0003FFC0, then writes the result to the
-first three pages. A write failure blinks failure even if the row cannot hold a
+this row and writes its record to the first three pages. `startup_self_test` first programs
+a probe page at 0x0003FFC0. A write failure blinks failure even if the row cannot hold a
 valid result.
 
 On the Circuit Playground Express, read the row through the bootloader:
@@ -133,8 +159,12 @@ On the Circuit Playground Express, read the row through the bootloader:
 
 On a bare chip, read the row with the debug probe.
 
-Decode the first 192 bytes at 0x0003FF00 as little-endian 32-bit words.
-Offsets below are in bytes from the row start.
+Decode the first 192 bytes at 0x0003FF00 as little-endian 32-bit words. Offsets are in bytes
+from the row start. Every record has its magic, version, pass mask and fail mask in the first four words
+and a CRC-32/ISO-HDLC of the bytes before it in the last one, at 0xBC. A checksum mismatch
+indicates an incomplete or corrupt record.
+
+### Startup record
 
 | Offset | Field |
 | --- | --- |
@@ -199,12 +229,46 @@ Calibration bits 0–5 hold DFLL COARSE, 6–10 USB TRANSN, 11–15 USB TRANSP,
 
 Flash error codes are 0 on success, 1 for bounds, 2 for alignment, 3 for a
 non-erased page, 4 for timeout, 5 for a programming command error, 6 for a
-lock error, 7 for an NVM error and 8 for read-back mismatch. A checksum
-mismatch indicates an incomplete or corrupt record.
+lock error, 7 for an NVM error and 8 for read-back mismatch.
 
 Clock channel steps are 0 on success, 1 for the generators, 2 for the first `connect`, 3 for the same call
 again, 4 for the `connect` to the other generator that must give `ChannelInUse`, 5 for `disconnect`, 6 for
 the `connect` to the other generator after it and 7 for the last `disconnect`.
+
+### DMA record
+
+| Offset | Field |
+| --- | --- |
+| 0x00 | Magic bytes `44 4D 32 31` (`DM21`) |
+| 0x04 | Version, currently 1 |
+| 0x08–0x0C | Pass and fail bitmasks |
+| 0x10 | Nominal CPU frequency in Hz |
+| 0x14–0x1C | Channels whose copy failed, for beats of 1, 2 and 4 bytes. Bits 0–11 are the runs with `poll`, bits 16–27 those with the interrupt |
+| 0x20–0x2C | Outcome codes, below: stop before the first beat, between triggers, in a block, then a bus error and a copy on the same channel |
+| 0x30 | Beats moved when the transfer in the block test was stopped |
+| 0x34 | Result of the access to an address without memory: 0 none, 1 done, 2 bus error |
+| 0x38–0x3C | Shortest and longest time in CPU cycles from a software trigger until the CPU sees the new word |
+| 0x40 | CPU cycles of the same measurement with nothing to wait for |
+| 0x44–0x48 | Beats moved between buffers by a request that stays active, and the CPU cycles until the end or until the test gave up |
+| 0x4C–0x54 | Outcome codes: a bus error and a copy on another channel, a bus error during a transfer on another channel, and a transfer that ends before the error is handled |
+| 0x58–0xB8 | Zero |
+| 0xBC | CRC-32 |
+
+| Bit | Check |
+| --- | --- |
+| 0 | Twelve channels, then `NoChannel` |
+| 1 | Copies with every channel and beat size |
+| 2 | Stop before the first beat |
+| 3 | Stop between two triggers |
+| 4 | Stop in the middle of a block |
+| 5 | An address without memory gives `bus_error`, and no other transfer is lost without a report |
+| 6 | A request that is already active starts the transfer |
+| 7 | A software trigger is served within 64 CPU cycles, less those of the measurement |
+
+Outcome codes are 0 on success, 1 not run, 2 the first transfer went wrong, 3 the stop
+timed out, 4 the next transfer on the channel went wrong and 5 the first destination changed
+after the stop. The beats at 0x44 are 256 if the controller takes an active
+request again after each beat; the test does not judge this value.
 
 ### Hang record
 
@@ -213,9 +277,10 @@ After a hang or a panic, or if the watchdog did not start, the row holds this 64
 | Offset | Field |
 | --- | --- |
 | 0x00 | Magic bytes `48 47 32 31` (`HG21`) |
-| 0x04 | Version, currently 1 |
-| 0x08 | Step, in the order of `Step` in `startup_self_test.zig`, from 0 for startup |
-| 0x0C | PM.RCAUSE |
-| 0x10 | Return address of a panic, otherwise zero |
-| 0x14 | Start of the panic message, or `the watchdog does not run`, zero-filled |
+| 0x04 | Version, currently 2 |
+| 0x08 | Test: the magic bytes of the record that the test would have written |
+| 0x0C | Step, in the order of `Step` in the source file of that test, from 0 for startup |
+| 0x10 | PM.RCAUSE |
+| 0x14 | Return address of a panic, otherwise zero |
+| 0x18 | Start of the panic message, or `the watchdog does not run`, zero-filled |
 | 0x3C | CRC-32/ISO-HDLC of bytes 0x00 through 0x3B |
