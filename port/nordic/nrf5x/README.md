@@ -160,8 +160,8 @@ case erases the final 4 KiB sector at offset `0x1FF000` and leaves its test
 pattern there. Keep both locations free of application data when running
 the self-test.
 
-The existing storage cases ran on a XIAO nRF52840 Sense. The deep
-power-down recovery case was built only.
+Evidence: every storage case ran on a XIAO nRF52840 Sense, including the
+recovery from deep power-down.
 
 ## SAADC
 
