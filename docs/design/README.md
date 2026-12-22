@@ -62,6 +62,7 @@ Sections, in order (leave out a section that does not apply; never leave a headi
 | Doc | Covers |
 | --- | --- |
 | [Interrupt handling and ISR routing](interrupts.md) | core interrupt API, vector tables, singleton routing |
+| [Cortex-M main stack protection](cortex-m-stack-protection.md) | stack limit register or MPU guard, linker bounds, heap claims, second core |
 | [ESP Wi-Fi handle](esp-wifi-handle.md) | Wi-Fi ownership, lifecycle and vendor event routing |
 | [ESP USB Serial/JTAG logger](usb_serial_jtag_logger.md) | logger queue, reattach hold, and replay |
 | [ESP32-C3 deep sleep](esp32c3-sleep.md) | RTC timer and GPIO wake, boot cause, retained memory, and recovery |
