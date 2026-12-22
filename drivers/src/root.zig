@@ -236,7 +236,9 @@ pub const kv_store = @import("kv_store.zig");
 pub const DateTime = @import("base/DateTime.zig");
 
 pub const imu = struct {
+    pub const MountCheck = @import("imu/mount_check.zig").MountCheck;
     pub const Mount = @import("imu/mount.zig").Mount;
+    pub const Stillness = @import("imu/stillness.zig").Stillness;
     pub const TimeSync = @import("imu/time_sync.zig").TimeSync;
     pub const ChipClock = @import("imu/time_sync.zig").ChipClock;
 };
@@ -260,6 +262,8 @@ test {
     _ = base.IMU;
     _ = imu.Mount;
     _ = imu.TimeSync;
+    _ = imu.Stillness;
+    _ = imu.MountCheck;
     _ = display.sh1106;
     _ = display.ssd1306;
     _ = display.st77xx;

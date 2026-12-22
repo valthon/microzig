@@ -38,6 +38,15 @@ pub const Mount = enum(u8) {
         .{ 3, 2, -1 }, .{ -3, 2, 1 },  .{ 3, -2, 1 },  .{ -3, -2, -1 },
     };
 
+    /// Signed chip axes pointing along board +z and +x, numbered 1..3.
+    /// The remaining axis follows from the proper-rotation constraint.
+    pub fn from_gravity(z: i8, x: i8) ?Mount {
+        for (axes, 0..) |rotation, index| {
+            if (rotation[2] == z and rotation[0] == x) return @fromBackingInt(@intCast(index));
+        }
+        return null;
+    }
+
     /// Apply first, then the second rotation. Compose axes before saturating counts.
     pub fn compose(first: Mount, then: Mount) Mount {
         const combined = then.apply(i8, axes[@backingInt(first)]);
@@ -76,6 +85,18 @@ test "Mount enumerates each proper rotation once" {
             try std.testing.expect(!std.mem.eql(i8, &Mount.axes[@backingInt(other)], &Mount.axes[index]));
     }
     try std.testing.expectEqualDeep([3]f32{ 2, -3, -4 }, Mount.nx_z_y.apply(f32, .{ -2, -4, -3 }));
+}
+
+test "from_gravity recovers all 24 mounts and rejects invalid axes" {
+    for (Mount.axes, 0..) |rotation, index| {
+        try std.testing.expectEqual(@as(Mount, @fromBackingInt(@intCast(index))), Mount.from_gravity(rotation[2], rotation[0]).?);
+    }
+    for ([_]i8{ -4, -3, -2, -1, 0, 1, 2, 3, 4 }) |z| {
+        for ([_]i8{ -4, -3, -2, -1, 0, 1, 2, 3, 4 }) |x| {
+            if (z == 0 or x == 0 or @abs(z) > 3 or @abs(x) > 3 or @abs(z) == @abs(x))
+                try std.testing.expectEqual(null, Mount.from_gravity(z, x));
+        }
+    }
 }
 
 test "Mount composition agrees with sequential rotations for all 576 pairs" {

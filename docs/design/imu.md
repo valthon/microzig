@@ -1691,8 +1691,6 @@ and the slave 0 NACK count.
 - Which other IMUs are on the bench (David is locating them); they pick phase 3's hardware.
   The XIAO ESP32S3 Sense has no IMU (camera, microphone and SD card only, per Seeed's
   [datasheet](https://files.seeedstudio.com/Bazaar/product_pdf/102010635.pdf)).
-- The IMU's mounting on the XIAO nRF52840 Sense: `imu_mount` is provisional identity
-  until the bench measures the chip axes against the board axes.
 - Whether the three timestamp registers latch together cannot be proven from
   outside over I²C. The bench probe reports torn observations as information
   only. A nonzero count proves the bytes can tear, and the double read stays
@@ -1760,5 +1758,5 @@ and the slave 0 NACK count.
   instead of the datasheet sensitivity, and its sample mode turns on gyro duty cycling
   (`LP_CONFIG.GYRO_CYCLE`). The streams use the datasheet values; the polled API is unchanged
   in phase 3.
-- Fusion as a wrapped C module (as `modules/openthread` wraps OpenThread) or a Zig port:
-  decided in phase 4.
+- Fusion as a wrapped C module or a Zig port: wrapped, see [attitude.md](attitude.md)
+  ([#213](https://github.com/valthon/microzig/issues/213)).
