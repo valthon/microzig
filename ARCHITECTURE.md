@@ -103,7 +103,8 @@ Device-independent drivers that talk to hardware through base interface abstract
   (mounting, stillness detection and time synchronization for the motion sensors), _stepper/_
   (A4988, DRV8825, ULN2003), _led/_ (WS2812), _wireless/_ (CYW43 WiFi/BT, nRF24L01),
   _io_expander/_ (PCF8574, PCA9685), _net/_ (Ethernet PHYs and frame checksums), _storage/_ (SD
-  cards), _ieee802154/_ (frames, CCM\*, keys and the sniffer).
+  cards), _audio/_ (sample queue for interrupt-driven outputs), _ieee802154/_ (frames, CCM\*, keys
+  and the sniffer).
 
 The vtable approach lets drivers work with any HAL that implements the base interfaces. Drivers
 never import port-specific code.

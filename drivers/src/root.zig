@@ -33,6 +33,11 @@ pub const display = struct {
     pub const colors = @import("display/colors.zig");
 };
 
+pub const audio = struct {
+    pub const sample_queue = @import("audio/sample_queue.zig");
+    pub const SampleQueue = sample_queue.SampleQueue;
+};
+
 pub const input = struct {
     pub const rotary_encoder = @import("input/rotary_encoder.zig");
     pub const keyboard_matrix = @import("input/keyboard_matrix.zig");
@@ -271,6 +276,8 @@ test {
     _ = display.st77xx;
     _ = display.HD44780;
     _ = display.sharp_memory_lcd;
+
+    _ = audio.sample_queue;
 
     _ = input.keyboard_matrix;
     _ = input.debounced_button;

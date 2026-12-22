@@ -61,6 +61,10 @@ The framework (typically) supports two modes of operation:
 
 Drivers with a checkmark are already implemented, drivers without are missing:
 
+- **Audio**
+  - [x] Sample queue (`audio.SampleQueue`: 16-bit PCM from the foreground to the interrupt or DMA
+    handler that refills an output, with a fade when it runs dry)
+
 - **Input**
   - [x] Keyboard Matrix
   - [x] Rotary Encoder
