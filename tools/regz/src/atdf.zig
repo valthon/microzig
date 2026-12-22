@@ -1023,10 +1023,12 @@ fn load_interrupt(
         return err;
     };
 
-    const full_name = if (node.get_attribute("module-instance")) |module_instance|
-        try std.mem.join(db.gpa, "_", &.{ module_instance, name })
+    // A module with a single interrupt can give it the instance's own name.
+    const module_instance = node.get_attribute("module-instance") orelse name;
+    const full_name = if (std.mem.eql(u8, module_instance, name))
+        try db.gpa.dupe(u8, name)
     else
-        try db.gpa.dupe(u8, name);
+        try std.mem.join(db.gpa, "_", &.{ module_instance, name });
     defer db.gpa.free(full_name);
 
     _ = try db.create_interrupt(device_id, .{
@@ -1542,6 +1544,7 @@ test "atdf.interrupts with module-instance" {
         \\      <interrupts>
         \\        <interrupt index="1" module-instance="CRCSCAN" name="NMI"/>
         \\        <interrupt index="2" module-instance="BOD" name="VLM"/>
+        \\        <interrupt index="3" module-instance="SERCOM5" name="SERCOM5"/>
         \\      </interrupts>
         \\    </device>
         \\  </devices>
@@ -1560,6 +1563,9 @@ test "atdf.interrupts with module-instance" {
 
     const bod_vlm_id = try db.get_interrupt_by_name(device_id, "BOD_VLM") orelse return error.NoInterrupt;
     try expectEqual(@as(i32, 2), try db.get_interrupt_idx(bod_vlm_id));
+
+    const sercom5_id = try db.get_interrupt_by_name(device_id, "SERCOM5") orelse return error.NoInterrupt;
+    try expectEqual(@as(i32, 3), try db.get_interrupt_idx(sercom5_id));
 }
 
 test "atdf.interrupts with interrupt-groups" {
