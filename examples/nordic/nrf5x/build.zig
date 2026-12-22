@@ -47,6 +47,13 @@ pub fn build(b: *std.Build) void {
         .target = b.graph.host,
     }) });
     test_step.dependOn(&b.addRunArtifact(coex_checks).step);
+    for ([_][]const u8{ "change_log", "commands", "terminal" }) |name| {
+        const tests = b.addTest(.{ .root_module = b.createModule(.{
+            .root_source_file = b.path(b.fmt("src/circuit_playground_bluefruit/{s}.zig", .{name})),
+            .target = b.graph.host,
+        }) });
+        test_step.dependOn(&b.addRunArtifact(tests).step);
+    }
 
     // Keep the interface and its shared IMU types inside one test module root.
     const imu_test_sources = b.addWriteFiles();
@@ -80,6 +87,7 @@ pub fn build(b: *std.Build) void {
         .emit_object = true,
     }).step);
 
+    const circuit_playground_bluefruit = mb.ports.nrf5x.boards.adafruit.circuit_playground_bluefruit;
     const nrf52840_dongle = mb.ports.nrf5x.boards.nordic.nrf52840_dongle;
     const nrf52840_mdk = mb.ports.nrf5x.boards.nordic.nrf52840_mdk;
     const pca10040 = mb.ports.nrf5x.boards.nordic.pca10040;
@@ -123,6 +131,14 @@ pub fn build(b: *std.Build) void {
     const available_examples = [_]Example{
         .{ .target = xiao_nrf52840_sense, .name = "xiao_nrf52840_sense_attitude", .file = "src/attitude.zig" },
         .{ .target = xiao_nrf52840_sense, .name = "xiao_nrf52840_sense_imu_mount_check", .file = "src/imu_mount_check.zig" },
+
+        .{ .target = circuit_playground_bluefruit, .name = "circuit_playground_bluefruit_red_led", .file = "src/circuit_playground_bluefruit/red_led.zig" },
+        .{ .target = circuit_playground_bluefruit, .name = "circuit_playground_bluefruit_usb_cdc", .file = "src/usb_cdc.zig" },
+        .{ .target = circuit_playground_bluefruit, .name = "circuit_playground_bluefruit_controls", .file = "src/circuit_playground_bluefruit/controls.zig" },
+        .{ .target = circuit_playground_bluefruit, .name = "circuit_playground_bluefruit_analog_sensors", .file = "src/circuit_playground_bluefruit/analog_sensors.zig" },
+        .{ .target = circuit_playground_bluefruit, .name = "circuit_playground_bluefruit_microphone", .file = "src/circuit_playground_bluefruit/microphone.zig" },
+        .{ .target = circuit_playground_bluefruit, .name = "circuit_playground_bluefruit_flash_reader", .file = "src/circuit_playground_bluefruit/flash_reader.zig" },
+
         .{ .target = nrf52840_dongle, .name = "nrf52840_dongle_blinky", .file = "src/blinky.zig" },
 
         .{ .target = nrf52840_mdk, .name = "nrf52840_mdk_blinky", .file = "src/blinky.zig" },
@@ -267,6 +283,12 @@ pub fn build(b: *std.Build) void {
             .imports = &.{.{ .name = "microzig", .module = fw.core_mod }},
         });
         fw.exe.root_module.addImport("cdc_console", cdc_console);
+        if (example.target == circuit_playground_bluefruit) {
+            fw.exe.root_module.addImport("circuit_playground", b.createModule(.{
+                .root_source_file = b.path("src/circuit_playground_bluefruit/support.zig"),
+                .imports = &.{.{ .name = "microzig", .module = fw.core_mod }},
+            }));
+        }
         if (std.mem.eql(u8, example.file, "src/selftest/sense.zig")) {
             fw.exe.root_module.addImport("imu_stream", b.createModule(.{
                 .root_source_file = b.path("src/imu_stream.zig"),
