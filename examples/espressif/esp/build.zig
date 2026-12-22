@@ -1328,6 +1328,7 @@ pub fn build(b: *std.Build) void {
         .{ .name = "p4_ethernet_echo", .file = "src/p4_ethernet_echo.zig", .chips = &.{.esp32_p4} },
         .{ .name = "p4_sd_ethernet", .file = "src/p4_sd_ethernet.zig", .chips = &.{.esp32_p4} },
         .{ .name = "selftest_p4", .file = "src/selftest_p4.zig", .chips = &.{.esp32_p4} },
+        .{ .name = "s31_user_mode", .file = "src/s31_user_mode.zig", .chips = &.{.esp32_s31} },
         .{ .name = "selftest_s31", .file = "src/selftest_s31.zig", .chips = &.{.esp32_s31} },
         .{ .name = "selftest_h2", .file = "src/selftest_h2.zig", .chips = &.{.esp32_h2} },
         .{ .name = "selftest_c6_core", .file = "src/selftest_c6_core.zig", .chips = &.{.esp32_c6}, .mac_option = true },
@@ -1598,6 +1599,19 @@ pub fn build(b: *std.Build) void {
                 else
                     example.file),
             });
+            if (std.mem.eql(u8, example.name, "s31_user_mode")) {
+                const user = b.addExecutable(.{
+                    .name = "s31_user",
+                    .root_module = b.createModule(.{
+                        .root_source_file = b.path("src/s31_user/main.zig"),
+                        .target = b.resolveTargetQuery(fw.target.zig_target),
+                        .optimize = .small,
+                    }),
+                });
+                user.setLinkerScript(b.path("src/s31_user/user.ld"));
+                const image = b.addObjCopy(user.getEmittedBin(), .{ .format = .binary, .only_section = ".user" });
+                fw.exe.root_module.addAnonymousImport("user_image", .{ .root_source_file = image.getOutput() });
+            }
             if (std.mem.eql(u8, example.name, "p4_sd_card")) {
                 const fatfs = b.lazyDependency("fatfs", .{}) orelse continue;
                 const target = b.resolveTargetQuery(fw.target.zig_target);
