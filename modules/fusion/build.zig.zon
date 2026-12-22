@@ -1,0 +1,11 @@
+.{
+    .name = .fusion,
+    .version = "0.0.0",
+    .fingerprint = 0x28bee6b165e68582,
+    .paths = .{ "build.zig", "build.zig.zon", "src", "tools" },
+    .dependencies = .{
+        .upstream = .{ .url = "https://github.com/xioTechnologies/Fusion/archive/refs/tags/v1.3.4.tar.gz", .hash = "N-V-__8AAIa9FwC3G00vNPimQUw-2uJCUKAM4hm-3tyN6Tto", .lazy = true },
+        .drivers = .{ .path = "../../drivers" },
+        .foundationlibc = .{ .path = "../foundation-libc" },
+    },
+}
