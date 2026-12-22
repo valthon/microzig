@@ -92,8 +92,10 @@ cores have no protection.
   `stack_bounds.zig`.
 - MPU register layouts for the M0+, M3, M4 and M7: `mpu_test.zig`. Both run in core's `zig build
   test`.
-- Overflow faults before it reaches `.bss`: on hardware, an RP2040 (MPU) and an RP2350 (MSPLIM). The
-  M3, M4 and M7 paths, the second core, heap claims and the opt-out are untested on hardware.
+- Overflow faults before it reaches `.bss`: on hardware, an RP2040 (MPU) and an RP2350 (MSPLIM).
+- An exception frame with floating-point state faults in the guard and writes nothing below it: on
+  hardware, an nRF52840 (M4 MPU), by `selftest_fpu`.
+- The M3 and M7 paths, the second core, heap claims and the opt-out are untested on hardware.
 
 ## Open questions
 

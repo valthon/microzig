@@ -359,6 +359,13 @@ noise. The board needs only its USB connection.
 
 Evidence: ran on a XIAO nRF52840 Sense.
 
+### FPU self-test
+
+Build `xiao_nrf52840_sense_selftest_fpu` from `examples/nordic/nrf5x`. The USB CDC harness reports
+the FPU state after startup, the FPU registers of the foreground and two nested interrupt handlers,
+the anomaly 87 clear, wakes and awake cycles while sleeping, and a stack guard fault. The board
+needs only its USB connection.
+
 ## IEEE 802.15.4 on nRF52840
 
 Set `microzig_options.hal.ieee802154 = true` to install the RADIO and TIMER3
