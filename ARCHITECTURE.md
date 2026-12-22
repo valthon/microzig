@@ -99,9 +99,9 @@ Device-independent drivers that talk to hardware through base interface abstract
 - _kv_store.zig_: Power-loss-safe key-value storage on NOR flash.
 - `time` (in _root.zig_): `Absolute` (microseconds since boot), `Duration`, `Deadline`.
 - Device drivers organized by category: _display/_ (SSD1306, ST77xx, HD44780), _input/_ (debounced
-  buttons, rotary encoders, keyboard matrices), _sensor/_ (temperature, motion, magnetic), _imu/_
-  (mounting, stillness detection and time synchronization for the motion sensors), _stepper/_
-  (A4988, DRV8825, ULN2003), _led/_ (WS2812), _wireless/_ (CYW43 WiFi/BT, nRF24L01),
+  buttons, rotary encoders, keyboard matrices, touch pads), _sensor/_ (temperature, motion,
+  magnetic), _imu/_ (mounting, stillness detection and time synchronization for the motion sensors),
+  _stepper/_ (A4988, DRV8825, ULN2003), _led/_ (WS2812), _wireless/_ (CYW43 WiFi/BT, nRF24L01),
   _io_expander/_ (PCF8574, PCA9685), _net/_ (Ethernet PHYs and frame checksums), _storage/_ (SD
   cards), _audio/_ (sample queue for interrupt-driven outputs), _ieee802154/_ (frames, CCM\*, keys
   and the sniffer).

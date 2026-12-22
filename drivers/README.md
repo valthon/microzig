@@ -70,6 +70,7 @@ Drivers with a checkmark are already implemented, drivers without are missing:
   - [x] Rotary Encoder
   - [x] Debounced Button
   - Touch
+    - [x] Capacitive touch pad (`input.TouchPad`): turns raw readings of any scale into presses and releases, with a baseline that follows drift
     - [ ] [XPT2046](https://github.com/ZigEmbeddedGroup/microzig/issues/247)
 
 - **Sensors**
