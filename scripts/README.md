@@ -27,6 +27,11 @@ The command fails for identical commits, failed builds, missing or differing
 images, or an empty comparison. When adding a radio example, add its
 installed filename pattern and the reason for its exclusion to the script.
 
+## ci
+
+`select_ports.py BASE HEAD` prints the ports the Ports workflow builds for a change, worked out
+from the build files. `test_select_ports.py` is its test; the workflow runs it first.
+
 ## design_docs
 
 `touched_docs.py BASE MERGED` lists the `docs/design/` docs whose `Covers:` paths a PR touches;
