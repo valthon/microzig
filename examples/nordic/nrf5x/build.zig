@@ -111,6 +111,8 @@ pub fn build(b: *std.Build) void {
     }
 
     const available_examples = [_]Example{
+        .{ .target = xiao_nrf52840_sense, .name = "xiao_nrf52840_sense_attitude", .file = "src/attitude.zig" },
+        .{ .target = xiao_nrf52840_sense, .name = "xiao_nrf52840_sense_imu_mount_check", .file = "src/imu_mount_check.zig" },
         .{ .target = nrf52840_dongle, .name = "nrf52840_dongle_blinky", .file = "src/blinky.zig" },
 
         .{ .target = nrf52840_mdk, .name = "nrf52840_mdk_blinky", .file = "src/blinky.zig" },
@@ -208,6 +210,12 @@ pub fn build(b: *std.Build) void {
             const options = b.addOptions();
             options.addOption(bool, "ble", enhanced_selftest_ble);
             fw.exe.root_module.addOptions("enhanced_options", options);
+        }
+        if (std.mem.eql(u8, example.file, "src/attitude.zig")) {
+            const fusion = b.dependencyLazy("fusion", .{ .target = fw.exe.root_module.resolved_target.?, .optimize = fw_optimize }) catch return;
+            const fusion_module = fusion.module("fusion");
+            fusion_module.addImport("drivers", fw.core_mod.import_table.get("drivers").?);
+            fw.exe.root_module.addImport("fusion", fusion_module);
         }
         if (example.thread) {
             const openthread = b.dependencyLazy("openthread", .{
