@@ -2,8 +2,10 @@ const microzig = @import("microzig");
 const hal = microzig.hal;
 
 // The self-test reaches the files it shares with the examples through this one.
+pub const accel = @import("accel.zig");
 pub const light_steps = @import("light_steps.zig");
 pub const pixels = @import("pixels.zig");
+pub const stream_stats = @import("stream_stats.zig");
 
 pub const adc_full_scale = 4096;
 

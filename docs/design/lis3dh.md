@@ -370,7 +370,8 @@ covers the capability contract. `MPU stream interface instantiation`,
 "The board" in this document is an Adafruit Circuit Playground Bluefruit with the chip on a 400 kHz
 bus and INT1 wired.
 
-Through the driver, with the board lying still:
+Through the driver, with the board lying still, by the `accel_` checks of
+`examples/nordic/nrf5x/src/selftest/circuit_playground.zig`:
 
 - identity, the self-test within the limits of DS Table 4, and one g at rest;
 - streams without a loss at 100 Hz in batches of one, at 400 Hz in batches of 16 and at 1.344 kHz;

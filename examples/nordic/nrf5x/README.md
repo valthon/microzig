@@ -28,6 +28,7 @@ the port. If your terminal does not set DTR, press a key.
 | `analog_sensors` | Report light and thermistor counts and temperature in millidegrees Celsius over CDC |
 | `microphone` | Report PDM RMS and peak dBFS for consecutive DMA buffers over CDC |
 | `flash_reader` | Send `read` over CDC to identify the flash, enable quad mode and read the first 16 bytes through `QspiFlash`. This example is read-only |
+| `accelerometer` | Stream the accelerometer through its FIFO and report acceleration in mg, rate, losses, taps and orientation changes over CDC |
 | `neopixels` | Turn a color wheel around the ten NeoPixels at a low brightness and count the frames over CDC |
 | `selftest` | Run the checks below and repeat the report over CDC |
 
@@ -35,6 +36,12 @@ The `controls` example samples its inputs every millisecond from a timer
 interrupt, so a slow USB host delays reports without affecting the sampling. If
 more changes are waiting than it can hold, it discards the oldest and counts
 them in `missed_changes`.
+
+The `accelerometer` example samples at 400 Hz and reports the mean of each
+interval. Axes are those of the chip. `rate` is measured against the board's own
+clock. Tap the board or turn another side up to see an event. The NeoPixels flash
+at each tap, also without a terminal. The example services the sensor while the
+host is slow or absent, so `gaps`, `lost` and `unknown_losses` stay at zero.
 
 If a peripheral fails to start, the examples repeat the error over CDC.
 
@@ -52,6 +59,19 @@ test needs no sound: it expects the microphone's own noise in the rising-edge
 stereo slot and none in the other, and reports the swing of both. It first waits
 for the offset after the start to fade, which `pdm_startup` shows. The LED test
 checks GPIO levels. Receiving the report exercises USB CDC.
+
+Keep the board still for the accelerometer checks, in any position. They run the
+chip's own self-test, compare the mean acceleration with gravity, and stream at
+three rates without losing a frame. One check leaves the FIFO alone until it
+overflows and expects the loss to be reported and the stream to recover.
+`accel_resting_face` reports whether the side that faces up gives an orientation
+event at each start, and fails only if an event names another side. For
+`accel_tap` and `accel_fall` the chip's self-test moves the output four times:
+each time must give one tap, or at least one fall, next to the wake-ups that it
+causes. `accel_ringing` moves it three times in quick succession, which must give
+one tap. `accel_fall` uses a threshold above one g and needs the board flat,
+component side up: `longest` is the longest fall in frames, and below 4 the check
+only shows that no fall was reported.
 
 The NeoPixels flash during the test, and the light sensor watches them.
 `neopixels_light` passes when each flash raises the light count and the count

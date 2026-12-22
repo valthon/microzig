@@ -54,7 +54,7 @@ pub fn build(b: *std.Build) void {
         }) });
         test_step.dependOn(&b.addRunArtifact(tests).step);
     }
-    for ([_][]const u8{ "change_log", "color_wheel", "commands", "light_steps", "terminal" }) |name| {
+    for ([_][]const u8{ "change_log", "color_wheel", "commands", "light_steps", "stream_stats", "terminal" }) |name| {
         const tests = b.addTest(.{ .root_module = b.createModule(.{
             .root_source_file = b.path(b.fmt("src/circuit_playground_bluefruit/{s}.zig", .{name})),
             .target = b.graph.host,
@@ -145,6 +145,7 @@ pub fn build(b: *std.Build) void {
         .{ .target = circuit_playground_bluefruit, .name = "circuit_playground_bluefruit_analog_sensors", .file = "src/circuit_playground_bluefruit/analog_sensors.zig" },
         .{ .target = circuit_playground_bluefruit, .name = "circuit_playground_bluefruit_microphone", .file = "src/circuit_playground_bluefruit/microphone.zig" },
         .{ .target = circuit_playground_bluefruit, .name = "circuit_playground_bluefruit_flash_reader", .file = "src/circuit_playground_bluefruit/flash_reader.zig" },
+        .{ .target = circuit_playground_bluefruit, .name = "circuit_playground_bluefruit_accelerometer", .file = "src/circuit_playground_bluefruit/accelerometer.zig" },
         .{ .target = circuit_playground_bluefruit, .name = "circuit_playground_bluefruit_neopixels", .file = "src/circuit_playground_bluefruit/neopixels.zig" },
         .{ .target = circuit_playground_bluefruit, .name = "circuit_playground_bluefruit_selftest", .file = "src/selftest/circuit_playground.zig" },
 
