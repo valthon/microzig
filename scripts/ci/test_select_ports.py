@@ -40,7 +40,7 @@ class SelectPorts(unittest.TestCase):
             "tools/uf2/build.zig",
             ".tool-versions",
             ".github/workflows/ports.yml",
-            ".github/actions/fetch-deps/fetch-deps.sh",
+            ".github/actions/fetch-deps/action.yml",
         ):
             self.assertSelects(path, port_names())
 

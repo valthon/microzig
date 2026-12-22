@@ -1,0 +1,61 @@
+name: Dependencies
+
+# Downloads the external Zig packages into the Actions cache, so that no build
+# waits for, or fails on, a package host.
+#
+# The Ports workflow calls this before it builds. A pull request can read the
+# caches of its own runs and of main, so this also runs on main when a package
+# changes, and between the weekly Ports runs, because GitHub deletes a cache
+# that nothing has read for 7 days.
+
+on:
+  workflow_call:
+    inputs:
+      dirs:
+        description: Package directories, space-separated. Every port when empty.
+        type: string
+        default: ''
+    outputs:
+      key:
+        description: The Actions cache key that holds the packages.
+        value: ${{ jobs.fetch.outputs.key }}
+  push:
+    branches: [main]
+    paths: ['**/build.zig.zon', 'scripts/ci/**', '.github/actions/**', '.github/workflows/dependencies.yml']
+  schedule:
+    - cron: '17 6 * * 3'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  fetch:
+    name: Fetch packages
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    outputs:
+      key: ${{ steps.packages.outputs.key }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+      - name: Setup Zig
+        uses: valthon/setup-zig@7177c1e0cada39a7894cd55e94cc04043027119d # v2.2.1-node24
+        with:
+          use-cache: false
+      - name: Fetch packages
+        id: packages
+        uses: ./.github/actions/fetch-deps
+        with:
+          dirs: ${{ inputs.dirs }}
+          save: true
+      # A failed save is only a warning. Fail here, not in the builds, so that
+      # "Re-run failed jobs" fetches the packages again.
+      - name: Check that the packages are in the cache
+        uses: actions/cache/restore@v6
+        with:
+          path: .zig-cache/p
+          key: ${{ steps.packages.outputs.key }}
+          enableCrossOsArchive: true
+          lookup-only: true
+          fail-on-cache-miss: true

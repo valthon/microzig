@@ -41,14 +41,24 @@ jobs:
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: |
           python3 scripts/ci/test_select_ports.py
+          python3 scripts/ci/test_fetch_packages.py
           if [[ "$EVENT" == pull_request ]]; then
             python3 scripts/ci/select_ports.py "$BASE_SHA" "$HEAD_SHA" | tee -a "$GITHUB_OUTPUT"
           else
             python3 scripts/ci/select_ports.py --all | tee -a "$GITHUB_OUTPUT"
           fi
 
-  unit-test:
+  # Every download happens here, before a build starts.
+  dependencies:
     needs: changes
+    if: needs.changes.outputs.ports != '[]'
+    name: Dependencies
+    uses: ./.github/workflows/dependencies.yml
+    with:
+      dirs: ${{ needs.changes.outputs.dirs }}
+
+  unit-test:
+    needs: [changes, dependencies]
     if: needs.changes.outputs.ports != '[]'
     name: "Unit Test"
     runs-on: ${{ matrix.os }}
@@ -60,11 +70,17 @@ jobs:
       uses: actions/checkout@v7
     - name: Setup Zig
       uses: valthon/setup-zig@7177c1e0cada39a7894cd55e94cc04043027119d # v2.2.1-node24
-
-    - name: Fetch dependencies
-      uses: ./.github/actions/fetch-deps
       with:
-        dirs: ${{ needs.changes.outputs.dirs }}
+        # These jobs exceed its size limit, so it only ever saved an empty cache.
+        use-cache: false
+
+    - name: Restore packages
+      uses: actions/cache/restore@v6
+      with:
+        path: .zig-cache/p
+        key: ${{ needs.dependencies.outputs.key }}
+        enableCrossOsArchive: true
+        fail-on-cache-miss: true
 
     - name: espressif/esp
       if: contains(fromJSON(needs.changes.outputs.ports), 'espressif/esp')
@@ -152,7 +168,7 @@ jobs:
       working-directory: port/wch/ch32h
 
   build:
-    needs: changes
+    needs: [changes, dependencies]
     if: needs.changes.outputs.ports != '[]'
     name: "Build"
     runs-on: ${{ matrix.os }}
@@ -164,11 +180,17 @@ jobs:
       uses: actions/checkout@v7
     - name: Setup Zig
       uses: valthon/setup-zig@7177c1e0cada39a7894cd55e94cc04043027119d # v2.2.1-node24
-
-    - name: Fetch dependencies
-      uses: ./.github/actions/fetch-deps
       with:
-        dirs: ${{ needs.changes.outputs.dirs }}
+        # These jobs exceed its size limit, so it only ever saved an empty cache.
+        use-cache: false
+
+    - name: Restore packages
+      uses: actions/cache/restore@v6
+      with:
+        path: .zig-cache/p
+        key: ${{ needs.dependencies.outputs.key }}
+        enableCrossOsArchive: true
+        fail-on-cache-miss: true
 
     - name: espressif/esp
       if: contains(fromJSON(needs.changes.outputs.ports), 'espressif/esp')
