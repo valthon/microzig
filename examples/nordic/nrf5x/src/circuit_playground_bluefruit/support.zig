@@ -10,6 +10,8 @@ pub const stopwatch = @import("stopwatch.zig");
 pub const stream_stats = @import("stream_stats.zig");
 pub const tone_detector = @import("tone_detector.zig");
 pub const tones = @import("tones.zig");
+pub const touch_pads = @import("touch_pads.zig");
+pub const touch_stats = @import("touch_stats.zig");
 
 pub const adc_full_scale = 4096;
 

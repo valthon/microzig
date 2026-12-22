@@ -1,5 +1,6 @@
-//! Circuit Playground Bluefruit self-test. Cover the light sensor only after
-//! the test, and put the slide switch in its open position before resetting.
+//! Circuit Playground Bluefruit self-test. Before resetting, put the slide switch
+//! in its open position and lay the board down in a quiet room, with the light
+//! sensor uncovered and nothing on the touch pads. Leave it alone until the report.
 const std = @import("std");
 const microzig = @import("microzig");
 const board = microzig.board;
@@ -13,6 +14,8 @@ const stopwatch = common.stopwatch;
 const speaker_output = common.speaker_output;
 const tone_detector = common.tone_detector;
 const tones = common.tones;
+const touch_pads = common.touch_pads;
+const TouchStats = common.touch_stats.TouchStats;
 const StreamStats = common.stream_stats.StreamStats;
 const blank_sector = @import("blank_sector.zig");
 const harness = @import("harness.zig");
@@ -53,6 +56,7 @@ pub fn main() void {
     accelerometer() catch |err| harness.check(suite, "accel", false, "{s}", .{@errorName(err)});
     neopixels() catch |err| harness.check(suite, "neopixels", false, "{s}", .{@errorName(err)});
     play_and_listen() catch |err| harness.check(suite, "speaker", false, "{s}", .{@errorName(err)});
+    touch() catch |err| harness.check(suite, "touch", false, "{s}", .{@errorName(err)});
     run_flash() catch |err| harness.check(suite, "flash", false, "{s}", .{@errorName(err)});
     harness.finish(suite);
 }
@@ -895,6 +899,42 @@ fn read_accelerometer(imu: IMU) !IMU.Frame {
             error.NotReady => if (expires.is_reached_by(hal.time.get_time_since_boot())) return err else continue,
             else => return err,
         };
+    }
+}
+
+/// Read the pads while nothing touches them. This shows that each one charges and
+/// discharges, and steadily. It can't show that a finger is noticed. A pad that
+/// fails is not read again; the others go on.
+fn touch() !void {
+    const sensor: touch_pads.Sensor = try .init();
+    var stats: [touch_pads.pads.len]TouchStats = @splat(.{});
+    var detectors: [touch_pads.pads.len]microzig.drivers.input.TouchPad = undefined;
+    var presses: [touch_pads.pads.len]u32 = @splat(0);
+    var failures: [touch_pads.pads.len]?anyerror = @splat(null);
+    for (&detectors) |*detector| detector.* = try .init(touch_pads.thresholds);
+    for (0..3 * touch_pads.thresholds.learn) |_| {
+        for (touch_pads.pads, &stats, &detectors, &presses, &failures) |pad, *pad_stats, *detector, *count, *failure| {
+            if (failure.* != null) continue;
+            const reading = touch_pads.read(sensor, pad.pin) catch |err| {
+                failure.* = err;
+                continue;
+            };
+            pad_stats.add(reading.ticks, reading.saturated);
+            count.* += @intFromBool(detector.update(reading.ticks) == .pressed);
+        }
+        hal.time.sleep_ms(5);
+    }
+    const limit = touch_pads.thresholds.release_threshold;
+    for (touch_pads.pads, stats, presses, failures) |pad, pad_stats, count, failure| {
+        if (failure) |err| {
+            harness.check(suite, "touch_read", false, "{s} {s} readings={d}", .{ pad.name, @errorName(err), pad_stats.readings });
+            continue;
+        }
+        harness.check(suite, "touch_untouched", pad_stats.is_steady(limit) and count == 0, "pad={s} mean={d} lowest={d} highest={d} spread={d} spread_limit={d} saturated={d} presses={d} readings={d}", .{
+            pad.name,           pad_stats.mean(), pad_stats.lowest,    pad_stats.highest,
+            pad_stats.spread(), limit,            pad_stats.saturated, count,
+            pad_stats.readings,
+        });
     }
 }
 

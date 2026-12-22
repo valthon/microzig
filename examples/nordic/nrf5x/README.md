@@ -31,6 +31,7 @@ the port. If your terminal does not set DTR, press a key.
 | `accelerometer` | Stream the accelerometer through its FIFO and report acceleration in mg, rate, losses, taps and orientation changes over CDC |
 | `neopixels` | Turn a color wheel around the ten NeoPixels at a low brightness and count the frames over CDC |
 | `speaker` | Play a tune through the speaker when a terminal opens the port and after each key |
+| `touch` | Report the raw counts of the touch pads A1 to A6 and TX, and each press and release, over CDC |
 | `selftest` | Run the checks below and repeat the report over CDC |
 
 The `controls` example samples its inputs every millisecond from a timer
@@ -48,6 +49,15 @@ The `speaker` example toggles the speaker pin at the frequency of each note, whi
 is loud and clear. Nothing filters the input of the amplifier, so sampled sound,
 which needs a PWM carrier, comes with a hiss, also during silence. The amplifier
 is on only while the tune plays.
+
+The `touch` example learns each pad's baseline when it starts, so keep your
+hands off the pads then. A reading is the discharge time of a pad in ticks of
+62.5 ns, eight measurements added up. The thresholds in `touch_pads.zig` fit a
+fingertip on this board. A pad that cannot be measured shows the error instead
+of a reading, and the others go on.
+`PadLow` is a pad that the internal pull-up of about 13 kΩ cannot hold high, far
+less than its 1 MΩ to ground. `EdgeMissed` is a pad that fell without the chip's
+edge detector noticing, so its discharge time is unknown.
 
 If a peripheral fails to start, the examples repeat the error over CDC.
 
@@ -96,6 +106,11 @@ Its reference is the same crystal, so it finds gaps, not an inaccurate crystal.
 `speaker_resync` holds the audio interrupt back for more than two buffers. The
 driver must count one resynchronization, and the rest of the first tone and then
 the second one must still be heard. A short stutter there is expected.
+
+Nothing may touch the pads during `touch_untouched`, which includes a hand near
+them. It passes when every pad discharges in time and its readings vary by less
+than the release threshold. It does not show that a finger is noticed. A pad that
+cannot be measured fails as `touch_read` with the pad's name and the error.
 
 The external-flash check never erases or programs a sector that holds data. It
 looks for a 4 KiB sector that already reads entirely FFh, starting at the end of
