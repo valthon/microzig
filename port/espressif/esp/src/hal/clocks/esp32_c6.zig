@@ -57,26 +57,12 @@ pub const Config = struct {
     cpu_clk_freq: u32,
     apb_clk_freq: u32,
 
-    /// Initializes a clock config for this cpu frequency.
+    /// Initializes a clock config for an exact whole-MHz CPU frequency.
     pub fn init(cpu_clk_freq: u32) clocks.Error!Config {
-        const cpu_clk_source: CPU_ClockSource = if (cpu_clk_freq <= xtal_clk_freq and cpu_clk_freq != 0) blk: {
-            const quotient = xtal_clk_freq / cpu_clk_freq;
-            if (quotient > 32) return error.InvalidCpuClockFrequency;
-            const div: u10 = @intCast(quotient);
-            const real_freq: u32 = (xtal_clk_freq + div / 2) / div;
-
-            if (real_freq != cpu_clk_freq) {
+        const cpu_clk_source: CPU_ClockSource = if (cpu_clk_freq <= xtal_clk_freq) blk: {
+            if (cpu_clk_freq == 0 or cpu_clk_freq % 1_000_000 != 0 or xtal_clk_freq % cpu_clk_freq != 0)
                 return error.InvalidCpuClockFrequency;
-            }
-
-            // The cpu and ahb low speed dividers only accept powers of two.
-            if (!std.math.isPowerOfTwo(div)) {
-                return error.InvalidCpuClockFrequency;
-            }
-
-            break :blk .{
-                .xtal_clk = div,
-            };
+            break :blk .{ .xtal_clk = @intCast(xtal_clk_freq / cpu_clk_freq) };
         } else if (cpu_clk_freq == 80_000_000) .{
             .pll_clk = .{ .cpu_freq = .@"80mhz" },
         } else if (cpu_clk_freq == 120_000_000) .{
@@ -92,17 +78,25 @@ pub const Config = struct {
 
     /// Initializes a clock config for this cpu frequency at comptime. Triggers a compilation error
     /// if the frequency is invalid.
-    pub fn init_comptime(cpu_clk_freq: u32) Config {
+    pub fn init_comptime(comptime cpu_clk_freq: u32) Config {
         return init(cpu_clk_freq) catch {
             @compileError(std.fmt.comptimePrint("Invalid cpu clock frequency: {}", .{cpu_clk_freq}));
         };
     }
 
-    /// Initializes a clock config from a cpu clock source.
-    pub fn init_from_cpu_clock_source(cpu_clk_source: CPU_ClockSource) Config {
+    /// Initializes a clock config from a source and validates its divider.
+    pub fn init_from_cpu_clock_source(cpu_clk_source: CPU_ClockSource) clocks.Error!Config {
         const cpu_clk_freq: u32 = switch (cpu_clk_source) {
             .pll_clk => |pll_clk| pll_clk.cpu_freq.freq(),
-            .xtal_clk => |div| xtal_clk_freq / div,
+            .xtal_clk => |div| blk: {
+                // The ROM delay calibration stores an integer count of CPU ticks per microsecond.
+                // ESP-IDF v6.1.1 rtc_clk_cpu_freq_mhz_to_config also takes whole MHz.
+                if (div == 0 or xtal_clk_freq % (@as(u32, div) * 1_000_000) != 0)
+                    return error.InvalidCpuClockFrequency;
+                // C6 TRM v1.2 Table 8.2-2 lists power-of-two LS dividers.
+                if (!std.math.isPowerOfTwo(div)) return error.InvalidCpuClockFrequency;
+                break :blk xtal_clk_freq / div;
+            },
         };
 
         const apb_clk_freq: u32 = switch (cpu_clk_source) {
@@ -119,6 +113,10 @@ pub const Config = struct {
 
     /// Applies this clock config.
     pub fn apply(config: Config) void {
+        const valid = init_from_cpu_clock_source(config.cpu_clk_source) catch |err| @panic(@errorName(err));
+        if (config.cpu_clk_freq != valid.cpu_clk_freq or config.apb_clk_freq != valid.apb_clk_freq)
+            @panic("Clock frequencies do not match the CPU clock source");
+
         const cs = microzig.interrupt.enter_critical_section();
         defer cs.leave();
 

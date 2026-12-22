@@ -432,8 +432,7 @@ pub fn stop() Error!void {
     // calibrated Q13.19 period and round strictly up to whole microseconds.
     const window_q19 = 2 * shared.sleep_request_cycles * @as(u64, sleep_periods.fast);
     const window_us = (window_q19 >> 19) + 1;
-    // The ROM uses truncated HP ticks/us (e.g. 1 at 1.25 MHz). Doubling
-    // covers this rounding for every supported HP clock (at least 1 MHz).
+    // Keep the existing factor-of-two margin for LP bus timing.
     microzig.hal.rom.functions.ets_delay_us(@intCast(2 * window_us));
     // An LP request that sampled the old mask could have overwritten the
     // first clear. Requests that observe stop_submitted write a zero mask.

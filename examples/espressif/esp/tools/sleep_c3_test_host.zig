@@ -16,7 +16,10 @@ pub var log: [512]Access = undefined;
 pub var len: usize = 0;
 var values: [0x100000 / 4]u32 = undefined;
 pub var reset_reason: u32 = 0;
-pub var rom_cpu_ticks_per_us: u32 = 40;
+// Default registers select undivided XTAL. A distinct ROM rate detects
+// rollback that recomputes the nominal 40 MHz instead of restoring the caller.
+pub const initial_rom_cpu_ticks_per_us: u32 = 41;
+pub var rom_cpu_ticks_per_us: u32 = initial_rom_cpu_ticks_per_us;
 pub var sleep_status: u32 = 0;
 pub var reject_on_final_read = false;
 pub var expire_after_strobe = false;
@@ -56,7 +59,7 @@ pub fn reset_with_raw(pending: u32) void {
     @memset(&values, 0);
     len = 0;
     reset_reason = 0;
-    rom_cpu_ticks_per_us = 40;
+    rom_cpu_ticks_per_us = initial_rom_cpu_ticks_per_us;
     sleep_status = 0;
     reject_on_final_read = false;
     expire_after_strobe = false;

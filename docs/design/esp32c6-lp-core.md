@@ -159,8 +159,9 @@ with this sequence during the delay. HP finishes and fences its initial writes b
 waiting. Budget 16 clocks per instruction for the pipeline and LP bus, and use twice
 the retained TIMG0-measured RC_FAST period to allow for clock drift and
 calibration rounding. The wait bound is `floor(5 × 16 × 2 × period_q19 / 2^19) + 1`
-microseconds. HP passes twice that value to the ROM delay to cover truncation of HP
-CPU ticks per microsecond on fractional-MHz clock settings. The TRM describes the bus
+microseconds. HP passes twice that value to the ROM delay as margin for LP bus timing.
+C6 clock configs use whole MHz, so the ROM stores the exact HP ticks per microsecond.
+The TRM describes the bus
 and clocks without specifying a worst-case load, store or fence latency. The concurrent
 PMU-request bench case must validate the timing budget by witnessing an old mask
 restored before the final write and checking that it stays clear afterward.

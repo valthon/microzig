@@ -2291,15 +2291,19 @@ shows the 40 MHz crystal and LED connected from 3V3 through R25/D4 to GPIO15 (ac
 The Super Mini ESP32-C6 has no board target: use the bare-chip C6 targets; there is no Super
 Mini ESP32-C6 pin map or LED assumption in this package.
 
+C3 and C6 CPU clock configurations require whole MHz so the ROM delay rate is exact.
+The slowest supported XTAL CPU clocks are 1 MHz on C3 and 5 MHz on C6.
+The frequency and source constructors return `InvalidCpuClockFrequency` for unsupported rates.
+
 Build the no-wiring core self-test from `examples/espressif/esp` with
 `zig build -Doptimize=ReleaseSmall -Dexample=selftest_c6_core`. It builds in all three C6 boot modes.
 It checks the 16 MHz systimer against the HP CPU cycle counter, measures the CPU frequency after
-each of the 81 ordered transitions between the nine supported frequencies (1.25 MHz to 160 MHz)
+each of the 49 ordered transitions between the seven supported frequencies (5 MHz to 160 MHz)
 with 1% tolerance, exercises GPIO0's output/input path and systimer LOAD_HI,
 and checks the efuse MAC. With `-Dexpected_mac=aa:bb:cc:dd:ee:ff` (the board's MAC, e.g.
 `98:88:e0:7e:fc:74` for the Super Mini ESP32-C6) the MAC must match, so another board fails that case.
 Without the option the MAC is reported as `SKIP` and excluded from both pass
-and fail counts (84 checks instead of 85). Octets must be two hex digits; signs
+and fail counts (52 checks instead of 53). Octets must be two hex digits; signs
 are rejected. Clock measurements are relative to the common crystal; they do not establish its
 absolute accuracy. It runs once, waits 1500 ms, then repeats saved `SELFTEST c6_core` results and a
 `DONE pass=... fail=...` line every second through USB-serial-JTAG.

@@ -3,7 +3,8 @@
 const std = @import("std");
 pub const chip = @import("chip");
 pub const mmio = @import("mmio");
-const pmu = @import("pmu");
+const c6 = @import("hal");
+const pmu = c6.pmu;
 const reference = pmu.idf_reference;
 
 fn check_word(r: pmu.Row, name: []const u8, mask: u32, value: u32) !void {
@@ -76,4 +77,19 @@ test "XTAL-off rejects XTAL LP_FAST; wake sources retain LP domains" {
             }
         }
     }
+}
+
+pub const hal = struct {
+    pub const clocks = struct {
+        pub const Error = error{InvalidCpuClockFrequency};
+    };
+};
+
+test "C6 clock config rejects fractional MHz" {
+    const Config = @import("hal").clocks.Config;
+    try std.testing.expectError(error.InvalidCpuClockFrequency, Config.init(1_250_000));
+    try std.testing.expectError(error.InvalidCpuClockFrequency, Config.init(2_500_000));
+    for ([_]u10{ 0, 5, 16, 32, 256 }) |div|
+        try std.testing.expectError(error.InvalidCpuClockFrequency, Config.init_from_cpu_clock_source(.{ .xtal_clk = div }));
+    try std.testing.expectEqual(@as(u32, 5_000_000), (try Config.init_from_cpu_clock_source(.{ .xtal_clk = 8 })).cpu_clk_freq);
 }
