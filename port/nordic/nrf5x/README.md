@@ -51,6 +51,13 @@ The board's shared QSPI configuration uses the slower limit of the two
 parts for each supported operation. The microphone edge follows its datasheet
 and the board schematic.
 
+Hardware evidence: the self-test in `examples/nordic/nrf5x` passed on a Circuit
+Playground Bluefruit. It covers the level of the red LED's pin, the light sensor
+and thermistor with the peripheral supply on and off, the microphone, and
+identity, quad enable, program and erase of a W25Q16JV. The buttons and the
+switch were read only at rest. The GD25Q16C and the radios have not run on this
+board.
+
 ## Bluetooth LE on nRF52840
 
 In the build, derive the firmware target with the Nordic port's `with_ble` and set
