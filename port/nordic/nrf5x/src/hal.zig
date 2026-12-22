@@ -39,6 +39,7 @@ pub const time = if (microzig.options.hal.ble) struct {
     pub const sleep_us = time_impl.sleep_us;
 } else time_impl;
 pub const timer = @import("hal/timer.zig");
+pub const touch = @import("hal/touch.zig");
 pub const uart = @import("hal/uart.zig");
 pub const usbd = @import("hal/usbd.zig");
 pub const wdt = @import("hal/wdt.zig");

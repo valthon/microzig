@@ -59,7 +59,9 @@ gives each one a single owner. What the HAL and the radios take first depends on
   `.timer0`, `Rtc` has no `.rtc1`, the clock, TEMP, RNG and NVMC-write functions are compile errors,
   and a PPI operation on a reserved channel resets the chip, because a channel number is only known
   at run time. Nothing stops an application from touching TIMER3 in an image with the 802.15.4
-  driver, or channels 17–19 and TEMP in an 802.15.4-only image. The mechanisms and reasons are in
+  driver, or channels 17–19 and TEMP in an 802.15.4-only image. A driver that gets its resources at
+  compile time can refuse them there: `ppi.zig:Channel.is_reserved` knows the channels of every
+  image, and `touch.zig:Sensor` checks them and TIMER3. The mechanisms and reasons are in
   [nrf-ble.md](nrf-ble.md#resource-ownership).
 - **`rtc.zig` never offers RTC0,** which is the time base without BLE. PPI channels 28–31 depend on
   its compare 0, so they are of no use to an application.
@@ -90,9 +92,12 @@ gives each one a single owner. What the HAL and the radios take first depends on
   v1.11 §6.30).
 - **GPIOTE allows one channel per pin** (PS v1.11 §6.10.3). Configuring a second one returns
   `PinInUse`; the check and the configuration are one critical section.
+- **A pin goes to GPIOTE event mode as an input,** not while it is driven. On a board, a pin that
+  was still driven could fall early and without an event ([capacitive
+  touch](nrf52840-pwm-audio-touch.md#touch)).
 - **An errata workaround names its anomaly number in the code.** Some are left to the caller, in the
-  function's comment: TIMER's extra current after STOP (78), double triggers from fast GPIOTE edges
-  (155), and register access while a routed RTC compare is pending (179).
+  function's comment: TIMER's extra current after STOP (78, `Timer.shutdown`), double triggers from
+  fast GPIOTE edges (155), and register access while a routed RTC compare is pending (179).
 
 ## Design tables
 
@@ -160,7 +165,8 @@ mode. An error before the comparator is turned off changes nothing.
 ## Evidence
 
 - Reserved PPI channels: "ppi: public Channel operations reset for 17-31 in a BLE image" and "ppi:
-  public Group.set_channels resets for masks touching 17-31" in `ppi.zig`. The missing enum values
+  public Group.set_channels resets for masks touching 17-31" in `ppi.zig`, and for `is_reserved`
+  "ppi: the channels reserved in each kind of image". The missing enum values
   and compile errors: `examples/nordic/nrf5x/src/compile_error/ble_ownership.zig`.
 - ECB retries and DMA release: the two "ECB …" tests in `ecb.zig`.
 - Hardware, on a XIAO nRF52840 Sense with no wiring: `selftest/timing.zig` (TIMER, RTC compare,

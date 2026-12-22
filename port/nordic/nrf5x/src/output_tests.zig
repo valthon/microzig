@@ -2,5 +2,6 @@
 //! import hal.zig.
 test {
     _ = @import("hal/pwm_audio_test.zig");
+    _ = @import("hal/touch_test.zig");
     _ = @import("hal/ws2812_test.zig");
 }

@@ -380,6 +380,42 @@ Evidence: host tests of the words and their timing. On a Circuit Playground Blue
 board's light sensor saw its ten LEDs, driven as `.ws2812b`, light up, and a color wheel looks
 right on them. The other parts have not run.
 
+## Capacitive touch
+
+`hal.touch.Sensor` measures bare touch pads on nRF52840 pins, each with a resistor of about
+1 MΩ to ground. It charges the pad, holds it high with the internal pull-up until everything is set
+up, and times the discharge with a TIMER, a PPI channel and a GPIOTE channel, so interrupts do not
+disturb the count. One sensor serves any number of pads,
+one after the other. Choose resources that nothing else uses, and with a radio enabled see
+its reservations. `drivers.input.TouchPad` turns the counts into presses and releases:
+
+```zig
+const Sensor = hal.touch.Sensor(.{
+    .timer = .timer2,
+    .ppi = @fromBackingInt(0),
+    .gpiote = @fromBackingInt(0),
+});
+
+const sensor: Sensor = try .init();
+var pad: microzig.drivers.input.TouchPad = try .init(.{ .press_threshold = 1500, .release_threshold = 750 });
+while (true) {
+    var sum: u32 = 0;
+    for (0..8) |_| sum += (try sensor.measure(pin, hal.touch.default_timeout)).ticks;
+    if (pad.update(sum) == .pressed) toggle_led();
+}
+```
+
+The thresholds depend on the pad, so measure it with and without a finger. `measure` waits
+for the discharge and leaves the pad driven low, or an input while something holds it high.
+A pad that is still high at the timeout is `saturated`. `error.PadLow` means a pad with far too
+little resistance to ground: the internal pull-up of about 13 kΩ cannot hold it high. `error.EdgeMissed`
+means that the pad fell but the chip detected no edge. Both concern that pad only, and the others
+can still be measured.
+
+Evidence: host tests against a model of the peripherals. On a Circuit Playground Bluefruit, all
+seven pads gave steady counts with nothing touching them, and a fingertip raised each count more
+than tenfold on USB power. Touch on battery power has not been tried.
+
 ## PDM
 
 The nRF52840 PDM HAL supports the hardware clock frequencies and decimation

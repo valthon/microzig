@@ -82,6 +82,11 @@ pub const Pin = enum(u6) {
         return @as(u32, 1) << pin.index();
     }
 
+    /// The pin's configuration, for a change that has to be a single write.
+    pub fn config_register(pin: Pin) *volatile @typeInfo(@FieldType(Regs, "PIN_CNF")).array.child {
+        return &pin.get_regs().PIN_CNF[pin.index()];
+    }
+
     pub fn set_pull(pin: Pin, pull: Pull) void {
         const regs = pin.get_regs();
         regs.PIN_CNF[pin.index()].modify(.{ .PULL = pull });

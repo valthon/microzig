@@ -28,9 +28,14 @@ pub const Timer = if (ble_enabled) enum(u3) {
     pub const apply = Operations.apply;
     pub const start = Operations.start;
     pub const stop = Operations.stop;
+    pub const stop_endpoint = Operations.stop_endpoint;
+    pub const shutdown = Operations.shutdown;
+    pub const quiesce = Operations.quiesce;
     pub const clear = Operations.clear;
     pub const count = Operations.count;
     pub const capture = Operations.capture;
+    pub const capture_endpoint = Operations.capture_endpoint;
+    pub const captured = Operations.captured;
     pub const set_compare = Operations.set_compare;
     pub const compare_endpoint = Operations.compare_endpoint;
     pub const compare_pending = Operations.compare_pending;
@@ -48,9 +53,14 @@ pub const Timer = if (ble_enabled) enum(u3) {
     pub const apply = Operations.apply;
     pub const start = Operations.start;
     pub const stop = Operations.stop;
+    pub const stop_endpoint = Operations.stop_endpoint;
+    pub const shutdown = Operations.shutdown;
+    pub const quiesce = Operations.quiesce;
     pub const clear = Operations.clear;
     pub const count = Operations.count;
     pub const capture = Operations.capture;
+    pub const capture_endpoint = Operations.capture_endpoint;
+    pub const captured = Operations.captured;
     pub const set_compare = Operations.set_compare;
     pub const compare_endpoint = Operations.compare_endpoint;
     pub const compare_pending = Operations.compare_pending;
@@ -114,9 +124,29 @@ const Operations = struct {
     }
 
     /// On affected nRF52840 silicon (anomaly 78), STOP alone leaves excess
-    /// current. For low-power shutdown, trigger the TIMER's TASKS_SHUTDOWN.
+    /// current. For low-power shutdown, call `shutdown` afterwards.
     fn stop(timer: Timer) void {
         regs(timer).TASKS_STOP.write_raw(1);
+    }
+
+    /// The task that stops the timer, for PPI.
+    fn stop_endpoint(timer: Timer) *volatile @FieldType(Regs, "TASKS_STOP") {
+        return &regs(timer).TASKS_STOP;
+    }
+
+    /// Remove the current that a stopped timer keeps drawing (nRF52840 anomaly 78).
+    fn shutdown(timer: Timer) void {
+        regs(timer).TASKS_SHUTDOWN.write_raw(1);
+    }
+
+    /// Stop the timer and drop every shortcut and interrupt that an earlier user left enabled.
+    fn quiesce(timer: Timer) void {
+        const r = regs(timer);
+        r.TASKS_STOP.write_raw(1);
+        r.SHORTS.write(.{});
+        r.INTENCLR.write_raw(0xffff_ffff);
+        // PS v1.11 §6.1.8, Interrupt clearing.
+        _ = r.INTENCLR.raw;
     }
 
     fn clear(timer: Timer) void {
@@ -133,6 +163,16 @@ const Operations = struct {
         const r = regs(timer);
         r.TASKS_CAPTURE[i].write_raw(1);
         return r.CC[i].read().CC;
+    }
+
+    /// The task that copies the counter to the channel's register, for PPI.
+    fn capture_endpoint(comptime timer: Timer, comptime channel: u3) *volatile @typeInfo(@FieldType(Regs, "TASKS_CAPTURE")).array.child {
+        return &regs(timer).TASKS_CAPTURE[comptime channel_index(timer, channel)];
+    }
+
+    /// The channel's register as it is, without a new capture.
+    fn captured(comptime timer: Timer, comptime channel: u3) u32 {
+        return regs(timer).CC[comptime channel_index(timer, channel)].read().CC;
     }
 
     /// Hardware uses the low bits selected by BITMODE.
