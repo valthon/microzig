@@ -19,6 +19,8 @@ test {
     _ = @import("spi_tests.zig");
     _ = @import("uart.zig");
     _ = @import("uart_tests.zig");
+    _ = @import("ws2812.zig");
+    _ = @import("ws2812_tests.zig");
 }
 
 const Fake = struct {

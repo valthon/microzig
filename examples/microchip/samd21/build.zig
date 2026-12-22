@@ -38,6 +38,8 @@ pub fn build(b: *std.Build) void {
         .{ .target = board, .name = "circuit_playground_express-spi_self_test", .file = "src/spi_self_test.zig", .self_test = true },
         .{ .target = board, .name = "circuit_playground_express-i2c_self_test", .file = "src/i2c_self_test.zig", .self_test = true },
         .{ .target = board, .name = "circuit_playground_express-uart_self_test", .file = "src/uart_self_test.zig", .self_test = true },
+        .{ .target = board, .name = "circuit_playground_express-neopixels", .file = "src/neopixels.zig" },
+        .{ .target = board, .name = "circuit_playground_express-neopixel_self_test", .file = "src/neopixel_self_test.zig", .self_test = true, .needs_48_mhz = true },
     };
 
     for (available_examples) |example| {
@@ -45,6 +47,7 @@ pub fn build(b: *std.Build) void {
         if (maybe_example) |selected_example|
             if (!std.mem.containsAtLeast(u8, example.name, 1, selected_example))
                 continue;
+        if (example.needs_48_mhz and self_test_clock == .osc8m) continue;
 
         // `add_firmware` basically works like addExecutable, but takes a
         // `microzig.Target` for target instead of a `std.zig.CrossTarget`.
@@ -91,4 +94,5 @@ const Example = struct {
     name: []const u8,
     file: []const u8,
     self_test: bool = false,
+    needs_48_mhz: bool = false,
 };

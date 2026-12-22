@@ -11,6 +11,8 @@
 | `spi_self_test` checks the SPI driver with the board's flash chip | yes | no |
 | `i2c_self_test` checks the I2C driver with the board's accelerometer | yes | no |
 | `uart_self_test` checks the UART driver on pads A2, A5 and A7 | yes | no |
+| `neopixels` turns a rainbow around the ten NeoPixels | yes | no |
+| `neopixel_self_test` checks the NeoPixel driver and the time sharing of its SERCOM | yes | no |
 
 File names start with the target, such as `circuit_playground_express-blinky.uf2`.
 
@@ -56,6 +58,7 @@ The first four bytes name the test:
 - `SP21`: SPI
 - `IC21`: I2C
 - `UA21`: UART
+- `NP21`: NeoPixels
 
 ## Startup self-test
 
@@ -187,6 +190,26 @@ It loses bytes on purpose: once it masks interrupts, so that the receiver fills 
 read. Both must report an overrun, keep the first bytes, and work again after it. Framing and parity errors need
 another sender and are tested on the host only. The transmitter and the receiver run on the same clock, so the test says
 nothing about the error of that clock.
+
+## NeoPixel self-test
+
+`neopixel_self_test` reads the data pin of the NeoPixels back while the driver sends. Nothing may be
+connected to pads A4 and A5, which share a SERCOM with the LEDs.
+
+- With interrupts masked, the CPU samples the pin for a whole frame. From the samples the test reads every bit
+  back, compares it with the colors, checks the length of each pulse and its distance to the next, and takes the
+  average bit times. The last sample shows the level of the SERCOM's output after a frame.
+- With interrupts on, the driver takes the pin back at the end of the frame, while the CPU goes on with its
+  samples. They must show exactly one pulse for each bit, and low level after the last one. They have two
+  gaps: while the CPU runs the driver's own code to attach and to detach the pin, nobody samples it.
+- `init` of an I2C bus on the pads must report the missing pull-ups, also during a frame, whose end it waits for.
+- An SPI bus on the pads takes turns with the frames. Its output is looped back through its own pad, A5, and must
+  bring the right bytes, and the frames must keep their bits.
+- A UART on A5, looped back the same way, holds the SERCOM until its `deinit`. A frame gets `Busy` meanwhile and
+  does not disturb the bytes on their way.
+
+At the end the LEDs show red, green, blue and white in turn, dimly. Look at them once: the test can't tell
+what the LEDs make of the signal. It needs a 48 MHz clock, so `-Dself-test-clock=osc8m` leaves it out.
 
 ## Flash result
 
@@ -432,6 +455,50 @@ not run.
 
 Results are 0 for none, 1 `NotConnected`, 2 `Timeout`, 3 `DmaFailed`, 4 `Busy`, 5 `NoChannel`, 6 `IoError`, 7
 another error, and 255 not run.
+
+### NeoPixel record
+
+| Offset | Field |
+| --- | --- |
+| 0x00 | Magic bytes `4E 50 32 31` (`NP21`) |
+| 0x04 | Version, currently 1 |
+| 0x08–0x0C | Pass and fail bitmasks |
+| 0x10 | Nominal CPU frequency in Hz |
+| 0x14–0x18 | CPU cycles of the samples of the first frame, and their number |
+| 0x1C–0x24 | Average high time of a 0 and of a 1, and time of a bit, in 1/16 of a CPU cycle. Nominally 256, 512 and 1024 |
+| 0x28–0x2C | Pulses and wrong bits of the first frame that failed, else of the first frame |
+| 0x30 | Level of the output after a frame, while the pin still belongs to the SERCOM. 255 if not measured |
+| 0x34–0x38 | Fewest and most samples from one pulse to the next, over all frames |
+| 0x3C | Correct frames whose end the driver's handler saw in time |
+| 0x40–0x44 | Results, below, of `init` of the I2C bus and of the SPI bus |
+| 0x48 | Result of an SPI transfer during a frame |
+| 0x4C–0x50 | Correct SPI transfers and correct frames, among 32 of each in turn |
+| 0x54–0x58 | Results of `init` of the I2C bus and of the UART during a frame |
+| 0x5C | Result of a `write` while the UART holds the SERCOM |
+| 0x60 | CPU cycles of the `init` of the I2C bus during a frame |
+| 0x64–0x68 | CPU cycles of an SPI transfer of 8 bytes, after a frame and after another transfer |
+| 0x6C–0x70 | CPU cycles of a `write` without a wait, after an SPI transfer and after another frame |
+| 0x74 | CPU cycles from the end of `flush` to that of the next `write` |
+| 0x78 | First error where none is expected |
+| 0x7C–0xB8 | Zero |
+| 0xBC | CRC-32 |
+
+The two values at 0x64, and those at 0x6C, differ by the time to configure the SERCOM for the other driver.
+
+| Bit | Check |
+| --- | --- |
+| 0 | The pin is low after `init` |
+| 1 | All bits of frames with different colors, each pulse 3 to 6 or 8 to 11 samples long and 17 to 21 after the one before |
+| 2 | High times within 10 % and the time of a bit within 2 % of the nominal value |
+| 3 | One pulse for each bit and no other, when the driver ends the frame in time |
+| 4 | `NoPullUp` from the I2C bus on the open pads |
+| 5 | SPI transfers and frames in turn, `Busy` and a wait during a frame, and the latch time between two frames |
+| 6 | `Busy` from `write` while a UART holds the SERCOM, right bytes there, and a correct frame after it |
+| 7 | `write` and `flush` with interrupts masked |
+| 8 | `deinit` during a frame waits for its end, leaves the pin low, and the driver starts again |
+
+Results are 0 for none, 1 `Busy`, 2 `DmaFailed`, 3 `Timeout`, 4 `TooManyLeds`, 5 `NoChannel`, 6 `NoPullUp`, 7
+`BusStuck`, 8 `Overrun`, 9 `NotConnected`, 10 another error, and 255 not run.
 
 ### Hang record
 

@@ -9,6 +9,7 @@ const benches = .{
     @import("spi_tests.zig").Bench,
     @import("i2c_tests.zig").Bench,
     @import("uart_tests.zig").Bench,
+    @import("ws2812_tests.zig").Bench,
 };
 
 fn keeps_claim(comptime Bench: type) bool {

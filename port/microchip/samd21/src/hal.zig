@@ -11,6 +11,7 @@ pub const sercom = @import("hal/sercom.zig");
 pub const i2c = @import("hal/i2c.zig");
 pub const spi = @import("hal/spi.zig");
 pub const uart = @import("hal/uart.zig");
+pub const ws2812 = @import("hal/ws2812.zig");
 pub const drivers = @import("hal/drivers.zig");
 
 pub const HAL_Options = struct {
