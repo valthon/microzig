@@ -4,11 +4,13 @@ const std = @import("std");
 const microzig = @import("microzig");
 const params = @import("sdio_params.zig");
 const hal = microzig.hal;
+const clock_driver = @import("clocks.zig");
 const sd = microzig.drivers.base.SD_Host;
-const dma = hal.dma;
+const dma = @import("dma.zig");
 
 const sdio = microzig.chip.peripherals.SDIO;
 const rcc = microzig.chip.peripherals.RCC;
+const rcc_gate = @import("rcc_gate.zig");
 const channel = dma.Channel.Dma2Ch4; // RM §11.2, DMA2 request mapping.
 const Pin = hal.gpio.Pin;
 
@@ -77,24 +79,19 @@ pub const Host = struct {
     }
 
     pub fn enable(self: *Host, max_hz: u32) EnableError!void {
+        if (!clock_driver.is_ready()) return error.UnsupportedClock;
         if (rcc.AHBPCENR.read().SDIOEN != 0) return error.PinsInUse;
-        const hclk = hal.clocks.get_freqs().hclk;
+        if (!@import("time.zig").is_usable()) return error.UnsupportedClock;
+        const hclk = (clock_driver.try_get_freqs() orelse return error.UnsupportedClock).hclk;
         const bus_clock = try params.clock_for(hclk, @min(max_hz, 400_000));
         if (bus_clock.hz < 100_000) return error.UnsupportedClock;
         const route = try params.route_for(self.data_pins, ethmac_enabled());
 
-        // RM §11.3.3: EN identifies an enabled channel, even when TCIF is
-        // already set. Leave an enabled channel and its flags untouched.
-        const dma_clock_was_on = rcc.AHBPCENR.read().DMA2EN != 0;
-        hal.clocks.enable_peripheral_clock(.DMA2);
-        if (channel.get_regs().CFGR.read().EN != 0) {
-            if (!dma_clock_was_on) rcc.AHBPCENR.modify(.{ .DMA2EN = 0 });
-            return error.DmaChannelInUse;
-        }
+        try enable_dma_clock();
 
         if (route == .pb14_pb15 and !ethmac_enabled())
-            rcc.AHBPCENR.modify(.{ .ETHMACEN = 1 });
-        rcc.AHBPCENR.modify(.{ .SDIOEN = 1 });
+            rcc_gate.modify(.AHBPCENR, .{ .ETHMACEN = 1 });
+        rcc_gate.modify(.AHBPCENR, .{ .SDIOEN = 1 });
         for (bus_pins(route)) |pin| pin.configure_alternate_function(.push_pull, .max_50MHz);
 
         self.route = route;
@@ -111,6 +108,7 @@ pub const Host = struct {
         self.clock_hz = bus_clock.hz;
         self.timer_hz = bus_clock.timer_hz;
         sdio.CLKCR.modify(.{ .CLKEN = 1 });
+        clock_driver.note_claim();
     }
 
     pub fn disable(self: *Host) void {
@@ -124,12 +122,13 @@ pub const Host = struct {
         sdio.CLKCR.modify(.{ .CLKEN = 0 });
         sdio.POWER.write(.{ .PWRCTRL = 0 });
         for (bus_pins(route)) |pin| pin.set_input_mode(.floating);
-        rcc.AHBPCENR.modify(.{ .SDIOEN = 0 });
+        rcc_gate.modify(.AHBPCENR, .{ .SDIOEN = 0 });
         self.route = null;
     }
 
     pub fn now_us(self: *Host) u64 {
-        return self.clock.now_us();
+        _ = self;
+        return @import("time.zig").get_time_since_boot().to_us();
     }
 
     fn clock_wait_us(self: *const Host, clocks: u16) u64 {
@@ -161,7 +160,7 @@ pub const Host = struct {
 
     pub fn set_clock(self: *Host, max_hz: u32) sd.Error!void {
         try self.require_idle();
-        const hclk = hal.clocks.get_freqs().hclk;
+        const hclk = (clock_driver.try_get_freqs() orelse return error.IoError).hclk;
         const bus_clock = try params.clock_for(hclk, max_hz);
         self.clock_hz = bus_clock.hz;
         self.timer_hz = bus_clock.timer_hz;
@@ -264,9 +263,8 @@ pub const Host = struct {
         };
         const shape = try params.transfer_for(bytes.len, block_bytes, timeout_us, self.timer_hz);
         if (!self.dma_capable(bytes)) return error.IoError;
-        // Never reprogram a channel another caller enabled in violation of
-        // the reservation, even if its transfer has already completed.
-        if (channel.get_regs().CFGR.read().EN != 0) return error.IoError;
+        // The SDIO data path is idle. Claim DMA before changing its registers.
+        try arm_dma(data, shape.words, .{ .addr = @intFromPtr(&sdio.FIFO) });
 
         sdio.ICR.write(.{
             .DCRCFAILC = 1,
@@ -279,17 +277,11 @@ pub const Host = struct {
         });
         sdio.DTIMER.write(.{ .DATATIME = shape.timer });
         sdio.DLEN.write(.{ .DATALENGTH = @intCast(bytes.len) });
-        const fifo: dma.PeripheralTarget = .{ .addr = @intFromPtr(&sdio.FIFO) };
-        // Publish the SRAM buffer and SDIO configuration before arming DMA.
-        asm volatile ("fence iorw, iorw" ::: .{ .memory = true });
-        const config: dma.TransferConfig = .{ .priority = .VeryHigh };
-        switch (data) {
-            .read => |buf| channel.setup_transfer(std.mem.bytesAsSlice(u32, buf)[0..shape.words], fifo, config),
-            .write => |buf| channel.setup_transfer(fifo, std.mem.bytesAsSlice(u32, buf)[0..shape.words], config),
-        }
         self.direction = if (data == .read) .read else .write_armed;
         self.tail_until = null;
         self.data_complete = false;
+        // Order DMA and SDIO configuration before enabling requests.
+        asm volatile ("fence iorw, iorw" ::: .{ .memory = true });
         sdio.DCTRL.write(.{
             .DBLOCKSIZE = shape.block_shift,
             .DTDIR = @intFromBool(data == .read),
@@ -374,6 +366,8 @@ pub const Host = struct {
     }
 
     fn quiesce_data(self: *Host) ?sd.DataStatus.Fault {
+        const cs = microzig.interrupt.enter_critical_section();
+        defer cs.leave();
         const before = self.sample_data();
         // RM §28.6.15: clearing DTEN in host mode flushes the FIFO. It
         // does not clear the STA latches (ICR, §28.6.12).
@@ -388,3 +382,60 @@ pub const Host = struct {
         return before.fault orelse after.fault;
     }
 };
+
+fn dma_channel_in_use() bool {
+    return !channel.available();
+}
+
+fn arm_dma(data: sd.Data, words: usize, fifo: dma.PeripheralTarget) sd.Error!void {
+    const config: dma.TransferConfig = .{ .priority = .VeryHigh };
+    switch (data) {
+        .read => |buf| channel.try_setup_transfer(std.mem.bytesAsSlice(u32, buf)[0..words], fifo, config) catch return error.IoError,
+        .write => |buf| channel.try_setup_transfer(fifo, std.mem.bytesAsSlice(u32, buf)[0..words], config) catch return error.IoError,
+    }
+}
+
+test "SDIO reports busy DMA2 after hardware clears EN, before programming a transfer" {
+    const regs = channel.get_regs();
+    try channel.reserve_peripheral();
+    defer channel.release_peripheral();
+    regs.INTFR.write_raw(1 << 15); // TEIF4 can stay set while EN is clear.
+    defer regs.INTFR.write_raw(0);
+    try std.testing.expectEqual(0, regs.CFGR.read().EN);
+    try std.testing.expect(dma_channel_in_use());
+
+    const buffer: *align(4) [512]u8 = @ptrFromInt(0x2000_0000);
+    const fifo: dma.PeripheralTarget = .{ .addr = 0x4000_0000 };
+    try std.testing.expectError(error.IoError, arm_dma(.{ .read = buffer }, 128, fifo));
+    try std.testing.expectError(error.IoError, arm_dma(.{ .write = buffer }, 128, fifo));
+    try std.testing.expectEqual(0, regs.CFGR.read().EN);
+    try std.testing.expectEqual(0, regs.CNTR.read().NDT);
+    try std.testing.expectEqual(0, regs.INTFCR.raw);
+}
+
+fn enable_dma_clock() error{DmaChannelInUse}!void {
+    const cs = microzig.interrupt.enter_critical_section();
+    defer cs.leave();
+
+    // A software reservation can outlive EN (RM §11.3.3).
+    const dma_clock_was_on = rcc.AHBPCENR.read().DMA2EN != 0;
+    hal.clocks.enable_peripheral_clock(.DMA2);
+    if (dma_channel_in_use()) {
+        if (!dma_clock_was_on) rcc_gate.modify(.AHBPCENR, .{ .DMA2EN = 0 });
+        return error.DmaChannelInUse;
+    }
+}
+
+test "SDIO clock admission defers a competing interrupt until rollback is safe" {
+    const gate = &rcc.AHBPCENR;
+    gate.pending_isr = 1 << 1; // DMA2EN
+    defer gate.* = .{};
+    defer channel.get_regs().CFGR.modify(.{ .EN = 0 });
+
+    const result = enable_dma_clock();
+    gate.service_pending_isr();
+    try std.testing.expectEqual(1, gate.read().DMA2EN);
+    try result;
+    try std.testing.expectError(error.DmaChannelInUse, enable_dma_clock());
+    try std.testing.expectEqual(1, gate.read().DMA2EN);
+}

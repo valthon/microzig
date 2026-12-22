@@ -39,6 +39,9 @@ pub const TransferConfig = struct {
 };
 pub const DataSize = enum(u2) { Byte = 0, HalfWord = 1, Word = 2 };
 
+const Owner = enum { free, direct, exclusive, peripheral };
+var owners: [15]Owner = @splat(.free);
+
 pub const Channel = enum(u4) {
     Ch1 = 1,
     Ch2 = 2,
@@ -47,6 +50,7 @@ pub const Channel = enum(u4) {
     Ch5 = 5,
     Ch6 = 6,
     Ch7 = 7,
+    Ch8 = 8, // CH32V20x D8/D8W only in this HAL.
 
     Dma2Ch1 = 9,
     Dma2Ch2 = 10,
@@ -56,16 +60,55 @@ pub const Channel = enum(u4) {
     Dma2Ch6 = 14,
     Dma2Ch7 = 15,
 
-    fn number(comptime chan: Channel) u3 {
-        return @truncate(@backingInt(chan));
+    fn require_available(comptime chan: Channel) void {
+        if (comptime chan == .Ch8 and (!@hasField(@TypeOf(DMA1.*), "CFGR8") or (@import("variant").chip == .v203_d6)))
+            @compileError("DMA1 channel 8 is unavailable on this chip");
+    }
+
+    // Only access this state with interrupts masked.
+    fn owner(comptime chan: Channel) *Owner {
+        require_available(chan);
+        return &owners[@backingInt(chan) - 1];
+    }
+
+    /// The controller clock must already be enabled. For admission only;
+    /// try_setup_transfer acquires the reservation when programming DMA.
+    pub fn available(comptime chan: Channel) bool {
+        const cs = microzig.interrupt.enter_critical_section();
+        defer cs.leave();
+        return chan.owner().* == .free and chan.get_regs().CFGR.read().EN == 0;
+    }
+
+    pub fn reserve_peripheral(comptime chan: Channel) error{ Busy, ClockUnavailable }!void {
+        try chan.reserve();
+        @import("clocks.zig").note_claim();
+    }
+
+    pub fn reserve(comptime chan: Channel) error{ Busy, ClockUnavailable }!void {
+        const cs = microzig.interrupt.enter_critical_section();
+        defer cs.leave();
+        if (!@import("clocks.zig").is_ready()) return error.ClockUnavailable;
+        if (chan.owner().* != .free) return error.Busy;
+        chan.owner().* = .peripheral;
+    }
+
+    pub fn release_peripheral(comptime chan: Channel) void {
+        const cs = microzig.interrupt.enter_critical_section();
+        defer cs.leave();
+        chan.owner().* = .free;
+    }
+
+    fn number(comptime chan: Channel) u4 {
+        return if (comptime chan.is_dma2()) @backingInt(chan) - 8 else @backingInt(chan);
     }
 
     fn is_dma2(comptime chan: Channel) bool {
-        return @backingInt(chan) >= 8;
+        return @backingInt(chan) > 8;
     }
 
     /// DMA2 channels 8–11 have separate flag registers and are outside this API.
     pub inline fn get_regs(comptime chan: Channel) Regs {
+        require_available(chan);
         const controller = if (comptime chan.is_dma2()) microzig.chip.peripherals.DMA2 else DMA1;
         const chan_num = comptime chan.number();
         const cfgr_name = std.fmt.comptimePrint("CFGR{d}", .{chan_num});
@@ -83,7 +126,11 @@ pub const Channel = enum(u4) {
         };
     }
 
-    /// Setup a DMA transfer with automatic type detection. Panics if the element count exceeds 65535.
+    /// Set up a DMA transfer with automatic type detection. Panics if the
+    /// element count exceeds 65535 or ADC/timer DMA owns the channel. Use
+    /// try_setup_transfer to handle a reservation conflict. Call stop after
+    /// disabling your peripheral's requests and before sharing the channel.
+    /// Coordinate concurrent direct users of the same channel.
     /// - write: destination (can be slice, array pointer, single pointer, or PeripheralTarget)
     /// - read: source (can be slice, array pointer, single pointer, or PeripheralTarget)
     pub fn setup_transfer(
@@ -92,7 +139,16 @@ pub const Channel = enum(u4) {
         read: anytype,
         comptime config: TransferConfig,
     ) void {
-        chan.setup(write, read, null, config);
+        chan.setup(write, read, null, config, false) catch |err| @panic(@errorName(err));
+    }
+
+    pub fn try_setup_transfer(
+        comptime chan: Channel,
+        write: anytype,
+        read: anytype,
+        comptime config: TransferConfig,
+    ) error{ Busy, ClockUnavailable }!void {
+        try chan.setup(write, read, null, config, true);
     }
 
     /// Transfer count elements repeatedly to or from a single memory location.
@@ -104,6 +160,20 @@ pub const Channel = enum(u4) {
         count: u16,
         comptime config: TransferConfig,
     ) void {
+        chan.setup_fixed(write, read, count, config, false) catch |err| @panic(@errorName(err));
+    }
+
+    pub fn try_setup_fixed_transfer(
+        comptime chan: Channel,
+        write: anytype,
+        read: anytype,
+        count: u16,
+        comptime config: TransferConfig,
+    ) error{ Busy, ClockUnavailable }!void {
+        try chan.setup_fixed(write, read, count, config, true);
+    }
+
+    fn setup_fixed(comptime chan: Channel, write: anytype, read: anytype, count: u16, comptime config: TransferConfig, exclusive: bool) error{ Busy, ClockUnavailable }!void {
         const Write = @TypeOf(write);
         const Read = @TypeOf(read);
         comptime {
@@ -114,7 +184,7 @@ pub const Channel = enum(u4) {
             if (Endpoint.get_increment(Memory))
                 @compileError("fixed DMA requires a scalar memory pointer");
         }
-        chan.setup(write, read, count, config);
+        try chan.setup(write, read, count, config, exclusive);
     }
 
     fn setup(
@@ -123,7 +193,9 @@ pub const Channel = enum(u4) {
         read: anytype,
         fixed_count: ?u16,
         comptime config: TransferConfig,
-    ) void {
+        exclusive: bool,
+    ) error{ Busy, ClockUnavailable }!void {
+        if (!@import("clocks.zig").is_ready()) return error.ClockUnavailable;
         const Write = @TypeOf(write);
         const Read = @TypeOf(read);
         comptime Endpoint.validate_type(Write);
@@ -142,9 +214,20 @@ pub const Channel = enum(u4) {
 
         const regs = chan.get_regs();
 
+        const cs = microzig.interrupt.enter_critical_section();
+        defer cs.leave();
+        switch (chan.owner().*) {
+            .free => {},
+            .direct => if (exclusive) return error.Busy,
+            .exclusive, .peripheral => return error.Busy,
+        }
         // Enable the selected controller clock
         // NOTE: Maybe this should be done explicitly by the client, outside of this hal?
         hal.clocks.enable_peripheral_clock(if (chan.is_dma2()) .DMA2 else .DMA1);
+
+        if (exclusive and regs.CFGR.read().EN != 0) return error.Busy;
+        chan.owner().* = if (exclusive) .exclusive else .direct;
+        @import("clocks.zig").note_claim();
 
         // Disable channel before reconfiguration
         regs.CFGR.modify(.{ .EN = 0 });
@@ -219,13 +302,15 @@ pub const Channel = enum(u4) {
     }
 
     pub fn wait_for_finish_blocking(comptime chan: Channel) void {
+        if (!@import("clocks.zig").is_ready()) @panic("ClockUnavailable");
         while (chan.is_busy()) {
             asm volatile ("" ::: .{ .memory = true });
         }
     }
 
     /// Poll channel completion and distinguish hardware failure from idle.
-    pub fn poll_completion(comptime chan: Channel) error{DmaTransferFailed}!bool {
+    pub fn poll_completion(comptime chan: Channel) error{ DmaTransferFailed, ClockUnavailable }!bool {
+        if (!@import("clocks.zig").is_ready()) return error.ClockUnavailable;
         // CH32F/V20x_V30x_V31x RM §11.3.1 and §11.3.3: a transfer error
         // sets TEIF and clears EN.
         const idle = !chan.is_busy();
@@ -240,9 +325,10 @@ pub const Channel = enum(u4) {
     pub fn wait_for_finish_until(
         comptime chan: Channel,
         deadline: microzig.drivers.time.Deadline,
-    ) error{ Timeout, DmaTransferFailed }!void {
+    ) error{ Timeout, DmaTransferFailed, ClockUnavailable }!void {
+        if (!@import("time.zig").is_usable()) return error.ClockUnavailable;
         const Poll = struct {
-            fn ready(_: void) error{DmaTransferFailed}!bool {
+            fn ready(_: void) error{ DmaTransferFailed, ClockUnavailable }!bool {
                 return chan.poll_completion();
             }
         };
@@ -250,9 +336,13 @@ pub const Channel = enum(u4) {
     }
 
     pub fn stop(comptime chan: Channel) void {
+        const cs = microzig.interrupt.enter_critical_section();
+        defer cs.leave();
+        if (chan.owner().* == .peripheral) @panic("DMA channel is reserved by a peripheral");
         const regs = chan.get_regs();
         regs.CFGR.modify(.{ .EN = 0 });
         asm volatile ("" ::: .{ .memory = true });
+        chan.owner().* = .free;
     }
 
     /// Check if transfer is complete (for non-circular mode)
@@ -273,6 +363,9 @@ pub const Channel = enum(u4) {
 
     /// Clear the transfer complete flag (useful in circular mode to detect next cycle)
     pub fn clear_complete_flag(comptime chan: Channel) void {
+        const cs = microzig.interrupt.enter_critical_section();
+        defer cs.leave();
+        if (chan.owner().* == .peripheral) @panic("DMA channel is reserved by a peripheral");
         const regs = chan.get_regs();
         const flag_shift: u5 = (@as(u5, chan.number()) - 1) * 4;
         regs.INTFCR.write_raw(@as(u32, 0b0010) << flag_shift); // Clear only TCIF
@@ -322,8 +415,8 @@ const Endpoint = struct {
             .@"struct" => return value.addr,
             .pointer => |ptr| {
                 switch (ptr.size) {
-                    .slice => return @intFromPtr(value.ptr),
-                    .one, .many => return @intFromPtr(value),
+                    .slice => return @intCast(@intFromPtr(value.ptr)),
+                    .one, .many => return @intCast(@intFromPtr(value)),
                     else => comptime unreachable,
                 }
             },
@@ -728,4 +821,24 @@ test "peripheral status ends a stalled DMA wait without a deadline" {
         try std.testing.expectError(terminal, @import("time.zig").wait_until_ready(terminal, Fake.poll, deadline, Fake.now, null));
         try std.testing.expectEqual(2, Fake.ticks);
     }
+}
+
+test "DMA1 reservations exclude direct setup until the peripheral has released it" {
+    const channel = Channel.Ch1;
+    const source: *const u16 = @ptrFromInt(0x20000000);
+    const dest: *u16 = @ptrFromInt(0x20000002);
+    try channel.reserve_peripheral();
+    try std.testing.expectError(error.Busy, channel.try_setup_transfer(dest, source, .{}));
+    try std.testing.expectEqual(0, channel.get_regs().CFGR.read().EN);
+    channel.release_peripheral();
+
+    try channel.try_setup_transfer(dest, source, .{});
+    defer DMA1.* = .{};
+    try std.testing.expectError(error.Busy, channel.try_setup_transfer(dest, source, .{}));
+    // Ownership survives hardware clearing EN on TEIF.
+    channel.get_regs().CFGR.modify(.{ .EN = 0 });
+    try std.testing.expectError(error.Busy, channel.reserve_peripheral());
+    channel.stop();
+    try channel.reserve_peripheral();
+    channel.release_peripheral();
 }

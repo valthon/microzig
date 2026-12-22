@@ -10,6 +10,8 @@ const MicroBuild = microzig.MicroBuild(.{
 pub fn build(b: *std.Build) void {
     const optimize = b.standardOptimizeOption(.{});
     const usb_console = b.option(bool, "usb_console", "log from the YD board storage and Ethernet examples on USB instead of USART1") orelse false;
+    const ambient = b.option(i32, "adc-ambient-c", "Ambient temperature for the ADC self-test (C)") orelse 25;
+    const vdda = b.option(u16, "adc-vdda-mv", "QT Py analog supply for the ADC self-test (mV)") orelse 3300;
     const maybe_example = b.option([]const u8, "example", "only build matching examples");
 
     const data_pins = b.option(DataPins, "data_pins", "SD card D0/D1 route") orelse .auto;
@@ -48,6 +50,15 @@ pub fn build(b: *std.Build) void {
     // to span from flash (0x0) to RAM (0x20000000) = 512MB of zeros.
     const gnu_objcopy = b.findProgram(.{ .names = &.{"riscv64-unknown-elf-objcopy"} });
 
+    const qtpy = mb.ports.ch32v.boards.ch32v203.qtpy_ch32v203;
+    var flash_bench_chip = qtpy.chip;
+    const flash_bench_memory = b.allocator.dupe(microzig.MemoryRegion, qtpy.chip.memory_regions) catch @panic("out of memory");
+    // The stall benchmark is the only image that deliberately keeps code
+    // beyond R0WAIT. Leave its final 32 KiB free for destructive trials.
+    flash_bench_memory[0].length = 192 * 1024;
+    flash_bench_chip.memory_regions = flash_bench_memory;
+    const flash_bench = qtpy.derive(.{ .chip = flash_bench_chip });
+
     const available_examples = [_]Example{
         // CH32V003
         .{ .target = mb.ports.ch32v.chips.ch32v003x4, .name = "empty_ch32v003", .file = "src/empty.zig" },
@@ -74,6 +85,10 @@ pub fn build(b: *std.Build) void {
         .{ .target = mb.ports.ch32v.boards.ch32v203.suzuduino_uno_v1b, .name = "suzuduino_blinky", .file = "src/board_blinky.zig" },
         .{ .target = mb.ports.ch32v.boards.ch32v203.suzuduino_uno_v1b, .name = "suzuduino_usb_cdc", .file = "src/usb_cdc.zig" },
         .{ .target = mb.ports.ch32v.boards.ch32v203.lana_tny, .name = "lana_tny_usb_cdc", .file = "src/usb_cdc.zig" },
+        .{ .target = mb.ports.ch32v.boards.ch32v203.qtpy_ch32v203, .name = "qtpy_ch32v203_usb_cdc", .file = "src/usb_cdc.zig" },
+        .{ .target = mb.ports.ch32v.boards.ch32v203.qtpy_ch32v203, .name = "qtpy_ch32v203_selftest_adc", .file = "src/selftest_adc.zig" },
+        .{ .target = mb.ports.ch32v.boards.ch32v203.qtpy_ch32v203, .name = "qtpy_ch32v203_selftest_timer", .file = "src/selftest_timer.zig" },
+        .{ .target = mb.ports.ch32v.boards.ch32v203.qtpy_ch32v203, .name = "qtpy_ch32v203_selftest_can", .file = "src/selftest_can.zig" },
         .{ .target = mb.ports.ch32v.boards.ch32v203.lana_tny, .name = "lana_tny_dma", .file = "src/dma.zig" },
         .{ .target = mb.ports.ch32v.boards.ch32v203.lana_tny, .name = "lana_tny_ws2812", .file = "src/ws2812.zig" },
         .{ .target = mb.ports.ch32v.boards.ch32v203.lana_tny, .name = "lana_tny_uart_echo", .file = "src/uart_echo.zig" },
@@ -106,6 +121,13 @@ pub fn build(b: *std.Build) void {
             .file = "src/sd_ethernet.zig",
             .network = true,
         },
+
+        .{ .target = mb.ports.ch32v.chips.ch32v203xb, .name = "ch32v203rb_adc_timer_compile", .file = "src/adc_timer_compile.zig", .compile_only = true },
+        .{ .target = mb.ports.ch32v.chips.ch32v307xc, .name = "ch32v307_adc_timer_compile", .file = "src/adc_timer_compile.zig", .compile_only = true },
+
+        .{ .target = flash_bench, .name = "qtpy_ch32v203_selftest_flash", .file = "src/selftest_flash.zig" },
+        .{ .target = qtpy, .name = "qtpy_ch32v203_selftest_wdg", .file = "src/selftest_wdg.zig" },
+        .{ .target = qtpy, .name = "qtpy_ch32v203_selftest_rtc", .file = "src/selftest_rtc.zig" },
 
         // CH32V30x
         .{ .target = mb.ports.ch32v.chips.ch32v303xb, .name = "empty_ch32v303", .file = "src/empty.zig" },
@@ -177,6 +199,29 @@ pub fn build(b: *std.Build) void {
             fw.exe.root_module.addOptions("config", config);
         }
 
+        if (std.mem.eql(u8, example.name, "qtpy_ch32v203_selftest_adc")) {
+            const options = b.addOptions();
+            options.addOption(i32, "ambient_c", ambient);
+            options.addOption(u16, "vdda_mv", vdda);
+            fw.exe.root_module.addOptions("adc_bench", options);
+        }
+
+        // Keep the accelerometer example within the LANA TNY's 32 KiB.
+        // ReleaseSmall panic handling does not unwind.
+        if (optimize == .small and std.mem.eql(u8, example.name, "lana_tny_i2c_accel"))
+            fw.exe.root_module.unwind_tables = .none;
+
+        if (example.compile_only) {
+            b.getInstallStep().dependOn(&fw.exe.step);
+            continue;
+        }
+
+        if (example.target == flash_bench) {
+            // This bench leaves the last 32 KiB untouched by the linked
+            // image and does not unwind on panic.
+            fw.exe.root_module.unwind_tables = .none;
+        }
+
         // `install_firmware()` is the MicroZig pendant to `Build.installArtifact()`
         // and allows installing the firmware as a typical firmware file.
         //
@@ -205,4 +250,5 @@ const Example = struct {
     file: []const u8,
     network: bool = false,
     fat: bool = false,
+    compile_only: bool = false,
 };

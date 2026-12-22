@@ -195,61 +195,6 @@ pub const Interrupt = enum(u8) {
     DMA2_Channel11 = 103,
 };
 
-// https://github.com/openwch/ch32v307/blob/d4771d341779c8b9dc205b9cc1bc5d77ceeaacf3/EVT/EXAM/RCC/MCO/User/system_ch32v30x.c#L111
-pub inline fn system_init(comptime chip: anytype) void {
-    const RCC = chip.peripherals.RCC;
-
-    // RCC->CTLR |= (uint32_t)0x00000001;
-    RCC.CTLR.modify(.{ .HSION = 1 });
-    // RCC->CFGR0 &= (uint32_t)0xF0FF0000;
-    RCC.CFGR0.modify(.{
-        .SW = 0,
-        .SWS = 0,
-        .HPRE = 0,
-        .PPRE1 = 0,
-        .PPRE2 = 0,
-        .ADCPRE = 0,
-        .MCO = 0,
-    });
-    // RCC->CTLR &= (uint32_t)0xFEF6FFFF; and RCC->CTLR &= (uint32_t)0xEBFFFFFF;
-    RCC.CTLR.modify(.{ .HSEON = 0, .CSSON = 0, .PLLON = 0, .PLL2ON = 0 });
-    // RCC->CTLR &= (uint32_t)0xFFFBFFFF;
-    RCC.CTLR.modify(.{ .HSEBYP = 0 });
-    // RCC->CFGR0 &= (uint32_t)0xFF00FFFF;
-    RCC.CFGR0.modify(.{ .PLLSRC = 0, .PLLXTPRE = 0, .PLLMUL = 0, .USBPRE = 0 });
-    // RCC->INTR = 0x00FF0000;
-    RCC.INTR.write(.{
-        // Read-only ready flags.
-        .LSIRDYF = 0,
-        .LSERDYF = 0,
-        .HSIRDYF = 0,
-        .HSERDYF = 0,
-        .PLLRDYF = 0,
-        .PLL2RDYF = 0,
-        .PLL3RDYF = 0,
-        .CSSF = 0,
-        // Disable ready interrupts.
-        .LSIRDYIE = 0,
-        .LSERDYIE = 0,
-        .HSIRDYIE = 0,
-        .HSERDYIE = 0,
-        .PLLRDYIE = 0,
-        .PLL2RDYIE = 0,
-        .PLL3RDYIE = 0,
-        // Clear ready flags.
-        .LSIRDYC = 1,
-        .LSERDYC = 1,
-        .HSIRDYC = 1,
-        .HSERDYC = 1,
-        .PLLRDYC = 1,
-        .PLL2RDYC = 1,
-        .PLL3RDYC = 1,
-        .CSSC = 1,
-    });
-    // RCC->CFGR2 = 0x00000000;
-    RCC.CFGR2.raw = 0;
-}
-
 /// Wait for interrupt. Clears WFITOWFE so the wfi instruction behaves as
 /// a true wait-for-interrupt.
 pub inline fn wfi(comptime chip: anytype) void {

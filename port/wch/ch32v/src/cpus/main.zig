@@ -145,10 +145,10 @@ pub const interrupt = struct {
         const num = irq_num >> 5;
         const pos = irq_num & 0x1F;
         switch (num) {
-            0 => PFIC.IPRR1.raw |= @as(u32, 1) << pos,
-            1 => PFIC.IPRR2.raw |= @as(u32, 1) << pos,
-            2 => PFIC.IPRR3.raw |= @as(u32, 1) << pos,
-            3 => PFIC.IPRR4.raw |= @as(u32, 1) << pos,
+            0 => PFIC.IPRR1.write_raw(@as(u32, 1) << pos),
+            1 => PFIC.IPRR2.write_raw(@as(u32, 1) << pos),
+            2 => PFIC.IPRR3.write_raw(@as(u32, 1) << pos),
+            3 => PFIC.IPRR4.write_raw(@as(u32, 1) << pos),
             else => @compileError("Invalid interrupt number!"),
         }
     }
@@ -211,23 +211,30 @@ pub fn unhandled() callconv(riscv_calling_convention) void {
 
 // Startup
 
+const standard_startup = switch (cpu_name) {
+    .@"qingkev4-rv32imac", .@"qingkev4-rv32imacf" => true,
+    else => false,
+};
+
 pub const startup_logic = struct {
     extern fn microzig_main() noreturn;
 
     pub fn _start() callconv(.naked) void {
-        asm volatile (
-            \\
-            // Set global pointer.
-            \\.option push
-            \\.option norelax
-            \\la gp, __global_pointer$
-            \\.option pop
-            \\
-            // Set stack pointer.
-            \\mv sp, %[eos]
+        // Mask inherited global IRQ service before touching startup memory.
+        const mask = if (standard_startup) "csrci mstatus, 8\n" else "";
+        asm volatile (mask ++
+                \\
+                // Set global pointer.
+                \\.option push
+                \\.option norelax
+                \\la gp, __global_pointer$
+                \\.option pop
+                \\
+                // Set stack pointer.
+                \\mv sp, %[eos]
 
-            // Initialize the system.
-            \\j _system_init
+                // Initialize the system.
+                \\j _system_init
             :
             : [eos] "r" (microzig.utilities.end_of_stack),
         );
@@ -271,13 +278,18 @@ pub const startup_logic = struct {
         // To change execution to User mode set mpp to 0x0 and execute mret.
         // Enable machine-level interrupts (mie) and set floating-point status (fs) if applicable.
         csr.mstatus.write(.{
-            .mie = 1,
+            .mie = @intFromBool(!standard_startup),
             .mpie = 1,
             .fs = if (cpu_name == .@"qingkev4-rv32imacf") .dirty else .off,
             .mpp = 0x3,
         });
 
-        cpu_impl.system_init(microzig.chip);
+        if (standard_startup) {
+            microzig.hal.clocks.cpu_startup();
+            csr.mstatus.set(.{ .mie = 1 });
+        } else {
+            cpu_impl.system_init(microzig.chip);
+        }
 
         // Load the address of the `microzig_main` function into the `mepc` register
         // and transfer control to it using the `mret` instruction.

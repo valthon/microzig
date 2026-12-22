@@ -25,6 +25,8 @@ pub const Error = drivers.I2C_Device.Error || error{
     ArbitrationLost,
     TransferTooLong,
     DmaTransferFailed,
+    DmaBusy,
+    ClockUnavailable,
     /// STOP recovery failed. Reapply the I2C configuration after the bus is idle.
     RecoveryRequired,
     BusError,
@@ -90,6 +92,7 @@ pub const Setup = struct {
 
     /// Apply settings: configure I2C pins and peripheral.
     pub fn apply(comptime self: Setup, comptime config: Config) void {
+        if (!hal.clocks.is_ready() or hal.clocks.try_get_freqs() == null) @panic("ClockUnavailable");
         self.scl_pin.configure_alternate_function(.open_drain, .max_50MHz);
         self.sda_pin.configure_alternate_function(.open_drain, .max_50MHz);
         self.instance.apply(config, self.remap);
@@ -126,6 +129,12 @@ pub const I2C = enum(u1) {
 
     /// Initializes the I2C HW block per the Config provided
     pub fn apply(comptime i2c: I2C, comptime config: Config, comptime remap: Remap) void {
+        i2c.try_apply(config, remap) catch |err| @panic(@errorName(err));
+    }
+
+    pub fn try_apply(comptime i2c: I2C, comptime config: Config, comptime remap: Remap) error{ClockUnavailable}!void {
+        if (!hal.clocks.is_ready()) return error.ClockUnavailable;
+        const rcc_clocks = hal.clocks.try_get_freqs() orelse return error.ClockUnavailable;
         const regs = i2c.get_regs();
 
         // Compile-time DMA validation
@@ -160,7 +169,6 @@ pub const I2C = enum(u1) {
         }
 
         // Get peripheral clock frequency
-        const rcc_clocks = hal.clocks.get_freqs();
         const pclk1 = rcc_clocks.pclk1;
 
         // Set peripheral clock frequency in MHz (must be done before disable per WCH code)
@@ -216,8 +224,8 @@ pub const I2C = enum(u1) {
             .ENGC = 0, // Disable general call
         });
 
-        // Enable DMA mode in I2C peripheral if configured
-        regs.CTLR2.modify(.{ .DMAEN = @intFromBool(config.dma != null), .LAST = 0 });
+        regs.CTLR2.modify(.{ .DMAEN = 0, .LAST = 0 });
+        hal.clocks.note_claim();
     }
 
     /// Disables I2C, returns peripheral registers to reset state.
@@ -242,7 +250,7 @@ pub const I2C = enum(u1) {
     fn abort_transfer(i2c: I2C) void {
         // Allow a short, independent STOP recovery after a transfer timeout.
         // The poll cap also applies if the TIM2 tick is interrupted or stopped.
-        const recovery_deadline = hal.time.deadline_in_ms(2);
+        const recovery_deadline = hal.time.deadline_after_admitted(.from_ms(2));
         recover_after_abort(i2c, recovery_deadline, hal.time.get_time_since_boot);
     }
 
@@ -328,6 +336,7 @@ pub const I2C = enum(u1) {
 
     /// Vectored write - writes multiple buffers in sequence
     pub fn writev_blocking(i2c: I2C, addr: Address, chunks: []const []const u8, timeout: ?mdf.time.Duration) Error!void {
+        if (!hal.time.is_usable()) return error.ClockUnavailable;
         const regs = i2c.get_regs();
         const write_vec = microzig.utilities.SliceVector([]const u8).init(chunks);
 
@@ -377,6 +386,7 @@ pub const I2C = enum(u1) {
 
     /// Vectored read - reads into multiple buffers in sequence
     pub fn readv_blocking(i2c: I2C, addr: Address, chunks: []const []u8, timeout: ?mdf.time.Duration) Error!void {
+        if (!hal.time.is_usable()) return error.ClockUnavailable;
         const regs = i2c.get_regs();
         const read_vec = microzig.utilities.SliceVector([]u8).init(chunks);
 
@@ -471,6 +481,7 @@ pub const I2C = enum(u1) {
         data: []const u8,
         timeout: ?mdf.time.Duration,
     ) Error!void {
+        if (!hal.time.is_usable()) return error.ClockUnavailable;
         comptime if (config.dma == null)
             @compileError("write_dma() requires DMA configuration in I2C config");
 
@@ -481,8 +492,31 @@ pub const I2C = enum(u1) {
         if (data.len == 0) return Error.NoData;
         _ = try dma.checked_transfer_count(data.len);
 
+        // Setup DMA transfer from memory to I2C DATAR
+        const peripheral_target = dma.PeripheralTarget{
+            .addr = @intFromPtr(&regs.DATAR),
+        };
+
+        try deadline.check(hal.time.get_time_since_boot());
+        dma_cfg.tx_channel.try_setup_transfer(
+            peripheral_target, // destination (I2C DATAR)
+            data, // source (memory buffer)
+            .{
+                .priority = dma_cfg.priority,
+                .circular_mode = false,
+            },
+        ) catch return error.DmaBusy;
+
+        var started = false;
+        errdefer if (started) i2c.abort_transfer();
+        defer {
+            const cs = microzig.interrupt.enter_critical_section();
+            defer cs.leave();
+            dma_cfg.tx_channel.stop();
+            regs.CTLR2.modify(.{ .DMAEN = 0, .LAST = 0 });
+        }
         try i2c.begin_transfer(false, deadline);
-        errdefer i2c.abort_transfer();
+        started = true;
 
         // Wait for SB (Start Bit) flag
         try i2c.wait_flag_star1("SB", deadline);
@@ -493,26 +527,19 @@ pub const I2C = enum(u1) {
         // Wait for ADDR flag
         try i2c.wait_flag_star1("ADDR", deadline);
 
-        // Setup DMA transfer from memory to I2C DATAR
-        const peripheral_target = dma.PeripheralTarget{
-            .addr = @intFromPtr(&regs.DATAR),
-        };
-
-        try deadline.check(hal.time.get_time_since_boot());
-        dma_cfg.tx_channel.setup_transfer(
-            peripheral_target, // destination (I2C DATAR)
-            data, // source (memory buffer)
-            .{
-                .priority = dma_cfg.priority,
-                .circular_mode = false,
-            },
-        );
-
-        defer dma_cfg.tx_channel.stop();
-
-        // Clear ADDR by reading SR2 (starts I2C and DMA transfer)
-        try deadline.check(hal.time.get_time_since_boot());
-        _ = regs.STAR2.read();
+        {
+            const cs = microzig.interrupt.enter_critical_section();
+            defer cs.leave();
+            var control = regs.CTLR2.read();
+            control.DMAEN = 1;
+            control.LAST = 0;
+            const release = @import("systick_deadline.zig").BootDeadline.init(deadline);
+            try release.check();
+            regs.CTLR2.write(control);
+            // Clear ADDR to start the data phase.
+            try release.check();
+            _ = regs.STAR2.read();
+        }
 
         // CH32F/V20x_V30x_V31x RM §19.9: TX DMA completion can precede BTF.
         try i2c.wait_for_dma(dma_cfg.tx_channel, deadline);
@@ -534,6 +561,7 @@ pub const I2C = enum(u1) {
         dst: []u8,
         timeout: ?mdf.time.Duration,
     ) Error!void {
+        if (!hal.time.is_usable()) return error.ClockUnavailable;
         comptime if (config.dma == null)
             @compileError("read_dma() requires DMA configuration in I2C config");
 
@@ -544,8 +572,31 @@ pub const I2C = enum(u1) {
         if (dst.len == 0) return Error.NoData;
         _ = try dma.checked_transfer_count(dst.len);
 
+        // Setup DMA transfer from I2C DATAR to memory
+        const peripheral_target = dma.PeripheralTarget{
+            .addr = @intFromPtr(&regs.DATAR),
+        };
+
+        try deadline.check(hal.time.get_time_since_boot());
+        dma_cfg.rx_channel.try_setup_transfer(
+            dst, // write: destination (memory buffer)
+            peripheral_target, // read: source (I2C DATAR)
+            .{
+                .priority = dma_cfg.priority,
+                .circular_mode = false,
+            },
+        ) catch return error.DmaBusy;
+
+        var started = false;
+        errdefer if (started) i2c.abort_transfer();
+        defer {
+            const cs = microzig.interrupt.enter_critical_section();
+            defer cs.leave();
+            dma_cfg.rx_channel.stop();
+            regs.CTLR2.modify(.{ .DMAEN = 0, .LAST = 0 });
+        }
         try i2c.begin_transfer(true, deadline);
-        errdefer i2c.abort_transfer();
+        started = true;
 
         // Wait for SB flag
         try i2c.wait_flag_star1("SB", deadline);
@@ -556,31 +607,19 @@ pub const I2C = enum(u1) {
         // Wait for ADDR flag
         try i2c.wait_flag_star1("ADDR", deadline);
 
-        // CRITICAL: LAST tells I2C peripheral to NACK the final byte when DMA counter reaches 1
-        // (DMAEN is already set globally in apply() method)
-        regs.CTLR2.modify(.{ .LAST = 1 });
-        defer regs.CTLR2.modify(.{ .LAST = 0 });
-
-        // Setup DMA transfer from I2C DATAR to memory
-        const peripheral_target = dma.PeripheralTarget{
-            .addr = @intFromPtr(&regs.DATAR),
-        };
-
-        try deadline.check(hal.time.get_time_since_boot());
-        dma_cfg.rx_channel.setup_transfer(
-            dst, // write: destination (memory buffer)
-            peripheral_target, // read: source (I2C DATAR)
-            .{
-                .priority = dma_cfg.priority,
-                .circular_mode = false,
-            },
-        );
-
-        defer dma_cfg.rx_channel.stop();
-
-        // Clear ADDR by reading SR2 (starts I2C and DMA transfer)
-        try deadline.check(hal.time.get_time_since_boot());
-        _ = regs.STAR2.read();
+        {
+            const cs = microzig.interrupt.enter_critical_section();
+            defer cs.leave();
+            var control = regs.CTLR2.read();
+            control.DMAEN = 1;
+            control.LAST = 1;
+            const release = @import("systick_deadline.zig").BootDeadline.init(deadline);
+            try release.check();
+            regs.CTLR2.write(control);
+            // Clear ADDR to start the data phase.
+            try release.check();
+            _ = regs.STAR2.read();
+        }
 
         // CH32F/V20x_V30x_V31x RM §19.9: RX DMA completion precedes STOP.
         try i2c.wait_for_dma(dma_cfg.rx_channel, deadline);

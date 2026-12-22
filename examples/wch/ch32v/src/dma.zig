@@ -13,6 +13,8 @@ pub const std_options = microzig.std_options(.{
     .logFn = hal.usart.log,
 });
 
+pub const microzig_options: microzig.Options = .{ .hal = .{ .timebase = .systick } };
+
 comptime {
     _ = microzig.export_startup();
 }
@@ -21,21 +23,6 @@ comptime {
 const rbuf: [1024]u32 = @splat(0x12345678);
 // Should be in RAM .bss
 var wbuf: [1024]u32 = @splat(0);
-
-inline fn read_stk_cnt() u64 {
-    const PFIC = microzig.chip.peripherals.PFIC;
-    while (true) {
-        const high1: u32 = PFIC.STK_CNTH.raw;
-        const low: u32 = PFIC.STK_CNTL.raw;
-        const high2: u32 = PFIC.STK_CNTH.raw;
-
-        // If high didn't change, we have a consistent reading
-        if (high1 == high2) {
-            return (@as(u64, high1) << 32) | @as(u64, low);
-        }
-        // Otherwise low rolled over between reads, try again
-    }
-}
 
 pub fn main() !void {
     // Board brings up clocks and time
@@ -51,18 +38,19 @@ pub fn main() !void {
     // Clear the target buffer
     @memset(&wbuf, 0);
     std.log.info("Starting DMA transfer of {} {}s", .{ rbuf.len, @TypeOf(rbuf[0]) });
-    const start = read_stk_cnt();
+    const start = hal.time.get_ticks();
 
     // Automatically detects direction, increment, data size from types!
     // This is about 6x faster than using the CPU to memcpy
-    chan.setup_transfer(
+    try chan.try_setup_transfer(
         &wbuf,
         &rbuf, // source (memory)
         .{ .priority = .VeryHigh },
     );
-    chan.wait_for_finish_blocking();
+    try chan.wait_for_finish_until(hal.time.deadline_in_ms(100));
+    chan.stop();
 
-    const end = read_stk_cnt();
+    const end = hal.time.get_ticks();
     std.log.info("DMA took {} ticks", .{end - start});
 
     // Sanity-check DMA result
@@ -74,9 +62,9 @@ pub fn main() !void {
     // Clear the target buffer
     @memset(&wbuf, 0);
     std.log.info("Starting CPU transfer of {} {}s", .{ rbuf.len, @TypeOf(rbuf[0]) });
-    const startc2 = read_stk_cnt();
+    const startc2 = hal.time.get_ticks();
     @memcpy(&wbuf, &rbuf);
-    const endc2 = read_stk_cnt();
+    const endc2 = hal.time.get_ticks();
     std.log.info("memcpy took {} ticks", .{endc2 - startc2});
 
     while (true) {

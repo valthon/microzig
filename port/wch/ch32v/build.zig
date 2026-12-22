@@ -9,6 +9,16 @@ const Self = @This();
 
 const kib = 1024;
 
+const Variant = enum {
+    legacy,
+    v203_d6,
+    v203_d8,
+    v208,
+    v30x,
+    v30x_d8c,
+    v307,
+};
+
 const BaseChip = struct {
     name: []const u8,
     cpu_features: std.Target.Cpu.Feature.Set,
@@ -16,11 +26,8 @@ const BaseChip = struct {
     cpu_file: std.Build.LazyPath,
     hal_file: std.Build.LazyPath,
     svd: std.Build.LazyPath,
-    ch32v30x: bool = false,
-    d8c: bool = false,
-    ethernet: bool = false,
 
-    fn create(self: BaseChip, dep: *std.Build.Dependency, flash_size: u64, ram_size: u64) *microzig.Target {
+    fn create(self: BaseChip, dep: *std.Build.Dependency, flash_size: u64, ram_size: u64, variant: Variant) *microzig.Target {
         const b = dep.builder;
 
         const cpu_imports: []std.Build.Module.Import = b.allocator.dupe(std.Build.Module.Import, &.{
@@ -36,18 +43,30 @@ const BaseChip = struct {
 
         const mem: []const microzig.MemoryRegion = &.{
             .{ .tag = .flash, .offset = 0x0, .length = flash_size, .access = .rx },
-            .{ .tag = .ram, .offset = 0x20000000, .length = ram_size, .access = .rw },
+            // WCH EVT Link.ld maps SRAM as xrw; flash.ld places .ram_text there.
+            .{ .tag = .ram, .offset = 0x20000000, .length = ram_size, .access = if (variant == .legacy) .rw else .rwx },
         };
         const mem_alloc = b.allocator.dupe(microzig.MemoryRegion, mem) catch @panic("out of memory");
 
+        const ethernet = variant == .v307;
+        const hal_imports = b.allocator.alloc(std.Build.Module.Import, if (ethernet) 2 else 1) catch @panic("out of memory");
+        hal_imports[0] = .{ .name = "variant", .module = variant_module(b, variant, flash_size) };
+        if (ethernet) hal_imports[1] = .{ .name = "link", .module = b.dependency("link", .{}).module("link") };
         const ret = b.allocator.create(microzig.Target) catch @panic("out of memory");
+
+        // DS V2.7 Table 2-1 for V203. Use a conservative 32 KiB
+        // on the families whose configurable minimum is not established.
+        const r0wait_size = switch (variant) {
+            .v203_d6, .v203_d8 => flash_size,
+            else => 32 * kib,
+        };
         ret.* = .{
             .dep = dep,
             .preferred_binary_format = .binary,
             .zig_target = std.Target.Query{
                 .cpu_arch = .riscv32,
                 .cpu_model = .{
-                    .explicit = if (self.ethernet)
+                    .explicit = if (ethernet)
                         &std.Target.riscv.cpu.generic_rv32 // LLVM CPU name for the Ethernet example's C sources.
                     else
                         &std.Target.riscv.cpu.generic,
@@ -64,7 +83,7 @@ const BaseChip = struct {
             .chip = .{
                 .name = self.name,
                 .memory_regions = mem_alloc,
-                .patch_files = if (self.ethernet)
+                .patch_files = if (ethernet)
                     b.allocator.dupe(std.Build.LazyPath, &.{b.path("patches/ch32v307.zon")}) catch @panic("out of memory")
                 else
                     &.{},
@@ -72,20 +91,16 @@ const BaseChip = struct {
                     .svd = self.svd,
                 },
             },
+            .linker_script = if (variant == .legacy) .{} else .{
+                .file = b.addWriteFiles().add("flash.ld", b.fmt("ch32v_r0wait_size = {d};\n{s}", .{ r0wait_size, @embedFile("src/linker/flash.ld") })),
+                .generate = .memory_regions,
+            },
             .hal = .{
                 .root_source_file = self.hal_file,
+                .imports = hal_imports,
             },
         };
 
-        if (self.ch32v30x) {
-            const options = b.addOptions();
-            options.addOption(bool, "d8c", self.d8c);
-            options.addOption(bool, "ethernet", self.ethernet);
-            const imports = b.allocator.alloc(std.Build.Module.Import, if (self.ethernet) 2 else 1) catch @panic("out of memory");
-            imports[0] = .{ .name = "variant", .module = options.createModule() };
-            if (self.ethernet) imports[1] = .{ .name = "link", .module = b.dependency("link", .{}).module("link") };
-            ret.hal.?.imports = imports;
-        }
         return ret;
     }
 };
@@ -119,6 +134,7 @@ boards: struct {
     ch32v203: struct {
         suzuduino_uno_v1b: *const microzig.Target,
         lana_tny: *const microzig.Target,
+        qtpy_ch32v203: *const microzig.Target,
         nano_ch32v203: *const microzig.Target,
     },
     ch32v305: struct {
@@ -167,23 +183,19 @@ pub fn init(dep: *std.Build.Dependency) ?Self {
         .cpu_file = b.path("src/cpus/qingkev4-rv32imacf.zig"),
         .hal_file = b.path("src/hals/ch32v30x.zig"),
         .svd = b.path("src/chips/ch32v30x.svd"),
-        .ch32v30x = true,
     };
 
-    const chip_ch32v003x4 = chip_ch32v003_base.create(dep, 16 * kib, 2 * kib);
-    const chip_ch32v103x6 = chip_ch32v103_base.create(dep, 32 * kib, 10 * kib);
-    const chip_ch32v103x8 = chip_ch32v103_base.create(dep, 64 * kib, 20 * kib);
-    const chip_ch32v203x6 = chip_ch32v20x_base.create(dep, 32 * kib, 10 * kib);
-    const chip_ch32v203x8 = chip_ch32v20x_base.create(dep, 64 * kib, 20 * kib);
-    const chip_ch32v203xb = chip_ch32v20x_base.create(dep, 128 * kib, 64 * kib);
-    const chip_ch32v208xb = chip_ch32v20x_base.create(dep, 128 * kib, 64 * kib);
-    const chip_ch32v303xb = chip_ch32v30x_base.create(dep, 128 * kib, 32 * kib);
-    const chip_ch32v303xc = chip_ch32v30x_base.create(dep, 256 * kib, 64 * kib);
-    var d8c = chip_ch32v30x_base;
-    d8c.d8c = true;
-    const chip_ch32v305xb = d8c.create(dep, 128 * kib, 32 * kib);
-    d8c.ethernet = true;
-    const chip_ch32v307xc = d8c.create(dep, 256 * kib, 64 * kib);
+    const chip_ch32v003x4 = chip_ch32v003_base.create(dep, 16 * kib, 2 * kib, .legacy);
+    const chip_ch32v103x6 = chip_ch32v103_base.create(dep, 32 * kib, 10 * kib, .legacy);
+    const chip_ch32v103x8 = chip_ch32v103_base.create(dep, 64 * kib, 20 * kib, .legacy);
+    const chip_ch32v203x6 = chip_ch32v20x_base.create(dep, 32 * kib, 10 * kib, .v203_d6);
+    const chip_ch32v203x8 = chip_ch32v20x_base.create(dep, 64 * kib, 20 * kib, .v203_d6);
+    const chip_ch32v203xb = chip_ch32v20x_base.create(dep, 128 * kib, 64 * kib, .v203_d8);
+    const chip_ch32v208xb = chip_ch32v20x_base.create(dep, 128 * kib, 64 * kib, .v208);
+    const chip_ch32v303xb = chip_ch32v30x_base.create(dep, 128 * kib, 32 * kib, .v30x);
+    const chip_ch32v303xc = chip_ch32v30x_base.create(dep, 256 * kib, 64 * kib, .v30x);
+    const chip_ch32v305xb = chip_ch32v30x_base.create(dep, 128 * kib, 32 * kib, .v30x_d8c);
+    const chip_ch32v307xc = chip_ch32v30x_base.create(dep, 256 * kib, 64 * kib, .v307);
 
     const board_ch32v003f4p6_r0_1v1 = chip_ch32v003x4.derive(.{
         .board = .{
@@ -241,6 +253,14 @@ pub fn init(dep: *std.Build.Dependency) ?Self {
         },
     });
 
+    const board_qtpy_ch32v203 = chip_ch32v203x6.derive(.{
+        .board = .{
+            .name = "Adafruit QT Py CH32V203",
+            .url = "https://learn.adafruit.com/adafruit-qt-py-ch32v203",
+            .root_source_file = b.path("src/boards/QTPY_CH32V203.zig"),
+        },
+    });
+
     const board_nano_ch32v203 = chip_ch32v203x8.derive(.{
         .board = .{
             .name = "nanoCH32V203",
@@ -274,6 +294,7 @@ pub fn init(dep: *std.Build.Dependency) ?Self {
             .ch32v203 = .{
                 .suzuduino_uno_v1b = board_suzuduino_uno_v1b,
                 .lana_tny = board_lana_tny,
+                .qtpy_ch32v203 = board_qtpy_ch32v203,
                 .nano_ch32v203 = board_nano_ch32v203,
             },
             .ch32v305 = .{
@@ -287,10 +308,21 @@ pub fn init(dep: *std.Build.Dependency) ?Self {
     };
 }
 
+fn variant_module(b: *std.Build, variant: Variant, flash_size: u64) *std.Build.Module {
+    const options = b.addOptions();
+    options.addOption(Variant, "chip", variant);
+    options.addOption(u64, "flash_size", flash_size);
+    return options.createModule();
+}
+
 pub fn build(b: *std.Build) void {
     const test_step = b.step("test", "Run platform agnostic unit tests");
 
     for ([_][]const u8{
+        "../../../examples/wch/ch32v/src/selftest_wdg_report.zig",
+        "../../../examples/wch/ch32v/src/selftest_line.zig",
+        "../../../examples/wch/ch32v/src/selftest_flash_readback.zig",
+        "../../../examples/wch/ch32v/src/selftest_retained.zig",
         "src/hals/pllmul.zig",
         "src/hals/sdio_params.zig",
         "src/hals/eth/link_machine.zig",
@@ -321,13 +353,101 @@ pub fn build(b: *std.Build) void {
         },
     });
 
-    for ([_][]const u8{ "src/hals/dma.zig", "src/hals/eth/checksum.zig" }) |source| {
+    const variant = variant_module(b, .v203_d6, 32 * kib);
+    for ([_][]const u8{
+        "src/hals/dma.zig",
+        "src/hals/eth/checksum.zig",
+        "src/hals/peripheral_tests.zig",
+    }) |source| {
         const tests = b.addTest(.{ .root_module = b.createModule(.{
             .root_source_file = b.path(source),
             .target = b.graph.host,
-            .imports = &.{.{ .name = "microzig", .module = test_microzig }},
+            .imports = &.{
+                .{ .name = "microzig", .module = test_microzig },
+                .{ .name = "variant", .module = variant },
+            },
         }) });
         test_step.dependOn(&b.addRunArtifact(tests).step);
+    }
+
+    // V103 images use the legacy clock path.
+    test_step.dependOn(&b.addRunArtifact(b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/hals/clocks.zig"),
+            .target = b.graph.host,
+            .imports = &.{
+                .{ .name = "microzig", .module = test_microzig },
+                .{ .name = "variant", .module = variant_module(b, .legacy, 32 * kib) },
+            },
+        }),
+        .filters = &.{"legacy"},
+    })).step);
+
+    // Each startup trace needs a fresh boot-lifetime clock state.
+    const TestPreset = enum { board, adopt, hsi, crystal, bypass };
+    for ([_]struct {
+        filter: []const u8,
+        preset: TestPreset = .board,
+        has_board: bool = false,
+        use_tim2_timebase: ?bool = null,
+        yd_board: bool = false,
+        root: bool = false,
+        no_time: bool = false,
+        chip: Variant = .v203_d6,
+    }{
+        .{ .filter = "standard direct startup" },
+        .{ .filter = "TIM2 RTC startup", .preset = .hsi },
+        .{ .filter = "TIM2 admitted recovery" },
+        .{ .filter = "TIM2 CAN mode deadline" },
+        .{ .filter = "CAN admission reports" },
+        .{ .filter = "TIM2 IWDG startup", .preset = .hsi },
+        .{ .filter = "TIM2 flash operation deadlines", .preset = .hsi },
+        .{ .filter = "overridden SysTick", .preset = .hsi, .use_tim2_timebase = false },
+        .{ .filter = "slow SysTick", .root = true },
+        .{ .filter = "USB divider conflict", .preset = .adopt, .has_board = true, .chip = .v203_d8 },
+        .{ .filter = "explicit null adopts the inherited crystal", .preset = .adopt, .has_board = true },
+        .{ .filter = "explicit null adopts the inherited bypass", .preset = .adopt, .has_board = true, .no_time = true },
+        .{ .filter = "preset replaces inherited HSE mode", .preset = .crystal, .has_board = true },
+        .{ .filter = "preset replaces inherited HSE mode", .preset = .bypass, .has_board = true },
+        .{ .filter = "preset fails if inherited HSE never stops", .preset = .crystal },
+        .{ .filter = "direct startup sees pending CSS", .preset = .crystal },
+        .{ .filter = "CPU startup shares the handoff", .preset = .crystal },
+        .{ .filter = "YD board default", .yd_board = true, .root = true, .chip = .v307 },
+        .{ .filter = "YD board reuses", .yd_board = true, .chip = .v307 },
+        .{ .filter = "YD board reuses", .yd_board = true, .root = true, .chip = .v307, .use_tim2_timebase = true },
+    }) |fixture| {
+        // A filter that matches no test passes silently, so reject it here.
+        if (!handoff_test_exists(fixture.filter))
+            std.debug.panic("clock handoff fixture filter matches no test in handoff_test_sources: {s}", .{fixture.filter});
+        const options = b.addOptions();
+        options.addOption(bool, "has_board", fixture.has_board);
+        options.addOption(?bool, "use_tim2_timebase", fixture.use_tim2_timebase);
+        options.addOption(bool, "yd_board", fixture.yd_board);
+        options.addOption(bool, "root", fixture.root);
+        options.addOption(bool, "no_time", fixture.no_time);
+        options.addOption(TestPreset, "preset", fixture.preset);
+        const handoff_microzig = b.createModule(.{
+            .root_source_file = b.path("src/hals/clock_handoff_microzig.zig"),
+            .imports = &.{
+                .{ .name = "core", .module = core },
+                .{ .name = "drivers", .module = drivers },
+                .{ .name = "fixture", .module = options.createModule() },
+            },
+        });
+        const handoff_tests = b.createModule(.{
+            .root_source_file = b.path("src/hals/clock_handoff_tests.zig"),
+            .target = b.graph.host,
+            .imports = &.{
+                .{ .name = "microzig", .module = handoff_microzig },
+                .{ .name = "variant", .module = variant_module(b, fixture.chip, 32 * kib) },
+            },
+        });
+        handoff_microzig.addImport("test_root", handoff_tests);
+        if (fixture.yd_board) handoff_microzig.addImport("yd_board", b.createModule(.{
+            .root_source_file = b.path("src/boards/YD_CH32V307VCT6.zig"),
+            .imports = &.{.{ .name = "microzig", .module = handoff_microzig }},
+        }));
+        test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = handoff_tests, .filters = &.{fixture.filter} })).step);
     }
 
     const usb_test_microzig = b.createModule(.{
@@ -344,4 +464,25 @@ pub fn build(b: *std.Build) void {
     });
     const run_usb_tests = b.addRunArtifact(usb_tests);
     test_step.dependOn(&run_usb_tests.step);
+}
+
+/// The handoff fixtures' tests live in these files; a fixture whose test is
+/// elsewhere fails here until its file is listed.
+const handoff_test_sources = [_][]const u8{
+    @embedFile("src/hals/clock_handoff_tests.zig"),
+    @embedFile("src/hals/can.zig"),
+    @embedFile("src/hals/flash.zig"),
+};
+
+fn handoff_test_exists(filter: []const u8) bool {
+    const opener = "\ntest \"";
+    for (handoff_test_sources) |source| {
+        var rest = source;
+        while (std.mem.indexOf(u8, rest, opener)) |at| {
+            rest = rest[at + opener.len ..];
+            const end = std.mem.indexOfScalar(u8, rest, '"') orelse break;
+            if (std.mem.indexOf(u8, rest[0..end], filter) != null) return true;
+        }
+    }
+    return false;
 }

@@ -111,7 +111,7 @@ pub fn I2C_Device(comptime config: i2c.Config) type {
 
 fn map_i2c_error(err: i2c.Error) I2C_Error {
     return switch (err) {
-        error.ArbitrationLost, error.BusError, error.Overrun, error.TransferTooLong, error.DmaTransferFailed, error.RecoveryRequired => error.UnknownAbort,
+        error.ArbitrationLost, error.BusError, error.Overrun, error.TransferTooLong, error.DmaTransferFailed, error.DmaBusy, error.ClockUnavailable, error.RecoveryRequired => error.UnknownAbort,
         else => |protocol_error| protocol_error,
     };
 }
@@ -401,6 +401,7 @@ pub fn SPI_DatagramDevice(comptime config: spi.Config) type {
 pub const ClockDevice = struct {
     pub fn clock_device(td: *ClockDevice) drivers.ClockDevice {
         _ = td;
+        comptime require_time_base();
         return drivers.ClockDevice{
             .ptr = undefined,
             .vtable = &.{
@@ -409,17 +410,23 @@ pub const ClockDevice = struct {
         };
     }
 
-    fn get_time_since_boot_fn(td: *anyopaque) time.Absolute {
+    fn get_time_since_boot_fn(td: *anyopaque) mdf.time.Absolute {
         _ = td;
-        const t = time.get_time_since_boot().to_us();
-        return @fromBackingInt(t);
+        return time.get_time_since_boot();
     }
 };
+
+/// A clock device has no error channel, so it needs a time base at compile time.
+fn require_time_base() void {
+    if (time.selection() == .none)
+        @compileError("A CH32V clock device needs a time base; select .tim2 or .systick, not .none");
+}
 
 ///
 /// Implementation of a `ClockDevice` that uses the HAL's `time` module.
 ///
 pub fn clock_device() drivers.ClockDevice {
+    comptime require_time_base();
     const S = struct {
         const vtable: drivers.ClockDevice.VTable = .{
             .get_time_since_boot = get_time_since_boot_fn,

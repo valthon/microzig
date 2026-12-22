@@ -17,7 +17,7 @@ comptime {
 }
 
 pub const microzig_options: microzig.Options = .{
-    .overwrite_hal_interrupts = true,
+    .hal = if (@hasField(microzig.HAL_Options, "timebase")) .{ .timebase = .none } else .{},
     .interrupts = .{
         .SysTick = sys_tick_handler,
     },

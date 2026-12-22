@@ -78,10 +78,12 @@ pub const Config = struct {
 };
 
 pub const TransmitError = error{
+    ClockUnavailable,
     Timeout,
 };
 
 pub const ReceiveError = error{
+    ClockUnavailable,
     OverrunError,
     FramingError,
     ParityError,
@@ -105,6 +107,7 @@ pub const Setup = struct {
     /// Apply settings: configure whichever pins are present, then apply
     /// the USART peripheral config (clock, baud rate, etc.).
     pub fn apply(comptime self: Setup, comptime config: Config) void {
+        if (!hal.clocks.is_ready() or hal.clocks.try_get_freqs() == null) @panic("ClockUnavailable");
         if (self.tx_pin) |tx| tx.configure_alternate_function(.push_pull, .max_50MHz);
         if (self.rx_pin) |rx| {
             rx.enable_clock();
@@ -147,6 +150,8 @@ pub const USART = enum(u2) {
     };
 
     pub fn writer(usart: USART, deadline: mdf.time.Deadline, buffer: []u8) Writer {
+        if (!hal.clocks.is_ready() or (deadline.can_be_reached() and !hal.time.is_usable()))
+            @panic("ClockUnavailable");
         return .{
             .usart = usart,
             .deadline = deadline,
@@ -160,6 +165,8 @@ pub const USART = enum(u2) {
     }
 
     pub fn reader(usart: USART, deadline: mdf.time.Deadline, buffer: []u8) Reader {
+        if (!hal.clocks.is_ready() or (deadline.can_be_reached() and !hal.time.is_usable()))
+            @panic("ClockUnavailable");
         return .{
             .usart = usart,
             .deadline = deadline,
@@ -177,17 +184,17 @@ pub const USART = enum(u2) {
 
         // bytes from buffer are not included in count.
         io_writer.end -= w.usart.write_blocking(io_writer.buffer[0..io_writer.end], w.deadline) catch |err| switch (err) {
-            error.Timeout => unreachable,
+            error.Timeout, error.ClockUnavailable => return error.WriteFailed,
         };
         assert(io_writer.end == 0);
 
         var n: usize = 0;
         n += w.usart.writev_blocking(data[0 .. data.len - 1], w.deadline) catch |err| switch (err) {
-            error.Timeout => unreachable,
+            error.Timeout, error.ClockUnavailable => return error.WriteFailed,
         };
         for (0..splat) |_|
             n += w.usart.write_blocking(data[data.len - 1], w.deadline) catch |err| switch (err) {
-                error.Timeout => unreachable,
+                error.Timeout, error.ClockUnavailable => return error.WriteFailed,
             };
 
         return n;
@@ -199,15 +206,8 @@ pub const USART = enum(u2) {
             .nothing => 0,
             else => blk: {
                 var buf: [1]u8 = undefined;
-                const n = r.usart.read_blocking(&buf, r.deadline) catch |err| switch (err) {
-                    error.ReceiveError => return error.ReadError,
-                };
-
-                break :blk switch (n) {
-                    0 => 0,
-                    1 => try w.writeByte(buf[0]),
-                    else => unreachable,
-                };
+                r.usart.read_blocking(&buf, r.deadline) catch return error.ReadFailed;
+                break :blk try w.writeByte(buf[0]);
             },
         };
     }
@@ -221,18 +221,14 @@ pub const USART = enum(u2) {
         };
     }
 
-    /// Get the peripheral clock frequency for this USART instance
-    inline fn get_pclk(usart: USART) u32 {
-        const rcc_clocks = hal.clocks.get_freqs();
-        return switch (@backingInt(usart)) {
-            0 => rcc_clocks.pclk2, // USART1 is on APB2
-            1, 2 => rcc_clocks.pclk1, // USART2/3 are on APB1
-            else => unreachable,
-        };
-    }
-
     /// Apply configuration to the USART peripheral
     pub fn apply(comptime usart: USART, comptime config: Config, comptime remap: Remap) void {
+        usart.try_apply(config, remap) catch |err| @panic(@errorName(err));
+    }
+
+    pub fn try_apply(comptime usart: USART, comptime config: Config, comptime remap: Remap) error{ClockUnavailable}!void {
+        if (!hal.clocks.is_ready()) return error.ClockUnavailable;
+        const rcc_clocks = hal.clocks.try_get_freqs() orelse return error.ClockUnavailable;
         const regs = usart.get_regs();
 
         // Enable peripheral clock
@@ -312,11 +308,12 @@ pub const USART = enum(u2) {
         });
 
         // Set baud rate
-        const pclk = usart.get_pclk();
+        const pclk = if (usart == .USART1) rcc_clocks.pclk2 else rcc_clocks.pclk1;
         usart.set_baudrate(config.baud_rate, pclk);
 
         // Enable USART
         regs.CTLR1.modify(.{ .UE = 1 });
+        hal.clocks.note_claim();
     }
 
     /// Set the baud rate for the USART
@@ -399,13 +396,15 @@ pub const USART = enum(u2) {
 
     /// Vectored write - writes multiple buffers in sequence
     pub fn writev_blocking(usart: USART, payloads: []const []const u8, deadline: mdf.time.Deadline) TransmitError!usize {
+        if (!hal.clocks.is_ready()) return error.ClockUnavailable;
+        if (deadline.can_be_reached() and !hal.time.is_usable()) return error.ClockUnavailable;
         var written: usize = 0;
         var iter = microzig.utilities.SliceVector([]const u8).init(payloads).iterator();
         while (iter.next_chunk(null)) |payload| {
             for (payload) |byte| {
                 // Wait for TX register to be empty
                 while (!usart.is_writeable()) {
-                    if (deadline.is_reached_by(hal.time.get_time_since_boot())) {
+                    if (deadline.can_be_reached() and deadline.is_reached_by(hal.time.get_time_since_boot())) {
                         return TransmitError.Timeout;
                     }
                 }
@@ -416,7 +415,7 @@ pub const USART = enum(u2) {
 
         // Wait for transmission to complete
         while (!usart.is_tx_complete()) {
-            if (deadline.is_reached_by(hal.time.get_time_since_boot())) {
+            if (deadline.can_be_reached() and deadline.is_reached_by(hal.time.get_time_since_boot())) {
                 return TransmitError.Timeout;
             }
         }
@@ -431,12 +430,14 @@ pub const USART = enum(u2) {
 
     /// Vectored read - reads into multiple buffers in sequence
     pub fn readv_blocking(usart: USART, buffers: []const []u8, deadline: mdf.time.Deadline) ReceiveError!void {
+        if (!hal.clocks.is_ready()) return error.ClockUnavailable;
+        if (deadline.can_be_reached() and !hal.time.is_usable()) return error.ClockUnavailable;
         var iter = microzig.utilities.SliceVector([]u8).init(buffers).iterator();
         while (iter.next_chunk(null)) |buffer| {
             for (buffer) |*byte| {
                 // Wait for RX register to have data
                 while (!usart.is_readable()) {
-                    if (deadline.is_reached_by(hal.time.get_time_since_boot())) {
+                    if (deadline.can_be_reached() and deadline.is_reached_by(hal.time.get_time_since_boot())) {
                         return ReceiveError.Timeout;
                     }
                 }
@@ -496,7 +497,13 @@ pub fn log(
     };
 
     if (usart_logger) |*writer| {
-        const current_time = hal.time.get_time_since_boot();
+        // Before the time base runs, or with `.timebase = .none`, log a zero
+        // timestamp rather than panic in `get_time_since_boot`. `is_running`,
+        // not `is_usable`: sampling stays valid with interrupts masked.
+        const current_time = if (hal.time.is_running())
+            hal.time.get_time_since_boot()
+        else
+            mdf.time.Absolute.from_us(0);
         const seconds = current_time.to_us() / std.time.us_per_s;
         const microseconds = current_time.to_us() % std.time.us_per_s;
 

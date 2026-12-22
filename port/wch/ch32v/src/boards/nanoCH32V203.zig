@@ -11,20 +11,20 @@ pub const product_string = "nanoCH32v203";
 pub const usb_setup: ch32v.usb.Setup = .{};
 
 /// Clock configuration for this board
-pub const clock_config: ch32v.clocks.Config = .{
+pub const clock_preset: ch32v.clocks.Preset = .{
     .source = .hse,
+    .hse_mode = .crystal,
     .target_frequency = 48_000_000,
     .hse_frequency = 8_000_000,
 };
 
 /// CPU frequency is derived from clock config
-pub const cpu_frequency = clock_config.target_frequency;
+pub const cpu_frequency = clock_preset.target_frequency;
 
 /// Board-specific init
 pub fn init() void {
-    ch32v.clocks.init(clock_config);
-    ch32v.time.init();
-    ch32v.clocks.enable_usbfs_clock();
+    ch32v.clocks.ensure_ready() catch |err| @panic(@errorName(err));
+    ch32v.clocks.enable_usbfs_clock() catch |err| @panic(@errorName(err));
 }
 
 /// Default UART: USART1 on PA9
