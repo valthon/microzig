@@ -57,6 +57,7 @@
         "port",
         // Include firmware build tools, not release-test fixtures whose symlinks
         // require extra privileges when fetching the package on Windows.
+        "tools/check_vector_table.zig",
         "tools/dfu",
         "tools/esp-image",
         "tools/flags",

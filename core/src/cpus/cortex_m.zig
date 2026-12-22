@@ -714,6 +714,14 @@ pub const startup_logic = struct {
             const maybe_handler = @field(microzig.options.interrupts, field_name);
             const maybe_default = get_hal_default_handler(field_name);
 
+            // Some vendors' register files list the reset vector among the interrupts. It always
+            // enters the start-up code.
+            if (std.mem.eql(u8, field_name, "Reset")) {
+                if (maybe_handler != null or maybe_default != null)
+                    @compileError("The Reset vector enters MicroZig's start-up code; it cannot have a handler.");
+                continue;
+            }
+
             @field(tmp, field_name) = blk: {
                 if (maybe_handler) |handler| {
                     if (!microzig.options.overwrite_hal_interrupts and maybe_default != null)

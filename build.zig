@@ -60,6 +60,15 @@ pub fn build(b: *Build) void {
 
     b.installArtifact(generate_linker_script_exe);
 
+    b.installArtifact(b.addExecutable(.{
+        .name = "check_vector_table",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tools/check_vector_table.zig"),
+            .target = b.graph.host,
+            .optimize = optimize,
+        }),
+    }));
+
     const lint_cmd = b.step("lint", "Lint source code.");
     lint_cmd.dependOn(step: {
         var builder = zlinter.builder(b, .{});
@@ -481,6 +490,8 @@ pub fn MicroBuild(port_select: PortSelect) type {
                     .linkage = .static,
                 }),
                 .target = target,
+                .has_cortex_m_vector_table = options.cpu == null and target.cpu == null and
+                    std.mem.startsWith(u8, cpu.name, "cortex_m") and !target.ram_image,
                 .emitted_files = Firmware.EmittedFiles.init(mb.builder.allocator),
             };
 
@@ -585,6 +596,9 @@ pub fn MicroBuild(port_select: PortSelect) type {
             /// The target to which the firmware is built.
             target: *const Target,
 
+            /// The image starts through the vector table of core's Cortex-M start-up code.
+            has_cortex_m_vector_table: bool,
+
             emitted_elf: ?LazyPath = null,
             emitted_files: EmittedFiles,
             emitted_docs: ?LazyPath = null,
@@ -597,12 +611,25 @@ pub fn MicroBuild(port_select: PortSelect) type {
             pub fn get_emitted_elf(fw: *Firmware) LazyPath {
                 if (fw.emitted_elf == null) {
                     const raw_elf = fw.exe.getEmittedBin();
-                    fw.emitted_elf = if (fw.target.patch_elf) |patch_elf|
+                    const elf_file = if (fw.target.patch_elf) |patch_elf|
                         patch_elf(fw.target.dep, raw_elf)
                     else
                         raw_elf;
+
+                    // The check finds the table and the start-up code by their symbols.
+                    const stripped = fw.exe.root_module.strip orelse false;
+                    fw.emitted_elf = if (fw.has_cortex_m_vector_table and !stripped)
+                        fw.check_vector_table(elf_file)
+                    else
+                        elf_file;
                 }
                 return fw.emitted_elf.?;
+            }
+
+            fn check_vector_table(fw: *Firmware, elf_file: LazyPath) LazyPath {
+                const run = fw.mb.dep.builder.addRunArtifact(fw.mb.dep.artifact("check_vector_table"));
+                run.addFileArg2(elf_file, .{});
+                return run.addOutputFileArg2(fw.mb.builder.fmt("{s}.elf", .{fw.exe.name}), .{});
             }
 
             /// Returns the emitted binary for this firmware. The file is either in the preferred file format for

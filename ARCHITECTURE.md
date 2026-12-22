@@ -127,7 +127,7 @@ The key types in `build-internals/build.zig`:
 
 This directory also contains the build-time tools that run during compilation: _regz/_ (register
 code generation), _uf2/_, _dfu/_, _esp-image/_ (format converters), _linter/_, _sorcerer/_ (register
-visualizer), _printer/_, _generate_linker_script.zig_.
+visualizer), _printer/_, _generate_linker_script.zig_, _check_vector_table.zig_.
 
 ### _tools/_
 
@@ -212,7 +212,10 @@ The path from a vendor hardware description to running firmware:
    zeroes BSS, copies data from flash to RAM, then calls `microzig_main` (the user's entry point).
 7. **User code** calls into `hal` (e.g., `hal.gpio.init()`) which uses the generated `chip`
    registers to configure hardware. Drivers use the `hal` through base interfaces.
-8. **Output conversion** transforms the ELF into the target format (UF2, HEX, DFU, etc.) for
+8. **_check_vector_table.zig_** fails the build of a Cortex-M image whose reset vector is not the
+   start-up code. It does not check RAM images, images built with `strip` or images with their own
+   CPU module.
+9. **Output conversion** transforms the ELF into the target format (UF2, HEX, DFU, etc.) for
    flashing.
 
 ## Build System
