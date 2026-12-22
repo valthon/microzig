@@ -1779,11 +1779,11 @@ pub fn build(b: *std.Build) void {
                 hal.addImport("microzig", host_tests.root_module);
                 host_tests.root_module.addImport("chip", host_chip);
                 host_tests.root_module.addImport("hal", hal);
-                host_tests.root_module.addImport("mmio", b.createModule(.{ .root_source_file = mz_dep.path("core/src/mmio.zig") }));
+                hal.addImport("shared-registers", c3_host_module.import_table.get("shared-registers").?);
                 const run_tests = b.addRunArtifact(host_tests);
                 // Both the explicit host-test step and the batch example gate
                 // run these tests, so literal IDF regressions block acceptance.
-                b.step("test-sleep-c6", "Compare C6 PMU plans to literal IDF profiles").dependOn(&run_tests.step);
+                b.step("test-sleep-c6", "Test C6 sleep clocks and compare PMU plans to IDF profiles").dependOn(&run_tests.step);
                 b.getInstallStep().dependOn(&run_tests.step);
                 test_step.dependOn(&run_tests.step);
                 const check_vectors = b.addSystemCommand(&.{ "python3", "tools/sleep_c6_idf_reference.py", "--check" });

@@ -2007,9 +2007,14 @@ peripheral retention or ADC monitor profile is installed. Interrupts remain mask
 SYSTIMER time is not compensated; `rtc_ticks()` counts LP_SLOW_CLK ticks through sleep (§12.4.3).
 Calibrate that clock before converting ticks to a duration. Internal I2C writes use the ROM form
 without read-back of self-clearing/write-only bits. A sleep attempt that restores the
-caller's clock also restores the caller's exact ROM ticks per microsecond. A genuine PLL
-calibration timeout restores the PLL divider fields, keeps the CPU on undivided XTAL with the
-matching ROM value and returns an error.
+caller's clock also restores the caller's exact ROM ticks per microsecond. A completed sleep
+or software o-code power-down makes BBPLL calibration pending (TRM v1.2 §§12.4.2.2–3).
+Restore runs pending calibration at undivided 40 MHz XTAL whatever the saved CPU clock,
+because USB Serial/JTAG needs BBPLL even when the CPU runs on XTAL. If calibration times
+out, it stays pending and sleep reports the error: an XTAL caller gets its clock back, and
+a PLL caller is left on undivided XTAL with ROM delays at 40 ticks per microsecond. A later
+`Config.apply` to PLL first switches CPU and AHB to undivided XTAL, runs any pending
+calibration, and panics if it times out.
 The modem clock maps are opened temporarily for analog transactions and then restored; permanent
 clock-init map changes were avoided to keep Wi-Fi behavior identical.
 
@@ -2194,8 +2199,14 @@ reboot. S10 configures LP input GPIO2 and active-low EXT1 through `clocks.sleep`
 §§7.7,12.4.2.2,12.10.2–3; deep-reset cause §8.2.2.7; LP SRAM retention §5.3.2).
 
 C6 `selftest_sleep_c6_s1` checks awake counter and
-validation/USB guards, then sleeps 100 ms with USB detached (reopen the port to read the summary)
-and checks that the ROM delay rate the application set survives the sleep; s2 sleeps 100 ms; s3 checks 100/250/500 ms, runtime SRAM patterns and clock
+validation/USB guards, then sleeps 100 ms with USB detached and checks that the ROM delay rate
+the application set survives the sleep. It switches to 40 MHz XTAL for a second 100 ms
+timer sleep, then selects the 160 MHz PLL and measures CPU cycles over at least 10 ms against
+the XTAL-derived SYSTIMER (ESP32-C6 TRM v1.2 registers 1.22–1.24 and §§13.3–13.4.1).
+Reopen USB after the sleeps to see `SELFTEST sleep_c6_s1 xtal_sleep_pll: PASS mhz=<x.xxx> rom=160`
+and `SELFTEST sleep_c6_s1 DONE pass=6 fail=0`. The PLL check reports `FAIL` if the timer
+wake or frequency checks fail. The measured rate must be within 0.5% of 160 MHz.
+Stage s2 sleeps 100 ms; s3 checks 100/250/500 ms, runtime SRAM patterns and clock
 restoration; s4 has the LP core drive GPIO0 high internally, with a one-second timer fallback and
 separate GPIO cause/pin checks (no wiring); s5 detects timer/deep-reset plus a retained LP memory
 counter on reboot and builds only for the `esp32_c6` image-boot target; s6 reconnects without
@@ -2218,8 +2229,8 @@ start a second sleep. The register probe never sleeps and needs no arm byte.
 
 Remaining IDF differences: this subset keeps light-sleep CPU/TOP/HP memory and flash supply on,
 has no peripheral retention, RTOS timing compensation or wake stub, uses bounded analog/calibration
-and UART waits, and temporarily restores modem clock maps. A real PLL calibration failure returns
-on XTAL as described above. Bench mode deliberately changes watchdog sleep policy.
+and UART waits, and temporarily restores modem clock maps. Bench mode deliberately changes
+watchdog sleep policy.
 
 Evidence, `esp32_c6` image boot, 3 runs per stage armed by the host, on the XIAO ESP32-C6 and the
 Super Mini ESP32-C6: s1 3/3, s2 2/2, s3 4/4, s4 2/2, s5 (deep sleep: reset, timer wake, LP memory)

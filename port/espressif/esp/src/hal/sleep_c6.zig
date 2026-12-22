@@ -3,7 +3,7 @@
 //! TRM v1.2 §§12.4.2.1–7,12.10.1–3. Hardware results: port README.
 //! Light sleep retains CPU, HP SRAM and TOP: no peripheral retention DMA.
 //! Deep defaults power down flash and unused LP domains; radios must be off.
-//! CPU switches to XTAL; PMU powers down PLL, then software recalibrates it.
+//! CPU switches to XTAL. PMU sleep invalidates BBPLL calibration until PLL is needed.
 //! Deep sleep drops HP digital domains and returns through ROM.
 //! SYSTIMER time is not compensated. Quiesce DMA and peripherals first.
 const shared = @import("shared-registers");
@@ -556,6 +556,8 @@ const Uarts = struct {
 
 const Outcome = enum { woke, rejected, timeout };
 
+pub const test_request_sleep = if (@import("builtin").is_test) request_sleep else @compileError("host test only");
+
 // Disable selection before unholding to preserve latched status: IDF v5.5.1
 // sleep_gpio.c:191–199; hal/esp32c6/include/hal/lp_aon_ll.h:57–60;
 // TRM §12.10.2, EXT_WAKEUP_CNTL. Never echo the status-clear trigger.
@@ -595,6 +597,9 @@ noinline fn request_sleep(deep: bool, ticks: if (companion.hp_bench) u32 else vo
         reject = status.SOC_SLEEP_REJECT_INT_RAW != 0;
         if (wake or reject) break;
     }
+    // TRM v1.2 §§12.4.2.2–3: a rejected request never enters HP_SLEEP.
+    // Record the completed power-down before the eFuse wait can time out.
+    if (wake and !reject) @import("clocks/esp32_c6.zig").pll_uncalibrated = true;
     // pmu_sleep.c:384–391, hal/esp32c6/include/hal/efuse_ll.h:23–30.
     // EFUSE_CONTROLLER_STATE_IDLE is 1, not RESET (0). Finish also on reject.
     setup.milestone(0x42, @intFromPtr(&p.EFUSE.STATUS));
@@ -712,14 +717,20 @@ pub fn probe_registers(visitor: *const fn (RegisterProbe) void) Error!void {
     const cleanup = cleanup_plan();
     report_plan("finish", &cleanup, &base, visitor);
     var clock: setup.Plan = .{};
-    clock.modify(p.PCR, "AHB_FREQ_CONF", .{ .AHB_LS_DIV_NUM = @as(u8, 0) }, 0);
     clock.modify(p.PCR, "CPU_FREQ_CONF", .{ .CPU_LS_DIV_NUM = @as(u8, 0) }, 0);
+    clock.modify(p.PCR, "AHB_FREQ_CONF", .{ .AHB_LS_DIV_NUM = @as(u8, 0) }, 0);
     clock.modify(p.PCR, "SYSCLK_CONF", .{ .SOC_CLK_SEL = @as(u2, 0) }, 0);
     const ahb = p.PCR.AHB_FREQ_CONF.read();
     const cpu = p.PCR.CPU_FREQ_CONF.read();
-    clock.modify(p.PCR, "AHB_FREQ_CONF", .{ .AHB_LS_DIV_NUM = ahb.AHB_LS_DIV_NUM, .AHB_HS_DIV_NUM = ahb.AHB_HS_DIV_NUM }, p.PCR.AHB_FREQ_CONF.raw & 0x0000ffff);
-    clock.modify(p.PCR, "CPU_FREQ_CONF", .{ .CPU_LS_DIV_NUM = cpu.CPU_LS_DIV_NUM, .CPU_HS_DIV_NUM = cpu.CPU_HS_DIV_NUM, .CPU_HS_120M_FORCE = cpu.CPU_HS_120M_FORCE }, p.PCR.CPU_FREQ_CONF.raw & 0x0001ffff);
-    clock.modify(p.PCR, "SYSCLK_CONF", .{ .SOC_CLK_SEL = p.PCR.SYSCLK_CONF.read().SOC_CLK_SEL }, p.PCR.SYSCLK_CONF.raw & 0x00030000);
+    const source = p.PCR.SYSCLK_CONF.read().SOC_CLK_SEL;
+    const pll = source == 1;
+    clock.modify(p.PCR, "AHB_FREQ_CONF", .{ .AHB_LS_DIV_NUM = if (pll) 0 else ahb.AHB_LS_DIV_NUM, .AHB_HS_DIV_NUM = ahb.AHB_HS_DIV_NUM }, p.PCR.AHB_FREQ_CONF.raw & (if (pll) @as(u32, 0x0000ff00) else 0x0000ffff));
+    clock.modify(p.PCR, "CPU_FREQ_CONF", .{ .CPU_LS_DIV_NUM = if (pll) 0 else cpu.CPU_LS_DIV_NUM, .CPU_HS_DIV_NUM = cpu.CPU_HS_DIV_NUM, .CPU_HS_120M_FORCE = cpu.CPU_HS_120M_FORCE }, p.PCR.CPU_FREQ_CONF.raw & (if (pll) @as(u32, 0x0001ff00) else 0x0001ffff));
+    clock.modify(p.PCR, "SYSCLK_CONF", .{ .SOC_CLK_SEL = source }, p.PCR.SYSCLK_CONF.raw & 0x00030000);
+    if (pll) {
+        clock.modify(p.PCR, "AHB_FREQ_CONF", .{ .AHB_LS_DIV_NUM = ahb.AHB_LS_DIV_NUM }, p.PCR.AHB_FREQ_CONF.raw & 0x000000ff);
+        clock.modify(p.PCR, "CPU_FREQ_CONF", .{ .CPU_LS_DIV_NUM = cpu.CPU_LS_DIV_NUM }, p.PCR.CPU_FREQ_CONF.raw & 0x000000ff);
+    }
     clock.modify(aon, "EXT_WAKEUP_CNTL", .{ .EXT_WAKEUP_STATUS = @as(u8, 0), .EXT_WAKEUP_STATUS_CLR = @as(u1, 0), .EXT_WAKEUP_SEL = aon.EXT_WAKEUP_CNTL.read().EXT_WAKEUP_SEL, .EXT_WAKEUP_LV = aon.EXT_WAKEUP_CNTL.read().EXT_WAKEUP_LV, .EXT_WAKEUP_FILTER = aon.EXT_WAKEUP_CNTL.read().EXT_WAKEUP_FILTER }, aon.EXT_WAKEUP_CNTL.raw & 0xffff8000);
     clock.modify(p.LP_CLKRST, "CLK_TO_HP", .{ .ICG_HP_FOSC = @as(u1, 1), .ICG_HP_XTAL32K = @as(u1, 1), .ICG_HP_OSC32K = @as(u1, 1) }, 0xd0000000);
     clock.add(setup.row(pmu, "IMM_HP_CK_POWER", .{ .TIE_LOW_GLOBAL_BBPLL_ICG = 1 }, 1, true));

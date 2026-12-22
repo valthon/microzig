@@ -1,4 +1,4 @@
-//! No wiring; evidence per stage in the port README. Stages: s1 guards, awake control and one 100 ms sleep; s2 100 ms;
+//! No wiring; evidence per stage in the port README. Stages: s1 guards, awake control and two 100 ms sleeps; s2 100 ms;
 //! s3 100/250/500 ms retention; s4 LP drives GPIO0 high after HP requests
 //! sleep (EXT1 with 1 s timer fallback); s5 flash image deep-sleep reset;
 //! s6 reconnect, 100/500 ms sleep and host nonce echo, as C3 s6;
@@ -6,8 +6,9 @@
 //! s8 RC_FAST LP clock, XTAL-off light sleep. Send S before first sleep.
 //! USB s6: reopen after EACH detach, send USJ? after 1.5 s, answer
 //! USJ nonce=xxxxxxxx with ACK xxxxxxxx. Each exchange has a 10 s deadline.
-//! S1: reopen USB after the timer sleep. The summary includes
-//! "SELFTEST sleep_c6_s1 rom_rate: PASS|FAIL before=<n> after=<n>".
+//! S1: reopen USB after the timer sleeps. The summary includes
+//! "SELFTEST sleep_c6_s1 rom_rate: PASS|FAIL before=<n> after=<n>" and
+//! "SELFTEST sleep_c6_s1 xtal_sleep_pll: PASS|FAIL mhz=<x.xxx> rom=<n>".
 //! All summaries start after 1.5 s and repeat every 3 s. GPIO8 toggles on HAL
 //! milestones; LP_AON.STORE0 holds the latest milestone for a halted run.
 const std = @import("std");
@@ -22,6 +23,11 @@ pub const std_options = microzig.std_options(.{ .log_level = .info, .logFn = usj
 comptime {
     microzig.export_startup();
 }
+const PllRate = struct {
+    hz: u64 = 0,
+    rom: u32,
+    ok: bool = false,
+};
 const Result = struct {
     name: []const u8,
     ok: bool = false,
@@ -39,6 +45,7 @@ const Result = struct {
     diagnostics: sleep.Diagnostics = .{},
     err: ?sleep.Error = null,
     rom_rate: ?struct { before: u32, after: u32, ok: bool } = null,
+    xtal_sleep_pll: ?PllRate = null,
 };
 var last_step: u8 = 0;
 const Snapshot = struct {
@@ -78,6 +85,13 @@ fn report(results: []const Result) noreturn {
                 pass += @intFromBool(rate.ok);
                 std.log.info("SELFTEST sleep_c6_s{} rom_rate: {s} before={d} after={d}", .{
                     stage, if (rate.ok) "PASS" else "FAIL", rate.before, rate.after,
+                });
+            }
+            if (r.xtal_sleep_pll) |rate| {
+                total += 1;
+                pass += @intFromBool(rate.ok);
+                std.log.info("SELFTEST sleep_c6_s{} xtal_sleep_pll: {s} mhz={d}.{d:0>3} rom={d}", .{
+                    stage, if (rate.ok) "PASS" else "FAIL", rate.hz / 1_000_000, rate.hz / 1000 % 1000, rate.rom,
                 });
             }
             if (r.requested_us != 0) std.log.info("SELFTEST sleep_c6_s{} {s} timing requested_us={} requested_ticks={} lp_hz={} call_lp_us={} setup_us={} slept_ticks={} slept_us={} systimer_us={} sleep_active_us={} stopped_us={}", .{
@@ -178,6 +192,58 @@ fn timer_check(ms: u32, hz: u48, attachment: *usj.Attachment) Result {
     for (0..32) |i| r.ok = r.ok and memory[i] == seed +% @as(u32, @intCast(i));
     return r;
 }
+
+fn measure_cpu_hz() u64 {
+    const cs = microzig.interrupt.enter_critical_section();
+    defer cs.leave();
+
+    // ESP32-C6 TRM v1.2 registers 1.22–1.24: count HP CPU clock cycles in MPCCR.
+    const csr = microzig.cpu.csr;
+    csr.mpcmr.write(.{ .count_en = 0 });
+    csr.mpcer.write(.{ .cycle = 1 });
+    csr.mpccr.write_raw(0);
+    csr.mpcmr.write(.{ .count_en = 1 });
+    defer csr.mpcmr.write(.{ .count_en = 0 });
+
+    // TRM v1.2 §§13.3–13.4.1: SYSTIMER counts at XTAL/2.5, independent of BBPLL.
+    const timer = hal.systimer.unit(1);
+    const timer_hz = 16_000_000;
+    const start_ticks = timer.try_read() catch return 0;
+    const start_cycles = csr.mpccr.read_raw();
+    timer.wait_ticks(start_ticks, timer_hz / 100) catch return 0;
+    const end_ticks = timer.try_read() catch return 0;
+    const cycles = csr.mpccr.read_raw() -% start_cycles;
+    const elapsed_ticks = end_ticks -% start_ticks;
+    if (elapsed_ticks < timer_hz / 100) return 0;
+    return @as(u64, cycles) * timer_hz / elapsed_ticks;
+}
+
+fn xtal_sleep_pll_check(hz: u48, attachment: *usj.Attachment) PllRate {
+    const rom = hal.rom.functions;
+    const pll_hz = 160_000_000;
+    const tolerance_hz = pll_hz / 200;
+    const xtal_config = comptime hal.clocks.Config.init_comptime(40_000_000);
+    const pll_config = comptime hal.clocks.Config.init_comptime(pll_hz);
+    xtal_config.apply();
+    const wake = sleep.enter_light_sleep(.{
+        .timer_ticks = hz / 10,
+        .bench_recovery = true,
+        .usb_policy = .disconnect_and_reenumerate,
+        .usb_reattach = .{ .attachment = attachment },
+        .trace = trace,
+    }) catch return .{ .rom = rom.ets_get_cpu_frequency() };
+
+    pll_config.apply();
+    const measured_hz = measure_cpu_hz();
+    const rom_mhz = rom.ets_get_cpu_frequency();
+    return .{
+        .hz = measured_hz,
+        .rom = rom_mhz,
+        .ok = wake.timer and !wake.gpio and rom_mhz == pll_hz / 1_000_000 and
+            measured_hz >= pll_hz - tolerance_hz and measured_hz <= pll_hz + tolerance_hz,
+    };
+}
+
 pub fn main() void {
     if (hal.wdt.C6_SleepGuard.take_recovery()) |recovery| {
         if (recovery.reset != 5) {
@@ -208,10 +274,14 @@ pub fn main() void {
         _ = sleep.enter_light_sleep(.{ .gpio = .{ .pin = 8, .level = 1 } }) catch |err| {
             checks[2].ok = err == error.InvalidPin;
         };
-        if (hz == 0) report(checks[0..3]);
+        if (hz == 0) {
+            checks[0].xtal_sleep_pll = .{ .rom = hal.rom.functions.ets_get_cpu_frequency() };
+            report(checks[0..3]);
+        }
         _ = usj.wait_for_host(.from_ms(2000), &attachment);
         checks[3] = timer_check(100, hz, &attachment);
         checks[3].name = "timer_100ms";
+        checks[3].xtal_sleep_pll = xtal_sleep_pll_check(hz, &attachment);
         report(&checks);
     }
     if (hz == 0) report(&awake);

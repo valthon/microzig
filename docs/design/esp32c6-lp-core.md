@@ -161,8 +161,7 @@ the retained TIMG0-measured RC_FAST period to allow for clock drift and
 calibration rounding. The wait bound is `floor(5 × 16 × 2 × period_q19 / 2^19) + 1`
 microseconds. HP passes twice that value to the ROM delay as margin for LP bus timing.
 C6 clock configs use whole MHz, so the ROM stores the exact HP ticks per microsecond.
-The TRM describes the bus
-and clocks without specifying a worst-case load, store or fence latency. The concurrent
+The TRM describes the bus and clocks without specifying a worst-case load, store or fence latency. The concurrent
 PMU-request bench case must validate the timing budget by witnessing an old mask
 restored before the final write and checking that it stays clear afterward.
 [TRM v1.2 chs. 3, 5, §§8.2.4.2, 12.4.2.5, 14.3.6][trm]
@@ -182,7 +181,30 @@ ready and STALL is clear. [TRM v1.2 §§3.8–3.9.2 and registers 12.54–55][tr
 [TRM v1.2 §3.9.2, Fig. 3.9-1, §12.10.1 registers 12.54–12.55 and Programming Reserved Register Field][trm]
 [IDF `pmu_reg.h:3040–3053`][idf-soc] [IDF `lp_core.c:328–345`][idf-lp]
 
-### Result, fault and wake
+#### HP clock transitions during sleep
+
+C6 sleep and software o-code calibration enter undivided XTAL by speeding up CPU
+before AHB, then selecting XTAL. The HAL marks BBPLL as needing calibration when
+software o-code powers it down or when the PMU completes sleep, including sleep
+entered on XTAL. An entry that aborts before the request or is rejected by the
+PMU preserves the existing calibration state (TRM v1.2 §§12.4.2.2–3).
+
+Restore first runs any pending BBPLL calibration at undivided XTAL, whatever
+the saved CPU source: USB Serial/JTAG takes its 48 MHz clock from BBPLL even
+while the CPU runs on XTAL (TRM v1.2 §32.2). On XTAL restore, the HAL then
+slows AHB before CPU. On PLL restore, it configures the high-speed fields at
+undivided XTAL, selects the PLL, then restores its inactive low-speed fields.
+A calibration timeout leaves calibration pending for retry. An XTAL caller
+gets its clock back and the error; a PLL caller is left with both clocks at
+undivided XTAL and the ROM at 40 ticks per microsecond.
+`Config.apply` to PLL also brings both clocks to undivided XTAL before any
+pending calibration. It panics on timeout with the clocks still at undivided
+XTAL. Only successful BBPLL calibration clears the pending state. The HAL
+serializes these transitions with interrupts masked.
+[C6 TRM v1.2 §8.2.4.1][trm]
+[ESP-IDF v6.1.1 rtc_clk.c](https://github.com/espressif/esp-idf/blob/v6.1.1/components/esp_hw_support/port/esp32c6/rtc_clk.c)
+
+## Result, fault and wake
 
 - **HP input.** Write the application word, fence, and write `HP_TRIGGER_LP`. LP clears its
   software flag before acquiring the word. The application defines how to use the latest value,

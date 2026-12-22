@@ -153,7 +153,7 @@ pub fn calibrate_pll() Error!void {
 /// pmu_init.c:228–231, ocode_init.c:20–97. Power-on only; eFuse encoding
 /// version >=1 has a burned o-code. Unburned parts use bounded calibration.
 pub fn ocode_init(slow_period: u32) Error!void {
-    const version = p.EFUSE.RD_MAC_SPI_SYS_3.raw;
+    const version: u32 = @bitCast(p.EFUSE.RD_MAC_SPI_SYS_3.read());
     if (!force_ocode_timeout and ((version >> 30) & 3) * 100 + ((version >> 27) & 7) >= 1) {
         const bus = Bus.begin();
         defer bus.end();
@@ -170,6 +170,7 @@ pub fn ocode_init(slow_period: u32) Error!void {
     p.PMU.IMM_HP_CK_POWER.write(.{ .TIE_LOW_GLOBAL_BBPLL_ICG = 1 });
     diagnostic.milestone(0x19, @intFromPtr(&p.PMU.IMM_HP_CK_POWER));
     p.PMU.IMM_HP_CK_POWER.write(.{ .TIE_LOW_XPD_BBPLL = 1, .TIE_LOW_XPD_BBPLL_I2C = 1 });
+    @import("clocks/esp32_c6.zig").pll_uncalibrated = true;
     const result = calibrate_ocode(slow_period);
     try clock.restore();
     return result;
