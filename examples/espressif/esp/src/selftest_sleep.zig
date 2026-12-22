@@ -12,7 +12,7 @@
 //! S4: BOOT, 100MS/500MS/GPIO, final PASS P=12 F=0 if all pass.
 //! S3/S4 accept USB loss: a failed USB check makes the final screen FAIL.
 //! S5: BOOT, detach/reset/attach and USB probes, final PASS P=5 F=0 expected.
-//! S6: BOOT, RECONNECT/100MS/500MS, nonce exchanges, GPIO, PASS P=14 F=0 expected.
+//! S6: BOOT, RECONNECT/100MS/500MS, nonce exchanges, GPIO, ROM rate, PASS P=15 F=0 expected.
 //! In all stages any failed check instead leaves inverted FAIL with its counts,
 //! and line 2 names the first check that failed (e.g. HOST SOF) instead of DONE.
 //! CODE retains ALL original meanings documented below, including HAL 80..92,
@@ -49,7 +49,7 @@
 //! usb_serial_jtag.wait_for_host (<=2 s) records an attached host in that
 //! Attachment; its result and wait time repeat on USB as the info line
 //! "SELFTEST sleep_s6 info wait_for_host host_seen=<bool> wait_us=<n>",
-//! which is not a check: it is outside the thirteen checks, DONE and the
+//! which is not a check: it is outside the fourteen checks, DONE and the
 //! beacon. Each phase runs once; all results repeat forever on USB and the
 //! beacon. Host procedure: after EACH detach close the old COM handle and
 //! reopen the re-enumerated port; 1.5 s after opening send exactly "USJ?";
@@ -71,6 +71,9 @@
 //! reconnect, 100ms, 500ms, respectively: operation, bus_reset, cdc_in, cdc_out.
 //! Operation checks exact CONF0/INT_ENA restoration; sleep also requires timer
 //! wake and RTC elapsed minus active UNIT1 time consistent with CPU stall.
+//! The 100 ms sleep checks the ROM delay rate with a sentinel one tick/us
+//! above the normal value. Index 14 (0x7e/0xae) reports this check:
+//! "SELFTEST sleep_s6 rom_rate: PASS|FAIL before=<n> after=<n>".
 //! Appended GPIO check: index 13 (0x7d/0xad); index 12 remains DISPLAY.
 //! After the three nonce phases, GPIO0 needs no external stimulus: its pull-up
 //! is already high before rising-edge CPU delivery is enabled. High-level
@@ -284,6 +287,7 @@ var first_failed: ?u8 = null;
 fn failed_name(index: u8) []const u8 {
     if (index == 12) return "DISPLAY";
     if (build_stage == 6 and index == 13) return "GPIO IRQ";
+    if (build_stage == 6 and index == 14) return "ROM RATE";
     const names: []const []const u8 = if (build_stage == 6)
         &.{ "RECON OP", "RECON BUSRST", "RECON CDCIN", "RECON CDCOUT", "100 OP", "100 BUSRST", "100 CDCIN", "100 CDCOUT", "500 OP", "500 BUSRST", "500 CDCIN", "500 CDCOUT" }
     else
@@ -292,7 +296,7 @@ fn failed_name(index: u8) []const u8 {
 }
 
 fn show_code(code: u8) void {
-    if (code >= 0xa0 and code <= 0xad and first_failed == null) first_failed = code - 0xa0;
+    if (code >= 0xa0 and code <= 0xae and first_failed == null) first_failed = code - 0xa0;
     if (display_busy or display_final) return;
     if (display_deferred) {
         // The HAL's bounded trace has fewer than 32 milestones per call.
@@ -960,6 +964,10 @@ fn stage_six() noreturn {
     const host_wait_start = hal.time.get_time_since_boot().to_us();
     const host_seen = usj.wait_for_host(.from_ms(2000), &attachment);
     const host_wait_us = hal.time.get_time_since_boot().to_us() -% host_wait_start;
+    const rom = hal.rom.functions;
+    var rom_before: u32 = 0;
+    var rom_after: u32 = 0;
+    var rom_ok = false;
     for ([_]u32{ 0, 100, 500 }, 0..) |ms, phase| {
         const base = phase * 4;
         progress(0xe0 + @as(u8, @intCast(phase)));
@@ -977,13 +985,26 @@ fn stage_six() noreturn {
             const before_rtc = sleep.rtc_ticks();
             const before_active = hal.systimer.unit(1).read();
             if (use_oled) display_deferred = true;
-            const cause = sleep.enter_light_sleep(.{
+            const config: sleep.Config = .{
                 .timer_ticks = ticks,
                 .usb_policy = .disconnect_and_reenumerate,
                 .usb_reattach = reattach,
                 .diagnostics = &diagnostics,
                 .trace = trace,
-            }) catch |err| failed: {
+            };
+            const result = if (ms == 100) probe: {
+                const cs = microzig.interrupt.enter_critical_section();
+                defer cs.leave();
+                const real_rate = rom.ets_get_cpu_frequency();
+                rom_before = real_rate + 1;
+                rom.ets_update_cpu_frequency(rom_before);
+                const wake = sleep.enter_light_sleep(config);
+                rom_after = rom.ets_get_cpu_frequency();
+                rom.ets_update_cpu_frequency(real_rate);
+                rom_ok = if (wake) |cause| cause.timer and rom_after == rom_before else |_| false;
+                break :probe wake;
+            } else sleep.enter_light_sleep(config);
+            const cause = result catch |err| failed: {
                 results[base].err = err;
                 break :failed null;
             };
@@ -1099,7 +1120,12 @@ fn stage_six() noreturn {
             gpio_status,                                gpio_entries,
             gpio_restored,                              if (gpio_result.err) |err| @errorName(err) else "none",
         });
-        finish(pass, results.len + 1 - pass);
+        beacon(if (rom_ok) 0x7e else 0xae);
+        pass += @intFromBool(rom_ok);
+        std.log.info("SELFTEST sleep_s6 rom_rate: {s} before={d} after={d}", .{
+            if (rom_ok) "PASS" else "FAIL", rom_before, rom_after,
+        });
+        finish(pass, results.len + 2 - pass);
         if (use_oled) std.log.info("SELFTEST sleep_s6 display: {s}", .{if (display_failed) "FAIL" else "PASS"});
         std.log.info("SELFTEST sleep_s6 DONE pass={d} fail={d}", .{ display_pass, display_fail });
         report_delay(1000);

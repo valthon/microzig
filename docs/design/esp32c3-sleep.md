@@ -16,6 +16,8 @@ its defaults. IDF parity here covers the wake hardware and restart contract.
   `enter_deep_sleep`, `BootCause`, `ResetReason`, `wake_cause` and internal `startup`.
   It adapts light calls to the original implementation and keeps the original types in
   stock builds so the deep-only fields do not alter stock light-sleep binaries.
+  Light sleep sets the ROM delay rate for undivided XTAL and restores the caller's
+  exact ROM ticks per microsecond after restoring the clock on every return.
 - `hal.zig:init_sequence` calls startup before cache setup in the opted-in HAL. `port/espressif/esp/src/hal/clocks.zig:sleep` keeps the existing export.
 - `port/espressif/esp/src/hal/wdt/esp32_c3.zig:Rtc` provides the stage/reset primitives for
   the self-test. `port/espressif/esp/ld/esp32_c3/rom_functions.ld:rtc_get_reset_reason` supplies
