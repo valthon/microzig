@@ -13,6 +13,44 @@ its interrupt pending, which Nordic says can wake the chip unexpectedly; the cal
 ([nRF52840 anomaly 87](https://docs.nordicsemi.com/r/bundle/errata_nrf52840_rev3/page/err/nrf52840/rev3/latest/anomaly_840_87.html)).
 See the [design](../../../docs/design/nrf52-fpu.md).
 
+## Board targets
+
+| Board | Target under `mb.ports.nrf5x.boards` |
+| --- | --- |
+| Adafruit Circuit Playground Bluefruit | `adafruit.circuit_playground_bluefruit` |
+| BBC micro:bit v1 | `bbc.microbit_v1` |
+| BBC micro:bit v2 | `bbc.microbit_v2` |
+| nice!nano | `nicekeyboards.nice_nano` |
+| Nordic nRF52840 Dongle | `nordic.nrf52840_dongle` |
+| nRF52840 MDK | `nordic.nrf52840_mdk` |
+| Nordic PCA10040 | `nordic.pca10040` |
+| Seeed Studio XIAO nRF52840 Sense | `seeed.xiao_nrf52840_sense` |
+
+The [Circuit Playground Bluefruit examples](../../../examples/nordic/nrf5x/README.md#adafruit-circuit-playground-bluefruit)
+target the Adafruit UF2 bootloader with S140 v6. The ordinary RTC timebase
+starts on the internal LFRC and calibrates it once on startup. For BLE use
+`Ble.init(.rc)` to let MPSL start and periodically calibrate LFRC with its
+500 ppm configuration. Selecting `.crystal` waits for a crystal this board
+does not have. Standalone IEEE 802.15.4 starts the high-frequency crystal and
+uses the running LFCLK for its RTC checks. Enhanced IEEE 802.15.4 times CSL
+with TIMER3 from the high-frequency crystal, so its 40 ppm default does not
+depend on the LFCLK source.
+
+The bootloader that the board ships with, 0.2.11, skips UF2 blocks at 0xAD000 and
+above without an error: the copy ends as usual, and the image starts without that
+part. The target's flash therefore ends at 0xAD000, and the linker refuses a larger
+image. Bootloaders from 0.6.1 on write blocks up to 0xEA000: for a larger image,
+update the bootloader and derive a target with a longer flash region
+([0.2.11](https://github.com/adafruit/Adafruit_nRF52_Bootloader/blob/0.2.11/src/usb/uf2/ghostfat.c)
+`write_block`,
+[0.6.1](https://github.com/adafruit/Adafruit_nRF52_Bootloader/blob/0.6.1/Makefile)
+`DFU_APP_DATA_RESERVED`).
+
+The GD25Q16C and W25Q16JV are identified by JEDEC ID before quad enable.
+The board's shared QSPI configuration uses the slower limit of the two
+parts for each supported operation. The microphone edge follows its datasheet
+and the board schematic.
+
 ## Bluetooth LE on nRF52840
 
 In the build, derive the firmware target with the Nordic port's `with_ble` and set
