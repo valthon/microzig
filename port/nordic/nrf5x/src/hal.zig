@@ -42,6 +42,7 @@ pub const timer = @import("hal/timer.zig");
 pub const uart = @import("hal/uart.zig");
 pub const usbd = @import("hal/usbd.zig");
 pub const wdt = @import("hal/wdt.zig");
+pub const ws2812 = @import("hal/ws2812.zig");
 pub const drivers = @import("hal/drivers.zig");
 // TODO: interrupts, wifi, nfc, bt, zigbee
 

@@ -486,6 +486,7 @@ fn add_output_tests(
         }),
         .filters = &.{
             "pwm audio:",
+            "ws2812:",
         },
     }));
     tests.stdio = .inherit;

@@ -57,6 +57,7 @@ pub const input = struct {
 pub const led = struct {
     pub const ws2812 = @import("led/ws2812.zig");
 
+    pub const Color = ws2812.Color;
     pub const WS2812 = ws2812.WS2812;
 };
 

@@ -358,6 +358,28 @@ board feeds the PWM carrier into its amplifier without a filter. Below 7/8 of fu
 distorts far less. For tones alone, a 50% PWM at the
 frequency of the note (`hal.pwm`) has no carrier and no hiss.
 
+### Addressable LEDs
+
+`hal.ws2812.Ws2812` drives a WS2812-style chain from one nRF52840 pin with one PWM sequence.
+Unlike the SPI-based `drivers.led.WS2812` it needs no clock pin, and the bytes have no gaps.
+Name the part, because no bit timing suits all of them, and keep the crystal oscillator
+running until `flush` returns:
+
+```zig
+const Chain = hal.ws2812.Ws2812(.{ .instance = .pwm1, .part = .ws2812b_v5, .max_leds = 10 });
+var chain: Chain = undefined;
+
+try chain.init(hal.gpio.num(0, 13), hal.drivers.clock_device());
+try chain.write(&.{.{ .r = 8, .g = 0, .b = 0 }}); // starts the transfer and returns
+try chain.flush();
+```
+
+A 5 V chain may need a level shifter for its data input.
+
+Evidence: host tests of the words and their timing. On a Circuit Playground Bluefruit, the
+board's light sensor saw its ten LEDs, driven as `.ws2812b`, light up, and a color wheel looks
+right on them. The other parts have not run.
+
 ## PDM
 
 The nRF52840 PDM HAL supports the hardware clock frequencies and decimation
