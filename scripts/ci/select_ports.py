@@ -27,6 +27,7 @@ ROOT = Path(__file__).resolve().parents[2]
 SHARED = (
     ".gitattributes",
     ".github/actions",
+    ".github/workflows/dependencies.yml",
     ".github/workflows/ports.yml",
     ".tool-versions",
     "scripts/ci",
@@ -73,15 +74,20 @@ def direct_dependencies(package):
     return found
 
 
-def dependencies(port):
-    """Every path a port's builds and tests read, as directories and files."""
-    todo = [f"port/{port}", f"examples/{port}"]
+def closure(packages):
+    """The packages and everything they depend on, as directories and files."""
+    todo = list(packages)
     seen = set(todo)
     while todo:
         new = direct_dependencies(todo.pop()) - seen
         seen |= new
         todo += new
-    return seen - {"."}
+    return seen
+
+
+def dependencies(port):
+    """Every path a port's builds and tests read, as directories and files."""
+    return closure([f"port/{port}", f"examples/{port}"]) - {"."}
 
 
 def select(changed):

@@ -32,6 +32,10 @@ installed filename pattern and the reason for its exclusion to the script.
 `select_ports.py BASE HEAD` prints the ports the Ports workflow builds for a change, worked out
 from the build files. `test_select_ports.py` is its test; the workflow runs it first.
 
+`fetch_packages.py fetch [DIR...]` downloads every external package those package directories can
+need, lazy ones included, into the global Zig cache. The Dependencies workflow runs it and saves the
+result for the builds. `test_fetch_packages.py` is its test.
+
 ## design_docs
 
 `touched_docs.py BASE MERGED` lists the `docs/design/` docs whose `Covers:` paths a PR touches;

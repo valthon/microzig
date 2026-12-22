@@ -67,7 +67,7 @@ jobs:
             while IFS= read -r -d '' path; do
               case "$path" in
                 # Manifests anywhere and shared build inputs can affect every job.
-                core/*|build.zig|build.zig.zon|*/build.zig.zon|build-internals/*|modules/*|.tool-versions|.gitattributes|.github/workflows/*|.github/actions/*)
+                core/*|build.zig|build.zig.zon|*/build.zig.zon|build-internals/*|modules/*|.tool-versions|.gitattributes|.github/workflows/*|.github/actions/*|scripts/ci/*)
                   regz=true
                   uf2=true
                   esp_image=true
@@ -171,6 +171,10 @@ jobs:
         uses: actions/checkout@v7
       - name: Setup Zig
         uses: valthon/setup-zig@7177c1e0cada39a7894cd55e94cc04043027119d # v2.2.1-node24
+      - name: Fetch dependencies
+        uses: ./.github/actions/fetch-deps
+        with:
+          dirs: modules/openthread
       - name: Check libc formatting
         run: zig build test
         working-directory: modules/foundation-libc
