@@ -8,6 +8,7 @@ pub const calibration = @import("hal/calibration.zig");
 pub const flash = @import("hal/flash.zig");
 pub const dmac = @import("hal/dmac.zig");
 pub const sercom = @import("hal/sercom.zig");
+pub const spi = @import("hal/spi.zig");
 pub const drivers = @import("hal/drivers.zig");
 
 pub const HAL_Options = struct {

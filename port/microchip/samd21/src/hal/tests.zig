@@ -11,6 +11,9 @@ test {
     _ = @import("dmac_tests.zig");
     _ = @import("sercom.zig");
     _ = @import("sercom_rates.zig");
+    _ = @import("sercom_tests.zig");
+    _ = @import("spi.zig");
+    _ = @import("spi_tests.zig");
 }
 
 const Fake = struct {

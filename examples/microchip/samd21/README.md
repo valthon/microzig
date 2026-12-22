@@ -8,6 +8,7 @@
 | `buttons` shows both buttons and the slide switch on the red LED | yes | no |
 | `startup_self_test` checks startup, clocks, time and flash | yes | yes |
 | `dma_self_test` checks the DMA channels | yes | yes |
+| `spi_self_test` checks the SPI driver with the board's flash chip | yes | no |
 
 File names start with the target, such as `circuit_playground_express-blinky.uf2`.
 
@@ -50,6 +51,7 @@ The first four bytes name the test:
 
 - `ST21`: startup
 - `DM21`: DMA
+- `SP21`: SPI
 
 ## Startup self-test
 
@@ -141,6 +143,19 @@ must be right, and so must one that was under way on another channel. If the DMA
 has seen the error, that transfer must not end as `done`.
 
 SERCOM3 supplies triggers in SPI mode. It has no pins, so nothing on the board sees a signal.
+
+## SPI self-test
+
+`spi_self_test` uses the 2 MB flash chip on SERCOM3 and only reads from it. It reads the chip's
+identity, then the same bytes by CPU and by DMA, with lengths on both sides of the driver's DMA
+threshold.
+
+With the flash deselected it loops the output back through its own pad, PA20, at each clock
+step and in each SPI mode, and compares the time of a transfer with the clock rate. The loop-back
+buses share SERCOM3 with the flash bus, so every change between them configures the block again. One
+long write out of the internal flash needs two DMA blocks.
+
+It also measures the time of short transfers by CPU and by DMA. The driver's threshold follows from that.
 
 ## Flash result
 
@@ -269,6 +284,43 @@ Outcome codes are 0 on success, 1 not run, 2 the first transfer went wrong, 3 th
 timed out, 4 the next transfer on the channel went wrong and 5 the first destination changed
 after the stop. The beats at 0x44 are 256 if the controller takes an active
 request again after each beat; the test does not judge this value.
+
+### SPI record
+
+| Offset | Field |
+| --- | --- |
+| 0x00 | Magic bytes `53 50 32 31` (`SP21`) |
+| 0x04 | Version, currently 1 |
+| 0x08–0x0C | Pass and fail bitmasks |
+| 0x10 | Nominal CPU frequency in Hz |
+| 0x14 | Flash identity: manufacturer in the low byte, then type and capacity |
+| 0x18 | Lengths whose DMA read differs from the CPU read, a bit for each entry of the test's list |
+| 0x1C | Clock steps whose loop-back failed, a bit for each entry of the list below |
+| 0x20 | SPI modes whose test failed, bits 1–3 |
+| 0x24 | First driver error, below |
+| 0x28–0x48 | CPU cycles of a 256-byte loop-back for requests of 8, 6, 4.8, 4, 3, 2, 1, 0.4 and 0.1 MHz |
+| 0x4C | Shortest length from which on DMA is not slower than the CPU, up to 32. 33 if there is none |
+| 0x50–0x5C | CPU cycles of 4, 8, 16 and 32 bytes by CPU, at 8 MHz |
+| 0x60–0x6C | The same by DMA |
+| 0x70 | CPU cycles of the write in two blocks |
+| 0x74 | Bytes of the flash's first 1,024 that are not 0xFF. With 0 the read comparison says little |
+| 0x78–0xB8 | Zero |
+| 0xBC | CRC-32 |
+
+| Bit | Check |
+| --- | --- |
+| 0 | A flash identity of 2 MB |
+| 1 | DMA reads equal CPU reads |
+| 2 | Loop-back at each clock step, also right after a write by DMA |
+| 3 | A transfer lasts at least its time on the wire, and at most twice that |
+| 4 | Loop-back in modes 1 to 3, and the flash identity in mode 3 |
+| 5 | The flash works after the loop-back buses have used its SERCOM |
+| 6 | A selected device keeps the bus: others get `Busy` or `DeviceBusy`, and a device that is not selected `NotConnected` |
+| 7 | Transfers with interrupts masked |
+| 8 | A write of more than 65,535 bytes |
+
+Driver errors are 0 for none, 1 `Busy`, 2 `Timeout`, 3 `Overrun`, 4 `DmaFailed`, and 5 for an
+error of `init`.
 
 ### Hang record
 

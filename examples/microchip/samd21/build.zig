@@ -35,6 +35,7 @@ pub fn build(b: *std.Build) void {
         .{ .target = board, .name = "circuit_playground_express-buttons", .file = "src/buttons.zig" },
         .{ .target = board, .name = "circuit_playground_express-startup_self_test", .file = "src/startup_self_test.zig", .self_test = true },
         .{ .target = board, .name = "circuit_playground_express-dma_self_test", .file = "src/dma_self_test.zig", .self_test = true },
+        .{ .target = board, .name = "circuit_playground_express-spi_self_test", .file = "src/spi_self_test.zig", .self_test = true },
     };
 
     for (available_examples) |example| {
