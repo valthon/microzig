@@ -11,9 +11,24 @@ pub const Teardown = struct {
     handle: u16,
     epoch: u32,
     submitted: bool = false,
+    accepted: bool = false,
 
+    /// Command Status for the submitted HCI Disconnect (Core v6.2 Vol 4 Part E §§7.1.6 and 7.7.15).
+    pub fn observe_command_status(self: *Teardown, packet: []const u8) void {
+        if (!self.submitted or packet.len != 6 or packet[0] != 0x0f or packet[1] != 4 or
+            std.mem.readInt(u16, packet[4..6], .little) != 0x0406)
+            return;
+        self.accepted = packet[2] == 0;
+    }
+
+    /// 0x16, Connection Terminated by Local Host (Core v6.2 Vol 1 Part F §2.22), only follows
+    /// the local Disconnect. 0x22, LL Response Timeout, follows it when the termination ends on
+    /// its timer because the peer's acknowledgement never arrived (Vol 4 Part E §7.1.6), but
+    /// another procedure's timeout can also end the link with 0x22 before the Disconnect is
+    /// refused, so 0x22 counts only after the controller has accepted the Disconnect.
     pub fn matches(self: Teardown, handle: u16, epoch: u32, reason: u8) bool {
-        return self.submitted and self.handle == handle and self.epoch == epoch and reason == 0x16;
+        if (!self.submitted or self.handle != handle or self.epoch != epoch) return false;
+        return reason == 0x16 or (reason == 0x22 and self.accepted);
     }
 };
 
@@ -90,6 +105,16 @@ test "teardown only excludes its submitted local disconnect" {
     try std.testing.expect(!target.matches(7, 4, 0x16));
     try std.testing.expect(!target.matches(8, 3, 0x16));
     try std.testing.expect(target.matches(7, 3, 0x16));
+    // Another procedure's timeout drained before the Disconnect's Command Status.
+    try std.testing.expect(!target.matches(7, 3, 0x22));
+    target.observe_command_status(&.{ 0x0f, 4, 0x02, 1, 0x06, 0x04 });
+    try std.testing.expect(!target.matches(7, 3, 0x22));
+    target.observe_command_status(&.{ 0x0f, 4, 0, 1, 0x05, 0x04 });
+    try std.testing.expect(!target.accepted);
+    target.observe_command_status(&.{ 0x0f, 4, 0, 1, 0x06, 0x04 });
+    try std.testing.expect(target.matches(7, 3, 0x22));
+    try std.testing.expect(!target.matches(7, 4, 0x22));
+    try std.testing.expect(!target.matches(7, 3, 0x08));
 }
 
 test "overlapping deadline and terminal observations are inconclusive" {

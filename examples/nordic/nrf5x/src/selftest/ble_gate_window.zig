@@ -216,6 +216,14 @@ pub const Event = struct {
     }
 };
 
+/// The reasons a Disconnection Complete gives the host that sent the Disconnect: 0x16,
+/// Connection Terminated by Local Host (Core v6.2 Vol 1 Part F §2.22), or 0x22, LL Response
+/// Timeout, when the termination ends on its timer because the peer's acknowledgement never
+/// arrived (Vol 4 Part E §7.1.6).
+pub fn local_termination(reason: u8) bool {
+    return reason == 0x16 or reason == 0x22;
+}
+
 pub const HostLink = struct {
     handle: ?u16,
     epoch: u32,
@@ -288,8 +296,7 @@ pub const Trial = struct {
             .disconnected => |reason| {
                 if (event.handle != before.handle or !self.active(before) or after.handle != null or after.epoch != before.epoch +% 1)
                     return .none;
-                // Core v6.2 Vol 1 Part F §2.22 assigns 0x16 to the local host.
-                self.end = .{ .reason = reason, .own_disconnect = self.disconnect_command == .accepted and reason == 0x16 };
+                self.end = .{ .reason = reason, .own_disconnect = self.disconnect_command == .accepted and local_termination(reason) };
                 return .closed;
             },
         }
@@ -456,6 +463,29 @@ test "ble_gate: only a matching Disconnection Complete can close a trial" {
     trial.observe_command_status(accepted, active);
     try std.testing.expectEqual(.closed, trial.observe(local, active, ended));
     try std.testing.expectEqual(.completed, trial.classify(.completed, true));
+
+    // The termination timer expired before the peer acknowledged the gate's own Disconnect.
+    const unacknowledged = Event.parse(&.{ 5, 4, 0, 1, 0, 0x22 }).?;
+    trial = .{};
+    try std.testing.expectEqual(.opened, trial.observe(connected, idle, active));
+    trial.disconnect_command = .sent;
+    trial.observe_command_status(accepted, active);
+    try std.testing.expectEqual(.closed, trial.observe(unacknowledged, active, ended));
+    try std.testing.expectEqual(Trial.End{ .reason = 0x22, .own_disconnect = true }, trial.end.?);
+    try std.testing.expectEqual(.completed, trial.classify(.completed, true));
+
+    trial = .{};
+    try std.testing.expectEqual(.opened, trial.observe(connected, idle, active));
+    trial.disconnect_command = .sent;
+    trial.observe_command_status(refused, active);
+    try std.testing.expectEqual(.closed, trial.observe(unacknowledged, active, ended));
+    try std.testing.expectEqual(.failed, trial.classify(.completed, true));
+
+    trial = .{};
+    try std.testing.expectEqual(.opened, trial.observe(connected, idle, active));
+    trial.disconnect_command = .sent;
+    try std.testing.expectEqual(.closed, trial.observe(unacknowledged, active, ended));
+    try std.testing.expectEqual(.failed, trial.classify(.completed, true));
 }
 
 test "ble_gate: only 0x3e before SMP traffic is an establishment void" {
