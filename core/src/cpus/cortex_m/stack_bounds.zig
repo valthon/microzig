@@ -30,6 +30,13 @@ pub fn mpu_minimum_size(address_mask: u32) ?usize {
     return @as(usize, 1) << @as(u5, @intCast(@ctz(address_mask)));
 }
 
+/// The smallest guard that catches every exception entry. With the FPU on, an
+/// entry can reserve 0x68 bytes and write only the lowest 0x20 of them (Armv7-M
+/// ARM DDI0403E.e B1.5.7), so a smaller guard would be stepped over.
+pub fn mpu_guard_size(minimum_size: usize, fpu: bool) usize {
+    return if (fpu) @max(minimum_size, 128) else minimum_size;
+}
+
 /// Place the whole guard above occupied memory. The alignment padding and
 /// guard consume stack space, never globals or memory returned by heap().
 pub fn mpu_guard(low: usize, top: usize, minimum_size: usize) ?Guard {
@@ -87,6 +94,17 @@ test "MPU implemented minimum region size" {
     try std.testing.expectEqual(@as(?usize, 256), mpu_minimum_size(0xffffff00));
     try std.testing.expectEqual(@as(?usize, 1024), mpu_minimum_size(0xfffffc00));
     try std.testing.expectEqual(@as(?usize, null), mpu_minimum_size(0));
+}
+
+test "MPU guard contains an exception frame with floating-point state" {
+    try std.testing.expectEqual(@as(usize, 32), mpu_guard_size(32, false));
+    try std.testing.expectEqual(@as(usize, 256), mpu_guard_size(256, true));
+
+    const guard = mpu_guard(0x20000101, 0x20001000, mpu_guard_size(32, true)).?;
+    try std.testing.expectEqual(@as(usize, 0), guard.base % (guard.limit - guard.base));
+    // The lowest stack pointer that is still outside the guard.
+    const frame = guard.limit - 0x68;
+    try std.testing.expect(frame >= guard.base);
 }
 
 test "heap exhausting the stack cannot produce a usable limit or guard" {

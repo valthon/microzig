@@ -32,7 +32,9 @@ what happens next.
 | Cortex-M0, or a core of the second row without an MPU | none | |
 
 The smallest region an MPU supports differs between chips, so the code probes it through RBAR
-instead of assuming it. The guard is one such region, aligned to its size. Privileged code
+instead of assuming it. The guard is one such region, aligned to its size, and at least 128 bytes
+when `microzig_options.cpu.enable_fpu` is set, so that the larger exception frame of code with
+floating-point state cannot step over it ([nrf52-fpu.md](nrf52-fpu.md)). Privileged code
 keeps the default memory map wherever no enabled region applies (PRIVDEFENA). The whole MPU is off
 inside HardFault and NMI, so that a fault handler can still run.
 

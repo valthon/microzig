@@ -122,6 +122,50 @@ fn trampoline() void {
         : .{ .memory = true });
     unreachable;
 }
+/// Holds core 1 off, then leaves it in the bootrom's launch wait, the state the
+/// rest of the firmware and a ROM reboot expect (rp2350-non-secure.md, Core).
+fn reset_core1() void {
+    hal.hw.set_alias(chip.PSM).FRCE_OFF.write(.{ .PROC1 = 1 });
+    const off_by = now() + 100_000;
+    while (chip.PSM.FRCE_OFF.read().PROC1 != 1 and now() < off_by) {}
+    hal.hw.clear_alias(chip.PSM).FRCE_OFF.write(.{ .PROC1 = 1 });
+}
+
+const Core1Fpu = enum(u32) { pending, pass, wrong_state, wrong_result };
+var core1_fpu: Core1Fpu = .pending;
+var dividend: f32 = 1;
+
+/// The state `launch_core1_with_stack` gives core 1, and one FPU division.
+fn check_core1_fpu() void {
+    const fpu = microzig.cpu.peripherals.fpu;
+    const fpccr = fpu.FPCCR.read();
+    const control = asm volatile ("mrs %[value], control"
+        : [value] "=r" (-> u32),
+    );
+    const state_ok = fpccr.ASPEN == 1 and fpccr.LSPEN == 1 and fpccr.LSPACT == 0 and fpu.FPDSCR == 0 and control & 4 == 0;
+    const third = @as(*volatile f32, &dividend).* / 3;
+    const result: Core1Fpu = if (!state_ok)
+        .wrong_state
+    else if (@as(u32, @bitCast(third)) != 0x3eaa_aaab)
+        .wrong_result
+    else
+        .pass;
+    @atomicStore(Core1Fpu, &core1_fpu, result, .release);
+    while (true) asm volatile ("wfe");
+}
+
+fn run_core1_fpu() bool {
+    reset_core1();
+    defer reset_core1();
+    @atomicStore(Core1Fpu, &core1_fpu, .pending, .release);
+    hal.multicore.launch_core1_with_stack(check_core1_fpu, &stack);
+    const deadline = now() + 500_000;
+    while (@atomicLoad(Core1Fpu, &core1_fpu, .acquire) == .pending and now() < deadline) device.poll(&controller);
+    const result = @atomicLoad(Core1Fpu, &core1_fpu, .acquire);
+    emit("INFO case=core1_fpu result={t}", .{result});
+    return result == .pass;
+}
+
 const cases = [_][]const u8{ "init_default", "init_granted", "no_dcp", "no_fpu" };
 fn run_case(index: usize) bool {
     // Stop before overwriting RAM or shared records (§3.1.2).
@@ -150,12 +194,7 @@ fn run_case(index: usize) bool {
         chip.CLOCKS.CLK_PERI_DIV.write_raw(0x20000);
     }
     defer {
-        hal.hw.set_alias(chip.PSM).FRCE_OFF.write(.{ .PROC1 = 1 });
-        const off_by = now() + 100_000;
-        while (chip.PSM.FRCE_OFF.read().PROC1 != 1 and now() < off_by) {}
-        // Back to the bootrom's launch wait, the state the rest of the
-        // firmware and a ROM reboot expect (rp2350-non-secure.md, Core).
-        hal.hw.clear_alias(chip.PSM).FRCE_OFF.write(.{ .PROC1 = 1 });
+        reset_core1();
         if (index == 1) {
             chip.ACCESSCTRL.CFGRESET.write_raw(0xacce0001);
             hal.watchdog.disable();
@@ -193,12 +232,17 @@ fn run_case(index: usize) bool {
 }
 fn run_all() void {
     var passed: usize = 0;
+    // Secure and separate from the cases: an FPU context live in the trampoline
+    // would change what they test.
+    const fpu_ok = run_core1_fpu();
+    if (fpu_ok) passed += 1;
+    emit("TEST core1_fpu {s} observed", .{if (fpu_ok) "PASS" else "FAIL"});
     for (cases, 0..) |name, i| {
         const ok = run_case(i);
         if (ok) passed += 1;
         emit("TEST {s} {s} observed", .{ name, if (ok) "PASS" else "FAIL" });
     }
-    emit("SUMMARY pass={} fail={} skip=0 board={s}", .{ passed, cases.len - passed, board });
+    emit("SUMMARY pass={} fail={} skip=0 board={s}", .{ passed, cases.len + 1 - passed, board });
 }
 pub fn main() void {
     device = .init();

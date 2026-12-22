@@ -383,7 +383,12 @@ pub const atomic = struct {
     }
 };
 
-/// Enables the FPU.
+/// Enables the FPU and automatic, lazy preservation of its state in exceptions,
+/// so interrupt handlers may use it. The state is set explicitly because an image
+/// that a bootloader starts with a jump inherits the bootloader's.
+///
+/// Executes no FPU instruction, so no floating-point context is active
+/// afterwards. Call it before interrupts are enabled.
 ///
 /// NOTE: This function is automatically called on cpu startup if the cpu has
 /// an fpu and hard float is enabled. HALs also call this in the startup of
@@ -412,6 +417,22 @@ pub inline fn enable_fpu() void {
             .r2 = true,
             .memory = true,
         });
+
+    // The Cortex-M55's FPDSCR has a field that must not be zero.
+    if (cortex_m == .cortex_m55) return;
+
+    // Armv7-M ARM DDI0403E.e B3.2.21 (FPCCR), B3.2.23 (FPDSCR), B1.4.4
+    // (CONTROL). A stale LSPACT would make the first FPU instruction write to
+    // the address left in FPCAR.
+    peripherals.fpu.FPCCR.modify(.{ .LSPACT = 0, .LSPEN = 1, .ASPEN = 1 });
+    peripherals.fpu.FPDSCR = 0;
+    asm volatile (
+        \\mrs r0, control
+        \\bic r0, r0, #4
+        \\msr control, r0
+        \\dsb
+        \\isb
+        ::: .{ .r0 = true, .memory = true });
 }
 
 /// The RAM vector table used. You can swap interrupt handlers at runtime here.
@@ -518,7 +539,8 @@ pub fn protect_main_stack(low: usize, top: usize) bool {
         const address_mask = @as(u32, mpu.RBAR.read().ADDR) << 5;
         mpu.RBAR.write(saved_base);
         mpu.RASR.write(saved_attributes);
-        const minimum_size = stack_bounds.mpu_minimum_size(address_mask) orelse return false;
+        const region_size = stack_bounds.mpu_minimum_size(address_mask) orelse return false;
+        const minimum_size = stack_bounds.mpu_guard_size(region_size, microzig.options.cpu.enable_fpu);
         const guard = stack_bounds.mpu_guard(low, top, minimum_size) orelse return false;
         if (guard.limit >= main_stack_pointer()) return false;
         mpu.RASR.modify(.{ .ENABLE = 0 });
@@ -594,6 +616,16 @@ pub const startup_logic = struct {
     }
 
     pub fn _start() callconv(.c) noreturn {
+        // First, so that the memory routines below cannot meet a disabled FPU.
+        if (microzig.options.cpu.enable_fpu and has_fpu) {
+            enable_fpu();
+        } else if (microzig.options.cpu.enable_fpu and !has_fpu) {
+            @compileError(
+                \\FPU enable requested though the chip doesn't appear to have an FPU.
+                \\
+            ++ fpu_error_helper_message);
+        }
+
         microzig.utilities.initialize_system_memories(.auto);
         initialize_stack_protection();
 
@@ -613,15 +645,6 @@ pub const startup_logic = struct {
                 : [_vector_table] "r" (&ram_vector_table),
                   [_VTOR_ADDRESS] "r" (&peripherals.scb.VTOR),
                 : .{ .memory = true, .r0 = true, .r1 = true });
-        }
-
-        if (microzig.options.cpu.enable_fpu and has_fpu) {
-            enable_fpu();
-        } else if (microzig.options.cpu.enable_fpu and !has_fpu) {
-            @compileError(
-                \\FPU enable requested though the chip doesn't appear to have an FPU.
-                \\
-            ++ fpu_error_helper_message);
         }
 
         if (@hasField(types.peripherals.SystemControlBlock, "SHCSR")) {
