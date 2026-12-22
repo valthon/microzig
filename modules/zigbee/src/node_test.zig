@@ -14,7 +14,8 @@ const Store = zigbee.datasets.Store(*Flash, 3, limits: {
 });
 const Node = zigbee.Node(.{ .Datasets = Store });
 
-var core_open = false;
+/// Whether the fake core session is open: between `ezb_core_init` and `ezb_core_deinit`.
+pub var core_open = false;
 var reject_core_init = false;
 var frame: ?*c.ezb_radio_frame_t = null;
 
@@ -41,14 +42,14 @@ fn entropy(bytes: []u8) error{EntropyUnavailable}!void {
     @memset(bytes, 1);
 }
 
-const FaultFixture = struct {
+pub const FaultFixture = struct {
     memory: [1536]u8 = @splat(0xff),
     flash: Flash = undefined,
     clock: drivers.base.ClockDevice.TestDevice = .init(),
     fake: radio_test.Fake = .{},
     node: Node = undefined,
 
-    fn init(self: *FaultFixture) !void {
+    pub fn init(self: *FaultFixture) !void {
         self.flash = .{ .mem = &self.memory };
         try self.node.init(.{
             .allocator = std.testing.allocator,
@@ -371,4 +372,33 @@ test "node retries deferred receive and sleep without a radio wake" {
     node.process();
     try std.testing.expectEqual(@as(?bool, false), fake.rx_idle);
     try std.testing.expectEqual(null, node.next_deadline());
+}
+
+test "the package exports the portable application layer beside the ESP node" {
+    const on_off = zigbee.zcl.clusters.on_off;
+    const device: zigbee.Device = comptime .{ .role = .router, .endpoints = &.{.{
+        .id = 1,
+        .profile = .home_automation,
+        .device_id = 0x0100,
+        .servers = &.{
+            zigbee.zcl.clusters.basic.instance(.{ .power_source = .mains_single_phase }),
+            zigbee.zcl.clusters.identify.instance(.{}),
+            on_off.instance(.{ .on_off = false }),
+        },
+        .clients = &.{},
+    }} };
+    const Light = struct {
+        on: bool = false,
+        pub fn attribute_changed(light: *@This(), _: anytype, change: zigbee.AttributeChange) void {
+            if (change.as(1, on_off.attributes.on_off)) |on| light.on = on;
+        }
+    };
+    const App = zigbee.Application(zigbee.testing.FakeBackend, Light, device);
+    var backend: zigbee.testing.FakeBackend = .{};
+    var light: Light = .{};
+    var app: App = .{};
+    try app.init(&backend, &light, .{});
+    try app.process();
+    try std.testing.expectEqual(zigbee.Phase.starting, app.phase_now());
+    try app.deinit();
 }

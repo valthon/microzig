@@ -93,6 +93,7 @@ Sections, in order (leave out a section that does not apply; never leave a headi
 | [Thread on the ESP32-C6 and ESP32-H2](esp-openthread.md) | Thread 1.4 radio contracts on the ESP MAC, crypto accelerators, entropy, examples (design) |
 | [Zigbee stack choice](zigbee.md) | candidate stacks, licences and porting surface for Zigbee (proposal) |
 | [Zigbee on ESP](zigbee-esp.md) | ESP Zigbee package over the 802.15.4 interface and the pending hardware integration |
+| [Zigbee application API](zigbee-api.md) | portable endpoints, clusters, attributes, commands and commissioning over a Zigbee backend (design) |
 | [ESP CLIC trap path and interrupt API](esp-clic.md) | CLIC levels, threshold and nesting for the S31 and P4, consumer trace (design) |
 | [ESP32-S31 bring-up](esp32-s31.md) | Phase 1 target and board, plus Phase 2 PSRAM, RAM reclaim, PLL_F240M and memory protection; [implemented Phase 3](esp32-s31-multicore.md) for core 1, per-core CLIC, cross-core signalling and core-0 RTOS FP contexts; passes on the Waveshare ESP32-S31-Zero |
 | [ESP32-S31 multicore and FP contexts](esp32-s31-multicore.md) | One-shot secondary launch, local CLIC, FROM_CPU doorbells and eager core-0 task FP state |
