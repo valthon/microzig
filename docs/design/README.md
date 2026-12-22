@@ -84,6 +84,7 @@ Sections, in order (leave out a section that does not apply; never leave a headi
 | [nRF52840 Bluetooth LE](nrf-ble.md) | SoftDevice Controller glue, MPSL ownership, the BLE host's internal operation rules |
 | [nRF52840 Bluetooth LE and IEEE 802.15.4 coexistence](nrf-ble-ieee802154-coex.md) | MPSL timeslots for the 802.15.4 driver, resource moves, preemption outcomes |
 | [ESP shared registers and the SYSTIMER counter read](esp-shared-registers.md) | atomic updates of multi-owner ESP registers, bounded counter snapshot |
+| [ESP RAM placement check](esp-ram-placement.md) | linked-image check for flash references in code that runs with the flash cache off |
 | [ESP flash, partition table and NVS](esp-flash-nvs.md) | cache-safe flash access, image protection, ESP-IDF-compatible NVS and its power-loss order |
 | [Key-value flash store](kv-store.md) | power-loss-safe store on raw flash, flash backends per port |
 | [ESP32-C6/H2 IEEE 802.15.4 radio](esp-ieee802154.md) | portable radio implementation design, ESP MAC backend and harness |
