@@ -16,7 +16,8 @@ Playground Express, which boots through its UF2 bootloader.
 
 This doc covers what later drivers build on: the chip definition, startup, clocks, time, GPIO,
 internal flash and the memory layout of UF2 boards. Peripheral drivers that share a state machine
-with an ISR or with DMA (USB, SERCOM, DMAC, I2S, touch) get their own design.
+with an ISR or with DMA (USB, SERCOM, DMAC, I2S, touch) get their own design: [DMAC](samd21-dmac.md)
+and [SERCOM](samd21-sercom.md) so far.
 
 ## Code map
 
@@ -29,11 +30,12 @@ with an ISR or with DMA (USB, SERCOM, DMAC, I2S, touch) get their own design.
   APB rate, known at comptime. `enable_bus` and `disable_bus`: a peripheral's APB gate. `connect`
   and `disconnect`: a generic clock channel, named by its `CLKCTRL` ID. `hal/clock_channels.zig`: the
   record of the connected channels and the rules for them, apart from the registers.
-- `port/microchip/samd21/src/hal/time.zig`: `get_time_since_boot`, `get_ticks`, `sleep_us`,
+- `port/microchip/samd21/src/hal/time.zig`: `get_time_since_boot`, `get_ticks`, `Timeout`, `sleep_us`,
   `sleep_ms`, and the SysTick handler.
 - `port/microchip/samd21/src/hal/calibration.zig`: factory calibration values and serial number.
 - `port/microchip/samd21/src/hal/gpio.zig`, `hal/flash.zig`, `hal/drivers.zig`: pins, internal
   flash, and the adapters to the base driver interfaces.
+- `port/microchip/samd21/src/hal/dmac.zig`: DMA channels, described in [DMAC](samd21-dmac.md).
 - `port/microchip/samd21/build.zig`: the chip and board targets, with the memory each may use.
 - `port/microchip/samd21/src/hal/atomic.zig`: the atomic library calls the compiler emits, since
   ARMv6-M has no exclusive access instructions. Portable drivers use them.
@@ -113,7 +115,8 @@ instance's name.
 - **SysTick priority is 0.** The SysTick handler runs at the highest maskable priority, so no
   interrupt can observe a wrap that hardware has acknowledged and the handler has not counted.
   NMI and HardFault handlers must not read time.
-- **Interrupts are not masked for a whole SysTick period.** A longer mask loses one period.
+- **Interrupts are not masked for a whole SysTick period.** A longer mask loses one period of the time
+  since boot. Driver time-outs end all the same (see Time base).
 - **Shared registers.** `GCLK` indirect accesses, `PM.APBxMASK`, `PORT.PMUX` and `NVMCTRL` commands
   are read-modify-write or multi-step, and each runs in a critical section. Pin output,
   direction and toggle use the set, clear and toggle registers and need none.
@@ -139,7 +142,7 @@ instance's name.
 | --- | --- | --- | --- |
 | Generator 0 and the DFLL | `hal.init` | hardware | later writes only through a future power driver |
 | Generators 1, 3 to 8 | the image, through `clocks` | drivers | generator 1 is kept for a crystal reference; a driver takes a generator as a parameter. With a DFLL clock, they can select OSC8M as a 1 MHz source |
-| Generator 2 | hardware reset (32 kHz, for the watchdog) | WDT, RTC | the software reset in step 6 restores its reset setting, unless an earlier image locked it until the next power-up; the HAL leaves it |
+| Generator 2 | hardware reset (32 kHz, for the watchdog) | WDT, RTC, SERCOM time-outs | the software reset in step 6 restores its reset setting, unless an earlier image locked it until the next power-up; the HAL leaves it |
 | Record of connected channels | `clocks.connect`, `disconnect`; startup step 6 clears it | `clocks` | starts empty with RAM, before a root `init` runs; only inside a critical section |
 | SysTick | `time` when `time_base = .systick` | `time` | an image that installs its own SysTick handler must select `.none`; otherwise a compile error |
 | `epoch` | the SysTick handler | `time`, any context | word-sized; read inside a critical section together with the counter |
@@ -152,7 +155,7 @@ instance's name.
 | --- | --- | --- |
 | 1 | Mask interrupts; stop and clear SysTick; clear pending SysTick and PendSV and reset SCR; disable and clear all NVIC lines and reset system handler and NVIC priorities | A debugger or a serial bootloader can start the image without a reset |
 | 2 | Write `VTOR` with the flash table, unless core already installed a RAM table | The UF2 bootloader does this; a debugger that starts the image does not |
-| 2a | Unlock PM through PAC0, restore reset AHB and APB masks, and unlock SYSCTRL, GCLK, NVMCTRL and PORT. Wait for NVMCTRL READY, set PM.SLEEP to Idle 0 and disable inherited PM, SYSCTRL and NVMCTRL interrupt sources | DS 11.6.1, 16.6.2.6, 16.8, 17.8 and 22.8 |
+| 2a | Unlock PM through PAC0, restore reset AHB and APB masks, and unlock SYSCTRL, GCLK, NVMCTRL, PORT and DMAC. Clear `DMAC.CTRL`, which holds `DMAENABLE`, and wait until `DMAENABLE` reads 0. Wait for NVMCTRL READY, set PM.SLEEP to Idle 0 and disable inherited PM, SYSCTRL and NVMCTRL interrupt sources | DS 11.6.1, 16.6.2.6, 16.8, 17.8, 20.6.2.2 and 22.8. A DMA channel of an earlier image could write to the new image's RAM |
 | 3 | Set `NVMCTRL.CTRLB`: `MANW`, and the larger of the current and the new wait states | ER 1.11.2; DS Table 37-42 |
 | 4 | OSC8M: `ENABLE` set, `ONDEMAND` clear, `PRESC` divide by 1 for `.osc8m` and by 8 (the reset value) otherwise, calibration and range unchanged; wait `OSC8MRDY` | The next steps move the CPU to it; it resets to a divider of 8 (DS 17.8.9) |
 | 5 | Wait for any inherited GCLK synchronization. If generator 0 runs from the DFLL: wait `DFLLRDY`, write `DFLLCTRL` as `ENABLE` and `ONDEMAND`, wait `DFLLRDY`. Then write generator 0 to OSC8M; wait `SYNCBUSY` | DS 15.6.2.6. After a reset this changes nothing |
@@ -227,6 +230,25 @@ Reading, inside a critical section:
 3. Pending: the wrap happened and is not yet counted. Read the counter again; it belongs to
    `epoch + 1`.
 
+**Time-outs of drivers** (`time.Timeout`). While interrupts are masked, one wrap stays pending
+and later ones are lost, so `get_ticks` stops advancing beyond that and jumps back by one period at each
+lost wrap. A plain comparison with a deadline further away than that would never end. Every driver wait
+that is not a count of register reads therefore uses one helper:
+
+- It holds the last value of `get_ticks`, the cycles counted so far, and the limit: the time-out in
+  cycles of the clock's fastest rate, rounded up as for a delay.
+- Each check adds the difference to the last value. If the value went back, a wrap was lost, and it adds
+  one period to the difference. The value can go back by less than a period only, so the sum is right.
+- It has expired when the sum reaches the limit.
+- `Timeout.since` counts from an earlier value of `get_ticks`. Until its first check it can miss lost wraps,
+  which only makes the wait longer.
+
+The sum never runs ahead of real time, so a wait never ends early. It ends with interrupts masked for any
+length, in a critical section, an ISR or a panic handler. It misses time only if two checks are more than
+a period, 262 ms, apart while interrupts are masked, and then the wait is longer. Waits check in a loop,
+so this needs a foreign mask or a halt of that length. Drivers with such waits need
+`time_base = .systick`; with `.none` they do not compile.
+
 Alternatives considered: TC4 with TC5 is the only 32-bit timer pair on the 48-pin package, and the
 Circuit Playground Express needs both for infrared and for audio pacing. The RTC counts at most
 32 kHz and each read crosses clock domains. Both can become another `time_base` value if a
@@ -250,6 +272,7 @@ board needs time to run in standby, where SysTick stops.
 | `hal.init` | called once, from Reset | restarts time from 0; only startup calls it | no |
 | `time.get_time_since_boot`, `get_ticks` | from startup step 1 on, returns 0: SysTick is stopped with its counter at 0, `epoch` is 0 and nothing is pending. A panic handler or logger may call it | yes | yes, except NMI and HardFault |
 | `time.sleep_us`, `sleep_ms` | panics: time does not advance. A panic handler must not call it | yes | only if the ISR's priority is below SysTick's, or for less than one period |
+| `time.Timeout` | no driver can wait yet; time stands still | yes | yes, except NMI and HardFault |
 | `clocks.enable_bus`, `disable_bus`, `connect`, `disconnect` | no | yes | yes |
 | `clocks.configure_generator` | no | yes, before connecting users | no |
 | `gpio` | yes | yes | yes |
@@ -359,7 +382,7 @@ until the test overwrites it.
 | Device on the board | Pins | Peripheral |
 | --- | --- | --- |
 | USB | PA24, PA25 | USB device, DFLL following start-of-frame |
-| 10 NeoPixels | PB23 | SERCOM5 as SPI, fed by DMAC, one SPI byte group per bit |
+| 10 NeoPixels | PB23 | SERCOM5 as SPI, fed by DMAC |
 | LIS3DH accelerometer | PA00, PA01, interrupt PA13 | SERCOM1 I2C, EIC |
 | 2 MB SPI flash | PA16, PA20, PA21, select PB22 | SERCOM3 SPI, DMAC |
 | Microphone (PDM) | clock PA10, data PA08 | I2S receive, DMAC |
@@ -383,8 +406,8 @@ The board also fixes these pin properties:
 
 Other pins are inputs without a pull after reset (DS 23.6.2.1).
 
-Three conflicts follow. The NeoPixels and I2C on the pads both use SERCOM5, so an image that uses both
-drives the NeoPixels another way. TC4 and TC5 belong to infrared and audio, which is why the time
+Three conflicts follow. The NeoPixels and I2C on the pads both use SERCOM5 and share it in time
+([SAMD21 SERCOM](samd21-sercom.md)). TC4 and TC5 belong to infrared and audio, which is why the time
 base does not use them. PA30 is also the debug clock, SWCLK: once an image drives the amplifier's
 shutdown pin, a debug probe can attach only under reset.
 
@@ -401,13 +424,14 @@ shutdown pin, a debug probe can attach only under reset.
   without a read request holds the bus until it is synchronized (DS 17.6.14), and in USB recovery
   without start-of-frame there may be nothing to synchronize with. So the test requests each read,
   waits for `DFLLRDY` with a time limit, and skips the comparison if USB recovery does not set it.
-- The test connects a channel that nothing uses, twice, then to another generator, before and after
+- `startup_self_test` connects a channel that nothing uses, twice, then to another generator, before and after
   `disconnect`, and records how `CLKCTRL` read.
-- The test runs under the watchdog. After a hang or a panic the next start stores the step it
-  happened in and goes back to the bootloader. A reset leaves the watchdog's channel on generator 2. The
-  data sheet disagrees with itself on whether that clock is on (DS 8.3.1 and 14.8 against Tables 15-3 and
-  15-4), and a `CLKEN` that reads 0 does not settle it. So the test connects the channel to generator 5 in
-  either case. It locks the two, because startup step 6 would undo that. A test whose watchdog does not start stores that and does not run.
+- Every self-test runs under the watchdog. After a hang or a panic the next start stores the test and
+  the step it happened in and goes back to the bootloader. A reset leaves the watchdog's channel on generator 2.
+  The data sheet disagrees with itself on whether that clock is on (DS 8.3.1 and 14.8 against Tables 15-3
+  and 15-4), and a `CLKEN` that reads 0 does not settle it. So the tests connect the channel to generator 5
+  in either case. They lock the two, because startup step 6 would undo that. A test whose watchdog does not
+  start stores that and does not run.
 - The examples build the same test for the board target. There it also shows that the image runs
   behind the bootloader, with its vector table at `0x2000`, and `CURRENT.UF2` returns the record.
 - A run from reset cannot show the writes that restore a reset value. The example's README lists them.

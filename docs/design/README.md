@@ -114,5 +114,7 @@ Sections, in order (leave out a section that does not apply; never leave a headi
 | [RP2xxx sleep, dormant and POWMAN low power](rp2xxx-low-power.md) | RP2040/RP2350 sleep and dormant entry, clock restore, wake sources, POWMAN P1 restart and wake reason |
 | [WCH CH32V ADC, timers, flash, watchdogs, RTC and CAN](ch32v-peripherals.md) | CH32V20x/V30x HAL drivers, family differences, USBD and CAN sharing |
 | [SAMD21 startup, clocks and time base](samd21.md) | SAMD21 chip definition, startup order, clock choices, SysTick time base, UF2 memory layout, Circuit Playground Express board |
+| [SAMD21 DMA controller](samd21-dmac.md) | channel claims, one-block transfers, results, stopping a transfer, priorities |
+| [SAMD21 SERCOM drivers](samd21-sercom.md) | interrupt-driven I2C with bus recovery, SPI, UART, NeoPixels through SPI, time sharing of SERCOM5 |
 | [CH32V startup and time base](ch32v-startup.md) | clock handoff, time-base ownership, startup profiles and driver admission |
 | [CI selection and image comparison](ci.md) | when jobs run, port selection from the build files, package cache, firmware image comparison |
