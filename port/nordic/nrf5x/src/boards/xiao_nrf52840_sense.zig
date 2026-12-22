@@ -75,8 +75,9 @@ pub const imu_scl = gpio.num(0, 27);
 pub const imu_sda = gpio.num(0, 7);
 pub const imu_int1 = gpio.num(0, 11);
 pub const imu_address: nrf.i2c.Address = @fromBackingInt(0x6a);
-/// Provisional identity pending the bench measurement of the sensor axes.
-pub const imu_mount = microzig.drivers.imu.Mount.identity;
+/// Measured with `imu_mount_check` (#211): the LSM6DS3TR-C sits rotated 180° about board z,
+/// so board +x and +y are chip -x and -y.
+pub const imu_mount = microzig.drivers.imu.Mount.nx_ny_z;
 
 // Seeed's Sense variant.cpp D19–D21. The same Zephyr board DTS marks the
 // microphone enable active high and specifies S0H1 for both power pins.

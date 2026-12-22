@@ -3,6 +3,7 @@
     .fingerprint = 0x485c8762b6f2f539,
     .version = "0.0.0",
     .dependencies = .{
+        .fusion = .{ .path = "../../../modules/fusion", .lazy = true },
         .example_support = .{ .path = "../../shared" },
         .openthread = .{ .path = "../../../modules/openthread", .lazy = true },
         .microzig = .{ .path = "../../.." },
