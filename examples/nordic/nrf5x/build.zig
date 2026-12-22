@@ -54,7 +54,7 @@ pub fn build(b: *std.Build) void {
         }) });
         test_step.dependOn(&b.addRunArtifact(tests).step);
     }
-    for ([_][]const u8{ "change_log", "color_wheel", "commands", "fifo_order", "handover", "light_steps", "menu", "pad_reading", "probe_log", "reset_cause", "stream_stats", "terminal", "tone_detector", "tones", "touch_stats" }) |name| {
+    for ([_][]const u8{ "bootloader_request", "change_log", "color_wheel", "commands", "fifo_order", "handover", "light_steps", "menu", "pad_reading", "probe_log", "reset_cause", "stream_stats", "terminal", "tone_detector", "tones", "touch_stats" }) |name| {
         const tests = b.addTest(.{ .root_module = b.createModule(.{
             .root_source_file = b.path(b.fmt("src/circuit_playground_bluefruit/{s}.zig", .{name})),
             .target = b.graph.host,

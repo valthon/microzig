@@ -11,11 +11,14 @@ HALs and register definitions for nrf5x devices
 Build with `zig build -Dexample=circuit_playground -Doptimize=ReleaseSmall`
 in this directory, or select an individual example below. Double-tap Reset and
 copy the UF2 to the bootloader drive. These images target the S140 v6 layout.
+Opening and closing the serial port of an example at 1200 baud also starts the
+bootloader, as on Arduino. `usb_cdc` and `selftest` do that on the line `uf2`
+instead, and `red_led` has no serial port.
 
-`selftest` and `usb_cdc` start a watchdog that nothing can stop, and it keeps
-running when the bootloader loads another image. The examples for this board
-service it. An image of your own must call `board.feed_bootloader_fallback()`
-regularly, or the watchdog resets it once.
+`selftest` and `usb_cdc` start a watchdog. The Reset button stops it, but it keeps
+running when the line `uf2` starts the bootloader, and so in the next image. The
+examples for this board service it. An image of your own must call
+`board.feed_bootloader_fallback()` regularly, or the watchdog resets it once.
 
 What an example prints only once, it prints shortly after a terminal has opened
 the port. If your terminal does not set DTR, press a key.

@@ -3,11 +3,13 @@ const microzig = @import("microzig");
 const cdc = @import("cdc_console");
 const nrf = microzig.hal;
 const usb = microzig.core.usb;
+const bootloader_request = @import("bootloader_request.zig");
 const Terminal = @import("terminal.zig").Terminal;
 
 pub const Console = struct {
     device: nrf.usbd.USBD,
     controller: Controller = .init,
+    bootloader_watch: bootloader_request.Watch = .{},
     terminal: Terminal = .{},
     /// The configuration that `terminal` belongs to.
     terminal_generation: u32 = 0,
@@ -30,12 +32,16 @@ pub const Console = struct {
         return .{ .device = .init() };
     }
 
-    /// Serve USB. Also services a watchdog that an earlier image left running, so call
-    /// it at least every few seconds.
+    /// Serve USB. Restarts into the bootloader when the host asks for it by
+    /// closing the port at 1200 baud. Also services a watchdog that an earlier image
+    /// left running, so call it at least every few seconds.
     pub fn poll(self: *Console) void {
         microzig.board.feed_bootloader_fallback();
         cdc.poll(&self.device, &self.controller);
         self.send_offered();
+        const port = self.serial() orelse return;
+        if (self.bootloader_watch.update(port.line_coding.bit_rate.native(), port.dtr_drops()))
+            microzig.board.reboot_to_bootloader();
     }
 
     pub fn serial(self: *Console) ?*usb.drivers.CDC.Runtime {
