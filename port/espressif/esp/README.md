@@ -2006,8 +2006,10 @@ synchronization is a no-op in IDF (`clk_utils.c`, `FLASH_CPU_CLK_SRC_BINDED` is 
 peripheral retention or ADC monitor profile is installed. Interrupts remain masked through restoration.
 SYSTIMER time is not compensated; `rtc_ticks()` counts LP_SLOW_CLK ticks through sleep (§12.4.3).
 Calibrate that clock before converting ticks to a duration. Internal I2C writes use the ROM form
-without read-back of self-clearing/write-only bits. A genuine PLL calibration timeout restores
-the divider fields, keeps CPU on XTAL, updates ROM frequency bookkeeping and returns an error.
+without read-back of self-clearing/write-only bits. A sleep attempt that restores the
+caller's clock also restores the caller's exact ROM ticks per microsecond. A genuine PLL
+calibration timeout restores the PLL divider fields, keeps the CPU on undivided XTAL with the
+matching ROM value and returns an error.
 The modem clock maps are opened temporarily for analog transactions and then restored; permanent
 clock-init map changes were avoided to keep Wi-Fi behavior identical.
 
@@ -2192,7 +2194,8 @@ reboot. S10 configures LP input GPIO2 and active-low EXT1 through `clocks.sleep`
 §§7.7,12.4.2.2,12.10.2–3; deep-reset cause §8.2.2.7; LP SRAM retention §5.3.2).
 
 C6 `selftest_sleep_c6_s1` checks awake counter and
-validation/USB guards; s2 sleeps 100 ms; s3 checks 100/250/500 ms, runtime SRAM patterns and clock
+validation/USB guards, then sleeps 100 ms with USB detached (reopen the port to read the summary)
+and checks that the ROM delay rate the application set survives the sleep; s2 sleeps 100 ms; s3 checks 100/250/500 ms, runtime SRAM patterns and clock
 restoration; s4 has the LP core drive GPIO0 high internally, with a one-second timer fallback and
 separate GPIO cause/pin checks (no wiring); s5 detects timer/deep-reset plus a retained LP memory
 counter on reboot and builds only for the `esp32_c6` image-boot target; s6 reconnects without

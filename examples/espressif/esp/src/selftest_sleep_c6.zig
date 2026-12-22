@@ -1,4 +1,4 @@
-//! No wiring; evidence per stage in the port README. Stages: s1 guards/awake control; s2 100 ms;
+//! No wiring; evidence per stage in the port README. Stages: s1 guards, awake control and one 100 ms sleep; s2 100 ms;
 //! s3 100/250/500 ms retention; s4 LP drives GPIO0 high after HP requests
 //! sleep (EXT1 with 1 s timer fallback); s5 flash image deep-sleep reset;
 //! s6 reconnect, 100/500 ms sleep and host nonce echo, as C3 s6;
@@ -6,6 +6,8 @@
 //! s8 RC_FAST LP clock, XTAL-off light sleep. Send S before first sleep.
 //! USB s6: reopen after EACH detach, send USJ? after 1.5 s, answer
 //! USJ nonce=xxxxxxxx with ACK xxxxxxxx. Each exchange has a 10 s deadline.
+//! S1: reopen USB after the timer sleep. The summary includes
+//! "SELFTEST sleep_c6_s1 rom_rate: PASS|FAIL before=<n> after=<n>".
 //! All summaries start after 1.5 s and repeat every 3 s. GPIO8 toggles on HAL
 //! milestones; LP_AON.STORE0 holds the latest milestone for a halted run.
 const std = @import("std");
@@ -36,6 +38,7 @@ const Result = struct {
     stopped_us: u64 = 0,
     diagnostics: sleep.Diagnostics = .{},
     err: ?sleep.Error = null,
+    rom_rate: ?struct { before: u32, after: u32, ok: bool } = null,
 };
 var last_step: u8 = 0;
 const Snapshot = struct {
@@ -63,18 +66,26 @@ fn report(results: []const Result) noreturn {
     hal.time.sleep_ms(1500);
     while (true) {
         var pass: usize = 0;
+        var total = results.len;
         for (results) |r| {
             pass += @intFromBool(r.ok);
             std.log.info("SELFTEST sleep_c6_s{} {s}: {s} ticks={} active_us={} wake=0x{x} reject=0x{x} error={s} step=0x{x}", .{
                 stage,              r.name,               if (r.ok) @as([]const u8, "PASS") else "FAIL", r.elapsed, r.active_us,
                 r.diagnostics.wake, r.diagnostics.reject, if (r.err) |err| @errorName(err) else "none",  last_step,
             });
+            if (r.rom_rate) |rate| {
+                total += 1;
+                pass += @intFromBool(rate.ok);
+                std.log.info("SELFTEST sleep_c6_s{} rom_rate: {s} before={d} after={d}", .{
+                    stage, if (rate.ok) "PASS" else "FAIL", rate.before, rate.after,
+                });
+            }
             if (r.requested_us != 0) std.log.info("SELFTEST sleep_c6_s{} {s} timing requested_us={} requested_ticks={} lp_hz={} call_lp_us={} setup_us={} slept_ticks={} slept_us={} systimer_us={} sleep_active_us={} stopped_us={}", .{
                 stage,         r.name,     r.requested_us, r.requested_ticks, r.hz,         r.call_lp_us, r.setup_us,
                 r.slept_ticks, r.slept_us, r.active_us,    r.sleep_active_us, r.stopped_us,
             });
         }
-        std.log.info("SELFTEST sleep_c6_s{} DONE pass={} fail={}", .{ stage, pass, results.len - pass });
+        std.log.info("SELFTEST sleep_c6_s{} DONE pass={} fail={}", .{ stage, pass, total - pass });
         hal.time.sleep_ms(3000);
     }
 }
@@ -102,7 +113,7 @@ fn timer_check(ms: u32, hz: u48, attachment: *usj.Attachment) Result {
     timer_window = .{};
     defer timer_window = null;
     const before = Snapshot.read();
-    const cause = sleep.enter_light_sleep(.{
+    const config: sleep.Config = .{
         .timer_ticks = ticks,
         .bench_recovery = true,
         .power_down_xtal = stage == 8,
@@ -110,7 +121,26 @@ fn timer_check(ms: u32, hz: u48, attachment: *usj.Attachment) Result {
         .usb_reattach = .{ .attachment = attachment },
         .diagnostics = &r.diagnostics,
         .trace = trace,
-    }) catch |err| failed: {
+    };
+    const result = if (stage == 1) probe: {
+        const cs = microzig.interrupt.enter_critical_section();
+        defer cs.leave();
+        const rom = hal.rom.functions;
+        const real_rate = rom.ets_get_cpu_frequency();
+        const sentinel = real_rate + 1;
+        rom.ets_update_cpu_frequency(sentinel);
+        const wake = sleep.enter_light_sleep(config);
+        const after = rom.ets_get_cpu_frequency();
+        // A PLL calibration timeout leaves XTAL and its own ROM rate: keep it.
+        if (after == sentinel) rom.ets_update_cpu_frequency(real_rate);
+        r.rom_rate = .{
+            .before = sentinel,
+            .after = after,
+            .ok = if (wake) |cause| cause.timer and after == sentinel else |_| false,
+        };
+        break :probe wake;
+    } else sleep.enter_light_sleep(config);
+    const cause = result catch |err| failed: {
         r.err = err;
         break :failed null;
     };
@@ -169,18 +199,22 @@ pub fn main() void {
     const hz = ticks_per_second();
     const awake = [_]Result{.{ .name = "awake_control", .ok = hz > 0 and
         (hal.systimer.unit(1).read() -% active) / 16 >= 100_000 }};
+    var attachment: usj.Attachment = .{};
     if (stage == 1) {
-        var checks = [_]Result{ awake[0], .{ .name = "usb_loss_guard" }, .{ .name = "invalid_pin" } };
+        var checks = [_]Result{ awake[0], .{ .name = "usb_loss_guard" }, .{ .name = "invalid_pin" }, .{ .name = "timer_100ms" } };
         _ = sleep.enter_light_sleep(.{ .bench_recovery = true, .timer_ticks = hz }) catch |err| {
             checks[1].ok = err == error.UsbSerialJtagActive;
         };
         _ = sleep.enter_light_sleep(.{ .gpio = .{ .pin = 8, .level = 1 } }) catch |err| {
             checks[2].ok = err == error.InvalidPin;
         };
+        if (hz == 0) report(checks[0..3]);
+        _ = usj.wait_for_host(.from_ms(2000), &attachment);
+        checks[3] = timer_check(100, hz, &attachment);
+        checks[3].name = "timer_100ms";
         report(&checks);
     }
     if (hz == 0) report(&awake);
-    var attachment: usj.Attachment = .{};
     const host = usj.wait_for_host(.from_ms(2000), &attachment);
     if (stage == 7) watchdog_test(hz, &attachment);
     if (stage == 8 and p.LP_CLKRST.LP_CLK_CONF.read().FAST_CLK_SEL != 0)
