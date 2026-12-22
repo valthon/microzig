@@ -7,8 +7,8 @@ Covers: core/src/cpus/cortex_m/memory.zig, core/src/interrupt.zig, port/nordic/n
 Bluetooth LE on the nRF52840 ([#101](https://github.com/valthon/microzig/issues/101)). Nordic's
 SoftDevice Controller (SDC) runs the link layer and Nordic's Multiprotocol Service Layer (MPSL)
 schedules the radio; both are prebuilt libraries from `sdk-nrfxlib`. Everything above HCI is ours:
-the Zig host that the ESP port runs over Espressif's controller moves out of the ESP port and
-becomes the host for both chips. The nRF glue is an HCI transport with a command dispatcher, the
+the [Zig host](ble-host.md) in `drivers/src/ble/`, which the ESP port also runs over Espressif's
+controller. The nRF glue is an HCI transport with a command dispatcher, the
 MPSL plumbing (vectors, priorities, clocks, low-priority service) and a static memory pool.
 
 It does not implement a link layer, run the SDC on any chip but the nRF52840, write internal flash
@@ -31,12 +31,11 @@ The layout as implemented; a change to a name here changes this doc in the same 
 
 | Path | Role |
 | --- | --- |
-| `drivers/src/base/HCI_Transport.zig` | Port-agnostic HCI transport (pointer + vtable): send command, send ACL, receive one packet with a timeout, clock. Replaces `wire.Transport` in the host. |
-| `drivers/src/base/SMP_Crypto.zig` | Port-agnostic SMP crypto provider (pointer + vtable): random bytes, P-256 key-pair and DH jobs that the caller starts, steps and cancels, and one AES-128 block encryption on the chip's AES hardware, `encrypt_fn: *const fn (*anyopaque, key: *const [16]u8, block: *const [16]u8) Error![16]u8`, with key, block and result big-endian (FIPS-197 byte order), which the host's AES-CMAC, f4, f5, f6, g2 and `ah` run on (AES through the provider). Lifted from `smp.Crypto` so ports implement it without depending on the host; its contract is traced below. |
-| `drivers/src/ble/` | The host, moved from `port/espressif/esp/src/hal/radio/ble/` (`host.zig`, `protocol.zig`, `gatt.zig`, `smp.zig`, `smp_bond.zig`, `smp_crypto.zig` and their in-file tests), exported as `microzig.drivers.ble`. Imports only `std` and `drivers.base`. Host changes, each specified below: the identity setting; the drain before `CommandFailed` (Reply slot); the Session's `key_pair` and `dhkey` states with their one-PDU hold, and one job step at the top of `Host.poll` (P-256 is sliced); a `ConnectionParameters` argument on `connect_address` and `connect_named` (Connection parameters); `start_security`, the non-blocking first half of `secure` (Gate); and host operation ownership: one outbox per owner with a flush that never waits and a `Host.tx` slot kept for an owed response, the security guard at a frame's first fragment, three kinds of pass (outer, procedure, command), the command slot with its `lost` opcodes, deferred security commands with a link epoch and the `SecurityTimeout` outcome, the cancel of a lost LE Create Connection, the host-owned Disconnect of an untracked link and Set Scan Enable off, deadlines judged after a `receive`, the bond save in outer and procedure passes, the `ControllerReset` report, packet classes, `secure` joining pending work, and the SMP timer bound to submission (Host operation ownership); and every AES block through the provider's `encrypt_fn`: `smp_crypto.zig` builds AES-CMAC on it and its functions take the provider; the bond `Store` vtable's functions take it as an argument (`load_fn(ctx, peer, crypto)`, `save_fn(ctx, bond, crypto)`, `remove_fn(ctx, peer, crypto)`), since all three run `ah`, and `smp_bond.Error` gains `CryptoFailed`; `Host` passes its configured provider to every `Store` call (AES through the provider). Every implementer and direct caller of `Store` changes with it: the host tests' stores (`host.zig:FailingStore`, `smp.zig:TestStore`), `smp_bond_test.zig` and `selftest_ble_smp.zig` (rows below). The host tests' providers (`host.zig:UnusedCrypto`, `smp.zig:TestCrypto`) gain `encrypt_fn`. |
-| `port/espressif/esp/src/hal/radio/bluetooth.zig` | Keeps `Controller`; `transport()` returns an `HCI_Transport`. `host` stays as a re-export of `microzig.drivers.ble.host`. `smp_hardware.zig` implements `SMP_Crypto` on the C6 ECC block, finishing each job in its first step. Today's provider is a `const smp.Crypto` with a null context (`bluetooth.zig:security_crypto`), which has nowhere to keep a job between `start_fn` and `step_fn`; it becomes a caller-owned `Provider` struct that holds one job, which `bluetooth.zig` exports as the type `SecurityProvider` in place of the `security_crypto` constant. Its `start_fn(.dh)` checks the peer's point with `ecc.verify` (`hal/ecc.zig`: canonical coordinates, then the hardware's point-verification mode) and refuses an off-curve point there, as the contract requires; today the check happens only inside `ecc.multiply`. The controller ABI hooks `controller_key` and `controller_dh` keep calling the one-shot functions, which need no job. Its `encrypt_fn` runs one ECB block on the C6 AES accelerator through `hal.aes.crypt` (TRM §19.4 block transform), not software AES. |
-| `port/espressif/esp/build.zig`, `port/espressif/esp/src/hal/radio/ble/smp_bond_test.zig` | `build.zig` drops its `ble_host_tests` artifact: the host's tests run from `drivers/`. `smp_bond_test.zig` stays in the ESP port: it is an NVS-backed integration test that imports the HAL's `nvs` module, so moving it would break the rule that `drivers/src/ble/` imports only `std` and `drivers.base`. It reaches the moved `smp_bond.zig` and `smp_crypto.zig` through a `drivers` module import, the form `build.zig` already uses for its host tests. Its `load`, `save` and `remove` calls pass the host tests' deterministic provider (`smp.TestCrypto`, whose `encrypt_fn` is `std.crypto`'s AES), so its RPA cases run `ah` through the provider interface; its direct `ah` call passes the same provider, as does every direct caller of `smp_crypto`'s functions (`smp.zig` and this test). |
-| `examples/espressif/esp/src/selftest_ble_smp.zig`, `selftest_coex_ble_peer.zig`, `ble_bench.zig` | The ESP examples that call `connect_address` or `connect_named`. They pass `ConnectionParameters.default`, which is today's parameter set, so their behavior does not change. `selftest_ble_smp.zig` also passes `ble.security_crypto` to `configure_security` and calls its `random_fn` with a null context; it gains a `ble.SecurityProvider` variable and passes that provider's interface instead, also to its direct bond store calls (`remove`, and the `load` checks after a pairing and after a removal), which now take the provider. It checks the C6 provider's `encrypt_fn` against FIPS-197 Appendix C.1, the Core's Appendix D `ah` vector and its f5 vector (Evidence). The new gate peer (`selftest_ble_gate_peer.zig`, below) creates its own `ble.SecurityProvider` the same way. |
+| `drivers/src/base/HCI_Transport.zig` | Port-agnostic HCI transport (pointer + vtable): send command, send ACL, receive one packet with a timeout, clock. |
+| `drivers/src/base/SMP_Crypto.zig` | Port-agnostic SMP crypto provider (pointer + vtable): random bytes, P-256 key-pair and DH jobs that the caller starts, steps and cancels, and one AES-128 block encryption on the chip's AES hardware, `encrypt_fn: *const fn (*anyopaque, key: *const [16]u8, block: *const [16]u8) Error![16]u8`, with key, block and result big-endian (FIPS-197 byte order), which the host's AES-CMAC, f4, f5, f6, g2 and `ah` run on (AES through the provider). Ports implement it without depending on the host; its contract is traced below. |
+| `drivers/src/ble/` | The host shared with the ESP port, exported as `microzig.drivers.ble`; imports only `std` and `drivers.base`. [ble-host.md](ble-host.md) maps its files and its API. The rules it follows for operations that outlive a call are below (Host operation ownership), as are the sliced P-256 jobs (P-256 is sliced), the bond `Store`'s use of the provider (AES through the provider) and `start_security`'s part in the pairing gate (Gate). |
+| `port/espressif/esp/src/hal/radio/ble/controller.zig`, `smp_hardware.zig` | The ESP side of both interfaces, exported through `bluetooth.zig`: `Controller.transport()` returns an `HCI_Transport`, and `smp_hardware.zig:Provider` (exported as `SecurityProvider`) implements `SMP_Crypto` on the ECC and AES blocks. The app owns the provider, which holds one job and finishes it in its first step. Its `start_fn(.dh)` refuses an off-curve point there, with `ecc.verify`. The controller ABI hooks `controller_key` and `controller_dh` call one-shot functions, which need no job. |
+| `port/espressif/esp/src/hal/radio/ble/smp_bond_test.zig` | An integration test of the bond adapter over the HAL's `nvs` module. It is in the ESP port because `drivers/src/ble/` imports only `std` and `drivers.base`. |
 | `core/src/cpus/cortex_m/memory.zig`, `port/nordic/nrf5x/src/hal.zig` | Cortex-M C ABI memory routines. The nRF HAL exports strong `memcpy`, `memset` and `memmove` only with `hal.ble`. |
 | `port/nordic/nrf5x/src/hal/radio/ble.zig` | `Ble`: the caller-owned handle (state, SDC pool, reply slot, entropy ring), `init` (MPSL), `enable` (SDC), `service`, `low_priority_stats`, `transport()`, HFCLK and temperature. One routing pointer `owner: ?*Ble`. |
 | `port/nordic/nrf5x/src/hal/radio/ble/hci_command.zig` | Pure: validate an HCI command packet, call the matching `sdc_hci_cmd_*` through a function table, encode Command Complete or Command Status. |
@@ -57,7 +56,7 @@ The layout as implemented; a change to a name here changes this doc in the same 
 
 ### Opt-in
 
-- **Host location.** The host goes to `drivers/src/ble/`, not `modules/`. `ARCHITECTURE.md`
+- **Host location.** The host is in `drivers/src/ble/`, not `modules/`. `ARCHITECTURE.md`
   reserves `modules/` for packages MicroZig does not depend on, and its IEEE 802.15.4 section puts
   protocol stacks that sit on a base interface there: an OpenThread wrapper over
   `IEEE802154_Radio`. The BLE host differs: it is MicroZig's own Zig code, not a wrapped external
@@ -74,24 +73,24 @@ The layout as implemented; a change to a name here changes this doc in the same 
   `eabi` target selects (nrfxlib `mpsl/Kconfig`); the build fails if the file is missing. Multirole
   is the only variant with both advertiser and central; the smaller variants are a later size
   option. The translated module is a HAL import named `nrf_sdc`. The app also sets
-  `microzig_options.hal.ble = true`, a new `HAL_Options` field (default false). `hal.zig` imports
+  `microzig_options.hal.ble = true`, a `HAL_Options` field (default false). `hal.zig` imports
   `nrf_sdc` only inside `if (microzig.options.hal.ble)`, so the option without `with_ble` fails to
   compile on the missing module, and the doc comment on the option says to use `with_ble`. The
   reverse (a `with_ble` target without the option) cannot be detected, since Zig has no
   `@hasImport`, and needs no check: the unreferenced module adds nothing, and archive members are
   linked only when referenced.
 - **Off means unchanged.** With `hal.ble` false, `default_interrupts`, `hal.init`, `hal.time` and
-  every API refused below compile as today, and targets not derived through `with_ble` carry no new
-  import. The PR adds `scripts/image_compare.sh`: it builds every non-radio nRF and ESP example at
-  the base and head commits and compares the SHA-256 of each image. So that it cannot pass without
-  comparing anything, the script fails when the two commits are the same, when an example fails to
-  build at either commit, or when it compared no image. The PR reports the result with the list of
-  images compared.
+  the APIs refused below contain no BLE code, and targets not derived through `with_ble` carry no
+  BLE import. `scripts/image_compare.sh` checks this: it builds every non-radio
+  nRF and ESP example at the base and head commits and compares the images
+  ([what it leaves out](../../scripts/README.md#firmware-image-comparison)). So that
+  it cannot pass without comparing anything, the script fails when the two commits are the same,
+  when an example fails to build at either commit, or when it compared no image.
 - **Undefined symbols.** The libraries' imports (libc and `__aeabi_*` helpers) cannot be read from
   the headers. The BLE example's link is the gate: a missing symbol fails the build, and the
   implementation lists what it provides. Archive members are linked only when referenced, so a link
   that pulled none proves nothing: the gate counts only when the linked image's symbol table holds
-  `mpsl_init` and `sdc_enable`, and the PR shows that listing.
+  `mpsl_init` and `sdc_enable`.
 
 ### Lifetime and state
 
@@ -352,7 +351,7 @@ The layout as implemented; a change to a name here changes this doc in the same 
     and f4, f6 and g2 about 5 ms each, all inside one Session entry call (bench diagnostic on the
     XIAO nRF52840 Sense, ReleaseSmall: a `selftest_p256` build with an added timing line, MPSL off;
     a `selftest_ble` build timed one software block at the same figure with MPSL running). One block alone exceeds the slice budget, so slicing the software cannot meet it. The chips have AES hardware,
-    so the host uses it: `SMP_Crypto` gains `encrypt_fn` (signature in the Code map), one AES-128
+    so the host uses it: `SMP_Crypto` has `encrypt_fn` (signature in the Code map), one AES-128
     block, key and block big-endian as in FIPS-197, synchronous. `smp_crypto.zig` builds AES-CMAC
     on it (subkeys from the encryption of the zero block, RFC 4493 §2.3), `f4`, `f5`, `f6`, `g2`
     and `ah` take the provider, and so do the bond `Store`'s `load`, `save` and `remove`, each of
@@ -394,14 +393,14 @@ The layout as implemented; a change to a name here changes this doc in the same 
     stays only in the host tests' deterministic provider, through which the host tests check the
     CMAC against RFC 4493's examples and f4, f5, f6, g2 and `ah` against the Core's Appendix D
     vectors (Spec rules).
-  - **Driving it from the host.** `SMP_Crypto` gains `start_fn`, `step_fn` and `cancel_fn` in
-    place of `key_pair_fn` and `dh_fn` (consumer trace below). The Session gains two states,
+  - **Driving it from the host.** `SMP_Crypto` has `start_fn`, `step_fn` and `cancel_fn`
+    (consumer trace below). The Session has two states for them,
     `key_pair` and `dhkey`, in which its job runs, and a one-PDU hold (Design tables, Session
-    jobs). `negotiate` starts the key-pair job where it called `key_pair_fn`, and the Session
+    jobs). `negotiate` starts the key-pair job, and the Session
     enters `key_pair`; a responder still sends its Pairing Response at once, since that PDU carries
     no key. The peer's Pairing Public Key, received in the Session state `.public_key`, starts the
-    DH job where `dh_fn` was called, and the Session enters `dhkey`. When a job ends, the Session
-    continues exactly where the synchronous call used to return: after the key pair, an initiator
+    DH job, and the Session enters `dhkey`. When a job ends, the Session
+    continues where the job's result is needed: after the key pair, an initiator
     calls `Session.public_key()`, the function that queues its Pairing Public Key, and enters
     `.public_key`; after the DHKey, the nonce, a responder's `Session.public_key()`, `confirm` and
     the PDUs that follow. While a job runs the peer may already have sent one PDU: the initiator's
@@ -446,24 +445,21 @@ The layout as implemented; a change to a name here changes this doc in the same 
       415 + 434 + 434 = 1283 units, plus short draw steps.
 
     These counts are of units that make progress. A key-pair job's draw steps that find too few
-    bytes in the pool add to them, but those steps end by the draw deadline, 63.5 ms after the
-    job's first step, plus one pass (Timing budget, key-pair job draw). At one unit per `poll`
-    pass, an app whose passes are at most 13 ms apart during pairing, on both sides, finishes
-    1283 units in about 16.7 s; at 20 ms the same units take about 25.7 s. In Passkey Entry a side whose
-    passkey is not yet entered owes its first Pairing Confirm until it is (`smp.zig:passkey_confirm`,
+    bytes in the pool add to them, but those steps end by the draw deadline, 63.5 ms after the job's
+    first step, plus one pass (Timing budget, key-pair job draw). At one unit per `poll` pass, an
+    app whose passes are at most 13 ms apart during pairing, on both sides, finishes 1283 units in
+    about 16.7 s; at 20 ms the same units take about 25.7 s. In Passkey Entry a side whose passkey
+    is not yet entered owes its first Pairing Confirm until it is (`smp.zig:passkey_confirm`,
     `confirm_owed`), inside the same stretch. At the 13 ms figure, about 13.2 s of the timer remain
-    for that entry after the short-draw allowance. Numeric Comparison's confirmation comes after
-    the nonce exchange, before DHKey Check, in a stretch with no job. The slice budget is 1 ms,
-    so the app's poll interval sets the bound. A host blocked in `secure` polls back to back, and
-    then the stretch is the jobs' back-to-back run times plus the passes between units. Before
-    the split, those job times summed to about 226 + 235 + 235 ms, under 0.7 s.
-    Against a peer on another stack, its own key generation replaces its share of the
-    units. The doc comments on `poll` and `configure_security` give the 13 ms figure. A procedure
-    that times out cancels its job. The ESP host restarted its timer on every PDU it accepted
-    (`smp.zig:receive_pdu`, the deadline update at its end), more often than §3.4 requires on
-    reception; the moved host follows §3.4: on reception only Security Request, Pairing Request
-    and Keypress Notification reset it, and on sending, the transport's acceptance of each PDU does
-    (Host operation ownership, SMP timer). The bound above uses that rule.
+    for that entry after the short-draw allowance. Numeric Comparison's confirmation comes after the
+    nonce exchange, before DHKey Check, in a stretch with no job. The slice budget is 1 ms, so the
+    app's poll interval sets the bound. A host blocked in `secure` polls back to back, and then the
+    stretch is the jobs' back-to-back run times plus the passes between units. Against a peer on another
+    stack, its own key generation replaces its share of the units. The doc comments on `poll` and
+    `configure_security` give the 13 ms figure. A procedure that times out cancels its job. The
+    host's timer follows §3.4: on reception only Security Request, Pairing Request and Keypress
+    Notification reset it, and on sending, the transport's acceptance of each PDU does (Host
+    operation ownership, SMP timer). The bound above uses that rule.
   - **Key pair: one per pairing, generated in place.** Core v6.2 Vol 3 Part H §2.3.6: "A device
     shall generate a new public/private key-pair after every pairing (successful or failed)." Every
     `negotiate` starts a new key-pair job, and the key lives in the Session, which lives only for
@@ -624,7 +620,7 @@ The layout as implemented; a change to a name here changes this doc in the same 
   neither NCS (`mpsl_init.c` connects TIMER, RTC and RADIO) nor nrf-mpsl connects one, so the glue
   sets ECB to priority 0 as the list says and binds its vector to the glue's reset path (Vectors).
   An app that sets any line to 0 later breaks the contract; the doc comment on `hal.ble` says so.
-- **Vectors.** Only when `hal.ble` is set, `default_interrupts` gains:
+- **Vectors.** Only when `hal.ble` is set, `default_interrupts` has:
   - RADIO, RTC0 and TIMER0 → `MPSL_IRQ_*_Handler`;
   - POWER_CLOCK → `MPSL_IRQ_CLOCK_Handler` (MPSL ignores events it does not own, `mpsl.rst`).
     Ignoring an event does not clear it, so a POWER event whose interrupt is enabled re-enters
@@ -770,7 +766,7 @@ This is the Zig form of nrf-mpsl's `Peripherals` ownership struct.
 | RTC1 | `hal.time` | `hal.rtc.Rtc` has no `.rtc1`. |
 | TIMER0 | MPSL | `hal.timer.Timer` has no `.timer0`. |
 | RADIO | MPSL, or a timeslot owner | MPSL owns the vector. With both options set, it forwards RADIO events to the IEEE 802.15.4 driver during its timeslot. |
-| CLOCK, POWER_CLOCK | MPSL | `clocks.hfxo.*` and `clocks.lfclk.*` are compile errors. `usbd` requests the crystal with `hal.ble.hfclk_request()`, which calls `mpsl_clock_hfclk_src_request` (the non-deprecated form, `mpsl_clock.h`), and waits by polling `mpsl_clock_hfclk_src_is_running` with `service` in the loop, as nrf-mpsl does (`hfclk.rs`), for at most 14 ms (ten times the 1400 µs worst-case ramp, `mpsl_clock.h`); a negative return from the request or the deadline is `error.HfclkUnavailable` to `usbd`. The coexistence driver holds its own counted request while enabled. The deadline is checked between `service` calls and a call in flight finishes, so the wait is bounded by 14 ms plus one `service` call (which can include a `rand_poll` wait). [usb-device.md](usb-device.md) gains this rule in the same PR; without BLE its "start HFXO before polling" rule is unchanged. |
+| CLOCK, POWER_CLOCK | MPSL | `clocks.hfxo.*` and `clocks.lfclk.*` are compile errors. `usbd` requests the crystal with `hal.ble.hfclk_request()`, which calls `mpsl_clock_hfclk_src_request` (the non-deprecated form, `mpsl_clock.h`), and waits by polling `mpsl_clock_hfclk_src_is_running` with `service` in the loop, as nrf-mpsl does (`hfclk.rs`), for at most 14 ms (ten times the 1400 µs worst-case ramp, `mpsl_clock.h`); a negative return from the request or the deadline is `error.HfclkUnavailable` to `usbd`. The coexistence driver holds its own counted request while enabled. The deadline is checked between `service` calls and a call in flight finishes, so the wait is bounded by 14 ms plus one `service` call (which can include a `rand_poll` wait). Without BLE, the "start HFXO before polling" rule of [usb-device.md](usb-device.md) applies. |
 | TEMP | MPSL | `hal.temp` is a compile error. `hal.ble.temperature()` calls `mpsl_temperature_get`, which takes about 50 µs (`mpsl_temp.h`). The coexistence driver samples through this function from foreground service. |
 | ECB | MPSL | The host's AES blocks run on it through `mpsl_ecb_block_encrypt_extended`, the access `mpsl.rst` lists for ECB (`mpsl_ecb.h`). `sdc_soc.h` restricts NRF_ECB to "the provided APIs" while the SDC is enabled but provides none in this release; that `mpsl_ecb.h` is the permitted one is an inference (AES through the provider). The vector resets; whether the MPSL call leaves an ECB interrupt pending is unpublished, and only the bench runs with MPSL running speak to it (Vectors). |
 | CCM, AAR | SDC | Not exposed by the HAL; stays that way. |
@@ -825,14 +821,15 @@ This is the Zig form of nrf-mpsl's `Peripherals` ownership struct.
 - **Connection parameters.** `connect_address(peer, timeout_ms, parameters)` and
   `connect_named(name, timeout_ms, parameters)` take a `ConnectionParameters` (interval minimum and
   maximum in 1.25 ms units, latency in events, supervision timeout in 10 ms units) and put it in LE
-  Create Connection. The gate needs the shortest interval and supervision timeout; the ESP
-  examples keep today's set. `ConnectionParameters.default` is that set (30–50 ms
-  interval, latency 0, 2.56 s supervision, from IDF NimBLE's defaults). The host refuses, with
-  `InvalidParameters` and without sending, a set outside the ranges of §7.8.12 (interval 7.5 ms
-  to 4 s, latency 0 to 499, timeout 100 ms to 32 s, minimum not above maximum) or whose timeout is
-  not larger than (1 + latency) × interval maximum × 2 (Vol 6 Part B §4.5.2). A peripheral does not choose its
-  parameters; the host already takes the supervision timeout from LE Connection Complete and LE
-  Connection Update Complete.
+  Create Connection. The gate needs the shortest interval and supervision timeout; the other
+  ESP examples use `ConnectionParameters.default` (30–50 ms interval, latency 0, 2.56 s supervision,
+  from IDF NimBLE's defaults), except `coex_ble_central.zig`, which takes the interval from the
+  coexistence self-test it connects to.
+  The host refuses, with `InvalidParameters` and without sending, a set outside the ranges of
+  §7.8.12 (interval 7.5 ms to 4 s, latency 0 to 499, timeout 100 ms to 32 s, minimum not above
+  maximum) or whose timeout is not larger than (1 + latency) × interval maximum × 2 (Vol 6 Part B
+  §4.5.2). A peripheral does not choose its parameters; the host takes the supervision
+  timeout from LE Connection Complete and LE Connection Update Complete.
 - **Reply slot and ordering.** `send_command` dispatches synchronously and stores the encoded reply
   in the handle's one reply slot. `receive` returns the slot before calling `sdc_hci_get`, as NCS
   does (`hci_internal.c:hci_internal_msg_get`). So **a command's reply comes ahead of events the
@@ -870,7 +867,7 @@ This is the Zig form of nrf-mpsl's `Peripherals` ownership struct.
 - **Identity.** The nRF52840 has no public address. `Read BD_ADDR` returns zeros
   (`sdc_hci_cmd_info_params.h`), and FICR `DEVICEADDR` with `DEVICEADDRTYPE = Random` is meant as a
   static random address (nRF52840 PS v1.11, FICR; unverified here, as the product specification is
-  not among the reviewed sources). The host gains an identity setting:
+  not among the reviewed sources). The host has an identity setting:
   - **Public** is the ESP default and is unchanged.
   - **Random static** makes `initialize` send LE Set Random Address (0x2005) after Reset. It then
     uses own-address type 1 in Set Advertising Parameters, Set Scan Parameters and Create
@@ -965,8 +962,8 @@ the events (Events × phases, Host) and the calls (Entry points × phases, Host)
 - **A `Host.tx` slot is kept for an owed response.** A frame that is not an owed response is
   queued only while at least two slots are free; an owed response takes any free slot. So
   notifications and Write Commands never leave the host unable to answer the peer's next request.
-  With no slot free at all, an owed response is the local error `NoBuffer`, as today
-  (`host.zig:send_frame`). A notification, Write Command or ATT request that finds no unreserved
+  With no slot free at all, an owed response is the local error `NoBuffer`
+  (`host.zig:queue_frame`). A notification, Write Command or ATT request that finds no unreserved
   slot: `notify` and `write(…, true)` wait for one (Waits, below), an ATT request returns
   `NoBuffer` unsent, and `tick` skips its notification and leaves `last_notify_ms` as it was, so
   its next call tries again.
@@ -975,10 +972,10 @@ the events (Events × phases, Host) and the calls (Entry points × phases, Host)
   sends only on an encrypted link) is checked against the link's security when its first fragment
   is about to go out, and nowhere else. If the link no longer meets the permission, an owed ATT
   response is rewritten in place into the Error Response its request earns, so the request is
-  still answered and the frame keeps its place; any other protected frame is dropped. That is the
-  base host's withholding (`host.zig:send_frame`, at the first fragment, counted in
-  `withheld_protected`), kept as a terminal. A protected frame fits one fragment (`send_frame`
-  refuses a longer one), so none of it has gone out when the guard runs.
+  still answered and the frame keeps its place; any other protected frame is dropped
+  (`host.zig:guard_frame`, counted in `withheld_protected`). A protected frame fits one fragment
+  (`queue_frame` refuses a longer ATT frame, and the SMP key PDUs are short), so none of it has
+  gone out when the guard runs.
 - **The flush never waits.** It sends while it holds an ACL credit and stops at none, leaving the
   frame where it was. `send_acl` returning `Busy` or `Timeout` is transient: the credit is restored
   and the frame keeps its place and offset for a later flush. Any other `send_acl` error is a
@@ -987,8 +984,8 @@ the events (Events × phases, Host) and the calls (Entry points × phases, Host)
   the pass that receives it.
 - **Waits.** No call waits for an ACL credit on its own. `notify` and `write(…, true)` (Write
   Without Response) wait in procedure passes, first for an unreserved `Host.tx` slot and then for
-  their own frame's first fragment to be accepted, `procedure_timeout_ms` from the call in all;
-  that is the back-pressure the base host gave by waiting for a credit (`host.zig:send_frame`).
+  their own frame's first fragment to be accepted, `procedure_timeout_ms` from the call in all; that
+  is the caller's back-pressure.
   Past the deadline a frame still in `Host.tx` is removed (the deadline is its terminal) and the
   call returns `Timeout`; a frame whose first fragment was accepted is in progress and completes.
   `notify` returns `false` if the link, the subscription or the permission ends first. Every other
@@ -1006,20 +1003,20 @@ the events (Events × phases, Host) and the calls (Entry points × phases, Host)
     stays owed for the next outer pass. So an error is never hidden behind a report, and a report
     is never lost to an error; fatal and local errors reach the caller as themselves, never as
     another result.
-  - *Procedure pass*: a pass inside the wait of an entry point for anything but a command:
-    `notify` and `write(…, true)` waiting for their frame, an ATT exchange (`read`, `write`,
-    `discover`, `subscribe`) waiting for its response, `connect_named` waiting for the
-    advertisement, `connect_*` waiting for LE Connection Complete, `disconnect` waiting for
-    Disconnection Complete. It runs the steps of an outer pass, the bond save included, except
-    the report, which it leaves owed for an outer pass, with no drain for the report; a fatal or
-    local error ends it as it ends an outer pass, except a store error from its bond save, which
-    is owed as a final security outcome and ends neither the pass nor the wait (Bond save). So a
-    peripheral that loops on `notify`, and a
-    central in an ATT exchange, still step the job, save a completed bond and answer LE LTK
-    Request, as the base host's waits did
-    (`host.zig:poll_once` runs the job unit and `service_security` in those waits). An unanswered LTK Request would stall the
-    peer's encryption procedure until "the procedure response timeout timer reaches 40 seconds"
-    and "the ACL connection is considered lost" (Core v6.2 Vol 6 Part B §5.2).
+  - *Procedure pass*: a pass inside the wait of an entry point for anything but a command: `notify`
+    and `write(…, true)` waiting for their frame, an ATT exchange (`read`, `write`, `discover`,
+    `subscribe`) waiting for its response, `connect_named` waiting for the advertisement,
+    `connect_*` waiting for LE Connection Complete, `disconnect` waiting for Disconnection Complete.
+    It runs the steps of an outer pass, the bond save included, except the report, which it leaves
+    owed for an outer pass, with no drain for the report (a controller reset dispatched in this very
+    pass is returned to the caller, Link end and reset); a fatal or local error ends it as it ends
+    an outer pass, except a store error from its bond save, which is owed as a final security
+    outcome and ends neither the pass nor the wait (Bond save). So a peripheral waiting in
+    `notify`, and a central in an ATT exchange, still step the job, save a completed bond and answer
+    LE LTK Request. `notify` runs a pass only while it waits: it returns at once when it may not
+    notify or its frame goes out immediately, so an app must also call `poll`. An unanswered LTK
+    Request would stall the peer's encryption procedure until "the procedure response timeout timer
+    reaches 40 seconds" and "the ACL connection is considered lost" (Core v6.2 Vol 6 Part B §5.2).
   - *Command pass*: a pass inside a command's own credit, slot or reply wait (`Host.command`,
     which every foreground command uses, `initialize` included): `Session.tick`, the flush, one
     `receive` and its dispatch, the flush again, the deadline step. It runs no job unit, submits
@@ -1035,9 +1032,8 @@ the events (Events × phases, Host) and the calls (Entry points × phases, Host)
     a procedure pass receive with the time left to the earliest deadline their wait watches, at
     most `procedure_timeout_ms`; a command pass with the time left to its command's deadline, at
     most the same. An outer or procedure pass receives with a zero timeout while the Session still
-    has a job, and with at most the IO poll interval while an IO answer is outstanding, as the
-    base host's passes did (`host.zig:poll_once`, which receives with 0 while a job remains, in
-    `poll` and in the waits that call it). Once a deadline the wait watches has passed, every
+    has a job, and with at most the IO poll interval while an IO answer is outstanding
+    (`host.zig:pass`). Once a deadline the wait watches has passed, every
     receive of that wait is zero. The drain always receives with zero.
 
   `service_security` is one non-blocking step. When the slot is free and a command credit is in
@@ -1147,13 +1143,12 @@ the events (Events × phases, Host) and the calls (Entry points × phases, Host)
   returns the reply first, and a command is never lost there, however late the next pass runs.
   The rule exists for ESP's controller and any later transport.
 - **Security commands are deferred.**
-  - *Queueing.* A peripheral's LE LTK Request for the current link queues the reply as the
-    security command, whether or not a Session exists: with none, the reply is built as a
-    Negative Reply. The base host answers that way (`host.zig:event` keeps the request of an
-    unconfigured host, and `run_command` builds the Negative Reply), and so do Zephyr and trouble when they hold no key
-    for a known link (`hci_core.c:le_ltk_request`; trouble `connection_manager.rs`, the
-    no-key and unknown-peer branches). At a central, LE Enable Encryption is queued in three
-    places, each in the step that decides it, so no pass sees the decision without the command:
+  - *Queueing.* A peripheral's LE LTK Request for the current link queues the reply as the security
+    command, whether or not a Session exists: with none, the reply is built as a Negative Reply
+    (`host.zig:submit_security`). Zephyr and trouble answer the same when they hold no key for a
+    known link (`hci_core.c:le_ltk_request`; trouble `connection_manager.rs`, the no-key and
+    unknown-peer branches). At a central, LE Enable Encryption is queued in three places, each in
+    the step that decides it, so no pass sees the decision without the command:
     - `start_security` on a bonded central;
     - the central's own pairing, when its check of the peer's DHKey Check passes: in that PDU's
       dispatch, in any pass (a command pass included). A DHKey Check cannot legitimately arrive
@@ -1181,28 +1176,25 @@ the events (Events × phases, Host) and the calls (Entry points × phases, Host)
     Layer starts encryption, and the procedure goes on only once "the Peripheral's Host has
     notified its Link Layer of the Long Term Key" (Core v6.2 Vol 6 Part B §5.1.3.1). A second LTK
     Request for the link while one is queued is merged into it: the queued command takes the
-    later request's Rand and EDIV, which the controller is now waiting on, as the base host keeps
-    only the latest request (`host.zig:event`, `ltk_request`), and the reply is built at
+    later request's Rand and EDIV, which the controller is now waiting on, and the reply is built at
     submission from the Session's live state, so one reply answers both. A request that arrives
     while the previous reply is submitted is queued as the next. LE LTK Request "shall only be generated
     when the local device's role is Peripheral" (Vol 4 Part E §7.7.65.5), so one on a central
     link is unexpected (Packet classes), and LE Enable Encryption, queued only by a central, never
     meets an LTK reply on one link.
-  - *Built at submission.* The command is built when it is submitted, from the Session's live
-    state, as the base host builds key-bearing commands only once it holds a credit
-    (`host.zig:run_command`). An LTK reply is LTK Request Reply only when the Rand and EDIV it
+  - *Built at submission.* The command is built when it is submitted, from the Session's live state
+    (`host.zig:submit_security`). An LTK reply is LTK Request Reply only when the Rand and EDIV it
     answers are all zero and the Session holds this link's key (the procedure's own or a restored
-    bond's, today's rule); otherwise it is Negative Reply. The zero check is the base host's
-    (`host.zig:event`, `valid`): the host pairs only with LE Secure Connections (`smp.zig`), where
-    "the EDIV and Rand are set to zero" (Core v6.2 Vol 3 Part H §2.4.4), so other values name a
-    key the host never made. LE
-    Enable Encryption needs a central Session with an eligible key (a bond still held, or the
-    pairing's own key); without one (`remove_bond` ran, or the procedure failed or timed out) it
-    ends unsent with the outcome `SecurityFailed`. A command whose epoch is not the current link's
-    is dropped unsent with no outcome. A command whose opcode, as built, is in `lost`, or that is
-    built while a Reset is in `lost`, ends unsent with the outcome `SecurityTimeout`, final at
-    once, since a command never sent cannot have run; an LTK Request Negative Reply ends unsent
-    silently, with no outcome (Outcome, below).
+    bond's); otherwise it is Negative Reply. The zero check holds because the host pairs only with
+    LE Secure Connections (`smp.zig`), where "the EDIV and Rand are set to zero" (Core v6.2 Vol 3
+    Part H §2.4.4), so other values name a key the host never made. LE Enable Encryption needs a
+    central Session with an eligible key (a bond still held, or the pairing's own key); without one
+    (`remove_bond` ran, or the procedure failed or timed out) it ends unsent with the outcome
+    `SecurityFailed`. A command whose epoch is not the current link's is dropped unsent with no
+    outcome. A command whose opcode, as built, is in `lost`, or that is built while a Reset is in
+    `lost`, ends unsent with the outcome `SecurityTimeout`, final at once, since a command never
+    sent cannot have run; an LTK Request Negative Reply ends unsent silently, with no outcome
+    (Outcome, below).
   - *Submission.* An outer or procedure pass, or `start_security`, submits it when the slot is
     free and a credit is in hand. An LTK reply, positive or negative, never waits on a report:
     the peer's encryption start waits for it (Vol 6 Part B §5.1.3.1), so it goes even while a
@@ -1210,8 +1202,8 @@ the events (Events × phases, Host) and the calls (Entry points × phases, Host)
     Until then a foreground command may take the slot first; while security owns the slot, a
     foreground command waits in its command passes for the slot.
   - *Outcome.* A status of 0 is consumed at once and nothing is owed: encryption is then reported
-    by Encryption Change, as today. A failing outcome is owed with its epoch: `CommandFailed` for
-    a non-zero status, `SecurityTimeout` for a reply deadline or a lost opcode at build (neither
+    by Encryption Change. A failing outcome is owed with its epoch: `CommandFailed` for
+    a non-zero status, `SecurityTimeout` for a reply deadline or a lost opcode at build (except
     for an LTK Request Negative Reply: below), `SecurityFailed` for an LE Enable Encryption built
     without a key, and the store error of a bond save in a procedure pass (Bond save).
     `SecurityTimeout` is its own error so that `poll`'s idle `Timeout` is never taken for it.
@@ -1262,8 +1254,7 @@ the events (Events × phases, Host) and the calls (Entry points × phases, Host)
 
     Procedure and command passes never report. For LE Enable Encryption, a failing outcome
     reported on its own link first runs the Session's failed-encryption path
-    (`encryption_changed(false)`), as the base host does after a failed enable
-    (`host.zig:service_security`). That path runs only from a report, so never for a command
+    (`encryption_changed(false)`). That path runs only from a report, so never for a command
     that may have run, whose unresolved outcome is never reported: a lost LE Enable Encryption
     followed by Encryption Change(1), whether that event comes before or after the reply
     deadline, owes nothing, and so leaves a fresh central's pairing to go on into key
@@ -1293,38 +1284,34 @@ the events (Events × phases, Host) and the calls (Entry points × phases, Host)
   before `secure` returns. While an SMP procedure runs, the SMP timer bounds it; outside one (a
   bonded central's LE Enable Encryption, a finished pairing waiting for Encryption Change, a
   security command waiting for a credit that does not come, or one that may have run) the
-  deadline is 30 s from the call, as in the base host (`host.zig:secure`), judged after a
+  deadline is 30 s from the call (`host.zig:secure`), judged after a
   receive (Deadlines are judged after a receive). Past it `secure` returns `Timeout`, or
   `SecurityTimeout` when an unresolved `SecurityTimeout` is owed, which stays owed until an
   encryption event for its link or the link's end (Outcome); on that and on every other early
   exit (a fatal or local error) it leaves the work with the host and the Session, which end it
   at its own terminal. `secure` owns nothing.
-- **Bond save.** The Session marks a bond complete (`Session.save_bond`) once its key
-  distribution is done, both identity PDUs submitted (Spec rules, §3.6.1), when both sides set
-  the bonding flag (`smp.zig:distribute`). The bond is saved by
-  the bond save step of an outer pass (a call of `poll`, or a pass of `secure`'s wait) or of a
-  procedure pass (the wait of `notify`, `write(…, true)`, an ATT exchange, `connect_*` or
-  `disconnect`), whichever comes first, and by nothing else: command passes and
-  `start_security` never save, so they never meet a store error from a save. Procedure passes
-  save so that a peripheral that loops only on `notify` and then disconnects does not lose its
-  bond: with the save left to an outer pass, the link's end would discard it first. The save is
-  attempted once, as in the base host
-  (`host.zig:service_security`, which saves in its `save_bond` branch and returns the store's
-  error to that poll's caller): it succeeds and marks the Session `bonded`, or it fails with a
-  store error (`StorageFailed` too when no store is configured) and the link goes on unbonded.
-  In an outer pass the store error is that pass's result, returned by `poll` or `secure`; being a
-  local error from the pass's own step, it leaves an owed controller reset or security outcome
-  owed for the next outer pass (Passes). In a procedure pass it is not an early exit: it is owed
-  as a final security outcome with the link's epoch (merged into one already owed, Outcome) and
-  reported by the next outer pass (`poll`) or by `secure`, and the call whose wait it is (`notify`,
-  `write(…, true)`, an ATT exchange, `connect_*`, `disconnect`) carries on unaffected. A pending
-  save ends unsaved at the link's end or at a
-  controller reset, which discard the Session, and at a failed encryption, whose path erases
-  the Session's secrets (`smp.zig:erase_secrets` clears `save_bond`). An app that only loops on
-  `notify` saves its bond in the first pass of a `notify` wait after it is pending. A bond-store
-  error while a packet is dispatched (loading the peer's bond at LE Connection
-  Complete) is not a save: it stays a local error of whatever pass dispatched it (Packet
-  classes).
+- **Bond save.** The Session marks a bond complete (`Session.save_bond`) once its key distribution
+  is done, with both identity PDUs submitted if it negotiated sending them (Spec rules, §3.6.1),
+  when both sides set the bonding flag (`smp.zig:finish_distribution`). The bond is saved by the bond save
+  step of an outer pass (a call of `poll`, or a pass of `secure`'s wait) or of a procedure pass (the
+  wait of `notify`, `write(…, true)`, an ATT exchange, `connect_*` or `disconnect`), whichever comes
+  first, and by nothing else: command passes and `start_security` never save, so they never meet a
+  store error from a save. Procedure passes save so that a bond completed while a call waits is not
+  lost if the link ends before the next outer pass, whose save would come too late. The
+  save is attempted once (`host.zig:save_bond`): it succeeds and marks the Session `bonded`, or it
+  fails with a store error (`StorageFailed` too when no store is configured) and the link goes on
+  unbonded. In an outer pass the store error is that pass's result, returned by `poll` or `secure`;
+  being a local error from the pass's own step, it leaves an owed controller reset or security
+  outcome owed for the next outer pass (Passes). In a procedure pass it is not an early exit: it is
+  owed as a final security outcome with the link's epoch, or merged into one already owed, which
+  keeps its first error (Outcome). The next outer pass (`poll`), `secure` or `start_security` reports it, and the call
+  whose wait it is (`notify`, `write(…, true)`, an ATT exchange, `connect_*`, `disconnect`) carries
+  on unaffected. A pending
+  save ends unsaved at the link's end or at a controller reset, which discard the Session, and at a
+  failed encryption, whose path erases the Session's secrets (`smp.zig:erase_secrets` clears
+  `save_bond`). A `notify` that returns without waiting runs no pass and saves nothing. A bond-store
+  error while a packet is dispatched (loading the peer's bond at LE Connection Complete) is not a
+  save: it stays a local error of whatever pass dispatched it (Packet classes).
 - **Packet classes.** Every packet is classified at dispatch, before it changes any state:
   - *Malformed*: a length that differs from its event's (or a whole Number Of Completed Packets
     event that does not add up), or a reserved value in a field the host acts on: a role other than
@@ -1338,11 +1325,9 @@ the events (Events × phases, Host) and the calls (Entry points × phases, Host)
     not handle; an event or ACL packet for a handle that is not the current link (one that has
     ended, or one the host does not track), whether a Number Of Completed Packets entry,
     Disconnection Complete, Encryption Change, Encryption Key Refresh Complete, LE LTK Request or
-    ACL data; an L2CAP channel the host does not serve. The base host ignores all of these
-    (`host.zig:event`, its handle checks and `else` branches; `host.zig:acl`, the channel switch).
-    They change nothing, with one exception: a Disconnection Complete with status 0 for a handle
-    still waiting in `untracked` removes it. `poll` treats an ignored packet as any dispatched one
-    and returns no error.
+    ACL data; an L2CAP channel the host does not serve. They change nothing, with one exception: a
+    Disconnection Complete with status 0 for a handle still waiting in `untracked` removes it.
+    `poll` treats an ignored packet as any dispatched one and returns no error.
   - *Unexpected*: well formed, but it claims an operation the host does not have: a Command
     Complete or Command Status for an opcode that is neither 0x0000, the slot's, nor in `lost`;
     a second reply for a slot already `replied`; a failed LE Connection Complete with no
@@ -1464,8 +1449,8 @@ the events (Events × phases, Host) and the calls (Entry points × phases, Host)
     with a Set Scan Enable off owed. An extra off is harmless: "Disabling scanning when it is
     disabled has no effect" (Core v6.2 Vol 4 Part E §7.8.11). It turns
     scanning off with Set Scan Enable off as a foreground command once the advertisement is found,
-    before LE Create Connection, and also at its own deadline or a local error in that wait, as
-    the base host does on any error of the wait (`host.zig:connect_named`). The scan ends at the
+    before LE Create Connection, and also at its own deadline or a local error in that wait
+    (`host.zig:connect_named`). The scan ends at the
     Command Complete of a Set Scan Enable off, whatever its status: "Disabling scanning when it is
     disabled has no effect", and the clause lists errors only for enabling (Core v6.2 Vol 4 Part
     E §7.8.11); a non-zero status still reaches `connect_named` as `CommandFailed` after the
@@ -1508,10 +1493,9 @@ the events (Events × phases, Host) and the calls (Entry points × phases, Host)
     targeted (its connection epoch changed).
 - **Early exit.** An entry point that returns before an operation it owns has ended, on a fatal or
   local error, its own deadline, the link's end, or `notify`'s subscription or permission ending,
-  hands that operation to the host, which ends it at one of its terminals. The base host freed
-  its reply slot on every return (`host.zig:run_command`, the `defer` on `command_pending`); this
-  host keeps the slot until the reply or its deadline instead, since the controller still holds
-  the command. Per operation:
+  hands that operation to the host, which ends it at one of its terminals. The command slot stays
+  taken until the reply or its deadline, since the controller still holds the command. Per
+  operation:
   - *Foreground command, `waiting`*: nothing was sent; nothing is handed over.
   - *Foreground command, slot `submitted`*: the slot's owner becomes the host. The reply is
     dropped when it comes, its deadline still runs and puts the opcode in `lost`, and the
@@ -1527,12 +1511,10 @@ the events (Events × phases, Host) and the calls (Entry points × phases, Host)
   - *Initiation held by the host*: a `connect_*` waiting for it owns nothing and hands nothing
     over (Correlation, `connect_*` while the host owns an initiation).
   - *Scan of `connect_named`*: on its deadline or a local error, the advertisement wait turns
-    scanning off with Set Scan Enable as a foreground command before returning, as the base host
-    does on any error of that wait (`host.zig:connect_named`); after a fatal error nothing more is
-    sent. Whenever `connect_named` returns with scanning possibly on (that off, or the on before
-    it, left early, a non-zero reply to its on, or the fatal error), the scan passes to the host
-    with the off owed
-    (Correlation, Scan of `connect_named`).
+    scanning off with Set Scan Enable as a foreground command before returning; after a fatal error
+    nothing more is sent. Whenever `connect_named` returns with scanning possibly on (that off, or
+    the on before it, left early, a non-zero reply to its on, or the fatal error), the scan passes
+    to the host with the off owed (Correlation, Scan of `connect_named`).
   - *Advertising change*: ends with the call; its command, if still in the slot, is host-owned as
     above, and `peripheral_connections` is not read again.
   - *`disconnect`'s wait for Disconnection Complete*: nothing is owned; the link ends at its own
@@ -1642,7 +1624,7 @@ before the operation has ended (Early exit).
 | SMP PDU | `queued` (`Session.queue`) | the Session queueing it: `start`, `receive`, a job's end, key distribution, `abort`'s Pairing Failed | first fragment accepted: `sending`, or `submitted` for a one-fragment PDU; the security guard failing a key-distribution PDU: dropped; SMP timeout, the procedure's failure (`abort` and a failed encryption keep only their Pairing Failed; a received Pairing Failed drops all) or the link's end: dropped | Session |
 | SMP PDU, L2CAP frame | `sending` (`tx_current`, offset) | first fragment accepted for a frame longer than one fragment | last fragment accepted: `submitted`; the link's end: dropped. An SMP timeout or caller's early exit leaves the frame in progress | Host (flush) |
 | SMP PDU | `submitted` | last fragment accepted; `Session.sent(opcode, now)` with the clock read immediately after the successful `send_acl` call | terminal | controller |
-| L2CAP frame | `queued` (`Host.tx`; an owed response may take the reserved slot, any other frame needs two free) | `send_frame` (owed response; notification from `notify` or `tick`; Write Command; ATT request) | first fragment accepted; the security guard: an owed ATT response rewritten as its Error Response (stays `queued`), any other protected frame dropped; an early exit of the `notify`, `write(…, true)` or ATT exchange that queued it, with the frame still here (its deadline, where it returns `Timeout`; a fatal or local error; for `notify`, the subscription or permission ending): removed; a notification or indication whose CCCD subscription has ended, whatever queued it (`notify`, `tick`), at its first fragment: dropped unsent; the link's end: dropped | Host |
+| L2CAP frame | `queued` (`Host.tx`; an owed response may take the reserved slot, any other frame needs two free) | `queue_frame` (owed response; notification from `notify` or `tick`; Write Command; ATT request) | first fragment accepted; the security guard: an owed ATT response rewritten as its Error Response (stays `queued`), any other protected frame dropped; an early exit of the `notify`, `write(…, true)` or ATT exchange that queued it, with the frame still here (its deadline, where it returns `Timeout`; a fatal or local error; for `notify`, the subscription or permission ending): removed; a notification or indication whose CCCD subscription has ended, whatever queued it (`notify`, `tick`), at its first fragment: dropped unsent; the link's end: dropped | Host |
 | security command | `queued` (`security_command`, epoch; for an LTK reply, the Rand and EDIV check) | LE LTK Request for the current peripheral link, with or without a Session (a second one while queued merges into it and its Rand and EDIV replace the first's); at a central, LE Enable Encryption: `start_security` on a bonded central, the central's check of the peer's DHKey Check passing (in its dispatch), or a peer Security Request at a bonded central in `idle` whose bond meets it | built and submitted by an outer or procedure pass or `start_security`, with the slot free and a credit in hand (LE Enable Encryption also with no failing outcome owed; an LTK reply regardless): `submitted`; built as LE Enable Encryption without a key: ended, outcome `SecurityFailed`; built with its opcode, or a Reset, in `lost`: ended unsent, outcome `SecurityTimeout` (an LTK Request Negative Reply: ended silently, nothing owed); the link's end: dropped, no outcome | Host, for the link |
 | security command | `submitted` (command slot, epoch, and whether an Encryption Change or Key Refresh Complete for its link has been dispatched since) | submission | its Command Status or Complete: slot freed, status 0 consumed, a non-zero status owed as `CommandFailed`, undrained; reply deadline, judged after a receive: opcode to `lost`, and for LE Enable Encryption or LTK Request Reply, since the command may have run, nothing owed if an encryption event for its link was dispatched since its submission, otherwise `SecurityTimeout` owed, unresolved; for LTK Request Negative Reply, discarded with nothing owed and nothing merged (the peripheral holds no key, and only the central's host is notified of the refusal, Vol 6 Part B §5.1.3.1); an LTK reply's failure with an outcome already owed: merged into it, which keeps its first error (an undrained one becomes final, an unresolved one stays unresolved); either discarded if the epoch is not the current link's | command slot |
 | security outcome | `owed` (`security_outcome`, epoch, state: undrained, unresolved, or final) | a failing result of the security command with none owed: `CommandFailed` (undrained), `SecurityTimeout` at the reply deadline of an LE Enable Encryption or LTK Request Reply (unresolved), `SecurityTimeout` for its opcode, or a Reset, in `lost` at build or `SecurityFailed` (final), and nothing for an LTK Request Negative Reply, lost or ended unsent; a store error from a procedure pass's bond save (final); with one owed, an LTK reply's failure or such a store error merges into it, which keeps its first error: an undrained one becomes final, an unresolved one stays unresolved | unresolved, only by an Encryption Change or Key Refresh Complete for its link, any status (discarded, the Session having taken the result) or by the link's end; no time bound, since the link either encrypts or ends (Vol 6 Part B §4.5.2, §5.2); never reported, and `secure` returns `SecurityTimeout` at its own 30 s deadline with it still owed. Undrained or final: reported once by the first reporter: `start_security` or `secure` on entry, a final outcome only; the end of an outer pass (`poll`, a pass of `secure`'s wait) whose own steps returned no fatal or local error, after running the drain for an undrained `CommandFailed` (a drain ended by an error leaves it owed and undrained); for LE Enable Encryption the Session's failed-encryption path first. In every state: the link's end or an epoch mismatch at the report: discarded (`secure` gets `Disconnected`, `poll` nothing) | Host |
@@ -1680,7 +1662,7 @@ the Session's hold in the last two rows.
 | `entropy.head` | RNG handler | RNG handler; take | single writer; atomic store with release after the byte, load with acquire in the take |
 | `entropy.tail` | take | take; RNG handler (room check) | single writer; atomic store with release after the copy, load with acquire in the handler |
 | RNG task state (hardware) | RNG handler (`TASKS_STOP` at full); take (`TASKS_START` after every `tail` store) | none: nothing branches on it | ordering: a barrier keeps the start after the `tail` store, so a stop by the handler before the store is undone, and a handler after the store sees the room (Entropy pool) |
-| `period` (`hal.time`, module) | RTC1 handler | every `hal.time` call | atomic, as today (`time.zig`); only its RTC moves |
+| `period` (`hal.time`, module) | RTC1 handler | every `hal.time` call | atomic (`time.zig`), as without BLE; only its RTC differs |
 | `phase` | foreground | foreground; no handler or callback reads it | foreground only |
 | `calibration_due_us` | `service` | `service` | foreground only |
 | `low_priority_longest_gap`, `low_priority_handled` | `service` (update); `low_priority_stats` (reset) | `low_priority_stats` | foreground only |
@@ -1698,7 +1680,7 @@ foreground only:
 | `Session.queue` | the Session (queue; `abort`, a received Pairing Failed and a failed encryption drop as listed in Phases); the flush (remove the head once its first fragment is accepted, or drop a key-distribution PDU the security guard fails); `Session.tick` on expiry (clear); the link's end (discarded with the Session) | the flush | FIFO; nothing else removes a PDU |
 | `Session.deadline` | `Session.start` (arm); `Session.sent` (reset after successful final-fragment submission); `receive` of Security Request, Pairing Request or Keypress Notification (reset) | `Session.tick` | expiry during a fragmented send is recorded and applied after the last fragment succeeds |
 | `Session.fragmented_send` | first fragment accepted (sending); `Session.tick` (record expiry); `Session.sent` or link end (clear) | Session | recorded expiry stops pairing work while the host finishes transmitting the current PDU; `secure` and `start_security` already return `Timeout` (`Session.timed_out`), so a continuation that stays blocked cannot hold the caller |
-| `Host.tx` | `send_frame` (append: an owed response into any free slot, any other frame only with two free; `NoBuffer` when an owed response finds none); the flush (remove the head once its first fragment is accepted; the security guard rewrites or drops a protected head); `notify`, `write(…, true)` and an ATT exchange at any early exit (remove their own frame if its first fragment is not yet accepted); Disconnection Complete and a controller reset (clear) | the flush | FIFO; one slot kept for an owed response; an SMP timeout never touches it |
+| `Host.tx` | `queue_frame` (append: an owed response into any free slot, any other frame only with two free; `NoBuffer` when an owed response finds none); the flush (remove the head once its first fragment is accepted; the security guard rewrites or drops a protected head); `notify`, `write(…, true)` and an ATT exchange at any early exit (remove their own frame if its first fragment is not yet accepted); Disconnection Complete and a controller reset (clear) | the flush | FIFO; one slot kept for an owed response; an SMP timeout never touches it |
 | `tx_current` (frame, offset) | the flush (set at the first fragment, advance per fragment, clear at the last); Disconnection Complete and a controller reset (clear) | the flush | while set, no other frame starts |
 | `acl_credits` | the flush (take one per fragment, restore on `Busy` or `Timeout`); Number Of Completed Packets (restore, after the whole event is validated); Disconnection Complete and a controller reset (back to the buffer count); `initialize` | the flush | never above the buffer count |
 | `command_credits` | every valid Command Complete or Command Status (set from Num_HCI_Command_Packets); submission (take one) | submission | no command without one, Reset included |
@@ -1738,7 +1720,7 @@ in the same column.
 | RNG interrupt with `EVENTS_VALRDY` clear (re-entry after a deferred clear) | before `Ble.init`: impossible. During it, from step 7: return, nothing stored | return, nothing stored | same | impossible | same as `mpsl_only` | impossible (PRIMASK set) | nothing to clear |
 | RNG VALRDY while the foreground takes (between its `head` load and its `TASKS_START`) | n/a (no take: no `rand_poll`, and the provider refuses) | the handler sees the `tail` stored so far: before the store it may stop the RNG at full, and the take's `TASKS_START`, kept after the store by the barrier, restarts it; after the store it stores the byte | same | n/a | same as `mpsl_only` | n/a | same |
 | RNG VALRDY latched after `TASKS_STOP` | during `Ble.init`, from step 7: as in `mpsl_only` | handled as any byte: stored if there is room, otherwise dropped with another stop | same | n/a | same as `mpsl_only` | impossible (PRIMASK set) | same |
-| RTC1 compare and overflow (`hal.time`) | before `Ble.init`: impossible (not started). During it, from step 6: `period` increment, as today | `period` increment, as today | same | impossible (step 6 not reached) | same as `mpsl_only` | impossible (PRIMASK set) | by the handler, as today (`time.zig`) |
+| RTC1 compare and overflow (`hal.time`) | before `Ble.init`: impossible (not started). During it, from step 6: `period` increment, as without BLE | `period` increment, as without BLE | same | impossible (step 6 not reached) | same as `mpsl_only` | impossible (PRIMASK set) | by the handler (`time.zig`) |
 | RADIO, RTC0, TIMER0, POWER_CLOCK | before `Ble.init`: impossible (lines disabled). During it, from step 4 (RADIO once its line is enabled, unpublished): MPSL handlers; after a `MpslInit` error, until the lines are disabled, only if `mpsl_init` enabled a line (unpublished): MPSL handlers with MPSL uninitialized (unverified) | MPSL handlers | same | impossible (disabled and unpended) | MPSL handlers | impossible (PRIMASK set) | MPSL |
 | ECB | before `Ble.init`: impossible (line disabled). During it, from step 4, and after a `MpslInit` error until the lines are disabled if enabled: reset | reset | reset | impossible (disabled and unpended) | reset | impossible (PRIMASK set) | n/a |
 | MPSL assert | before `Ble.init`: impossible. During it, from step 4: reset | reset | reset | impossible (MPSL not running) | reset | n/a (already resetting) | n/a |
@@ -1760,7 +1742,7 @@ say).
 | LE LTK Request (§7.7.65.5) | wrong length | a handle that is not the current link | the current link's role is central | the security command queued, or merged into the one queued; with no Session it is built as a Negative Reply |
 | Hardware Error (§7.7.16) | a length other than one octet | never | never | fatal: returned from every wait |
 | ACL data | header length disagrees with the packet; a continuation with no start; an SDU longer than the reassembly buffer. A start while reassembling is the one ACL case with a state change: the partial SDU is discarded as malformed and the new start begins the next SDU, so the receiver never sticks | a handle that is not the current link; a channel the host does not serve | an ATT response with no request pending | ATT, SMP or signaling handler |
-| any other event or LE subevent | its own length check, for the events the host handles | an event code or LE subevent the host does not handle | never | as today |
+| any other event or LE subevent | its own length check, for the events the host handles | an event code or LE subevent the host does not handle | never | LE Advertising Report: `on_advertisement` and `connect_named`'s name match; LE Connection Update Complete with status 0 for the current link: the supervision timeout is taken |
 
 Host: events × the command slot. Columns are the slot's phases and `lost`. The host column covers
 every command the host owns: its untracked-link Disconnect, its Create Connection Cancel, its Set
@@ -1888,7 +1870,7 @@ providers. The C6 provider's jobs end in their first step, so on the C6 a job st
 | disconnection | `erase_secrets` cancels the job | same |
 | `start_security` | `Busy` | same |
 | `secure` | joins the pairing: outer passes, one unit each, until its result (Entry points, security work) | same |
-| `configure_security` | `Busy` (connected, today's rule) | same |
+| `configure_security` | `Busy` (connected) | same |
 
 Host entry points × the command slot (Host operation ownership). Entry points are not re-entrant:
 the `submitted`, foreground and `replied` columns are reached only from a callback (an
@@ -1924,13 +1906,13 @@ it never puts a call in the last column.
 
 | Call | no Session | `idle`, nothing pending | initial request `queued` | pairing in progress (request submitted, job, exchange) | security command `queued` or `submitted` | `complete`, not encrypted (bonded central before Encryption Change, or pairing done and Encryption Change not yet in) | `complete`, encrypted | `failed` | `timed_out`, or its expiry recorded while a started PDU drains (`Session.timed_out`) | a failing outcome owed |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| `start_security` | `Unsupported` | central bonded: queue LE Enable Encryption; otherwise `Session.start` queues the request; then one non-blocking step (tick, `service_security`, flush); success | `Busy` | `Busy` | `Busy` | `Busy` (its encryption is pending) | success | `Busy` (one pairing per connection, as today) | `Timeout` | final: that outcome's error, cleared; undrained or unresolved (a lost LE Enable Encryption or LTK Request Reply): `Busy`, nothing started, the outcome left for an outer pass or its resolution |
-| `secure` | `Unsupported` | as `start_security`, then outer passes until encrypted (success, judged after the pass's bond save), Pairing Failed (`SecurityFailed`), `timed_out` (`Timeout`), an owed outcome's error, the link's end (`Disconnected`), a controller reset (`ControllerReset`), a fatal or local error (that error, a bond store error included), or its 30 s deadline outside a procedure, judged after a receive (`Timeout`, or `SecurityTimeout` with an unresolved outcome owed, left owed) | joins: outer passes as in `idle`, starting nothing | joins | joins | joins: outer passes until Encryption Change or the 30 s deadline | success | `Busy` (nothing pending to join; one pairing per connection, as today) | `Timeout` | final: that outcome's error, cleared; undrained: joins, and its first outer pass drains and returns it; unresolved (a lost LE Enable Encryption or LTK Request Reply): joins, until an encryption event resolves it (the Session's result), the link ends (`Disconnected`), or `secure`'s own 30 s deadline from the call returns `SecurityTimeout` with the outcome left owed, whichever comes first |
+| `start_security` | `Unsupported` | central bonded: queue LE Enable Encryption; otherwise `Session.start` queues the request; then one non-blocking step (tick, `service_security`, flush); success | `Busy` | `Busy` | `Busy` | `Busy` (its encryption is pending) | success | `Busy` (one pairing per connection) | `Timeout` | final: that outcome's error, cleared; undrained or unresolved (a lost LE Enable Encryption or LTK Request Reply): `Busy`, nothing started, the outcome left for an outer pass or its resolution |
+| `secure` | `Unsupported` | as `start_security`, then outer passes until encrypted (success, judged after the pass's bond save), Pairing Failed (`SecurityFailed`), `timed_out` (`Timeout`), an owed outcome's error, the link's end (`Disconnected`), a controller reset (`ControllerReset`), a fatal or local error (that error, a bond store error included), or its 30 s deadline outside a procedure, judged after a receive (`Timeout`, or `SecurityTimeout` with an unresolved outcome owed, left owed) | joins: outer passes as in `idle`, starting nothing | joins | joins | joins: outer passes until Encryption Change or the 30 s deadline | success; a pending bond save is attempted first, and its store error returned | `Busy` (nothing pending to join; one pairing per connection) | `Timeout` | final: that outcome's error, cleared; undrained: joins, and its first outer pass drains and returns it; unresolved (a lost LE Enable Encryption or LTK Request Reply): joins, until an encryption event resolves it (the Session's result), the link ends (`Disconnected`), or `secure`'s own 30 s deadline from the call returns `SecurityTimeout` with the outcome left owed, whichever comes first |
 | `Host.poll` | an LTK Request's Negative Reply submitted as security work, a failure owed or not | as the slot table; at a bonded central, a peer Security Request queues LE Enable Encryption | flush sends it when a credit is in hand | the job unit, flush and dispatch; at a central, the pass whose dispatch or job unit passes the DHKey check queues LE Enable Encryption | builds and submits a queued command with the slot free and a credit in hand (LE Enable Encryption also with no failure owed) | as the slot table; a bond pending once key distribution completes is saved by this pass's bond save | as the slot table; a pending bond save attempted, its store error returned | as the slot table | as the slot table | undrained or final: returned at the end of the pass, after the drain for an undrained `CommandFailed`, unless the pass returns a fatal or local error or an owed `ControllerReset` first; unresolved: not returned; LTK replies and host work still go out while one is owed |
 | `remove_bond` | `Unsupported` without a store; otherwise removes the stored bond | removes it; the Session's `bonded` clears when the store no longer holds the peer, or when the reload after a successful removal fails (AES errors) | same | same; the pairing goes on | removes it; a queued LE Enable Encryption is then built without a key and ends with `SecurityFailed`; a submitted one, or an LTK reply already submitted, completes with the key it carried | removes it; the link's encryption, once on, stays | same | same | same | unchanged: the outcome stays owed |
 | `disconnect` | as a foreground command | same | same; the queued request ends with the link | same | same; a queued command ends with the link, a submitted one keeps the slot and its reply is never `disconnect`'s | same | same | same | same | same; the owed outcome is discarded with the link |
-| early exit of `start_security` or `secure` (fatal or local error, or `secure`'s deadline; at the link's end, `secure` returns `Disconnected` and all of this ends with the link) | nothing started, nothing owned | what `start_security` queued stays with the Session (the request) or the host (LE Enable Encryption) | stays in `Session.queue` | the pairing goes on in later passes | stays queued or submitted, owned by the host | Encryption Change still reaches the Session; a pending bond save waits for the next outer or procedure pass | cannot occur: success returns at once | cannot occur: `Busy` returns at once | cannot occur: `Timeout` returns at once | stays owed in its state; a drain ended early leaves it undrained |
-| a controller reset dispatched in `secure`'s wait (Link end and reset; `start_security` receives nothing, so never meets one) | cannot occur: `Unsupported` returns at once | the Session dropped; `ControllerReset`, which delivers the report | same | same | same; the slot freed, the command's reply never comes | same | cannot occur: success returns at once | cannot occur: `Busy` returns at once | cannot occur: `Timeout` returns at once | discarded; `ControllerReset`, which delivers the report |
+| early exit of `start_security` or `secure` (fatal or local error, or `secure`'s deadline; at the link's end, `secure` returns `Disconnected` and all of this ends with the link) | nothing started, nothing owned | what `start_security` queued stays with the Session (the request) or the host (LE Enable Encryption) | stays in `Session.queue` | the pairing goes on in later passes | stays queued or submitted, owned by the host | Encryption Change still reaches the Session; a pending bond save waits for the next outer or procedure pass | only while a bond save is pending; the link stays encrypted | cannot occur: `Busy` returns at once | cannot occur: `Timeout` returns at once | stays owed in its state; a drain ended early leaves it undrained |
+| a controller reset dispatched in `secure`'s wait (Link end and reset; `start_security` receives nothing, so never meets one) | cannot occur: `Unsupported` returns at once | the Session dropped; `ControllerReset`, which delivers the report | same | same | same; the slot freed, the command's reply never comes | same | only while a bond save is pending: same | cannot occur: `Busy` returns at once | cannot occur: `Timeout` returns at once | discarded; `ControllerReset`, which delivers the report |
 
 ### 5. Timing budget
 
@@ -1959,19 +1941,19 @@ poller; a whole P-256 job is not.
 | Drain before `CommandFailed` | until a `receive` returns `Timeout`, so a transport that never goes idle holds it open (the Deadline judgment row); malformed and unexpected packets do not end it, fatal and local errors do | `host.zig` | Reply slot; for a security command, run at the end of an outer pass (`poll` or a pass of `secure`'s wait) before its report, never by `start_security` |
 | Command reply deadline | `procedure_timeout_ms` from submission, whoever owns the slot, a command handed to the host at an early exit included; judged only by a pass's deadline step, after its `receive`, so a reply ready when it passes is dispatched first; past it the opcode goes to `lost`, and a lost LE Create Connection is cancelled | design choice: the host's existing procedure bound; Zephyr waits 10 s and then treats the transport as broken (`hci_core.c`) | the command slot; Initiation; Early exit |
 | Deadline judgment | a deadline is found passed only after a `receive` that began at or after it and returned `Timeout`; a transport that never goes idle delays the judgment until it does, the accepted limit, which the hardware runs cover; the SMP timer is judged by `Session.tick` | design choice: a ready reply or completion always wins over its deadline, whatever the gap between the app's calls and whatever is queued ahead of it | every host deadline below; Deadlines are judged after a receive |
-| Receive timeout of a pass | `Host.poll`: the app's timeout; a procedure pass or a pass of `secure`'s wait: the time left to the earliest deadline the wait watches, a command pass to its command's, at most `procedure_timeout_ms`; zero in an outer or procedure pass while the Session has a job, at most `io_poll_ms` (20 ms) while an IO answer is outstanding; zero once a watched deadline has passed, and always in the drain | `host.zig` (`poll_once`, `io_poll_ms`) | Passes, Receive timeout; Deadlines are judged after a receive; the SMP timer row |
+| Receive timeout of a pass | `Host.poll`: the app's timeout; a procedure pass or a pass of `secure`'s wait: the time left to the earliest deadline the wait watches, a command pass to its command's, at most `procedure_timeout_ms`; zero in an outer or procedure pass while the Session has a job, at most `io_poll_ms` (20 ms) while an IO answer is outstanding; zero once a watched deadline has passed, and always in the drain | `host.zig` (`pass`, `io_poll_ms`) | Passes, Receive timeout; Deadlines are judged after a receive; the SMP timer row |
 | Host-owned Create Connection Cancel | submitted by the first outer or procedure pass, or `start_security`, with the slot free and a credit in hand; then its reply or reply deadline, judged after a receive, after which the initiation is `orphaned` | design choice | Initiation after an early exit |
 | `connect_*` while the host owns an initiation | procedure passes until that initiation ends, then its own work with the budget that remains; one deadline per call, the call's `timeout_ms` measured from the call, carried over when the initiation ends and the call goes on; still held at that deadline: `Busy`, nothing sent | design choice: one initiation at a time, since Vol 4 Part E §7.8.12 lists Command Disallowed when "Another HCI_LE_Create_Connection command is pending in the Controller" | `connect_*` |
 | Host-owned Set Scan Enable off | submitted by the first outer or procedure pass, or `start_security`, with the slot free, a credit in hand, no security command or owed Cancel able to go, and neither 0x200C nor a Reset in `lost`; then its reply or reply deadline (owed again) | design choice; Vol 4 Part E §7.8.11 | Scan of `connect_named` |
-| Cancel's completion | `procedure_timeout_ms` after Create Connection Cancel's status 0, judged after a receive; past it the initiation is `orphaned` | design choice, as the base host's cancel wait (`host.zig:connect_address`) | `connect_*` cancel path |
+| Cancel's completion | `procedure_timeout_ms` after Create Connection Cancel's status 0, judged after a receive; past it the initiation is `orphaned` | design choice (`host.zig:cancel_initiation`) | `connect_*` cancel path |
 | Job stall in a command wait | at most the command's credit or slot wait and its reply wait, `procedure_timeout_ms` each, and on a non-zero status the drain, which ends at the first idle `receive`; a transport that never goes idle extends each (the Deadline judgment row); on the nRF the reply is ready at the next `receive`, so the reply wait is one pass. It counts against the SMP timer's margin like user time | Passes | SMP timer row; why procedure passes run units |
 | Foreground wait for the slot and a credit | `procedure_timeout_ms` from the call, judged after a receive; past it `Timeout`, unsent | `host.zig` | foreground commands while security owns the slot or no credit is in hand |
 | Foreground wait for its opcode, or a Reset, to leave `lost` | within the same `procedure_timeout_ms` from the call; still in `lost` past it: `Busy`, unsent | design choice | foreground commands, `initialize`'s Reset, `connect_*`'s LE Create Connection |
 | Security command submission | the first outer or procedure pass, or `start_security`, with the slot free and a credit in hand; LE Enable Encryption also waits until no failing outcome is owed, an LTK reply never does; no deadline of its own: it ends at submission, at the link's end, or at once, unsent, when its opcode or a Reset is in `lost` (a final `SecurityTimeout`; an LTK Request Negative Reply silently) or LE Enable Encryption has no key | design choice; LTK replies: Vol 6 Part B §5.1.3.1, §5.2 | `service_security` |
 | Unresolved `SecurityTimeout` | no time bound: an Encryption Change or Key Refresh Complete for the link of the lost LE Enable Encryption or LTK Request Reply discards it, and so does the link's end; never reported; `secure` returns `SecurityTimeout` at its own 30 s deadline with it still owed. An LTK Request Negative Reply, lost or ended unsent, owes nothing | the Link Layer either encrypts the link or ends it: the connection supervision timeout (Vol 6 Part B §4.5.2), and the procedure response timeout, at whose 40 s "the ACL connection is considered lost" (Vol 6 Part B §5.2). The command "may have run", and its HCI_Encryption_Change "shall occur" once encryption has started (Vol 4 Part E §7.8.24); a Negative Reply's refusal is notified only to the central's host (Vol 6 Part B §5.1.3.1) | Outcome; `secure` |
-| `secure` deadline outside an SMP procedure | 30 s from the call while it waits on a security command, an unresolved outcome or Encryption Change with no procedure running, judged after a receive; past it `Timeout`, or `SecurityTimeout` with an unresolved outcome owed, which stays owed; the work left with the host. Inside a procedure the SMP timer bounds the wait | the base host's `secure` (`host.zig`) | `secure` |
+| `secure` deadline outside an SMP procedure | 30 s from the call while it waits on a security command, an unresolved outcome or Encryption Change with no procedure running, judged after a receive; past it `Timeout`, or `SecurityTimeout` with an unresolved outcome owed, which stays owed; the work left with the host. Inside a procedure the SMP timer bounds the wait | design choice (`host.zig:secure`) | `secure` |
 | SMP submission time | check expiry before the first fragment; after the last fragment succeeds, apply observed expiry or renew from a fresh clock sample | Core v6.2 Vol 3 Part H §3.4. Accepted limit: a successful final-fragment call can cross the deadline and still renew it when expiry was not observed earlier | `Session.sent` |
-| `notify` and `write(…, true)` wait | for an unreserved `Host.tx` slot and then until the frame's first fragment is accepted, at most `procedure_timeout_ms` from the call, judged after a receive; past it a frame still queued is removed and `Timeout` returned | `host.zig` (the base host's credit wait in `send_frame`) | `notify`, Write Without Response |
+| `notify` and `write(…, true)` wait | for an unreserved `Host.tx` slot and then until the frame's first fragment is accepted, at most `procedure_timeout_ms` from the call, judged after a receive; past it a frame still queued is removed and `Timeout` returned | design choice (`host.zig:procedure_timeout_ms`) | `notify`, Write Without Response |
 | Priority of RADIO, RTC0, TIMER0 | 0, unshared | `mpsl.h`, `mpsl.rst` | `Ble.init` |
 | Priority of ECB | 0; vector resets | `mpsl.rst` (reserved list) | `Ble.init` |
 | Priority of POWER_CLOCK and SWI5 | 6 (must be below 0) | `mpsl.rst` | `Ble.init` |
@@ -2001,7 +1983,7 @@ The synthesized LF source is not offered.
 | Vol 4 Part E §7.7.14 | Command Complete: credits, opcode, then status and return parameters | `hci_command: command complete layout per opcode` |
 | Vol 4 Part E §7.7.15 | Commands completed by a later event get Command Status, never Command Complete | `hci_command: disconnect, create connection and enable encryption get command status` |
 | Vol 4 Part E §7.7.15 | Unknown opcode: Command Status 0x01 | `hci_command: unknown opcode` |
-| Vol 4 Part E §4.1.1 | No ACL data beyond the controller's buffer count | existing host credit tests, moved with the host |
+| Vol 4 Part E §4.1.1 | No ACL data beyond the controller's buffer count | `65-byte SMP public key fragments with credits and LE continuation flags`, `host: zero ACL credit then credit on a later poll sends the request once` |
 | Vol 4 Part E §7.8.12, §7.8.18; Vol 6 Part B §4.5.2 | Connection parameters in range, minimum not above maximum, timeout larger than (1 + latency) × interval maximum × 2; otherwise refused unsent | `host: connection parameters outside the spec are refused`, `host: default connection parameters are unchanged` |
 | Vol 6 Part B §1.3.2.1 | Static random address: top two bits 11; the rest not all 0 or all 1 | `identity: FICR address becomes a valid static address` |
 | Vol 3 Part H §2.2 | SMP address inputs carry the address type used on air | `identity: random-static identity changes own-address fields and SMP inputs` |
@@ -2108,7 +2090,7 @@ forward every vtable function, `encrypt_fn` included: the gate's `measured_crypt
 | --- | --- | --- |
 | `Session.negotiate` | `start_fn(.key_pair)` | pairing feature exchange, every pairing |
 | `Session.negotiate`, Passkey display | `random_fn` (4 bytes, rejection-sampled) | pairing feature exchange |
-| `Session.receive` in the Session state `.public_key`, on the peer's Pairing Public Key (`smp.zig:receive_pdu`, where `dh_fn` is called today) | `start_fn(.dh)` with the Session's private key and the peer's coordinates | phase 2 |
+| `Session.receive` in the Session state `.public_key`, on the peer's Pairing Public Key (`smp.zig:receive_pdu`) | `start_fn(.dh)` with the Session's private key and the peer's coordinates | phase 2 |
 | `Host.poll`, through `Session.step` | `step_fn`: null while the job runs, else the key pair or the shared X | once per `poll` pass while a job runs |
 | `Session.erase_secrets` | `cancel_fn` | every end of the procedure while the Session is in `key_pair` or `dhkey`; never from its other states |
 | nonce for each confirm round | `random_fn` (16 bytes) | pairing |
@@ -2128,7 +2110,7 @@ forward every vtable function, `encrypt_fn` included: the gate's `measured_crypt
   and block are secrets (the CMAC keys, f5's T and MacKey path, an IRK) and so may be its result:
   the provider copies key and block into its own RAM staging, runs the block from there, returns
   the result by value and wipes its staging before returning, on success and on error; the
-  consumer wipes intermediate keys as it does today. On the nRF the staging is
+  consumer wipes intermediate keys. On the nRF the staging is
   passed to `mpsl_ecb_block_encrypt_extended` with `MPSL_ECB_CLEARTEXT_IN_LOCAL_RAM`, so the header's copy of the cleartext to RAM is
   skipped (`mpsl_ecb.h`); any copy MPSL makes on its own, where MPSL places the key for the ECB
   hardware, and what MPSL or the ECB peripheral retain after the call, are unpublished
@@ -2148,7 +2130,7 @@ forward every vtable function, `encrypt_fn` included: the gate's `measured_crypt
 - **AES errors:** `encrypt_fn` returns `CryptoFailed` where the block cannot run (nRF: MPSL not
   initialized; C6: `hal.aes.crypt` timed out). In the Session it ends the pairing as a failed
   `step_fn` does (Pairing Failed, Unspecified Reason; `CryptoFailed` to the caller). In a bond
-  `Store` call it fails that call: `smp_bond.Error` gains `CryptoFailed`, and on each path the
+  `Store` call it fails that call: `smp_bond.Error` has `CryptoFailed`, and on each path the
   host handles it as it handles `StorageFailed` there: from `load` at LE Connection Complete an
   authenticated bond is then required and the error is returned; from the bond save it is
   returned by an outer pass and owed by a procedure pass as a final security outcome (Spec rules,
@@ -2164,12 +2146,12 @@ forward every vtable function, `encrypt_fn` included: the gate's `measured_crypt
   violation (asserted). `cancel_fn` without a job (none started, or the last one ended, failed or
   was cancelled) is a no-op, so a Session that aborts after a failed step need not know whether
   the provider still holds the job; the Session still calls it only from `key_pair` and `dhkey`.
-- **Blocking:** no call blocks for a whole multiplication. On the nRF, `start_fn` does no unit,
+- **Blocking:** on the nRF, no call blocks for a whole multiplication: `start_fn` does no unit,
   `step_fn` runs one unit (P-256 is sliced; time per unit in the timing table), and the key-pair
   job's draw does not wait for entropy; `random_fn` waits only for bytes the entropy pool lacks, up
   to the entropy deadline, and returns `CryptoFailed` past it (Entropy pool). The C6 provider keeps
   its job in the caller-owned `Provider` (Code map) and runs the ECC block's whole operation in
-  its first `step_fn`, as its one-shot calls do today; its ECC times are unmeasured.
+  its first `step_fn`; its ECC times are unmeasured.
   `encrypt_fn` holds the foreground for one hardware block: on the nRF at most 31 µs per call as
   read, about 13 µs back to back (timing table). On the C6 `hal.aes.crypt` runs the block inside a
   critical section, unmeasured, and on a stuck block holds that section for up to 100,000 polls
@@ -2210,15 +2192,12 @@ design records the slot deadlines, callbacks, and preemption outcomes.
 
 ## Prior art
 
-- ESP BLE host, `port/espressif/esp/src/hal/radio/ble/`: the host this design moves. Its transport
-  becomes `HCI_Transport` and its crypto provider `SMP_Crypto`, and it gains the identity setting,
-  the drain before `CommandFailed`, the Session's job states, connection parameters and
-  `start_security` (Code map). Its `smp.zig` already re-asks a step that is not ready: an IO
-  callback answering `.pending` leaves the Session waiting and `poll` asks again, the in-tree form
-  the job step follows. ESP's controller takes raw HCI packets, so it needs no dispatcher.
-- ESP `Controller` and `active`, `port/espressif/esp/src/hal/radio/bluetooth.zig`: one controller per
-  boot behind a routing pointer, reused. ESP's callbacks push to an RTOS queue; the SDC is pulled
-  from the foreground, so the nRF needs no queue.
+- The shared host's IO hook: the sliced key jobs follow its form for a step that is not ready, where
+  a `.pending` answer leaves the Session waiting and `poll` asks again.
+- ESP `Controller` and `active`, `port/espressif/esp/src/hal/radio/ble/controller.zig`: one controller
+  per boot behind a routing pointer, reused. ESP's callbacks push to an RTOS queue; the SDC is pulled
+  from the foreground, so the nRF needs no queue. ESP's controller takes raw HCI packets, so it needs
+  no dispatcher.
 - nRF 802.15.4 driver, `port/nordic/nrf5x/src/hal/radio/ieee802154.zig` and `hal.zig`: the comptime
   HAL option that adds vectors to `default_interrupts`, reused.
 - nrf5x USB, `port/nordic/nrf5x/src/hal/usbd.zig`: "IRQ only as a wakeup; all work in foreground
@@ -2241,6 +2220,7 @@ design records the slot deadlines, callbacks, and preemption outcomes.
 
 ## Shared patterns
 
+- [BLE host](ble-host.md): the host's files, API and limits.
 - [Interrupt handling and ISR routing](interrupts.md): HAL-owned vectors via `default_interrupts`,
   singleton routing, IRQ-as-wakeup with foreground work.
 - [ESP radio stack and coexistence](esp-radio.md): BLE held for the boot; radio selection checked at
@@ -2248,19 +2228,6 @@ design records the slot deadlines, callbacks, and preemption outcomes.
 - [Base driver interfaces](base-interfaces.md): `HCI_Transport` and `SMP_Crypto` follow the pointer +
   vtable form.
 - [USB device stack](usb-device.md): HFXO ownership rule.
-
-### Docs the implementation PR updates
-
-`AGENTS.md` rule 8 puts these in the same PR as the code:
-
-- `ARCHITECTURE.md`: `HCI_Transport.zig` and `SMP_Crypto.zig` in the `base/` list, `ble/` (the
-  host) in the drivers codemap, and a sentence in the IEEE 802.15.4 section saying why the BLE host
-  lives in `drivers/` rather than `modules/` (Host location).
-- [interrupts.md](interrupts.md): an nRF BLE row in the singleton routing table (`owner: ?*Ble`,
-  `AlreadyInitialized`, none: held for the boot) and in the interrupt-to-foreground table (SWI5 as
-  a wakeup flag, work in `service`; RNG filling the entropy ring that the foreground drains).
-- [usb-device.md](usb-device.md): the HFCLK rule (Resource ownership).
-- [base-interfaces.md](base-interfaces.md): the `HCI_Transport` and `SMP_Crypto` contracts.
 
 ## Evidence
 
@@ -2360,10 +2327,8 @@ injections), so a test cannot pass with its interleaving skipped.
   cutoff, establishment voids including the control, rejection of supervision
   loss during the control's first key-pair step, and local hold errors followed
   by a successful cleanup disconnect.
-- Moved host: its existing tests run from `drivers/src/ble/`; `smp_bond_test.zig` still runs from
-  the ESP port's `zig build test` against the moved `smp_bond.zig`; the ESP BLE examples still
-  build, and their behavior is unchanged.
-- Off means unchanged: `scripts/image_compare.sh` in the PR.
+- Bond adapter over NVS: `smp_bond_test.zig`, run by the ESP port's `zig build test`.
+- Off means unchanged: `scripts/image_compare.sh`, run on demand between two commits.
 - Ran on hardware, the XIAO nRF52840 Sense with ESP32-C6 boards as peers:
   - P-256 timing, before the addition split: `selftest_p256` gave the timing table's one-shot
     figures, excluding the entropy wait, which the `rand_poll` and pool rows budget, and its worst
