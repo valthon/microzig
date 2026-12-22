@@ -4,13 +4,13 @@ Covers: drivers/src/kv_store.zig, drivers/src/root.zig, port/raspberrypi/rp2xxx/
 
 ## Purpose
 
-A small key-value store on raw NOR flash, shared by every port: bond records for the planned
-nRF52840 BLE host, Wi-Fi credentials and calibration on RP2xxx, portable settings on ESP. After a
+A small key-value store on raw NOR flash, shared by every port: Thread settings, Zigbee
+datasets, Wi-Fi credentials and calibration on RP2xxx, portable settings on ESP. After a
 power cut at any point in `store` or `remove`, the store reopens and that key reads its old or its
 new value; no other key changes.
 
-It is not ESP-IDF NVS: ESP keeps `hal.nvs`, whose format the Wi-Fi and BLE blobs and IDF tooling
-expect. It is not a file system, does not encrypt, and levels wear only across its own sectors.
+It is not ESP-IDF NVS: ESP keeps `hal.nvs`, whose format ESP-IDF and its tools
+read. It is not a file system, does not encrypt, and levels wear only across its own sectors.
 
 ## Code map
 
@@ -268,9 +268,10 @@ rows before their backends claim numbers.
 
 | Consumer | Status | Mapping |
 | --- | --- | --- |
-| BLE bonds for the nRF52840 host | planned; the host is not in the tree | Like `port/espressif/esp/src/hal/radio/ble/smp_bond.zig:Nvs`: one key holds the 384-byte bond table; `load` is `fetch` (`null` is an empty table); `save` and `remove` store the edited table, then `purge` in place of NVS purge mode. The store reopens itself after a flash error, so `StorageFailed` is transient. |
+| BLE bonds for the nRF52840 host | no store in the tree yet | Would match `drivers/src/ble/smp_bond.zig:Nvs`: one key holds the 384-byte bond table; `load` is `fetch` (`null` is an empty table); `save` and `remove` store the edited table, then `purge` in place of NVS purge mode. The store reopens itself after a flash error, so `StorageFailed` is transient. |
 | RP2xxx settings | example `pico2_w_kv_store_reset` | `fetch_as` and `store_as` of fixed-size records |
 | ESP portable settings | examples `esp32_c3_kv_store_reset` and `esp32_c6_kv_store_reset` | as RP2xxx, on a dedicated data partition |
+| Thread settings | `modules/openthread/src/settings.zig` | one store per node, sized by `store_options` |
 | Zigbee datasets | `modules/zigbee/src/datasets.zig` | rebuild the dense slot index with `visit` and match the dataset key with `remove_where` |
 
 `store` keeps no reference to caller buffers. Offsets are region-relative and `0xFF` is the erased

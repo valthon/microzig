@@ -5,16 +5,14 @@ Covers: modules/zigbee/src/zcl.zig, modules/zigbee/src/zcl/, modules/zigbee/src/
 Status: portable layer implemented and host-tested; ESP backend implemented, its translations
 host-tested, and run on ESP32-H2 and ESP32-C6 boards, where the API self-test passes with
 either chip in either role
-([#185](https://github.com/valthon/microzig/issues/185), AGENTS.md rule 8). The ESP trial
-(table 9) settled the cells marked T1–T8 before the ESP backend was written. The ESP backend's
-receive path (decision 3) is implemented and host-tested, and not yet run on hardware: the bench
-runs above used the earlier path, which received frames in the raw ZCL hook.
+([#185](https://github.com/valthon/microzig/issues/185), AGENTS.md rule 8). The cells marked
+T1–T8 rest on the ESP trial (table 9).
 
 ## Purpose
 
 A Zig API for Zigbee applications: the device's endpoints, clusters and attributes declared as
 Zig data, typed attribute access, ZCL commands in and out, commissioning, and network events. It
-replaces the translated `ezb_*` calls the role examples make today
+replaces direct use of the translated `ezb_*` calls
 ([zigbee.md, decision 2](zigbee.md#2-translated-c-api)), with MicroZig's naming and error
 conventions and without C pointers, `callconv(.c)` callbacks or `void *` contexts in application
 code.
@@ -32,9 +30,9 @@ on its own, attribute persistence across reboots, and per-attribute default repo
 
 ## Code map
 
-All paths are in `modules/zigbee/src/`. The new files other than `esp_backend.zig` are
-portable: they import neither the `c` module nor an ESP file. `root.zig` re-exports them
-alongside the ESP `Node`; `root.zig`, `owner.zig` and the platform files remain the ESP
+All paths are in `modules/zigbee/src/`. The files below other than `esp_backend.zig`,
+`esp_backend/`, `root.zig` and `owner.zig` are portable: they import neither the `c` module nor an
+ESP file. `root.zig` re-exports them alongside the ESP `Node`; `root.zig`, `owner.zig` and the platform files remain the ESP
 package. The portable host-test module excludes those ESP package files and has no `c`
 module.
 
@@ -58,7 +56,7 @@ module.
   `esp_backend/descriptors.zig` builds and registers the device's descriptors over the core
   calls it is given, so the host tests run it over a recording core; `esp_backend/glue.c` fills the two core structures with bitfields, which translated C cannot
   build.
-- `root.zig` exports the above, and `Node` owns the backend as `node.backend`; `owner.zig` gains
+- `root.zig` exports the above, and `Node` owns the backend as `node.backend`; `owner.zig` holds
   the backend's routing field.
 
 ```zig
@@ -85,7 +83,7 @@ const Light = struct {
 };
 const App = zigbee.Application(zigbee.esp.Backend, Light, device);
 
-// after node.init(...) as today:
+// after node.init(...):
 var app: App = .{};
 try app.init(&node.backend, &light, .{ .stack = .{}, .commissioning = .{ .auto = .{} } });
 while (true) {

@@ -29,7 +29,7 @@ Sources:
   - `interrupt.*` on the `CLIC_INT_CTRL[n]` byte views and the `mintthresh` CSR
   - `dispatch_masked`
   - `mtvt` table generator, trap entry and exit
-  - `init_clic` (`MNLBITS` write and readback)
+  - `init` (`MNLBITS` write and readback)
 - `cpus/esp_riscv/esp32_s31.zig`: the `Source` enum, the parked line, the threshold access kind (`csr`).
 
 ## Invariants
@@ -60,8 +60,9 @@ Sources:
   - The highest threshold, 7, still takes level 7, as threshold 15 still takes priority 15 on C6/H2.
   - S31 uses `mintthresh` CSR 0x347 and `mintstatus` CSR 0xFB1, MIL in bits 31:24 (`INTTHRESH_STANDARD` 1:
     `soc/esp32s31/include/soc/interrupt_reg.h:28`; `csr_clic.h:40-65`).
-- **`MNLBITS`.** `init_clic` writes 3 to `CLIC_INT_CONFIG.MNLBITS` before any line is enabled and reads it back;
-  any readback other than 3 panics.
+- **`MNLBITS`.** `clic.zig:init` writes 3 to `CLIC_INT_CONFIG.MNLBITS` before any line is enabled and reads it back;
+  any readback other than 3 panics, or on S31 core 1 stops that core through
+  `hal/system/multicore_s31.zig:secondary_fault`.
   - The field resets to 0 (`clic_reg.h:27-32`).
   - IDF writes it only in its TEE (`esp_tee/subproject/main/soc/esp32c5/esp_tee_secure_sys_cfg.c:55-56`), so the app
     path's value is not documented.
@@ -76,7 +77,7 @@ Sources:
   - `mtvec` holds the exception entry with mode 3, 64-byte aligned (IDF `riscv/vectors_clic.S:45-50`).
   - `mtvt` is 64-byte aligned (`vectors_clic.S:67`). `mtvt[16 + N]` holds the address of `_interruptN_stub` for a C
     handler, or of the naked handler itself. `mtvt[0..16]` hold the `unhandled` stub. Slot 16 has no MicroZig interrupt number.
-  - `init_clic` sets `SHV` on lines 16..47.
+  - `clic.zig:init` sets `SHV` on lines 16..47.
   - The generator keeps `_vector_table`'s slot injection (USJ logger, LP companion, `expect_handler`). It emits table
     words instead of `j` instructions.
 - **Nesting rule.** The interrupt stub saves `mepc`, `mcause`, `mstatus` and `mtval` with `MIE` clear, sets `MIE`, calls the
@@ -123,7 +124,7 @@ Sources:
 
 | State | Written by | Read by | Guard |
 | --- | --- | --- | --- |
-| `CLIC_INT_CTRL[n]` `IE`, `CTL`, `ATTR` | `enable`, `disable`, `set_priority`, `set_type`, `init_clic` | hardware | none: one byte store |
+| `CLIC_INT_CTRL[n]` `IE`, `CTL`, `ATTR` | `enable`, `disable`, `set_priority`, `set_type`, `init` | hardware | none: one byte store |
 | `CLIC_INT_CTRL[n].IP` | hardware; `clear_pending` | hardware, `Status` | byte store |
 | matrix map word per source | `map` | hardware | none: one word per source |
 | `mintthresh` | `set_priority_threshold`, `init_interrupts` | hardware, `get_priority_threshold`, `dispatch_masked` | one `csrw` |

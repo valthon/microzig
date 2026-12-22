@@ -1,18 +1,17 @@
-# RP2350 Non-secure images (design)
+# RP2350 Non-secure images
 
 Covers: port/raspberrypi/rp2xxx/src/hal.zig, examples/raspberrypi/rp2xxx/src/rp2350_only/non_secure_selftest.zig, examples/raspberrypi/rp2xxx/src/rp2350_only/non_secure_selftest_payload.zig, examples/raspberrypi/rp2xxx/src/rp2350_only/non_secure_shared.zig, examples/raspberrypi/rp2xxx/src/rp2350_only/non_secure_launcher.ld, examples/raspberrypi/rp2xxx/build.zig, port/raspberrypi/rp2xxx/tools/pio-hwtest/
 
 ## Purpose
 
 An Arm image built with `hal.bootmeta.image_def_exe_security = .non_secure` runs after a Secure
-stage that owns the system: ACCESSCTRL, the SAU, NSACR, clocks, resets and the watchdog. Before
-this change `hal.init` wrote WATCHDOG, RESETS and CLOCKS, whose `NSP` bits reset to 0 (RP2350
-Datasheet, §10.6.2.1), so the first write was a bus error (§10.6.2) and the image faulted before
-`main`. This design makes `hal.init` in a Non-secure image start cleanly: it does only the work
+stage that owns the system: ACCESSCTRL, the SAU, NSACR, clocks, resets and the watchdog. The
+`NSP` bits of WATCHDOG, RESETS and CLOCKS reset to 0 (RP2350 Datasheet, §10.6.2.1), so a Non-secure
+write to them is a bus error (§10.6.2). `hal.init` in a Non-secure image therefore does only the work
 that belongs to the Non-secure domain and leaves the system setup to the Secure stage, under a
 written contract. It does not add a Secure-side API (SAU, ACCESSCTRL or NSACR helpers,
 Secure gateways, image launch, clock queries over a Secure call); the self-test fixture configures
-those registers itself. RISC-V has no Non-secure state; RISC-V behaviour is unchanged. Issue
+those registers itself. RISC-V has no Non-secure state. Issue
 [#194](https://github.com/valthon/microzig/issues/194).
 
 ## Code map
@@ -34,27 +33,26 @@ those registers itself. RISC-V has no Non-secure state; RISC-V behaviour is unch
 
 - In a Non-secure RP2350 Arm image, `init_sequence` emits no load or store to WATCHDOG, RESETS,
   CLOCKS, XOSC, ROSC, PLL_SYS, PLL_USB, TICKS, POWMAN or boot RAM, whatever ACCESSCTRL grants (N1).
-- A Secure image's `init_sequence` makes the same register accesses in the same order as before
-  (N4).
+- A Secure image runs every step of `init_sequence`; only a Non-secure image skips any (N4).
 
 ## Contract
 
 What `hal.init` does in each image. "Secure stage" is whatever ran before the Non-secure image and
 launched it (a MicroZig Secure image, a pico-sdk one, or the fixture below).
 
-| `init_sequence` step | Secure image (unchanged) | Non-secure image | Secure stage must, for the Non-secure image |
+| `init_sequence` step | Secure image | Non-secure image | Secure stage must, for the Non-secure image |
 | --- | --- | --- | --- |
-| `low_power.capture_boot_evidence` | runs | skipped (already; `low_power` is a `@compileError` there) | nothing |
+| `low_power.capture_boot_evidence` | runs | skipped (`low_power` is a `@compileError` there) | nothing |
 | `enable_dcp` (when `use_dcp`) | sets `CPACR.CP4` | sets `CPACR_NS.CP4` (N3) | set `NSACR.CP4`, or the image sets `hal.use_dcp = false` |
 | FPU (core `_start`, when `cpu.enable_fpu`) | sets `CPACR.CP10/CP11` | sets `CPACR_NS.CP10/CP11` (N3) | set `NSACR.CP10` and `NSACR.CP11`, or build soft-float |
 | `watchdog.disable` | runs | skipped (N1) | own the watchdog: disable it or service it |
 | SIO spinlock clear | Secure bank | Non-secure bank (SIO is banked, §3.1.1) | nothing |
-| `sha256.init_lease` | runs | skipped (already, `rp2350-sha256.md`) | nothing |
+| `sha256.init_lease` | runs | skipped (`rp2350-sha256.md`) | nothing |
 | `resets.reset_block(init)`, `unreset_block_wait(clocked_by_sys_and_ref)` | runs | skipped (N1) | release from reset every block it grants |
 | `clocks.default_startup_procedure(clock_cfg)` | runs (XOSC, PLLs, generators, ticks; sets `clocks/common.zig:clock_record`) | skipped (N1, N2) | set up the tree the image's drivers assume (N2), and start the tick generators of the blocks it grants (TIMER0/1, WATCHDOG) |
-| `low_power_clocks.capture_boot_clocks` (reads CLOCKS `WAKE_EN0/1`, ROSC) | runs | skipped (N1; new) | nothing |
+| `low_power_clocks.capture_boot_clocks` (reads CLOCKS `WAKE_EN0/1`, ROSC) | runs | skipped (N1) | nothing |
 | `unreset_block_wait(all)` | runs | skipped (N1) | as above |
-| `sync_arm_sleep_after_flash_update` | runs | returns at once (already, `use_eppb`) | nothing |
+| `sync_arm_sleep_after_flash_update` | runs | returns at once (`use_eppb`) | nothing |
 
 ### Rules
 
@@ -85,7 +83,7 @@ launched it (a MicroZig Secure image, a pico-sdk one, or the fixture below).
   `CPACR` gating, which it applies to A-profile only. So the HAL adds no check: the
   contract table states the grants, and a pico-sdk Secure stage gives them by deriving `NSACR` from
   its own `CPACR` (prior art).
-- **N4. Secure images are unchanged.**
+- **N4. A Secure image runs the whole `init_sequence`.**
 
 Non-goals: a Non-secure image cannot launch core 1 (`multicore.launch_core1` writes
 `PSM.FRCE_OFF`, Secure-only per §10.6.2.1), and the HAL's `low_power`, `sha256` engine and
@@ -134,16 +132,12 @@ test needs a Secure stage.
 | Case | Secure setup on core 1 | Expected result | Checks |
 | --- | --- | --- | --- |
 | `init_default` | `NSACR = CP4 \| CP10 \| CP11`; ACCESSCTRL as at reset (the launcher asserts WATCHDOG, RESETS, CLOCKS `NSP = 0`) | payload `pass`, `NSACR` read as 0 | the payload's `main` ran after the default `hal.init`; a DCP double multiply and an FPU float divide give their exact results; a Non-secure spinlock locks and unlocks |
-| `init_granted` | as `init_default`, and ACCESSCTRL grants `NSP` to WATCHDOG, RESETS, CLOCKS and SPI1 (so SPI1's reset control is Non-secure-accessible, §10.6.2.2). Start state the old sequence would change: the watchdog runs with a long timeout, one granted-but-unused block (SPI1) is held in reset, and one generator that `clock_config` programs has a different divider | payload `pass`; core 0 sees `WATCHDOG.CTRL.ENABLE` still 1, SPI1 still in reset, the divider unchanged | N1 holds when granted |
+| `init_granted` | as `init_default`, and ACCESSCTRL grants `NSP` to WATCHDOG, RESETS, CLOCKS and SPI1 (so SPI1's reset control is Non-secure-accessible, §10.6.2.2). Start state that a Secure `init_sequence` would change: the watchdog runs with a long timeout, one granted-but-unused block (SPI1) is held in reset, and one generator that `clock_config` programs has a different divider | payload `pass`; core 0 sees `WATCHDOG.CTRL.ENABLE` still 1, SPI1 still in reset, the divider unchanged | N1 holds when granted |
 | `no_dcp` | `NSACR = CP10 \| CP11` | Secure HardFault, `CFSR.NOCP`, stacked PC in the payload; recorded `CPACR_NS.CP4` set | N3 for the DCP, and the fixture's fault capture |
 | `no_fpu` | `NSACR = CP4` | Secure HardFault, `CFSR.NOCP`, stacked PC in the payload; recorded `CPACR_NS.CP10/CP11` set | N3 for the FPU |
 
 After `init_granted` the launcher restores ACCESSCTRL (`CFGRESET`, §10.6.3), stops the watchdog,
 releases SPI1 and restores the divider.
-
-**Red run.** The same launcher with a payload whose `hal.zig` predates this change reports
-`init_default FAIL` with a core 1 HardFault whose `BFAR` lies in WATCHDOG (`watchdog.disable`
-writes the `WATCHDOG.CTRL` clear alias): the issue's fault.
 
 ## Prior art
 
@@ -160,16 +154,16 @@ writes the `WATCHDOG.CTRL` clear alias): the issue's fault.
   `trustzone/hello_trustzone/` pairs a Secure and a Non-secure image the same way.
 - `rp2350-sha256.md`: the existing Non-secure rule for boot RAM and the SHA-256 block, keyed on the
   same option.
-- `rp2xxx-low-power.md`: `low_power` is already a `@compileError` in a Non-secure image (compile
-  test `non-secure-rejects-low-power`); the EPPB sleep sync already returns there.
+- `rp2xxx-low-power.md`: `low_power` is a `@compileError` in a Non-secure image (compile
+  test `non-secure-rejects-low-power`); the EPPB sleep sync returns at once there.
 - `hal/multicore.zig`: `launch_core1_with_stack` and its `PSM.FRCE_OFF` stop, reused for one clean
   core 1 per case.
 
 ## Evidence
 
-- N1 for WATCHDOG, RESETS and CLOCKS when not granted, and the fault the issue describes:
-  `init_default` and the red run of the `non_secure` suite on a Pico 2 W. For the other N1 blocks
-  (SP-only, §10.6.2.1): any access in `init_default` would fault it.
+- N1 when not granted: `init_default` of the `non_secure` suite, on a Pico 2 W. An access to any N1
+  block would fault it: `NSP` is 0 for WATCHDOG, RESETS and CLOCKS, and the others are SP-only
+  (§10.6.2.1).
 - N1 when granted: `init_granted`.
 - N3: `init_default` (the `NSACR` read), `no_dcp` and `no_fpu` (the `CPACR_NS` reads and the fault).
 - N4: `zig build -Doptimize=ReleaseSmall` of every RP2350 example, and the existing RP2350 Arm
@@ -178,4 +172,4 @@ writes the `WATCHDOG.CTRL` clear alias): the issue's fault.
 ## Open questions
 
 - A Secure-side API (SAU regions, ACCESSCTRL grants, NSACR, launching a Non-secure image, Secure
-  gateways, a clock query service like `ns-alpha`'s) is not part of this change.
+  gateways, a clock query service like `ns-alpha`'s) does not exist.

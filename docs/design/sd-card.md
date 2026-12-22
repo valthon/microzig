@@ -1,5 +1,7 @@
 # Portable SD card
 
+Covers: drivers/src/base/BlockDevice.zig, drivers/src/base/SD_Host.zig, drivers/src/storage/
+
 `SD_Card(Host)` implements native SD identification, block I/O and recovery over a
 foreground-polled host. See the [CH32V307 host](ch32v307-sd-card.md) and the
 [ESP32-P4 host design](esp32-p4-sd-card.md) for controller-specific rules.

@@ -1,6 +1,6 @@
 # nRF52840 Bluetooth LE and IEEE 802.15.4 coexistence
 
-Covers: port/nordic/nrf5x/src/hal.zig, port/nordic/nrf5x/src/hal/ppi.zig, port/nordic/nrf5x/src/hal/radio/ble.zig, port/nordic/nrf5x/src/hal/radio/ble/nrf_sdc.h, port/nordic/nrf5x/src/hal/radio/ieee802154.zig, drivers/src/base/IEEE802154_Radio.zig (doc comments only), examples/nordic/nrf5x/build.zig, examples/nordic/nrf5x/src/compile_error/ble_ownership.zig
+Covers: port/nordic/nrf5x/src/hal.zig, port/nordic/nrf5x/src/hal/ppi.zig, port/nordic/nrf5x/src/hal/radio/ble.zig, port/nordic/nrf5x/src/hal/radio/ble/nrf_sdc.h, port/nordic/nrf5x/src/hal/radio/ieee802154.zig, drivers/src/base/IEEE802154_Radio.zig, examples/nordic/nrf5x/build.zig, examples/nordic/nrf5x/src/compile_error/ble_ownership.zig
 
 ## Purpose
 
@@ -1037,7 +1037,7 @@ the three widened doc comments.
 
 | Consumer | Calls affected | Effect | Answer to the DRIVER_DESIGN.md questions |
 | --- | --- | --- | --- |
-| OpenThread platform ([#50](https://github.com/valthon/microzig/issues/50), planned) | `otPlatRadioTransmit` → `transmit`; `otPlatRadioTxDone` | `channel_access_failure` after `T_defer` maps to `OT_ERROR_CHANNEL_ACCESS_FAILURE`; OpenThread's MAC retries it like a busy channel | Correlation and buffer lifetime unchanged; the TX buffer stays owned until `tx_done`, which may come later |
+| OpenThread platform ([#50](https://github.com/valthon/microzig/issues/50)) | `otPlatRadioTransmit` → `transmit`; `otPlatRadioTxDone` | `channel_access_failure` after `T_defer` maps to `OT_ERROR_CHANNEL_ACCESS_FAILURE`; OpenThread's MAC retries it like a busy channel | Correlation and buffer lifetime unchanged; the TX buffer stays owned until `tx_done`, which may come later |
 | OpenThread platform | `otPlatRadioReceiveDone` | `rx_error.aborted` → `OT_ERROR_ABORT`, which OpenThread accepts from a radio | Event completeness unchanged: one RX result per owned frame |
 | OpenThread platform | `otPlatRadioEnergyScan` | The scan takes longer in wall time; `Aborted` at `T_defer` | One terminal per scan holds |
 | OpenThread platform | `otPlatRadioGetRssi` | `Busy` → the platform returns its last value or `OT_RADIO_RSSI_INVALID` and polls again; `Timeout` → `OT_RADIO_RSSI_INVALID` | Unavailable: defined; never a permanent retryable state |

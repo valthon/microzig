@@ -1,4 +1,4 @@
-# Attitude estimation (design)
+# Attitude estimation
 
 Covers: modules/fusion/, modules/foundation-libc/src/modules/math.zig, drivers/src/imu/mount.zig, drivers/src/imu/stillness.zig, drivers/src/imu/mount_check.zig, port/nordic/nrf5x/src/boards/xiao_nrf52840_sense.zig, examples/nordic/nrf5x/src/attitude.zig, examples/nordic/nrf5x/src/imu_mount_check.zig, examples/nordic/nrf5x/src/imu_common.zig
 

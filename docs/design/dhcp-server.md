@@ -148,12 +148,6 @@ new client waits for a lease to expire as above.
   it slices the options before checking that the datagram is long enough; it reads the pad option
   as a tag with a length; and it advertises half the lease time it enforces. Its example always
   broadcasts, because the module returns no destination.
-- `examples/espressif/esp/src/softap_dhcp.zig` (removed by this change): the fork's earlier
-  example-local server. Its request handling, packet checks and tests move into the module; its
-  fixed 192.168.4.0/24 pool of four, one per admitted station, becomes `Config`, and the ESP
-  example doubles it. The move also zeroes `secs`, and `siaddr` in a NAK, as Table 3 requires,
-  unicasts only to a configured `ciaddr`, and frees the offer of a client that chose another
-  server.
 - lwIP's `apps/dhcpserver` is not in the pinned lwIP tree, and ESP-IDF's `dhcpserver.c` is tied to
   its esp-netif and socket layers, so neither suits a caller-driven parser shared by two stacks.
 

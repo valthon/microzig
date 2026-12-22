@@ -1,6 +1,6 @@
 # OpenThread radio co-processor
 
-Covers: modules/openthread/ (the `rcp` role), core/src/core/usb/drivers/CDC.zig, examples/nordic/nrf5x/src/openthread_rcp.zig
+Covers: modules/openthread/, core/src/core/usb/drivers/CDC.zig, examples/nordic/nrf5x/src/openthread_rcp.zig, examples/nordic/nrf5x/src/openthread_rcp_uart.zig
 
 ## Purpose
 
@@ -898,32 +898,24 @@ v6.1.1, Linux v7.4-rc6 (`drivers/usb/class/cdc-acm.c`, `drivers/tty/tty_port.c`)
 | `SubMac::Disable` stops on a busy sleep and LinkRaw ignores the error | `radio.zig`, `sub_mac.cpp`, `link_raw.cpp` | defer RCP sleep through operation completion and retry backoff. Disable seals publication and cancels work from every phase |
 | Stopping ordinary RX can interrupt an exchange or clear a timed window | `radio.h` `otPlatRadioSleep` and `otPlatRadioReceiveAt`, Nordic `ieee802154.zig` | the RCP's `sleep_after_receive` hook retires listening at the exchange boundary and leaves timed RX armed |
 | `Radio::Init` asserts that sleep and disable succeed when the radio is enabled | `radio.cpp` `Radio::Init` | defer RESET, then quiesce the radio and rebuild the instance and HDLC encoder before calling upstream |
-| ESP32-C6/H2 radio lacks enhanced ACK, transmit security, timed transmit and receive, receive-after-transmit | `port/espressif/esp/src/hal/radio/ieee802154/portable_core.zig` | step 4 of [openthread.md](openthread.md#implementation-steps); the RCP follows it |
+| ESP32-C6/H2 radio lacks timed transmit and receive, and receive-after-transmit | `port/espressif/esp/src/hal/radio/ieee802154/portable_core.zig` | step 4 of [openthread.md](openthread.md#implementation-steps); the RCP follows it |
 
 `IEEE802154_Radio` needs no new call. The RCP initializer binds the Nordic enhanced driver's
 `sleep_after_receive` hook for graceful sleep. The driver's existing `disable` stops any
 operation, and the counter floor uses the events it already sends.
 
-## Implementation steps
+## Status
 
-1. **CDC DTR.** The class driver records DTR and counts drops; host test of the control request,
-   including a drop and a rise between two reads.
-2. **`rcp` role.** Build lists, config header, `Rcp`, transport contract, pseudo reset, counter
-   floor, logging; host unit tests; then the host integration test.
-3. **nRF52840 image.** The example and the hardware run; meets #51.
-4. **UART.** The UART transport, then ESP32-C6/H2 once their radio passes the check.
+The `rcp` role, the USB CDC transport and the nRF52840 image are implemented and run on hardware
+over USB CDC. The UART build (UARTE, 460800 baud, no RTS/CTS) is built only. There is no ESP32-C6 or
+ESP32-H2 image: their radio does not yet pass the capability check in `radio.zig`.
 
 ## Open questions
 
-Decisions for David, each with a recommendation:
-
 - **Host liveness on UART.** UART has no DTR. The only periodic host traffic is time sync, every
   60 s and only on a Thread 1.2 CSL transmitter (`src/posix/platform/radio.cpp`), and Spinel does
-  not promise it. Recommend no silence timeout: rely on the counter floor, and accept that a host
+  not promise it. There is no silence timeout: the counter floor is the only protection, so a host
   stop followed by a chip power cut can repeat counters spent in between.
-- **Host restoration.** Test with `ot-br-posix`'s default (no restoration, service restart).
-  Recommend not building the host with `OT_RCP_RESTORATION_MAX_COUNT` for the acceptance run, and
-  testing it once as a second configuration.
-- **UART speed.** Recommend 460800 with RTS/CTS where routed, as ESP-IDF's default speed.
-- **First chip after nRF52840.** Recommend ESP32-H2 over USB Serial/JTAG once openthread.md step 4
-  lands, before a plain UART board.
+- **Host restoration.** Tested with `ot-br-posix`'s default only (no restoration, service restart). A
+  host built with `OT_RCP_RESTORATION_MAX_COUNT` is untested.
+- **First chip after nRF52840.** Not decided. ESP32-H2 over USB Serial/JTAG needs no UART bridge.
