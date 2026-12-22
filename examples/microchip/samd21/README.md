@@ -9,6 +9,7 @@
 | `startup_self_test` checks startup, clocks, time and flash | yes | yes |
 | `dma_self_test` checks the DMA channels | yes | yes |
 | `spi_self_test` checks the SPI driver with the board's flash chip | yes | no |
+| `i2c_self_test` checks the I2C driver with the board's accelerometer | yes | no |
 
 File names start with the target, such as `circuit_playground_express-blinky.uf2`.
 
@@ -52,6 +53,7 @@ The first four bytes name the test:
 - `ST21`: startup
 - `DM21`: DMA
 - `SP21`: SPI
+- `IC21`: I2C
 
 ## Startup self-test
 
@@ -156,6 +158,20 @@ buses share SERCOM3 with the flash bus, so every change between them configures 
 long write out of the internal flash needs two DMA blocks.
 
 It also measures the time of short transfers by CPU and by DMA. The driver's threshold follows from that.
+
+## I2C self-test
+
+`i2c_self_test` talks to the LIS3DH accelerometer on SERCOM1. It reads the identity register once and
+many times over, reads eight configuration registers into two buffers, and calls an address where no
+device is. A second bus at 100 kHz takes turns with the first on the same SERCOM and pins.
+
+Then it breaks the bus twice. It masks interrupts in the middle of a read for longer than the
+hardware lets anybody hold the clock, which must end the read with `Timeout`. And it starts a
+read by GPIO and stops while the accelerometer drives the data line low, as a reset can do; `init` must
+free the line.
+
+During a read of 192 bytes the test watches how much CPU time the handler takes. A bus rate far below the
+one requested points to slow rise times.
 
 ## Flash result
 
@@ -321,6 +337,46 @@ request again after each beat; the test does not judge this value.
 
 Driver errors are 0 for none, 1 `Busy`, 2 `Timeout`, 3 `Overrun`, 4 `DmaFailed`, and 5 for an
 error of `init`.
+
+### I2C record
+
+| Offset | Field |
+| --- | --- |
+| 0x00 | Magic bytes `49 43 32 31` (`IC21`) |
+| 0x04 | Version, currently 1 |
+| 0x08–0x0C | Pass and fail bitmasks |
+| 0x10 | Nominal CPU frequency in Hz |
+| 0x14 | Identity of the accelerometer, 0x33 |
+| 0x18 | Lengths whose read failed, bits for 1, 2, 255, 256 and 600 bytes |
+| 0x1C–0x20 | Eight configuration registers, read one by one |
+| 0x24–0x28 | The same with one read into two buffers |
+| 0x2C–0x30 | CPU cycles of a 192-byte read at 400 and at 100 kHz |
+| 0x34–0x3C | CPU cycles in the handler during such a read at 400 kHz, the longest run, and the number of runs |
+| 0x40–0x44 | Results, below: write to and read from an address without a device |
+| 0x48 | Result of a second `start` during a transaction |
+| 0x4C–0x50 | Result of the read with interrupts masked for 60 ms, and the CPU cycles from their end to the result |
+| 0x54–0x58 | Lines after the abandoned read, and after `init`: SDA in bit 0, SCL in bit 1 |
+| 0x5C–0x60 | Result of that `init`, and its CPU cycles |
+| 0x64 | First error where none is expected |
+| 0x68–0xB8 | Zero |
+| 0xBC | CRC-32 |
+
+| Bit | Check |
+| --- | --- |
+| 0 | The identity, also through `I2C_Device` |
+| 1 | An address without a device gives `DeviceNotPresent`, and the bus is idle after it |
+| 2 | Reads of each length |
+| 3 | A read into two buffers |
+| 4 | `Busy` for a second transaction, and `cancel` |
+| 5 | A 192-byte read lasts at least its time at 400 kHz, and at most its time at the slowest rate plus 600 CPU cycles for each byte |
+| 6 | A bus at 100 kHz shares the SERCOM, and has its rate |
+| 7 | Transactions with interrupts masked |
+| 8 | A clock held for too long gives `Timeout`, and the bus works after it |
+| 9 | `init` frees the data line |
+
+Results are 0 for none, 1 `DeviceNotPresent`, 2 `NoAcknowledge`, 3 `ArbitrationLost`, 4 `BusError`,
+5 `Timeout`, 6 `BusStuck`, 7 `Busy`, 8 `NoData`, 9 `NoPullUp`, 10 a clock error of `init`, and 255
+not run.
 
 ### Hang record
 

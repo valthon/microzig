@@ -1,9 +1,12 @@
+const std = @import("std");
 const microzig = @import("microzig");
 const gpio = @import("gpio.zig");
 const pad = @import("gpio_pad.zig");
 const time = @import("time.zig");
+const i2c_steps = @import("i2c_steps.zig");
 const spi = @import("spi.zig");
 const base = microzig.drivers.base;
+const Duration = microzig.drivers.time.Duration;
 
 pub const Digital_IO = struct {
     pin: gpio.Pin,
@@ -169,6 +172,196 @@ pub fn SPI_Device(comptime Bus: type) type {
             return dev.transceivev(write_chunks, read_chunks);
         }
     };
+}
+
+/// All devices on an `i2c.Bus`.
+pub fn I2C_Device(comptime Bus: type) type {
+    return struct {
+        const Self = @This();
+        const Address = base.I2C_Device.Address;
+        const Error = base.I2C_Device.Error;
+
+        timeout_us: ?u32,
+
+        /// Without a time-out the bus uses its own, which grows with the length.
+        pub fn init(timeout: ?Duration) Self {
+            return .{ .timeout_us = to_timeout_us(timeout) };
+        }
+
+        /// Keep the adapter stationary while the interface is borrowed.
+        pub fn i2c_device(dev: *Self) base.I2C_Device {
+            return .{ .ptr = dev, .vtable = &vtable };
+        }
+
+        /// Without bytes this only sends the address, which tells whether the device is there.
+        pub fn write(dev: Self, address: Address, bytes: []const u8) Error!void {
+            return dev.writev(address, &.{bytes});
+        }
+
+        pub fn writev(dev: Self, address: Address, chunks: []const []const u8) Error!void {
+            try check(address);
+            Bus.writev(address, chunks, dev.timeout_us) catch |err| return map_error(err);
+        }
+
+        pub fn read(dev: Self, address: Address, buffer: []u8) Error!usize {
+            return dev.readv(address, &.{buffer});
+        }
+
+        pub fn readv(dev: Self, address: Address, chunks: []const []u8) Error!usize {
+            try dev.writev_then_readv(address, &.{}, chunks);
+            return i2c_steps.size(chunks);
+        }
+
+        pub fn write_then_read(dev: Self, address: Address, bytes: []const u8, buffer: []u8) Error!void {
+            return dev.writev_then_readv(address, &.{bytes}, &.{buffer});
+        }
+
+        pub fn writev_then_readv(
+            dev: Self,
+            address: Address,
+            write_chunks: []const []const u8,
+            read_chunks: []const []u8,
+        ) Error!void {
+            try check(address);
+            Bus.writev_then_readv(address, write_chunks, read_chunks, dev.timeout_us) catch |err| return map_error(err);
+        }
+
+        fn check(address: Address) Error!void {
+            address.check_reserved() catch return error.TargetAddressReserved;
+        }
+
+        fn map_error(err: i2c_steps.Error) Error {
+            return switch (err) {
+                error.DeviceNotPresent, error.NoAcknowledge, error.NoData => |e| e,
+                error.Timeout, error.BusStuck => error.Timeout,
+                // The interface has no error for a bus that is taken.
+                error.ArbitrationLost, error.BusError, error.Busy => error.UnknownAbort,
+            };
+        }
+
+        const InterfaceError = base.I2C_Device.InterfaceError;
+        const vtable: base.I2C_Device.VTable = .{
+            .writev_fn = writev_fn,
+            .readv_fn = readv_fn,
+            .writev_then_readv_fn = writev_then_readv_fn,
+        };
+
+        fn writev_fn(ctx: *anyopaque, address: Address, chunks: []const []const u8) InterfaceError!void {
+            const dev: *Self = @ptrCast(@alignCast(ctx));
+            return dev.writev(address, chunks);
+        }
+
+        fn readv_fn(ctx: *anyopaque, address: Address, chunks: []const []u8) InterfaceError!usize {
+            const dev: *Self = @ptrCast(@alignCast(ctx));
+            return dev.readv(address, chunks);
+        }
+
+        fn writev_then_readv_fn(
+            ctx: *anyopaque,
+            address: Address,
+            write_chunks: []const []const u8,
+            read_chunks: []const []u8,
+        ) InterfaceError!void {
+            const dev: *Self = @ptrCast(@alignCast(ctx));
+            return dev.writev_then_readv(address, write_chunks, read_chunks);
+        }
+    };
+}
+
+/// One device on an `i2c.Bus`.
+pub fn I2C_DatagramDevice(comptime Bus: type) type {
+    return struct {
+        const Self = @This();
+        const DatagramDevice = base.DatagramDevice;
+        const Address = base.I2C_Device.Address;
+        const Error = error{ IoError, Timeout, Unsupported };
+
+        address: Address,
+        timeout_us: ?u32,
+
+        /// Without a time-out the bus uses its own, which grows with the length.
+        pub fn init(address: Address, timeout: ?Duration) Self {
+            return .{ .address = address, .timeout_us = to_timeout_us(timeout) };
+        }
+
+        /// Keep the adapter stationary while the interface is borrowed.
+        pub fn datagram_device(dev: *Self) DatagramDevice {
+            return .{ .ptr = dev, .vtable = &vtable };
+        }
+
+        pub fn write(dev: Self, datagram: []const u8) Error!void {
+            return dev.writev(&.{datagram});
+        }
+
+        pub fn writev(dev: Self, chunks: []const []const u8) Error!void {
+            try dev.check();
+            Bus.writev(dev.address, chunks, dev.timeout_us) catch |err| return map_error(err);
+        }
+
+        pub fn read(dev: Self, datagram: []u8) Error!usize {
+            return dev.readv(&.{datagram});
+        }
+
+        pub fn readv(dev: Self, chunks: []const []u8) Error!usize {
+            const total = i2c_steps.size(chunks);
+            if (total > 0) try dev.writev_then_readv(&.{}, chunks) else try dev.check();
+            return total;
+        }
+
+        pub fn write_then_read(dev: Self, bytes: []const u8, buffer: []u8) Error!void {
+            return dev.writev_then_readv(&.{bytes}, &.{buffer});
+        }
+
+        pub fn writev_then_readv(dev: Self, write_chunks: []const []const u8, read_chunks: []const []u8) Error!void {
+            // The bus refuses a read of no bytes, and would not write either.
+            if (i2c_steps.size(read_chunks) == 0) return dev.writev(write_chunks);
+            try dev.check();
+            Bus.writev_then_readv(dev.address, write_chunks, read_chunks, dev.timeout_us) catch |err| return map_error(err);
+        }
+
+        fn check(dev: Self) Error!void {
+            dev.address.check_reserved() catch return error.Unsupported;
+        }
+
+        fn map_error(err: i2c_steps.Error) Error {
+            return switch (err) {
+                error.Timeout, error.BusStuck => error.Timeout,
+                error.DeviceNotPresent, error.NoAcknowledge, error.ArbitrationLost, error.BusError, error.Busy => error.IoError,
+                error.NoData => unreachable,
+            };
+        }
+
+        const vtable: DatagramDevice.VTable = .{
+            .connect_fn = null,
+            .disconnect_fn = null,
+            .writev_fn = writev_fn,
+            .readv_fn = readv_fn,
+            .writev_then_readv_fn = writev_then_readv_fn,
+        };
+
+        fn writev_fn(ctx: *anyopaque, chunks: []const []const u8) DatagramDevice.WriteError!void {
+            const dev: *Self = @ptrCast(@alignCast(ctx));
+            return dev.writev(chunks);
+        }
+
+        fn readv_fn(ctx: *anyopaque, chunks: []const []u8) DatagramDevice.ReadError!usize {
+            const dev: *Self = @ptrCast(@alignCast(ctx));
+            return dev.readv(chunks);
+        }
+
+        fn writev_then_readv_fn(
+            ctx: *anyopaque,
+            write_chunks: []const []const u8,
+            read_chunks: []const []u8,
+        ) (DatagramDevice.WriteError || DatagramDevice.ReadError)!void {
+            const dev: *Self = @ptrCast(@alignCast(ctx));
+            return dev.writev_then_readv(write_chunks, read_chunks);
+        }
+    };
+}
+
+fn to_timeout_us(timeout: ?Duration) ?u32 {
+    return std.math.lossyCast(u32, (timeout orelse return null).to_us());
 }
 
 pub const ClockDevice = struct {

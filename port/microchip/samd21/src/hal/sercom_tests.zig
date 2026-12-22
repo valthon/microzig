@@ -7,6 +7,7 @@ const testing = std.testing;
 /// driver with `keeps_claim` holds the block until `stop()`.
 const benches = .{
     @import("spi_tests.zig").Bench,
+    @import("i2c_tests.zig").Bench,
 };
 
 fn keeps_claim(comptime Bench: type) bool {

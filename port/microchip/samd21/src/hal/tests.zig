@@ -12,6 +12,9 @@ test {
     _ = @import("sercom.zig");
     _ = @import("sercom_rates.zig");
     _ = @import("sercom_tests.zig");
+    _ = @import("i2c_steps.zig");
+    _ = @import("i2c_tests.zig");
+    _ = @import("drivers_tests.zig");
     _ = @import("spi.zig");
     _ = @import("spi_tests.zig");
 }

@@ -128,7 +128,7 @@ const ChannelRegisters = struct {
 };
 
 /// Configure an image-owned generator before connecting any channels to it.
-/// GCLK0 belongs to startup and GCLK2 belongs to the watchdog. The generator
+/// GCLK0 belongs to startup and GCLK2 to the watchdog and the I2C time-outs. The generator
 /// must run at `clock.min_generator_hz` or more: the time-outs here assume it.
 pub fn configure_generator(comptime generator: Generator, comptime source: Source, comptime divider: u8) Error!void {
     if (generator == .GCLK0 or generator == .GCLK2)
