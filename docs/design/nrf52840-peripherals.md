@@ -12,7 +12,8 @@ limits, except for ECB and the clock and time functions, whose source comments d
 
 SPIM, TWIM and TWI are in [Base driver interfaces](base-interfaces.md), USB in [USB device
 stack](usb-device.md), and the radios in [IEEE 802.15.4](ieee802154.md) and [Bluetooth
-LE](nrf-ble.md).
+LE](nrf-ble.md). What is built on several of these drivers is in [PWM audio, addressable LEDs and
+capacitive touch](nrf52840-pwm-audio-touch.md).
 
 ## Code map
 

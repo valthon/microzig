@@ -85,6 +85,7 @@ Sections, in order (leave out a section that does not apply; never leave a headi
 | [IEEE 802.15.4 enhanced MAC](ieee802154-enhanced.md) | secured enhanced ACKs, CSL, timed transmit and receive for Thread |
 | [nRF52840 peripheral drivers](nrf52840-peripherals.md) | timers, GPIOTE and PPI, ADC, PWM, PDM, QSPI, NVMC: who owns what beside the radios, and when DMA memory is free |
 | [nRF52 hard float](nrf52-fpu.md) | hard-float ABI, Nordic archives, FPU state at startup, in interrupts and in sleep |
+| [nRF52840 PWM audio, addressable LEDs and capacitive touch](nrf52840-pwm-audio-touch.md) | double-buffered PCM through PWM, WS2812 sequences, hardware-timed touch |
 | [Bluetooth LE host](ble-host.md) | the shared Zig host: application API, GATT, pairing, bonds and limits |
 | [nRF52840 Bluetooth LE](nrf-ble.md) | SoftDevice Controller glue, MPSL ownership, the BLE host's internal operation rules |
 | [nRF52840 Bluetooth LE and IEEE 802.15.4 coexistence](nrf-ble-ieee802154-coex.md) | MPSL timeslots for the 802.15.4 driver, resource moves, preemption outcomes |
