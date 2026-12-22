@@ -2188,6 +2188,15 @@ test "ICM Stream initialization, configuration and sampling register fixture" {
     var dev = Stream(21, false).create(bus.device(), @fromBackingInt(0x68), bus.clock.clock_device(), null, 400_000, 252);
     const imu = dev.imu();
     try imu.init();
+    for ([_]bool{ false, true }) |accel_only| {
+        _ = try imu.configure(.{
+            .rate_mhz = 1_125_000,
+            .accel_range_g = if (accel_only) 2 else null,
+            .gyro_range_dps = if (accel_only) null else 250,
+            .batch_frames = 21,
+        });
+        try std.testing.expectError(error.InvalidConfig, imu.start(.{ .stream = true }));
+    }
     const applied = try imu.configure(.{ .rate_mhz = 1_125_000, .accel_range_g = 2, .gyro_range_dps = 250, .batch_frames = 21 });
     try std.testing.expectEqual(@as(u8, 0), dev.divider);
     try std.testing.expectEqual(@as(u8, 0x39), bus.regs[2][0x14]);

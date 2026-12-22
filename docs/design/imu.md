@@ -81,7 +81,14 @@ pub const Capabilities = struct {
                                       // batch while streaming and for every enabled event
     events: EventSet,                 // embedded motion functions offered
     bandwidth_select: bool = false,   // `Config.bandwidth_mhz` accepted (phase 3)
+    temperature: Temperature = .absolute,
     mag: ?MagCapabilities = null,     // a magnetometer on the IMU's sample clock (phase 3)
+};
+
+pub const Temperature = enum {
+    none,                             // `read_temperature` returns `InvalidConfig`
+    relative,                         // only differences are meaningful, the offset is unspecified
+    absolute,
 };
 
 pub const MagCapabilities = struct {  // phase 3
@@ -121,7 +128,9 @@ pub const Applied = struct {          // what the chip is actually doing
 
 pub const EventConfig = struct {      // physical units; the driver encodes per range and rate
     enabled: EventSet,
-    tap_threshold_mg: u16, tap_quiet_ms: u16, tap_shock_ms: u16, double_tap_gap_ms: u16,
+    tap_threshold_mg: u16, tap_quiet_ms: u16, tap_shock_ms: u16,
+    double_tap_gap_ms: u16,           // second-tap window length, starting after tap_quiet_ms
+                                      // (LSM6DS3TR-C: AN5130 §5.5.3; LIS3DH: AN3308 §8.3.6)
     free_fall_threshold_mg: u16, free_fall_ms: u16,
     wake_up_threshold_mg: u16, wake_up_ms: u16,
     orientation_threshold_deg: u8,    // 50, 60, 70 or 80 on the LSM6DS3TR-C
@@ -170,7 +179,8 @@ pub const Error = error{             // bus-independent; drivers map their bus e
     NotInitialized, NotConfigured, Busy, Faulted, InvalidConfig, NotFound, NotReady,
     BusError,                         // a transfer failed (NACK, arbitration, bus stuck), or
                                       // the bus adapter refused it (its `Unsupported`)
-    Timeout,                          // a transfer did not finish in the adapter's timeout
+    Timeout,                          // a transfer did not finish in the adapter's timeout, or
+                                      // the chip gave no data within the driver's bound
 };
 
 // VTable (one row per call in "Entry points × phases"):
@@ -270,17 +280,19 @@ Helpers convert to `f32` gauss and microtesla.
 - `configure` rejects: `batch_frames` above `max_batch_frames`; a rate the bus cannot drain
   within half its bandwidth; a range not in `Capabilities`; a `rate_mhz` above every
   supported rate (any other value is rounded up to the lowest supported rate at or above it,
-  which `Applied` reports); and both sensors off.
-- `start` rejects with `InvalidConfig`: `.stream = true` with `batch_frames` 0 or with either
-  sensor off. FIFO writes follow the accelerometer and gyroscope data-ready, with a FIFO rate
+  which `Applied` reports); and all accelerometers and gyroscopes off.
+- `start` rejects with `InvalidConfig` when `.stream = true` and `batch_frames` is 0 or a
+  supported accelerometer or gyroscope is configured off. A chip with no gyroscope
+  streams with `gyro_range_dps` null. For the LSM6DS3TR-C, FIFO writes follow the
+  accelerometer and gyroscope data-ready, with a FIFO rate
   no higher than both sensors' rates (DS §5.5), and ST's timestamp batching sequence runs
   with the accelerometer on (AN5130 §8.8); the NuttX driver reports a stalled FIFO on this
   part with either sensor powered down. On the MPU-6050 and ICM-20948 the frame layout holds
   both sensors, and with the gyroscope off the sample clock falls back to the internal
   oscillator (RM-MPU-6000A-00 §4.29; DS-000189 §14.6), whose tolerance is several times the
   PLL's (PS-MPU-6000A-00 §6.6; DS-000189 §3.4 Table 5). A consumer that wants the
-  accelerometer alone polls it in `sampling`. Also rejected: any enabled
-  event with the accelerometer off (every embedded function runs on accelerometer data);
+  accelerometer alone on one of these three chips polls it in `sampling`. The driver also
+  rejects any enabled event with the accelerometer off (every embedded function runs on accelerometer data);
   tilt, step or significant motion below 26 Hz (AN5130 §6, §6.1). `configure_events`
   rejects single and double tap enabled together: the chip then latches only the double tap
   and pulses the single tap (AN5130 §5.5.3), which a slow wake would miss.
@@ -402,7 +414,7 @@ whose GPIO offers level detection (nRF `DETECT`) may use that instead.
 | `pending` | reads the flag | reads the flag | reads the flag | reads the flag | reads the flag |
 | `service` | retained counters or `NotInitialized` | clears the flag and reports any retained counters | run: events | run: frames, then events; `InvalidConfig` for a slice shorter than `batch_frames` | deferred error, retained counters, or `Faulted` |
 | `next_event` | drains retained events | run (drains what was queued) | run | run | run |
-| `read_frame` | `NotInitialized` | `Busy` (sensors off) | run, never waits: `NotReady` until the settle time after `start` has passed (timing budget) and whenever `STATUS_REG` shows no new data; the first read after settling also flushes any output held by BDU and returns `NotReady`. Otherwise one burst of the output registers, stamped with the host clock read after it | `Busy` (the FIFO owns the data) | `Faulted` |
+| `read_frame` | `NotInitialized` | `Busy` (sensors off) | run, never waits (the [LIS3DH](lis3dh.md) does, with a bound, after a long gap between calls): `NotReady` until the settle time after `start` has passed (timing budget) and whenever `STATUS_REG` shows no new data; the first read after settling also flushes any output held by BDU and returns `NotReady`. Otherwise one burst of the output registers, stamped with the host clock read after it | `Busy` (the FIFO owns the data) | `Faulted` |
 | `read_temperature` | `NotInitialized` | `Busy` (sensors off) | run | run | `Faulted` |
 
 `stop` discards the frames still in the FIFO and does not count them: the chip gives no

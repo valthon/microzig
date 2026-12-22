@@ -1168,6 +1168,27 @@ fn StreamDevice(comptime decode_frames: u16) type {
     };
 }
 
+test "LSM6DS3TR-C refuses streaming with one sensor off" {
+    var bus = I2C_Device.TestDevice.init(&.{ &.{0x6a}, &.{0}, &.{0x6a}, &.{0x44}, &.{0x6a}, &.{0x44} }, true);
+    defer bus.deinit();
+    var clock = ClockDevice.TestDevice.init();
+    var dev = LSM6DS3TR_C.Stream(8).create(.{
+        .bus = bus.i2c_device(),
+        .address = @fromBackingInt(0x6a),
+    }, clock.clock_device(), null, 400_000, 144);
+    const imu = dev.imu();
+    try imu.init();
+    for ([_]bool{ false, true }) |accel_only| {
+        _ = try imu.configure(.{
+            .rate_mhz = 104_000,
+            .accel_range_g = if (accel_only) 2 else null,
+            .gyro_range_dps = if (accel_only) null else 250,
+            .batch_frames = 8,
+        });
+        try std.testing.expectError(error.InvalidConfig, imu.start(.{ .stream = true }));
+    }
+}
+
 test "LSM6DS3TR-C configuration encoding and rejection leave applied state intact" {
     var bus = I2C_Device.TestDevice.init(&.{ &.{0x6a}, &.{0}, &.{0x6a}, &.{0x44}, &.{0x6a}, &.{0x44} }, true);
     defer bus.deinit();

@@ -1005,6 +1005,15 @@ test "MPU stream interface instantiation" {
     var dev = Stream(42).create(bus.i2c_device(), @fromBackingInt(0x68), clock.clock_device(), null, 400_000, 504);
     const imu = dev.imu();
     try imu.init();
+    for ([_]bool{ false, true }) |accel_only| {
+        _ = try imu.configure(.{
+            .rate_mhz = 100_000,
+            .accel_range_g = if (accel_only) 2 else null,
+            .gyro_range_dps = if (accel_only) null else 250,
+            .batch_frames = 42,
+        });
+        try std.testing.expectError(error.InvalidConfig, imu.start(.{ .stream = true }));
+    }
     _ = try imu.configure(.{ .rate_mhz = 100_000, .accel_range_g = 2, .gyro_range_dps = 250, .batch_frames = 42 });
     try imu.configure_events(.{});
     try imu.start(.{ .stream = false });
