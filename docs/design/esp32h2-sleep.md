@@ -53,14 +53,15 @@ TRM is [H2 TRM v1.2][trm], datasheet is [H2 datasheet v1.3][datasheet], and IDF 
 
 Light retains CPU context, HP SRAM, flash supply and peripherals; deep retains LP SRAM and the slow clock (TRM §§11.4–11.6).
 In the H2 IDF power plan, set `xpd_bbpll` and `xpd_bbpll_i2c` to zero in HP_SLEEP and one in HP_ACTIVE (`pmu_param.h`, `pmu_param.c`).
-Save MSPI selection/divider/gates and CPU/AHB/APB settings. Switch to XTAL and suspend cache in IRAM before the strobe.
+Save MSPI selection/divider/gates, CPU/AHB/APB settings and the ROM's CPU ticks per
+microsecond. Switch to XTAL and suspend cache in IRAM before the strobe.
 On wake or reject, stay on XTAL with cache suspended through the bias fix and BBPLL enable and 96 MHz calibration, even for a saved XTAL CPU root.
 Use IDF's analog-gate and stop/start sequence, an XTAL-bounded poll of readable `BBPLL_CAL_DONE` after start, and IDF's 10 µs settle delay before stopping calibration and restoring gates. Add missing analog master fields via the port patch.
 The temporary bus setting selects XTAL with divide-by-one at CPU, AHB and APB.
 Poll for `BUS_CLK_UPDATE` to clear, then immediately tell ROM the CPU runs at 32 MHz.
 Only then can the IRAM path call a ROM delay. MSPI selects XTAL while cache is suspended.
 Restore the saved MSPI gates, divider and source after PLL calibration, then restore and
-latch the saved CPU/AHB/APB state and update ROM frequency again. Resume cache before
+latch the saved CPU/AHB/APB state and restore the exact saved ROM value. Resume cache before
 flash access. The caller may then restore its console. If PLL restore fails, keep CPU and
 MSPI on XTAL with cache suspended. With the USB peripheral bus clock enabled and the block
 out of reset, force the USB pad and both pull-ups off and D+ pull-down on, as

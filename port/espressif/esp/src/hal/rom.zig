@@ -67,6 +67,7 @@ pub const functions = switch (compatibility.chip) {
     .esp32_h2 => struct {
         pub extern fn esp_rom_software_reset_system() callconv(.c) noreturn;
         pub extern fn ets_delay_us(us: u32) callconv(.c) void;
+        pub extern fn ets_get_cpu_frequency() callconv(.c) u32;
         pub extern fn ets_update_cpu_frequency(ticks_per_us: u32) callconv(.c) void;
 
         // ESP-IDF v6.1.1 esp_rom/{esp32h2/ld,include/esp_rom_spiflash.h}.

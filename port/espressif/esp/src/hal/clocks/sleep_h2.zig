@@ -122,10 +122,10 @@ pub const Saved = struct {
     sys: @TypeOf(pcr.SYSCLK_CONF.read()),
     mspi: @TypeOf(pcr.MSPI_CONF.read()),
     mspi_div: @TypeOf(pcr.MSPI_CLK_CONF.read()),
-    mhz: u32,
+    rom_cpu_ticks_per_us: u32,
 
     pub fn capture() error{UnsupportedClock}!Saved {
-        const freq = @import("esp32_h2.zig").read_frequencies() orelse return error.UnsupportedClock;
+        _ = @import("esp32_h2.zig").read_frequencies() orelse return error.UnsupportedClock;
         return .{
             .cpu = pcr.CPU_FREQ_CONF.read(),
             .ahb = pcr.AHB_FREQ_CONF.read(),
@@ -133,7 +133,7 @@ pub const Saved = struct {
             .sys = pcr.SYSCLK_CONF.read(),
             .mspi = pcr.MSPI_CONF.read(),
             .mspi_div = pcr.MSPI_CLK_CONF.read(),
-            .mhz = freq.cpu_clk_freq / 1_000_000,
+            .rom_cpu_ticks_per_us = rrom.ets_get_cpu_frequency(),
         };
     }
 
@@ -163,15 +163,15 @@ pub const Saved = struct {
         pcr.AHB_FREQ_CONF.write(saved.ahb);
         pcr.APB_FREQ_CONF.write(saved.apb);
         pcr.SYSCLK_CONF.write(saved.sys);
-        apply_bus_update(saved.mhz);
+        apply_bus_update(saved.rom_cpu_ticks_per_us);
     }
 };
 
-inline fn apply_bus_update(mhz: u32) void {
+inline fn apply_bus_update(rom_cpu_ticks_per_us: u32) void {
     pcr.BUS_CLK_UPDATE.write(.{ .BUS_CLOCK_UPDATE = 1 });
     for (0..1024) |_| {
         if (pcr.BUS_CLK_UPDATE.read().BUS_CLOCK_UPDATE == 0) {
-            rrom.ets_update_cpu_frequency(mhz);
+            rrom.ets_update_cpu_frequency(rom_cpu_ticks_per_us);
             return;
         }
     }

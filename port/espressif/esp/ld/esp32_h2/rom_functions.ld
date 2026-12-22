@@ -1,5 +1,6 @@
 /* ESP-IDF v6.1.1 components/esp_rom/esp32h2/ld/esp32h2.rom.ld. */
 PROVIDE(ets_delay_us = 0x40000040);
+PROVIDE(ets_get_cpu_frequency = 0x40000044);
 PROVIDE(ets_update_cpu_frequency = 0x40000048);
 PROVIDE(esp_rom_software_reset_system = 0x40000090);
 
