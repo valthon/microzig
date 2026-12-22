@@ -161,7 +161,7 @@ pub const Serviced = struct {
     more: bool,                       // service again before waiting, including for a deferred error
     drained: bool,                    // every whole frame the call's last FIFO level read
                                       // showed was returned, and no frame waits for a time
-                                      // anchor, output space or a corroborating neighbour
+                                      // anchor, output space or following frames for validation
     lost_since_last: bool,            // this call reports a loss of stream data
                                       // a later frame may carry `gap_before`
 };
@@ -226,16 +226,20 @@ Helpers convert to `f32` gauss and microtesla.
   (DS §§9.54–9.56). The overrun check still applies. ST does not specify how
   long the overrun bit stays set, so the pattern and frame timestamp checks
   also catch discontinuities, including a missing whole frame when a valid
-  predecessor exists. Each frame's chip timestamp must
-  follow the previous one by between half and one and a half sample periods. Until
-  cadence is measured, use half the fast-side period and one and a half times the
-  slow-side period as the bounds (the period is
-  not a whole number of 25 µs ticks, and the chip's ODR accuracy is unknown, but one lost
-  frame doubles the step). A burst whose pattern check fails is discarded whole; otherwise the
-  first eligible frame whose step falls outside that window is repaired only when
-  its neighbours corroborate two periods, the next frame is corroborated by its
-  successor, and the stored low byte is zero and a carry candidate fits both neighbours (see observed FIFO corruption below).
-  Without a next neighbour it waits; inconsistent neighbours end the published part.
+  predecessor exists. The ordinary cadence window checks the step from the previous
+  published tick. Before a period is established, the bounds are half the fast-side period
+  and one and a half times the slow-side period. With a period estimate, the bounds are
+  half and one and a half times the rounded estimate. A burst whose pattern check fails is
+  discarded whole. The driver checks the stored tick and its carry candidates against the
+  prediction once anchored. Before anchoring, the reference comes from the previous tick plus
+  a known step or from up to two following frames, or three when two leave the first frame
+  ambiguous. A frame that needs following frames waits for them, across a burst boundary if
+  needed. An anchored outlier that cannot be repaired goes through the ordinary window. A
+  missing whole frame after a valid predecessor fails it. A first frame with no previous tick
+  is judged by its readings (see "Before an anchor"). One that fits no reading, or fits both
+  a torn and a clean reading that stay ambiguous, is dropped with unknown loss, without a
+  reset. When the readings identify a clean first frame followed by missing frames, the
+  first frame is published and the next frame fails the ordinary window.
   The first sample after entering continuous mode and any settling samples are skipped
   before cadence validation. Discarded words and frames do not seed validation or
   update the clock estimate. The
@@ -256,13 +260,21 @@ Helpers convert to `f32` gauss and microtesla.
   overflow and integrity failure invalidate the count evidence, but not an epoch-time proof
   that no eligible sample can yet exist. `stop` and `deinit`, including their FIFO resets,
   deliberately discard without creating stream loss; retained loss from before cleanup remains. A loss resolved during the same service can contribute to
-  `lost_frames`. The count uses the chip timestamp jump divided by the longest accepted run's mean cadence,
-  rounded to the nearest frame and unwrapped with the host clock (timing rules).
-  The count is null until a valid adjacent frame interval has established cadence;
-  where the chip has no timestamp and an overrun hides how many were overwritten, it is null
-  (unknown), never a guess.
+  `lost_frames`. The count uses the chip timestamp jump, unwrapped with the host clock (timing
+  rules), and a period band from the longest corroborated run and the current estimate.
+  `lost_frames` is null (unknown) if the current estimate is absent or unsettled, either
+  endpoint is unbounded, the cadence after the gap cannot be corroborated within the band
+  in the reporting call, or the band and endpoint allowance fail to give a unique count.
+  An overrun is also reported as unknown loss (see "Timestamp carry tear and repair").
 - `timestamp_us` never decreases, and the interval between consecutive frames without
   `gap_before` follows chip time (timing rules).
+- Timestamp validation can hold a frame until up to two following frames are read, or three
+  when a first frame is ambiguous. This can happen before an anchor, including after startup,
+  reset, realignment, a dropped first frame or a period clear, and when an anchored outlier has
+  a carry candidate. For watermark-only service, the wait for three followers takes up to three
+  slow-side periods at a one-frame watermark, four at a two-frame watermark, or one watermark
+  interval at larger watermarks. While a frame is held, `drained` is
+  false. Holding preserves ownership, ordering, loss reporting and rejection records.
 - `configure` and `configure_events` run only in `idle`, where the sensors are powered down,
   as the embedded-function registers require (AN5130 §2.1). A changed range or rate re-encodes
   the stored `EventConfig`; if a threshold cannot be represented, `configure` returns
@@ -408,12 +420,11 @@ whose GPIO offers level detection (nRF `DETECT`) may use that instead.
 `stop` discards the frames still in the FIFO and does not count them: the chip gives no
 bounded way to stop the FIFO and then count it (a rate change takes effect only after the
 current period, AN5130 §3.9). A consumer that needs every frame calls `service` until
-`drained` before `stop`; `frames == 0` alone does not mean empty (a call can wait for an
-anchor or reset an unsafe backlog). A reset in the final calls is reported by
-`lost_since_last` even when no later frame arrives to carry `gap_before`. The frames sampled
-after that last drain are the ones lost. This includes a retained timestamp outlier
-and any corroborating neighbour awaiting a successor: stop discards both without reporting loss. Until then,
-`drained = false` tells a caller draining before stop that it still waits.
+`drained` before `stop`. A call can return zero frames while waiting for an anchor or for
+following frames, or after resetting an unsafe backlog. The call reports the reset through
+`lost_since_last` even if no later frame carries `gap_before`. Stop discards frames sampled
+after the last drain and any held frames without reporting loss. A held frame is decided
+when its followers arrive. While it waits, `drained = false` tells the caller to keep servicing.
 
 ### Timing budget
 
@@ -430,6 +441,7 @@ and any corroborating neighbour awaiting a successor: stop discards both without
 | Sync attempts and anchor limits | Up to four pairs per service. 100 s unwrap and anchor limit, with a 1 s estimator window. | The Time and Bus rules below | Retries and clock correlation |
 | Software-reset poll | 35 ms deadline with 100 µs sleeps between polls. A four-byte poll takes at most 1.524 ms at the minimum streaming SCL. | Driver policy and DS §9.15 | Initialization only |
 | Chip timestamp | 24-bit, 25 µs per LSB (`TIMER_HR` = 1), wraps after 419.4 s | AN5130 §6.5 | `TimeSync`, unwrap |
+| Frame hold for timestamp references | up to three raw frames, for at most three slow-side periods at a one-frame watermark, four at a two-frame watermark, or one watermark interval at larger watermarks | "Timestamp carry tear and repair" | delivery latency, `drained` |
 | Gyro turn-on from power-down | 70 ms, then Table 15 discards | AN5130 §3.9 Table 14 | `start`: streamed frames sampled in the first 70 ms are discarded; `read_frame` returns `NotReady` for that time |
 | Samples to discard after turn-on | gyro 2–540 by rate (Table 15); accel per Table 13 | AN5130 §3.9 (Tables 13 and 15: the driver keeps both sensors in high-performance mode, `XL_HM_MODE` and `G_HM_MODE` clear, and LPF1 and the accelerometer's LPF2 and slope filter off) | `start` and `read_frame`, as above |
 | First FIFO sample after a mode switch | discard 1 | DS §5.5 | `start`, overrun reset |
@@ -486,12 +498,14 @@ Rules that follow:
   `timestamp_us` never goes below the previous one or beyond the clock at publication. Chips without a
   timestamp (MPU-6050, ICM-20948) use the frame count as chip time, with the pair defined
   under "Time from the frame count" below.
-- **Loss precision.** Estimate the period P in ticks from the longest run of
-  consecutive accepted frames in this stream, using span divided by k frame
-  intervals. A timestamp jump across any gap gives an exact count only if
-  the quantization error bound `gap_ticks * 2 / (k * P) + 2 / P` is below
-  half a frame. A service result carries a numeric count only when every loss
-  recorded in that call is resolved exactly. Any unresolved loss, including an
+- **Loss precision.** The period band runs from the smaller to the larger of the longest
+  corroborated run's mean and the current, settled estimate, widened by the period allowance
+  `max(1 tick, P / 385)` and the run's endpoint quantization. A timestamp jump gives a
+  count only when the fewest and the most whole periods that fit it, with `2t` of endpoint
+  allowance, agree, and both endpoints are bounded (see "Timestamp carry tear and repair").
+  The cadence after the gap must also agree with the band in the same call.
+  A service result carries a numeric count only when every loss recorded in that call is
+  resolved exactly. Any unresolved loss, including an
   overrun or a failed burst or reset after the last returned frame, makes
   `lost_frames` null and sets `lost_since_last` even when a prefix was returned.
   A later frame still marks an already reported gap with `gap_before`. The earlier
@@ -569,47 +583,370 @@ Rules that follow:
 
 ### Rejected-burst record
 
-The chip driver keeps the first rejected burst it consumed until the consumer clears
-`rejection`. The record holds the raw FIFO words, the pattern and depth before and after the
-read, the index of the failing frame, the previous tick and the cadence bounds. The stream
-example sends it as one `reject` row with decoded ticks and raw words before it services the
-chip again, and keeps it across a USB reconnect until the row is confirmed. Cadence bounds apply
-to twice the modulo-24-bit step: `lower <= 2 * step <= 3 * upper`. TimeSync correlation does not
-enter this check.
+The chip driver keeps the first rejection record until the consumer clears `rejection`.
+A cadence drop or reset records the retained frames followed by the new burst. If that sequence
+exceeds the record's capacity, the raw words start at the rejected frame and include the
+lookahead used in the decision. The index points to the rejected frame in those words.
+The record also holds the previous tick when available, the ordinary cadence bounds, and the
+pattern and depth before and after the new FIFO read. A pattern or overrun rejection during a
+FIFO read records the burst affected by that fault.
+
+The stream example sends the record as one `reject` row with decoded ticks and raw words
+before it services the chip again, and keeps it across a USB reconnect until the row is
+confirmed. The inclusive bounds describe the ordinary step check. Startup readings and repair
+projections can reject a frame even when a step fits those bounds.
 
 ### Timestamp carry tear and repair
 
-The LSM6DS3TR-C sometimes stores a FIFO timestamp whose low byte has already carried to 0x00 while
-the upper bytes still hold their value from before the carry. The sample words in that frame
-match their neighbours. ST does not document this; it was observed on the XIAO nRF52840 Sense at
-104 Hz, in about one frame per 100,000:
+XIAO nRF52840 Sense captures at 104 Hz show occasional FIFO timestamp tears near a low-byte
+carry. The neighbouring ticks place the timestamp at the carry boundary, while the stored upper
+bytes hold their pre-carry value and the low byte varies. The sample words are continuous with
+their neighbours. ST documents the FIFO byte layout in AN5130 Rev 1 §8.8, Table 73. The tear is
+an observation from the captures. The repair model assumes that a torn tick is earlier than the
+true tick by 1 to 256 ticks and that the true tick is `B - 1` or `B`, where `B` is a multiple
+of 256.
 
 | Previous / stored / next tick | Stored timestamp | Value from the neighbours |
 | --- | --- | --- |
-| 0x481979 / 0x481A00 / 0x481C85 | low byte carried | 0x481AFF |
-| 0x8FCD79 / 0x8FCE00 / 0x8FD086 | low byte carried | 0x8FCEFF |
-| 0x5B237A / 0x5B2400 / 0x5B2686 | carried into the middle byte, which reads stale | about 0x5B2500 |
+| 0x481979 / 0x481A00 / 0x481C85 | low byte 0x00 | 0x481AFF |
+| 0x8FCD79 / 0x8FCE00 / 0x8FD086 | low byte 0x00 | 0x8FCEFF |
+| 0x5B237A / 0x5B2400 / 0x5B2686 | low byte 0x00 | 0x5B2500 |
+| 0x8F7779 / 0x8F7834 / 0x8F7A86 | low byte 0x34 | 0x8F78FF |
 
-The driver repairs such a frame instead of dropping the burst. Phases, ISR notification,
-entry-point permissions and bus timing budgets are those of the tables above. The carry
-candidates are the stored value plus 0xFF and plus 0x100, modulo 24 bits. They cover a carry into
-either upper byte and the 24-bit wrap. An independent successor corroborates the next timestamp.
+#### State
 
-| State / event | Foreground action |
+The driver predicts the next tick from a period estimate in units of 1/256 tick (`period_q8`)
+and an anchor holding a tick and the number of frames published since it. A settle count
+records how many corroborated updates the estimate has had since it was set, saturating at 64.
+An endpoint flag records whether the last published tick is a bounded endpoint (see "Loss
+count"). Up to two raw frames are held, or three when a first frame waits for a third
+follower. Every buffer that carries held frames, including the ready-frame buffer that
+publishes them, is sized for the largest hold. All of this is foreground-owned, like the
+decode buffer.
+
+- `start` and `configure` clear the period, the settle count and the held frames.
+- FIFO reset and realignment keep the period and the settle count, and clear the anchor,
+  anchoring candidate, establishment step, both failure counters, the current run and the
+  previous tick.
+- Clearing the period clears the settle count and the state that reset clears, except the
+  previous tick.
+
+#### Prediction, tolerance and candidates
+
+The projection `project(n)` is the anchor tick plus `round(n * period_q8 / 256)` modulo 24
+bits. The predicted tick `pred` is `project(anchor.frames + 1)`. Tick differences used for
+prediction are signed modulo 24 bits.
+
+The tolerance is `t = 8 + floor(P / 64)`, where `P` is the period in ticks that the reference
+uses: the rounded estimate once one exists, otherwise the step the reference is built from.
+
+- **The fixed part** covers the steps measured on the board: 104 Hz steps within one tick of
+  nominal, and at 416 Hz steps within one tick with a rare step of four to five ticks. It also
+  covers 25 µs quantization and the estimate's own error.
+- **The proportional part** allows for gradual period drift at the slow rates. There is no
+  board data below 104 Hz (open question).
+
+A reference is near a carry when `B - 1` or `B` is within the carry threshold, where `B` is the
+nearest multiple of 256 modulo 24 bits. That threshold is `t` for the anchored prediction
+(A1, A2), the anchoring projection (W3), and the forward and midpoint references (P1, P5).
+Near a carry, the stored tick must be within one tick of the reference to corroborate W3 or
+qualify as a bounded endpoint. The backward reference has a wider stored-tick window,
+`t + r`. Whether the first frame is bounded comes from its readings (R1 to R3). The slowest
+FIFO ODR (DS §9.8, Table 41) bounds the largest period at establishment, so `2t + 1` stays
+below the 256-tick carry spacing at every rate.
+Because `t` is also below half a period at every ODR the stream accepts, one tolerance window
+never holds two frames.
+
+The carry candidates are the stored tick with its low byte cleared plus 0xFF, and plus 0x100,
+modulo 24 bits. They cover a carry into either upper byte and the 24-bit wrap. The two
+candidates are adjacent ticks, so both can lie within `t` of a reference. The driver uses the
+candidate closer to the reference, and only when it is within `t`. A tie goes to the `+ 0x100`
+candidate; with whole-tick references the two distances always differ by one, so the tie rule
+only makes the choice total. The captured tears need the closer-candidate rule: three resolve to
+`B - 1` and one to `B`.
+
+The ordinary window checks the step from the previous published tick and passes when there is
+no previous tick. Before a period is established, its bounds are half the fast-side period and
+one and a half times the slow-side period. With an estimate, they are half and one and a half
+times the rounded estimate. Rejection diagnostics report the bounds in force.
+
+#### Before an anchor
+
+Without an anchor there is no prediction. The reference for a frame comes from frames that do
+not depend on it:
+
+- **Forward reference:** with a previous tick and a known step, the previous tick plus that
+  step. The known step is the rounded estimate, or the establishment step when there is no
+  estimate.
+- **Midpoint reference:** with a previous tick, half the span from the previous tick to the
+  next frame, added to the previous tick. It is used only when that span is within a quarter
+  of the step `q` of `2q`.
+- **Backward reference:** with no previous tick, the next frame minus `q`.
+
+`q` is the estimate when one exists. Otherwise, with a known establishment step and a single
+follower, `q` is that step; with two followers, `q` is the step between them.
+
+For the backward reference, let `j` be five ticks, the largest step deviation in the XIAO
+nRF52840 Sense captures at 416 Hz described above. The current frame's true interval to its
+first follower can differ from nominal by `j`. If `q` is measured from the next interval, it
+can differ from nominal by `j` in the opposite direction, so the backward reference error
+bound `r` is `2j`. If `q` comes from the estimate, `r` is `j` plus the estimate error
+allowance. Use the loss-count period allowance rounded up, cover at least `j` before the
+estimate settles, and allow one more tick for rounding the estimate to a whole tick.
+
+**Readings.** With no previous tick, the frame `n0` and its followers `n1` and `n2` are judged
+by readings. Each reading assumes at most one anomaly among the three frames.
+
+| Reading | Assumes | Ticks compared |
+| --- | --- | --- |
+| C | all clean | `n0`, `n1`, `n2` as stored |
+| T0 | `n0` torn | the closer carry candidate of `n0`, `n1`, `n2` |
+| T1 | `n1` torn | `n0`, either carry candidate of `n1`, `n2` |
+| T2 | `n2` torn | `n0`, `n1`, either carry candidate of `n2` |
+| G | whole frames missing between `n0` and `n1` | `n0`, `n1`, `n2` as stored, with `k` steps from `n0` to `n1`, `k` at least two |
+
+A reading fits when its step from `n1` to `n2` passes the ordinary window and, with an
+estimate, is within `t` of the estimate, and its span from `n0` to `n1` is within `t + k r` of
+`k q`. Here `q` is the estimate, or the reading's own step from `n1` to `n2`, and `k` is one
+except in G. For G, only the two whole numbers of steps nearest the span need testing, because
+`r` is below `q`. C and T0 together are the backward check: the stored tick, or its closer
+carry candidate, within `t + r` of `n1 - q`. When a third follower `n3` is held, a reading
+also needs its step from `n2` to `n3` to fit, with `n2` taken as that reading has it.
+
+A frame that cannot be judged from frames already published waits:
+
+| Frame | Waits for | Happens |
+| --- | --- | --- |
+| No previous tick | two following frames | the first frame after `start`, a FIFO reset or a realignment, and the frame after a dropped first frame |
+| No previous tick, and a torn and a clean reading of the frame both fit without C | a third following frame | a first frame whose stored tick is near a carry |
+| Previous tick but no known step | two following frames | the second frame after `start`, the second after a FIFO reset or realignment when there is no estimate, and the first frame after a period clear |
+| Previous tick and known step, forward check failed | one following frame | any pre-anchor frame whose stored tick is more than `t` from the forward reference |
+
+A waiting frame is held raw, across a burst boundary if needed, together with any following
+frame already read, at most three frames. While a frame is held, `service` reports
+`drained = false`. The held frame is decided when a later service reads its followers.
+
+The rows below are evaluated in order for each frame without an anchor. "Continue" means the
+frame goes on to the ordinary-window rows with the tick chosen.
+
+| # | Condition | Foreground action |
+| --- | --- | --- |
+| P1 | Previous tick and known step, stored tick within `t` of the forward reference | Continue with the stored tick. |
+| P2 | Not enough following frames yet | Hold the frame as in the table above. |
+| P3 | Two followers, and their step fails the ordinary window or, with an estimate, differs from it by more than `t` | The followers give no reference. Continue with the stored tick. With no previous tick, the one anomaly the model allows is among the followers, so the stored tick is bounded when there is no estimate or the estimate is settled. |
+| P4 | Previous tick, and the span to the next frame is more than `q / 4` from `2q` | The neighbours give no reference. Continue with the stored tick. |
+| P5 | Previous tick and stored tick within `t` of the midpoint | Continue with the stored tick. |
+| P6 | Previous tick and no carry candidate within `t` of the midpoint | Continue with the stored tick. |
+| P7 | No previous tick | Decide by the readings (R1 to R5). |
+| P8 | Previous tick and a carry candidate within `t` of the midpoint | Continue with the closer carry candidate. Count the repair and set the `timestamp_repair` reason. |
+
+| # | Readings that fit | Foreground action |
+| --- | --- | --- |
+| R1 | Some reading other than T0, and not T0 | Continue with the stored tick, bounded. |
+| R2 | C and T0 | Continue with the stored tick, unbounded. |
+| R3 | T0 alone | Continue with the closer carry candidate, bounded. Count the repair and set the `timestamp_repair` reason. |
+| R4 | T0 and one of T1, T2 or G, without C | Hold for a third follower and judge again with it. If the readings still disagree, record the raw frames, drop the frame, mark unknown loss and record the `cadence` reason. Keep the FIFO running. The next frame has no previous tick. |
+| R5 | None | Drop as in R4. |
+
+Then, for every frame that continued:
+
+| # | Condition | Foreground action |
+| --- | --- | --- |
+| W1 | The step from the previous tick fails the ordinary window | Reset the FIFO and report loss. |
+| W2 | No period estimate | Publish. Save the step. When two successive steps differ by at most two ticks, set the estimate to their mean, clear the settle count, anchor, and start a cadence run with both intervals. |
+| W3 | Period estimate, no anchor | Publish. Project one interval from the previous anchoring candidate. Anchor when the tick is within `t` of that projection away from a carry, or within one tick near a carry, and start the run with that interval. Otherwise save the tick as the next candidate. Four failed pairs clear the period. |
+
+A held frame that is published, as stored or repaired, therefore goes through the same window,
+establishment and anchoring steps as any other pre-anchor frame. Its tick becomes the previous
+tick for the next frame.
+
+**Why the readings decide the first frame.** With no previous tick, an outlying stored tick has
+three explanations inside the model: the frame tore, a follower tore and moved the reference, or
+frames are missing before the first follower. Each explanation is a reading. The true reading
+always fits when there is no estimate or the estimate is settled, because its allowances cover
+the board's step jitter and the reference error. With an unsettled estimate the followers' step
+check can reject the true reading. If that check fails, P3 leaves the tick unbounded, so no
+count depends on it. The driver acts only on what every fitting reading says about the first
+frame.
+
+When T0 does not fit, the frame is not torn and its stored tick is the true tick. When T0 alone
+fits, the frame is torn, and its closer carry candidate is within one tick of the true tick.
+When C and T0 both fit, the stored and true ticks both lie within `t + r` of the reference, so
+the stored tick is kept but cannot bound a count. When T0 and a clean reading other than C
+both fit, a third follower decides between them where it can, and otherwise the frame is
+dropped with unknown loss. The FIFO keeps running, because no frame is known to be missing. A
+clean first frame followed by missing frames is published when only clean readings fit, and the
+next frame fails the ordinary window (W1), which resets the FIFO and reports the loss.
+
+#### Anchored
+
+| # | Condition | Foreground action |
+| --- | --- | --- |
+| A1 | Within `t` of `pred` away from a carry, or within one tick of `pred` | Publish as stored. The anchor span divided by the number of intervals gives a period measurement. Move the estimate one sixteenth of the way toward it, add one to the settle count, add the span and intervals to the run, and anchor here. |
+| A2 | More than one tick from `pred` but within `t` near a carry | Publish as stored. Advance the frame count without changing the period, anchor tick or run. When the frame count is already at least three, anchor here instead and break the run. |
+| A3 | Outside `t` with the closer carry candidate within `t` of `pred` and the required followers available | Check each follower against its own projection with tolerance `t`. If either falls outside its window, decide by A5. When both fit, publish the candidate, advance the frame count as in A2, count the repair and set the `timestamp_repair` reason. |
+| A4 | Outside `t` at burst end with either following frame not yet read, the closer carry candidate within `t` of `pred`, and every following frame already read within `t` of its projection | Hold up to two raw frames and report `drained = false`. Decide the frame by A3 or A5 when the following frames arrive. |
+| A5 | Outside `t` with no fitting carry candidate, or with a fitting candidate ruled out by a follower | If a follower rules out repair, record the rejection, reset the FIFO and report loss even if the stored step fits the ordinary window. If no candidate fits, apply the ordinary window. On a pass, publish, increment the anchor frame count and the miss count, and break the run. On a failure, record the rejection, reset the FIFO and report loss. At the miss limit, clear the period. Anchoring clears the miss and failed-pair counters. |
+
+A tear followed by a missing frame fails A3 because the next frame sits a period past its
+projection. A5 resets the FIFO and reports loss.
+
+| Event | Action |
 | --- | --- |
-| Cadence failure with next frame available | Require the modulo-24-bit span from previous to next to lie between lower and three times upper (two periods under the existing cadence window). Interpolate the midpoint, rounding down one tick when odd, and require both resulting intervals to pass the cadence bounds. Require a stored low byte of zero, and at least one carry candidate that passes the same bounds against both neighbours. Require the next-to-successor cadence to pass. |
-| Cadence failure at burst end | Retain the outlier and, if available, its next frame (at most two raw frames). Wait for the successor without changing the predecessor or the clock estimate. |
-| Retained frame and next burst | Validate and publish in order, within caller output capacity. |
-| No next burst | Remain streaming with drained=false and no busy retry for the retained frame alone. Wait for normal notification or caller service. |
-| Stop/deinit | Discard the retained frames under the stop discard contract. |
-| Fault / integrity reset | Discard the retained frames and report loss. |
+| `stop` or `deinit` | Discard held frames under the stop contract, without stream loss. |
+| Fault, or a FIFO integrity reset | Discard held frames and report them as loss under the loss rules. |
 
-The retained raw frames and the cumulative, saturating `repaired_timestamps` counter are
-foreground-owned, like the decode buffer, and start clears both. A repair also sets the
-per-service `timestamp_repair` reason, and the stream's diagnostic and loss rows include the
-cumulative counter. A repaired frame reports no loss and no gap. Inconsistent neighbours, a
-nonzero stored low byte, carry candidates outside the cadence bounds and an uncorroborated next
-frame all reject. Host tests replay the captured bursts and cover both burst boundaries.
+The frame count reaches at most four, so the current-frame prediction spans at most five periods
+and repair lookahead spans at most seven.
+
+Anchored neutral (A2) and repaired (A3) frames contribute no interval to the estimate or the
+run. A frame repaired before an anchor (P8) contributes its step to establishment (W2) and can
+therefore start the run: its reference came from neighbours on both sides that do not depend on
+it. A repaired frame reports no loss and no gap of its own. The foreground-owned, saturating
+`repaired_timestamps` counter is cleared at start and included in the stream diagnostics and
+loss rows.
+
+#### Delivery latency
+
+Only frames at the end of a read wait for timestamp validation, in the pre-anchor waits and
+A4 above. The service that reads the required followers decides the held frame. For
+watermark-only service, the worst case is a held frame at the end of a batch. The next
+watermark comes after another `batch_frames` samples, so the wait for `k` followers is at
+most `ceil(k / batch_frames)` watermark intervals. The table gives the equivalent in
+slow-side sample periods, using 90% of nominal ODR.
+
+| Watermark | One follower | Two followers | Three followers |
+| --- | --- | --- | --- |
+| One frame | 1 | 2 | 3 |
+| Two frames | 2 | 2 | 4 |
+| Three or more frames | `batch_frames` | `batch_frames` | `batch_frames` |
+
+Held frames do not delay the FIFO deadline: they are already out of the FIFO. While a frame is
+held, `drained` is false. A consumer draining before `stop` keeps calling `service`, and the
+held frame is published once its followers are read. Followers of a frame that has anchored are
+never held for lack of a reference, so the drain ends.
+
+#### Loss count
+
+`lost_frames` is a count or null. A count is given only when the evidence admits a single
+value, on the assumption that the period stays within the band across the gap (see "Limits of
+the repair model"). The count needs:
+
+- **A current, settled estimate.** With no estimate (never set, or cleared after two misses or
+  four failed pairs), the count is null. The estimate counts as settled after 64 corroborated
+  updates since it was set: an establishment error of up to five ticks, the board's largest
+  step, decays to `5 * (15/16)^64`, below a tenth of a tick.
+- **Bounded endpoints.** Both the last tick before the gap and the first tick after it must be
+  bounded. A1 accepts a tick within one tick of its reference, or within `t` when the
+  reference is away from a carry. Its endpoint is bounded only if the anchor was already
+  corroborated. When A2 or A3 moves the anchor without corroboration, the next A1 restores
+  corroboration for subsequent frames. A repair in A3 qualifies as a bounded endpoint only
+  when it uses a corroborated anchor and leaves that anchor in place. Agreement of the
+  followers with the projections does not independently verify the repaired tick.
+  W2 and W3 start with a corroborated anchor only when both the previous and current ticks
+  are bounded. P1 and P5 use the same acceptance rule as A1 and require a bounded previous
+  tick, as does the midpoint repair in P8. The no-previous-tick readings bound the stored
+  tick in R1 and the repaired tick in R3 under the one-anomaly model. R2 leaves the endpoint
+  unbounded. P3 qualifies only without a previous tick and with either no estimate or a
+  settled estimate. A2, A5, P4 and P6 leave the endpoint unbounded.
+  Bounded is an acceptance decision. The stored tick can differ from the true tick by more
+  than one tick. The count calculation allows `t` per endpoint, evaluated at the low end
+  of the period band.
+- **Corroborating cadence after the gap.** Every fitting reading must place the interval
+  between the followers within the pre-gap period band, including the next interval when
+  a third follower is held. If follower evidence is unavailable or any fitting reading
+  places an interval outside the band, the reporting call gives an unknown count.
+
+The period band runs from the smaller to the larger of the longest corroborated run's mean and
+the current estimate, widened on each side by `d + 2 / k` ticks. `k` is the run's interval count
+and `2 / k` its endpoint quantization. `d = max(1 tick, P / 385)` is the allowance for the
+estimate's error from the true period:
+
+- At 104 Hz and above, keep a one-tick allowance. Ordinary step jitter dominates the settled
+  estimate error. The rare 416 Hz step contributes a transient of five sixteenths of a tick.
+  The simulated maximum settled error was about 0.9 tick, against about 1.08 ticks needed for
+  a wrong count at 104 Hz.
+- Below 104 Hz, `d` scales with the period, on the assumption that drift is a fraction of the
+  rate. There is no board data at those rates (open question).
+
+The endpoint allowance `E` is `2t`, with `t` taken at the band's low end. `lost_frames` is a count
+only when the fewest and the most whole periods that fit the gap agree:
+`ceil((gap - E) / high) = floor((gap + E) / low)`. The count is that number minus one. Otherwise
+it is null.
+
+When the true period is inside the band and the gap is within `E` of a whole number of true
+periods, the count is exact for gaps strictly below `(low - 2E) / (high - low)` periods. At equality,
+adjacent interval counts can share an endpoint. From that point on, the count depends on
+whether the bounds still agree. The table approximates the cutoff for a long run whose mean
+is close to the estimate, so the band is about `2d` wide:
+
+| Rate | `t` | `d` | `E` | Approximate cutoff (periods) |
+| --- | --- | --- | --- | --- |
+| 12.5 Hz | 58 | 8.3 | 114 | about 178 |
+| 26 Hz | 32 | 4.0 | 62 | about 176 |
+| 52 Hz | 20 | 2.0 | 38 | about 173 |
+| 104 Hz | 14 | 1.0 | 26 | about 165 |
+| 208 Hz | 11 | 1.0 | 20 | about 75 |
+| 416 Hz | 9 | 1.0 | 18 | about 29 |
+
+The FIFO loss policy reports an overrun as unknown loss, regardless of whether the timestamps
+would yield a unique count.
+
+When the true period stays inside the band throughout the gap and the gap error fits the
+endpoint allowance, the true interval count is among the candidates. A wrong pre-anchor
+repair that starts the run can shift the run mean toward the estimate and narrow the band.
+If a repair widens the band by expanding its bounds and the gap error still fits the endpoint
+allowance, the true count remains a candidate. The wider band can make the count ambiguous.
+The cadence check after the gap does not establish that the period stayed inside the band
+during the gap.
+
+#### Limits of the repair model
+
+A tick inside the stored acceptance window is published as stored, including a tear that lands
+in that window. The first frame can retain a tear when it fits both C and T0 (R2).
+Its tick is unbounded, but its step can still seed establishment (W2), so the error can reach
+the first estimate and the first cadence run. Corroborated updates reduce the estimate's share
+of it; the run's share stays in that run's mean. The true timestamp error can be up to
+`t + 2r` when the true and stored ticks lie on opposite sides of the reference. A tick kept by
+R2 is unbounded. Distinguishing an accepted tear from a clean outlier needs more precise jitter
+data.
+
+The first establishing estimate is the mean of two steps. When both steps carry the rare large
+step in the same direction it can be off by more than one tick. The driver carries the
+estimate forward, so later frames can still see the establishment error. Corroborated updates
+gradually correct it, and the count calculation requires a settled estimate.
+
+When an anchored stored tick falls outside `t` and its closer carry candidate fits, cumulative
+jitter can still put a follower outside its projection window. The driver then records the
+rejection, resets the FIFO and reports loss even if the stored step fits the ordinary window.
+Keeping the follower window tight makes moving a clean tick onto a carry unlikely, but does
+not rule it out: when the projection error accumulated over the frames since the anchor
+approaches `t`, a clean tick can fall outside its window while its carry candidate and both
+followers fit their projections. A clean frame with the same readings
+can also trigger this reset.
+
+When the period is within the tolerance of a multiple of 256 ticks, successive frames can
+keep landing near carries. Those frames can move the anchor without corroborating the
+period. The estimate can stay unsettled and loss counts stay null. If the estimate settled
+before the frames reached the carries, an anchor taken from an uncorroborated frame bounds no
+endpoint until A1 confirms it; the confirming frame itself stays unbounded. Two tears in
+adjacent frames can pass that confirmation, which is outside the model. Carry-aligned frames
+also stop corroborating the period, so the band can go stale; a true period outside the band
+violates the count's assumption and can make a count wrong even with clean endpoints.
+
+The cadence check after a gap reads single intervals, so it cannot tell a period change during
+the gap from step jitter of the same size. A count assumes that the period across the gap
+stays within the band. A change during the gap that one post-gap interval does not expose can
+make the count wrong.
+
+The estimator assumes gradual drift. An abrupt period change, a missing frame immediately before
+or after a tear, two tears within three frames, and jitter as large as `t` fall outside the
+repair model. A missing frame with a valid predecessor is an integrity failure (A5). With no
+predecessor, a first frame that fits no reading, or whose torn and clean readings stay
+ambiguous, is dropped (R4, R5). At 208 Hz and 416 Hz, a first-frame tear of one or two periods
+also fits G, so such a frame is dropped rather than repaired. Two anomalies among a first frame
+and its followers, such as a missing frame before a torn follower, fall outside the model and
+can repair a clean first frame onto a carry.
 
 No other validator is relaxed. FIFO overrun and pattern or realignment failures undermine word
 ownership and axis alignment, so timestamp corroboration cannot repair them, and they keep their
@@ -619,17 +956,18 @@ validation have no redundant observation that could establish a corrected field.
 
 ### Validated frames waiting for output space
 
-Corroboration waits keep at most two raw frames and may wait for new hardware data. Output
-waits instead queue at most two fully validated, timestamped frames. The next service returns
-queued output before any bus access, time-anchor refresh or deferred error. Such a return sets
+Timestamp-reference waits (pre-anchor frames and anchored outliers) keep at most three raw
+frames and may wait for new hardware data. Output waits queue at most three fully validated,
+timestamped frames. The next service returns queued output before any bus access, time-anchor
+refresh or deferred error. Such a return sets
 more=true and drained=false. A later service reconciles FIFO status and retained reports, so an
 empty FIFO can finish draining without a new hardware frame. Queued frames survive faults and
 FIFO integrity resets. Stop and deinit discard them under the same stop contract, and start
 clears the queue. Both queues are foreground-owned.
 
-Raw outliers alone wait for corroboration, their next neighbours wait for a successor, and
-validated output waits only for caller space. No validated-output path depends on FIFO depth,
-the watermark or a fresh clock anchor.
+Raw frames wait only for the following frames their timestamp reference needs, and
+validated output waits only for caller space. Validated output is available independently of
+FIFO depth, the watermark and a fresh clock anchor.
 
 ### Tap interrupt routing
 
@@ -1760,3 +2098,10 @@ and the slave 0 NACK count.
   in phase 3.
 - Fusion as a wrapped C module or a Zig port: wrapped, see [attitude.md](attitude.md)
   ([#213](https://github.com/valthon/microzig/issues/213)).
+- The period allowance below 104 Hz: the loss count's `max(1 tick, P / 385)` and the
+ tolerance's `P / 64` scale with the period on the assumption that drift is a fraction of
+ the rate. Board captures exist at 104 Hz and 416 Hz only.
+- The estimate's movement over long runs at 208 Hz and 416 Hz: the one-tick allowance rests
+ on a 15-minute capture at 104 Hz.
+- Whether the chip can drop one FIFO frame with the pattern intact. The tear-plus-missing
+ case and the first-frame backward check are handled without that knowledge (A5, R1 to R5).
