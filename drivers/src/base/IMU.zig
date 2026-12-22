@@ -46,7 +46,7 @@ pub const Config = struct {
     accel_range_g: ?u16, // null = accelerometer off
     gyro_range_dps: ?u16, // null = gyroscope off
     batch_frames: u16, // watermark: 1 ..= max_batch_frames; 0 = no streaming
-    bandwidth_mhz: ?u32 = null, // requested filter ceiling; null = chip policy
+    bandwidth_mhz: ?u32 = null, // requested filter ceiling; null = chip's rule for the rate
     mag_rate_mhz: ?u32 = null, // null = magnetometer off
 };
 

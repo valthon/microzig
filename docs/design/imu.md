@@ -79,7 +79,8 @@ pub const Capabilities = struct {
                                       // time comes from the frame count (timing rules)
     interrupt: bool,                  // a pin is wired that sets `pending` at least once per
                                       // batch while streaming and for every enabled event
-    events: EventSet,                 // embedded motion functions offered
+    events: EventSet,                 // embedded motion functions offered; a chip that
+                                      // needs the pin to find them offers none without it
     bandwidth_select: bool = false,   // `Config.bandwidth_mhz` accepted (phase 3)
     temperature: Temperature = .absolute,
     mag: ?MagCapabilities = null,     // a magnetometer on the IMU's sample clock (phase 3)
@@ -335,11 +336,12 @@ Helpers convert to `f32` gauss and microtesla.
   `read_frame` fills the same fields, judged against the sample the previous `read_frame`
   returned: samples taken between two calls and never returned are not gaps, as IMU samples
   between two calls are not.
-- Filter bandwidth (phase 3). `bandwidth_mhz` null selects each chip's documented rule for
-  the rate. A value selects, per sensor, the widest setting whose 3 dB bandwidth is at or
-  below it, independent of the rule (a consumer can trade aliasing for delay);
-  `InvalidConfig` when no setting is that narrow or `Capabilities.bandwidth_select` is false.
-  `Applied` reports the bandwidths the datasheet states for the chosen settings.
+- Filter bandwidth (phase 3). `bandwidth_mhz` null selects each chip's documented rule for the rate.
+  On the MPU-6050, ICM-20948 and LIS3DH that is the widest setting whose 3 dB bandwidth is at most
+  half the rate. A value selects, per sensor, the widest setting whose 3 dB bandwidth is at or below
+  it, independent of the rule (a consumer can trade aliasing for delay); `InvalidConfig` when no
+  setting is that narrow or `Capabilities.bandwidth_select` is false. `Applied` reports the
+  bandwidths the datasheet states for the chosen settings.
 
 ## Design tables
 
@@ -1453,6 +1455,9 @@ compiles unchanged.
 | `Mount.compose(first, then) Mount` in `drivers/src/imu/mount.zig` | new | Fusion 9-axis consumers: `imu_mount.compose` after `MagCapabilities.to_chip` | additive; `IMU.zig` imports `Mount` for `MagCapabilities.to_chip` |
 | Helpers `mag_gauss(frame, applied) [3]f32` and `mag_ut(frame, applied) [3]f32` | `IMU.zig` | Fusion 9-axis consumers | additive |
 | `TimeSync` estimator moves into `ChipClock(comptime Count: type)`: `init(nominal_q16, window_us)`, `Pair { chip: Count, midpoint: u64, width: u32 }`, `unwrap` as a method (it needs the nominal rate), `rebase()`, and `frame_pair(index, t_a, t_b, slow_period_us, limit_us) ?Pair` for the frame-count pair. Nominal rate and window are fields set by `init`. `TimeSync` stays the 25 µs, 1 s instance and keeps every declaration and field its readers use: `tick_us`, `max_pair_us`, `anchor_limit_us`, `Pair`, `validate`, the static `unwrap(from, to, elapsed)`, `observe`, `usable`, `host_time`, `rate`, `rejected_pairs`, `latest` and `.{}` initialization; whether it wraps or aliases `ChipClock(u24)` is the implementer's choice within that list | `time_sync.zig` and its tests | `LSM6DS3TR_C.zig` (`TimeSync`, `.Pair`, `validate`, `unwrap`, `tick_us`, `max_pair_us`, the `publish` argument), `examples/nordic/nrf5x/src/selftest/sense.zig` (`validate`, `tick_us`), `drivers/src/root.zig` (export; gains `imu.ChipClock`) | `Pair.width` widens from `u16` to `u32` because a frame-count pair is a sample period wide (over 100 ms at 10 Hz); no reader names the field type, so the readers compile unchanged and the `TimeSync` tests stay as they are |
+
+The changes for a chip with no gyroscope are recorded in the
+[LIS3DH design](lis3dh.md#interface-changes).
 
 The magnetometer is an extension of `drivers.base.IMU`, not a companion interface. On the
 ICM-20948 its samples arrive in the same FIFO records, on the same sample clock, through the
