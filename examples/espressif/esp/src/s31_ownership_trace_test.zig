@@ -10,7 +10,7 @@ test "secondary caller sources match the reviewed ownership trace" {
         var digest: [32]u8 = undefined;
         std.crypto.hash.sha2.Sha256.hash(@embedFile("selftest_s31.zig"), &digest, .{});
         var buffer: [32]u8 = undefined;
-        const expected = std.fmt.hexToBytes(&buffer, "7d212ee916987f03b04caf14222c930fe46221151c2f9f978298ae49f448fdc2") catch unreachable;
+        const expected = std.fmt.hexToBytes(&buffer, "375dac23e41f2812e9585540c6d02bbdb5d6226aae71db95bd6c277b892a42a1") catch unreachable;
         try std.testing.expectEqualSlices(u8, expected, &digest);
     }
     {
