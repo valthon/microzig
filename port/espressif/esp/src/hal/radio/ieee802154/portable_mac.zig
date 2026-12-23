@@ -56,7 +56,7 @@ const CoexState = struct {
     recovery_dma: [8]u8 align(4) = .{ 5, 2, 0, 0, 0, 0, 0, 0 },
 };
 /// Register-bench K record, indexed [closing][hook launched][cache off].
-pub const BenchK = struct {
+pub const Bench_K = struct {
     pub const Cell = struct {
         count: u32 = 0,
         /// From the admission clock read to the return of `retire`.
@@ -209,8 +209,9 @@ pub fn Executor(comptime wake: system.CPU_Interrupt, comptime instrumented: bool
         /// Delay K entry until this many microseconds before the settled terminal.
         bench_k_offset_us: if (register_bench) ?i32 else void = if (register_bench) null else {},
         bench_terminal: if (register_bench) u64 else void = if (register_bench) 0 else {},
-        bench_k: if (register_bench) BenchK else void = if (register_bench) .{} else {},
+        bench_k: if (register_bench) Bench_K else void = if (register_bench) .{} else {},
         bench_reset_failure: if (admission_bench) bool else void = if (admission_bench) false else {},
+        bench_hide_tx_end: if (bench_hide_tx) bool else void = if (bench_hide_tx) false else {},
 
         pub inline fn calibrated_rssi(self: *const Self, raw: i8) i8 {
             return @import("portable_rx_metrics.zig").rssi(variant.is_h2, raw, self.rssi_offset);
@@ -494,19 +495,14 @@ pub fn Executor(comptime wake: system.CPU_Interrupt, comptime instrumented: bool
             }
         }
 
-        pub fn note_settlement_fault(self: *Self, phase: core.Phase, mode: core.Settlement, close: ?core.Close, evidence: *const core.Evidence) linksection(".iram1.esp154") void {
+        /// The coexistence ACK abort delta of the run's first settlement
+        /// that ended with a fault. The record holds the rest of it.
+        pub fn note_settlement_fault(self: *Self, phase: core.Phase, evidence: *const core.Evidence) linksection(".iram1.esp154") void {
             if (!bench_diagnostics) return;
             const diag = &self.coexistence.diagnostics;
-            if (diag.settlement_fault != null) return;
-            diag.settlement_fault = .{
-                .phase = phase,
-                .mode = mode,
-                .close = close,
-                .arm = evidence.arm,
-                .mac = diag.mac_sample,
-                .rx_reason = evidence.rx_reason,
-                .tx_reason = evidence.tx_reason,
-                .abort_delta = if (phase == .C or phase == .T or phase == .W)
+            if (diag.fault_abort != null) return;
+            diag.fault_abort = .{
+                .delta = if (phase == .C or phase == .T or phase == .W)
                     diag.peer_abort.delta(evidence.arm, @truncate(mac.RX_ACK_ABORT_COEX_CNT.raw))
                 else
                     null,
@@ -586,6 +582,9 @@ pub fn Executor(comptime wake: system.CPU_Interrupt, comptime instrumented: bool
             if (bench_diagnostics) self.coexistence.diagnostics.mac_sample = .{
                 @bitCast(process), latched, @bitCast(rx), @bitCast(tx),
             };
+            if (comptime core.recording) state.note_raw_read(kind, .{
+                @bitCast(process), latched, @bitCast(rx), @bitCast(tx),
+            });
             const events = self.visible_events(latched);
             const ed = mac.ED_SCAN_CFG.read();
             const rx_owned = (guard_rx orelse rx.RX_STATE) > receive_sfd or
@@ -1053,7 +1052,7 @@ pub fn Executor(comptime wake: system.CPU_Interrupt, comptime instrumented: bool
                     if (comptime core.enhanced) {
                         if (!state.prepare_ack(self) or !enhanced_mac.ack_on_time(variant.is_h2, state.now, self.clock()) or self.clock_fault) {
                             // The reducer clears the engine and reads it back.
-                            state.lifecycle.security_results.ack_withheld = true;
+                            state.extension().security_results.ack_withheld = true;
                             continue;
                         }
                     }
@@ -1098,7 +1097,7 @@ pub fn Executor(comptime wake: system.CPU_Interrupt, comptime instrumented: bool
                     if (comptime core.enhanced) {
                         if (!state.launch_prepared_tx(self)) {
                             // The reducer clears the engine and reads it back.
-                            state.lifecycle.security_results.tx_refused = true;
+                            state.extension().security_results.tx_refused = true;
                             continue;
                         }
                     } else command(if (config.chained) .cca_tx_start else .tx_start);
@@ -1319,7 +1318,7 @@ pub fn Executor(comptime wake: system.CPU_Interrupt, comptime instrumented: bool
 
         pub fn pair_reset(self: *Self, state: *core.State, cold: bool) core.PairReset {
             if (state.quarantined) return .unverified;
-            state.recovering = true;
+            state.begin_pair_reset();
             self.reset(state, if (cold) .cold else .parked);
             return state.finish_pair_reset(self);
         }
@@ -1334,7 +1333,7 @@ pub fn Executor(comptime wake: system.CPU_Interrupt, comptime instrumented: bool
                 if (pair_enabled) _ = self.prove(.mac_clocks, MacClocks.mask, modem.CLK_CONF.raw & MacClocks.mask);
                 return state.reset_result(false);
             }
-            if (bench_diagnostics and state.lifecycle_state().first_timeout != null and self.coexistence.diagnostics.timeout_hardware == null) {
+            if (bench_diagnostics and state.fault_record_full() and self.coexistence.diagnostics.timeout_hardware == null) {
                 const p = microzig.chip.peripherals;
                 self.coexistence.diagnostics.timeout_hardware = .{
                     .mac = self.coexistence.diagnostics.mac_sample,
@@ -1436,6 +1435,11 @@ pub fn Executor(comptime wake: system.CPU_Interrupt, comptime instrumented: bool
                 acknowledge(@bitCast(suppressed));
                 raw &= ~suppressed;
                 raw = event_register.mask_retained_ack(raw, self.bench.retained_own_ack);
+            }
+            if (bench_hide_tx and self.bench_hide_tx_end) {
+                const hidden = raw & hidden_tx_events;
+                acknowledge(@bitCast(hidden));
+                raw &= ~hidden;
             }
             return @bitCast(raw);
         }
@@ -1610,6 +1614,7 @@ pub fn Executor(comptime wake: system.CPU_Interrupt, comptime instrumented: bool
                 raw &= ~@as(u13, @bitCast(Events.encode(self.bench.suppress)));
                 raw = event_register.mask_retained_ack(raw, self.bench.retained_own_ack);
             }
+            if (bench_hide_tx and self.bench_hide_tx_end) raw &= ~hidden_tx_events;
             mac.EVENT_EN.write(.{ .EVENT_EN = raw });
             const rx_mask = event_register.rx_abort_reasons(self.arm_mask.rx_abort);
             mac.RX_ABORT_INTR_CTRL.write(.{ .RX_ABORT_INTR_CTRL = rx_mask });
@@ -1939,3 +1944,9 @@ fn park_sample_fault() linksection(".iram1.esp154") ?coex.MacProof {
 
 const bench_root = @import("root");
 const bench_shared_reset = pair_enabled and @hasDecl(bench_root, "esp_ieee802154_shared_reset_bench") and bench_root.esp_ieee802154_shared_reset_bench;
+/// Fault record bench (root decl `esp_ieee802154_fault_record_inject`): while
+/// `bench_hide_tx_end` is set, TX_DONE and TX_ABORT stay unrouted and are
+/// acknowledged unseen, so a TX ends only at its terminal watchdog. The raw
+/// read still notes the latches, as the record's raw words must.
+pub const bench_hide_tx = pair_enabled and @hasDecl(bench_root, "esp_ieee802154_fault_record_inject") and bench_root.esp_ieee802154_fault_record_inject;
+const hidden_tx_events: u13 = @bitCast(Events{ .tx_end = true, .tx_abort = true });

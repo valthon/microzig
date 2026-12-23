@@ -31,11 +31,10 @@ jobs:
 
       - name: List changed Zig files
         id: changed
-        env:
-          BASE_SHA: ${{ github.event.pull_request.base.sha }}
-          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: |
-          git diff -z --name-only --diff-filter=d "$BASE_SHA" "$HEAD_SHA" -- '*.zig' > "$RUNNER_TEMP/changed.z"
+          # The checkout is the PR's merge commit and its first parent is the base branch, so this
+          # lists the PR's own changes, as files that exist here, even when the PR is behind its base.
+          git diff -z --name-only --diff-filter=d 'HEAD^1' HEAD -- '*.zig' > "$RUNNER_TEMP/changed.z"
           tr '\0' '\n' < "$RUNNER_TEMP/changed.z"
 
           if [ -s "$RUNNER_TEMP/changed.z" ]; then
@@ -89,11 +88,10 @@ jobs:
 
       - name: List changed Zig files
         id: changed
-        env:
-          BASE_SHA: ${{ github.event.pull_request.base.sha }}
-          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: |
-          git diff -z --name-only --diff-filter=d "$BASE_SHA" "$HEAD_SHA" -- '*.zig' > "$RUNNER_TEMP/changed.z"
+          # The checkout is the PR's merge commit and its first parent is the base branch, so this
+          # lists the PR's own changes, as files that exist here, even when the PR is behind its base.
+          git diff -z --name-only --diff-filter=d 'HEAD^1' HEAD -- '*.zig' > "$RUNNER_TEMP/changed.z"
           tr '\0' '\n' < "$RUNNER_TEMP/changed.z"
 
           if [ -s "$RUNNER_TEMP/changed.z" ]; then
@@ -111,11 +109,7 @@ jobs:
 
       - name: Run linter on changed Zig files
         if: steps.changed.outputs.zig == 'true'
-        env:
-          BASE_SHA: ${{ github.event.pull_request.base.sha }}
-          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: |
-          git diff -z --name-only --diff-filter=d "$BASE_SHA" "$HEAD_SHA" -- '*.zig' > "$RUNNER_TEMP/changed.z"
           if [ ! -s "$RUNNER_TEMP/changed.z" ]; then
             echo "No changed .zig files."
             exit 0

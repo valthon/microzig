@@ -1,6 +1,7 @@
 const std = @import("std");
 const microzig = @import("microzig");
 const zigbee = @import("zigbee");
+const logged_radio = @import("zigbee_fault_log.zig").logged_radio;
 
 const hal = microzig.hal;
 const portable = hal.radio.ieee802154_portable;
@@ -14,6 +15,9 @@ pub const std_options = microzig.std_options(.{ .log_level = .info, .logFn = hal
 pub const panic = microzig.panic;
 
 pub const esp_ieee802154_portable: hal.radio.Portable802154 = .{ .wake = .cpu_interrupt_1 };
+/// Opt in to the driver's first-fault record, which `zigbee_fault_log.zig`
+/// logs beside each Zigbee radio fault.
+pub const esp_ieee802154_fault_record = {};
 pub const microzig_options: microzig.Options = .{
     .cpu = .{ .interrupt_stack = .{ .enable = true, .size = 8192 } },
     .interrupts = .{
@@ -79,7 +83,7 @@ pub fn setup(comptime sleepy: bool, comptime records: Records) !node_type(sleepy
     std.mem.reverse(u8, &eui64);
     return .{
         .allocator = allocator,
-        .radio = radio_device.ieee802154_radio(),
+        .radio = logged_radio(portable.Radio, &radio_device),
         .clock = .{ .ptr = undefined, .vtable = &clock_vtable },
         .flash = .{ .region = region },
         .entropy = entropy_fill,

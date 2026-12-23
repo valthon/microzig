@@ -221,7 +221,9 @@ pub const Mac = struct {
         };
     }
 
-    pub fn read(self: *Mac, _: *core.State, kind: core.Read) core.Evidence {
+    pub fn read(self: *Mac, state: *core.State, kind: core.Read) core.Evidence {
+        // The fixture models no raw register words: it notes the kind alone.
+        if (kind != .startup) state.note_raw_read(kind, @splat(0));
         const required: @FieldType(Mac, "stop_progress") = if (kind == .final) .returned else .idle;
         if (self.stop_progress != required) {
             self.read_while_stopping = true;
@@ -333,11 +335,11 @@ pub const Mac = struct {
                 .notify_enhanced_ack => if (!state.prepare_ack(self) or
                     !enhanced_mac.ack_on_time(@import("portable-host-options").is_h2, state.now, self.now))
                 {
-                    state.lifecycle.security_results.ack_withheld = true;
+                    state.extension().security_results.ack_withheld = true;
                     continue;
                 },
                 .tx_start => if (!state.launch_prepared_tx(self)) {
-                    state.lifecycle.security_results.tx_refused = true;
+                    state.extension().security_results.tx_refused = true;
                     continue;
                 },
                 else => {},

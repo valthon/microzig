@@ -1208,12 +1208,15 @@ pub fn build(b: *std.Build) void {
         filters: []const []const u8,
         enhanced: bool = false,
         entropy: bool = false,
+        // The opt-in first-fault record. The entropy-only configuration
+        // keeps the opt-out reducer under test.
+        fault_record: bool = false,
     }{
-        .{ .name = "portable-c6-coex", .is_h2 = false, .coex = true, .filters = &.{} },
+        .{ .name = "portable-c6-coex", .is_h2 = false, .coex = true, .fault_record = true, .filters = &.{} },
         .{ .name = "portable-c6", .is_h2 = false, .coex = false, .filters = &.{ "standalone C6 peer watchdog", "peer watchdog close" } },
         .{ .name = "portable-h2", .is_h2 = true, .coex = false, .filters = &.{ "H2 peer watchdog settles", "peer watchdog close" } },
-        .{ .name = "portable-c6-enhanced", .is_h2 = false, .coex = true, .enhanced = true, .entropy = true, .filters = &.{} },
-        .{ .name = "portable-h2-enhanced", .is_h2 = true, .coex = false, .enhanced = true, .filters = &.{} },
+        .{ .name = "portable-c6-enhanced", .is_h2 = false, .coex = true, .enhanced = true, .entropy = true, .fault_record = true, .filters = &.{} },
+        .{ .name = "portable-h2-enhanced", .is_h2 = true, .coex = false, .enhanced = true, .fault_record = true, .filters = &.{} },
         .{ .name = "portable-h2-entropy-only", .is_h2 = true, .coex = false, .entropy = true, .filters = &.{} },
     };
     for (portable_configs) |config| {
@@ -1222,6 +1225,7 @@ pub fn build(b: *std.Build) void {
         options.addOption(bool, "coex", config.coex);
         options.addOption(bool, "enhanced", config.enhanced);
         options.addOption(bool, "entropy", config.entropy);
+        options.addOption(bool, "fault_record", config.fault_record);
         const portable_tests = b.addTest(.{
             .name = config.name,
             .root_module = b.createModule(.{

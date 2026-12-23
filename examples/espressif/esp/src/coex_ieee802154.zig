@@ -140,10 +140,14 @@ noinline fn report_main_stack() bool {
     return untouched >= minimum_stack_headroom;
 }
 
-// A Debug build links Debug helpers into RAM. It only checks the link, since
-// it does not fit the app partition, so its three-radio heap gives up 1 KiB
-// to keep the boot stack.
-const triple_storage = if (options.compact_debug) 109 * 1024 else 110 * 1024;
+// The coexistence bench implies the 802.15.4 fault record, whose IRAM,
+// RAM-placed constants and data would leave the three-radio image short of
+// the 12 KiB boot stack, so its heap gives up 4 KiB. The heap peaked near
+// 96 KiB on the bench, failing runs included, which leaves the 106 KiB heap
+// about 10 KiB spare at worst. A Debug build links Debug helpers into RAM.
+// It only checks the link, since it does not fit the app partition, so its
+// heap gives up 1 KiB more.
+const triple_storage = if (options.compact_debug) 105 * 1024 else 106 * 1024;
 var shared_storage: [if (debug_wifi) 104 * 1024 else if (triple) triple_storage else 112 * 1024]u8 align(16) = undefined;
 var shared_heap: radio.SharedHeap = undefined;
 var shared_heap_ready = false;
@@ -170,6 +174,15 @@ var device: portable.Radio = .{};
 const register_bench = std.mem.eql(u8, options.suite, "bench_coex_register_ownership");
 const admission_bench = std.mem.eql(u8, options.suite, "bench_coex_startup_admission");
 pub const esp_ieee802154_coex_bench = {};
+/// `-Dcoex_fault_record_cost`: count the fault record's per-frame cost in
+/// MPCCR cycles and print it at the end of the run.
+pub const esp_ieee802154_fault_record_cost = @hasDecl(options, "fault_record_cost") and options.fault_record_cost;
+/// `-Dcoex_fault_record_inject`: a pair self-test ends its scored traffic
+/// with one TX whose completion the driver hides, so the terminal watchdog
+/// faults it and the record holds a capture to print.
+pub const esp_ieee802154_fault_record_inject = @hasDecl(options, "fault_record_inject") and options.fault_record_inject;
+/// The image prints the record it holds, or held=none, in every attempt.
+const report_fault_record = esp_ieee802154_fault_record_cost or esp_ieee802154_fault_record_inject;
 pub const esp_coex_fault = if (@hasDecl(options, "fault")) options.fault else .off;
 const quarantine_bench = admission_bench and options.admission_quarantine;
 pub const esp_coex_expected_fatal: ?[]const u8 = if (esp_coex_fault == .live)
@@ -199,6 +212,14 @@ pub const ble_observation: microzig.drivers.base.HCI_Transport.Observation = if 
 
 pub fn main() void {
     coex_bench.capture_start(options.suite, options.run);
+    if (esp_ieee802154_fault_record_cost) {
+        // Count CPU cycles in MPCCR, as selftest_c6_core.zig does on the C6
+        // HP CPU (ESP32-H2 TRM v1.2 §1.5.2 describes the same CSRs). The
+        // counter is never zeroed here: the record keeps deltas.
+        const csr = microzig.cpu.csr;
+        csr.mpcer.write(.{ .cycle = 1 });
+        csr.mpcmr.write(.{ .count_en = 1, .count_sat = 0 });
+    }
     if (esp_coex_fault != .off) {
         run_fault_bench() catch |err| std.log.err("FAIL {t}", .{err});
         return;
@@ -227,6 +248,8 @@ noinline fn finish(result: anyerror!void) ?[]const u8 {
     if (result) |_| {} else |_| report_remaining_peer_evidence();
     report_remaining_network_evidence();
     report_characterization();
+    if (esp_ieee802154_fault_record_cost)
+        std.log.info("COEX fault_record_cost {f}", .{portable.Radio.fault_record.cost(&device)});
     result catch |err| {
         qualification.report_failure(err);
         bench.report_failure(options.suite, &device, false);
@@ -234,10 +257,9 @@ noinline fn finish(result: anyerror!void) ?[]const u8 {
         report_peer_expiry(diag);
         const crc = bench.Driver.probe_diagnostics.crc_reject_counts(&device);
         std.log.err("COEX crc_rejects data={d} peer_ack={d}", .{ crc.data, crc.peer_ack });
-        if (diag.settlement_fault) |sample| std.log.err("COEX settlement_fault phase={t} mode={t} close={?} arm={d} process={x} events={x} rx={x}/{d} tx={x}/{d} rx_ack_coex_delta={?}", .{
-            sample.phase,  sample.mode,      sample.close,  sample.arm,       sample.mac[0],      sample.mac[1],
-            sample.mac[2], sample.rx_reason, sample.mac[3], sample.tx_reason, sample.abort_delta,
-        });
+        if (diag.fault_record) |record| std.log.err("COEX fault_record lost={d} rx_ack_coex_delta={?} {f}", .{
+            diag.fault_record_lost, record.settlement_abort_delta(if (diag.fault_abort) |abort| abort.delta else null), record,
+        }) else if (report_fault_record) std.log.err("COEX fault_record held=none lost={d}", .{diag.fault_record_lost});
         std.log.err("COEX fault recovery={d} skipped={d} park_process={x} park_events={x}", .{
             diag.recovery_fault, diag.recovery_skipped, diag.park_process, diag.park_packet_latches,
         });
@@ -258,6 +280,7 @@ noinline fn finish(result: anyerror!void) ?[]const u8 {
         });
         return @errorName(err);
     };
+    if (report_fault_record) report_held_fault_record();
     trace_result catch |err| return @errorName(err);
     if (scoring_error) |err| {
         qualification.report_failure(err);
@@ -268,6 +291,17 @@ noinline fn finish(result: anyerror!void) ?[]const u8 {
 }
 
 const Diagnostics = @TypeOf(device.coex_diagnostics());
+
+/// A cost or injection image prints the record the driver holds when the
+/// radio link passed. The pair self-tests fail the run on every polled fault,
+/// so a passing run holds a record only after the injected fault, which the
+/// image checks itself and the failure report does not cover.
+fn report_held_fault_record() void {
+    const diag = device.coex_diagnostics();
+    if (diag.fault_record) |record| std.log.info("COEX fault_record held lost={d} rx_ack_coex_delta={?} {f}", .{
+        diag.fault_record_lost, record.settlement_abort_delta(if (diag.fault_abort) |abort| abort.delta else null), record,
+    }) else std.log.info("COEX fault_record held=none lost={d}", .{diag.fault_record_lost});
+}
 
 noinline fn report_timeout(timeout: @typeInfo(@FieldType(Diagnostics, "timeout")).optional.child) void {
     std.log.err("COEX timeout site={t} phase={t} role={?t} arm={d} now_us={d} target_us={d}", .{
@@ -419,6 +453,7 @@ fn run() !void {
     if (register_bench) try recovery_stimuli(link);
     try run_schedule(link, allocator);
     try endpoint_summary(link);
+    if (esp_ieee802154_fault_record_inject) try inject_terminal_watchdog(link);
     try link.disable();
     while (bench.poll_with_fault_log(link)) |event| {
         if (event == .fault) return error.RadioFault;
@@ -447,6 +482,42 @@ fn run() !void {
         try close_result;
     }
     try check("portable_retirement", true);
+}
+
+comptime {
+    if (esp_ieee802154_fault_record_inject and (triple or esp_ieee802154_shared_reset_bench or register_bench or admission_bench))
+        @compileError("-Dcoex_fault_record_inject runs in the pair self-tests only");
+}
+
+/// After the scored traffic, send one frame with its TX_DONE and TX_ABORT
+/// hidden from the reducer. Only the TX terminal watchdog can end it, so the
+/// radio faults with `radio_timeout` and the record captures that fault with
+/// the TX live and the raw words of the watchdog's own read. The frame goes
+/// to a short address no bench board uses, without an ACK request.
+fn inject_terminal_watchdog(link: bench.Interface) !void {
+    errdefer qualification.mark_failure(@src().fn_name);
+    const unused_short = 0x0009;
+    const bytes = bench.frame(1, unused_short, 0xf1, false, .{ 'F', options.run });
+    device.bench_hide_tx_end(true);
+    defer device.bench_hide_tx_end(false);
+    try link.transmit(&.{ .bytes = &bytes, .channel = bench.channel, .csma_ca = false });
+    var fault: ?bench.Interface.Fault = null;
+    var tx_status: ?bench.Interface.TxStatus = null;
+    const deadline = now_us() + 100_000;
+    while (fault == null and now_us() < deadline) {
+        while (bench.poll_with_fault_log(link)) |event| switch (event) {
+            .fault => |polled| fault = polled,
+            .tx_done => |done| tx_status = done.status,
+            else => {},
+        };
+        if (fault == null) bench.pause_ms(1);
+    }
+    bench.check(options.suite, "injected_terminal_watchdog", fault != null and fault.?.reason == .radio_timeout, "run={d} direction=154_tx seq=0 fault={?t} tx={?t}", .{
+        options.run, if (fault) |polled| polled.reason else null, tx_status,
+    });
+    if (fault == null or fault.?.reason != .radio_timeout) return error.CheckFailed;
+    device.bench_hide_tx_end(false);
+    try link.enable();
 }
 
 fn bench_late_ack(allocator: std.mem.Allocator) !void {
@@ -1380,9 +1451,9 @@ const k_case_repeats = 17;
 const k_entry_offsets = [_]i32{ 100, portable.k_budget_us / 2, -50 };
 /// Where K entry landed against the terminal: at least K's budget ahead,
 /// less than that ahead, or at or past it.
-const KLanding = enum { ahead, straddle, past };
+const K_Landing = enum { ahead, straddle, past };
 
-fn k_landing(landed_us: i32) KLanding {
+fn k_landing(landed_us: i32) K_Landing {
     return if (landed_us >= portable.k_budget_us) .ahead else if (landed_us > 0) .straddle else .past;
 }
 
