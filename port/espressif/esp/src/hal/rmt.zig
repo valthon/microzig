@@ -10,23 +10,16 @@ const chip_specific = switch (chip) {
     .esp32_c6, .esp32_h2 => @import("rmt/esp32_c6.zig"),
 };
 
-const std = @import("std");
 const microzig = @import("microzig");
+const pulse_items = @import("rmt/items.zig");
 const RMT = microzig.chip.peripherals.RMT;
 const system = @import("system.zig");
 
-pub const block_words = 48;
+pub const block_words = pulse_items.block_words;
 const half_words = block_words / 2;
 
-/// Two pulse codes, low half first. A zero duration terminates transmission.
-pub const Item = packed struct(u32) {
-    duration0: u15,
-    level0: u1,
-    duration1: u15,
-    level1: u1,
-
-    pub const end: Item = @bitCast(@as(u32, 0));
-};
+pub const Item = pulse_items.Item;
+pub const encode_ws2812 = pulse_items.encode_ws2812;
 
 pub const ClockSource = chip_specific.ClockSource;
 pub const ClockConfig = struct {
@@ -290,34 +283,4 @@ pub fn Rx(comptime channel: u2) type {
             self.finished = if (is_h2) result else true;
         }
     };
-}
-
-/// Encode bytes MSB first. Pass bytes in GRB order for WS2812 LEDs. Timing is
-/// explicit in channel ticks so it stays valid across clock configurations.
-/// Append the LED's required reset-low interval separately after transmission.
-pub fn encode_ws2812(bytes: []const u8, output: []Item, zero: Item, one: Item) error{BufferFull}![]Item {
-    if (bytes.len > output.len / 8) return error.BufferFull;
-    var i: usize = 0;
-    for (bytes) |byte| {
-        var bit: u8 = 0x80;
-        while (bit != 0) : (bit >>= 1) {
-            output[i] = if (byte & bit == 0) zero else one;
-            i += 1;
-        }
-    }
-    return output[0..i];
-}
-
-test "WS2812 byte order, pulse packing and output capacity" {
-    const zero: Item = .{ .duration0 = 3, .level0 = 1, .duration1 = 7, .level1 = 0 };
-    const one: Item = .{ .duration0 = 6, .level0 = 1, .duration1 = 4, .level1 = 0 };
-    var out: [16]Item = undefined;
-    const encoded = try encode_ws2812(&.{ 0x81, 0x42 }, &out, zero, one);
-    for (encoded, 0..) |item, i| {
-        const high = i == 0 or i == 7 or i == 9 or i == 14;
-        try std.testing.expectEqual(if (high) one else zero, item);
-    }
-    try std.testing.expectEqual(@as(u32, 0x0007_8003), @as(u32, @bitCast(zero)));
-    try std.testing.expectError(error.BufferFull, encode_ws2812(&.{0}, out[0..7], zero, one));
-    try std.testing.expectEqual(@as(usize, 0), (try encode_ws2812(&.{}, &out, zero, one)).len);
 }

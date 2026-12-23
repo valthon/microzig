@@ -13,6 +13,10 @@ const dma_checks = @import("s31_dma_checks.zig");
 const ahb_dma_checks = dma_checks.Checks(.ahb, .interrupt12, .interrupt13);
 const axi_dma_checks = dma_checks.Checks(.axi, .interrupt14, .interrupt15);
 const lp_dma_checks = dma_checks.Checks(.lp_ahb, .interrupt16, .interrupt17);
+const timer_checks = @import("s31_timer_checks.zig");
+const timg0_checks = timer_checks.Checks(.timg0, .interrupt18, .interrupt19);
+const timg1_checks = timer_checks.Checks(.timg1, .interrupt20, .interrupt21);
+const rmt_checks = @import("s31_rmt_checks.zig").Checks(.interrupt22);
 const core_checks = @import("s31_multicore_checks.zig");
 const doorbell_queue = @import("s31_doorbell_queue.zig");
 const clic_checks = @import("s31_clic_checks.zig");
@@ -55,6 +59,11 @@ pub const microzig_options: microzig.Options = .{
         .interrupt15 = .{ .c = axi_dma_checks.rx_handler },
         .interrupt16 = .{ .c = lp_dma_checks.tx_handler },
         .interrupt17 = .{ .c = lp_dma_checks.rx_handler },
+        .interrupt18 = .{ .c = timg0_checks.t0_handler },
+        .interrupt19 = .{ .c = timg0_checks.t1_handler },
+        .interrupt20 = .{ .c = timg1_checks.t0_handler },
+        .interrupt21 = .{ .c = timg1_checks.t1_handler },
+        .interrupt22 = .{ .c = rmt_checks.handler },
         .interrupt29 = .{ .c = fp_tasks.interrupt_handler },
         .interrupt31 = hal.rtos.interrupt_handler,
     },
@@ -1027,6 +1036,12 @@ pub fn main() void {
     report.check("gdma_axi_m2m", axi_result.passed, " stage={s} generations={d}", .{ axi_result.stage, axi_result.generations });
     const lp_result = lp_dma_checks.run();
     report.check("gdma_lp_m2m", lp_result.passed, " stage={s} generations={d}", .{ lp_result.stage, lp_result.generations });
+    inline for (.{ timg0_checks, timg1_checks }, .{ "timg0", "timg1" }) |group_checks, name| {
+        const timg = group_checks.run();
+        report.check("timg_all", timg.passed, " group=" ++ name ++ " stage={s} ticks={d}/{d} systimer_us={d} periodic_alarms={d}/{d} oneshot_overshoot={d}/{d}", .{ timg.stage, timg.counted[0], timg.counted[1], timg.reference_us[0], timg.periodic_alarms[0], timg.periodic_alarms[1], timg.one_shot_overshoot[0], timg.one_shot_overshoot[1] });
+    }
+    const led = rmt_checks.run();
+    report.check("rmt_led_loopback", led.passed, " stage={s} frames={d} rx_items={d} error_items={d} interrupts={d} stop_window={s} rx_outcome={s} items={?d} int_raw=0x{x} ch4status=0x{x} latched={} tx_active={} gap_us={?d} idle_us={d}.{d:0>3}", .{ led.stage, led.frames, led.rx_items, led.error_items, led.interrupts, led.stop_window, led.outcome, led.items, led.raw, led.channel_status, led.latched, led.tx_active, led.gap_us, led.idle_ns / 1000, led.idle_ns % 1000 });
 
     const first = hal.rng.random_u32();
     var second: [4]u8 = undefined;

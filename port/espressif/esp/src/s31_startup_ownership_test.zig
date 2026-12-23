@@ -15,6 +15,7 @@ test "S31 peripheral lease entries guard before handle or singleton access" {
     const source = @embedFile("hal/clocks/esp32_s31.zig");
     inline for (.{
         "pub fn claim(self: *PeripheralLease, peripheral: Peripheral, parent: Parent) (LeaseError || error{ ClockUpdateTimeout, UnsupportedRate })!void {",
+        "pub fn check_reset(self: *PeripheralLease) LeaseError!void {",
         "pub fn reset(self: *PeripheralLease) LeaseError!void {",
         "pub fn readback(self: *PeripheralLease) LeaseError!bool {",
         "pub fn deinit(self: *PeripheralLease) LeaseError!void {",
@@ -37,6 +38,91 @@ test "S31 DMA hardware entries guard before handle or registry access" {
         entries += 1;
     }
     try std.testing.expect(entries >= 19);
+}
+
+test "S31 TIMG cancel reconciles inside the transition mask" {
+    const source = @embedFile("hal/timer/esp32_s31.zig");
+    const start = std.mem.indexOf(u8, source, "pub fn cancel(self: *Self, timer: Timer)").?;
+    const end = std.mem.indexOfPos(u8, source, start, "pub fn stop(").?;
+    const body = source[start..end];
+    const masked = std.mem.indexOf(u8, body, "defer cs.leave();").?;
+    const snapshot = std.mem.indexOf(u8, body, "self.record_locked(timer);").?;
+    const cancel = std.mem.indexOf(u8, body, "try machine.cancel();").?;
+    try std.testing.expect(masked < snapshot and snapshot < cancel);
+}
+
+test "S31 TIMG hardware entries guard before handle or registry access" {
+    const source = @embedFile("hal/timer/esp32_s31.zig");
+    var offset: usize = 0;
+    var entries: usize = 0;
+    while (std.mem.indexOfPos(u8, source, offset, "pub fn ")) |start| {
+        const signature_end = std.mem.indexOfPos(u8, source, start, "{").? + 1;
+        const signature = source[start..signature_end];
+        offset = signature_end;
+        // Group returns a type; source is a pure encoding accessor; LatchPort
+        // is a private register adapter reached only from guarded entries.
+        if (std.mem.startsWith(u8, signature, "pub fn Group(") or
+            std.mem.startsWith(u8, signature, "pub fn source(") or
+            std.mem.indexOf(u8, signature, "(port: *LatchPort)") != null) continue;
+        const body = std.mem.trimStart(u8, source[signature_end..], " \r\n");
+        try std.testing.expect(std.mem.startsWith(u8, body, "guard.require_primary();"));
+        entries += 1;
+    }
+    try std.testing.expect(entries >= 15);
+    try std.testing.expect(std.mem.indexOf(u8, source, "const LatchPort = struct {") != null);
+    try std.testing.expect(std.mem.indexOf(u8, source, "pub const LatchPort") == null);
+}
+
+test "S31 RMT cancel reconciles inside the transition mask" {
+    const source = @embedFile("hal/rmt/esp32_s31.zig");
+    const start = std.mem.indexOf(u8, source, "pub fn cancel(self: *Self)").?;
+    const end = std.mem.indexOfPos(u8, source, start, "pub fn stop(").?;
+    const body = source[start..end];
+    const masked = std.mem.indexOf(u8, body, "defer cs.leave();").?;
+    const snapshot = std.mem.indexOf(u8, body, "self.record_locked();").?;
+    const cancel = std.mem.indexOf(u8, body, "try self.machine.cancel();").?;
+    try std.testing.expect(masked < snapshot and snapshot < cancel);
+}
+
+test "S31 RMT RAM transfers run between critical sections" {
+    const source = @embedFile("hal/rmt/esp32_s31.zig");
+    const transfers = [_]struct { entry: []const u8, copy: []const u8, next: []const u8 }{
+        .{ .entry = "fn start_tx(", .copy = "for (codes[", .next = "fn start_rx(" },
+        .{ .entry = "fn start_rx(", .copy = "for (0..block_words)", .next = "fn record_locked(" },
+        .{ .entry = "fn service(", .copy = "for (self.buffer[", .next = "fn read_channel_status(" },
+    };
+    for (transfers) |transfer| {
+        const start = std.mem.indexOf(u8, source, transfer.entry).?;
+        const end = std.mem.indexOfPos(u8, source, start, transfer.next).?;
+        const body = source[start..end];
+        const copy = std.mem.indexOf(u8, body, transfer.copy).?;
+        const mask = "defer cs.leave();";
+        const first_mask = std.mem.indexOf(u8, body, mask).?;
+        // The preparation mask must leave lexical scope before the loop.
+        try std.testing.expect(first_mask < copy);
+        try std.testing.expect(std.mem.indexOf(u8, body[first_mask..copy], "\n            }") != null);
+        try std.testing.expect(std.mem.indexOf(u8, body[copy..], mask) != null);
+    }
+}
+
+test "S31 RMT hardware entries guard before handle or registry access" {
+    const source = @embedFile("hal/rmt/esp32_s31.zig");
+    var offset: usize = 0;
+    var entries: usize = 0;
+    while (std.mem.indexOfPos(u8, source, offset, "pub fn ")) |start| {
+        const signature_end = std.mem.indexOfPos(u8, source, start, "{").? + 1;
+        offset = signature_end;
+        const body = std.mem.trimStart(u8, source[signature_end..], " \r\n");
+        try std.testing.expect(std.mem.startsWith(u8, body, "guard.require_primary();"));
+        entries += 1;
+    }
+    try std.testing.expect(entries >= 15);
+    // `start` aliases a private function per direction; both guard first.
+    inline for (.{
+        "fn start_tx(self: *Self, codes: []const Item) Error!u64 {",
+        "fn start_rx(self: *Self, buffer: []Item) Error!u64 {",
+    }) |signature| try expect_first(source, signature, "guard.require_primary();");
+    try std.testing.expect(std.mem.indexOf(u8, source, "pub const start = if (direction == .tx) start_tx else start_rx;") != null);
 }
 
 fn expect_first(source: []const u8, signature: []const u8, first: []const u8) !void {
@@ -215,4 +301,254 @@ test "S31 PSRAM holds MPLL calibration stopped before power-up" {
     const strobe = std.mem.indexOf(u8, source, "mpll_strobe(.{ \"TIE_HIGH_XPD_MPLL\", \"TIE_HIGH_XPD_MPLL_I2C\" });") orelse return error.MissingEffect;
     const active = std.mem.indexOf(u8, source, ".HP_ACTIVE_XPD_MPLL = 1") orelse return error.MissingEffect;
     try std.testing.expect(stop < strobe and stop < active);
+}
+
+fn entry_body(source: []const u8, signature: []const u8) ![]const u8 {
+    const start = std.mem.indexOf(u8, source, signature) orelse return error.MissingEntry;
+    const open = std.mem.indexOfPos(u8, source, start + signature.len, "{").?;
+    var depth: usize = 1;
+    var end = open + 1;
+    while (depth != 0) : (end += 1) {
+        if (source[end] == '{') depth += 1;
+        if (source[end] == '}') depth -= 1;
+    }
+    return source[open + 1 .. end - 1];
+}
+
+test "S31 TIMG and RMT reset failures block new work" {
+    const timer = try entry_body(@embedFile("hal/timer/esp32_s31.zig"), "pub fn recover(");
+    try std.testing.expect(std.mem.indexOf(u8, timer, "try self.leases[index].check_reset();").? <
+        std.mem.indexOf(u8, timer, "machine.phase = .fault;").?);
+    try std.testing.expect(std.mem.indexOf(u8, timer, "machine.phase = .fault;").? <
+        std.mem.indexOf(u8, timer, "self.leases[index].reset()").?);
+    const source = @embedFile("hal/rmt/esp32_s31.zig");
+    const recover = try entry_body(source, "pub fn recover(");
+    try std.testing.expect(std.mem.indexOf(u8, recover, "try self.lease.check_reset();").? <
+        std.mem.indexOf(u8, recover, "self.faulted = true;").?);
+    try std.testing.expect(std.mem.indexOf(u8, recover, "self.faulted = true;").? <
+        std.mem.indexOf(u8, recover, "self.lease.reset()").?);
+    const claim = try entry_body(source[std.mem.indexOf(u8, source, "fn Handle(").?..], "pub fn claim(");
+    try std.testing.expect(std.mem.indexOf(u8, claim, "if (group.faulted) return error.Failed;") != null);
+}
+
+fn expect_reset_admission(source: []const u8, signature: []const u8, lease: []const u8, fault: []const u8) !void {
+    const body = try entry_body(source, signature);
+    const mask = std.mem.indexOf(u8, body, "defer cs.leave();") orelse return error.MissingMask;
+    const admission = std.mem.indexOf(u8, body, lease) orelse return error.MissingResetAdmission;
+    const publish = std.mem.indexOf(u8, body, fault) orelse return error.MissingFault;
+    try std.testing.expect(mask < admission and admission < publish);
+    try std.testing.expect(std.mem.indexOf(u8, body[admission..publish], "cs.leave()") == null);
+}
+
+test "S31 TIMG reset refusal preserves phase" {
+    try expect_reset_admission(@embedFile("hal/timer/esp32_s31.zig"), "pub fn recover(", "try self.leases[index].check_reset();", "machine.phase = .fault;");
+}
+
+test "S31 RMT reset refusal preserves group" {
+    try expect_reset_admission(@embedFile("hal/rmt/esp32_s31.zig"), "pub fn recover(", "try self.lease.check_reset();", "self.faulted = true;");
+}
+
+// These helpers reach polling through SYSTIMER snapshots, TIMG latches,
+// or foreground service. Check callers as well as loop sites.
+test "S31 masked scopes never call polling helpers" {
+    inline for (.{ "rmt", "timer" }) |driver| {
+        const source = @embedFile("hal/" ++ driver ++ "/esp32_s31.zig");
+        var scopes: [64]bool = @splat(false);
+        var depth: usize = 0;
+        var lines = std.mem.splitScalar(u8, source, '\n');
+        while (lines.next()) |line| {
+            const code = line[0 .. std.mem.indexOf(u8, line, "//") orelse line.len];
+            if (std.mem.indexOf(u8, code, "defer cs.leave();") != null) scopes[depth] = true;
+            var masked = false;
+            for (scopes[0 .. depth + 1]) |active| masked = masked or active;
+            if (masked) {
+                inline for (.{ "tick(", ".try_read(", "latch(", "finish_update(", "Budget.init(" }) |helper|
+                    try std.testing.expect(std.mem.indexOf(u8, code, helper) == null);
+                if (comptime std.mem.eql(u8, driver, "timer")) {
+                    inline for (.{ ".service(", ".status_inner(", ".poll_inner(", ".cancel_inner(", ".stop_inner(" }) |helper|
+                        try std.testing.expect(std.mem.indexOf(u8, code, helper) == null);
+                }
+            }
+            for (code) |byte| {
+                if (byte == '{') {
+                    depth += 1;
+                    scopes[depth] = false;
+                } else if (byte == '}') {
+                    scopes[depth] = false;
+                    depth -= 1;
+                }
+            }
+        }
+    }
+}
+
+test "S31 TIMG latch and deadline exclude ISR lifecycle replacement" {
+    const source = @embedFile("hal/timer/esp32_s31.zig");
+    inline for (.{ "claim", "configure", "set_alarm", "start", "read", "status", "poll", "cancel", "stop", "recover", "deinit" }) |name| {
+        const signature = "pub fn ";
+        const body = try entry_body(source, signature ++ name ++ "(self: *Self");
+        const rest = std.mem.trimStart(u8, std.mem.trimStart(u8, body, " \n")["guard.require_primary();".len..], " \n");
+        try std.testing.expect(std.mem.startsWith(u8, rest, "if (irq.current_level() != 0) return error.Busy;"));
+    }
+}
+
+test "S31 RMT stop deadline exclude ISR lifecycle replacement" {
+    const source = @embedFile("hal/rmt/esp32_s31.zig");
+    inline for (.{ "claim", "configure", "start_tx", "start_rx", "status", "poll", "cancel", "stop", "recover", "deinit" }) |name| {
+        const signature = comptime if (std.mem.startsWith(u8, name, "start_")) "fn " else "pub fn ";
+        const body = try entry_body(source, signature ++ name ++ "(self: *Self");
+        const rest = std.mem.trimStart(u8, std.mem.trimStart(u8, body, " \n")["guard.require_primary();".len..], " \n");
+        try std.testing.expect(std.mem.startsWith(u8, rest, "if (irq.current_level() != 0) return error.Busy;"));
+    }
+}
+
+test "S31 timer stop rejects late ready in 1 paths" {
+    const source = @embedFile("hal/timer/esp32_s31.zig");
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, source, "if (budget.expired(stop_now)) return error.Failed;"));
+}
+
+test "S31 RMT service checks hardware idle before publishing" {
+    const body = try entry_body(@embedFile("hal/rmt/esp32_s31.zig"), "fn service(");
+    const idle_check = "if (!self.channel_idle()) return;";
+    const last_record = std.mem.lastIndexOf(u8, body, "self.record_locked();") orelse return error.MissingEffect;
+    const idle_pos = std.mem.indexOf(u8, body, idle_check) orelse return error.MissingCheck;
+    try std.testing.expect(idle_pos < last_record);
+    try expect_before(body, idle_check, "self.writer_offset()");
+    try expect_before(body, idle_check, "self.modify_conf1(.{ .MEM_OWNER_CH = 0 });");
+    try expect_before(body, idle_check, "self.machine.reconcile(.{ .idle = count });");
+}
+
+test "S31 rmt stop rejects late ready in 1 paths" {
+    const source = @embedFile("hal/rmt/esp32_s31.zig");
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, source, "if (budget.expired(stop_now)) return error.Failed;"));
+}
+
+test "S31 TIMG latch checks deadline before accepting snapshot" {
+    const body = try entry_body(@embedFile("hal/timer/s31.zig"), "pub fn latch(");
+    const expiry = std.mem.indexOf(u8, body, "port.expired()") orelse return error.TestUnexpectedResult;
+    const accept = std.mem.indexOf(u8, body, "if (!pending) break;") orelse return error.TestUnexpectedResult;
+    try std.testing.expect(expiry < accept);
+}
+
+test "S31 TIMG cancel suppresses periodic rearm" {
+    const source = @embedFile("hal/timer/esp32_s31.zig");
+    const body = try entry_body(source, "pub fn cancel(");
+    const inhibit = std.mem.indexOf(u8, body, "self.inhibit_rearm = true;").?;
+    const record = std.mem.indexOf(u8, body, "self.record_locked(timer);").?;
+    try std.testing.expect(inhibit < record);
+    try std.testing.expect(std.mem.indexOf(u8, source, "machine.mode == .periodic and !self.inhibit_rearm") != null);
+}
+
+test "S31 TIMG type documents cross-task serialization" {
+    const source = @embedFile("hal/timer/esp32_s31.zig");
+    const declaration = std.mem.indexOf(u8, source, "pub fn Group(").?;
+    try std.testing.expect(std.mem.endsWith(u8, source[0..declaration], "/// across tasks, including calls on different handles for this group.\n"));
+}
+
+test "S31 RMT types document cross-task serialization" {
+    const source = @embedFile("hal/rmt/esp32_s31.zig");
+    const group = std.mem.indexOf(u8, source, "pub const Group = struct").?;
+    const tx = std.mem.indexOf(u8, source, "pub const Tx =").?;
+    const rx = std.mem.indexOf(u8, source, "pub const Rx =").?;
+    for ([_]usize{ group, tx, rx }) |declaration| {
+        const doc = source[0..declaration];
+        try std.testing.expect(std.mem.endsWith(u8, doc, "/// The caller must serialize calls across tasks on handles sharing the group.\n"));
+    }
+}
+
+test "S31 TIMG stop samples SYSTIMER before cancellation" {
+    try expect_stop_initial_clock(@embedFile("hal/timer/esp32_s31.zig"));
+}
+
+test "S31 RMT stop samples SYSTIMER before cancellation" {
+    try expect_stop_initial_clock(@embedFile("hal/rmt/esp32_s31.zig"));
+}
+
+fn expect_stop_initial_clock(source: []const u8) !void {
+    const body = try entry_body(source, "pub fn stop(");
+    const cancel = std.mem.indexOf(u8, body, "try self.cancel(").?;
+    try std.testing.expect(std.mem.indexOf(u8, body[0..cancel], "Budget.init(try tick(),") != null);
+}
+
+test "S31 TIMG stop propagates clock failures during drain" {
+    try expect_stop_drain_clock(@embedFile("hal/timer/esp32_s31.zig"));
+}
+
+test "S31 RMT stop propagates clock failures during drain" {
+    try expect_stop_drain_clock(@embedFile("hal/rmt/esp32_s31.zig"));
+}
+
+fn expect_stop_drain_clock(source: []const u8) !void {
+    const body = try entry_body(source, "pub fn stop(");
+    const cancel = std.mem.indexOf(u8, body, "try self.cancel(").?;
+    const drain = body[cancel..];
+    const samples = std.mem.count(u8, drain, "try tick()");
+    try std.testing.expect(samples != 0);
+    try std.testing.expectEqual(samples, std.mem.count(u8, drain, "tick()"));
+}
+
+test "S31 TIMG latch propagates a failed SYSTIMER sample" {
+    const adapter = try entry_body(@embedFile("hal/timer/esp32_s31.zig"), "pub fn expired(port: *LatchPort) error{SystimerUnavailable}!bool");
+    try std.testing.expect(std.mem.indexOf(u8, adapter, "const now = try tick();") != null);
+    const latch = try entry_body(@embedFile("hal/timer/s31.zig"), "pub fn latch(");
+    try std.testing.expect(std.mem.indexOf(u8, latch, "try port.expired()") != null);
+}
+
+test "S31 RMT claim clears diagnostics before publishing ownership" {
+    const body = try entry_body(@embedFile("hal/rmt/esp32_s31.zig"), "pub fn claim(");
+    const publish = std.mem.indexOf(u8, body, "owners[channel] = self;").?;
+    try std.testing.expect(std.mem.indexOf(u8, body[0..publish], "self.diagnostic = .{};") != null);
+}
+
+test "S31 RMT release clears channel storage" {
+    const body = try entry_body(@embedFile("hal/rmt/esp32_s31.zig"), "pub fn deinit(self: *Self)");
+    try std.testing.expect(std.mem.indexOf(u8, body, "self.* = .{};") != null);
+}
+
+test "S31 RMT release clears group storage" {
+    const body = try entry_body(@embedFile("hal/rmt/esp32_s31.zig"), "pub fn deinit(self: *Group)");
+    try std.testing.expect(std.mem.indexOf(u8, body, "self.* = .{};") != null);
+}
+
+test "S31 TIMG release clears per-timer storage" {
+    const body = try entry_body(@embedFile("hal/timer/esp32_s31.zig"), "pub fn deinit(");
+    inline for (.{ "interrupts", "previous_priority", "previous_clock", "config", "alarm", "final_polls", "isr_count" }) |field| {
+        try std.testing.expect(std.mem.indexOf(u8, body, "self." ++ field ++ "[index] = ") != null);
+    }
+}
+
+fn expect_before(body: []const u8, check: []const u8, effect: []const u8) !void {
+    const check_pos = std.mem.indexOf(u8, body, check) orelse return error.MissingCheck;
+    const effect_pos = std.mem.indexOf(u8, body, effect) orelse return error.MissingEffect;
+    try std.testing.expect(check_pos < effect_pos);
+}
+
+test "S31 route check refuses a source that is already mapped" {
+    const helper = @embedFile("hal/interrupt_route_s31.zig");
+    try std.testing.expect(std.mem.indexOf(u8, helper, "irq.get_mapped_interrupt(source) != null) return error.Busy;") != null);
+}
+
+test "S31 TIMG checks its source before claiming a timer" {
+    const body = try entry_body(@embedFile("hal/timer/esp32_s31.zig"), "pub fn claim(");
+    try expect_before(body, "if (interrupt) |line| try route.check_available(source(timer), line);", "try self.machines[index].claim();");
+}
+
+test "S31 RMT checks its source before claiming the group" {
+    const body = try entry_body(@embedFile("hal/rmt/esp32_s31.zig"), "pub fn init(");
+    try expect_before(body, "if (interrupt) |line| try route.check_available(.rmt, line);", "try self.lease.claim(");
+}
+
+test "S31 GDMA checks its directional source before claiming a channel" {
+    const source = @embedFile("hal/gdma/esp32_s31.zig");
+    const claim = try entry_body(source, "pub fn claim(self: *Self, interrupt:");
+    try expect_before(claim, "try self.check_claim(interrupt);", "try self.claim_checked(interrupt);");
+    const check = try entry_body(source, "fn check_claim(");
+    try std.testing.expect(std.mem.indexOf(u8, check, "try route.check_available(source(), line);") != null);
+}
+
+test "S31 GDMA copy checks both routes before claiming either channel" {
+    const body = try entry_body(@embedFile("hal/gdma/esp32_s31.zig"), "pub fn claim(self: *Self, tx_interrupt:");
+    try expect_before(body, "try self.tx.check_claim(tx_interrupt);", "state.memory_selectors.claim(");
+    try expect_before(body, "try self.rx.check_claim(rx_interrupt);", "state.memory_selectors.claim(");
+    try expect_before(body, "if (tx_interrupt != null and tx_interrupt == rx_interrupt) return error.Busy;", "state.memory_selectors.claim(");
 }

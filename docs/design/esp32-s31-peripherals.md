@@ -1,10 +1,11 @@
 # ESP32-S31 peripheral phase
 
-Covers: port/espressif/esp/src/hal.zig, port/espressif/esp/src/hal/drivers.zig, port/espressif/esp/src/hal/clocks/esp32_s31.zig, port/espressif/esp/src/hal/system/esp32_s31.zig, port/espressif/esp/src/hal/gpio/esp32_s31.zig, port/espressif/esp/src/hal/i2c.zig, port/espressif/esp/src/hal/spi.zig, port/espressif/esp/src/hal/ledc/, port/espressif/esp/src/hal/rmt.zig, port/espressif/esp/src/hal/rmt/, port/espressif/esp/src/hal/timer.zig, port/espressif/esp/src/hal/timer/, port/espressif/esp/src/hal/gdma.zig, port/espressif/esp/src/hal/gdma/, port/espressif/esp/src/hal/gpio/s31_signals.zig, port/espressif/esp/src/hal/adc/, port/espressif/esp/src/hal/twai/, port/espressif/esp/src/hal/i2s.zig, port/espressif/esp/src/hal/pcnt.zig, port/espressif/esp/src/hal/mcpwm.zig, port/espressif/esp/patches/esp32_s31.zon, examples/espressif/esp/src/selftest_s31.zig, examples/espressif/esp/src/s31_dma_checks.zig
+Covers: port/espressif/esp/src/hal.zig, port/espressif/esp/src/hal/drivers.zig, port/espressif/esp/src/hal/clocks/esp32_s31.zig, port/espressif/esp/src/hal/system/esp32_s31.zig, port/espressif/esp/src/hal/gpio/esp32_s31.zig, port/espressif/esp/src/hal/i2c.zig, port/espressif/esp/src/hal/spi.zig, port/espressif/esp/src/hal/ledc/, port/espressif/esp/src/hal/rmt.zig, port/espressif/esp/src/hal/rmt/, port/espressif/esp/src/hal/timer.zig, port/espressif/esp/src/hal/timer/, port/espressif/esp/src/hal/gdma.zig, port/espressif/esp/src/hal/gdma/, port/espressif/esp/src/hal/gpio/s31_signals.zig, port/espressif/esp/src/hal/adc/, port/espressif/esp/src/hal/twai/, port/espressif/esp/src/hal/i2s.zig, port/espressif/esp/src/hal/pcnt.zig, port/espressif/esp/src/hal/mcpwm.zig, port/espressif/esp/patches/esp32_s31.zon, examples/espressif/esp/src/selftest_s31.zig, examples/espressif/esp/src/s31_dma_checks.zig, examples/espressif/esp/src/s31_timer_checks.zig, examples/espressif/esp/src/s31_rmt_checks.zig
 
 Status: reviewed design for [bring-up phase 4](esp32-s31.md#phases-2-and-later).
-Steps 1–3 implement `clocks.PeripheralLease`, `gpio.signals` and finite SRAM
-GDMA on HP AHB, AXI and LP AHB. Later steps remain planned.
+Steps 1–5 implement `clocks.PeripheralLease`, `gpio.signals`, finite SRAM
+GDMA on HP AHB, AXI and LP AHB, the four TIMG timers, and RAM-mode RMT with
+the board LED. Later steps remain planned.
 
 ## Purpose
 
@@ -20,11 +21,8 @@ sleep retention and PSRAM DMA are later extensions with their own review.
 **TRM** means ESP32-S31 TRM pre-release v0.2, using the printed chapter numbers
 (the publication-status front matter uses different numbers). **IDF** means the
 specified ESP-IDF **v6.1.1** reference; all IDF paths below are relative to its
-`components/` directory, except the explicitly named example. The read-only
-reference is `/home/valthon/esp/esp-idf-v6.1.1`. This design retains that requested
-baseline rather than selecting another SDK. Register layout, clock/reset and
-matrix chapters absent from this TRM are resolved by these IDF files and lines.
-The local TRM is `/home/valthon/nothlav/microzig-lanes/s31/ref/trm.txt`.
+`components/` directory, except the explicitly named example. Register layout, clock/reset and matrix chapters absent from this TRM are
+resolved by these IDF files and lines.
 
 A citation such as **I2C:152–172** expands to the file in this table, at those
 lines. Citations on a table row cover its hardware facts, not implementation
@@ -51,9 +49,8 @@ choices. The IDF split `esp_hal_*` directories contain the target-specific HAL;
 | IRQ | `soc/esp32s31/include/soc/interrupts.h` |
 | Caps | `soc/esp32s31/include/soc/soc_caps.h` |
 
-Board wiring is cited to the Waveshare ESP32-S31-Zero schematic, revision
-`8feb078e`, page 1, RGB LED sheet detail, available locally at
-`/home/valthon/nothlav/microzig-lanes/s31/ref/waveshare-schematic/ESP32-S31-Zero-schematic.pdf`.
+Board wiring is cited to page 1 of the Waveshare ESP32-S31-Zero schematic, RGB
+LED detail, linked from the [port README](../../port/espressif/esp/README.md).
 A schematic establishes wiring, not silicon timing or LED protocol tolerances.
 
 ## Code map
@@ -67,7 +64,7 @@ Paths in this table are relative to `port/espressif/esp/src/hal/`.
 | `i2c.zig:I2C`, `drivers.zig:I2C_Device, I2C_DatagramDevice` | Reuse command builder, vectored transfers, repeated START and error translation; add two HP instances and S31 clock/register binding. |
 | `spi.zig:SPI`, `drivers.zig:SPI_Device` | Reuse transfer argument semantics and `DatagramDevice` adapter; add GPSPI2/3 binding and AXI DMA path. |
 | `ledc/esp32_c6.zig`, legacy `ledc.zig` | Reuse divider validation and duty/timer concepts; new S31 leaf selects group, powers channels/timers and commits updates. |
-| `rmt.zig:Item, encode_ws2812`, `rmt/esp32_c6.zig` | Reuse pulse packing, MSB-first GRB encoding and bounded waits; new S31 channel/event/RAM/clock binding. |
+| `rmt/items.zig:Item, encode_ws2812` (re-exported by `rmt.zig`), `rmt/esp32_c6.zig` | Reuse pulse packing, MSB-first GRB encoding and bounded waits; new S31 channel/event/RAM/clock binding. |
 | `timer.zig:Group`, `timer/esp32_c6.zig:read` | Reuse bounded snapshot protocol; S31 leaf adds timer 1 per group and its source/reset binding. |
 | `gdma.zig`, `gdma/esp32_s31.zig`, `gdma/s31.zig` | Reuse descriptor-building concepts and finite transfer semantics, not old channel address arithmetic or peripheral IDs; add explicit S31 bus and direction leases. |
 | `adc/esp32_c6.zig`, `adc.zig` | Reuse bounded one-shot API shape; S31 analog control, calibration and result decoding are separate. |
@@ -107,9 +104,11 @@ vtable signatures. Enabling S31 `hal.drivers` must not enable P4 adapters throug
    existing primary-guard policy. It requests work through the doorbell, with
    core 0 owning buffers. Pure constructors, encoders and arithmetic may run on
    either core. Hardware IRQs are routed only to core 0.
-3. One stationary caller-owned handle per claimed instance/channel. Core-0
-   critical sections serialize foreground and ISR state; they are not cross-core
-   locks. Use the [shared-register guard](esp-shared-registers.md) for shared
+3. One stationary caller-owned handle per claimed instance or channel. The
+   caller must serialize calls from different tasks on one handle or on
+   handles that share a group or channel. The ISR context rules still apply.
+   Core-0 critical sections serialize foreground and ISR state on that core.
+   Use the [shared-register guard](esp-shared-registers.md) for shared
    clock/reset, interrupt-enable and configuration words. Hold no section over
    a hardware wait, calibration loop, callback or bulk copy. Write exact W1C
    masks; never read-modify-write a clear register.
@@ -315,7 +314,7 @@ Hardware sources/semantics are those cited in the inventory and binding tables.
 | I2C | Active command sequence; command-end/FIFO progress, transaction-complete terminal, ACK/arbitration/timeout errors. Draining includes STOP/bus-idle proof. | init, configure, transaction, poll, stop, release, recover. A FIFO chunk is not transaction completion; repeated START stays active. Reset cannot imply a wedged external bus recovered (TRM §§26.4.6–26.4.15,26.7). |
 | SPI CPU/DMA | Active shift; transaction-done plus RX/TX DMA EOF/descriptor status; FIFO/descriptor errors stop. Draining waits for shift end **and both DMA directions**. | All except snapshot. Arm RX before starting shift, publish TX before triggering; in-place duplex requires a future reviewed bounce-buffer path (SPI:410–489; DMA-map:28–29,60–61). |
 | LEDC | Active PWM; initial static path enables no IRQ. Duty update handshake is polled as progress; stop establishes idle output. Fade extension would add duty-end terminal and require a separate active fade operation. | init, configure/duty, start, status, stop, release, recover. Duty/config changes while active return Busy; stop before reconfiguration. No live shared-timer retune (TRM §§30.4.3–30.4.5). |
-| RMT RAM/IRQ/DMA | Active TX/RX, done terminal, channel error failure. Initial IRQ mode masks threshold/loop events. DMA extension joins peripheral done with DMA ownership return; DMA EOF alone is not line idle. | All except snapshot; stop RX freezes length before publication; TX draining holds the pin low for the protocol reset policy before next start (TRM §§32.3–32.4; RMT:41–49,256,561). |
+| RMT RAM/IRQ/DMA | Active TX/RX, done terminal, channel error failure; RX full without END/ERR stays active and is reported failed only at reception end. Initial IRQ mode masks threshold/loop events. DMA extension joins peripheral done with DMA ownership return; DMA EOF alone is not line idle. | All except snapshot; stop RX freezes length before publication; TX draining holds the pin low for the protocol reset policy before next start (TRM §§32.3–32.4; RMT:41–49,256,561). |
 | TIMG | Active counter/alarm; alarm is progress for periodic mode or terminal for one-shot. Snapshot-valid is a bounded poll, not a public completion. | All families; count reads are non-destructive. Alarm target/reload changes require stopped state, no implicit shared-group reset (TRM §§7.4.2–7.4.4,7.6). |
 | GDMA | Active descriptor walk; done/OUT EOF are progress, successful RX EOF/TX total completion terminal as required by the selected LL; descriptor/FIFO/empty errors stop. Draining requires link idle and ownership return. | All except snapshot. Finite chains only; never relink a hardware-owned descriptor; independent IN/OUT sources (GDMA:27–38; `esp_hal_dma/esp32s31/gdma_periph.c:9–74`). |
 | ADC | Active calibration, one-shot or finite scan, mutually exclusive; SAR done progress during calibration/scan and terminal for one-shot; FIFO overflow error. Finite scan also needs LP DMA EOF. | init, configure, calibrate/read/start-scan, poll, stop, release, recover; calibration restores analog configuration on cancellation/failure. Threshold IRQs stay masked (TRM §§36.3–36.10; ADC:219–260). |
@@ -367,7 +366,7 @@ against SYSTIMER. No numeric rate is accepted just because a divider fits.
 | I2C SCL and timeout | Derive low/high/setup/hold/filter/stretch values from selected source; reject rates not expressible in S31 fields. Timeout bounds the entire repeated-START transaction. | TRM §§26.4.3–26.4.9; I2C:189–235. Host `s31_i2c_timing_boundaries`. |
 | SPI shift / DMA | Compute bits/rate plus CS setup/hold for requested transaction; outer deadline may be longer but not used as a physical completion timestamp. CPU chunk ≤64 bytes. | SPI:41–47; `esp_hal_gpspi/esp32s31/spi_periph.c:15–69`. Host `s31_spi_dividers_and_lengths`. |
 | LEDC | Frequency = source / divider / counter period; validate 20-bit resolution and fractional divider before programming, reject duty outside selected period. | TRM §§30.4.3–30.4.4; LEDC:36–37. Host `s31_ledc_period_duty_boundaries`. |
-| RMT | 15-bit pulse durations; full one-LED frame is 24 items plus reset/terminator, within one 48-word block. Initial mode needs no refill latency guarantee. | TRM §§32.3.2–32.3.4; Caps:300. Host `s31_rmt_pack_and_capacity`. |
+| RMT | 15-bit pulse durations; full one-LED frame is 24 items plus reset/terminator, within one 48-word block. Initial mode needs no refill latency guarantee. RX full is reported at idle END, not at fill; continuous input requires a caller stop/deadline. | TRM §§32.3.2–32.3.4; Caps:300. Host `s31_rmt_pack_and_capacity`. |
 | RMT refill extension | Worst IRQ latency + encoding + RAM writes must be less than the remaining half-buffer wire time at the fastest admitted symbol rate. If unmeasured, reject refill mode. | TRM §§32.3.3–32.4; design admission rule. Record measured margin before enabling this extension. |
 | TIMG | Counter width 54, prescaler width 16; validate reload/target and counter wrap with checked arithmetic; bounded snapshot. | TRM §§7.4.1–7.4.4. Host `s31_timg_wrap_and_snapshot_timeout`. |
 | GDMA | Check each bus's descriptor alignment/length/address encoding and total transfer length; never truncate pointer bits. Completion requires peripheral drain as well. | GDMA:57–63; bus-specific LLs cited above. Host `s31_dma_descriptor_boundaries_and_bus_routes`. |
@@ -509,14 +508,11 @@ flash-boot watchdog mode before returning. No timer driver is enabled here.
 
 The existing raw `Module` API remains limited to startup SYSTIMER/UART gates;
 new peripherals use leases. A lease's caller proves idle before `deinit`.
-The mixed-core caller trace was rechecked for step 1: `snapshot_secondary`,
-its protection/CLIC helpers, doorbell callback and startup probes retain
-their existing reachability. `check_peripheral_gates` is reached only from
-primary `main`, before secondary launch. The optional
-`-Ds31_peripheral_guard_fault=true` scenario adds one deliberate secondary
-call to `PeripheralLease.readback` using invalid storage. Its primary guard
-must fault and park before inspecting that storage; the controller observes
-the existing fault record. The caller fingerprint records this retrace.
+`check_peripheral_gates` runs only in primary `main`, before secondary launch.
+The optional `-Ds31_peripheral_guard_fault=true` scenario calls
+`PeripheralLease.readback` from the secondary core with invalid storage. Its
+primary guard must fault and park before inspecting that storage, and core 0 must
+observe the published `primary_handler_wrong_core` fault record.
 
 Register fields used by step 1 already exist in the vendor SVD, so it needs no
 new register patch. The existing AHB channel-number patch is retained.
@@ -526,8 +522,13 @@ new register patch. The existing AHB channel-number patch is retained.
 `gdma.Channel(.ahb, index, direction)` fixes the bus, channel and direction
 in its type; `claim` initializes stationary caller storage and optionally
 reserves a core-0 CLIC slot. The caller installs that type's `interrupt_handler`
-in the slot. A claimed slot must be disabled and have no matrix sources;
-teardown restores its priority and leaves it disabled and unmapped. Pure
+in the slot. TIMG, RMT and GDMA share the core-0 route admission check. A
+supplied slot of 0 or 6 returns `InvalidInterrupt`. A slot that is enabled
+or already has a matrix source, or a peripheral source already mapped to
+any slot, returns `Busy` before any peripheral or matrix change. A claim
+without a slot leaves the matrix alone. GDMA copy checks both directional
+routes before claiming either channel. Teardown restores the priority of
+a slot claimed by the driver and leaves it disabled and unmapped. Pure
 `source()` only encodes the directional interrupt identity.
 
 `gdma.Copy(.ahb, index)` owns both directional channels and one of the two
@@ -569,9 +570,8 @@ SRAM guards, both directional IRQ routes, latched EOF before stop,
 cancellation/recovery, restart and terminal uniqueness. The separate
 `-Ds31_dma_guard_fault=true` image deliberately calls `Channel.status` from
 core 1 with invalid storage. Its guard must fault before metadata access.
-The mixed-core trace was repeated: this is the only new secondary reachability;
-normal DMA checks remain primary-only, before secondary launch. Existing
-startup, doorbell, protection and CLIC secondary paths retain their contracts.
+That is the only DMA call from core 1. Normal DMA checks run in primary `main`,
+before secondary launch.
 
 ## AXI, LP AHB and attachments (step 3)
 
@@ -623,19 +623,223 @@ and changed-payload restart checks as HP AHB. Every bus also claims a sibling
 channel during a copy, checks wrong-bus rejection, and leases a valid trigger
 without starting a peripheral. Static storage retains any loan whose cleanup
 cannot prove idle. Failure is reported as `cleanup_retained`, never skipped.
-The secondary trace is unchanged from step 2: the added check instantiations
-run only in primary `main`; no new normal core-1 reachability is introduced.
+The checks run only in primary `main`.
+
+## TIMG (step 4)
+
+`hal.timer` on S31 is `timer.Group(.timg0)` / `Group(.timg1)`: stationary
+caller storage whose entries take a `Timer` selector (`.t0`, `.t1`). Each
+timer is claimed, configured, started, stopped, recovered and released on its
+own; a handle may own one or both timers of its group, and a static per-timer
+owner slot routes its IRQ. The pure contract (`timer/s31.zig`) holds the
+phase machine, divider encoding, checked tick/target arithmetic and the latch
+protocol. Duration conversion takes the XTAL source frequency and the
+configured divider and computes `floor(source_hz * us / (1_000_000 * divider))`.
+It rejects zero ticks and counts beyond 54 bits. `rate_hz` reports a rounded-down
+whole-Hz rate for display or diagnostics.
+
+| Entry | Admission | Hardware effect |
+| --- | --- | --- |
+| `claim(timer, ?interrupt)` | off only; ISR → `Busy`; supplied line and source must pass route admission | Leases the group gate (XTAL parent, no reset), saves and sets this timer's `T*_SRC_SEL` = 0 (XTAL) and `T*_CLK_EN` = 1, stops the counter and alarm, masks and acknowledges its event, divider 40, count 0, then publishes the route |
+| `configure(timer, .{ .divider, .initial })` | configure family | Divider written with `T_EN` = 0 then `T_DIVCNT_RST`; count up, no auto-reload; loads `initial`; clears the alarm |
+| `set_alarm(timer, ?Alarm)` | configure family | Writes target and reload; auto-reload only for `.periodic`, whose reload must lie below the target |
+| `start(timer)` | start family | Acknowledges a stale event, enables this timer's IRQ bit only with an alarm and a line, sets `T_EN` and `T_ALARM_EN` |
+| `read(timer, timeout_us, poll_limit)` | snapshot family; ISR → `Busy` | Writes `TxUPDATE` and waits for hardware to clear it within the SYSTIMER deadline and poll limit, else `SnapshotTimeout`; a failed clock sample returns `SystimerUnavailable` |
+| `status`, `poll` | run in every claimed phase | Reconcile the raw alarm bit; when draining or stopping, latch the frozen final count and publish |
+| `cancel`, `stop(timer, timeout_us, poll_limit)` | stop family; `stop` from ISR → `Busy` | Reconcile the latched alarm, then `T_EN` = 0, reconcile again, mask and acknowledge; stop drives status to ready or fails on the deadline |
+| `recover(timer)` | ready without unread result, or fault; `Failed` while the sibling timer is claimed | Exclusive lease reset, whose flash-boot watchdog disable runs before return (TIMG-group:35–75), then this timer's configuration and alarm are re-applied |
+| `deinit(timer)` | idempotent when unowned; ready without unread result | Stops and masks the timer, restores its IRQ line and priority, restores the saved source select and gate, releases the lease |
+| `timer0/1_interrupt_handler` | core 0 only; parks an unowned route | Records the raw alarm bit for its timer only |
+
+Events: the raw alarm bit is the only enabled event. W1C writes only that
+timer's bit; the shared `INT_ENA_TIMERS` and HP_SYS_CLKRST words change by
+read-modify-write under the core-0 mask, so the sibling timer and the
+watchdog bits are preserved. A periodic alarm is progress: the record path
+re-arms `T_ALARM_EN`, which hardware clears at each alarm (TRM §7.4.3), and
+auto-reload copies the reload value (TRM §7.4.4). With an interrupt line,
+the caller chooses a periodic interval well above the handler's run time
+so foreground code can run between interrupts. A one-shot alarm is
+terminal: the record path stops the counter (TRM §7.7.2) and enters draining;
+the next `status`/`poll` latches the frozen count as `Completion.count`. An
+alarm latched before stop froze the counter wins over cancellation, as for
+GDMA EOF. If the final latch does not complete within the service backstop,
+the timer faults and only exclusive recovery publishes, with `count = null`.
+
+Two refinements of the planning tables follow from the hardware. First,
+claim does not reset the group: the group reset re-arms the flash-boot
+watchdog and clears the sibling timer, so only `recover` resets, and only
+when this handle's lease is the group's only lease. Second, the periodic
+`alarms` count is a lower bound: two alarms between records are one record.
+Alarm targets are absolute counter values; a target already passed fires at
+once (TRM Table 7.4-1). `target_after` rejects a non-wrapping distance
+greater than 2^53 ticks with `InvalidAlarm` because it would also fire at
+once. Periodic alarms require the target to be 1 through 2^53 ticks above
+reload (TRM Table 7.4-1, scenarios 1–3). The RTOS tick and all deadlines stay
+on SYSTIMER.
+For both TIMG and RMT, `stop` propagates `SystimerUnavailable` if it cannot
+sample the clock. The first sample precedes cancellation. After cancellation,
+`status` and `poll` can still drain the stopped operation.
+
+The no-wire `timg_all` check runs once per group with all four IRQ lines
+installed in the core-0 table: off-handle admission, double claim, both
+timers free-running against SYSTIMER over 5 ms (1 MHz within 1% plus read
+skew), `Busy` for start/alarm/configure while active, frozen count after
+stop, one-shot IRQ alarm and periodic reload alarms on each timer while its
+sibling stays active, snapshot timeout, refused shared reset, and exclusive
+reset with the watchdog word checked afterwards. The snapshot-timeout case
+gates `T0_CLK_EN` from the test so `TxUPDATE` cannot complete; that the
+latch stalls with its counter clock gated is a hypothesis this check tests on
+the board. Claim must leave `WDTCONFIG0` unchanged. The checks run only in
+primary `main` before secondary launch.
+
+## RMT (step 5)
+
+`hal.rmt` on S31 is `rmt.Group` plus `rmt.Tx` and `rmt.Rx`: stationary
+caller storage. The group owns the clock lease, RAM power and the one shared
+`RMT` interrupt line; each channel handle claims one TX channel (0–3) or one
+logical RX channel (0–3, RAM block and registers 4–7) of an initialized group
+and carries its own generation. Static owner slots route the shared IRQ to
+every claimed channel. The pure contract (`rmt/s31.zig`) holds event bits,
+the RAM binding, the RX writer-offset arithmetic, WS2812 frame packing and
+decoding, and the channel machine; `rmt/items.zig` holds the shared `Item`
+and `encode_ws2812`, re-exported unchanged for C3/C6/H2.
+
+| Entry | Admission | Hardware effect |
+| --- | --- | --- |
+| `Group.init(?interrupt)` | off only; ISR → `Busy`; supplied line and source must pass route admission | Leases `.rmt` (XTAL parent) and resets the group, which needs the only lease (RMT:80–92; `rmt_common.c:44-45`); saves and sets `RMT_CTRL0` source XTAL, integral 1, numerator 0, denominator 1 (`rmt_common.c:212`); RAM powered by the PMU, shut down only in low-power stages; NONFIFO access; all events masked and cleared; no TX sync group (`rmt_hal.c:11-21`); then publishes the route |
+| `Group.rate_hz`, `status`, `interrupts_seen` | any; `status` reports off/ready | Reads only |
+| `Group.recover()` | `Busy` while any channel is claimed | Exclusive lease reset, then the init register setup again |
+| `Group.deinit()` | idempotent when unowned; `Busy` while any channel is claimed | Masks and clears every event, restores the IRQ line, the saved RAM power word and clock fields, releases the lease |
+| `Group.interrupt_handler` | core 0 only; parks the route with no owner, without RMT MMIO | Records done/error for claimed channels with an enabled pending event; masks and acknowledges events nobody owns |
+| `Tx/Rx.claim(group, channel, config)` | off only; `Unavailable` without an initialized group; `Busy` for a claimed channel; RX idle threshold 0 → `InvalidConfig` | Stops the channel, resets its divider counter and RAM pointers, masks and clears its events (`rmt_hal.c:31-47`); one block, no wrap, loop or carrier (`CARRIER_EN` resets to 1); TX idle output enabled at the configured level |
+| `configure(config)` | configure family | Re-applies the channel configuration with `CONF_UPDATE` (TRM §32.3.6) |
+| `Tx.start(codes)` | start family; codes must hold a zero duration within one block | Resets RAM pointers, copies the codes up to the terminator, clears and (with a line) enables done/error, then `CONF_UPDATE` and `TX_START` (RMT:269–274) |
+| `Rx.start(buffer)` | start family; `buffer` of at least one block | Zeroes the block as APB owner, resets pointers, returns the block to the receiver, clears and enables done/error, `RX_EN` with `CONF_UPDATE` |
+| `status`, `poll` | every claimed phase | Record done/error; when draining or stopping, check channel idle once. After idle, reconcile late events, then for RX read the frozen writer offset, copy as APB owner and publish |
+| `cancel`, `stop(timeout_us, poll_limit)` | stop family; `stop` from ISR → `Busy` | Record latched events, then `TX_STOP` or `RX_EN` = 0 with `CONF_UPDATE`, record again; stop drives status to ready or fails on the deadline |
+| `recover()` | ready without unread result, or fault | Requires an idle FSM before resetting channel pointers and reapplying configuration; siblings and the group are untouched |
+| `deinit()` | idempotent when unowned; ready without unread result | Stops the channel, masks and clears its events, releases the route |
+
+Events: done and error are the only enabled events; threshold and loop events
+stay masked and are cleared at start. Bits are TX done 0–3, TX error 4–7, RX
+done 16–19, RX error 20–23 (RMT:41–48), asserted against the generated
+`INT_RAW` layout at compile time. W1C writes only the recorded bits; the
+shared `INT_ENA` and `RMT_CTRL0` words change by read-modify-write under the
+core-0 mask. Done is terminal; the channel error is failure and wins over
+done and stop; done latched before stop froze the channel wins over stop. The
+record path requests stop when the generation ends. Both RX disable and
+TX stop cross the configuration update in TRM §32.3.6 and Table 32.3-1
+(IDF `rmt_ll.h:283-288,575-580`). The write-trigger `CONF_UPDATE` has no
+completion readback. The HAL checks `CHnSTATUS.STATE` for zero, the reset
+state in TRM registers 32.9–32.10 and the value that the board reports at RX END.
+TRM §§32.3.4.1 and 32.3.5.1 describe the return to idle. TX uses the same
+gate because its stop takes effect after the synchronized update.
+
+While the FSM is nonzero, RX retains RAM ownership and the operation stays
+in its draining or stopping phase. Each service call takes one idle sample
+under the mask. The existing stop deadline and poll limit bound retries
+outside the mask, with exhaustion retaining ownership in fault. Once idle,
+service reconciles late events before reading the frozen `MEM_WADDR_EX`
+(writer offset = `MEM_WADDR_EX` − 48 × (4 + m), RMT:654–656) and copying RX
+RAM as APB owner. This follows IDF's RX END path, which disables RX before
+reading the writer offset and takes APB ownership for the copy
+(`rmt_rx.c:588-604,651-656`). The HAL then publishes `Completion.items`.
+A writer offset outside the block faults the channel.
+
+On S31 revision v0.0 in RAM mode, a full RX block stops writes but raises no ERR,
+although TRM §32.3.5.1 says that it does. While RX stays enabled, the natural END
+arrives with `CHnSTATUS.MEM_FULL` (bit 26) once the input passes the idle
+threshold. IDF is no evidence here, because its RX error check is compiled out on
+this chip (`rmt_rx.c:659-670`).
+
+| Event | Active RX | Draining/stopping | Ready | Clear |
+| --- | --- | --- | --- | --- |
+| RAM fills without terminal | Remain active; writes cease; no completion | Stop alone reports stopped unless END/ERR latched | No generation | No synthetic interrupt |
+| END with `MEM_FULL` | Failed with frozen full count | Reconcile failed before stop result | Retain terminal | Capture status before W1C |
+
+`MEM_FULL` counts only for RX and only together with a terminal interrupt, on all
+four RX channels. The channel captures status before acknowledging or quiescing,
+in the ISR, poll and cancel paths, and cancel also reconciles events that latch
+while it quiesces. Continuous input has no finite completion bound, so the caller
+bounds such a receive with `stop`. ERR fails, also together with END. END with neither ERR nor `MEM_FULL` is done.
+(`rmt_reg.h:1149-1196`, `rmt_ll.h:41-48`.)
+
+`diagnostics()` consumes nothing. `latched = true` marks registers captured while
+recording END or ERR, before acknowledging the interrupt; otherwise the values are a
+live snapshot. The capture and the consumed completion stay readable while the handle
+is claimed, until its next successful start or `deinit`. The board report prints the
+outcome, the item count (null for a writer offset outside the block), `INT_RAW`, the
+RX channel status, `latched`, and `tx_active`, which is set while TX was started
+without a successful stop.
+
+Rules:
+
+- The group carries no generation, so it has init, status, recover and
+  deinit but no configure, poll or stop; its clock is fixed at XTAL / 1 and
+  each channel divides it (`DIV_CNT`, 0 = 256; TRM §32.3.3).
+- TX draining: the protocol reset policy is part of the frame.
+  `pack_ws2812` writes the GRB bits, one low code of `reset_low_ticks` split
+  across both halves, then the terminator, after checking capacity; TX done
+  therefore arrives after the reset low, and `IDLE_OUT_EN` holds the pin at
+  the idle level until the next start. Draining is the done-to-publish step.
+- RX copies the counted codes plus the word at the writer position, at most the
+  48 words of the block; the start sequence zeroed the block, so that word is either a final partial
+  code or an end marker. Decoding stops at the first zero duration and
+  rejects a high pulse that falls in both WS2812 timing windows.
+- Group deinit restores the RAM power word found at init instead of forcing
+  low power as `rmt_hal.c:24-28` does. The S31 LL never sets
+  `SYS_CONF.CLK_EN` (the C6 binding does); this driver follows the S31 LL,
+  which `rmt_led_loopback` tests on the board.
+- The check provokes RX RAM full (the overflow rule above), but not the TX
+  error: start rejects an unterminated block, the TX error's documented
+  cause (TRM §32.4).
+
+The `rmt_led_loopback` check routes TX0 (output 246) to GPIO60 with the pad
+input enabled and RX0 (input 246) from the same pad, with the RMT IRQ on a
+core-0 line. It sends red, green and blue at about an eighth of full
+brightness with 0.5 s holds: the first frame with CPU interrupts disabled
+(polled delivery), the others by IRQ. Every frame's RX pulses must decode to
+the GRB bytes sent, each duration within 4 ticks (100 ns) and every level
+correct. It then checks `Busy` while active, a TX stop inside a long reset
+low (`stopped`): a bounded RX completion wait and decoding all 24 bits
+establish that the data ended and the pad stayed low for the RX idle
+threshold (TRM v0.2 §32.3.5.1). Cancellation reconciles any natural TX
+completion; the report's `stop_window` distinguishes `reset_low` from
+`completed` (a missed window fails). It also checks an RX stop with no
+edges (`stopped`, no codes), the RX
+RAM-full failure from hardware repetition of a 40-code frame, channel
+recovery, a final verified off frame, `Busy` for group recover/deinit while
+channels are claimed, release, and that GPIO60's IO MUX, output select,
+output enable and input 246 select read back as saved. It proves MCU-side
+pulses only, not light, Q1's 5 V waveform or LED timing margins; red, green,
+blue and off are for a human observer. The check runs only in primary
+`main` before secondary launch.
+
+Both TIMG and RMT qualification waits have a 10,000,000-poll backstop in
+addition to their SYSTIMER deadline, including the color holds and reset
+observation. A frozen counter therefore fails the check and reaches cleanup.
+The RAM-full check requires a failed 48-item terminal and captured MEM_FULL;
+continuous TX (`rmt_ll.h:322-325`) keeps repetitions inside the RX idle window without
+software submissions between them. TX repeats for 2 ms, which fills the block within
+two frames, then stops within 10 ms or 100,000 polls so that the line idles. The stop
+is attempted even when that wait fails. After the check has consumed TX's
+`stopped` completion, it polls RX for up to 10 ms for the failed terminal, which may
+already be latched. The 300 us reset low stays below the RX idle threshold used for
+this step, 32,767 ticks at 40 MHz or 819.175 us
+(`rmt_ll.h:523-535,602-604`, `rmt_rx.c:395`), and its final 150 us half exceeds the 10 APB clock periods plus 19 RMT
+source-clock periods that TRM equation (32.3) requires in continuous TX
+(§32.3.4.4). The check restores single-shot TX on every exit once it has changed
+it. After the expected failure it recovers the RX channel and then restores the normal RX
+idle threshold of 2,000 ticks (50 us). Driver snapshot and stop waits retain their
+caller poll budgets;
+TIMG final-count service also has bounded latch polls and attempts.
 
 ## Evidence
 
-Steps 1–3 provide host tests for leases, descriptors, all event/phase classes,
-paired recovery, deadline bounds and attachment routing. `peripheral_gates`
-and `gdma_ahb_m2m`, `gdma_axi_m2m`, `gdma_lp_m2m` are implemented firmware
-checks. Their hardware execution remains with the controller.
-
-No phase-4 hardware behavior is claimed validated by this document. Firmware
-built by later PRs is **built only** until the controller runs it on the
-**Waveshare ESP32-S31-Zero**. Planned `selftest_s31` checks below are additive;
+Host tests cover state transitions, arithmetic and register words. The
+`selftest_s31` checks below, planned ones included, target the **Waveshare
+ESP32-S31-Zero**; the PR that adds a check states its board evidence. The checks
+are additive;
 each records a bounded result and restores pins/routes/leases, including after
 failure. Leave the existing phase-1/2/3 checks intact. A test cannot pass because
 it timed out or because an unsupported case was silently skipped.
@@ -655,7 +859,7 @@ flash/PSRAM and other board-connected nets by the Waveshare schematic page 1.
 | `gdma_ahb/axi/lp_m2m` | SRAM patterns/guards, multiple descriptors, IN/OUT IRQ routing, cancellation/restart and no stale completion per bus | PSRAM/cache coherency, peak bus bandwidth, external peripheral handshakes |
 | `timg_all` | Four independent counters versus SYSTIMER, reload/one-shot alarms, IRQ acknowledgement, snapshot timeout, sibling/watchdog policy | Absolute crystal accuracy and worst ISR latency under untested workloads |
 | `rmt_led_loopback` | Route TX0 to GPIO60, RX0 from same pad; validate finite item durations/levels and done/error delivery. Red/green/blue/off sequence is observable by a human. | Automated proof of LED color/light, Q1 rise times or 5 V signal integrity; optical sensor/scope required |
-| `i2c_no_peer` | SCL/SDA routing/readback, idle pull state, missing-slave NACK and stuck-line timeout/recovery using a test-owned driven pad; no accidental success | Successful addressed transaction, repeated START against a real slave, clock stretching/arbitration with another device. No I2C slave implementation is smuggled into this PR for a test. |
+| `i2c_no_peer` | SCL/SDA routing/readback, idle pull state, missing-slave NACK and stuck-line timeout/recovery using a test-owned driven pad; no accidental success | Successful addressed transaction, repeated START against a real slave, clock stretching/arbitration with another device. The check uses no I2C slave. |
 | `spi_fifo_loopback`, `spi_dma_loopback` | MOSI output and MISO input on same unused pad, TX/RX pattern, all modes at conservative rates, lengths across FIFO/descriptor boundaries, both instances | External device CS/setup/hold behavior, high-speed pad timing, electrical multi-line operation |
 | `ledc_edges` | Route each group's PWM to a test pad, PCNT/RMT observes edge count/high-low duration; duty endpoints, stop and group isolation | LED load response, analog output quality, unimplemented fades |
 | `adc_internal_reference` | Select internal reference (`ADC:84,192–215`), run the internal raw-calibration polarity/bit-mask sequence with done deadlines, histogram counts and deterministic host-checked weight folding. IDF documents this as internal calibration, not user-channel conversion (`esp_hal_ana_conv/adc_hal_sw_weight.c:109–150`; target configs `esp_hal_ana_conv/esp32s31/adc_periph.c:24–47`). Restore normal mode on failure. | An absolute measurement of the internal reference voltage or calibrated external input accuracy. A selectable reference is not itself an exposed ADC measurement channel. External known voltage/differential source is required. |
@@ -679,3 +883,89 @@ are not substituted for board evidence.
 - Resolve ADC public single-ended versus differential channel naming against the analog chapter when published; preserve IDF pin mapping and explicit raw/weighted types meanwhile.
 - Quantify internal ADC calibration acceptance ranges on revision v0.0; initial tests prove sequencing, sample completeness and cleanup, not an unspecified voltage tolerance.
 - PSRAM/TCM DMA access, cache maintenance, FD CAN frames, LP-core ownership, ETM automation and sleep retention require separate designs before implementation.
+
+### Recovery reservations and failure admission
+
+Every lease-reset recovery checks non-mutating reset admission under the
+same core-0 critical section as fault publication and reset. An unavailable
+lease or shared gate returns before fault publication, preserving the prior
+driver state. After admission, fault is published before the first hardware
+change; the reset repeats its admission check while that mask remains held.
+TIMG reuses an already validated divider, so divider conversion after reset
+cannot fail for the accepted configuration.
+
+TIMG recovery faults the selected timer before group reset; its existing
+ownership remains held on failure.
+RMT group recovery retains a fault flag on reset failure; group status
+reports fault and channel claims return Failed until successful recovery
+or group teardown. Reset admission still requires no claimed channels.
+These reset paths contain fixed register operations and idle snapshots,
+with no hardware wait under the mask.
+
+The SYSTIMER snapshot helper itself polls hardware, so a deadline sample
+and budget creation run outside the mask. The no-wait rule includes
+polling helpers called by a masked scope, not just loops written directly
+in it.
+
+### TIMG and RMT lifecycle context amendment
+
+TIMG `claim`, `configure`, `set_alarm`, `start`, `read`, `status`, `poll`,
+`cancel`, `stop`, `recover` and `deinit` are foreground-only. RMT channel
+`claim`, `configure`, TX/RX `start`, `status`, `poll`, `cancel`, `stop`,
+`recover` and `deinit` are foreground-only. Each returns `Busy` from a
+core-0 ISR immediately after the primary guard, before inspecting storage.
+This restriction precedes the phase admission tables above.
+
+This serializes TIMG UPDATE latches and final-count publication with all
+lifecycle entries, including terminal consumption and restart. It also
+keeps TIMG reads and both drivers' stop deadlines attached to the generation
+that admitted them. Interrupt handlers may still record bounded events
+under the mask; they cannot consume a terminal or start a new generation.
+No hardware wait is moved under the mask.
+
+TIMG `rate_hz`, `ticks_from_us`, `interrupts_seen` and pure `source` are ISR-callable.
+The first three validate ownership under the mask. RMT channel `diagnostics`; group `rate_hz`, `status`, `interrupts_seen`, `recover`, `deinit` remain
+ISR-callable under their existing masks and phase admission (group reset
+and teardown require no claimed channel). Group `init` remains foreground
+only. Internal handlers remain ISR-only dispatch.
+
+Deadline reconciliation samples the clock after servicing hardware, before
+accepting completion or ready; expiry wins even when a later observation
+shows completion. TIMG snapshot completion and the self-test's completion
+helpers follow this rule.
+
+### RMT RAM transfers
+
+Start validates the arguments before entering the mask. Under the first
+mask it checks ownership and reserves the generation, with failed admission
+leaving state and registers untouched. The FSM is idle and the channel's
+events are disabled. TX resets its RAM pointers and RX takes APB ownership
+before leaving the mask. After the foreground fills TX RAM or zeroes RX
+RAM, a second mask covers returning RX ownership, clearing stale events,
+arming delivery and starting the FSM.
+
+RX service proves idle, reconciles events and takes APB ownership under the
+first mask. It stays in draining or stopping during the copy. Under the
+second mask it returns RAM ownership, reconciles any remaining events and
+publishes the terminal result. GDMA likewise fills and scans descriptors
+in foreground outside the mask. TIMG operates on scalar register values.
+
+| Core-0 ISR entry | During TX fill, RX clear or RX copy |
+| --- | --- |
+| RMT interrupt handler | Dispatches using enabled pending bits. The transferring channel's events are disabled from ready through start preparation or from quiesce through publication. Other channels' events are recorded normally. |
+| Channel status | Returns `Busy` before attempting service. |
+| Channel poll | Returns `Busy` before attempting service or consuming a result. |
+| Channel cancel | Returns `Busy` before recording events or requesting stop. |
+| Channel stop | Returns `Busy` before reading the clock or requesting stop. |
+| Channel diagnostics | Takes a masked snapshot of register and diagnostic fields only. It may observe the intermediate hardware state and cannot see a new completion before publication. |
+| Group rate, status and interrupt count | Read group metadata only. |
+| Group recover and deinit | Return `Busy` because the channel remains claimed. |
+
+The caller serializes foreground calls across the group throughout each
+transfer. Channel claim, configure, start, recover and deinit, and group
+init, also reject ISR entry.
+
+### Cancellation reconciliation
+
+TIMG cancel suppresses periodic alarm rearming during both snapshots;
+latched alarms still count. RMT reconciliation never schedules another payload.

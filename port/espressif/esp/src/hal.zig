@@ -58,7 +58,7 @@ pub const rng = if (is_p4) clic_unported("rng") else if (is_s31) struct {
     pub const sar_entropy_ready = rng_impl.sar_entropy_ready;
     pub const random_u32_checked = rng_impl.random_u32_checked;
 };
-pub const rmt = if (compatibility.has_clic) clic_unported("rmt") else @import("hal/rmt.zig");
+pub const rmt = if (compatibility.chip == .esp32_s31) @import("hal/rmt/esp32_s31.zig") else if (compatibility.has_clic) clic_unported("rmt") else @import("hal/rmt.zig");
 pub const rom = if (compatibility.has_clic) clic_unported("rom") else @import("hal/rom.zig");
 pub const rtos = if (compatibility.chip == .esp32_p4) clic_unported("rtos") else @import("hal/rtos.zig");
 pub const spi = if (compatibility.has_clic) clic_unported("spi") else @import("hal/spi.zig");
@@ -68,7 +68,7 @@ pub const system = switch (compatibility.chip) {
     else => @import("hal/system.zig"),
 };
 pub const systimer = @import("hal/systimer.zig");
-pub const timer = if (compatibility.has_clic) clic_unported("timer") else @import("hal/timer.zig");
+pub const timer = if (compatibility.chip == .esp32_s31) @import("hal/timer/esp32_s31.zig") else if (compatibility.has_clic) clic_unported("timer") else @import("hal/timer.zig");
 pub const wdt = if (compatibility.has_clic) struct {
     pub const disable_at_boot = @import("hal/wdt.zig").disable_at_boot;
 } else if (lp_companion_enabled) @import("hal/wdt.zig").CompanionApi else @import("hal/wdt.zig");
