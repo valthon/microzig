@@ -2,12 +2,28 @@
 //! (docs/design/esp-openthread.md proposal 16, "The host test").
 const std = @import("std");
 const Interface = @import("drivers").base.IEEE802154_Radio;
+const requirements = @import("openthread_radio_requirements");
 const core = @import("portable_core.zig");
 const host = @import("portable_host_radio.zig");
 const HostRadio = host.HostRadio;
 
 const expect = std.testing.expect;
 const expect_equal = std.testing.expectEqual;
+
+test "the driver declares what the OpenThread adapter requires" {
+    var radio: HostRadio = undefined;
+    try radio.init(host.qualified_cpu_hz);
+    if (requirements.missing(radio.interface())) |name| {
+        if (!core.enhanced) return;
+        std.debug.print("the driver lacks {s}\n", .{name});
+        return error.Unsupported;
+    }
+    try expect(core.enhanced);
+    // At any other CPU clock the driver offers no timed operations.
+    try radio.init(host.qualified_cpu_hz / 2);
+    try std.testing.expectError(error.Unsupported, requirements.check(radio.interface()));
+    try expect(radio.interface().capabilities().receive_after_transmit);
+}
 
 fn translate(request: *const Interface.TxRequest) !core.Tx {
     var radio: HostRadio = undefined;

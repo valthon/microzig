@@ -23,7 +23,7 @@ class SelectPorts(unittest.TestCase):
         self.assertSelects("examples/wch/ch32v/src/usb_cdc.zig", ["raspberrypi/rp2xxx", "wch/ch32v"])
 
     def test_a_module_selects_the_ports_that_use_it(self):
-        self.assertSelects("modules/openthread/build.zig", ["nordic/nrf5x"])
+        self.assertSelects("modules/openthread/build.zig", ["espressif/esp", "nordic/nrf5x"])
         self.assertSelects("modules/zigbee/src/root.zig", ["espressif/esp"])
         self.assertSelects("modules/freertos/build.zig", ["raspberrypi/rp2xxx"])
 

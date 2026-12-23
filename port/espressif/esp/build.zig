@@ -1227,7 +1227,19 @@ pub fn build(b: *std.Build) void {
         .{ .name = "portable-h2-enhanced", .is_h2 = true, .coex = false, .enhanced = true, .fault_record = true, .filters = &.{} },
         .{ .name = "portable-h2-entropy-only", .is_h2 = true, .coex = false, .entropy = true, .filters = &.{} },
     };
-    for (portable_configs) |config| {
+    // Zig configures package graphs before selecting steps. A child build
+    // resolves OpenThread only when the host tests run.
+    const test_openthread = b.option(bool, "test-openthread", "Configure the host tests that depend on OpenThread") orelse false;
+    const openthread_step = if (test_openthread) b.step("test-openthread", "Run the OpenThread adapter over the 802.15.4 driver") else null;
+    if (!test_openthread and b.pkg_hash.len == 0) {
+        const openthread = b.addSystemCommand(&.{
+            b.graph.zig_exe,                                "build", "test-openthread", "-Dtest-openthread=true",
+            b.fmt("-Doptimize={s}", .{@tagName(optimize)}),
+        });
+        openthread.setCwd(b.path(""));
+        test_step.dependOn(&openthread.step);
+    }
+    for (portable_configs, 0..) |config, i| {
         const options = b.addOptions();
         options.addOption(bool, "is_h2", config.is_h2);
         options.addOption(bool, "coex", config.coex);
@@ -1244,10 +1256,43 @@ pub fn build(b: *std.Build) void {
             .filters = config.filters,
         });
         portable_tests.root_module.addOptions("portable-host-options", options);
-        portable_tests.root_module.addImport("drivers", b.createModule(.{
-            .root_source_file = b.path("../../../drivers/src/root.zig"),
-        }));
+        const drivers = b.createModule(.{ .root_source_file = b.path("../../../drivers/src/root.zig") });
+        const host_microzig = b.createModule(.{
+            .root_source_file = b.path("../../../modules/openthread/test/microzig.zig"),
+            .imports = &.{.{ .name = "drivers", .module = drivers }},
+        });
+        portable_tests.root_module.addImport("drivers", drivers);
+        portable_tests.root_module.addAnonymousImport("openthread_radio_requirements", .{
+            .root_source_file = b.path("../../../modules/openthread/src/radio_requirements.zig"),
+            .imports = &.{.{ .name = "microzig", .module = host_microzig }},
+        });
         test_step.dependOn(&b.addRunArtifact(portable_tests).step);
+
+        if (config.enhanced) if (openthread_step) |step| {
+            const openthread = b.dependencyLazy("openthread", .{
+                .target = target,
+                .optimize = optimize,
+                .test_profile = @as(u8, @intCast(i + 1)),
+            }) catch continue;
+            const adapter = openthread.module("radio_adapter");
+            adapter.addImport("microzig", host_microzig);
+            const adapter_tests = b.addTest(.{
+                .name = b.fmt("{s}-openthread", .{config.name}),
+                .root_module = b.createModule(.{
+                    .root_source_file = b.path("src/hal/radio/ieee802154_openthread_tests.zig"),
+                    .target = target,
+                    .optimize = optimize,
+                    .imports = &.{
+                        .{ .name = "drivers", .module = drivers },
+                        .{ .name = "openthread_radio", .module = adapter },
+                    },
+                }),
+                // The driver's own tests run in the artifact above.
+                .filters = &.{"ieee802154_openthread_tests."},
+            });
+            adapter_tests.root_module.addOptions("portable-host-options", options);
+            step.dependOn(&b.addRunArtifact(adapter_tests).step);
+        };
     }
 
     const h2_ble_import_checker = b.createModule(.{

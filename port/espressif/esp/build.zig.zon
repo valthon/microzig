@@ -5,6 +5,7 @@
     .dependencies = .{
         .drivers = .{ .path = "../../../drivers" },
         .link = .{ .path = "../../../modules/network/link" },
+        .openthread = .{ .path = "../../../modules/openthread", .lazy = true },
         .@"microzig/build-internals" = .{ .path = "../../../build-internals" },
         .@"microzig/modules/riscv32-common" = .{ .path = "../../../modules/riscv32-common" },
         .@"microzig/modules/rtt" = .{ .path = "../../../modules/rtt" },
