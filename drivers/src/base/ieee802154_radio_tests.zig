@@ -17,6 +17,7 @@ const Fake = struct {
     events_on_busy: []const Radio.Event = &.{},
     channel: u8 = 0,
     short_address: u16 = 0,
+    lateness_us: u16 = 0,
     rx_bytes: [Radio.max_frame_len]u8 = undefined,
     tx_bytes: [Radio.max_frame_len]u8 = undefined,
     tx_len: usize = 0,
@@ -306,6 +307,21 @@ test "missing optional entries return Unsupported, including void hooks" {
     const no_scan: Radio = .{ .ptr = &fake, .vtable = &vtable };
     try std.testing.expectError(error.Unsupported, no_scan.energy_scan(25, 128));
     try std.testing.expectError(error.Unsupported, no_scan.cca());
+}
+
+test "a timed launch's lateness bound is Unsupported without the slot and forwarded with it" {
+    var fake: Fake = .{};
+    try std.testing.expectError(error.Unsupported, fake.radio().tx_at_lateness_us());
+    const Bound = struct {
+        fn lateness(ptr: *anyopaque) u16 {
+            return Fake.get(ptr).lateness_us;
+        }
+    };
+    var vtable = Fake.vtable;
+    vtable.tx_at_lateness_us = Bound.lateness;
+    fake.lateness_us = 3;
+    const timed: Radio = .{ .ptr = &fake, .vtable = &vtable };
+    try std.testing.expectEqual(@as(u16, 3), try timed.tx_at_lateness_us());
 }
 
 test "blocking wrappers consume completions and forward or drop interleaved events" {

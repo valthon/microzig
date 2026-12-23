@@ -73,7 +73,86 @@ Nordic's driver does on this chip. A BLE image goes through MPSL, which owns ECB
 
 `HAL_Options.ieee802154_enhanced`, off by default, adds all of this at comptime. With it off the
 capability bits are false and the new vtable slots are null. An image without the radio is unchanged
-byte for byte. One with it changes only by the wider interface structs.
+byte for byte. One with it changes by the wider interface structs, and where its driver changes code
+that it also uses with the option off.
+
+### 6. A timed launch may be late by a bound its driver declares
+
+The launch of a timed TX, the command that starts the radio, is never early. It may be late by at most
+`tx_at_lateness_us`, which each driver with `transmit_timing` declares: the ceiling, in whole
+microseconds, of the worst real lateness of the launch behind its tick. A driver places its launch by
+a fixed launch-to-SFD time that it measures. The SFD carries the launch's lateness and the error of
+that time, and the error is in `ClockAccuracy.uncertainty_10us`, not in the bound. Zero means on the
+tick. The nRF52840 launches from a TIMER3 compare through PPI, in hardware, and declares zero: the
+PPI delay, at most 62.5 ns, falls inside the measured TXEN-to-SFD time and its error (table 5,
+"TXEN to end of SFD on air" and "Launch lateness reported"). The ESP32-C6 and H2 MAC can launch
+only from a TIMER0 or TIMER1 overflow, which count a delay from their start, not the radio clock.
+Software starts TIMER0 after one read of the radio clock, so the launch can follow the tick by the
+span from that read to the start write. The skew check accepts a launch when a second clock read after
+that write is at most the start skew `S` past the first, compared in the clock's own ticks. The first
+read is floored to whole microseconds, as the delay is, so the difference bounds the start write's
+lateness from above with nothing left out. One more microsecond covers TIMER0's one-count resolution,
+and the ESP declares `timed_launch_skew_us + 1`, 10 µs
+([esp-openthread.md](esp-openthread.md) proposal 6). The launch offset, a hardware measurement, places
+the SFD, and a check at a receiver corrects it if it finds an early or late SFD. A launch the driver
+finds past its bound is stopped, never reported as on time.
+
+The bound is a vtable query, like `receive_sensitivity` and `clock_accuracy`, because it differs
+per driver and a stack reads it through runtime dispatch. `Capabilities` holds only flags, and an
+interface constant cannot differ per driver. The query is optional, as `clock_accuracy` is, and is
+present exactly when `transmit_timing` is reported. A stack that needs it lists it among its
+required calls, so a driver that omits it fails at `init` and is never assumed to be on time.
+
+The bound is kept apart from `ClockAccuracy.uncertainty_10us`, which stays the SFD error a driver
+measures, so each value has one source. The stack that reports CSL uncertainty adds the two, as a
+conservative choice: an OpenThread v2026.12.0 child does not need it. The parent sends its
+`otPlatRadioGetCslUncertainty` to the child in the CSL Clock Accuracy TLV (`mle.cpp`,
+`AppendCslClockAccuracyTlv`, from `SendParentResponse` and `SendChildUpdateResponseToChild` in
+`mle_ftd.cpp`). The child's `DetermineWindow` (`sub_mac_csl_receiver.cpp`) widens each side of its
+window by the parent's uncertainty plus its own, then opens `kMinReceiveOnAhead` before the sample
+and stays `kMinReceiveOnAfter` after it. `config/mac.h` sets these to 6 × 32 = 192 µs and
+`OPENTHREAD_CONFIG_MIN_RECEIVE_ON_AFTER`, (127 + 6 + 39) × 32 = 5504 µs "after the MHR start". A
+launch is never early, so its lateness lands on the late side, which that margin already pads: the
+ESP's 10 µs cannot reach the late edge of an OpenThread child's window.
+
+The bound is added for receivers that do not pad that side: an OpenThread platform that tunes
+`OPENTHREAD_CONFIG_MIN_RECEIVE_ON_AFTER` down, as `config/mac.h` encourages "for energy efficiency
+purposes", and CSL receivers on other stacks. The uncertainty is the one fixed timing error this
+device advertises to its CSL peers, so the bound goes where they can see it. `radio.h` defines the
+value on the receive side, "the fixed uncertainty (i.e. random jitter) of the arrival time of CSL
+transmissions received by this device", the "worst case constant positive or negative deviation of
+the actual arrival time of a transmission from the transmission time calculated relative to the
+local radio clock", by which the CSL sample "must be extended by twice this deviation". Adding the
+bound makes the advertised value cover this device's own transmit lateness as well.
+
+Any nonzero bound departs from a Thread SHALL. Thread 1.4 §3.2.6.3.4, as OpenThread quotes it
+(`csl_tx_scheduler.cpp`, `DetermineNextCslWindow`), says "The CSL Transmitter SHALL start
+transmitting the first symbol of the preamble of the frame to transmit at the preamble time T_pa";
+only the receiver's side is a SHOULD ("SHOULD stay ready to receive until after the time specified
+in CSL Phase"). `radio.h` gives `mTxDelay` no tolerance either: `mTxDelayBaseTime + mTxDelay`
+"SHALL point to the point in time when the end of the SFD will be present at the local antenna".
+The nRF52840 meets both within its measured error. The ESP's bound, 10 µs, is under two thirds of the
+16 µs symbol.
+The departure is accepted because the ESP MAC has no radio-clock compare that starts a
+transmission, only the TIMER0 and TIMER1 overflows; because the receiver's SHOULD margin and the
+advertised uncertainty both cover it; and because a launch past the bound is stopped, not sent.
+
+A nonzero bound costs its rounded-up units wherever OpenThread reads the uncertainty, one 10 µs
+unit with the ESP's 10 µs, and nothing on the nRF52840:
+
+- this device's own receive window as a CSL receiver, which `DetermineWindow` widens by its own
+  `GetCslUncertainty` on each side (`sub_mac_csl_receiver.cpp`, `uncertainty =
+  mParentAccuracy.GetUncertainty() + Get<Radio::Radio>().GetCslUncertainty()`): 10 µs more on
+  each side of every sample, though its lateness as a transmitter does not move the frames it
+  receives;
+- every CSL child of this device, which widens each side of its window by the parent's
+  uncertainty the same way, the early side included, which lateness never reaches;
+- parent selection: a CSL child ranks candidate parents by `CalcParentCslMetric` (`mle.cpp`),
+  which adds twice the parent's uncertainty in microseconds to the drift term, and compares the
+  metrics in `Mle::Attacher::IsBetterParent`, so this device ranks below an otherwise equal parent;
+- parent info: `Router::Info::SetFrom` (`router.cpp`) copies the parent's uncertainty into
+  `mCslUncertainty`, which `otThreadGetParentInfo` returns and the NCP's parent-info property
+  sends (`ncp_base_mtd.cpp`).
 
 ## Interface
 
@@ -125,6 +204,8 @@ pub const Peer = struct { short: u16, extended: [8]u8 };
 /// `period` and the phase on air are in units of 160 us.
 pub const Csl = struct { period: u16, peer: Peer };
 pub const LinkMetrics = packed struct(u8) { lqi: bool, link_margin: bool, rssi: bool, _: u5 = 0 };
+/// `uncertainty_10us`: the measured ± error of SFD timestamps and of a
+/// timed SFD about its tick, without `tx_at_lateness_us`.
 pub const ClockAccuracy = struct { ppm: u8, uncertainty_10us: u8 };
 
 /// More than the counters any driver spends before the stack can store the first of them.
@@ -140,6 +221,10 @@ set_csl: fn (*anyopaque, ?Csl) Error!void,
 /// When the first symbol of a MAC header is expected, on the `now_us` clock.
 set_csl_sample_time: fn (*anyopaque, u64) void,
 clock_accuracy: fn (*anyopaque) ClockAccuracy,
+/// The ceiling, in whole microseconds, of the lateness that the launch adds
+/// to a timed SFD. The error in `uncertainty_10us` is apart. Never early.
+/// Zero is on the tick. Present exactly when `transmit_timing` is reported.
+tx_at_lateness_us: fn (*anyopaque) u16,
 /// No metrics removes the peer. NoSpace, NotFound.
 set_ack_probing: fn (*anyopaque, Peer, LinkMetrics) Error!void,
 set_alternate_short_address: fn (*anyopaque, ?u16) void,
@@ -176,10 +261,16 @@ security. A matched resend preserves the CSL bytes that the caller supplied.
 one CCA runs if `csma_ca`, and `max_frame_retries` must be zero (`InvalidArgument`). Until launch the
 radio keeps doing what it did before. A driver that sets up the launch in software stops that a fixed
 lead earlier, at its launch commitment. A reception still in progress then is aborted. An ACK that
-could not finish by then is not sent. A time that has passed, or is too near, is accepted and ends as
-`missed`: the driver never sends early or late. A time more than 2^31 µs ahead is
+could not finish by then is not sent. A time that has passed, or is too near, is accepted and
+ends as `missed`. The launch is never early and at most `tx_at_lateness_us` late, and the end of the
+SFD keeps to `tx_at_us` in the same way, give or take the error in `uncertainty_10us`
+([Decision 6](#6-a-timed-launch-may-be-late-by-a-bound-its-driver-declares)). A launch the
+driver finds past that bound is stopped: `missed` if nothing went on air, `failed` if the attempt
+did, never `sent` or `acked`. A time more than 2^31 µs ahead is
 `InvalidArgument`. Accepted during an ACK, it waits for that ACK to end, and is `missed` if that is
-too late. An open receive window can keep listening until launch commitment.
+too late. A driver whose hardware sends an ACK it cannot suppress (the ESP MAC's legacy ACK,
+[esp-openthread.md table 3](esp-openthread.md#3-events--phases)) treats that ACK the same way:
+the transmission waits for it and is `missed` if it ends too late. An open receive window can keep listening until launch commitment.
 Windows waiting to open stay closed until the timed transmission ends.
 
 The caller keeps the TX request's bytes unchanged throughout `transmit()`.
@@ -196,14 +287,23 @@ live `receive` request and the window after a poll all come first, and the windo
 whatever remains. A frame whose SFD ends before the window does is received and ACKed in full.
 Delivering a frame does not end the window. A second call while a window is open queues behind it and
 takes over at its own start, at once if that has passed, without dropping a frame in progress. Until
-then the open window keeps its own end, and the radio is off in any gap before the next one starts.
-A successor that has already ended is dropped.
+then the open window keeps its own end, and the radio is off in any gap before the next one starts,
+both except for the early handover below. A successor that has already ended is dropped.
 With no window open, a call replaces the pending one.
 A due window counts as open for scheduling its successor even while a higher-priority operation
 uses the radio. A same-channel handover keeps the existing RX arm if the windows overlap or touch.
-Across a gap, the old arm closes at its own cutoff, even if service is late. An operation admitted
-while a window frame owns the radio uses the normal retained RX handoff. Zero duration cancels both.
+Across a gap that no early handover bridges, the old arm closes at its own cutoff, even if service is
+late. An operation admitted while a window frame owns the radio uses the normal retained RX handoff. Zero duration cancels both.
 `sleep` ends the open window and keeps one that has not started. `disable` and a fault cancel both.
+A driver that opens windows in software starts each one a fixed lead early. It may make the handover
+at that point. A successor on another channel can then end the open window up to the lead before the
+successor's start, and a frame whose SFD ends after that is not promised. On the same channel the
+receiver can stay on through a gap shorter than the lead. The lead is at most 500 µs in every driver,
+so a caller that needs the whole open window starts a successor on another channel at least 500 µs
+after its end. The nRF52840 driver hands over at the start itself, a lead of zero. The ESP does both,
+with the open lead of [esp-openthread.md](esp-openthread.md) proposal 7, "Handover". The limit is a
+chosen value, above the ESP's open lead with room for coexistence to raise it. Rejected: a query for
+each driver's lead, since no caller needs more than a safe distance.
 
 **`set_accept_unaddressed`.** OpenThread's `otPlatRadioEnable` asks for a filter that IEEE 802.15.4's is
 not: data and command frames without a destination address are accepted and not ACKed, and no source
@@ -232,7 +332,10 @@ counter still equals the taken counter plus one. The nRF takes its TX counter at
 - **ACK before crypto.** An ACK's launch is armed in hardware before its MIC is computed, and crypto
   never delays it.
 - **One terminal.** A timed TX ends in exactly one `tx_done`, like any other.
-- **Never late.** A timed TX starts on its tick or not at all.
+- **Launch never early, late within the bound.** A timed TX's launch is on its tick or at most
+  `tx_at_lateness_us` after it; otherwise the TX ends `missed` or `failed`. The SFD follows the launch
+  by a measured time whose error is in `uncertainty_10us`. On the nRF52840 the bound is zero: the
+  launch is on its tick or does not happen.
 - **No deaf gap.** After `receive_after`, RX restarts from the interrupt that ends the transmission,
   never from a foreground call.
 - **Window is lowest.** A receive window never delays, refuses or retunes another operation.
@@ -326,7 +429,7 @@ A blank cell is as in ieee802154.md.
 | `receive_at` | InvalidState | run | record | record | record | record | record | record | record |
 | `set_mac_keys`, `raise_frame_counter`, `set_csl`, `set_csl_sample_time`, `set_ack_probing` | run | run | run | run; the ACK on air keeps its key | run | run | run; the attempt on air keeps its key | run | run |
 | `set_alternate_short_address`, `set_accept_unaddressed` | as `set_short_address` in every phase | | | | | | | | |
-| `clock_accuracy` | run | run | run | run | run | run | run | run | run |
+| `clock_accuracy`, `tx_at_lateness_us` | run | run | run | run | run | run | run | run | run |
 | `receive`, `energy_scan`, `cca`, untimed `transmit` | | | | | | Busy | | | |
 | `rssi` | | | | | | as `rx` | | | |
 | `sleep` | | | ends an open window | | | abort the TX | | | |
@@ -356,6 +459,7 @@ OpenThread's Sleep, which must not interrupt a window, uses `set_rx_on_when_idle
 | Enhanced ACK on air | at most 64 octets of PSDU; longer is never built | design choice | coexistence slot size for our ACK and for the one we wait for, sender's END watchdog |
 | CSL unit | 160 µs (10 symbols) | IEEE 802.15.4-2015, CSL IE | phase, period |
 | Clock accuracy reported | 40 ppm default, a `Config` field; uncertainty from the measured SFD error | IEEE 802.15.4 PHY tolerance; hardware | `clock_accuracy` |
+| Launch lateness reported | 0 µs | TIMER3 CC0 starts TXEN or RXEN through PPI with no CPU step (table 1); PPI synchronization is at most one 16 MHz period, 62.5 ns (PS v1.11 §6.16, as [ieee802154.md](ieee802154.md) cites it); a tick crossed before the route is enabled ends `missed` (`arm_timed_launch`). The PPI delay is inside the measured "TXEN to end of SFD on air" time above, and its variation inside that time's error, which the uncertainty reports, so no lateness is left beyond it and the ceiling is zero ([Decision 6](#6-a-timed-launch-may-be-late-by-a-bound-its-driver-declares)) | `tx_at_lateness_us` |
 | Coexistence mask hold | key binding, header fingerprints, digest comparison and seal publication under the mask | driver, with payload hashing before the mask | coexistence slot margin |
 
 CSL phase uses the ACK launch tick, the requested SFD for timed TX, or the captured START
@@ -394,14 +498,15 @@ IEEE means IEEE 802.15.4-2015, the edition Thread builds on. Each rule is a pure
 | `Transmit`: `mIsSecurityProcessed`, or security off | `.none` |
 | else `mIsHeaderUpdated` | `.keep_counter` |
 | else | `.assign_counter` |
-| `mTxDelayBaseTime + mTxDelay`, if either is set | `tx_at_us`, extended to 64 bits against `now_us`; retries zero |
-| `TxDone` | if `sent_header` is not null, copy it over the frame's header and set `mIsHeaderUpdated`. `missed` is `OT_ERROR_ABORT`: OpenThread reschedules at the next sample |
+| `mTxDelayBaseTime + mTxDelay`, if either is set | `tx_at_us`, extended to 64 bits against `now_us`; retries zero. `init` requires `tx_at_lateness_us` |
+| `TxDone` | if `sent_header` is not null, copy it over the frame's header and set `mIsHeaderUpdated`. `missed` is `OT_ERROR_ABORT`: OpenThread reschedules at the next sample. That covers a CSL transmission an unsuppressible hardware ACK made late, as `transmit_timing` allows |
 | `ReceiveDone`: `mAckedWithSecEnhAck`, `mAckFrameCounter`, `mAckKeyId` | `RxFrame.ack_security` |
 | `ReceiveAt` | `receive_at`, start extended to 64 bits. Accepted in any enabled phase of the adapter |
 | `Sleep`, `Receive` | unchanged: `set_rx_on_when_idle(false)`, and `receive` with it true |
 | `EnableCsl`, `ResetCsl` | `set_csl`; addresses arrive big-endian and are reversed |
 | `UpdateCslSampleTime` | `set_csl_sample_time`, extended to 64 bits |
-| `GetCslAccuracy`, `GetCslUncertainty` | `clock_accuracy` |
+| `GetCslAccuracy` | `clock_accuracy().ppm` |
+| `GetCslUncertainty` | `clock_accuracy().uncertainty_10us` plus `tx_at_lateness_us` rounded up to 10 µs units, saturating at 255, a conservative addition ([Decision 6](#6-a-timed-launch-may-be-late-by-a-bound-its-driver-declares)). The RCP's `RCP_CSL_UNCERTAINTY` property calls the same function (`ncp_base.cpp`). OpenThread reads the value in the CSL Clock Accuracy TLV it sends to children, in this device's own CSL receive window (`sub_mac_csl_receiver.cpp`, `DetermineWindow`), and, through a child, in `CalcParentCslMetric` and the parent info (`router.cpp`) |
 | `ConfigureEnhAckProbing` | `set_ack_probing`; addresses reversed |
 | `SetAlternateShortAddress` | `set_alternate_short_address`; 0xfffe is null |
 
@@ -417,6 +522,35 @@ Other consumers:
 - **Sniffer ([#52](https://github.com/valthon/microzig/issues/52))**: promiscuous mode still delivers
   everything raw and ACKs nothing.
 
+Every user of `transmit_timing`, `tx_at_us` and `ClockAccuracy`, and what `tx_at_lateness_us`
+([Decision 6](#6-a-timed-launch-may-be-late-by-a-bound-its-driver-declares)) changes for it:
+
+| Consumer | Reads today | Change |
+| --- | --- | --- |
+| `drivers/src/base/IEEE802154_Radio.zig` | defines `transmit_timing`, `tx_at_us` ("past or too-near times end as missed"), `ClockAccuracy` | the optional slot and its wrapper, which returns `Unsupported` when the slot is null; `tx_at_us` and `transmit_timing` state the bound; `ClockAccuracy` says its uncertainty excludes it |
+| `modules/openthread/src/radio.zig`, `init` | the `required` capabilities, `transmit_timing` among them, and `required_calls` | `tx_at_lateness_us` joins `required_calls` |
+| `radio.zig`, `request_tx` | `mTxDelayBaseTime + mTxDelay` into `tx_at_us` | none |
+| `radio.zig`, `otPlatRadioGetCslUncertainty` | `clock_accuracy().uncertainty_10us` | adds the bound, as table 7 |
+| OpenThread's CSL Clock Accuracy TLV (`mle.cpp`, `AppendCslClockAccuracyTlv`) and the child's window built from it (`sub_mac_csl_receiver.cpp`, `DetermineWindow`) | the parent's `otPlatRadioGetCslUncertainty` | each side of every child's window grows by the bound, rounded up to 10 µs units ([Decision 6](#6-a-timed-launch-may-be-late-by-a-bound-its-driver-declares)) |
+| OpenThread's own CSL receive window (`sub_mac_csl_receiver.cpp`, `DetermineWindow`, the `GetCslUncertainty` term) | this device's `otPlatRadioGetCslUncertainty`, beside its parent's | each side of this device's window, when it is a CSL child, grows the same way, though its transmit lateness does not move what it receives |
+| OpenThread parent selection (`mle.cpp`, `CalcParentCslMetric`, compared in `Mle::Attacher::IsBetterParent`) | a candidate parent's uncertainty from its TLV | a parent whose driver declares a nonzero bound can rank below an otherwise equal one |
+| OpenThread parent info (`router.cpp`, `Router::Info::SetFrom`; `otThreadGetParentInfo`; the NCP's parent-info property in `ncp_base_mtd.cpp`) | the parent's uncertainty from its TLV | reports the larger value; no code change |
+| `radio.zig`, `otPlatRadioGetCslAccuracy` | `clock_accuracy().ppm` | none: the bound is fixed, not drift |
+| OpenThread RCP (`modules/openthread`, `owner.is_rcp`) | the same `radio.zig` functions, through Spinel | none beyond the rows above |
+| `modules/openthread/test/sim.zig` | implements `transmit_timing` and `clock_accuracy`; launches exactly on `tx_at_us` or reports `missed` | implements the slot from a per-radio lateness setting, zero by default, and puts each timed SFD that many microseconds after `tx_at_us` |
+| `modules/openthread/test/sim_tests.zig` | drives `SimRadio` directly; "timed TX uses local SFD time, honors timed CCA and misses past deadlines" checks the SFD at `tx_at_us` | the same test with a nonzero lateness setting: the SFD lands that far after `tx_at_us` and the slot returns the setting |
+| `modules/openthread/test/rcp_tests.zig` | the RCP over Spinel against `SimRadio`, timed TX among the calls | lateness stays zero, so its timed-TX tests are unchanged; a test reads `SPINEL_PROP_RCP_CSL_UNCERTAINTY` with a nonzero setting and finds the rounded sum |
+| `modules/openthread/src/network_test.zig`, beside "CSL delivers queued echo with secured enhanced ACKs and no child poll" | OpenThread nodes on `SimRadio`, a CSL child among them, all launching on the tick | a new test: the parent's radio launches every timed TX late by its declared bound, and the CSL child still receives the queued echo |
+| `modules/openthread/src/radio_tests.zig`, `package_test.zig` | mock radios with `transmit_timing` and `clock_accuracy` | implement the slot; `radio_tests.zig` checks the uncertainty sum, its rounding and its saturation, and that `init` refuses a radio without the slot |
+| `examples/nordic/nrf5x/src/selftest/ieee802154_enhanced.zig`, `timing_tx_case` | `tx_at_us`; accepts an SFD within ±`uncertainty_10us` of it | accepts from −`uncertainty_10us` to +`uncertainty_10us` + `tx_at_lateness_us` |
+| `examples/espressif/esp/build.zig`, the enhanced portable probes without coexistence | both timing capabilities against the build option; one window and one timed TX | none: they are built ReleaseSmall at the chip's default clock, where the ESP reports the capabilities ([esp-openthread.md](esp-openthread.md) proposal 6) |
+| `examples/espressif/esp/build.zig`, the coexistence probe | `transmit_timing` against the build option; with it, one window and one timed TX | asserts that both timing capabilities are false, with the option too, and that `receive_at` and the timed TX return `Unsupported`. Once GAP-launch has passed in coexistence images, it asserts them against the option again, at 160 MHz ([esp-openthread.md](esp-openthread.md) proposal 6, "Coexistence") |
+| `port/nordic/nrf5x/src/hal/radio/ieee802154.zig` | implements `transmit_timing` and `clock_accuracy` with `ieee802154_enhanced` | the slot, zero, with `ieee802154_enhanced`; null without it |
+| `port/espressif/esp/src/hal/radio/ieee802154/portable.zig` | implements `transmit_timing` and `clock_accuracy` with the enhanced option | the slot, `timed_launch_skew_us + 1` (the start skew and TIMER0's resolution, [Decision 6](#6-a-timed-launch-may-be-late-by-a-bound-its-driver-declares)), with the enhanced option; null without it. Outside its qualified CPU clock and build, and in coexistence images until GAP-launch has passed in them and below 160 MHz after that, the ESP reports neither timing capability and leaves this slot, `receive_at` and the CSL setters null ([esp-openthread.md](esp-openthread.md) proposal 6) |
+| `port/espressif/esp/src/hal/radio/ieee802154/portable_enhanced.zig`, the comment on `timed_launch_skew_us` | says the launch tolerance is "pending a contract decision" | cites Decision 6 and says the slot declares the constant plus one |
+| `modules/zigbee` | `capabilities()` for ACK timeout, idle RX, source match and energy scan; not `transmit_timing` | none. A Green Power timed reply ([zigbee.md](zigbee.md)) reads the bound when it is added |
+| `drivers/src/ieee802154/Sniffer.zig`; the mocks in `drivers/src/base/ieee802154_radio_tests.zig`, `drivers/src/ieee802154/tests.zig` (its fake radio's vtable), `modules/zigbee/src/radio_test.zig` and the `Blocking` adapter's vtable in `port/espressif/esp/src/hal/radio/ieee802154/portable_matrix.zig` | capabilities other than `transmit_timing` | none: they report no `transmit_timing`, so the slot stays null |
+
 The questions in [DRIVER_DESIGN.md](../../DRIVER_DESIGN.md) §7: `sent_header` and `ack_security` live
 as long as their event. No call blocks, and none needs new queue space: a timed or secured TX
 reserves what any TX does, and a window reserves nothing until it hears a frame.
@@ -427,6 +561,7 @@ reserves what any TX does, and a window reserves nothing until it hears a frame.
 | --- | --- |
 | Host, pure | every row of table 6; IEEE Annex C vectors; parsers fuzzed against truncation |
 | Host, driver | every cell of tables 3 and 4 on the register fixture the driver's tests already use; counter order and uniqueness over random interleavings of TX, retry, ACK and rotation |
+| Host, OpenThread | the test changes in the consumer trace, among them a parent whose simulated radio launches late by its declared `tx_at_lateness_us` still reaching its CSL child (`network_test.zig`) |
 | Build | every image without the radio unchanged (`scripts/image_compare.sh`, radio mode lists the rest); one example with the option on |
 | Hardware | two boards, one of them not running our code where that is possible |
 

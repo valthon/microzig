@@ -178,6 +178,8 @@ const Script = struct {
     source_limit: usize = 8,
     csl: ?Radio.Csl = null,
     csl_sample: u64 = 0,
+    uncertainty_10us: u8 = 2,
+    lateness_us: u16 = 0,
     probing: ?Radio.Peer = null,
     metrics: Radio.LinkMetrics = .{ .lqi = false, .link_margin = false, .rssi = false },
     probing_result: Radio.Error!void = {},
@@ -498,8 +500,12 @@ const Script = struct {
         get(ptr).csl_sample = time;
     }
 
-    fn accuracy(_: *anyopaque) Radio.ClockAccuracy {
-        return .{ .ppm = 40, .uncertainty_10us = 2 };
+    fn accuracy(ptr: *anyopaque) Radio.ClockAccuracy {
+        return .{ .ppm = 40, .uncertainty_10us = get(ptr).uncertainty_10us };
+    }
+
+    fn lateness(ptr: *anyopaque) u16 {
+        return get(ptr).lateness_us;
     }
 
     fn probing_set(ptr: *anyopaque, peer: Radio.Peer, metrics: Radio.LinkMetrics) Radio.Error!void {
@@ -546,6 +552,7 @@ const Script = struct {
         .set_csl = set_csl,
         .set_csl_sample_time = sample,
         .clock_accuracy = accuracy,
+        .tx_at_lateness_us = lateness,
         .set_ack_probing = probing_set,
         .set_alternate_short_address = set_alternate,
     };
@@ -1240,16 +1247,52 @@ test "capability checks require hardware RX continuation and omit optional scan"
 
 test "init refuses a radio without a call that a node makes" {
     inline for (.{
-        "receive_at",             "set_rx_on_when_idle", "set_src_match_enabled",       "add_src_match",
-        "remove_src_match",       "clear_src_match",     "set_mac_keys",                "raise_frame_counter",
-        "set_csl",                "set_csl_sample_time", "clock_accuracy",              "set_ack_probing",
-        "set_accept_unaddressed", "energy_scan",         "set_alternate_short_address",
+        "receive_at",       "set_rx_on_when_idle",    "set_src_match_enabled", "add_src_match",
+        "remove_src_match", "clear_src_match",        "set_mac_keys",          "raise_frame_counter",
+        "set_csl",          "set_csl_sample_time",    "clock_accuracy",        "tx_at_lateness_us",
+        "set_ack_probing",  "set_accept_unaddressed", "energy_scan",           "set_alternate_short_address",
     }) |name| {
         var self: Test = .{};
         var vtable = Script.vtable;
         @field(vtable, name) = null;
         try std.testing.expectError(error.Unsupported, self.adapter.init(.{ .ptr = &self.radio, .vtable = &vtable }, Test.fatal));
         try expect(self.radio.notify == null);
+    }
+}
+
+test "init refuses a radio that offers no timed operations" {
+    var self: Test = .{};
+    self.radio.caps.transmit_timing = false;
+    self.radio.caps.receive_timing = false;
+    var vtable = Script.vtable;
+    vtable.receive_at = null;
+    vtable.set_csl = null;
+    vtable.set_csl_sample_time = null;
+    vtable.tx_at_lateness_us = null;
+    try std.testing.expectError(error.Unsupported, self.adapter.init(.{ .ptr = &self.radio, .vtable = &vtable }, Test.fatal));
+    try expect(self.radio.notify == null);
+}
+
+test "CSL uncertainty adds the launch lateness in whole 10 us units and saturates" {
+    const Case = struct { uncertainty_10us: u8, lateness_us: u16, expected: u8 };
+    for ([_]Case{
+        .{ .uncertainty_10us = 2, .lateness_us = 0, .expected = 2 },
+        .{ .uncertainty_10us = 2, .lateness_us = 1, .expected = 3 },
+        .{ .uncertainty_10us = 2, .lateness_us = 3, .expected = 3 },
+        .{ .uncertainty_10us = 2, .lateness_us = 10, .expected = 3 },
+        .{ .uncertainty_10us = 2, .lateness_us = 11, .expected = 4 },
+        .{ .uncertainty_10us = 250, .lateness_us = 50, .expected = 255 },
+        .{ .uncertainty_10us = 250, .lateness_us = 51, .expected = 255 },
+        .{ .uncertainty_10us = 255, .lateness_us = 0, .expected = 255 },
+        .{ .uncertainty_10us = 0, .lateness_us = std.math.maxInt(u16), .expected = 255 },
+    }) |case| {
+        var self: Test = .{};
+        self.radio.uncertainty_10us = case.uncertainty_10us;
+        self.radio.lateness_us = case.lateness_us;
+        try enter(&self, .sleep);
+        try expect_equal(case.expected, plat.otPlatRadioGetCslUncertainty(self.instance()));
+        // The bound is a fixed delay, not drift.
+        try expect_equal(@as(u8, 40), plat.otPlatRadioGetCslAccuracy(self.instance()));
     }
 }
 

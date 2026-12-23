@@ -40,6 +40,7 @@ const required_calls = .{
     "set_csl",
     "set_csl_sample_time",
     "clock_accuracy",
+    "tx_at_lateness_us",
     "set_ack_probing",
     "set_accept_unaddressed",
 };
@@ -1245,10 +1246,16 @@ pub export fn otPlatRadioGetCslAccuracy(instance: Instance) u8 {
     return accuracy.ppm;
 }
 
+/// The measured SFD error plus the timed launch's lateness bound, rounded up
+/// to 10 us units and saturating: a conservative addition that makes the
+/// advertised value cover this device's own transmit lateness
+/// (ieee802154-enhanced.md decision 6).
 pub export fn otPlatRadioGetCslUncertainty(instance: Instance) u8 {
     const self = adapter_from(instance);
     const accuracy = self.radio.clock_accuracy() catch self.fail(.radio);
-    return accuracy.uncertainty_10us;
+    const lateness_us = self.radio.tx_at_lateness_us() catch self.fail(.radio);
+    const lateness_10us = (@as(u32, lateness_us) + 9) / 10;
+    return @intCast(@min(std.math.maxInt(u8), accuracy.uncertainty_10us + lateness_10us));
 }
 
 pub export fn otPlatRadioConfigureEnhAckProbing(

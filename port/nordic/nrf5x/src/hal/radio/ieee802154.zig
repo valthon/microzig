@@ -6592,6 +6592,14 @@ const Dispatch = struct {
         return .{ .ppm = config.clock_accuracy_ppm, .uncertainty_10us = config.clock_uncertainty_10us };
     }
 
+    /// TIMER3 CC0 starts TXEN through PPI with no CPU step. The PPI delay, at
+    /// most one 16 MHz period (nRF52840 PS v1.11 §6.16), lies inside the
+    /// measured TXEN-to-SFD time and its error, so the launch is on the tick
+    /// (ieee802154-enhanced.md decision 6 and table 5).
+    fn tx_at_lateness_us(_: *anyopaque) u16 {
+        return 0;
+    }
+
     fn set_ack_probing(ptr: *anyopaque, peer: Interface.Peer, metrics: Interface.LinkMetrics) Error!void {
         const mask = driver_mask(.configure, false);
         defer mask.leave();
@@ -6804,6 +6812,7 @@ const vtable: Interface.VTable = .{
     .set_csl = if (enhanced) Dispatch.set_csl else null,
     .set_csl_sample_time = if (enhanced) Dispatch.set_csl_sample_time else null,
     .clock_accuracy = if (enhanced) Dispatch.clock_accuracy else null,
+    .tx_at_lateness_us = if (enhanced) Dispatch.tx_at_lateness_us else null,
     .set_ack_probing = if (enhanced) Dispatch.set_ack_probing else null,
     .set_alternate_short_address = if (enhanced) Dispatch.set_alternate_short_address else null,
 };
@@ -16214,6 +16223,8 @@ test "enhanced driver: disabled setters and alternate short address generation" 
     try iface.set_csl(null);
     try iface.set_csl_sample_time(200);
     try std.testing.expectEqualDeep(Interface.ClockAccuracy{ .ppm = 40, .uncertainty_10us = 2 }, try iface.clock_accuracy());
+    // TIMER3 starts the launch through PPI: on the tick (ieee802154-enhanced.md decision 6).
+    try std.testing.expectEqual(@as(u16, 0), try iface.tx_at_lateness_us());
     try iface.enable();
     var bytes = secured_frame(1, 1, false);
     bytes[5] = 7;
@@ -16655,6 +16666,7 @@ test "opted-out radio leaves enhanced capabilities and callbacks absent" {
     try std.testing.expect(iface.vtable.set_mac_keys == null and iface.vtable.raise_frame_counter == null);
     try std.testing.expect(iface.vtable.set_csl == null and iface.vtable.set_csl_sample_time == null and iface.vtable.clock_accuracy == null);
     try std.testing.expect(iface.vtable.set_alternate_short_address == null and iface.vtable.set_ack_probing == null);
+    try std.testing.expect(!flags.transmit_timing and iface.vtable.tx_at_lateness_us == null);
 }
 
 test "enhanced driver: CSL retry takes a new counter and keep_counter preserves bytes" {
