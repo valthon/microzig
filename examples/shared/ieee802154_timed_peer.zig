@@ -242,6 +242,13 @@ pub fn encode_launch(sequence: u8) [header_len]u8 {
     return out;
 }
 
+/// A frame of the DUT for `destination`, `len` bytes long without its FCS.
+pub fn encode_probe(out: *[max_frame_len]u8, sequence: u8, destination: u16, len: u8, ack: bool) []const u8 {
+    write_header(out, dut, destination, sequence, ack, .launch);
+    for (out[header_len..len], header_len..) |*byte, i| byte.* = sequence ^ @as(u8, @intCast(i));
+    return out[0..len];
+}
+
 /// The sequence number of a DUT frame that is not a command. Version 2
 /// frames with short addresses and one PAN keep the source at the same place.
 pub fn dut_sequence(bytes: []const u8) ?u8 {
@@ -281,6 +288,187 @@ pub const Schedule = struct {
         if (self.earliest()) |best| self.done[best[0]] += 1;
     }
 };
+
+/// The suite's name in the peer's console lines.
+pub const peer_suite = "ieee802154_timed_peer";
+/// Queue a planned frame this long before its SFD: well over the driver's
+/// launch lead, and short enough that a new plan soon replaces an old one.
+pub const queue_lead_us = 3_000;
+const report_period_us = 2_000_000;
+
+/// The peer: runs the DUT's plans on `Radio`, the 802.15.4 radio interface or
+/// a host model with its calls.
+pub fn Peer(comptime Radio: type) type {
+    return struct {
+        const Self = @This();
+
+        radio: Radio,
+        schedule: ?Schedule = null,
+        /// End of the plan command's SFD.
+        epoch: u64 = 0,
+        token: u8 = 0,
+        log: [log_capacity]Entry = undefined,
+        logged: u8 = 0,
+        busy: Busy = .none,
+        query: ?u8 = null,
+        sequence: u8 = 0,
+        failures: u32 = 0,
+        totals: ?@FieldType(Command, "finish") = null,
+
+        next_report_us: u64 = 0,
+        line: [160]u8 = undefined,
+        len: usize = 0,
+        written: usize = 0,
+
+        const Busy = union(enum) {
+            none,
+            reply,
+            send: struct { token: u8, sequence: u8, sfd: ?u64 = null },
+            scan: struct { token: u8, sequence: u8, start: u64 },
+        };
+
+        pub fn step(self: *Self, serial: anytype) void {
+            self.service() catch |err| {
+                // Mid-ACK the driver refuses new work: the next step tries again.
+                if (err != error.Busy) self.failures += 1;
+            };
+            self.report(serial);
+        }
+
+        pub fn service(self: *Self) !void {
+            while (self.radio.poll()) |event| switch (event) {
+                .rx => |rx| if (rx.fcs_ok) self.received(rx),
+                .tx_started => |started| if (self.busy == .send) {
+                    self.busy.send.sfd = started.timestamp_us;
+                },
+                .tx_done => |done| {
+                    if (self.busy == .send) {
+                        const sent = self.busy.send;
+                        const kind: Kind = switch (done.status) {
+                            .sent => .sent,
+                            .acked => .acked,
+                            .no_ack => .no_ack,
+                            else => .send_failed,
+                        };
+                        // Without its SFD capture the frame is no reference.
+                        self.record(sent.token, if (sent.sfd == null) .send_failed else kind, sent.sequence, sent.sfd orelse self.epoch, 0);
+                    }
+                    try self.listen();
+                },
+                .energy_scan_done => |peak| {
+                    if (self.busy == .scan) {
+                        const scan = self.busy.scan;
+                        self.record(scan.token, .scan, scan.sequence, scan.start, peak);
+                    }
+                    try self.listen();
+                },
+                .energy_scan_failed => |err| {
+                    try self.listen();
+                    return err;
+                },
+                .fault => return error.HardwareFault,
+                .rx_error, .cca_done => {},
+            };
+            if (self.busy != .none) return;
+            if (self.query) |first| return self.reply(first);
+            const schedule = if (self.schedule) |*schedule| schedule else return;
+            const action = schedule.next() orelse {
+                self.schedule = null;
+                return;
+            };
+            const at = self.epoch + action.at_us;
+            const now = self.radio.now_us();
+            switch (action.step.kind) {
+                .send => {
+                    if (now + queue_lead_us < at) return;
+                    var buffer: [max_frame_len]u8 = undefined;
+                    const bytes = encode_reference(&buffer, action.sequence, self.token, action.step.len, action.step.ack);
+                    try self.radio.transmit(&.{
+                        .bytes = bytes,
+                        .channel = action.step.channel,
+                        .csma_ca = false,
+                        .max_frame_retries = 0,
+                        .tx_at_us = at,
+                    });
+                    schedule.advance();
+                    self.busy = .{ .send = .{ .token = self.token, .sequence = action.sequence } };
+                },
+                .scan => {
+                    if (now < at) return;
+                    try self.radio.energy_scan(action.step.channel, action.step.duration_us);
+                    schedule.advance();
+                    self.busy = .{ .scan = .{ .token = self.token, .sequence = action.sequence, .start = now } };
+                },
+            }
+        }
+
+        fn listen(self: *Self) !void {
+            self.busy = .none;
+            try self.radio.receive(channel);
+        }
+
+        fn received(self: *Self, rx: anytype) void {
+            const stamp = rx.timestamp_us orelse {
+                self.failures += 1;
+                return;
+            };
+            if (decode_command(rx.bytes)) |command| switch (command) {
+                .plan => |plan| {
+                    // A plan after the totals is a new run of the ESP image.
+                    if (self.totals != null) {
+                        self.totals = null;
+                        self.failures = 0;
+                    }
+                    self.schedule = .{ .plan = plan };
+                    self.epoch = stamp;
+                    self.token = plan.token;
+                    self.logged = 0;
+                    self.query = null;
+                },
+                .query => |query| if (query.token == self.token) {
+                    self.query = query.first;
+                },
+                .finish => |totals| self.totals = totals,
+            } else if (dut_sequence(rx.bytes)) |sequence| {
+                self.record(self.token, .heard, sequence, stamp, rx.rssi);
+            }
+        }
+
+        fn record(self: *Self, token: u8, kind: Kind, sequence: u8, at: u64, dbm: i8) void {
+            if (token != self.token or self.logged == self.log.len) return;
+            self.log[self.logged] = .{ .kind = kind, .sequence = sequence, .at_us = @truncate(at -% self.epoch), .dbm = dbm };
+            self.logged += 1;
+        }
+
+        fn reply(self: *Self, first: u8) !void {
+            self.sequence +%= 1;
+            var buffer: [max_frame_len]u8 = undefined;
+            const bytes = encode_entries(&buffer, self.sequence, self.token, self.log[0..self.logged], first);
+            try self.radio.transmit(&.{ .bytes = bytes, .channel = channel, .csma_ca = false });
+            self.busy = .reply;
+            self.query = null;
+        }
+
+        /// Never blocks: a plan's deadlines come first.
+        fn report(self: *Self, serial: anytype) void {
+            if (self.written == self.len) {
+                const now = self.radio.now_us();
+                if (self.schedule != null or now < self.next_report_us) return;
+                self.next_report_us = now + report_period_us;
+                const line = if (self.totals) |totals|
+                    std.fmt.bufPrint(&self.line, "SELFTEST {s} DONE pass={d} fail={d} no_verdict={d} radio_errors={d}\r\n", .{
+                        peer_suite, totals.passed, totals.failed + self.failures, totals.undecided, self.failures,
+                    })
+                else
+                    std.fmt.bufPrint(&self.line, "SELFTEST {s} READY channel={d} radio_errors={d}\r\n", .{ peer_suite, channel, self.failures });
+                self.len = (line catch return).len;
+                self.written = 0;
+            }
+            self.written += serial.write(self.line[self.written..self.len]);
+            _ = serial.flush();
+        }
+    };
+}
 
 const expect = std.testing.expect;
 const expectEqual = std.testing.expectEqual;
@@ -341,6 +529,14 @@ test "a reference frame carries its plan's token and length" {
 
 test "DUT launches count as heard, secured or not, and commands do not" {
     try expectEqual(5, dut_sequence(&encode_launch(5)));
+    var probe: [max_frame_len]u8 = undefined;
+    for ([_]u8{ header_len, max_frame_len }) |len| {
+        const bytes = encode_probe(&probe, 6, peer, len, true);
+        try expectEqual(len, bytes.len);
+        try expect(bytes[0] & 0x20 != 0);
+        try expectEqual(peer, std.mem.readInt(u16, bytes[5..7], .little));
+        try expectEqual(6, dut_sequence(bytes));
+    }
     const secured = [_]u8{ 0x49, 0xa8, 77, 0x34, 0x12, peer, 0, dut, 0, 0x0d, 1, 0, 0, 0, 1, 0xaa, 0, 0, 0, 0 };
     try expectEqual(77, dut_sequence(&secured));
     var buffer: [max_frame_len]u8 = undefined;

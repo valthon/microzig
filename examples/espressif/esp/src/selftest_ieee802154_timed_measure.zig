@@ -21,6 +21,7 @@
 const std = @import("std");
 const bench = @import("ieee802154_bench.zig");
 const cycle_counter = @import("cycle_counter.zig");
+const protocol = @import("ieee802154_timed_peer");
 const timed = @import("selftest_ieee802154_timed.zig");
 const verdict = @import("timed_launch_verdict.zig");
 const longest_frame = @import("ieee802154_longest_frame.zig");
@@ -120,6 +121,7 @@ noinline fn measure_driver(s: *Session, limits: verdict.Limits) void {
     section(s, "staging", staging(s));
     section(s, "window_times", window_times(s));
     section(s, "untimed", untimed(s));
+    section(s, "terminal_service", terminal_service(s));
     // Also after an error in the middle.
     s.radio.set_csl(null) catch |err| s.abandoned("csl_off", err);
 }
@@ -394,6 +396,54 @@ noinline fn untimed(s: *Session) !void {
     timed.print("RESULT {s} untimed issued_on_pass_1={d} issued_on_pass_2={d} not_issued={d}", .{ label(), passes[1], passes[2], passes[0] });
     judge_longest(s, "untimed_sent", &armed);
     try s.radio.set_csl(null);
+}
+
+/// From the entry of a TX terminal's interrupt to RX_START: with idle RX on
+/// before the TX, and with the TX's own `receive_after`.
+noinline fn terminal_service(s: *Session) !void {
+    for ([_]bool{ false, true }) |wants_ack| for ([_]bool{ false, true }) |receive_after| {
+        var stats: verdict.Samples(staging_repeats) = .{};
+        // Why a frame gave no time.
+        var unlike: u32 = 0;
+        var unstarted: u32 = 0;
+        var polled: u32 = 0;
+        for (0..staging_repeats) |_| {
+            try s.radio.set_rx_on_when_idle(!receive_after);
+            if (receive_after) try s.radio.sleep() else try s.listen();
+            var bytes: [protocol.max_frame_len]u8 = undefined;
+            s.sequence +%= 1;
+            try s.submit(&.{
+                // Nobody has this address.
+                .bytes = protocol.encode_probe(&bytes, s.sequence, 9, protocol.header_len, wants_ack),
+                .channel = timed.channel,
+                .csma_ca = false,
+                .max_frame_retries = 0,
+                .receive_after = receive_after,
+            });
+            // The frame is still on air: what comes next is its terminal.
+            _ = timed.device.bench_take_receive();
+            // A poll serves a terminal too, if it finds it before the interrupt
+            // does. Without a call only the interrupt can.
+            const quiet_until = bench.hal.time.get_time_since_boot().to_us() + 3_000;
+            while (bench.hal.time.get_time_since_boot().to_us() < quiet_until) {}
+            const tx = try s.await_tx(s.radio.now_us() + 10_000);
+            if (tx.status != @as(@TypeOf(tx.status), if (wants_ack) .no_ack else .sent)) {
+                unlike += 1;
+            } else if (timed.device.bench_take_receive()) |record| {
+                if (record.interrupt) stats.add(duration(record.entry, record.start)) else polled += 1;
+            } else unstarted += 1;
+        }
+        const times = stats.summary() orelse verdict.Samples(staging_repeats).Summary{ .min = 0, .median = 0, .max = 0 };
+        timed.print("RESULT {s} terminal_service status={s} by={s} n={d} min_us={f} median_us={f} max_us={f} max_with_margin_us={f}", .{
+            label(),                                           if (wants_ack) "no_ack" else "sent",
+            if (receive_after) "receive_after" else "idle_rx", stats.len,
+            Us{ .ticks = times.min },                          Us{ .ticks = times.median },
+            Us{ .ticks = times.max },                          Us{ .ticks = times.max + verdict.margin_of(times.max) },
+        });
+        s.check("terminal_service", stats.len == staging_repeats, "measured={d}/{d} other_status={d} no_rx_start={d} served_by_call={d}", .{ stats.len, staging_repeats, unlike, unstarted, polled });
+    };
+    try s.radio.set_rx_on_when_idle(true);
+    try s.listen();
 }
 
 /// One lost peer costs its own section only.

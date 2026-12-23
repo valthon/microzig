@@ -4,6 +4,13 @@ const std = @import("std");
 
 pub const ticks_per_us = 16;
 
+/// A plan's first frame after its command, and the next one after it.
+pub const first_us = 30_000;
+pub const step_us = 10_000;
+/// DUT launches in the peer's log are numbered from here, clear of the
+/// peer's own frames.
+pub const launch_base = 100;
+
 /// A check passes only on a measurement that resolves its limit.
 pub const Verdict = enum {
     pass,

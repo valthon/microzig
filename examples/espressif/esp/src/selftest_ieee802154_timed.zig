@@ -39,7 +39,10 @@ const root = @import("root");
 /// The image root is a measuring image: launches may run under an override, so
 /// no check of this image can pass.
 const measuring = @hasDecl(root, "esp_ieee802154_launch_probe");
-const suite = if (measuring) root.suite else "ieee802154_timed";
+/// The image root runs its own cases with this harness: `run_cases`, and
+/// `receive_frame` for every frame delivered that is not the peer's own.
+const gaps = @hasDecl(root, "run_cases");
+const suite = if (measuring or gaps) root.suite else "ieee802154_timed";
 
 /// The suite's name in a result line. A measuring image adds the override
 /// that was in force.
@@ -48,11 +51,9 @@ fn label() []const u8 {
 }
 
 pub const channel = protocol.channel;
-pub const step_us = 10_000;
-pub const first_us = 30_000;
-/// DUT launches in the peer's log are numbered from here, clear of the
-/// peer's own frames.
-pub const launch_base = 100;
+pub const step_us = verdict.step_us;
+pub const first_us = verdict.first_us;
+pub const launch_base = verdict.launch_base;
 /// An image root that sets another CPU clock declares it.
 const cpu_clk_hz = if (@hasDecl(root, "cpu_clk_hz")) root.cpu_clk_hz else bench.hal.clocks.Config.default.cpu_clk_freq;
 pub const cycles_per_us = cpu_clk_hz / 1_000_000;
@@ -76,7 +77,7 @@ pub const extended: [8]u8 = .{ 1, 0, 0, 0, 0, 0, 0, 2 };
 pub const current_key: [16]u8 = @splat(0x22);
 
 /// The run's result lines, which are printed again at its end.
-var report: @import("result_report.zig").Report(if (measuring) root.report_len else 16 * 1024) = .{};
+var report: @import("result_report.zig").Report(if (measuring or gaps) root.report_len else 16 * 1024) = .{};
 
 /// Print a line, and once more at the end of the run.
 pub fn print(comptime fmt: []const u8, args: anytype) void {
@@ -139,6 +140,10 @@ fn run() !void {
     s.judge("peer", .of(false, s.find(.sent, 0) != null and s.reference(0) != null), "entries={d}", .{s.logged});
     if (measuring) {
         root.measure(s, limits);
+        return s.finish();
+    }
+    if (gaps) {
+        try root.run_cases(s, limits);
         return s.finish();
     }
 
@@ -224,11 +229,11 @@ pub const Session = struct {
         return verdict.Idle.result(self.idle, self.tally);
     }
 
-    fn now(self: *Session) u64 {
+    pub fn now(self: *Session) u64 {
         return self.radio.now_us();
     }
 
-    fn poll(self: *Session) !void {
+    pub fn poll(self: *Session) !void {
         while (bench.poll_with_fault_log(self.radio)) |event| switch (event) {
             .rx => |rx| {
                 if (protocol.decode_entries(rx.bytes)) |entries| {
@@ -238,7 +243,7 @@ pub const Session = struct {
                     if (self.heard == self.references.len) return error.TooManyFrames;
                     self.references[self.heard] = .{ .sequence = sequence, .ack_sent = rx.ack_sent, .at_us = rx.timestamp_us };
                     self.heard += 1;
-                }
+                } else if (gaps) root.receive_frame(rx);
             },
             .rx_error => |err| if (err == .aborted) {
                 self.aborted += 1;
@@ -298,7 +303,7 @@ pub const Session = struct {
         try self.listen_on(channel);
     }
 
-    fn listen_on(self: *Session, on: u8) !void {
+    pub fn listen_on(self: *Session, on: u8) !void {
         try self.retry("receive", .{on});
     }
 
@@ -342,7 +347,7 @@ pub const Session = struct {
 
     /// Start an attempt at a case. False if the peer is lost: the case then
     /// judges what it has measured and returns `tally.end_case()`.
-    fn start_attempt(self: *Session, steps: []const protocol.Step) !bool {
+    pub fn start_attempt(self: *Session, steps: []const protocol.Step) !bool {
         _ = self.start(steps, 5_000_000) catch |err| {
             try self.tally.lose(err);
             return false;
@@ -352,7 +357,7 @@ pub const Session = struct {
 
     /// Read the log of an attempt. If the peer is lost, what the driver itself
     /// reported in the attempt still counts, and `tally.lost` ends the case.
-    fn fetch_attempt(self: *Session) !void {
+    pub fn fetch_attempt(self: *Session) !void {
         self.fetch_log() catch |err| try self.tally.lose(err);
     }
 
@@ -402,7 +407,7 @@ pub const Session = struct {
     }
 
     /// How often the driver delivered this plan's frame `sequence`.
-    fn deliveries(self: *const Session, sequence: u8) usize {
+    pub fn deliveries(self: *const Session, sequence: u8) usize {
         var count: usize = 0;
         for (self.references[0..self.heard]) |item| count += @intFromBool(item.sequence == sequence);
         return count;
