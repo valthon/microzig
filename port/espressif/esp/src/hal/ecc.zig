@@ -78,6 +78,9 @@ inline fn multiply_mode(comptime curve: Curve, scalar: [curve.byte_length()]u8, 
     for (scalar) |b| nonzero |= b;
     if (nonzero == 0 or std.mem.order(u8, &scalar, &n) != .lt) return error.InvalidScalar;
     if (!canonical(curve, point)) return error.InvalidPoint;
+    // The C6 calculates twice the point for a scalar of one and reports no error.
+    if (chip == .esp32_c6 and std.mem.allEqual(u8, scalar[0 .. scalar.len - 1], 0) and scalar[scalar.len - 1] == 1)
+        return if ((try calculate(curve, point, null, false)).valid) point else error.InvalidPoint;
     const result = try calculate(curve, point, scalar, secure);
     if (!result.valid) return error.InvalidPoint;
     return result.point;
