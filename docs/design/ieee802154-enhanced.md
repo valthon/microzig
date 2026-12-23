@@ -174,9 +174,10 @@ security. A matched resend preserves the CSL bytes that the caller supplied.
 
 **`transmit_timing`.** `tx_at_us` is when the end of the SFD is at the antenna. Backoffs are ignored,
 one CCA runs if `csma_ca`, and `max_frame_retries` must be zero (`InvalidArgument`). Until launch the
-radio keeps doing what it did before. A reception still in progress at launch is aborted. An ACK that
-could not finish before launch is not sent. A time that has passed, or is too near, is accepted and
-ends as `missed`: the driver never sends early or late. A time more than 2^31 µs ahead is
+radio keeps doing what it did before. A driver that sets up the launch in software stops that a fixed
+lead earlier, at its launch commitment. A reception still in progress then is aborted. An ACK that
+could not finish by then is not sent. A time that has passed, or is too near, is accepted and ends as
+`missed`: the driver never sends early or late. A time more than 2^31 µs ahead is
 `InvalidArgument`. Accepted during an ACK, it waits for that ACK to end, and is `missed` if that is
 too late. An open receive window can keep listening until launch commitment.
 Windows waiting to open stay closed until the timed transmission ends.
@@ -350,7 +351,7 @@ OpenThread's Sleep, which must not interrupt a window, uses `set_rx_on_when_idle
 | ECB block | 7.2 µs at most; 18 µs with the CPU's share | PS v1.11, ECB electrical specification; measured | crypto bound |
 | ACK crypto | about four blocks, 0.1 ms, finished before the MIC's first octet is fetched: about 800 µs after END for the shortest | derived | checked against the MIC's first octet, less one octet for prefetch |
 | TX crypto, longest frame | about twenty blocks, 0.5 ms, finished before the first protected octet: about 670 µs after START for a short-address header | derived | checked the same way; a longest frame whose header is much shorter ends as `failed` |
-| Launch lead | `timed_launch_lead_us` | driver setup budget | `tx_wait`, `missed` |
+| Launch lead | `timed_launch_lead_us` | driver setup budget: a masked foreground call that holds off CC1, then closing a reception and delivering the longest frame, if it ended before the close. Estimated with an instruction-level model of a ReleaseSmall image; the self-test measures a launch without a reception | `tx_wait`, `missed`; a reception that would end after the commitment is aborted |
 | CCA before a timed SFD | RXEN at T − 352 µs: ramp 40.5, CCA 128.5, CCA to TXREADY 20.5, SHR 162.5 | measured | timed launch |
 | Enhanced ACK on air | at most 64 octets of PSDU; longer is never built | design choice | coexistence slot size for our ACK and for the one we wait for, sender's END watchdog |
 | CSL unit | 160 µs (10 symbols) | IEEE 802.15.4-2015, CSL IE | phase, period |
