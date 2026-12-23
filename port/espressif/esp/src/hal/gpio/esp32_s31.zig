@@ -158,6 +158,7 @@ fn select_hp_mux(pin: u3) void {
 pub fn set_function(pin: u6, function: u3) void {
     require_pin(pin);
     shared.guarded_modify(microzig.interrupt, &pads[pin], .{ .MCU_SEL = function });
+    if (!is_p4 and pin < 8) select_hp_mux(@intCast(pin));
 }
 
 pub fn set_pull(pin: u6, down: bool, up: bool) void {
