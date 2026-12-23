@@ -55,12 +55,14 @@ Every build reports Thread 1.4, the version OpenThread implements. A node that r
 invites IEEE 802.15.4-2015 frames: its CSL children, and neighbours probing link metrics, send them
 (`message_framer.cpp:PrepareMacHeaders`, gated by `mle.cpp:IsCslSupported` on the parent's version).
 
-So a chip ships Thread only once its driver has enhanced ACK with security, and timed transmit and
-receive. `Node.init` refuses a radio without them. The nRF52840 driver has them when built with
-`ieee802154_enhanced`; the ESP driver sends no secured enhanced ACK. That driver work has its own design,
-[ieee802154-enhanced.md](ieee802154-enhanced.md). Its consumer trace says how each 1.4 platform call
-maps to the radio; the tables below say when. Reporting 1.1 would let a
-node ship without them, but also without CSL and link metrics.
+So a chip ships Thread only once its driver has enhanced ACK with security, timed transmit and
+receive, and `receive_after_transmit`, which leaves the receiver on after a transmission with no call
+from the node ("After a transmit"). `Node.init` refuses a radio without them. The nRF52840, ESP32-C6 and
+ESP32-H2 drivers have them when built with `ieee802154_enhanced`. That driver work has its own design,
+[ieee802154-enhanced.md](ieee802154-enhanced.md), and [esp-openthread.md](esp-openthread.md) for the
+ESP chips. The consumer trace in the first says how each 1.4 platform call maps to the radio; the
+tables below say when. Reporting 1.1 would let a node ship without them, but also without CSL and
+link metrics.
 
 ### 4. One context, no RTOS
 
@@ -94,7 +96,8 @@ Files in `modules/openthread/`:
 - `src/settings.zig`: `otPlatSettings*` over a key-value store.
 - `src/crypto.zig`, `src/platform.zig`: crypto hooks; entropy, logging, reset.
 - `src/cli.zig`, `src/cli.cpp`: OpenThread's command line, behind the `cli` build option.
-  `examples/nordic/nrf5x/src/openthread_cli.zig` is a node that uses it.
+  `examples/nordic/nrf5x/src/openthread_cli.zig` and `examples/espressif/esp/src/openthread_cli.zig`
+  are nodes that use it, over the serial side in `examples/shared/openthread_console.zig`.
 - `src/shim.cpp`: the calls into OpenThread's core that its C API lacks ("Stored before spent").
 - `src/root.zig:Node`: lifecycle, `process`, and the translated OpenThread C API as `c`.
 - `include/openthread-core-microzig-config.h`: every OpenThread option we set.

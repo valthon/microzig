@@ -1027,7 +1027,13 @@ destinationless version 0 frames before the software sees them.
   options. The portable entropy arm and `entropy_fill` compile with `rng_sar_entropy` alone
   (proposal 10).
 - `examples/espressif/esp/src/openthread_cli.zig`: one source for both chips, built FTD and MTD for
-  each, using the module's `cli` and the lazy dependency as the nRF example does.
+  each, using the module's `cli` and the lazy dependency as the nRF example does. The two examples
+  share `examples/shared/openthread_console.zig`; each supplies its serial port and clock. The build
+  fixes ReleaseSmall, since the driver offers timed operations in no other mode, and leaves out
+  unwind tables, which this layout would load into RAM. The settings are in five sectors of an
+  unflagged data partition named `openthread` with subtype `0x40`. `stats` prints the count of each
+  fault reason, and a fault is also printed when it occurs. That text and OpenThread's log go through
+  the command line's output, which never waits for the host as the USB logger does.
 - `scripts/image_compare.sh` proves the opt-in for each step (Implementation steps).
 
 ### 15. RX after a transmission
@@ -1230,7 +1236,8 @@ of its detections. The driver tries again until the scan's end time and reports 
 measured, or Aborted if it measured nothing
 (esp-ieee802154-coex.md, [Refused scan pieces](esp-ieee802154-coex.md#refused-scan-pieces)). The adapter then reports
 that level, or the scan without a value. Beside a connected station the level can miss what was sent
-during the Wi-Fi slots, and the documentation of the ESP example must say so.
+during the Wi-Fi slots. The command-line example has no Wi-Fi, so its scans have the radio to
+themselves; its README says so, and what changes in an image that adds Wi-Fi.
 
 **The host test.** The table of driver calls and the translation of a `TxRequest` into the reducer's
 call are in `portable.zig`, which only builds for the chip. A test with its own table would pass
@@ -1975,9 +1982,7 @@ Rejected:
 
 ## Code map
 
-Planned changes; files marked new do not exist yet.
-
-- `drivers/src/ieee802154/keys.zig` (new): key slots, counters and the return rule, seal history,
+- `drivers/src/ieee802154/keys.zig`: key slots, counters and the return rule, seal history,
   probing table (moved from nRF). `TxPlan.prepare_hashed` takes the port's SHA-256 for the payload
   digest, which every secured TX needs for the resend that may follow; the software hash, `prepare`'s,
   is most of the flash that a `transmit` from a cold cache would fetch. `TxPlan.hash_header` hashes a resend's header before the mask, and
@@ -1986,17 +1991,17 @@ Planned changes; files marked new do not exist yet.
   drivers and required by the OpenThread adapter (ieee802154-enhanced.md decision 6 and its
   consumer table), and the `tx_at_lead_us` slot, implemented by this driver alone and passed on by
   the adapter as the bus latency (decision 7 there).
-- `port/espressif/esp/src/hal/radio/ieee802154/portable_enhanced.zig` (new): ACK build and seal, TX
+- `port/espressif/esp/src/hal/radio/ieee802154/portable_enhanced.zig`: ACK build and seal, TX
   launch security, CSL phase, Q, windows, radio deadline. Called from Resolve.
 - `port/espressif/esp/src/hal/radio/ieee802154/portable_core.zig`: `Tx.receive_after`, its
   application at the terminals, the pending-ACK test and the stale-arm test (proposal 15); the scan
   limit at admission (proposal 16), and the end time, highest level and restart of a scan in pieces.
   `reference_model.zig` and `portable_matrix.zig`: the same rules in the oracle.
-- `port/espressif/esp/src/hal/radio/ieee802154/portable_ack_first.zig` (new): the ACK step of
+- `port/espressif/esp/src/hal/radio/ieee802154/portable_ack_first.zig`: the ACK step of
   proposal 17: admission, the offsets parse, the source match over words, the build in place.
-  `portable_enhanced.zig` keeps the TX side and loses `prepare_ack`; its `stage_and_verify` stays for
-  TX. `portable_core.zig`: `settle` calls the step and passes its outcome to `finish_data`; the clear
-  mask that the outcome leaves to the settlement; the ACK DMA buffer's layout; the prepared words and
+  `portable_enhanced.zig` has the TX side, `stage_and_verify` among it. `portable_core.zig`: `settle`
+  calls the step and passes its outcome to `finish_data`; the clear mask that the outcome leaves to the
+  settlement; the ACK DMA buffer's layout; the prepared words and
   valid bits of the source-match generations and, in the enhanced state, of the CSL and probing peers.
   `portable_mac.zig`: the register writes of the step, the clear of the sampled MAC latches, the raw
   ticks of the previous sample, the service's state, the date that `read` puts into the evidence,
@@ -2004,7 +2009,7 @@ Planned changes; files marked new do not exist yet.
   setters of the keys, CSL and probing prepare outside the mask, the peers' words included, and publish
   under it. `portable_core.zig:masked_text` is the section of every function that the driver runs under
   its mask only from a task; `masked_call` keeps its body out of the caller.
-- `port/espressif/esp/src/hal/radio/ieee802154/portable_ack_bench.zig` (new): the holds and the readings
+- `port/espressif/esp/src/hal/radio/ieee802154/portable_ack_bench.zig`: the holds and the readings
   of GAP-enhack and GAP-mask. Only an enhanced image whose root sets both
   `esp_ieee802154_launch_bench` and `esp_ieee802154_ack_bench` contains them.
 - *Where a service starts*, with the opt-in. Each of these starts it once, after it has taken the mask
@@ -2041,42 +2046,44 @@ Planned changes; files marked new do not exist yet.
 - `port/espressif/esp/src/hal/radio/ieee802154/portable_core.zig:call_inner` returns the event of a
   `poll` without its FCS in these images, and `portable.zig:poll` fills it in after the unmask.
   `finish_data` copies with `words.zig:copy` (proposal 17, "Less work under the mask").
-- `port/espressif/esp/src/hal/radio/ieee802154/portable_ack_costs.zig` (new): the cost of each stage
+- `port/espressif/esp/src/hal/radio/ieee802154/portable_ack_costs.zig`: the cost of each stage
   of the step for each chip and level, of the tails and gaps in A and of a section that launches an
   untimed TX, and the tests over them (proposal 17).
 - `reference_model.zig`, `portable_matrix.zig`, `portable_fixture.zig`: the admission and the outcome
-  as rules, the new trace order, and a ledger of every executor call.
-- `port/espressif/esp/src/hal/radio/ieee802154/portable_ack_witness.zig` (new): the comparison of the
+  as rules, the trace order, and a ledger of every executor call.
+- `port/espressif/esp/src/hal/radio/ieee802154/portable_ack_witness.zig`: the comparison of the
   reducer and the batch, before the ACK step and at each of its calls, for the host executors.
 - `port/espressif/esp/src/hal/radio/ieee802154/portable_timing.zig`: `rounded_symbols_us` takes a
   `u32`, for the end time of a scan (proposal 16), and the length of a piece.
-- `port/espressif/esp/src/hal/radio/ieee802154/portable_assessment.zig` (new): the ED_SCAN_CFG write
+- `port/espressif/esp/src/hal/radio/ieee802154/portable_assessment.zig`: the ED_SCAN_CFG write
   before every ED and CCA, with ED_SAMPLE_MODE in every build. A detection's length fits the 13 bits that the launch trace keeps of it.
-- `port/espressif/esp/src/hal/radio/ieee802154/portable_calls.zig` (new): the driver's call table
+- `port/espressif/esp/src/hal/radio/ieee802154/portable_calls.zig`: the driver's call table
   and the `TxRequest` translation, generic over the handle; `portable.zig` instantiates it (proposal
   16).
 - `port/espressif/esp/src/hal/radio/ieee802154_pause.zig`, `association_episode.zig`: the owed idle
   RX of a TX that the pause's Sleep ended (proposal 15).
-- `modules/openthread/src/radio_requirements.zig` (new): `required`, `required_calls` and their
+- `modules/openthread/src/radio_requirements.zig`: `required`, `required_calls` and their
   check, used by `radio.zig` and by the ports' tests (proposal 16).
-- `port/espressif/esp/src/hal/radio/ieee802154/portable_entropy.zig` (new): `entropy_fill` and
+- `port/espressif/esp/src/hal/radio/ieee802154/portable_entropy.zig`: `entropy_fill` and
   the entropy arm (proposal 10, table 4).
-- `port/espressif/esp/src/hal/sha.zig:block` (new function): one SHA-256 block over a caller's state.
-- `port/espressif/esp/src/hal/ecc.zig:multiply_constant_latency` (new function).
+- `port/espressif/esp/src/hal/sha.zig:sha256_block`: one SHA-256 block over a caller's state.
+- `port/espressif/esp/src/hal/ecc.zig:multiply_constant_latency`: the P-256 multiply behind
+  the `Crypto` hook.
 - `port/espressif/esp/src/hal/rng.zig`: `sar_entropy`, `hold_rf`, `release_rf` and
-  `random_u32_checked` (new functions), behind `rng_sar_entropy`. The PHY bring-up and close
-  functions of proposal 10's table call `hold_rf` and `release_rf`, behind the same option: on
-  main `radio/osi.zig`, `radio/bluetooth.zig`, `radio/ieee802154/portable_variant.zig` and
-  `radio/esp32_h2_bluetooth.zig`; on #169 `radio/ble/esp32_c6.zig` in place of
-  `radio/bluetooth.zig`. The source check of proposal 10 is a new host test in the port.
+  `random_u32_checked`, behind `rng_sar_entropy`. The PHY bring-up and close
+  functions of proposal 10's table call `hold_rf` and `release_rf`, behind the same option:
+  `radio/osi.zig`, `radio/ble/esp32_c6.zig`, `radio/ieee802154/portable_variant.zig` and
+  `radio/esp32_h2_bluetooth.zig`. The source check of proposal 10 is a host test in the port.
 - `port/espressif/esp/src/hal/efuse.zig`: `MAC_EXT`, EUI-64.
 - `modules/openthread/src/crypto.zig`, `owner.zig`, `root.zig`, `build.zig`: fallible `.aes` hook,
   the `SarEntropy` hook type in `owner.zig` and the optional `Node.Init.sar_entropy` that
   `Node.init` calls around `otInstanceInit`, image-wide `Crypto` hooks, `ecp.c` force-include
   header and replacements, SHA-256 block.
-- `examples/espressif/esp/src/openthread_cli.zig` (new): passes `entropy_fill` as `.entropy` and
+- `examples/espressif/esp/src/openthread_cli.zig`: passes `entropy_fill` as `.entropy` and
   `hal.rng.sar_entropy` as `.sar_entropy`; `examples/nordic/nrf5x/src/openthread_cli.zig` returns
   an error from its AES hook instead of panicking.
+- `examples/shared/openthread_console.zig`: the command line that both examples put on their serial
+  port.
 - Step 5 only: `port/espressif/esp/src/hal/radio/ieee802154.zig` loses the legacy secured-ACK path
   (`arm_enhanced_ack`, the `enhanced_ack` branch of its event service and option); its
   `configure_security` and `ieee802154/header.zig:seal_software` stay for its secured TX.

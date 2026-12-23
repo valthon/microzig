@@ -1608,7 +1608,7 @@ pub fn build(b: *std.Build) void {
     };
 
     const flash_table_writes = b.addWriteFiles();
-    const flash_table_bytes = flash_test_partition_table();
+    const flash_table_bytes = partition_table_with("mz_flash_test", 0x1000);
     const flash_table_file = flash_table_writes.add("selftest_flash_partitions.bin", &flash_table_bytes);
     const partition_table = b.createModule(.{
         .root_source_file = mz_dep.path("port/espressif/esp/src/hal/partition_table.zig"),
@@ -2261,6 +2261,66 @@ pub fn build(b: *std.Build) void {
             });
     }
     add_zigbee_examples(b, mb, optimize, maybe_example, app_partition_size, antenna);
+    add_openthread_examples(b, mb, maybe_example, app_partition_size, antenna, ram_placement_checker);
+}
+
+/// OpenThread's command line as a Full and a Minimal Thread Device. The radio driver offers the
+/// timed operations that a node needs only in a ReleaseSmall image, so the optimize mode is fixed.
+fn add_openthread_examples(
+    b: *std.Build,
+    mb: *MicroBuild,
+    selected: ?[]const u8,
+    app_partition_size: ?u32,
+    antenna: Antenna,
+    ram_placement_checker: *std.Build.Step.Compile,
+) void {
+    const optimize: std.builtin.OptimizeMode = .small;
+    const table = b.addWriteFiles().add("openthread_cli_partitions.bin", &partition_table_with("openthread", 0x5000));
+    for ([_]enum { ftd, mtd }{ .ftd, .mtd }) |role| {
+        const name = b.fmt("openthread_cli_{t}", .{role});
+        if (selected) |pattern| if (std.mem.indexOf(u8, name, pattern) == null) continue;
+        b.getInstallStep().dependOn(&b.addInstallFile(table, "firmware/openthread_cli_partitions.bin").step);
+        for ([_]TargetEnum{ .esp32_h2, .esp32_c6, .xiao_esp32_c6 }) |target_enum| {
+            const desc = target_enum.get_target_desc(mb);
+            const fw = mb.add_firmware(.{
+                .name = b.fmt("{s}_{s}", .{ desc.prefix, name }),
+                .target = mb.ports.esp.with_portable_ieee802154(desc.target),
+                .optimize = optimize,
+                .root_source_file = b.path("src/openthread_cli.zig"),
+            });
+            const openthread = b.dependencyLazy("openthread", .{
+                .target = fw.exe.root_module.resolved_target.?,
+                .optimize = optimize,
+                .role = role,
+                .commissioner = role == .ftd,
+                .cli = true,
+                .sha256_block = true,
+                .p256_multiply = true,
+                // The radio archives bring their own.
+                .platform_printf = true,
+                .image = desc.prefix,
+            }) catch return;
+            fw.add_app_import("openthread", openthread.module("openthread"), .{ .depend_on_microzig = true });
+            fw.add_app_import("openthread_console", b.createModule(.{
+                .root_source_file = b.dependency("example_support", .{}).path("openthread_console.zig"),
+                .imports = &.{.{ .name = "lines", .module = b.createModule(.{
+                    .root_source_file = b.dependency("example_support", .{}).path("lines.zig"),
+                }) }},
+            }), .{});
+            // This layout keeps unwind tables in RAM, which the H2 is short of.
+            fw.exe.root_module.unwind_tables = .none;
+            if (target_enum == .xiao_esp32_c6) add_antenna_option(b, fw, antenna);
+            // These hold the module's own notify callback, which the driver calls under its mask.
+            fw.exe.root_module.strip = false;
+            fw.exe.link_emit_relocs = true;
+            const check = b.addRunArtifact(ram_placement_checker);
+            check.addFileArg(fw.exe.getEmittedBin());
+            check.addArg("--esp154");
+            b.getInstallStep().dependOn(&check.step);
+            install_image(mb, fw, app_partition_size);
+            mb.install_firmware(fw, .{ .format = .elf });
+        }
+    }
 }
 
 const ZigbeeChip = enum { esp32h2, esp32c6 };
@@ -2335,13 +2395,13 @@ const BoardExample = struct {
     antenna_option: bool = false,
 };
 
-// ESP-IDF v6.1.1 partitions_singleapp.csv with one extra test sector.
-fn flash_test_partition_table() [0xc00]u8 {
+// ESP-IDF v6.1.1 partitions_singleapp.csv with one more data partition after the app.
+fn partition_table_with(comptime name: []const u8, size: u32) [0xc00]u8 {
     const entries = .{
         .{ "nvs", 1, 2, 0x9000, 0x6000 },
         .{ "phy_init", 1, 1, 0xf000, 0x1000 },
         .{ "factory", 0, 0, 0x10000, 0x100000 },
-        .{ "mz_flash_test", 1, 0x40, 0x110000, 0x1000 },
+        .{ name, 1, 0x40, 0x110000, size },
     };
     // Entry and MD5 formats from v6.1.1 gen_esp32part.py.
     var out: [0xc00]u8 = @splat(0xff);
