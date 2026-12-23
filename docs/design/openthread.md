@@ -263,8 +263,8 @@ crosses into the next enabled lifetime.
 **Recover.** The radio reports a fault ahead of its queue and is already disabled. Poll to null,
 delivering every saved result. Replay `shadow` with the radio disabled, `enable`, mark the
 phase's receive or sleep `unapplied`, then pump. OpenThread sees at most an aborted operation. If `enable` fails, the hardware cannot
-be trusted: call the application's `fatal` hook, which does not return. Faults are counted, for the
-tests to read.
+be trusted: call the application's `fatal` hook, which does not return. Faults are counted by
+reason, for the tests and the examples to read.
 
 ### 4. Entry points × phases
 

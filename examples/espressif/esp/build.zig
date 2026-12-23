@@ -191,6 +191,19 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
     });
     test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = timed_peer_host })).step);
+    const lines_module = b.createModule(.{
+        .root_source_file = b.dependency("example_support", .{}).path("lines.zig"),
+        .target = b.graph.host,
+        .optimize = optimize,
+    });
+    test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = lines_module })).step);
+    const openthread_console_tests = b.addTest(.{ .root_module = b.createModule(.{
+        .root_source_file = b.dependency("example_support", .{}).path("openthread_console.zig"),
+        .target = b.graph.host,
+        .optimize = optimize,
+        .imports = &.{.{ .name = "lines", .module = lines_module }},
+    }) });
+    test_step.dependOn(&b.addRunArtifact(openthread_console_tests).step);
     const coex_udp_loss_tests = b.addTest(.{ .root_module = b.createModule(.{
         .root_source_file = b.path("src/selftest_coex_udp_loss.zig"),
         .target = b.graph.host,

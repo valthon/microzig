@@ -676,7 +676,7 @@ fn check_recovery(self: *Test, phase: Phase, entry: Entry, success: bool) !void 
         self.radio.queue(&.{.{ .energy_scan_done = -55 }});
     }
     self.process();
-    try expect_equal(@as(u32, 1), self.adapter.faults);
+    try expect_equal(@as(u32, 1), self.adapter.fault_total());
     try expect(self.radio.window == null);
     if ((phase == .disabled and entry != .enable) or (entry == .disable and success)) {
         try expect_equal(@as(c.otRadioState, c.OT_RADIO_STATE_DISABLED), plat.otPlatRadioGetState(instance));
@@ -955,7 +955,7 @@ test "all phases drain saved results before recovery or drop them if disabled" {
         self.radio.tx_result = {};
         self.radio.scan_result = {};
         self.process();
-        try expect_equal(@as(u32, 3), self.adapter.faults);
+        try expect_equal(@as(u32, 3), self.adapter.fault_total());
         try expect_equal(phase != .disabled, self.radio.enabled);
         if (phase == .disabled) {
             try expect_equal(@as(usize, 0), self.count);
@@ -965,6 +965,23 @@ test "all phases drain saved results before recovery or drop them if disabled" {
             try expect_equal(@as(u16, 0x1234), self.radio.short);
         }
     }
+}
+
+test "faults are counted by reason while enabled and while disabled" {
+    var self: Test = .{};
+    try enter(&self, .sleep);
+    self.radio.inject_fault(2);
+    self.process();
+    self.radio.inject_fault(1);
+    self.radio.fault.?.reason = .clock_stalled;
+    self.process();
+    try expect_equal(@as(c.otError, c.OT_ERROR_NONE), plat.otPlatRadioDisable(self.instance()));
+    self.radio.inject_fault(4);
+    self.process();
+    try expect_equal(@as(u32, 6), self.adapter.faults.get(.radio_reset));
+    try expect_equal(@as(u32, 1), self.adapter.faults.get(.clock_stalled));
+    try expect_equal(@as(u32, 0), self.adapter.faults.get(.radio_timeout));
+    try expect_equal(@as(u32, 7), self.adapter.fault_total());
 }
 
 const ext: c.otExtAddress = .{ .m8 = .{ 0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef } };
@@ -1513,7 +1530,7 @@ test "shadow setters survive faults raised inside radio dispatch" {
     try expect_equal(@as(c.otError, c.OT_ERROR_NONE), plat.otPlatRadioGetTransmitPower(instance, &power));
     try expect_equal(@as(i8, 0), power);
     try expect_equal(@as(i8, 0), self.radio.power);
-    try expect_equal(@as(u32, 2), self.adapter.faults);
+    try expect_equal(@as(u32, 2), self.adapter.fault_total());
     try expect_equal(@as(u8, 15), self.radio.channel);
 }
 
