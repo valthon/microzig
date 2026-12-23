@@ -943,7 +943,7 @@ fn close_trial(suite: []const u8, radio: Interface, device: *Driver, producer: C
     else
         1;
     // Let the peer finish its previous exchange and restore RX before
-    // requiring the fresh ACK. The longest supported ACK wait is 4464 us.
+    // requiring the fresh ACK. The longest supported ACK wait is 4512 us.
     if (producer == .peer or producer == .rx or producer.owes_ack()) {
         pause_ms(6);
     } else if ((producer == .tx_sfd or producer == .tx_done) and saw_stop and !tx_done and assessment == null) {

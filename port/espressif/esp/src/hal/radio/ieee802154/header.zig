@@ -211,16 +211,16 @@ pub fn receive_ack(ctx: *security.Context, sent: Header, ack_bytes: []u8, pan: u
     return receive_from(ctx, ack_bytes, pan, extended);
 }
 
-/// IEEE 802.15.4-2015 §7.3.2: match by sequence when present; only a
-/// sequence-suppressed ACK needs the received source as destination. Omitting
-/// redundant addressing leaves airtime for security within IDF's ACK window.
-/// IEs end with HT2 (validate_ack_ies).
+/// Build an enhanced ACK. It is addressed to the request's source, as
+/// OpenThread's TxFrame::GenerateEnhAck does: a peer can require that. Without
+/// a source, the sequence number alone matches it. IEs end with HT2
+/// (validate_ack_ies).
 pub fn ack(out: []u8, received: []const u8, aux: ?security.Auxiliary, ies: []const u8) Error!usize {
     const h = try parse(received);
     if (h.version != 2 or received[0] & 0x20 == 0 or received[0] & 7 == 2) return error.InvalidFrame;
     if (h.source.len == 0 and h.sequence == null) return error.UnsupportedFrame;
     try validate_ack_ies(ies);
-    const destination = if (h.sequence == null) h.source else &.{};
+    const destination = h.source;
     const mode: u8 = switch (destination.len) {
         2 => 2,
         8 => 3,
@@ -262,11 +262,27 @@ test "v2 PAN compression, sequence suppression, and enhanced ACK addressing" {
     try std.testing.expectEqual(@as(usize, 9), h.payload_offset);
     var buffer: [125]u8 = undefined;
     const len = try ack(&buffer, &frame, null, &.{});
-    try std.testing.expectEqualSlices(u8, &security.hex("02205a"), buffer[0..len]);
+    try std.testing.expectEqualSlices(u8, &security.hex("02285a34120200"), buffer[0..len]);
     const suppressed = security.hex("61a9341201000200");
     const suppressed_len = try ack(&buffer, &suppressed, null, &.{});
     try std.testing.expectEqualSlices(u8, &security.hex("022934120200"), buffer[0..suppressed_len]);
     for (0..9) |n| try std.testing.expectError(error.InvalidFrame, parse(frame[0..n]));
+}
+
+test "enhanced ACK is addressed to the request's source; without one it matches by sequence" {
+    var buffer: [125]u8 = undefined;
+    const cases = [_]struct { request: []const u8, ack: []const u8 }{
+        // Short source with its own PAN.
+        .{ .request = &security.hex("21a807341201007856feca"), .ack = &security.hex("0228077856feca") },
+        // Extended source, PAN compressed.
+        .{ .request = &security.hex("61e807341201000203040506070809"), .ack = &security.hex("022c0734120203040506070809") },
+        // No source address.
+        .{ .request = &security.hex("21280734120100"), .ack = &security.hex("022007") },
+    };
+    for (cases) |case| {
+        const len = try ack(&buffer, case.request, null, &.{});
+        try std.testing.expectEqualSlices(u8, case.ack, buffer[0..len]);
+    }
 }
 
 test "key lookup matches every identifier mode and source octet" {
@@ -531,7 +547,7 @@ test "generated ACKs refuse a header IE list ended by HT1" {
     var buffer: [125]u8 = undefined;
     // Vendor IE 0x1e of length 1, then HT1 (ID 0x7e): payload IEs would follow.
     try std.testing.expectError(error.InvalidFrame, ack(&buffer, &request, null, &security.hex("010fee003f")));
-    try std.testing.expectEqual(@as(usize, 8), try ack(&buffer, &request, null, &security.hex("010fee803f")));
+    try std.testing.expectEqual(@as(usize, 12), try ack(&buffer, &request, null, &security.hex("010fee803f")));
 }
 
 test "ACK header IE validator requires HT2 as the only terminator" {
@@ -610,25 +626,25 @@ test "software TX fallback covers MIC-only data and empty encrypted ACKs" {
     }
 }
 
-test "H2 unsecured request gets sequence-only enhanced ACK with configured IEs" {
+test "H2 unsecured request gets an enhanced ACK to its source with configured IEs" {
     const request = security.hex("21ec015432020000000000000001000000000000004d5a53434407");
     var buffer: [125]u8 = undefined;
     const len = try ack(&buffer, &request, null, &security.hex("010fee803f"));
-    try std.testing.expectEqualSlices(u8, &security.hex("022201010fee803f"), buffer[0..len]);
+    try std.testing.expectEqualSlices(u8, &security.hex("022e0154320100000000000000010fee803f"), buffer[0..len]);
     const h = try parse(buffer[0..len]);
     try std.testing.expect(h.auxiliary == null);
     try std.testing.expectEqual(@as(?u8, 1), h.sequence);
 }
 
-test "all bench ACK sizes leave preparation margin in IDF default window" {
+test "all bench ACK sizes fit the default version 2 window" {
     const request = security.hex("21ec015432020000000000000001000000000000004d5a53434407");
     var buffer: [125]u8 = undefined;
     for (0..8) |level| {
         const aux: ?security.Auxiliary = if (level == 0) null else .{ .level = @intCast(level), .counter = 42, .id = .{ .mode = 1, .index = 1 } };
         const len = try ack(&buffer, &request, aux, &security.hex("010fee803f"));
         // 12-symbol turnaround + six PHY octets + MAC/FCS; 16 us/symbol.
-        // Worst case is 30 MAC octets: 88 symbols, 320 us remaining.
-        try std.testing.expect(len <= 30);
-        try std.testing.expect(12 + (6 + len + 2) * 2 <= 88);
+        // Worst case is 40 MAC octets: 108 symbols.
+        try std.testing.expect(len <= 40);
+        try std.testing.expect(12 + (6 + len + 2) * 2 < (@import("../ieee802154_tx.zig").Config{}).completion_wait_symbols(2));
     }
 }

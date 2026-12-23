@@ -90,6 +90,10 @@ test "wire/ack_identity_and_deadline" {
     var ack_dma: [128]u8 = undefined;
     try frame.enhanced_ack(&ack_dma, &v2, true);
     try std.testing.expectEqualSlices(u8, &.{ 0x12, 0x29, 0x34, 0x12, 2, 0 }, frame.decode_rx_dma(&ack_dma).?.bytes);
+    // A sequence number does not replace the destination.
+    const sequenced = [_]u8{ 0x61, 0xa8, 7, 0x34, 0x12, 1, 0, 2, 0 };
+    try frame.enhanced_ack(&ack_dma, &sequenced, false);
+    try std.testing.expectEqualSlices(u8, &.{ 2, 0x28, 7, 0x34, 0x12, 2, 0 }, frame.decode_rx_dma(&ack_dma).?.bytes);
 }
 
 test "wire/secured_and_ie" {
