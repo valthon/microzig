@@ -4,6 +4,7 @@ const std = @import("std");
 const microzig = @import("microzig");
 const clocks = @import("../clocks/esp32_s31.zig");
 const logic = @import("s31.zig");
+const route = @import("../interrupt_route_s31.zig");
 const guard = @import("../primary_guard.zig");
 const irq = microzig.cpu.interrupt;
 const peripherals = microzig.chip.peripherals;
@@ -138,15 +139,19 @@ pub fn Channel(comptime bus: Bus, comptime index: u3, comptime direction: Direct
             const cs = microzig.interrupt.enter_critical_section();
             defer cs.leave();
             if (irq.current_level() != 0) return error.Busy;
+            try self.check_claim(interrupt);
+            try self.claim_checked(interrupt);
+        }
+
+        fn check_claim(self: *Self, interrupt: ?microzig.cpu.Interrupt) Error!void {
             try state.channels.can_claim(index, direction, self);
             if (interrupt) |line| {
-                const number = @backingInt(line);
-                if (number == 0 or number == 6) return error.InvalidInterrupt;
-                if (interrupt_owners[number] != null or irq.is_enabled(line)) return error.Busy;
-                for (std.meta.tags(irq.Source)) |interrupt_source| {
-                    if (irq.get_mapped_interrupt(interrupt_source) == line) return error.Busy;
-                }
+                try route.check_available(source(), line);
+                if (interrupt_owners[@backingInt(line)] != null) return error.Busy;
             }
+        }
+
+        fn claim_checked(self: *Self, interrupt: ?microzig.cpu.Interrupt) Error!void {
             if (state.channels.count == 0) {
                 try state.clock.claim(switch (bus) {
                     .ahb => .ahb_dma,
@@ -490,12 +495,16 @@ pub fn Copy(comptime bus: Bus, comptime index: u3) type {
             guard.require_primary();
             const cs = microzig.interrupt.enter_critical_section();
             defer cs.leave();
+            if (irq.current_level() != 0) return error.Busy;
+            try self.tx.check_claim(tx_interrupt);
+            try self.rx.check_claim(rx_interrupt);
+            if (tx_interrupt != null and tx_interrupt == rx_interrupt) return error.Busy;
             const selector = try state.memory_selectors.claim(self, logic.memory_selector_mask(bus));
-            self.tx.claim(tx_interrupt) catch |err| {
+            self.tx.claim_checked(tx_interrupt) catch |err| {
                 state.memory_selectors.release(self);
                 return err;
             };
-            self.rx.claim(rx_interrupt) catch |err| {
+            self.rx.claim_checked(rx_interrupt) catch |err| {
                 try self.tx.deinit();
                 state.memory_selectors.release(self);
                 return err;

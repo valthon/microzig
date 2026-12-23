@@ -560,13 +560,22 @@ pub const PeripheralLease = struct {
         peripheral_leases += 1;
     }
 
-    /// Reset is distinct from acquiring a gate, and requires exclusive ownership.
-    pub fn reset(self: *PeripheralLease) LeaseError!void {
+    /// Check reset admission without touching hardware. Hold an outer critical
+    /// section through reset when reserving driver fault state between them.
+    pub fn check_reset(self: *PeripheralLease) LeaseError!void {
         @import("../primary_guard.zig").require_primary();
         const cs = microzig.interrupt.enter_critical_section();
         defer cs.leave();
         const state = find_lease(self) orelse return error.Unavailable;
         if (state.head != self or self.next != null) return error.Busy;
+    }
+
+    /// Reset is distinct from acquiring a gate, and requires exclusive ownership.
+    pub fn reset(self: *PeripheralLease) LeaseError!void {
+        @import("../primary_guard.zig").require_primary();
+        const cs = microzig.interrupt.enter_critical_section();
+        defer cs.leave();
+        try self.check_reset();
         const binding = peripheral_gate(self.peripheral);
         binding.reset(shared, microzig.interrupt);
         // Group reset restores FLASHBOOT protection. Disable it before returning.
