@@ -11,6 +11,8 @@ test {
     _ = @import("dmac_tests.zig");
     _ = @import("adc.zig");
     _ = @import("adc_tests.zig");
+    _ = @import("eic.zig");
+    _ = @import("eic_tests.zig");
     _ = @import("sercom.zig");
     _ = @import("sercom_rates.zig");
     _ = @import("sercom_tests.zig");

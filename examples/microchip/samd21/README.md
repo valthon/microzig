@@ -14,6 +14,7 @@
 | `neopixels` turns a rainbow around the ten NeoPixels | yes | no |
 | `neopixel_self_test` checks the NeoPixel driver and the time sharing of its SERCOM | yes | no |
 | `adc_self_test` checks the ADC driver, the DAC and the analog sensors | yes | no |
+| `eic_self_test` checks the external interrupt driver and a timer capture of a pin | yes | no |
 
 File names start with the target, such as `circuit_playground_express-blinky.uf2`.
 
@@ -61,6 +62,7 @@ The first four bytes name the test:
 - `UA21`: UART
 - `NP21`: NeoPixels
 - `AD21`: ADC
+- `EI21`: external interrupts
 
 ## Startup self-test
 
@@ -221,6 +223,18 @@ direct sunlight. Nothing may be connected to pads A0 and A4. It keeps the speake
 
 The readings of A4 with its pull-up and its pull-down on are stored but not judged. The data sheet
 does not say whether a pull works on an analog pin.
+
+## External interrupt self-test
+
+`eic_self_test` makes its own edges and counts the calls of the driver. It inverts the polarity of the
+accelerometer's interrupt pin over I2C, and it switches the pull resistor of pad A4 between up and down. Nothing
+may be connected to pads A0, A4 and A5.
+
+Then it holds A4 low for 400 µs of a 1 ms period and measures both times with TC3, which gets the level of the
+pin through the event system without the CPU.
+
+If only the checks that use A4 fail and the levels at 0x30 of the record are not 0x55, the pull does not work
+while the interrupt controller has the pin, which the data sheet does not say.
 
 ## Flash result
 
@@ -546,6 +560,43 @@ A count goes from 0 to 4096, the supply. A reading that failed is stored as 0x10
 | 7 | The light sensor is not saturated |
 
 Results are 0 for none, 1 `Timeout`, 2 `ChannelInUse`, 3 `ChannelLocked`, 4 `Busy` and 5 `NotReady`.
+
+### External interrupt record
+
+| Offset | Field |
+| --- | --- |
+| 0x00 | Magic bytes `45 49 32 31` (`EI21`) |
+| 0x04 | Version, currently 1 |
+| 0x08–0x0C | Pass and fail bitmasks |
+| 0x10 | Nominal CPU frequency in Hz |
+| 0x14 | Result, below, of an `attach` of A5 while A0 holds the line of both |
+| 0x18–0x20 | Calls for four pulses of the accelerometer's pin: rising edges, falling edges, both |
+| 0x24–0x2C | The same for four pulses of A4 |
+| 0x30 | Levels of A4 after each of these pulls, up and down in turn, the first in bit 0. 0x55 if the pull works |
+| 0x34 | Calls after `attach` without an edge |
+| 0x38–0x3C | Calls while interrupts are masked, during which there are two edges, and after that |
+| 0x40 | Calls for an edge right before `detach` |
+| 0x44 | Calls when the first one makes another edge |
+| 0x48–0x4C | CPU cycles of the low time and the period, as the CPU made them |
+| 0x50–0x54 | The same, as the timer measured them |
+| 0x58 | INTFLAG of the timer after the period |
+| 0x5C | First error where none is expected |
+| 0x60–0xB8 | Zero |
+| 0xBC | CRC-32 |
+
+| Bit | Check |
+| --- | --- |
+| 0 | `Busy` for a second pin on a line and for a second `attach`, and the line is free after `detach` |
+| 1 | 4, 4 and 8 calls for the accelerometer's pin |
+| 2 | 4, 4 and 8 calls for A4, and the levels follow the pull |
+| 3 | No call without an edge |
+| 4 | Two masked edges give one call, after the mask |
+| 5 | No call after `detach`, also for the next user of the line |
+| 6 | An edge during a call gives another one |
+| 7 | The timer's times are within 200 cycles of the CPU's |
+
+Results are 0 for none, 1 `Busy`, 2 `Timeout`, 3 `ChannelInUse`, 4 `ChannelLocked`, 5 `UnsupportedPull`, 6 an I2C
+error, and 255 not run.
 
 ### Hang record
 

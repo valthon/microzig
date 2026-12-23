@@ -38,6 +38,8 @@ their own design: [DMAC](samd21-dmac.md), [SERCOM](samd21-sercom.md), and one fo
   flash, and the adapters to the base driver interfaces.
 - `port/microchip/samd21/src/hal/dmac.zig`: DMA channels, described in [DMAC](samd21-dmac.md).
 - `port/microchip/samd21/src/hal/adc.zig`: analog readings, described in [ADC](samd21-adc.md).
+- `port/microchip/samd21/src/hal/eic.zig`: pin interrupts and pin events, described in
+  [external interrupts](samd21-eic.md).
 - `port/microchip/samd21/build.zig`: the chip and board targets, with the memory each may use.
 - `port/microchip/samd21/src/hal/atomic.zig`: the atomic library calls the compiler emits, since
   ARMv6-M has no exclusive access instructions. Portable drivers use them.
@@ -421,6 +423,7 @@ Which of them have passed on a board, and what a board still has to show, is in 
 | Driver | Serves | Needs |
 | --- | --- | --- |
 | `hal/adc.zig` ([ADC](samd21-adc.md)) | light sensor, thermistor, proximity sensor, analog pads | nothing |
+| `hal/eic.zig` ([external interrupts](samd21-eic.md)) | the accelerometer's interrupt pin, buttons, infrared receiver | nothing |
 
 ## Evidence
 
