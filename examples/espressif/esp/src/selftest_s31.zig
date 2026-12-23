@@ -1048,6 +1048,8 @@ pub fn main() void {
     report.check("i2c_no_peer", bus.passed, " stage={s} i2c={s} seen={s} nacks={d} timeout={s} int_raw=0x{x} sr=0x{x} cmd_done=0x{x} fsm_resets={d} sda={d} scl={d}", .{ bus.stage, bus.instance, bus.seen, bus.nacks, bus.timeout_path, bus.raw, bus.status, bus.commands, bus.resets, bus.sda_level, bus.scl_level });
     const loop = spi_checks.run();
     report.check("spi_fifo_loopback", loop.passed, " stage={s} spi={s} seen={s} mode={d} len={d} at={d} sent=0x{x} read=0x{x} stopped={d} dma_int_raw=0x{x} cmd=0x{x} chunks={d} clock=0x{x} clk_gate=0x{x} sck={d}", .{ loop.stage, loop.instance, loop.seen, loop.mode, loop.length, loop.index, loop.expected, loop.got, loop.stopped, loop.raw, loop.cmd, loop.chunks, loop.clock, loop.clk_gate, loop.sck_level });
+    const dma_loop = spi_checks.run_dma();
+    report.check("spi_dma_loopback", dma_loop.passed, " stage={s} spi={s} seen={s} len={d} at={d} sent=0x{x} read=0x{x} outcome={s} tx_dma={s} rx_dma={s} transferred={d} dma_int_raw=0x{x} cmd=0x{x} dma_conf=0x{x}", .{ dma_loop.stage, dma_loop.instance, dma_loop.seen, dma_loop.length, dma_loop.index, dma_loop.expected, dma_loop.got, dma_loop.outcome, dma_loop.tx_outcome, dma_loop.rx_outcome, dma_loop.transferred, dma_loop.raw, dma_loop.cmd, dma_loop.dma_conf });
 
     const first = hal.rng.random_u32();
     var second: [4]u8 = undefined;

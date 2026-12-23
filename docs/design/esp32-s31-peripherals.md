@@ -3,10 +3,11 @@
 Covers: port/espressif/esp/src/hal.zig, port/espressif/esp/src/hal/drivers.zig, port/espressif/esp/src/hal/clocks/esp32_s31.zig, port/espressif/esp/src/hal/system/esp32_s31.zig, port/espressif/esp/src/hal/gpio/esp32_s31.zig, port/espressif/esp/src/hal/i2c.zig, port/espressif/esp/src/hal/i2c/, port/espressif/esp/src/hal/s31_bus_logic_test.zig, port/espressif/esp/src/hal/spi.zig, port/espressif/esp/src/hal/spi/, port/espressif/esp/src/hal/ledc/, port/espressif/esp/src/hal/rmt.zig, port/espressif/esp/src/hal/rmt/, port/espressif/esp/src/hal/timer.zig, port/espressif/esp/src/hal/timer/, port/espressif/esp/src/hal/gdma.zig, port/espressif/esp/src/hal/gdma/, port/espressif/esp/src/hal/gpio/s31_signals.zig, port/espressif/esp/src/hal/adc/, port/espressif/esp/src/hal/twai/, port/espressif/esp/src/hal/i2s.zig, port/espressif/esp/src/hal/pcnt.zig, port/espressif/esp/src/hal/mcpwm.zig, port/espressif/esp/patches/esp32_s31.zon, examples/espressif/esp/src/selftest_s31.zig, examples/espressif/esp/src/s31_dma_checks.zig, examples/espressif/esp/src/s31_timer_checks.zig, examples/espressif/esp/src/s31_rmt_checks.zig, examples/espressif/esp/src/s31_i2c_checks.zig, examples/espressif/esp/src/s31_spi_checks.zig
 
 Status: reviewed design for [bring-up phase 4](esp32-s31.md#phases-2-and-later).
-Steps 1–7 implement `clocks.PeripheralLease`, `gpio.signals`, finite SRAM
+Steps 1–8 implement `clocks.PeripheralLease`, `gpio.signals`, finite SRAM
 GDMA on HP AHB, AXI and LP AHB, the four TIMG timers, RAM-mode RMT with
-the board LED, the HP I2C master with the portable adapters, and the
-GPSPI2/3 CPU-buffer master with `SPI_Device`. Later steps remain planned.
+the board LED, the HP I2C master with the portable adapters, the GPSPI2/3
+CPU-buffer master with `SPI_Device`, and SPI transfers over AXI GDMA.
+Later steps remain planned.
 
 ## Purpose
 
@@ -132,8 +133,9 @@ vtable signatures. Enabling S31 `hal.drivers` must not enable P4 adapters throug
    then disables requests, stops the DMA direction, establishes idle, clears
    stale peripheral/DMA/CLIC pending state and only then releases ownership.
    Timeout retains the lease and buffers in `fault` if idle cannot be proven.
-   Recovery resets only an exclusively owned block; otherwise require system
-   reset. A new generation cannot inherit an old completion.
+   Recovery resets an exclusively owned block or an independently resettable
+   direction, as in SPI DMA. Otherwise require system reset. A new generation
+   cannot inherit an old completion.
 8. Every poll has a caller deadline and a finite iteration backstop. These bound
    failure handling even if the time source stalls. A completion observed after
    the deadline cannot establish an exact on-wire completion time. Report
@@ -141,6 +143,7 @@ vtable signatures. Enabling S31 `hal.drivers` must not enable P4 adapters throug
    proves otherwise. Do not use ISR arrival order as a timestamp.
    This rule covers transfer completion; a bounded wait for a self-clearing
    handshake bit accepts the bit observed clear after the deadline.
+   SPI DMA relaxes the reporting: see [its result contract](#result-contract).
 9. Register fixes go in `patches/esp32_s31.zon`; never edit generated registers
    or vendor inputs. Compare offsets, access types, widths and reset values
    against IDF before enabling a peripheral namespace.
@@ -974,7 +977,7 @@ machine; the leaf reuses the I2C contract's vectored `gather`/`scatter`.
 TRM v0.2 has no SPI chapter (chapter 41 is "to be added later"), so every
 register fact below cites IDF. Chip-select outputs, dual/quad/octal lines,
 3-wire (SIO) mode, slave mode and an interrupt line are not
-implemented; CS is a GPIO that `SPI_Device` drives. DMA is step 8.
+implemented; CS is a GPIO that `SPI_Device` drives. [DMA](#spi-dma-step-8) is step 8.
 
 | Entry | Admission | Hardware effect |
 | --- | --- | --- |
@@ -1057,7 +1060,7 @@ constructor with no ownership or MMIO read.
 
 | Type | Public entries | ISR contract | Phase family / serialization |
 | --- | --- | --- | --- |
-| SPI `Bus` | `claim`, `configure`, `connect_pins`, `transfer`, `status`, `poll`, `cancel`, `stop`, `recover` | No: `Busy` | Earlier families; foreground-only servicing |
+| SPI `Bus` | `claim`, `configure`, `connect_pins`, `claim_dma`, `transfer`, `transfer_dma`, `status`, `poll`, `cancel`, `stop`, `recover` | No: `Busy` | Earlier families; foreground-only servicing |
 | SPI `Bus` | `diagnostics` | Yes | Claimed, non-consuming snapshot under mask |
 | SPI `Bus` | `deinit` | Yes | Release family; `Busy` while an entry holds the bus |
 | SPI `Bus` | `handle` | Yes | Return adapter reference; no lifecycle change |
@@ -1087,6 +1090,149 @@ The pin is not a lock an ISR waits on: competing state-changing entries,
 including deinit, return `Busy`, and snapshot-only diagnostics may read it.
 Every return clears the pin under the mask, including timeout and fault
 returns.
+
+## SPI DMA (step 8)
+
+One SPI transaction of up to 32768 bytes (18-bit `MS_DATA_BITLEN`,
+SPI:995–1000) moves between DMA SRAM buffers and the shift register without
+the CPU. The bus owns both directions of one AXI GDMA channel pair as private
+storage and drives them through the public `gdma.Channel` entries. There is
+no shared handle, no callback and no interrupt line: only a foreground call
+on the bus advances a transfer, so no ISR can observe a half-made
+transition.
+
+| Entry | Admission | Effect |
+| --- | --- | --- |
+| `Bus.claim_dma(pair)` | configure family; a bus that already has a pair, or a pair with a claimed direction → `Busy` | Claims TX and RX of that AXI pair without interrupt lines and attaches both to this controller's trigger (DMA-map:28–29,60–61). A failure releases what it claimed. The pair stays with the bus until `deinit` |
+| `Bus.transfer_dma(tx, rx, output, input, timeout_us, poll_limit)` | submit family; no pair → `Unavailable`; both sides empty, unequal non-empty lengths or more than 32768 bytes → `InvalidLength`; every used buffer and used descriptor prefix must satisfy invariant 6 and be pairwise disjoint, as `Copy.start` checks its four regions; an ISR → `Busy` | Checks every argument and phase first, then starts RX DMA, starts TX DMA, resets the DMA FIFOs, enables the requests of the used sides (`spi_hal_iram.c:213-226`), programs `USER` and `MS_DLEN`, applies `UPDATE` and triggers the shift, RX before TX as `spi_master.c:735-760`. Returns the generation |
+| `status`, `poll` | as step 7 | One service step, below |
+| `cancel` | as step 7 | No effect on a DMA transfer. GPSPI has no abort that keeps the FIFOs and DMA consistent, and IDF's master has none, so the transaction runs to its end |
+| `stop(timeout_us, poll_limit)` | as step 7 | Checks the stop budget before each DMA service step. On expiry it takes the same fault transition as a service step: requests disabled, generation and loans kept |
+| `recover()` | as step 7 | Below |
+| `deinit()` | as step 7 | Also releases both channels in the same critical section. A ready bus with no unread result has both channels ready, idle and without a terminal, and only bus entries touch them, so their release cannot refuse |
+
+Descriptor storage is `gdma.descriptor_type(.axi)`, one per 4092 bytes of each used
+direction. An unused direction stays claimed and ready; it is never started
+and never consulted for a result. Buffers and descriptors stay borrowed until
+the terminal is polled. CPU-buffer transfers on the same bus are unchanged and
+never enable a DMA request.
+
+While a DMA transfer is active, only its service step reads or clears the
+controller's events. `configure`, `connect_pins`, `claim_dma`, both submissions
+and the blocking aliases check for it first and refuse without touching an
+event, so a refused call cannot lose the transfer's TRANS_DONE.
+
+### Phases and service
+
+A DMA transfer has two ways to go: it completes, or the bus faults.
+
+| Phase | Hardware | Left by |
+| --- | --- | --- |
+| ready | Shift and both channels idle, requests disabled | `transfer_dma` → active |
+| active | Shift and DMA running | A service step sees completion → ready with `done`; it sees any failure → fault |
+| fault | Requests disabled; DMA may still hold descriptors; loans retained | `recover` → ready with the failed result |
+
+A service step samples the clock and checks the deadline first; when it has
+expired, the bus faults without polling the channels. Otherwise it calls
+`Channel.poll` once on each used channel that has not reported yet and keeps
+the completion it returns. It records the controller last, so a FIFO error that
+latches while the channels are polled is still seen. It applies the first
+matching row:
+
+| Seen | Result |
+| --- | --- |
+| A FIFO error latched in this transfer, a used channel that reported a failure, or an expired deadline | Disable requests, keep the cause, enter fault |
+| TRANS_DONE latched, `CMD.USR` reads 0, and every used channel has reported success for its full length | Disable requests, publish `done` with every byte |
+| Anything else | Stay active |
+
+The bus owns the one deadline. The channels get the same limits, sampled
+later and spent at the same rate, so they act only as a backstop. A channel
+that sees a DMA error stops itself, possibly while the shift still runs. That
+is the one exception to the step-3 rule that the client ends its requests before
+a DMA stop. It is safe because `LINK_STOP` only ends the channel's own
+descriptor walk: the unanswered requests at most overflow or starve the SPI
+FIFO of a transfer that has already failed, and `recover` resets both sides.
+A stopped channel that cannot get its descriptors back never reports; the
+deadline then faults the bus. The bus does not look at channel phases.
+
+The watched events are TRANS_DONE, the master async-FIFO errors and, for each
+used direction, `DMA_INFIFO_FULL_ERR` (RX) and `DMA_OUTFIFO_EMPTY_ERR` (TX),
+asserted against the generated layout. All of them are cleared before the DMA
+FIFOs are reset for each transfer. IDF's master clears the last two before
+each transfer and never reads them. `RX_EOF_EN` stays 0, so the RX EOF comes
+from the end of the transaction (`spi_ll.h:301,473-480`).
+
+`transfer_dma` takes the transaction deadline from its entry sample and checks
+it once more just before it triggers the shift. The channel starts and `UPDATE`
+have their own bounded operations. Every refusal
+comes before the first channel start and leaves the bus ready with no result.
+After that start the operation is accepted: a failed step (the TX channel's
+own start, an `UPDATE` that never clears, or a deadline that check finds expired)
+faults the bus without triggering
+the shift, and the call still returns the generation. The clock is not read with
+interrupts masked, so an interrupt between the check and the trigger can still
+start a transfer whose deadline has just passed; the next service step then
+faults it. `recover` clears it like
+any other fault.
+
+`recover` resets and reconfigures the controller as in step 7, which also ends
+every DMA request. It then calls `gdma.Channel.abort` on both channels, which is harmless for
+one that is already idle, and publishes one result: the kept cause, with no
+bytes. A failed step leaves the bus in fault with its loans, and `recover` may
+be called again. If it keeps failing, only a system reset frees the bus.
+
+`Channel.abort(poll_limit)` is the one GDMA addition. It exists for AXI only,
+is foreground-only, and needs the peripheral's requests to have ended. It sets
+`IN/OUT_CMD_DISABLE` (TRM §3.4.4, no new bus commands), waits a bounded number
+of reads for `IN/OUT_RESET_AVAIL` (TRM Registers 3.130 and 3.131, "reset is
+valid"), checks that it still owns the faulted channel, pulses the channel reset, clears `CMD_DISABLE`, restores the
+channel configuration and clears every latched event of that direction. IDF exposes the same bits as `axi_dma_ll_rx/tx_abort`
+and `..._is_reset_avail`. The channel can then no longer reach memory, whatever
+the descriptor owner bits say, so it returns to ready without a terminal and
+its claim and route stay. If the bit never sets, the channel stays in fault and
+the call returns `Failed`. Unlike the block reset of `Channel.recover` and
+`Copy.recover`, it does not disturb other AXI channels, so both SPI buses can
+fault and recover independently.
+
+### Result contract
+
+- `done` means every byte moved, and it is the only success.
+- Any other result means the transfer failed. The buffers' contents are
+  undefined and the number of bytes on the wire is unknown.
+- The outcome names a cause that was seen (`fifo_error`, `dma_fault` or
+  `timeout`). When several happen close together, or a completion and the
+  deadline do, which one is reported is unspecified. Callers must not depend
+  on it. The raw events and the channel outcomes are in `diagnostics()`.
+- The deadline bounds how long the driver waits. It does not promise that the
+  wire is quiet at that moment.
+
+### Limits
+
+- RX descriptors carry the exact remaining length. IDF rounds each RX
+  descriptor up to 4 bytes (`spi_common.c:410-412`) because it may bounce into
+  its own buffer. Here the caller loans the exact buffer; the board check
+  covers odd lengths and every byte alignment, with guard bytes around the
+  buffer. IDF asks for word-aligned buffers; this driver does not.
+- No cache maintenance: internal SRAM on S31 is not reached through the L1
+  cache. P4 defines `SOC_CACHE_INTERNAL_MEM_VIA_L1CACHE`
+  (`soc/esp32p4/include/soc/soc_caps.h:189`) and S31's `soc_caps.h` does not;
+  PSRAM buffers remain rejected.
+- In-place duplex (`tx` and `rx` overlapping) is `OverlappingMemory`.
+
+The `spi_dma_loopback` check runs both controllers in turn with the step-7
+pads at 1 MHz. It checks each refusal in the table above, full-duplex loopback
+at lengths around the 64-byte buffer and the descriptor boundaries, TX-only and
+RX-only transfers, a CPU-buffer transfer on the same bus afterwards, `stop`
+during a transfer (requires `done` with every byte), and a transfer whose
+deadline is shorter than its wire time (requires fault, `recover`, one
+unsuccessful result with no bytes, then a good loopback). The deadline case
+runs while the other bus also holds a channel pair. It cannot prove CS
+timing, external DMA throughput or high-speed pad timing. The check runs only
+in primary `main` before secondary launch.
+
+Prior art: `gdma.Copy` owns a channel pair the same way and supplies the
+memory checks; the step-7 machine supplies generations,
+the terminal slot and fault recovery.
 
 ## Evidence
 

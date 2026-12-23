@@ -100,12 +100,23 @@ pub const Budget = struct {
         return .{ .start = start, .ticks = ticks, .polls = polls };
     }
 
+    pub fn elapsed(self: *const Budget, now: u52) bool {
+        return now -% self.start >= self.ticks;
+    }
+
     pub fn expired(self: *Budget, now: u52) bool {
-        if (self.polls == 0 or now -% self.start >= self.ticks) return true;
+        if (self.polls == 0 or self.elapsed(now)) return true;
         self.polls -= 1;
         return false;
     }
 };
+
+test "the elapsed check leaves the poll count alone" {
+    const budget = try Budget.init(100, 10, 1, 16);
+    try std.testing.expect(!budget.elapsed(259));
+    try std.testing.expect(budget.elapsed(260));
+    try std.testing.expectEqual(@as(u32, 1), budget.polls);
+}
 
 pub fn Channels(comptime pairs: usize) type {
     return struct {

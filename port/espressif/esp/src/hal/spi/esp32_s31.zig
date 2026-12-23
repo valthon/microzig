@@ -1,8 +1,9 @@
-//! S31 GPSPI2/GPSPI3 master over the CPU data buffer: modes 0–3, MSB- or
+//! S31 GPSPI2/GPSPI3 master over the CPU data buffer or AXI GDMA: modes 0–3, MSB- or
 //! LSB-first, single-line MOSI/MISO, full duplex or one direction, any
-//! finite length in chunks of at most 64 bytes, stop and recovery. No CS
+//! finite length in CPU chunks of at most 64 bytes or one DMA transaction
+//! of up to 32768 bytes, with stop and recovery. No CS
 //! output (`SPI_Device` drives a GPIO chip select), no dual/quad/octal
-//! lines, no slave mode, no interrupt line and no DMA.
+//! lines, no slave mode and no interrupt line.
 //! TRM v0.2 has no SPI chapter (ch. 41 "to be added later"); addresses from
 //! its memory map, everything else from IDF v6.1.1:
 //! esp_hal_gpspi/esp32s31/include/hal/spi_ll.h:256-282 (master init),
@@ -15,6 +16,7 @@ const std = @import("std");
 const microzig = @import("microzig");
 const shared = @import("shared-registers");
 const clocks = @import("../clocks/esp32_s31.zig");
+const gdma = @import("../gdma/esp32_s31.zig");
 const dma_logic = @import("../gdma/s31.zig");
 const vectors = @import("../i2c/s31.zig");
 const logic = @import("s31.zig");
@@ -34,7 +36,33 @@ pub const Config = logic.Config;
 /// Same lanes as hal.spi on C3/C6/H2. Only `single_two_wires` is
 /// supported; the others return `Unsupported`.
 pub const BitMode = enum { single_one_wire, single_two_wires, dual, quad };
-pub const BusError = logic.Error || clocks.LeaseError || error{ ClockUpdateTimeout, UnsupportedRate, InvalidDeadline, SystimerUnavailable };
+pub const BusError = logic.Error || gdma.Error || clocks.LeaseError || error{ ClockUpdateTimeout, UnsupportedRate, InvalidDeadline, SystimerUnavailable };
+/// AXI descriptor storage, one descriptor per 4092 bytes.
+pub const DMA_Descriptor = gdma.descriptor_type(.axi);
+
+fn Channels(comptime index: u3) type {
+    return struct {
+        tx: gdma.Channel(.axi, index, .tx) = .{},
+        rx: gdma.Channel(.axi, index, .rx) = .{},
+
+        fn claim(self: *@This(), trigger: gdma.Trigger) BusError!void {
+            try self.rx.claim(null);
+            errdefer self.rx.deinit() catch unreachable; // Claimed here, never armed.
+            try self.tx.claim(null);
+            errdefer self.tx.deinit() catch unreachable;
+            try self.rx.attach(.{ .trigger = trigger, .direction = .rx });
+            try self.tx.attach(.{ .trigger = trigger, .direction = .tx });
+        }
+    };
+}
+
+const DMA_Pair = union(enum) {
+    none,
+    pair0: Channels(0),
+    pair1: Channels(1),
+    pair2: Channels(2),
+};
+
 /// The blocking aliases' set: a subset of DatagramDevice.WriteError and
 /// ReadError, which drivers.zig `SPI_Device` returns.
 pub const Error = error{ IoError, Timeout, Unsupported };
@@ -165,6 +193,20 @@ fn update(r: anytype) bool {
     return true;
 }
 
+/// spi_hal_hw_prepare_rx/_tx (spi_hal_iram.c:213-226): reset the DMA
+/// side's FIFO, clear its error and enable its requests. The FIFO errors
+/// are cleared with every other event by the caller.
+fn prepare_dma(r: anytype, transmit: bool, receive: bool) void {
+    if (receive) {
+        r.SPI_DMA_CONF.modify(.{ .SPI_RX_AFIFO_RST = 1 });
+        r.SPI_DMA_CONF.modify(.{ .SPI_RX_AFIFO_RST = 0, .SPI_DMA_RX_ENA = 1 });
+    }
+    if (transmit) {
+        r.SPI_DMA_CONF.modify(.{ .SPI_DMA_AFIFO_RST = 1 });
+        r.SPI_DMA_CONF.modify(.{ .SPI_DMA_AFIFO_RST = 0, .SPI_DMA_TX_ENA = 1 });
+    }
+}
+
 /// Program USER phases and MS_DLEN = bits − 1 (spi_ll.h:995-1000).
 /// The pinned caller applies UPDATE outside the mask, then triggers USR
 /// under the mask (spi_ll.h:343-355).
@@ -216,6 +258,9 @@ pub const Diagnostics = struct {
     /// SPI_CLOCK and SPI_CLK_GATE as programmed, for the board report.
     clock: u32 = 0,
     clk_gate: u32 = 0,
+    dma_conf: u32 = 0,
+    dma_tx: ?gdma.Completion = null,
+    dma_rx: ?gdma.Completion = null,
     completion: ?Completion = null,
 };
 
@@ -231,6 +276,74 @@ fn same(maybe: ?Pin, pad: Pin) bool {
     return if (maybe) |other| other == pad else false;
 }
 
+const DMA_Submission = struct {
+    bus: *Bus,
+    tx: []const u8,
+    rx: []u8,
+    output: []DMA_Descriptor,
+    input: []DMA_Descriptor,
+    timeout_us: u32,
+    poll_limit: u32,
+
+    pub fn start_channel(self: DMA_Submission, comptime direction: gdma.Direction) BusError!void {
+        switch (self.bus.dma) {
+            .none => unreachable,
+            inline else => |*channels| {
+                _ = if (direction == .rx)
+                    try channels.rx.start(self.input, self.rx, self.timeout_us, self.poll_limit)
+                else
+                    try channels.tx.start(self.output, self.tx, self.timeout_us, self.poll_limit);
+            },
+        }
+    }
+
+    pub fn disable_dma_requests(self: DMA_Submission) void {
+        self.bus.disable_dma_requests();
+    }
+};
+
+const DMA_IO = struct {
+    bus: *Bus,
+
+    pub fn disable_dma_requests(self: DMA_IO) void {
+        self.bus.disable_dma_requests();
+    }
+
+    pub fn poll_channel(self: DMA_IO, comptime direction: gdma.Direction) BusError!?gdma.Completion {
+        return switch (self.bus.dma) {
+            .none => unreachable,
+            inline else => |*channels| if (direction == .rx) channels.rx.poll() else channels.tx.poll(),
+        };
+    }
+
+    pub fn abort_channel(self: DMA_IO, comptime direction: gdma.Direction) BusError!void {
+        // Bound the reset-availability handshake even if the DMA stalls.
+        const abort_polls = 1_000_000;
+        return switch (self.bus.dma) {
+            .none => unreachable,
+            inline else => |*channels| if (direction == .rx) channels.rx.abort(abort_polls) else channels.tx.abort(abort_polls),
+        };
+    }
+
+    pub fn dma_snapshot(self: DMA_IO) logic.Snapshot {
+        const cs = microzig.interrupt.enter_critical_section();
+        defer cs.leave();
+        return switch (self.bus.instance) {
+            inline else => |instance| blk: {
+                const r = regs(instance);
+                const cmd = r.SPI_CMD.raw;
+                const watched = logic.dma_events(self.bus.machine.transmit, self.bus.machine.receive);
+                const raw = r.SPI_DMA_INT_RAW.raw & watched;
+                self.bus.diagnostic.raw |= raw;
+                self.bus.diagnostic.cmd = cmd;
+                self.bus.diagnostic.dma_conf = r.SPI_DMA_CONF.raw;
+                // Leave TRANS_DONE latched until the next transfer's W1C.
+                break :blk logic.Snapshot.decode(raw, cmd & cmd_usr != 0);
+            },
+        };
+    }
+};
+
 /// Stationary caller storage for one GPSPI controller in master mode.
 pub const Bus = struct {
     instance: Instance = .spi2,
@@ -243,6 +356,8 @@ pub const Bus = struct {
     tx_cursor: vectors.VectorCursor([]const u8, logic.fifo_bytes) = .{},
     rx_cursor: vectors.VectorCursor([]u8, logic.fifo_bytes) = .{},
     rx: []const []u8 = &.{},
+    dma: DMA_Pair = .none,
+    dma_budget: Budget = undefined,
     entry_active: bool = false,
     pending_update: bool = false,
     blocking_deadline: ?*const Budget = null,
@@ -358,6 +473,7 @@ pub const Bus = struct {
             const cs = microzig.interrupt.enter_critical_section();
             defer cs.leave();
             try self.owned();
+            try self.machine.refuse_active_dma();
             self.record_locked();
             try self.machine.configure();
         }
@@ -381,6 +497,7 @@ pub const Bus = struct {
         const cs = microzig.interrupt.enter_critical_section();
         defer cs.leave();
         try self.owned();
+        try self.machine.refuse_active_dma();
         self.record_locked();
         try self.machine.configure();
         const sck_out, const mosi_out, const miso_in = switch (self.instance) {
@@ -419,6 +536,7 @@ pub const Bus = struct {
         const cs = microzig.interrupt.enter_critical_section();
         defer cs.leave();
         try self.owned();
+        try self.machine.refuse_active_dma();
         self.record_locked();
         try self.machine.configure();
     }
@@ -445,6 +563,108 @@ pub const Bus = struct {
         };
         self.finish_update();
         return generation;
+    }
+
+    /// Claim an AXI GDMA pair in place and route both directions to this bus.
+    pub fn claim_dma(self: *Bus, pair: u3) BusError!void {
+        guard.require_primary();
+        if (irq.current_level() != 0) return error.Busy;
+        const cs = microzig.interrupt.enter_critical_section();
+        defer cs.leave();
+        try self.owned();
+        if (self.entry_active) return error.Busy;
+        try self.machine.configure();
+        if (self.dma != .none) return error.Busy;
+        self.dma = switch (pair) {
+            0 => .{ .pair0 = .{} },
+            1 => .{ .pair1 = .{} },
+            2 => .{ .pair2 = .{} },
+            else => return error.InvalidChannel,
+        };
+        errdefer self.dma = .none;
+        const trigger: gdma.Trigger = switch (self.instance) {
+            .spi2 => .spi2,
+            .spi3 => .spi3,
+        };
+        switch (self.dma) {
+            .none => unreachable,
+            inline else => |*channels| try channels.claim(trigger),
+        }
+    }
+
+    /// Submit one DMA transaction. Used buffers and descriptor prefixes
+    /// must be disjoint and in DMA SRAM, and stay borrowed until poll returns
+    /// the terminal result. A start that fails or outlasts the deadline once
+    /// a channel is armed returns a generation that needs recovery, with no
+    /// shift triggered.
+    pub fn transfer_dma(self: *Bus, tx: []const u8, rx: []u8, output: []DMA_Descriptor, input: []DMA_Descriptor, timeout_us: u32, poll_limit: u32) BusError!u64 {
+        guard.require_primary();
+        if (irq.current_level() != 0) return error.Busy;
+        try self.enter();
+        defer self.leave();
+        try self.machine.configure();
+        if (self.dma == .none) return error.Unavailable;
+        const start = try tick();
+        try logic.validate_dma(
+            .{ .address = @intFromPtr(tx.ptr), .bytes = tx.len },
+            .{ .address = @intFromPtr(rx.ptr), .bytes = rx.len },
+            @intFromPtr(output.ptr),
+            output.len,
+            @intFromPtr(input.ptr),
+            input.len,
+        );
+        self.dma_budget = try Budget.init(start, timeout_us, poll_limit, microzig.hal.systimer.ticks_per_us());
+        const submission: DMA_Submission = .{
+            .bus = self,
+            .tx = tx,
+            .rx = rx,
+            .output = output,
+            .input = input,
+            .timeout_us = timeout_us,
+            .poll_limit = poll_limit,
+        };
+        var next = self.machine;
+        const generation = try next.start_dma(tx.len, rx.len, submission);
+        {
+            const cs = microzig.interrupt.enter_critical_section();
+            defer cs.leave();
+            self.machine = next;
+            self.diagnostic = .{ .clock = self.diagnostic.clock, .clk_gate = self.diagnostic.clk_gate };
+        }
+        if (self.machine.phase == .fault) return generation;
+        switch (self.instance) {
+            inline else => |instance| {
+                const r = regs(instance);
+                r.SPI_DMA_INT_CLR.write_raw(logic.events.all);
+                prepare_dma(r, self.machine.transmit, self.machine.receive);
+                setup_begin(r, self.machine.total, self.machine.transmit, self.machine.receive);
+                const updated = update(r);
+                // Sampled outside the mask: a SYSTIMER read polls its latch.
+                const expired = self.dma_budget.elapsed(tick() catch self.dma_budget.start +% self.dma_budget.ticks);
+                const cs = microzig.interrupt.enter_critical_section();
+                defer cs.leave();
+                if (!updated or expired) {
+                    if (!updated) self.diagnostic.update_timeouts +|= 1;
+                    self.machine.dma_fault(.timeout, DMA_IO{ .bus = self });
+                } else {
+                    self.diagnostic.chunks = 1;
+                    r.SPI_CMD.modify(.{ .SPI_USR = 1 });
+                }
+            },
+        }
+        return generation;
+    }
+
+    fn disable_dma_requests(self: *Bus) void {
+        const cs = microzig.interrupt.enter_critical_section();
+        defer cs.leave();
+        switch (self.instance) {
+            inline else => |instance| {
+                const r = regs(instance);
+                r.SPI_DMA_CONF.modify(.{ .SPI_DMA_RX_ENA = 0, .SPI_DMA_TX_ENA = 0 });
+                self.diagnostic.dma_conf = r.SPI_DMA_CONF.raw;
+            },
+        }
     }
 
     /// Load the current chunk; the pinned caller completes UPDATE and
@@ -503,6 +723,7 @@ pub const Bus = struct {
     /// the critical section. TRANS_DONE stays latched while CMD.USR still
     /// reads 1, so a completion is never acknowledged before it counts.
     fn record_locked(self: *Bus) void {
+        if (self.machine.dma) return;
         switch (self.instance) {
             inline else => |instance| {
                 const r = regs(instance);
@@ -548,10 +769,12 @@ pub const Bus = struct {
         var snapshot = self.diagnostic;
         switch (self.instance) {
             inline else => |instance| {
-                if (snapshot.raw == 0) snapshot.raw = regs(instance).SPI_DMA_INT_RAW.raw;
+                if (!self.machine.dma and snapshot.raw == 0) snapshot.raw = regs(instance).SPI_DMA_INT_RAW.raw;
                 snapshot.cmd = regs(instance).SPI_CMD.raw;
             },
         }
+        snapshot.dma_tx = self.machine.dma_tx;
+        snapshot.dma_rx = self.machine.dma_rx;
         if (self.machine.terminal) |completion| snapshot.completion = completion;
         return snapshot;
     }
@@ -559,6 +782,17 @@ pub const Bus = struct {
     /// Record the controller, then complete a loaded chunk's UPDATE and
     /// trigger it outside the mask.
     fn service(self: *Bus) BusError!void {
+        if (self.machine.dma) {
+            if (self.machine.phase == .active) {
+                const expired = self.dma_budget.expired(tick() catch self.dma_budget.start +% self.dma_budget.ticks);
+                var next = self.machine;
+                next.service_dma(expired, DMA_IO{ .bus = self });
+                const cs = microzig.interrupt.enter_critical_section();
+                defer cs.leave();
+                self.machine = next;
+            }
+            return;
+        }
         {
             const cs = microzig.interrupt.enter_critical_section();
             defer cs.leave();
@@ -619,6 +853,7 @@ pub const Bus = struct {
         const cs = microzig.interrupt.enter_critical_section();
         defer cs.leave();
         try self.owned();
+        if (self.machine.dma and self.machine.phase == .active) return;
         self.machine.inhibit_load = true;
         defer self.machine.inhibit_load = false;
         // A chunk end or error may have latched since the last service.
@@ -649,23 +884,26 @@ pub const Bus = struct {
             if (self.machine.phase == .fault) return error.Failed;
         }
         var budget = Budget.init(tick() catch 0, timeout_us, poll_limit, microzig.hal.systimer.ticks_per_us()) catch return error.InvalidDeadline;
+        const dma_active = self.machine.dma and self.machine.phase == .active;
         try self.cancel_inner();
         while (true) {
+            if (dma_active and budget.expired(tick() catch budget.start +% budget.ticks)) break;
             const phase = try self.status_inner();
-            const stop_now = tick() catch budget.start +% budget.ticks;
             if (phase == .ready) {
+                if (dma_active) return; // The service step saw completion within its own budget.
+                const stop_now = tick() catch budget.start +% budget.ticks;
                 if (budget.expired(stop_now)) return error.Failed;
                 return;
             }
             if (phase == .fault) return error.Failed;
+            if (dma_active) continue;
             const now = tick() catch budget.start +% budget.ticks;
-            if (budget.expired(now)) {
-                const cs = microzig.interrupt.enter_critical_section();
-                defer cs.leave();
-                self.machine.failed_stop();
-                return error.Failed;
-            }
+            if (budget.expired(now)) break;
         }
+        const cs = microzig.interrupt.enter_critical_section();
+        defer cs.leave();
+        self.machine.expire_stop(DMA_IO{ .bus = self });
+        return error.Failed;
     }
 
     /// Exclusive controller reset and configuration again. Idle proof:
@@ -705,10 +943,16 @@ pub const Bus = struct {
                 return error.Failed;
             }
         }
+        var next = self.machine;
+        if (next.dma) {
+            try next.recover_dma(DMA_IO{ .bus = self });
+        } else {
+            try next.recover(true);
+        }
         const cs = microzig.interrupt.enter_critical_section();
         defer cs.leave();
         try self.owned();
-        try self.machine.recover(true);
+        self.machine = next;
     }
 
     /// Release the controller; idempotent. Pads stay with the caller.
@@ -722,6 +966,14 @@ pub const Bus = struct {
         try self.machine.configure();
         if (self.machine.chunk_open) return error.Busy;
         if (!try self.lease.readback()) return error.ReadbackFailed;
+        switch (self.dma) {
+            .none => {},
+            inline else => |*channels| {
+                try channels.tx.deinit();
+                try channels.rx.deinit();
+            },
+        }
+        self.dma = .none;
         try self.machine.deinit();
         switch (self.instance) {
             inline else => |instance| {
@@ -767,6 +1019,12 @@ pub const Bus = struct {
 
     fn blocking(self: *Bus, tx: []const []const u8, rx: []const []u8, bit_mode: BitMode, duplex: bool) Error!usize {
         if (irq.current_level() != 0) return error.IoError;
+        {
+            const cs = microzig.interrupt.enter_critical_section();
+            defer cs.leave();
+            if (owners[@backingInt(self.instance)] == self)
+                self.machine.refuse_active_dma() catch return error.IoError;
+        }
         const tx_length = vectors.admitted_total(tx);
         const rx_length = vectors.admitted_total(rx);
         // Empty portable operations do not claim the bus.
@@ -818,7 +1076,7 @@ pub const Bus = struct {
         return switch (completion.outcome) {
             .done => if (completion.transferred == length) length else error.IoError,
             .timeout => error.Timeout,
-            .stopped, .fifo_error => error.IoError,
+            .stopped, .fifo_error, .dma_fault => error.IoError,
         };
     }
 };

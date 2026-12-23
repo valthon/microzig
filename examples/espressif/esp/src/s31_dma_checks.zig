@@ -1,5 +1,4 @@
-//! No-wire SRAM qualification. Hardware behaviour is built only until run
-//! on the Waveshare ESP32-S31-Zero. All retained loans have static storage.
+//! No-wire SRAM qualification for the Waveshare ESP32-S31-Zero. All retained loans have static storage.
 const std = @import("std");
 const microzig = @import("microzig");
 const dma = microzig.hal.gdma;

@@ -167,7 +167,7 @@ test "S31 SPI cancel reconciles inside the transition mask" {
 
 test "S31 SPI hardware entries guard before handle or registry access" {
     const source = @embedFile("hal/spi/esp32_s31.zig");
-    var offset: usize = 0;
+    var offset = std.mem.indexOf(u8, source, "pub const Bus = struct").?;
     var entries: usize = 0;
     while (std.mem.indexOfPos(u8, source, offset, "pub fn ")) |start| {
         const signature_end = std.mem.indexOfPos(u8, source, start, "{").? + 1;
@@ -391,7 +391,7 @@ fn entry_body(source: []const u8, signature: []const u8) ![]const u8 {
 
 test "S31 foreground context refusal precedes all storage access" {
     const cases = .{
-        .{ @embedFile("hal/spi/esp32_s31.zig"), .{ "claim", "configure", "connect_pins", "transfer", "status", "poll", "cancel", "stop", "recover" } },
+        .{ @embedFile("hal/spi/esp32_s31.zig"), .{ "claim", "configure", "connect_pins", "claim_dma", "transfer", "transfer_dma", "status", "poll", "cancel", "stop", "recover" } },
         .{ @embedFile("hal/i2c/esp32_s31.zig"), .{ "claim", "configure", "connect_pins", "transaction", "stop", "recover" } },
     };
     inline for (cases) |case| inline for (case[1]) |name| {
@@ -453,7 +453,7 @@ test "S31 recovery faults before changing hardware" {
         const body = try entry_body(case[0], case[1]);
         const fault = std.mem.indexOf(u8, body, case[2]) orelse return error.MissingFault;
         const reset = std.mem.indexOf(u8, body, "self.lease.reset()").?;
-        const proof = std.mem.indexOf(u8, body, "self.machine.recover(true)").?;
+        const proof = std.mem.indexOf(u8, body, if (comptime std.mem.eql(u8, case[1], "fn recover_inner(")) "next.recover(true)" else "self.machine.recover(true)").?;
         const admission = std.mem.indexOf(u8, body, "try self.lease.check_reset();") orelse return error.MissingResetAdmission;
         try std.testing.expect(admission < fault and fault < reset and reset < proof);
     }
@@ -915,4 +915,31 @@ test "S31 I2C commits RX before the launch deadline gate" {
         "self.machine = next;",
         "if (launch == .expired or (launch == .untimed and self.blocking_generation != null)) return;",
     });
+}
+
+test "S31 SPI refuses entries before touching active DMA TRANS_DONE" {
+    const source = @embedFile("hal/spi/esp32_s31.zig");
+    for ([_][]const u8{ "fn configure_inner(", "fn connect_pins_inner(", "fn admit_transfer(" }) |entry| {
+        try expect_order(try entry_body(source, entry), &.{ "self.machine.refuse_active_dma()", "self.record_locked()" });
+    }
+    try expect_order(try entry_body(source, "fn blocking("), &.{ "self.machine.refuse_active_dma()", "(tx_length catch 1) == 0", "self.status()" });
+    try expect_order(try entry_body(source, "pub fn claim_dma("), &.{ "self.machine.configure()", "channels.claim(" });
+    try expect_order(try entry_body(source, "pub fn transfer_dma("), &.{ "self.machine.configure()", "logic.validate_dma(", "Budget.init(", "next.start_dma(", "update(r)", "self.dma_budget.elapsed(", ".SPI_USR = 1" });
+}
+
+test "S31 SPI stop expiry faults active DMA and disables both requests" {
+    const source = @embedFile("hal/spi/esp32_s31.zig");
+    try expect_order(try entry_body(source, "fn stop_inner("), &.{ "if (dma_active and budget.expired(", "self.status_inner()", "self.machine.expire_stop(" });
+    try expect_order(try entry_body(source, "fn disable_dma_requests(self: *Bus)"), &.{"SPI_DMA_RX_ENA = 0, .SPI_DMA_TX_ENA = 0"});
+}
+
+test "S31 GDMA abort resets only a channel it still owns and faulted" {
+    const abort = try entry_body(@embedFile("hal/gdma/esp32_s31.zig"), "pub fn abort(");
+    try expect_order(abort, &.{ "for (0..poll_limit)", "try self.owned()", "self.machine.phase != .fault", "reset_direction()" });
+}
+
+test "S31 GDMA disconnects the old peripheral on attach and release" {
+    const source = @embedFile("hal/gdma/esp32_s31.zig");
+    try expect_order(try entry_body(source, "pub fn attach("), &.{ "state.routes.attach(", "disconnect();" });
+    try expect_order(try entry_body(source, "pub fn deinit("), &.{ "disconnect();", "state.routes.release(self)", "state.clock.deinit()" });
 }
