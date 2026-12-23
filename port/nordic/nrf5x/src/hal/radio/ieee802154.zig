@@ -231,11 +231,16 @@ const Frame = struct {
         @memcpy(slot.*.?.data[0..rx.bytes.len], rx.bytes);
     }
 
-    fn with_ack_result(frame: Frame, sent: bool) Frame {
-        var result = frame;
-        result.metadata.ack_sent = sent;
-        if (!sent) result.metadata.acked_with_frame_pending = false;
-        return result;
+    /// Like `store`, from a Frame.
+    fn copy_to(self: *const Frame, slot: *Frame) void {
+        slot.len = self.len;
+        slot.metadata = self.metadata;
+        @memcpy(slot.data[0..self.len], self.data[0..self.len]);
+    }
+
+    fn settle_ack(self: *Frame, sent: bool) void {
+        self.metadata.ack_sent = sent;
+        if (!sent) self.metadata.acked_with_frame_pending = false;
     }
 
     fn view(self: *const Frame) Interface.RxFrame {
@@ -245,11 +250,16 @@ const Frame = struct {
     }
 };
 
+/// Holds no frame: a result is queued before the next RX arm, and copying a
+/// frame's storage takes long enough to miss the start of an answer.
 const Queued = union(enum) {
-    rx: Frame,
+    /// The frame is in `Radio.rx_frames`, at the event's index.
+    rx,
     rx_error: Interface.RxError,
     tx_started: Interface.TxStarted,
-    tx_done: struct { status: Interface.TxStatus, timestamp: ?u64, ack: ?Frame },
+    /// `acked`: the ACK is in `Tx.earned_ack`. The reservation keeps a new
+    /// request from replacing it before this event is polled.
+    tx_done: struct { status: Interface.TxStatus, timestamp: ?u64, acked: bool },
     ed_done: Error!i8,
     cca_done: Error!bool,
 };
@@ -1079,6 +1089,7 @@ pub const Radio = struct {
     ed_samples: u32 = 0,
 
     queue: [event_capacity]Queued = undefined,
+    rx_frames: [event_capacity]Frame = undefined,
     read_index: usize = 0,
     queued: usize = 0,
     reservation: EventReservation = .{},
@@ -1417,7 +1428,7 @@ pub const Radio = struct {
         if (enhanced and (lifecycle or self.quarantined)) self.stop_windows(true);
         switch (self.operation) {
             .idle => {},
-            .tx => self.finish_tx(self.tx.earned_terminal orelse .aborted, self.tx.earned_ack),
+            .tx => self.finish_tx(self.tx.earned_terminal orelse .aborted),
             .ed => self.enqueue(.{ .ed_done = error.Aborted }),
             .cca => self.enqueue(.{ .cca_done = error.Aborted }),
         }
@@ -1648,7 +1659,7 @@ pub const Radio = struct {
         if (assessment != null and !assessment.?.cca) {
             self.finish_backoff_rx(self.busy_assessment(), false, true);
         } else {
-            self.finish_tx(self.earned_tx_terminal() orelse .aborted, null);
+            self.finish_tx(self.earned_tx_terminal() orelse .aborted);
             self.defer_rx_replacement(.rx);
         }
     }
@@ -1825,7 +1836,7 @@ pub const Radio = struct {
             !coex.csma_denial_is_busy(config.coex_priority, config.csma_wait_for_slot, slot.high_requested)) return;
         const phase = self.busy_assessment();
         if (enhanced and phase == .rx and self.retarget_after_listening_tx()) return;
-        if (phase == .rx) self.finish_tx(.channel_access_failure, null);
+        if (phase == .rx) self.finish_tx(.channel_access_failure);
         slot.continuation = if (phase == .rx) self.idle_phase() else phase;
         slot.waiting_for_procedure = false;
         if (phase == .backoff) {
@@ -1898,7 +1909,7 @@ pub const Radio = struct {
         slot.stats.deferral_expiries +|= 1;
         if (enhanced and self.operation == .tx and self.retarget_after_listening_tx()) return;
         switch (self.operation) {
-            .tx => self.finish_tx(.channel_access_failure, null),
+            .tx => self.finish_tx(.channel_access_failure),
             .ed => self.enqueue(.{ .ed_done = error.Aborted }),
             .cca => self.enqueue(.{ .cca_done = error.Aborted }),
             .idle => unreachable,
@@ -2753,10 +2764,7 @@ pub const Radio = struct {
         self.fault_receive = if (failed) self.receive_intent.for_recovery() else null;
         switch (self.operation) {
             .idle => {},
-            .tx => {
-                const ack = self.tx.earned_ack;
-                self.finish_tx(self.tx.earned_terminal orelse if (sender_ack) .no_ack else .aborted, ack);
-            },
+            .tx => self.finish_tx(self.tx.earned_terminal orelse if (sender_ack) .no_ack else .aborted),
             .ed => self.enqueue(.{ .ed_done = error.Aborted }),
             .cca => self.enqueue(.{ .cca_done = error.Aborted }),
         }
@@ -2795,13 +2803,14 @@ pub const Radio = struct {
     }
 
     fn clear_result_times(self: *Radio, first: usize) void {
-        for (first..self.queued) |index| {
-            switch (self.queue[(self.read_index + index) % event_capacity]) {
-                .rx => |*frame| frame.metadata.timestamp_us = null,
+        for (first..self.queued) |position| {
+            const index = (self.read_index + position) % event_capacity;
+            switch (self.queue[index]) {
+                .rx => self.rx_frames[index].metadata.timestamp_us = null,
                 .tx_started => |*start| start.timestamp_us = null,
                 .tx_done => |*done| {
                     done.timestamp = null;
-                    if (done.ack) |*ack| ack.metadata.timestamp_us = null;
+                    if (done.acked) self.tx.earned_ack.?.metadata.timestamp_us = null;
                 },
                 else => {},
             }
@@ -3428,22 +3437,17 @@ pub const Radio = struct {
         if (self.queued == 0) return null;
         self.overrun_before -|= 1;
         self.starved_reported = false;
-        const event = &self.queue[self.read_index];
+        const index = self.read_index;
+        const event = &self.queue[index];
         self.read_index = (self.read_index + 1) % event_capacity;
         self.queued -= 1;
         switch (event.*) {
-            .rx => |*frame| {
-                if (enhanced) self.delivered.frame = frame.* else self.delivered = frame.*;
-                return .{ .rx = (if (enhanced) &self.delivered.frame else &self.delivered).view() };
-            },
+            .rx => return .{ .rx = self.deliver_frame(&self.rx_frames[index]) },
             .rx_error => |err| return .{ .rx_error = err },
             .tx_started => |start| return .{ .tx_started = start },
             .tx_done => |*done| {
                 self.reservation.poll_terminal();
-                const ack = if (done.ack) |*frame| blk: {
-                    if (enhanced) self.delivered.frame = frame.* else self.delivered = frame.*;
-                    break :blk (if (enhanced) &self.delivered.frame else &self.delivered).view();
-                } else null;
+                const ack = if (done.acked) self.deliver_frame(&self.tx.earned_ack.?) else null;
                 // The reservation preserves the TX header until this poll.
                 if (enhanced and self.tx.plan.sent_header_len != 0) {
                     const len = self.tx.plan.sent_header_len;
@@ -3470,6 +3474,12 @@ pub const Radio = struct {
                 return .{ .cca_done = result };
             },
         }
+    }
+
+    fn deliver_frame(self: *Radio, frame: *const Frame) Interface.RxFrame {
+        const delivered = if (enhanced) &self.delivered.frame else &self.delivered;
+        frame.copy_to(delivered);
+        return delivered.view();
     }
 
     fn counter_now() u32 {
@@ -3697,7 +3707,7 @@ pub const Radio = struct {
             coex.remaining(counter_now(), self.coexistence().read_timing().margin) <
                 (launch_at -| self.timing_now()) + self.coex_need(phase)))
         {
-            self.finish_tx(.missed, null);
+            self.finish_tx(.missed);
             self.start_disabled_arm(.rx);
             return true;
         }
@@ -3729,7 +3739,7 @@ pub const Radio = struct {
             }
             if (close.owned) self.stopping_rx = .{ .channel = self.listen_channel(), .request = self.arm_request };
         }
-        self.finish_tx(status, null);
+        self.finish_tx(status);
         if (rearm) {
             self.transition(.rx);
         } else if (self.ordinary_rx_intent() and self.phase == .off and self.rx_replacement == null) {
@@ -3768,7 +3778,7 @@ pub const Radio = struct {
             }
         }
         if (!self.retire_for_transition()) return;
-        self.finish_tx(.missed, null);
+        self.finish_tx(.missed);
         self.start_disabled_arm(.rx);
     }
 
@@ -4256,7 +4266,7 @@ pub const Radio = struct {
         // cannot charge another slot to the departing owner.
         if (@import("builtin").is_test) microzig.Fixture.backoff_departure(.released);
         const terminal = self.earned_tx_terminal();
-        if (terminal) |status| self.finish_tx(status, null);
+        if (terminal) |status| self.finish_tx(status);
         if ((!departs_rx and terminal == null) or
             (enhanced and terminal != null and self.tx.receive_after and
                 !(coex_enabled and self.coexistence().session.get() != .granted)))
@@ -4317,7 +4327,7 @@ pub const Radio = struct {
             if (enhanced and (next == .tx or next == .tx_cca) and self.delivered.timed_tx != null and
                 (!slot.armed or slot.session.get() != .granted or need > left))
             {
-                self.finish_tx(.missed, null);
+                self.finish_tx(.missed);
                 self.start_replacement_arm(.rx, setup);
                 return;
             }
@@ -4923,9 +4933,14 @@ pub const Radio = struct {
     }
 
     fn publish_pending_rx(self: *Radio) void {
-        if (self.pending_rx) |frame| {
+        if (self.pending_rx) |*frame| {
             self.consume_receive(true, self.pending_rx_request, false);
-            self.enqueue(.{ .rx = frame.with_ack_result(frame.metadata.ack_sent) });
+            frame.settle_ack(frame.metadata.ack_sent);
+            // Without RX space, enqueue drops the event, and the slot of a full
+            // queue still belongs to an unread frame.
+            if (self.reservation.has_rx_space(self.queued))
+                frame.copy_to(&self.rx_frames[(self.read_index + self.queued) % event_capacity]);
+            self.enqueue(.rx);
         }
         self.pending_rx = null;
         self.pending_rx_request = null;
@@ -5115,7 +5130,7 @@ pub const Radio = struct {
         }
         if (start) |tick| self.report_tx_start(tick);
         if (!self.retire_for_transition()) return;
-        self.finish_tx(.failed, null);
+        self.finish_tx(.failed);
         self.start_disabled_arm(.rx);
     }
 
@@ -5170,7 +5185,7 @@ pub const Radio = struct {
             (self.tx.preserve_pre_air_rx and self.tx.attempts == 0 and self.receive_intent.listens());
     }
 
-    fn finish_tx(self: *Radio, status: Interface.TxStatus, ack: ?Frame) void {
+    fn finish_tx(self: *Radio, status: Interface.TxStatus) void {
         if (enhanced) {
             if (self.delivered.timed_tx != null) self.restore_continuous_receive();
             self.delivered.timed_tx = null;
@@ -5196,10 +5211,9 @@ pub const Radio = struct {
         self.backoff_tick = null;
         if (self.after_stop == .backoff or self.after_stop == .tx_cca) self.after_stop = .rx;
         if (self.after_auto_ack == .backoff or self.after_auto_ack == .tx_cca) self.after_auto_ack = .rx;
-        self.enqueue(.{ .tx_done = .{ .status = status, .timestamp = self.tx.timestamp, .ack = ack } });
+        self.enqueue(.{ .tx_done = .{ .status = status, .timestamp = self.tx.timestamp, .acked = self.tx.earned_ack != null } });
         if (enhanced and self.tx.plan.security != .none)
             std.crypto.secureZero(u8, self.tx.bytes[0..self.tx.len]);
-        self.tx.earned_ack = null;
     }
 
     fn enhanced_ack_expected(self: *const Radio) bool {
@@ -5234,7 +5248,7 @@ pub const Radio = struct {
             self.tx.on_air_end = end;
             if (enhanced and !self.tx_attempt.crypto_ok) {
                 if (start) |tick| self.queue_tx_start(tick);
-                self.finish_tx(.failed, null);
+                self.finish_tx(.failed);
                 self.start_disabled_arm(.rx);
             } else if (self.tx.sequence != null) {
                 // Anomaly 204: only switch to RX after DISABLED.
@@ -5248,7 +5262,7 @@ pub const Radio = struct {
                 }
             } else {
                 if (start) |tick| self.queue_tx_start(tick);
-                self.finish_tx(.sent, null);
+                self.finish_tx(.sent);
                 self.start_disabled_arm(.rx);
             }
         } else {
@@ -5283,7 +5297,7 @@ pub const Radio = struct {
         self.tx.on_air_end = end;
         if (enhanced and !self.tx_attempt.crypto_ok) {
             if (start) |tick| self.queue_tx_start(tick);
-            self.finish_tx(.failed, null);
+            self.finish_tx(.failed);
             if (slot_ended) self.defer_rx_replacement(.rx) else self.start_disabled_arm(.rx);
         } else if (self.tx.sequence != null) {
             self.staged_tx_start = start;
@@ -5299,7 +5313,7 @@ pub const Radio = struct {
             }
         } else {
             if (start) |tick| self.queue_tx_start(tick);
-            self.finish_tx(.sent, null);
+            self.finish_tx(.sent);
             if (slot_ended) self.defer_rx_replacement(.rx) else self.start_disabled_arm(.rx);
         }
     }
@@ -5340,7 +5354,7 @@ pub const Radio = struct {
             self.publish_staged_tx_start();
         } else {
             self.publish_staged_tx_start();
-            self.finish_tx(.no_ack, null);
+            self.finish_tx(.no_ack);
             // No matching ACK means no response window or timed RX setup.
             self.start_disabled_arm(.rx);
         }
@@ -5399,19 +5413,17 @@ pub const Radio = struct {
             if (self.sender_ack_in_time(end)) {
                 if (self.received_frame(self.tx.channel, false, end)) |rx| {
                     if (self.sender_ack_matches(rx.bytes)) {
-                        var frame: ?Frame = null;
-                        Frame.store(&frame, &rx);
+                        Frame.store(&self.tx.earned_ack, &rx);
                         const window = self.poll_window_after_ack(end, rx.bytes[0]);
                         // Save the verified ACK before retiring its arm, as
                         // settle_auto_ack does, so a retirement fault
                         // still reports acked.
                         self.tx.earned_terminal = .acked;
-                        self.tx.earned_ack = frame;
                         if (!self.retire_for_transition()) return;
                         if (window) |response| {
                             if (!response.due(counter_now())) self.poll_response = response;
                         }
-                        self.finish_tx(.acked, frame);
+                        self.finish_tx(.acked);
                         self.resume_after_sender_ack();
                         return;
                     }
@@ -5423,7 +5435,7 @@ pub const Radio = struct {
         if (self.tx.retry()) {
             self.defer_rx_replacement(self.start_attempt());
         } else {
-            self.finish_tx(.no_ack, null);
+            self.finish_tx(.no_ack);
             self.resume_after_sender_ack();
         }
     }
@@ -5474,7 +5486,7 @@ pub const Radio = struct {
                 if (window) |response| {
                     if (!response.due(counter_now())) self.poll_response = response;
                 }
-                self.finish_tx(.acked, self.tx.earned_ack);
+                self.finish_tx(.acked);
                 self.resume_after_sender_ack();
                 return;
             },
@@ -5495,7 +5507,7 @@ pub const Radio = struct {
         if (self.tx.retry()) {
             self.defer_rx_replacement(self.start_attempt());
         } else {
-            self.finish_tx(.no_ack, null);
+            self.finish_tx(.no_ack);
             self.resume_after_sender_ack();
         }
     }
@@ -7376,7 +7388,7 @@ test "max ACK retries terminate and no-AR TX bypasses ACK retry" {
 }
 
 test "abandoning immediate ACK clears both metadata bits while preserving the frame" {
-    const frame: Frame = .{
+    var frame: Frame = .{
         .data = undefined,
         .len = 0,
         .metadata = .{
@@ -7389,18 +7401,22 @@ test "abandoning immediate ACK clears both metadata bits while preserving the fr
             .acked_with_frame_pending = true,
         },
     };
-    const sent = frame.with_ack_result(true);
-    try std.testing.expect(sent.metadata.ack_sent and sent.metadata.acked_with_frame_pending);
-    const abandoned = frame.with_ack_result(false);
-    try std.testing.expect(!abandoned.metadata.ack_sent and !abandoned.metadata.acked_with_frame_pending);
-    try std.testing.expectEqual(@as(?u64, 42), abandoned.metadata.timestamp_us);
+    frame.settle_ack(true);
+    try std.testing.expect(frame.metadata.ack_sent and frame.metadata.acked_with_frame_pending);
+    frame.settle_ack(false);
+    try std.testing.expect(!frame.metadata.ack_sent and !frame.metadata.acked_with_frame_pending);
+    try std.testing.expectEqual(@as(?u64, 42), frame.metadata.timestamp_us);
+}
+
+test "a queued result has no room for a frame, so the next RX arm does not wait for a frame copy" {
+    try std.testing.expect(@sizeOf(Queued) <= 32);
 }
 
 test "sticky fault precedes saved teardown results and preserves old visible timestamps" {
     var self: Radio = .{ .rx_settings = undefined, .receive_intent = .{ .channel = 11 }, .adjustment = 0, .random = .init(0) };
     if (enhanced) self.tx.plan = .{};
     self.queue[0] = .{ .tx_started = .{ .timestamp_us = 123, .attempt = 1 } };
-    self.queue[1] = .{ .tx_done = .{ .timestamp = 123, .status = .aborted, .ack = null } };
+    self.queue[1] = .{ .tx_done = .{ .timestamp = 123, .status = .aborted, .acked = false } };
     self.queued = 2;
     self.reservation.remaining = 0;
     self.clear_result_times(1);
@@ -9184,7 +9200,7 @@ test "verified response ACK survives failure retiring the old or replacement arm
             try writes.expect_delta(0, 0);
             try std.testing.expectEqual(Phase.rx, self.rx_replacement.?);
             try std.testing.expectEqual(@as(usize, 1), self.queued);
-            const saved = self.queue[self.read_index].rx.metadata;
+            const saved = self.rx_frames[self.read_index].metadata;
             try std.testing.expect(saved.ack_sent and saved.acked_with_frame_pending);
             try std.testing.expect(saved.timestamp_us != null);
             expected_timestamp = saved.timestamp_us;
@@ -10063,7 +10079,7 @@ test "separate backoff replacement faults preserve the published timestamp" {
             try std.testing.expect(self.notify == null);
             try std.testing.expect(microzig.fx.pending[@backingInt(microzig.cpu.Interrupt.RADIO)]);
             try std.testing.expectEqual(@as(usize, 1), self.queued);
-            const timestamp = self.queue[self.read_index].rx.metadata.timestamp_us;
+            const timestamp = self.rx_frames[self.read_index].metadata.timestamp_us;
             try std.testing.expect(timestamp != null);
             const writes = EnableWrites.snapshot();
             const busy = self.tx.backoffs;
