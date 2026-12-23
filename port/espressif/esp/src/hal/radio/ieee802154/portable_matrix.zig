@@ -196,7 +196,8 @@ const Scenario = struct {
 
     /// Every sticky fault has a record, and the record a step fills holds
     /// the reason the sticky fault reports, from a named site. A poll can
-    /// fill the record and drain the fault in one step.
+    /// fill the record and drain the fault in one step. A step without a
+    /// fault, such as a timed launch that ends `missed`, fills none.
     fn compare_record(self: *Scenario, actual: reference.Reply) !void {
         const state = &self.mac.state;
         const sticky = self.ideal.sticky;
@@ -6071,6 +6072,16 @@ test "step 3 table 3 RX_DONE version 2 in Q is ACKed only if the ACK ends before
     try std.testing.expect((try scenario.dispatch(.{ .poll = .drain }, &.{})).event.?.rx.ack_sent);
 }
 
+/// The record a fault in a timed phase leaves: the phase the reducer was in,
+/// and whether a timed TX was still queued.
+fn expect_timed_record(scenario: *const Scenario, site: core.fault_record.FaultSite, phase: core.Phase, queued: bool) !void {
+    if (comptime !core.recording) return;
+    const held = scenario.mac.state.peek_fault_record() orelse return error.NoRecord;
+    try std.testing.expectEqual(site, held.site);
+    try std.testing.expectEqual(phase, held.capture_phase().?);
+    try std.testing.expectEqual(queued, held.flags.tx_queued);
+}
+
 test "step 3 table 3 faults in Q, Rw and a timed C or T" {
     if (!core.enhanced) return error.SkipZigTest;
     // Q: the queued TX ends `failed` with no counter taken, then the base.
@@ -6079,6 +6090,7 @@ test "step 3 table 3 faults in Q, Rw and a timed C or T" {
         try setup_queued(&scenario, base, timed_tx(&data, 12, false, queued_at));
         try scenario.step(.{ .notify = 1 }, &.{});
         try scenario.step(null, &.{at(.read, .{ .fault = .radio_timeout })});
+        try expect_timed_record(&scenario, .snapshot_failure, if (base == .I) .I else .R, true);
         try std.testing.expect(scenario.ideal.queued == null);
         try std.testing.expect(scenario.ideal.current == null and scenario.ideal.next == null);
         try expect_tx(&scenario, .failed);
@@ -6090,6 +6102,7 @@ test "step 3 table 3 faults in Q, Rw and a timed C or T" {
         try setup_column(&scenario, .Rw);
         try scenario.step(.{ .receive_at = .{ .channel = 16, .start = 20_000, .duration = 100 } }, &.{});
         try scenario.step(null, &.{at(.read, .{ .fault = .radio_timeout })});
+        try expect_timed_record(&scenario, .snapshot_failure, .R, false);
         try std.testing.expect(scenario.ideal.current == null and scenario.ideal.next == null);
     }
     // Timed C or T after the TIMER0 start write, before TX SFD evidence.
@@ -6098,6 +6111,7 @@ test "step 3 table 3 faults in Q, Rw and a timed C or T" {
         try setup_queued(&scenario, .I, timed_tx(&data, 12, chained, queued_at));
         try scenario.step(null, &.{at(.mask, .{ .time = far_of(chained) })});
         try scenario.step(null, &.{at(.read, .{ .fault = .radio_timeout })});
+        try expect_timed_record(&scenario, .snapshot_failure, if (chained) .C else .T, false);
         try std.testing.expect(!scenario.ideal.launch_route);
         try scenario.step(.{ .notify = 1 }, &.{});
         try expect_tx(&scenario, .failed);
@@ -6139,6 +6153,7 @@ test "step 3 table 3 busy CCA of a timed C, its terminal watchdog and TIMER0 ove
         try scenario.step(null, &.{at(.mask, .{ .time = direct_far })});
         try std.testing.expectEqual(direct_tick + reference.terminal_lead(false) + (6 + data.len + 2) * 32 + 320, scenario.ideal.deadline.?);
         try scenario.step(null, &.{ at(.mask, .{ .time = scenario.ideal.deadline.? }), latch(.mask, .watchdog) });
+        try expect_timed_record(&scenario, .terminal_watchdog, .T, false);
     }
     // TIMER0 overflow: the MAC started the TX; the SFD is awaited as untimed.
     {

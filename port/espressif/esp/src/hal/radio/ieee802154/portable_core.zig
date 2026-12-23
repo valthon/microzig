@@ -996,6 +996,7 @@ pub const State = struct {
                 .retiring_peer_held = self.retiring_peer != null,
                 .recovering = self.recovering,
                 .quarantined = self.quarantined,
+                .tx_queued = self.in_q(),
             },
             .site = site,
             .reason = code(reason),
