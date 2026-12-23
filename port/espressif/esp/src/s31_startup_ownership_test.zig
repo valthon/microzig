@@ -32,6 +32,7 @@ test "S31 DMA hardware entries guard before handle or registry access" {
         offset = signature_end;
         if (std.mem.startsWith(u8, signature, "pub fn Channel(") or
             std.mem.startsWith(u8, signature, "pub fn Copy(") or
+            std.mem.startsWith(u8, signature, "pub fn I2sPair(") or
             std.mem.startsWith(u8, signature, "pub fn source(")) continue;
         const body = std.mem.trimStart(u8, source[signature_end..], " \r\n");
         try std.testing.expect(std.mem.startsWith(u8, body, "guard.require_primary();"));
@@ -987,4 +988,13 @@ test "S31 GDMA disconnects the old peripheral on attach and release" {
     const source = @embedFile("hal/gdma/esp32_s31.zig");
     try expect_order(try entry_body(source, "pub fn attach("), &.{ "state.routes.attach(", "disconnect();" });
     try expect_order(try entry_body(source, "pub fn deinit("), &.{ "disconnect();", "state.routes.release(self)", "state.clock.deinit()" });
+}
+
+test "S31 I2S hardware entries guard before accessing claims" {
+    const source = @embedFile("hal/i2s/esp32_s31.zig");
+    inline for (.{
+        "pub fn init(self: *Self) Error!void {",
+        "pub fn deinit(self: *Self) Error!void {",
+        "pub fn transfer(self: *Self, config: Config, buffers: Transfer, timeout_us: u32) Error!usize {",
+    }) |signature| try expect_first(source, signature, "guard.require_primary();");
 }
