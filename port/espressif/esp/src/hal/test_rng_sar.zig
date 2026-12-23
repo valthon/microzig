@@ -82,7 +82,7 @@ test "SAR rollback guards RF after a failed calibration write cannot drain" {
 
 test "ADC initialization succeeds after later SAR writes confirm the bus drained" {
     // Adc1 reserves the SAR for the rest of the boot. Use a separate process.
-    if (comptime !@hasDecl(@import("root"), "expect_sar_panic")) return error.SkipZigTest;
+    if (comptime !@hasDecl(@import("root"), "expect_panic")) return error.SkipZigTest;
     fake.reset();
     fake.fail_timestamp = true;
     fake.fail_at = setup.len + noise_cleanup.len;
@@ -101,22 +101,22 @@ fn cleanup_finished() bool {
 
 test "SAR explicit stop reports the failed source clear after cleanup" {
     const runner = @import("root");
-    if (comptime !@hasDecl(runner, "expect_sar_panic")) return error.SkipZigTest;
+    if (comptime !@hasDecl(runner, "expect_panic")) return error.SkipZigTest;
     fake.reset();
     try testing.expect(rng.sar_entropy(true));
     fake.reset();
     fake.fail_at = 0;
-    runner.expect_sar_panic(if (is_h2) "SAR entropy: failed to clear ent_sar" else "SAR entropy: failed to clear ent_rtc", cleanup_finished);
+    runner.expect_panic(if (is_h2) "SAR entropy: failed to clear ent_sar" else "SAR entropy: failed to clear ent_rtc", cleanup_finished);
     _ = rng.sar_entropy(false);
 }
 
 test "SAR RF hold reports the failed calibration clear after cleanup" {
     const runner = @import("root");
-    if (comptime !@hasDecl(runner, "expect_sar_panic")) return error.SkipZigTest;
+    if (comptime !@hasDecl(runner, "expect_panic")) return error.SkipZigTest;
     fake.reset();
     try testing.expect(rng.sar_entropy(true));
     fake.reset();
     fake.fail_at = noise_cleanup.len;
-    runner.expect_sar_panic("SAR entropy: failed to clear sar1_initial_code_high", cleanup_finished);
+    runner.expect_panic("SAR entropy: failed to clear sar1_initial_code_high", cleanup_finished);
     rng.hold_rf(.osi);
 }

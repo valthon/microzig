@@ -1526,7 +1526,7 @@ pub fn build(b: *std.Build) void {
 
         const panic_tests = b.addTest(.{
             .root_module = sar_tests,
-            .test_runner = .{ .path = b.path("src/hal/test_sar_panic_runner.zig"), .mode = .simple },
+            .test_runner = .{ .path = b.path("src/hal/test_panic_runner.zig"), .mode = .simple },
         });
         for ([_][]const u8{
             "SAR explicit stop reports the failed source clear after cleanup",
@@ -1550,6 +1550,22 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("src/hal/test_ecc_h2_microzig.zig"),
     }));
     test_step.dependOn(&b.addRunArtifact(ecc_tests).step);
+
+    const h2_clock_tests = b.createModule(.{
+        .root_source_file = b.path("src/hal/test_clocks_h2.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    h2_clock_tests.addImport("microzig", b.createModule(.{
+        .root_source_file = b.path("src/hal/test_clocks_h2_microzig.zig"),
+    }));
+    test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = h2_clock_tests })).step);
+    const run_h2_clock_panic = b.addRunArtifact(b.addTest(.{
+        .root_module = h2_clock_tests,
+        .test_runner = .{ .path = b.path("src/hal/test_panic_runner.zig"), .mode = .simple },
+    }));
+    run_h2_clock_panic.addArg("a change of the crypto clock during an ECC calculation panics before any write");
+    test_step.dependOn(&run_h2_clock_panic.step);
 
     const gdma_tests = b.addTest(.{
         .root_module = b.createModule(.{

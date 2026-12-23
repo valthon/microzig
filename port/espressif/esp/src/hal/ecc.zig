@@ -8,6 +8,7 @@
 const std = @import("std");
 const microzig = @import("microzig");
 const system = @import("system.zig");
+const owner = @import("ecc/owner.zig");
 const chip = @import("compatibility.zig").chip;
 comptime {
     if (chip != .esp32_c6 and chip != .esp32_h2) @compileError("ECC requires ESP32-C6 or ESP32-H2");
@@ -90,26 +91,16 @@ fn Result(comptime curve: Curve) type {
 }
 // Only this driver touches ECC, ECC_MEM and their PCR clock/reset/power
 // registers (ECC_CONF, ECC_PD_CTRL), so ownership of the accelerator needs no
-// critical section across the calculation. The completion poll reads the raw
+// critical section across the calculation. The H2's engine clock comes from
+// PCR.SEC_CONF, which belongs to the clock code: it neither changes that source
+// nor sleeps while the accelerator is owned. The completion poll reads the raw
 // CALC_DONE status with its interrupt disabled; that status does not depend on
-// the CPU's interrupt mask. A P-256 multiply therefore no longer delays the
+// the CPU's interrupt mask. A P-256 multiply therefore does not delay the
 // radio controller's interrupts; a preempting task that also calls this
 // driver receives error.Busy instead of waiting.
-var owned: bool = false;
-fn acquire() Error!void {
-    const cs = microzig.interrupt.enter_critical_section();
-    defer cs.leave();
-    if (owned) return error.Busy;
-    owned = true;
-}
-fn release() void {
-    const cs = microzig.interrupt.enter_critical_section();
-    defer cs.leave();
-    owned = false;
-}
 fn calculate(comptime curve: Curve, point: Point(curve), scalar: ?[curve.byte_length()]u8, comptime secure: bool) Error!Result(curve) {
-    try acquire();
-    defer release();
+    try owner.acquire();
+    defer owner.release();
     if (chip == .esp32_h2) {
         // ESP-IDF v6.1.1 components/esp_security/src/esp_crypto_periph_clk.c:
         // Enable the bus clock and power operand SRAM before pulsing reset.

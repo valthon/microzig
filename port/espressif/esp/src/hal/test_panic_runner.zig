@@ -5,7 +5,7 @@ pub const panic = std.debug.FullPanic(check_panic);
 var expected: ?[]const u8 = null;
 var verify_cleanup: ?*const fn () bool = null;
 
-pub fn expect_sar_panic(message: []const u8, verify: *const fn () bool) void {
+pub fn expect_panic(message: []const u8, verify: *const fn () bool) void {
     expected = message;
     verify_cleanup = verify;
 }

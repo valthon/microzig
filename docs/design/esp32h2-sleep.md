@@ -53,15 +53,16 @@ TRM is [H2 TRM v1.2][trm], datasheet is [H2 datasheet v1.3][datasheet], and IDF 
 
 Light retains CPU context, HP SRAM, flash supply and peripherals; deep retains LP SRAM and the slow clock (TRM §§11.4–11.6).
 In the H2 IDF power plan, set `xpd_bbpll` and `xpd_bbpll_i2c` to zero in HP_SLEEP and one in HP_ACTIVE (`pmu_param.h`, `pmu_param.c`).
-Save MSPI selection/divider/gates, CPU/AHB/APB settings and the ROM's CPU ticks per
-microsecond. Switch to XTAL and suspend cache in IRAM before the strobe.
+Save MSPI selection/divider/gates, CPU/AHB/APB settings, the crypto clock source and the ROM's
+CPU ticks per microsecond. Switch to XTAL and suspend cache in IRAM before the strobe.
 On wake or reject, stay on XTAL with cache suspended through the bias fix and BBPLL enable and 96 MHz calibration, even for a saved XTAL CPU root.
 Use IDF's analog-gate and stop/start sequence, an XTAL-bounded poll of readable `BBPLL_CAL_DONE` after start, and IDF's 10 µs settle delay before stopping calibration and restoring gates. Add missing analog master fields via the port patch.
 The temporary bus setting selects XTAL with divide-by-one at CPU, AHB and APB.
 Poll for `BUS_CLK_UPDATE` to clear, then immediately tell ROM the CPU runs at 32 MHz.
 Only then can the IRAM path call a ROM delay. MSPI selects XTAL while cache is suspended.
 Restore the saved MSPI gates, divider and source after PLL calibration, then restore and
-latch the saved CPU/AHB/APB state and restore the exact saved ROM value. Resume cache before
+latch the saved CPU/AHB/APB state, restore the exact saved ROM value and select the saved crypto
+clock source. Resume cache before
 flash access. The caller may then restore its console. If PLL restore fails, keep CPU and
 MSPI on XTAL with cache suspended. With the USB peripheral bus clock enabled and the block
 out of reset, force the USB pad and both pull-ups off and D+ pull-down on, as
@@ -118,6 +119,46 @@ same readback. Expiry of the original guard leaves the preceding terminal milest
 Pass the witness as a scalar so the cache-off reset path can load it from a register.
 Keep the CPU executing in IRAM until reset.
 (TRM §§7.2.4, 7.3.1, 33.4, IDF `rtc_clk.c:rtc_clk_bbpll_configure`, `clk_tree_ll.h`, `soc/esp32h2/include/modem/i2c_ana_mst_reg.h`, `pmu_sleep.c`, `esp_hw_support/sleep_modes.c`, `sleep_cache.c`.)
+
+**Crypto clock.** `PCR.SEC_CONF` selects the clock of every crypto engine: AES, SHA, RSA, ECC,
+RSA_DS, HMAC, ECDSA_DS and XTS_AES, which decrypts flash (TRM Table 7.2-4, Register 7.72).
+`Config.apply` and sleep are its only writers:
+
+| Step | Crypto clock | Reason |
+| --- | --- | --- |
+| `Config.apply`, same source as before | not written | A calculation may be running, and BBPLL stays on, so its clock does not stop |
+| `Config.apply`, new source: `PLL_F96M_CLK` for a PLL CPU clock, XTAL for a crystal CPU clock | written once, after `BUS_CLK_UPDATE` clears | Both sources run throughout |
+| Sleep, before the CPU and bus clocks change | XTAL | No engine depends on BBPLL when it stops |
+| Wake or reject, after the CPU and bus clocks are restored | the saved source | BBPLL is calibrated |
+| The PLL restore or the bus update after it fails | stays on XTAL | The path ends in a reset |
+
+The source changes only while the engines are idle. RSA masks interrupts for a whole operation. AES
+and SHA mask them for one block and set the engine up again for the next, so a change between two
+blocks is safe. Neither writer can meet a running block or operation. ECC calculates with interrupts enabled and holds an
+ownership flag (`ecc/owner.zig`). Both writers read it in the critical section that switches the
+clocks, before their first write. `Config.apply` panics, as it does for clocks that the BLE
+controller pins: it has no error result, and waiting for a preempted task of lower priority would
+never end. Sleep returns `Busy`.
+
+With flash encryption, instruction fetches from flash also run on this clock. Sleep switches it with
+the cache suspended. `Config.apply` runs from flash with the cache active, and the TRM does not say
+what a change does to a fetch in progress. The port does not supply flash encryption. Support for it
+has to settle this first, for example by changing the clock from IRAM with the cache suspended.
+
+**Crypto clock across resets.** IDF selects `PLL_F96M_CLK` at startup, also for a crystal CPU clock
+(`esp_security/src/esp32h2/esp_crypto_clk.h`), and returns to XTAL before its CPU-reset restart,
+because ROM crypto can hang on a clock whose parent is off
+(`esp_system/port/soc/esp32h2/system_internal.c`). The HAL does not return to XTAL:
+
+| Reset | Selection at boot | Why it is safe |
+| --- | --- | --- |
+| Chip reset | XTAL, the register's reset value | The crystal always runs |
+| CPU reset, and the core reset from USB Serial/JTAG (cause `0x15`) | what the last program selected | BBPLL keeps running: only a chip reset reaches the analog part (TRM Figure 7.1-1). The ROM never writes `SEC_CONF` |
+| Other core and system resets | XTAL, or what the last program selected | the same |
+| Deep sleep, and the reset after a failed PLL restore | XTAL | Sleep selects XTAL before BBPLL stops |
+
+HAL startup therefore selects the source at every boot and assumes nothing about the old one. The
+HAL has no CPU-reset restart for the H2. One that follows IDF must select XTAL before the reset.
 
 **LP clock profile.** The H2 loader can retain a valid LP_FAST selector, including XTAL/2
 (`LP_CLK_CONF` resets to `0x4` in the H2 SVD). In `system.init`, after CPU clock setup and
@@ -305,7 +346,7 @@ IDF `rtc_timer_ll.h`, `soc/esp32h2/include/soc/interrupts.h`.)
 | Validate empty wake mask before entry and run a foreground register probe without entering sleep. | `sleep.zig:enter_light_sleep` (C3), `sleep_c6.zig:enter/probe_registers` |
 
 Reuse `clocks/sleep_c6.zig` save/restore, replacing its clock programming with H2
-CPU/AHB/APB snapshot and PCR update, following IDF `rtc_clk.c`. Rebuild the C6
+CPU/AHB/APB and crypto clock snapshot and PCR update, following IDF `rtc_clk.c`. Rebuild the C6
 `pmu_c6.zig`/`pmu_c6_idf.zig` masked plans and vectors from H2 `pmu_init.c`,
 `pmu_param.c`, `pmu_sleep.c`, including fuse fallback and analog finish. Adapt
 `pmu_analog_c6.zig` bounded borrowing to H2 `esp_hal_regi2c/esp32h2/include/hal/regi2c_ctrl_ll.h`.

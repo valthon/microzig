@@ -226,6 +226,8 @@ fn collect_verdicts(output: *std.Io.Writer) std.Io.Writer.Error!void {
     const cpu_ok = cpu == expected_cpu_hz;
     pass += try record_verdict(output, "cpu_clock", cpu_ok, " hz={d}", .{cpu});
     pass += try record_verdict(output, "apb_clock", apb == expected_apb_hz, " hz={d}", .{apb});
+    const crypto_clock = microzig.chip.peripherals.PCR.SEC_CONF.read().SEC_CLK_SEL;
+    pass += try record_verdict(output, "crypto_clock", crypto_clock == .pll_f96m, " source={s}", .{@tagName(crypto_clock)});
 
     const elapsed = if (cpu_ok) systimer_elapsed_us() else null;
     const timebase_ok = if (elapsed) |us| us >= reference_us - tolerance_us and us <= reference_us + tolerance_us else false;
@@ -244,5 +246,5 @@ fn collect_verdicts(output: *std.Io.Writer) std.Io.Writer.Error!void {
         pass += try record_verdict(output, "uart1_loopback", false, " {s}", .{@errorName(err)});
     }
 
-    try output.print("SELFTEST h2 DONE pass={d} fail={d}\r\n", .{ pass, 7 - pass });
+    try output.print("SELFTEST h2 DONE pass={d} fail={d}\r\n", .{ pass, 8 - pass });
 }
