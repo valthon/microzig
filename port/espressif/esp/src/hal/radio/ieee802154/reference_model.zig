@@ -218,6 +218,13 @@ const available_capabilities: Radio.Capabilities = .{
     .src_match = true,
 };
 const Request = struct { channel: u8, id: u32 };
+/// What the watchdog of an untimed TX allows before its command (table 7).
+const launch_reserve_us: u64 = if (enhanced) 286 else 0;
+/// The terminal deadline's start lead: ESP-IDF's, to the start of the PPDU.
+pub fn terminal_lead(chained: bool) u64 {
+    return if (chained) 256 else 98;
+}
+
 const Window = struct { channel: u8, until: u64, deferred: ?Request = null };
 const Reception = struct {
     lease: u8,
@@ -959,9 +966,9 @@ pub const Model = struct {
             self.emit(.{ .dma_peer = tx.peer.? });
             self.reach(.peer_dma);
         }
-        const lead: u64 = if (tx.config.chained) 256 else 98;
+        const lead = terminal_lead(tx.config.chained);
         const airtime: u64 = if (tx.config.chained) 4256 else ppdu(tx.request.bytes);
-        self.bound(self.now +% (lead + airtime + 320));
+        self.bound(self.now +% (lead + airtime + 320 + launch_reserve_us));
         self.emit(.fence);
         self.emit(.{ .arm_tx = tx.config });
         self.reach(.arm);
@@ -1100,7 +1107,7 @@ pub const Model = struct {
                 if (self.armed == .C) {
                     self.armed = .T;
                     if (!bits.contains(.tx_end) and !closing and !faulting and reason == null)
-                        self.bound(tx.launch +% (256 + ppdu(tx.request.bytes) + 320));
+                        self.bound(tx.launch +% (terminal_lead(true) + ppdu(tx.request.bytes) + 320 + launch_reserve_us));
                 }
             }
             if (bits.contains(.tx_end) and self.air.tx_done) {

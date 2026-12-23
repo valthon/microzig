@@ -103,7 +103,7 @@ The mode selects the roots. The options are positional; `main` in the checker gi
 | `--ble-only` | the BLE roots without the scheduler (fixtures) |
 | `--shared-heap` | with either BLE mode: require the shared radio heap's vtable instead of the core allocator's |
 | `--clock` | the masked sections of the extended systimer read |
-| `--esp154` | `irq_entry` of the portable 802.15.4 driver (used by the examples' `test` step, not by `test-ram-placement`) |
+| `--esp154` | `irq_entry` of the portable 802.15.4 driver, and `State.start_tx`, which launches a submitted TX within a time budget ([esp-openthread.md](esp-openthread.md) proposal 5, "Watchdog") (used by the examples' `test` step, not by `test-ram-placement`) |
 | `--crypto` | the masked block of `hal.aes` or `hal.sha`, whichever the image has; one of them must be there |
 | `--usj`, then optionally `--usj-c3` and `--zero-hold` | the USB logger's sections, the clock sections, and every function in the image that can clear `mstatus.MIE` and is not on an allowlist |
 | `--c3-sleep` | the four functions of the deep-sleep handoff, plus the layout of the retained section |

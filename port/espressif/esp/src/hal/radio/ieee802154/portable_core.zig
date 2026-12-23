@@ -82,6 +82,12 @@ const StandaloneClose = enum { quiet, retire, cancel, peer_timeout };
 const ParkClose = enum { quiet, retire, cancel, peer_timeout, park };
 pub const Close = if (parking_enabled) ParkClose else StandaloneClose;
 const own_ack_watchdog_us = 192 + 4256 + 320;
+/// ESP-IDF's leads from a TX command to the start of the PPDU, for the
+/// terminal deadline alone. The SFD of a launch follows its command by
+/// `tx_csl_reference`.
+const terminal_direct_us = 98;
+const terminal_chained_us = 256;
+
 const synchronous_stop_us = 10_000;
 pub const park_settlement_us = own_ack_watchdog_us + synchronous_stop_us;
 const ack_stop_budget_us = 192;
@@ -1174,6 +1180,7 @@ pub const State = struct {
         }
         if (self.retry_transmit) {
             self.retry_transmit = false;
+            self.sample_launch(executor);
             self.begin_attempt(out);
         }
         if (self.backoff_exhausted) self.finish_tx(out, .channel_access_failure, null);
@@ -1577,6 +1584,11 @@ pub const State = struct {
         self.phase = .I;
     }
 
+    /// From a TX command, or a launch tick, to its terminal deadline.
+    inline fn terminal_budget(chained: bool, len: u8) u32 {
+        return if (chained) terminal_chained_us + 4256 + 320 else terminal_direct_us + airtime(len) + 320;
+    }
+
     fn assessment_busy(self: *State, out: *Actions, retry: bool) linksection(".iram1.esp154") void {
         if (self.tx.?.csma.busy(self.tx.?.request.max_backoffs)) {
             if (self.data != null) {
@@ -1624,6 +1636,33 @@ pub const State = struct {
         }
     }
 
+    /// The launch reserve counts from here (esp-openthread.md table 5,
+    /// "Untimed command delay"): the retirement before it has no part in it.
+    inline fn sample_launch(self: *State, executor: anytype) void {
+        if (comptime enhanced) self.now = executor.clock();
+    }
+
+    /// The first attempt of an admitted untimed TX. The call that submits it
+    /// runs from flash, where other flash users decide how many lines miss the
+    /// cache. Everything from the reserve's sample to the command is in RAM.
+    fn start_tx(self: *State, executor: anytype, out: *Actions) linksection(".iram1.esp154") void {
+        self.sample_launch(executor);
+        self.begin_attempt(out);
+        const slot = self.timers[@backingInt(Timer.continuation)];
+        if (slot.role == .slot and timing.compare_us(executor.clock(), slot.target) == null) {
+            // Admission already retired the old producer. Record the
+            // slot before consuming it so its absolute target survives.
+            self.flush(executor, out);
+            // A clock fault published by the flush has already ended the TX.
+            if (self.phase != .D) {
+                self.timer_stop(out, .continuation);
+                self.now = executor.clock();
+                self.launch_tx(out);
+            }
+        }
+        self.resume_listening(executor, out);
+    }
+
     fn launch_tx(self: *State, out: *Actions) linksection(".iram1.esp154") void {
         const tx = &self.tx.?;
         const config = tx.config;
@@ -1641,7 +1680,7 @@ pub const State = struct {
             const slot = tx.peer_slot orelse return self.fault(out, .event_reservation, fault_site(.peer_slot_unavailable));
             out.add(.{ .install_peer_dma = slot });
         }
-        self.timer_arm(out, .terminal, if (config.chained) .cca_tx else .tx, if (config.chained) 256 + 4256 + 320 else 98 + airtime(tx.request.len) + 320);
+        self.timer_arm(out, .terminal, if (config.chained) .cca_tx else .tx, terminal_budget(config.chained, tx.request.len) + enhanced_mac.tx_launch_reserve_us);
         out.add(.fence);
         out.add(.{ .tx_start = config });
     }
@@ -1806,9 +1845,10 @@ pub const State = struct {
 
     fn tx_remaining(self: *const State) linksection(".iram1.esp154") u32 {
         const tx = &self.tx.?;
-        const lead: u32 = if (tx.config.chained) 256 else 98;
+        const lead: u32 = if (tx.config.chained) terminal_chained_us else terminal_direct_us;
+        const reserve = enhanced_mac.tx_launch_reserve_us;
         const elapsed = self.now -% tx.launch_time;
-        return @intCast((lead + airtime(tx.request.len) + 320) -| elapsed);
+        return @intCast((lead + airtime(tx.request.len) + 320 + reserve) -| elapsed);
     }
 
     fn launch_measurement(self: *State, out: *Actions) linksection(".iram1.esp154") void {
@@ -2492,7 +2532,10 @@ pub const State = struct {
             .none, .peer_timeout => {},
             .response_expired => _ = self.handoff(executor, out, .quiet),
             .slot => switch (self.handoff(executor, out, .quiet)) {
-                .retired => self.launch_tx(out),
+                .retired => {
+                    self.sample_launch(executor);
+                    self.launch_tx(out);
+                },
                 .busy => if (self.tx != null) self.software_busy_slot(executor, out),
                 .fault => {},
             },
@@ -3518,20 +3561,8 @@ pub const State = struct {
                     self.extension().security_results.begin();
                 }
                 self.entropy = if (request.entropy == 0) 1 else request.entropy;
-                self.begin_attempt(out);
-                const slot = self.timers[@backingInt(Timer.continuation)];
-                if (slot.role == .slot and timing.compare_us(executor.clock(), slot.target) == null) {
-                    // Admission already retired the old producer. Record the
-                    // slot before consuming it so its absolute target survives.
-                    self.flush(executor, out);
-                    // A clock fault published by the flush has already ended the TX.
-                    if (self.phase != .D) {
-                        self.timer_stop(out, .continuation);
-                        self.now = executor.clock();
-                        self.launch_tx(out);
-                    }
-                }
-                self.resume_listening(executor, out);
+                // Out of line where it must stay in RAM.
+                @call(if (enhanced) .never_inline else .always_inline, start_tx, .{ self, executor, out });
                 self.verify_start(executor, out);
             },
             .scan, .cca => {
@@ -3596,6 +3627,8 @@ pub const TestMac = struct {
     after_stop_us: u64 = 0,
     /// Generation of the last compare armed on each timer.
     armed: [2]u32 = @splat(0),
+    /// Time from the final read to the end of the retirement.
+    after_final_us: u64 = 0,
     boot_masks: u32 = 0,
     final_reads: u32 = 0,
     raw_reads: u32 = 0,
@@ -3810,6 +3843,9 @@ pub const TestMac = struct {
     }
 
     pub fn read(self: *TestMac, state: *State, kind: Read) Evidence {
+        defer if (kind == .final) {
+            self.now +%= self.after_final_us;
+        };
         var evidence = switch (kind) {
             .service, .ack => self.service,
             .decision => blk: {
@@ -6448,7 +6484,7 @@ test "step 2 CSL is sampled per retry and a matched resend preserves the sealed 
     var event: ?Radio.Event = null;
     try state.extension().security.keys.install(&step2_keys);
     state.extension().security.csl = .{ .period = 8, .peer = .{ .short = 1, .extended = @splat(0x11) } };
-    state.extension().security.sample_us = 960;
+    state.extension().security.sample_us = enhanced_mac.tx_csl_reference(is_h2, mac.now + enhanced_mac.tx_preparation_lead_us, false) + 736;
     for ([_]Radio.TxSecurity{ .assign_counter, .keep_counter }) |mode| {
         var request = frame;
         if (mode == .keep_counter)
@@ -6904,7 +6940,7 @@ fn check_csl_command(secured: bool, corrupt_field: ?usize, corrupt_mic: bool) !v
         var event: ?Radio.Event = null;
         try state.extension().security.keys.install(&step2_keys);
         state.extension().security.csl = .{ .period = 8, .peer = .{ .short = 1, .extended = @splat(0x11) } };
-        state.extension().security.sample_us = enhanced_mac.tx_csl_reference(mac.now, chained) + 880;
+        state.extension().security.sample_us = enhanced_mac.tx_csl_reference(is_h2, mac.now, chained) + 880;
         const len = try state.stage_tx(bytes);
         try std.testing.expectEqual(Reply.ok, state.dispatch(&mac, &.{ .tx = .{
             .len = len,
@@ -6918,7 +6954,7 @@ fn check_csl_command(secured: bool, corrupt_field: ?usize, corrupt_mic: bool) !v
         try std.testing.expectEqual(@as(usize, @intFromBool(!corrupt)), mac.tx_commands);
         if (!corrupt) {
             try std.testing.expectEqual(100 + enhanced_mac.tx_preparation_lead_us, mac.now);
-            const phase = enhanced_mac.codec.ack.csl_phase(8, enhanced_mac.tx_csl_reference(mac.now, chained), state.extension().security.sample_us).?;
+            const phase = enhanced_mac.codec.ack.csl_phase(8, enhanced_mac.tx_csl_reference(is_h2, mac.now, chained), state.extension().security.sample_us).?;
             try std.testing.expectEqual(phase, std.mem.readInt(u16, state.tx_dma[offset + 1 ..][0..2], .little));
         } else {
             try std.testing.expectEqual(9, state.extension().security.keys.lookup(1).?.next);
@@ -6981,7 +7017,7 @@ test "round 6 a CSL overrun reseals once with the same reserved counter" {
             var event: ?Radio.Event = null;
             try state.extension().security.keys.install(&step2_keys);
             state.extension().security.csl = .{ .period = 8, .peer = .{ .short = 1, .extended = @splat(0x11) } };
-            state.extension().security.sample_us = enhanced_mac.tx_csl_reference(100 + lead, chained) + 880;
+            state.extension().security.sample_us = enhanced_mac.tx_csl_reference(is_h2, 100 + lead, chained) + 880;
             const len = try state.stage_tx(&bytes);
             try std.testing.expectEqual(Reply.ok, state.dispatch(&mac, &.{ .tx = .{
                 .len = len,
@@ -7796,6 +7832,78 @@ test "K overrun probe distinguishes advancing raw ticks from a stopped public cl
 }
 
 const timed_frame = [_]u8{ 1, 8, 7, 0x34, 0x12, 1, 0 };
+
+test "the deadline that an untimed TX SFD arms keeps the launch reserve" {
+    const len = Radio.max_frame_len;
+    const reserve = if (enhanced) 148 + 2 * (64 + 5) else 0;
+    // CCA→TX allows the longest frame until its SFD, then this one.
+    const leads = [_]u64{ 98, 256 };
+    for ([_]bool{ false, true }, leads) |chained, lead| {
+        var state: State = .{ .installed = true, .phase = .I };
+        var mac: TestMac = .{ .now = 10_000 };
+        var event: ?Radio.Event = null;
+        const frame = [_]u8{ 1, 8, 7, 0x34, 0x12, 1, 0 } ++ @as([len - 7]u8, @splat(0));
+        try std.testing.expectEqual(Reply.ok, state.dispatch(&mac, &.{ .tx = .{ .len = try state.stage_tx(&frame), .channel = 11, .cca = chained, .max_backoffs = 0, .retries = 0 } }, &event));
+        const watchdog = &state.timers[@backingInt(Timer.terminal)];
+        try std.testing.expectEqual(10_000 + lead + 4256 + 320 + reserve, watchdog.target);
+        mac.now += 700;
+        mac.service = .{ .bits = .{ .tx_sfd = true } };
+        state.dispatch_interrupt(&mac);
+        try std.testing.expectEqual(Phase.T, state.phase);
+        try std.testing.expectEqual(10_000 + lead + 4256 + 320 + reserve, watchdog.target);
+    }
+}
+
+test "an untimed TX counts its launch reserve from the end of the retirement before it" {
+    if (!enhanced) return error.SkipZigTest;
+    // Longer than the reserve: a deadline from the final read has passed.
+    const retirement = enhanced_mac.tx_launch_reserve_us + 5_000;
+    const frame = [_]u8{ 0x21, 8, 7, 0x34, 0x12, 1, 0 };
+    for ([_]enum { submitted, backoff_drawn, slot, retry }{ .submitted, .backoff_drawn, .slot, .retry }) |launch| {
+        errdefer std.debug.print("{s}\n", .{@tagName(launch)});
+        const chained = launch != .retry;
+        const backoffs: u8 = if (launch == .slot or launch == .backoff_drawn) 4 else 0;
+        var state: State = .{ .installed = true, .phase = .I };
+        var mac: TestMac = .{ .now = 10_000 };
+        var event: ?Radio.Event = null;
+        try std.testing.expectEqual(Reply.ok, state.dispatch(&mac, &.{ .receive = 11 }, &event));
+        const tx: Call = .{ .tx = .{ .len = try state.stage_tx(&frame), .channel = 11, .cca = chained, .max_backoffs = backoffs, .retries = 1 } };
+        if (launch == .submitted or launch == .backoff_drawn) mac.after_final_us = retirement;
+        try std.testing.expectEqual(Reply.ok, state.dispatch(&mac, &tx, &event));
+        const watchdog = &state.timers[@backingInt(Timer.terminal)];
+        const slot = &state.timers[@backingInt(Timer.continuation)];
+        switch (launch) {
+            .submitted => {},
+            .backoff_drawn => {
+                // The slot is a whole number of backoff periods from there.
+                try std.testing.expectEqual(Phase.B, state.phase);
+                try std.testing.expectEqual(10_000 + retirement, mac.now);
+                try std.testing.expectEqual(0, (slot.target - mac.now) % 320);
+                continue;
+            },
+            .slot => {
+                try std.testing.expectEqual(Phase.B, state.phase);
+                mac.now = slot.target;
+                mac.after_final_us = retirement;
+                state.dispatch_interrupt(&mac);
+            },
+            .retry => {
+                mac.service = .{ .bits = .{ .tx_end = true } };
+                state.dispatch_interrupt(&mac);
+                try std.testing.expectEqual(Phase.W, state.phase);
+                mac.now = watchdog.target;
+                mac.service = .{ .bits = .{ .watchdog = true }, .timer1 = watchdog.generation, .software_peer_timeout = true };
+                mac.final = .{ .bits = .{ .tx_abort = true }, .tx_reason = abort.tx_stop };
+                mac.after_final_us = retirement;
+                state.dispatch_interrupt(&mac);
+                try std.testing.expectEqual(0, state.tx.?.request.retries);
+            },
+        }
+        try std.testing.expectEqual(if (chained) Phase.C else Phase.T, state.phase);
+        try std.testing.expectEqual(mac.now + State.terminal_budget(chained, frame.len) + enhanced_mac.tx_launch_reserve_us, watchdog.target);
+        try std.testing.expectEqual(mac.now, state.tx.?.launch_time);
+    }
+}
 /// The TX start and result the next polls deliver, and whether a fault came first.
 const TxOutcome = struct { fault: bool = false, started: ?Radio.TxStarted = null, done: ?Radio.TxDone = null };
 

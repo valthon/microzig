@@ -8,6 +8,8 @@ pub const enabled = if (is_test)
 else
     @hasDecl(@import("root"), "ieee802154_enhanced") and @import("root").ieee802154_enhanced;
 
+const is_h2 = if (is_test) @import("portable-host-options").is_h2 else @import("microzig").hal.compatibility.chip == .esp32_h2;
+
 pub const codec = if (is_test) @import("drivers").ieee802154 else @import("microzig").drivers.ieee802154;
 const Radio = if (is_test) @import("drivers").base.IEEE802154_Radio else @import("microzig").drivers.base.IEEE802154_Radio;
 const keys = codec.keys;
@@ -26,12 +28,12 @@ const c6_ack_timing: AckTiming = .{ .setup_lead_us = 48, .guard_us = 16 };
 const h2_ack_timing: AckTiming = .{ .setup_lead_us = 48, .guard_us = 16 };
 pub const irq_entry_allowance_us = 64;
 
-pub fn ack_timing(comptime is_h2: bool) AckTiming {
-    return if (is_h2) h2_ack_timing else c6_ack_timing;
+pub fn ack_timing(comptime h2: bool) AckTiming {
+    return if (h2) h2_ack_timing else c6_ack_timing;
 }
 
-pub fn ack_on_time(comptime is_h2: bool, sample: u64, now: u64) bool {
-    return (now -% sample) +| irq_entry_allowance_us <= ack_timing(is_h2).budget();
+pub fn ack_on_time(comptime h2: bool, sample: u64, now: u64) bool {
+    return (now -% sample) +| irq_entry_allowance_us <= ack_timing(h2).budget();
 }
 
 pub const Tx = struct {
@@ -124,17 +126,24 @@ pub fn stage_and_verify(executor: anytype, dma: *align(4) [128]u8, staged: []ali
     return words.equal(actual, staged);
 }
 
-// Provisional for GAP-launch. Start with the 64 µs service window for
-// analogous enhanced ACK preparation. Two leads fit inside one 320 µs
-// backoff slot before allowing for IRQ entry, STOP and MAC setup.
+/// From the clock sample that plans an untimed command, or from a configured
+/// MAC, to a prepared frame of any length at any security level
+/// (esp-openthread.md table 5, "Preparation lead").
 pub const tx_preparation_lead_us = 64;
 pub const TxCommand = enum { issued, late, fault };
 /// A command issued this far past its planned time still counts as on
-/// time. One clock read can straddle a microsecond edge, so the first
-/// sample at or past the target may already be one past it. The SFD then
-/// follows the CSL phase written into the frame by at most this much, a
-/// small part of the 160 µs CSL phase unit.
-pub const tx_command_late_tolerance_us = 2;
+/// time. The wait polls the clock, so its first sample at or past the target
+/// can be one read past it, plus the loop's own time (esp-openthread.md
+/// table 5). The SFD then follows the CSL phase written into the frame by at
+/// most this much, a small part of the 160 µs CSL phase unit.
+pub const tx_command_late_tolerance_us = 5;
+/// From the clock sample that arms an untimed TX's watchdog to the one that
+/// plans its first preparation pass. All of it runs from RAM, and the
+/// retirement of the previous owner comes before it (`State.start_tx`).
+pub const tx_launch_steps_us = 148;
+/// Launch reserve of that watchdog (esp-openthread.md table 7): those steps and
+/// two preparation passes, up to the latest command.
+pub const tx_launch_reserve_us: u32 = if (enabled) tx_launch_steps_us + 2 * (tx_preparation_lead_us + tx_command_late_tolerance_us) else 0;
 /// Consecutive reads of one microsecond before a timed launch treats the
 /// clock as stopped. Neither chip's CPU runs above 160 MHz and a clock
 /// read takes several cycles, so a running clock changes well within 160
@@ -183,10 +192,78 @@ pub fn await_launch_clock(executor: anytype, command_us: u64) linksection(".iram
     return result;
 }
 
-pub fn tx_csl_reference(command_us: u64, chained: bool) u64 {
-    // Provisional command-to-SFD leads (GAP-launch), plus the PHR.
-    const sfd_lead: u32 = if (chained) 256 else 98;
-    return command_us +% (sfd_lead + 32);
+/// A time for each way a TX command starts: straight to TX, or CCA first.
+const Leads = struct {
+    direct: u32,
+    chained: u32,
+
+    fn of(self: Leads, chained: bool) u32 {
+        return if (chained) self.chained else self.direct;
+    }
+};
+
+/// TX command to the end of the SFD at the antenna, ±19 µs (esp-openthread.md
+/// table 5, "Command to end of SFD at the antenna").
+const c6_command_to_sfd: Leads = .{ .direct = 237, .chained = 463 };
+const h2_command_to_sfd: Leads = .{ .direct = 242, .chained = 467 };
+
+/// The end of the PHR, which the CSL phase counts from.
+pub fn tx_csl_reference(comptime h2: bool, command_us: u64, chained: bool) u64 {
+    const sfd = if (h2) h2_command_to_sfd else c6_command_to_sfd;
+    return command_us +% (sfd.of(chained) + 32);
+}
+
+/// The checks a launch makes before its first preparation pass. Returns the
+/// live key, null for an unsecured frame, or `error.Refused`.
+fn launch_key(state: *keys.State, plan: *const keys.TxPlan, bytes: []const u8) linksection(".iram1.esp154") error{Refused}!?*keys.Key {
+    const csl = if (plan.csl_offset != null) state.csl orelse return error.Refused else null;
+    if (csl != null and csl.?.period == 0) return error.Refused;
+    // A matched resend cannot edit its authenticated header. Refuse it
+    // if that header still advertises a schedule that has been disabled.
+    if (plan.resend_counter != null and (state.csl == null or state.csl.?.period == 0)) {
+        const header = codec.frame.parse(bytes) catch return error.Refused;
+        var ies = header.header_ies;
+        while (codec.frame.next_header_ie(&ies) catch return error.Refused) |ie| {
+            if (ie.id == codec.frame.csl_ie_id and (ie.bytes.len == 4 or ie.bytes.len == 6)) return error.Refused;
+        }
+    }
+    return if (plan.security != .none) plan.live_key(&state.keys) orelse error.Refused else null;
+}
+
+/// One preparation pass: engine off and read back, the CSL IE for a launch
+/// at `target`, the counter and seal, then the DMA copy and read-back.
+fn prepare_pass(
+    state: *keys.State,
+    executor: anytype,
+    attempt: *Tx,
+    plan: *const keys.TxPlan,
+    key: ?*keys.Key,
+    counter: *?u32,
+    dma: *align(4) [128]u8,
+    staged: []align(4) u8,
+    extended: [8]u8,
+    chained: bool,
+    target: ?u64,
+) linksection(".iram1.esp154") bool {
+    const bytes = staged[1 .. staged.len - Radio.fcs_len];
+    if (state.csl) |config| if (plan.csl_offset) |offset| {
+        const phase = codec.ack.csl_phase(config.period, tx_csl_reference(is_h2, target.?, chained), state.sample_us).?;
+        const field = bytes[offset..][0..4];
+        std.mem.writeInt(u16, field[0..2], phase, .little);
+        std.mem.writeInt(u16, field[2..4], config.period, .little);
+    };
+    if (key) |slot| {
+        if (counter.* == null) {
+            const taken = slot.take() orelse return false;
+            attempt.taken = taken;
+            attempt.counter = taken.counter;
+            counter.* = taken.counter;
+        }
+        std.mem.writeInt(u32, bytes[plan.aux + 1 ..][0..4], counter.*.?, .little);
+        if (!executor.seal_frame(&slot.bytes, extended, plan.level, counter.*.?, bytes, plan.payload, plan.mic))
+            return false;
+    }
+    return stage_and_verify(executor, dma, staged);
 }
 
 pub fn launch_tx(
@@ -199,47 +276,17 @@ pub fn launch_tx(
     extended: [8]u8,
     chained: bool,
 ) linksection(".iram1.esp154") bool {
-    const bytes = staged[1 .. staged.len - Radio.fcs_len];
     attempt.sealed = false;
-    const csl = if (plan.csl_offset != null) state.csl orelse return false else null;
-    if (csl != null and csl.?.period == 0) return false;
-    // A matched resend cannot edit its authenticated header. Refuse it
-    // if that header still advertises a schedule that has been disabled.
-    if (plan.resend_counter != null and (state.csl == null or state.csl.?.period == 0)) {
-        const header = codec.frame.parse(bytes) catch return false;
-        var ies = header.header_ies;
-        while (codec.frame.next_header_ie(&ies) catch return false) |ie| {
-            if (ie.id == codec.frame.csl_ie_id and (ie.bytes.len == 4 or ie.bytes.len == 6)) return false;
-        }
-    }
-
-    const key = if (plan.security != .none) plan.live_key(&state.keys) orelse return false else null;
+    const key = launch_key(state, plan, staged[1 .. staged.len - Radio.fcs_len]) catch return false;
+    const csl = plan.csl_offset != null;
     // No command has occurred between preparations for one launch. Keep
     // the reservation through one reseal and return it if both miss.
-    var counter = plan.resend_counter orelse if (csl == null) attempt.counter else null;
+    var counter = plan.resend_counter orelse if (!csl) attempt.counter else null;
     for (0..2) |_| {
         executor.clear_security();
         if (!executor.security_disabled()) return false;
-        const target = if (csl != null) executor.clock() +% tx_preparation_lead_us else null;
-        if (csl) |config| {
-            const phase = codec.ack.csl_phase(config.period, tx_csl_reference(target.?, chained), state.sample_us).?;
-            const field = bytes[plan.csl_offset.?..][0..4];
-            std.mem.writeInt(u16, field[0..2], phase, .little);
-            std.mem.writeInt(u16, field[2..4], config.period, .little);
-        }
-        if (key) |slot| {
-            if (counter == null) {
-                const taken = slot.take() orelse return false;
-                attempt.taken = taken;
-                attempt.counter = taken.counter;
-                counter = taken.counter;
-            }
-            std.mem.writeInt(u32, bytes[plan.aux + 1 ..][0..4], counter.?, .little);
-            if (!executor.seal_frame(&slot.bytes, extended, plan.level, counter.?, bytes, plan.payload, plan.mic))
-                return false;
-        }
-
-        if (!stage_and_verify(executor, dma, staged)) return false;
+        const target = if (csl) executor.clock() +% tx_preparation_lead_us else null;
+        if (!prepare_pass(state, executor, attempt, plan, key, &counter, dma, staged, extended, chained, target)) return false;
         switch (executor.launch_tx_command(chained, target)) {
             .issued => {
                 attempt.sealed = key != null;
