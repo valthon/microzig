@@ -64,16 +64,32 @@ pub fn require_pin(pin: u8) void {
         }
         return;
     }
-    if (pin >= pin_count or pin == 29 or pin == 41) {
+    if (!is_bonded(pin)) {
         const message = "GPIO number is not bonded to an ESP32-S31 pad";
         if (@inComptime()) @compileError(message);
         @panic(message);
     }
 }
 
+/// ESP32-S31 only.
+pub fn is_bonded(pin: u8) bool {
+    return pin < pin_count and pin != 29 and pin != 41;
+}
+
 pub fn assert_usb_disabled(pin: u6) void {
     @import("../primary_guard.zig").require_primary();
     require_pin(pin);
+    if (is_p4) {
+        // IDF esp32p4 io_mux_reg.h assigns the on-chip USB PHYs to GPIO24–27.
+        // Leave the pads reserved while the USB Serial/JTAG console owns PHY0.
+        if (pin >= 24 and pin <= 27) @panic("GPIO pad is reserved for an internal USB PHY");
+        return;
+    }
+    if (usb_conflict(pin)) |message| @panic(message);
+}
+
+/// ESP32-S31 only. Says how USB Serial/JTAG still uses the pad, or null.
+pub fn usb_conflict(pin: u6) ?[]const u8 {
     // ESP32-S31 Datasheet v0.6 §2.3.4: GPIO33 is USB D-, GPIO34 is USB D+
     // (IDF v6.1.1 soc/esp32s31/register/soc/io_mux_reg.h). Each pad checks
     // only its own pulls. D+ is pulled up unless software overrides the
@@ -82,26 +98,19 @@ pub fn assert_usb_disabled(pin: u6) void {
     // exchange moves D+, and its pulls, to GPIO33 (the same gpio_ll.h
     // comment). The exchange is CONF0.EXCHG_PINS when EXCHG_PINS_OVERRIDE
     // is set, else the USB_DEVICE_EXCHG_PINS eFuse (ESP32-S31 SVD).
-    if (is_p4) {
-        // IDF esp32p4 io_mux_reg.h assigns the on-chip USB PHYs to GPIO24–27.
-        // Leave the pads reserved while the USB Serial/JTAG console owns PHY0.
-        if (pin >= 24 and pin <= 27) @panic("GPIO pad is reserved for an internal USB PHY");
-        return;
-    }
-    if (pin == 33 or pin == 34) {
-        const usb = peripherals.USB_DEVICE.CONF0.read();
-        if (usb.USB_PAD_ENABLE != 0) @panic("GPIO pad is in use by USB Serial/JTAG");
-        const swapped = if (usb.EXCHG_PINS_OVERRIDE != 0)
-            usb.EXCHG_PINS != 0
-        else
-            peripherals.EFUSE.RD_SYS_PART2_DATA6.read().USB_DEVICE_EXCHG_PINS != 0;
-        const d_minus: u6 = if (swapped) 34 else 33;
-        const pulled = if (pin == d_minus)
-            usb.DM_PULLUP != 0 or usb.DM_PULLDOWN != 0
-        else
-            usb.PAD_PULL_OVERRIDE == 0 or usb.DP_PULLUP != 0 or usb.DP_PULLDOWN != 0;
-        if (pulled) @panic("USB Serial/JTAG still pulls this GPIO pad");
-    }
+    if (pin != 33 and pin != 34) return null;
+    const usb = peripherals.USB_DEVICE.CONF0.read();
+    if (usb.USB_PAD_ENABLE != 0) return "GPIO pad is in use by USB Serial/JTAG";
+    const swapped = if (usb.EXCHG_PINS_OVERRIDE != 0)
+        usb.EXCHG_PINS != 0
+    else
+        peripherals.EFUSE.RD_SYS_PART2_DATA6.read().USB_DEVICE_EXCHG_PINS != 0;
+    const d_minus: u6 = if (swapped) 34 else 33;
+    const pulled = if (pin == d_minus)
+        usb.DM_PULLUP != 0 or usb.DM_PULLDOWN != 0
+    else
+        usb.PAD_PULL_OVERRIDE == 0 or usb.DP_PULLUP != 0 or usb.DP_PULLDOWN != 0;
+    return if (pulled) "USB Serial/JTAG still pulls this GPIO pad" else null;
 }
 
 pub fn drive_strength_value(_: u6, strength: @import("../gpio_encoding.zig").DriveStrength) u2 {

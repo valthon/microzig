@@ -20,6 +20,7 @@ const rmt_checks = @import("s31_rmt_checks.zig").Checks(.interrupt22);
 const i2c_checks = @import("s31_i2c_checks.zig");
 const ledc_checks = @import("s31_ledc_checks.zig");
 const pcnt_checks = @import("s31_pcnt_checks.zig");
+const twai_checks = @import("s31_twai_checks.zig");
 const adc_checks = @import("s31_adc_checks.zig");
 const mcpwm_checks = @import("s31_mcpwm_checks.zig");
 const spi_checks = @import("s31_spi_checks.zig");
@@ -71,6 +72,7 @@ pub const microzig_options: microzig.Options = .{
         .interrupt21 = .{ .c = timg1_checks.t1_handler },
         .interrupt22 = .{ .c = rmt_checks.handler },
         .interrupt23 = .{ .c = adc_checks.overflow_handler },
+        .interrupt24 = .{ .c = twai_checks.alarm_handler },
         .interrupt29 = .{ .c = fp_tasks.interrupt_handler },
         .interrupt31 = hal.rtos.interrupt_handler,
     },
@@ -1067,6 +1069,11 @@ pub fn main() void {
 
     const adc = adc_checks.run();
     report.check("adc_all", adc.passed, " stage={s} seen={s} expected={?d} measured={?d} cleanup={s}", .{ adc.stage, adc.seen, adc.expected, adc.measured, adc.cleanup_error });
+
+    inline for (0..hal.twai.controller_count) |index| {
+        const can = twai_checks.Checks(index).run();
+        report.check("twai_loopback", can.passed, " bank={d} stage={s} seen={s} cleanup={s}", .{ index, can.stage, can.seen, can.cleanup });
+    }
 
     const first = hal.rng.random_u32();
     var second: [4]u8 = undefined;
