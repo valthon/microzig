@@ -100,7 +100,7 @@ must leave the driver's channels alone.
 | Image | Reserved PPI channels | Free for the application |
 | --- | --- | --- |
 | No radio | none | 0–31 (28–31 use RTC0, see above) |
-| IEEE 802.15.4 only | 17–19 (the driver's captures, ACK launch and TX stop) | 0–16, 20–31 |
+| IEEE 802.15.4 only | 17–19 (the driver's captures, ACK launch and TX stop) | 0–16 (leave 20–31 disabled: their fixed routes start RADIO, AAR, CCM and TIMER0 tasks) |
 | BLE only | 17–31 (SoftDevice Controller and MPSL) | 0–16 |
 | BLE and IEEE 802.15.4 | 14–31 (the 802.15.4 driver moves to 14–16) | 0–13 |
 
@@ -160,8 +160,8 @@ case erases the final 4 KiB sector at offset `0x1FF000` and leaves its test
 pattern there. Keep both locations free of application data when running
 the self-test.
 
-The existing storage cases ran on a XIAO nRF52840 Sense. The deep
-power-down recovery case was built only.
+Evidence: every storage case ran on a XIAO nRF52840 Sense, including the
+recovery from deep power-down.
 
 ## SAADC
 
