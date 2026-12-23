@@ -6,8 +6,8 @@ pub const enabled = if (@import("builtin").is_test)
 else
     @hasDecl(@import("root"), "rng_sar_entropy") and @import("root").rng_sar_entropy;
 
-// Provisional until GAP-rng. The MAC watchdog separately accounts for the
-// ramp and a service guard.
+// The ramp is the vendor's constant, provisional until GAP-ramp. The MAC
+// watchdog separately accounts for it and a service guard.
 pub const ramp_us = 146;
 pub const duration_us = 2400;
 pub const retry_us = 100_000;

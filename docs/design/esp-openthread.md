@@ -842,9 +842,9 @@ state in which one runs.
   the arm. Else it takes the RF lease as Enable does, runs the arm, and releases the lease as
   Disable does. In a phase where `energy_scan` would be Busy, it waits for the phase to end in
   Resolve, as table 4 says.
-- **Portable Sleep.** Until GAP-rng shows that the high-speed ADC runs in phase I, a draw in I
-  takes the entropy arm; the RF lease that the portable driver holds through Sleep
-  (esp-ieee802154.md, "PHY tracking and teardown") is not taken as proof that the source runs.
+- **Portable Sleep.** No noise reaches the RNG in phase I on either chip (GAP-rng), although the
+  portable driver holds the RF lease through Sleep (esp-ieee802154.md, "PHY tracking and teardown").
+  So a draw in I takes the entropy arm.
 - **Coexistence refusal.** On the C6, an arm the arbiter refuses (RX_ABORT with reason
   ED_COEX_REJECT, which ends M as Aborted) is not a failure: the draw waits for the grant, starting a new arm after each refusal,
   with no deadline. A node whose arbiter never grants 802.15.4 cannot send or receive Thread
@@ -2468,7 +2468,8 @@ rule counts for it on the steps before the first sample, which that run prints a
 | Host unit | the shared key, counter-return, seal-history and probing code under both drivers' tests | one counter rule on both chips |
 | Host unit | Annex C vectors through the ESP seal paths; the `ecp.c` replacements with a fake hardware multiply, called through `ecjpake`, `ecdsa` sign and verify, `pk`, and `mbedtls_ecp_gen_key`, and each `hal.ecc` error; the AES and SHA hooks failing; the payload digest of every length, from the SHA block and with it timing out | crypto routing and fallback |
 | Hardware self-test | SHA-256 and P-256 against `std.crypto`; AES-CCM* against Annex C; the SAR entropy source on and off | the accelerators |
-| Hardware self-test | GAP-rng: the RNG in D with no source, with the SAR source, in the entropy arm, in R, and in portable Sleep (phase I), on both chips, and on the C6 with Wi-Fi and with BLE holding RF | which states have a running source (proposal 10) |
+| Host unit | the rank of bursts from a model shift register, without outside bits and with them, and the verdicts of `rng_rank.zig` for every kind of control | the method of GAP-rng: a control that shows no missing noise decides nothing |
+| Hardware self-test | GAP-rng: the RNG in D with no source, with the SAR source, in the entropy arm, in R, and in portable Sleep (phase I), on both chips, in `selftest_ieee802154_rng`; and on the C6 with Wi-Fi and with BLE holding RF | which states have a running source (proposal 10) |
 | Hardware self-test | GAP-enhack, GAP-launch, GAP-rampstop, GAP-mic, GAP-mask, GAP-csl, GAP-ramp, GAP-filter, GAP-erase, measured against a peer with hardware SFD capture | table 5 |
 | Hardware self-test | GAP-rxafter, between the ESP and an nRF52840 peer, on the C6 and the H2 | RX after each terminal, on air and in time; long scans, and scans beside Wi-Fi |
 | Build | FTD and MTD for C6 and H2; `image_compare.sh` per step | size, opt-in |
@@ -2563,7 +2564,7 @@ Versions read: ESP-IDF v6.1.1, OpenThread v2026.12.0, Mbed TLS 3.6.8, ESPHome 20
   patches Espressif's Mbed TLS fork; we keep upstream 3.6 and replace at link time.
 - **ESP-IDF `bootloader_random.h`, `random.rst`**: the entropy source contract proposal 10 follows.
   Differs: ESP-IDF counts an enabled RF subsystem as a running source; proposal 10 draws only in
-  the SAR state or the entropy arm until GAP-rng says more.
+  the SAR state or the entropy arm, because the RF lease alone brings no noise (GAP-rng).
 - **ESPHome 2026.11.3 `components/openthread`** (C++ under MIT): ESP-IDF's port in a task with a
   lock; enables Wi-Fi and 802.15.4 coexistence on the C6. Confirms the C6 Wi-Fi case is wanted.
 - **In this tree**: the legacy ESP driver's `arm_enhanced_ack`, `transmit_once` and
@@ -2601,7 +2602,7 @@ David's decisions:
 - **H2 with BLE.** Thread beside BLE on the H2 (Matter commissioning) needs the portable driver to
   combine with `with_ble`, which neither main nor #169 does. A separate issue?
 
-Capability qualification, and GAP-rng before the example ships. Each GAP is a hardware self-test.
+Capability qualification. Each GAP is a hardware self-test.
 Step 3 runs GAP-launch, GAP-rampstop and GAP-ramp, and the timestamp part of GAP-csl; step 4 runs the
 others:
 
@@ -2971,9 +2972,28 @@ others:
   whether the arbiter grants RX-at MIDDLE CSL windows inside the slot, at CSL periods that are and
   are not near a multiple of 102.4 ms. If either loses every attempt, the C6 port needs a remedy
   (for example poll or CSL period jitter), decided then.
-- GAP-rng: whether the RNG output carries noise with the radio in phase I (portable Sleep), in R,
-  in the entropy arm, with the SAR source, and with Wi-Fi or BLE holding RF on the C6, on both
-  chips. The test must fail its negative control (D with no source, which the TRMs call
-  pseudo-random). The entropy arm and the SAR source must pass it before the ESP Thread example
-  ships; a draw in I skips the arm only if phase I passes it too and this design is revised to
-  say so.
+- GAP-rng: whether the RNG output carries noise. On both chips it does with the SAR source, in the
+  entropy arm and in R, and it does not in D with no source, which the TRMs call pseudo-random, or in
+  phase I (portable Sleep). Open is the C6 with Wi-Fi or BLE holding RF. No draw relies on that
+  state: it takes the entropy arm there.
+
+  `selftest_ieee802154_rng` runs it, without a peer, for every state but those that Wi-Fi or BLE
+  holds. A test of the words' distribution cannot see a missing source: a generator passes it with
+  or without one. The self-test looks for the generator itself. Without outside bits, words read at
+  fixed times after a moment are a function of the state at that moment. If that function is
+  linear, as in a shift register or a CRC, bursts of words read with one timing span no more
+  dimensions than the state has bits, however many bursts are taken. Outside bits that arrive
+  between the reads add dimensions. So the self-test reads masked bursts, keeps those whose read
+  times are equal to the CPU cycle, and compares the rank over GF(2) of each state with that of the
+  negative control. The control is read before and after the other states.
+
+  - RC_FAST_CLK seeds the RNG as well (C6 TRM v1.2 §26.3, H2 TRM v1.2 §27.3), which would hide a
+    missing ADC source. Its oscillator is off while bursts are read, and a calibration that counts
+    its edges shows that it is. The H2 TRM says that this clock cannot be closed for the RNG (§27.4).
+  - On the C6 the SAR ADC's bits reach the RNG with RC_FAST_CLK (§26.3). With that clock off, a SAR
+    reading without noise is therefore no verdict there.
+  - A control whose rank is as high as that of noise decides nothing: every check then has no
+    verdict. That is also the result for a generator that is not linear.
+  - A pass shows that outside bits reached the RNG in that state, and in how many directions. It
+    does not measure how unpredictable they are, or whether they suffice for the rate of the draws.
+  - Phase I prints a result without a verdict, because the driver takes no words there.
