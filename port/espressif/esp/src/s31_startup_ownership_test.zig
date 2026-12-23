@@ -167,6 +167,21 @@ test "S31 PCNT entries guard before any hardware or ownership access" {
     try expect_reset_admission(source, "pub fn deinit(", "try self.lease.check_reset();", "self.faulted = true;");
 }
 
+test "S31 MCPWM entries guard before hardware or ownership access" {
+    const source = @embedFile("hal/mcpwm/esp32_s31.zig");
+    for ([_][]const u8{
+        "pub fn init(",        "pub fn configure(",         "pub fn start(",
+        "pub fn set_duty(",    "pub fn stop(",              "pub fn faulted(",
+        "pub fn clear_fault(", "pub fn configure_capture(", "pub fn read_capture(",
+        "pub fn deinit(",
+    }) |signature| {
+        const function = source[std.mem.indexOf(u8, source, signature).?..];
+        const body = std.mem.trimStart(u8, function[std.mem.indexOfScalar(u8, function, '{').? + 1 ..], " \n");
+        try std.testing.expect(std.mem.startsWith(u8, body, "guard.require_primary();"));
+    }
+    try expect_reset_admission(source, "pub fn deinit(", "try self.lease.check_reset();", "self.state.reset_failed = true;");
+}
+
 test "S31 SPI cancel reconciles inside the transition mask" {
     const source = @embedFile("hal/spi/esp32_s31.zig");
     const start = std.mem.indexOf(u8, source, "pub fn cancel(self: *Bus)").?;
@@ -516,7 +531,7 @@ test "S31 RMT reset refusal preserves group" {
 // These helpers reach polling through SYSTIMER snapshots, TIMG latches,
 // SPI UPDATE, or foreground service. Check callers as well as loop sites.
 test "S31 masked scopes never call polling helpers" {
-    inline for (.{ "i2c", "spi", "rmt", "timer", "pcnt" }) |driver| {
+    inline for (.{ "i2c", "spi", "rmt", "timer", "pcnt", "mcpwm" }) |driver| {
         const source = @embedFile("hal/" ++ driver ++ "/esp32_s31.zig");
         var scopes: [64]bool = @splat(false);
         var depth: usize = 0;
