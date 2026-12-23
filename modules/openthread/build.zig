@@ -300,6 +300,8 @@ fn configure_platform(
     module.link_libc = !freestanding;
     module.link_libcpp = false;
     if (freestanding) {
+        // Nothing unwinds the firmware, and a linker script can place the tables in RAM.
+        module.unwind_tables = .none;
         const foundation = b.dependency("foundationlibc", .{
             .target = target,
             .optimize = optimize,
