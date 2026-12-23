@@ -24,7 +24,7 @@ pub fn Report(comptime name: []const u8) type {
         }
 
         pub fn run(comptime collect: fn (*@This()) std.Io.Writer.Error!void) noreturn {
-            var buffer: [2048]u8 = undefined;
+            var buffer: [4096]u8 = undefined;
             var output = std.Io.Writer.fixed(&buffer);
             var report: @This() = .{ .output = &output };
             const lines = if (report.collect_lines(collect)) |_|

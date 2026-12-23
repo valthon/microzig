@@ -162,7 +162,7 @@ application partition.
 | `hal.sha` | `esp32_h2_selftest_sha.bin` | SHA-1, SHA-224 and SHA-256 across padding and block boundaries, with distinct message words |
 | `hal.aes` | `esp32_h2_selftest_aes.bin` | AES-128 and AES-256 encryption and decryption with disjoint and in-place buffers in all six supported modes |
 | `hal.rsa` | `esp32_h2_selftest_rsa.bin` | Full-width integer multiply, modular multiply and exponentiation with nonzero operands and Montgomery precomputation in every word |
-| `hal.ecc` | `esp32_h2_selftest_ecc.bin` | P-192 and P-256 affine verification and multiplication with nonzero words throughout each scalar |
+| `hal.ecc` | `esp32_h2_selftest_ecc.bin` | P-192 and P-256 affine verification and multiplication: full scalars, the least and greatest ones, points with a small x, and products of products |
 
 The following firmware images run without external wiring. Build in `examples/espressif/esp`
 with `zig build -Doptimize=ReleaseSmall`. Install the corresponding

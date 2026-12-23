@@ -5,6 +5,7 @@ const hal = microzig.hal;
 const ecc = hal.ecc;
 const selftest = @import("selftest_crypto.zig");
 const Report = selftest.Report("ecc");
+const P256 = std.crypto.ecc.P256;
 pub const panic = microzig.panic;
 pub const std_options = selftest.std_options;
 comptime {
@@ -78,6 +79,71 @@ fn check_verification(comptime curve: ecc.Curve) !bool {
     invalid.x = @splat(0xff);
     return !try ecc.verify(curve, invalid);
 }
+
+/// A scalar of one gives the point itself, and is no way around the check of the point.
+fn check_one(comptime curve: ecc.Curve) bool {
+    var one: [curve.byte_length()]u8 = @splat(0);
+    one[one.len - 1] = 1;
+    const g = generator(curve);
+    var invalid = g;
+    invalid.y[invalid.y.len - 1] ^= 1;
+    if (ecc.multiply(curve, one, invalid)) |_| return false else |err| if (err != error.InvalidPoint) return false;
+    return same(curve, ecc.multiply(curve, one, g) catch return false, g);
+}
+
+/// The accelerator against software, for the scalar on the point, and what it gave when they differ.
+fn check_product(report: *Report, comptime name: []const u8, scalar_value: u256, point: P256) std.Io.Writer.Error!void {
+    var scalar: [32]u8 = undefined;
+    std.mem.writeInt(u256, &scalar, scalar_value, .big);
+    const input = affine(point);
+    // Only the point at infinity and a scalar of zero are refused, and no caller passes either.
+    const expected = affine(point.mul(scalar, .big) catch unreachable);
+    const actual = ecc.multiply(.p256, scalar, input) catch |err| {
+        try report.output.print("ecc p256_{s}: {t}\r\n", .{ name, err });
+        return report.record("p256_{s}", .{name}, false);
+    };
+    if (!same(.p256, actual, expected))
+        try report.output.print("ecc p256_{s}: x {x} y {x}\r\n", .{ name, actual.x, actual.y });
+    const secure = ecc.multiply_constant_latency(.p256, scalar, input);
+    const secure_ok = if (secure) |product|
+        !expect_unsupported_revision() and same(.p256, product, expected)
+    else |err|
+        err == error.UnsupportedRevision and expect_unsupported_revision();
+    try report.record("p256_{s}", .{name}, same(.p256, actual, expected) and secure_ok);
+}
+
+fn affine(point: P256) ecc.Point(.p256) {
+    const sec1 = point.toUncompressedSec1();
+    return .{ .x = sec1[1..33].*, .y = sec1[33..65].* };
+}
+
+/// The point of the curve with the least x coordinate from `from` up.
+fn low_x(from: u8) P256 {
+    var x = from;
+    while (true) : (x += 1) {
+        var sec1: [33]u8 = @splat(0);
+        sec1[0] = 2;
+        sec1[32] = x;
+        return P256.fromSec1(&sec1) catch continue;
+    }
+}
+
+/// Products of products, as a key exchange makes them.
+fn check_chain() bool {
+    var random = std.Random.DefaultPrng.init(1);
+    var expected = P256.basePoint;
+    var actual = affine(expected);
+    for (0..16) |_| {
+        var scalar: [32]u8 = undefined;
+        random.random().bytes(&scalar);
+        scalar[0] &= 0x7f; // below the order
+        expected = expected.mul(scalar, .big) catch return false;
+        actual = ecc.multiply(.p256, scalar, actual) catch return false;
+        if (!same(.p256, actual, affine(expected))) return false;
+    }
+    return true;
+}
+
 pub fn main() void {
     Report.run(collect);
 }
@@ -108,4 +174,19 @@ fn collect(report: *Report) std.Io.Writer.Error!void {
         .x = hex("bab47346ed163f061ac6d2191c3deea7bd5070ca32f929656837d6ba05d64b27"),
         .y = hex("c14cf0f1f6041d29ee085d4a6a2b9df4665a45cdb50ec7dbf89f6130b49c8aed"),
     }) catch false);
+    const order = P256.scalar.field_order;
+    const other = P256.basePoint.mul(@as([31]u8, @splat(0)) ++ [_]u8{7}, .big) catch unreachable;
+    try report.record("p192_one", .{}, check_one(.p192));
+    try report.record("p256_one", .{}, check_one(.p256));
+    try check_product(report, "generator_by_1", 1, .basePoint);
+    try check_product(report, "point_by_1", 1, other);
+    try check_product(report, "point_by_2", 2, other);
+    try check_product(report, "point_by_3", 3, other);
+    try check_product(report, "point_by_one_word", 0xffff_ffff, other);
+    try check_product(report, "point_by_high_bit", 1 << 255, other);
+    try check_product(report, "point_by_order_less_2", order - 2, other);
+    try check_product(report, "point_by_order_less_1", order - 1, other);
+    try check_product(report, "zero_x_by_full_scalar", order / 3, low_x(0));
+    try check_product(report, "small_x_by_full_scalar", order / 3, low_x(1));
+    try report.record("p256_chain", .{}, check_chain());
 }

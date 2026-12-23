@@ -807,7 +807,7 @@ correlation, ESP keeps #169's rule of a sequence number or a version-2 source ad
 | OpenThread `radio.h`, `otPlatRadioReceiveAt` | a window never delays or refuses another operation | windows against every phase in the reference model |
 | IEEE 802.15.4-2015 §9.2.2 (nonce uniqueness) | a returned counter is never sent twice | take, raise, key replacement and return in every order |
 | FIPS 180-4 | the streaming SHA-256 equals `std.crypto` for every length around block boundaries, with the hook succeeding and failing | hardware test; host test of the fallback |
-| SEC 1, NIST P-256 | the hardware multiply and the replacements give the same points as Mbed TLS software | hardware test with fixed scalars, the generator, and an off-curve point |
+| SEC 1, NIST P-256 | the hardware multiply and the replacements give the same points as Mbed TLS software | hardware test with fixed scalars, the least and the greatest scalars, points with a small x, the generator, products of products, and an off-curve point |
 
 ### 7. MAC timer roles
 
