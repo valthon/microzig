@@ -369,6 +369,10 @@ pub fn timed_launch_offset_us(comptime h2: bool, chained: bool) u32 {
     return (if (h2) h2_launch_offset else c6_launch_offset).of(chained);
 }
 
+/// The timed-launch self-test: the image root declares
+/// `esp_ieee802154_launch_bench`.
+pub const launch_bench = !is_test and enabled and @hasDecl(@import("root"), "esp_ieee802154_launch_bench") and @import("root").esp_ieee802154_launch_bench;
+
 /// The timed-launch measurement: the image root declares
 /// `esp_ieee802154_launch_probe`. Only such an image records step times, and
 /// only it can raise the skew limit or lengthen the stage lead.

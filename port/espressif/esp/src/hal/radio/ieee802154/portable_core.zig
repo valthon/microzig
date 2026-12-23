@@ -73,8 +73,6 @@ const keys = enhanced_mac.codec.keys;
 /// The longest energy scan. With the enhanced MAC, the longest that OpenThread's
 /// `otPlatRadioEnergyScan` can ask for (esp-openthread.md proposal 16).
 pub const max_scan_us = if (enhanced) std.math.maxInt(u16) * std.time.us_per_ms else Radio.max_portable_scan_us;
-/// A measurement's duration, in microseconds.
-pub const Duration = if (enhanced) u32 else u16;
 
 pub const Phase = enum { D, I, R, B, A, C, T, W, M };
 pub const Read = enum { service, decision, guard, ack, final, startup };
@@ -113,12 +111,15 @@ pub const park_settlement_us = own_ack_watchdog_us + synchronous_stop_us;
 const ack_stop_budget_us = 192;
 // The post-ACK timing table reserves four symbols for IRQ entry and sampling.
 const ack_stop_irq_entry_budget_us = 64;
-pub const Role = enum { response, slot, rx, own_ack, cca_tx, tx, peer, measure, stop, rx_hold };
+pub const Role = enum { response, slot, rx, own_ack, cca_tx, tx, peer, measure, stop, rx_hold, scan_hold };
 /// RX break hold: after a live reason 7 break of a listening R or B arm,
 /// TIMER1 role `rx_hold` delays the fresh RX_START by this much. Port
 /// policy within the bounds of the design's hold timing budget
 /// (docs/design/esp-ieee802154-coex.md, RX break hold).
 pub const rx_hold_us = 1000;
+/// Refused scan piece: TIMER1 role `scan_hold` delays the next piece by this
+/// much (docs/design/esp-ieee802154-coex.md, "Refused scan pieces").
+pub const scan_hold_us = 1000;
 
 pub const StopTimeout = struct {
     inactive_verified: bool,
@@ -448,7 +449,7 @@ pub const Action = union(enum) {
     pending_bit: bool,
     notify_enhanced_ack,
     tx_start: TxLaunch,
-    ed_start: struct { channel: u8, duration: Duration, threshold: i8, cca: bool },
+    ed_start: struct { channel: u8, duration: u32, threshold: i8, cca: bool },
     timer_stop: Timer,
     timer_arm: struct { timer: Timer, generation: u32, delay: u32 },
     pend_wake,
@@ -559,12 +560,35 @@ const Transmission = struct {
 };
 const Measurement = struct {
     channel: u8,
-    duration: Duration,
     threshold: i8,
     operation: Operation,
     projection: Radio.State,
+    /// A scan's fixed end time.
+    end: u64 = 0,
+    /// The highest level of a scan's pieces, null until one has completed.
+    peak: ?i8 = null,
+    detection: Detection = .last,
     entropy: if (entropy_enabled) ?portable_entropy.Arm else void = if (entropy_enabled) null else {},
 };
+/// The energy detection of a live measurement
+/// (docs/design/esp-ieee802154.md, "Pieces: states and ownership").
+const Detection = enum {
+    /// A piece that more pieces follow while the scan has time left.
+    full,
+    /// The last piece of a scan, or the one detection of CCA and entropy.
+    last,
+    /// None runs. The settlement that ended it or a refused park starts the next.
+    owed,
+    /// Coexistence: the arbiter refused the piece. The settlement that found
+    /// it starts the hold (docs/design/esp-ieee802154-coex.md, "Refused scan
+    /// pieces").
+    refused,
+    /// Coexistence: TIMER1 role `scan_hold` delays the next piece.
+    holding,
+};
+/// How a measurement ends. A scan or an entropy arm that is done has its
+/// level or samples already.
+const Finish = union(enum) { aborted, done, clear: bool };
 const Compare = struct {
     generation: u32 = 0,
     target: u64 = 0,
@@ -769,8 +793,11 @@ pub const Timed = struct {
     /// The CPU clock and the build keep the timed operations' budgets. Only
     /// `Radio.init` decides that (portable_qualification.zig).
     offered: bool = false,
-    /// Added to the stage lead. Last, so that other images keep this layout.
+    // The bench's fields come last, so that other images keep this layout.
+    /// Added to the stage lead.
     bench_extra_lead_us: if (enhanced_mac.launch_probe) u32 else void = if (enhanced_mac.launch_probe) 0 else {},
+    /// Admit each scan as one detection of its whole time.
+    bench_scan_whole: if (enhanced_mac.launch_bench) bool else void = if (enhanced_mac.launch_bench) false else {},
 };
 
 // Select the entire extension together. Appending void fields to State would
@@ -1312,6 +1339,7 @@ pub const State = struct {
         // its continuation listens again with no hold.
         const hold = self.hold.pending;
         self.hold.pending = false;
+        if (self.measurement != null and !self.resume_scan(executor, out)) return;
         if (self.hold.restart_owed) {
             if (self.hold.defer_restart) return;
             self.hold.restart_owed = false;
@@ -1334,7 +1362,6 @@ pub const State = struct {
                 self.listen(executor, out, hold, .backoff, tx.config.channel);
             return;
         }
-        if (self.measurement != null or self.phase == .D) return;
         if (self.response) |channel| {
             self.listen(executor, out, hold, .response, channel);
         } else if (self.explicit) |request| {
@@ -1393,12 +1420,17 @@ pub const State = struct {
             self.timers[@backingInt(Timer.terminal)].role == .rx_hold;
     }
 
+    /// The two TIMER1 roles that are not terminal waits.
+    inline fn is_hold(role: ?Role) bool {
+        return role == .rx_hold or role == .scan_hold;
+    }
+
     /// Admitted producers, the backoff slot, Close, park and fault retire
-    /// the hold. Other TIMER1 roles never do.
+    /// a hold. Other TIMER1 roles never do.
     fn retire_hold(self: *State, out: *Actions) linksection(".iram1.esp154") void {
         self.hold.pending = false;
         self.hold.restart_owed = false;
-        if (self.timers[@backingInt(Timer.terminal)].role == .rx_hold) self.timer_stop(out, .terminal);
+        if (is_hold(self.timers[@backingInt(Timer.terminal)].role)) self.timer_stop(out, .terminal);
     }
 
     pub fn probe_settling(self: *const State) bool {
@@ -1460,9 +1492,9 @@ pub const State = struct {
     fn finish_wait(self: *State, out: *Actions) linksection(".iram1.esp154") void {
         // A natural completion can beat STOP readback. It retires its own
         // wait while the issued STOP keeps its independent deadline. A
-        // producer's wait never retires an RX break hold.
+        // producer's wait never retires a hold.
         const role = self.timers[@backingInt(Timer.terminal)].role;
-        if (role != .stop and role != .rx_hold)
+        if (role != .stop and !is_hold(role))
             self.timer_stop(out, .terminal);
     }
 
@@ -2438,25 +2470,70 @@ pub const State = struct {
         return @intCast((lead + airtime(tx.request.len) + 320 + reserve) -| elapsed);
     }
 
-    fn launch_measurement(self: *State, out: *Actions) linksection(".iram1.esp154") void {
-        const m = self.measurement.?;
+    fn start_detection(self: *State, out: *Actions, duration: u32) linksection(".iram1.esp154") void {
+        const m = &self.measurement.?;
         self.phase = .M;
         self.arm +%= 1;
         out.add(.clear_stale);
         self.route(out, hw_events.measure);
-        self.timer_arm(out, .terminal, .measure, 146 + timing.rounded_symbols_us(m.duration) + 320);
+        self.timer_arm(out, .terminal, .measure, timing.ed_ramp_us + timing.rounded_symbols_us(duration) + 320);
         out.add(.{ .ed_start = .{
             .channel = m.channel,
-            .duration = m.duration,
+            .duration = duration,
             .threshold = m.threshold,
             .cca = m.operation == .cca,
         } });
     }
 
-    fn finish_measurement(self: *State, out: *Actions, evidence: ?*const Evidence) linksection(".iram1.esp154") void {
+    fn start_piece(self: *State, out: *Actions, piece: timing.ScanPiece) linksection(".iram1.esp154") void {
+        self.measurement.?.detection = if (piece.last) .last else .full;
+        self.start_detection(out, piece.duration);
+    }
+
+    /// The time a scan has left for a piece that starts now.
+    inline fn scan_rest(self: *const State) i64 {
+        return @bitCast(self.measurement.?.end -% self.now -% timing.ed_ramp_us);
+    }
+
+    /// No detection runs between two pieces of a scan: every latch of one is
+    /// stale there, whatever its arm.
+    inline fn between_pieces(self: *const State) bool {
+        return if (self.measurement) |*m| m.detection != .full and m.detection != .last else false;
+    }
+
+    /// Start the piece that a live scan owes, or the hold that delays it.
+    /// Returns whether the measurement has ended, so that RX may resume.
+    fn resume_scan(self: *State, executor: anytype, out: *Actions) linksection(".iram1.esp154") bool {
+        switch (self.measurement.?.detection) {
+            .full, .last, .holding => return false,
+            .refused => {
+                // The MAC stays stopped at PTI IDLE through the hold, which
+                // runs from a clock sample at the end of this service.
+                self.measurement.?.detection = .holding;
+                self.flush(executor, out);
+                if (self.phase == .D) return false;
+                self.now = executor.clock();
+                self.timer_arm(out, .terminal, .scan_hold, scan_hold_us);
+                return false;
+            },
+            .owed => {},
+        }
+        self.now = executor.clock();
+        // The published fault ends the scan. Until then all its latches are stale.
+        if (clock_fault_pending(executor)) return false;
+        if (timing.scan_piece(self.scan_rest())) |piece| {
+            self.start_piece(out, piece);
+            return false;
+        }
+        self.finish_measurement(out, .done);
+        self.wake = true;
+        return true;
+    }
+
+    fn finish_measurement(self: *State, out: *Actions, finish: Finish) linksection(".iram1.esp154") void {
         self.snapshot_measurement();
         if (comptime entropy_enabled) if (self.measurement.?.entropy != null) {
-            self.extension().entropy_end = if (evidence != null) .complete else .stopped;
+            self.extension().entropy_end = if (finish == .done) .complete else .stopped;
             self.measurement = null;
             self.finish_wait(out);
             self.phase = .I;
@@ -2464,14 +2541,13 @@ pub const State = struct {
         };
         const operation = self.measurement.?.operation;
         const result = self.queue.terminal(operation, null);
-        if (operation == .scan) {
-            if (evidence) |e| {
-                result.* = .{ .energy_scan_done = e.peak };
-            } else {
-                result.* = .{ .energy_scan_failed = error.Aborted };
-            }
+        const peak = if (finish == .done) self.measurement.?.peak else null;
+        if (operation == .cca) {
+            result.* = .{ .cca_done = if (finish == .clear) finish.clear else error.Aborted };
+        } else if (peak) |level| {
+            result.* = .{ .energy_scan_done = level };
         } else {
-            result.* = .{ .cca_done = if (evidence) |e| e.clear else error.Aborted };
+            result.* = .{ .energy_scan_failed = error.Aborted };
         }
         out.add(.{ .publish_result = result.* });
         self.measurement = null;
@@ -2479,19 +2555,50 @@ pub const State = struct {
         self.phase = .I;
     }
 
-    fn measure(self: *State, out: *Actions, bits: Bits, evidence: *const Evidence, mode: Settlement) linksection(".iram1.esp154") void {
+    /// `timed`: `now` is a good clock sample. Without one a full piece is
+    /// never the last.
+    fn measure(self: *State, out: *Actions, bits: Bits, evidence: *const Evidence, mode: Settlement, timed: bool) linksection(".iram1.esp154") void {
+        const between = self.between_pieces();
         const stopped = mode == .stopped or mode == .uncertain;
-        const disposition = if (bits.rx_abort) abort.classify(.measurement, evidence.rx_reason, stopped) else null;
+        const disposition = if (bits.rx_abort) abort.classify(.measurement, evidence.rx_reason, stopped or between) else null;
         if (disposition == .fault) return self.fault(out, .producer_revocation, fault_site(.measurement_abort));
-        if (bits.ed_end and disposition != .aborted) return self.finish_measurement(out, evidence);
+        if (between) return;
+        if (bits.ed_end and disposition != .aborted) return self.finish_detection(out, evidence, timed);
         if (disposition != null) {
             const entropy = if (comptime entropy_enabled) self.measurement.?.entropy != null else false;
-            self.finish_measurement(out, null);
+            self.finish_measurement(out, .aborted);
             if (comptime entropy_enabled) {
                 if (entropy and disposition == .aborted)
-                    self.extension().entropy_end = if (evidence.rx_reason == 26) .coex_refused else .aborted;
+                    self.extension().entropy_end = if (evidence.rx_reason == abort.ed_coex_reject) .coex_refused else .aborted;
             }
         }
+    }
+
+    /// ED_DONE of the running detection: the end of a measurement, or of a
+    /// piece that another one follows.
+    fn finish_detection(self: *State, out: *Actions, evidence: *const Evidence, timed: bool) linksection(".iram1.esp154") void {
+        const m = &self.measurement.?;
+        if (m.operation == .cca) return self.finish_measurement(out, .{ .clear = evidence.clear });
+        m.peak = @max(m.peak orelse evidence.peak, evidence.peak);
+        if (m.detection == .last or (timed and self.scan_rest() < timing.cca_us))
+            return self.finish_measurement(out, .done);
+        m.detection = .owed;
+        self.finish_wait(out);
+    }
+
+    /// The arbiter refused the running piece: its level is discarded. The
+    /// next piece follows a hold, or the resume after a refused park, if
+    /// the scan has time for both.
+    fn refuse_piece(self: *State, out: *Actions, timed: bool, parking: bool) linksection(".iram1.esp154") void {
+        if (timed and self.scan_rest() < scan_hold_us + timing.cca_us)
+            return self.finish_measurement(out, .done);
+        self.measurement.?.detection = if (parking) .owed else .refused;
+        self.finish_wait(out);
+    }
+
+    fn is_scan(self: *const State) linksection(".iram1.esp154") bool {
+        const m = &self.measurement.?;
+        return m.operation == .scan and (!entropy_enabled or m.entropy == null);
     }
 
     pub fn note_park_cutoff(self: *State, now: u64, deadline: u64) linksection(".iram1.esp154") void {
@@ -2557,7 +2664,7 @@ pub const State = struct {
             }
         }
         if (self.tx != null) self.finish_tx(out, if (waiting_for_ack and reason != .clock_stalled) .no_ack else .failed, null);
-        if (self.measurement != null) self.finish_measurement(out, null);
+        if (self.measurement != null) self.finish_measurement(out, .aborted);
         if (entropy_fault) self.extension().entropy_end = .fault;
         self.queue.invalidate_new_timestamps();
         self.phase = .D;
@@ -2762,6 +2869,8 @@ pub const State = struct {
         const listen_reject = !final and reject_without_completion(bits, evidence.rx_reason);
         const data_busy = !data_lost and ((live_evidence and evidence.rx_owned) or old_phase == .A or
             (!listen_reject and (self.rx_owner() or bits.rx_sfd or bits.rx_end)));
+        const ed_refused = coex and bits.rx_abort and evidence.rx_reason == abort.ed_coex_reject and
+            old_phase == .M and producer != null;
         const ack_loss = bits.rx_abort and (evidence.rx_reason == 16 or evidence.rx_reason == 18);
         const ack_stop = bits.rx_abort and evidence.rx_reason == abort.tx_ack_stop;
         if (coex and @hasDecl(@TypeOf(executor.*), "note_coex_loss")) {
@@ -2771,7 +2880,7 @@ pub const State = struct {
                 executor.note_coex_loss(.own_ack, evidence.now);
             if (tx_break) executor.note_coex_loss(.tx, evidence.now);
             if (tx_peer_break and (old_phase == .W or enters_peer)) executor.note_coex_loss(.peer_ack, evidence.now);
-            if (bits.rx_abort and evidence.rx_reason == 26 and old_phase == .M) executor.note_coex_loss(.ed, evidence.now);
+            if (ed_refused) executor.note_coex_loss(.ed, evidence.now);
         }
         if (observe_probes and @hasDecl(@TypeOf(executor.*), "note_crc_reject") and live_evidence) {
             if ((old_phase == .R or old_phase == .B or old_phase == .A) and
@@ -2851,12 +2960,19 @@ pub const State = struct {
                     self.sender(out, bits, evidence, mode, close, &deferred_fault, false);
                 }
             },
-            .M => if (!wrong_tx_source) self.measure(out, bits, evidence, mode),
+            .M => if (!wrong_tx_source) {
+                const timed = !clock_failed and evidence.failure != .clock_stalled;
+                if (ed_refused and self.is_scan())
+                    self.refuse_piece(out, timed, close == .park)
+                else
+                    self.measure(out, bits, evidence, mode, timed);
+            },
             .I, .D => {},
         };
         // Settle terminals owed by the handoff while its DMA is still pinned.
         if (final and self.phase != .D) {
-            if (self.measurement != null) self.finish_measurement(out, null);
+            // A STOP that only retires a finished piece ends no scan.
+            if (self.measurement != null and producer != null) self.finish_measurement(out, .aborted);
             // A clock fault ends an ACK wait as failed, without a no-ACK verdict.
             if (self.tx != null and self.phase == .W and !self.retry_transmit and !clock_failed) {
                 const watchdog_retired = close == .peer_timeout and mode == .stopped and deferred_fault == null;
@@ -2879,7 +2995,7 @@ pub const State = struct {
             self.retiring = switch (old_phase) {
                 .R, .B => if (self.data == null) producer else null,
                 .C => if (self.phase == .B) producer else null,
-                .M => if (self.measurement == null) producer else null,
+                .M => if (self.measurement == null or self.between_pieces()) producer else null,
                 else => null,
             };
         }
@@ -2912,9 +3028,9 @@ pub const State = struct {
             return .none;
         }
         if (mode == .stopped) return .none;
-        // The hold is the one TIMER1 role that is not a terminal wait. Its
-        // compare restarts RX and never faults missing progress.
-        const hold_due = watchdog_due and terminal.role == .rx_hold;
+        // A hold is not a terminal wait. Its compare restarts RX or starts
+        // the next scan piece and never faults missing progress.
+        const hold_due = watchdog_due and is_hold(terminal.role);
         if (!hold_due and watchdog_due and self.timers[@backingInt(Timer.terminal)].role != null and
             self.timers[@backingInt(Timer.terminal)].generation == terminal.generation)
         {
@@ -2957,9 +3073,9 @@ pub const State = struct {
     /// was retired, or whose generation was replaced, is stale.
     fn consume_hold(self: *State, out: *Actions, due: bool, generation: u32) linksection(".iram1.esp154") void {
         const compare = self.timers[@backingInt(Timer.terminal)];
-        if (!due or compare.role != .rx_hold or compare.generation != generation) return;
+        if (!due or !is_hold(compare.role) or compare.generation != generation) return;
         self.timer_stop(out, .terminal);
-        self.hold.restart_owed = true;
+        if (compare.role == .scan_hold) self.measurement.?.detection = .owed else self.hold.restart_owed = true;
     }
 
     /// C2: every publication except settlement's own comes here. Outside D
@@ -3233,14 +3349,24 @@ pub const State = struct {
             (arm == .sender and (reason == 24 or reason == 25) and (stop == .tx or self.cca_conflicts(evidence.bits, evidence))));
     }
 
-    fn active_producer(self: *const State) linksection(".iram1.esp154") ?Stop {
+    /// Whether nothing is armed that asks the arbiter for the RF: a stopped
+    /// MAC then runs at PTI IDLE.
+    pub inline fn requests_no_rf(self: *const State) bool {
+        return switch (self.phase) {
+            .I, .R, .B => self.data == null,
+            .M => self.measurement.?.detection == .holding,
+            else => false,
+        };
+    }
+
+    pub fn active_producer(self: *const State) linksection(".iram1.esp154") ?Stop {
         return switch (self.phase) {
             .R, .B => if (self.data != null) .rx else null,
             .A => .own_ack,
             .C => .cca_tx,
             .T => .tx,
             .W => .peer,
-            .M => if (self.measurement.?.operation == .scan) .scan else .cca,
+            .M => if (self.between_pieces()) null else if (self.measurement.?.operation == .scan) .scan else .cca,
             .D, .I => null,
         };
     }
@@ -3570,7 +3696,7 @@ pub const State = struct {
                     if (bench_diagnostics and self.in_rx_break_hold())
                         executor.note_park_hold_retired();
                     if (self.tx != null) self.finish_tx(&out, if (self.phase == .W) .no_ack else .aborted, null);
-                    if (self.measurement != null) self.finish_measurement(&out, null);
+                    if (self.measurement != null) self.finish_measurement(&out, .aborted);
                     const response = self.timers[@backingInt(Timer.continuation)];
                     // Park discards the hold with the arm's timer identity.
                     // Restore arms fresh RX for the retained intent.
@@ -4112,13 +4238,12 @@ pub const State = struct {
         self.extension().entropy_end = null;
         self.measurement = .{
             .channel = channel,
-            .duration = portable_entropy.duration_us,
             .threshold = self.settings().threshold,
             .operation = .scan,
             .projection = prior,
             .entropy = .{ .generation = self.arm +% 1 },
         };
-        self.launch_measurement(out);
+        self.start_detection(out, portable_entropy.duration_us);
         self.flush(executor, out);
         self.verify_start(executor, out);
     }
@@ -4209,6 +4334,8 @@ pub const State = struct {
                 self.discard_requests(out);
                 self.timer_stop(out, .continuation);
                 if (self.tx != null) self.finish_tx(out, if (self.phase == .W) .no_ack else .aborted, null);
+                // Between pieces no STOP has ended the scan.
+                if (self.measurement != null) self.finish_measurement(out, .aborted);
                 if (comptime enhanced) {
                     // Close ends Q `aborted`; Sleep keeps a window not yet
                     // open, Disable and Deinit cancel both (table 4).
@@ -4302,12 +4429,16 @@ pub const State = struct {
                 self.retire_window(out, false);
                 self.measurement = .{
                     .channel = channel,
-                    .duration = @intCast(duration),
                     .threshold = self.settings().threshold,
                     .operation = operation,
                     .projection = if (ed) .energy_scan else prior,
                 };
-                self.launch_measurement(out);
+                const rounded = timing.rounded_symbols_us(duration);
+                self.measurement.?.end = self.now +% timing.ed_ramp_us +% rounded;
+                // A scan shorter than CCA is one detection too.
+                const whole: timing.ScanPiece = .{ .duration = rounded, .last = true };
+                const one = if (comptime enhanced_mac.launch_bench) ed and self.extension().timed.bench_scan_whole else false;
+                self.start_piece(out, if (one) whole else timing.scan_piece(rounded) orelse whole);
                 self.flush(executor, out);
                 self.verify_start(executor, out);
             },
@@ -4331,6 +4462,8 @@ pub fn release_pair(context: anytype) !void {
 }
 
 pub const TestMac = struct {
+    pub const Pti = enum { idle, low, middle };
+
     pub const coex_recovery = parking_enabled;
     now: u64 = 0,
     service: Evidence = .{},
@@ -4453,6 +4586,18 @@ pub const TestMac = struct {
     /// Scripted air for the owed stimulus wait, in time order. Without a
     /// script a park progress wait takes 2 µs.
     air: ?[]const Air = null,
+    /// The energy detections started, with the last one's configuration and time.
+    ed_starts: u32 = 0,
+    ed_last: ?@FieldType(Action, "ed_start") = null,
+    ed_started_at: u64 = 0,
+    /// The arm the next read reports in place of the live one.
+    read_arm: ?u32 = null,
+    /// Latches that land in the next park progress wait.
+    progress: ?Evidence = null,
+    /// The scene of the TX/RX PTI, written where the hardware executor does.
+    pti: Pti = .idle,
+    /// Scan pieces and CCAs that the arbiter refused.
+    ed_losses: u32 = 0,
     /// Since when RX has listened: set by RX_START, cleared by a break or STOP.
     rx_live_since: ?u64 = null,
 
@@ -4496,6 +4641,7 @@ pub const TestMac = struct {
 
     pub fn note_coex_loss(self: *TestMac, source: anytype, _: u64) void {
         if (source == .data) self.data_losses += 1;
+        if (source == .ed) self.ed_losses += 1;
     }
 
     pub fn note_park_hold_retired(self: *TestMac) void {
@@ -4546,6 +4692,10 @@ pub const TestMac = struct {
     pub fn wait_park_progress(self: *TestMac, deadline: u64) void {
         if (self.air) |air| return self.wait_air(air, deadline);
         self.now += 2;
+        if (self.progress) |evidence| {
+            self.service = evidence;
+            self.progress = null;
+        }
     }
 
     pub fn park_retired(self: *TestMac) bool {
@@ -4679,7 +4829,8 @@ pub const TestMac = struct {
         if ((self.stalled_snapshot or self.clock_injection == .snapshot) and self.clock_fault) evidence.failure = .clock_stalled;
         evidence.bits.wake = evidence.bits.wake or self.clock_wake;
         evidence.now = self.now;
-        evidence.arm = state.arm;
+        evidence.arm = self.read_arm orelse state.arm;
+        self.read_arm = null;
         // Raw words, as the hardware executor notes them: the read's sequence
         // number, then the routed bits and abort reasons, so a test can name
         // the read it settled, unless the test scripted the words.
@@ -4784,6 +4935,7 @@ pub const TestMac = struct {
                 } else self.ack_notifies += 1;
             },
             .tx_start => {
+                self.pti = .middle;
                 if (self.failed_proof == .tx_start) self.startup_failure = .producer_revocation;
                 if (self.clock_injection == .tx_start) self.latch_clock_fault();
                 if (self.startup_failure != null or self.clock_fault) continue;
@@ -4800,6 +4952,7 @@ pub const TestMac = struct {
             },
             .timed => |timed| if (comptime enhanced) switch (timed) {
                 .launch => |call| {
+                    self.pti = .middle;
                     self.timed_launches += 1;
                     state.run_timed_launch(self, call);
                 },
@@ -4826,9 +4979,15 @@ pub const TestMac = struct {
             .acquire => if (self.deadline != null) {
                 self.deadline_interrupt = true;
             },
-            .ed_start => if (comptime entropy_enabled) if (state.measurement.?.entropy) |*arm| {
-                arm.started = self.now;
-                self.recovery_count_at_ed = self.recovery_count;
+            .ed_start => |config| {
+                self.pti = .low;
+                self.ed_starts += 1;
+                self.ed_last = config;
+                self.ed_started_at = self.now;
+                if (comptime entropy_enabled) if (state.measurement.?.entropy) |*arm| {
+                    arm.started = self.now;
+                    self.recovery_count_at_ed = self.recovery_count;
+                };
             },
             .stop => |stop| {
                 self.now +%= self.before_stop_us;
@@ -4840,6 +4999,7 @@ pub const TestMac = struct {
                 self.now +%= self.after_stop_us;
             },
             .rx_start => {
+                self.pti = .low;
                 self.rx_starts += 1;
                 self.rx_live_since = self.now;
                 self.rx_start_mask = state.producer_mask;
@@ -4880,6 +5040,7 @@ pub const TestMac = struct {
             },
             else => {},
         };
+        if (state.requests_no_rf()) self.pti = .idle;
     }
 
     pub fn isolation_verified(self: *const TestMac) bool {
@@ -5654,6 +5815,21 @@ test "coex/measurement_reject_and_rssi" {
     _ = state.dispatch(&mac, &.{ .poll = .drain }, &event);
     try std.testing.expectEqual(error.Aborted, event.?.energy_scan_failed);
     try std.testing.expectEqual(Reply{ .failure = error.InvalidState }, state.dispatch(&mac, &.rssi, &event));
+
+    // An energy scan reports only the pieces that completed.
+    try std.testing.expectEqual(Reply.ok, state.dispatch(&mac, &.{ .scan = .{ .channel = 11, .duration = 3500 } }, &event));
+    mac.service = .{ .bits = .{ .ed_end = true, .rx_abort = true }, .rx_reason = 26, .peak = -43 };
+    _ = state.dispatch(&mac, null, &event);
+    try std.testing.expectEqual(Phase.M, state.phase);
+    mac.now += scan_hold_us;
+    _ = state.dispatch(&mac, null, &event);
+    while (state.phase == .M) {
+        mac.now += 1154;
+        mac.service = .{ .bits = .{ .ed_end = true }, .peak = -70 };
+        _ = state.dispatch(&mac, null, &event);
+    }
+    _ = state.dispatch(&mac, &.{ .poll = .drain }, &event);
+    try std.testing.expectEqual(@as(i8, -70), event.?.energy_scan_done);
 }
 
 test "chained close keeps one reconstructed TX start before abort" {
@@ -5921,7 +6097,6 @@ test "coex TX abort belongs to no RX, backoff, own ACK, or ED producer" {
                 var state: State = .{ .installed = true, .phase = phase };
                 if (phase == .M) state.measurement = .{
                     .channel = 11,
-                    .duration = 1,
                     .threshold = -70,
                     .operation = .scan,
                     .projection = .energy_scan,

@@ -4,6 +4,7 @@
 const std = @import("std");
 const cca_occupied = @import("bench_cca_occupied.zig");
 const close_sweep = @import("bench_close_sweep.zig");
+const energy_scan = @import("energy_scan_verdict.zig");
 const timing_verdict = @import("bench_timing_verdict.zig");
 pub const microzig = @import("microzig");
 pub const hal = microzig.hal;
@@ -1564,8 +1565,11 @@ fn cca_ed(suite: []const u8, radio: Interface, device: *Driver) !void {
     dump_trace(suite, device.bench());
     check(suite, "cca_quiet", clear and quiet_cca.standalone_duration_ok(128), "clear={} assessment_us={d}..{d}", .{ clear, quiet_time.lower, quiet_time.upper });
     reset_trace(device);
+    // The inspection polls until ED_PROC falls, with interrupts masked. In a scan
+    // of many pieces it would do so in every start.
+    device.bench().inspect_assessment = false;
     const quiet_dbm = try radio.energy_scan_blocking(26, 40_000, 50_000, null);
-    const quiet = find_assessment(device.bench().trace(), assess_arm(device.bench().trace()));
+    const quiet = scan_window(device.bench(), 40_000);
     try silence(radio);
     dump_trace(suite, device.bench());
     const nonce: u32 = @truncate(radio.now_us());
@@ -1574,24 +1578,25 @@ fn cca_ed(suite: []const u8, radio: Interface, device: *Driver) !void {
     const burst = try wait_for_ed_phase(radio);
     while (radio.now_us() < burst.sfd + 6_000) {}
     reset_trace(device);
+    device.bench().inspect_assessment = true;
     const gap_dbm = try radio.energy_scan_blocking(channel, 1_024, 10_000, null);
     const gap_scan = find_assessment(device.bench().trace(), assess_arm(device.bench().trace()));
+    device.bench().inspect_assessment = false;
     // Center a 40 ms window on the next two complete peer PPDUs.
     while (radio.now_us() < burst.sfd + 8_000) {}
     reset_trace(device);
     const peak = try radio.energy_scan_blocking(channel, 40_000, 50_000, null);
-    const peak_scan = find_assessment(device.bench().trace(), assess_arm(device.bench().trace()));
-    const peak_time = peak_scan.duration();
+    const peak_scan = scan_window(device.bench(), 40_000);
+    device.bench().inspect_assessment = true;
     while (radio.now_us() < ed_quiet_again) pause_ms(1);
     const air_end = try exchange_air_clock(radio, device, air_finish_dsn, nonce);
     const air = try init_air_clock(suite, air_start, air_end);
     try require_observer_capture(suite, nonce);
-    log_scan_window("quiet", quiet);
-    const bursts = try check_scan_bursts(suite, peak_scan, gap_scan, air);
-    const duration_ok = quiet.standalone_duration_ok(40_000) and
-        gap_scan.standalone_duration_ok(1_024) and peak_scan.standalone_duration_ok(40_000);
+    log_scan_window("quiet", quiet.assessment);
+    const bursts = try check_scan_bursts(suite, peak_scan.assessment, gap_scan, air);
+    const duration_ok = quiet.in_time and gap_scan.standalone_duration_ok(1_024) and peak_scan.in_time;
     if (bursts) |stamps| {
-        check(suite, "ed_peak_duration", duration_ok, "peak_us={d}..{d} bursts={d}", .{ peak_time.lower, peak_time.upper, stamps.len });
+        check(suite, "ed_peak_duration", duration_ok, "quiet_after_end_us={?d} peak_after_end_us={?d} peak_pieces={d} bursts={d}", .{ quiet.after_end_us, peak_scan.after_end_us, peak_scan.pieces, stamps.len });
         try check_ed_level(suite, stamps, peak, burst.dbm, gap_dbm, quiet_dbm, duration_ok);
     } else {
         std.log.info("SELFTEST {s} ed_peak_duration UNQUALIFIED exposure=missing", .{suite});
@@ -1726,6 +1731,25 @@ fn wait_for_ed_phase(radio: Interface) !struct { sfd: u64, dbm: i8 } {
         return .{ .sfd = stamp, .dbm = event.rx.rssi };
     }
     return error.AirEvidenceMissing;
+}
+
+/// The window of a scan of many pieces, and whether it ended in time.
+const ScanWindow = struct {
+    assessment: Assessment = .{},
+    pieces: u32 = 0,
+    after_end_us: ?i64 = null,
+    in_time: bool = false,
+};
+
+fn scan_window(capture: *const portable.Bench, duration_us: u32) ScanWindow {
+    if (capture.lost != 0) return .{};
+    const window = energy_scan.Window.of(capture.trace(), duration_us) orelse return .{};
+    return .{
+        .assessment = .{ .start = window.start, .end = window.end },
+        .pieces = window.pieces,
+        .after_end_us = window.after_end_us,
+        .in_time = energy_scan.judge_end(window.after_end_us, energy_scan.early_us) == .in_time,
+    };
 }
 
 fn log_scan_window(name: []const u8, scan: Assessment) void {

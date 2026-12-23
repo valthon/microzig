@@ -173,6 +173,7 @@ pub fn build(b: *std.Build) void {
         "src/bench_close_sweep.zig",
         "src/bench_cca_occupied.zig",
         "src/bench_timing_verdict.zig",
+        "src/energy_scan_verdict.zig",
         "src/timed_launch_verdict.zig",
         "src/timed_rxafter_verdict.zig",
         "src/usj_hold_loss.zig",
@@ -1800,7 +1801,6 @@ pub fn build(b: *std.Build) void {
                 const options = b.addOptions();
                 options.addOption(bool, "wifi", wifi_pair);
                 options.addOption(bool, "debug_build", compact_debug and !wifi_pair);
-                options.addOption(bool, "compact_debug", compact_debug);
                 options.addOption(bool, "ble", peer != .wifi);
                 options.addOption([]const u8, "start_order", @tagName(coex_start_order));
                 options.addOption([]const u8, "isolation", @tagName(coex_isolation));

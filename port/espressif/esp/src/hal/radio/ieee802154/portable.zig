@@ -881,22 +881,22 @@ pub const Radio = struct {
         return self.executor.launch_bench_state.tx_abort;
     }
 
-    /// The first RX abort in a measurement since the last call.
-    pub fn bench_take_scan_abort(self: *Radio) ?LaunchBench.ScanAbort {
-        if (!mac.launch_bench) @compileError("select the timed-launch bench");
-        const cs = microzig.interrupt.enter_critical_section();
-        defer cs.leave();
-        defer self.executor.launch_bench_state.scan_abort = null;
-        return self.executor.launch_bench_state.scan_abort;
-    }
-
-    /// The times of the last measurement, once.
+    /// The record of the last energy scan or CCA, once.
     pub fn bench_take_scan(self: *Radio) ?LaunchBench.Scan {
         if (!mac.launch_bench) @compileError("select the timed-launch bench");
         const cs = microzig.interrupt.enter_critical_section();
         defer cs.leave();
-        defer self.executor.launch_bench_state.scan = null;
-        return self.executor.launch_bench_state.scan;
+        defer self.executor.launch_bench_state.scans.scan = null;
+        return self.executor.launch_bench_state.scans.scan;
+    }
+
+    /// Run the scans that follow as one hardware detection each, as a control
+    /// for the driver's own scan.
+    pub fn bench_scan_whole(self: *Radio, whole: bool) void {
+        if (!mac.launch_bench) @compileError("select the timed-launch bench");
+        const cs = microzig.interrupt.enter_critical_section();
+        defer cs.leave();
+        self.state.extension().timed.bench_scan_whole = whole;
     }
 
     /// The MAC's energy level register while a measurement runs. The driver

@@ -1181,37 +1181,20 @@ states. The driver meets both, and a host test holds it to them:
 and leaves longer scans to the driver. The adapter passes the whole duration in one call, so a
 driver without longer scans reports no value for each OpenThread scan of 66 ms or more. With the
 opt-in the ESP driver accepts up to 65,535,000 µs, the longest that the platform call can ask for.
-That is 4,095,938 symbols, inside the 24-bit `ED_SCAN_DURATION` field (esp-ieee802154.md table 5),
-and TIMER1's 32-bit microsecond compare holds its watchdog. The measurement's duration becomes a
-`u32` with the opt-in only, and above the limit `energy_scan` returns InvalidArgument as before. A
-scan stays one operation with one terminal. Rejected: splitting the scan in the adapter, which adds a
-phase, gaps between the parts and a radio that must be restarted for each; raising
-`max_portable_scan_us`, which binds drivers that no consumer asks for more.
+Above the limit `energy_scan` returns InvalidArgument as before. A scan stays one operation with one
+terminal, and the driver runs it as short detections
+(esp-ieee802154.md, [Energy scans in pieces](esp-ieee802154.md#energy-scans-in-pieces)). So the limit does not depend on how
+many bits of the `ED_SCAN_DURATION` field the MAC honours. Rejected: splitting the scan in the adapter, which
+adds a phase, longer gaps between the parts and a radio that must be restarted for each, and leaves the
+wrong level to every other caller; raising `max_portable_scan_us`, which binds drivers that no
+consumer asks for more.
 
-The register field has 24 bits, but ESP-IDF writes at most 16
-(`ieee802154_common_ll.h:ieee802154_ll_set_ed_duration` takes a `uint16_t`), so nothing shows that the
-MAC counts the upper ones. Hardware must show that it measures for the whole programmed time and keeps
-the maximum over it (GAP-rxafter). If a scan ends before its programmed time, the MAC does not honour
-more than 16 bits. The limit is then 65,535 symbols, 1,048,560 µs, and a longer request keeps returning
-InvalidArgument. OpenThread scans of up to 1,048 ms then work, and the adapter reports a longer one
-without a value. A scan that runs for its whole time without the peak of a frame in it shows something
-else: a level that the MAC did not measure or keep.
-
-**A scan that coexistence refuses.** On the C6 a scan runs at LOW priority. RX_ABORT reason 26,
-ED_COEX_REJECT, ends it whenever in M it arrives: the driver publishes one `energy_scan_failed` with
-Aborted, drops the peak measured so far, which would not cover the requested time, and starts no
-second try. The adapter reports the scan without a value. The name says that the arbiter refuses a
-start. ESP-IDF does not say whether it can also end a running scan, or what the MAC measures while
-another radio holds the RF: it treats the reason as a failed ED in any case, and the registers
-have no separate reason for a break of a running one. The difference matters for a long scan. If only
-a start can be refused, the length does not change the risk. If a running scan can be ended, a scan
-longer than the Wi-Fi slot (51.2 ms in each 102.4 ms with a connected station, esp-ieee802154-coex.md)
-always meets one and can fail every time. The reason would be 26 or 24, ED_ABORT, which also ends M as
-Aborted. A third outcome ends no scan at all: `energy_scan_done` arrives on time, but the MAC measured
-nothing during the Wi-Fi slots, so the peak misses a burst sent in one. GAP-rxafter measures which
-holds. No result changes the driver's rule. If long scans beside a connected station give no value,
-or a peak that can miss what was sent during the Wi-Fi slots, the documentation of the ESP example
-must say so.
+**A scan that coexistence refuses.** On the C6 a scan runs at LOW priority, and the arbiter can refuse any
+of its detections. The driver tries again until the scan's end time and reports the highest level that it
+measured, or Aborted if it measured nothing
+(esp-ieee802154-coex.md, [Refused scan pieces](esp-ieee802154-coex.md#refused-scan-pieces)). The adapter then reports
+that level, or the scan without a value. Beside a connected station the level can miss what was sent
+during the Wi-Fi slots, and the documentation of the ESP example must say so.
 
 **The host test.** The table of driver calls and the translation of a `TxRequest` into the reducer's
 call are in `portable.zig`, which only builds for the chip. A test with its own table would pass
@@ -1250,15 +1233,12 @@ Planned changes; files marked new do not exist yet.
   launch security, CSL phase, Q, windows, radio deadline. Called from Resolve.
 - `port/espressif/esp/src/hal/radio/ieee802154/portable_core.zig`: `Tx.receive_after`, its
   application at the terminals, the pending-ACK test and the stale-arm test (proposal 15); the scan
-  limit at admission and the `u32` duration of `Measurement` and of the `ed_start` action (proposal
-  16). `reference_model.zig` and `portable_matrix.zig`: the same rules in the oracle, with the scan
-  limit, `start_measure` and the duration of `arm_measurement`.
+  limit at admission (proposal 16), and the end time, highest level and restart of a scan in pieces.
+  `reference_model.zig` and `portable_matrix.zig`: the same rules in the oracle.
 - `port/espressif/esp/src/hal/radio/ieee802154/portable_timing.zig`: `rounded_symbols_us` takes a
-  `u32`, for the watchdog (proposal 16).
-- `port/espressif/esp/src/hal/radio/ieee802154/portable_mac.zig`: `inspect_assessment` takes a `u32`
-  duration. The `ED_SCAN_DURATION` write already converts to 24 bits. The 13 bits of the programmed
-  length in the launch trace stay: only the chained CCA's 8 symbols are read back from it (proposal
-  16).
+  `u32`, for the end time of a scan (proposal 16), and the length of a piece.
+- `port/espressif/esp/src/hal/radio/ieee802154/portable_assessment.zig` (new): the ED_SCAN_CFG write
+  before every ED and CCA, with ED_SAMPLE_MODE in every build. A detection's length fits the 13 bits that the launch trace keeps of it.
 - `port/espressif/esp/src/hal/radio/ieee802154/portable_calls.zig` (new): the driver's call table
   and the `TxRequest` translation, generic over the handle; `portable.zig` instantiates it (proposal
   16).
@@ -1396,7 +1376,7 @@ unchanged.
 
 | Event | D | I | R | Rw | Q | B | A | C | T | W | M | K |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| Radio deadline, far stage | stale: teardown disarmed it; clear the latch | impossible without Q | impossible without Q | impossible without Q | launch stage (proposal 6): retire the I, R or Rw owner (quiet RX: STOP; owned frame: a complete one is delivered unACKed, an incomplete one is `rx_error.aborted`; an open window stays due and, unless the policy calls for idle RX, resumes for what remains after the TX); resume a suspended idle RX policy; then the timed-launch call: armed (C or T); refused in steps 1–2, `missed` and return; or stopped by the skew check, `missed` with the counter spent, unless it settles as a busy CCA (proposal 6) | impossible: `transmit` is Busy in B and untimed `transmit` is Busy in Q | with Q: finish the ACK first; if its terminal comes after the launch tick minus the stage lead, `missed` and nothing taken, and a suspended idle RX policy resumes | impossible (as B) | impossible (as B) | impossible (as B) | `energy_scan` and `cca` are Busy in Q; an entropy arm admitted in Q (table 4) ends first, and if its terminal comes after the launch tick minus the stage lead, as A | impossible: K follows a C/T break, never coexists with Q |
+| Radio deadline, far stage | stale: teardown disarmed it; clear the latch | impossible without Q | impossible without Q | impossible without Q | launch stage (proposal 6): retire the I, R or Rw owner (quiet RX: STOP; owned frame: a complete one is delivered unACKed, an incomplete one is `rx_error.aborted`; an open window stays due and, unless the policy calls for idle RX, resumes for what remains after the TX); resume a suspended idle RX policy; then the timed-launch call: armed (C or T); refused in steps 1–2, `missed` and return; or stopped by the skew check, `missed` with the counter spent, unless it settles as a busy CCA (proposal 6) | impossible: `transmit` is Busy in B and untimed `transmit` is Busy in Q | with Q: finish the ACK first; if its terminal comes after the launch tick minus the stage lead, `missed` and nothing taken, and a suspended idle RX policy resumes | impossible (as B) | impossible (as B) | impossible (as B) | `energy_scan` and `cca` are Busy in Q, and a scan leaves no gap for a launch between its pieces; an entropy arm admitted in Q (table 4) ends first, and if its terminal comes after the launch tick minus the stage lead, as A | impossible: K follows a C/T break, never coexists with Q |
 | Radio deadline, window start | stale: Disable cancels windows; clear the latch | open RX on the window channel: Rw | record as due; R keeps its channel and intent (idle RX, explicit request, response window or owned frame win); the continuation opens the window when R's intent ends, if it is still due | successor's start, less the open lead: the successor takes over (proposal 7, "Handover"); on the same channel the arm is kept, otherwise retune: the retune retires the quiet arm first, so a successor on another channel opens up to about 80 µs (the owner retirement of table 5's stage work) later than it would without an owner; a window frame that owns the radio finishes to END and ACK first | record as due: with no open Rw it becomes the current window but stays closed until the timed TX ends; a successor of an open Rw stays recorded as the next while the open Rw keeps its own end, and becomes current, still closed, at that end | record as due; the continuation after the operation opens it if still due | record as due, as B | record as due, as B | record as due, as B | record as due, as B | record as due, as B | record as due; the continuation after K opens it if still due |
 | Radio deadline, window end | stale; clear | drop the record | drop the record (the window yielded throughout) | close unless an SFD latched by the close's guard sample owns the frame (then END and ACK first, or its rejection), even one after the window end (proposal 7); the continuation then serves the next due window or I | as the underlying I, R or Rw; a due successor stays closed while Q is set | drop the record | drop the record; an owned window frame's ACK finishes under the base A rules | drop the record | drop the record | drop the record | drop the record | drop the record |
 | RX_DONE, version 2, ACK wanted | base (stale) | base (stale) | build, seal, check `E` against the budget, notify or withhold | as R | as R if the longest ACK ends before the launch tick minus the stage lead; else deliver unACKed. A legacy ACK, which the hardware sends with no build, is never cut: it still goes through A, and the far-stage A cell applies | as R | base (fault on the retiring arm) | base (stale) | base (stale) | match as enhanced ACK | base (stale) | base K rule |
@@ -1504,7 +1484,7 @@ cost table that `portable_launch_costs.zig` keeps for each chip.
 | Window service guard | 164 µs: masked service latency 64 + 100 from the interrupt's entry to RX_START | margin rule on 89.4 µs (C6 at 80 MHz; H2 86.0): the service, the MAC configuration, and the steps between them and up to the RX_START write, which the stage work row does not contain. No owner is retired: a window opens only where the continuation would choose I. GAP-ramp measures the window's first listening time | window start: the radio deadline is set to window start − RX ramp − this guard, the open lead of 310 µs. The window listens at its start if the service keeps the guard; a later service shortens the start of the window, which OpenThread's CSL widening covers (proposal 7). One case has an owner to retire: a successor on another channel than the open window retires that window's quiet arm first and so opens up to about 80 µs later (proposal 7, "Handover"; table 3). The stage lead does not grow with the guard: it has its own terms for the same steps, and a window that falls due while a timed TX is queued stays closed |
 | Window close latency | 128 µs: from the window's end to the close's guard sample | masked service latency 64 µs, plus the steps from the interrupt's entry to the guard: at most 57.6 µs (C6) and 53.7 µs (H2), with the margin 63.4 µs. Pair images at 160 MHz need less, their counter folding included | the latest SFD after the end that can still be received (proposal 7) |
 | TX terminal to idle RX with `receive_after` | 303 µs after the end of the frame or of its ACK: service latency 64 + terminal service 93 + RX ramp 146. After `no_ack`, 1,617 µs after the end of the frame: service latency 64 to the TX_DONE sample, the peer watchdog's 1,184 from there (the wait of 864 and the base guard of 320), service latency 64, terminal service 159 with the STOP and its settlement in it, RX ramp 146. With the 4,512 µs wait for an enhanced ACK it is 5,265 µs. RX is up sooner if the MAC reports its timeout before the watchdog. After a launch that is refused at once, 555 µs after the call: the stage lead 316, then 93 + 146 | service latency as in the stage lead; the ramp is "Ramp and rearm" (esp-ieee802154.md table 5). The terminal service runs from the interrupt's entry to RX_START. The margin rule applies to the slowest reading at the slowest qualified clock of each chip, on the C6: 84.3 µs for `sent` and 144.2 µs for `no_ack` at the watchdog, of which the RAM writes of proposal 15 are 1.5 µs. The bounds for an ACK and for a refusal use the reading for `sent`; GAP-rxafter has none for them | proposal 15, "When it listens". The stale-arm test also runs in the services behind stage work, window service guard, window close latency and untimed command delay: those rows are read again with it, and keep the margin rule as they stand |
-| Longest energy scan | 65,535,000 µs with the opt-in, 65,535 µs without; its watchdog is the RX ramp + the duration in whole symbols + the base guard. 1,048,560 µs with the opt-in if GAP-rxafter shows that a longer scan ends early | OpenThread `radio.h`, `otPlatRadioEnergyScan` (a `uint16_t` of milliseconds); the 24-bit field of 16 µs symbols (esp-ieee802154.md table 5) | proposal 16 |
+| Longest energy scan | 65,535,000 µs with the opt-in, 65,535 µs without. The watchdog is each piece's (esp-ieee802154.md, [Timing of a scan](esp-ieee802154.md#timing-of-a-scan)) | OpenThread `radio.h`, `otPlatRadioEnergyScan` (a `uint16_t` of milliseconds) | proposal 16 |
 | RX ramp | 146 µs, provisional | vendor `IEEE802154_RX_RAMPUP_TIME_US` (ESP-IDF v6.1.1 `esp_ieee802154_dev.h`, used by `ieee802154_receive_at` to start the TIMER1 route that early); GAP-ramp | window start |
 | SFD and END service error; timed-TX SFD error | a driver timestamp is late by at most `d_rx` + the 64 µs service allowance; a timed SFD at the antenna is early by at most `d_rx`, and late by the launch lateness plus the offset's error of about 4 µs | without any assumption about the latches: a timed SFD is at most 96 µs (direct) and 194 µs (CCA→TX) early, because the SHR, and the CCA before it, follow the overflow. The chained limit is wider only because the ramps around the CCA are not known, but it is the one without an assumption, so 194 µs is what the uncertainty has to cover | CSL uncertainty |
 | CSL uncertainty | `uncertainty_10us` is 50 (±500 µs). A later reduction covers the limits of the row above without an assumption and at least the 64 µs allowance for the driver timestamp, so it is never below `ceil((194 + max(s, 64)) / 10) + 1` = 27 (±270 µs), with `s` the largest time from latch to timestamp that GAP-csl measures in µs. The last unit is for the peer's correction and the drift between anchors | a measured maximum of `s` holds for the masks the run had and can only raise the value, never lower it. 50 also covers a masked section longer than the allowance. It is not a claim that the error is that large. The launch lateness is not in it: the adapter adds `tx_at_lateness_us` | `clock_accuracy` |
@@ -1533,7 +1513,7 @@ request that has a source address is always sent to that address, as OpenThread'
 | OpenThread `radio.h`, `otPlatRadioReceiveAt` | a frame whose SFD ends before the window ends is received in full, and one shortly after it may be (proposal 7); a successor on another channel can end the open window up to the open lead before its own start, within the 500 µs that `receive_at` allows; a window never delays, refuses or retunes another operation; it yields to TX, scan, CCA, the entropy arm, a live receive request, idle RX and the post-poll response window, and resumes for what remains after them; a window that would open while a timed TX is queued stays closed until that TX ends, and an open one listens until the launch stage | windows against every phase in the reference model, including a window that falls due under each operation it yields to, and a successor falling due while Q is set; a successor on another channel whose start is less, and more, than the open lead after the open window's end |
 | `IEEE802154_Radio.zig`, `TxRequest.receive_after`; ieee802154-enhanced.md "No deaf gap" | every terminal except `aborted` and a fault's leaves idle RX on, on the TX channel, before `tx_done` can be polled; `sleep`, `disable` and `set_rx_on_when_idle` before the terminal supersede it, whatever policy was committed | every TX status × idle policy × an explicit request, idle RX or window on another channel × a superseding call before and after the terminal; Q `missed` with each kind of arm, quiet and with an owned frame, a quiet response arm on the TX channel being retired; an exhausted backoff behind an owned frame that a live reason 7 break ends, with the idle policy off: `channel_access_failure`, no RX_START before the hold's compare, then idle RX on the TX channel, and with the flag superseded I and no hold; Q `missed` while a hold runs; a reason 7 break in A before the terminal, with no hold; a pending ACK with the flag and with it superseded; a setter whose handoff settles the terminal keeps the policy true; Sleep in W leaves the policy as it was; a retry applies nothing; a full event queue; park and pause |
 | OpenThread `radio.h`, state diagram: Transmit ends in Receive | the adapter makes no `receive` call after a TX | the adapter over the driver's table (proposal 16) |
-| OpenThread `radio.h`, `otPlatRadioEnergyScan` | one scan of up to 65,535 ms gives one peak | 1 µs, 65,535 µs, 65,536 µs, 65,535,000 µs admitted with the opt-in and one more refused; without it the limit stays 65,535 µs; the field and the watchdog at the longest; reason 26 at the start and late in a long scan: one Aborted terminal and no ED_DONE. The MAC's side, beyond 65,535 symbols, is GAP-rxafter's |
+| OpenThread `radio.h`, `otPlatRadioEnergyScan` | one scan of up to 65,535 ms gives one peak | 1 µs, 65,535 µs, 65,536 µs, 65,535,000 µs admitted with the opt-in and one more refused; without it the limit stays 65,535 µs; one terminal at the longest. The pieces are the `scan/*` tests' (esp-ieee802154.md), and refusals the `coex/scan_*` tests' (esp-ieee802154-coex.md) |
 | IEEE 802.15.4-2015 §9.2.2 (nonce uniqueness) | a returned counter is never sent twice | take, raise, key replacement and return in every order |
 | FIPS 180-4 | the streaming SHA-256 equals `std.crypto` for every length around block boundaries, with the hook succeeding and failing | hardware test; host test of the fallback |
 | SEC 1, NIST P-256 | the hardware multiply and the replacements give the same points as Mbed TLS software | hardware test with fixed scalars, the least and the greatest scalars, points with a small x, the generator, products of products, and an off-curve point |
@@ -1583,7 +1563,7 @@ rule counts for it on the steps before the first sample, which that run prints a
 | Hardware self-test | SHA-256 and P-256 against `std.crypto`; AES-CCM* against Annex C; the SAR entropy source on and off | the accelerators |
 | Hardware self-test | GAP-rng: the RNG in D with no source, with the SAR source, in the entropy arm, in R, and in portable Sleep (phase I), on both chips, and on the C6 with Wi-Fi and with BLE holding RF | which states have a running source (proposal 10) |
 | Hardware self-test | GAP-enhack, GAP-launch, GAP-rampstop, GAP-mic, GAP-mask, GAP-csl, GAP-ramp, GAP-filter, GAP-erase, measured against a peer with hardware SFD capture | table 5 |
-| Hardware self-test | GAP-rxafter, between the ESP and an nRF52840 peer, on the C6 and the H2 | RX after each terminal, on air and in time; scans above 65,535 symbols, and scans beside Wi-Fi |
+| Hardware self-test | GAP-rxafter, between the ESP and an nRF52840 peer, on the C6 and the H2 | RX after each terminal, on air and in time; long scans, and scans beside Wi-Fi |
 | Build | FTD and MTD for C6 and H2; `image_compare.sh` per step | size, opt-in |
 | Hardware | the openthread.md list | #50's acceptance |
 
@@ -1904,26 +1884,28 @@ others:
   of GAP-launch. The measuring image also reads the terminal's service up to RX_START with the flag
   and with idle RX already on, and table 5's services with the wider stale-arm test.
 
-  For proposal 16 it runs scans of 65,535 symbols and of 2 s, which is above that, on both chips.
-  `selftest_ieee802154_timed_scan` runs the longest scan. Each length runs with a single burst from the
-  peer early in the scan and with a single burst late in it, and the two shorter ones also with a burst
-  past the middle. In a scan of more than 65,535 symbols the later bursts come after 1,048,560 µs, when
-  a MAC that truncates the field to 16 bits or stops at their maximum has already ended. The peer's log
-  gives the burst's place. The peak must show each burst, and a control scan without a burst must not.
-  The driver must serve the scan's end no earlier than the programmed duration after the start, and no
-  later than the RX ramp and the interrupt's entry after that. The caller's poll returns later by the
-  terminal's own service, which starts RX again.
-  A scan that ends early shows that the MAC does not honour more than 16 bits: the driver's limit
-  becomes 65,535 symbols (1,048,560 µs), a longer request keeps returning InvalidArgument, and the
-  checks run again at that limit. A missing burst does not show that. The self-test therefore reads the
-  MAC's level register during the scan, which the driver reads only at its end. If the register follows
-  the scan, it tells a burst that the MAC did not measure from one that it measured and did not keep.
+  For proposal 16 it runs scans of 2 s on both chips, and `selftest_ieee802154_timed_scan` runs the
+  longest scan. Each length runs with a single burst from the peer early in the scan and with a single
+  burst late in it, and the peak must show each burst. A scan of 2 s with the burst after its end is
+  the control: its peak must not show it.
+
+  The longest scan nearly always hears another sender too, so its peak alone proves nothing. There the
+  self-test also reads the MAC's level register during the scan. In a short window around the burst the
+  register must show the burst's level, and the peak must be at least that level. The scan decides only
+  if the register was low just before the window and stayed below the burst's level at all other times.
+  Those times replace the control, together with the time of the result: it must arrive before a burst
+  after the scan could be on air.
+
+  Every scan must end within the bounds of esp-ieee802154.md, [Timing of a scan](esp-ieee802154.md#timing-of-a-scan). No
+  other radio runs, so the bound is the one without a refusal: not before the end time − 274 µs. A
+  strong frame after a faint one is GAP-scan's (esp-ieee802154.md, [Bench](esp-ieee802154.md#bench-gap-scan)).
 
   On the C6 with a connected Wi-Fi station and traffic, `selftest_ieee802154_timed_rxafter_wifi`
-  repeats scans shorter and longer than the Wi-Fi slot, and logs for each the terminal, the abort reason and the time from the start. A reason 26
-  (ED_COEX_REJECT) or 24 (ED_ABORT) later than the start shows that a running scan can be ended. If
-  there is none, a burst sent during a Wi-Fi slot shows whether the peak covers that time. A scan that
-  ends as `energy_scan_done` without that burst is a limit to document, not a failure of the run.
+  repeats scans shorter and longer than the Wi-Fi slot, and takes the measurements that
+  esp-ieee802154-coex.md, [Refused scan pieces](esp-ieee802154-coex.md#refused-scan-pieces), asks for. It holds each scan's end to
+  the bound with a refusal: not before the end time − 1274 µs. A scan that ends as
+  `energy_scan_done` without a burst sent during a Wi-Fi slot is a limit to document, not a failure of
+  the run.
 - GAP-mic: CPU MIC time for levels 1–3 at the launch command, and every security level on air
   against a peer that verifies it.
 - GAP-mask: the foreground masked sections this design adds, against the qualified mask length.

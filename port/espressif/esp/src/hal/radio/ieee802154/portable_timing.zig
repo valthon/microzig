@@ -9,6 +9,28 @@ const symbol_us = 16;
 
 pub const cca_us = 8 * symbol_us;
 
+/// From ED_START to the energy detection: the receiver's ramp (ESP-IDF v6.1.1
+/// esp_ieee802154_dev.h:IEEE802154_RX_RAMPUP_TIME_US).
+pub const ed_ramp_us = 146;
+
+/// An energy scan runs as detections of this length, 63 symbols
+/// (docs/design/esp-ieee802154.md, "Energy scans in pieces").
+pub const scan_piece_us = 63 * symbol_us;
+/// The longest last piece: a piece and 512 us.
+const scan_last_us = scan_piece_us + 512;
+
+pub const ScanPiece = struct { duration: u32, last: bool };
+
+/// The piece that starts with `rest` us of a scan left, or null when a
+/// detection no longer fits.
+pub inline fn scan_piece(rest: i64) ?ScanPiece {
+    if (rest < cca_us) return null;
+    return if (rest <= scan_last_us)
+        .{ .duration = @intCast(@divTrunc(rest, symbol_us) * symbol_us), .last = true }
+    else
+        .{ .duration = scan_piece_us, .last = false };
+}
+
 pub inline fn symbols(us: u32) u32 {
     return us / symbol_us + @intFromBool(us % symbol_us != 0);
 }
@@ -25,6 +47,16 @@ pub inline fn compare_us(now: u64, target: u64) ?u32 {
     if (remaining <= 0) return null;
     std.debug.assert(remaining <= std.math.maxInt(i32));
     return @intCast(remaining);
+}
+
+test "a scan piece is 63 symbols, and the last one takes at most 95" {
+    try std.testing.expectEqual(@as(u32, 63), symbols(scan_piece_us));
+    try std.testing.expectEqual(@as(?ScanPiece, null), scan_piece(-1));
+    try std.testing.expectEqual(@as(?ScanPiece, null), scan_piece(127));
+    for ([_]i64{ 128, 143, 144, 1520 }, [_]u16{ 128, 128, 144, 1520 }) |rest, duration|
+        try std.testing.expectEqual(ScanPiece{ .duration = duration, .last = true }, scan_piece(rest).?);
+    for ([_]i64{ 1521, 65_535_000 }) |rest|
+        try std.testing.expectEqual(ScanPiece{ .duration = 1008, .last = false }, scan_piece(rest).?);
 }
 
 test "ED and ACK use whole symbols and timers use microseconds" {

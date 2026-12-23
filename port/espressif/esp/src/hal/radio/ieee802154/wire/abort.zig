@@ -5,6 +5,9 @@ pub const tx_ack_stop = 17;
 pub const tx_stop = 17;
 pub const crc_error = 3;
 pub const rx_restart = 9;
+pub const ed_abort = 24;
+pub const ed_stop = 25;
+pub const ed_coex_reject = 26;
 
 pub fn classify(arm: Arm, reason: u8, stop_issued: bool) linksection(".iram1.esp154") Disposition {
     return switch (arm) {
@@ -32,8 +35,8 @@ pub fn classify(arm: Arm, reason: u8, stop_issued: bool) linksection(".iram1.esp
             else => .fault,
         },
         .measurement => switch (reason) {
-            24, 26 => .aborted,
-            25 => if (stop_issued) .stopped else .fault,
+            ed_abort, ed_coex_reject => .aborted,
+            ed_stop => if (stop_issued) .stopped else .fault,
             else => .fault,
         },
     };
