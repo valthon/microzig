@@ -295,9 +295,15 @@ inline fn c6_gate_closed(gates: anytype) ?bool {
     return if (gate_differs(gates, c6_gate_open)) false else null;
 }
 
+/// The site of the masked sections of a word, for `interrupt.critical_sections`.
+pub const CriticalSectionSite = enum { entropy_word };
+
+const WordSections = microzig.interrupt.critical_sections(CriticalSectionSite.entropy_word);
+const WordSection = @TypeOf(WordSections.enter_critical_section());
+
 const SpacedSampler = struct {
-    inline fn enter_critical_section(_: SpacedSampler) microzig.interrupt.CriticalSection {
-        return microzig.interrupt.enter_critical_section();
+    inline fn enter_critical_section(_: SpacedSampler) WordSection {
+        return WordSections.enter_critical_section();
     }
 
     inline fn guard(_: SpacedSampler) void {
@@ -457,8 +463,8 @@ const H2_Sampler = struct {
         last = sample_time;
     }
 
-    fn enter_critical_section(_: H2_Sampler) microzig.interrupt.CriticalSection {
-        return microzig.interrupt.enter_critical_section();
+    fn enter_critical_section(_: H2_Sampler) WordSection {
+        return WordSections.enter_critical_section();
     }
 
     fn enable_clocks(_: H2_Sampler) bool {
@@ -1368,7 +1374,7 @@ const Checked_H2_Sampler = struct {
         H2_Sampler.publish_sample(.{}, value);
     }
 
-    fn enter_critical_section(_: Checked_H2_Sampler) microzig.interrupt.CriticalSection {
+    fn enter_critical_section(_: Checked_H2_Sampler) WordSection {
         return H2_Sampler.enter_critical_section(.{});
     }
 
