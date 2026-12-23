@@ -70,6 +70,17 @@ const H2_Hardware = struct {
         h2_clocks(enabled);
     }
 
+    /// Clear receiver state left by a USB Serial/JTAG reset during reception. It
+    /// would spoil the DC offsets that `calibrate` measures; the reason is in
+    /// docs/design/esp-ieee802154.md, "PHY tracking and teardown".
+    pub fn reset_modem(_: H2_Hardware) void {
+        // ESP-IDF v6.1.1 hal/esp32h2/include/hal/modem_syscon_ll.h:modem_syscon_ll_reset_all.
+        // The lease owns the modem: this image has no BLE controller.
+        const reset = &microzig.chip.peripherals.MODEM_SYSCON.MODEM_RST_CONF;
+        reset.write_raw(0xffff_ffff);
+        reset.write_raw(0);
+    }
+
     // ESP-IDF v6.1.1 esp_phy/src/phy_init_esp32hxx.c:esp_phy_enable.
     // The MAC lease holds the BT BB/APB gates required during calibration.
     pub fn calibrate(_: H2_Hardware) error{HardwareFault}!void {
