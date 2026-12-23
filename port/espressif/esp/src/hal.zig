@@ -333,7 +333,11 @@ test "BLE controller API exposes only application declarations" {
 
 pub const sigma_delta = if (compatibility.has_clic) clic_unported("sigma_delta") else @import("hal/sigma_delta.zig");
 
-pub const pcnt = if (compatibility.has_clic) clic_unported("pcnt") else @import("hal/pcnt.zig");
+pub const pcnt = switch (compatibility.chip) {
+    .esp32_s31 => @import("hal/pcnt/esp32_s31.zig"),
+    .esp32_p4 => clic_unported("pcnt"),
+    else => @import("hal/pcnt.zig"),
+};
 
 pub const etm = if (compatibility.has_clic) clic_unported("etm") else @import("hal/etm.zig");
 

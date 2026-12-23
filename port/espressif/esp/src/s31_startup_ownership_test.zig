@@ -154,6 +154,19 @@ test "S31 I2C hardware entries guard before handle or registry access" {
     try std.testing.expect(std.mem.indexOf(u8, source, "pub fn blocking(") == null);
 }
 
+test "S31 PCNT entries guard before any hardware or ownership access" {
+    const source = @embedFile("hal/pcnt/esp32_s31.zig");
+    for ([_][]const u8{
+        "pub fn init(",  "pub fn configure(", "pub fn start(",      "pub fn stop(",
+        "pub fn clear(", "pub fn count(",     "pub fn take_event(", "pub fn deinit(",
+    }) |signature| {
+        const function = source[std.mem.indexOf(u8, source, signature).?..];
+        const body = std.mem.trimStart(u8, function[std.mem.indexOfScalar(u8, function, '{').? + 1 ..], " \n");
+        try std.testing.expect(std.mem.startsWith(u8, body, "guard.require_primary();"));
+    }
+    try expect_reset_admission(source, "pub fn deinit(", "try self.lease.check_reset();", "self.faulted = true;");
+}
+
 test "S31 SPI cancel reconciles inside the transition mask" {
     const source = @embedFile("hal/spi/esp32_s31.zig");
     const start = std.mem.indexOf(u8, source, "pub fn cancel(self: *Bus)").?;
@@ -503,7 +516,7 @@ test "S31 RMT reset refusal preserves group" {
 // These helpers reach polling through SYSTIMER snapshots, TIMG latches,
 // SPI UPDATE, or foreground service. Check callers as well as loop sites.
 test "S31 masked scopes never call polling helpers" {
-    inline for (.{ "i2c", "spi", "rmt", "timer" }) |driver| {
+    inline for (.{ "i2c", "spi", "rmt", "timer", "pcnt" }) |driver| {
         const source = @embedFile("hal/" ++ driver ++ "/esp32_s31.zig");
         var scopes: [64]bool = @splat(false);
         var depth: usize = 0;
@@ -514,7 +527,7 @@ test "S31 masked scopes never call polling helpers" {
             var masked = false;
             for (scopes[0 .. depth + 1]) |active| masked = masked or active;
             if (masked) {
-                inline for (.{ "tick(", ".try_read(", "latch(", "finish_update(", "Budget.init(", "deadline_expired(" }) |helper|
+                inline for (.{ "tick(", ".try_read(", "latch(", "finish_update(", "Budget.init(", "deadline_expired(", "wait_for_filter(" }) |helper|
                     try std.testing.expect(std.mem.indexOf(u8, code, helper) == null);
                 if (comptime std.mem.eql(u8, driver, "spi")) {
                     // shared.update is a register operation, not SPI UPDATE.

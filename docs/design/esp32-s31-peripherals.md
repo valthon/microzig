@@ -1,13 +1,13 @@
 # ESP32-S31 peripheral phase
 
-Covers: port/espressif/esp/src/hal.zig, port/espressif/esp/src/hal/drivers.zig, port/espressif/esp/src/hal/clocks/esp32_s31.zig, port/espressif/esp/src/hal/system/esp32_s31.zig, port/espressif/esp/src/hal/gpio/esp32_s31.zig, port/espressif/esp/src/hal/i2c.zig, port/espressif/esp/src/hal/i2c/, port/espressif/esp/src/hal/s31_bus_logic_test.zig, port/espressif/esp/src/hal/spi.zig, port/espressif/esp/src/hal/spi/, port/espressif/esp/src/hal/ledc/, port/espressif/esp/src/hal/rmt.zig, port/espressif/esp/src/hal/rmt/, port/espressif/esp/src/hal/timer.zig, port/espressif/esp/src/hal/timer/, port/espressif/esp/src/hal/gdma.zig, port/espressif/esp/src/hal/gdma/, port/espressif/esp/src/hal/gpio/s31_signals.zig, port/espressif/esp/src/hal/adc/, port/espressif/esp/src/hal/twai/, port/espressif/esp/src/hal/i2s.zig, port/espressif/esp/src/hal/pcnt.zig, port/espressif/esp/src/hal/mcpwm.zig, port/espressif/esp/patches/esp32_s31.zon, examples/espressif/esp/src/selftest_s31.zig, examples/espressif/esp/src/s31_dma_checks.zig, examples/espressif/esp/src/s31_timer_checks.zig, examples/espressif/esp/src/s31_rmt_checks.zig, examples/espressif/esp/src/s31_i2c_checks.zig, examples/espressif/esp/src/s31_spi_checks.zig, examples/espressif/esp/src/s31_ledc_checks.zig
+Covers: port/espressif/esp/src/hal.zig, port/espressif/esp/src/hal/drivers.zig, port/espressif/esp/src/hal/clocks/esp32_s31.zig, port/espressif/esp/src/hal/system/esp32_s31.zig, port/espressif/esp/src/hal/gpio/esp32_s31.zig, port/espressif/esp/src/hal/i2c.zig, port/espressif/esp/src/hal/i2c/, port/espressif/esp/src/hal/s31_bus_logic_test.zig, port/espressif/esp/src/hal/spi.zig, port/espressif/esp/src/hal/spi/, port/espressif/esp/src/hal/ledc/, port/espressif/esp/src/hal/rmt.zig, port/espressif/esp/src/hal/rmt/, port/espressif/esp/src/hal/timer.zig, port/espressif/esp/src/hal/timer/, port/espressif/esp/src/hal/gdma.zig, port/espressif/esp/src/hal/gdma/, port/espressif/esp/src/hal/gpio/s31_signals.zig, port/espressif/esp/src/hal/adc/, port/espressif/esp/src/hal/twai/, port/espressif/esp/src/hal/i2s.zig, port/espressif/esp/src/hal/pcnt.zig, port/espressif/esp/src/hal/pcnt/, port/espressif/esp/src/hal/mcpwm.zig, port/espressif/esp/patches/esp32_s31.zon, examples/espressif/esp/src/selftest_s31.zig, examples/espressif/esp/src/s31_dma_checks.zig, examples/espressif/esp/src/s31_timer_checks.zig, examples/espressif/esp/src/s31_rmt_checks.zig, examples/espressif/esp/src/s31_i2c_checks.zig, examples/espressif/esp/src/s31_spi_checks.zig, examples/espressif/esp/src/s31_ledc_checks.zig, examples/espressif/esp/src/s31_pcnt_checks.zig
 
 Status: reviewed design for [bring-up phase 4](esp32-s31.md#phases-2-and-later).
-Steps 1–9 implement `clocks.PeripheralLease`, `gpio.signals`, finite SRAM
+Steps 1–10a implement `clocks.PeripheralLease`, `gpio.signals`, finite SRAM
 GDMA on HP AHB, AXI and LP AHB, the four TIMG timers, RAM-mode RMT with
 the board LED, the HP I2C master with the portable adapters, the GPSPI2/3
-CPU-buffer master with `SPI_Device`, SPI transfers over AXI GDMA, and LEDC
-fixed-duty PWM.
+CPU-buffer master with `SPI_Device`, SPI transfers over AXI GDMA, LEDC
+fixed-duty PWM, and PCNT polled pulse counting.
 Later steps remain planned.
 
 ## Purpose
@@ -73,7 +73,8 @@ Paths in this table are relative to `port/espressif/esp/src/hal/`.
 | `adc/esp32_c6.zig`, `adc.zig` | Reuse bounded one-shot API shape; S31 analog control, calibration and result decoding are separate. |
 | `twai/esp32_c6.zig`, `twai.zig` | Reuse classical frame validation and caller-facing concepts; new S31 backend for TWAI-FD registers, buffers and fault confinement. |
 | `i2s.zig` | Reuse audio format/divider validation; new S31 TX/RX clock and AHB DMA binding, initially standard stereo only. |
-| `pcnt.zig`, `mcpwm.zig` | Reuse C6/H2 counting/PWM configuration concepts and validation; S31 needs explicit instance selection, register bindings and guards. |
+| `pcnt/s31.zig`, `pcnt/esp32_s31.zig` | Pure configuration and register words, with a group owner for paused or counting units and polled watchpoints. |
+| `mcpwm.zig` | Reuse C6/H2 PWM configuration concepts and validation; S31 needs explicit instance selection, register bindings and guards. |
 
 No new `drivers/src/base/` interface is proposed. Existing
 `I2C_Device.zig` serves sensors/displays and the ESP I2C adapters;
@@ -116,7 +117,8 @@ vtable signatures. Enabling S31 `hal.drivers` must not enable P4 adapters throug
    a hardware wait, calibration loop, callback or bulk copy. Write exact W1C
    masks; never read-modify-write a clear register.
 4. Lease gates independently from reset. Reset a whole block only on its first
-   claim with no active siblings; ordinary channel acquisition cannot reset a
+   claim, its teardown or an exclusive recovery, with the only lease on that
+   block and nothing active in it; ordinary channel acquisition cannot reset a
    sibling. Failed init unwinds leases. Shared parents remain enabled while any
    dependent is claimed. CPU/parent retuning returns `Busy` while any configured
    peripheral holds a rate lease; do not silently change SCL, bit rate or PWM.
@@ -212,8 +214,8 @@ These six tables define a common contract, **instantiated for every peripheral
 by the event/entry binding table below**; they are not a proposal for a generic
 runtime driver framework. Even a polled peripheral has a hardware-owned phase.
 I2S uses one machine per direction plus an instance clock lease; GDMA one per
-bus/channel/direction. PCNT and MCPWM use child machines plus a group lease.
-LEDC keeps timer and channel admission state in its group owner.
+bus/channel/direction. MCPWM uses child machines plus a group lease.
+LEDC and PCNT keep timer, channel and unit admission state in their group owner.
 ADC initially has one controller owner covering both SAR units and the shared
 reference generator; calibration, one-shot and scan operations serialize on
 that owner. Merely choosing another SAR cannot bypass calibration/reset exclusion
@@ -282,9 +284,10 @@ bypass admission. Calling a blocking operation from ISR returns `Busy`.
 | recover/reset | Unavailable | run only exclusive/no unread result | Busy | Busy | Busy | run if exclusive; otherwise Failed |
 | internal ISR dispatch | park route, diagnose without peripheral MMIO | ack stale | reconcile bounded work | record/finalize without waits | record/finalize without waits | mask source, diagnostic |
 
-Every handle below except LEDC has `claim`, `configure`, `poll`, `status`, `stop`,
-`recover` and `deinit`. LEDC operations have no completion; [step 9](#ledc-step-9)
-defines its entry points and admission instead of the table above. `claim` initializes caller-provided stationary storage in place,
+Every handle below except LEDC and PCNT has `claim`, `configure`, `poll`, `status`,
+`stop`, `recover` and `deinit`. LEDC and PCNT operations have no completion;
+[step 9](#ledc-step-9) and [step 10a](#pcnt-step-10a) define their entry points and
+admission instead of the table above. `claim` initializes caller-provided stationary storage in place,
 before publishing an ISR routing pointer; it does not return a movable owner.
 `poll` consumes queued events; `status` snapshots without consuming them.
 `recover` uses the exclusive reset rule; `deinit` never implicitly cancels.
@@ -301,7 +304,7 @@ These methods and all additional hardware methods below guard core 0 first.
 | ADC `Controller` | `calibrate`, `read`, `start_scan`, with SAR selector | all three = submit, including blocking one-shot read |
 | TWAI `Controller` | `start`, `transmit`, `receive` | start = listen; transmit = submit on TX substate; receive = event drain |
 | I2S `Controller` with directional transfer handles | `start_tx`, `start_rx` | start on respective direction; controller deinit requires both released |
-| PCNT `Group` | `start`, `read`, `clear`, `set_watchpoint`, with unit selector | start; read = snapshot; clear/set_watchpoint = configure |
+| PCNT `Group` | `configure`, `start`, `stop`, `clear`, `count`, `take_event`, with unit selector | see [PCNT](#pcnt-step-10a): no terminal result, so no `poll`, `status` or `recover` |
 | MCPWM `Group` | `start`, `read_capture`, `clear_fault` | start; read_capture = snapshot; clear_fault = configure |
 
 Child timer/unit/channel resources are selected explicitly and cannot reset or
@@ -329,7 +332,7 @@ Hardware sources/semantics are those cited in the inventory and binding tables.
 | ADC | Active calibration, one-shot or finite scan, mutually exclusive; SAR done progress during calibration/scan and terminal for one-shot; FIFO overflow error. Finite scan also needs LP DMA EOF. | init, configure, calibrate/read/start-scan, poll, stop, release, recover; calibration restores analog configuration on cancellation/failure. Threshold IRQs stay masked (TRM §§36.3–36.10; ADC:219–260). |
 | TWAI | Active includes listening and a possible TX. RX-not-empty progress; TX buffer terminal status, warning/arbitration/error/overrun/fault-state events. | All except snapshot; TX requires a free reserved terminal slot. One outstanding TX initially; listening continues after its result. See bus-off refinement below (TWAI-FD:59–81,657–808). |
 | I2S TX/RX | Active finite frame stream; descriptor EOF progress and final EOF plus peripheral idle terminal; descriptor/FIFO error stops affected direction. | All except snapshot; a direction can start only if shared clocks/format agree with its live peer. No live rate changes; stopping one direction preserves peer clocks (TRM §§27.5.5–27.8; I2S:120–267). |
-| PCNT | Active counting; configured watchpoints/limits/zero/step events are progress, not terminal. Draining after pause snapshots final count and any latched watchpoint. | All except submit (start replaces it); live filter/threshold/clear changes require stop. Overflow accumulation is bounded by the timing table (TRM §§28.4–28.5). |
+| PCNT | Counting; no IRQ and no terminal event. Limits, thresholds and zero are latched for a poll. | See [PCNT](#pcnt-step-10a); a changed configuration needs a stopped unit. |
 | MCPWM | Active waveform/capture; timer/capture events progress, fault event forces safe output and stopping. Draining waits for stopped timer and applied safe output. | All except submit; capture read uses snapshot family; reconfigure/sync/fault-clear only stopped. Never auto-resume after a fault (TRM §§31.3–31.4). |
 
 ### TWAI bus-off and recovery refinement
@@ -382,7 +385,7 @@ against SYSTIMER. No numeric rate is accepted just because a divider fits.
 | ADC | Sampling period in scan mode = 2 × timer target working clocks; conversion READ interval uses Tconv = 24 working clocks; include reference startup (2 + 600 + 2 µs), power/reset waits and all calibration samples in the outer budget. | TRM §§36.3.2.2,36.5; ADC:577–614; `esp_hal_ana_conv/adc_hal_sw_weight.c:109–150`. Host `s31_adc_budget_and_weight_fold`. |
 | TWAI | Search nominal BRP/PROP/PH1/PH2/SJW using actual leased source; reject unrepresentable sample point/rate, FD/BRS, and excessive classical payload. No bounded bus arbitration success promised. | TWAI-FD:17–31,819–849; TWAI:167–182. Host `s31_twai_timing_and_frame_validation`. |
 | I2S | Exact source → MCLK → BCLK → WS ratio for sample width/slot count; finite buffer must hold whole frames. ISR service budget < duration of buffers still owned by DMA; otherwise stop with underrun/overflow. | TRM §§27.5.1–27.5.5; I2S:535–560. Host `s31_i2s_clock_and_frame_boundaries`. |
-| PCNT | Maximum admitted edge rate × maximum service interval must not permit two indistinguishable limit crossings. Without a measured bound, expose finite hardware-range counts only, no lossless extended total claim. | TRM §§28.4–28.5. Host `s31_pcnt_limit_and_filter_boundaries`. |
+| PCNT | The counter returns to zero at a limit and the latch holds only the latest event, so a limit crossing can go unseen between polls. Only the finite hardware count is exposed, with no extended total. | TRM §§28.4–28.5. Host `s31_pcnt_limit_and_filter_boundaries`. |
 | MCPWM | Validate timer period/prescale/compare and capture rollover at selected group clock; fault-to-output latency has no measured board bound here. No safety-rated motor protection claim. | TRM §31.3; MCPWM:181–222; Caps:635. Host `s31_mcpwm_period_capture_wrap`. |
 
 ### Spec rules
@@ -401,7 +404,7 @@ new portable interface and no protocol parser for formats outside its subset.
 | ADC, TRM §§36.3–36.8; ADC:202–215 | Raw comparator bits are not a linear 17-bit voltage code; calibrate/fold explicitly; restore analog state on all exits. | `s31_adc_calibration_restore_and_result_types` |
 | Classical CAN frame formatting, TWAI-FD:819–917 | Standard/extended ID bounds, ≤8 data bytes, RTR handling; reject FD/BRS, malformed DLC and incompatible flags. Arbitration loss is not TX success; bus-off closes admission. | `s31_twai_classic_frame_roundtrip_and_bus_off` |
 | I2S format, TRM §§27.5.1–27.5.4 | Slot width/data width/bit order and WS relationship explicit; reject incomplete frames and unsupported PDM/TDM. | `s31_i2s_standard_slots_and_partial_frame` |
-| PCNT, TRM §§28.4–28.5 | Signed count/edge/control actions, threshold/limit order and filter range checked; loss not concealed. | `s31_pcnt_edge_control_and_watchpoints` |
+| PCNT, TRM §§28.4–28.5 | Signed count, edge and control actions, threshold order and filter range checked. | `s31_pcnt_edge_control_and_watchpoints` |
 | MCPWM, TRM §31.3 | Compare within period, output forced safe on fault, explicit restart after clearing fault while stopped. | `s31_mcpwm_fault_stop_and_restart` |
 | Shared lifecycle, this design | For every driver: completion/error while masked before cancel/reconfigure; stale event before restart; double claim; queue full; core-1 entry before metadata access. | `s31_peripheral_transition_matrix`, primary-guard panic harness per entry family |
 
@@ -449,7 +452,7 @@ failures. Nothing in this list authorizes implementation before design review.
 | 7 | SPI2/3 master FIFO plus `SPI_Device` adapter | Mode/length/pad-loopback tests; no DMA yet. |
 | 8 | SPI finite AXI-DMA transfers | Paired-direction stop, FIFO/DMA boundary and loopback tests; no slave or PSRAM. |
 | 9 | LEDC static PWM/duty updates on both groups | Counter/edge loopback and group isolation; no fade API. |
-| 10a | PCNT groups/count/pause/watchpoints | GPIO/RMT edge and limit tests; enables later PWM counting. |
+| 10a | PCNT groups/count/pause/watchpoints | GPIO edge, control, filter and limit tests on both groups; no interrupt. |
 | 10b | MCPWM basic PWM/capture/fault | Capture and forced-safe-output tests; no advanced waveform modes. |
 | 11a | ADC one-shot/internal weight calibration | Internal-reference calibration, result decoding and cleanup tests; no external accuracy claim. |
 | 11b | ADC finite LP-DMA scans | DMA/frame/overflow tests; no continuous stream or PSRAM. |
@@ -1364,6 +1367,128 @@ state. Host tests cover the rate and duty limits
 (`s31_ledc_period_duty_boundaries`) and the admission rules
 (`s31_ledc_shared_timer_busy`).
 
+## PCNT (step 10a)
+
+`hal.pcnt` on S31 is `pcnt.Group(.pcnt0)` / `Group(.pcnt1)`: stationary caller
+storage that owns one group of four counting units. Each unit is a signed 16-bit
+counter fed by two channels; a channel counts the edges of one signal, and a
+second, optional control signal can invert or hold it. That covers pulse
+counting, pulse and direction, and quadrature. There are no interrupts, step
+events, external clear input, extended count or sleep support. The pure contract
+(`pcnt/s31.zig`) holds the configuration checks and register words.
+
+No operation has a completion: counting goes on until `stop`, and events are
+latched for a poll. The driver therefore has no `poll`, `status` or `recover`
+and no generation.
+
+| Phase | Hardware doing | Entered by | Left by | Transition owner |
+| --- | --- | --- | --- | --- |
+| group off | Gate as found | boot, `deinit` | `init` | foreground |
+| group ready | Clocked; each unit is in its own phase below | `init` | `deinit` | foreground |
+| group fault | Reset attempted but not confirmed by readback | failed `deinit` | repeated `deinit`; `init` returns `Busy` and every other entry `Unavailable` | foreground |
+| unit unconfigured | Paused | `init`, configure timeout | `configure` | foreground |
+| unit settling | Paused and unavailable | `configure` after validation | `configure` succeeds or times out | foreground |
+| unit stopped | Paused, count kept | successful `configure`, `stop` | `start`, `configure` | core-0 caller |
+| unit counting | Counts edges, latches events, returns to zero at a limit | `start` | `stop` | core-0 caller |
+
+| Field | Writer | Reader | Guard |
+| --- | --- | --- | --- |
+| group owner slot, clock lease | `init`, `deinit` | every entry | core-0 critical section |
+| phase of each unit | `configure`, `start`, `stop`, `deinit` | every unit entry, `deinit` | core-0 critical section |
+| pause and clear bits of all units (one `CTRL` word) | `init`, `configure`, `start`, `stop`, `clear` | the same | core-0 critical section |
+| count | hardware; `configure` and `clear` zero it | `count` | single-word read |
+| event status and pending bit (`INT_RAW`) | hardware; `configure` and `take_event` acknowledge | `take_event` | core-0 critical section, order below |
+
+| Event | Hardware latch | Seen by |
+| --- | --- | --- |
+| count equals a threshold | pending bit; status holds this event | `take_event` |
+| count reaches a limit | the count returns to zero; pending bit; status holds the limit and zero | `take_event` |
+| a counted edge brings the count to zero | pending bit; status holds zero | `take_event` |
+
+| Entry | Admission | Hardware effect |
+| --- | --- | --- |
+| `init()` | `Busy` if the group has an owner or from an ISR | Leases the group gate (APB rate) and resets the group, which needs the only lease; a failure releases the lease and leaves the group without an owner; pauses all units and ends their reset-time clear |
+| `configure(unit, Config)` | `Busy` while the unit counts or settles, from an ISR or with interrupts masked; `InvalidConfig` | Marks the unit settling; writes limits, thresholds, modes and filter; enables the limit and zero events, and writes both threshold enables, off for a threshold left out; routes the inputs and ties the unit's clear input low; waits for the filter to settle; clears the count and the pending event |
+| `start(unit)` | `Unavailable` for an unconfigured or settling unit; otherwise idempotent | Clears the pause bit |
+| `stop(unit)` | `Unavailable` for an unconfigured or settling unit; otherwise idempotent | Sets the pause bit; the count stays |
+| `clear(unit)` | `Unavailable` for an unconfigured or settling unit | Pulses the unit's clear bit |
+| `count(unit)` | `Unavailable` for an unconfigured or settling unit | Reads the counter |
+| `take_event(unit)` | `Unavailable` for an unconfigured or settling unit | Returns null if the unit's `INT_RAW` bit is clear; otherwise writes only that bit to `INT_CLR`, then returns the threshold, limit and zero flags of the status word |
+| `deinit()` | from an ISR `Busy`; on a handle that does not own the group, success without touching hardware; `Busy` while a unit counts or settles | Resets the group and releases the lease; `Busy` for another gate lease changes nothing; a failed reset readback keeps ownership and lease in `group fault` |
+
+Every entry requires core 0. Except for the wait in `configure`, which runs with
+interrupts enabled, each entry is one critical section without a wait, so
+core-0 ISRs may call `start`, `stop`, `clear`, `count` and `take_event`. All
+arguments are checked before the first register write. An entry other than `init`
+and `deinit` on a handle that does not own its group returns `Unavailable`.
+
+`Config` holds `low_limit`, `high_limit`, two optional thresholds, `filter_ns`
+and two optional channels. A channel names its signal input, its action on each
+edge (hold, increment, decrement), and optionally a control input with an action
+for its high and low level (keep, invert, hold). An input is a pin and an invert
+flag. The caller enables the pad's input and pulls. A pad that does not exist
+or that USB still uses is a caller error and panics, as in every S31 driver,
+before the first register write. The driver only routes the pad to the counter,
+so a pad may drive and feed a counter at the same time. A channel left out holds
+on both edges, and a control input left out keeps the action at both levels, so
+a new configuration ends every earlier one.
+
+Rules:
+
+- **Limits.** `low_limit` is below zero and `high_limit` above it. At a limit the
+  counter returns to zero (TRM §28.4.1), so `count` never shows the limit itself.
+  New limits take effect when the counter reaches the old one or is cleared
+  (TRM §28.4.3; `pcnt_ll.h`), so `configure` clears after it writes them.
+- **Thresholds.** Each lies strictly between the limits. The two may be equal.
+- **Latest event only.** On the ESP32-S31-Zero the status word holds the most
+  recent event, not all events since the last acknowledgement: after a threshold
+  and then a limit, the limit and zero flags show and the threshold is gone.
+  `take_event` is therefore a snapshot of the latest event, not a record. The
+  status keeps its value after the acknowledgement, so it counts only while the
+  pending bit is set. This replaces the shared [watchpoint
+  row](#events--phases): a pending event stays readable while the unit counts and
+  after a stop, until `take_event`, `configure` or `deinit` drops it. Step events
+  and `INT_ENA` stay off.
+- **Event order.** Unlike the common rule, `take_event` acknowledges first and
+  reads the status after. An event between the two is then reported at once and
+  stays pending; in the other order it would go unreported. It can be reported
+  twice.
+- **Clear.** A clear raises no event, also from a nonzero count
+  (ESP32-S31-Zero).
+- **Filter.** `filter_ns` rounds up to APB cycles and must fit 10 bits; zero
+  bypasses the filter. Shorter pulses are dropped on the unit's signal and
+  control inputs alike (TRM §28.4.2). A steady level therefore passes the filter
+  only after the filter time. With a filter, `configure` waits at least twice
+  the filter time plus one microsecond before it clears, so that an input that idles high is not counted
+  as an edge. On the ESP32-S31-Zero an input whose level differs from the
+  filter's last one gave one phantom edge when the unit started well inside the
+  filter time, and none from about one filter time on. The wait starts after the
+  last routing write. It covers inputs that stay steady until `start`; a real
+  edge during the wait is dropped or counted as the hardware sees it. It is a
+  systimer wait with a poll limit between two critical sections. If the systimer
+  fails, `configure` returns `Timeout` and the unit stays paused and
+  unconfigured.
+- **Clock.** The lease keeps the APB rate fixed while the group is owned, so the
+  filter time holds.
+
+Prior art: the C6/H2 driver (`pcnt.zig`) supplies the limit and threshold checks
+and the pending-bit rule for the H2 status word. It has one channel per unit, no
+control inputs and no owner. Group ownership, the lease and the fault phase
+follow [LEDC](#ledc-step-9). ESP-IDF adds up limit crossings in its interrupt
+handler for an extended count (`esp_driver_pcnt/src/pulse_cnt.c`); that needs an
+interrupt with a bounded latency and is left out.
+
+The `pcnt_edges` board check drives two test pads as GPIOs and feeds them back
+into both groups. It checks counting in both directions; thresholds, both limits
+and the events around them; stop, restart and clear; a control input that
+inverts and one that holds; quadrature in both directions on two channels; a
+second configuration without the control input and second channel; a pulse
+shorter than the filter time and one longer; a filtered unit configured again on
+an input with the opposite idle level, which must not count; refusals; and one
+group released while the other counts. Host tests cover the configuration limits
+(`s31_pcnt_limit_and_filter_boundaries`) and the register words
+(`s31_pcnt_edge_control_and_watchpoints`).
+
 ## Evidence
 
 Host tests cover state transitions, arithmetic and register words. The
@@ -1383,7 +1508,7 @@ whose basis is IDF `esp_hal_gpio/esp32s31/include/hal/gpio_ll.h:175–180,330–
 Test pin selection excludes USB, BOOT,
 flash/PSRAM and other board-connected nets by the Waveshare schematic page 1.
 
-| Item / planned `selftest_s31` check | What no wiring can prove | Explicitly cannot prove without wiring/equipment |
+| `selftest_s31` check | What no wiring can prove | Explicitly cannot prove without wiring/equipment |
 | --- | --- | --- |
 | `peripheral_gates` | Per-module readback, reset then reconfigure, sibling gate preservation, primary-guard failure on core 1 via an isolated terminal scenario | Clock accuracy, power consumption, every analog reset effect |
 | `gdma_ahb/axi/lp_m2m` | SRAM patterns/guards, multiple descriptors, IN/OUT IRQ routing, cancellation/restart and no stale completion per bus | PSRAM/cache coherency, peak bus bandwidth, external peripheral handshakes |
@@ -1396,7 +1521,7 @@ flash/PSRAM and other board-connected nets by the Waveshare schematic page 1.
 | `adc_finite_scan` | Finite LP DMA frames, channel tags/lengths/EOF and overflow handling using the claimed ADC; compare decode against one-shot format | Analog accuracy or known voltage on floating pads; no numeric voltage assertions from an unconnected pin |
 | `twai_internal_loopback` | Self-test/internal-loopback mode, classical frames/ID filters/RTR/payload limits, queued completion and RX overflow (TWAI-FD:127–150,819–917) | ACK by another node, real arbitration, physical bus-off/recovery timing, transceiver drive/common-mode behavior; needs transceivers and terminated bus |
 | `i2s_finite_loopback` | Share selected TX BCLK/WS with RX through test-owned pads and feed TX data pad to RX input; verify slot alignment, exact frames, paired stop and underrun/overflow handling (Matrix:64–87; TRM §§27.5–27.8) | Audio analog fidelity, external codec interoperability, APLL quality, PDM microphone operation |
-| `pcnt_edges` | GPIO/RMT pulse train into each group, signed edge/control modes, filters, limits/watchpoint IRQ and pause snapshot | External encoder noise tolerance or sustained maximum edge rate |
+| `pcnt_edges` | GPIO pulses into each group, signed edge/control modes, filters, limits and watchpoints polled through `take_event`, also after a stop | External encoder noise tolerance or sustained maximum edge rate |
 | `mcpwm_capture_fault` | PWM pad into same group's capture input, measured period/duty and safe stopped level; route a controlled pad to fault input and require explicit restart (Matrix:184–282; TRM §31.3) | Power-stage dead time, motor safety, fault-pin electrical latency under real loads |
 
 Host transition tests inject every event class in every applicable phase, with
