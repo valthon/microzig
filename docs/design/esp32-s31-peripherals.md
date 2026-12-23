@@ -1,12 +1,13 @@
 # ESP32-S31 peripheral phase
 
-Covers: port/espressif/esp/src/hal.zig, port/espressif/esp/src/hal/drivers.zig, port/espressif/esp/src/hal/clocks/esp32_s31.zig, port/espressif/esp/src/hal/system/esp32_s31.zig, port/espressif/esp/src/hal/gpio/esp32_s31.zig, port/espressif/esp/src/hal/i2c.zig, port/espressif/esp/src/hal/i2c/, port/espressif/esp/src/hal/s31_bus_logic_test.zig, port/espressif/esp/src/hal/spi.zig, port/espressif/esp/src/hal/spi/, port/espressif/esp/src/hal/ledc/, port/espressif/esp/src/hal/rmt.zig, port/espressif/esp/src/hal/rmt/, port/espressif/esp/src/hal/timer.zig, port/espressif/esp/src/hal/timer/, port/espressif/esp/src/hal/gdma.zig, port/espressif/esp/src/hal/gdma/, port/espressif/esp/src/hal/gpio/s31_signals.zig, port/espressif/esp/src/hal/adc/, port/espressif/esp/src/hal/twai/, port/espressif/esp/src/hal/i2s.zig, port/espressif/esp/src/hal/pcnt.zig, port/espressif/esp/src/hal/mcpwm.zig, port/espressif/esp/patches/esp32_s31.zon, examples/espressif/esp/src/selftest_s31.zig, examples/espressif/esp/src/s31_dma_checks.zig, examples/espressif/esp/src/s31_timer_checks.zig, examples/espressif/esp/src/s31_rmt_checks.zig, examples/espressif/esp/src/s31_i2c_checks.zig, examples/espressif/esp/src/s31_spi_checks.zig
+Covers: port/espressif/esp/src/hal.zig, port/espressif/esp/src/hal/drivers.zig, port/espressif/esp/src/hal/clocks/esp32_s31.zig, port/espressif/esp/src/hal/system/esp32_s31.zig, port/espressif/esp/src/hal/gpio/esp32_s31.zig, port/espressif/esp/src/hal/i2c.zig, port/espressif/esp/src/hal/i2c/, port/espressif/esp/src/hal/s31_bus_logic_test.zig, port/espressif/esp/src/hal/spi.zig, port/espressif/esp/src/hal/spi/, port/espressif/esp/src/hal/ledc/, port/espressif/esp/src/hal/rmt.zig, port/espressif/esp/src/hal/rmt/, port/espressif/esp/src/hal/timer.zig, port/espressif/esp/src/hal/timer/, port/espressif/esp/src/hal/gdma.zig, port/espressif/esp/src/hal/gdma/, port/espressif/esp/src/hal/gpio/s31_signals.zig, port/espressif/esp/src/hal/adc/, port/espressif/esp/src/hal/twai/, port/espressif/esp/src/hal/i2s.zig, port/espressif/esp/src/hal/pcnt.zig, port/espressif/esp/src/hal/mcpwm.zig, port/espressif/esp/patches/esp32_s31.zon, examples/espressif/esp/src/selftest_s31.zig, examples/espressif/esp/src/s31_dma_checks.zig, examples/espressif/esp/src/s31_timer_checks.zig, examples/espressif/esp/src/s31_rmt_checks.zig, examples/espressif/esp/src/s31_i2c_checks.zig, examples/espressif/esp/src/s31_spi_checks.zig, examples/espressif/esp/src/s31_ledc_checks.zig
 
 Status: reviewed design for [bring-up phase 4](esp32-s31.md#phases-2-and-later).
-Steps 1–8 implement `clocks.PeripheralLease`, `gpio.signals`, finite SRAM
+Steps 1–9 implement `clocks.PeripheralLease`, `gpio.signals`, finite SRAM
 GDMA on HP AHB, AXI and LP AHB, the four TIMG timers, RAM-mode RMT with
 the board LED, the HP I2C master with the portable adapters, the GPSPI2/3
-CPU-buffer master with `SPI_Device`, and SPI transfers over AXI GDMA.
+CPU-buffer master with `SPI_Device`, SPI transfers over AXI GDMA, and LEDC
+fixed-duty PWM.
 Later steps remain planned.
 
 ## Purpose
@@ -65,7 +66,7 @@ Paths in this table are relative to `port/espressif/esp/src/hal/`.
 | `gpio.zig`, `gpio/esp32_s31.zig` | Reuse pad validation, routing save/restore and primary guards; add typed S31 signal identities from Matrix. |
 | `i2c.zig:I2C`, `drivers.zig:I2C_Device, I2C_DatagramDevice` | Reuse command builder, vectored transfers, repeated START and error translation; add two HP instances and S31 clock/register binding. |
 | `spi.zig:SPI`, `drivers.zig:SPI_Device` | Reuse transfer argument semantics and `DatagramDevice` adapter; add GPSPI2/3 binding and AXI DMA path. |
-| `ledc/esp32_c6.zig`, legacy `ledc.zig` | Reuse divider validation and duty/timer concepts; new S31 leaf selects group, powers channels/timers and commits updates. |
+| `ledc/s31.zig`, `ledc/esp32_s31.zig` | Pure divider, duty and admission rules, with a group owner that powers timers and channels, routes pads and submits updates. |
 | `rmt/items.zig:Item, encode_ws2812` (re-exported by `rmt.zig`), `rmt/esp32_c6.zig` | Reuse pulse packing, MSB-first GRB encoding and bounded waits; new S31 channel/event/RAM/clock binding. |
 | `timer.zig:Group`, `timer/esp32_c6.zig:read` | Reuse bounded snapshot protocol; S31 leaf adds timer 1 per group and its source/reset binding. |
 | `gdma.zig`, `gdma/esp32_s31.zig`, `gdma/s31.zig` | Reuse descriptor-building concepts and finite transfer semantics, not old channel address arithmetic or peripheral IDs; add explicit S31 bus and direction leases. |
@@ -159,7 +160,7 @@ the silicon lacks the remaining features. All unlisted interrupts stay masked.
 | --- | --- | --- |
 | I2C | Two HP controllers plus one LP controller; master/slave, 7/10-bit addressing, command sequences and FIFO. HP IRQs `I2C0/1`; completion, command end, ACK error, timeout, arbitration loss and FIFO events (TRM §§26.2–26.7; Caps:308–320; IRQ:42–43). | HP master, polled FIFO, 7-bit combined transactions. Add I2C1 without H2-only dispatch; bind command registers and update handshake to S31. LP and slave deferred. No GDMA attachment in this design (TRM §26.3 architecture). |
 | SPI | GPSPI2/3; SPI2 up to eight data lines, SPI3 up to four, CPU buffer 16 words; 6/3 CS outputs. Transaction done and DMA FIFO errors, plus slave command events (SPI:31–70; `esp_hal_gpspi/esp32s31/spi_periph.c:15–69`). | Master single-line mode, CPU FIFO then DMA. Do not touch memory SPI used by flash/PSRAM. GPSPI names, source predividers and DMA FIFO/control fields get an S31 binding, not C3 address offsets (SPI:104–240,410–489). |
-| LEDC | Two groups, each four timers/eight channels, 20-bit timer precision, fractional divider, gamma fade and overflow counting. `LEDC0/1` IRQs for duty-change end, overflow count and timer overflow (TRM §§30.2–30.6; LEDC:26–45; Caps:284–294; IRQ:50–51). | Static PWM and bounded duty update first; fades deferred. C6/H2 timer/duty arithmetic is reusable, but group/power/gamma layout is S31-specific; do not retain C3's narrower duty type (LEDC:317–340; TRM §§30.4.3–30.4.5). |
+| LEDC | Two groups, each four timers/eight channels, 20-bit timer precision, fractional divider, gamma fade and overflow counting. `LEDC0/1` IRQs for duty-change end, overflow count and timer overflow (TRM §§30.2–30.6; LEDC:26–45; Caps:284–294; IRQ:50–51). | Static PWM and duty updates applied at the next overflow, without a wait; fades deferred. C6/H2 timer/duty arithmetic is reusable, but group/power/gamma layout is S31-specific; do not retain C3's narrower duty type (LEDC:317–340; TRM §§30.4.3–30.4.5). |
 | RMT | One group, four TX plus four RX channels, 48 words/channel; carrier, filtering, RX ping-pong, TX loops and DMA. Shared `RMT` IRQ: TX/RX done, threshold/error, TX loop end (RMT:32–57; Caps:300–305; TRM §§32.2–32.4; IRQ:41). | Finite RAM TX/RX; whole-buffer done/error IRQs after polled bring-up. New channel count, event bit positions, RAM binding and clock/power setup. ISR refill and DMA only in the separately scoped extension below. |
 | TIMG | Two groups with two 54-bit GPTimers each, alarm/reload, watchdog and clock calibration. Separate T0/T1 alarm IRQ per group (TIMG-group:20–23; TIMG:25–29; `esp_hal_timg/esp32s31/timer_periph.c:9–33`; TRM §§7.2–7.6). | Read/count/alarm with bounded snapshot; preserve watchdog boot policy. Add timer-1 register selection. No GPIO matrix or GDMA data attachment (TRM §§7.3–7.5). |
 | GDMA | HP AHB: five TX/RX pairs; HP AXI: three; LP AHB: two. Independent directional IRQs for done/EOF, descriptor errors/empty and FIFO errors. AHB descriptor alignment 4 bytes; AXI 8 (GDMA:27–63; `esp_hal_dma/esp32s31/gdma_periph.c:9–74`). | Finite internal-SRAM chains and M2M on each bus; client attachment is a typed `(bus, trigger, direction)`, not old C3/C6 trigger numbers. AXI/AHB registers have separate backends (`esp_hal_dma/esp32s31/include/hal/axi_dma_ll.h:23–95`, `ahb_dma_ll.h:21–30`). No GPIO signals. |
@@ -211,7 +212,8 @@ These six tables define a common contract, **instantiated for every peripheral
 by the event/entry binding table below**; they are not a proposal for a generic
 runtime driver framework. Even a polled peripheral has a hardware-owned phase.
 I2S uses one machine per direction plus an instance clock lease; GDMA one per
-bus/channel/direction. LEDC/PCNT/MCPWM use child machines plus a group lease.
+bus/channel/direction. PCNT and MCPWM use child machines plus a group lease.
+LEDC keeps timer and channel admission state in its group owner.
 ADC initially has one controller owner covering both SAR units and the shared
 reference generator; calibration, one-shot and scan operations serialize on
 that owner. Merely choosing another SAR cannot bypass calibration/reset exclusion
@@ -280,8 +282,9 @@ bypass admission. Calling a blocking operation from ISR returns `Busy`.
 | recover/reset | Unavailable | run only exclusive/no unread result | Busy | Busy | Busy | run if exclusive; otherwise Failed |
 | internal ISR dispatch | park route, diagnose without peripheral MMIO | ack stale | reconcile bounded work | record/finalize without waits | record/finalize without waits | mask source, diagnostic |
 
-Every handle below has `claim`, `configure`, `poll`, `status`, `stop`, `recover`
-and `deinit`. `claim` initializes caller-provided stationary storage in place,
+Every handle below except LEDC has `claim`, `configure`, `poll`, `status`, `stop`,
+`recover` and `deinit`. LEDC operations have no completion; [step 9](#ledc-step-9)
+defines its entry points and admission instead of the table above. `claim` initializes caller-provided stationary storage in place,
 before publishing an ISR routing pointer; it does not return a movable owner.
 `poll` consumes queued events; `status` snapshots without consuming them.
 `recover` uses the exclusive reset rule; `deinit` never implicitly cancels.
@@ -291,7 +294,7 @@ These methods and all additional hardware methods below guard core 0 first.
 | --- | --- | --- |
 | I2C `Bus` | `transaction`, existing blocking/vectored aliases | submit; the blocking wrapper drives poll/stop to completion |
 | SPI `Bus` | `transfer`, `transfer_dma` | submit |
-| LEDC `Group` | `configure_timer`, `configure_channel`, `set_duty`, `start` | setters = configure; start = start |
+| LEDC `Group` | `configure_timer`, `start`, `set_duty`, `stop`, with timer or channel selector | see [LEDC](#ledc-step-9): no terminal result, so no `poll`, `status` or `recover` |
 | RMT `Group`, `Tx`, `Rx` | Group `init`; channel `start` on a previously claimed stationary handle | init; start; group reset requires no channel owner |
 | TIMG `Group` | `start`, `read`, `set_alarm`, with timer selector | start; read = snapshot; set_alarm = configure |
 | GDMA `Channel` | `attach`, `start`, with bus/channel/direction fixed by claim | attach = configure; start; M2M claims both directions first |
@@ -319,7 +322,7 @@ Hardware sources/semantics are those cited in the inventory and binding tables.
 | --- | --- | --- |
 | I2C | Active command sequence; command-end/FIFO progress, transaction-complete terminal, ACK/arbitration/timeout errors. Draining includes STOP/bus-idle proof. | init, configure, transaction, poll, stop, release, recover. A FIFO chunk is not transaction completion; repeated START stays active. Reset cannot imply a wedged external bus recovered (TRM §§26.4.6–26.4.15,26.7). |
 | SPI CPU/DMA | Active shift; transaction-done plus RX/TX DMA EOF/descriptor status; FIFO/descriptor errors stop. Draining waits for shift end **and both DMA directions**. | All except snapshot. Arm RX before starting shift, publish TX before triggering; in-place duplex requires a future reviewed bounce-buffer path (SPI:410–489; DMA-map:28–29,60–61). |
-| LEDC | Active PWM; initial static path enables no IRQ. Duty update handshake is polled as progress; stop establishes idle output. Fade extension would add duty-end terminal and require a separate active fade operation. | init, configure/duty, start, status, stop, release, recover. Duty/config changes while active return Busy; stop before reconfiguration. No live shared-timer retune (TRM §§30.4.3–30.4.5). |
+| LEDC | Active PWM; no IRQ and no terminal event. Hardware applies a duty change at the next timer overflow; software does not wait for it. Stop puts the pad at its idle level at once. A fade extension would add a duty-end terminal and a separate active fade operation. | init, configure-timer, start, set-duty, stop, deinit. Duty changes while active; a timer cannot be retuned while an active channel uses it ([step 9](#ledc-step-9); TRM §§30.4.3–30.4.5). |
 | RMT RAM/IRQ/DMA | Active TX/RX, done terminal, channel error failure; RX full without END/ERR stays active and is reported failed only at reception end. Initial IRQ mode masks threshold/loop events. DMA extension joins peripheral done with DMA ownership return; DMA EOF alone is not line idle. | All except snapshot; stop RX freezes length before publication; TX draining holds the pin low for the protocol reset policy before next start (TRM §§32.3–32.4; RMT:41–49,256,561). |
 | TIMG | Active counter/alarm; alarm is progress for periodic mode or terminal for one-shot. Snapshot-valid is a bounded poll, not a public completion. | All families; count reads are non-destructive. Alarm target/reload changes require stopped state, no implicit shared-group reset (TRM §§7.4.2–7.4.4,7.6). |
 | GDMA | Active descriptor walk; done/OUT EOF are progress, successful RX EOF/TX total completion terminal as required by the selected LL; descriptor/FIFO/empty errors stop. Draining requires link idle and ownership return. | All except snapshot. Finite chains only; never relink a hardware-owned descriptor; independent IN/OUT sources (GDMA:27–38; `esp_hal_dma/esp32s31/gdma_periph.c:9–74`). |
@@ -391,7 +394,7 @@ new portable interface and no protocol parser for formats outside its subset.
 | --- | --- | --- |
 | I2C command protocol, TRM §§26.4.10–26.4.15,26.6.7 | Combined write/read uses repeated START; last received byte is NACKed, then STOP; no ACK loss reported as success. | `s31_i2c_combined_nack_stop` |
 | SPI mode and length, SPI:31–47,654–680 | Accept modes 0–3 with correct sampling/launch edges; finite duplex lengths/bit counts validated; reject unsupported lanes/slave mode. | `s31_spi_modes_and_invalid_lengths` |
-| LEDC, TRM §§30.4.3.3–30.4.4 | Duty/period consistency, update handshake and all channels sharing a timer protected from retuning. | `s31_ledc_shared_timer_busy` |
+| LEDC, TRM §§30.4.3.3–30.4.4 | Duty/period consistency, and all channels sharing a timer protected from retuning. | `s31_ledc_shared_timer_busy` |
 | RMT, TRM §§32.3.2–32.3.4 | Duration zero terminates; GRB bytes encoded MSB-first; capacity checked before writes. | Existing `rmt.zig` encoding test, plus `s31_rmt_terminator_and_done` |
 | TIMG, TRM §§7.4.2–7.4.4 | Snapshot coherence; one-shot versus reload alarm semantics; preserve sibling/watchdog state. | `s31_timg_alarm_and_sibling_reset` |
 | GDMA bus contract, GDMA:27–63; DMA-map:10–66 | Correct bus/trigger/direction; descriptor ownership and exact terminal result; no reuse after failed stop. | `s31_dma_latched_eof_cancel_and_failed_stop` |
@@ -1234,6 +1237,133 @@ Prior art: `gdma.Copy` owns a channel pair the same way and supplies the
 memory checks; the step-7 machine supplies generations,
 the terminal slot and fault recovery.
 
+## LEDC (step 9)
+
+`hal.ledc` on S31 is `ledc.Group(.ledc0)` / `Group(.ledc1)`: stationary caller
+storage that owns one group of four timers and eight channels. It produces
+fixed-duty PWM. There are no fades, dithering, phase offsets, overflow counting,
+interrupts, DMA or sleep support. The function clock is XTAL. The pure contract
+(`ledc/s31.zig`) holds the divider and duty checks and the admission rules.
+
+No operation has a completion. Hardware applies a timer's first configuration
+and a channel's idle level and pad routing at once. A new duty, a new timer
+setting and the internal disable of a stopped channel take effect at the timer's
+next overflow (TRM §§30.4.3.1, 30.4.4.2). A period can last up to about a second, so no entry
+waits for it. The driver
+therefore has no `poll`, `status` or `recover` and no generation.
+
+| Phase | Hardware doing | Entered by | Left by | Transition owner |
+| --- | --- | --- | --- | --- |
+| group off | Gate and memory as found | boot, `deinit` | `init` | foreground |
+| group ready | Clocked, memory powered | `init` | `deinit` | foreground |
+| group fault | Reset attempted but not confirmed by readback | failed `deinit` | repeated `deinit`; `init` returns `Busy` and every other entry `Unavailable` | foreground |
+| timer unconfigured | Powered down | `init` | `configure_timer` | core-0 caller |
+| timer configured | Counting | `configure_timer` | `configure_timer`, `deinit` | core-0 caller |
+| channel stopped | Pad, if it had one, is a GPIO output at the idle level | `init`, `stop` | `start` | core-0 caller |
+| channel active | Drives the pad from its timer | `start` | `stop` | core-0 caller |
+
+| Field | Writer | Reader | Guard |
+| --- | --- | --- | --- |
+| group owner slot, clock lease, saved memory power and source select | `init`, `deinit` | every entry | core-0 critical section |
+| timer bound to each channel | `start`, `deinit` | `start` | core-0 critical section |
+| resolution of each timer | `configure_timer` | `start`, `set_duty` | core-0 critical section |
+| timer, pin and idle level of each active channel | `start`, `stop` | `configure_timer`, `start`, `set_duty`, `stop`, `deinit` | core-0 critical section |
+| stopped since its last start, of each channel | `start`, `stop`, `deinit` | `start` | core-0 critical section |
+| duty-change-end flag (`INT_RAW`) of each channel | hardware; `stop` clears it | `start` | core-0 critical section |
+
+| Entry | Admission | Hardware effect |
+| --- | --- | --- |
+| `init()` | `Busy` if the group has an owner or from an ISR | Leases the group gate (XTAL parent) and resets the group, which needs the only lease; a failure releases the lease and leaves the group without an owner; saves and sets the source select to XTAL; saves the memory power word and forces the memory on (`ledc_ll_mem_force_power_on`; TRM §30.7 step 3) |
+| `configure_timer(timer, .{ .frequency_hz, .resolution })` | `Busy` while an active channel uses the timer; `InvalidConfig` for an unreachable rate | Powers the timer; writes resolution and divider with pause clear and the timer reset set, sets `TIMER_PARA_UP`, then clears the timer reset |
+| `start(channel, .{ .timer, .pin, .duty, .idle_level })` | `Busy` for an active channel, a stopped channel whose stop has not reached its output, a channel bound to another timer, or a pad that an active channel of either group drives; `Unavailable` for an unconfigured timer; `InvalidDuty` | Drives the pad to `idle_level` as a GPIO; powers the channel; writes its timer selection, idle level, a high point of zero and the duty; writes the held range (below) and `DUTY_START`; connects the pad to the channel, then sets output enable and `PARA_UP` |
+| `set_duty(channel, duty)` | `Unavailable` for a stopped channel; `InvalidDuty` | Writes the duty, `DUTY_START` and `PARA_UP` |
+| `stop(channel)` | idempotent | Puts the pad back to the GPIO at `idle_level`; clears output enable with `PARA_UP`, reads the register back, clears the channel's duty-change-end flag, then writes `DUTY_START` and `PARA_UP` |
+| `deinit()` | idempotent when unowned; `Busy` while a channel is active or from an ISR | Resets the group, then restores the memory power word and the source select and releases the lease; `Busy` for another gate lease changes nothing; a failed reset readback keeps ownership and lease in `group fault` |
+
+Every entry requires core 0 and is one critical section. `configure_timer`,
+`start`, `set_duty` and `stop` contain no wait, so core-0 ISRs may call them.
+All arguments are checked before the first register write. An entry other than
+`init` and `deinit` on a handle that does not own its group returns
+`Unavailable`.
+
+Rules:
+
+- **Rate.** PWM frequency = XTAL / (divider × 2^resolution) (TRM §30.4.3.2).
+  Resolution is 1 through 20 bits. The divider has 10 integer and 8 fractional
+  bits, is rounded to the nearest step, and must be at least 1 and at most
+  1023 + 255/256. Divider × 2^resolution must be at least 8 (TRM §30.4.3.3).
+  With a fractional divider, single periods can differ by a few XTAL cycles;
+  the average rate is exact to the step (TRM §30.4.3.1).
+- **Duty.** The high time in timer ticks, 0 through 2^resolution. Zero is
+  constantly low and 2^resolution constantly high, also at 20 bits: IDF lists
+  the chips where that value overflows, and S31 is not one of them
+  (`esp_driver_ledc/src/ledc.c:923-928`).
+- **Held range.** A fixed duty is a fade with no step. `GAMMA_ENTRY_NUM` is 1,
+  range 0 has direction up, one cycle, one fade and scale 0, and ranges 1
+  through 15 are zero (`ledc.c:255-262,1094`). The ranges are 32-bit words at
+  group base + 0x400 + 0x40 × channel (TRM Table 30.8-1). The SVD does not
+  list them, so the driver addresses them from the group base, as RMT does
+  for its RAM.
+- **Live duty.** The duty is one register and the held range never changes, so
+  an overflow between the duty write and `PARA_UP` applies either the old or
+  the new duty, never a mixture. When several changes fall within one period,
+  the last one wins. IDF updates a fixed duty the same way, without a wait
+  (`ledc_update_duty`).
+- **Shared timer.** Retuning a timer under an active channel would change its
+  rate and the meaning of its duty, so it returns `Busy`. Stopped channels do
+  not count: their pads no longer follow the channel.
+- **Retune.** The first configuration after `init` applies at once. A later
+  one waits for an overflow of the old configuration, and so do channels
+  started after it: the first pulse can come one old period late. The timer
+  reset does not commit the pending update on the ESP32-S31-Zero.
+- **First pulse.** A pad first shows its channel's waveform at the next overflow
+  of the timer, up to one period after `start`. The ESP32-S31-Zero shows this
+  for every timer of both groups, with timer 0 (the reset selection) powered
+  down or running slowly. Until then the pad shows the new idle level, which
+  needs no overflow (TRM register LEDC_CHn_CONF0_REG).
+- **Binding.** A channel stays bound to the timer of its first `start` until
+  `deinit`, so no waveform ever moves between timers.
+- **Stop.** Switching the pad to the GPIO does not depend on the timer. It can
+  shorten the last pulse. The pad stays an output at the idle level (an
+  open-drain pad needs a pull-up for a high one), and the caller may reuse it.
+  Inside the group the channel keeps its old duty until the disable lands at
+  the next overflow. The channel therefore stays powered, and a restart returns
+  `Busy` until that has happened, to keep an old duty off the pad. The sign for
+  it is the channel's duty-change-end flag. `stop` submits the disable, clears
+  the flag and then submits the held duty again, so that the flag always sets
+  once more (TRM §30.4.5). A held range lasts one period and ends at an overflow.
+  An earlier `start` or `set_duty` can therefore set the flag only at an overflow
+  after the clear, which has applied the disable too. This assumes that the
+  disable has crossed to the timer clock before the clear: the TRM gives no time
+  for the crossing and no status shows it. `stop` reads the register back first to
+  add delay, and the `ledc_edges` check looks for an old duty after a stop.
+  A restart is expected to succeed two periods after a stop.
+- **Update bits.** `PARA_UP` and `TIMER_PARA_UP` are write-only and cleared by
+  hardware, so there is no pending state to read.
+
+Prior art: the C6/H2 driver (`ledc/esp32_c6.zig`) supplies the divider
+arithmetic and the single held range. Its H2 path returns `Busy` until a duty
+change completes because it also offers fades on the same channel; without
+fades the S31 driver does not need that. Group ownership, the clock lease and
+the memory power word follow [RMT](#rmt-step-5).
+
+The `ledc_edges` board check drives one test pad from each group and receives
+both pads through RMT RX. It checks high and low times with integer and
+fractional dividers and with both groups running at different rates; a live
+duty change and two changes in a row; sampled levels for duty zero and full,
+at 20 bits too; `Busy` for retuning a used timer; a sibling that keeps running
+while a channel on the same timer stops; both idle levels right after a stop;
+a timer retuned while its channels are stopped, whose first pulse after the
+wait must already have the new width and period; a restart at duty zero
+after a stop at full duty, which is `Busy` at first and, retried at once, gives
+no rising edge on the pad; many restarts at duty zero on a fast timer, each after
+a duty change and a stop at varying delays, with no rising edge; repeated restarts
+on a timer that rolls over within a few instructions; and one group released
+while the other runs. It restores the pad configuration, routing and output
+state. Host tests cover the rate and duty limits
+(`s31_ledc_period_duty_boundaries`) and the admission rules
+(`s31_ledc_shared_timer_busy`).
+
 ## Evidence
 
 Host tests cover state transitions, arithmetic and register words. The
@@ -1261,7 +1391,7 @@ flash/PSRAM and other board-connected nets by the Waveshare schematic page 1.
 | `rmt_led_loopback` | Route TX0 to GPIO60, RX0 from same pad; validate finite item durations/levels and done/error delivery. Red/green/blue/off sequence is observable by a human. | Automated proof of LED color/light, Q1 rise times or 5 V signal integrity; optical sensor/scope required |
 | `i2c_no_peer` | SCL/SDA routing/readback, idle pull state, missing-slave NACK and stuck-line timeout/recovery using a test-owned driven pad; no accidental success | Successful addressed transaction, repeated START against a real slave, clock stretching with a real target. The check uses no I2C slave. |
 | `spi_fifo_loopback`, `spi_dma_loopback` | MOSI output and MISO input on same unused pad, TX/RX pattern, all modes at conservative rates, lengths across FIFO/descriptor boundaries, both instances | External device CS/setup/hold behavior, high-speed pad timing, electrical multi-line operation |
-| `ledc_edges` | Route each group's PWM to a test pad, PCNT/RMT observes edge count/high-low duration; duty endpoints, stop and group isolation | LED load response, analog output quality, unimplemented fades |
+| `ledc_edges` | Route each group's PWM to a test pad, RMT RX observes edge count/high-low duration; duty endpoints, stop and group isolation | LED load response, analog output quality, unimplemented fades |
 | `adc_internal_reference` | Select internal reference (`ADC:84,192–215`), run the internal raw-calibration polarity/bit-mask sequence with done deadlines, histogram counts and deterministic host-checked weight folding. IDF documents this as internal calibration, not user-channel conversion (`esp_hal_ana_conv/adc_hal_sw_weight.c:109–150`; target configs `esp_hal_ana_conv/esp32s31/adc_periph.c:24–47`). Restore normal mode on failure. | An absolute measurement of the internal reference voltage or calibrated external input accuracy. A selectable reference is not itself an exposed ADC measurement channel. External known voltage/differential source is required. |
 | `adc_finite_scan` | Finite LP DMA frames, channel tags/lengths/EOF and overflow handling using the claimed ADC; compare decode against one-shot format | Analog accuracy or known voltage on floating pads; no numeric voltage assertions from an unconnected pin |
 | `twai_internal_loopback` | Self-test/internal-loopback mode, classical frames/ID filters/RTR/payload limits, queued completion and RX overflow (TWAI-FD:127–150,819–917) | ACK by another node, real arbitration, physical bus-off/recovery timing, transceiver drive/common-mode behavior; needs transceivers and terminated bus |

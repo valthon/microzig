@@ -41,7 +41,8 @@ pub const i2c = if (compatibility.chip == .esp32_s31) @import("hal/i2c/esp32_s31
 pub const ledc = switch (compatibility.chip) {
     .esp32_c3 => @import("hal/ledc.zig"),
     .esp32_c6, .esp32_h2 => @import("hal/ledc/esp32_c6.zig"),
-    .esp32_s31, .esp32_p4 => clic_unported("ledc"),
+    .esp32_s31 => @import("hal/ledc/esp32_s31.zig"),
+    .esp32_p4 => clic_unported("ledc"),
 };
 pub const radio = if (compatibility.has_clic) clic_unported("radio") else if (compatibility.chip == .esp32_h2) @import("hal/radio/esp32_h2.zig") else @import("hal/radio.zig");
 pub const rng = if (is_p4) clic_unported("rng") else if (is_s31) struct {

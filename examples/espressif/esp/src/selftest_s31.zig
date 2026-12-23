@@ -18,6 +18,7 @@ const timg0_checks = timer_checks.Checks(.timg0, .interrupt18, .interrupt19);
 const timg1_checks = timer_checks.Checks(.timg1, .interrupt20, .interrupt21);
 const rmt_checks = @import("s31_rmt_checks.zig").Checks(.interrupt22);
 const i2c_checks = @import("s31_i2c_checks.zig");
+const ledc_checks = @import("s31_ledc_checks.zig");
 const spi_checks = @import("s31_spi_checks.zig");
 const core_checks = @import("s31_multicore_checks.zig");
 const doorbell_queue = @import("s31_doorbell_queue.zig");
@@ -1050,6 +1051,9 @@ pub fn main() void {
     report.check("spi_fifo_loopback", loop.passed, " stage={s} spi={s} seen={s} mode={d} len={d} at={d} sent=0x{x} read=0x{x} stopped={d} dma_int_raw=0x{x} cmd=0x{x} chunks={d} clock=0x{x} clk_gate=0x{x} sck={d}", .{ loop.stage, loop.instance, loop.seen, loop.mode, loop.length, loop.index, loop.expected, loop.got, loop.stopped, loop.raw, loop.cmd, loop.chunks, loop.clock, loop.clk_gate, loop.sck_level });
     const dma_loop = spi_checks.run_dma();
     report.check("spi_dma_loopback", dma_loop.passed, " stage={s} spi={s} seen={s} len={d} at={d} sent=0x{x} read=0x{x} outcome={s} tx_dma={s} rx_dma={s} transferred={d} dma_int_raw=0x{x} cmd=0x{x} dma_conf=0x{x}", .{ dma_loop.stage, dma_loop.instance, dma_loop.seen, dma_loop.length, dma_loop.index, dma_loop.expected, dma_loop.got, dma_loop.outcome, dma_loop.tx_outcome, dma_loop.rx_outcome, dma_loop.transferred, dma_loop.raw, dma_loop.cmd, dma_loop.dma_conf });
+
+    const pwm = ledc_checks.run();
+    report.check("ledc_edges", pwm.passed, " stage={s} seen={s} group={d} expected_ticks={d} measured_ticks={d}", .{ pwm.stage, pwm.seen, pwm.group, pwm.expected, pwm.measured });
 
     const first = hal.rng.random_u32();
     var second: [4]u8 = undefined;
