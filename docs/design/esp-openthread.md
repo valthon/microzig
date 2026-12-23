@@ -12,8 +12,9 @@ Run a `modules/openthread` FTD or MTD node on the ESP32-C6 and ESP32-H2 from one
 #50's acceptance list against other Thread implementations. Three pieces are missing:
 
 1. The ESP radio does not offer the Thread 1.4 contracts that `Node.init` requires
-   (`enhanced_ack`, `transmit_security`, `transmit_timing`, `receive_timing` in
-   `drivers/src/base/IEEE802154_Radio.zig:Capabilities`; openthread.md decision 3).
+   (`enhanced_ack`, `transmit_security`, `transmit_timing`, `receive_timing`,
+   `receive_after_transmit` in `drivers/src/base/IEEE802154_Radio.zig:Capabilities`; openthread.md
+   decision 3).
 2. OpenThread's and Mbed TLS's AES, SHA-256 and P-256 calls do not reach the chips' accelerators.
 3. There is no entropy source, EUI-64, settings region or example for these chips.
 
@@ -27,8 +28,9 @@ The portable ESP driver this design extends is on main: [esp-ieee802154.md](esp-
 defines its phases (D, I, R, B, A, C, T, W, M), the masked Resolve executor, the MAC timer roles,
 the reference model and the tables every table here adds rows to. Its open questions include
 "define enhanced-ACK and TX-security interface contracts" and "define timed TX/RX with the MAC
-timer and ETM launch routes"; this design answers them. It sets `enhanced_ack`,
-`transmit_security`, `transmit_timing` and `receive_timing` false.
+timer and ETM launch routes"; this design answers them. Without the opt-in of proposal 14 it sets
+`enhanced_ack`, `transmit_security`, `transmit_timing`, `receive_timing` and
+`receive_after_transmit` false.
 
 PR #169 (open) adds C6 coexistence with Wi-Fi and BLE
 ([esp-ieee802154-coex.md](esp-ieee802154-coex.md) on that branch, with phase K for TX-break
@@ -41,7 +43,7 @@ H2 half of this design's hardware run waits on that bring-up.
 | --- | --- |
 | Secured enhanced ACK, CSL and probing IEs in Resolve at RX_DONE | yes: it edits the Resolve code #169 reworks |
 | TX counter, CSL IE and MAC security engine at the launch command | yes: same reason |
-| Timed TX, receive windows, radio deadline comparator | yes: same reason, and its K phase gets cells here |
+| Timed TX, receive windows, radio deadline comparator, RX after a transmission | yes: same reason, and its K phase gets cells here |
 | Coexistence priorities for timed operations (C6) | yes: the coexistence adapter and its PTI rules |
 | Entropy arm and `entropy_fill` in the portable driver | yes: it edits the Resolve code #169 reworks |
 | Retiring the legacy driver's secured-ACK path and its self-test cases (step 5) | yes |
@@ -944,6 +946,7 @@ unsupported" and "timed transmit unsupported" cells, which that doc now points h
 | Window start or end falling due in the park or pause | Latched with the revoked route and serviced after restore: a start records the window as due, and the continuation opens it if still due; an end drops it | Serviced in Resolve, which records it. A window start opens no RX while the pause holds: the pause launches no RX until its release. At release, after base Enable and eligible idle-RX restore, the continuation opens a still-due window for what remains |
 | `receive_at` during | Recorded. It is not a conflicting call: it writes only RAM and the SYSTIMER comparator, which is outside the reset; the comparator's level is serviced after restore | Recorded in Entering, Paused and Resuming; the window opens no RX until the release |
 | Timed `transmit` during | Busy before touching hardware, as the park returns for other conflicting typed calls (coexistence table 4) | Busy in Entering, Paused and Resuming, as untimed `transmit`: no Q exists while the pause holds |
+| TX with `receive_after` at entry (proposal 15) | The park keeps the request with its TX. Where the park's settlement ends the TX with a status that applies it, the TX channel and idle RX are the logical state that the restore arms. Q keeps its request | The pause's Sleep is the driver's own, so it does not supersede the request. A TX that it ends with a status that applies the request makes the release restore idle RX on the TX channel; an `aborted` one leaves the restore as it was at the claim. Q ends `aborted` |
 | Fault during | Base: windows cancelled, Q ends `failed`; a timed C or T past its start write ends `failed` with the counter spent | Base fault result; windows cancelled |
 
 K follows a C or T break. A timed C or T that breaks enters K as an untimed one does and is never
@@ -993,6 +996,247 @@ address either.
   each, using the module's `cli` and the lazy dependency as the nRF example does.
 - `scripts/image_compare.sh` proves the opt-in for each step (Implementation steps).
 
+### 15. RX after a transmission
+
+With the opt-in the driver reports `receive_after_transmit` and honours `TxRequest.receive_after`.
+The contract is the interface's (`TxRequest.receive_after`, `VTable.transmit`) and
+[ieee802154-enhanced.md](ieee802154-enhanced.md) ("No deaf gap", tables 2 to 4): the interrupt that
+ends the TX turns idle RX on, on the TX channel, as if `receive(channel)` and
+`set_rx_on_when_idle(true)` had run then. OpenThread sets it on every request and calls no `receive`
+after a TX ([openthread.md](openthread.md)). The capability does not depend on the timed ones: it
+needs no deadline and no calibrated offset, so it holds at every CPU clock, in every build and in
+pair images.
+
+**The request.** `core.Tx` carries a `receive_after` flag, a field only with the opt-in, as
+`security` is. `transmit` writes it at admission, with the rest of the request; it moves from Q to C
+or T with the queued request, stays through backoff, reassessment and every retry, and ends with the
+TX. A refused `transmit` writes nothing. Q and a TX on the radio exclude each other, so there is at
+most one flag, and nothing can carry one TX's flag into the next. Rejected: a flag in the driver
+state beside the TX, which every terminal and refusal would have to clear.
+
+**Which terminals apply it.** The status decides, not the phase:
+
+| Terminal | Applied |
+| --- | --- |
+| `sent`, `acked`, `no_ack` after the last retry, `channel_access_failure`, `missed` | yes |
+| `failed` without a fault: an engine or seal refusal, a coexistence break, a skew stop that came too late | yes; after a break, RX starts when K ends |
+| `aborted`: `sleep`, `disable` or `deinit` ended the TX (they have already cleared the flag), or the driver did, in a shared-reset park or the association pause's Sleep | no; the RX intent stands as after a TX without the flag. OpenThread's adapter calls `receive` after this status, and only after this one |
+| any terminal that a fault publishes | no; the fault clears the flag first, enters D and drops every RX request |
+| a terminal that was earned before a fault in the same snapshot | applied, then the fault discards the RX request. No RX starts, and `enable` starts none. The idle policy can be left true; the caller's recovery sets it, as after every fault |
+
+A retry, a backoff slot and a reassessment are not terminals and apply nothing. While a backoff
+listens, its arm is on the TX channel as in the base, and a frame that owns that arm, with its ACK,
+finishes before an exhausted backoff ends the TX, so the flag is applied after it.
+
+**Applying it.** One function does it. `finish_tx` and `finish_queued` call it while they publish
+the terminal, in the same masked section, so no `poll` can see `tx_done` before it. It:
+
+1. retires a live response window and discards its deferred renewal;
+2. drops the explicit request, sets the persistent RX channel to the TX channel and sets the
+   requested idle RX;
+3. sets the idle policy true in all three settings generations.
+
+It starts no RX. The settlement's ordinary continuation (`resume_rx`) does, and finds idle RX on the
+TX channel as its first live intent. RX therefore starts through the one path that owns credit, DMA,
+the scene and the start check, once the TX producer is quiet. With no free RX slot it starves and
+starts at the poll that frees one, as idle RX does. The terminal has its own reserved slot, so it is
+never lost for that.
+
+In C6 coexistence images an RX break hold delays this RX as it delays any other
+([esp-ieee802154-coex.md](esp-ieee802154-coex.md#rx-break-hold)). A TX producer that ends by itself
+owes no hold: its admission, backoff slot or launch stage retired any earlier one. A terminal meets a
+hold only where a data RX arm was the last to use the radio:
+
+- the backoff is exhausted while a frame owns the B arm, and a live reason 7 break ends that frame.
+  The break ends the arm and the TX in one service: `channel_access_failure` is published and
+  applied, then the hold runs;
+- a queued TX ends `missed` in R or Rw while a hold runs, or its service finds the break of the arm
+  that it retires.
+
+The terminal never waits for the hold. At the hold's compare idle RX starts on the TX channel. If the
+flag was superseded and no other RX intent is left, the phase is I and there is no hold.
+
+Step 3 writes every generation because a setter in progress has already copied the policy into its
+candidate. A terminal in that setter's handoff would otherwise be undone when the setter commits.
+The arm of a generation that is still pinned reads the policy only to decide whether an explicit
+request was one-shot, and step 2 has dropped that request. Rejected: a second "forced idle" flag
+beside the policy, which `state`, the pause, the pending-ACK rule and each setter would have to
+combine with it.
+
+**What supersedes it before the terminal.** `sleep`, `disable`, `deinit` and `set_rx_on_when_idle`
+with either value clear the flag. They do so once the call is past its entry refusals and before the
+dispatch settles anything, so also before the handoff. Two cases need that order:
+
+- Close ends W with `no_ack`, which would apply the flag and leave the idle policy true behind a
+  Sleep;
+- `set_rx_on_when_idle` with the value already committed returns without publishing a generation,
+  unless it is `true` and turns a suspended idle RX back on.
+
+A terminal that the hardware had latched but no service had published counts as later than the call.
+The caller cannot tell the two orders apart. After the call the ordinary rules hold: `false` keeps
+the TX and leaves RX off after it, and `true` leaves idle RX or an explicit request on the channel
+that `receive` chose, not on the TX channel. A call that is refused, Busy in a park or a pause
+included, clears nothing. `receive` is Busy in B, C, T, W and Q, so it cannot supersede.
+`receive_at`, the other setters and `poll` leave the flag alone.
+
+**After the terminal** there is no flag, only idle RX on the TX channel. Every later call is an
+ordinary call in R: `receive` retunes, `sleep` stops it and `set_rx_on_when_idle(false)` ends it.
+
+**Precedence at the terminal.**
+
+| Intent live at the terminal | Result |
+| --- | --- |
+| Pending-ACK response window | Not opened: the test that opens it counts a live flag as idle policy true. Idle RX on the same channel receives the pending frame, and has no cutoff after which the radio is off. Where the flag was superseded by `set_rx_on_when_idle(false)`, the window opens as in the base |
+| Explicit `receive` request, also one on another channel | dropped, as a new `receive` on the TX channel would replace it |
+| Idle RX on another channel | moves to the TX channel and stays there |
+| `receive_at` windows | kept. They yield to idle RX (proposal 7) and open for what remains once it is off |
+| Idle policy false | becomes true and stays true, until a setter changes it |
+
+**A queued TX that ends `missed`** can find an RX arm still listening. The arm is kept only if it is
+an ordinary arm, for idle RX or an explicit request, on the TX channel. Any other quiet arm is retired
+by the quiet handoff in the same service, and the continuation starts idle RX. That includes a
+response arm on the TX channel, although `receive` keeps one there: its window ended with the
+terminal, so the base rule for an expired response would retire it at the next service, at a moment
+that nothing chose. An arm that owns a frame finishes the frame and its ACK on its own channel first,
+and the continuation then picks the TX channel.
+
+For this `window_arm_stale` becomes a test of every arm: with no TX and no measurement, a quiet arm
+whose origin or channel is not the one that the continuation would choose is stale. The test also
+catches an arm whose frame the MAC rejected after the terminal. Elsewhere the call or the expiry that
+changes the intent also retires the arm, so the test finds nothing, with one exception: any arm whose
+intent has already ended and that is, or becomes, quiet in a service on behalf of `sleep`, `disable`
+or `deinit`. The base leaves such an arm to that call's Close. Examples are the arm of a response
+window that expires in that service, and one whose window expired earlier under a frame that the
+service then finds rejected. The test finds the arm and retires it just before the Close would,
+starts no RX, and the Close then has no arm to stop. The matrix checks both over every base cell: the
+wider test finds an arm that the window test did not in that case only, and the call's result and the
+state after it are those of the base.
+
+**Entropy arm.** It runs with no TX, or in Q before the far stage. When it ends, the continuation
+reads the channel as it is then, so nothing is added.
+
+**Parks and the association pause.** Proposal 12's row. The pause samples the idle intent when it
+claims the radio, and then its Sleep retires the TX. If that Sleep cleared the flag like a client's,
+a TX that ended `sent` or `no_ack` would be followed by a radio that after the release
+stays off, or listens on the channel saved before the TX, and OpenThread, which acts only on
+`aborted`, would not know. So a pause's Sleep keeps the flag. The
+terminal sets the channel and the idle policy, but not the requested idle RX: the continuation must
+find nothing to start while the pause holds. It reports to the pause that idle RX is owed, and the
+pause adds that to its sampled intent. The release then restores idle RX as it restores any other. A
+client `sleep` or `set_rx_on_when_idle(false)` during the pause withdraws it, and `disable` ends it,
+by the pause's own rules. A client Sleep that arrives while the pause's Sleep settles is serialized
+after it.
+
+**Without the opt-in** the capability is false, the interface wrapper refuses the flag as
+Unsupported, and the field, the function and the wider stale-arm test do not exist. Such images stay
+identical, byte for byte.
+
+**When it listens.** Table 5 has the bounds, "TX terminal to idle RX". RX with the flag starts as soon
+after a terminal as it does with idle RX already on, so the limits below are also the base's.
+
+- After a frame without an ACK request, every other station senses the channel first. Its preamble
+  begins no sooner than a CCA and a turnaround after the frame, 128 + 192 = 320 µs, and the receiver
+  is up by then.
+- After an unanswered frame, no station times itself from the end of the ACK wait, which only the
+  sender knows. The driver's peer watchdog ends the wait, up to 64 + 1,184 + 64 = 1,312 µs after the end
+  of the frame, unless the MAC reports its timeout first. The MAC can report later than its programmed
+  864 µs, so the bound does not count on it (esp-ieee802154.md table 5, "Legacy sender ACK wait"). A
+  peer that received the frame, and whose ACK was lost, counts from its ACK's end. A parent that answers
+  a data request without CSMA-CA begins 192 to 512 µs after it (IEEE §7.5.6.3), at most 1,056 µs after
+  the request's end. The watchdog's wait covers that, and by the same clause a device waits for the
+  frame only once it has the ACK. A parent that uses CSMA-CA, as OpenThread does, can begin at any time,
+  during the wait too. A frame that begins before the receiver is up is lost, and the repeat covers it:
+  a unicast's sender gets no ACK, and a device whose request got no ACK asks again. So nothing requires
+  the time after `no_ack` to be as short as after `sent`, or the wait to end when the ACK can no longer
+  come.
+- After an ACK with Frame Pending, a parent without CSMA-CA can begin after the turnaround alone, 192 µs,
+  sooner than the bound. The receiver then has only the rest of the preamble and can lose the frame,
+  which the parent sends again.
+- After `missed`, nothing of the driver was on air for a station to time itself from. The bound counts
+  from the call.
+
+**Cost.** Applying it is a fixed number of RAM writes: no register, clock read, STOP or loop over a
+table. A live response window at a `missed` terminal adds one TIMER0 stop, which retiring it always
+costs. The RX start that follows is the one that a TX with idle RX already on has at its terminal.
+The rows of table 5 whose service runs the wider stale-arm test need a reading (GAP-rxafter).
+
+### 16. The adapter's requirements
+
+`modules/openthread/src/radio.zig` checks two lists in `Adapter.init`: `required`, the capability
+bits, and `required_calls`, the optional slots it calls. It also relies on behavior that no bit
+states. The driver meets both, and a host test holds it to them:
+
+| The adapter needs | The ESP driver |
+| --- | --- |
+| every bit of `required` | with the opt-in, at the qualified CPU clock and build (proposal 6). Elsewhere the timed bits are false and `init` refuses the radio, by design |
+| every slot of `required_calls` | the same condition |
+| RX on the TX channel after every terminal but `aborted`, with no call | proposal 15 |
+| setters, `set_mac_keys`, `set_csl` and source match before the first `enable`, and again after a fault | they run in D |
+| exactly one terminal for each admitted TX or scan, a fault included | base "One terminal", and `record_fault` publishes it |
+| `transmit` and `energy_scan` give Busy only for a wait that ends | an owned frame, its ACK, a park or a pause. The adapter repeats the call until its staging deadline, 10 ms, and then ends the operation itself. For an untimed TX that is channel access failure, which is what a channel busy with frames for that long is |
+| `rssi` right after `receive` | InvalidState until the arm has settled, Busy during an ACK. The adapter repeats both |
+| energy scans of any length that `otPlatRadioEnergyScan` can ask for: 1 to 65,535 ms | with the opt-in, up to 65,535,000 µs (below) |
+
+**Long energy scans.** `energy_scan` guarantees every caller only `max_portable_scan_us`, 65,535 µs,
+and leaves longer scans to the driver. The adapter passes the whole duration in one call, so a
+driver without longer scans reports no value for each OpenThread scan of 66 ms or more. With the
+opt-in the ESP driver accepts up to 65,535,000 µs, the longest that the platform call can ask for.
+That is 4,095,938 symbols, inside the 24-bit `ED_SCAN_DURATION` field (esp-ieee802154.md table 5),
+and TIMER1's 32-bit microsecond compare holds its watchdog. The measurement's duration becomes a
+`u32` with the opt-in only, and above the limit `energy_scan` returns InvalidArgument as before. A
+scan stays one operation with one terminal. Rejected: splitting the scan in the adapter, which adds a
+phase, gaps between the parts and a radio that must be restarted for each; raising
+`max_portable_scan_us`, which binds drivers that no consumer asks for more.
+
+The register field has 24 bits, but ESP-IDF writes at most 16
+(`ieee802154_common_ll.h:ieee802154_ll_set_ed_duration` takes a `uint16_t`), so nothing shows that the
+MAC counts the upper ones. Hardware must show that it measures for the whole programmed time and keeps
+the maximum over it (GAP-rxafter). If a scan ends before its programmed time, the MAC does not honour
+more than 16 bits. The limit is then 65,535 symbols, 1,048,560 µs, and a longer request keeps returning
+InvalidArgument. OpenThread scans of up to 1,048 ms then work, and the adapter reports a longer one
+without a value. A scan that runs for its whole time without the peak of a frame in it shows something
+else: a level that the MAC did not measure or keep.
+
+**A scan that coexistence refuses.** On the C6 a scan runs at LOW priority. RX_ABORT reason 26,
+ED_COEX_REJECT, ends it whenever in M it arrives: the driver publishes one `energy_scan_failed` with
+Aborted, drops the peak measured so far, which would not cover the requested time, and starts no
+second try. The adapter reports the scan without a value. The name says that the arbiter refuses a
+start. ESP-IDF does not say whether it can also end a running scan, or what the MAC measures while
+another radio holds the RF: it treats the reason as a failed ED in any case, and the registers
+have no separate reason for a break of a running one. The difference matters for a long scan. If only
+a start can be refused, the length does not change the risk. If a running scan can be ended, a scan
+longer than the Wi-Fi slot (51.2 ms in each 102.4 ms with a connected station, esp-ieee802154-coex.md)
+always meets one and can fail every time. The reason would be 26 or 24, ED_ABORT, which also ends M as
+Aborted. A third outcome ends no scan at all: `energy_scan_done` arrives on time, but the MAC measured
+nothing during the Wi-Fi slots, so the peak misses a burst sent in one. GAP-rxafter measures which
+holds. No result changes the driver's rule. If long scans beside a connected station give no value,
+or a peak that can miss what was sent during the Wi-Fi slots, the documentation of the ESP example
+must say so.
+
+**The host test.** The table of driver calls and the translation of a `TxRequest` into the reducer's
+call are in `portable.zig`, which only builds for the chip. A test with its own table would pass
+while the driver drops a field. So both move to a file that the host builds too, generic over the
+handle that dispatches them; `portable.zig` instantiates it with the radio, the test with a handle
+over the production reducer and the matrix's executor. The move changes no opted-out image. Three
+tests use it:
+
+- *Declared.* `required` and `required_calls` move to a file of the module that imports neither
+  OpenThread nor C, together with the check that `init` makes. The ESP port's `zig build test`
+  compiles that file against the driver's table and `reported_capabilities()`, for the C6 and the
+  H2, at a qualified clock. A bit or a slot that the module adds and the driver lacks fails there.
+  The same check refuses the radio at an unqualified clock.
+- *Translated.* A comptime loop over the fields of `TxRequest` gives each a non-default value and
+  requires that it reaches the reducer's call, or that the test names why it does not. A new field
+  fails to compile until it is handled.
+- *Behaved.* The adapter itself, with the module's test owner, runs over the driver's table: each
+  row above, and for each TX status that RX is on the TX channel, by the reducer's armed RX, before
+  the adapter makes another call. It needs the module's C headers, so it is a step,
+  `test-openthread`, that the port's test step runs as a separate build with a lazy dependency on the
+  module, as the nRF port runs its Spinel fixtures (`port/nordic/nrf5x/build.zig`, `test-spinel`).
+
+Rejected: the check only in the example's image, where a missing bit is an error at run time that no
+build finds; copying the lists into the port, which goes stale silently.
+
 ## Code map
 
 Planned changes; files marked new do not exist yet.
@@ -1004,6 +1248,24 @@ Planned changes; files marked new do not exist yet.
   consumer table).
 - `port/espressif/esp/src/hal/radio/ieee802154/portable_enhanced.zig` (new): ACK build and seal, TX
   launch security, CSL phase, Q, windows, radio deadline. Called from Resolve.
+- `port/espressif/esp/src/hal/radio/ieee802154/portable_core.zig`: `Tx.receive_after`, its
+  application at the terminals, the pending-ACK test and the stale-arm test (proposal 15); the scan
+  limit at admission and the `u32` duration of `Measurement` and of the `ed_start` action (proposal
+  16). `reference_model.zig` and `portable_matrix.zig`: the same rules in the oracle, with the scan
+  limit, `start_measure` and the duration of `arm_measurement`.
+- `port/espressif/esp/src/hal/radio/ieee802154/portable_timing.zig`: `rounded_symbols_us` takes a
+  `u32`, for the watchdog (proposal 16).
+- `port/espressif/esp/src/hal/radio/ieee802154/portable_mac.zig`: `inspect_assessment` takes a `u32`
+  duration. The `ED_SCAN_DURATION` write already converts to 24 bits. The 13 bits of the programmed
+  length in the launch trace stay: only the chained CCA's 8 symbols are read back from it (proposal
+  16).
+- `port/espressif/esp/src/hal/radio/ieee802154/portable_calls.zig` (new): the driver's call table
+  and the `TxRequest` translation, generic over the handle; `portable.zig` instantiates it (proposal
+  16).
+- `port/espressif/esp/src/hal/radio/ieee802154_pause.zig`, `association_episode.zig`: the owed idle
+  RX of a TX that the pause's Sleep ended (proposal 15).
+- `modules/openthread/src/radio_requirements.zig` (new): `required`, `required_calls` and their
+  check, used by `radio.zig` and by the ports' tests (proposal 16).
 - `port/espressif/esp/src/hal/radio/ieee802154/portable_entropy.zig` (new): `entropy_fill` and
   the entropy arm (proposal 10, table 4).
 - `port/espressif/esp/src/hal/sha.zig:block` (new function): one SHA-256 block over a caller's state.
@@ -1057,6 +1319,11 @@ ESP forms:
   choose I, and while a timed TX is queued only the window that was open when it was queued,
   until the launch stage or that window's end; it yields to every other operation and intent and
   resumes for what remains (proposal 7).
+- **No deaf gap after TX.** Every terminal of a TX with `receive_after`, except `aborted` and a
+  fault's, leaves idle RX requested on the TX channel before the terminal can be polled, and the
+  same Resolve service starts it unless a rule delays every RX: K, a coexistence RX break hold, no
+  free slot, a park or a pause. No foreground call but the `poll` that frees a slot is needed
+  (proposal 15).
 - **One radio clock.** The radio, the radio deadline, the alarms and the CSL computations use
   SYSTIMER unit 0.
 - **One radio interrupt.** The radio deadline shares slot 29 and the Resolve executor; teardown
@@ -1116,6 +1383,7 @@ the MAC is in I, R, Rw or A. "Base" in a cell means the base table's cell for th
 | TIMER1 | Resolve: terminal watchdog, STOP | Resolve | base rules; table 7 adds the timed-launch arm point |
 | Radio deadline (SYSTIMER comparator, its source on slot 29) | Resolve; Enable maps, teardown unmaps | Resolve | mask; earliest live deadline |
 | Windows (current, next) | `receive_at`; Resolve retires | Resolve | mask; absolute µs |
+| `tx.receive_after` (field of the admitted TX, in Q of the queued one) | `transmit` at admission; cleared by `sleep`, `disable`, `deinit`, `set_rx_on_when_idle` before they settle, and by a fault; ends with the TX | Resolve at the TX terminal, which then writes the persistent RX channel, the requested idle RX and the idle policy of all three generations | mask |
 | SAR ADC entropy source | `hal.rng.sar_entropy`: `Node.init` on (only with RF not held) and off; `entropy_fill` on and off around one draw in D; `hal.rng.hold_rf` off | `entropy_fill` | mask: the on switch shares a masked section with the RF-held check; each word's read shares one with its checks (source on, RF not held, settle time passed); with `rng_sar_entropy`, `hal.adc` refuses the SAR ADC while the source is on |
 | RF holds (one per PHY user) | `hal.rng.hold_rf` first in every PHY bring-up function, `hal.rng.release_rf` after the paired close (proposal 10) | `sar_entropy(true)`, the SAR read check | mask: a hold is set in the same masked section that switches the SAR source off, before the user's first regi2c or PHY-blob access, and never gates a clock a PHY or `hal.adc` holds; the port's source check enforces the call sites |
 | Entropy arm, its start time | `entropy_fill` admits it and records the start at the ED command; Resolve services its terminal | `entropy_fill`'s per-read check | as `energy_scan` (base); one foreground context, with the association pause permitted to STOP an arm from an interrupt; the check reads the phase, the clock and EVENT_STATUS in the word's masked read section |
@@ -1134,6 +1402,7 @@ unchanged.
 | RX_DONE, version 2, ACK wanted | base (stale) | base (stale) | build, seal, check `E` against the budget, notify or withhold | as R | as R if the longest ACK ends before the launch tick minus the stage lead; else deliver unACKed. A legacy ACK, which the hardware sends with no build, is never cut: it still goes through A, and the far-stage A cell applies | as R | base (fault on the retiring arm) | base (stale) | base (stale) | match as enhanced ACK | base (stale) | base K rule |
 | TIMER0 overflow | base | base | base (response cutoff role) | base R cell | base cell of the underlying phase; the launch role is not armed before the launch stage | base (backoff role) | base | timed: MAC has started CCA→TX; await SFD as untimed (a skew-stopped launch's overflow was acknowledged by the timed-launch call and never reaches this row). Untimed: base | timed: MAC has started TX; await SFD as untimed (as C for a skew-stopped launch). Untimed: base | base | base | base K rule |
 | Busy CCA | base (stale) | base (stale) | base (stale) | base R cell | impossible (no CCA before launch) | base | base | timed: return, `channel_access_failure`, no backoff. Untimed: return, then base | impossible | base | base | base K rule |
+| TX terminal with `receive_after` (proposal 15) | impossible: a fault clears the flag before D | impossible without Q | impossible without Q | impossible without Q | `missed`: apply; keep a quiet ordinary arm on the TX channel, retire any other quiet arm and start idle RX, after the RX break hold if one runs or is owed; an owned frame and its ACK finish first. `failed` before the launch command: the owner is already retired; apply. `aborted`: no | `channel_access_failure` on an exhausted backoff: a frame that owns the arm and its ACK finish first; then apply. If a live reason 7 break ends that frame, apply, then the RX break hold, then idle RX. `aborted`: no | with Q: the ACK finishes; the late TX ends `missed`; apply, then idle RX. With an exhausted backoff: `channel_access_failure` after the ACK; apply, then idle RX. A reason 7 break in A starts no hold. `aborted`: no | busy CCA with no budget left, `failed`, or `missed` (skew stop, or a park without evidence): apply; idle RX after the producer is quiet. `aborted`: no | `sent`, `failed`, or `missed` as in C: apply; idle RX after the producer is quiet. `aborted`: no | `acked`: apply; no response window opens. `no_ack` after the last retry, or because a Close ended the wait: apply if the flag is still set. `aborted`, a Close or park while a settled no-ACK waits to retry: no | with Q: the entropy arm ends first; the late TX ends `missed`; apply. `aborted`: no | impossible: the break's terminal was published, and the flag applied, when K began; idle RX starts when K ends |
 | TX_ABORT 19, `TX_SECURITY_ERROR` | stale | stale | stale | stale | stale | stale | stale | `failed`, no retry; counter spent and reported, never returned; reason kept | as C | fault: the engine has no work after TX_DONE | stale | fault: base K rule for a foreign reason |
 | RX_ABORT 19, `ENHACK_SECURITY_ERROR` | stale | stale | co-latched with a completed ACK-eligible v2 RX_DONE: as A; otherwise fault | as R | as the underlying phase | as R | ACK not sent: deliver with `ack_sent` false, any counter already taken reported spent; engine off after retirement; no fault | base RX_ABORT fault | base RX_ABORT fault | base RX_ABORT fault | base RX_ABORT fault | fault |
 | Engine or DMA read-back mismatch | impossible (engine programmed only at a launch command or ACK build) | impossible | impossible | impossible | launch stage: `failed` before any command; return | impossible | withhold the ACK; deliver with `ack_sent` false; counter reported | untimed launch command: `failed`; return | as C | impossible | impossible | impossible |
@@ -1150,19 +1419,19 @@ unchanged.
 | Call | D | I | R | Rw | Q | B | A | C | T | W | M | K |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
 | `Radio.init` | base | base | base | Busy | Busy | base | base | base | base | base | base | base |
-| `Radio.deinit`, `disable` | base (Disable has already cancelled windows) | base; cancels windows | base; cancels windows | base R cell; cancels both windows | Close ends the queued TX `aborted`, then the underlying phase's cell in this row | base; cancels windows | base; cancels windows | base; cancels windows; a timed C before TX SFD evidence: TIMER0 stopped and the route disabled before the base STOP; `aborted`, counter spent (proposal 6, "Ending a timed launch") | as C | base; cancels windows | base; cancels windows | base; cancels windows |
+| `Radio.deinit`, `disable`; each clears `receive_after` first | base (Disable has already cancelled windows) | base; cancels windows | base; cancels windows | base R cell; cancels both windows | Close ends the queued TX `aborted`, then the underlying phase's cell in this row | base; cancels windows | base; cancels windows | base; cancels windows; a timed C before TX SFD evidence: TIMER0 stopped and the route disabled before the base STOP; `aborted`, counter spent (proposal 6, "Ending a timed launch") | as C | base; cancels windows | base; cancels windows | base; cancels windows |
 | `enable` | base | base | base | base R cell | base cell of the underlying phase | base | base | base | base | base | base | base |
-| `sleep` | base | base; a window whose start has not been reached is kept, one already recorded as due included | base; kept | base R cell: ends a window whose start is reached, a next one that Q held closed included, and keeps every other; the continuation opens a kept one that is already due again | ends the queued TX `aborted`, then the underlying phase's cell in this row | base; kept | base; kept | base; kept; a timed C before TX SFD evidence: TIMER0 stopped and the route disabled before the base STOP; `aborted`, counter spent | as C | base; kept | base; kept | base; kept |
+| `sleep`; clears `receive_after` first, unless it is the association pause's (proposal 15) | base | base; a window whose start has not been reached is kept, one already recorded as due included | base; kept | base R cell: ends a window whose start is reached, a next one that Q held closed included, and keeps every other; the continuation opens a kept one that is already due again | ends the queued TX `aborted`, then the underlying phase's cell in this row | base; kept | base; kept | base; kept; a timed C before TX SFD evidence: TIMER0 stopped and the route disabled before the base STOP; `aborted`, counter spent | as C | base; kept | base; kept | base; kept |
 | `receive` | base | base | base | base R cell: the live request takes precedence, so a quiet window arm retunes to the request's channel (R) and a window frame that owns the radio finishes first; the window stays due and resumes for what remains after the request ends | Busy | base | base | base | base | base | base | base |
 | `receive_at` | InvalidState | record | record | record the successor | record; the window stays closed until the timed TX ends | record | record | record | record | record | record | run after masked recovery |
-| `transmit`, untimed | base | base | base | base R cell; the window yields and stays due. With the idle RX policy true, the TX ends in idle RX; else the window resumes for what remains | Busy | base | base | base | base | base | base | base |
-| `transmit`, timed | InvalidState | Q, or the launch stage if within the stage lead; a suspended idle RX policy stays suspended in Q | Q; keeps receiving | Q; the open window keeps listening until the launch stage or its own end. After the TX as untimed | Busy | Busy | Q; the ACK finishes first | Busy | Busy | Busy | Busy | run after masked recovery |
-| `energy_scan`, `cca` | base | base | base | base R cell; the window yields and resumes for what remains after the measurement | Busy | base | base | base | base | base | base | base |
+| `transmit`, untimed, with or without `receive_after` | base | base | base | base R cell; the window yields and stays due. With the idle RX policy true, which `receive_after` makes it, the TX ends in idle RX; else the window resumes for what remains | Busy | base | base | base | base | base | base | base |
+| `transmit`, timed, with or without `receive_after` | InvalidState | Q, or the launch stage if within the stage lead; a suspended idle RX policy stays suspended in Q | Q; keeps receiving | Q; the open window keeps listening until the launch stage or its own end. After the TX as untimed | Busy | Busy | Q; the ACK finishes first | Busy | Busy | Busy | Busy | run after masked recovery |
+| `energy_scan` (up to 65,535,000 µs, proposal 16), `cca` | base | base | base | base R cell; the window yields and resumes for what remains after the measurement | Busy | base | base | base | base | base | base | base |
 | `rssi` | base | base | base | base R cell | base cell of the underlying phase | base | base | base | base | base | base | base |
 | `entropy_fill` (port; the `.entropy` hook) | SAR read if `Node.init` has switched the source on; else with RF not held and the SAR ADC free, SAR on for this draw; else take the RF lease as Enable does, run the arm, release as Disable does | run the arm, then I | quiet: run the arm, then R resumes; owned frame: wait | as R: quiet: run the arm, then the window resumes for what remains; a window frame that owns the radio: wait | the underlying phase's cell, the arm admitted only if its terminal comes before the launch tick minus the stage lead; else wait for the launch to finish | wait | wait | wait | wait | wait | wait | wait for K to retire |
 | observation group, `Radio.ieee802154_radio`, `fault_pending`, `poll`, `set_notify` | base | base | base | base R cell | base cell of the underlying phase | base | base | base | base | base | base | base |
-| settings setters except `set_rx_on_when_idle(false)`; `set_accept_unaddressed` as `set_pan_coordinator` | base | base | base | base R cell; `set_rx_on_when_idle(true)` makes idle RX win, so a quiet window arm retunes to the idle channel (R), and the window resumes for what remains if idle RX is later turned off; while a window frame owns the radio it applies after that frame | the underlying phase's cell in this row, so idle RX also wins over the window that Q keeps open | base | base; an ACK sent from a window arm is not idle RX, so `set_rx_on_when_idle(true)` still applies after it | base | base | base | base | base |
-| `set_rx_on_when_idle(false)` | base | base | base | the window stays open to its end | closes idle RX, keeps the queued TX | base | base | base | base | base | base | base |
+| settings setters except `set_rx_on_when_idle(false)`, of which `set_rx_on_when_idle(true)` clears `receive_after` first, so that idle RX after the TX is on the persistent RX channel; `set_accept_unaddressed` as `set_pan_coordinator` | base | base | base | base R cell; `set_rx_on_when_idle(true)` makes idle RX win, so a quiet window arm retunes to the idle channel (R), and the window resumes for what remains if idle RX is later turned off; while a window frame owns the radio it applies after that frame | the underlying phase's cell in this row, so idle RX also wins over the window that Q keeps open | base | base; an ACK sent from a window arm is not idle RX, so `set_rx_on_when_idle(true)` still applies after it | base | base | base | base | base |
+| `set_rx_on_when_idle(false)`; clears `receive_after` first, also with the policy already false | base | base | base | the window stays open to its end | closes idle RX, keeps the queued TX | base | base | base | base | base | base | base |
 | source-match calls | base | base | base | base R cell | base cell of the underlying phase | base | base | base | base | base | base | base |
 | key, CSL and probing setters, `clock_accuracy`, `tx_at_lateness_us` | run | run | run | run | run; the launch stage uses the slot as it is then | run | run; the ACK in progress keeps its key | run; the attempt in progress keeps its key | as C | as C | run | run after masked recovery |
 | `set_alternate_short_address`, `set_deliver_bad_fcs` (null) | Unsupported | Unsupported | Unsupported | Unsupported | Unsupported | Unsupported | Unsupported | Unsupported | Unsupported | Unsupported | Unsupported | Unsupported |
@@ -1234,6 +1503,8 @@ cost table that `portable_launch_costs.zig` keeps for each chip.
 | Stage lead | masked service latency 64 + stage work 180 + preparation lead 64 + `M` 8: 316 µs for every frame | service latency: the post-ACK ISR entry allowance (`ack_stop_irq_entry_budget_us`, esp-ieee802154.md table 5), applied to the comparator's level on the same slot 29. The other terms carry their own margin. Proposal 6 lists what the lead does not cover, a pass that retires an RX arm just before the far stage among it. An overrun is never early: the `now1` check ends the TX `missed`, nothing sent, the counter returned. The nRF driver has the same kind of lead, `timed_launch_lead_us`. OpenThread hands a CSL frame over `kCslRequestAhead`, 2 ms, before its target (`csl_tx_scheduler.cpp`), well beyond lead plus offset | far stage; the retired owner stops receiving this long before the tick |
 | Window service guard | 164 µs: masked service latency 64 + 100 from the interrupt's entry to RX_START | margin rule on 89.4 µs (C6 at 80 MHz; H2 86.0): the service, the MAC configuration, and the steps between them and up to the RX_START write, which the stage work row does not contain. No owner is retired: a window opens only where the continuation would choose I. GAP-ramp measures the window's first listening time | window start: the radio deadline is set to window start − RX ramp − this guard, the open lead of 310 µs. The window listens at its start if the service keeps the guard; a later service shortens the start of the window, which OpenThread's CSL widening covers (proposal 7). One case has an owner to retire: a successor on another channel than the open window retires that window's quiet arm first and so opens up to about 80 µs later (proposal 7, "Handover"; table 3). The stage lead does not grow with the guard: it has its own terms for the same steps, and a window that falls due while a timed TX is queued stays closed |
 | Window close latency | 128 µs: from the window's end to the close's guard sample | masked service latency 64 µs, plus the steps from the interrupt's entry to the guard: at most 57.6 µs (C6) and 53.7 µs (H2), with the margin 63.4 µs. Pair images at 160 MHz need less, their counter folding included | the latest SFD after the end that can still be received (proposal 7) |
+| TX terminal to idle RX with `receive_after` | 303 µs after the end of the frame or of its ACK: service latency 64 + terminal service 93 + RX ramp 146. After `no_ack`, 1,617 µs after the end of the frame: service latency 64 to the TX_DONE sample, the peer watchdog's 1,184 from there (the wait of 864 and the base guard of 320), service latency 64, terminal service 159 with the STOP and its settlement in it, RX ramp 146. With the 4,512 µs wait for an enhanced ACK it is 5,265 µs. RX is up sooner if the MAC reports its timeout before the watchdog. After a launch that is refused at once, 555 µs after the call: the stage lead 316, then 93 + 146 | service latency as in the stage lead; the ramp is "Ramp and rearm" (esp-ieee802154.md table 5). The terminal service runs from the interrupt's entry to RX_START. The margin rule applies to the slowest reading at the slowest qualified clock of each chip, on the C6: 84.3 µs for `sent` and 144.2 µs for `no_ack` at the watchdog, of which the RAM writes of proposal 15 are 1.5 µs. The bounds for an ACK and for a refusal use the reading for `sent`; GAP-rxafter has none for them | proposal 15, "When it listens". The stale-arm test also runs in the services behind stage work, window service guard, window close latency and untimed command delay: those rows are read again with it, and keep the margin rule as they stand |
+| Longest energy scan | 65,535,000 µs with the opt-in, 65,535 µs without; its watchdog is the RX ramp + the duration in whole symbols + the base guard. 1,048,560 µs with the opt-in if GAP-rxafter shows that a longer scan ends early | OpenThread `radio.h`, `otPlatRadioEnergyScan` (a `uint16_t` of milliseconds); the 24-bit field of 16 µs symbols (esp-ieee802154.md table 5) | proposal 16 |
 | RX ramp | 146 µs, provisional | vendor `IEEE802154_RX_RAMPUP_TIME_US` (ESP-IDF v6.1.1 `esp_ieee802154_dev.h`, used by `ieee802154_receive_at` to start the TIMER1 route that early); GAP-ramp | window start |
 | SFD and END service error; timed-TX SFD error | a driver timestamp is late by at most `d_rx` + the 64 µs service allowance; a timed SFD at the antenna is early by at most `d_rx`, and late by the launch lateness plus the offset's error of about 4 µs | without any assumption about the latches: a timed SFD is at most 96 µs (direct) and 194 µs (CCA→TX) early, because the SHR, and the CCA before it, follow the overflow. The chained limit is wider only because the ramps around the CCA are not known, but it is the one without an assumption, so 194 µs is what the uncertainty has to cover | CSL uncertainty |
 | CSL uncertainty | `uncertainty_10us` is 50 (±500 µs). A later reduction covers the limits of the row above without an assumption and at least the 64 µs allowance for the driver timestamp, so it is never below `ceil((194 + max(s, 64)) / 10) + 1` = 27 (±270 µs), with `s` the largest time from latch to timestamp that GAP-csl measures in µs. The last unit is for the peer's correction and the drift between anchors | a measured maximum of `s` holds for the masks the run had and can only raise the value, never lower it. 50 also covers a masked section longer than the allowance. It is not a claim that the error is that large. The launch lateness is not in it: the adapter adds `tx_at_lateness_us` | `clock_accuracy` |
@@ -1260,6 +1531,9 @@ request that has a source address is always sent to that address, as OpenThread'
 | IEEE 802.15.4-2015 §9.3 | The engine (levels 5–7) and the CPU seal (levels 1–3) produce the Annex C vectors | known-answer tests on both paths; GAP-mic on air for every level |
 | OpenThread `radio.h`, `mTxDelay`; Thread 1.4 §3.2.6.3.4 (quoted in `csl_tx_scheduler.cpp`) | `tx_at_us` is the end of the SFD; the launch is never early and late by at most `S` + 1 µs, which `tx_at_lateness_us` returns as `timed_launch_skew_us + 1`, a departure from the Thread SHALL that the CSL transmitter start the preamble at T_pa, accepted and covered in the reported CSL uncertainty as a conservative choice ([ieee802154-enhanced.md](ieee802154-enhanced.md) decision 6); the launch offset's error and the RX latch delay in it are reported in `uncertainty_10us`; a launch the skew check finds later than `S` is stopped and ends `missed`, `failed` if its STOP came after the SFD, or `channel_access_failure` on a busy CCA, never `sent` or `acked`; `missed` only when nothing went on air (GAP-rampstop) | launch in the past, less than `M` ahead, on the wrap, just inside the stage lead, and a skew-check failure with the TIMER0 latch clear and set, the latter with and without SFD evidence after the STOP; `tx_at_lateness_us` equal to `timed_launch_skew_us + 1` with the enhanced option and null without it; both timing capabilities false, the four slots null and `tx_at_us` `Unsupported` below the qualified CPU clock, with an unreadable clock source, in another build mode, in an image with the first-fault record, and in a coexistence image, at every clock until GAP-launch has passed there and below 160 MHz after that, and the OpenThread adapter's `init` refusing that radio; the costed executor of the test plan: an undisturbed launch at every sub-microsecond phase is armed on both chips, one just past `S` is stopped, and every armed one is within the declared bound |
 | OpenThread `radio.h`, `otPlatRadioReceiveAt` | a frame whose SFD ends before the window ends is received in full, and one shortly after it may be (proposal 7); a successor on another channel can end the open window up to the open lead before its own start, within the 500 µs that `receive_at` allows; a window never delays, refuses or retunes another operation; it yields to TX, scan, CCA, the entropy arm, a live receive request, idle RX and the post-poll response window, and resumes for what remains after them; a window that would open while a timed TX is queued stays closed until that TX ends, and an open one listens until the launch stage | windows against every phase in the reference model, including a window that falls due under each operation it yields to, and a successor falling due while Q is set; a successor on another channel whose start is less, and more, than the open lead after the open window's end |
+| `IEEE802154_Radio.zig`, `TxRequest.receive_after`; ieee802154-enhanced.md "No deaf gap" | every terminal except `aborted` and a fault's leaves idle RX on, on the TX channel, before `tx_done` can be polled; `sleep`, `disable` and `set_rx_on_when_idle` before the terminal supersede it, whatever policy was committed | every TX status × idle policy × an explicit request, idle RX or window on another channel × a superseding call before and after the terminal; Q `missed` with each kind of arm, quiet and with an owned frame, a quiet response arm on the TX channel being retired; an exhausted backoff behind an owned frame that a live reason 7 break ends, with the idle policy off: `channel_access_failure`, no RX_START before the hold's compare, then idle RX on the TX channel, and with the flag superseded I and no hold; Q `missed` while a hold runs; a reason 7 break in A before the terminal, with no hold; a pending ACK with the flag and with it superseded; a setter whose handoff settles the terminal keeps the policy true; Sleep in W leaves the policy as it was; a retry applies nothing; a full event queue; park and pause |
+| OpenThread `radio.h`, state diagram: Transmit ends in Receive | the adapter makes no `receive` call after a TX | the adapter over the driver's table (proposal 16) |
+| OpenThread `radio.h`, `otPlatRadioEnergyScan` | one scan of up to 65,535 ms gives one peak | 1 µs, 65,535 µs, 65,536 µs, 65,535,000 µs admitted with the opt-in and one more refused; without it the limit stays 65,535 µs; the field and the watchdog at the longest; reason 26 at the start and late in a long scan: one Aborted terminal and no ED_DONE. The MAC's side, beyond 65,535 symbols, is GAP-rxafter's |
 | IEEE 802.15.4-2015 §9.2.2 (nonce uniqueness) | a returned counter is never sent twice | take, raise, key replacement and return in every order |
 | FIPS 180-4 | the streaming SHA-256 equals `std.crypto` for every length around block boundaries, with the hook succeeding and failing | hardware test; host test of the fallback |
 | SEC 1, NIST P-256 | the hardware multiply and the replacements give the same points as Mbed TLS software | hardware test with fixed scalars, the least and the greatest scalars, points with a small x, the generator, products of products, and an off-curve point |
@@ -1300,6 +1574,8 @@ rule counts for it on the steps before the first sample, which that run prints a
 | Host unit | the timed launch on an executor whose time advances. Each step of the call costs its measured cycles in full at the chip's qualified clock: the route, both clock reads and each timer arm, whose fences and read-backs take far longer than their register writes (on the H2, 102 cycles for TIMER1, 121 for TIMER0 and 372 for the `now2` read). A clock read returns the time of its last latch, and the far-stage steps cost table 5's stage work. No step is free and no test sets the span directly. Per chip: an undisturbed call at each of the sixteen clock phases is armed; a stall before the start write, and one after it, is stopped once it passes `S`; a far stage served after the whole latency allowance still finds the tick at least `M` ahead. A second table checks the constants themselves by table 5's margin rule: the summed costs against `S`, `M`, the stage work, the preparation lead against the cost of each seal, the stage lead, the window service guard, the close latency, the open lead against `receive_at_handover_us`, and the watchdog's launch reserve | that the budgets hold for the code's own cost. Free clock reads hid a check that no real launch could pass |
 | Host unit | the launch tick and `tx_csl_reference` from their separate constants, for each chip and mode; an untimed CSL command whose clock poll takes one read's time, at each phase, issued on the first pass, for every security level at the shortest and the longest frame; one issued on the second pass with the longest frame, whose TX_DONE comes before the watchdog | the two references stay apart; the watchdog outlasts the wait |
 | Host unit | the capabilities and the vtable at each CPU clock the HAL accepts, with a source that cannot be read, in another build mode, in an image with the first-fault record, and in a coexistence image, the last two with and without `esp_ieee802154_launch_bench`, below 160 MHz too; the C6 read-back at 80, 120 and 160 MHz; a timed `transmit` and `receive_at` there; the OpenThread adapter's `init` against that vtable | no timed operation outside the qualified clock and build, or in an image whose budgets are not shown to hold |
+| Host unit | proposal 15's rules in the reference model, compared with the reducer over the matrix of table 6's `receive_after` row, on both chips and with K. The model keeps the flag with the TX and has one rule for its application, one for its loss and one for the choice of RX after it. It checks the armed channel and intent after every settlement, not only at `poll`. The model has no RX break hold, so the hold cases of that row are reducer tests, `coex/rx_break_hold_receive_after` | the flag's whole life, and no deaf gap |
+| Host unit | the adapter's requirements: declared, translated and behaved (proposal 16) | the driver cannot stop meeting the adapter unnoticed |
 | Host unit | the receiver-side rule of GAP-launch on synthetic intervals of every width up to a symbol: a correct launch, at each lateness from 0 to the bound, each offset error from 0 to 3.9 µs and each place of the SFD in its interval, passes; an interval wholly before 0, or wholly past the bound plus 3.9 µs, fails; one wider than a symbol is unmeasured; a mode whose median is shifted out of 0 to the bound fails though each of its launches passes. The launch-command rule the same way, without the offset error: a launch at `S` whose interval crosses the bound passes. An anchor past its bound repeats the batch, up to the limit | no correct launch fails for its interval's width, and a wrong offset fails the mode |
 | Host unit | the port's source check: every `register_chipv7_phy` and `phy_wakeup_init` call after a `hold_rf`, every `phy_close_rf` before a `release_rf`, and a fixture function without the hold that it rejects | the RF holds on every PHY path |
 | Host unit | the shared key, counter-return, seal-history and probing code under both drivers' tests | one counter rule on both chips |
@@ -1307,6 +1583,7 @@ rule counts for it on the steps before the first sample, which that run prints a
 | Hardware self-test | SHA-256 and P-256 against `std.crypto`; AES-CCM* against Annex C; the SAR entropy source on and off | the accelerators |
 | Hardware self-test | GAP-rng: the RNG in D with no source, with the SAR source, in the entropy arm, in R, and in portable Sleep (phase I), on both chips, and on the C6 with Wi-Fi and with BLE holding RF | which states have a running source (proposal 10) |
 | Hardware self-test | GAP-enhack, GAP-launch, GAP-rampstop, GAP-mic, GAP-mask, GAP-csl, GAP-ramp, GAP-filter, GAP-erase, measured against a peer with hardware SFD capture | table 5 |
+| Hardware self-test | GAP-rxafter, between the ESP and an nRF52840 peer, on the C6 and the H2 | RX after each terminal, on air and in time; scans above 65,535 symbols, and scans beside Wi-Fi |
 | Build | FTD and MTD for C6 and H2; `image_compare.sh` per step | size, opt-in |
 | Hardware | the openthread.md list | #50's acceptance |
 
@@ -1351,8 +1628,12 @@ Each is one PR, after this design's review.
    ieee802154-enhanced.md's consumer table lists; it changes the nRF52840 images built with
    `ieee802154_enhanced`, whose host tests and hardware runs are repeated. Gate: `image_compare.sh`
    unchanged for every image without an 802.15.4 driver.
-4. **Examples and hardware run**, GAP-rng among them, and the flash threshold option if David
-   accepts it.
+4. **RX after a transmission, the adapter's requirements, examples and hardware run**: proposals 15
+   and 16 come first, since `Node.init` refuses the radio without them; then the examples and the
+   hardware run, GAP-rng and GAP-rxafter among them, and the flash threshold option if David accepts
+   it. Gate for proposals 15 and 16: `image_compare.sh` unchanged for every image without the
+   opt-in, the one that links the moved call table included. The clock read-site table of
+   esp-ieee802154.md is updated to the lines that move.
 5. **Retire the legacy secured-ACK path**, after step 4 has shown secured enhanced ACKs from the
    portable driver on air (GAP-mic): `arm_enhanced_ack` and the `enhanced_ack` branch of the
    legacy event service, its option, and the secured-ACK cases of `selftest_ieee802154_sec`. The
@@ -1391,7 +1672,9 @@ Versions read: ESP-IDF v6.1.1, OpenThread v2026.12.0, Mbed TLS 3.6.8, ESPHome 20
   be shared); `drivers/src/ieee802154/ack.zig` and `ccm.zig` (ACK build, CSL phase,
   nonce); the portable driver on main and #169's coexistence adapter; `hal/nvs.zig` (considered
   for settings, proposal 11); `examples/nordic/nrf5x/src/openthread_cli.zig` (the node wiring this
-  example copies); `hal/radio/ble/smp_hardware.zig` (another user of the AES and ECC blocks).
+  example copies); `port/nordic/nrf5x/src/hal/radio/ieee802154.zig:finish_tx` (`receive_after`: one
+  application at the terminal, reused. Differs: the ESP policy lives in three settings generations, and
+  the association pause owns a Sleep); `hal/radio/ble/smp_hardware.zig` (another user of the AES and ECC blocks).
 
 ## Shared patterns
 
@@ -1606,6 +1889,41 @@ others:
   transmit targets come from the timestamps of received frames, which the receiver-side check covers.
   The absolute time matters to a CSL receiver's phase, to time synchronization and to a caller with
   another clock, and for those the uncertainty covers it.
+- GAP-rxafter: a peer transmits as soon as the standard lets it after the DUT's frame, or after its
+  ACK. Where the peer first has to send an ACK or a carrier of its own, it transmits as soon as its
+  driver can launch again. After an unanswered frame and after a launch that was refused at once it
+  transmits when table 5's bound for the case ends, since the standard sets no time there, and a
+  receiver that is up a preamble later misses the frame. After an unanswered frame that bound contains
+  the whole peer watchdog, whether the MAC reports its timeout before it or not. The idle policy is
+  off and the persistent RX channel is another one before each TX, and the
+  DUT makes no radio call but `poll` until the peer has finished. The DUT must receive the frame and
+  ACK it. The case runs for `sent`, `acked`, `no_ack`, a busy channel (the peer's own carrier) and
+  `missed`, timed and untimed. A control without `receive_after` must miss the same frame. A second
+  control calls `set_rx_on_when_idle(false)` during the TX and must be silent after it.
+  `selftest_ieee802154_timed_rxafter` runs these cases and the scans below against the peer image
+  of GAP-launch. The measuring image also reads the terminal's service up to RX_START with the flag
+  and with idle RX already on, and table 5's services with the wider stale-arm test.
+
+  For proposal 16 it runs scans of 65,535 symbols and of 2 s, which is above that, on both chips.
+  `selftest_ieee802154_timed_scan` runs the longest scan. Each length runs with a single burst from the
+  peer early in the scan and with a single burst late in it, and the two shorter ones also with a burst
+  past the middle. In a scan of more than 65,535 symbols the later bursts come after 1,048,560 µs, when
+  a MAC that truncates the field to 16 bits or stops at their maximum has already ended. The peer's log
+  gives the burst's place. The peak must show each burst, and a control scan without a burst must not.
+  The driver must serve the scan's end no earlier than the programmed duration after the start, and no
+  later than the RX ramp and the interrupt's entry after that. The caller's poll returns later by the
+  terminal's own service, which starts RX again.
+  A scan that ends early shows that the MAC does not honour more than 16 bits: the driver's limit
+  becomes 65,535 symbols (1,048,560 µs), a longer request keeps returning InvalidArgument, and the
+  checks run again at that limit. A missing burst does not show that. The self-test therefore reads the
+  MAC's level register during the scan, which the driver reads only at its end. If the register follows
+  the scan, it tells a burst that the MAC did not measure from one that it measured and did not keep.
+
+  On the C6 with a connected Wi-Fi station and traffic, `selftest_ieee802154_timed_rxafter_wifi`
+  repeats scans shorter and longer than the Wi-Fi slot, and logs for each the terminal, the abort reason and the time from the start. A reason 26
+  (ED_COEX_REJECT) or 24 (ED_ABORT) later than the start shows that a running scan can be ended. If
+  there is none, a burst sent during a Wi-Fi slot shows whether the peak covers that time. A scan that
+  ends as `energy_scan_done` without that burst is a limit to document, not a failure of the run.
 - GAP-mic: CPU MIC time for levels 1–3 at the launch command, and every security level on air
   against a peer that verifies it.
 - GAP-mask: the foreground masked sections this design adds, against the qualified mask length.

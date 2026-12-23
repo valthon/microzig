@@ -355,7 +355,10 @@ pub const VTable = struct {
     /// Untimed TX returns Busy during an immediate ACK, and a driver can return
     /// it while a frame is being received. Poll and retry after it finishes. A
     /// peer's retries can follow each other, so allow for more than one frame.
-    /// When the receive_after request applies, restart RX before publication.
+    /// When the receive_after request applies, turn idle RX on before
+    /// publication and restart RX from the interrupt that ends the TX. If no
+    /// RX can start then, restart it at the poll that frees an RX slot, or when
+    /// coexistence lets the radio listen. The caller needs no further call.
     /// The TX channel applies to its attempts and ACK wait. Continuing RX uses
     /// the channel selected by `receive` when the driver owns the ACK wait.
     /// With `ack_timeout` false, complete an on-air TX with `.sent` even if

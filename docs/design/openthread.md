@@ -187,7 +187,8 @@ hears is delivered. `Enable` applies `Sleep` too, since a radio's idle policy st
 **After a transmit.** A transmit ends in `receive`, as `radio.h` draws it, even when it began from
 `sleep`: after a beacon request OpenThread listens for beacons without another call. The radio itself
 makes that change. Every request sets `receive_after` (step 1's interface), so the interrupt that ends
-the transmission starts RX on the frame's channel, and a beacon that arrives before `process` runs is
+the transmission starts RX on the frame's channel, unless no RX could start then
+([ieee802154-enhanced.md](ieee802154-enhanced.md#invariants), "No deaf gap"), and a beacon that arrives before `process` runs is
 queued behind `tx_done`. Doing it from `process` would lose that beacon. For any frame but a beacon
 request, OpenThread calls `Sleep` or `Receive`, or starts its next operation, inside `TxDone`. So the
 adapter ignores `mRxChannelAfterTxDone`, as `radio.h` allows. The cost is that after a frame sent off

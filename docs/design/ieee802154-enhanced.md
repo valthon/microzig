@@ -278,7 +278,8 @@ The caller keeps the TX request's bytes unchanged throughout `transmit()`.
 **`receive_after_transmit`.** A request with `receive_after` ends, with any status but a cancellation
 or a fault, as if `receive(channel)` and `set_rx_on_when_idle(true)` had run at that instant. The
 driver does it in the interrupt that ends the transmission, so a reply to a broadcast, such as a
-beacon, is heard however late the consumer polls. `sleep`, `disable` or a `set_rx_on_when_idle` after
+beacon, is heard however late the consumer polls, within the limits of
+[No deaf gap](#invariants). `sleep`, `disable` or a `set_rx_on_when_idle` after
 submission wins over it. Without the capability, `transmit` returns `Unsupported`.
 
 **`receive_timing`.** `receive_at` registers a window and returns. The driver listens on `channel`
@@ -336,8 +337,10 @@ counter still equals the taken counter plus one. The nRF takes its TX counter at
   `tx_at_lateness_us` after it; otherwise the TX ends `missed` or `failed`. The SFD follows the launch
   by a measured time whose error is in `uncertainty_10us`. On the nRF52840 the bound is zero: the
   launch is on its tick or does not happen.
-- **No deaf gap.** After `receive_after`, RX restarts from the interrupt that ends the transmission,
-  never from a foreground call.
+- **No deaf gap.** After `receive_after`, idle RX is on before `tx_done` can be polled, and RX
+  restarts from the interrupt that ends the transmission. Two things can delay it, as they delay any
+  RX: a driver that listens only with a free RX slot starts at the `poll` that frees one, and a driver
+  that shares the radio starts when coexistence lets it. The caller never has to ask for RX again.
 - **Window is lowest.** A receive window never delays, refuses or retunes another operation.
   A frame that already owns the RX arm and its immediate ACK retire under the normal rules for
   that owner. Timed TX applies its launch-specific close rule.
