@@ -45,6 +45,14 @@ pub const Etm = struct {
     }
 };
 
+/// TIMER0's running count. ESP-IDF v6.1.1 soc/esp32{c6,h2}/register/soc/ieee802154_struct.h
+/// places `timer0_value` in the word after `timer0_threshold`. The H2 chip patch does not
+/// describe it, and only the timed-launch bench reads it, so it is addressed from here.
+pub inline fn timer0_count() u32 {
+    const count: *volatile u32 = @ptrFromInt(@intFromPtr(&registers.TIME0_THRESHOLD) + 4);
+    return count.*;
+}
+
 pub const sensitivity_dbm: i8 = @import("portable_rx_metrics.zig").sensitivity(is_h2);
 
 pub const NativeRf = rf_binding.Binding(is_h2, H2_Hardware, C6_Rf);
