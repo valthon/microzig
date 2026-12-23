@@ -48,9 +48,12 @@ const retained_close_us = phy.sfd_to_frame_end_us(Interface.max_psdu_len) + phy.
 // IEEE 802.15.4 PPDU adds a four-octet preamble and one SFD octet
 // before PHR/PSDU. Include the RX END pipeline and bounded ramp-down.
 const settings_history_us = 5 * 2 * phy.symbol_us + retained_close_us;
-// Setup headroom from the CC1 interrupt to the CC0 launch. The self-test
-// reports the observed setup time so this provisional budget can be checked.
-const timed_launch_lead_us = 200;
+// Setup headroom from the CC1 interrupt to the CC0 launch. The longest setup
+// waits for a masked foreground call, then closes a reception whose frame ended
+// meanwhile and delivers it. An instruction-level model of a ReleaseSmall image
+// estimates 405 µs. The self-test reports the setup time of a launch without a
+// reception.
+const timed_launch_lead_us = 450;
 // Ask for a normal coexistence slot close enough to cover commitment,
 // without holding the radio for the entire time a TX can be pending.
 const timed_grant_lead_us = 2_000;
@@ -17278,7 +17281,8 @@ test "enhanced coex: timed launch suppresses an owed ACK and leaves one already 
         microzig.Fixture.advance(launch);
         microzig.Fixture.raise(&radio.EVENTS_TXREADY);
         if (ack == .on_air) {
-            try timed_fixture_request(iface, iface.now_us() + 500, false);
+            try timed_fixture_request(iface, iface.now_us() + timed_launch_lead_us + 300, false);
+            try std.testing.expect(self.waiting_tx() != null);
             microzig.Fixture.advance(timer.CC[deadline_cc].raw);
             try std.testing.expect(service_test_timer());
             try std.testing.expect(iface.poll() == null);
@@ -18097,7 +18101,7 @@ test "enhanced driver: a timed launch withholds a secured ACK that cannot fit" {
         try iface.receive(25);
         microzig.Fixture.dispatch_ready_rx();
         const end_us = iface.now_us() + 100;
-        try timed_fixture_request(iface, end_us + if (fits) @as(u64, 3_000) else 1_500, false);
+        try timed_fixture_request(iface, end_us + timed_launch_lead_us + if (fits) @as(u64, 2_800) else 1_300, false);
         test_frame(&self, &secured_frame(1, 7, true));
         microzig.Fixture.raise(&radio.EVENTS_ADDRESS);
         const end = self.public_tick +% @as(u32, @truncate(end_us -% self.public_time));
@@ -18319,6 +18323,43 @@ test "enhanced coex: timed TX start survives a stop or an IRQ with TXREADY and D
         try std.testing.expectEqual(if (stop) Interface.TxStatus.aborted else .sent, (iface.poll() orelse return error.MissingEvent).tx_done.status);
         try std.testing.expectEqual(@as(usize, 1), microzig.fx.start_writes);
     }
+}
+
+/// The longest launch setup in an instruction-level model of a ReleaseSmall
+/// image: a masked foreground call holds off CC1, and the longest frame ends
+/// before the driver has closed its reception, so it is delivered as well.
+const timed_setup_hold_us = 60;
+const timed_setup_delivery_us = 345;
+
+fn spend_timed_delivery() void {
+    microzig.Fixture.advance(microzig.fx.tick +% timed_setup_delivery_us);
+}
+
+test "enhanced driver: a timed launch keeps its time while it delivers a frame that ends in its setup" {
+    if (!enhanced or coex_enabled) return error.SkipZigTest;
+    var self: Radio = undefined;
+    defer owner = null;
+    const iface = try timed_fixture_begin(&self);
+    try iface.receive(25);
+    microzig.Fixture.dispatch_ready_rx();
+    const sfd = iface.now_us() + 3_000;
+    try timed_fixture_request(iface, sfd, false);
+    const launch = self.public_tick +% @as(u32, @truncate(sfd - phy.timed_txen_to_sfd_us -% self.public_time));
+
+    test_frame(&self, &test_ack_request);
+    microzig.Fixture.raise(&radio.EVENTS_ADDRESS);
+    try std.testing.expect(timed_fixture_radio());
+    microzig.Fixture.advance(timer.CC[deadline_cc].raw +% timed_setup_hold_us);
+    microzig.Fixture.raise(&radio.EVENTS_END);
+    microzig.fx.on_disabled_read = spend_timed_delivery;
+    try std.testing.expect(service_test_timer());
+    try std.testing.expect(microzig.fx.on_disabled_read == null);
+
+    try std.testing.expect(!(iface.poll() orelse return error.MissingEvent).rx.ack_sent);
+    try std.testing.expectEqual(null, iface.poll());
+    try std.testing.expectEqual(Phase.tx, self.phase);
+    try std.testing.expect(ack_launch.enabled());
+    try std.testing.expectEqual(launch, timer.CC[ack_launch_cc].raw);
 }
 
 test "enhanced driver: a timed miss keeps the accepted receive channel" {
