@@ -1185,15 +1185,23 @@ fn judge_slowest(s: *Session, name: []const u8, slowest: AckBench.Slowest, allow
     s.judge(name, ack.within_limit(time, allowance_us * ticks_per_us, limit_us * ticks_per_us, slowest.count >= least), "samples={d} slowest={f} allowance_us={d} limit_us={d}", .{ slowest.count, microseconds(time), allowance_us, limit_us });
 }
 
+fn print_slowest(name: []const u8, slowest: AckBench.Slowest) void {
+    timed.print("RESULT {s} {s} samples={d} slowest={f}", .{ root.suite, name, slowest.count, raw_microseconds(slowest.time) });
+}
+
 /// A limit of the masked sections. An image that shares the radio has none: its
 /// line only gives the time.
 fn judge_mask(s: *Session, name: []const u8, slowest: AckBench.Slowest, least: u32, limit_us: i32) void {
     if (!shared) return judge_slowest(s, name, slowest, 0, least, limit_us);
-    timed.print("RESULT {s} {s} samples={d} slowest={f}", .{ root.suite, name, slowest.count, raw_microseconds(slowest.time) });
+    print_slowest(name, slowest);
 }
 
 fn judge_mask_cycles(s: *Session, name: []const u8, slowest: AckBench.SlowestCycles, least: u32, limit_us: i32) void {
     judge_mask(s, name, .{ .time = @intCast(in_ticks(slowest.time)), .count = slowest.count }, least, limit_us);
+}
+
+fn print_cycles(name: []const u8, slowest: AckBench.SlowestCycles) void {
+    print_slowest(name, .{ .time = @intCast(in_ticks(slowest.time)), .count = slowest.count });
 }
 
 fn judge_cycles(s: *Session, name: []const u8, slowest: AckBench.SlowestCycles, least: u32, limit_us: i32) void {
@@ -1454,7 +1462,7 @@ fn poll_quietly(s: *Session, at: Arrival) !bool {
 
 /// The engines' times come from their own sections. The entropy read waits for
 /// its spacing without the mask, and its time goes from its first check to the
-/// end of its second.
+/// end of its second. No limit applies to it.
 noinline fn foreground_sections(s: *Session) !void {
     const count = 20;
     const hal = bench.hal;
@@ -1483,7 +1491,7 @@ noinline fn foreground_sections(s: *Session) !void {
             Sar.read();
         }
     }
-    judge_cycles(s, "mask_entropy_sar", Sar.slowest, count, qualified_mask_us);
+    print_cycles("mask_entropy_sar", Sar.slowest);
 
     try s.radio.enable();
     try s.radio.set_rx_on_when_idle(true);
@@ -1499,7 +1507,7 @@ noinline fn foreground_sections(s: *Session) !void {
         };
         active = end == null;
     }
-    judge_cycles(s, "mask_entropy_arm", Arm.slowest, count, qualified_mask_us);
+    print_cycles("mask_entropy_arm", Arm.slowest);
     try settle(s, false);
 }
 

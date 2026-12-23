@@ -95,7 +95,9 @@ the same 64 µs post-ACK ISR entry allowance (`ack_stop_irq_entry_budget_us`) th
 reserves from a terminal to its service sample. `E` holds only while every masked section in the
 image stays within the mask lengths `bench_sfd_service_latency` qualifies (table 5 below). The
 launch command's own masked section is outside that condition, because the receiver is off in it
-(table 5, "Launch-command work"). `E` runs from END to the service sample, so it already contains the
+(table 5, "Launch-command work"). The masked section of an entropy read is an exception too: it has no
+limit, and a receiver can be armed only during a read that rejects its word (table 5, "Masked section
+of an entropy read"). `E` runs from END to the service sample, so it already contains the
 base budget's RX_DONE lag. It is a bound for the first sample of a masked service only; the END of a
 later sample is dated from the previous sample or recorded poll (proposal 17, "The age of the END").
 Before the notify, Resolve checks `age ≤ 192 µs − setup lead − guard`, where the age of the first
@@ -104,9 +106,9 @@ immediate-ACK budget with its RX_DONE lag term replaced by `E`, not subtracted a
 right-hand side is `B`. Past it, the notify is withheld, the frame is
 delivered with `ack_sent` false, and a counter already taken is still reported in
 `ack_security`. Resolve still verifies STOP for the unnotified producer using the ordinary STOP
-budget. The post-ACK STOP bound starts at an on-air ACK terminal. Whether the MAC sends a late
-notify's ACK late or drops it is not documented;
-GAP-enhack measures it, and the design does not rely on either.
+budget. The post-ACK STOP bound starts at an on-air ACK terminal. The ACK of a
+late notify may or may not reach the air. No manual says what the MAC does with one, and the design
+relies on neither answer (GAP-enhack, `late_ack_forced`).
 
 The engine's own refusal is reachable once it is on: RX_ABORT reason 19
 (`ENHACK_SECURITY_ERROR`, `ieee802154_common_ll.h`) means the ACK did not go out. The frame is
@@ -1411,7 +1413,9 @@ service. Two kinds of masked section can make it wait:
   at run time. An application that masks for longer can put an ACK on air late without any report,
   since no capture of the END exists to find it by. `hal.rng.random_u32` is not such a section: its
   masked sections are in flash, and with a cold cache one can take more than 32 µs. Beside a live receiver an
-  application takes its random words from `entropy_fill`, which draws them while no frame can arrive.
+  application takes its random words from `entropy_fill`, which draws them while no frame can arrive. The
+  masked section of such a draw is the exception: it has no limit, because no receiver is armed during a
+  read whose word counts (table 5).
 - *The driver's own.* An END that is latched after a service's last sample waits for the unmask and the
   next entry. The way there, the *tail*, holds a settlement, a flush or a copy, and is longer than
   32 µs. `E` does not cover it. The last look does.
@@ -2323,7 +2327,8 @@ cost table that `portable_launch_costs.zig` keeps for each chip.
 | Open tail and entry | 66 µs = `B` − `L` − 53.9 for a `poll` with nothing to deliver, which every ACK then follows in time; no limit for any other, whose ACK is withheld if it comes later | the ACK step of level 3 with the margin, above. The empty `poll`, by the emulation and with the margin: at most 59.3 µs (C6) and 56.4 µs (H2), with a window recorded | how many ACKs the driver withholds, not whether one is late. GAP-mask reads the tail |
 | Masked section of an interrupt, a `poll` or a call that launches no TX, first sample to unmask | 448 µs: 252 for its own work and 196 for what falls due in it | the first part is the timed launch section below, which GAP-launch qualifies beside an active partner. By the emulation, with the margin, the slowest is a change of the source match, 240.7 µs (C6) and 236.7 µs (H2) with no window recorded. The second part is a window that ends while the next one, on another channel, is due: at most 187.3 and 195.7 µs more. The whole is then 428.0 and 432.4 µs. The mask starts up to 10 µs before the first sample. Sums of the slowest separate readings, `.service` to `.decision` and last sample to unmask: `poll` 192.3 µs (H2) and 207.0 µs (C6) with the FCS under the mask, a call 179.9 and 208.9 µs, with the margin at most 229.8 µs. The two parts need not come from one section, so each sum is an upper bound of what was read, and the second sample of a `poll` that arms RX is not in it | the latency of every other interrupt of the image |
 | Any masked section that launches an untimed TX, first sample to unmask: a `transmit`, or an interrupt, a `poll` or another call that finds a backoff slot or a retry without CSMA/CA due. Also a `transmit` that arms its backoff | 672 µs: 432 to the clock sample that arms the watchdog, 148 for the steps after it, 64 for the preparation lead and 28 from the command to the unmask. A CSL frame: 746 µs, with the two passes of 64 + 5 µs of the untimed command delay | margin rule on the first and the last part of a `transmit` in whose section an open window ends and the next one, on another channel, is due: 358.9 µs (C6) and 359.4 µs (H2), with the margin 394.8 and 395.4 µs; 22.1 and 21.8 µs, with it 24.3 and 24.0 µs. The other two are the rows below. A slot or a retry does some of the first part after the command; its two parts come to at most 254.6 and 280.2 µs together, within the 460 µs of the two. All of it is an estimate from the emulation, which GAP-mask settles. For a frame of full length at security level 3, sealed by the CPU, with a CSL IE, the whole section with the wait for its command comes to at most 549.1 µs (C6, one pass) and 653.1 µs (H2, two passes) with the margin when `transmit` launches at once, to 385.3 and 520.9 µs at a slot, and to 369.3 and 476.2 µs for a retry. A `transmit` that arms its backoff takes at most 468.2 and 474.1 µs | the latency of every other interrupt of the image, and nothing else (proposal 17, "The time under the mask") |
-| Foreground masked sections this design adds: `hal.aes.crypt` per OpenThread block (clock, reset, key load, one block), `hal.sha` per block, an entropy read on either path (check, one word, check). With them the driver's sections that take no sample, except those that begin with neither a live receiver nor an ACK of ours (Enable, Deinit after Disable) | 32 µs each | the mask length that `bench_sfd_service_latency` qualifies; GAP-mask reads them, the HAL's two from inside the mask. The driver's own, by the emulation and with the margin, take at most 14.0 µs (C6) and 8.9 µs (H2) | `E` and the post-ACK entry allowance. A section that is longer needs that bench extended to it before `E` is relied on. The driver's tails need no such bound: the last look covers an open one, the row above on `T` limits one in A, and the rest hold neither an END nor a terminal of ours (proposal 17, "Which tails matter") |
+| Foreground masked sections this design adds: `hal.aes.crypt` per OpenThread block (clock, reset, key load, one block), `hal.sha` per block. With them the driver's sections that take no sample, except those that begin with neither a live receiver nor an ACK of ours (Enable, Deinit after Disable) | 32 µs each | the mask length that `bench_sfd_service_latency` qualifies; GAP-mask reads them, the HAL's two from inside the mask: with the margin a block of AES takes 7.4 µs (C6) and 11.0 µs (H2), a block of SHA 9.7 and 14.6 µs. The driver's own, by the emulation and with the margin, take at most 14.0 µs (C6) and 8.9 µs (H2) | `E` and the post-ACK entry allowance. A section that is longer needs that bench extended to it before `E` is relied on. The driver's tails need no such bound: the last look covers an open one, the row above on `T` limits one in A, and the rest hold neither an END nor a terminal of ours (proposal 17, "Which tails matter") |
+| Masked section of an entropy read on either path (check, one word, check) | no limit. The whole read, of which the section is a part, takes at most 102.4 µs (C6) and 211.8 µs (H2) from the SAR source, 96.1 and 177.2 µs from the arm | measured with the flash cache empty; GAP-mask reads the section alone | the length of the mask, without a limit. No receiver is armed during a read whose word counts: the SAR source runs only with RF not held, and the arm is an energy detection. If the arm ends before the masked read, the interrupt can arm RX again. The read then rejects the word, so a receiver can be armed during a rejected read, whose section is shorter than an accepted one. A queued launch does not wait for an entropy read either, because the arm is admitted only if it ends before the stage (table 4). It delays the other interrupts of the image |
 | Launch-command work in Resolve: counter, CSL IE, engine setup and read-back, DMA copy and read-back; levels 1–3 CPU MIC over the frame; for a CSL launch, the masked wait for `T` | untimed: the untimed command delay below, up to 286 µs with a second pass. Timed: the stage lead without its service latency, up to 252 µs | the rows below; GAP-launch, GAP-mic | the length of the mask. No receiver is armed from the retirement to the command, so no received frame waits for service and `E` does not depend on this section. `bench_sfd_service_latency` need not cover it. The section delays every other interrupt of the image: a pair image's run shows whether the partner bears it (GAP-launch). `transmit_security` is cleared if a budget is exceeded, after step 3 for GAP-launch and after step 4 for GAP-mic |
 | Preparation lead | 64 µs for every frame | margin rule on the longest frame with a CSL IE at every security level. The CPU seal of levels 1–3 is slowest: 44.2 µs (C6 at 80 MHz) and 52.9 µs (H2), with the margin 58.2 µs. The MAC engine's levels take at most 22.4 µs. The rule alone would allow 60 µs; the 4 µs above it cost only that much masked wait or listening time for each launch | proposal 5; stage lead; untimed command delay |
 | Untimed command delay | 286 µs from the clock sample that arms the watchdog to the command: 148 for the steps before the first pass's sample, and two passes of 64 + 5 µs, the preparation lead and the command tolerance | margin rule on the steps, 129 µs at most, on the H2, a reading that also has the end of the retirement in it, so an upper bound. They are the event flush, the timer and the MAC configuration, all from RAM and after a retirement (proposal 5, "Watchdog"), so neither a pair image's cache misses nor its break recovery count here | the launch reserve of table 7; the backoff (proposal 5) |
@@ -2350,7 +2355,7 @@ cost table that `portable_launch_costs.zig` keeps for each chip.
 | RNG word spacing | `hal.rng`'s spacing, unchanged: on the C6 one shared stamp spaces every read; on the C6 and the H2 the spacing waits run unmasked, so only the read and its checks share a masked section | `hal/rng.zig`; C6 TRM v1.2 §26.3 (5 MHz with the high-speed ADC, 1 MHz with the SAR ADC), H2 TRM v1.2 §27.3 (2 bits per SAR sampling cycle, typically 66 kHz); ESP-IDF v6.1.1 `esp_hw_support/hw_random.c` reads slower still | `entropy_fill` |
 | SAR settle | design constant from the switch-on to the first word that counts, at least one SAR sampling cycle | design choice; C6 TRM v1.2 §26.3, H2 TRM v1.2 §27.3; GAP-rng | the SAR read check |
 | Entropy arm length, retry deadline | ED duration ≥ RX ramp + the draw's words at that spacing + guard, so a draw that is not preempted needs one arm; each ED_ABORT or fault without a checked word charges the programmed ED duration, including a fault before admission; a checked word resets the charge; owner waits, driver STOP, scheduling gaps, coexistence refusals and normal ED_DONE add no charge | design choice; GAP-rng | `entropy_fill`; at `retry_us` charged, `EntropyUnavailable` |
-| Flash sector erase with masked interrupts | the flash part's datasheet value | flash datasheet; GAP-erase | openthread.md table 5 poll timeout |
+| Flash sector erase with masked interrupts | the flash part's datasheet value; about 45 ms on a XIAO ESP32-C6 and 20 ms on an ESP32-H2-Zero | flash datasheet; GAP-erase | openthread.md table 5 poll timeout |
 
 `hal.ecc` computes with interrupts enabled (`hal/ecc.zig`), so it adds no masked section.
 
@@ -2412,7 +2417,7 @@ request that has a source address is always sent to that address, as OpenThread'
 | IEEE 802.15.4-2015 aTurnaroundTime | an ACK starts one turnaround after the frame's end, or not at all | `nothing precedes the notify of an enhanced ACK`, `every enhanced ACK fits its budget`, for the first and for a later sample of a service; `an END late in a park's wait is answered on time` (proposal 17) |
 | IEEE 802.15.4-2015 aTurnaroundTime | the same, for an END that comes after a service's last sample | `an END in the driver's tail is dated from the last sample`, `a carried service waits for its sample`, `every section that samples ends with one look` (proposal 17) |
 | IEEE 802.15.4-2020 §§7.4.1, 7.4.2, 7.5.1.4 | after a complete ACK the receiver is stopped before the sender's next SFD, which follows at least one interframe space and the SHR. For another station the turnaround after its CCA is a maximum, so after a broken ACK its SFD can meet the STOP: accepted (proposal 17, "A frame that meets the STOP") | `the STOP after an ACK keeps its limit`, `a frame that meets the STOP resets the radio once`, `every tail in A fits its limit` (proposal 17) |
-| IEEE 802.15.4-2015 §9.3 | The engine (levels 5–7) and the CPU seal (levels 1–3) produce the Annex C vectors | known-answer tests on both paths; GAP-mic on air for every level |
+| IEEE 802.15.4-2015 §9.3 | The engine (levels 5–7) and the CPU seal (levels 1–3) produce the Annex C vectors | known-answer tests on both paths; GAP-mic on air for every level, checked with a software CCM\* |
 | OpenThread `radio.h`, `mTxDelay`; Thread 1.4 §3.2.6.3.4 (quoted in `csl_tx_scheduler.cpp`) | `tx_at_us` is the end of the SFD; the launch is never early and late by at most `S` + 1 µs, which `tx_at_lateness_us` returns as `timed_launch_skew_us + 1`, a departure from the Thread SHALL that the CSL transmitter start the preamble at T_pa, accepted and covered in the reported CSL uncertainty as a conservative choice ([ieee802154-enhanced.md](ieee802154-enhanced.md) decision 6); the launch offset's error and the RX latch delay in it are reported in `uncertainty_10us`; a launch the skew check finds later than `S` is stopped and ends `missed`, `failed` if its STOP came after the SFD, or `channel_access_failure` on a busy CCA, never `sent` or `acked`; `missed` only when nothing went on air (GAP-rampstop) | launch in the past, less than `M` ahead, on the wrap, just inside the stage lead, and a skew-check failure with the TIMER0 latch clear and set, the latter with and without SFD evidence after the STOP; `tx_at_lateness_us` equal to `timed_launch_skew_us + 1` with the enhanced option and null without it; both timing capabilities false, the four slots null and `tx_at_us` `Unsupported` below the qualified CPU clock, with an unreadable clock source, in another build mode, in an image with the first-fault record, and in a coexistence image, at every clock until GAP-launch has passed there and below 160 MHz after that, and the OpenThread adapter's `init` refusing that radio; the costed executor of the test plan: an undisturbed launch at every sub-microsecond phase is armed on both chips, one just past `S` is stopped, and every armed one is within the declared bound |
 | OpenThread `radio.h`, `otPlatRadioReceiveAt` | a frame whose SFD ends before the window ends is received in full, and one shortly after it may be (proposal 7); a successor on another channel can end the open window up to the open lead before its own start, within the 500 µs that `receive_at` allows; a window never delays, refuses or retunes another operation; it yields to TX, scan, CCA, the entropy arm, a live receive request, idle RX and the post-poll response window, and resumes for what remains after them; a window that would open while a timed TX is queued stays closed until that TX ends, and an open one listens until the launch stage | windows against every phase in the reference model, including a window that falls due under each operation it yields to, and a successor falling due while Q is set; a successor on another channel whose start is less, and more, than the open lead after the open window's end |
 | `IEEE802154_Radio.zig`, `TxRequest.receive_after`; ieee802154-enhanced.md "No deaf gap" | every terminal except `aborted` and a fault's leaves idle RX on, on the TX channel, before `tx_done` can be polled; `sleep`, `disable` and `set_rx_on_when_idle` before the terminal supersede it, whatever policy was committed | every TX status × idle policy × an explicit request, idle RX or window on another channel × a superseding call before and after the terminal; Q `missed` with each kind of arm, quiet and with an owned frame, a quiet response arm on the TX channel being retired; an exhausted backoff behind an owned frame that a live reason 7 break ends, with the idle policy off: `channel_access_failure`, no RX_START before the hold's compare, then idle RX on the TX channel, and with the flag superseded I and no hold; Q `missed` while a hold runs; a reason 7 break in A before the terminal, with no hold; a pending ACK with the flag and with it superseded; a setter whose handoff settles the terminal keeps the policy true; Sleep in W leaves the policy as it was; a retry applies nothing; a full event queue; park and pause |
@@ -2470,7 +2475,8 @@ rule counts for it on the steps before the first sample, which that run prints a
 | Hardware self-test | SHA-256 and P-256 against `std.crypto`; AES-CCM* against Annex C; the SAR entropy source on and off | the accelerators |
 | Host unit | the rank of bursts from a model shift register, without outside bits and with them, and the verdicts of `rng_rank.zig` for every kind of control | the method of GAP-rng: a control that shows no missing noise decides nothing |
 | Hardware self-test | GAP-rng: the RNG in D with no source, with the SAR source, in the entropy arm, in R, and in portable Sleep (phase I), on both chips, in `selftest_ieee802154_rng`; and on the C6 with Wi-Fi and with BLE holding RF | which states have a running source (proposal 10) |
-| Hardware self-test | GAP-enhack, GAP-launch, GAP-rampstop, GAP-mic, GAP-mask, GAP-csl, GAP-ramp, GAP-filter, GAP-erase, measured against a peer with hardware SFD capture | table 5 |
+| Host unit | `timed_gaps_verdict.zig`: every fault of a captured ACK or frame, the CSL phase across a period's end, whether the peer sent a frame, the MAC's drop count, the frames that the chips drop, matched ACKs, and the outage of a stream | the rules of GAP-enhack, GAP-mic, GAP-csl, GAP-filter and GAP-erase: what was not measured does not pass |
+| Hardware self-test | GAP-launch, GAP-rampstop, GAP-ramp and the timestamps of GAP-csl in `selftest_ieee802154_timed`; the CPU MIC time of GAP-mic in `selftest_ieee802154_timed_measure`; the ACK step of GAP-enhack and the driver's tails of GAP-mask in `selftest_ieee802154_timed_ack`; the ACKs' content and the late notify of GAP-enhack, GAP-mic on air, the foreground sections of GAP-mask, the phases of GAP-csl, GAP-filter and GAP-erase in `selftest_ieee802154_timed_gaps`; all with a peer that captures SFDs in hardware | table 5 |
 | Hardware self-test | GAP-rxafter, between the ESP and an nRF52840 peer, on the C6 and the H2 | RX after each terminal, on air and in time; long scans, and scans beside Wi-Fi |
 | Build | FTD and MTD for C6 and H2; `image_compare.sh` per step | size, opt-in |
 | Hardware | the openthread.md list | #50's acceptance |
@@ -2665,6 +2671,13 @@ others:
     Just inside the limit the ACK is sent and on time. Just past it nothing is on air, the frame is delivered with `ack_sent` false and its
     counter, the engine is off and the next request is ACKed;
   - `csl_ack_phase`: the CSL phase in the ACK against the peer's own capture;
+  - `ack_match`: an ordinary version 2 request, with a sequence number and a source address. Its ACK
+    ends the wait of the peer's driver, which matches the sequence number and the addresses;
+  - `late_ack_forced`: a notify after the limit, later and later. What the MAC does with it is a result
+    without a verdict. On both chips the peer heard an ACK at every age that the self-test tries, and the
+    later the notify, the later the ACK. Nothing says that it always does.
+    `late_ack_recovery`: the driver then serves the next requests, after a disable and an enable if a
+    late ACK ended in a fault;
   - the pair images and the first-fault record: `ack_time_l<n>` again, with the partner active.
 
   `selftest_ieee802154_timed_ack` runs `ack_dma_odd`, `ack_places`, `late_ack_withheld`,
@@ -2677,6 +2690,15 @@ others:
   the first-fault record: they add the park's places and `ack_time_l<n>` with the partner active, and
   leave out `stop_sample_gaps`. Their partner needs no peer of its own. The root of these images
   declares `esp_ieee802154_ack_bench` (`portable_ack_bench.zig`).
+
+  `selftest_ieee802154_timed_gaps` runs `ack_frame_l<n>`, `ack_turnaround`, `csl_ack_phase`, `ack_match`
+  and the forced notify, with the same harness, peer and bench. The peer sends the shortest and the
+  longest request at every level that gets an ACK, with and without the CSL and probing IEs in the ACK.
+  They have no sequence number, so the ACK repeats the request's source, and the peer hears it without
+  matching it. The whole ACK is compared with the one that the software codec and cipher build for the
+  request, and a request with an ACK has to be delivered exactly once. The turnaround is printed and
+  not judged. The forced notify comes last, since the radio
+  can end it in a fault.
 
   A hold keeps the driver's own masked section ahead of the sample that the item names until EVENT_STATUS
   shows the END. It can first hold the sample before that one until a time that the item sets, so the age of
@@ -2928,7 +2950,14 @@ others:
   `energy_scan_done` without a burst sent during a Wi-Fi slot is a limit to document, not a failure of
   the run.
 - GAP-mic: CPU MIC time for levels 1–3 at the launch command, and every security level on air
-  against a peer that verifies it.
+  against a verifier that is not the driver's.
+
+  `selftest_ieee802154_timed_measure` measures the time. `selftest_ieee802154_timed_gaps` sends the
+  shortest and the longest frame at each level, directly and after a CCA, and reads back from the
+  peer what it received. A CCM\* on a software AES, which neither radio uses, gives the expected
+  payload and MIC. It takes the key and the extended address that the driver was given, so it shows
+  a wrong engine setup but not a wrong reading of the nonce rules; the Annex C vectors cover those.
+  On both chips the frames of every level are right in every octet.
 - GAP-mask: the masked sections of table 5, each against its own limit. The bench keeps apart:
   - *open tails*, from a service's last sample to its unmask when the same arm was live in R, Rw or B at both,
     for the interrupt, a `poll` that delivers the longest frame, and a call. They have no limit. The item
@@ -2943,8 +2972,9 @@ others:
   - sections that launch an untimed TX, against 672 µs: `transmit` without CSMA and with it, and the interrupt
     of the backoff slot that launches, each with a frame of full length at level 3, which the CPU seals. Each
     runs from idle RX, and with an open window that has ended while the next one, on another channel, is due;
-  - the foreground sections that this design adds, against 32 µs. The times of `hal.aes` and `hal.sha` come from
-    inside their critical sections, by the HAL's timing hook, since a call also has work outside the mask.
+  - the foreground sections that this design adds, against 32 µs. An entropy read has no limit. The
+    times of `hal.aes` and `hal.sha` come from inside their critical sections, by the HAL's timing hook, since
+    a call also has work outside the mask.
 
   The pair images have none of these limits ("No flash under the mask"). There the item prints the same
   readings without a verdict.
@@ -2956,6 +2986,14 @@ others:
   if the look found the END, and sent if the END came after the look. Behind a younger sample, an END that the
   look found has to be answered if the next service's first sample comes within 66 µs of that sample, and may
   go either way if it comes later. The two are rows of their own.
+
+  `selftest_ieee802154_timed_ack` reads the driver's own sections, and the foreground sections as they run.
+  `selftest_ieee802154_timed_gaps` calls each foreground section with the flash cache empty and with
+  interrupts masked, and times it with the CPU's cycle counter. The masked sections of the RNG time
+  themselves there like those of AES and SHA (interrupts.md, `critical_sections`), however long the rest of
+  the call is. To AES and SHA it applies the margin rule and the limit. The length of an entropy read is a
+  result without a verdict in both self-tests, since table 5 sets it no limit. A larger bus load than the
+  self-test's is not covered.
 - GAP-csl: the driver's SFD timestamp less the latch bracket of the same SFD, for RX and TX, logged
   for every anchor and launch while the application polls the driver. The largest value is `s` in
   table 5's uncertainty rule. It holds for the masks of that run only, so it can show that the 64 µs
@@ -2963,10 +3001,37 @@ others:
   of ACKs is checked against the declared uncertainty, without the launch lateness that
   `tx_at_lateness_us` declares. The time from a CSL parent's call to `transmit` to the queued frame,
   with a cold cache, is checked against table 5's timed admission.
+
+  `selftest_ieee802154_timed` reports the timestamps. `selftest_ieee802154_timed_gaps` checks the
+  phase of every ACK of GAP-enhack that has a CSL IE and of every frame of GAP-mic. The peer's SFD
+  capture, on the ESP's clock, plus the announced phase must meet the sample time that was set,
+  within the uncertainty and half a phase unit. The phase that the frames announce does so on both chips.
 - GAP-filter: destinationless data and command frames reach Resolve, from this PAN in versions 0 and 2
   and from a foreign PAN in version 2 only. The chip's own filter drops the foreign version 0 frames
   (proposal 13).
+
+  `selftest_ieee802154_timed_gaps` has the peer send both, in version 0 and in version 2, from the
+  ESP's own PAN and from another one. With `set_accept_unaddressed` they have to be delivered and not
+  ACKed. Without it none may be: that passes only if the same frames arrive with it. A form that
+  proposal 13 lists as dropped passes if none arrives and the MAC's drop counter shows them. If such
+  a form arrives, the list is wrong and not the driver, and the check has no verdict. The peer's
+  driver sends a version 0 frame without a destination only without an ACK request, so an ACK to one
+  with it is not tested. Each form has its own stream, and its line shows how many frames the MAC's
+  filter dropped meanwhile (`RX_FILTER_FAIL_CNT`) and the reasons that it gave (`FILTER_FAIL_STATUS`,
+  a bit for each). Neither the C6 TRM nor ESP-IDF names the reasons, so they only compare one form
+  with another.
 - GAP-erase: radio service during a settings erase, with and without the threshold change.
+
+  `selftest_ieee802154_timed_gaps` erases a written sector while the peer sends frames that ask for
+  an ACK. It reports the length of the erase, the frames without an ACK, those that the MAC ACKed and
+  the driver never delivered, and the time between the last good frame before the losses and the
+  first after them. Those numbers have no limit yet. An erase of a sector takes about 45 ms on the XIAO
+  ESP32-C6 and 20 ms on the ESP32-H2-Zero. The frames that arrive meanwhile are lost, and the driver
+  serves the next ones without a fault. The only check is that the driver serves the
+  frames after the erase: it delivers each frame with an ACK exactly once. A failed run counts even if
+  a later one cannot be made. It covers the masked transaction; the threshold change needs its own run.
+  The sector is the one that the partition table reserves for flash tests. Without that table the
+  self-test erases nothing and the check has no verdict.
 - GAP-timeshare (C6 with a Wi-Fi station connected): whether a sleepy child's downlink survives
   the quick-poll cadence (about 100 ms, near the 102.4 ms period) through the Wi-Fi slot, and
   whether the arbiter grants RX-at MIDDLE CSL windows inside the slot, at CSL periods that are and

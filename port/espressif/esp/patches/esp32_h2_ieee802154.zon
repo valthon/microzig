@@ -141,6 +141,9 @@
             .{ .name = "SEC_KEY3", .offset_bytes = 0x140, .size_bits = 32, .access = .read_write, .fields = .{
                 .{ .name = "SEC_KEY3", .offset_bits = 0, .size_bits = 32 },
             } },
+            .{ .name = "RX_FILTER_FAIL_CNT", .offset_bytes = 0x154, .size_bits = 32, .access = .read_write, .fields = .{
+                .{ .name = "RX_FILTER_FAIL_CNT", .offset_bits = 0, .size_bits = 16 },
+            } },
             .{ .name = "DEBUG_SEL_CFG0", .offset_bytes = 0x184, .size_bits = 32, .access = .read_write, .fields = .{
                 .{ .name = "DEBUG_FIELD0_SEL", .offset_bits = 0, .size_bits = 5 },
                 .{ .name = "DEBUG_FIELD1_SEL", .offset_bits = 8, .size_bits = 5 },
