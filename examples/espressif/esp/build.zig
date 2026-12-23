@@ -137,6 +137,11 @@ pub fn build(b: *std.Build) void {
     });
     test_step.dependOn(&b.addRunArtifact(qualification_tests).step);
     test_step.dependOn(&b.addRunArtifact(dhcp_tests).step);
+    const crypto_report_tests = b.addTest(.{ .root_module = b.createModule(.{
+        .root_source_file = b.path("src/selftest_crypto.zig"),
+        .target = b.graph.host,
+    }) });
+    test_step.dependOn(&b.addRunArtifact(crypto_report_tests).step);
     const systimer_tests = b.addTest(.{ .root_module = b.createModule(.{
         .root_source_file = b.path("src/systimer.zig"),
         .target = b.graph.host,
@@ -1270,10 +1275,10 @@ pub fn build(b: *std.Build) void {
         .{ .name = "selftest_parl_io", .file = "src/selftest_h2_parl_io.zig", .chips = &.{.esp32_h2} },
         .{ .name = "selftest_dedicated_gpio", .file = "src/selftest_dedicated_gpio.zig", .chips = &.{ .esp32_c3, .esp32_c6, .esp32_h2 } },
         .{ .name = "selftest_gdma", .file = "src/selftest_gdma.zig", .chips = &.{ .esp32_c3, .esp32_c6, .esp32_h2 } },
-        .{ .name = "selftest_ecc", .file = "src/selftest_ecc.zig", .chips = &.{ .esp32_c6, .esp32_h2 } },
+        .{ .name = "selftest_ecc", .file = "src/selftest_ecc.zig", .chips = &.{ .esp32_c6, .esp32_h2, .esp32_s31 } },
         .{ .name = "selftest_rsa", .file = "src/selftest_rsa.zig", .chips = &.{ .esp32_c3, .esp32_c6, .esp32_h2 } },
-        .{ .name = "selftest_aes", .file = "src/selftest_aes.zig", .chips = &.{ .esp32_c3, .esp32_c6, .esp32_h2 } },
-        .{ .name = "selftest_sha", .file = "src/selftest_sha.zig", .chips = &.{ .esp32_c3, .esp32_c6, .esp32_h2 } },
+        .{ .name = "selftest_aes", .file = "src/selftest_aes.zig", .chips = &.{ .esp32_c3, .esp32_c6, .esp32_h2, .esp32_s31 } },
+        .{ .name = "selftest_sha", .file = "src/selftest_sha.zig", .chips = &.{ .esp32_c3, .esp32_c6, .esp32_h2, .esp32_s31 } },
         .{ .name = "selftest_nvs", .file = "src/selftest_nvs.zig", .chips = &.{ .esp32_c3, .esp32_c6, .esp32_h2 }, .features = .{ .image_boot_only = true } },
         .{ .name = "selftest_mcpwm", .file = "src/selftest_mcpwm.zig", .chips = &.{ .esp32_c6, .esp32_h2 } },
         .{ .name = "selftest_etm", .file = "src/selftest_etm.zig", .chips = &.{ .esp32_c6, .esp32_h2 } },

@@ -55,4 +55,43 @@ fn collect(report: *Report) std.Io.Writer.Error!void {
             }
         }
     }
+    if (hal.compatibility.chip == .esp32_s31) try selftest.at_s31_clock_extremes(report, measure_s31);
+}
+
+pub const s31_aes_selftest = selftest.BlockMeasurement;
+
+fn measure_s31(report: *Report) std.Io.Writer.Error!void {
+    const stats = s31_aes_selftest;
+    stats.max_polls = 0;
+    const plain = cfb128_vectors.plain;
+    const key = hex("2b7e151628aed2a6abf7158809cf4f3c");
+    const initial = hex("f0f1f2f3f4f5f6f7f8f9fafbfcfdfeff");
+    const aes = std.crypto.core.aes.Aes128.initEnc(key);
+    var iv = initial;
+
+    var expected_block: [16]u8 = undefined;
+    aes.encrypt(&expected_block, plain[0..16]);
+    var block = selftest.inverted(expected_block);
+    const block_ok = if (hal.aes.crypt(&key, .ecb, .encrypt, &iv, plain[0..16], &block)) |_|
+        std.mem.eql(u8, &block, &expected_block)
+    else |_|
+        false;
+    try stats.record(report, "ecb", 1, block_ok);
+
+    var expected: [plain.len]u8 = undefined;
+    std.crypto.core.modes.ctr(@TypeOf(aes), aes, &expected, &plain, initial, .big);
+    var actual = selftest.inverted(expected);
+    stats.force_timeout = true;
+    const timed_out = if (hal.aes.crypt(&key, .ctr, .encrypt, &iv, &plain, &actual)) |_| false else |err| err == error.Timeout;
+    stats.force_timeout = false;
+    try stats.record(report, "ctr_timeout", 1, timed_out and std.mem.eql(u8, &iv, &initial));
+
+    iv = initial;
+    actual = selftest.inverted(expected);
+    const recovered = if (hal.aes.crypt(&key, .ctr, .encrypt, &iv, &plain, &actual)) |_|
+        std.mem.eql(u8, &actual, &expected)
+    else |_|
+        false;
+    try stats.record(report, "ctr_after_timeout", plain.len / 16, recovered);
+    try report.record_polls("aes_transform", .{}, stats.max_polls, stats.limit);
 }

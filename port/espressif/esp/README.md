@@ -58,12 +58,14 @@ and the [Waveshare ESP32-S31-Zero schematic, page 1](https://github.com/waveshar
 
 The phase-1 HAL covers HP core 0 startup, HP clocks, the interrupt matrix and CLIC,
 SYSTIMER and time, GPIO and the GPIO matrix, UART0/1, USB Serial/JTAG, eFuse MAC and revision,
-TRNG, and watchdog shutdown at boot. Other HAL modules report "not ported to ESP32-S31"
-at compile time. The [phase-1 design](../../../docs/design/esp32-s31.md) and
+TRNG, and watchdog shutdown at boot. The
+[AES, SHA and ECC drivers](../../../docs/design/esp32-s31-crypto.md) also support this chip.
+Unported HAL modules fail at compile time. The [phase-1 design](../../../docs/design/esp32-s31.md) and
 [CLIC design](../../../docs/design/esp-clic.md) give the startup order and register sources.
 `patches/esp32_s31.zon` adds the CLIC, CLINT, interrupt matrix, LP_SYS and CNNT_SYS.
 It supplies corrected PMU and eFuse register views and fixes repeated GPIO matrix and
-AHB DMA register names.
+AHB DMA register names. `SHA_CPU` and `ECC_CPU` name the CPU registers and operand windows
+of those engines.
 
 The target boots behind the ESP-IDF second-stage bootloader at flash offset `0x2000`.
 The packaged app uses chip ID `0x20`, revisions v0.0 through v0.99, and a 16 MiB DIO
@@ -783,12 +785,14 @@ stretch, the stretched read measured +14 to +17 us over normal reads of
 
 | Crypto driver | Chips | Limits | Historical hardware evidence |
 | --- | --- | --- | --- |
-| `sha` | C3, C6, H2 | SHA-1/224/256; CPU, no DMA; synchronous whole-message API, exclusive against DS/HMAC; TRM §23.4.2.1 | `selftest_sha` compared empty, abc, padding boundaries and multi-block input with std.crypto: 21/21 on the C3, Super Mini ESP32-C6 and XIAO ESP32-C6, 3 runs each, at 24ebc5d1 (RAM images, 2026-11-19) |
-| `aes` | C3, C6, H2 | AES-128/256 CPU ECB, software CBC/OFB/CTR/CFB8/CFB128 chaining; whole blocks except CFB8, no padding/authentication/DMA, exclusive against DS; TRM §§19.4–19.5 | `selftest_aes` SP 800-38A encrypt/decrypt vectors: 24/24 on the C3, Super Mini ESP32-C6 and XIAO ESP32-C6, 3 runs each, at 24ebc5d1 (RAM images, 2026-11-19) |
+| `sha` | C3, C6, H2, S31 | SHA-1/224/256; CPU, no DMA; synchronous whole-message API, exclusive against DS/HMAC, on H2 and S31 also ECDSA; TRM §23.4.2.1 | `selftest_sha` compared empty, abc, padding boundaries and multi-block input with std.crypto: 21/21 on the C3, Super Mini ESP32-C6 and XIAO ESP32-C6, 3 runs each, at 24ebc5d1 (RAM images, 2026-11-19) |
+| `aes` | C3, C6, H2, S31 | AES-128/256 CPU ECB, software CBC/OFB/CTR/CFB8/CFB128 chaining; whole blocks except CFB8, no padding/authentication/DMA, exclusive against DS; TRM §§19.4–19.5 | `selftest_aes` SP 800-38A encrypt/decrypt vectors: 24/24 on the C3, Super Mini ESP32-C6 and XIAO ESP32-C6, 3 runs each, at 24ebc5d1 (RAM images, 2026-11-19) |
 | `rsa` | C3, C6, H2 | Raw integer operations: modular exponent/multiply 32–3072 bits, multiply 32–1536 bits; odd modulus, caller supplies R², little-endian u32 limbs, bounded polling, exclusive against DS; TRM §§22.3.1–22.3.4 | `selftest_rsa` compared with std.crypto.ff and wide integer multiplication: 12/12 on the C3, Super Mini ESP32-C6 and XIAO ESP32-C6, 3 runs each, at 24ebc5d1 (RAM images, 2026-11-19) |
-| `ecc` | C6, H2 | P-192/P-256 affine point verification and verified multiplication; big-endian fixed-size coordinates/scalars, nonzero scalar below group order; no ECDSA/ECDH protocol or Jacobian API; TRM §§20.3.2–20.7 | `selftest_ecc` compared with std.crypto P256 and ff P-192 doubling, including invalid inputs: 7/7 on the Super Mini ESP32-C6 and XIAO ESP32-C6, one image boot each, with interrupts enabled during calculations (2026-11-23, recorded in fb8a3848) |
+| `ecc` | C6, H2, S31 | P-192/P-256 affine point verification and verified multiplication; big-endian fixed-size coordinates/scalars, nonzero scalar below group order; no ECDSA/ECDH protocol or Jacobian API, on H2 and S31 exclusive against ECDSA; TRM §§20.3.2–20.7 | `selftest_ecc` compared with std.crypto P256 and ff P-192 doubling, including invalid inputs: 7/7 on the Super Mini ESP32-C6 and XIAO ESP32-C6, one image boot each, with interrupts enabled during calculations (2026-11-23, recorded in fb8a3848) |
 
-The TRM sections in this table refer to the ESP32-C6 TRM v1.2. See [ESP32-H2](#esp32-h2)
+The TRM sections in this table refer to the ESP32-C6 TRM v1.2; the
+[ESP32-S31 design](../../../docs/design/esp32-s31-crypto.md) cites the S31 TRM. The three self-tests
+pass on the Waveshare ESP32-S31-Zero. See [ESP32-H2](#esp32-h2)
 for H2 self-test images. H2 hardware validation is pending.
 
 AES CFB128 uses the forward block transform for encryption and decryption, with

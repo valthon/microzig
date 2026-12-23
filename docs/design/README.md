@@ -108,6 +108,7 @@ Sections, in order (leave out a section that does not apply; never leave a headi
 | [ESP32-S31 bring-up](esp32-s31.md) | target, board, clocks and regulator step, TRNG, PSRAM, RAM reclaim and memory protection |
 | [ESP32-S31 multicore and FP contexts](esp32-s31-multicore.md) | One-shot secondary launch, local CLIC, FROM_CPU doorbells and eager core-0 task FP state |
 | [ESP32-S31 peripheral phase](esp32-s31-peripherals.md) | clock and reset leases, GDMA on three buses, and the plan for the peripheral drivers |
+| [ESP32-S31 crypto accelerators](esp32-s31-crypto.md) | CPU-fed AES, SHA and affine ECC through the existing ESP HAL drivers |
 | [ESP32-P4 bring-up](esp32-p4.md) | P4 core 0, revisions, clocks, cache, LDO, Function-EV-Board, interface changes for SD and Ethernet |
 | [ESP32-P4 SD card](esp32-p4-sd-card.md) | SD/MMC host as the second `SD_Host`, cache rules, data-arming and alignment changes |
 | [ESP32-P4 Ethernet](esp32-p4-ethernet.md) | EMAC and IP101GRI as the second Ethernet `Link`, portable clause 22 PHY, RX checksum offload |
