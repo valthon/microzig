@@ -9,6 +9,9 @@ const ClockSource = enum { osc8m, dfll48m, dfll48m_usb };
 const result_row = 0x3ff00;
 const trace_address = 0x2000_7fc0;
 const trace_size = 56;
+/// What `spi_flash_self_test` keeps across a reset: a sector and four words.
+const backup_size = 4096 + 16;
+const backup_address = trace_address - backup_size;
 
 pub fn build(b: *std.Build) void {
     const optimize = b.standardOptimizeOption(.{});
@@ -25,6 +28,8 @@ pub fn build(b: *std.Build) void {
     self_test_options.addOption(usize, "result_row", result_row);
     self_test_options.addOption(usize, "trace_address", trace_address);
     self_test_options.addOption(usize, "trace_size", trace_size);
+    self_test_options.addOption(usize, "backup_address", backup_address);
+    self_test_options.addOption(usize, "backup_size", backup_size);
 
     const available_examples = [_]Example{
         .{ .target = chip, .name = "atsamd21g18-blinky", .file = "src/blinky.zig" },
@@ -45,6 +50,8 @@ pub fn build(b: *std.Build) void {
         .{ .target = board, .name = "circuit_playground_express-infrared", .file = "src/infrared.zig" },
         .{ .target = board, .name = "circuit_playground_express-ir_self_test", .file = "src/ir_self_test.zig", .self_test = true },
         .{ .target = board, .name = "circuit_playground_express-touch_self_test", .file = "src/touch_self_test.zig", .self_test = true },
+        .{ .target = board, .name = "circuit_playground_express-spi_flash", .file = "src/spi_flash.zig" },
+        .{ .target = board, .name = "circuit_playground_express-spi_flash_self_test", .file = "src/spi_flash_self_test.zig", .self_test = true, .ram_end = backup_address },
     };
 
     for (available_examples) |example| {
@@ -61,7 +68,7 @@ pub fn build(b: *std.Build) void {
         // cpu and potentially the board as well.
         const fw = mb.add_firmware(.{
             .name = example.name,
-            .target = if (example.self_test) with_reserved_memory(b, example.target) else example.target,
+            .target = if (example.self_test) with_reserved_memory(b, example.target, example.ram_end) else example.target,
             .optimize = optimize,
             .root_source_file = b.path(example.file),
         });
@@ -79,14 +86,14 @@ pub fn build(b: *std.Build) void {
     }
 }
 
-/// Ends the linker's flash at the self-test's result row and its RAM at the trace of a hang.
-fn with_reserved_memory(b: *std.Build, target: *const microzig.Target) *const microzig.Target {
+/// Ends the linker's flash at the self-test's result row and its RAM at the trace of a hang, or before.
+fn with_reserved_memory(b: *std.Build, target: *const microzig.Target, ram_end: usize) *const microzig.Target {
     var chip = target.chip;
     const regions = b.allocator.dupe(microzig.MemoryRegion, chip.memory_regions) catch @panic("out of memory");
     for (regions) |*region| {
         switch (region.tag) {
             .flash => region.length = result_row - region.offset,
-            .ram => region.length = trace_address - region.offset,
+            .ram => region.length = ram_end - region.offset,
             .none => {},
         }
     }
@@ -99,5 +106,7 @@ const Example = struct {
     name: []const u8,
     file: []const u8,
     self_test: bool = false,
+    /// Of a self-test.
+    ram_end: usize = trace_address,
     needs_48_mhz: bool = false,
 };

@@ -1,6 +1,6 @@
 # SAMD21 startup, clocks and time base
 
-Covers: port/microchip/samd21/, examples/microchip/samd21/
+Covers: port/microchip/samd21/, examples/microchip/samd21/, drivers/src/storage/spi_nor.zig
 
 Hardware citations: "DS" is the SAM D21/DA1 family data sheet DS40001882L, "ER" is the silicon
 errata DS80000760M, "ARM" is the ARMv6-M Architecture Reference Manual DDI 0419E. The ATSAMD21G18A is
@@ -430,12 +430,61 @@ Which of them have passed on a board, and what a board still has to show, is in 
 | `drivers/src/ir/nec.zig` ([infrared](samd21-infrared.md)) | remote-control frames; portable, so it has host tests only | nothing |
 | `hal/infrared.zig` ([infrared](samd21-infrared.md)) | infrared LED and receiver, light for the proximity sensor | `hal/adc.zig` for the proximity, `hal/eic.zig`, `nec.zig` |
 | `hal/ptc.zig` ([touch](samd21-touch.md)) | the seven touch pads | `hal/adc.zig`, for the self-test only |
+| `drivers/src/storage/spi_nor.zig`, [below](#the-spi-flash) | the SPI flash; portable | nothing |
 
 These examples show the devices at work on the board:
 
 | Example | Shows |
 | --- | --- |
 | `infrared` | sending and receiving a frame, proximity |
+| `spi_flash` | identity and size, a read, and a write to a spare sector |
+
+### The SPI flash
+
+`drivers/src/storage/spi_nor.zig:SPI_NOR` is portable, over `DatagramDevice` and `ClockDevice`. On this port
+`hal.drivers.SPI_Device` gives the `DatagramDevice`, whose `connect` and `disconnect` frame the chip select.
+
+- `init`: identity and size (command 0x9F);
+- `read` at any address;
+- `write`, split at pages of 256 bytes, with write enable before each page and a bounded poll of the busy bit;
+- `erase_sector`, 4 KiB, polled the same way.
+
+Adafruit has fitted more than one chip. CircuitPython's board file names the S25FL216K, the GD25Q16C and the W25Q16JV
+(`EXTERNAL_FLASH_DEVICES` of `circuitplayground_express`), and Arduino's variant the GD25Q16C. All are 2 MiB and
+have the commands 0x02, 0x03, 0x05, 0x06, 0x20 and 0x9F in common, with 0x03 at 44 MHz or more, far above the bus's
+8 MHz. The bounds cover the longest times in their data sheets:
+
+| Wait | GD25Q16C rev. 3.0 | W25Q16JV rev. H | S25FL216K 002-00719 rev. *K | Bound |
+| --- | --- | --- | --- | --- |
+| Program a page | 2.4 ms; 6 ms at 125 °C | 3 ms | 5 ms | 10 ms |
+| Erase 4 KiB | 300 ms; 500 ms at 125 °C | 400 ms | 200 ms | 1 s |
+| Power-up to the first selection | 1.8 ms | 20 µs | 10 µs | 2 ms, by a sleep in `init` |
+| Power-up to the first write | 1.8 ms | 5 ms | 10 ms | 12 ms, by repeating write enable until the status shows it |
+
+- **The size comes from the identity.** The third byte is the base 2 logarithm of the size in these chips and many
+  others. From 64 KiB to 16 MiB, the limit of a three-byte address, the driver takes an unknown chip. Otherwise `init`
+  returns `UnknownCapacity`, because some makers number their chips differently.
+- **Every command except the status read waits for the busy bit.** A busy chip ignores other commands. It can be busy
+  before `init`, since a reset of the CPU does not stop an erase, and after a call that timed out.
+- **Protected blocks are the caller's.** A chip ignores a write to one without an error, and the protection bits differ
+  between chips. A caller who can't rule them out reads back.
+
+The driver is polled. Its one shared state is the chip's busy bit, so a table of phases would have one row. An adapter
+to `base.BlockMemory` waits for a consumer: that interface has no error for a bus fault or a time-out, and its
+`write` erases first. The examples `spi_flash_w25q.zig` of the CH32V and the ATmega speak these commands to a similar
+chip and are the prior art; the driver replaces neither. Reading 4 KiB at 8 MHz takes 4.1 ms on the bus.
+
+The flash can hold a user's CircuitPython files. The example `spi_flash` writes only to a sector that is blank. The
+self-test (`spi_flash_self_test`, record magic `FL21`) prefers the last blank sector and otherwise takes the last one:
+
+- It copies the sector to RAM, and two reads must agree. The copy has a checksum and is in RAM that the linker leaves
+  out.
+- It erases, writes, restores and compares. The restore also runs after a failed step, with up to three attempts, and the
+  record says whether it was verified.
+- After a hang, a panic or a reset in between, the next start finds the copy and restores the sector before anything
+  else. A copy stays until a restore has been verified.
+- Loss of power, or another program that overwrites the copy, still loses the sector. The test does nothing in that
+  window that can be done outside.
 
 ## Evidence
 
@@ -461,6 +510,11 @@ These examples show the devices at work on the board:
 - The examples build the same test for the board target. There it also shows that the image runs
   behind the bootloader, with its vector table at `0x2000`, and `CURRENT.UF2` returns the record.
 - A run from reset cannot show the writes that restore a reset value. The example's README lists them.
+- `SPI_NOR` has host tests on a model of the chips (`drivers/src/storage/spi_nor_test.zig`): identities, page limits,
+  a chip that can't be selected yet, is busy, refuses write enable or never gets ready, and a bus error at each transfer.
+  `spi_flash_self_test` has passed on a Circuit Playground Express with silicon revision D, with this driver and an
+  earlier form of the clock and DMA drivers below it. That RAM keeps the self-test's copy on the way through the UF2 bootloader rests on the bootloader's linker script, which
+  puts its data and stack at the start of RAM.
 - That OSC8M stops when nothing requests it rests on the data sheet. Startup guarantees only
   `ONDEMAND`. `PCLKSR.OSC8MRDY` set does not prove that the oscillator runs, since the data sheet does
   not say that the bit clears when an on-demand oscillator stops, and measuring the clock with a

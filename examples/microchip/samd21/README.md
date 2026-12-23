@@ -18,6 +18,8 @@
 | `infrared` sends and receives remote-control commands and shows how near an object is | yes | no |
 | `ir_self_test` checks the infrared transmitter and receiver | yes | no |
 | `touch_self_test` checks the touch driver on pads A1 to A7 | yes | no |
+| `spi_flash` reads the flash chip and writes to a spare sector; pad A7 sends the results at 115200 baud | yes | no |
+| `spi_flash_self_test` checks the flash chip's driver | yes | no |
 
 File names start with the target, such as `circuit_playground_express-blinky.uf2`.
 
@@ -75,6 +77,7 @@ The first four bytes name the test:
 - `EI21`: external interrupts
 - `IR21`: infrared
 - `TO21`: touch
+- `FL21`: flash chip
 
 ## Startup self-test
 
@@ -274,6 +277,22 @@ must read what they read without the other. The record keeps the lowest and high
 
 A finger is not part of the test. A build with `-Dself-test-clock=osc8m` does not require the short busy bit to
 be seen, because the CPU can be too slow for it.
+
+## Flash chip self-test
+
+`spi_flash_self_test` erases and writes one 4 KiB sector of the 2 MB flash chip, which can hold files of
+CircuitPython. It takes the last sector that is blank, so that there is nothing to lose. If none is, it
+takes the last sector of the chip. In both cases it first copies the content to RAM, and puts it back and compares it at
+the end, also after a failed step.
+
+**Leave the board powered until the drive opens.** Between the erase and the restore the content is only in RAM.
+The test keeps that time short, and the record says how long it was. If the test hangs or panics, or somebody
+presses reset, the next start restores the sector before anything else. If the restore fails, the record says so
+and the copy stays in RAM: press reset once to try again. Loss of power in that time, or another program that
+overwrites the RAM, loses the content of the sector.
+
+The test also reads the chip's identity, compares short reads with a long one, and compares the sectors on both sides
+before and after.
 
 ## Flash result
 
@@ -717,6 +736,51 @@ A reading is the sum of 16 samples, so its full scale is 16,368. Pads are in the
 Driver errors are 0 for none, 1 `Busy`, 2 `Timeout`, 3 `NotReady`, 4 `ChannelInUse` and 5 `ChannelLocked`. After an error the
 test skips the checks that need the block.
 
+### Flash chip record
+
+| Offset | Field |
+| --- | --- |
+| 0x00 | Magic bytes `46 4C 32 31` (`FL21`) |
+| 0x04 | Version, currently 1 |
+| 0x08–0x0C | Pass and fail bitmasks |
+| 0x10 | Nominal CPU frequency in Hz |
+| 0x14 | Identity of the chip, first byte lowest: `C8 40 15` is a GD25Q16C, `EF 40 15` a W25Q16JV, `01 40 15` an S25FL216K |
+| 0x18 | Status register. Set bits from bit 2 up can protect blocks |
+| 0x1C | Size in bytes |
+| 0x20 | Address of the sector that the test changed |
+| 0x24 | 1 if that sector was blank |
+| 0x28 | Content that an earlier run left in RAM, below |
+| 0x2C | Content of the sector at the end, below |
+| 0x30 | Attempts of the last restore |
+| 0x34 | First driver error, below |
+| 0x38–0x3C | CRC-32 of the sector's content before the erase and after the restore |
+| 0x40 | CPU cycles of a read of 4 KiB |
+| 0x44 | CPU cycles to find the sector |
+| 0x48 | CPU cycles of the erase |
+| 0x4C | CPU cycles of a write of 3,000 bytes |
+| 0x50 | CPU cycles in which the content was only in RAM |
+| 0x54–0xB8 | Zero |
+| 0xBC | CRC-32 |
+
+| Bit | Check |
+| --- | --- |
+| 0 | No content of an earlier run is left to restore |
+| 1 | The chip answers and has 2 MiB |
+| 2 | Short reads that start anywhere agree with one long read |
+| 3 | Two reads of the sector agree, and its copy is in RAM |
+| 4 | Ranges beyond the end and an unaligned erase are refused |
+| 5 | The erased sector is blank |
+| 6 | The sector holds what a write across pages put there, and is blank elsewhere |
+| 7 | The sector has its content back |
+| 8 | The sectors on both sides did not change |
+
+The two contents are 0 if there was nothing to do, 1 if the restore was verified, and 2 if it failed. Driver
+errors are 0 for none, 1 `IoError`, 2 `Timeout`, 3 `DeviceBusy`, 4 `NoDevice`, 5 `UnknownCapacity`, 6 `WriteRefused`, 7
+another one, and 8 an error of the SPI bus's `init`.
+
+After a hang or a panic between the erase and the restore, the text of the hang record starts with `restored.` or `NOT
+RESTORED.`
+
 ### Hang record
 
 After a hang or a panic, or if the watchdog did not start, the row holds this 64-byte record instead:
@@ -729,5 +793,5 @@ After a hang or a panic, or if the watchdog did not start, the row holds this 64
 | 0x0C | Step, in the order of `Step` in the source file of that test, from 0 for startup |
 | 0x10 | PM.RCAUSE |
 | 0x14 | Return address of a panic, otherwise zero |
-| 0x18 | Start of the panic message, or `the watchdog does not run`, zero-filled |
+| 0x18 | Start of the panic message, or `the watchdog does not run`, zero-filled. The flash chip's test puts a note before it |
 | 0x3C | CRC-32/ISO-HDLC of bytes 0x00 through 0x3B |
