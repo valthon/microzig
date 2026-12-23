@@ -229,12 +229,13 @@ reports over USB Serial/JTAG. Build it in `examples/espressif/esp` with
 `zig build -Doptimize=ReleaseSmall -Dexample=selftest_h2` and flash
 `zig-out/firmware/esp32_h2_selftest_h2.bin` at the application partition (`0x10000` with the
 ESP-IDF factory table). It repeats every verdict and the summary each second, so a host that
-opens the port late still sees them; a passing board reports `SELFTEST h2 DONE pass=7 fail=0`.
+opens the port late still sees them; a passing board reports `SELFTEST h2 DONE pass=8 fail=0`.
 
 | Check | Measurement |
 | --- | --- |
 | Identity | ROM chip ID, factory MAC, and the HAL wafer revision against a raw eFuse decode and the ESP-IDF supported range |
 | CPU and APB | PCR readback of the 96 MHz CPU and 32 MHz APB defaults |
+| Crypto clock | PCR readback of `PLL_F96M_CLK` as the crypto engines' source |
 | SYSTIMER | `hal.time.get_time_since_boot()` across a 100 ms CPU-cycle interval, within 100 µs |
 | GPIO readback | GPIO10 driven low, high, low through the matrix and sampled at the pad |
 | GPIO interrupt | A rising edge on GPIO10, delivered within 10 ms by the CPU cycle counter |
@@ -790,6 +791,13 @@ stretch, the stretched read measured +14 to +17 us over normal reads of
 
 The TRM sections in this table refer to the ESP32-C6 TRM v1.2. See [ESP32-H2](#esp32-h2)
 for H2 self-test images. H2 hardware validation is pending.
+
+The H2 selects the source of the clock of all its crypto engines, flash decryption (XTS_AES)
+included, in `PCR.SEC_CONF` (ESP32-H2 TRM v1.2 Table 7.2-4, Register 7.72).
+`hal.clocks.Config.apply` sets it with the CPU clock: `PLL_F96M_CLK` for a PLL CPU clock, the
+crystal for a crystal CPU clock, where crypto is slower. `hal.ecc` calculates with interrupts
+enabled: while one task is in it, a change between the two panics and sleep returns `error.Busy`.
+The C3 and C6 have no such selector.
 
 AES CFB128 uses the forward block transform for encryption and decryption, with
 ciphertext feedback. This matches ESP-IDF's `esp_aes_crypt_cfb128` CPU path in

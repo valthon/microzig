@@ -110,27 +110,25 @@ fn measure(select: u2, count: u15, divided: bool) error{CalibrationTimeout}!u32 
     return error.CalibrationTimeout;
 }
 
+const h2 = @import("esp32_h2.zig");
 const pcr = p.PCR;
 const rrom = rom.functions;
 
-/// Snapshot all clock settings the IRAM transaction borrows. The CPU and bus
-/// clocks latch together on BUS_CLK_UPDATE (H2 TRM v1.2 §7.3.1).
+/// Snapshot all clock settings the IRAM transaction borrows.
 pub const Saved = struct {
-    cpu: @TypeOf(pcr.CPU_FREQ_CONF.read()),
-    ahb: @TypeOf(pcr.AHB_FREQ_CONF.read()),
-    apb: @TypeOf(pcr.APB_FREQ_CONF.read()),
-    sys: @TypeOf(pcr.SYSCLK_CONF.read()),
+    source: h2.CPU_ClockSource,
+    dividers: h2.Dividers,
+    crypto: h2.CryptoClock,
     mspi: @TypeOf(pcr.MSPI_CONF.read()),
     mspi_div: @TypeOf(pcr.MSPI_CLK_CONF.read()),
     rom_cpu_ticks_per_us: u32,
 
     pub fn capture() error{UnsupportedClock}!Saved {
-        _ = @import("esp32_h2.zig").read_frequencies() orelse return error.UnsupportedClock;
+        _ = h2.read_frequencies() orelse return error.UnsupportedClock;
         return .{
-            .cpu = pcr.CPU_FREQ_CONF.read(),
-            .ahb = pcr.AHB_FREQ_CONF.read(),
-            .apb = pcr.APB_FREQ_CONF.read(),
-            .sys = pcr.SYSCLK_CONF.read(),
+            .source = @fromBackingInt(pcr.SYSCLK_CONF.read().SOC_CLK_SEL),
+            .dividers = h2.read_dividers(),
+            .crypto = pcr.SEC_CONF.read().SEC_CLK_SEL,
             .mspi = pcr.MSPI_CONF.read(),
             .mspi_div = pcr.MSPI_CLK_CONF.read(),
             .rom_cpu_ticks_per_us = rrom.ets_get_cpu_frequency(),
@@ -138,13 +136,11 @@ pub const Saved = struct {
     }
 
     pub inline fn switch_to_xtal() void {
-        pcr.CPU_FREQ_CONF.modify(.{ .CPU_DIV_NUM = 0 });
-        pcr.AHB_FREQ_CONF.modify(.{ .AHB_DIV_NUM = 0 });
-        pcr.APB_FREQ_CONF.modify(.{ .APB_DIV_NUM = 0, .APB_DECREASE_DIV_NUM = 0 });
-        pcr.SYSCLK_CONF.modify(.{ .SOC_CLK_SEL = 0 });
+        // BBPLL stops in sleep, so the crypto clock leaves it first.
+        pcr.SEC_CONF.modify(.{ .SEC_CLK_SEL = .xtal });
         // XTAL / 1 at CPU, AHB and APB. ROM delays hereafter use 32 MHz,
         // including the BBPLL calibration settle interval (IDF rtc_clk.c).
-        apply_bus_update(32);
+        switch_or_reset(.xtal, .{ .cpu = 0, .ahb = 0, .apb = 0 }, 32);
     }
 
     pub inline fn mspi_use_xtal() void {
@@ -158,22 +154,13 @@ pub const Saved = struct {
         pcr.MSPI_CONF.write(saved.mspi);
     }
 
-    pub inline fn restore_cpu(saved: Saved) void {
-        pcr.CPU_FREQ_CONF.write(saved.cpu);
-        pcr.AHB_FREQ_CONF.write(saved.ahb);
-        pcr.APB_FREQ_CONF.write(saved.apb);
-        pcr.SYSCLK_CONF.write(saved.sys);
-        apply_bus_update(saved.rom_cpu_ticks_per_us);
+    pub inline fn restore_cpu_and_crypto(saved: Saved) void {
+        switch_or_reset(saved.source, saved.dividers, saved.rom_cpu_ticks_per_us);
+        pcr.SEC_CONF.modify(.{ .SEC_CLK_SEL = saved.crypto });
     }
 };
 
-inline fn apply_bus_update(rom_cpu_ticks_per_us: u32) void {
-    pcr.BUS_CLK_UPDATE.write(.{ .BUS_CLOCK_UPDATE = 1 });
-    for (0..1024) |_| {
-        if (pcr.BUS_CLK_UPDATE.read().BUS_CLOCK_UPDATE == 0) {
-            rrom.ets_update_cpu_frequency(rom_cpu_ticks_per_us);
-            return;
-        }
-    }
-    @import("../wdt.zig").H2_SleepGuard.reset_from_iram(0);
+inline fn switch_or_reset(source: h2.CPU_ClockSource, dividers: h2.Dividers, rom_cpu_ticks_per_us: u32) void {
+    h2.switch_clocks(source, dividers, rom_cpu_ticks_per_us) catch
+        @import("../wdt.zig").H2_SleepGuard.reset_from_iram(0);
 }

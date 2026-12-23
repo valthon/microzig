@@ -83,12 +83,14 @@ const SavedClocks = struct {
     frequencies: hal.clocks.Frequencies,
     mspi: u32,
     mspi_div: u32,
+    crypto: @FieldType(@TypeOf(p.PCR.SEC_CONF.read()), "SEC_CLK_SEL"),
 
     fn capture() error{ReadClocks}!SavedClocks {
         return .{
             .frequencies = hal.clocks.read_frequencies() orelse return error.ReadClocks,
             .mspi = p.PCR.MSPI_CONF.raw,
             .mspi_div = p.PCR.MSPI_CLK_CONF.raw,
+            .crypto = p.PCR.SEC_CONF.read().SEC_CLK_SEL,
         };
     }
 

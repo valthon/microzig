@@ -3,6 +3,7 @@ const microzig = @import("microzig");
 const PCR = microzig.chip.peripherals.PCR;
 const clocks = @import("../clocks.zig");
 const rom = @import("../rom.zig");
+const ecc_owner = @import("../ecc/owner.zig");
 
 pub const Error = clocks.Error;
 pub const sleep = clocks.sleep;
@@ -23,7 +24,7 @@ pub fn bus_clock_generation() u32 {
 
 pub const ValidationError = clocks.Error || error{ InvalidAhbClockFrequency, InvalidApbClockFrequency };
 
-const Dividers = struct {
+pub const Dividers = struct {
     cpu: u8,
     ahb: u8,
     apb: u8,
@@ -69,6 +70,19 @@ pub const CPU_ClockSource = enum(u2) {
     pll = 1,
     flash_pll = 3,
 };
+
+/// Source of CRYPTO_CLK, which clocks the AES, SHA, RSA, ECC, RSA_DS, HMAC,
+/// ECDSA_DS and XTS_AES (flash decryption) engines (ESP32-H2 TRM v1.2 Table
+/// 7.2-4, Register 7.72).
+pub const CryptoClock = microzig.chip.types.peripherals.PCR.CryptoClock;
+
+fn crypto_clock_for(source: CPU_ClockSource) CryptoClock {
+    return switch (source) {
+        .xtal => .xtal,
+        // ESP-IDF v6.1.1 esp_security/src/esp32h2/esp_crypto_clk.h.
+        .pll, .flash_pll => .pll_f96m,
+    };
+}
 
 pub const Frequencies = struct {
     cpu_clk_freq: u32,
@@ -126,6 +140,13 @@ pub const Config = struct {
         return .{ .cpu = cpu, .ahb = ahb, .apb = apb };
     }
 
+    /// Switches the CPU, bus and crypto clocks. Panics on an invalid
+    /// configuration, and while the BLE controller pins the clocks. ECC
+    /// calculates with interrupts enabled, so a change between a crystal and a
+    /// PLL CPU clock, which also changes the crypto clock, panics while another
+    /// task is in `hal.ecc`: serialize the two. A change that keeps the crypto
+    /// clock is safe during a calculation. Crypto engines that the application
+    /// drives itself must be idle.
     pub fn apply(config: Config) void {
         const div = config.dividers() catch |err| @panic(@errorName(err));
         const cs = microzig.interrupt.enter_critical_section();
@@ -135,27 +156,40 @@ pub const Config = struct {
             if (@import("esp32_h2_ble.zig").is_pinned()) @panic("ESP32-H2 BLE requires fixed CPU and APB clocks");
         }
 
-        // The image bootloader brings up BBPLL for PLL_F64M_CLK. Both
-        // PLL sources share BBPLL, which we leave on for flash.
+        const crypto = crypto_clock_for(config.cpu_clk_source);
+        const crypto_changes = PCR.SEC_CONF.read().SEC_CLK_SEL != crypto;
+        if (crypto_changes and ecc_owner.is_owned()) @panic("ESP32-H2 crypto clock change during an ECC calculation");
+
+        // The image bootloader brings up BBPLL for PLL_F64M_CLK. All
+        // PLL sources share BBPLL, which we leave on for flash, so both the
+        // old and the new crypto clock run throughout.
         // ESP-IDF v6.1.1 bootloader/Kconfig.projbuild and
         // esp_hw_support/port/esp32h2/rtc_clk.c.
-        PCR.CPU_FREQ_CONF.modify(.{ .CPU_DIV_NUM = div.cpu });
-        PCR.AHB_FREQ_CONF.modify(.{ .AHB_DIV_NUM = div.ahb });
-        PCR.SYSCLK_CONF.modify(.{ .SOC_CLK_SEL = @backingInt(config.cpu_clk_source) });
-        PCR.APB_FREQ_CONF.modify(.{ .APB_DIV_NUM = div.apb, .APB_DECREASE_DIV_NUM = 0 });
-
-        // ESP32-H2 TRM v1.2 §7.3.1 latches source and dividers together.
-        PCR.BUS_CLK_UPDATE.write(.{ .BUS_CLOCK_UPDATE = 1 });
-        for (0..1024) |_| {
-            if (PCR.BUS_CLK_UPDATE.read().BUS_CLOCK_UPDATE == 0) {
-                rom.functions.ets_update_cpu_frequency(config.cpu_clk_freq / 1_000_000);
-                @atomicStore(u32, &bus_generation, bus_clock_generation() +% 1, .monotonic);
-                return;
-            }
-        }
-        @panic("ESP32-H2 bus clock update did not complete");
+        switch_clocks(config.cpu_clk_source, div, config.cpu_clk_freq / 1_000_000) catch
+            @panic("ESP32-H2 bus clock update did not complete");
+        if (crypto_changes) PCR.SEC_CONF.modify(.{ .SEC_CLK_SEL = crypto });
+        @atomicStore(u32, &bus_generation, bus_clock_generation() +% 1, .monotonic);
     }
 };
+
+/// Switch the CPU and bus clocks. BBPLL must be stable if the source uses it.
+/// Sleep calls this from IRAM with the cache suspended.
+pub inline fn switch_clocks(source: CPU_ClockSource, div: Dividers, cpu_ticks_per_us: u32) error{Timeout}!void {
+    PCR.CPU_FREQ_CONF.modify(.{ .CPU_DIV_NUM = div.cpu });
+    PCR.AHB_FREQ_CONF.modify(.{ .AHB_DIV_NUM = div.ahb });
+    PCR.SYSCLK_CONF.modify(.{ .SOC_CLK_SEL = @backingInt(source) });
+    PCR.APB_FREQ_CONF.modify(.{ .APB_DIV_NUM = div.apb, .APB_DECREASE_DIV_NUM = 0 });
+
+    // ESP32-H2 TRM v1.2 §7.3.1 latches source and dividers together.
+    PCR.BUS_CLK_UPDATE.write(.{ .BUS_CLOCK_UPDATE = 1 });
+    for (0..1024) |_| {
+        if (PCR.BUS_CLK_UPDATE.read().BUS_CLOCK_UPDATE == 0) {
+            rom.functions.ets_update_cpu_frequency(cpu_ticks_per_us);
+            return;
+        }
+    }
+    return error.Timeout;
+}
 
 fn encode_divider(input: u32, output: u32) ?u8 {
     if (output == 0 or output > input or input % output != 0) return null;
@@ -194,12 +228,15 @@ pub fn read_frequencies() ?Frequencies {
     defer cs.leave();
 
     if (PCR.BUS_CLK_UPDATE.read().BUS_CLOCK_UPDATE != 0) return null;
-    const apb_config = PCR.APB_FREQ_CONF.read();
-    return decode_frequencies(PCR.SYSCLK_CONF.read().SOC_CLK_SEL, .{
+    return decode_frequencies(PCR.SYSCLK_CONF.read().SOC_CLK_SEL, read_dividers(), PCR.APB_FREQ_CONF.read().APB_DECREASE_DIV_NUM);
+}
+
+pub fn read_dividers() Dividers {
+    return .{
         .cpu = PCR.CPU_FREQ_CONF.read().CPU_DIV_NUM,
         .ahb = PCR.AHB_FREQ_CONF.read().AHB_DIV_NUM,
-        .apb = apb_config.APB_DIV_NUM,
-    }, apb_config.APB_DECREASE_DIV_NUM);
+        .apb = PCR.APB_FREQ_CONF.read().APB_DIV_NUM,
+    };
 }
 
 fn decode_frequencies(source_select: u2, div: Dividers, apb_decrease_div: u8) ?Frequencies {

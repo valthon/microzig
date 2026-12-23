@@ -1,6 +1,7 @@
 //! Synchronous ESP32-H2 light and deep sleep (H2 TRM v1.2 §§11.4–11.6).
 //! Foreground owns clocks, flash, sources and pads until return or reset.
 //! Quiesce peripherals, radio and console before entering. BLE images cannot enter sleep.
+//! Entry during an ECC calculation of another task returns error.Busy.
 const microzig = @import("microzig");
 const p = microzig.chip.peripherals;
 const gpio_regs = @import("gpio/esp32_c6.zig");
@@ -196,6 +197,8 @@ fn enter(config: Config, deep: bool) Error!WakeCause {
         @compileError("ESP32-H2 light and deep sleep are unavailable in a BLE image");
     const cs = microzig.interrupt.enter_critical_section();
     defer cs.leave();
+    // Sleep stops the crypto clock, and ECC calculates with interrupts enabled.
+    if (@import("ecc/owner.zig").is_owned()) return error.Busy;
     try lp.check_boot();
     try clock.check_profile();
     if (config.timer_ticks == null and config.gpio == null and config.ext1 == null and config.digital_gpio == null)
@@ -274,7 +277,7 @@ noinline fn request(saved: clock.Saved, target: ?u48, armed: *bool, guard: Guard
     if (target) |tick| {
         if (!lp.has_lead(tick)) {
             saved.restore_mspi();
-            saved.restore_cpu();
+            saved.restore_cpu_and_crypto();
             rom.Cache_Resume_ICache(autoload);
             return false;
         }
@@ -287,7 +290,7 @@ noinline fn request(saved: clock.Saved, target: ?u48, armed: *bool, guard: Guard
         const lead = tick -% d.request_tick;
         if (lead < lp.alarm_lead or lead >= lp.half_range) {
             saved.restore_mspi();
-            saved.restore_cpu();
+            saved.restore_cpu_and_crypto();
             rom.Cache_Resume_ICache(autoload);
             return false;
         }
@@ -315,7 +318,7 @@ noinline fn request(saved: clock.Saved, target: ?u48, armed: *bool, guard: Guard
     saved.restore_mspi();
     guard.milestone(@backingInt(RestoreStage.mspi), 0);
     d.restore_step(.mspi);
-    saved.restore_cpu();
+    saved.restore_cpu_and_crypto();
     guard.milestone(@backingInt(RestoreStage.bus), 0);
     d.restore_step(.bus);
     rom.Cache_Resume_ICache(autoload);
@@ -342,7 +345,7 @@ noinline fn reset_after_pll_failure(bench: bool) linksection(".ram_text") noretu
 
     analog.power_down_failed_pll();
     // Use the same host detach interval as H2 watchdog startup recovery.
-    // CPU and MSPI are on XTAL, with the ROM delay calibrated for 32 MHz.
+    // CPU, MSPI and crypto are on XTAL, with the ROM delay calibrated for 32 MHz.
     rom.ets_delay_us(100_000);
     analog.restore_pll(false) catch {
         analog.power_down_failed_pll();
