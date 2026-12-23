@@ -2290,8 +2290,8 @@ pub const State = struct {
             if (comptime enhanced) out.clear_security = true;
             if (wait == 0) return self.finish_tx(out, .sent, null);
             self.phase = .W;
-            // The MAC starts its ACK wait after TX, independently of launch
-            // latency. Use TX_DONE service as the watchdog's upper bound.
+            // The frame has ended, so the ACK has its whole wait from here. The
+            // MAC's own timeout can come later than this deadline.
             if (!stopped and !bits.peer_ack and !peer_reason and deferred_fault.* == null) {
                 self.timer_arm(out, .terminal, .peer, wait + 320);
             }
