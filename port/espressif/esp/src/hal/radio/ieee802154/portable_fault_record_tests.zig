@@ -5,6 +5,7 @@ const Radio = @import("drivers").base.IEEE802154_Radio;
 const core = @import("portable_core.zig");
 const record = core.fault_record;
 const Operation = @import("portable_queue.zig").Operation;
+const enhanced_mac = @import("portable_enhanced.zig");
 
 const t = std.testing;
 const State = core.State;
@@ -28,6 +29,10 @@ const enhanced_acked = [_]u8{ 0x61, 0xa8, 7, 0x34, 0x12, 1, 0, 3, 0, 'Q' };
 /// TX frames, sequence 9: without and with an ACK request.
 const tx_plain = [_]u8{ 1, 8, 9, 0x34, 0x12, 1, 0 };
 const tx_acked = [_]u8{ 0x21, 8, 9, 0x34, 0x12, 1, 0 };
+/// A secured TX frame, sequence 9, whose counter the driver assigns.
+const tx_secured = [_]u8{ 0x49, 0xa8, 9, 0x34, 0x12, 1, 0, 2, 0, 0x0d, 0, 0, 0, 0, 1, 7, 0, 0, 0, 0 };
+/// `Origin` code of a receive window's data context.
+const window_origin: u8 = 3;
 
 fn opt_in() !void {
     if (!record.enabled) return error.SkipZigTest;
@@ -79,6 +84,36 @@ const Bench = struct {
         try self.transmit(&tx_acked, false);
         self.service(.{ .bits = .{ .tx_end = true } });
         try t.expectEqual(core.Phase.W, self.state.phase);
+    }
+
+    /// Queue a timed TX far enough ahead that it waits in Q.
+    fn queue(self: *Bench, bytes: []const u8, cca: bool) !void {
+        try self.transmit_at(bytes, cca, self.mac.now + 50_000);
+        try t.expect(self.state.extension().timed.queued != null);
+    }
+
+    fn transmit_at(self: *Bench, bytes: []const u8, cca: bool, at: u64) !void {
+        const extension = self.state.extension();
+        extension.timed.offered = true;
+        var request: core.Tx = .{ .len = try self.state.stage_tx(bytes), .channel = channel, .cca = cca, .max_backoffs = 0, .retries = 0, .timed = at };
+        if (bytes[0] & 8 != 0) {
+            try extension.security.keys.install(&.{ .index = 1, .previous = @splat(1), .current = @splat(2), .next = @splat(3), .frame_counter = 9 });
+            var frame = tx_secured;
+            request.security = try enhanced_mac.codec.keys.TxPlan.prepare(&frame, .assign_counter);
+        }
+        try t.expectEqual(Reply.ok, self.call(.{ .tx = request }));
+    }
+
+    /// Serve the queued TX's far stage, which runs its launch stage.
+    fn launch(self: *Bench) void {
+        self.mac.now = self.mac.deadline.?;
+        self.service(.{});
+    }
+
+    /// Open a receive window that is due at once.
+    fn open_window(self: *Bench) Reply {
+        self.state.extension().timed.offered = true;
+        return self.call(.{ .receive_at = .{ .channel = channel, .start = self.mac.now, .duration = 100_000 } });
     }
 
     fn poll(self: *Bench) ?Radio.Event {
@@ -1382,4 +1417,317 @@ test "fault_record/ended RX: a handoff's release of an unproven context stores n
     try t.expectEqual(@as(u32, 1), bench.mac.stop_count);
     try t.expect(bench.state.data == null);
     try expect_no_bytes(try ended_rx(&bench));
+}
+
+/// The far stage of a queued TX over each owner Q waits on.
+const Base = enum {
+    I,
+    R,
+    Rw,
+
+    fn enter(base: Base, bench: *Bench) !void {
+        switch (base) {
+            .I => {},
+            .R => try bench.receive(),
+            .Rw => try t.expectEqual(Reply.ok, bench.open_window()),
+        }
+    }
+};
+
+test "fault_record/a fault in Q marks the queued TX and claims no TX context for it" {
+    try opt_in();
+    if (!core.enhanced) return error.SkipZigTest;
+    for ([_]Base{ .I, .R, .Rw }) |base| {
+        var bench: Bench = .{};
+        // The earlier TX leaves the base I, with no idle RX.
+        bench.state.generations[0].idle = false;
+        // An earlier TX leaves its ended snapshot.
+        try bench.transmit(&tx_plain, false);
+        bench.service(.{ .bits = .{ .tx_end = true } });
+        while (bench.poll()) |_| {}
+        try base.enter(&bench);
+        try bench.queue(&tx_acked, false);
+        bench.service(.{ .failure = .missing_capture });
+        const taken = try bench.expect(.snapshot_failure, .missing_capture);
+        try t.expect(taken.flags.tx_queued);
+        try t.expectEqual(record.Context.ended, taken.tx.context);
+        try t.expectEqual(Radio.TxStatus.sent, taken.tx_status().?);
+        try expect_header(&tx_plain, taken.tx.header);
+        try t.expectEqual(if (base == .I) core.Phase.I else core.Phase.R, taken.capture_phase().?);
+        try t.expect(bench.poll().? == .fault);
+        try t.expectEqual(Radio.TxStatus.failed, bench.poll().?.tx_done.status);
+        // A fault without a queued TX does not carry the mark.
+        try t.expectEqual(Reply.ok, bench.call(.{ .enable = true }));
+        try bench.receive();
+        bench.service(.{ .failure = .missing_capture });
+        try t.expect(!(try bench.take()).flags.tx_queued);
+    }
+}
+
+test "fault_record/a clock fault in Q is published with the queued TX marked" {
+    try opt_in();
+    if (!core.enhanced) return error.SkipZigTest;
+    var bench: Bench = .{};
+    try bench.queue(&tx_plain, false);
+    // The read that serves the radio deadline.
+    bench.mac.clock_reads_left = 0;
+    bench.state.dispatch_interrupt(&bench.mac);
+    const taken = try bench.expect(.clock_publication, .clock_stalled);
+    try t.expect(taken.flags.tx_queued);
+    try t.expectEqual(record.Context.none, taken.tx.context);
+}
+
+test "fault_record/launch stage: an unverified STOP of the RX owner keeps the TX queued" {
+    try opt_in();
+    if (!core.enhanced) return error.SkipZigTest;
+    for ([_]Base{ .R, .Rw }) |base| {
+        var bench: Bench = .{};
+        try base.enter(&bench);
+        try bench.queue(&tx_plain, false);
+        bench.mac.verified = false;
+        bench.launch();
+        try t.expectEqual(@as(u32, 0), bench.mac.timed_launches);
+        const taken = try bench.expect(.stop_unverified, .radio_timeout);
+        try t.expect(taken.flags.tx_queued);
+        try t.expectEqual(core.Stop.rx, taken.stop().?);
+        try t.expectEqual(taken.stop_target, taken.check_target);
+        try t.expectEqual(record.Context.none, taken.tx.context);
+    }
+}
+
+test "fault_record/launch stage: peer_slot_unavailable names the TX it launches" {
+    try opt_in();
+    if (!core.enhanced) return error.SkipZigTest;
+    for ([_]bool{ false, true }) |cca| for ([_]bool{ false, true }) |in_call| {
+        var bench: Bench = .{};
+        bench.state.queue.slots[17] = .quarantined;
+        bench.state.queue.slots[18] = .quarantined;
+        if (in_call) {
+            // Inside the stage lead: the launch stage runs in the call.
+            try bench.transmit_at(&tx_acked, cca, bench.mac.now + 520);
+        } else {
+            try bench.queue(&tx_acked, cca);
+            bench.launch();
+        }
+        const taken = try bench.expect(.peer_slot_unavailable, .event_reservation);
+        try t.expectEqual(@as(u32, 0), bench.mac.timed_launches);
+        try t.expect(!taken.flags.tx_queued);
+        try t.expectEqual(if (in_call) record.Origin.call(.tx) else record.Origin.interrupt, taken.origin);
+        try t.expectEqual(if (cca) core.Phase.C else core.Phase.T, taken.capture_phase().?);
+        try t.expectEqual(record.Context.live, taken.tx.context);
+        try t.expectEqual(taken.arm, taken.tx.arm);
+        try expect_header(&tx_acked, taken.tx.header);
+        try expect_no_stop(taken);
+    };
+}
+
+test "fault_record/launch stage: a clock fault at either read of the timed-launch call finds the TX live" {
+    try opt_in();
+    if (!core.enhanced) return error.SkipZigTest;
+    for ([_]@FieldType(TestMac, "launch_fault"){ .now1, .now2 }) |at| for ([_]bool{ false, true }) |cca| {
+        var bench: Bench = .{};
+        try bench.queue(&tx_plain, cca);
+        bench.mac.launch_fault = at;
+        bench.launch();
+        try t.expectEqual(@as(u32, 1), bench.mac.timed_launches);
+        const taken = try bench.expect(.clock_in_settlement, .clock_stalled);
+        try t.expect(!taken.flags.tx_queued);
+        try t.expectEqual(if (cca) core.Phase.C else core.Phase.T, taken.capture_phase().?);
+        try t.expectEqual(record.Context.live, taken.tx.context);
+        try t.expect(!taken.tx.flags.started);
+        try t.expectEqual(@as(u8, 0), taken.tx.attempts);
+        try expect_header(&tx_plain, taken.tx.header);
+        // The capture came before the teardown ended the launch route.
+        try t.expect(!bench.mac.launch_routed);
+    };
+}
+
+test "fault_record/terminal_watchdog of a timed C and T compares the deadline counted from the tick" {
+    try opt_in();
+    if (!core.enhanced) return error.SkipZigTest;
+    for ([_]bool{ false, true }) |cca| {
+        var bench: Bench = .{};
+        try bench.queue(&tx_acked, cca);
+        const tick = bench.state.extension().timed.queued.?.tick;
+        bench.launch();
+        const compare = bench.state.timers[@backingInt(core.Timer.terminal)];
+        try t.expect(compare.target > tick);
+        bench.mac.now = compare.target;
+        bench.service(.{});
+        const taken = try bench.expect(.terminal_watchdog, .radio_timeout);
+        try t.expectEqual(if (cca) core.Phase.C else core.Phase.T, taken.capture_phase().?);
+        try t.expectEqual(if (cca) core.Role.cca_tx else core.Role.tx, Record.role(taken.check_role).?);
+        try t.expectEqual(compare.target, taken.check_target);
+        try t.expectEqual(compare.generation, taken.terminal_generation);
+        try t.expectEqual(record.Context.live, taken.tx.context);
+        try expect_header(&tx_acked, taken.tx.header);
+        try expect_no_stop(taken);
+    }
+}
+
+test "fault_record/a fault in a timed TX's settlement names its site as in an untimed TX" {
+    try opt_in();
+    if (!core.enhanced) return error.SkipZigTest;
+    const Case = struct { cca: bool, bits: core.Bits, reason: u8, site: FaultSite };
+    for ([_]Case{
+        .{ .cca = false, .bits = .{ .tx_abort = true }, .reason = 20, .site = .sender_abort },
+        .{ .cca = true, .bits = .{ .tx_abort = true, .tx_sfd = true }, .reason = 25, .site = .cca_conflict },
+        .{ .cca = false, .bits = .{ .peer_ack = true }, .reason = 0, .site = .peer_ack_outside_wait },
+    }) |case| {
+        var bench: Bench = .{};
+        try bench.queue(&tx_plain, case.cca);
+        bench.launch();
+        bench.service(.{ .bits = case.bits, .tx_reason = case.reason });
+        const taken = try bench.expect(case.site, .producer_revocation);
+        try t.expectEqual(record.Context.live, taken.tx.context);
+        try expect_header(&tx_plain, taken.tx.header);
+    }
+}
+
+test "fault_record/an unverified STOP of a skew-stopped launch keeps the TX that ended missed" {
+    try opt_in();
+    if (!core.enhanced) return error.SkipZigTest;
+    var bench: Bench = .{};
+    try bench.queue(&tx_plain, false);
+    bench.mac.launch_skew_ticks = 1_000;
+    bench.mac.launch_latch = true;
+    bench.mac.verified = false;
+    bench.launch();
+    const taken = try bench.expect(.stop_unverified, .radio_timeout);
+    try t.expectEqual(core.Stop.tx, taken.stop().?);
+    try t.expect(taken.stop_flags.failed());
+    try expect_header(&tx_plain, taken.tx.header);
+    try t.expectEqual(taken.arm, taken.tx.arm);
+    try t.expect(!taken.tx.flags.started);
+}
+
+test "fault_record/launch stage: a refused launch whose engine stays selected names the TX that failed" {
+    try opt_in();
+    if (!core.enhanced) return error.SkipZigTest;
+    var bench: Bench = .{};
+    try bench.queue(&tx_secured, false);
+    bench.mac.corrupt_header = true;
+    bench.mac.security_bank.enable_stuck = true;
+    bench.launch();
+    try t.expect(!bench.mac.launch_routed);
+    const taken = try bench.expect(.security_engine_stuck, .producer_revocation);
+    try expect_header(&tx_secured, taken.tx.header);
+    try t.expectEqual(taken.arm, taken.tx.arm);
+    try t.expectEqual(@as(u8, 0), taken.tx.attempts);
+}
+
+test "fault_record/a receive window's arm and its call name themselves" {
+    try opt_in();
+    if (!core.enhanced) return error.SkipZigTest;
+    // A fault in Rw: the data context's origin is the window.
+    {
+        var bench: Bench = .{};
+        try t.expectEqual(Reply.ok, bench.open_window());
+        bench.service(.{ .bits = .{ .rx_sfd = true }, .rx_owned = true });
+        bench.mac.now += 5_000;
+        bench.service(.{});
+        const taken = try bench.expect(.terminal_watchdog, .radio_timeout);
+        try t.expectEqual(record.Context.live, taken.rx.context);
+        try t.expectEqual(window_origin, taken.rx.origin);
+        try t.expectEqual(@as(u8, channel), taken.rx.channel);
+    }
+    // A window whose RX does not start: the call's own dispatch.
+    {
+        var bench: Bench = .{};
+        bench.mac.startup_failure = .missing_capture;
+        try t.expectEqual(Reply{ .failure = error.Aborted }, bench.open_window());
+        const taken = try bench.expect(.startup_check, .missing_capture);
+        try t.expectEqual(record.Origin.call(.receive_at), taken.origin);
+        try t.expectEqual(window_origin, taken.rx.origin);
+    }
+}
+
+/// How a timed TX or a receive window ends without a fault.
+const Quiet = enum { past, skew, skew_stop, skew_stop_after_sfd, refused, busy_cca, sleep_in_q, sleep_in_t, owned_frame, park, window_end, window_cancel };
+
+test "fault_record/a timed operation that ends or is refused without a fault leaves no record" {
+    try opt_in();
+    if (!core.enhanced) return error.SkipZigTest;
+    for (std.enums.values(Quiet)) |end| {
+        if (end == .park and !parking) continue;
+        errdefer std.debug.print("ended by {s}\n", .{@tagName(end)});
+        var bench: Bench = .{};
+        const status: ?Radio.TxStatus = switch (end) {
+            .past => blk: {
+                try bench.transmit_at(&tx_plain, false, bench.mac.now);
+                break :blk .missed;
+            },
+            .skew, .skew_stop, .skew_stop_after_sfd => blk: {
+                try bench.queue(&tx_plain, false);
+                bench.mac.launch_skew_ticks = 1_000;
+                bench.mac.launch_latch = end != .skew;
+                if (end == .skew_stop_after_sfd) bench.mac.final = .{ .bits = .{ .tx_sfd = true } };
+                bench.launch();
+                break :blk if (end == .skew_stop_after_sfd) .failed else .missed;
+            },
+            .refused => blk: {
+                try bench.queue(&tx_secured, false);
+                bench.mac.corrupt_header = true;
+                bench.launch();
+                break :blk .failed;
+            },
+            .busy_cca => blk: {
+                try bench.queue(&tx_plain, true);
+                bench.launch();
+                bench.service(.{ .bits = .{ .tx_abort = true }, .tx_reason = 25 });
+                break :blk .channel_access_failure;
+            },
+            .sleep_in_q, .sleep_in_t => blk: {
+                try bench.queue(&tx_plain, false);
+                if (end == .sleep_in_t) bench.launch();
+                try t.expectEqual(Reply.ok, bench.call(.sleep));
+                break :blk .aborted;
+            },
+            // The launch stage retires an RX that owns a frame.
+            .owned_frame => blk: {
+                try bench.receive();
+                try bench.queue(&tx_plain, false);
+                bench.rx_dma(&acked);
+                bench.mac.now = bench.mac.deadline.?;
+                bench.service(.{ .bits = .{ .rx_sfd = true }, .rx_owned = true });
+                try t.expectEqual(core.Phase.T, bench.state.phase);
+                try expect_no_bytes(try ended_rx(&bench));
+                bench.service(.{ .bits = .{ .tx_end = true } });
+                break :blk .sent;
+            },
+            .park => blk: {
+                try bench.queue(&tx_plain, false);
+                bench.launch();
+                if (comptime parking) _ = try bench.state.park(&bench.mac, bench.mac.now + 10_000);
+                break :blk .missed;
+            },
+            .window_end => blk: {
+                try t.expectEqual(Reply.ok, bench.open_window());
+                bench.mac.now += 100_000;
+                bench.service(.{});
+                break :blk null;
+            },
+            .window_cancel => blk: {
+                try t.expectEqual(Reply.ok, bench.open_window());
+                try t.expectEqual(Reply.ok, bench.call(.{ .receive_at = .{ .channel = channel, .start = 0, .duration = 0 } }));
+                break :blk null;
+            },
+        };
+        try t.expect(!bench.state.fault_record_full());
+        try t.expectEqual(@as(u32, 0), bench.state.lifecycle.record.batch);
+        // A TX that reached its launch stage left its snapshot, with the
+        // status it reported; a TX that ended in Q had no context.
+        const snapshot = bench.state.lifecycle.record.ended_tx;
+        const launched = status != null and end != .sleep_in_q;
+        try t.expectEqual(launched, snapshot != null);
+        if (launched) try t.expectEqual(record.optional_code(status), snapshot.?.part.status);
+        if (status) |wanted| while (true) switch (bench.poll() orelse return error.NoTxDone) {
+            .tx_done => |done| {
+                try t.expectEqual(wanted, done.status);
+                break;
+            },
+            .fault => return error.Fault,
+            else => {},
+        };
+    }
 }

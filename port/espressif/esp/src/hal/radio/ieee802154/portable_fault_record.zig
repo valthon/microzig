@@ -115,7 +115,8 @@ pub const RxPart = extern struct {
     context: Context = .none,
     channel: u8 = 0,
     phase: u8 = 0,
-    /// `Origin` of the data context: ordinary, response or backoff.
+    /// `Origin` of the data context: ordinary, response, backoff or, with
+    /// the enhanced MAC, window.
     origin: u8 = 0,
     flags: Flags = .{},
     header_source: HeaderSource = .none,
@@ -168,7 +169,10 @@ pub const RecordFlags = packed struct(u16) {
     retiring_peer_held: bool = false,
     recovering: bool = false,
     quarantined: bool = false,
-    reserved: u9 = 0,
+    /// A timed TX was queued. It had not reached the MAC, so the TX part is an
+    /// earlier frame's.
+    tx_queued: bool = false,
+    reserved: u8 = 0,
 };
 
 /// `sample_age_us` when no settlement has run since Init.

@@ -404,7 +404,10 @@ fn timing_tx_case(iface: Interface, comptime use_cca: bool) !void {
     try expect(std.mem.eql(u8, &(try wait_control(iface, .timed_ready, exchange_us)), &payload));
     const frame = control_frame(.timed_data, sender, payload);
     const name = if (use_cca) "timed_tx_cca" else "timed_tx";
-    const tolerance = @as(u64, (try iface.clock_accuracy()).uncertainty_10us) * 10;
+    // Never early beyond the SFD error; late by at most that error plus the
+    // declared launch lateness (ieee802154-enhanced.md decision 6).
+    const uncertainty = @as(i64, (try iface.clock_accuracy()).uncertainty_10us) * 10;
+    const lateness: i64 = try iface.tx_at_lateness_us();
     for (0..timing_attempts) |_| {
         const requested = iface.now_us() +| timing_request_lead_us;
         try iface.transmit(&.{
@@ -421,7 +424,8 @@ fn timing_tx_case(iface: Interface, comptime use_cca: bool) !void {
         const setup = hardware.enhanced_timing().launch_setup_us orelse return error.MissingLaunchTiming;
         const offset = @as(i64, @intCast(captured)) - @as(i64, @intCast(requested));
         const heard = try wait_control(iface, .timed_heard, exchange_us);
-        harness.check(suite, name, @abs(offset) <= tolerance and std.mem.eql(u8, &heard, &payload), "cc1_to_arm_us={d} sfd_error_us={d}", .{ setup, offset });
+        const on_time = offset >= -uncertainty and offset <= uncertainty + lateness;
+        harness.check(suite, name, on_time and std.mem.eql(u8, &heard, &payload), "cc1_to_arm_us={d} sfd_error_us={d}", .{ setup, offset });
         return;
     }
     return error.TimedTxMissed;

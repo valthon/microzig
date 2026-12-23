@@ -445,6 +445,32 @@ test "timed TX uses local SFD time, honors timed CCA and misses past deadlines" 
     try equal(@as(usize, 1), medium.frames().len);
 }
 
+test "timed TX with a lateness setting puts its SFD that late and declares it" {
+    var medium = sim.Medium.init(std.testing.allocator, 1);
+    defer medium.deinit();
+    const device = try add(&medium, 1, .{ .offset_us = 800, .ppm = 200 });
+    const tx = device.radio();
+    const rx = (try add(&medium, 2, .{ .offset_us = 600, .ppm = -200 })).radio();
+    try equal(@as(u16, 0), try tx.tx_at_lateness_us());
+    device.tx_at_lateness_us = 7;
+    try equal(@as(u16, 7), try tx.tx_at_lateness_us());
+    medium.advance(100_000);
+    try rx.set_rx_on_when_idle(false);
+    try rx.receive_at(channel, 101_570, 20);
+    try tx.transmit(&.{ .bytes = &broadcast, .channel = channel, .tx_at_us = 101_820, .max_frame_retries = 0 });
+    medium.run_until(100_846);
+    try equal(@as(usize, 0), medium.frames().len);
+    medium.advance(1);
+    try equal(@as(usize, 1), medium.frames().len);
+    // The frame starts 7 us after the on-tick test's 100_840.
+    try equal(@as(u64, 100_847), medium.frames()[0].start_us);
+    medium.run_until(101_007);
+    try equal(@as(?u64, 101_827), tx.poll().?.tx_started.timestamp_us);
+    medium.advance(1000);
+    try equal(.sent, tx.poll().?.tx_done.status);
+    try equal(@as(?u64, 101_586), (try receive(rx)).timestamp_us);
+}
+
 test "a receive window keeps its own end until its successor starts" {
     var medium = sim.Medium.init(std.testing.allocator, 3);
     defer medium.deinit();

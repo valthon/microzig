@@ -6,10 +6,12 @@ const Cutoff = @import("../ieee802154_coex.zig").Cutoff;
 const common = @import("../../radio.zig");
 const core = @import("portable_core.zig");
 const fault_record_types = @import("portable_fault_record.zig");
+const Operation = @import("portable_queue.zig").Operation;
 const enhanced_mac = @import("portable_enhanced.zig");
 const entropy = @import("portable_entropy.zig");
 const rng = @import("../../rng.zig");
 const mac = @import("portable_mac.zig");
+const qualification = @import("portable_qualification.zig");
 const trace = @import("portable_trace.zig");
 const lifecycle = @import("portable_lifecycle.zig");
 const variant = @import("portable_variant.zig");
@@ -26,6 +28,31 @@ pub const CcaCharges = trace.CcaCharges;
 pub const FilterProbe = mac.FilterProbe;
 pub const SfdBracket = mac.SfdBracket;
 pub const Bench_K = mac.Bench_K;
+pub const LaunchBench = mac.LaunchBench;
+pub const LaunchProbe = mac.LaunchProbe;
+pub const LaunchMark = enhanced_mac.LaunchMark;
+pub const timed_stage_lead_us = enhanced_mac.timed_stage_lead_us;
+pub const irq_entry_allowance_us = enhanced_mac.irq_entry_allowance_us;
+pub const timed_stage_work_us = enhanced_mac.timed_stage_work_us;
+pub const tx_preparation_lead_us = enhanced_mac.tx_preparation_lead_us;
+pub const timed_launch_margin_us = enhanced_mac.timed_launch_margin_us;
+pub const timed_launch_skew_us = enhanced_mac.timed_launch_skew_us;
+pub const window_service_guard_us = enhanced_mac.window_service_guard_us;
+pub const tx_command_late_tolerance_us = enhanced_mac.tx_command_late_tolerance_us;
+pub const tx_launch_steps_us = enhanced_mac.tx_launch_steps_us;
+pub const window_open_lead_us = enhanced_mac.window_open_lead_us;
+pub const window_close_latency_us = enhanced_mac.window_close_latency_us;
+pub const TickSpan = mac.TickSpan;
+/// What can keep the driver Busy, for the timed-launch bench.
+pub const Occupancy = struct {
+    phase: core.Phase,
+    owned: bool,
+    sfd_us: ?u64,
+    terminal_role: ?core.Role,
+    terminal_us: u64,
+    tx_dma_live: bool,
+    tx_credit: ?u8,
+};
 pub const k_budget_us = @import("portable_coex_recovery.zig").k_budget_us;
 pub const rx_hold_us = core.rx_hold_us;
 /// The shared reset bench's owed stimulus wait record.
@@ -33,6 +60,11 @@ pub const OwedWait = core.OwedWait;
 pub const park_lost_to_hold = core.park_lost_to_hold;
 /// Indexes `GrantCounts` from `Radio.coex_grant_counts`.
 pub const CoexLoss = @import("../ieee802154_coex.zig").Loss;
+
+/// Launch tick to `tx_at_us`.
+pub fn timed_launch_offset_us(chained: bool) u32 {
+    return enhanced_mac.timed_launch_offset_us(variant.is_h2, chained);
+}
 
 const Interface = microzig.drivers.base.IEEE802154_Radio;
 const irq = microzig.cpu.interrupt;
@@ -132,6 +164,23 @@ const Lifecycle = lifecycle.Adapter(Radio, struct {
     }
 });
 
+const image: qualification.Image = .{
+    .is_h2 = variant.is_h2,
+    .mode = @import("builtin").mode,
+    .coexistence = variant.pair,
+    .fault_record = core.recording,
+    .launch_bench = mac.launch_bench,
+};
+/// Whether this image can offer timed TX and receive windows. `Radio.init`
+/// also requires the CPU clock that their budgets were measured at.
+pub const timing_qualified = core.enhanced and image.qualified();
+
+fn cpu_frequency() ?u32 {
+    if (!variant.is_h2) return @import("../../clocks/esp32_c6_pll.zig").read_cpu_frequency();
+    const clocks = @import("../../clocks/esp32_h2.zig").read_frequencies() orelse return null;
+    return clocks.cpu_clk_freq;
+}
+
 extern const __esp154_portable_iram: u8;
 
 var owner: ?*Radio = null;
@@ -146,7 +195,9 @@ fn irq_entry(_: *microzig.cpu.TrapFrame) linksection(".ram_text") callconv(.c) v
     if (@hasDecl(@import("root"), "esp_ieee802154_usj_overlap"))
         self.executor.bench.usj_overlap = @import("root").esp_ieee802154_usj_overlap();
     self.executor.set_dispatch_origin(.slot29);
+    self.executor.mark_interrupt(true);
     defer {
+        self.executor.mark_interrupt(false);
         self.executor.set_dispatch_origin(.foreground);
         if (@hasDecl(@import("root"), "esp_ieee802154_usj_overlap")) self.executor.bench.usj_overlap = false;
     }
@@ -162,7 +213,10 @@ pub const Radio = struct {
     pub const InitError = if (variant.is_h2) Interface.Error || std.mem.Allocator.Error else Interface.Error || common.InitError;
 
     /// Initialize this stationary handle and reserve the route. Enable
-    /// acquires the PHY and maps the two interrupt sources.
+    /// acquires the PHY and maps the two interrupt sources. Timed TX and
+    /// receive windows are offered only at the CPU clock they were measured
+    /// at, read here: 80 MHz or more on the C6, 96 MHz on the H2. The
+    /// application must not lower it until `deinit`.
     pub fn init(self: *Radio, allocator: std.mem.Allocator) InitError!void {
         // Require the linker layout that keeps the compiler's anonymous
         // ISR constants in RAM with the executable code.
@@ -180,6 +234,11 @@ pub const Radio = struct {
                 @compileError("portable IEEE 802.15.4 wake collides with the H2 PHY scheduler");
             if (!variant.is_h2 and rtos.enable and (rtos.interrupt == mac.slot or rtos.cpu_interrupt == option.wake))
                 @compileError("portable IEEE 802.15.4 IRQ resources collide with RTOS");
+            // esp-openthread.md proposal 8: the radio deadline's alarm.
+            if (core.enhanced and (mac.deadline_alarm == rtos.systimer_alarm or
+                (variant.is_h2 and mac.deadline_alarm == .alarm0) or
+                (@import("../radios.zig").association_pause_selected and mac.deadline_alarm == .alarm1)))
+                @compileError("portable IEEE 802.15.4 radio deadline alarm collides");
             if (variant.pair) {
                 const common_slot = microzig.options.hal.radio.interrupt;
                 const ble = microzig.options.hal.radio.radios.ble;
@@ -199,6 +258,7 @@ pub const Radio = struct {
             self.rf = .{};
             if (variant.pair) self.enrolled = false;
             try as_void(self.dispatch_locked(.{ .init = true }));
+            if (comptime core.enhanced) self.state.extension().timed.offered = image.offered(cpu_frequency());
             owner = self;
             if (variant.pair) pair_admission.set_owner_locked(@import("../callback_context.zig").current_task());
         }
@@ -513,7 +573,10 @@ pub const Radio = struct {
         pair_admission.service_owner();
     }
 
+    /// Take the interface after `init`, which decides whether it has the
+    /// calls for timed operations.
     pub fn ieee802154_radio(self: *Radio) Interface {
+        if (core.enhanced and !self.state.offers_timing()) return .{ .ptr = self, .vtable = &untimed_vtable };
         return .{ .ptr = self, .vtable = &vtable };
     }
 
@@ -757,6 +820,117 @@ pub const Radio = struct {
         return if (self.executor.clock_fault) null else result;
     }
 
+    /// Hold the next timed launch until `hold_us` after its TIMER0 overflow,
+    /// before the driver's skew check, so that the check stops it in the ramp.
+    /// Null takes back a hold no launch has used.
+    pub fn bench_hold_next_launch(self: *Radio, hold_us: ?u32) void {
+        if (!mac.launch_bench) @compileError("select the timed-launch bench");
+        const cs = microzig.interrupt.enter_critical_section();
+        defer cs.leave();
+        self.executor.launch_bench_state.hold_us = hold_us;
+    }
+
+    /// What can keep the driver Busy now.
+    pub fn bench_occupancy(self: *Radio) Occupancy {
+        if (!mac.launch_bench) @compileError("select the timed-launch bench");
+        const cs = microzig.interrupt.enter_critical_section();
+        defer cs.leave();
+        const state = &self.state;
+        const terminal = &state.timers[@backingInt(core.Timer.terminal)];
+        return .{
+            .phase = state.phase,
+            .owned = if (state.data) |data| data.owned else false,
+            .sfd_us = if (state.data) |data| data.sfd else null,
+            .terminal_role = terminal.role,
+            .terminal_us = terminal.target,
+            .tx_dma_live = state.tx_dma_live,
+            .tx_credit = state.queue.credits[@backingInt(Operation.tx)],
+        };
+    }
+
+    /// The last frame handed to the MAC, PHR first. Call it after `tx_done`.
+    pub fn bench_copy_tx(self: *Radio) [128]u8 {
+        if (!mac.launch_probe) @compileError("select the timed-launch measurement");
+        const cs = microzig.interrupt.enter_critical_section();
+        defer cs.leave();
+        return self.state.tx_dma;
+    }
+
+    /// The last timed launch's record, once.
+    pub fn bench_take_launch(self: *Radio) ?LaunchBench.Record {
+        if (!mac.launch_bench) @compileError("select the timed-launch bench");
+        const cs = microzig.interrupt.enter_critical_section();
+        defer cs.leave();
+        defer self.executor.launch_bench_state.record = null;
+        return self.executor.launch_bench_state.record;
+    }
+
+    /// The MAC's reason for the first TX abort since the last call.
+    pub fn bench_take_tx_abort(self: *Radio) ?u8 {
+        if (!mac.launch_bench) @compileError("select the timed-launch bench");
+        const cs = microzig.interrupt.enter_critical_section();
+        defer cs.leave();
+        defer self.executor.launch_bench_state.tx_abort = null;
+        return self.executor.launch_bench_state.tx_abort;
+    }
+
+    /// Let launches past the driver's skew limit and start the launch stage
+    /// earlier. A launch made with either says nothing about the driver.
+    pub fn bench_override_launch(self: *Radio, skew_limit_us: ?u32, extra_lead_us: u32) void {
+        if (!mac.launch_probe) @compileError("select the timed-launch measurement");
+        const cs = microzig.interrupt.enter_critical_section();
+        defer cs.leave();
+        self.executor.launch_bench_state.probe.skew_limit_us = skew_limit_us;
+        self.state.extension().timed.bench_extra_lead_us = extra_lead_us;
+    }
+
+    /// The first quiet close since the last call, once it has ended.
+    pub fn bench_take_close(self: *Radio) ?LaunchProbe.Close {
+        if (!mac.launch_probe) @compileError("select the timed-launch measurement");
+        const cs = microzig.interrupt.enter_critical_section();
+        defer cs.leave();
+        const probe = &self.executor.launch_bench_state.probe;
+        defer probe.close = null;
+        probe.closing = false;
+        return probe.close;
+    }
+
+    /// The first window start since the last call.
+    pub fn bench_take_open(self: *Radio) ?LaunchProbe.Open {
+        if (!mac.launch_probe) @compileError("select the timed-launch measurement");
+        const cs = microzig.interrupt.enter_critical_section();
+        defer cs.leave();
+        defer self.executor.launch_bench_state.probe.open = null;
+        return self.executor.launch_bench_state.probe.open;
+    }
+
+    /// The last untimed command that waited for its CSL time, once.
+    pub fn bench_take_untimed(self: *Radio) ?LaunchProbe.Untimed {
+        if (!mac.launch_probe) @compileError("select the timed-launch measurement");
+        const cs = microzig.interrupt.enter_critical_section();
+        defer cs.leave();
+        defer self.executor.launch_bench_state.probe.untimed = null;
+        return self.executor.launch_bench_state.probe.untimed;
+    }
+
+    /// The radio is enabled and has no operation in progress.
+    pub fn bench_launch_costs(self: *Radio) LaunchProbe.Costs {
+        if (!mac.launch_probe) @compileError("select the timed-launch measurement");
+        const cs = microzig.interrupt.enter_critical_section();
+        defer cs.leave();
+        // In RAM, as the launch is: inlined here it would run from flash.
+        return @call(.never_inline, Executor.measure_costs, .{&self.executor});
+    }
+
+    /// Bracket the next SFD latch in raw SYSTIMER unit 0 ticks, masking
+    /// interrupts until it appears or `timeout_us` has passed.
+    pub fn bench_bracket_sfd_ticks(self: *Radio, receive: bool, timeout_us: u32) ?TickSpan {
+        if (!mac.launch_bench) @compileError("select the timed-launch bench");
+        const cs = microzig.interrupt.enter_critical_section();
+        defer cs.leave();
+        return self.executor.bracket_sfd_ticks(receive, timeout_us);
+    }
+
     const release_idle_rf = if (variant.pair) release_pair_rf else Lifecycle.release_idle_rf;
 
     fn release_pair_rf(self: *Radio) void {
@@ -908,6 +1082,8 @@ pub const Radio = struct {
     }
 
     pub fn pause_sleep_locked(self: *Radio) void {
+        // Windows open no RX while the pause holds (esp-openthread.md proposal 12).
+        if (comptime core.enhanced) self.state.extension().timed.hold_windows = true;
         as_void(self.settle_locked(.sleep)) catch {
             if (!pause.cleanup_owned_locked(self)) @import("../fatal.zig").panic("association pause Sleep failed");
         };
@@ -924,7 +1100,13 @@ pub const Radio = struct {
         };
         if (idle) as_void(self.settle_locked(.{ .setting = .{ .idle = true } })) catch {
             if (!pause.cleanup_owned_locked(self)) @import("../fatal.zig").panic("association pause idle RX restore failed");
+            return;
         };
+        // After Enable and idle RX, the continuation opens a still-due window.
+        if (comptime core.enhanced) {
+            self.state.extension().timed.hold_windows = false;
+            if (self.state.phase != .D) self.state.dispatch_interrupt(&self.executor);
+        }
     }
 
     pub fn pause_cleanup_rf(self: *Radio) void {
@@ -1093,10 +1275,13 @@ pub const Radio = struct {
         {
             const cs = microzig.interrupt.enter_critical_section();
             defer cs.leave();
+            // Without the opt-in the reducer refuses a timed TX, echo or not.
+            if (observe_echo and core.enhanced) if (core.echo_refusal(request.tx_at_us != null)) |err| return err;
+            if (core.enhanced and request.tx_at_us != null and !self.state.offers_timing()) return error.Unsupported;
             if (self.state.phase == .D) return error.InvalidState;
             if (comptime pause.selected) {
                 if (pause.held_locked(self)) {
-                    if (request.tx_at_us != null) return error.Unsupported;
+                    if (!core.enhanced and request.tx_at_us != null) return error.Unsupported;
                     return error.Busy;
                 }
             }
@@ -1119,7 +1304,7 @@ pub const Radio = struct {
             .cca = request.csma_ca,
             .max_backoffs = request.max_csma_backoffs,
             .retries = request.max_frame_retries,
-            .timed = request.tx_at_us != null,
+            .timed = if (core.enhanced) request.tx_at_us else request.tx_at_us != null,
             .power = if (request.tx_power) |dbm| variant.effective_power(dbm) else null,
             .entropy = csma_entropy,
             .security = security,
@@ -1251,11 +1436,19 @@ const vtable: Interface.VTable = .{
     .set_csl = if (core.enhanced) Adapter.set_csl else null,
     .set_csl_sample_time = if (core.enhanced) Adapter.set_csl_sample_time else null,
     .clock_accuracy = if (core.enhanced) Adapter.clock_accuracy else null,
+    .tx_at_lateness_us = if (enhanced_mac.tx_at_lateness_us != null) Adapter.tx_at_lateness_us else null,
     .set_ack_probing = if (core.enhanced) Adapter.set_ack_probing else null,
     .set_accept_unaddressed = if (core.enhanced) Adapter.set_accept_unaddressed else null,
+    .receive_at = if (core.enhanced) Adapter.receive_at else null,
 };
 
+const untimed_vtable = qualification.untimed(vtable);
+
 const Adapter = struct {
+    fn receive_at(ptr: *anyopaque, channel: u8, start_us: u64, duration_us: u32) Interface.Error!void {
+        return as_void(from(ptr).dispatch(.{ .receive_at = .{ .channel = channel, .start = start_us, .duration = duration_us } }));
+    }
+
     fn set_coordinator(ptr: *anyopaque, enabled: bool) void {
         _ = from(ptr).dispatch(.{ .setting = .{ .coordinator = .{ .enabled = enabled } } });
     }
@@ -1298,6 +1491,10 @@ const Adapter = struct {
         return option.clock_accuracy;
     }
 
+    fn tx_at_lateness_us(_: *anyopaque) u16 {
+        return enhanced_mac.tx_at_lateness_us.?;
+    }
+
     fn set_ack_probing(ptr: *anyopaque, peer: Interface.Peer, metrics: Interface.LinkMetrics) Interface.Error!void {
         const cs = microzig.interrupt.enter_critical_section();
         defer cs.leave();
@@ -1306,8 +1503,8 @@ const Adapter = struct {
         try self.state.extension().security.set_probe(peer, metrics);
     }
 
-    fn capabilities(_: *anyopaque) Interface.Capabilities {
-        return core.State.capabilities;
+    fn capabilities(ptr: *anyopaque) Interface.Capabilities {
+        return if (core.enhanced) from(ptr).state.reported_capabilities() else core.State.capabilities;
     }
     fn now_us(ptr: *anyopaque) u64 {
         return from(ptr).observe(.now_us).time;

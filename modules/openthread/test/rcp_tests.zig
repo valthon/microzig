@@ -832,6 +832,32 @@ test "a log from a radio platform callback waits for the complete property respo
     try equal(null, try reader.next());
 }
 
+test "the CSL uncertainty property adds the radio's launch lateness" {
+    var medium = sim.Medium.init(std.testing.allocator, 12);
+    defer medium.deinit();
+    var script: Script = .{};
+    var rcp: Rcp = undefined;
+    const device = try init(&rcp, &medium, &script, true);
+    defer rcp.deinit();
+    rcp.process();
+    rcp.process();
+    // SPINEL_PROP_RCP_CSL_UNCERTAINTY, 0x805: the simulated SFD error is zero,
+    // so the value is the lateness rounded up to 10 us units.
+    const get_uncertainty = [_]u8{ 0x81, 2, 0x85, 0x10 };
+    for ([_]struct { lateness_us: u16, units: u8 }{
+        .{ .lateness_us = 0, .units = 0 },
+        .{ .lateness_us = 3, .units = 1 },
+        .{ .lateness_us = 25, .units = 3 },
+    }) |case| {
+        device.tx_at_lateness_us = case.lateness_us;
+        script.len = 0;
+        command(&rcp, &script, &get_uncertainty);
+        rcp.process();
+        var reader: WireReader = .{ .wire = script.output[0..script.len] };
+        try std.testing.expectEqualSlices(u8, &.{ 0x81, 6, 0x85, 0x10, case.units }, (try reader.next()).?);
+    }
+}
+
 test "raw sleep defers through admitted work and PHY disable cancels it" {
     const Work = enum { staged, active, retry, staged_scan, scan };
     for ([_]bool{ false, true }) |disable| {

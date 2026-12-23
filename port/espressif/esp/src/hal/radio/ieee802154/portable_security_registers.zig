@@ -1,5 +1,5 @@
 //! Shared MAC security register programming and readback for TX and enhanced ACK.
-const std = @import("std");
+const words = @import("words.zig");
 
 pub const Word = enum {
     SEC_KEY0,
@@ -16,16 +16,16 @@ pub const Control = struct { enabled: bool, payload: u7 };
 
 pub fn program(bus: anytype, key: *const [16]u8, extended: [8]u8, payload: u7) bool {
     inline for (key_words, 0..) |reg, i|
-        bus.write_security_word(reg, std.mem.readInt(u32, key[i * 4 ..][0..4], .little));
+        bus.write_security_word(reg, words.load(key[i * 4 ..][0..4]));
     inline for (address_words, 0..) |reg, i|
-        bus.write_security_word(reg, std.mem.readInt(u32, extended[i * 4 ..][0..4], .little));
+        bus.write_security_word(reg, words.load(extended[i * 4 ..][0..4]));
     bus.write_security_control(.{ .enabled = true, .payload = payload });
     bus.security_fence();
     var verified = true;
     inline for (key_words, 0..) |reg, i|
-        verified = (bus.read_security_word(reg) == std.mem.readInt(u32, key[i * 4 ..][0..4], .little)) and verified;
+        verified = (bus.read_security_word(reg) == words.load(key[i * 4 ..][0..4])) and verified;
     inline for (address_words, 0..) |reg, i|
-        verified = (bus.read_security_word(reg) == std.mem.readInt(u32, extended[i * 4 ..][0..4], .little)) and verified;
+        verified = (bus.read_security_word(reg) == words.load(extended[i * 4 ..][0..4])) and verified;
     const control = bus.read_security_control();
     return verified and control.enabled and control.payload == payload;
 }

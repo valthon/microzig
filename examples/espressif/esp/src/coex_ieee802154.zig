@@ -14,6 +14,7 @@ const Wifi = @import("coex_ieee802154_wifi.zig");
 const Ble = @import("coex_ieee802154_ble.zig");
 const peer = if (options.wifi) Wifi else Ble;
 const qualification = @import("coex_qualification.zig");
+const stack_usage = @import("stack_usage.zig");
 const peer_154 = options.ieee802154_peer orelse 3;
 const triple = options.wifi and options.ble;
 const use_peer = options.use_wifi or options.use_ble;
@@ -85,7 +86,7 @@ comptime {
 const clock_config: hal.clocks.Config = .init_comptime(160_000_000);
 
 pub fn init() void {
-    paint_main_stack();
+    main_stack = .paint(stack_bottom());
     hal.init_sequence(clock_config);
 }
 
@@ -93,9 +94,8 @@ const debug_wifi = options.debug_build and options.wifi;
 const use_local_heap = !debug_wifi and !triple;
 const local_stack_reserve = 24 * 1024;
 const minimum_stack_headroom = 2 * 1024;
-const stack_paint: u32 = 0x8ab6_e529;
 extern var microzig_heap_start: u8;
-var stack_painted_to: usize = 0;
+var main_stack: ?stack_usage.Main = null;
 
 fn stack_bottom() usize {
     const static_end = @intFromPtr(&microzig_heap_start);
@@ -103,37 +103,13 @@ fn stack_bottom() usize {
     return if (use_local_heap) @max(static_end, top -| local_stack_reserve) else static_end;
 }
 
-noinline fn paint_main_stack() void {
-    const cs = microzig.interrupt.enter_critical_section();
-    defer cs.leave();
-    const bottom = stack_bottom();
-    // RISC-V frames have no red zone. Sample after the prologue and paint
-    // strictly below sp, with interrupts masked until the stores finish.
-    const sp = asm volatile ("mv %[sp], sp"
-        : [sp] "=r" (-> usize),
-        :
-        : .{ .memory = true });
-    var address = bottom;
-    while (address < sp) : (address += @sizeOf(u32)) {
-        const word: *volatile u32 = @ptrFromInt(address);
-        word.* = stack_paint;
-    }
-    stack_painted_to = @max(bottom, sp);
-}
-
 noinline fn report_main_stack() bool {
-    const bottom = stack_bottom();
-    const total = @intFromPtr(microzig.utilities.end_of_stack) - bottom;
-    if (stack_painted_to == 0) {
-        std.log.err("COEX main_stack high_water_bytes=unavailable total_bytes={d}", .{total});
+    const stack = main_stack orelse {
+        std.log.err("COEX main_stack high_water_bytes=unavailable total_bytes={d}", .{@intFromPtr(microzig.utilities.end_of_stack) - stack_bottom()});
         return false;
-    }
-    var address = bottom;
-    while (address < stack_painted_to) : (address += @sizeOf(u32)) {
-        const word: *const volatile u32 = @ptrFromInt(address);
-        if (word.* != stack_paint) break;
-    }
-    const untouched = address - bottom;
+    };
+    const total = stack.len();
+    const untouched = stack.untouched();
     std.log.info("COEX main_stack high_water_bytes={d} total_bytes={d} untouched_bytes={d}", .{
         total - untouched, total, untouched,
     });

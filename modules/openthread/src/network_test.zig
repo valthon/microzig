@@ -533,6 +533,41 @@ test "CSL delivers queued echo with secured enhanced ACKs and no child poll" {
     try network.audit();
 }
 
+test "CSL reaches the child when the parent launches every timed TX late by its declared bound" {
+    var devices: [2]Device = undefined;
+    var network: Network = undefined;
+    network.init(&devices, 14);
+    devices[0].radio.oscillator = .{ .offset_us = 31_000, .ppm = 15 };
+    devices[1].radio.oscillator = .{ .offset_us = 89_000, .ppm = -20 };
+    defer network.deinit();
+    const leader = &devices[0];
+    const child = &devices[1];
+    leader.radio.tx_at_lateness_us = 30;
+    try network.form(leader);
+    try attach(&network, child, false);
+    {
+        const scope = child.node.enter();
+        defer scope.leave();
+        try ok(c.otLinkSetCslPeriod(child.node.instance, 160_000));
+        try ok(c.otLinkSetCslTimeout(child.node.instance, 30));
+    }
+    try network.run(5 * second);
+    try std.testing.expect(c.otLinkIsCslEnabled(child.node.instance));
+    var parent: abi.RouterInfo = undefined;
+    {
+        const scope = child.node.enter();
+        defer scope.leave();
+        try ok(abi.otThreadGetParentInfo(child.node.instance, &parent));
+    }
+    // The simulated SFD error is zero: the parent advertises 30 us as three 10 us units.
+    try std.testing.expectEqual(@as(u8, 3), parent.mCslUncertainty);
+    const since = network.medium.frames().len;
+    try network.ping(leader, child, 16);
+    try std.testing.expectEqual(0, count_frames(&network, child, since, .poll));
+    try std.testing.expect(count_frames(&network, leader, since, .timed_tx) > 0);
+    try network.audit();
+}
+
 const Scan = struct {
     pan: u16,
     found: bool = false,

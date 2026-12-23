@@ -8,6 +8,7 @@ const Cutoff = @import("../ieee802154_coex.zig").Cutoff;
 const core = @import("portable_core.zig");
 const timing = @import("portable_timing.zig");
 const enhanced_mac = @import("portable_enhanced.zig");
+const launch_waits = @import("portable_launch_waits.zig");
 const security = @import("security.zig");
 const ack_aes = @import("ack_aes.zig");
 const trace_types = @import("portable_trace.zig");
@@ -25,6 +26,14 @@ extern fn ieee802154_txon_delay_set() void;
 extern fn bt_bb_get_cur_rx_info() u32;
 
 pub const slot: microzig.cpu.Interrupt = .interrupt29;
+const systimer = microzig.hal.systimer;
+/// The radio deadline comparator (esp-openthread.md proposal 8): the root
+/// decl `ieee802154_deadline_alarm` picks the SYSTIMER alarm, default
+/// `alarm2`. Only `ieee802154_enhanced` images use it.
+pub const deadline_alarm: systimer.Alarm = if (@hasDecl(@import("root"), "ieee802154_deadline_alarm"))
+    @import("root").ieee802154_deadline_alarm
+else
+    .alarm2;
 const coex = @import("../ieee802154_coex.zig");
 const pair_enabled = variant.pair;
 const bench_diagnostics = pair_enabled and coex.bench_diagnostics;
@@ -103,6 +112,161 @@ const H2_DMA_Fault = struct {
     tx_address: u32,
     rx_address: u32,
     exceptions: [4]struct { status: u2, master: u5, mode: u2, address: u32 },
+};
+
+/// The timed-launch self-test: the image root declares `esp_ieee802154_launch_bench`.
+pub const launch_bench = core.enhanced and @hasDecl(root, "esp_ieee802154_launch_bench") and root.esp_ieee802154_launch_bench;
+
+/// The timed-launch measurement, on top of the self-test's bench.
+pub const launch_probe = launch_bench and enhanced_mac.launch_probe;
+
+pub const TickSpan = launch_waits.TickSpan;
+
+pub const LaunchBench = struct {
+    /// Hold the next launch this long after its TIMER0 overflow.
+    hold_us: ?u32 = null,
+    /// Tens of CPU cycles by which the next hold delays its start: at 80 to
+    /// 160 MHz, sixteen holds start at phases all over a TIMER0 count.
+    phase: u4 = 0,
+    delay_us: u32 = 0,
+    held: ?Held = null,
+    record: ?Record = null,
+    /// TX_ABORT_STATUS of the first TX abort since it was last taken.
+    tx_abort: ?u8 = null,
+    /// Here, not in the executor: a further field there would move others in
+    /// the self-test's image.
+    probe: if (launch_probe) LaunchProbe else void = if (launch_probe) .{} else {},
+
+    pub const Held = launch_waits.Held;
+
+    /// Reads of TIMER0's count while it runs: `clocks[i]` and `clocks[i + 1]`
+    /// are the ticks around `values[i]`.
+    pub const Counts = struct {
+        len: u8 = 0,
+        values: [16]u32 = undefined,
+        clocks: [17]u64 = undefined,
+    };
+
+    pub const Record = struct {
+        /// Null when the frame could not be prepared.
+        outcome: ?enhanced_mac.TimedLaunch,
+        /// Public-clock microsecond of the launch.
+        tick: u64,
+        /// The TIMER0 threshold; meaningful once the timer was started.
+        delay_us: u32,
+        /// Empty unless armed.
+        counts: Counts = .{},
+        held: ?Held = null,
+        marks: if (launch_probe) LaunchProbe.Marks else void = if (launch_probe) .{} else {},
+    };
+};
+
+/// Step times of the last launch, and of the last window close after
+/// `Radio.bench_take_close` emptied the record.
+pub const LaunchProbe = struct {
+    marks: Marks = .{},
+    /// Replaces the skew limit of launches that are not held.
+    skew_limit_us: ?u32 = null,
+    close: ?Close = null,
+    closing: bool = false,
+    /// The target the radio deadline was last armed with.
+    deadline_us: u64 = 0,
+    /// The target the terminal watchdog was last armed with by `arm_timer`,
+    /// and the clock sample that it counts from.
+    terminal_us: u64 = 0,
+    terminal_from_us: u64 = 0,
+    /// CPU cycles just before the last clock latch was asked for and just
+    /// after it was seen. A clock read's value is that of its last latch.
+    latch: [2]u32 = .{ 0, 0 },
+    configuring: u32 = 0,
+    open: ?Open = null,
+    untimed: ?Untimed = null,
+
+    /// CPU cycle counts. A point that the launch did not reach keeps an
+    /// earlier launch's count.
+    pub const Marks = struct {
+        cycles: [@typeInfo(enhanced_mac.LaunchMark).@"enum".field_names.len]u32 = @splat(0),
+        /// The radio interrupt runs the launch stage. Without it, a
+        /// foreground call does, and `entry` is an earlier interrupt's.
+        interrupt: bool = false,
+        /// Low halves of the raw ticks behind `now1` and `now2`.
+        now1_ticks: u32 = 0,
+        now2_ticks: u32 = 0,
+        /// `latch` of the `now1` read.
+        now1_latch: [2]u32 = .{ 0, 0 },
+        /// Just before TIMER0's start is written.
+        starting: u32 = 0,
+
+        pub fn at(self: *const Marks, point: enhanced_mac.LaunchMark) u32 {
+            return self.cycles[@backingInt(point)];
+        }
+    };
+
+    /// A quiet close, as at a receive window's end.
+    pub const Close = struct {
+        deadline_us: u64,
+        interrupt: bool,
+        entry: u32,
+        /// The close starts.
+        begun: u32,
+        /// Null: no arm was live to sample.
+        guard: ?Sample = null,
+        /// The STOP command is issued. Null: the guard found a reception.
+        stop: ?u32 = null,
+        /// After the MAC reported all processes idle.
+        final: ?Sample = null,
+
+        pub const Sample = struct {
+            cycles: u32,
+            /// Low half of the raw ticks.
+            ticks: u32,
+            rx_state: u3,
+            /// TXRX_STATUS.
+            process: u32,
+            events: u13,
+        };
+    };
+
+    /// The start of a receive window.
+    pub const Open = struct {
+        interrupt: bool,
+        entry: u32,
+        /// The MAC configuration starts.
+        configuring: u32,
+        /// `latch` of the last clock read before RX_START, and the low half
+        /// of its raw ticks.
+        latch: [2]u32,
+        ticks: u32,
+        /// RX_START is issued.
+        start: u32,
+    };
+
+    /// An untimed TX command that waited for the time in its CSL IE. The last
+    /// preparation pass counts.
+    pub const Untimed = struct {
+        result: enhanced_mac.TxCommand,
+        passes: u32,
+        /// The planned command time, the watchdog's target, and the clock
+        /// sample that the watchdog counts from.
+        command_us: u64,
+        terminal_us: u64,
+        terminal_from_us: u64,
+        /// Low half of the raw ticks of the sample that planned the first pass.
+        first_ticks: u32,
+        /// From the clock read that planned the command to the wait.
+        planned: u32,
+        waiting: u32,
+        /// `latch` and the low half of the raw ticks of the wait's last read.
+        latch: [2]u32,
+        ticks: u32,
+        issued: u32,
+    };
+
+    /// CPU cycles of single accesses, each measured between two marks.
+    pub const Costs = struct {
+        pub const Item = enum { mark, mark_now1, clock, latch_pair, mac_write, mac_write_fence, mac_read };
+        cycles: [@typeInfo(Item).@"enum".field_names.len][16]u32,
+    };
 };
 
 pub const FilterProbe = enum(u3) {
@@ -212,6 +376,17 @@ pub fn Executor(comptime wake: system.CPU_Interrupt, comptime instrumented: bool
         bench_k: if (register_bench) Bench_K else void = if (register_bench) .{} else {},
         bench_reset_failure: if (admission_bench) bool else void = if (admission_bench) false else {},
         bench_hide_tx_end: if (bench_hide_tx) bool else void = if (bench_hide_tx) false else {},
+        // The opt-in's fields come last: void fields ahead of the others still
+        // change this struct's auto layout in images without the opt-in.
+        /// The radio deadline had passed when its post-arm comparison ran:
+        /// hold the software wake until Resolve clears the deadline.
+        deadline_due: if (core.enhanced) bool else void = if (core.enhanced) false else {},
+        /// The comparator is armed. Isolation turns its interrupt enable off
+        /// and keeps its work enable, so a target passed in a park stays
+        /// latched; acquisition turns the interrupt back on. An arm made in
+        /// a park leaves the interrupt enable to that acquisition.
+        deadline_armed: if (core.enhanced) bool else void = if (core.enhanced) false else {},
+        launch_bench_state: if (launch_bench) LaunchBench else void = if (launch_bench) .{} else {},
 
         pub inline fn calibrated_rssi(self: *const Self, raw: i8) i8 {
             return @import("portable_rx_metrics.zig").rssi(variant.is_h2, raw, self.rssi_offset);
@@ -266,11 +441,12 @@ pub fn Executor(comptime wake: system.CPU_Interrupt, comptime instrumented: bool
         inline fn set_pti(self: *Self, scene: coex.PtiScene) bool {
             coex.txrx_scene(scene);
             // coexist_core.o .dram1.2 entries 0x29..0x2c.
-            const expected: u9 = (self.coexistence.pti & 0x100) | 0x80 | switch (scene) {
+            const scene_pti: u9 = switch (scene) {
                 .middle => 8,
                 .low => 3,
                 .idle => 1,
             };
+            const expected: u9 = (self.coexistence.pti & 0x100) | 0x80 | scene_pti;
             if (!self.prove(.configure_scene_pti, expected, @as(u9, @truncate(mac.COEX_PTI.raw)))) return false;
             self.coexistence.pti = expected;
             return true;
@@ -524,7 +700,8 @@ pub fn Executor(comptime wake: system.CPU_Interrupt, comptime instrumented: bool
             };
         }
 
-        pub inline fn read_clock_ticks(_: *Self) error{Timeout}!u52 {
+        pub inline fn read_clock_ticks(self: *Self) error{Timeout}!u52 {
+            if (launch_probe) return @import("../../systimer_read.zig").try_read(ProbedCounter{ .latch = &self.launch_bench_state.probe.latch });
             return if (pair_enabled) coex.public_ticks() else microzig.hal.systimer.Unit.unit0.try_read_resident();
         }
 
@@ -534,6 +711,11 @@ pub fn Executor(comptime wake: system.CPU_Interrupt, comptime instrumented: bool
                 return self.public_clock.now_us;
             };
             return self.extend_clock(ticks);
+        }
+
+        /// The last clock read, in 1/16 us past its whole microsecond.
+        pub inline fn clock_phase(self: *const Self) u4 {
+            return @truncate(@backingInt(self.public_clock.last.?));
         }
 
         pub fn latch_clock_fault(self: *Self) linksection(".iram1.esp154") void {
@@ -579,6 +761,7 @@ pub fn Executor(comptime wake: system.CPU_Interrupt, comptime instrumented: bool
             const rx = snapshot.rx;
             const tx = snapshot.tx;
             const now = snapshot.now;
+            if (launch_probe) self.sample_close(kind, guard_rx orelse rx.RX_STATE, @bitCast(process), latched);
             if (bench_diagnostics) self.coexistence.diagnostics.mac_sample = .{
                 @bitCast(process), latched, @bitCast(rx), @bitCast(tx),
             };
@@ -642,6 +825,8 @@ pub fn Executor(comptime wake: system.CPU_Interrupt, comptime instrumented: bool
                 self.bench_break = null;
                 bits.tx_abort = true;
             }
+            if (launch_bench and bits.tx_abort and self.launch_bench_state.tx_abort == null)
+                self.launch_bench_state.tx_abort = tx.TX_ABORT_STATUS;
             const settled = self.read_rssi and (!pair_enabled or !bits.rx_abort or rx.RX_ABORT_STATUS != 7) and
                 (state.phase == .R or state.phase == .B) and
                 rssi_ready(process, now -% self.rx_started_at);
@@ -825,6 +1010,7 @@ pub fn Executor(comptime wake: system.CPU_Interrupt, comptime instrumented: bool
         };
 
         pub fn wait_stop(self: *Self, _: *core.State, deadline: u64) linksection(".iram1.esp154") bool {
+            if (launch_probe and self.launch_bench_state.probe.closing) self.launch_bench_state.probe.close.?.stop = bench_cycles();
             if (pair_enabled and !instrumented)
                 return transaction.wait_inactive(StopWait{ .executor = self }, deadline);
             while (true) {
@@ -893,7 +1079,7 @@ pub fn Executor(comptime wake: system.CPU_Interrupt, comptime instrumented: bool
             mic: usize,
         ) linksection(".iram1.esp154") bool {
             if (level < 4) {
-                const cipher = ack_aes.Cipher.init_resident(key.*);
+                const cipher = ack_aes.Cipher.init_resident(key);
                 defer cipher.deinit_resident();
                 const nonce = security.nonce(extended, counter, level);
                 security.seal_with_cipher(cipher, nonce, level, bytes[0..mic], payload, bytes[mic..]) catch return false;
@@ -938,14 +1124,315 @@ pub fn Executor(comptime wake: system.CPU_Interrupt, comptime instrumented: bool
         pub fn launch_tx_command(self: *Self, chained: bool, target: ?u64) linksection(".iram1.esp154") enhanced_mac.TxCommand {
             const opcode: Opcode = if (chained) .cca_tx_start else .tx_start;
             if (target) |command_us| {
+                if (launch_probe) self.begin_untimed(command_us);
                 const result = enhanced_mac.await_launch_clock(self, command_us);
                 // The read-back fence already made the DMA writes visible.
                 if (result == .issued) mac.COMMAND.write(.{ .OPCODE = opcode });
+                if (launch_probe) self.end_untimed(result);
                 return result;
             }
             if (self.clock_fault) return .fault;
             command(opcode);
             return .issued;
+        }
+
+        /// Timed TX route (esp-openthread.md proposal 6, step 1): ETM
+        /// channel 0 from the TIMER0 overflow to the launch task. ESP-IDF
+        /// v6.1.1 esp_ieee802154_dev.c:ieee802154_transmit_at uses the same
+        /// event and tasks. TIMER1 is the terminal watchdog.
+        pub fn launch_route(self: *Self, enable: bool, chained: bool) linksection(".iram1.esp154") void {
+            if (comptime !core.enhanced) return;
+            if (enable) {
+                command(.timer0_stop);
+                acknowledge(.{ .deadline = true });
+                variant.Etm.route(variant.Etm.event_timer0_overflow, if (chained) variant.Etm.task_ed_trig_tx else variant.Etm.task_tx_start);
+            } else variant.Etm.clear();
+            self.timer_mask.deadline = enable;
+            self.timer_mask.watchdog = enable;
+            self.soft_due.deadline = false;
+            self.soft_due.watchdog = false;
+            self.update_event_enable();
+        }
+
+        /// Both thresholds from the one `now1` read: TIMER1 first, so the
+        /// terminal runs before the launch can start.
+        pub fn launch_timers(self: *Self, delay0: u32, delay1: u32, generation: u32) linksection(".iram1.esp154") void {
+            if (comptime !core.enhanced) return;
+            self.timer_generation[@backingInt(core.Timer.terminal)] = generation;
+            mac.TIME1_THRESHOLD.write(.{ .TIMER1_THRESHOLD = delay1 });
+            command(.timer1_start);
+            self.mark_launch(.timer1);
+            mac.TIME0_THRESHOLD.write(.{ .TIMER0_THRESHOLD = delay0 });
+            if (launch_bench) {
+                self.launch_bench_state.delay_us = delay0;
+                if (self.launch_bench_state.hold_us) |hold_us| return self.hold_launch(delay0, hold_us);
+            }
+            if (launch_probe) self.launch_bench_state.probe.marks.starting = bench_cycles();
+            command(.timer0_start);
+            self.mark_launch(.timer0);
+        }
+
+        pub inline fn mark_launch(self: *Self, comptime point: enhanced_mac.LaunchMark) void {
+            if (!launch_probe) return;
+            const marks = &self.launch_bench_state.probe.marks;
+            marks.cycles[@backingInt(point)] = bench_cycles();
+            switch (point) {
+                .now1 => {
+                    marks.now1_ticks = self.last_ticks();
+                    marks.now1_latch = self.launch_bench_state.probe.latch;
+                },
+                .now2 => marks.now2_ticks = self.last_ticks(),
+                else => {},
+            }
+        }
+
+        /// The interrupt handler's entry and exit.
+        pub inline fn mark_interrupt(self: *Self, comptime entered: bool) void {
+            if (!launch_probe) return;
+            if (entered) self.mark_launch(.entry);
+            self.launch_bench_state.probe.marks.interrupt = entered;
+        }
+
+        /// The skew limit of the launch in progress. A held launch keeps the
+        /// driver's own, which is what its hold is there to exceed.
+        pub inline fn launch_skew_limit_us(self: *const Self) u32 {
+            if (!launch_probe or self.launch_bench_state.held != null) return enhanced_mac.timed_launch_skew_us;
+            return self.launch_bench_state.probe.skew_limit_us orelse enhanced_mac.timed_launch_skew_us;
+        }
+
+        inline fn last_ticks(self: *const Self) u32 {
+            return @truncate(if (self.public_clock.last) |last| @backingInt(last) else 0);
+        }
+
+        fn begin_untimed(self: *Self, command_us: u64) linksection(".iram1.esp154") void {
+            const probe = &self.launch_bench_state.probe;
+            const earlier: ?LaunchProbe.Untimed = if (probe.untimed) |last| if (last.result == .late) last else null else null;
+            probe.untimed = .{
+                .result = .fault,
+                .passes = if (earlier) |pass| pass.passes + 1 else 1,
+                .command_us = command_us,
+                .terminal_us = probe.terminal_us,
+                .terminal_from_us = probe.terminal_from_us,
+                .first_ticks = if (earlier) |pass| pass.first_ticks else self.last_ticks(),
+                .planned = probe.latch[0],
+                .waiting = bench_cycles(),
+                .latch = probe.latch,
+                .ticks = 0,
+                .issued = 0,
+            };
+        }
+
+        inline fn end_untimed(self: *Self, result: enhanced_mac.TxCommand) void {
+            const probe = &self.launch_bench_state.probe;
+            const untimed = &probe.untimed.?;
+            untimed.issued = bench_cycles();
+            untimed.result = result;
+            untimed.latch = probe.latch;
+            untimed.ticks = self.last_ticks();
+        }
+
+        /// The first window start since the record was taken.
+        inline fn sample_open(self: *Self) void {
+            const probe = &self.launch_bench_state.probe;
+            if (probe.open == null) probe.open = .{
+                .interrupt = probe.marks.interrupt,
+                .entry = probe.marks.at(.entry),
+                .configuring = probe.configuring,
+                .latch = probe.latch,
+                .ticks = self.last_ticks(),
+                .start = bench_cycles(),
+            };
+        }
+
+        inline fn begin_close(self: *Self, quiet: bool) void {
+            const probe = &self.launch_bench_state.probe;
+            probe.closing = quiet and probe.close == null;
+            if (probe.closing) probe.close = .{
+                .deadline_us = probe.deadline_us,
+                .interrupt = probe.marks.interrupt,
+                .entry = probe.marks.at(.entry),
+                .begun = bench_cycles(),
+            };
+        }
+
+        inline fn sample_close(self: *Self, kind: core.Read, rx_state: u3, process: u32, events: u13) void {
+            const probe = &self.launch_bench_state.probe;
+            if (!probe.closing) return;
+            const sample: LaunchProbe.Close.Sample = .{
+                .cycles = bench_cycles(),
+                .ticks = self.last_ticks(),
+                .rx_state = rx_state,
+                .process = process,
+                .events = events,
+            };
+            switch (kind) {
+                .guard => probe.close.?.guard = sample,
+                .final => {
+                    probe.close.?.final = sample;
+                    probe.closing = false;
+                },
+                else => {},
+            }
+        }
+
+        /// The caller holds the driver's mask and keeps the MAC clocks on.
+        /// The writes repeat the TIMER1 threshold that is already set.
+        pub fn measure_costs(self: *Self) linksection(".iram1.esp154") LaunchProbe.Costs {
+            var costs: LaunchProbe.Costs = undefined;
+            const threshold = mac.TIME1_THRESHOLD.read();
+            inline for (comptime std.enums.values(LaunchProbe.Costs.Item)) |item| {
+                for (&costs.cycles[@backingInt(item)]) |*cost| {
+                    fence();
+                    const before = bench_cycles();
+                    switch (item) {
+                        .mark => self.mark_launch(.routed),
+                        .mark_now1 => self.mark_launch(.now1),
+                        .clock => _ = self.clock(),
+                        .latch_pair => _ = self.bench_ticks(),
+                        .mac_write => mac.TIME1_THRESHOLD.write(threshold),
+                        .mac_write_fence => {
+                            mac.TIME1_THRESHOLD.write(threshold);
+                            fence();
+                        },
+                        .mac_read => std.mem.doNotOptimizeAway(mac.TXRX_STATUS.read()),
+                    }
+                    cost.* = bench_cycles() -% before;
+                }
+            }
+            return costs;
+        }
+
+        /// Start TIMER0 and stay here until `hold_us` after its overflow, as a
+        /// stall before the skew check would. Runs only when the bench asks.
+        noinline fn hold_launch(self: *Self, delay0: u32, hold_us: u32) linksection(".iram1.esp154") void {
+            const bench = &self.launch_bench_state;
+            bench.hold_us = null;
+            const entered = bench_cycles();
+            while (bench_cycles() -% entered < @as(u32, bench.phase) * 10) {}
+            bench.phase +%= 1;
+            const before = bench_cycles();
+            command(.timer0_start);
+            fence();
+            const started = bench_cycles();
+            var held: LaunchBench.Held = .{ .start = .{ before, started } };
+            launch_waits.hold(Waits{ .mac = self, .event = .deadline }, &held, delay0, hold_us);
+            bench.held = held;
+        }
+
+        inline fn bench_cycles() u32 {
+            return cycle_count();
+        }
+
+        /// Null when the read fails.
+        inline fn bench_ticks(self: *Self) ?u64 {
+            return self.read_clock_ticks() catch null;
+        }
+
+        fn record_launch(self: *Self, state: *core.State, tick: u64) linksection(".iram1.esp154") void {
+            const bench = &self.launch_bench_state;
+            bench.record = .{
+                .outcome = state.extension().timed.outcome,
+                .tick = tick,
+                .delay_us = bench.delay_us,
+                .held = bench.held,
+                .marks = if (launch_probe) self.launch_bench_state.probe.marks else {},
+            };
+            bench.held = null;
+            const record = &bench.record.?;
+            if (record.outcome != .armed) return;
+            const counts = &record.counts;
+            counts.clocks[0] = self.bench_ticks() orelse return;
+            for (&counts.values, counts.clocks[1..]) |*value, *clock_after| {
+                value.* = variant.timer0_count();
+                fence();
+                clock_after.* = self.bench_ticks() orelse break;
+                // The count means nothing once the overflow is near.
+                if (value.* +| 2 >= record.delay_us) break;
+                counts.len += 1;
+            }
+        }
+
+        /// Bracket the SFD latch in raw ticks without consuming it. The caller
+        /// holds the driver's mask. Null if the latch was already set at entry,
+        /// did not appear in time, or a clock read failed.
+        pub fn bracket_sfd_ticks(self: *Self, receive: bool, timeout_us: u32) ?TickSpan {
+            return launch_waits.bracket(Waits{ .mac = self, .event = if (receive) .rx_sfd else .tx_sfd }, timeout_us);
+        }
+
+        const Waits = struct {
+            mac: *Self,
+            event: enum { deadline, rx_sfd, tx_sfd },
+
+            pub inline fn cycles(_: Waits) u32 {
+                return bench_cycles();
+            }
+
+            pub inline fn ticks(waits: Waits) ?u64 {
+                return waits.mac.bench_ticks();
+            }
+
+            pub inline fn latched(waits: Waits) bool {
+                const events: Events = @bitCast(mac.EVENT_STATUS.read().EVENT_STATUS);
+                fence();
+                return switch (waits.event) {
+                    inline else => |event| @field(events, @tagName(event)),
+                };
+            }
+        };
+
+        /// Stop TIMER0 and the route. With `read_latch`, a set overflow latch
+        /// means the launch task ran: STOP it in the ramp and report it.
+        pub fn launch_halt(self: *Self, read_latch: bool) linksection(".iram1.esp154") bool {
+            if (comptime !core.enhanced) return false;
+            command(.timer0_stop);
+            variant.Etm.clear();
+            fence();
+            const latched = (@as(Events, @bitCast(mac.EVENT_STATUS.read().EVENT_STATUS))).deadline;
+            acknowledge(.{ .deadline = true });
+            self.timer_mask.deadline = false;
+            self.soft_due.deadline = false;
+            self.update_event_enable();
+            if (!read_latch or !latched) return false;
+            command(.stop);
+            return true;
+        }
+
+        /// Arm the radio deadline at public-clock microsecond `at` (proposal
+        /// 8). A target already passed alarms at once (C6 TRM v1.2 §13.4.2);
+        /// the post-arm comparison also holds the software wake.
+        fn arm_deadline(self: *Self, at: u64) linksection(".iram1.esp154") void {
+            if (comptime !core.enhanced) return;
+            self.disarm_deadline();
+            if (launch_probe) self.launch_bench_state.probe.deadline_us = at;
+            const now = self.clock();
+            if (self.clock_fault) return;
+            const ahead: i64 = @bitCast(at -% now);
+            const lead: u52 = if (ahead > 0) @truncate(@as(u64, @intCast(ahead)) *% 16) else 0;
+            const target = @backingInt(self.public_clock.last.?) +% lead;
+            @call(.always_inline, systimer.Alarm.set_target, .{ deadline_alarm, target });
+            if (core.deadline_arm_enables_interrupt(self))
+                @call(.always_inline, systimer.Alarm.set_interrupt_enabled, .{ deadline_alarm, true });
+            @call(.always_inline, systimer.Alarm.set_enabled, .{ deadline_alarm, true });
+            self.deadline_armed = true;
+            const after = self.clock();
+            if (self.clock_fault) return self.disarm_deadline();
+            if (@as(i64, @bitCast(after -% at)) >= 0) {
+                self.deadline_due = true;
+                self.update_wake();
+            }
+        }
+
+        /// Work and interrupt enables off, the level cleared.
+        fn disarm_deadline(self: *Self) linksection(".iram1.esp154") void {
+            if (comptime !core.enhanced) return;
+            @call(.always_inline, systimer.Alarm.set_enabled, .{ deadline_alarm, false });
+            @call(.always_inline, systimer.Alarm.set_interrupt_enabled, .{ deadline_alarm, false });
+            @call(.always_inline, systimer.Alarm.clear_interrupt, .{deadline_alarm});
+            self.deadline_armed = false;
+            if (self.deadline_due) {
+                self.deadline_due = false;
+                self.update_wake();
+            }
         }
 
         pub fn apply(self: *Self, state: *core.State, actions: []const core.Action) linksection(".iram1.esp154") void {
@@ -992,11 +1479,16 @@ pub fn Executor(comptime wake: system.CPU_Interrupt, comptime instrumented: bool
                 },
                 .fence => fence(),
                 .configure_rx => |config| {
+                    if (launch_probe) self.launch_bench_state.probe.configuring = bench_cycles();
                     configure_rx(config);
                     if (pair_enabled and !verify_rx(self, config)) self.startup_fault = true;
                 },
                 .rx_start => {
-                    if (pair_enabled and (self.startup_fault or !self.set_pti(.low) or !self.restore_in_time())) {
+                    // A window's RX_START goes at MIDDLE (esp-openthread.md proposal 7).
+                    if (pair_enabled and (self.startup_fault or
+                        !self.set_pti(if (core.enhanced and state.window_arm()) .middle else .low) or
+                        !self.restore_in_time()))
+                    {
                         self.startup_fault = true;
                         continue;
                     }
@@ -1009,6 +1501,7 @@ pub fn Executor(comptime wake: system.CPU_Interrupt, comptime instrumented: bool
                             continue;
                         }
                     }
+                    if (launch_probe and state.window_arm()) self.sample_open();
                     command(.rx_start);
                     if (instrumented and self.bench.inspect_rssi and self.bench.early_rssi == null) {
                         const process = mac.TXRX_STATUS.read();
@@ -1153,6 +1646,7 @@ pub fn Executor(comptime wake: system.CPU_Interrupt, comptime instrumented: bool
                             }
                         }
                     }
+                    if (launch_probe and timer.timer == .terminal) self.launch_bench_state.probe.terminal_from_us = state.now;
                     self.arm_timer(timer.timer, timer.generation, target);
                 },
                 .pend_wake => {
@@ -1166,6 +1660,39 @@ pub fn Executor(comptime wake: system.CPU_Interrupt, comptime instrumented: bool
                     }
                 },
                 .reserve_rx, .reserve_operation, .rx_starved, .release_rx, .publish_settings => {},
+                // The reducer emits it only with the opt-in.
+                .timed => |timed| if (comptime !core.enhanced) unreachable else switch (timed) {
+                    .launch => |call| {
+                        // As `.tx_start`: C and T launch at MIDDLE (esp-ieee802154-coex.md,
+                        // fair time-sharing Rule 1).
+                        if (pair_enabled and (self.startup_fault or !self.set_pti(.middle))) {
+                            self.startup_fault = true;
+                            continue;
+                        }
+                        // As `.tx_start` configures it. A shared inline helper
+                        // would change `.tx_start`'s code in images without the opt-in.
+                        const config = call.config;
+                        channel(config.channel);
+                        auto_ack(false, config.ack_wait_us != 0);
+                        mac.TX_POWER.modify(.{ .TX_POWER = variant.power_index(config.power) });
+                        assessment(config.threshold, config.cca_mode);
+                        if (instrumented) mac.ED_SCAN_CFG.modify(.{ .ED_SAMPLE_MODE = 0 });
+                        mac.ED_SCAN_DURATION.modify(.{ .ED_SCAN_DURATION = @as(u24, @intCast(timing.symbols(timing.cca_us))) });
+                        const ack_timeout: u16 = @intCast(timing.symbols(config.ack_wait_us));
+                        mac.ACK_TIMEOUT.modify(.{ .ACK_TIMEOUT = if (instrumented)
+                            self.bench.ack_timeout_symbols orelse ack_timeout
+                        else
+                            ack_timeout });
+                        state.run_timed_launch(self, call);
+                        if (launch_bench) self.record_launch(state, call.tick);
+                    },
+                    .launch_disarm => {
+                        self.stop_timer(.continuation);
+                        variant.Etm.clear();
+                    },
+                    .deadline_arm => |at| self.arm_deadline(at),
+                    .deadline_clear, .deadline_disarm => self.disarm_deadline(),
+                },
             };
             if (self.clock_fault) return;
             if (instrumented) if (pending_compare) |trial| self.inspect_compare(trial);
@@ -1193,6 +1720,13 @@ pub fn Executor(comptime wake: system.CPU_Interrupt, comptime instrumented: bool
             irq.set_priority(slot, .highest);
             @call(.always_inline, irq.map, .{ .zb_mac, slot });
             @call(.always_inline, irq.map, .{ wake.source(), slot });
+            if (core.enhanced) {
+                @call(.always_inline, systimer.Alarm.set_unit, .{ deadline_alarm, .unit0 });
+                @call(.always_inline, systimer.Alarm.set_mode, .{ deadline_alarm, .target });
+                @call(.always_inline, irq.map, .{ deadline_alarm.interrupt_source(), slot });
+                if (self.deadline_armed)
+                    @call(.always_inline, systimer.Alarm.set_interrupt_enabled, .{ deadline_alarm, true });
+            }
             self.owns_route = true;
             self.update_wake();
             @call(.always_inline, irq.enable, .{slot});
@@ -1273,11 +1807,17 @@ pub fn Executor(comptime wake: system.CPU_Interrupt, comptime instrumented: bool
                 self.update_wake();
                 @call(.always_inline, irq.map, .{ wake.source(), null });
             }
+            if (core.enhanced) {
+                @call(.always_inline, systimer.Alarm.set_interrupt_enabled, .{ deadline_alarm, false });
+                if (irq.get_mapped_interrupt(deadline_alarm.interrupt_source()) == slot)
+                    @call(.always_inline, irq.map, .{ deadline_alarm.interrupt_source(), null });
+            }
             // Keep the claim only for hardware that can still need a retry
             // by reset and isolation in this masked transaction.
             fence();
             self.owns_route = irq.is_enabled(slot) or irq.get_mapped_interrupt(.zb_mac) == slot or
-                irq.get_mapped_interrupt(wake.source()) == slot;
+                irq.get_mapped_interrupt(wake.source()) == slot or
+                (core.enhanced and irq.get_mapped_interrupt(deadline_alarm.interrupt_source()) == slot);
         }
 
         pub fn isolation_verified(self: *Self) linksection(".iram1.esp154") bool {
@@ -1287,7 +1827,10 @@ pub fn Executor(comptime wake: system.CPU_Interrupt, comptime instrumented: bool
             const route_live = !MacClocks.available() or mac.EVENT_EN.read().EVENT_EN != 0 or irq.is_enabled(slot) or
                 irq.get_mapped_interrupt(.zb_mac) != null or irq.get_mapped_interrupt(wake.source()) != null;
             const pending = irq.Status.init();
-            self.routed = route_live or irq.is_pending(slot) or pending.is_set(.zb_mac) or pending.is_set(wake.source());
+            self.routed = route_live or irq.is_pending(slot) or pending.is_set(.zb_mac) or pending.is_set(wake.source()) or
+                (core.enhanced and (irq.get_mapped_interrupt(deadline_alarm.interrupt_source()) != null or
+                    pending.is_set(deadline_alarm.interrupt_source()) or
+                    microzig.chip.peripherals.SYSTIMER.INT_ENA.raw & (@as(u32, 1) << @backingInt(deadline_alarm)) != 0));
             if (pair_enabled and self.routed) {
                 if (bench_diagnostics) {
                     const flags: packed struct(u8) {
@@ -1415,6 +1958,7 @@ pub fn Executor(comptime wake: system.CPU_Interrupt, comptime instrumented: bool
         }
 
         pub inline fn note_close(self: *Self, arm: u32, producer: core.Stop, quiet: bool) void {
+            if (launch_probe) self.begin_close(quiet);
             if (instrumented) {
                 self.bench.trace_arm = arm;
                 self.bench.trace_close +%= 1;
@@ -1605,7 +2149,8 @@ pub fn Executor(comptime wake: system.CPU_Interrupt, comptime instrumented: bool
 
         noinline fn update_wake(self: *Self) linksection(".iram1.esp154") void {
             const owned = self.owns_route and irq.get_mapped_interrupt(wake.source()) == slot;
-            core.write_owned_wake(wake, owned, self.wake_pending or self.soft_due.deadline or self.soft_due.watchdog);
+            const pending = self.wake_pending or self.soft_due.deadline or self.soft_due.watchdog;
+            core.write_owned_wake(wake, owned, if (comptime core.enhanced) pending or self.deadline_due else pending);
         }
 
         inline fn update_event_enable(self: *Self) void {
@@ -1646,6 +2191,7 @@ pub fn Executor(comptime wake: system.CPU_Interrupt, comptime instrumented: bool
 
         fn arm_timer(self: *Self, timer: core.Timer, generation: u32, target: u64) linksection(".iram1.esp154") void {
             const first = timer == .continuation;
+            if (launch_probe and !first) self.launch_bench_state.probe.terminal_us = target;
             self.timer_generation[@backingInt(timer)] = generation;
             const now = self.clock();
             if (self.clock_fault) return;
@@ -1746,6 +2292,33 @@ inline fn stopped(status: @TypeOf(mac.TXRX_STATUS.read())) bool {
 inline fn fence() void {
     asm volatile ("fence iorw, iorw" ::: .{ .memory = true });
 }
+
+/// The image root starts the counter.
+inline fn cycle_count() u32 {
+    return microzig.cpu.csr.mpccr.read_raw();
+}
+
+/// SYSTIMER unit 0, noting when each of its latches is taken.
+const ProbedCounter = struct {
+    latch: *[2]u32,
+
+    const Counter = systimer.Counter(.unit0);
+
+    pub inline fn request(self: ProbedCounter) void {
+        self.latch[0] = cycle_count();
+        (Counter{}).request();
+    }
+
+    pub inline fn wait_valid(self: ProbedCounter, comptime limit: u32) bool {
+        const valid = (Counter{}).wait_valid(limit);
+        self.latch[1] = cycle_count();
+        return valid;
+    }
+
+    pub inline fn snapshot(_: ProbedCounter, comptime limit: u32) ?u52 {
+        return (Counter{}).snapshot(limit);
+    }
+};
 
 inline fn command(opcode: Opcode) void {
     fence();

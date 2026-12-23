@@ -13,6 +13,46 @@ pub const pair = !is_h2 and @import("../ieee802154_admission.zig").selected;
 pub const registers = if (is_h2) microzig.chip.peripherals.IEEE802154_MAC else microzig.chip.peripherals.IEEE802154;
 pub const Opcode = @TypeOf(registers.COMMAND.read().OPCODE);
 pub const has_crc_injection = !is_h2; // No TEST_CONTROL definition in the H2 IDF MAC header.
+
+/// The MAC's private event-task matrix, which routes a TIMER0 overflow to a
+/// MAC task. ESP-IDF v6.1.1 soc/esp32{c6,h2}/register/soc/ieee802154_reg.h
+/// (`ETM_REG_BASE`, `ETM_CHEN{SET,CLR}_AD0_REG`, `ETM_CH0_{EVT,TASK}_ID_REG`,
+/// event and task numbers) and esp_ieee802154_util.c:ieee802154_etm_set_event_task.
+/// Neither SVD describes this block (their SOC_ETM is the system ETM at
+/// 0x60013000). Only the timed launch uses it, so it is addressed here rather
+/// than added to the chip patches, which every image's generated chip file reads.
+pub const Etm = struct {
+    const base: usize = if (is_h2) 0x600A4000 else 0x600A8800;
+    pub const event_timer0_overflow = 59;
+    pub const task_ed_trig_tx = 64;
+    pub const task_tx_start = 68;
+
+    inline fn register(comptime offset: usize) *volatile microzig.mmio.Mmio(u32) {
+        return @ptrFromInt(base + offset);
+    }
+
+    /// Route channel 0 from `event` to `task` and enable it.
+    pub inline fn route(event: u32, task: u32) void {
+        register(0x8).write(1);
+        register(0x18).write(event);
+        register(0x1c).write(task);
+        register(0x4).write(1);
+    }
+
+    /// Disable channel 0.
+    pub inline fn clear() void {
+        register(0x8).write(1);
+    }
+};
+
+/// TIMER0's running count. ESP-IDF v6.1.1 soc/esp32{c6,h2}/register/soc/ieee802154_struct.h
+/// places `timer0_value` in the word after `timer0_threshold`. The H2 chip patch does not
+/// describe it, and only the timed-launch bench reads it, so it is addressed from here.
+pub inline fn timer0_count() u32 {
+    const count: *volatile u32 = @ptrFromInt(@intFromPtr(&registers.TIME0_THRESHOLD) + 4);
+    return count.*;
+}
+
 pub const sensitivity_dbm: i8 = @import("portable_rx_metrics.zig").sensitivity(is_h2);
 
 pub const NativeRf = rf_binding.Binding(is_h2, H2_Hardware, C6_Rf);

@@ -377,7 +377,13 @@ old hardware phase. In K use the settled successor's intent and results and
 its actual reset-entry cutoff. Record grant counters before reset.
 
 After the final snapshot, revoke MAC and software wake routes, disable launch
-sources, ETM and timer roles owned by the portable arm, and fence MMIO. Verify
+sources, ETM and timer roles owned by the portable arm, and fence MMIO. With
+`ieee802154_enhanced`, revoking the routes also unmaps the radio deadline's
+source on slot 29, whose level stays latched for service after restore. A
+timed launch's TIMER0 route is already retired by then: park settlement stops
+TIMER0 and disables the route before it retires the timed C or T, and the
+attempt's counter is spent ([ESP OpenThread](esp-openthread.md) proposals 6
+and 12). Verify
 all RX/TX/ACK/ED process flags, DMA retirement, event mask, slot mapping and
 pending levels. Clear retired latches after settlement. Publish the parked proof
 under the executor mask with the affected leases still live. K recovery must
@@ -437,9 +443,13 @@ Receive, fall through to any surviving explicit request or active idle-RX
 request. If the window still survives, retain its deferred Receive and arm
 TIMER0 for the remaining duration only. Republish the portable route and select
 RX in the base order: live response window, explicit Receive, then active
-idle-RX request allowed by policy. Preserve the logical intent without an arm
-when capacity is unavailable. Any new arm gets a fresh identity and reservation
-with the ordinary PTI and DMA rules. Deliver pending notifications under the
+idle-RX request allowed by policy, then, with `ieee802154_enhanced`, a due
+receive window for what remains of it. Restore reads "due" from the window's
+start and end against the clock, since it selects RX before Resolve services
+any radio deadline latched during the park (a timed TX's far stage, a window
+boundary) as [ESP OpenThread](esp-openthread.md) proposal 12 says. Preserve
+the logical intent without an arm when capacity is unavailable. Any new arm
+gets a fresh identity and reservation with the ordinary PTI and DMA rules. Deliver pending notifications under the
 base contract. D stays off. A verified rollback uses the same restore proof
 and resumes the surviving owners. A terminal shared reset or restore fault panics. Before asserting reset, verify
 the park proof and that the parked backstop has not passed. A sample past the
@@ -963,7 +973,12 @@ non-reentry contract. They do not acquire or release a scheme vote in a callback
 | BLE controller start or stop, or task-owned shared reset | Use stored isolation proof, including Deinit. Wait for RF release after verified local recovery. Panic on unverified retirement | Verify quiet park; preserve idle-RX request separately from policy | Settle RX; retain window, deferred Receive and surviving ordinary intent | Settle RX/ACK; cancel pending TX and retain ordinary intent | Drain owed ACK; preserve earned RX and surviving intent | Settle CCA→TX, retaining any earned Pending window | Settle TX, retaining any earned Pending window | Settle match or no_ack; record an eligible Pending window | Settle sample or Aborted; retain surviving RX intent | Finish and verify K by its deadline (entry + `k_budget_us`, at most the park cutoff), then use successor cell |
 
 The base `Radio.ieee802154_radio`, observation group and `fault_pending` stay
-observation-only. `receive_at` and `set_deliver_bad_fcs` remain unsupported. All settings
+observation-only. `set_deliver_bad_fcs` remains unsupported. `receive_at` and timed
+`transmit` are unsupported unless the image sets `ieee802154_enhanced`, and with it until
+GAP-launch has passed in coexistence images ([ESP OpenThread](esp-openthread.md) proposal 6,
+"Coexistence"). From then on, at a CPU clock of 160 MHz, they follow its proposals 6, 7 and 12, whose
+parks-and-pause table gives
+the Q and Rw cells of this table's shared-reset row and the association pause's. All settings
 continue to publish for the next eligible arm. Deinit preserves the base backlog and
 quarantine checks before committing the permit. Port diagnostics never drain results or touch
 an off MAC. Serialize port lifecycle and interface calls on the same task. A callback only
@@ -1561,7 +1576,18 @@ never rearmed. The next client Receive is a fresh request.
 results and preserves the usual Receive admission and poll contracts.
 A one-shot Receive follows ordinary Sleep retirement and is never
 rearmed. A client that still wants it issues a fresh Receive after the
-resume notification. C6 has no admitted timed Receive.
+resume notification. With `ieee802154_enhanced`, a receive window
+(`receive_at`) follows Sleep too: the pause's Sleep ends an open window and
+keeps one that has not started, a window that falls due while the pause holds
+opens no RX, and at release the continuation opens a still-due window for what
+remains. A queued timed TX ends `aborted` as under client Sleep
+([ESP OpenThread](esp-openthread.md) proposal 12). Without that option the C6
+has no admitted timed Receive. With it, a coexistence image still reports both
+timing capabilities false, and timed TX and `receive_at` are Unsupported in
+every phase, until such images have met the conditions that GAP-launch lists
+([ESP OpenThread](esp-openthread.md) proposal 6, "Coexistence"). The rules
+for them here and in the tables below apply from then on, and before that only
+to the images that measure.
 
 `Radio.coex_pause_status` exposes read-only, masked coexistence status with
 admission phase, pause episode, transition timestamps and last release
@@ -1585,7 +1611,7 @@ meaning.
 | Available | Base | Startup or prior claim committed | Claim current eligible sequence or mark that sequence ineligible | Admission task |
 | Entering | Base Sleep settlement with ordinary MAC deadlines | Publish claim before calling Sleep | Verified quiet or release if already due. A fault enters Fault cleanup | Admission task or masked fault settlement |
 | Paused | Enabled and quiet as after Sleep | Sleep succeeds for a live claim | Settled current sequence clear (also requires `StaConnected` for an explicit connect request), connect failure or disconnect, observed expiry, station stop, verified Wi-Fi stop, Wi-Fi handle removal, client Disable/Deinit commitment or MAC fault. A sequence transfer stays Paused | Admission task, client lifecycle owner or masked fault settlement |
-| Resuming | Base Enable then eligible idle RX restore | Under the mask, select the earliest matching release observation | Retire the healthy claim and reopen in the same transaction. A fault enters Fault cleanup | Admission task or masked fault settlement |
+| Resuming | Base Enable then eligible idle RX restore, then (with `ieee802154_enhanced`) a still-due receive window | Under the mask, select the earliest matching release observation | Retire the healthy claim and reopen in the same transaction. A fault enters Fault cleanup | Admission task or masked fault settlement |
 | Fault cleanup | Base fault isolation, with RF resources held until cleanup or quarantine | Masked fault commit ends restore and transfers the pin to cleanup | Admission task finishes post-unmask cleanup or establishes base quarantine, then drops the pin | Admission task |
 | Expired | Base admission | Expiry won and its sequence remains current and live | Clear of this sequence, newer set, station stop or handle removal | Admission task or timer ISR for an unclaimed episode |
 
@@ -1613,6 +1639,7 @@ meaning.
 | Client Sleep or idle-RX-off | Base | Serialize the base call after local settlement and withdraw restore on success | Run the base call and withdraw restore on success | Guard orders client intent before restore, or base call after restore | Serialize after cleanup and run the base call | Base | Same client Sleep results as outside a pause |
 | Client Disable or Deinit | Base | Give the client the next lifecycle turn and hold off automatic restore until base preflight completes | At base commitment, retire the claim and hand its pin to the client lifecycle call | Guard orders client commitment before restore, or base retirement after restore | Serialize after cleanup and run the base call | Base | Suppress reacquisition for the retired sequence. Ignore its late deadline and release signals |
 | RX, ACK, TX, ED, CCA and MAC timers | Base | Sleep reconciliation and retirement | Base quiet or stale evidence retirement | Base Enable and fresh arm rules | Base fault isolation | Base | Base latch and arm rules |
+| Radio deadline (`ieee802154_enhanced`, where the image offers timing: [ESP OpenThread](esp-openthread.md) proposal 6): window start or end, timed TX far stage | Base ([ESP OpenThread](esp-openthread.md) table 3) | Before Sleep commits: ESP OpenThread table 3, so a far stage may run its launch stage and Sleep then closes the timed C or T in that design's order. After: a window boundary is recorded only; no Q remains | Record a window boundary only; a window start opens no RX. No Q exists: timed `transmit` is Busy | After base Enable and idle-RX restore, the continuation opens a still-due window for what remains | Base fault: windows cancelled, latch cleared | Base | Resolve clears the comparator latch at service. The pause never starts RX for a window |
 | MAC settlement fault from Sleep, restore, poll, settings or IRQ | Base | Record fault and transfer the pin | Leave Paused, record fault and transfer the pin | Stop restore, record fault and transfer the pin | Retain base faults. Continue the same cleanup obligation | Base | Fault takes precedence over ordinary triggers. The masked path never releases RF or waits on its lock |
 | Post-unmask RF cleanup completes | Base | No cleanup owned | No cleanup owned | No cleanup on healthy restore | Drop the pin and wake waiting lifecycle work | Base | Publish verified retirement or base quarantine disposition before dropping the pin |
 
@@ -1717,8 +1744,10 @@ Base capability and invalid-handle checks keep their precedence.
 | Entry | Available / Expired | Entering / Resuming | Paused | Fault cleanup |
 | --- | --- | --- | --- | --- |
 | Untimed `transmit`, untimed diagnostic echo TX, `receive`, `energy_scan`, `cca` | Base | Busy before staging or reservation | Busy, no queued work or terminal | Base fault result before hardware access |
-| Timed transmit and timed diagnostic echo TX | Base | Unsupported at staging or commit | Unsupported at staging or commit | Base fault result before hardware access |
-| `receive_at`, other unsupported operations | Unsupported | Unsupported | Unsupported | Unsupported |
+| Timed `transmit` with `ieee802154_enhanced`, where offered ([ESP OpenThread](esp-openthread.md) proposal 6; Unsupported elsewhere) | Base ([ESP OpenThread](esp-openthread.md) table 4) | Busy before staging or reservation | Busy, no queued work or terminal | Base fault result before hardware access |
+| Timed transmit without `ieee802154_enhanced`, timed diagnostic echo TX | Base | Unsupported at staging or commit | Unsupported at staging or commit | Base fault result before hardware access |
+| `receive_at` with `ieee802154_enhanced`, where offered ([ESP OpenThread](esp-openthread.md) proposal 6; Unsupported elsewhere) | Base (ESP OpenThread table 4) | Record the window; it opens no RX until release | Record the window; it opens no RX until release | Base fault result before hardware access |
+| `receive_at` without `ieee802154_enhanced`, other unsupported operations | Unsupported | Unsupported | Unsupported | Unsupported |
 | Client Enable | Base | Serialize, then base Enable | Run idempotent base Enable with no RX launch | Serialize after cleanup, then base Enable |
 | Client Disable, Deinit | Base | Reserve lifecycle turn, then run base lifecycle. On commit retire the claim without restore | Run base lifecycle. On commit retire the claim without restore | Serialize after cleanup, then base lifecycle |
 | Client Sleep, `set_rx_on_when_idle(false)` | Base | Withdraw restore intent and serialize the base call | Withdraw restore intent and run the base call | Serialize after cleanup, then base call |
@@ -1844,8 +1873,11 @@ two ways:
   completed DHCP with 802.15.4 listening, with and without the hold. Holding the pause through DHCP needs a network
   interface hook, which is an open question.
 
-**TX and peers during the pause.** The pause entry table is unchanged.
-Untimed TX, Receive, ED and CCA return Busy and queue nothing. The MAC is
+**TX and peers during the pause.** The pause entry table gives each call's
+result. Untimed TX, Receive, ED and CCA return Busy and queue nothing. With
+`ieee802154_enhanced`, and in an image that offers timing
+([ESP OpenThread](esp-openthread.md) proposal 6), timed TX returns Busy too, and
+`receive_at` records its window, which opens no RX until the release. The MAC is
 asleep and sends no ACK. A peer's ACK-requesting frame goes unacknowledged.
 The peer retries under its own retry policy and then reports no ACK, as
 for a parked MAC. The liveness deadline releases a stuck pause 75 s after
@@ -3320,7 +3352,8 @@ proof. Its CPU traps take the ordinary trap log, which prints a single
 
 - Router, SoftAP and BLE scan performance qualification.
 - H2 coexistence and external GPIO coexistence.
-- Timed TX/RX, custom PTI configuration and modem-sleep retention.
+- Timed TX/RX without `ieee802154_enhanced` (with it, [ESP OpenThread](esp-openthread.md)
+  proposal 12), custom PTI configuration and modem-sleep retention.
 - New public BLE controller shutdown API and legacy driver deletion.
 - Thread/Zigbee stack and portable interface extensions.
 

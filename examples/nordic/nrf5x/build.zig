@@ -167,6 +167,7 @@ pub fn build(b: *std.Build) void {
             .file = "src/selftest/ieee802154_enhanced.zig",
             .with_ble = enhanced_selftest_ble,
         },
+        .{ .target = xiao_nrf52840_sense, .name = "xiao_nrf52840_sense_selftest_ieee802154_timed_peer", .file = "src/selftest/ieee802154_timed_peer.zig" },
         .{ .target = xiao_nrf52840_sense, .name = "xiao_nrf52840_sense_selftest_p256", .file = "src/selftest/p256.zig" },
         .{ .target = xiao_nrf52840_sense, .name = "xiao_nrf52840_sense_selftest_ble", .file = "src/selftest/ble.zig", .with_ble = true },
         .{ .target = xiao_nrf52840_sense, .name = "xiao_nrf52840_sense_coex", .file = "src/coex.zig", .with_ble = true },
@@ -237,6 +238,11 @@ pub fn build(b: *std.Build) void {
             const options = b.addOptions();
             options.addOption(bool, "uart", rcp_uart);
             fw.exe.root_module.addOptions("rcp_options", options);
+        }
+        if (std.mem.endsWith(u8, example.name, "ieee802154_timed_peer")) {
+            fw.exe.root_module.addImport("ieee802154_timed_peer", b.createModule(.{
+                .root_source_file = b.dependency("example_support", .{}).path("ieee802154_timed_peer.zig"),
+            }));
         }
         if (std.mem.endsWith(u8, example.name, "kv_store_reset")) {
             fw.exe.root_module.addImport("kv_store_reset_workload", b.createModule(.{

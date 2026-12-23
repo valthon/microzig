@@ -530,6 +530,9 @@ pub const SimRadio = struct {
     source_limit_per_kind: usize = 32,
     fault_on_source_add: bool = false,
     on_clock_accuracy: ?Radio.Notify = null,
+    /// Each timed SFD lands this many local microseconds after `tx_at_us`,
+    /// and `tx_at_lateness_us` declares it.
+    tx_at_lateness_us: u16 = 0,
     keys: [3]Key = undefined,
     key_index: u8 = 0,
     csl: ?Radio.Csl = null,
@@ -1412,9 +1415,10 @@ pub const SimRadio = struct {
         if (request.tx_at_us) |target| {
             if (request.max_frame_retries != 0 or target -| now_us(ptr) > @as(u64, 1) << 31)
                 return error.InvalidArgument;
-            const sfd = self.oscillator.medium_time(target);
+            const late = target +| self.tx_at_lateness_us;
+            const sfd = self.oscillator.medium_time(late);
             const lead = shr_us + @as(u64, if (request.csma_ca) cca_us else 0);
-            missed = sfd -| now < lead or self.oscillator.at(sfd) != target;
+            missed = sfd -| now < lead or self.oscillator.at(sfd) != late;
             start = if (missed) now else sfd - lead;
         }
         const csl_field = if (header) |parsed| if (request.security == .assign_counter or
@@ -1729,6 +1733,10 @@ pub const SimRadio = struct {
         return .{ .ppm = @intCast(@abs(self.oscillator.ppm)), .uncertainty_10us = 0 };
     }
 
+    fn declared_lateness(ptr: *anyopaque) u16 {
+        return from_ptr(ptr).tx_at_lateness_us;
+    }
+
     fn set_ack_probing(ptr: *anyopaque, peer: Radio.Peer, metrics: Radio.LinkMetrics) Radio.Error!void {
         const self = from_ptr(ptr);
         if (metrics.lqi and metrics.link_margin and metrics.rssi) return error.InvalidArgument;
@@ -1792,6 +1800,7 @@ pub const SimRadio = struct {
         .set_csl = set_csl,
         .set_csl_sample_time = set_csl_sample_time,
         .clock_accuracy = clock_accuracy,
+        .tx_at_lateness_us = declared_lateness,
         .set_ack_probing = set_ack_probing,
         .set_alternate_short_address = set_alternate_short_address,
     };

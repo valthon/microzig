@@ -18,7 +18,8 @@
 //! For C6 direct boot, also check that startup copies every initialized RAM section.
 //! In --clock mode, check only that the shared extended clock sections are in
 //! RAM and their call and data references stay there, except for the fatal exit.
-//! In --esp154 mode, check the linked slot-29 handler and its TX launch closure
+//! In --esp154 mode, check the linked slot-29 handler and its TX launch closure,
+//! and the launch of a submitted TX, which the time budget keeps in RAM,
 //! with no exceptions for flash references. Runtime Notify targets are outside
 //! the relocation graph.
 //! In --crypto mode, check the masked AES or SHA block, also without exceptions.
@@ -287,6 +288,10 @@ fn check(arena: std.mem.Allocator, bytes: []const u8, mode: Mode, shared_heap: b
         .esp154 => {
             const entry = image.named("hal.radio.ieee802154.portable.irq_entry") orelse return error.MissingEsp154Interrupt;
             try add_root(arena, image, &roots, entry, &failures);
+            const launch = for (image.symbols) |symbol| {
+                if (symbol.function and std.mem.eql(u8, function_name(symbol.name), "hal.radio.ieee802154.portable_core.State.start_tx")) break symbol;
+            } else return error.MissingEsp154Launch;
+            try add_root(arena, image, &roots, launch, &failures);
         },
         .crypto => {
             for ([_][]const u8{ "hal.aes.transform", "hal.sha.compress" }) |name| {

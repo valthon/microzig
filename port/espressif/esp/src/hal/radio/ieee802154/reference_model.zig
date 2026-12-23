@@ -12,7 +12,12 @@ pub const Latch = enum { rx_sfd, rx_end, tx_sfd, tx_end, our_ack, peer_sfd, peer
 pub const Bits = std.EnumSet(Latch);
 pub const Operation = enum { tx, scan, cca };
 pub const Lease = enum { free, armed, ack, queued, borrowed, quarantined };
-pub const Origin = enum { ordinary, response, backoff };
+pub const Origin = enum { ordinary, response, backoff, window };
+/// esp-openthread.md design tables: the base phases plus Rw (R with an open
+/// window) and Q (a timed TX queued over I, R, Rw or A).
+pub const Column = enum { D, I, R, Rw, Q, B, A, C, T, W, M };
+/// `receive_at`: a zero duration cancels both windows.
+pub const ReceiveAt = struct { channel: u8 = 11, start: u64 = 0, duration: u32 = 0 };
 
 pub const Frame = struct {
     bytes: []const u8,
@@ -55,6 +60,10 @@ pub const Stimulus = union(enum) {
     reset_verified: bool,
     fault: Radio.FaultReason,
     entropy: u32,
+    /// Time from the timed-launch call's `now1` to its `now2`, in 1/16 us.
+    launch_skew_ticks: u64,
+    /// The TIMER0 overflow latch the skew check reads.
+    launch_latch: bool,
 };
 
 pub const Injection = struct { at: Point, stimulus: Stimulus };
@@ -90,7 +99,7 @@ pub const Call = union(enum) {
     disable,
     sleep,
     receive: u8,
-    receive_at,
+    receive_at: ReceiveAt,
     tx: Radio.TxRequest,
     scan: struct { channel: u8, duration: u32 },
     cca,
@@ -155,7 +164,13 @@ pub const Obligation = union(enum) {
     publish_settings,
     pend_wake,
     wake: u8,
+    /// The timed-launch call (esp-openthread.md proposal 6): route, TIMER1
+    /// at `terminal`, TIMER0 toward `tick`.
+    timed_launch: TimedLaunch,
+    /// TIMER0 stopped and the launch route disabled.
+    launch_disarm,
 };
+pub const TimedLaunch = struct { chained: bool, channel: u8, tick: u64, terminal: u64 };
 pub const TxLaunch = struct {
     chained: bool,
     channel: u8,
@@ -209,6 +224,8 @@ pub const AirAck = struct {
 const available_capabilities: Radio.Capabilities = .{
     .enhanced_ack = enhanced,
     .transmit_security = enhanced,
+    .transmit_timing = enhanced,
+    .receive_timing = enhanced,
     .energy_scan = true,
     .csma_backoff = true,
     .transmit_retries = true,
@@ -218,6 +235,44 @@ const available_capabilities: Radio.Capabilities = .{
     .src_match = true,
 };
 const Request = struct { channel: u8, id: u32 };
+pub const Win = struct { channel: u8, start: u64, end: u64 };
+const Queued = struct { sender: Sender, tick: u64, keep: bool };
+
+// esp-openthread.md table 5.
+pub const stage_lead_us = 316;
+pub const launch_skew_ticks = 9 * 16;
+pub const launch_margin_us = 8;
+pub const window_lead_us = 310;
+/// What the watchdog of an untimed TX allows before its command (table 7).
+const launch_reserve_us: u64 = if (enhanced) 286 else 0;
+const horizon_us: u64 = 1 << 31;
+
+pub fn launch_offset(chained: bool) u64 {
+    if (@import("portable-host-options").is_h2) return if (chained) 482 else 256;
+    return if (chained) 478 else 253;
+}
+
+/// The terminal deadline's start lead: ESP-IDF's, to the start of the PPDU.
+pub fn terminal_lead(chained: bool) u64 {
+    return if (chained) 256 else 98;
+}
+
+fn far_stage(tick: u64) u64 {
+    return tick -% stage_lead_us;
+}
+
+fn window_due(window: Win) u64 {
+    return window.start -% window_lead_us;
+}
+
+fn before(now: u64, cutoff: u64) bool {
+    return @as(i64, @bitCast(now -% cutoff)) < 0;
+}
+
+fn earliest(a: ?u64, b: u64) u64 {
+    const value = a orelse return b;
+    return if (before(value, b)) value else b;
+}
 const Window = struct { channel: u8, until: u64, deferred: ?Request = null };
 const Reception = struct {
     lease: u8,
@@ -353,9 +408,49 @@ pub const Model = struct {
     ack_count: usize = 0,
     script: []const Injection = &.{},
     cursor: usize = 0,
+    // esp-openthread.md proposals 6-8 (enhanced images only).
+    queued: ?Queued = null,
+    current: ?Win = null,
+    next: ?Win = null,
+    launch_route: bool = false,
+    far_blocked: bool = false,
+    skew_end: bool = false,
+    launching: bool = false,
+    launch_skew_ticks: u64 = 0,
+    launch_latch: bool = false,
 
     pub fn phase(self: *const Model) Phase {
         return if (self.enabled) self.armed else .D;
+    }
+
+    /// The design tables' column: Q over I, R, Rw and A; Rw for R serving
+    /// an open window.
+    pub fn column(self: *const Model) Column {
+        if (!self.enabled) return .D;
+        if (self.queued != null) return .Q;
+        if (self.armed == .R and self.reception != null and self.reception.?.origin == .window) return .Rw;
+        return switch (self.armed) {
+            inline else => |tag| @field(Column, @tagName(tag)),
+        };
+    }
+
+    /// The radio deadline (table 7): the earliest of the far stage and the
+    /// window boundaries; null when nothing is live.
+    pub fn radio_deadline(self: *const Model) ?u64 {
+        if (!enhanced or !self.enabled) return null;
+        var target: ?u64 = null;
+        if (self.queued) |queued| if (!self.far_blocked) {
+            target = far_stage(queued.tick);
+        };
+        if (self.current) |window| target = earliest(target, window.end);
+        if (self.next) |window| if (!self.keeps_window()) {
+            target = earliest(target, window_due(window));
+        };
+        return target;
+    }
+
+    pub fn windows(self: *const Model) [2]?Win {
+        return .{ self.current, self.next };
     }
 
     pub fn ledger(self: *const Model) []const Result {
@@ -399,13 +494,17 @@ pub const Model = struct {
             if (!self.preflight(c, &reply)) {
                 if (!observes(c) and self.enabled) {
                     self.reach(.read);
+                    var before_service = self.armed;
                     self.service(self.sample_process(), false, false, sealing, null);
                     if (self.retirement != null) _ = self.close(if (sealing) .cancel else .retire);
+                    self.service_timed(before_service, !sealing);
                     if (!sealing) self.continue_rx();
                     if (self.enabled) {
                         self.reach(.decision);
+                        before_service = self.armed;
                         self.service(self.sample_process(), false, false, sealing, null);
                         if (self.retirement != null) _ = self.close(if (sealing) .cancel else .retire);
+                        self.service_timed(before_service, !sealing);
                         if (!sealing) self.continue_rx();
                     }
                 }
@@ -413,8 +512,10 @@ pub const Model = struct {
             }
         } else if (self.enabled) {
             self.reach(.read);
+            const before_service = self.armed;
             self.service(self.sample_process(), false, false, false, null);
             if (self.retirement != null) _ = self.close(.retire);
+            self.service_timed(before_service, true);
             self.continue_rx();
         }
         switch (self.armed) {
@@ -540,6 +641,8 @@ pub const Model = struct {
                 .reset_verified => |value| self.reset_verified = value,
                 .fault => |value| self.failure = value,
                 .entropy => |value| self.entropy = value,
+                .launch_skew_ticks => |value| self.launch_skew_ticks = value,
+                .launch_latch => |value| self.launch_latch = value,
             }
         }
     }
@@ -700,6 +803,253 @@ pub const Model = struct {
             self.start_rx(.response, window.channel);
         } else if (self.request != null or (self.settings.idle and self.idle_started)) {
             self.start_rx(.ordinary, self.channel);
+        } else if (self.desired_window()) |window| {
+            // esp-openthread.md proposal 7, "Yield": only where the
+            // continuation would otherwise choose I.
+            self.start_rx(.window, window.channel);
+        }
+    }
+
+    // ---- esp-openthread.md proposals 6 and 7, tables 3, 4 and 7 ----
+
+    /// The due window that may listen: while Q is set, only the one Q keeps.
+    fn desired_window(self: *const Model) ?Win {
+        if (!enhanced) return null;
+        const window = self.current orelse return null;
+        if (self.queued) |queued| if (!queued.keep) return null;
+        return window;
+    }
+
+    /// Q keeps the window open at its admission until the launch stage or
+    /// the window's own end; a successor stays closed meanwhile.
+    fn keeps_window(self: *const Model) bool {
+        const queued = self.queued orelse return false;
+        return queued.keep and self.current != null;
+    }
+
+    /// Window boundaries: the due window ends at its end; the next falls
+    /// due at its start less the open lead and takes over, unless Q keeps
+    /// the open one, which keeps its own end (table 3, window start in Q).
+    fn advance_windows(self: *Model) void {
+        if (self.current) |window| if (!before(self.now, window.end)) {
+            self.current = null;
+            if (self.queued) |*queued| queued.keep = false;
+        };
+        const window = self.next orelse return;
+        if (self.keeps_window() or before(self.now, window_due(window))) return;
+        self.next = null;
+        self.current = if (before(self.now, window.end)) window else null;
+    }
+
+    fn owned(self: *const Model) bool {
+        const rx = self.reception orelse return false;
+        return self.air.receiving or rx.stamp != null or rx.saved != null;
+    }
+
+    /// A quiet window arm whose window is no longer the one to serve.
+    fn window_arm_stale(self: *const Model) bool {
+        const rx = self.reception orelse return false;
+        if (rx.origin != .window or self.owned()) return false;
+        const window = self.desired_window() orelse return true;
+        return window.channel != rx.channel;
+    }
+
+    fn cancel_windows(self: *Model) void {
+        self.current = null;
+        self.next = null;
+        if (self.queued) |*queued| queued.keep = false;
+    }
+
+    /// Sleep ends every window whose start is reached and keeps the others,
+    /// due or not (table 4).
+    fn sleep_windows(self: *Model) void {
+        for ([_]*?Win{ &self.current, &self.next }) |slot| {
+            if (slot.*) |window| if (!before(self.now, window.start)) {
+                slot.* = null;
+            };
+        }
+    }
+
+    /// Q ends without a launch: nothing taken, nothing on air.
+    fn finish_queued(self: *Model, status: Radio.TxStatus) void {
+        if (self.queued == null) return;
+        self.queued = null;
+        self.far_blocked = false;
+        self.append(.{ .event = .{ .tx_done = .{ .status = status, .timestamp_us = 0 } }, .token = .tx });
+    }
+
+    fn disarm_launch(self: *Model) void {
+        if (!self.launch_route) return;
+        self.launch_route = false;
+        self.emit(.launch_disarm);
+    }
+
+    /// The radio deadline service (table 3): window boundaries, then the
+    /// far stage. `before_service` is the phase before this settlement.
+    fn service_timed(self: *Model, before_service: Phase, launch: bool) void {
+        if (!enhanced or !self.enabled) return;
+        self.advance_windows();
+        if (self.queued) |queued| if (launch and !before(self.now, far_stage(queued.tick))) {
+            if (self.armed == .A or self.armed == .M) {
+                // The owner finishes first; the TX is then late.
+                self.far_blocked = true;
+            } else if (self.far_blocked or before_service == .A or before_service == .M) {
+                self.finish_queued(.missed);
+                self.idle_started = self.settings.idle;
+            } else return self.launch_stage();
+        };
+        // Also with no window recorded: a frame can hold the arm past its
+        // window's end (table 3, window end in Rw).
+        if (self.window_arm_stale()) _ = self.close(.quiet);
+    }
+
+    /// The launch stage (proposal 6): retire the I, R or Rw owner, then the
+    /// timed-launch call.
+    fn launch_stage(self: *Model) void {
+        self.launching = true;
+        _ = self.close(.cancel);
+        self.launching = false;
+        if (self.dispatch_fault or !self.enabled) return;
+        const queued = self.queued orelse return;
+        self.queued = null;
+        self.far_blocked = false;
+        self.idle_started = self.settings.idle;
+        // An open window stays due; the response window is dropped (table 7).
+        self.retire_window(false);
+        self.sender = queued.sender;
+        const tx = &self.sender.?;
+        tx.launch = queued.tick;
+        tx.started = false;
+        tx.seen_on_air = false;
+        tx.slot = null;
+        tx.stamp = null;
+        self.peer_active = true;
+        self.arm +%= 1;
+        self.armed = if (tx.config.chained) .C else .T;
+        self.clear_retired();
+        var mask = bits_of(&.{ .tx_sfd, .tx_end, .rx_abort, .tx_abort });
+        if (tx.config.ack_wait_us != 0) {
+            mask.insert(.peer_sfd);
+            mask.insert(.peer_ack);
+        }
+        self.route(mask);
+        self.emit(.dma_tx);
+        self.reach(.dma);
+        if (tx.config.ack_wait_us != 0) {
+            if (tx.peer == null) tx.peer = self.lease(true);
+            if (tx.peer == null) {
+                self.record_fault(.event_reservation);
+                return;
+            }
+            self.emit(.{ .dma_peer = tx.peer.? });
+            self.reach(.peer_dma);
+        }
+        // TIMER1 from the call's own clock read (table 7): the base budget
+        // shifted by the wait to the tick.
+        const lead = terminal_lead(tx.config.chained);
+        const airtime: u64 = if (tx.config.chained) 4256 else ppdu(tx.request.bytes);
+        self.deadline = queued.tick +% (lead + airtime + 320);
+        self.compare_generation[1] +%= 1;
+        self.evidence.bits.remove(.watchdog);
+        self.launch_route = true;
+        self.emit(.fence);
+        self.emit(.{ .timed_launch = .{ .chained = tx.config.chained, .channel = tx.config.channel, .tick = queued.tick, .terminal = self.deadline.? } });
+        // Steps 2 and 5 of the call.
+        const ahead: i64 = @bitCast(queued.tick -% self.now);
+        if (ahead < launch_margin_us) {
+            // Refused: TIMER0 never started, nothing sent.
+            self.launch_route = false;
+            self.tx_dma_live = false;
+            self.tx_result(.missed, null);
+            self.continue_rx();
+            return;
+        }
+        self.now +%= self.launch_skew_ticks / 16;
+        if (self.launch_skew_ticks <= launch_skew_ticks) return;
+        self.launch_route = false;
+        if (!self.launch_latch) {
+            // Stopped before the ramp: nothing sent.
+            self.tx_dma_live = false;
+            self.tx_result(.missed, null);
+            self.continue_rx();
+            return;
+        }
+        // STOP in the ramp, then settle the producer as a skew-stopped launch.
+        self.skew_end = true;
+        _ = self.close(.cancel);
+        if (self.sender != null) self.tx_result(.aborted, null);
+        self.skew_end = false;
+        if (self.enabled) self.continue_rx();
+    }
+
+    /// `transmit` with `tx_at_us` (table 4).
+    fn admit_timed(self: *Model, request: Radio.TxRequest, at: u64) Radio.Error!Reply {
+        if (!self.enabled) return error.InvalidState;
+        if (self.sender != null or self.measure != null or self.queued != null or self.tokens.get(.tx) != null)
+            return error.Busy;
+        switch (self.armed) {
+            .I, .R, .A => {},
+            else => return error.Busy,
+        }
+        if (request.max_frame_retries != 0 or !valid_channel(request.channel) or
+            (request.csma_ca and request.max_csma_backoffs > 5)) return error.InvalidArgument;
+        const header = mac.decode(request.bytes) orelse return error.InvalidFrame;
+        if (header.ack and !header.can_ack()) return error.InvalidFrame;
+        if (header.kind == 2 and header.version < 2 and
+            (request.bytes.len != 3 or request.bytes[0] & 0xef != 2 or request.bytes[1] != 0)) return error.InvalidFrame;
+        const ahead: i64 = @bitCast(at -% self.now);
+        if (ahead > horizon_us) return error.InvalidArgument;
+        if (self.credits() - @intFromBool(self.reception != null) + 2 > 16) return error.Busy;
+        self.tokens.set(.tx, 2);
+        self.emit(.{ .reserve_operation = .{ .kind = .tx, .credits = 2 } });
+        self.reach(.reserve);
+        var queued_request = request;
+        // One CCA at the launch, no backoff (table 3, busy CCA).
+        queued_request.max_csma_backoffs = 0;
+        self.queued = .{
+            .sender = .{
+                .request = queued_request,
+                .header = header,
+                .config = .{
+                    .chained = request.csma_ca,
+                    .channel = request.channel,
+                    .power = request.tx_power orelse self.settings.power,
+                    .threshold = self.settings.threshold,
+                    .cca_mode = .energy,
+                    .ack_wait_us = if (!header.ack) 0 else if (header.version == 2) 4512 else 864,
+                },
+            },
+            .tick = at -% launch_offset(request.csma_ca),
+            // The window open now, not one that waits for a frame of the
+            // ended window (proposal 7, "Timed TX").
+            .keep = if (self.reception) |rx| rx.origin == .window and
+                self.current != null and self.current.?.channel == rx.channel else false,
+        };
+        // Within the stage lead already: the launch stage runs now.
+        self.service_timed(self.armed, true);
+        return .ok;
+    }
+
+    /// `receive_at` (proposal 7; table 4).
+    fn receive_window(self: *Model, request: ReceiveAt) Radio.Error!void {
+        if (request.duration == 0) {
+            self.cancel_windows();
+        } else {
+            if (!valid_channel(request.channel)) return error.InvalidArgument;
+            self.advance_windows();
+            // With a due window this queues its successor; otherwise it
+            // replaces any pending window.
+            self.next = .{ .channel = request.channel, .start = request.start, .end = request.start +% request.duration };
+            self.advance_windows();
+        }
+        const stale = self.window_arm_stale();
+        if (stale) {
+            _ = self.close(.quiet);
+            if (self.dispatch_fault) return error.Aborted;
+        }
+        if (stale or (self.armed == .I and self.reception == null and self.desired_window() != null)) {
+            self.continue_rx();
+            if (self.dispatch_fault) return error.Aborted;
         }
     }
 
@@ -869,6 +1219,17 @@ pub const Model = struct {
                     self.publish_rx(.lost);
                     return null;
                 }
+                const cut = enhanced and if (reception.ack) |ack| !ack.autonomous and (self.launching or
+                    if (self.queued) |queued| !before(self.now +% (192 + 4256), far_stage(queued.tick)) else false) else false;
+                if (cut) {
+                    // Delivered unACKed (table 3, RX_DONE v2 in Q).
+                    if (self.terminal_busy and !closing) {
+                        self.retirement = .own_ack;
+                        self.ack_service_at = null;
+                    }
+                    self.publish_rx(.lost);
+                    return null;
+                }
                 if (reception.ack) |ack| {
                     self.leases[rx.lease] = .ack;
                     self.armed = .A;
@@ -959,9 +1320,9 @@ pub const Model = struct {
             self.emit(.{ .dma_peer = tx.peer.? });
             self.reach(.peer_dma);
         }
-        const lead: u64 = if (tx.config.chained) 256 else 98;
+        const lead = terminal_lead(tx.config.chained);
         const airtime: u64 = if (tx.config.chained) 4256 else ppdu(tx.request.bytes);
-        self.bound(self.now +% (lead + airtime + 320));
+        self.bound(self.now +% (lead + airtime + 320 + launch_reserve_us));
         self.emit(.fence);
         self.emit(.{ .arm_tx = tx.config });
         self.reach(.arm);
@@ -973,6 +1334,7 @@ pub const Model = struct {
     }
 
     fn start_result(self: *Model, sampled: bool) void {
+        if (enhanced) self.disarm_launch();
         const tx = &self.sender.?;
         if (tx.started) return;
         tx.started = true;
@@ -983,7 +1345,17 @@ pub const Model = struct {
         self.append(.{ .event = .{ .tx_started = .{ .attempt = tx.attempt, .timestamp_us = tx.last } } });
     }
 
-    fn tx_result(self: *Model, status: Radio.TxStatus, peer: ?Radio.RxFrame) void {
+    fn tx_result(self: *Model, settled: Radio.TxStatus, peer: ?Radio.RxFrame) void {
+        var status = settled;
+        if (enhanced) {
+            self.disarm_launch();
+            if (self.skew_end) {
+                self.skew_end = false;
+                // Never sent or acked: `failed` once SFD or TX_DONE evidence
+                // came after the STOP, else `missed` (proposal 6).
+                status = if (self.sender.?.started) .failed else if (settled == .channel_access_failure) settled else .missed;
+            }
+        }
         if (self.terminal_busy and self.retirement == null) {
             self.retirement = switch (self.armed) {
                 .C => .cca_tx,
@@ -1100,7 +1472,7 @@ pub const Model = struct {
                 if (self.armed == .C) {
                     self.armed = .T;
                     if (!bits.contains(.tx_end) and !closing and !faulting and reason == null)
-                        self.bound(tx.launch +% (256 + ppdu(tx.request.bytes) + 320));
+                        self.bound(tx.launch +% (terminal_lead(true) + ppdu(tx.request.bytes) + 320 + if (tx.request.tx_at_us == null) launch_reserve_us else 0));
                 }
             }
             if (bits.contains(.tx_end) and self.air.tx_done) {
@@ -1372,6 +1744,10 @@ pub const Model = struct {
     }
 
     fn record_fault(self: *Model, reason: Radio.FaultReason) void {
+        if (enhanced) {
+            self.skew_end = false;
+            self.disarm_launch();
+        }
         self.dispatch_fault = true;
         self.terminal_busy = false;
         self.closing_snapshot = false;
@@ -1381,6 +1757,11 @@ pub const Model = struct {
         self.retry_after_retirement = false;
         if (!self.sticky.pending) self.sticky = .{ .pending = true, .reason = reason };
         self.sticky.count +|= 1;
+        if (enhanced) {
+            // Q ends `failed`, no counter taken; both windows end (table 3).
+            self.finish_queued(.failed);
+            self.cancel_windows();
+        }
         if (self.reception) |rx| {
             const held = rx.saved != null;
             if (held) self.publish_rx(.lost) else if (self.air.receiving or rx.stamp != null) {
@@ -1462,6 +1843,7 @@ pub const Model = struct {
 
     fn close(self: *Model, purpose: Close) bool {
         const quiet = purpose == .quiet;
+        if (enhanced) self.disarm_launch();
         var producer = self.retirement orelse self.stop_producer() orelse return true;
         var guard_busy = false;
         var stop_at = self.now +% 10_000;
@@ -1524,21 +1906,27 @@ pub const Model = struct {
         self.retirement = null;
         self.retiring_rx_unowed_ack = false;
         self.retiring_rx_rejected = false;
+        var cut = false;
         if (self.reception != null) {
             if (self.reception.?.saved != null) {
                 self.record_fault(.producer_revocation);
                 return false;
             }
+            cut = self.launching and self.owned();
             self.release_rx(true);
         }
         self.clear_retired();
+        // The launch stage reports the frame it cuts (table 3, far stage).
+        if (cut) self.append(.{ .event = .{ .rx_error = .aborted } });
         self.deadline = null;
         return !guard_busy;
     }
 
     fn observes(call: Call) bool {
         return switch (call) {
-            .init, .view, .capabilities, .now_us, .state, .sensitivity, .get_promiscuous, .get_power, .get_threshold, .fault_pending, .bad_fcs, .receive_at => true,
+            .init, .view, .capabilities, .now_us, .state, .sensitivity, .get_promiscuous, .get_power, .get_threshold, .fault_pending, .bad_fcs => true,
+            // Enhanced images serve `receive_at` as a dispatch.
+            .receive_at => !enhanced,
             else => false,
         };
     }
@@ -1564,6 +1952,7 @@ pub const Model = struct {
         if (self.dispatch_fault) switch (call) {
             .enable, .disable, .deinit => return .{ .failure = error.HardwareFault },
             .sleep, .receive, .tx, .scan, .cca, .rssi => return .{ .failure = error.Aborted },
+            .receive_at => if (enhanced) return .{ .failure = error.Aborted },
             .setting => |setting| return if (setting.typed()) .{ .failure = error.Aborted } else .ok,
             else => {},
         };
@@ -1602,6 +1991,12 @@ pub const Model = struct {
                 if (!self.close(.cancel))
                     return if (call == .sleep) error.Aborted else error.HardwareFault;
                 if (self.sender != null) self.tx_result(if (self.armed == .W) .no_ack else .aborted, null);
+                if (enhanced) {
+                    // Close ends Q `aborted`; Sleep keeps a window whose start
+                    // is not reached, Disable and Deinit cancel both (table 4).
+                    self.finish_queued(.aborted);
+                    if (call == .sleep) self.sleep_windows() else self.cancel_windows();
+                }
                 self.window = null;
                 self.request = null;
                 self.idle_started = false;
@@ -1611,6 +2006,10 @@ pub const Model = struct {
                     self.enabled = false;
                     self.isolated = true;
                     self.pending = false;
+                } else if (self.desired_window() != null) {
+                    // The continuation opens a due window that Sleep keeps.
+                    self.continue_rx();
+                    if (self.dispatch_fault) return error.Aborted;
                 }
                 if (call == .deinit) {
                     if (self.backlog()) return error.Busy;
@@ -1629,8 +2028,14 @@ pub const Model = struct {
                 self.enabled = true;
             },
             .receive => |channel| try self.receive_request(channel),
-            .receive_at, .bad_fcs => return error.Unsupported,
+            .receive_at => |request| {
+                if (!enhanced) return error.Unsupported;
+                if (!self.installed or !self.enabled) return error.InvalidState;
+                try self.receive_window(request);
+            },
+            .bad_fcs => return error.Unsupported,
             .tx => |request| {
+                if (enhanced) if (request.tx_at_us) |at| return self.admit_timed(request, at);
                 try self.check_admission(.tx);
                 if (request.tx_at_us != null) return error.Unsupported;
                 if (!valid_channel(request.channel) or request.max_frame_retries > 7 or
@@ -1697,7 +2102,7 @@ pub const Model = struct {
 
     fn receive_request(self: *Model, channel: u8) Radio.Error!void {
         if (!self.enabled) return error.InvalidState;
-        if (self.sender != null or self.measure != null) return error.Busy;
+        if (self.sender != null or self.measure != null or self.queued != null) return error.Busy;
         if (!valid_channel(channel)) return error.InvalidArgument;
         const request = Request{ .channel = channel, .id = self.request_serial +% 1 };
         if (self.window) |*window| {
@@ -1726,7 +2131,7 @@ pub const Model = struct {
 
     fn check_admission(self: *const Model, operation: Operation) Radio.Error!void {
         if (!self.enabled) return error.InvalidState;
-        if (self.busy() or self.tokens.get(operation) != null) return error.Busy;
+        if (self.busy() or self.tokens.get(operation) != null or self.queued != null) return error.Busy;
     }
 
     fn admit(self: *Model, operation: Operation, credits_needed: u8) Radio.Error!void {
@@ -1781,7 +2186,7 @@ pub const Model = struct {
             .promiscuous => |value| staged.promiscuous = value,
             .idle => |value| {
                 if (!value and !staged.idle) return;
-                if (value and staged.idle and self.reception != null) return;
+                if (value and staged.idle and self.idle_started) return;
                 staged.idle = value;
             },
             .power => |value| staged.power = value,

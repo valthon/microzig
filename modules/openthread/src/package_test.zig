@@ -317,6 +317,7 @@ const SilentRadio = struct {
         .set_csl = csl,
         .set_csl_sample_time = sample_time,
         .clock_accuracy = accuracy,
+        .tx_at_lateness_us = lateness,
         .set_ack_probing = probing,
     };
 
@@ -440,6 +441,9 @@ const SilentRadio = struct {
     fn sample_time(_: *anyopaque, _: u64) void {}
     fn accuracy(_: *anyopaque) Radio.ClockAccuracy {
         return .{ .ppm = 20, .uncertainty_10us = 1 };
+    }
+    fn lateness(_: *anyopaque) u16 {
+        return 0;
     }
     fn probing(_: *anyopaque, _: Radio.Peer, _: Radio.LinkMetrics) Radio.Error!void {}
 };

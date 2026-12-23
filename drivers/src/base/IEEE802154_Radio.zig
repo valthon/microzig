@@ -54,6 +54,8 @@ pub const max_frame_len = max_psdu_len - fcs_len;
 
 /// Longest scan duration guaranteed by every driver with `energy_scan` support.
 pub const max_portable_scan_us: u32 = 65_535;
+/// The longest that `receive_at` may hand over before a successor's start.
+pub const receive_at_handover_us: u32 = 500;
 
 pub const Capabilities = packed struct(u16) {
     /// `energy_scan` is implemented.
@@ -76,7 +78,8 @@ pub const Capabilities = packed struct(u16) {
     enhanced_ack: bool = false,
     /// Supports TxRequest.security and shares each key counter with secured ACKs.
     transmit_security: bool = false,
-    /// `TxRequest.tx_at_us` is honoured.
+    /// `TxRequest.tx_at_us` is honoured, and `tx_at_lateness_us` declares how
+    /// late its launch can be.
     transmit_timing: bool = false,
     /// `receive_at` is implemented.
     receive_timing: bool = false,
@@ -147,10 +150,15 @@ pub const TxRequest = struct {
     /// End of SFD at the antenna on the now_us clock. Ignore backoffs and
     /// run one CCA if csma_ca. Retries must be zero and a time more than
     /// 2^31 us ahead is InvalidArgument. Past or too-near times end as missed.
-    /// Until launch, continue the prior radio activity, including open receive
-    /// windows. Defer new windows and abort incomplete RX at launch. Suppress any new
-    /// ACK that cannot finish before launch. Wait for an ACK already in progress
-    /// and report missed if it finishes too late.
+    /// The launch is never early and at most `tx_at_lateness_us` late, and the
+    /// SFD is off by that and `ClockAccuracy.uncertainty_10us` at most. A launch
+    /// the driver finds past its bound is stopped: missed if nothing went on air,
+    /// failed if the attempt did, never sent or acked. Until launch, continue
+    /// the prior radio activity, including open receive windows. Defer new
+    /// windows and abort incomplete RX at launch. Suppress any new ACK that
+    /// cannot finish before launch. Wait for an ACK already in progress and
+    /// report missed if it finishes too late. A driver whose hardware sends
+    /// an ACK it cannot suppress treats that ACK as already in progress.
     tx_at_us: ?u64 = null,
     /// dBm for this frame only; null uses the configured power.
     tx_power: ?i8 = null,
@@ -297,6 +305,8 @@ pub const Peer = struct { short: u16, extended: [8]u8 };
 /// Period and the on-air phase are in units of 160 us.
 pub const Csl = struct { period: u16, peer: Peer };
 pub const LinkMetrics = packed struct(u8) { lqi: bool, link_margin: bool, rssi: bool, _: u5 = 0 };
+/// `uncertainty_10us`: the measured ± error of SFD timestamps and of a
+/// timed SFD about its tick, without `tx_at_lateness_us`.
 pub const ClockAccuracy = struct { ppm: u8, uncertainty_10us: u8 };
 
 /// More than the counters any driver spends before the stack can store the first of them.
@@ -321,7 +331,8 @@ pub const VTable = struct {
     /// Enter (or stay in) RX on `channel`. Also the way a sniffer hops channels.
     /// With RX-on-when-idle disabled, an explicit receive ends after one accepted
     /// frame and any immediate ACK for that frame.
-    /// An admitted TX, ED or CCA can refuse a new receive with Busy.
+    /// An admitted TX, ED or CCA can refuse a new receive with Busy. So can a
+    /// frame being received: poll and retry until it has ended.
     receive: *const fn (*anyopaque, channel: u8) Error!void,
     /// Register a window for otherwise-off time. TX, scan, CCA, idle RX, a live
     /// receive request and the post-poll response window take precedence.
@@ -329,7 +340,11 @@ pub const VTable = struct {
     /// Frame delivery leaves the window open. With an open window, queue its
     /// successor, which takes over at its start or as soon as the in-progress
     /// frame finishes if its start has passed. Until then the open
-    /// window keeps its own end. Without an open window, replace any pending
+    /// window keeps its own end. A driver may hand over early, by at most
+    /// `receive_at_handover_us` before the successor's start. On another channel that ends the open
+    /// window. On the same channel RX may stay on through a shorter gap. To keep
+    /// the whole open window, start a successor on another channel at least
+    /// `receive_at_handover_us` after its end. Without an open window, replace any pending
     /// window. Zero duration cancels both. Sleep ends an open window and keeps
     /// a pending one. Disable and faults cancel both. Empty windows produce no
     /// event.
@@ -337,7 +352,9 @@ pub const VTable = struct {
     /// Guarantee a `tx_started` for every on-air attempt reaching the end of
     /// SFD and a `tx_done` for every accepted request. Return Busy when queue
     /// admission fails or a previous TX is active or has an unread completion.
-    /// Untimed TX returns Busy during an immediate ACK. Poll and retry after it finishes.
+    /// Untimed TX returns Busy during an immediate ACK, and a driver can return
+    /// it while a frame is being received. Poll and retry after it finishes. A
+    /// peer's retries can follow each other, so allow for more than one frame.
     /// When the receive_after request applies, restart RX before publication.
     /// The TX channel applies to its attempts and ACK wait. Continuing RX uses
     /// the channel selected by `receive` when the driver owns the ACK wait.
@@ -350,10 +367,12 @@ pub const VTable = struct {
     transmit: *const fn (*anyopaque, request: *const TxRequest) Error!void,
     /// Support durations from 1 through `max_portable_scan_us`. Longer durations are driver-specific.
     /// Return Busy until the prior scan result is polled or the immediate ACK finishes.
+    /// A driver can also return it while a frame is being received, as in `transmit`.
     /// Poll and retry Busy. Slot starvation reports `energy_scan_failed` with `Aborted`.
     energy_scan: ?*const fn (*anyopaque, channel: u8, duration_us: u32) Error!void = null,
     /// Run a standalone clear-channel assessment on the current channel.
     /// Return Busy until the prior `cca_done` is polled or the immediate ACK finishes.
+    /// A driver can also return it while a frame is being received, as in `transmit`.
     /// Poll and retry Busy. Slot starvation reports `cca_done` with `Aborted`.
     cca: ?*const fn (*anyopaque) Error!void = null,
     /// Current-channel RSSI, dBm. Poll and retry Busy during an immediate ACK.
@@ -409,6 +428,10 @@ pub const VTable = struct {
     /// Expected time of the first MAC header symbol, on the now_us clock.
     set_csl_sample_time: ?*const fn (*anyopaque, u64) void = null,
     clock_accuracy: ?*const fn (*anyopaque) ClockAccuracy = null,
+    /// The ceiling, in whole microseconds, of the lateness that the launch adds
+    /// to a timed SFD. The error in `uncertainty_10us` is apart. Never early.
+    /// Zero is on the tick. Present exactly when `transmit_timing` is reported.
+    tx_at_lateness_us: ?*const fn (*anyopaque) u16 = null,
     /// No metrics removes the peer. Returns NoSpace or NotFound for table errors.
     set_ack_probing: ?*const fn (*anyopaque, Peer, LinkMetrics) Error!void = null,
     /// Uses the same settings snapshot as set_short_address. Null removes it.
@@ -593,6 +616,11 @@ pub fn set_csl_sample_time(self: IEEE802154_Radio, sample_us: u64) Error!void {
 
 pub fn clock_accuracy(self: IEEE802154_Radio) Error!ClockAccuracy {
     const call = self.vtable.clock_accuracy orelse return error.Unsupported;
+    return call(self.ptr);
+}
+
+pub fn tx_at_lateness_us(self: IEEE802154_Radio) Error!u16 {
+    const call = self.vtable.tx_at_lateness_us orelse return error.Unsupported;
     return call(self.ptr);
 }
 

@@ -10,6 +10,7 @@ SECTIONS
       .text.hal.radio.ieee802154.security.seal_with_cipher*
       .text.hal.radio.ieee802154.security.mac_blocks*
       .text.hal.radio.ieee802154.security.ctr*)
+    *(.text.hal.radio.ieee802154.words.*)
     *(.text.hal.radio.ieee802154.ack_aes.Cipher.*)
     *(.text.hal.radio.ieee802154.portable_enhanced.*)
     *(.text.ieee802154.ack.* .text.ieee802154.frame.* .text.ieee802154.keys.* .text.ieee802154.ccm.*)
