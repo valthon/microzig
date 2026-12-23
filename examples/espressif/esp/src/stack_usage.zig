@@ -1,6 +1,7 @@
 //! How much of a stack a run has left untouched: paint it at the start, and
 //! count from its far end what still has the paint.
 const microzig = @import("microzig");
+const rtos = microzig.hal.rtos;
 
 /// The main stack of an image whose heap ends at `bottom`.
 pub const Main = struct {
@@ -39,3 +40,13 @@ pub const Main = struct {
         return address - self.bottom;
     }
 };
+
+/// Of an RTOS task that has not been freed, in an image that sets
+/// `rtos.paint_stack_byte`.
+pub fn task_untouched(task: *const rtos.Task) usize {
+    const paint = microzig.options.hal.rtos.paint_stack_byte orelse
+        @compileError("the RTOS does not paint the stacks of this image");
+    return for (task.stack, 0..) |byte, i| {
+        if (byte != paint) break i;
+    } else task.stack.len;
+}

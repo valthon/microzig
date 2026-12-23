@@ -221,6 +221,16 @@ pub fn build(b: *std.Build) void {
         std.process.fatal("-Dexpected_mac={s}: expected six hex bytes separated by ':'", .{text}) else null;
 
     const mz_dep = b.dependency("microzig", .{});
+    const longest_frame_tests = b.addTest(.{ .root_module = b.createModule(.{
+        .root_source_file = b.path("src/ieee802154_longest_frame.zig"),
+        .target = b.graph.host,
+        .optimize = optimize,
+        .imports = &.{.{
+            .name = "drivers",
+            .module = mz_dep.builder.dependency("drivers", .{ .target = b.graph.host, .optimize = optimize }).module("drivers"),
+        }},
+    }) });
+    test_step.dependOn(&b.addRunArtifact(longest_frame_tests).step);
     const core_lock_panics = b.addTest(.{
         .name = "lwip-core-lock-panics",
         .root_module = b.createModule(.{
@@ -1283,6 +1293,10 @@ pub fn build(b: *std.Build) void {
         .{ .name = "selftest_ieee802154_iface", .file = "src/selftest_ieee802154_iface.zig", .chips = &.{ .esp32_c6, .esp32_h2 }, .xiao_board = true, .antenna_option = true, .portable_ieee802154 = true, .features = .{ .image_boot_only = true } },
         .{ .name = "selftest_ieee802154_backoff", .file = "src/selftest_ieee802154_backoff.zig", .chips = &.{ .esp32_c6, .esp32_h2 }, .xiao_board = true, .antenna_option = true, .portable_ieee802154 = true, .features = .{ .image_boot_only = true } },
         .{ .name = "selftest_ieee802154_timed", .file = "src/selftest_ieee802154_timed.zig", .chips = &.{ .esp32_c6, .esp32_h2 }, .xiao_board = true, .antenna_option = true, .portable_ieee802154 = true, .features = .{ .image_boot_only = true } },
+        .{ .name = "selftest_ieee802154_timed_measure", .file = "src/selftest_ieee802154_timed_measure.zig", .chips = &.{ .esp32_c6, .esp32_h2 }, .xiao_board = true, .antenna_option = true, .portable_ieee802154 = true, .features = .{ .image_boot_only = true } },
+        .{ .name = "selftest_ieee802154_timed_measure_160", .file = "src/selftest_ieee802154_timed_measure_160.zig", .chips = &.{.esp32_c6}, .xiao_board = true, .antenna_option = true, .portable_ieee802154 = true, .features = .{ .image_boot_only = true } },
+        .{ .name = "selftest_ieee802154_timed_measure_ble", .file = "src/selftest_ieee802154_timed_measure_coex.zig", .chips = &.{.esp32_c6}, .xiao_board = true, .antenna_option = true, .coex_peer = .ble, .features = .{ .image_boot_only = true, .flashless = false } },
+        .{ .name = "selftest_ieee802154_timed_measure_wifi", .file = "src/selftest_ieee802154_timed_measure_coex.zig", .chips = &.{.esp32_c6}, .xiao_board = true, .antenna_option = true, .coex_peer = .wifi, .wifi_options = true, .features = .{ .image_boot_only = true, .flashless = false, .lwip = true } },
         .{ .name = "bench_close", .file = "src/bench_close.zig", .chips = &.{ .esp32_c6, .esp32_h2 }, .xiao_board = true, .antenna_option = true, .portable_ieee802154 = true, .features = .{ .image_boot_only = true } },
         .{ .name = "bench_turnaround", .file = "src/bench_turnaround.zig", .chips = &.{ .esp32_c6, .esp32_h2 }, .xiao_board = true, .antenna_option = true, .portable_ieee802154 = true, .features = .{ .image_boot_only = true } },
         .{ .name = "coex_154_peer", .file = "src/coex_154_peer.zig", .chips = &.{.esp32_h2}, .portable_ieee802154 = true, .features = .{ .image_boot_only = true } },
