@@ -9,6 +9,7 @@ pub const flash = @import("hal/flash.zig");
 pub const dmac = @import("hal/dmac.zig");
 pub const adc = @import("hal/adc.zig");
 pub const eic = @import("hal/eic.zig");
+pub const infrared = @import("hal/infrared.zig");
 pub const sercom = @import("hal/sercom.zig");
 pub const i2c = @import("hal/i2c.zig");
 pub const spi = @import("hal/spi.zig");

@@ -42,6 +42,8 @@ pub fn build(b: *std.Build) void {
         .{ .target = board, .name = "circuit_playground_express-neopixel_self_test", .file = "src/neopixel_self_test.zig", .self_test = true, .needs_48_mhz = true },
         .{ .target = board, .name = "circuit_playground_express-adc_self_test", .file = "src/adc_self_test.zig", .self_test = true },
         .{ .target = board, .name = "circuit_playground_express-eic_self_test", .file = "src/eic_self_test.zig", .self_test = true },
+        .{ .target = board, .name = "circuit_playground_express-infrared", .file = "src/infrared.zig" },
+        .{ .target = board, .name = "circuit_playground_express-ir_self_test", .file = "src/ir_self_test.zig", .self_test = true },
     };
 
     for (available_examples) |example| {

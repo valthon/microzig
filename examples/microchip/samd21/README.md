@@ -15,6 +15,8 @@
 | `neopixel_self_test` checks the NeoPixel driver and the time sharing of its SERCOM | yes | no |
 | `adc_self_test` checks the ADC driver, the DAC and the analog sensors | yes | no |
 | `eic_self_test` checks the external interrupt driver and a timer capture of a pin | yes | no |
+| `infrared` sends and receives remote-control commands and shows how near an object is | yes | no |
+| `ir_self_test` checks the infrared transmitter and receiver | yes | no |
 
 File names start with the target, such as `circuit_playground_express-blinky.uf2`.
 
@@ -29,6 +31,13 @@ The board target keeps the board's UF2 bootloader and needs no debug probe:
 PA17 is the red LED. In `buttons`, button A turns it on, B
 blinks it fast, and A with B blinks it slowly. Moving the slide switch to "+" swaps on
 and off.
+
+In `infrared`, each press of button A sends an NEC command to address 4, starting with 1. The first
+eight NeoPixels show the last command that the receiver heard, one bit each in blue. It hears the board's own
+frames, another board and remote controls. The last two turn red when something near the board sends the light of
+the infrared LED back. That light waits until no frame arrives, but a frame that starts during it is
+lost: then press the button of the remote control again. The LED also reaches the sensor directly, so keep everything
+away from the board while the example starts and measures that.
 
 An image can open the drive itself with `microzig.board.reset_to_bootloader()`.
 
@@ -63,6 +72,7 @@ The first four bytes name the test:
 - `NP21`: NeoPixels
 - `AD21`: ADC
 - `EI21`: external interrupts
+- `IR21`: infrared
 
 ## Startup self-test
 
@@ -235,6 +245,16 @@ pin through the event system without the CPU.
 
 If only the checks that use A4 fail and the levels at 0x30 of the record are not 0x55, the pull does not work
 while the interrupt controller has the pin, which the data sheet does not say.
+
+## Infrared self-test
+
+`ir_self_test` sends frames with the infrared LED. With interrupts masked it reads back at the LED's pin in which
+units the carrier is on, and measures the carrier. It stops a frame in a mark, and makes the DMAC
+read from an address without memory. After each step the LED must be dark. The proximity sensor must read more
+during the carrier than without it.
+
+Then the receiver listens to four frames. The light of the LED reaches it directly on this board. A run without any
+received frame passes too, so look at the counts at 0x44 of the record. Other remote controls must be silent.
 
 ## Flash result
 
@@ -597,6 +617,42 @@ Results are 0 for none, 1 `Timeout`, 2 `ChannelInUse`, 3 `ChannelLocked`, 4 `Bus
 
 Results are 0 for none, 1 `Busy`, 2 `Timeout`, 3 `ChannelInUse`, 4 `ChannelLocked`, 5 `UnsupportedPull`, 6 an I2C
 error, and 255 not run.
+
+### Infrared record
+
+| Offset | Field |
+| --- | --- |
+| 0x00 | Magic bytes `49 52 32 31` (`IR21`) |
+| 0x04 | Version, currently 2 |
+| 0x08–0x0C | Pass and fail bitmasks |
+| 0x10 | Nominal CPU frequency in Hz |
+| 0x14 | Units of a frame in whose middle the carrier was on or off when it should not be, or 0xFFFFFFFF |
+| 0x18–0x1C | CPU cycles of this frame, and those that it should last |
+| 0x20–0x24 | Periods of the carrier at the pin, and the CPU cycles that they took |
+| 0x28 | Share of the time for which the pin was high in the mark before these, in thousandths |
+| 0x2C | Checks after which the LED was not dark, by bit number |
+| 0x30–0x34 | Results, below, of two waits after the DMAC read from an address without memory |
+| 0x38 | CPU cycles of the carrier for the proximity sensor |
+| 0x3C–0x40 | Counts of the proximity sensor without the carrier and with it, 4096 for the supply, or 0xFFFFFFFF |
+| 0x44–0x48 | Frames that came back as sent, and others |
+| 0x4C | The first of the others: the command in the low byte, and the address above it |
+| 0x50–0x54 | Frames that the receiver dropped, and overruns |
+| 0x58 | First error where none is expected |
+| 0x5C–0xB8 | Zero |
+| 0xBC | CRC-32 |
+
+| Bit | Check |
+| --- | --- |
+| 0 | Calls in the wrong phase fail with the right error, and the transmitter starts again after `deinit` |
+| 1 | The carrier is on and off as the frame says, and the frame lasts its time within 2,600 cycles |
+| 2 | A carrier of 37.5 to 38.5 kHz against the CPU clock, high for 25 to 42 % of the time |
+| 3 | `stop` in a mark turns the LED off, and the next frame can be sent |
+| 4 | `BusError` once, then success, and the next frame can be sent |
+| 5 | The proximity sensor reads at least 11 counts more with the carrier than without it, and the carrier lasts less than 4 ms |
+| 6 | No received frame differs from the one sent, and the receiver reports a line that is taken |
+
+Results are 0 for none, 1 `Busy`, 2 `NotReady`, 3 `Timeout`, 4 `TooLong`, 5 `BusError`, 6 `NoChannel`,
+7 `ChannelInUse` and 8 `ChannelLocked`.
 
 ### Hang record
 

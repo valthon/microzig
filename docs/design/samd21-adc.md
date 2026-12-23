@@ -112,6 +112,7 @@ No interrupt is enabled.
 | User | Input | Rule |
 | --- | --- | --- |
 | Light sensor, thermistor, proximity | PA11, PA09, PA04 | not used for anything else. A sequence of `read` calls in the foreground |
+| Proximity | PA04 | two readings, without the infrared LED and during the carrier of a short [`Transmitter.send`](samd21-infrared.md#light-for-the-proximity-sensor). The sensor ignores steady light |
 | Analog pads | A1 to A7 | the same pins are PTC lines and serial pins. A pad has one user at a time, and the image decides which. |
 | Audio output | PA02 | the DAC and `AIN0` share function B. The ADC reads the DAC through its internal input instead |
 

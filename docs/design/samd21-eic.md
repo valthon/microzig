@@ -170,6 +170,7 @@ level reads the pin after `attach`.
   `microzig_options.interrupts.EIC`.
 - [SAMD21 DMA controller](samd21-dmac.md): the check in `Callback.init`, and the rule for what a callback may
   do.
+- [SAMD21 infrared](samd21-infrared.md): the receiver's use of an event line.
 
 ## Evidence
 
