@@ -118,5 +118,6 @@ Sections, in order (leave out a section that does not apply; never leave a headi
 | [SAMD21 SERCOM drivers](samd21-sercom.md) | interrupt-driven I2C with bus recovery, SPI, UART, NeoPixels through SPI, time sharing of SERCOM5 |
 | [SAMD21 ADC](samd21-adc.md) | averaged single readings against the supply, saturation, sharing with touch and audio |
 | [SAMD21 external interrupts](samd21-eic.md) | interrupt lines, pins that share a line, edges and levels, lines as events |
+| [SAMD21 infrared](samd21-infrared.md) | NEC protocol |
 | [CH32V startup and time base](ch32v-startup.md) | clock handoff, time-base ownership, startup profiles and driver admission |
 | [CI selection and image comparison](ci.md) | when jobs run, port selection from the build files, package cache, firmware image comparison |

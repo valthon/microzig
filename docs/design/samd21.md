@@ -424,6 +424,7 @@ Which of them have passed on a board, and what a board still has to show, is in 
 | --- | --- | --- |
 | `hal/adc.zig` ([ADC](samd21-adc.md)) | light sensor, thermistor, proximity sensor, analog pads | nothing |
 | `hal/eic.zig` ([external interrupts](samd21-eic.md)) | the accelerometer's interrupt pin, buttons, infrared receiver | nothing |
+| `drivers/src/ir/nec.zig` ([infrared](samd21-infrared.md)) | remote-control frames; portable, so it has host tests only | nothing |
 
 ## Evidence
 
