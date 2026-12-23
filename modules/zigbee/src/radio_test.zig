@@ -541,48 +541,81 @@ test "scan results retune even when the radio already reports receive" {
     }
 }
 
+fn part_event(level: ?i8) Radio.Event {
+    return if (level) |peak| .{ .energy_scan_done = peak } else .{ .energy_scan_failed = error.Aborted };
+}
+
 test "formation scan measures consecutive parts and reports one peak" {
+    // An aborted part has no level, and the other parts still run.
+    const Case = struct { levels: [3]?i8, result: i8 };
+    for ([_]Case{
+        .{ .levels = .{ -91, -72, -82 }, .result = -72 },
+        .{ .levels = .{ null, -72, -82 }, .result = -72 },
+        .{ .levels = .{ -91, null, -82 }, .result = -82 },
+        .{ .levels = .{ -91, -72, null }, .result = -72 },
+        .{ .levels = .{ null, null, -91 }, .result = -91 },
+        .{ .levels = @splat(null), .result = c.EZB_RADIO_RSSI_INVALID },
+    }) |case| {
+        var fake: Fake = .{};
+        var adapter: Adapter = undefined;
+        try fixture(&adapter, &fake);
+        adapter.enable();
+        try std.testing.expectEqual(c.EZB_ERR_NONE, adapter.receive(17));
+        try std.testing.expectEqual(c.EZB_ERR_NONE, adapter.energy_detect(20, 138));
+
+        for ([_]u32{ Radio.max_portable_scan_us, Radio.max_portable_scan_us, 6_930 }, case.levels, 1..) |part_us, level, part| {
+            try std.testing.expectEqual(part, fake.scan_calls);
+            try std.testing.expectEqual(part_us, fake.scan_us);
+            try std.testing.expectEqual(@as(u8, 20), fake.scan_channel);
+            try std.testing.expectEqual(@as(usize, 1), fake.rx_calls);
+            try std.testing.expectEqual(@as(usize, 0), num_calls);
+            try std.testing.expectEqual(c.EZB_ERR_BUSY, adapter.energy_detect(16, 1));
+            fake.time += part_us;
+            fake.queue(part_event(level));
+            adapter.process();
+        }
+
+        adapter.process();
+        try std.testing.expectEqual(@as(usize, 3), fake.scan_calls);
+        try std.testing.expectEqual(@as(u8, 20), fake.channel);
+        try std.testing.expectEqual(@as(usize, 2), fake.rx_calls);
+        try std.testing.expectEqualSlices(Callback, &.{.{ .scan = case.result }}, calls[0..num_calls]);
+    }
+}
+
+test "an aborted scan part costs its own time and the rest runs" {
     var fake: Fake = .{};
     var adapter: Adapter = undefined;
     try fixture(&adapter, &fake);
     adapter.enable();
-    try std.testing.expectEqual(c.EZB_ERR_NONE, adapter.receive(17));
     try std.testing.expectEqual(c.EZB_ERR_NONE, adapter.energy_detect(20, 138));
-
-    for ([_]u32{ Radio.max_portable_scan_us, Radio.max_portable_scan_us, 6_930 }, [_]i8{ -91, -72, -82 }, 1..) |part_us, peak, part| {
-        try std.testing.expectEqual(part, fake.scan_calls);
-        try std.testing.expectEqual(part_us, fake.scan_us);
-        try std.testing.expectEqual(@as(u8, 20), fake.scan_channel);
-        try std.testing.expectEqual(@as(usize, 1), fake.rx_calls);
-        try std.testing.expectEqual(@as(usize, 0), num_calls);
-        try std.testing.expectEqual(c.EZB_ERR_BUSY, adapter.energy_detect(16, 1));
-        fake.time += part_us;
-        fake.queue(.{ .energy_scan_done = peak });
-        adapter.process();
-    }
-
+    // The second part fails at once. Its time is not measured again.
+    fake.time = Radio.max_portable_scan_us;
+    fake.queue(.{ .energy_scan_done = -72 });
+    adapter.process();
+    fake.queue(.{ .energy_scan_failed = error.Aborted });
+    adapter.process();
+    try std.testing.expectEqual(@as(usize, 0), num_calls);
+    try std.testing.expectEqual(@as(usize, 3), fake.scan_calls);
+    try std.testing.expectEqual(@as(u32, 6_930), fake.scan_us);
+    fake.queue(.{ .energy_scan_done = -60 });
     adapter.process();
     try std.testing.expectEqual(@as(usize, 3), fake.scan_calls);
-    try std.testing.expectEqual(@as(u8, 20), fake.channel);
-    try std.testing.expectEqual(@as(usize, 2), fake.rx_calls);
-    try std.testing.expectEqualSlices(Callback, &.{.{ .scan = -72 }}, calls[0..num_calls]);
+    try std.testing.expectEqualSlices(Callback, &.{.{ .scan = -60 }}, calls[0..num_calls]);
 }
 
-test "a later scan part failure discards the peak and skips the remaining parts" {
-    for ([_]?Radio.Error{ null, error.InvalidArgument, error.Busy }) |admission_error| {
+test "a refused scan part ends the request with the level so far" {
+    for ([_]Radio.Error{ error.InvalidArgument, error.Busy }) |refusal| for ([_]?i8{ -72, null }) |level| {
         var fake: Fake = .{};
         var adapter: Adapter = undefined;
         try fixture(&adapter, &fake);
         adapter.enable();
         try std.testing.expectEqual(c.EZB_ERR_NONE, adapter.energy_detect(20, 138));
         fake.time = Radio.max_portable_scan_us;
-        fake.scan_error = admission_error;
-        fake.queue(.{ .energy_scan_done = -72 });
+        fake.scan_error = refusal;
+        fake.queue(part_event(level));
         adapter.process();
-        if (admission_error == null) {
-            try std.testing.expectEqual(@as(usize, 0), num_calls);
-            fake.queue(.{ .energy_scan_failed = error.Aborted });
-        } else if (admission_error.? == error.Busy) {
+        if (refusal == error.Busy) {
             try std.testing.expectEqual(@as(usize, 0), num_calls);
             try std.testing.expectEqual(@as(?u64, fake.time + 1_000), adapter.next_deadline());
             fake.time += 10_000;
@@ -591,12 +624,14 @@ test "a later scan part failure discards the peak and skips the remaining parts"
 
         try std.testing.expectEqual(@as(usize, 2), fake.scan_calls);
         try std.testing.expectEqual(@as(u8, 20), fake.channel);
-        try std.testing.expectEqualSlices(Callback, &.{.{ .scan = c.EZB_RADIO_RSSI_INVALID }}, calls[0..num_calls]);
-    }
+        try std.testing.expectEqualSlices(Callback, &.{.{ .scan = level orelse c.EZB_RADIO_RSSI_INVALID }}, calls[0..num_calls]);
+    };
 }
 
 test "sleep and disable stop a split scan with a part staged or running" {
-    for ([_]bool{ false, true }) |staged| {
+    // `running`: the terminal of the second part, null while it is staged.
+    for ([_]?Radio.Event{ null, part_event(-62), part_event(-80), part_event(null) }) |running| {
+        const staged = running == null;
         for ([_]enum { sleep, disable, sleep_disable }{ .sleep, .disable, .sleep_disable }) |cancel| {
             var fake: Fake = .{};
             var adapter: Adapter = undefined;
@@ -609,8 +644,8 @@ test "sleep and disable stop a split scan with a part staged or running" {
             try std.testing.expectEqual(if (staged) Adapter.Phase.scan_staged else .scan, adapter.phase);
             try std.testing.expectEqual(@as(usize, 0), num_calls);
 
-            // A completion already queued for this part cannot complete the whole request.
-            if (!staged) fake.queue(.{ .energy_scan_done = -62 });
+            // A completion already queued for this part counts, but no further part starts.
+            if (running) |event| fake.queue(event);
             if (cancel != .disable) adapter.sleep();
             if (cancel != .sleep) adapter.disable();
             fake.scan_error = null;
@@ -621,7 +656,11 @@ test "sleep and disable stop a split scan with a part staged or running" {
             try std.testing.expectEqual(@as(usize, 0), fake.rx_calls);
             if (cancel == .sleep) {
                 try std.testing.expectEqual(.sleep, adapter.phase);
-                try std.testing.expectEqualSlices(Callback, &.{.{ .scan = c.EZB_RADIO_RSSI_INVALID }}, calls[0..num_calls]);
+                const level: i8 = if (running) |event| switch (event) {
+                    .energy_scan_done => |peak| @max(-72, peak),
+                    else => -72,
+                } else -72;
+                try std.testing.expectEqualSlices(Callback, &.{.{ .scan = level }}, calls[0..num_calls]);
             } else {
                 try std.testing.expectEqual(.disabled, adapter.phase);
                 try std.testing.expectEqual(@as(usize, 0), num_calls);
@@ -864,6 +903,36 @@ test "faults drain the current terminal before re-enabling RX" {
             try std.testing.expectEqualSlices(Callback, &.{.{ .scan = 127 }}, calls[0..num_calls]);
         }
     }
+    // A fault ends one part of a split scan. The next one starts after
+    // recovery has enabled the radio, whichever event comes first.
+    for ([_]bool{ false, true }) |fault_first| for ([_]bool{ false, true }) |refused| {
+        var fake: Fake = .{};
+        var adapter: Adapter = undefined;
+        try fixture(&adapter, &fake);
+        adapter.enable();
+        try std.testing.expectEqual(c.EZB_ERR_NONE, adapter.energy_detect(20, 138));
+        fake.queue(.{ .energy_scan_done = -72 });
+        adapter.process();
+        try std.testing.expectEqual(@as(usize, 2), fake.scan_calls);
+
+        fake.pending_fault = true;
+        if (fault_first) fake.queue(.{ .fault = .{ .reason = .radio_reset } });
+        fake.queue(.{ .energy_scan_failed = error.Aborted });
+        if (!fault_first) fake.queue(.{ .fault = .{ .reason = .radio_reset } });
+        if (refused) fake.scan_error = error.InvalidState;
+        adapter.process();
+        try std.testing.expectEqual(@as(u32, 1), adapter.faults);
+        try std.testing.expectEqual(@as(usize, 3), fake.scan_calls);
+        if (!refused) {
+            try std.testing.expectEqual(@as(usize, 0), num_calls);
+            try std.testing.expectEqual(.energy_scan, fake.phase);
+            try std.testing.expectEqual(@as(u32, 6_930), fake.scan_us);
+            fake.queue(.{ .energy_scan_done = -91 });
+            adapter.process();
+        }
+        try std.testing.expectEqual(.receive, adapter.phase);
+        try std.testing.expectEqualSlices(Callback, &.{.{ .scan = -72 }}, calls[0..num_calls]);
+    };
 }
 
 test "a staged operation canceled by sleep emits one terminal from process" {

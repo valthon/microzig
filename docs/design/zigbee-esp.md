@@ -280,7 +280,7 @@ it is, so during a scan the core is in sleep or receive.
 | `receive` | listening, or about to (Busy) | `receive`, every transmit terminal, every scan terminal | `sleep`, `transmit`, `energy_detect`, `disable` | receive, or csma backing off |
 | `tx_staged` | finishing an ACK | `transmit` the radio answered Busy | radio accepts; staging deadline; `sleep` | tx |
 | `tx` | CCA, sending, waiting for the ACK | radio accepts | `tx_done`; `sleep` | tx |
-| `scan_staged` | awaiting admission of a scan part | `energy_detect`, or a successful part with time remaining | radio accepts; refusal or staging deadline; `sleep`; `disable` | sleep or receive |
+| `scan_staged` | awaiting admission of a scan part | `energy_detect`, or the end of a part, completed or aborted, with time remaining | radio accepts; refusal or staging deadline; `sleep`; `disable` | sleep or receive |
 | `scan` | measuring one part | radio accepts | part terminal; `sleep`; `disable` | sleep or receive |
 
 **Sleep and receive.** As [openthread.md](openthread.md#1-phases): `receive` is
@@ -302,9 +302,27 @@ selects the scanned channel (`ezb_plat_radio_energy_detect`, call at offset `0x0
 
 **Long scans.** The adapter converts the request from milliseconds to microseconds and submits
 consecutive parts on the same channel. Each part uses at most the portable radio limit. The pump
-submits the next part after draining events, with a fresh admission deadline. A successful request
-reports the highest RSSI across all parts. Any part failure ends the request with invalid RSSI.
+submits the next part after draining events, with a fresh admission deadline.
 The adapter requests receive and reports the terminal once per core request.
+
+*Result.* A request reports the highest RSSI of the parts that completed, and invalid RSSI only if none
+did. Every level is a lower bound of what was on the channel, so it stays right whatever ended the other
+parts.
+
+| What happens | The request |
+| --- | --- |
+| A part ends as `energy_scan_failed` | Goes on with the next part if time remains, otherwise ends. The part's time was deducted at its admission and is not measured again, so the number of parts does not grow |
+| A radio fault during a part | The driver publishes the part's Aborted and the fault. As above, but the next part is staged until recovery has replayed the settings and enabled the radio. If that fails, `fatal` |
+| `energy_scan` refuses a part, or stays Busy to the staging deadline | Ends: a radio that does not start one part is not asked for the next |
+| `sleep` | Starts no further part. The running part's terminal ends it, with that part's level included if it completed. A staged part ends it from the next `process` |
+| `disable` | Is dropped with its levels, with no callback |
+
+*Beside Wi-Fi.* On the C6 the driver ends a part as Aborted if the arbiter refused all of it
+([refused scan pieces](esp-ieee802154-coex.md#refused-scan-pieces)). A full part, 65,535 µs, is longer
+than the 51.2 ms slot of a connected station, so the slot alone cannot take all of it. A last part that
+is shorter than the slot can lie wholly inside it, such as the 6,930 µs of a request of 138 ms. The
+request then reports the other parts, and nothing sent during that last part is seen. A request
+shorter than the slot can lose everything and report invalid RSSI.
 
 All transitions are foreground.
 
@@ -315,7 +333,7 @@ All transitions are foreground.
 | `wake` | ISR (`notify`), `ezb_tasklet_signal_pending` from any context, foreground | foreground | atomic; cleared before the drain it triggers |
 | `phase`, `rx_channel`, `unapplied` | platform calls, terminals, recovery | pump | none |
 | `retry_at` | pump, `disable` | pump, `next_deadline` | none |
-| `scan_channel`, `scan_remaining_us`, `scan_peak` | `energy_detect`, part admission and completion | pump, scan terminal handling | phase and `owed` |
+| `scan_channel`, `scan_remaining_us`, `scan_peak` (null until a part has completed) | `energy_detect`, part admission and completion | pump, scan terminal handling | phase and `owed` |
 | `tx_frame`, `tx_psdu` | core between terminals; adapter from `transmit` to `transmit_done` | adapter, radio (copies at acceptance) | phase |
 | `rx_frame`, `rx_psdu`, `ack_frame`, `ack_psdu` | drain | core, during the callback | valid for that callback |
 | `owed` (the terminal a `sleep` cancelled) | `sleep` in a transmit or scan phase | `process`, `disable` | none |
@@ -349,11 +367,11 @@ Resources the module shares with the rest of the image, and who owns each:
 | `rx_error` `fcs`, `aborted` | drop | drop | drop | drop | drop |
 | `tx_started` | drop | if `owed` is a transmit: `transmit_started`; else impossible | impossible | `transmit_started` if not yet made | impossible |
 | `tx_done` | drop | if `owed` is a transmit: clear it, `transmit_started` if owed, then `transmit_done`, phase unchanged; else impossible | impossible | to `receive` on the core's requested channel, `transmit_started` if owed, then `transmit_done` | impossible |
-| `energy_scan_done` | drop | if `owed` is a running scan: clear it, report the aggregate peak if the last part finished or invalid RSSI if more parts were needed, phase unchanged; else impossible | impossible | impossible | accumulate peak; if time remains, stage the next part, otherwise request `receive` on the scanned channel and report the aggregate peak |
-| `energy_scan_failed` | drop | if `owed` is a scan: clear it, `energy_detect_done(127)`, phase unchanged; else impossible | impossible | impossible | to `receive` on the scanned channel, then `energy_detect_done(127)` |
-| `fault` | note | recover | recover, then pump | drain its `tx_done` first, then recover | drain its terminal first, then recover |
-| staging refusal or deadline | n/a | n/a | same receive request as a running terminal, then `transmit_started`, `transmit_done(CHANNEL_ACCESS_FAILURE)`; or `energy_detect_done(127)` | n/a | n/a |
-| `process` with a staged operation `owed` | n/a | clear it, then `transmit_started`, `transmit_done(CHANNEL_ACCESS_FAILURE)`; or `energy_detect_done(127)`; phase unchanged | n/a | n/a | n/a |
+| `energy_scan_done` | drop | if `owed` is a running scan: clear it, accumulate the level, report the request's [result](#1-phases), phase unchanged; else impossible | impossible | impossible | accumulate the level; if time remains, stage the next part, otherwise request `receive` on the scanned channel and report the result |
+| `energy_scan_failed` | drop | if `owed` is a running scan: clear it, report the result, phase unchanged; else impossible | impossible | impossible | no level; otherwise as `energy_scan_done` |
+| `fault` | note | recover | recover, then pump | drain its `tx_done` first, then recover | drain its terminal first, which stages the next part if time remains, then recover, then pump |
+| staging refusal or deadline | n/a | n/a | same receive request as a running terminal, then `transmit_started`, `transmit_done(CHANNEL_ACCESS_FAILURE)`; or `energy_detect_done` with the result | n/a | n/a |
+| `process` with a staged operation `owed` | n/a | clear it, then `transmit_started`, `transmit_done(CHANNEL_ACCESS_FAILURE)`; or `energy_detect_done` with the result; phase unchanged | n/a | n/a | n/a |
 
 "Impossible" is a logged assertion in a safe build and a drop otherwise.
 
@@ -386,7 +404,7 @@ in ESP-IDF as in MicroZig, so a parent one room away can be rejected. The exampl
 `ezb_nwk_set_min_join_lqi(20)` before starting, which accepts parents heard at -67 dBm or better.
 An application chooses its own minimum with the same call.
 
-A failed scan reports 127, the header's invalid RSSI (radio.h line 47). The core drops it:
+A scan with no completed part reports 127, the header's invalid RSSI (radio.h line 47). The core drops it:
 `mac_pal_callback_ed_done` makes no result for 127 and scans the next channel (`mac.c.obj`). So the
 channel is unreported, not busy. Formation takes only reported channels below −59 dBm
 (`nwk_formation_ed_scan_callback`), so it leaves the channel out; a ZDO `Mgmt_NWK_Update_notify`
@@ -448,7 +466,7 @@ does not check the radio, only `nwk_mm_disable_interface`'s interface flag does.
 
 `sleep` in a transmit or scan phase stops the operation (the radio's `sleep`, or the staging
 dropped), records it in `owed` and enters `sleep`. A running operation's terminal still arrives from
-the radio and is delivered as table 3 says; a staged one gets the staging deadline's failure from the
+the radio and is delivered as table 3 says; a staged one ends as at the staging deadline, from the
 next `process`. The core reaches this only through `mac_pal_disable`: `mac_do_idle` returns at once while
 a MAC operation is current, and transmits and scans run as MAC operations (`mac_perform_next_op`).
 So `disable` follows at once.
@@ -471,7 +489,7 @@ none (a busy CCA). The core needs it only without ACK timeout (`ezb_plat_radio_t
 
 `energy_detect(channel, ms)` keeps the total `ms * 1000` µs in a u64. The pump deducts a part
 from that total when the radio accepts it. Busy leaves the part staged for retry up to its
-admission deadline. Any other refusal ends the request with invalid RSSI from `process`.
+admission deadline. Any other refusal ends the request from `process`, with the levels so far ("Long scans").
 
 `add_src_match_entry` and `clear_src_match_entry` take a short address or an 8-byte little-endian
 extended address, the interface's wire order. The ESP-IDF adapter passes the core's bytes unchanged to
@@ -522,8 +540,8 @@ of that result and the next alarm. The clocks can have different origins.
 An unapplied receive or sleep request and a staged admission keep a radio deadline even
 when Busy clears without a radio event. A Busy attempt schedules a retry in 1 ms. Every pump
 waits for that deadline before attempting radio work, including after a radio event or stack
-wake. A staged operation keeps its 10 ms expiry and completes with failure if expiry comes first.
-The receive request after that failure still honours the Busy retry deadline.
+wake. A staged operation keeps its 10 ms expiry and ends as table 3 says if expiry comes first.
+The receive request after that still honours the Busy retry deadline.
 
 ### 6. Datasets
 
@@ -588,6 +606,7 @@ needs a capacity per key.
 | `mac_pal.c.obj` `mac_pal_enable` | `enable`, then `sleep`, return NONE | enable from `disabled`, with a fault pending |
 | `mac_pal.c.obj` `mac_pal_disable`, asserted by `mac_set_enabled`, `mac_pal_init`, `mac_pal_deinit` | `sleep`, then `disable`, return NONE in every phase | `ezb_core_deinit` with a transmit staged, running, and done but undrained; the same for a scan; no callback afterwards |
 | `mac_pal.c.obj` `mac_pal_init`, `mac_pal_get_tx_frame` | `get_transmit_buffer` is never null | init, deinit, init again |
+| our rule for radio.h `energy_detect_done` | one level for a request: the highest of the parts that completed, 127 only if none did | `radio_test.zig`: "formation scan measures consecutive parts and reports one peak", also with the first, a middle, the last and every part aborted; "an aborted scan part costs its own time and the rest runs"; "a refused scan part ends the request with the level so far"; "sleep and disable stop a split scan with a part staged or running", with that level after `sleep`; "faults drain the current terminal before re-enabling RX", also with a split scan that goes on after recovery |
 | radio.h `receive_done` | NULL only with NO_MEM | overrun, FCS, abort |
 | radio.h line 33 | `length` counts the FCS | minimum and maximum frames both ways |
 | datasets.h `set`, "Stored before spent" | no NWK counter repeats | cut power at every write of `NIB_CNTR`; fail the write: `fatal`, no frame leaves |
