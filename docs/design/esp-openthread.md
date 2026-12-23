@@ -1572,6 +1572,13 @@ others:
     the next reset. If the median lies above −80 dBm, CCA finds every channel busy; if every scan
     gives the same value, the reading does not follow the channel. Either way the run ends at once
     without a verdict: it says nothing about the driver.
+  - *Stacks.* The run paints the main stack when it starts, and a pair image that scans has the RTOS
+    paint its scan task's. At the end, the paint left at the far end of each must be at least a
+    margin that is larger than any frame that returns on that stack. A panic's frame can be larger, but
+    a panic never reaches the check. A function that calls another saves its return address at the top
+    of its frame, so a stack that went past its end has also written within the margin. Less paint fails
+    the run, also in a measuring image and on an idle channel that cannot be used: the heap lies next to
+    these stacks, so nothing that the run measured is safe.
 
   TIMER0's own run, from start to overflow, is printed without a verdict. Its brackets show that some
   runs are shorter than the programmed delay, as the prescaler explains, but they are too wide to

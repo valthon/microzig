@@ -173,6 +173,7 @@ pub fn build(b: *std.Build) void {
         "src/bench_close_sweep.zig",
         "src/bench_cca_occupied.zig",
         "src/bench_timing_verdict.zig",
+        "src/timed_launch_verdict.zig",
         "src/usj_hold_loss.zig",
     }) |path| {
         const oracle_tests = b.addTest(.{ .root_module = b.createModule(.{
@@ -1281,6 +1282,7 @@ pub fn build(b: *std.Build) void {
         .{ .name = "selftest_ieee802154", .file = "src/selftest_ieee802154.zig", .chips = &.{.esp32_c6}, .xiao_board = true, .antenna_option = true, .portable_ieee802154 = true, .features = .{ .image_boot_only = true } },
         .{ .name = "selftest_ieee802154_iface", .file = "src/selftest_ieee802154_iface.zig", .chips = &.{ .esp32_c6, .esp32_h2 }, .xiao_board = true, .antenna_option = true, .portable_ieee802154 = true, .features = .{ .image_boot_only = true } },
         .{ .name = "selftest_ieee802154_backoff", .file = "src/selftest_ieee802154_backoff.zig", .chips = &.{ .esp32_c6, .esp32_h2 }, .xiao_board = true, .antenna_option = true, .portable_ieee802154 = true, .features = .{ .image_boot_only = true } },
+        .{ .name = "selftest_ieee802154_timed", .file = "src/selftest_ieee802154_timed.zig", .chips = &.{ .esp32_c6, .esp32_h2 }, .xiao_board = true, .antenna_option = true, .portable_ieee802154 = true, .features = .{ .image_boot_only = true } },
         .{ .name = "bench_close", .file = "src/bench_close.zig", .chips = &.{ .esp32_c6, .esp32_h2 }, .xiao_board = true, .antenna_option = true, .portable_ieee802154 = true, .features = .{ .image_boot_only = true } },
         .{ .name = "bench_turnaround", .file = "src/bench_turnaround.zig", .chips = &.{ .esp32_c6, .esp32_h2 }, .xiao_board = true, .antenna_option = true, .portable_ieee802154 = true, .features = .{ .image_boot_only = true } },
         .{ .name = "coex_154_peer", .file = "src/coex_154_peer.zig", .chips = &.{.esp32_h2}, .portable_ieee802154 = true, .features = .{ .image_boot_only = true } },
@@ -1809,6 +1811,12 @@ pub fn build(b: *std.Build) void {
                 options.addOption(bool, "timing_only", std.mem.endsWith(u8, example.name, "_timing_service"));
                 options.addOption(bool, "overflow", std.mem.startsWith(u8, example.name, "selftest_usj_hold_overflow_"));
                 fw.exe.root_module.addOptions("usj_hold_options", options);
+            }
+
+            if (std.mem.startsWith(u8, example.name, "selftest_ieee802154_timed")) {
+                fw.exe.root_module.addImport("ieee802154_timed_peer", b.createModule(.{
+                    .root_source_file = b.dependency("example_support", .{}).path("ieee802154_timed_peer.zig"),
+                }));
             }
 
             if (std.mem.endsWith(u8, example.name, "kv_store_reset")) {
