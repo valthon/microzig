@@ -305,8 +305,10 @@ starts RX on the saved channel before returning, even when true was already comm
 verify startup before publishing the generation. If capacity is unavailable, commit the policy, report starvation and start RX when
 capacity returns. A startup fault
 keeps the previous generation and returns Aborted with the sticky fault pollable.
-An explicit true when true is already committed and RX is armed leaves the
-generation, arm and timer intact after settlement. With an admitted operation that cannot start an idle arm, apply true at
+An explicit true while idle RX is already requested leaves the generation, arm and
+timer intact after settlement. An armed RX is not such a request: the arm of a receive
+window, or the ACK it owes, serves its window. There an explicit true records the request
+and publishes like any other setting. With an admitted operation that cannot start an idle arm, apply true at
 the next continuation. An unchanged false keeps a pending one-shot. Apply
 the new policy at the next continuation decision.
 
@@ -315,7 +317,9 @@ suspended, and Sleep, Disable and a fault suspend it. An accepted Receive, an ex
 an admitted TX resumes it. A TX therefore ends in idle RX on the saved channel after every
 outcome, also one that a coexistence break cut short, and that RX takes the place of a Pending
 response window. The admission decides this, not the completion: a later Sleep, false or fault
-suspends the policy or turns it off before the TX ends. A refused TX, ED and CCA leave a
+suspends the policy or turns it off before the TX ends. A timed TX resumes the policy only when
+it leaves its queue, at its launch stage or as `missed`: until then nothing listens after a
+Sleep. Its later ends follow the same rule. A refused TX, ED and CCA leave a
 suspended policy suspended. A client that must stay off the air after its TX turns the policy
 off.
 
@@ -353,8 +357,11 @@ all hardware gates below. A failed gate reopens the design.
   policy. Override legacy Pending with `ACK_FRAME_PENDING_EN` and encode Pending in the v2 ACK.
   Use `PAN_COORDINATOR` to admit destinationless same-PAN frames without ACK.
 - `bad_fcs_delivery` is false. Vendor `esp_ieee802154_dev.c:ieee802154_rx_frame_info_update` shows
-  RSSI/LQI in place of FCS. Recompute the exact received CRC only for CRC-good frames. Timed TX
-  and RX are false. Reject `tx_at_us` with Unsupported. The timed RX and bad-FCS slots are null.
+  RSSI/LQI in place of FCS. Recompute the exact received CRC only for CRC-good frames. Without
+  `ieee802154_enhanced`, timed TX and RX are false: reject `tx_at_us` with Unsupported, and the
+  timed RX slot is null. With it, where [ESP OpenThread](esp-openthread.md) proposal 6 offers them
+  (its qualified CPU clock and build, and its coexistence exception), they follow its proposals 6 and
+  7 and its tables. The bad-FCS slot is null.
 - Emit one `tx_started` per on-air SFD before `tx_done`, including retries. An immediate ACK or
   busy CCA spends no attempt. A nonfault terminal without an on-air attempt uses timestamp zero.
   Valid TX_DONE proves an attempt even when its SFD latch was missed. Use the
@@ -420,7 +427,7 @@ evidence. Impossible evidence on a live arm faults.
   - in D, it records `clock_stalled` in the sticky queue, marks the dispatch faulted and sets the wake. If `recovering` is set (a reset was already under way when the fault latched), it also adds isolate and reset; otherwise it adds no reset actions.
 
   Then it clears `clock_unpublished`. The choke points are the end of `State.flush`, after the executor applies its actions, and the end of dispatch. A foreground clock read outside a dispatch (`now_us`, `entropy_time`, entropy word checks, the park sample) calls the same publish helper before it leaves its critical section. Outside D and I a producer may be live, so the helper first reads one service snapshot and settles it under C3, and that settlement publishes the fault; if settlement faults for a reason of its own first, the next flush publishes the clock fault in D. Only settlement itself, which has just settled its own snapshot, publishes without this step. A flush that issued the handoff's STOP does not publish: the handoff's final snapshot does (C4). While `clock_unpublished` is set, the executor skips isolate and reset and `.clear` keeps the pending wake; the isolate and reset that publication adds while `recovering` run once `clock_unpublished` is clear. Publication never depends on whether this handle holds an IRQ route. An unrouted handle publishes through the queue, and it never writes a software-interrupt pending bit it does not own. As a result, `fault_pending` reports every latched fault, in D too.
-- **C3 Stop.** From the latch until recovery under C5, nothing starts. That covers RX_START, TX_START, CCA_TX_START, ED_START, the TIMER0/1 starts, enhanced-ACK Notify, the ACK pending-bit write and the K hook. STOP, isolate, reset, clear, timer stop, publish and wake are still allowed. Once it latches, the executor drops every remaining start action. In a retirement batch it still runs the other allowed actions but skips isolate and reset until publication. C2 then adds the fault's own isolate and reset: through `fault(.clock_stalled)` outside D, and through the `recovering` branch in D. The reducer ends live work with the fault result: TX fails with no retry, an owned RX is aborted, a measurement ends with null, and a reserved frame counter is returned. Evidence that a snapshot latched before its own clock read failed, or that C2's snapshot reads before publication, is still settled first, untimed: an SFD gives `tx_started`, a TX_DONE or peer ACK ends the TX, an RX END delivers the frame and an ED END the measurement, each with a null timestamp. Settlement then starts nothing, and the published fault ends only the work that evidence did not end; an ACK wait it ends fails without a no-ACK verdict. A reducer step that flushes and then continues (a due CSMA slot, settlement, admission) first checks whether that flush published the fault, and if so it launches nothing: the slot and settlement stop in D, and admission returns its credit and Aborted.
+- **C3 Stop.** From the latch until recovery under C5, nothing starts. That covers RX_START, TX_START, CCA_TX_START, ED_START, the TIMER0/1 starts, enhanced-ACK Notify, the ACK pending-bit write and the K hook, and with `ieee802154_enhanced` the timed-launch call and the radio deadline comparator arm ([ESP OpenThread](esp-openthread.md) proposals 6 and 8). STOP, isolate, reset, clear, timer stop, publish and wake are still allowed. With `ieee802154_enhanced`, so are the timed launch's route disable and the comparator's interrupt clear and disarm: each only retires a launch or wake source, so `ActionBatch.next` (`portable_core.zig`) must pass them after a latch as it passes timer stop. Once it latches, the executor drops every remaining start action. In a retirement batch it still runs the other allowed actions but skips isolate and reset until publication. C2 then adds the fault's own isolate and reset: through `fault(.clock_stalled)` outside D, and through the `recovering` branch in D. The reducer ends live work with the fault result: TX fails with no retry, an owned RX is aborted, a measurement ends with null, and a reserved frame counter is spent: `record_fault` ends the TX through `finish_tx`, which calls `spend_tx_counter`. A fault never returns a counter; a launch refused before its command returns it (`return_tx_counter`) before the refusal's fault publishes. A timed launch whose TIMER0 start write has been issued ([ESP OpenThread](esp-openthread.md) proposal 6) ends the same way, a clock fault on its own `now2` read included: `record_fault` queues the TIMER0 stop and the route disable before its isolate, so a stale route cannot launch later, and no overflow latch is read, since the counter is spent whatever the latch says. Evidence that a snapshot latched before its own clock read failed, or that C2's snapshot reads before publication, is still settled first, untimed: an SFD gives `tx_started`, a TX_DONE or peer ACK ends the TX, an RX END delivers the frame and an ED END the measurement, each with a null timestamp. Settlement then starts nothing, and the published fault ends only the work that evidence did not end; an ACK wait it ends fails without a no-ACK verdict. A reducer step that flushes and then continues (a due CSMA slot, settlement, admission) first checks whether that flush published the fault, and if so it launches nothing: the slot and settlement stop in D, and admission returns its credit and Aborted.
 - **C4 Teardown.** A fault found at any point in Sleep, Disable, Deinit or a park counts as a handoff fault. That covers the guard, the ACK drain, the STOP wait, the final snapshot, any read after the final snapshot, K, clear_stale and isolate.
   - Disable and Deinit return HardwareFault, Sleep returns Aborted, and `clock_stalled` stays pollable.
   - Reset and isolation still run, and Deinit leaves the handle installed.
@@ -445,120 +452,147 @@ fault, “C5” always means recovery on explicit Enable from verified D. It nev
 means that the read site clears the latch. A bench trace may leave a partial
 record, but it cannot launch an operation after C1. The H2 PHY tracker reads
 HAL time (`get_time_since_boot`), neither the public nor the coex clock, so it
-is outside this table.
+is outside this table. The timed-launch and radio-deadline rows are the read
+sites of [ESP OpenThread](esp-openthread.md) proposals 6 and 8.
+
+The “Raw public SYSTIMER” rows call `bench_ticks`, which reads the ticks of
+unit 0 without the extended timeline. A timeout there gives no value and does
+not latch C1; the next `clock` call that times out does. The hold and the SFD
+bracket also end after as many CPU cycles as their time has at the fastest
+clock, so a clock that stands still without a timeout ends them too. These reads
+are compiled in only for an enhanced image whose root declares
+`esp_ieee802154_launch_bench`. The latch-pair cost sample also needs
+`esp_ieee802154_launch_probe`. No other image contains them.
 
 | Read site | Clock | Detect | Publish | Stop | Recover |
 | --- | --- | --- | --- | --- | --- |
-| [portable.zig:363](../../port/espressif/esp/src/hal/radio/ieee802154/portable.zig#L363) Peer park backstop sample | Raw coex SYSTIMER | Snapshot timeout | Coex deadline rule | Coex error or panic | Coex lifecycle |
-| [portable.zig:386](../../port/espressif/esp/src/hal/radio/ieee802154/portable.zig#L386) Cold park bound | Raw coex SYSTIMER | Snapshot timeout | Coex deadline rule | Coex error or panic | Coex lifecycle |
-| [portable.zig:406](../../port/espressif/esp/src/hal/radio/ieee802154/portable.zig#L406) Bench mask-spin deadline | Raw coex SYSTIMER | Snapshot timeout | Coex deadline rule | End bench delay on timeout | Coex lifecycle |
-| [portable.zig:407](../../port/espressif/esp/src/hal/radio/ieee802154/portable.zig#L407) Bench mask-spin poll | Raw coex SYSTIMER | Snapshot timeout | Coex deadline rule | End bench delay on timeout | Coex lifecycle |
-| [portable.zig:437](../../port/espressif/esp/src/hal/radio/ieee802154/portable.zig#L437) Park transaction entry | Raw coex SYSTIMER | Snapshot timeout | Coex deadline rule | Coex error or panic | Coex lifecycle |
-| [portable.zig:448](../../port/espressif/esp/src/hal/radio/ieee802154/portable.zig#L448) Bench owed-ACK park stimulus | Public SYSTIMER | C1 | C2 before park moves on | C4 panics at park step | Explicit Enable only |
-| [portable.zig:461](../../port/espressif/esp/src/hal/radio/ieee802154/portable.zig#L461) Park settlement entry | Public SYSTIMER | C1 | C2 before park moves on | C4 panics at park step | Explicit Enable only |
-| [portable.zig:752](../../port/espressif/esp/src/hal/radio/ieee802154/portable.zig#L752) Bench foreground SFD bracket | Public SYSTIMER | C1 | C2 before unmask | C3 drops starts | C5 |
-| [portable.zig:1049](../../port/espressif/esp/src/hal/radio/ieee802154/portable.zig#L1049) Foreground RNG word check | Public SYSTIMER | C1 | C2 before unmask | C3 drops starts | C5 |
-| [portable.zig:1058](../../port/espressif/esp/src/hal/radio/ieee802154/portable.zig#L1058) Foreground entropy time | Public SYSTIMER | C1 | C2 before unmask | C3 drops starts | C5 |
+| [portable.zig:426](../../port/espressif/esp/src/hal/radio/ieee802154/portable.zig#L426) Peer park backstop sample | Raw coex SYSTIMER | Snapshot timeout | Coex deadline rule | Coex error or panic | Coex lifecycle |
+| [portable.zig:449](../../port/espressif/esp/src/hal/radio/ieee802154/portable.zig#L449) Cold park bound | Raw coex SYSTIMER | Snapshot timeout | Coex deadline rule | Coex error or panic | Coex lifecycle |
+| [portable.zig:469](../../port/espressif/esp/src/hal/radio/ieee802154/portable.zig#L469) Bench mask-spin deadline | Raw coex SYSTIMER | Snapshot timeout | Coex deadline rule | End bench delay on timeout | Coex lifecycle |
+| [portable.zig:470](../../port/espressif/esp/src/hal/radio/ieee802154/portable.zig#L470) Bench mask-spin poll | Raw coex SYSTIMER | Snapshot timeout | Coex deadline rule | End bench delay on timeout | Coex lifecycle |
+| [portable.zig:500](../../port/espressif/esp/src/hal/radio/ieee802154/portable.zig#L500) Park transaction entry | Raw coex SYSTIMER | Snapshot timeout | Coex deadline rule | Coex error or panic | Coex lifecycle |
+| [portable.zig:511](../../port/espressif/esp/src/hal/radio/ieee802154/portable.zig#L511) Bench owed-ACK park stimulus | Public SYSTIMER | C1 | C2 before park moves on | C4 panics at park step | Explicit Enable only |
+| [portable.zig:524](../../port/espressif/esp/src/hal/radio/ieee802154/portable.zig#L524) Park settlement entry | Public SYSTIMER | C1 | C2 before park moves on | C4 panics at park step | Explicit Enable only |
+| [portable.zig:818](../../port/espressif/esp/src/hal/radio/ieee802154/portable.zig#L818) Bench foreground SFD bracket | Public SYSTIMER | C1 | C2 before unmask | C3 drops starts | C5 |
+| [portable.zig:1234](../../port/espressif/esp/src/hal/radio/ieee802154/portable.zig#L1234) Foreground RNG word check | Public SYSTIMER | C1 | C2 before unmask | C3 drops starts | C5 |
+| [portable.zig:1243](../../port/espressif/esp/src/hal/radio/ieee802154/portable.zig#L1243) Foreground entropy time | Public SYSTIMER | C1 | C2 before unmask | C3 drops starts | C5 |
 | [portable_coex_recovery.zig:39](../../port/espressif/esp/src/hal/radio/ieee802154/portable_coex_recovery.zig#L39) K overrun probe baseline | Public SYSTIMER | C1, raw progress distinguishes overrun | C2 for a clock fault | Retire K before probing | C5 for a clock fault |
 | [portable_coex_recovery.zig:43](../../port/espressif/esp/src/hal/radio/ieee802154/portable_coex_recovery.zig#L43) K overrun probe progress | Public SYSTIMER | C1, raw progress distinguishes overrun | C2 for a clock fault | Retire K before probing | C5 for a clock fault |
-| [portable_core.zig:191](../../port/espressif/esp/src/hal/radio/ieee802154/portable_core.zig#L191) Recovery baseline | Raw SYSTIMER | Timeout, backward step or no advance by bound | C2 on failed Enable | C3 blocks acquisition | C5 rebase on advance |
-| [portable_core.zig:193](../../port/espressif/esp/src/hal/radio/ieee802154/portable_core.zig#L193) Recovery progress | Raw SYSTIMER | Timeout, backward step or no advance by bound | C2 on failed Enable | C3 blocks acquisition | C5 rebase on advance |
-| [portable_core.zig:1213](../../port/espressif/esp/src/hal/radio/ieee802154/portable_core.zig#L1213) Listen admission time | Public SYSTIMER | C1 | C2 at flush or dispatch | C3 drops starts | C5 |
-| [portable_core.zig:2590](../../port/espressif/esp/src/hal/radio/ieee802154/portable_core.zig#L2590) STOP deadline | Public SYSTIMER | C1 | C2 before retirement returns | C4 stops handoff | C5 |
-| [portable_core.zig:2644](../../port/espressif/esp/src/hal/radio/ieee802154/portable_core.zig#L2644) STOP deadline after ACK drain | Public SYSTIMER | C1 | C2 before retirement returns | C4 stops handoff | C5 |
-| [portable_core.zig:2652](../../port/espressif/esp/src/hal/radio/ieee802154/portable_core.zig#L2652) Remaining STOP budget | Public SYSTIMER | C1 | C2 before retirement returns | C4 stops handoff | C5 |
-| [portable_core.zig:2690](../../port/espressif/esp/src/hal/radio/ieee802154/portable_core.zig#L2690) ACK STOP command lateness | Public SYSTIMER | C1 | C2 before retirement returns | C4 stops handoff | C5 |
-| [portable_core.zig:2705](../../port/espressif/esp/src/hal/radio/ieee802154/portable_core.zig#L2705) Handoff cutoff after final snapshot | Public SYSTIMER | C1 | C2 before retirement returns | C4 stops handoff | C5 |
-| [portable_core.zig:2822](../../port/espressif/esp/src/hal/radio/ieee802154/portable_core.zig#L2822) Disabled park sample | Public SYSTIMER | C1 | C2 before park moves on | C4 panics at park step | Explicit Enable only |
-| [portable_core.zig:2833](../../port/espressif/esp/src/hal/radio/ieee802154/portable_core.zig#L2833) Park refusal cutoff diagnostics | Public SYSTIMER | C1 | C2 before park moves on | C4 panics at park step | Explicit Enable only |
-| [portable_core.zig:2837](../../port/espressif/esp/src/hal/radio/ieee802154/portable_core.zig#L2837) Park loop cutoff | Public SYSTIMER | C1 | C2 before park moves on | C4 panics at park step | Explicit Enable only |
-| [portable_core.zig:2852](../../port/espressif/esp/src/hal/radio/ieee802154/portable_core.zig#L2852) Park progress budget | Public SYSTIMER | C1 | C2 before park moves on | C4 panics at park step | Explicit Enable only |
-| [portable_core.zig:2853](../../port/espressif/esp/src/hal/radio/ieee802154/portable_core.zig#L2853) Park retry cutoff | Public SYSTIMER | C1 | C2 before park moves on | C4 panics at park step | Explicit Enable only |
-| [portable_core.zig:2876](../../port/espressif/esp/src/hal/radio/ieee802154/portable_core.zig#L2876) Final park sample | Public SYSTIMER | C1 | C2 before park moves on | C4 panics at park step | Explicit Enable only |
-| [portable_core.zig:2891](../../port/espressif/esp/src/hal/radio/ieee802154/portable_core.zig#L2891) Refused park window rearm | Public SYSTIMER | C1 | C2 before park moves on | C4 panics at park step | Explicit Enable only |
-| [portable_core.zig:2914](../../port/espressif/esp/src/hal/radio/ieee802154/portable_core.zig#L2914) Bench owed-ACK wait start | Public SYSTIMER | C1 | C2 before park moves on | C4 panics at park step | Explicit Enable only |
-| [portable_core.zig:2933](../../port/espressif/esp/src/hal/radio/ieee802154/portable_core.zig#L2933) Bench owed-ACK wait progress | Public SYSTIMER | C1 | C2 before park moves on | C4 panics at park step | Explicit Enable only |
-| [portable_core.zig:2946](../../port/espressif/esp/src/hal/radio/ieee802154/portable_core.zig#L2946) Bench owed-ACK wait end | Public SYSTIMER | C1 | C2 before park moves on | C4 panics at park step | Explicit Enable only |
-| [portable_core.zig:2964](../../port/espressif/esp/src/hal/radio/ieee802154/portable_core.zig#L2964) Park restore sample | Public SYSTIMER | C1 | C2 before park moves on | C4 panics at park step | Explicit Enable only |
-| [portable_core.zig:3394](../../port/espressif/esp/src/hal/radio/ieee802154/portable_core.zig#L3394) Foreground now_us | Public SYSTIMER | C1 | C2 before unmask | C3 drops starts | C5 |
-| [portable_core.zig:3513](../../port/espressif/esp/src/hal/radio/ieee802154/portable_core.zig#L3513) Immediate CSMA slot check | Public SYSTIMER | C1 | C2 at flush or dispatch | C3 drops starts | C5 |
-| [portable_core.zig:3520](../../port/espressif/esp/src/hal/radio/ieee802154/portable_core.zig#L3520) Immediate CSMA launch time | Public SYSTIMER | C1 | C2 at flush or dispatch | C3 drops starts | C5 |
-| [portable_enhanced.zig:179](../../port/espressif/esp/src/hal/radio/ieee802154/portable_enhanced.zig#L179) CSL command wait sample | Public SYSTIMER | C1 or CSL wait rejects stall/skew | C2 after the launch batch | Suppress TX or CCA→TX | C5 |
-| [portable_enhanced.zig:225](../../port/espressif/esp/src/hal/radio/ieee802154/portable_enhanced.zig#L225) CSL launch target | Public SYSTIMER | C1 or CSL wait rejects stall/skew | C2 after the launch batch | Suppress TX or CCA→TX | C5 |
+| [portable_core.zig:211](../../port/espressif/esp/src/hal/radio/ieee802154/portable_core.zig#L211) Recovery baseline | Raw SYSTIMER | Timeout, backward step or no advance by bound | C2 on failed Enable | C3 blocks acquisition | C5 rebase on advance |
+| [portable_core.zig:213](../../port/espressif/esp/src/hal/radio/ieee802154/portable_core.zig#L213) Recovery progress | Raw SYSTIMER | Timeout, backward step or no advance by bound | C2 on failed Enable | C3 blocks acquisition | C5 rebase on advance |
+| [portable_core.zig:1372](../../port/espressif/esp/src/hal/radio/ieee802154/portable_core.zig#L1372) Listen admission time | Public SYSTIMER | C1 | C2 at flush or dispatch | C3 drops starts | C5 |
+| [portable_core.zig:1909](../../port/espressif/esp/src/hal/radio/ieee802154/portable_core.zig#L1909) Radio deadline service (far stage, window boundary) | Public SYSTIMER | C1 | C2 at flush or dispatch | C3 drops starts: no launch stage, no window RX_START | C5 |
+| [portable_core.zig:2047](../../port/espressif/esp/src/hal/radio/ieee802154/portable_core.zig#L2047) Timed TX admission | Public SYSTIMER | C1 | C2 at flush or dispatch | C3 drops starts; the call returns `Aborted` | C5 |
+| [portable_core.zig:2087](../../port/espressif/esp/src/hal/radio/ieee802154/portable_core.zig#L2087) Receive window admission | Public SYSTIMER | C1 | C2 at flush or dispatch | C3 drops starts; the call returns `Aborted` | C5 |
+| [portable_core.zig:2117](../../port/espressif/esp/src/hal/radio/ieee802154/portable_core.zig#L2117) Entropy arm fit before the far stage | Public SYSTIMER | C1 | C2 at flush or dispatch | C3 drops starts; the call returns `Aborted` | C5 |
+| [portable_core.zig:2170](../../port/espressif/esp/src/hal/radio/ieee802154/portable_core.zig#L2170) Untimed launch, before the reserve | Public SYSTIMER | C1 | C2 at flush or dispatch | C3 drops starts | C5 |
+| [portable_core.zig:2180](../../port/espressif/esp/src/hal/radio/ieee802154/portable_core.zig#L2180) Immediate CSMA slot check | Public SYSTIMER | C1 | C2 at flush or dispatch | C3 drops starts | C5 |
+| [portable_core.zig:2187](../../port/espressif/esp/src/hal/radio/ieee802154/portable_core.zig#L2187) Immediate CSMA launch time | Public SYSTIMER | C1 | C2 at flush or dispatch | C3 drops starts | C5 |
+| [portable_core.zig:3224](../../port/espressif/esp/src/hal/radio/ieee802154/portable_core.zig#L3224) STOP deadline | Public SYSTIMER | C1 | C2 before retirement returns | C4 stops handoff | C5 |
+| [portable_core.zig:3278](../../port/espressif/esp/src/hal/radio/ieee802154/portable_core.zig#L3278) STOP deadline after ACK drain | Public SYSTIMER | C1 | C2 before retirement returns | C4 stops handoff | C5 |
+| [portable_core.zig:3286](../../port/espressif/esp/src/hal/radio/ieee802154/portable_core.zig#L3286) Remaining STOP budget | Public SYSTIMER | C1 | C2 before retirement returns | C4 stops handoff | C5 |
+| [portable_core.zig:3324](../../port/espressif/esp/src/hal/radio/ieee802154/portable_core.zig#L3324) ACK STOP command lateness | Public SYSTIMER | C1 | C2 before retirement returns | C4 stops handoff | C5 |
+| [portable_core.zig:3339](../../port/espressif/esp/src/hal/radio/ieee802154/portable_core.zig#L3339) Handoff cutoff after final snapshot | Public SYSTIMER | C1 | C2 before retirement returns | C4 stops handoff | C5 |
+| [portable_core.zig:3462](../../port/espressif/esp/src/hal/radio/ieee802154/portable_core.zig#L3462) Disabled park sample | Public SYSTIMER | C1 | C2 before park moves on | C4 panics at park step | Explicit Enable only |
+| [portable_core.zig:3479](../../port/espressif/esp/src/hal/radio/ieee802154/portable_core.zig#L3479) Park refusal cutoff diagnostics | Public SYSTIMER | C1 | C2 before park moves on | C4 panics at park step | Explicit Enable only |
+| [portable_core.zig:3483](../../port/espressif/esp/src/hal/radio/ieee802154/portable_core.zig#L3483) Park loop cutoff | Public SYSTIMER | C1 | C2 before park moves on | C4 panics at park step | Explicit Enable only |
+| [portable_core.zig:3498](../../port/espressif/esp/src/hal/radio/ieee802154/portable_core.zig#L3498) Park progress budget | Public SYSTIMER | C1 | C2 before park moves on | C4 panics at park step | Explicit Enable only |
+| [portable_core.zig:3499](../../port/espressif/esp/src/hal/radio/ieee802154/portable_core.zig#L3499) Park retry cutoff | Public SYSTIMER | C1 | C2 before park moves on | C4 panics at park step | Explicit Enable only |
+| [portable_core.zig:3522](../../port/espressif/esp/src/hal/radio/ieee802154/portable_core.zig#L3522) Final park sample | Public SYSTIMER | C1 | C2 before park moves on | C4 panics at park step | Explicit Enable only |
+| [portable_core.zig:3537](../../port/espressif/esp/src/hal/radio/ieee802154/portable_core.zig#L3537) Refused park window rearm | Public SYSTIMER | C1 | C2 before park moves on | C4 panics at park step | Explicit Enable only |
+| [portable_core.zig:3569](../../port/espressif/esp/src/hal/radio/ieee802154/portable_core.zig#L3569) Bench owed-ACK wait start | Public SYSTIMER | C1 | C2 before park moves on | C4 panics at park step | Explicit Enable only |
+| [portable_core.zig:3588](../../port/espressif/esp/src/hal/radio/ieee802154/portable_core.zig#L3588) Bench owed-ACK wait progress | Public SYSTIMER | C1 | C2 before park moves on | C4 panics at park step | Explicit Enable only |
+| [portable_core.zig:3601](../../port/espressif/esp/src/hal/radio/ieee802154/portable_core.zig#L3601) Bench owed-ACK wait end | Public SYSTIMER | C1 | C2 before park moves on | C4 panics at park step | Explicit Enable only |
+| [portable_core.zig:3619](../../port/espressif/esp/src/hal/radio/ieee802154/portable_core.zig#L3619) Park restore sample | Public SYSTIMER | C1 | C2 before park moves on | C4 panics at park step | Explicit Enable only |
+| [portable_core.zig:4073](../../port/espressif/esp/src/hal/radio/ieee802154/portable_core.zig#L4073) Foreground now_us | Public SYSTIMER | C1 | C2 before unmask | C3 drops starts | C5 |
+| [portable_enhanced.zig:186](../../port/espressif/esp/src/hal/radio/ieee802154/portable_enhanced.zig#L186) CSL command wait sample | Public SYSTIMER | C1 or CSL wait rejects stall/skew | C2 after the launch batch | Suppress TX or CCA→TX | C5 |
+| [portable_enhanced.zig:288](../../port/espressif/esp/src/hal/radio/ieee802154/portable_enhanced.zig#L288) CSL launch target | Public SYSTIMER | C1 or CSL wait rejects stall/skew | C2 after the launch batch | Suppress TX or CCA→TX | C5 |
+| [portable_enhanced.zig:427](../../port/espressif/esp/src/hal/radio/ieee802154/portable_enhanced.zig#L427) Timed launch `now1` | Public SYSTIMER | C1 | C2 after the launch batch | Before the TIMER0 start: the timed-launch call starts neither timer, disables the route and refuses; TX `failed`, counter returned as for any launch refused before its command | C5 |
+| [portable_enhanced.zig:440](../../port/espressif/esp/src/hal/radio/ieee802154/portable_enhanced.zig#L440) Timed launch `now2` skew check | Public SYSTIMER | C1 | C2 after the launch batch | After the TIMER0 start write: the call stops TIMER0, disables the route and returns without reading the overflow latch; TX `failed`, no retry, counter spent (C3) | C5 |
 | [portable_events.zig:100](../../port/espressif/esp/src/hal/radio/ieee802154/portable_events.zig#L100) Common MAC snapshot timestamp | Public SYSTIMER | C1 | C2 at flush or dispatch | C3 drops starts | C5 |
-| [portable_mac.zig:366](../../port/espressif/esp/src/hal/radio/ieee802154/portable_mac.zig#L366) K bench entry sample | Public SYSTIMER (bench) | C1 | C2 at flush or dispatched observation | C3 drops starts | C5 |
-| [portable_mac.zig:385](../../port/espressif/esp/src/hal/radio/ieee802154/portable_mac.zig#L385) K admission | Public SYSTIMER | C1 | C2 before retirement returns | C4 stops handoff | C5 |
-| [portable_mac.zig:417](../../port/espressif/esp/src/hal/radio/ieee802154/portable_mac.zig#L417) K bench measured interval | Public SYSTIMER (bench) | C1 | C2 at flush or dispatched observation | C3 drops starts | C5 |
-| [portable_mac.zig:435](../../port/espressif/esp/src/hal/radio/ieee802154/portable_mac.zig#L435) K bench delay start | Public SYSTIMER (bench) | C1 | C2 at flush or dispatched observation | C3 drops starts | C5 |
-| [portable_mac.zig:437](../../port/espressif/esp/src/hal/radio/ieee802154/portable_mac.zig#L437) K bench delay poll | Public SYSTIMER (bench) | C1 | C2 at flush or dispatched observation | C3 drops starts | C5 |
-| [portable_mac.zig:461](../../port/espressif/esp/src/hal/radio/ieee802154/portable_mac.zig#L461) K final latches | Public SYSTIMER | C1 | C2 before retirement returns | C4 stops handoff | C5 |
-| [portable_mac.zig:474](../../port/espressif/esp/src/hal/radio/ieee802154/portable_mac.zig#L474) K retirement cutoff | Public SYSTIMER | C1 | C2 before retirement returns | C4 stops handoff | C5 |
-| [portable_mac.zig:528](../../port/espressif/esp/src/hal/radio/ieee802154/portable_mac.zig#L528) Raw native clock source selection | Public SYSTIMER | C1 | C2 at flush or dispatch | C3 drops starts | C5 |
-| [portable_mac.zig:532](../../port/espressif/esp/src/hal/radio/ieee802154/portable_mac.zig#L532) Native public snapshot | Public SYSTIMER | C1 | C2 at flush or dispatch | C3 drops starts | C5 |
-| [portable_mac.zig:536](../../port/espressif/esp/src/hal/radio/ieee802154/portable_mac.zig#L536) Public timeline extension | Public SYSTIMER | C1 | C2 at flush or dispatch | C3 drops starts | C5 |
-| [portable_mac.zig:552](../../port/espressif/esp/src/hal/radio/ieee802154/portable_mac.zig#L552) Park sample adapter | Public SYSTIMER | C1 | C2 before park moves on | C4 panics at park step | Explicit Enable only |
-| [portable_mac.zig:560](../../port/espressif/esp/src/hal/radio/ieee802154/portable_mac.zig#L560) Startup verification | Public SYSTIMER | C1 | C2 at flush or dispatch | C3 drops starts | C5 |
-| [portable_mac.zig:569](../../port/espressif/esp/src/hal/radio/ieee802154/portable_mac.zig#L569) Bench guard timing start | Public SYSTIMER (bench) | C1 | C2 at flush or dispatched observation | C3 drops starts | C5 |
-| [portable_mac.zig:571](../../port/espressif/esp/src/hal/radio/ieee802154/portable_mac.zig#L571) Bench delay before guard | Public SYSTIMER (bench) | C1 | C2 at flush or dispatched observation | C3 drops starts | C5 |
-| [portable_mac.zig:572](../../port/espressif/esp/src/hal/radio/ieee802154/portable_mac.zig#L572) Bench guard trace | Public SYSTIMER (bench) | C1 | C2 at flush or dispatched observation | C3 drops starts | C5 |
-| [portable_mac.zig:577](../../port/espressif/esp/src/hal/radio/ieee802154/portable_mac.zig#L577) MAC service, guard, ACK and final snapshots | Public SYSTIMER | C1 | C2 before retirement returns | C4 stops handoff | C5 |
-| [portable_mac.zig:728](../../port/espressif/esp/src/hal/radio/ieee802154/portable_mac.zig#L728) Bench park injection deadline | Public SYSTIMER | C1 | C2 before park moves on | C4 panics at park step | Explicit Enable only |
-| [portable_mac.zig:729](../../port/espressif/esp/src/hal/radio/ieee802154/portable_mac.zig#L729) Bench park injection wait | Public SYSTIMER | C1 | C2 before park moves on | C4 panics at park step | Explicit Enable only |
-| [portable_mac.zig:739](../../port/espressif/esp/src/hal/radio/ieee802154/portable_mac.zig#L739) Park STOP commitment deadline | Public SYSTIMER | C1 | C2 before park moves on | C4 panics at park step | Explicit Enable only |
-| [portable_mac.zig:745](../../port/espressif/esp/src/hal/radio/ieee802154/portable_mac.zig#L745) Park STOP commitment check | Public SYSTIMER | C1 | C2 before park moves on | C4 panics at park step | Explicit Enable only |
-| [portable_mac.zig:764](../../port/espressif/esp/src/hal/radio/ieee802154/portable_mac.zig#L764) Park progress wait | Public SYSTIMER | C1 | C2 before park moves on | C4 panics at park step | Explicit Enable only |
-| [portable_mac.zig:804](../../port/espressif/esp/src/hal/radio/ieee802154/portable_mac.zig#L804) Restore deadline in executor actions | Raw coex SYSTIMER | Snapshot timeout latches via C1 | C2 before park moves on | C4 panics at park step | Explicit Enable only |
-| [portable_mac.zig:823](../../port/espressif/esp/src/hal/radio/ieee802154/portable_mac.zig#L823) Paired STOP wait cutoff | Public SYSTIMER | C1 | C2 before retirement returns | C4 stops handoff | C5 |
-| [portable_mac.zig:832](../../port/espressif/esp/src/hal/radio/ieee802154/portable_mac.zig#L832) Instrumented STOP wait pre-check | Public SYSTIMER | C1 | C2 before retirement returns | C4 stops handoff | C5 |
-| [portable_mac.zig:835](../../port/espressif/esp/src/hal/radio/ieee802154/portable_mac.zig#L835) Instrumented STOP retirement timestamp | Public SYSTIMER (bench) | C1 | C2 at flush or dispatched observation | C3 drops starts | C5 |
-| [portable_mac.zig:845](../../port/espressif/esp/src/hal/radio/ieee802154/portable_mac.zig#L845) Standalone STOP wait cutoff | Public SYSTIMER | C1 | C2 before retirement returns | C4 stops handoff | C5 |
-| [portable_mac.zig:854](../../port/espressif/esp/src/hal/radio/ieee802154/portable_mac.zig#L854) ACK drain cutoff | Public SYSTIMER | C1 | C2 before retirement returns | C4 stops handoff | C5 |
-| [portable_mac.zig:862](../../port/espressif/esp/src/hal/radio/ieee802154/portable_mac.zig#L862) Peer STOP command timestamp | Public SYSTIMER | C1 | C2 at the handoff's final snapshot | C4 stops handoff | C5 |
-| [portable_mac.zig:870](../../port/espressif/esp/src/hal/radio/ieee802154/portable_mac.zig#L870) Entropy word age check | Public SYSTIMER | C1 | C2 before unmask | C3 drops starts | C5 |
-| [portable_mac.zig:941](../../port/espressif/esp/src/hal/radio/ieee802154/portable_mac.zig#L941) Timed launch adapter | Public SYSTIMER | C1 or CSL wait rejects stall/skew | C2 after the launch batch | Suppress TX or CCA→TX | C5 |
-| [portable_mac.zig:966](../../port/espressif/esp/src/hal/radio/ieee802154/portable_mac.zig#L966) Bench stale-clear delay | Public SYSTIMER | C1 | C2 before retirement returns | C4 stops handoff | C5 |
-| [portable_mac.zig:967](../../port/espressif/esp/src/hal/radio/ieee802154/portable_mac.zig#L967) Bench stale-clear traces | Public SYSTIMER | C1 | C2 before retirement returns | C4 stops handoff | C5 |
-| [portable_mac.zig:973](../../port/espressif/esp/src/hal/radio/ieee802154/portable_mac.zig#L973) Bench post-clear trace | Public SYSTIMER | C1 | C2 before retirement returns | C4 stops handoff | C5 |
-| [portable_mac.zig:1004](../../port/espressif/esp/src/hal/radio/ieee802154/portable_mac.zig#L1004) RX start timestamp | Public SYSTIMER | C1 | C2 at flush or dispatch | C3 drops starts | C5 |
-| [portable_mac.zig:1015](../../port/espressif/esp/src/hal/radio/ieee802154/portable_mac.zig#L1015) Bench early RSSI age | Public SYSTIMER (bench) | C1 | C2 at flush or dispatched observation | C3 drops starts | C5 |
-| [portable_mac.zig:1024](../../port/espressif/esp/src/hal/radio/ieee802154/portable_mac.zig#L1024) Bench RX start trace | Public SYSTIMER (bench) | C1 | C2 at flush or dispatched observation | C3 drops starts | C5 |
-| [portable_mac.zig:1028](../../port/espressif/esp/src/hal/radio/ieee802154/portable_mac.zig#L1028) Bench pre-STOP delay | Public SYSTIMER | C1 | C2 before retirement returns | C4 stops handoff | C5 |
-| [portable_mac.zig:1029](../../port/espressif/esp/src/hal/radio/ieee802154/portable_mac.zig#L1029) Bench pre-STOP timestamp | Public SYSTIMER | C1 | C2 before retirement returns | C4 stops handoff | C5 |
-| [portable_mac.zig:1032](../../port/espressif/esp/src/hal/radio/ieee802154/portable_mac.zig#L1032) Bench post-STOP timestamp | Public SYSTIMER | C1 | C2 before retirement returns | C4 stops handoff | C5 |
-| [portable_mac.zig:1040](../../port/espressif/esp/src/hal/radio/ieee802154/portable_mac.zig#L1040) Bench legacy pending delay | Public SYSTIMER (bench) | C1 | C2 at flush or dispatched observation | C3 drops starts | C5 |
-| [portable_mac.zig:1044](../../port/espressif/esp/src/hal/radio/ieee802154/portable_mac.zig#L1044) Bench legacy pending trace | Public SYSTIMER (bench) | C1 | C2 at flush or dispatched observation | C3 drops starts | C5 |
-| [portable_mac.zig:1049](../../port/espressif/esp/src/hal/radio/ieee802154/portable_mac.zig#L1049) Bench enhanced ACK delay | Public SYSTIMER (bench) | C1 | C2 at flush or dispatched observation | C3 drops starts | C5 |
-| [portable_mac.zig:1053](../../port/espressif/esp/src/hal/radio/ieee802154/portable_mac.zig#L1053) Enhanced ACK deadline | Public SYSTIMER | C1 | C2 at flush or dispatch | C3 drops starts | C5 |
-| [portable_mac.zig:1061](../../port/espressif/esp/src/hal/radio/ieee802154/portable_mac.zig#L1061) Bench enhanced ACK Notify trace | Public SYSTIMER (bench) | C1 | C2 at flush or dispatched observation | C3 drops starts | C5 |
-| [portable_mac.zig:1086](../../port/espressif/esp/src/hal/radio/ieee802154/portable_mac.zig#L1086) Bench pre-TX trace | Public SYSTIMER (bench) | C1 | C2 at flush or dispatched observation | C3 drops starts | C5 |
-| [portable_mac.zig:1089](../../port/espressif/esp/src/hal/radio/ieee802154/portable_mac.zig#L1089) Bench pre-CCA assessment sample | Public SYSTIMER (bench) | C1 | C2 at flush or dispatched observation | C3 drops starts | C5 |
-| [portable_mac.zig:1107](../../port/espressif/esp/src/hal/radio/ieee802154/portable_mac.zig#L1107) Bench TX launch trace | Public SYSTIMER (bench) | C1 | C2 at flush or dispatched observation | C3 drops starts | C5 |
-| [portable_mac.zig:1121](../../port/espressif/esp/src/hal/radio/ieee802154/portable_mac.zig#L1121) Bench pre-ED assessment sample | Public SYSTIMER (bench) | C1 | C2 at flush or dispatched observation | C3 drops starts | C5 |
-| [portable_mac.zig:1125](../../port/espressif/esp/src/hal/radio/ieee802154/portable_mac.zig#L1125) Entropy arm start | Public SYSTIMER | C1 | C2 at flush or dispatch | C3 drops starts | C5 |
-| [portable_mac.zig:1132](../../port/espressif/esp/src/hal/radio/ieee802154/portable_mac.zig#L1132) Bench ED launch trace | Public SYSTIMER (bench) | C1 | C2 at flush or dispatched observation | C3 drops starts | C5 |
-| [portable_mac.zig:1152](../../port/espressif/esp/src/hal/radio/ieee802154/portable_mac.zig#L1152) Bench compare trial target | Public SYSTIMER (bench) | C1 | C2 at flush or dispatched observation | C3 drops starts | C5 |
-| [portable_mac.zig:1387](../../port/espressif/esp/src/hal/radio/ieee802154/portable_mac.zig#L1387) Bench reset retirement trace | Public SYSTIMER | C1 | C2 before retirement returns | C4 stops handoff | C5 |
-| [portable_mac.zig:1449](../../port/espressif/esp/src/hal/radio/ieee802154/portable_mac.zig#L1449) Bench delay deadline | Public SYSTIMER (bench) | C1 | C2 at flush or dispatched observation | C3 drops starts | C5 |
-| [portable_mac.zig:1450](../../port/espressif/esp/src/hal/radio/ieee802154/portable_mac.zig#L1450) Bench delay wait | Public SYSTIMER (bench) | C1 | C2 at flush or dispatched observation | C3 drops starts | C5 |
-| [portable_mac.zig:1456](../../port/espressif/esp/src/hal/radio/ieee802154/portable_mac.zig#L1456) Bench raw-state trace sample | Public SYSTIMER (bench) | C1 | C2 at flush or dispatched observation | C3 drops starts | C5 |
-| [portable_mac.zig:1464](../../port/espressif/esp/src/hal/radio/ieee802154/portable_mac.zig#L1464) Bench assessment inactive sample | Public SYSTIMER (bench) | C1 | C2 at flush or dispatched observation | C3 drops starts | C5 |
-| [portable_mac.zig:1478](../../port/espressif/esp/src/hal/radio/ieee802154/portable_mac.zig#L1478) Bench assessment initial upper bound | Public SYSTIMER (bench) | C1 | C2 at flush or dispatched observation | C3 drops starts | C5 |
-| [portable_mac.zig:1505](../../port/espressif/esp/src/hal/radio/ieee802154/portable_mac.zig#L1505) Bench chained CCA pre-event sample | Public SYSTIMER (bench) | C1 | C2 at flush or dispatched observation | C3 drops starts | C5 |
-| [portable_mac.zig:1508](../../port/espressif/esp/src/hal/radio/ieee802154/portable_mac.zig#L1508) Bench chained CCA post-event sample | Public SYSTIMER (bench) | C1 | C2 at flush or dispatched observation | C3 drops starts | C5 |
-| [portable_mac.zig:1520](../../port/espressif/esp/src/hal/radio/ieee802154/portable_mac.zig#L1520) Bench assessment poll upper bound | Public SYSTIMER (bench) | C1 | C2 at flush or dispatched observation | C3 drops starts | C5 |
-| [portable_mac.zig:1525](../../port/espressif/esp/src/hal/radio/ieee802154/portable_mac.zig#L1525) Bench compare inspection deadline | Public SYSTIMER (bench) | C1 | C2 at flush or dispatched observation | C3 drops starts | C5 |
-| [portable_mac.zig:1528](../../port/espressif/esp/src/hal/radio/ieee802154/portable_mac.zig#L1528) Bench compare inspection wait | Public SYSTIMER (bench) | C1 | C2 at flush or dispatched observation | C3 drops starts | C5 |
-| [portable_mac.zig:1542](../../port/espressif/esp/src/hal/radio/ieee802154/portable_mac.zig#L1542) Bench compare event timestamp | Public SYSTIMER (bench) | C1 | C2 at flush or dispatched observation | C3 drops starts | C5 |
-| [portable_mac.zig:1558](../../port/espressif/esp/src/hal/radio/ieee802154/portable_mac.zig#L1558) Bench SFD bracket mask start | Public SYSTIMER | C1 | C2 before unmask | C3 drops starts | C5 |
-| [portable_mac.zig:1561](../../port/espressif/esp/src/hal/radio/ieee802154/portable_mac.zig#L1561) Bench SFD bracket lower sample | Public SYSTIMER | C1 | C2 before unmask | C3 drops starts | C5 |
-| [portable_mac.zig:1564](../../port/espressif/esp/src/hal/radio/ieee802154/portable_mac.zig#L1564) Bench SFD bracket upper sample | Public SYSTIMER | C1 | C2 before unmask | C3 drops starts | C5 |
-| [portable_mac.zig:1569](../../port/espressif/esp/src/hal/radio/ieee802154/portable_mac.zig#L1569) Bench SFD bracket hold | Public SYSTIMER | C1 | C2 before unmask | C3 drops starts | C5 |
-| [portable_mac.zig:1575](../../port/espressif/esp/src/hal/radio/ieee802154/portable_mac.zig#L1575) Bench SFD bracket mask end | Public SYSTIMER | C1 | C2 before unmask | C3 drops starts | C5 |
-| [portable_mac.zig:1583](../../port/espressif/esp/src/hal/radio/ieee802154/portable_mac.zig#L1583) Shared executor cutoff check | Public SYSTIMER | C1 | C2 at flush or dispatch | C3 drops starts | C5 |
-| [portable_mac.zig:1650](../../port/espressif/esp/src/hal/radio/ieee802154/portable_mac.zig#L1650) TIMER0 and TIMER1 arm | Public SYSTIMER | C1 | C2 at flush or dispatch | C3 drops starts | C5 |
-| [portable_mac.zig:1693](../../port/espressif/esp/src/hal/radio/ieee802154/portable_mac.zig#L1693) Bench software-busy trace | Public SYSTIMER (bench) | C1 | C2 at flush or dispatched observation | C3 drops starts | C5 |
-| [portable_mac.zig:1700](../../port/espressif/esp/src/hal/radio/ieee802154/portable_mac.zig#L1700) Bench generic trace timestamp | Public SYSTIMER (bench) | C1 | C2 at flush or dispatched observation | C3 drops starts | C5 |
-| [portable_mac.zig:1704](../../port/espressif/esp/src/hal/radio/ieee802154/portable_mac.zig#L1704) Bench ACK write timestamp | Public SYSTIMER (bench) | C1 | C2 at flush or dispatched observation | C3 drops starts | C5 |
+| [portable_mac.zig:542](../../port/espressif/esp/src/hal/radio/ieee802154/portable_mac.zig#L542) K bench entry sample | Public SYSTIMER (bench) | C1 | C2 at flush or dispatched observation | C3 drops starts | C5 |
+| [portable_mac.zig:561](../../port/espressif/esp/src/hal/radio/ieee802154/portable_mac.zig#L561) K admission | Public SYSTIMER | C1 | C2 before retirement returns | C4 stops handoff | C5 |
+| [portable_mac.zig:593](../../port/espressif/esp/src/hal/radio/ieee802154/portable_mac.zig#L593) K bench measured interval | Public SYSTIMER (bench) | C1 | C2 at flush or dispatched observation | C3 drops starts | C5 |
+| [portable_mac.zig:611](../../port/espressif/esp/src/hal/radio/ieee802154/portable_mac.zig#L611) K bench delay start | Public SYSTIMER (bench) | C1 | C2 at flush or dispatched observation | C3 drops starts | C5 |
+| [portable_mac.zig:613](../../port/espressif/esp/src/hal/radio/ieee802154/portable_mac.zig#L613) K bench delay poll | Public SYSTIMER (bench) | C1 | C2 at flush or dispatched observation | C3 drops starts | C5 |
+| [portable_mac.zig:637](../../port/espressif/esp/src/hal/radio/ieee802154/portable_mac.zig#L637) K final latches | Public SYSTIMER | C1 | C2 before retirement returns | C4 stops handoff | C5 |
+| [portable_mac.zig:650](../../port/espressif/esp/src/hal/radio/ieee802154/portable_mac.zig#L650) K retirement cutoff | Public SYSTIMER | C1 | C2 before retirement returns | C4 stops handoff | C5 |
+| [portable_mac.zig:705](../../port/espressif/esp/src/hal/radio/ieee802154/portable_mac.zig#L705) Raw native clock source selection | Public SYSTIMER | C1 | C2 at flush or dispatch | C3 drops starts | C5 |
+| [portable_mac.zig:709](../../port/espressif/esp/src/hal/radio/ieee802154/portable_mac.zig#L709) Native public snapshot | Public SYSTIMER | C1 | C2 at flush or dispatch | C3 drops starts | C5 |
+| [portable_mac.zig:713](../../port/espressif/esp/src/hal/radio/ieee802154/portable_mac.zig#L713) Public timeline extension | Public SYSTIMER | C1 | C2 at flush or dispatch | C3 drops starts | C5 |
+| [portable_mac.zig:734](../../port/espressif/esp/src/hal/radio/ieee802154/portable_mac.zig#L734) Park sample adapter | Public SYSTIMER | C1 | C2 before park moves on | C4 panics at park step | Explicit Enable only |
+| [portable_mac.zig:742](../../port/espressif/esp/src/hal/radio/ieee802154/portable_mac.zig#L742) Startup verification | Public SYSTIMER | C1 | C2 at flush or dispatch | C3 drops starts | C5 |
+| [portable_mac.zig:751](../../port/espressif/esp/src/hal/radio/ieee802154/portable_mac.zig#L751) Bench guard timing start | Public SYSTIMER (bench) | C1 | C2 at flush or dispatched observation | C3 drops starts | C5 |
+| [portable_mac.zig:753](../../port/espressif/esp/src/hal/radio/ieee802154/portable_mac.zig#L753) Bench delay before guard | Public SYSTIMER (bench) | C1 | C2 at flush or dispatched observation | C3 drops starts | C5 |
+| [portable_mac.zig:754](../../port/espressif/esp/src/hal/radio/ieee802154/portable_mac.zig#L754) Bench guard trace | Public SYSTIMER (bench) | C1 | C2 at flush or dispatched observation | C3 drops starts | C5 |
+| [portable_mac.zig:759](../../port/espressif/esp/src/hal/radio/ieee802154/portable_mac.zig#L759) MAC service, guard, ACK and final snapshots | Public SYSTIMER | C1 | C2 before retirement returns | C4 stops handoff | C5 |
+| [portable_mac.zig:913](../../port/espressif/esp/src/hal/radio/ieee802154/portable_mac.zig#L913) Bench park injection deadline | Public SYSTIMER | C1 | C2 before park moves on | C4 panics at park step | Explicit Enable only |
+| [portable_mac.zig:914](../../port/espressif/esp/src/hal/radio/ieee802154/portable_mac.zig#L914) Bench park injection wait | Public SYSTIMER | C1 | C2 before park moves on | C4 panics at park step | Explicit Enable only |
+| [portable_mac.zig:924](../../port/espressif/esp/src/hal/radio/ieee802154/portable_mac.zig#L924) Park STOP commitment deadline | Public SYSTIMER | C1 | C2 before park moves on | C4 panics at park step | Explicit Enable only |
+| [portable_mac.zig:930](../../port/espressif/esp/src/hal/radio/ieee802154/portable_mac.zig#L930) Park STOP commitment check | Public SYSTIMER | C1 | C2 before park moves on | C4 panics at park step | Explicit Enable only |
+| [portable_mac.zig:949](../../port/espressif/esp/src/hal/radio/ieee802154/portable_mac.zig#L949) Park progress wait | Public SYSTIMER | C1 | C2 before park moves on | C4 panics at park step | Explicit Enable only |
+| [portable_mac.zig:989](../../port/espressif/esp/src/hal/radio/ieee802154/portable_mac.zig#L989) Restore deadline in executor actions | Raw coex SYSTIMER | Snapshot timeout latches via C1 | C2 before park moves on | C4 panics at park step | Explicit Enable only |
+| [portable_mac.zig:1008](../../port/espressif/esp/src/hal/radio/ieee802154/portable_mac.zig#L1008) Paired STOP wait cutoff | Public SYSTIMER | C1 | C2 before retirement returns | C4 stops handoff | C5 |
+| [portable_mac.zig:1018](../../port/espressif/esp/src/hal/radio/ieee802154/portable_mac.zig#L1018) Instrumented STOP wait pre-check | Public SYSTIMER | C1 | C2 before retirement returns | C4 stops handoff | C5 |
+| [portable_mac.zig:1021](../../port/espressif/esp/src/hal/radio/ieee802154/portable_mac.zig#L1021) Instrumented STOP retirement timestamp | Public SYSTIMER (bench) | C1 | C2 at flush or dispatched observation | C3 drops starts | C5 |
+| [portable_mac.zig:1031](../../port/espressif/esp/src/hal/radio/ieee802154/portable_mac.zig#L1031) Standalone STOP wait cutoff | Public SYSTIMER | C1 | C2 before retirement returns | C4 stops handoff | C5 |
+| [portable_mac.zig:1040](../../port/espressif/esp/src/hal/radio/ieee802154/portable_mac.zig#L1040) ACK drain cutoff | Public SYSTIMER | C1 | C2 before retirement returns | C4 stops handoff | C5 |
+| [portable_mac.zig:1048](../../port/espressif/esp/src/hal/radio/ieee802154/portable_mac.zig#L1048) Peer STOP command timestamp | Public SYSTIMER | C1 | C2 at the handoff's final snapshot | C4 stops handoff | C5 |
+| [portable_mac.zig:1056](../../port/espressif/esp/src/hal/radio/ieee802154/portable_mac.zig#L1056) Entropy word age check | Public SYSTIMER | C1 | C2 before unmask | C3 drops starts | C5 |
+| [portable_mac.zig:1128](../../port/espressif/esp/src/hal/radio/ieee802154/portable_mac.zig#L1128) Timed launch adapter | Public SYSTIMER | C1 or CSL wait rejects stall/skew | C2 after the launch batch | Suppress TX or CCA→TX | C5 |
+| [portable_mac.zig:1290](../../port/espressif/esp/src/hal/radio/ieee802154/portable_mac.zig#L1290) Bench clock-read cost sample | Public SYSTIMER (bench) | C1 | C2 at flush or dispatched observation | C3 drops starts | C5 |
+| [portable_mac.zig:1291](../../port/espressif/esp/src/hal/radio/ieee802154/portable_mac.zig#L1291) Launch bench latch-pair cost sample | Raw public SYSTIMER (launch bench and probe) | No value on a timeout | None | Nothing depends on the value | No latch to clear |
+| [portable_launch_waits.zig:46](../../port/espressif/esp/src/hal/radio/ieee802154/portable_launch_waits.zig#L46) Launch bench hold start | Raw public SYSTIMER (launch bench) | No value on a timeout | None | Ends the hold, which the record marks as cut short; the skew check after it reads the clock itself | No latch to clear |
+| [portable_launch_waits.zig:52](../../port/espressif/esp/src/hal/radio/ieee802154/portable_launch_waits.zig#L52) Launch bench hold poll | Raw public SYSTIMER (launch bench) | No value on a timeout | None | As for the hold's start. A clock that stands still ends the hold at its CPU cycle count | No latch to clear |
+| [portable_mac.zig:1344](../../port/espressif/esp/src/hal/radio/ieee802154/portable_mac.zig#L1344) Launch bench first count bracket | Raw public SYSTIMER (launch bench) | No value on a timeout | None | The record has no counts; the launch is already armed | No latch to clear |
+| [portable_mac.zig:1348](../../port/espressif/esp/src/hal/radio/ieee802154/portable_mac.zig#L1348) Launch bench later count brackets | Raw public SYSTIMER (launch bench) | No value on a timeout | None | The record keeps the counts before it; the launch is already armed | No latch to clear |
+| [portable_launch_waits.zig:62](../../port/espressif/esp/src/hal/radio/ieee802154/portable_launch_waits.zig#L62) Launch bench SFD bracket start | Raw public SYSTIMER (launch bench) | No value on a timeout | None | No bracket; the bracket starts nothing | No latch to clear |
+| [portable_launch_waits.zig:69](../../port/espressif/esp/src/hal/radio/ieee802154/portable_launch_waits.zig#L69) Launch bench SFD bracket poll | Raw public SYSTIMER (launch bench) | No value on a timeout | None | No bracket. A clock that stands still ends it at its CPU cycle count | No latch to clear |
+| [portable_mac.zig:1407](../../port/espressif/esp/src/hal/radio/ieee802154/portable_mac.zig#L1407) Radio deadline arm target | Public SYSTIMER | C1 | C2 at flush or dispatch | C3 drops the comparator arm before any alarm write; the fault ends Q and cancels both windows | C5 |
+| [portable_mac.zig:1417](../../port/espressif/esp/src/hal/radio/ieee802154/portable_mac.zig#L1417) Radio deadline post-arm comparison | Public SYSTIMER | C1 | C2 at flush or dispatch | C3 drops the comparator arm and keeps its interrupt clear and disarm; the fault ends Q and cancels both windows | C5 |
+| [portable_mac.zig:1453](../../port/espressif/esp/src/hal/radio/ieee802154/portable_mac.zig#L1453) Bench stale-clear delay | Public SYSTIMER | C1 | C2 before retirement returns | C4 stops handoff | C5 |
+| [portable_mac.zig:1454](../../port/espressif/esp/src/hal/radio/ieee802154/portable_mac.zig#L1454) Bench stale-clear traces | Public SYSTIMER | C1 | C2 before retirement returns | C4 stops handoff | C5 |
+| [portable_mac.zig:1460](../../port/espressif/esp/src/hal/radio/ieee802154/portable_mac.zig#L1460) Bench post-clear trace | Public SYSTIMER | C1 | C2 before retirement returns | C4 stops handoff | C5 |
+| [portable_mac.zig:1496](../../port/espressif/esp/src/hal/radio/ieee802154/portable_mac.zig#L1496) RX start timestamp | Public SYSTIMER | C1 | C2 at flush or dispatch | C3 drops starts | C5 |
+| [portable_mac.zig:1508](../../port/espressif/esp/src/hal/radio/ieee802154/portable_mac.zig#L1508) Bench early RSSI age | Public SYSTIMER (bench) | C1 | C2 at flush or dispatched observation | C3 drops starts | C5 |
+| [portable_mac.zig:1517](../../port/espressif/esp/src/hal/radio/ieee802154/portable_mac.zig#L1517) Bench RX start trace | Public SYSTIMER (bench) | C1 | C2 at flush or dispatched observation | C3 drops starts | C5 |
+| [portable_mac.zig:1521](../../port/espressif/esp/src/hal/radio/ieee802154/portable_mac.zig#L1521) Bench pre-STOP delay | Public SYSTIMER | C1 | C2 before retirement returns | C4 stops handoff | C5 |
+| [portable_mac.zig:1522](../../port/espressif/esp/src/hal/radio/ieee802154/portable_mac.zig#L1522) Bench pre-STOP timestamp | Public SYSTIMER | C1 | C2 before retirement returns | C4 stops handoff | C5 |
+| [portable_mac.zig:1525](../../port/espressif/esp/src/hal/radio/ieee802154/portable_mac.zig#L1525) Bench post-STOP timestamp | Public SYSTIMER | C1 | C2 before retirement returns | C4 stops handoff | C5 |
+| [portable_mac.zig:1533](../../port/espressif/esp/src/hal/radio/ieee802154/portable_mac.zig#L1533) Bench legacy pending delay | Public SYSTIMER (bench) | C1 | C2 at flush or dispatched observation | C3 drops starts | C5 |
+| [portable_mac.zig:1537](../../port/espressif/esp/src/hal/radio/ieee802154/portable_mac.zig#L1537) Bench legacy pending trace | Public SYSTIMER (bench) | C1 | C2 at flush or dispatched observation | C3 drops starts | C5 |
+| [portable_mac.zig:1542](../../port/espressif/esp/src/hal/radio/ieee802154/portable_mac.zig#L1542) Bench enhanced ACK delay | Public SYSTIMER (bench) | C1 | C2 at flush or dispatched observation | C3 drops starts | C5 |
+| [portable_mac.zig:1546](../../port/espressif/esp/src/hal/radio/ieee802154/portable_mac.zig#L1546) Enhanced ACK deadline | Public SYSTIMER | C1 | C2 at flush or dispatch | C3 drops starts | C5 |
+| [portable_mac.zig:1554](../../port/espressif/esp/src/hal/radio/ieee802154/portable_mac.zig#L1554) Bench enhanced ACK Notify trace | Public SYSTIMER (bench) | C1 | C2 at flush or dispatched observation | C3 drops starts | C5 |
+| [portable_mac.zig:1579](../../port/espressif/esp/src/hal/radio/ieee802154/portable_mac.zig#L1579) Bench pre-TX trace | Public SYSTIMER (bench) | C1 | C2 at flush or dispatched observation | C3 drops starts | C5 |
+| [portable_mac.zig:1582](../../port/espressif/esp/src/hal/radio/ieee802154/portable_mac.zig#L1582) Bench pre-CCA assessment sample | Public SYSTIMER (bench) | C1 | C2 at flush or dispatched observation | C3 drops starts | C5 |
+| [portable_mac.zig:1600](../../port/espressif/esp/src/hal/radio/ieee802154/portable_mac.zig#L1600) Bench TX launch trace | Public SYSTIMER (bench) | C1 | C2 at flush or dispatched observation | C3 drops starts | C5 |
+| [portable_mac.zig:1614](../../port/espressif/esp/src/hal/radio/ieee802154/portable_mac.zig#L1614) Bench pre-ED assessment sample | Public SYSTIMER (bench) | C1 | C2 at flush or dispatched observation | C3 drops starts | C5 |
+| [portable_mac.zig:1618](../../port/espressif/esp/src/hal/radio/ieee802154/portable_mac.zig#L1618) Entropy arm start | Public SYSTIMER | C1 | C2 at flush or dispatch | C3 drops starts | C5 |
+| [portable_mac.zig:1625](../../port/espressif/esp/src/hal/radio/ieee802154/portable_mac.zig#L1625) Bench ED launch trace | Public SYSTIMER (bench) | C1 | C2 at flush or dispatched observation | C3 drops starts | C5 |
+| [portable_mac.zig:1645](../../port/espressif/esp/src/hal/radio/ieee802154/portable_mac.zig#L1645) Bench compare trial target | Public SYSTIMER (bench) | C1 | C2 at flush or dispatched observation | C3 drops starts | C5 |
+| [portable_mac.zig:1930](../../port/espressif/esp/src/hal/radio/ieee802154/portable_mac.zig#L1930) Bench reset retirement trace | Public SYSTIMER | C1 | C2 before retirement returns | C4 stops handoff | C5 |
+| [portable_mac.zig:1993](../../port/espressif/esp/src/hal/radio/ieee802154/portable_mac.zig#L1993) Bench delay deadline | Public SYSTIMER (bench) | C1 | C2 at flush or dispatched observation | C3 drops starts | C5 |
+| [portable_mac.zig:1994](../../port/espressif/esp/src/hal/radio/ieee802154/portable_mac.zig#L1994) Bench delay wait | Public SYSTIMER (bench) | C1 | C2 at flush or dispatched observation | C3 drops starts | C5 |
+| [portable_mac.zig:2000](../../port/espressif/esp/src/hal/radio/ieee802154/portable_mac.zig#L2000) Bench raw-state trace sample | Public SYSTIMER (bench) | C1 | C2 at flush or dispatched observation | C3 drops starts | C5 |
+| [portable_mac.zig:2008](../../port/espressif/esp/src/hal/radio/ieee802154/portable_mac.zig#L2008) Bench assessment inactive sample | Public SYSTIMER (bench) | C1 | C2 at flush or dispatched observation | C3 drops starts | C5 |
+| [portable_mac.zig:2022](../../port/espressif/esp/src/hal/radio/ieee802154/portable_mac.zig#L2022) Bench assessment initial upper bound | Public SYSTIMER (bench) | C1 | C2 at flush or dispatched observation | C3 drops starts | C5 |
+| [portable_mac.zig:2049](../../port/espressif/esp/src/hal/radio/ieee802154/portable_mac.zig#L2049) Bench chained CCA pre-event sample | Public SYSTIMER (bench) | C1 | C2 at flush or dispatched observation | C3 drops starts | C5 |
+| [portable_mac.zig:2052](../../port/espressif/esp/src/hal/radio/ieee802154/portable_mac.zig#L2052) Bench chained CCA post-event sample | Public SYSTIMER (bench) | C1 | C2 at flush or dispatched observation | C3 drops starts | C5 |
+| [portable_mac.zig:2064](../../port/espressif/esp/src/hal/radio/ieee802154/portable_mac.zig#L2064) Bench assessment poll upper bound | Public SYSTIMER (bench) | C1 | C2 at flush or dispatched observation | C3 drops starts | C5 |
+| [portable_mac.zig:2069](../../port/espressif/esp/src/hal/radio/ieee802154/portable_mac.zig#L2069) Bench compare inspection deadline | Public SYSTIMER (bench) | C1 | C2 at flush or dispatched observation | C3 drops starts | C5 |
+| [portable_mac.zig:2072](../../port/espressif/esp/src/hal/radio/ieee802154/portable_mac.zig#L2072) Bench compare inspection wait | Public SYSTIMER (bench) | C1 | C2 at flush or dispatched observation | C3 drops starts | C5 |
+| [portable_mac.zig:2086](../../port/espressif/esp/src/hal/radio/ieee802154/portable_mac.zig#L2086) Bench compare event timestamp | Public SYSTIMER (bench) | C1 | C2 at flush or dispatched observation | C3 drops starts | C5 |
+| [portable_mac.zig:2102](../../port/espressif/esp/src/hal/radio/ieee802154/portable_mac.zig#L2102) Bench SFD bracket mask start | Public SYSTIMER | C1 | C2 before unmask | C3 drops starts | C5 |
+| [portable_mac.zig:2105](../../port/espressif/esp/src/hal/radio/ieee802154/portable_mac.zig#L2105) Bench SFD bracket lower sample | Public SYSTIMER | C1 | C2 before unmask | C3 drops starts | C5 |
+| [portable_mac.zig:2108](../../port/espressif/esp/src/hal/radio/ieee802154/portable_mac.zig#L2108) Bench SFD bracket upper sample | Public SYSTIMER | C1 | C2 before unmask | C3 drops starts | C5 |
+| [portable_mac.zig:2113](../../port/espressif/esp/src/hal/radio/ieee802154/portable_mac.zig#L2113) Bench SFD bracket hold | Public SYSTIMER | C1 | C2 before unmask | C3 drops starts | C5 |
+| [portable_mac.zig:2119](../../port/espressif/esp/src/hal/radio/ieee802154/portable_mac.zig#L2119) Bench SFD bracket mask end | Public SYSTIMER | C1 | C2 before unmask | C3 drops starts | C5 |
+| [portable_mac.zig:2127](../../port/espressif/esp/src/hal/radio/ieee802154/portable_mac.zig#L2127) Shared executor cutoff check | Public SYSTIMER | C1 | C2 at flush or dispatch | C3 drops starts | C5 |
+| [portable_mac.zig:2196](../../port/espressif/esp/src/hal/radio/ieee802154/portable_mac.zig#L2196) TIMER0 and TIMER1 arm | Public SYSTIMER | C1 | C2 at flush or dispatch | C3 drops starts | C5 |
+| [portable_mac.zig:2239](../../port/espressif/esp/src/hal/radio/ieee802154/portable_mac.zig#L2239) Bench software-busy trace | Public SYSTIMER (bench) | C1 | C2 at flush or dispatched observation | C3 drops starts | C5 |
+| [portable_mac.zig:2246](../../port/espressif/esp/src/hal/radio/ieee802154/portable_mac.zig#L2246) Bench generic trace timestamp | Public SYSTIMER (bench) | C1 | C2 at flush or dispatched observation | C3 drops starts | C5 |
+| [portable_mac.zig:2250](../../port/espressif/esp/src/hal/radio/ieee802154/portable_mac.zig#L2250) Bench ACK write timestamp | Public SYSTIMER (bench) | C1 | C2 at flush or dispatched observation | C3 drops starts | C5 |
 | [ieee802154_admission.zig:65](../../port/espressif/esp/src/hal/radio/ieee802154_admission.zig#L65) Lifecycle mailbox submit deadline | Raw coex SYSTIMER | Snapshot timeout | Coex deadline rule | Nothing submitted; the call returns the clock error | Coex lifecycle |
 | [ieee802154_admission.zig:72](../../port/espressif/esp/src/hal/radio/ieee802154_admission.zig#L72) Lifecycle mailbox collect | Raw coex SYSTIMER | Snapshot timeout | Coex deadline rule | A queued request expires and the call returns Timeout | Coex lifecycle |
 | [ieee802154_admission.zig:88](../../port/espressif/esp/src/hal/radio/ieee802154_admission.zig#L88) Lifecycle owner accept | Raw coex SYSTIMER | Snapshot timeout | Coex deadline rule | A queued request is cancelled unrun | Coex lifecycle |
@@ -732,6 +766,9 @@ for Disable or Deinit, or Aborted for Sleep, Receive or an interrupted normal ca
 with the fault record pollable. After admission, return success and expose the reserved terminal,
 even if launch fails before the call returns. For settings use Settings publication.
 Validations and Busy leave old work intact except natural progress during reconciliation.
+The `receive_at` row and the `tx_at_us` rejection hold without `ieee802154_enhanced`, and with it
+where [ESP OpenThread](esp-openthread.md) proposal 6 does not offer timed operations; otherwise
+`receive_at` and timed `transmit` take that document's table 4 cells.
 
 | Call | D | I | R | B | A | C | T | W | M |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
@@ -742,7 +779,7 @@ Validations and Busy leave old work intact except natural progress during reconc
 | disable | Run no-op (`F/disable/D`) | Run bounded Close; seal (`F/disable/I`) | Run bounded Close; seal (`F/disable/R`) | Run bounded Close; seal (`F/disable/B`) | Run bounded Close; seal (`F/disable/A`) | Run bounded Close; seal (`F/disable/C`) | Run bounded Close; seal (`F/disable/T`) | Run bounded Close; seal (`F/disable/W`) | Run bounded Close; seal (`F/disable/M`) |
 | sleep | InvalidState (`F/sleep/D`) | Run no-op (`F/sleep/I`) | Run bounded Close; sleep (`F/sleep/R`) | Run bounded Close; sleep (`F/sleep/B`) | Run bounded Close; sleep (`F/sleep/A`) | Run bounded Close; sleep (`F/sleep/C`) | Run bounded Close; sleep (`F/sleep/T`) | Run bounded Close; sleep (`F/sleep/W`) | Run bounded Close; sleep (`F/sleep/M`) |
 | receive | InvalidState (`F/receive/D`) | Run (`F/receive/I`) | Run renewal or quiet retune; Busy for owned RX (`F/receive/R`) | Busy (`F/receive/B`) | Renew live response; Busy for a retune or conflicting renewal (`F/receive/A`) | Busy (`F/receive/C`) | Busy (`F/receive/T`) | Busy (`F/receive/W`) | Busy (`F/receive/M`) |
-| receive_at (null) | Unsupported (`F/receive_at/D`) | Unsupported (`F/receive_at/I`) | Unsupported (`F/receive_at/R`) | Unsupported (`F/receive_at/B`) | Unsupported (`F/receive_at/A`) | Unsupported (`F/receive_at/C`) | Unsupported (`F/receive_at/T`) | Unsupported (`F/receive_at/W`) | Unsupported (`F/receive_at/M`) |
+| receive_at (null without `ieee802154_enhanced`) | Unsupported (`F/receive_at/D`) | Unsupported (`F/receive_at/I`) | Unsupported (`F/receive_at/R`) | Unsupported (`F/receive_at/B`) | Unsupported (`F/receive_at/A`) | Unsupported (`F/receive_at/C`) | Unsupported (`F/receive_at/T`) | Unsupported (`F/receive_at/W`) | Unsupported (`F/receive_at/M`) |
 | transmit | InvalidState (`F/tx/D`) | Run admission; Busy if preflight finds owner or capacity unavailable (`F/tx/I`) | Run admission; Busy if preflight finds owner or capacity unavailable (`F/tx/R`) | Busy (`F/tx/B`) | Busy (`F/tx/A`) | Busy (`F/tx/C`) | Busy (`F/tx/T`) | Busy (`F/tx/W`) | Busy (`F/tx/M`) |
 | energy_scan | InvalidState (`F/scan/D`) | Snapshot explicit channel on admission; Busy for conflicting guard (`F/scan/I`) | Busy for owned RX or unavailable credit; snapshot explicit channel on admission (`F/scan/R`) | Busy (`F/scan/B`) | Busy (`F/scan/A`) | Busy (`F/scan/C`) | Busy (`F/scan/T`) | Busy (`F/scan/W`) | Busy (`F/scan/M`) |
 | cca | InvalidState (`F/cca/D`) | Snapshot logical channel on admission; Busy for conflicting guard (`F/cca/I`) | Busy for owned RX or unavailable credit; snapshot logical channel on admission (`F/cca/R`) | Busy (`F/cca/B`) | Busy (`F/cca/A`) | Busy (`F/cca/C`) | Busy (`F/cca/T`) | Busy (`F/cca/W`) | Busy (`F/cca/M`) |
@@ -751,7 +788,7 @@ Validations and Busy leave old work intact except natural progress during reconc
 | fault_pending | Run masked observation without settlement (`F/fault/D`) | Run masked observation without settlement (`F/fault/I`) | Run masked observation without settlement (`F/fault/R`) | Run masked observation without settlement (`F/fault/B`) | Run masked observation without settlement (`F/fault/A`) | Run masked observation without settlement (`F/fault/C`) | Run masked observation without settlement (`F/fault/T`) | Run masked observation without settlement (`F/fault/W`) | Run masked observation without settlement (`F/fault/M`) |
 | poll in both modes | Run drain/preserve semantics (`F/poll/D`) | Run drain/preserve semantics (`F/poll/I`) | Run drain/preserve semantics (`F/poll/R`) | Run drain/preserve semantics (`F/poll/B`) | Run drain/preserve semantics (`F/poll/A`) | Run drain/preserve semantics (`F/poll/C`) | Run drain/preserve semantics (`F/poll/T`) | Run drain/preserve semantics (`F/poll/W`) | Run drain/preserve semantics (`F/poll/M`) |
 | set_notify | Run exclusive wake registration (`F/notify/D`) | Run exclusive wake registration (`F/notify/I`) | Run exclusive wake registration (`F/notify/R`) | Run exclusive wake registration (`F/notify/B`) | Run exclusive wake registration (`F/notify/A`) | Run exclusive wake registration (`F/notify/C`) | Run exclusive wake registration (`F/notify/T`) | Run exclusive wake registration (`F/notify/W`) | Run exclusive wake registration (`F/notify/M`) |
-| set_pan_id, set_short_address, set_extended_address, set_pan_coordinator, set_promiscuous, set_tx_power, set_cca_threshold, set_rx_on_when_idle | Run (`F/settings/D`) | Publish or run explicit true startup (`F/settings/I`) | Apply Settings publication, including armed true no-op (`F/settings/R`) | Apply Settings publication, including armed true no-op (`F/settings/B`) | Apply Settings publication (`F/settings/A`) | Run publish for next data arm (`F/settings/C`) | Run publish for next data arm (`F/settings/T`) | Run publish for next data arm (`F/settings/W`) | Run publish for next data arm (`F/settings/M`) |
+| set_pan_id, set_short_address, set_extended_address, set_pan_coordinator, set_promiscuous, set_tx_power, set_cca_threshold, set_rx_on_when_idle | Run (`F/settings/D`) | Publish or run explicit true startup (`F/settings/I`) | Apply Settings publication, including the no-op for true while idle RX is requested (`F/settings/R`) | Apply Settings publication, including the no-op for true while idle RX is requested (`F/settings/B`) | Apply Settings publication (`F/settings/A`) | Run publish for next data arm (`F/settings/C`) | Run publish for next data arm (`F/settings/T`) | Run publish for next data arm (`F/settings/W`) | Run publish for next data arm (`F/settings/M`) |
 | set_src_match_enabled, add_src_match, remove_src_match, clear_src_match | Run (`F/match/D`) | Run (`F/match/I`) | Publish for next arm if owned; otherwise run quiet close and rearm if listening (`F/match/R`) | Publish for next arm if owned; otherwise run quiet close and rearm if listening (`F/match/B`) | Publish for next arm (`F/match/A`) | Run publish for next data arm (`F/match/C`) | Run publish for next data arm (`F/match/T`) | Run publish for next data arm (`F/match/W`) | Run publish for next data arm (`F/match/M`) |
 | set_deliver_bad_fcs (null) | Unsupported (`F/bad_fcs/D`) | Unsupported (`F/bad_fcs/I`) | Unsupported (`F/bad_fcs/R`) | Unsupported (`F/bad_fcs/B`) | Unsupported (`F/bad_fcs/A`) | Unsupported (`F/bad_fcs/C`) | Unsupported (`F/bad_fcs/T`) | Unsupported (`F/bad_fcs/W`) | Unsupported (`F/bad_fcs/M`) |
 | receive_blocking, transmit_blocking, energy_scan_blocking, cca_blocking | Aborted with sticky fault, else InvalidState; preserve backlog (`F/wrap/D`) | Run (`F/wrap/I`) | Run (`F/wrap/R`) | Run (`F/wrap/B`) | Run (`F/wrap/A`) | Run (`F/wrap/C`) | Run (`F/wrap/T`) | Run (`F/wrap/W`) | Run (`F/wrap/M`) |
@@ -832,9 +869,9 @@ Reserve a positive guard for quantization and register visibility.
 | Peer ACK RX readiness | Peer preamble can start 192 µs after TX END. MAC turnaround must be ready by then. No foreground or ISR switch. GAP-turnaround. | IEEE §7.5.6.4.2; vendor `esp_ieee802154_dev.c:tx_init`, `isr_handle_tx_done` | Bind ACK DMA and `HW_AUTO_ACK_RX_EN` before launch |
 | Legacy sender ACK wait | Program ACK_TIMEOUT=54 symbols (864 µs). The MAC waits for peer ACK after data TX and reports RX_ACK_TIMEOUT by TX_ABORT. | IEEE §7.4.2 Table 86 and Eq. (13), §7.5.6.4.3; vendor `ieee802154_common_ll.h:ieee802154_ll_set_ack_timeout`, `esp_ieee802154_dev.c:isr_handle_tx_abort` | Treat valid ACK_RX_DONE as hardware completion inside the programmed wait |
 | Enhanced sender ACK wait | Program 282 symbols (4512 µs). Budget 400 µs from TX_DONE service through ACK SFD service, 4096 µs for the remaining longest PPDU and one symbol for completion. | IEEE §§6.3, 6.4.1, 7.2.2.3, 7.5.6.4; vendor v5.5.1 `esp_ieee802154.c:esp_ieee802154_set_ack_timeout` rounds up to symbols. The C6 turnaround capture shows the old 279-symbol wait expiring after the SFD of a good-FCS 125-byte ACK and before ACK_RX_DONE. | Support full-size enhanced ACKs. GAP-turnaround checks hardware waits and the cutoff. The host matrix also checks co-latched timeout and completion. |
-| CSMA backoff and CCA | Slot 20 symbols = 320 µs. BE=3 through 5, delay 0–9920 µs. Backoffs 0–5, retries 0–7. CCA programs 8 symbols = 128 µs, using vendor CCA_DETECTION_TIME. Qualify standalone process occupancy separately. | IEEE §§6.9.9, 7.4.1–7.4.2, 7.5.1.4; vendor `esp_ieee802154_dev.c:ieee802154_transmit_internal`, `ieee802154_cca` | TIMER0 gives slot due. Require quiet-slot `L + STOP + CCA lead < 320 µs`. Resolve owner by live status and latches at service |
+| CSMA backoff and CCA | Slot 20 symbols = 320 µs. BE=3 through 5, delay 0–9920 µs. Backoffs 0–5, retries 0–7. CCA programs 8 symbols = 128 µs, using vendor CCA_DETECTION_TIME. Qualify standalone process occupancy separately. | IEEE §§6.9.9, 7.4.1–7.4.2, 7.5.1.4; vendor `esp_ieee802154_dev.c:ieee802154_transmit_internal`, `ieee802154_cca` | TIMER0 gives slot due. Require quiet-slot `L + STOP + CCA lead < 320 µs` for a command without a CSL wait or a seal at the command. An untimed launch with either starts its CCA later, by less than two slots, which only lengthens the backoff ([ESP OpenThread](esp-openthread.md) proposal 5, "Backoff"). Resolve owner by live status and latches at service |
 | Standalone ED/CCA process occupancy | C6 `bench_cca_ed/cca_quiet` and `cca_occupied_sample` bracketed ED_PROC occupancy at 214–229 µs with 128 µs programmed. `bench_cca_ed/ed_peak` bracketed 40,082–40,097 µs with 40,000 µs programmed. Bench acceptance places the whole occupancy bracket within programmed time − 8 µs to programmed time + 112 µs, with at most 24 µs bracket width. | ESP-IDF v6.1.1 `soc/{esp32c6,esp32h2}/register/soc/ieee802154_reg.h:IEEE802154_ED_PROC` specifies the process flag. The limits qualify flag occupancy and include measurement margin. | Keep the programmed symbol counts and the conservative ED/CCA watchdog ramp allowance. Recheck occupancy with the pre-command inactive sample on C6 and H2. The standalone flag does not yet qualify the chained assessment interval. |
-| Ramp and rearm | Vendor scheduled-start leads RX 146 µs, TX 98 µs, CCA→TX 256 µs. GAP-ramp verifies readiness and retirement bounds. | Vendor `esp_ieee802154_dev.h:IEEE802154_{RX,TX,ED_TRIG_TX}_RAMPUP_TIME_US`, `esp_ieee802154_dev.c:next_operation`; IEEE §§7.4.1, 7.5.1.3, 7.5.6.3 | Require `L + retire + RX-ready` before the earliest next legal preamble including applicable IFS or data response |
+| Ramp and rearm | Vendor scheduled-start leads RX 146 µs, TX 98 µs, CCA→TX 256 µs. The TX leads reach the start of the PPDU, not the end of its SFD: measured from the command to the SFD at a receiver's latch, less the 160 µs SHR, direct TX takes about 96–100 µs and CCA→TX about 321–325 µs. A timed launch and the CSL phase use the measured constants of [ESP OpenThread](esp-openthread.md) table 5 instead. GAP-ramp verifies readiness and retirement bounds. | Vendor `esp_ieee802154_dev.h:IEEE802154_{RX,TX,ED_TRIG_TX}_RAMPUP_TIME_US`, `esp_ieee802154_dev.c:next_operation`; IEEE §§7.4.1, 7.5.1.3, 7.5.6.3 | Require `L + retire + RX-ready` before the earliest next legal preamble including applicable IFS or data response |
 | Response window | Arm TIMER0 for 100 ms at service of matching Pending ACK_RX_DONE. The delay from ACK END to arming is service latency. | [Portable timing policy](ieee802154.md#5-timing-budget), IEEE §7.5.6.3 and vendor `esp_ieee802154_timer.c:ieee802154_timer0_fire_at` | Expiry retires the window continuation. The reserved active arm keeps its data and ACK |
 | Timeout register and ED argument | ACK field u16 × 16 µs, range 16–1,048,560 µs for positive settings. ED field 24 bits in 16 µs symbols, LL argument u16. Keep duration input within 1–65535 µs and reject any converted value that exceeds a verified backend bound or leaves no terminal guard. | Vendor `soc/{esp32c6,esp32h2}/register/soc/ieee802154_reg.h:IEEE802154_{ACK_TIMEOUT,ED_SCAN_DURATION}`, `ieee802154_common_ll.h:ieee802154_ll_set_ed_duration`, v5.5.1 `esp_ieee802154.c:esp_ieee802154_set_ack_timeout` | Round waits and ED up to whole symbols before budgeting the watchdog. Standalone ED selects MAX; CCA selects the configured assessment mode and threshold. |
 | MAC compares | TIMER0/1 use relative µs and u32 thresholds. Limit positive deltas to 2³¹−1 µs. Stop and clear the old compare before programming its next role. | Vendor `esp_ieee802154_timer.c:ieee802154_timer{0,1}_fire_at` and `is_target_time_expired` | Service an already-due role in software. Both overflows reach the MAC IRQ. |
@@ -852,8 +889,8 @@ TIMER1 remains off in enabled idle and quiet
 RX. For SYSTIMER failure, see the [clock-fault rule](#clock-fault-rule).
 
 Use a 320 µs service guard `G` as a design budget (one IEEE backoff unit). GAP-watchdog verifies
-it covers worst-case status visibility and masked/IRQ service. Vendor launch offsets in the
-timing table are provisional upper bounds until GAP-ramp passes. Save one watchdog launch
+it covers worst-case status visibility and masked/IRQ service. The vendor launch leads in
+the timing table are not upper bounds: CCA→TX takes longer, and G absorbs the difference. Save one watchdog launch
 origin from SYSTIMER before issuing TX. Program remaining deltas from that origin for
 C/T using a fresh clock read. Anchor W to the first serviced TX_DONE, since the MAC
 starts its ACK wait at the end of data TX. These deadlines are only for terminal recovery.
@@ -863,8 +900,8 @@ A co-latched transition retires only the old compare role. Arm only the survivin
 | --- | --- | --- | --- |
 | Receiving frame in R/B | First SFD or current-RX status observation | 4096 µs (PHR + full PSDU after SFD) + G | Fault if no END or classified abort |
 | Our ACK in A | Accepted RX_DONE before v2 notify; legacy auto-ACK already enabled. | 192 µs + at most 4256 µs ACK airtime + G | Fault if no ACK terminal; publish reserved RX with verified flags |
-| CCA→TX in C | Before CCA_TX_START | 256 µs launch lead + 4256 µs maximum PPDU airtime + G | Fault if no valid TX_DONE or classified CCA abort within the assessment and transmission bound. A missing TX SFD cannot fault a transmission within that bound |
-| Data TX in T | Before direct TX_START or on CCA TX SFD replay | From launch: (98 µs direct or 256 µs chained lead) + PPDU airtime + G | Fault if no TX_DONE or classified abort |
+| CCA→TX in C | Before CCA_TX_START | 256 µs launch lead + 4256 µs maximum PPDU airtime + G. The measured lead is up to about 70 µs longer (table 5, "Ramp and rearm"), which leaves about 250 µs of G. With the enhanced option, an untimed launch adds a launch reserve for the seal and the CSL wait before its command ([ESP OpenThread](esp-openthread.md) table 7) | Fault if no valid TX_DONE or classified CCA abort within the assessment and transmission bound. A missing TX SFD cannot fault a transmission within that bound |
+| Data TX in T | Before direct TX_START or on CCA TX SFD replay | From launch: (98 µs direct or 256 µs chained lead) + PPDU airtime + G, plus the same launch reserve as C for an untimed launch with the enhanced option | Fault if no TX_DONE or classified abort |
 | ACK wait in W | On TX_DONE replay | From first serviced TX_DONE: MAC ACK wait + G | Issue STOP and settle its final snapshot. Verified retirement without a match earns no ACK or a retry. A candidate never extends the bound |
 | Peer watchdog during Close | Keep any observed expiry. Otherwise sample immediately before the STOP write against the original compare | MAC TIMER1 and SYSTIMER service clock | Preserve a valid co-latched ACK after the STOP, verified or not. An unverified STOP then faults with `radio_timeout`, or under C4 with the clock's fault. Sleep, Disable and Deinit suppress retry and new receive admission |
 | ED/CCA in M | Before ED_START | 146 µs + (ED duration or 128 µs CCA) + G | Fault if no ED_DONE or classified abort |
@@ -935,7 +972,7 @@ fault raises.
 | `enhanced_ack_dma_busy` | Enhanced ACK generation found its DMA slot live | `producer_revocation` |
 | `enhanced_ack_build` | Software enhanced ACK generation failed, in an image without the enhanced MAC | `producer_revocation` |
 | `own_ack_abort` | Unclassified abort while sending our ACK | `producer_revocation` |
-| `peer_slot_unavailable` | No reserved event slot for a sender-ACK result | `event_reservation` |
+| `peer_slot_unavailable` | No reserved event slot for a sender-ACK result, at admission, at an untimed launch or in a timed TX's launch stage | `event_reservation` |
 | `sender_abort` | Unclassified TX abort, RX abort during TX, or a peer abort before W | `producer_revocation` |
 | `cca_conflict` | CCA evidence contradicts the assessment owner | `producer_revocation` |
 | `peer_ack_outside_wait` | Peer ACK evidence outside W | `producer_revocation` |
@@ -985,6 +1022,11 @@ it publishes a fault that any earlier read latched. These paths all end in
 | The handoff's clock read, or a fault pending at handoff entry | `handoff_clock_fault`, through `settle_then_publish_clock_fault`, in a `.drain` settlement |
 | The TIMER1 STOP arm or a peer STOP's clock sample, in the flush that issues STOP | The handoff's final settlement |
 | An action applied by a flush in R to M | `flush`, through `publish_clock_fault`, in a `.drain` settlement |
+| With `ieee802154_enhanced`, either clock read of the timed-launch call (`now1`, `now2`) | The launch stage's next flush, in C or T with the TX live, through `publish_clock_fault`, in a `.drain` settlement |
+
+A radio deadline's service read, comparator arm or post-arm comparison ([ESP
+OpenThread](esp-openthread.md) proposal 8) follows the same split by phase: with nothing to
+settle, in I, it ends in `clock_publication`, and in R to M in `clock_in_settlement`.
 
 The record does not say where the clock latched. `latch_clock_fault` belongs to the executor.
 It runs from the executor's `clock()` and from `extend_public_clock`, which most clock reads
@@ -1053,6 +1095,8 @@ No other point drops a context. This table covers every assignment to `tx`, `dat
 | `publish_rx` | `data` | Ended RX |
 | `reject_data`, retained reject under the observation probes | `data` | Ended RX |
 | `finish_tx` | `tx`, then moves to I | Ended TX |
+| `launch_stage`, with `ieee802154_enhanced` | Nothing: it assigns `tx` from the queued request, after its handoff has dropped any `data` | None |
+| `finish_queued`, with `ieee802154_enhanced` | Nothing: a queued TX has no context | None |
 | `finish_measurement`, both branches | `measurement`, then moves to I | Ended measurement |
 | `arm_rx`, TX admission, measurement admission and the entropy arm | Nothing: they assign a context where none is live. `resume_rx` reaches `arm_rx` only without `data`, and admission requires no `tx` or `measurement`. | None |
 | `resume_rx` moving to I, after a hold with no intent or with nothing to listen for | Nothing: it runs only without `data` | None |
@@ -1069,9 +1113,30 @@ record's `arm`.
 A live part means that the reducer holds the operation, not that its start command reached
 the radio. The executor drops the rest of a launch after a failed coexistence proof or a
 clock fault, and the fault that follows, at `rearm_failed` or a clock site, finds the
-operation live. What the part says of the air comes from evidence, never from a queued
+operation live. The timed-launch call likewise leaves the TX live when a clock read fails,
+before its TIMER0 start or after it. What the part says of the air comes from evidence, never from a queued
 action: started, seen on air and attempts for TX, and SFD, owned, saved, END seen and END
 complete for RX.
+
+#### Timed operations
+
+With `ieee802154_enhanced`, timed TX and receive windows ([ESP OpenThread](esp-openthread.md)
+proposals 6 and 7) add no fault site. Each of their faults comes from a check that untimed
+work shares:
+
+| Phase | Faults | Record |
+| --- | --- | --- |
+| Q, a queued timed TX, over I, R, Rw, B or A | Any fault of the operation the MAC runs, or of the clock | The site and parts of that operation. The queued TX has started nothing and holds no `tx` context, so it has no TX part and no snapshot: `flags` names it. A TX part beside that flag is an earlier frame's, and its age says so. |
+| Launch stage | The STOP of the owner it retires, and its settlement | The handoff's sites. The TX is still queued, so `flags` names it. An owned frame that the launch stage ends has an ended RX part without bytes, since no END was seen. |
+| Launch stage, once the TX has left Q | `peer_slot_unavailable`; a failed seal whose engine stays selected, `security_engine_stuck`; `rearm_failed` in a pair image; a clock fault on `now1` or `now2` | The TX part names the TX it launches: live, or for the seal ended as `failed` |
+| Timed C and T, armed | The sites of an untimed C and T | The live TX. `terminal_watchdog` compares the deadline counted from the launch tick. |
+| Launch stopped by the skew check | The sites of the STOP it settles | An ended TX, `missed`, when the STOP is unverified |
+| Rw, an open receive window | The sites of an ordinary R and A | The RX part's origin is window |
+
+An end that is not a fault leaves no record: a tick already passed or refused on its margin,
+a launch the skew check stops whose STOP is verified, a busy CCA, a refused seal, Sleep, a
+park, a handover, and a window that ends or is cancelled. The TX teardown among them still
+writes the ended TX snapshot, with the status the TX ended with.
 
 ### Contents
 
@@ -1094,7 +1159,7 @@ optional. The foreground decodes them.
 | 84 | `rx` | 20 | RX part, below |
 | 104 | `measurement` | 8 | Measurement part, below |
 | 112 | `routed` | 2 | Routed event bits of the last settled evidence (`Bits`, packed) |
-| 114 | `flags` | 2 | In settlement, live evidence, checking retirement, retiring data held, retiring peer slot held, recovering, quarantined |
+| 114 | `flags` | 2 | In settlement, live evidence, checking retirement, retiring data held, retiring peer slot held, recovering, quarantined, timed TX queued |
 | 116 | `site` | 1 | `FaultSite` |
 | 117 | `reason` | 1 | `Radio.FaultReason` |
 | 118 | `phase` | 1 | Phase at capture, before the fault moves it to D |
@@ -1137,7 +1202,7 @@ optional. The foreground decodes them.
 | 8 | `context` | 1 | None, live or ended |
 | 9 | `channel` | 1 | The data context's channel |
 | 10 | `phase` | 1 | As for TX |
-| 11 | `origin` | 1 | Ordinary, response or backoff |
+| 11 | `origin` | 1 | Ordinary, response, backoff or window |
 | 12 | `flags` | 1 | SFD seen, owned, saved, END seen, END complete (END with finished DMA), ACK pending: the frame-pending value the driver chose for the own ACK, replaced by the one the MAC sent once a legacy ACK has finished |
 | 13 | `header_source` | 1 | None, saved frame, RX DMA after END (by the RX DMA rule), or RX DMA unproven |
 | 14 | `length` | 1 | Length of the frame bytes, or zero when unknown |
@@ -1232,7 +1297,9 @@ The next handoff, in the same park or a later dispatch, starts again from `retir
 or the active producer and issues its own STOP. A park that ends busy with a producer still
 retiring runs that handoff itself, outside its cutoff, before it returns
 ([park settlement](esp-ieee802154-coex.md#shared-reset-transaction)). The STOP part, cleared at that handoff's
-entry, therefore holds the STOP of the handoff that faults.
+entry, therefore holds the STOP of the handoff that faults. The STOP that a timed launch's
+skew check issues inside its call is not in the part: the handoff that settles that launch
+issues STOP again, and the part holds that one.
 
 The raw sample is the last *settled* one. A read that no settlement consumes, such as a
 guard read that ends in busy, is not copied. The startup read takes no raw words, so a
@@ -1360,6 +1427,7 @@ arguments, change no layout.
 | DRAM, opt-in | The record plus the opt-in storage, with alignment | Section sizes of an opt-in and an opt-out build of the same example | The opt-in decision |
 | IRAM, opt-in | The capture, the teardown snapshots and the settlement copy | Same section comparison | The opt-in decision |
 | Settlement copy and teardown snapshot, opt-in | Bound: with the rest of the own-ACK path, the work between the terminal sample and the STOP command must stay within `ack_stop_budget_us` − `ack_stop_irq_entry_budget_us` (192 µs − 64 µs). | C6 MPCCR cycle counter around settlement entry and around each teardown snapshot, in an opt-in build | `command_late` in handoff |
+| Dispatch entry, raw-word copy, settlement copy and teardown snapshots on the timed paths, opt-in with `ieee802154_enhanced` | On a C6 at 80 MHz they leave the window service and the close service less than the margin that the timed budgets ask for, so such an image offers no timed operation ([ESP OpenThread](esp-openthread.md) proposal 6, "Qualified CPU clock and build") | The timed-launch self-test's budgets, in an opt-in build | The stage, preparation, window service and close budgets of [ESP OpenThread](esp-openthread.md) table 5 |
 | Capture, once per batch | No bound | C6 MPCCR around `capture_fault` on the bench, in an opt-in build | Nothing: `record_fault` isolates and resets the radio, so no on-air deadline follows the capture |
 
 Root decl `esp_ieee802154_fault_record_cost`, set to true in an opt-in image, adds one counter
@@ -1398,8 +1466,8 @@ check of a revision, `<tip>`, against the one before it, `<base>`:
 | --- | --- | --- | --- |
 | Standalone portable 802.15.4 | Every installed image of an example marked `portable_ieee802154` in `examples/espressif/esp/build.zig`, on each target it builds for, and the HP images of `selftest_lp_ieee802154` and `selftest_lp_ieee802154_pmu` | `zig build test-standalone-154-identity -Dstandalone_identity_base=<base>` in `examples/espressif/esp` | The ELF's loadable segments match: addresses, sizes, flags, alignment and bytes. The flash image matches except the embedded ELF SHA-256 and the checksum and footer digest derived from it, which the script first verifies against each side's ELF. |
 | Legacy 802.15.4 | Every installed image of an example marked `legacy_ieee802154` | The same step | As above |
-| Enhanced and entropy portable | No installed example. The `test-portable-step2` probes `portable-c6-enhanced-probe`, `portable-h2-enhanced-probe` and `portable-h2-entropy-probe` | The same step, as ELF-only images (below) | The ELF's loadable segments match |
-| Coexistence without the bench root decl | No installed example. The `test-coex-ieee802154` link probes `coex-wifi-rtos-slot28`, `coex-ble-unobserved` and `coex-triple-unobserved` | The same step, as ELF-only images (below) | The ELF's loadable segments match |
+| Enhanced and entropy portable | The installed examples among them, the timed-launch self-tests, are in the first row. The `test-portable-step2` probes `portable-c6-enhanced-probe`, `portable-h2-enhanced-probe` and `portable-h2-entropy-probe` | The same step, as ELF-only images (below) | The ELF's loadable segments match |
+| Coexistence without the bench root decl | The `test-coex-ieee802154` link probes `coex-wifi-rtos-slot28`, `coex-ble-unobserved`, `coex-triple-unobserved`, `coex-wifi-enhanced` and `coex-ble-enhanced`. They stand for the class: its installed examples, `selftest_ieee802154_timed_measure_ble` and `selftest_ieee802154_timed_measure_wifi`, have no check of their own | The same step, as ELF-only images (below) | The ELF's loadable segments match |
 | Coexistence with the bench root decl | Every installed `selftest_coex_*_ieee802154` and `bench_coex_*` image | None: the bench root decl opts them in, so a change to the record changes them. Their evidence is a ReleaseSmall build of each, the section-size comparison the table above names, and the host tests. | Not applicable |
 | Zigbee radio examples | Every installed `zigbee_coordinator` and `zigbee_end_device` image, and the `zigbee_api_selftest_coordinator` and `zigbee_api_selftest_sleepy` images | None: they declare the root decl, so a change to the record changes them. Their evidence is a ReleaseSmall build of each and the examples' host test of the poll hand-off. | Not applicable |
 | Every other image | Every image of `examples/nordic/nrf5x` and `examples/espressif/esp` outside the rows above, the ESP Wi-Fi, BLE and Wi-Fi with BLE images among them, which import `ieee802154_coex.zig` through `hal/radio.zig` | `IMAGE_COMPARE_RADIO=1 scripts/image_compare.sh <base> <tip>`. It also compares the classes above by whole flash image, so the run exits non-zero when one of those differs. Each image of this class must read `MATCH`. | The stripped ELF and every flash image match whole |
@@ -1435,7 +1503,7 @@ record, not a type-erased adapter.
 | Consumer | Uses | With the record |
 | --- | --- | --- |
 | Zigbee adapter, `modules/zigbee/src/radio.zig` | Polls `.fault`, adds the count and logs a `Zigbee radio fault kind=… count=…` line when a kind's count changes, recovers by Enable; `fault_pending` in its staging and readiness checks | The adapter holds only the type-erased `Radio`. The ESP Zigbee examples (`zigbee_node_example.zig`) and API self-tests (`zigbee_api_selftest_board.zig`), which own the concrete radio, opt in and, through `zigbee_fault_log.zig`, hand the adapter an interface whose `poll` takes the record after it dequeues a `.fault` and before it returns it. Poll has closed the batch by then, and the adapter enables only after poll returns. They log the decoded record, as `Zigbee radio fault_record lost=… <record>` or `held=none lost=…`, just before the adapter's fault line. Every other entry of the interface is the driver's own. |
-| OpenThread adapter, `modules/openthread/src/radio.zig` | Polls `.fault`, adds the count, recovers by Enable; `fault_pending` in staged TX refusal | The adapter holds only the type-erased `Radio`. An opt-in Thread application, which owns the concrete radio, takes the record after the adapter's fault count rises, which is after the adapter's Enable, and logs it decoded, as the Zigbee examples do. A batch that opens before the take counts as lost and leaves the earlier record, so the first cause still arrives. |
+| OpenThread adapter, `modules/openthread/src/radio.zig` | Polls `.fault`, adds the count, recovers by Enable; `fault_pending` in staged TX refusal | The adapter holds only the type-erased `Radio`. An opt-in Thread application, which owns the concrete radio, takes the record after the adapter's fault count rises, which is after the adapter's Enable, and logs it decoded, as the Zigbee examples do. A batch that opens before the take counts as lost and leaves the earlier record, so the first cause still arrives. An ESP image with the record offers no timed operation, and the adapter's `init` refuses such a radio, so an ESP Thread application runs without the record. |
 | `drivers/src/ieee802154/Sniffer.zig` | Counts faults | Does not read the record |
 | Base blocking wrappers | `fault_pending`, poll with `.preserve_fault` | Do not read the record. A fault after their caller's Enable opens a new batch, as above. |
 | C6 coexistence bench (`coex_ieee802154.zig`) | `coex_diagnostics`, as under Hand-off | Prints the decoded record with the lost count and the abort delta. `fault_abort` belongs to the run's first settlement fault, so the line prints the delta only when the record holds a settlement fault (`in_settlement`), through `Record.settlement_abort_delta`; a first fault raised outside settlement prints none. |
@@ -1477,6 +1545,10 @@ The site, batch and trace tests are in `portable_fault_record_tests.zig` and the
 | The bench's `timeout` and `stop_timeout` follow the Hand-off table | `the bench's timeout and STOP lines come from the record` |
 | Each measured span has its own counter | `the cost counters measure each span of the cost table` |
 | The abort delta appears only beside a settlement fault, and unknown codes print as such | `abort delta only beside a settlement fault`, `format decodes codes and marks unknown ones` |
+| A fault while a timed TX is queued marks it and claims no TX context for it | `a fault in Q marks the queued TX and claims no TX context for it`, `a clock fault in Q is published with the queued TX marked`, `launch stage: an unverified STOP of the RX owner keeps the TX queued` |
+| A fault of the launch stage, of an armed timed C or T and of a stopped launch names its site and the TX | The `launch stage: …` tests, `terminal_watchdog of a timed C and T compares the deadline counted from the tick`, `a fault in a timed TX's settlement names its site as in an untimed TX`, `an unverified STOP of a skew-stopped launch keeps the TX that ended missed` |
+| A receive window's arm names itself | `a receive window's arm and its call name themselves` |
+| A timed operation that ends or is refused without a fault leaves no record | `a timed operation that ends or is refused without a fault leaves no record`, and `Scenario.compare_record` after every step of the timed matrix |
 | The Zigbee images take the record before poll hands `.fault` over | `a polled fault runs the report before poll returns it, and nothing else changes` in `zigbee_fault_log.zig`, run by the examples' tests |
 
 ### Prior art
@@ -1666,8 +1738,9 @@ Compute outcomes with a ledger of operation, attempt, frame, result and lease id
    ledger. A refusal allocates nothing. Owned exchanges keep their arm pin across
    setter publication. Quiet setters require verified retirement and replacement setup
    before committing. In I, explicit idle-policy true attempts startup even if already
-   committed. Check credit, lease, startup and rollback on failure. With true already
-   committed and RX armed, expect success without a new generation, STOP or RX_START.
+   committed. Check credit, lease, startup and rollback on failure. With idle RX
+   already requested, expect success without a new generation, STOP or RX_START; the ledger
+   tracks that request apart from the armed RX.
    Evaluate observations and blocking wrappers from the model clock, FIFO and fault.
 2. **RX and ACK.** The reserved arm binds the request at launch. SFD records metadata. Valid END
    establishes ownership. A STOP that cuts a reception before END yields no RX result
@@ -1766,8 +1839,12 @@ reuse each fail comparison.
   typed Aborted, void completion and the sticky fault on quiet handoff failure.
 - `interleave/immediate_arm_fault_aborts_receive_and_idle_policy` checks explicit true in
   enabled idle with both initial policy values and with startup failure. Require the
-  old generation and sticky fault on failure. Repeat true with RX already armed
-  and require no generation change, STOP or rearm.
+  old generation and sticky fault on failure. Repeat true with idle RX already
+  requested and require no generation change, STOP or rearm.
+- `an explicit idle RX request takes effect in every phase while the policy is already true`
+  requests idle RX after Enable and after Sleep, in I and during each operation, with B both
+  quiet and owning a frame. Require idle RX after the operation, and I without the request
+  unless the operation is a TX, whose admission requests it.
 - `a TX after Sleep restores the idle RX policy at every completion` ends a TX after Sleep as
   sent, acknowledged with and without Pending, unacknowledged and refused by CCA. With the
   policy true, require RX, no response window and an own ACK for the next request. With it
@@ -1824,7 +1901,7 @@ with a peer and independent air observation for these hardware gates:
 | `bench_close` (GAP-close) | Sweep RX acquisition, END and own ACK around the guard and effective STOP. Sweep TX SFD, TX_DONE, peer ACK and standalone ED/CCA completion through the status wait, snapshot and clear. Exercise both an earned terminal and cancellation per producer where STOP is needed. Record snapshot coincidences and stale latches when observed. The host matrix injects latches between the final snapshot and clear. Exercise filter and full-queue cases. | Verify the quiet RX bound, ACK drain, and STOP-to-quiescence readback. All earned latches are visible at the single post-quiescence snapshot, including valid END and its ACK flags. Check consumed-only clear, stale retirement before rearm, and fresh successor evidence after the final clear. No cross-arm DMA or canceled owed ACK. Observe the full ACK-eligibility matrix on air, including no ACK without storage, for wrong address/CRC, malformed or reserved-version requests, destinationless frames or promiscuous RX. An otherwise eligible request to a broadcast PAN and local unicast address earns ACK. |
 | `bench_turnaround` (GAP-turnaround) | Air turnaround, RX_DONE-to-Pending and v2-notify margin, peer RX readiness, and MAC ACK cutoff | Report actual spacing against the 192 µs nominal turnaround. The C6 bench allows one symbol of guard at zero injected delay and locates the delay at which air timing exceeds that limit. The hardware receives the longest valid v2 ACK and expires missing ACKs at the normal 54- and 282-symbol waits. Shorter test-only waits bracket when the peer ACK completes. Any sampled tie must preserve one definitive result. |
 | `bench_ramp` (GAP-ramp) | TX ramp, rearm after data/ACK at observed spacing, ED retirement and first valid RSSI | Verify TX ramp and command-before-preamble for independently captured receive pairs. RSSI eligibility stays false before its settle threshold. Report minimum-spacing qualification for each pair type. |
-| `bench_cca_ed` (GAP-cca-ed) | Standalone occupancy, chained register programming, CCA trigger and outcome, and ED duration | Both paths program 128 µs. The quiet-slot handoff to the chained command fits 320 µs. Verify raw chain terminals and correlate transmissions, including corrupt frames, with the observer. Channel access failure requires a complete count of busy hardware assessments and recorded software busy slots. ED covers the requested interval. Absolute peak and duty-weighted mean qualification require a same-window level reference. |
+| `bench_cca_ed` (GAP-cca-ed) | Standalone occupancy, chained register programming, CCA trigger and outcome, and ED duration | Both paths program 128 µs. The quiet-slot handoff to the chained command, without a CSL wait or a seal at the command, fits 320 µs. Verify raw chain terminals and correlate transmissions, including corrupt frames, with the observer. Channel access failure requires a complete count of busy hardware assessments and recorded software busy slots. ED covers the requested interval. Absolute peak and duty-weighted mean qualification require a same-window level reference. |
 | `bench_watchdog` (GAP-watchdog) | Suppress each MAC terminal with TIMER1 and SYSTIMER running. Sweep terminal visibility across the compare and check STOP/reset isolation. | Settle valid co-latched results. Otherwise take the fault path at the stated bound plus at most G dispatch latency. Verify the 10 ms STOP/reset bounds and quarantine without reuse when verification fails. |
 | `bench_sfd_service_latency` | Compare reported RX and TX SFD with on-air end of SFD while varying mask length and IRQ load | Use the measured latch-to-service interval and clock guard to qualify the post-ACK ISR entry allowance. Report stress when the fixture alone exceeds the allowance. |
 
@@ -2075,9 +2152,8 @@ owned RX and ACK settlement, and the RX abort latch. See
 - **GAP-ramp:** Find an RX-ready hardware transition after ED and after data/ACK rearm that proves readiness before the next preamble. Reception and RSSI policy alone do not establish that instant.
 - **GAP-cca-ed:** Establish register units and CCA/ED observation and scaling with `bench_cca_ed`.
 - **GAP-watchdog:** Verify the terminal service guard, STOP/reset bounds and isolation with `bench_watchdog`.
-- Resolve absolute SFD-to-service error at microsecond resolution. Two-way airtime causality bounds include unmeasured ESP launch and RX service latency.
+- Resolve absolute SFD-to-service error at microsecond resolution. The driver's timestamp less a bracket of the same SFD latch gives the latch-to-service part ([ESP OpenThread](esp-openthread.md) GAP-csl); the latch's own delay from the antenna stays inside the declared uncertainty. Two-way airtime causality bounds include unmeasured ESP launch and RX service latency.
 - Find an H2 bad-CRC injection mechanism. The v6.1.1 H2 MAC header lacks the C6 SVD test control field.
-- Define enhanced-ACK and TX-security interface contracts, migrate the security self-test, and delete the legacy driver.
-- Define timed TX/RX with the MAC timer and ETM launch routes.
+- Migrate the security self-test and delete the legacy driver.
 - Repeat the hardware gates on H2 after separate chip bring-up.
 - Determine whether the HAL should bound a stalled SYSTIMER `Unit.read` waiting for VALUE_VALID.
