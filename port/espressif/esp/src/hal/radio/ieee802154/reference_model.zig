@@ -1640,6 +1640,7 @@ pub const Model = struct {
                 if (header.kind == 2 and header.version < 2 and
                     (request.bytes.len != 3 or request.bytes[0] & 0xef != 2 or request.bytes[1] != 0)) return error.InvalidFrame;
                 try self.admit(.tx, 2 + request.max_frame_retries);
+                self.idle_started = self.settings.idle;
                 self.retire_window(false);
                 self.sender = .{
                     .request = request,

@@ -322,7 +322,15 @@ and bound the commitment through the inactive process readback. If an
 eligible RX END arrives after the preliminary guard, the final guard
 defers STOP, settles the legacy or enhanced ACK on its original deadline,
 and retries retirement. An ACK already in A uses its own deadline before
-the guard runs. This exceeds the pinned IDF flow in
+the guard runs.
+
+The final guard protects a live RX arm only. An arm whose frame or ACK the park
+has settled has no slot for a successor, while its MAC may keep receiving and
+acknowledging. Issue its STOP at once, as an ordinary service does, under the
+[post-ACK STOP commitment](esp-ieee802154.md#5-timing-budget) where it sent an ACK.
+A successor still on air then goes unacknowledged and its sender retries.
+
+This exceeds the pinned IDF flow in
 `esp_ieee802154_dev.c:stop_rx` and `stop_tx_ack`, which issues STOP without
 waiting for an owed ACK. The pinned controller hook in
 `bt.c:esp_reset_modem` also pulses shared BTBB without checking ZB RX.
@@ -330,7 +338,14 @@ STOP can terminate an enhanced ACK waiting for
 Notify. Do not use STOP to discover whether an ACK was owed.
 
 Bound the number of guard retries under the original park deadline. On
-exhaustion, return retryable `Busy` before any shared write. The bench
+exhaustion, return retryable `Busy` before any shared write. A Busy park
+leaves the radio in service. Its settlement can consume the last event of a
+producer whose STOP the park cutoff then prevents, or of a peer ACK wait whose
+watchdog expired. No later event retires that producer. Before returning
+`Busy`, the park therefore issues its STOP, bounded by the synchronous STOP
+budget instead of the park cutoff, and settles it as an ordinary service does:
+a retry or backoff continues and RX rearms. It also arms TIMER0 for a response
+window it recorded, at the window's original cutoff. The bench
 forces RX END between the preliminary and final guard and scores it
 separately from an ACK already in phase A. Both the local ACK flag and
 the peer's matching ACK result must pass.
@@ -340,7 +355,8 @@ single snapshot advances C/T through TX_DONE into W. At the same SYSTIMER
 service sample where ordinary settlement would open a Pending response window,
 record its channel and absolute cutoff using the base response duration and
 eligibility checks. Park records this logical window even in the final STOP
-snapshot. It neither arms RX nor programs TIMER0 for the window. Reject
+snapshot. It neither arms RX nor programs TIMER0 for the window unless it
+returns `Busy`. Reject
 ambiguous or grant-lost ACK evidence under the base rules. W without a match
 ends with no_ack and no retry. C/T preserves earned starts and completion,
 and otherwise uses the base interruption terminal or classified loss. Cancel
@@ -989,7 +1005,7 @@ image under competing load before admitting it.
 | Listening RX break | Service the reason 7 interrupt, hold RX for `rx_hold_us` (1 ms) on the terminal compare, then restart eligible RX at LOW | C6 `RX_ABORT_INTR_CTRL`, portable RX grant-loss behavior and the bounds in [RX break hold timing budget](#hold-timing-budget) | Preserve RX progress when the grant returns. The hold limits break service to one interrupt per hold while Wi-Fi or BLE keeps the RF |
 | Grant-lost RX, ACK or TX close | Require base process-status retirement and post-ACK STOP bound | Base STOP settlement and Terminal watchdog rows, IDF LL abort enums | Resolve classified abort before watchdog. Keep original DMA pin and fault if retirement cannot be proved |
 | RX/TX/ACK bounds, chained CCA, ED and ramp | Requalify base Immediate ACK and Pending, Peer ACK RX readiness, both sender ACK waits, CSMA and CCA, standalone occupancy, Ramp and rearm and every terminal watchdog row on each coexistence set | Base table 5, IEEE clauses cited there | Include PTI and ISR latency in launch, settle, rearm and retirement qualification |
-| Live park settlement | At most 14,768 µs from entry to verified isolation. Drain any owed ACK under its original watchdog (up to 4,768 µs). STOP has up to 10 ms from its own start, subject to the existing quiet commitment bound and the settlement ceiling | Base ACK watchdog and Synchronous STOP rows | Preserve earned evidence and refuse or fault per the original air and STOP deadlines |
+| Live park settlement | At most 14,768 µs from entry to verified isolation. Drain any owed ACK under its original watchdog (up to 4,768 µs). STOP has up to 10 ms from its own start, subject to the existing quiet commitment bound and the settlement ceiling. A park that ends `Busy` with a producer still retiring adds that producer's own STOP budget | Base ACK watchdog and Synchronous STOP rows | Preserve earned evidence and refuse or fault per the original air and STOP deadlines |
 | Parked reset, restore and eligible RX rearm | A 10 ms SYSTIMER budget starts after verified live settlement. A cold reset starts it at the reset window and rebinds it after cold setup. An incumbent BLE restart with a live parked MAC in a Wi-Fi + BLE image uses the configured `ParkBudget.triple_restart` policy. A separate backstop, `park_backstop_us`, starts at the same instant | The budget is port policy: record measured intervals and the characterization used to select the restart policy in the bench evidence. No C6 TRM section, IDF source or pinned blob ABI cited here imposes a deadline between the BTBB pulse and its restore. The backstop's bounds are in [Parked reset cutoff overrun](#parked-reset-cutoff-overrun) | The budget is a qualification limit shared across all reset edges, vendor operations, restore readbacks, MAC rearm and BLE publication, in wall time including higher-priority service and blocking waits. A sample past it, before or after the pulse, records the lateness and the transaction continues. The bench fails qualification on any recorded lateness. Locks, waits, drains and joins on the lifecycle task are bounded by the backstop, and a sample or wait past it panics with the step named. The shared-reset bench checks the SYSTIMER sample accepted by the HAL before releasing deferred notification |
 | Public temperature HAL hold of the PHY mutex | Configuration (register writes and one analog I²C range write) or one register read. The 10 ms TSENS settle wait runs with the mutex released and the CPU yielded to the scheduler | C6 TRM v1.2 §39.3.3 settle after XPD_WAIT, `temperature/esp32_c6.zig:settle_us`, `temperature/settle_gate.zig` | The shared timer worker runs above every application task and takes the PHY mutex for each tracking pass (`osi.zig:phy.track`), so a reader holding it across the settle would block every radio timer queued behind that pass. The settle sleeps through the scheduler as the canonical task-context wait. IDF's sensor driver takes no PHY lock across its settle (`esp_driver_tsens/src/temperature_sensor.c:temperature_sensor_enable`) |
 | Public USB Serial/JTAG detach (`reconnect`, `Disconnect.begin` through `finish`) | Up to 3 ms SOF sampling, a 10 ms detach hold and up to `bus_reset_timeout` (1 s by default) waiting for the host's bus reset. `Disconnect` and `reconnect` with holding enabled run these waits with interrupts masked. At hold size zero `reconnect` runs them at the caller's interrupt level | `usb_serial_jtag.zig:Disconnect.begin`, `reconnect`, `RadioError`; [USB Serial/JTAG logger](usb_serial_jtag_logger.md) | A masked detach stalls every radio interrupt for its whole duration, far beyond the radio masked-interval allowance ([USB Serial/JTAG logger](usb_serial_jtag_logger.md#masked-interval-budget)). Both entries return `RadioActive` while `analog.sleep_blocked()` holds, as sleep entry does. That check holds from radio initialization through the final release of the common arbiter reference. A masked detach checks under the same mask as its waits, so no radio lifecycle starts before it returns. A zero-hold `reconnect` checks once on entry and then waits at the caller's interrupt level. A radio lifecycle that another task starts during those waits is delayed as by any busy task at the caller's priority, which reaches a parked backstop only if `bus_reset_timeout` does |

@@ -536,6 +536,8 @@ fn dropped_launch(bench: *Bench, site: FaultSite, reason: Radio.FaultReason) !vo
     const injection = bench.mac.clock_injection;
     bench.mac.failed_proof = .none;
     bench.mac.clock_injection = .none;
+    // No RX between the two TX: the injections must meet the second launch.
+    bench.state.generations[0].idle = false;
     try bench.transmit(&earlier, false);
     // The launch left the header as the caller staged it.
     try expect_header(&earlier, bench.state.tx_dma[1..4].*);
@@ -1177,7 +1179,9 @@ test "fault_record/the cost counters measure each span of the cost table" {
             return b.state.fault_record_cost().span(which);
         }
     }.of;
-    // A finished TX: its settlement copies, then its teardown snapshot.
+    // A finished TX: its settlement copies, then its teardown snapshot. No
+    // idle RX follows it, whose teardown would count as well.
+    bench.state.generations[0].idle = false;
     try bench.transmit(&tx_plain, false);
     bench.service(.{ .bits = .{ .tx_end = true } });
     try t.expectEqual(@as(u32, 1), span(&bench, .snapshot_tx).count);

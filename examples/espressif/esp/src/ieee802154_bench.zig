@@ -87,6 +87,19 @@ pub fn frame(source: u16, destination: u16, seq: u8, ack: bool, payload: [2]u8) 
     };
 }
 
+/// Turn the receiver off until `listen`. Turning the idle RX policy off as
+/// well keeps it off after a TX, which `sleep` alone does not.
+pub fn silence(radio: Interface) Interface.Error!void {
+    try radio.sleep();
+    try radio.set_rx_on_when_idle(false);
+}
+
+/// Receive on `on` until `silence`, also between frames and after a TX.
+fn listen(radio: Interface, on: u8) Interface.Error!void {
+    try radio.set_rx_on_when_idle(true);
+    try radio.receive(on);
+}
+
 pub fn send(radio: Interface, bytes: []const u8, cca: bool) Interface.Error!Interface.TxDone {
     return radio.transmit_blocking(&.{
         .bytes = bytes,
@@ -511,14 +524,14 @@ fn close(suite: []const u8, radio: Interface, device: *Driver, trace_totals: *Tr
     const worst = capture.quiet_guard_worst;
     // Stop taking traffic during the guard dump so USB output cannot
     // prefill the queue before the storage interval starts.
-    try radio.sleep();
+    try silence(radio);
     while (poll_with_fault_log(radio)) |event| if (event == .fault) return error.Aborted;
     check(suite, "guard_stop", count != 0 and worst <= quiet_stop_budget_us, "max_us={d} limit_us={d} samples={d}", .{ worst, quiet_stop_budget_us, count });
     check(suite, "guard_trace", capture.lost == 0, "samples={d} dropped={d}", .{ capture.len, capture.lost });
     dump_close_stage(suite, device, "guard", trace_totals);
     // The next peer frames should fill the unpolled queue. The air observer
     // also checks the requests after this boundary have no ACK.
-    try radio.receive(channel);
+    try listen(radio, channel);
     pause_ms(630);
     const full_count = device.queued_event_count();
     var acked: usize = 0;
@@ -549,25 +562,25 @@ fn close(suite: []const u8, radio: Interface, device: *Driver, trace_totals: *Tr
         check(suite, "rx_storage_isolation", false, "foreign_frames={d}", .{foreign});
         return error.UnexpectedCloseTraffic;
     }
-    try radio.sleep();
+    try silence(radio);
     const bytes = frame(1, 3, 0x40, false, .{ 'C', 'L' });
     const tx = try send(radio, &bytes, false);
     check(suite, "successor", tx.status == .sent, "retunes={d} status={s}", .{ checked, @tagName(tx.status) });
     std.log.info("CLOSE_QUEUE queued_peer_dsns={any} end_marker_dsn={d}", .{ queued_dsns[0..queued_dsn_count], bytes[2] });
     dump_close_stage(suite, device, "rx_storage", trace_totals);
-    try radio.receive(channel);
+    try listen(radio, channel);
     const filtered = hear_matrix(radio, 'm', 0xa0);
     if (radio.state() == .disabled) {
         // Keep the promiscuous matrix: it tells whether the stop follows a probe or the filter.
         check(suite, "filter_matrix_radio_up", false, "state=disabled", .{});
         try radio.enable();
     }
-    try radio.sleep();
+    try silence(radio);
     dump_close_stage(suite, device, "filter_ack", trace_totals);
     radio.set_promiscuous(true);
-    try radio.receive(channel);
+    try listen(radio, channel);
     const promiscuous = hear_matrix(radio, 'n', 0xb0);
-    try radio.sleep();
+    try silence(radio);
     dump_close_stage(suite, device, "promiscuous_no_ack", trace_totals);
     check_matrix(suite, "filter_ack", filtered, 0xa0, 0b0000_0011);
     check_matrix(suite, "promiscuous_no_ack", promiscuous, 0xb0, 0);
@@ -722,7 +735,7 @@ fn close_trial(suite: []const u8, radio: Interface, device: *Driver, producer: C
         // sent. Let that probe pass with the receiver off, so that the next
         // trial does not receive it.
         pause_ms(250);
-        try radio.receive(channel);
+        try listen(radio, channel);
         std.log.info("CLOSE producer={s} delay_us={d} send {c} to peer now", .{
             @tagName(producer), delay, @as(u8, if (producer == .rx) 's' else if (producer == .enhanced_own_ack) 'e' else 'a'),
         });
@@ -755,7 +768,7 @@ fn close_trial(suite: []const u8, radio: Interface, device: *Driver, producer: C
             }
             hal.time.sleep_us(delay - 760);
         } else hal.time.sleep_us(delay);
-        try radio.sleep();
+        try silence(radio);
         break :blk null;
     };
 
@@ -1017,12 +1030,12 @@ fn close_received_frame(radio: Interface, device: *Driver, delay: u32) !u32 {
         while (samples.next()) |sample| {
             if (sample.point != .rx_sfd or sample.arm != device.bench().trace_arm) continue;
             hal.time.sleep_us(delay -| (radio.now_us() -| sample.us));
-            try radio.sleep();
+            try silence(radio);
             return sample.arm;
         }
         if (device.bench_bracket_sfd(true, 0, 20_000)) |bracket| {
             hal.time.sleep_us(delay);
-            try radio.sleep();
+            try silence(radio);
             return bracket.arm;
         }
     }
@@ -1090,9 +1103,9 @@ fn check_matrix(suite: []const u8, case: []const u8, local: Matrix, base: u8, ex
 fn turnaround(suite: []const u8, radio: Interface, device: *Driver) !void {
     const nonce: u32 = @truncate(radio.now_us());
     const reference_start = try exchange_air_clock(radio, device, air_start_dsn, nonce);
-    try radio.receive(channel);
+    try listen(radio, channel);
     const probes = try ack_cutoff_probes(radio, device);
-    try radio.receive(channel);
+    try listen(radio, channel);
     const bytes = frame(1, 3, 0x41, true, .{ 'T', 'A' });
     const tx = try send(radio, &bytes, false);
     const legacy_matched = matches_peer_ack(tx, bytes[2], 3);
@@ -1102,7 +1115,7 @@ fn turnaround(suite: []const u8, radio: Interface, device: *Driver) !void {
     const enhanced_tx = try send(radio, &v2, false);
     const enhanced_matched = matches_peer_ack(enhanced_tx, v2[2], 125);
     dump_trace(suite, device.bench());
-    try radio.sleep();
+    try silence(radio);
     const reference_end = try exchange_air_clock(radio, device, air_finish_dsn, nonce);
     const air = try init_air_clock(suite, reference_start, reference_end);
     try require_observer_capture(suite, nonce);
@@ -1110,7 +1123,7 @@ fn turnaround(suite: []const u8, radio: Interface, device: *Driver) !void {
     try check_ack_setup_cutoff(suite, air, "enhanced_notify", &probes[1]);
     try check_peer_ack_air(suite, "peer_rx", air, bytes[2], 3, legacy_matched, tx.timestamp_us);
     try check_peer_ack_air(suite, "full_enhanced_peer_ack", air, v2[2], 125, enhanced_matched, enhanced_tx.timestamp_us);
-    try radio.sleep();
+    try silence(radio);
     for ([_]u8{ 0x88, 0xa8 }, [_]u16{ 54, 282 }) |version, symbols| {
         var missing = frame(1, 0x99, @truncate(symbols), true, .{ 'T', 'O' });
         missing[1] = version;
@@ -1187,7 +1200,7 @@ fn ack_cutoff_probes(radio: Interface, device: *Driver) ![2][setup_delays.len]Wr
     for (&probes, 0..) |*samples, kind| {
         const point: TracePoint = if (kind == 0) .legacy_pending else .enhanced_notify;
         for (samples, setup_delays, 0..) |*sample, delay, index| {
-            try radio.sleep();
+            try silence(radio);
             reset_trace(device);
             const dsn: u8 = @intCast(0xc0 + 16 * kind + index);
             const trigger = frame(1, 3, dsn ^ 0x40, false, .{ 'W', 'P' });
@@ -1196,7 +1209,7 @@ fn ack_cutoff_probes(radio: Interface, device: *Driver) ![2][setup_delays.len]Wr
                 const cs = microzig.interrupt.enter_critical_section();
                 defer cs.leave();
                 device.bench().ack_write_delay_us = delay;
-                try radio.receive(channel);
+                try listen(radio, channel);
             }
             // Late notify may produce no air ACK. Let the MAC reach its
             // terminal, then collect the write even if recovery was needed.
@@ -1206,7 +1219,7 @@ fn ack_cutoff_probes(radio: Interface, device: *Driver) ![2][setup_delays.len]Wr
                 if (event == .fault) fault = true;
             }
             if (fault) try radio.enable();
-            try radio.sleep();
+            try silence(radio);
             device.bench().ack_write_delay_us = 0;
             const trace = device.bench().trace();
             for (trace) |entry| {
@@ -1356,7 +1369,7 @@ fn ramp(suite: []const u8, radio: Interface, device: *Driver, quiet: bool) !void
     check(suite, "idle_rssi", if (idle_rssi) |_| false else |err| err == error.InvalidState, "state={s}", .{@tagName(radio.state())});
     reset_trace(device);
     try radio.energy_scan(channel + 1, 10_000);
-    try radio.sleep();
+    try silence(radio);
     var retired_ed = false;
     while (poll_with_fault_log(radio)) |event| {
         if (event == .energy_scan_failed and event.energy_scan_failed == error.Aborted) retired_ed = true;
@@ -1367,7 +1380,7 @@ fn ramp(suite: []const u8, radio: Interface, device: *Driver, quiet: bool) !void
 
     reset_trace(device);
     device.bench().inspect_rssi = true;
-    try radio.receive(channel);
+    try listen(radio, channel);
     const early = device.bench().early_rssi orelse return error.BenchTerminalMissing;
     const deadline = early.command_lower_us + 1_000;
     const first = radio.rssi();
@@ -1411,7 +1424,7 @@ fn ramp(suite: []const u8, radio: Interface, device: *Driver, quiet: bool) !void
     };
     check(suite, "rx_readiness_trace", device.bench().lost == 0, "samples={d} dropped={d}", .{ device.bench().len, device.bench().lost });
     device.bench().inspect_rssi = false;
-    try radio.sleep();
+    try silence(radio);
     dump_trace(suite, device.bench());
     reset_trace(device);
     const bytes = frame(1, 3, 0x42, false, .{ 'R', 'P' });
@@ -1553,7 +1566,7 @@ fn cca_ed(suite: []const u8, radio: Interface, device: *Driver) !void {
     reset_trace(device);
     const quiet_dbm = try radio.energy_scan_blocking(26, 40_000, 50_000, null);
     const quiet = find_assessment(device.bench().trace(), assess_arm(device.bench().trace()));
-    try radio.sleep();
+    try silence(radio);
     dump_trace(suite, device.bench());
     const nonce: u32 = @truncate(radio.now_us());
     const air_start = try exchange_air_clock(radio, device, air_start_dsn, nonce);
@@ -1595,8 +1608,8 @@ fn cca_ed(suite: []const u8, radio: Interface, device: *Driver) !void {
     // Select the channel, then sleep. A listening arm would own each peer
     // broadcast, and the interface admits a standalone CCA behind an owned
     // frame, so the assessment would run only after the frame had ended.
-    try radio.receive(channel);
-    try radio.sleep();
+    try listen(radio, channel);
+    try silence(radio);
     try radio.set_cca_threshold(-90);
     // Sweep about ten frame periods. The step leaves room for an entire
     // assessment inside each 4-ms frame and does not divide the 18-ms peer
@@ -1610,7 +1623,7 @@ fn cca_ed(suite: []const u8, radio: Interface, device: *Driver) !void {
         const trace = device.bench().trace();
         sample.* = .{ .idle = idle, .assessment = find_assessment(trace, assess_arm(trace)) };
     }
-    try radio.sleep();
+    try silence(radio);
     var tx = frame(1, 0xffff, 0x60, false, .{ 'C', 'S' });
     var trials: [CcaBurst.chained_trials]CcaTrial = undefined;
     for (&trials, 0..) |*trial, index| {
@@ -1700,7 +1713,7 @@ fn check_occupied_cca(suite: []const u8, samples: []const OccupiedCca, air: AirC
 }
 
 fn wait_for_ed_phase(radio: Interface) !struct { sfd: u64, dbm: i8 } {
-    try radio.receive(channel);
+    try listen(radio, channel);
     const earliest = radio.now_us();
     const deadline = earliest + 50_000;
     while (radio.now_us() < deadline) {
@@ -1964,6 +1977,7 @@ fn watchdog(suite: []const u8, radio: Interface, device: *Driver) !void {
         try compare_sample(suite, radio, device, producer, true);
         try compare_sample(suite, radio, device, producer, false);
     }
+    try silence(radio);
 
     reset_trace(device);
     device.bench().suppress.tx_end = true;
@@ -2010,6 +2024,7 @@ fn watchdog(suite: []const u8, radio: Interface, device: *Driver) !void {
 
     try watch_rx(suite, radio, device, false);
     try watch_rx(suite, radio, device, true);
+    try silence(radio);
 
     reset_trace(device);
     device.bench().suppress = .{ .tx_end = true };
@@ -2030,6 +2045,8 @@ fn watchdog(suite: []const u8, radio: Interface, device: *Driver) !void {
         device.bench().suppress = .{};
         device.bench().force_stop_timeout = true;
         device.bench().force_reset_unverified = quarantine;
+        // The policy is off, so this is the only RX start, and Disable must
+        // stop it.
         try radio.receive(channel + 1);
         const disabled = radio.disable();
         const pending = radio.fault_pending();
@@ -2054,7 +2071,7 @@ fn watchdog(suite: []const u8, radio: Interface, device: *Driver) !void {
 const CompareProducer = enum { tx, ed, cca, peer, rx, own_ack };
 
 fn compare_sample(suite: []const u8, radio: Interface, device: *Driver, producer: CompareProducer, timer_first: bool) !void {
-    try radio.sleep();
+    try silence(radio);
     reset_trace(device);
     const waiting_rx = producer == .rx or producer == .own_ack;
     device.bench().compare_trial = .{
@@ -2082,7 +2099,7 @@ fn compare_sample(suite: []const u8, radio: Interface, device: *Driver, producer
         .ed => try radio.energy_scan(channel, 128),
         .cca => try radio.cca(),
         .rx, .own_ack => {
-            try radio.receive(channel);
+            try listen(radio, channel);
             std.log.info("COMPARE send {c} to peer now", .{@as(u8, if (producer == .rx) 's' else 'a')});
         },
     }
@@ -2161,7 +2178,7 @@ fn verify_watchdog(suite: []const u8, radio: Interface, device: *Driver, case: [
 fn watch_rx(suite: []const u8, radio: Interface, device: *Driver, ack: bool) !void {
     reset_trace(device);
     device.bench().suppress = if (ack) .{ .our_ack = true } else .{ .rx_end = true };
-    try radio.receive(channel);
+    try listen(radio, channel);
     const command: u8 = if (ack) 'a' else 's';
     std.log.info("WATCHDOG send {c} to the peer now", .{command});
     // Observations do not settle the reducer. Foreground polling at the
@@ -2188,7 +2205,7 @@ fn exchange_air_clock_impl(radio: Interface, device: *Driver, dsn: u8, nonce: u3
     const diagnose = capture.diagnose;
     capture.diagnose = !is_h2;
     defer capture.diagnose = diagnose;
-    if (!keep_rx) try radio.sleep();
+    if (!keep_rx) try silence(radio);
     var request: [15]u8 = undefined;
     request[0..11].* = frame(1, 0xffff, dsn, false, .{ 'A', 'S' });
     std.mem.writeInt(u32, request[11..15], nonce, .little);
@@ -2210,7 +2227,7 @@ fn exchange_air_clock_impl(radio: Interface, device: *Driver, dsn: u8, nonce: u3
         } else return error.AirReferenceRange;
         break :blk .{ before.us, after - before.us };
     };
-    if (!keep_rx) try radio.receive(channel);
+    if (!keep_rx) try listen(radio, channel);
     miss.rx_armed_us = radio.now_us() - tx_returned;
     miss.state_after_arm = radio.state();
     // Stay in RX for the complete burst so the observer is listening again
@@ -2264,7 +2281,7 @@ fn exchange_air_clock_impl(radio: Interface, device: *Driver, dsn: u8, nonce: u3
         }
     }
     if (best) |reference| {
-        if (!keep_rx) try radio.sleep();
+        if (!keep_rx) try silence(radio);
         while (poll_with_fault_log(radio)) |pending| if (pending == .fault) return error.HardwareFault;
         std.log.info("AIR_REFERENCE dsn={d} nonce={d} esp_before_tx={d} nrf_rx_sfd={d} nrf_tx_sfd={d} esp_rx_service={d} copy={d} tx_command_span_us={d}", .{
             dsn, nonce, local_before_tx, reference.nrf_rx, reference.nrf_tx, reference.local_rx_service, best_copy, tx_command_span_us,
@@ -2915,7 +2932,7 @@ fn sample_rx_sfd(radio: Interface, device: *Driver, width: u32, load: bool) !Sfd
             .same_arm = true,
             .acked = rx.ack_sent,
         };
-        try radio.sleep();
+        try silence(radio);
         return sample;
     }
     std.log.info("SELFTEST bench_sfd_service_latency sfd_service UNQUALIFIED dir=rx hold_us={d} load={} retries=4", .{ width, load });
@@ -2940,7 +2957,7 @@ fn recover_sfd_rx(radio: Interface, device: *Driver, width: u32, load: bool) !bo
         return false;
     };
     std.log.info("SFD_RX_RETRY arm={d} reason={d} hold_us={d} load={}", .{ initial_arm, reason, width, load });
-    try radio.sleep();
+    try silence(radio);
     while (poll_with_fault_log(radio)) |event| if (event == .fault) return error.HardwareFault;
     return true;
 }
@@ -2975,7 +2992,7 @@ fn arm_and_bracket(radio: Interface, device: *Driver, tx: ?*const Interface.TxRe
     // No earlier delivered frame may be mistaken for this arm's latch.
     if (device.queued_event_count() != 0) return error.UnexpectedBenchEvent;
     const mask_start = radio.now_us();
-    if (tx) |request| try radio.transmit(request) else try radio.receive(channel);
+    if (tx) |request| try radio.transmit(request) else try listen(radio, channel);
     // A null bracket can also mean a clock fault or an RX abort.
     var sample = device.bench_bracket_sfd(tx == null, width, timeout) orelse return error.BenchTerminalMissing;
     if (sample.lower_us == sample.mask_start_us) sample.lower_us = mask_start;

@@ -383,6 +383,8 @@ pub const VTable = struct {
     set_deliver_bad_fcs: ?*const fn (*anyopaque, bool) Error!void = null,
     /// With idle RX disabled, a pending ACK to a Data Request can open a
     /// bounded response window on the TX channel before the radio sleeps.
+    /// `sleep` only suspends enabled idle RX. The end of a TX resumes it, as
+    /// do `receive` and enabling it again.
     set_rx_on_when_idle: ?*const fn (*anyopaque, bool) Error!void = null,
     set_tx_power: *const fn (*anyopaque, dbm: i8) Error!void,
     get_tx_power: *const fn (*anyopaque) i8,
