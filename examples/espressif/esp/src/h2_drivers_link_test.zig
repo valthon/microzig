@@ -1,4 +1,4 @@
-//! Links the H2's portable driver adapters without running them.
+//! Links the H2's portable driver adapters and restart without running them.
 
 const std = @import("std");
 const microzig = @import("microzig");
@@ -15,6 +15,7 @@ pub fn main() void {
     std.mem.doNotOptimizeAway(drivers.clock_device().get_time_since_boot());
     std.mem.doNotOptimizeAway(&link_devices);
     std.mem.doNotOptimizeAway(&link_flash);
+    hal.system.restart();
 }
 
 fn link_devices(

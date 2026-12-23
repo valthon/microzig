@@ -724,7 +724,12 @@ The H2 is unaffected by the startup gating in #157. Its MicroZig startup
 leaves the modem clock and reset state alone, and the ESP-IDF v6.1.1 H2
 bootloader enables the analog I²C master before using it. The H2 IDF restart
 path pulses `PCR_MODEM_CONF` without the C6 modem syscon and lpcon reset
-sequence. The H2 flash driver uses the ROM software system reset.
+sequence.
+
+On an ESP32-H2, `hal.system.restart()` masks interrupts and calls the ROM's
+`esp_rom_software_reset_system()`, which ESP-IDF v6.1.1 uses in
+`bootloader_reset()` and the H2 flash driver uses for recovery. It arms no
+watchdog.
 
 Build `-Doptimize=ReleaseSmall -Dexample=selftest_restart` in
 `examples/espressif/esp`. Flash `esp32_c6_selftest_restart` with the ESP-IDF
