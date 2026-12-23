@@ -21,7 +21,7 @@ pub const clocks = switch (compatibility.chip) {
     else => @import("hal/clocks.zig"),
 };
 pub const compatibility = @import("hal/compatibility.zig");
-pub const drivers = unported("drivers", @import("hal/drivers.zig"));
+pub const drivers = if (is_s31) @import("hal/drivers.zig") else unported("drivers", @import("hal/drivers.zig"));
 pub const efuse = switch (compatibility.chip) {
     .esp32_s31 => @import("hal/efuse_s31.zig"),
     .esp32_p4 => @import("hal/efuse_p4.zig"),
@@ -37,7 +37,7 @@ pub const dedicated_gpio = if (compatibility.has_clic) clic_unported("dedicated_
 pub const gdma = if (compatibility.chip == .esp32_s31) @import("hal/gdma/esp32_s31.zig") else if (compatibility.has_clic) clic_unported("gdma") else @import("hal/gdma.zig");
 pub const gpio = @import("hal/gpio.zig");
 pub const i2s = if (compatibility.has_clic) clic_unported("i2s") else @import("hal/i2s.zig");
-pub const i2c = if (compatibility.has_clic) clic_unported("i2c") else @import("hal/i2c.zig");
+pub const i2c = if (compatibility.chip == .esp32_s31) @import("hal/i2c/esp32_s31.zig") else if (compatibility.has_clic) clic_unported("i2c") else @import("hal/i2c.zig");
 pub const ledc = switch (compatibility.chip) {
     .esp32_c3 => @import("hal/ledc.zig"),
     .esp32_c6, .esp32_h2 => @import("hal/ledc/esp32_c6.zig"),
@@ -61,7 +61,7 @@ pub const rng = if (is_p4) clic_unported("rng") else if (is_s31) struct {
 pub const rmt = if (compatibility.chip == .esp32_s31) @import("hal/rmt/esp32_s31.zig") else if (compatibility.has_clic) clic_unported("rmt") else @import("hal/rmt.zig");
 pub const rom = if (compatibility.has_clic) clic_unported("rom") else @import("hal/rom.zig");
 pub const rtos = if (compatibility.chip == .esp32_p4) clic_unported("rtos") else @import("hal/rtos.zig");
-pub const spi = if (compatibility.has_clic) clic_unported("spi") else @import("hal/spi.zig");
+pub const spi = if (compatibility.chip == .esp32_s31) @import("hal/spi/esp32_s31.zig") else if (compatibility.has_clic) clic_unported("spi") else @import("hal/spi.zig");
 pub const system = switch (compatibility.chip) {
     .esp32_p4 => @import("hal/system/esp32_p4.zig"),
     .esp32_s31 => @import("hal/system/esp32_s31.zig"),
