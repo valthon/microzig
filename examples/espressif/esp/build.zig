@@ -278,6 +278,14 @@ pub fn build(b: *std.Build) void {
     });
     h2_blobs_probe.exe.getEmittedBin().addStepDependencies(test_step);
 
+    const h2_drivers_probe = mb.add_firmware(.{
+        .name = "h2-drivers-link-test",
+        .target = mb.ports.esp.chips.esp32_h2,
+        .optimize = .ReleaseSmall,
+        .root_source_file = b.path("src/h2_drivers_link_test.zig"),
+    });
+    h2_drivers_probe.exe.getEmittedBin().addStepDependencies(test_step);
+
     const p4_negative_sources = b.addWriteFiles();
     for ([_][]const u8{ "i2c", "radio", "rtos", "timer", "spi" }) |api| {
         const unsupported = mb.add_firmware(.{

@@ -21,7 +21,7 @@ pub const clocks = switch (compatibility.chip) {
     else => @import("hal/clocks.zig"),
 };
 pub const compatibility = @import("hal/compatibility.zig");
-pub const drivers = if (is_s31) @import("hal/drivers.zig") else unported("drivers", @import("hal/drivers.zig"));
+pub const drivers = if (is_p4) clic_unported("drivers") else @import("hal/drivers.zig");
 pub const efuse = switch (compatibility.chip) {
     .esp32_s31 => @import("hal/efuse_s31.zig"),
     .esp32_p4 => @import("hal/efuse_p4.zig"),

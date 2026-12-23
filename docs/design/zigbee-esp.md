@@ -175,8 +175,7 @@ Before radio initialization, the XIAO examples power the RF switch and select th
 
 `zigbee_board_setup` follows esp-openthread.md proposals 9–11. This checkout has the ESP HAL
 pieces from those proposals. The example adapts `hal.time.get_time_since_boot` and
-`hal.flash.DataRegion` to `ClockDevice` and the dataset store in common code, since the H2 HAL
-does not expose the `hal.drivers` facade. It supplies `hal.efuse.read_eui64` reversed to Zigbee's
+`hal.flash.DataRegion` to `ClockDevice` and the dataset store in common code. It supplies `hal.efuse.read_eui64` reversed to Zigbee's
 least-significant-octet-first order, the portable driver's `entropy_fill` with `rng_sar_entropy`,
 and one block of AES-128 ECB encryption via `hal.aes.crypt`. The board supplies one heap allocator
 to both the radio and node (decision 4). A fatal error names the reason on USB Serial/JTAG and

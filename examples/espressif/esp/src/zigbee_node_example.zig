@@ -193,7 +193,7 @@ fn fatal(reason: zigbee.FatalReason, faults: zigbee.FaultKinds) noreturn {
     std.debug.panic("Zigbee fatal: {s} {f}", .{ @tagName(reason), faults });
 }
 
-// The H2 has the SYSTIMER and flash HALs without the hal.drivers facade.
+// The same clock as hal.drivers.clock_device().
 const clock_vtable: ClockDevice.VTable = .{ .get_time_since_boot = clock_now };
 
 fn clock_now(_: *anyopaque) microzig.drivers.time.Absolute {
