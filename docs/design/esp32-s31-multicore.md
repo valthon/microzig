@@ -531,7 +531,7 @@ than promising a concurrent read contract. PMU/regulator and MSPI/cache/MMU
 configuration are reached through guarded clocks and PSRAM entries. Protection
 CSRs are CPU-local startup facilities, not public shared HAL configuration.
 The unported S31 HAL modules listed in `hal.zig` fail at compile time and expose
-no callable S31 entries (including flash, cache, radio, ADC and general timers).
+no callable S31 entries (including flash, cache and radio).
 `compatibility` checks and exported type/constant declarations perform only
 compile-time validation. `hal.init` and `init_sequence` retain startup guards.
 

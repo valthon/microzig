@@ -1,4 +1,5 @@
 //! Polled single-ended ADC on ESP32-S31. See the peripheral design and TRM ADC chapter.
+const std = @import("std");
 const microzig = @import("microzig");
 const clocks = @import("../clocks/esp32_s31.zig");
 const guard = @import("../primary_guard.zig");
@@ -10,7 +11,19 @@ const regs = p.ADC;
 
 pub const Unit = enum(u1) { adc1, adc2 };
 pub const Sample = struct { code: u16, millivolts: ?i32 };
-pub const Error = clocks.LeaseError || error{ ClockUpdateTimeout, UnsupportedRate, Timeout, AnalogTimeout, Faulted };
+pub const Error = clocks.LeaseError || error{ ClockUpdateTimeout, UnsupportedRate, Timeout, AnalogTimeout, Faulted, CleanupFailed };
+
+const gdma = @import("../gdma/esp32_s31.zig");
+const dma_logic = @import("../gdma/s31.zig");
+const Rx = gdma.Channel(.lp_ahb, 0, .rx);
+const dma_conf = &p.ADC_DMA.CONF;
+const cleanup_us = 1000;
+const cleanup_polls = 16000;
+
+pub const ScanError = Error || gdma.Error || error{ InvalidPattern, InvalidFrame, InvalidPeriod, Overflow };
+
+var drain_words: [16]u32 = undefined;
+var drain_descriptor: [1]gdma.Descriptor = undefined;
 
 const Phase = enum { busy, ready, fault };
 var owner: ?*Controller = null;
@@ -21,6 +34,9 @@ pub const Controller = struct {
     phase: Phase = .busy,
     weights: [2]logic.Weights = undefined,
     fits: [2]logic.Fits = undefined,
+    rx: Rx = .{},
+    rx_claimed: bool = false,
+    rx_attached: bool = false,
 
     pub fn init(self: *Controller) Error!void {
         guard.require_primary();
@@ -36,16 +52,10 @@ pub const Controller = struct {
             };
             owner = self;
             self.phase = .busy;
-            self.lease.reset() catch |err| {
-                try self.teardown_locked();
-                return err;
-            };
         }
 
         self.setup() catch |err| {
-            const cs = microzig.interrupt.enter_critical_section();
-            defer cs.leave();
-            try self.teardown_locked();
+            try self.teardown();
             return err;
         };
         self.set_phase(.ready);
@@ -78,14 +88,255 @@ pub const Controller = struct {
         return sample;
     }
 
-    pub fn deinit(self: *Controller) Error!void {
+    /// Buffers are loaned until return, except on CleanupFailed, when deinit
+    /// must succeed before reuse. Any error invalidates the frame. The timeout
+    /// includes descriptor setup and DMA service as well as the sampling period.
+    pub fn scan(self: *Controller, unit: Unit, channels: []const u3, period_us: u32, words: []u32, descriptors: []gdma.Descriptor, timeout_us: u32, poll_limit: u32) ScanError!void {
+        guard.require_primary();
+        if (microzig.cpu.interrupt.dispatch_masked()) return error.Busy;
+        {
+            const cs = microzig.interrupt.enter_critical_section();
+            defer cs.leave();
+            if (owner != self) return error.Unavailable;
+            switch (self.phase) {
+                .busy => return error.Busy,
+                .fault => return error.Faulted,
+                .ready => self.phase = .busy,
+            }
+        }
+        var next: Phase = .ready;
+        defer self.set_phase(next);
+
+        const target = try logic.scan_target(channels.len, words.len, period_us, timeout_us, poll_limit);
+        const buffer = std.mem.sliceAsBytes(words);
+        const count = gdma.descriptor_count(buffer.len);
+        _ = try dma_logic.validate(.lp_ahb, .{ .address = @intFromPtr(descriptors.ptr), .bytes = count * @sizeOf(gdma.Descriptor) }, .{ .address = @intFromPtr(buffer.ptr), .bytes = buffer.len }, descriptors.len);
+        var pattern: [16]u3 = undefined;
+        @memcpy(pattern[0..channels.len], channels);
+
+        if (!self.rx_claimed) {
+            try self.rx.claim(null);
+            self.rx_claimed = true;
+        }
+        if (!self.rx_attached) {
+            self.rx.attach(.{ .trigger = .adc, .direction = .rx }) catch |err| {
+                self.finish_arm_error() catch {
+                    next = .fault;
+                    return error.CleanupFailed;
+                };
+                return err;
+            };
+            self.rx_attached = true;
+        }
+        self.drain() catch |err| {
+            if (err == error.CleanupFailed) next = .fault;
+            return err;
+        };
+
+        const generation = self.arm_scan(unit, pattern[0..channels.len], target, words, descriptors, timeout_us, poll_limit) catch |err| {
+            regs.CTRL0.write(idle(.adc1));
+            regs.CTRL1.write(idle(.adc2));
+            self.finish_arm_error() catch {
+                next = .fault;
+                return error.CleanupFailed;
+            };
+            return err;
+        };
+
+        var service_error: ?gdma.Error = null;
+        var terminal: ?gdma.Completion = null;
+        while (true) {
+            terminal = self.rx.poll() catch |err| {
+                service_error = err;
+                break;
+            };
+            if (terminal != null) break;
+            const phase = self.rx.status() catch |err| {
+                service_error = err;
+                break;
+            };
+            if (phase != .active and phase != .draining) break;
+        }
+
+        requests_off();
+        switch (unit) {
+            inline else => |selected| {
+                const prefix = if (selected == .adc1) "SAR1" else "SAR2";
+                control(selected).modify_one(prefix ++ "_TRIGGER_STOP", 1);
+                control(selected).write(idle(selected));
+            },
+        }
+        const sar_idle = wait_idle();
+        const overflow = regs.INT_RAW.read().FIFO_OVERFLOW_INT_RAW != 0;
+        const pending = self.finish_rx() catch {
+            next = .fault;
+            return error.CleanupFailed;
+        };
+        const done = terminal orelse pending orelse {
+            next = .fault;
+            return error.CleanupFailed;
+        };
+        if (!sar_idle or done.generation != generation) {
+            next = .fault;
+            return error.CleanupFailed;
+        }
+        if (overflow) return error.Overflow;
+        if (service_error) |err| return err;
+        switch (done.outcome) {
+            .timeout => return error.Timeout,
+            .cancelled, .dma_fault => return error.Failed,
+            .success => {},
+        }
+        try logic.check_frame(@backingInt(unit), pattern[0..channels.len], words);
+    }
+
+    pub fn decode_scan_word(self: *Controller, word: u32) error{ Busy, Unavailable, Faulted, InvalidFrame }!Sample {
         guard.require_primary();
         if (microzig.cpu.interrupt.dispatch_masked()) return error.Busy;
         const cs = microzig.interrupt.enter_critical_section();
         defer cs.leave();
-        if (owner != self) return;
-        if (self.phase == .busy) return error.Busy;
-        try self.teardown_locked();
+        if (owner != self) return error.Unavailable;
+        switch (self.phase) {
+            .busy => return error.Busy,
+            .fault => return error.Faulted,
+            .ready => {},
+        }
+        const tagged = try logic.ScanWord.decode(word);
+        const code = logic.fold(tagged.raw, &self.weights[tagged.unit]);
+        return .{ .code = code, .millivolts = self.fits[tagged.unit].millivolts(code, tagged.channel) };
+    }
+
+    fn drain(self: *Controller) ScanError!void {
+        requests_off();
+        self.rx.configure() catch |err| {
+            try self.finish_arm_error();
+            return err;
+        };
+        dma_conf.write(.{ .APB_ADC_EOF_NUM = 65535, .DMA_EOF_NUM_CLR = 1, .APB_ADC_RESET_FSM = 0, .APB_ADC_TRANS = 0 });
+        dma_conf.write(.{ .APB_ADC_EOF_NUM = 65535, .DMA_EOF_NUM_CLR = 0, .APB_ADC_RESET_FSM = 0, .APB_ADC_TRANS = 0 });
+        const generation = self.rx.start(&drain_descriptor, std.mem.sliceAsBytes(drain_words[0..]), cleanup_us, cleanup_polls) catch |err| {
+            try self.finish_arm_error();
+            return err;
+        };
+        dma_conf.modify_one("APB_ADC_TRANS", 1);
+        const dwell = delay_us(100);
+        requests_off();
+        const done = (self.finish_rx() catch return error.CleanupFailed) orelse return error.CleanupFailed;
+        if (done.generation != generation) return error.CleanupFailed;
+        try dwell;
+        switch (done.outcome) {
+            .cancelled, .timeout => {},
+            .dma_fault, .success => return error.Failed,
+        }
+    }
+
+    fn arm_scan(self: *Controller, unit: Unit, channels: []const u3, target: u12, words: []u32, descriptors: []gdma.Descriptor, timeout_us: u32, poll_limit: u32) ScanError!u64 {
+        try self.rx.configure();
+        // ESP-IDF v6.1.1 adc_ll.h: adc_ll_digi_reset.
+        var dma_config: @TypeOf(dma_conf.*).underlying_type = .{
+            .APB_ADC_EOF_NUM = 0,
+            .DMA_EOF_NUM_CLR = 0,
+            .APB_ADC_RESET_FSM = 1,
+            .APB_ADC_TRANS = 0,
+        };
+        dma_conf.write(dma_config);
+        dma_config.APB_ADC_RESET_FSM = 0;
+        dma_conf.write(dma_config);
+        dma_config.DMA_EOF_NUM_CLR = 1;
+        dma_conf.write(dma_config);
+        dma_config.DMA_EOF_NUM_CLR = 0;
+        dma_conf.write(dma_config);
+
+        const tables = logic.pack_pattern(channels);
+        switch (unit) {
+            inline else => |selected| {
+                const prefix = if (selected == .adc1) "SAR1" else "SAR2";
+                const peer: Unit = if (selected == .adc1) .adc2 else .adc1;
+                control(peer).write(idle(peer));
+                inline for (1..5) |i| {
+                    const name = prefix ++ std.fmt.comptimePrint("_PATT_TAB{d}", .{i});
+                    @field(regs, name).write_raw(tables[i - 1]);
+                }
+                var config = idle(selected);
+                @field(config, prefix ++ "_PATT_LEN") = @intCast(channels.len - 1);
+                @field(config, prefix ++ "_PATT_TYPE") = 0;
+                @field(config, prefix ++ "_PATT_P_CLEAR") = 1;
+                control(selected).write(config);
+                @field(config, prefix ++ "_PATT_P_CLEAR") = 0;
+                @field(config, prefix ++ "_CLK_POS_SEL") = 1;
+                @field(config, prefix ++ "_TRIGGER_MODE") = 1;
+                control(selected).write(config);
+            },
+        }
+
+        regs.CTRL2.write(.{ .TIMER_TARGET = target });
+        dma_config.APB_ADC_EOF_NUM = @intCast(words.len);
+        dma_conf.write(dma_config);
+        const generation = try self.rx.start(descriptors, std.mem.sliceAsBytes(words), timeout_us, poll_limit);
+        regs.INT_CLR.write(.{ .FIFO_OVERFLOW_INT_CLR = 1 });
+        dma_conf.modify_one("APB_ADC_TRANS", 1);
+        regs.CTRL2.modify_one("TIMER_EN", 1);
+        return generation;
+    }
+
+    fn finish_arm_error(self: *Controller) error{CleanupFailed}!void {
+        _ = self.finish_rx() catch return error.CleanupFailed;
+        if (!(self.rx.adc_rx_parked() catch return error.CleanupFailed)) {
+            self.rx.recover() catch return error.CleanupFailed;
+        }
+    }
+
+    fn finish_rx(self: *Controller) gdma.Error!?gdma.Completion {
+        const stopped = self.rx.stop_adc(cleanup_us, cleanup_polls);
+        if (try self.rx.status() == .fault) try self.rx.recover() else try stopped;
+        if (try self.rx.status() != .ready) return error.Failed;
+        return self.rx.poll();
+    }
+
+    pub fn deinit(self: *Controller) Error!void {
+        guard.require_primary();
+        if (microzig.cpu.interrupt.dispatch_masked()) return error.Busy;
+        {
+            const cs = microzig.interrupt.enter_critical_section();
+            defer cs.leave();
+            if (owner != self) return;
+            if (self.phase == .busy) return error.Busy;
+            self.phase = .busy;
+        }
+        try self.teardown();
+    }
+
+    fn teardown(self: *Controller) Error!void {
+        errdefer self.set_phase(.fault);
+        {
+            const cs = microzig.interrupt.enter_critical_section();
+            defer cs.leave();
+            try self.lease.check_reset();
+            requests_off();
+            stop(.adc1);
+            stop(.adc2);
+            try self.lease.reset();
+        }
+        const sar_idle = wait_idle();
+        if (self.rx_claimed) {
+            _ = self.finish_rx() catch return error.CleanupFailed;
+        }
+        if (!sar_idle) return error.CleanupFailed;
+        if (self.rx_claimed) self.release_rx() catch return error.CleanupFailed;
+        const cs = microzig.interrupt.enter_critical_section();
+        defer cs.leave();
+        try self.lease.deinit();
+        owner = null;
+    }
+
+    fn release_rx(self: *Controller) gdma.Error!void {
+        self.rx.deinit() catch |err| {
+            if (err != error.Busy or try self.rx.status() != .ready) return err;
+            try self.rx.recover();
+            try self.rx.deinit();
+        };
+        self.rx_claimed = false;
+        self.rx_attached = false;
     }
 
     fn set_phase(self: *Controller, phase: Phase) void {
@@ -94,17 +345,8 @@ pub const Controller = struct {
         self.phase = phase;
     }
 
-    fn teardown_locked(self: *Controller) Error!void {
-        self.phase = .fault;
-        try self.lease.check_reset();
-        stop(.adc1);
-        stop(.adc2);
-        try self.lease.reset();
-        try self.lease.deinit();
-        owner = null;
-    }
-
     fn setup(self: *Controller) Error!void {
+        try self.lease.reset();
         // TRM ADC clock and one-shot configuration, ESP-IDF adc_ll.h.
         p.LP_PERICLKRST.ADC_CTRL.modify(.{ .LP_ADC_CLK_SEL = 1, .LP_ADC_DIV_NUM = 4 });
         regs.CTRL_DATE.modify_one("CLK_EN", 1);
@@ -142,6 +384,26 @@ pub const Controller = struct {
         self.fits = .{ logic.decode_fits(block_version, protected, fields, 0), logic.decode_fits(block_version, protected, fields, 1) };
     }
 };
+
+fn requests_off() void {
+    regs.CTRL2.modify_one("TIMER_EN", 0);
+    dma_conf.modify_one("APB_ADC_TRANS", 0);
+}
+
+fn sar_idle_now() bool {
+    return regs.SAR1_STATUS.read().SAR1_STATE == 0 and regs.SAR2_STATUS.read().SAR2_STATE == 0;
+}
+
+fn wait_idle() bool {
+    const timer = systimer.unit(0);
+    const start = timer.try_read() catch return sar_idle_now();
+    for (0..cleanup_polls) |_| {
+        if (sar_idle_now()) return true;
+        const now = timer.try_read() catch break;
+        if (now -% start >= cleanup_us * systimer.ticks_per_us()) break;
+    }
+    return sar_idle_now();
+}
 
 fn delay_us(us: u32) error{Timeout}!void {
     const timer = systimer.unit(0);

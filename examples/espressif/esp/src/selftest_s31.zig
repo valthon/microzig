@@ -70,6 +70,7 @@ pub const microzig_options: microzig.Options = .{
         .interrupt20 = .{ .c = timg1_checks.t0_handler },
         .interrupt21 = .{ .c = timg1_checks.t1_handler },
         .interrupt22 = .{ .c = rmt_checks.handler },
+        .interrupt23 = .{ .c = adc_checks.overflow_handler },
         .interrupt29 = .{ .c = fp_tasks.interrupt_handler },
         .interrupt31 = hal.rtos.interrupt_handler,
     },
@@ -1065,7 +1066,7 @@ pub fn main() void {
     report.check("mcpwm_capture_fault", motor_pwm.passed, " stage={s} group={d} unit={d} seen={s} expected={?d} measured={?d}", .{ motor_pwm.stage, motor_pwm.group, motor_pwm.unit, motor_pwm.seen, motor_pwm.expected, motor_pwm.measured });
 
     const adc = adc_checks.run();
-    report.check("adc_oneshot", adc.passed, " stage={s} seen={s} expected={?d} measured={?d} cleanup={s}", .{ adc.stage, adc.seen, adc.expected, adc.measured, adc.cleanup_error });
+    report.check("adc_all", adc.passed, " stage={s} seen={s} expected={?d} measured={?d} cleanup={s}", .{ adc.stage, adc.seen, adc.expected, adc.measured, adc.cleanup_error });
 
     const first = hal.rng.random_u32();
     var second: [4]u8 = undefined;
