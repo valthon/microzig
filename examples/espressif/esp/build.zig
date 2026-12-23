@@ -241,6 +241,7 @@ pub fn build(b: *std.Build) void {
     for ([_][]const u8{
         "src/ieee802154_longest_frame.zig",
         "src/timed_ack_verdict.zig",
+        "src/timed_gaps_verdict.zig",
         "src/timed_rxafter_exchange_test.zig",
     }) |path| {
         const frame_tests = b.addTest(.{ .root_module = b.createModule(.{
