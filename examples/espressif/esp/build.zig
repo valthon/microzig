@@ -182,6 +182,12 @@ pub fn build(b: *std.Build) void {
         }) });
         test_step.dependOn(&b.addRunArtifact(oracle_tests).step);
     }
+    const timed_peer_tests = b.addTest(.{ .root_module = b.createModule(.{
+        .root_source_file = b.dependency("example_support", .{}).path("ieee802154_timed_peer.zig"),
+        .target = b.graph.host,
+        .optimize = optimize,
+    }) });
+    test_step.dependOn(&b.addRunArtifact(timed_peer_tests).step);
     const coex_udp_loss_tests = b.addTest(.{ .root_module = b.createModule(.{
         .root_source_file = b.path("src/selftest_coex_udp_loss.zig"),
         .target = b.graph.host,

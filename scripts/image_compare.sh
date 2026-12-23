@@ -62,6 +62,7 @@ declare -Ar excluded=(
     ["(^|_)selftest_ieee802154_sec$"]='IEEE 802.15.4 security self-test'
     ["(^|_)selftest_ieee802154$"]='IEEE 802.15.4 radio self-test'
     ["(^|_)selftest_ieee802154_iface$"]='IEEE 802.15.4 radio interface self-test'
+    ["(^|_)selftest_ieee802154_timed(_peer|_measure(_160|_ble|_wifi)?)?$"]='IEEE 802.15.4 timed TX and receive window self-test'
     ["(^|_)selftest_ieee802154_backoff$"]='IEEE 802.15.4 backoff self-test'
     ["(^|_)bench_close$"]='IEEE 802.15.4 bench image'
     ["(^|_)bench_turnaround$"]='IEEE 802.15.4 bench image'
