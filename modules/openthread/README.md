@@ -60,6 +60,9 @@ it. Set `commissioner = true` on a device that admits joiners.
 which the `log level` command controls, and the MAC filter. For a complete node, see
 `examples/nordic/nrf5x/src/openthread_cli.zig`.
 
+An image that already links `snprintf` and `vsnprintf`, as a vendor's radio library can, passes
+`platform_printf = true`.
+
 Host builds can set `multiple_instances = true` to run up to three instances
 in the same foreground context. Before calling the C API directly, enter the
 node's scope with `const scope = node.enter();` and `defer scope.leave();`.

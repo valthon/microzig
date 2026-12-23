@@ -27,6 +27,9 @@ Right now, the following configurations exist:
 
 - `foundation_libc_panic_handler`, which allows users to catch detectable undefined behaviour.
 
+The build option `printf=false` leaves out `snprintf` and `vsnprintf`, for an image that links another
+library with them.
+
 You can also configure the libc by choosing the build mode:
 
 - `Debug`: Implements additional safety checks and adds breakpoints in panics.

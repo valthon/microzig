@@ -5,6 +5,7 @@ pub fn build(b: *std.Build) void {
     const optimize = b.standardOptimizeOption(.{});
 
     const single_threaded = b.option(bool, "single_threaded", "Create a single-threaded libc implementation (default: false)") orelse false;
+    const printf = b.option(bool, "printf", "Define snprintf and vsnprintf (default: true)") orelse true;
     const newlib_compat = b.option(bool, "newlib_compat", "Build the separate newlib compatibility library") orelse false;
 
     const translate_c = b.addTranslateC(.{
@@ -28,7 +29,7 @@ pub fn build(b: *std.Build) void {
         }),
     });
 
-    libc.root_module.addCSourceFile(.{ .file = b.path("src/printf.c"), .flags = &.{"-ffreestanding"} });
+    if (printf) libc.root_module.addCSourceFile(.{ .file = b.path("src/printf.c"), .flags = &.{"-ffreestanding"} });
     libc.root_module.addIncludePath(b.path("include"));
     for (header_files) |header_name|
         libc.installHeader(
