@@ -17,6 +17,7 @@ const hal = microzig.hal;
 const sleep = hal.clocks.sleep;
 const stage = @import("sleep_test_options").stage;
 const usj = hal.usb_serial_jtag;
+const usb_recovery = @import("selftest_sleep_c6_usb.zig");
 const p = microzig.chip.peripherals;
 pub const panic = microzig.panic;
 pub const std_options = microzig.std_options(.{ .log_level = .info, .logFn = usj.logger.log });
@@ -70,6 +71,7 @@ fn trace(step: sleep.Step) void {
     };
 }
 fn report(results: []const Result) noreturn {
+    usb_recovery.reset_if_detached();
     hal.time.sleep_ms(1500);
     while (true) {
         var pass: usize = 0;
@@ -131,7 +133,7 @@ fn timer_check(ms: u32, hz: u48, attachment: *usj.Attachment) Result {
         .timer_ticks = ticks,
         .bench_recovery = true,
         .power_down_xtal = stage == 8,
-        .usb_policy = .disconnect_and_reenumerate,
+        .usb_policy = .detach_and_wait_for_host,
         .usb_reattach = .{ .attachment = attachment },
         .diagnostics = &r.diagnostics,
         .trace = trace,
@@ -155,6 +157,7 @@ fn timer_check(ms: u32, hz: u48, attachment: *usj.Attachment) Result {
         break :probe wake;
     } else sleep.enter_light_sleep(config);
     const cause = result catch |err| failed: {
+        usb_recovery.reset_if_detached();
         r.err = err;
         break :failed null;
     };
@@ -228,10 +231,13 @@ fn xtal_sleep_pll_check(hz: u48, attachment: *usj.Attachment) PllRate {
     const wake = sleep.enter_light_sleep(.{
         .timer_ticks = hz / 10,
         .bench_recovery = true,
-        .usb_policy = .disconnect_and_reenumerate,
+        .usb_policy = .detach_and_wait_for_host,
         .usb_reattach = .{ .attachment = attachment },
         .trace = trace,
-    }) catch return .{ .rom = rom.ets_get_cpu_frequency() };
+    }) catch {
+        usb_recovery.reset_if_detached();
+        return .{ .rom = rom.ets_get_cpu_frequency() };
+    };
 
     pll_config.apply();
     const measured_hz = measure_cpu_hz();
@@ -322,7 +328,7 @@ fn watchdog_test(hz: u48, attachment: *usj.Attachment) noreturn {
         .timer_ticks = hz * 10,
         .bench_recovery = true,
         .bench_reset_ticks = hz * 3,
-        .usb_policy = .disconnect_and_reenumerate,
+        .usb_policy = .detach_and_wait_for_host,
         .usb_reattach = .{ .attachment = attachment },
         .trace = trace,
         .diagnostics = &result.diagnostics,
@@ -349,12 +355,13 @@ fn gpio_test(hz: u48, attachment: *usj.Attachment) noreturn {
     };
     results[0].ok = loaded;
     if (loaded) {
+        const hold_ticks = if (p.USB_DEVICE.CONF0.read().USB_PAD_ENABLE != 0) (hz + 99) / 100 else 0;
         const before = sleep.rtc_ticks();
         const cause = sleep.enter_light_sleep(.{
             .gpio = .{ .pin = 0, .level = 1 },
             .timer_ticks = hz,
             .bench_recovery = true,
-            .usb_policy = .disconnect_and_reenumerate,
+            .usb_policy = .detach_and_wait_for_host,
             .usb_reattach = .{ .attachment = attachment },
             .trace = trace,
             .diagnostics = &results[1].diagnostics,
@@ -364,7 +371,7 @@ fn gpio_test(hz: u48, attachment: *usj.Attachment) noreturn {
         };
         results[1].elapsed = sleep.rtc_ticks() -% before;
         results[1].ok = if (cause) |wake| wake.gpio and !wake.timer and wake.gpio_pins == 1 and
-            results[1].elapsed >= hz / 20 and lp.Mailbox.read(.result) == 1 else false;
+            results[1].elapsed >= hz / 20 + hold_ticks and lp.Mailbox.read(.result) == 1 else false;
     }
     lp.stop();
     hal.time.sleep_ms(10);
@@ -399,7 +406,7 @@ fn deep_test() noreturn {
     hal.usb_serial_jtag.logger.flush(hal.time.deadline_from(hal.time.get_time_since_boot(), .from_ms(150))) catch {
         // Keep the reset or sleep test bounded with no host reading.
     };
-    sleep.enter_deep_sleep(.{ .bench_recovery = true, .timer_ticks = hz * 2, .usb_policy = .disconnect_and_reenumerate, .trace = trace }) catch |err| {
+    sleep.enter_deep_sleep(.{ .bench_recovery = true, .timer_ticks = hz * 2, .usb_policy = .detach_and_wait_for_host, .trace = trace }) catch |err| {
         retained[0] = 0;
         report(&.{.{ .name = "deep_sleep_entry", .err = err }});
     };

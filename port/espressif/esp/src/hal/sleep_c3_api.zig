@@ -8,14 +8,10 @@ pub const Error = light.Error;
 pub const rtc_ticks = light.rtc_ticks;
 
 pub const Config = struct {
-    usb_policy: USB_Policy = .unchanged,
+    usb_policy: USB_Policy = .refuse,
     /// Bus reset wait and caller-owned attachment history for
-    /// .disconnect_and_reenumerate; pass the same .attachment to every sleep.
+    /// .detach_and_wait_for_host; pass the same .attachment to every sleep.
     usb_reattach: @FieldType(light.Config, "usb_reattach") = .{},
-    /// Accept loss of USB CDC/JTAG, including after wakeup (§30.4).
-    /// No pad toggle/reset is attempted: neither guarantees host recovery.
-    /// Use an independent reporting/recovery path when opting in.
-    allow_usb_loss: bool = false,
     /// Optional diagnostic trace with interrupts masked. Keep it bounded; no
     /// logging or waits on sleep-affected peripherals. GPIO beacons may use
     /// SYSTIMER unit 0, which must keep counting while the CPU runs.
@@ -51,7 +47,8 @@ pub const Diagnostics = struct {
     wake: u17 = 0,
     reject: u18 = 0,
     interrupt_raw: u32 = 0,
-    /// null when no bus reset wait ran (see USB_Policy.disconnect_and_reenumerate).
+    /// On return, true for a fresh bus reset, false on reset-wait timeout,
+    /// and null when no reset wait ran. Also populated on a returning error.
     usb_bus_reset: ?bool = null,
     timer_entry_ticks: ?u48 = null,
     timer_compare_readback: ?u48 = null,
@@ -69,25 +66,30 @@ pub const retained_section = deep.retained_section;
 /// On success the RTC FSM owns the transition and execution restarts through ROM.
 /// For a stalled FSM with the RTC watchdog paused in sleep, recovery needs an external RTC-domain reset.
 /// This follows ESP-IDF v6.1.1 esp_hw_support/port/esp32c3/rtc_sleep.c:245–250.
+/// Serialize sleep against USB users and shutdown. Quiesce direct and
+/// call-driven TX through return. An enabled port that the logger cannot
+/// detach, including a service raw TX grant, returns UsbSerialJtagActive.
 pub fn enter_deep_sleep(config: Config) Error!noreturn {
     return deep.enter(config, null);
 }
 
 /// Example-only handoff breadcrumb and optional GPIO stimulus after the last refusal check.
+/// Uses the same USB serialization and admission as enter_deep_sleep.
 pub const Bench = deep.Bench;
 pub const enter_deep_sleep_bench = deep.enter;
 pub const PadProbe = deep.PadProbe;
 pub const probe_wake_pad = deep.probe_wake_pad;
 
+/// Serialize sleep against USB users and shutdown. Quiesce direct and
+/// call-driven TX through return. An enabled port that the logger cannot
+/// detach, including a service raw TX grant, returns UsbSerialJtagActive.
 pub fn enter_light_sleep(config: Config) Error!WakeCause {
-    const cause = try light.enter_light_sleep(.{
+    const cause = try light.enter_light_sleep_with_diagnostics(.{
         .usb_policy = config.usb_policy,
         .usb_reattach = config.usb_reattach,
-        .allow_usb_loss = config.allow_usb_loss,
         .trace = config.trace,
-        .diagnostics = config.diagnostics,
         .timer_ticks = config.timer_ticks,
         .gpio = config.gpio,
-    });
+    }, config.diagnostics);
     return .{ .timer = cause.timer, .gpio = cause.gpio, .raw = cause.raw };
 }

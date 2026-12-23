@@ -915,12 +915,12 @@ fn add_usj_roots(arena: std.mem.Allocator, image: Image, roots: *std.ArrayList(S
         "pend",
     };
     const zero = [_][]const u8{
-        "service_now",            "fold_call_reset",         "call_note_host",    "recover_raw",
-        "zero_boot_recover",      "zero_raw_packet",         "commit_guarded",    "poll_guarded",
-        "timeout_guarded",        "start_hold_zero",         "mark_dropped",      "release",
-        "call_raw_flush",         "try_claim",               "claim_log",         "drop_if_stalled",
-        "confirm_guarded_report", "finish_log",              "sample_disconnect", "detach_zero",
-        "attach_zero",            "restore_zero_interrupts",
+        "service_now",            "fold_call_reset", "call_note_host",          "recover_raw",
+        "zero_boot_recover",      "zero_raw_packet", "commit_guarded",          "poll_guarded",
+        "timeout_guarded",        "start_hold_zero", "mark_dropped",            "release",
+        "call_raw_flush",         "try_claim",       "claim_log",               "drop_if_stalled",
+        "confirm_guarded_report", "finish_log",      "sample_disconnect",       "prepare_zero",
+        "drop_pads",              "attach_zero",     "restore_zero_interrupts",
     };
     const required: []const []const u8 = switch (mode) {
         .usj => &service,

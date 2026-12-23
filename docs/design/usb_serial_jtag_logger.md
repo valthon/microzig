@@ -135,8 +135,8 @@ Loss reports give an upper bound on lost or truncated lines.
 - Fatal takeover reclaims the writer once. Replay in attached `.idle` or `.draining` requires
   no raw grant, no unapplied request and a clear body-active flag. The grant flag and the
   detach state are what the body last applied, so a detach or an unlock resync still waiting
-  for the body refuses replay: `Disconnect.begin` writes its detach request before it drops
-  the pads. Reset aborts replay before acknowledgement. Unreplayed lines and skipped or
+  for the body refuses replay. A completed `Disconnect` publishes a new service hold from `finish` before the
+  caller unmasks interrupts. Reset aborts replay before acknowledgement. Unreplayed lines and skipped or
   failed diagnostics count as losses. Fatal diagnostics check reset per byte. A stalled FIFO
   gets one recovery write, after the cap check resamples readiness; a drain there is delivery.
   The writer checks its deadline before a data packet or ZLP.
@@ -205,7 +205,7 @@ A probe commit or TX timeout enters pending. A free sample after the reset fold 
 | Raw FIFO TX, `Writer` | Caller serializes | Require grant | Same | Same | Require grant | Write with grant | Require grant | Fatal writer |
 | `fold_bus_reset` | Fold reset | Fold and start hold | Fold and restart hold | Fold and void settle | Pend; the body folds | Same | Same | No normal fold |
 | `wait_for_host` | Poll frame and reset | Same | Same | Same | Poll frame, reset latch and count | Same | Return false with pads off | Outside fatal path |
-| `Disconnect.begin` / `finish`, `reconnect` | Save and restore caller enables | Same | Same | Same | Request detach, then attach and a hold after reattach | Release grant first | Request a hold | Outside fatal path |
+| `Disconnect.begin` / `drop_pads` / `finish`, `reconnect` | Save and restore caller enables | Same | Same | Same | Leave INT_ENA programmed. Drop pads, then hold and reattach. Publish a reattach hold from finish | Release grant first | Request a hold | Outside fatal path |
 | `Reenumeration` | Fold, reset, reattach | Same | Same | Same | Request detach, then reset | Release grant first | Restore pads, request attach and hold | Outside fatal path |
 | `init_interrupt` | No-op | Activate if quiescent | Same | Same | Already active | Already active | Already active | Outside fatal path |
 | `prepare_panic` | Abandon claim | Abandon claim | Count queue and take over | Same | Replay in idle or draining with no unapplied request; count all if the body was preempted | Count queue | Count queue | Retain takeover |
@@ -224,7 +224,7 @@ Service-mode entries by caller context. A masked caller and a handler differ in 
 | `unlock_tx` | Clear the grant, request a resync, pend | Same; the resync follows the mask | Same |
 | `fold_bus_reset` | Pend | Pend | Pend |
 | `wait_for_host` | Poll frame index, reset latch and count without a clear; pend each pass; record in a global section | Same; the count moves only after the mask | Same |
-| `Disconnect.begin` / `finish` | Assert: the caller masks through `finish`. On the C6, `begin` first returns `RadioActive` while a radio is live, under that mask | Sample evidence under the caller’s mask and publish the detach request in a nested section, then drop pads; clear the RESET latch, reattach, wait on the latch, mark, request attach and a hold, pend | Same; a unit the body had in flight counts as touched |
+| `Disconnect.begin` / `drop_pads` / `finish` | Assert: the caller masks through `finish`. On the C6, `begin` first returns `RadioActive` while a radio is live, under that mask | Sample host evidence without consuming reset or token latches, then use the prepared CONF0 store to drop pads. After the clocks are restored and the watchdog is released, wait the detach hold, clear the RESET latch, reattach, and wait on the latch when a host was counted. Publish a new service hold on reattach. If the pads stayed on, restore the caller's interrupt enables and release the call-driven reservation. Leave pads off if the PHY clock failed | Same; a unit the body had in flight counts as touched |
 | `reconnect` | Masks, then as masked, including the radio check | As `Disconnect` | Same |
 | `Reenumeration` | Request detach, pend, wait for the mark, mask for the reset pulse; attach requests attach and hold | Request and proceed; the body applies it after the mask | Same; a unit in flight counts as touched |
 | `init_interrupt` | Adopt the call-driven queue under call-driven rules, enable the slot, pend | Same | Same |
@@ -271,7 +271,7 @@ clock guard.
 | Zero hold, guarded log | The logger's writer claim excludes other log calls. The global mask spans the reset checks and at most a FIFO packet of writes so fatal takeover cannot inherit a partial packet. Readiness and timeout rechecks use separate sections. The guarded deadline poll runs at the caller's interrupt level. |
 | Zero hold, raw TX | The application serializes raw writers and the logger. The mask covers the final deadline check and at most a FIFO packet of writes. Boot recovery keeps the FIFO-full sample, deadline check, boot flag and possible recommit together. A finite deadline gets a short, bounded latch attempt in the section. If it cannot sample the counter, the caller reads the clock and checks the deadline before retrying at the caller's interrupt level. The zero-hold self-test reports retries, VALID poll exhaustion and the largest successful VALID poll count. |
 | Zero hold, clock | The shared extended clock used by the logger, `hal.time` and fatal diagnostics updates the timeline in RAM. The self-test measures the synthetic check and timeline finish as separate sites. The full snapshot handshake runs at the caller's interrupt level. |
-| Zero hold, reconnect | Attachment sampling, pad detach, pad restore and interrupt-enable restoration use separate sections. The detach section saves the live pad configuration and interrupt enables before changing them. On the C6 it first returns `RadioActive` while a radio is live, checked once at entry. SOF detection, the detach hold and the reset wait run at the caller's interrupt level. Callers quiesce ISR-side users that share the FIFO or change configuration. Sleep callers of the split detach and attach API retain their own mask. |
+| Zero hold, reconnect | Attachment sampling, detach preparation, pad restore and interrupt-enable restoration use separate sections. Preparation saves CONF0 and clears INT_ENA. The prepared pad store runs between sections at the caller’s interrupt level. Finish holds for 10 ms before restoring the pads and restores the saved INT_ENA after any reset wait. On the C6 it first returns `RadioActive` while a radio is live, checked once at entry. SOF detection, the detach hold and the reset wait run at the caller's interrupt level. Callers quiesce ISR-side users that share the FIFO or change configuration. Sleep callers of the split detach and attach API retain their own mask. |
 | Fatal path | Masked throughout. Out of scope. |
 
 Zero-hold masked functions and their callees are RAM-resident. Raw and guarded writers
@@ -351,7 +351,7 @@ Candidates weighed for the service body:
 | Waiter read, request write, cancel, release, raw grant check and pend | C3, C6, H2 | `flush`, `lock_tx`, `write_blocking`, `unlock_tx`, raw TX and reset fold | The same entry points under a caller's mask where the context table allows them |
 | Body sample, retire, line progress, grant, loss report | C3, C6, H2 | The logger handler | None |
 | Attachment record | C3, C6, H2 | `wait_for_host` | `Disconnect.finish` records and marks under the caller's mask |
-| Detach request and its mark | C3 | `Reenumeration` | `Disconnect.begin` and `Disconnect.finish` on all three chips |
+| Detach request and its mark | C3 | `Reenumeration` | `Disconnect.finish` publishes the service reattach hold on all three chips |
 | Clock state, both sections | C3, C6, H2 | Every thread-level and body clock read | A read under a caller's mask |
 
 A service-mode chip qualifies when every applicable site class has unmasked entries, each site is

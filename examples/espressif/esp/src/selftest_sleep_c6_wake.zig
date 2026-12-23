@@ -30,6 +30,7 @@ const microzig = @import("microzig");
 const hal = microzig.hal;
 const sleep = hal.clocks.sleep;
 const usj = hal.usb_serial_jtag;
+const usb_recovery = @import("selftest_sleep_c6_usb.zig");
 const p = microzig.chip.peripherals;
 const stage = @import("sleep_test_options").stage;
 pub const panic = microzig.panic;
@@ -65,6 +66,7 @@ fn trace(step: sleep.Step) void {
 }
 
 fn report(results: []const Result) noreturn {
+    usb_recovery.reset_if_detached();
     hal.time.sleep_ms(1500);
     while (true) {
         var pass: usize = 0;
@@ -153,11 +155,12 @@ fn uart_test(hz: u48, attachment: *usj.Attachment) noreturn {
         .uart0 = true,
         .timer_ticks = hz * 30,
         .bench_recovery = true,
-        .usb_policy = .disconnect_and_reenumerate,
+        .usb_policy = .detach_and_wait_for_host,
         .usb_reattach = .{ .attachment = attachment },
         .trace = trace,
         .diagnostics = &diagnostics,
     }) catch |err| failed: {
+        usb_recovery.reset_if_detached();
         entry_error = err;
         break :failed null;
     };
@@ -189,7 +192,7 @@ fn deep_gpio_test(hz: u48) noreturn {
         .ext1 = .{ .pins = 4, .levels = 0 },
         .timer_ticks = hz * 30,
         .bench_recovery = true,
-        .usb_policy = .disconnect_and_reenumerate,
+        .usb_policy = .detach_and_wait_for_host,
         .trace = trace,
         .diagnostics = &diagnostics,
     }) catch |err| {

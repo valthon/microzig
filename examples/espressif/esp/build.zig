@@ -524,7 +524,7 @@ pub fn build(b: *std.Build) void {
         .optimize = .ReleaseSmall,
     });
     const c3_generated = c3_checked.core_mod.import_table.get("chip").?;
-    const c3_host = c3_recording_bus(b, c3_generated.root_source_file.?);
+    const c3_host = c3_recording_bus(b, c3_generated.root_source_file.?, mz_dep.path("drivers/src/root.zig"));
     const c3_host_module = b.createModule(.{
         .root_source_file = mz_dep.path("port/espressif/esp/src/hal/sleep_c3_deep.zig"),
         .target = b.graph.host,
@@ -543,7 +543,7 @@ pub fn build(b: *std.Build) void {
     const c3_bench_api = b.createModule(.{
         .root_source_file = mz_dep.path("port/espressif/esp/src/hal/sleep_c3_api.zig"),
     });
-    const c3_bench_host = c3_recording_bus(b, c3_generated.root_source_file.?);
+    const c3_bench_host = c3_recording_bus(b, c3_generated.root_source_file.?, mz_dep.path("drivers/src/root.zig"));
     c3_bench_api.addImport("microzig", c3_bench_host);
     c3_bench_api.addImport("shared-registers", c3_host_module.import_table.get("shared-registers").?);
     c3_bench_api.addOptions("c3-deep-sleep", c3_host_options);
@@ -1865,37 +1865,45 @@ pub fn build(b: *std.Build) void {
                 const chip = b.createModule(.{ .root_source_file = generated.root_source_file });
                 chip.addImport("microzig", shim);
                 shim.addImport("chip", chip);
-                shim.addImport("mmio", b.createModule(.{ .root_source_file = mz_dep.path("core/src/mmio.zig") }));
+                shim.addImport("drivers", b.createModule(.{ .root_source_file = mz_dep.path("drivers/src/root.zig") }));
                 const mod = b.createModule(.{
                     .root_source_file = mz_dep.path("port/espressif/esp/src/hal/sleep_h2.zig"),
                     .target = b.graph.host,
                 });
                 mod.addImport("microzig", shim);
+                mod.addImport("shared-registers", c3_host_module.import_table.get("shared-registers").?);
                 const host_tests = b.addTest(.{ .root_module = mod });
                 b.getInstallStep().dependOn(&b.addRunArtifact(host_tests).step);
             }
 
             if (std.mem.eql(u8, example.name, "selftest_sleep_c6_regs") and target_enum == .esp32_c6) {
-                const host_tests = b.addTest(.{
-                    .root_module = b.createModule(.{
-                        .root_source_file = b.path("tools/sleep_c6_plan_test.zig"),
-                        .target = b.graph.host,
-                    }),
-                });
                 const generated_chip = fw.exe.root_module.import_table.get("microzig").?.import_table.get("chip").?;
-                const host_chip = b.createModule(.{ .root_source_file = generated_chip.root_source_file });
-                host_chip.addImport("microzig", host_tests.root_module);
-                const hal = b.createModule(.{ .root_source_file = mz_dep.path("port/espressif/esp/src/hal/test_sleep_c6.zig") });
-                hal.addImport("microzig", host_tests.root_module);
-                host_tests.root_module.addImport("chip", host_chip);
-                host_tests.root_module.addImport("hal", hal);
-                hal.addImport("shared-registers", c3_host_module.import_table.get("shared-registers").?);
-                const run_tests = b.addRunArtifact(host_tests);
-                // Both the explicit host-test step and the batch example gate
-                // run these tests, so literal IDF regressions block acceptance.
-                b.step("test-sleep-c6", "Test C6 sleep clocks and compare PMU plans to IDF profiles").dependOn(&run_tests.step);
-                b.getInstallStep().dependOn(&run_tests.step);
-                test_step.dependOn(&run_tests.step);
+                const c6_tests = b.step("test-sleep-c6", "Test C6 sleep clocks and compare PMU plans to IDF profiles");
+                for ([_]enum { standalone, companion, bench }{ .standalone, .companion, .bench }) |variant| {
+                    const host_tests = b.addTest(.{
+                        .name = b.fmt("sleep_c6_{s}", .{@tagName(variant)}),
+                        .root_module = b.createModule(.{
+                            .root_source_file = b.path("tools/sleep_c6_plan_test.zig"),
+                            .target = b.graph.host,
+                        }),
+                    });
+                    const opts = b.addOptions();
+                    opts.addOption(bool, "companion", variant != .standalone);
+                    opts.addOption(bool, "bench", variant == .bench);
+                    host_tests.root_module.addOptions("sleep-test-options", opts);
+                    const host_chip = b.createModule(.{ .root_source_file = generated_chip.root_source_file });
+                    host_chip.addImport("microzig", host_tests.root_module);
+                    const hal = b.createModule(.{ .root_source_file = mz_dep.path("port/espressif/esp/src/hal/test_sleep_c6.zig") });
+                    hal.addImport("microzig", host_tests.root_module);
+                    host_tests.root_module.addImport("chip", host_chip);
+                    host_tests.root_module.addImport("drivers", b.createModule(.{ .root_source_file = mz_dep.path("drivers/src/root.zig") }));
+                    host_tests.root_module.addImport("hal", hal);
+                    hal.addImport("shared-registers", c3_host_module.import_table.get("shared-registers").?);
+                    const run_tests = b.addRunArtifact(host_tests);
+                    c6_tests.dependOn(&run_tests.step);
+                    b.getInstallStep().dependOn(&run_tests.step);
+                    test_step.dependOn(&run_tests.step);
+                }
                 const check_vectors = b.addSystemCommand(&.{ "python3", "tools/sleep_c6_idf_reference.py", "--check" });
                 b.step("check-sleep-c6-idf", "Regenerate and compare C6 vectors using ESP-IDF v5.5.1").dependOn(&check_vectors.step);
             }
@@ -2502,10 +2510,11 @@ const LpDeepVariant = enum(u6) {
     recovery_canary,
 };
 
-fn c3_recording_bus(b: *std.Build, chip_source: std.Build.LazyPath) *std.Build.Module {
+fn c3_recording_bus(b: *std.Build, chip_source: std.Build.LazyPath, drivers_source: std.Build.LazyPath) *std.Build.Module {
     const host = b.createModule(.{ .root_source_file = b.path("tools/sleep_c3_test_host.zig") });
     const chip = b.createModule(.{ .root_source_file = chip_source });
     chip.addImport("microzig", host);
     host.addImport("chip", chip);
+    host.addImport("drivers", b.createModule(.{ .root_source_file = drivers_source }));
     return host;
 }

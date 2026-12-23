@@ -161,6 +161,12 @@ fn stop_owned() error{AlarmQuiescenceUnknown}!void {
 }
 
 /// Internal sleep entry points run under the sleep transaction's critical section.
+pub fn test_reset_boot() void {
+    if (!@hasDecl(microzig, "usb_sleep_trace")) @compileError("sleep recording backend required");
+    phase = .boot;
+    owner = null;
+}
+
 pub fn check_boot() error{BootDrainFailed}!void {
     if (phase == .boot or phase == .boot_failed) return error.BootDrainFailed;
 }
@@ -209,7 +215,7 @@ pub inline fn has_lead(target: u48) bool {
 pub inline fn program(target: u48) void {
     timer.TAR0_LOW.write(.{ .MAIN_TIMER_TAR_LOW0 = @truncate(target) });
     timer.TAR0_HIGH.write(.{ .MAIN_TIMER_TAR_HIGH0 = @truncate(target >> 32), .MAIN_TIMER_TAR_EN0 = 1 });
-    asm volatile ("fence iorw, iorw" ::: .{ .memory = true });
+    if (!@hasDecl(microzig, "usb_sleep_trace")) asm volatile ("fence iorw, iorw" ::: .{ .memory = true });
 }
 
 /// H2's write-only enable does not cancel a loaded alarm (bench h2/req-017).
@@ -218,9 +224,9 @@ pub inline fn program(target: u48) void {
 pub inline fn park() void {
     const target = snapshot() -% (@as(u48, 1) << 32);
     timer.TAR0_HIGH.write(.{ .MAIN_TIMER_TAR_HIGH0 = @truncate(target >> 32), .MAIN_TIMER_TAR_EN0 = 0 });
-    asm volatile ("fence iorw, iorw" ::: .{ .memory = true });
+    if (!@hasDecl(microzig, "usb_sleep_trace")) asm volatile ("fence iorw, iorw" ::: .{ .memory = true });
     timer.TAR0_LOW.write(.{ .MAIN_TIMER_TAR_LOW0 = @truncate(target) });
-    asm volatile ("fence iorw, iorw" ::: .{ .memory = true });
+    if (!@hasDecl(microzig, "usb_sleep_trace")) asm volatile ("fence iorw, iorw" ::: .{ .memory = true });
 }
 
 fn drain() error{AlarmQuiescenceUnknown}!void {

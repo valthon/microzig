@@ -2,7 +2,7 @@
 //! ESP-IDF v6.1.1 esp_hw_support/port/esp32h2/{rtc_clk,rtc_time}.c.
 const microzig = @import("microzig");
 const p = microzig.chip.peripherals;
-const rom = @import("../rom.zig");
+const rom = if (@hasDecl(microzig, "testing_rom")) microzig.testing_rom else @import("../rom.zig");
 
 pub const CalibrationError = error{ UnsupportedClock, CalibrationBusy, CalibrationTimeout };
 pub const Periods = struct {
@@ -42,6 +42,23 @@ test "H2 sleep permits only powered RC_FAST and RC_SLOW" {
     }
 }
 
+/// Read the calibration owner before sleep prepares USB or changes clocks.
+pub fn check_calibration_available() error{CalibrationBusy}!void {
+    // PCR_TIMERGROUP0_CONF controls the TIMG0 APB clock (ESP-IDF v6.1.1,
+    // esp32h2/register/soc/pcr_reg.h). Read TIMG0 only while it is accessible.
+    const gate = p.PCR.TIMERGROUP0_CONF.read();
+    if (gate.TG0_CLK_EN == 0 or gate.TG0_RST_EN != 0) return;
+    try check_single_shot();
+}
+
+fn check_single_shot() error{CalibrationBusy}!void {
+    const r = p.TIMG0;
+    const cfg = r.RTCCALICFG.read();
+    if (cfg.RTC_CALI_START_CYCLING == 0 and cfg.RTC_CALI_START != 0 and
+        cfg.RTC_CALI_RDY == 0 and r.RTCCALICFG2.read().RTC_CALI_TIMEOUT == 0)
+        return error.CalibrationBusy;
+}
+
 /// Temporarily borrows TIMG0 calibration. The caller must serialize against
 /// any raw user of the calibration engine and keep the CPU clock fixed.
 pub fn calibrate() CalibrationError!Periods {
@@ -52,10 +69,8 @@ pub fn calibrate() CalibrationError!Periods {
     const gate = p.PCR.TIMERGROUP0_CONF.read();
     p.PCR.TIMERGROUP0_CONF.modify(.{ .TG0_CLK_EN = 1, .TG0_RST_EN = 0 });
     defer p.PCR.TIMERGROUP0_CONF.write(gate);
+    try check_single_shot();
     var cfg = r.RTCCALICFG.read();
-    if (cfg.RTC_CALI_START_CYCLING == 0 and cfg.RTC_CALI_START != 0 and
-        cfg.RTC_CALI_RDY == 0 and r.RTCCALICFG2.read().RTC_CALI_TIMEOUT == 0)
-        return error.CalibrationBusy;
     // IDF rtc_time.c ends inherited continuous calibration by shortening its
     // threshold. Preserve the cycling configuration after the one-shot reads.
     cfg.RTC_CALI_START = 0;

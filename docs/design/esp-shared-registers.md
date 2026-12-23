@@ -291,7 +291,7 @@ through a resident, non-panicking entry that uses `try_read` (rule 9).
   `Unit.read`/`Unit.try_read` waits, where `hal.time` spends idle time. Elsewhere a live value in a0
   at the moment of an attach is lost: a poll loop can hang, a computed deadline or address can be
   wrong, or a read-modify-write can store to address 0x20000000.
-- The existing long critical sections in rule 1 (bounded polls up to 100000 iterations, a 10 ms
-  sleep in `Disconnect.begin`) extend interrupt latency; not changed here.
+- The existing long critical sections in rule 1 (bounded polls up to 100000 iterations, the 10 ms
+  detach hold in `Disconnect.finish`) extend interrupt latency; not changed here.
 - Whether `hal.time` should stall unit 0 while the CPU is halted, as ESP-IDF does
   (`esp_timer_impl_early_init`, `systimer_hal_counter_can_stall_by_cpu`); kept `.enabled`.

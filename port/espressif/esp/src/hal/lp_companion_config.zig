@@ -1,6 +1,6 @@
 const microzig = @import("microzig");
 const abi = @import("lp_companion_abi.zig");
-const root = @import("root");
+const root = if (@hasDecl(microzig, "test_companion_periods")) microzig else @import("root");
 
 pub const enabled = @hasDecl(root, "lp_deep_companion") and root.lp_deep_companion;
 pub const descriptor: abi.Descriptor = if (enabled) microzig.options.hal.lp_companion_descriptor orelse

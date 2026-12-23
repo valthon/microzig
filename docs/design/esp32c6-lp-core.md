@@ -199,7 +199,18 @@ gets its clock back and the error; a PLL caller is left with both clocks at
 undivided XTAL and the ROM at 40 ticks per microsecond.
 `Config.apply` to PLL also brings both clocks to undivided XTAL before any
 pending calibration. It panics on timeout with the clocks still at undivided
-XTAL. Only successful BBPLL calibration clears the pending state. The HAL
+XTAL. Only successful BBPLL calibration clears the pending state.
+Ordinary HP sleep drops USB pads before the PMU request and keeps them off if
+BBPLL calibration fails. Software o-code also runs with the pads off during
+companion cold startup. The pads stay off only when the BBPLL calibration
+fails; either failure is reported through the companion startup result. The
+companion bench sleep
+entry accepts the default `.refuse` policy and can keep the pads enabled so a
+PMU rejection can be reported over the same USB session. Ordinary sleep
+accepts `.detach` and `.detach_and_wait_for_host` with enabled pads. After a
+drop and with a good PHY clock, it holds for 10 ms before reattaching.
+`Diagnostics.usb_bus_reset` records the reset wait outcome on return if a host
+was counted. Companion cold start reattaches without host accounting. The HAL
 serializes these transitions with interrupts masked.
 [C6 TRM v1.2 §8.2.4.1][trm]
 [ESP-IDF v6.1.1 rtc_clk.c](https://github.com/espressif/esp-idf/blob/v6.1.1/components/esp_hw_support/port/esp32c6/rtc_clk.c)
