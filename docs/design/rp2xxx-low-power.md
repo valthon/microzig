@@ -1,8 +1,9 @@
-# RP2xxx sleep, dormant and POWMAN low power (design)
+# RP2xxx sleep, dormant and POWMAN low power
 
 Covers: port/raspberrypi/rp2xxx/src/hal.zig, port/raspberrypi/rp2xxx/src/hal/low_power.zig, port/raspberrypi/rp2xxx/src/hal/clocks.zig, port/raspberrypi/rp2xxx/src/hal/clocks/, port/raspberrypi/rp2xxx/src/hal/pll.zig, port/raspberrypi/rp2xxx/src/hal/resets.zig, port/raspberrypi/rp2xxx/src/hal/always_on_timer.zig, port/raspberrypi/rp2xxx/src/hal/rtc.zig, port/raspberrypi/rp2xxx/src/hal/gpio.zig, port/raspberrypi/rp2xxx/src/hal/multicore.zig, port/raspberrypi/rp2xxx/src/hal/time.zig, port/raspberrypi/rp2xxx/src/hal/system_timer.zig, port/raspberrypi/rp2xxx/src/hal/watchdog.zig, port/raspberrypi/rp2xxx/src/hal/uart.zig, port/raspberrypi/rp2xxx/src/hal/usb.zig, port/raspberrypi/rp2xxx/src/hal/dma.zig, port/raspberrypi/rp2xxx/ld/rp2350/, port/raspberrypi/rp2xxx/tools/pio-hwtest/
 
-Status: design for issue #190. Datasheets: RP2040 Datasheet and RP2350 Datasheet (current
+Status: implemented. The self-test passes on a Pico 2 W (Arm and RISC-V) and a XIAO RP2040.
+Datasheets: RP2040 Datasheet and RP2350 Datasheet (current
 Raspberry Pi releases), cited as "2040 §x" and "2350 §x". SDK: pico-sdk 2.3.1
 `src/rp2_common/pico_low_power/low_power.c` (cited `low_power.c:N`) and
 `hardware_powman/powman.c` (cited `powman.c:N`). A statement marked *hypothesis* is not in a

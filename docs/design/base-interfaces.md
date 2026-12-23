@@ -166,7 +166,6 @@ Each dispatched interface has a local `TestDevice`. Port names refer to the `dri
 | I2C_Device | STM32F103 `I2C_Device` | Each transaction uses the configured timeout or defaults to 100 ms when it is null. Combined calls use separate write and read transactions with a fresh budget for each. An empty read still sends the read address and discards one byte if the target acknowledges. A finite poll limit applies if the clock is unavailable or stalled. Receive recovery preserves the original error, discards buffered bytes, and resets the peripheral if its STOP fails to clear. |
 | I2C_Device | `port/stmicro/stm32/src/hals/common/i2c_v2.zig:I2C_Device` | Each standalone chunk gets a fixed 100 ms budget. Combined calls validate matching vector counts and `u8` chunk lengths before starting, then give the write and read phases of each pair their own 100 ms budgets. A finite poll limit applies if the clock is unavailable or stalled. |
 | I2C_Device | `port/nxp/mcx/src/mcxn947/hal/flexcomm/LP_I2C.zig:LP_I2C.i2c_device` | It submits the combined write and read in one transfer. It bounds each wait for TX space and RX data with a software poll budget. Limit the total across all RX chunks to `get_fifo_sizes().tx * 256` bytes. |
-| I2C_Device | `examples/nordic/nrf5x/src/selftest/sense.zig:ImuBus` | It stages one chunk per direction in DMA storage and has no standalone read slot. |
 | StreamDevice | `port/espressif/esp/src/hal/uart.zig:Stream` | UART uses an optional per-call deadline, and a successful write enqueues bytes whose final stop bit can be awaited with `port/espressif/esp/src/hal/uart.zig:UART.flush_blocking`. |
 
 MCX LPI2C bounds STOP polling and checks controller errors in the same status sample
@@ -262,7 +261,7 @@ A hardware abort ends a STOP wait even if no STOP was observed.
 
 | Interface | Consumer | Calls and obligations |
 | --- | --- | --- |
-| BlockDevice | Planned FatFs and USB mass storage adapters | Read and write logical blocks, get capacity with `block_count` and flush accepted writes with `sync`. The application owns initialization. |
+| BlockDevice | `examples/shared/fat_disk.zig`, the FatFs disk adapter | Read and write logical blocks, get capacity with `block_count` and flush accepted writes with `sync`. The application owns initialization. |
 | BlockMemory | Local test only | It enables writes, checks overrun and reads by byte offset. |
 | ClockDevice | A4988, DRV8825 and ULN2003 | They read time and delay between steps. |
 | ClockDevice | nRF24L01 and WS2812 | They use sleeps and poll deadlines for sends or the spacing between writes. |

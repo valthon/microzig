@@ -2,8 +2,9 @@
 
 Covers: drivers/src/base/IEEE802154_Radio.zig, port/nordic/nrf5x/build.zig, modules/openthread/
 
-Status: the [ESP package](zigbee-esp.md) is implemented. Radio and entropy wiring and
-interoperability runs are step 2.
+Status: decided. The [ESP package](zigbee-esp.md) and its [application API](zigbee-api.md) are
+implemented for the ESP32-H2 and ESP32-C6. The nRF52840 has no backend. The runs against the
+reference peers, which close #53, have not been done.
 
 ## Purpose
 

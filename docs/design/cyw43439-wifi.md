@@ -338,7 +338,7 @@ clocks up blocks `restart` forever (open question 11).
 | Port or driver with this chip | Recovery |
 | --- | --- |
 | rp2xxx `hal.drivers.WiFi` (`Cyw43439`) | `WiFi.restart` |
-| rp2xxx `hal.cyw43` and `hal.drivers.CYW43_PIO_Device`, on the older `drivers/src/wireless/cyw43/` driver | its bus cycles WL_ON in `cyw43/bus.zig:init` |
+| rp2xxx `hal.cyw43` and `hal.drivers.CYW43_PIO_Device`, on the older `drivers/src/wireless/cyw43/` driver | its bus cycles WL_ON in `cyw43/bus.zig:init_bus` |
 
 No other port in the tree drives this chip.
 

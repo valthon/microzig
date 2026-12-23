@@ -25,7 +25,7 @@ policy are not hardware timing guarantees.
 
 - `cpus/esp_riscv.zig:_start`, `init_interrupts` and vector generation: factor a
   secondary entry without repeating BSS/data initialization or global HAL init.
-- `cpus/esp_riscv/clic.zig:init_clic`, `interrupt`: retain the
+- `cpus/esp_riscv/clic.zig:init`, `interrupt`: retain the
   [CLIC contract](esp-clic.md); make all ordinary operations local-core operations.
 - `hal/system/esp32_s31.zig` and `multicore_s31.zig`: `multicore.launch_core1`, `core_id`, and doorbell
   endpoint API. These are S31 HAL facilities, not portable driver interfaces.

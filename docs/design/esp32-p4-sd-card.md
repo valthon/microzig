@@ -2,7 +2,8 @@
 
 Covers: port/espressif/esp/src/hal/sdmmc.zig, port/espressif/esp/src/hal/sdmmc/, port/espressif/esp/src/hal/cache.zig, port/espressif/esp/src/hal/ldo.zig, drivers/src/base/SD_Host.zig, drivers/src/storage/sd_card.zig, drivers/src/storage/sd_card_test.zig, examples/shared/, examples/espressif/esp/src/p4_sd_card.zig, examples/espressif/esp/src/p4_sd_ethernet.zig
 
-Status: implemented; host-tested and firmware-built, pending hardware evidence. Depends on [ESP32-P4 bring-up](esp32-p4.md).
+Status: implemented and host-tested. The raw and FAT tests, and injected aborts with recovery, pass on
+an ESP32-P4-Function-EV-Board v1.4 with a 4-bit SDHC card at 40 MHz; chip revision v3.x is built only. Depends on [ESP32-P4 bring-up](esp32-p4.md).
 
 ## Purpose
 
@@ -343,8 +344,7 @@ the CIU accepted. It uses the same IDMAC-off and guarded-reset path as a timeout
 
 The shared FAT workload retains the CH32V307 FatFs revision
 `620520d23f72b49503f7cd030a14197a3598a36a` and its configuration to preserve that example's behavior.
-ESP-IDF v6.1.1 is the reference release used for this implementation. Hardware checks remain planned;
-no card or board is available to the implementation worker.
+ESP-IDF v6.1.1 is the reference release used for this implementation.
 
 Verified locally: all 11 simulated host/logic tests, the ESP port host suite, and `p4_sd_card`
 ReleaseSmall builds for v1/v3 with `-Draw_test=false` and `-Draw_test=true`. The shared workload also

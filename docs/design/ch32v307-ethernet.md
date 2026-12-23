@@ -63,10 +63,9 @@ RM is the WCH CH32F/V20x_V30x_V31x Reference Manual V2.5, EVT is `openwch/ch32v3
   so `init` fails if PLL2 or PLL3 is already on. An HSE that cannot make 60 MHz returns `UnsupportedClock`.
 - `clocks.zig` encodes and decodes `PLLMUL` with the D8C table on the V305 and V307 (RM §3.4, `RCC_CFGR0`).
   With an 8 MHz HSE, code 0 gives 144 MHz and code 10 gives the YD board's 96 MHz. Code 15
-  is x16 on D8C. The tables represent x6.5 exactly. A board that declares its crystal frequency
-  must pass the same `hse_frequency` to `clocks.init`. Firmware with no board declaration passes its own.
-  `clocks.init` records that frequency for clock readback and the Ethernet PLL. Until then, both
-  use the board's declaration or 8 MHz.
+  is x16 on D8C. The tables represent x6.5 exactly. The crystal frequency comes from the image's
+  clock preset ([CH32V startup](ch32v-startup.md)): the board's `clock_preset`, or the application's.
+  Clock readback and this driver's PLL3 setup both read it through `clocks.hse_frequency()`.
 - All bit updates to `RCC` and `EXTEN` registers happen in the foreground.
 
 ### Checksums

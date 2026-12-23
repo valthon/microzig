@@ -2,8 +2,9 @@
 
 Covers: port/espressif/esp/build.zig, port/espressif/esp/patches/esp32_p4.zon, port/espressif/esp/ld/esp32_p4/, port/espressif/esp/src/cpus/esp_riscv/esp32_p4.zig, port/espressif/esp/src/hal.zig, port/espressif/esp/src/hal/compatibility.zig, port/espressif/esp/src/hal/cache.zig, port/espressif/esp/src/hal/clocks/hp_sys_clkrst.zig, port/espressif/esp/src/hal/clocks/esp32_p4.zig, port/espressif/esp/src/hal/system/esp32_p4.zig, port/espressif/esp/src/hal/ldo.zig, port/espressif/esp/src/boards/esp32_p4_function_ev_board.zig, tools/esp-image/src/, examples/espressif/esp/src/selftest_p4.zig
 
-Status: core bring-up implementation. Bench qualification is pending. The core reuses the
-CLIC layer and HP_SYS_CLKRST clock code introduced by PR #200.
+Status: implemented. `selftest_p4` passes on an ESP32-P4-Function-EV-Board v1.4 with chip revision
+v0.1. Chip revision v3.x and board v1.5 are built only. The core reuses the S31's CLIC layer and
+HP_SYS_CLKRST clock code.
 
 ## Purpose
 
@@ -33,12 +34,12 @@ Sources:
 
 | Topic | Pick and reason |
 | --- | --- |
-| Chip revision | v3.x first, v1.x selected at build time with `-Dp4_revision=v1`. IDF builds the two separately: v3.x "is not compatible with 0.x and 1.x" (`esp_hw_support/port/esp32p4/Kconfig.hw_support:1-11`). The board in hand may carry either: the v1.5.2 board guide does not name the revision, and the P4X board carries v3.1 or later. The revision is the first bench reading: in eFuse `RD_MAC_SYS_2`, major = bit 23 above bits 5:4 and minor = bits 3:0 (Errata, chip identification; IDF `hal/esp32p4/include/hal/efuse_ll.h:83`, `efuse/esp32p4/esp_efuse_table.csv:237-247`); the other revision is built and kept compiling, and is marked built-only until a board runs it. |
+| Chip revision | v3.x first, v1.x selected at build time with `-Dp4_revision=v1`. IDF builds the two separately: v3.x "is not compatible with 0.x and 1.x" (`esp_hw_support/port/esp32p4/Kconfig.hw_support:1-11`). A board may carry either: the v1.5.2 board guide does not name the revision, and the P4X board carries v3.1 or later. The revision is in eFuse `RD_MAC_SYS_2`, major = bit 23 above bits 5:4 and minor = bits 3:0 (Errata, chip identification; IDF `hal/esp32p4/include/hal/efuse_ll.h:83`, `efuse/esp32p4/esp_efuse_table.csv:237-247`); a revision that no board has run is marked built-only. |
 | What the revision changes | App RAM layout, bootloader `iram_loader_seg` start, ROM symbol set, the CLIC threshold access, the CPU ceiling and the Zb extensions (Guide §1.1, §1.5). Table [Revision deltas](#revision-deltas). Peripheral register layouts for EMAC are identical between IDF's `hw_ver1` and `hw_ver3` headers; SD/MMC differs only in how fields are grouped (`soc/esp32p4/register/hw_ver{1,3}/soc/sdmmc_struct.h`). |
 | SVD | esp-pacs `esp32p4` SVD, byte-identical, provenance in the port README, with a `patches/esp32_p4.zon` for anything missing, as the S31 does. Which revision the SVD describes is checked against IDF's `hw_ver3` headers before use. |
 | CPU features | `m,a,f,c,zicsr,zifencei` for both revisions, plus `b` (Zba, Zbb, Zbs) on v3: IDF builds v3 with `rv32imafcb` and v1 with `rv32imafc` (`soc/project_include.cmake:17-22`; Guide §1.1). Zcb stays out: no source splits it by revision and IDF does not enable it. Zcmp stays out, as on the S31: IDF sets `SOC_CPU_ZCMP_WORKAROUND`, `SOC_CPU_ZCMP_PUSH_REVERSED` and `SOC_CPU_ZCMP_POPRET_ISSUE` (`soc/esp32p4/include/soc/soc_caps.h:191-222`). The PIE and hardware-loop extensions are not used. |
 | Float ABI | `ilp32f`, as on the S31, so IDF blobs can link later. The FP save rule of [esp-clic.md](esp-clic.md) applies; IDF flags the same `SOC_CPU_HAS_FPU_EXT_ILL_BUG`. |
-| Boot | App image in the factory application partition (0x10000 in IDF's single-app layout) behind the IDF second-stage bootloader at flash offset 0x2000 (`esp_rom/esp32p4/Kconfig.soc_caps.in:94-96`). Image chip id 0x0012 (`bootloader_support/include/esp_app_format.h:27`). Minimum and maximum chip revision 300 and 399 for v3, 0 and 199 for v1 (`Kconfig.hw_support:13-45, 66-69`). IDF's v3 default minimum is 301; MicroZig uses IDF's `ESP32P4_REV_MIN_300` option so a v3.0 chip also runs, with the v3.0 erratum in [LDO](#ldo). The bootloader already on the board is used as is; the first bench step reads its header. |
+| Boot | App image in the factory application partition (0x10000 in IDF's single-app layout) behind the IDF second-stage bootloader at flash offset 0x2000 (`esp_rom/esp32p4/Kconfig.soc_caps.in:94-96`). Image chip id 0x0012 (`bootloader_support/include/esp_app_format.h:27`). Minimum and maximum chip revision 300 and 399 for v3, 0 and 199 for v1 (`Kconfig.hw_support:13-45, 66-69`). IDF's v3 default minimum is 301; MicroZig uses IDF's `ESP32P4_REV_MIN_300` option so a v3.0 chip also runs, with the v3.0 erratum in [LDO](#ldo). The bootloader already on the board is used as is. |
 | Default CPU clock | 400 MHz on v3, 360 MHz on v1 (IDF app defaults, `esp_system/port/soc/esp32p4/Kconfig.cpu:1-23`). The bootloader hands over at 100 MHz on v3 and 90 MHz on v1 (`bootloader/Kconfig.projbuild:39-43`). |
 | CPU module | `esp_riscv.zig` stays the one CPU module, with the CLIC path of [esp-clic.md](esp-clic.md) and its [P4 deltas](esp-clic.md#p4-deltas). |
 | Internal RAM and cache | Internal L2MEM is reached by the CPU through the L1 data cache (`SOC_CACHE_INTERNAL_MEM_VIA_L1CACHE`, `soc_caps.h:189`; TRM §9.3.3.2), and DMA bypasses it. This is the property the CH32V307 never had, so every DMA buffer rule in the SD and Ethernet docs comes from it. [Cache](#cache) below. |
@@ -311,7 +312,7 @@ SD and Ethernet evidence is in their docs.
 
 | Claim | Check |
 | --- | --- |
-| Console | `uart0` or `usj` report identifies the selected console; host selection tests and self-test builds for both board and silicon families; hardware run pending |
+| Console | `uart0` or `usj` report identifies the selected console; host selection tests and self-test builds for both board and silicon families; UART console run on a v1.4 board |
 | UART divider | host tests for XTAL selector 0, 40 MHz and 300/9600/115200/1000000/2500000 baud; no dependence on CPU clock |
 | image boots | banner with chip revision, MAC, configured L2 size and raw `l2_at_entry`; `esp-image` host test for id 0x0012 and the revision fields |
 | CPU features | FP multiply-add; on v3 a Zba, a Zbb and a Zbs instruction give known results |
@@ -325,7 +326,6 @@ SD and Ethernet evidence is in their docs.
 
 ## Open questions
 
-- Which chip revision is on the board in hand (first bench reading).
 - The VO4 reset state is not documented; the SD host always programs it.
 - The DS says RMII may be routed through the GPIO matrix (Table 2-8 footnote); IDF uses fixed IO MUX pins.
   Phase 1 uses the IO MUX pins, which the board wires.
@@ -370,7 +370,7 @@ The design review checked these tables against the C6 prior art and IDF before i
 | --- | --- | --- |
 | 12.4 baud divider, 8-bit predivider | IDF P4 `_uart_ll_set_baudrate` | host standard-rate tests |
 | XTAL selector 0 | IDF P4 `uart_ll_set_sclk` | host source test; startup clock independence |
-| GPIO37/38 UART0; bridge connector on v1.4 | esp-dev-kits `user_guide_v1.4.rst` ports/J1 tables | builds only; bench pending |
+| GPIO37/38 UART0; bridge connector on v1.4 | esp-dev-kits `user_guide_v1.4.rst` ports/J1 tables | console output on a v1.4 board |
 
 No new portable interface or interrupt state machine is introduced. The v1.4
 UART console must be called from foreground code; it does not provide the USJ

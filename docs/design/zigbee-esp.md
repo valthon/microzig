@@ -2,9 +2,9 @@
 
 Covers: modules/zigbee/, drivers/src/base/IEEE802154_Radio.zig, drivers/src/kv_store.zig, modules/foundation-libc/, examples/espressif/esp/build.zig
 
-Status: the package is implemented. Step 2 wires the ESP32-H2, ESP32-C6 and XIAO ESP32-C6
-coordinator and sleepy end-device examples to the radio. The hardware run against the SDK's
-reference peers is pending.
+Status: the package is implemented. The coordinator and sleepy end-device examples run on the radio
+on the ESP32-H2, ESP32-C6 and XIAO ESP32-C6, and every pairing of them forms and joins. The run
+against the SDK's reference peers has not been done.
 
 ## Purpose
 
@@ -678,7 +678,8 @@ CCM vectors through PSA, and an ECDH round on both curves through the core's wea
 
 The core cannot run on the host, so there is no in-memory network.
 
-The hardware run is pending. Run each item with our device in both roles where it has two:
+The run against the reference peers has not been done. Run each item with our device in both roles
+where it has two:
 
 1. Our coordinator forms a network; the SDK's `on_off_light` (router) and `light_sleep_end_device`
    join, and on/off commands from the SDK sleepy switch reach the light. Configure the SDK light

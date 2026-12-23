@@ -67,43 +67,44 @@ Sections, in order (leave out a section that does not apply; never leave a headi
 | [ESP32-C3 deep sleep](esp32c3-sleep.md) | RTC timer and GPIO wake, boot cause, retained memory, and recovery |
 | [ESP32-H2 sleep and low-power support](esp32h2-sleep.md) | PMU sleep, wake sources, LP timer, RTC watchdog, and USB recovery |
 | [ESP32-C6 LP core across deep sleep](esp32c6-lp-core.md) | Independent LP execution, boot attach, deep wake and retained results and faults |
+| [ESP RTOS](esp-rtos.md) | task lifecycle, blocking waits, tick service and scheduler placement |
 | [ESP radio stack and coexistence](esp-radio.md) | common radio lifetime, coexistence adapter, blob OS interface |
+| [RTT logging](rtt.md) | SEGGER RTT control block and locks on Arm and RISC-V |
 | [USB device stack](usb-device.md) | portable USB device core, controller ports, and class drivers |
 | [Network and lwIP](network.md) | lwIP build, Ethernet netifs, buffer ownership and execution context |
 | [CYW43439 Wi-Fi lifecycle](cyw43439-wifi.md) | station and access point phases, failed AP start and stop, teardown retry |
 | [DHCPv4 server](dhcp-server.md) | the shared access point DHCP server module and its callers |
 | [Base driver interfaces](base-interfaces.md) | portable driver contracts, HAL adapters and consumers |
-| [Inertial measurement units](imu.md) | generic IMU interface, FIFO streaming, chip timestamps, motion events (design) |
-| [Attitude estimation](attitude.md) | Fusion AHRS over the IMU interface, gap handling, board mount measurement (design) |
+| [Inertial measurement units](imu.md) | generic IMU interface, FIFO streaming, chip timestamps, motion events |
+| [Attitude estimation](attitude.md) | Fusion AHRS over the IMU interface, gap handling, board mount measurement |
 | [nRF52840 IEEE 802.15.4 radio](ieee802154.md) | portable 802.15.4 interface and nRF52840 driver |
 | [IEEE 802.15.4 sniffer](ieee802154-sniffer.md) | live Wireshark capture over any 802.15.4 radio |
 | [IEEE 802.15.4 enhanced MAC](ieee802154-enhanced.md) | secured enhanced ACKs, CSL, timed transmit and receive for Thread |
 | [nRF52840 Bluetooth LE](nrf-ble.md) | SoftDevice Controller glue, MPSL ownership, shared BLE host |
-| [nRF52840 Bluetooth LE and IEEE 802.15.4 coexistence](nrf-ble-ieee802154-coex.md) | MPSL timeslots for the 802.15.4 driver, resource moves, preemption outcomes (design) |
+| [nRF52840 Bluetooth LE and IEEE 802.15.4 coexistence](nrf-ble-ieee802154-coex.md) | MPSL timeslots for the 802.15.4 driver, resource moves, preemption outcomes |
 | [ESP shared registers and the SYSTIMER counter read](esp-shared-registers.md) | atomic updates of multi-owner ESP registers, bounded counter snapshot |
 | [Key-value flash store](kv-store.md) | power-loss-safe store on raw flash, flash backends per port |
 | [ESP32-C6/H2 IEEE 802.15.4 radio](esp-ieee802154.md) | portable radio implementation design, ESP MAC backend and harness |
 | [ESP32-C6 IEEE 802.15.4 coexistence](esp-ieee802154-coex.md) | selecting portable MAC coexistence with Wi-Fi, BLE or both, live shared reset and hardware qualification |
 | [ESP32-H2 BLE controller](esp32-h2-ble.md) | Shared C6/H2 BLE controller core and the H2 opt-in |
-| [CH32V307 Ethernet](ch32v307-ethernet.md) | built-in MAC and 10BASE-T PHY as a network link (design) |
+| [CH32V307 Ethernet](ch32v307-ethernet.md) | built-in MAC and 10BASE-T PHY as a network link |
 | [Portable SD card](sd-card.md) | SD protocol, host contract, block device consumers |
-| [CH32V307 SD card](ch32v307-sd-card.md) | SDIO host, SD protocol, block devices, pins shared with Ethernet (design) |
+| [CH32V307 SD card](ch32v307-sd-card.md) | SDIO host, SD protocol, block devices, pins shared with Ethernet |
 | [Thread over OpenThread](openthread.md) | OpenThread platform layer over the 802.15.4 interface |
 | [OpenThread radio co-processor](openthread-rcp.md) | Spinel over HDLC to a Linux Thread host, frame counters across host restarts, CDC and UART transport |
-| [RP2350 SHA-256 accelerator](rp2350-sha256.md) | engine lease, CPU and DMA feed, std-shaped hash type (design) |
-| [RP2350 Non-secure images](rp2350-non-secure.md) | what `hal.init` does in a Non-secure image, the Secure-stage contract, the launcher self-test (design) |
+| [RP2350 SHA-256 accelerator](rp2350-sha256.md) | engine lease, CPU and DMA feed, std-shaped hash type |
+| [RP2350 Non-secure images](rp2350-non-secure.md) | what `hal.init` does in a Non-secure image, the Secure-stage contract, the launcher self-test |
 | [Thread on the ESP32-C6 and ESP32-H2](esp-openthread.md) | Thread 1.4 radio contracts on the ESP MAC, crypto accelerators, entropy, examples (design) |
-| [Zigbee stack choice](zigbee.md) | candidate stacks, licences and porting surface for Zigbee (proposal) |
-| [Zigbee on ESP](zigbee-esp.md) | ESP Zigbee package over the 802.15.4 interface and the pending hardware integration |
-| [Zigbee application API](zigbee-api.md) | portable endpoints, clusters, attributes, commands and commissioning over a Zigbee backend (design) |
-| [ESP CLIC trap path and interrupt API](esp-clic.md) | CLIC levels, threshold and nesting for the S31 and P4, consumer trace (design) |
-| [ESP32-S31 bring-up](esp32-s31.md) | Phase 1 target and board, plus Phase 2 PSRAM, RAM reclaim, PLL_F240M and memory protection; [implemented Phase 3](esp32-s31-multicore.md) for core 1, per-core CLIC, cross-core signalling and core-0 RTOS FP contexts; passes on the Waveshare ESP32-S31-Zero |
+| [Zigbee stack choice](zigbee.md) | candidate stacks, licences, porting surface, and why the ESP Zigbee core |
+| [Zigbee on ESP](zigbee-esp.md) | ESP Zigbee package over the 802.15.4 interface: radio, alarms, datasets and crypto |
+| [Zigbee application API](zigbee-api.md) | portable endpoints, clusters, attributes, commands and commissioning over a Zigbee backend |
+| [ESP CLIC trap path and interrupt API](esp-clic.md) | CLIC levels, threshold and nesting for the S31 and P4, consumer trace |
+| [ESP32-S31 bring-up](esp32-s31.md) | target, board, clocks and regulator step, TRNG, PSRAM, RAM reclaim and memory protection |
 | [ESP32-S31 multicore and FP contexts](esp32-s31-multicore.md) | One-shot secondary launch, local CLIC, FROM_CPU doorbells and eager core-0 task FP state |
-| [ESP32-S31 peripheral phase](esp32-s31-peripherals.md) | Clock/reset leases and finite SRAM GDMA on HP AHB, AXI and LP AHB implemented and host-tested; board checks built only; later peripheral clients remain planned |
-| [ESP32-P4 bring-up](esp32-p4.md) | P4 core 0, revisions, clocks, cache, LDO, Function-EV-Board, interface changes for SD and Ethernet (design) |
-| [ESP32-P4 SD card](esp32-p4-sd-card.md) | SD/MMC host as the second `SD_Host`, cache rules, data-arming and alignment changes (design) |
-| [ESP32-P4 Ethernet](esp32-p4-ethernet.md) | EMAC and IP101GRI as the second Ethernet `Link`, portable clause 22 PHY, RX checksum offload (design) |
-| [ESP32-S31 bring-up](esp32-s31.md) | phase-1 target, HP_SYS_CLKRST clocks and regulator step, TRNG, USJ and board (design) |
-| [RP2xxx sleep, dormant and POWMAN low power](rp2xxx-low-power.md) | RP2040/RP2350 sleep and dormant entry, clock restore, wake sources, POWMAN P1 restart and wake reason (design) |
-| [WCH CH32V ADC, timers, flash, watchdogs, RTC and CAN](ch32v-peripherals.md) | CH32V20x/V30x HAL drivers, family differences, USBD and CAN sharing (design) |
-| [CH32V startup and time base](ch32v-startup.md) | clock handoff, time-base ownership, startup profiles and driver admission (design) |
+| [ESP32-S31 peripheral phase](esp32-s31-peripherals.md) | clock and reset leases, GDMA on three buses, and the plan for the peripheral drivers |
+| [ESP32-P4 bring-up](esp32-p4.md) | P4 core 0, revisions, clocks, cache, LDO, Function-EV-Board, interface changes for SD and Ethernet |
+| [ESP32-P4 SD card](esp32-p4-sd-card.md) | SD/MMC host as the second `SD_Host`, cache rules, data-arming and alignment changes |
+| [ESP32-P4 Ethernet](esp32-p4-ethernet.md) | EMAC and IP101GRI as the second Ethernet `Link`, portable clause 22 PHY, RX checksum offload |
+| [RP2xxx sleep, dormant and POWMAN low power](rp2xxx-low-power.md) | RP2040/RP2350 sleep and dormant entry, clock restore, wake sources, POWMAN P1 restart and wake reason |
+| [WCH CH32V ADC, timers, flash, watchdogs, RTC and CAN](ch32v-peripherals.md) | CH32V20x/V30x HAL drivers, family differences, USBD and CAN sharing |
+| [CH32V startup and time base](ch32v-startup.md) | clock handoff, time-base ownership, startup profiles and driver admission |

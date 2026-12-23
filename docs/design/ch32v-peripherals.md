@@ -1,4 +1,4 @@
-# WCH CH32V ADC, timers, flash, watchdogs, RTC and CAN (design)
+# WCH CH32V ADC, timers, flash, watchdogs, RTC and CAN
 
 Covers: port/wch/ch32v/src/hals/, port/wch/ch32v/src/cpus/main.zig, port/wch/ch32v/src/boards/, examples/wch/ch32v/
 
@@ -14,7 +14,7 @@ burst transfers, 256-byte fast flash pages, CAN hardware filters and receive FIF
 This design does not cover the DAC, TKEY, OPA, the user option bytes (read protection, write
 protection, IWDG hardware mode), dual ADC mode, or time-triggered CAN.
 
-The CH32V103 drivers are not part of #189's PRs: the V103 has no deadline clock, and every driver
+None of these peripherals has a CH32V103 driver: the V103 has no deadline clock, and every driver
 here bounds its waits with one (Invariants). `hals/ch32v103.zig` does not start `time` ("SysTick
 driver differs on 103, so time is not enabled here") and declares no `default_interrupts`, and
 `chips/ch32v103.svd` models only `STK_CTLR` for SysTick, no counter register. The V103 column of
@@ -31,7 +31,7 @@ defects become the rules under Invariants.
 
 ## Code map
 
-Planned files, all in `port/wch/ch32v/src/hals/`, exported from `ch32v20x.zig` and `ch32v30x.zig`
+All in `port/wch/ch32v/src/hals/`, exported from `ch32v20x.zig` and `ch32v30x.zig`
 where the family has the peripheral:
 
 - `adc.zig:Adc(comptime unit)`: calibration, single reads, DMA scans, continuous DMA, internal
@@ -46,7 +46,8 @@ where the family has the peripheral:
   interrupt-driven receive ring and transmit slots, and the CAN-only vectors (CAN1_RX1 37,
   CAN1_SCE 38, CAN2_TX 79, CAN2_RX0 80, CAN2_RX1 81, CAN2_SCE 82). Shaped like
   `port/espressif/esp/src/hal/twai.zig`.
-- `irq_share.zig`: the handlers for vectors 35 and 36, shared by USBD and CAN1 on V20x and V30x.
+- `irq_share.zig`: the handlers for vectors 35 and 36, shared by USBD and CAN1 on V20x and V30x;
+  internal, not exported.
 - `time.zig`: the selected HAL time base and its deadline constructors.
 - `claim.zig`: `hal.Claim` holds one peripheral instance's claimed flag.
 - `dma_bounds.zig`: `check(address, count, element_size)` validates the DMA1 memory-side range
@@ -1117,17 +1118,15 @@ it.
 
 - **Packet memory.** With CAN in use, USBD owns the low 384 B of the shared 512 B SRAM and the CAN
   filters the high 128 B; with CAN1 and CAN2 both in use, USBD owns the low 256 B and the filters
-  the high 256 B (RM §21.2.2). `usbd.zig` today allocates up to the full 512 B (`Pma.size = 512`,
-  checked only by `assert` in `pma_alloc`). PR3 makes the limit a comptime value: 384 B when the
-  firmware uses CAN1 only, 256 B when it uses CAN2, and 256 B on variants that may need the SDK
+  the high 256 B (RM §21.2.2). The USBD limit is a comptime value
+  (`can_resources.zig:pma_limit`): 384 B when the firmware uses CAN1 only, 256 B when it uses CAN2, and 256 B on variants that may need the SDK
   copy. CAN firmware declares `pub const ch32v_can: microzig.hal.can.Use = .can1` (CAN1 only) or
   `.can2` (permits both controllers) in its root. The same value limits PMA and controls which CAN
   instances can initialize. The target identifies the silicon variant at comptime. With no
   declaration the full 512 B is available to USB.
-- **BTABLE sizing (PR3 prerequisite).** `usbd.zig` reserves a fixed 64 B buffer description table
-  (`Btable.size`, `pma_next = Btable.size`). With CDC that totals 272 B (BTABLE 64, EP0 64, CDC
-  notification 16, bulk OUT 64, bulk IN 64), over the 256 B limit of the QT Py (V20x_D6, SDK copy).
-  PR3 sizes the BTABLE to 8 B × (highest endpoint number in use + 1), since an endpoint's entry
+- **BTABLE sizing.** A buffer description table for all eight endpoints takes 64 B. With CDC that
+  would total 272 B (BTABLE 64, EP0 64, CDC notification 16, bulk OUT 64, bulk IN 64), over the 256 B
+  limit of the QT Py (V20x_D6, SDK copy). `usbd.PolledConfigured` sizes the BTABLE to 8 B × (highest endpoint number in use + 1), since an endpoint's entry
   sits at offset 8 × its number (`usbd.zig:Btable`). CDC's endpoint numbers come from
   `core/src/core/usb.zig:next_ep`: EP0 and 1..3 with `unique_endpoints` (BTABLE 32 B, CDC total
   240 B). CDC requires this option with `PolledConfigured` because disabling it pairs interrupt
@@ -1136,7 +1135,7 @@ it.
   `usb.Configuration` and constructs the controller and PMA layout together. It checks the
   table and all aligned endpoint buffers against the PMA limit at comptime. Its `poll` accepts
   only the resulting `Device.Controller` type. The legacy USB-only `Polled` API keeps the
-  configured endpoint capacity, runtime allocation bound, and the EPR type selected on the
+  configured endpoint capacity (`max_endpoints_count`, which also sizes its BTABLE), runtime allocation bound, and the EPR type selected on the
   first open. Use `PolledConfigured` for compile-time checks of the shared EPR type.
 - **Shared vectors.** IRQ 35 is USB_HP or CAN1_TX, IRQ 36 USB_LP or CAN1_RX0 (RM §9.3 Table 9-2;
   `qingkev4-rv32imac.zig: USB_HP_CAN1_TX`, `USB_LP_CAN1_RX0`). When CAN is enabled, `irq_share.zig`
@@ -1370,7 +1369,9 @@ DMA ordering and cleanup after admission.
   after a transfer error does not release the software reservation.
 - `port/wch/ch32v/src/hals/time.zig`: common deadline timeline backed by the selected
   TIM2 or SysTick counter.
-- `port/wch/ch32v/src/hals/usbd.zig`: the packet-memory allocator and fixed BTABLE that PR3 sizes.
+- `port/wch/ch32v/src/hals/usbd.zig`: the packet-memory allocator, the BTABLE (sized to
+  the endpoints in use by `PolledConfigured`, to `max_endpoints_count` by the legacy `Polled`), and
+  the smaller limit with CAN. `Polled` does not compile with CAN.
 - WCH EVT library (`ch32v20x_adc.c`, `_tim.c`, `_flash.c`, `_iwdg.c`, `_wwdg.c`, `_rtc.c`, `_bkp.c`,
   `_can.c`, `_dbgmcu.c`): register sequences and undocumented behaviour; the defects listed under
   Invariants are not copied.
@@ -1396,9 +1397,6 @@ compile-only until a bench board runs them; a PR that ships them says so.
 
 ## Open questions
 
-- PR split (decided): PR1 ADC and timers; PR2 flash, IWDG/WWDG, RTC/BKP/PWR and reset cause; PR3
-  CAN with the USBD packet-memory limit, BTABLE sizing, the shared-vector handlers and the USBD
-  interrupt-mask change.
 - Should the SDK's ADC calibration offset be on by default, given that the RM does not document it?
 - The first QT Py `selftest_adc` sweep found Vrefint stable at the earliest measured sample with
   register and call overhead. A single board at room temperature does not establish a setup
@@ -1407,7 +1405,7 @@ compile-only until a bench board runs them; a PR that ships them says so.
 - The beyond-R0WAIT flash fetch stall and the block erase deadline still need characterization.
   Use the SysTick-profile `selftest_flash` measurements.
 - CH32V103: a time base first (the V103 HAL starts no clock today, and its SVD models no SysTick
-  counter), then these drivers for the V103. Not part of #189's PRs.
+  counter), then these drivers for the V103.
 - The V208 and V30x datasheets (CH32V208DS0, CH32V307DS0) are not read: their
   LSI bounds, zero-wait sizes, program/erase limits and flash and ADC timings use the V203 figures
   or the nominal size until they are.

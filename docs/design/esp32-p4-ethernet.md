@@ -2,7 +2,8 @@
 
 Covers: port/espressif/esp/src/hal/emac.zig, port/espressif/esp/src/hal/emac/, drivers/src/net/phy_c22.zig, drivers/src/net/phy_ip101.zig, drivers/src/net/frame_checksum.zig, port/wch/ch32v/src/hals/eth/checksum.zig, examples/shared/, examples/espressif/esp/src/p4_ethernet_echo.zig, examples/espressif/esp/src/p4_sd_ethernet.zig
 
-Status: implemented; host-tested and firmware-built, awaiting board validation. Depends on [ESP32-P4 bring-up](esp32-p4.md).
+Status: implemented and host-tested. DHCP, ping and TCP echo run at 100 Mbit/s full duplex on an
+ESP32-P4-Function-EV-Board v1.4; chip revision v3.x is built only. Depends on [ESP32-P4 bring-up](esp32-p4.md).
 
 ## Purpose
 
@@ -319,32 +320,27 @@ without reported errors. The verification image used the UART console and no
 diagnostic probe. Host tests cover reset readiness, RX activation, split-address
 write order, publication on repeated activation and readback failure.
 
-The following broader wire tests remain bench evidence to collect, including
-proof of the uncached alias under the listed stress conditions.
-
 - Host tests: ring and RDES4 decode with the RX decision table, `Phy` against a simulated clause 22 PHY
   (resolution, latch, lost or incomplete negotiation before mode confirmation, parallel detection, pause,
   reset timeout, a transient MDIO error retried without a
   state change, three failed steps to `failed` and its timed return to `resetting` with the EMAC taken to
   `link_down`), `phy_ip101` decode (register 30 values 1 and 5 to 10 Mbit/s, 2 and 6 to 100 Mbit/s, any
   other to null, and the page-select write first), pause watermarks, `frame_checksum` (moved).
-- On the Function-EV-Board, against a 100 Mbit/s full-duplex switch port: PHY ID at address 1, DHCP, TCP
-  echo with data checked in both directions, link-up after power cycle, reset and cable replug, a UDP
-  flood (RX overflow counted, echo intact), a partner with autonegotiation off and forced to 100 and to 10 Mbit/s half duplex (the bench host's `ethtool -s … autoneg off`), which must come up at that speed through the IP101 vendor status, and with ANLPAR logged to show what the PHY reports there,
+- Not yet collected on the Function-EV-Board, against a 100 Mbit/s full-duplex switch port: link-up after
+  a power cycle and a cable replug, a UDP flood (RX overflow counted, echo intact, uncached alias coherent), a partner with autonegotiation off and forced to 100 and to 10 Mbit/s half duplex (the bench host's `ethtool -s … autoneg off`), which must come up at that speed through the IP101 vendor status, and with ANLPAR logged to show what the PHY reports there,
   frames with bad IPv4 and TCP checksums from the host that the link drops, UDP with a bad checksum that
   lwIP drops, IPv4 UDP with checksum 0 ("none", RFC 768) that must be delivered, a fragmented ping, and, against a full-duplex partner with flow control, a capture of the pause
   frames while the RX ring is held below the low watermark (one per pause low threshold) and the zero-quanta
   pause on release.
-- TX offload measurement: with `TSF` set, send TCP frames of 64, 256, 1024 and 1514 bytes with `CIC` = 3 and
+- Not yet collected: a TX offload measurement. With `TSF` set, send TCP frames of 64, 256, 1024 and 1514 bytes with `CIC` = 3 and
   compare the wire checksums from the host capture. If full frames are inserted correctly, TX offload is
-  turned on in the same PR and this doc changes.
-- Shared SD-plus-Ethernet example under TCP echo load, as on the CH32V307.
+  turned on and this doc changes.
 
 ## Open questions
 
 - Does RDES4 flag an IPv4 UDP datagram with checksum 0 as a payload error? If it does, the RX decision
   table changes that row to "deliver; lwIP checks" for UDP (bench test above).
-- TX checksum insertion with 256-byte TX FIFO (measured, above).
+- TX checksum insertion with 256-byte TX FIFO (not yet measured; the driver leaves `CIC` at 0).
 
 ## Combined example
 
@@ -352,8 +348,8 @@ proof of the uncached alias under the listed stress conditions.
 `p4_ethernet_echo`. The shared SD application continuously compares blocks 0–1
 without writing, polling the network from the SD wait hook. Both use `board.console`
 for v1.4 UART0 and v1.5 USB Serial/JTAG. Firmware builds cover both board selections
-and chip revisions v1 and v3; simultaneous SD comparisons under TCP echo load
-remain bench evidence to collect, with no hardware available for this change.
+and chip revisions v1 and v3. On a v1.4 board, TCP echo ran without errors while
+the SD reads were compared.
 
 ### Address publication on link-up
 

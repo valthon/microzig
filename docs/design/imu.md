@@ -1,4 +1,4 @@
-# Inertial measurement units (design)
+# Inertial measurement units
 
 Covers: drivers/src/base/IMU.zig, drivers/src/imu/, drivers/src/sensor/LSM6DS3TR_C.zig, drivers/src/sensor/MPU_6050.zig, drivers/src/sensor/ICM_20948.zig, drivers/src/root.zig, port/nordic/nrf5x/src/hal/drivers.zig, port/nordic/nrf5x/src/boards/xiao_nrf52840_sense.zig, examples/nordic/nrf5x/src/selftest/sense.zig
 

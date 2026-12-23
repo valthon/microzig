@@ -1,13 +1,6 @@
 # ESP32-H2 BLE controller
 
-Covers: port/espressif/esp/src/hal.zig, port/espressif/esp/src/hal/rng.zig, port/espressif/esp/src/hal/clocks/esp32_h2.zig,
-port/espressif/esp/src/hal/radio/esp32_h2.zig, port/espressif/esp/src/hal/radio/esp32_h2_clock_gates.zig, port/espressif/esp/src/hal/clocks/esp32_h2_ble.zig,
-port/espressif/esp/src/hal/radio/esp32_h2_bluetooth.zig,
-port/espressif/esp/src/hal/radio.zig, port/espressif/esp/src/hal/radio/bluetooth.zig, port/espressif/esp/src/hal/radio/ble/,
-port/espressif/esp/src/hal/radio/blob_osi.zig, port/espressif/esp/src/hal/radio/shared_heap.zig, port/espressif/esp/src/hal/radio/osi.zig,
-port/espressif/esp/src/hal/radio/callback_context.zig,
-port/espressif/esp/src/hal/analog/esp32_c6.zig, port/espressif/esp/build.zig,
-port/espressif/esp/ld/ble_heap.ld, port/espressif/esp/ld/esp32_h2/, port/espressif/esp/patches/esp32_h2_ble.zon, port/espressif/esp/src/hal/systimer.zig, port/espressif/esp/src/hal/sleep_h2.zig, examples/espressif/esp/build.zig
+Covers: port/espressif/esp/src/hal.zig, port/espressif/esp/src/hal/rng.zig, port/espressif/esp/src/hal/clocks/esp32_h2.zig, port/espressif/esp/src/hal/radio/esp32_h2.zig, port/espressif/esp/src/hal/radio/esp32_h2_clock_gates.zig, port/espressif/esp/src/hal/clocks/esp32_h2_ble.zig, port/espressif/esp/src/hal/radio/esp32_h2_bluetooth.zig, port/espressif/esp/src/hal/radio.zig, port/espressif/esp/src/hal/radio/bluetooth.zig, port/espressif/esp/src/hal/radio/ble/, port/espressif/esp/src/hal/radio/blob_osi.zig, port/espressif/esp/src/hal/radio/shared_heap.zig, port/espressif/esp/src/hal/radio/osi.zig, port/espressif/esp/src/hal/radio/callback_context.zig, port/espressif/esp/src/hal/analog/esp32_c6.zig, port/espressif/esp/build.zig, port/espressif/esp/ld/ble_heap.ld, port/espressif/esp/ld/esp32_h2/, port/espressif/esp/patches/esp32_h2_ble.zon, port/espressif/esp/src/hal/systimer.zig, port/espressif/esp/src/hal/sleep_h2.zig, examples/espressif/esp/build.zig
 
 ## Purpose
 
