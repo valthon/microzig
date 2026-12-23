@@ -188,7 +188,9 @@ It also stores readings of the pad A4, which nothing on the board drives, with i
 its pull-down on. If the pull stays on under function B they are 4096 and 0; the test does not judge
 them, because the data sheet does not say what a pull does there.
 
-Unproven by this: absolute accuracy, and that the light sensor follows light.
+Unproven by this: absolute accuracy, and that the light sensor follows light. The example
+`light_and_temperature` has shown the second on the same board: from covered to a flashlight, the LEDs for the light
+went from none to all five.
 
 ## Open questions
 

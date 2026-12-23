@@ -15,6 +15,8 @@
 | `neopixel_self_test` checks the NeoPixel driver and the time sharing of its SERCOM | yes | no |
 | `adc_self_test` checks the ADC driver, the DAC and the analog sensors | yes | no |
 | `eic_self_test` checks the external interrupt driver and a timer capture of a pin | yes | no |
+| `light_and_temperature` shows the light sensor and the thermistor on the NeoPixels | yes | no |
+| `motion` shows which side is up, taps and falls, which the accelerometer reports by interrupt | yes | no |
 | `infrared` sends and receives remote-control commands and shows how near an object is | yes | no |
 | `ir_self_test` checks the infrared transmitter and receiver | yes | no |
 | `touch_self_test` checks the touch driver on pads A1 to A7 | yes | no |
