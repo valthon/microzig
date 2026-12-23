@@ -1,4 +1,5 @@
-//! A PIO instance can load a single `Bytecode`, it has to be loaded into memory
+//! A PIO instance can hold several programs, as long as they fit in its 32 words of instruction
+//! memory. Its state machines share that memory and can run the same program or different ones.
 const std = @import("std");
 
 const chip = @import("compatibility.zig").chip;

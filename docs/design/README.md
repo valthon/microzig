@@ -93,6 +93,7 @@ Sections, in order (leave out a section that does not apply; never leave a headi
 | [CH32V307 SD card](ch32v307-sd-card.md) | SDIO host, SD protocol, block devices, pins shared with Ethernet |
 | [Thread over OpenThread](openthread.md) | OpenThread platform layer over the 802.15.4 interface |
 | [OpenThread radio co-processor](openthread-rcp.md) | Spinel over HDLC to a Linux Thread host, frame counters across host restarts, CDC and UART transport |
+| [RP2xxx PIO](rp2xxx-pio.md) | compile-time assembler, state machine and program memory allocation, runtime HAL, RP2350-only features |
 | [RP2350 SHA-256 accelerator](rp2350-sha256.md) | engine lease, CPU and DMA feed, std-shaped hash type |
 | [RP2350 Non-secure images](rp2350-non-secure.md) | what `hal.init` does in a Non-secure image, the Secure-stage contract, the launcher self-test |
 | [Thread on the ESP32-C6 and ESP32-H2](esp-openthread.md) | Thread 1.4 radio contracts on the ESP MAC, crypto accelerators, entropy, examples (design) |
