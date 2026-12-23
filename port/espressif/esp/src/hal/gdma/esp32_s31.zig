@@ -21,6 +21,23 @@ pub const Outcome = logic.Outcome;
 pub const descriptor_count = logic.descriptor_count;
 pub const Error = logic.Error || clocks.LeaseError || error{ ClockUpdateTimeout, UnsupportedRate, InvalidChannel, InvalidInterrupt, SystimerUnavailable };
 
+const backend = @This();
+pub const Api = struct {
+    pub const Bus = backend.Bus;
+    pub const Direction = backend.Direction;
+    pub const Descriptor = backend.Descriptor;
+    pub const descriptor_type = backend.descriptor_type;
+    pub const Attachment = backend.Attachment;
+    pub const Trigger = backend.Trigger;
+    pub const Phase = backend.Phase;
+    pub const Completion = backend.Completion;
+    pub const Outcome = backend.Outcome;
+    pub const descriptor_count = backend.descriptor_count;
+    pub const Error = backend.Error;
+    pub const Channel = backend.Channel;
+    pub const Copy = backend.Copy;
+};
+
 // CPU interrupt slots are shared across all three DMA buses.
 var interrupt_owners: [32]?*anyopaque = @splat(null);
 
@@ -30,6 +47,7 @@ fn BusState(comptime bus: Bus) type {
         var memory_selectors: logic.Selectors = .{};
         var routes: logic.Routes = .{};
         var clock: clocks.PeripheralLease = .{};
+        var reset_failed = false;
     };
 }
 
@@ -144,6 +162,7 @@ pub fn Channel(comptime bus: Bus, comptime index: u3, comptime direction: Direct
         }
 
         fn check_claim(self: *Self, interrupt: ?microzig.cpu.Interrupt) Error!void {
+            if (state.reset_failed) return error.Unavailable;
             try state.channels.can_claim(index, direction, self);
             if (interrupt) |line| {
                 try route.check_available(source(), line);
@@ -195,6 +214,10 @@ pub fn Channel(comptime bus: Bus, comptime index: u3, comptime direction: Direct
             register(prefix ++ "_INT_ENA").write_raw(0);
             set(prefix ++ "_CONF0", prefix ++ "_RST_CH", @as(u1, 1));
             set(prefix ++ "_CONF0", prefix ++ "_RST_CH", @as(u1, 0));
+            direction_baseline();
+        }
+
+        fn direction_baseline() void {
             if (direction == .rx) {
                 register("IN_CONF0").write_raw(0);
                 set("IN_CONF1", "IN_CHECK_OWNER_CH", @as(u1, 1));
@@ -789,4 +812,208 @@ comptime {
             _ = @sizeOf(Channel(bus, @intCast(index), .rx));
         }
     }
+}
+
+/// Internal I2S attachment. The caller serializes ownership and arm commits
+/// under the core-0 guard and disables I2S requests before quiescing.
+pub fn I2sPair(comptime index: u3) type {
+    const state = BusState(.ahb);
+    return struct {
+        const Self = @This();
+        const Rx = Channel(.ahb, index, .rx);
+        const Tx = Channel(.ahb, index, .tx);
+        const directions = [_]Direction{ .rx, .tx };
+        const PairError = Error || error{Fault};
+        const Snapshots = struct {
+            before: [2]u32 = @splat(0),
+            after: [2]u32 = @splat(0),
+        };
+        tokens: [2]u8 = @splat(0),
+        armed: [2]bool = @splat(false),
+        selector: u4 = 0,
+
+        fn channel(comptime direction: Direction) type {
+            return if (direction == .rx) Rx else Tx;
+        }
+
+        pub fn claim(self: *Self, bus: Bus, trigger: Trigger) PairError!void {
+            guard.require_primary();
+            const cs = microzig.interrupt.enter_critical_section();
+            defer cs.leave();
+            if (bus != .ahb) return error.WrongBus;
+            if (state.reset_failed) return error.Unavailable;
+            const selector = try logic.attachment_selector(bus, .rx, .{ .trigger = trigger, .direction = .rx });
+            _ = try logic.attachment_selector(bus, .tx, .{ .trigger = trigger, .direction = .tx });
+            inline for (directions) |dir| {
+                const slot = @backingInt(dir);
+                try state.channels.can_claim(index, dir, &self.tokens[slot]);
+                if (state.routes.owners[selector][slot] != null) return error.Busy;
+            }
+            const first = state.channels.count == 0;
+            if (first) {
+                try state.clock.claim(.ahb_dma, .sys);
+                errdefer state.clock.deinit() catch unreachable;
+                try state.clock.check_reset();
+            }
+            self.selector = selector;
+            inline for (directions) |dir| {
+                const token = &self.tokens[@backingInt(dir)];
+                state.channels.claim(index, dir, token) catch unreachable;
+                state.routes.attach(token, selector, dir) catch unreachable;
+            }
+            if (first) {
+                const reg = &peripherals.HP_SYS_CLKRST.AHB_PDMA_CTRL0;
+                reg.modify_one("REG_AHB_PDMA_RST_EN", 1);
+                const asserted = reg.read().REG_AHB_PDMA_RST_EN != 0;
+                reg.modify_one("REG_AHB_PDMA_RST_EN", 0);
+                const cleared = reg.read().REG_AHB_PDMA_RST_EN == 0;
+                const gate = state.clock.readback() catch false;
+                if (!asserted or !cleared or !gate) {
+                    state.reset_failed = true;
+                    return error.Fault;
+                }
+                initialize_block(.ahb);
+            }
+            inline for (directions) |dir| {
+                const C = channel(dir);
+                C.register(C.prefix ++ "_INT_ENA").write_raw(0);
+            }
+            inline for (directions) |dir| {
+                const C = channel(dir);
+                try reset_checked(dir, 1);
+                if (!C.idle()) return error.Fault;
+                C.clear_events();
+                C.disconnect();
+                C.direction_baseline();
+                if (!configured_baseline(dir)) return error.Fault;
+            }
+        }
+
+        fn configured_baseline(comptime dir: Direction) bool {
+            const C = channel(dir);
+            const p = C.prefix;
+            const config = p ++ "_CONF0";
+            const owner = p ++ "_CONF1";
+            const selector = p ++ "_PERI_SEL";
+            const conf = C.register(config).read();
+            if (@field(conf, C.field_name(config, p ++ "_RST_CH")) != 0 or
+                C.register(p ++ "_INT_ENA").raw != 0 or
+                @field(C.register(selector).read(), C.field_name(selector, "PERI_" ++ p ++ "_SEL_CH")) != 0x3f or
+                @field(C.register(owner).read(), C.field_name(owner, p ++ "_CHECK_OWNER_CH")) == 0) return false;
+            return if (dir == .rx)
+                @field(conf, C.field_name(config, "MEM_TRANS_EN_CH")) == 0
+            else
+                @field(conf, C.field_name(config, "OUT_AUTO_WRBACK_CH")) != 0 and
+                    @field(conf, C.field_name(config, "OUT_EOF_MODE_CH")) != 0;
+        }
+
+        pub fn preflight(self: *Self, comptime dir: Direction) PairError!void {
+            guard.require_primary();
+            const slot = @backingInt(dir);
+            const token = &self.tokens[slot];
+            if (state.channels.owners[index][slot] != @as(*anyopaque, token) or
+                state.routes.owners[self.selector][slot] != @as(*anyopaque, token) or
+                self.armed[slot] or !channel(dir).idle() or !configured_baseline(dir)) return error.Fault;
+        }
+
+        pub fn arm(self: *Self, comptime dir: Direction, descriptor: *Descriptor, buffer: []const u8) void {
+            guard.require_primary();
+            const C = channel(dir);
+            const p = C.prefix;
+            logic.fill(.ahb, @as(*[1]Descriptor, @ptrCast(descriptor)), @intCast(@intFromPtr(descriptor)), @intCast(@intFromPtr(buffer.ptr)), buffer.len, dir);
+            asm volatile ("fence iorw, iorw" ::: .{ .memory = true });
+            C.clear_events();
+            C.set(p ++ "_PERI_SEL", "PERI_" ++ p ++ "_SEL_CH", @as(u6, self.selector));
+            C.register(p ++ "_LINK_ADDR").write_raw(@intCast(@intFromPtr(descriptor)));
+            C.set(p ++ "_LINK", p ++ "LINK_START_CH", @as(u1, 1));
+            self.armed[@backingInt(dir)] = true;
+        }
+
+        pub fn events(comptime dir: Direction) u32 {
+            guard.require_primary();
+            const C = channel(dir);
+            return C.register(C.prefix ++ "_INT_RAW").raw;
+        }
+
+        pub fn parked(comptime dir: Direction) bool {
+            guard.require_primary();
+            return channel(dir).idle();
+        }
+
+        fn wait_park(comptime dir: Direction) PairError!void {
+            for (0..2048) |_| if (channel(dir).idle()) return;
+            return error.Fault;
+        }
+
+        fn reset_readback(comptime dir: Direction, value: u1, limit: usize) bool {
+            const C = channel(dir);
+            const name = C.prefix ++ "_CONF0";
+            const field = comptime C.field_name(name, C.prefix ++ "_RST_CH");
+            for (0..limit) |_| if (@field(C.register(name).read(), field) == value) return true;
+            return false;
+        }
+
+        fn reset_checked(comptime dir: Direction, limit: usize) PairError!void {
+            const C = channel(dir);
+            const name = C.prefix ++ "_CONF0";
+            const field = C.prefix ++ "_RST_CH";
+            reset_write(C, name, field, 1);
+            const asserted = reset_readback(dir, 1, limit);
+            reset_write(C, name, field, 0);
+            const cleared = reset_readback(dir, 0, limit);
+            if (!asserted or !cleared) return error.Fault;
+        }
+
+        fn reset_write(comptime C: type, comptime name: []const u8, comptime field: []const u8, value: u1) void {
+            const cs = microzig.interrupt.enter_critical_section();
+            defer cs.leave();
+            C.set(name, field, value);
+        }
+
+        pub fn quiesce(self: *Self) PairError!Snapshots {
+            guard.require_primary();
+            var captured: Snapshots = .{};
+            {
+                const cs = microzig.interrupt.enter_critical_section();
+                defer cs.leave();
+                inline for (directions) |dir| {
+                    const C = channel(dir);
+                    if (self.armed[@backingInt(dir)]) C.set(C.prefix ++ "_LINK", C.prefix ++ "LINK_STOP_CH", @as(u1, 1));
+                }
+            }
+            inline for (directions) |dir| if (self.armed[@backingInt(dir)]) try wait_park(dir);
+            inline for (directions) |dir| {
+                const slot = @backingInt(dir);
+                if (self.armed[slot]) {
+                    const C = channel(dir);
+                    captured.before[slot] = events(dir);
+                    try reset_checked(dir, 2048);
+                    try wait_park(dir);
+                    const cs = microzig.interrupt.enter_critical_section();
+                    defer cs.leave();
+                    C.disconnect();
+                    C.direction_baseline();
+                    if (!configured_baseline(dir)) return error.Fault;
+                    captured.after[slot] = events(dir);
+                    C.clear_events();
+                    self.armed[slot] = false;
+                }
+            }
+            asm volatile ("fence iorw, iorw" ::: .{ .memory = true });
+            return captured;
+        }
+
+        pub fn release(self: *Self) PairError!void {
+            guard.require_primary();
+            const cs = microzig.interrupt.enter_critical_section();
+            defer cs.leave();
+            inline for (directions) |dir| try self.preflight(dir);
+            inline for (directions) |dir| {
+                const token = &self.tokens[@backingInt(dir)];
+                state.channels.release(index, dir, token) catch unreachable;
+                state.routes.release(token);
+            }
+            if (state.channels.count == 0) state.clock.deinit() catch unreachable;
+        }
+    };
 }

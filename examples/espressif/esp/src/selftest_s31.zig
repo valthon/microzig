@@ -23,6 +23,7 @@ const pcnt_checks = @import("s31_pcnt_checks.zig");
 const twai_checks = @import("s31_twai_checks.zig");
 const adc_checks = @import("s31_adc_checks.zig");
 const mcpwm_checks = @import("s31_mcpwm_checks.zig");
+const i2s_checks = @import("s31_i2s_checks.zig");
 const spi_checks = @import("s31_spi_checks.zig");
 const core_checks = @import("s31_multicore_checks.zig");
 const doorbell_queue = @import("s31_doorbell_queue.zig");
@@ -73,6 +74,7 @@ pub const microzig_options: microzig.Options = .{
         .interrupt22 = .{ .c = rmt_checks.handler },
         .interrupt23 = .{ .c = adc_checks.overflow_handler },
         .interrupt24 = .{ .c = twai_checks.alarm_handler },
+        .interrupt25 = .{ .c = i2s_checks.timeout_interrupt },
         .interrupt29 = .{ .c = fp_tasks.interrupt_handler },
         .interrupt31 = hal.rtos.interrupt_handler,
     },
@@ -1073,6 +1075,11 @@ pub fn main() void {
     inline for (0..hal.twai.controller_count) |index| {
         const can = twai_checks.Checks(index).run();
         report.check("twai_loopback", can.passed, " bank={d} stage={s} seen={s} cleanup={s}", .{ index, can.stage, can.seen, can.cleanup });
+    }
+
+    inline for (0..2) |instance| {
+        const audio = i2s_checks.run(instance);
+        report.check("i2s_loopback", audio.passed, " instance={d} stage={s} seen={s} retained={} bck_edges={d} ticks={d} expected_ticks={d}", .{ instance, audio.stage, audio.seen, audio.retained, audio.edges, audio.ticks, audio.expected_ticks });
     }
 
     const first = hal.rng.random_u32();

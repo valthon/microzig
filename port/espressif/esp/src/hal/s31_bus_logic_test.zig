@@ -1,9 +1,9 @@
-//! Host test root for the S31 I2C, SPI and TWAI contracts, which reuse sibling
-//! HAL logic files outside their own directories.
+//! Host test root for S31 bus logic that imports sibling HAL modules.
 test {
     _ = @import("i2c/s31.zig");
     _ = @import("spi/s31.zig");
     _ = @import("twai/s31.zig");
+    _ = @import("i2s/s31.zig");
 }
 
 const std = @import("std");

@@ -69,6 +69,7 @@ AHB DMA register names.
 | --- | --- |
 | `adc` | Calibrated single-ended reads and finite LP AHB DMA scans on either SAR. |
 | `twai` | Polled classical CAN on both controllers, with ID filters, abort and bus-off recovery. |
+| `i2s` | Finite Philips stereo TX, RX and duplex on both instances over HP AHB DMA, with 16- or 32-bit samples. |
 
 The target boots behind the ESP-IDF second-stage bootloader at flash offset `0x2000`.
 The packaged app uses chip ID `0x20`, revisions v0.0 through v0.99, and a 16 MiB DIO
