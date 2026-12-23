@@ -462,7 +462,8 @@ const Transmission = struct {
     request: Tx,
     peer_slot: ?u8 = null,
     peer_sfd: ?u64 = null,
-    last_sfd: ?u64 = 0,
+    /// Zero until an attempt reaches SFD; the fault path nulls the published copy.
+    last_sfd: u64 = 0,
     started: bool = false,
     seen_on_air: bool = false,
     attempts: u8 = 0,
@@ -1511,7 +1512,16 @@ pub const State = struct {
         tx.sealing.counter = null;
     }
 
-    fn tx_started(self: *State, out: *Actions, captured: ?u64) linksection(".iram1.esp154") void {
+    /// End of SFD of the current attempt: the serviced SFD sample, or else
+    /// the end-based estimate of table 5, so that a result outside the
+    /// fault path never reports an attempt without its time.
+    fn sfd_time(self: *const State, sampled: bool) linksection(".iram1.esp154") u64 {
+        if (sampled) return self.now;
+        const phr = @as(u64, self.tx.?.request.len) + Radio.fcs_len;
+        return self.now -| ((1 + phr) * 32);
+    }
+
+    fn tx_started(self: *State, out: *Actions, captured: u64) linksection(".iram1.esp154") void {
         if (comptime enhanced) self.spend_tx_counter();
         const tx = &self.tx.?;
         if (tx.started) return;
@@ -1661,7 +1671,7 @@ pub const State = struct {
         if (comptime enhanced) if (bits.tx_abort and evidence.tx_reason == 19 and old_phase != .W) {
             if (mode == .stopped or evidence.quiescent) out.clear_security = true;
             if (bits.tx_sfd or bits.tx_end or evidence.tx_on_air)
-                self.tx_started(out, if (bits.tx_sfd) self.now else null);
+                self.tx_started(out, self.sfd_time(bits.tx_sfd));
             return self.finish_tx(out, .failed, null);
         };
         const disposition = if (bits.tx_abort and !peer_reason) abort.classify(.sender, evidence.tx_reason, stopped) else null;
@@ -1669,8 +1679,7 @@ pub const State = struct {
         const observed_cca: ?CcaOutcome = if (disposition == .busy) .busy else if (disposition == .failed) .failed else null;
         const cca_outcome = self.tx.?.cca_outcome orelse observed_cca;
         if (old_phase != .W and (bits.tx_sfd or bits.tx_end or ((stopped or cca_outcome != null or bits.rx_abort) and self.tx.?.seen_on_air))) {
-            const phr = @as(u64, self.tx.?.request.len) + Radio.fcs_len;
-            self.tx_started(out, if (bits.tx_sfd) self.now else self.now -| ((1 + phr) * 32));
+            self.tx_started(out, self.sfd_time(bits.tx_sfd));
             self.phase = .T;
         }
         if (bits.rx_sfd and self.tx.?.peer_sfd == null and wait != 0) {
@@ -2185,7 +2194,7 @@ pub const State = struct {
                 if (coex and tx_break) {
                     executor.note_coex_break();
                     if (bits.tx_sfd or evidence.tx_on_air or self.tx.?.seen_on_air)
-                        self.tx_started(out, if (bits.tx_sfd) self.now else null);
+                        self.tx_started(out, self.sfd_time(bits.tx_sfd));
                     if (observe_probes) self.tx.?.cause = .tx_coex;
                     self.finish_tx(out, .failed, null);
                     if (bits.rx_abort or bits.peer_ack or bits.rx_sfd) {
@@ -7783,4 +7792,52 @@ test "K overrun probe distinguishes advancing raw ticks from a stopped public cl
         try std.testing.expectEqual(stride == 0, source.clock_fault);
         if (stride != 0) try std.testing.expectEqual(18, source.ticks);
     }
+}
+
+const timed_frame = [_]u8{ 1, 8, 7, 0x34, 0x12, 1, 0 };
+/// The TX start and result the next polls deliver, and whether a fault came first.
+const TxOutcome = struct { fault: bool = false, started: ?Radio.TxStarted = null, done: ?Radio.TxDone = null };
+
+fn tx_outcome(state: *State, mac: *TestMac) TxOutcome {
+    var outcome: TxOutcome = .{};
+    var event: ?Radio.Event = null;
+    while (outcome.done == null) {
+        _ = state.dispatch(mac, &.{ .poll = .drain }, &event);
+        switch (event orelse return outcome) {
+            .fault => outcome.fault = true,
+            .tx_started => |started| outcome.started = started,
+            .tx_done => |done| outcome.done = done,
+            else => {},
+        }
+        event = null;
+    }
+    return outcome;
+}
+
+/// A coex break of the TX on air, whose SFD was not serviced.
+fn expect_break_estimate(state: *State, mac: *TestMac) !void {
+    const equal = std.testing.expectEqual;
+    var event: ?Radio.Event = null;
+    try equal(Phase.T, state.phase);
+    mac.now = 11_000;
+    const broken: Evidence = .{ .bits = .{ .tx_abort = true }, .tx_reason = 18, .tx_on_air = true };
+    mac.final = broken;
+    mac.service = broken;
+    try equal(Reply.ok, state.dispatch(mac, null, &event));
+    const outcome = tx_outcome(state, mac);
+    const estimate: u64 = 11_000 - (1 + timed_frame.len + Radio.fcs_len) * 32;
+    try std.testing.expect(!outcome.fault);
+    try equal(Radio.TxStatus.failed, outcome.done.?.status);
+    try equal(@as(?u64, estimate), outcome.started.?.timestamp_us);
+    try equal(@as(?u64, estimate), outcome.done.?.timestamp_us);
+}
+
+test "a coex break after an on-air attempt without a serviced SFD reports the end-based estimate" {
+    if (!parking_enabled) return error.SkipZigTest;
+    var state: State = .{ .installed = true, .phase = .I };
+    var mac: TestMac = .{ .now = 10_000 };
+    var event: ?Radio.Event = null;
+    const len = try state.stage_tx(&timed_frame);
+    try std.testing.expectEqual(Reply.ok, state.dispatch(&mac, &.{ .tx = .{ .len = len, .channel = 11, .cca = false, .max_backoffs = 0, .retries = 0 } }, &event));
+    try expect_break_estimate(&state, &mac);
 }

@@ -5104,3 +5104,36 @@ test "round 5 the ESP ledger and wire filter agree on implicit secured CSL and l
         try std.testing.expectEqual(@intFromBool(!level_zero), scenario.mac.ack_count);
     }
 }
+
+/// The next TX result, polled past its start and any fault.
+fn next_tx_done(scenario: *Scenario) !Radio.TxDone {
+    while (true) {
+        const reply = try scenario.dispatch(.{ .poll = .drain }, &.{});
+        const event = switch (reply) {
+            .event => |event| event,
+            else => null,
+        } orelse return error.NoTxDone;
+        switch (event) {
+            .tx_started, .fault => {},
+            .tx_done => |done| return done,
+            else => return error.NoTxDone,
+        }
+    }
+}
+
+/// A security abort after an on-air attempt whose SFD was not serviced
+/// reports the end-based estimate.
+fn expect_abort_estimate(scenario: *Scenario, len: u64) !void {
+    const now = scenario.ideal.now + 900;
+    try scenario.step(null, &.{ at(.read, .{ .time = now }), at(.read, .tx_end), latch(.read, .tx_end), reason(.read, .tx_abort, 19) });
+    const done = try next_tx_done(scenario);
+    try std.testing.expectEqual(Radio.TxStatus.failed, done.status);
+    try std.testing.expectEqual(@as(?u64, now - (len + 3) * 32), done.timestamp_us);
+}
+
+test "TX result timestamps: the end-based estimate of an SFD that was not serviced" {
+    if (!core.enhanced) return error.SkipZigTest;
+    var scenario: Scenario = .{};
+    try scenario.setup(.T);
+    try expect_abort_estimate(&scenario, requesting.len);
+}
