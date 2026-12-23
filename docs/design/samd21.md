@@ -395,7 +395,7 @@ until the test overwrites it.
 | Speaker and its amplifier's shutdown | PA02, PA30 | DAC, DMAC paced by TC5 |
 | Infrared transmit, receive, proximity | PA23, PA12, PA04 | TCC0 carrier and TCC1 envelope with DMAC; EIC, event system and TC3; ADC |
 | Light sensor, thermistor | PA11, PA09 | ADC |
-| Capacitive touch pads | the seven pads other than A0 | PTC |
+| Capacitive touch pads | the seven pads other than A0 | PTC on a generator of its own |
 | Buttons, slide switch, red LED | PA28, PA14, PA15, PA17 | GPIO, or TCC2 for the LED |
 | I2C and UART on the pads | PB02, PB03; PB08, PB09 | SERCOM5, SERCOM4 |
 
@@ -429,6 +429,7 @@ Which of them have passed on a board, and what a board still has to show, is in 
 | `hal/eic.zig` ([external interrupts](samd21-eic.md)) | the accelerometer's interrupt pin, buttons, infrared receiver | nothing |
 | `drivers/src/ir/nec.zig` ([infrared](samd21-infrared.md)) | remote-control frames; portable, so it has host tests only | nothing |
 | `hal/infrared.zig` ([infrared](samd21-infrared.md)) | infrared LED and receiver, light for the proximity sensor | `hal/adc.zig` for the proximity, `hal/eic.zig`, `nec.zig` |
+| `hal/ptc.zig` ([touch](samd21-touch.md)) | the seven touch pads | `hal/adc.zig`, for the self-test only |
 
 These examples show the devices at work on the board:
 

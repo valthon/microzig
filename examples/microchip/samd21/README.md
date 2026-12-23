@@ -17,6 +17,7 @@
 | `eic_self_test` checks the external interrupt driver and a timer capture of a pin | yes | no |
 | `infrared` sends and receives remote-control commands and shows how near an object is | yes | no |
 | `ir_self_test` checks the infrared transmitter and receiver | yes | no |
+| `touch_self_test` checks the touch driver on pads A1 to A7 | yes | no |
 
 File names start with the target, such as `circuit_playground_express-blinky.uf2`.
 
@@ -73,6 +74,7 @@ The first four bytes name the test:
 - `AD21`: ADC
 - `EI21`: external interrupts
 - `IR21`: infrared
+- `TO21`: touch
 
 ## Startup self-test
 
@@ -255,6 +257,23 @@ during the carrier than without it.
 
 Then the receiver listens to four frames. The light of the LED reaches it directly on this board. A run without any
 received frame passes too, so look at the counts at 0x44 of the record. Other remote controls must be silent.
+
+## Touch self-test
+
+`touch_self_test` measures the pads A1 to A7. Nobody may touch them or the wires on them during the test, and
+nothing else may drive them.
+
+The data sheet has no description of the touch controller's registers. So most checks test the driver's assumptions:
+that the registers hold what the driver writes, that the busy bits work, that sum and time grow with the
+number of samples, and that the reading follows the compensation and the gain in one direction. The pull-down of
+its own pin must take the reading of a pad to full scale and the pull-up to 0, and the pulls of the other pads must
+change it much less.
+
+For a fifth of a second a timer interrupt reads a quarter of the supply with the ADC while the test measures A1. Both
+must read what they read without the other. The record keeps the lowest and highest values.
+
+A finger is not part of the test. A build with `-Dself-test-clock=osc8m` does not require the short busy bit to
+be seen, because the CPU can be too slow for it.
 
 ## Flash result
 
@@ -653,6 +672,50 @@ error, and 255 not run.
 
 Results are 0 for none, 1 `Busy`, 2 `NotReady`, 3 `Timeout`, 4 `TooLong`, 5 `BusError`, 6 `NoChannel`,
 7 `ChannelInUse` and 8 `ChannelLocked`.
+
+### Touch record
+
+A reading is the sum of 16 samples, so its full scale is 16,368. Pads are in the order A1 to A7.
+
+| Offset | Field |
+| --- | --- |
+| 0x00 | Magic bytes `54 4F 32 31` (`TO21`) |
+| 0x04 | Version, currently 2 |
+| 0x08–0x0C | Pass and fail bitmasks |
+| 0x10 | Nominal CPU frequency in Hz |
+| 0x14–0x2C | For each pad, the average of 100 readings in the low half and their spread in the high half |
+| 0x30–0x48 | For each pad, its readings with the pull-down and with the pull-up of its own pin, in steps of 64 and one byte each, and in the high half the largest change by the pulls of all other pads |
+| 0x4C–0x58 | Sums of 1, 2, 4, 8, 16, 32 and 64 samples of A1, 16 bits each |
+| 0x5A | ADC readings beside measurements of A1, 100 at the end, 16 bits |
+| 0x5C–0x74 | CPU cycles of the measurements of A1 with 1 to 64 samples |
+| 0x78–0x82 | Readings of A1 with the compensation 0, 0x0800, 0x1000, 0x2000, 0x3000 and 0x3FFF, 16 bits each |
+| 0x84–0x8E | Readings of A1 with the gain 1, 3, 7, 15, 31 and 63, 16 bits each |
+| 0x90 | Compensation during the readings with different gains: the one whose reading is farthest from the middle of the range, but not at a limit |
+| 0x94 | Registers that did not hold what the driver wrote, a bit for each register offset |
+| 0x98 | First driver error, below |
+| 0x9C | Most reads of `SYNC` that found it set after a write |
+| 0xA0–0xA4 | Reads that found `SYNC`, and then `CONVERT`, set after the last start of a measurement by the test itself |
+| 0xA8 | CPU cycles of a scan of the seven pads |
+| 0xAC–0xB0 | A1 just before the ADC converts, and while it does: the average in the low half and the spread in the high half |
+| 0xB4 | Lowest and highest count of the ADC in that time, 16 bits each. 1024 is a quarter of the supply |
+| 0xB8 | First error of the ADC, with the numbers of the driver errors |
+| 0xBC | CRC-32 |
+
+| Bit | Check |
+| --- | --- |
+| 0 | `init` |
+| 1 | Registers hold what the driver writes, for two settings and two pads |
+| 2 | `SYNC` and `CONVERT` are seen set and then clear |
+| 3 | All pads read clear of both limits by a 128th of the range |
+| 4 | The sum grows with the number of samples, and so does the time from 16 to 64 samples |
+| 5 | The reading rises or falls over all compensations |
+| 6 | The reading rises or falls over all gains |
+| 7 | The pull of its own pin takes the reading of a pad to within an eighth of the limits, and the others change it less than half as much |
+| 8 | `deinit` closes the bus gate, `measure` then returns `NotReady`, and `init` starts the block again |
+| 9 | While the ADC and the touch controller convert side by side, no call fails, the ADC's readings are a quarter of the supply, and those of A1 stay clear of both limits with the average of before |
+
+Driver errors are 0 for none, 1 `Busy`, 2 `Timeout`, 3 `NotReady`, 4 `ChannelInUse` and 5 `ChannelLocked`. After an error the
+test skips the checks that need the block.
 
 ### Hang record
 
