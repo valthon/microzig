@@ -123,7 +123,7 @@ pub fn build_with_correlation(comptime correlation: Correlation, out: []u8, rece
             (destination == .short and destination.short >= 0xfffe) or
             (sequence == null and received.source == null)) return error.NoAck;
     }
-    const address = if (correlation == .thread or sequence == null) received.source else null;
+    const address = received.source;
     const security = received.security;
     const secured = security != null;
     var counter: u32 = undefined;
@@ -142,10 +142,12 @@ pub fn build_with_correlation(comptime correlation: Correlation, out: []u8, rece
     const ies_len = @as(usize, if (csl != null) 6 else 0) + if (probe.len != 0) 6 + probe.len else 0;
     const terminate_ies = correlation == .esp and ies_len != 0;
     // OpenThread's GenerateEnhAck falls back to the received destination PAN
-    // if there's no source PAN on the wire.
-    const pan = if (correlation == .thread)
+    // if there's no source PAN on the wire. The Thread variant answers no
+    // request without a source.
+    const pan = if (correlation == .thread or address != null)
         received.source_pan orelse received.destination_pan
-    else if (address != null) received.source_pan else null;
+    else
+        null;
     const address_len: usize = if (address) |source| switch (source) {
         .short => 2,
         .extended => 8,
@@ -275,13 +277,31 @@ test "ESP enhanced ACK correlates by sequence or source address with and without
             }
             const reply = try frame.parse(out[0..(try ack).len]);
             try std.testing.expectEqual(request.sequence, reply.sequence);
-            try std.testing.expectEqual(if (case == 1) request.source else null, reply.destination);
+            try std.testing.expectEqual(request.source, reply.destination);
             try std.testing.expectEqual(secured, reply.security != null);
             if (reply.security) |security| {
                 try std.testing.expectEqual(@as(u32, 42), security.counter.?);
                 try std.testing.expectEqual(@as(u8, 7), security.key_index.?);
             }
         }
+    }
+}
+
+test "ESP enhanced ACK is addressed to the source of a request with a sequence number" {
+    // Short and extended sources, with and without a source PAN of their own.
+    const requests = [_][]const u8{
+        &.{ 0x61, 0xa8, 9, 0x34, 0x12, 1, 0, 2, 0 },
+        &.{ 0x61, 0xe8, 9, 0x34, 0x12, 1, 0, 2, 3, 4, 5, 6, 7, 8, 9 },
+        &.{ 0x21, 0xa8, 9, 0x34, 0x12, 1, 0, 0x78, 0x56, 2, 0 },
+    };
+    for (requests) |bytes| {
+        const request = try frame.parse(bytes);
+        var esp: [frame.max_ack_frame_len]u8 = undefined;
+        var thread: [frame.max_ack_frame_len]u8 = undefined;
+        const built = try build_with_correlation(.esp, &esp, &request, &.{ .frame_pending = true });
+        const expected = try build(&thread, &request, &.{ .frame_pending = true });
+        try std.testing.expect(frame.ack_matches(request, esp[0..built.len]));
+        try std.testing.expectEqualSlices(u8, thread[0..expected.len], esp[0..built.len]);
     }
 }
 
