@@ -14,6 +14,7 @@
 //! docs/design/esp-openthread.md, GAP-launch, has the rules of the verdicts.
 const std = @import("std");
 const bench = @import("ieee802154_bench.zig");
+const cycle_counter = @import("cycle_counter.zig");
 const protocol = @import("ieee802154_timed_peer");
 const verdict = @import("timed_launch_verdict.zig");
 const stack_usage = @import("stack_usage.zig");
@@ -75,28 +76,7 @@ pub const extended: [8]u8 = .{ 1, 0, 0, 0, 0, 0, 0, 2 };
 pub const current_key: [16]u8 = @splat(0x22);
 
 /// The run's result lines, which are printed again at its end.
-const Report = struct {
-    text: [if (measuring) root.report_len else 16 * 1024]u8 = undefined,
-    len: usize = 0,
-    dropped: u32 = 0,
-
-    fn line(self: *Report, comptime fmt: []const u8, args: anytype) void {
-        std.log.info(fmt, args);
-        const written = std.fmt.bufPrint(self.text[self.len..], fmt ++ "\n", args) catch {
-            self.dropped += 1;
-            return;
-        };
-        self.len += written.len;
-    }
-
-    fn replay(self: *const Report) void {
-        std.log.info("SELFTEST {s} REPEAT every result line follows again, dropped={d}", .{ suite, self.dropped });
-        var lines = std.mem.tokenizeScalar(u8, self.text[0..self.len], '\n');
-        while (lines.next()) |text| std.log.info("{s}", .{text});
-    }
-};
-
-var report: Report = .{};
+var report: @import("result_report.zig").Report(if (measuring) root.report_len else 16 * 1024) = .{};
 
 /// Print a line, and once more at the end of the run.
 pub fn print(comptime fmt: []const u8, args: anytype) void {
@@ -106,10 +86,11 @@ pub fn print(comptime fmt: []const u8, args: anytype) void {
 pub fn main() void {
     const stack: stack_usage.Main = .paint(@intFromPtr(bench.microzig.utilities.end_of_stack) - main_stack_len);
     session = .{};
-    start_cycle_counter();
+    // The launch bench times holds with it.
+    cycle_counter.start();
     run() catch |err| session.abandoned("execution", err);
     session.judge_stack("stack_main", .{ .size = stack.len(), .free = stack.untouched() });
-    report.replay();
+    report.replay(suite);
     while (true) {
         std.log.info("SELFTEST {s} END result={s} pass={d} fail={d} no_verdict={d} idle_median_dbm={?d} idle_distinct={?d}", .{
             suite,                                            session.result(),
@@ -119,15 +100,6 @@ pub fn main() void {
         });
         bench.pause_ms(1000);
     }
-}
-
-/// The launch bench times holds with the machine performance counter.
-fn start_cycle_counter() void {
-    const csr = bench.microzig.cpu.csr;
-    csr.mpcmr.write(.{ .count_en = 0, .count_sat = 0 });
-    csr.mpcer.write(.{ .cycle = 1 });
-    csr.mpccr.write_raw(0);
-    csr.mpcmr.write(.{ .count_en = 1, .count_sat = 0 });
 }
 
 // Zig keeps a stack slot for every temporary of a function, and an inlined

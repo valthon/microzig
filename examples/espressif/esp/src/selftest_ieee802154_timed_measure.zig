@@ -20,6 +20,7 @@
 //! for appears in the next step that reads a register or runs a fence.
 const std = @import("std");
 const bench = @import("ieee802154_bench.zig");
+const cycle_counter = @import("cycle_counter.zig");
 const timed = @import("selftest_ieee802154_timed.zig");
 const verdict = @import("timed_launch_verdict.zig");
 const longest_frame = @import("ieee802154_longest_frame.zig");
@@ -545,10 +546,6 @@ noinline fn report_steps() void {
     }
 }
 
-fn cycle_count() u32 {
-    return bench.microzig.cpu.csr.mpccr.read_raw();
-}
-
 /// What the measurement itself costs, and the cost of the accesses and calls
 /// that a launch is made of. The first of each kind can include a cache miss.
 noinline fn report_costs(s: *Session) void {
@@ -570,26 +567,26 @@ noinline fn report_costs(s: *Session) void {
 
     var cycles: [16]u32 = undefined;
     for (&cycles) |*cost| {
-        const before = cycle_count();
+        const before = cycle_counter.read();
         _ = s.radio.now_us();
-        cost.* = cycle_count() -% before;
+        cost.* = cycle_counter.read() -% before;
     }
     report_cost("call_now_us", &cycles);
     for (&cycles) |*cost| {
-        const before = cycle_count();
+        const before = cycle_counter.read();
         // Nothing sends before the next plan.
         _ = bench.poll_with_fault_log(s.radio);
-        cost.* = cycle_count() -% before;
+        cost.* = cycle_counter.read() -% before;
     }
     report_cost("call_poll", &cycles);
 
     // What interrupts this task: gaps in a loop that only reads the counter.
     const quiet_cycles = 2 * cycles_per_us;
     var gaps: verdict.Samples(64) = .{};
-    const start = cycle_count();
+    const start = cycle_counter.read();
     var last = start;
     while (last -% start < 40_000 * cycles_per_us) {
-        const now = cycle_count();
+        const now = cycle_counter.read();
         if (now -% last > quiet_cycles) gaps.add(@intCast(now -% last));
         last = now;
     }
