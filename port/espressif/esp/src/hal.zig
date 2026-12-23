@@ -307,6 +307,7 @@ fn compile_check_accessors(index: u32) callconv(.c) void {
 
 test {
     _ = @import("hal/uart/timing.zig");
+    _ = @import("hal/clocks/esp32_c6_pll.zig");
     _ = @import("hal/clocks/esp32_h2.zig");
     _ = @import("hal/radio/ieee802154_frame.zig");
     _ = @import("hal/radio/ieee802154_rx.zig");

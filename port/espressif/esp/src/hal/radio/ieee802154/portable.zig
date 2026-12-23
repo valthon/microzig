@@ -11,6 +11,7 @@ const enhanced_mac = @import("portable_enhanced.zig");
 const entropy = @import("portable_entropy.zig");
 const rng = @import("../../rng.zig");
 const mac = @import("portable_mac.zig");
+const qualification = @import("portable_qualification.zig");
 const trace = @import("portable_trace.zig");
 const lifecycle = @import("portable_lifecycle.zig");
 const variant = @import("portable_variant.zig");
@@ -163,6 +164,23 @@ const Lifecycle = lifecycle.Adapter(Radio, struct {
     }
 });
 
+const image: qualification.Image = .{
+    .is_h2 = variant.is_h2,
+    .mode = @import("builtin").mode,
+    .coexistence = variant.pair,
+    .fault_record = core.recording,
+    .launch_bench = mac.launch_bench,
+};
+/// Whether this image can offer timed TX and receive windows. `Radio.init`
+/// also requires the CPU clock that their budgets were measured at.
+pub const timing_qualified = core.enhanced and image.qualified();
+
+fn cpu_frequency() ?u32 {
+    if (!variant.is_h2) return @import("../../clocks/esp32_c6_pll.zig").read_cpu_frequency();
+    const clocks = @import("../../clocks/esp32_h2.zig").read_frequencies() orelse return null;
+    return clocks.cpu_clk_freq;
+}
+
 extern const __esp154_portable_iram: u8;
 
 var owner: ?*Radio = null;
@@ -195,7 +213,10 @@ pub const Radio = struct {
     pub const InitError = if (variant.is_h2) Interface.Error || std.mem.Allocator.Error else Interface.Error || common.InitError;
 
     /// Initialize this stationary handle and reserve the route. Enable
-    /// acquires the PHY and maps the two interrupt sources.
+    /// acquires the PHY and maps the two interrupt sources. Timed TX and
+    /// receive windows are offered only at the CPU clock they were measured
+    /// at, read here: 80 MHz or more on the C6, 96 MHz on the H2. The
+    /// application must not lower it until `deinit`.
     pub fn init(self: *Radio, allocator: std.mem.Allocator) InitError!void {
         // Require the linker layout that keeps the compiler's anonymous
         // ISR constants in RAM with the executable code.
@@ -237,6 +258,7 @@ pub const Radio = struct {
             self.rf = .{};
             if (variant.pair) self.enrolled = false;
             try as_void(self.dispatch_locked(.{ .init = true }));
+            if (comptime core.enhanced) self.state.extension().timed.offered = image.offered(cpu_frequency());
             owner = self;
             if (variant.pair) pair_admission.set_owner_locked(@import("../callback_context.zig").current_task());
         }
@@ -551,7 +573,10 @@ pub const Radio = struct {
         pair_admission.service_owner();
     }
 
+    /// Take the interface after `init`, which decides whether it has the
+    /// calls for timed operations.
     pub fn ieee802154_radio(self: *Radio) Interface {
+        if (core.enhanced and !self.state.offers_timing()) return .{ .ptr = self, .vtable = &untimed_vtable };
         return .{ .ptr = self, .vtable = &vtable };
     }
 
@@ -1411,11 +1436,19 @@ const vtable: Interface.VTable = .{
     .set_csl = if (core.enhanced) Adapter.set_csl else null,
     .set_csl_sample_time = if (core.enhanced) Adapter.set_csl_sample_time else null,
     .clock_accuracy = if (core.enhanced) Adapter.clock_accuracy else null,
+    .tx_at_lateness_us = if (enhanced_mac.tx_at_lateness_us != null) Adapter.tx_at_lateness_us else null,
     .set_ack_probing = if (core.enhanced) Adapter.set_ack_probing else null,
     .set_accept_unaddressed = if (core.enhanced) Adapter.set_accept_unaddressed else null,
+    .receive_at = if (core.enhanced) Adapter.receive_at else null,
 };
 
+const untimed_vtable = qualification.untimed(vtable);
+
 const Adapter = struct {
+    fn receive_at(ptr: *anyopaque, channel: u8, start_us: u64, duration_us: u32) Interface.Error!void {
+        return as_void(from(ptr).dispatch(.{ .receive_at = .{ .channel = channel, .start = start_us, .duration = duration_us } }));
+    }
+
     fn set_coordinator(ptr: *anyopaque, enabled: bool) void {
         _ = from(ptr).dispatch(.{ .setting = .{ .coordinator = .{ .enabled = enabled } } });
     }
@@ -1456,6 +1489,10 @@ const Adapter = struct {
 
     fn clock_accuracy(_: *anyopaque) Interface.ClockAccuracy {
         return option.clock_accuracy;
+    }
+
+    fn tx_at_lateness_us(_: *anyopaque) u16 {
+        return enhanced_mac.tx_at_lateness_us.?;
     }
 
     fn set_ack_probing(ptr: *anyopaque, peer: Interface.Peer, metrics: Interface.LinkMetrics) Interface.Error!void {

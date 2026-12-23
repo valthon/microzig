@@ -763,6 +763,7 @@ pub fn build(b: *std.Build) void {
         \\pub const panic = std.debug.no_panic;
         \\pub const std_options = microzig.std_options(.{});
         \\pub const esp_ieee802154_portable: radio.Portable802154 = .{ .wake = .cpu_interrupt_1 };
+        \\pub const ieee802154_enhanced = selected.enhanced;
         \\pub const microzig_options: microzig.Options = .{
         \\    .cpu = .{ .interrupt_stack = .{ .enable = true, .size = 8192 } },
         \\    .interrupts = .{
@@ -777,7 +778,10 @@ pub fn build(b: *std.Build) void {
         \\        .radio = .{ .radios = .{ .wifi = selected.wifi, .ble = selected.ble, .ieee802154 = true } },
         \\    },
         \\};
-        \\comptime { _ = microzig.export_startup(); }
+        \\comptime {
+        \\    if (radio.ieee802154_portable.timing_qualified) @compileError("the timed budgets are not shown to hold beside another radio");
+        \\    _ = microzig.export_startup();
+        \\}
         \\var controller: radio.bluetooth.Controller = .{};
         \\var wifi: radio.wifi.Wifi = .{};
         \\var mac: radio.ieee802154_portable.Radio = .{};
@@ -802,15 +806,27 @@ pub fn build(b: *std.Build) void {
         \\        try host.initialize();
         \\    }
         \\    try mac.init(allocator);
-        \\    try mac.ieee802154_radio().enable();
-        \\    try mac.ieee802154_radio().receive(15);
+        \\    const link = mac.ieee802154_radio();
+        \\    try link.enable();
+        \\    try link.receive(15);
+        \\    const caps = link.capabilities();
+        \\    if (caps.enhanced_ack != selected.enhanced) @panic("enhanced option");
+        \\    if (caps.transmit_timing or caps.receive_timing) @panic("timed operations beside another radio");
+        \\    if (selected.enhanced) {
+        \\        if (link.receive_at(15, link.now_us() + 100_000, 2_000)) |_| @panic("timed window") else |err| if (err != error.Unsupported) return err;
+        \\        const beacon_request = [_]u8{ 0x03, 0x08, 0x00, 0xff, 0xff, 0xff, 0xff, 0x07 };
+        \\        if (link.transmit(&.{ .bytes = &beacon_request, .channel = 15, .max_frame_retries = 0, .tx_at_us = link.now_us() + 200_000 })) |_| @panic("timed transmit") else |err| if (err != error.Unsupported) return err;
+        \\        while (true) _ = link.poll();
+        \\    }
         \\}
     );
     const pair_target = esp.with_portable_ieee802154_coex(esp.chips.esp32_c6);
-    for ([_]struct { name: []const u8, wifi: bool, ble: bool }{
+    for ([_]struct { name: []const u8, wifi: bool, ble: bool, enhanced: bool = false }{
         .{ .name = "coex-wifi-rtos-slot28", .wifi = true, .ble = false },
         .{ .name = "coex-ble-unobserved", .wifi = false, .ble = true },
         .{ .name = "coex-triple-unobserved", .wifi = true, .ble = true },
+        .{ .name = "coex-wifi-enhanced", .wifi = true, .ble = false, .enhanced = true },
+        .{ .name = "coex-ble-enhanced", .wifi = false, .ble = true, .enhanced = true },
     }) |selection| {
         const probe = mb.add_firmware(.{
             .name = selection.name,
@@ -821,6 +837,7 @@ pub fn build(b: *std.Build) void {
         const probe_options = b.addOptions();
         probe_options.addOption(bool, "wifi", selection.wifi);
         probe_options.addOption(bool, "ble", selection.ble);
+        probe_options.addOption(bool, "enhanced", selection.enhanced);
         probe.exe.root_module.addOptions("probe_options", probe_options);
         probe.exe.getEmittedBin().addStepDependencies(pair_step);
         add_identity_elf_probe(mb, probe, identity_elf_probes, standalone_identity_check, maybe_example);
@@ -935,7 +952,10 @@ pub fn build(b: *std.Build) void {
         \\        .radio = .{ .radios = .{ .wifi = false, .ieee802154 = true } },
         \\    },
         \\};
-        \\comptime { _ = microzig.export_startup(); }
+        \\comptime {
+        \\    if (portable.timing_qualified != probe.timed) @compileError("a standalone image offers timed operations with the opt-in, and with the fault record only to the launch bench");
+        \\    _ = microzig.export_startup();
+        \\}
         \\var storage: [32 * 1024]u8 = undefined;
         \\var device: portable.Radio = .{};
         \\pub fn main() void {
@@ -946,8 +966,15 @@ pub fn build(b: *std.Build) void {
         \\    const radio = device.ieee802154_radio();
         \\    if (radio.capabilities().enhanced_ack != probe.enhanced) @panic("enhanced option");
         \\    if (probe.enhanced) radio.set_accept_unaddressed(true) catch @panic("address filter");
+        \\    const caps = radio.capabilities();
+        \\    if (caps.transmit_timing != probe.timed or caps.receive_timing != probe.timed) @panic("timing option");
         \\    radio.enable() catch @panic("radio enable");
         \\    radio.receive(11) catch @panic("radio receive");
+        \\    if (probe.timed) {
+        \\        radio.receive_at(11, radio.now_us() + 100_000, 2_000) catch @panic("radio receive_at");
+        \\        const beacon_request = [_]u8{ 0x03, 0x08, 0x00, 0xff, 0xff, 0xff, 0xff, 0x07 };
+        \\        radio.transmit(&.{ .bytes = &beacon_request, .channel = 11, .max_frame_retries = 0, .tx_at_us = radio.now_us() + 200_000 }) catch @panic("timed transmit");
+        \\    }
         \\    while (true) _ = radio.poll();
         \\}
     ;
@@ -967,6 +994,7 @@ pub fn build(b: *std.Build) void {
         });
         const options = b.addOptions();
         options.addOption(bool, "enhanced", case.enhanced);
+        options.addOption(bool, "timed", case.enhanced);
         fixture.exe.root_module.addOptions("probe", options);
         if (case.enhanced) {
             fixture.exe.link_emit_relocs = true;
@@ -980,12 +1008,15 @@ pub fn build(b: *std.Build) void {
     }
     // The enhanced probes again with the fault record, and with its cost
     // counters: the record's capture, snapshot and cost paths run in the
-    // slot-29 handler. They stay out of the identity gate, whose images do not
-    // opt in.
+    // slot-29 handler. The probe with the counters is also a launch bench, the
+    // only image with the record that is offered timed operations, so its
+    // handler holds the timed paths too. They stay out of the identity gate,
+    // whose images do not opt in.
     const record_probe = b.addWriteFiles().add("portable_step2_record_probe.zig", step2_probe_source ++
         \\
         \\pub const esp_ieee802154_fault_record = {};
         \\pub const esp_ieee802154_fault_record_cost = probe.cost;
+        \\pub const esp_ieee802154_launch_bench = probe.timed;
         \\
     );
     for ([_]struct { chip: []const u8, h2: bool }{
@@ -1001,6 +1032,7 @@ pub fn build(b: *std.Build) void {
         const options = b.addOptions();
         options.addOption(bool, "enhanced", true);
         options.addOption(bool, "cost", cost);
+        options.addOption(bool, "timed", cost);
         fixture.exe.root_module.addOptions("probe", options);
         fixture.exe.link_emit_relocs = true;
         fixture.exe.root_module.strip = false;
