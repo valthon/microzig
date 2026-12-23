@@ -633,14 +633,21 @@ test "fault_record/rearm_failed" {
 
 test "fault_record/ack_drain" {
     try opt_in();
-    var bench: Bench = .{};
-    try bench.owe_ack();
-    const deadline = bench.state.timers[@backingInt(core.Timer.terminal)].target;
-    _ = bench.call(.sleep);
-    const taken = try bench.expect(.ack_drain, .radio_timeout);
-    try t.expectEqual(deadline, taken.check_target);
-    try t.expectEqual(core.Role.own_ack, Record.role(taken.check_role).?);
-    try expect_no_stop(taken);
+    // The wait for the owed ACK ends at its own deadline, which TIMER1's
+    // watchdog judges, or at a park cutoff before it.
+    for ([_]bool{ false, true }) |early_cutoff| {
+        if (early_cutoff and !parking) continue;
+        var bench: Bench = .{};
+        try bench.owe_ack();
+        const deadline = bench.state.timers[@backingInt(core.Timer.terminal)].target;
+        const target = if (early_cutoff) deadline - 500 else deadline;
+        if (early_cutoff) bench.mac.park_cutoff = target;
+        _ = bench.call(.sleep);
+        const taken = try bench.expect(if (early_cutoff) .ack_drain else .terminal_watchdog, .radio_timeout);
+        try t.expectEqual(target, taken.check_target);
+        try t.expectEqual(core.Role.own_ack, Record.role(taken.check_role).?);
+        try expect_no_stop(taken);
+    }
 }
 
 test "fault_record/stop_budget" {
@@ -815,7 +822,7 @@ test "fault_record/the record's raw words are the ones the settled read noted" {
 test "fault_record/STOP part is none after an earlier handoff's failed STOP" {
     try opt_in();
     for ([_]FaultSite{ .ack_drain, .stop_budget, .terminal_watchdog }) |site| {
-        if (site == .stop_budget and !parking) continue;
+        if (site != .terminal_watchdog and !parking) continue;
         var bench: Bench = .{};
         // An earlier handoff's STOP fails, and the adapter recovers.
         bench.mac.verified = false;
@@ -828,6 +835,7 @@ test "fault_record/STOP part is none after an earlier handoff's failed STOP" {
         switch (site) {
             .ack_drain => {
                 try bench.owe_ack();
+                bench.mac.park_cutoff = bench.mac.now;
                 _ = bench.call(.sleep);
             },
             .stop_budget => {
@@ -1131,12 +1139,12 @@ test "fault_record/receiver trace: SFD without END, END without own ACK, then a 
         try expect_header(&acked, taken.rx.header);
         try expect_no_stop(taken);
     }
-    // RX_END without the own ACK finishing: the handoff's drain.
+    // RX_END without the own ACK finishing: its deadline in the handoff's drain.
     {
         var bench: Bench = .{};
         try bench.owe_ack();
         _ = bench.call(.sleep);
-        const taken = try bench.expect(.ack_drain, .radio_timeout);
+        const taken = try bench.expect(.terminal_watchdog, .radio_timeout);
         try t.expectEqual(record.Context.live, taken.rx.context);
         try t.expectEqual(record.HeaderSource.saved, taken.rx.header_source);
         try expect_header(&acked, taken.rx.header);

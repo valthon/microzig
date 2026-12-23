@@ -207,7 +207,10 @@ Use this precedence for the final snapshot. Only current-producer reasons qualif
   faults. Its DMA remains pinned until verified retirement and stale clear or reset.
 - **A** finishes normally before a control handoff. Sleep, Disable and enabled Deinit
   may synchronously wait on the existing ACK deadline in A with IRQ service available
-  and rearm suppressed. After its terminal, verify quiescence and close if needed.
+  and rearm suppressed. The wait ends when a settlement ends A. A latch that leaves A
+  in place, such as RX_ABORT 7 in a coexistence image, is settled and cleared alone, and
+  the wait goes on to the same deadline or park cutoff. The ACK has the same time here as
+  under interrupt service. After its terminal, verify quiescence and close if needed.
   IDF `stop_tx_ack` and the enhanced-ACK branch of `stop_tx` can stop the ACK and
   deliver RX immediately. The portable drain preserves the owed ACK and its verified flags.
 - **C/T** use `stop_tx_cca` or `stop_tx`. Settle a proven TX SFD first, then TX_DONE,
@@ -488,23 +491,23 @@ are compiled in only for an enhanced image whose root declares
 | [portable_core.zig:2170](../../port/espressif/esp/src/hal/radio/ieee802154/portable_core.zig#L2170) Untimed launch, before the reserve | Public SYSTIMER | C1 | C2 at flush or dispatch | C3 drops starts | C5 |
 | [portable_core.zig:2180](../../port/espressif/esp/src/hal/radio/ieee802154/portable_core.zig#L2180) Immediate CSMA slot check | Public SYSTIMER | C1 | C2 at flush or dispatch | C3 drops starts | C5 |
 | [portable_core.zig:2187](../../port/espressif/esp/src/hal/radio/ieee802154/portable_core.zig#L2187) Immediate CSMA launch time | Public SYSTIMER | C1 | C2 at flush or dispatch | C3 drops starts | C5 |
-| [portable_core.zig:3224](../../port/espressif/esp/src/hal/radio/ieee802154/portable_core.zig#L3224) STOP deadline | Public SYSTIMER | C1 | C2 before retirement returns | C4 stops handoff | C5 |
-| [portable_core.zig:3278](../../port/espressif/esp/src/hal/radio/ieee802154/portable_core.zig#L3278) STOP deadline after ACK drain | Public SYSTIMER | C1 | C2 before retirement returns | C4 stops handoff | C5 |
-| [portable_core.zig:3286](../../port/espressif/esp/src/hal/radio/ieee802154/portable_core.zig#L3286) Remaining STOP budget | Public SYSTIMER | C1 | C2 before retirement returns | C4 stops handoff | C5 |
-| [portable_core.zig:3324](../../port/espressif/esp/src/hal/radio/ieee802154/portable_core.zig#L3324) ACK STOP command lateness | Public SYSTIMER | C1 | C2 before retirement returns | C4 stops handoff | C5 |
-| [portable_core.zig:3339](../../port/espressif/esp/src/hal/radio/ieee802154/portable_core.zig#L3339) Handoff cutoff after final snapshot | Public SYSTIMER | C1 | C2 before retirement returns | C4 stops handoff | C5 |
-| [portable_core.zig:3462](../../port/espressif/esp/src/hal/radio/ieee802154/portable_core.zig#L3462) Disabled park sample | Public SYSTIMER | C1 | C2 before park moves on | C4 panics at park step | Explicit Enable only |
-| [portable_core.zig:3479](../../port/espressif/esp/src/hal/radio/ieee802154/portable_core.zig#L3479) Park refusal cutoff diagnostics | Public SYSTIMER | C1 | C2 before park moves on | C4 panics at park step | Explicit Enable only |
-| [portable_core.zig:3483](../../port/espressif/esp/src/hal/radio/ieee802154/portable_core.zig#L3483) Park loop cutoff | Public SYSTIMER | C1 | C2 before park moves on | C4 panics at park step | Explicit Enable only |
-| [portable_core.zig:3498](../../port/espressif/esp/src/hal/radio/ieee802154/portable_core.zig#L3498) Park progress budget | Public SYSTIMER | C1 | C2 before park moves on | C4 panics at park step | Explicit Enable only |
-| [portable_core.zig:3499](../../port/espressif/esp/src/hal/radio/ieee802154/portable_core.zig#L3499) Park retry cutoff | Public SYSTIMER | C1 | C2 before park moves on | C4 panics at park step | Explicit Enable only |
-| [portable_core.zig:3522](../../port/espressif/esp/src/hal/radio/ieee802154/portable_core.zig#L3522) Final park sample | Public SYSTIMER | C1 | C2 before park moves on | C4 panics at park step | Explicit Enable only |
-| [portable_core.zig:3537](../../port/espressif/esp/src/hal/radio/ieee802154/portable_core.zig#L3537) Refused park window rearm | Public SYSTIMER | C1 | C2 before park moves on | C4 panics at park step | Explicit Enable only |
-| [portable_core.zig:3569](../../port/espressif/esp/src/hal/radio/ieee802154/portable_core.zig#L3569) Bench owed-ACK wait start | Public SYSTIMER | C1 | C2 before park moves on | C4 panics at park step | Explicit Enable only |
-| [portable_core.zig:3588](../../port/espressif/esp/src/hal/radio/ieee802154/portable_core.zig#L3588) Bench owed-ACK wait progress | Public SYSTIMER | C1 | C2 before park moves on | C4 panics at park step | Explicit Enable only |
-| [portable_core.zig:3601](../../port/espressif/esp/src/hal/radio/ieee802154/portable_core.zig#L3601) Bench owed-ACK wait end | Public SYSTIMER | C1 | C2 before park moves on | C4 panics at park step | Explicit Enable only |
-| [portable_core.zig:3619](../../port/espressif/esp/src/hal/radio/ieee802154/portable_core.zig#L3619) Park restore sample | Public SYSTIMER | C1 | C2 before park moves on | C4 panics at park step | Explicit Enable only |
-| [portable_core.zig:4073](../../port/espressif/esp/src/hal/radio/ieee802154/portable_core.zig#L4073) Foreground now_us | Public SYSTIMER | C1 | C2 before unmask | C3 drops starts | C5 |
+| [portable_core.zig:3225](../../port/espressif/esp/src/hal/radio/ieee802154/portable_core.zig#L3225) STOP deadline | Public SYSTIMER | C1 | C2 before retirement returns | C4 stops handoff | C5 |
+| [portable_core.zig:3285](../../port/espressif/esp/src/hal/radio/ieee802154/portable_core.zig#L3285) STOP deadline after ACK drain | Public SYSTIMER | C1 | C2 before retirement returns | C4 stops handoff | C5 |
+| [portable_core.zig:3293](../../port/espressif/esp/src/hal/radio/ieee802154/portable_core.zig#L3293) Remaining STOP budget | Public SYSTIMER | C1 | C2 before retirement returns | C4 stops handoff | C5 |
+| [portable_core.zig:3331](../../port/espressif/esp/src/hal/radio/ieee802154/portable_core.zig#L3331) ACK STOP command lateness | Public SYSTIMER | C1 | C2 before retirement returns | C4 stops handoff | C5 |
+| [portable_core.zig:3346](../../port/espressif/esp/src/hal/radio/ieee802154/portable_core.zig#L3346) Handoff cutoff after final snapshot | Public SYSTIMER | C1 | C2 before retirement returns | C4 stops handoff | C5 |
+| [portable_core.zig:3469](../../port/espressif/esp/src/hal/radio/ieee802154/portable_core.zig#L3469) Disabled park sample | Public SYSTIMER | C1 | C2 before park moves on | C4 panics at park step | Explicit Enable only |
+| [portable_core.zig:3486](../../port/espressif/esp/src/hal/radio/ieee802154/portable_core.zig#L3486) Park refusal cutoff diagnostics | Public SYSTIMER | C1 | C2 before park moves on | C4 panics at park step | Explicit Enable only |
+| [portable_core.zig:3490](../../port/espressif/esp/src/hal/radio/ieee802154/portable_core.zig#L3490) Park loop cutoff | Public SYSTIMER | C1 | C2 before park moves on | C4 panics at park step | Explicit Enable only |
+| [portable_core.zig:3505](../../port/espressif/esp/src/hal/radio/ieee802154/portable_core.zig#L3505) Park progress budget | Public SYSTIMER | C1 | C2 before park moves on | C4 panics at park step | Explicit Enable only |
+| [portable_core.zig:3506](../../port/espressif/esp/src/hal/radio/ieee802154/portable_core.zig#L3506) Park retry cutoff | Public SYSTIMER | C1 | C2 before park moves on | C4 panics at park step | Explicit Enable only |
+| [portable_core.zig:3529](../../port/espressif/esp/src/hal/radio/ieee802154/portable_core.zig#L3529) Final park sample | Public SYSTIMER | C1 | C2 before park moves on | C4 panics at park step | Explicit Enable only |
+| [portable_core.zig:3544](../../port/espressif/esp/src/hal/radio/ieee802154/portable_core.zig#L3544) Refused park window rearm | Public SYSTIMER | C1 | C2 before park moves on | C4 panics at park step | Explicit Enable only |
+| [portable_core.zig:3576](../../port/espressif/esp/src/hal/radio/ieee802154/portable_core.zig#L3576) Bench owed-ACK wait start | Public SYSTIMER | C1 | C2 before park moves on | C4 panics at park step | Explicit Enable only |
+| [portable_core.zig:3595](../../port/espressif/esp/src/hal/radio/ieee802154/portable_core.zig#L3595) Bench owed-ACK wait progress | Public SYSTIMER | C1 | C2 before park moves on | C4 panics at park step | Explicit Enable only |
+| [portable_core.zig:3608](../../port/espressif/esp/src/hal/radio/ieee802154/portable_core.zig#L3608) Bench owed-ACK wait end | Public SYSTIMER | C1 | C2 before park moves on | C4 panics at park step | Explicit Enable only |
+| [portable_core.zig:3626](../../port/espressif/esp/src/hal/radio/ieee802154/portable_core.zig#L3626) Park restore sample | Public SYSTIMER | C1 | C2 before park moves on | C4 panics at park step | Explicit Enable only |
+| [portable_core.zig:4080](../../port/espressif/esp/src/hal/radio/ieee802154/portable_core.zig#L4080) Foreground now_us | Public SYSTIMER | C1 | C2 before unmask | C3 drops starts | C5 |
 | [portable_enhanced.zig:186](../../port/espressif/esp/src/hal/radio/ieee802154/portable_enhanced.zig#L186) CSL command wait sample | Public SYSTIMER | C1 or CSL wait rejects stall/skew | C2 after the launch batch | Suppress TX or CCA→TX | C5 |
 | [portable_enhanced.zig:288](../../port/espressif/esp/src/hal/radio/ieee802154/portable_enhanced.zig#L288) CSL launch target | Public SYSTIMER | C1 or CSL wait rejects stall/skew | C2 after the launch batch | Suppress TX or CCA→TX | C5 |
 | [portable_enhanced.zig:427](../../port/espressif/esp/src/hal/radio/ieee802154/portable_enhanced.zig#L427) Timed launch `now1` | Public SYSTIMER | C1 | C2 after the launch batch | Before the TIMER0 start: the timed-launch call starts neither timer, disables the route and refuses; TX `failed`, counter returned as for any launch refused before its command | C5 |
@@ -993,7 +996,7 @@ fault raises.
 | `clock_publication` | A latched, unpublished clock fault published outside settlement, in D or I, where no producer evidence is left to settle | `clock_stalled` |
 | `security_engine_stuck` | The SEC_EN clear readback still shows the engine selected | `producer_revocation` |
 | `rearm_failed` | Pair images: after a batch applied outside D, the executor's failed-proof flag is set. A failed check of the acquisition at Enable or at a park's restore, of the RX configuration, of the interrupt event masks and routes, of a coexistence priority or of the restore cutoff sets it. Preparing an Enable clears it. A fault published first at the same point, such as a clock fault or a failed TX-break recovery, takes its own site. | `producer_revocation` |
-| `ack_drain` | An owed own ACK did not finish by its deadline or the park cutoff during handoff | `radio_timeout` |
+| `ack_drain` | An owed own ACK did not finish by a park cutoff that comes before its deadline. At its deadline the site is `terminal_watchdog` | `radio_timeout` |
 | `stop_budget` | No time was left in the synchronous STOP budget at handoff | `radio_timeout` |
 | `saved_rx_after_stop` | Saved RX still held after the handoff STOP settled | `producer_revocation` |
 | `coex_recovery_failed` | Coexistence TX-break recovery retirement failed | `producer_revocation` |
@@ -1229,7 +1232,7 @@ table below.
 | Site | `check_target` | `check_role` |
 | --- | --- | --- |
 | `terminal_watchdog` | The TIMER1 compare the settlement saw at its entry | That compare's role |
-| `ack_drain` | The own-ACK deadline, or an earlier park cutoff in a parking image | `own_ack` |
+| `ack_drain` | The park cutoff that came before the own-ACK deadline | `own_ack` |
 | `stop_budget` | The end of the synchronous STOP budget, or an earlier park cutoff | `stop` |
 | `stop_unverified`, `successor_during_ack_retirement` | The STOP part's target when the STOP settled as uncertain, otherwise the TIMER1 compare at settlement entry | `stop`, or that compare's role |
 | Every other site | Zero | None |

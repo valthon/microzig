@@ -339,6 +339,14 @@ const Evidence = struct {
     compare: [2]?u32 = @splat(null),
 };
 
+/// The wait for our owed ACK polls the MAC's latches. Without one, and with
+/// none that `script` lands in the snapshot it returns, it lasts to its
+/// deadline.
+pub fn ack_wait_expires(script: []const Injection, latched: bool) bool {
+    if (latched) return false;
+    return script.len == 0 or (script[0].at != .snapshot and script[0].at != .before_events);
+}
+
 pub const Model = struct {
     installed: bool = false,
     enabled: bool = false,
@@ -1870,6 +1878,9 @@ pub const Model = struct {
         if (quiet and self.armed == .A) return false;
         if (self.armed == .A) {
             self.reach(.status);
+            const bits = self.evidence.bits;
+            if (ack_wait_expires(self.script[self.cursor..], bits.contains(.our_ack) or bits.contains(.rx_abort) or bits.contains(.watchdog)) and
+                self.now -% self.deadline.? >= 1 << 63) self.now = self.deadline.?;
             self.reach(.snapshot);
             self.service(self.sample_process(), false, false, true, null);
             if (self.dispatch_fault) return false;

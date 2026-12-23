@@ -869,7 +869,7 @@ An unexplained live mismatch faults. Snapshot and clear through the base executo
 | TX_ABORT / TX_COEX_BREAK (18) | Stale | Stale | Fault on live arm | Fault on live arm | Fault on live arm | Break TX | Break TX | Fault if still attributed to live W | Fault | Record K break. No recursive hook | W1C old break before entering K; W1C K evidence only after its own retirement |
 | TX_ABORT / RX_ACK_COEX_BREAK (7) | Stale | Stale | Fault | Fault | Fault | Peer loss after TX_DONE, otherwise fault | Peer loss after TX_DONE, otherwise fault | Peer loss | Fault | Fault: peer ACK producer must be off | W1C with rejected companion ACK evidence; clear before next attempt |
 | RX_ABORT / ordinary reject (2–6, 8, 9) | Stale | Stale | Apply base reject precedence and retain RX for unambiguous rejects | Apply base reject precedence under the existing backoff deadline | Base own-ACK rules | Base wrong-source fault | Base wrong-source fault | Base wrong-source fault | Fault | Fault: data RX must be off | W1C after base co-latch settlement |
-| RX_ABORT / COEX_BREAK (7) | Stale | Stale | Retire the interrupted RX arm, hold RX for `rx_hold_us` ([RX break hold](#rx-break-hold)), then issue RX_START at LOW for the request or response still eligible | Retire, hold, then restart at LOW under the existing backoff deadline | Preserve saved result and apply base successor checks | Base wrong-source fault | Base wrong-source fault | Base wrong-source fault | Fault | Fault: data RX must be off | W1C after reconciling companion latches and before restart |
+| RX_ABORT / COEX_BREAK (7) | Stale | Stale | Retire the interrupted RX arm, hold RX for `rx_hold_us` ([RX break hold](#rx-break-hold)), then issue RX_START at LOW for the request or response still eligible | Retire, hold, then restart at LOW under the existing backoff deadline | Preserve saved result and apply base successor checks. The ACK goes on to its own terminal or deadline, also where a handoff waits for it | Base wrong-source fault | Base wrong-source fault | Base wrong-source fault | Fault | Fault: data RX must be off | W1C after reconciling companion latches and before restart |
 | RX_ABORT / TX_ACK_COEX_BREAK (18) | Stale | Stale | Own ACK loss only after accepted END | Own ACK loss only after accepted END | Publish saved frame with both ACK flags clear | Base wrong-source fault | Base wrong-source fault | Base wrong-source fault | Fault | Fault: own ACK must be off | W1C after saving disposition; clear before rearm |
 | RX_ABORT / ED_COEX_REJECT (26) | Stale | Stale | Fault | Fault | Fault | Fault on RX-side reason; kept distinct from chained CCA_BUSY/FAILED | Fault | Fault | Aborted; suppress ED_DONE | Fault: ED must be off | W1C after saving terminal; clear before next measurement |
 | PTI change at arm boundary | No writes to isolated MAC | Apply IDLE | LOW before RX_START; IDLE when retired and quiet, including an RX break hold | LOW before RX_START; IDLE between arms, including an RX break hold | ACK MIDDLE preprogrammed before RX so auto-ACK can launch at END | MIDDLE before CCA_TX_START | MIDDLE before direct TX_START; keep C scene through chained start | Keep TX/RX MIDDLE and ACK MIDDLE through autonomous turnaround | LOW before ED_START | Hook may overwrite the word. Resolve restores bit 8 and verifies defined bits before retirement | Synchronous configuration, no latch. Reapply after MAC reset and before first arm |
@@ -883,6 +883,12 @@ enabled even before SFD and use the interrupt to retire or restart the arm.
 Keep the request or response policy and its deadline through the restart.
 The [RX break hold](#rx-break-hold) keeps this rule and
 delays the fresh RX_START. It does not mask the reason.
+
+In A the frame has already been received, so the break ends nothing. ESP-IDF routes only
+reasons 16 and 18, except during a timed reception. If reason 7 does reach its
+`isr_handle_tx_ack_phase_rx_abort`, that clears security and returns, without ending the
+ACK or delivering the frame. This port counts the break and leaves the ACK its remaining
+time.
 
 - **Break TX.** Emit a start only with base on-air proof for the original attempt.
   Schedule K once for the consumed current-producer TX break, including final STOP
