@@ -2115,10 +2115,11 @@ forward every vtable function, `encrypt_fn` included: the gate's `measured_crypt
   skipped (`mpsl_ecb.h`); any copy MPSL makes on its own, where MPSL places the key for the ECB
   hardware, and what MPSL or the ECB peripheral retain after the call, are unpublished
   (unverified). On the
-  C6, `hal.aes.crypt` zeroes the eight key registers and puts the AES block back in reset before
-  it returns, on success and on error (its deferred block, `aes.zig:crypt`); it writes no zeros to
-  the text registers and does not wipe its own stack copies of the block (`original`, `work`,
-  `result` in `aes.zig:crypt`), and whether the reset clears the text registers is unverified.
+  C6, `hal.aes.crypt` zeroes the eight key registers and resets the AES block after every block it
+  runs, on success and on error (`aes.zig:stop_engine`), and wipes its own copy of the key before it
+  returns; it writes no zeros to the text registers and does not wipe its own stack copies of the
+  block (`original`, `work`, `result` in `aes.zig:crypt`, `words` in `Engine.block`), and whether
+  the reset clears the text registers is unverified.
 - **Event completeness:** a started job ends in exactly one of: a result from `step_fn`,
   `CryptoFailed` from `step_fn` (the job is then gone), or `cancel_fn`. `start_fn(.dh)` refuses a
   peer key off the curve at once, on both providers (the nRF's decodes it with
@@ -2154,8 +2155,8 @@ forward every vtable function, `encrypt_fn` included: the gate's `measured_crypt
   its first `step_fn`; its ECC times are unmeasured.
   `encrypt_fn` holds the foreground for one hardware block: on the nRF at most 31 µs per call as
   read, about 13 µs back to back (timing table). On the C6 `hal.aes.crypt` runs the block inside a
-  critical section, unmeasured, and on a stuck block holds that section for up to 100,000 polls
-  of the status register before returning `Timeout` (`aes.zig:block`), which the provider
+  critical section, whose code is in RAM, and on a stuck block holds that section for up to 1,000
+  polls of the status register before returning `Timeout` (`aes.zig:transform`), which the provider
   returns as `CryptoFailed`.
 - **C6 exclusivity:** `aes.zig` requires its caller to run in thread context and exclusively
   against DS and other crypto users (`aes.zig`, file comment). The 802.15.4 driver drives the
@@ -2163,7 +2164,8 @@ forward every vtable function, `encrypt_fn` included: the gate's `measured_crypt
   802.15.4 never run together on the ESP: the only multi-radio set `radios.zig` accepts is
   Wi-Fi + BLE (`supported_coex_sets`, `validate`). The port's Wi-Fi code makes no use of the AES
   block (no `hal.aes` call or AES register access in `hal/radio/` outside `ieee802154/`). Other
-  `hal.aes` callers are serialised by `crypt`'s critical section, which covers the whole call.
+  `hal.aes` callers are serialised by `crypt`'s critical section, one for each block, which sets
+  the engine up and clears it again.
   Whether the closed Wi-Fi and BLE controller libraries touch the AES block is unverified: by
   their symbol tables, the BLE controller libraries import no AES function and the Wi-Fi
   supplicant defines the AES functions it calls itself, but direct register access does not show

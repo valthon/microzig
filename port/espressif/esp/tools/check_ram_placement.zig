@@ -21,6 +21,7 @@
 //! In --esp154 mode, check the linked slot-29 handler and its TX launch closure
 //! with no exceptions for flash references. Runtime Notify targets are outside
 //! the relocation graph.
+//! In --crypto mode, check the masked AES or SHA block, also without exceptions.
 //! With --radio-fatal-only, check only the radio fail-stop and exhaustion
 //! record roots, so a Debug image can show they hold without inlining.
 //! Scan unrelated maskers only in USB logger modes. Use --verbose after the
@@ -161,7 +162,7 @@ const Image = struct {
 };
 
 const WalkPolicy = enum { general, budgeted, esp154, c3_sleep };
-const Mode = enum { scheduler, scheduler_and_ble, ble_only, clock, esp154, usj, usj_c3, usj_zero, usj_zero_c3, c3_sleep, radio_fatal_only };
+const Mode = enum { scheduler, scheduler_and_ble, ble_only, clock, esp154, crypto, usj, usj_c3, usj_zero, usj_zero_c3, c3_sleep, radio_fatal_only };
 
 pub fn main(init: std.process.Init) !void {
     const arena = init.arena.allocator();
@@ -206,6 +207,10 @@ pub fn main(init: std.process.Init) !void {
     }
     if (options.len != 0 and std.mem.eql(u8, options[0], "--esp154")) {
         mode = .esp154;
+        options = options[1..];
+    }
+    if (options.len != 0 and std.mem.eql(u8, options[0], "--crypto")) {
+        mode = .crypto;
         options = options[1..];
     }
     if (options.len != 0 and std.mem.eql(u8, options[0], "--usj")) {
@@ -283,6 +288,12 @@ fn check(arena: std.mem.Allocator, bytes: []const u8, mode: Mode, shared_heap: b
             const entry = image.named("hal.radio.ieee802154.portable.irq_entry") orelse return error.MissingEsp154Interrupt;
             try add_root(arena, image, &roots, entry, &failures);
         },
+        .crypto => {
+            for ([_][]const u8{ "hal.aes.transform", "hal.sha.compress" }) |name| {
+                if (image.named(name)) |block| try add_root(arena, image, &roots, block, &failures);
+            }
+            if (roots.items.len == 0 and failures == 0) return error.MissingCryptoBlock;
+        },
         .usj, .usj_c3, .usj_zero, .usj_zero_c3 => {
             try add_usj_roots(arena, image, &roots, &failures, mode);
             failures += try add_clock_roots(arena, image, &roots);
@@ -300,7 +311,7 @@ fn check(arena: std.mem.Allocator, bytes: []const u8, mode: Mode, shared_heap: b
     failures += check_required(image, required);
     const policy: WalkPolicy = switch (mode) {
         .clock, .usj, .usj_c3, .usj_zero, .usj_zero_c3 => .budgeted,
-        .esp154 => .esp154,
+        .esp154, .crypto => .esp154,
         else => .general,
     };
     failures += try walk(arena, image, roots.items, policy);
