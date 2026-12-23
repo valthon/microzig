@@ -687,7 +687,7 @@ fn arm_enhanced_ack(device: *Radio, len: usize) Error!void {
             // Generated ACKs have no message. M=0 therefore needs neither
             // AES nor key expansion. MIC-only needs B0, AD blocks and S0.
             if (aux.level < 4) {
-                const cipher = @import("ieee802154/ack_aes.zig").Cipher.init(value);
+                const cipher = @import("ieee802154/ack_aes.zig").Cipher.init(&value);
                 defer cipher.deinit();
                 const end = ack_len - security.mic_len(aux.level);
                 try security.seal_with_cipher(cipher, security.nonce(device.config.extended_address, aux.counter, aux.level), aux.level, device.ack_dma[1..][0..end], end, device.ack_dma[1 + end ..][0 .. ack_len - end]);

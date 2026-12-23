@@ -893,7 +893,7 @@ pub fn Executor(comptime wake: system.CPU_Interrupt, comptime instrumented: bool
             mic: usize,
         ) linksection(".iram1.esp154") bool {
             if (level < 4) {
-                const cipher = ack_aes.Cipher.init_resident(key.*);
+                const cipher = ack_aes.Cipher.init_resident(key);
                 defer cipher.deinit_resident();
                 const nonce = security.nonce(extended, counter, level);
                 security.seal_with_cipher(cipher, nonce, level, bytes[0..mic], payload, bytes[mic..]) catch return false;

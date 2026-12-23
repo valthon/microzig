@@ -1,5 +1,6 @@
 //! Secured ACK and TX preparation under the portable MAC mask.
 const std = @import("std");
+const words = @import("words.zig");
 const is_test = @import("builtin").is_test;
 
 pub const enabled = if (is_test)
@@ -69,7 +70,7 @@ pub const Seal = enum { unsecured, mic, engine };
 pub fn prepare_ack(
     state: *keys.State,
     executor: anytype,
-    dma: *[128]u8,
+    dma: *align(4) [128]u8,
     rx: *Radio.RxFrame,
     extended: [8]u8,
     sensitivity_dbm: i8,
@@ -89,7 +90,7 @@ pub fn prepare_ack(
         // END service sample plus turnaround, SHR and PHR.
         .reference_us = sample +% (192 + 160 + 32),
     } else null;
-    var staged: [codec.frame.max_ack_frame_len + 1 + Radio.fcs_len]u8 = undefined;
+    var staged: [codec.frame.max_ack_frame_len + 1 + Radio.fcs_len]u8 align(4) = undefined;
     const ack = codec.ack.build_with_correlation(.esp, staged[1 .. staged.len - Radio.fcs_len], &request, &.{
         .frame_pending = pending,
         .counter = counter,
@@ -115,15 +116,12 @@ pub fn prepare_ack(
 
 /// Keep the intended bytes outside DMA, including the length and FCS
 /// placeholders. The fence precedes reads of the actual transmit buffer.
-pub fn stage_and_verify(executor: anytype, dma: *[128]u8, staged: []const u8) linksection(".iram1.esp154") bool {
+/// Both buffers are aligned so that the words of one are those of the other.
+pub fn stage_and_verify(executor: anytype, dma: *align(4) [128]u8, staged: []align(4) const u8) linksection(".iram1.esp154") bool {
     const actual = dma[0..staged.len];
-    @memcpy(actual, staged);
+    words.copy(actual, staged);
     executor.frame_readback_fence(actual);
-    const readback: []const volatile u8 = actual;
-    for (readback, staged) |observed, expected| {
-        if (observed != expected) return false;
-    }
-    return true;
+    return words.equal(actual, staged);
 }
 
 // Provisional for GAP-launch. Start with the 64 µs service window for
@@ -196,8 +194,8 @@ pub fn launch_tx(
     executor: anytype,
     attempt: *Tx,
     plan: *const keys.TxPlan,
-    dma: *[128]u8,
-    staged: []u8,
+    dma: *align(4) [128]u8,
+    staged: []align(4) u8,
     extended: [8]u8,
     chained: bool,
 ) linksection(".iram1.esp154") bool {
@@ -299,6 +297,29 @@ test "a timed TX command wait is bounded by time, not by how fast the clock read
     try std.testing.expectEqual(TxCommand.fault, await_tx_command(&faulted, target));
     var behind: ScriptedClock = .{ .start = target - lead - 1 };
     try std.testing.expectEqual(TxCommand.fault, await_tx_command(&behind, target));
+}
+
+test "staging copies a frame of any length and finds one changed octet" {
+    const Memory = struct {
+        fault: ?usize = null,
+
+        pub fn frame_readback_fence(self: *@This(), frame: []u8) void {
+            if (self.fault) |at| frame[at] ^= 1;
+        }
+    };
+    var source: [128]u8 align(4) = undefined;
+    for (&source, 0..) |*byte, i| byte.* = @truncate(i * 29 + 0x81);
+    for (1..129) |len| {
+        const staged = source[0..len];
+        var dma: [128]u8 align(4) = @splat(0);
+        var memory: Memory = .{};
+        try std.testing.expect(stage_and_verify(&memory, &dma, staged));
+        try std.testing.expectEqualSlices(u8, staged, dma[0..len]);
+        for (0..len) |at| {
+            memory.fault = at;
+            try std.testing.expect(!stage_and_verify(&memory, &dma, staged));
+        }
+    }
 }
 
 test "enhanced ACK deadline includes entry latency and permits equality" {

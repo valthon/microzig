@@ -696,7 +696,8 @@ pub const State = struct {
     queue: Queue = .{},
     rx_dma: [128]u8 align(4) = undefined,
     tx_dma: [128]u8 align(4) = undefined,
-    staged_tx: if (enhanced) [128]u8 else void = undefined,
+    // Aligned as `tx_dma` is, so that staging copies and compares whole words.
+    staged_tx: if (enhanced) [128]u8 else void align(4) = undefined,
     outgoing_ack: [128]u8 align(4) = undefined,
     wake: bool = false,
     source_pending: bool = false,
@@ -3867,7 +3868,7 @@ pub const TestMac = struct {
             const nonce = security.nonce(extended, counter, level);
             if (self.mic_timeout) {
                 const StalledAes = struct {
-                    pub fn encrypt(_: @This(), _: *[16]u8, _: *const [16]u8) security.Error!void {
+                    pub fn encrypt(_: @This(), _: *[4]u32) security.Error!void {
                         return error.CryptoTimeout;
                     }
                 };

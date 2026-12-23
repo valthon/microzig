@@ -2,6 +2,7 @@
 //! Software receive CCM* uses std.crypto's AES block primitive. The C6 MAC
 //! accelerator exposed by IDF v5.5.1 sec.c is transmit-only.
 const std = @import("std");
+const words = @import("words.zig");
 pub const Error = error{
     CryptoTimeout,
     InvalidSecurityConfig,
@@ -202,7 +203,7 @@ pub const Context = struct {
 /// Addresses elsewhere in this API are in wire order.
 pub fn nonce(extended_wire: [8]u8, counter: u32, level: u3) [13]u8 {
     var result: [13]u8 = undefined;
-    for (extended_wire, 0..) |byte, i| result[7 - i] = byte;
+    inline for (extended_wire, 0..) |byte, i| result[7 - i] = byte;
     std.mem.writeInt(u32, result[8..12], counter, .big);
     result[12] = level;
     return result;
@@ -214,43 +215,74 @@ const Cipher = @TypeOf(Aes.initEnc(@as([16]u8, @splat(0))));
 const SoftwareCipher = struct {
     cipher: Cipher,
 
-    pub fn encrypt(self: SoftwareCipher, out: *[16]u8, in: *const [16]u8) Error!void {
-        self.cipher.encrypt(out, in);
+    pub fn encrypt(self: SoftwareCipher, state: *[4]u32) Error!void {
+        var block: [16]u8 = undefined;
+        for (state, 0..) |word, i| words.store(block[i * 4 ..][0..4], word);
+        self.cipher.encrypt(&block, &block);
+        for (state, 0..) |*word, i| word.* = words.load(block[i * 4 ..][0..4]);
     }
 };
 
-fn ctr(cipher: anytype, n: [13]u8, bytes: []u8, start: u16) Error!void {
+/// The nonce in octets 1 to 13 of a block whose other octets are zero: B0 and
+/// the counter blocks differ only in those (IEEE 802.15.4-2015 annex B).
+fn nonce_block(n: *const [13]u8) [4]u32 {
+    return .{
+        @as(u32, n[0]) << 8 | @as(u32, n[1]) << 16 | @as(u32, n[2]) << 24,
+        words.load(n[3..7]),
+        words.load(n[7..11]),
+        n[11] | @as(u32, n[12]) << 8,
+    };
+}
+
+/// Octets 14 and 15 of a block: a length or a counter, high octet first.
+inline fn last_octets(value: u16) u32 {
+    return @as(u32, @byteSwap(value)) << 16;
+}
+
+inline fn counter_block(base: *const [4]u32, count: u16) [4]u32 {
+    return .{ base[0] | 1, base[1], base[2], base[3] | last_octets(count) };
+}
+
+fn ctr(cipher: anytype, base: *const [4]u32, bytes: []u8) Error!void {
     var pos: usize = 0;
-    var count = start;
+    var count: u16 = 1;
     while (pos < bytes.len) : (count += 1) {
-        var block: [16]u8 = undefined;
-        block[0] = 1;
-        @memcpy(block[1..14], &n);
-        std.mem.writeInt(u16, block[14..16], count, .big);
-        var stream: [16]u8 = undefined;
-        try cipher.encrypt(&stream, &block);
+        var stream = counter_block(base, count);
+        try cipher.encrypt(&stream);
         const size = @min(16, bytes.len - pos);
-        for (bytes[pos..][0..size], stream[0..size]) |*byte, mask| byte.* ^= mask;
+        for (bytes[pos..][0..size], 0..) |*byte, i| byte.* ^= @truncate(stream[i / 4] >> @intCast(i % 4 * 8));
         pos += size;
     }
 }
 
-fn mac_blocks(cipher: anytype, state: *[16]u8, bytes: []const u8, prefix: bool) Error!void {
-    var offset: usize = 0;
-    var block: [16]u8 = @splat(0);
-    var used: usize = 0;
+/// CBC-MAC over `bytes`, padded with zeros to a whole block. The associated
+/// data starts with its length in two octets.
+fn mac_blocks(cipher: anytype, state: *[4]u32, bytes: []const u8, comptime prefix: bool) Error!void {
+    // A copy whose words are only named, never indexed, stays in registers.
+    var chain = state.*;
+    defer state.* = chain;
+    var rest = bytes;
+    var index: usize = 0;
     if (prefix) {
-        std.mem.writeInt(u16, block[0..2], @intCast(bytes.len), .big);
-        used = 2;
+        const beside = @min(2, bytes.len);
+        var first: u32 = @byteSwap(@as(u16, @intCast(bytes.len)));
+        for (bytes[0..beside], 2..) |byte, i| first |= @as(u32, byte) << @intCast(i * 8);
+        chain[0] ^= first;
+        rest = bytes[beside..];
+        index = 1;
     }
-    while (offset < bytes.len or used != 0) {
-        const size = @min(16 - used, bytes.len - offset);
-        @memcpy(block[used..][0..size], bytes[offset..][0..size]);
-        for (state, block) |*byte, value| byte.* ^= value;
-        try cipher.encrypt(state, state);
-        offset += size;
-        used = 0;
-        block = @splat(0);
+    var reader: words.Reader = .init(rest);
+    for (0..(bytes.len + index * 2 + 15) / 16) |_| {
+        if (index == 0 and reader.left >= 16) {
+            const block = reader.whole_words(4);
+            inline for (&chain, block) |*out, word| out.* ^= word;
+        } else {
+            var block: [4]u32 = @splat(0);
+            while (index < 4) : (index += 1) block[index] = reader.word();
+            inline for (&chain, block) |*out, word| out.* ^= word;
+        }
+        try cipher.encrypt(&chain);
+        index = 0;
     }
 }
 
@@ -262,30 +294,33 @@ pub fn seal(key: [16]u8, n: [13]u8, level: u3, bytes: []u8, payload_offset: usiz
     return seal_with_cipher(SoftwareCipher{ .cipher = Aes.initEnc(key) }, n, level, bytes, payload_offset, tag);
 }
 
-/// The block provider may use a separately owned accelerator. It must permit
-/// identical input/output buffers and propagate bounded hardware failures.
+/// The block provider may use a separately owned accelerator. It encrypts the
+/// block in place, as words with the first octet least significant, and must
+/// propagate bounded hardware failures.
 pub fn seal_with_cipher(cipher: anytype, n: [13]u8, level: u3, bytes: []u8, payload_offset: usize, tag: []u8) Error!void {
     if (level == 0 or bytes.len > 125 or payload_offset > bytes.len or tag.len != mic_len(level)) return error.InvalidFrame;
+    const base = nonce_block(&n);
     if (tag.len != 0) {
         const ad = if (level < 4) bytes else bytes[0..payload_offset];
         const message = if (level < 4) bytes[bytes.len..] else bytes[payload_offset..];
-        var state: [16]u8 = @splat(0);
-        state[0] = 1 | (@as(u8, @intFromBool(ad.len != 0)) << 6) | (@as(u8, @intCast((tag.len - 2) / 2)) << 3);
-        @memcpy(state[1..14], &n);
-        std.mem.writeInt(u16, state[14..16], @intCast(message.len), .big);
-        try cipher.encrypt(&state, &state);
+        var state = base;
+        state[0] |= 1 | (@as(u32, @intFromBool(ad.len != 0)) << 6) | (@as(u32, @intCast((tag.len - 2) / 2)) << 3);
+        state[3] |= last_octets(@intCast(message.len));
+        try cipher.encrypt(&state);
         if (ad.len != 0) try mac_blocks(cipher, &state, ad, true);
         if (message.len != 0) try mac_blocks(cipher, &state, message, false);
-        try ctr(cipher, n, state[0..tag.len], 0);
-        @memcpy(tag, state[0..tag.len]);
+        var stream = counter_block(&base, 0);
+        try cipher.encrypt(&stream);
+        // Every MIC is a whole number of words long.
+        for (0..tag.len / 4) |i| words.store(tag[i * 4 ..][0..4], state[i] ^ stream[i]);
     }
-    if (level >= 4) try ctr(cipher, n, bytes[payload_offset..], 1);
+    if (level >= 4) try ctr(cipher, &base, bytes[payload_offset..]);
 }
 
 /// Caller must not expose plaintext on failure. No replay state is changed here.
 pub fn open(key: [16]u8, n: [13]u8, level: u3, bytes: []u8, payload_offset: usize, tag: []const u8) Error!void {
     if (level == 0 or bytes.len > 125 or payload_offset > bytes.len or tag.len != mic_len(level)) return error.InvalidFrame;
-    if (level >= 4) try ctr(SoftwareCipher{ .cipher = Aes.initEnc(key) }, n, bytes[payload_offset..], 1);
+    if (level >= 4) try ctr(SoftwareCipher{ .cipher = Aes.initEnc(key) }, &nonce_block(&n), bytes[payload_offset..]);
     // seal() produces the expected MIC; use scratch so plaintext stays plaintext.
     var scratch: [125]u8 = undefined;
     @memcpy(scratch[0..bytes.len], bytes);
@@ -407,10 +442,10 @@ const CountingCipher = struct {
     fail_at: ?usize = null,
     cipher: SoftwareCipher,
 
-    pub fn encrypt(self: *CountingCipher, output: *[16]u8, input: *const [16]u8) Error!void {
+    pub fn encrypt(self: *CountingCipher, state: *[4]u32) Error!void {
         self.calls += 1;
         if (self.fail_at == self.calls) return error.CryptoTimeout;
-        try self.cipher.encrypt(output, input);
+        try self.cipher.encrypt(state);
     }
 };
 
@@ -439,6 +474,64 @@ test "ACK block failure propagates before publishing a MIC" {
         try std.testing.expectError(error.CryptoTimeout, seal_with_cipher(&cipher, nonce(@splat(0), 1, 3), 3, &bytes, bytes.len, &tag));
         try std.testing.expectEqual(fail_at, cipher.calls);
         try std.testing.expectEqualSlices(u8, &@as([16]u8, @splat(0xa5)), &tag);
+    }
+}
+
+/// CCM* octet by octet (IEEE 802.15.4-2015 annex B), for comparison only.
+fn reference_seal(key: [16]u8, n: [13]u8, level: u3, bytes: []u8, payload_offset: usize, tag: []u8) void {
+    const cipher = Aes.initEnc(key);
+    const message = if (level < 4) bytes[bytes.len..] else bytes[payload_offset..];
+    const ad = bytes[0 .. bytes.len - message.len];
+    // B0, the length octets, then both parts, each padded to a whole block.
+    var input: [16 + 2 + 125 + 2 * 15]u8 = @splat(0);
+    if (tag.len != 0) input[0] = @intCast((if (ad.len != 0) @as(usize, 64) else 0) + (tag.len - 2) / 2 * 8 + 1);
+    for (n, 1..) |byte, i| input[i] = byte;
+    input[15] = @intCast(message.len);
+    var end: usize = 16;
+    if (ad.len != 0) {
+        input[17] = @intCast(ad.len);
+        for (ad, 18..) |byte, i| input[i] = byte;
+        end = std.mem.alignForward(usize, 18 + ad.len, 16);
+    }
+    for (message, end..) |byte, i| input[i] = byte;
+    end = std.mem.alignForward(usize, end + message.len, 16);
+    var state: [16]u8 = @splat(0);
+    var at: usize = 0;
+    while (at < end) : (at += 16) {
+        for (&state, input[at..][0..16]) |*byte, value| byte.* ^= value;
+        cipher.encrypt(&state, &state);
+    }
+    for (0..9) |count| {
+        var stream: [16]u8 = @splat(0);
+        stream[0] = 1;
+        for (n, 1..) |byte, i| stream[i] = byte;
+        stream[15] = @intCast(count);
+        cipher.encrypt(&stream, &stream);
+        if (count == 0) {
+            for (tag, state[0..tag.len], stream[0..tag.len]) |*out, byte, mask| out.* = byte ^ mask;
+        } else for (stream, (count - 1) * 16..) |mask, i| {
+            if (i < message.len) message[i] ^= mask;
+        }
+    }
+}
+
+test "every level, length and alignment seals as the octet-wise reference does" {
+    const key = hex("c0c1c2c3c4c5c6c7c8c9cacbcccdcecf");
+    for (1..8) |l| {
+        const level: u3 = @intCast(l);
+        const n = nonce(hex("010000000048deac"), 0x89abcdef, level);
+        const mic = mic_len(level);
+        for (0..126 - mic) |len| for (0..4) |offset| for ([_]usize{ 0, len / 2, len }) |payload_offset| {
+            // Octets around the frame are not zero, so that a read outside
+            // it changes the MIC.
+            var actual: [4 + 125 + 4]u8 align(4) = undefined;
+            for (&actual, 0..) |*byte, i| byte.* = @truncate(i * 29 + 0x81);
+            var expected = actual;
+            const end = offset + len;
+            try seal(key, n, level, actual[offset..end], payload_offset, actual[end..][0..mic]);
+            reference_seal(key, n, level, expected[offset..end], payload_offset, expected[end..][0..mic]);
+            try std.testing.expectEqualSlices(u8, &expected, &actual);
+        };
     }
 }
 
