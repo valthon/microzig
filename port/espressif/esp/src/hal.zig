@@ -351,12 +351,12 @@ pub const lp_uart = unported("lp_uart", if (compatibility.chip == .esp32_c6) if 
 
 pub const lp_i2c = unported("lp_i2c", if (compatibility.chip == .esp32_c6) if (lp_companion_enabled) @import("hal/lp_i2c.zig").CompanionApi else @import("hal/lp_i2c.zig") else void);
 
-pub const sha = if (compatibility.has_clic) clic_unported("sha") else @import("hal/sha.zig");
+pub const sha = if (compatibility.has_clic and !is_s31) clic_unported("sha") else @import("hal/sha.zig");
 
-pub const aes = if (compatibility.has_clic) clic_unported("aes") else @import("hal/aes.zig");
+pub const aes = if (compatibility.has_clic and !is_s31) clic_unported("aes") else @import("hal/aes.zig");
 
 pub const rsa = if (compatibility.has_clic) clic_unported("rsa") else @import("hal/rsa.zig");
 
-pub const ecc = if (compatibility.has_clic) clic_unported("ecc") else @import("hal/ecc.zig");
+pub const ecc = if (compatibility.has_clic and !is_s31) clic_unported("ecc") else @import("hal/ecc.zig");
 
 const rng_impl = @import("hal/rng.zig");

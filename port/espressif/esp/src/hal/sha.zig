@@ -1,9 +1,16 @@
 //! CPU SHA, ESP32-C6 TRM v1.2 §§23.4.1–23.4.2.1 (same CPU interface on C3).
 //! H2 uses the same CPU path per ESP-IDF v6.1.1 components/esp_hal_security/esp32h2/include/hal/sha_ll.h.
-//! Synchronous, no allocation. Do not use from interrupts or concurrently with DS/HMAC.
+//! Synchronous, no allocation. Do not use from interrupts or concurrently with DS/HMAC
+//! or, on H2 and S31, the ECDSA peripheral.
 const std = @import("std");
 const microzig = @import("microzig");
 const is_h2 = @import("compatibility.zig").chip == .esp32_h2;
+const is_s31 = @import("compatibility.zig").chip == .esp32_s31;
+const shared = @import("shared-registers");
+const crypto_clock = &microzig.chip.peripherals.HP_SYS_CLKRST.CRYPTO_CTRL0;
+const root = @import("root");
+const selftest = is_s31 and @hasDecl(root, "s31_sha_selftest");
+const poll_limit = 100_000;
 const PCR = microzig.chip.peripherals.PCR;
 const system = @import("system.zig");
 const SHA = microzig.chip.peripherals.SHA;
@@ -26,8 +33,11 @@ pub const Error = error{ Timeout, InvalidOutput };
 /// Output must have exactly algorithm.digest_length() bytes. A timeout resets the engine.
 pub fn hash(algorithm: Algorithm, input: []const u8, output: []u8) Error!void {
     if (output.len != algorithm.digest_length()) return error.InvalidOutput;
+    if (is_s31) @import("primary_guard.zig").require_primary();
     const cs = microzig.interrupt.enter_critical_section();
     defer cs.leave();
+    if (selftest) root.s31_sha_selftest.begin_call();
+    defer if (selftest) root.s31_sha_selftest.end_call();
     start_engine();
     defer reset_engine();
     SHA.MODE.write(.{ .MODE = @backingInt(algorithm) });
@@ -59,9 +69,14 @@ fn block(data: *const [64]u8, first: bool) Error!void {
         @field(CPU, "M" ++ std.fmt.comptimePrint("{d}", .{i})).write(.{ .VALUE = std.mem.readInt(u32, data[i * 4 ..][0..4], .little) });
     }
     if (first) CPU.START.write(.{ .VALUE = 1 }) else CPU.CONTINUE.write(.{ .VALUE = 1 });
-    for (0..100_000) |_| {
-        if (SHA.BUSY.read().STATE == 0) return;
+    const force_timeout = if (selftest) root.s31_sha_selftest.force_timeout else false;
+    for (0..poll_limit) |i| {
+        if (SHA.BUSY.read().STATE == 0 and !force_timeout) {
+            if (selftest) root.s31_sha_selftest.block_done(i + 1, poll_limit);
+            return;
+        }
     }
+    if (selftest) root.s31_sha_selftest.block_done(poll_limit, poll_limit);
     return error.Timeout;
 }
 
@@ -69,8 +84,11 @@ fn block(data: *const [64]u8, first: bool) Error!void {
 /// chaining words. State is updated only after the accelerator succeeds.
 /// C6 and H2 TRM v1.2 §23.4.2.1, interleaved calculation.
 pub fn sha256_block(state: *[8]u32, data: *const [64]u8) error{Timeout}!void {
+    if (is_s31) @import("primary_guard.zig").require_primary();
     const cs = microzig.interrupt.enter_critical_section();
     defer cs.leave();
+    if (selftest) root.s31_sha_selftest.begin_call();
+    defer if (selftest) root.s31_sha_selftest.end_call();
     start_engine();
     defer reset_engine();
     SHA.MODE.write(.{ .MODE = @backingInt(Algorithm.sha256) });
@@ -87,7 +105,9 @@ pub fn sha256_block(state: *[8]u32, data: *const [64]u8) error{Timeout}!void {
 }
 
 inline fn start_engine() void {
-    if (is_h2) {
+    if (is_s31) {
+        enable_s31();
+    } else if (is_h2) {
         // ESP-IDF v6.1.1 components/esp_hal_security/esp32h2/include/hal/sha_ll.h:
         // Clock and reset the engine, then release the parent resets that hold it in reset.
         PCR.SHA_CONF.modify_one("SHA_CLK_EN", 1);
@@ -105,10 +125,32 @@ inline fn start_engine() void {
 }
 
 inline fn reset_engine() void {
-    if (is_h2) {
+    if (is_s31) {
+        shared.modify(crypto_clock, .{ .REG_CRYPTO_SHA_RST_EN = 1 });
+        shared.modify(crypto_clock, .{ .REG_CRYPTO_SHA_RST_EN = 0 });
+    } else if (is_h2) {
         PCR.SHA_CONF.modify_one("SHA_RST_EN", 1);
         PCR.SHA_CONF.modify_one("SHA_CLK_EN", 0);
     } else {
         system.peripheral_reset(.{ .crypto_sha = true });
     }
+}
+
+fn enable_s31() void {
+    // ESP32-S31 TRM §17.3, ESP-IDF v6.1.1 sha_ll.h.
+    shared.modify(crypto_clock, .{
+        .REG_CRYPTO_SYS_CLK_EN = 1,
+        .REG_CRYPTO_SEC_CLK_EN = 1,
+        .REG_CRYPTO_SHA_CLK_EN = 1,
+        .REG_CRYPTO_CLK_SRC_SEL = 0,
+    });
+    shared.modify(crypto_clock, .{
+        .REG_CRYPTO_RST_EN = 0,
+        .REG_CRYPTO_DS_RST_EN = 0,
+        .REG_CRYPTO_HMAC_RST_EN = 0,
+        .REG_CRYPTO_ECDSA_RST_EN = 0,
+    });
+    shared.modify(crypto_clock, .{ .REG_CRYPTO_SHA_RST_EN = 1 });
+    shared.modify(crypto_clock, .{ .REG_CRYPTO_SHA_RST_EN = 0 });
+    SHA.FREE.write(.{ .FREE = 0 });
 }

@@ -6,6 +6,12 @@
 const std = @import("std");
 const microzig = @import("microzig");
 const is_h2 = @import("compatibility.zig").chip == .esp32_h2;
+const is_s31 = @import("compatibility.zig").chip == .esp32_s31;
+const shared = @import("shared-registers");
+const crypto_clock = &microzig.chip.peripherals.HP_SYS_CLKRST.CRYPTO_CTRL0;
+const root = @import("root");
+const selftest = is_s31 and @hasDecl(root, "s31_aes_selftest");
+const poll_limit = 100_000;
 const PCR = microzig.chip.peripherals.PCR;
 const system = @import("system.zig");
 const AES = microzig.chip.peripherals.AES;
@@ -23,9 +29,14 @@ pub const cfb128_vectors = @import("aes/cfb128_vectors.zig");
 pub fn crypt(key: []const u8, mode: Mode, direction: Direction, iv: *[16]u8, input: []const u8, output: []u8) Error!void {
     if (key.len != 16 and key.len != 32) return error.InvalidKey;
     if (input.len != output.len or (mode != .cfb8 and input.len % 16 != 0)) return error.InvalidLength;
+    if (is_s31) @import("primary_guard.zig").require_primary();
     const cs = microzig.interrupt.enter_critical_section();
     defer cs.leave();
-    if (is_h2) {
+    if (selftest) root.s31_aes_selftest.begin_call();
+    defer if (selftest) root.s31_aes_selftest.end_call();
+    if (is_s31) {
+        enable_s31();
+    } else if (is_h2) {
         // ESP-IDF v6.1.1 components/esp_hal_security/esp32h2/include/hal/aes_ll.h:
         // Clock and reset the engine, then release the parent resets that hold it in reset.
         PCR.AES_CONF.modify_one("AES_CLK_EN", 1);
@@ -40,7 +51,10 @@ pub fn crypt(key: []const u8, mode: Mode, direction: Direction, iv: *[16]u8, inp
     }
     defer {
         inline for (key_names) |name| @field(AES, name).raw = 0;
-        if (is_h2) {
+        if (is_s31) {
+            shared.modify(crypto_clock, .{ .REG_CRYPTO_AES_RST_EN = 1 });
+            shared.modify(crypto_clock, .{ .REG_CRYPTO_AES_RST_EN = 0 });
+        } else if (is_h2) {
             PCR.AES_CONF.modify_one("AES_RST_EN", 1);
             PCR.AES_CONF.modify_one("AES_CLK_EN", 0);
         } else {
@@ -52,7 +66,8 @@ pub fn crypt(key: []const u8, mode: Mode, direction: Direction, iv: *[16]u8, inp
     // esp_aes_crypt_cfb128 CPU path). MODE selects the block transform,
     // not software chaining; C6 TRM §19.3 Table 19.3-2, §19.4.3.
     const decrypt_block = direction == .decrypt and (mode == .ecb or mode == .cbc);
-    AES.MODE.write(.{ .MODE = @as(u3, if (key.len == 32) 2 else 0) + @as(u3, if (decrypt_block) 4 else 0) });
+    const transform = @as(u3, if (key.len == 32) 2 else 0) + @as(u3, if (decrypt_block) 4 else 0);
+    AES.MODE.write(if (is_s31) .{ .MODE = transform, .USE_HARDWARE_KEY = 0 } else .{ .MODE = transform });
     inline for (key_names, 0..) |name, i| {
         if (i * 4 < key.len)
             @field(AES, name).raw = std.mem.readInt(u32, key[i * 4 ..][0..4], .little);
@@ -112,12 +127,32 @@ fn block(input: *const [16]u8, output: *[16]u8) Error!void {
     inline for (.{ "TEXT_IN_0", "TEXT_IN_1", "TEXT_IN_2", "TEXT_IN_3" }, 0..) |name, i|
         @field(AES, name).raw = std.mem.readInt(u32, input[i * 4 ..][0..4], .little);
     AES.TRIGGER.write(.{ .TRIGGER = 1 });
-    for (0..100_000) |_| {
-        if (AES.STATE.read().STATE == 0) {
+    const force_timeout = if (selftest) root.s31_aes_selftest.force_timeout else false;
+    for (0..poll_limit) |poll| {
+        if (AES.STATE.read().STATE == 0 and !force_timeout) {
+            if (selftest) root.s31_aes_selftest.block_done(poll + 1, poll_limit);
             inline for (.{ "TEXT_OUT_0", "TEXT_OUT_1", "TEXT_OUT_2", "TEXT_OUT_3" }, 0..) |name, i|
                 std.mem.writeInt(u32, output[i * 4 ..][0..4], @field(AES, name).raw, .little);
             return;
         }
     }
+    if (selftest) root.s31_aes_selftest.block_done(poll_limit, poll_limit);
     return error.Timeout;
+}
+
+fn enable_s31() void {
+    // ESP32-S31 TRM §13.3, ESP-IDF v6.1.1 aes_ll.h.
+    shared.modify(crypto_clock, .{
+        .REG_CRYPTO_SYS_CLK_EN = 1,
+        .REG_CRYPTO_SEC_CLK_EN = 1,
+        .REG_CRYPTO_AES_CLK_EN = 1,
+        .REG_CRYPTO_CLK_SRC_SEL = 0,
+    });
+    shared.modify(crypto_clock, .{
+        .REG_CRYPTO_RST_EN = 0,
+        .REG_CRYPTO_DS_RST_EN = 0,
+    });
+    shared.modify(crypto_clock, .{ .REG_CRYPTO_AES_RST_EN = 1 });
+    shared.modify(crypto_clock, .{ .REG_CRYPTO_AES_RST_EN = 0 });
+    AES.FREE.write(.{ .FREE = 0 });
 }

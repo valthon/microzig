@@ -79,7 +79,10 @@ fn check_verification(comptime curve: ecc.Curve) !bool {
     return !try ecc.verify(curve, invalid);
 }
 pub fn main() void {
-    Report.run(collect);
+    if (hal.compatibility.chip == .esp32_s31)
+        Report.run(collect_s31)
+    else
+        Report.run(collect);
 }
 
 fn collect(report: *Report) std.Io.Writer.Error!void {
@@ -108,4 +111,67 @@ fn collect(report: *Report) std.Io.Writer.Error!void {
         .x = hex("bab47346ed163f061ac6d2191c3deea7bd5070ca32f929656837d6ba05d64b27"),
         .y = hex("c14cf0f1f6041d29ee085d4a6a2b9df4665a45cdb50ec7dbf89f6130b49c8aed"),
     }) catch false);
+}
+
+pub const s31_ecc_selftest = struct {
+    pub var force_timeout = false;
+    var maxima: [2][3]usize = @splat(@splat(0));
+    var limit: usize = 0;
+
+    pub fn poll_done(curve: ecc.Curve, multiply: bool, secure: bool, polls: usize, poll_limit: usize) void {
+        if (force_timeout) return;
+        const operation: usize = if (secure) 2 else if (multiply) 1 else 0;
+        const max = &maxima[@backingInt(curve)][operation];
+        max.* = @max(max.*, polls);
+        limit = poll_limit;
+    }
+};
+
+fn collect_s31(report: *Report) std.Io.Writer.Error!void {
+    try selftest.at_s31_clock_extremes(report, measure_s31);
+    // At the restored clock: the whole poll limit takes minutes at the slowest one.
+    s31_ecc_selftest.force_timeout = true;
+    const timed_out = if (ecc.multiply_constant_latency(.p256, @as([31]u8, @splat(0)) ++ [1]u8{2}, generator(.p256))) |_|
+        false
+    else |err|
+        err == error.Timeout;
+    s31_ecc_selftest.force_timeout = false;
+    try report.record("p256_multiply_constant_latency_timeout", .{}, timed_out);
+    try secure_known_answers(report);
+}
+
+fn secure_known_answers(report: *Report) std.Io.Writer.Error!void {
+    const scalar192 = @as([23]u8, @splat(0)) ++ [1]u8{2};
+    const expected192: ecc.Point(.p192) = .{
+        .x = hex("dafebf5828783f2ad35534631588a3f629a70fb16982a888"),
+        .y = hex("dd6bda0d993da0fa46b27bbc141b868f59331afa5c7e93ab"),
+    };
+    const ok192 = if (ecc.multiply_constant_latency(.p192, scalar192, generator(.p192))) |point|
+        same(.p192, point, expected192)
+    else |_|
+        false;
+    try report.record("p192_multiply_constant_latency_known_answer", .{}, ok192);
+
+    const scalar256 = @as([31]u8, @splat(0)) ++ [1]u8{2};
+    const expected256 = comptime blk: {
+        @setEvalBranchQuota(1_000_000);
+        break :blk std.crypto.ecc.P256.basePoint.dbl().toUncompressedSec1();
+    };
+    const ok256 = if (ecc.multiply_constant_latency(.p256, scalar256, generator(.p256))) |point|
+        std.mem.eql(u8, &point.x, expected256[1..33]) and std.mem.eql(u8, &point.y, expected256[33..65])
+    else |_|
+        false;
+    try report.record("p256_multiply_constant_latency_software_reference", .{}, ok256);
+}
+
+fn measure_s31(report: *Report) std.Io.Writer.Error!void {
+    const stats = s31_ecc_selftest;
+    stats.maxima = @splat(@splat(0));
+    try collect(report);
+    try secure_known_answers(report);
+    for ([_][]const u8{ "p192", "p256" }, stats.maxima) |curve, maxima| {
+        for ([_][]const u8{ "verify", "multiply", "multiply_constant_latency" }, maxima) |operation, max| {
+            try report.record_polls("{s}_{s}", .{ curve, operation }, max, stats.limit);
+        }
+    }
 }

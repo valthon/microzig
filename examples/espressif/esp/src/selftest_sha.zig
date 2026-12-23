@@ -46,6 +46,7 @@ fn collect(report: *Report) std.Io.Writer.Error!void {
             try report.record("{s}_{d}", .{ @tagName(algorithm), input.len }, ok);
         }
     }
+    if (hal.compatibility.chip == .esp32_s31) try selftest.at_s31_clock_extremes(report, measure_s31);
 }
 
 fn stream(data: []const u8) error{Timeout}![32]u8 {
@@ -69,4 +70,42 @@ fn stream(data: []const u8) error{Timeout}![32]u8 {
     var digest: [32]u8 = undefined;
     for (state, 0..) |word, i| std.mem.writeInt(u32, digest[i * 4 ..][0..4], word, .big);
     return digest;
+}
+
+pub const s31_sha_selftest = selftest.BlockMeasurement;
+
+fn measure_s31(report: *Report) std.Io.Writer.Error!void {
+    const stats = s31_sha_selftest;
+    const Sha256 = std.crypto.hash.sha2.Sha256;
+    stats.max_polls = 0;
+
+    var expected_short: [32]u8 = undefined;
+    Sha256.hash("abc", &expected_short, .{});
+    var state = Sha256.init(.{}).s;
+    var padded: [64]u8 = @splat(0);
+    padded[0..4].* = "abc\x80".*;
+    padded[63] = 24;
+    const compressed = if (hal.sha.sha256_block(&state, &padded)) |_| blk: {
+        var digest: [32]u8 = undefined;
+        for (state, 0..) |word, i| std.mem.writeInt(u32, digest[i * 4 ..][0..4], word, .big);
+        break :blk std.mem.eql(u8, &digest, &expected_short);
+    } else |_| false;
+    try stats.record(report, "sha256_block", 1, compressed);
+
+    const input: [129]u8 = @splat(0x61);
+    var expected: [32]u8 = undefined;
+    Sha256.hash(&input, &expected, .{});
+    const sentinel = selftest.inverted(expected);
+    var digest = sentinel;
+    stats.force_timeout = true;
+    const timed_out = if (hal.sha.hash(.sha256, &input, &digest)) |_| false else |err| err == error.Timeout;
+    stats.force_timeout = false;
+    try stats.record(report, "sha256_timeout", 1, timed_out and std.mem.eql(u8, &digest, &sentinel));
+
+    const recovered = if (hal.sha.hash(.sha256, &input, &digest)) |_|
+        std.mem.eql(u8, &digest, &expected)
+    else |_|
+        false;
+    try stats.record(report, "sha256_after_timeout", 3, recovered);
+    try report.record_polls("sha_compression", .{}, stats.max_polls, stats.limit);
 }
