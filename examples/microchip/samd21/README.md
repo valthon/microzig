@@ -13,6 +13,7 @@
 | `uart_self_test` checks the UART driver on pads A2, A5 and A7 | yes | no |
 | `neopixels` turns a rainbow around the ten NeoPixels | yes | no |
 | `neopixel_self_test` checks the NeoPixel driver and the time sharing of its SERCOM | yes | no |
+| `adc_self_test` checks the ADC driver, the DAC and the analog sensors | yes | no |
 
 File names start with the target, such as `circuit_playground_express-blinky.uf2`.
 
@@ -59,6 +60,7 @@ The first four bytes name the test:
 - `IC21`: I2C
 - `UA21`: UART
 - `NP21`: NeoPixels
+- `AD21`: ADC
 
 ## Startup self-test
 
@@ -210,6 +212,15 @@ connected to pads A4 and A5, which share a SERCOM with the LEDs.
 
 At the end the LEDs show red, green, blue and white in turn, dimly. Look at them once: the test can't tell
 what the LEDs make of the signal. It needs a 48 MHz clock, so `-Dself-test-clock=osc8m` leaves it out.
+
+## ADC self-test
+
+`adc_self_test` reads the internal inputs: a quarter of the supply, the bandgap, and the DAC at five levels. Then
+it reads the thermistor, the light sensor and the proximity sensor. Run it between 0 and 50 °C, and not in
+direct sunlight. Nothing may be connected to pads A0 and A4. It keeps the speaker's amplifier off.
+
+The readings of A4 with its pull-up and its pull-down on are stored but not judged. The data sheet
+does not say whether a pull works on an analog pin.
 
 ## Flash result
 
@@ -499,6 +510,42 @@ The two values at 0x64, and those at 0x6C, differ by the time to configure the S
 
 Results are 0 for none, 1 `Busy`, 2 `DmaFailed`, 3 `Timeout`, 4 `TooManyLeds`, 5 `NoChannel`, 6 `NoPullUp`, 7
 `BusStuck`, 8 `Overrun`, 9 `NotConnected`, 10 another error, and 255 not run.
+
+### ADC record
+
+A count goes from 0 to 4096, the supply. A reading that failed is stored as 0x10000 plus its result, below.
+
+| Offset | Field |
+| --- | --- |
+| 0x00 | Magic bytes `41 44 32 31` (`AD21`) |
+| 0x04 | Version, currently 1 |
+| 0x08–0x0C | Pass and fail bitmasks |
+| 0x10 | Nominal CPU frequency in Hz |
+| 0x14 | Count of a quarter of the supply |
+| 0x18 | Count of the bandgap |
+| 0x1C | Supply in mV, from the bandgap's typical 1.1 V |
+| 0x20–0x30 | Counts of the DAC at 0, 256, 512, 768 and 1023 of 1023 |
+| 0x34–0x38 | Counts of pad A4 with its pull-up, and with its pull-down |
+| 0x3C–0x44 | Counts of the thermistor, the light sensor and the proximity sensor |
+| 0x48–0x4C | Shortest and longest of several readings of a quarter of the supply, in CPU cycles |
+| 0x50–0x54 | Lowest and highest count of these readings |
+| 0x58 | Count of a quarter of the supply, read with interrupts masked |
+| 0x5C | First error where none is expected |
+| 0x60–0xB8 | Zero |
+| 0xBC | CRC-32 |
+
+| Bit | Check |
+| --- | --- |
+| 0 | `NotReady` before `init` and after `deinit`, `init` and `deinit` twice each, and a reading after a second start |
+| 1 | A quarter of the supply reads as 1024 |
+| 2 | The supply is between 3.0 and 3.6 V, within the 2 % of the bandgap |
+| 3 | The DAC's levels, in order and in proportion |
+| 4 | A reading takes more than 320 µs and less than 1 ms |
+| 5 | A reading with interrupts masked |
+| 6 | The thermistor shows between 0 and 50 °C |
+| 7 | The light sensor is not saturated |
+
+Results are 0 for none, 1 `Timeout`, 2 `ChannelInUse`, 3 `ChannelLocked`, 4 `Busy` and 5 `NotReady`.
 
 ### Hang record
 
