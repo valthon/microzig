@@ -176,6 +176,21 @@ const Scenario = struct {
             if (wanted.disposition == .verified or wanted.disposition == .lost)
                 try std.testing.expectEqual(wanted.disposition == .verified, observed.done and !observed.lost);
         }
+        if (comptime core.enhanced) {
+            try std.testing.expectEqualStrings(@tagName(model.column()), @tagName(core_column(state)));
+            try std.testing.expectEqual(model.radio_deadline(), state.extension().timed.armed);
+            const timed = &state.extension().timed;
+            for (model.windows(), [2]?core.Window{ timed.current, timed.next }) |wanted, observed| {
+                try std.testing.expectEqual(wanted == null, observed == null);
+                if (wanted) |window| {
+                    try std.testing.expectEqual(window.channel, observed.?.channel);
+                    try std.testing.expectEqual(window.start, observed.?.start);
+                    try std.testing.expectEqual(window.end, observed.?.end);
+                }
+            }
+            try std.testing.expectEqual(model.launch_route, self.mac.launch_routed);
+            try std.testing.expectEqual(model.launch_route, timed.route);
+        }
         try self.compare_actions(true);
     }
 
@@ -225,6 +240,16 @@ const Scenario = struct {
         }
     }
 };
+
+/// The design tables' column of the reducer (esp-openthread.md tables 3, 4).
+fn core_column(state: *const core.State) reference.Column {
+    if (state.phase == .D) return .D;
+    if (state.extension().timed.queued != null) return .Q;
+    if (state.phase == .R and state.window_arm()) return .Rw;
+    return switch (state.phase) {
+        inline else => |tag| @field(reference.Column, @tagName(tag)),
+    };
+}
 
 fn call_name(call: ?Call) []const u8 {
     return if (call) |c| @tagName(c) else "irq";
@@ -337,7 +362,7 @@ fn entry_calls(which: Entry) []const Call {
         .disable => &.{.disable},
         .sleep => &.{.sleep},
         .receive => &.{ .{ .receive = 11 }, .{ .receive = 12 }, .{ .receive = 27 } },
-        .receive_at => &.{.receive_at},
+        .receive_at => &.{.{ .receive_at = .{} }},
         .tx => &.{tx(&data, 12, false, 0)},
         .scan => &.{.{ .scan = .{ .channel = 13, .duration = 400 } }},
         .cca => &.{.cca},
@@ -1927,6 +1952,81 @@ test "interleave/immediate_arm_fault_aborts_receive_and_idle_policy" {
     var scenario: Scenario = .{};
     try scenario.setup(.R);
     try scenario.step(.{ .setting = .{ .idle = true } }, &.{});
+}
+
+/// Requests idle RX while its policy is already true, then repeats the
+/// request, which must change nothing.
+fn request_idle(scenario: *Scenario) !void {
+    try std.testing.expect(scenario.mac.state.settings().idle and !scenario.mac.state.idle_requested);
+    const deadline = scenario.mac.state.timers[@backingInt(core.Timer.continuation)];
+    try scenario.step(.{ .setting = .{ .idle = true } }, &.{});
+    try std.testing.expect(scenario.mac.state.idle_requested);
+    try std.testing.expectEqual(deadline, scenario.mac.state.timers[@backingInt(core.Timer.continuation)]);
+    const arm = scenario.mac.state.arm;
+    try scenario.step(.{ .setting = .{ .idle = true } }, &.{});
+    try std.testing.expectEqual(arm, scenario.mac.state.arm);
+    try std.testing.expectEqual(@as(usize, 0), scenario.mac.trace_len);
+}
+
+/// Ends the CSMA TX or measurement of a scenario after its RX and ACK.
+fn finish_operation(scenario: *Scenario) !void {
+    if (scenario.ideal.phase() == .A)
+        try scenario.step(null, &.{ at(.read, .own_ack), latch(.read, .our_ack) });
+    if (scenario.ideal.phase() == .B) {
+        const slot = scenario.mac.state.timers[@backingInt(core.Timer.continuation)].target;
+        try scenario.step(null, &.{ at(.read, .{ .time = slot }), latch(.read, .deadline) });
+        try std.testing.expectEqual(Phase.C, scenario.ideal.phase());
+    }
+    switch (scenario.ideal.phase()) {
+        .C, .T, .W => try scenario.step(null, &.{
+            at(.read, .tx_end), latch(.read, .tx_end), peer(.read, &ack, 11), latch(.read, .peer_ack),
+        }),
+        .M => try scenario.step(null, &.{
+            at(.read, .{ .measurement = .{ .peak = -28, .clear = true } }), latch(.read, .ed_end),
+        }),
+        else => {},
+    }
+}
+
+test "an explicit idle RX request takes effect in every phase while the policy is already true" {
+    const Case = enum { I, B, B_frame, A, C, T, W, M };
+    for ([_]bool{ false, true }) |slept| for (std.enums.values(Case)) |case| {
+        errdefer std.debug.print("{s}, slept {}\n", .{ @tagName(case), slept });
+        for ([_]bool{ false, true }) |request| {
+            var scenario: Scenario = .{};
+            // Enable and Sleep both leave the policy true and idle RX not requested.
+            if (slept) {
+                try scenario.setup(.R);
+                try scenario.step(.sleep, &.{});
+            } else try scenario.setup(.I);
+            const chained = tx(&requesting, 11, true, 2);
+            switch (case) {
+                .I => {},
+                .B, .B_frame, .A => try scenario.step(chained, &.{}),
+                .C => try scenario.step(tx(&requesting, 11, true, 0), &.{}),
+                .T, .W => try scenario.step(tx(&requesting, 11, false, 0), &.{}),
+                .M => try scenario.step(.{ .scan = .{ .channel = 11, .duration = 500 } }, &.{}),
+            }
+            switch (case) {
+                .B_frame => try scenario.step(null, &.{ at(.read, .rx_sfd), latch(.read, .rx_sfd) }),
+                .A => try scenario.step(null, &.{ packet(.read, &requesting, 11), latch(.read, .rx_end) }),
+                .W => try scenario.step(null, &.{ at(.read, .tx_end), latch(.read, .tx_end) }),
+                else => {},
+            }
+            const phase: Phase = switch (case) {
+                .B_frame => .B,
+                inline else => |tag| @field(Phase, @tagName(tag)),
+            };
+            try std.testing.expectEqual(phase, scenario.ideal.phase());
+            // An admitted TX has requested idle RX already.
+            const sends = case != .I and case != .M;
+            if (request and !sends) try request_idle(&scenario);
+            if (case == .B_frame)
+                try scenario.step(null, &.{ packet(.read, &data, 11), latch(.read, .rx_end) });
+            try finish_operation(&scenario);
+            try std.testing.expectEqual(if (request or sends) Phase.R else Phase.I, scenario.ideal.phase());
+        }
+    };
 }
 
 test "interleave/replacement_arm_fault_leaves_every_settings_generation_uncommitted" {
@@ -5105,6 +5205,986 @@ test "round 5 the ESP ledger and wire filter agree on implicit secured CSL and l
     }
 }
 
+// ---- step 3: Q, Rw, enhanced A and timed C/T (esp-openthread.md tables 3, 4, 7) ----
+
+const Column = reference.Column;
+const all_columns = [_]Column{ .D, .I, .R, .Rw, .Q, .B, .A, .C, .T, .W, .M };
+/// A window due at once: its start is no further than the open lead away.
+const window_lead = reference.window_lead_us;
+const open_window: reference.ReceiveAt = .{ .channel = 15, .start = window_lead, .duration = 10_000 };
+const queued_at: u64 = 50_000;
+const stage_lead = reference.stage_lead_us;
+
+/// The launch tick of a TX at `queued_at`, and its far stage.
+fn tick_of(chained: bool) u64 {
+    return queued_at - reference.launch_offset(chained);
+}
+
+fn far_of(chained: bool) u64 {
+    return tick_of(chained) - stage_lead;
+}
+
+fn timed_tx(bytes: []const u8, channel: u8, cca: bool, at_us: u64) Call {
+    return .{ .tx = .{
+        .bytes = bytes,
+        .channel = channel,
+        .csma_ca = cca,
+        .max_csma_backoffs = 0,
+        .max_frame_retries = 0,
+        .tx_at_us = at_us,
+    } };
+}
+
+/// Rw: R serving an open window; Q: a timed TX queued over I.
+fn setup_column(scenario: *Scenario, column: Column) !void {
+    switch (column) {
+        .Rw => {
+            try scenario.setup(.I);
+            try scenario.step(.{ .receive_at = open_window }, &.{});
+        },
+        .Q => {
+            try scenario.setup(.I);
+            try scenario.step(timed_tx(&data, 12, false, queued_at), &.{});
+        },
+        inline else => |tag| try scenario.setup(@field(Phase, @tagName(tag))),
+    }
+    try std.testing.expectEqual(column, scenario.ideal.column());
+}
+
+fn step3_entry(column: Column, call: Call) !void {
+    var scenario: Scenario = .{};
+    try setup_column(&scenario, column);
+    const script: []const Input = if (column == .A and (call == .sleep or call == .disable or call == .deinit))
+        &.{ at(.status, .own_ack), latch(.status, .our_ack) }
+    else if (call == .rssi and (column == .R or column == .Rw or column == .B))
+        &.{at(.read, .{ .rssi = -69 })}
+    else
+        &.{};
+    scenario.step(call, script) catch |err| {
+        std.debug.print("table 4: {s} in {s}\n", .{ call_name(call), @tagName(column) });
+        return err;
+    };
+}
+
+test "step 3 table 4 every entry point in Rw and Q" {
+    if (!core.enhanced) return error.SkipZigTest;
+    for (std.enums.values(Entry)) |which| {
+        if (which != .wrap) for (entry_calls(which)) |call| {
+            try step3_entry(.Rw, call);
+            try step3_entry(.Q, call);
+        };
+    }
+}
+
+test "step 3 table 4 timed transmit and receive_at in every column" {
+    if (!core.enhanced) return error.SkipZigTest;
+    for (all_columns) |column| {
+        try step3_entry(column, timed_tx(&data, 12, false, queued_at));
+        try step3_entry(column, timed_tx(&requesting, 12, true, queued_at));
+        try step3_entry(column, .{ .receive_at = open_window });
+        try step3_entry(column, .{ .receive_at = .{ .channel = 16, .start = 30_000, .duration = 1_000 } });
+        try step3_entry(column, .{ .receive_at = .{} });
+    }
+}
+
+fn expect_tx(scenario: *Scenario, status: Radio.TxStatus) !void {
+    while (true) {
+        const reply = try scenario.dispatch(.{ .poll = .drain }, &.{});
+        const event = switch (reply) {
+            .event => |event| event,
+            else => null,
+        } orelse {
+            std.debug.print("expected tx_done {s}, polled {any}\n", .{ @tagName(status), reply });
+            return error.NoTxDone;
+        };
+        switch (event) {
+            // A fault is reported ahead of the FIFO.
+            .tx_started, .fault => {},
+            .tx_done => |done| return std.testing.expectEqual(status, done.status),
+            else => {
+                std.debug.print("expected tx_done {s}, polled {any}\n", .{ @tagName(status), event });
+                return error.NoTxDone;
+            },
+        }
+    }
+}
+
+const direct_tick: u64 = tick_of(false);
+const direct_far: u64 = far_of(false);
+/// A window that stays open over the whole TX.
+const long_window: reference.ReceiveAt = .{ .channel = 15, .start = window_lead, .duration = 200_000 };
+
+/// Q over each base it can wait on: I, R, Rw (with a long window) and A.
+const Base = enum { I, R, Rw, A };
+
+fn setup_queued(scenario: *Scenario, base: Base, call: Call) !void {
+    switch (base) {
+        .I => try scenario.setup(.I),
+        .R => try scenario.setup(.R),
+        .A => try scenario.setup(.A),
+        .Rw => {
+            try scenario.setup(.I);
+            try scenario.step(.{ .receive_at = long_window }, &.{});
+        },
+    }
+    try scenario.step(call, &.{});
+    try std.testing.expectEqual(Column.Q, scenario.ideal.column());
+}
+
+test "step 3 table 4 every entry point in Q over R, Rw and A" {
+    if (!core.enhanced) return error.SkipZigTest;
+    for ([_]Base{ .R, .Rw, .A }) |base| {
+        for (std.enums.values(Entry)) |which| {
+            if (which != .wrap) for (entry_calls(which)) |call| {
+                var scenario: Scenario = .{};
+                try setup_queued(&scenario, base, timed_tx(&data, 12, false, queued_at));
+                const script: []const Input = if (base == .A and (call == .sleep or call == .disable or call == .deinit))
+                    &.{ at(.status, .own_ack), latch(.status, .our_ack) }
+                else if (call == .rssi and base != .I)
+                    &.{at(.read, .{ .rssi = -69 })}
+                else
+                    &.{};
+                scenario.step(call, script) catch |err| {
+                    std.debug.print("table 4: {s} in Q over {s}\n", .{ call_name(call), @tagName(base) });
+                    return err;
+                };
+            };
+        }
+    }
+}
+
+fn finish_direct(scenario: *Scenario) !void {
+    try scenario.step(null, &.{ at(.read, .tx_sfd), latch(.read, .tx_sfd) });
+    try scenario.step(null, &.{ at(.read, .tx_end), latch(.read, .tx_end) });
+}
+
+test "step 3 table 3 far stage launches from Q over I, R and Rw" {
+    if (!core.enhanced) return error.SkipZigTest;
+    for ([_]Base{ .I, .R, .Rw }) |base| {
+        for ([_]bool{ false, true }) |chained| for ([_]bool{ false, true }) |idle| {
+            // Turning the policy off would end R.
+            if (base == .R and !idle) continue;
+            var scenario: Scenario = .{};
+            try setup_queued(&scenario, base, timed_tx(&data, 12, chained, queued_at));
+            if (!idle) try scenario.step(.{ .setting = .{ .idle = false } }, &.{});
+            const far = far_of(chained);
+            // One microsecond early: still queued.
+            try scenario.step(null, &.{at(.mask, .{ .time = far - 1 })});
+            try std.testing.expectEqual(Column.Q, scenario.ideal.column());
+            try scenario.step(null, &.{at(.mask, .{ .time = far })});
+            try std.testing.expectEqual(if (chained) Column.C else Column.T, scenario.ideal.column());
+            if (chained) try scenario.step(null, &.{ at(.read, .{ .time = tick_of(true) }), at(.read, .{ .measurement = .{ .peak = -90, .clear = true } }) });
+            try finish_direct(&scenario);
+            // With the policy false, the open window resumes for what remains
+            // (table 3, far stage).
+            try std.testing.expectEqual(if (idle) Column.R else if (base == .Rw) Column.Rw else Column.I, scenario.ideal.column());
+            try expect_tx(&scenario, .sent);
+        };
+    }
+}
+
+test "step 3 table 3 a launch refused within the margin, in the past, on the wrap and just inside the stage lead" {
+    if (!core.enhanced) return error.SkipZigTest;
+    // Refused in step 2: less than M ahead at the service.
+    for ([_]u64{ reference.launch_margin_us - 1, 0 }) |ahead| {
+        var scenario: Scenario = .{};
+        try setup_queued(&scenario, .R, timed_tx(&data, 12, false, queued_at));
+        try scenario.step(null, &.{at(.mask, .{ .time = direct_tick - ahead })});
+        try std.testing.expectEqual(Column.R, scenario.ideal.column());
+        try expect_tx(&scenario, .missed);
+        try std.testing.expectEqual(@as(?u8, null), scenario.ideal.tokens.get(.tx));
+    }
+    // Exactly M ahead: armed.
+    {
+        var scenario: Scenario = .{};
+        try setup_queued(&scenario, .I, timed_tx(&data, 12, false, queued_at));
+        try scenario.step(null, &.{at(.mask, .{ .time = direct_tick - reference.launch_margin_us })});
+        try std.testing.expectEqual(Column.T, scenario.ideal.column());
+    }
+    // Admitted in the past, and just inside the stage lead: the launch stage
+    // runs in the call.
+    const inside = reference.launch_offset(false) + stage_lead;
+    for ([_]u64{ 10, inside - 1, inside, inside + 1 }) |lead| {
+        var scenario: Scenario = .{};
+        try scenario.setup(.I);
+        try scenario.step(null, &.{at(.mask, .{ .time = 1_000 })});
+        try scenario.step(timed_tx(&data, 12, false, 1_000 + lead), &.{});
+        if (lead == inside + 1) {
+            try std.testing.expectEqual(Column.Q, scenario.ideal.column());
+        } else if (lead == 10) {
+            try expect_tx(&scenario, .missed);
+        } else {
+            try std.testing.expectEqual(Column.T, scenario.ideal.column());
+            try finish_direct(&scenario);
+            try expect_tx(&scenario, .sent);
+        }
+    }
+    // On the clock wrap.
+    {
+        var scenario: Scenario = .{};
+        try scenario.setup(.R);
+        const start: u64 = std.math.maxInt(u64) - 1_000;
+        try scenario.step(null, &.{at(.mask, .{ .time = start })});
+        try scenario.step(timed_tx(&data, 12, false, start +% 5_000), &.{});
+        try std.testing.expectEqual(Column.Q, scenario.ideal.column());
+        try scenario.step(null, &.{at(.mask, .{ .time = start +% 5_000 -% inside })});
+        try std.testing.expectEqual(Column.T, scenario.ideal.column());
+        try finish_direct(&scenario);
+    }
+    // Beyond the horizon.
+    {
+        var scenario: Scenario = .{};
+        try scenario.setup(.I);
+        const reply = try scenario.dispatch(timed_tx(&data, 12, false, (1 << 31) + 1_000), &.{});
+        try std.testing.expectEqual(@as(anyerror, error.InvalidArgument), reply.failure);
+    }
+}
+
+fn stop_after_launch(scenario: *const Scenario) bool {
+    var launched = false;
+    for (scenario.mac.trace[0..scenario.mac.trace_len]) |obligation| switch (obligation) {
+        .timed_launch => launched = true,
+        .stop => if (launched) return true,
+        else => {},
+    };
+    return false;
+}
+
+test "step 3 proposal 6 skew check with the overflow latch clear and set, with and without SFD after the STOP" {
+    if (!core.enhanced) return error.SkipZigTest;
+    for ([_]bool{ false, true }) |chained| {
+        const far = far_of(chained);
+        // Within S: armed.
+        {
+            var scenario: Scenario = .{};
+            try setup_queued(&scenario, .R, timed_tx(&data, 12, chained, queued_at));
+            try scenario.step(null, &.{ at(.mask, .{ .time = far }), at(.mask, .{ .launch_skew_ticks = reference.launch_skew_ticks }) });
+            try std.testing.expectEqual(if (chained) Column.C else Column.T, scenario.ideal.column());
+        }
+        // Latch clear: stopped before the ramp, `missed`.
+        {
+            var scenario: Scenario = .{};
+            try setup_queued(&scenario, .R, timed_tx(&data, 12, chained, queued_at));
+            try scenario.step(null, &.{ at(.mask, .{ .time = far }), at(.mask, .{ .launch_skew_ticks = reference.launch_skew_ticks + 1 }) });
+            try std.testing.expectEqual(Column.R, scenario.ideal.column());
+            try std.testing.expect(!stop_after_launch(&scenario));
+            try expect_tx(&scenario, .missed);
+        }
+        // Latch set: STOP through the handoff; `missed` without SFD evidence,
+        // `failed` with it.
+        // Over I, so the first STOP status read is the skew STOP's.
+        for ([_]bool{ false, true }) |sfd| {
+            var scenario: Scenario = .{};
+            try setup_queued(&scenario, .I, timed_tx(&data, 12, chained, queued_at));
+            const with_sfd = [_]Input{
+                at(.mask, .{ .time = far }), at(.mask, .{ .launch_skew_ticks = reference.launch_skew_ticks + 1 }), at(.mask, .{ .launch_latch = true }),
+                at(.status, .tx_sfd),        latch(.status, .tx_sfd),
+            };
+            try scenario.step(null, if (sfd) &with_sfd else with_sfd[0..3]);
+            try std.testing.expectEqual(Column.R, scenario.ideal.column());
+            // Reading c: after the call's own STOP, the retirement issues
+            // STOP again through the normal handoff.
+            try std.testing.expect(stop_after_launch(&scenario));
+            try expect_tx(&scenario, if (sfd) .failed else .missed);
+        }
+    }
+}
+
+/// Ends the operation of a base column so the continuation runs.
+fn finish_column(scenario: *Scenario, column: Column) !void {
+    switch (column) {
+        .A => try scenario.step(null, &.{ at(.read, .own_ack), latch(.read, .our_ack) }),
+        // The setups' C and T send `requesting`, which waits for an ACK.
+        .T, .C => {
+            if (column == .C) try scenario.step(null, &.{at(.read, .{ .measurement = .{ .peak = -90, .clear = true } })});
+            try finish_direct(scenario);
+            try scenario.step(null, &.{ peer(.read, &ack, 11), latch(.read, .peer_ack) });
+        },
+        .W => try scenario.step(null, &.{ peer(.read, &ack, 11), latch(.read, .peer_ack) }),
+        .M => try scenario.step(null, &.{
+            at(.read, .{ .measurement = .{ .peak = -28, .clear = true } }), latch(.read, .ed_end),
+        }),
+        .R => try scenario.step(.{ .setting = .{ .idle = false } }, &.{}),
+        .Q => {
+            try scenario.step(null, &.{at(.mask, .{ .time = direct_far })});
+            try finish_direct(scenario);
+        },
+        else => {},
+    }
+}
+
+test "step 3 table 3 window start and end in every column, and the continuation after each operation" {
+    if (!core.enhanced) return error.SkipZigTest;
+    for (all_columns) |column| for ([_]bool{ true, false }) |idle| {
+        if (column == .D) continue;
+        var scenario: Scenario = .{};
+        try setup_column(&scenario, column);
+        const t0 = scenario.ideal.now;
+        // A window on another channel that falls due 50 µs from now.
+        try scenario.step(.{ .receive_at = .{ .channel = 16, .start = t0 + window_lead + 50, .duration = 60_000 } }, &.{});
+        try std.testing.expectEqual(column, scenario.ideal.column());
+        try scenario.step(null, &.{at(.mask, .{ .time = t0 + 50 })});
+        // I opens it; every other column records it as due (table 3).
+        try std.testing.expectEqual(if (column == .I) Column.Rw else column, scenario.ideal.column());
+        try std.testing.expect(scenario.ideal.current != null);
+        if (!idle) try scenario.step(.{ .setting = .{ .idle = false } }, &.{});
+        finish_column(&scenario, column) catch |err| {
+            std.debug.print("window continuation after {s}\n", .{@tagName(column)});
+            return err;
+        };
+        // B resumes CSMA. While the policy is true, A returns to the R whose
+        // request it served, which keeps its intent, and a TX ends in idle
+        // RX. Every other continuation opens the window (R's once idle RX is
+        // off: table 3, window start in R).
+        const after: Column = switch (column) {
+            .B => .B,
+            .A, .C, .T, .W, .Q => if (idle) .R else .Rw,
+            else => .Rw,
+        };
+        std.testing.expectEqual(after, scenario.ideal.column()) catch |err| {
+            std.debug.print("window continuation after {s}\n", .{@tagName(column)});
+            return err;
+        };
+        // The window end closes it; the continuation serves I.
+        try scenario.step(null, &.{at(.mask, .{ .time = t0 + window_lead + 50 + 60_000 })});
+        try std.testing.expect(scenario.ideal.current == null);
+    };
+}
+
+test "step 3 table 3 window end drops the record in every column" {
+    if (!core.enhanced) return error.SkipZigTest;
+    for (all_columns) |column| {
+        if (column == .D) continue;
+        var scenario: Scenario = .{};
+        try setup_column(&scenario, column);
+        const t0 = scenario.ideal.now;
+        try scenario.step(.{ .receive_at = .{ .channel = 16, .start = t0 + 50, .duration = 40 } }, &.{});
+        try scenario.step(null, &.{at(.mask, .{ .time = t0 + 50 })});
+        try scenario.step(null, &.{at(.mask, .{ .time = t0 + 90 })});
+        try std.testing.expect(scenario.ideal.current == null);
+        try std.testing.expectEqual(if (column == .Rw) Column.I else column, scenario.ideal.column());
+    }
+}
+
+test "step 3 table 4 an explicit idle RX request over a window arm outlives the window" {
+    if (!core.enhanced) return error.SkipZigTest;
+    // What the window arm holds when the request comes.
+    const Held = enum { nothing, frame, ack };
+    for ([_]bool{ false, true }) |slept| for ([_]bool{ false, true }) |queued| for (std.enums.values(Held)) |held| for ([_]bool{ false, true }) |request| {
+        errdefer std.debug.print("{s}, slept {}, queued {}, request {}\n", .{ @tagName(held), slept, queued, request });
+        var scenario: Scenario = .{};
+        // Enable and Sleep both leave the policy true and idle RX not requested.
+        if (slept) {
+            try scenario.setup(.R);
+            try scenario.step(.sleep, &.{});
+        } else try scenario.setup(.I);
+        try scenario.step(.{ .receive_at = long_window }, &.{});
+        if (queued) try scenario.step(timed_tx(&data, 12, false, queued_at), &.{});
+        switch (held) {
+            .nothing => {},
+            .frame => try scenario.step(null, &.{ at(.read, .rx_sfd), latch(.read, .rx_sfd) }),
+            .ack => try scenario.step(null, &.{ packet(.read, &requesting, long_window.channel), latch(.read, .rx_end) }),
+        }
+        const column: Column = if (queued) .Q else if (held == .ack) .A else .Rw;
+        try std.testing.expectEqual(column, scenario.ideal.column());
+        if (request) try request_idle(&scenario);
+        switch (held) {
+            .nothing => {},
+            .frame => try scenario.step(null, &.{ packet(.read, &data, long_window.channel), latch(.read, .rx_end) }),
+            .ack => try scenario.step(null, &.{ at(.read, .own_ack), latch(.read, .our_ack) }),
+        }
+        if (queued) {
+            try std.testing.expectEqual(Column.Q, scenario.ideal.column());
+            try scenario.step(null, &.{at(.mask, .{ .time = direct_far })});
+            try std.testing.expectEqual(Column.T, scenario.ideal.column());
+            try finish_direct(&scenario);
+        }
+        // Idle RX wins over the open window, and stays when it ends. The
+        // timed TX brings it back as the request does.
+        const idle = request or queued;
+        try std.testing.expectEqual(if (idle) Column.R else Column.Rw, scenario.ideal.column());
+        try std.testing.expect(scenario.ideal.current != null);
+        try scenario.step(null, &.{at(.mask, .{ .time = long_window.start + long_window.duration })});
+        try std.testing.expect(scenario.ideal.current == null);
+        try std.testing.expectEqual(if (idle) Column.R else Column.I, scenario.ideal.column());
+    };
+}
+
+/// Every way a queued timed TX can end without a Close or a fault.
+const TimedEnd = enum { sent, acked, pending, no_ack, busy_cca, refused, skew_missed, skew_stopped, blocked };
+
+test "step 3 a timed TX after Sleep restores the idle RX policy at every end" {
+    if (!core.enhanced) return error.SkipZigTest;
+    for (std.enums.values(TimedEnd)) |end| for ([_]bool{ true, false }) |idle| for ([_]bool{ false, true }) |window| {
+        errdefer std.debug.print("{s}, idle {}, window {}\n", .{ @tagName(end), idle, window });
+        // Only a window can hold the radio in A while idle RX is off.
+        if (end == .blocked and !window) continue;
+        var scenario: Scenario = .{};
+        try scenario.setup(.R);
+        if (!idle) try scenario.step(.{ .setting = .{ .idle = false } }, &.{});
+        try scenario.step(.sleep, &.{});
+        if (window) try scenario.step(.{ .receive_at = long_window }, &.{});
+        const frame: []const u8 = switch (end) {
+            .acked, .no_ack => &requesting,
+            .pending => &data_request,
+            else => &data,
+        };
+        const chained = end == .busy_cca;
+        const far = far_of(chained);
+        try scenario.step(timed_tx(frame, 12, chained, queued_at), &.{});
+        // Q itself starts no RX.
+        try std.testing.expectEqual(Column.Q, scenario.ideal.column());
+        try std.testing.expectEqual(if (window) Phase.R else .I, scenario.ideal.phase());
+        try std.testing.expect(!scenario.mac.state.idle_requested);
+        const far_time = at(.mask, .{ .time = far });
+        const skew = at(.mask, .{ .launch_skew_ticks = reference.launch_skew_ticks + 1 });
+        switch (end) {
+            .refused => try scenario.step(null, &.{at(.mask, .{ .time = tick_of(false) - reference.launch_margin_us + 1 })}),
+            .skew_missed => try scenario.step(null, &.{ far_time, skew }),
+            .skew_stopped => try scenario.step(null, &.{ far_time, skew, at(.mask, .{ .launch_latch = true }) }),
+            .blocked => {
+                try scenario.step(null, &.{at(.mask, .{ .time = far - 100 })});
+                try scenario.step(null, &.{ packet(.read, &requesting, long_window.channel), latch(.read, .rx_end) });
+                try std.testing.expectEqual(Phase.A, scenario.ideal.phase());
+                try scenario.step(null, &.{far_time});
+                try scenario.step(null, &.{ at(.read, .own_ack), latch(.read, .our_ack) });
+            },
+            else => {
+                try scenario.step(null, &.{far_time});
+                if (chained)
+                    try scenario.step(null, &.{reason(.read, .tx_abort, 25)})
+                else
+                    try finish_direct(&scenario);
+            },
+        }
+        switch (end) {
+            .acked, .pending => try scenario.step(null, &.{
+                peer(.read, if (end == .pending) &pending_ack else &ack, 12), latch(.read, .peer_ack),
+            }),
+            .no_ack => try scenario.step(null, &.{reason(.read, .tx_abort, 16)}),
+            else => {},
+        }
+        // Idle RX wins over an open window and a Pending response.
+        const after: Column = if (idle or end == .pending) .R else if (window) .Rw else .I;
+        try std.testing.expectEqual(after, scenario.ideal.column());
+        try std.testing.expectEqual(idle, scenario.mac.state.idle_requested);
+        try std.testing.expectEqual(!idle and end == .pending, scenario.mac.state.response != null);
+        const status: Radio.TxStatus = switch (end) {
+            .sent => .sent,
+            .acked, .pending => .acked,
+            .no_ack => .no_ack,
+            .busy_cca => .channel_access_failure,
+            .refused, .skew_missed, .skew_stopped, .blocked => .missed,
+        };
+        if (end == .blocked) {
+            const received = (try scenario.dispatch(.{ .poll = .drain }, &.{})).event.?;
+            try std.testing.expect(received == .rx);
+        }
+        try expect_tx(&scenario, status);
+        // A Sleep after the TX ends idle RX again.
+        try scenario.step(.sleep, &.{});
+        try std.testing.expectEqual(Column.I, scenario.ideal.column());
+    };
+}
+
+test "step 3 a Close, a false policy or a fault keeps idle RX off after a timed TX" {
+    if (!core.enhanced) return error.SkipZigTest;
+    const Off = enum { sleep, disable, policy, fault };
+    for (std.enums.values(Off)) |off| for ([_]bool{ false, true }) |launched| {
+        errdefer std.debug.print("{s}, launched {}\n", .{ @tagName(off), launched });
+        var scenario: Scenario = .{};
+        try scenario.setup(.R);
+        try scenario.step(.sleep, &.{});
+        try scenario.step(timed_tx(&data, 12, false, queued_at), &.{});
+        if (launched) try scenario.step(null, &.{at(.mask, .{ .time = direct_far })});
+        try std.testing.expectEqual(if (launched) Column.T else .Q, scenario.ideal.column());
+        try std.testing.expectEqual(launched, scenario.mac.state.idle_requested);
+        switch (off) {
+            .sleep => try scenario.step(.sleep, &.{}),
+            .disable => try scenario.step(.disable, &.{}),
+            .fault => try scenario.step(null, &.{at(.read, .{ .fault = .radio_timeout })}),
+            .policy => {
+                try scenario.step(.{ .setting = .{ .idle = false } }, &.{});
+                if (!launched) try scenario.step(null, &.{at(.mask, .{ .time = direct_far })});
+                try finish_direct(&scenario);
+            },
+        }
+        const closed = off == .disable or off == .fault;
+        try std.testing.expectEqual(if (closed) Column.D else .I, scenario.ideal.column());
+        try std.testing.expect(!scenario.mac.state.idle_requested);
+        try std.testing.expect(scenario.mac.state.extension().timed.queued == null);
+    };
+}
+
+test "step 3 table 3 window boundaries after Disable are stale" {
+    if (!core.enhanced) return error.SkipZigTest;
+    var scenario: Scenario = .{};
+    try setup_column(&scenario, .Rw);
+    try scenario.step(.{ .receive_at = .{ .channel = 16, .start = 5_000, .duration = 100 } }, &.{});
+    try scenario.step(timed_tx(&data, 12, false, queued_at), &.{});
+    try scenario.step(.disable, &.{});
+    try expect_tx(&scenario, .aborted);
+    try scenario.step(null, &.{at(.mask, .{ .time = 5_000 - window_lead })});
+    try scenario.step(null, &.{at(.mask, .{ .time = direct_far })});
+    try std.testing.expectEqual(Column.D, scenario.ideal.column());
+    try std.testing.expect(scenario.ideal.current == null and scenario.ideal.next == null);
+}
+
+test "step 3 table 3 Rw hands over to a successor at its open lead, and only within it" {
+    if (!core.enhanced) return error.SkipZigTest;
+    const end = open_window.start + open_window.duration;
+    for ([_]u8{ 15, 16 }) |channel| {
+        for ([_]u64{ 0, window_lead - 1, window_lead, window_lead + 1, 1_000 }) |gap| {
+            errdefer std.debug.print("channel {d}, gap {d}\n", .{ channel, gap });
+            var scenario: Scenario = .{};
+            try setup_column(&scenario, .Rw);
+            const start = end + gap;
+            const due = start - window_lead;
+            try scenario.step(.{ .receive_at = .{ .channel = channel, .start = start, .duration = 2_000 } }, &.{});
+            const arm = scenario.mac.state.arm;
+            if (due > end) {
+                // The first window ends by itself, and nothing listens until
+                // the second falls due.
+                try scenario.step(null, &.{at(.mask, .{ .time = end })});
+                try std.testing.expectEqual(Column.I, scenario.ideal.column());
+            } else {
+                try scenario.step(null, &.{at(.mask, .{ .time = due - 1 })});
+                try std.testing.expectEqual(arm, scenario.mac.state.arm);
+                try std.testing.expectEqual(@as(u8, 15), scenario.ideal.reception.?.channel);
+            }
+            try scenario.step(null, &.{at(.mask, .{ .time = due })});
+            try std.testing.expectEqual(Column.Rw, scenario.ideal.column());
+            try std.testing.expectEqual(core.Phase.R, scenario.mac.state.phase);
+            try std.testing.expectEqual(channel, scenario.ideal.reception.?.channel);
+            // On its own channel the successor keeps the arm.
+            if (due < end) try std.testing.expectEqual(channel == 15, scenario.mac.state.arm == arm);
+            try scenario.step(null, &.{at(.mask, .{ .time = start })});
+            try std.testing.expectEqual(Column.Rw, scenario.ideal.column());
+            try scenario.step(null, &.{at(.mask, .{ .time = start + 2_000 })});
+            try std.testing.expectEqual(Column.I, scenario.ideal.column());
+        }
+    }
+}
+
+test "step 3 reading b: a successor that falls due during Q is recorded as current and stays closed until the TX ends" {
+    if (!core.enhanced) return error.SkipZigTest;
+    // Q over I: the window falls due, is recorded, stays closed.
+    {
+        var scenario: Scenario = .{};
+        try setup_column(&scenario, .Q);
+        try scenario.step(.{ .setting = .{ .idle = false } }, &.{});
+        try scenario.step(.{ .receive_at = .{ .channel = 16, .start = 20_000, .duration = 60_000 } }, &.{});
+        try scenario.step(null, &.{at(.mask, .{ .time = 20_000 - window_lead })});
+        try std.testing.expectEqual(Column.Q, scenario.ideal.column());
+        try std.testing.expect(scenario.ideal.current != null);
+        try std.testing.expectEqual(core.Phase.I, scenario.mac.state.phase);
+        try finish_column(&scenario, .Q);
+        try std.testing.expectEqual(Column.Rw, scenario.ideal.column());
+    }
+    // Q over Rw: the open window keeps its own end; a successor stays
+    // closed while Q is set, and the open one's end does not open it.
+    {
+        var scenario: Scenario = .{};
+        try setup_column(&scenario, .Rw);
+        try scenario.step(.{ .setting = .{ .idle = false } }, &.{});
+        try scenario.step(timed_tx(&data, 12, false, queued_at), &.{});
+        const end = open_window.start + open_window.duration;
+        try scenario.step(.{ .receive_at = .{ .channel = 16, .start = end - 1_000, .duration = 60_000 } }, &.{});
+        try scenario.step(null, &.{at(.mask, .{ .time = end - 1_000 - window_lead })});
+        try std.testing.expectEqual(Column.Q, scenario.ideal.column());
+        try std.testing.expectEqual(@as(u8, 15), scenario.ideal.current.?.channel);
+        try scenario.step(null, &.{at(.mask, .{ .time = end })});
+        try std.testing.expectEqual(@as(u8, 16), scenario.ideal.current.?.channel);
+        try std.testing.expectEqual(core.Phase.I, scenario.mac.state.phase);
+        try finish_column(&scenario, .Q);
+        try std.testing.expectEqual(Column.Rw, scenario.ideal.column());
+        try std.testing.expectEqual(@as(u8, 16), scenario.ideal.reception.?.channel);
+    }
+}
+
+/// How a frame that owns the window arm ends: delivered with or without an
+/// ACK, an RX_DONE that nothing delivers, an abort with or without RX_DONE,
+/// or a stop.
+const FrameEnd = union(enum) {
+    deliver: []const u8,
+    deliver_acked: []const u8,
+    undelivered: struct { bytes: []const u8, crc: bool },
+    abort: u8,
+    abort_done: struct { reason: u8, bytes: []const u8 },
+    stop: Call,
+    launch,
+};
+
+const foreign = [_]u8{ 1, 8, 7, 0x34, 0x12, 2, 0 };
+
+const frame_ends = blk: {
+    var ends: []const FrameEnd = &.{
+        .{ .deliver = &data },
+        .{ .deliver_acked = &requesting },
+        .{ .deliver_acked = &step2_request },
+        .{ .undelivered = .{ .bytes = &foreign, .crc = true } },
+        .{ .undelivered = .{ .bytes = &data, .crc = false } },
+        .{ .abort = 1 },
+        // An SFD after a rejected frame's RX_DONE restarts RX: the finished
+        // frame settles by its own content.
+        .{ .abort_done = .{ .reason = 9, .bytes = &data } },
+        .{ .stop = .sleep },
+        .{ .stop = .disable },
+        .launch,
+    };
+    for (2..10) |code| ends = ends ++ [_]FrameEnd{
+        .{ .abort = code },
+        .{ .abort_done = .{ .reason = code, .bytes = &foreign } },
+    };
+    break :blk ends;
+};
+
+const Successor = enum { none, same_channel, other_channel };
+
+/// Rw at `open_window`'s end with a frame on the arm whose SFD came before
+/// it: latched and serviced, or found by the close's guard sample.
+fn setup_owned_past_end(scenario: *Scenario, successor: Successor, by_guard: bool) !void {
+    const end = open_window.start + open_window.duration;
+    try setup_column(scenario, .Rw);
+    // No idle RX: it would go before the successor after a TX.
+    try scenario.step(.{ .setting = .{ .idle = false } }, &.{});
+    if (successor != .none) try scenario.step(.{ .receive_at = .{
+        .channel = if (successor == .same_channel) 15 else 16,
+        .start = end + 100,
+        .duration = 2_000,
+    } }, &.{});
+    const sfd = [_]Input{ at(.guard, .rx_sfd), latch(.guard, .rx_sfd) };
+    const due = if (successor == .none) end else end + 100 - window_lead;
+    if (by_guard) {
+        try scenario.step(null, &([_]Input{at(.mask, .{ .time = due })} ++ sfd));
+    } else try scenario.step(null, &.{ at(.mask, .{ .time = due - 50 }), at(.read, .rx_sfd), latch(.read, .rx_sfd) });
+    try scenario.step(null, &.{at(.mask, .{ .time = end })});
+    // The frame owns the arm to its END and ACK (table 3, window end in Rw).
+    try std.testing.expectEqual(Column.Rw, scenario.ideal.column());
+    try std.testing.expectEqual(@as(u8, 15), scenario.ideal.reception.?.channel);
+    try std.testing.expectEqual(successor != .none, scenario.ideal.current != null);
+}
+
+fn finish_frame(scenario: *Scenario, how: FrameEnd) !void {
+    switch (how) {
+        .deliver => |bytes| try scenario.step(null, &.{ packet(.read, bytes, 15), latch(.read, .rx_end) }),
+        .deliver_acked => |bytes| {
+            try scenario.step(null, &.{ packet(.read, bytes, 15), latch(.read, .rx_end) });
+            try std.testing.expectEqual(Column.A, scenario.ideal.column());
+            try scenario.step(null, &.{ at(.read, .own_ack), latch(.read, .our_ack) });
+        },
+        .undelivered => |frame| try scenario.step(null, &.{
+            at(.read, .{ .rx_end = .{ .bytes = frame.bytes, .channel = 15, .crc = frame.crc } }), latch(.read, .rx_end),
+        }),
+        .abort => |code| try scenario.step(null, &.{reason(.read, .rx_abort, code)}),
+        .abort_done => |abort| try scenario.step(null, &.{ packet(.read, abort.bytes, 15), latch(.read, .rx_end), reason(.read, .rx_abort, abort.reason) }),
+        .stop => |call| try scenario.step(call, &.{}),
+        .launch => {
+            const at_us = scenario.ideal.now + reference.launch_offset(false) + stage_lead;
+            try scenario.step(timed_tx(&data, 12, false, at_us), &.{});
+            try std.testing.expectEqual(Column.T, scenario.ideal.column());
+            try finish_direct(scenario);
+        },
+    }
+}
+
+test "step 3 table 3 a frame that owns the arm past the window end ends first, then the arm closes" {
+    if (!core.enhanced) return error.SkipZigTest;
+    for (std.enums.values(Successor)) |successor| {
+        for ([_]bool{ false, true }) |by_guard| {
+            // On its own channel the successor keeps the arm: no close, no guard.
+            if (by_guard and successor == .same_channel) continue;
+            for (frame_ends) |how| {
+                errdefer std.debug.print("successor {s}, SFD at the guard {}, frame end {any}\n", .{ @tagName(successor), by_guard, how });
+                var scenario: Scenario = .{};
+                try setup_owned_past_end(&scenario, successor, by_guard);
+                try finish_frame(&scenario, how);
+                if (how == .stop and how.stop == .disable) {
+                    try std.testing.expectEqual(Column.D, scenario.ideal.column());
+                    continue;
+                }
+                // The continuation serves the due window, or nothing listens.
+                try std.testing.expectEqual(if (successor == .none) Column.I else Column.Rw, scenario.ideal.column());
+                if (successor == .none) {
+                    try std.testing.expect(scenario.ideal.reception == null);
+                } else {
+                    try std.testing.expectEqual(@as(u8, if (successor == .same_channel) 15 else 16), scenario.ideal.reception.?.channel);
+                }
+            }
+        }
+    }
+}
+
+test "step 3 table 4 a cancelled window's frame ends first, then the arm closes" {
+    if (!core.enhanced) return error.SkipZigTest;
+    for (frame_ends) |how| {
+        errdefer std.debug.print("frame end {any}\n", .{how});
+        var scenario: Scenario = .{};
+        try setup_column(&scenario, .Rw);
+        try scenario.step(.{ .setting = .{ .idle = false } }, &.{});
+        try scenario.step(null, &.{ at(.read, .rx_sfd), latch(.read, .rx_sfd) });
+        try scenario.step(.{ .receive_at = .{} }, &.{});
+        try std.testing.expectEqual(Column.Rw, scenario.ideal.column());
+        try finish_frame(&scenario, how);
+        try std.testing.expectEqual(if (how == .stop and how.stop == .disable) Column.D else Column.I, scenario.ideal.column());
+    }
+}
+
+test "step 3 reading b: Q does not keep a successor that a frame of the ended window still holds back" {
+    if (!core.enhanced) return error.SkipZigTest;
+    // The successor falls due before or after the TX is queued.
+    for ([_]bool{ false, true }) |due_in_q| {
+        var scenario: Scenario = .{};
+        const end = open_window.start + open_window.duration;
+        try setup_owned_past_end(&scenario, if (due_in_q) .none else .other_channel, false);
+        try scenario.step(timed_tx(&data, 12, false, queued_at), &.{});
+        try std.testing.expectEqual(Column.Q, scenario.ideal.column());
+        if (due_in_q) {
+            try scenario.step(.{ .receive_at = .{ .channel = 16, .start = end + 600, .duration = 60_000 } }, &.{});
+            try scenario.step(null, &.{at(.mask, .{ .time = end + 600 })});
+        }
+        try std.testing.expectEqual(@as(u8, 16), scenario.ideal.current.?.channel);
+        try scenario.step(null, &.{reason(.read, .rx_abort, 6)});
+        try std.testing.expectEqual(core.Phase.I, scenario.mac.state.phase);
+        try finish_column(&scenario, .Q);
+        try std.testing.expectEqual(if (due_in_q) Column.Rw else Column.I, scenario.ideal.column());
+    }
+}
+
+test "step 3 reading a: sleep keeps a window whose start has not been reached" {
+    if (!core.enhanced) return error.SkipZigTest;
+    for ([_]Column{ .I, .R, .Rw, .Q, .B, .A, .C, .T, .W, .M }) |column| {
+        var scenario: Scenario = .{};
+        try setup_column(&scenario, column);
+        if (column == .Rw) try scenario.step(null, &.{at(.mask, .{ .time = open_window.start })});
+        const t0 = scenario.ideal.now;
+        try scenario.step(.{ .receive_at = .{ .channel = 16, .start = t0 + 5_000, .duration = 100 } }, &.{});
+        const script: []const Input = if (column == .A) &.{ at(.status, .own_ack), latch(.status, .our_ack) } else &.{};
+        try scenario.step(.sleep, script);
+        // Kept: Rw's started window ends, the next one stays.
+        try std.testing.expect(scenario.ideal.next != null);
+        try std.testing.expect(scenario.ideal.current == null);
+        try scenario.step(null, &.{at(.mask, .{ .time = t0 + 5_000 - window_lead })});
+        try std.testing.expectEqual(Column.Rw, scenario.ideal.column());
+    }
+    // A due window whose start is still ahead stays due, and opens again.
+    {
+        var scenario: Scenario = .{};
+        try setup_column(&scenario, .Rw);
+        try scenario.step(.sleep, &.{});
+        try std.testing.expectEqual(Column.Rw, scenario.ideal.column());
+        try scenario.step(null, &.{at(.mask, .{ .time = open_window.start })});
+        try std.testing.expectEqual(Column.Rw, scenario.ideal.column());
+    }
+    // So are both when a successor is recorded too, whatever the phase.
+    for ([_]Column{ .I, .R, .Rw, .B, .A, .C, .T, .W, .M }) |column| {
+        errdefer std.debug.print("two windows, sleep in {s}\n", .{@tagName(column)});
+        var scenario: Scenario = .{};
+        try setup_column(&scenario, if (column == .Rw) .I else column);
+        const t0 = scenario.ideal.now;
+        try scenario.step(.{ .receive_at = .{ .channel = 15, .start = t0 + window_lead, .duration = 100 } }, &.{});
+        try scenario.step(.{ .receive_at = .{ .channel = 16, .start = t0 + 5_000, .duration = 100 } }, &.{});
+        const script: []const Input = if (column == .A) &.{ at(.status, .own_ack), latch(.status, .our_ack) } else &.{};
+        try scenario.step(.sleep, script);
+        try scenario.step(null, &.{at(.mask, .{ .time = t0 + window_lead })});
+        try std.testing.expectEqual(Column.Rw, scenario.ideal.column());
+        try std.testing.expectEqual(@as(u8, 15), scenario.ideal.reception.?.channel);
+        try scenario.step(null, &.{at(.mask, .{ .time = t0 + window_lead + 100 })});
+        try std.testing.expectEqual(Column.I, scenario.ideal.column());
+        try scenario.step(null, &.{at(.mask, .{ .time = t0 + 5_000 - window_lead })});
+        try std.testing.expectEqual(@as(u8, 16), scenario.ideal.reception.?.channel);
+    }
+    // A successor that Q held closed past its start is not kept.
+    {
+        var scenario: Scenario = .{};
+        try setup_column(&scenario, .Rw);
+        try scenario.step(timed_tx(&data, 12, false, queued_at), &.{});
+        try scenario.step(.{ .receive_at = .{ .channel = 16, .start = 5_000, .duration = 60_000 } }, &.{});
+        try scenario.step(null, &.{at(.mask, .{ .time = 5_000 })});
+        try std.testing.expect(scenario.ideal.next != null);
+        try scenario.step(.sleep, &.{});
+        try std.testing.expect(scenario.ideal.current == null and scenario.ideal.next == null);
+    }
+    // A window already started is not kept.
+    var scenario: Scenario = .{};
+    try setup_column(&scenario, .Rw);
+    try scenario.step(null, &.{at(.mask, .{ .time = open_window.start })});
+    try scenario.step(.sleep, &.{});
+    try std.testing.expect(scenario.ideal.current == null and scenario.ideal.next == null);
+}
+
+test "step 3 reading d: a legacy ACK in Q goes through A, and the ACK finishes before the far stage" {
+    if (!core.enhanced) return error.SkipZigTest;
+    // Well before the far stage: A, then R with Q, then the launch.
+    {
+        var scenario: Scenario = .{};
+        try setup_queued(&scenario, .R, timed_tx(&data, 12, false, queued_at));
+        try scenario.step(null, &.{ at(.read, .{ .time = 10_000 }), packet(.read, &requesting, 11), latch(.read, .rx_end) });
+        try std.testing.expectEqual(Column.Q, scenario.ideal.column());
+        try std.testing.expectEqual(core.Phase.A, scenario.mac.state.phase);
+        try scenario.step(null, &.{ at(.read, .own_ack), latch(.read, .our_ack) });
+        try std.testing.expectEqual(core.Phase.R, scenario.mac.state.phase);
+        try scenario.step(null, &.{at(.mask, .{ .time = direct_far })});
+        try std.testing.expectEqual(Column.T, scenario.ideal.column());
+        try finish_direct(&scenario);
+        try scenario.step(.{ .poll = .drain }, &.{});
+        try expect_tx(&scenario, .sent);
+    }
+    // Inside the own-ACK air time of the far stage: a legacy ACK is still
+    // sent through A (the hardware builds it), the far stage falls in A,
+    // and the TX ends `missed` with nothing taken.
+    {
+        var scenario: Scenario = .{};
+        try setup_queued(&scenario, .R, timed_tx(&data, 12, false, queued_at));
+        try scenario.step(null, &.{ at(.read, .{ .time = direct_far - 100 }), packet(.read, &requesting, 11), latch(.read, .rx_end) });
+        try std.testing.expectEqual(core.Phase.A, scenario.mac.state.phase);
+        try scenario.step(null, &.{at(.mask, .{ .time = direct_far })});
+        try std.testing.expectEqual(Column.Q, scenario.ideal.column());
+        try std.testing.expectEqual(core.Phase.A, scenario.mac.state.phase);
+        try scenario.step(null, &.{ at(.read, .own_ack), latch(.read, .our_ack) });
+        try std.testing.expectEqual(Column.R, scenario.ideal.column());
+        try scenario.step(.{ .poll = .drain }, &.{});
+        try expect_tx(&scenario, .missed);
+        try std.testing.expectEqual(@as(?u8, null), scenario.ideal.tokens.get(.tx));
+    }
+}
+
+test "step 3 table 3 RX_DONE version 2 in Q is ACKed only if the ACK ends before the far stage, and in Rw as R" {
+    if (!core.enhanced) return error.SkipZigTest;
+    for ([_]u64{ direct_far - 192 - 4256 - 1, direct_far - 192 - 4256 }) |time| {
+        var scenario: Scenario = .{};
+        try setup_queued(&scenario, .R, timed_tx(&data, 12, false, queued_at));
+        try scenario.step(null, &.{ at(.read, .{ .time = time }), packet(.read, &step2_request, 11), latch(.read, .rx_end) });
+        const acked = time < direct_far - 192 - 4256;
+        try std.testing.expectEqual(if (acked) core.Phase.A else core.Phase.R, scenario.mac.state.phase);
+        if (acked) try scenario.step(null, &.{ at(.read, .own_ack), latch(.read, .our_ack) });
+        const received = (try scenario.dispatch(.{ .poll = .drain }, &.{})).event.?.rx;
+        try std.testing.expectEqual(acked, received.ack_sent);
+        try std.testing.expectEqual(Column.Q, scenario.ideal.column());
+    }
+    var scenario: Scenario = .{};
+    try setup_column(&scenario, .Rw);
+    try scenario.step(null, &.{ at(.read, .{ .time = open_window.start + 90 }), packet(.read, &step2_request, 15), latch(.read, .rx_end) });
+    try std.testing.expectEqual(core.Phase.A, scenario.mac.state.phase);
+    try scenario.step(null, &.{ at(.read, .own_ack), latch(.read, .our_ack) });
+    try std.testing.expectEqual(Column.Rw, scenario.ideal.column());
+    try std.testing.expect((try scenario.dispatch(.{ .poll = .drain }, &.{})).event.?.rx.ack_sent);
+}
+
+test "step 3 table 3 faults in Q, Rw and a timed C or T" {
+    if (!core.enhanced) return error.SkipZigTest;
+    // Q: the queued TX ends `failed` with no counter taken, then the base.
+    for ([_]Base{ .I, .R, .Rw }) |base| {
+        var scenario: Scenario = .{};
+        try setup_queued(&scenario, base, timed_tx(&data, 12, false, queued_at));
+        try scenario.step(.{ .notify = 1 }, &.{});
+        try scenario.step(null, &.{at(.read, .{ .fault = .radio_timeout })});
+        try std.testing.expect(scenario.ideal.queued == null);
+        try std.testing.expect(scenario.ideal.current == null and scenario.ideal.next == null);
+        try expect_tx(&scenario, .failed);
+        try std.testing.expectEqual(@as(?u8, null), scenario.ideal.tokens.get(.tx));
+    }
+    // Rw: cancels both windows.
+    {
+        var scenario: Scenario = .{};
+        try setup_column(&scenario, .Rw);
+        try scenario.step(.{ .receive_at = .{ .channel = 16, .start = 20_000, .duration = 100 } }, &.{});
+        try scenario.step(null, &.{at(.read, .{ .fault = .radio_timeout })});
+        try std.testing.expect(scenario.ideal.current == null and scenario.ideal.next == null);
+    }
+    // Timed C or T after the TIMER0 start write, before TX SFD evidence.
+    for ([_]bool{ false, true }) |chained| {
+        var scenario: Scenario = .{};
+        try setup_queued(&scenario, .I, timed_tx(&data, 12, chained, queued_at));
+        try scenario.step(null, &.{at(.mask, .{ .time = far_of(chained) })});
+        try scenario.step(null, &.{at(.read, .{ .fault = .radio_timeout })});
+        try std.testing.expect(!scenario.ideal.launch_route);
+        try scenario.step(.{ .notify = 1 }, &.{});
+        try expect_tx(&scenario, .failed);
+    }
+}
+
+test "step 3 table 4 Close of a timed C or T before TX SFD evidence ends it aborted with the counter spent" {
+    if (!core.enhanced) return error.SkipZigTest;
+    for ([_]bool{ false, true }) |chained| {
+        for ([_]Call{ .sleep, .disable, .deinit }) |call| {
+            var scenario: Scenario = .{};
+            try setup_queued(&scenario, .R, timed_tx(&data, 12, chained, queued_at));
+            try scenario.step(.{ .receive_at = .{ .channel = 16, .start = 60_000, .duration = 100 } }, &.{});
+            try scenario.step(null, &.{at(.mask, .{ .time = far_of(chained) })});
+            try std.testing.expectEqual(if (chained) Column.C else Column.T, scenario.ideal.column());
+            try scenario.step(call, &.{});
+            try std.testing.expect(!scenario.ideal.launch_route);
+            try std.testing.expectEqual(call == .sleep, scenario.ideal.next != null);
+            if (call != .deinit) try expect_tx(&scenario, .aborted);
+        }
+    }
+}
+
+test "step 3 table 3 busy CCA of a timed C, its terminal watchdog and TIMER0 overflow" {
+    if (!core.enhanced) return error.SkipZigTest;
+    // Busy CCA: `channel_access_failure`, no backoff.
+    {
+        var scenario: Scenario = .{};
+        try setup_queued(&scenario, .I, timed_tx(&data, 12, true, queued_at));
+        try scenario.step(null, &.{at(.mask, .{ .time = far_of(true) })});
+        try scenario.step(null, &.{ at(.read, .{ .time = tick_of(true) }), reason(.read, .tx_abort, 25) });
+        try expect_tx(&scenario, .channel_access_failure);
+        try std.testing.expectEqual(Column.R, scenario.ideal.column());
+    }
+    // The terminal watchdog of a timed T expires at its shifted budget.
+    {
+        var scenario: Scenario = .{};
+        try setup_queued(&scenario, .I, timed_tx(&data, 12, false, queued_at));
+        try scenario.step(null, &.{at(.mask, .{ .time = direct_far })});
+        try std.testing.expectEqual(direct_tick + reference.terminal_lead(false) + (6 + data.len + 2) * 32 + 320, scenario.ideal.deadline.?);
+        try scenario.step(null, &.{ at(.mask, .{ .time = scenario.ideal.deadline.? }), latch(.mask, .watchdog) });
+    }
+    // TIMER0 overflow: the MAC started the TX; the SFD is awaited as untimed.
+    {
+        var scenario: Scenario = .{};
+        try setup_queued(&scenario, .I, timed_tx(&data, 12, false, queued_at));
+        try scenario.step(null, &.{at(.mask, .{ .time = direct_far })});
+        try scenario.step(null, &.{at(.read, .{ .time = direct_tick })});
+        try std.testing.expectEqual(Column.T, scenario.ideal.column());
+        try finish_direct(&scenario);
+        try expect_tx(&scenario, .sent);
+    }
+}
+
+test "step 3 table 3 a deadline latched at a foreground handoff is serviced before the call's commitment" {
+    if (!core.enhanced) return error.SkipZigTest;
+    for ([_]Call{ tx(&data, 12, false, 0), .{ .receive = 11 }, .cca, .{ .scan = .{ .channel = 13, .duration = 400 } }, .sleep }) |call| {
+        var scenario: Scenario = .{};
+        try setup_queued(&scenario, .I, timed_tx(&data, 12, false, queued_at));
+        try scenario.step(null, &.{at(.mask, .{ .time = direct_far - 1 })});
+        const reply = scenario.dispatch(call, &.{at(.mask, .{ .time = direct_far })}) catch |err| {
+            std.debug.print("handoff before {s}\n", .{call_name(call)});
+            return err;
+        };
+        // An untimed TX in Q is refused before staging, with no handoff
+        // (table 4: Busy in Q, as in T).
+        if (call == .tx) {
+            try std.testing.expectEqual(@as(anyerror, error.Busy), reply.failure);
+            continue;
+        }
+        // A Close seals its handoff without a launch stage: the queued TX
+        // ends `aborted` with nothing taken (table 4, sleep in Q).
+        if (call == .sleep) {
+            try std.testing.expect(scenario.ideal.queued == null);
+            try expect_tx(&scenario, .aborted);
+            continue;
+        }
+        // The launch happened before the call, which then saw T.
+        var launched = false;
+        for (scenario.mac.trace[0..scenario.mac.trace_len]) |obligation| launched = launched or obligation == .timed_launch;
+        if (!launched or scenario.ideal.queued != null) {
+            std.debug.print("handoff before {s}: launched {} queued {}\n", .{ call_name(call), launched, scenario.ideal.queued != null });
+            return error.NoLaunch;
+        }
+    }
+}
+
 /// The next TX result, polled past its start and any fault.
 fn next_tx_done(scenario: *Scenario) !Radio.TxDone {
     while (true) {
@@ -5118,6 +6198,32 @@ fn next_tx_done(scenario: *Scenario) !Radio.TxDone {
             .tx_done => |done| return done,
             else => return error.NoTxDone,
         }
+    }
+}
+
+test "TX result timestamps: null on the fault path, zero before any SFD" {
+    if (!core.enhanced) return error.SkipZigTest;
+    const equal = std.testing.expectEqual;
+    // Q ended by a fault that is not a clock fault, and by Close.
+    for ([_]?Call{ null, .sleep, .disable }) |call| {
+        var scenario: Scenario = .{};
+        try setup_queued(&scenario, .I, timed_tx(&data, 12, false, queued_at));
+        if (call) |close| {
+            try scenario.step(close, &.{});
+        } else try scenario.step(null, &.{at(.read, .{ .fault = .producer_revocation })});
+        const done = try next_tx_done(&scenario);
+        errdefer std.debug.print("Q ended by {s}\n", .{if (call) |close| call_name(close) else "fault"});
+        try equal(if (call == null) Radio.TxStatus.failed else .aborted, done.status);
+        try equal(if (call == null) null else @as(?u64, 0), done.timestamp_us);
+    }
+    // A timed TX in the past: missed, no attempt.
+    {
+        var scenario: Scenario = .{};
+        try scenario.setup(.I);
+        try scenario.step(timed_tx(&data, 12, false, 1), &.{});
+        const done = try next_tx_done(&scenario);
+        try equal(Radio.TxStatus.missed, done.status);
+        try equal(@as(?u64, 0), done.timestamp_us);
     }
 }
 
@@ -5136,4 +6242,13 @@ test "TX result timestamps: the end-based estimate of an SFD that was not servic
     var scenario: Scenario = .{};
     try scenario.setup(.T);
     try expect_abort_estimate(&scenario, requesting.len);
+}
+
+test "TX result timestamps: the end-based estimate of a timed TX" {
+    if (!core.enhanced) return error.SkipZigTest;
+    var scenario: Scenario = .{};
+    try setup_queued(&scenario, .I, timed_tx(&data, 12, false, queued_at));
+    try scenario.step(null, &.{at(.mask, .{ .time = direct_far })});
+    try std.testing.expectEqual(Column.T, scenario.ideal.column());
+    try expect_abort_estimate(&scenario, data.len);
 }

@@ -22,6 +22,7 @@ const enhanced_mac = @import("portable_enhanced.zig");
 const security_registers = @import("portable_security_registers.zig");
 const rx_metrics = @import("portable_rx_metrics.zig");
 const portable_entropy = @import("portable_entropy.zig");
+const launch_costs = if (@import("builtin").is_test) @import("portable_launch_costs.zig") else struct {};
 pub const entropy_enabled = portable_entropy.enabled;
 pub const fault_record = @import("portable_fault_record.zig");
 pub const recording = fault_record.enabled;
@@ -81,13 +82,26 @@ pub const Timer = enum { continuation, terminal };
 const StandaloneClose = enum { quiet, retire, cancel, peer_timeout };
 const ParkClose = enum { quiet, retire, cancel, peer_timeout, park };
 pub const Close = if (parking_enabled) ParkClose else StandaloneClose;
-const own_ack_watchdog_us = 192 + 4256 + 320;
+/// Turnaround and the longest ACK PPDU after a frame's service sample.
+const own_ack_air_us = 192 + 4256;
+const own_ack_watchdog_us = own_ack_air_us + 320;
 /// ESP-IDF's leads from a TX command to the start of the PPDU, for the
 /// terminal deadline alone. The SFD of a launch follows its command by
-/// `tx_csl_reference`.
+/// `enhanced_mac.timed_launch_offset_us` and `tx_csl_reference`.
 const terminal_direct_us = 98;
 const terminal_chained_us = 256;
 
+/// The far stage of a timed TX launching at `tick` (esp-openthread.md proposal 6).
+inline fn far_stage(timed: *const Timed, tick: u64) u64 {
+    const extra = if (enhanced_mac.launch_probe) timed.bench_extra_lead_us else 0;
+    return tick -% (enhanced_mac.timed_stage_lead_us + extra);
+}
+
+/// A window falls due its RX ramp and service guard before its start
+/// (esp-openthread.md table 5, "Window service guard").
+fn window_due(window: Window) u64 {
+    return window.start -% enhanced_mac.window_open_lead_us;
+}
 const synchronous_stop_us = 10_000;
 pub const park_settlement_us = own_ack_watchdog_us + synchronous_stop_us;
 const ack_stop_budget_us = 192;
@@ -230,6 +244,22 @@ pub inline fn write_owned_wake(wake: anytype, owns_route: bool, pending: bool) v
     if (owns_route) wake.set_pending(pending);
 }
 
+/// Whether a comparator arm turns its interrupt enable on (esp-openthread.md
+/// proposal 8). The enable belongs to the route: a park's isolation turns it
+/// off and the restore's acquisition turns it back on, so an arm made while
+/// parked writes only the target and the work enable.
+pub inline fn deadline_arm_enables_interrupt(executor: anytype) bool {
+    return !State.parked(executor);
+}
+
+/// The refusal a diagnostic echo TX returns, with the opt-in, ahead of the
+/// phase and pause checks `transmit` makes: a timed one is Unsupported in
+/// every image (esp-ieee802154-coex.md, association pause entry). Without
+/// the opt-in the reducer refuses every timed TX.
+pub fn echo_refusal(timed: bool) ?Radio.Error {
+    return if (timed) error.Unsupported else null;
+}
+
 pub const Bits = hw_events.Bits;
 
 pub const ProducerLatches = struct {
@@ -321,7 +351,9 @@ pub const Tx = struct {
     max_backoffs: u8,
     retries: u8,
     power: ?i8 = null,
-    timed: bool = false,
+    /// `tx_at_us`. Opt-out images only record that it was given: the base
+    /// driver refuses it as Unsupported.
+    timed: if (enhanced) ?u64 else bool = if (enhanced) null else false,
     entropy: u32 = 1,
     security: if (enhanced) keys.TxPlan else void = if (enhanced) .{} else {},
 };
@@ -333,7 +365,7 @@ pub const Call = union(enum) {
     disable,
     sleep,
     receive: u8,
-    receive_at,
+    receive_at: if (enhanced) ReceiveAt else void,
     tx: Tx,
     scan: struct {
         channel: u8,
@@ -356,6 +388,9 @@ pub const Call = union(enum) {
     setting: Setting,
     bad_fcs,
 };
+
+/// `receive_at` (esp-openthread.md proposal 7). Zero duration cancels both windows.
+pub const ReceiveAt = struct { channel: u8, start: u64, duration: u32 };
 
 pub const Reply = union(enum) {
     ok,
@@ -409,6 +444,35 @@ pub const Action = union(enum) {
     timer_arm: struct { timer: Timer, generation: u32, delay: u32 },
     pend_wake,
     deliver_wake,
+    /// Timed TX and the radio deadline (esp-openthread.md proposals 6-8).
+    /// The last tag, void without the opt-in: images without it keep this
+    /// union's tags, size and alignment, and never emit it.
+    timed: if (enhanced) TimedAction else void,
+};
+
+pub const TimedAction = union(enum) {
+    /// The timed-launch call (esp-openthread.md proposal 6): prepare as for
+    /// a launch command, then steps 1-5 under the mask. Its outcome is in
+    /// `lifecycle.timed.outcome` when `apply` returns.
+    launch: TimedLaunchCall,
+    /// Stop TIMER0 and disable the launch route, with no latch read.
+    launch_disarm,
+    /// Arm the radio deadline comparator at this public-clock microsecond.
+    deadline_arm: u64,
+    /// Clear the comparator's interrupt at its service.
+    deadline_clear,
+    /// The comparator's work and interrupt enables off, its interrupt cleared.
+    deadline_disarm,
+
+    /// The launch-route and comparator actions that only retire a source
+    /// (esp-openthread.md proposal 8). The timed launch and a comparator
+    /// arm are starts.
+    inline fn retires(self: TimedAction) bool {
+        return switch (self) {
+            .launch_disarm, .deadline_clear, .deadline_disarm => true,
+            .launch, .deadline_arm => false,
+        };
+    }
 };
 
 pub const ActionBatch = struct {
@@ -425,6 +489,7 @@ pub const ActionBatch = struct {
                 .acquire => |mode| mode == .enable,
                 .isolate, .reset => !clock_unpublished,
                 .stop, .clear, .timer_stop, .publish_result, .deliver_wake, .pend_wake => true,
+                .timed => |timed| if (comptime enhanced) timed.retires() else false,
                 else => false,
             }) return action;
         }
@@ -447,8 +512,12 @@ pub const Actions = struct {
     }
 };
 
+pub const TimedLaunchCall = struct { config: TxLaunch, tick: u64, terminal_us: u32, generation: u32 };
+
 const Request = struct { channel: u8, sequence: u32 };
-const Origin = enum { ordinary, response, backoff };
+/// `window` exists only with the opt-in: a value images without it never
+/// hold would still change their code.
+const Origin = if (enhanced) enum { ordinary, response, backoff, window } else enum { ordinary, response, backoff };
 const Data = struct {
     slot: u8,
     channel: u8,
@@ -648,6 +717,50 @@ const FaultStorage = struct {
 
 const Lifecycle = if (parking_enabled) ParkLifecycle else ?Radio.Notify;
 const lifecycle_default: Lifecycle = if (parking_enabled) .{} else null;
+/// A receive window, in absolute public-clock microseconds.
+pub const Window = struct { channel: u8, start: u64, end: u64 };
+
+/// A timed TX in Q: admitted, its far stage not yet run.
+const Queued = struct {
+    request: Tx,
+    config: TxLaunch,
+    /// `tx_at_us` minus the launch offset.
+    tick: u64,
+    /// The window open at admission keeps listening until the launch stage
+    /// or its own end (esp-openthread.md proposal 7, "Timed TX").
+    keep_window: bool,
+};
+
+/// Timed TX and receive windows (esp-openthread.md proposals 6-8).
+pub const Timed = struct {
+    queued: ?Queued = null,
+    /// The due window: from its start, less the window open lead, to its end.
+    current: ?Window = null,
+    /// A window not yet due: the successor of `current`, or the pending one.
+    next: ?Window = null,
+    /// The comparator target the executor holds; null when disarmed.
+    armed: ?u64 = null,
+    /// The TIMER0 launch route may be enabled: from the timed-launch call
+    /// to its refusal, its skew stop, or `launch_disarm`.
+    route: bool = false,
+    /// The launch stage is retiring the I, R or Rw owner.
+    launching: bool = false,
+    /// The timed-launch call's outcome, consumed by the flush after it.
+    outcome: ?enhanced_mac.TimedLaunch = null,
+    /// A timed C or T ends through a skew stop or a park.
+    end: ?enum { skew, park } = null,
+    /// The far stage fell due while A or M owned the radio. The TX ends
+    /// `missed` once that owner finishes.
+    far_blocked: bool = false,
+    /// The association pause holds: windows open no RX until its release.
+    hold_windows: bool = false,
+    /// The CPU clock and the build keep the timed operations' budgets. Only
+    /// `Radio.init` decides that (portable_qualification.zig).
+    offered: bool = false,
+    /// Added to the stage lead. Last, so that other images keep this layout.
+    bench_extra_lead_us: if (enhanced_mac.launch_probe) u32 else void = if (enhanced_mac.launch_probe) 0 else {},
+};
+
 // Select the entire extension together. Appending void fields to State would
 // still perturb Zig's auto layout for the existing fields in opt-out builds.
 const ExtendedLifecycle = struct {
@@ -656,6 +769,8 @@ const ExtendedLifecycle = struct {
     security_results: if (enhanced) enhanced_mac.Results else void = if (enhanced) .{} else {},
     entropy_drawing: if (entropy_enabled) bool else void = if (entropy_enabled) false else {},
     entropy_end: if (entropy_enabled) ?portable_entropy.End else void = if (entropy_enabled) null else {},
+    // Last, so that entropy images without the opt-in keep this layout.
+    timed: if (enhanced) Timed else void = if (enhanced) .{} else {},
 };
 
 const PlainLifecycle = if (enhanced or entropy_enabled) ExtendedLifecycle else Lifecycle;
@@ -718,6 +833,7 @@ pub const State = struct {
     entropy: u32 = 1,
     backoff_exhausted: bool = false,
 
+    /// What the image can offer at the qualified CPU clock and build.
     pub const capabilities: Radio.Capabilities = .{
         .energy_scan = true,
         .enhanced_ack = enhanced,
@@ -728,6 +844,8 @@ pub const State = struct {
         .sleep_to_tx = true,
         .rx_on_when_idle = true,
         .src_match = true,
+        .transmit_timing = enhanced,
+        .receive_timing = enhanced,
     };
 
     /// The lifecycle an opt-out image selects: `Lifecycle` or `ExtendedLifecycle`.
@@ -1039,6 +1157,19 @@ pub const State = struct {
         }
     }
 
+    /// Whether this radio serves timed TX and receive windows.
+    pub fn offers_timing(self: *const State) bool {
+        return if (enhanced) self.extension().timed.offered else false;
+    }
+
+    /// `capabilities`, without the timed ones where they are not offered.
+    pub fn reported_capabilities(self: *const State) Radio.Capabilities {
+        var reported = capabilities;
+        reported.transmit_timing = self.offers_timing();
+        reported.receive_timing = self.offers_timing();
+        return reported;
+    }
+
     pub inline fn lifecycle_state(self: anytype) @TypeOf(if (enhanced or entropy_enabled) &self.extension().base else self.extension()) {
         return if (enhanced or entropy_enabled) &self.extension().base else self.extension();
     }
@@ -1196,9 +1327,26 @@ pub const State = struct {
             self.listen(executor, out, hold, .ordinary, request.channel);
         } else if (self.idle_requested and self.idle_enabled()) {
             self.listen(executor, out, hold, .ordinary, self.channel);
+        } else if (if (comptime enhanced) self.desired_window() else null) |window| {
+            // A due window listens only where the continuation would
+            // otherwise choose I (esp-openthread.md proposal 7, "Yield").
+            self.listen(executor, out, hold, .window, window.channel);
         } else {
             self.phase = .I;
         }
+    }
+
+    /// The due window that may listen now: none while the association
+    /// pause holds, and while Q is set only the window it keeps. Callers on
+    /// paths images without the opt-in compile test `enhanced` first, so a
+    /// runtime null does not change those images' code.
+    fn desired_window(self: *const State) linksection(".iram1.esp154") ?Window {
+        if (comptime !enhanced) return null;
+        const timed = &self.extension().timed;
+        if (timed.hold_windows) return null;
+        const window = timed.current orelse return null;
+        if (timed.queued) |queued| if (!queued.keep_window) return null;
+        return window;
     }
 
     fn idle_enabled(self: *const State) linksection(".iram1.esp154") bool {
@@ -1209,7 +1357,8 @@ pub const State = struct {
     fn rx_intent(self: *const State) linksection(".iram1.esp154") bool {
         if (self.tx != null) return self.timers[@backingInt(Timer.continuation)].role == .slot;
         if (self.measurement != null) return false;
-        return self.response != null or self.explicit != null or (self.idle_requested and self.idle_enabled());
+        return self.response != null or self.explicit != null or (self.idle_requested and self.idle_enabled()) or
+            (enhanced and self.desired_window() != null);
     }
 
     fn listen(self: *State, executor: anytype, out: *Actions, hold: bool, origin: Origin, channel: u8) linksection(".iram1.esp154") void {
@@ -1408,7 +1557,7 @@ pub const State = struct {
             return;
         }
         if (comptime enhanced) {
-            if (reception.ack == .enhanced and reason == 19) {
+            if (reception.ack == .enhanced and (reason == 19 or self.ack_cut())) {
                 self.finish_unlaunched_ack(out, self.checking_retirement and !stopped);
                 if (mode == .stopped or evidence.quiescent) out.clear_security = true;
                 if (observe_probes) self.queue.last_observation().cause = .own_ack_abort;
@@ -1437,6 +1586,16 @@ pub const State = struct {
             out.add(.fence);
             out.add(.notify_enhanced_ack);
         }
+    }
+
+    /// A version-2 ACK is not built at the launch stage, nor while Q is set
+    /// if the longest ACK would not end before the far stage: the frame is
+    /// delivered unACKed (esp-openthread.md table 3, RX_DONE in Q).
+    fn ack_cut(self: *const State) linksection(".iram1.esp154") bool {
+        const timed = &self.extension().timed;
+        if (timed.launching) return true;
+        const queued = timed.queued orelse return false;
+        return !before_cutoff(self.now +% own_ack_air_us, far_stage(timed, queued.tick));
     }
 
     fn finish_unlaunched_ack(self: *State, out: *Actions, retire: bool) linksection(".iram1.esp154") void {
@@ -1530,7 +1689,11 @@ pub const State = struct {
     }
 
     fn tx_started(self: *State, out: *Actions, captured: u64) linksection(".iram1.esp154") void {
-        if (comptime enhanced) self.spend_tx_counter();
+        if (comptime enhanced) {
+            // TX SFD evidence: a timed launch's route has done its work.
+            self.disarm_launch(out);
+            self.spend_tx_counter();
+        }
         const tx = &self.tx.?;
         if (tx.started) return;
         tx.started = true;
@@ -1540,7 +1703,11 @@ pub const State = struct {
         out.add(.{ .publish_result = .tx_started });
     }
 
-    fn finish_tx(self: *State, out: *Actions, status: Radio.TxStatus, ack: ?*const Radio.RxFrame) linksection(".iram1.esp154") void {
+    fn finish_tx(self: *State, out: *Actions, settled: Radio.TxStatus, ack: ?*const Radio.RxFrame) linksection(".iram1.esp154") void {
+        const status = if (comptime enhanced) blk: {
+            self.disarm_launch(out);
+            break :blk self.timed_status(settled);
+        } else settled;
         // TX_DONE can advance C/T through W in this same snapshot. Save
         // that producer before publishing the terminal and dropping its phase.
         if (self.checking_retirement and self.retiring == null) {
@@ -1584,9 +1751,369 @@ pub const State = struct {
         self.phase = .I;
     }
 
+    /// The result of a timed C or T that a skew stop or a park ended
+    /// (esp-openthread.md proposal 6, "Ending a timed launch").
+    fn timed_status(self: *State, settled: Radio.TxStatus) linksection(".iram1.esp154") Radio.TxStatus {
+        const timed = &self.extension().timed;
+        const end = timed.end orelse return settled;
+        timed.end = null;
+        const tx = &self.tx.?;
+        if (tx.request.timed == null) return settled;
+        return switch (end) {
+            // A skew-stopped launch is `missed`, or `failed` once settlement
+            // after its STOP found SFD or TX_DONE evidence; never sent or acked.
+            .skew => if (tx.started) .failed else if (settled == .channel_access_failure) settled else .missed,
+            // A park without SFD or TX_DONE evidence; otherwise as untimed.
+            .park => if (!tx.started and settled == .aborted) .missed else settled,
+        };
+    }
+
+    /// Every end of a timed C or T before its TX SFD evidence stops TIMER0
+    /// and disables the launch route before any other retirement.
+    fn disarm_launch(self: *State, out: *Actions) linksection(".iram1.esp154") void {
+        if (comptime !enhanced) return;
+        if (!self.extension().timed.route) return;
+        self.extension().timed.route = false;
+        out.add(.{ .timed = .launch_disarm });
+    }
+
+    /// End Q without a launch: no counter was taken, nothing went on air.
+    fn finish_queued(self: *State, out: *Actions, status: Radio.TxStatus) linksection(".iram1.esp154") void {
+        if (comptime !enhanced) return;
+        const timed = &self.extension().timed;
+        if (timed.queued == null) return;
+        timed.queued = null;
+        timed.far_blocked = false;
+        const result = self.queue.terminal(.tx, null);
+        // Zero: no attempt reached SFD. On the fault path `record_fault`
+        // nulls it with every other timestamp of the dispatch.
+        result.* = .{ .tx_done = .{ .status = status, .timestamp_us = 0 } };
+        result.tx_done.sent_header = self.extension().security_results.header();
+        out.add(.{ .publish_result = .tx_done });
+        self.wake = true;
+    }
+
+    fn cancel_windows(self: *State) linksection(".iram1.esp154") void {
+        if (comptime !enhanced) return;
+        const timed = &self.extension().timed;
+        timed.current = null;
+        timed.next = null;
+        if (timed.queued) |*queued| queued.keep_window = false;
+    }
+
+    /// Sleep ends a window whose start is reached and keeps the others, one
+    /// already due included. Close has ended Q.
+    fn sleep_windows(self: *State) linksection(".iram1.esp154") void {
+        if (comptime !enhanced) return;
+        const timed = &self.extension().timed;
+        for ([_]*?Window{ &timed.current, &timed.next }) |slot| {
+            if (slot.*) |window| if (!before_cutoff(self.now, window.start)) {
+                slot.* = null;
+            };
+        }
+    }
+
+    fn disarm_deadline(self: *State, out: *Actions) linksection(".iram1.esp154") void {
+        if (comptime !enhanced) return;
+        const timed = &self.extension().timed;
+        if (timed.armed == null) return;
+        timed.armed = null;
+        out.add(.{ .timed = .deadline_disarm });
+    }
+
+    /// Q keeps the window open at its admission, and holds that window's
+    /// successor back until the window's own end.
+    fn keeps_window(self: *const State) linksection(".iram1.esp154") bool {
+        const timed = &self.extension().timed;
+        const queued = timed.queued orelse return false;
+        return queued.keep_window and timed.current != null;
+    }
+
+    /// Window boundaries at `now` (esp-openthread.md proposal 7): the due
+    /// window ends at its end; the next one falls due at its start less the
+    /// window open lead and takes over, unless Q keeps the open one.
+    fn advance_windows(self: *State, now: u64) linksection(".iram1.esp154") void {
+        if (comptime !enhanced) return;
+        const timed = &self.extension().timed;
+        if (timed.current) |current| if (!before_cutoff(now, current.end)) {
+            timed.current = null;
+            if (timed.queued) |*queued| queued.keep_window = false;
+        };
+        const next = timed.next orelse return;
+        if (self.keeps_window() or before_cutoff(now, window_due(next))) return;
+        timed.next = null;
+        timed.current = if (before_cutoff(now, next.end)) next else null;
+    }
+
+    /// Arm the radio deadline at the earliest live deadline, or disarm it
+    /// (table 7, "Radio deadline").
+    fn sync_deadline(self: *State, out: *Actions) linksection(".iram1.esp154") void {
+        if (comptime !enhanced) return;
+        const timed = &self.extension().timed;
+        var target: ?u64 = null;
+        if (timed.queued) |queued| if (!timed.far_blocked) {
+            target = far_stage(timed, queued.tick);
+        };
+        if (timed.current) |current| target = earliest(target, current.end);
+        if (timed.next) |next| if (!self.keeps_window()) {
+            target = earliest(target, window_due(next));
+        };
+        const at = target orelse return self.disarm_deadline(out);
+        if (timed.armed) |armed| if (armed == at) return;
+        timed.armed = at;
+        out.add(.{ .timed = .{ .deadline_arm = at } });
+    }
+
+    fn earliest(a: ?u64, b: u64) linksection(".iram1.esp154") u64 {
+        return if (a) |value| earlier(value, b) else b;
+    }
+
+    /// Q: a timed TX is queued (table 1).
+    inline fn in_q(self: *const State) bool {
+        return enhanced and self.extension().timed.queued != null;
+    }
+
+    /// A quiet window arm whose window is no longer the one to serve.
+    fn window_arm_stale(self: *const State) linksection(".iram1.esp154") bool {
+        if (comptime !enhanced) return false;
+        const data = self.data orelse return false;
+        if (data.origin != .window or data.owned) return false;
+        const window = self.desired_window() orelse return true;
+        return window.channel != data.channel;
+    }
+
+    /// The current window listens now. It does not while a frame of an ended
+    /// window, or of one on another channel, still owns the arm.
+    fn serves_window(self: *const State) linksection(".iram1.esp154") bool {
+        const window = self.extension().timed.current orelse return false;
+        return self.window_arm() and self.data.?.channel == window.channel;
+    }
+
+    /// The RX arm in flight serves a receive window (PTI RX-AT, table 3).
+    pub fn window_arm(self: *const State) bool {
+        return enhanced and self.data != null and self.data.?.origin == .window;
+    }
+
+    /// Service the radio deadline (table 3): the window boundaries, then
+    /// the far stage. `before` is the phase before this settlement, so an A
+    /// or M owner that finished in it still makes the TX late. `launch` is
+    /// false where a Close follows, which ends Q itself.
+    fn service_timed(self: *State, executor: anytype, out: *Actions, before: Phase, launch: bool) linksection(".iram1.esp154") void {
+        if (comptime !enhanced) return;
+        const timed = &self.extension().timed;
+        if (self.phase == .D or parked(executor)) return;
+        // A frame can hold a window arm past that window's end and record.
+        if (timed.queued == null and timed.current == null and timed.next == null and timed.armed == null and
+            !self.window_arm_stale()) return;
+        const now = executor.clock();
+        // A clock fault is published by the flush; it ends Q and both windows.
+        if (clock_fault_pending(executor)) return self.flush(executor, out);
+        self.now = now;
+        if (timed.armed) |target| if (!before_cutoff(now, target)) {
+            timed.armed = null;
+            out.add(.{ .timed = .deadline_clear });
+        };
+        self.advance_windows(now);
+        if (timed.queued) |queued| if (launch and !before_cutoff(now, far_stage(timed, queued.tick))) {
+            if (self.phase == .A or self.phase == .M) {
+                // The owner finishes first; the TX is then late (table 3).
+                timed.far_blocked = true;
+            } else if (timed.far_blocked or before == .A or before == .M) {
+                self.finish_late(out);
+            } else {
+                enhanced_mac.mark_launch(executor, .service);
+                return self.launch_stage(executor, out);
+            }
+        };
+        if (self.window_arm_stale()) {
+            if (self.handoff(executor, out, .quiet) == .fault) return;
+        }
+        self.sync_deadline(out);
+        self.flush(executor, out);
+    }
+
+    /// End the queued TX whose far stage found an A or M owner. It leaves
+    /// Q here, so it ends a Sleep's suspension of the idle policy.
+    fn finish_late(self: *State, out: *Actions) linksection(".iram1.esp154") void {
+        self.finish_queued(out, .missed);
+        self.idle_requested = self.settings().idle;
+    }
+
+    /// A park can settle the owner that a late timed TX waited for. End that
+    /// TX before listening resumes, so that idle RX goes before a window.
+    fn finish_late_after_park(self: *State, out: *Actions) linksection(".iram1.esp154") void {
+        if (self.extension().timed.far_blocked and self.phase != .A and self.phase != .M) self.finish_late(out);
+    }
+
     /// From a TX command, or a launch tick, to its terminal deadline.
     inline fn terminal_budget(chained: bool, len: u8) u32 {
         return if (chained) terminal_chained_us + 4256 + 320 else terminal_direct_us + airtime(len) + 320;
+    }
+
+    /// The launch stage (esp-openthread.md proposal 6): retire the I, R or
+    /// Rw owner, then make the timed-launch call for the queued TX.
+    fn launch_stage(self: *State, executor: anytype, out: *Actions) linksection(".iram1.esp154") void {
+        if (comptime !enhanced) return;
+        const timed = &self.extension().timed;
+        timed.launching = true;
+        const retired = self.handoff(executor, out, .cancel);
+        timed.launching = false;
+        enhanced_mac.mark_launch(executor, .retired);
+        if (retired == .fault or self.phase == .D) return;
+        const queued = timed.queued orelse return;
+        timed.queued = null;
+        timed.far_blocked = false;
+        // The TX leaves Q: it ends a Sleep's suspension of the idle policy.
+        self.idle_requested = self.settings().idle;
+        // An open window stays due and resumes after the TX; the response
+        // window is dropped (table 7).
+        self.retire_hold(out);
+        self.retire_window(out, false);
+        self.timer_stop(out, .continuation);
+        self.timer_stop(out, .terminal);
+        const config = queued.config;
+        const wait_for_ack = config.ack_wait_us != 0;
+        self.tx = .{ .request = queued.request, .config = config, .launch_time = queued.tick };
+        self.entropy = if (queued.request.entropy == 0) 1 else queued.request.entropy;
+        self.arm +%= 1;
+        self.phase = if (config.chained) .C else .T;
+        out.add(.clear_stale);
+        self.route(out, hw_events.sender(wait_for_ack));
+        out.add(.install_tx_dma);
+        if (wait_for_ack) {
+            self.tx.?.peer_slot = self.queue.acquire_slot(true);
+            const slot = self.tx.?.peer_slot orelse {
+                self.fault(out, .event_reservation, fault_site(.peer_slot_unavailable));
+                return self.flush(executor, out);
+            };
+            out.add(.{ .install_peer_dma = slot });
+        }
+        // The call arms TIMER1 from its own clock read (table 7), never
+        // through `.timer_arm`; the compare record follows it.
+        const budget = terminal_budget(config.chained, queued.request.len);
+        const compare = &self.timers[@backingInt(Timer.terminal)];
+        compare.generation +%= 1;
+        compare.target = queued.tick +% budget;
+        compare.role = if (config.chained) .cca_tx else .tx;
+        timed.route = true;
+        out.add(.fence);
+        out.add(.{ .timed = .{ .launch = .{ .config = config, .tick = queued.tick, .terminal_us = budget, .generation = compare.generation } } });
+        self.sync_deadline(out);
+        self.flush(executor, out);
+        if (timed.end == .skew and self.tx != null and self.phase != .D) {
+            // The call stopped TIMER0 after it overflowed: STOP the producer
+            // and settle it as a skew-stopped launch.
+            _ = self.handoff(executor, out, .cancel);
+            self.wake = true;
+            if (self.phase != .D) self.resume_listening(executor, out);
+        }
+        timed.end = null;
+    }
+
+    /// The executor's `.timed.launch` work after it has configured the MAC
+    /// as for a launch command: prepare the frame, then the call's steps.
+    pub fn run_timed_launch(self: *State, executor: anytype, call: TimedLaunchCall) linksection(".iram1.esp154") void {
+        if (comptime !enhanced) return;
+        enhanced_mac.mark_launch(executor, .configured);
+        const tx = &self.tx.?;
+        const staged = self.staged_tx[0 .. @as(usize, tx.request.len) + 1 + Radio.fcs_len];
+        if (!enhanced_mac.prepare_timed_tx(&self.extension().security, executor, &tx.sealing, &tx.request.security, &self.tx_dma, staged, self.settings().filter.extended, call.config.chained, call.tick)) {
+            // Refused before any command: neither timer nor the route started.
+            self.extension().timed.route = false;
+            self.extension().security_results.tx_refused = true;
+            return;
+        }
+        enhanced_mac.mark_launch(executor, .prepared);
+        self.extension().timed.outcome = enhanced_mac.timed_launch(executor, call.config.chained, call.tick, call.terminal_us, call.generation);
+    }
+
+    /// `transmit` with `tx_at_us` (table 4).
+    fn admit_timed(self: *State, executor: anytype, out: *Actions, request: Tx, at: u64) Radio.Error!void {
+        const timed = &self.extension().timed;
+        if (self.tx != null or self.measurement != null or timed.queued != null or
+            self.queue.credits[@backingInt(Operation.tx)] != null) return error.Busy;
+        switch (self.phase) {
+            .I, .R, .A => {},
+            else => return error.Busy,
+        }
+        if (request.retries != 0 or !wire.channel_valid(request.channel) or
+            (request.cca and request.max_backoffs > 5)) return error.InvalidArgument;
+        if (request.len > Radio.max_frame_len) return error.InvalidFrame;
+        const bytes = self.tx_bytes(request.len);
+        try wire.validate_tx(bytes);
+        var plan = request.security;
+        try plan.admit(&self.extension().security, bytes);
+        const now = executor.clock();
+        if (clock_fault_pending(executor)) return error.Aborted;
+        self.now = now;
+        const ahead: i64 = @bitCast(at -% now);
+        if (ahead > enhanced_mac.timed_tx_horizon_us) return error.InvalidArgument;
+        if (!self.queue.reserve(.tx, 2, self.data != null)) return error.Busy;
+        out.add(.{ .reserve_operation = .{ .kind = .tx, .credits = 2 } });
+        var queued_request = request;
+        queued_request.security = plan;
+        // One CCA at the launch: no backoff (table 3, busy CCA).
+        queued_request.max_backoffs = 0;
+        const chained = request.cca;
+        timed.queued = .{
+            .request = queued_request,
+            .config = .{
+                .chained = chained,
+                .channel = request.channel,
+                .power = request.power orelse self.settings().power,
+                .threshold = self.settings().threshold,
+                .cca_mode = .energy,
+                .ack_wait_us = if (wire.ack_requested(bytes)) wire.ack_wait_us(bytes) else 0,
+            },
+            .tick = at -% enhanced_mac.timed_launch_offset_us(is_h2, chained),
+            .keep_window = self.serves_window(),
+        };
+        self.extension().security_results.begin();
+        // Within the stage lead already: the launch stage runs now.
+        self.service_timed(executor, out, self.phase, true);
+        if (self.dispatch_fault) return;
+        self.sync_deadline(out);
+        self.flush(executor, out);
+    }
+
+    /// `receive_at` (esp-openthread.md proposal 7; table 4).
+    fn receive_window(self: *State, executor: anytype, out: *Actions, request: ReceiveAt) Radio.Error!void {
+        const timed = &self.extension().timed;
+        if (request.duration == 0) {
+            self.cancel_windows();
+        } else {
+            if (!wire.channel_valid(request.channel)) return error.InvalidArgument;
+            const now = executor.clock();
+            if (clock_fault_pending(executor)) return error.Aborted;
+            self.now = now;
+            self.advance_windows(now);
+            // With an open window this queues its successor; without one
+            // it replaces any pending window.
+            timed.next = .{ .channel = request.channel, .start = request.start, .end = request.start +% request.duration };
+            self.advance_windows(now);
+        }
+        // A park records the window only; restore opens it if still due.
+        if (!parked(executor)) {
+            const stale = self.window_arm_stale();
+            if (stale and self.handoff(executor, out, .quiet) == .fault) return error.Aborted;
+            // Only where the continuation would otherwise choose I (proposal 7).
+            if (stale or (self.phase == .I and self.data == null and self.desired_window() != null)) {
+                const arm = self.arm;
+                self.resume_listening(executor, out);
+                if (self.arm != arm) self.verify_start(executor, out);
+                if (self.dispatch_fault) return error.Aborted;
+            }
+        }
+        self.sync_deadline(out);
+        self.flush(executor, out);
+    }
+
+    /// An entropy arm admitted in Q ends before the far stage (table 4).
+    fn entropy_fits(self: *const State, executor: anytype) bool {
+        if (comptime !enhanced) return true;
+        const queued = self.extension().timed.queued orelse return true;
+        const terminal = enhanced_mac.rx_ramp_us + portable_entropy.duration_us + 320;
+        return before_cutoff(executor.clock() +% terminal, far_stage(&self.extension().timed, queued.tick));
     }
 
     fn assessment_busy(self: *State, out: *Actions, retry: bool) linksection(".iram1.esp154") void {
@@ -1846,7 +2373,8 @@ pub const State = struct {
     fn tx_remaining(self: *const State) linksection(".iram1.esp154") u32 {
         const tx = &self.tx.?;
         const lead: u32 = if (tx.config.chained) terminal_chained_us else terminal_direct_us;
-        const reserve = enhanced_mac.tx_launch_reserve_us;
+        // A timed launch counts from its tick, an untimed one from its service.
+        const reserve = if (enhanced and tx.request.timed != null) 0 else enhanced_mac.tx_launch_reserve_us;
         const elapsed = self.now -% tx.launch_time;
         return @intCast((lead + airtime(tx.request.len) + 320 + reserve) -| elapsed);
     }
@@ -1919,6 +2447,12 @@ pub const State = struct {
 
     inline fn record_fault(self: *State, out: *Actions, reason: Radio.FaultReason, site: SiteArg) void {
         self.capture_fault(reason, site);
+        if (comptime enhanced) {
+            // C3 keeps these retire-only actions after a clock fault.
+            const timed = &self.extension().timed;
+            timed.end = null;
+            self.disarm_launch(out);
+        }
         const waiting_for_ack = self.phase == .W;
         const entropy_fault = entropy_enabled and (self.extension().entropy_drawing or
             (self.measurement != null and self.measurement.?.entropy != null));
@@ -1944,6 +2478,12 @@ pub const State = struct {
         self.retire_hold(out);
         self.timer_stop(out, .continuation);
         self.timer_stop(out, .terminal);
+        if (comptime enhanced) {
+            // Q ends `failed` with no counter taken; both windows end.
+            self.finish_queued(out, .failed);
+            self.cancel_windows();
+            self.disarm_deadline(out);
+        }
         if (self.data) |data| {
             if (data.saved != null) {
                 self.publish_rx(out, false);
@@ -2473,17 +3013,44 @@ pub const State = struct {
         if (stop_issued and clock_fault_pending(executor)) return;
         const refused = enhanced and self.extension().security_results.tx_refused;
         const withheld = enhanced and self.extension().security_results.ack_withheld;
-        if (comptime enhanced) {
+        // A timed launch that sent nothing ends `missed`. A refusal before
+        // the TIMER0 start write returns its counter; after it the counter
+        // is spent (esp-openthread.md proposal 6, "Ending a timed launch").
+        // Without the opt-in `missed` is comptime false, so the engine check
+        // below folds away as it did before timed TX.
+        const missed = if (comptime enhanced) missed: {
             self.extension().security_results.ack_withheld = false;
             self.extension().security_results.tx_refused = false;
             if (refused) {
                 self.return_tx_counter();
                 self.tx_dma_live = false;
             }
-        }
+            const timed = &self.extension().timed;
+            const outcome = timed.outcome orelse break :missed false;
+            timed.outcome = null;
+            // Every outcome but `armed` has left TIMER0 stopped and the
+            // route disabled.
+            if (outcome != .armed) timed.route = false;
+            switch (outcome) {
+                .armed, .skew_fault => break :missed false,
+                .refused, .refused_fault => {
+                    self.return_tx_counter();
+                    self.tx_dma_live = false;
+                    break :missed outcome == .refused;
+                },
+                .skew_clear => {
+                    self.tx_dma_live = false;
+                    break :missed true;
+                },
+                .skew_stopped => {
+                    timed.end = .skew;
+                    break :missed false;
+                },
+            }
+        } else false;
         // A refusal may leave the engine selected. Nothing rearms RX with
         // automatic ACKs until it reads back off.
-        const engine_stuck = (withheld or refused) and !self.disable_security_engine(executor, out);
+        const engine_stuck = (withheld or refused or missed) and !self.disable_security_engine(executor, out);
         if (self.publish_clock_fault(executor, out)) return self.flush(executor, out);
         if (comptime enhanced) {
             if (engine_stuck) return self.flush(executor, out);
@@ -2494,6 +3061,11 @@ pub const State = struct {
             } else if (refused) {
                 self.wake = true;
                 self.finish_tx(out, .failed, null);
+                self.resume_listening(executor, out);
+            } else if (missed and self.tx != null) {
+                self.wake = true;
+                self.timer_stop(out, .terminal);
+                self.finish_tx(out, .missed, null);
                 self.resume_listening(executor, out);
             }
         }
@@ -2521,6 +3093,7 @@ pub const State = struct {
 
     fn settle_live(self: *State, executor: anytype, out: *Actions, kind: Read, rearm: bool) linksection(".iram1.esp154") void {
         if (self.phase == .D) return;
+        const before = self.phase;
         const evidence = executor.read(self, kind);
         const progress = self.settle(executor, &evidence, out, if (rearm) .live else .drain, null);
         self.flush(executor, out);
@@ -2548,6 +3121,10 @@ pub const State = struct {
                     if (self.handoff(executor, out, .quiet) == .fault) return;
                 }
             }
+        }
+        if (comptime enhanced) {
+            self.service_timed(executor, out, before, rearm);
+            if (self.phase == .D) return;
         }
         if (rearm) self.resume_listening(executor, out) else self.flush(executor, out);
     }
@@ -2631,6 +3208,9 @@ pub const State = struct {
             self.faults().stop = .{};
         };
         const parking = parking_enabled and @hasDecl(@TypeOf(executor.*), "park_rx_stop") and close == .park;
+        // A timed C or T ending before TX SFD evidence stops TIMER0 and
+        // disables the route before any other retirement (proposal 6).
+        if (comptime enhanced) self.disarm_launch(out);
         if (clock_fault_pending(executor)) return self.handoff_clock_fault(executor, out, parking);
         const quiet = close == .quiet;
         const cutoff: ?u64 = if (parking_enabled and @hasDecl(@TypeOf(executor.*), "park_deadline"))
@@ -2811,6 +3391,12 @@ pub const State = struct {
             self.retiring_peer = null;
         }
         if (self.data != null) {
+            // The launch stage ends an incomplete owned frame as aborted.
+            if (enhanced and self.extension().timed.launching and self.data.?.owned and self.data.?.saved == null) {
+                self.queue.push(null, null).* = .{ .rx_error = .aborted };
+                out.add(.{ .publish_result = .rx_error });
+                self.wake = true;
+            }
             self.release_data(out, false, no_rx_end);
             self.phase = if (departure == .B) .B else .R;
         }
@@ -2879,6 +3465,12 @@ pub const State = struct {
         self.begin_dispatch(dispatch_origin(.park));
         var out: Actions = .{};
         defer self.complete_dispatch(executor, &out);
+        // A timed C or T the park retires without SFD or TX_DONE evidence
+        // ends `missed` (proposal 12). Q and the windows stay recorded.
+        if (comptime enhanced) self.extension().timed.end = .park;
+        defer if (comptime enhanced) {
+            self.extension().timed.end = null;
+        };
         executor.set_park_deadline(deadline);
         defer executor.set_park_deadline(null);
         var settled = false;
@@ -2949,6 +3541,15 @@ pub const State = struct {
         if (self.retiring != null) {
             _ = self.handoff(executor, &out, .retire);
         } else if (self.peer_watchdog_due) _ = self.handoff(executor, &out, .peer_timeout);
+        // The park can settle the frame that held an ended window's arm. Its
+        // cutoff leaves no time to close here: the radio deadline does it.
+        if (comptime enhanced) {
+            self.finish_late_after_park(&out);
+            if (self.window_arm_stale()) {
+                self.extension().timed.armed = self.now;
+                out.add(.{ .timed = .{ .deadline_arm = self.now } });
+            } else self.sync_deadline(&out);
+        }
         const arm = self.arm;
         self.resume_listening(executor, &out);
         if (self.arm != arm) self.verify_start(executor, &out);
@@ -3023,8 +3624,15 @@ pub const State = struct {
                 self.timer_arm(&out, .continuation, .response, @intCast(remaining));
             } else self.retire_window(&out, true);
         }
+        // Restore selects RX before Resolve services the deadlines latched
+        // in the park, so it decides "due" from the clock (proposal 12).
+        if (comptime enhanced) {
+            self.advance_windows(self.now);
+            self.finish_late_after_park(&out);
+        }
         executor.set_parked(false);
         self.resume_rx(executor, &out);
+        if (comptime enhanced) self.sync_deadline(&out);
         self.flush(executor, &out);
         self.verify_start(executor, &out);
         if (self.dispatch_fault) return error.HardwareFault;
@@ -3091,7 +3699,7 @@ pub const State = struct {
     }
 
     fn receive(self: *State, executor: anytype, out: *Actions, channel: u8) Radio.Error!void {
-        if (self.tx != null or self.measurement != null) return error.Busy;
+        if (self.tx != null or self.measurement != null or self.in_q()) return error.Busy;
         if (!wire.channel_valid(channel)) return error.InvalidArgument;
         if (self.response) |response| {
             if (channel == response or (self.explicit != null and self.explicit.?.channel == channel)) {
@@ -3143,7 +3751,7 @@ pub const State = struct {
 
     fn update_settings(self: *State, executor: anytype, out: *Actions, setting: Setting) Radio.Error!void {
         if (setting == .idle and setting.idle == self.settings().idle) {
-            if (!setting.idle or self.data != null) return;
+            if (!setting.idle or self.idle_requested) return;
         }
         const pin = if (self.data) |data| data.settings_pin else self.settings_index;
         var candidate: u2 = 0;
@@ -3255,14 +3863,22 @@ pub const State = struct {
     }
 
     pub fn entry_refusal(self: *const State, input: *const Call) ?Radio.Error {
+        if (enhanced and !self.offers_timing()) switch (input.*) {
+            .receive_at => return error.Unsupported,
+            .tx => |request| if (request.timed != null) return error.Unsupported,
+            else => {},
+        };
         return switch (input.*) {
             .deinit => if (self.queue.backlog()) error.Busy else null,
             .sleep, .receive, .tx, .scan, .cca, .rssi => if (self.phase == .D) error.InvalidState else null,
+            .receive_at => if (enhanced and self.phase == .D) error.InvalidState else null,
             else => null,
         };
     }
 
     fn observes(input: Call) bool {
+        // Enhanced images serve `receive_at` (table 4); others refuse it unobserved.
+        if (enhanced and input == .receive_at) return false;
         return switch (input) {
             .view,
             .init,
@@ -3293,7 +3909,8 @@ pub const State = struct {
         if (held) |pause| {
             if (self.entry_refusal(&call)) |err| return .{ .failure = err };
             switch (call) {
-                .tx => |request| return .{ .failure = if (request.timed) error.Unsupported else error.Busy },
+                // No Q exists while the pause holds (proposal 12).
+                .tx => |request| return .{ .failure = if (!enhanced and request.timed) error.Unsupported else error.Busy },
                 .receive, .scan, .cca => return .{ .failure = error.Busy },
                 .rssi => return .{ .failure = if (pause.status.phase == .paused) error.InvalidState else error.Busy },
                 .setting => |setting| if (setting == .idle and setting.idle) return .{ .failure = error.Busy },
@@ -3332,6 +3949,7 @@ pub const State = struct {
             defer self.complete_dispatch(executor, &out);
             if (input) |call| {
                 if (observes(call.*) or call.* == .poll or call.* == .notify or
+                    (enhanced and call.* == .receive_at) or
                     (call.* == .setting and call.setting.is_void()))
                 {
                     const result = self.call_inner(executor, call, &out, event) catch |err| return .{ .failure = err };
@@ -3409,6 +4027,12 @@ pub const State = struct {
     fn start_entropy_arm(self: *State, executor: anytype, out: *Actions) Radio.Error!void {
         if (self.phase == .D) return error.InvalidState;
         if (!self.can_admit() or self.response != null) return error.Busy;
+        if (comptime enhanced) {
+            // In Q only an arm whose terminal comes before the far stage (table 4).
+            const fits = self.entropy_fits(executor);
+            if (clock_fault_pending(executor)) return error.Aborted;
+            if (!fits) return error.Busy;
+        }
         const prior = self.logical_state();
         const channel = if (self.explicit) |request| request.channel else self.channel;
         switch (self.handoff(executor, out, .quiet)) {
@@ -3438,12 +4062,13 @@ pub const State = struct {
         if (self.dispatch_fault) switch (input.*) {
             .enable, .deinit, .disable => return error.HardwareFault,
             .sleep, .receive, .tx, .scan, .cca, .rssi => return error.Aborted,
+            .receive_at => if (enhanced) return error.Aborted,
             .setting => |setting| return if (setting.is_void()) .ok else error.Aborted,
             else => {},
         };
         switch (input.*) {
             .view => return .ok,
-            .capabilities => return .{ .capabilities = capabilities },
+            .capabilities => return .{ .capabilities = if (enhanced) self.reported_capabilities() else capabilities },
             .now_us => return .{ .time = if (self.installed) executor.clock() else 0 },
             .state => return .{ .state = self.logical_state() },
             .receive_sensitivity => return .{ .sample = self.sensitivity_dbm },
@@ -3451,7 +4076,8 @@ pub const State = struct {
             .get_tx_power => return .{ .sample = if (self.installed) self.settings().power else 0 },
             .get_cca_threshold => return .{ .sample = if (self.installed) self.settings().threshold else -75 },
             .fault_pending => return .{ .fault = if (self.installed) self.queue.fault else .{} },
-            .receive_at, .bad_fcs => return error.Unsupported,
+            // With the opt-in `receive_at` is served below.
+            .receive_at, .bad_fcs => if (!enhanced or input.* == .bad_fcs) return error.Unsupported,
             .init => |available| {
                 if (self.installed or !available) return error.Busy;
                 const sensitivity = self.sensitivity_dbm;
@@ -3488,6 +4114,7 @@ pub const State = struct {
                 // The batch closes before the start check, so a fault from
                 // here on opens a new one.
                 self.close_fault_batch();
+                if (comptime enhanced) self.extension().timed.hold_windows = false;
                 self.phase = .I;
                 out.add(.{ .acquire = .enable });
                 self.flush(executor, out);
@@ -3514,6 +4141,13 @@ pub const State = struct {
                 self.discard_requests(out);
                 self.timer_stop(out, .continuation);
                 if (self.tx != null) self.finish_tx(out, if (self.phase == .W) .no_ack else .aborted, null);
+                if (comptime enhanced) {
+                    // Close ends Q `aborted`; Sleep keeps a window not yet
+                    // open, Disable and Deinit cancel both (table 4).
+                    self.finish_queued(out, .aborted);
+                    if (input.* == .sleep) self.sleep_windows() else self.cancel_windows();
+                    self.sync_deadline(out);
+                }
                 self.phase = .I;
                 if (input.* != .sleep) {
                     out.add(.isolate);
@@ -3522,18 +4156,32 @@ pub const State = struct {
                     try self.verify_isolation(executor, out);
                     self.phase = .D;
                     self.source_pending = false;
-                }
+                } else if (comptime enhanced) if (self.desired_window() != null) {
+                    // The continuation opens a due window that Sleep keeps.
+                    const arm = self.arm;
+                    self.resume_listening(executor, out);
+                    if (self.arm != arm) self.verify_start(executor, out);
+                    if (self.dispatch_fault) return error.Aborted;
+                };
                 if (input.* == .deinit) {
                     if (self.queue.backlog()) return error.Busy;
                     if (comptime enhanced) try self.wipe_security(executor, out);
                 }
             },
             .receive => |channel| try self.receive(executor, out, channel),
+            .receive_at => |request| if (comptime enhanced) try self.receive_window(executor, out, request) else unreachable,
             .rssi => return self.read_rssi(),
             .tx => |request| {
                 if (self.phase == .D) return error.InvalidState;
+                if (comptime enhanced) {
+                    if (request.timed) |at| {
+                        try self.admit_timed(executor, out, request, at);
+                        return .ok;
+                    }
+                    if (self.in_q()) return error.Busy;
+                }
                 if (!self.can_admit() or self.queue.credits[@backingInt(Operation.tx)] != null) return error.Busy;
-                if (request.timed) return error.Unsupported;
+                if (comptime !enhanced) if (request.timed) return error.Unsupported;
                 if (!wire.channel_valid(request.channel) or request.retries > 7 or
                     (request.cca and request.max_backoffs > 5)) return error.InvalidArgument;
                 if (request.len > Radio.max_frame_len) return error.InvalidFrame;
@@ -3573,7 +4221,7 @@ pub const State = struct {
                     }
                 }
                 if (self.phase == .D) return error.InvalidState;
-                if (!self.can_admit()) return error.Busy;
+                if (!self.can_admit() or self.in_q()) return error.Busy;
                 const prior = self.logical_state();
                 const ed = input.* == .scan;
                 const duration = if (ed) input.scan.duration else timing.cca_us;
@@ -3696,6 +4344,42 @@ pub const TestMac = struct {
     stalled_snapshot: bool = false,
     clock_wake: bool = false,
     launch_clock: enum { running, stalled, skewed } = .running,
+    /// The TIMER0 launch route (proposal 6), as the timed-launch call and
+    /// `launch_disarm` leave it.
+    launch_routed: bool = false,
+    launch_chained: bool = false,
+    /// TIMER0 and TIMER1 delays the last timed-launch call started, until a halt.
+    launch_delays: ?[2]u32 = null,
+    launch_generation: u32 = 0,
+    /// Time the timed-launch call spends from `now1` to `now2`, in 1/16 us.
+    launch_skew_ticks: u64 = 0,
+    /// The steps before a TX command or launch take their time and a clock
+    /// read advances the clock: the launch stage's own work its whole budget,
+    /// every other step its measured cost.
+    step_costs: ?launch_costs.Chip = null,
+    /// Frames copied to DMA and read back.
+    preparations: u32 = 0,
+    /// The preparation under way, which `step_costs` charges for its seal.
+    seal: enhanced_mac.Seal = .unsecured,
+    launching: bool = false,
+    /// CPU cycles past `now`.
+    step_cycles: u64 = 0,
+    /// The last clock read, in 1/16 us past its microsecond.
+    clock_ticks: u4 = 0,
+    /// The overflow latch the skew path reads.
+    launch_latch: bool = false,
+    launch_halts: u32 = 0,
+    launch_disarms: u32 = 0,
+    /// A clock fault on the timed-launch call's `now1` or `now2` read.
+    launch_fault: ?enum { now1, now2 } = null,
+    timed_launches: u32 = 0,
+    /// The radio deadline comparator target, null when disarmed.
+    deadline: ?u64 = null,
+    /// The comparator's interrupt enable (SYSTIMER INT_ENA), which the
+    /// isolation proof counts as a live route.
+    deadline_interrupt: bool = false,
+    deadline_arms: u32 = 0,
+    deadline_clears: u32 = 0,
     /// Scripted air for the owed stimulus wait, in time order. Without a
     /// script a park progress wait takes 2 µs.
     air: ?[]const Air = null,
@@ -3794,7 +4478,7 @@ pub const TestMac = struct {
 
     pub fn park_retired(self: *TestMac) bool {
         self.parks += 1;
-        return self.isolated;
+        return self.isolated and !self.deadline_interrupt;
     }
 
     pub fn rearm_failed(self: *const TestMac) bool {
@@ -3827,7 +4511,61 @@ pub const TestMac = struct {
         if (self.clock_reads_left) |*left| {
             if (left.* == 0) self.latch_clock_fault() else left.* -= 1;
         }
+        if (self.step_costs) |*costs| {
+            if (self.launching) self.spend(costs.now1);
+            if (self.launch_routed) self.spend(if (self.launch_delays == null) costs.now1 else costs.now2);
+            self.clock_ticks = @intCast(self.step_cycles / costs.cycles_per_tick);
+        }
         return self.now;
+    }
+
+    pub fn clock_phase(self: *const TestMac) u4 {
+        return self.clock_ticks;
+    }
+
+    fn spend(self: *TestMac, cycles: u64) void {
+        const us = self.step_costs.?.us(1);
+        const total = self.step_cycles + cycles;
+        self.now +%= total / us;
+        self.step_cycles = total % us;
+    }
+
+    pub fn mark_launch(self: *TestMac, comptime point: enhanced_mac.LaunchMark) void {
+        const costs = if (self.step_costs) |*costs| costs else return;
+        switch (point) {
+            .service => self.spend(costs.service),
+            .retired => self.spend(costs.retire),
+            // The rest of the budget, less the two steps that follow.
+            .configured => self.spend(costs.us(enhanced_mac.timed_stage_work_us) - costs.service - costs.retire - costs.route - costs.now1),
+            else => {},
+        }
+    }
+
+    pub fn launch_route(self: *TestMac, enable: bool, chained: bool) void {
+        if (enable) if (self.step_costs) |*costs| self.spend(costs.route);
+        self.launch_routed = enable;
+        self.launch_chained = chained;
+        if (enable and self.launch_fault == .now1) self.clock_reads_left = 0;
+    }
+
+    pub fn launch_timers(self: *TestMac, delay0: u32, delay1: u32, generation: u32) void {
+        self.launch_delays = .{ delay0, delay1 };
+        self.launch_generation = generation;
+        self.now +%= self.launch_skew_ticks / launch_costs.ticks_per_us;
+        self.clock_ticks = @intCast(self.launch_skew_ticks % launch_costs.ticks_per_us);
+        if (self.step_costs) |*costs| self.spend(costs.timer1 + costs.timer0);
+        if (self.launch_fault == .now2) self.clock_reads_left = 0;
+    }
+
+    /// The skew path: TIMER0 stopped, the route off, the latch read and
+    /// acknowledged when asked, STOP issued if it was set.
+    pub fn launch_halt(self: *TestMac, read_latch: bool) bool {
+        self.launch_routed = false;
+        self.launch_delays = null;
+        self.launch_halts += 1;
+        const set = read_latch and self.launch_latch;
+        if (set) self.stop_count += 1;
+        return set;
     }
 
     pub fn latch_clock_fault(self: *TestMac) void {
@@ -3882,6 +4620,7 @@ pub const TestMac = struct {
     }
 
     pub fn clear_security(self: *TestMac) void {
+        self.seal = .unsecured;
         self.security_bank.control.enabled = false;
         if (self.tx_commands != 0) self.stop_count_at_security_clear = self.stop_count;
     }
@@ -3898,6 +4637,7 @@ pub const TestMac = struct {
         self.now +%= self.seal_delay;
         if (self.seals == 0) self.now +%= self.first_seal_delay;
         self.seals += 1;
+        self.seal = if (level < 4) .mic else .engine;
         if (self.seal_failure) return false;
         const security = @import("security.zig");
         if (level < 4) {
@@ -3917,6 +4657,7 @@ pub const TestMac = struct {
     }
 
     pub fn frame_readback_fence(self: *TestMac, frame: []u8) void {
+        self.preparations += 1;
         const bytes = frame[1 .. frame.len - Radio.fcs_len];
         if (self.corrupt_header) {
             const parsed = enhanced_mac.codec.frame.parse(bytes) catch unreachable;
@@ -3924,10 +4665,16 @@ pub const TestMac = struct {
         }
         if (self.corrupt_csl) |offset| bytes[offset] +%= 1;
         if (self.corrupt_mic) bytes[bytes.len - 1] ^= 0x80;
+        if (self.step_costs) |*costs| self.spend(costs.prepare.get(self.seal));
     }
 
     pub fn launch_tx_command(self: *TestMac, _: bool, target: ?u64) enhanced_mac.TxCommand {
         if (target) |command_us| {
+            if (self.step_costs != null) {
+                const result = enhanced_mac.await_launch_clock(self, command_us);
+                if (result == .issued) self.tx_commands += 1;
+                return result;
+            }
             if (self.launch_clock != .running) {
                 const Launch = struct {
                     now: u64,
@@ -3970,10 +4717,42 @@ pub const TestMac = struct {
                 if (self.startup_failure != null or self.clock_fault) continue;
                 if (comptime enhanced) {
                     if (self.stick_security_at_launch) self.security_bank.enable_stuck = true;
+                    self.launching = true;
+                    defer self.launching = false;
+                    // Up to the first pass's sample, whose read `clock` charges.
+                    if (self.step_costs) |*costs| self.spend(costs.launch - costs.now1);
                     if (!state.launch_prepared_tx(self)) {
                         state.extension().security_results.tx_refused = true;
                     }
                 } else self.tx_commands += 1;
+            },
+            .timed => |timed| if (comptime enhanced) switch (timed) {
+                .launch => |call| {
+                    self.timed_launches += 1;
+                    state.run_timed_launch(self, call);
+                },
+                .launch_disarm => {
+                    self.launch_routed = false;
+                    self.launch_delays = null;
+                    self.launch_disarms += 1;
+                },
+                .deadline_arm => |at| {
+                    self.deadline = at;
+                    self.deadline_interrupt = deadline_arm_enables_interrupt(self);
+                    self.deadline_arms += 1;
+                },
+                .deadline_clear => {
+                    self.deadline = null;
+                    self.deadline_interrupt = false;
+                    self.deadline_clears += 1;
+                },
+                .deadline_disarm => {
+                    self.deadline = null;
+                    self.deadline_interrupt = false;
+                },
+            },
+            .acquire => if (self.deadline != null) {
+                self.deadline_interrupt = true;
             },
             .ed_start => if (comptime entropy_enabled) if (state.measurement.?.entropy) |*arm| {
                 arm.started = self.now;
@@ -4007,7 +4786,10 @@ pub const TestMac = struct {
                 self.stale_clears += 1;
                 if (self.clock_injection == .clear_stale) self.latch_clock_fault();
             },
-            .isolate => if (self.clock_injection == .isolate) self.latch_clock_fault(),
+            .isolate => {
+                self.deadline_interrupt = false;
+                if (self.clock_injection == .isolate) self.latch_clock_fault();
+            },
             .timer_arm => |compare| {
                 self.armed[@backingInt(compare.timer)] = compare.generation;
                 if (self.failed_proof == .timer_arm) self.startup_failure = .producer_revocation;
@@ -4029,7 +4811,7 @@ pub const TestMac = struct {
     }
 
     pub fn isolation_verified(self: *const TestMac) bool {
-        return self.isolated;
+        return self.isolated and !self.deadline_interrupt;
     }
 
     pub fn wait_stop(self: *const TestMac, _: *State, _: u64) bool {
@@ -6008,7 +6790,8 @@ test "park holds queued notifications through isolation and the last restore clo
 //   owner and C6 recovery". ED_DONE/ED_ABORT/ED_COEX_REJECT and per-read checks:
 //   "entropy arm rejects ramp" and "entropy deadline counts aborted arms".
 // Deinit D/I/R: "successful deinit wipes MAC state" (includes diagnostic
-//   read-back failure). Timed Q/Rw cells belong to step 3.
+//   read-back failure).
+// Timed Q and receive windows: the "step 3" tests at the end of this file.
 
 const step2_keys: Radio.MacKeys = .{
     .index = 1,
@@ -7831,7 +8614,411 @@ test "K overrun probe distinguishes advancing raw ticks from a stopped public cl
     }
 }
 
+// Step 3: timed TX and receive windows (esp-openthread.md proposals 6-8,
+// tables 3, 4 and 7).
+
 const timed_frame = [_]u8{ 1, 8, 7, 0x34, 0x12, 1, 0 };
+const timed_secured_frame = [_]u8{ 0x49, 0xa8, 9, 0x34, 0x12, 1, 0, 2, 0, 0x0d, 0, 0, 0, 0, 1, 7, 0, 0, 0, 0 };
+const timed_direct_offset = enhanced_mac.timed_launch_offset_us(is_h2, false);
+const timed_lead = enhanced_mac.timed_stage_lead_us;
+const timed_margin = enhanced_mac.timed_launch_margin_us;
+const timed_skew_ticks = enhanced_mac.timed_launch_skew_us * launch_costs.ticks_per_us;
+
+/// An enabled radio of an image that `Radio.init` found qualified.
+fn qualified_state() State {
+    var state: State = .{ .installed = true, .phase = .I };
+    if (enhanced) state.extension().timed.offered = true;
+    return state;
+}
+
+fn timed_tx(state: *State, mac: *TestMac, at: u64, cca: bool) !Reply {
+    var event: ?Radio.Event = null;
+    // Staging is the caller's step of `transmit`: it refuses while Q holds the frame.
+    const len = state.stage_tx(&timed_frame) catch |err| return .{ .failure = err };
+    return state.dispatch(mac, &.{ .tx = .{ .len = len, .channel = 11, .cca = cca, .max_backoffs = 0, .retries = 0, .timed = at } }, &event);
+}
+
+fn timed_secured_tx(state: *State, mac: *TestMac, at: u64) !Reply {
+    var event: ?Radio.Event = null;
+    var request = timed_secured_frame;
+    const len = try state.stage_tx(&request);
+    const plan = try keys.TxPlan.prepare(&request, .assign_counter);
+    return state.dispatch(mac, &.{ .tx = .{ .len = len, .channel = 11, .cca = false, .max_backoffs = 0, .retries = 0, .timed = at, .security = plan } }, &event);
+}
+
+/// The TX result the next poll delivers, or null.
+fn timed_result(state: *State, mac: *TestMac) ?Radio.TxStatus {
+    var event: ?Radio.Event = null;
+    while (true) {
+        _ = state.dispatch(mac, &.{ .poll = .drain }, &event);
+        const delivered = event orelse return null;
+        event = null;
+        if (delivered == .tx_done) return delivered.tx_done.status;
+    }
+}
+
+fn timed_far_stage(mac: *TestMac, state: *State, at: u64) void {
+    mac.now = at - timed_direct_offset - timed_lead;
+    state.dispatch_interrupt(mac);
+}
+
+test "step 3 timed TX timing edges: past, under M, horizon, inside the lead, on time, wrap" {
+    if (!enhanced) return error.SkipZigTest;
+    const equal = std.testing.expectEqual;
+    // Past: the launch stage runs at admission and refuses at now1.
+    {
+        var state = qualified_state();
+        var mac: TestMac = .{ .now = 10_000 };
+        try equal(Reply.ok, try timed_tx(&state, &mac, 5_000, false));
+        try equal(@as(u32, 1), mac.timed_launches);
+        try equal(@as(?[2]u32, null), mac.launch_delays);
+        try std.testing.expect(!mac.launch_routed);
+        try equal(@as(?Radio.TxStatus, .missed), timed_result(&state, &mac));
+        try equal(@as(?u64, null), mac.deadline);
+    }
+    // Under M.
+    {
+        var state = qualified_state();
+        var mac: TestMac = .{ .now = 10_000 };
+        try equal(Reply.ok, try timed_tx(&state, &mac, 10_000 + timed_direct_offset + timed_margin - 1, false));
+        try equal(@as(?Radio.TxStatus, .missed), timed_result(&state, &mac));
+        try std.testing.expect(!mac.launch_routed);
+    }
+    // At M: armed.
+    {
+        var state = qualified_state();
+        var mac: TestMac = .{ .now = 10_000 };
+        try equal(Reply.ok, try timed_tx(&state, &mac, 10_000 + timed_direct_offset + timed_margin, false));
+        try equal(@as(?[2]u32, .{ timed_margin, timed_margin + State.terminal_budget(false, timed_frame.len) }), mac.launch_delays);
+        try equal(Phase.T, state.phase);
+    }
+    // Horizon: 2^31 ahead is accepted, one more microsecond is not.
+    {
+        var state = qualified_state();
+        var mac: TestMac = .{ .now = 10_000 };
+        try equal(Reply{ .failure = error.InvalidArgument }, try timed_tx(&state, &mac, 10_000 + (1 << 31) + 1, false));
+        try equal(Reply.ok, try timed_tx(&state, &mac, 10_000 + (1 << 31), false));
+        try equal(@as(u32, 0), mac.timed_launches);
+    }
+    // Retries must be zero.
+    {
+        var state = qualified_state();
+        var mac: TestMac = .{ .now = 10_000 };
+        var event: ?Radio.Event = null;
+        const len = try state.stage_tx(&timed_frame);
+        try equal(Reply{ .failure = error.InvalidArgument }, state.dispatch(&mac, &.{ .tx = .{
+            .len = len,
+            .channel = 11,
+            .cca = false,
+            .max_backoffs = 0,
+            .retries = 1,
+            .timed = 20_000,
+        } }, &event));
+    }
+    // Just inside the stage lead: the launch stage runs at admission.
+    {
+        var state = qualified_state();
+        var mac: TestMac = .{ .now = 10_000 };
+        try equal(Reply.ok, try timed_tx(&state, &mac, 10_000 + timed_direct_offset + timed_lead - 1, false));
+        try equal(@as(u32, timed_lead - 1), mac.launch_delays.?[0]);
+        try std.testing.expect(state.extension().timed.queued == null);
+    }
+    // On time, and across the 64-bit wrap: queued until the far stage.
+    for ([_]u64{ 10_000, std.math.maxInt(u64) - 100 }) |start| {
+        var state = qualified_state();
+        var mac: TestMac = .{ .now = start };
+        const at = start +% 1_000;
+        try equal(Reply.ok, try timed_tx(&state, &mac, at, false));
+        try equal(@as(u32, 0), mac.timed_launches);
+        try equal(@as(?u64, at -% timed_direct_offset -% timed_lead), mac.deadline);
+        mac.now = at -% timed_direct_offset -% timed_lead -% 1;
+        state.dispatch_interrupt(&mac);
+        try equal(@as(u32, 0), mac.timed_launches);
+        mac.now +%= 1;
+        state.dispatch_interrupt(&mac);
+        try equal(@as(u32, 1), mac.timed_launches);
+        try equal(@as(u32, timed_lead), mac.launch_delays.?[0]);
+        try std.testing.expect(mac.launch_routed);
+        try equal(Phase.T, state.phase);
+        try equal(@as(?u64, null), mac.deadline);
+        // TX_DONE ends it as untimed.
+        mac.service = .{ .bits = .{ .tx_end = true } };
+        state.dispatch_interrupt(&mac);
+        try equal(@as(?Radio.TxStatus, .sent), timed_result(&state, &mac));
+        try std.testing.expect(!mac.launch_routed);
+    }
+}
+
+test "the launch lateness bound is declared exactly when transmit_timing is reported" {
+    try std.testing.expectEqual(State.capabilities.transmit_timing, enhanced_mac.tx_at_lateness_us != null);
+}
+
+/// Take an idle radio into `phase` with untimed calls and MAC events.
+fn enter_phase(state: *State, mac: *TestMac, phase: Phase) !void {
+    const equal = std.testing.expectEqual;
+    var event: ?Radio.Event = null;
+    state.generations[0].filter = .{ .pan = 0x1234, .short = 1 };
+    switch (phase) {
+        .D => state.phase = .D,
+        .I => {},
+        .R => try equal(Reply.ok, state.dispatch(mac, &.{ .receive = 11 }, &event)),
+        .B, .C, .T, .W => {
+            // A frame that asks for an ACK, for W.
+            const len = try state.stage_tx(&.{ 0x21, 8, 7, 0x34, 0x12, 1, 0 });
+            const backoffs: u8 = if (phase == .B) 4 else 0;
+            const cca = phase == .B or phase == .C;
+            try equal(Reply.ok, state.dispatch(mac, &.{ .tx = .{ .len = len, .channel = 11, .cca = cca, .max_backoffs = backoffs, .retries = 0 } }, &event));
+            if (phase == .W) {
+                mac.service = .{ .bits = .{ .tx_sfd = true, .tx_end = true } };
+                state.dispatch_interrupt(mac);
+            }
+        },
+        .A => {
+            try equal(Reply.ok, state.dispatch(mac, &.{ .receive = 11 }, &event));
+            state.rx_dma[0..14].* = .{ 0x8d, 0x61, 0x88, 7, 0x34, 0x12, 1, 0, 3, 0, 'Q', 1, 0xbd, 81 };
+            mac.service = .{ .bits = .{ .rx_end = true }, .quiescent = true };
+            state.dispatch_interrupt(mac);
+        },
+        .M => try equal(Reply.ok, state.dispatch(mac, &.{ .scan = .{ .channel = 11, .duration = 200 } }, &event)),
+    }
+    try equal(phase, state.phase);
+}
+
+test "without the qualified CPU clock or build timed operations are Unsupported in every phase and the rest runs" {
+    if (!enhanced) return error.SkipZigTest;
+    const equal = std.testing.expectEqual;
+    const unsupported: Reply = .{ .failure = error.Unsupported };
+    for (std.enums.values(Phase)) |phase| {
+        errdefer std.debug.print("phase {t}\n", .{phase});
+        var state: State = .{ .installed = true, .phase = .I };
+        state.extension().timed.offered = false;
+        var mac: TestMac = .{ .now = 10_000 };
+        var event: ?Radio.Event = null;
+        try enter_phase(&state, &mac, phase);
+        const deadline = mac.deadline;
+        try equal(unsupported, state.dispatch(&mac, &.{ .receive_at = .{ .channel = 11, .start = 20_000, .duration = 1_000 } }, &event));
+        // Without the staging step, which is Busy while a TX is live.
+        try equal(unsupported, state.dispatch(&mac, &.{ .tx = .{ .len = timed_frame.len, .channel = 11, .cca = false, .max_backoffs = 0, .retries = 0, .timed = 20_000 } }, &event));
+        try equal(phase, state.phase);
+        try equal(deadline, mac.deadline);
+        try equal(@as(u32, 0), mac.timed_launches);
+        const reported = state.dispatch(&mac, &.capabilities, &event).capabilities;
+        try std.testing.expect(!reported.transmit_timing and !reported.receive_timing);
+        try std.testing.expect(reported.enhanced_ack and reported.transmit_security);
+        if (phase != .I and phase != .R) continue;
+        const len = try state.stage_tx(&timed_frame);
+        try equal(Reply.ok, state.dispatch(&mac, &.{ .tx = .{ .len = len, .channel = 11, .cca = false, .max_backoffs = 0, .retries = 0 } }, &event));
+        try equal(Phase.T, state.phase);
+    }
+    // At the qualified clock and build both are reported.
+    try equal(State.capabilities, qualified_state().reported_capabilities());
+}
+
+test "timed operations are not offered before Radio.init qualifies the image" {
+    if (!enhanced) return error.SkipZigTest;
+    const equal = std.testing.expectEqual;
+    const unsupported: Reply = .{ .failure = error.Unsupported };
+    var state: State = .{};
+    var mac: TestMac = .{ .now = 10_000 };
+    var event: ?Radio.Event = null;
+    // The reducer's `init` leaves the decision to `Radio.init`.
+    for ([_]bool{ false, true }) |installed| {
+        if (installed) try equal(Reply.ok, state.dispatch(&mac, &.{ .init = true }, &event));
+        try std.testing.expect(!state.offers_timing());
+        const reported = state.dispatch(&mac, &.capabilities, &event).capabilities;
+        try std.testing.expect(!reported.transmit_timing and !reported.receive_timing);
+        try equal(unsupported, state.dispatch(&mac, &.{ .receive_at = .{ .channel = 11, .start = 20_000, .duration = 1_000 } }, &event));
+        try equal(unsupported, try timed_tx(&state, &mac, 20_000, false));
+    }
+}
+
+test "step 3 timed launch skew and clock faults" {
+    if (!enhanced) return error.SkipZigTest;
+    const equal = std.testing.expectEqual;
+    const Case = struct { skew: u64 = 0, latch: bool = false, fault: @FieldType(TestMac, "launch_fault") = null, status: ?Radio.TxStatus, next: u32 };
+    for ([_]Case{
+        // Within S.
+        .{ .skew = timed_skew_ticks, .status = null, .next = 10 },
+        // Past S with the overflow latch clear: stopped before the ramp.
+        .{ .skew = timed_skew_ticks + 1, .status = .missed, .next = 10 },
+        // Past S with the latch set: STOP in the ramp, nothing on air.
+        .{ .skew = timed_skew_ticks + 1, .latch = true, .status = .missed, .next = 10 },
+        // A clock fault on now1: nothing started, the counter returned.
+        .{ .fault = .now1, .status = .failed, .next = 9 },
+        // A clock fault on now2: TIMER0 had started, the counter is spent.
+        .{ .fault = .now2, .status = .failed, .next = 10 },
+    }) |case| {
+        var state = qualified_state();
+        try state.extension().security.keys.install(&step2_keys);
+        var mac: TestMac = .{ .now = 10_000, .launch_skew_ticks = case.skew, .launch_latch = case.latch, .launch_fault = case.fault };
+        const at = 20_000;
+        try equal(Reply.ok, try timed_secured_tx(&state, &mac, at));
+        timed_far_stage(&mac, &state, at);
+        errdefer std.debug.print("case {any}, phase {s}\n", .{ case, @tagName(state.phase) });
+        try equal(@as(u32, 1), mac.timed_launches);
+        if (case.status == null) {
+            try std.testing.expect(mac.launch_routed);
+            try equal(Phase.T, state.phase);
+        } else {
+            try std.testing.expect(!mac.launch_routed);
+            try equal(case.status, timed_result(&state, &mac));
+        }
+        try equal(case.next, state.extension().security.keys.lookup(1).?.next);
+        if (case.latch) try std.testing.expect(mac.stop_count != 0);
+    }
+}
+
+test "step 3 a far stage served after the whole latency allowance still finds the tick at least M ahead" {
+    if (!enhanced) return error.SkipZigTest;
+    const costs = launch_costs.of(is_h2);
+    for (preparations) |level| for ([_]bool{ false, true }) |cca| for (0..launch_costs.ticks_per_us) |phase| {
+        errdefer std.debug.print("level {d} cca {} phase {d}\n", .{ level, cca, phase });
+        var state = qualified_state();
+        var mac: TestMac = .{ .now = 10_000 };
+        var event: ?Radio.Event = null;
+        // A quiet RX owner for the launch stage to retire.
+        try std.testing.expectEqual(Reply.ok, state.dispatch(&mac, &.{ .receive = 11 }, &event));
+        try csl_tx(&state, &mac, level, Radio.max_frame_len, cca, 20_000);
+        mac.step_costs = costs;
+        mac.now = mac.deadline.? + enhanced_mac.irq_entry_allowance_us;
+        mac.step_cycles = phase * costs.cycles_per_tick;
+        state.dispatch_interrupt(&mac);
+        try std.testing.expectEqual(if (cca) Phase.C else Phase.T, state.phase);
+        try std.testing.expect(mac.launch_delays.?[0] >= enhanced_mac.timed_launch_margin_us);
+    };
+}
+
+test "the far stage of a queued TX lies one stage lead before its tick at every security level" {
+    if (!enhanced) return error.SkipZigTest;
+    for (preparations) |level| for ([_]u8{ min_csl_frame_len(level), Radio.max_frame_len }) |len| for ([_]bool{ false, true }) |cca| {
+        errdefer std.debug.print("level {d} len {d} cca {}\n", .{ level, len, cca });
+        var state = qualified_state();
+        var mac: TestMac = .{ .now = 10_000 };
+        try csl_tx(&state, &mac, level, len, cca, 20_000);
+        const tick = 20_000 - enhanced_mac.timed_launch_offset_us(is_h2, cca);
+        try std.testing.expectEqual(@as(?u64, tick - (64 + 180 + 64 + 8)), mac.deadline);
+    };
+}
+
+test "the preparation lead covers a maximum-length frame at every security level" {
+    if (!enhanced) return error.SkipZigTest;
+    var costs = launch_costs.of(is_h2);
+    // The margin that esp-openthread.md table 5 gives a measured cost.
+    for (&costs.prepare.values) |*cost| cost.* = cost.* * 11 / 10;
+    for (preparations) |level| for ([_]bool{ false, true }) |cca| {
+        errdefer std.debug.print("level {d} cca {}\n", .{ level, cca });
+        var state = qualified_state();
+        var mac: TestMac = .{ .now = 10_000, .step_costs = costs };
+        try csl_tx(&state, &mac, level, Radio.max_frame_len, cca, null);
+        try expect_first_pass(&state, &mac, level);
+    };
+}
+
+test "an untimed CSL frame of every accepted level and length is issued on its first pass" {
+    if (!enhanced) return error.SkipZigTest;
+    const costs = launch_costs.of(is_h2);
+    for (preparations) |level| for ([_]u8{ min_csl_frame_len(level), Radio.max_frame_len }) |len| {
+        // The polls repeat after one read, so these phases reach every place.
+        for ([_]bool{ false, true }) |cca| for (0..costs.now1) |phase| {
+            errdefer std.debug.print("level {d} len {d} cca {} phase {d}\n", .{ level, len, cca, phase });
+            var state = qualified_state();
+            var mac: TestMac = .{ .now = 10_000, .step_costs = costs };
+            mac.spend(phase);
+            try csl_tx(&state, &mac, level, len, cca, null);
+            try expect_first_pass(&state, &mac, level);
+        };
+    };
+}
+
+/// The security levels that `TxPlan` accepts, with 0 for an unsecured frame.
+const preparations = [_]u3{ 0, 1, 2, 3, 5, 6, 7 };
+
+fn min_csl_frame_len(level: u3) u8 {
+    const bytes = 9 + 9;
+    return if (level == 0) bytes else bytes + 6 + (@as(u8, 2) << (level & 3));
+}
+
+/// Submit a frame of `len` octets with a CSL IE, timed or as soon as possible.
+fn csl_tx(state: *State, mac: *TestMac, level: u3, len: u8, cca: bool, at: ?u64) !void {
+    var frame: [Radio.max_frame_len]u8 = @splat(0x5a);
+    const addressing = [_]u8{ if (level == 0) 0x61 else 0x69, 0xaa, 9, 0x34, 0x12, 1, 0, 2, 0 };
+    const aux = [_]u8{ 0x08 | @as(u8, level), 0, 0, 0, 0, 1 };
+    const ies = [_]u8{ 4, 0x0d, 0, 0, 0, 0, 0x80, 0x3f, 7 };
+    @memcpy(frame[0..addressing.len], &addressing);
+    @memcpy(frame[addressing.len..][0..aux.len], &aux);
+    @memcpy(frame[addressing.len + (if (level == 0) 0 else aux.len) ..][0..ies.len], &ies);
+    const bytes = frame[0..len];
+    if (state.extension().security.keys.lookup(1) == null) try state.extension().security.keys.install(&step2_keys);
+    state.extension().security.csl = .{ .period = 3125, .peer = .{ .short = 1, .extended = @splat(0x11) } };
+    const plan = try keys.TxPlan.prepare(bytes, if (level == 0) .none else .assign_counter);
+    try std.testing.expect(plan.csl_offset != null);
+    var event: ?Radio.Event = null;
+    try std.testing.expectEqual(Reply.ok, state.dispatch(mac, &.{ .tx = .{ .len = try state.stage_tx(bytes), .channel = 11, .cca = cca, .max_backoffs = 0, .retries = 0, .timed = at, .security = plan } }, &event));
+}
+
+fn expect_first_pass(state: *State, mac: *TestMac, level: u3) !void {
+    try std.testing.expect(!state.extension().security_results.tx_refused);
+    try std.testing.expectEqual(1, mac.tx_commands);
+    // A second pass would prepare the frame, and its seal, again.
+    try std.testing.expectEqual(@as(@TypeOf(mac.seals), @intFromBool(level != 0)), mac.seals);
+    try std.testing.expectEqual(1, mac.preparations);
+}
+
+test "step 3 the launch tick and the CSL reference count from their own times" {
+    if (!enhanced) return error.SkipZigTest;
+    const Times = struct { offset: u64, sfd: u64 };
+    const times: [2]Times = if (is_h2)
+        .{ .{ .offset = 256, .sfd = 242 }, .{ .offset = 482, .sfd = 467 } }
+    else
+        .{ .{ .offset = 253, .sfd = 237 }, .{ .offset = 478, .sfd = 463 } };
+    const frame = [_]u8{ 0x61, 0xaa, 9, 0x34, 0x12, 1, 0, 2, 0, 4, 0x0d, 0, 0, 0, 0, 0x80, 0x3f, 7 };
+    for ([_]bool{ false, true }, times) |chained, expected| for ([_]?u64{ 20_000, null }) |at| {
+        var state = qualified_state();
+        var mac: TestMac = .{ .now = 10_000 };
+        var event: ?Radio.Event = null;
+        state.extension().security.csl = .{ .period = 3125, .peer = .{ .short = 1, .extended = @splat(0x11) } };
+        // A phase unit starts just after the PHR's end, so a reference that
+        // counts from another time gives the next phase.
+        const command = if (at) |sfd_at| sfd_at - expected.offset else mac.now + enhanced_mac.tx_preparation_lead_us;
+        state.extension().security.sample_us = command + expected.sfd + 32 + 160;
+        const len = try state.stage_tx(&frame);
+        const plan = try keys.TxPlan.prepare(&frame, .none);
+        try std.testing.expectEqual(Reply.ok, state.dispatch(&mac, &.{ .tx = .{ .len = len, .channel = 11, .cca = chained, .max_backoffs = 0, .retries = 0, .timed = at, .security = plan } }, &event));
+        if (at) |sfd_at| {
+            try std.testing.expectEqual(@as(?u64, sfd_at - expected.offset - timed_lead), mac.deadline);
+            mac.now = mac.deadline.?;
+            state.dispatch_interrupt(&mac);
+            try std.testing.expectEqual(@as(u32, timed_lead), mac.launch_delays.?[0]);
+        }
+        try std.testing.expectEqual(if (chained) Phase.C else Phase.T, state.phase);
+        const field = std.mem.indexOf(u8, state.tx_dma[0..len], &.{ 4, 0x0d }).? + 2;
+        try std.testing.expectEqual(1, std.mem.readInt(u16, state.tx_dma[field..][0..2], .little));
+    };
+}
+
+test "an untimed CSL command issued on its second pass ends the longest frame before the watchdog" {
+    if (!enhanced) return error.SkipZigTest;
+    // Stalls of the first preparation: one that misses the command, and the
+    // longest that table 7 allows for.
+    for ([_]u3{ 1, 5 }) |level| for ([_]bool{ false, true }) |chained| for ([_]u64{ 70, 250 }) |stall| {
+        errdefer std.debug.print("level {d} chained {} stall {d}\n", .{ level, chained, stall });
+        var state = qualified_state();
+        var mac: TestMac = .{ .now = 10_000, .step_costs = launch_costs.of(is_h2), .first_seal_delay = stall };
+        try csl_tx(&state, &mac, level, Radio.max_frame_len, chained, null);
+        try std.testing.expectEqual(2, mac.seals);
+        try std.testing.expectEqual(1, mac.tx_commands);
+        const watchdog = &state.timers[@backingInt(Timer.terminal)];
+        // The latest SFD measured, at a receiver's latch.
+        mac.now += enhanced_mac.timed_launch_offset_us(is_h2, chained) + 4;
+        try std.testing.expect(mac.now < watchdog.target);
+        mac.service = .{ .bits = .{ .tx_sfd = true } };
+        state.dispatch_interrupt(&mac);
+        try std.testing.expectEqual(Phase.T, state.phase);
+        mac.now += 32 + Radio.max_psdu_len * 32;
+        try std.testing.expectEqual(@as(?Role, .tx), watchdog.role);
+        try std.testing.expect(mac.now < watchdog.target);
+    };
+}
 
 test "the deadline that an untimed TX SFD arms keeps the launch reserve" {
     const len = Radio.max_frame_len;
@@ -7904,6 +9091,692 @@ test "an untimed TX counts its launch reserve from the end of the retirement bef
         try std.testing.expectEqual(mac.now, state.tx.?.launch_time);
     }
 }
+
+test "a timed TX counts its deadline from its tick without the launch reserve" {
+    if (!enhanced) return error.SkipZigTest;
+    for ([_]bool{ false, true }) |chained| {
+        var state = qualified_state();
+        var mac: TestMac = .{ .now = 10_000 };
+        const at = 20_000;
+        try std.testing.expectEqual(Reply.ok, try timed_tx(&state, &mac, at, chained));
+        mac.now = mac.deadline.?;
+        state.dispatch_interrupt(&mac);
+        const tick = at - enhanced_mac.timed_launch_offset_us(is_h2, chained);
+        const watchdog = &state.timers[@backingInt(Timer.terminal)];
+        try std.testing.expectEqual(tick + State.terminal_budget(chained, timed_frame.len), watchdog.target);
+        try std.testing.expectEqual(@as(u64, mac.launch_delays.?[1]), watchdog.target - mac.now);
+        mac.now = at;
+        mac.service = .{ .bits = .{ .tx_sfd = true } };
+        state.dispatch_interrupt(&mac);
+        const lead: u64 = if (chained) 256 else 98;
+        try std.testing.expectEqual(tick + lead + State.airtime(timed_frame.len) + 320, watchdog.target);
+    }
+}
+
+test "step 3 a skew STOP after the SFD ends the timed TX failed" {
+    if (!enhanced) return error.SkipZigTest;
+    var state = qualified_state();
+    var mac: TestMac = .{ .now = 10_000, .launch_skew_ticks = timed_skew_ticks + 1, .launch_latch = true };
+    mac.final = .{ .bits = .{ .tx_sfd = true } };
+    mac.service = .{ .bits = .{ .tx_sfd = true } };
+    const at = 20_000;
+    try std.testing.expectEqual(Reply.ok, try timed_tx(&state, &mac, at, false));
+    mac.now = at - timed_direct_offset - timed_lead;
+    mac.service = .{};
+    mac.guard = .{ .bits = .{ .tx_sfd = true } };
+    state.dispatch_interrupt(&mac);
+    try std.testing.expectEqual(@as(?Radio.TxStatus, .failed), timed_result(&state, &mac));
+}
+
+test "step 3 Close and faults end Q; a busy CCA returns the counter" {
+    if (!enhanced) return error.SkipZigTest;
+    const equal = std.testing.expectEqual;
+    const End = enum { sleep, disable, fault };
+    for ([_]End{ .sleep, .disable, .fault }) |end| {
+        var state = qualified_state();
+        var mac: TestMac = .{ .now = 10_000 };
+        var event: ?Radio.Event = null;
+        try equal(Reply.ok, try timed_tx(&state, &mac, 50_000, false));
+        try std.testing.expect(mac.deadline != null);
+        switch (end) {
+            .sleep => try equal(Reply.ok, state.dispatch(&mac, &.sleep, &event)),
+            .disable => try equal(Reply.ok, state.dispatch(&mac, &.disable, &event)),
+            .fault => {
+                mac.clock_reads_left = 0;
+                state.dispatch_interrupt(&mac);
+            },
+        }
+        errdefer std.debug.print("end {s}\n", .{@tagName(end)});
+        try std.testing.expect(state.extension().timed.queued == null);
+        try equal(@as(?u64, null), mac.deadline);
+        try equal(@as(u32, 0), mac.timed_launches);
+        try equal(@as(?Radio.TxStatus, if (end == .fault) .failed else .aborted), timed_result(&state, &mac));
+    }
+    // A busy CCA at the chained launch returns the counter.
+    var state = qualified_state();
+    try state.extension().security.keys.install(&step2_keys);
+    var mac: TestMac = .{ .now = 10_000 };
+    var event: ?Radio.Event = null;
+    var request = timed_secured_frame;
+    const len = try state.stage_tx(&request);
+    const plan = try keys.TxPlan.prepare(&request, .assign_counter);
+    try equal(Reply.ok, state.dispatch(&mac, &.{ .tx = .{ .len = len, .channel = 11, .cca = true, .max_backoffs = 4, .retries = 0, .timed = 20_000, .security = plan } }, &event));
+    mac.now = 20_000 - enhanced_mac.timed_launch_offset_us(is_h2, true) - timed_lead;
+    state.dispatch_interrupt(&mac);
+    try equal(Phase.C, state.phase);
+    try std.testing.expect(mac.launch_chained);
+    try equal(@as(u32, 10), state.extension().security.keys.lookup(1).?.next);
+    mac.service = .{ .bits = .{ .tx_abort = true }, .tx_reason = 25 };
+    state.dispatch_interrupt(&mac);
+    try equal(@as(?Radio.TxStatus, .channel_access_failure), timed_result(&state, &mac));
+    try equal(@as(u32, 9), state.extension().security.keys.lookup(1).?.next);
+    try std.testing.expect(!mac.launch_routed);
+}
+
+test "step 3 admission: Busy in Q and in TX, InvalidState in D" {
+    if (!enhanced) return error.SkipZigTest;
+    const equal = std.testing.expectEqual;
+    const busy: Reply = .{ .failure = error.Busy };
+    {
+        var state = qualified_state();
+        var mac: TestMac = .{ .now = 10_000 };
+        var event: ?Radio.Event = null;
+        try equal(Reply.ok, try timed_tx(&state, &mac, 50_000, false));
+        try equal(busy, state.dispatch(&mac, &.{ .receive = 11 }, &event));
+        try equal(busy, state.dispatch(&mac, &.cca, &event));
+        try equal(busy, state.dispatch(&mac, &.{ .scan = .{ .channel = 11, .duration = 1_000 } }, &event));
+        try equal(busy, try timed_tx(&state, &mac, 60_000, false));
+        // An untimed TX: its call reaches the reducer only after staging.
+        try equal(busy, state.dispatch(&mac, &.{ .tx = .{ .len = 7, .channel = 11, .cca = false, .max_backoffs = 0, .retries = 0 } }, &event));
+        // Q is unchanged.
+        try equal(@as(?u64, 50_000 - timed_direct_offset - timed_lead), mac.deadline);
+        // In T after the launch stage.
+        timed_far_stage(&mac, &state, 50_000);
+        try equal(Phase.T, state.phase);
+        try equal(busy, try timed_tx(&state, &mac, 90_000, false));
+    }
+    {
+        // In B: an untimed CSMA TX in backoff.
+        var state = qualified_state();
+        var mac: TestMac = .{ .now = 10_000 };
+        var event: ?Radio.Event = null;
+        const len = try state.stage_tx(&timed_frame);
+        try equal(Reply.ok, state.dispatch(&mac, &.{ .tx = .{ .len = len, .channel = 11, .cca = true, .max_backoffs = 4, .retries = 0 } }, &event));
+        try std.testing.expect(state.phase == .B or state.phase == .C);
+        try equal(busy, try timed_tx(&state, &mac, 90_000, false));
+    }
+    {
+        var state = qualified_state();
+        state.phase = .D;
+        var mac: TestMac = .{ .now = 10_000 };
+        try equal(Reply{ .failure = error.InvalidState }, try timed_tx(&state, &mac, 90_000, false));
+    }
+}
+
+test "step 3 the association pause refuses a timed transmit Busy and records receive_at" {
+    // esp-openthread.md proposal 12, parks and the association pause:
+    // a timed transmit is Busy in Entering, Paused and Resuming, as an
+    // untimed one; receive_at is recorded and opens no RX until the release.
+    const association = @import("../association_episode.zig");
+    const equal = std.testing.expectEqual;
+    for ([_]association.Phase{ .entering, .paused, .resuming }) |phase| {
+        var state = qualified_state();
+        var mac: TestMac = .{ .now = 100 };
+        var event: ?Radio.Event = null;
+        try equal(Reply.ok, state.dispatch(&mac, &.{ .receive = 15 }, &event));
+        var pause: association.State = .{};
+        pause.install();
+        pause.set(101);
+        try std.testing.expect(pause.claim(102, true, state.settings().idle and state.idle_requested));
+        try equal(Reply.ok, state.dispatch(&mac, &.sleep, &event));
+        // The adapter holds windows from the pause's Sleep to its release.
+        if (comptime enhanced) state.extension().timed.hold_windows = true;
+        pause.status.phase = phase;
+        const rx_starts = mac.rx_starts;
+        const len = try state.stage_tx(&timed_frame);
+        const timed: Call = .{ .tx = .{ .len = len, .channel = 11, .cca = false, .max_backoffs = 0, .retries = 0, .timed = if (enhanced) 50_000 else true } };
+        const refused: Reply = .{ .failure = if (enhanced) error.Busy else error.Unsupported };
+        try equal(refused, state.dispatch_association_locked(&mac, timed, &pause, true));
+        try equal(@as(u32, 0), mac.timed_launches);
+        try equal(@as(?u64, null), mac.deadline);
+        if (comptime enhanced) {
+            try equal(@as(?Queued, null), state.extension().timed.queued);
+            const window: Call = .{ .receive_at = .{ .channel = 15, .start = 200, .duration = 1_000 } };
+            try equal(Reply.ok, state.dispatch_association_locked(&mac, window, &pause, true));
+            try std.testing.expect(state.extension().timed.current != null or state.extension().timed.next != null);
+            mac.now = 200;
+            state.dispatch_interrupt(&mac);
+            try std.testing.expect(!state.window_arm());
+        }
+        try equal(rx_starts, mac.rx_starts);
+    }
+}
+
+fn timed_ack_listener(state: *State, mac: *TestMac) !void {
+    var event: ?Radio.Event = null;
+    state.generations[0] = .{ .idle = false, .filter = .{ .pan = 0x1234, .short = 1 } };
+    try std.testing.expectEqual(Reply.ok, state.dispatch(mac, &.{ .receive = 11 }, &event));
+}
+
+fn timed_rx_frame(state: *State, mac: *TestMac, frame: []const u8) void {
+    state.rx_dma[0] = @intCast(frame.len + Radio.fcs_len);
+    @memcpy(state.rx_dma[1..][0..frame.len], frame);
+    mac.service = .{ .bits = .{ .rx_end = true }, .quiescent = true, .crc_good = true, .rx_dma_finished = true };
+    state.dispatch_interrupt(mac);
+}
+
+test "step 3 an ACK past the far stage ends the timed TX missed; a v2 ACK that cannot end before it is cut" {
+    if (!enhanced) return error.SkipZigTest;
+    const equal = std.testing.expectEqual;
+    const legacy = [_]u8{ 0x61, 0x88, 7, 0x34, 0x12, 1, 0, 3, 0, 'Q' };
+    // The ACK owner A holds the far stage; it then ends after it: missed.
+    for ([_]bool{ true, false }) |late| {
+        var state = qualified_state();
+        var mac: TestMac = .{ .now = 10_000 };
+        try timed_ack_listener(&state, &mac);
+        timed_rx_frame(&state, &mac, &legacy);
+        try equal(Phase.A, state.phase);
+        const at: u64 = if (late) 10_000 + timed_direct_offset + timed_lead + 10 else 50_000;
+        try equal(Reply.ok, try timed_tx(&state, &mac, at, false));
+        try equal(@as(u32, 0), mac.timed_launches);
+        mac.service = .{ .bits = .{ .our_ack = true }, .quiescent = true };
+        mac.now += 20;
+        state.dispatch_interrupt(&mac);
+        errdefer std.debug.print("late {}\n", .{late});
+        if (late) {
+            try equal(@as(?Radio.TxStatus, .missed), timed_result(&state, &mac));
+            try equal(@as(u32, 0), mac.timed_launches);
+        } else {
+            try std.testing.expect(state.extension().timed.queued != null);
+            timed_far_stage(&mac, &state, at);
+            try equal(@as(u32, 1), mac.timed_launches);
+        }
+    }
+    // A v2 RX_DONE in Q: ACKed only if the longest ACK ends before the far stage.
+    const v2 = [_]u8{ 0x61, 0xa9, 0x34, 0x12, 1, 0, 2, 0 };
+    for ([_]bool{ true, false }) |cut| {
+        var state = qualified_state();
+        var mac: TestMac = .{ .now = 10_000 };
+        try timed_ack_listener(&state, &mac);
+        const lead: u64 = if (cut) 1_000 else 10_000;
+        try equal(Reply.ok, try timed_tx(&state, &mac, 10_000 + timed_direct_offset + timed_lead + lead, false));
+        timed_rx_frame(&state, &mac, &v2);
+        errdefer std.debug.print("cut {}\n", .{cut});
+        try equal(@as(usize, @intFromBool(!cut)), mac.ack_notifies);
+        try std.testing.expect(state.extension().timed.queued != null);
+    }
+}
+
+const window_lead = enhanced_mac.window_open_lead_us;
+
+fn window_call(state: *State, mac: *TestMac, channel: u8, start: u64, duration: u32) Reply {
+    var event: ?Radio.Event = null;
+    return state.dispatch(mac, &.{ .receive_at = .{ .channel = channel, .start = start, .duration = duration } }, &event);
+}
+
+fn window_state() State {
+    var state = qualified_state();
+    state.generations[0].idle = false;
+    return state;
+}
+
+test "step 3 a window opens at its lead, closes at its end, and hands over to its successor" {
+    if (!enhanced) return error.SkipZigTest;
+    const equal = std.testing.expectEqual;
+    var state = window_state();
+    var mac: TestMac = .{ .now = 10_000 };
+    try equal(Reply.ok, window_call(&state, &mac, 15, 20_000, 1_000));
+    try equal(@as(u32, 0), mac.rx_starts);
+    try equal(@as(?u64, 20_000 - window_lead), mac.deadline);
+    mac.now = 20_000 - window_lead;
+    state.dispatch_interrupt(&mac);
+    try equal(@as(u32, 1), mac.rx_starts);
+    try equal(@as(?u8, 15), mac.last_rx_channel);
+    try std.testing.expect(state.window_arm());
+    try equal(@as(?u64, 21_000), mac.deadline);
+    // A successor on another channel takes over when it falls due, its
+    // start less the lead, before this window's end.
+    try equal(Reply.ok, window_call(&state, &mac, 20, 21_100, 500));
+    try equal(@as(?u64, 21_100 - window_lead), mac.deadline);
+    mac.now = 21_100 - window_lead;
+    state.dispatch_interrupt(&mac);
+    try equal(@as(?u8, 20), mac.last_rx_channel);
+    try std.testing.expect(state.window_arm());
+    try equal(@as(?u64, 21_600), mac.deadline);
+    mac.now = 21_600;
+    const stops = mac.stop_count;
+    state.dispatch_interrupt(&mac);
+    try std.testing.expect(!state.window_arm());
+    try std.testing.expect(mac.stop_count > stops);
+    try equal(Phase.I, state.phase);
+    try equal(@as(?u64, null), mac.deadline);
+    // A zero duration cancels.
+    try equal(Reply.ok, window_call(&state, &mac, 15, 30_000, 1_000));
+    try equal(Reply.ok, window_call(&state, &mac, 15, 0, 0));
+    try equal(@as(?u64, null), mac.deadline);
+    try equal(Reply{ .failure = error.InvalidArgument }, window_call(&state, &mac, 27, 30_000, 1_000));
+    var disabled = qualified_state();
+    disabled.phase = .D;
+    try equal(Reply{ .failure = error.InvalidState }, window_call(&disabled, &mac, 15, 30_000, 1_000));
+}
+
+test "step 3 a successor on another channel ends the open window only if it starts within the open lead after it" {
+    if (!enhanced) return error.SkipZigTest;
+    const equal = std.testing.expectEqual;
+    const end = 21_000;
+    for ([_]u64{ window_lead - 1, window_lead + 1 }) |gap| {
+        var state = window_state();
+        var mac: TestMac = .{ .now = 10_000 };
+        try equal(Reply.ok, window_call(&state, &mac, 15, 20_000, 1_000));
+        mac.now = 20_000 - window_lead;
+        state.dispatch_interrupt(&mac);
+        try equal(Reply.ok, window_call(&state, &mac, 20, end + gap, 500));
+        const due = end + gap - window_lead;
+        try equal(@as(?u64, @min(end, due)), mac.deadline);
+        if (gap > window_lead) {
+            mac.now = end;
+            state.dispatch_interrupt(&mac);
+            try std.testing.expect(!state.window_arm());
+            try equal(Phase.I, state.phase);
+            try equal(@as(?u64, due), mac.deadline);
+        }
+        try equal(@as(?u8, 15), mac.last_rx_channel);
+        mac.now = due;
+        state.dispatch_interrupt(&mac);
+        try equal(@as(?u8, 20), mac.last_rx_channel);
+        try std.testing.expect(state.window_arm());
+        try equal(@as(?u64, end + gap + 500), mac.deadline);
+    }
+}
+
+test "step 3 a window yields to TX and a receive request and resumes after them" {
+    if (!enhanced) return error.SkipZigTest;
+    const equal = std.testing.expectEqual;
+    var state = window_state();
+    var mac: TestMac = .{ .now = 10_000 };
+    var event: ?Radio.Event = null;
+    try equal(Reply.ok, window_call(&state, &mac, 15, 10_000 + window_lead, 5_000));
+    try std.testing.expect(state.window_arm());
+    // An untimed TX takes the radio.
+    const len = try state.stage_tx(&timed_frame);
+    try equal(Reply.ok, state.dispatch(&mac, &.{ .tx = .{ .len = len, .channel = 11, .cca = false, .max_backoffs = 0, .retries = 0 } }, &event));
+    try std.testing.expect(!state.window_arm());
+    mac.service = .{ .bits = .{ .tx_end = true } };
+    state.dispatch_interrupt(&mac);
+    try equal(@as(?Radio.TxStatus, .sent), timed_result(&state, &mac));
+    try std.testing.expect(state.window_arm());
+    try equal(@as(?u8, 15), mac.last_rx_channel);
+    // A receive request wins; the window resumes when it ends.
+    try equal(Reply.ok, state.dispatch(&mac, &.{ .receive = 12 }, &event));
+    try std.testing.expect(!state.window_arm());
+    try equal(@as(?u8, 12), mac.last_rx_channel);
+    mac.now = 10_000 + window_lead + 100;
+    try equal(Reply.ok, state.dispatch(&mac, &.sleep, &event));
+    // Sleep ended the open window.
+    try std.testing.expect(!state.window_arm());
+    try equal(@as(?u64, null), mac.deadline);
+}
+
+test "step 3 an explicit idle RX request over a window arm keeps the radio listening after the window" {
+    if (!enhanced) return error.SkipZigTest;
+    const equal = std.testing.expectEqual;
+    const Held = enum { nothing, frame, ack, queued };
+    for ([_]bool{ false, true }) |slept| for (std.enums.values(Held)) |held| {
+        errdefer std.debug.print("{s}, slept {}\n", .{ @tagName(held), slept });
+        var state = qualified_state();
+        state.generations[0].filter = .{ .pan = 0x1234, .short = 1 };
+        var mac: TestMac = .{ .now = 10_000 };
+        var event: ?Radio.Event = null;
+        if (slept) {
+            try equal(Reply.ok, state.dispatch(&mac, &.{ .receive = 11 }, &event));
+            try equal(Reply.ok, state.dispatch(&mac, &.sleep, &event));
+        }
+        try equal(Reply.ok, window_call(&state, &mac, 15, 10_000 + window_lead, 5_000));
+        switch (held) {
+            .nothing => {},
+            .frame => {
+                mac.service = .{ .bits = .{ .rx_sfd = true }, .rx_owned = true };
+                state.dispatch_interrupt(&mac);
+            },
+            .ack => {
+                timed_rx_frame(&state, &mac, &.{ 0x61, 0x88, 7, 0x34, 0x12, 1, 0, 3, 0, 'Q' });
+                try equal(Phase.A, state.phase);
+            },
+            .queued => try equal(Reply.ok, try timed_tx(&state, &mac, 50_000, false)),
+        }
+        try std.testing.expect(state.data != null and state.data.?.origin == .window);
+        try std.testing.expect(state.settings().idle and !state.idle_requested);
+        try equal(Reply.ok, state.dispatch(&mac, &.{ .setting = .{ .idle = true } }, &event));
+        try std.testing.expect(state.idle_requested);
+        // A repeated request finds idle RX requested: no new arm or generation.
+        const arm = state.arm;
+        const generation = state.settings_index;
+        try equal(Reply.ok, state.dispatch(&mac, &.{ .setting = .{ .idle = true } }, &event));
+        try equal(arm, state.arm);
+        try equal(generation, state.settings_index);
+        switch (held) {
+            .nothing, .queued => {},
+            .frame => timed_rx_frame(&state, &mac, &.{ 1, 8, 7, 0x34, 0x12, 1, 0 }),
+            .ack => {
+                mac.service = .{ .bits = .{ .our_ack = true }, .quiescent = true };
+                state.dispatch_interrupt(&mac);
+            },
+        }
+        mac.service = .{};
+        mac.now = 10_000 + window_lead + 5_000;
+        state.dispatch_interrupt(&mac);
+        try equal(Phase.R, state.phase);
+        try std.testing.expect(!state.window_arm());
+        try equal(@as(?u8, 11), mac.last_rx_channel);
+        try equal(held == .queued, state.extension().timed.queued != null);
+    };
+}
+
+test "step 3 Sleep keeps a window not yet open; Disable cancels both" {
+    if (!enhanced) return error.SkipZigTest;
+    const equal = std.testing.expectEqual;
+    for ([_]bool{ true, false }) |sleep| {
+        var state = window_state();
+        var mac: TestMac = .{ .now = 10_000 };
+        var event: ?Radio.Event = null;
+        try equal(Reply.ok, window_call(&state, &mac, 15, 10_000 + window_lead, 1_000));
+        try equal(Reply.ok, window_call(&state, &mac, 16, 20_000, 1_000));
+        try equal(Reply.ok, state.dispatch(&mac, if (sleep) &.sleep else &.disable, &event));
+        errdefer std.debug.print("sleep {}\n", .{sleep});
+        if (sleep) {
+            // The first window is due and not started: it opens again.
+            try std.testing.expect(state.window_arm());
+            try equal(@as(?u8, 15), mac.last_rx_channel);
+            const end = 10_000 + window_lead + 1_000;
+            try equal(@as(?u64, end), mac.deadline);
+            mac.now = end;
+            state.dispatch_interrupt(&mac);
+            try std.testing.expect(!state.window_arm());
+            try equal(@as(?u64, 20_000 - window_lead), mac.deadline);
+            mac.now = 20_000 - window_lead;
+            state.dispatch_interrupt(&mac);
+            try equal(@as(?u8, 16), mac.last_rx_channel);
+            try std.testing.expect(state.window_arm());
+        } else {
+            try equal(@as(?u64, null), mac.deadline);
+            try equal(Reply.ok, state.dispatch(&mac, &.{ .enable = true }, &event));
+            try equal(@as(u32, 0), mac.rx_starts - 1);
+            try std.testing.expect(!state.window_arm());
+        }
+    }
+}
+
+test "step 3 in Q only the window open at admission listens, until the launch stage" {
+    if (!enhanced) return error.SkipZigTest;
+    const equal = std.testing.expectEqual;
+    var state = window_state();
+    var mac: TestMac = .{ .now = 10_000 };
+    try equal(Reply.ok, window_call(&state, &mac, 15, 10_000 + window_lead, 1_000));
+    try std.testing.expect(state.window_arm());
+    const at = 30_000;
+    try equal(Reply.ok, try timed_tx(&state, &mac, at, false));
+    try std.testing.expect(state.window_arm());
+    // A successor due while Q is set stays closed, also after the kept window's end.
+    try equal(Reply.ok, window_call(&state, &mac, 16, 10_900, 30_000));
+    try equal(@as(?u64, 10_000 + window_lead + 1_000), mac.deadline);
+    mac.now = 10_000 + window_lead + 1_000;
+    state.dispatch_interrupt(&mac);
+    try std.testing.expect(!state.window_arm());
+    try equal(Phase.I, state.phase);
+    try equal(@as(?u64, at - timed_direct_offset - timed_lead), mac.deadline);
+    // The launch stage, then the TX's terminal: the due successor opens.
+    timed_far_stage(&mac, &state, at);
+    try equal(Phase.T, state.phase);
+    mac.service = .{ .bits = .{ .tx_end = true } };
+    state.dispatch_interrupt(&mac);
+    try equal(@as(?Radio.TxStatus, .sent), timed_result(&state, &mac));
+    try std.testing.expect(state.window_arm());
+    try equal(@as(?u8, 16), mac.last_rx_channel);
+    // A window open at the launch stage is retired by it and stays due after.
+    var state2 = window_state();
+    var mac2: TestMac = .{ .now = 10_000 };
+    try equal(Reply.ok, window_call(&state2, &mac2, 15, 10_000 + window_lead, 50_000));
+    try equal(Reply.ok, try timed_tx(&state2, &mac2, at, false));
+    timed_far_stage(&mac2, &state2, at);
+    try equal(Phase.T, state2.phase);
+    try std.testing.expect(!state2.window_arm());
+    mac2.service = .{ .bits = .{ .tx_end = true } };
+    state2.dispatch_interrupt(&mac2);
+    try std.testing.expect(state2.window_arm());
+    try equal(@as(?u8, 15), mac2.last_rx_channel);
+}
+
+test "step 3 ActionBatch passes the route disable and comparator retirements after a clock fault" {
+    if (!enhanced) return error.SkipZigTest;
+    const config: TxLaunch = .{ .chained = false, .channel = 11, .power = 0, .threshold = -75, .cca_mode = .energy, .ack_wait_us = 0 };
+    const actions = [_]Action{
+        .{ .timed = .{ .launch = .{ .config = config, .tick = 1, .terminal_us = 1, .generation = 1 } } },
+        .{ .timed = .launch_disarm },
+        .{ .timed = .{ .deadline_arm = 5 } },
+        .{ .timed = .deadline_clear },
+        .{ .timed = .deadline_disarm },
+    };
+    var batch: ActionBatch = .{ .remaining = &actions };
+    var kept: [actions.len]std.meta.Tag(TimedAction) = undefined;
+    var count: usize = 0;
+    while (batch.next(true, true)) |action| : (count += 1) kept[count] = std.meta.activeTag(action.timed);
+    try std.testing.expectEqualSlices(std.meta.Tag(TimedAction), &.{ .launch_disarm, .deadline_clear, .deadline_disarm }, kept[0..count]);
+}
+
+test "step 3 Close in T ends the timed TX aborted with the counter spent" {
+    if (!enhanced) return error.SkipZigTest;
+    var state = qualified_state();
+    try state.extension().security.keys.install(&step2_keys);
+    var mac: TestMac = .{ .now = 10_000 };
+    var event: ?Radio.Event = null;
+    try std.testing.expectEqual(Reply.ok, try timed_secured_tx(&state, &mac, 20_000));
+    timed_far_stage(&mac, &state, 20_000);
+    try std.testing.expectEqual(Phase.T, state.phase);
+    const disarms = mac.launch_disarms;
+    try std.testing.expectEqual(Reply.ok, state.dispatch(&mac, &.sleep, &event));
+    try std.testing.expect(mac.launch_disarms > disarms);
+    try std.testing.expect(!mac.launch_routed);
+    try std.testing.expectEqual(@as(?Radio.TxStatus, .aborted), timed_result(&state, &mac));
+    try std.testing.expectEqual(@as(u32, 10), state.extension().security.keys.lookup(1).?.next);
+}
+
+test "step 3 a refused seal and a coex break of a timed TX after Sleep restore the idle RX policy" {
+    if (!enhanced) return error.SkipZigTest;
+    const equal = std.testing.expectEqual;
+    for ([_]enum { refused_seal, coex_break }{ .refused_seal, .coex_break }) |end| {
+        if (end == .coex_break and !parking_enabled) continue;
+        errdefer std.debug.print("{s}\n", .{@tagName(end)});
+        var state = qualified_state();
+        try state.extension().security.keys.install(&step2_keys);
+        var mac: TestMac = .{ .now = 10_000 };
+        var event: ?Radio.Event = null;
+        try equal(Reply.ok, state.dispatch(&mac, &.{ .receive = 20 }, &event));
+        try equal(Reply.ok, state.dispatch(&mac, &.sleep, &event));
+        const at = 20_000;
+        try equal(Reply.ok, try timed_secured_tx(&state, &mac, at));
+        try equal(Phase.I, state.phase);
+        // The keys go while the TX is queued, so its launch refuses the seal.
+        if (end == .refused_seal) state.extension().security.keys = .{};
+        timed_far_stage(&mac, &state, at);
+        if (end == .coex_break) {
+            try equal(Phase.T, state.phase);
+            mac.service = .{ .bits = .{ .tx_abort = true }, .tx_reason = 18 };
+            mac.final = mac.service;
+            state.dispatch_interrupt(&mac);
+        }
+        try equal(@as(?Radio.TxStatus, .failed), timed_result(&state, &mac));
+        try equal(Phase.R, state.phase);
+        try equal(20, state.data.?.channel);
+    }
+}
+
+test "step 3 a park that ends the ACK in front of a late timed TX ends that TX missed" {
+    if (!enhanced or !parking_enabled) return error.SkipZigTest;
+    const equal = std.testing.expectEqual;
+    const window = window_lead + 200_000;
+    for ([_]bool{ false, true }) |refused| {
+        errdefer std.debug.print("refused {}\n", .{refused});
+        var state = qualified_state();
+        state.generations[0].filter = .{ .pan = 0x1234, .short = 1 };
+        var mac: TestMac = .{ .now = 10_000 };
+        // A window holds the radio in A while idle RX is not requested.
+        try equal(Reply.ok, window_call(&state, &mac, 15, 10_000 + window_lead, window));
+        timed_rx_frame(&state, &mac, &.{ 0x61, 0x88, 7, 0x34, 0x12, 1, 0, 3, 0, 'Q' });
+        try equal(Phase.A, state.phase);
+        mac.service = .{};
+        // The queued TX holds this successor back, although it falls due first.
+        const successor = 60_000;
+        try equal(Reply.ok, window_call(&state, &mac, 20, successor, window));
+        try equal(Reply.ok, try timed_tx(&state, &mac, 10_000 + timed_direct_offset + timed_lead - 1, false));
+        try std.testing.expect(state.extension().timed.far_blocked);
+        mac.service = .{ .bits = .{ .our_ack = true }, .quiescent = true };
+        if (refused) {
+            mac.park_refusals = 5;
+            try std.testing.expectError(error.Busy, state.park(&mac, mac.now + 10_000));
+        } else {
+            _ = try state.park(&mac, mac.now + 10_000);
+            mac.service = .{};
+            try state.resume_park(&mac);
+        }
+        mac.service = .{};
+        // The TX has ended, so the successor is no longer held back.
+        try equal(@as(?u64, successor - window_lead), mac.deadline);
+        try equal(@as(?Radio.TxStatus, .missed), timed_result(&state, &mac));
+        try equal(@as(u32, 0), mac.timed_launches);
+        try equal(Phase.R, state.phase);
+        try std.testing.expect(!state.window_arm());
+    }
+}
+
+test "step 3 a park keeps Q and ends a timed T missed" {
+    if (!enhanced or !parking_enabled) return error.SkipZigTest;
+    const equal = std.testing.expectEqual;
+    // Q at entry: kept; a far stage that fell due in the park runs after restore.
+    for ([_]bool{ false, true }) |late| {
+        var state = qualified_state();
+        var mac: TestMac = .{ .now = 10_000 };
+        const at = 20_000;
+        try equal(Reply.ok, try timed_tx(&state, &mac, at, false));
+        _ = try state.park(&mac, mac.now + 10_000);
+        try std.testing.expect(state.extension().timed.queued != null);
+        // No far stage runs in the park.
+        mac.now = at - timed_direct_offset - @as(u64, if (late) timed_margin - 1 else timed_lead);
+        state.dispatch_interrupt(&mac);
+        try equal(@as(u32, 0), mac.timed_launches);
+        try state.resume_park(&mac);
+        state.dispatch_interrupt(&mac);
+        errdefer std.debug.print("late {}\n", .{late});
+        try equal(@as(u32, 1), mac.timed_launches);
+        if (late) {
+            try equal(@as(?Radio.TxStatus, .missed), timed_result(&state, &mac));
+        } else try equal(Phase.T, state.phase);
+    }
+    // A timed T at the park, before any SFD: missed.
+    var state = qualified_state();
+    var mac: TestMac = .{ .now = 10_000 };
+    try equal(Reply.ok, try timed_tx(&state, &mac, 20_000, false));
+    timed_far_stage(&mac, &state, 20_000);
+    try equal(Phase.T, state.phase);
+    _ = try state.park(&mac, mac.now + 10_000);
+    try std.testing.expect(!mac.launch_routed);
+    try equal(@as(?Radio.TxStatus, .missed), timed_result(&state, &mac));
+}
+
+test "step 3 receive_at in a park arms the comparator with its interrupt off until restore" {
+    if (!enhanced or !parking_enabled) return error.SkipZigTest;
+    const expect = std.testing.expect;
+    // The park isolates an armed comparator, or finds none armed.
+    for ([_]bool{ true, false }) |armed_before| {
+        var state = window_state();
+        var mac: TestMac = .{ .now = 10_000 };
+        errdefer std.debug.print("armed before {}\n", .{armed_before});
+        if (armed_before) {
+            try std.testing.expectEqual(Reply.ok, window_call(&state, &mac, 15, 20_000, 1_000));
+            try expect(mac.deadline != null and mac.deadline_interrupt);
+        }
+        _ = try state.park(&mac, mac.now + 10_000);
+        try expect(!mac.deadline_interrupt);
+        const arms = mac.deadline_arms;
+        try std.testing.expectEqual(Reply.ok, window_call(&state, &mac, 15, 30_000, 1_000));
+        try expect(mac.deadline_arms == arms + 1 and mac.deadline != null);
+        // The isolation proof the shared reset and the restore read still holds.
+        try expect(!mac.deadline_interrupt and mac.isolation_verified() and mac.park_retired());
+        try state.resume_park(&mac);
+        try expect(mac.deadline != null and mac.deadline_interrupt);
+    }
+}
+
+test "step 3 a refused park leaves the arm of an ended window to the radio deadline" {
+    if (!enhanced or !parking_enabled) return error.SkipZigTest;
+    const equal = std.testing.expectEqual;
+    var state = window_state();
+    var mac: TestMac = .{ .now = 10_000 };
+    const end = 10_000 + window_lead + 1_000;
+    try equal(Reply.ok, window_call(&state, &mac, 15, 10_000 + window_lead, 1_000));
+    mac.now = end - 50;
+    mac.service = .{ .bits = .{ .rx_sfd = true } };
+    state.dispatch_interrupt(&mac);
+    mac.now = end;
+    state.dispatch_interrupt(&mac);
+    try std.testing.expect(state.window_arm() and mac.deadline == null);
+    // The park settles the rejected frame, and is then refused.
+    mac.service = .{ .bits = .{ .rx_abort = true }, .rx_reason = 6 };
+    mac.park_refusals = 5;
+    try std.testing.expectError(error.Busy, state.park(&mac, end + 10_000));
+    try std.testing.expect(state.window_arm() and mac.deadline != null and mac.deadline_interrupt);
+    state.dispatch_interrupt(&mac);
+    try std.testing.expect(!state.window_arm());
+    try equal(Phase.I, state.phase);
+    try equal(@as(?u64, null), mac.deadline);
+}
+
+test "step 3 a timed diagnostic echo TX is Unsupported in every image" {
+    try std.testing.expectEqual(@as(?Radio.Error, error.Unsupported), echo_refusal(true));
+    // An untimed echo TX goes on to the checks `transmit` makes.
+    try std.testing.expectEqual(@as(?Radio.Error, null), echo_refusal(false));
+}
+
+test "step 3 entropy in Q is admitted only if it ends before the far stage" {
+    if (!enhanced or !entropy_enabled) return error.SkipZigTest;
+    const equal = std.testing.expectEqual;
+    for ([_]bool{ true, false }) |fits| {
+        var state = qualified_state();
+        var mac: TestMac = .{ .now = 10_000 };
+        var event: ?Radio.Event = null;
+        try equal(Reply.ok, try timed_tx(&state, &mac, if (fits) 50_000 else 12_000, false));
+        const reply = state.dispatch(&mac, &.{ .scan = .{ .channel = 11, .duration = 1, .entropy = true } }, &event);
+        errdefer std.debug.print("fits {}\n", .{fits});
+        try equal(if (fits) Reply.ok else Reply{ .failure = error.Busy }, reply);
+    }
+}
+
+test "step 3 a clock fault at admission refuses timed TX, receive_at and entropy in Q" {
+    if (!enhanced) return error.SkipZigTest;
+    const equal = std.testing.expectEqual;
+    const aborted: Reply = .{ .failure = error.Aborted };
+    {
+        var state = qualified_state();
+        var mac: TestMac = .{ .now = 10_000, .clock_reads_left = 0 };
+        try equal(aborted, try timed_tx(&state, &mac, 50_000, false));
+        try std.testing.expect(state.extension().timed.queued == null);
+        try equal(@as(?u64, null), mac.deadline);
+    }
+    {
+        var state = window_state();
+        var mac: TestMac = .{ .now = 10_000, .clock_reads_left = 0 };
+        try equal(aborted, window_call(&state, &mac, 11, 20_000, 1_000));
+        try equal(@as(?u64, null), mac.deadline);
+    }
+    if (entropy_enabled) {
+        var state = qualified_state();
+        var mac: TestMac = .{ .now = 10_000 };
+        var event: ?Radio.Event = null;
+        try equal(Reply.ok, try timed_tx(&state, &mac, 50_000, false));
+        mac.clock_reads_left = 0;
+        try equal(aborted, state.dispatch(&mac, &.{ .scan = .{ .channel = 11, .duration = 1, .entropy = true } }, &event));
+    }
+}
+
 /// The TX start and result the next polls deliver, and whether a fault came first.
 const TxOutcome = struct { fault: bool = false, started: ?Radio.TxStarted = null, done: ?Radio.TxDone = null };
 
@@ -7921,6 +9794,80 @@ fn tx_outcome(state: *State, mac: *TestMac) TxOutcome {
         event = null;
     }
     return outcome;
+}
+
+test "a Q result's timestamp is null on the fault path and zero otherwise" {
+    if (!enhanced) return error.SkipZigTest;
+    const equal = std.testing.expectEqual;
+    // Q ended without a fault: no attempt, zero.
+    for ([_]Call{ .sleep, .disable }) |call| {
+        var state = qualified_state();
+        var mac: TestMac = .{ .now = 10_000 };
+        var event: ?Radio.Event = null;
+        try equal(Reply.ok, try timed_tx(&state, &mac, 50_000, false));
+        try equal(Reply.ok, state.dispatch(&mac, &call, &event));
+        const outcome = tx_outcome(&state, &mac);
+        try equal(Radio.TxStatus.aborted, outcome.done.?.status);
+        try equal(@as(?u64, 0), outcome.done.?.timestamp_us);
+    }
+    // Q ended by a fault that is not a clock fault: null.
+    {
+        var state = qualified_state();
+        var mac: TestMac = .{ .now = 10_000, .isolated = false };
+        var event: ?Radio.Event = null;
+        try equal(Reply.ok, try timed_tx(&state, &mac, 50_000, false));
+        try equal(Reply{ .failure = error.HardwareFault }, state.dispatch(&mac, &.disable, &event));
+        const outcome = tx_outcome(&state, &mac);
+        try std.testing.expect(outcome.fault);
+        try equal(@as(?u64, null), outcome.done.?.timestamp_us);
+    }
+    if (entropy_enabled) {
+        var state = qualified_state();
+        var mac: TestMac = .{ .now = 10_000 };
+        var event: ?Radio.Event = null;
+        try equal(Reply.ok, try timed_tx(&state, &mac, 50_000, false));
+        try equal(Reply.ok, state.dispatch(&mac, &.{ .scan = .{ .channel = 11, .duration = 1, .entropy = true } }, &event));
+        mac.service = .{ .bits = .{ .rx_abort = true }, .rx_reason = 1 };
+        state.dispatch_interrupt(&mac);
+        const outcome = tx_outcome(&state, &mac);
+        try std.testing.expect(outcome.fault);
+        try equal(Radio.TxStatus.failed, outcome.done.?.status);
+        try equal(@as(?u64, null), outcome.done.?.timestamp_us);
+    }
+    // A timed T that missed before any SFD: zero.
+    {
+        var state = qualified_state();
+        var mac: TestMac = .{ .now = 10_000 };
+        try equal(Reply.ok, try timed_tx(&state, &mac, 5_000, false));
+        const outcome = tx_outcome(&state, &mac);
+        try equal(Radio.TxStatus.missed, outcome.done.?.status);
+        try equal(@as(?u64, 0), outcome.done.?.timestamp_us);
+    }
+}
+
+test "a security abort after an on-air attempt without a serviced SFD reports the end-based estimate" {
+    if (!enhanced) return error.SkipZigTest;
+    const equal = std.testing.expectEqual;
+    for ([_]Evidence{
+        .{ .bits = .{ .tx_abort = true, .tx_end = true }, .tx_reason = 19, .tx_security_reason = 4 },
+        .{ .bits = .{ .tx_abort = true }, .tx_reason = 19, .tx_security_reason = 4, .tx_on_air = true },
+    }) |abort_evidence| {
+        var state = qualified_state();
+        try state.extension().security.keys.install(&step2_keys);
+        var mac: TestMac = .{ .now = 10_000 };
+        try equal(Reply.ok, try timed_secured_tx(&state, &mac, 20_000));
+        timed_far_stage(&mac, &state, 20_000);
+        try equal(Phase.T, state.phase);
+        mac.now = 21_000;
+        mac.service = abort_evidence;
+        state.dispatch_interrupt(&mac);
+        const outcome = tx_outcome(&state, &mac);
+        const estimate: u64 = 21_000 - (1 + timed_secured_frame.len + Radio.fcs_len) * 32;
+        try std.testing.expect(!outcome.fault);
+        try equal(Radio.TxStatus.failed, outcome.done.?.status);
+        try equal(@as(?u64, estimate), outcome.started.?.timestamp_us);
+        try equal(@as(?u64, estimate), outcome.done.?.timestamp_us);
+    }
 }
 
 /// A coex break of the TX on air, whose SFD was not serviced.
@@ -7948,5 +9895,13 @@ test "a coex break after an on-air attempt without a serviced SFD reports the en
     var event: ?Radio.Event = null;
     const len = try state.stage_tx(&timed_frame);
     try std.testing.expectEqual(Reply.ok, state.dispatch(&mac, &.{ .tx = .{ .len = len, .channel = 11, .cca = false, .max_backoffs = 0, .retries = 0 } }, &event));
+    try expect_break_estimate(&state, &mac);
+}
+
+test "a coex break of a timed TX on air without a serviced SFD reports the end-based estimate" {
+    if (!parking_enabled or !enhanced) return error.SkipZigTest;
+    var state = qualified_state();
+    var mac: TestMac = .{ .now = 10_000 };
+    try std.testing.expectEqual(Reply.ok, try timed_tx(&state, &mac, 10_000 + timed_direct_offset + timed_margin, false));
     try expect_break_estimate(&state, &mac);
 }

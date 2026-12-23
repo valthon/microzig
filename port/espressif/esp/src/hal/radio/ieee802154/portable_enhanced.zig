@@ -299,6 +299,158 @@ pub fn launch_tx(
     return false;
 }
 
+/// The launch stage's preparation for a timed TX (esp-openthread.md
+/// proposal 6): counter, CSL IE and security as for a launch command, with
+/// the CSL phase from the launch tick, and no command. The timed-launch
+/// call that follows starts the MAC through TIMER0.
+pub fn prepare_timed_tx(
+    state: *keys.State,
+    executor: anytype,
+    attempt: *Tx,
+    plan: *const keys.TxPlan,
+    dma: *align(4) [128]u8,
+    staged: []align(4) u8,
+    extended: [8]u8,
+    chained: bool,
+    tick: u64,
+) linksection(".iram1.esp154") bool {
+    attempt.sealed = false;
+    const key = launch_key(state, plan, staged[1 .. staged.len - Radio.fcs_len]) catch return false;
+    var counter = plan.resend_counter orelse attempt.counter;
+    executor.clear_security();
+    if (!executor.security_disabled()) return false;
+    if (!prepare_pass(state, executor, attempt, plan, key, &counter, dma, staged, extended, chained, tick)) return false;
+    attempt.sealed = key != null;
+    return true;
+}
+
+/// Timed TX start skew S (esp-openthread.md table 5): the skew check stops a
+/// launch whose `now2` read, in the clock's 1/16 µs ticks, comes later than
+/// this after the whole microsecond of `now1`. The TIMER0 start write lies
+/// before `now2`, so S also bounds the overflow against the launch tick. An
+/// undisturbed launch is charged for its own clock reads and timer writes.
+pub const timed_launch_skew_us = 9;
+/// The radio interface's `tx_at_lateness_us`: S, plus the count that TIMER0's
+/// run is uncertain by (ieee802154-enhanced.md decision 6). Null without the
+/// enhanced option.
+pub const tx_at_lateness_us: ?u16 = if (enabled) timed_launch_skew_us + 1 else null;
+/// Launch margin M: a launch tick less than this after `now1` is refused. It
+/// covers the time from TIMER0's start write to the skew path's stop write.
+pub const timed_launch_margin_us = 8;
+/// The far stage's service up to `now1`, without the frame's preparation.
+pub const timed_stage_work_us = 180;
+/// Far stage to launch tick: masked service latency, stage work, frame
+/// preparation and M (esp-openthread.md table 5).
+pub const timed_stage_lead_us = irq_entry_allowance_us + timed_stage_work_us + tx_preparation_lead_us + timed_launch_margin_us;
+/// Vendor `IEEE802154_RX_RAMPUP_TIME_US` (ESP-IDF v6.1.1 esp_ieee802154_dev.h); GAP-ramp.
+pub const rx_ramp_us = 146;
+/// Window service guard: masked service latency and the steps from the
+/// interrupt's entry to a window's RX_START.
+pub const window_service_guard_us = 164;
+/// The radio deadline for a window's start comes this long before it.
+pub const window_open_lead_us = rx_ramp_us + window_service_guard_us;
+comptime {
+    // A successor on another channel ends the open window this early.
+    if (window_open_lead_us > Radio.receive_at_handover_us) @compileError("the window open lead is longer than the handover that receive_at allows");
+}
+/// From a window's end to the close's sample of the MAC: an SFD latched by
+/// then is still received (esp-openthread.md proposal 7).
+pub const window_close_latency_us = 128;
+/// The longest `tx_at_us` ahead of now that `transmit` accepts.
+pub const timed_tx_horizon_us: u64 = 1 << 31;
+
+/// Launch tick to the end of the SFD where a receiver of the same chip stamps
+/// it (esp-openthread.md table 5, "Launch offset"). The H2 value for direct TX
+/// is derived from the CCA→TX one.
+const c6_launch_offset: Leads = .{ .direct = 253, .chained = 478 };
+const h2_launch_offset: Leads = .{ .direct = 256, .chained = 482 };
+
+pub fn timed_launch_offset_us(comptime h2: bool, chained: bool) u32 {
+    return (if (h2) h2_launch_offset else c6_launch_offset).of(chained);
+}
+
+/// The timed-launch measurement: the image root declares
+/// `esp_ieee802154_launch_probe`. Only such an image records step times, and
+/// only it can raise the skew limit or lengthen the stage lead.
+pub const launch_probe = !is_test and enabled and @hasDecl(@import("root"), "esp_ieee802154_launch_probe") and @import("root").esp_ieee802154_launch_probe;
+
+/// Points of the launch stage in the order it passes them.
+pub const LaunchMark = enum {
+    /// The radio interrupt handler's entry.
+    entry,
+    /// The far stage is due, after the interrupt's ordinary service.
+    service,
+    /// The I, R or Rw owner is retired.
+    retired,
+    /// The MAC is configured as for a launch command.
+    configured,
+    /// The frame is prepared.
+    prepared,
+    /// The ETM route is enabled.
+    routed,
+    /// `now1` is read.
+    now1,
+    /// The TIMER1 threshold and start are written.
+    timer1,
+    /// The TIMER0 threshold and start are written.
+    timer0,
+    /// `now2` is read.
+    now2,
+};
+
+pub inline fn mark_launch(executor: anytype, comptime point: LaunchMark) void {
+    if (@hasDecl(@TypeOf(executor.*), "mark_launch")) executor.mark_launch(point);
+}
+
+pub const TimedLaunch = enum {
+    /// TIMER0 runs toward the tick with the route enabled.
+    armed,
+    /// Less than M ahead of `now1`: nothing started, the route is off.
+    refused,
+    /// A clock fault on `now1`: nothing started, the route is off.
+    refused_fault,
+    /// The skew check found the overflow latch clear: stopped before the ramp.
+    skew_clear,
+    /// The skew check found the latch set and issued STOP in the ramp.
+    skew_stopped,
+    /// A clock fault on `now2`: TIMER0 stopped, the route off, the latch unread.
+    skew_fault,
+};
+
+/// The timed-launch call (esp-openthread.md proposal 6, steps 1-5), under
+/// the executor mask. `terminal_us` is the TIMER1 terminal budget after the
+/// tick. Neither timer goes through `arm_timer`: both thresholds come from
+/// the one `now1` read.
+pub fn timed_launch(executor: anytype, chained: bool, tick: u64, terminal_us: u32, generation: u32) linksection(".iram1.esp154") TimedLaunch {
+    executor.launch_route(true, chained);
+    mark_launch(executor, .routed);
+    const now1 = executor.clock();
+    mark_launch(executor, .now1);
+    if (executor.clock_fault) {
+        executor.launch_route(false, chained);
+        return .refused_fault;
+    }
+    const ahead: i64 = @bitCast(tick -% now1);
+    if (ahead < timed_launch_margin_us) {
+        executor.launch_route(false, chained);
+        return .refused;
+    }
+    const delay: u32 = @intCast(ahead);
+    executor.launch_timers(delay, delay + terminal_us, generation);
+    const now2 = executor.clock();
+    mark_launch(executor, .now2);
+    if (executor.clock_fault) {
+        _ = executor.launch_halt(false);
+        return .skew_fault;
+    }
+    // The limit is one in the clock's ticks: whole microseconds would let the
+    // last one run on for almost another.
+    const span = now2 -% now1;
+    const limit = if (@hasDecl(@TypeOf(executor.*), "launch_skew_limit_us")) executor.launch_skew_limit_us() else timed_launch_skew_us;
+    if (span < limit or (span == limit and executor.clock_phase() == 0)) return .armed;
+    return if (executor.launch_halt(true)) .skew_stopped else .skew_clear;
+}
+
 const ScriptedClock = struct {
     start: u64,
     reads_per_us: u64 = 1,
@@ -344,6 +496,12 @@ test "a timed TX command wait is bounded by time, not by how fast the clock read
     try std.testing.expectEqual(TxCommand.fault, await_tx_command(&faulted, target));
     var behind: ScriptedClock = .{ .start = target - lead - 1 };
     try std.testing.expectEqual(TxCommand.fault, await_tx_command(&behind, target));
+}
+
+test "tx_at_lateness_us is the start skew plus one with the enhanced option and absent without it" {
+    if (enabled) {
+        try std.testing.expectEqual(@as(?u16, timed_launch_skew_us + 1), tx_at_lateness_us);
+    } else try std.testing.expectEqual(@as(?u16, null), tx_at_lateness_us);
 }
 
 test "staging copies a frame of any length and finds one changed octet" {

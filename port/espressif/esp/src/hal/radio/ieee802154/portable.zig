@@ -180,6 +180,11 @@ pub const Radio = struct {
                 @compileError("portable IEEE 802.15.4 wake collides with the H2 PHY scheduler");
             if (!variant.is_h2 and rtos.enable and (rtos.interrupt == mac.slot or rtos.cpu_interrupt == option.wake))
                 @compileError("portable IEEE 802.15.4 IRQ resources collide with RTOS");
+            // esp-openthread.md proposal 8: the radio deadline's alarm.
+            if (core.enhanced and (mac.deadline_alarm == rtos.systimer_alarm or
+                (variant.is_h2 and mac.deadline_alarm == .alarm0) or
+                (@import("../radios.zig").association_pause_selected and mac.deadline_alarm == .alarm1)))
+                @compileError("portable IEEE 802.15.4 radio deadline alarm collides");
             if (variant.pair) {
                 const common_slot = microzig.options.hal.radio.interrupt;
                 const ble = microzig.options.hal.radio.radios.ble;
@@ -908,6 +913,8 @@ pub const Radio = struct {
     }
 
     pub fn pause_sleep_locked(self: *Radio) void {
+        // Windows open no RX while the pause holds (esp-openthread.md proposal 12).
+        if (comptime core.enhanced) self.state.extension().timed.hold_windows = true;
         as_void(self.settle_locked(.sleep)) catch {
             if (!pause.cleanup_owned_locked(self)) @import("../fatal.zig").panic("association pause Sleep failed");
         };
@@ -924,7 +931,13 @@ pub const Radio = struct {
         };
         if (idle) as_void(self.settle_locked(.{ .setting = .{ .idle = true } })) catch {
             if (!pause.cleanup_owned_locked(self)) @import("../fatal.zig").panic("association pause idle RX restore failed");
+            return;
         };
+        // After Enable and idle RX, the continuation opens a still-due window.
+        if (comptime core.enhanced) {
+            self.state.extension().timed.hold_windows = false;
+            if (self.state.phase != .D) self.state.dispatch_interrupt(&self.executor);
+        }
     }
 
     pub fn pause_cleanup_rf(self: *Radio) void {
@@ -1093,10 +1106,13 @@ pub const Radio = struct {
         {
             const cs = microzig.interrupt.enter_critical_section();
             defer cs.leave();
+            // Without the opt-in the reducer refuses a timed TX, echo or not.
+            if (observe_echo and core.enhanced) if (core.echo_refusal(request.tx_at_us != null)) |err| return err;
+            if (core.enhanced and request.tx_at_us != null and !self.state.offers_timing()) return error.Unsupported;
             if (self.state.phase == .D) return error.InvalidState;
             if (comptime pause.selected) {
                 if (pause.held_locked(self)) {
-                    if (request.tx_at_us != null) return error.Unsupported;
+                    if (!core.enhanced and request.tx_at_us != null) return error.Unsupported;
                     return error.Busy;
                 }
             }
@@ -1119,7 +1135,7 @@ pub const Radio = struct {
             .cca = request.csma_ca,
             .max_backoffs = request.max_csma_backoffs,
             .retries = request.max_frame_retries,
-            .timed = request.tx_at_us != null,
+            .timed = if (core.enhanced) request.tx_at_us else request.tx_at_us != null,
             .power = if (request.tx_power) |dbm| variant.effective_power(dbm) else null,
             .entropy = csma_entropy,
             .security = security,
@@ -1306,8 +1322,8 @@ const Adapter = struct {
         try self.state.extension().security.set_probe(peer, metrics);
     }
 
-    fn capabilities(_: *anyopaque) Interface.Capabilities {
-        return core.State.capabilities;
+    fn capabilities(ptr: *anyopaque) Interface.Capabilities {
+        return if (core.enhanced) from(ptr).state.reported_capabilities() else core.State.capabilities;
     }
     fn now_us(ptr: *anyopaque) u64 {
         return from(ptr).observe(.now_us).time;

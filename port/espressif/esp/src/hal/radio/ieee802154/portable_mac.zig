@@ -25,6 +25,14 @@ extern fn ieee802154_txon_delay_set() void;
 extern fn bt_bb_get_cur_rx_info() u32;
 
 pub const slot: microzig.cpu.Interrupt = .interrupt29;
+const systimer = microzig.hal.systimer;
+/// The radio deadline comparator (esp-openthread.md proposal 8): the root
+/// decl `ieee802154_deadline_alarm` picks the SYSTIMER alarm, default
+/// `alarm2`. Only `ieee802154_enhanced` images use it.
+pub const deadline_alarm: systimer.Alarm = if (@hasDecl(@import("root"), "ieee802154_deadline_alarm"))
+    @import("root").ieee802154_deadline_alarm
+else
+    .alarm2;
 const coex = @import("../ieee802154_coex.zig");
 const pair_enabled = variant.pair;
 const bench_diagnostics = pair_enabled and coex.bench_diagnostics;
@@ -212,6 +220,16 @@ pub fn Executor(comptime wake: system.CPU_Interrupt, comptime instrumented: bool
         bench_k: if (register_bench) Bench_K else void = if (register_bench) .{} else {},
         bench_reset_failure: if (admission_bench) bool else void = if (admission_bench) false else {},
         bench_hide_tx_end: if (bench_hide_tx) bool else void = if (bench_hide_tx) false else {},
+        // The opt-in's fields come last: void fields ahead of the others still
+        // change this struct's auto layout in images without the opt-in.
+        /// The radio deadline had passed when its post-arm comparison ran:
+        /// hold the software wake until Resolve clears the deadline.
+        deadline_due: if (core.enhanced) bool else void = if (core.enhanced) false else {},
+        /// The comparator is armed. Isolation turns its interrupt enable off
+        /// and keeps its work enable, so a target passed in a park stays
+        /// latched; acquisition turns the interrupt back on. An arm made in
+        /// a park leaves the interrupt enable to that acquisition.
+        deadline_armed: if (core.enhanced) bool else void = if (core.enhanced) false else {},
 
         pub inline fn calibrated_rssi(self: *const Self, raw: i8) i8 {
             return @import("portable_rx_metrics.zig").rssi(variant.is_h2, raw, self.rssi_offset);
@@ -266,11 +284,12 @@ pub fn Executor(comptime wake: system.CPU_Interrupt, comptime instrumented: bool
         inline fn set_pti(self: *Self, scene: coex.PtiScene) bool {
             coex.txrx_scene(scene);
             // coexist_core.o .dram1.2 entries 0x29..0x2c.
-            const expected: u9 = (self.coexistence.pti & 0x100) | 0x80 | switch (scene) {
+            const scene_pti: u9 = switch (scene) {
                 .middle => 8,
                 .low => 3,
                 .idle => 1,
             };
+            const expected: u9 = (self.coexistence.pti & 0x100) | 0x80 | scene_pti;
             if (!self.prove(.configure_scene_pti, expected, @as(u9, @truncate(mac.COEX_PTI.raw)))) return false;
             self.coexistence.pti = expected;
             return true;
@@ -534,6 +553,11 @@ pub fn Executor(comptime wake: system.CPU_Interrupt, comptime instrumented: bool
                 return self.public_clock.now_us;
             };
             return self.extend_clock(ticks);
+        }
+
+        /// The last clock read, in 1/16 us past its whole microsecond.
+        pub inline fn clock_phase(self: *const Self) u4 {
+            return @truncate(@backingInt(self.public_clock.last.?));
         }
 
         pub fn latch_clock_fault(self: *Self) linksection(".iram1.esp154") void {
@@ -948,6 +972,89 @@ pub fn Executor(comptime wake: system.CPU_Interrupt, comptime instrumented: bool
             return .issued;
         }
 
+        /// Timed TX route (esp-openthread.md proposal 6, step 1): ETM
+        /// channel 0 from the TIMER0 overflow to the launch task. ESP-IDF
+        /// v6.1.1 esp_ieee802154_dev.c:ieee802154_transmit_at uses the same
+        /// event and tasks. TIMER1 is the terminal watchdog.
+        pub fn launch_route(self: *Self, enable: bool, chained: bool) linksection(".iram1.esp154") void {
+            if (comptime !core.enhanced) return;
+            if (enable) {
+                command(.timer0_stop);
+                acknowledge(.{ .deadline = true });
+                variant.Etm.route(variant.Etm.event_timer0_overflow, if (chained) variant.Etm.task_ed_trig_tx else variant.Etm.task_tx_start);
+            } else variant.Etm.clear();
+            self.timer_mask.deadline = enable;
+            self.timer_mask.watchdog = enable;
+            self.soft_due.deadline = false;
+            self.soft_due.watchdog = false;
+            self.update_event_enable();
+        }
+
+        /// Both thresholds from the one `now1` read: TIMER1 first, so the
+        /// terminal runs before the launch can start.
+        pub fn launch_timers(self: *Self, delay0: u32, delay1: u32, generation: u32) linksection(".iram1.esp154") void {
+            if (comptime !core.enhanced) return;
+            self.timer_generation[@backingInt(core.Timer.terminal)] = generation;
+            mac.TIME1_THRESHOLD.write(.{ .TIMER1_THRESHOLD = delay1 });
+            command(.timer1_start);
+            mac.TIME0_THRESHOLD.write(.{ .TIMER0_THRESHOLD = delay0 });
+            command(.timer0_start);
+        }
+
+        /// Stop TIMER0 and the route. With `read_latch`, a set overflow latch
+        /// means the launch task ran: STOP it in the ramp and report it.
+        pub fn launch_halt(self: *Self, read_latch: bool) linksection(".iram1.esp154") bool {
+            if (comptime !core.enhanced) return false;
+            command(.timer0_stop);
+            variant.Etm.clear();
+            fence();
+            const latched = (@as(Events, @bitCast(mac.EVENT_STATUS.read().EVENT_STATUS))).deadline;
+            acknowledge(.{ .deadline = true });
+            self.timer_mask.deadline = false;
+            self.soft_due.deadline = false;
+            self.update_event_enable();
+            if (!read_latch or !latched) return false;
+            command(.stop);
+            return true;
+        }
+
+        /// Arm the radio deadline at public-clock microsecond `at` (proposal
+        /// 8). A target already passed alarms at once (C6 TRM v1.2 §13.4.2);
+        /// the post-arm comparison also holds the software wake.
+        fn arm_deadline(self: *Self, at: u64) linksection(".iram1.esp154") void {
+            if (comptime !core.enhanced) return;
+            self.disarm_deadline();
+            const now = self.clock();
+            if (self.clock_fault) return;
+            const ahead: i64 = @bitCast(at -% now);
+            const lead: u52 = if (ahead > 0) @truncate(@as(u64, @intCast(ahead)) *% 16) else 0;
+            const target = @backingInt(self.public_clock.last.?) +% lead;
+            @call(.always_inline, systimer.Alarm.set_target, .{ deadline_alarm, target });
+            if (core.deadline_arm_enables_interrupt(self))
+                @call(.always_inline, systimer.Alarm.set_interrupt_enabled, .{ deadline_alarm, true });
+            @call(.always_inline, systimer.Alarm.set_enabled, .{ deadline_alarm, true });
+            self.deadline_armed = true;
+            const after = self.clock();
+            if (self.clock_fault) return self.disarm_deadline();
+            if (@as(i64, @bitCast(after -% at)) >= 0) {
+                self.deadline_due = true;
+                self.update_wake();
+            }
+        }
+
+        /// Work and interrupt enables off, the level cleared.
+        fn disarm_deadline(self: *Self) linksection(".iram1.esp154") void {
+            if (comptime !core.enhanced) return;
+            @call(.always_inline, systimer.Alarm.set_enabled, .{ deadline_alarm, false });
+            @call(.always_inline, systimer.Alarm.set_interrupt_enabled, .{ deadline_alarm, false });
+            @call(.always_inline, systimer.Alarm.clear_interrupt, .{deadline_alarm});
+            self.deadline_armed = false;
+            if (self.deadline_due) {
+                self.deadline_due = false;
+                self.update_wake();
+            }
+        }
+
         pub fn apply(self: *Self, state: *core.State, actions: []const core.Action) linksection(".iram1.esp154") void {
             if (instrumented) self.bench.trace_arm = state.arm;
             var pending_compare: ?CompareTrial = null;
@@ -996,7 +1103,11 @@ pub fn Executor(comptime wake: system.CPU_Interrupt, comptime instrumented: bool
                     if (pair_enabled and !verify_rx(self, config)) self.startup_fault = true;
                 },
                 .rx_start => {
-                    if (pair_enabled and (self.startup_fault or !self.set_pti(.low) or !self.restore_in_time())) {
+                    // A window's RX_START goes at MIDDLE (esp-openthread.md proposal 7).
+                    if (pair_enabled and (self.startup_fault or
+                        !self.set_pti(if (core.enhanced and state.window_arm()) .middle else .low) or
+                        !self.restore_in_time()))
+                    {
                         self.startup_fault = true;
                         continue;
                     }
@@ -1166,6 +1277,38 @@ pub fn Executor(comptime wake: system.CPU_Interrupt, comptime instrumented: bool
                     }
                 },
                 .reserve_rx, .reserve_operation, .rx_starved, .release_rx, .publish_settings => {},
+                // The reducer emits it only with the opt-in.
+                .timed => |timed| if (comptime !core.enhanced) unreachable else switch (timed) {
+                    .launch => |call| {
+                        // As `.tx_start`: C and T launch at MIDDLE (esp-ieee802154-coex.md,
+                        // fair time-sharing Rule 1).
+                        if (pair_enabled and (self.startup_fault or !self.set_pti(.middle))) {
+                            self.startup_fault = true;
+                            continue;
+                        }
+                        // As `.tx_start` configures it. A shared inline helper
+                        // would change `.tx_start`'s code in images without the opt-in.
+                        const config = call.config;
+                        channel(config.channel);
+                        auto_ack(false, config.ack_wait_us != 0);
+                        mac.TX_POWER.modify(.{ .TX_POWER = variant.power_index(config.power) });
+                        assessment(config.threshold, config.cca_mode);
+                        if (instrumented) mac.ED_SCAN_CFG.modify(.{ .ED_SAMPLE_MODE = 0 });
+                        mac.ED_SCAN_DURATION.modify(.{ .ED_SCAN_DURATION = @as(u24, @intCast(timing.symbols(timing.cca_us))) });
+                        const ack_timeout: u16 = @intCast(timing.symbols(config.ack_wait_us));
+                        mac.ACK_TIMEOUT.modify(.{ .ACK_TIMEOUT = if (instrumented)
+                            self.bench.ack_timeout_symbols orelse ack_timeout
+                        else
+                            ack_timeout });
+                        state.run_timed_launch(self, call);
+                    },
+                    .launch_disarm => {
+                        self.stop_timer(.continuation);
+                        variant.Etm.clear();
+                    },
+                    .deadline_arm => |at| self.arm_deadline(at),
+                    .deadline_clear, .deadline_disarm => self.disarm_deadline(),
+                },
             };
             if (self.clock_fault) return;
             if (instrumented) if (pending_compare) |trial| self.inspect_compare(trial);
@@ -1193,6 +1336,13 @@ pub fn Executor(comptime wake: system.CPU_Interrupt, comptime instrumented: bool
             irq.set_priority(slot, .highest);
             @call(.always_inline, irq.map, .{ .zb_mac, slot });
             @call(.always_inline, irq.map, .{ wake.source(), slot });
+            if (core.enhanced) {
+                @call(.always_inline, systimer.Alarm.set_unit, .{ deadline_alarm, .unit0 });
+                @call(.always_inline, systimer.Alarm.set_mode, .{ deadline_alarm, .target });
+                @call(.always_inline, irq.map, .{ deadline_alarm.interrupt_source(), slot });
+                if (self.deadline_armed)
+                    @call(.always_inline, systimer.Alarm.set_interrupt_enabled, .{ deadline_alarm, true });
+            }
             self.owns_route = true;
             self.update_wake();
             @call(.always_inline, irq.enable, .{slot});
@@ -1273,11 +1423,17 @@ pub fn Executor(comptime wake: system.CPU_Interrupt, comptime instrumented: bool
                 self.update_wake();
                 @call(.always_inline, irq.map, .{ wake.source(), null });
             }
+            if (core.enhanced) {
+                @call(.always_inline, systimer.Alarm.set_interrupt_enabled, .{ deadline_alarm, false });
+                if (irq.get_mapped_interrupt(deadline_alarm.interrupt_source()) == slot)
+                    @call(.always_inline, irq.map, .{ deadline_alarm.interrupt_source(), null });
+            }
             // Keep the claim only for hardware that can still need a retry
             // by reset and isolation in this masked transaction.
             fence();
             self.owns_route = irq.is_enabled(slot) or irq.get_mapped_interrupt(.zb_mac) == slot or
-                irq.get_mapped_interrupt(wake.source()) == slot;
+                irq.get_mapped_interrupt(wake.source()) == slot or
+                (core.enhanced and irq.get_mapped_interrupt(deadline_alarm.interrupt_source()) == slot);
         }
 
         pub fn isolation_verified(self: *Self) linksection(".iram1.esp154") bool {
@@ -1287,7 +1443,10 @@ pub fn Executor(comptime wake: system.CPU_Interrupt, comptime instrumented: bool
             const route_live = !MacClocks.available() or mac.EVENT_EN.read().EVENT_EN != 0 or irq.is_enabled(slot) or
                 irq.get_mapped_interrupt(.zb_mac) != null or irq.get_mapped_interrupt(wake.source()) != null;
             const pending = irq.Status.init();
-            self.routed = route_live or irq.is_pending(slot) or pending.is_set(.zb_mac) or pending.is_set(wake.source());
+            self.routed = route_live or irq.is_pending(slot) or pending.is_set(.zb_mac) or pending.is_set(wake.source()) or
+                (core.enhanced and (irq.get_mapped_interrupt(deadline_alarm.interrupt_source()) != null or
+                    pending.is_set(deadline_alarm.interrupt_source()) or
+                    microzig.chip.peripherals.SYSTIMER.INT_ENA.raw & (@as(u32, 1) << @backingInt(deadline_alarm)) != 0));
             if (pair_enabled and self.routed) {
                 if (bench_diagnostics) {
                     const flags: packed struct(u8) {
@@ -1605,7 +1764,8 @@ pub fn Executor(comptime wake: system.CPU_Interrupt, comptime instrumented: bool
 
         noinline fn update_wake(self: *Self) linksection(".iram1.esp154") void {
             const owned = self.owns_route and irq.get_mapped_interrupt(wake.source()) == slot;
-            core.write_owned_wake(wake, owned, self.wake_pending or self.soft_due.deadline or self.soft_due.watchdog);
+            const pending = self.wake_pending or self.soft_due.deadline or self.soft_due.watchdog;
+            core.write_owned_wake(wake, owned, if (comptime core.enhanced) pending or self.deadline_due else pending);
         }
 
         inline fn update_event_enable(self: *Self) void {

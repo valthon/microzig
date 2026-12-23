@@ -88,9 +88,39 @@ pub const Mac = struct {
     wake_count: usize = 0,
     last_wake: ?u8 = null,
     software_busy_slots: usize = 0,
+    /// The fixture publishes no clock faults; TestMac covers C1 on `now1`
+    /// and `now2` (esp-openthread.md table 3, fault row).
+    clock_fault: bool = false,
+    /// The timed-launch call's skew, in 1/16 us, and the TIMER0 overflow latch.
+    launch_skew_ticks: u64 = 0,
+    clock_ticks: u4 = 0,
+    launch_latch: bool = false,
+    launch_routed: bool = false,
 
     pub fn clock(self: *const Mac) u64 {
         return self.now;
+    }
+
+    pub fn clock_phase(self: *const Mac) u4 {
+        return self.clock_ticks;
+    }
+
+    pub fn launch_route(self: *Mac, enable: bool, _: bool) void {
+        self.launch_routed = enable;
+    }
+
+    pub fn launch_timers(self: *Mac, _: u32, _: u32, generation: u32) void {
+        self.timer_generation[1] = generation;
+        self.timer1_armed = true;
+        self.now +%= self.launch_skew_ticks / 16;
+        self.clock_ticks = @intCast(self.launch_skew_ticks % 16);
+    }
+
+    /// The skew path: TIMER0 stopped and the route off; STOP in the ramp
+    /// when the overflow latch is read set.
+    pub fn launch_halt(self: *Mac, read_latch: bool) bool {
+        self.launch_routed = false;
+        return read_latch and self.launch_latch;
     }
 
     pub fn note_software_busy_slot(self: *Mac) void {
@@ -126,6 +156,8 @@ pub const Mac = struct {
             self.dma_peer = null;
             self.hook_id = null;
             self.bindings = .{};
+            // As `Radio.init` in a qualified image.
+            if (comptime core.enhanced) self.state.extension().timed.offered = true;
         }
         self.reach(.commit);
         self.reach(.unmask);
@@ -172,14 +204,15 @@ pub const Mac = struct {
             .disable => .disable,
             .sleep => .sleep,
             .receive => |v| .{ .receive = v },
-            .receive_at => .receive_at,
+            // Enhanced images carry the window; others keep the legacy observation.
+            .receive_at => |window| if (core.enhanced) .{ .receive_at = .{ .channel = window.channel, .start = window.start, .duration = window.duration } } else .receive_at,
             .tx => |tx| .{ .tx = .{
                 .len = self.state.copy_tx(tx.bytes) catch 255,
                 .channel = tx.channel,
                 .cca = tx.csma_ca,
                 .max_backoffs = tx.max_csma_backoffs,
                 .retries = tx.max_frame_retries,
-                .timed = tx.tx_at_us != null,
+                .timed = if (core.enhanced) tx.tx_at_us else tx.tx_at_us != null,
                 .power = tx.tx_power,
                 .entropy = self.entropy,
             } },
@@ -509,6 +542,16 @@ pub const Mac = struct {
                     self.wake_count += 1;
                     self.last_wake = self.hook_id;
                 },
+                .timed => |timed| if (comptime core.enhanced) switch (timed) {
+                    .launch => |call| {
+                        self.ack_wait_us = call.config.ack_wait_us;
+                        self.channel = call.config.channel;
+                        self.next_arm(if (call.config.chained) .C else .T);
+                        state.run_timed_launch(self, call);
+                    },
+                    .launch_disarm => self.launch_routed = false,
+                    else => {},
+                },
                 else => {},
             }
         }
@@ -582,6 +625,16 @@ pub const Mac = struct {
             .publish_settings => .publish_settings,
             .pend_wake => .pend_wake,
             .deliver_wake => .{ .wake = self.hook_id.? },
+            .timed => |timed| if (comptime core.enhanced) switch (timed) {
+                .launch => |call| .{ .timed_launch = .{
+                    .chained = call.config.chained,
+                    .channel = call.config.channel,
+                    .tick = call.tick,
+                    .terminal = call.tick +% call.terminal_us,
+                } },
+                .launch_disarm => .launch_disarm,
+                else => return,
+            } else return,
             else => return,
         });
     }
@@ -784,6 +837,8 @@ pub const Mac = struct {
                 .reset_verified => |verified| self.reset_verified = verified,
                 .fault => |reason| self.failure = reason,
                 .entropy => |value| self.entropy = value,
+                .launch_skew_ticks => |value| self.launch_skew_ticks = value,
+                .launch_latch => |value| self.launch_latch = value,
             }
         }
     }

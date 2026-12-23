@@ -5,6 +5,7 @@ test {
     _ = @import("ieee802154/portable_core.zig");
     _ = @import("ieee802154/portable_fault_record.zig");
     _ = @import("ieee802154/portable_fault_record_tests.zig");
+    _ = @import("ieee802154/portable_launch_costs.zig");
     _ = @import("ieee802154/portable_coex_recovery.zig");
     _ = @import("ieee802154/portable_matrix.zig");
     _ = @import("ieee802154/wire/tests.zig");
